@@ -212,6 +212,8 @@ func (pa *paWorker) run() {
 			err := w.applyCommit(&xlog.DecodedMessage{Kind: 'C', CommitLSN: m.CommitLSN, EndLSN: m.EndLSN, CommitTime: m.CommitTime})
 			if err == nil {
 				w.log().Debug("finished processing the STREAM COMMIT command")
+			} else {
+				pa.logOwnError(err)
 			}
 			pa.out <- err
 			return
@@ -240,6 +242,8 @@ func (pa *paWorker) run() {
 			err := w.applyPrepare(m)
 			if err == nil {
 				w.log().Debug("finished processing the STREAM PREPARE command")
+			} else {
+				pa.logOwnError(err)
 			}
 			pa.out <- err
 			return
@@ -351,7 +355,33 @@ func (w *ApplyWorker) finishParallel(pa *paWorker, m *xlog.DecodedMessage) error
 	err := <-pa.out
 	<-pa.done
 	delete(w.paWorkers, pa.xid)
-	return err
+	if err != nil {
+		return paExitedError(err)
+	}
+	return nil
+}
+
+// paExitedError is what the leader raises for a parallel apply worker's
+// error (pa_process_spooled_messages_if_required → ProcessParallelApplyMessage
+// 'E'): the worker has logged the error itself; the leader reports "exited
+// due to error" with the worker's context plus "logical replication
+// parallel apply worker". M0149-0070.
+func paExitedError(err error) error {
+	ctx := "logical replication parallel apply worker"
+	var ee *ExecError
+	if errors.As(err, &ee) && ee.Context != "" {
+		ctx = ee.Context + "\n" + ctx
+	}
+	return &ExecError{Code: "55000", Message: "logical replication parallel apply worker exited due to error", Context: ctx}
+}
+
+// logOwnError logs an error the worker raised outside ApplyMessage (which
+// logs its own), as the parallel apply worker's ereport(ERROR) does.
+func (pa *paWorker) logOwnError(err error) {
+	var ee *ExecError
+	if errors.As(err, &ee) {
+		pa.w.log().Error(pgServerLogText(ee))
+	}
 }
 
 // stopParallelWorkers ends every parallel apply worker, discarding their

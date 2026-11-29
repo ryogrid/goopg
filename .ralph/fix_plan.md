@@ -17690,6 +17690,13 @@ verify each at HEAD when the task starts.
   Parent: none
   Upstream: `postgres/src/test/subscription/t/023_twophase_stream.pl` — 2PC with streaming.
   Likely prerequisites \(verify at start\): Stream Prepare message, parallel apply of prepared streamed xacts.
+  - 2026\-11\-29: port TestPort\_Subscription023TwoPhaseStream written. all\-goopg and goopg\-publisher\-pg18\-subscriber PASS after 0070a. The PG\-publisher → goopg\-subscriber pairing passes up to the crash\-restart section, then is blocked on M0149\-0056d \(S2\): the PG publisher resends the already\-prepared streamed transaction from its lazily saved slot position, the goopg subscriber re\-applies its inserts, they wait on the recovered prepared transaction's keys, and the walsender times out. That pairing is skipped unless GOOPG\_TAP\_023 is set. The parent stays \[ \] for it.
+- [x] **M0149-0070a — parallel apply worker error reporting: the worker logs its own error, the leader raises "logical replication parallel apply worker exited due to error"**
+  Kind: impl
+  Parent: M0149-0070
+  - Path\-to\-TAP: 023 last section \(wait\_for\_log ERROR: .\*logical replication parallel apply worker.\*\) ← leader\-side ProcessParallelApplyMessage 'E' \(1 link\).
+  - 2026\-11\-29 \(done\): applyworker\_parallel.go finishParallel wraps a worker error as 55000 "logical replication parallel apply worker exited due to error" with CONTEXT "<worker context>\\nlogical replication parallel apply worker" \(paExitedError\); the worker logs errors it raises outside ApplyMessage \(commit / prepare arms, logOwnError\). The leader\-as\-deadlock\-victim path is unchanged. Tests TestApplyWorkerParallelPrepareFailure, TestApplyWorkerStreamPrepare \(refactored onto streamPrepareFixture\).
+  Movement: yes — tap 023 all-goopg not-tried → PASS; goopg-publisher-pg18-subscriber → PASS; pg18-publisher-goopg-subscriber blocked on M0149-0056d \(skipped\)
 - [ ] **M0149-0071 — port subscription/t/029_on_error.pl**
   Kind: impl
   Parent: none

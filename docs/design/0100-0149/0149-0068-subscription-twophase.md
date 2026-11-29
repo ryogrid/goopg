@@ -101,6 +101,31 @@ Tests: TestDecoderStreamPrepare, TestPgOutputTwoPhaseMessages \(stream\_prepare 
 Ledgered: the goopg publisher never sends `O`; `O` outside a transaction is not an error; a streamed prepare before
 two\_phase\_at is untested.
 
+## M0149\-0070: two\-phase with streaming = parallel \(023\_twophase\_stream\)
+
+023 runs 2PC with a publisher that streams every change \(debug\_logical\_replication\_streaming = immediate\), first
+with `streaming = on` and then with `streaming = parallel`. The 0069 stream\_prepare work covers both modes. One gap was
+left: the error path for a parallel apply worker whose prepare fails \(max\_prepared\_transactions = 0\).
+
+- **Parallel worker error** \(`applyworker_parallel.go`\). PG's worker `ereport(ERROR)`s and logs the error itself. The
+  leader then reads the worker's ErrorResponse \(ProcessParallelApplyMessage\) and raises 55000
+  "logical replication parallel apply worker exited due to error". Its CONTEXT is the worker's context plus
+  "logical replication parallel apply worker". goopg's `finishParallel` now wraps the worker's error the same way
+  \(`paExitedError`\). The worker logs the errors it raises outside `ApplyMessage` \(the commit / prepare arms,
+  `logOwnError`\); `ApplyMessage` already logs the per\-change errors. When the leader is the deadlock victim, it is
+  detected before anything is forwarded, so that path still returns 40P01 itself.
+- The apply worker restarts and receives the transaction again. Once max\_prepared\_transactions is fixed, the
+  prepare succeeds.
+
+Tests: TestApplyWorkerParallelPrepareFailure, TestApplyWorkerStreamPrepare \(now on `streamPrepareFixture`\). TAP:
+TestPort\_Subscription023TwoPhaseStream — all\-goopg and goopg publisher → PG 18.3 subscriber pass.
+
+The PG 18.3 publisher → goopg subscriber pairing stops at the crash\-restart section; it is gated by GOOPG\_TAP\_023.
+After the crash, the PG publisher resends the already\-prepared streamed transaction from its lazily saved slot
+position. PG's own subscriber would start past it, at its replication origin's remote\_lsn. The goopg subscriber
+re\-applies the transaction, its inserts wait on the recovered prepared transaction's keys, and the walsender times
+out. This is M0149\-0056d, the same blocker as 021's PG\-publisher pairing.
+
 ## Open
 
 - **M0149\-0056d** \(S2, owner placement\): goopg has no replication\-origin progress. After a crash, a PG publisher
