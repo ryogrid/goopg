@@ -99,7 +99,11 @@ func marshalSlotBinary(slot *Slot) []byte {
 		binary.LittleEndian.PutUint32(buf[slotOffInvalidated:], rsInvalWALRemoved)
 	}
 	binary.LittleEndian.PutUint64(buf[slotOffConfirmedFlush:], slot.ConfirmedFlushLSN)
-	// slotdata.two_phase_at = 0, two_phase = false, synced = 0, failover = false (all zero)
+	binary.LittleEndian.PutUint64(buf[slotOffTwoPhaseAt:], slot.TwoPhaseAt)
+	if slot.TwoPhase {
+		buf[slotOffTwoPhase] = 1
+	}
+	// slotdata.synced = 0, failover = false (zero)
 	putNameData(buf[slotOffPlugin:], slot.Plugin)
 
 	// CRC32C over the checksummed region [8:200].
@@ -156,6 +160,8 @@ func unmarshalSlotBinary(data []byte, dirName string) (*Slot, error) {
 	invalidatedVal := binary.LittleEndian.Uint32(data[slotOffInvalidated:])
 	confirmedFlush := binary.LittleEndian.Uint64(data[slotOffConfirmedFlush:])
 	plugin := getNameData(data[slotOffPlugin : slotOffPlugin+64])
+	twoPhaseAt := binary.LittleEndian.Uint64(data[slotOffTwoPhaseAt:])
+	twoPhase := data[slotOffTwoPhase] != 0
 
 	// Derive kind: logical slots always have a plugin name set.
 	kind := SlotPhysical
@@ -180,6 +186,8 @@ func unmarshalSlotBinary(data []byte, dirName string) (*Slot, error) {
 		DatabaseOID:       dbOID,
 		CatalogXmin:       uint64(catalogXmin),
 		Xmin:              uint64(xmin),
+		TwoPhase:          twoPhase,
+		TwoPhaseAt:        twoPhaseAt,
 	}, nil
 }
 

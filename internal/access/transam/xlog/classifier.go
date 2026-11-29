@@ -20,6 +20,8 @@
 package xlog
 
 import (
+	"encoding/binary"
+
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -195,19 +197,36 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 				return err
 			}
 			return d.ApplyAbortSubxactsAt(storage.TransactionID(h.XID), xidList(p.Subxacts), r.EndLSN)
+		case xlogXactPrepare:
+			// DecodePrepare: with two-phase decoding the transaction goes
+			// out here (twophase_decode.go); otherwise it decodes nothing
+			// until it is finished. M0149-0068a.
+			st, err := ParseTwoPhaseState(r.XLog.MainData)
+			if err != nil {
+				if !d.twoPhase {
+					return nil // the PREPARE decodes nothing without two-phase
+				}
+				return err
+			}
+			xid := storage.TransactionID(h.XID)
+			if st.XID != 0 {
+				xid = st.XID
+			}
+			return d.ApplyPrepareAt(xid, st.Subxacts, st.GID, r.StartLSN, r.EndLSN, st.PreparedAt)
 		case xlogXactCommitPrepared, xlogXactAbortPrepared:
 			// Without two-phase decoding, a prepared transaction is decoded
 			// when it is finished (DecodeCommit / DecodeAbort with the
-			// xl_xact_twophase xid); its PREPARE record decodes nothing.
-			// M0149-0015a.
+			// xl_xact_twophase xid). M0149-0015a. With it, the finish is a
+			// commit_prepared / rollback_prepared. M0149-0068a.
 			p, err := ParseXactRecord(h.Info, r.XLog.MainData)
 			if err != nil {
 				return err
 			}
+			xactTime := xactRecordTime(r.XLog.MainData)
 			if h.Info&xlogXactOpMask == xlogXactCommitPrepared {
-				return d.ApplyCommitSubxactsAt(storage.TransactionID(p.TwophaseXid), xidList(p.Subxacts), r.StartLSN, r.EndLSN, 0)
+				return d.ApplyCommitPreparedAt(storage.TransactionID(p.TwophaseXid), xidList(p.Subxacts), r.StartLSN, r.EndLSN, xactTime)
 			}
-			return d.ApplyAbortSubxactsAt(storage.TransactionID(p.TwophaseXid), xidList(p.Subxacts), r.EndLSN)
+			return d.ApplyRollbackPreparedAt(storage.TransactionID(p.TwophaseXid), xidList(p.Subxacts), r.EndLSN, xactTime)
 		}
 		return nil
 	}
@@ -344,4 +363,13 @@ func xidList(in []uint32) []storage.TransactionID {
 		out[i] = storage.TransactionID(x)
 	}
 	return out
+}
+
+// xactRecordTime is an xl_xact_commit / xl_xact_abort record's xact_time,
+// its first field (TimestampTz).
+func xactRecordTime(mainData []byte) int64 {
+	if len(mainData) < 8 {
+		return 0
+	}
+	return int64(binary.LittleEndian.Uint64(mainData[:8]))
 }

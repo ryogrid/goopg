@@ -372,6 +372,7 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) erro
 			{Name: "wal_status", Type: catalog.Type{Name: "text"}},
 			{Name: "safe_wal_size", Type: catalog.Type{Name: "text"}},
 			{Name: "two_phase", Type: catalog.Type{Name: "text"}},
+			{Name: "two_phase_at", Type: catalog.Type{Name: "text"}},
 		},
 		Virtual: true,
 	}
@@ -398,8 +399,9 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) erro
 				formatLSN(sl.RestartLSN),
 				formatLSN(sl.ConfirmedFlushLSN),
 				slotWalStatus(sl),
-				"",  // safe_wal_size: not yet computed
-				"f", // two_phase: 2PC decoding out of scope
+				"",                    // safe_wal_size: not yet computed
+				boolText(sl.TwoPhase), // two_phase (M0149-0068a)
+				twoPhaseAtText(sl),
 			})
 		}
 		return out
@@ -858,4 +860,13 @@ func subOriginText(origin string) string {
 		return "any"
 	}
 	return origin
+}
+
+// twoPhaseAtText is pg_replication_slots.two_phase_at: NULL unless the
+// slot decodes prepared transactions. M0149-0068a.
+func twoPhaseAtText(sl xlog.Slot) string {
+	if !sl.TwoPhase || sl.TwoPhaseAt == 0 {
+		return ""
+	}
+	return formatLSN(sl.TwoPhaseAt)
 }

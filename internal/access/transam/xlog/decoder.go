@@ -97,6 +97,10 @@ type Decoder struct {
 	// resolves one the WAL did not name (subxact.go). M0149-0064.
 	parentOf   map[storage.TransactionID]storage.TransactionID
 	topLevelOf func(storage.TransactionID) storage.TransactionID
+	// Two-phase decoding (twophase_decode.go). M0149-0068a.
+	twoPhase   bool
+	twoPhaseAt uint64
+	prepared   map[storage.TransactionID]*preparedTxn
 }
 
 // SetOriginFilter sets the output plugin's filter_by_origin_cb: a committed

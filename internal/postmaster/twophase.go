@@ -371,7 +371,7 @@ func (s *Server) abortForPrepareSSIFailure(w *libpq.FrameWriter, ctx *executor.C
 func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Context, gid string, connTx *connTxState, autoCommitPtr *bool, finalize parser.Stmt) error {
 	// Same-backend keep-open path (SERIALIZABLE): the originating connection still
 	// holds the prepared transaction on its slot.
-	if connTx != nil && connTx.PreparedGid() == gid {
+	if connTx != nil && connTx.HasPrepared() && connTx.PreparedGid() == gid {
 		connTx.ClearPrepared()
 		// Free the gid marker registered at PREPARE TRANSACTION time so it can
 		// be reused. The marker is nil-valued; take() only needs to run for

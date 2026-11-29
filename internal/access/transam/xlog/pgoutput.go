@@ -156,8 +156,10 @@ type PgOutput struct {
 	// streamed_txns): a schema sent inside a stream counts for the session
 	// only once that transaction commits. M0149-0063a.
 	streaming, parallel bool
-	inStream            bool
-	streamXid           storage.TransactionID
+	// twoPhase is the "two_phase" option (M0149-0068a).
+	twoPhase  bool
+	inStream  bool
+	streamXid storage.TransactionID
 	// changeXid is the subtransaction xid of the change being written
 	// (Change.SubXID), 0 for a top-level change. M0149-0064.
 	changeXid  storage.TransactionID

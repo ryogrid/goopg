@@ -10047,11 +10047,16 @@ func isLiveForUniqueCheck(ctx *Context, xmin, xmax storage.TransactionID) bool {
 			xminLive = true
 		case ctx.Snap.HasAborted(xmin):
 			xminLive = false
-		case ctx.TxnMgr.HasAbortedXID(xmin):
+		case ctx.TxnMgr.ClassifyXID(xmin) == transam.XidVisAborted:
 			// Aborted after our snapshot was taken — not a live duplicate.
 			// Without this arm the xid falls to `default` (live) and a MERGE
 			// NOT MATCHED INSERT that waited for a concurrent aborter would
-			// raise a spurious 23505. M0100-0005.
+			// raise a spurious 23505. M0100-0005. ClassifyXID also reads
+			// clog (TransactionIdDidAbort, as _bt_check_unique's dirty
+			// snapshot does): after a restart the in-memory aborted list is
+			// empty, and a key a crashed or rolled-back transaction inserted
+			// blocked every later insert of it (021_twophase crash
+			// sections). M0149-0068a.
 			xminLive = false
 		default:
 			// Unknown xmin (committed before snapshot start, or a

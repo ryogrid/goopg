@@ -201,8 +201,10 @@ func (s *Handler) HandleCommand(ctx, stmtCtx context.Context, r *libpq.FrameRead
 	switch {
 	case upper == "IDENTIFY_SYSTEM":
 		return true, s.replyIdentifySystem(w, dbName, dbBound)
+	case strings.HasPrefix(upper, "ALTER_REPLICATION_SLOT "):
+		return true, s.replyAlterReplicationSlot(w, trimmed[len("ALTER_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "CREATE_REPLICATION_SLOT "):
-		return true, s.replyCreateReplicationSlot(w, trimmed[len("CREATE_REPLICATION_SLOT "):])
+		return true, s.replyCreateReplicationSlot(w, trimmed[len("CREATE_REPLICATION_SLOT "):], dbName)
 	case strings.HasPrefix(upper, "DROP_REPLICATION_SLOT "):
 		return true, s.replyDropReplicationSlot(w, trimmed[len("DROP_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "READ_REPLICATION_SLOT "):
@@ -352,7 +354,7 @@ func (s *Handler) replyIdentifySystem(w *libpq.FrameWriter, dbName string, dbBou
 // TWO_PHASE [bool], RESERVE_WAL [bool], FAILOVER [bool]. All known
 // options are no-ops in v0 because goopg does not yet ship a snapshot
 // exporter; snapshot_name is always returned NULL.
-func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) error {
+func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName string) error {
 	if s.cfg.Slots == nil {
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"replication slots are not configured on this server")
@@ -425,8 +427,10 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) 
 			fmt.Sprintf("CREATE_REPLICATION_SLOT %s is not supported (PHYSICAL or LOGICAL pgoutput)", kind))
 	}
 
+	var slotOpts slotOptionValues
 	if hasOpts {
-		if err := parseReplicationSlotOptions(optsBlock, slotKind); err != nil {
+		var err error
+		if slotOpts, err = parseReplicationSlotOptionValues(optsBlock, slotKind); err != nil {
 			return s.writeQueryError(w, errcodes.SyntaxError, err.Error())
 		}
 	}
@@ -454,9 +458,28 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) 
 			startLSN = s.cfg.WAL.WrittenLSN()
 		}
 	}
-	slot, err := s.cfg.Slots.Create(name, slotKind, startLSN)
+	var slot *xlog.Slot
+	if slotKind == xlog.SlotLogical {
+		// A logical slot records its plugin and database: the state file
+		// derives the slot's kind from the plugin, so without it the slot
+		// came back from a restart as a physical one ("replication slot
+		// kind mismatch"). M0149-0068a.
+		db := dbName
+		if db == "" {
+			db = "postgres"
+		}
+		slot, err = s.cfg.Slots.CreateLogical(name, plugin, db, startLSN)
+	} else {
+		slot, err = s.cfg.Slots.Create(name, slotKind, startLSN)
+	}
 	if err != nil {
 		return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+	}
+	// CREATE_REPLICATION_SLOT ... (TWO_PHASE): prepared transactions are
+	// decoded at their PREPARE from the slot's consistent point on
+	// (two_phase_at). M0149-0068a.
+	if slotKind == xlog.SlotLogical && slotOpts.twoPhase {
+		_ = s.cfg.Slots.SetTwoPhase(name, true, slot.RestartLSN)
 	}
 	// Upstream replies with (slot_name, consistent_point, snapshot_name,
 	// output_plugin). For PHYSICAL, snapshot_name and output_plugin
@@ -484,6 +507,49 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) 
 		return err
 	}
 	if err := w.WriteCommandComplete("CREATE_REPLICATION_SLOT"); err != nil {
+		return err
+	}
+	return w.ReadyForQuery()
+}
+
+// replyAlterReplicationSlot is ALTER_REPLICATION_SLOT slot_name ( option
+// [, ...] ) (PG 17+, walsender.c AlterReplicationSlot → ReplicationSlotAlter):
+// TWO_PHASE and FAILOVER on a logical slot. A slot in use cannot be
+// altered. M0149-0068a.
+func (s *Handler) replyAlterReplicationSlot(w *libpq.FrameWriter, args string) error {
+	if s.cfg.Slots == nil {
+		return s.writeQueryError(w, errcodes.FeatureNotSupported,
+			"replication slots are not configured on this server")
+	}
+	args = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(args), ";"))
+	open := strings.Index(args, "(")
+	if open < 0 || !strings.HasSuffix(args, ")") {
+		return s.writeQueryError(w, errcodes.SyntaxError, "syntax error in ALTER_REPLICATION_SLOT")
+	}
+	name := unquoteIdent(strings.TrimSpace(args[:open]))
+	opts, err := parseReplicationSlotOptionValues(args[open+1:len(args)-1], xlog.SlotLogical)
+	if err != nil {
+		return s.writeQueryError(w, errcodes.SyntaxError, err.Error())
+	}
+	slot, err := s.cfg.Slots.Get(name)
+	if err != nil {
+		return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+	}
+	if slot.Kind != xlog.SlotLogical {
+		return s.writeQueryError(w, errcodes.FeatureNotSupported,
+			fmt.Sprintf("cannot use %s with a physical replication slot", "ALTER_REPLICATION_SLOT"))
+	}
+	if slot.Active {
+		return s.writeQueryError(w, errcodes.ObjectInUse,
+			fmt.Sprintf("replication slot \"%s\" is active", name))
+	}
+	if opts.twoPhaseSet {
+		at := slot.ConfirmedFlushLSN
+		if err := s.cfg.Slots.SetTwoPhase(name, opts.twoPhase, at); err != nil {
+			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+		}
+	}
+	if err := w.WriteCommandComplete("ALTER_REPLICATION_SLOT"); err != nil {
 		return err
 	}
 	return w.ReadyForQuery()
@@ -1338,6 +1404,33 @@ func splitReplicationSlotOptionsBlock(args string) (prefix, opts string, has boo
 // loudly. RESERVE_WAL is rejected on LOGICAL slots and FAILOVER on
 // PHYSICAL — both match upstream's parse_create_replication_slot.
 func parseReplicationSlotOptions(raw string, kind xlog.SlotKind) error {
+	_, err := parseReplicationSlotOptionValues(raw, kind)
+	return err
+}
+
+// slotOptionValues are the CREATE / ALTER_REPLICATION_SLOT options goopg
+// acts on. M0149-0068a.
+type slotOptionValues struct {
+	twoPhase, twoPhaseSet bool
+	failover, failoverSet bool
+}
+
+// parseSlotBool reads an option's boolean value; no value means true
+// (defGetBoolean).
+func parseSlotBool(val string) (bool, error) {
+	switch strings.ToLower(strings.Trim(val, "'")) {
+	case "", "true", "on", "1":
+		return true, nil
+	case "false", "off", "0":
+		return false, nil
+	}
+	return false, fmt.Errorf("%s requires a Boolean value", val)
+}
+
+// parseReplicationSlotOptionValues is parseReplicationSlotOptions keeping
+// the TWO_PHASE / FAILOVER values.
+func parseReplicationSlotOptionValues(raw string, kind xlog.SlotKind) (slotOptionValues, error) {
+	var out slotOptionValues
 	parts := splitStartReplicationOptionList(raw)
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
@@ -1357,30 +1450,39 @@ func parseReplicationSlotOptions(raw string, kind xlog.SlotKind) error {
 		switch key {
 		case "SNAPSHOT":
 			if val == "" {
-				return fmt.Errorf("CREATE_REPLICATION_SLOT: SNAPSHOT requires a value")
+				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: SNAPSHOT requires a value")
 			}
 			v := strings.ToLower(strings.Trim(val, "'"))
 			switch v {
 			case "export", "use", "nothing":
 				// no-op
 			default:
-				return fmt.Errorf("CREATE_REPLICATION_SLOT: SNAPSHOT %q not recognised (export|use|nothing)", v)
+				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: SNAPSHOT %q not recognised (export|use|nothing)", v)
 			}
 		case "TWO_PHASE":
-			// boolean or no value (presence implies true) — no-op.
+			b, err := parseSlotBool(val)
+			if err != nil {
+				return out, err
+			}
+			out.twoPhase, out.twoPhaseSet = b, true
 		case "RESERVE_WAL":
 			if kind == xlog.SlotLogical {
-				return fmt.Errorf("CREATE_REPLICATION_SLOT: RESERVE_WAL is not valid for LOGICAL slots")
+				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: RESERVE_WAL is not valid for LOGICAL slots")
 			}
 		case "FAILOVER":
 			if kind == xlog.SlotPhysical {
-				return fmt.Errorf("CREATE_REPLICATION_SLOT: FAILOVER is not valid for PHYSICAL slots")
+				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: FAILOVER is not valid for PHYSICAL slots")
 			}
+			b, err := parseSlotBool(val)
+			if err != nil {
+				return out, err
+			}
+			out.failover, out.failoverSet = b, true
 		default:
-			return fmt.Errorf("CREATE_REPLICATION_SLOT: unrecognised option %q", name)
+			return out, fmt.Errorf("CREATE_REPLICATION_SLOT: unrecognised option %q", name)
 		}
 	}
-	return nil
+	return out, nil
 }
 
 // currentTimeline is the timeline the server is writing WAL on — the WAL

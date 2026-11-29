@@ -180,6 +180,34 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 			dec.SetStreaming(limitKB*1024, immediate)
 		}
 	}
+	// Two-phase decoding (pgoutput_startup + CreateDecodingContext): on when
+	// the slot already has two_phase, or when the "two_phase" option asks
+	// for it — a subscriber sends the option only on the start that moves
+	// it from pending to enabled, and relies on the slot afterwards. A slot
+	// without two_phase gets it now, two_phase_at = the start point.
+	// M0149-0068a.
+	twoPhaseOpt := false
+	if v, ok := args.Options["two_phase"]; ok {
+		on, perr := parsePgoutputBool(v)
+		if perr != nil {
+			return s.writeStreamingError(w, errcodes.SyntaxError, perr.Error())
+		}
+		proto, _ := strconv.Atoi(strings.TrimSpace(args.Options["proto_version"]))
+		if on && proto < 3 {
+			return s.writeStreamingError(w, errcodes.InvalidParameterValue, fmt.Sprintf("requested proto_version=%d does not support two-phase commit, need %d or higher", proto, 3))
+		}
+		twoPhaseOpt = on
+	}
+	if s.cfg.Slots != nil {
+		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil && (sl.TwoPhase || twoPhaseOpt) {
+			if !sl.TwoPhase {
+				_ = s.cfg.Slots.SetTwoPhase(args.SlotName, true, startSent)
+				sl, _ = s.cfg.Slots.Get(args.SlotName)
+			}
+			plugin.SetTwoPhase(true)
+			dec.SetTwoPhase(true, sl.TwoPhaseAt)
+		}
+	}
 	// pgoutput's "origin" option (parse_output_parameters): with origin =
 	// none, pgoutput_origin_filter skips every transaction that came from
 	// a replication origin, so a bidirectional pair does not loop changes

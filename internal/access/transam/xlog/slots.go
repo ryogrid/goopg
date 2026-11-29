@@ -82,6 +82,13 @@ type Slot struct {
 	// vacuum horizon back, as PG's replication_slot_xmin does. M0149-0077i.
 	Xmin uint64 `json:"xmin,omitempty"`
 
+	// TwoPhase is a logical slot's two-phase decoding flag and TwoPhaseAt
+	// the LSN from which prepared transactions are decoded at their
+	// PREPARE (pg_replication_slots.two_phase / two_phase_at,
+	// ReplicationSlotPersistentData). M0149-0068a.
+	TwoPhase   bool   `json:"two_phase,omitempty"`
+	TwoPhaseAt uint64 `json:"two_phase_at,omitempty"`
+
 	// DatabaseOID is the PG Oid of the database a logical slot is
 	// anchored in (0 = InvalidOid for physical slots). Stored in the
 	// binary state file but not in the JSON fallback format.
@@ -285,6 +292,29 @@ func (s *Slots) AdvanceConfirmedFlushLSN(name string, lsn uint64) error {
 	}
 	if !changed {
 		return nil
+	}
+	return s.writeSlotLocked(slot)
+}
+
+// SetTwoPhase sets a logical slot's two_phase flag; turning it on records
+// at as two_phase_at (CreateDecodingContext enabling two_phase on a slot
+// created without it; ALTER_REPLICATION_SLOT (TWO_PHASE)). Turning it off
+// clears two_phase_at. M0149-0068a.
+func (s *Slots) SetTwoPhase(name string, on bool, at uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slot, ok := s.m[name]
+	if !ok {
+		return ErrSlotNotFound
+	}
+	if slot.TwoPhase == on && (!on || slot.TwoPhaseAt != 0) {
+		return nil
+	}
+	slot.TwoPhase = on
+	if on {
+		slot.TwoPhaseAt = at
+	} else {
+		slot.TwoPhaseAt = 0
 	}
 	return s.writeSlotLocked(slot)
 }

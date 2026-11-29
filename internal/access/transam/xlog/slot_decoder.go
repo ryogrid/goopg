@@ -136,6 +136,9 @@ func (s *SlotDecoder) SetStreaming(limitBytes int64, immediate bool) {
 	s.decoder.SetStreaming(limitBytes, immediate)
 }
 
+// SetTwoPhase is Decoder.SetTwoPhase. M0149-0068a.
+func (s *SlotDecoder) SetTwoPhase(on bool, twoPhaseAt uint64) { s.decoder.SetTwoPhase(on, twoPhaseAt) }
+
 // SetTopLevelResolver is Decoder.SetTopLevelResolver. M0149-0064.
 func (s *SlotDecoder) SetTopLevelResolver(fn func(storage.TransactionID) storage.TransactionID) {
 	s.decoder.SetTopLevelResolver(fn)

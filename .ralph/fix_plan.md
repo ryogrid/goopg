@@ -17662,11 +17662,13 @@ verify each at HEAD when the task starts.
   Upstream: `postgres/src/test/subscription/t/021_twophase.pl` — logical replication of two-phase commit.
   Likely prerequisites \(verify at start\): `two_phase` slots/subscriptions \(pending→enabled states, PG 18 ALTER\), Begin Prepare/Prepare/Commit Prepared/Rollback Prepared, subscriber gid `pg_gid_<subid>_<xid>`.
   - 2026\-11\-29: port TestPort\_Subscription021TwoPhase written, gated by GOOPG\_TAP\_021. All three pairings stop at the first two\-phase step: a goopg subscriber never reaches subtwophasestate e \(two\_phase is not implemented on the subscriber\); a goopg publisher never sends the PREPARE \(no "prepared transactions are disabled" on the PG subscriber\).
-- [ ] **M0149-0068a — goopg publisher decodes two\-phase transactions \(two\_phase slot \+ pgoutput begin\_prepare / prepare / commit\_prepared / rollback\_prepared\)**
+- [x] **M0149-0068a — goopg publisher decodes two\-phase transactions \(two\_phase slot \+ pgoutput begin\_prepare / prepare / commit\_prepared / rollback\_prepared\)**
   Kind: impl
   Parent: M0149-0068
   - Path\-to\-TAP: 021 goopg\-publisher pairing ← walsender two\_phase option \+ decoder PREPARE decoding \+ pgoutput 'b' / 'P' / 'K' / 'r' \+ slot two\_phase / two\_phase\_at \(1 link\).
   - PG: decode.c DecodePrepare / DecodeCommit\(prepared\) / DecodeAbort\(prepared\), reorderbuffer.c ReorderBufferPrepare / ReorderBufferFinishPrepared \(skips a prepare before two\_phase\_at or already sent\), pgoutput.c pgoutput\_begin\_prepare\_txn / prepare / commit\_prepared / rollback\_prepared, proto.c logicalrep\_write\_\*; slot.c two\_phase / two\_phase\_at; walsender CREATE\_REPLICATION\_SLOT \(TWO\_PHASE\), ALTER\_REPLICATION\_SLOT \(TWO\_PHASE\).
+  - 2026\-11\-29 \(done\): xlog twophase\_decode.go \(ApplyPrepareAt / ApplyCommitPreparedAt / ApplyRollbackPreparedAt, ReorderBufferFinishPrepared rules\), pgoutput\_twophase.go \(b / P / K / r\), Slot.TwoPhase / TwoPhaseAt in the PG state file \+ pg\_replication\_slots.two\_phase / two\_phase\_at, CREATE\_REPLICATION\_SLOT \(TWO\_PHASE\), new ALTER\_REPLICATION\_SLOT, walsender two\-phase = slot two\_phase OR option. Fixed on the path: protocol\-created logical slots lost their plugin across a restart \(came back physical\); isLiveForUniqueCheck ignored clog after a restart \(rolled\-back keys blocked re\-insert\); ROLLBACK PREPARED \'\' ran as plain ROLLBACK \(connTxState.isPrepared\). Tests TestDecoderTwoPhase, TestPgOutputTwoPhaseMessages, TestSlotStateKeepsTwoPhase. Design doc 0149\-0068.
+  Movement: yes — tap 021 goopg-publisher-pg18-subscriber FAIL at the first two-phase step → PASS \(goopg-subscriber pairings wait for 0068b\)
 - [ ] **M0149-0068b — goopg subscriber applies two\-phase transactions \(two\_phase option, subtwophasestate p → e, PREPARE / COMMIT / ROLLBACK PREPARED with gid pg\_gid\_<subid>\_<xid>\)**
   Kind: impl
   Parent: M0149-0068

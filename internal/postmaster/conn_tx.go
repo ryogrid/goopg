@@ -72,8 +72,11 @@ type connTxState struct {
 	// of a prepared xact and the pg_prepared_xacts view are deferred.
 	// M0118-0009 (prepared-transactions).
 	preparedGid string
-	tx          transam.Transaction
-	sess        *executor.BasicSession // session state, non-nil when active
+	// isPrepared marks a prepared transaction: an empty gid ('') is a valid
+	// one, so preparedGid alone cannot say. M0149-0068a.
+	isPrepared bool
+	tx         transam.Transaction
+	sess       *executor.BasicSession // session state, non-nil when active
 	// SessCtx is the per-connection session-level mctx (M0107-0001).
 	// Wired by serveConn after creating the session context; stmt-level
 	// contexts are acquired as children in dispatchSimpleQueryViaExecutor.
@@ -520,7 +523,7 @@ func (c *connTxState) wireStatus(afterError bool) libpq.TransactionStatus {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.active || c.preparedGid != "" {
+	if !c.active || c.isPrepared {
 		return libpq.TxStatusIdle
 	}
 	if c.failed || afterError {
@@ -603,7 +606,7 @@ func (c *connTxState) End() {
 	}
 	c.active = false
 	c.failed = false
-	c.preparedGid = ""
+	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
 	c.PendingEnumValues = nil
 	c.PendingEnumRenames = nil
@@ -642,8 +645,15 @@ func (c *connTxState) End() {
 // matching COMMIT/ROLLBACK PREPARED finalises it. M0118-0009.
 func (c *connTxState) MarkPrepared(gid string) {
 	c.mu.Lock()
-	c.preparedGid = gid
+	c.preparedGid, c.isPrepared = gid, true
 	c.mu.Unlock()
+}
+
+// HasPrepared reports whether the connection holds a prepared transaction.
+func (c *connTxState) HasPrepared() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.isPrepared
 }
 
 // PreparedGid returns the gid of the active prepared transaction, or "" when the
@@ -659,7 +669,7 @@ func (c *connTxState) PreparedGid() string {
 // M0118-0009.
 func (c *connTxState) ClearPrepared() {
 	c.mu.Lock()
-	c.preparedGid = ""
+	c.preparedGid, c.isPrepared = "", false
 	c.mu.Unlock()
 }
 
@@ -687,6 +697,7 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 		active:                   true,
 		failed:                   c.failed,
 		preparedGid:              gid,
+		isPrepared:               true,
 		tx:                       newTx,
 		sess:                     c.sess,
 		ProcNum:                  c.ProcNum,
@@ -706,7 +717,7 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 	// identities (left untouched above).
 	c.active = false
 	c.failed = false
-	c.preparedGid = ""
+	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
 	c.sess = nil
 	c.PendingEnumValues = nil
