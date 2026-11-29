@@ -568,3 +568,120 @@ func TestApplyWorkerTwoPhase(t *testing.T) {
 		t.Errorf("rows after the refused prepare = %d, want 1 (its change rolled back)", n)
 	}
 }
+
+// TestApplyWorkerStreamPrepare pins M0149-0069 against PG 18.3's
+// apply_handle_stream_prepare (two_phase with streaming = on / parallel):
+// a transaction streamed in two segments and then stream-prepared becomes
+// a prepared transaction under pg_gid_<subid>_<xid> holding both segments'
+// changes, invisible until commit_prepared; the stream prepare's end_lsn
+// is the applied position. Under streaming = parallel the parallel apply
+// worker prepares the transaction it applied.
+func TestApplyWorkerStreamPrepare(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parallel=%t", parallel), func(t *testing.T) {
+			_, pubCat, pubCleanup := newStorageFixture(t)
+			defer pubCleanup()
+			pubTbl, _ := pubCat.LookupTable(parser.ObjectName{Name: "items"})
+			snap := xlog.BuildCatalogSnapshot(pubCat.(*catalog.InMemory), nil)
+			rel := pubCat.RelFileNode(pubTbl)
+			ins := func(id int) xlog.Change {
+				return xlog.Change{Kind: xlog.ChangeInsert, Rel: rel,
+					NewTuple: wrapAsHeapTuple(t, encodeBodyV0([]any{id, "x"}, []string{"int4", "text"}), 2)}
+			}
+			fw := &frameWriter{}
+			po := xlog.NewPgOutput(snap, fw)
+			po.SetStreaming(true, false)
+			for _, s := range []func() error{
+				func() error { return po.StreamStart(900, true) },
+				func() error { return po.Change(ins(1)) },
+				func() error { return po.StreamStop() },
+				func() error { return po.StreamStart(900, false) },
+				func() error { return po.Change(ins(2)) },
+				func() error { return po.StreamStop() },
+				func() error { return po.StreamPrepare(900, 0x100, 0x120, 1, "gs") },
+				func() error { return po.CommitPrepared(900, 0x200, 0x220, 2, "gs") },
+			} {
+				if err := s(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			subCtx, subCat, subCleanup := newStorageFixture(t)
+			defer subCleanup()
+			subTbl, _ := subCat.LookupTable(parser.ObjectName{Name: "items"})
+			ps := catalog.NewPubSub()
+			sub, err := ps.CreateSubscription("s2pcs", "host=x", []string{"p"}, "s2pcs", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ps.AddSubscriptionRel("s2pcs", subTbl.OID); err != nil {
+				t.Fatal(err)
+			}
+			for _, st := range []string{catalog.SubRelStateDataCopy, catalog.SubRelStateSyncDone, catalog.SubRelStateReady} {
+				if _, err := ps.AdvanceSubscriptionRel("s2pcs", subTbl.OID, st, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hooks := &fakePreparedHooks{max: 10, prepared: map[string]transam.Transaction{}, mgr: subCtx.TxnMgr}
+			w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
+			defer w.SafeRollback()
+			w.SetSubscriptionContext(ps, "s2pcs")
+			w.SetPreparedHooks(hooks)
+			w.SetTwoPhase(true)
+			w.SetStreamingParallel(parallel)
+
+			count := func() int {
+				tx, _ := subCtx.TxnMgr.Begin(0)
+				defer subCtx.TxnMgr.Rollback(tx)
+				snap2, _ := subCtx.TxnMgr.SnapshotFor(tx)
+				sc := NewContext()
+				sc.Pool, sc.Catalog, sc.TxnMgr, sc.Tx, sc.Snap = subCtx.Pool, subCat, subCtx.TxnMgr, tx, snap2
+				scan := newSeqScanOp(&optimizer.SeqScan{Table: subTbl})
+				if err := scan.Open(sc); err != nil {
+					t.Fatal(err)
+				}
+				defer scan.Close()
+				rows, err := drainScan(scan)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return len(rows)
+			}
+			gid := fmt.Sprintf("pg_gid_%d_900", sub.OID)
+			inStream := false
+			for i, f := range fw.frames {
+				m, err := xlog.DecodeMessageInStream(f, inStream, false)
+				if err != nil {
+					t.Fatalf("frame %d (%q): %v", i, f[0], err)
+				}
+				switch m.Kind {
+				case 'S':
+					inStream = true
+				case 'E':
+					inStream = false
+				}
+				lsn, err := w.ApplyMessage(m)
+				if err != nil {
+					t.Fatalf("ApplyMessage(%q): %v", m.Kind, err)
+				}
+				if m.Kind == 'p' {
+					if lsn != 0x120 {
+						t.Errorf("stream prepare applied LSN = %#x, want 0x120", lsn)
+					}
+					if _, ok := hooks.prepared[gid]; !ok {
+						t.Fatalf("after stream prepare: prepared = %v, want %s", hooks.prepared, gid)
+					}
+					if n := count(); n != 0 {
+						t.Errorf("a prepared row is visible before COMMIT PREPARED (%d rows)", n)
+					}
+				}
+			}
+			if n := count(); n != 2 {
+				t.Errorf("rows after commit prepared = %d, want 2 (both segments)", n)
+			}
+			if want := []string{gid + ":true"}; !reflect.DeepEqual(hooks.finished, want) {
+				t.Errorf("finished = %v, want %v", hooks.finished, want)
+			}
+		})
+	}
+}

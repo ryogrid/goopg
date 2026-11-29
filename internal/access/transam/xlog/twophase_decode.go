@@ -38,6 +38,12 @@ type TwoPhasePlugin interface {
 	RollbackPrepared(xid storage.TransactionID, prepareEndLSN, endLSN uint64, prepareTime, rollbackTime int64, gid string) error
 }
 
+// StreamPreparePlugin is stream_prepare_cb: a transaction part of which was
+// streamed is prepared after its last segment. M0149-0069.
+type StreamPreparePlugin interface {
+	StreamPrepare(xid storage.TransactionID, prepareLSN, endLSN uint64, prepareTime int64, gid string) error
+}
+
 // preparedTxn is what the decoder remembers of a decoded PREPARE.
 type preparedTxn struct {
 	start, end uint64
@@ -100,9 +106,35 @@ func (d *Decoder) sendPrepared(tp TwoPhasePlugin, xid storage.TransactionID, inf
 		d.onSent(info.end, restart)
 	}
 	var changes []Change
+	streamed := false
 	if t, ok := d.buf.txns[xid]; ok {
 		changes = foldChanges(t.changes)
 		d.at(t.beginLSN)
+		streamed = t.streamed
+	}
+	if sp, ok := d.plugin.(StreamingPlugin); ok && streamed {
+		// ReorderBufferPrepare of a streamed transaction: the changes
+		// queued since its last segment go out as a final segment, then
+		// stream_prepare. M0149-0069.
+		if spp, ok := d.plugin.(StreamPreparePlugin); ok {
+			if len(changes) > 0 {
+				if err := sp.StreamStart(xid, false); err != nil {
+					return fmt.Errorf("wal: decoder StreamStart(xid=%d): %w", xid, err)
+				}
+				if err := d.sendChanges(xid, changes); err != nil {
+					return err
+				}
+				if err := sp.StreamStop(); err != nil {
+					return fmt.Errorf("wal: decoder StreamStop(xid=%d): %w", xid, err)
+				}
+			}
+			d.at(info.end)
+			if err := spp.StreamPrepare(xid, info.start, info.end, info.time, info.gid); err != nil {
+				return fmt.Errorf("wal: decoder StreamPrepare(xid=%d): %w", xid, err)
+			}
+			d.dropPreparedChanges(xid)
+			return nil
+		}
 	}
 	if err := tp.BeginPrepare(xid, info.start, info.end, info.time, info.gid); err != nil {
 		return fmt.Errorf("wal: decoder BeginPrepare(xid=%d): %w", xid, err)

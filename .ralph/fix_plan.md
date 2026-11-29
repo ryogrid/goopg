@@ -17677,11 +17677,14 @@ verify each at HEAD when the task starts.
   - 2026\-11\-29 \(done\): Subscription.TwoPhaseState \(d / p / e; heap row, reload, both builders\); CREATE two\_phase → p \(copy\_data = false \+ tables → slot TWO\_PHASE \+ e\); ALTER SET two\_phase / failover per CheckAlterSubOption \+ AlterSubscriptionSlot hook \(ALTER\_REPLICATION\_SLOT\); launcher starts with two\_phase \(receiver option, proto ≥ 3\) when p \+ all tables ready and persists e \(PersistSubscription\), restarts a worker started too early; apply b / P / K / r \(applyworker\_twophase.go\) via ApplyPreparedHooks \(postmaster apply\_twophase.go: writePrepareRecord \+ DetachToDedicatedSlot, parked as a recovered prepared xact\); DecodeMessage b / P / K / r; pg\_replication\_origin virtual table. Test TestApplyWorkerTwoPhase.
   - The PG\-publisher → goopg\-subscriber pairing runs to the crash sections, then needs replication\-origin progress \(M0149\-0056d, S2\): after both nodes crash the PG publisher resends from its lazily saved slot position and the subscriber re\-applies \(insert\_exists\). That pairing is skipped unless GOOPG\_TAP\_021 is set.
   Movement: yes — tap 021 all-goopg FAIL → PASS; goopg-publisher-pg18-subscriber stays PASS; pg18-publisher-goopg-subscriber reaches the crash sections \(blocked on M0149-0056d\); 021 no longer gated as a whole
-- [ ] **M0149-0069 — port subscription/t/022_twophase_cascade.pl**
+- [x] **M0149-0069 — port subscription/t/022_twophase_cascade.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/022_twophase_cascade.pl` — cascaded 2PC replication A→B→C.
   Likely prerequisites \(verify at start\): forwarding prepared xacts through an intermediate subscriber/publisher, origin tracking, streaming + 2PC combination.
+  - Path\-to\-TAP: 022 ← stream\_prepare on publisher \(ReorderBufferPrepare of a streamed txn\) and subscriber \(apply\_handle\_stream\_prepare\) \(1 link\). The non\-streaming half passed with no change; the streamed half stopped at "unsupported pgoutput kind 'p'".
+  - 2026\-11\-29 \(done\): xlog sendPrepared sends a final segment \+ `p` for a streamed prepared txn \(StreamPreparePlugin, PgOutput.StreamPrepare\); DecodeMessage reads `p` and ORIGIN `O`; apply worker applyStreamPrepare \(leader spool replay → applyPrepare; parallel worker `p` arm, worker inherits prepared hooks \+ two\_phase\); `O` accepted. Tests TestDecoderStreamPrepare, TestPgOutputTwoPhaseMessages stream\_prepare row, TestApplyWorkerStreamPrepare. Ledger row 2026\-11\-29 M0149\-0069 \(publisher never sends `O`; `O` outside a txn not an error\). Design doc 0149\-0068 §M0149\-0069.
+  Movement: yes — tap 022 not\-tried → PASS on all three cascades \(all\-goopg, goopg\-B\-pg18\-A\-C, pg18\-B\-goopg\-A\-C\)
 - [ ] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none

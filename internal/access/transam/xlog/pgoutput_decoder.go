@@ -146,8 +146,22 @@ func DecodeMessage(payload []byte) (*DecodedMessage, error) {
 		out.CommitTime = ts
 		out.XID = storage.TransactionID(xid)
 		return out, nil
-	case pgoBeginPrepare, pgoPrepare, pgoCommitPrepared, pgoRollbackPrepared:
+	case pgoBeginPrepare, pgoPrepare, pgoCommitPrepared, pgoRollbackPrepared, pgoStreamPrepare:
 		return decodeTwoPhaseMessage(r, out)
+	case pgoOrigin:
+		// ORIGIN (logicalrep_write_origin): origin_lsn, origin name — sent
+		// before the changes of a transaction that came from a
+		// replication origin. M0149-0069.
+		lsn, err := r.u64()
+		if err != nil {
+			return nil, err
+		}
+		name, err := r.cstring()
+		if err != nil {
+			return nil, err
+		}
+		out.MessageLSN, out.MessagePrefix = lsn, name
+		return out, nil
 	case pgoCommit:
 		// kind | flags(1) | commit_lsn(8) | end_lsn(8) | commit_time(8) = 26
 		if _, err := r.u8(); err != nil {
@@ -637,7 +651,7 @@ func decodeTwoPhaseMessage(r *reader, out *DecodedMessage) (*DecodedMessage, err
 	}
 	out.XID, out.GID = storage.TransactionID(xid), gid
 	switch out.Kind {
-	case pgoBeginPrepare, pgoPrepare:
+	case pgoBeginPrepare, pgoPrepare, pgoStreamPrepare:
 		out.PrepareLSN, out.EndLSN, out.PrepareTime = lsns[0], lsns[1], t1
 	case pgoCommitPrepared:
 		out.CommitLSN, out.EndLSN, out.CommitTime = lsns[0], lsns[1], t1

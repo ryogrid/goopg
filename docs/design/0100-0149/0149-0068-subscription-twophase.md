@@ -77,12 +77,36 @@ TwoPhaseTransactionGid\), tablesync.c \(process\_syncing\_tables\_for\_apply res
 
 Tests: TestApplyWorkerTwoPhase.
 
+## M0149\-0069: two\-phase with streaming \(022\_twophase\_cascade\)
+
+022 runs two\-phase through a cascade A → B → C. Its second half sets `streaming = on` with
+`logical_decoding_work_mem = 64kB`, so a large prepared transaction is streamed before its PREPARE.
+
+- **Publisher** \(`twophase_decode.go` `sendPrepared`\). A prepared transaction that was already streamed
+  \(ReorderBufferPrepare of an `rbtxn_is_streamed` transaction\) does not get `b` / changes / `P`. The changes queued
+  since its last segment go out as one more segment, and then `stream_prepare` `p`. `PgOutput.StreamPrepare` writes
+  it with the same layout as `P` \(logicalrep\_write\_prepare\_common\). The plugin opts in through
+  `StreamPreparePlugin`. A transaction that was never streamed still gets `b` / `P`. COMMIT / ROLLBACK PREPARED are
+  unchanged.
+- **Subscriber** \(`applyStreamPrepare`\). The `p` handler is apply\_handle\_stream\_prepare. On the leader, the
+  spool replays as one transaction and then goes through the same `applyPrepare` as `P`. Under
+  `streaming = parallel`, the parallel apply worker prepares the transaction it applied. The worker now inherits the
+  leader's `ApplyPreparedHooks` and its two\_phase flag. The applied position is the prepare's end\_lsn.
+- **ORIGIN `O`** \(apply\_handle\_origin\). A PG node in the middle of the cascade sends it before forwarded
+  changes. The decoder reads it; the apply worker accepts it and applies nothing.
+
+Tests: TestDecoderStreamPrepare, TestPgOutputTwoPhaseMessages \(stream\_prepare row\), TestApplyWorkerStreamPrepare
+\(serial and parallel\). TAP: TestPort\_Subscription022TwoPhaseCascade passes on all three cascades.
+
+Ledgered: the goopg publisher never sends `O`; `O` outside a transaction is not an error; a streamed prepare before
+two\_phase\_at is untested.
+
 ## Open
 
 - **M0149\-0056d** \(S2, owner placement\): goopg has no replication\-origin progress. After a crash, a PG publisher
   resends what the goopg subscriber already applied. This blocks 021's PG\-publisher pairing.
 - Ledger 2026\-11\-29:
-  - stream\_prepare \(a streamed transaction that is then prepared\) is not sent;
+  - stream\_prepare: sent since M0149\-0069;
   - prepared transactions are not origin\-filtered;
   - FAILOVER is parsed but not stored;
   - subscriber: ALTER SET two\_phase does not check for a still\-running worker; a re\-sent prepare whose gid

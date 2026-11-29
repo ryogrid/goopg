@@ -14,6 +14,8 @@ const (
 	pgoPrepare          = 'P'
 	pgoCommitPrepared   = 'K'
 	pgoRollbackPrepared = 'r'
+	pgoStreamPrepare    = 'p'
+	pgoOrigin           = 'O'
 )
 
 // SetTwoPhase sets pgoutput's "two_phase" option.
@@ -67,6 +69,20 @@ func (p *PgOutput) RollbackPrepared(xid storage.TransactionID, prepareEndLSN, en
 	buf = appendUint64(buf, endLSN)
 	buf = appendUint64(buf, uint64(prepareTime))
 	buf = appendUint64(buf, uint64(rollbackTime))
+	buf = appendUint32(buf, uint32(xid))
+	buf = appendCString(buf, gid)
+	_, err := p.w.Write(buf)
+	return err
+}
+
+// StreamPrepare is 'p' flags prepare_lsn end_lsn prepare_time xid gid
+// (logicalrep_write_stream_prepare): a streamed transaction is prepared.
+func (p *PgOutput) StreamPrepare(xid storage.TransactionID, prepareLSN, endLSN uint64, prepareTime int64, gid string) error {
+	buf := make([]byte, 0, 31+len(gid))
+	buf = append(buf, pgoStreamPrepare, 0)
+	buf = appendUint64(buf, prepareLSN)
+	buf = appendUint64(buf, endLSN)
+	buf = appendUint64(buf, uint64(prepareTime))
 	buf = appendUint32(buf, uint32(xid))
 	buf = appendCString(buf, gid)
 	_, err := p.w.Write(buf)

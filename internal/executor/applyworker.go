@@ -240,6 +240,16 @@ func (w *ApplyWorker) ApplyMessage(m *xlog.DecodedMessage) (uint64, error) {
 		// transaction; end_lsn is the applied position. M0149-0063b.
 		commitLSN = m.EndLSN
 		err = w.applyStreamCommit(m)
+	case 'p':
+		// apply_handle_stream_prepare (two_phase with streaming): the
+		// prepare's end_lsn is the applied position. M0149-0069.
+		commitLSN = m.EndLSN
+		err = w.applyStreamPrepare(m)
+	case 'O':
+		// ORIGIN (apply_handle_origin): the transaction's changes came to
+		// the publisher from a replication origin. PG only checks that it
+		// arrives inside a transaction; nothing is applied.
+		err = nil
 	case 'B':
 		err = w.applyBegin(m)
 	case 'b':

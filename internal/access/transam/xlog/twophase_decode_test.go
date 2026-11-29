@@ -131,6 +131,10 @@ func TestPgOutputTwoPhaseMessages(t *testing.T) {
 			cat([]byte{'K', 0}, be(8, 0x40), be(8, 0x50), be(8, 0x60), be(4, 7), gid)},
 		{"rollback_prepared", func() error { return p.RollbackPrepared(7, 0x20, 0x50, 0x30, 0x60, "g1") },
 			cat([]byte{'r', 0}, be(8, 0x20), be(8, 0x50), be(8, 0x30), be(8, 0x60), be(4, 7), gid)},
+		// logicalrep_write_stream_prepare: logicalrep_write_prepare_common
+		// with LOGICAL_REP_MSG_STREAM_PREPARE. M0149-0069.
+		{"stream_prepare", func() error { return p.StreamPrepare(7, 0x10, 0x20, 0x30, "g1") },
+			cat([]byte{'p', 0}, be(8, 0x10), be(8, 0x20), be(8, 0x30), be(4, 7), gid)},
 	} {
 		buf.Reset()
 		if err := tc.emit(); err != nil {
@@ -153,5 +157,74 @@ func TestSlotStateKeepsTwoPhase(t *testing.T) {
 	}
 	if !out.TwoPhase || out.TwoPhaseAt != 0x150 || out.Kind != SlotLogical || out.Plugin != "pgoutput" {
 		t.Errorf("round trip = %+v", out)
+	}
+}
+
+// streamTwoPhaseRecorder streams and decodes prepared transactions.
+type streamTwoPhaseRecorder struct{ streamRecorder }
+
+func (p *streamTwoPhaseRecorder) BeginPrepare(xid storage.TransactionID, prepareLSN, endLSN uint64, prepareTime int64, gid string) error {
+	p.calls = append(p.calls, "BeginPrepare("+gid+")")
+	return nil
+}
+func (p *streamTwoPhaseRecorder) Prepare(xid storage.TransactionID, prepareLSN, endLSN uint64, prepareTime int64, gid string) error {
+	p.calls = append(p.calls, "Prepare("+gid+")")
+	return nil
+}
+func (p *streamTwoPhaseRecorder) CommitPrepared(xid storage.TransactionID, commitLSN, endLSN uint64, commitTime int64, gid string) error {
+	p.calls = append(p.calls, "CommitPrepared("+gid+")")
+	return nil
+}
+func (p *streamTwoPhaseRecorder) RollbackPrepared(xid storage.TransactionID, prepareEndLSN, endLSN uint64, prepareTime, rollbackTime int64, gid string) error {
+	p.calls = append(p.calls, "RollbackPrepared("+gid+")")
+	return nil
+}
+func (p *streamTwoPhaseRecorder) StreamPrepare(xid storage.TransactionID, prepareLSN, endLSN uint64, prepareTime int64, gid string) error {
+	p.calls = append(p.calls, "StreamPrepare("+gid+")")
+	return nil
+}
+
+// TestDecoderStreamPrepare pins M0149-0069 against PG 18.3's
+// ReorderBufferPrepare of a streamed transaction (stream_prepare_cb): a
+// prepared transaction that was streamed sends the changes queued since
+// its last segment as a final segment and then stream_prepare — not
+// begin_prepare / prepare — and its COMMIT PREPARED is still
+// commit_prepared. A prepared transaction that was never streamed keeps
+// begin_prepare / prepare.
+func TestDecoderStreamPrepare(t *testing.T) {
+	rel := storage.RelFileNode{DBOid: 1, RelOid: 16800}
+	ins := func(lsn uint64) Change {
+		return Change{Kind: ChangeInsert, LSN: lsn, Rel: rel, NewTuple: bytes.Repeat([]byte{1}, 100)}
+	}
+	limit := 2 * changeSize(ins(0))
+
+	p := &streamTwoPhaseRecorder{}
+	d := NewDecoder(p)
+	d.SetTwoPhase(true, 10)
+	d.SetStreaming(limit, false)
+	d.ApplyChange(50, ins(100))
+	d.ApplyChange(50, ins(110)) // over the limit: streamed
+	d.ApplyChange(50, ins(120))
+	if err := d.takeStreamErr(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ApplyPrepareAt(50, nil, "g", 200, 240, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ApplyCommitPreparedAt(50, nil, 300, 340, 2); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"StreamStart(first)", "Change", "Change", "StreamStop", "StreamStart", "Change", "StreamStop", "StreamPrepare(g)", "CommitPrepared(g)"}
+	if !reflect.DeepEqual(p.calls, want) {
+		t.Errorf("streamed prepare: calls = %v\nwant %v", p.calls, want)
+	}
+
+	p.calls = nil
+	d.ApplyChange(51, ins(400))
+	if err := d.ApplyPrepareAt(51, nil, "h", 500, 540, 3); err != nil {
+		t.Fatal(err)
+	}
+	if want = []string{"BeginPrepare(h)", "Change", "Prepare(h)"}; !reflect.DeepEqual(p.calls, want) {
+		t.Errorf("small prepared transaction: calls = %v, want %v", p.calls, want)
 	}
 }

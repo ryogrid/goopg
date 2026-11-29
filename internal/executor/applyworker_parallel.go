@@ -112,6 +112,7 @@ func (w *ApplyWorker) startParallelWorker(xid storage.TransactionID) *paWorker {
 	child.pubsub, child.subName = w.pubsub, w.subName
 	child.ownerSuperuser, child.ownerSuperuserKnown = w.ownerSuperuser, w.ownerSuperuserKnown
 	child.logger = w.logger
+	child.prepared, child.twoPhase = w.prepared, w.twoPhase
 	for oid, r := range w.relations {
 		cp := *r
 		child.relations[oid] = &cp
@@ -176,7 +177,7 @@ func (pa *paWorker) run() {
 			break
 		}
 		if failed != nil {
-			if m.Kind == 'c' || (m.Kind == 'A' && (m.SubXID == 0 || m.SubXID == m.XID)) {
+			if m.Kind == 'c' || m.Kind == 'p' || (m.Kind == 'A' && (m.SubXID == 0 || m.SubXID == m.XID)) {
 				finish(failed)
 				return
 			}
@@ -211,6 +212,34 @@ func (pa *paWorker) run() {
 			err := w.applyCommit(&xlog.DecodedMessage{Kind: 'C', CommitLSN: m.CommitLSN, EndLSN: m.EndLSN, CommitTime: m.CommitTime})
 			if err == nil {
 				w.log().Debug("finished processing the STREAM COMMIT command")
+			}
+			pa.out <- err
+			return
+		case 'p':
+			// apply_handle_stream_prepare in a parallel apply worker
+			// (TRANS_PARALLEL_APPLY): the transaction it has applied is
+			// prepared under its gid. M0149-0069.
+			if !w.inXact {
+				if err := w.applyBegin(&xlog.DecodedMessage{Kind: 'B', XID: pa.xid, CommitLSN: m.PrepareLSN, CommitTime: m.PrepareTime}); err != nil {
+					finish(err)
+					return
+				}
+			}
+			for _, dm := range pa.pending {
+				var err error
+				if dm.Kind == 'A' {
+					err = pa.rollbackSubxact(dm.SubXID)
+				} else {
+					err = pa.apply(dm)
+				}
+				if err != nil {
+					finish(err)
+					return
+				}
+			}
+			err := w.applyPrepare(m)
+			if err == nil {
+				w.log().Debug("finished processing the STREAM PREPARE command")
 			}
 			pa.out <- err
 			return

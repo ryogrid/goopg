@@ -137,6 +137,36 @@ func (w *ApplyWorker) applyStreamCommit(m *xlog.DecodedMessage) error {
 	return w.applyCommit(&xlog.DecodedMessage{Kind: 'C', CommitLSN: m.CommitLSN, EndLSN: m.EndLSN, CommitTime: m.CommitTime})
 }
 
+// applyStreamPrepare is apply_handle_stream_prepare: a streamed
+// transaction is prepared after its last segment — its spool replays as
+// one transaction (apply_spooled_messages), which then becomes a prepared
+// transaction under its gid (apply_handle_prepare_internal). M0149-0069.
+func (w *ApplyWorker) applyStreamPrepare(m *xlog.DecodedMessage) error {
+	if w.inStream {
+		return fmt.Errorf("applyworker: STREAM PREPARE message without STREAM STOP")
+	}
+	if pa := w.paWorkers[m.XID]; pa != nil {
+		// TRANS_LEADER_SEND_TO_PARALLEL: the worker prepares.
+		delete(w.streams, m.XID)
+		return w.finishParallel(pa, m)
+	}
+	spool := w.streams[m.XID]
+	delete(w.streams, m.XID)
+	if err := w.applyBegin(&xlog.DecodedMessage{Kind: 'B', XID: m.XID, CommitLSN: m.PrepareLSN, CommitTime: m.PrepareTime}); err != nil {
+		return err
+	}
+	for _, c := range spool {
+		dm, err := xlog.DecodeMessage(c.raw)
+		if err != nil {
+			return fmt.Errorf("applyworker: spooled stream change: %w", err)
+		}
+		if _, err := w.ApplyMessage(dm); err != nil {
+			return err
+		}
+	}
+	return w.applyPrepare(m)
+}
+
 // ResetStreams forgets every partly received streamed transaction: a
 // worker that restarts or reconnects receives them again from their first
 // segment (PG removes the worker's stream files when it exits).
