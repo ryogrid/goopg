@@ -17571,12 +17571,13 @@ verify each at HEAD when the task starts.
     - Path\-to\-TAP: 030 all\-goopg catch\-up after node B's DELETE ← apply UPDATE leaves no ctid chain, so B's waiting RC DELETE skipped the new version \(1 link\).
   - Tests: TestCommitOriginIsFilteredByOrigin, TestSubscriptionOriginOption, TestPartitionTreeCorrelatedAndLateralUnderJoin, TestApplyUpdateLinksCtidChain \(fails without the stamp\). Design doc 0149\-0062.
   Movement: yes — tap 030 not\-tried → port \(3 pairings x 3 runs PASS\)
-- [ ] **M0149-0063 — port subscription/t/015_stream.pl**
+- [x] **M0149-0063 — port subscription/t/015_stream.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/015_stream.pl` — streaming of a large in-progress transaction.
   Likely prerequisites \(verify at start\): `logical_decoding_work_mem` spill \(PG `xid-*.spill` files\), pgoutput Stream Start/Stop/Commit/Abort, `streaming = on|parallel` incl. parallel apply workers, `debug_logical_replication_streaming`.
   - 2026\-11\-28: port written \(TestPort\_Subscription015Stream, gated by GOOPG\_TAP\_015\). After 0063a the goopg\-publisher → PG\-subscriber pairing PASSES; the two goopg\-subscriber pairings stop at the first parallel\-apply log check \(015 line 251\).
+  - 2026\-11\-29 \(done\): after 0063c all three pairings PASS; the GOOPG\_TAP\_015 gate is removed and the inventory row is `port`.
 - [x] **M0149-0063a — publisher streams large in\-progress transactions; bytea text / binary in pgoutput**
   Kind: impl
   Parent: M0149-0063
@@ -17589,10 +17590,12 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 015 goopg\-subscriber pairings ← receiver requests streaming \+ apply decodes S/E/c/A and xid\-prefixed changes \(1 link\). Buffer per xid, apply at stream commit, discard at stream abort.
   - 2026\-11\-28 \(done\): Subscription.Streaming \(substream; CREATE default p, ALTER, heap row, reload, both virtual\-view builders — suborigin fixed there too\); receiver sends streaming at proto 2/4 and decodes with xlog.DecodeMessageInStream; apply worker spools segment changes per xid and replays at stream commit, discards at stream abort \(applyworker\_stream.go\). Verified live: PG 18 publisher at 64kB streams a 5000\-row txn \(stream\_txns=1\), rows match. Test TestApplyWorkerAppliesStreamedTransactions.
   Movement: yes — tap 015 goopg-subscriber pairings: streaming = on data checks now exercised by real streams (still stop at 251, the parallel DEBUG lines of 0063c)
-- [ ] **M0149-0063c — parallel apply \(streaming = parallel\) with PG's DEBUG lines and deadlock detection**
+- [x] **M0149-0063c — parallel apply \(streaming = parallel\) with PG's DEBUG lines and deadlock detection**
   Kind: impl
   Parent: M0149-0063
   - Path\-to\-TAP: 015 line 251 "finished processing the STREAM COMMIT command" / "applied N changes in the streaming chunk" / "deadlock detected" ← parallel apply worker per streamed xid \(applyparallelworker.c\) \(1 link, after 0063b\).
+  - 2026\-11\-29 \(done\): applyworker\_parallel.go — goroutine parallel apply worker per streamed xid \(max\_parallel\_apply\_workers\_per\_subscription GUC\), DEBUG "applied N changes in the streaming chunk" / "finished processing the STREAM COMMIT \(ABORT\) command", partial serialization on a full queue and under debug\_logical\_replication\_streaming = immediate; uniqueCheckWithWait and the apply insert join the wait\-for graph, leader = pseudo node, cycles give 40P01. Tests TestApplyWorkerParallelAppliesStreamedTransactions, TestApplyWorkerParallelDeadlockDetected. Ledger: subxact rollback in a parallel worker \(016/018\), deadlock\_timeout/victim choice, pg\_stat\_subscription worker rows.
+  Movement: yes — tap 015 goopg-subscriber pairings: stop at 251 → PASS \(all three pairings PASS, gate removed\)
 - [ ] **M0149-0064 — port subscription/t/016_stream_subxact.pl**
   Kind: impl
   Parent: none

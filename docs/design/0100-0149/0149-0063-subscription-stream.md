@@ -80,11 +80,50 @@ Every goopg subscription now asks for streaming by default, as PG 18's do. A PG 
 
 Test: TestApplyWorkerAppliesStreamedTransactions.
 
-## Open
+## Landed — M0149\-0063c \(parallel apply, streaming = parallel\)
 
-- **0063c.** Parallel apply \(streaming = parallel\):
-  - a parallel apply worker per streamed transaction;
-  - the DEBUG lines 015 waits for \("finished processing the STREAM COMMIT command", "applied N changes in the
-    streaming chunk"\);
-  - deadlock detection between the leader and workers;
-  - immediate\-mode serialization to files.
+Mirrors `postgres/src/backend/replication/logical/applyparallelworker.c`; code in
+`internal/executor/applyworker_parallel.go`.
+
+- At a stream's first segment the leader starts a parallel apply worker \(pa\_allocate\_worker\) when the
+  subscription is `streaming = parallel`, fewer than `max_parallel_apply_workers_per_subscription` \(new GUC,
+  PGC\_SIGHUP, default 2\) run, and `debug_logical_replication_streaming` is not `immediate`.
+  - goopg's worker is a goroutine with its own `ApplyWorker` \(a copy of the leader's relation map\), fed by a
+    buffered channel \(PG: a background worker and a shm\_mq\).
+  - Otherwise the leader spools the stream as in 0063b \(TRANS\_LEADER\_SERIALIZE\).
+- The worker applies each change as it arrives, in its own open transaction, and at each stream stop logs
+  DEBUG1 "applied N changes in the streaming chunk".
+- At stream commit \(abort\) the leader forwards the message and waits for the worker
+  \(pa\_wait\_for\_xact\_finish\); the worker commits \(rolls back\) and logs "finished processing the STREAM
+  COMMIT \(ABORT\) command". Commits stay in publisher order.
+- A full worker queue switches to partial serialization \(pa\_switch\_to\_partial\_serialize\): the leader logs
+  "logical replication apply worker will serialize the remaining changes of remote transaction %u to a file" and
+  keeps the rest of the stream in memory; the worker replays it at stream commit. `immediate` mode logs the same
+  line and serializes the whole stream.
+- Deadlocks. PG detects them on the heavyweight locks a leader and its workers take \(the stream lock, the
+  transaction lock, XactLockTableWait\). goopg puts the equivalent edges in its wait\-for graph
+  \(`waitForGraph`, `operators_storage.go`\):
+  - `uniqueCheckWithWait` \(\_bt\_check\_unique → XactLockTableWait\) now registers its wait, so any two
+    transactions waiting on each other's uncommitted unique keys get 40P01 "deadlock detected" instead of
+    waiting forever. This applies to ordinary sessions too.
+  - The apply insert first waits for in\-progress inserters of the same key \(`applyWaitForUniqueInserters`,
+    as FindConflictTuple does\), then re\-snapshots before it looks for conflicts.
+  - The leader is a pseudo node \(`registerWFGPseudo`\) whose edge is resolved on demand: to the worker it is
+    finishing, else to its own open transaction. An idle worker with an open transaction waits on that node; a
+    leader finishing a worker waits on the worker's xid. `registerWFGFeedingCheckCycle` ignores the one edge that
+    is not a real wait \(the leader about to hand that very worker its next message\).
+  - Both 015 deadlocks \(leader vs worker, worker vs worker\) are reported as `ERROR:  deadlock detected` in the
+    subscriber log; the worker restarts, and once the unique index is dropped the transactions apply.
+
+`TestPort_Subscription015Stream` passes in all three pairings and is no longer gated.
+
+Tests: TestApplyWorkerParallelAppliesStreamedTransactions, TestApplyWorkerParallelDeadlockDetected.
+
+## Open \(ledger rows, 2026\-11\-29\)
+
+- A parallel worker cannot roll back a subtransaction \(pa\_stream\_abort's savepoints\); it fails the
+  transaction instead. Needed by 016 / 018.
+- goopg detects a cycle the moment it closes, not after `deadlock_timeout`, and the victim is the waiter that
+  closes it; PG's victim choice can differ.
+- Parallel workers do not appear in `pg_stat_subscription` \(PG: a row with `leader_pid`\), and partial
+  serialization keeps memory rather than writing a file under `pg_logical/`.

@@ -1,11 +1,17 @@
 package executor
 
 import (
+	"bytes"
+	"errors"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -21,6 +27,31 @@ import (
 // back the way the receiver reads them (DecodeMessageInStream with the
 // stream state tracked across messages).
 func TestApplyWorkerAppliesStreamedTransactions(t *testing.T) {
+	runStreamApply(t, false)
+}
+
+// TestApplyWorkerParallelAppliesStreamedTransactions is the streaming =
+// parallel twin (M0149-0063c, applyparallelworker.c): each streamed
+// transaction goes to a parallel apply worker that applies its changes as
+// the segments arrive, in its own (uncommitted) transaction, and commits
+// at the stream commit; the results match the spooled path, and the
+// worker logs PG's DEBUG1 lines ("applied N changes in the streaming
+// chunk", "finished processing the STREAM COMMIT / ABORT command").
+func TestApplyWorkerParallelAppliesStreamedTransactions(t *testing.T) {
+	logs := runStreamApply(t, true)
+	for _, want := range []string{
+		"applied 1 changes in the streaming chunk",
+		"finished processing the STREAM ABORT command",
+		"finished processing the STREAM COMMIT command",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("parallel apply log lacks %q:\n%s", want, logs)
+		}
+	}
+}
+
+func runStreamApply(t *testing.T, parallel bool) string {
+	t.Helper()
 	_, pubCat, pubCleanup := newStorageFixture(t)
 	defer pubCleanup()
 	pubTbl, _ := pubCat.LookupTable(parser.ObjectName{Name: "items"})
@@ -68,6 +99,9 @@ func TestApplyWorkerAppliesStreamedTransactions(t *testing.T) {
 	subTbl, _ := subCat.LookupTable(parser.ObjectName{Name: "items"})
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
 	defer w.SafeRollback()
+	var logBuf bytes.Buffer
+	w.SetLogger(slog.New(slog.NewTextHandler(&syncWriter{w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	w.SetStreamingParallel(parallel)
 
 	count := func() string {
 		tx, _ := subCtx.TxnMgr.Begin(0)
@@ -129,6 +163,19 @@ func TestApplyWorkerAppliesStreamedTransactions(t *testing.T) {
 	if commitLSN != 0x200 {
 		t.Errorf("stream commit LSN = %#x, want 0x200", commitLSN)
 	}
+	return logBuf.String()
+}
+
+// syncWriter serialises writes from the leader and parallel workers.
+type syncWriter struct {
+	mu sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }
 
 // frameWriter records each Write as one frame.
@@ -140,4 +187,109 @@ type frameWriter struct {
 func (f *frameWriter) Write(p []byte) (int, error) {
 	f.frames = append(f.frames, append([]byte(nil), p...))
 	return len(p), nil
+}
+
+// TestApplyWorkerParallelDeadlockDetected pins M0149-0063c's first 015
+// deadlock against PG 18.3 (applyparallelworker.c, the "deadlock between
+// the leader and a parallel apply worker" case): a parallel worker holds a
+// streamed transaction's uncommitted row and waits for the leader's next
+// message, while the leader applies another transaction inserting the
+// same unique key and so waits for the worker. That is a cycle; the leader
+// reports "deadlock detected" (40P01) instead of waiting forever — before
+// the apply insert waited on no in-progress inserter at all and the two
+// transactions both committed the key.
+func TestApplyWorkerParallelDeadlockDetected(t *testing.T) {
+	_, pubCat, pubCleanup := newStorageFixture(t)
+	defer pubCleanup()
+	pubTbl, _ := pubCat.LookupTable(parser.ObjectName{Name: "items"})
+	snap := xlog.BuildCatalogSnapshot(pubCat.(*catalog.InMemory), nil)
+	rel := pubCat.RelFileNode(pubTbl)
+	tuple := func(id int, label string) []byte {
+		return wrapAsHeapTuple(t, encodeBodyV0([]any{id, label}, []string{"int4", "text"}), 2)
+	}
+	fw := &frameWriter{}
+	po := xlog.NewPgOutput(snap, fw)
+	po.SetStreaming(true, true)
+	for _, s := range []func() error{
+		func() error { return po.StreamStart(600, true) },
+		func() error {
+			return po.Change(xlog.Change{Kind: xlog.ChangeInsert, Rel: rel, NewTuple: tuple(1, "streamed")})
+		},
+		func() error { return po.StreamStop() },
+	} {
+		if err := s(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	streamFrames := len(fw.frames)
+	for _, s := range []func() error{
+		func() error { return po.Begin(601, 0x300) },
+		func() error {
+			return po.Change(xlog.Change{Kind: xlog.ChangeInsert, Rel: rel, NewTuple: tuple(1, "plain")})
+		},
+	} {
+		if err := s(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	subCtx, subCat, subCleanup := newStorageFixture(t)
+	defer subCleanup()
+	if err := runDDL(t, subCtx, "CREATE UNIQUE INDEX items_id_key ON items (id)"); err != nil {
+		t.Fatal(err)
+	}
+	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
+	defer w.SafeRollback()
+	w.SetStreamingParallel(true)
+
+	inStream := false
+	apply := func(f []byte) error {
+		m, err := xlog.DecodeMessageInStream(f, inStream, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch m.Kind {
+		case 'S':
+			inStream = true
+		case 'E':
+			inStream = false
+		}
+		_, err = w.ApplyMessage(m)
+		return err
+	}
+	for _, f := range fw.frames[:streamFrames] {
+		if err := apply(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Wait until the worker applied the chunk and waits for the leader
+	// (015 waits for "applied N changes in the streaming chunk").
+	pa := w.paWorkers[600]
+	if pa == nil {
+		t.Fatal("no parallel apply worker for the streamed transaction")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		xid := w.txnMgr.XIDOfHandle(transam.TxnHandle(pa.handle.Load()))
+		wfgMu.Lock()
+		_, idle := waitForGraph[xid]
+		wfgMu.Unlock()
+		if xid != 0 && idle {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the parallel worker never went idle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	var err error
+	for _, f := range fw.frames[streamFrames:] {
+		if err = apply(f); err != nil {
+			break
+		}
+	}
+	var ee *ExecError
+	if !errors.As(err, &ee) || ee.Code != "40P01" || ee.Message != "deadlock detected" {
+		t.Fatalf("leader's conflicting insert: err = %v, want 40P01 deadlock detected", err)
+	}
 }

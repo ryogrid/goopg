@@ -31,6 +31,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/goopg/goopg/internal/access/transam"
@@ -50,6 +51,17 @@ type ApplyWorker struct {
 	inStream  bool
 	streamXid storage.TransactionID
 	streams   map[storage.TransactionID][]spooledChange
+	// Parallel apply (applyworker_parallel.go, M0149-0063c): streaming =
+	// parallel hands streamed transactions to paWorkers.
+	parallel  bool
+	setting   func(name string) (string, bool)
+	paWorkers map[storage.TransactionID]*paWorker
+	// leaderHandle (the open transaction's handle) and finishing (the
+	// parallel worker being waited for) let wfgNode, this worker's pseudo
+	// node in the wait-for graph, name what the worker is waiting on.
+	leaderHandle atomic.Uint64
+	finishing    atomic.Pointer[paWorker]
+	wfgNode      storage.TransactionID
 
 	cat    catalog.Catalog
 	pool   *storage.Pool
@@ -284,6 +296,7 @@ func (w *ApplyWorker) applyBegin(m *xlog.DecodedMessage) error {
 		// state consistent before opening the new one.
 		_ = w.txnMgr.Rollback(w.currentTx)
 		w.inXact = false
+		w.leaderHandle.Store(0)
 	}
 	if err := w.applyCheckOwnerSuperuser(); err != nil {
 		return err
@@ -293,6 +306,7 @@ func (w *ApplyWorker) applyBegin(m *xlog.DecodedMessage) error {
 		return fmt.Errorf("applyworker: begin txn (xid=%d): %w", m.XID, err)
 	}
 	w.currentTx = tx
+	w.leaderHandle.Store(uint64(tx.Handle))
 	w.inXact = true
 	// replorigin_session_origin: the apply worker's transactions carry
 	// its subscription's replication origin into their commit
@@ -463,6 +477,13 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	rel := w.cat.RelFileNode(tgt)
 	// insert_exists / multiple_unique_conflicts (CheckAndReportConflict).
 	// M0149-0056a.
+	// FindConflictTuple waits for an in-progress inserter of the same key
+	// (XactLockTableWait) — another apply transaction, e.g. a parallel
+	// apply worker's — before deciding, so a conflict is never missed
+	// while that transaction is open. M0149-0063c.
+	if err := applyWaitForUniqueInserters(ctx, tgt, row); err != nil {
+		return err
+	}
 	conflicts, err := applyFindConflicts(ctx, rel, tgt, tgt.Columns, row, nil)
 	if err != nil {
 		return err
@@ -1010,6 +1031,7 @@ func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
 			return fmt.Errorf("applyworker: commit (commit_lsn=%d): %w", m.CommitLSN, err)
 		}
 		w.inXact = false
+		w.leaderHandle.Store(0)
 		w.currentTx = transam.Transaction{}
 	}
 	// (Idle commit with no Begin observed — v0 pgoutput can emit
@@ -1247,6 +1269,7 @@ func (w *ApplyWorker) SafeRollback() {
 	if w.inXact {
 		_ = w.txnMgr.Rollback(w.currentTx)
 		w.inXact = false
+		w.leaderHandle.Store(0)
 		w.currentTx = transam.Transaction{}
 	}
 }

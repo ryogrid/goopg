@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -32,9 +31,6 @@ import (
 func TestPort_Subscription015Stream(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subscription TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_015") == "" {
-		t.Skip("015 port is not passing yet (M0149-0063); set GOOPG_TAP_015=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)
@@ -180,7 +176,7 @@ func runSubscriptionStream(t *testing.T, nodePublisher, nodeSubscriber *tapnode.
 		}
 		for _, n := range []*tapnode.Node{nodeSubscriber, nodePublisher} {
 			for _, l := range strings.Split(fileTail(n.LogPath(), 2000), "\n") {
-				if strings.Contains(l, "ERROR") || strings.Contains(l, "FATAL") || strings.Contains(l, "level=ERROR") || strings.Contains(l, "level=WARN") || strings.Contains(l, "decoder run failed") {
+				if strings.Contains(l, "ERROR") || strings.Contains(l, "FATAL") || strings.Contains(l, "level=ERROR") || strings.Contains(l, "level=WARN") || strings.Contains(l, "decoder run failed") || strings.Contains(l, "panic") || strings.Contains(l, "goroutine ") || strings.Contains(l, ".go:") {
 					t.Log(n.Name() + " log| " + l)
 				}
 			}

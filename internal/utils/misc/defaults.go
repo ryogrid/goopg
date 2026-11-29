@@ -1752,6 +1752,15 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextPostmaster,
 		Scope:   ScopeServer,
 	}))
+	// max_parallel_apply_workers_per_subscription (PGC_SIGHUP, default 2,
+	// 0..MAX_PARALLEL_WORKER_LIMIT): parallel apply workers a streaming =
+	// parallel subscription may use. M0149-0063c.
+	r.MustRegister(NewVariable(Variable{
+		Name: "max_parallel_apply_workers_per_subscription", Type: TypeInt, BootVal: "2",
+		MinVal: 0, MaxVal: 1024,
+		Context: ContextSigHup,
+		Scope:   ScopeServer,
+	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "wal_sender_timeout", Type: TypeInt, Unit: UnitMs, BootVal: "60s",
 		MinVal: 0, MaxVal: math.MaxInt32,

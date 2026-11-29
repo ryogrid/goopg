@@ -115,3 +115,14 @@ func (m *Manager) recordCommitTs(tx Transaction, xid storage.TransactionID, kind
 	}
 	s.entries[xid] = CommitTsInfo{Time: time.Now(), Origin: origin}
 }
+
+// XIDOfHandle is the top-level xid of the in-progress transaction with
+// handle h (0 before it was assigned one, or once it ended). Safe from any
+// goroutine. M0149-0063c.
+func (m *Manager) XIDOfHandle(h TxnHandle) storage.TransactionID {
+	procNum := int(h) - 1
+	if procNum < 0 || procNum >= len(m.procArray.slots) {
+		return storage.InvalidTransactionID
+	}
+	return storage.TransactionID(m.procArray.slots[procNum].xid.Load())
+}

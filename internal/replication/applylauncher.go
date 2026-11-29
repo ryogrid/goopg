@@ -45,6 +45,9 @@ type ApplyLauncherConfig struct {
 	// DefaultLaunchApplyWorker.
 	LaunchFn LaunchApplyWorkerFunc
 
+	// Setting reads a subscriber GUC (nil: defaults). M0149-0063c.
+	Setting func(name string) (string, bool)
+
 	// User overrides the role used when the launcher dials the
 	// publisher. Empty falls back to "postgres" so the loopback /
 	// trust auth path matches existing replication setups.
@@ -337,6 +340,10 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	apply := executor.NewApplyWorker(applyWorkerCatalog(cfg.Catalog, sub.DBOid), cfg.Pool, cfg.TxnMgr)
 	apply.SetSubscriptionContext(cfg.PubSub, sub.Name)
 	apply.SetLogger(cfg.Logger)
+	// streaming = parallel: parallel apply workers, sized by the
+	// subscriber's GUCs. M0149-0063c.
+	apply.SetStreamingParallel(sub.StreamingMode() == "parallel")
+	apply.SetSettingFunc(cfg.Setting)
 
 	slotName := sub.SlotName
 	if slotName == "" {

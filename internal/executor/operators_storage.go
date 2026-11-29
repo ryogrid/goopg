@@ -161,11 +161,67 @@ func registerWFGAndCheckCycle(myXID, blockingXID storage.TransactionID) bool {
 		}
 		next, ok := waitForGraph[cur]
 		if !ok {
-			return false
+			// A pseudo node (a logical-replication leader apply worker,
+			// whose "wait" is on whatever its current transaction or the
+			// parallel worker it is finishing waits for) resolves its edge
+			// on demand. M0149-0063c.
+			resolve, pok := wfgPseudo[cur]
+			if !pok {
+				return false
+			}
+			if next = resolve(); next == storage.InvalidTransactionID {
+				return false
+			}
 		}
 		cur = next
 	}
 	return false
+}
+
+// registerWFGFeedingCheckCycle is registerWFGAndCheckCycle for a waiter that
+// is about to hand blockingXID what it waits for (a leader apply worker
+// forwarding a stream commit to its parallel worker): the blocker's own edge
+// back to myXID is not a wait that will persist, so it does not count as a
+// cycle. M0149-0063c.
+func registerWFGFeedingCheckCycle(myXID, blockingXID storage.TransactionID) bool {
+	wfgMu.Lock()
+	back, ok := waitForGraph[blockingXID]
+	if !ok {
+		if resolve, pok := wfgPseudo[blockingXID]; pok {
+			back, ok = resolve(), true
+		}
+	}
+	wfgMu.Unlock()
+	if ok && back == myXID {
+		wfgMu.Lock()
+		waitForGraph[myXID] = blockingXID
+		wfgMu.Unlock()
+		return false
+	}
+	return registerWFGAndCheckCycle(myXID, blockingXID)
+}
+
+// wfgPseudo maps a pseudo wait-for-graph node to its edge resolver (called
+// with wfgMu held; it must not take wfgMu). M0149-0063c.
+var wfgPseudo = map[storage.TransactionID]func() storage.TransactionID{}
+
+var wfgPseudoNext atomic.Uint32
+
+// registerWFGPseudo allocates a pseudo node, from the top of the xid space
+// downward, whose outgoing edge is resolve().
+func registerWFGPseudo(resolve func() storage.TransactionID) storage.TransactionID {
+	id := storage.TransactionID(0xFFFFFFF0 - wfgPseudoNext.Add(1))
+	wfgMu.Lock()
+	wfgPseudo[id] = resolve
+	wfgMu.Unlock()
+	return id
+}
+
+func deregisterWFGPseudo(id storage.TransactionID) {
+	wfgMu.Lock()
+	delete(wfgPseudo, id)
+	delete(waitForGraph, id)
+	wfgMu.Unlock()
 }
 
 // dumpWFGCycle prints the cycle myXID→blockingXID→…→myXID that
@@ -9754,6 +9810,15 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 
 	scanOnce()
 	if inflightXmin != storage.InvalidTransactionID {
+		// _bt_check_unique → XactLockTableWait: the wait joins the
+		// wait-for graph, and a cycle is PG's "deadlock detected" (40P01)
+		// instead of a wait that never ends. M0149-0063c.
+		if ctx.Tx.XID != storage.InvalidTransactionID {
+			if registerWFGAndCheckCycle(ctx.Tx.XID, inflightXmin) {
+				return &ExecError{Code: "40P01", Pos: pos, Message: "deadlock detected"}
+			}
+			defer deregisterWFG(ctx.Tx.XID)
+		}
 		// Block until the other transaction commits or rolls back.
 		_ = ctx.TxnMgr.WaitForXID(ctx.Ctx, inflightXmin)
 		// Re-scan to check whether the row survived.

@@ -30,6 +30,11 @@ type spooledChange struct {
 }
 
 func (w *ApplyWorker) spoolStreamChange(m *xlog.DecodedMessage) error {
+	if pa := w.paWorkers[w.streamXid]; pa != nil {
+		// A parallel apply worker applies the change now (pa_send_data).
+		w.paSend(pa, m)
+		return nil
+	}
 	if m.Raw == nil {
 		return fmt.Errorf("applyworker: streamed %q message without its raw bytes", m.Kind)
 	}
@@ -52,21 +57,32 @@ func (w *ApplyWorker) applyStreamControl(m *xlog.DecodedMessage) error {
 		}
 		if m.FirstSegment {
 			// The first segment starts the transaction's spool afresh
-			// (stream_open_file with first_segment).
+			// (stream_open_file with first_segment) — or, under streaming =
+			// parallel, a parallel apply worker for it.
 			if w.streams == nil {
 				w.streams = map[storage.TransactionID][]spooledChange{}
 			}
 			w.streams[m.XID] = nil
+			if w.parallel {
+				w.startParallelWorker(m.XID)
+			}
 		}
 		w.inStream, w.streamXid = true, m.XID
 	case 'E':
 		if !w.inStream {
 			return fmt.Errorf("applyworker: STREAM STOP without STREAM START")
 		}
+		if pa := w.paWorkers[w.streamXid]; pa != nil {
+			w.paSend(pa, m)
+		}
 		w.inStream, w.streamXid = false, 0
 	case 'A':
 		if w.inStream {
 			return fmt.Errorf("applyworker: STREAM ABORT message without STREAM STOP")
+		}
+		if pa := w.paWorkers[m.XID]; pa != nil {
+			delete(w.streams, m.XID)
+			return w.finishParallel(pa, m)
 		}
 		spool := w.streams[m.XID]
 		if m.SubXID == m.XID || m.SubXID == 0 {
@@ -93,6 +109,10 @@ func (w *ApplyWorker) applyStreamCommit(m *xlog.DecodedMessage) error {
 	if w.inStream {
 		return fmt.Errorf("applyworker: STREAM COMMIT message without STREAM STOP")
 	}
+	if pa := w.paWorkers[m.XID]; pa != nil {
+		delete(w.streams, m.XID)
+		return w.finishParallel(pa, m)
+	}
 	spool := w.streams[m.XID]
 	delete(w.streams, m.XID)
 	if err := w.applyBegin(&xlog.DecodedMessage{Kind: 'B', XID: m.XID, CommitLSN: m.CommitLSN, CommitTime: m.CommitTime}); err != nil {
@@ -114,5 +134,6 @@ func (w *ApplyWorker) applyStreamCommit(m *xlog.DecodedMessage) error {
 // worker that restarts or reconnects receives them again from their first
 // segment (PG removes the worker's stream files when it exits).
 func (w *ApplyWorker) ResetStreams() {
+	w.stopParallelWorkers()
 	w.inStream, w.streamXid, w.streams = false, 0, nil
 }

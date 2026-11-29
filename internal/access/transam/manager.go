@@ -966,6 +966,11 @@ func (m *Manager) SetOnTxnEnd(fn func(xid storage.TransactionID)) {
 // to an in-progress transaction, it blocks here until that transaction
 // commits or aborts before re-evaluating the conflict.
 func (m *Manager) WaitForXID(ctx context.Context, xid storage.TransactionID) error {
+	if ctx == nil {
+		// A caller with no statement context (the logical-replication apply
+		// worker's executor contexts) waits without cancellation.
+		ctx = context.Background()
+	}
 	done := make(chan struct{})
 	go func() {
 		select {
