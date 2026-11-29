@@ -17794,10 +17794,17 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: M0149-0073
   - `begin; insert into sch1.t1 values(1); alter schema sch1 rename to sch2; create schema sch1; …; commit` → the subscriber's sch1.t1 gets only 2 \(PG: 1 and 2\). PG decodes each change with the historic catalog snapshot at its LSN, so row 1 still goes out as sch1.t1. goopg's pgoutput names the relation from the catalog at decode time. Only the goopg publisher is affected.
-- [ ] **M0149-0073d — REPLICA IDENTITY FULL old tuple carries NULL for an attribute missing from the stored tuple \(100\_bugs missing\-attrs\)**
+  - 2026\-11\-30 \(skipped as detour, chain of 4 links > 3\): Path\-to\-TAP: 100\_bugs schema\-rename ← the change's relation name as of its LSN ← a per\-change historic catalog snapshot \(SnapBuild time travel, including in\-transaction catalog changes by command id\) ← catalog row versioning visible to the decoder. goopg's CatalogSnapshot.Current already ledgers "decoded against the catalog as of decoding". The schema\-rename section stays gated for the goopg\-publisher pairings.
+- [x] **M0149-0073d — REPLICA IDENTITY FULL old tuple carries NULL for an attribute missing from the stored tuple \(100\_bugs missing\-attrs\)**
   Kind: impl
   Parent: M0149-0073
   - A row inserted before `ADD COLUMN b bool DEFAULT false NOT NULL` lacks b physically. The goopg publisher's old tuple for UPDATE sends b as NULL instead of the attmissingval false, so a PG 18.3 subscriber finds no row \(got 1\|f, want 2\|f\). A goopg subscriber tolerates it. PG fixed this in pgoutput \(heap\_getattr with the missing value\).
+  - Path\-to\-TAP: 100\_bugs missing\-attrs goopg → PG ← pgoutput tuple encoding reads attmissingval for attributes beyond the stored natts \(1 link\).
+  - 2026\-11\-30 \(done\):
+    - ColumnDef.Missing / HasMissing are filled in relationDefFor through xlog.MissingValueText, which the executor installs \(executor/xlog\_hooks.go: detailValueText of Column.MissingValue\).
+    - encodePgoTuplePhysicalMasked emits the missing value for a column beyond the stored natts; a key\-only old tuple still sends a non\-identity column as NULL.
+    - Tests: TestPgoTupleMissingAttribute, TestXlogMissingValueText.
+  Movement: yes — tap 100\_bugs missing\-attrs goopg\-publisher\-pg18\-subscriber FAIL → PASS \(un\-gated\)
 - [!] **M0149-0074 — port recovery/t/027_stream_regress.pl** — blocked-on M0148 regress parity (and M0149-0074a)
   Kind: impl
   Parent: none

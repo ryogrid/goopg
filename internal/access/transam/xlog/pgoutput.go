@@ -705,10 +705,22 @@ func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedN
 	for i, col := range cols {
 		skip := include != nil && !include[i]
 		// Columns beyond stored natts were added via ALTER TABLE ADD COLUMN.
+		// The tuple reads their attmissingval (heap_getattr →
+		// getmissingattr), NULL only when there is none: with REPLICA
+		// IDENTITY FULL the old tuple of such a row used to go out with NULL,
+		// and a PG subscriber found no row to update (100_bugs.pl).
+		// M0149-0073d.
 		if i >= storedNatts {
-			if !skip {
-				out = append(out, pgoColNull)
+			if skip {
+				continue
 			}
+			if col.HasMissing && !(keyOnly && !col.ReplIdent) {
+				out = append(out, pgoColText)
+				out = appendUint32(out, uint32(len(col.Missing)))
+				out = append(out, col.Missing...)
+				continue
+			}
+			out = append(out, pgoColNull)
 			continue
 		}
 		// Null bitmap: bit i = 0 means column i is NULL.

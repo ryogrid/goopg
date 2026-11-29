@@ -1,6 +1,6 @@
 # 0149-0073 — Port subscription/t/100\_bugs.pl: historical logical-replication bugs
 
-Status: port landed 2026-11-30 with 0073a; 0073b done; 0073c, 0073d and the M0149-0056d section open.
+Status: port landed 2026-11-30 with 0073a; 0073b and 0073d done; 0073c skipped as a detour; the M0149-0056d section open.
 
 `100_bugs.pl` is a sequence of independent regression cases. The port
 (`internal/testport/subscription_100_bugs_test.go`) makes each case a subtest with nodes of its own. The .pl instead
@@ -19,9 +19,9 @@ PG 18.3 subscriber. The single-node cases run on the subscriber's engine.
 | bug16643 (two databases of one node) | pass | pass | pass | 0073b |
 | cascade (tablesync rows replicate on) | pass | pass | pass | |
 | replident-index | pass | pass | pass | |
-| schema-rename | skip | pass | skip | 0073c |
+| schema-rename | skip | pass | skip | 0073c (detour) |
 | dropped-cols | pass | pass | pass | |
-| missing-attrs (RI FULL + attmissingval) | pass | pass | skip | 0073d |
+| missing-attrs (RI FULL + attmissingval) | pass | pass | pass | 0073d |
 | origin-advance (pg\_replication\_origin\_status) | skip | skip | pass | M0149-0056d |
 | bug18988 (DROP SUBSCRIPTION, slot on a fresh db) | pass | pass | pass | |
 
@@ -58,3 +58,28 @@ Tests: TestPublisherConnSendsDatabase, TestPgGetPublicationTablesOtherDatabase.
 
 Ledgered: the rest of libpq's conninfo (password, sslmode, options, quoted values, URIs) is still ignored, and
 `pg_replication_slots.database` is empty for SQL-created slots (M0149-0109).
+
+## 0073c — in-transaction schema rename (skipped: detour)
+
+`begin; insert into sch1.t1 …; alter schema sch1 rename to sch2; create schema sch1; …; commit`: PG decodes the
+first insert with the historic catalog snapshot as of that change, so it goes out as `sch1.t1`. goopg decodes against
+the catalog as of decoding (`CatalogSnapshot.Current`), so it goes out as `sch2.t1`, which the subscriber is not
+subscribed to.
+
+Fixing it needs SnapBuild-style historic catalog snapshots, including the transaction's own catalog changes by
+command id. That chain is 4 links, over the anti-detour limit, so the section stays gated for the goopg-publisher
+pairings.
+
+## 0073d — RI FULL old tuple and attmissingval (done)
+
+A row stored before `ALTER TABLE … ADD COLUMN b … DEFAULT false` has fewer attributes than the relation. PG's
+`logicalrep_write_tuple` reads the row with `heap_getattr`, which supplies the column's `attmissingval`. goopg's
+`encodePgoTuplePhysicalMasked` wrote NULL for every attribute beyond the stored natts. Under REPLICA IDENTITY FULL,
+the old tuple then failed to match on a PG subscriber.
+
+`ColumnDef.Missing` / `HasMissing` now carry the value's text output. `relationDefFor` fills them through
+`xlog.MissingValueText`; xlog cannot import the executor, so the executor installs that function in
+`internal/executor/xlog_hooks.go`. The encoder emits the value, except for a non-identity column of a key-only old
+tuple, which stays NULL.
+
+Tests: TestPgoTupleMissingAttribute, TestXlogMissingValueText.
