@@ -17613,11 +17613,14 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 016 goopg\-publisher pairings \(4 rows instead of 12; PG subscriber "deadlock detected" in its parallel workers\) ← the goopg decoder drops / mis\-streams subtransaction changes \(1 link\).
   - 2026\-11\-29 \(done\): port TestPort\_Subscription016StreamSubxact \(three pairings\). The goopg decoder queued each subtransaction's changes under the subxid and never sent them — even without streaming a goopg subscriber of `BEGIN; INSERT 1; SAVEPOINT s; INSERT 2; COMMIT` received only row 1; with streaming each subxid streamed as a transaction of its own. Now \(xlog subxact.go\): ApplyChange queues them under the top\-level xid \(TOPLEVEL\_XID block if present, else the walsender's resolver over the subxact map, replication.Config.TopLevelXid\) tagged Change.SubXID; commit merges the commit record's subxacts \(ReorderBufferCommitChild\); a subxact abort record drops its changes and children, with StreamAbort\(top, sub\) when streamed; pgoutput writes the subxid on streamed changes. Tests TestDecoderCommitsSubtransactionChanges, TestDecoderSubtransactionAbort, TestPgOutputStreamsSubtransactionXid. Design doc 0149\-0064.
   Movement: yes — tap 016: all-goopg and goopg-publisher-pg18-subscriber FAIL → PASS \(pg18-publisher-goopg-subscriber already passed\); all three pass
-- [ ] **M0149-0065 — port subscription/t/017_stream_ddl.pl**
+- [x] **M0149-0065 — port subscription/t/017_stream_ddl.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/017_stream_ddl.pl` — DDL inside a streamed transaction.
   Likely prerequisites \(verify at start\): mid-stream Relation messages, catalog snapshots for in-progress DDL during decoding.
+  - Path\-to\-TAP: 017 goopg\-publisher pairings \(subscriber "invalid input syntax for type bytea", apply worker loops\) ← goopg stored a bytea assigned to a varchar column as its raw bytes \(1 link\).
+  - 2026\-11\-29 \(done\): port TestPort\_Subscription017StreamDDL \(three pairings\). Root cause on the publisher: `INSERT INTO t \(varchar\_col\) SELECT sha256\(…\)` stored the 32 raw bytes \(PG: the 66\-char byteaout text\) — the planner adds no assignment cast and coerceRowForConstraintChecks had no string\-column arm, so codec.coerceTextLikeDatum copied KindBytes through. coerceRowForConstraintChecks now applies byteaout \(bytea\_output\-aware\) for text / varchar / char\(n\) / name columns — shared by INSERT, INSERT … SELECT, UPDATE, upsert, MERGE, COPY. Test TestByteaAssignedToTextColumnUsesByteaout. Design doc 0149\-0065.
+  Movement: yes — tap 017: all-goopg and goopg-publisher-pg18-subscriber FAIL → PASS \(pg18-publisher-goopg-subscriber already passed\); all three pass
 - [ ] **M0149-0066 — port subscription/t/018_stream_subxact_abort.pl**
   Kind: impl
   Parent: none

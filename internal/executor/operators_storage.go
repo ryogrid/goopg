@@ -2925,6 +2925,17 @@ func (o *insertOp) Close() error {
 // the element type would misparse it; M0118-0002). Shared by insertOp.Next
 // and every UPDATE new-row construction site (updateViaIndex, updateOp.Next,
 // updateWithFrom — main path and EPQ retry); pattern_sibling_paths_must_agree.
+// isTextLikeColumnType reports a string column type (text, varchar,
+// bpchar / char(n), name): the targets of PG's automatic I/O conversion
+// assignment cast.
+func isTextLikeColumnType(name string) bool {
+	switch strings.ToLower(name) {
+	case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
+		return true
+	}
+	return false
+}
+
 func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i int) bool, ctx *Context, pos int) error {
 	for i, col := range cols {
 		if i >= len(row) || !include(i) || row[i].IsNull() {
@@ -2977,6 +2988,14 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			}
 		}
 		if col.Type.IsArray {
+			continue
+		}
+		if row[i].Kind == KindBytes && isTextLikeColumnType(col.Type.Name) {
+			// A bytea value assigned to a string column takes the
+			// automatic I/O conversion cast (coerce_via_io: byteaout, then
+			// textin) — the column stores '\x01ff', as an explicit
+			// ::text / ::varchar cast does, not the raw bytes. M0149-0065.
+			row[i] = NewStringDatum(byteaOutMode(row[i].BytesValue(), byteaOutputModeFromCtx(ctx)))
 			continue
 		}
 		var coerced Datum
