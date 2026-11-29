@@ -17757,6 +17757,35 @@ verify each at HEAD when the task starts.
   Parent: none
   Upstream: `postgres/src/test/subscription/t/100_bugs.pl` — historical logical-replication regression cases.
   Likely prerequisites \(verify at start\): triage each bug case at start; file one child per uncovered case.
+  - 2026\-11\-30: port TestPort\_Subscription100Bugs written. Each bug section is its own subtest with its own nodes, so a failure does not hide later sections. This deviates from the .pl, which reuses one publisher and one subscriber across sections. Triage by pairing \(all\-goopg / PG 18.3 publisher → goopg subscriber / goopg publisher → PG 18.3 subscriber\):
+    - bug15114, cascade, replident\-index, dropped\-cols and bug18988 pass in all three.
+    - temp\-unlogged passes after 0073a.
+    - bug16643 fails where the single node is goopg → 0073b.
+    - schema\-rename fails with a goopg publisher → 0073c.
+    - missing\-attrs fails goopg → PG → 0073d.
+    - origin\-advance fails with a goopg subscriber → S2 M0149\-0056d.
+    - The blocked sections are skipped per pairing unless GOOPG\_TAP\_100 is set \(subscription100Blocked\); each child removes its entry.
+- [x] **M0149-0073a — temporary / unlogged tables under FOR ALL TABLES: no replica\-identity check, and UNLOGGED survives a restart**
+  Kind: impl
+  Parent: M0149-0073
+  - Path\-to\-TAP: 100\_bugs temp\-unlogged ← checkCmdReplicaIdentity honours is\_publishable\_relation \(1 link\). The .pl's schema\-rename CREATE SUBSCRIPTION also needs the publisher's tu1, kept from the earlier section, to stay unpublished across the restart ← relpersistence 'u' survives the pg\_class reload \(2 links\).
+  - 2026\-11\-30 \(done\):
+    - checkCmdReplicaIdentity returns early for a non\-publishable relation \(RelationBuildPublicationDesc\).
+    - loadUserTablesFromHeap restores Table.Unlogged from relpersistence 'u'. It was dropped, so every UNLOGGED table came back permanent after a restart: WAL\-logged, published by FOR ALL TABLES, and not reset after a crash.
+    - Tests: TestCheckCmdReplicaIdentitySkipsUnpublishable, TestUnloggedTableStaysUnloggedAcrossRestart.
+  Movement: yes — tap 100\_bugs temp\-unlogged FAIL → PASS on the goopg\-publisher pairings \(all\-goopg, goopg\-publisher\-pg18\-subscriber\)
+- [ ] **M0149-0073b — a subscription between two databases of one goopg node never syncs \(100\_bugs bug16643\)**
+  Kind: impl
+  Parent: M0149-0073
+  - Setup: d2 subscribes to d1 on the same node, using a slot created beforehand with pg\_create\_logical\_replication\_slot \(create\_slot = false\). Then ALTER PUBLICATION ADD TABLE t2 and REFRESH. d2's t and t2 stay at 0 rows \(PG: 6000 each\). Diagnose first: the per\-DB walsender or decoding database, the SQL\-created slot, or the tablesync connection's dbname.
+- [ ] **M0149-0073c — a change made before an in\-transaction ALTER SCHEMA RENAME is published under the new name \(100\_bugs schema\-rename\)**
+  Kind: impl
+  Parent: M0149-0073
+  - `begin; insert into sch1.t1 values(1); alter schema sch1 rename to sch2; create schema sch1; …; commit` → the subscriber's sch1.t1 gets only 2 \(PG: 1 and 2\). PG decodes each change with the historic catalog snapshot at its LSN, so row 1 still goes out as sch1.t1. goopg's pgoutput names the relation from the catalog at decode time. Only the goopg publisher is affected.
+- [ ] **M0149-0073d — REPLICA IDENTITY FULL old tuple carries NULL for an attribute missing from the stored tuple \(100\_bugs missing\-attrs\)**
+  Kind: impl
+  Parent: M0149-0073
+  - A row inserted before `ADD COLUMN b bool DEFAULT false NOT NULL` lacks b physically. The goopg publisher's old tuple for UPDATE sends b as NULL instead of the attmissingval false, so a PG 18.3 subscriber finds no row \(got 1\|f, want 2\|f\). A goopg subscriber tolerates it. PG fixed this in pgoutput \(heap\_getattr with the missing value\).
 - [!] **M0149-0074 — port recovery/t/027_stream_regress.pl** — blocked-on M0148 regress parity (and M0149-0074a)
   Kind: impl
   Parent: none

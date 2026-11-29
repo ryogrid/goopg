@@ -1028,3 +1028,38 @@ func TestAlterSubscriptionRefresh(t *testing.T) {
 		t.Fatalf("refresh inside a transaction block reached the hook: %+v", calls)
 	}
 }
+
+// TestCheckCmdReplicaIdentitySkipsUnpublishable pins M0149-0073a against PG
+// 18.3's RelationBuildPublicationDesc: a temporary or unlogged table is not
+// publishable (is_publishable_relation), so even under a FOR ALL TABLES
+// publication an UPDATE / DELETE on it needs no replica identity
+// (100_bugs.pl), while a permanent table without one is still refused.
+func TestCheckCmdReplicaIdentitySkipsUnpublishable(t *testing.T) {
+	ctx, _, cleanup := newStorageFixture(t)
+	defer cleanup()
+	ctx.PubSub = catalog.NewPubSub()
+	im := ctx.Catalog.(*catalog.InMemory)
+	mk := func(name string) *catalog.Table {
+		tbl, err := im.CreateTable(parser.ObjectName{Schema: "public", Name: name}, []catalog.Column{
+			{Name: "a", Type: catalog.Type{Name: "int4"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tbl
+	}
+	perm, unlogged, temp := mk("perm"), mk("tu1"), mk("tt1")
+	unlogged.Unlogged = true
+	temp.Temp = true
+	if err := runDDL(t, ctx, "CREATE PUBLICATION pub FOR ALL TABLES"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tbl := range []*catalog.Table{unlogged, temp} {
+		if err := checkCmdReplicaIdentity(ctx, tbl, true); err != nil {
+			t.Errorf("%s (unlogged=%v temp=%v): UPDATE refused: %v", tbl.Name, tbl.Unlogged, tbl.Temp, err)
+		}
+	}
+	if err := checkCmdReplicaIdentity(ctx, perm, true); err == nil {
+		t.Error("permanent table without a replica identity under FOR ALL TABLES: UPDATE allowed")
+	}
+}

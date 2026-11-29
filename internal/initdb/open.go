@@ -4197,6 +4197,11 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 			// restored afterward by loadViewsFromHeap (B5 Slice C, from the
 			// pg_rewrite heap — the AST has no pg_class representation).
 			Virtual: tr.RelKind == "v" || tr.RelKind == "S",
+			// relpersistence 'u': an UNLOGGED table stays unlogged across a
+			// restart. It came back permanent, so a FOR ALL TABLES
+			// publication then published it (100_bugs.pl) and its pages
+			// were WAL-logged. M0149-0073a.
+			Unlogged: tr.RelPersistence == "u",
 		}
 		if tr.RelFileNode != 0 && tr.RelFileNode != tr.OID {
 			tbl.RelFileNodeOID = tr.RelFileNode

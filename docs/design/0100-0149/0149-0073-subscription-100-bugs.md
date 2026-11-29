@@ -1,0 +1,41 @@
+# 0149-0073 — Port subscription/t/100\_bugs.pl: historical logical-replication bugs
+
+Status: port landed 2026-11-30 with 0073a; 0073b–0073d and the M0149-0056d section open.
+
+`100_bugs.pl` is a sequence of independent regression cases. The port
+(`internal/testport/subscription_100_bugs_test.go`) makes each case a subtest with nodes of its own. The .pl instead
+reuses one publisher and one subscriber across cases and drops the replication state between them. With fresh nodes,
+one failing case no longer aborts the rest. The cost: the port does not carry state across a restart from one case
+to the next, which the .pl does. That is how the unlogged-table bug below surfaced.
+
+Sections that still fail are skipped per pairing unless `GOOPG_TAP_100` is set (`subscription100Blocked` names the
+task that unblocks each). The pairings are all-goopg, PG 18.3 publisher → goopg subscriber, and goopg publisher →
+PG 18.3 subscriber. The single-node cases run on the subscriber's engine.
+
+| section | all-goopg | PG→goopg | goopg→PG | task |
+|---|---|---|---|---|
+| bug15114 (index predicate with an SQL function) | pass | pass | pass | |
+| temp-unlogged | pass | pass | pass | 0073a |
+| bug16643 (two databases of one node) | skip | skip | pass | 0073b |
+| cascade (tablesync rows replicate on) | pass | pass | pass | |
+| replident-index | pass | pass | pass | |
+| schema-rename | skip | pass | skip | 0073c |
+| dropped-cols | pass | pass | pass | |
+| missing-attrs (RI FULL + attmissingval) | pass | pass | skip | 0073d |
+| origin-advance (pg\_replication\_origin\_status) | skip | skip | pass | M0149-0056d |
+| bug18988 (DROP SUBSCRIPTION, slot on a fresh db) | pass | pass | pass | |
+
+## 0073a — temporary and unlogged tables (done)
+
+- **Replica identity check.** `checkCmdReplicaIdentity` now returns early for a relation that is not publishable
+  (`catalog.IsPublishableTable`, PG's is\_publishable\_relation). This is what RelationBuildPublicationDesc does
+  before it looks at publications. Without it, a FOR ALL TABLES publication made `UPDATE` on a temporary or unlogged
+  table without a replica identity fail with 55000.
+- **UNLOGGED across a restart.** `loadUserTablesFromHeap` (`internal/initdb/open.go`) rebuilt each table from its
+  pg\_class row but never set `Table.Unlogged` from `relpersistence 'u'`. So every UNLOGGED table came back
+  permanent after a restart. As a result it was WAL-logged, a FOR ALL TABLES publication published it, and crash
+  recovery would not reset it. In the .pl, the publisher keeps `tu1` from the temp-unlogged case through a restart,
+  and the schema-rename case's CREATE SUBSCRIPTION then failed with "table public.tu1 does not exist on the
+  subscriber".
+
+Tests: TestCheckCmdReplicaIdentitySkipsUnpublishable, TestUnloggedTableStaysUnloggedAcrossRestart.
