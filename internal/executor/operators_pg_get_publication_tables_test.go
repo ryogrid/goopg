@@ -479,3 +479,30 @@ func contains(s, sub string) bool {
 	}
 	return false
 }
+
+// TestPgGetPublicationTablesOtherDatabase pins M0149-0073b against PG
+// 18.3's pg_get_publication_tables (pg_publication.c, GetPublicationRelations
+// in the current database): a FOR TABLE publication created in a
+// non-default database lists that database's table. The member was looked
+// up in the default database, so fetch_table_list found nothing and a
+// subscription to a publication in another database of the node synced no
+// table (100_bugs.pl bug #16643).
+func TestPgGetPublicationTablesOtherDatabase(t *testing.T) {
+	ctx, cat, cleanup := newStorageFixture(t)
+	defer cleanup()
+	ctx.PubSub = catalog.NewPubSub()
+	const d1 = 20001
+	im := cat.(*catalog.InMemory)
+	dt, err := im.CreateTable(parser.ObjectName{Schema: "public", Name: "dt"}, []catalog.Column{{Name: "f", Type: catalog.Type{Name: "int4"}}}, d1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx.CurrentDatabaseOid = d1
+	if err := runDDL(t, ctx, "CREATE PUBLICATION pd FOR TABLE dt"); err != nil {
+		t.Fatal(err)
+	}
+	rows := runQueryRows(t, ctx, "SELECT * FROM pg_get_publication_tables('pd')")
+	if len(rows) != 1 || rows[0][1].Int != int64(dt.OID) {
+		t.Fatalf("rows = %v, want one row for dt (oid %d)", rows, dt.OID)
+	}
+}

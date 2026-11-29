@@ -1,6 +1,6 @@
 # 0149-0073 — Port subscription/t/100\_bugs.pl: historical logical-replication bugs
 
-Status: port landed 2026-11-30 with 0073a; 0073b–0073d and the M0149-0056d section open.
+Status: port landed 2026-11-30 with 0073a; 0073b done; 0073c, 0073d and the M0149-0056d section open.
 
 `100_bugs.pl` is a sequence of independent regression cases. The port
 (`internal/testport/subscription_100_bugs_test.go`) makes each case a subtest with nodes of its own. The .pl instead
@@ -16,7 +16,7 @@ PG 18.3 subscriber. The single-node cases run on the subscriber's engine.
 |---|---|---|---|---|
 | bug15114 (index predicate with an SQL function) | pass | pass | pass | |
 | temp-unlogged | pass | pass | pass | 0073a |
-| bug16643 (two databases of one node) | skip | skip | pass | 0073b |
+| bug16643 (two databases of one node) | pass | pass | pass | 0073b |
 | cascade (tablesync rows replicate on) | pass | pass | pass | |
 | replident-index | pass | pass | pass | |
 | schema-rename | skip | pass | skip | 0073c |
@@ -39,3 +39,22 @@ PG 18.3 subscriber. The single-node cases run on the subscriber's engine.
   subscriber".
 
 Tests: TestCheckCmdReplicaIdentitySkipsUnpublishable, TestUnloggedTableStaysUnloggedAcrossRestart.
+
+## 0073b — a subscription to another database of the same node (done)
+
+`d2` subscribes to a publication in `d1` of the same node. On goopg it synced nothing. CREATE SUBSCRIPTION warned
+that the publication does not exist on the publisher, `fetch_table_list` returned no tables, and so no
+`pg_subscription_rel` rows were made. The apply worker then dropped every change. There were two causes:
+
+- **The conninfo's dbname was never read.** `parseSubscriptionConninfo` took only host, port and application\_name.
+  So every connection a subscription makes to its publisher reached the user-name database: the apply worker's
+  replication connection, the table sync's, `fetch_table_list` and the publication check.
+  `subscriptionConninfoDBName` now reads dbname, and `LogicalReceiverConfig.Database` is sent as the startup
+  packet's `database` parameter, as libpqrcv\_connect does.
+- **`pg_get_publication_tables` looked up FOR TABLE members in the default database.** Its FOR ALL TABLES and
+  FOR TABLES IN SCHEMA branches already used the current database; the FOR TABLE branch now does too.
+
+Tests: TestPublisherConnSendsDatabase, TestPgGetPublicationTablesOtherDatabase.
+
+Ledgered: the rest of libpq's conninfo (password, sslmode, options, quoted values, URIs) is still ignored, and
+`pg_replication_slots.database` is empty for SQL-created slots (M0149-0109).

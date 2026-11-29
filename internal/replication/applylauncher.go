@@ -195,7 +195,7 @@ func (l *ApplyLauncher) StopWorker(name string) {
 
 func (l *ApplyLauncher) publisherConfig(conninfo, slotName string) LogicalReceiverConfig {
 	addr, appName := parseSubscriptionConninfo(conninfo)
-	return LogicalReceiverConfig{PrimaryAddr: addr, User: l.cfg.User, ApplicationName: appName, SlotName: slotName}
+	return LogicalReceiverConfig{PrimaryAddr: addr, User: l.cfg.User, ApplicationName: appName, SlotName: slotName, Database: subscriptionConninfoDBName(conninfo)}
 }
 
 func (l *ApplyLauncher) Wake() {
@@ -444,6 +444,7 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 
 	rec := NewLogicalReceiver(LogicalReceiverConfig{
 		PrimaryAddr:     addr,
+		Database:        subscriptionConninfoDBName(sub.Conninfo),
 		User:            cfg.User,
 		ApplicationName: appName,
 		SlotName:        slotName,
@@ -495,6 +496,27 @@ func resolveApplyWorkerApplicationName(parsedAppName, subName string) string {
 // from a libpq-style key=value bag. Mirrors parsePrimaryConninfoFull
 // in cmd/goopg but is duplicated here so internal/server doesn't need
 // a cmd/-package import.
+// subscriptionConninfoDBName is the conninfo's dbname (libpq's dbname
+// keyword, sent as the startup packet's database parameter): every
+// connection a subscription makes to its publisher — the apply worker's
+// replication connection, the table sync's, CREATE SUBSCRIPTION's
+// fetch_table_list and publication check — goes to that database. It was
+// never read, so a publisher in another database of the same node
+// (100_bugs.pl bug #16643) was looked up in the user-name database.
+// M0149-0073b.
+func subscriptionConninfoDBName(conninfo string) string {
+	for _, tok := range strings.Fields(strings.TrimSpace(conninfo)) {
+		eq := strings.IndexByte(tok, '=')
+		if eq < 0 {
+			continue
+		}
+		if strings.ToLower(tok[:eq]) == "dbname" {
+			return strings.Trim(tok[eq+1:], "'")
+		}
+	}
+	return ""
+}
+
 func parseSubscriptionConninfo(conninfo string) (addr, appName string) {
 	conninfo = strings.TrimSpace(conninfo)
 	if conninfo == "" {

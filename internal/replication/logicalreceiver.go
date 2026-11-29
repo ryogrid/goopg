@@ -56,6 +56,11 @@ type LogicalReceiverConfig struct {
 	// PrimaryAddr is `host:port` of the publisher's listener.
 	PrimaryAddr string
 
+	// Database is the publisher database (the conninfo's dbname), sent as
+	// the startup packet's database parameter; empty lets the server
+	// default it to the user name. M0149-0073b.
+	Database string
+
 	// User identifies the role on the publisher. Replication
 	// connections still authenticate; v0 ships trust by default.
 	User string
@@ -674,6 +679,9 @@ func (r *LogicalReceiver) handshake() error {
 	}
 	if r.cfg.ApplicationName != "" {
 		params["application_name"] = r.cfg.ApplicationName
+	}
+	if r.cfg.Database != "" {
+		params["database"] = r.cfg.Database
 	}
 	if err := r.w.WriteStartupMessage(params); err != nil {
 		return fmt.Errorf("logicalreceiver: write startup: %w", err)

@@ -237,7 +237,12 @@ func publicationTablesForCtx(ctx *Context, pub *catalog.Publication) []*catalog.
 	seen := map[uint32]bool{}
 	for _, qname := range pub.Tables {
 		schema, name := splitQualifiedTable(qname)
-		t, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: schema, Name: name})
+		// The current database's table (its sibling branches above and
+		// below pass the database too): looked up in the default database, a
+		// FOR TABLE publication in another database listed nothing, so a
+		// subscription to it synced no table (100_bugs.pl bug #16643).
+		// M0149-0073b.
+		t, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: schema, Name: name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			continue
 		}

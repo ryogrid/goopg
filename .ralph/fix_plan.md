@@ -17036,6 +17036,11 @@ verify each at HEAD when the task starts.
   Movement: regress — copydml pass→failed at HEAD 39783c8d5 \(3/116\)
   Parent: none
   - The inventory marks copydml `pass`, but `scripts/pg-regress-runner.sh copydml` fails at HEAD 39783c8d5 in a clean worktree, and again with M0149\-0071a. The diff: `copy (insert … returning id) to stdout` prints `8` after `NOTICE:  AFTER INSERT 8`; PG prints it between the BEFORE and AFTER notices. The same happens for update and delete. PG sends each RETURNING row while the statement runs and fires the AFTER ROW triggers at statement end. goopg seems to fire them before it streams the rows.
+- [ ] **M0149-0109 — pg\_replication\_slots.database is empty for a slot made by pg\_create\_logical\_replication\_slot** \(filed 2026\-11\-30 by M0149\-0073b; nearby, not worked\)
+  Kind: impl
+  Movement: none — catalog view field — no plan instrument
+  Parent: none
+  - `SELECT pg_create_logical_replication_slot('testslot', 'pgoutput')` run in database d1 → `pg_replication_slots.database` is empty. PG records MyDatabaseId \(ReplicationSlotCreate with SlotIsLogical → slot.data.database\) and shows the database's name. Decoding still works on goopg, so this is a visibility gap. Check whether the walsender then filters changes by the slot's database.
 - [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
@@ -17774,10 +17779,17 @@ verify each at HEAD when the task starts.
     - loadUserTablesFromHeap restores Table.Unlogged from relpersistence 'u'. It was dropped, so every UNLOGGED table came back permanent after a restart: WAL\-logged, published by FOR ALL TABLES, and not reset after a crash.
     - Tests: TestCheckCmdReplicaIdentitySkipsUnpublishable, TestUnloggedTableStaysUnloggedAcrossRestart.
   Movement: yes — tap 100\_bugs temp\-unlogged FAIL → PASS on the goopg\-publisher pairings \(all\-goopg, goopg\-publisher\-pg18\-subscriber\)
-- [ ] **M0149-0073b — a subscription between two databases of one goopg node never syncs \(100\_bugs bug16643\)**
+- [x] **M0149-0073b — a subscription between two databases of one goopg node never syncs \(100\_bugs bug16643\)**
   Kind: impl
   Parent: M0149-0073
   - Setup: d2 subscribes to d1 on the same node, using a slot created beforehand with pg\_create\_logical\_replication\_slot \(create\_slot = false\). Then ALTER PUBLICATION ADD TABLE t2 and REFRESH. d2's t and t2 stay at 0 rows \(PG: 6000 each\). Diagnose first: the per\-DB walsender or decoding database, the SQL\-created slot, or the tablesync connection's dbname.
+  - Path\-to\-TAP: 100\_bugs bug16643 ← fetch\_table\_list in d1 returns d1's tables ← \(a\) the publisher connection goes to the conninfo's dbname and \(b\) pg\_get\_publication\_tables resolves FOR TABLE members in the current database \(2 links\).
+  - 2026\-11\-30 \(done\):
+    - Diagnosis: CREATE SUBSCRIPTION warned `publication "testpub" does not exist on the publisher` and found no tables. The apply worker then dropped every change, since the table had no pg\_subscription\_rel row.
+    - Cause 1: the subscription conninfo's dbname was never read, so every publisher connection \(apply worker, table sync, fetch\_table\_list, publication check\) landed in the user\-name database. Fix: subscriptionConninfoDBName; LogicalReceiverConfig.Database is sent as the startup packet's database parameter.
+    - Cause 2: pg\_get\_publication\_tables looked up FOR TABLE members in the default database, while its FOR ALL TABLES and schema siblings already passed the current one.
+    - Tests: TestPublisherConnSendsDatabase, TestPgGetPublicationTablesOtherDatabase \(fails without the fix\).
+  Movement: yes — tap 100\_bugs bug16643 FAIL → PASS on all\-goopg and pg18\-publisher\-goopg\-subscriber \(un\-gated\)
 - [ ] **M0149-0073c — a change made before an in\-transaction ALTER SCHEMA RENAME is published under the new name \(100\_bugs schema\-rename\)**
   Kind: impl
   Parent: M0149-0073
