@@ -3621,6 +3621,7 @@ func subscriptionRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
 		out = append(out, []string{
 			fmt.Sprintf("%d", sub.OID),
 			fmt.Sprintf("%d", catalog.PostgresDBOid), // subdbid — matches pg_database.oid
+			catalog.FormatLSN(sub.SkipLSN),           // subskiplsn (M0149-0071b)
 			sub.Name,
 			fmt.Sprintf("%d", sub.Owner), // subowner
 			boolToText(sub.Enabled),
@@ -4243,7 +4244,7 @@ func stmtCommandTag(stmt parser.Stmt) (string, bool) {
 		return "DROP PUBLICATION", true
 	case *parser.CreateSubscriptionStmt:
 		return "CREATE SUBSCRIPTION", true
-	case *parser.AlterSubscriptionOwnerStmt, *parser.AlterSubscriptionEnableStmt, *parser.AlterSubscriptionSetStmt, *parser.AlterSubscriptionPublicationsStmt:
+	case *parser.AlterSubscriptionOwnerStmt, *parser.AlterSubscriptionEnableStmt, *parser.AlterSubscriptionSkipStmt, *parser.AlterSubscriptionSetStmt, *parser.AlterSubscriptionPublicationsStmt:
 		return "ALTER SUBSCRIPTION", true
 	case *parser.DropSubscriptionStmt:
 		return "DROP SUBSCRIPTION", true

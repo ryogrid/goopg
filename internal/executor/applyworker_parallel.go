@@ -108,11 +108,17 @@ func (w *ApplyWorker) startParallelWorker(xid storage.TransactionID) *paWorker {
 	if len(w.paWorkers) >= max {
 		return nil
 	}
+	// pa_can_start: with subskiplsn set the leader keeps the transaction
+	// (serialized) so it can skip it. M0149-0071b.
+	if w.skipLSNSet() {
+		return nil
+	}
 	child := NewApplyWorker(w.cat, w.pool, w.txnMgr)
 	child.pubsub, child.subName = w.pubsub, w.subName
 	child.ownerSuperuser, child.ownerSuperuserKnown = w.ownerSuperuser, w.ownerSuperuserKnown
 	child.logger = w.logger
 	child.prepared, child.twoPhase = w.prepared, w.twoPhase
+	child.paChild = true
 	for oid, r := range w.relations {
 		cp := *r
 		child.relations[oid] = &cp

@@ -8982,6 +8982,16 @@ func (p *parser) parseAlter() (Stmt, error) {
 			case p.acceptIdentKeyword("disable"):
 				return &AlterSubscriptionEnableStmt{pos: t.Pos, Name: name, Enabled: false}, nil
 			}
+			// ALTER SUBSCRIPTION name SKIP ( lsn = ... ) —
+			// ALTER_SUBSCRIPTION_SKIP (gram.y: SKIP definition; "skip" is
+			// an unreserved keyword, KwSkip). M0149-0071b.
+			if p.acceptKeyword(KwSkip) || p.acceptIdentKeyword("skip") {
+				opts, err := p.parsePubSubWithList(false)
+				if err != nil {
+					return nil, err
+				}
+				return &AlterSubscriptionSkipStmt{pos: t.Pos, Name: name, Options: opts}, nil
+			}
 			// ALTER SUBSCRIPTION name SET ( option = value [, ...] ) —
 			// ALTER_SUBSCRIPTION_OPTIONS — and SET PUBLICATION name_list
 			// [WITH (...)] — ALTER_SUBSCRIPTION_SET_PUBLICATION (gram.y

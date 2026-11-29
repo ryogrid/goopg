@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -39,14 +38,6 @@ func TestPort_Subscription029OnError(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name != "goopg-publisher-pg18-subscriber" && os.Getenv("GOOPG_TAP_029") == "" {
-				// A goopg subscriber is disabled by the initial-sync and
-				// apply errors (M0149-0071a) but has no ALTER SUBSCRIPTION
-				// ... SKIP / subskiplsn yet, and its conflict CONTEXT does
-				// not name the transaction's finish LSN (M0149-0071b). Set
-				// GOOPG_TAP_029=1 to run.
-				t.Skip("blocked on M0149-0071b (ALTER SUBSCRIPTION ... SKIP); set GOOPG_TAP_029=1 to run")
-			}
 			runSubscriptionOnError(t, tc.pub(t, "publisher"), tc.sub(t, "subscriber"))
 		})
 	}

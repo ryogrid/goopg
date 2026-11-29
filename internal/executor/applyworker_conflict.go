@@ -109,7 +109,7 @@ func applyConflictError(ctx *Context, tbl *catalog.Table, cols []catalog.Column,
 		if i > 0 {
 			detail.WriteByte('\n')
 		}
-		fmt.Fprintf(&detail, "Key already exists in unique index \"%s\", modified in transaction %d.", c.idx.Name, c.local.xmin)
+		detail.WriteString(conflictKeyExistsDetail(ctx, c.idx.Name, c.local.xmin))
 		fmt.Fprintf(&detail, "\nKey %s; existing local row %s; remote row %s.",
 			applyIndexValueDesc(ctx, c.idx, cols, c.local.row), applyRowValueDesc(ctx, cols, c.local.row), applyRowValueDesc(ctx, cols, remote))
 	}
@@ -118,6 +118,28 @@ func applyConflictError(ctx *Context, tbl *catalog.Table, cols []catalog.Column,
 		Message: fmt.Sprintf("conflict detected on relation \"%s.%s\": conflict=%s", schema, tbl.Name, kind),
 		Detail:  detail.String(),
 	}
+}
+
+// conflictKeyExistsDetail is errdetail_apply_conflict's CT_INSERT_EXISTS /
+// CT_UPDATE_EXISTS head (conflict.c): with the local row's commit
+// timestamp known (track_commit_timestamp) it names who modified it —
+// locally, a replication origin by name, or an origin that no longer
+// exists (e.g. a finished table sync's pg_<subid>_<relid>) — and when;
+// without it, only the transaction. M0149-0071b.
+func conflictKeyExistsDetail(ctx *Context, idxName string, xmin uint32) string {
+	if ctx != nil && ctx.TxnMgr != nil && ctx.TxnMgr.TrackCommitTimestamp() {
+		if info, ok := ctx.TxnMgr.CommitTsData(storage.TransactionID(xmin)); ok && !info.Time.IsZero() {
+			at := info.Time.Format("2006-01-02 15:04:05.999999-07")
+			if info.Origin == 0 {
+				return fmt.Sprintf("Key already exists in unique index \"%s\", modified locally in transaction %d at %s.", idxName, xmin, at)
+			}
+			if name, ok := replOriginNames.Load(info.Origin); ok {
+				return fmt.Sprintf("Key already exists in unique index \"%s\", modified by origin \"%s\" in transaction %d at %s.", idxName, name, xmin, at)
+			}
+			return fmt.Sprintf("Key already exists in unique index \"%s\", modified by a non-existent origin in transaction %d at %s.", idxName, xmin, at)
+		}
+	}
+	return fmt.Sprintf("Key already exists in unique index \"%s\", modified in transaction %d.", idxName, xmin)
 }
 
 // applyIndexValueDesc is BuildIndexValueDescription: "(a, b)=(1, 2)".
@@ -168,6 +190,11 @@ func pgServerLogText(ee *ExecError) string {
 	out := ee.Message
 	if ee.Detail != "" {
 		out += "\nDETAIL:  " + strings.ReplaceAll(ee.Detail, "\n", "\n\t")
+	}
+	if ee.Context != "" {
+		// errcontext lines (the apply worker's apply_error_callback).
+		// M0149-0071b.
+		out += "\nCONTEXT:  " + strings.ReplaceAll(ee.Context, "\n", "\n\t")
 	}
 	return out
 }

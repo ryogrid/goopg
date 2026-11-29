@@ -173,4 +173,5 @@ func (w *ApplyWorker) applyStreamPrepare(m *xlog.DecodedMessage) error {
 func (w *ApplyWorker) ResetStreams() {
 	w.stopParallelWorkers()
 	w.inStream, w.streamXid, w.streams = false, 0, nil
+	w.skipFinishLSN = 0
 }

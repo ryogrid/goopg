@@ -106,6 +106,10 @@ type Subscription struct {
 	// table sync worker disables the subscription
 	// (DisableSubscriptionAndExit) instead of retrying it. M0149-0071a.
 	DisableOnErr bool
+	// SkipLSN is pg_subscription.subskiplsn (ALTER SUBSCRIPTION ... SKIP
+	// (lsn = ...)): the finish LSN of the remote transaction the apply
+	// worker skips; 0 is InvalidXLogRecPtr (no skip). M0149-0071b.
+	SkipLSN uint64
 	// Binary is pg_subscription.subbinary (WITH (binary = true)): table
 	// sync copies in binary format and the apply worker asks pgoutput for
 	// binary tuple columns.
@@ -757,6 +761,24 @@ func (p *PubSub) SetSubscriptionDisableOnErr(name string, on bool, dbOid ...uint
 	}
 	sub.DisableOnErr = on
 	return nil
+}
+
+// SetSubscriptionSkipLSN sets pg_subscription.subskiplsn (0 clears it).
+// M0149-0071b.
+func (p *PubSub) SetSubscriptionSkipLSN(name string, lsn uint64, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.SkipLSN = lsn
+	return nil
+}
+
+// FormatLSN renders an LSN as pg_lsn's output, %X/%X.
+func FormatLSN(lsn uint64) string {
+	return fmt.Sprintf("%X/%X", uint32(lsn>>32), uint32(lsn))
 }
 
 // SetSubscriptionStreaming sets pg_subscription.substream ("f", "t" or

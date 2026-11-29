@@ -78,6 +78,20 @@ type ApplyWorker struct {
 	// remoteFinalLSN is the open transaction's final LSN (the Begin
 	// message's final_lsn, worker.c remote_final_lsn).
 	remoteFinalLSN uint64
+	// remoteXID is the open remote transaction's xid (the apply error
+	// CONTEXT's "in transaction %u"). M0149-0071b.
+	remoteXID uint32
+	// skipFinishLSN is skip_xact_finish_lsn: non-zero while the changes of
+	// the transaction subskiplsn names are skipped (applyworker_skip.go).
+	skipFinishLSN uint64
+	// persistSub writes the subscription's pg_subscription row (the
+	// subskiplsn clear). paChild marks a parallel apply worker, which
+	// neither starts nor clears a skip. M0149-0071b.
+	persistSub func(catalog.Subscription)
+	paChild    bool
+	// onSyncReady asks the launcher to restart the worker (two_phase
+	// pending, every table now READY). M0149-0071b.
+	onSyncReady func()
 
 	// currentTx is the in-progress local transaction opened on
 	// `B` and closed on `C` / abort. Apply work happens inside
@@ -232,6 +246,11 @@ func (w *ApplyWorker) ApplyMessage(m *xlog.DecodedMessage) (uint64, error) {
 		// is spooled until the stream commits. M0149-0063b.
 		return 0, w.spoolStreamChange(m)
 	}
+	if w.skippingChange(m.Kind) {
+		// is_skipping_changes: the change of a skipped transaction is
+		// dropped. M0149-0071b.
+		return 0, nil
+	}
 	switch m.Kind {
 	case 'S', 'E', 'A':
 		err = w.applyStreamControl(m)
@@ -302,6 +321,12 @@ func (w *ApplyWorker) ApplyMessage(m *xlog.DecodedMessage) (uint64, error) {
 		err = fmt.Errorf("applyworker: unsupported pgoutput kind %q", m.Kind)
 	}
 	var ee *ExecError
+	if errors.As(err, &ee) && ee.Context == "" {
+		// apply_error_callback: the CONTEXT naming the remote transaction
+		// and its finish LSN, which ALTER SUBSCRIPTION ... SKIP takes.
+		// M0149-0071b.
+		ee.Context = w.applyErrorContext(m)
+	}
 	if errors.As(err, &ee) {
 		// The apply error as PG's server log shows it (ReportApplyConflict,
 		// the SET ROLE / privilege / RLS refusals, ...).
@@ -346,6 +371,10 @@ func (w *ApplyWorker) applyBegin(m *xlog.DecodedMessage) error {
 	// should_apply_changes_for_rel compares with a SYNCDONE rel's sync
 	// LSN. M0149-0061b.
 	w.remoteFinalLSN = m.CommitLSN
+	w.remoteXID = uint32(m.XID)
+	// maybe_start_skipping_changes(final_lsn / prepare_lsn / the streamed
+	// transaction's commit or prepare LSN at replay). M0149-0071b.
+	w.maybeStartSkipping(m.CommitLSN)
 	return nil
 }
 
@@ -1054,6 +1083,7 @@ func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
 			remoteEnd = m.CommitLSN
 		}
 		w.txnMgr.SetTxnOriginProgress(w.currentTx, remoteEnd, int64(m.CommitTime))
+		w.stopSkipping()
 		if err := w.txnMgr.Commit(w.currentTx); err != nil {
 			return fmt.Errorf("applyworker: commit (commit_lsn=%d): %w", m.CommitLSN, err)
 		}
@@ -1076,6 +1106,9 @@ func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
 	w.log().Info("logical apply: commit",
 		"event", xlog.EventApplyCommit,
 		"sub", w.subName, "xid", m.XID, "lsn", m.CommitLSN)
+	// clear_subscription_skip_lsn(commit_lsn). M0149-0071b.
+	w.stopSkipping()
+	w.clearSkipLSN(m.CommitLSN)
 	return nil
 }
 
@@ -1094,6 +1127,7 @@ func (w *ApplyWorker) promoteSyncedRels(commitLSN uint64) {
 	if w.pubsub == nil || w.subName == "" {
 		return
 	}
+	promoted := false
 	for _, sr := range w.pubsub.SubscriptionRels(w.subName) {
 		if sr.State != catalog.SubRelStateSyncDone {
 			continue
@@ -1109,6 +1143,27 @@ func (w *ApplyWorker) promoteSyncedRels(commitLSN uint64) {
 				"from", catalog.SubRelStateSyncDone,
 				"to", catalog.SubRelStateReady,
 				"lsn", commitLSN)
+			promoted = true
+		}
+	}
+	// process_syncing_tables_for_apply: once every table is READY a
+	// subscription whose two_phase is pending has its worker restart at
+	// once ("will restart so that two_phase can be enabled"), before it
+	// applies anything more — a later prepared transaction then arrives
+	// at its PREPARE, with the prepare LSN as its finish LSN. goopg's
+	// launcher used to notice only at its next poll. M0149-0071b.
+	if promoted && w.onSyncReady != nil {
+		if sub, ok := w.currentSubscription(); ok && sub.TwoPhase() == "p" {
+			ready := true
+			for _, sr := range w.pubsub.SubscriptionRels(w.subName) {
+				if sr.State != catalog.SubRelStateReady {
+					ready = false
+					break
+				}
+			}
+			if ready {
+				w.onSyncReady()
+			}
 		}
 	}
 }

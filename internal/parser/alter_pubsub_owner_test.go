@@ -229,11 +229,11 @@ func TestParseAlterSubscriptionEscapeHatch(t *testing.T) {
 			}
 		}
 	}
-	// The unmodelled tails, and PUBLICATION's non-take of the
+	// The unmodelled tails (SKIP left this list when it landed —
+	// M0149-0071b, TestParseAlterSubscriptionSkip), and PUBLICATION's non-take of the
 	// subscription-only arms, stay CompatNoop. (SET PUBLICATION left this
 	// list when the publication-list arms landed — M0122-0014.)
 	for _, sql := range []string{
-		"ALTER SUBSCRIPTION mysub SKIP (lsn = '0/16B3740')",
 		"ALTER SUBSCRIPTION mysub RENAME TO othersub",
 		"ALTER PUBLICATION mypub ENABLE",
 		"ALTER PUBLICATION mypub DISABLE",

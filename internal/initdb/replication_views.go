@@ -587,6 +587,9 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 		Columns: []catalog.Column{
 			{Name: "oid", Type: catalog.Type{Name: "text"}},
 			{Name: "subdbid", Type: catalog.Type{Name: "text"}},
+			// subskiplsn (ALTER SUBSCRIPTION ... SKIP), in PG's column
+			// position; rendered %X/%X. M0149-0071b.
+			{Name: "subskiplsn", Type: catalog.Type{Name: "text"}},
 			{Name: "subname", Type: catalog.Type{Name: "text"}},
 			{Name: "subowner", Type: catalog.Type{Name: "text"}},
 			// The flag columns are bool, as in PG, so a poll such as
@@ -631,6 +634,7 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 				// The live database is "postgres", whose pg_database.oid is
 				// catalog.PostgresDBOid (5) as in PG (M0149-0001a1 S2).
 				fmt.Sprintf("%d", catalog.PostgresDBOid), // subdbid
+				catalog.FormatLSN(sub.SkipLSN),           // subskiplsn (M0149-0071b)
 				sub.Name,
 				fmt.Sprintf("%d", sub.Owner), // subowner
 				boolText(sub.Enabled),

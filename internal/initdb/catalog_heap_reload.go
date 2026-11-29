@@ -1801,6 +1801,7 @@ func reloadSubscriptionsFromHeap(mgr *storage.Manager, pubsub *catalog.PubSub, c
 				Binary:       decoded[6].BoolValue(),
 				RunAsOwner:   decoded[11].BoolValue(),
 				DisableOnErr: decoded[9].BoolValue(), // subdisableonerr (M0149-0071a)
+				SkipLSN:      uint64(decoded[2].Int), // subskiplsn (M0149-0071b)
 				Conninfo:     decoded[13].StringValue(),
 				SlotName:     decoded[14].StringValue(),
 				Publications: executor.ParseTextArrayLiteral(decoded[16].StringValue()),

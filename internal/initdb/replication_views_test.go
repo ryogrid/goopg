@@ -302,40 +302,40 @@ func TestPgSubscriptionViewRendersRows(t *testing.T) {
 	}
 	byName := map[string][]string{}
 	for _, r := range rows {
-		byName[r[2]] = r
+		byName[r[3]] = r
 	}
 	row := byName["s1"]
 	if row == nil {
 		t.Fatalf("no row for s1: %v", rows)
 	}
-	// oid, subdbid, subname, subowner, subenabled, subbinary,
+	// oid, subdbid, subskiplsn (M0149-0071b), subname, subowner, subenabled, subbinary,
 	// substream, subtwophasestate, subdisableonerr, subpasswordrequired,
 	// subrunasowner, suborigin, subfailover, subconninfo, subslotname,
 	// subsynccommit, subpublications.
-	if row[2] != "s1" {
-		t.Errorf("subname=%q want s1", row[2])
+	if row[3] != "s1" {
+		t.Errorf("subname=%q want s1", row[3])
 	}
-	if row[4] != "t" {
-		t.Errorf("subenabled=%q want t", row[4])
+	if row[5] != "t" {
+		t.Errorf("subenabled=%q want t", row[5])
 	}
-	if row[13] != "host=remote dbname=app" {
-		t.Errorf("subconninfo=%q", row[13])
+	if row[14] != "host=remote dbname=app" {
+		t.Errorf("subconninfo=%q", row[14])
 	}
-	if row[14] != "s1" {
-		t.Errorf("subslotname=%q want s1", row[14])
+	if row[15] != "s1" {
+		t.Errorf("subslotname=%q want s1", row[15])
 	}
-	if row[16] != "{p1}" {
-		t.Errorf("subpublications=%q want {p1}", row[16])
+	if row[17] != "{p1}" {
+		t.Errorf("subpublications=%q want {p1}", row[17])
 	}
 	none := byName["s2"]
 	if none == nil {
 		t.Fatalf("no row for s2: %v", rows)
 	}
-	if none[14] != "" {
-		t.Errorf("s2 subslotname=%q want \"\" (NULL: slot_name = NONE)", none[14])
+	if none[15] != "" {
+		t.Errorf("s2 subslotname=%q want \"\" (NULL: slot_name = NONE)", none[15])
 	}
-	if none[4] != "f" {
-		t.Errorf("s2 subenabled=%q want f", none[4])
+	if none[5] != "f" {
+		t.Errorf("s2 subenabled=%q want f", none[5])
 	}
 }
 

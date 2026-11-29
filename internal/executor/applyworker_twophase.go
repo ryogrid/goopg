@@ -88,6 +88,9 @@ func (w *ApplyWorker) applyPrepare(m *xlog.DecodedMessage) error {
 		}
 	}
 	w.txnMgr.SetTxnOriginProgress(w.currentTx, m.EndLSN, int64(m.PrepareTime))
+	// apply_handle_prepare: a skipped transaction still prepares (empty),
+	// then subskiplsn is cleared. M0149-0071b.
+	w.stopSkipping()
 	if err := w.prepared.PrepareApplyTransaction(w.currentTx, gid, dbOid); err != nil {
 		w.SafeRollback()
 		return err
@@ -98,6 +101,7 @@ func (w *ApplyWorker) applyPrepare(m *xlog.DecodedMessage) error {
 	w.currentTx = transam.Transaction{}
 	w.promoteSyncedRels(m.EndLSN)
 	w.log().Info("logical apply: prepare", "sub", w.subName, "xid", m.XID, "gid", gid, "lsn", m.PrepareLSN)
+	w.clearSkipLSN(m.PrepareLSN)
 	return nil
 }
 
@@ -119,5 +123,7 @@ func (w *ApplyWorker) applyFinishPrepared(m *xlog.DecodedMessage, commit bool) e
 	}
 	w.log().Info("logical apply: finish prepared", "sub", w.subName, "gid", gid, "commit", commit, "found", found)
 	w.promoteSyncedRels(m.EndLSN)
+	// clear_subscription_skip_lsn(end_lsn / rollback_end_lsn). M0149-0071b.
+	w.clearSkipLSN(m.EndLSN)
 	return nil
 }

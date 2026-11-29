@@ -3174,6 +3174,19 @@ type AlterSubscriptionEnableStmt struct {
 func (s *AlterSubscriptionEnableStmt) Pos() int  { return s.pos }
 func (s *AlterSubscriptionEnableStmt) stmtNode() {}
 
+// AlterSubscriptionSkipStmt — `ALTER SUBSCRIPTION name SKIP ( lsn = 'X/Y' |
+// NONE )` (AlterSubscription's ALTER_SUBSCRIPTION_SKIP; gram.y
+// AlterSubscriptionStmt's SKIP definition arm). Options is the raw
+// definition list; the executor accepts only lsn. M0149-0071b.
+type AlterSubscriptionSkipStmt struct {
+	pos     int
+	Name    string
+	Options map[string]string
+}
+
+func (s *AlterSubscriptionSkipStmt) Pos() int  { return s.pos }
+func (s *AlterSubscriptionSkipStmt) stmtNode() {}
+
 // AlterSubscriptionSetStmt — `ALTER SUBSCRIPTION name SET ( option = value
 // [, ...] )` (ALTER_SUBSCRIPTION_OPTIONS). Options is the raw WITH-style
 // key/value map; slot_name is modelled (NONE disassociates the slot), the

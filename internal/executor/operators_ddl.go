@@ -212,6 +212,8 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 		return nil, o.execAlterSubscriptionOwner(s)
 	case *parser.AlterSubscriptionEnableStmt:
 		return nil, o.execAlterSubscriptionEnable(s)
+	case *parser.AlterSubscriptionSkipStmt:
+		return nil, o.execAlterSubscriptionSkip(s)
 	case *parser.AlterSubscriptionSetStmt:
 		return nil, o.execAlterSubscriptionSet(s)
 	case *parser.AlterSubscriptionPublicationsStmt:
@@ -2317,6 +2319,55 @@ func (o *ddlOp) execAlterSubscriptionEnable(s *parser.AlterSubscriptionEnableStm
 	}
 	if o.ctx.OnSubscriptionChange != nil {
 		o.ctx.OnSubscriptionChange()
+	}
+	return nil
+}
+
+// execAlterSubscriptionSkip is AlterSubscription's ALTER_SUBSCRIPTION_SKIP
+// (subscriptioncmds.c): parse_subscription_options with only SUBOPT_LSN —
+// "none" resets subskiplsn, anything else must be a valid, non-zero
+// pg_lsn ("invalid WAL location (LSN): %s") — then subskiplsn is written.
+// The apply worker skips the remote transaction whose finish LSN equals it
+// and clears it. PG also refuses an LSN below the subscription origin's
+// remote_lsn; goopg has no origin progress yet (ledgered). M0149-0071b.
+func (o *ddlOp) execAlterSubscriptionSkip(s *parser.AlterSubscriptionSkipStmt) error {
+	if o.ctx.PubSub == nil {
+		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER SUBSCRIPTION requires PubSub registry in Context"}
+	}
+	subDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if _, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); !ok {
+		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription %q does not exist", s.Name)}
+	}
+	var lsn uint64
+	found := false
+	for name, val := range s.Options {
+		if name != "lsn" {
+			return &ExecError{Code: "42601", Pos: s.Pos(), Message: fmt.Sprintf("unrecognized subscription parameter: \"%s\"", name)}
+		}
+		found = true
+		if val == "none" {
+			lsn = 0
+			continue
+		}
+		v, err := parsePgLSN(val)
+		if err != nil {
+			return err
+		}
+		if v == 0 {
+			return &ExecError{Code: "22023", Pos: s.Pos(), Message: fmt.Sprintf("invalid WAL location (LSN): %s", val)}
+		}
+		lsn = v
+	}
+	if !found {
+		return &ExecError{Code: "42601", Pos: s.Pos(), Message: "syntax error at or near \")\""}
+	}
+	if err := o.ctx.PubSub.SetSubscriptionSkipLSN(s.Name, lsn, subDBOid); err != nil {
+		return &ExecError{Code: "42704", Pos: s.Pos(), Message: err.Error()}
+	}
+	if cur, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
+		if err := syncSubscriptionRow(o.ctx, cur.OID, cur); err != nil {
+			return fmt.Errorf("pg_subscription heap write: %w", err)
+		}
 	}
 	return nil
 }

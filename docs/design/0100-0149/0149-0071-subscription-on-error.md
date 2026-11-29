@@ -1,6 +1,6 @@
 # 0149-0071 — Port subscription/t/029\_on\_error.pl: disable\_on\_error and ALTER SUBSCRIPTION … SKIP
 
-Status: 0071a done 2026-11-30; 0071b (SKIP) open.
+Status: done 2026-11-30 (0071a disable\_on\_error, 0071b SKIP). 029 passes on all three pairings.
 
 029 creates a subscription `WITH (disable_on_error = true, streaming = on, two_phase = on)` on a table whose
 subscriber copy already holds a conflicting primary key. It then expects:
@@ -12,7 +12,7 @@ subscriber copy already holds a conflicting primary key. It then expects:
    transaction.
 
 Port: `internal/testport/subscription_029_on_error_test.go`. The goopg publisher → PG 18.3 subscriber pairing passes.
-The two goopg-subscriber pairings pass steps 1–3 and are gated by `GOOPG_TAP_029` until 0071b lands.
+The other two pairings, all-goopg and PG 18.3 publisher → goopg subscriber, pass as well. The test is no longer gated.
 
 ## 0071a — disable\_on\_error (done)
 
@@ -52,13 +52,48 @@ Ledgered:
 - The remaining view columns are untyped.
 - COPY FROM errors lose DETAIL / CONTEXT on the wire (M0149-0106).
 
-## 0071b — SKIP (open)
+## 0071b — SKIP (done)
 
-- The conflict log's CONTEXT must name the transaction and its finish LSN (apply\_error\_callback: `processing remote
-  data for replication origin "pg_N" during message type "INSERT" for replication target relation "public.tbl" in
-  transaction X, finished at A/B`).
-- `ALTER SUBSCRIPTION … SKIP (lsn = …)` stores subskiplsn, which the virtual view must show.
-- The apply worker skips the transaction whose finish LSN matches (maybe\_start\_skipping\_changes /
-  stop\_skipping\_changes). It logs `logical replication completed skipping transaction at LSN …` and clears
-  subskiplsn. This covers plain, prepared (the skip happens at PREPARE; COMMIT PREPARED then finds no gid) and
-  streamed transactions.
+- **Catalog.** `Subscription.SkipLSN` is `subskiplsn`. It is heap row column 2 and is reloaded. Both virtual views show
+  it as `%X/%X` text, in PG's column position (`catalog.FormatLSN`).
+- **`ALTER SUBSCRIPTION … SKIP (lsn = 'X/Y' | NONE)`.**
+  - Parser: `AlterSubscriptionSkipStmt`, in the hand parser in `internal/parser/ddl.go`.
+  - Executor: `execAlterSubscriptionSkip`, the ALTER\_SUBSCRIPTION\_SKIP arm of `parse_subscription_options`. NONE
+    resets the LSN, `0/0` is "invalid WAL location (LSN): 0/0", and any other option is "unrecognized subscription
+    parameter".
+  - PG 18 has no superuser check here.
+  - Not implemented: the check against the origin's remote\_lsn (needs M0149-0056d).
+- **Skipping** (`internal/executor/applyworker_skip.go`).
+  - `maybeStartSkipping` runs in `applyBegin`, so it covers BEGIN's final\_lsn, BEGIN PREPARE's prepare\_lsn and a
+    streamed transaction's commit or prepare LSN at replay. It logs `logical replication starts skipping transaction
+    at LSN …`.
+  - While skipping, INSERT / UPDATE / DELETE / TRUNCATE are dropped; Relation messages still apply.
+  - At the commit, prepare or finish-prepared, `stopSkipping` logs `… completed skipping …` and `clearSkipLSN` clears
+    and persists subskiplsn. A skip LSN that named another transaction is still cleared, with the WARNING "skip-LSN of
+    subscription … cleared".
+  - The skipped transaction still commits, or prepares empty, so COMMIT PREPARED finds its gid.
+  - While subskiplsn is set, the leader starts no parallel apply worker (`pa_can_start`).
+- **Apply error CONTEXT** (`applyErrorContext`, apply\_error\_callback). Example: `processing remote data for
+  replication origin "pg_N" during message type "INSERT" for replication target relation "s.t" in transaction X,
+  finished at A/B`. `pgServerLogText` now renders `CONTEXT:`.
+- **Conflict DETAIL** (`conflictKeyExistsDetail`, errdetail\_apply\_conflict). With track\_commit\_timestamp on, the
+  DETAIL says whether the local row was modified locally, by origin "name", or by a non-existent origin, and when.
+- **Table-sync origin.** The copy commits under `TableSyncOrigin()`, standing in for PG's `pg_<subid>_<relid>`, which
+  is dropped once the table is READY. So a later conflict with a copied row reports "modified by a non-existent
+  origin", as PG does.
+- **Prompt two\_phase restart** (`promoteSyncedRels` → `onSyncReady` → launcher `Wake`). When the last table turns
+  READY and two\_phase is pending, the worker is restarted at once (process\_syncing\_tables\_for\_apply). Before
+  this, the launcher noticed only at its next poll. A PREPARE arriving in between was first sent as a plain
+  transaction (finish LSN = COMMIT PREPARED) and, after the restart, as a prepared one (finish LSN = PREPARE). So
+  the LSN given to SKIP never matched.
+
+Tests: TestApplyWorkerSkipTransaction, TestConflictKeyExistsDetailOrigins, TestAlterSubscriptionSkipAndDisableOnError,
+TestParseAlterSubscriptionSkip. Regress: subscription 162 → 121 mismatch lines.
+
+Ledgered:
+
+- the origin-LSN check;
+- subskiplsn is cleared after the applied commit, not inside it;
+- the subskiplsn column is text, not pg\_lsn;
+- table-sync origin ids can collide;
+- the column-level CONTEXT variant is not produced.

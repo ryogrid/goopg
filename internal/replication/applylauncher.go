@@ -51,6 +51,9 @@ type ApplyLauncherConfig struct {
 	// PersistSubscription writes a subscription's pg_subscription row (the
 	// apply worker's UpdateTwoPhaseState). nil: registry only. M0149-0068b.
 	PersistSubscription func(sub catalog.Subscription)
+	// wake is the launcher's Wake, for a worker asking to be restarted
+	// (set by NewApplyLauncher). M0149-0071b.
+	wake func()
 	// ApplyPrepared is the server's two-phase machinery for applying
 	// prepared transactions. nil: prepare fails as with
 	// max_prepared_transactions = 0. M0149-0068b.
@@ -112,11 +115,13 @@ func NewApplyLauncher(cfg ApplyLauncherConfig) *ApplyLauncher {
 	if cfg.User == "" {
 		cfg.User = "postgres"
 	}
-	return &ApplyLauncher{
+	l := &ApplyLauncher{
 		cfg:     cfg,
 		workers: map[string]*launchedWorker{},
 		wake:    make(chan struct{}, 1),
 	}
+	l.cfg.wake = l.Wake
+	return l
 }
 
 // Wake nudges the launcher to rescan immediately. Safe to call from
@@ -433,6 +438,9 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	if cfg.ApplyPrepared != nil {
 		apply.SetPreparedHooks(cfg.ApplyPrepared)
 	}
+	// clear_subscription_skip_lsn writes the row. M0149-0071b.
+	apply.SetPersistSubscription(cfg.PersistSubscription)
+	apply.SetSyncReadyHook(cfg.wake)
 
 	rec := NewLogicalReceiver(LogicalReceiverConfig{
 		PrimaryAddr:     addr,

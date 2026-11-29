@@ -309,6 +309,10 @@ func (s *Server) refreshOpenWriter(subName string, rels map[uint32]*refreshRel) 
 		ectx.Tx = tx
 		ectx.Snap = snap
 		ectx.CurrentDatabaseOid = rr.dbOid
+		// The copy commits under the table sync's replication origin
+		// (replorigin_session_setup before copy_table), so its rows'
+		// commit timestamps carry it. M0149-0071b.
+		s.cfg.TxnMgr.SetTxnOrigin(tx, executor.TableSyncOrigin())
 		from, err := executor.NewCopyFromExecutor(ectx, &optimizer.Copy{
 			Direction:   optimizer.CopyFrom,
 			Table:       tbl,

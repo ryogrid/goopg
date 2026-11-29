@@ -63,6 +63,7 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 	}
 	runAs := NewBoolDatum(sub.RunAsOwner)
 	disableOnErr := NewBoolDatum(sub.DisableOnErr)
+	skipLSN := NewIntDatum(int64(sub.SkipLSN))
 	stream := logicalRepStreamOff
 	if sub.Streaming != "" {
 		stream = sub.Streaming
@@ -75,7 +76,7 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 	return Row{
 		NewIntDatum(int64(sub.OID)),   // oid
 		NewIntDatum(int64(sub.DBOid)), // subdbid
-		NewIntDatum(0),                // subskiplsn — pg_lsn 0/0 (no skip)
+		skipLSN,                       // subskiplsn (M0149-0071b)
 		NewStringDatum(sub.Name),      // subname
 		NewIntDatum(int64(owner)),     // subowner
 		NewBoolDatum(sub.Enabled),     // subenabled

@@ -17712,7 +17712,7 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 023 last section \(wait\_for\_log ERROR: .\*logical replication parallel apply worker.\*\) ← leader\-side ProcessParallelApplyMessage 'E' \(1 link\).
   - 2026\-11\-29 \(done\): applyworker\_parallel.go finishParallel wraps a worker error as 55000 "logical replication parallel apply worker exited due to error" with CONTEXT "<worker context>\\nlogical replication parallel apply worker" \(paExitedError\); the worker logs errors it raises outside ApplyMessage \(commit / prepare arms, logOwnError\). The leader\-as\-deadlock\-victim path is unchanged. Tests TestApplyWorkerParallelPrepareFailure, TestApplyWorkerStreamPrepare \(refactored onto streamPrepareFixture\).
   Movement: yes — tap 023 all-goopg not-tried → PASS; goopg-publisher-pg18-subscriber → PASS; pg18-publisher-goopg-subscriber blocked on M0149-0056d \(skipped\)
-- [ ] **M0149-0071 — port subscription/t/029_on_error.pl**
+- [x] **M0149-0071 — port subscription/t/029_on_error.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/029_on_error.pl` — `disable_on_error` and `ALTER SUBSCRIPTION … SKIP`.
@@ -17730,11 +17730,23 @@ verify each at HEAD when the task starts.
     - Fixed on the path: the virtual pg\_subscription's flag columns were text, so `subenabled = false` failed with "text = bool". They are now bool.
     - Tests: TestCopyFromUniqueViolationRejected, TestRunTableSyncManagerFailedCopyAborts, TestApplyLauncherDisableOnError.
   Movement: yes — tap 029 not-tried → goopg-publisher-pg18-subscriber PASS; goopg-subscriber pairings advance past both disable steps \(blocked on 0071b\); regress copy 67→49
-- [ ] **M0149-0071b — ALTER SUBSCRIPTION … SKIP \(lsn\): subskiplsn, skipping the failed transaction, conflict CONTEXT with "finished at"**
+- [x] **M0149-0071b — ALTER SUBSCRIPTION … SKIP \(lsn\): subskiplsn, skipping the failed transaction, conflict CONTEXT with "finished at"**
   Kind: impl
   Parent: M0149-0071
   - Path\-to\-TAP: 029 test\_skip\_lsn ← the conflict log's CONTEXT `… for replication target relation "public.tbl" in transaction N, finished at X/Y` \(apply\_error\_callback\) + ALTER SUBSCRIPTION SKIP \(lsn = …\) storing subskiplsn \+ maybe\_start\_skipping\_changes / stop\_skipping\_changes \("logical replication completed skipping transaction at LSN …", subskiplsn reset to 0/0\) for plain, prepared and streamed transactions.
-  - The virtual pg\_subscription builders have no subskiplsn column yet; the heap row writes 0.
+  - 2026\-11\-30 \(done\):
+    - Subscription.SkipLSN is subskiplsn: heap row column 2, reloaded, and in both virtual views \(PG position, text %X/%X\).
+    - ALTER SUBSCRIPTION … SKIP \(lsn = 'X/Y' | NONE\): parser AlterSubscriptionSkipStmt; execAlterSubscriptionSkip gives "invalid WAL location \(LSN\): 0/0" and "unrecognized subscription parameter".
+    - applyworker\_skip.go:
+      - maybeStartSkipping runs in applyBegin \(BEGIN final\_lsn, BEGIN PREPARE prepare\_lsn, streamed commit/prepare at replay\); while skipping, I/U/D/T are dropped.
+      - stopSkipping / clearSkipLSN run at commit, prepare and finish\-prepared. A mismatched skip LSN is cleared with a WARNING.
+      - pa\_can\_start declines a parallel worker while subskiplsn is set.
+    - apply\_error\_callback CONTEXT \(applyErrorContext\) is rendered by pgServerLogText.
+    - errdetail\_apply\_conflict's commit\-timestamp forms \(conflictKeyExistsDetail: locally / by origin "name" / by a non\-existent origin\).
+    - The table\-sync copy commits under a sync origin \(TableSyncOrigin\), so its rows read "modified by a non\-existent origin".
+    - On the path: once every table is READY, a worker whose two\_phase is pending wakes the launcher to restart it at once \(process\_syncing\_tables\_for\_apply\). Without this, a later PREPARE arrived first as a plain transaction and then as a prepared one, and its finish LSN changed between retries.
+    - Tests: TestApplyWorkerSkipTransaction, TestConflictKeyExistsDetailOrigins, TestAlterSubscriptionSkipAndDisableOnError, TestParseAlterSubscriptionSkip.
+  Movement: yes — tap 029 all three pairings PASS \(un\-gated\); regress subscription 162→121
 - [!] **M0149-0072 — port recovery/t/040_standby_failover_slots_sync.pl** — blocked-on M0149-0035a
   Kind: impl
   Parent: none
