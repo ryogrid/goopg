@@ -114,3 +114,20 @@ func (s *Server) checkPublicationsOrigin(subName, conninfo string, pubs []string
 	return nil, &executor.ExecError{Code: "08006",
 		Message: fmt.Sprintf("subscription \"%s\" could not connect to the publisher: %v", subName, errors.Unwrap(err))}
 }
+
+// alterSubscriptionSlot is the executor's AlterSubscriptionSlot hook
+// (AlterSubscription → walrcv_alter_slot). M0149-0068b.
+func (s *Server) alterSubscriptionSlot(subName, conninfo, slotName string, twoPhase, failover *bool) error {
+	err := s.applyLauncher.AlterPublisherSlot(conninfo, slotName, twoPhase, failover)
+	var rce *replication.RemoteCommandError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &rce):
+		return &executor.ExecError{Code: "08P01",
+			Message: fmt.Sprintf("could not alter replication slot \"%s\": %s", slotName, rce.Error())}
+	default:
+		return &executor.ExecError{Code: "08006",
+			Message: fmt.Sprintf("subscription \"%s\" could not connect to the publisher: %v", subName, errors.Unwrap(err))}
+	}
+}

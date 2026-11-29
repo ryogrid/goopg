@@ -48,6 +48,14 @@ type ApplyLauncherConfig struct {
 	// Setting reads a subscriber GUC (nil: defaults). M0149-0063c.
 	Setting func(name string) (string, bool)
 
+	// PersistSubscription writes a subscription's pg_subscription row (the
+	// apply worker's UpdateTwoPhaseState). nil: registry only. M0149-0068b.
+	PersistSubscription func(sub catalog.Subscription)
+	// ApplyPrepared is the server's two-phase machinery for applying
+	// prepared transactions. nil: prepare fails as with
+	// max_prepared_transactions = 0. M0149-0068b.
+	ApplyPrepared executor.ApplyPreparedHooks
+
 	// User overrides the role used when the launcher dials the
 	// publisher. Empty falls back to "postgres" so the loopback /
 	// trust auth path matches existing replication setups.
@@ -122,6 +130,12 @@ func NewApplyLauncher(cfg ApplyLauncherConfig) *ApplyLauncher {
 // port and application_name, and this server's own user.
 func (l *ApplyLauncher) CreatePublisherSlot(conninfo, slotName string) error {
 	return CreateRemoteLogicalSlot(context.Background(), l.publisherConfig(conninfo, slotName))
+}
+
+// AlterPublisherSlot changes slotName's two_phase / failover on the
+// subscription's publisher (ALTER SUBSCRIPTION SET). M0149-0068b.
+func (l *ApplyLauncher) AlterPublisherSlot(conninfo, slotName string, twoPhase, failover *bool) error {
+	return AlterRemoteSlot(context.Background(), l.publisherConfig(conninfo, slotName), twoPhase, failover)
 }
 
 // DropPublisherSlot drops slotName on the subscription's publisher (DROP
@@ -244,7 +258,16 @@ func (l *ApplyLauncher) reconcile(ctx context.Context) {
 
 	l.mu.Lock()
 	for name, w := range l.workers {
-		if sub, ok := enabled[name]; !ok || sub.Binary != w.binary || sub.Origin != w.origin || sub.Streaming != w.streaming {
+		// A worker started while two_phase was pending restarts once every
+		// table is ready, so the next start enables two_phase
+		// (process_syncing_tables_for_apply: "will restart so that
+		// two_phase can be enabled"). M0149-0068b.
+		restartForTwoPhase := false
+		if sub, ok := enabled[name]; ok && sub.TwoPhase() == "p" && allTablesyncsReady(l.cfg.PubSub, name) {
+			restartForTwoPhase = true
+			l.cfg.Logger.Info(fmt.Sprintf("logical replication apply worker for subscription \"%s\" will restart so that two_phase can be enabled", name))
+		}
+		if sub, ok := enabled[name]; !ok || restartForTwoPhase || sub.Binary != w.binary || sub.Origin != w.origin || sub.Streaming != w.streaming {
 			toStop = append(toStop, w)
 			delete(l.workers, name)
 		}
@@ -360,6 +383,28 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	// receiver's Run loop owns the entire connect / reconnect
 	// lifecycle so a publisher restart or transient network blip
 	// no longer terminates the apply worker (M0103-0003).
+	// two_phase pending and every table synced: start with two_phase and
+	// mark the subscription enabled for it (run_apply_worker →
+	// UpdateTwoPhaseState(ENABLED)). Later starts rely on the slot.
+	// M0149-0068b.
+	twoPhaseStart := false
+	if sub.TwoPhase() == "p" {
+		apply.PromoteSyncedRels(startLSN)
+	}
+	if sub.TwoPhase() == "p" && allTablesyncsReady(cfg.PubSub, sub.Name) {
+		twoPhaseStart = true
+		if cfg.PubSub != nil {
+			_ = cfg.PubSub.SetSubscriptionTwoPhaseState(sub.Name, "e", sub.DBOid)
+			if cur, ok := cfg.PubSub.LookupSubscription(sub.Name, sub.DBOid); ok && cfg.PersistSubscription != nil {
+				cfg.PersistSubscription(*cur)
+			}
+		}
+	}
+	apply.SetTwoPhase(twoPhaseStart || sub.TwoPhase() == "e")
+	if cfg.ApplyPrepared != nil {
+		apply.SetPreparedHooks(cfg.ApplyPrepared)
+	}
+
 	rec := NewLogicalReceiver(LogicalReceiverConfig{
 		PrimaryAddr:     addr,
 		User:            cfg.User,
@@ -369,6 +414,7 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 		Binary:          sub.Binary,
 		Origin:          sub.Origin,
 		Streaming:       sub.StreamingMode(),
+		TwoPhase:        twoPhaseStart,
 		StartLSN:        startLSN,
 		Apply:           apply,
 	})
@@ -439,4 +485,18 @@ func parseSubscriptionConninfo(conninfo string) (addr, appName string) {
 		return "", appName
 	}
 	return host + ":" + port, appName
+}
+
+// allTablesyncsReady is AllTablesyncsReady: every pg_subscription_rel row of
+// the subscription is in state r. M0149-0068b.
+func allTablesyncsReady(ps *catalog.PubSub, subName string) bool {
+	if ps == nil {
+		return true
+	}
+	for _, sr := range ps.SubscriptionRels(subName) {
+		if sr.State != "r" {
+			return false
+		}
+	}
+	return true
 }

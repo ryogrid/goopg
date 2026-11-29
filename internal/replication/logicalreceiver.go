@@ -89,6 +89,11 @@ type LogicalReceiverConfig struct {
 	// in-progress transactions, at proto_version 2 (4 for parallel), as
 	// libpqrcv_startstreaming / ApplyWorkerMain do. M0149-0063b.
 	Streaming string
+	// TwoPhase asks the publisher to decode prepared transactions at their
+	// PREPARE (libpqrcv_startstreaming's "two_phase" 'on', proto_version 3+):
+	// sent on the start that moves the subscription's two_phase from
+	// pending to enabled; afterwards the slot keeps it. M0149-0068b.
+	TwoPhase bool
 
 	// StartLSN is the resume position. 0 maps to the slot's
 	// current `confirmed_flush_lsn`.
@@ -361,6 +366,23 @@ func runRemoteReplicationCommand(ctx context.Context, cfg LogicalReceiverConfig,
 // (SNAPSHOT 'nothing')`.
 func CreateRemoteLogicalSlot(ctx context.Context, cfg LogicalReceiverConfig) error {
 	return runRemoteReplicationCommand(ctx, cfg, fmt.Sprintf(`CREATE_REPLICATION_SLOT %s LOGICAL pgoutput (SNAPSHOT 'nothing')`, quoteSlotIdent(cfg.SlotName)))
+}
+
+// AlterRemoteSlot changes the subscription slot's two_phase / failover on
+// the publisher, as walrcv_alter_slot does (libpqrcv_alter_slot):
+// `ALTER_REPLICATION_SLOT "name" ( FAILOVER b, TWO_PHASE b )`. M0149-0068b.
+func AlterRemoteSlot(ctx context.Context, cfg LogicalReceiverConfig, twoPhase, failover *bool) error {
+	var opts []string
+	if failover != nil {
+		opts = append(opts, fmt.Sprintf("FAILOVER %t", *failover))
+	}
+	if twoPhase != nil {
+		opts = append(opts, fmt.Sprintf("TWO_PHASE %t", *twoPhase))
+	}
+	if len(opts) == 0 {
+		return nil
+	}
+	return runRemoteReplicationCommand(ctx, cfg, fmt.Sprintf(`ALTER_REPLICATION_SLOT %s ( %s )`, quoteSlotIdent(cfg.SlotName), strings.Join(opts, ", ")))
 }
 
 // DropRemoteSlot drops the subscription's slot on the publisher, as
@@ -695,6 +717,9 @@ func (r *LogicalReceiver) startStreaming() error {
 			proto = 4 // LOGICALREP_PROTO_STREAM_PARALLEL_VERSION_NUM
 		}
 	}
+	if r.cfg.TwoPhase && proto < 3 {
+		proto = 3 // LOGICALREP_PROTO_TWOPHASE_VERSION_NUM
+	}
 	// A reconnect receives every partly streamed transaction again from
 	// its first segment.
 	r.inStream = false
@@ -704,6 +729,9 @@ func (r *LogicalReceiver) startStreaming() error {
 	cmd := buildStartLogicalReplicationCommand(r.cfg.SlotName, start, proto, r.cfg.Publications)
 	if r.cfg.Streaming == "on" || r.cfg.Streaming == "parallel" {
 		cmd = strings.TrimSuffix(cmd, ")") + ", \"streaming\" '" + r.cfg.Streaming + "')"
+	}
+	if r.cfg.TwoPhase {
+		cmd = strings.TrimSuffix(cmd, ")") + ", \"two_phase\" 'on')"
 	}
 	if r.cfg.Binary {
 		cmd = strings.TrimSuffix(cmd, ")") + ", \"binary\" 'true')"

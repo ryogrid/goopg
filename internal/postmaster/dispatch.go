@@ -567,6 +567,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		ectx.CreateSubscriptionSlot, ectx.DropSubscriptionSlot, ectx.CheckPublicationsOnPublisher,
 			ectx.RefreshSubscriptionOnPublisher = s.subscriptionSlotHooks()
 		ectx.CheckPublicationsOriginOnPublisher = s.checkPublicationsOrigin
+		ectx.AlterSubscriptionSlot = s.alterSubscriptionSlot
 	}
 	ectx.DataDir = s.cfg.DataDir
 	// Keep the connection-time role set + auth UserStore in sync when the
@@ -3625,7 +3626,7 @@ func subscriptionRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
 			boolToText(sub.Enabled),
 			boolToText(sub.Binary), // subbinary
 			subStreamText(sub.Streaming), // substream (M0149-0063b)
-			"d",   // subtwophasestate disabled
+			sub.TwoPhase(), // subtwophasestate (M0149-0068b)
 			"f",   // subdisableonerr
 			"t",   // subpasswordrequired (upstream default)
 			ro,    // subrunasowner

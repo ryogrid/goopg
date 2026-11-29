@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"sort"
@@ -394,5 +395,176 @@ func TestApplyWorkerStreamedSubtransactionAbort(t *testing.T) {
 				t.Errorf("rows after the stream commit = %v, want [1 4 5]", ids)
 			}
 		})
+	}
+}
+
+// fakePreparedHooks records the apply worker's two-phase calls.
+type fakePreparedHooks struct {
+	max      int
+	prepared map[string]transam.Transaction
+	finished []string
+	mgr      *transam.Manager
+}
+
+func (f *fakePreparedHooks) MaxPreparedTransactions() int { return f.max }
+func (f *fakePreparedHooks) PreparedExists(gid string) bool {
+	_, ok := f.prepared[gid]
+	return ok
+}
+func (f *fakePreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid string, dbOid uint32) error {
+	f.prepared[gid] = tx
+	return nil
+}
+func (f *fakePreparedHooks) FinishPreparedApply(gid string, commit bool) (bool, error) {
+	tx, ok := f.prepared[gid]
+	if !ok {
+		return false, nil
+	}
+	delete(f.prepared, gid)
+	f.finished = append(f.finished, fmt.Sprintf("%s:%t", gid, commit))
+	if commit {
+		return true, f.mgr.Commit(tx)
+	}
+	return true, f.mgr.Rollback(tx)
+}
+
+// TestApplyWorkerTwoPhase pins M0149-0068b against PG 18.3's
+// apply_handle_begin_prepare / _prepare / _commit_prepared /
+// _rollback_prepared: begin_prepare + the changes + prepare leave a
+// prepared transaction under pg_gid_<subid>_<xid>, which commit_prepared /
+// rollback_prepared finish; with max_prepared_transactions = 0 the prepare
+// fails "prepared transactions are disabled" and the changes roll back; a
+// finish for a gid this subscriber never prepared is skipped. The frames are
+// produced by goopg's pgoutput writer and read back by DecodeMessage.
+func TestApplyWorkerTwoPhase(t *testing.T) {
+	_, pubCat, pubCleanup := newStorageFixture(t)
+	defer pubCleanup()
+	pubTbl, _ := pubCat.LookupTable(parser.ObjectName{Name: "items"})
+	snap := xlog.BuildCatalogSnapshot(pubCat.(*catalog.InMemory), nil)
+	rel := pubCat.RelFileNode(pubTbl)
+	ins := func(id int) xlog.Change {
+		return xlog.Change{Kind: xlog.ChangeInsert, Rel: rel,
+			NewTuple: wrapAsHeapTuple(t, encodeBodyV0([]any{id, "x"}, []string{"int4", "text"}), 2)}
+	}
+	fw := &frameWriter{}
+	po := xlog.NewPgOutput(snap, fw)
+	for _, s := range []func() error{
+		func() error { return po.BeginPrepare(800, 0x100, 0x120, 1, "gx") },
+		func() error { return po.Change(ins(1)) },
+		func() error { return po.Prepare(800, 0x100, 0x120, 1, "gx") },
+		func() error { return po.CommitPrepared(800, 0x200, 0x220, 2, "gx") },
+		func() error { return po.BeginPrepare(801, 0x300, 0x320, 3, "gy") },
+		func() error { return po.Change(ins(2)) },
+		func() error { return po.Prepare(801, 0x300, 0x320, 3, "gy") },
+		func() error { return po.RollbackPrepared(801, 0x320, 0x420, 3, 4, "gy") },
+		func() error { return po.CommitPrepared(999, 0x500, 0x520, 5, "never") },
+	} {
+		if err := s(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	subCtx, subCat, subCleanup := newStorageFixture(t)
+	defer subCleanup()
+	subTbl, _ := subCat.LookupTable(parser.ObjectName{Name: "items"})
+	ps := catalog.NewPubSub()
+	sub, err := ps.CreateSubscription("s2pc", "host=x", []string{"p"}, "s2pc", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ps.AddSubscriptionRel("s2pc", subTbl.OID); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []string{catalog.SubRelStateDataCopy, catalog.SubRelStateSyncDone, catalog.SubRelStateReady} {
+		if _, err := ps.AdvanceSubscriptionRel("s2pc", subTbl.OID, st, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hooks := &fakePreparedHooks{max: 10, prepared: map[string]transam.Transaction{}, mgr: subCtx.TxnMgr}
+	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
+	defer w.SafeRollback()
+	w.SetSubscriptionContext(ps, "s2pc")
+	w.SetPreparedHooks(hooks)
+	w.SetTwoPhase(true)
+
+	count := func() int {
+		tx, _ := subCtx.TxnMgr.Begin(0)
+		defer subCtx.TxnMgr.Rollback(tx)
+		snap2, _ := subCtx.TxnMgr.SnapshotFor(tx)
+		sc := NewContext()
+		sc.Pool, sc.Catalog, sc.TxnMgr, sc.Tx, sc.Snap = subCtx.Pool, subCat, subCtx.TxnMgr, tx, snap2
+		scan := newSeqScanOp(&optimizer.SeqScan{Table: subTbl})
+		if err := scan.Open(sc); err != nil {
+			t.Fatal(err)
+		}
+		defer scan.Close()
+		rows, err := drainScan(scan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rows)
+	}
+	// Apply frames in order until (and including) the n-th frame of kind.
+	next := 0
+	applyThrough := func(kind byte, n int) {
+		t.Helper()
+		for ; next < len(fw.frames); next++ {
+			m, err := xlog.DecodeMessage(fw.frames[next])
+			if err != nil {
+				t.Fatalf("frame %d: %v", next, err)
+			}
+			if _, err := w.ApplyMessage(m); err != nil {
+				t.Fatalf("frame %d (%q): %v", next, m.Kind, err)
+			}
+			if m.Kind == kind {
+				if n--; n == 0 {
+					next++
+					return
+				}
+			}
+		}
+	}
+	applyThrough('P', 1)
+	gid := fmt.Sprintf("pg_gid_%d_800", sub.OID)
+	if _, ok := hooks.prepared[gid]; !ok {
+		t.Fatalf("after prepare: prepared = %v, want %s", hooks.prepared, gid)
+	}
+	if n := count(); n != 0 {
+		t.Errorf("a prepared row is visible before COMMIT PREPARED (%d rows)", n)
+	}
+	applyThrough('K', 2) // commit_prepared gx, the second prepare, rollback, commit_prepared "never"
+	if n := count(); n != 1 {
+		t.Errorf("rows after commit / rollback prepared = %d, want 1", n)
+	}
+	want := []string{gid + ":true", fmt.Sprintf("pg_gid_%d_801:false", sub.OID)}
+	if !reflect.DeepEqual(hooks.finished, want) {
+		t.Errorf("finished = %v, want %v", hooks.finished, want)
+	}
+
+	// max_prepared_transactions = 0: replay the second prepared
+	// transaction's begin_prepare, change and prepare.
+	hooks.max = 0
+	var err2 error
+	for i, f := range fw.frames {
+		m, derr := xlog.DecodeMessage(f)
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		if m.XID != 801 && m.Kind != 'I' && m.Kind != 'R' {
+			continue
+		}
+		if m.Kind == 'r' || (m.Kind == 'I' && i < 4) {
+			continue
+		}
+		if _, err2 = w.ApplyMessage(m); m.Kind == 'P' {
+			break
+		}
+	}
+	var ee *ExecError
+	if !errors.As(err2, &ee) || ee.Message != "prepared transactions are disabled" {
+		t.Fatalf("prepare with max_prepared_transactions = 0: err = %v", err2)
+	}
+	if n := count(); n != 1 {
+		t.Errorf("rows after the refused prepare = %d, want 1 (its change rolled back)", n)
 	}
 }

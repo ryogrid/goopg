@@ -453,9 +453,14 @@ func TestAlterSubscriptionEscapeHatch(t *testing.T) {
 		"22023", "unrecognized origin value")
 	// Accepted-not-modelled options validate and succeed; an empty list
 	// changes nothing.
-	if err := runDDL(t, ctx, "ALTER SUBSCRIPTION s SET (synchronous_commit = 'remote_apply', binary = true, two_phase = false, origin = any)"); err != nil {
+	if err := runDDL(t, ctx, "ALTER SUBSCRIPTION s SET (synchronous_commit = 'remote_apply', binary = true, two_phase = true, origin = any)"); err != nil {
 		t.Fatalf("accepted-not-modelled SET: %v", err)
 	}
+	// Disabling two_phase changes the slot on the publisher, which a
+	// subscription with slot_name = NONE has not (CheckAlterSubOption).
+	// M0149-0068b.
+	wantExecErr(t, runDDL(t, ctx, "ALTER SUBSCRIPTION s SET (two_phase = false)"),
+		"55000", "cannot set option \"two_phase\" for a subscription that does not have a slot name")
 	if err := runDDL(t, ctx, "ALTER SUBSCRIPTION s SET ()"); err != nil {
 		t.Fatalf("empty SET list: %v", err)
 	}

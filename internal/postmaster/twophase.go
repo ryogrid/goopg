@@ -50,6 +50,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
@@ -283,39 +284,14 @@ func (s *Server) logPrepare(ctx *executor.Context, connTx *connTxState, tx trans
 	if s.cfg.WAL == nil || s.cfg.TxnMgr == nil {
 		return nil
 	}
-	xid, err := s.cfg.TxnMgr.AssignXID(tx)
-	if err != nil {
-		return fmt.Errorf("PREPARE TRANSACTION: assign xid: %w", err)
-	}
 	var db uint32
 	if ctx != nil {
 		db = ctx.CurrentDatabaseOid
 	}
-	subxacts := s.cfg.TxnMgr.SubxidsOf(xid, true)
-	state := xlog.EncodeTwoPhaseState(xlog.TwoPhaseState{
-		XID:        xid,
-		Database:   db,
-		PreparedAt: xlog.TimestampTzNow(),
-		Owner:      s.resolveActingRoleOID(connTx.NonSuperuserRole),
-		GID:        gid,
-		Subxacts:   subxacts,
-		CommitRels: s.cfg.TxnMgr.PendingRelDeletes(xid),
-		AbortRels:  s.cfg.TxnMgr.PendingAbortRelDeletes(xid),
-	})
-	payload, err := xlog.EncodeXactPreparePG(xid, state)
+	_, end, err := s.writePrepareRecord(tx, gid, db, s.resolveActingRoleOID(connTx.NonSuperuserRole))
 	if err != nil {
 		return err
 	}
-	_, end, err := s.cfg.WAL.Append(payload)
-	if err != nil {
-		return fmt.Errorf("PREPARE TRANSACTION: write prepare record: %w", err)
-	}
-	if err := s.cfg.WAL.FlushUpTo(end); err != nil {
-		return fmt.Errorf("PREPARE TRANSACTION: flush prepare record: %w", err)
-	}
-	s.cfg.TxnMgr.RegisterPrepared(transam.PreparedXact{
-		XID: xid, Subxacts: subxacts, GID: gid, State: state, PrepareEndLSN: end,
-	})
 	// EndPrepare → SyncRepWaitForLSN(prepare_end_lsn): PREPARE TRANSACTION
 	// returns only once the synchronous standbys have the record, so a
 	// standby promoted right after can still finish it (M0149-0016).
@@ -323,6 +299,43 @@ func (s *Server) logPrepare(ctx *executor.Context, connTx *connTxState, tx trans
 		_ = ctx.SyncRep.WaitForLSN(ctx.Ctx, end, ctx.SyncCommitMode)
 	}
 	return nil
+}
+
+// writePrepareRecord is EndPrepare's record: tx gets an xid if it has none,
+// its two-phase state is written as an XLOG_XACT_PREPARE record and flushed,
+// and the manager registers it as prepared. It returns the xid and the
+// record's end.
+func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owner uint32) (storage.TransactionID, uint64, error) {
+	xid, err := s.cfg.TxnMgr.AssignXID(tx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("PREPARE TRANSACTION: assign xid: %w", err)
+	}
+	subxacts := s.cfg.TxnMgr.SubxidsOf(xid, true)
+	state := xlog.EncodeTwoPhaseState(xlog.TwoPhaseState{
+		XID:        xid,
+		Database:   db,
+		PreparedAt: xlog.TimestampTzNow(),
+		Owner:      owner,
+		GID:        gid,
+		Subxacts:   subxacts,
+		CommitRels: s.cfg.TxnMgr.PendingRelDeletes(xid),
+		AbortRels:  s.cfg.TxnMgr.PendingAbortRelDeletes(xid),
+	})
+	payload, err := xlog.EncodeXactPreparePG(xid, state)
+	if err != nil {
+		return 0, 0, err
+	}
+	_, end, err := s.cfg.WAL.Append(payload)
+	if err != nil {
+		return 0, 0, fmt.Errorf("PREPARE TRANSACTION: write prepare record: %w", err)
+	}
+	if err := s.cfg.WAL.FlushUpTo(end); err != nil {
+		return 0, 0, fmt.Errorf("PREPARE TRANSACTION: flush prepare record: %w", err)
+	}
+	s.cfg.TxnMgr.RegisterPrepared(transam.PreparedXact{
+		XID: xid, Subxacts: subxacts, GID: gid, State: state, PrepareEndLSN: end,
+	})
+	return xid, end, nil
 }
 
 // abortForPrepareSSIFailure rolls back the transaction whose PREPARE failed the

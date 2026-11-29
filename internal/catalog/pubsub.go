@@ -114,6 +114,10 @@ type Subscription struct {
 	// subscription restored from a heap row written before the field
 	// existed). M0149-0063b.
 	Streaming string
+	// TwoPhaseState is pg_subscription.subtwophasestate: "d" (disabled),
+	// "p" (pending: two_phase requested, enabled once every table is
+	// synced) or "e" (enabled). Empty reads as "d". M0149-0068b.
+	TwoPhaseState string
 	// SlotName is pg_subscription.subslotname: "" is NULL, i.e.
 	// slot_name = NONE (no publisher-side slot — DROP SUBSCRIPTION then
 	// skips ReplicationSlotDropAtPubNode). The subscription-name default
@@ -749,6 +753,28 @@ func (p *PubSub) SetSubscriptionStreaming(name, mode string, dbOid ...uint32) er
 	}
 	sub.Streaming = mode
 	return nil
+}
+
+// SetSubscriptionTwoPhaseState sets pg_subscription.subtwophasestate ("d",
+// "p" or "e"). Returns ErrSubscriptionNotFound when the subscription does
+// not exist. M0149-0068b.
+func (p *PubSub) SetSubscriptionTwoPhaseState(name, state string, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.TwoPhaseState = state
+	return nil
+}
+
+// TwoPhase reports subtwophasestate with "" read as "d".
+func (s *Subscription) TwoPhase() string {
+	if s.TwoPhaseState == "" {
+		return "d"
+	}
+	return s.TwoPhaseState
 }
 
 // StreamingMode is substream as the walreceiver option names it: "off",

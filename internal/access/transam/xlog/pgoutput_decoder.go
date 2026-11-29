@@ -80,6 +80,15 @@ type DecodedMessage struct {
 	MessageLSN           uint64
 	MessagePrefix        string
 	MessagePayload       []byte
+
+	// Two-phase fields (b / P / K / r; M0149-0068b): GID, the prepare's
+	// start (PrepareLSN) and end (PrepareEndLSN) and time. EndLSN is the
+	// message's end_lsn; CommitLSN / CommitTime are K's commit and r's
+	// rollback position / time.
+	GID           string
+	PrepareLSN    uint64
+	PrepareEndLSN uint64
+	PrepareTime   uint64
 }
 
 // DecodedRelation is the parsed `R` message body.
@@ -137,6 +146,8 @@ func DecodeMessage(payload []byte) (*DecodedMessage, error) {
 		out.CommitTime = ts
 		out.XID = storage.TransactionID(xid)
 		return out, nil
+	case pgoBeginPrepare, pgoPrepare, pgoCommitPrepared, pgoRollbackPrepared:
+		return decodeTwoPhaseMessage(r, out)
 	case pgoCommit:
 		// kind | flags(1) | commit_lsn(8) | end_lsn(8) | commit_time(8) = 26
 		if _, err := r.u8(); err != nil {
@@ -586,4 +597,52 @@ func DecodeMessageInStream(payload []byte, inStream, abortInfo bool) (*DecodedMe
 		return m, nil
 	}
 	return DecodeMessage(payload)
+}
+
+// decodeTwoPhaseMessage parses begin_prepare / prepare / commit_prepared /
+// rollback_prepared (proto.c logicalrep_read_begin_prepare /
+// _prepare_common / _commit_prepared / _rollback_prepared). M0149-0068b.
+func decodeTwoPhaseMessage(r *reader, out *DecodedMessage) (*DecodedMessage, error) {
+	if out.Kind != pgoBeginPrepare {
+		if _, err := r.u8(); err != nil { // flags
+			return nil, err
+		}
+	}
+	// Two LSNs: prepare / commit / prepare_end, then end_lsn.
+	var lsns [2]uint64
+	for i := range lsns {
+		v, err := r.u64()
+		if err != nil {
+			return nil, err
+		}
+		lsns[i] = v
+	}
+	t1, err := r.u64()
+	if err != nil {
+		return nil, err
+	}
+	var t2 uint64
+	if out.Kind == pgoRollbackPrepared {
+		if t2, err = r.u64(); err != nil {
+			return nil, err
+		}
+	}
+	xid, err := r.u32()
+	if err != nil {
+		return nil, err
+	}
+	gid, err := r.cstring()
+	if err != nil {
+		return nil, err
+	}
+	out.XID, out.GID = storage.TransactionID(xid), gid
+	switch out.Kind {
+	case pgoBeginPrepare, pgoPrepare:
+		out.PrepareLSN, out.EndLSN, out.PrepareTime = lsns[0], lsns[1], t1
+	case pgoCommitPrepared:
+		out.CommitLSN, out.EndLSN, out.CommitTime = lsns[0], lsns[1], t1
+	case pgoRollbackPrepared:
+		out.PrepareEndLSN, out.EndLSN, out.PrepareTime, out.CommitTime = lsns[0], lsns[1], t1, t2
+	}
+	return out, nil
 }

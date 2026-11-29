@@ -1,7 +1,10 @@
 # M0149\-0068 — Port subscription/t/021\_twophase.pl: two\-phase logical replication
 
-Status: 0068a \(publisher\) done 2026\-11\-29; 0068b \(subscriber\) open. Test: `TestPort_Subscription021TwoPhase`, gated by
-`GOOPG_TAP_021` until 0068b lands. The goopg publisher → PG 18.3 subscriber pairing passes in full.
+Status: 0068a \(publisher\) and 0068b \(subscriber\) done 2026\-11\-29. Test: `TestPort_Subscription021TwoPhase`.
+
+- all\-goopg and goopg publisher → PG 18.3 subscriber pass in full.
+- PG 18.3 publisher → goopg subscriber is skipped unless `GOOPG_TAP_021` is set. It runs up to the crash sections, then
+  needs replication\-origin progress \(M0149\-0056d\).
 
 ## 0068a — the goopg publisher decodes prepared transactions
 
@@ -42,12 +45,46 @@ two\_phase\_at = start point\), pgoutput.c \(`two_phase` option, `*_prepare*` ca
 
 Tests: TestDecoderTwoPhase, TestPgOutputTwoPhaseMessages, TestSlotStateKeepsTwoPhase.
 
+## 0068b — the goopg subscriber applies prepared transactions
+
+PG references: subscriptioncmds.c \(CreateSubscription / AlterSubscription two\_phase, CheckAlterSubOption\),
+worker.c \(run\_apply\_worker, apply\_handle\_begin\_prepare / prepare / commit\_prepared / rollback\_prepared,
+TwoPhaseTransactionGid\), tablesync.c \(process\_syncing\_tables\_for\_apply restarting the worker for two\_phase\).
+
+- **Catalog.** `Subscription.TwoPhaseState` \(d / p / e\) is pg\_subscription.subtwophasestate. It is in the heap row,
+  the restart reload and both virtual builders.
+  - CREATE `two_phase = on` → `p`. With `copy_data = false` and tables, the slot gets two\_phase at once \(create,
+    then `ALTER_REPLICATION_SLOT … (TWO_PHASE true)`\) and the state is `e`.
+  - ALTER SET `two_phase` / `failover` follows CheckAlterSubOption: the subscription must be disabled and have a
+    slot; `slot_name` cannot be altered with it; two\_phase cannot be disabled while prepared transactions
+    `pg_gid_<subid>_*` exist. The state becomes `p` / `d`. Disabling two\_phase or setting failover sends
+    `ALTER_REPLICATION_SLOT` to the publisher \(new executor hook `AlterSubscriptionSlot`\).
+- **Launcher.** When the state is `p` and every table is ready, the worker starts with the receiver's
+  `two_phase 'on'` \(proto ≥ 3\) and sets the state to `e`. `PersistSubscription` writes the row in its own
+  transaction. A worker started while tables were still syncing is restarted once they are ready \(reconcile logs
+  PG's "will restart so that two\_phase can be enabled"\).
+- **Apply** \(`applyworker_twophase.go`\).
+  - `b` begins the transaction.
+  - `P` prepares it under `pg_gid_<subid>_<xid>` through `ApplyPreparedHooks`. Before that, max\_prepared\_transactions =
+    0 → "prepared transactions are disabled", and the changes roll back.
+  - `K` / `r` finish it by gid; an unknown gid is skipped \(LookupGXact\).
+  - The postmaster implements the hooks: `writePrepareRecord` \(shared with PREPARE TRANSACTION\), then
+    `DetachToDedicatedSlot`. The transaction is parked like one a restart restored, so COMMIT / ROLLBACK PREPARED —
+    from the apply worker or from SQL, also after a restart — finish it.
+- **Decoder.** `DecodeMessage` reads `b` / `P` / `K` / `r`.
+- **pg\_replication\_origin** is now a virtual table: one origin `pg_<subid>` per subscription, roident as the apply
+  worker assigns it.
+
+Tests: TestApplyWorkerTwoPhase.
+
 ## Open
 
-- **0068b** — the goopg subscriber: CREATE / ALTER SUBSCRIPTION `two_phase`, subtwophasestate p → e, the receiver's
-  `two_phase` option, and apply of begin\_prepare / prepare / commit\_prepared / rollback\_prepared \(gid
-  `pg_gid_<subid>_<xid>`\).
+- **M0149\-0056d** \(S2, owner placement\): goopg has no replication\-origin progress. After a crash, a PG publisher
+  resends what the goopg subscriber already applied. This blocks 021's PG\-publisher pairing.
 - Ledger 2026\-11\-29:
   - stream\_prepare \(a streamed transaction that is then prepared\) is not sent;
   - prepared transactions are not origin\-filtered;
-  - FAILOVER is parsed but not stored.
+  - FAILOVER is parsed but not stored;
+  - subscriber: ALTER SET two\_phase does not check for a still\-running worker; a re\-sent prepare whose gid
+    exists is discarded; subfailover is not stored; pg\_replication\_origin has no pg\_replication\_origin\_status
+    \(remote\_lsn\).

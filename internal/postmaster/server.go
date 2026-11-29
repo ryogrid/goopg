@@ -571,6 +571,9 @@ func New(cfg Config) *Server {
 				}
 				return v.Display(), true
 			},
+			// Two-phase apply (M0149-0068b).
+			PersistSubscription: s.persistSubscriptionRow,
+			ApplyPrepared:       applyPreparedHooks{s: s},
 		})
 	}
 

@@ -28,9 +28,6 @@ func TestPort_Subscription021TwoPhase(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subscription TAP port in short mode")
 	}
-	if os.Getenv("GOOPG_TAP_021") == "" {
-		t.Skip("021 port is not passing yet (M0149-0068); set GOOPG_TAP_021=1 to run")
-	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)
 	goopg := func(t *testing.T, name string) *tapnode.Node { return tapnode.NewGoopg(t, repo, name) }
@@ -45,6 +42,13 @@ func TestPort_Subscription021TwoPhase(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "pg18-publisher-goopg-subscriber" && os.Getenv("GOOPG_TAP_021") == "" {
+				// After both nodes crash, a PG publisher resends from its
+				// lazily-saved slot position; the goopg subscriber has no
+				// replication-origin progress to start past what it already
+				// applied (M0149-0056d). Set GOOPG_TAP_021=1 to run.
+				t.Skip("blocked on M0149-0056d (replication origin progress); set GOOPG_TAP_021=1 to run")
+			}
 			runSubscriptionTwoPhase(t, tc.publisher(t, "publisher"), tc.subscriber(t, "subscriber"))
 		})
 	}

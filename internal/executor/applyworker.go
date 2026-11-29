@@ -60,8 +60,11 @@ type ApplyWorker struct {
 	// parallel worker being waited for) let wfgNode, this worker's pseudo
 	// node in the wait-for graph, name what the worker is waiting on.
 	leaderHandle atomic.Uint64
-	finishing    atomic.Pointer[paWorker]
-	wfgNode      storage.TransactionID
+	// Two-phase apply (applyworker_twophase.go, M0149-0068b).
+	twoPhase  bool
+	prepared  ApplyPreparedHooks
+	finishing atomic.Pointer[paWorker]
+	wfgNode   storage.TransactionID
 
 	cat    catalog.Catalog
 	pool   *storage.Pool
@@ -239,6 +242,20 @@ func (w *ApplyWorker) ApplyMessage(m *xlog.DecodedMessage) (uint64, error) {
 		err = w.applyStreamCommit(m)
 	case 'B':
 		err = w.applyBegin(m)
+	case 'b':
+		// Two-phase (M0149-0068b): begin_prepare / prepare /
+		// commit_prepared / rollback_prepared; the prepare's and the
+		// finish's end_lsn are the applied position.
+		err = w.applyBeginPrepare(m)
+	case 'P':
+		commitLSN = m.EndLSN
+		err = w.applyPrepare(m)
+	case 'K':
+		commitLSN = m.EndLSN
+		err = w.applyFinishPrepared(m, true)
+	case 'r':
+		commitLSN = m.EndLSN
+		err = w.applyFinishPrepared(m, false)
 	case 'R':
 		err = w.applyRelation(m)
 	case 'I':

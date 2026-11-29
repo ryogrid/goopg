@@ -1549,6 +1549,14 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 	if serr := o.ctx.PubSub.SetSubscriptionStreaming(s.Name, opts.streaming, subDBOid); serr == nil {
 		sub.Streaming = opts.streaming
 	}
+	if opts.twoPhase {
+		// WITH (two_phase = true): subtwophasestate pending, enabled by the
+		// apply worker once every table is synced (CreateSubscription).
+		// M0149-0068b.
+		if terr := o.ctx.PubSub.SetSubscriptionTwoPhaseState(s.Name, logicalRepTwoPhasePending, subDBOid); terr == nil {
+			sub.TwoPhaseState = logicalRepTwoPhasePending
+		}
+	}
 	if opts.origin == logicalRepOriginNone {
 		// WITH (origin = none): suborigin. M0149-0062a.
 		if oerr := o.ctx.PubSub.SetSubscriptionOrigin(s.Name, opts.origin, subDBOid); oerr == nil {
@@ -1576,10 +1584,122 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 			return rerr
 		}
 	}
+	// two_phase with copy_data = false and published tables: nothing has to
+	// be synced, so the slot gets two_phase now and the subscription is
+	// enabled for it at once (CreateSubscription's twophase_enabled →
+	// walrcv_create_slot(two_phase) + UpdateTwoPhaseState(ENABLED); goopg
+	// creates the slot, then ALTER_REPLICATION_SLOT (TWO_PHASE)). M0149-0068b.
+	if opts.twoPhase && !opts.copyData && opts.connect && opts.createSlot && slotName != "" &&
+		len(o.ctx.PubSub.SubscriptionRels(s.Name)) > 0 && o.ctx.AlterSubscriptionSlot != nil {
+		on := true
+		if aerr := o.ctx.AlterSubscriptionSlot(s.Name, s.Conninfo, slotName, &on, nil); aerr != nil {
+			return aerr
+		}
+		if terr := o.ctx.PubSub.SetSubscriptionTwoPhaseState(s.Name, logicalRepTwoPhaseEnabled, subDBOid); terr == nil {
+			if cur, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
+				if herr := syncSubscriptionRow(o.ctx, cur.OID, cur); herr != nil {
+					return fmt.Errorf("pg_subscription heap write: %w", herr)
+				}
+			}
+		}
+	}
 	if o.ctx.OnSubscriptionChange != nil {
 		o.ctx.OnSubscriptionChange()
 	}
 	return nil
+}
+
+// LOGICALREP_TWOPHASE_STATE_* (pg_subscription.subtwophasestate).
+const (
+	logicalRepTwoPhaseDisabled = "d"
+	logicalRepTwoPhasePending  = "p"
+	logicalRepTwoPhaseEnabled  = "e"
+)
+
+// alterSubscriptionTwoPhaseFailover is AlterSubscription's two_phase and
+// failover arms (CheckAlterSubOption + walrcv_alter_slot). M0149-0068b.
+func (o *ddlOp) alterSubscriptionTwoPhaseFailover(s *parser.AlterSubscriptionSetStmt, sub *catalog.Subscription, subDBOid uint32, slotSet bool) error {
+	var twoPhase, failover *bool
+	updateTwoPhase := false
+	check := func(option string, slotNeedsUpdate bool) error {
+		if sub.Enabled {
+			return &ExecError{Code: "55000", Pos: s.Pos(), Message: fmt.Sprintf("cannot set option \"%s\" for enabled subscription", option)}
+		}
+		if slotNeedsUpdate && sub.SlotName == "" {
+			return &ExecError{Code: "55000", Pos: s.Pos(), Message: fmt.Sprintf("cannot set option \"%s\" for a subscription that does not have a slot name", option)}
+		}
+		return nil
+	}
+	if v, ok := s.Options["two_phase"]; ok {
+		b, err := defGetSubscriptionBoolean("two_phase", v, s.Pos())
+		if err != nil {
+			return err
+		}
+		updateTwoPhase = !b
+		if err := check("two_phase", updateTwoPhase); err != nil {
+			return err
+		}
+		if updateTwoPhase && slotSet {
+			return &ExecError{Code: "42601", Pos: s.Pos(), Message: "\"slot_name\" and \"two_phase\" cannot be altered at the same time"}
+		}
+		if updateTwoPhase && sub.TwoPhase() == logicalRepTwoPhaseEnabled && o.subscriptionHasPreparedXacts(sub) {
+			return &ExecError{Code: "55000", Pos: s.Pos(), Message: "cannot disable \"two_phase\" when prepared transactions exist", Hint: "Resolve these transactions and try again."}
+		}
+		state := logicalRepTwoPhaseDisabled
+		if b {
+			state = logicalRepTwoPhasePending
+		}
+		if err := o.ctx.PubSub.SetSubscriptionTwoPhaseState(s.Name, state, subDBOid); err != nil {
+			return &ExecError{Code: "42704", Pos: s.Pos(), Message: err.Error()}
+		}
+		if updateTwoPhase {
+			twoPhase = &b
+		}
+	}
+	if v, ok := s.Options["failover"]; ok {
+		b, err := defGetSubscriptionBoolean("failover", v, s.Pos())
+		if err != nil {
+			return err
+		}
+		if err := check("failover", true); err != nil {
+			return err
+		}
+		failover = &b
+	}
+	if twoPhase == nil && failover == nil {
+		if _, ok := s.Options["two_phase"]; ok {
+			if cur, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
+				if herr := syncSubscriptionRow(o.ctx, cur.OID, cur); herr != nil {
+					return fmt.Errorf("pg_subscription heap write: %w", herr)
+				}
+			}
+		}
+		return nil
+	}
+	if cur, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
+		if herr := syncSubscriptionRow(o.ctx, cur.OID, cur); herr != nil {
+			return fmt.Errorf("pg_subscription heap write: %w", herr)
+		}
+	}
+	if o.ctx.AlterSubscriptionSlot != nil {
+		return o.ctx.AlterSubscriptionSlot(s.Name, sub.Conninfo, sub.SlotName, twoPhase, failover)
+	}
+	return nil
+}
+
+// subscriptionHasPreparedXacts is LookupGXactBySubid: a prepared transaction
+// whose gid an apply worker of sub made (pg_gid_<subid>_<xid>).
+func (o *ddlOp) subscriptionHasPreparedXacts(sub *catalog.Subscription) bool {
+	if o.ctx.TxnMgr == nil {
+		return false
+	}
+	prefix := fmt.Sprintf("pg_gid_%d_", sub.OID)
+	for _, px := range o.ctx.TxnMgr.PreparedXacts() {
+		if strings.HasPrefix(px.GID, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
@@ -2217,6 +2337,9 @@ func (o *ddlOp) execAlterSubscriptionSet(s *parser.AlterSubscriptionSetStmt) err
 	}
 	slotName, slotSet, err := parseAlterSubscriptionSetOptions(s.Options, s.Pos())
 	if err != nil {
+		return err
+	}
+	if err := o.alterSubscriptionTwoPhaseFailover(s, sub, subDBOid, slotSet); err != nil {
 		return err
 	}
 	if v, ok := s.Options["run_as_owner"]; ok {

@@ -633,7 +633,7 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 				boolText(sub.Enabled),
 				boolText(sub.Binary), // subbinary
 				subStreamText(sub.Streaming), // substream (M0149-0063b)
-				"d",   // subtwophasestate disabled
+				sub.TwoPhase(), // subtwophasestate (M0149-0068b)
 				"f",   // subdisableonerr
 				"t",   // subpasswordrequired (upstream default)
 				ro,    // subrunasowner
@@ -648,6 +648,37 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 		return out
 	}
 	if err := cat.RegisterVirtualTable(pgSub); err != nil {
+		return err
+	}
+
+	// pg_replication_origin (roident, roname): CreateSubscription makes the
+	// origin pg_<subid> (replorigin_create) and DropSubscription drops it,
+	// so goopg derives one row per subscription — roident as the apply
+	// worker assigns it (replOrigin: subid % 65534 + 1). 021_twophase's
+	// cleanup counts it. M0149-0068b.
+	pgOrigin := &catalog.Table{
+		Schema: "pg_catalog",
+		Name:   "pg_replication_origin",
+		Columns: []catalog.Column{
+			{Name: "roident", Type: catalog.Type{Name: "text"}},
+			{Name: "roname", Type: catalog.Type{Name: "text"}},
+		},
+		Virtual: true,
+	}
+	pgOrigin.VirtualRows = func() [][]string {
+		if ps == nil {
+			return nil
+		}
+		var out [][]string
+		for _, sub := range ps.Subscriptions() {
+			out = append(out, []string{
+				fmt.Sprintf("%d", sub.OID%65534+1),
+				fmt.Sprintf("pg_%d", sub.OID),
+			})
+		}
+		return out
+	}
+	if err := cat.RegisterVirtualTable(pgOrigin); err != nil {
 		return err
 	}
 

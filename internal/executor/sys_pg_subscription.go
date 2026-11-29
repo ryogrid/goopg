@@ -66,6 +66,7 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 	if sub.Streaming != "" {
 		stream = sub.Streaming
 	}
+	twoPhase := sub.TwoPhase()
 	origin := "any" // LOGICALREP_ORIGIN_ANY
 	if sub.Origin != "" {
 		origin = sub.Origin
@@ -79,7 +80,7 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 		NewBoolDatum(sub.Enabled),     // subenabled
 		NewBoolDatum(sub.Binary),      // subbinary
 		NewStringDatum(stream),        // substream
-		NewStringDatum("d"),           // subtwophasestate — LOGICALREP_TWOPHASE_STATE_DISABLED
+		NewStringDatum(twoPhase),      // subtwophasestate (M0149-0068b)
 		NewBoolDatum(false),           // subdisableonerr
 		NewBoolDatum(true),            // subpasswordrequired
 		runAs,                         // subrunasowner
@@ -125,4 +126,10 @@ func stampSubscriptionRow(ctx *Context, oid uint32) {
 	stampCatalogRows(ctx, pgSubscriptionRel(), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 4 && binary.LittleEndian.Uint32(data[0:4]) == oid
 	})
+}
+
+// JournalSubscriptionRow rewrites sub's pg_subscription row from outside a
+// DDL statement (the apply launcher's UpdateTwoPhaseState). M0149-0068b.
+func JournalSubscriptionRow(ctx *Context, sub *catalog.Subscription) error {
+	return syncSubscriptionRow(ctx, sub.OID, sub)
 }
