@@ -101,6 +101,11 @@ type Subscription struct {
 	// true)): the apply worker acts as the subscription owner instead of
 	// switching to each table's owner. M0149-0058a.
 	RunAsOwner bool
+	// DisableOnErr is pg_subscription.subdisableonerr (WITH
+	// (disable_on_error = true)): an error in the subscription's apply or
+	// table sync worker disables the subscription
+	// (DisableSubscriptionAndExit) instead of retrying it. M0149-0071a.
+	DisableOnErr bool
 	// Binary is pg_subscription.subbinary (WITH (binary = true)): table
 	// sync copies in binary format and the apply worker asks pgoutput for
 	// binary tuple columns.
@@ -738,6 +743,19 @@ func (p *PubSub) SetSubscriptionRunAsOwner(name string, on bool, dbOid ...uint32
 		return ErrSubscriptionNotFound
 	}
 	sub.RunAsOwner = on
+	return nil
+}
+
+// SetSubscriptionDisableOnErr sets pg_subscription.subdisableonerr.
+// M0149-0071a.
+func (p *PubSub) SetSubscriptionDisableOnErr(name string, on bool, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.DisableOnErr = on
 	return nil
 }
 

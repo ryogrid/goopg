@@ -17021,6 +17021,21 @@ verify each at HEAD when the task starts.
   Parent: M0149-0006
   - Repro \(fresh `goopg init`\): `CREATE TABLE x \(id serial PRIMARY KEY, id2 int\); INSERT INTO x VALUES \(DEFAULT, generate\_series\(1,3\)\)` → `duplicate key value violates unique constraint "x\_pkey"`, Key \(id\)=\(1\) \(PG 18.3: three rows, id 1..3 — the SRF expands the VALUES row and each output row evaluates nextval\). Same at HEAD 9cdad306b \(worktree\); it is the first error of TestPort\_Recovery018WalOptimize \(R\-018, status failed\).
   - First step: find where the planner expands a target\-list SRF inside a single VALUES row \(internal/optimizer planInsert VALUES path / ProjectSet\) — the DEFAULT expression is evaluated before the expansion and its value copied into each row.
+- [ ] **M0149-0106 — a COPY FROM error loses its DETAIL / CONTEXT on the wire** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
+  Kind: impl
+  Movement: none — client-visible error fields — no plan instrument
+  Parent: none
+  - `printf '1\\n' | psql -c "COPY a FROM STDIN"` on a table already holding key 1 → goopg sends only `ERROR: duplicate key value violates unique constraint "a_pkey"`; PG 18.3 adds `DETAIL: Key (i)=(1) already exists.` and `CONTEXT: COPY a, line 1`. The same applies to every COPY FROM row error \(NOT NULL, CHECK\). internal/postmaster/copy.go writes `writeQueryError(w, execErrCode(perr), execErrMsg(perr))`, which drops ExecError.Detail / Hint / Context; storeCopyRow's errors carry no copyContext\(\).
+- [ ] **M0149-0107 — TestPort\_PgDumpConnectionSetup pins `streaming = off` for a default subscription** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
+  Kind: impl
+  Movement: none — test pin — no plan instrument
+  Parent: none
+  - The test fails at HEAD 39783c8d5 too \(verified in a clean worktree\). Since M0149\-0063b, CREATE SUBSCRIPTION defaults to streaming = parallel, as PG 18 does, and pg\_dump then prints `streaming = parallel` \(dumpSubscription\). Re\-pin the expected statement at internal/testport/pgdump\_connsetup\_test.go:11402 after checking PG 18.3's dump of the same subscription.
+- [ ] **M0149-0108 — regress copydml fails at HEAD: a COPY \(DML RETURNING\) TO stdout row comes after the AFTER ROW trigger's NOTICE** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
+  Kind: impl
+  Movement: regress — copydml pass→failed at HEAD 39783c8d5 \(3/116\)
+  Parent: none
+  - The inventory marks copydml `pass`, but `scripts/pg-regress-runner.sh copydml` fails at HEAD 39783c8d5 in a clean worktree, and again with M0149\-0071a. The diff: `copy (insert … returning id) to stdout` prints `8` after `NOTICE:  AFTER INSERT 8`; PG prints it between the BEFORE and AFTER notices. The same happens for update and delete. PG sends each RETURNING row while the statement runs and fires the AFTER ROW triggers at statement end. goopg seems to fire them before it streams the rows.
 - [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
@@ -17702,6 +17717,24 @@ verify each at HEAD when the task starts.
   Parent: none
   Upstream: `postgres/src/test/subscription/t/029_on_error.pl` — `disable_on_error` and `ALTER SUBSCRIPTION … SKIP`.
   Likely prerequisites \(verify at start\): `disable_on_error`, `subskiplsn` + skip-transaction log texts, interplay with streaming and two-phase.
+  - 2026\-11\-30: port TestPort\_Subscription029OnError written. goopg\-publisher\-pg18\-subscriber PASSES in full. The two goopg\-subscriber pairings pass the disable steps after 0071a, then stop at "could not get error\-LSN" \(0071b\). They are skipped unless GOOPG\_TAP\_029 is set.
+- [x] **M0149-0071a — disable\_on\_error: a failed table sync or apply worker disables the subscription**
+  Kind: impl
+  Parent: M0149-0071
+  - Path\-to\-TAP: 029 "Initial synchronization failure causes the subscription to be disabled" ← \(a\) the table sync's COPY must fail on the duplicate key, \(b\) the failure must disable the subscription, \(c\) `subenabled = false` must type\-check \(1 link each\).
+  - 2026\-11\-30 \(done\):
+    - Subscription.DisableOnErr is stored by CREATE / ALTER, written to the heap row, reloaded, and shown by both pg\_subscription view builders.
+    - ApplyLauncher.DisableOnError \(DisableSubscriptionAndExit\): sets subenabled = false, persists the row, logs "subscription … has been disabled because of an error". It is called when an apply worker exits with an error and when a table sync fails.
+    - Fixed on the path \(S2\-class, wrong results\): COPY FROM never ran the unique check on a plain table — only the partition\-routing path did — so duplicate primary keys were stored. storeCopyRow and flushBatch now call checkUniqueIndexesForInsert \(ExecInsertIndexTuples UNIQUE\_CHECK\_YES\).
+    - Fixed on the path: a failed table sync committed its partial copy \(the closeWriter in syncOneRel\). WriterPair.Abort now rolls it back.
+    - Fixed on the path: the virtual pg\_subscription's flag columns were text, so `subenabled = false` failed with "text = bool". They are now bool.
+    - Tests: TestCopyFromUniqueViolationRejected, TestRunTableSyncManagerFailedCopyAborts, TestApplyLauncherDisableOnError.
+  Movement: yes — tap 029 not-tried → goopg-publisher-pg18-subscriber PASS; goopg-subscriber pairings advance past both disable steps \(blocked on 0071b\); regress copy 67→49
+- [ ] **M0149-0071b — ALTER SUBSCRIPTION … SKIP \(lsn\): subskiplsn, skipping the failed transaction, conflict CONTEXT with "finished at"**
+  Kind: impl
+  Parent: M0149-0071
+  - Path\-to\-TAP: 029 test\_skip\_lsn ← the conflict log's CONTEXT `… for replication target relation "public.tbl" in transaction N, finished at X/Y` \(apply\_error\_callback\) + ALTER SUBSCRIPTION SKIP \(lsn = …\) storing subskiplsn \+ maybe\_start\_skipping\_changes / stop\_skipping\_changes \("logical replication completed skipping transaction at LSN …", subskiplsn reset to 0/0\) for plain, prepared and streamed transactions.
+  - The virtual pg\_subscription builders have no subskiplsn column yet; the heap row writes 0.
 - [!] **M0149-0072 — port recovery/t/040_standby_failover_slots_sync.pl** — blocked-on M0149-0035a
   Kind: impl
   Parent: none

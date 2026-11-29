@@ -306,6 +306,9 @@ func (l *ApplyLauncher) runWorker(lw *launchedWorker, sub catalog.Subscription) 
 	err := l.cfg.LaunchFn(lw.ctx, l.cfg, sub)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		l.cfg.Logger.Warn("apply worker exited", "subscription", sub.Name, "err", err)
+		// start_apply's PG_CATCH: with disable_on_error the worker
+		// disables the subscription instead of being relaunched.
+		l.DisableOnError(sub.Name, sub.DBOid)
 	}
 	// Clear self from the workers map so the next reconcile cycle
 	// can re-launch us if the subscription is still enabled. Guard
@@ -316,6 +319,32 @@ func (l *ApplyLauncher) runWorker(lw *launchedWorker, sub catalog.Subscription) 
 		delete(l.workers, sub.Name)
 	}
 	l.mu.Unlock()
+}
+
+// DisableOnError is DisableSubscriptionAndExit (worker.c): when the
+// subscription has disable_on_error, a failed apply or table sync worker
+// sets subenabled = false, writes the pg_subscription row, and logs
+// "subscription ... has been disabled because of an error"; the launcher
+// then leaves it alone until ALTER SUBSCRIPTION ... ENABLE. The worker's
+// own error has already been logged. It reports whether the subscription
+// was disabled. M0149-0071a.
+func (l *ApplyLauncher) DisableOnError(name string, dbOid uint32) bool {
+	ps := l.cfg.PubSub
+	if ps == nil {
+		return false
+	}
+	cur, ok := ps.LookupSubscription(name, dbOid)
+	if !ok || !cur.DisableOnErr || !cur.Enabled {
+		return false
+	}
+	if err := ps.SetSubscriptionEnabled(name, false, dbOid); err != nil {
+		return false
+	}
+	if cur, ok := ps.LookupSubscription(name, dbOid); ok && l.cfg.PersistSubscription != nil {
+		l.cfg.PersistSubscription(*cur)
+	}
+	l.cfg.Logger.Info(fmt.Sprintf("subscription \"%s\" has been disabled because of an error", name))
+	return true
 }
 
 // stopAll cancels every running worker and waits for them to exit.

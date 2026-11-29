@@ -1,8 +1,11 @@
 package replication
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -393,4 +396,82 @@ func waitFor(t *testing.T, d time.Duration, cond func() bool) bool {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return cond()
+}
+
+// TestApplyLauncherDisableOnError pins M0149-0071a against PG 18.3's
+// DisableSubscriptionAndExit: a subscription WITH (disable_on_error = true)
+// whose worker fails is disabled — subenabled = false, its row persisted,
+// "subscription ... has been disabled because of an error" logged — and is
+// not relaunched; without disable_on_error the failed worker is relaunched
+// (TestApplyLauncherLaunchFnErrorIsLogged).
+func TestApplyLauncherDisableOnError(t *testing.T) {
+	t.Parallel()
+
+	ps := catalog.NewPubSub()
+	if _, err := ps.CreateSubscription("doe", "host=h", nil, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := ps.SetSubscriptionDisableOnErr("doe", true); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	launches, persisted := 0, 0
+	launch := func(ctx context.Context, _ ApplyLauncherConfig, _ catalog.Subscription) error {
+		mu.Lock()
+		launches++
+		mu.Unlock()
+		return errors.New("conflict detected")
+	}
+	var logBuf bytes.Buffer
+	l := NewApplyLauncher(ApplyLauncherConfig{
+		PubSub:       ps,
+		PollInterval: 20 * time.Millisecond,
+		LaunchFn:     launch,
+		Logger:       slog.New(slog.NewTextHandler(&lockedWriter{mu: &mu, w: &logBuf}, nil)),
+		PersistSubscription: func(sub catalog.Subscription) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !sub.Enabled {
+				persisted++
+			}
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	runDone := make(chan struct{})
+	go func() {
+		l.Run(ctx)
+		close(runDone)
+	}()
+	if !waitFor(t, time.Second, func() bool {
+		sub, _ := ps.LookupSubscription("doe")
+		return sub != nil && !sub.Enabled
+	}) {
+		t.Fatal("subscription was not disabled after its worker failed")
+	}
+	time.Sleep(150 * time.Millisecond) // several polls: no relaunch
+	cancel()
+	<-runDone
+	mu.Lock()
+	defer mu.Unlock()
+	if launches != 1 {
+		t.Errorf("launches = %d, want 1 (a disabled subscription is not relaunched)", launches)
+	}
+	if persisted != 1 {
+		t.Errorf("persisted disabled rows = %d, want 1", persisted)
+	}
+	if !strings.Contains(logBuf.String(), `subscription \"doe\" has been disabled because of an error`) {
+		t.Errorf("missing disable LOG line:\n%s", logBuf.String())
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *bytes.Buffer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

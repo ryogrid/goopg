@@ -589,11 +589,14 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 			{Name: "subdbid", Type: catalog.Type{Name: "text"}},
 			{Name: "subname", Type: catalog.Type{Name: "text"}},
 			{Name: "subowner", Type: catalog.Type{Name: "text"}},
-			{Name: "subenabled", Type: catalog.Type{Name: "text"}},
-			{Name: "subbinary", Type: catalog.Type{Name: "text"}},
+			// The flag columns are bool, as in PG, so a poll such as
+			// 029's `subenabled = false` type-checks (text = bool was
+			// rejected). M0149-0071a.
+			{Name: "subenabled", Type: catalog.Type{Name: "bool"}},
+			{Name: "subbinary", Type: catalog.Type{Name: "bool"}},
 			{Name: "substream", Type: catalog.Type{Name: "text"}},
 			{Name: "subtwophasestate", Type: catalog.Type{Name: "text"}},
-			{Name: "subdisableonerr", Type: catalog.Type{Name: "text"}},
+			{Name: "subdisableonerr", Type: catalog.Type{Name: "bool"}},
 			// subpasswordrequired/subrunasowner/suborigin/subfailover
 			// (PG16+/17+ additions) are selected by name in real pg_dump's
 			// getSubscriptions() query — an unresolvable column reference
@@ -602,10 +605,10 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 			// none of these per-subscription yet, so they render the
 			// upstream CREATE SUBSCRIPTION default: password required,
 			// not run-as-owner, origin 'any', failover off.
-			{Name: "subpasswordrequired", Type: catalog.Type{Name: "text"}},
-			{Name: "subrunasowner", Type: catalog.Type{Name: "text"}},
+			{Name: "subpasswordrequired", Type: catalog.Type{Name: "bool"}},
+			{Name: "subrunasowner", Type: catalog.Type{Name: "bool"}},
 			{Name: "suborigin", Type: catalog.Type{Name: "text"}},
-			{Name: "subfailover", Type: catalog.Type{Name: "text"}},
+			{Name: "subfailover", Type: catalog.Type{Name: "bool"}},
 			{Name: "subconninfo", Type: catalog.Type{Name: "text"}},
 			{Name: "subslotname", Type: catalog.Type{Name: "text"}},
 			{Name: "subsynccommit", Type: catalog.Type{Name: "text"}},
@@ -634,7 +637,7 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 				boolText(sub.Binary), // subbinary
 				subStreamText(sub.Streaming), // substream (M0149-0063b)
 				sub.TwoPhase(), // subtwophasestate (M0149-0068b)
-				"f",   // subdisableonerr
+				boolText(sub.DisableOnErr), // subdisableonerr (M0149-0071a)
 				"t",   // subpasswordrequired (upstream default)
 				ro,    // subrunasowner
 				subOriginText(sub.Origin),    // suborigin (M0149-0062a)

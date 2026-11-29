@@ -442,3 +442,57 @@ func columnQueryRespond(t *testing.T, cols ...string) []byte {
 	}
 	return out.Bytes()
 }
+
+// TestRunTableSyncManagerFailedCopyAborts pins M0149-0071a: a table copy
+// that fails partway (a row the writer rejects — on goopg's subscriber, a
+// unique violation) aborts the copy's transaction instead of committing
+// it, as the tablesync worker's ERROR aborts its transaction; a copy that
+// succeeds still commits. The manager used to close (commit) a failed copy,
+// so the rows before the failure — and the rejected row's heap tuple —
+// survived.
+func TestRunTableSyncManagerFailedCopyAborts(t *testing.T) {
+	ps := catalog.NewPubSub()
+	if _, err := ps.CreateSubscription("sub1", "x", nil, "", true); err != nil {
+		t.Fatal(err)
+	}
+	for _, oid := range []uint32{1, 2} {
+		if _, err := ps.AddSubscriptionRel("sub1", oid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dup := errors.New("duplicate key value violates unique constraint")
+	commits, aborts := map[uint32]int{}, map[uint32]int{}
+	results, err := RunTableSyncManager(context.Background(), TableSyncManagerConfig{
+		PubSub:     ps,
+		SubName:    "sub1",
+		ResolveRel: func(oid uint32) (string, bool) { return fmt.Sprintf("t%d", oid), true },
+		OpenConn: func(_ context.Context, _ uint32) (*ConnPair, error) {
+			return fakePublisherConn(t, []string{"1", "2"}), nil
+		},
+		OpenWriter: func(_ context.Context, oid uint32, _ []string) (*WriterPair, error) {
+			rec := &recordingLineWriter{}
+			if oid == 2 {
+				rec.failOnRow, rec.failErr = 2, dup
+			}
+			return &WriterPair{
+				Writer: rec,
+				Close:  func() error { commits[oid]++; return nil },
+				Abort:  func() { aborts[oid]++ },
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("manager-level err=%v want nil", err)
+	}
+	for _, r := range results {
+		if r.RelOID == 2 && !errors.Is(r.Err, dup) {
+			t.Errorf("rel 2 err = %v, want the writer's error", r.Err)
+		}
+	}
+	if commits[1] != 1 || aborts[1] != 0 {
+		t.Errorf("good copy: commits=%d aborts=%d, want 1/0", commits[1], aborts[1])
+	}
+	if commits[2] != 0 || aborts[2] != 1 {
+		t.Errorf("failed copy: commits=%d aborts=%d, want 0/1", commits[2], aborts[2])
+	}
+}

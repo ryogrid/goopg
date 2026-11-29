@@ -234,6 +234,15 @@ func (s *Server) runSubscriptionTableSyncs(subName, conninfo string, pubs []stri
 			failed = true
 		}
 	}
+	if failed {
+		// The tablesync worker's PG_CATCH (tablesync.c start_table_sync):
+		// with disable_on_error the failure disables the subscription; the
+		// retry timer then finds it disabled and stops. M0149-0071a.
+		for _, rr := range rels {
+			s.applyLauncher.DisableOnError(subName, rr.dbOid)
+			break
+		}
+	}
 	return syncErrs, failed
 }
 
@@ -320,6 +329,7 @@ func (s *Server) refreshOpenWriter(subName string, rels map[uint32]*refreshRel) 
 				}
 				return ectx.CommitTransaction(tx)
 			},
+			Abort: func() { _ = s.cfg.TxnMgr.Rollback(tx) },
 		}, nil
 	}
 }

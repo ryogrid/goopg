@@ -1569,6 +1569,12 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 			sub.RunAsOwner = true
 		}
 	}
+	if opts.disableOnErr {
+		// WITH (disable_on_error = true): subdisableonerr. M0149-0071a.
+		if derr := o.ctx.PubSub.SetSubscriptionDisableOnErr(s.Name, true, subDBOid); derr == nil {
+			sub.DisableOnErr = true
+		}
+	}
 	// B4.4: journal the pg_subscription heap row (replaces kind 53).
 	if err := syncSubscriptionRow(o.ctx, sub.OID, sub); err != nil {
 		return fmt.Errorf("pg_subscription heap write: %w", err)
@@ -2341,6 +2347,22 @@ func (o *ddlOp) execAlterSubscriptionSet(s *parser.AlterSubscriptionSetStmt) err
 	}
 	if err := o.alterSubscriptionTwoPhaseFailover(s, sub, subDBOid, slotSet); err != nil {
 		return err
+	}
+	if v, ok := s.Options["disable_on_error"]; ok {
+		// subdisableonerr (SUBOPT_DISABLE_ON_ERR): read by the workers
+		// when they fail. M0149-0071a.
+		b, berr := defGetSubscriptionBoolean("disable_on_error", v, s.Pos())
+		if berr != nil {
+			return berr
+		}
+		if serr := o.ctx.PubSub.SetSubscriptionDisableOnErr(s.Name, b, subDBOid); serr != nil {
+			return &ExecError{Code: "42704", Pos: s.Pos(), Message: serr.Error()}
+		}
+		if cur, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
+			if herr := syncSubscriptionRow(o.ctx, cur.OID, cur); herr != nil {
+				return fmt.Errorf("pg_subscription heap write: %w", herr)
+			}
+		}
 	}
 	if v, ok := s.Options["run_as_owner"]; ok {
 		// subrunasowner (SUBOPT_RUN_AS_OWNER): read by the apply worker at

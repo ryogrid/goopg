@@ -54,6 +54,10 @@ type ConnPair struct {
 type WriterPair struct {
 	Writer LineWriter
 	Close  func() error
+	// Abort discards the copy (the tablesync worker's error path aborts
+	// its transaction). nil: a failed copy is closed like a good one.
+	// M0149-0071a.
+	Abort func()
 }
 
 // StatPair bundles a per-rel pg_stat_subscription handle plus a
@@ -265,6 +269,15 @@ func syncOneRel(ctx context.Context, cfg TableSyncManagerConfig, relOID uint32, 
 	res.Rows = rows
 	if err != nil {
 		res.Err = err
+		// A failed copy must not commit: the rows already written — and
+		// the one whose insert failed — die with the aborted transaction,
+		// as the tablesync worker's ERROR aborts it. Closing it used to
+		// commit, so a copy that hit a unique violation left the
+		// duplicate behind. M0149-0071a.
+		if !closed && writer.Abort != nil {
+			closed = true
+			writer.Abort()
+		}
 	}
 	if cerr := closeWriter(); cerr != nil && res.Err == nil {
 		res.Err = fmt.Errorf("tablesync_manager: finish copy of rel %d (%s): %w", relOID, relname, cerr)

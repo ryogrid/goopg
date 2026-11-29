@@ -758,6 +758,14 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	if c.plan.Table.PartitionMethod != "" {
 		return c.storeRoutedRow(row)
 	}
+	// Unique / primary-key check: CopyFrom's ExecInsertIndexTuples runs
+	// every row's index inserts with UNIQUE_CHECK_YES, so a COPY row whose
+	// key already exists fails with 23505 like an INSERT. Only the
+	// partition-routing path checked; the plain table took duplicate keys
+	// (a subscription's table sync copied over existing rows). M0149-0071a.
+	if err := checkUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, c.plan.Pos()); err != nil {
+		return err
+	}
 	// CIM_SINGLE: table_tuple_insert through the statement's bistate.
 	rel, bs := c.bulkState()
 	c.ctx.bulkInsert = bs
@@ -903,6 +911,14 @@ func (c *CopyFromExecutor) flushBatch() error {
 	// COMMIT in an explicit block.
 	recordRelInsert(c.ctx, tableOIDFromCatalog(c.plan.Table), int64(len(batch)))
 	for i, row := range batch {
+		// CopyMultiInsertBufferFlush: ExecInsertIndexTuples per buffered
+		// tuple, in order, after heap_multi_insert — each row's unique check
+		// sees the index entries of the rows before it (a duplicate inside
+		// one batch is caught too). The heap tuples already placed die with
+		// the aborted transaction. M0149-0071a.
+		if err := checkUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, c.plan.Pos()); err != nil {
+			return err
+		}
 		maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptrs[i])
 	}
 	return nil

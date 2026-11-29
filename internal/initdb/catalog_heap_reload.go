@@ -1800,6 +1800,7 @@ func reloadSubscriptionsFromHeap(mgr *storage.Manager, pubsub *catalog.PubSub, c
 				Enabled:      decoded[5].BoolValue(),
 				Binary:       decoded[6].BoolValue(),
 				RunAsOwner:   decoded[11].BoolValue(),
+				DisableOnErr: decoded[9].BoolValue(), // subdisableonerr (M0149-0071a)
 				Conninfo:     decoded[13].StringValue(),
 				SlotName:     decoded[14].StringValue(),
 				Publications: executor.ParseTextArrayLiteral(decoded[16].StringValue()),

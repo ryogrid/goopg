@@ -62,6 +62,7 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 		slot = NewStringDatum(sub.SlotName)
 	}
 	runAs := NewBoolDatum(sub.RunAsOwner)
+	disableOnErr := NewBoolDatum(sub.DisableOnErr)
 	stream := logicalRepStreamOff
 	if sub.Streaming != "" {
 		stream = sub.Streaming
@@ -81,7 +82,7 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 		NewBoolDatum(sub.Binary),      // subbinary
 		NewStringDatum(stream),        // substream
 		NewStringDatum(twoPhase),      // subtwophasestate (M0149-0068b)
-		NewBoolDatum(false),           // subdisableonerr
+		disableOnErr,                  // subdisableonerr (M0149-0071a)
 		NewBoolDatum(true),            // subpasswordrequired
 		runAs,                         // subrunasowner
 		NewBoolDatum(false),           // subfailover
