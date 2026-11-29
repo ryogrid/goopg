@@ -17374,6 +17374,7 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: M0149-0056
   - Observed in 035 after its last step: the worker restarts from the slot's confirmed position, re\-applies an already\-committed UPDATE whose old row is gone, installs the new row \(M0149\-0044c\), and then loops on update\_exists against that row. PG: replication origins \(replorigin\_session\_origin\_lsn\) skip transactions already applied; a missing row is the update\_missing / delete\_missing conflict, LOGged and skipped \(conflict.c, apply\_handle\_update\_internal\). Data\-correctness risk on any apply restart; not a 035 blocker.
+  - 2026\-11\-30: the origin\-progress half is now a proven blocker: 021 and 023 \(PG publisher → goopg subscriber, crash sections\) and 100\_bugs origin\-advance. M0149 descendants have item\-10 rank; the S2 escalation only asks the owner to raise it, so "awaiting placement" alone does not make it unselectable.
   - > **ESCALATION 2026\-11\-27 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: after any apply error the goopg apply worker re\-applies transactions it had already committed \(no replication\-origin progress\), and an UPDATE whose row is gone installs the new row — duplicated or diverging subscriber data. Per S2 the owner places it in the banner.
 
 - [ ] **M0149-0080 — re-port subscription/t/001_rep_changes.pl to the M0149 contract**
@@ -17697,14 +17698,22 @@ verify each at HEAD when the task starts.
   - 2026\-11\-29 \(done\): Subscription.TwoPhaseState \(d / p / e; heap row, reload, both builders\); CREATE two\_phase → p \(copy\_data = false \+ tables → slot TWO\_PHASE \+ e\); ALTER SET two\_phase / failover per CheckAlterSubOption \+ AlterSubscriptionSlot hook \(ALTER\_REPLICATION\_SLOT\); launcher starts with two\_phase \(receiver option, proto ≥ 3\) when p \+ all tables ready and persists e \(PersistSubscription\), restarts a worker started too early; apply b / P / K / r \(applyworker\_twophase.go\) via ApplyPreparedHooks \(postmaster apply\_twophase.go: writePrepareRecord \+ DetachToDedicatedSlot, parked as a recovered prepared xact\); DecodeMessage b / P / K / r; pg\_replication\_origin virtual table. Test TestApplyWorkerTwoPhase.
   - The PG\-publisher → goopg\-subscriber pairing runs to the crash sections, then needs replication\-origin progress \(M0149\-0056d, S2\): after both nodes crash the PG publisher resends from its lazily saved slot position and the subscriber re\-applies \(insert\_exists\). That pairing is skipped unless GOOPG\_TAP\_021 is set.
   Movement: yes — tap 021 all-goopg FAIL → PASS; goopg-publisher-pg18-subscriber stays PASS; pg18-publisher-goopg-subscriber reaches the crash sections \(blocked on M0149-0056d\); 021 no longer gated as a whole
-- [x] **M0149-0069 — port subscription/t/022_twophase_cascade.pl**
+- [ ] **M0149-0069 — port subscription/t/022_twophase_cascade.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/022_twophase_cascade.pl` — cascaded 2PC replication A→B→C.
   Likely prerequisites \(verify at start\): forwarding prepared xacts through an intermediate subscriber/publisher, origin tracking, streaming + 2PC combination.
   - Path\-to\-TAP: 022 ← stream\_prepare on publisher \(ReorderBufferPrepare of a streamed txn\) and subscriber \(apply\_handle\_stream\_prepare\) \(1 link\). The non\-streaming half passed with no change; the streamed half stopped at "unsupported pgoutput kind 'p'".
   - 2026\-11\-29 \(done\): xlog sendPrepared sends a final segment \+ `p` for a streamed prepared txn \(StreamPreparePlugin, PgOutput.StreamPrepare\); DecodeMessage reads `p` and ORIGIN `O`; apply worker applyStreamPrepare \(leader spool replay → applyPrepare; parallel worker `p` arm, worker inherits prepared hooks \+ two\_phase\); `O` accepted. Tests TestDecoderStreamPrepare, TestPgOutputTwoPhaseMessages stream\_prepare row, TestApplyWorkerStreamPrepare. Ledger row 2026\-11\-29 M0149\-0069 \(publisher never sends `O`; `O` outside a txn not an error\). Design doc 0149\-0068 §M0149\-0069.
-  Movement: yes — tap 022 not\-tried → PASS on all three cascades \(all\-goopg, goopg\-B\-pg18\-A\-C, pg18\-B\-goopg\-A\-C\)
+  - 2026\-11\-30 \(REOPENED\): closed on single passing runs, without the milestone's required 3 consecutive stable runs. Measured at 1d9fec30b with `-count=3`: pg18\-B\-goopg\-A\-C failed 1 of 3; the other two cascades passed 3/3. The inventory row is back to `failed`. Returns for its close\-out run after 0069a.
+- [ ] **M0149-0069a — table sync copies in its own slot's snapshot, so the sync LSN is exact** \(S2 — duplicate apply, possible data loss\)
+  Kind: impl
+  Parent: M0149-0069
+  - > **ESCALATION 2026\-11\-30 \(S2\) — the owner may raise its rank\.** As a proven descendant of an M0149 test it already has item\-10 rank.
+  - Path\-to\-TAP: 022 pg18\-B\-goopg\-A\-C \(stable\) ← the sync LSN matches the copy's snapshot \(1 link; failing assertion: initial wait\_for\_catchup\).
+  - Observed: node C copied tab\_full rows 1\-10, then streamed the same remote transaction 758 \(finished at 0/1799840\). insert\_exists on every retry \(19 in the log\); the subscription never recovers.
+  - Proven: the gate \(srsublsn <= remote\_final\_lsn\) admitted a transaction the copy already held, so the recorded LSN was too low. Hypothesis, NOT proven \(the run did not record srsublsn\): pg\_current\_wal\_lsn\(\) is the WRITE pointer \(GetXLogWriteRecPtr\), and PG's workers on B commit with synchronous\_commit = off, so a commit can be visible before it is written. First step: log srsublsn and reproduce.
+  - Do NOT just switch to pg\_current\_wal\_insert\_lsn\(\): a commit between the snapshot and the LSN read would be skipped by both the copy and the stream \(silent data loss\). PG: BEGIN READ ONLY REPEATABLE READ, then walrcv\_create\_slot\(CRS\_USE\_SNAPSHOT\), whose consistent point is origin\_startpos \(tablesync.c:1470\-1588\). Check the goopg publisher's USE\_SNAPSHOT support as well.
 - [ ] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none
@@ -17751,6 +17760,7 @@ verify each at HEAD when the task starts.
     - The table\-sync copy commits under a sync origin \(TableSyncOrigin\), so its rows read "modified by a non\-existent origin".
     - On the path: once every table is READY, a worker whose two\_phase is pending wakes the launcher to restart it at once \(process\_syncing\_tables\_for\_apply\). Without this, a later PREPARE arrived first as a plain transaction and then as a prepared one, and its finish LSN changed between retries.
     - Tests: TestApplyWorkerSkipTransaction, TestConflictKeyExistsDetailOrigins, TestAlterSubscriptionSkipAndDisableOnError, TestParseAlterSubscriptionSkip.
+  - 2026\-11\-30: stability evidence added after the close: 3/3 consecutive runs on all three pairings at 1d9fec30b.
   Movement: yes — tap 029 all three pairings PASS \(un\-gated\); regress subscription 162→121
 - [!] **M0149-0072 — port recovery/t/040_standby_failover_slots_sync.pl** — blocked-on M0149-0035a
   Kind: impl
@@ -17794,7 +17804,7 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: M0149-0073
   - `begin; insert into sch1.t1 values(1); alter schema sch1 rename to sch2; create schema sch1; …; commit` → the subscriber's sch1.t1 gets only 2 \(PG: 1 and 2\). PG decodes each change with the historic catalog snapshot at its LSN, so row 1 still goes out as sch1.t1. goopg's pgoutput names the relation from the catalog at decode time. Only the goopg publisher is affected.
-  - 2026\-11\-30 \(skipped as detour, chain of 4 links > 3\): Path\-to\-TAP: 100\_bugs schema\-rename ← the change's relation name as of its LSN ← a per\-change historic catalog snapshot \(SnapBuild time travel, including in\-transaction catalog changes by command id\) ← catalog row versioning visible to the decoder. goopg's CatalogSnapshot.Current already ledgers "decoded against the catalog as of decoding". The schema\-rename section stays gated for the goopg\-publisher pairings.
+  - 2026\-11\-30 \(CORRECTED — not a detour\): the earlier "4 links" split one feature into its internal steps. Path\-to\-TAP: 100\_bugs schema\-rename ← a change is decoded with the catalog as of that change \(historic snapshot, including the transaction's own DDL by command id\) \(1 link; failing assertion: "check data in subscriber sch1.t1 after schema rename"\). It is large, and it is selectable.
 - [x] **M0149-0073d — REPLICA IDENTITY FULL old tuple carries NULL for an attribute missing from the stored tuple \(100\_bugs missing\-attrs\)**
   Kind: impl
   Parent: M0149-0073

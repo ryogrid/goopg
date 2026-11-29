@@ -101,6 +101,14 @@ Tests: TestDecoderStreamPrepare, TestPgOutputTwoPhaseMessages \(stream\_prepare 
 Ledgered: the goopg publisher never sends `O`; `O` outside a transaction is not an error; a streamed prepare before
 two\_phase\_at is untested.
 
+### 022 is not stable yet \(reopened 2026\-11\-30\)
+
+022 was closed on single passing runs. Three consecutive runs at 1d9fec30b failed once, on pg18\-B\-goopg\-A\-C: C
+copied tab\_full, then applied the same transaction from the stream and looped on insert\_exists. The recorded sync
+LSN was lower than the copy's snapshot. goopg reads `pg_current_wal_lsn()` in a REPEATABLE READ transaction; PG copies
+in its slot's snapshot \(CRS\_USE\_SNAPSHOT\). Why the LSN was low is still a hypothesis. See M0149\-0069a, including
+why using the insert LSN instead would risk data loss.
+
 ## M0149\-0070: two\-phase with streaming = parallel \(023\_twophase\_stream\)
 
 023 runs 2PC with a publisher that streams every change \(debug\_logical\_replication\_streaming = immediate\), first
