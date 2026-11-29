@@ -888,6 +888,13 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 
 	m.recordCommitTs(tx, xid, kind)
 
+	// The subtransactions abort with their top level
+	// (TransactionIdAbortTree). Collected before the slot clears.
+	var abortedSubs []storage.TransactionID
+	if kind == XactAbort && xid != storage.InvalidTransactionID {
+		abortedSubs = m.SubxidsOf(xid, false)
+	}
+
 	// Clear the slot.
 	s.xid.Store(0)
 	s.firstSnap = nil
@@ -896,10 +903,14 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 	s.inTxn.Store(0)
 
 	// M0100-0002: track rolled-back XIDs so their rows stay invisible
-	// even after the XID falls below future snapshots' Xmin.
+	// even after the XID falls below future snapshots' Xmin — the
+	// subtransactions' too (M0149-0066).
 	if kind == XactAbort && xid != storage.InvalidTransactionID {
 		m.abortedMu.Lock()
 		m.abortedXIDs = insertSortedXID(m.abortedXIDs, xid)
+		for _, sub := range abortedSubs {
+			m.abortedXIDs = insertSortedXID(m.abortedXIDs, sub)
+		}
 		m.abortedMu.Unlock()
 	}
 

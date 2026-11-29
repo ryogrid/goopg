@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"log/slog"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage"
 )
 
 // TestApplyWorkerAppliesStreamedTransactions pins M0149-0063b against PG
@@ -291,5 +293,106 @@ func TestApplyWorkerParallelDeadlockDetected(t *testing.T) {
 	var ee *ExecError
 	if !errors.As(err, &ee) || ee.Code != "40P01" || ee.Message != "deadlock detected" {
 		t.Fatalf("leader's conflicting insert: err = %v, want 40P01 deadlock detected", err)
+	}
+}
+
+// TestApplyWorkerStreamedSubtransactionAbort pins M0149-0066 against PG
+// 18.3's apply_handle_stream_abort for a subtransaction: the rolled-back
+// subtransaction's changes, and every change after its first one, are
+// discarded while the rest of the streamed transaction commits — from the
+// spool under streaming = on (stream_abort_internal truncates the file at
+// the subxact's first offset) and in the parallel apply worker under
+// streaming = parallel (pa_stream_abort → RollbackToSavepoint). The
+// parallel worker used to fail the whole transaction with "rolling back
+// subtransaction … is not supported" and the apply worker restarted in a
+// loop (018_stream_subxact_abort.pl).
+func TestApplyWorkerStreamedSubtransactionAbort(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		name := "spooled"
+		if parallel {
+			name = "parallel"
+		}
+		t.Run(name, func(t *testing.T) {
+			_, pubCat, pubCleanup := newStorageFixture(t)
+			defer pubCleanup()
+			pubTbl, _ := pubCat.LookupTable(parser.ObjectName{Name: "items"})
+			snap := xlog.BuildCatalogSnapshot(pubCat.(*catalog.InMemory), nil)
+			rel := pubCat.RelFileNode(pubTbl)
+			ins := func(id int, sub storage.TransactionID) xlog.Change {
+				return xlog.Change{Kind: xlog.ChangeInsert, Rel: rel, SubXID: sub,
+					NewTuple: wrapAsHeapTuple(t, encodeBodyV0([]any{id, "x"}, []string{"int4", "text"}), 2)}
+			}
+			fw := &frameWriter{}
+			po := xlog.NewPgOutput(snap, fw)
+			po.SetStreaming(true, parallel)
+			// BEGIN; INSERT 1; SAVEPOINT a (701); INSERT 2; SAVEPOINT b (702);
+			// INSERT 3; ROLLBACK TO a; INSERT 4; SAVEPOINT c (703); INSERT 5;
+			// SAVEPOINT d (704); INSERT 6; ROLLBACK TO d; COMMIT → 1, 4, 5.
+			for _, s := range []func() error{
+				func() error { return po.StreamStart(700, true) },
+				func() error { return po.Change(ins(1, 0)) },
+				func() error { return po.Change(ins(2, 701)) },
+				func() error { return po.Change(ins(3, 702)) },
+				func() error { return po.StreamStop() },
+				func() error { return po.StreamAbort(700, 701, 0x300) },
+				func() error { return po.StreamStart(700, false) },
+				func() error { return po.Change(ins(4, 0)) },
+				func() error { return po.Change(ins(5, 703)) },
+				func() error { return po.Change(ins(6, 704)) },
+				func() error { return po.StreamStop() },
+				func() error { return po.StreamAbort(700, 704, 0x310) },
+				func() error { return po.StreamCommit(700, 0x400) },
+			} {
+				if err := s(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			subCtx, subCat, subCleanup := newStorageFixture(t)
+			defer subCleanup()
+			subTbl, _ := subCat.LookupTable(parser.ObjectName{Name: "items"})
+			w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
+			defer w.SafeRollback()
+			w.SetStreamingParallel(parallel)
+			inStream := false
+			for i, f := range fw.frames {
+				m, err := xlog.DecodeMessageInStream(f, inStream, parallel)
+				if err != nil {
+					t.Fatalf("frame %d (%q): %v", i, f[0], err)
+				}
+				switch m.Kind {
+				case 'S':
+					inStream = true
+				case 'E':
+					inStream = false
+				}
+				if _, err := w.ApplyMessage(m); err != nil {
+					t.Fatalf("ApplyMessage(%q): %v", m.Kind, err)
+				}
+			}
+
+			tx, _ := subCtx.TxnMgr.Begin(0)
+			defer subCtx.TxnMgr.Rollback(tx)
+			snap2, _ := subCtx.TxnMgr.SnapshotFor(tx)
+			sc := NewContext()
+			sc.Pool, sc.Catalog, sc.TxnMgr, sc.Tx, sc.Snap = subCtx.Pool, subCat, subCtx.TxnMgr, tx, snap2
+			scan := newSeqScanOp(&optimizer.SeqScan{Table: subTbl})
+			if err := scan.Open(sc); err != nil {
+				t.Fatal(err)
+			}
+			defer scan.Close()
+			rows, err := drainScan(scan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []int
+			for _, r := range rows {
+				ids = append(ids, int(r[0].Int))
+			}
+			sort.Ints(ids)
+			if !reflect.DeepEqual(ids, []int{1, 4, 5}) {
+				t.Errorf("rows after the stream commit = %v, want [1 4 5]", ids)
+			}
+		})
 	}
 }

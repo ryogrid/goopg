@@ -10026,11 +10026,15 @@ func isLiveForUniqueCheck(ctx *Context, xmin, xmax storage.TransactionID) bool {
 	selfXID := ctx.Tx.XID
 	if ctx.TxnMgr != nil {
 		switch {
-		case xidIsSelf(ctx, xmin) && ctx.TxnMgr.IsSubxact(xmin) && ctx.TxnMgr.IsAborted(xmin):
-			// Inserted by one of our subtransactions that ROLLBACK TO undid:
-			// TransactionIdIsCurrentTransactionId excludes an aborted
-			// subtransaction, so the row is dead, and inserting the same key
-			// again must succeed (018_wal_optimize idx_hint). M0149-0006.
+		case ctx.TxnMgr.IsSubxact(xmin) && ctx.TxnMgr.IsAborted(xmin):
+			// Inserted by a subtransaction that ROLLBACK TO undid — ours
+			// (TransactionIdIsCurrentTransactionId excludes an aborted
+			// subtransaction; 018_wal_optimize idx_hint, M0149-0006) or
+			// another transaction's, which stays aborted in clog after its
+			// top level commits (_bt_check_unique's HeapTupleSatisfiesDirty
+			// sees it dead). Without the second half a key inserted inside
+			// a rolled-back savepoint blocked every later insert of it
+			// (subscription 018_stream_subxact_abort). M0149-0066.
 			xminLive = false
 		case xidIsSelf(ctx, xmin):
 			// Inserted by our own xact (top-level or any subtransaction) in

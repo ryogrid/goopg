@@ -81,6 +81,13 @@ func (w *ApplyWorker) applyStreamControl(m *xlog.DecodedMessage) error {
 			return fmt.Errorf("applyworker: STREAM ABORT message without STREAM STOP")
 		}
 		if pa := w.paWorkers[m.XID]; pa != nil {
+			if m.SubXID != 0 && m.SubXID != m.XID {
+				// A subtransaction abort is one more message for the
+				// worker, which keeps the transaction (pa_send_data).
+				// M0149-0066.
+				w.paSend(pa, m)
+				return nil
+			}
 			delete(w.streams, m.XID)
 			return w.finishParallel(pa, m)
 		}

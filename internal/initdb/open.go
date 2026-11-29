@@ -1462,6 +1462,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		stopTime := xlog.TimestampTzNow()
 		finishedPrepared := false
 		var finishedSubs []storage.TransactionID
+		var abortSubs []storage.TransactionID
 		switch kind {
 		case transam.XactCommit:
 			// The relations the transaction dropped go into the commit record
@@ -1534,7 +1535,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				finishedSubs = mergeSubxids(prepEntry.Subxacts, txnMgr.SubxidsOf(xid, false))
 				payload, perr = xlog.EncodeXactAbortPreparedPGAt(stopTime, xid, finishedSubs, txnMgr.PendingAbortRelDeletes(xid))
 			} else {
-				payload, perr = xlog.EncodeXactAbortPGWithStatsAt(stopTime, xid, txnMgr.SubxidsOf(xid, false), txnMgr.PendingAbortRelDeletes(xid), txnMgr.PendingStatsDrops(xid, false))
+				abortSubs = txnMgr.SubxidsOf(xid, false)
+				payload, perr = xlog.EncodeXactAbortPGWithStatsAt(stopTime, xid, abortSubs, txnMgr.PendingAbortRelDeletes(xid), txnMgr.PendingStatsDrops(xid, false))
 			}
 		default:
 			return fmt.Errorf("goopg: unknown xact marker %v", kind)
@@ -1633,6 +1635,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			_ = clog.SetCommittedWithLSN(xid, endLSN)
 		case transam.XactAbort:
 			_ = clog.SetAborted(xid)
+			// RecordTransactionAbort → TransactionIdAbortTree: the
+			// subtransactions abort with it. Without this a reader that
+			// does not walk the subxact map (an index or bitmap heap
+			// fetch, the unique check) took a rolled-back transaction's
+			// savepoint rows as committed. M0149-0066.
+			for _, sub := range abortSubs {
+				_ = clog.SetAborted(sub)
+			}
 		}
 		// FinishPreparedTransaction: the state file goes once the
 		// COMMIT/ABORT PREPARED record is written (RemoveTwoPhaseFile).

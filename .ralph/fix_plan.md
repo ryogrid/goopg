@@ -17015,6 +17015,12 @@ verify each at HEAD when the task starts.
   - Repro \(fresh `goopg init`\): `CREATE TABLE t \(a int PRIMARY KEY\); BEGIN; INSERT INTO t VALUES \(1\); SAVEPOINT s1; INSERT INTO t VALUES \(2\); SAVEPOINT s2; INSERT INTO t VALUES \(3\); RELEASE s2; ROLLBACK TO s1; INSERT INTO t VALUES \(4\); COMMIT; SELECT array\_agg\(a ORDER BY a\) FROM t` → `\{1,3,4\}` \(PG 18.3: `\{1,4\}`, checked on a scratch PG\). The released s2's row survives the rollback of its parent s1.
   - A streaming goopg subscriber already shows PG's `\{1,4\}` for the same transaction \(it discards everything from s1's first change\), so publisher and subscriber diverge.
   - First step: execRollbackTo \(internal/executor/operators\_tx.go\) marks only the savepoint stack's live levels aborted; a RELEASEd child's subxid is no longer on the stack — mark every subxid whose parent chain reaches a rolled\-back level aborted \(PG: RELEASE merges the child into its parent, xact.c CommitSubTransaction → its xid becomes a child of the parent; AbortSubTransaction aborts the children\).
+- [ ] **M0149-0104 — INSERT ... VALUES \(DEFAULT, generate\_series\(...\)\) evaluates the serial DEFAULT once for every row** \(filed 2026\-11\-29 by M0149\-0066\)
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument
+  Parent: M0149-0006
+  - Repro \(fresh `goopg init`\): `CREATE TABLE x \(id serial PRIMARY KEY, id2 int\); INSERT INTO x VALUES \(DEFAULT, generate\_series\(1,3\)\)` → `duplicate key value violates unique constraint "x\_pkey"`, Key \(id\)=\(1\) \(PG 18.3: three rows, id 1..3 — the SRF expands the VALUES row and each output row evaluates nextval\). Same at HEAD 9cdad306b \(worktree\); it is the first error of TestPort\_Recovery018WalOptimize \(R\-018, status failed\).
+  - First step: find where the planner expands a target\-list SRF inside a single VALUES row \(internal/optimizer planInsert VALUES path / ProjectSet\) — the DEFAULT expression is evaluated before the expansion and its value copied into each row.
 - [ ] **M0149-0101 — equality under a nondeterministic ICU collation compares bytes** \(filed 2026\-11\-26 by M0149\-0049a; wrong results\)
   Kind: impl
   Parent: none
@@ -17621,11 +17627,18 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 017 goopg\-publisher pairings \(subscriber "invalid input syntax for type bytea", apply worker loops\) ← goopg stored a bytea assigned to a varchar column as its raw bytes \(1 link\).
   - 2026\-11\-29 \(done\): port TestPort\_Subscription017StreamDDL \(three pairings\). Root cause on the publisher: `INSERT INTO t \(varchar\_col\) SELECT sha256\(…\)` stored the 32 raw bytes \(PG: the 66\-char byteaout text\) — the planner adds no assignment cast and coerceRowForConstraintChecks had no string\-column arm, so codec.coerceTextLikeDatum copied KindBytes through. coerceRowForConstraintChecks now applies byteaout \(bytea\_output\-aware\) for text / varchar / char\(n\) / name columns — shared by INSERT, INSERT … SELECT, UPDATE, upsert, MERGE, COPY. Test TestByteaAssignedToTextColumnUsesByteaout. Design doc 0149\-0065.
   Movement: yes — tap 017: all-goopg and goopg-publisher-pg18-subscriber FAIL → PASS \(pg18-publisher-goopg-subscriber already passed\); all three pass
-- [ ] **M0149-0066 — port subscription/t/018_stream_subxact_abort.pl**
+- [x] **M0149-0066 — port subscription/t/018_stream_subxact_abort.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/018_stream_subxact_abort.pl` — streamed subtransaction rollbacks.
   Likely prerequisites \(verify at start\): Stream Abort for subxacts \(proto v4 abort LSN/timestamp\), parallel-apply subxact rollback.
+  - Path\-to\-TAP: 018 pg18\-publisher pairing ← goopg parallel apply worker cannot roll back a streamed subtransaction \(1 link\); 018 goopg\-publisher pairings ← "duplicate key" re\-inserting a key first inserted inside a rolled\-back savepoint \(1 link\).
+  - 2026\-11\-29 \(done\): port TestPort\_Subscription018StreamSubxactAbort \(three pairings\). Three fixes:
+    - parallel apply \(applyworker\_parallel.go\): the leader forwards a subtransaction stream abort as an ordinary in\-order message \(or into the serialized remainder\); the worker keeps a log of applied changes and on the abort rolls back and re\-applies the log up to the subxact's first change \(PG uses per\-subxid savepoints — ledgered\).
+    - top\-level ROLLBACK now aborts the subtransactions too \(TransactionIdAbortTree\): clog stamps in the xact\-marker hook \(initdb/open.go\) and Manager.abortedXIDs \(manager.go finish\). Before, a savepoint row of a rolled\-back transaction was VISIBLE to index / bitmap heap fetches \(followHOTChain → TupleVisible, no subxact walk\) and blocked its key in the unique check — wrong results, found by 018.
+    - isLiveForUniqueCheck: a row of another transaction's rolled\-back subtransaction \(ROLLBACK TO\) is dead, not only our own.
+  - Tests TestApplyWorkerStreamedSubtransactionAbort, TestRollbackAbortsSubtransactions. Design doc 0149\-0066.
+  Movement: yes — tap 018: all three pairings FAIL → PASS
 - [ ] **M0149-0067 — port subscription/t/019_stream_subxact_ddl_abort.pl**
   Kind: impl
   Parent: none

@@ -51,7 +51,11 @@ type paWorker struct {
 	// Written by the leader; pending is read by the worker only after it
 	// receives the commit (the channel orders the two).
 	serialized bool
-	pending    [][]byte
+	pending    []*xlog.DecodedMessage
+	// applied is the worker's log of the changes applied in its open
+	// transaction, so a subtransaction abort can undo that subtransaction's
+	// changes and everything after them (worker-side only). M0149-0066.
+	applied []*xlog.DecodedMessage
 }
 
 // send is pa_send_data: queue m for the worker, or, when its queue is full
@@ -68,8 +72,8 @@ func (w *ApplyWorker) paSend(pa *paWorker, m *xlog.DecodedMessage) {
 			w.log().Info(fmt.Sprintf("logical replication apply worker will serialize the remaining changes of remote transaction %d to a file", pa.xid))
 		}
 	}
-	if m.Kind != 'E' && m.Raw != nil {
-		pa.pending = append(pa.pending, m.Raw)
+	if m.Kind != 'E' {
+		pa.pending = append(pa.pending, m)
 	}
 }
 
@@ -172,7 +176,7 @@ func (pa *paWorker) run() {
 			break
 		}
 		if failed != nil {
-			if m.Kind == 'c' || m.Kind == 'A' {
+			if m.Kind == 'c' || (m.Kind == 'A' && (m.SubXID == 0 || m.SubXID == m.XID)) {
 				finish(failed)
 				return
 			}
@@ -192,10 +196,12 @@ func (pa *paWorker) run() {
 			}
 			// The serialized remainder (apply_spooled_messages in the
 			// worker, after pa_switch_to_partial_serialize).
-			for _, raw := range pa.pending {
-				dm, err := xlog.DecodeMessage(raw)
-				if err == nil {
-					_, err = w.ApplyMessage(dm)
+			for _, dm := range pa.pending {
+				var err error
+				if dm.Kind == 'A' {
+					err = pa.rollbackSubxact(dm.SubXID)
+				} else {
+					err = pa.apply(dm)
 				}
 				if err != nil {
 					finish(err)
@@ -210,10 +216,12 @@ func (pa *paWorker) run() {
 			return
 		case 'A':
 			if m.SubXID != 0 && m.SubXID != m.XID {
-				// A subtransaction abort needs the worker's savepoints
-				// (pa_stream_abort → RollbackToSavepoint); not modelled.
-				finish(fmt.Errorf("parallel apply: rolling back subtransaction %d of %d is not supported", m.SubXID, m.XID))
-				return
+				// pa_stream_abort for a subtransaction: undo its changes
+				// and keep the transaction open.
+				if err := pa.rollbackSubxact(m.SubXID); err != nil {
+					failed = err
+				}
+				continue
 			}
 			finish(nil)
 			w.log().Debug("finished processing the STREAM ABORT command")
@@ -229,7 +237,7 @@ func (pa *paWorker) run() {
 				// to see that wait.
 				pa.handle.Store(uint64(w.currentTx.Handle))
 			}
-			if _, err := w.ApplyMessage(m); err != nil {
+			if err := pa.apply(m); err != nil {
 				failed = err
 				continue
 			}
@@ -241,6 +249,56 @@ func (pa *paWorker) run() {
 		_ = w.txnMgr.Rollback(w.currentTx)
 		w.inXact = false
 	}
+}
+
+// apply applies one change in the worker's transaction and logs it.
+func (pa *paWorker) apply(m *xlog.DecodedMessage) error {
+	w := pa.w
+	if !w.inXact {
+		if err := w.applyBegin(&xlog.DecodedMessage{Kind: 'B', XID: pa.xid}); err != nil {
+			return err
+		}
+		pa.handle.Store(uint64(w.currentTx.Handle))
+	}
+	if _, err := w.ApplyMessage(m); err != nil {
+		return err
+	}
+	pa.applied = append(pa.applied, m)
+	return nil
+}
+
+// rollbackSubxact is pa_stream_abort for subtransaction sub: its changes,
+// and every change after its first one, are undone, as PG's
+// RollbackToSavepoint to the savepoint the worker defined at sub's first
+// change does. goopg's apply transaction has no savepoints, so the worker
+// rolls the transaction back and re-applies the changes before that point
+// (ledgered). An unknown sub (no change of it was applied) is a no-op.
+func (pa *paWorker) rollbackSubxact(sub storage.TransactionID) error {
+	cut := -1
+	for i, m := range pa.applied {
+		if m.XID == sub {
+			cut = i
+			break
+		}
+	}
+	if cut < 0 {
+		return nil
+	}
+	w := pa.w
+	keep := pa.applied[:cut]
+	pa.applied = nil
+	if w.inXact {
+		_ = w.txnMgr.Rollback(w.currentTx)
+		w.inXact = false
+		w.currentTx = transam.Transaction{}
+		pa.handle.Store(0)
+	}
+	for _, m := range keep {
+		if err := pa.apply(m); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // finishParallel forwards a stream commit / abort to xid's worker and
