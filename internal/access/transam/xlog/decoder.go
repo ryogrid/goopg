@@ -92,6 +92,11 @@ type Decoder struct {
 	streamLimit     int64
 	streamImmediate bool
 	streamErr       error
+	// parentOf maps a subtransaction to the top-level transaction its
+	// changes are queued under (ReorderBufferAssignChild); topLevelOf
+	// resolves one the WAL did not name (subxact.go). M0149-0064.
+	parentOf   map[storage.TransactionID]storage.TransactionID
+	topLevelOf func(storage.TransactionID) storage.TransactionID
 }
 
 // SetOriginFilter sets the output plugin's filter_by_origin_cb: a committed
@@ -157,6 +162,9 @@ func NewDecoder(plugin OutputPlugin) *Decoder {
 // the plugin — output happens at commit time so uncommitted state
 // never reaches the wire.
 func (d *Decoder) ApplyChange(xid storage.TransactionID, c Change) {
+	if top := d.topLevel(xid); top != xid {
+		c.SubXID, xid = xid, top
+	}
 	d.buf.Append(xid, c)
 	if d.streamLimit > 0 && d.streamErr == nil {
 		d.streamErr = d.checkMemoryLimit()
@@ -198,6 +206,14 @@ func (d *Decoder) ApplyCommitAt(xid storage.TransactionID, startLSN, commitLSN u
 // ApplyCommitOriginAt is ApplyCommitAt for a commit record naming its
 // replication origin (XLogRecGetOrigin). M0149-0062a.
 func (d *Decoder) ApplyCommitOriginAt(xid storage.TransactionID, startLSN, commitLSN uint64, origin uint16) error {
+	return d.ApplyCommitSubxactsAt(xid, nil, startLSN, commitLSN, origin)
+}
+
+// ApplyCommitSubxactsAt is ApplyCommitOriginAt for a commit record listing
+// the transaction's committed subtransactions (xl_xact_subxacts): their
+// changes are part of the commit (ReorderBufferCommitChild). M0149-0064.
+func (d *Decoder) ApplyCommitSubxactsAt(xid storage.TransactionID, subxacts []storage.TransactionID, startLSN, commitLSN uint64, origin uint16) error {
+	d.commitChildren(xid, subxacts)
 	if origin != 0 && d.filterByOrigin != nil && d.filterByOrigin(origin) {
 		d.buf.Commit(xid) // ReorderBufferForget
 		return nil

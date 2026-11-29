@@ -80,6 +80,12 @@ type Change struct {
 	// XLH_TRUNCATE_* flags.
 	Relids        []uint32
 	TruncateFlags uint8
+	// SubXID is the subtransaction that made the change when it is not the
+	// top-level transaction the change is queued under (0 otherwise):
+	// ReorderBufferChange.txn of a subtransaction assigned to its top
+	// (ReorderBufferAssignChild). A streamed change carries it as its xid
+	// (pgoutput_change: xid = change->txn->xid). M0149-0064.
+	SubXID storage.TransactionID
 }
 
 // txn is the per-xact accumulator inside the reorder buffer.
@@ -185,7 +191,7 @@ func foldChanges(in []Change) []Change {
 	// input is already the answer.
 	first := -1
 	for i := 0; i+1 < len(in); i++ {
-		if in[i].Kind == ChangeDelete && in[i+1].Kind == ChangeInsert && in[i].Rel == in[i+1].Rel {
+		if in[i].Kind == ChangeDelete && in[i+1].Kind == ChangeInsert && in[i].Rel == in[i+1].Rel && in[i].SubXID == in[i+1].SubXID {
 			first = i
 			break
 		}
@@ -199,7 +205,8 @@ func foldChanges(in []Change) []Change {
 		if i+1 < len(in) &&
 			in[i].Kind == ChangeDelete &&
 			in[i+1].Kind == ChangeInsert &&
-			in[i].Rel == in[i+1].Rel {
+			in[i].Rel == in[i+1].Rel &&
+			in[i].SubXID == in[i+1].SubXID {
 			out = append(out, Change{
 				Kind:     ChangeUpdate,
 				LSN:      in[i+1].LSN,
@@ -208,6 +215,7 @@ func foldChanges(in []Change) []Change {
 				LineSlot: in[i+1].LineSlot,
 				OldTuple: in[i].OldTuple,
 				NewTuple: in[i+1].NewTuple,
+				SubXID:   in[i+1].SubXID,
 			})
 			i++ // consume the Insert too
 			continue

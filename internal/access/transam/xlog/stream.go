@@ -187,6 +187,21 @@ func (d *Decoder) commitStreamed(sp StreamingPlugin, xid storage.TransactionID, 
 // was streamed gets a stream abort (ReorderBufferAbort →
 // stream_abort_cb), so the subscriber discards what it received.
 func (d *Decoder) ApplyAbortAt(xid storage.TransactionID, abortLSN uint64) error {
+	return d.ApplyAbortSubxactsAt(xid, nil, abortLSN)
+}
+
+// ApplyAbortSubxactsAt is ApplyAbortAt for an abort record listing the
+// aborting transaction's subtransactions. The abort of a subtransaction
+// (ROLLBACK TO SAVEPOINT's record, xl_xid = the subxid) drops only its own
+// and its children's changes (subxact.go). M0149-0064.
+func (d *Decoder) ApplyAbortSubxactsAt(xid storage.TransactionID, subxacts []storage.TransactionID, abortLSN uint64) error {
+	if top := d.topLevel(xid); top != xid {
+		return d.abortSubxact(top, xid, subxacts, abortLSN)
+	}
+	for _, sub := range subxacts {
+		d.buf.Abort(sub)
+		delete(d.parentOf, sub)
+	}
 	t, ok := d.buf.txns[xid]
 	streamed := ok && t.streamed
 	d.buf.Abort(xid)

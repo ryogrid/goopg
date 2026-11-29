@@ -593,6 +593,7 @@ func New(cfg Config) *Server {
 			SystemID:       cfg.SystemID,
 			Timeline:       cfg.Timeline,
 			Stopping:       s.walsndStopping,
+			TopLevelXid:    topLevelXidFunc(cfg.TxnMgr),
 			Setting: func(name string) (string, bool) {
 				if cfg.Registry == nil {
 					return "", false
@@ -2385,4 +2386,13 @@ func newSecretKey() (uint32, error) {
 		return 0, fmt.Errorf("generate cancel-key: %w", err)
 	}
 	return binary.BigEndian.Uint32(b[:]), nil
+}
+
+// topLevelXidFunc resolves subtransaction xids for the logical walsender's
+// decoder (nil without a transaction manager). M0149-0064.
+func topLevelXidFunc(m *transam.Manager) func(storage.TransactionID) storage.TransactionID {
+	if m == nil {
+		return nil
+	}
+	return m.TopLevelXid
 }

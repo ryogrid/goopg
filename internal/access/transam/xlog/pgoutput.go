@@ -158,8 +158,11 @@ type PgOutput struct {
 	streaming, parallel bool
 	inStream            bool
 	streamXid           storage.TransactionID
-	sessionRel          map[uint32]struct{}
-	streamRel           map[storage.TransactionID]map[uint32]struct{}
+	// changeXid is the subtransaction xid of the change being written
+	// (Change.SubXID), 0 for a top-level change. M0149-0064.
+	changeXid  storage.TransactionID
+	sessionRel map[uint32]struct{}
+	streamRel  map[storage.TransactionID]map[uint32]struct{}
 }
 
 // NewPgOutput constructs a plugin that writes pgoutput messages
@@ -268,6 +271,8 @@ func (p *PgOutput) LogicalMessage(_ storage.TransactionID, lsn uint64, transacti
 // they were created after slot creation and are out of v0's
 // scope.
 func (p *PgOutput) Change(c Change) error {
+	p.changeXid = c.SubXID
+	defer func() { p.changeXid = 0 }()
 	if c.Kind == ChangeTruncate {
 		return p.truncate(c)
 	}

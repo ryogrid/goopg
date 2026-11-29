@@ -139,6 +139,9 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		return s.writeStreamingError(w, errcodes.InternalError, err.Error())
 	}
 	defer dec.Close()
+	if s.cfg.TopLevelXid != nil {
+		dec.SetTopLevelResolver(s.cfg.TopLevelXid)
+	}
 	// pgoutput's "streaming" option (parse_output_parameters →
 	// defGetStreamingMode) and pgoutput_startup's proto_version checks:
 	// with it on, the decoder streams in-progress transactions past

@@ -17006,6 +17006,15 @@ verify each at HEAD when the task starts.
     > continues with the banner\.
   - Repro \(fresh `goopg init`, reproduced on HEAD 2cbea62af before 0061l\): `CREATE TABLE tab5 \(a int NOT NULL, b int\); CREATE UNIQUE INDEX tab5\_a\_idx ON tab5 \(a\); INSERT INTO tab5 VALUES \(3, 1\); ALTER TABLE tab5 DROP COLUMN b, ADD COLUMN c int; UPDATE tab5 SET c = 1 WHERE a = 3; ALTER TABLE tab5 ALTER COLUMN c TYPE bigint; SELECT \* FROM tab5` → no rows \(PG: `3\|1`\). Neither UPDATE \+ ALTER TYPE nor DROP COLUMN \+ ALTER TYPE alone loses the row.
   - First step: instrument execAlterColumnType's Phase 1 row collection \(internal/executor/operators\_ddl.go\) — it likely reads the heap with a layout or visibility rule that drops the post\-rewrite UPDATE's new version.
+- [ ] **M0149-0103 — ROLLBACK TO a savepoint keeps the rows of a child savepoint released inside it** \(filed 2026\-11\-29 by M0149\-0064; S2 — wrong results\)
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-29 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
+    > continues with the banner\.
+  - Repro \(fresh `goopg init`\): `CREATE TABLE t \(a int PRIMARY KEY\); BEGIN; INSERT INTO t VALUES \(1\); SAVEPOINT s1; INSERT INTO t VALUES \(2\); SAVEPOINT s2; INSERT INTO t VALUES \(3\); RELEASE s2; ROLLBACK TO s1; INSERT INTO t VALUES \(4\); COMMIT; SELECT array\_agg\(a ORDER BY a\) FROM t` → `\{1,3,4\}` \(PG 18.3: `\{1,4\}`, checked on a scratch PG\). The released s2's row survives the rollback of its parent s1.
+  - A streaming goopg subscriber already shows PG's `\{1,4\}` for the same transaction \(it discards everything from s1's first change\), so publisher and subscriber diverge.
+  - First step: execRollbackTo \(internal/executor/operators\_tx.go\) marks only the savepoint stack's live levels aborted; a RELEASEd child's subxid is no longer on the stack — mark every subxid whose parent chain reaches a rolled\-back level aborted \(PG: RELEASE merges the child into its parent, xact.c CommitSubTransaction → its xid becomes a child of the parent; AbortSubTransaction aborts the children\).
 - [ ] **M0149-0101 — equality under a nondeterministic ICU collation compares bytes** \(filed 2026\-11\-26 by M0149\-0049a; wrong results\)
   Kind: impl
   Parent: none
@@ -17596,11 +17605,14 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 015 line 251 "finished processing the STREAM COMMIT command" / "applied N changes in the streaming chunk" / "deadlock detected" ← parallel apply worker per streamed xid \(applyparallelworker.c\) \(1 link, after 0063b\).
   - 2026\-11\-29 \(done\): applyworker\_parallel.go — goroutine parallel apply worker per streamed xid \(max\_parallel\_apply\_workers\_per\_subscription GUC\), DEBUG "applied N changes in the streaming chunk" / "finished processing the STREAM COMMIT \(ABORT\) command", partial serialization on a full queue and under debug\_logical\_replication\_streaming = immediate; uniqueCheckWithWait and the apply insert join the wait\-for graph, leader = pseudo node, cycles give 40P01. Tests TestApplyWorkerParallelAppliesStreamedTransactions, TestApplyWorkerParallelDeadlockDetected. Ledger: subxact rollback in a parallel worker \(016/018\), deadlock\_timeout/victim choice, pg\_stat\_subscription worker rows.
   Movement: yes — tap 015 goopg-subscriber pairings: stop at 251 → PASS \(all three pairings PASS, gate removed\)
-- [ ] **M0149-0064 — port subscription/t/016_stream_subxact.pl**
+- [x] **M0149-0064 — port subscription/t/016_stream_subxact.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/016_stream_subxact.pl` — streaming a transaction with subtransactions.
   Likely prerequisites \(verify at start\): subxact assignment in streamed chunks, parallel apply of subxacts.
+  - Path\-to\-TAP: 016 goopg\-publisher pairings \(4 rows instead of 12; PG subscriber "deadlock detected" in its parallel workers\) ← the goopg decoder drops / mis\-streams subtransaction changes \(1 link\).
+  - 2026\-11\-29 \(done\): port TestPort\_Subscription016StreamSubxact \(three pairings\). The goopg decoder queued each subtransaction's changes under the subxid and never sent them — even without streaming a goopg subscriber of `BEGIN; INSERT 1; SAVEPOINT s; INSERT 2; COMMIT` received only row 1; with streaming each subxid streamed as a transaction of its own. Now \(xlog subxact.go\): ApplyChange queues them under the top\-level xid \(TOPLEVEL\_XID block if present, else the walsender's resolver over the subxact map, replication.Config.TopLevelXid\) tagged Change.SubXID; commit merges the commit record's subxacts \(ReorderBufferCommitChild\); a subxact abort record drops its changes and children, with StreamAbort\(top, sub\) when streamed; pgoutput writes the subxid on streamed changes. Tests TestDecoderCommitsSubtransactionChanges, TestDecoderSubtransactionAbort, TestPgOutputStreamsSubtransactionXid. Design doc 0149\-0064.
+  Movement: yes — tap 016: all-goopg and goopg-publisher-pg18-subscriber FAIL → PASS \(pg18-publisher-goopg-subscriber already passed\); all three pass
 - [ ] **M0149-0065 — port subscription/t/017_stream_ddl.pl**
   Kind: impl
   Parent: none

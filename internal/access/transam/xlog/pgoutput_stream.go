@@ -34,7 +34,13 @@ func (p *PgOutput) writeChange(buf []byte) (int, error) {
 	}
 	out := make([]byte, 0, len(buf)+4)
 	out = append(out, buf[0])
-	out = appendUint32(out, uint32(p.streamXid))
+	xid := p.streamXid
+	if p.changeXid != 0 {
+		// A subtransaction's change carries the subtransaction's xid
+		// (pgoutput_change / maybe_send_schema: xid = change->txn->xid).
+		xid = p.changeXid
+	}
+	out = appendUint32(out, uint32(xid))
 	out = append(out, buf[1:]...)
 	return p.w.Write(out)
 }

@@ -43,6 +43,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
@@ -84,6 +85,11 @@ type Config struct {
 	// logical walsender sizes streaming by logical_decoding_work_mem and
 	// debug_logical_replication_streaming. M0149-0063a.
 	Setting func(name string) (string, bool)
+	// TopLevelXid maps a subtransaction xid to its top-level xid (the xid
+	// itself otherwise): the logical decoder queues a subtransaction's
+	// changes under its top-level transaction, as PG does from the WAL's
+	// XLR_BLOCK_ID_TOPLEVEL_XID. nil: commit-time merge only. M0149-0064.
+	TopLevelXid func(storage.TransactionID) storage.TransactionID
 }
 
 // WriteQueryErrorFunc writes an ErrorResponse plus a trailing ReadyForQuery on

@@ -169,14 +169,32 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		return nil
 	}
 	h := r.XLog.Header
+	if r.XLog.TopLevelXID != 0 {
+		// The first record of a subtransaction names its top-level xid
+		// (DecodeXLogRecord's XLR_BLOCK_ID_TOPLEVEL_XID →
+		// ReorderBufferAssignChild). M0149-0064.
+		d.AssignChild(storage.TransactionID(r.XLog.TopLevelXID), storage.TransactionID(h.XID))
+	}
 	if h.Rmid == RmgrXact {
 		// A6: PG xl_xact_commit / xl_xact_abort carry the xid in the header
 		// (xl_xid) and no block ref. Drive the reorder buffer by xact boundary.
 		switch h.Info & xlogXactOpMask {
 		case xlogXactCommit:
-			return d.ApplyCommitOriginAt(storage.TransactionID(h.XID), r.StartLSN, r.EndLSN, r.XLog.RecordOrigin)
+			// The committed subtransactions' changes commit with it
+			// (DecodeCommit → ReorderBufferCommitChild). M0149-0064.
+			p, err := ParseXactRecord(h.Info, r.XLog.MainData)
+			if err != nil {
+				return err
+			}
+			return d.ApplyCommitSubxactsAt(storage.TransactionID(h.XID), xidList(p.Subxacts), r.StartLSN, r.EndLSN, r.XLog.RecordOrigin)
 		case xlogXactAbort:
-			return d.ApplyAbortAt(storage.TransactionID(h.XID), r.EndLSN)
+			// xl_xid is a subtransaction for ROLLBACK TO SAVEPOINT's
+			// record; its subxacts are the children aborted with it.
+			p, err := ParseXactRecord(h.Info, r.XLog.MainData)
+			if err != nil {
+				return err
+			}
+			return d.ApplyAbortSubxactsAt(storage.TransactionID(h.XID), xidList(p.Subxacts), r.EndLSN)
 		case xlogXactCommitPrepared, xlogXactAbortPrepared:
 			// Without two-phase decoding, a prepared transaction is decoded
 			// when it is finished (DecodeCommit / DecodeAbort with the
@@ -187,9 +205,9 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 				return err
 			}
 			if h.Info&xlogXactOpMask == xlogXactCommitPrepared {
-				return d.ApplyCommitAt(storage.TransactionID(p.TwophaseXid), r.StartLSN, r.EndLSN)
+				return d.ApplyCommitSubxactsAt(storage.TransactionID(p.TwophaseXid), xidList(p.Subxacts), r.StartLSN, r.EndLSN, 0)
 			}
-			d.ApplyAbort(storage.TransactionID(p.TwophaseXid))
+			return d.ApplyAbortSubxactsAt(storage.TransactionID(p.TwophaseXid), xidList(p.Subxacts), r.EndLSN)
 		}
 		return nil
 	}
@@ -314,4 +332,16 @@ func xminFromTuple(tuple []byte) (storage.TransactionID, bool) {
 
 func uint32FromLE(b []byte) uint32 {
 	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
+}
+
+// xidList converts a record's raw xid array.
+func xidList(in []uint32) []storage.TransactionID {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]storage.TransactionID, len(in))
+	for i, x := range in {
+		out[i] = storage.TransactionID(x)
+	}
+	return out
 }

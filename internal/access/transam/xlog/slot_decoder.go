@@ -22,6 +22,8 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+
+	"github.com/goopg/goopg/internal/storage"
 )
 
 // SlotDecoder runs the WAL → reorder buffer → output plugin
@@ -132,6 +134,11 @@ func (s *SlotDecoder) SetWriteLocationHook(fn func(lsn uint64)) { s.decoder.SetW
 // SetStreaming is Decoder.SetStreaming.
 func (s *SlotDecoder) SetStreaming(limitBytes int64, immediate bool) {
 	s.decoder.SetStreaming(limitBytes, immediate)
+}
+
+// SetTopLevelResolver is Decoder.SetTopLevelResolver. M0149-0064.
+func (s *SlotDecoder) SetTopLevelResolver(fn func(storage.TransactionID) storage.TransactionID) {
+	s.decoder.SetTopLevelResolver(fn)
 }
 
 // SetOriginFilter is Decoder.SetOriginFilter.
