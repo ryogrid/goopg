@@ -17021,6 +17021,15 @@ verify each at HEAD when the task starts.
   Parent: M0149-0006
   - Repro \(fresh `goopg init`\): `CREATE TABLE x \(id serial PRIMARY KEY, id2 int\); INSERT INTO x VALUES \(DEFAULT, generate\_series\(1,3\)\)` → `duplicate key value violates unique constraint "x\_pkey"`, Key \(id\)=\(1\) \(PG 18.3: three rows, id 1..3 — the SRF expands the VALUES row and each output row evaluates nextval\). Same at HEAD 9cdad306b \(worktree\); it is the first error of TestPort\_Recovery018WalOptimize \(R\-018, status failed\).
   - First step: find where the planner expands a target\-list SRF inside a single VALUES row \(internal/optimizer planInsert VALUES path / ProjectSet\) — the DEFAULT expression is evaluated before the expansion and its value copied into each row.
+- [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-29 \(S2, data loss\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
+    > continues with the banner\. Blocks M0149\-0067 \(019\_stream\_subxact\_ddl\_abort\).
+  - Repro \(fresh `goopg init`\): `CREATE TABLE d1 \(a int, c int\); INSERT INTO d1 VALUES \(1,10\),\(2,20\); BEGIN; ALTER TABLE d1 DROP COLUMN c; ROLLBACK; SELECT \* FROM d1` → no rows \(PG 18.3: both rows, column c intact\). Same with `ROLLBACK TO` a savepoint taken before the DROP \(and there the session's column list also stays without c, so later INSERTs silently lose that column — what 019 sees\), and with `ALTER COLUMN TYPE` \(count 0 after ROLLBACK\). A rolled\-back volatile ADD COLUMN keeps its rows.
+  - Cause: dropColumn / the ALTER TYPE rewrite \(internal/executor/operators\_ddl.go\) read every row, TruncateRelation the heap and its indexes, and re\-insert under the current \(sub\)xid; nothing undoes it — the old tuples are physically gone, the new ones die with the aborted xid, and tbl.Columns is not restored.
+  - First step: rewrite into a new relfilenode as PG does \(cluster.c make\_new\_heap → finish\_heap\_swap; tablecmds.c ATRewriteTable\): give the table \(and its rebuilt indexes\) a fresh relfilenode via Table.RelFileNodeOID, schedule the old files' removal at commit \(dropRelationStorage deferred, as deferTablespaceMove does\), and record full\-ROLLBACK and RecordSavepointUndo undos that restore the old relfilenodes and the column list. PG's DROP COLUMN does not rewrite at all \(attisdropped\) — a later, larger option.
 - [ ] **M0149-0101 — equality under a nondeterministic ICU collation compares bytes** \(filed 2026\-11\-26 by M0149\-0049a; wrong results\)
   Kind: impl
   Parent: none
@@ -17644,6 +17653,9 @@ verify each at HEAD when the task starts.
   Parent: none
   Upstream: `postgres/src/test/subscription/t/019_stream_subxact_ddl_abort.pl` — streamed subxacts mixing DDL, DML and rollbacks.
   Likely prerequisites \(verify at start\): aborted-subxact catalog changes invisible to later decoding.
+  - Path\-to\-TAP: 019 goopg\-publisher pairings \(count\(c\) 0, want 1\) ← a DROP COLUMN inside a savepoint is not undone by ROLLBACK TO on the publisher, so the transaction's last INSERT loses column c \(1 link\) = M0149\-0105.
+  - 2026\-11\-29: port TestPort\_Subscription019StreamSubxactDDLAbort written, gated by GOOPG\_TAP\_019; pg18\-publisher\-goopg\-subscriber PASSES; inventory row `failed`. Blocked on M0149\-0105 \(S2, awaiting owner placement\): the fix is a transactional table rewrite \(PG make\_new\_heap / finish\_heap\_swap\), not a 019 slice.
+  Movement: tap 019 pg18-publisher-goopg-subscriber PASS; goopg-publisher pairings not-tried → FAIL at the final count \(M0149-0105\)
 - [ ] **M0149-0068 — port subscription/t/021_twophase.pl**
   Kind: impl
   Parent: none
