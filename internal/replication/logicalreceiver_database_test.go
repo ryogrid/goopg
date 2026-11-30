@@ -52,11 +52,16 @@ func TestPublisherConnSendsDatabase(t *testing.T) {
 		_ = fw.WriteAuthenticationOk()
 		_ = fw.WriteReadyForQuery(libpq.TxStatusIdle)
 		_ = fw.Flush()
+		if err := answerSecureSearchPath(fr, fw); err != nil {
+			t.Error(err)
+			return
+		}
 		_, _ = fr.ReadFrame() // Terminate / EOF
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	pc, err := OpenPublisherConn(ctx, LogicalReceiverConfig{PrimaryAddr: ln.Addr().String(), User: "postgres", Database: "d1"})
+	pc, err := OpenPublisherConn(ctx, LogicalReceiverConfig{PrimaryAddr: ln.Addr().String(), User: "postgres", Database: "d1",
+		Options: subscriptionConninfoOptions("host=h options='-c log_statement_stats=on'")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +69,10 @@ func TestPublisherConnSendsDatabase(t *testing.T) {
 	payload := <-got
 	if !bytes.Contains(payload, []byte("database\x00d1\x00")) {
 		t.Errorf("startup packet %q lacks database=d1", payload)
+	}
+	// libpqrcv_connect: the conninfo's options, then its own settings.
+	if !bytes.Contains(payload, []byte("options\x00-c log_statement_stats=on -c datestyle=ISO -c intervalstyle=postgres -c extra_float_digits=3\x00")) {
+		t.Errorf("startup packet %q lacks the conninfo options", payload)
 	}
 	if !bytes.Contains(payload, []byte("replication\x00database\x00")) {
 		t.Errorf("startup packet %q lacks replication=database", payload)

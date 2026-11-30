@@ -11,6 +11,7 @@ import (
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/replication"
 )
 
@@ -93,11 +94,7 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 			continue // the fetch's DISTINCT can still yield one local rel twice
 		}
 		seenName[strings.ToLower(tbl.Schema+"."+tbl.Name)] = true
-		qual := tbl.Name
-		if tbl.Schema != "" {
-			qual = quoteIdent(tbl.Schema) + "." + quoteIdent(tbl.Name)
-		}
-		rels[tbl.OID] = &refreshRel{tbl: tbl, qual: qual, dbOid: dbOid}
+		rels[tbl.OID] = &refreshRel{tbl: tbl, qual: publisherRelName(pt.Schema, pt.Name), dbOid: dbOid}
 		if _, exists := s.cfg.PubSub.LookupSubscriptionRel(subName, tbl.OID); !exists {
 			fetched = append(fetched, tbl.OID)
 		}
@@ -347,8 +344,13 @@ type refreshRel struct {
 }
 
 // quoteIdent mirrors quote_identifier for the publisher-side COPY name.
-func quoteIdent(s string) string {
-	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+// publisherRelName names a table in the SQL a table sync sends to the
+// publisher (copy_table's quote_qualified_identifier over the remote nspname
+// and relname). It is always schema-qualified: the connection's search_path
+// is empty, and otherwise the publisher's search_path could pick another
+// table. M0149-0080d.
+func publisherRelName(schema, name string) string {
+	return sqlkeywords.QuoteIdentifier(schema) + "." + sqlkeywords.QuoteIdentifier(name)
 }
 
 // copyColumnIndex maps the publisher's column names onto tbl's columns in

@@ -14,7 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
+	"slices"
 	"sync"
 	"time"
 
@@ -89,14 +89,23 @@ type launchedWorker struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
-	// binary is the subscription's binary option the worker was started
-	// with; a change restarts it (maybe_reread_subscription).
-	binary bool
-	// origin is the suborigin the worker started with; an ALTER
-	// SUBSCRIPTION ... SET (origin) restarts it. M0149-0062a.
-	origin string
-	// streaming is the substream the worker started with. M0149-0063b.
-	streaming string
+	// sub is the subscription as the worker was started with; a change to
+	// a parameter in remoteParamsChanged restarts it.
+	sub catalog.Subscription
+}
+
+// remoteParamsChanged is maybe_reread_subscription's check (worker.c): a
+// change to any parameter that affects the publisher connection restarts
+// the apply worker. PG also compares the name, which keys goopg's worker
+// map, and password_required, which goopg does not model. M0149-0080d.
+func remoteParamsChanged(a, b *catalog.Subscription) bool {
+	return a.Conninfo != b.Conninfo ||
+		a.SlotName != b.SlotName ||
+		a.Binary != b.Binary ||
+		a.Streaming != b.Streaming ||
+		a.Origin != b.Origin ||
+		a.Owner != b.Owner ||
+		!slices.Equal(a.Publications, b.Publications)
 }
 
 // NewApplyLauncher wires the launcher to the runtime's catalog +
@@ -195,7 +204,7 @@ func (l *ApplyLauncher) StopWorker(name string) {
 
 func (l *ApplyLauncher) publisherConfig(conninfo, slotName string) LogicalReceiverConfig {
 	addr, appName := parseSubscriptionConninfo(conninfo)
-	return LogicalReceiverConfig{PrimaryAddr: addr, User: l.cfg.User, ApplicationName: appName, SlotName: slotName, Database: subscriptionConninfoDBName(conninfo)}
+	return LogicalReceiverConfig{PrimaryAddr: addr, User: l.cfg.User, ApplicationName: appName, SlotName: slotName, Database: subscriptionConninfoDBName(conninfo), Options: subscriptionConninfoOptions(conninfo)}
 }
 
 func (l *ApplyLauncher) Wake() {
@@ -272,7 +281,12 @@ func (l *ApplyLauncher) reconcile(ctx context.Context) {
 			restartForTwoPhase = true
 			l.cfg.Logger.Info(fmt.Sprintf("logical replication apply worker for subscription \"%s\" will restart so that two_phase can be enabled", name))
 		}
-		if sub, ok := enabled[name]; !ok || restartForTwoPhase || sub.Binary != w.binary || sub.Origin != w.origin || sub.Streaming != w.streaming {
+		sub, ok := enabled[name]
+		changed := ok && remoteParamsChanged(&w.sub, &sub)
+		if changed {
+			l.cfg.Logger.Info(fmt.Sprintf("logical replication worker for subscription \"%s\" will restart because of a parameter change", name))
+		}
+		if !ok || restartForTwoPhase || changed {
 			toStop = append(toStop, w)
 			delete(l.workers, name)
 		}
@@ -282,7 +296,7 @@ func (l *ApplyLauncher) reconcile(ctx context.Context) {
 			continue
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
-		lw := &launchedWorker{ctx: workerCtx, cancel: cancel, done: make(chan struct{}), binary: sub.Binary, origin: sub.Origin, streaming: sub.Streaming}
+		lw := &launchedWorker{ctx: workerCtx, cancel: cancel, done: make(chan struct{}), sub: sub}
 		l.workers[name] = lw
 		toStart = append(toStart, sub)
 	}
@@ -445,6 +459,7 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	rec := NewLogicalReceiver(LogicalReceiverConfig{
 		PrimaryAddr:     addr,
 		Database:        subscriptionConninfoDBName(sub.Conninfo),
+		Options:         subscriptionConninfoOptions(sub.Conninfo),
 		User:            cfg.User,
 		ApplicationName: appName,
 		SlotName:        slotName,
@@ -492,10 +507,6 @@ func resolveApplyWorkerApplicationName(parsedAppName, subName string) string {
 	return subName
 }
 
-// parseSubscriptionConninfo extracts host:port and the application_name
-// from a libpq-style key=value bag. Mirrors parsePrimaryConninfoFull
-// in cmd/goopg but is duplicated here so internal/server doesn't need
-// a cmd/-package import.
 // subscriptionConninfoDBName is the conninfo's dbname (libpq's dbname
 // keyword, sent as the startup packet's database parameter): every
 // connection a subscription makes to its publisher — the apply worker's
@@ -505,45 +516,31 @@ func resolveApplyWorkerApplicationName(parsedAppName, subName string) string {
 // (100_bugs.pl bug #16643) was looked up in the user-name database.
 // M0149-0073b.
 func subscriptionConninfoDBName(conninfo string) string {
-	for _, tok := range strings.Fields(strings.TrimSpace(conninfo)) {
-		eq := strings.IndexByte(tok, '=')
-		if eq < 0 {
-			continue
-		}
-		if strings.ToLower(tok[:eq]) == "dbname" {
-			return strings.Trim(tok[eq+1:], "'")
-		}
-	}
-	return ""
+	opts, _ := executor.ParseConninfo(conninfo)
+	return opts["dbname"]
 }
 
+// subscriptionConninfoOptions is the conninfo's options keyword: the
+// command-line options for the publisher's walsender. M0149-0080d.
+func subscriptionConninfoOptions(conninfo string) string {
+	opts, _ := executor.ParseConninfo(conninfo)
+	return opts["options"]
+}
+
+// parseSubscriptionConninfo extracts host:port and the application_name
+// from a libpq keyword=value conninfo. A string libpq would reject yields
+// no address, so the worker reports it instead of dialing a guess.
 func parseSubscriptionConninfo(conninfo string) (addr, appName string) {
-	conninfo = strings.TrimSpace(conninfo)
-	if conninfo == "" {
-		return "", ""
-	}
-	host := ""
-	port := "5432"
-	for _, tok := range strings.Fields(conninfo) {
-		eq := strings.IndexByte(tok, '=')
-		if eq < 0 {
-			continue
-		}
-		k := strings.ToLower(tok[:eq])
-		v := tok[eq+1:]
-		switch k {
-		case "host":
-			host = v
-		case "port":
-			port = v
-		case "application_name":
-			appName = v
-		}
-	}
-	if host == "" {
+	opts, _ := executor.ParseConninfo(conninfo)
+	appName = opts["application_name"]
+	if opts["host"] == "" {
 		return "", appName
 	}
-	return host + ":" + port, appName
+	port := opts["port"]
+	if port == "" {
+		port = "5432"
+	}
+	return opts["host"] + ":" + port, appName
 }
 
 // allTablesyncsReady is AllTablesyncsReady: every pg_subscription_rel row of

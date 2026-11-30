@@ -224,6 +224,30 @@ func TestIsPermanentClassifier(t *testing.T) {
 	}
 }
 
+// answerSecureSearchPath is a publisher's side of the first query on every
+// subscription connection, libpqrcv_connect's ALWAYS_SECURE_SEARCH_PATH_SQL.
+// Anything else is an error.
+func answerSecureSearchPath(fr *libpq.FrameReader, fw *libpq.FrameWriter) error {
+	f, err := fr.ReadFrame()
+	if err != nil {
+		return fmt.Errorf("read search_path query: %w", err)
+	}
+	const want = "SELECT pg_catalog.set_config('search_path', '', false);\x00"
+	if f.Type != libpq.MsgQuery || string(f.Payload) != want {
+		return fmt.Errorf("first message = %c %q, want Query %q", f.Type, f.Payload, want)
+	}
+	if err := fw.WriteDataRow([][]byte{{}}); err != nil {
+		return err
+	}
+	if err := fw.WriteCommandComplete("SELECT 1"); err != nil {
+		return err
+	}
+	if err := fw.WriteReadyForQuery(libpq.TxStatusIdle); err != nil {
+		return err
+	}
+	return fw.Flush()
+}
+
 // runFakePublisherSession scripts one publisher-side session: read
 // startup → reply AuthenticationOk + ReadyForQuery → read query
 // → reply CopyBothResponse → send one pgoutput B/I/C transaction
@@ -251,6 +275,9 @@ func runFakePublisherSession(
 		return fmt.Errorf("flush rfq: %w", err)
 	}
 
+	if err := answerSecureSearchPath(fr, fw); err != nil {
+		return err
+	}
 	f, err := fr.ReadFrame()
 	if err != nil {
 		return fmt.Errorf("read query: %w", err)

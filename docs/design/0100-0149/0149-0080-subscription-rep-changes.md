@@ -1,6 +1,6 @@
 # 0149-0080 — Re-port subscription/t/001\_rep\_changes.pl
 
-Status: in progress. 0080a, 0080b and 0080c are done; 0080d, 0080e and 0080f are open.
+Status: in progress. 0080a to 0080d are done; 0080e and 0080f are open.
 
 ## Why a re-port
 
@@ -15,11 +15,11 @@ passes still fails if it did not reach all 38.
 
 ## Assertions passed (of 38)
 
-| pairing | first run | after 0080a | after 0080c | after 0080b | stops at |
-|---|---|---|---|---|---|
-| all-goopg | 0 | 9 | 9 | 20 | external TOAST value (0080f) |
-| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | `ALTER SUBSCRIPTION … CONNECTION` (0080d) |
-| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | external TOAST value (0080f) |
+| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | stops at |
+|---|---|---|---|---|---|---|
+| all-goopg | 0 | 9 | 9 | 20 | 20 | external TOAST value (0080f) |
+| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | `ALTER SUBSCRIPTION … RENAME TO` (0080e) |
+| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | external TOAST value (0080f) |
 
 Every assertion reached so far passes. The ones after each stop have not run, so more blockers may appear.
 
@@ -84,7 +84,35 @@ physical walsender and the SQL decoding functions are unchanged (M0149-0111).
 not supported". The subscriber reconnects, gets the same record and fails again. PG rebuilds the value from the
 transaction's toast-table inserts (`ReorderBufferToastReplace`).
 
-## 0080d and 0080e — ALTER SUBSCRIPTION … CONNECTION and RENAME TO (open)
+## 0080d — ALTER SUBSCRIPTION … CONNECTION (done)
 
-Both parse to `CompatNoopStmt`, so the client is told the command worked and nothing changes. 001 needs both. After
-CONNECTION, the conninfo's `options` must also reach the publisher's walsender.
+It parsed to `CompatNoopStmt`, so the client was told it worked and nothing changed.
+
+- **Command.** `execAlterSubscriptionConnection` checks the conninfo, writes `subconninfo` and wakes the launcher.
+- **Worker restart.** `remoteParamsChanged` ports the comparison in `maybe_reread_subscription`: conninfo, slot name,
+  binary, streaming, origin, owner and publications. The launcher used to compare three of these. PG also compares
+  the name, which keys goopg's worker map, and `password_required`, which goopg does not model.
+- **One conninfo parser.** `ParseConninfo` ports `conninfo_parse`. The DDL check and the workers both use it. The
+  workers used to split on spaces, which broke quoted values.
+- **Startup options.** As in `libpqrcv_connect`, the conninfo's `options` come first, followed by
+  `-c datestyle=ISO -c intervalstyle=postgres -c extra_float_digits=3`, so PG's settings win.
+- **Secure search path.** Each connection then runs `SELECT pg_catalog.set_config('search_path', '', false);`. 001
+  depends on it: replication commands do not go through `exec_simple_query`, so this is the query that makes a PG
+  publisher log `QUERY STATISTICS`.
+- **Qualified names.** With that empty path, table sync failed for every table in `public`, because goopg sent the
+  local name with no schema. `publisherRelName` now sends the publisher's schema and name, as `copy_table` does.
+  Before, the publisher's own `search_path` decided which table was copied.
+- **Table sync retries** read the current conninfo, so they follow a CONNECTION change.
+
+Tests: TestParseAlterSubscriptionConnection, TestAlterSubscriptionConnection, TestParseConninfoValues,
+TestApplyLauncherRestartsOnParameterChange, TestPublisherConnSendsDatabase, TestPublisherRelName.
+
+goopg does not implement `log_statement_stats`. The goopg-publisher pairings will need it at that assertion, but they
+stop earlier, at 0080f.
+
+One run crashed the goopg publisher with `slice bounds out of range [44:39]`. The cause is unknown and the crash has
+not been reproduced (M0149-0113). The port now logs the whole panic stack.
+
+## 0080e — ALTER SUBSCRIPTION … RENAME TO (open)
+
+It also parses to `CompatNoopStmt`. PG → goopg now stops there.

@@ -8982,6 +8982,16 @@ func (p *parser) parseAlter() (Stmt, error) {
 			case p.acceptIdentKeyword("disable"):
 				return &AlterSubscriptionEnableStmt{pos: t.Pos, Name: name, Enabled: false}, nil
 			}
+			// ALTER SUBSCRIPTION name CONNECTION Sconst —
+			// ALTER_SUBSCRIPTION_CONNECTION. M0149-0080d.
+			if p.acceptKeyword(KwConnection) {
+				if p.cur().Kind != TokenStringLit {
+					return nil, p.errAtCur("expected string literal after CONNECTION")
+				}
+				conninfo := p.cur().Value
+				p.advance()
+				return &AlterSubscriptionConnectionStmt{pos: t.Pos, Name: name, Conninfo: conninfo}, nil
+			}
 			// ALTER SUBSCRIPTION name SKIP ( lsn = ... ) —
 			// ALTER_SUBSCRIPTION_SKIP (gram.y: SKIP definition; "skip" is
 			// an unreserved keyword, KwSkip). M0149-0071b.

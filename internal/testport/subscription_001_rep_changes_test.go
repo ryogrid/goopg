@@ -93,6 +93,11 @@ func runSubscriptionRepChanges(t *testing.T, pub, sub *tapnode.Node) {
 			return
 		}
 		for _, n := range []*tapnode.Node{sub, pub} {
+			// A server panic: keep its stack, which the filter below drops.
+			if log := n.LogFrom(0); strings.Contains(log, "\npanic: ") {
+				stack := log[strings.Index(log, "\npanic: "):]
+				t.Log(n.Name() + " PANIC" + stack[:min(len(stack), 6000)])
+			}
 			last := ""
 			for _, l := range strings.Split(fileTail(n.LogPath(), 4000), "\n") {
 				if !strings.Contains(l, "ERROR") && !strings.Contains(l, "FATAL") && !strings.Contains(l, "level=WARN") && !strings.Contains(l, "panic") {

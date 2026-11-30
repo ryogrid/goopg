@@ -60,6 +60,9 @@ type LogicalReceiverConfig struct {
 	// the startup packet's database parameter; empty lets the server
 	// default it to the user name. M0149-0073b.
 	Database string
+	// Options is the conninfo's options keyword. libpqrcv_connect appends
+	// its own settings to it (handshake). M0149-0080d.
+	Options string
 
 	// User identifies the role on the publisher. Replication
 	// connections still authenticate; v0 ships trust by default.
@@ -281,6 +284,13 @@ func (r *LogicalReceiver) connect(ctx context.Context) error {
 	if err := r.handshake(); err != nil {
 		r.closeConn()
 		return err
+	}
+	// libpqrcv_connect's ALWAYS_SECURE_SEARCH_PATH_SQL: the connection also
+	// runs SQL queries, which must not resolve names through a schema
+	// another publisher user can create objects in. M0149-0080d.
+	if _, err := r.queryRows("SELECT pg_catalog.set_config('search_path', '', false);"); err != nil {
+		r.closeConn()
+		return fmt.Errorf("could not clear search path: %w", err)
 	}
 	return nil
 }
@@ -676,6 +686,10 @@ func (r *LogicalReceiver) handshake() error {
 	params := map[string]string{
 		"user":        r.cfg.User,
 		"replication": "database",
+		// libpqrcv_connect: the subscription's options first, then the
+		// settings that make the publisher's output unambiguous, which
+		// therefore win.
+		"options": r.cfg.Options + " -c datestyle=ISO -c intervalstyle=postgres -c extra_float_digits=3",
 	}
 	if r.cfg.ApplicationName != "" {
 		params["application_name"] = r.cfg.ApplicationName

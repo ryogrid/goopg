@@ -212,6 +212,8 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 		return nil, o.execAlterSubscriptionOwner(s)
 	case *parser.AlterSubscriptionEnableStmt:
 		return nil, o.execAlterSubscriptionEnable(s)
+	case *parser.AlterSubscriptionConnectionStmt:
+		return nil, o.execAlterSubscriptionConnection(s)
 	case *parser.AlterSubscriptionSkipStmt:
 		return nil, o.execAlterSubscriptionSkip(s)
 	case *parser.AlterSubscriptionSetStmt:
@@ -2314,6 +2316,36 @@ func (o *ddlOp) execAlterSubscriptionEnable(s *parser.AlterSubscriptionEnableStm
 	// B4.4: re-sync the pg_subscription heap row's subenabled.
 	if sub, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
 		if err := syncSubscriptionRow(o.ctx, sub.OID, sub); err != nil {
+			return fmt.Errorf("pg_subscription heap write: %w", err)
+		}
+	}
+	if o.ctx.OnSubscriptionChange != nil {
+		o.ctx.OnSubscriptionChange()
+	}
+	return nil
+}
+
+// execAlterSubscriptionConnection is AlterSubscription's
+// ALTER_SUBSCRIPTION_CONNECTION (subscriptioncmds.c): check the conninfo
+// (walrcv_check_conninfo) and write subconninfo. The publisher is not
+// contacted. The launcher then restarts the apply worker with the new
+// conninfo (maybe_reread_subscription). M0149-0080d.
+func (o *ddlOp) execAlterSubscriptionConnection(s *parser.AlterSubscriptionConnectionStmt) error {
+	if o.ctx.PubSub == nil {
+		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER SUBSCRIPTION requires PubSub registry in Context"}
+	}
+	subDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if _, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); !ok {
+		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription %q does not exist", s.Name)}
+	}
+	if err := checkConninfoSyntax(s.Conninfo, s.Pos()); err != nil {
+		return err
+	}
+	if err := o.ctx.PubSub.SetSubscriptionConninfo(s.Name, s.Conninfo, subDBOid); err != nil {
+		return &ExecError{Code: "42704", Pos: s.Pos(), Message: err.Error()}
+	}
+	if cur, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
+		if err := syncSubscriptionRow(o.ctx, cur.OID, cur); err != nil {
 			return fmt.Errorf("pg_subscription heap write: %w", err)
 		}
 	}

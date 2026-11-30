@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -467,31 +468,36 @@ var conninfoURIPrefixes = []string{"postgresql://", "postgres://"}
 // libpqwalreceiver/libpqwalreceiver.c) — that is, PQconninfoParse plus the
 // `invalid connection string syntax: %s` wrapper, at ERRCODE_SYNTAX_ERROR.
 //
-// The keyword=value scan below is conninfo_parse (fe-connect.c:6290)
-// transcribed: names run to the first '=' or whitespace, a missing '=' is
-// fatal, values are either bare (with backslash escapes) or single-quoted, and
-// an unknown name is rejected by conninfo_storeval (:6530).
-//
 // The URI form is dispatched separately upstream (parse_connection_string →
 // conninfo_uri_parse) and is accepted unvalidated here — ledgered.
 //
-// The `must_use_password` half of libpqrcv_check_conninfo is NOT ported: it
-// depends on the superuser/permission checks that CREATE SUBSCRIPTION does not
-// yet run at all. Also ledgered.
+// The `must_use_password` half of libpqrcv_check_conninfo is NOT ported:
+// goopg does not model password_required. Also ledgered.
 func checkConninfoSyntax(conninfo string, pos int) error {
 	for _, p := range conninfoURIPrefixes {
 		if strings.HasPrefix(conninfo, p) {
 			return nil
 		}
 	}
-	invalid := func(msg string) error {
+	if _, err := ParseConninfo(conninfo); err != nil {
 		return &ExecError{
 			Code:    "42601",
 			Pos:     pos,
-			Message: "invalid connection string syntax: " + msg,
+			Message: "invalid connection string syntax: " + err.Error(),
 		}
 	}
+	return nil
+}
 
+// ParseConninfo is conninfo_parse (fe-connect.c:6290) for the keyword=value
+// form: names run to the first '=' or whitespace, a missing '=' is fatal,
+// values are either bare or single-quoted, a backslash takes the next
+// character literally in both, an unknown name is rejected
+// (conninfo_storeval), and the last value of a repeated name wins. The
+// subscription workers read their connection settings with it, so they see
+// exactly what checkConninfoSyntax accepted.
+func ParseConninfo(conninfo string) (map[string]string, error) {
+	opts := map[string]string{}
 	s := conninfo
 	i := 0
 	for i < len(s) {
@@ -510,51 +516,46 @@ func checkConninfoSyntax(conninfo string, pos int) error {
 			i++
 		}
 		if i >= len(s) || s[i] != '=' {
-			return invalid(fmt.Sprintf("missing %q after %q in connection info string", "=", name))
+			return nil, fmt.Errorf("missing %q after %q in connection info string", "=", name)
 		}
 		i++ // consume '='
 		for i < len(s) && isConninfoSpace(s[i]) {
 			i++
 		}
 		// Parameter value: quoted or bare.
-		if i < len(s) && s[i] == '\'' {
+		quoted := i < len(s) && s[i] == '\''
+		if quoted {
 			i++
-			closed := false
-			for i < len(s) {
-				if s[i] == '\\' {
-					i++
-					if i < len(s) {
-						i++
-					}
-					continue
-				}
-				if s[i] == '\'' {
-					i++
-					closed = true
+		}
+		closed := false
+		var val []byte
+		for i < len(s) {
+			if quoted && s[i] == '\'' {
+				i++
+				closed = true
+				break
+			}
+			if !quoted && isConninfoSpace(s[i]) {
+				break
+			}
+			if s[i] == '\\' {
+				i++
+				if i >= len(s) {
 					break
 				}
-				i++
 			}
-			if !closed {
-				return invalid("unterminated quoted string in connection info string")
-			}
-		} else {
-			for i < len(s) && !isConninfoSpace(s[i]) {
-				if s[i] == '\\' {
-					i++
-					if i < len(s) {
-						i++
-					}
-					continue
-				}
-				i++
-			}
+			val = append(val, s[i])
+			i++
+		}
+		if quoted && !closed {
+			return nil, errors.New("unterminated quoted string in connection info string")
 		}
 		if !libpqConninfoKeywords[name] {
-			return invalid(fmt.Sprintf("invalid connection option %q", name))
+			return nil, fmt.Errorf("invalid connection option %q", name)
 		}
+		opts[name] = string(val)
 	}
-	return nil
+	return opts, nil
 }
 
 // isConninfoSpace mirrors the isspace() calls in conninfo_parse.

@@ -3187,6 +3187,18 @@ type AlterSubscriptionSkipStmt struct {
 func (s *AlterSubscriptionSkipStmt) Pos() int  { return s.pos }
 func (s *AlterSubscriptionSkipStmt) stmtNode() {}
 
+// AlterSubscriptionConnectionStmt — `ALTER SUBSCRIPTION name CONNECTION
+// 'conninfo'` (AlterSubscription's ALTER_SUBSCRIPTION_CONNECTION).
+// M0149-0080d.
+type AlterSubscriptionConnectionStmt struct {
+	pos      int
+	Name     string
+	Conninfo string
+}
+
+func (s *AlterSubscriptionConnectionStmt) Pos() int  { return s.pos }
+func (s *AlterSubscriptionConnectionStmt) stmtNode() {}
+
 // AlterSubscriptionSetStmt — `ALTER SUBSCRIPTION name SET ( option = value
 // [, ...] )` (ALTER_SUBSCRIPTION_OPTIONS). Options is the raw WITH-style
 // key/value map; slot_name is modelled (NONE disassociates the slot), the

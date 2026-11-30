@@ -17058,6 +17058,20 @@ verify each at HEAD when the task starts.
   Movement: none — race fix — no plan instrument
   Parent: none
   - `go test \-race \-count=1 \-run TestWalReceiverEndsHistoricTimeline ./internal/replication/` reports it in 1 of 3 runs at a207ebb9b in a clean worktree, so M0149\-0080b did not cause it. replyStartReplication's reader goroutine \(walsender.go:822\) and runPostStartupLoop \(server.go:2056\) both use the connection's bufio.Reader.
+  - 2026\-11\-30 \(M0149\-0080d\): TestReplicationStartReplicationStreamsRecord reports the same race, also at fedbeb288 \(1 of 6 runs in a clean worktree\).
+- [ ] **M0149-0113 — a goopg publisher crashed once: slice bounds out of range \[44:39\]** \(filed 2026\-11\-30 by M0149\-0080d; S2 — server crash, cause unknown\)
+  Kind: impl
+  Movement: none — crash fix — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-30 \(S2, seen once, NOT reproduced\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Seen in the goopg→PG pairing of the 001 port, with M0149\-0080d's first edits on top of fedbeb288. It happened between 11:22:28 and 11:22:33, about two minutes into the apply worker's 5\-second retries of the external TOAST record \(0080f\). The test's log filter dropped the stack, so the code that panicked is unknown.
+  - Not reproduced: two runs of that pairing on the same product code, two later full 001 runs, and a scratch server \(150 s; 15,383 pg\_recvlogical retries of the TOAST record, each followed by an UPDATE, queries, ANALYZE and VACUUM; autovacuum\_naptime = 1\). This does not rule out the walsender, autovacuum or any other code.
+  - Next step: the 001 port now logs the whole panic stack on failure, so read it at the next occurrence.
+- [ ] **M0149-0114 — autovacuum\_naptime rejects a unit, and SHOW data\_directory is unrecognized** \(filed 2026\-11\-30 by M0149\-0080d; nearby, not worked\)
+  Kind: impl
+  Movement: none — GUC parity — no plan instrument
+  Parent: none
+  - `autovacuum\_naptime = 1s` in postgresql.conf stops the server from starting: "variable does not accept unit". PG declares it GUC\_UNIT\_S, but defaults.go:1277 sets no Unit; check its neighbours too. `SHOW data\_directory` fails with "unrecognized configuration parameter".
 - [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
@@ -17422,12 +17436,17 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 001 poll `sum(reads) > 0 … backend_type = 'walsender' AND object = 'wal'` ← the walsender counts and flushes its WAL reads \(1 link\). Both goopg\-publisher pairings time out there after assertion 9. PG: WALRead counts IOOBJECT\_WAL reads; the walsender flushes them \(pgstat\_flush\_io\).
   - 2026\-11\-30 \(done\): on a workload that fits the 16 MB sender ring, the goopg logical walsender read no file. It served WAL from the ring or the WAL buffer, and read the file only when both missed, so a true count was 0; counting memory copies would have passed the poll with invented numbers. Ported logical\_read\_xlog\_page instead \(RecordIterator.SetFlushedPageReads\): decode only up to FlushedLSN, read XLOG\_BLCKSZ pages from the segment files, and count each pread \(CountWALSenderRead\). A flush with no append wakes the decoder \(Writer.notifyFlush\). Before this, the sender also decoded WAL that was not flushed yet. Test TestRecordIteratorFlushedPageReads: an unflushed record is held back, a flush wakes the reader, and 13 pages take 13 reads. Every assertion reached passes.
   Movement: yes — tap 001\_rep\_changes assertions 43/114→65/114 \(all-goopg 9→20, goopg→PG 9→20, PG→goopg 25\)
-- [ ] **M0149-0080d — ALTER SUBSCRIPTION … CONNECTION is accepted but does nothing**
+- [x] **M0149-0080d — ALTER SUBSCRIPTION … CONNECTION is accepted but does nothing**
   Kind: impl
   Parent: M0149-0080
   - Path\-to\-TAP: 001 "Timed out while waiting for apply to restart after changing CONNECTION" ← the command stores subconninfo and the worker restarts with it \(1 link\). The next assertion also needs the conninfo's `options=''-c log_statement_stats=on''` to reach the publisher's walsender.
   - It parses to CompatNoopStmt, so the client is told it worked. PG: ALTER\_SUBSCRIPTION\_CONNECTION \(subscriptioncmds.c\) checks the conninfo and updates subconninfo; maybe\_reread\_subscription restarts the worker. The launcher compares only Binary / Origin / Streaming \(applylauncher.go:275\), and the conninfo parser splits on spaces, so a quoted `options` value needs real PQconninfoParse rules.
+  - 2026\-11\-30 \(done\): AlterSubscriptionConnectionStmt checks the conninfo, writes subconninfo and wakes the launcher. remoteParamsChanged ports maybe\_reread\_subscription's comparison: conninfo, slot name, binary, streaming, origin, owner and publications. ParseConninfo \(conninfo\_parse\) now serves both the DDL check and the workers, which used to split on spaces. The startup packet carries the conninfo's options followed by libpqrcv\_connect's datestyle / intervalstyle / extra\_float\_digits. A table sync retry reads the current conninfo.
+  - QUERY STATISTICS needed one more part of libpqrcv\_connect: replication commands do not go through exec\_simple\_query, so PG logs it for ALWAYS\_SECURE\_SEARCH\_PATH\_SQL, which goopg never sent. Sending it exposed a goopg bug: table sync named public tables without a schema, so no table synced \(PG→goopg fell to 0/38\). publisherRelName now always sends the publisher's schema and name \(quote\_qualified\_identifier\).
+  - Results: 001 assertions, all\-goopg 20, PG→goopg 32 \(was 25\), goopg→PG 20. Every assertion reached passes. Regress subscription 121→119 mismatch lines. All other subscription and pgoutput ports pass except 022 \(0069a\). One earlier 001 run crashed the goopg publisher \(M0149\-0113\).
+  Movement: yes — tap 001\_rep\_changes assertions 65/114→72/114 \(PG→goopg 25→32\); regress subscription 121→119
 - [ ] **M0149-0080e — ALTER SUBSCRIPTION … RENAME TO is accepted but does nothing**
+  - 2026\-11\-30: now reached. PG→goopg stops at "renaming SUBSCRIPTION" after assertion 32.
   Kind: impl
   Parent: M0149-0080
   - Path\-to\-TAP: 001 "check restart on rename" ← the subscription is renamed and its worker restarts under the new name \(1 link\). Not reached by a run yet. Probed: it also parses to CompatNoopStmt, so the .pl's poll for tap\_sub\_renamed cannot succeed. PG: RenameObjectStmt → AlterObjectRename\_internal on pg\_subscription.
@@ -17768,6 +17787,7 @@ verify each at HEAD when the task starts.
   - Proven: the gate \(srsublsn <= remote\_final\_lsn\) admitted a transaction the copy already held, so the recorded LSN was too low. Hypothesis, NOT proven \(the run did not record srsublsn\): pg\_current\_wal\_lsn\(\) is the WRITE pointer \(GetXLogWriteRecPtr\), and PG's workers on B commit with synchronous\_commit = off, so a commit can be visible before it is written. First step: log srsublsn and reproduce.
   - Do NOT just switch to pg\_current\_wal\_insert\_lsn\(\): a commit between the snapshot and the LSN read would be skipped by both the copy and the stream \(silent data loss\). PG: BEGIN READ ONLY REPEATABLE READ, then walrcv\_create\_slot\(CRS\_USE\_SNAPSHOT\), whose consistent point is origin\_startpos \(tablesync.c:1470\-1588\). Check the goopg publisher's USE\_SNAPSHOT support as well.
   - 2026\-11\-30 \(seen again, during M0149\-0080b\): pg18\-B\-goopg\-A\-C failed the same way, with insert\_exists on tab\_full from remote transaction 758; the other two cascades passed. Node C's publisher is PG, so the new goopg read path is not on that link. goopg node A feeds B, so one run cannot show whether the failure rate changed. srsublsn was not captured.
+  - 2026\-11\-30 \(A/B, M0149\-0080d\): pg18\-B\-goopg\-A\-C, alternating runs. a207ebb9b \(before 0080b\) failed 1 of 4 and the 0080d tree failed 2 of 4, all with insert\_exists, so the bug is older than 0080b. With the earlier runs it is about 2 of 7 before 0080b and 4 of 6 after. That is too few to tell whether 0080b made it more frequent. UNRESOLVED: measure it again when working on this task. srsublsn is still not captured.
 - [ ] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none

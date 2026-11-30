@@ -846,6 +846,19 @@ func (p *PubSub) SetSubscriptionOrigin(name, origin string, dbOid ...uint32) err
 	return nil
 }
 
+// SetSubscriptionConninfo sets pg_subscription.subconninfo. Returns
+// ErrSubscriptionNotFound when the subscription does not exist. M0149-0080d.
+func (p *PubSub) SetSubscriptionConninfo(name, conninfo string, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.Conninfo = conninfo
+	return nil
+}
+
 // SetSubscriptionBinary sets pg_subscription.subbinary. Returns
 // ErrSubscriptionNotFound when the subscription does not exist.
 func (p *PubSub) SetSubscriptionBinary(name string, binary bool, dbOid ...uint32) error {

@@ -56,6 +56,12 @@ func (s *Server) scheduleTableSyncRetry(subName, conninfo string, dbOid uint32, 
 		if len(pending) == 0 {
 			return
 		}
+		// A table sync worker reads its subscription when it starts, so a
+		// retry uses the conninfo of a later ALTER SUBSCRIPTION ...
+		// CONNECTION. M0149-0080d.
+		if sub, ok := s.cfg.PubSub.LookupSubscription(subName, dbOid); ok {
+			conninfo = sub.Conninfo
+		}
 		if _, failed := s.runSubscriptionTableSyncs(subName, conninfo, pubs, pending); failed {
 			s.scheduleTableSyncRetry(subName, conninfo, dbOid, pubs, pending)
 		}
