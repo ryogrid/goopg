@@ -17091,6 +17091,11 @@ verify each at HEAD when the task starts.
   Parent: none
   - > **ESCALATION 2026\-11\-30 \(possible S2, from reading the code\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - execDropSubscription drops the registry entry and its pg\_subscription\_rel rows before it drops the publisher slot. When the slot drop fails, CreateSubscriptionDuringRecovery restores only the entry. The worker would then find no row for any table and skip every change while still confirming it. PG rolls the whole command back. First step: reproduce it with an unreachable publisher.
+- [ ] **M0149-0118 — old tuples are logged without flattening their out-of-line values** \(filed 2026\-11\-30 by M0149\-0080f; replication stops with an error; nearby, not worked\)
+  Kind: impl
+  Movement: none — logical decoding — no plan instrument
+  Parent: none
+  - PG's ExtractReplicaIdentity \(heapam.c\) flattens the old row or key with toast\_flatten\_tuple, and logs the key when it has an out\-of\-line column even if the key did not change. goopg logs the stored tuple with its pointers: oldImage in tryApplyHOTUpdate and the oldTupleBytes sites in operators\_storage.go. pgoutput therefore reports an error, and replication on the slot stops, for an UPDATE or DELETE under REPLICA IDENTITY FULL whose old row has an out\-of\-line value, and for an out\-of\-line identity column. Covered by unit tests \(TestToastDecodeOldTuple, TestToastDecodeErrors\), not by a live run. These cases failed before M0149\-0080f too. The error is deliberate: 'u' there would match no row, so the change would be lost silently. Flatten when the old tuple is logged, in one helper for every site, and check which page locks are held while the value is read. Then remove the two errors in toast\_decode.go.
 - [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
@@ -17473,11 +17478,26 @@ verify each at HEAD when the task starts.
   - The regress case exposed a missing permission check \(119→130\): a non\-owner could rename any subscription. RENAME TO now makes AlterObjectRename\_internal's checks \(owner's privileges, then CREATE on the database, before the new name is checked\). CONNECTION, which M0149\-0080d had made effective without an ownership check, now checks ownership too. Checked through real sessions in two databases. The other commands are still open: M0149\-0116.
   - Also fixed: StopWorker waited forever for a worker that was removed before it started. Two parser tests had pinned the no\-op; one, left without any case, was removed. On two scratch servers, streaming continued after the rename and after a subscriber restart, the slot kept its old name, and DROP left nothing behind.
   Movement: yes — tap 001\_rep\_changes assertions 72/114→78/114 \(PG→goopg 32→38, complete: 38/38 in both runs\); regress subscription 119→118
-- [ ] **M0149-0080f — a goopg publisher sends an externally TOASTed value**
+- [x] **M0149-0080f — a goopg publisher sends an externally TOASTed value**
   Kind: impl
   Parent: M0149-0080
   - Path\-to\-TAP: 001 "update transmits large column value" \(assertion 21\) ← the publisher reassembles an external TOAST value \(1 link\). Both goopg\-publisher pairings stop in the wait\_for\_catchup before it.
   - `UPDATE tab\_mixed SET b = repeat\('xyzzy', 100000\)` → "external TOAST pointer in logical change not supported" \(pgoutput.go:1012\). Every reconnect hits the same record, so replication on that slot stops for good. PG: ReorderBufferToastAppendChunk collects the transaction's toast\-table inserts and ReorderBufferToastReplace rebuilds the value; a value the UPDATE did not change goes out as 'u' \(LOGICALREP\_COLUMN\_UNCHANGED\).
+  - 2026\-11\-30 \(done\): toast\_decode.go ports ReorderBufferToast*. txn.replay, used by every replay path \(commit, stream segment, streamed commit, prepare\), moves TOAST\-table inserts into a per\-transaction set. pgoutput rebuilds each value from that set and checks the chunk count, order and total size. An UPDATE pointer without chunks goes out as 'u'. The set belongs to the transaction, so a stream segment may end between a value's chunks and its row. A value is dropped once its own row has been handled, published or not, because a batch can log several rows' chunks before the rows.
+  - A TOASTed non\-key column in a key\-only old tuple is now NULL; it used to be an error. These stay errors, because sending 'u' or a short value would lose data silently: an out\-of\-line value in a REPLICA IDENTITY FULL old row or an old key, an unchanged out\-of\-line identity column \(M0149\-0118\), an INSERT without chunks, and incomplete chunks.
+  - Checked against a real PG 18.3 subscriber by checksum, 10 of 10 equal: compressed, external, bytea and jsonb values; unchanged values; one new value; a key change; DELETE; a 40\-row COPY; savepoints; a large insert; two\-phase; after a publisher restart. Streaming was checked on the wire: with the transaction still open, pg\_recvlogical had received 468,558 bytes, which matches 18 whole rows \(1 and 10 checked\). Every other subscription and pgoutput port that ran passes \(61\).
+  Movement: yes — tap 001\_rep\_changes assertions 78/114→92/114 \(all-goopg 20→27, goopg→PG 20→27, PG→goopg 38\)
+- [ ] **M0149-0080g — goopg implements log\_statement\_stats \(QUERY STATISTICS\)**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 "log\_statement\_stats in CONNECTION string had effect on publisher's walsender" \(assertion 26, both goopg\-publisher pairings; proven by the 2026\-11\-30 run\) ← the goopg publisher logs QUERY STATISTICS \(1 link\).
+  - The GUC exists only in the generated table \(pg\_gucs\_gen.go:226\). PG: ResetUsage / ShowUsage in exec\_simple\_query and the extended\-protocol functions \(postgres.c\). The subscriber already sends the option and runs the search\_path query through the simple\-query path, so that query must log it on a walsender connection. Include the GUC check hooks \(log\_statement\_stats excludes log\_parser\_stats, log\_planner\_stats and log\_executor\_stats\).
+- [ ] **M0149-0080h — REPLICA IDENTITY is lost at a restart** \(S2 — lost catalog state\)
+  Kind: impl
+  Parent: M0149-0080
+  - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED\) — the owner may raise its rank.** Filed as a proven child of the selected test \(precedent 0061k / 0061m / 0080c\).
+  - Path\-to\-TAP: 001 `DELETE FROM tab\_ins WHERE a > 0` fails after the publisher restart, where both goopg\-publisher pairings stop after assertion 28 ← the replica identity survives a restart \(1 link\).
+  - Reproduced on a scratch server: pg\_class.relreplident is f after ALTER TABLE ... REPLICA IDENTITY FULL and d after a clean restart. UPDATE and DELETE on a published table without a primary key are then refused: "cannot delete from table ... because it does not have a replica identity and publishes deletes". Check that the ALTER writes the pg\_class row and that the startup reload reads it, for FULL, NOTHING and USING INDEX \(pg\_index.indisreplident\), in every database, and after a crash.
 - [ ] **M0149-0081 — re-port subscription/t/004_sync.pl to the M0149 contract**
   Kind: impl
   Parent: none
@@ -17812,6 +17832,7 @@ verify each at HEAD when the task starts.
   - 2026\-11\-30 \(seen again, during M0149\-0080b\): pg18\-B\-goopg\-A\-C failed the same way, with insert\_exists on tab\_full from remote transaction 758; the other two cascades passed. Node C's publisher is PG, so the new goopg read path is not on that link. goopg node A feeds B, so one run cannot show whether the failure rate changed. srsublsn was not captured.
   - 2026\-11\-30 \(A/B, M0149\-0080d\): pg18\-B\-goopg\-A\-C, alternating runs. a207ebb9b \(before 0080b\) failed 1 of 4 and the 0080d tree failed 2 of 4, all with insert\_exists, so the bug is older than 0080b. With the earlier runs it is about 2 of 7 before 0080b and 4 of 6 after. That is too few to tell whether 0080b made it more frequent. UNRESOLVED: measure it again when working on this task. srsublsn is still not captured.
   - 2026\-11\-30 \(M0149\-0080e\): 022 passed once in the full port run. One pass does not settle either open question \(the cause, and the failure rate\).
+  - 2026\-11\-30 \(M0149\-0080f\): 022 passed once more in a full port run. Both questions are still open.
 - [ ] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none

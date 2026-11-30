@@ -41,8 +41,9 @@ func (p *PgOutput) applyRowFilter(rel *RelationDef, c Change) (rowFilterOutcome,
 	if !has {
 		return rowFilterPublish, nil
 	}
+	ext := p.newTupleExternal(c)
 	match := func(raw []byte, old bool) (bool, error) {
-		vals, err := p.rowFilterValues(rel, raw, old)
+		vals, err := p.rowFilterValues(rel, raw, old, ext)
 		if err != nil {
 			return false, err
 		}
@@ -94,23 +95,13 @@ func (p *PgOutput) applyRowFilter(rel *RelationDef, c Change) (rowFilterOutcome,
 // filter sees. An old tuple is the replica identity's (non-identity
 // columns NULL) unless the relation is REPLICA IDENTITY FULL — the old
 // slot pgoutput_row_filter receives.
-func (p *PgOutput) rowFilterValues(rel *RelationDef, raw []byte, old bool) ([]*string, error) {
-	keyOnly := false
-	if old && rel.ReplIdent != 'f' {
-		for _, col := range rel.Columns {
-			if col.ReplIdent {
-				keyOnly = true
-				break
-			}
-		}
-	}
+func (p *PgOutput) rowFilterValues(rel *RelationDef, raw []byte, old bool, ext externalFunc) ([]*string, error) {
 	var body []byte
 	var err error
-	switch {
-	case keyOnly:
+	if old {
 		_, body, err = p.encodeOldTuple(rel, raw, nil)
-	default:
-		body, err = p.encodeNewTuple(rel, raw, nil)
+	} else {
+		body, err = p.encodeNewTuple(rel, raw, nil, ext)
 	}
 	if err != nil {
 		return nil, err

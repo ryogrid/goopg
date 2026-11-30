@@ -137,6 +137,7 @@ func (rb *ReorderBuffer) mergeChild(top, sub storage.TransactionID) {
 	tt.changes = append(tt.changes, st.changes...)
 	sort.SliceStable(tt.changes, func(i, j int) bool { return tt.changes[i].LSN < tt.changes[j].LSN })
 	tt.size += st.size
+	tt.mergeToast(st.toast)
 	if st.beginLSN != 0 && (tt.beginLSN == 0 || st.beginLSN < tt.beginLSN) {
 		tt.beginLSN = st.beginLSN
 	}

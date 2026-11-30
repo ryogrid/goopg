@@ -1317,6 +1317,13 @@ type Table struct {
 // (internal/executor/toast.go: RelOid + 100_000_000).
 const toastRelidOffset = 100_000_000
 
+// ToastRelOID is the OID of the TOAST relation of the table stored at
+// relOID (executor.ToastRelFor).
+func ToastRelOID(relOID uint32) uint32 { return relOID + toastRelidOffset }
+
+// IsToastRelOID reports whether oid is in the TOAST relations' range.
+func IsToastRelOID(oid uint32) bool { return oid >= toastRelidOffset && oid < toastIndexOidOffset }
+
 // toastIndexOidOffset derives the synthetic OID of a TOAST relation's unique
 // btree index (pg_toast_<parentOID>_index) from its parent table's OID. PG
 // auto-creates this index on every TOAST relation; goopg has no real TOAST

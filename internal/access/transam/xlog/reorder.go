@@ -86,6 +86,9 @@ type Change struct {
 	// (ReorderBufferAssignChild). A streamed change carries it as its xid
 	// (pgoutput_change: xid = change->txn->xid). M0149-0064.
 	SubXID storage.TransactionID
+	// toast holds the out-of-line values the new tuple may point to
+	// (toast_decode.go). Set when the change is replayed.
+	toast *toastSet
 }
 
 // txn is the per-xact accumulator inside the reorder buffer.
@@ -106,6 +109,8 @@ type txn struct {
 	size     int64
 	streamed bool
 	segments int
+	// toast is ReorderBufferTXN.toast_hash (toast_decode.go).
+	toast *toastSet
 }
 
 // ReorderBuffer holds in-progress transactions until commit.
@@ -174,7 +179,7 @@ func (rb *ReorderBuffer) Commit(xid storage.TransactionID) ([]Change, uint64, bo
 	}
 	delete(rb.txns, xid)
 	rb.size -= t.size
-	return foldChanges(t.changes), t.beginLSN, true
+	return t.replay(t.changes), t.beginLSN, true
 }
 
 // foldChanges collapses consecutive (Delete, Insert) pairs on the
@@ -216,6 +221,7 @@ func foldChanges(in []Change) []Change {
 				OldTuple: in[i].OldTuple,
 				NewTuple: in[i+1].NewTuple,
 				SubXID:   in[i+1].SubXID,
+				toast:    in[i+1].toast,
 			})
 			i++ // consume the Insert too
 			continue

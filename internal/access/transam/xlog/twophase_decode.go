@@ -108,7 +108,7 @@ func (d *Decoder) sendPrepared(tp TwoPhasePlugin, xid storage.TransactionID, inf
 	var changes []Change
 	streamed := false
 	if t, ok := d.buf.txns[xid]; ok {
-		changes = foldChanges(t.changes)
+		changes = t.replay(t.changes)
 		d.at(t.beginLSN)
 		streamed = t.streamed
 	}
@@ -160,6 +160,7 @@ func (d *Decoder) dropPreparedChanges(xid storage.TransactionID) {
 	d.buf.size -= t.size
 	t.size = 0
 	t.changes = nil
+	t.toast = nil
 }
 
 // ApplyCommitPreparedAt is DecodeCommit for a prepared xid. Without two-phase

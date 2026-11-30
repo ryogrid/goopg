@@ -1,6 +1,6 @@
 # 0149-0080 — Re-port subscription/t/001\_rep\_changes.pl
 
-Status: in progress. 0080a to 0080e are done; 0080f is open.
+Status: in progress. 0080a to 0080f are done; 0080g and 0080h are open.
 
 ## Why a re-port
 
@@ -15,13 +15,14 @@ passes still fails if it did not reach all 38.
 
 ## Assertions passed (of 38)
 
-| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | after 0080e | stops at |
-|---|---|---|---|---|---|---|---|
-| all-goopg | 0 | 9 | 9 | 20 | 20 | 20 | external TOAST value (0080f) |
-| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | 38 | nothing: complete in both runs |
-| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | 20 | external TOAST value (0080f) |
+| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | after 0080e | after 0080f | stops at |
+|---|---|---|---|---|---|---|---|---|
+| all-goopg | 0 | 9 | 9 | 20 | 20 | 20 | 27 | replica identity lost at restart (0080h) |
+| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | 38 | 38 | nothing: complete in three runs |
+| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | 20 | 27 | replica identity lost at restart (0080h) |
 
-Every assertion reached so far passes. The ones after each stop have not run, so more blockers may appear.
+Both goopg-publisher pairings reach 28 assertions. Number 26 fails (`log_statement_stats`, 0080g); the others they
+reach pass. The ones after each stop have not run, so more blockers may appear.
 
 ## 0080a — COPY FROM a table with no columns (done)
 
@@ -78,11 +79,50 @@ Remaining differences: PG's walsender flushes its statistics at most once a seco
 `read_time` is not recorded. On a standby, PG stops at the replay position and goopg at the flush position. The
 physical walsender and the SQL decoding functions are unchanged (M0149-0111).
 
-## 0080f — external TOAST values from a goopg publisher (open)
+## 0080f — external TOAST values from a goopg publisher (done)
 
-`UPDATE tab_mixed SET b = repeat('xyzzy', 100000)` makes pgoutput fail with "external TOAST pointer in logical change
-not supported". The subscriber reconnects, gets the same record and fails again. PG rebuilds the value from the
-transaction's toast-table inserts (`ReorderBufferToastReplace`).
+A row with a large value holds only a pointer. The value is in chunks: rows that the same transaction inserts into the
+table's TOAST relation before the row itself. goopg decoded the chunks, dropped them as changes of an unknown table,
+and then failed on the pointer. Every reconnect met the same record, so replication on that slot stopped for good.
+
+`internal/access/transam/xlog/toast_decode.go` ports `ReorderBufferToast*`:
+
+- **Collecting.** Every replay path (commit, stream segment, streamed commit, prepare) used `foldChanges`. They now
+  use `txn.replay`, which moves the chunks into a `toastSet`, gives the rows a reference to it, and then folds.
+  Removing the chunks first keeps a DELETE next to its INSERT when chunks were logged between them.
+- **Rebuilding.** pgoutput looks a pointer up by TOAST relation and value ID. It checks the number, order and total
+  size of the chunks, so an incomplete value is an error and is never sent short. Then it decompresses the value if
+  needed. `bytea` goes out as hex.
+- **Unchanged values.** An UPDATE pointer without chunks goes out as `u`.
+- **Dropping.** PG clears its hash after each row, except inside a multi-insert. goopg logs batches row by row, with
+  the chunks of several rows first. So a value is dropped when its own row has been handled, whether or not the row
+  was published. A later change of that row in the same transaction sends `u`, as in PG.
+- **Streaming.** The set belongs to the transaction, so a segment can end between a value's chunks and its row, and
+  `mergeChild` merges a subtransaction's set. Chunks alone never produce a segment. `takeStreamable` holds back a
+  DELETE that is followed only by chunks.
+
+PG logs old tuples with their values inline (`toast_flatten_tuple`); goopg logs the pointers. In a key-only old tuple,
+an out-of-line column outside the key is now NULL, as in PG. It used to be an error, so deleting such a row stopped
+replication. These stay errors, because anything else would lose data without a trace:
+
+- an out-of-line value in a `REPLICA IDENTITY FULL` old row or in an old key, and an unchanged out-of-line identity
+  column in an UPDATE. With `u`, the subscriber would find no row, and a row filter would test NULL (M0149-0118).
+- an INSERT without chunks, because a subscriber stores `u` as NULL. An UPDATE that a row filter turns into an INSERT
+  does send `u`, as in PG.
+
+Tests: `toast_decode_test.go` runs the real decoder and pgoutput together. It covers value types, batched order,
+streaming after every change, subtransactions, unpublished rows, old tuples and each error. With a real PG 18.3
+subscriber, all 10 checksum comparisons matched, including COPY, savepoints, two-phase and a publisher restart.
+Streaming was checked on the wire with `pg_recvlogical` while the transaction was still open.
+
+## 0080g — log\_statement\_stats (open)
+
+Assertion 26 needs the publisher to log `QUERY STATISTICS`. goopg only lists the GUC.
+
+## 0080h — REPLICA IDENTITY is lost at a restart (open)
+
+`relreplident` goes from `f` to `d` when goopg restarts. 001 restarts the publisher and then deletes from `tab_ins`,
+which goopg refuses because the table no longer has a replica identity.
 
 ## 0080d — ALTER SUBSCRIPTION … CONNECTION (done)
 

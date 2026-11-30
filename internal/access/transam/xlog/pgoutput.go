@@ -75,6 +75,9 @@ const (
 const (
 	pgoColNull = 'n'
 	pgoColText = 't'
+	// pgoColUnchanged is LOGICALREP_COLUMN_UNCHANGED: an out-of-line value
+	// the change did not touch.
+	pgoColUnchanged = 'u'
 )
 
 // RelationFilter decides whether a given (relation, change kind)
@@ -291,6 +294,8 @@ func (p *PgOutput) Change(c Change) error {
 		// classifier already filtered everything actionable.
 		return nil
 	}
+	leaf := rel
+	defer func() { p.dropToast(leaf, c) }()
 	if !relationIsPublishable(rel) {
 		// System catalogs never reach the output plugin: reorderbuffer.c
 		// skips a change whose relation is not RelationIsLogicallyLogged
@@ -357,19 +362,22 @@ func (p *PgOutput) Change(c Change) error {
 		}
 		p.emittedRel[rel.OID] = struct{}{}
 	}
+	ext := p.newTupleExternal(c)
 	switch outcome {
 	case rowFilterAsInsert:
-		return p.writeInsert(rel, c.NewTuple)
+		// c is still the UPDATE, so an unchanged value goes out as
+		// unchanged here too, as in PG.
+		return p.writeInsert(rel, c.NewTuple, ext)
 	case rowFilterAsDelete:
 		return p.writeDelete(rel, c.OldTuple)
 	}
 	switch c.Kind {
 	case ChangeInsert:
-		return p.writeInsert(rel, c.NewTuple)
+		return p.writeInsert(rel, c.NewTuple, ext)
 	case ChangeDelete:
 		return p.writeDelete(rel, c.OldTuple)
 	case ChangeUpdate:
-		return p.writeUpdate(rel, c.OldTuple, c.NewTuple)
+		return p.writeUpdate(rel, c.OldTuple, c.NewTuple, ext)
 	}
 	return fmt.Errorf("pgoutput: unknown change kind %d", c.Kind)
 }
@@ -555,8 +563,8 @@ func countPublished(cols []ColumnDef, include []bool) int {
 	return n
 }
 
-func (p *PgOutput) writeInsert(rel *RelationDef, tuple []byte) error {
-	body, err := p.encodeNewTuple(rel, tuple, p.publishedColumns(rel))
+func (p *PgOutput) writeInsert(rel *RelationDef, tuple []byte, ext externalFunc) error {
+	body, err := p.encodeNewTuple(rel, tuple, p.publishedColumns(rel), ext)
 	if err != nil {
 		return fmt.Errorf("pgoutput: encode insert tuple for %q: %w", rel.Name, err)
 	}
@@ -591,7 +599,7 @@ func (p *PgOutput) writeDelete(rel *RelationDef, oldTuple []byte) error {
 	return err
 }
 
-func (p *PgOutput) writeUpdate(rel *RelationDef, oldTuple, newTuple []byte) error {
+func (p *PgOutput) writeUpdate(rel *RelationDef, oldTuple, newTuple []byte, ext externalFunc) error {
 	// 'U' | rel_oid(4) | ['K'|'O' + OldTupleData]? | 'N' | NewTupleData
 	//
 	// Upstream `logicalrep_write_update` (proto.c) emits the K/O block
@@ -602,7 +610,7 @@ func (p *PgOutput) writeUpdate(rel *RelationDef, oldTuple, newTuple []byte) erro
 	// subscribers as malformed since natts=0 violates the relation's
 	// declared column count.
 	include := p.publishedColumns(rel)
-	newBody, err := p.encodeNewTuple(rel, newTuple, include)
+	newBody, err := p.encodeNewTuple(rel, newTuple, include, ext)
 	if err != nil {
 		return fmt.Errorf("pgoutput: encode update new-tuple for %q: %w", rel.Name, err)
 	}
@@ -633,18 +641,18 @@ func (p *PgOutput) writeUpdate(rel *RelationDef, oldTuple, newTuple []byte) erro
 // legacy [flag][value] walk was removed. Decode uses the tuple header (natts +
 // null bitmap).
 func encodePgoTuple(cols []ColumnDef, raw []byte, regOut func(string, uint32) string) ([]byte, error) {
-	return encodePgoTupleMasked(cols, raw, regOut, nil)
+	return encodePgoTupleMasked(cols, raw, regOut, nil, nil)
 }
 
 // encodePgoTupleMasked is encodePgoTuple emitting only the columns include
-// keeps (every column when include is nil).
-func encodePgoTupleMasked(cols []ColumnDef, raw []byte, regOut func(string, uint32) string, include []bool) ([]byte, error) {
+// keeps (every column when include is nil); ext handles out-of-line values.
+func encodePgoTupleMasked(cols []ColumnDef, raw []byte, regOut func(string, uint32) string, include []bool, ext externalFunc) ([]byte, error) {
 	tup, err := storage.ParseHeapTuple(raw)
 	if err != nil {
 		return nil, err
 	}
 	natts := int(tup.Header.Infomask2 & storage.HeapNattsMask)
-	return encodePgoTuplePhysicalMasked(cols, tup.Data, tup.Bitmap, natts, regOut, false, include)
+	return encodePgoTuplePhysicalMasked(cols, tup.Data, tup.Bitmap, natts, regOut, false, include, ext)
 }
 
 // encodePgoOldTuple is the old-tuple half of logicalrep_write_update /
@@ -673,7 +681,7 @@ func encodePgoOldTuple(rel *RelationDef, raw []byte, regOut func(string, uint32)
 		return 0, nil, err
 	}
 	natts := int(tup.Header.Infomask2 & storage.HeapNattsMask)
-	body, err := encodePgoTuplePhysicalMasked(rel.Columns, tup.Data, tup.Bitmap, natts, regOut, keyOnly, include)
+	body, err := encodePgoTuplePhysicalMasked(rel.Columns, tup.Data, tup.Bitmap, natts, regOut, keyOnly, include, oldTupleExternal(keyOnly))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -690,14 +698,15 @@ func encodePgoOldTuple(rel *RelationDef, raw []byte, regOut func(string, uint32)
 // keyOnly emits every column outside the replica identity as NULL (the 'K'
 // old-key tuple); the walk still decodes it so later offsets stay right.
 func encodePgoTuplePhysical(cols []ColumnDef, body, bitmap []byte, storedNatts int, regOut func(string, uint32) string, keyOnly bool) ([]byte, error) {
-	return encodePgoTuplePhysicalMasked(cols, body, bitmap, storedNatts, regOut, keyOnly, nil)
+	return encodePgoTuplePhysicalMasked(cols, body, bitmap, storedNatts, regOut, keyOnly, nil, nil)
 }
 
 // encodePgoTuplePhysicalMasked is encodePgoTuplePhysical writing only the
 // columns include keeps (logicalrep_write_tuple's
 // logicalrep_should_publish_column); the walk still decodes every stored
-// column so later offsets stay right.
-func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedNatts int, regOut func(string, uint32) string, keyOnly bool, include []bool) ([]byte, error) {
+// column so later offsets stay right. An out-of-line value goes out as ext
+// decides; a nil ext makes it an error.
+func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedNatts int, regOut func(string, uint32) string, keyOnly bool, include []bool, ext externalFunc) ([]byte, error) {
 	out := make([]byte, 0, 2+len(cols)*8)
 	out = appendUint16(out, uint16(countPublished(cols, include)))
 
@@ -735,6 +744,30 @@ func encodePgoTuplePhysicalMasked(cols []ColumnDef, body, bitmap []byte, storedN
 		off = catalog.AttAlignPointer(body, off, catalog.PhysicalTypeAlignName(col.Type), catalog.PhysicalTypeIsVarlena(col.Type))
 		if off >= len(body) {
 			out = append(out, pgoColNull)
+			continue
+		}
+		if ext != nil && body[off] == 0x01 && catalog.PhysicalTypeIsVarlena(col.Type) {
+			if len(body)-off < toastPointerSize {
+				return nil, fmt.Errorf("col %q: truncated TOAST pointer", col.Name)
+			}
+			ptr := body[off+1 : off+toastPointerSize]
+			off += toastPointerSize
+			if skip {
+				continue
+			}
+			if keyOnly && !col.ReplIdent {
+				out = append(out, pgoColNull)
+				continue
+			}
+			status, text, xerr := ext(col, ptr)
+			if xerr != nil {
+				return nil, fmt.Errorf("col %q: %w", col.Name, xerr)
+			}
+			out = append(out, status)
+			if status == pgoColText {
+				out = appendUint32(out, uint32(len(text)))
+				out = append(out, text...)
+			}
 			continue
 		}
 		val, n, derr := pgoDecodePhysicalValue(col.Type, body[off:], regOut)
@@ -1175,8 +1208,8 @@ func newTupleConv(leaf, root *RelationDef) (*tupleConv, bool) {
 
 // rootColumns decodes a leaf heap tuple and returns its columns in the
 // root's order.
-func (p *PgOutput) rootColumns(raw []byte) ([]DecodedColumn, error) {
-	body, err := encodePgoTuple(p.conv.leaf.Columns, raw, p.snap.RegOut)
+func (p *PgOutput) rootColumns(raw []byte, ext externalFunc) ([]DecodedColumn, error) {
+	body, err := encodePgoTupleMasked(p.conv.leaf.Columns, raw, p.snap.RegOut, nil, ext)
 	if err != nil {
 		return nil, err
 	}
@@ -1217,11 +1250,11 @@ func encodeDecodedColumns(rel *RelationDef, cols []DecodedColumn, include []bool
 }
 
 // encodeNewTuple is encodePgoTupleMasked through the leaf-to-root map.
-func (p *PgOutput) encodeNewTuple(rel *RelationDef, raw []byte, include []bool) ([]byte, error) {
+func (p *PgOutput) encodeNewTuple(rel *RelationDef, raw []byte, include []bool, ext externalFunc) ([]byte, error) {
 	if p.conv == nil {
-		return encodePgoTupleMasked(rel.Columns, raw, p.snap.RegOut, include)
+		return encodePgoTupleMasked(rel.Columns, raw, p.snap.RegOut, include, ext)
 	}
-	cols, err := p.rootColumns(raw)
+	cols, err := p.rootColumns(raw, ext)
 	if err != nil {
 		return nil, err
 	}
@@ -1242,7 +1275,7 @@ func (p *PgOutput) encodeOldTuple(rel *RelationDef, raw []byte, include []bool) 
 			}
 		}
 	}
-	cols, err := p.rootColumns(raw)
+	cols, err := p.rootColumns(raw, oldTupleExternal(keyOnly))
 	if err != nil {
 		return 0, nil, err
 	}

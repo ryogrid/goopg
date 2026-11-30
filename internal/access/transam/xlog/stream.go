@@ -18,6 +18,7 @@ package xlog
 import (
 	"fmt"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -54,16 +55,23 @@ func (rb *ReorderBuffer) largestTop() *txn {
 // takeStreamable removes and returns t's queued changes for a stream
 // segment, marking t streamed. A trailing DELETE is held back: the next
 // change may be the INSERT half of the same UPDATE (foldChanges), which
-// must leave in one message.
+// must leave in one message. TOAST chunks may come between the two. The
+// result is empty when only TOAST chunks were taken (txn.replay keeps them
+// for their row).
 func (rb *ReorderBuffer) takeStreamable(t *txn) []Change {
 	n := len(t.changes)
+	for n > 0 && catalog.IsToastRelOID(t.changes[n-1].Rel.RelOid) {
+		n--
+	}
 	if n > 0 && t.changes[n-1].Kind == ChangeDelete {
 		n--
+	} else {
+		n = len(t.changes)
 	}
 	if n == 0 {
 		return nil
 	}
-	out := foldChanges(t.changes[:n])
+	out := t.replay(t.changes[:n])
 	var sz int64
 	for _, c := range t.changes[:n] {
 		sz += changeSize(c)
@@ -72,7 +80,9 @@ func (rb *ReorderBuffer) takeStreamable(t *txn) []Change {
 	t.changes = rest
 	t.size -= sz
 	rb.size -= sz
-	t.streamed = true
+	if len(out) > 0 {
+		t.streamed = true
+	}
 	return out
 }
 
@@ -104,8 +114,12 @@ func (d *Decoder) checkMemoryLimit() error {
 		if t == nil {
 			return nil
 		}
+		before := d.buf.size
 		changes := d.buf.takeStreamable(t)
 		if len(changes) == 0 {
+			if d.buf.size < before {
+				continue // only TOAST chunks were taken
+			}
 			return nil // only a held-back DELETE is left
 		}
 		if err := d.streamSegment(sp, t.xid, changes, !t.streamedBefore()); err != nil {
