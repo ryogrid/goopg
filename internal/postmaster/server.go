@@ -1570,6 +1570,30 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// only echoed application_name/session_authorization/is_superuser from
 	// the startup packet and silently dropped every other key, so none of
 	// the above ever reached the backend's runtime GUC state.
+	//
+	// The login role needs SET privilege on a superuser-only parameter, and
+	// without it PG refuses the connection. The hook must be installed
+	// first, because an uninstalled one allows everything;
+	// runPostStartupLoop replaces it with one that follows SET ROLE. Other
+	// errors are still ignored, where PG's are FATAL too (ledgered).
+	// M0149-0080g.
+	sess.SetPrivilegeHook(
+		func() string { return s.nonSuperuserName(user) },
+		func(role, name string) bool { return executor.ParameterSetAllowed(s.cfg.Catalog, role, name) })
+	setStartup := func(name, val string) bool {
+		var verr *misc.ValidationError
+		if err := sess.SetStartup(name, val); errors.As(err, &verr) && verr.SQLState() == string(errcodes.InsufficientPrivilege) {
+			logger.Error("FATAL: " + verr.Msg)
+			s.writeFatal(w, errcodes.InsufficientPrivilege, verr.Msg)
+			return false
+		}
+		return true
+	}
+	for name, val := range parsePGOptions(params["options"]) {
+		if !setStartup(name, val) {
+			return
+		}
+	}
 	for name, val := range params {
 		switch name {
 		case "user", "database", "application_name", "replication", "options":
@@ -1578,10 +1602,9 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 		if strings.HasPrefix(name, "_pq_.") {
 			continue
 		}
-		_ = sess.SetStartup(name, val)
-	}
-	for name, val := range parsePGOptions(params["options"]) {
-		_ = sess.SetStartup(name, val)
+		if !setStartup(name, val) {
+			return
+		}
 	}
 
 	// Now wire the per-session ParameterStatus emitter so subsequent
@@ -1951,11 +1974,10 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	connTx.SessionUser = loginUser
 	// set_config_option's PGC_SUSET check: a non-superuser role may SET /
 	// RESET a superuser-only parameter only with SET on it
-	// (pg_parameter_acl). connTx.NonSuperuserRole is "" while the effective
-	// role is a superuser; a SECURITY DEFINER call overrides it through
-	// SessionRegistry.PushRole. M0146-0158.
+	// (pg_parameter_acl). A SECURITY DEFINER call overrides the role
+	// through SessionRegistry.PushRole. M0146-0158, M0149-0080g.
 	sess.SetPrivilegeHook(
-		func() string { return connTx.NonSuperuserRole },
+		func() string { return s.settingsRole(connTx) },
 		func(role, name string) bool { return executor.ParameterSetAllowed(s.cfg.Catalog, role, name) })
 	// Stable per-connection lock-manager identity for transaction-scoped LOCK
 	// TABLE heavyweight locks (M0118-0003 lock-nowait). Minted once from the
@@ -2178,6 +2200,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			if !isReplication {
 				eofWatch = startClientEOFWatch(raw, queryCancel, logger)
 			}
+			usage := startStatementUsage(sess)
 			nextCopyIn, err := s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			eofWatch.Stop()
 			entry.clearQueryCancel()
@@ -2209,6 +2232,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				return
 			}
 			copyIn = nextCopyIn
+			if copyIn != nil {
+				// The query ends when its COPY data does.
+				copyIn.onSuccess = func() { s.showUsage(usage, "QUERY STATISTICS", sess, connTx) }
+			} else {
+				s.showUsage(usage, "QUERY STATISTICS", sess, connTx)
+			}
 		case msgFunctionCall:
 			// Fast-path function call (PostgresMain's PqMsg_FunctionCall arm;
 			// libpq PQfn, used by the lo_* client API). See fastpath.go.
@@ -2222,6 +2251,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				return
 			}
 		case libpq.MsgParse:
+			usage := startStatementUsage(sess)
 			em := s.handleParseFrame(extended, f.Payload)
 			if em != nil {
 				// M0132-S5: PostgreSQL aborts an open block from its top-level
@@ -2237,7 +2267,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			if err := w.WriteParseComplete(); err != nil {
 				return
 			}
+			s.showUsage(usage, "PARSE MESSAGE STATISTICS", sess, connTx)
 		case libpq.MsgBind:
+			usage := startStatementUsage(sess)
 			em := s.handleBindFrame(extended, f.Payload)
 			if em != nil {
 				failExplicitBlock(connTx) // M0132-S5, see MsgParse above
@@ -2250,6 +2282,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			if err := w.WriteBindComplete(); err != nil {
 				return
 			}
+			s.showUsage(usage, "BIND MESSAGE STATISTICS", sess, connTx)
 		case libpq.MsgDescribe:
 			em, err := s.handleDescribeFrame(extended, f.Payload, w, sess)
 			if err != nil {

@@ -379,6 +379,7 @@
 #jit_tuple_deforming = on               # allow JIT compilation of tuple deforming
 #jit_provider = 'llvmjit'               # JIT provider to use
 #compute_query_id = auto                # compute query identifiers
+#log_statement_stats = off              # log resource usage of each message; off | on
 #plan_cache_mode = auto                 # plan cache mode
 #check_function_bodies = on             # validate function bodies during creation
 #extra_float_digits = 1                 # float output precision adjustment

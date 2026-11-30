@@ -334,6 +334,11 @@ func (s *SessionRegistry) SetStartup(name, value string) error {
 		// contexts here; goopg still refuses them — deferral ledger.)
 		return cantChangeError(v)
 	}
+	// process_startup_options passes PGC_BACKEND for a non-superuser, so a
+	// PGC_SUSET parameter needs SET privilege here too. M0149-0080g.
+	if err := s.checkSetPrivilege(v); err != nil {
+		return err
+	}
 	_, current, _ := s.Get(name)
 	canon, err := v.canonicalizeFrom(current, value)
 	if err != nil {

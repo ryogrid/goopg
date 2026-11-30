@@ -1,6 +1,6 @@
 # 0149-0080 — Re-port subscription/t/001\_rep\_changes.pl
 
-Status: in progress. 0080a to 0080f are done; 0080g and 0080h are open.
+Status: in progress. 0080a to 0080g are done; 0080h is open.
 
 ## Why a re-port
 
@@ -15,14 +15,14 @@ passes still fails if it did not reach all 38.
 
 ## Assertions passed (of 38)
 
-| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | after 0080e | after 0080f | stops at |
-|---|---|---|---|---|---|---|---|---|
-| all-goopg | 0 | 9 | 9 | 20 | 20 | 20 | 27 | replica identity lost at restart (0080h) |
-| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | 38 | 38 | nothing: complete in three runs |
-| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | 20 | 27 | replica identity lost at restart (0080h) |
+| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | after 0080e | after 0080f | after 0080g | stops at |
+|---|---|---|---|---|---|---|---|---|---|
+| all-goopg | 0 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | replica identity lost at restart (0080h) |
+| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | 38 | 38 | 38 | nothing: complete in four runs |
+| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | replica identity lost at restart (0080h) |
 
-Both goopg-publisher pairings reach 28 assertions. Number 26 fails (`log_statement_stats`, 0080g); the others they
-reach pass. The ones after each stop have not run, so more blockers may appear.
+Both goopg-publisher pairings reach 28 assertions, and all of those pass. The ones after the stop have not run, so
+more blockers may appear.
 
 ## 0080a — COPY FROM a table with no columns (done)
 
@@ -115,9 +115,43 @@ streaming after every change, subtransactions, unpublished rows, old tuples and 
 subscriber, all 10 checksum comparisons matched, including COPY, savepoints, two-phase and a publisher restart.
 Streaming was checked on the wire with `pg_recvlogical` while the transaction was still open.
 
-## 0080g — log\_statement\_stats (open)
+## 0080g — log\_statement\_stats (done)
 
-Assertion 26 needs the publisher to log `QUERY STATISTICS`. goopg only lists the GUC.
+`internal/postmaster/statement_usage.go` ports `ResetUsage` and `ShowUsage`. The behaviour was recorded from a private
+PG 18.3 server, and goopg gave the same answers to the same questions:
+
+- A simple query logs `QUERY STATISTICS`, even when it is empty. `COPY FROM STDIN` logs once, when its data ends.
+- Parse, Bind and Execute log `PARSE MESSAGE`, `BIND MESSAGE` and `EXECUTE MESSAGE STATISTICS`. Executing an empty
+  statement logs nothing (from `postgres.c`; not part of the comparison).
+- A message that fails logs nothing.
+- A message uses the setting it started with, so the statement that turns the setting off is logged and the one that
+  turns it on is not.
+- A non-superuser needs `SET` privilege on the parameter. Without it, `SET` fails, and a startup option refuses the
+  connection with `FATAL: permission denied to set parameter "log_statement_stats"`.
+
+The one difference is the conflict with `log_parser_stats`, `log_planner_stats` and `log_executor_stats`, which goopg
+does not have.
+
+**Limit.** PG's figures are for one backend process. goopg runs every session in one process, and a session is not
+tied to a thread. So everything except the elapsed time includes other sessions' work.
+
+### The superuser check
+
+The test sets the parameter through the connection's `options`, so the permission check had to work there. For a
+direct login, neither path checked anything:
+
+- `SetStartup` had no check. It now has one, and the hook is installed before the options are applied, because an
+  uninstalled hook allows everything.
+- `SET` read `connTx.NonSuperuserRole`. An empty value means "superuser", and a login never fills it. `settingsRole`
+  now uses the session user when no other role is set, and a role the catalog does not know is not a superuser.
+
+This covers every superuser-only parameter. Other checks read the same empty field: a directly logged-in
+non-superuser can read any table. That is older than this task, needs its own task and is filed as M0149-0119.
+
+Tests: TestFormatUsage, TestShowUsageUsesTheStartingSetting, TestSettingsRole, TestSetStartupPrivilege.
+
+TestApplyLauncherStopAllOnShutdown had been flaky since 0080e, because it took a registered worker for a running one.
+It now waits until the workers have started.
 
 ## 0080h — REPLICA IDENTITY is lost at a restart (open)
 

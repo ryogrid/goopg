@@ -322,7 +322,7 @@ func (s *Server) handleDescribeFrame(state *extendedState, payload []byte, w *li
 	}
 }
 
-func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, payload []byte, w *libpq.FrameWriter, sess *misc.SessionRegistry, connTx *connTxState) (*extendedMessageError, error) {
+func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, payload []byte, w *libpq.FrameWriter, sess *misc.SessionRegistry, connTx *connTxState) (em *extendedMessageError, werr error) {
 	pr := payloadReader{buf: payload}
 	portalName, err := pr.readCString()
 	if err != nil {
@@ -344,6 +344,15 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 			Routine: "postmaster.handleExecuteFrame",
 		}, nil
 	}
+
+	// exec_execute_message. An empty query returns before ResetUsage there,
+	// so it logs nothing.
+	usage := startStatementUsage(sess)
+	defer func() {
+		if em == nil && werr == nil && !portal.Result.Empty {
+			s.showUsage(usage, "EXECUTE MESSAGE STATISTICS", sess, connTx)
+		}
+	}()
 
 	if portal.Result == nil {
 		res, qerr := s.executeExtendedQuery(ctx, sess, portal.Statement.Query, portal.Params, state.ProcNum, state.DBName, connTx)

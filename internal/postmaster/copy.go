@@ -39,6 +39,16 @@ type copyInState struct {
 	// onDone saves the COPY's session state (sequence currval/lastval) back
 	// to the connection once the CopyIn stream ends, however it ends.
 	onDone func()
+	// onSuccess, when set, runs when the COPY succeeds, before its
+	// ReadyForQuery (log_statement_stats).
+	onSuccess func()
+}
+
+// succeeded runs onSuccess.
+func (st *copyInState) succeeded() {
+	if st.onSuccess != nil {
+		st.onSuccess()
+	}
 }
 
 // commitCopyTx commits tx through mgr, honoring the session-effective
@@ -706,6 +716,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 					if cerr := w.WriteCommandComplete(fmt.Sprintf("COPY %d", rows)); cerr != nil {
 						return true, cerr
 					}
+					st.succeeded()
 					if cerr := w.ReadyForQuery(); cerr != nil {
 						return true, cerr
 					}
@@ -790,6 +801,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 			if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", rows)); err != nil {
 				return true, err
 			}
+			st.succeeded()
 			if err := w.ReadyForQuery(); err != nil {
 				return true, err
 			}
@@ -802,6 +814,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 		if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", st.rows)); err != nil {
 			return true, err
 		}
+		st.succeeded()
 		if err := w.ReadyForQuery(); err != nil {
 			return true, err
 		}

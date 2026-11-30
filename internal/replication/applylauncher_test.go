@@ -184,8 +184,12 @@ func TestApplyLauncherStopAllOnShutdown(t *testing.T) {
 	}
 
 	var mu sync.Mutex
+	started := map[string]bool{}
 	stopped := map[string]bool{}
 	launch := func(ctx context.Context, _ ApplyLauncherConfig, sub catalog.Subscription) error {
+		mu.Lock()
+		started[sub.Name] = true
+		mu.Unlock()
 		<-ctx.Done()
 		mu.Lock()
 		stopped[sub.Name] = true
@@ -205,9 +209,13 @@ func TestApplyLauncherStopAllOnShutdown(t *testing.T) {
 		close(runDone)
 	}()
 
-	// Wait for all three workers to be live.
+	// Wait for all three workers to run. Being registered
+	// (ActiveSubscriptions) is not enough: a worker cancelled before it
+	// starts never calls LaunchFn (TestApplyLauncherStopBeforeStart).
 	if !waitFor(t, time.Second, func() bool {
-		return len(l.ActiveSubscriptions()) == 3
+		mu.Lock()
+		defer mu.Unlock()
+		return len(started) == 3
 	}) {
 		t.Fatalf("workers never converged; got %v", l.ActiveSubscriptions())
 	}

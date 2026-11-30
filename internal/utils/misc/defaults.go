@@ -1574,6 +1574,14 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextSuset,
 		Scope:   ScopeSession,
 	}))
+	// log_statement_stats (guc_tables.c, PGC_SUSET). check_log_stats also
+	// refuses it together with log_parser_stats, log_planner_stats or
+	// log_executor_stats, which goopg does not have. M0149-0080g.
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_statement_stats", Type: TypeBool, BootVal: "off",
+		Context: ContextSuset,
+		Scope:   ScopeSession | ScopeTransaction,
+	}))
 	// log_min_messages / log_error_verbosity (guc_tables.c, PGC_SUSET):
 	// registered with PG's option lists so a postgresql.conf or
 	// postgresql.auto.conf naming them — a pg_basebackup of a PG cluster

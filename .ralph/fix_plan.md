@@ -17096,6 +17096,13 @@ verify each at HEAD when the task starts.
   Movement: none — logical decoding — no plan instrument
   Parent: none
   - PG's ExtractReplicaIdentity \(heapam.c\) flattens the old row or key with toast\_flatten\_tuple, and logs the key when it has an out\-of\-line column even if the key did not change. goopg logs the stored tuple with its pointers: oldImage in tryApplyHOTUpdate and the oldTupleBytes sites in operators\_storage.go. pgoutput therefore reports an error, and replication on the slot stops, for an UPDATE or DELETE under REPLICA IDENTITY FULL whose old row has an out\-of\-line value, and for an out\-of\-line identity column. Covered by unit tests \(TestToastDecodeOldTuple, TestToastDecodeErrors\), not by a live run. These cases failed before M0149\-0080f too. The error is deliberate: 'u' there would match no row, so the change would be lost silently. Flatten when the old tuple is logged, in one helper for every site, and check which page locks are held while the value is read. Then remove the two errors in toast\_decode.go.
+- [ ] **M0149-0119 — a directly logged-in non-superuser gets superuser access: it can read any table** \(filed 2026\-12\-01 by M0149\-0080g; S2 — critical security hole, reproduced\)
+  Kind: impl
+  Movement: none — security — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-12\-01 \(S2, CRITICAL, REPRODUCED\) — OWNER PLACEMENT NEEDED, ahead of M0149\-0116.** Filed, not selected.
+  - Reproduced on a build of d5c30fe57: `CREATE ROLE d LOGIN; CREATE TABLE secret \(a int\); INSERT INTO secret VALUES \(42\)` as postgres. `psql \-U d \-c 'SELECT * FROM secret'` returns 42. After `SET ROLE d` the same query fails with "permission denied for table secret". \(tmp/suset\-probe.sh\)
+  - Cause, from reading the code: an empty connTx.NonSuperuserRole means "superuser", and only SET ROLE and SET SESSION AUTHORIZATION fill it, never a login. Only the table read and the superuser\-only settings were tested; every check that reads the field needs an audit. The settings check is fixed \(settingsRole, SetStartup\). PG: InitializeSessionUserId sets the role and its superuser status at connection start. First step: set the field from the catalog at login, as applySetSessionAuthorization does, treat other superuser roles correctly \(only the name postgres counts today\), and handle RESET and SET SESSION AUTHORIZATION DEFAULT. Also check is\_superuser, whether SET ROLE postgres needs membership \(not tested\), and test the change on the whole regress and TAP sets, because many tests log in directly. Related: currentDDLOwnerOID returns the bootstrap superuser for a role it cannot resolve \(M0149\-0116\).
 - [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
@@ -17487,11 +17494,16 @@ verify each at HEAD when the task starts.
   - A TOASTed non\-key column in a key\-only old tuple is now NULL; it used to be an error. These stay errors, because sending 'u' or a short value would lose data silently: an out\-of\-line value in a REPLICA IDENTITY FULL old row or an old key, an unchanged out\-of\-line identity column \(M0149\-0118\), an INSERT without chunks, and incomplete chunks.
   - Checked against a real PG 18.3 subscriber by checksum, 10 of 10 equal: compressed, external, bytea and jsonb values; unchanged values; one new value; a key change; DELETE; a 40\-row COPY; savepoints; a large insert; two\-phase; after a publisher restart. Streaming was checked on the wire: with the transaction still open, pg\_recvlogical had received 468,558 bytes, which matches 18 whole rows \(1 and 10 checked\). Every other subscription and pgoutput port that ran passes \(61\).
   Movement: yes — tap 001\_rep\_changes assertions 78/114→92/114 \(all-goopg 20→27, goopg→PG 20→27, PG→goopg 38\)
-- [ ] **M0149-0080g — goopg implements log\_statement\_stats \(QUERY STATISTICS\)**
+- [x] **M0149-0080g — goopg implements log\_statement\_stats \(QUERY STATISTICS\)**
   Kind: impl
   Parent: M0149-0080
   - Path\-to\-TAP: 001 "log\_statement\_stats in CONNECTION string had effect on publisher's walsender" \(assertion 26, both goopg\-publisher pairings; proven by the 2026\-11\-30 run\) ← the goopg publisher logs QUERY STATISTICS \(1 link\).
   - The GUC exists only in the generated table \(pg\_gucs\_gen.go:226\). PG: ResetUsage / ShowUsage in exec\_simple\_query and the extended\-protocol functions \(postgres.c\). The subscriber already sends the option and runs the search\_path query through the simple\-query path, so that query must log it on a walsender connection. Include the GUC check hooks \(log\_statement\_stats excludes log\_parser\_stats, log\_planner\_stats and log\_executor\_stats\).
+  - 2026\-12\-01 \(done\): statement\_usage.go ports ResetUsage / ShowUsage. A simple query \(a COPY FROM STDIN when its data ends\), Parse, Bind and Execute log QUERY / PARSE MESSAGE / BIND MESSAGE / EXECUTE MESSAGE STATISTICS, only on success and with the setting they started with. A private PG 18.3 server and goopg were asked the same questions and gave the same answers, except for the conflict with log\_parser\_stats and its siblings, which goopg does not have. The numbers, except elapsed time, cover the whole server process, because goopg runs every session in one process.
+  - Security: the parameter is superuser\-only, but two checks did not work for a direct login. Startup options were never checked, and SET read connTx.NonSuperuserRole, which is empty after any login. SetStartup now checks, with the hook installed first, and refuses the connection like PG \(FATAL 42501\). settingsRole uses the session user when no other role is set. This covers every superuser\-only parameter. The same empty field opens much more: M0149\-0119.
+  - Regress: 13 role and settings cases gave the same results on this build and at d5c30fe57 in the same batch. subscription \(118\), publication \(385\) and security\_label \(PASS\) are also the same alone. Cases that run together change each other's results, so the recorded numbers were measured one case at a time. publication 576→385 and create\_procedure 33→28 replace out\-of\-date records and are not credited to this task.
+  - TestApplyLauncherStopAllOnShutdown had been flaky since M0149\-0080e \(1 of 60 with \-race; 0 of 60 at 0eb30eb22\): it took a registered worker for a running one. It now waits for the workers to start \(400 of 400\). The product code was right.
+  Movement: yes — tap 001\_rep\_changes assertions 92/114→94/114 \(all-goopg 27→28, goopg→PG 27→28, PG→goopg 38\)
 - [ ] **M0149-0080h — REPLICA IDENTITY is lost at a restart** \(S2 — lost catalog state\)
   Kind: impl
   Parent: M0149-0080
@@ -17833,6 +17845,7 @@ verify each at HEAD when the task starts.
   - 2026\-11\-30 \(A/B, M0149\-0080d\): pg18\-B\-goopg\-A\-C, alternating runs. a207ebb9b \(before 0080b\) failed 1 of 4 and the 0080d tree failed 2 of 4, all with insert\_exists, so the bug is older than 0080b. With the earlier runs it is about 2 of 7 before 0080b and 4 of 6 after. That is too few to tell whether 0080b made it more frequent. UNRESOLVED: measure it again when working on this task. srsublsn is still not captured.
   - 2026\-11\-30 \(M0149\-0080e\): 022 passed once in the full port run. One pass does not settle either open question \(the cause, and the failure rate\).
   - 2026\-11\-30 \(M0149\-0080f\): 022 passed once more in a full port run. Both questions are still open.
+  - 2026\-12\-01 \(M0149\-0080g\): 022 failed again in the full port run, in the same pairing \(pg18\-B\-goopg\-A\-C\) and with the same insert\_exists loop. Both questions are still open; srsublsn is still not captured.
 - [ ] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none
