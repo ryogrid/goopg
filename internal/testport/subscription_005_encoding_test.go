@@ -52,7 +52,8 @@ func TestPort_Subscription005Encoding(t *testing.T) {
 
 // waitForSubscriptionSync is Cluster.pm's wait_for_subscription_sync(publisher,
 // appname): every table of the subscription is ready or synchronized on the
-// subscriber, then the publisher has caught up with appname.
+// subscriber, then the publisher has caught up with appname. With a nil
+// publisher, as in Cluster.pm, only the first wait is done.
 func waitForSubscriptionSync(t *testing.T, subscriber, publisher *tapnode.Node, appname string) {
 	t.Helper()
 	const q = "SELECT count(1) = 0 FROM pg_subscription_rel WHERE srsubstate NOT IN ('r', 's');"
@@ -67,6 +68,9 @@ func waitForSubscriptionSync(t *testing.T, subscriber, publisher *tapnode.Node, 
 		if len(errs) > 8 {
 			errs = errs[len(errs)-8:]
 		}
+		if publisher == nil {
+			t.Fatalf("timed out waiting for the subscriber to synchronize data: pg_subscription_rel %q; errors %q", st, errs)
+		}
 		ps, _, _ := publisher.PSQLExit("postgres", "SELECT application_name, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication")
 		sl, _, _ := publisher.PSQLExit("postgres", "SELECT slot_name, active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots")
 		cur, _, _ := publisher.PSQLExit("postgres", "SELECT pg_current_wal_lsn()")
@@ -80,7 +84,9 @@ func waitForSubscriptionSync(t *testing.T, subscriber, publisher *tapnode.Node, 
 		}
 		t.Fatalf("timed out waiting for subscriber to synchronize data; pg_subscription_rel: %q; subscriber log errors: %q", st, errs)
 	}
-	waitForSubCatchup(t, publisher, appname)
+	if publisher != nil {
+		waitForSubCatchup(t, publisher, appname)
+	}
 }
 
 func runSubscriptionEncoding(t *testing.T, nodePublisher, nodeSubscriber *tapnode.Node) {

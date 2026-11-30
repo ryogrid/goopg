@@ -17552,6 +17552,14 @@ verify each at HEAD when the task starts.
   Upstream: `postgres/src/test/subscription/t/004_sync.pl` — initial table synchronisation by tablesync workers.
   Current shortcut \(audit\): `TestPort_Subscription004Sync` simulates the initial COPY as a batch of INSERT messages applied in-process. There is no tablesync worker, no `copy_data`, no `pg_subscription_rel` state waits, no unique-violation-during-sync recovery, no REFRESH and no tablesync-slot cleanup check \(\~9 upstream\). No PG 18.3 variant.
   Likely prerequisites \(verify at start\): tablesync over libpq \(COPY from the publisher, `pg_subscription_rel` i→d→s→r states\), sync-worker error retry, tablesync slot / origin cleanup on DROP SUBSCRIPTION; overlap M0122-0014. Inventory row stays `port` until this closes.
+  - 2026-12-01 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription004SyncWire \(gated GOOPG\_TAP\_004\) has all 9 upstream assertions, in order, in three pairings. First run 13/27: all-goopg 2/9, PG→goopg 2/9, goopg→PG 9/9. Both goopg-subscriber pairings stop at the same wait \(0081a\). The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0081.
+  Movement: none — baseline 13/27; no product change
+- [ ] **M0149-0081a — pg_stat_subscription shows no subscriptions or workers**
+  Kind: impl
+  Parent: M0149-0081
+  - Path-to-TAP: 004 times out waiting for "SELECT pid IS NOT NULL FROM pg\_stat\_subscription WHERE subname = 'tap\_sub2' AND worker\_type = 'apply'" \(both goopg-subscriber pairings, after assertion 2; proven by the 2026-12-01 run\) ← pg\_stat\_subscription shows the running apply worker \(1 link\).
+  - Reproduced \(tmp/sub2-probe.sh\): two subscriptions are streaming and the view is empty. From reading the code: initdb/open.go creates the xlog.Subscribers registry, but only tests register workers in it.
+  - PG: pg\_stat\_subscription \(system\_views.sql\) is pg\_subscription LEFT JOIN pg\_stat\_get\_subscription\(NULL\) \(launcher.c\), so a subscription without a worker still has a row, with a NULL pid. worker\_type is apply, parallel apply or table synchronization; goopg has leader and tablesync. goopg declares every column as text, with empty strings for NULL. Check where the apply, table sync and parallel apply workers start and stop \(applylauncher.go, tablesync\_manager.go, the parallel apply workers\), that a worker's row goes away on every exit, the pg\_stat\_get\_subscription function, and a renamed subscription. Compare with a private PG 18.3.
 - [ ] **M0149-0082 — re-port subscription/t/026_stats.pl to the M0149 contract**
   Kind: impl
   Parent: none
