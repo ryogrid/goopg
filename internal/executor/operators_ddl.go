@@ -21937,8 +21937,13 @@ func resyncIndexHeapRow(ctx *Context, idx *catalog.Index) error {
 			})
 		}
 	}
+	// The new row goes to the heap the old one was stamped in. It always went
+	// to DefaultDBOid's, so in any other database an index lost its pg_index
+	// row here and was gone after a restart. CREATE INDEX runs this path, so
+	// that was every index it made there. M0149-0080h.
+	heapDBOid := tableCatalogHeapDBOid(ctx)
 	pgIndexRel := storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
+		DBOid:  heapDBOid,
 		RelOid: catalog.IndexRelationId,
 		Fork:   storage.MainFork,
 	}
@@ -21955,8 +21960,10 @@ func resyncIndexHeapRow(ctx *Context, idx *catalog.Index) error {
 	if err := insertPgIndexIndexrelidIndexEntry(ctx, idx.OID, resyncTID); err != nil {
 		return fmt.Errorf("pg_index_indexrelid_index resync: %w", err)
 	}
-	if err := mirrorTouchedCatalogsToPostgresDB(ctx); err != nil {
-		return fmt.Errorf("mirror catalogs to postgres db: %w", err)
+	if heapDBOid == catalog.DefaultDBOid {
+		if err := mirrorTouchedCatalogsToPostgresDB(ctx); err != nil {
+			return fmt.Errorf("mirror catalogs to postgres db: %w", err)
+		}
 	}
 	return nil
 }

@@ -4228,6 +4228,16 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		if recovered.physical && tbl.IsMatView {
 			tbl.IsPopulated = tr.RelIsPopulated
 		}
+		// Restore pg_class.relreplident: it fell back to DEFAULT at every
+		// restart, so UPDATE and DELETE on a published table without a
+		// primary key were refused. Only relations that can have a replica
+		// identity (ATExecReplicaIdentity's targets). M0149-0080h.
+		if recovered.physical && (tr.RelKind == "r" || tr.RelKind == "p" || tr.RelKind == "m") {
+			switch tr.RelReplIdent {
+			case "d", "f", "n", "i":
+				tbl.ReplicaIdentity = tr.RelReplIdent
+			}
+		}
 		// Restore storage parameters (fillfactor, autovacuum_*, and for
 		// views security_barrier/security_invoker/check_option) from the
 		// heap-persisted reloptions column — otherwise they silently
@@ -4644,6 +4654,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		indOption        []int16
 		isUnique         bool
 		isPrimary        bool
+		isReplIdent      bool
 		nullsNotDistinct bool
 		hasPred          bool
 		predText         string
@@ -4682,6 +4693,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 					indOption:        row.IndOption,
 					isUnique:         row.IndIsUnique,
 					isPrimary:        row.IndIsPrimary,
+					isReplIdent:      row.IndIsReplIdent,
 					nullsNotDistinct: row.IndNullsNotDistinct,
 					hasPred:          row.IndHasPred,
 					predText:         row.IndPred,
@@ -4794,10 +4806,13 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// without this they silently revert to defaults across every restart
 		// (M0119-0004 index-reloptions follow-up, sibling of loadUserTablesFromHeap's
 		// catalog.ApplyTableReloptions call for tables/views).
-		if ir.relOptions != "" {
-			if newIdx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+		if newIdx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+			if ir.relOptions != "" {
 				catalog.ApplyIndexReloptions(newIdx, ir.relOptions)
 			}
+			// REPLICA IDENTITY USING INDEX (pg_index.indisreplident).
+			// M0149-0080h.
+			newIdx.IsReplicaIdentity = pgIdx.isReplIdent
 		}
 	}
 	return nil

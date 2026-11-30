@@ -1,6 +1,6 @@
 # 0149-0080 — Re-port subscription/t/001\_rep\_changes.pl
 
-Status: in progress. 0080a to 0080g are done; 0080h is open.
+Status: in progress. 0080a to 0080h are done; 0080i is open.
 
 ## Why a re-port
 
@@ -15,14 +15,14 @@ passes still fails if it did not reach all 38.
 
 ## Assertions passed (of 38)
 
-| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | after 0080e | after 0080f | after 0080g | stops at |
-|---|---|---|---|---|---|---|---|---|---|
-| all-goopg | 0 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | replica identity lost at restart (0080h) |
-| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | 38 | 38 | 38 | nothing: complete in four runs |
-| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | replica identity lost at restart (0080h) |
+| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | after 0080e | after 0080f | after 0080g | after 0080h | still failing |
+|---|---|---|---|---|---|---|---|---|---|---|
+| all-goopg | 0 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | 37 | assertion 29, the empty-transaction DEBUG1 line (0080i) |
+| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | 38 | 38 | 38 | 38 | nothing: complete in five runs |
+| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | 37 | assertion 29, the empty-transaction DEBUG1 line (0080i) |
 
-Both goopg-publisher pairings reach 28 assertions, and all of those pass. The ones after the stop have not run, so
-more blockers may appear.
+All three pairings now reach all 38 assertions. Assertion 29 is the only one that fails, in both goopg-publisher
+pairings.
 
 ## 0080a — COPY FROM a table with no columns (done)
 
@@ -225,3 +225,22 @@ TestAlterSubscriptionRenamePermission, TestApplyWorkerKeepsApplyingAfterRename, 
 TestApplyLauncherRestartsOnParameterChange, TestApplyLauncherNameSwap, TestApplyLauncherStopBeforeStart. The
 permission rules were also checked through real sessions in two databases. With two servers, replication continued
 after a rename and after a subscriber restart.
+
+## 0080h — the replica identity and the indexes survive a restart (done)
+
+Two bugs, both reproduced before the fix:
+
+- The startup reload never read `pg_class.relreplident` or `pg_index.indisreplident`. ALTER TABLE had written both, but
+  every identity came back as DEFAULT. `DecodePGClassPhysicalRow` and `DecodePGIndexPhysicalRow` now decode them, and
+  the table and index loaders restore them.
+- `resyncIndexHeapRow` removed the old `pg_index` row from the session's database and always wrote the new one to the
+  default database. CREATE INDEX runs this function, so **in any other database every index it made, unique ones
+  included, was gone after a clean restart**. It dates from 29daeb725 (2026-08-04). The new row now goes to the same
+  database as the old one. Indexes already lost this way do not come back and have to be created again.
+
+Test: TestPort_ReplicaIdentitySurvivesRestart (durable harness). In the default database and another one, it covers
+FULL, NOTHING, DEFAULT and USING INDEX, with a switch between two indexes, a plain index and a refused duplicate key.
+It checks after two clean restarts and after a kill that follows more changes.
+
+Not covered: after a rolled-back ALTER, the value in memory stays changed until a restart (M0149-0121). A running
+standby does not refresh tables it already knows; that comes from reading the code and was not tested.

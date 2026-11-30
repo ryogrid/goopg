@@ -17096,6 +17096,30 @@ verify each at HEAD when the task starts.
   Movement: none — logical decoding — no plan instrument
   Parent: none
   - PG's ExtractReplicaIdentity \(heapam.c\) flattens the old row or key with toast\_flatten\_tuple, and logs the key when it has an out\-of\-line column even if the key did not change. goopg logs the stored tuple with its pointers: oldImage in tryApplyHOTUpdate and the oldTupleBytes sites in operators\_storage.go. pgoutput therefore reports an error, and replication on the slot stops, for an UPDATE or DELETE under REPLICA IDENTITY FULL whose old row has an out\-of\-line value, and for an out\-of\-line identity column. Covered by unit tests \(TestToastDecodeOldTuple, TestToastDecodeErrors\), not by a live run. These cases failed before M0149\-0080f too. The error is deliberate: 'u' there would match no row, so the change would be lost silently. Flatten when the old tuple is logged, in one helper for every site, and check which page locks are held while the value is read. Then remove the two errors in toast\_decode.go.
+- [ ] **M0149-0120 — after a clean shutdown the server can refuse to start: "early end of WAL"** \(filed 2026-12-01 by M0149-0080h; S2 — critical, reproduced\)
+  Kind: impl
+  Movement: none — durability — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 \(S2, CRITICAL, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced, intermittent: go test -count=3 -v -run TestPort\_RoutinesArePerDatabase ./internal/testport/ \(default harness, fast shutdown, then start\). The server exits with "wal replay: wal: early end of WAL: replay stopped at lsn 33562641 \(bad xlog total length: xl\_tot\_len=9\) but durable WAL continues at lsn 33570889". Every captured failure stopped at lsn 33562641.
+  - Older than M0149-0080b: a207ebb9b passed 1 of 4 runs. Three runs each: fedbeb288, 0eb30eb22 and 2e6c1be66 failed 2, 076eb4c13 failed 1, 3f70952ea failed 2. The start of the bug has not been found. Dropping and recreating a database, with or without a function in it, did not reproduce it \(one run each\). Do not use GOOPG\_WAL\_ALLOW\_EARLY\_END to hide it: it discards WAL.
+- [ ] **M0149-0121 — a rolled-back ALTER TABLE ... REPLICA IDENTITY stays in effect until a restart** \(filed 2026-12-01 by M0149-0080h\)
+  Kind: impl
+  Movement: none — correctness — no plan instrument
+  Parent: none
+  - Reproduced: after BEGIN; ALTER TABLE u REPLICA IDENTITY FULL; ROLLBACK, pg\_class shows f instead of i, and the indisreplident flag is cleared. The rows on disk are right, so a restart restores the old values. Same area as M0149-0105.
+- [ ] **M0149-0122 — CLUSTER and row-security state are lost at a restart** \(filed 2026-12-01 by M0149-0080h; possible S2 — the apply worker RLS check reads the lost flag\)
+  Kind: impl
+  Movement: none — durability — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced: after a clean restart pg\_index.indisclustered is false, relrowsecurity and relforcerowsecurity are false, and pg\_policy has no rows. The apply worker refuses a table with row security only while the flag is set \(applyworker\_privilege.go:115\), so that refusal is probably lost too \(not tested\). Policies are never enforced on scans anyway \(M0134-0163a\). Grants: M0146-0161.
+  - Also reproduced: in a database other than the default one, CLUSTER plain USING ix\_plain fails with: index "ix\_plain" for table "plain" does not exist.
+- [ ] **M0149-0123 — recovery ports 012 and 018 fail** \(filed 2026-12-01 by M0149-0080h\)
+  Kind: impl
+  Movement: none — filed only
+  Parent: none
+  - Same failures at a207ebb9b and 0ea86111b. 012, pg18-primary-goopg-standby: after promotion "function hs\_subxids is not unique", then "prepared transaction with identifier xact\_012\_1 does not exist". M0149-0015 is marked done, so this is a regression. 018, minimal and replica: "duplicate key value violates unique constraint ins\_trunc\_pkey" \(M0149-0006 is still open\). Start by bisecting both.
 - [ ] **M0149-0119 — a directly logged-in non-superuser gets superuser access: it can read any table** \(filed 2026\-12\-01 by M0149\-0080g; S2 — critical security hole, reproduced\)
   Kind: impl
   Movement: none — security — no plan instrument
@@ -17504,12 +17528,19 @@ verify each at HEAD when the task starts.
   - Regress: 13 role and settings cases gave the same results on this build and at d5c30fe57 in the same batch. subscription \(118\), publication \(385\) and security\_label \(PASS\) are also the same alone. Cases that run together change each other's results, so the recorded numbers were measured one case at a time. publication 576→385 and create\_procedure 33→28 replace out\-of\-date records and are not credited to this task.
   - TestApplyLauncherStopAllOnShutdown had been flaky since M0149\-0080e \(1 of 60 with \-race; 0 of 60 at 0eb30eb22\): it took a registered worker for a running one. It now waits for the workers to start \(400 of 400\). The product code was right.
   Movement: yes — tap 001\_rep\_changes assertions 92/114→94/114 \(all-goopg 27→28, goopg→PG 27→28, PG→goopg 38\)
-- [ ] **M0149-0080h — REPLICA IDENTITY is lost at a restart** \(S2 — lost catalog state\)
+- [x] **M0149-0080h — REPLICA IDENTITY is lost at a restart** \(S2 — lost catalog state\)
   Kind: impl
   Parent: M0149-0080
   - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED\) — the owner may raise its rank.** Filed as a proven child of the selected test \(precedent 0061k / 0061m / 0080c\).
   - Path\-to\-TAP: 001 `DELETE FROM tab\_ins WHERE a > 0` fails after the publisher restart, where both goopg\-publisher pairings stop after assertion 28 ← the replica identity survives a restart \(1 link\).
   - Reproduced on a scratch server: pg\_class.relreplident is f after ALTER TABLE ... REPLICA IDENTITY FULL and d after a clean restart. UPDATE and DELETE on a published table without a primary key are then refused: "cannot delete from table ... because it does not have a replica identity and publishes deletes". Check that the ALTER writes the pg\_class row and that the startup reload reads it, for FULL, NOTHING and USING INDEX \(pg\_index.indisreplident\), in every database, and after a crash.
+  - 2026-12-01 \(done\): two bugs. The reload never read pg\_class.relreplident or pg\_index.indisreplident. resyncIndexHeapRow \(since 29daeb725, 2026-08-04\) removed the old pg\_index row from the session database but wrote the new one to the default database, so in any other database every index made by CREATE INDEX, unique ones included, was gone after a clean restart. Both were reproduced and are fixed. Indexes already lost have to be created again. Test: TestPort\_ReplicaIdentitySurvivesRestart \(two databases, two clean restarts, a kill\).
+  Movement: yes — tap 001\_rep\_changes assertions 94/114→112/114 \(all-goopg 28→37, goopg→PG 28→37, PG→goopg 38\)
+- [ ] **M0149-0080i — a goopg publisher does not log that it skipped an empty transaction**
+  Kind: impl
+  Parent: M0149-0080
+  - Path-to-TAP: 001 assertion 29, "empty transaction is skipped" \(both goopg-publisher pairings; the only failure left, proven by the 2026-12-01 run\) ← pgoutput logs DEBUG1 "skipped replication of an empty transaction with XID: %u" \(1 link\).
+  - PG: pgoutput\_commit\_txn \(pgoutput.c:649\). Check the streamed and two-phase cases against PG, and that log\_min\_messages from the test reaches the walsender.
 - [ ] **M0149-0081 — re-port subscription/t/004_sync.pl to the M0149 contract**
   Kind: impl
   Parent: none
