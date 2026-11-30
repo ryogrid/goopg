@@ -81,6 +81,9 @@ func DecodeCopyTextRow(line []byte, cols []catalog.Column, nullStr string, timeZ
 // (CopyReadAttributesText splits on cstate->opts.delim[0], tab by default).
 // M0149-0006.
 func DecodeCopyTextRowDelim(line []byte, cols []catalog.Column, delim byte, nullStr string, timeZone string, dateOrder ...string) (Row, error) {
+	if len(cols) == 0 {
+		return decodeZeroColumnCopyRow(trimCopyLineCR(line))
+	}
 	fields, err := splitCopyTextFields(line, delim, nullStr)
 	if err != nil {
 		return nil, err
@@ -89,6 +92,21 @@ func DecodeCopyTextRowDelim(line []byte, cols []catalog.Column, delim byte, null
 		return nil, fmt.Errorf("COPY: row has %d fields, expected %d", len(fields), len(cols))
 	}
 	return datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
+}
+
+// errCopyExtraData is PG's error for input past the last expected column.
+var errCopyExtraData = errors.New("extra data after last expected column")
+
+// decodeZeroColumnCopyRow is the special case CopyReadAttributesText and
+// CopyReadAttributesCSV both start with (copyfromparse.c): a table with no
+// columns takes an empty line as a row and anything else is an error. The
+// field split sees one empty field there, so a subscription could not copy
+// such a table (001_rep_changes.pl tab_no_col). M0149-0080a.
+func decodeZeroColumnCopyRow(line []byte) (Row, error) {
+	if len(line) != 0 {
+		return nil, errCopyExtraData
+	}
+	return Row{}, nil
 }
 
 // datumsFromCopyFields converts already-split COPY fields into a Row

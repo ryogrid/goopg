@@ -495,6 +495,9 @@ func (c *CopyFromExecutor) PushLine(line []byte) error {
 		delim = '\t'
 	}
 	src, err := DecodeCopyTextRowDelim(line, c.listedColumns(), delim, c.format.nullStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
+	if errors.Is(err, errCopyExtraData) {
+		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: err.Error(), Context: c.copyContext()}
+	}
 	if err != nil {
 		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("COPY: %v", err), Context: c.copyContext()}
 	}

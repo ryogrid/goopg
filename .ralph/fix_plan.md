@@ -17374,7 +17374,7 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: M0149-0056
   - Observed in 035 after its last step: the worker restarts from the slot's confirmed position, re\-applies an already\-committed UPDATE whose old row is gone, installs the new row \(M0149\-0044c\), and then loops on update\_exists against that row. PG: replication origins \(replorigin\_session\_origin\_lsn\) skip transactions already applied; a missing row is the update\_missing / delete\_missing conflict, LOGged and skipped \(conflict.c, apply\_handle\_update\_internal\). Data\-correctness risk on any apply restart; not a 035 blocker.
-  - 2026\-11\-30: the origin\-progress half is now a proven blocker: 021 and 023 \(PG publisher → goopg subscriber, crash sections\) and 100\_bugs origin\-advance. M0149 descendants have item\-10 rank; the S2 escalation only asks the owner to raise it, so "awaiting placement" alone does not make it unselectable.
+  - 2026\-11\-30: the origin\-progress half is a proven blocker of 021 and 023 \(PG publisher → goopg subscriber, crash sections\) and 100\_bugs origin\-advance. The S2 gate above still applies: filed, not selected, until the owner places it. \(An earlier version of this note said inherited item\-10 rank made it selectable; that was wrong. Rank does not override an explicit owner gate.\)
   - > **ESCALATION 2026\-11\-27 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: after any apply error the goopg apply worker re\-applies transactions it had already committed \(no replication\-origin progress\), and an UPDATE whose row is gone installs the new row — duplicated or diverging subscriber data. Per S2 the owner places it in the banner.
 
 - [ ] **M0149-0080 — re-port subscription/t/001_rep_changes.pl to the M0149 contract**
@@ -17383,6 +17383,24 @@ verify each at HEAD when the task starts.
   Upstream: `postgres/src/test/subscription/t/001_rep_changes.pl` — the canonical publisher/subscriber logical-replication test.
   Current shortcut \(audit\): `TestPort_Subscription001RepChanges` drives pgoutput in-process \(`PgOutput` → `DecodeMessage` → `ApplyWorker`\) with hand-built tuples. There are no publisher/subscriber servers, no CREATE PUBLICATION / SUBSCRIPTION, and no walsender or libpq connection. It covers 3 operations against \~38 upstream assertions \(publication add/drop table, replica identity full, publish options, ALTER SUBSCRIPTION, `wal_level=minimal` subscriber restart, slot checks, …\). No PG 18.3 variant.
   Likely prerequisites \(verify at start\): the Tier 7 wire-apply substrate \(`internal/executor/applyworker.go`, `internal/postmaster/subscription_refresh.go`\); overlap M0122-0014 \(`Prerequisite: M0122-0014` where it covers a gap\). Inventory row stays `port` until this closes.
+  - 2026\-11\-30 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription001RepChangesWire \(gated GOOPG\_TAP\_001\) has all 38 upstream assertions, in order, on one publisher and one subscriber. First run: 0/38 all\-goopg, 0/38 PG→goopg, 9/38 goopg→PG. The shortcut func and its row stay until this closes \(re\-port rules 2 and 3\). Design doc 0149\-0080.
+- [x] **M0149-0080a — COPY FROM accepts rows for a table with no columns**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 initial wait\_for\_subscription\_sync \(tab\_no\_col\) ← COPY FROM zero\-column row \(1 link\).
+  - 2026\-11\-30 \(done\): decodeZeroColumnCopyRow, shared by the TEXT and CSV readers \(CopyReadAttributesText / CSV max\_fields <= 0\): an empty line is a row; anything else is 22P04 "extra data after last expected column". Test TestCopyFromZeroColumnTable. Regress copy / copy2 unchanged \(49 / 225\).
+  Movement: yes — tap 001\_rep\_changes assertions 9/114→41/114 \(all\-goopg 0→9, PG→goopg 0→23, goopg→PG 9→9, of 38 each\)
+- [ ] **M0149-0080c — the apply worker's cached column map goes stale after local DDL: the goopg server panics** \(S2 — crash; possible wrong\-column writes\)
+  Kind: impl
+  Parent: M0149-0080
+  - > **ESCALATION 2026\-11\-30 \(S2, server crash\) — the owner may raise its rank.** Filed as a proven child of the selected test \(precedent 0061k / 0061m\).
+  - Path\-to\-TAP: 001 "update works with dropped subscriber column" \(assertion 24\) ← the map is rebuilt after local DDL \(1 link\).
+  - Repro: `GOOPG_TAP_001=1 go test -run 'TestPort_Subscription001RepChangesWire/pg18-publisher' ./internal/testport/`. After the subscriber's `ALTER TABLE tab_mixed DROP COLUMN d`, the next replicated UPDATE panics: "index out of range \[3\] with length 3" at applyworker.go:1277, via applyUpdate \(:679\). It is in the apply goroutine, so the whole server dies.
+  - Cause: applyRel.localIdx / claimed / local are cached until the next Relation message. PG invalidates the entry on any relcache change \(logicalrep\_relmap\_invalidate\_cb → logicalrep\_rel\_open rebuilds attrmap\). Untested, from reading the code: DROP then ADD keeps the length, so a stale map could write to the wrong column. Test that case too.
+- [ ] **M0149-0080b — pg\_stat\_io counts walsender WAL reads**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 poll `sum(reads) > 0 … backend_type = 'walsender' AND object = 'wal'` ← the walsender counts and flushes its WAL reads \(1 link\). Both goopg\-publisher pairings time out there after assertion 9. PG: WALRead counts IOOBJECT\_WAL reads; the walsender flushes them \(pgstat\_flush\_io\).
 - [ ] **M0149-0081 — re-port subscription/t/004_sync.pl to the M0149 contract**
   Kind: impl
   Parent: none
