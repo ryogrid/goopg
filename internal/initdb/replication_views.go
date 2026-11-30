@@ -19,7 +19,9 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
 
@@ -371,6 +373,44 @@ func registerStatSubscriptionStatsView(cat *catalog.InMemory, ps *catalog.PubSub
 	return cat.RegisterVirtualTable(tbl)
 }
 
+// registerReplicationOriginStatusView installs
+// `pg_catalog.pg_replication_origin_status`: SELECT * FROM
+// pg_show_replication_origin_status() (system_views.sql, origin.c), one row
+// per origin with progress state. external_id is NULL when the origin is
+// gone, and a position without progress is 0/0, not NULL. M0149-0081b.
+func registerReplicationOriginStatusView(cat *catalog.InMemory, ps *catalog.PubSub, mgr *transam.Manager) error {
+	tbl := &catalog.Table{
+		Schema: "pg_catalog",
+		Name:   "pg_replication_origin_status",
+		Columns: []catalog.Column{
+			{Name: "local_id", Type: catalog.Type{Name: "oid"}},
+			{Name: "external_id", Type: catalog.Type{Name: "text"}},
+			{Name: "remote_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "local_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+		},
+		Virtual: true,
+	}
+	tbl.VirtualRows = func() [][]string {
+		if ps == nil || mgr == nil {
+			return nil
+		}
+		names := map[uint16]string{}
+		for _, sub := range ps.Subscriptions() {
+			names[executor.ReplOriginID(sub.OID)] = fmt.Sprintf("pg_%d", sub.OID)
+		}
+		var out [][]string
+		for _, st := range mgr.ReplOriginStates() {
+			name, ok := names[st.ID]
+			if !ok {
+				name = catalog.VirtualNull
+			}
+			out = append(out, []string{fmt.Sprintf("%d", st.ID), name, formatLSN(st.RemoteLSN), formatLSN(st.LocalLSN)})
+		}
+		return out
+	}
+	return cat.RegisterVirtualTable(tbl)
+}
+
 // registerReplicationSlotsView installs `pg_catalog.pg_replication_slots`
 // backed by the process-wide *wal.Slots registry. Renders both
 // physical and logical slots with the upstream PG 18.x column shape;
@@ -705,7 +745,7 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 		var out [][]string
 		for _, sub := range ps.Subscriptions() {
 			out = append(out, []string{
-				fmt.Sprintf("%d", sub.OID%65534+1),
+				fmt.Sprintf("%d", executor.ReplOriginID(sub.OID)),
 				fmt.Sprintf("pg_%d", sub.OID),
 			})
 		}

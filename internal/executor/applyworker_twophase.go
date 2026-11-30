@@ -31,7 +31,8 @@ type ApplyPreparedHooks interface {
 	PrepareApplyTransaction(tx transam.Transaction, gid string, dbOid uint32) error
 	// FinishPreparedApply commits or rolls back the prepared transaction
 	// gid (FinishPreparedTransaction); found is false when there is none.
-	FinishPreparedApply(gid string, commit bool) (found bool, err error)
+	// origin is the finishing session's replication origin state.
+	FinishPreparedApply(gid string, commit bool, origin transam.TxnOrigin) (found bool, err error)
 	// PreparedExists reports a prepared transaction gid (LookupGXact).
 	PreparedExists(gid string) bool
 }
@@ -117,7 +118,10 @@ func (w *ApplyWorker) applyFinishPrepared(m *xlog.DecodedMessage, commit bool) e
 	if w.prepared == nil {
 		return nil
 	}
-	found, err := w.prepared.FinishPreparedApply(gid, commit)
+	// replorigin_session_origin_lsn / _timestamp name the remote COMMIT or
+	// ROLLBACK PREPARED. M0149-0081b.
+	found, err := w.prepared.FinishPreparedApply(gid, commit,
+		transam.TxnOrigin{ID: w.replOrigin(), LSN: m.EndLSN, Time: int64(m.CommitTime)})
 	if err != nil {
 		return err
 	}

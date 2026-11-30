@@ -1461,6 +1461,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// written.
 		stopTime := xlog.TimestampTzNow()
 		finishedPrepared := false
+		// The replication origin whose changes the transaction applies.
+		var origin transam.TxnOrigin
 		var finishedSubs []storage.TransactionID
 		var abortSubs []storage.TransactionID
 		switch kind {
@@ -1492,7 +1494,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// replication origin in the commit record (XACT_XINFO_HAS_ORIGIN
 			// + XLOG_INCLUDE_ORIGIN), which pgoutput's origin = none filters
 			// on. M0149-0062a.
-			origin, _ := txnMgr.TxnOriginOfXID(xid)
+			origin, _ = txnMgr.TxnOriginOfXID(xid)
 			commitSubs := txnMgr.SubxidsOf(xid, true)
 			if twoPhase {
 				commitSubs = mergeSubxids(prepEntry.Subxacts, commitSubs)
@@ -1532,6 +1534,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// A prepared transaction finishes with ABORT PREPARED.
 			if prepEntry, ok := txnMgr.TakeTwoPhaseEntry(xid); ok {
 				finishedPrepared = true
+				// Only ROLLBACK PREPARED advances the origin. Any other abort
+				// is a failed apply, whose changes must be sent again
+				// (start_apply resets the origin first). M0149-0081b.
+				origin, _ = txnMgr.TxnOriginOfXID(xid)
 				finishedSubs = mergeSubxids(prepEntry.Subxacts, txnMgr.SubxidsOf(xid, false))
 				payload, perr = xlog.EncodeXactAbortPreparedPGAt(stopTime, xid, finishedSubs, txnMgr.PendingAbortRelDeletes(xid))
 			} else {
@@ -1604,6 +1610,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 					time.Sleep(200 * time.Microsecond)
 				}
 			}
+		}
+		// replorigin_session_advance(replorigin_session_origin_lsn,
+		// XactLastRecEnd). M0149-0081b.
+		if origin.ID != 0 {
+			txnMgr.AdvanceReplOrigin(origin.ID, origin.LSN, endLSN)
 		}
 		// Persist commit/abort status in clog (M0030-0007). Non-fatal: the
 		// WAL XactCommit record is the primary durability mechanism (or, for
@@ -2717,6 +2728,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_subscription_rel reload: %w", err)
+	}
+	if err := registerReplicationOriginStatusView(cat, pubsub, txnMgr); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
 	}
 	if err := registerPublicationViews(cat, pubsub); err != nil {
 		_ = pool.Close()

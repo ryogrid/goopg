@@ -1,6 +1,8 @@
 package initdb
 
 import (
+	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/access/transam"
 	"time"
 	"strings"
 	"fmt"
@@ -411,6 +413,50 @@ func TestStatSubscriptionJoinsWorkers(t *testing.T) {
 		subs.Unregister(w)
 	}
 	check("workers gone", []string{oidA, "sub_a", null, null, null, null, null, null, null, null, null}, idleB)
+}
+
+// TestReplicationOriginStatusView pins pg_show_replication_origin_status: a
+// row for each origin with progress state, 0/0 (not NULL) before any
+// progress, a NULL name once the origin is gone, and no row for a
+// subscription whose worker never started. M0149-0081b.
+func TestReplicationOriginStatusView(t *testing.T) {
+	cat := catalog.NewInMemory()
+	ps := catalog.NewPubSub()
+	mgr := transam.NewManager()
+	if err := registerReplicationOriginStatusView(cat, ps, mgr); err != nil {
+		t.Fatal(err)
+	}
+	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: "pg_catalog", Name: "pg_replication_origin_status"})
+	if !ok {
+		t.Fatal("pg_replication_origin_status not registered")
+	}
+	sub, err := ps.CreateSubscription("s", "host=remote", []string{"p1"}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tbl.VirtualRows(); len(got) != 0 {
+		t.Fatalf("no worker has started: %q", got)
+	}
+	id := executor.ReplOriginID(sub.OID)
+	check := func(when, want string) {
+		t.Helper()
+		rows := tbl.VirtualRows()
+		if len(rows) != 1 || strings.Join(rows[0], "|") != want {
+			t.Errorf("%s: %q, want %q", when, rows, want)
+		}
+	}
+	mgr.SetupReplOrigin(id)
+	check("set up", fmt.Sprintf("%d|pg_%d|0/0|0/0", id, sub.OID))
+	mgr.AdvanceReplOrigin(id, 0x1A0, 0x2B0)
+	check("advanced", fmt.Sprintf("%d|pg_%d|0/1A0|0/2B0", id, sub.OID))
+	if err := ps.DropSubscription("s"); err != nil {
+		t.Fatal(err)
+	}
+	check("origin gone", fmt.Sprintf("%d|%s|0/1A0|0/2B0", id, catalog.VirtualNull))
+	mgr.DropReplOrigin(id)
+	if got := tbl.VirtualRows(); len(got) != 0 {
+		t.Errorf("after the drop: %q", got)
+	}
 }
 
 // TestStatSubscriptionStatsRendersPerSubscription confirms

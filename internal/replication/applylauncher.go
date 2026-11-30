@@ -417,6 +417,7 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	apply := executor.NewApplyWorker(applyWorkerCatalog(cfg.Catalog, sub.DBOid), cfg.Pool, cfg.TxnMgr)
 	apply.SetSubscriptionContext(cfg.PubSub, sub.OID)
 	apply.SetLogger(cfg.Logger)
+	apply.SetupReplOrigin()
 	// streaming = parallel: parallel apply workers, sized by the
 	// subscriber's GUCs. M0149-0063c.
 	apply.SetStreamingParallel(sub.StreamingMode() == "parallel")

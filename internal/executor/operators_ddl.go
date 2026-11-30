@@ -1752,6 +1752,11 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 	if err := syncSubscriptionRow(o.ctx, dropOID, nil); err != nil {
 		return fmt.Errorf("pg_subscription heap delete: %w", err)
 	}
+	// replorigin_drop_by_name("pg_<subid>"). A failed DROP keeps the
+	// origin's progress. M0149-0081b.
+	if o.ctx.TxnMgr != nil {
+		o.ctx.TxnMgr.DropReplOrigin(ReplOriginID(dropOID))
+	}
 	if o.ctx.OnSubscriptionChange != nil {
 		o.ctx.OnSubscriptionChange()
 	}

@@ -415,7 +415,7 @@ func (f *fakePreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid 
 	f.prepared[gid] = tx
 	return nil
 }
-func (f *fakePreparedHooks) FinishPreparedApply(gid string, commit bool) (bool, error) {
+func (f *fakePreparedHooks) FinishPreparedApply(gid string, commit bool, _ transam.TxnOrigin) (bool, error) {
 	tx, ok := f.prepared[gid]
 	if !ok {
 		return false, nil

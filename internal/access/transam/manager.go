@@ -67,6 +67,8 @@ type Manager struct {
 
 	// commitTs is the track_commit_timestamp store (commit_ts.go).
 	commitTs commitTsStore
+	// replOrigins is replication origin progress (replorigin.go).
+	replOrigins replOriginStore
 
 	abortedMu   sync.RWMutex
 	abortedXIDs []storage.TransactionID
@@ -725,6 +727,11 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	ns.isolation = old.isolation
 	ns.pinnedSnap.Store(old.pinnedSnap.Load())
 	// ns.inTxn already 1 from the CAS above.
+	// A prepared transaction has no origin of its own: the session that
+	// finishes it supplies one. Left on the released slot, it would go to
+	// whichever transaction uses the slot next, even a local one.
+	// M0149-0081b.
+	m.clearTxnOrigin(tx.Handle)
 	// Release the originating backend's slot so it can begin new transactions.
 	old.xid.Store(0)
 	old.firstSnap = nil

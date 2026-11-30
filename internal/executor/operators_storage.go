@@ -2761,14 +2761,16 @@ func dmlPrivilegePermitted(ctx *Context, tbl *catalog.Table, priv string) bool {
 // publicRevokedCatalogs are the system tables PG's initdb strips PUBLIC's
 // SELECT from: pg_authid (initdb.c setup_auth), pg_largeobject
 // (setup_privileges), and system_views.sql's REVOKE ALL ... FROM public on
-// pg_statistic, pg_statistic_ext_data, pg_user_mapping and pg_subscription.
+// pg_statistic, pg_statistic_ext_data, pg_user_mapping, pg_subscription and
+// the view pg_replication_origin_status.
 var publicRevokedCatalogs = map[uint32]bool{
-	1260: true, // pg_authid
-	2613: true, // pg_largeobject
-	2619: true, // pg_statistic
-	3429: true, // pg_statistic_ext_data
-	1418: true, // pg_user_mapping
-	6100: true, // pg_subscription
+	1260:  true, // pg_authid
+	2613:  true, // pg_largeobject
+	2619:  true, // pg_statistic
+	3429:  true, // pg_statistic_ext_data
+	1418:  true, // pg_user_mapping
+	6100:  true, // pg_subscription
+	12343: true, // pg_replication_origin_status
 }
 
 // publicRevokedCatalogNames covers the same catalogs by name: some are
@@ -2776,6 +2778,7 @@ var publicRevokedCatalogs = map[uint32]bool{
 var publicRevokedCatalogNames = map[string]bool{
 	"pg_authid": true, "pg_largeobject": true, "pg_statistic": true,
 	"pg_statistic_ext_data": true, "pg_user_mapping": true, "pg_subscription": true,
+	"pg_replication_origin_status": true,
 }
 
 func isPublicRevokedCatalog(tbl *catalog.Table) bool {
@@ -2787,6 +2790,30 @@ func isPublicRevokedCatalog(tbl *catalog.Table) bool {
 	}
 	return (tbl.OID == 0 || catalog.IsSystemRelation(tbl.OID)) &&
 		strings.EqualFold(tbl.Schema, "pg_catalog") && publicRevokedCatalogNames[strings.ToLower(tbl.Name)]
+}
+
+// procOIDShowReplicationOriginStatus is pg_show_replication_origin_status.
+const procOIDShowReplicationOriginStatus = 6014
+
+// checkVirtualViewFunction checks EXECUTE on the function that
+// pg_replication_origin_status selects from. PG checks it for the calling
+// role after SELECT on the view, and system_functions.sql revokes it from
+// PUBLIC, so pg_read_all_data alone is not enough to read the view.
+// M0149-0081b.
+func checkVirtualViewFunction(ctx *Context, tbl *catalog.Table) error {
+	if ctx == nil || tbl.Name != "pg_replication_origin_status" || !isPublicRevokedCatalog(tbl) {
+		return nil
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return &ExecError{Code: "XX000", Message: "pg_replication_origin_status: catalog unavailable"}
+	}
+	obj := aclObject{owner: catalog.BootstrapSuperuserOID, aclText: im.ProcACLText(procOIDShowReplicationOriginStatus),
+		letters: "X", defaultOwner: "X"}
+	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'X', false}}) {
+		return &ExecError{Code: "42501", Message: "permission denied for function pg_show_replication_origin_status"}
+	}
+	return nil
 }
 
 // roleOIDPgReadAllData is ROLE_PG_READ_ALL_DATA.

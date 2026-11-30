@@ -18,6 +18,8 @@ func TestPublicRevokedCatalogs(t *testing.T) {
 		{&catalog.Table{OID: 2613, Schema: "pg_catalog", Name: "pg_largeobject"}, true},
 		{&catalog.Table{OID: 1260, Schema: "pg_catalog", Name: "pg_authid"}, true},
 		{&catalog.Table{Schema: "pg_catalog", Name: "pg_authid"}, true}, // virtual, no OID
+		{&catalog.Table{OID: 12343, Schema: "pg_catalog", Name: "pg_replication_origin_status"}, true},
+		{&catalog.Table{Schema: "pg_catalog", Name: "pg_replication_origin_status"}, true},
 		{&catalog.Table{OID: 1259, Schema: "pg_catalog", Name: "pg_class"}, false},
 		{&catalog.Table{Schema: "pg_catalog", Name: "pg_roles"}, false},
 		{&catalog.Table{OID: 16384, Schema: "public", Name: "pg_authid"}, false}, // a user table of that name

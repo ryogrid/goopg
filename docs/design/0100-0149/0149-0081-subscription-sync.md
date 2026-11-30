@@ -1,6 +1,6 @@
 # 0149-0081 — Re-port subscription/t/004\_sync.pl
 
-Status: in progress. 0081a is done; 0081b is open.
+Status: in progress. 0081a and 0081b are done, and all 27 assertions pass. The port still has to replace the shortcut.
 
 ## Why a re-port
 
@@ -30,13 +30,13 @@ not reach all 9. `waitForSubscriptionSync` now accepts a nil publisher and then 
 
 ## Assertions passed (of 9)
 
-| pairing | first run | after 0081a | stops at |
-|---|---|---|---|
-| all-goopg | 2 | 8 | `pg_replication_origin_status` does not exist (0081b) |
-| PG 18.3 publisher → goopg subscriber | 2 | 8 | `pg_replication_origin_status` does not exist (0081b) |
-| goopg publisher → PG 18.3 subscriber | 9 | 9 | nothing: complete in two runs |
+| pairing | first run | after 0081a | after 0081b | still failing |
+|---|---|---|---|---|
+| all-goopg | 2 | 8 | 9 | nothing |
+| PG 18.3 publisher → goopg subscriber | 2 | 8 | 9 | nothing |
+| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | nothing |
 
-That is 25 of 27, up from 13. Only assertion 9 is left, in both goopg-subscriber pairings.
+After 0081b, three runs in a row passed all 27 assertions.
 
 ## 0081a — pg\_stat\_subscription shows subscriptions and workers (done)
 
@@ -66,7 +66,38 @@ probe did not catch a worker before its first message.
 Tests: TestStatSubscriptionJoinsWorkers, TestLogicalReceiverWorkerStat, TestLogicalReceiverUpdatesStat and
 TestParallelWorkerHook. They and the worker tests around them pass with `-race`.
 
-## 0081b — pg\_replication\_origin\_status (open)
+## 0081b — pg\_replication\_origin\_status (done)
 
-Assertion 9 reads this view after the subscriptions are dropped, and goopg does not have it. PG defines it as `SELECT *
-FROM pg_show_replication_origin_status()` (`system_views.sql`, `origin.c`) and revokes it from public.
+goopg had no origin progress to show: only commit records carried the origin's position. `transam/replorigin.go` now
+keeps PG's `replication_states`, in memory, and the view shows them:
+
+- **Setup:** starting an apply worker makes the origin's entry at `0/0` (`replorigin_session_setup`). The entry stays
+  while the worker is stopped. A subscription whose worker never started has none.
+- **Progress:** it moves when the record of a commit, PREPARE, COMMIT PREPARED or ROLLBACK PREPARED has been written
+  (`replorigin_session_advance`). `remote_lsn` is the end of the remote transaction and `local_lsn` the end of that
+  local record. Neither moves backwards. Any other abort is a failed apply, whose changes must be sent again, so it
+  never moves them; `start_apply` resets the origin first for the same reason.
+- **Finishing a prepared transaction:** the session that finishes it supplies the origin. `FinishPreparedApply` now
+  takes it.
+- **DROP SUBSCRIPTION** removes the entry once the drop can no longer fail. A worker that starts during the drop removes
+  an entry it has just made if its subscription is gone.
+- **Permissions:** SELECT on the view is revoked from PUBLIC, and so is EXECUTE on `pg_show_replication_origin_status`,
+  which PG checks next. `pg_read_all_data` passes only the first check.
+
+This also fixed a bug. `DetachToDedicatedSlot`, which parks a prepared transaction, left the origin on the released
+transaction slot. The next transaction in that slot, even a local one, could commit with the subscription's origin. An
+`origin = none` subscriber would then skip that transaction, and it would now also have moved the origin's progress.
+
+`tmp/origin-probe.sh` ran the same steps with goopg and a private PG 18.3 as the subscriber: start, inserts, local
+inserts, PREPARE, COMMIT and ROLLBACK PREPARED, a failed apply and its retry, DISABLE and DROP. The positions moved or
+stayed the same in every step, and `remote_lsn` was exactly the publisher's commit end. `tmp/origin-perm2.sh` compared
+the permissions, with one difference: goopg does not record a GRANT EXECUTE on a built-in function, so it still refuses.
+
+Progress is **not** kept across a restart, and it is not used to choose where streaming starts. PG does both
+(`pg_logical/replorigin_checkpoint`, commit record redo, `replorigin_session_get_progress`). Using it to start
+streaming is part of M0149-0056d, which is owner-gated. Table sync origins are not shown: in goopg, the copy commits
+under a temporary id without a name.
+
+Tests: TestReplOriginProgress, TestDetachClearsTxnOrigin (it fails without the fix), TestApplyWorkerSetupReplOrigin,
+TestReplicationOriginStatusView and TestPublicRevokedCatalogs. TestPort_ReplicationOriginStatus checks the same steps
+and the two permission errors on real goopg servers.

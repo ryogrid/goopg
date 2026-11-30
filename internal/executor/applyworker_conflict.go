@@ -212,9 +212,26 @@ func (w *ApplyWorker) replOrigin() uint16 {
 	if !ok || sub == nil {
 		return 0
 	}
-	id := uint16(sub.OID%65534) + 1
+	id := ReplOriginID(sub.OID)
 	replOriginNames.Store(id, fmt.Sprintf("pg_%d", sub.OID))
 	return id
+}
+
+// ReplOriginID is the id of a subscription's replication origin.
+func ReplOriginID(subOID uint32) uint16 { return uint16(subOID%65534) + 1 }
+
+// SetupReplOrigin is run_apply_worker's replorigin_session_setup: the
+// worker's origin gets its progress entry, which stays until DROP
+// SUBSCRIPTION. DROP removes the subscription before the entry, so an entry
+// made after the subscription has gone is removed here. M0149-0081b.
+func (w *ApplyWorker) SetupReplOrigin() {
+	id := w.replOrigin()
+	if id == 0 || w.txnMgr == nil || !w.txnMgr.SetupReplOrigin(id) {
+		return
+	}
+	if w.replOrigin() == 0 {
+		w.txnMgr.DropReplOrigin(id)
+	}
 }
 
 // replOriginNames maps a replication origin id to its name

@@ -53,9 +53,14 @@ func (h applyPreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid 
 	if s.preparedXacts.has(gid) {
 		return &executor.ExecError{Code: "42710", Message: "transaction identifier \"" + gid + "\" is already in use"}
 	}
-	xid, _, err := s.writePrepareRecord(tx, gid, dbOid, 10 /* BOOTSTRAP_SUPERUSERID: the apply worker's role */)
+	xid, end, err := s.writePrepareRecord(tx, gid, dbOid, 10 /* BOOTSTRAP_SUPERUSERID: the apply worker's role */)
 	if err != nil {
 		return err
+	}
+	// EndPrepare: replorigin_session_advance(replorigin_session_origin_lsn,
+	// gxact->prepare_end_lsn). M0149-0081b.
+	if origin, ok := s.cfg.TxnMgr.TxnOriginOfXID(xid); ok {
+		s.cfg.TxnMgr.AdvanceReplOrigin(origin.ID, origin.LSN, end)
 	}
 	newTx, err := s.cfg.TxnMgr.DetachToDedicatedSlot(tx)
 	if err != nil {
@@ -68,11 +73,17 @@ func (h applyPreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid 
 }
 
 // FinishPreparedApply is FinishPreparedTransaction for gid.
-func (h applyPreparedHooks) FinishPreparedApply(gid string, commit bool) (bool, error) {
+func (h applyPreparedHooks) FinishPreparedApply(gid string, commit bool, origin transam.TxnOrigin) (bool, error) {
 	s := h.s
 	rp, ok := s.preparedXacts.takeRecovered(gid)
 	if !ok {
 		return false, nil
+	}
+	// The finishing session's origin, which its record advances
+	// (RecordTransactionCommitPrepared / RecordTransactionAbortPrepared).
+	if origin.ID != 0 {
+		s.cfg.TxnMgr.SetTxnOrigin(rp.Tx, origin.ID)
+		s.cfg.TxnMgr.SetTxnOriginProgress(rp.Tx, origin.LSN, origin.Time)
 	}
 	var err error
 	if commit {
