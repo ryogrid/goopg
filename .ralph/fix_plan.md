@@ -17041,6 +17041,7 @@ verify each at HEAD when the task starts.
   Movement: none — catalog view field — no plan instrument
   Parent: none
   - `SELECT pg_create_logical_replication_slot('testslot', 'pgoutput')` run in database d1 → `pg_replication_slots.database` is empty. PG records MyDatabaseId \(ReplicationSlotCreate with SlotIsLogical → slot.data.database\) and shows the database's name. Decoding still works on goopg, so this is a visibility gap. Check whether the walsender then filters changes by the slot's database.
+  - 2026\-11\-30 \(M0149\-0080e\): `SELECT slot\_name FROM pg\_create\_logical\_replication\_slot\('s', 'pgoutput'\)` fails with "column "slot\_name" does not exist". PG exposes the function's OUT columns there.
 - [ ] **M0149-0110 — the apply worker takes no table lock, so concurrent DDL can change a table while a change is being applied** \(filed 2026\-11\-30 by M0149\-0080c; nearby, not worked\)
   Kind: impl
   Movement: none — concurrency correctness — no plan instrument
@@ -17072,6 +17073,24 @@ verify each at HEAD when the task starts.
   Movement: none — GUC parity — no plan instrument
   Parent: none
   - `autovacuum\_naptime = 1s` in postgresql.conf stops the server from starting: "variable does not accept unit". PG declares it GUC\_UNIT\_S, but defaults.go:1277 sets no Unit; check its neighbours too. `SHOW data\_directory` fails with "unrecognized configuration parameter".
+- [ ] **M0149-0115 — a publication created outside the default database is gone after a restart** \(filed 2026\-11\-30 by M0149\-0080e; S2 — lost catalog object, reproduced\)
+  Kind: impl
+  Movement: none — durability — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED at 51aeddd6e\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced on an unmodified build: CREATE DATABASE pub2; in pub2, CREATE PUBLICATION p FOR TABLE t. pg\_publication there lists p before a clean restart and is empty after it. A subscription to it stays READY but no longer replicates: the slot is inactive, there is no walsender, and nothing is logged. The lost publication probably causes that, but the link is not proven. With publisher and subscriber in default databases, replication resumed after a subscriber restart; a publisher restart was not tested there. First step: how the startup reload reads pg\_publication for each database.
+- [ ] **M0149-0116 — any role can alter or drop any subscription** \(filed 2026\-11\-30 by M0149\-0080e; S2 — missing permission checks, reproduced\)
+  Kind: impl
+  Movement: none — security — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced on a live server: a LOGIN role that does not own the subscription ran SET \(binary\), SKIP, SET PUBLICATION, ENABLE, DISABLE, SET \(slot\_name = NONE\), OWNER TO itself, and DROP SUBSCRIPTION, all without an error. RENAME TO and CONNECTION are fixed \(checkSubscriptionOwner\). ADD / DROP / REFRESH PUBLICATION were not probed; from reading, they have no check either. PG: AlterSubscription and DropSubscription need object\_ownercheck; AlterSubscriptionOwner also needs the right to SET ROLE to the new owner and CREATE on the database. password\_required is not modelled. The existing checkCommentObjectOwnerOID helper is not a safe model: it skips its check when the catalog is wrapped, and ignores inherited membership. currentDDLOwnerOID returns the bootstrap superuser for a role it cannot resolve \(from reading; not reproduced\); check that as well.
+- [ ] **M0149-0117 — a failed DROP SUBSCRIPTION restores the subscription without its table sync state** \(filed 2026\-11\-30 by M0149\-0080e; possible S2 — lost changes, NOT reproduced\)
+  Kind: impl
+  Movement: none — correctness — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-30 \(possible S2, from reading the code\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - execDropSubscription drops the registry entry and its pg\_subscription\_rel rows before it drops the publisher slot. When the slot drop fails, CreateSubscriptionDuringRecovery restores only the entry. The worker would then find no row for any table and skip every change while still confirming it. PG rolls the whole command back. First step: reproduce it with an unreachable publisher.
 - [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
@@ -17445,11 +17464,15 @@ verify each at HEAD when the task starts.
   - QUERY STATISTICS needed one more part of libpqrcv\_connect: replication commands do not go through exec\_simple\_query, so PG logs it for ALWAYS\_SECURE\_SEARCH\_PATH\_SQL, which goopg never sent. Sending it exposed a goopg bug: table sync named public tables without a schema, so no table synced \(PG→goopg fell to 0/38\). publisherRelName now always sends the publisher's schema and name \(quote\_qualified\_identifier\).
   - Results: 001 assertions, all\-goopg 20, PG→goopg 32 \(was 25\), goopg→PG 20. Every assertion reached passes. Regress subscription 121→119 mismatch lines. All other subscription and pgoutput ports pass except 022 \(0069a\). One earlier 001 run crashed the goopg publisher \(M0149\-0113\).
   Movement: yes — tap 001\_rep\_changes assertions 65/114→72/114 \(PG→goopg 25→32\); regress subscription 121→119
-- [ ] **M0149-0080e — ALTER SUBSCRIPTION … RENAME TO is accepted but does nothing**
+- [x] **M0149-0080e — ALTER SUBSCRIPTION … RENAME TO is accepted but does nothing**
   - 2026\-11\-30: now reached. PG→goopg stops at "renaming SUBSCRIPTION" after assertion 32.
   Kind: impl
   Parent: M0149-0080
   - Path\-to\-TAP: 001 "check restart on rename" ← the subscription is renamed and its worker restarts under the new name \(1 link\). Not reached by a run yet. Probed: it also parses to CompatNoopStmt, so the .pl's poll for tap\_sub\_renamed cannot succeed. PG: RenameObjectStmt → AlterObjectRename\_internal on pg\_subscription.
+  - 2026\-11\-30 \(done\): AlterSubscriptionRenameStmt renames the registry entry and rewrites the pg\_subscription row; the OID, slot name and pg\_subscription\_rel rows stay. Sync state, apply workers, table syncs, retry timers and the launcher's workers are now keyed by subscription OID, as in PG. Keyed by name, a rename had three failure modes, found by reading the code: \(1\) until its restart the worker found no pg\_subscription\_rel row and skipped changes whose commits it still confirmed, which loses rows; \(2\) it fell back to the bootstrap superuser as the owner; \(3\) a table sync renamed between its commit and its state update copied every row again. Each has a test. remoteParamsChanged now compares the name too.
+  - The regress case exposed a missing permission check \(119→130\): a non\-owner could rename any subscription. RENAME TO now makes AlterObjectRename\_internal's checks \(owner's privileges, then CREATE on the database, before the new name is checked\). CONNECTION, which M0149\-0080d had made effective without an ownership check, now checks ownership too. Checked through real sessions in two databases. The other commands are still open: M0149\-0116.
+  - Also fixed: StopWorker waited forever for a worker that was removed before it started. Two parser tests had pinned the no\-op; one, left without any case, was removed. On two scratch servers, streaming continued after the rename and after a subscriber restart, the slot kept its old name, and DROP left nothing behind.
+  Movement: yes — tap 001\_rep\_changes assertions 72/114→78/114 \(PG→goopg 32→38, complete: 38/38 in both runs\); regress subscription 119→118
 - [ ] **M0149-0080f — a goopg publisher sends an externally TOASTed value**
   Kind: impl
   Parent: M0149-0080
@@ -17788,6 +17811,7 @@ verify each at HEAD when the task starts.
   - Do NOT just switch to pg\_current\_wal\_insert\_lsn\(\): a commit between the snapshot and the LSN read would be skipped by both the copy and the stream \(silent data loss\). PG: BEGIN READ ONLY REPEATABLE READ, then walrcv\_create\_slot\(CRS\_USE\_SNAPSHOT\), whose consistent point is origin\_startpos \(tablesync.c:1470\-1588\). Check the goopg publisher's USE\_SNAPSHOT support as well.
   - 2026\-11\-30 \(seen again, during M0149\-0080b\): pg18\-B\-goopg\-A\-C failed the same way, with insert\_exists on tab\_full from remote transaction 758; the other two cascades passed. Node C's publisher is PG, so the new goopg read path is not on that link. goopg node A feeds B, so one run cannot show whether the failure rate changed. srsublsn was not captured.
   - 2026\-11\-30 \(A/B, M0149\-0080d\): pg18\-B\-goopg\-A\-C, alternating runs. a207ebb9b \(before 0080b\) failed 1 of 4 and the 0080d tree failed 2 of 4, all with insert\_exists, so the bug is older than 0080b. With the earlier runs it is about 2 of 7 before 0080b and 4 of 6 after. That is too few to tell whether 0080b made it more frequent. UNRESOLVED: measure it again when working on this task. srsublsn is still not captured.
+  - 2026\-11\-30 \(M0149\-0080e\): 022 passed once in the full port run. One pass does not settle either open question \(the cause, and the failure rate\).
 - [ ] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none

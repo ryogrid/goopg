@@ -4242,7 +4242,7 @@ func reloadSubscriptionRelsFromHeap(mgr *storage.Manager, pubsub *catalog.PubSub
 			if !ok || catalog.NamespaceDBOid(sub.DBOid) != heapDBOid {
 				continue
 			}
-			pubsub.RestoreSubscriptionRel(sub.Name, sr)
+			pubsub.RestoreSubscriptionRel(sr)
 		}
 	}
 	return nil

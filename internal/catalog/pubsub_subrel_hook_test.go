@@ -23,16 +23,16 @@ func TestSubscriptionRelHookJournalsEveryChange(t *testing.T) {
 		}
 		got = append(got, ev{sr.RelOID, sr.State, deleted})
 	})
-	if _, err := ps.AddSubscriptionRel("s1", 10); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s1"), 10); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("s1", 11); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s1"), 11); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AdvanceSubscriptionRel("s1", 10, SubRelStateDataCopy, 0); err != nil {
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s1"), 10, SubRelStateDataCopy, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := ps.DropSubscriptionRel("s1", 11); err != nil {
+	if err := ps.DropSubscriptionRel(ps.SubscriptionOID("s1"), 11); err != nil {
 		t.Fatal(err)
 	}
 	if err := ps.DropSubscription("s1"); err != nil {
@@ -48,7 +48,7 @@ func TestSubscriptionRelHookJournalsEveryChange(t *testing.T) {
 		}
 	}
 	// A restored row (startup reload) does not re-journal.
-	ps.RestoreSubscriptionRel("s2", SubscriptionRel{RelOID: 5, State: SubRelStateReady})
+	ps.RestoreSubscriptionRel(SubscriptionRel{RelOID: 5, State: SubRelStateReady})
 	if len(got) != len(want) {
 		t.Errorf("RestoreSubscriptionRel fired the hook")
 	}

@@ -721,7 +721,7 @@ type Context struct {
 	// They return a ready *ExecError (PG's message and SQLSTATE) on
 	// failure. nil — tests without a server — skips the publisher side.
 	CreateSubscriptionSlot func(subName, conninfo, slotName string) error
-	DropSubscriptionSlot   func(subName, conninfo, slotName string) error
+	DropSubscriptionSlot   func(subOID uint32, conninfo, slotName string) error
 	// AlterSubscriptionSlot changes a subscription slot's two_phase /
 	// failover on its publisher (walrcv_alter_slot → ALTER_REPLICATION_SLOT);
 	// a nil option is left as it is. nil skips the publisher side.

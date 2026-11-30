@@ -72,5 +72,91 @@ func TestApplyLauncherRestartsOnParameterChange(t *testing.T) {
 	_ = ps.SetSubscriptionOwner("s", 4242)
 	l.Wake()
 	next("OWNER TO")
+	if _, err := ps.RenameSubscription("s", "s2"); err != nil {
+		t.Fatal(err)
+	}
+	l.Wake()
+	if sub := next("RENAME TO"); sub.Name != "s2" || sub.SlotName != "other" {
+		t.Errorf("restarted as %q with slot %q, want s2 / other", sub.Name, sub.SlotName)
+	}
 	quiet("the last restart")
+}
+
+// TestApplyLauncherNameSwap: workers follow their subscription's OID. After
+// two subscriptions swap names, both restart, each under its new name with
+// its own slot. M0149-0080e.
+func TestApplyLauncherNameSwap(t *testing.T) {
+	ps := catalog.NewPubSub()
+	slots := map[uint32]string{}
+	for _, n := range []string{"a", "b"} {
+		sub, err := ps.CreateSubscription(n, "host=h", []string{"p"}, "slot_"+n, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slots[sub.OID] = sub.SlotName
+	}
+	started := make(chan catalog.Subscription, 8)
+	l := NewApplyLauncher(ApplyLauncherConfig{
+		PubSub:       ps,
+		PollInterval: time.Hour,
+		LaunchFn: func(ctx context.Context, _ ApplyLauncherConfig, sub catalog.Subscription) error {
+			started <- sub
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); l.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	take := func(what string) map[uint32]string {
+		t.Helper()
+		names := map[uint32]string{}
+		for len(names) < 2 {
+			select {
+			case sub := <-started:
+				names[sub.OID] = sub.Name
+				if sub.SlotName != slots[sub.OID] {
+					t.Errorf("%s: %s has slot %q, want %q", what, sub.Name, sub.SlotName, slots[sub.OID])
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: only %v started", what, names)
+			}
+		}
+		return names
+	}
+	before := take("launch")
+	for _, r := range [][2]string{{"a", "tmp"}, {"b", "a"}, {"tmp", "b"}} {
+		if _, err := ps.RenameSubscription(r[0], r[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.Wake()
+	for oid, name := range take("swap") {
+		if name == before[oid] {
+			t.Errorf("subscription %d restarted under its old name %q", oid, name)
+		}
+	}
+}
+
+// TestApplyLauncherStopBeforeStart: a worker stopped before it started
+// still closes its done channel, which StopWorker waits for, and never runs.
+// M0149-0080e.
+func TestApplyLauncherStopBeforeStart(t *testing.T) {
+	l := NewApplyLauncher(ApplyLauncherConfig{
+		PubSub: catalog.NewPubSub(),
+		LaunchFn: func(context.Context, ApplyLauncherConfig, catalog.Subscription) error {
+			t.Error("a stopped worker was launched")
+			return nil
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	lw := &launchedWorker{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	l.runWorker(lw)
+	select {
+	case <-lw.done:
+	default:
+		t.Error("done was not closed")
+	}
 }

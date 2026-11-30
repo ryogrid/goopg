@@ -658,7 +658,7 @@ func TestSubscriptionPublisherSlotHooks(t *testing.T) {
 		created = append(created, slot)
 		return nil
 	}
-	ctx.DropSubscriptionSlot = func(sub, conninfo, slot string) error {
+	ctx.DropSubscriptionSlot = func(sub uint32, conninfo, slot string) error {
 		if failDrop != nil {
 			return failDrop
 		}

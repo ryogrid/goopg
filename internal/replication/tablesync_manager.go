@@ -75,7 +75,9 @@ type TableSyncManagerConfig struct {
 	// tablesync rows.
 	PubSub *catalog.PubSub
 
-	// SubName picks which subscription's rels to walk.
+	// SubOID picks which subscription's rels to walk. SubName is its
+	// name, for log messages.
+	SubOID  uint32
 	SubName string
 	// Publications are the subscription's publication names, which
 	// fetch_remote_table_info's column-list query filters on.
@@ -146,14 +148,14 @@ func RunTableSyncManager(ctx context.Context, cfg TableSyncManagerConfig) ([]Tab
 	if cfg.PubSub == nil {
 		return nil, errors.New("tablesync_manager: PubSub is nil")
 	}
-	if cfg.SubName == "" {
-		return nil, errors.New("tablesync_manager: SubName is empty")
+	if cfg.SubOID == 0 {
+		return nil, errors.New("tablesync_manager: SubOID is not set")
 	}
 	if cfg.ResolveRel == nil || cfg.OpenConn == nil || cfg.OpenWriter == nil {
 		return nil, errors.New("tablesync_manager: ResolveRel/OpenConn/OpenWriter are required")
 	}
 
-	rels := cfg.PubSub.SubscriptionRels(cfg.SubName)
+	rels := cfg.PubSub.SubscriptionRels(cfg.SubOID)
 	var results []TableSyncResult
 	for _, sr := range rels {
 		if sr.State == catalog.SubRelStateReady {
@@ -248,6 +250,7 @@ func syncOneRel(ctx context.Context, cfg TableSyncManagerConfig, relOID uint32, 
 
 	rows, err := RunTableSync(TableSyncConfig{
 		PubSub:  cfg.PubSub,
+		SubOID:  cfg.SubOID,
 		SubName: cfg.SubName,
 		RelOID:  relOID,
 		Relname: relname,
@@ -283,7 +286,7 @@ func syncOneRel(ctx context.Context, cfg TableSyncManagerConfig, relOID uint32, 
 		res.Err = fmt.Errorf("tablesync_manager: finish copy of rel %d (%s): %w", relOID, relname, cerr)
 	}
 
-	if got, ok := cfg.PubSub.LookupSubscriptionRel(cfg.SubName, relOID); ok {
+	if got, ok := cfg.PubSub.LookupSubscriptionRel(cfg.SubOID, relOID); ok {
 		res.FinalState = got.State
 	}
 	return res

@@ -65,12 +65,13 @@ type LineWriter interface {
 
 // TableSyncConfig bundles the inputs to RunTableSync. The caller
 // owns the connection (Reader/Writer); RunTableSync neither dials
-// nor closes it. PubSub and SubName/RelOID drive the catalog state
+// nor closes it. PubSub and SubOID/RelOID drive the catalog state
 // machine; Relname is the qualified name interpolated into the
 // COPY query.
 type TableSyncConfig struct {
 	PubSub  *catalog.PubSub
-	SubName string
+	SubOID  uint32
+	SubName string // for log messages
 	RelOID  uint32
 	Relname string
 	// Columns are the publisher's replicated column names
@@ -145,7 +146,7 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 	// Idempotent seed: if the (sub, rel) row already exists, leave
 	// its state alone — a previous attempt may have advanced it to
 	// 'd' before crashing. ErrSubscriptionRelExists is fine.
-	if _, err := cfg.PubSub.AddSubscriptionRel(cfg.SubName, cfg.RelOID); err != nil &&
+	if _, err := cfg.PubSub.AddSubscriptionRel(cfg.SubOID, cfg.RelOID); err != nil &&
 		!errors.Is(err, catalog.ErrSubscriptionRelExists) {
 		return 0, fmt.Errorf("tablesync: seed subscription_rel: %w", err)
 	}
@@ -238,8 +239,8 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 	// Move i → d now that the publisher has agreed to stream.
 	// This transition is allowed and a no-op if we're already at d
 	// (the validity map has d → d).
-	prev, _ := cfg.PubSub.LookupSubscriptionRel(cfg.SubName, cfg.RelOID)
-	if _, err := cfg.PubSub.AdvanceSubscriptionRel(cfg.SubName, cfg.RelOID,
+	prev, _ := cfg.PubSub.LookupSubscriptionRel(cfg.SubOID, cfg.RelOID)
+	if _, err := cfg.PubSub.AdvanceSubscriptionRel(cfg.SubOID, cfg.RelOID,
 		catalog.SubRelStateDataCopy, 0); err != nil {
 		return 0, fmt.Errorf("tablesync: advance to d: %w", err)
 	}
@@ -303,7 +304,7 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 					return cfg.From.RowsInserted(), fmt.Errorf("tablesync: commit: %w", err)
 				}
 			}
-			if _, err := cfg.PubSub.AdvanceSubscriptionRel(cfg.SubName, cfg.RelOID,
+			if _, err := cfg.PubSub.AdvanceSubscriptionRel(cfg.SubOID, cfg.RelOID,
 				catalog.SubRelStateSyncDone, syncLSN); err != nil {
 				return cfg.From.RowsInserted(), fmt.Errorf("tablesync: advance to s: %w", err)
 			}

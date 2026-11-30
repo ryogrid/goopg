@@ -3187,6 +3187,17 @@ type AlterSubscriptionSkipStmt struct {
 func (s *AlterSubscriptionSkipStmt) Pos() int  { return s.pos }
 func (s *AlterSubscriptionSkipStmt) stmtNode() {}
 
+// AlterSubscriptionRenameStmt — `ALTER SUBSCRIPTION name RENAME TO newname`
+// (gram.y RenameStmt, OBJECT_SUBSCRIPTION). M0149-0080e.
+type AlterSubscriptionRenameStmt struct {
+	pos     int
+	Name    string
+	NewName string
+}
+
+func (s *AlterSubscriptionRenameStmt) Pos() int  { return s.pos }
+func (s *AlterSubscriptionRenameStmt) stmtNode() {}
+
 // AlterSubscriptionConnectionStmt — `ALTER SUBSCRIPTION name CONNECTION
 // 'conninfo'` (AlterSubscription's ALTER_SUBSCRIPTION_CONNECTION).
 // M0149-0080d.

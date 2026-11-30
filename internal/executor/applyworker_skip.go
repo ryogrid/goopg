@@ -35,10 +35,10 @@ func (w *ApplyWorker) SetPersistSubscription(fn func(catalog.Subscription)) {
 func (w *ApplyWorker) SetSyncReadyHook(fn func()) { w.onSyncReady = fn }
 
 func (w *ApplyWorker) currentSubscription() (*catalog.Subscription, bool) {
-	if w.pubsub == nil || w.subName == "" {
+	if w.pubsub == nil || w.subOID == 0 {
 		return nil, false
 	}
-	return w.pubsub.LookupSubscription(w.subName, w.dbOid())
+	return w.pubsub.LookupSubscriptionByOID(w.subOID)
 }
 
 // skipLSNSet reports a non-zero subskiplsn (pa_can_start declines a
@@ -96,10 +96,11 @@ func (w *ApplyWorker) clearSkipLSN(finishLSN uint64) {
 		return
 	}
 	skip := sub.SkipLSN
-	if err := w.pubsub.SetSubscriptionSkipLSN(w.subName, 0, w.dbOid()); err != nil {
+	cur, ok := w.pubsub.ClearSubscriptionSkipLSN(w.subOID)
+	if !ok {
 		return
 	}
-	if cur, ok := w.currentSubscription(); ok && w.persistSub != nil {
+	if w.persistSub != nil {
 		w.persistSub(*cur)
 	}
 	if skip != finishLSN {

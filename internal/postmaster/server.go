@@ -378,7 +378,7 @@ type Server struct {
 	// tableSyncRetry holds each subscription's pending tablesync retry
 	// timer (tablesync_retry.go); a newer refresh replaces it.
 	tableSyncRetryMu sync.Mutex
-	tableSyncRetry   map[string]*time.Timer
+	tableSyncRetry   map[uint32]*time.Timer
 
 	listener net.Listener
 	ready    chan struct{} // closed once listener is bound

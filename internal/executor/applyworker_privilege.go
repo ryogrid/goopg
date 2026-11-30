@@ -32,10 +32,10 @@ var errApplyOwnerLostSuperuser = errors.New("applyworker: subscription owner los
 // applySubscriptionOwner returns the subscription owner's OID (the
 // bootstrap superuser when unknown).
 func (w *ApplyWorker) applySubscriptionOwner() uint32 {
-	if w.pubsub == nil || w.subName == "" {
+	if w.pubsub == nil || w.subOID == 0 {
 		return catalog.BootstrapSuperuserOID
 	}
-	sub, ok := w.pubsub.LookupSubscription(w.subName, w.dbOid())
+	sub, ok := w.pubsub.LookupSubscriptionByOID(w.subOID)
 	if !ok || sub == nil || sub.Owner == 0 {
 		return catalog.BootstrapSuperuserOID
 	}
@@ -129,9 +129,9 @@ func applyTableAccess(ctx *Context, w *ApplyWorker, tbl *catalog.Table, action s
 // subscription (re-read per change, as the worker re-reads its
 // subscription). M0149-0058a.
 func (w *ApplyWorker) applyRunAsOwner() bool {
-	if w.pubsub == nil || w.subName == "" {
+	if w.pubsub == nil || w.subOID == 0 {
 		return false
 	}
-	sub, ok := w.pubsub.LookupSubscription(w.subName, w.dbOid())
+	sub, ok := w.pubsub.LookupSubscriptionByOID(w.subOID)
 	return ok && sub != nil && sub.RunAsOwner
 }

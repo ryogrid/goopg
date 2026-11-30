@@ -57,17 +57,17 @@ func TestApplyWorkerOriginDiffersAndMissingConflicts(t *testing.T) {
 	if _, err := ps.CreateSubscription("sub1", "x", []string{"p"}, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("sub1", rel.RelOid); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("sub1"), rel.RelOid); err != nil {
 		t.Fatal(err)
 	}
 	for _, st := range []string{catalog.SubRelStateDataCopy, catalog.SubRelStateSyncDone, catalog.SubRelStateReady} {
-		if _, err := ps.AdvanceSubscriptionRel("sub1", rel.RelOid, st, 1); err != nil {
+		if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("sub1"), rel.RelOid, st, 1); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var logBuf bytes.Buffer
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
-	w.SetSubscriptionContext(ps, "sub1")
+	w.SetSubscriptionContext(ps, ps.SubscriptionOID("sub1"))
 	w.SetLogger(slog.New(slog.NewTextHandler(&logBuf, nil)))
 	defer w.SafeRollback()
 	drive(w,

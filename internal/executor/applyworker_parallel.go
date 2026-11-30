@@ -114,7 +114,7 @@ func (w *ApplyWorker) startParallelWorker(xid storage.TransactionID) *paWorker {
 		return nil
 	}
 	child := NewApplyWorker(w.cat, w.pool, w.txnMgr)
-	child.pubsub, child.subName = w.pubsub, w.subName
+	child.pubsub, child.subOID, child.subName = w.pubsub, w.subOID, w.subName
 	child.ownerSuperuser, child.ownerSuperuserKnown = w.ownerSuperuser, w.ownerSuperuserKnown
 	child.logger = w.logger
 	child.prepared, child.twoPhase = w.prepared, w.twoPhase

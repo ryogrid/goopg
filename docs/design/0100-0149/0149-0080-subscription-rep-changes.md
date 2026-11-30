@@ -1,6 +1,6 @@
 # 0149-0080 — Re-port subscription/t/001\_rep\_changes.pl
 
-Status: in progress. 0080a to 0080d are done; 0080e and 0080f are open.
+Status: in progress. 0080a to 0080e are done; 0080f is open.
 
 ## Why a re-port
 
@@ -15,11 +15,11 @@ passes still fails if it did not reach all 38.
 
 ## Assertions passed (of 38)
 
-| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | stops at |
-|---|---|---|---|---|---|---|
-| all-goopg | 0 | 9 | 9 | 20 | 20 | external TOAST value (0080f) |
-| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | `ALTER SUBSCRIPTION … RENAME TO` (0080e) |
-| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | external TOAST value (0080f) |
+| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | after 0080e | stops at |
+|---|---|---|---|---|---|---|---|
+| all-goopg | 0 | 9 | 9 | 20 | 20 | 20 | external TOAST value (0080f) |
+| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | 38 | nothing: complete in both runs |
+| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | 20 | external TOAST value (0080f) |
 
 Every assertion reached so far passes. The ones after each stop have not run, so more blockers may appear.
 
@@ -113,6 +113,41 @@ stop earlier, at 0080f.
 One run crashed the goopg publisher with `slice bounds out of range [44:39]`. The cause is unknown and the crash has
 not been reproduced (M0149-0113). The port now logs the whole panic stack.
 
-## 0080e — ALTER SUBSCRIPTION … RENAME TO (open)
+## 0080e — ALTER SUBSCRIPTION … RENAME TO (done)
 
-It also parses to `CompatNoopStmt`. PG → goopg now stops there.
+It parsed to `CompatNoopStmt`. `RenameSubscription` now changes the registry entry's name, the `pg_subscription` row is
+rewritten under the same OID, and the launcher restarts the worker under the new name. The slot keeps its name.
+
+### Subscription state is keyed by OID
+
+PG's workers hold a `subid`, and `pg_subscription_rel` is keyed by `srsubid`. goopg used the name for both. Changing
+only the registry key would have left three failure modes until the worker restarted. They come from reading the code:
+
+- **Lost rows.** `shouldApplyChangesForRel` skips a table it finds no row for, and the commit is still confirmed, so
+  the publisher never sends those changes again.
+- **Wrong owner.** `applySubscriptionOwner` falls back to the bootstrap superuser.
+- **Duplicate copy.** `RunTableSync` commits its rows before it records the state. If that update fails, the retry
+  copies every row again.
+
+Stopping the worker first was rejected. The rename would have to wait for it, and the worker can be waiting for a lock
+that the renaming session holds. Instead, `subRels`, `ApplyWorker.subOID`, `TableSyncConfig.SubOID`, the retry timers
+and the launcher's worker map all use the OID. The `PubSub` sync-state functions take a `uint32`, so the compiler found
+every production caller. `remoteParamsChanged` now compares the name as well, as PG does.
+
+`StopWorker` also waited forever for a worker that was removed before it started. `runWorker` now always closes `done`.
+
+### Permissions
+
+While the command did nothing, its missing permission check had no effect. The `subscription` regress case exposed it:
+a non-owner's rename succeeded, and the case went from 119 to 130 mismatch lines. The rename now makes the checks in
+`AlterObjectRename_internal`: the owner's privileges, then `CREATE` on the database (`databasePrivHeld`, shared with
+`has_database_privilege`), both before the new name is checked. The case is now at 118.
+
+`CONNECTION` had the same gap: 0080d made it effective without an ownership check. Both commands now use
+`checkSubscriptionOwner`. The other subscription commands, and `DROP`, still have no check (M0149-0116).
+
+Tests: TestRenameSubscription, TestParseAlterSubscriptionRename, TestAlterSubscriptionRename,
+TestAlterSubscriptionRenamePermission, TestApplyWorkerKeepsApplyingAfterRename, TestRunTableSyncSurvivesRename,
+TestApplyLauncherRestartsOnParameterChange, TestApplyLauncherNameSwap, TestApplyLauncherStopBeforeStart. The
+permission rules were also checked through real sessions in two databases. With two servers, replication continued
+after a rename and after a subscriber restart.

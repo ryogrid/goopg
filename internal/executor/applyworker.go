@@ -109,6 +109,10 @@ type ApplyWorker struct {
 	// Both nil/empty preserves the legacy "apply everything"
 	// path that existing tests depend on.
 	pubsub  *catalog.PubSub
+	// subOID identifies the subscription (MyLogicalRepWorker->subid); a
+	// rename does not change it. subName is its name when the worker
+	// started, for log messages only. M0149-0080e.
+	subOID  uint32
 	subName string
 	// ownerSuperuser records the subscription owner's superuser status at
 	// the last transaction start (applyCheckOwnerSuperuser). M0149-0057a.
@@ -174,12 +178,15 @@ func (w *ApplyWorker) dbOid() uint32 {
 // tablesync state in the supplied PubSub registry. With both
 // arguments non-zero, the apply path consults
 // pg_subscription_rel before applying each change and updates it
-// after each commit; passing nil/"" disables gating (the legacy
+// after each commit; passing nil/0 disables gating (the legacy
 // path used by tests that don't model tablesync). Idempotent;
 // safe to call before the first message arrives.
-func (w *ApplyWorker) SetSubscriptionContext(ps *catalog.PubSub, subName string) {
+func (w *ApplyWorker) SetSubscriptionContext(ps *catalog.PubSub, subOID uint32) {
 	w.pubsub = ps
-	w.subName = subName
+	w.subOID, w.subName = subOID, ""
+	if sub, ok := w.currentSubscription(); ok {
+		w.subName = sub.Name
+	}
 	// The owner's superuser status as the worker starts (MySubscription's
 	// ownersuperuser), for maybe_reread_subscription. M0149-0057a.
 	w.ownerSuperuserKnown = false
@@ -425,13 +432,13 @@ func (w *ApplyWorker) openRel(verb string, remoteOID uint32) (*applyRel, error) 
 // with the table sync the refresh starts). Without a subscription context
 // (direct ApplyWorker use) every change applies.
 func (w *ApplyWorker) shouldApplyChangesForRel(r *applyRel) bool {
-	if w.pubsub == nil || w.subName == "" {
+	if w.pubsub == nil || w.subOID == 0 {
 		return true
 	}
 	// Resolve the local rel's OID from the catalog so the gate keys off
 	// the same identifier the tablesync transport used to seed the row.
 	localOID := w.cat.RelFileNode(r.local).RelOid
-	sr, tracked := w.pubsub.LookupSubscriptionRel(w.subName, localOID)
+	sr, tracked := w.pubsub.LookupSubscriptionRel(w.subOID, localOID)
 	if !tracked {
 		return false
 	}
@@ -1133,18 +1140,18 @@ func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
 // the COPY happens on the same publisher/slot timeline as the
 // streaming apply.
 func (w *ApplyWorker) promoteSyncedRels(commitLSN uint64) {
-	if w.pubsub == nil || w.subName == "" {
+	if w.pubsub == nil || w.subOID == 0 {
 		return
 	}
 	promoted := false
-	for _, sr := range w.pubsub.SubscriptionRels(w.subName) {
+	for _, sr := range w.pubsub.SubscriptionRels(w.subOID) {
 		if sr.State != catalog.SubRelStateSyncDone {
 			continue
 		}
 		if commitLSN < sr.LSN {
 			continue
 		}
-		if _, err := w.pubsub.AdvanceSubscriptionRel(w.subName, sr.RelOID,
+		if _, err := w.pubsub.AdvanceSubscriptionRel(w.subOID, sr.RelOID,
 			catalog.SubRelStateReady, commitLSN); err == nil {
 			w.log().Info("logical apply: tablesync rel promoted",
 				"event", xlog.EventTablesyncStateChange,
@@ -1164,7 +1171,7 @@ func (w *ApplyWorker) promoteSyncedRels(commitLSN uint64) {
 	if promoted && w.onSyncReady != nil {
 		if sub, ok := w.currentSubscription(); ok && sub.TwoPhase() == "p" {
 			ready := true
-			for _, sr := range w.pubsub.SubscriptionRels(w.subName) {
+			for _, sr := range w.pubsub.SubscriptionRels(w.subOID) {
 				if sr.State != catalog.SubRelStateReady {
 					ready = false
 					break

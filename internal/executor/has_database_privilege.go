@@ -2,6 +2,8 @@ package executor
 
 import (
 	"fmt"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // has_database_privilege (M0149-0001h): a port of the acl.c family
@@ -61,8 +63,14 @@ func evalHasDatabasePrivilege(args []Datum, ctx *Context, pos int) (Datum, error
 	if err != nil {
 		return Datum{}, err
 	}
+	return NewBoolDatum(databasePrivHeld(im, role, dbName, want)), nil
+}
+
+// databasePrivHeld is object_aclcheck(DatabaseRelationId, …) with
+// ACLMASK_ANY: whether role holds any wanted privilege on the database.
+func databasePrivHeld(im *catalog.InMemory, role uint32, dbName string, want []privWant) bool {
 	dbOid, _ := im.ResolveDatabaseOid(dbName)
 	obj := aclObject{owner: im.DatabaseOwner(dbName), aclText: im.DatabaseACLText(dbOid),
 		letters: "CTc", defaultOwner: "CTc", defaultPublic: "Tc"}
-	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
+	return aclAnyHeld(im, role, obj, want)
 }

@@ -1068,16 +1068,16 @@ func TestApplyWorkerSkipsChangesForRelInTablesync(t *testing.T) {
 	if _, err := ps.CreateSubscription("sub1", "x", []string{"p"}, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("sub1", subRel.RelOid); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AdvanceSubscriptionRel("sub1", subRel.RelOid,
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid,
 		catalog.SubRelStateDataCopy, 0); err != nil {
 		t.Fatal(err)
 	}
 
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
-	w.SetSubscriptionContext(ps, "sub1")
+	w.SetSubscriptionContext(ps, ps.SubscriptionOID("sub1"))
 	defer w.SafeRollback()
 
 	stream := pgoutputBIRC(t, snap, rel, 99, "skipped", 0xFEED)
@@ -1110,7 +1110,7 @@ func TestApplyWorkerSkipsChangesForRelInTablesync(t *testing.T) {
 
 	// Rel state must still be 'd' — the apply worker's promotion
 	// logic only advances 's' rows, never resets the table.
-	got, _ := ps.LookupSubscriptionRel("sub1", subRel.RelOid)
+	got, _ := ps.LookupSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid)
 	if got.State != catalog.SubRelStateDataCopy {
 		t.Errorf("state=%q want d (gating should not advance state)", got.State)
 	}
@@ -1137,22 +1137,22 @@ func TestApplyWorkerPromotesSyncDoneToReadyOnCommit(t *testing.T) {
 	if _, err := ps.CreateSubscription("sub1", "x", []string{"p"}, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("sub1", subRel.RelOid); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid); err != nil {
 		t.Fatal(err)
 	}
 	// Walk i → d → s with a recorded end-LSN of 0xCAFE; the
 	// commit below at 0xFEED is past it so promotion fires.
-	if _, err := ps.AdvanceSubscriptionRel("sub1", subRel.RelOid,
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid,
 		catalog.SubRelStateDataCopy, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AdvanceSubscriptionRel("sub1", subRel.RelOid,
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid,
 		catalog.SubRelStateSyncDone, 0xCAFE); err != nil {
 		t.Fatal(err)
 	}
 
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
-	w.SetSubscriptionContext(ps, "sub1")
+	w.SetSubscriptionContext(ps, ps.SubscriptionOID("sub1"))
 	defer w.SafeRollback()
 
 	// First commit at 0xFEED — past the sync-end LSN. As in PG's
@@ -1161,7 +1161,7 @@ func TestApplyWorkerPromotesSyncDoneToReadyOnCommit(t *testing.T) {
 	// and the commit promotes 's' → 'r'. M0149-0061b.
 	stream := pgoutputBIRC(t, snap, rel, 1, "first", 0xFEED)
 	driveStream(t, w, stream)
-	got, _ := ps.LookupSubscriptionRel("sub1", subRel.RelOid)
+	got, _ := ps.LookupSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid)
 	if got.State != catalog.SubRelStateReady {
 		t.Errorf("after first commit: state=%q want r", got.State)
 	}
@@ -1170,7 +1170,7 @@ func TestApplyWorkerPromotesSyncDoneToReadyOnCommit(t *testing.T) {
 	// 'r'. Use a fresh worker so no relation cache leaks state
 	// between phases (the existing one would still work).
 	w2 := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
-	w2.SetSubscriptionContext(ps, "sub1")
+	w2.SetSubscriptionContext(ps, ps.SubscriptionOID("sub1"))
 	defer w2.SafeRollback()
 	stream2 := pgoutputBIRC(t, snap, rel, 2, "second", 0xFFFF)
 	driveStream(t, w2, stream2)
@@ -1216,22 +1216,22 @@ func TestApplyWorkerSkipsChangesBeforeSyncLSN(t *testing.T) {
 	if _, err := ps.CreateSubscription("sub1", "x", []string{"p"}, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("sub1", subRel.RelOid); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid); err != nil {
 		t.Fatal(err)
 	}
 	for _, st := range []struct {
 		state string
 		lsn   uint64
 	}{{catalog.SubRelStateDataCopy, 0}, {catalog.SubRelStateSyncDone, 0xCAFE}} {
-		if _, err := ps.AdvanceSubscriptionRel("sub1", subRel.RelOid, st.state, st.lsn); err != nil {
+		if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid, st.state, st.lsn); err != nil {
 			t.Fatal(err)
 		}
 	}
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
-	w.SetSubscriptionContext(ps, "sub1")
+	w.SetSubscriptionContext(ps, ps.SubscriptionOID("sub1"))
 	defer w.SafeRollback()
 	driveStream(t, w, pgoutputBIRC(t, snap, rel, 1, "first", 0xBEEF))
-	if got, _ := ps.LookupSubscriptionRel("sub1", subRel.RelOid); got.State != catalog.SubRelStateSyncDone {
+	if got, _ := ps.LookupSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid); got.State != catalog.SubRelStateSyncDone {
 		t.Errorf("a commit before the sync LSN promoted the rel: state=%q", got.State)
 	}
 	tx, _ := subCtx.TxnMgr.Begin(0)
@@ -1275,14 +1275,14 @@ func TestApplyWorkerLogsCommitAndPromotion(t *testing.T) {
 	if _, err := ps.CreateSubscription("sub_log", "x", nil, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("sub_log", subRel.RelOid); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("sub_log"), subRel.RelOid); err != nil {
 		t.Fatal(err)
 	}
 	for _, st := range []string{
 		catalog.SubRelStateDataCopy,
 		catalog.SubRelStateSyncDone,
 	} {
-		if _, err := ps.AdvanceSubscriptionRel("sub_log", subRel.RelOid, st, 0); err != nil {
+		if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("sub_log"), subRel.RelOid, st, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1291,7 +1291,7 @@ func TestApplyWorkerLogsCommitAndPromotion(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(&buf, nil))
 
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
-	w.SetSubscriptionContext(ps, "sub_log")
+	w.SetSubscriptionContext(ps, ps.SubscriptionOID("sub_log"))
 	w.SetLogger(logger)
 	defer w.SafeRollback()
 
@@ -1387,27 +1387,27 @@ func TestApplyWorkerCommitWithoutPromotionLeavesUncrossedRelAtS(t *testing.T) {
 	if _, err := ps.CreateSubscription("sub1", "x", nil, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("sub1", subRel.RelOid); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AdvanceSubscriptionRel("sub1", subRel.RelOid,
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid,
 		catalog.SubRelStateDataCopy, 0); err != nil {
 		t.Fatal(err)
 	}
 	// Sync end LSN is 0xFFFFFFFF; commit below is at 0x100. The
 	// commit must NOT promote.
-	if _, err := ps.AdvanceSubscriptionRel("sub1", subRel.RelOid,
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid,
 		catalog.SubRelStateSyncDone, 0xFFFFFFFF); err != nil {
 		t.Fatal(err)
 	}
 
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
-	w.SetSubscriptionContext(ps, "sub1")
+	w.SetSubscriptionContext(ps, ps.SubscriptionOID("sub1"))
 	defer w.SafeRollback()
 
 	stream := pgoutputBIRC(t, snap, rel, 1, "x", 0x100)
 	driveStream(t, w, stream)
-	got, _ := ps.LookupSubscriptionRel("sub1", subRel.RelOid)
+	got, _ := ps.LookupSubscriptionRel(ps.SubscriptionOID("sub1"), subRel.RelOid)
 	if got.State != catalog.SubRelStateSyncDone {
 		t.Errorf("state=%q want s (commit below sync-end LSN must not promote)", got.State)
 	}

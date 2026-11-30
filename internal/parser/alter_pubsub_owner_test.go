@@ -59,41 +59,6 @@ func TestParseAlterSubscriptionOwner(t *testing.T) {
 	}
 }
 
-// TestParseAlterPublicationOtherFormsStillNoop confirms an unmodelled
-// ALTER PUBLICATION/SUBSCRIPTION tail (RENAME TO, ADD TABLES IN SCHEMA, the
-// subscription forms) still parses without error as the pre-existing
-// compatibility no-op — ADD / SET / DROP TABLE and SET ( options ) are
-// modelled (TestParseAlterPublicationTables, TestParsePublicationDDLForms) —
-// rather than erroring or being misrouted into the OWNER TO path.
-func TestParseAlterPublicationOtherFormsStillNoop(t *testing.T) {
-	cases := []string{
-		// RENAME TO left this list when it was modelled (M0149-0043b,
-		// TestParseAlterPublicationRename).
-		// ADD TABLES IN SCHEMA left this list when schema publications
-		// were modelled (M0149-0053a, TestParsePublicationTablesInSchema).
-		"ALTER SUBSCRIPTION mysub RENAME TO othersub",
-		// SET PUBLICATION p2 left this list when the publication-list
-		// arms landed (M0122-0014, TestParseAlterSubscriptionPublications);
-		// REFRESH PUBLICATION left it with M0149-0044b.
-	}
-	for _, sql := range cases {
-		t.Run(sql, func(t *testing.T) {
-			stmts, err := Parse(sql)
-			if err != nil {
-				t.Fatalf("Parse(%q): %v", sql, err)
-			}
-			// A bare *AlterTableStmt no-op stub (no Name) used to reach the
-			// executor's generic ALTER TABLE path, which tried to resolve the
-			// empty relation name and raised a spurious 42P01 instead of
-			// succeeding silently — CompatNoopStmt short-circuits before any
-			// lookup happens.
-			if _, ok := stmts[0].(*CompatNoopStmt); !ok {
-				t.Fatalf("stmt type = %T, want *CompatNoopStmt (no-op stub)", stmts[0])
-			}
-		})
-	}
-}
-
 // TestParseAlterPublicationTables: ALTER PUBLICATION name { ADD | SET | DROP }
 // TABLE [ONLY] t [*] [, ...] parses into AlterPublicationTablesStmt (gram.y
 // AlterPublicationStmt, pub_obj_list of TABLE objects). pg_dump writes
@@ -232,9 +197,9 @@ func TestParseAlterSubscriptionEscapeHatch(t *testing.T) {
 	// The unmodelled tails (SKIP left this list when it landed —
 	// M0149-0071b, TestParseAlterSubscriptionSkip), and PUBLICATION's non-take of the
 	// subscription-only arms, stay CompatNoop. (SET PUBLICATION left this
-	// list when the publication-list arms landed — M0122-0014.)
+	// list when the publication-list arms landed — M0122-0014; RENAME TO
+	// with M0149-0080e, TestParseAlterSubscriptionRename.)
 	for _, sql := range []string{
-		"ALTER SUBSCRIPTION mysub RENAME TO othersub",
 		"ALTER PUBLICATION mypub ENABLE",
 		"ALTER PUBLICATION mypub DISABLE",
 	} {

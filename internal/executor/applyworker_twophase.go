@@ -47,7 +47,7 @@ func (w *ApplyWorker) twoPhaseGid(m *xlog.DecodedMessage) (string, uint32, error
 	if w.pubsub == nil {
 		return "", 0, fmt.Errorf("applyworker: two-phase message without a subscription")
 	}
-	sub, ok := w.pubsub.LookupSubscription(w.subName)
+	sub, ok := w.pubsub.LookupSubscriptionByOID(w.subOID)
 	if !ok {
 		return "", 0, fmt.Errorf("applyworker: subscription %q not found", w.subName)
 	}

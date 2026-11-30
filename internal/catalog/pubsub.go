@@ -3,6 +3,7 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -206,12 +207,13 @@ type PubSub struct {
 	// publication_invalidation_cb does. M0149-0043b.
 	pubGen atomic.Uint64
 
-	// subRels is the tablesync state-machine store. Keyed by
-	// subscription name → RelOID → SubscriptionRel. The
-	// per-subscription map keeps lookups + iteration cheap and
-	// matches the way pg_subscription_rel is queried in
-	// practice (always filtered by srsubid).
-	subRels map[string]map[uint32]*SubscriptionRel
+	// subRels is the tablesync state-machine store, keyed like
+	// pg_subscription_rel: subscription OID (srsubid) → RelOID →
+	// SubscriptionRel. The OID survives ALTER SUBSCRIPTION ... RENAME TO,
+	// so a running worker or table sync keeps finding its rows: the apply
+	// worker skips changes of a table it finds no row for, so losing them
+	// would lose data. M0149-0080e.
+	subRels map[uint32]map[uint32]*SubscriptionRel
 
 	// subRelHook journals pg_subscription_rel changes (M0149-0061m): it
 	// is called — outside the registry lock — after every row is added,
@@ -232,7 +234,7 @@ func NewPubSub() *PubSub {
 	return &PubSub{
 		publications:  map[string]*Publication{},
 		subscriptions: map[string]*Subscription{},
-		subRels:       map[string]map[uint32]*SubscriptionRel{},
+		subRels:       map[uint32]map[uint32]*SubscriptionRel{},
 		nextOID:       FirstUserOID,
 	}
 }
@@ -929,18 +931,12 @@ func (p *PubSub) DropSubscription(name string, dbOid ...uint32) error {
 		return ErrSubscriptionNotFound
 	}
 	if sub := p.subscriptions[key]; sub != nil {
-		if _, had := p.subRels[name]; had {
+		if _, had := p.subRels[sub.OID]; had {
 			fire = p.subRelFire(*sub, SubscriptionRel{SubID: sub.OID}, true)
 		}
+		delete(p.subRels, sub.OID)
 	}
 	delete(p.subscriptions, key)
-	// subRels is still keyed by bare subName (not compound); the
-	// tablesync path passes a dbOid-qualified subName to the
-	// methods below but the storage key remains the name alone.
-	// For the drop case we delete by name — a same-named sub in a
-	// different DB (different compound key) won't share tablesync
-	// rows anyway. M0119-0004.
-	delete(p.subRels, name)
 	return nil
 }
 
@@ -999,20 +995,81 @@ func (p *PubSub) SetSubscriptionOwnerDuringRecovery(name string, owner uint32, d
 	_ = p.SetSubscriptionOwner(name, owner, dbOid...)
 }
 
-// findSubByName scans the compound-keyed subscriptions map for a
-// subscription whose Name matches (case-insensitive). Returns nil,false when
-// no match is found. O(n) over the map — acceptable because the number of
-// subscriptions is typically single-digit. M0119-0004: used by subRels
-// methods that previously indexed by bare name; now that the map uses
-// compound keys (subMapKey), the old p.subscriptions[name] lookup no longer
-// works.
-func (p *PubSub) findSubByName(name string) (*Subscription, bool) {
+// findSubByOID scans the registry for the subscription with that OID. O(n),
+// acceptable because there are typically only a few. The caller holds mu.
+func (p *PubSub) findSubByOID(oid uint32) (*Subscription, bool) {
 	for _, sub := range p.subscriptions {
-		if strings.EqualFold(sub.Name, name) {
+		if sub.OID == oid {
 			return sub, true
 		}
 	}
 	return nil, false
+}
+
+// LookupSubscriptionByOID is GetSubscription(subid): a copy of the
+// subscription, whatever it is called now. Workers use it because a rename
+// can happen while they run. M0149-0080e.
+func (p *PubSub) LookupSubscriptionByOID(oid uint32) (*Subscription, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	sub, ok := p.findSubByOID(oid)
+	if !ok {
+		return nil, false
+	}
+	out := *sub
+	out.Publications = append([]string(nil), sub.Publications...)
+	return &out, true
+}
+
+// SubscriptionOID is get_subscription_oid with missing_ok: 0 when there is
+// no such subscription.
+func (p *PubSub) SubscriptionOID(name string, dbOid ...uint32) uint32 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]; ok {
+		return sub.OID
+	}
+	return 0
+}
+
+// RenameSubscription is ALTER SUBSCRIPTION name RENAME TO newName
+// (AlterObjectRename_internal). Only the name changes: the OID, and with it
+// the pg_subscription_rel rows and the replication origin, and the slot name
+// stay. ErrSubscriptionExists when newName is taken in the database, by the
+// subscription itself included. M0149-0080e.
+func (p *PubSub) RenameSubscription(name, newName string, dbOid ...uint32) (*Subscription, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	oid := resolveDBOid(dbOid)
+	key, newKey := subMapKey(oid, name), subMapKey(oid, newName)
+	sub, ok := p.subscriptions[key]
+	if !ok {
+		return nil, ErrSubscriptionNotFound
+	}
+	if taken, ok := p.subscriptions[newKey]; ok && (taken != sub || sub.Name == newName) {
+		return nil, ErrSubscriptionExists
+	}
+	delete(p.subscriptions, key)
+	sub.Name = newName
+	p.subscriptions[newKey] = sub
+	out := *sub
+	out.Publications = append([]string(nil), sub.Publications...)
+	return &out, nil
+}
+
+// ClearSubscriptionSkipLSN resets subskiplsn of the subscription with that
+// OID (clear_subscription_skip_lsn) and returns the updated subscription.
+func (p *PubSub) ClearSubscriptionSkipLSN(oid uint32) (*Subscription, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.findSubByOID(oid)
+	if !ok {
+		return nil, false
+	}
+	sub.SkipLSN = 0
+	out := *sub
+	out.Publications = append([]string(nil), sub.Publications...)
+	return &out, true
 }
 
 // Subscriptions returns every subscription in name order. Each
@@ -1096,11 +1153,11 @@ var validSubRelTransitions = map[string]map[string]struct{}{
 }
 
 // AddSubscriptionRel registers a new tablesync row for
-// (subName, relOID) in the SubRelStateInit state. Returns
+// (subOID, relOID) in the SubRelStateInit state. Returns
 // ErrSubscriptionNotFound when the subscription doesn't exist
 // and ErrSubscriptionRelExists when the rel is already tracked.
 // See docs/design/0008-0004-apply-worker-and-tablesync.md.
-func (p *PubSub) AddSubscriptionRel(subName string, relOID uint32) (*SubscriptionRel, error) {
+func (p *PubSub) AddSubscriptionRel(subOID, relOID uint32) (*SubscriptionRel, error) {
 	var fire func()
 	defer func() {
 		if fire != nil {
@@ -1109,23 +1166,23 @@ func (p *PubSub) AddSubscriptionRel(subName string, relOID uint32) (*Subscriptio
 	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	sub, ok := p.findSubByName(subName)
+	sub, ok := p.findSubByOID(subOID)
 	if !ok {
 		return nil, ErrSubscriptionNotFound
 	}
-	if rels, ok := p.subRels[subName]; ok {
+	if rels, ok := p.subRels[subOID]; ok {
 		if _, dup := rels[relOID]; dup {
 			return nil, ErrSubscriptionRelExists
 		}
 	} else {
-		p.subRels[subName] = map[uint32]*SubscriptionRel{}
+		p.subRels[subOID] = map[uint32]*SubscriptionRel{}
 	}
 	rel := &SubscriptionRel{
 		SubID:  sub.OID,
 		RelOID: relOID,
 		State:  SubRelStateInit,
 	}
-	p.subRels[subName][relOID] = rel
+	p.subRels[subOID][relOID] = rel
 	out := *rel
 	fire = p.subRelFire(*sub, out, false)
 	return &out, nil
@@ -1137,7 +1194,7 @@ func (p *PubSub) AddSubscriptionRel(subName string, relOID uint32) (*Subscriptio
 // tables and drops their per-table slots/origins; goopg's refresh
 // records the row removal only, the TRUNCATE half is ledgered).
 // Returns ErrSubscriptionRelNotFound when the row is absent.
-func (p *PubSub) DropSubscriptionRel(subName string, relOID uint32) error {
+func (p *PubSub) DropSubscriptionRel(subOID, relOID uint32) error {
 	var fire func()
 	defer func() {
 		if fire != nil {
@@ -1146,7 +1203,7 @@ func (p *PubSub) DropSubscriptionRel(subName string, relOID uint32) error {
 	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	rels, ok := p.subRels[subName]
+	rels, ok := p.subRels[subOID]
 	if !ok {
 		return ErrSubscriptionRelNotFound
 	}
@@ -1154,12 +1211,12 @@ func (p *PubSub) DropSubscriptionRel(subName string, relOID uint32) error {
 	if !ok {
 		return ErrSubscriptionRelNotFound
 	}
-	if sub, sok := p.findSubByName(subName); sok {
+	if sub, sok := p.findSubByOID(subOID); sok {
 		fire = p.subRelFire(*sub, *old, true)
 	}
 	delete(rels, relOID)
 	if len(rels) == 0 {
-		delete(p.subRels, subName)
+		delete(p.subRels, subOID)
 	}
 	return nil
 }
@@ -1171,7 +1228,7 @@ func (p *PubSub) DropSubscriptionRel(subName string, relOID uint32) error {
 // `UpdateSubscriptionRelState`. Returns the freshly-updated row
 // (deep-copied) so the caller can observe both new fields without
 // re-Lookup.
-func (p *PubSub) AdvanceSubscriptionRel(subName string, relOID uint32, newState string, newLSN uint64) (*SubscriptionRel, error) {
+func (p *PubSub) AdvanceSubscriptionRel(subOID, relOID uint32, newState string, newLSN uint64) (*SubscriptionRel, error) {
 	if _, ok := validSubRelStates[newState]; !ok {
 		return nil, ErrInvalidSubRelState
 	}
@@ -1183,7 +1240,7 @@ func (p *PubSub) AdvanceSubscriptionRel(subName string, relOID uint32, newState 
 	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	rels, ok := p.subRels[subName]
+	rels, ok := p.subRels[subOID]
 	if !ok {
 		return nil, ErrSubscriptionRelNotFound
 	}
@@ -1203,7 +1260,7 @@ func (p *PubSub) AdvanceSubscriptionRel(subName string, relOID uint32, newState 
 		rel.LSN = newLSN
 	}
 	out := *rel
-	if sub, sok := p.findSubByName(subName); sok {
+	if sub, sok := p.findSubByOID(subOID); sok {
 		fire = p.subRelFire(*sub, out, false)
 	}
 	return &out, nil
@@ -1227,23 +1284,24 @@ func (p *PubSub) subRelFire(sub Subscription, sr SubscriptionRel, deleted bool) 
 
 // RestoreSubscriptionRel re-registers a journaled pg_subscription_rel row
 // at startup (no hook call). M0149-0061m.
-func (p *PubSub) RestoreSubscriptionRel(subName string, sr SubscriptionRel) {
+func (p *PubSub) RestoreSubscriptionRel(sr SubscriptionRel) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.subRels[subName] == nil {
-		p.subRels[subName] = map[uint32]*SubscriptionRel{}
+	subOID := sr.SubID
+	if p.subRels[subOID] == nil {
+		p.subRels[subOID] = map[uint32]*SubscriptionRel{}
 	}
 	cp := sr
-	p.subRels[subName][sr.RelOID] = &cp
+	p.subRels[subOID][sr.RelOID] = &cp
 }
 
 // LookupSubscriptionRel returns a deep copy of one tablesync
-// row, or nil/false when the (subName, relOID) pair isn't
+// row, or nil/false when the (subOID, relOID) pair isn't
 // tracked.
-func (p *PubSub) LookupSubscriptionRel(subName string, relOID uint32) (*SubscriptionRel, bool) {
+func (p *PubSub) LookupSubscriptionRel(subOID, relOID uint32) (*SubscriptionRel, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	rels, ok := p.subRels[subName]
+	rels, ok := p.subRels[subOID]
 	if !ok {
 		return nil, false
 	}
@@ -1255,14 +1313,14 @@ func (p *PubSub) LookupSubscriptionRel(subName string, relOID uint32) (*Subscrip
 	return &out, true
 }
 
-// SubscriptionRels returns every tablesync row for `subName` in
+// SubscriptionRels returns every tablesync row for `subOID` in
 // RelOID order. Each entry is a deep copy. Empty slice when the
 // subscription has no tablesync rows yet (or when it doesn't
 // exist).
-func (p *PubSub) SubscriptionRels(subName string) []*SubscriptionRel {
+func (p *PubSub) SubscriptionRels(subOID uint32) []*SubscriptionRel {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	rels, ok := p.subRels[subName]
+	rels, ok := p.subRels[subOID]
 	if !ok {
 		return nil
 	}
@@ -1279,19 +1337,19 @@ func (p *PubSub) SubscriptionRels(subName string) []*SubscriptionRel {
 	return out
 }
 
-// AllSubscriptionRels returns every (subName, rel) pair across
-// every subscription, ordered by (subName, RelOID). Used by the
+// AllSubscriptionRels returns every (subscription, rel) pair across
+// every subscription, ordered by (SubID, RelOID). Used by the
 // pg_subscription_rel virtual view.
 func (p *PubSub) AllSubscriptionRels() []*SubscriptionRel {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	subNames := make([]string, 0, len(p.subRels))
+	subOIDs := make([]uint32, 0, len(p.subRels))
 	for n := range p.subRels {
-		subNames = append(subNames, n)
+		subOIDs = append(subOIDs, n)
 	}
-	sort.Strings(subNames)
+	slices.Sort(subOIDs)
 	var out []*SubscriptionRel
-	for _, n := range subNames {
+	for _, n := range subOIDs {
 		rels := p.subRels[n]
 		oids := make([]uint32, 0, len(rels))
 		for o := range rels {

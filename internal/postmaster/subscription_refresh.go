@@ -51,6 +51,12 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 		return &executor.ExecError{Code: "XX000",
 			Message: fmt.Sprintf("subscription %q refresh: PubSub registry unconfigured", subName)}
 	}
+	// From here on the OID identifies the subscription: another session can
+	// rename it during the copies. M0149-0080e.
+	subOID := s.cfg.PubSub.SubscriptionOID(subName, dbOid)
+	if subOID == 0 {
+		return &executor.ExecError{Code: "42704", Message: fmt.Sprintf("subscription \"%s\" does not exist", subName)}
+	}
 	pubTables, err := s.applyLauncher.FetchPublicationTables(conninfo, pubs)
 	if err != nil {
 		var cle *replication.ColumnListConflictError
@@ -95,7 +101,7 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 		}
 		seenName[strings.ToLower(tbl.Schema+"."+tbl.Name)] = true
 		rels[tbl.OID] = &refreshRel{tbl: tbl, qual: publisherRelName(pt.Schema, pt.Name), dbOid: dbOid}
-		if _, exists := s.cfg.PubSub.LookupSubscriptionRel(subName, tbl.OID); !exists {
+		if _, exists := s.cfg.PubSub.LookupSubscriptionRel(subOID, tbl.OID); !exists {
 			fetched = append(fetched, tbl.OID)
 		}
 	}
@@ -103,15 +109,15 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 	// RemoveSubscriptionRel for rows whose table left the list. PG
 	// drops every row whose rel is not in the NEW table list,
 	// TRUNCATEing the rel first (TRUNCATE half ledgered).
-	for _, sr := range s.cfg.PubSub.SubscriptionRels(subName) {
+	for _, sr := range s.cfg.PubSub.SubscriptionRels(subOID) {
 		if _, in := rels[sr.RelOID]; !in {
-			_ = s.cfg.PubSub.DropSubscriptionRel(subName, sr.RelOID)
+			_ = s.cfg.PubSub.DropSubscriptionRel(subOID, sr.RelOID)
 		}
 	}
 
 	// create_subscription_rel: seed the entering rows.
 	for _, oid := range fetched {
-		if _, err := s.cfg.PubSub.AddSubscriptionRel(subName, oid); err != nil &&
+		if _, err := s.cfg.PubSub.AddSubscriptionRel(subOID, oid); err != nil &&
 			!errors.Is(err, catalog.ErrSubscriptionRelExists) {
 			return &executor.ExecError{Code: "XX000",
 				Message: fmt.Sprintf("subscription %q refresh: seed pg_subscription_rel: %v", subName, err)}
@@ -120,11 +126,11 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 			// WITH (copy_data = false): the table is marked READY with
 			// no data copy (PG inserts 'r' directly; the registry's
 			// transition table needs the 's' waypoint on the way).
-			if _, err := s.cfg.PubSub.AdvanceSubscriptionRel(subName, oid, catalog.SubRelStateSyncDone, 0); err != nil {
+			if _, err := s.cfg.PubSub.AdvanceSubscriptionRel(subOID, oid, catalog.SubRelStateSyncDone, 0); err != nil {
 				return &executor.ExecError{Code: "XX000",
 					Message: fmt.Sprintf("subscription %q refresh: mark pg_subscription_rel ready: %v", subName, err)}
 			}
-			if _, err := s.cfg.PubSub.AdvanceSubscriptionRel(subName, oid, catalog.SubRelStateReady, 0); err != nil {
+			if _, err := s.cfg.PubSub.AdvanceSubscriptionRel(subOID, oid, catalog.SubRelStateReady, 0); err != nil {
 				return &executor.ExecError{Code: "XX000",
 					Message: fmt.Sprintf("subscription %q refresh: mark pg_subscription_rel ready: %v", subName, err)}
 			}
@@ -134,12 +140,12 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 	// Initial synchronization: one tablesync exchange per non-'r' row
 	// (upstream's tablesync workers; the command reports the workers'
 	// outcomes, so per-rel failures surface below).
-	syncErrs, failed := s.runSubscriptionTableSyncs(subName, conninfo, pubs, rels)
+	syncErrs, failed := s.runSubscriptionTableSyncs(subOID, conninfo, pubs, rels)
 	if failed {
 		// PG's failed tablesync worker exits and the apply worker
 		// relaunches it after wal_retrieve_retry_interval, logging the
 		// ERROR each time; goopg retries from a timer. M0149-0048f.
-		s.scheduleTableSyncRetry(subName, conninfo, dbOid, pubs, rels)
+		s.scheduleTableSyncRetry(subOID, conninfo, pubs, rels)
 	}
 	// Worker kill: the Publications snapshot the running worker
 	// dialed with is stale (and the slot must go ACTIVE→free before
@@ -152,7 +158,7 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 	// 'i'/'d' are picked up by the next refresh, as PG's failed
 	// tablesync workers leave them, and a stopped worker relaunches
 	// on the launcher's poll even when the statement aborts.
-	s.applyLauncher.StopWorker(subName)
+	s.applyLauncher.StopWorker(subOID)
 	if len(syncErrs) > 0 {
 		return &executor.ExecError{Code: "XX000",
 			Message: fmt.Sprintf("subscription %q refresh: table copy failed: %s", subName, strings.Join(syncErrs, "; "))}
@@ -164,13 +170,18 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 // pg_subscription_rel row of rels (upstream's tablesync workers), logs each
 // failed rel as an ERROR, and promotes the completed ones to READY. It
 // returns the manager-level errors and whether any rel failed.
-func (s *Server) runSubscriptionTableSyncs(subName, conninfo string, pubs []string, rels map[uint32]*refreshRel) ([]string, bool) {
+func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs []string, rels map[uint32]*refreshRel) ([]string, bool) {
+	subName := "" // for log messages
+	if sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID); ok {
+		subName = sub.Name
+	}
 	results, mgrErr := replication.RunTableSyncManager(context.Background(), replication.TableSyncManagerConfig{
 		PubSub:         s.cfg.PubSub,
+		SubOID:         subOID,
 		SubName:        subName,
 		Publications:   pubs,
 		CaptureSyncLSN: true,
-		Binary:         s.subscriptionBinary(subName, rels),
+		Binary:         s.subscriptionBinary(subOID),
 		ResolveRel: func(relOID uint32) (string, bool) {
 			rr, ok := rels[relOID]
 			if !ok {
@@ -185,7 +196,7 @@ func (s *Server) runSubscriptionTableSyncs(subName, conninfo string, pubs []stri
 			}
 			return &replication.ConnPair{Reader: pc.Reader, Writer: pc.Writer, Close: pc.Close}, nil
 		},
-		OpenWriter: s.refreshOpenWriter(subName, rels),
+		OpenWriter: s.refreshOpenWriter(subOID, rels),
 	})
 	var syncErrs []string
 	if mgrErr != nil {
@@ -218,10 +229,10 @@ func (s *Server) runSubscriptionTableSyncs(subName, conninfo string, pubs []stri
 		if r.Err != nil || r.FinalState != catalog.SubRelStateSyncDone {
 			continue
 		}
-		if sr, ok := s.cfg.PubSub.LookupSubscriptionRel(subName, r.RelOID); ok && sr.LSN != 0 {
+		if sr, ok := s.cfg.PubSub.LookupSubscriptionRel(subOID, r.RelOID); ok && sr.LSN != 0 {
 			continue
 		}
-		if _, perr := s.cfg.PubSub.AdvanceSubscriptionRel(subName, r.RelOID, catalog.SubRelStateReady, 1); perr == nil {
+		if _, perr := s.cfg.PubSub.AdvanceSubscriptionRel(subOID, r.RelOID, catalog.SubRelStateReady, 1); perr == nil {
 			continue
 		}
 	}
@@ -235,24 +246,16 @@ func (s *Server) runSubscriptionTableSyncs(subName, conninfo string, pubs []stri
 		// The tablesync worker's PG_CATCH (tablesync.c start_table_sync):
 		// with disable_on_error the failure disables the subscription; the
 		// retry timer then finds it disabled and stops. M0149-0071a.
-		for _, rr := range rels {
-			s.applyLauncher.DisableOnError(subName, rr.dbOid)
-			break
-		}
+		s.applyLauncher.DisableOnError(subOID)
 	}
 	return syncErrs, failed
 }
 
 // subscriptionBinary reads the subscription's binary option now, so a
 // retried table sync follows an ALTER SUBSCRIPTION ... SET (binary = ...).
-func (s *Server) subscriptionBinary(subName string, rels map[uint32]*refreshRel) bool {
-	for _, rr := range rels {
-		if sub, ok := s.cfg.PubSub.LookupSubscription(subName, rr.dbOid); ok {
-			return sub.Binary
-		}
-		break
-	}
-	return false
+func (s *Server) subscriptionBinary(subOID uint32) bool {
+	sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID)
+	return ok && sub.Binary
 }
 
 // refreshOpenWriter builds RunTableSyncManager's per-rel writer: a
@@ -261,7 +264,7 @@ func (s *Server) subscriptionBinary(subName string, rels map[uint32]*refreshRel)
 // tablesync workers commit one transaction per table) plus a
 // CopyFromExecutor bound to the local rel with every column in order
 // (the publisher's COPY stream is the full table).
-func (s *Server) refreshOpenWriter(subName string, rels map[uint32]*refreshRel) func(ctx context.Context, relOID uint32, remoteCols []string) (*replication.WriterPair, error) {
+func (s *Server) refreshOpenWriter(subOID uint32, rels map[uint32]*refreshRel) func(ctx context.Context, relOID uint32, remoteCols []string) (*replication.WriterPair, error) {
 	return func(ctx context.Context, relOID uint32, remoteCols []string) (*replication.WriterPair, error) {
 		rr, ok := rels[relOID]
 		if !ok {
@@ -276,7 +279,7 @@ func (s *Server) refreshOpenWriter(subName string, rels map[uint32]*refreshRel) 
 		if err != nil {
 			return nil, err
 		}
-		if s.subscriptionBinary(subName, rels) {
+		if s.subscriptionBinary(subOID) {
 			cols := make([]catalog.Column, len(colIdx))
 			for i, j := range colIdx {
 				cols[i] = tbl.Columns[j]

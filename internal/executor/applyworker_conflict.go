@@ -205,10 +205,10 @@ func pgServerLogText(ee *ExecError) string {
 // catalog; the id is derived from the subscription's OID and its name is
 // PG's "pg_<suboid>". M0149-0061j.
 func (w *ApplyWorker) replOrigin() uint16 {
-	if w.pubsub == nil || w.subName == "" {
+	if w.pubsub == nil || w.subOID == 0 {
 		return 0
 	}
-	sub, ok := w.pubsub.LookupSubscription(w.subName, w.dbOid())
+	sub, ok := w.pubsub.LookupSubscriptionByOID(w.subOID)
 	if !ok || sub == nil {
 		return 0
 	}

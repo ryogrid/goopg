@@ -8940,14 +8940,18 @@ func (p *parser) parseAlter() (Stmt, error) {
 		}
 		name := p.cur().Value
 		p.advance()
-		// ALTER PUBLICATION name RENAME TO newname. M0149-0043b.
-		if pubSubKind == KwPublication && p.acceptIdentKeyword("rename") {
+		// ALTER { PUBLICATION | SUBSCRIPTION } name RENAME TO newname.
+		// M0149-0043b, M0149-0080e.
+		if p.acceptIdentKeyword("rename") {
 			if _, err := p.expectKeyword(KwTo); err != nil {
 				return nil, err
 			}
 			tok, err := p.parseIdent()
 			if err != nil {
 				return nil, err
+			}
+			if pubSubKind == KwSubscription {
+				return &AlterSubscriptionRenameStmt{pos: t.Pos, Name: name, NewName: identText(tok)}, nil
 			}
 			return &AlterPublicationRenameStmt{pos: t.Pos, Name: name, NewName: identText(tok)}, nil
 		}

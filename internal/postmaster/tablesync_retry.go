@@ -32,57 +32,57 @@ func (s *Server) walRetrieveRetryInterval() time.Duration {
 // on PG). The retry stops once the subscription is gone or disabled, or
 // once none of rels is left in a non-ready state; a newer refresh of the
 // subscription replaces a pending retry. M0149-0048f.
-func (s *Server) scheduleTableSyncRetry(subName, conninfo string, dbOid uint32, pubs []string, rels map[uint32]*refreshRel) {
+func (s *Server) scheduleTableSyncRetry(subOID uint32, conninfo string, pubs []string, rels map[uint32]*refreshRel) {
 	s.tableSyncRetryMu.Lock()
 	defer s.tableSyncRetryMu.Unlock()
 	if s.tableSyncRetry == nil {
-		s.tableSyncRetry = map[string]*time.Timer{}
+		s.tableSyncRetry = map[uint32]*time.Timer{}
 	}
-	if t := s.tableSyncRetry[subName]; t != nil {
+	if t := s.tableSyncRetry[subOID]; t != nil {
 		t.Stop()
 	}
 	var timer *time.Timer
 	timer = time.AfterFunc(s.walRetrieveRetryInterval(), func() {
 		s.tableSyncRetryMu.Lock()
-		current := s.tableSyncRetry[subName] == timer
+		current := s.tableSyncRetry[subOID] == timer
 		if current {
-			delete(s.tableSyncRetry, subName)
+			delete(s.tableSyncRetry, subOID)
 		}
 		s.tableSyncRetryMu.Unlock()
 		if !current {
 			return // replaced by a newer refresh
 		}
-		pending := s.pendingTableSyncRels(subName, dbOid, rels)
+		pending := s.pendingTableSyncRels(subOID, rels)
 		if len(pending) == 0 {
 			return
 		}
 		// A table sync worker reads its subscription when it starts, so a
 		// retry uses the conninfo of a later ALTER SUBSCRIPTION ...
 		// CONNECTION. M0149-0080d.
-		if sub, ok := s.cfg.PubSub.LookupSubscription(subName, dbOid); ok {
+		if sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID); ok {
 			conninfo = sub.Conninfo
 		}
-		if _, failed := s.runSubscriptionTableSyncs(subName, conninfo, pubs, pending); failed {
-			s.scheduleTableSyncRetry(subName, conninfo, dbOid, pubs, pending)
+		if _, failed := s.runSubscriptionTableSyncs(subOID, conninfo, pubs, pending); failed {
+			s.scheduleTableSyncRetry(subOID, conninfo, pubs, pending)
 		}
 	})
-	s.tableSyncRetry[subName] = timer
+	s.tableSyncRetry[subOID] = timer
 }
 
 // pendingTableSyncRels is the subset of rels whose pg_subscription_rel row
 // still waits for its initial copy, or nil when the subscription was
 // dropped or disabled since.
-func (s *Server) pendingTableSyncRels(subName string, dbOid uint32, rels map[uint32]*refreshRel) map[uint32]*refreshRel {
+func (s *Server) pendingTableSyncRels(subOID uint32, rels map[uint32]*refreshRel) map[uint32]*refreshRel {
 	if s.cfg.PubSub == nil {
 		return nil
 	}
-	sub, ok := s.cfg.PubSub.LookupSubscription(subName, dbOid)
+	sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID)
 	if !ok || !sub.Enabled {
 		return nil
 	}
 	pending := map[uint32]*refreshRel{}
 	for oid, rr := range rels {
-		sr, tracked := s.cfg.PubSub.LookupSubscriptionRel(subName, oid)
+		sr, tracked := s.cfg.PubSub.LookupSubscriptionRel(subOID, oid)
 		if tracked && sr.State != catalog.SubRelStateReady && sr.State != catalog.SubRelStateSyncDone {
 			pending[oid] = rr
 		}

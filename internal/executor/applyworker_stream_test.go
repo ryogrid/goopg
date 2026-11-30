@@ -472,18 +472,18 @@ func TestApplyWorkerTwoPhase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("s2pc", subTbl.OID); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s2pc"), subTbl.OID); err != nil {
 		t.Fatal(err)
 	}
 	for _, st := range []string{catalog.SubRelStateDataCopy, catalog.SubRelStateSyncDone, catalog.SubRelStateReady} {
-		if _, err := ps.AdvanceSubscriptionRel("s2pc", subTbl.OID, st, 0); err != nil {
+		if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s2pc"), subTbl.OID, st, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
 	hooks := &fakePreparedHooks{max: 10, prepared: map[string]transam.Transaction{}, mgr: subCtx.TxnMgr}
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
 	defer w.SafeRollback()
-	w.SetSubscriptionContext(ps, "s2pc")
+	w.SetSubscriptionContext(ps, ps.SubscriptionOID("s2pc"))
 	w.SetPreparedHooks(hooks)
 	w.SetTwoPhase(true)
 
@@ -618,11 +618,11 @@ func newStreamPrepareFixture(t *testing.T, parallel bool) *streamPrepareFixture 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("s2pcs", subTbl.OID); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s2pcs"), subTbl.OID); err != nil {
 		t.Fatal(err)
 	}
 	for _, st := range []string{catalog.SubRelStateDataCopy, catalog.SubRelStateSyncDone, catalog.SubRelStateReady} {
-		if _, err := ps.AdvanceSubscriptionRel("s2pcs", subTbl.OID, st, 0); err != nil {
+		if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s2pcs"), subTbl.OID, st, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -631,7 +631,7 @@ func newStreamPrepareFixture(t *testing.T, parallel bool) *streamPrepareFixture 
 	f.w = NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
 	t.Cleanup(f.w.SafeRollback)
 	f.w.SetLogger(slog.New(slog.NewTextHandler(&syncWriter{w: f.log}, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	f.w.SetSubscriptionContext(ps, "s2pcs")
+	f.w.SetSubscriptionContext(ps, ps.SubscriptionOID("s2pcs"))
 	f.w.SetPreparedHooks(f.hooks)
 	f.w.SetTwoPhase(true)
 	f.w.SetStreamingParallel(parallel)

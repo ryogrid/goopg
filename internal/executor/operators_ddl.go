@@ -214,6 +214,8 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 		return nil, o.execAlterSubscriptionEnable(s)
 	case *parser.AlterSubscriptionConnectionStmt:
 		return nil, o.execAlterSubscriptionConnection(s)
+	case *parser.AlterSubscriptionRenameStmt:
+		return nil, o.execAlterSubscriptionRename(s)
 	case *parser.AlterSubscriptionSkipStmt:
 		return nil, o.execAlterSubscriptionSkip(s)
 	case *parser.AlterSubscriptionSetStmt:
@@ -1600,7 +1602,7 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 	// walrcv_create_slot(two_phase) + UpdateTwoPhaseState(ENABLED); goopg
 	// creates the slot, then ALTER_REPLICATION_SLOT (TWO_PHASE)). M0149-0068b.
 	if opts.twoPhase && !opts.copyData && opts.connect && opts.createSlot && slotName != "" &&
-		len(o.ctx.PubSub.SubscriptionRels(s.Name)) > 0 && o.ctx.AlterSubscriptionSlot != nil {
+		len(o.ctx.PubSub.SubscriptionRels(sub.OID)) > 0 && o.ctx.AlterSubscriptionSlot != nil {
 		on := true
 		if aerr := o.ctx.AlterSubscriptionSlot(s.Name, s.Conninfo, slotName, &on, nil); aerr != nil {
 			return aerr
@@ -1737,7 +1739,7 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: err.Error()}
 	}
 	if sub.SlotName != "" && o.ctx.DropSubscriptionSlot != nil {
-		if err := o.ctx.DropSubscriptionSlot(s.Name, sub.Conninfo, sub.SlotName); err != nil {
+		if err := o.ctx.DropSubscriptionSlot(sub.OID, sub.Conninfo, sub.SlotName); err != nil {
 			o.ctx.PubSub.CreateSubscriptionDuringRecovery(sub)
 			if o.ctx.OnSubscriptionChange != nil {
 				o.ctx.OnSubscriptionChange()
@@ -1883,7 +1885,7 @@ func (o *ddlOp) checkPublicationsOrigin(subName, conninfo string, pubs []string,
 	var exclude [][2]string
 	if subRelsOf != "" && o.ctx.PubSub != nil {
 		if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-			for _, r := range o.ctx.PubSub.SubscriptionRels(subRelsOf) {
+			for _, r := range o.ctx.PubSub.SubscriptionRels(o.ctx.PubSub.SubscriptionOID(subRelsOf, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
 				if tbl, ok := im.LookupTableByOID(r.RelOID); ok && tbl != nil {
 					schema := tbl.Schema
 					if schema == "" {
@@ -2325,9 +2327,83 @@ func (o *ddlOp) execAlterSubscriptionEnable(s *parser.AlterSubscriptionEnableStm
 	return nil
 }
 
+// checkSubscriptionOwner is object_ownercheck on a subscription: the current
+// role must be a superuser or have the privileges of its owner. RENAME TO
+// and CONNECTION use it; the other ALTER SUBSCRIPTION commands and DROP do
+// not check yet (M0149-0116). M0149-0080e.
+func (o *ddlOp) checkSubscriptionOwner(sub *catalog.Subscription) error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil // no role catalog (embedded use)
+	}
+	owner := sub.Owner
+	if owner == 0 {
+		owner = catalog.BootstrapSuperuserOID
+	}
+	// HasPrivsOfRole is true for a superuser.
+	if !im.HasPrivsOfRole(o.currentDDLOwnerOID(), owner) {
+		return &ExecError{Code: "42501", Message: fmt.Sprintf("must be owner of subscription %s", sub.Name)}
+	}
+	return nil
+}
+
+// checkSubscriptionRenamePermission is AlterObjectRename_internal's
+// permission check for a subscription: a superuser may always rename it;
+// anyone else needs the privileges of its owner and CREATE on the database.
+// M0149-0080e.
+func (o *ddlOp) checkSubscriptionRenamePermission(sub *catalog.Subscription) error {
+	if err := o.checkSubscriptionOwner(sub); err != nil {
+		return err
+	}
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	role := o.currentDDLOwnerOID()
+	if !im.IsSuperuser(role) && !databasePrivHeld(im, role, o.ctx.CurrentDatabase, []privWant{{letter: 'C'}}) {
+		return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for database %s", o.ctx.CurrentDatabase)}
+	}
+	return nil
+}
+
+// execAlterSubscriptionRename handles ALTER SUBSCRIPTION name RENAME TO
+// newname (AlterObjectRename_internal for OBJECT_SUBSCRIPTION): 42704 for a
+// missing subscription, 42501 without permission — checked before the new
+// name, as in PG — 42710 when newname is taken, then the
+// pg_subscription row is rewritten under the same OID and the launcher
+// restarts the worker under the new name (maybe_reread_subscription).
+// M0149-0080e.
+func (o *ddlOp) execAlterSubscriptionRename(s *parser.AlterSubscriptionRenameStmt) error {
+	if o.ctx.PubSub == nil {
+		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER SUBSCRIPTION requires PubSub registry in Context"}
+	}
+	subDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if cur, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
+		if err := o.checkSubscriptionRenamePermission(cur); err != nil {
+			return err
+		}
+	}
+	sub, err := o.ctx.PubSub.RenameSubscription(s.Name, s.NewName, subDBOid)
+	switch {
+	case errors.Is(err, catalog.ErrSubscriptionNotFound):
+		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription \"%s\" does not exist", s.Name)}
+	case errors.Is(err, catalog.ErrSubscriptionExists):
+		return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("subscription \"%s\" already exists", s.NewName)}
+	case err != nil:
+		return err
+	}
+	if err := syncSubscriptionRow(o.ctx, sub.OID, sub); err != nil {
+		return fmt.Errorf("pg_subscription heap write: %w", err)
+	}
+	if o.ctx.OnSubscriptionChange != nil {
+		o.ctx.OnSubscriptionChange()
+	}
+	return nil
+}
+
 // execAlterSubscriptionConnection is AlterSubscription's
-// ALTER_SUBSCRIPTION_CONNECTION (subscriptioncmds.c): check the conninfo
-// (walrcv_check_conninfo) and write subconninfo. The publisher is not
+// ALTER_SUBSCRIPTION_CONNECTION (subscriptioncmds.c): the current role must
+// own the subscription; check the conninfo (walrcv_check_conninfo) and write subconninfo. The publisher is not
 // contacted. The launcher then restarts the apply worker with the new
 // conninfo (maybe_reread_subscription). M0149-0080d.
 func (o *ddlOp) execAlterSubscriptionConnection(s *parser.AlterSubscriptionConnectionStmt) error {
@@ -2335,8 +2411,12 @@ func (o *ddlOp) execAlterSubscriptionConnection(s *parser.AlterSubscriptionConne
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER SUBSCRIPTION requires PubSub registry in Context"}
 	}
 	subDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	if _, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); !ok {
+	sub, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid)
+	if !ok {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription %q does not exist", s.Name)}
+	}
+	if err := o.checkSubscriptionOwner(sub); err != nil {
+		return err
 	}
 	if err := checkConninfoSyntax(s.Conninfo, s.Pos()); err != nil {
 		return err
