@@ -17553,7 +17553,7 @@ verify each at HEAD when the task starts.
   - 2026-12-01 \(done\): the missing line was a symptom: goopg sent BEGIN and COMMIT for every transaction, even with nothing published. PgOutput now sends the BEGIN with the first message that goes out \(pgoutput\_send\_begin\) and no COMMIT without one \(pgoutput\_commit\_txn\). Streamed and two-phase transactions are not held back. Under synchronous replication, the walsender sends a keepalive for a skipped transaction \(WalSndUpdateProgress\). A DELETE without an old tuple is not sent. The SQL functions use the same rule. The plugin logs to the server's logger, because log\_min\_messages does not affect a plain slog.Debug.
   - Checked against a private PG 18.3: the LSNs of the SQL function rows match for inserts and messages, and unpublished commits take about 5 ms with a synchronous PG subscriber and 10 ms with a goopg one. No automated test covers the keepalive. Three 001 runs in a row passed 114/114. Next: close M0149-0080 \(replace the shortcut and its inventory row in one commit\).
   Movement: yes — tap 001\_rep\_changes assertions 112/114→114/114 \(all three pairings 38/38\)
-- [ ] **M0149-0081 — re-port subscription/t/004_sync.pl to the M0149 contract**
+- [x] **M0149-0081 — re-port subscription/t/004_sync.pl to the M0149 contract**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/004_sync.pl` — initial table synchronisation by tablesync workers.
@@ -17561,6 +17561,8 @@ verify each at HEAD when the task starts.
   Likely prerequisites \(verify at start\): tablesync over libpq \(COPY from the publisher, `pg_subscription_rel` i→d→s→r states\), sync-worker error retry, tablesync slot / origin cleanup on DROP SUBSCRIPTION; overlap M0122-0014. Inventory row stays `port` until this closes.
   - 2026-12-01 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription004SyncWire \(gated GOOPG\_TAP\_004\) has all 9 upstream assertions, in order, in three pairings. First run 13/27: all-goopg 2/9, PG→goopg 2/9, goopg→PG 9/9. Both goopg-subscriber pairings stop at the same wait \(0081a\). The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0081.
   Movement: none — baseline 13/27; no product change
+  - 2026-12-01 \(done\): the faithful port replaced the in-process shortcut under the same name, TestPort\_Subscription004Sync, now in subscription\_004\_sync\_test.go with no gate. The old test and the three helpers only it used \(subDrive, subScanInt1, scanIntCol\) are gone. A script compared the port with the .pl first: all 52 steps are the same and in the same order. The final test passed 3 runs in a row, 9/9 in each pairing. Row S-004 names it and its pairings. It was not in expected-failures.csv.
+  Movement: none — close\-out: tap 004\_sync stays 27/27, reached by 0081b \(13/27 in the first run\)
 - [x] **M0149-0081a — pg_stat_subscription shows no subscriptions or workers**
   Kind: impl
   Parent: M0149-0081

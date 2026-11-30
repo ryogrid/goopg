@@ -1,28 +1,20 @@
 package testport
 
 import (
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
-// TestPort_Subscription004SyncWire is the M0149-0081 re-port of
-// postgres/src/test/subscription/t/004_sync.pl to the M0149 contract: real
-// publisher and subscriber servers, every upstream assertion, in upstream
-// order, in three pairings. Assertions are counted ("tap 004 <pairing>:
-// a/n") and do not stop the run; a timeout does, as upstream's die does.
-//
-// The in-process TestPort_Subscription004Sync stays the must-pass function
-// until this one passes everywhere and replaces it (the milestone's re-port
-// rules 2 and 3). Set GOOPG_TAP_004=1 to run this one.
-func TestPort_Subscription004SyncWire(t *testing.T) {
+// TestPort_Subscription004Sync ports
+// postgres/src/test/subscription/t/004_sync.pl (M0149-0081): real publisher
+// and subscriber servers, every upstream assertion, in upstream order, in
+// three pairings. Assertions are counted ("tap 004 <pairing>: a/n") and do
+// not stop the run; a timeout does, as upstream's die does.
+func TestPort_Subscription004Sync(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subscription TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_004") == "" {
-		t.Skip("M0149-0081 re-port in progress; set GOOPG_TAP_004=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

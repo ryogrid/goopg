@@ -6,7 +6,7 @@
 //
 // Run one:
 //
-//	go test -v -run TestPort_Subscription004Sync ./internal/testport/
+//	go test -v -run TestPort_Subscription026Stats ./internal/testport/
 package testport
 
 import (
@@ -21,79 +21,6 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
-
-// TestPort_Subscription004Sync ports postgres/src/test/subscription/t/004_sync.pl
-// Upstream: tests initial table synchronisation — CREATE SUBSCRIPTION against a
-// non-empty publisher copies pre-existing rows (initial COPY phase), then
-// hands off to streaming with no gaps and no duplicates.
-//
-// Adaptation: initial COPY is driven as a batch of INSERT messages (the
-// pgoutput representation of the COPY phase). The handoff to streaming
-// INSERT is tested by appending a further INSERT after the batch.
-// The no-duplicate invariant is verified by counting final rows.
-func TestPort_Subscription004Sync(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping subscription sync test in short mode")
-	}
-	// upstream: postgres/src/test/subscription/t/004_sync.pl
-
-	tabCols := []catalog.Column{
-		{Name: "a", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
-	}
-	pubCat, pubRel, snap := subMakePub(t, "tab_rep", tabCols)
-	sub := newSubDB(t)
-	if _, err := sub.cat.CreateTable(parser.ObjectName{Name: "tab_rep"}, tabCols); err != nil {
-		t.Fatal(err)
-	}
-	_ = pubCat
-	w := executor.NewApplyWorker(sub.cat, sub.pool, sub.txnMgr)
-
-	// Simulate initial table sync: apply N pre-existing rows as a single batch
-	// (mirrors upstream's INSERT...generate_series(1,10) before subscription).
-	const N = 10
-	initChanges := make([]xlog.Change, N)
-	for i := 0; i < N; i++ {
-		initChanges[i] = xlog.Change{
-			Kind:     xlog.ChangeInsert,
-			Rel:      pubRel,
-			NewTuple: subTuple1(t, i+1),
-		}
-	}
-	subDrive(t, snap, w, 1, initChanges)
-
-	// Verify initial sync: N rows present, no gaps.
-	vals := subScanInt1(t, sub, "tab_rep", tabCols)
-	if len(vals) != N {
-		t.Fatalf("initial sync: got %d rows, want %d", len(vals), N)
-	}
-	seen := make(map[int]bool)
-	for _, v := range vals {
-		if seen[v] {
-			t.Errorf("duplicate row value %d after initial sync", v)
-		}
-		seen[v] = true
-	}
-
-	// Streaming INSERT after sync handoff — no gap, no duplicate.
-	subDrive(t, snap, w, 2, []xlog.Change{{
-		Kind:     xlog.ChangeInsert,
-		Rel:      pubRel,
-		NewTuple: subTuple1(t, N+1),
-	}})
-	vals = subScanInt1(t, sub, "tab_rep", tabCols)
-	if len(vals) != N+1 {
-		t.Fatalf("after streaming INSERT: got %d rows, want %d", len(vals), N+1)
-	}
-	maxVal := vals[0]
-	for _, v := range vals[1:] {
-		if v > maxVal {
-			maxVal = v
-		}
-	}
-	if seen[maxVal] {
-		t.Errorf("streaming INSERT produced duplicate row value %d", maxVal)
-	}
-}
 
 // TestPort_Subscription026Stats ports postgres/src/test/subscription/t/026_stats.pl
 // Upstream: verifies pg_stat_subscription and pg_stat_replication are populated
@@ -224,44 +151,6 @@ func subMakePub(t *testing.T, tableName string, cols []catalog.Column) (catalog.
 	return cat, cat.RelFileNode(tbl), xlog.BuildCatalogSnapshot(cat, nil)
 }
 
-// subDrive applies a batch of changes as one transaction to the apply worker.
-func subDrive(t *testing.T, snap *xlog.CatalogSnapshot, w *executor.ApplyWorker, xid uint32, changes []xlog.Change) {
-	t.Helper()
-	commitLSN := uint64(xid) * 100
-
-	applyPayload := func(payload []byte) {
-		t.Helper()
-		for len(payload) > 0 {
-			m, err := xlog.DecodeMessage(payload)
-			if err != nil {
-				t.Fatalf("DecodeMessage: %v", err)
-			}
-			if _, err := w.ApplyMessage(m); err != nil {
-				t.Fatalf("ApplyMessage(kind=%q): %v", m.Kind, err)
-			}
-			payload = payload[logicalRepMsgLen(m, payload):]
-		}
-	}
-
-	encode := func(fn func(*xlog.PgOutput) error) []byte {
-		t.Helper()
-		var buf bytes.Buffer
-		po := xlog.NewPgOutput(snap, &buf)
-		if err := fn(po); err != nil {
-			t.Fatal(err)
-		}
-		return buf.Bytes()
-	}
-
-	applyPayload(xlog.EncodeBegin(storage.TransactionID(xid), commitLSN))
-	for _, c := range changes {
-		applyPayload(encode(func(po *xlog.PgOutput) error { return po.Change(c) }))
-	}
-	applyPayload(encode(func(po *xlog.PgOutput) error {
-		return po.Commit(storage.TransactionID(xid), commitLSN)
-	}))
-}
-
 // subTuple1 encodes a single int4 column as a v0 heap tuple.
 func subTuple1(t *testing.T, v int) []byte {
 	t.Helper()
@@ -273,56 +162,4 @@ func subTuple1(t *testing.T, v int) []byte {
 		t.Fatal(err)
 	}
 	return tup
-}
-
-// subScanInt1 scans a single-int4-column table and returns the values.
-func subScanInt1(t *testing.T, db *subDB, tableName string, cols []catalog.Column) []int {
-	t.Helper()
-	tbl, _ := db.cat.LookupTable(parser.ObjectName{Name: tableName})
-	if tbl == nil {
-		t.Fatalf("subScanInt1: table %q not found", tableName)
-	}
-	rel := db.cat.RelFileNode(tbl)
-	return scanIntCol(t, db, rel, cols, 0)
-}
-
-// scanIntCol scans the heap of rel and returns the int value of colIdx for each visible row.
-func scanIntCol(t *testing.T, db *subDB, rel storage.RelFileNode, cols []catalog.Column, colIdx int) []int {
-	t.Helper()
-	tx, err := db.txnMgr.Begin(transam.IsolationReadCommitted)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.txnMgr.Rollback(tx)
-	snap, _ := db.txnMgr.SnapshotFor(tx)
-
-	var out []int
-	nBlocks, _ := db.pool.NBlocks(rel)
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		s, _ := db.pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			db.pool.Unpin(s)
-			continue
-		}
-		count, _ := storage.PageLinePointerCount(page)
-		for slot := uint16(1); slot <= uint16(count); slot++ {
-			tup, err := storage.PageGetHeapTuple(page, slot)
-			if err != nil {
-				continue
-			}
-			if !transam.TupleVisible(tup.Header, snap, tx.XID, storage.InvalidCommandId, nil, nil) {
-				continue
-			}
-			row, _ := executor.DecodeRow(cols, tup.Data)
-			if len(row) > colIdx {
-				out = append(out, int(row[colIdx].Int))
-			}
-		}
-		s.RUnlock()
-		db.pool.Unpin(s)
-	}
-	return out
 }

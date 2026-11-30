@@ -51,6 +51,11 @@ and subscription, verifies INSERT, UPDATE, and DELETE are replicated. Also tests
   WAL, no GUC needed.
 
 ### TestPort_Subscription004Sync
+
+> **Replaced by M0149\-0081 \(2026\-12\-01\):** the test of this name now uses real servers in three pairings and lives in
+> `internal/testport/subscription_004_sync_test.go`. This document describes the old in\-process version. See
+> [0149\-0081](../0100-0149/0149-0081-subscription-sync.md).
+
 **Upstream:** `postgres/src/test/subscription/t/004_sync.pl`
 **Rationale:** Tests initial table synchronisation: when a subscription is created
 against a non-empty table, the sync worker copies the existing rows and then

@@ -1,15 +1,17 @@
 # 0149-0081 — Re-port subscription/t/004\_sync.pl
 
-Status: in progress. 0081a and 0081b are done, and all 27 assertions pass. The port still has to replace the shortcut.
+Status: done (2026-12-01). All 9 assertions pass in all three pairings, three runs in a row.
 
 ## Why a re-port
 
-`TestPort_Subscription004Sync` starts no server. It sends a batch of INSERT messages through `PgOutput` and
-`ApplyWorker` in place of the initial COPY, so no table sync worker runs. It stays the must-pass function, and its
-inventory row stays `port`, until the faithful port passes and replaces it (milestone re-port rules 2 and 3).
+The old `TestPort_Subscription004Sync` started no server. It sent a batch of INSERT messages through `PgOutput` and
+`ApplyWorker` in place of the initial COPY, so no table sync worker ran.
 
-`TestPort_Subscription004SyncWire` (`internal/testport/subscription_004_sync_test.go`, gated by `GOOPG_TAP_004`) has
-all 9 upstream assertions, in order, on one publisher and one subscriber. A failed assertion does not stop the run; a
+The faithful port replaced it on 2026-12-01 and kept its name (milestone re-port rule 3). While it was in progress it
+was `TestPort_Subscription004SyncWire`, gated by `GOOPG_TAP_004`. Before the swap, a script compared it with the `.pl`:
+all 52 steps (SQL, waits, expected values, assertions and stops) are the same and in the same order.
+
+`TestPort_Subscription004Sync` (`internal/testport/subscription_004_sync_test.go`) has all 9 upstream assertions, in order, on one publisher and one subscriber. A failed assertion does not stop the run; a
 timeout does, like upstream's `die`. It logs the passed count, and a run that otherwise passes still fails if it did
 not reach all 9. `waitForSubscriptionSync` now accepts a nil publisher and then skips the catch-up wait, as
 `Cluster.pm` does: 004 calls it that way three times.
@@ -36,7 +38,7 @@ not reach all 9. `waitForSubscriptionSync` now accepts a nil publisher and then 
 | PG 18.3 publisher → goopg subscriber | 2 | 8 | 9 | nothing |
 | goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | nothing |
 
-After 0081b, three runs in a row passed all 27 assertions.
+Three runs in a row passed all 27 assertions after 0081b, and three more did so with the final, ungated test.
 
 ## 0081a — pg\_stat\_subscription shows subscriptions and workers (done)
 
