@@ -28,14 +28,14 @@ func TestSubscribersRegisterUnregisterRoundTrip(t *testing.T) {
 }
 
 // TestSubscriberWorkerTypeDefaults: an empty WorkerType registers
-// as "leader" so callers don't have to spell it out for the common
+// as "apply" so callers don't have to spell it out for the common
 // case.
 func TestSubscriberWorkerTypeDefaults(t *testing.T) {
 	s := NewSubscribers()
 	s.Register(SubscriberState{SubName: "sub1", PID: 1})
 	got := s.Snapshot()[0]
-	if got.WorkerType != SubscriberWorkerLeader {
-		t.Errorf("WorkerType=%q want leader", got.WorkerType)
+	if got.WorkerType != SubscriberWorkerApply {
+		t.Errorf("WorkerType=%q want apply", got.WorkerType)
 	}
 }
 
@@ -61,9 +61,9 @@ func TestSubscriberLSNMonotonic(t *testing.T) {
 // stable-order contract pg_stat_subscription readers depend on.
 func TestSubscribersSnapshotSorted(t *testing.T) {
 	s := NewSubscribers()
-	s.Register(SubscriberState{SubName: "sub_b", WorkerType: SubscriberWorkerLeader, PID: 1})
+	s.Register(SubscriberState{SubName: "sub_b", WorkerType: SubscriberWorkerApply, PID: 1})
 	s.Register(SubscriberState{SubName: "sub_a", WorkerType: SubscriberWorkerTablesync, RelOID: 30, PID: 5})
-	s.Register(SubscriberState{SubName: "sub_a", WorkerType: SubscriberWorkerLeader, PID: 2})
+	s.Register(SubscriberState{SubName: "sub_a", WorkerType: SubscriberWorkerApply, PID: 2})
 	s.Register(SubscriberState{SubName: "sub_a", WorkerType: SubscriberWorkerTablesync, RelOID: 10, PID: 3})
 	got := s.Snapshot()
 	want := []struct {
@@ -72,10 +72,10 @@ func TestSubscribersSnapshotSorted(t *testing.T) {
 		oid  uint32
 		pid  uint32
 	}{
-		{"sub_a", SubscriberWorkerLeader, 0, 2},
+		{"sub_a", SubscriberWorkerApply, 0, 2},
 		{"sub_a", SubscriberWorkerTablesync, 10, 3},
 		{"sub_a", SubscriberWorkerTablesync, 30, 5},
-		{"sub_b", SubscriberWorkerLeader, 0, 1},
+		{"sub_b", SubscriberWorkerApply, 0, 1},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("len=%d want %d", len(got), len(want))

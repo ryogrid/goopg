@@ -288,6 +288,9 @@ type Config struct {
 	// itself so the pg_stat_replication virtual view can render a
 	// live row per active sender. nil makes registration a no-op.
 	WalSenders *xlog.Senders
+	// WalSubscribers, when set, is where the logical replication workers
+	// register for pg_stat_subscription. M0149-0081a.
+	WalSubscribers *xlog.Subscribers
 
 	// WAL exposes the WAL writer's WrittenLSN() so IDENTIFY_SYSTEM
 	// can report a current xlogpos. nil → IDENTIFY_SYSTEM reports
@@ -571,6 +574,8 @@ func New(cfg Config) *Server {
 				}
 				return v.Display(), true
 			},
+			Subscribers: cfg.WalSubscribers,
+			NextPID:     func() uint32 { return s.nextPID.Add(1) },
 			// Two-phase apply (M0149-0068b).
 			PersistSubscription: s.persistSubscriptionRow,
 			ApplyPrepared:       applyPreparedHooks{s: s},

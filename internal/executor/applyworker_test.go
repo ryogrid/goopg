@@ -1338,7 +1338,7 @@ func TestApplyWorkerStatHandleAdvancesOnCommit(t *testing.T) {
 	statHandle := subs.Register(xlog.SubscriberState{
 		SubID:      99,
 		SubName:    "sub_stat",
-		WorkerType: xlog.SubscriberWorkerLeader,
+		WorkerType: xlog.SubscriberWorkerApply,
 		PID:        7777,
 	})
 	defer subs.Unregister(statHandle)

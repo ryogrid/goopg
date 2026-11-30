@@ -197,6 +197,10 @@ func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs 
 			return &replication.ConnPair{Reader: pc.Reader, Writer: pc.Writer, Close: pc.Close}, nil
 		},
 		OpenWriter: s.refreshOpenWriter(subOID, rels),
+		// The table sync worker's pg_stat_subscription row. M0149-0081a.
+		OpenStat: func(_ context.Context, relOID uint32) (*replication.StatPair, error) {
+			return s.applyLauncher.OpenTableSyncStat(subOID, relOID), nil
+		},
 	})
 	var syncErrs []string
 	if mgrErr != nil {

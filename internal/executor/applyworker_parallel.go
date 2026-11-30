@@ -56,6 +56,8 @@ type paWorker struct {
 	// transaction, so a subtransaction abort can undo that subtransaction's
 	// changes and everything after them (worker-side only). M0149-0066.
 	applied []*xlog.DecodedMessage
+	// onExit is what the leader's SetParallelWorkerHook returned.
+	onExit func()
 }
 
 // send is pa_send_data: queue m for the worker, or, when its queue is full
@@ -79,6 +81,11 @@ func (w *ApplyWorker) paSend(pa *paWorker, m *xlog.DecodedMessage) {
 
 // SetStreamingParallel marks the subscription's streaming = parallel.
 func (w *ApplyWorker) SetStreamingParallel(on bool) { w.parallel = on }
+
+// SetParallelWorkerHook sets the function called when a parallel apply
+// worker starts; the function it returns is called when that worker exits.
+// It registers the worker in pg_stat_subscription. M0149-0081a.
+func (w *ApplyWorker) SetParallelWorkerHook(fn func() func()) { w.onParallelStart = fn }
 
 // SetSettingFunc lets the worker read the subscriber's GUCs
 // (max_parallel_apply_workers_per_subscription,
@@ -135,6 +142,9 @@ func (w *ApplyWorker) startParallelWorker(xid storage.TransactionID) *paWorker {
 		w.paWorkers = map[storage.TransactionID]*paWorker{}
 	}
 	w.paWorkers[xid] = pa
+	if w.onParallelStart != nil {
+		pa.onExit = w.onParallelStart()
+	}
 	go pa.run()
 	return pa
 }
@@ -144,6 +154,9 @@ func (w *ApplyWorker) startParallelWorker(xid storage.TransactionID) *paWorker {
 // at the stream commit or abort.
 func (pa *paWorker) run() {
 	defer close(pa.done)
+	if pa.onExit != nil {
+		defer pa.onExit() // before done: the leader then sees it gone
+	}
 	w := pa.w
 	var failed error
 	applied := 0

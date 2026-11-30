@@ -53,6 +53,13 @@ const (
 
 // LogicalReceiverConfig parameterises a single subscriber session.
 type LogicalReceiverConfig struct {
+	// OpenStat registers this connection's apply worker in
+	// pg_stat_subscription and returns its handle and a function that
+	// removes it. Run calls it before each connection attempt: PG's worker
+	// exits on any error and is restarted with a new pid. nil: none.
+	// M0149-0081a.
+	OpenStat func() (*xlog.Subscriber, func())
+
 	// PrimaryAddr is `host:port` of the publisher's listener.
 	PrimaryAddr string
 
@@ -156,6 +163,9 @@ type LogicalReceiver struct {
 	// messages then carry an xid (M0149-0063b). Touched only by the receive
 	// loop.
 	inStream bool
+	// stat is the current worker's pg_stat_subscription handle (OpenStat),
+	// nil without one. Touched only by the receive loop.
+	stat *xlog.Subscriber
 
 	cfg LogicalReceiverConfig
 
@@ -811,6 +821,11 @@ func (r *LogicalReceiver) Run(ctx context.Context) error {
 		preDialed := r.conn != nil && !r.closed
 		r.mu.Unlock()
 
+		closeStat := func() {}
+		if r.cfg.OpenStat != nil {
+			r.stat, closeStat = r.cfg.OpenStat()
+		}
+
 		var iterErr error
 		if preDialed {
 			iterErr = r.streamFrames(ctx)
@@ -822,6 +837,8 @@ func (r *LogicalReceiver) Run(ctx context.Context) error {
 		// half-applied transaction. The apply worker survives.
 		r.closeConn()
 		r.cfg.Apply.SafeRollback()
+		r.stat = nil
+		closeStat()
 
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -960,6 +977,9 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 		m := parsed.(*libpq.WALDataMessage)
 		r.noteReceived(m.StartLSN)
 		r.noteReceived(m.EndLSN)
+		if r.stat != nil {
+			r.stat.UpdateStats(r.lastReceived.Load(), m.SendTime, false)
+		}
 		if len(m.WALBytes) == 0 {
 			return nil
 		}
@@ -1023,6 +1043,9 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 	case libpq.ReplMsgKeepalive:
 		ka := parsed.(*libpq.KeepaliveMessage)
 		r.noteReceived(ka.WALEnd)
+		if r.stat != nil {
+			r.stat.UpdateStats(r.lastReceived.Load(), ka.SendTime, true)
+		}
 		// LogicalRepApplyLoop re-reads the subscription between
 		// transactions (maybe_reread_subscription): a lost owner
 		// superuser restarts the worker even while idle. M0149-0057a.

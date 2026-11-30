@@ -187,6 +187,24 @@ func syncOneRel(ctx context.Context, cfg TableSyncManagerConfig, relOID uint32, 
 	}
 	res.Relname = relname
 
+	// The worker is running, and visible, before it connects.
+	var statHandle *xlog.Subscriber
+	if cfg.OpenStat != nil {
+		stat, err := cfg.OpenStat(ctx, relOID)
+		if err != nil {
+			res.Err = fmt.Errorf("tablesync_manager: open stat for rel %d (%s): %w", relOID, relname, err)
+			return res
+		}
+		if stat != nil {
+			statHandle = stat.Stat
+			defer func() {
+				if stat.Close != nil {
+					_ = stat.Close()
+				}
+			}()
+		}
+	}
+
 	conn, err := cfg.OpenConn(ctx, relOID)
 	if err != nil {
 		res.Err = fmt.Errorf("tablesync_manager: open conn for rel %d (%s): %w", relOID, relname, err)
@@ -230,23 +248,6 @@ func syncOneRel(ctx context.Context, cfg TableSyncManagerConfig, relOID uint32, 
 		return writer.Close()
 	}
 	defer func() { _ = closeWriter() }()
-
-	var statHandle *xlog.Subscriber
-	if cfg.OpenStat != nil {
-		stat, err := cfg.OpenStat(ctx, relOID)
-		if err != nil {
-			res.Err = fmt.Errorf("tablesync_manager: open stat for rel %d (%s): %w", relOID, relname, err)
-			return res
-		}
-		if stat != nil {
-			statHandle = stat.Stat
-			defer func() {
-				if stat.Close != nil {
-					_ = stat.Close()
-				}
-			}()
-		}
-	}
 
 	rows, err := RunTableSync(TableSyncConfig{
 		PubSub:  cfg.PubSub,

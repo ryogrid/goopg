@@ -59,6 +59,12 @@ type ApplyLauncherConfig struct {
 	// max_prepared_transactions = 0. M0149-0068b.
 	ApplyPrepared executor.ApplyPreparedHooks
 
+	// Subscribers is the registry behind pg_stat_subscription, and NextPID
+	// allocates a worker's pid from the same sequence as the backends'.
+	// Workers are registered only when both are set. M0149-0081a.
+	Subscribers *xlog.Subscribers
+	NextPID     func() uint32
+
 	// User overrides the role used when the launcher dials the
 	// publisher. Empty falls back to "postgres" so the loopback /
 	// trust auth path matches existing replication setups.
@@ -456,7 +462,25 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	apply.SetPersistSubscription(cfg.PersistSubscription)
 	apply.SetSyncReadyHook(cfg.wake)
 
+	// Each connection is one apply worker, with its own pid. Parallel apply
+	// workers start on the receive loop's goroutine, which also runs
+	// openStat, so leaderPID needs no lock.
+	var leaderPID uint32
+	var openStat func() (*xlog.Subscriber, func())
+	if cfg.Subscribers != nil && cfg.NextPID != nil {
+		openStat = func() (*xlog.Subscriber, func()) {
+			h, done := cfg.OpenWorkerStat(sub.OID, xlog.SubscriberWorkerApply, 0, 0)
+			leaderPID = h.PID()
+			return h, done
+		}
+		apply.SetParallelWorkerHook(func() func() {
+			_, done := cfg.OpenWorkerStat(sub.OID, xlog.SubscriberWorkerParallelApply, 0, leaderPID)
+			return done
+		})
+	}
+
 	rec := NewLogicalReceiver(LogicalReceiverConfig{
+		OpenStat:        openStat,
 		PrimaryAddr:     addr,
 		Database:        subscriptionConninfoDBName(sub.Conninfo),
 		Options:         subscriptionConninfoOptions(sub.Conninfo),
@@ -473,6 +497,31 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	})
 	defer apply.SafeRollback()
 	return rec.Run(ctx)
+}
+
+// OpenWorkerStat registers a logical replication worker with a new pid in
+// pg_stat_subscription. It returns the worker's handle and the function that
+// removes it; the handle is nil without a registry. M0149-0081a.
+func (cfg *ApplyLauncherConfig) OpenWorkerStat(subOID uint32, typ xlog.SubscriberWorkerType, relOID, leaderPID uint32) (*xlog.Subscriber, func()) {
+	if cfg.Subscribers == nil || cfg.NextPID == nil {
+		return nil, func() {}
+	}
+	h := cfg.Subscribers.Register(xlog.SubscriberState{
+		SubID:      subOID,
+		WorkerType: typ,
+		PID:        cfg.NextPID(),
+		LeaderPID:  leaderPID,
+		RelOID:     relOID,
+	})
+	return h, func() { cfg.Subscribers.Unregister(h) }
+}
+
+// OpenTableSyncStat registers a table sync worker of the subscription. As in
+// PG, it has no leader_pid, and the copy records no message statistics.
+// M0149-0081a.
+func (l *ApplyLauncher) OpenTableSyncStat(subOID, relOID uint32) *StatPair {
+	_, done := l.cfg.OpenWorkerStat(subOID, xlog.SubscriberWorkerTablesync, relOID, 0)
+	return &StatPair{Close: func() error { done(); return nil }}
 }
 
 // applyWorkerCatalog seeds a catalog.SearchPathCatalog bound to subDBOid

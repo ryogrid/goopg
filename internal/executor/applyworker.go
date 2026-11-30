@@ -52,6 +52,8 @@ type ApplyWorker struct {
 	streamXid storage.TransactionID
 	streams   map[storage.TransactionID][]spooledChange
 	// Parallel apply (applyworker_parallel.go, M0149-0063c): streaming =
+	// onParallelStart is SetParallelWorkerHook's function.
+	onParallelStart func() func()
 	// parallel hands streamed transactions to paWorkers.
 	parallel  bool
 	setting   func(name string) (string, bool)

@@ -213,61 +213,87 @@ func registerStatWalReceiverView(cat *catalog.InMemory, receivers *xlog.Receiver
 	return cat.RegisterVirtualTable(tbl)
 }
 
-// registerStatSubscriptionView installs `pg_catalog.pg_stat_subscription`
-// backed by the process-wide *wal.Subscribers registry. Column
-// shape mirrors upstream PG 18.x. Worker rows are emitted in
-// (subname, worker_type, relid, pid) order — the same stable
-// ordering Senders / Receivers use — so an operator's repeated
-// SELECT against a quiet subscription returns identical bytes.
+// registerStatSubscriptionView installs `pg_catalog.pg_stat_subscription`:
+//
+//	pg_subscription LEFT JOIN pg_stat_get_subscription(NULL)
+//
+// (system_views.sql, launcher.c). A subscription has one row per running
+// worker, or a single row with NULL worker columns. The name comes from
+// pg_subscription. A worker that has received nothing has a NULL LSN but a
+// time of -infinity (TIMESTAMP_NOBEGIN). M0149-0081a.
 //
 // See docs/design/0008-0005-logical-replication-observability.md.
-func registerStatSubscriptionView(cat *catalog.InMemory, subs *xlog.Subscribers) error {
+func registerStatSubscriptionView(cat *catalog.InMemory, ps *catalog.PubSub, subs *xlog.Subscribers) error {
 	tbl := &catalog.Table{
 		Schema: "pg_catalog",
 		Name:   "pg_stat_subscription",
 		Columns: []catalog.Column{
-			{Name: "subid", Type: catalog.Type{Name: "text"}},
-			{Name: "subname", Type: catalog.Type{Name: "text"}},
+			{Name: "subid", Type: catalog.Type{Name: "oid"}},
+			{Name: "subname", Type: catalog.Type{Name: "name"}},
 			{Name: "worker_type", Type: catalog.Type{Name: "text"}},
-			{Name: "pid", Type: catalog.Type{Name: "text"}},
-			{Name: "leader_pid", Type: catalog.Type{Name: "text"}},
-			{Name: "relid", Type: catalog.Type{Name: "text"}},
-			{Name: "received_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "last_msg_send_time", Type: catalog.Type{Name: "text"}},
-			{Name: "last_msg_receipt_time", Type: catalog.Type{Name: "text"}},
-			{Name: "latest_end_lsn", Type: catalog.Type{Name: "text"}},
-			{Name: "latest_end_time", Type: catalog.Type{Name: "text"}},
+			{Name: "pid", Type: catalog.Type{Name: "int4"}},
+			{Name: "leader_pid", Type: catalog.Type{Name: "int4"}},
+			{Name: "relid", Type: catalog.Type{Name: "oid"}},
+			{Name: "received_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "last_msg_send_time", Type: catalog.Type{Name: "timestamptz"}},
+			{Name: "last_msg_receipt_time", Type: catalog.Type{Name: "timestamptz"}},
+			{Name: "latest_end_lsn", Type: catalog.Type{Name: "pg_lsn"}},
+			{Name: "latest_end_time", Type: catalog.Type{Name: "timestamptz"}},
 		},
 		Virtual: true,
 	}
+	number := func(n uint32) string {
+		if n == 0 {
+			return catalog.VirtualNull
+		}
+		return fmt.Sprintf("%d", n)
+	}
+	lsn := func(l uint64) string {
+		if l == 0 {
+			return catalog.VirtualNull
+		}
+		return formatLSN(l)
+	}
+	when := func(t time.Time) string {
+		if t.IsZero() {
+			return "-infinity"
+		}
+		return t.UTC().Format("2006-01-02 15:04:05.999999-07")
+	}
 	tbl.VirtualRows = func() [][]string {
-		if subs == nil {
+		if ps == nil {
 			return nil
 		}
-		snap := subs.Snapshot()
-		out := make([][]string, 0, len(snap))
-		for _, s := range snap {
-			leaderPID := ""
-			if s.LeaderPID != 0 {
-				leaderPID = fmt.Sprintf("%d", s.LeaderPID)
+		workers := map[uint32][]xlog.SubscriberState{}
+		if subs != nil {
+			for _, w := range subs.Snapshot() {
+				workers[w.SubID] = append(workers[w.SubID], w)
 			}
-			relID := ""
-			if s.RelOID != 0 {
-				relID = fmt.Sprintf("%d", s.RelOID)
+		}
+		var out [][]string
+		for _, s := range ps.Subscriptions() {
+			row := []string{fmt.Sprintf("%d", s.OID), s.Name}
+			if len(workers[s.OID]) == 0 {
+				for len(row) < len(tbl.Columns) {
+					row = append(row, catalog.VirtualNull)
+				}
+				out = append(out, row)
+				continue
 			}
-			out = append(out, []string{
-				fmt.Sprintf("%d", s.SubID),
-				s.SubName,
-				string(s.WorkerType),
-				fmt.Sprintf("%d", s.PID),
-				leaderPID,
-				relID,
-				formatLSN(s.ReceivedLSN),
-				formatTime(s.LastMsgSendTime),
-				formatTime(s.LastMsgReceiptTime),
-				formatLSN(s.LatestEndLSN),
-				formatTime(s.LatestEndTime),
-			})
+			for _, w := range workers[s.OID] {
+				out = append(out, []string{
+					row[0], row[1],
+					string(w.WorkerType),
+					number(w.PID),
+					number(w.LeaderPID),
+					number(w.RelOID),
+					lsn(w.ReceivedLSN),
+					when(w.LastMsgSendTime),
+					when(w.LastMsgReceiptTime),
+					lsn(w.LatestEndLSN),
+					when(w.LatestEndTime),
+				})
+			}
 		}
 		return out
 	}

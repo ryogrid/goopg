@@ -2624,17 +2624,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, err
 	}
-	// pg_stat_subscription: one row per active subscriber worker
-	// (leader apply + per-rel tablesync). Backed by the Subscribers
-	// registry — apply / tablesync goroutines register on entry and
-	// unregister on exit. See
-	// docs/design/0008-0005-logical-replication-observability.md.
-	if err := registerStatSubscriptionView(cat, walSubscribers); err != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, err
-	}
 	// pg_stat_aio: one row per AIO engine (v0 has at most one).
 	// Backed by aio.Engine.Stats(). Emits zero rows when no
 	// engine is attached so a SELECT against the view doesn't
@@ -2736,6 +2725,16 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, err
 	}
 	if err := registerSubscriptionViews(cat, pubsub); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
+	}
+	// pg_stat_subscription: every subscription, with its running apply,
+	// parallel apply and table sync workers from the Subscribers
+	// registry (they register on entry and unregister on exit). See
+	// docs/design/0008-0005-logical-replication-observability.md.
+	if err := registerStatSubscriptionView(cat, pubsub, walSubscribers); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()

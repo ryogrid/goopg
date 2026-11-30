@@ -1,6 +1,8 @@
 package initdb
 
 import (
+	"time"
+	"strings"
 	"fmt"
 	"testing"
 
@@ -339,97 +341,76 @@ func TestPgSubscriptionViewRendersRows(t *testing.T) {
 	}
 }
 
-// TestStatSubscriptionRendersRegisteredSubscribers confirms the
-// pg_stat_subscription view observes the live Subscribers registry:
-// a leader row + a tablesync row appear with the right columns
-// (subid/subname/worker_type/pid/leader_pid/relid/received_lsn/
-// last_msg_send/last_msg_receipt/latest_end_lsn/latest_end_time)
-// and disappear on Unregister.
-func TestStatSubscriptionRendersRegisteredSubscribers(t *testing.T) {
+// TestStatSubscriptionJoinsWorkers pins pg_stat_subscription as
+// pg_subscription LEFT JOIN pg_stat_get_subscription(NULL): a subscription
+// without a worker keeps a row with NULL worker columns, one with workers has
+// a row for each, and a worker of an unknown subscription has none. A worker
+// that has received nothing has a NULL LSN and times of -infinity
+// (TIMESTAMP_NOBEGIN). M0149-0081a.
+func TestStatSubscriptionJoinsWorkers(t *testing.T) {
 	cat := catalog.NewInMemory()
+	ps := catalog.NewPubSub()
 	subs := xlog.NewSubscribers()
-	if err := registerStatSubscriptionView(cat, subs); err != nil {
+	if err := registerStatSubscriptionView(cat, ps, subs); err != nil {
 		t.Fatal(err)
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: "pg_catalog", Name: "pg_stat_subscription"})
 	if !ok {
 		t.Fatal("pg_stat_subscription not registered")
 	}
-	if got := tbl.VirtualRows(); len(got) != 0 {
-		t.Fatalf("empty registry must yield 0 rows, got %d", len(got))
+	check := func(when string, want ...[]string) {
+		t.Helper()
+		got := tbl.VirtualRows()
+		if len(got) != len(want) {
+			t.Fatalf("%s: %d rows, want %d: %q", when, len(got), len(want), got)
+		}
+		for i := range want {
+			if strings.Join(got[i], "|") != strings.Join(want[i], "|") {
+				t.Errorf("%s: row %d = %q\nwant %q", when, i, got[i], want[i])
+			}
+		}
+	}
+	const null = catalog.VirtualNull
+	check("no subscriptions")
+
+	a, err := ps.CreateSubscription("sub_a", "host=remote", []string{"p1"}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := ps.CreateSubscription("sub_b", "host=remote", []string{"p1"}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oidA, oidB := fmt.Sprint(a.OID), fmt.Sprint(b.OID)
+	idleB := []string{oidB, "sub_b", null, null, null, null, null, null, null, null, null}
+	check("no workers", []string{oidA, "sub_a", null, null, null, null, null, null, null, null, null}, idleB)
+
+	apply := subs.Register(xlog.SubscriberState{SubID: a.OID, PID: 1001})
+	parallel := subs.Register(xlog.SubscriberState{SubID: a.OID, WorkerType: xlog.SubscriberWorkerParallelApply, PID: 1002, LeaderPID: 1001})
+	sync := subs.Register(xlog.SubscriberState{SubID: a.OID, WorkerType: xlog.SubscriberWorkerTablesync, PID: 1003, RelOID: 16400})
+	subs.Register(xlog.SubscriberState{SubID: 999999, PID: 1004})
+	const never = "-infinity"
+	parallelRow := []string{oidA, "sub_a", "parallel apply", "1002", "1001", null, null, never, never, null, never}
+	syncRow := []string{oidA, "sub_a", "table synchronization", "1003", null, "16400", null, never, never, null, never}
+	check("workers started", []string{oidA, "sub_a", "apply", "1001", null, null, null, never, never, null, never}, parallelRow, syncRow, idleB)
+
+	// UpdateWorkerStats: only a keepalive moves latest_end_*.
+	sent := time.Date(2026, 1, 2, 3, 4, 5, 678901000, time.UTC)
+	apply.UpdateStats(0x100, sent, false)
+	row := tbl.VirtualRows()[0]
+	if row[6] != "0/100" || row[7] != "2026-01-02 03:04:05.678901+00" || row[8] == never || row[9] != null || row[10] != never {
+		t.Errorf("after a message: %q", row)
+	}
+	apply.UpdateStats(0x200, sent.Add(time.Second), true)
+	row = tbl.VirtualRows()[0]
+	if row[6] != "0/200" || row[9] != "0/200" || row[10] != "2026-01-02 03:04:06.678901+00" {
+		t.Errorf("after a keepalive: %q", row)
 	}
 
-	leader := subs.Register(xlog.SubscriberState{
-		SubID:      42,
-		SubName:    "sub_test",
-		WorkerType: xlog.SubscriberWorkerLeader,
-		PID:        1001,
-	})
-	leader.AdvanceReceivedLSN(0x100)
-	tablesync := subs.Register(xlog.SubscriberState{
-		SubID:      42,
-		SubName:    "sub_test",
-		WorkerType: xlog.SubscriberWorkerTablesync,
-		PID:        1002,
-		LeaderPID:  1001,
-		RelOID:     16400,
-	})
-
-	rows := tbl.VirtualRows()
-	if len(rows) != 2 {
-		t.Fatalf("rows=%d want 2", len(rows))
+	for _, w := range []*xlog.Subscriber{apply, parallel, sync} {
+		subs.Unregister(w)
 	}
-	// Sort key is (subname, worker_type, relid, pid). Both rows
-	// share subname; "leader" < "tablesync" lexically, so leader
-	// comes first.
-	leaderRow := rows[0]
-	tsRow := rows[1]
-
-	if leaderRow[1] != "sub_test" {
-		t.Errorf("leader subname=%q want sub_test", leaderRow[1])
-	}
-	if leaderRow[2] != "leader" {
-		t.Errorf("leader worker_type=%q want leader", leaderRow[2])
-	}
-	if leaderRow[3] != "1001" {
-		t.Errorf("leader pid=%q want 1001", leaderRow[3])
-	}
-	if leaderRow[4] != "" {
-		t.Errorf("leader leader_pid=%q want empty", leaderRow[4])
-	}
-	if leaderRow[5] != "" {
-		t.Errorf("leader relid=%q want empty", leaderRow[5])
-	}
-	if leaderRow[6] != "0/100" {
-		t.Errorf("leader received_lsn=%q want 0/100", leaderRow[6])
-	}
-	// latest_end_lsn / latest_end_time stay zero/blank until a
-	// MarkMessage with non-zero endLSN fires.
-	if leaderRow[9] != "0/0" {
-		t.Errorf("leader latest_end_lsn=%q want 0/0", leaderRow[9])
-	}
-	if leaderRow[10] != "" {
-		t.Errorf("leader latest_end_time=%q want empty (never marked)", leaderRow[10])
-	}
-
-	if tsRow[2] != "tablesync" {
-		t.Errorf("tablesync worker_type=%q want tablesync", tsRow[2])
-	}
-	if tsRow[3] != "1002" {
-		t.Errorf("tablesync pid=%q want 1002", tsRow[3])
-	}
-	if tsRow[4] != "1001" {
-		t.Errorf("tablesync leader_pid=%q want 1001", tsRow[4])
-	}
-	if tsRow[5] != "16400" {
-		t.Errorf("tablesync relid=%q want 16400", tsRow[5])
-	}
-
-	subs.Unregister(leader)
-	subs.Unregister(tablesync)
-	if rows := tbl.VirtualRows(); len(rows) != 0 {
-		t.Errorf("after unregister: rows=%d want 0", len(rows))
-	}
+	check("workers gone", []string{oidA, "sub_a", null, null, null, null, null, null, null, null, null}, idleB)
 }
 
 // TestStatSubscriptionStatsRendersPerSubscription confirms

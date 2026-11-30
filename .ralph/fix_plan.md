@@ -17096,6 +17096,13 @@ verify each at HEAD when the task starts.
   Movement: none — logical decoding — no plan instrument
   Parent: none
   - PG's ExtractReplicaIdentity \(heapam.c\) flattens the old row or key with toast\_flatten\_tuple, and logs the key when it has an out\-of\-line column even if the key did not change. goopg logs the stored tuple with its pointers: oldImage in tryApplyHOTUpdate and the oldTupleBytes sites in operators\_storage.go. pgoutput therefore reports an error, and replication on the slot stops, for an UPDATE or DELETE under REPLICA IDENTITY FULL whose old row has an out\-of\-line value, and for an out\-of\-line identity column. Covered by unit tests \(TestToastDecodeOldTuple, TestToastDecodeErrors\), not by a live run. These cases failed before M0149\-0080f too. The error is deliberate: 'u' there would match no row, so the change would be lost silently. Flatten when the old tuple is logged, in one helper for every site, and check which page locks are held while the value is read. Then remove the two errors in toast\_decode.go.
+- [ ] **M0149-0124 — two subscriptions writing to one table store a duplicate primary key** \(filed 2026-12-01 by M0149-0081a; S2 — data corruption, reproduced\)
+  Kind: impl
+  Movement: none — correctness — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced \(tmp/dup-probe.sh, all-goopg\): two subscriptions to one publication, both writing to t\(a int primary key\). One INSERT on the publisher leaves 2 rows with a = 1 on the subscriber, also when index scans are off, and no insert\_exists is logged. 3 of 3 runs at ab14ce029 and 3 of 3 with M0149-0081a, so 0081a did not cause it. PG 18.3: the second worker stops with insert\_exists.
+  - The cause is not known. Check whether the two apply workers' concurrent inserts both pass the unique check \(applyWaitForUniqueInserters, applyFindConflicts and the index insert itself\). Only concurrent apply workers were tested: also test an apply worker against an ordinary INSERT, and whether the duplicate survives a restart. A link to M0149-0069a is not shown.
 - [ ] **M0149-0120 — after a clean shutdown the server can refuse to start: "early end of WAL"** \(filed 2026-12-01 by M0149-0080h; S2 — critical, reproduced\)
   Kind: impl
   Movement: none — durability — no plan instrument
@@ -17554,12 +17561,19 @@ verify each at HEAD when the task starts.
   Likely prerequisites \(verify at start\): tablesync over libpq \(COPY from the publisher, `pg_subscription_rel` i→d→s→r states\), sync-worker error retry, tablesync slot / origin cleanup on DROP SUBSCRIPTION; overlap M0122-0014. Inventory row stays `port` until this closes.
   - 2026-12-01 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription004SyncWire \(gated GOOPG\_TAP\_004\) has all 9 upstream assertions, in order, in three pairings. First run 13/27: all-goopg 2/9, PG→goopg 2/9, goopg→PG 9/9. Both goopg-subscriber pairings stop at the same wait \(0081a\). The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0081.
   Movement: none — baseline 13/27; no product change
-- [ ] **M0149-0081a — pg_stat_subscription shows no subscriptions or workers**
+- [x] **M0149-0081a — pg_stat_subscription shows no subscriptions or workers**
   Kind: impl
   Parent: M0149-0081
   - Path-to-TAP: 004 times out waiting for "SELECT pid IS NOT NULL FROM pg\_stat\_subscription WHERE subname = 'tap\_sub2' AND worker\_type = 'apply'" \(both goopg-subscriber pairings, after assertion 2; proven by the 2026-12-01 run\) ← pg\_stat\_subscription shows the running apply worker \(1 link\).
   - Reproduced \(tmp/sub2-probe.sh\): two subscriptions are streaming and the view is empty. From reading the code: initdb/open.go creates the xlog.Subscribers registry, but only tests register workers in it.
   - PG: pg\_stat\_subscription \(system\_views.sql\) is pg\_subscription LEFT JOIN pg\_stat\_get\_subscription\(NULL\) \(launcher.c\), so a subscription without a worker still has a row, with a NULL pid. worker\_type is apply, parallel apply or table synchronization; goopg has leader and tablesync. goopg declares every column as text, with empty strings for NULL. Check where the apply, table sync and parallel apply workers start and stop \(applylauncher.go, tablesync\_manager.go, the parallel apply workers\), that a worker's row goes away on every exit, the pg\_stat\_get\_subscription function, and a renamed subscription. Compare with a private PG 18.3.
+  - 2026-12-01 \(done\): the view is pg\_subscription LEFT JOIN the running workers, with PG's types, NULLs, worker\_type names and -infinity times. The server now registers its workers, with pids from the backends' sequence: each connection attempt of the apply worker \(new pid each time\), each parallel apply worker \(with its leader's pid\) and each table sync worker. All are removed on every exit. UpdateStats is UpdateWorkerStats. Compared with a private PG 18.3: the same rows, types and NULLs, with one difference, caused by M0149-0124. The -infinity times come from PG's code and a unit test.
+  Movement: yes — tap 004\_sync assertions 13/27→25/27 \(all-goopg 2→8, PG→goopg 2→8, goopg→PG 9\)
+- [ ] **M0149-0081b — pg_replication_origin_status does not exist**
+  Kind: impl
+  Parent: M0149-0081
+  - Path-to-TAP: 004 assertion 9 "all replication origins have been cleaned up" \(both goopg-subscriber pairings fail with: relation "pg\_replication\_origin\_status" does not exist; proven by the 2026-12-01 run\) ← the view exists and has no rows after DROP SUBSCRIPTION \(1 link\).
+  - PG: SELECT * FROM pg\_show\_replication\_origin\_status\(\) \(system\_views.sql; origin.c\), revoked from public. Show the real origins and their progress \(local\_id, external\_id, remote\_lsn, local\_lsn\), not an empty view that would pass the test without checking anything. Port the permission checks too. Check where goopg keeps origin progress \(pg\_replication\_origin, replication\_views.go\). Related: M0149-0069a and the pg\_replication\_origin\_* functions.
 - [ ] **M0149-0082 — re-port subscription/t/026_stats.pl to the M0149 contract**
   Kind: impl
   Parent: none

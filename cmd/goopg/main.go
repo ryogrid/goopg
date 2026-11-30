@@ -767,6 +767,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		cfg.WalSenders = rt.WalSenders
+		cfg.WalSubscribers = rt.WalSubscribers
 		cfg.WAL = rt.WAL
 		cfg.Activity = rt.Activity
 		cfg.PubSub = rt.PubSub
