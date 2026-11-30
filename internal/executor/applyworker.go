@@ -140,8 +140,8 @@ type applyRel struct {
 	// table's column list, and claimed marks the local columns some remote
 	// attribute names. review/260831 EC-3: both used to be rebuilt from the
 	// column NAMES for every replicated row; they depend only on the pair of
-	// column lists, which is fixed until the next Relation message replaces
-	// this entry.
+	// column lists. The remote one is fixed until the next Relation message;
+	// local DDL can change the other, which columnMapValid checks.
 	localIdx []int
 	claimed  []bool
 }
@@ -391,6 +391,31 @@ func (w *ApplyWorker) applyRelation(m *xlog.DecodedMessage) error {
 	return nil
 }
 
+// openRel is logicalrep_rel_open (relation.c): the relation map entry of a
+// change, with its local table looked up by name again. PG does that after
+// any relcache invalidation of the local table; goopg has no such callback,
+// so it looks the name up for every change (one map lookup). A table that
+// was dropped and re-created, or renamed, is then no longer written through
+// the old catalog entry, which lost the rows. columnMap checks the column
+// map the same way. PG also holds a table lock from here to the end of the
+// transaction; the apply worker takes none, so DDL running concurrently
+// with a change is not covered (M0149-0110). M0149-0080c.
+func (w *ApplyWorker) openRel(verb string, remoteOID uint32) (*applyRel, error) {
+	r, ok := w.relations[remoteOID]
+	if !ok {
+		return nil, fmt.Errorf("applyworker: %s for unknown rel_oid %d (no R message seen)", verb, remoteOID)
+	}
+	local, _ := w.cat.LookupTable(parser.ObjectName{Schema: r.remote.Schema, Name: r.remote.Name})
+	if local != r.local {
+		r.local, r.localIdx, r.claimed = local, nil, nil
+	}
+	if r.local == nil {
+		return nil, fmt.Errorf("applyworker: %s for relation %s.%s has no local table",
+			verb, r.remote.Schema, r.remote.Name)
+	}
+	return r, nil
+}
+
 // shouldApplyChangesForRel is should_apply_changes_for_rel (worker.c) for
 // the leader apply worker: a change applies only to a relation whose
 // pg_subscription_rel row is READY. Rows still in i / d / s are being (or
@@ -428,13 +453,9 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: INSERT outside transaction")
 	}
-	r, ok := w.relations[m.RelOID]
-	if !ok {
-		return fmt.Errorf("applyworker: INSERT for unknown rel_oid %d (no R message seen)", m.RelOID)
-	}
-	if r.local == nil {
-		return fmt.Errorf("applyworker: INSERT for relation %s.%s has no local table",
-			r.remote.Schema, r.remote.Name)
+	r, err := w.openRel("INSERT", m.RelOID)
+	if err != nil {
+		return err
 	}
 	// Tablesync gate: while the relation is still at state 'i'
 	// or 'd' (initial COPY in progress) or 's' (snapshot drained
@@ -599,13 +620,9 @@ func (w *ApplyWorker) applyDelete(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: DELETE outside transaction")
 	}
-	r, ok := w.relations[m.RelOID]
-	if !ok {
-		return fmt.Errorf("applyworker: DELETE for unknown rel_oid %d (no R message seen)", m.RelOID)
-	}
-	if r.local == nil {
-		return fmt.Errorf("applyworker: DELETE for relation %s.%s has no local table",
-			r.remote.Schema, r.remote.Name)
+	r, err := w.openRel("DELETE", m.RelOID)
+	if err != nil {
+		return err
 	}
 	if !w.shouldApplyChangesForRel(r) {
 		return nil
@@ -665,13 +682,9 @@ func (w *ApplyWorker) applyUpdate(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: UPDATE outside transaction")
 	}
-	r, ok := w.relations[m.RelOID]
-	if !ok {
-		return fmt.Errorf("applyworker: UPDATE for unknown rel_oid %d (no R message seen)", m.RelOID)
-	}
-	if r.local == nil {
-		return fmt.Errorf("applyworker: UPDATE for relation %s.%s has no local table",
-			r.remote.Schema, r.remote.Name)
+	r, err := w.openRel("UPDATE", m.RelOID)
+	if err != nil {
+		return err
 	}
 	if !w.shouldApplyChangesForRel(r) {
 		return nil
@@ -814,13 +827,9 @@ func (w *ApplyWorker) applyTruncate(m *xlog.DecodedMessage) error {
 	}
 	ctx := w.applyContext()
 	for _, oid := range m.TruncateRels {
-		r, ok := w.relations[oid]
-		if !ok {
-			return fmt.Errorf("applyworker: TRUNCATE for unknown rel_oid %d (no R message seen)", oid)
-		}
-		if r.local == nil {
-			return fmt.Errorf("applyworker: TRUNCATE for relation %s.%s has no local table",
-				r.remote.Schema, r.remote.Name)
+		r, err := w.openRel("TRUNCATE", oid)
+		if err != nil {
+			return err
 		}
 		// apply_handle_truncate: a rel not yet synchronized is skipped
 		// (should_apply_changes_for_rel), and a partitioned target is
@@ -1219,10 +1228,30 @@ func (r *applyRel) decodeTuple(tup []xlog.DecodedColumn) (Row, []bool, []bool, e
 	return decodePgoutputTupleAsRowWith(localIdx, claimed, r.remote.Columns, r.local.Columns, tup)
 }
 
-// columnMap returns this relation's cached remote->local column map, resolving
-// it on first use. review/260831 EC-3.
+// columnMapValid reports that the cached column map still describes the
+// local table: the same number of columns, and every remote attribute's
+// position still holds the column of that name, not a generated one. Local
+// DDL changes the column list in place, so a position kept across it can be
+// past the end (DROP COLUMN) or name another column (DROP then ADD). Column
+// names are unique, so this is enough, and it is linear where the rebuild is
+// quadratic. M0149-0080c.
+func (r *applyRel) columnMapValid() bool {
+	cols := r.local.Columns
+	if r.localIdx == nil || len(r.localIdx) != len(r.remote.Columns) || len(r.claimed) != len(cols) {
+		return false
+	}
+	for i, j := range r.localIdx {
+		if j >= len(cols) || cols[j].Name != r.remote.Columns[i].Name || cols[j].GeneratedExpr != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// columnMap returns this relation's remote->local column map, resolving it on
+// first use and again after local DDL. review/260831 EC-3, M0149-0080c.
 func (r *applyRel) columnMap() ([]int, []bool, error) {
-	if r.localIdx == nil {
+	if !r.columnMapValid() {
 		idx, claimed, err := pgoutputColumnMap(r.remote.Columns, r.local.Columns)
 		if err != nil {
 			return nil, nil, err

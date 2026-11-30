@@ -17041,6 +17041,11 @@ verify each at HEAD when the task starts.
   Movement: none — catalog view field — no plan instrument
   Parent: none
   - `SELECT pg_create_logical_replication_slot('testslot', 'pgoutput')` run in database d1 → `pg_replication_slots.database` is empty. PG records MyDatabaseId \(ReplicationSlotCreate with SlotIsLogical → slot.data.database\) and shows the database's name. Decoding still works on goopg, so this is a visibility gap. Check whether the walsender then filters changes by the slot's database.
+- [ ] **M0149-0110 — the apply worker takes no table lock, so concurrent DDL can change a table while a change is being applied** \(filed 2026\-11\-30 by M0149\-0080c; nearby, not worked\)
+  Kind: impl
+  Movement: none — concurrency correctness — no plan instrument
+  Parent: none
+  - Found by reading the code; not reproduced. logicalrep\_rel\_open takes RowExclusiveLock and holds it to the end of the transaction. goopg's apply worker takes none, and DROP COLUMN edits tbl.Columns in place \(operators\_ddl.go:29787, 29846\). DDL between openRel / columnMapValid and the write could still cause a panic or a wrong\-column write. First step: reproduce with \-race. If it is confirmed, this is S2 and needs an escalation.
 - [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
@@ -17390,17 +17395,28 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 001 initial wait\_for\_subscription\_sync \(tab\_no\_col\) ← COPY FROM zero\-column row \(1 link\).
   - 2026\-11\-30 \(done\): decodeZeroColumnCopyRow, shared by the TEXT and CSV readers \(CopyReadAttributesText / CSV max\_fields <= 0\): an empty line is a row; anything else is 22P04 "extra data after last expected column". Test TestCopyFromZeroColumnTable. Regress copy / copy2 unchanged \(49 / 225\).
   Movement: yes — tap 001\_rep\_changes assertions 9/114→41/114 \(all\-goopg 0→9, PG→goopg 0→23, goopg→PG 9→9, of 38 each\)
-- [ ] **M0149-0080c — the apply worker's cached column map goes stale after local DDL: the goopg server panics** \(S2 — crash; possible wrong\-column writes\)
+- [x] **M0149-0080c — the apply worker's cached column map goes stale after local DDL: the goopg server panics** \(S2 — crash; possible wrong\-column writes\)
   Kind: impl
   Parent: M0149-0080
   - > **ESCALATION 2026\-11\-30 \(S2, server crash\) — the owner may raise its rank.** Filed as a proven child of the selected test \(precedent 0061k / 0061m\).
   - Path\-to\-TAP: 001 "update works with dropped subscriber column" \(assertion 24\) ← the map is rebuilt after local DDL \(1 link\).
   - Repro: `GOOPG_TAP_001=1 go test -run 'TestPort_Subscription001RepChangesWire/pg18-publisher' ./internal/testport/`. After the subscriber's `ALTER TABLE tab_mixed DROP COLUMN d`, the next replicated UPDATE panics: "index out of range \[3\] with length 3" at applyworker.go:1277, via applyUpdate \(:679\). It is in the apply goroutine, so the whole server dies.
   - Cause: applyRel.localIdx / claimed / local are cached until the next Relation message. PG invalidates the entry on any relcache change \(logicalrep\_relmap\_invalidate\_cb → logicalrep\_rel\_open rebuilds attrmap\). Untested, from reading the code: DROP then ADD keeps the length, so a stale map could write to the wrong column. Test that case too.
+  - 2026\-11\-30 \(done\): openRel \(logicalrep\_rel\_open\) serves INSERT / UPDATE / DELETE / TRUNCATE and looks the local table up by name for every change; columnMapValid checks the cached map against the live columns before each use. Reproduced on the unfixed code by TestApplyWorkerFollowsLocalDDL: DROP COLUMN panicked; DROP then ADD of the same length decoded "two" into column a \(a parse error only because a is int4, otherwise a silent wrong\-column write\); a re\-created table silently lost the row. Cost of lookup plus check: 54 / 89 / 253 ns for 4 / 16 / 64 columns, 0 allocs. Not covered: DDL concurrent with a change \(M0149\-0110\).
+  Movement: yes — tap 001\_rep\_changes assertions 41/114→43/114 \(PG→goopg 23→25\)
 - [ ] **M0149-0080b — pg\_stat\_io counts walsender WAL reads**
   Kind: impl
   Parent: M0149-0080
   - Path\-to\-TAP: 001 poll `sum(reads) > 0 … backend_type = 'walsender' AND object = 'wal'` ← the walsender counts and flushes its WAL reads \(1 link\). Both goopg\-publisher pairings time out there after assertion 9. PG: WALRead counts IOOBJECT\_WAL reads; the walsender flushes them \(pgstat\_flush\_io\).
+- [ ] **M0149-0080d — ALTER SUBSCRIPTION … CONNECTION is accepted but does nothing**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 "Timed out while waiting for apply to restart after changing CONNECTION" ← the command stores subconninfo and the worker restarts with it \(1 link\). The next assertion also needs the conninfo's `options=''-c log_statement_stats=on''` to reach the publisher's walsender.
+  - It parses to CompatNoopStmt, so the client is told it worked. PG: ALTER\_SUBSCRIPTION\_CONNECTION \(subscriptioncmds.c\) checks the conninfo and updates subconninfo; maybe\_reread\_subscription restarts the worker. The launcher compares only Binary / Origin / Streaming \(applylauncher.go:275\), and the conninfo parser splits on spaces, so a quoted `options` value needs real PQconninfoParse rules.
+- [ ] **M0149-0080e — ALTER SUBSCRIPTION … RENAME TO is accepted but does nothing**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 "check restart on rename" ← the subscription is renamed and its worker restarts under the new name \(1 link\). Not reached by a run yet. Probed: it also parses to CompatNoopStmt, so the .pl's poll for tap\_sub\_renamed cannot succeed. PG: RenameObjectStmt → AlterObjectRename\_internal on pg\_subscription.
 - [ ] **M0149-0081 — re-port subscription/t/004_sync.pl to the M0149 contract**
   Kind: impl
   Parent: none
