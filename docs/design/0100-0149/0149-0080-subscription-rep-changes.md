@@ -1,6 +1,6 @@
 # 0149-0080 — Re-port subscription/t/001\_rep\_changes.pl
 
-Status: in progress. 0080a and 0080c are done; 0080b, 0080d and 0080e are open.
+Status: in progress. 0080a, 0080b and 0080c are done; 0080d, 0080e and 0080f are open.
 
 ## Why a re-port
 
@@ -15,11 +15,11 @@ passes still fails if it did not reach all 38.
 
 ## Assertions passed (of 38)
 
-| pairing | first run | after 0080a | after 0080c | stops at |
-|---|---|---|---|---|
-| all-goopg | 0 | 9 | 9 | walsender `pg_stat_io` poll (0080b) |
-| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | `ALTER SUBSCRIPTION … CONNECTION` (0080d) |
-| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | walsender `pg_stat_io` poll (0080b) |
+| pairing | first run | after 0080a | after 0080c | after 0080b | stops at |
+|---|---|---|---|---|---|
+| all-goopg | 0 | 9 | 9 | 20 | external TOAST value (0080f) |
+| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | `ALTER SUBSCRIPTION … CONNECTION` (0080d) |
+| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | external TOAST value (0080f) |
 
 Every assertion reached so far passes. The ones after each stop have not run, so more blockers may appear.
 
@@ -50,9 +50,39 @@ Not covered: PG also holds a table lock from `logicalrep_rel_open` to the end of
 takes none, so DDL running at the same time as a change can still race with it. That comes from reading the code and
 has not been reproduced (M0149-0110).
 
-## 0080b — walsender WAL reads in pg\_stat\_io (open)
+## 0080b — the logical walsender reads flushed WAL from the segment files (done)
 
-001 polls `pg_stat_io` for walsender reads of object `wal`. A goopg publisher never reports any.
+001 polls `pg_stat_io` for walsender reads of object `wal`. A goopg publisher never reported any, and that was a
+correct count for a small workload: the decoder took its WAL from the sender ring (16 MB by default) or the WAL
+buffer, and read the file only when both missed. Counting those memory copies would have passed the poll with numbers
+that do not describe any read.
+
+PG's logical walsender never uses the WAL buffers. `logical_read_xlog_page` waits for the flush position
+(`WalSndWaitForWal`), then reads one page from the segment file with `WALRead`, which counts the read. goopg also had
+no flush limit, so it could send a transaction that a publisher crash would then lose.
+
+`RecordIterator.SetFlushedPageReads` ports this, and the logical walsender turns it on:
+
+- Nothing past `FlushedLSN` is returned.
+- Pages come from the segment files. Each `pread` is passed to `executor.CountWALSenderRead`.
+- The last two pages are kept. The check for an overwritten continuation looks at the next page's header before the
+  record is read, and with a one-page cache 13 pages took 37 reads. With two it takes 13. A record spanning three or
+  more pages can still read its pages twice.
+- A timeline change, or a flush position that moves back, drops the cached pages.
+- `Writer.notifyFlush` wakes the decoder after each flush. These iterators no longer wake on appends, because an
+  append alone gives them nothing new to read.
+
+Test: TestRecordIteratorFlushedPageReads, which runs with the ring and the WAL buffer on.
+
+Remaining differences: PG's walsender flushes its statistics at most once a second, while goopg's counts show at once.
+`read_time` is not recorded. On a standby, PG stops at the replay position and goopg at the flush position. The
+physical walsender and the SQL decoding functions are unchanged (M0149-0111).
+
+## 0080f — external TOAST values from a goopg publisher (open)
+
+`UPDATE tab_mixed SET b = repeat('xyzzy', 100000)` makes pgoutput fail with "external TOAST pointer in logical change
+not supported". The subscriber reconnects, gets the same record and fails again. PG rebuilds the value from the
+transaction's toast-table inserts (`ReorderBufferToastReplace`).
 
 ## 0080d and 0080e — ALTER SUBSCRIPTION … CONNECTION and RENAME TO (open)
 

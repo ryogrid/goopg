@@ -139,6 +139,9 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		return s.writeStreamingError(w, errcodes.InternalError, err.Error())
 	}
 	defer dec.Close()
+	// logical_read_xlog_page: decode only flushed WAL, read from the segment
+	// files, each read counted in pg_stat_io. M0149-0080b.
+	dec.SetFlushedPageReads(executor.CountWALSenderRead)
 	if s.cfg.TopLevelXid != nil {
 		dec.SetTopLevelResolver(s.cfg.TopLevelXid)
 	}

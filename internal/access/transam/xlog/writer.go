@@ -313,6 +313,10 @@ type Writer struct {
 	// re-poll.
 	subMu       sync.Mutex
 	subscribers map[chan<- struct{}]struct{}
+	// flushSubscribers are woken when FlushedLSN advances, not on append:
+	// readers that stop at the flush position (logical walsenders).
+	// Guarded by subMu. M0149-0080b.
+	flushSubscribers map[chan<- struct{}]struct{}
 
 	// memRing is shared with state.memRing (one allocation,
 	// two pointers). Exposed via MemRing() so the iterator
@@ -466,6 +470,10 @@ type state struct {
 	// goroutines). Non-blocking by contract.
 	onAppend func()
 
+	// onFlush, when non-nil, is invoked after flushedLSNMirror is stored, to
+	// wake the readers that stop at the flush position. Non-blocking.
+	onFlush func()
+
 	files map[uint64]*os.File
 	dirty map[uint64]bool
 
@@ -617,6 +625,7 @@ func NewWriter(cfg Config) (*Writer, error) {
 	w.drainedLSNAtomic.Store(st.drainedLSN)
 	st.drainedLSNMirror = &w.drainedLSNAtomic
 	st.onAppend = w.notifyAppend
+	st.onFlush = w.notifyFlush
 	w.OnWALWrite = cfg.OnWALWrite
 	w.core = newStripeWriterCore(
 		uint64(cfg.SegmentSize),
@@ -874,6 +883,37 @@ func (w *Writer) Subscribe(ch chan<- struct{}) {
 func (w *Writer) Unsubscribe(ch chan<- struct{}) {
 	w.subMu.Lock()
 	delete(w.subscribers, ch)
+	w.subMu.Unlock()
+}
+
+// subscribeFlush registers ch to be woken after every advance of
+// FlushedLSN, with Subscribe's buffering contract.
+func (w *Writer) subscribeFlush(ch chan<- struct{}) {
+	w.subMu.Lock()
+	if w.flushSubscribers == nil {
+		w.flushSubscribers = map[chan<- struct{}]struct{}{}
+	}
+	w.flushSubscribers[ch] = struct{}{}
+	w.subMu.Unlock()
+}
+
+// unsubscribeFlush is safe to call even if ch was never registered.
+func (w *Writer) unsubscribeFlush(ch chan<- struct{}) {
+	w.subMu.Lock()
+	delete(w.flushSubscribers, ch)
+	w.subMu.Unlock()
+}
+
+// notifyFlush wakes the flush subscribers (WalSndWakeupProcessRequests for
+// logical walsenders). Sends never block.
+func (w *Writer) notifyFlush() {
+	w.subMu.Lock()
+	for ch := range w.flushSubscribers {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 	w.subMu.Unlock()
 }
 
@@ -2415,6 +2455,9 @@ func (s *state) walSyncStage(rq writeRqst) error {
 	// (analysis/perf-optimize2, fix-03).
 	if s.flushedLSNMirror != nil {
 		s.flushedLSNMirror.Store(rq.flush)
+	}
+	if s.onFlush != nil {
+		s.onFlush()
 	}
 	// M0057-0001: log each WAL flush so benchmark runs show WAL writer
 	// activity. Demoted to Debug (fix-03): at c=50 simple-update this fired

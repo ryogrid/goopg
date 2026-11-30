@@ -80,6 +80,16 @@ type RecordIterator struct {
 	// flush LSN this way (walsummarizer.c reads up to GetFlushRecPtr), so a
 	// summary never covers WAL a crash could still rewrite.
 	readLimit func() uint64
+	// flushedPages makes every read go to the segment files, one
+	// XLOG_BLCKSZ page at a time and only up to the flush position
+	// (SetFlushedPageReads); onFileRead is told the size of each file read.
+	// pages holds the two pages read last, newest first (XLogReaderState's
+	// readBuf): a record that runs onto the next page has that page's
+	// header checked before its own bytes are read. M0149-0080b.
+	flushedPages bool
+	onFileRead   func(n int)
+	pages        [2]walPage
+	pagesTLI     uint32
 	// endOfWALAtInvalid makes an invalid record — a continuation page whose
 	// header fails validation, or a record whose CRC does not match — the
 	// end of the WAL available for now, as recovery's ReadRecord treats it:
@@ -109,6 +119,27 @@ func (it *RecordIterator) SetEndOfWALAtInvalidRecord() {
 // returned until the limit passes it; Next keeps blocking as at the tail.
 // Call before the first Next.
 func (it *RecordIterator) SetReadLimit(limit func() uint64) { it.readLimit = limit }
+
+// walPage is the valid prefix of the WAL page at start.
+type walPage struct {
+	start int64
+	data  []byte
+}
+
+// SetFlushedPageReads makes the iterator read WAL as a logical walsender
+// does (walsender.c logical_read_xlog_page): only up to the flush position,
+// so it never returns a record a crash could still lose, and always from the
+// segment files (WALRead), never from the WAL buffers. onRead, if not nil,
+// is called with the size of each file read, from the goroutine that drives
+// Next. Call before the first Next. M0149-0080b.
+func (it *RecordIterator) SetFlushedPageReads(onRead func(n int)) {
+	it.flushedPages = true
+	it.onFileRead = onRead
+	it.readLimit = it.writer.FlushedLSN
+	// Appends cannot make anything readable here; only a flush can.
+	it.writer.Unsubscribe(it.wake)
+	it.writer.subscribeFlush(it.wake)
+}
 
 // errWALBytesUndrained marks the *transient* flavour of
 // ErrLSNNotWritten: the requested bytes lie inside WrittenLSN — so
@@ -181,6 +212,7 @@ func (it *RecordIterator) Close() error {
 		return nil // already closed
 	}
 	it.writer.Unsubscribe(it.wake)
+	it.writer.unsubscribeFlush(it.wake)
 	it.closeSegFile()
 	return nil
 }
@@ -669,6 +701,12 @@ func (it *RecordIterator) readBytesAt(pos int64, n int) ([]byte, error) {
 		return nil, ErrLSNNotWritten
 	}
 	out := make([]byte, n)
+	if it.flushedPages {
+		if err := it.readFlushedPages(pos, out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
 	if ring := it.writer.MemRing(); ring != nil {
 		if got, ok := ring.ReadAt(pos, out); ok && got == n {
 			return out, nil
@@ -711,6 +749,54 @@ func (it *RecordIterator) readBytesAt(pos int64, n int) ([]byte, error) {
 	return out, nil
 }
 
+// readFlushedPages fills out from the segment files, starting at stream
+// offset pos, a page at a time (ReadPageInternal over
+// logical_read_xlog_page): a page is read again only when more of it is
+// needed than the last read returned.
+func (it *RecordIterator) readFlushedPages(pos int64, out []byte) error {
+	limit := int64(it.writer.FlushedLSN())
+	if pos+int64(len(out)) > limit {
+		// Written but not flushed yet: a flush will wake the iterator.
+		return fmt.Errorf("%w: pos=%d flushed=%d", errWALBytesUndrained, pos, limit)
+	}
+	tli := it.writer.TimelineID()
+	if it.pagesTLI != tli {
+		it.pages, it.pagesTLI = [2]walPage{}, tli
+	}
+	for i, p := range it.pages {
+		if p.start+int64(len(p.data)) > limit {
+			it.pages[i] = walPage{} // the WAL was cut back after this read
+		}
+	}
+	for len(out) > 0 {
+		start := pos - pos%XLOGBlockSize
+		off := int(pos - start)
+		need := min(off+len(out), XLOGBlockSize)
+		page := &it.pages[0]
+		if it.pages[1].start == start && len(it.pages[1].data) >= need {
+			page = &it.pages[1]
+		} else if page.start != start || len(page.data) < need {
+			count := int(min(limit-start, XLOGBlockSize))
+			segNo, segOff := uint64(start/it.segSize), start%it.segSize
+			buf, err := it.readSegmentSliceCached(segNo, segOff, count, tli)
+			if err != nil {
+				return err
+			}
+			if len(buf) < count {
+				return fmt.Errorf("wal: short read in segment %d at off %d: got %d/%d", segNo, segOff, len(buf), count)
+			}
+			if page.start != start {
+				it.pages[1] = *page
+			}
+			*page = walPage{start: start, data: buf}
+		}
+		n := copy(out, page.data[off:need])
+		out = out[n:]
+		pos += int64(n)
+	}
+	return nil
+}
+
 // readSegmentSliceCached reads up to `n` bytes at `off` from segment `segNo`
 // on timeline `tli`, returning whatever was actually read (short if the file
 // ends inside the window), over a cached file handle: the
@@ -738,6 +824,9 @@ func (it *RecordIterator) readSegmentSliceCached(segNo uint64, off int64, n int,
 	}
 	buf := make([]byte, n)
 	got, err := it.segFile.ReadAt(buf, off)
+	if it.onFileRead != nil {
+		it.onFileRead(got)
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		// Drop the handle: the next read re-opens rather than inheriting
 		// whatever state made this one fail.

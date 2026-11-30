@@ -156,6 +156,12 @@ func (s *SlotDecoder) SetRecordHooks(before, after func(rec Record)) {
 	s.beforeRecord, s.afterRecord = before, after
 }
 
+// SetFlushedPageReads is RecordIterator.SetFlushedPageReads. Must be called
+// before Run.
+func (s *SlotDecoder) SetFlushedPageReads(onRead func(n int)) {
+	s.iter.SetFlushedPageReads(onRead)
+}
+
 // SetDatabase limits decoded logical messages to the slot's database
 // (Decoder.SetDatabase).
 func (s *SlotDecoder) SetDatabase(dbOid uint32) { s.decoder.SetDatabase(dbOid) }

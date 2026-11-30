@@ -17046,6 +17046,18 @@ verify each at HEAD when the task starts.
   Movement: none — concurrency correctness — no plan instrument
   Parent: none
   - Found by reading the code; not reproduced. logicalrep\_rel\_open takes RowExclusiveLock and holds it to the end of the transaction. goopg's apply worker takes none, and DROP COLUMN edits tbl.Columns in place \(operators\_ddl.go:29787, 29846\). DDL between openRel / columnMapValid and the write could still cause a panic or a wrong\-column write. First step: reproduce with \-race. If it is confirmed, this is S2 and needs an escalation.
+- [ ] **M0149-0111 — the physical walsender sends WAL the primary has not flushed, and counts memory copies as WAL reads** \(filed 2026\-11\-30 by M0149\-0080b; possible S2 — standby divergence; nearby, not worked\)
+  Kind: impl
+  Movement: none — replication durability — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-30 \(possible S2, NOT reproduced\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Found by reading the code. RecordIterator.NextRaw is bounded by WrittenLSN; PG's XLogSendPhysical stops at GetFlushRecPtr \(GetStandbyFlushRecPtr when cascading\). After a primary crash, a standby could hold WAL the primary lost, and then diverge. First step: reproduce it.
+  - CountWALSenderRead \(walsender.go:863, M0149\-0077d\) counts every chunk as a read, including chunks served from the ring. PG tries WALReadFromBuffers first and counts only what WALRead reads from the file. So 001\_stream\_rep's pg\_stat\_io poll passes on counts that may not be file reads. Re\-check that poll when this is fixed. The SQL decoding functions \(sql\_slot\_changes.go:93\) also stop at WrittenLSN instead of the flush position, and they do not count their reads.
+- [ ] **M0149-0112 — data race: the physical walsender reader goroutine and the connection command loop read the same socket buffer** \(filed 2026\-11\-30 by M0149\-0080b; nearby, not worked\)
+  Kind: impl
+  Movement: none — race fix — no plan instrument
+  Parent: none
+  - `go test \-race \-count=1 \-run TestWalReceiverEndsHistoricTimeline ./internal/replication/` reports it in 1 of 3 runs at a207ebb9b in a clean worktree, so M0149\-0080b did not cause it. replyStartReplication's reader goroutine \(walsender.go:822\) and runPostStartupLoop \(server.go:2056\) both use the connection's bufio.Reader.
 - [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
@@ -17404,10 +17416,12 @@ verify each at HEAD when the task starts.
   - Cause: applyRel.localIdx / claimed / local are cached until the next Relation message. PG invalidates the entry on any relcache change \(logicalrep\_relmap\_invalidate\_cb → logicalrep\_rel\_open rebuilds attrmap\). Untested, from reading the code: DROP then ADD keeps the length, so a stale map could write to the wrong column. Test that case too.
   - 2026\-11\-30 \(done\): openRel \(logicalrep\_rel\_open\) serves INSERT / UPDATE / DELETE / TRUNCATE and looks the local table up by name for every change; columnMapValid checks the cached map against the live columns before each use. Reproduced on the unfixed code by TestApplyWorkerFollowsLocalDDL: DROP COLUMN panicked; DROP then ADD of the same length decoded "two" into column a \(a parse error only because a is int4, otherwise a silent wrong\-column write\); a re\-created table silently lost the row. Cost of lookup plus check: 54 / 89 / 253 ns for 4 / 16 / 64 columns, 0 allocs. Not covered: DDL concurrent with a change \(M0149\-0110\).
   Movement: yes — tap 001\_rep\_changes assertions 41/114→43/114 \(PG→goopg 23→25\)
-- [ ] **M0149-0080b — pg\_stat\_io counts walsender WAL reads**
+- [x] **M0149-0080b — pg\_stat\_io counts walsender WAL reads**
   Kind: impl
   Parent: M0149-0080
   - Path\-to\-TAP: 001 poll `sum(reads) > 0 … backend_type = 'walsender' AND object = 'wal'` ← the walsender counts and flushes its WAL reads \(1 link\). Both goopg\-publisher pairings time out there after assertion 9. PG: WALRead counts IOOBJECT\_WAL reads; the walsender flushes them \(pgstat\_flush\_io\).
+  - 2026\-11\-30 \(done\): on a workload that fits the 16 MB sender ring, the goopg logical walsender read no file. It served WAL from the ring or the WAL buffer, and read the file only when both missed, so a true count was 0; counting memory copies would have passed the poll with invented numbers. Ported logical\_read\_xlog\_page instead \(RecordIterator.SetFlushedPageReads\): decode only up to FlushedLSN, read XLOG\_BLCKSZ pages from the segment files, and count each pread \(CountWALSenderRead\). A flush with no append wakes the decoder \(Writer.notifyFlush\). Before this, the sender also decoded WAL that was not flushed yet. Test TestRecordIteratorFlushedPageReads: an unflushed record is held back, a flush wakes the reader, and 13 pages take 13 reads. Every assertion reached passes.
+  Movement: yes — tap 001\_rep\_changes assertions 43/114→65/114 \(all-goopg 9→20, goopg→PG 9→20, PG→goopg 25\)
 - [ ] **M0149-0080d — ALTER SUBSCRIPTION … CONNECTION is accepted but does nothing**
   Kind: impl
   Parent: M0149-0080
@@ -17417,6 +17431,11 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: M0149-0080
   - Path\-to\-TAP: 001 "check restart on rename" ← the subscription is renamed and its worker restarts under the new name \(1 link\). Not reached by a run yet. Probed: it also parses to CompatNoopStmt, so the .pl's poll for tap\_sub\_renamed cannot succeed. PG: RenameObjectStmt → AlterObjectRename\_internal on pg\_subscription.
+- [ ] **M0149-0080f — a goopg publisher sends an externally TOASTed value**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 "update transmits large column value" \(assertion 21\) ← the publisher reassembles an external TOAST value \(1 link\). Both goopg\-publisher pairings stop in the wait\_for\_catchup before it.
+  - `UPDATE tab\_mixed SET b = repeat\('xyzzy', 100000\)` → "external TOAST pointer in logical change not supported" \(pgoutput.go:1012\). Every reconnect hits the same record, so replication on that slot stops for good. PG: ReorderBufferToastAppendChunk collects the transaction's toast\-table inserts and ReorderBufferToastReplace rebuilds the value; a value the UPDATE did not change goes out as 'u' \(LOGICALREP\_COLUMN\_UNCHANGED\).
 - [ ] **M0149-0081 — re-port subscription/t/004_sync.pl to the M0149 contract**
   Kind: impl
   Parent: none
@@ -17748,6 +17767,7 @@ verify each at HEAD when the task starts.
   - Observed: node C copied tab\_full rows 1\-10, then streamed the same remote transaction 758 \(finished at 0/1799840\). insert\_exists on every retry \(19 in the log\); the subscription never recovers.
   - Proven: the gate \(srsublsn <= remote\_final\_lsn\) admitted a transaction the copy already held, so the recorded LSN was too low. Hypothesis, NOT proven \(the run did not record srsublsn\): pg\_current\_wal\_lsn\(\) is the WRITE pointer \(GetXLogWriteRecPtr\), and PG's workers on B commit with synchronous\_commit = off, so a commit can be visible before it is written. First step: log srsublsn and reproduce.
   - Do NOT just switch to pg\_current\_wal\_insert\_lsn\(\): a commit between the snapshot and the LSN read would be skipped by both the copy and the stream \(silent data loss\). PG: BEGIN READ ONLY REPEATABLE READ, then walrcv\_create\_slot\(CRS\_USE\_SNAPSHOT\), whose consistent point is origin\_startpos \(tablesync.c:1470\-1588\). Check the goopg publisher's USE\_SNAPSHOT support as well.
+  - 2026\-11\-30 \(seen again, during M0149\-0080b\): pg18\-B\-goopg\-A\-C failed the same way, with insert\_exists on tab\_full from remote transaction 758; the other two cascades passed. Node C's publisher is PG, so the new goopg read path is not on that link. goopg node A feeds B, so one run cannot show whether the failure rate changed. srsublsn was not captured.
 - [ ] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none
