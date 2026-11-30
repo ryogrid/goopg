@@ -113,9 +113,8 @@ func TestHeapTruncateDecodesToPgoutputTruncate(t *testing.T) {
 			trunc = dm
 		}
 	}
-	// xid 8's commit (other database) still frames an empty B/C pair, as
-	// for any decoded transaction whose changes were all filtered.
-	if got := fmt.Sprint(kinds); got != "[B C B R T C]" && got != "[B R T C]" {
+	// xid 8 (another database) publishes nothing, so it sends nothing.
+	if got := fmt.Sprint(kinds); got != "[B R T C]" {
 		t.Fatalf("messages = %v", got)
 	}
 	if trunc == nil || fmt.Sprint(trunc.TruncateRels) != fmt.Sprint([]uint32{a.OID}) || trunc.TruncateOption != pgoTruncateRestartSeqs {

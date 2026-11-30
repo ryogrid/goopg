@@ -1,45 +1,38 @@
 package replication
 
-import "testing"
+import (
+	"fmt"
+	"testing"
 
-// TestSQLChangeCollectorEmptyTransaction covers pgoutput's empty-transaction
-// rule as pg_logical_slot_get_binary_changes sees it: a BEGIN followed
-// directly by COMMIT yields no rows, and a BEGIN is emitted (with its own
-// lsn / xid) only once the transaction writes something else. M0149-0051.
-func TestSQLChangeCollectorEmptyTransaction(t *testing.T) {
-	c := &sqlChangeCollector{}
-	write := func(lsn uint64, xid uint32, b byte) {
-		t.Helper()
-		c.lsn, c.xid = lsn, xid
-		if n, err := c.Write([]byte{b, 0}); err != nil || n != 2 {
-			t.Fatalf("Write(%c) = %d, %v", b, n, err)
+	"github.com/goopg/goopg/internal/access/transam/xlog"
+)
+
+// TestSQLChangesEmptyTransaction covers pgoutput's empty-transaction rule as
+// pg_logical_slot_get_binary_changes sees it: a transaction that publishes
+// nothing yields no rows. A BEGIN row carries the LSN of the change that
+// caused it (change_cb_wrapper and message_cb_wrapper set write_location),
+// and a non-transactional message has xid 0 and no BEGIN. M0149-0051,
+// M0149-0080i.
+func TestSQLChangesEmptyTransaction(t *testing.T) {
+	col := &sqlChangeCollector{}
+	pg := xlog.NewPgOutput(&xlog.CatalogSnapshot{}, col)
+	pg.SetMessages(true)
+	p := &sqlChangePlugin{pg: pg, col: col}
+	for i, err := range []error{
+		p.Begin(700, 20), p.Commit(700, 20),
+		p.LogicalMessage(0, 30, false, "p", []byte("x")),
+		p.Begin(701, 60), p.LogicalMessage(701, 50, true, "p", []byte("x")), p.Commit(701, 60),
+		p.Begin(702, 80), // no change before decoding ends
+	} {
+		if err != nil {
+			t.Fatalf("step %d: %v", i, err)
 		}
 	}
-	// Empty transaction: dropped.
-	write(10, 700, 'B')
-	write(20, 700, 'C')
-	// Non-transactional message: one row with xid 0.
-	write(30, 0, 'M')
-	// Transaction with a message: B, M, C.
-	write(40, 701, 'B')
-	write(50, 701, 'M')
-	write(60, 701, 'C')
-	// A trailing BEGIN with nothing after it at the end of decoding.
-	write(70, 702, 'B')
-	c.flushPendingBegin(false)
-
-	want := []struct {
-		lsn uint64
-		xid uint32
-		tag byte
-	}{{30, 0, 'M'}, {40, 701, 'B'}, {50, 701, 'M'}, {60, 701, 'C'}}
-	if len(c.rows) != len(want) {
-		t.Fatalf("rows = %d, want %d: %+v", len(c.rows), len(want), c.rows)
+	got := ""
+	for _, r := range col.rows {
+		got += fmt.Sprintf("%c lsn=%d xid=%d; ", r.Data[0], r.LSN, r.XID)
 	}
-	for i, w := range want {
-		r := c.rows[i]
-		if r.LSN != w.lsn || r.XID != w.xid || r.Data[0] != w.tag {
-			t.Errorf("row %d = {lsn %d xid %d %c}, want {lsn %d xid %d %c}", i, r.LSN, r.XID, r.Data[0], w.lsn, w.xid, w.tag)
-		}
+	if want := "M lsn=30 xid=0; B lsn=50 xid=701; M lsn=50 xid=701; C lsn=60 xid=701; "; got != want {
+		t.Errorf("rows = %s\nwant   %s", got, want)
 	}
 }

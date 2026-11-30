@@ -112,6 +112,17 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		sentPtr: startSent,
 	}
 	plugin := xlog.NewPgOutput(snap, adapter)
+	plugin.SetLogger(s.cfg.Logger)
+	// WalSndUpdateProgress: a transaction that was not sent can't be
+	// acknowledged by its COMMIT, so under synchronous replication a
+	// keepalive carries its end instead of delaying the committing
+	// session. M0149-0080i.
+	plugin.SetSkippedHook(func() error {
+		if s.cfg.SyncRep == nil || !s.cfg.SyncRep.NeedsWait() || !s.syncRepRequested() {
+			return nil
+		}
+		return adapter.writeSkippedKeepalive(time.Now().UTC())
+	})
 
 	// Apply the publication-membership filter from the slot's
 	// requested publication_names option (parsed by
@@ -585,6 +596,44 @@ func (a *walsenderPgoutputAdapter) WriteKeepalive(sendTime time.Time) error {
 		return fmt.Errorf("walsender pgoutput keepalive flush: %w", err)
 	}
 	return nil
+}
+
+// writeSkippedKeepalive is WalSndUpdateProgress's WalSndKeepalive(false,
+// lsn) for a transaction that was not sent. It reports the current write
+// location, the commit record's end (sentPtr has not reached it yet), and
+// asks for no reply, so it is not a ping.
+func (a *walsenderPgoutputAdapter) writeSkippedKeepalive(sendTime time.Time) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.doneSending {
+		return nil
+	}
+	frame := libpq.EncodeKeepalive(a.writeLoc, sendTime, false)
+	if err := a.w.WriteCopyData(frame); err != nil {
+		return fmt.Errorf("walsender pgoutput keepalive write: %w", err)
+	}
+	if err := a.w.Flush(); err != nil {
+		return fmt.Errorf("walsender pgoutput keepalive flush: %w", err)
+	}
+	return nil
+}
+
+// syncRepRequested is SyncRepRequested: synchronous_commit is above local.
+// max_wal_senders > 0 holds, because a walsender is asking. It reads the
+// server's setting, not one the subscriber set for its own connection.
+func (s *Handler) syncRepRequested() bool {
+	if s.cfg.Setting == nil {
+		return true
+	}
+	v, ok := s.cfg.Setting("synchronous_commit")
+	if !ok {
+		return true
+	}
+	switch strings.ToLower(v) {
+	case "off", "false", "no", "0", "local":
+		return false
+	}
+	return true
 }
 
 // guard the unused-import warning in some build configurations.

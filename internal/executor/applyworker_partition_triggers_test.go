@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"bytes"
 	"strings"
 	"testing"
 
@@ -29,12 +28,11 @@ func TestApplyWorkerFiresLeafPartitionTriggers(t *testing.T) {
 	snap := xlog.BuildCatalogSnapshot(pubIM, nil)
 	rel := pubCat.RelFileNode(pubTbl)
 
-	var buf bytes.Buffer
-	po := xlog.NewPgOutput(snap, &buf)
+	fw := &frameWriter{}
+	po := xlog.NewPgOutput(snap, fw)
 	tuple := func(id int, label string) []byte {
 		return wrapAsHeapTuple(t, encodeBodyV0([]any{id, label}, []string{"int4", "text"}), 2)
 	}
-	var frames [][]byte
 	for _, s := range []func() error{
 		func() error { return po.Begin(41, 0x100) },
 		func() error {
@@ -55,11 +53,9 @@ func TestApplyWorkerFiresLeafPartitionTriggers(t *testing.T) {
 		},
 		func() error { return po.Commit(42, 0x200) },
 	} {
-		buf.Reset()
 		if err := s(); err != nil {
 			t.Fatal(err)
 		}
-		frames = append(frames, append([]byte(nil), buf.Bytes()...))
 	}
 
 	subCtx, subCat, subCleanup := newDDLFixture(t)
@@ -84,7 +80,7 @@ func TestApplyWorkerFiresLeafPartitionTriggers(t *testing.T) {
 
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
 	defer w.SafeRollback()
-	for _, f := range frames {
+	for _, f := range fw.frames {
 		if f[0] == 'B' || f[0] == 'C' || f[0] == 'R' || f[0] == 'I' {
 			driveStream(t, w, f)
 			continue

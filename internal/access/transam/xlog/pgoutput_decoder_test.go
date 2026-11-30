@@ -15,12 +15,7 @@ import (
 // symmetry for the `B` message: a freshly encoded Begin parses
 // back to the same xid + commit LSN.
 func TestPgoutputDecoderRoundTripBegin(t *testing.T) {
-	var buf bytes.Buffer
-	po := NewPgOutput(&CatalogSnapshot{}, &buf)
-	if err := po.Begin(42, 0xCAFE); err != nil {
-		t.Fatal(err)
-	}
-	m, err := DecodeMessage(buf.Bytes())
+	m, err := DecodeMessage(EncodeBegin(42, 0xCAFE))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +156,17 @@ func TestPgoutputDecoderRoundTripDelete(t *testing.T) {
 
 	var buf bytes.Buffer
 	po := NewPgOutput(snap, &buf)
-	if err := po.Change(Change{Kind: ChangeDelete, Rel: c.RelFileNode(tbl)}); err != nil {
+	// Without an old tuple a DELETE can't be published (pgoutput_change).
+	if err := po.Change(Change{Kind: ChangeDelete, Rel: c.RelFileNode(tbl)}); err != nil || buf.Len() != 0 {
+		t.Fatalf("DELETE without an old tuple wrote % x (err %v)", buf.Bytes(), err)
+	}
+	old := storage.NewHeapTuple(1, 0, []byte{7, 0, 0, 0})
+	old.Header.SetNatts(1)
+	raw, err := old.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := po.Change(Change{Kind: ChangeDelete, Rel: c.RelFileNode(tbl), OldTuple: raw}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -177,8 +182,8 @@ func TestPgoutputDecoderRoundTripDelete(t *testing.T) {
 	if delM.Kind != pgoDelete {
 		t.Fatalf("kind=%q want D", delM.Kind)
 	}
-	if len(delM.OldTuple) != 0 {
-		t.Errorf("OldTuple len=%d want 0 (empty K body)", len(delM.OldTuple))
+	if len(delM.OldTuple) != 1 {
+		t.Errorf("OldTuple len=%d want 1", len(delM.OldTuple))
 	}
 }
 

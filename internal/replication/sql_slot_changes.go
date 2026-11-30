@@ -59,6 +59,7 @@ func (s *Handler) SQLSlotChanges(slotName string, peek bool, options []string, p
 		dbOidVar...), dbOidVar...)
 	col := &sqlChangeCollector{}
 	pg := xlog.NewPgOutput(snap, col)
+	pg.SetLogger(s.cfg.Logger)
 	if pubNames := splitPublicationNames(opts["publication_names"]); len(pubNames) > 0 && s.cfg.PubSub != nil {
 		pg.SetFilter(newLivePublicationFilter(s.cfg.PubSub, pubNames, dbOidVar...).withCatalog(im))
 	}
@@ -112,7 +113,6 @@ func (s *Handler) SQLSlotChanges(slotName string, peek bool, options []string, p
 		}
 		lastEnd = rec.EndLSN
 	}
-	col.flushPendingBegin(false)
 	if !peek && lastEnd > 0 {
 		if err := s.cfg.Slots.AdvanceConfirmedFlushLSN(slotName, lastEnd); err != nil {
 			return nil, err
@@ -129,8 +129,10 @@ type sqlChangePlugin struct {
 	col *sqlChangeCollector
 }
 
+// Begin writes nothing: pgoutput sends the BEGIN with the first published
+// change, so its row carries that change's LSN, as in PG.
 func (p *sqlChangePlugin) Begin(xid storage.TransactionID, commitLSN uint64) error {
-	p.col.xid, p.col.lsn = uint32(xid), commitLSN
+	p.col.xid = uint32(xid)
 	return p.pg.Begin(xid, commitLSN)
 }
 
@@ -155,43 +157,16 @@ func (p *sqlChangePlugin) LogicalMessage(xid storage.TransactionID, lsn uint64, 
 	return err
 }
 
-// sqlChangeCollector turns each pgoutput Write into a result row. It also
-// applies pgoutput's empty-transaction rule (pgoutput_send_begin is lazy,
-// and pgoutput_commit_txn skips a transaction that sent nothing): a
-// BEGIN is held until the transaction writes something else, and a
-// BEGIN followed directly by COMMIT is dropped with it.
+// sqlChangeCollector turns each pgoutput Write into a result row.
 type sqlChangeCollector struct {
 	rows      []executor.LogicalSlotChange
 	lsn       uint64
 	xid       uint32
 	recordEnd uint64
-	pending   *executor.LogicalSlotChange
 }
 
 func (c *sqlChangeCollector) Write(b []byte) (int, error) {
 	row := executor.LogicalSlotChange{LSN: c.lsn, XID: c.xid, Data: append([]byte(nil), b...)}
-	if len(b) > 0 {
-		switch b[0] {
-		case 'B':
-			c.pending = &row
-			return len(b), nil
-		case 'C':
-			if c.pending != nil {
-				c.pending = nil
-				return len(b), nil
-			}
-		default:
-			c.flushPendingBegin(true)
-		}
-	}
 	c.rows = append(c.rows, row)
 	return len(b), nil
-}
-
-// flushPendingBegin emits a held BEGIN (emit) or drops it.
-func (c *sqlChangeCollector) flushPendingBegin(emit bool) {
-	if c.pending != nil && emit {
-		c.rows = append(c.rows, *c.pending)
-	}
-	c.pending = nil
 }

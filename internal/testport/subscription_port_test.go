@@ -320,9 +320,7 @@ func subDrive(t *testing.T, snap *xlog.CatalogSnapshot, w *executor.ApplyWorker,
 		return buf.Bytes()
 	}
 
-	applyPayload(encode(func(po *xlog.PgOutput) error {
-		return po.Begin(storage.TransactionID(xid), commitLSN)
-	}))
+	applyPayload(xlog.EncodeBegin(storage.TransactionID(xid), commitLSN))
 	for _, c := range changes {
 		applyPayload(encode(func(po *xlog.PgOutput) error { return po.Change(c) }))
 	}

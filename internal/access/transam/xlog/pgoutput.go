@@ -14,7 +14,7 @@
 //   - `R` Relation (one per relation per session, lazy-emitted
 //                   on the first change touching that rel)
 //   - `I` Insert
-//   - `D` Delete   (no pre-image in v0; tuple body is 0 attrs)
+//   - `D` Delete   (needs an old tuple; skipped without one)
 //
 // `U` Update is deferred: v0's executor emits UPDATE as a paired
 // HeapDelete + HeapInsert and the reorder buffer doesn't yet
@@ -30,6 +30,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"strconv"
 	"strings"
@@ -168,7 +169,36 @@ type PgOutput struct {
 	changeXid  storage.TransactionID
 	sessionRel map[uint32]struct{}
 	streamRel  map[storage.TransactionID]map[uint32]struct{}
+
+	// txn is the plain transaction being replayed (PGOutputTxnData); nil
+	// outside one, and for a streamed or two-phase transaction, whose
+	// start messages are never held back. M0149-0080i.
+	txn *pgoTxn
+	// onSkipped is told that a transaction was not sent (SetSkippedHook).
+	onSkipped func() error
+	// logger receives the plugin's DEBUG1 messages (SetLogger).
+	logger *slog.Logger
 }
+
+// SetLogger sets where the plugin's elog(DEBUG1) messages go. The server
+// must pass its own logger: log_min_messages does not affect slog's default.
+func (p *PgOutput) SetLogger(l *slog.Logger) {
+	if l != nil {
+		p.logger = l
+	}
+}
+
+// pgoTxn is PGOutputTxnData: the BEGIN goes out with the first change that
+// is sent, so a transaction that publishes nothing sends nothing.
+type pgoTxn struct {
+	xid       storage.TransactionID
+	commitLSN uint64
+	sentBegin bool
+}
+
+// SetSkippedHook sets the callback for a transaction that was not sent
+// (OutputPluginUpdateProgress with skipped_xact = true).
+func (p *PgOutput) SetSkippedHook(fn func() error) { p.onSkipped = fn }
 
 // NewPgOutput constructs a plugin that writes pgoutput messages
 // to `w`. `snap` is the slot-creation-time HISTORIC catalog
@@ -180,6 +210,7 @@ func NewPgOutput(snap *CatalogSnapshot, w io.Writer) *PgOutput {
 		snap:       snap,
 		w:          w,
 		emittedRel: map[uint32]struct{}{},
+		logger:     slog.Default(),
 	}
 }
 
@@ -191,12 +222,39 @@ func (p *PgOutput) SetFilter(f RelationFilter) {
 	p.filter = f
 }
 
-// Begin emits the per-xact `B` prologue. final_lsn = commitLSN
+// Begin is pgoutput_begin_txn: it sends nothing, because the BEGIN waits for
+// the transaction's first published change (sendBegin).
+func (p *PgOutput) Begin(xid storage.TransactionID, commitLSN uint64) error {
+	p.txn = &pgoTxn{xid: xid, commitLSN: commitLSN}
+	return nil
+}
+
+// sendBegin is pgoutput_send_begin, called before anything is written for a
+// transaction: it emits the per-xact `B` prologue unless it already went out
+// or the transaction is streamed or two-phase. final_lsn = commitLSN
 // matches what upstream's reorder buffer passes (the WAL
 // position of the commit record). commit_time is captured at
 // emission time — v0 doesn't yet stamp xact-end records with
 // the commit timestamp, so the plugin uses time.Now(). Apply
 // workers don't depend on commit_time being the exact original.
+func (p *PgOutput) sendBegin() error {
+	if p.txn == nil || p.txn.sentBegin {
+		return nil
+	}
+	p.txn.sentBegin = true
+	_, err := p.w.Write(EncodeBegin(p.txn.xid, p.finalLSN(p.txn.commitLSN)))
+	return err
+}
+
+// EncodeBegin is logicalrep_write_begin: 'B' final_lsn commit_time xid.
+func EncodeBegin(xid storage.TransactionID, finalLSN uint64) []byte {
+	buf := make([]byte, 0, 21)
+	buf = append(buf, pgoBegin)
+	buf = appendUint64(buf, finalLSN)
+	buf = appendUint64(buf, pgoTimestamp(time.Now()))
+	return appendUint32(buf, uint32(xid))
+}
+
 // SetCommitStart implements CommitStartAware.
 func (p *PgOutput) SetCommitStart(lsn uint64) { p.commitStart = lsn }
 
@@ -209,21 +267,23 @@ func (p *PgOutput) finalLSN(commitEnd uint64) uint64 {
 	return commitEnd
 }
 
-func (p *PgOutput) Begin(xid storage.TransactionID, commitLSN uint64) error {
-	buf := make([]byte, 0, 21)
-	buf = append(buf, pgoBegin)
-	buf = appendUint64(buf, p.finalLSN(commitLSN))
-	buf = appendUint64(buf, pgoTimestamp(time.Now()))
-	buf = appendUint32(buf, uint32(xid))
-	_, err := p.w.Write(buf)
-	return err
-}
-
-// Commit emits the per-xact `C` epilogue. flags is fixed at 0
-// (upstream documents the field as "unused for now").
+// Commit is pgoutput_commit_txn: a transaction whose BEGIN never went out
+// sends no COMMIT either. Otherwise it emits the per-xact `C` epilogue.
+// flags is fixed at 0 (upstream documents the field as "unused for now").
 // commit_lsn is the commit record's start and end_lsn its end
 // (logicalrep_write_commit; M0149-0061b).
-func (p *PgOutput) Commit(_ storage.TransactionID, commitLSN uint64) error {
+func (p *PgOutput) Commit(xid storage.TransactionID, commitLSN uint64) error {
+	txn := p.txn
+	p.txn = nil
+	if txn != nil && !txn.sentBegin {
+		if p.onSkipped != nil {
+			if err := p.onSkipped(); err != nil {
+				return err
+			}
+		}
+		p.logger.Debug("skipped replication of an empty transaction with XID: " + strconv.FormatUint(uint64(xid), 10))
+		return nil
+	}
 	buf := make([]byte, 0, 26)
 	buf = append(buf, pgoCommit)
 	buf = append(buf, 0) // flags
@@ -267,6 +327,11 @@ func (p *PgOutput) SetMessages(on bool) { p.messages = on }
 func (p *PgOutput) LogicalMessage(_ storage.TransactionID, lsn uint64, transactional bool, prefix string, content []byte) error {
 	if !p.messages {
 		return nil
+	}
+	if transactional {
+		if err := p.sendBegin(); err != nil {
+			return err
+		}
 	}
 	return p.Message(transactional, lsn, prefix, content)
 }
@@ -313,6 +378,13 @@ func (p *PgOutput) Change(c Change) error {
 		// changes they'll never receive.
 		return nil
 	}
+	if c.Kind == ChangeDelete && len(c.OldTuple) == 0 {
+		// A DELETE can't be published without an old tuple, which is
+		// missing when the table has no replica identity. goopg sent a
+		// 'K' tuple with no columns. M0149-0080i.
+		p.logger.Debug("didn't send DELETE change because of missing oldtuple")
+		return nil
+	}
 	// publish_via_partition_root: the change goes out as the topmost
 	// published ancestor's (get_rel_sync_entry publish_as_relid). The
 	// tuple bytes are the leaf's, so the substitution needs the same column
@@ -355,6 +427,10 @@ func (p *PgOutput) Change(c Change) error {
 	}
 	if outcome == rowFilterSkip {
 		return nil
+	}
+	// The change will be sent, so the BEGIN goes first (pgoutput_change).
+	if err := p.sendBegin(); err != nil {
+		return err
 	}
 	if _, ok := p.emittedRel[rel.OID]; !ok {
 		if err := p.writeRelation(rel); err != nil {
@@ -409,6 +485,9 @@ func (p *PgOutput) truncate(c Change) error {
 			}
 		}
 		relids = append(relids, rel.OID)
+		if err := p.sendBegin(); err != nil {
+			return err
+		}
 		if _, sent := p.emittedRel[rel.OID]; !sent {
 			if err := p.writeRelation(rel); err != nil {
 				return err
@@ -581,21 +660,13 @@ func (p *PgOutput) writeDelete(rel *RelationDef, oldTuple []byte) error {
 	buf := make([]byte, 0, 64)
 	buf = append(buf, pgoDelete)
 	buf = appendUint32(buf, rel.OID)
-	if len(oldTuple) > 0 {
-		kind, body, err := p.encodeOldTuple(rel, oldTuple, p.publishedColumns(rel))
-		if err != nil {
-			return fmt.Errorf("pgoutput: encode delete old-tuple for %q: %w", rel.Name, err)
-		}
-		buf = append(buf, kind)
-		buf = append(buf, body...)
-	} else {
-		// No pre-image available: emit an empty K body so the
-		// wire shape is well-formed. Apply workers skip empty
-		// old-tuple deletes.
-		buf = append(buf, 'K')
-		buf = appendUint16(buf, 0)
+	kind, body, err := p.encodeOldTuple(rel, oldTuple, p.publishedColumns(rel))
+	if err != nil {
+		return fmt.Errorf("pgoutput: encode delete old-tuple for %q: %w", rel.Name, err)
 	}
-	_, err := p.writeChange(buf)
+	buf = append(buf, kind)
+	buf = append(buf, body...)
+	_, err = p.writeChange(buf)
 	return err
 }
 

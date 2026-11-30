@@ -17536,11 +17536,14 @@ verify each at HEAD when the task starts.
   - Reproduced on a scratch server: pg\_class.relreplident is f after ALTER TABLE ... REPLICA IDENTITY FULL and d after a clean restart. UPDATE and DELETE on a published table without a primary key are then refused: "cannot delete from table ... because it does not have a replica identity and publishes deletes". Check that the ALTER writes the pg\_class row and that the startup reload reads it, for FULL, NOTHING and USING INDEX \(pg\_index.indisreplident\), in every database, and after a crash.
   - 2026-12-01 \(done\): two bugs. The reload never read pg\_class.relreplident or pg\_index.indisreplident. resyncIndexHeapRow \(since 29daeb725, 2026-08-04\) removed the old pg\_index row from the session database but wrote the new one to the default database, so in any other database every index made by CREATE INDEX, unique ones included, was gone after a clean restart. Both were reproduced and are fixed. Indexes already lost have to be created again. Test: TestPort\_ReplicaIdentitySurvivesRestart \(two databases, two clean restarts, a kill\).
   Movement: yes — tap 001\_rep\_changes assertions 94/114→112/114 \(all-goopg 28→37, goopg→PG 28→37, PG→goopg 38\)
-- [ ] **M0149-0080i — a goopg publisher does not log that it skipped an empty transaction**
+- [x] **M0149-0080i — a goopg publisher does not log that it skipped an empty transaction**
   Kind: impl
   Parent: M0149-0080
   - Path-to-TAP: 001 assertion 29, "empty transaction is skipped" \(both goopg-publisher pairings; the only failure left, proven by the 2026-12-01 run\) ← pgoutput logs DEBUG1 "skipped replication of an empty transaction with XID: %u" \(1 link\).
   - PG: pgoutput\_commit\_txn \(pgoutput.c:649\). Check the streamed and two-phase cases against PG, and that log\_min\_messages from the test reaches the walsender.
+  - 2026-12-01 \(done\): the missing line was a symptom: goopg sent BEGIN and COMMIT for every transaction, even with nothing published. PgOutput now sends the BEGIN with the first message that goes out \(pgoutput\_send\_begin\) and no COMMIT without one \(pgoutput\_commit\_txn\). Streamed and two-phase transactions are not held back. Under synchronous replication, the walsender sends a keepalive for a skipped transaction \(WalSndUpdateProgress\). A DELETE without an old tuple is not sent. The SQL functions use the same rule. The plugin logs to the server's logger, because log\_min\_messages does not affect a plain slog.Debug.
+  - Checked against a private PG 18.3: the LSNs of the SQL function rows match for inserts and messages, and unpublished commits take about 5 ms with a synchronous PG subscriber and 10 ms with a goopg one. No automated test covers the keepalive. Three 001 runs in a row passed 114/114. Next: close M0149-0080 \(replace the shortcut and its inventory row in one commit\).
+  Movement: yes — tap 001\_rep\_changes assertions 112/114→114/114 \(all three pairings 38/38\)
 - [ ] **M0149-0081 — re-port subscription/t/004_sync.pl to the M0149 contract**
   Kind: impl
   Parent: none

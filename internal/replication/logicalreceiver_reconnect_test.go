@@ -300,8 +300,9 @@ func runFakePublisherSession(
 		return fmt.Errorf("heap-tuple: %w", err)
 	}
 
+	var buf bytes.Buffer
 	emit := func(fn func(po *xlog.PgOutput) error) error {
-		var buf bytes.Buffer
+		buf.Reset()
 		po := xlog.NewPgOutput(snap, &buf)
 		if err := fn(po); err != nil {
 			return err
@@ -313,7 +314,7 @@ func runFakePublisherSession(
 		return fw.Flush()
 	}
 
-	if err := emit(func(po *xlog.PgOutput) error { return po.Begin(xid, commitLSN) }); err != nil {
+	if err := emit(func(*xlog.PgOutput) error { _, err := buf.Write(xlog.EncodeBegin(xid, commitLSN)); return err }); err != nil {
 		return fmt.Errorf("emit B: %w", err)
 	}
 	if err := emit(func(po *xlog.PgOutput) error {

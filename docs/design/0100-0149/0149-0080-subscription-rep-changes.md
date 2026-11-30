@@ -1,6 +1,6 @@
 # 0149-0080 — Re-port subscription/t/001\_rep\_changes.pl
 
-Status: in progress. 0080a to 0080h are done; 0080i is open.
+Status: in progress. 0080a to 0080i are done, and all 114 assertions pass. The port still has to replace the shortcut.
 
 ## Why a re-port
 
@@ -15,14 +15,13 @@ passes still fails if it did not reach all 38.
 
 ## Assertions passed (of 38)
 
-| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | after 0080e | after 0080f | after 0080g | after 0080h | still failing |
-|---|---|---|---|---|---|---|---|---|---|---|
-| all-goopg | 0 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | 37 | assertion 29, the empty-transaction DEBUG1 line (0080i) |
-| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | 38 | 38 | 38 | 38 | nothing: complete in five runs |
-| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | 37 | assertion 29, the empty-transaction DEBUG1 line (0080i) |
+| pairing | first run | after 0080a | after 0080c | after 0080b | after 0080d | after 0080e | after 0080f | after 0080g | after 0080h | after 0080i | still failing |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| all-goopg | 0 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | 37 | 38 | nothing |
+| PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | 38 | 38 | 38 | 38 | 38 | nothing |
+| goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | 37 | 38 | nothing |
 
-All three pairings now reach all 38 assertions. Assertion 29 is the only one that fails, in both goopg-publisher
-pairings.
+After 0080i, three runs in a row passed all 114 assertions.
 
 ## 0080a — COPY FROM a table with no columns (done)
 
@@ -244,3 +243,25 @@ It checks after two clean restarts and after a kill that follows more changes.
 
 Not covered: after a rolled-back ALTER, the value in memory stays changed until a restart (M0149-0121). A running
 standby does not refresh tables it already knows; that comes from reading the code and was not tested.
+
+## 0080i — empty transactions are not sent (done)
+
+The missing DEBUG1 line was a symptom. A goopg publisher sent BEGIN and COMMIT for every transaction, even when nothing
+in between was published, so adding only the line would have logged something untrue. `PgOutput` now works like
+`pgoutput.c`:
+
+- `Begin` only remembers the transaction (`pgoTxn`, PG's `PGOutputTxnData`). `sendBegin` sends the BEGIN before the
+  first row change, TRUNCATE or transactional message that goes out. `Commit` logs the line and sends nothing if no
+  BEGIN went out. Streamed and two-phase transactions have no `pgoTxn`, so they are never held back.
+- A DELETE without an old tuple is not sent. goopg sent a `K` tuple with no columns, which would also have made the
+  transaction count as non-empty.
+- `SetSkippedHook` is `OutputPluginUpdateProgress(skipped_xact)`. Under synchronous replication, the walsender sends a
+  keepalive with the commit's end (`WalSndUpdateProgress`), so the committing session does not wait for the 200 ms
+  keepalive check. Unpublished inserts took about 5 ms with a synchronous PG 18.3 subscriber and 10 ms with a goopg one.
+- `pg_logical_slot_*_binary_changes` had its own copy of the rule. It now uses the plugin's, and a BEGIN row has the LSN
+  of the change that caused it. That matched a private PG 18.3 server for inserts and messages.
+- The plugin logs to the server's logger. `log_min_messages` has no effect on a plain `slog.Debug`, because the server
+  never installs its logger as the `slog` default.
+
+Tests: TestPgOutputSkipsEmptyTransactions and TestSQLChangesEmptyTransaction. The synchronous replication times come
+from `tmp/skip-probe.sh` and `tmp/skip2-probe.sh`; no automated test covers that keepalive.

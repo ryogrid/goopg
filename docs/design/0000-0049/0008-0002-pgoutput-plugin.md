@@ -1,5 +1,9 @@
 # `pgoutput` Output Plugin (Milestone 0008)
 
+> **Updated by M0149\-0080i:** BEGIN is sent with the first published change, an empty transaction is not sent, and a
+> DELETE without an old tuple is not sent. The text below describes the original plugin. See
+> [0149\-0080](../0100-0149/0149-0080-subscription-rep-changes.md).
+
 | Field      | Value                                                  |
 | ---------- | ------------------------------------------------------ |
 | Status     | accepted                                               |

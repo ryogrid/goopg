@@ -1486,9 +1486,8 @@ func TestApplyWorkerUpdatesNonKeyColumnOverPgoutput(t *testing.T) {
 	snap := xlog.BuildCatalogSnapshot(pubIM, nil)
 	rel := pubCat.RelFileNode(pubTbl)
 
-	var buf bytes.Buffer
-	po := xlog.NewPgOutput(snap, &buf)
-	var frames [][]byte // one buffer per step: pgoutputMessageLength has no 'U' arm
+	fw := &frameWriter{} // one frame per message: pgoutputMessageLength has no 'U' arm
+	po := xlog.NewPgOutput(snap, fw)
 	tuple := func(id int, label string) []byte {
 		return wrapAsHeapTuple(t, encodeBodyV0([]any{id, label}, []string{"int4", "text"}), 2)
 	}
@@ -1502,11 +1501,9 @@ func TestApplyWorkerUpdatesNonKeyColumnOverPgoutput(t *testing.T) {
 		func() error { return po.Commit(42, 0x200) },
 	}
 	for _, s := range steps {
-		buf.Reset()
 		if err := s(); err != nil {
 			t.Fatal(err)
 		}
-		frames = append(frames, append([]byte(nil), buf.Bytes()...))
 	}
 
 	subCtx, subCat, subCleanup := newStorageFixture(t)
@@ -1514,7 +1511,7 @@ func TestApplyWorkerUpdatesNonKeyColumnOverPgoutput(t *testing.T) {
 	subTbl, _ := subCat.LookupTable(parser.ObjectName{Name: "items"})
 	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
 	defer w.SafeRollback()
-	for _, f := range frames {
+	for _, f := range fw.frames {
 		if f[0] != 'U' {
 			driveStream(t, w, f)
 			continue

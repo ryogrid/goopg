@@ -89,9 +89,10 @@ func TestLogicalReceiverHandleCopyDataAppliesPgoutputAndAdvancesLSN(t *testing.T
 
 	// Emit each pgoutput message individually and feed it
 	// through handleCopyData wrapped as a 'w' CopyData payload.
+	var buf bytes.Buffer
 	emit := func(t *testing.T, fn func(po *xlog.PgOutput) error) {
 		t.Helper()
-		var buf bytes.Buffer
+		buf.Reset()
 		po := xlog.NewPgOutput(snap, &buf)
 		if err := fn(po); err != nil {
 			t.Fatal(err)
@@ -104,7 +105,7 @@ func TestLogicalReceiverHandleCopyDataAppliesPgoutputAndAdvancesLSN(t *testing.T
 		}
 	}
 
-	emit(t, func(po *xlog.PgOutput) error { return po.Begin(42, 0xCAFE) })
+	emit(t, func(*xlog.PgOutput) error { _, err := buf.Write(xlog.EncodeBegin(42, 0xCAFE)); return err })
 	emit(t, func(po *xlog.PgOutput) error {
 		return po.Change(xlog.Change{
 			Kind:     xlog.ChangeInsert,

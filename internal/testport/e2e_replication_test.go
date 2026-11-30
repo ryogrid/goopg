@@ -414,9 +414,7 @@ func TestE2E_LogicalReplication(t *testing.T) {
 	// pgoutput message one at a time to the apply worker.
 	driveXact := func(t *testing.T, xid uint32, changes [][]byte) {
 		t.Helper()
-		applyMsg(t, emitMsg(t, func(po *xlog.PgOutput) error {
-			return po.Begin(storage.TransactionID(xid), uint64(xid)*100)
-		}))
+		applyMsg(t, xlog.EncodeBegin(storage.TransactionID(xid), uint64(xid)*100))
 		for _, payload := range changes {
 			// The change payload may start with 'R' (relation) followed
 			// by the actual change kind. Split and apply each message.

@@ -74,12 +74,7 @@ func wrapAsHeapTuple(t *testing.T, body []byte, natts int) []byte {
 // `B` message wire shape: kind(1) | final_lsn(8) | commit_time(8)
 // | xid(4) = 21 bytes.
 func TestPgOutputBeginEmitsCanonicalShape(t *testing.T) {
-	var buf bytes.Buffer
-	po := NewPgOutput(&CatalogSnapshot{}, &buf)
-	if err := po.Begin(42, 0x0123456789ABCDEF); err != nil {
-		t.Fatal(err)
-	}
-	out := buf.Bytes()
+	out := EncodeBegin(42, 0x0123456789ABCDEF)
 	if len(out) != 21 {
 		t.Fatalf("len=%d want 21", len(out))
 	}
@@ -220,19 +215,25 @@ func TestPgOutputInsertEncodesIntAndText(t *testing.T) {
 }
 
 // TestPgOutputDeleteEmitsKMarker pins the `D` message: kind(1)
-// | rel_oid(4) | 'K' | nliveatts(2)=0. v0's HeapDelete record
-// carries no pre-image; the wire shape stays well-formed via a
-// 0-attribute tuple body. The apply worker resolves the row by
-// (rel, block, slot) lookup.
+// | rel_oid(4) | 'K' | nliveatts(2) + the old key. A DELETE without an old
+// tuple is not sent (TestPgOutputSkipsEmptyTransactions).
 func TestPgOutputDeleteEmitsKMarker(t *testing.T) {
-	cols := []catalog.Column{
-		{Name: "id", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
-	}
-	snap, rel := snapshotForRel(t, "items", cols)
+	const oid = 20000
+	rel := storage.RelFileNode{RelOid: oid}
+	snap := &CatalogSnapshot{rels: map[uint32]*RelationDef{oid: {
+		Schema: "public", Name: "items", OID: oid, ReplIdent: 'd',
+		Columns: []ColumnDef{{Name: "id", Type: catalog.Type{Name: "int4"}, Typmod: -1, ReplIdent: true}},
+	}}}
 
 	var buf bytes.Buffer
 	po := NewPgOutput(snap, &buf)
-	if err := po.Change(Change{Kind: ChangeDelete, Rel: rel}); err != nil {
+	old := storage.NewHeapTuple(1, 0, []byte{7, 0, 0, 0})
+	old.Header.SetNatts(1)
+	raw, err := old.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := po.Change(Change{Kind: ChangeDelete, Rel: rel, OldTuple: raw}); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.Bytes()
@@ -248,8 +249,8 @@ func TestPgOutputDeleteEmitsKMarker(t *testing.T) {
 		t.Errorf("delete action byte=%q want K", d[5])
 	}
 	nliveatts := binary.BigEndian.Uint16(d[6:8])
-	if nliveatts != 0 {
-		t.Errorf("delete nliveatts=%d want 0 (no pre-image in v0)", nliveatts)
+	if nliveatts != 1 {
+		t.Errorf("delete nliveatts=%d want 1", nliveatts)
 	}
 }
 
