@@ -1,15 +1,17 @@
 # 0149-0080 — Re-port subscription/t/001\_rep\_changes.pl
 
-Status: in progress. 0080a to 0080i are done, and all 114 assertions pass. The port still has to replace the shortcut.
+Status: done (2026-12-01). All 38 assertions pass in all three pairings, three runs in a row.
 
 ## Why a re-port
 
-`TestPort_Subscription001RepChanges` starts no server. It passes hand-built tuples through `PgOutput`,
-`DecodeMessage` and `ApplyWorker` in one process, and covers 3 operations. It stays the must-pass function, and its
-inventory row stays `port`, until the faithful port passes and replaces it (milestone re-port rules 2 and 3).
+The old `TestPort_Subscription001RepChanges` started no server. It passed hand-built tuples through `PgOutput`,
+`DecodeMessage` and `ApplyWorker` in one process, and covered 3 operations.
 
-`TestPort_Subscription001RepChangesWire` (`internal/testport/subscription_001_rep_changes_test.go`, gated by
-`GOOPG_TAP_001`) has all 38 upstream assertions, in order, on one publisher and one subscriber. A failed assertion
+The faithful port replaced it on 2026-12-01 and kept its name (milestone re-port rule 3). While it was in progress it
+was `TestPort_Subscription001RepChangesWire`, gated by `GOOPG_TAP_001`. Before the swap, its SQL, waits, log checks and
+expected values were compared with the whole `.pl`.
+
+`TestPort_Subscription001RepChanges` (`internal/testport/subscription_001_rep_changes_test.go`) has all 38 upstream assertions, in order, on one publisher and one subscriber. A failed assertion
 does not stop the run; a timeout does, like upstream's `die`. It logs the passed count, and a run that otherwise
 passes still fails if it did not reach all 38.
 
@@ -21,7 +23,7 @@ passes still fails if it did not reach all 38.
 | PG 18.3 publisher → goopg subscriber | 0 | 23 | 25 | 25 | 32 | 38 | 38 | 38 | 38 | 38 | nothing |
 | goopg publisher → PG 18.3 subscriber | 9 | 9 | 9 | 20 | 20 | 20 | 27 | 28 | 37 | 38 | nothing |
 
-After 0080i, three runs in a row passed all 114 assertions.
+Three runs in a row passed all 114 assertions after 0080i, and three more did so with the final, ungated test.
 
 ## 0080a — COPY FROM a table with no columns (done)
 

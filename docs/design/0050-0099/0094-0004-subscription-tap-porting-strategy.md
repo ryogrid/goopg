@@ -25,6 +25,11 @@ A subscription test is portable in M0094 if:
 ## Ported Tests
 
 ### TestPort_Subscription001RepChanges
+
+> **Replaced by M0149\-0080 \(2026\-12\-01\):** the test of this name now uses real servers in three pairings and lives in
+> `internal/testport/subscription_001_rep_changes_test.go`. This document describes the old in\-process version. See
+> [0149\-0080](../0100-0149/0149-0080-subscription-rep-changes.md).
+
 **Upstream:** `postgres/src/test/subscription/t/001_rep_changes.pl`
 **Rationale:** The canonical logical replication smoke test. Creates a publication
 and subscription, verifies INSERT, UPDATE, and DELETE are replicated. Also tests

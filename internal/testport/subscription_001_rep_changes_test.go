@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -9,22 +8,15 @@ import (
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
-// TestPort_Subscription001RepChangesWire is the M0149-0080 re-port of
-// postgres/src/test/subscription/t/001_rep_changes.pl to the M0149 contract:
+// TestPort_Subscription001RepChanges ports
+// postgres/src/test/subscription/t/001_rep_changes.pl (M0149-0080):
 // real publisher and subscriber servers, every upstream assertion, in
 // upstream order on one publisher and one subscriber, in three pairings.
 // Assertions are counted ("tap 001 <pairing>: a/n") and do not stop the run;
 // a timeout does, as upstream's die does.
-//
-// The in-process TestPort_Subscription001RepChanges stays the must-pass
-// function until this one passes everywhere and replaces it (the
-// milestone's re-port rules 2 and 3). Set GOOPG_TAP_001=1 to run this one.
-func TestPort_Subscription001RepChangesWire(t *testing.T) {
+func TestPort_Subscription001RepChanges(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subscription TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_001") == "" {
-		t.Skip("M0149-0080 re-port in progress; set GOOPG_TAP_001=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

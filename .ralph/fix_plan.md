@@ -17463,13 +17463,15 @@ verify each at HEAD when the task starts.
   - 2026\-11\-30: the origin\-progress half is a proven blocker of 021 and 023 \(PG publisher → goopg subscriber, crash sections\) and 100\_bugs origin\-advance. The S2 gate above still applies: filed, not selected, until the owner places it. \(An earlier version of this note said inherited item\-10 rank made it selectable; that was wrong. Rank does not override an explicit owner gate.\)
   - > **ESCALATION 2026\-11\-27 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: after any apply error the goopg apply worker re\-applies transactions it had already committed \(no replication\-origin progress\), and an UPDATE whose row is gone installs the new row — duplicated or diverging subscriber data. Per S2 the owner places it in the banner.
 
-- [ ] **M0149-0080 — re-port subscription/t/001_rep_changes.pl to the M0149 contract**
+- [x] **M0149-0080 — re-port subscription/t/001_rep_changes.pl to the M0149 contract**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/001_rep_changes.pl` — the canonical publisher/subscriber logical-replication test.
   Current shortcut \(audit\): `TestPort_Subscription001RepChanges` drives pgoutput in-process \(`PgOutput` → `DecodeMessage` → `ApplyWorker`\) with hand-built tuples. There are no publisher/subscriber servers, no CREATE PUBLICATION / SUBSCRIPTION, and no walsender or libpq connection. It covers 3 operations against \~38 upstream assertions \(publication add/drop table, replica identity full, publish options, ALTER SUBSCRIPTION, `wal_level=minimal` subscriber restart, slot checks, …\). No PG 18.3 variant.
   Likely prerequisites \(verify at start\): the Tier 7 wire-apply substrate \(`internal/executor/applyworker.go`, `internal/postmaster/subscription_refresh.go`\); overlap M0122-0014 \(`Prerequisite: M0122-0014` where it covers a gap\). Inventory row stays `port` until this closes.
   - 2026\-11\-30 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription001RepChangesWire \(gated GOOPG\_TAP\_001\) has all 38 upstream assertions, in order, on one publisher and one subscriber. First run: 0/38 all\-goopg, 0/38 PG→goopg, 9/38 goopg→PG. The shortcut func and its row stay until this closes \(re\-port rules 2 and 3\). Design doc 0149\-0080.
+  - 2026-12-01 \(done\): the faithful port replaced the in-process shortcut under the same name, TestPort\_Subscription001RepChanges, now in subscription\_001\_rep\_changes\_test.go with no gate. The old test and the two helpers only it used \(subTuple2, subScanInt2\) are gone. The port was compared with the whole .pl first: the same SQL, waits, log checks and expected values, with all 38 assertions in order. The final test passed 3 runs in a row, 38/38 in each pairing. Row S-001 names it and its pairings. It was not in expected-failures.csv.
+  Movement: none — close\-out: tap 001\_rep\_changes stays 114/114, reached by 0080i \(9/114 in the first run\)
 - [x] **M0149-0080a — COPY FROM accepts rows for a table with no columns**
   Kind: impl
   Parent: M0149-0080
