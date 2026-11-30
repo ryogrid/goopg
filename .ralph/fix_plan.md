@@ -17587,6 +17587,19 @@ verify each at HEAD when the task starts.
   Upstream: `postgres/src/test/subscription/t/026_stats.pl` — `pg_stat_subscription_stats` error and conflict counters and their reset.
   Current shortcut \(audit\): `TestPort_Subscription026Stats` checks goopg's in-process `xlog.Subscribers` registry \(the `pg_stat_subscription` backing\) — not the view upstream tests. `apply_error_count`, `sync_error_count`, `confl_insert_exists`, `confl_delete_missing`, `stats_reset`, `pg_stat_reset_subscription_stats` and stats removal on DROP SUBSCRIPTION are all absent \(\~12 upstream\). No servers, no PG 18.3 variant.
   Likely prerequisites \(verify at start\): `pg_stat_subscription_stats` counters fed by real apply/sync errors and conflicts, `pg_stat_reset_subscription_stats`, stats persistence/drop; overlap M0122-0014 and M0149-0056 \(conflict stats\). Inventory row stays `port` until this closes.
+  - 2026-12-01 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription026StatsWire \(gated GOOPG\_TAP\_026\) has every upstream assertion, in order, in three pairings. There are 13: 12 in the file, one of which runs twice. First run 15/39: all-goopg 1/13, PG→goopg 1/13 \(0082a\), goopg→PG 13/13 but not complete, because the last wait times out \(0082b\). The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0082.
+  Movement: none — baseline 15/39; no product change
+- [ ] **M0149-0082a — pg_stat_subscription_stats counts nothing**
+  Kind: impl
+  Parent: M0149-0082
+  - Path-to-TAP: 026 times out waiting for sync\_error\_count > 0 \(both goopg-subscriber pairings, after assertion 1; proven by the 2026-12-01 run\) ← a failed table copy counts in pg\_stat\_subscription\_stats \(1 link\).
+  - The failed copy is logged, but registerStatSubscriptionStatsView \(initdb/replication\_views.go\) returns a constant 0 for every counter. PG: pgstat\_subscription.c keeps an entry for each subscription, created by CREATE SUBSCRIPTION and dropped by DROP SUBSCRIPTION. Callers: start\_table\_sync, start\_apply and DisableSubscriptionAndExit \(errors\), and ReportApplyConflict \(conflicts\). Check all seven conflict counters, when PG makes pending counts visible, and whether they survive a clean restart and are discarded after a crash. Compare with a private PG 18.3.
+  - Do not let assertions 12 and 13 pass without checking anything: pg\_stat\_have\_stats\('subscription', ...\) always returns false \(haveStats, pgstat\_file.go\). It must be true before the drop, and a test must check that. The run has not reached pg\_stat\_reset\_subscription\_stats; file it as its own task only if a run proves it is a blocker.
+- [ ] **M0149-0082b — pg_replication_slots.active_pid is never NULL and never a pid**
+  Kind: impl
+  Parent: M0149-0082
+  - Path-to-TAP: 026 times out after assertion 13, waiting for a slot with active\_pid IS NULL \(goopg→PG; proven by the 2026-12-01 run\) ← active\_pid is NULL for an inactive slot \(1 link\).
+  - Reproduced \(tmp/slot-probe.sh\): active becomes false within 2 seconds and the slot can be dropped, but active\_pid is always an empty text value, even while walsender 8 is streaming. PG \(pg\_get\_replication\_slots, slotfuncs.c\): int4, the owner's pid while the slot is in use, otherwise NULL. Slots.SetActive records no pid. Set it wherever a slot is acquired \(logical and physical walsenders, the SQL functions\) and clear it on every release. Check the messages that name the pid, such as "replication slot ... is active for PID ...", and compare with a private PG 18.3. Other columns of the view are also text; file those separately if they matter.
 - [ ] **M0149-0083 — re-port recovery/t/038_save_logical_slots_shutdown.pl to the M0149 contract**
   Kind: impl
   Parent: none
