@@ -13,8 +13,9 @@
 //	[12:16] length   uint32  (184 = sizeof ReplicationSlotPersistentData)
 //	[16:200] slotdata (ReplicationSlotPersistentData)
 //
-// goopg appends a 64-byte NameData extension at offset 200 for the database
-// name of logical slots; PG reads exactly 200 bytes and ignores the rest.
+// Older goopg builds wrote database OID 0 for logical slots and appended the
+// database's name as a 64-byte NameData at offset 200. Such files are still
+// read (Slots.ResolveLegacyDatabases) but no longer written. M0149-0125.
 package xlog
 
 import (
@@ -60,8 +61,8 @@ const (
 	slotOffFailover       = slotOffData + 178 // uint8 (bool)
 	// [slotOffData+179 : slotOffData+184] — 5 bytes trailing padding
 
-	// goopg extension: 64-byte NameData for the database name appended after
-	// the 200-byte PG struct. Physical slots omit this section entirely.
+	// The database name older goopg builds appended after the 200-byte PG
+	// struct. It is only read.
 	slotExtOffset  = slotOnDiskSize // 200
 	slotExtNameLen = 64
 	slotExtSize    = slotExtNameLen // 64
@@ -72,15 +73,9 @@ const (
 
 var pgSlotCRCTable = crc32.MakeTable(crc32.Castagnoli)
 
-// marshalSlotBinary encodes a Slot into the PG-compatible binary state file.
-// Physical slots produce exactly 200 bytes; logical slots with a Database name
-// produce 264 bytes (200 + 64-byte goopg extension).
+// marshalSlotBinary encodes a Slot as PG's 200-byte ReplicationSlotOnDisk.
 func marshalSlotBinary(slot *Slot) []byte {
-	size := slotOnDiskSize
-	if slot.Database != "" {
-		size += slotExtSize
-	}
-	buf := make([]byte, size) // zero-initialised
+	buf := make([]byte, slotOnDiskSize) // zero-initialised
 
 	// Fixed header.
 	binary.LittleEndian.PutUint32(buf[slotOffMagic:], slotMagic)
@@ -109,11 +104,6 @@ func marshalSlotBinary(slot *Slot) []byte {
 	// CRC32C over the checksummed region [8:200].
 	crc := crc32.Checksum(buf[slotChecksumFrom:slotOnDiskSize], pgSlotCRCTable)
 	binary.LittleEndian.PutUint32(buf[slotOffChecksum:], crc)
-
-	// goopg extension: database name for logical slots.
-	if slot.Database != "" {
-		putNameData(buf[slotExtOffset:], slot.Database)
-	}
 
 	return buf
 }
@@ -163,15 +153,17 @@ func unmarshalSlotBinary(data []byte, dirName string) (*Slot, error) {
 	twoPhaseAt := binary.LittleEndian.Uint64(data[slotOffTwoPhaseAt:])
 	twoPhase := data[slotOffTwoPhase] != 0
 
-	// Derive kind: logical slots always have a plugin name set.
+	// A slot with a database is logical (SlotIsLogical, slot.h). Older
+	// goopg builds wrote OID 0 for every slot, but a plugin only for
+	// logical ones; PG never writes a plugin for a physical slot.
 	kind := SlotPhysical
-	if plugin != "" {
+	if dbOID != 0 || plugin != "" {
 		kind = SlotLogical
 	}
 
-	// Read goopg extension (database name) if present.
+	// The database name an older goopg build appended, if it is there.
 	var dbName string
-	if len(data) >= slotOnDiskSize+slotExtSize {
+	if dbOID == 0 && len(data) >= slotOnDiskSize+slotExtSize {
 		dbName = getNameData(data[slotExtOffset : slotExtOffset+slotExtNameLen])
 	}
 
@@ -182,7 +174,7 @@ func unmarshalSlotBinary(data []byte, dirName string) (*Slot, error) {
 		ConfirmedFlushLSN: confirmedFlush,
 		Invalidated:       invalidatedVal != 0,
 		Plugin:            plugin,
-		Database:          dbName,
+		LegacyDatabase:    dbName,
 		DatabaseOID:       dbOID,
 		CatalogXmin:       uint64(catalogXmin),
 		Xmin:              uint64(xmin),

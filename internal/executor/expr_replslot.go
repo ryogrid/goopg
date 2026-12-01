@@ -184,7 +184,16 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 	if ctx.WAL != nil {
 		startLSN = ctx.WAL.WrittenLSN()
 	}
-	repSlot, err := ctx.ReplSlots.Create(nameD.StringValue(), xlog.SlotLogical, startLSN)
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return Datum{}, &ExecError{Code: "XX000", Message: "pg_create_logical_replication_slot: catalog unavailable"}
+	}
+	dbOID, ok := im.DatabaseDisplayOIDByName(currentDatabaseName(ctx))
+	if !ok {
+		return Datum{}, &ExecError{Code: "3D000",
+			Message: fmt.Sprintf("database \"%s\" does not exist", currentDatabaseName(ctx))}
+	}
+	repSlot, err := ctx.ReplSlots.CreateLogical(nameD.StringValue(), pluginD.StringValue(), dbOID, startLSN)
 	if err != nil {
 		return Datum{}, replSlotExecError(err, x.Pos(), "")
 	}

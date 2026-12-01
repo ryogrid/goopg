@@ -30,7 +30,7 @@ func TestSlotDecoderRunDrivesPluginThroughCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := slots.CreateLogical("logical1", "pgoutput", "appdb", 0); err != nil {
+	if _, err := slots.CreateLogical("logical1", "pgoutput", 5, 0); err != nil {
 		t.Fatal(err)
 	}
 

@@ -150,7 +150,7 @@ func TestPgOutputTwoPhaseMessages(t *testing.T) {
 // and two_phase_at: a slot that decodes prepared transactions must still do
 // so, from the same point, after a restart.
 func TestSlotStateKeepsTwoPhase(t *testing.T) {
-	in := &Slot{Name: "s2pc", Kind: SlotLogical, Plugin: "pgoutput", Database: "postgres", RestartLSN: 0x100, ConfirmedFlushLSN: 0x180, TwoPhase: true, TwoPhaseAt: 0x150}
+	in := &Slot{Name: "s2pc", Kind: SlotLogical, Plugin: "pgoutput", DatabaseOID: 5, RestartLSN: 0x100, ConfirmedFlushLSN: 0x180, TwoPhase: true, TwoPhaseAt: 0x150}
 	out, err := unmarshalSlotBinary(marshalSlotBinary(in), "s2pc")
 	if err != nil {
 		t.Fatal(err)

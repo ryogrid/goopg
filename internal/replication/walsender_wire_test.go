@@ -15,12 +15,14 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/postmaster"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // writeStartupPacket encodes a regular protocol-3.0 StartupMessage to w. Copy
@@ -91,6 +93,7 @@ func startReplicationTestServerWithDir(t *testing.T) (string, *xlog.Slots, *xlog
 		WALDirPath:       walDir,
 		WALSegmentSize:   4096,
 		SystemID:         "7300000000000000001",
+		Catalog:          catalog.NewInMemory(),
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -113,15 +116,24 @@ func startReplicationTestServerWithDir(t *testing.T) (string, *xlog.Slots, *xlog
 // and returns a FrameReader/Writer pair positioned at ReadyForQuery.
 func dialReplication(t *testing.T, addr string) (net.Conn, *libpq.FrameReader, *libpq.FrameWriter) {
 	t.Helper()
+	return dialReplicationParams(t, addr, map[string]string{"user": "rep", "replication": "true"})
+}
+
+// dialLogicalReplication connects to the postgres database
+// (replication=database), which logical decoding requires.
+func dialLogicalReplication(t *testing.T, addr string) (net.Conn, *libpq.FrameReader, *libpq.FrameWriter) {
+	t.Helper()
+	return dialReplicationParams(t, addr, map[string]string{"user": "rep", "replication": "database", "database": "postgres"})
+}
+
+func dialReplicationParams(t *testing.T, addr string, params map[string]string) (net.Conn, *libpq.FrameReader, *libpq.FrameWriter) {
+	t.Helper()
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	writeStartupPacket(t, conn, map[string]string{
-		"user":        "rep",
-		"replication": "true",
-	})
+	writeStartupPacket(t, conn, params)
 	r := libpq.NewFrameReader(conn)
 	w := libpq.NewFrameWriter(conn)
 	// Drain the handshake: AuthOK + N×ParameterStatus + BackendKeyData
@@ -323,7 +335,7 @@ func TestReplicationReadReplicationSlot(t *testing.T) {
 func TestReplicationCreateLogicalSlot(t *testing.T) {
 	addr, slots, stop := startReplicationTestServer(t)
 	defer stop()
-	conn, r, w := dialReplication(t, addr)
+	conn, r, w := dialLogicalReplication(t, addr)
 	defer conn.Close()
 
 	sendQuery(t, w, `CREATE_REPLICATION_SLOT sub_a LOGICAL pgoutput NOEXPORT_SNAPSHOT`)
@@ -372,7 +384,7 @@ func TestReplicationCreateLogicalSlot(t *testing.T) {
 func TestReplicationCreateLogicalSlotWithOptionsList(t *testing.T) {
 	addr, slots, stop := startReplicationTestServer(t)
 	defer stop()
-	conn, r, w := dialReplication(t, addr)
+	conn, r, w := dialLogicalReplication(t, addr)
 	defer conn.Close()
 
 	sendQuery(t, w, `CREATE_REPLICATION_SLOT "sub_paren" LOGICAL pgoutput (SNAPSHOT 'nothing')`)
@@ -422,7 +434,7 @@ func TestReplicationCreateLogicalSlotRestartLSNIsNextRecord(t *testing.T) {
 		t.Fatal("seed record did not advance WrittenLSN")
 	}
 
-	conn, r, w := dialReplication(t, addr)
+	conn, r, w := dialLogicalReplication(t, addr)
 	defer conn.Close()
 	sendQuery(t, w, `CREATE_REPLICATION_SLOT "rung9_slot" LOGICAL pgoutput (SNAPSHOT 'nothing')`)
 	_ = readUntilReadyForQuery(t, r)
@@ -450,7 +462,7 @@ func TestReplicationCreateLogicalSlotRestartLSNIsNextRecord(t *testing.T) {
 func TestReplicationCreateLogicalSlotOptionsListMultiple(t *testing.T) {
 	addr, _, stop := startReplicationTestServer(t)
 	defer stop()
-	conn, r, w := dialReplication(t, addr)
+	conn, r, w := dialLogicalReplication(t, addr)
 	defer conn.Close()
 
 	// Multi-option success path: SNAPSHOT + TWO_PHASE are both no-ops
@@ -801,4 +813,37 @@ func replicationFrameTypes(frames []libpq.Frame) string {
 		out[i] = f.Type
 	}
 	return string(out)
+}
+
+// TestReplicationCreateLogicalSlotNeedsDatabase: a connection without a
+// database can create a physical slot but not a logical one
+// (CheckLogicalDecodingRequirements). A logical slot gets the OID of the
+// connection's database. M0149-0125.
+func TestReplicationCreateLogicalSlotNeedsDatabase(t *testing.T) {
+	addr, slots, stop := startReplicationTestServer(t)
+	defer stop()
+	conn, r, w := dialReplication(t, addr)
+	defer conn.Close()
+	sendQuery(t, w, `CREATE_REPLICATION_SLOT nodb LOGICAL pgoutput`)
+	frames := readUntilReadyForQuery(t, r)
+	if frames[0].Type != libpq.MsgErrorResponse ||
+		!strings.Contains(string(frames[0].Payload), "logical decoding requires a database connection") ||
+		!strings.Contains(string(frames[0].Payload), "C55000") {
+		t.Errorf("first frame = (%c, %q), want the 55000 error", frames[0].Type, frames[0].Payload)
+	}
+	if _, err := slots.Get("nodb"); err == nil {
+		t.Error("the refused slot exists")
+	}
+	sendQuery(t, w, `CREATE_REPLICATION_SLOT ph PHYSICAL`)
+	if frames := readUntilReadyForQuery(t, r); frames[0].Type != libpq.MsgRowDescription {
+		t.Errorf("PHYSICAL first frame = %c, want T", frames[0].Type)
+	}
+
+	dbConn, dr, dw := dialLogicalReplication(t, addr)
+	defer dbConn.Close()
+	sendQuery(t, dw, `CREATE_REPLICATION_SLOT lo LOGICAL pgoutput`)
+	readUntilReadyForQuery(t, dr)
+	if sl, err := slots.Get("lo"); err != nil || sl.DatabaseOID != catalog.PostgresDBOid {
+		t.Errorf("slot = %+v, %v; want database OID %d", sl, err, catalog.PostgresDBOid)
+	}
 }

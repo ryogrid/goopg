@@ -2359,6 +2359,18 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: replication slots: %w", err)
 	}
+	// Give logical slots an older goopg wrote their database OID before
+	// anything saves them. M0149-0125.
+	unresolvedSlots, err := slotsReg.ResolveLegacyDatabases(cat.DatabaseDisplayOIDByName)
+	if err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: replication slots: %w", err)
+	}
+	for _, name := range unresolvedSlots {
+		slog.Warn("logical replication slot has no known database", "slot", name)
+	}
 	// Hold the pruning/truncation horizon back to any active logical slot's
 	// catalog_xmin. Wired here (before the CLOG/SLRU truncation horizon below
 	// also reads OldestXmin) so heap pruning, VACUUM and CLOG truncation all

@@ -30,7 +30,7 @@ func TestSlotDecoderAdvancesOnPGFormatCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := slots.CreateLogical("logical_pg", "pgoutput", "appdb", 0); err != nil {
+	if _, err := slots.CreateLogical("logical_pg", "pgoutput", 5, 0); err != nil {
 		t.Fatal(err)
 	}
 

@@ -206,7 +206,7 @@ func TestSlotsPersistence(t *testing.T) {
 }
 
 // TestCreateLogicalSlot pins the M0008 / 0008-0001 contract: a
-// logical slot is created with the right Kind / Plugin / Database,
+// logical slot is created with the right Kind / Plugin / DatabaseOID,
 // participates in MinRestartLSN, and round-trips through the
 // per-slot state file.
 func TestCreateLogicalSlot(t *testing.T) {
@@ -215,7 +215,7 @@ func TestCreateLogicalSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateLogical("logical1", "pgoutput", "appdb", 0x500); err != nil {
+	if _, err := s.CreateLogical("logical1", "pgoutput", 5, 0x500); err != nil {
 		t.Fatalf("CreateLogical: %v", err)
 	}
 	got, err := s.Get("logical1")
@@ -225,8 +225,8 @@ func TestCreateLogicalSlot(t *testing.T) {
 	if got.Kind != SlotLogical {
 		t.Errorf("Kind=%q want %q", got.Kind, SlotLogical)
 	}
-	if got.Plugin != "pgoutput" || got.Database != "appdb" {
-		t.Errorf("Plugin=%q Database=%q want (pgoutput, appdb)", got.Plugin, got.Database)
+	if got.Plugin != "pgoutput" || got.DatabaseOID != 5 {
+		t.Errorf("Plugin=%q DatabaseOID=%d want (pgoutput, 5)", got.Plugin, got.DatabaseOID)
 	}
 	if got.RestartLSN != 0x500 || got.ConfirmedFlushLSN != 0x500 {
 		t.Errorf("LSNs=(%x,%x) want (0x500,0x500)", got.RestartLSN, got.ConfirmedFlushLSN)
@@ -249,7 +249,7 @@ func TestCreateLogicalSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got2.Kind != SlotLogical || got2.Plugin != "pgoutput" || got2.Database != "appdb" {
+	if got2.Kind != SlotLogical || got2.Plugin != "pgoutput" || got2.DatabaseOID != 5 {
 		t.Errorf("reopened logical slot lost fields: %+v", got2)
 	}
 }
@@ -259,10 +259,10 @@ func TestCreateLogicalSlot(t *testing.T) {
 // configuration error before any walsender attaches.
 func TestCreateLogicalRequiresPluginAndDatabase(t *testing.T) {
 	s, _ := OpenSlots(t.TempDir())
-	if _, err := s.CreateLogical("nopluging", "", "appdb", 0); !errors.Is(err, ErrSlotKindMismatch) {
+	if _, err := s.CreateLogical("nopluging", "", 5, 0); !errors.Is(err, ErrSlotKindMismatch) {
 		t.Errorf("empty plugin err=%v want ErrSlotKindMismatch", err)
 	}
-	if _, err := s.CreateLogical("nodb", "pgoutput", "", 0); !errors.Is(err, ErrSlotKindMismatch) {
+	if _, err := s.CreateLogical("nodb", "pgoutput", 0, 0); !errors.Is(err, ErrSlotKindMismatch) {
 		t.Errorf("empty database err=%v want ErrSlotKindMismatch", err)
 	}
 }
@@ -307,6 +307,98 @@ func TestSlotBinaryMagicVersionCRC(t *testing.T) {
 
 
 
+// TestLogicalSlotStateFile: a logical slot's state file is PG's 200-byte
+// ReplicationSlotOnDisk with its database's OID, which is what makes it
+// logical to PG (SlotIsLogical), and it stays 200 bytes when it is saved
+// again. Create refuses to make a logical slot without one. M0149-0125.
+func TestLogicalSlotStateFile(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := OpenSlots(dir)
+	if _, err := s.CreateLogical("lo", "pgoutput", 16400, 0x500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create("ph", SlotPhysical, 0x500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create("bad", SlotLogical, 0x500); !errors.Is(err, ErrSlotKindMismatch) {
+		t.Errorf("Create(SlotLogical) err = %v, want ErrSlotKindMismatch", err)
+	}
+	check := func(when, name string, wantOID uint32) {
+		t.Helper()
+		body, err := os.ReadFile(filepath.Join(dir, "pg_replslot", name, "state"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// sizeof(ReplicationSlotOnDisk) is 200; slotdata.database is at 80.
+		if len(body) != 200 {
+			t.Fatalf("%s: %s is %d bytes, want 200", when, name, len(body))
+		}
+		if got := binary.LittleEndian.Uint32(body[80:]); got != wantOID {
+			t.Errorf("%s: %s has database OID %d, want %d", when, name, got, wantOID)
+		}
+	}
+	check("created", "lo", 16400)
+	check("created", "ph", 0)
+	if err := s.AdvanceConfirmedFlushLSN("lo", 0x600); err != nil {
+		t.Fatal(err)
+	}
+	check("saved again", "lo", 16400)
+}
+
+// TestLegacyLogicalSlotFile: a state file from an older goopg (database OID 0
+// and the database's name after PG's 200 bytes) is read as a logical slot
+// and rewritten in PG's format with the database's OID. A slot whose database
+// is unknown stays logical and is reported. The file is built here byte by
+// byte, as the older build wrote it. M0149-0125.
+func TestLegacyLogicalSlotFile(t *testing.T) {
+	dir := t.TempDir()
+	legacy := func(name, db string) {
+		t.Helper()
+		b := make([]byte, 264)
+		binary.LittleEndian.PutUint32(b[0:], 0x1051CA1)
+		binary.LittleEndian.PutUint32(b[8:], 5)
+		binary.LittleEndian.PutUint32(b[12:], 184)
+		copy(b[16:], name)
+		binary.LittleEndian.PutUint64(b[96:], 0x500)  // restart_lsn
+		binary.LittleEndian.PutUint64(b[112:], 0x600) // confirmed_flush
+		copy(b[129:], "pgoutput")
+		copy(b[200:], db)
+		binary.LittleEndian.PutUint32(b[4:], crc32.Checksum(b[8:200], crc32.MakeTable(crc32.Castagnoli)))
+		d := filepath.Join(dir, "pg_replslot", name)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "state"), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacy("old", "appdb")
+	legacy("orphan", "dropped")
+	s, err := OpenSlots(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unresolved, err := s.ResolveLegacyDatabases(func(name string) (uint32, bool) { return 16400, name == "appdb" })
+	if err != nil || len(unresolved) != 1 || unresolved[0] != "orphan" {
+		t.Fatalf("ResolveLegacyDatabases = %v, %v; want [orphan]", unresolved, err)
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "pg_replslot", "old", "state"))
+	if err != nil || len(body) != 200 || binary.LittleEndian.Uint32(body[80:]) != 16400 {
+		t.Errorf("rewritten file: %d bytes, err %v; want 200 bytes with OID 16400", len(body), err)
+	}
+	s, err = OpenSlots(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, oid := range map[string]uint32{"old": 16400, "orphan": 0} {
+		got, err := s.Get(name)
+		if err != nil || got.Kind != SlotLogical || got.DatabaseOID != oid || got.Plugin != "pgoutput" ||
+			got.RestartLSN != 0x500 || got.ConfirmedFlushLSN != 0x600 {
+			t.Errorf("%s reopened = %+v, %v", name, got, err)
+		}
+	}
+}
+
 // TestSlotsMinCatalogXmin pins the retention-consumer contract: MinCatalogXmin
 // aggregates the smallest non-zero catalog_xmin across non-invalidated slots
 // and skips physical slots (catalog_xmin==0), freshly created logical slots
@@ -325,7 +417,7 @@ func TestSlotsMinCatalogXmin(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Fresh logical slot has catalog_xmin==0 until the decoder reserves one.
-	if _, err := s.CreateLogical("lfresh", "pgoutput", "appdb", 0x200); err != nil {
+	if _, err := s.CreateLogical("lfresh", "pgoutput", 5, 0x200); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.MinCatalogXmin(); got != 0 {
@@ -333,10 +425,10 @@ func TestSlotsMinCatalogXmin(t *testing.T) {
 	}
 
 	// Two logical slots with distinct catalog_xmin — the minimum wins.
-	if _, err := s.CreateLogical("l1", "pgoutput", "appdb", 0x300); err != nil {
+	if _, err := s.CreateLogical("l1", "pgoutput", 5, 0x300); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateLogical("l2", "pgoutput", "appdb", 0x400); err != nil {
+	if _, err := s.CreateLogical("l2", "pgoutput", 5, 0x400); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.AdvanceCatalogXmin("l1", 750); err != nil {
@@ -366,7 +458,7 @@ func TestSlotsMinCatalogXmin(t *testing.T) {
 func TestSlotsAdvanceCatalogXminMonotonicAndDurable(t *testing.T) {
 	dir := t.TempDir()
 	s1, _ := OpenSlots(dir)
-	if _, err := s1.CreateLogical("ls", "pgoutput", "appdb", 0x500); err != nil {
+	if _, err := s1.CreateLogical("ls", "pgoutput", 5, 0x500); err != nil {
 		t.Fatal(err)
 	}
 	if err := s1.AdvanceCatalogXmin("ls", 1000); err != nil {

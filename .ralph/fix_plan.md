@@ -17134,20 +17134,26 @@ verify each at HEAD when the task starts.
   - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
   - Reproduced on 41da664ac and with M0149-0083a \(tmp/decstart-probe.sh\): a transaction inserts a row and stays open, another one commits, and pg\_logical\_slot\_get\_binary\_changes returns the second one's row. Once the first commits, the next call returns nothing. PG 18.3 returns its row. Other readers of the same slot would lose it too, because the slot itself has moved.
   - Cause, from reading the code: SQLSlotChanges ends with AdvanceConfirmedFlushLSN, which moves restart\_lsn as well as confirmed\_flush to the end of what it read, past the open transaction's first record. PG \(LogicalConfirmReceivedLocation\) moves restart\_lsn only as far as a running-transactions snapshot allows. First step: use AdvanceLogicalFeedback with the decoder's SafeRestartLSN, as the walsender's feedback path does, and add a test with an open transaction.
-- [ ] **M0149-0126 — a logical slot made with SQL becomes a physical slot after a restart** \(filed 2026-12-01 by M0149-0083; S2 — the slot is unusable after a clean restart, reproduced\)
+- [ ] **M0149-0129 — creating a logical slot logs no running-xacts record, so PG 18.3 decodes nothing from it** \(filed 2026-12-01 by M0149-0125; C2, reproduced; nearby, not worked\)
   Kind: impl
-  Movement: none — slot persistence — no plan instrument
+  Movement: none — logical decoding — no plan instrument
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected. Not on the 038 path.
+  - Reproduced \(tmp/slotwal-probe.sh\): PG 18.3 logs RUNNING\_XACTS at the new slot's restart\_lsn \(ReplicationSlotReserveWal, LogStandbySnapshot\); goopg logs nothing. PG, started on a copy of goopg's data directory, accepts the slot but returns neither goopg's insert nor its own next one, because its snapshot builder has not reached a consistent point. Changes after a switch from goopg to PG on the same files could therefore be skipped. goopg itself is not affected.
+- [ ] **M0149-0128 — a renamed database gets its old name back after a restart** \(filed 2026-12-01 by M0149-0125; S2 — lost catalog change, reproduced\)
+  Kind: impl
+  Movement: none — durability — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
+  - Reproduced \(tmp/slotdb-probe.sh\): after ALTER DATABASE app RENAME TO app2 and a clean restart, pg\_database says app again \(PG 18.3: app2\). M0149-0125 does not touch database names, but no A/B was run. First step: check whether the rename \(M0134-0117\) updates the pg\_database heap row that reloadDatabasesFromHeap reads.
+- [x] **M0149-0126 — a logical slot made with SQL becomes a physical slot after a restart** \(filed 2026-12-01 by M0149-0083; S2 — the slot is unusable after a clean restart, reproduced\)
+  Kind: impl
   Parent: none
   - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
   - Reproduced on 918849a14 \(tmp/slotkind-probe.sh\): pg\_create\_logical\_replication\_slot\('sqlslot','pgoutput'\) makes a logical slot with no plugin and no database. After a clean restart it is physical, and pg\_logical\_slot\_get\_binary\_changes fails with "cannot use physical replication slot for logical decoding". PG 18.3 keeps it logical, with its plugin and database. A slot made with CREATE\_REPLICATION\_SLOT, which subscriptions use, survives.
   - Cause, from reading the code: evalPgCreateLogicalReplicationSlot \(expr\_replslot.go\) calls Slots.Create, which saves no plugin or database, and the loader \(slots\_pg.go\) decides the kind from the plugin name. First step: create it as the replication command does, and add a restart test. Existing slots made this way have lost their plugin. Related: M0149-0125.
-- [ ] **M0149-0125 — the state file of a logical slot is not in PG's format** \(filed 2026-12-01 by M0149-0083; breaks contract C2, reproduced; nearby, not worked\)
-  Kind: impl
-  Movement: none — file format — no plan instrument
-  Parent: none
-  - OWNER PLACEMENT NEEDED, with the decision noted under M0149-0083. Filed, not selected.
-  - Reproduced on 918849a14 \(tmp/slotfile-probe.sh, against a private PG 18.3\). \(1\) goopg writes database OID 0 for every logical slot; PG writes the database's OID \(5 for postgres\). PG calls a slot physical when that OID is 0 \(SlotIsPhysical, slot.h\), so a PG server started on goopg's data directory should treat them as physical; that was not run. \(2\) A slot made with CREATE\_REPLICATION\_SLOT has 264 bytes: goopg adds the database name after PG's 200. PG's loader reads only the fixed part and its length.
-  - First step: set DatabaseOID when the slot is created and drop the extra bytes, taking the name from the OID. Decide the kind from the OID, as PG does, and handle state files that older builds wrote. Then start PG 18.3 on a goopg data directory that has a logical slot, and the reverse.
+  - 2026-12-01 \(fixed by M0149-0125, not selected separately\): its file format needs every creator of a logical slot to save the database OID and plugin, and this function was the one that did not. tmp/slotkind-probe.sh now matches PG 18.3, and TestPort\_LogicalSlotFilesOnPG covers the restart. A slot that an older build made this way has neither value in its file, so it cannot be recovered: drop it and make it again.
+  Movement: none — correctness fix — no plan instrument
 - [ ] **M0149-0119 — a directly logged-in non-superuser gets superuser access: it can read any table** \(filed 2026\-12\-01 by M0149\-0080g; S2 — critical security hole, reproduced\)
   Kind: impl
   Movement: none — security — no plan instrument
@@ -17655,7 +17661,7 @@ verify each at HEAD when the task starts.
   Current shortcut \(audit\): `TestPort_Recovery038SaveLogicalSlots` creates a logical slot offline through the Go API and only checks that it survives a restart. Upstream's publisher + subscriber setup and the comparison of `confirmed_flush_lsn` with `pg_controldata`'s "Latest checkpoint location" are dropped. The func comment claims JSON slot files \(stale: `slots_pg.go` writes PG's 200-byte `ReplicationSlotOnDisk` plus a 64-byte goopg NameData extension — verify that extension against C2\). No PG 18.3 variant.
   Likely prerequisites \(verify at start\): wire subscription \(Tier 7\), shutdown-checkpoint slot flush \(`CheckPointReplicationSlots` with `is_shutdown`\), PG 18.3 `pg_controldata` on the goopg data dir, a slot state file byte-identical to PG's. Inventory row stays `port` until this closes.
   - 2026-12-01 \(started\): audit confirmed; the shortcut starts a server but makes its slot offline through the Go API, never compares the two positions, and has no subscriber. TestPort\_Recovery038SaveLogicalSlotsWire \(gated GOOPG\_TAP\_038\) makes both upstream assertions, in order, in three pairings, on durable nodes, and reads the control file with PG's pg\_controldata. First run 4/6: PG→goopg 2/2, all-goopg and goopg→PG 1/2 each. Both stop at the same wait \(0083a\). Assertion 2 has not run with a goopg publisher, so whether the slot is flushed at the right position is not known. The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0083.
-  - The slot state file check that this task asks for found two goopg defects that no 038 assertion covers: M0149-0125 \(file format\) and M0149-0126 \(S2\). Both are filed, not worked. OWNER DECISION NEEDED: can 0083 close while 0125 is open? C2 names this file.
+  - The slot state file check that this task asks for found two goopg defects that no 038 assertion covers: M0149-0125 \(file format\) and M0149-0126 \(S2\). Both are filed, not worked. OWNER DECISION NEEDED: can 0083 close while 0125 is open? C2 names this file. \(2026-12-01: answered by the rules, see 0125: no, so 0125 became a child of 0083.\)
   Movement: none — baseline 4/6; no product change
 - [x] **M0149-0083a — the walsender does not log where logical decoding starts**
   Kind: impl
@@ -17668,6 +17674,26 @@ verify each at HEAD when the task starts.
   - 038 passed 6/6 \(1 run\). Assertion 2 ran with a goopg publisher for the first time and passed, so the shutdown checkpoint saves the right position and no new blocker appeared. Next: close M0149-0083, after the owner's decision about M0149-0125.
   - Ports: 50 passed, 0 failed; 1 skip, the gated 038 port \(run separately\). 015 and the other recovery ports were not run. The race run failed only on M0149-0112, and the changed code is not in its trace.
   Movement: yes — tap 038\_save\_logical\_slots\_shutdown assertions 4/6→6/6 \(all three pairings 2/2\)
+- [x] **M0149-0125 — the state file of a logical slot is not in PG's format** \(filed 2026-12-01 by M0149-0083; breaks contract C2, reproduced; nearby, not worked\)
+  Kind: impl
+  Parent: M0149-0083
+  - 2026-12-01: moved under M0149-0083 as its child. No owner decision was needed, because the milestone's rules already answer the question: a task stays open until the contract holds for everything its test exercises \(038 is about saving these files, and C2 names them\), every PG-incompatible feature is a child \(task model 3\), and 0083 lists "a slot state file byte-identical to PG's" as a prerequisite. The banner makes pg\_replslot part of the pass condition.
+  - Path-to-TAP: 038 under contract C2 ← PG 18.3 can use the slot files that goopg saves at shutdown \(1 link; proven by a PG node: started on a copy of goopg's data directory, it shows every logical slot as physical and fails with "cannot use physical replication slot for logical decoding", tmp/slotpg-probe.sh\).
+  - Reproduced on 918849a14 \(tmp/slotfile-probe.sh, against a private PG 18.3\). \(1\) goopg writes database OID 0 for every logical slot; PG writes the database's OID \(5 for postgres\). PG calls a slot physical when that OID is 0 \(SlotIsPhysical, slot.h\), so a PG server started on goopg's data directory should treat them as physical; that was not run. \(2\) A slot made with CREATE\_REPLICATION\_SLOT has 264 bytes: goopg adds the database name after PG's 200. PG's loader reads only the fixed part and its length.
+  - First step: set DatabaseOID when the slot is created and drop the extra bytes, taking the name from the OID. Decide the kind from the OID, as PG does, and handle state files that older builds wrote. Then start PG 18.3 on a goopg data directory that has a logical slot, and the reverse.
+  - 2026-12-01 \(done\): the state file of every slot is PG's 200 bytes. A logical slot stores its database's pg\_database.oid \(1 for template1, not its namespace OID\), and the kind is read from it, as in PG. The view's datoid and database come from the OID, so a renamed database shows its new name. SQL-created slots use the same path and save their plugin \(this fixes the cause of M0149-0126\); Create now makes only physical slots. Files from older builds are converted once at startup, before anything can save a slot. A slot whose database is gone is kept and logged.
+  - CREATE\_REPLICATION\_SLOT ... LOGICAL on a connection without a database is now refused with 55000 "logical decoding requires a database connection" \(CheckLogicalDecodingRequirements\); goopg used to make the slot in postgres. Four wire tests relied on that and now connect to a database.
+  - Compared with a private PG 18.3 \(tmp/slotdb-probe.sh: files, view, rename, restart\): the same, except that a renamed database gets its old name back after a restart \(M0149-0128, filed\). PG 18.3 on a copy of goopg's data directory now shows the slots as logical and decodes them without an error, but returns none of goopg's changes, because goopg logs no RUNNING\_XACTS record when it creates a slot \(M0149-0129, filed\). TestPort\_LogicalSlotFilesOnPG checks the slots, not what PG returns, and says so; it fails with the old format.
+  - Not done: starting goopg on a PG data directory that has a logical slot.
+  - Ports: 64 of 65 that ran passed \(49 logical, 15 recovery and client ports; PgRecvlogical030 skipped\). 022 pg18-B-goopg-A-C failed: see M0149-0069a. 038 failed once: see M0149-0083b. 015 was not run. The race run failed only on M0149-0112. Regress database 0 and subscription 107, both unchanged.
+  Movement: none — file format under contract C2; no 038 assertion reads it
+- [ ] **M0149-0083b — a confirmation during shutdown is saved after the shutdown checkpoint**
+  Kind: impl
+  Parent: M0149-0083
+  - Path-to-TAP: 038 assertion 2 \(all-goopg, intermittent\) ← at shutdown, the saved confirmed\_flush is the one from before the shutdown checkpoint record \(1 link; proven by the failing assertion on 2026-12-01: got 0/2000708, want 0/2000690\).
+  - 0/2000708 is the end of the shutdown checkpoint record. It failed in 1 of 10 all-goopg runs \(one with M0149-0083a, the failure, then 8 repeats that passed\); goopg→PG passed all 10. The code involved was not changed by M0149-0125, but no A/B was run. This corrects the M0149-0083a note that the saved position is right: that was one run.
+  - Cause, from reading the code \(not proven by a trace\): goopg saves a slot on every confirmation \(AdvanceLogicalFeedback writes the file\), so when the subscriber confirms the shutdown checkpoint record before the connection closes, that position reaches the disk. PG \(LogicalConfirmReceivedLocation\) changes only memory unless restart\_lsn or xmin moves, and saves a dirty slot at a checkpoint. CheckPointReplicationSlots\(is\_shutdown\), in CheckPointGuts, runs before the checkpoint record is written, and nothing saves the slot afterwards.
+  - First step: log each slot save with its LSN during shutdown, and reproduce. Then port PG's rules: the dirty flag, last\_saved\_confirmed\_flush, and the save at each checkpoint. Check crash behaviour: after a crash, PG can send already confirmed changes again, and the subscriber's origin skips them, but goopg's origins are lost at a restart \(M0149-0056d, owner-gated\). So saving less often could make a goopg subscriber apply changes twice after a publisher crash: prove that it does not. Repeat 038 at least 20 times.
 - [ ] **M0149-0078 — re-port recovery/t/019_replslot_limit.pl to the M0149 contract**
   Kind: impl
   Parent: none
@@ -17986,6 +18012,7 @@ verify each at HEAD when the task starts.
   - 2026\-11\-30 \(M0149\-0080e\): 022 passed once in the full port run. One pass does not settle either open question \(the cause, and the failure rate\).
   - 2026\-11\-30 \(M0149\-0080f\): 022 passed once more in a full port run. Both questions are still open.
   - 2026\-12\-01 \(M0149\-0080g\): 022 failed again in the full port run, in the same pairing \(pg18\-B\-goopg\-A\-C\) and with the same insert\_exists loop. Both questions are still open; srsublsn is still not captured.
+  - 2026-12-01 \(M0149-0125\): 022 failed in the same pairing and at a wait\_for\_catchup, with the same insert\_exists loop \(57 lines\), but on test\_tab instead of tab\_full. It is probably the same bug, but that is not proven: srsublsn is still not captured. The failing link \(PG node B to C\) uses no goopg slot, but goopg node A feeds B through one, so this run alone does not rule out M0149-0125.
 - [ ] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none

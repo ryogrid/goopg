@@ -424,7 +424,7 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) erro
 			{Name: "slot_name", Type: catalog.Type{Name: "text"}},
 			{Name: "plugin", Type: catalog.Type{Name: "text"}},
 			{Name: "slot_type", Type: catalog.Type{Name: "text"}},
-			{Name: "datoid", Type: catalog.Type{Name: "text"}},
+			{Name: "datoid", Type: catalog.Type{Name: "oid"}},
 			{Name: "database", Type: catalog.Type{Name: "text"}},
 			{Name: "temporary", Type: catalog.Type{Name: "text"}},
 			{Name: "active", Type: catalog.Type{Name: "text"}},
@@ -447,12 +447,19 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) erro
 		all := slots.List()
 		out := make([][]string, 0, len(all))
 		for _, sl := range all {
+			// pg_replication_slots is pg_get_replication_slots() LEFT
+			// JOIN pg_database ON datoid = oid. M0149-0125.
+			datoid, database := catalog.VirtualNull, sl.LegacyDatabase
+			if sl.DatabaseOID != 0 {
+				datoid = fmt.Sprintf("%d", sl.DatabaseOID)
+				database, _ = cat.DatabaseNameByDisplayOID(sl.DatabaseOID)
+			}
 			out = append(out, []string{
 				sl.Name,
 				sl.Plugin,
 				string(sl.Kind),
-				"", // datoid: no oid mapping for db names yet
-				sl.Database,
+				datoid,
+				database,
 				"f", // temporary: temp slots deferred
 				boolText(sl.Active()),
 				slotActivePID(sl),

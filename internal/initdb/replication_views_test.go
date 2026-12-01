@@ -173,11 +173,21 @@ func TestPgReplicationSlotsViewRendersBothKinds(t *testing.T) {
 	if _, err := slots.Create("phys1", xlog.SlotPhysical, 0x100); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := slots.CreateLogical("logical1", "pgoutput", "appdb", 0x500); err != nil {
+	cat := catalog.NewInMemory()
+	dbOID, ok := cat.DatabaseDisplayOIDByName("postgres")
+	if !ok || dbOID != catalog.PostgresDBOid {
+		t.Fatalf("pg_database.oid of postgres = %d, %v; want %d", dbOID, ok, catalog.PostgresDBOid)
+	}
+	// template1's namespace OID is not its pg_database.oid.
+	if oid, ok := cat.DatabaseDisplayOIDByName("template1"); ok && oid != 1 {
+		t.Errorf("pg_database.oid of template1 = %d, want 1", oid)
+	}
+	if oid, ok := cat.DatabaseDisplayOIDByName("no such database"); ok {
+		t.Errorf("an unknown database has OID %d", oid)
+	}
+	if _, err := slots.CreateLogical("logical1", "pgoutput", dbOID, 0x500); err != nil {
 		t.Fatal(err)
 	}
-
-	cat := catalog.NewInMemory()
 	if err := registerReplicationSlotsView(cat, slots); err != nil {
 		t.Fatal(err)
 	}
@@ -208,8 +218,8 @@ func TestPgReplicationSlotsViewRendersBothKinds(t *testing.T) {
 	if logical[2] != "logical" {
 		t.Errorf("logical slot_type=%q want logical", logical[2])
 	}
-	if logical[4] != "appdb" {
-		t.Errorf("logical database=%q want appdb", logical[4])
+	if logical[3] != fmt.Sprint(dbOID) || logical[4] != "postgres" {
+		t.Errorf("logical datoid=%q database=%q want %d and postgres", logical[3], logical[4], dbOID)
 	}
 	if logical[10] != "0/500" {
 		t.Errorf("logical restart_lsn=%q want 0/500", logical[10])
@@ -243,6 +253,9 @@ func TestPgReplicationSlotsViewRendersBothKinds(t *testing.T) {
 	}
 	if phys[2] != "physical" {
 		t.Errorf("physical slot_type=%q want physical", phys[2])
+	}
+	if phys[3] != catalog.VirtualNull {
+		t.Errorf("physical datoid=%q want NULL", phys[3])
 	}
 	if phys[4] != "" {
 		t.Errorf("physical database=%q want empty", phys[4])

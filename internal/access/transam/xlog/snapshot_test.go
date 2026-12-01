@@ -102,7 +102,7 @@ func TestNewSlotDecoderWithSnapshotAttachesIt(t *testing.T) {
 	w, _ := NewWriter(Config{WALDir: walDir, SegmentSize: 1 << 16})
 	defer w.Close()
 	slots, _ := OpenSlots(dir)
-	if _, err := slots.CreateLogical("ls1", "pgoutput", "appdb", 0); err != nil {
+	if _, err := slots.CreateLogical("ls1", "pgoutput", 5, 0); err != nil {
 		t.Fatal(err)
 	}
 

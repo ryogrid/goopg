@@ -80,7 +80,7 @@ func TestSlotsAdvancePhysical(t *testing.T) {
 	if _, err := r.AdvancePhysical("p", 0x3000); !errors.Is(err, ErrSlotInUse) {
 		t.Fatalf("active slot: %v", err)
 	}
-	if _, err := r.CreateLogical("l", "pgoutput", "postgres", 0x1000); err != nil {
+	if _, err := r.CreateLogical("l", "pgoutput", 5, 0x1000); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.AdvancePhysical("l", 0x3000); err != ErrSlotKindMismatch {

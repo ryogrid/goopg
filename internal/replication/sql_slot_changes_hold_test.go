@@ -26,7 +26,7 @@ func TestSQLSlotChangesHoldsSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := slots.CreateLogical("lo", "pgoutput", "postgres", w.WrittenLSN()); err != nil {
+	if _, err := slots.CreateLogical("lo", "pgoutput", 5, w.WrittenLSN()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := slots.Create("ph", xlog.SlotPhysical, w.WrittenLSN()); err != nil {

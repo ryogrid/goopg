@@ -63,10 +63,10 @@ type Slot struct {
 	// upstream's pg_replication_slots.plugin column. See
 	// docs/design/0008-0001-logical-decoding-pipeline.md.
 	Plugin string `json:"plugin,omitempty"`
-	// Database is the database name a logical slot is anchored
-	// in. Empty for physical slots (which span the whole cluster).
-	// Maps to upstream's pg_replication_slots.database.
-	Database string `json:"database,omitempty"`
+	// LegacyDatabase is the database name from a state file an older goopg
+	// wrote, which had no database OID. ResolveLegacyDatabases turns it
+	// into DatabaseOID and clears it. It is never written. M0149-0125.
+	LegacyDatabase string `json:"database,omitempty"`
 	// CatalogXmin is the oldest transaction id whose catalog row
 	// versions a logical slot may still need to reconstruct
 	// historic snapshots for. Zero for physical slots and for
@@ -89,9 +89,10 @@ type Slot struct {
 	TwoPhase   bool   `json:"two_phase,omitempty"`
 	TwoPhaseAt uint64 `json:"two_phase_at,omitempty"`
 
-	// DatabaseOID is the PG Oid of the database a logical slot is
-	// anchored in (0 = InvalidOid for physical slots). Stored in the
-	// binary state file but not in the JSON fallback format.
+	// DatabaseOID is the pg_database.oid of the database a logical slot
+	// belongs to, and 0 for a physical slot: PG tells the two apart by it
+	// (SlotIsLogical, slot.h). pg_replication_slots.database is this
+	// database's current name.
 	DatabaseOID uint32 `json:"-"`
 
 	// ActivePID is ReplicationSlot.active_pid: the pid of the backend that
@@ -165,7 +166,8 @@ func OpenSlots(dataDir string) (*Slots, error) {
 	return s, nil
 }
 
-// Create persists a new slot. Returns ErrSlotExists if a slot with
+// Create persists a new physical slot (CreateLogical makes logical ones,
+// which need a plugin and a database). Returns ErrSlotExists if a slot with
 // that name already exists. The new slot starts with RestartLSN =
 // ConfirmedFlushLSN = startLSN; callers (CREATE_REPLICATION_SLOT
 // handler) typically pass the current write LSN so retention only
@@ -174,8 +176,8 @@ func (s *Slots) Create(name string, kind SlotKind, startLSN uint64) (*Slot, erro
 	if !validSlotName(name) {
 		return nil, ErrSlotInvalidName
 	}
-	if kind != SlotPhysical && kind != SlotLogical {
-		return nil, fmt.Errorf("%w: kind %q not recognised",
+	if kind != SlotPhysical {
+		return nil, fmt.Errorf("%w: Create makes physical slots, not %q",
 			ErrSlotKindMismatch, kind)
 	}
 	s.mu.Lock()
@@ -198,13 +200,14 @@ func (s *Slots) Create(name string, kind SlotKind, startLSN uint64) (*Slot, erro
 	return &out, nil
 }
 
-// CreateLogical persists a new logical-decoding slot anchored in the
-// named database and driven by the named output plugin. The slot
+// CreateLogical persists a new logical-decoding slot that belongs to the
+// database with the given pg_database.oid and is driven by the named output
+// plugin. The slot
 // participates in WAL retention via `MinRestartLSN` exactly the same
 // way a physical slot does. Returns ErrSlotExists if a slot with
 // `name` already exists. See
 // docs/design/0008-0001-logical-decoding-pipeline.md.
-func (s *Slots) CreateLogical(name, plugin, database string, startLSN uint64) (*Slot, error) {
+func (s *Slots) CreateLogical(name, plugin string, dbOID uint32, startLSN uint64) (*Slot, error) {
 	if !validSlotName(name) {
 		return nil, ErrSlotInvalidName
 	}
@@ -212,7 +215,7 @@ func (s *Slots) CreateLogical(name, plugin, database string, startLSN uint64) (*
 		return nil, fmt.Errorf("%w: plugin is required for logical slots",
 			ErrSlotKindMismatch)
 	}
-	if database == "" {
+	if dbOID == 0 {
 		return nil, fmt.Errorf("%w: database is required for logical slots",
 			ErrSlotKindMismatch)
 	}
@@ -227,7 +230,7 @@ func (s *Slots) CreateLogical(name, plugin, database string, startLSN uint64) (*
 		RestartLSN:        startLSN,
 		ConfirmedFlushLSN: startLSN,
 		Plugin:            plugin,
-		Database:          database,
+		DatabaseOID:       dbOID,
 	}
 	if err := s.writeSlotLocked(slot); err != nil {
 		return nil, err
@@ -235,6 +238,39 @@ func (s *Slots) CreateLogical(name, plugin, database string, startLSN uint64) (*
 	s.m[name] = slot
 	out := *slot
 	return &out, nil
+}
+
+// ResolveLegacyDatabases rewrites the state files an older goopg wrote for
+// logical slots, which held the database's name and no OID, in PG's format.
+// lookup returns a database's pg_database.oid. It must run before anything
+// else saves a slot, because a saved file has no name. A slot whose database
+// is gone keeps OID 0. It returns the names of those slots. M0149-0125.
+func (s *Slots) ResolveLegacyDatabases(lookup func(name string) (uint32, bool)) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var unresolved []string
+	for _, slot := range s.m {
+		if slot.Kind != SlotLogical || slot.DatabaseOID != 0 {
+			slot.LegacyDatabase = ""
+			continue
+		}
+		oid, ok := uint32(0), false
+		if slot.LegacyDatabase != "" {
+			oid, ok = lookup(slot.LegacyDatabase)
+		}
+		if !ok || oid == 0 {
+			unresolved = append(unresolved, slot.Name)
+			continue
+		}
+		slot.DatabaseOID = oid
+		if err := s.writeSlotLocked(slot); err != nil {
+			slot.DatabaseOID = 0
+			return unresolved, err
+		}
+		slot.LegacyDatabase = ""
+	}
+	sort.Strings(unresolved)
+	return unresolved, nil
 }
 
 // Drop removes a slot. Returns ErrSlotNotFound if it does not exist

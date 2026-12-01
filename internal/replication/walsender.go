@@ -204,7 +204,7 @@ func (s *Handler) HandleCommand(ctx, stmtCtx context.Context, r *libpq.FrameRead
 	case strings.HasPrefix(upper, "ALTER_REPLICATION_SLOT "):
 		return true, s.replyAlterReplicationSlot(w, trimmed[len("ALTER_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "CREATE_REPLICATION_SLOT "):
-		return true, s.replyCreateReplicationSlot(w, trimmed[len("CREATE_REPLICATION_SLOT "):], dbName)
+		return true, s.replyCreateReplicationSlot(w, trimmed[len("CREATE_REPLICATION_SLOT "):], dbName, dbBound)
 	case strings.HasPrefix(upper, "DROP_REPLICATION_SLOT "):
 		return true, s.replyDropReplicationSlot(w, trimmed[len("DROP_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "READ_REPLICATION_SLOT "):
@@ -354,7 +354,7 @@ func (s *Handler) replyIdentifySystem(w *libpq.FrameWriter, dbName string, dbBou
 // TWO_PHASE [bool], RESERVE_WAL [bool], FAILOVER [bool]. All known
 // options are no-ops in v0 because goopg does not yet ship a snapshot
 // exporter; snapshot_name is always returned NULL.
-func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName string) error {
+func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName string, dbBound bool) error {
 	if s.cfg.Slots == nil {
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"replication slots are not configured on this server")
@@ -460,15 +460,23 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 	}
 	var slot *xlog.Slot
 	if slotKind == xlog.SlotLogical {
-		// A logical slot records its plugin and database: the state file
-		// derives the slot's kind from the plugin, so without it the slot
-		// came back from a restart as a physical one ("replication slot
-		// kind mismatch"). M0149-0068a.
-		db := dbName
-		if db == "" {
-			db = "postgres"
+		// A logical slot records its plugin and its database's OID, which
+		// is what makes it logical in the state file. M0149-0068a,
+		// M0149-0125.
+		if !dbBound || dbName == "" {
+			// CheckLogicalDecodingRequirements (logical.c).
+			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
+				"logical decoding requires a database connection")
 		}
-		slot, err = s.cfg.Slots.CreateLogical(name, plugin, db, startLSN)
+		dbOID, ok := uint32(0), false
+		if im, isIM := s.cfg.Catalog.(*catalog.InMemory); isIM {
+			dbOID, ok = im.DatabaseDisplayOIDByName(dbName)
+		}
+		if !ok {
+			return s.writeQueryError(w, errcodes.UndefinedDatabase,
+				fmt.Sprintf("database \"%s\" does not exist", dbName))
+		}
+		slot, err = s.cfg.Slots.CreateLogical(name, plugin, dbOID, startLSN)
 	} else {
 		slot, err = s.cfg.Slots.Create(name, slotKind, startLSN)
 	}

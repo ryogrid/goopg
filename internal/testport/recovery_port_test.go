@@ -244,7 +244,7 @@ func TestPort_Recovery038SaveLogicalSlots(t *testing.T) {
 		t.Fatalf("OpenSlots: %v", err)
 	}
 	const logSlot = "logical_test_slot"
-	if _, err := slots.CreateLogical(logSlot, "pgoutput", "postgres", 0); err != nil {
+	if _, err := slots.CreateLogical(logSlot, "pgoutput", 5, 0); err != nil {
 		t.Fatalf("CreateLogical: %v", err)
 	}
 

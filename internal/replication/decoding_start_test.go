@@ -41,7 +41,7 @@ func TestSQLDecodingStart(t *testing.T) {
 		return w.WrittenLSN()
 	}
 	restart := emit("before-the-slot")
-	if _, err := slots.CreateLogical("lo", "pgoutput", "postgres", restart); err != nil {
+	if _, err := slots.CreateLogical("lo", "pgoutput", 5, restart); err != nil {
 		t.Fatal(err)
 	}
 	confirmed := emit("confirmed")

@@ -6143,6 +6143,18 @@ func (c *InMemory) DatabaseNameByDisplayOID(oid uint32) (string, bool) {
 	return "", false
 }
 
+// DatabaseDisplayOIDByName is the reverse: a database's pg_database.oid, the
+// OID PG stores in files such as a replication slot's state. M0149-0125.
+func (c *InMemory) DatabaseDisplayOIDByName(name string) (uint32, bool) {
+	for _, n := range c.ListDatabases() {
+		if n == name {
+			oid, err := strconv.ParseUint(c.databaseDisplayOID(n), 10, 32)
+			return uint32(oid), err == nil && oid != 0
+		}
+	}
+	return 0, false
+}
+
 func (c *InMemory) databaseDisplayOID(name string) string {
 	switch name {
 	case "template1":

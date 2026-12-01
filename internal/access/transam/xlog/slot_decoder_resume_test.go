@@ -28,7 +28,7 @@ func TestSlotDecoderResumesFromConfirmedPosition(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := slots.CreateLogical("resume", "pgoutput", "appdb", 0); err != nil {
+	if _, err := slots.CreateLogical("resume", "pgoutput", 5, 0); err != nil {
 		t.Fatal(err)
 	}
 	rel := storage.RelFileNode{DBOid: 1, RelOid: 16400}
