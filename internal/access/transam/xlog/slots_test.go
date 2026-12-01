@@ -69,20 +69,80 @@ func TestSlotsDropAndActiveGuard(t *testing.T) {
 	if _, err := s.Create("primary", SlotPhysical, 0x100); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetActive("primary", true); err != nil {
-		t.Fatalf("SetActive: %v", err)
+	if err := s.Acquire("primary", 42); err != nil {
+		t.Fatalf("Acquire: %v", err)
 	}
 	if err := s.Drop("primary"); !errors.Is(err, ErrSlotInUse) {
 		t.Errorf("Drop active err = %v, want ErrSlotInUse", err)
 	}
-	if err := s.SetActive("primary", false); err != nil {
-		t.Fatalf("SetActive false: %v", err)
-	}
+	s.Release("primary", 42)
 	if err := s.Drop("primary"); err != nil {
 		t.Errorf("Drop inactive err = %v, want nil", err)
 	}
 	if _, err := s.Get("primary"); !errors.Is(err, ErrSlotNotFound) {
 		t.Errorf("post-drop Get err = %v, want ErrSlotNotFound", err)
+	}
+}
+
+// TestSlotsAcquireRelease: the slot carries its holder's pid from Acquire to
+// Release, a refusal names that pid, only the holder's Release frees the
+// slot, and a restart frees every slot. M0149-0082b.
+func TestSlotsAcquireRelease(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := OpenSlots(dir)
+	if _, err := s.Create("a", SlotPhysical, 0x100); err != nil {
+		t.Fatal(err)
+	}
+	holder := func(s *Slots) int32 {
+		t.Helper()
+		sl, err := s.Get("a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sl.Active() != (sl.ActivePID != 0) {
+			t.Errorf("Active() = %v with pid %d", sl.Active(), sl.ActivePID)
+		}
+		return sl.ActivePID
+	}
+	if err := s.Acquire("missing", 42); !errors.Is(err, ErrSlotNotFound) {
+		t.Errorf("Acquire missing err = %v, want ErrSlotNotFound", err)
+	}
+	if err := s.Acquire("a", 0); err == nil {
+		t.Error("Acquire with pid 0 succeeded")
+	}
+	if got := holder(s); got != 0 {
+		t.Errorf("new slot held by %d", got)
+	}
+	if err := s.Acquire("a", 42); err != nil {
+		t.Fatal(err)
+	}
+	const inUse = `replication slot "a" is active for PID 42`
+	_, advErr := s.AdvancePhysical("a", 0x200)
+	for what, err := range map[string]error{
+		"Acquire": s.Acquire("a", 43), "Drop": s.Drop("a"), "AdvancePhysical": advErr,
+	} {
+		if !errors.Is(err, ErrSlotInUse) || err.Error() != inUse {
+			t.Errorf("%s err = %v, want %q", what, err, inUse)
+		}
+	}
+	// Saving the slot while it is held must not save its holder.
+	if err := s.AdvanceConfirmedFlushLSN("a", 0x300); err != nil {
+		t.Fatal(err)
+	}
+	s.Release("a", 43)
+	if got := holder(s); got != 42 {
+		t.Errorf("after another backend's Release: held by %d, want 42", got)
+	}
+	reopened, err := OpenSlots(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := holder(reopened); got != 0 {
+		t.Errorf("after a restart: held by %d, want nobody", got)
+	}
+	s.Release("a", 42)
+	if got := holder(s); got != 0 {
+		t.Errorf("after Release: held by %d, want nobody", got)
 	}
 }
 
@@ -140,7 +200,7 @@ func TestSlotsPersistence(t *testing.T) {
 		t.Errorf("rehydrated primary = %+v, want LSNs 0xDEADBEEF", got)
 	}
 	// Active is in-memory only; must not have persisted.
-	if got.Active {
+	if got.Active() {
 		t.Errorf("rehydrated primary.Active = true, want false")
 	}
 }

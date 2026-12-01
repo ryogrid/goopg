@@ -36,7 +36,8 @@ func replSlotExecError(err error, pos int, prefix string) *ExecError {
 	case errors.Is(err, xlog.ErrSlotNotFound):
 		code = "42704" // undefined_object
 	case errors.Is(err, xlog.ErrSlotInUse):
-		code = "55006" // object_in_use
+		// object_in_use; PG reports it without a statement position.
+		return &ExecError{Code: "55006", Message: prefix + err.Error()}
 	case errors.Is(err, xlog.ErrSlotInvalidName):
 		code = "22023" // invalid_parameter_value
 	}

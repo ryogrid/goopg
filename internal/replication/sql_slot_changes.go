@@ -23,8 +23,9 @@ import (
 // logical message) and its bytes. get (peek = false) then confirms the
 // slot up to the end of what it read; peek leaves it. physDBOid is the
 // connection's database (logical messages from another database are
-// skipped), nsDBOid its catalog namespace.
-func (s *Handler) SQLSlotChanges(slotName string, peek bool, options []string, physDBOid, nsDBOid uint32) ([]executor.LogicalSlotChange, error) {
+// skipped), nsDBOid its catalog namespace. pid is the calling backend's
+// pid: it holds the slot for the whole call, as PG's backend does.
+func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek bool, options []string, physDBOid, nsDBOid uint32) ([]executor.LogicalSlotChange, error) {
 	if s.cfg.WAL == nil || s.cfg.Slots == nil || s.cfg.WALDirPath == "" {
 		return nil, &executor.ExecError{Code: "0A000", Message: "logical decoding requires a configured WAL writer and slot registry"}
 	}
@@ -32,21 +33,25 @@ func (s *Handler) SQLSlotChanges(slotName string, peek bool, options []string, p
 	if !ok {
 		return nil, &executor.ExecError{Code: "0A000", Message: "logical decoding requires *catalog.InMemory backing"}
 	}
+	if err := s.cfg.Slots.Acquire(slotName, pid); err != nil {
+		if errors.Is(err, xlog.ErrSlotNotFound) {
+			return nil, &executor.ExecError{Code: "42704", Message: fmt.Sprintf("replication slot \"%s\" does not exist", slotName)}
+		}
+		return nil, &executor.ExecError{Code: string(replicationSlotErrCode(err)), Message: err.Error()}
+	}
+	defer s.cfg.Slots.Release(slotName, pid)
 	slot, err := s.cfg.Slots.Get(slotName)
 	if err != nil {
-		return nil, &executor.ExecError{Code: "42704", Message: fmt.Sprintf("replication slot \"%s\" does not exist", slotName)}
+		return nil, err
 	}
 	if slot.Kind != xlog.SlotLogical {
-		return nil, &executor.ExecError{Code: "22023", Message: fmt.Sprintf("cannot use physical replication slot for logical decoding")}
+		return nil, &executor.ExecError{Code: "55000", Message: "cannot use physical replication slot for logical decoding"}
 	}
 	if slot.Plugin != "" && slot.Plugin != "pgoutput" {
 		return nil, &executor.ExecError{Code: "0A000", Message: fmt.Sprintf("logical decoding output plugin \"%s\" is not supported", slot.Plugin)}
 	}
-	if slot.Active {
-		return nil, &executor.ExecError{Code: "55006", Message: fmt.Sprintf("replication slot \"%s\" is active for PID 0", slotName)}
-	}
 	if len(options)%2 != 0 {
-		return nil, &executor.ExecError{Code: "22023", Message: "array must have even number of elements"}
+		return nil, &executor.ExecError{Code: "0A000", Message: "array must have even number of elements"}
 	}
 	opts := map[string]string{}
 	for i := 0; i+1 < len(options); i += 2 {

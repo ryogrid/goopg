@@ -381,7 +381,7 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		// parked in ReadFrame on a LIVE socket — the subscriber
 		// side stays up through a worker restart — so awaiting
 		// receiveDone here deadlocked the session forever: the
-		// slot's ACTIVE mark persisted (deferred SetActive(false)
+		// slot's ACTIVE mark persisted (deferred Slots.Release
 		// never ran), the relaunched worker lost its relaunch to
 		// 55006, and the server's clean STOP hung behind the
 		// session. The physical replyStartReplication loop never
@@ -407,7 +407,7 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		// (observed forever), keeping the slot's ACTIVE mark —
 		// and an eager apply-worker restart (ALTER SUBSCRIPTION
 		// ... refresh) then lost its relaunch to
-		// 55006 "replication slot is active" until the 10 s
+		// 55006 (object_in_use) until the 10 s
 		// launcher poll. The physical replyStartReplication
 		// select already carries the symmetric arm.
 		streamCancel()

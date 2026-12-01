@@ -94,11 +94,27 @@ type Slot struct {
 	// binary state file but not in the JSON fallback format.
 	DatabaseOID uint32 `json:"-"`
 
-	// Active is in-memory only; the durable state file records
-	// the slot's existence, while Active reflects whether a
-	// walsender connection currently owns it.
-	Active bool `json:"-"`
+	// ActivePID is ReplicationSlot.active_pid: the pid of the backend that
+	// holds the slot, or 0 when nobody does. It is in-memory only, so every
+	// slot is free after a restart. M0149-0082b.
+	ActivePID int32 `json:"-"`
 }
+
+// Active reports whether a backend holds the slot.
+func (s *Slot) Active() bool { return s.ActivePID != 0 }
+
+// SlotInUseError is ReplicationSlotAcquire's refusal of a slot another
+// backend holds. It matches ErrSlotInUse. M0149-0082b.
+type SlotInUseError struct {
+	Name string
+	PID  int32
+}
+
+func (e *SlotInUseError) Error() string {
+	return fmt.Sprintf("replication slot \"%s\" is active for PID %d", e.Name, e.PID)
+}
+
+func (e *SlotInUseError) Is(target error) bool { return target == ErrSlotInUse }
 
 // Slots is the process-wide registry. v0 keeps slots in a Go map
 // guarded by a single RWMutex — the cardinality is small (default
@@ -222,7 +238,7 @@ func (s *Slots) CreateLogical(name, plugin, database string, startLSN uint64) (*
 }
 
 // Drop removes a slot. Returns ErrSlotNotFound if it does not exist
-// and ErrSlotInUse if a walsender currently owns it.
+// and a SlotInUseError if a backend currently holds it.
 func (s *Slots) Drop(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -230,8 +246,8 @@ func (s *Slots) Drop(name string) error {
 	if !ok {
 		return ErrSlotNotFound
 	}
-	if slot.Active {
-		return ErrSlotInUse
+	if slot.Active() {
+		return &SlotInUseError{Name: name, PID: slot.ActivePID}
 	}
 	if err := os.RemoveAll(filepath.Join(s.dir, name)); err != nil {
 		return fmt.Errorf("slots: remove %q: %w", name, err)
@@ -385,8 +401,8 @@ func (s *Slots) AdvancePhysical(name string, moveto uint64) (uint64, error) {
 	if slot.Kind != SlotPhysical {
 		return 0, ErrSlotKindMismatch
 	}
-	if slot.Active {
-		return 0, ErrSlotInUse
+	if slot.Active() {
+		return 0, &SlotInUseError{Name: name, PID: slot.ActivePID}
 	}
 	if slot.RestartLSN == 0 || slot.Invalidated {
 		return 0, ErrSlotNotReserved
@@ -404,21 +420,36 @@ func (s *Slots) AdvancePhysical(name string, moveto uint64) (uint64, error) {
 	return moveto, nil
 }
 
-// SetActive marks a slot as owned (or released) by a walsender.
-// Returns ErrSlotNotFound if the slot doesn't exist and ErrSlotInUse
-// if attempting to acquire a slot already held.
-func (s *Slots) SetActive(name string, active bool) error {
+// Acquire is ReplicationSlotAcquire with nowait: it records pid, the calling
+// backend's pid, as the slot's holder. It returns ErrSlotNotFound for an
+// unknown slot and a SlotInUseError naming the holder when the slot is taken.
+// Every successful Acquire needs one Release. M0149-0082b.
+func (s *Slots) Acquire(name string, pid int32) error {
+	if pid <= 0 {
+		// 0 means "not held", so such a holder would not protect the slot.
+		return fmt.Errorf("slots: invalid pid %d acquiring %q", pid, name)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	slot, ok := s.m[name]
 	if !ok {
 		return ErrSlotNotFound
 	}
-	if active && slot.Active {
-		return ErrSlotInUse
+	if slot.Active() {
+		return &SlotInUseError{Name: name, PID: slot.ActivePID}
 	}
-	slot.Active = active
+	slot.ActivePID = pid
 	return nil
+}
+
+// Release is ReplicationSlotRelease: it frees the slot if pid holds it, and
+// does nothing otherwise.
+func (s *Slots) Release(name string, pid int32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if slot, ok := s.m[name]; ok && slot.ActivePID == pid {
+		slot.ActivePID = 0
+	}
 }
 
 // MinRestartLSN returns the smallest RestartLSN across all slots that

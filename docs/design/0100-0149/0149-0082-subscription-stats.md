@@ -36,7 +36,7 @@ complete only when that works too.
 |---|---|---|---|
 | all-goopg | 1 | 3 | `pg_stat_reset_subscription_stats` does not exist (0082c) |
 | PG 18.3 publisher → goopg subscriber | 1 | 3 | `pg_stat_reset_subscription_stats` does not exist (0082c) |
-| goopg publisher → PG 18.3 subscriber | 13 | 13 | not complete: the wait for `active_pid IS NULL` after the last assertion (0082b) |
+| goopg publisher → PG 18.3 subscriber | 13 | 13 | complete since 0082b (1 run; it used to time out waiting for `active_pid IS NULL`) |
 
 That is 19 of 39, up from 15. The goopg-subscriber pairings have not run past the stop, so more blockers may appear.
 
@@ -71,12 +71,31 @@ Tests: TestSubscriptionStatsEntry, TestSubscriptionStatsFile, TestStreamEndIsApp
 TestApplyErrorCountedOnce and TestStatSubscriptionStatsRendersPerSubscription. TestPort_ReplicationOriginStatus checks
 the entry on real servers: there after CREATE, counting a failed apply, gone after DROP.
 
-## 0082b — pg\_replication\_slots.active\_pid is never NULL (open)
+## 0082b — pg\_replication\_slots.active\_pid (done)
 
-On a scratch pair of goopg servers (`tmp/slot-probe.sh`), the publisher's `active` column became false within 2 seconds
-of the worker stopping, and the slot could then be dropped, so it really is released. `active_pid` is a `text` column
-that always holds an empty string. It was empty even while the walsender with pid 8 was streaming, when PG shows that
-pid, and an empty string is not NULL. `Slots.SetActive` records only whether the slot is active, not the owner's pid.
+`active_pid` was a `text` column that always held an empty string, which is not NULL, even while a walsender streamed.
+The slot store knew only that a slot was active, not who held it.
+
+`Slots.Acquire(name, pid)` and `Slots.Release(name, pid)` now replace `SetActive`. As in PG, the pid is the only record
+that a slot is in use (`ReplicationSlot.active_pid`, 0 when free):
+
+- **Not saved:** every slot is free after a restart. Only the holder's own `Release` frees a slot, and pid 0 is refused.
+- **Holders:** logical and physical walsenders hold the slot while they stream. The SQL decoding functions hold it for
+  the whole call, where they used to check it only once. Both release it with `defer`, on every exit.
+- **View:** `active_pid` is `int4`: the holder's pid, or NULL.
+- **Messages:** `SlotInUseError` gives PG's text, `replication slot "..." is active for PID ...`, for SQL and
+  replication commands alike. The SQL error has no statement position, as in PG.
+
+**The subscriber depended on the old text.** `isPermanent` retried only if the rejection contained "replication slot is
+active". PG's message never matched, and goopg's new one would not have either. It now checks for SQLSTATE 55006 in a
+START\_REPLICATION rejection, so translated messages work too. The same code in an apply error is still permanent.
+
+`tmp/slotpid-probe.sh` runs the same steps on goopg and a private PG 18.3: idle, with `pg_recvlogical` and
+`pg_receivewal` streaming (pids joined to `pg_stat_replication`), each refused command, after `kill -9` of both clients,
+and after SQL decoding. Two differences remain, both older than this change: `ALTER_REPLICATION_SLOT` fails at once
+where PG waits for the holder, and `pg_drop_replication_slot` returns NULL instead of void.
+
+Tests: TestSlotsAcquireRelease, TestSQLSlotChangesHoldsSlot, TestIsPermanentClassifier and the slot view test.
 
 ## 0082c — pg\_stat\_reset\_subscription\_stats (open)
 

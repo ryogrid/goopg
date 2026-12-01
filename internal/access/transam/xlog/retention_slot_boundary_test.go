@@ -1,6 +1,7 @@
 package xlog
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 )
@@ -73,10 +74,10 @@ func TestSlotsAdvancePhysical(t *testing.T) {
 	if sl, _ := r.Get("p"); sl.RestartLSN != 0x2000 {
 		t.Fatalf("reloaded restart_lsn = %x, want 2000", sl.RestartLSN)
 	}
-	if err := r.SetActive("p", true); err != nil {
+	if err := r.Acquire("p", 42); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.AdvancePhysical("p", 0x3000); err != ErrSlotInUse {
+	if _, err := r.AdvancePhysical("p", 0x3000); !errors.Is(err, ErrSlotInUse) {
 		t.Fatalf("active slot: %v", err)
 	}
 	if _, err := r.CreateLogical("l", "pgoutput", "postgres", 0x1000); err != nil {

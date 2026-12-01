@@ -1247,8 +1247,10 @@ func isPermanent(err error) bool {
 	}
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "replication slot is active"):
-		// 55006: the publisher's walsender from a just-dead connection
+	case strings.Contains(msg, "START_REPLICATION rejected: 55006:"):
+		// object_in_use ("replication slot ... is active for PID ..."),
+		// matched by its SQLSTATE because the text can be translated: the
+		// publisher's walsender from a just-dead connection
 		// can still hold the slot for a moment — exactly the state an
 		// eager worker restart (ALTER SUBSCRIPTION ... refresh) meets.
 		// Transient: the loop retries with backoff and acquires the

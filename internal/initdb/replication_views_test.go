@@ -218,6 +218,22 @@ func TestPgReplicationSlotsViewRendersBothKinds(t *testing.T) {
 		t.Errorf("logical wal_status=%q want reserved", logical[12])
 	}
 
+	// active_pid is an int4: NULL for a free slot, else its holder's pid.
+	if got := tbl.Columns[7]; got.Name != "active_pid" || got.Type.Name != "int4" {
+		t.Errorf("column 8 = %s %s, want active_pid int4", got.Name, got.Type.Name)
+	}
+	if logical[6] != "f" || logical[7] != catalog.VirtualNull {
+		t.Errorf("free slot active=%q active_pid=%q want f and NULL", logical[6], logical[7])
+	}
+	if err := slots.Acquire("logical1", 4242); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range tbl.VirtualRows() {
+		if r[0] == "logical1" && (r[6] != "t" || r[7] != "4242") {
+			t.Errorf("held slot active=%q active_pid=%q want t and 4242", r[6], r[7])
+		}
+	}
+
 	phys := byName["phys1"]
 	if phys == nil {
 		t.Fatal("phys1 row missing")

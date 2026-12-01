@@ -539,9 +539,9 @@ func (s *Handler) replyAlterReplicationSlot(w *libpq.FrameWriter, args string) e
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			fmt.Sprintf("cannot use %s with a physical replication slot", "ALTER_REPLICATION_SLOT"))
 	}
-	if slot.Active {
-		return s.writeQueryError(w, errcodes.ObjectInUse,
-			fmt.Sprintf("replication slot \"%s\" is active", name))
+	if slot.Active() {
+		err := &xlog.SlotInUseError{Name: name, PID: slot.ActivePID}
+		return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
 	}
 	if opts.twoPhaseSet {
 		at := slot.ConfirmedFlushLSN
@@ -708,10 +708,10 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 			return s.writeQueryError(w, errcodes.FeatureNotSupported,
 				"replication slots are not configured on this server")
 		}
-		if err := s.cfg.Slots.SetActive(args.SlotName, true); err != nil {
+		if err := s.cfg.Slots.Acquire(args.SlotName, pid); err != nil {
 			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
 		}
-		defer func() { _ = s.cfg.Slots.SetActive(args.SlotName, false) }()
+		defer s.cfg.Slots.Release(args.SlotName, pid)
 	}
 
 	// "If there is nothing to stream, don't even enter COPY mode": the
@@ -1527,14 +1527,14 @@ func unquoteIdent(s string) string {
 // replicationSlotErrCode maps wal.ErrSlot* sentinels to upstream-
 // aligned SQLSTATEs the wire ErrorResponse should advertise.
 func replicationSlotErrCode(err error) errcodes.Code {
-	switch err {
-	case xlog.ErrSlotExists:
+	switch {
+	case errors.Is(err, xlog.ErrSlotExists):
 		return errcodes.DuplicateObject
-	case xlog.ErrSlotNotFound:
+	case errors.Is(err, xlog.ErrSlotNotFound):
 		return errcodes.UndefinedObject
-	case xlog.ErrSlotInUse:
+	case errors.Is(err, xlog.ErrSlotInUse):
 		return errcodes.ObjectInUse
-	case xlog.ErrSlotInvalidName:
+	case errors.Is(err, xlog.ErrSlotInvalidName):
 		return errcodes.InvalidParameterValue
 	}
 	return errcodes.InternalError

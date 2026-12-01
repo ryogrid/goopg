@@ -428,7 +428,7 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) erro
 			{Name: "database", Type: catalog.Type{Name: "text"}},
 			{Name: "temporary", Type: catalog.Type{Name: "text"}},
 			{Name: "active", Type: catalog.Type{Name: "text"}},
-			{Name: "active_pid", Type: catalog.Type{Name: "text"}},
+			{Name: "active_pid", Type: catalog.Type{Name: "int4"}},
 			{Name: "xmin", Type: catalog.Type{Name: "text"}},
 			{Name: "catalog_xmin", Type: catalog.Type{Name: "text"}},
 			{Name: "restart_lsn", Type: catalog.Type{Name: "text"}},
@@ -454,8 +454,8 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) erro
 				"", // datoid: no oid mapping for db names yet
 				sl.Database,
 				"f", // temporary: temp slots deferred
-				boolText(sl.Active),
-				"",  // active_pid: not yet tracked per-slot
+				boolText(sl.Active()),
+				slotActivePID(sl),
 				// xmin: a physical slot's hot_standby_feedback xmin
 				// (M0149-0077i); NULL when invalid (M0149-0077g).
 				formatXmin(sl.Xmin),
@@ -907,6 +907,15 @@ func slotWalStatus(s xlog.Slot) string {
 		return "lost"
 	}
 	return "reserved"
+}
+
+// slotActivePID renders active_pid: the holder's pid, or NULL when nobody
+// holds the slot (pg_get_replication_slots, slotfuncs.c). M0149-0082b.
+func slotActivePID(s xlog.Slot) string {
+	if !s.Active() {
+		return catalog.VirtualNull
+	}
+	return fmt.Sprintf("%d", s.ActivePID)
 }
 
 // formatXmin renders a slot xid column: NULL for InvalidTransactionId
