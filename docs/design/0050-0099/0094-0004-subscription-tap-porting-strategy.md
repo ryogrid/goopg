@@ -76,6 +76,11 @@ no duplicates.
   `srsubstate` correctly on completion.
 
 ### TestPort_Subscription026Stats
+
+> **Replaced by M0149\-0082 \(2026\-12\-01\):** the test of this name now uses real servers in three pairings and lives in
+> `internal/testport/subscription_026_stats_test.go`. This document describes the old in\-process version. See
+> [0149\-0082](../0100-0149/0149-0082-subscription-stats.md).
+
 **Upstream:** `postgres/src/test/subscription/t/026_stats.pl`
 **Rationale:** Tests that `pg_stat_subscription` and `pg_stat_replication` are
 populated with accurate metrics during active replication.
@@ -96,7 +101,8 @@ populated with accurate metrics during active replication.
 
 ## Port Pattern
 
-All tests live in `internal/testport/subscription_port_test.go`. The file starts with:
+All three tests first lived in `internal/testport/subscription_port_test.go`, which is gone: M0149\-0080 to \-0082
+replaced them. The file starts with:
 
 ```go
 // Package testport contains oracle TAP test ports for goopg.

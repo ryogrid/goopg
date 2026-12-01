@@ -1,17 +1,16 @@
 # 0149-0082 — Re-port subscription/t/026\_stats.pl
 
-Status: in progress. 0082a is done; 0082b and 0082c are open.
+Status: done (2026-12-01). 0082a, 0082b and 0082c are done, and the faithful port replaced the shortcut.
 
 ## Why a re-port
 
-`TestPort_Subscription026Stats` starts no server. It registers a worker in an in-process `xlog.Subscribers` registry
-and checks that registry, not `pg_stat_subscription_stats`, which is what upstream tests. It stays the must-pass
-function, and its inventory row stays `port`, until the faithful port passes and replaces it (milestone re-port rules 2
-and 3).
+The first `TestPort_Subscription026Stats` started no server. It registered a worker in an in-process `xlog.Subscribers`
+registry and checked that registry, not `pg_stat_subscription_stats`, which is what upstream tests. Under milestone
+re-port rules 2 and 3, it stayed the must-pass function until the faithful port passed and took its name.
 
-`TestPort_Subscription026StatsWire` (`internal/testport/subscription_026_stats_test.go`, gated by `GOOPG_TAP_026`) has
-every upstream assertion, in order, on one publisher and one subscriber. The `.pl` makes 13: there are 12 `is` calls in
-the file, and the one in `create_sub_pub_w_errors` runs twice. A failed assertion does not stop the run; a timeout does,
+`TestPort_Subscription026Stats` (`internal/testport/subscription_026_stats_test.go`) has every upstream assertion, in
+order, on one publisher and one subscriber. The `.pl` makes 13: there are 12 `is` calls in the file, and the one in
+`create_sub_pub_w_errors` runs twice. A failed assertion does not stop the run; a timeout does,
 like upstream's `die`. It logs the passed count, and a run that otherwise passes still fails if it did not reach all 13.
 
 ## Assertion map
@@ -34,12 +33,22 @@ complete only when that works too.
 
 | pairing | first run | after 0082a | now |
 |---|---|---|---|
-| all-goopg | 1 | 3 | complete since 0082c: 13 (1 run) |
-| PG 18.3 publisher → goopg subscriber | 1 | 3 | complete since 0082c: 13 (1 run) |
-| goopg publisher → PG 18.3 subscriber | 13 | 13 | complete since 0082b (1 run; it used to time out waiting for `active_pid IS NULL`) |
+| all-goopg | 1 | 3 | 13, complete (3 runs in a row) |
+| PG 18.3 publisher → goopg subscriber | 1 | 3 | 13, complete (3 runs in a row) |
+| goopg publisher → PG 18.3 subscriber | 13 | 13 | 13, complete (3 runs in a row); before 0082b it timed out waiting for `active_pid IS NULL` |
 
-That was 15 of 39, then 19 after 0082a, and is 39 of 39 after 0082c. No other blocker appeared after the reset. The
-close-out still needs 3 runs in a row and the shortcut replaced.
+That was 15 of 39, then 19 after 0082a, and is 39 of 39 after 0082c. No other blocker appeared after the reset.
+
+## Close-out
+
+- **Comparison:** `026_stats.pl` runs one function twice, so comparing the text was not enough. `tmp/cmp026.py` ran both
+  tests against stubs that record each step: the `.pl` itself with stubbed Perl modules, and the Go body converted to
+  Python. All 69 steps (servers, SQL, waits, expected values and assertion names) are the same and in the same order.
+  Five errors put into a copy of the port on purpose were all caught. Server settings are not part of the comparison:
+  the port sets `wal_level`, `max_wal_senders` and `max_replication_slots` from `allows_streaming => 'logical'`.
+- **Runs:** the final test, without its gate, passed 3 runs in a row, 13/13 in each pairing.
+- **Replaced:** the shortcut and its helpers were all of `subscription_port_test.go`, so that file is gone. Row S-026
+  names the new test and its pairings.
 
 ## 0082a — subscription statistics (done)
 

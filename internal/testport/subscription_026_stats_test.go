@@ -1,28 +1,22 @@
 package testport
 
 import (
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
-// TestPort_Subscription026StatsWire is the M0149-0082 re-port of
+// TestPort_Subscription026Stats ports
 // postgres/src/test/subscription/t/026_stats.pl to the M0149 contract: real
 // publisher and subscriber servers, every upstream assertion, in upstream
 // order, in three pairings. Assertions are counted ("tap 026 <pairing>:
 // a/n") and do not stop the run; a timeout does, as upstream's die does.
-//
-// The in-process TestPort_Subscription026Stats stays the must-pass function
-// until this one passes everywhere and replaces it (the milestone's re-port
-// rules 2 and 3). Set GOOPG_TAP_026=1 to run this one.
-func TestPort_Subscription026StatsWire(t *testing.T) {
+// It replaced an in-process test of the same name that started no server
+// (M0149-0082).
+func TestPort_Subscription026Stats(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subscription TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_026") == "" {
-		t.Skip("M0149-0082 re-port in progress; set GOOPG_TAP_026=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

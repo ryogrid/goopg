@@ -17581,7 +17581,7 @@ verify each at HEAD when the task starts.
   - Not covered: progress is lost at a restart and is not used to choose where streaming starts \(M0149-0056d, owner-gated\), and table sync origins are not shown.
   - Regress, measured one case at a time and recorded with the runner: prepared\_xacts 65→48, replica\_identity 14→12 and cluster 242→239. The old records were out of date and no A/B was run, so these are not credited to this task. The last two had already changed when M0149-0080h measured them, but it did not record them.
   Movement: yes — tap 004\_sync assertions 25/27→27/27 \(all three pairings 9/9\)
-- [ ] **M0149-0082 — re-port subscription/t/026_stats.pl to the M0149 contract**
+- [x] **M0149-0082 — re-port subscription/t/026_stats.pl to the M0149 contract**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/026_stats.pl` — `pg_stat_subscription_stats` error and conflict counters and their reset.
@@ -17589,6 +17589,10 @@ verify each at HEAD when the task starts.
   Likely prerequisites \(verify at start\): `pg_stat_subscription_stats` counters fed by real apply/sync errors and conflicts, `pg_stat_reset_subscription_stats`, stats persistence/drop; overlap M0122-0014 and M0149-0056 \(conflict stats\). Inventory row stays `port` until this closes.
   - 2026-12-01 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription026StatsWire \(gated GOOPG\_TAP\_026\) has every upstream assertion, in order, in three pairings. There are 13: 12 in the file, one of which runs twice. First run 15/39: all-goopg 1/13, PG→goopg 1/13 \(0082a\), goopg→PG 13/13 but not complete, because the last wait times out \(0082b\). The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0082.
   Movement: none — baseline 15/39; no product change
+  - 2026-12-01 \(done\): the faithful port replaced the in-process shortcut under the same name, TestPort\_Subscription026Stats, in subscription\_026\_stats\_test.go with no gate. The old test and its helpers were all of subscription\_port\_test.go, so that file is gone. Nothing lost coverage: applyworker\_test.go and subscriber\_mon\_test.go still test SetStatHandle, MarkMessage and AdvanceReceivedLSN.
+  - The comparison ran both tests against recording stubs \(tmp/cmp026.py\): the .pl itself with stubbed Perl modules, and the Go body converted to Python. All 69 steps are the same and in the same order, including 13 assertions and 9 waits. It caught all five errors put into a copy of the port on purpose.
+  - The final test passed 3 runs in a row, 13/13 in each pairing. Row S-026 names it and its pairings. It was not in expected-failures.csv.
+  Movement: none — close-out: tap 026\_stats stays 39/39, reached by 0082c \(15/39 in the first run\)
 - [x] **M0149-0082a — pg_stat_subscription_stats counts nothing**
   Kind: impl
   Parent: M0149-0082
