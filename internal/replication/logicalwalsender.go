@@ -104,6 +104,10 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 	startSent := args.StartLSN
 	if s.cfg.Slots != nil {
 		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil && sl.ConfirmedFlushLSN > startSent {
+			if startSent != 0 {
+				s.logger().Info(fmt.Sprintf("%s has been already streamed, forwarding to %s",
+					formatLSN(startSent), formatLSN(sl.ConfirmedFlushLSN)))
+			}
 			startSent = sl.ConfirmedFlushLSN
 		}
 	}
@@ -233,6 +237,11 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		case strings.EqualFold(v, "any"):
 		default:
 			return s.writeStreamingError(w, errcodes.InvalidParameterValue, fmt.Sprintf("unrecognized origin value: \"%s\"", v))
+		}
+	}
+	if s.cfg.Slots != nil {
+		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil {
+			s.logDecodingStart(sl)
 		}
 	}
 	// Logical decoding's positions (M0149-0040b): a pgoutput message

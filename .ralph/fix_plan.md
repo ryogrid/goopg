@@ -17127,6 +17127,13 @@ verify each at HEAD when the task starts.
   Movement: none — filed only
   Parent: none
   - Same failures at a207ebb9b and 0ea86111b. 012, pg18-primary-goopg-standby: after promotion "function hs\_subxids is not unique", then "prepared transaction with identifier xact\_012\_1 does not exist". M0149-0015 is marked done, so this is a regression. 018, minimal and replica: "duplicate key value violates unique constraint ins\_trunc\_pkey" \(M0149-0006 is still open\). Start by bisecting both.
+- [ ] **M0149-0127 — SQL decoding loses the changes of a transaction that is open when it runs** \(filed 2026-12-01 by M0149-0083a; S2 — logical decoding loses data, reproduced\)
+  Kind: impl
+  Movement: none — logical decoding — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
+  - Reproduced on 41da664ac and with M0149-0083a \(tmp/decstart-probe.sh\): a transaction inserts a row and stays open, another one commits, and pg\_logical\_slot\_get\_binary\_changes returns the second one's row. Once the first commits, the next call returns nothing. PG 18.3 returns its row. Other readers of the same slot would lose it too, because the slot itself has moved.
+  - Cause, from reading the code: SQLSlotChanges ends with AdvanceConfirmedFlushLSN, which moves restart\_lsn as well as confirmed\_flush to the end of what it read, past the open transaction's first record. PG \(LogicalConfirmReceivedLocation\) moves restart\_lsn only as far as a running-transactions snapshot allows. First step: use AdvanceLogicalFeedback with the decoder's SafeRestartLSN, as the walsender's feedback path does, and add a test with an open transaction.
 - [ ] **M0149-0126 — a logical slot made with SQL becomes a physical slot after a restart** \(filed 2026-12-01 by M0149-0083; S2 — the slot is unusable after a clean restart, reproduced\)
   Kind: impl
   Movement: none — slot persistence — no plan instrument
@@ -17650,11 +17657,17 @@ verify each at HEAD when the task starts.
   - 2026-12-01 \(started\): audit confirmed; the shortcut starts a server but makes its slot offline through the Go API, never compares the two positions, and has no subscriber. TestPort\_Recovery038SaveLogicalSlotsWire \(gated GOOPG\_TAP\_038\) makes both upstream assertions, in order, in three pairings, on durable nodes, and reads the control file with PG's pg\_controldata. First run 4/6: PG→goopg 2/2, all-goopg and goopg→PG 1/2 each. Both stop at the same wait \(0083a\). Assertion 2 has not run with a goopg publisher, so whether the slot is flushed at the right position is not known. The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0083.
   - The slot state file check that this task asks for found two goopg defects that no 038 assertion covers: M0149-0125 \(file format\) and M0149-0126 \(S2\). Both are filed, not worked. OWNER DECISION NEEDED: can 0083 close while 0125 is open? C2 names this file.
   Movement: none — baseline 4/6; no product change
-- [ ] **M0149-0083a — the walsender does not log where logical decoding starts**
+- [x] **M0149-0083a — the walsender does not log where logical decoding starts**
   Kind: impl
   Parent: M0149-0083
   - Path-to-TAP: 038 times out after assertion 1, waiting for "Streaming transactions committing after X/X, reading WAL from X/X." in the restarted publisher's log \(all-goopg and goopg→PG; proven by the 2026-12-01 run\) ← the publisher logs it \(1 link\).
   - PG \(CreateDecodingContext, logical.c\): LOG 'starting logical decoding for slot "%s"' with that text as its DETAIL, where X/X are the slot's confirmed\_flush and restart\_lsn. No goopg file contains the text. Log the slot's real values at the point where PG does, for walsenders and for the SQL decoding functions, through cfg.Logger \(plain slog calls never reach the log\). Assertion 2 compares this value with the control file, so the values must be the ones decoding really uses. Compare with a private PG 18.3. File a wrong confirmed\_flush position as its own task only if the next run proves it.
+  - 2026-12-01 \(done\): logDecodingStart logs PG's message and DETAIL as the last step before decoding, for logical walsenders and the SQL decoding functions, with the slot's confirmed\_flush and restart\_lsn. The caller holds the slot, so they cannot change. A start refused because of its options logs nothing. The walsender also logs "X/X has been already streamed, forwarding to X/X" \(same PG function\).
+  - The message would have been false for the SQL functions. They never set the decoding start point, so when restart\_lsn was behind confirmed\_flush they returned transactions that had already been confirmed. They now set it, as the walsender does.
+  - Compared with a private PG 18.3 \(tmp/decstart-probe.sh\): the same log text, positions and timing, and the same row counts, except for one older bug, which is also there on 41da664ac: M0149-0127 \(S2, filed, not worked\). TestSQLDecodingStart fails without the start point fix.
+  - 038 passed 6/6 \(1 run\). Assertion 2 ran with a goopg publisher for the first time and passed, so the shutdown checkpoint saves the right position and no new blocker appeared. Next: close M0149-0083, after the owner's decision about M0149-0125.
+  - Ports: 50 passed, 0 failed; 1 skip, the gated 038 port \(run separately\). 015 and the other recovery ports were not run. The race run failed only on M0149-0112, and the changed code is not in its trace.
+  Movement: yes — tap 038\_save\_logical\_slots\_shutdown assertions 4/6→6/6 \(all three pairings 2/2\)
 - [ ] **M0149-0078 — re-port recovery/t/019_replslot_limit.pl to the M0149 contract**
   Kind: impl
   Parent: none

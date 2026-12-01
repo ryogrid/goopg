@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -94,6 +95,11 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek bool, options 
 		return nil, err
 	}
 	defer it.Close()
+	// start_decoding_at = confirmed_flush_lsn, as for a walsender:
+	// restart_lsn can be older, and what has been confirmed since is not
+	// returned again. M0149-0083a.
+	dec.SetSkipThrough(slot.ConfirmedFlushLSN)
+	s.logDecodingStart(slot)
 	// Decode up to the end of WAL as of the call (GetFlushRecPtr in
 	// pg_logical_slot_get_changes_guts).
 	end := s.cfg.WAL.WrittenLSN()
@@ -124,6 +130,23 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek bool, options 
 		}
 	}
 	return col.rows, nil
+}
+
+// logger is the server's logger (Config.Logger).
+func (s *Handler) logger() *slog.Logger {
+	if s.cfg.Logger != nil {
+		return s.cfg.Logger
+	}
+	return slog.Default()
+}
+
+// logDecodingStart is the last step of CreateDecodingContext (logical.c),
+// once the output plugin has accepted its options: it logs where decoding
+// starts. The caller holds the slot, so these are the positions it decodes
+// from. M0149-0083a.
+func (s *Handler) logDecodingStart(slot xlog.Slot) {
+	s.logger().Info(fmt.Sprintf("starting logical decoding for slot \"%s\"\nDETAIL:  Streaming transactions committing after %s, reading WAL from %s.",
+		slot.Name, formatLSN(slot.ConfirmedFlushLSN), formatLSN(slot.RestartLSN)))
 }
 
 // sqlChangePlugin forwards to pgoutput and tells the collector the LSN

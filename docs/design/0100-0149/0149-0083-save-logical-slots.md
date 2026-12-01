@@ -1,6 +1,6 @@
 # 0149-0083 — Re-port recovery/t/038\_save\_logical\_slots\_shutdown.pl
 
-Status: in progress. Baseline 4/6; 0083a is open.
+Status: in progress. 6/6 (1 run); 0083a is done. The close-out is open.
 
 ## Why a re-port
 
@@ -29,20 +29,36 @@ record does not fall into a new page.
 
 ## Assertions passed (of 2)
 
-| pairing | first run | stops at |
+| pairing | first run | after 0083a |
 |---|---|---|
-| all-goopg | 1 | the wait for the log line (0083a) |
-| PG 18.3 publisher → goopg subscriber | 2 | complete (1 run) |
-| goopg publisher → PG 18.3 subscriber | 1 | the wait for the log line (0083a) |
+| all-goopg | 1, stopped at the wait for the log line | 2, complete (1 run) |
+| PG 18.3 publisher → goopg subscriber | 2, complete | 2, complete (1 run) |
+| goopg publisher → PG 18.3 subscriber | 1, stopped at the wait for the log line | 2, complete (1 run) |
 
-That is 4 of 6. Assertion 2 has never run with a goopg publisher. Both failed runs printed the slot's position, but
-about 3 minutes after the restart, with streaming running again, so it does not show what was saved at shutdown.
+That is 6 of 6, up from 4. In the first run, assertion 2 never ran with a goopg publisher. The close-out still needs
+3 runs in a row, the comparison with the `.pl`, and the shortcut replaced.
 
-## 0083a — the walsender does not log where decoding starts (open)
+## 0083a — the publisher logs where decoding starts (done)
 
-`CreateDecodingContext` (`logical.c`) logs `starting logical decoding for slot "..."`, with the positions in its DETAIL.
-No goopg file contains this text. The positions must be the ones that decoding really uses, because assertion 2 compares
-one of them.
+The last step of `CreateDecodingContext` (`logical.c`), once the output plugin has accepted its options, is to log
+`starting logical decoding for slot "..."`. Its DETAIL gives the slot's `confirmed_flush` and `restart_lsn`.
+`logDecodingStart` does this for logical walsenders and for the SQL decoding functions. The caller holds the slot, so
+the positions cannot change. A start refused because of its options logs nothing. The walsender also logs
+`X/X has been already streamed, forwarding to X/X`, which comes from the same PG function.
+
+**The SQL functions had no start point.** They read from `restart_lsn` and returned everything, so when
+`confirmed_flush` was ahead of it, they returned confirmed transactions again, and the new message would have been
+false. They now set `SetSkipThrough(confirmed_flush)`, as the walsender already did.
+
+`tmp/decstart-probe.sh` compares goopg with a private PG 18.3: SQL peek and get, streaming, a slot whose
+`confirmed_flush` is ahead of its `restart_lsn`, an old start point and a bad option. The log text, positions and timing
+are the same, and so are all the row counts except one. If a transaction is open while `get` runs, its changes are lost,
+because goopg moves `restart_lsn` past its first record. The build before this change (41da664ac) does the same, so it
+is filed as M0149-0127 (S2) and was not worked here.
+
+Assertion 2 passed as soon as it could run, so the shutdown checkpoint already saved the right position.
+
+Tests: TestSQLDecodingStart, which fails without the start point. The walsender's line is tested by 038.
 
 ## Slot state files
 
