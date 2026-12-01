@@ -17127,6 +17127,20 @@ verify each at HEAD when the task starts.
   Movement: none — filed only
   Parent: none
   - Same failures at a207ebb9b and 0ea86111b. 012, pg18-primary-goopg-standby: after promotion "function hs\_subxids is not unique", then "prepared transaction with identifier xact\_012\_1 does not exist". M0149-0015 is marked done, so this is a regression. 018, minimal and replica: "duplicate key value violates unique constraint ins\_trunc\_pkey" \(M0149-0006 is still open\). Start by bisecting both.
+- [ ] **M0149-0126 — a logical slot made with SQL becomes a physical slot after a restart** \(filed 2026-12-01 by M0149-0083; S2 — the slot is unusable after a clean restart, reproduced\)
+  Kind: impl
+  Movement: none — slot persistence — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
+  - Reproduced on 918849a14 \(tmp/slotkind-probe.sh\): pg\_create\_logical\_replication\_slot\('sqlslot','pgoutput'\) makes a logical slot with no plugin and no database. After a clean restart it is physical, and pg\_logical\_slot\_get\_binary\_changes fails with "cannot use physical replication slot for logical decoding". PG 18.3 keeps it logical, with its plugin and database. A slot made with CREATE\_REPLICATION\_SLOT, which subscriptions use, survives.
+  - Cause, from reading the code: evalPgCreateLogicalReplicationSlot \(expr\_replslot.go\) calls Slots.Create, which saves no plugin or database, and the loader \(slots\_pg.go\) decides the kind from the plugin name. First step: create it as the replication command does, and add a restart test. Existing slots made this way have lost their plugin. Related: M0149-0125.
+- [ ] **M0149-0125 — the state file of a logical slot is not in PG's format** \(filed 2026-12-01 by M0149-0083; breaks contract C2, reproduced; nearby, not worked\)
+  Kind: impl
+  Movement: none — file format — no plan instrument
+  Parent: none
+  - OWNER PLACEMENT NEEDED, with the decision noted under M0149-0083. Filed, not selected.
+  - Reproduced on 918849a14 \(tmp/slotfile-probe.sh, against a private PG 18.3\). \(1\) goopg writes database OID 0 for every logical slot; PG writes the database's OID \(5 for postgres\). PG calls a slot physical when that OID is 0 \(SlotIsPhysical, slot.h\), so a PG server started on goopg's data directory should treat them as physical; that was not run. \(2\) A slot made with CREATE\_REPLICATION\_SLOT has 264 bytes: goopg adds the database name after PG's 200. PG's loader reads only the fixed part and its length.
+  - First step: set DatabaseOID when the slot is created and drop the extra bytes, taking the name from the OID. Decide the kind from the OID, as PG does, and handle state files that older builds wrote. Then start PG 18.3 on a goopg data directory that has a logical slot, and the reverse.
 - [ ] **M0149-0119 — a directly logged-in non-superuser gets superuser access: it can read any table** \(filed 2026\-12\-01 by M0149\-0080g; S2 — critical security hole, reproduced\)
   Kind: impl
   Movement: none — security — no plan instrument
@@ -17633,6 +17647,14 @@ verify each at HEAD when the task starts.
   Upstream: `postgres/src/test/recovery/t/038_save_logical_slots_shutdown.pl` — logical slots flushed at the shutdown checkpoint; `confirmed_flush_lsn` equals the latest checkpoint location.
   Current shortcut \(audit\): `TestPort_Recovery038SaveLogicalSlots` creates a logical slot offline through the Go API and only checks that it survives a restart. Upstream's publisher + subscriber setup and the comparison of `confirmed_flush_lsn` with `pg_controldata`'s "Latest checkpoint location" are dropped. The func comment claims JSON slot files \(stale: `slots_pg.go` writes PG's 200-byte `ReplicationSlotOnDisk` plus a 64-byte goopg NameData extension — verify that extension against C2\). No PG 18.3 variant.
   Likely prerequisites \(verify at start\): wire subscription \(Tier 7\), shutdown-checkpoint slot flush \(`CheckPointReplicationSlots` with `is_shutdown`\), PG 18.3 `pg_controldata` on the goopg data dir, a slot state file byte-identical to PG's. Inventory row stays `port` until this closes.
+  - 2026-12-01 \(started\): audit confirmed; the shortcut starts a server but makes its slot offline through the Go API, never compares the two positions, and has no subscriber. TestPort\_Recovery038SaveLogicalSlotsWire \(gated GOOPG\_TAP\_038\) makes both upstream assertions, in order, in three pairings, on durable nodes, and reads the control file with PG's pg\_controldata. First run 4/6: PG→goopg 2/2, all-goopg and goopg→PG 1/2 each. Both stop at the same wait \(0083a\). Assertion 2 has not run with a goopg publisher, so whether the slot is flushed at the right position is not known. The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0083.
+  - The slot state file check that this task asks for found two goopg defects that no 038 assertion covers: M0149-0125 \(file format\) and M0149-0126 \(S2\). Both are filed, not worked. OWNER DECISION NEEDED: can 0083 close while 0125 is open? C2 names this file.
+  Movement: none — baseline 4/6; no product change
+- [ ] **M0149-0083a — the walsender does not log where logical decoding starts**
+  Kind: impl
+  Parent: M0149-0083
+  - Path-to-TAP: 038 times out after assertion 1, waiting for "Streaming transactions committing after X/X, reading WAL from X/X." in the restarted publisher's log \(all-goopg and goopg→PG; proven by the 2026-12-01 run\) ← the publisher logs it \(1 link\).
+  - PG \(CreateDecodingContext, logical.c\): LOG 'starting logical decoding for slot "%s"' with that text as its DETAIL, where X/X are the slot's confirmed\_flush and restart\_lsn. No goopg file contains the text. Log the slot's real values at the point where PG does, for walsenders and for the SQL decoding functions, through cfg.Logger \(plain slog calls never reach the log\). Assertion 2 compares this value with the control file, so the values must be the ones decoding really uses. Compare with a private PG 18.3. File a wrong confirmed\_flush position as its own task only if the next run proves it.
 - [ ] **M0149-0078 — re-port recovery/t/019_replslot_limit.pl to the M0149 contract**
   Kind: impl
   Parent: none
