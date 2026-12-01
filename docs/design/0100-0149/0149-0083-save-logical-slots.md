@@ -1,6 +1,7 @@
 # 0149-0083 — Re-port recovery/t/038\_save\_logical\_slots\_shutdown.pl
 
-Status: in progress. 038 passes 6/6 in 20 of 20 runs. 0083a, 0083b and M0149-0125 are done. The close-out is open.
+Status: in progress. 038 passes 6/6 in 20 of 20 runs. 0083a, 0083b and M0149-0125 are done. The close-out is
+on hold (`[!]`): 0125 and 0083b were both `Movement: none`, which stops the lineage until the owner decides.
 
 ## Why a re-port
 
