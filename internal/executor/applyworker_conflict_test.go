@@ -22,7 +22,7 @@ func TestApplyConflictErrorFormat(t *testing.T) {
 	remote := Row{NewIntDatum(2), NewIntDatum(3), NewIntDatum(4)}
 	one := []applyConflict{{idx: &catalog.Index{Name: "conf_tab_pkey", Columns: []string{"a"}}, local: local}}
 	ctx := NewContext()
-	ee := applyConflictError(ctx, tbl, cols, "insert_exists", one, remote)
+	ee := (&ApplyWorker{}).applyConflictError(ctx, tbl, cols, "insert_exists", one, remote)
 	if ee.Code != "23505" || ee.Message != `conflict detected on relation "public.conf_tab": conflict=insert_exists` {
 		t.Fatalf("single conflict: %s %q", ee.Code, ee.Message)
 	}
@@ -32,7 +32,7 @@ func TestApplyConflictErrorFormat(t *testing.T) {
 		t.Fatalf("detail = %q, want %q", ee.Detail, wantDetail)
 	}
 	two := append(one, applyConflict{idx: &catalog.Index{Name: "conf_tab_a_b_key", Columns: []string{"a", "b"}}, local: local})
-	ee = applyConflictError(ctx, tbl, cols, "update_exists", two, remote)
+	ee = (&ApplyWorker{}).applyConflictError(ctx, tbl, cols, "update_exists", two, remote)
 	if ee.Message != `conflict detected on relation "public.conf_tab": conflict=multiple_unique_conflicts` {
 		t.Fatalf("two conflicts: %q", ee.Message)
 	}

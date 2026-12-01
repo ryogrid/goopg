@@ -95,11 +95,13 @@ func applyFindConflicts(ctx *Context, rel storage.RelFileNode, tbl *catalog.Tabl
 
 // applyConflictError is ReportApplyConflict's ERROR. kind is "insert_exists"
 // or "update_exists"; several violated indexes make it
-// multiple_unique_conflicts.
-func applyConflictError(ctx *Context, tbl *catalog.Table, cols []catalog.Column, kind string, conflicts []applyConflict, remote Row) *ExecError {
+// multiple_unique_conflicts. It counts the conflict, as ReportApplyConflict
+// does before it raises the error.
+func (w *ApplyWorker) applyConflictError(ctx *Context, tbl *catalog.Table, cols []catalog.Column, kind string, conflicts []applyConflict, remote Row) *ExecError {
 	if len(conflicts) > 1 {
 		kind = "multiple_unique_conflicts"
 	}
+	reportSubscriptionConflict(w.pubsub, w.subOID, kind)
 	schema := tbl.Schema
 	if schema == "" {
 		schema = "public"
@@ -291,6 +293,7 @@ func (w *ApplyWorker) logApplyConflict(ctx *Context, tbl *catalog.Table, cols []
 	if schema == "" {
 		schema = "public"
 	}
+	reportSubscriptionConflict(w.pubsub, w.subOID, kind)
 	w.log().Info(pgServerLogText(&ExecError{
 		Message: fmt.Sprintf("conflict detected on relation \"%s.%s\": conflict=%s", schema, tbl.Name, kind),
 		Detail:  detail,

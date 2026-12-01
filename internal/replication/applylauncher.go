@@ -482,6 +482,7 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 
 	rec := NewLogicalReceiver(LogicalReceiverConfig{
 		OpenStat:        openStat,
+		OnApplyError:    func() { executor.ReportSubscriptionError(cfg.PubSub, sub.OID, true) },
 		PrimaryAddr:     addr,
 		Database:        subscriptionConninfoDBName(sub.Conninfo),
 		Options:         subscriptionConninfoOptions(sub.Conninfo),

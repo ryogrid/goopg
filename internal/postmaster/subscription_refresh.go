@@ -214,6 +214,8 @@ func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs 
 	// ERROR here and leaves the row for the next refresh. M0149-0044b.
 	for _, r := range results {
 		if r.Err != nil {
+			// start_table_sync's PG_CATCH. M0149-0082a.
+			executor.ReportSubscriptionError(s.cfg.PubSub, subOID, false)
 			s.cfg.Logger.Error(tableSyncErrorMessage(r.Err), "subscription", subName, "relation", r.Relname)
 		}
 	}

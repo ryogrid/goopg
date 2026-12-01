@@ -509,8 +509,8 @@ func TestStatSubscriptionStatsRendersPerSubscription(t *testing.T) {
 			t.Errorf("counter col %d = %q want 0", i, row[i])
 		}
 	}
-	// stats_reset is NULL (empty string) until a cumulative-stats reset lands.
-	if row[11] != "" {
-		t.Errorf("stats_reset=%q want empty (NULL)", row[11])
+	// stats_reset is NULL until the first reset (an empty string is not NULL).
+	if row[11] != catalog.VirtualNull {
+		t.Errorf("stats_reset=%q want NULL", row[11])
 	}
 }

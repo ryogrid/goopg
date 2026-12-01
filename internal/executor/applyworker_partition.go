@@ -137,7 +137,7 @@ func (w *ApplyWorker) applyUpdatePartitioned(ctx *Context, r *applyRel, oldKeyRo
 			return err
 		}
 		if len(conflicts) > 0 {
-			return applyConflictError(ctx, oldLeaf, oldLeaf.Columns, "update_exists", conflicts, leafRow)
+			return w.applyConflictError(ctx, oldLeaf, oldLeaf.Columns, "update_exists", conflicts, leafRow)
 		}
 		if err := applyUpdateFound(ctx, oldRel, oldLeaf, oldLeaf.Columns, found, leafRow); err != nil {
 			return err
@@ -162,7 +162,7 @@ func (w *ApplyWorker) applyUpdatePartitioned(ctx *Context, r *applyRel, oldKeyRo
 		return err
 	}
 	if len(conflicts) > 0 {
-		return applyConflictError(ctx, newLeaf, newLeaf.Columns, "update_exists", conflicts, leafRow)
+		return w.applyConflictError(ctx, newLeaf, newLeaf.Columns, "update_exists", conflicts, leafRow)
 	}
 	if err := w.applyLeafDelete(ctx, oldLeaf, oldRel, found); err != nil {
 		return err

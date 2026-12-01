@@ -59,6 +59,11 @@ type LogicalReceiverConfig struct {
 	// exits on any error and is restarted with a new pid. nil: none.
 	// M0149-0081a.
 	OpenStat func() (*xlog.Subscriber, func())
+	// OnApplyError is called once for each failure in the streaming loop,
+	// after the transaction is rolled back (start_apply's PG_CATCH). A
+	// failure to connect or to start streaming is not one, nor are the
+	// publisher's CopyDone and a worker restart. nil: none. M0149-0082a.
+	OnApplyError func()
 
 	// PrimaryAddr is `host:port` of the publisher's listener.
 	PrimaryAddr string
@@ -843,6 +848,10 @@ func (r *LogicalReceiver) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		var ae *applyLoopError
+		if errors.As(iterErr, &ae) && r.cfg.OnApplyError != nil {
+			r.cfg.OnApplyError()
+		}
 		if errors.Is(iterErr, errLogicalReceiverClosed) {
 			return nil
 		}
@@ -881,11 +890,31 @@ func (r *LogicalReceiver) runOnce(ctx context.Context) error {
 	return r.streamFrames(ctx)
 }
 
+// applyLoopError marks an error raised inside LogicalRepApplyLoop, which
+// start_apply counts. M0149-0082a.
+type applyLoopError struct{ err error }
+
+func (e *applyLoopError) Error() string { return e.err.Error() }
+func (e *applyLoopError) Unwrap() error { return e.err }
+
+// streamFrames runs the streaming loop. It returns io.EOF itself only when the
+// publisher ended the stream with CopyDone. A walsender shutdown and a
+// connection that just closed are errors, as in PG. They still match io.EOF,
+// so Run reconnects at once.
+func (r *LogicalReceiver) streamFrames(ctx context.Context) error {
+	err := r.streamLoop(ctx)
+	if err == nil || err == io.EOF || ctx.Err() != nil ||
+		errors.Is(err, errLogicalReceiverClosed) || executor.IsApplyWorkerRestart(err) {
+		return err
+	}
+	return &applyLoopError{err}
+}
+
 // streamFrames is the inner receive loop: read frames from r.r
 // until ctx is cancelled or the link breaks. Pulled out of Run so
 // the pre-dialed (DialLogicalReceiver) and reconnect-loop paths
 // share the same frame-handling logic.
-func (r *LogicalReceiver) streamFrames(ctx context.Context) error {
+func (r *LogicalReceiver) streamLoop(ctx context.Context) error {
 	// Snapshot the per-iteration reader under the mutex so the
 	// reader goroutine doesn't race with closeConn() / Close()
 	// which both nil out r.r and r.w. The reader still observes
@@ -931,19 +960,19 @@ func (r *LogicalReceiver) streamFrames(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case err := <-errCh:
-			if errors.Is(err, io.EOF) {
-				return io.EOF
-			}
-			return err
 		case f, ok := <-frames:
 			if !ok {
-				return io.EOF
+				// The reader closes frames after its error, so every frame
+				// received before the error is handled first: one of them
+				// may end the stream cleanly. M0149-0082a.
+				select {
+				case err := <-errCh:
+					return fmt.Errorf("could not receive data from WAL stream: %w", err)
+				default:
+					return ctx.Err()
+				}
 			}
 			if err := r.handleFrame(f); err != nil {
-				if errors.Is(err, io.EOF) {
-					return io.EOF
-				}
 				return err
 			}
 		case <-statusTicker.C:
@@ -960,6 +989,13 @@ func (r *LogicalReceiver) handleFrame(f libpq.Frame) error {
 		return r.handleCopyData(f.Payload)
 	case libpq.MsgCopyDone:
 		return io.EOF
+	case libpq.MsgCommandComplete:
+		// A walsender that is shutting down sends only CommandComplete
+		// (WalSndDone), which ends the copy. PG logs "data stream from
+		// publisher has ended", then walrcv_endstreaming fails, still inside
+		// the apply loop, so start_apply counts an error. Seen with a PG 18.3
+		// publisher and subscriber. M0149-0082a.
+		return fmt.Errorf("could not send end-of-streaming message to primary: no COPY in progress: %w", io.EOF)
 	case libpq.MsgErrorResponse:
 		return fmt.Errorf("logicalreceiver: server error mid-stream: %s",
 			summariseErrorResponse(f.Payload))

@@ -314,12 +314,9 @@ func registerStatSubscriptionView(cat *catalog.InMemory, ps *catalog.PubSub, sub
 //	       ss.confl_multiple_unique_conflicts, ss.stats_reset
 //	  FROM pg_subscription s, pg_stat_get_subscription_stats(s.oid) ss;
 //
-// (src/backend/catalog/system_views.sql). goopg has no cumulative-stats
-// accumulator for apply/sync errors or the seven per-conflict-type counters
-// (PG's PgStat_StatSubEntry, populated by pgstat_report_subscription_error /
-// pgstat_report_subscription_conflict), so every counter is a faithful 0 and
-// stats_reset is NULL — byte-identical to a real PG 18.3 subscription that has
-// applied cleanly and never been reset. Column types are transcribed from
+// (src/backend/catalog/system_views.sql). The counters and stats_reset come
+// from the subscription's statistics entry (executor/pgstat_subscription.go);
+// without one they are 0 and NULL. Column types are transcribed from
 // pg_stat_get_subscription_stats' pg_proc.proallargtypes (subid oid, counters
 // int8, stats_reset timestamptz); subname is name per pg_subscription.
 //
@@ -353,20 +350,21 @@ func registerStatSubscriptionStatsView(cat *catalog.InMemory, ps *catalog.PubSub
 		subs := ps.Subscriptions()
 		out := make([][]string, 0, len(subs))
 		for _, s := range subs {
-			out = append(out, []string{
+			st, _ := executor.SubscriptionStatsFor(s.OID)
+			row := []string{
 				fmt.Sprintf("%d", s.OID),
 				s.Name,
-				"0", // apply_error_count: no cumulative error accumulator yet
-				"0", // sync_error_count
-				"0", // confl_insert_exists
-				"0", // confl_update_origin_differs
-				"0", // confl_update_exists
-				"0", // confl_update_missing
-				"0", // confl_delete_origin_differs
-				"0", // confl_delete_missing
-				"0", // confl_multiple_unique_conflicts
-				"",  // stats_reset: NULL until a PgStat_StatSubEntry reset lands
-			})
+				fmt.Sprintf("%d", st.ApplyErrors),
+				fmt.Sprintf("%d", st.SyncErrors),
+			}
+			for _, n := range st.Conflicts {
+				row = append(row, fmt.Sprintf("%d", n))
+			}
+			reset := catalog.VirtualNull
+			if !st.Reset.IsZero() {
+				reset = st.Reset.UTC().Format("2006-01-02 15:04:05.999999-07")
+			}
+			out = append(out, append(row, reset))
 		}
 		return out
 	}

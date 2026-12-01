@@ -240,7 +240,10 @@ func haveStats(kind string, dboid uint32, objid uint64) (bool, error) {
 		db, ok := dbStats.funcDB[uint32(objid)]
 		dbStats.mu.Unlock()
 		return !ok || db == dboid, nil
-	case "replslot", "subscription", "backend", "archiver", "bgwriter", "checkpointer", "io", "slru", "wal":
+	case "subscription":
+		_, ok := SubscriptionStatsFor(uint32(objid))
+		return ok && dboid == 0, nil
+	case "replslot", "backend", "archiver", "bgwriter", "checkpointer", "io", "slru", "wal":
 		return false, nil
 	}
 	return false, &ExecError{Code: "22023", Message: `invalid statistics kind: "` + kind + `"`}
@@ -359,6 +362,12 @@ func WritePgStatFile(dataDir string) {
 		w.Write(b)
 	}
 	funcStats.mu.Unlock()
+	subStats.mu.Lock()
+	for oid, st := range subStats.entries {
+		writeKey(pgstatKindSubscription, 0, uint64(oid))
+		w.Write(st.encode())
+	}
+	subStats.mu.Unlock()
 	w.WriteByte(pgstatFileEntryEnd)
 
 	err = w.Flush()
@@ -422,6 +431,9 @@ func resetAllCumulativeStats() {
 	funcStats.mu.Lock()
 	funcStats.shared = make(map[uint32]*funcStatCounters)
 	funcStats.mu.Unlock()
+	subStats.mu.Lock()
+	subStats.entries = make(map[uint32]*SubscriptionStats)
+	subStats.mu.Unlock()
 	dbStats.mu.Lock()
 	dbStats.databases = make(map[uint32]time.Time)
 	dbStats.relDB = make(map[uint32]uint32)
@@ -488,6 +500,7 @@ func loadPgStatFile(data []byte) error {
 	}
 	rels := make(map[uint32]*relStatCounters)
 	funcs := make(map[uint32]*funcStatCounters)
+	subs := make(map[uint32]*SubscriptionStats)
 	dbs := make(map[uint32]time.Time)
 	relDB := make(map[uint32]uint32)
 	funcDB := make(map[uint32]uint32)
@@ -580,6 +593,8 @@ func loadPgStatFile(data []byte) error {
 					selfTime:  time.Duration(get(body, 16)) * time.Microsecond,
 				}
 				funcDB[uint32(objid)] = dboid
+			case pgstatKindSubscription:
+				subs[uint32(objid)] = decodeSubscriptionStats(body)
 			}
 		case pgstatFileEntryName:
 			// A replication slot entry: kind, NameData, then its data.
@@ -600,6 +615,9 @@ func loadPgStatFile(data []byte) error {
 			funcStats.mu.Lock()
 			funcStats.shared = funcs
 			funcStats.mu.Unlock()
+			subStats.mu.Lock()
+			subStats.entries = subs
+			subStats.mu.Unlock()
 			dbStats.mu.Lock()
 			dbStats.databases = dbs
 			dbStats.relDB = relDB

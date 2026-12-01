@@ -1585,6 +1585,8 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 	if err := syncSubscriptionRow(o.ctx, sub.OID, sub); err != nil {
 		return fmt.Errorf("pg_subscription heap write: %w", err)
 	}
+	// pgstat_create_subscription, before the table syncs below can fail.
+	createSubscriptionStats(sub.OID)
 	// CreateSubscription with connect = true: fetch_table_list and one
 	// pg_subscription_rel row per published table — 'i' to be copied by a
 	// table sync (copy_data = true) or 'r' (copy_data = false). goopg's
@@ -1757,6 +1759,8 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 	if o.ctx.TxnMgr != nil {
 		o.ctx.TxnMgr.DropReplOrigin(ReplOriginID(dropOID))
 	}
+	// pgstat_drop_subscription. A failed DROP keeps the statistics.
+	dropSubscriptionStats(dropOID)
 	if o.ctx.OnSubscriptionChange != nil {
 		o.ctx.OnSubscriptionChange()
 	}

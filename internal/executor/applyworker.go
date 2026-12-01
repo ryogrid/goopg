@@ -575,7 +575,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 		return err
 	}
 	if len(conflicts) > 0 {
-		return applyConflictError(ctx, tgt, tgt.Columns, "insert_exists", conflicts, row)
+		return w.applyConflictError(ctx, tgt, tgt.Columns, "insert_exists", conflicts, row)
 	}
 	ptr, err := writeHeapRowReturning(ctx, rel, tgt.Columns, row)
 	if err != nil {
@@ -795,7 +795,7 @@ func (w *ApplyWorker) applyUpdate(m *xlog.DecodedMessage) error {
 		return err
 	}
 	if len(conflicts) > 0 {
-		return applyConflictError(ctx, r.local, r.local.Columns, "update_exists", conflicts, newRow)
+		return w.applyConflictError(ctx, r.local, r.local.Columns, "update_exists", conflicts, newRow)
 	}
 	if err := applyUpdateFound(ctx, rel, r.local, r.local.Columns, found, newRow); err != nil {
 		return err

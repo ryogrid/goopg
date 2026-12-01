@@ -63,6 +63,11 @@ func (w *ApplyWorker) applyCheckOwnerSuperuser() error {
 	return nil
 }
 
+// IsApplyWorkerRestart reports whether err only asks for a restart of the
+// worker (apply_worker_exit): PG logs the reason and exits without an error.
+// M0149-0082a.
+func IsApplyWorkerRestart(err error) bool { return errors.Is(err, errApplyOwnerLostSuperuser) }
+
 // applyTableAccess is SwitchToUntrustedUser + TargetPrivilegesCheck for an
 // applied change of kind action ("insert", "update" or "delete") on tbl.
 func applyTableAccess(ctx *Context, w *ApplyWorker, tbl *catalog.Table, action string) error {

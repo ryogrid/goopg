@@ -13,7 +13,9 @@ import (
 // COMMIT PREPARED or ROLLBACK PREPARED is applied, but not for a local
 // transaction (also one after a remote PREPARE, which used to keep the
 // origin) or a failed apply. DROP SUBSCRIPTION removes the row. Reading the
-// view takes SELECT on it and EXECUTE on its function.
+// view takes SELECT on it and EXECUTE on its function. The test also follows
+// the subscription's statistics entry: made by CREATE, counting the failed
+// apply, removed by DROP (M0149-0082a).
 func TestPort_ReplicationOriginStatus(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping replication test in short mode")
@@ -39,6 +41,13 @@ func TestPort_ReplicationOriginStatus(t *testing.T) {
 	S("CREATE TABLE t (a int PRIMARY KEY)")
 	P("CREATE PUBLICATION p FOR TABLE t")
 	S("CREATE SUBSCRIPTION s CONNECTION '" + pub.ConnStr() + "' PUBLICATION p WITH (copy_data = false, two_phase = true)")
+	// The subscription's statistics entry exists until DROP SUBSCRIPTION, so
+	// the check after the drop means something (M0149-0082a).
+	subOID := S("SELECT oid FROM pg_subscription")
+	haveStats := func() string { return S("SELECT pg_stat_have_stats('subscription', 0, " + subOID + ")") }
+	if got := haveStats(); got != "t" {
+		t.Errorf("after CREATE SUBSCRIPTION: pg_stat_have_stats = %s, want t", got)
+	}
 	wait(sub, "SELECT subtwophasestate = 'e' FROM pg_subscription", "two_phase to be enabled")
 	wait(sub, "SELECT count(*) = 1 FROM "+view, "the origin's row")
 	if got := S("SELECT s.external_id = 'pg_' || u.oid, s.local_id::text = o.roident::text, s.remote_lsn, s.local_lsn FROM " + view + " s, pg_subscription u, pg_replication_origin o"); got != "t|t|0/0|0/0" {
@@ -88,6 +97,7 @@ func TestPort_ReplicationOriginStatus(t *testing.T) {
 		t.Fatal("the conflicting insert did not fail")
 	}
 	same("a failed apply")
+	wait(sub, "SELECT apply_error_count > 0 AND confl_insert_exists > 0 AND sync_error_count = 0 AND stats_reset IS NULL FROM pg_stat_subscription_stats", "the failed apply to be counted")
 	S("DELETE FROM t WHERE a = 50")
 	moved("the retried apply", "SELECT 1")
 
@@ -111,5 +121,8 @@ func TestPort_ReplicationOriginStatus(t *testing.T) {
 	S("DROP SUBSCRIPTION s")
 	if got := S("SELECT count(*) FROM " + view); got != "0" {
 		t.Errorf("after DROP SUBSCRIPTION: %s rows, want 0", got)
+	}
+	if got := haveStats(); got != "f" {
+		t.Errorf("after DROP SUBSCRIPTION: pg_stat_have_stats = %s, want f", got)
 	}
 }
