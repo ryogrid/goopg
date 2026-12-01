@@ -32,13 +32,14 @@ complete only when that works too.
 
 ## Assertions passed (of 13)
 
-| pairing | first run | after 0082a | stops at |
+| pairing | first run | after 0082a | now |
 |---|---|---|---|
-| all-goopg | 1 | 3 | `pg_stat_reset_subscription_stats` does not exist (0082c) |
-| PG 18.3 publisher → goopg subscriber | 1 | 3 | `pg_stat_reset_subscription_stats` does not exist (0082c) |
+| all-goopg | 1 | 3 | complete since 0082c: 13 (1 run) |
+| PG 18.3 publisher → goopg subscriber | 1 | 3 | complete since 0082c: 13 (1 run) |
 | goopg publisher → PG 18.3 subscriber | 13 | 13 | complete since 0082b (1 run; it used to time out waiting for `active_pid IS NULL`) |
 
-That is 19 of 39, up from 15. The goopg-subscriber pairings have not run past the stop, so more blockers may appear.
+That was 15 of 39, then 19 after 0082a, and is 39 of 39 after 0082c. No other blocker appeared after the reset. The
+close-out still needs 3 runs in a row and the shortcut replaced.
 
 ## 0082a — subscription statistics (done)
 
@@ -97,8 +98,26 @@ where PG waits for the holder, and `pg_drop_replication_slot` returns NULL inste
 
 Tests: TestSlotsAcquireRelease, TestSQLSlotChangesHoldsSlot, TestIsPermanentClassifier and the slot view test.
 
-## 0082c — pg\_stat\_reset\_subscription\_stats (open)
+## 0082c — pg\_stat\_reset\_subscription\_stats (done)
 
-After assertion 3, both goopg-subscriber pairings stop because this function does not exist. In PG
-(`pgstatfuncs.c`), it resets one subscription, or all of them when its argument is NULL, and sets `stats_reset`. OID 0
-is an error, and EXECUTE is revoked from PUBLIC (`system_functions.sql`).
+`evalPgStatResetSubscriptionStats` (`executor/pgstat_subscription.go`) follows `pgstatfuncs.c` and `pgstat_reset_entry`:
+
+- **What it resets:** an OID resets one entry. NULL resets all of them, with the same reset time. OID 0 is an error
+  (22023). A reset zeroes the counters and sets `stats_reset`, at microsecond resolution as in PG.
+- **What it doesn't do:** it never makes an entry, so an unknown OID, or a subscription without an entry after a crash,
+  stays as it is. A rollback doesn't undo a reset.
+- **Permission:** EXECUTE is revoked from PUBLIC and is checked before the argument is evaluated. That works for SET
+  ROLE and for a direct login. `checkRevokedFunctionExecute` is shared with `pg_replication_origin_status` (0081b).
+
+The view stores times as text in UTC, so the comparison in 026 (`stats_reset > '...'::timestamptz`) needed its own
+check. `tmp/subreset-probe.sh` runs the same steps on goopg and a private PG 18.3: valid and invalid arguments, repeated
+resets compared in Asia/Tokyo and America/New\_York, a rollback, permissions, a clean restart and a crash. All of them
+are the same except these, which are in the ledger: `pg_typeof` gives text, not void; `-1::int` is out of range, where PG
+wraps it; wrong argument types and counts give a less detailed error, or none for a text argument; and
+`GRANT EXECUTE` on a built-in function isn't recorded, while `has_function_privilege` still says everyone has it.
+
+In the regress case `subscription`, 11 more lines match (118 to 107). An A/B against the previous commit shows that they
+are exactly this function's output.
+
+Tests: TestPgStatResetSubscriptionStats, and a reset in TestPort_ReplicationOriginStatus on a real server, compared
+across time zones.

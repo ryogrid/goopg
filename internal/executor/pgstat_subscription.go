@@ -2,10 +2,12 @@ package executor
 
 import (
 	"encoding/binary"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 )
 
 // Subscription statistics (pgstat_subscription.c). CREATE SUBSCRIPTION makes
@@ -102,6 +104,67 @@ func reportSubscriptionConflict(ps *catalog.PubSub, subOID uint32, kind string) 
 			return
 		}
 	}
+}
+
+// resetSubscriptionStats is pgstat_reset for one subscription: it zeroes the
+// entry and stamps its reset time. Without an entry it does nothing.
+func resetSubscriptionStats(subOID uint32, now time.Time) {
+	subStats.mu.Lock()
+	defer subStats.mu.Unlock()
+	if e := subStats.entries[subOID]; e != nil {
+		*e = SubscriptionStats{Reset: now}
+	}
+}
+
+// resetAllSubscriptionStats is pgstat_reset_of_kind(PGSTAT_KIND_SUBSCRIPTION):
+// every entry gets the same reset time.
+func resetAllSubscriptionStats(now time.Time) {
+	subStats.mu.Lock()
+	defer subStats.mu.Unlock()
+	for _, e := range subStats.entries {
+		*e = SubscriptionStats{Reset: now}
+	}
+}
+
+// procOIDStatResetSubscriptionStats is pg_stat_reset_subscription_stats.
+const procOIDStatResetSubscriptionStats = 6232
+
+// evalPgStatResetSubscriptionStats is pg_stat_reset_subscription_stats(oid)
+// (pgstatfuncs.c): NULL resets every subscription and OID 0 is an error. PG
+// checks EXECUTE, which is revoked from PUBLIC, before it evaluates the
+// argument (ExecInitFunc). The reset is not undone by a rollback.
+// M0149-0082c.
+func evalPgStatResetSubscriptionStats(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	if len(x.Args) != 1 {
+		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(),
+			Message: "function pg_stat_reset_subscription_stats does not exist"}
+	}
+	if err := checkRevokedFunctionExecute(ctx, procOIDStatResetSubscriptionStats, "pg_stat_reset_subscription_stats"); err != nil {
+		return Datum{}, err
+	}
+	d, err := evalExprSlot(x.Args[0], slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	// PgStat times have microsecond resolution (TimestampTz).
+	now := time.Now().Truncate(time.Microsecond)
+	if d.IsNull() {
+		resetAllSubscriptionStats(now)
+		return NewStringDatum(""), nil
+	}
+	pos := x.Args[0].Pos()
+	if d.Kind == KindInt {
+		pos = 0 // a run-time cast; only a literal's input error has a position
+	}
+	if d, err = evalCast(d, "oid", pos, ctx); err != nil {
+		return Datum{}, err
+	}
+	subOID := uint32(d.Int)
+	if subOID == 0 {
+		return Datum{}, &ExecError{Code: "22023", Message: fmt.Sprintf("invalid subscription OID %d", subOID)}
+	}
+	resetSubscriptionStats(subOID, now)
+	return NewStringDatum(""), nil
 }
 
 // encode returns the entry as PgStat_StatSubEntry.

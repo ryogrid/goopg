@@ -18589,6 +18589,8 @@ case "pg_char_to_encoding":
 			return Datum{}, err
 		}
 		return NewStringDatum(""), nil
+	case "pg_stat_reset_subscription_stats":
+		return evalPgStatResetSubscriptionStats(x, slot, ctx)
 	case "pg_stat_reset":
 		funcStats.resetAll()
 		relStats.resetAll()

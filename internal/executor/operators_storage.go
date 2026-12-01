@@ -2804,14 +2804,22 @@ func checkVirtualViewFunction(ctx *Context, tbl *catalog.Table) error {
 	if ctx == nil || tbl.Name != "pg_replication_origin_status" || !isPublicRevokedCatalog(tbl) {
 		return nil
 	}
+	return checkRevokedFunctionExecute(ctx, procOIDShowReplicationOriginStatus, "pg_show_replication_origin_status")
+}
+
+// checkRevokedFunctionExecute checks the current role's EXECUTE privilege on
+// a built-in function that system_functions.sql revokes from PUBLIC: without
+// a stored ACL, only its owner (the bootstrap superuser) and superusers have
+// it. PG reports the error without a statement position (aclcheck_error).
+func checkRevokedFunctionExecute(ctx *Context, procOID uint32, name string) error {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
-		return &ExecError{Code: "XX000", Message: "pg_replication_origin_status: catalog unavailable"}
+		return &ExecError{Code: "XX000", Message: name + ": catalog unavailable"}
 	}
-	obj := aclObject{owner: catalog.BootstrapSuperuserOID, aclText: im.ProcACLText(procOIDShowReplicationOriginStatus),
+	obj := aclObject{owner: catalog.BootstrapSuperuserOID, aclText: im.ProcACLText(procOID),
 		letters: "X", defaultOwner: "X"}
 	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'X', false}}) {
-		return &ExecError{Code: "42501", Message: "permission denied for function pg_show_replication_origin_status"}
+		return &ExecError{Code: "42501", Message: "permission denied for function " + name}
 	}
 	return nil
 }

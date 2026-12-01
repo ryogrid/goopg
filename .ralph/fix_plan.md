@@ -17611,11 +17611,18 @@ verify each at HEAD when the task starts.
   - Ports: 93 passed, 6 skipped behind their own gates, 0 failed. The first batch hit its 58-minute limit 36 seconds into 029 because it was too large, so the last 8 ran separately. 015 passed, but its goopg→PG pairing took 447 s \(407 s for 0082a, 291–315 s before\): the cause is not known, so keep watching it. The race run failed only on M0149-0112, and the changed files are not in its trace.
   - The loop that did this work was cut off after its gates and records, before the commit. The next loop found the staged code unchanged \(code\_tree 1e1168bc, the same as all three required stamps\) and committed it.
   Movement: none — 026\_stats stays 19/39; the goopg→PG pairing \(13/13\) now completes
-- [ ] **M0149-0082c — pg_stat_reset_subscription_stats does not exist**
+- [x] **M0149-0082c — pg_stat_reset_subscription_stats does not exist**
   Kind: impl
   Parent: M0149-0082
   - Path-to-TAP: 026 stops after assertion 3 in both goopg-subscriber pairings with: function pg\_stat\_reset\_subscription\_stats does not exist \(proven by the 2026-12-01 run\) ← the function resets the statistics and sets stats\_reset \(1 link\).
   - PG \(pgstatfuncs.c\): NULL resets every subscription; OID 0 is ERROR 22023 "invalid subscription OID 0"; EXECUTE is revoked from PUBLIC \(system\_functions.sql\). Check what PG does for an OID without an entry, and after a crash, when entries are missing. optimizer/planner.go already lists the name. The test also compares stats\_reset with a timestamptz text value, and system view times are stored as text \(ledger row for M0149-0081a\), so check that the comparison is right. Compare with a private PG 18.3.
+  - 2026-12-01 \(done\): an OID resets one entry and NULL resets them all, with the same reset time. A reset zeroes the counters and sets stats\_reset; it never makes an entry \(an unknown OID, or after a crash\), and a rollback does not undo it. OID 0 is 22023. EXECUTE, revoked from PUBLIC, is checked before the argument is evaluated, for SET ROLE and for a direct login \(so M0149-0119 does not affect this function\). The check is now shared with pg\_replication\_origin\_status \(checkRevokedFunctionExecute\).
+  - Compared with a private PG 18.3 \(tmp/subreset-probe.sh\): the same resets, NULLs, errors and permissions, the same comparisons of stats\_reset with a timestamptz in two other time zones, and the same state after a clean restart and after a crash. The differences that remain are in the ledger.
+  - 026 passed 39/39 in all three pairings \(1 run\), with no further blocker. Next: close M0149-0082 \(compare the port with the .pl by script, 3 runs in a row, then replace the shortcut and its inventory row in one commit\).
+  - Ports: 9 related ports passed \(001, 004, 027, 029\_on\_error, 030, 035, 100, recovery 029 and TestPort\_ReplicationOriginStatus, which now also covers the reset\). 015 and 022 were not run. The change adds only a reset function and moves one permission check.
+  - A/B for the regress case, same runner, one case at a time: the previous commit \(c335ad106\) measures 118 and this one 107. The 11 lines that now match are exactly the output of the reset function. The stats case is unchanged \(234\).
+  - The loop that did this work was cut off after its gates. The next loop found the staged code unchanged \(code\_tree f9d89af9, the same as all three required stamps\), ran the ports and the A/B, recorded the count and committed.
+  Movement: yes — tap 026\_stats assertions 19/39→39/39 \(all three pairings 13/13\); regress subscription 118→107
 - [ ] **M0149-0083 — re-port recovery/t/038_save_logical_slots_shutdown.pl to the M0149 contract**
   Kind: impl
   Parent: none

@@ -2,12 +2,14 @@ package executor
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 )
 
 // TestSubscriptionStatsEntry pins the life of a subscription's statistics
@@ -108,5 +110,73 @@ func TestSubscriptionStatsFile(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, pgstatStatFile)); !os.IsNotExist(err) {
 		t.Errorf("the statistics file is still there (err %v)", err)
+	}
+}
+
+// TestPgStatResetSubscriptionStats: an OID resets one entry and NULL resets
+// them all, stamping the reset time and never making an entry. OID 0 is an
+// error, and EXECUTE, revoked from PUBLIC, is checked before the argument.
+// M0149-0082c.
+func TestPgStatResetSubscriptionStats(t *testing.T) {
+	defer resetAllCumulativeStats()
+	const a, b, missing = 16901, 16902, 16903
+	used := SubscriptionStats{ApplyErrors: 1, SyncErrors: 2, Conflicts: [7]int64{1, 2, 3, 4, 5, 6, 7}}
+	subStats.mu.Lock()
+	ea, eb := used, used
+	subStats.entries = map[uint32]*SubscriptionStats{a: &ea, b: &eb}
+	subStats.mu.Unlock()
+
+	cat := catalog.NewInMemory()
+	cat.RegisterRole("plain")
+	super := &Context{Catalog: cat}
+	call := func(ctx *Context, arg optimizer.Expr) error {
+		_, err := evalExprSlot(&optimizer.FuncCall{Name: "pg_stat_reset_subscription_stats", Args: []optimizer.Expr{arg}}, nil, ctx)
+		return err
+	}
+	fails := func(what string, err error, code, msg string) {
+		t.Helper()
+		var ee *ExecError
+		if !errors.As(err, &ee) || ee.Code != code || ee.Message != msg {
+			t.Errorf("%s: err = %v, want %s %q", what, err, code, msg)
+		}
+	}
+	oid := func(v int64) optimizer.Expr { return &optimizer.IntegerConst{Value: v} }
+	get := func(o uint32) SubscriptionStats { st, _ := SubscriptionStatsFor(o); return st }
+
+	plain := &Context{Catalog: cat, SessionUser: "postgres", NonSuperuserRole: "plain", SetRoleIsActive: true}
+	for _, arg := range []optimizer.Expr{oid(a), oid(0), &optimizer.NullConst{}} {
+		fails("plain role", call(plain, arg), "42501", "permission denied for function pg_stat_reset_subscription_stats")
+	}
+	fails("OID 0", call(super, oid(0)), "22023", "invalid subscription OID 0")
+	fails("too large", call(super, oid(1<<32)), "22003", "OID out of range")
+	if get(a) != used || get(b) != used {
+		t.Fatalf("a refused call reset something: %+v, %+v", get(a), get(b))
+	}
+
+	before := time.Now().Truncate(time.Microsecond)
+	if err := call(super, oid(a)); err != nil {
+		t.Fatal(err)
+	}
+	first := get(a)
+	if first != (SubscriptionStats{Reset: first.Reset}) || first.Reset.Before(before) || first.Reset.After(time.Now()) {
+		t.Errorf("after resetting a: %+v", first)
+	}
+	if get(b) != used {
+		t.Errorf("resetting a changed b: %+v", get(b))
+	}
+	if err := call(super, oid(missing)); err != nil {
+		t.Errorf("unknown OID: %v", err)
+	}
+	if _, ok := SubscriptionStatsFor(missing); ok {
+		t.Error("resetting an unknown OID made an entry")
+	}
+
+	time.Sleep(time.Millisecond)
+	if err := call(super, &optimizer.NullConst{}); err != nil {
+		t.Fatal(err)
+	}
+	sa, sb := get(a), get(b)
+	if sa != (SubscriptionStats{Reset: sa.Reset}) || sb != sa || !sa.Reset.After(first.Reset) {
+		t.Errorf("after NULL: a = %+v, b = %+v, first reset %v", sa, sb, first.Reset)
 	}
 }

@@ -99,6 +99,16 @@ func TestPort_ReplicationOriginStatus(t *testing.T) {
 	same("a failed apply")
 	wait(sub, "SELECT apply_error_count > 0 AND confl_insert_exists > 0 AND sync_error_count = 0 AND stats_reset IS NULL FROM pg_stat_subscription_stats", "the failed apply to be counted")
 	S("DELETE FROM t WHERE a = 50")
+	// pg_stat_reset_subscription_stats zeroes the counters, and a later reset
+	// is newer even when the two times are shown in different time zones
+	// (M0149-0082c).
+	wait(sub, "SELECT pg_stat_reset_subscription_stats("+subOID+") IS NOT NULL", "the reset")
+	reset1 := S("SET timezone = 'Asia/Tokyo'; SELECT stats_reset FROM pg_stat_subscription_stats WHERE stats_reset IS NOT NULL")
+	S("SELECT pg_sleep(0.01)")
+	S("SELECT pg_stat_reset_subscription_stats(NULL)")
+	if got := S("SET timezone = 'America/New_York'; SELECT stats_reset > '" + reset1 + "'::timestamptz, stats_reset <= clock_timestamp() FROM pg_stat_subscription_stats"); got != "t|t" {
+		t.Errorf("second reset newer than %q and not in the future = %q, want t|t", reset1, got)
+	}
 	moved("the retried apply", "SELECT 1")
 
 	// Permissions, also through a wrapped session catalog in another
