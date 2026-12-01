@@ -293,6 +293,8 @@ func (c *CheckpointerConfig) withDefaults() {
 type Checkpointer struct {
 	// twoPhaseFn is CheckPointTwoPhase (SetTwoPhaseCheckpointFn).
 	twoPhaseFn atomic.Pointer[func(redo uint64) error]
+	// shutdownSlotsFn is Slots.LimitSavedLSNs (SetShutdownSlotsFn).
+	shutdownSlotsFn atomic.Pointer[func(recordLSN uint64)]
 
 	flusher DirtyPageFlusher
 	wal     checkpointWAL
@@ -556,6 +558,14 @@ func (c *Checkpointer) CheckpointRedoLSN() uint64 {
 // checkpoint's redo pointer once the data files are synced.
 func (c *Checkpointer) SetTwoPhaseCheckpointFn(fn func(redo uint64) error) {
 	c.twoPhaseFn.Store(&fn)
+}
+
+// SetShutdownSlotsFn installs the replication slots' part of a shutdown
+// checkpoint (CheckPointReplicationSlots). It is called with the 0-based
+// position of the checkpoint record before that record is written, when no
+// walsender can have sent it yet. M0149-0083b.
+func (c *Checkpointer) SetShutdownSlotsFn(fn func(recordLSN uint64)) {
+	c.shutdownSlotsFn.Store(&fn)
 }
 
 func (c *Checkpointer) SetInterval(d time.Duration) {
@@ -1152,6 +1162,10 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 		if err := (*fn)(redoLSN0); err != nil {
 			return fmt.Errorf("checkpoint two-phase state: %w", err)
 		}
+	}
+	// A shutdown checkpoint's redo pointer is its own record's position.
+	if fn := c.shutdownSlotsFn.Load(); fn != nil && shutdown {
+		(*fn)(redoLSN0)
 	}
 	// M0102-0007: redoLSN0 (computed and published above, BEFORE the flush)
 	// is what the PG-compatible checkpoint record carries — PG's xlogreader

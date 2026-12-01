@@ -3187,6 +3187,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// checkpoint.
 	cp.SetRecoveryMode(standby || recovery)
 	cp.SetTwoPhaseCheckpointFn(txnMgr.CheckPointTwoPhase)
+	cp.SetShutdownSlotsFn(slotsReg.LimitSavedLSNs)
 
 	rt := &Runtime{
 		StorageMgr:     mgr,

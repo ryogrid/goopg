@@ -124,6 +124,10 @@ type Slots struct {
 	dir string
 	mu  sync.RWMutex
 	m   map[string]*Slot
+
+	// shutdownLSN is where the shutdown checkpoint record starts, once
+	// there is one (LimitSavedLSNs).
+	shutdownLSN uint64
 }
 
 var (
@@ -679,6 +683,25 @@ func validSlotName(name string) bool {
 	return true
 }
 
+// LimitSavedLSNs is called by the shutdown checkpoint with the position its
+// record will start at, before the record is written: from then on, a
+// logical slot is saved with no position past it. Walsenders stay connected
+// to send the checkpoint record, and a subscriber that confirms it would
+// otherwise move the saved confirmed_flush_lsn past the latest checkpoint.
+//
+// PG gets there another way: CheckPointReplicationSlots saves the slots
+// before the record is written, and a later confirmation stays in memory
+// (LogicalConfirmReceivedLocation). goopg still saves each confirmation up
+// to the limit, because its subscribers keep no durable origin progress: a
+// new worker starts from the saved position, so a lost confirmation could
+// make it apply a transaction twice (M0149-0056d). Nothing decodable can
+// follow the limit, so this loses no confirmed transaction. M0149-0083b.
+func (s *Slots) LimitSavedLSNs(lsn uint64) {
+	s.mu.Lock()
+	s.shutdownLSN = lsn
+	s.mu.Unlock()
+}
+
 // writeSlotLocked persists slot to <dir>/<slot.Name>/state via a
 // tempfile + rename. Caller must hold s.mu.
 func (s *Slots) writeSlotLocked(slot *Slot) error {
@@ -686,7 +709,12 @@ func (s *Slots) writeSlotLocked(slot *Slot) error {
 	if err := os.MkdirAll(slotDir, 0o700); err != nil {
 		return fmt.Errorf("slots: mkdir %s: %w", slotDir, err)
 	}
-	data := marshalSlotBinary(slot)
+	saved := *slot
+	if s.shutdownLSN != 0 && slot.Kind == SlotLogical {
+		saved.ConfirmedFlushLSN = min(saved.ConfirmedFlushLSN, s.shutdownLSN)
+		saved.RestartLSN = min(saved.RestartLSN, s.shutdownLSN)
+	}
+	data := marshalSlotBinary(&saved)
 	tmp, err := os.CreateTemp(slotDir, "state.tmp-*")
 	if err != nil {
 		return fmt.Errorf("slots: tempfile: %w", err)

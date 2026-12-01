@@ -1,6 +1,6 @@
 # 0149-0083 — Re-port recovery/t/038\_save\_logical\_slots\_shutdown.pl
 
-Status: in progress. 038 passes 6/6 but not every time (0083b, open). 0083a and M0149-0125 are done.
+Status: in progress. 038 passes 6/6 in 20 of 20 runs. 0083a, 0083b and M0149-0125 are done. The close-out is open.
 
 ## Why a re-port
 
@@ -35,8 +35,8 @@ record does not fall into a new page.
 | PG 18.3 publisher → goopg subscriber | 2, complete | 2, complete (1 run) |
 | goopg publisher → PG 18.3 subscriber | 1, stopped at the wait for the log line | 2, complete (1 run) |
 
-That is 6 of 6, up from 4, but all-goopg assertion 2 fails sometimes (0083b). In the first run, assertion 2 never ran
-with a goopg publisher. The close-out still needs 0083b, 3 runs in a row, the comparison with the `.pl`, and the
+That is 6 of 6, up from 4, but assertion 2 failed sometimes until 0083b. In the first run, assertion 2 never ran
+with a goopg publisher. The close-out still needs 3 runs of the final test in a row, the comparison with the `.pl`, and the
 shortcut replaced.
 
 ## 0083a — the publisher logs where decoding starts (done)
@@ -57,7 +57,7 @@ are the same, and so are all the row counts except one. If a transaction is open
 because goopg moves `restart_lsn` past its first record. The build before this change (41da664ac) does the same, so it
 is filed as M0149-0127 (S2) and was not worked here.
 
-Assertion 2 passed the first time it could run. That was one run, and it was not enough: it fails sometimes (0083b).
+Assertion 2 passed the first time it could run. That was one run, and it was not enough: it failed sometimes (0083b, fixed).
 
 Tests: TestSQLDecodingStart, which fails without the start point. The walsender's line is tested by 038.
 
@@ -98,11 +98,29 @@ The comparison (`tmp/slotdb-probe.sh`) also found that a renamed database gets i
 Tests: TestLogicalSlotStateFile, TestLegacyLogicalSlotFile (the old file is built byte by byte),
 TestReplicationCreateLogicalSlotNeedsDatabase, the slot view test and TestPort_LogicalSlotFilesOnPG.
 
-## 0083b — a confirmation during shutdown is saved too late (open)
+## 0083b — a confirmation during shutdown was saved too late (done)
 
-038 failed once, all-goopg, assertion 2: the saved `confirmed_flush` was 0/2000708, the end of the shutdown checkpoint
-record, not its start, 0/2000690. That is 1 of 10 all-goopg runs; goopg→PG passed all 10. From the code, not from a
-trace: goopg saves a slot on every confirmation, so if the subscriber confirms the checkpoint record before the
-connection closes, that position reaches the disk. PG keeps it in memory, and its last save is in `CheckPointGuts`,
-before the checkpoint record is written. Saving less often also changes what happens after a crash, so that needs its
-own proof (see 0083b and M0149-0056d).
+038 failed in 1 of 10 all-goopg runs: the saved `confirmed_flush` was 0/2000708, the end of the shutdown checkpoint
+record, not its start, 0/2000690. Walsenders stay connected to send that record, the subscriber can confirm it, and goopg
+saves a slot on every confirmation. A temporary 1-second delay after the checkpoint proved it. Without the fix,
+assertion 2 failed in 6 of 6 pairing runs, in **both** goopg-publisher pairings. With the fix and the same delay, 6 of 6
+passed.
+
+**Fix:** before it writes its record, the shutdown checkpoint calls `Slots.LimitSavedLSNs` with the record's position.
+From then on, a logical slot is never saved with `confirmed_flush` or `restart_lsn` past it. The values in memory are
+not limited, and an online checkpoint sets no limit.
+
+**This is not PG's mechanism.** In PG, `LogicalConfirmReceivedLocation` changes only memory unless `restart_lsn` or
+`catalog_xmin` moves. `CheckPointReplicationSlots`, in `CheckPointGuts`, saves the slots before the checkpoint record is
+written. PG can lose a confirmation because its subscribers keep their own origin progress. A goopg subscriber does not:
+a new apply worker starts from position 0, so only the publisher's saved position stops it from applying a transaction
+again. With PG's delayed saves, a publisher crash and a subscriber restart could cause a second apply. That comes from
+reading the code; no crash test was run. So goopg still saves every confirmation, up to the limit. Nothing decodable
+follows the limit, because the regular backends have gone, so no transaction's confirmation is lost. If a subscriber
+confirms a transaction after the checkpoint, goopg saves a later position than PG would. PG's rules, including WAL
+retention by `last_saved_restart_lsn`, need M0149-0056d first.
+
+After the fix, 038 passed 20 of 20 runs with no delay: all 60 pairing runs were 2/2.
+
+Test: TestShutdownCheckpointLimitsSavedSlots. It checks that the limit is set before the record is written, that a
+confirmation past it is not saved, and that a late one below it is. It fails without the limit.
