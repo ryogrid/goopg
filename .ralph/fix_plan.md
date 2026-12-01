@@ -17709,6 +17709,45 @@ verify each at HEAD when the task starts.
   Upstream: `postgres/src/test/recovery/t/019_replslot_limit.pl` — `max_slot_wal_keep_size` WAL retention, `wal_status` / `safe_wal_size`, and slot invalidation.
   Current shortcut \(audit\): `TestPort_Recovery019ReplslotLimit` creates two slots offline through the Go API \(`xlog.OpenSlots`\) and checks only that they are listed after start \(2 of \~24 upstream assertions\). Missing: no standby, no `max_slot_wal_keep_size`, no `wal_status` reserved/extended/unreserved/lost transitions, no `safe_wal_size`, no "invalidating obsolete replication slot" log, no walsender STOP/CONT termination case. No PG 18.3 variant.
   Likely prerequisites \(verify at start\): `max_slot_wal_keep_size` retention and checkpoint-time invalidation \(`InvalidateObsoleteReplicationSlots`\) with PG log texts, `pg_replication_slots.wal_status` / `safe_wal_size`, standby on a slot, walsender termination on invalidation; wire subscription \(Tier 7\) for its `CREATE SUBSCRIPTION` / `wait_for_subscription_sync` steps. It `kill`s \(STOP/CONT\) the walsender and walreceiver pids read from `pg_stat_activity`: never `kill()` a synthetic goopg pid — without a faithful equivalent this needs the process-model escalation `[!] blocked-on owner: architecture`. Inventory row stays `port` until this closes.
+  - 2026-12-01 \(started\): audit confirmed, except that upstream makes 26 assertions, not ~24: 16 is, 6 ok, 2 like, and the is in validate\_slot\_inactive\_since, which runs twice. TestPort\_Recovery019ReplslotLimitWire \(gated GOOPG\_TAP\_019\) has 24 of them, in order, in three pairings on durable goopg nodes. The other two \(19 and 20\) come after the SIGSTOP step, which is not ported \(0078g\). Each section with its own servers is a subtest. First run 28/78: all-goopg 3/26, goopg primary→PG standby 3/26, PG primary→goopg standby 22/26. The checkpoint section passes in all three.
+  - With a goopg primary, the limit section stops at assertion 9, so slot invalidation, its messages and the "checkpoint complete: " text have not run; more blockers may appear there. The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0078.
+  Movement: none — baseline 28/78; no product change
+- [ ] **M0149-0078a — a new physical slot reserves WAL at once**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 1 \(both goopg-primary pairings: got f|f|f, want t|t|t\) ← a slot made without immediately\_reserve has NULL restart\_lsn, wal\_status and safe\_wal\_size \(1 link, proven by the 2026-12-01 run\).
+  - evalPgCreatePhysicalReplicationSlot always sets restart\_lsn \(its comment says so\). PG \(create\_physical\_replication\_slot, slotfuncs.c; CreateReplicationSlot, walsender.c\) reserves WAL only with immediately\_reserve or RESERVE\_WAL; otherwise the first standby reply sets restart\_lsn. Port it for SQL and the replication command. restart\_lsn 0 must not count in MinRestartLSN \(WAL retention\) or InvalidateLagging, and must show as NULL. safe\_wal\_size is NULL here because max\_slot\_wal\_keep\_size is -1, and shares its column with 0078b. Compare with a private PG 18.3.
+- [ ] **M0149-0078b — wal_status is only reserved or lost, and safe_wal_size is always an empty text value**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertions 2, 3, 4, 7 and 8 fail, and the limit section stops at assertion 9 with "operator <= has incompatible operand types text and int8" \(both goopg-primary pairings\) ← wal\_status and safe\_wal\_size as in PG \(1 link, proven by the 2026-12-01 run\).
+  - PG: GetWALAvailability \(xlog.c\) and pg\_get\_replication\_slots \(slotfuncs.c\): reserved, extended, unreserved and lost from max\_wal\_size, wal\_keep\_size, max\_slot\_wal\_keep\_size and the oldest segment on disk. safe\_wal\_size is int8, or NULL when the slot is lost or max\_slot\_wal\_keep\_size is -1. slotWalStatus looks only at Invalidated. Use the settings that are in force, so a reload counts \(main.go sets MaxSlotKeepBytes when it starts\). Compare with a private PG 18.3. File a blocker after assertion 9 only once a run proves it.
+- [ ] **M0149-0078c — pg_stat_activity does not show the walsender**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 stops before assertion 17 because no row has backend\_type = walsender \(both goopg-primary pairings, 180 s\) ← pg\_stat\_activity has a row for each walsender, with its pid \(1 link, proven by the 2026-12-01 run\).
+  - The pid must be the one in pg\_stat\_replication and pg\_replication\_slots.active\_pid. This makes assertions 17 and 18 reachable, but not 19 and 20 \(0078g\). Compare the row \(backend\_type, state, query, wait events, application\_name, client columns\) with a private PG 18.3, for physical and logical walsenders, and check that it goes away on every exit. See initdb/pg\_stat\_activity\_view.go \(upstreamBackendType\).
+- [ ] **M0149-0078d — pg_replication_slots has no inactive_since**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 stops before assertion 21 with: column "inactive\_since" does not exist \(both goopg-primary pairings\) ← inactive\_since exists and is correct \(1 link, proven by the 2026-12-01 run\).
+  - PG \(slot.c\): timestamptz; set when a slot is created and released, cleared \(NULL\) when it is acquired, and set for every slot loaded at startup \(RestoreSlotFromDisk\), where it is not saved. Slots.Acquire and Release are the places to update. View times are stored as text \(ledger, M0149-0081a\), so check the comparisons that 019 makes, in other time zones too. Compare with a private PG 18.3.
+- [ ] **M0149-0078e — a goopg standby drops the DETAIL of a rejected START_REPLICATION**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 15 \(PG primary→goopg standby: the DETAIL is never logged\) ← the standby logs the primary's whole error \(1 link, proven by the 2026-12-01 run\).
+  - The standby logs only "START\_REPLICATION rejected: 55000: can no longer access replication slot rep1", because summariseErrorResponse \(replication\_util.go\) keeps only the code and message. 019 looks for the DETAIL: This replication slot has been invalidated due to "wal\_removed". PG logs the error as: could not start WAL streaming: ERROR: ..., followed by DETAIL: ... \(libpqrcv\_startstreaming with pchomp\(PQerrorMessage\)\). Check every user of summariseErrorResponse, the apply worker's retry check on SQLSTATE 55006 \(isPermanent\) among them. Compare with a private PG 18.3 standby.
+- [ ] **M0149-0078f — pg_stat_activity does not show the walreceiver**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 18 \(PG primary→goopg standby: got an empty pid\) ← pg\_stat\_activity on the standby has a row for the walreceiver \(1 link, proven by the 2026-12-01 run\).
+  - Its pid must be the one in pg\_stat\_wal\_receiver. Compare the row with a private PG 18.3 standby, and check that it goes away when streaming stops and after a promotion.
+- [!] **M0149-0078g — 019 pauses a walsender and a walreceiver with SIGSTOP** — blocked-on owner: architecture
+  Kind: impl
+  Parent: M0149-0078
+  - > **[!] blocked-on owner: architecture \(2026-12-01\).** Not selectable.
+  - Path-to-TAP: 019 assertions 19 and 20 ← the walsender and walreceiver are paused, then continued one at a time \(1 link; the PG primary→goopg standby run reached this step\).
+  - Upstream runs kill STOP and CONT on both pids. A goopg pid is a made-up number with no process behind it, and can be somebody else's process, so it must never be signalled. Every pairing has a goopg node, so this step can run in none of them. The port has no code that sends a signal: it stops there with a message. OWNER DECISION NEEDED \(C4's architecture escape hatch\): real processes for these two, as in M0149-0004, or a goopg-only way to pause them, which needs approval as a difference from upstream. Until then 019 can reach at most 72 of 78, so 0078 cannot close.
 - [x] **M0149-0057 — port subscription/t/027_nosuperuser.pl**
   Kind: impl
   Parent: none
