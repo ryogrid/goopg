@@ -17738,11 +17738,17 @@ verify each at HEAD when the task starts.
   - 019: 36 -> 45 of 78. all-goopg 7 -> 11, goopg primary->PG standby 7 -> 12, PG primary 22. Both goopg-primary pairings now reach 14. The blockers it proved are 0078h to 0078l below.
   - Ports: slot, retention and basebackup ports pass, and also 004, 025, 026 and 043. Race: xlog clean; replication fails only on M0149-0112.
   Movement: yes — tap 019\_replslot\_limit assertions 36/78→45/78
-- [ ] **M0149-0078h — no "invalidating obsolete replication slot" log**
+- [x] **M0149-0078h — no "invalidating obsolete replication slot" log**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 assertion 11 \(both goopg-primary pairings: not logged\) ← the checkpoint that invalidates a slot logs PG's message \(1 link, proven by the 2026-12-02 run after 0078b\).
   - PG \(ReportSlotInvalidation, slot.c\): LOG invalidating obsolete replication slot "rep1", with a DETAIL for the cause \(The slot's restart\_lsn %X/%X exceeds the limit by %llu bytes.\) and a HINT \(You might need to increase "max\_slot\_wal\_keep\_size".\). If an active walsender held the slot, PG first logs terminating process %d to release replication slot "rep1" \(0078l\). Compare the log lines with a private PG 18.3.
+  - 2026-12-02 \(done\): the checkpoint that invalidates a slot now logs ReportSlotInvalidation's LOG: invalidating obsolete replication slot "rep1", with DETAIL The slot's restart\_lsn %X/%X exceeds the limit by N bytes \(byte for 1\) and HINT You might need to increase "max\_slot\_wal\_keep\_size". N is the distance from the old restart\_lsn to the first byte the checkpoint keeps, as in PG. InvalidateWALRemoved now returns each slot with its old restart\_lsn. The goopg-only WARN "replication slot invalidated by retention" is gone; the summary line stays.
+  - tmp/avail-probe.sh: goopg and a private PG 18.3 print the same three lines \(slog's detail and hint attributes, rendered as DETAIL and HINT by tapnode\). The byte counts differ only because the PG cluster starts at a later segment; both equal the distance to the first kept segment.
+  - Tests: TestRetainInvalidatesByWholeSegments now checks the LOG, DETAIL and HINT \(and that nothing is logged when no slot is invalidated\); TestLogSlotInvalidationText checks the LSN format and the singular. 4 of 4 mutations caught.
+  - 019 \(limit sections only, both goopg-primary pairings\): goopg primary->PG standby passes 11 now \(11 -> 12 of 26\). all-goopg still fails 11, for another reason: its slot is invalidated at the "stability" CHECKPOINT before logstart \(checkpoint\_lsn 23068713, segment 22\), so the message is logged, but too early. With a PG standby the same slot had restart\_lsn 0/1600000 there and was invalidated only at the last CHECKPOINT. Filed as 0078n.
+  - Not rerun: the other 019 sections and the PG primary pairing, which this change cannot reach \(a goopg primary's checkpoint only\). Race: xlog clean.
+  Movement: yes — tap 019\_replslot\_limit assertions 45/78→46/78
 - [ ] **M0149-0078i — no "checkpoint complete: " log line**
   Kind: impl
   Parent: M0149-0078
@@ -17767,6 +17773,11 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: none proven yet. Found during 0078b: after PG's pg\_basebackup ran against a goopg primary, its pg\_basebackup\_N slot was still listed. PG drops a temporary slot when its session ends \(ReplicationSlotCleanup\). Prove which 019 assertion it changes before working on it.
+- [ ] **M0149-0078n — after a goopg standby catches up and stops, the slot's restart\_lsn is still far behind**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 11 \(all-goopg: the slot is invalidated at the CHECKPOINT before logstart, so the message comes too early\) ← after reconnect\(\) the slot's restart\_lsn is where the standby flushed, as with a PG standby \(1 link, proven by the 2026-12-02 0078h run: invalidated at segment 22 with a goopg standby, kept until segment 29 with a PG one\).
+  - The walsender moves restart\_lsn from each reply's flush position \(handleStandbyCopyData, AdvanceConfirmedFlushLSN\), and waitForCatchup waits for replay\_lsn in pg\_stat\_replication, which comes from the same reply. So either the goopg standby's flush position is behind its replay position, or a reply is lost or comes from a different session. Probe first: print restart\_lsn, pg\_stat\_replication and the standby's reply positions after each reconnect\(\) on goopg and PG standbys. May also explain all-goopg assertion 12 \(0078k, 0078l\).
 - [ ] **M0149-0078c — pg_stat_activity does not show the walsender**
   Kind: impl
   Parent: M0149-0078

@@ -133,7 +133,7 @@ func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
 	// write head, which is what upstream does — KeepLogSeg uses
 	// the current write position, not the checkpoint redo.
 	currentLSN := r.Writer.WrittenLSN()
-	var invalidated []string
+	var invalidated []InvalidatedSlot
 	if r.Slots != nil && r.MaxSlotKeepBytes > 0 {
 		// Pre-eviction warning sweep: any slot whose lag has
 		// crossed LagWarnFraction of the cap gets an INFO log so
@@ -150,22 +150,16 @@ func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
 		// invalidated (InvalidateObsoleteReplicationSlots,
 		// RS_INVAL_WAL_REMOVED). In whole segments, and wal_keep_size
 		// counts, as in PG. M0149-0078b.
-		invalidated, err = r.Slots.InvalidateWALRemoved(r.oldestKeptSegment(checkpointLSN, currentLSN) * uint64(r.Writer.SegmentSize()))
+		oldestLSN := r.oldestKeptSegment(checkpointLSN, currentLSN) * uint64(r.Writer.SegmentSize())
+		invalidated, err = r.Slots.InvalidateWALRemoved(oldestLSN)
 		if err != nil {
 			r.logger().Warn("wal retention: slot invalidation failed",
 				"event", EventSlotInvalidated, "err", err)
 			// Fall through — we still want to unlink whatever
 			// the unchanged slot horizon allows.
 		}
-		// Per-slot WARN for each freshly-invalidated slot so an
-		// alert can wake somebody up. The summary log below
-		// still names the full list, but a per-slot WARN-level
-		// event is what dashboards typically gate alarms on.
-		for _, name := range invalidated {
-			r.logger().Warn("replication slot invalidated by retention",
-				"event", EventSlotInvalidated, "slot", name,
-				"max_slot_wal_keep_bytes", r.MaxSlotKeepBytes,
-				"current_lsn", currentLSN)
+		for _, inv := range invalidated {
+			logSlotInvalidation(r.logger(), inv, oldestLSN)
 		}
 	}
 
@@ -216,7 +210,7 @@ func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
 			"keep_lsn", keepLSN,
 			"segments_removed", removed,
 			"segments_recycled", recycled,
-			"slots_invalidated", invalidated,
+			"slots_invalidated", invalidatedNames(invalidated),
 		)
 	}
 	return nil
@@ -319,4 +313,30 @@ func (r *SlotAwareRetainer) logger() *slog.Logger {
 		return r.Logger
 	}
 	return slog.Default()
+}
+
+// logSlotInvalidation is ReportSlotInvalidation (slot.c) for
+// RS_INVAL_WAL_REMOVED with no walsender to terminate: a LOG with the bytes
+// by which the slot's restart_lsn is behind oldestLSN, the first byte the
+// checkpoint keeps, and a hint to raise max_slot_wal_keep_size. M0149-0078h.
+func logSlotInvalidation(logger *slog.Logger, inv InvalidatedSlot, oldestLSN uint64) {
+	ex := oldestLSN - inv.RestartLSN
+	unit := "bytes"
+	if ex == 1 {
+		unit = "byte"
+	}
+	logger.Info(fmt.Sprintf("invalidating obsolete replication slot \"%s\"", inv.Name),
+		"detail", fmt.Sprintf("The slot's restart_lsn %X/%X exceeds the limit by %d %s.",
+			uint32(inv.RestartLSN>>32), uint32(inv.RestartLSN), ex, unit),
+		"hint", "You might need to increase \"max_slot_wal_keep_size\".",
+		"event", EventSlotInvalidated)
+}
+
+// invalidatedNames lists the names of invalidated slots for the summary log.
+func invalidatedNames(inv []InvalidatedSlot) []string {
+	names := make([]string, len(inv))
+	for i, s := range inv {
+		names[i] = s.Name
+	}
+	return names
 }

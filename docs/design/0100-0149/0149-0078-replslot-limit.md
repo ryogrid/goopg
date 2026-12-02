@@ -43,14 +43,15 @@ section is the same kind of server as the standby.
 
 ## Assertions passed (of 26)
 
-| pairing | first run | after 0078a | after 0078b | stops at (after 0078b) |
-|---|---|---|---|---|
-| all-goopg | 3 | 7 | 11 | fails 11 (0078h), 12 (0078k/l) and 13 (0078i); stops at 14 (0078j), before 17 (0078c) and before 21 (0078d) |
-| goopg primary → PG 18.3 standby | 3 | 7 | 12 | the same, but 12 passes |
-| PG 18.3 primary → goopg standby | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
+| pairing | first run | after 0078a | after 0078b | after 0078h | stops at (after 0078h) |
+|---|---|---|---|---|---|
+| all-goopg | 3 | 7 | 11 | 11 | fails 11 (0078n), 12 (0078k/l/n) and 13 (0078i); stops at 14 (0078j), before 17 (0078c) and before 21 (0078d) |
+| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | fails 13 (0078i); stops at 14 (0078j), before 17 and 21 |
+| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
 
-That was 28 of 78 at first, 36 after 0078a and 45 after 0078b. With a goopg primary, assertions 1 to 10 and 16 now
-pass. Assertion 15 has not run there yet.
+That was 28 of 78 at first, 36 after 0078a, 45 after 0078b and 46 after 0078h (the 0078h column reran only the two
+limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
+primary yet.
 
 ## The SIGSTOP step (0078g, owner: architecture)
 
@@ -120,3 +121,22 @@ Not ported (ledger): `max_slot_wal_keep_size = 0` is still no limit for the reta
 view ignores the WAL summarizer's kept LSN; there is no `invalidation_reason` column. Filed as children: the log lines
 (0078h, 0078i), the record from `pg_create_physical_replication_slot` (0078j), the early volume checkpoint (0078k), the
 walsender of an invalidated slot (0078l) and temporary slots that outlive their session (0078m).
+
+## The invalidation message (0078h)
+
+PG's checkpoint logs each slot it invalidates (`ReportSlotInvalidation`, slot.c):
+
+```
+LOG:  invalidating obsolete replication slot "rep1"
+DETAIL:  The slot's restart_lsn 0/1600000 exceeds the limit by 1048576 bytes.
+HINT:  You might need to increase "max_slot_wal_keep_size".
+```
+
+The byte count is the first byte the checkpoint keeps minus the slot's old `restart_lsn`, singular for one byte.
+`Slots.InvalidateWALRemoved` now returns each slot with the `restart_lsn` it had, and `SlotAwareRetainer.Retain` logs
+the message at INFO (LOG) with `detail` and `hint` attributes, which the tapnode log reader renders as PG's lines. The
+goopg-only WARN per slot is gone; the retention summary line stays (ledger).
+
+With a goopg standby, 019 still misses the message: the slot is invalidated one CHECKPOINT early, before the test starts
+watching the log. After the last `reconnect()` the slot's `restart_lsn` is still more than six segments behind, where
+a PG standby leaves it at the current segment (0078n).

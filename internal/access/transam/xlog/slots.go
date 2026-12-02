@@ -634,14 +634,15 @@ func (s *Slots) AdvanceCatalogXmin(name string, xid uint64) error {
 // oldestLSN, the first byte of the oldest segment the checkpoint keeps, is
 // invalidated, and its restart_lsn becomes InvalidXLogRecPtr
 // (InvalidatePossiblyObsoleteSlot). A slot that reserves no WAL is left alone.
-// It returns the names of the slots it invalidated. M0149-0078b.
+// It returns the slots it invalidated, with the restart_lsn each had, for the
+// caller's log (ReportSlotInvalidation). M0149-0078b, M0149-0078h.
 //
-// Not ported (deferral ledger): PG also terminates a walsender that holds
-// the slot and logs "invalidating obsolete replication slot".
-func (s *Slots) InvalidateWALRemoved(oldestLSN uint64) ([]string, error) {
+// Not ported (M0149-0078l): PG also terminates a walsender that holds the
+// slot.
+func (s *Slots) InvalidateWALRemoved(oldestLSN uint64) ([]InvalidatedSlot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var invalidated []string
+	var invalidated []InvalidatedSlot
 	for _, slot := range s.m {
 		if slot.Invalidated || slot.RestartLSN == 0 || slot.RestartLSN >= oldestLSN {
 			continue
@@ -655,10 +656,17 @@ func (s *Slots) InvalidateWALRemoved(oldestLSN uint64) ([]string, error) {
 			slot.Invalidated, slot.RestartLSN = false, restart
 			return invalidated, err
 		}
-		invalidated = append(invalidated, slot.Name)
+		invalidated = append(invalidated, InvalidatedSlot{Name: slot.Name, RestartLSN: restart})
 	}
-	sort.Strings(invalidated)
+	sort.Slice(invalidated, func(i, j int) bool { return invalidated[i].Name < invalidated[j].Name })
 	return invalidated, nil
+}
+
+// InvalidatedSlot is a slot that InvalidateWALRemoved has just invalidated,
+// with the restart_lsn it had: ReportSlotInvalidation (slot.c) reports it.
+type InvalidatedSlot struct {
+	Name       string
+	RestartLSN uint64
 }
 
 // validSlotName mirrors upstream's check in
