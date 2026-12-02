@@ -43,14 +43,14 @@ section is the same kind of server as the standby.
 
 ## Assertions passed (of 26)
 
-| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | stops at (after 0078i) |
-|---|---|---|---|---|---|---|
-| all-goopg | 3 | 7 | 11 | 11 | 12 | fails 11 (0078n) and 12 (0078k/l/n); stops at 14 (0078j), before 17 (0078c) and before 21 (0078d) |
-| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | stops at 14 (0078j), before 17 and 21 |
-| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
+| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | stops at (after 0078j) |
+|---|---|---|---|---|---|---|---|
+| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | fails 11 (0078n), 12 (0078k/l/n) and 15 (0078o, 0078e); stops before 17 (0078c) and before 21 (0078d) |
+| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | fails 15 (0078o); stops before 17 and 21 |
+| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
 
-That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h and 48 after 0078i (the 0078h and 0078i
-columns reran only the two limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
+That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i and 50 after 0078j (the
+last three columns reran only the two limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
 primary yet.
 
 ## The SIGSTOP step (0078g, owner: architecture)
@@ -161,3 +161,20 @@ moving estimate, and the record and redo positions written to pg_control.
 `tmp/ckptlog-probe.sh` runs the same steps on goopg and a private PG 18.3; the lines match field for field. Fields
 goopg does not measure print 0: SLRU buffers, added WAL files and the sync-file statistics. Restartpoints still log
 goopg's own lines. Both are in the ledger.
+
+## Slot functions as FROM items (0078j)
+
+`SELECT pg_walfile_name(lsn) FROM pg_create_physical_replication_slot('s2', true)` failed with "column "lsn" does not
+exist", although `SELECT *` from the same call worked. goopg resolves a FROM item's columns twice: the analyzer checks
+column references against its own table of function result columns, then the planner builds the scan
+(`planRecordFuncScan`, M0149-0060). The slot-creation functions were in the planner's table only. Both
+`pg_create_physical_replication_slot` and `pg_create_logical_replication_slot` are now in the analyzer's too, with PG's
+OUT parameters (`slot_name name`, `lsn pg_lsn`) and alias lists. `TestPort_PhysicalSlotReservesOnlyOnRequest` checks
+the forms on goopg and PG 18.3.
+
+The two tables are a sibling pair that must agree; PG has one source, the function's OUT parameters in pg_proc, which
+goopg's pg_proc seed also has (ledger). In the select list goopg still types the call as text, not record (ledger,
+2026-08-10).
+
+Assertion 15 now runs with a goopg primary and fails: the primary accepts START_REPLICATION on the invalidated slot
+instead of refusing it with PG's "can no longer access replication slot" error (0078o).

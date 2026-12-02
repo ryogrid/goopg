@@ -17759,11 +17759,16 @@ verify each at HEAD when the task starts.
   - Tests: checkpoint\_log\_test.go \(the flags, the text, and a real checkpoint with a counting pool and retainer, then log\_checkpoints = off\). 6 of 6 mutations caught.
   - 019 limit sections: assertion 13 passes in both goopg-primary pairings now \(all-goopg 10 -> 11, goopg primary->PG standby 12 -> 13\). Both still stop at 14 \(0078j\).
   Movement: yes — tap 019\_replslot\_limit assertions 46/78→48/78
-- [ ] **M0149-0078j — pg_create_physical_replication_slot returns text, not a record**
+- [x] **M0149-0078j — pg_create_physical_replication_slot returns text, not a record**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 stops at assertion 14 \(both goopg-primary pairings\): SELECT pg\_walfile\_name\(lsn\) FROM pg\_create\_physical\_replication\_slot\('s2', true\) has no column lsn ← the function returns the record \(slot\_name name, lsn pg\_lsn\) as in PG \(1 link, proven by the 2026-12-02 run after 0078b\).
   - Check the other slot functions that return records \(pg\_create\_logical\_replication\_slot, pg\_replication\_slot\_advance, pg\_copy\_\*\) in the FROM clause and in the select list. Compare with a private PG 18.3.
+  - 2026-12-02 \(done\): the cause was narrower than the title. In FROM, the planner already scanned the function as a record \(planRecordFuncScan, M0149-0060\), so SELECT \* worked; but the analyzer, which resolves column names first, has its own table of function result columns, and the two slot-creation functions were missing from it. So any named column \(lsn, slot\_name, an alias list\) failed with "column does not exist". Both are now in the analyzer table, with PG's names and types \(slot\_name name, lsn pg\_lsn\).
+  - tmp/rec-probe.sh: goopg and a private PG 18.3 now agree on the FROM forms: 019's own query, named columns, IS NULL on lsn, pg\_typeof, the logical function. Still different, not on 019's path: in the select list the function is typed unknown, not record, so \(f\(\)\).lsn fails \(already ledgered, row of 2026-08-10\); pg\_copy\_physical\_replication\_slot and pg\_copy\_logical\_replication\_slot are refused in FROM \(ledger\).
+  - Test: TestPort\_PhysicalSlotReservesOnlyOnRequest \(goopg and PG 18.3\) now also checks named and typed columns, 019's pg\_walfile\_name\(lsn\) and an alias list. It fails when the analyzer entry is removed.
+  - 019 limit sections: assertion 14 passes in both goopg-primary pairings \(all-goopg 11 -> 12, goopg primary->PG standby 13 -> 14\). Both now reach 15 and fail it: filed as 0078o.
+  Movement: yes — tap 019\_replslot\_limit assertions 48/78→50/78
 - [ ] **M0149-0078k — the volume checkpoint fires one segment early**
   Kind: impl
   Parent: M0149-0078
@@ -17783,6 +17788,11 @@ verify each at HEAD when the task starts.
   Parent: M0149-0078
   - Path-to-TAP: 019 assertion 11 \(all-goopg: the slot is invalidated at the CHECKPOINT before logstart, so the message comes too early\) ← after reconnect\(\) the slot's restart\_lsn is where the standby flushed, as with a PG standby \(1 link, proven by the 2026-12-02 0078h run: invalidated at segment 22 with a goopg standby, kept until segment 29 with a PG one\).
   - The walsender moves restart\_lsn from each reply's flush position \(handleStandbyCopyData, AdvanceConfirmedFlushLSN\), and waitForCatchup waits for replay\_lsn in pg\_stat\_replication, which comes from the same reply. So either the goopg standby's flush position is behind its replay position, or a reply is lost or comes from a different session. Probe first: print restart\_lsn, pg\_stat\_replication and the standby's reply positions after each reconnect\(\) on goopg and PG standbys. May also explain all-goopg assertion 12 \(0078k, 0078l\).
+- [ ] **M0149-0078o — a goopg primary lets a standby stream from an invalidated slot**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 15 \(both goopg-primary pairings: the standby never logs This replication slot has been invalidated due to "wal\_removed".\) ← START\_REPLICATION on an invalidated slot fails as in PG \(1 link, proven by the 2026-12-02 0078j run: the PG 18.3 standby's START\_REPLICATION on rep1 was not refused and hung about 3 minutes, until the primary stopped\).
+  - PG 18 \(StartReplication and StartLogicalReplication, walsender.c, ReplicationSlotAcquire with error\_if\_invalid; RaiseSlotInvalidationError, slot.c\): ERROR 55000 can no longer access replication slot "rep1", DETAIL This replication slot has been invalidated due to "wal\_removed". goopg's replyStartReplication acquires the slot without looking at Invalidated. Check the SQL functions that acquire a slot too \(pg\_replication\_slot\_advance, pg\_logical\_slot\_get\_changes\), and how goopg sends a DETAIL on the replication protocol. With a goopg standby, 15 also needs 0078e. Compare with a private PG 18.3 primary.
 - [ ] **M0149-0078c — pg_stat_activity does not show the walsender**
   Kind: impl
   Parent: M0149-0078

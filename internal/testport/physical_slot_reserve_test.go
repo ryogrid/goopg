@@ -10,7 +10,9 @@ import (
 // on PG 18.3: a physical slot has no restart_lsn or wal_status until it
 // reserves WAL, and safe_wal_size is NULL exactly while
 // max_slot_wal_keep_size is negative, also after a reload and a restart.
-// (M0149-0078a; recovery/t/019_replslot_limit.pl, assertion 1.)
+// Its OUT parameters are also usable as columns in FROM.
+// (M0149-0078a, M0149-0078j; recovery/t/019_replslot_limit.pl, assertions 1
+// and 14.)
 func TestPort_PhysicalSlotReservesOnlyOnRequest(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping cross-server slot test in short mode")
@@ -63,6 +65,20 @@ func TestPort_PhysicalSlotReservesOnlyOnRequest(t *testing.T) {
 				t.Fatal("safe_wal_size stayed set without a limit")
 			}
 			check("unlimited again", unlimited)
+
+			// In FROM, the function's OUT parameters are columns that can be
+			// named, typed and renamed: 019 assertion 14 runs
+			// SELECT pg_walfile_name(lsn) FROM pg_create_physical_replication_slot('s2', true).
+			// M0149-0078j.
+			for _, q := range []struct{ sql, want string }{
+				{"SELECT slot_name, lsn IS NULL, pg_typeof(slot_name), pg_typeof(lsn) FROM pg_create_physical_replication_slot('s_from')", "s_from|t|name|pg_lsn"},
+				{"SELECT length(pg_walfile_name(lsn)) FROM pg_create_physical_replication_slot('s_wf', true)", "24"},
+				{"SELECT r.n FROM pg_create_physical_replication_slot('s_al', true) AS r(n, l) WHERE l IS NOT NULL", "s_al"},
+			} {
+				if got := node.SafePSQL("postgres", q.sql); got != q.want {
+					t.Errorf("%s: %q, want %q", q.sql, got, q.want)
+				}
+			}
 		})
 	}
 }
