@@ -890,6 +890,11 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 				rt.Checkpointer.SetCompletionTarget(f)
 			}
 		}
+		// log_checkpoints (PGC_SIGHUP): the checkpoint starting/complete
+		// lines (LogCheckpointStart/End). M0149-0078i.
+		if v, ok := registry.Get("log_checkpoints"); ok {
+			rt.Checkpointer.SetLogCheckpoints(v.Display() == "on")
+		}
 		if v, ok := registry.Get("full_page_writes"); ok && rt.Pool != nil {
 			want := v.Display() == "on"
 			if want != rt.Pool.FullPageWrites() {

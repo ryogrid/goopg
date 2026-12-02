@@ -32,6 +32,7 @@ package xlog
 import (
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 )
 
 // Retainer is the seam the Checkpointer calls after a checkpoint
@@ -51,6 +52,9 @@ type Retainer interface {
 // max_slot_wal_keep_size, then remove every segment that's no longer
 // needed by either crash recovery or any live slot.
 type SlotAwareRetainer struct {
+	// lastRemoved and lastRecycled are the last Retain's segment counts
+	// (LastRetainCounts). M0149-0078i.
+	lastRemoved, lastRecycled atomic.Int64
 	// Writer is the WAL writer whose pg_wal/ directory is being
 	// pruned. Required.
 	Writer *Writer
@@ -113,6 +117,8 @@ func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
 	if r == nil || r.Writer == nil || checkpointLSN == 0 {
 		return nil
 	}
+	r.lastRemoved.Store(0)
+	r.lastRecycled.Store(0)
 	if r.Settings != nil {
 		// The checkpointer is the only caller, so these fields are not
 		// read concurrently. A non-positive limit keeps the existing
@@ -202,6 +208,8 @@ func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
 	if err != nil {
 		return fmt.Errorf("wal retention: remove old segments: %w", err)
 	}
+	r.lastRemoved.Store(int64(removed))
+	r.lastRecycled.Store(int64(recycled))
 
 	if removed > 0 || recycled > 0 || len(invalidated) > 0 {
 		r.logger().Info("wal retention: pruned",
@@ -339,4 +347,11 @@ func invalidatedNames(inv []InvalidatedSlot) []string {
 		names[i] = s.Name
 	}
 	return names
+}
+
+// LastRetainCounts reports the segments the last Retain removed and recycled,
+// for the checkpoint complete log line (CheckpointStats.ckpt_segs_removed
+// and ckpt_segs_recycled). M0149-0078i.
+func (r *SlotAwareRetainer) LastRetainCounts() (removed, recycled int) {
+	return int(r.lastRemoved.Load()), int(r.lastRecycled.Load())
 }

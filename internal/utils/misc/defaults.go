@@ -1617,9 +1617,9 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeServer | ScopeSession,
 		CheckFn: checkLogConnections,
 	}))
-	// log_checkpoints (PGC_SIGHUP, default on since PG 15) is accepted so a
-	// postgresql.conf that sets it loads; goopg's checkpointer logs its
-	// checkpoints regardless. M0149-0015.
+	// log_checkpoints (PGC_SIGHUP, default on since PG 15): the checkpointer's
+	// "checkpoint starting:" and "checkpoint complete:" lines, applied at
+	// start and on every reload. M0149-0015, M0149-0078i.
 	r.MustRegister(NewVariable(Variable{
 		Name: "log_checkpoints", Type: TypeBool, BootVal: "on",
 		Context: ContextSigHup,

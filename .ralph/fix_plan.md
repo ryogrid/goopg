@@ -17749,11 +17749,16 @@ verify each at HEAD when the task starts.
   - 019 \(limit sections only, both goopg-primary pairings\): goopg primary->PG standby passes 11 now \(11 -> 12 of 26\). all-goopg still fails 11, for another reason: its slot is invalidated at the "stability" CHECKPOINT before logstart \(checkpoint\_lsn 23068713, segment 22\), so the message is logged, but too early. With a PG standby the same slot had restart\_lsn 0/1600000 there and was invalidated only at the last CHECKPOINT. Filed as 0078n.
   - Not rerun: the other 019 sections and the PG primary pairing, which this change cannot reach \(a goopg primary's checkpoint only\). Race: xlog clean.
   Movement: yes — tap 019\_replslot\_limit assertions 45/78→46/78
-- [ ] **M0149-0078i — no "checkpoint complete: " log line**
+- [x] **M0149-0078i — no "checkpoint complete: " log line**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 assertion 13 \(both goopg-primary pairings: not logged\) ← a checkpoint logs PG's "checkpoint complete: " line \(1 link, proven by the 2026-12-02 run after 0078b\).
   - PG logs it when log\_checkpoints is on \(the PG 18 default\), from LogCheckpointEnd \(xlog.c\), with the buffers, WAL file and timing fields. Check the "checkpoint starting: " line and the restartpoint lines too. Compare with a private PG 18.3.
+  - 2026-12-02 \(done\): ported LogCheckpointStart and LogCheckpointEnd \(xlog.c\) for checkpoints. "checkpoint starting:" lists the request flags in PG's order: the CHECKPOINT command logs immediate force wait, shutdown logs shutdown immediate, end of recovery logs end-of-recovery immediate wait, the timeout logs time, max\_wal\_size logs wal and a request logs force. "checkpoint complete:" has PG's text and fields: buffers written \(the pool's checkpoint write counter, as a delta\) and their share of NBuffers, removed and recycled WAL files \(SlotAwareRetainer.LastRetainCounts\), write, sync and total times, distance and estimate in kB, lsn and redo lsn. Both lines follow log\_checkpoints, at start and on every reload; before, goopg logged its own "checkpoint start" and "checkpoint complete" lines whatever the setting.
+  - tmp/ckptlog-probe.sh: goopg and a private PG 18.3 print the same lines, field for field. lsn and redo lsn equal pg\_control\_checkpoint\(\), and log\_checkpoints = off silences both servers. Zero in goopg, nonzero in PG: SLRU buffers, WAL files added, sync files, longest and average \(ledger\). Restartpoints still log goopg's own lines \(ledger\).
+  - Tests: checkpoint\_log\_test.go \(the flags, the text, and a real checkpoint with a counting pool and retainer, then log\_checkpoints = off\). 6 of 6 mutations caught.
+  - 019 limit sections: assertion 13 passes in both goopg-primary pairings now \(all-goopg 10 -> 11, goopg primary->PG standby 12 -> 13\). Both still stop at 14 \(0078j\).
+  Movement: yes — tap 019\_replslot\_limit assertions 46/78→48/78
 - [ ] **M0149-0078j — pg_create_physical_replication_slot returns text, not a record**
   Kind: impl
   Parent: M0149-0078

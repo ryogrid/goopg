@@ -43,14 +43,14 @@ section is the same kind of server as the standby.
 
 ## Assertions passed (of 26)
 
-| pairing | first run | after 0078a | after 0078b | after 0078h | stops at (after 0078h) |
-|---|---|---|---|---|---|
-| all-goopg | 3 | 7 | 11 | 11 | fails 11 (0078n), 12 (0078k/l/n) and 13 (0078i); stops at 14 (0078j), before 17 (0078c) and before 21 (0078d) |
-| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | fails 13 (0078i); stops at 14 (0078j), before 17 and 21 |
-| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
+| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | stops at (after 0078i) |
+|---|---|---|---|---|---|---|
+| all-goopg | 3 | 7 | 11 | 11 | 12 | fails 11 (0078n) and 12 (0078k/l/n); stops at 14 (0078j), before 17 (0078c) and before 21 (0078d) |
+| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | stops at 14 (0078j), before 17 and 21 |
+| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
 
-That was 28 of 78 at first, 36 after 0078a, 45 after 0078b and 46 after 0078h (the 0078h column reran only the two
-limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
+That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h and 48 after 0078i (the 0078h and 0078i
+columns reran only the two limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
 primary yet.
 
 ## The SIGSTOP step (0078g, owner: architecture)
@@ -140,3 +140,24 @@ goopg-only WARN per slot is gone; the retention summary line stays (ledger).
 With a goopg standby, 019 still misses the message: the slot is invalidated one CHECKPOINT early, before the test starts
 watching the log. After the last `reconnect()` the slot's `restart_lsn` is still more than six segments behind, where
 a PG standby leaves it at the current segment (0078n).
+
+## Checkpoint log lines (0078i)
+
+`LogCheckpointStart` and `LogCheckpointEnd` (xlog.c) are ported for checkpoints, behind `log_checkpoints` (default on,
+applied at start and on every reload):
+
+```
+checkpoint starting: immediate force wait
+checkpoint complete: wrote 258 buffers (1.6%), wrote 0 SLRU buffers; 0 WAL file(s) added, 1 removed, 2 recycled; write=0.008 s, sync=0.085 s, total=0.112 s; sync files=0, longest=0.000 s, average=0.000 s; distance=0 kB, estimate=0 kB; lsn=0/44A9D8, redo lsn=0/44A980
+```
+
+The flags come from the request, as PG's callers set them: the `CHECKPOINT` command is `immediate force wait`
+(utility.c), shutdown `shutdown immediate`, end of recovery `end-of-recovery immediate wait`, the timeout `time`,
+`max_wal_size` `wal`, and a plain request `force`. The complete line counts the buffers the pool's checkpoint flush
+wrote (a delta of its running counter, against `Capacity()` as NBuffers), the WAL files the retainer removed and
+recycled, the flush (`write`), data-file sync (`sync`) and whole-checkpoint times, the last redo distance and the
+moving estimate, and the record and redo positions written to pg_control.
+
+`tmp/ckptlog-probe.sh` runs the same steps on goopg and a private PG 18.3; the lines match field for field. Fields
+goopg does not measure print 0: SLRU buffers, added WAL files and the sync-file statistics. Restartpoints still log
+goopg's own lines. Both are in the ledger.

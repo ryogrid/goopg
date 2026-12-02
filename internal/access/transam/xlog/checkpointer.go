@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -360,6 +361,11 @@ type Checkpointer struct {
 	distMu                     sync.Mutex
 	priorRedoLSN               uint64
 	checkPointDistanceEstimate float64
+	// prevCheckPointDistance is PrevCheckPointDistance: the last cycle's
+	// redo distance, printed by LogCheckpointEnd. distMu.
+	prevCheckPointDistance float64
+	// logCheckpoints is log_checkpoints (default on). M0149-0078i.
+	logCheckpoints atomic.Bool
 
 	// runMu makes checkpoints one at a time, as PG's single checkpointer
 	// process does: the timer and volume triggers, SQL CHECKPOINT, base
@@ -456,6 +462,7 @@ func NewCheckpointer(flusher DirtyPageFlusher, wal checkpointWAL, cfg Checkpoint
 		requestC:      make(chan struct{}, 1),
 	}
 	c.statsResetAt.Store(time.Now().UnixNano())
+	c.logCheckpoints.Store(true) // log_checkpoints defaults to on (PG 15+)
 	return c
 }
 
@@ -508,6 +515,7 @@ func (c *Checkpointer) updateCheckPointDistanceEstimate(redoLSN uint64) {
 // addCheckPointDistanceLocked folds one cycle's redo distance into the
 // estimate (UpdateCheckPointDistanceEstimate's body). distMu held.
 func (c *Checkpointer) addCheckPointDistanceLocked(nbytes float64) {
+	c.prevCheckPointDistance = nbytes // PrevCheckPointDistance
 	if c.checkPointDistanceEstimate < nbytes {
 		c.checkPointDistanceEstimate = nbytes
 	} else {
@@ -683,7 +691,7 @@ func (c *Checkpointer) Run(ctx context.Context) error {
 			// RequestCheckpoint: a forced, spread checkpoint — PG's
 			// CHECKPOINT_FORCE without IMMEDIATE. No idle skip (FORCE);
 			// counted as requested, not timed.
-			if err := c.runCheckpointOpts(ctx, checkpointOpts{spread: true}); err != nil {
+			if err := c.runCheckpointOpts(ctx, checkpointOpts{spread: true, force: true}); err != nil {
 				c.cfg.Logger.Warn("requested checkpoint failed", "err", err)
 			}
 		case <-timer.C:
@@ -698,7 +706,7 @@ func (c *Checkpointer) Run(ctx context.Context) error {
 					continue
 				}
 			}
-			if err := c.runCheckpoint(ctx, true, false); err != nil {
+			if err := c.runCheckpointOpts(ctx, checkpointOpts{spread: true, timed: true}); err != nil {
 				c.cfg.Logger.Warn("checkpoint failed", "err", err)
 			}
 			if !timer.Stop() {
@@ -715,7 +723,7 @@ func (c *Checkpointer) Run(ctx context.Context) error {
 			// Volume-triggered checkpoints run at IMMEDIATE
 			// speed: max_wal_size is a backpressure signal,
 			// not a cadence knob.
-			if err := c.runCheckpoint(ctx, false, false); err != nil {
+			if err := c.runCheckpointOpts(ctx, checkpointOpts{causeXLog: true}); err != nil {
 				c.cfg.Logger.Warn("volume-triggered checkpoint failed", "err", err)
 			}
 		}
@@ -846,7 +854,8 @@ func (c *Checkpointer) elapsedSegmentsNeeded() uint64 {
 func (c *Checkpointer) CheckpointNow() error {
 	c.announceImmediate()
 	defer c.pendingImmediate.Add(-1)
-	return c.runCheckpointOpts(context.Background(), checkpointOpts{})
+	// The CHECKPOINT command's flags (utility.c): IMMEDIATE | WAIT | FORCE.
+	return c.runCheckpointOpts(context.Background(), checkpointOpts{immediate: true, force: true, wait: true})
 }
 
 // RequestCheckpoint asks for a forced checkpoint without waiting for it —
@@ -878,7 +887,7 @@ func (c *Checkpointer) RequestCheckpoint() bool {
 func (c *Checkpointer) CheckpointEndOfRecovery(prevTLI uint32) error {
 	c.announceImmediate()
 	defer c.pendingImmediate.Add(-1)
-	return c.runCheckpointOpts(context.Background(), checkpointOpts{endOfRecovery: true, prevTLI: prevTLI})
+	return c.runCheckpointOpts(context.Background(), checkpointOpts{endOfRecovery: true, prevTLI: prevTLI, immediate: true, wait: true})
 }
 
 // announceImmediate registers a waiter for an IMMEDIATE checkpoint and
@@ -905,7 +914,7 @@ func (c *Checkpointer) announceImmediate() {
 func (c *Checkpointer) CheckpointShutdown() error {
 	c.announceImmediate()
 	defer c.pendingImmediate.Add(-1)
-	return c.runCheckpointOpts(context.Background(), checkpointOpts{shutdown: true})
+	return c.runCheckpointOpts(context.Background(), checkpointOpts{shutdown: true, immediate: true})
 }
 
 // SetRecoveryMode makes checkpoints flush received data without appending a
@@ -1011,7 +1020,7 @@ func (c *Checkpointer) nextMultiXact() (next, nextOffset, oldest uint32) {
 }
 
 func (c *Checkpointer) runCheckpoint(ctx context.Context, spread, shutdown bool) error {
-	return c.runCheckpointOpts(ctx, checkpointOpts{spread: spread, shutdown: shutdown, timed: spread})
+	return c.runCheckpointOpts(ctx, checkpointOpts{spread: spread, shutdown: shutdown, timed: spread, immediate: shutdown})
 }
 
 // checkpointOpts are the checkpoint request flags runCheckpointOpts acts on.
@@ -1026,6 +1035,33 @@ type checkpointOpts struct {
 	// it marks the timeline change; the cluster stays in production.
 	endOfRecovery bool
 	prevTLI       uint32
+	// The rest are the request flags LogCheckpointStart prints (xlog.c):
+	// CHECKPOINT_IMMEDIATE, CHECKPOINT_FORCE, CHECKPOINT_WAIT and
+	// CHECKPOINT_CAUSE_XLOG (timed is CHECKPOINT_CAUSE_TIME). They do not
+	// change what the checkpoint does. M0149-0078i.
+	immediate, force, wait, causeXLog bool
+}
+
+// logFlags is LogCheckpointStart's flag list, in its order.
+func (o checkpointOpts) logFlags() string {
+	var b strings.Builder
+	for _, f := range []struct {
+		on   bool
+		name string
+	}{
+		{o.shutdown, " shutdown"},
+		{o.endOfRecovery, " end-of-recovery"},
+		{o.immediate, " immediate"},
+		{o.force, " force"},
+		{o.wait, " wait"},
+		{o.causeXLog, " wal"},
+		{o.timed, " time"},
+	} {
+		if f.on {
+			b.WriteString(f.name)
+		}
+	}
+	return b.String()
 }
 
 // runCheckpointOpts runs one checkpoint, serialised with every other one
@@ -1050,13 +1086,15 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 		return c.runRecoveryFlush(ctx, shutdown)
 	}
 	start := time.Now()
-	checkpointType := "requested"
-	if o.timed {
-		checkpointType = "scheduled"
+	// LogCheckpointStart (xlog.c), when log_checkpoints is on.
+	if c.logCheckpoints.Load() {
+		c.cfg.Logger.Info("checkpoint starting:" + o.logFlags())
 	}
-	// M0057-0001: log checkpoint start so benchmark runs can confirm
-	// whether the checkpointer fires mid-measurement.
-	c.cfg.Logger.Info("checkpoint start", "type", checkpointType)
+	var bufsBefore int64
+	wc, countsWrites := c.flusher.(checkpointWriteCounter)
+	if countsWrites {
+		bufsBefore = wc.CheckpointWrittenCount()
+	}
 	pacer := c.buildPacer(ctx, spread, start)
 
 	// perf-optimize3-dash/03: compute AND PUBLISH the redo pointer BEFORE
@@ -1148,11 +1186,13 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 	// `FlushAllPaced` and the next OS-level flush could rewind the
 	// data files even though WAL replay would believe those records
 	// are already applied.
+	syncStart := time.Now()
 	if ds, ok := c.flusher.(dataFileSyncer); ok {
 		if err := ds.SyncAllDataFiles(); err != nil {
 			return fmt.Errorf("sync data files: %w", err)
 		}
 	}
+	syncEnd := time.Now()
 	c.writeTimeMs.Add(time.Since(flushStart).Milliseconds())
 	// CheckPointGuts → CheckPointTwoPhase(checkPointRedo): prepared
 	// transactions whose PREPARE record precedes the redo point get their
@@ -1385,14 +1425,82 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 			c.cfg.Logger.Warn("post-checkpoint subtrans truncation failed", "err", err)
 		}
 	}
-	// M0057-0001: log checkpoint complete so benchmark runs can see
-	// when the checkpointer finishes and whether it was mid-benchmark.
-	c.cfg.Logger.Info("checkpoint complete",
-		"type", checkpointType,
-		"lsn", endLSN,
-		"elapsed_ms", time.Since(start).Milliseconds())
+	// LogCheckpointEnd (xlog.c), when log_checkpoints is on.
+	if c.logCheckpoints.Load() {
+		st := checkpointLogStats{
+			write: syncStart.Sub(flushStart), sync: syncEnd.Sub(syncStart), total: time.Since(start),
+			lsn: startLSN - 1, redo: redoLSN0,
+		}
+		if countsWrites {
+			st.bufsWritten = wc.CheckpointWrittenCount() - bufsBefore
+			st.nBuffers = wc.Capacity()
+		}
+		if rc, ok := c.retainer.(retainCounter); ok && c.retainer != nil {
+			st.segsRemoved, st.segsRecycled = rc.LastRetainCounts()
+		}
+		c.distMu.Lock()
+		st.distance, st.estimate = c.prevCheckPointDistance, c.checkPointDistanceEstimate
+		c.distMu.Unlock()
+		c.cfg.Logger.Info(formatCheckpointComplete(false, st))
+	}
 	return nil
 }
+
+// checkpointWriteCounter is implemented by *storage.Pool: the running count
+// of buffers its checkpoint flushes have written, and NBuffers.
+type checkpointWriteCounter interface {
+	CheckpointWrittenCount() int64
+	Capacity() int
+}
+
+// retainCounter reports the WAL segments the last Retain removed and
+// recycled (CheckpointStats.ckpt_segs_removed / ckpt_segs_recycled).
+type retainCounter interface {
+	LastRetainCounts() (removed, recycled int)
+}
+
+// checkpointLogStats is the part of PG's CheckpointStats that
+// LogCheckpointEnd prints and goopg measures.
+type checkpointLogStats struct {
+	bufsWritten               int64
+	nBuffers                  int
+	segsRemoved, segsRecycled int
+	write, sync, total        time.Duration
+	distance, estimate        float64
+	lsn, redo                 uint64
+}
+
+// formatCheckpointComplete is LogCheckpointEnd's message. goopg does not
+// count SLRU buffers, added WAL files or synced files yet: those print 0
+// (deferral ledger, M0149-0078i).
+func formatCheckpointComplete(restartpoint bool, st checkpointLogStats) string {
+	secs := func(d time.Duration) string {
+		ms := d.Milliseconds()
+		return fmt.Sprintf("%d.%03d", ms/1000, ms%1000)
+	}
+	pct := 0.0
+	if st.nBuffers > 0 {
+		pct = float64(st.bufsWritten) * 100 / float64(st.nBuffers)
+	}
+	kind := "checkpoint"
+	if restartpoint {
+		kind = "restartpoint"
+	}
+	return fmt.Sprintf("%s complete: wrote %d buffers (%.1f%%), "+
+		"wrote %d SLRU buffers; %d WAL file(s) added, "+
+		"%d removed, %d recycled; write=%s s, "+
+		"sync=%s s, total=%s s; sync files=%d, "+
+		"longest=%s s, average=%s s; distance=%d kB, "+
+		"estimate=%d kB; lsn=%X/%X, redo lsn=%X/%X",
+		kind, st.bufsWritten, pct, 0, 0, st.segsRemoved, st.segsRecycled,
+		secs(st.write), secs(st.sync), secs(st.total), 0, secs(0), secs(0),
+		int(st.distance/1024.0), int(st.estimate/1024.0),
+		uint32(st.lsn>>32), uint32(st.lsn), uint32(st.redo>>32), uint32(st.redo))
+}
+
+// SetLogCheckpoints applies log_checkpoints (PGC_SIGHUP), at start and on
+// every reload. M0149-0078i.
+func (c *Checkpointer) SetLogCheckpoints(on bool) { c.logCheckpoints.Store(on) }
 
 // runRecoveryFlush is the standby counterpart to a checkpoint — PG's
 // CreateRestartPoint.  It preserves the durability ordering needed for
