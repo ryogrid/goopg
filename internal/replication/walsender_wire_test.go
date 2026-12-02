@@ -465,9 +465,10 @@ func TestReplicationCreateLogicalSlotOptionsListMultiple(t *testing.T) {
 	conn, r, w := dialLogicalReplication(t, addr)
 	defer conn.Close()
 
-	// Multi-option success path: SNAPSHOT + TWO_PHASE are both no-ops
-	// but the parser must accept the combination.
-	sendQuery(t, w, `CREATE_REPLICATION_SLOT "sub_multi" LOGICAL pgoutput (SNAPSHOT 'use', TWO_PHASE)`)
+	// Multi-option success path: the parser must accept the combination.
+	// SNAPSHOT 'nothing', since 'use' needs a transaction block
+	// (M0149-0069a1).
+	sendQuery(t, w, `CREATE_REPLICATION_SLOT "sub_multi" LOGICAL pgoutput (SNAPSHOT 'nothing', TWO_PHASE)`)
 	frames := readUntilReadyForQuery(t, r)
 	if frames[0].Type != libpq.MsgRowDescription {
 		t.Fatalf("multi-option first frame = %c, want T", frames[0].Type)

@@ -210,3 +210,62 @@ LSN and drops the slot when the sync ends (PG: `ReplicationSlotDropAtPubNode`).
 0069a1 must land first. Without it, a goopg publisher would take the copy's
 snapshot at COPY time, after the consistent point, and the copy would hold
 commits the stream also sends.
+
+### 0069a1, done 2026\-12\-03
+
+The goopg walsender now honours `SNAPSHOT 'use'` and checks `SNAPSHOT
+'export'`. It also covers a PG 18.3 subscriber's table sync against a goopg
+publisher, which always sends `SNAPSHOT 'use'`.
+
+- **Preconditions** (`replication/txn_session.go`, `snapshotActionError`).
+  They use walsender.c's order and texts, SQLSTATE XX000 (a bare `ereport`).
+  They run once the slot name is known to be free, so a duplicate name is
+  reported first, as PG's ephemeral `ReplicationSlotCreate` does.
+  - `'use'`: inside a transaction block, REPEATABLE READ, read\-only, before
+    any query, not in a subtransaction.
+  - `'export'` (the default): not inside a transaction block.
+- **Session hook.** `server.go` attaches the connection's transaction to the
+  command's context (`replication.WithTxnSession`, adapter
+  `postmaster/repl_txn_session.go`). An ERROR from any replication command
+  now aborts an open transaction block, as in PG.
+- **Commit fence** (`transam.Manager.PinSnapshotAtCommitFence`).
+  - Two counters bracket every end of a transaction that has an XID: started
+    before the xact\-marker hook writes the commit or abort record, finished
+    after the proc\-array slot is cleared.
+  - The pin waits until they are equal, captures the snapshot, reads
+    `WAL.WrittenLSN()`, and keeps the result only if no end started
+    meanwhile.
+  - `WrittenLSN` is a max\-store made by each append before it returns, so a
+    commit whose hook has returned is covered. A commit that starts later
+    reserves its record after it.
+  - The snapshot becomes the transaction's first snapshot, and the position
+    is the slot's start and consistent point.
+- **No starvation, no deadlock.** A plain retry loop starved under a steady
+  stream of commits, as the unit test showed.
+  - While a pin waits, `fencePending` makes a transaction about to end pause,
+    for at most 100 ms.
+  - A pin that cannot drain in 100 ms steps aside and retries. An exclusive
+    lock was rejected because a synchronous commit waiting on a local apply
+    worker's commit would deadlock against it.
+  - Like PG's initial snapshot build, the pin waits for the commits in flight.
+- **Found on the way.**
+  - The `SELECT 1` string fast path skipped the transaction snapshot, so
+    `BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1` did not freeze it.
+    Fixed.
+  - The duplicate\-slot error now names the slot, on both the SQL and the
+    wire path.
+- **Still different from PG.** goopg's `SAVEPOINT` takes the REPEATABLE READ
+  snapshot and PG's does not. A later commit is then invisible in goopg, and
+  `SNAPSHOT 'use'` after a `SAVEPOINT` reports "before any query" instead of
+  "in a subtransaction". This is filed as M0149\-0130 (tmp/spsnap\-probe.sh).
+- **Tests.**
+  - Unit tests: `TestPinSnapshotAtCommitFence` (4 concurrent committers; the
+    pinned snapshot sees a commit exactly when its record ends at or before
+    the fence) and `TestSnapshotActionError`.
+  - tmp/snapuse\-probe.sh: 13 of 14 steps identical to PG 18.3; the
+    exception is the SAVEPOINT case.
+  - Port runs: 022 passes in all three pairings, and so do 001, 004, 013,
+    024, 028 and 030.
+- **Movement: none.** No TAP assertion moved, because 022 already passed
+  when run alone. The 0069a lineage has now had two `none` results in a row,
+  so it is parked for the owner (banner stop rule), with 0069a2 not started.

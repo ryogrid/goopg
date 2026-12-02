@@ -204,7 +204,7 @@ func (s *Handler) HandleCommand(ctx, stmtCtx context.Context, r *libpq.FrameRead
 	case strings.HasPrefix(upper, "ALTER_REPLICATION_SLOT "):
 		return true, s.replyAlterReplicationSlot(w, trimmed[len("ALTER_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "CREATE_REPLICATION_SLOT "):
-		return true, s.replyCreateReplicationSlot(w, trimmed[len("CREATE_REPLICATION_SLOT "):], dbName, dbBound)
+		return true, s.replyCreateReplicationSlot(w, trimmed[len("CREATE_REPLICATION_SLOT "):], dbName, dbBound, txnSessionFrom(stmtCtx))
 	case strings.HasPrefix(upper, "DROP_REPLICATION_SLOT "):
 		return true, s.replyDropReplicationSlot(w, trimmed[len("DROP_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "READ_REPLICATION_SLOT "):
@@ -351,11 +351,12 @@ func (s *Handler) replyIdentifySystem(w *libpq.FrameWriter, dbName string, dbBou
 // USE_SNAPSHOT, TWO_PHASE, RESERVE_WAL) are still accepted for
 // backwards-compatibility. The parenthesised options list is the
 // PG14+ shape libpqwalreceiver uses: SNAPSHOT 'export'|'use'|'nothing',
-// TWO_PHASE [bool], RESERVE_WAL [bool], FAILOVER [bool]. goopg has no
-// snapshot exporter yet, so SNAPSHOT does nothing and snapshot_name is
-// always returned NULL. A physical slot reserves WAL only with RESERVE_WAL
-// (M0149-0078a).
-func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName string, dbBound bool) error {
+// TWO_PHASE [bool], RESERVE_WAL [bool], FAILOVER [bool]. SNAPSHOT 'use'
+// gives the connection's transaction a snapshot matching the consistent
+// point (M0149-0069a1); goopg has no snapshot exporter yet, so 'export' only
+// checks its precondition and snapshot_name is always returned NULL. A
+// physical slot reserves WAL only with RESERVE_WAL (M0149-0078a).
+func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName string, dbBound bool, txn TxnSession) error {
 	if s.cfg.Slots == nil {
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"replication slots are not configured on this server")
@@ -389,6 +390,7 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 	var slotKind xlog.SlotKind
 	var plugin string
 	var reserveWAL bool
+	var legacySnapshot string
 	switch kind {
 	case "PHYSICAL":
 		slotKind = xlog.SlotPhysical
@@ -418,6 +420,14 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 			opt := strings.ToUpper(tokens[idx])
 			switch opt {
 			case "EXPORT_SNAPSHOT", "NOEXPORT_SNAPSHOT", "USE_SNAPSHOT", "TWO_PHASE":
+				switch opt {
+				case "EXPORT_SNAPSHOT":
+					legacySnapshot = "export"
+				case "NOEXPORT_SNAPSHOT":
+					legacySnapshot = "nothing"
+				case "USE_SNAPSHOT":
+					legacySnapshot = "use"
+				}
 				idx++
 			default:
 				return s.writeQueryError(w, errcodes.SyntaxError,
@@ -436,6 +446,12 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 			return s.writeQueryError(w, errcodes.SyntaxError, err.Error())
 		}
 		reserveWAL = reserveWAL || slotOpts.reserveWAL
+	}
+	if slotOpts.snapshot == "" {
+		slotOpts.snapshot = legacySnapshot
+	}
+	if slotOpts.snapshot == "" {
+		slotOpts.snapshot = "export"
 	}
 
 	// Slot RestartLSN is the LSN at which the consumer will resume
@@ -478,6 +494,24 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 		if !ok {
 			return s.writeQueryError(w, errcodes.UndefinedDatabase,
 				fmt.Sprintf("database \"%s\" does not exist", dbName))
+		}
+		// The SNAPSHOT action's checks run once the slot name is known to be
+		// free (PG creates the slot ephemeral first, so a duplicate name is
+		// reported before them). M0149-0069a1.
+		if _, gerr := s.cfg.Slots.Get(name); gerr != nil {
+			if msg := snapshotActionError(txn, slotOpts.snapshot); msg != "" {
+				return s.writeQueryError(w, errcodes.InternalError, msg)
+			}
+			if slotOpts.snapshot == "use" && s.cfg.WAL != nil {
+				// RestoreTransactionSnapshot(SnapBuildInitialSnapshot): the
+				// transaction sees exactly the commits before the consistent
+				// point.
+				lsn, perr := txn.PinSnapshotAt(s.cfg.WAL.WrittenLSN)
+				if perr != nil {
+					return s.writeQueryError(w, errcodes.InternalError, perr.Error())
+				}
+				startLSN = lsn
+			}
 		}
 		slot, err = s.cfg.Slots.CreateLogical(name, plugin, dbOID, startLSN)
 	} else {
@@ -1436,6 +1470,9 @@ func parseReplicationSlotOptions(raw string, kind xlog.SlotKind) error {
 // slotOptionValues are the CREATE / ALTER_REPLICATION_SLOT options goopg
 // acts on. M0149-0068a.
 type slotOptionValues struct {
+	// snapshot is the SNAPSHOT action: "export" (the default), "use" or
+	// "nothing" (parse_create_replication_slot_options).
+	snapshot              string
 	twoPhase, twoPhaseSet bool
 	failover, failoverSet bool
 	reserveWAL            bool
@@ -1481,7 +1518,7 @@ func parseReplicationSlotOptionValues(raw string, kind xlog.SlotKind) (slotOptio
 			v := strings.ToLower(strings.Trim(val, "'"))
 			switch v {
 			case "export", "use", "nothing":
-				// no-op
+				out.snapshot = v
 			default:
 				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: SNAPSHOT %q not recognised (export|use|nothing)", v)
 			}

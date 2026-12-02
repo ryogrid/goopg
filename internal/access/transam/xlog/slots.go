@@ -190,6 +190,21 @@ var (
 	ErrSlotKindMismatch = errors.New("replication slot kind mismatch")
 )
 
+// slotExistsError is ReplicationSlotCreate's duplicate-name error, which
+// names the slot (`replication slot "%s" already exists`); it matches
+// ErrSlotExists under errors.Is. M0149-0069a1.
+func slotExistsError(name string) error {
+	return &namedSlotError{msg: fmt.Sprintf("replication slot \"%s\" already exists", name), base: ErrSlotExists}
+}
+
+type namedSlotError struct {
+	msg  string
+	base error
+}
+
+func (e *namedSlotError) Error() string { return e.msg }
+func (e *namedSlotError) Unwrap() error { return e.base }
+
 // OpenSlots constructs a Slots registry rooted at `<DataDir>/pg_replslot/`.
 // On startup it walks the directory and rehydrates every slot whose
 // `state` file deserialises cleanly. Missing directories are created
@@ -242,7 +257,7 @@ func (s *Slots) Create(name string, kind SlotKind, startLSN uint64) (*Slot, erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.m[name]; exists {
-		return nil, ErrSlotExists
+		return nil, slotExistsError(name)
 	}
 	slot := &Slot{
 		Name:              name,
@@ -284,7 +299,7 @@ func (s *Slots) CreateLogical(name, plugin string, dbOID uint32, startLSN uint64
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.m[name]; exists {
-		return nil, ErrSlotExists
+		return nil, slotExistsError(name)
 	}
 	slot := &Slot{
 		Name:              name,

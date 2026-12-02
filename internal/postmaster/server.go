@@ -2186,7 +2186,11 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 						reg.UpdateState(procNum, "active", q)
 					}
 				}
-				handled, err := s.replHandler.HandleCommand(ctx, queryCtx, r, w, f.Payload, appName, dbName, replDatabase, procNum, int32(pid))
+				// A database-bound walsender's SQL transaction, which
+				// CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') imports its
+				// snapshot into. M0149-0069a1.
+				replCtx := replication.WithTxnSession(queryCtx, replTxnSession{connTx: connTx, mgr: s.cfg.TxnMgr})
+				handled, err := s.replHandler.HandleCommand(ctx, replCtx, r, w, f.Payload, appName, dbName, replDatabase, procNum, int32(pid))
 				if reg := s.cfg.Activity; reg != nil && (handled || err != nil) {
 					reg.UpdateState(procNum, "idle", "")
 				}
@@ -2194,7 +2198,13 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 					entry.clearQueryCancel()
 					queryCancel()
 					if errors.Is(err, errQueryErrorSent) {
-						// Error + ReadyForQuery already sent cleanly.
+						// Error + ReadyForQuery already sent cleanly. The
+						// ERROR aborts an open transaction block, as any
+						// error does in PG (M0149-0069a1).
+						if connTx.InExplicit() {
+							connTx.Fail()
+							connTx.ReleasePinnedSnapshotOnFail(s.cfg.TxnMgr)
+						}
 						break
 					}
 					logger.Info("replication command write error", "err", err)

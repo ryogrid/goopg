@@ -73,6 +73,19 @@ type Manager struct {
 	abortedMu   sync.RWMutex
 	abortedXIDs []storage.TransactionID
 
+	// xactEndStarted / xactEndFinished bracket the window in which a
+	// transaction with an XID is ending: started is bumped before its
+	// xact-marker hook writes the commit (or abort) record, finished once
+	// its proc-array slot is cleared and the outcome is visible to new
+	// snapshots. They are equal exactly when no transaction is between its
+	// WAL record and its visibility. fencePending counts
+	// PinSnapshotAtCommitFence calls waiting for that moment; while it is
+	// non-zero a transaction about to end pauses (bounded, see
+	// waitCommitFence) so the in-flight ones can drain (M0149-0069a1).
+	xactEndStarted  atomic.Uint64
+	xactEndFinished atomic.Uint64
+	fencePending    atomic.Int32
+
 	// releasedWaiterXIDs holds top-level XIDs whose transaction block is still
 	// open in its proc-array slot but whose statement-level abort (a deadlock
 	// victim, mirroring PostgreSQL's AbortTransaction) has already released the
@@ -883,11 +896,14 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 	// entirely — no WAL XactCommit record, no fsync, no clog
 	// write. Mirrors PG's RecordTransactionCommit fast-path.
 	if xid != storage.InvalidTransactionID {
+		m.waitCommitFence()
+		m.xactEndStarted.Add(1)
 		m.xactMarkerMu.RLock()
 		hook := m.xactMarker
 		m.xactMarkerMu.RUnlock()
 		if hook != nil {
 			if err := hook(xid, kind, waitLocalFlush); err != nil {
+				m.xactEndFinished.Add(1)
 				return fmt.Errorf("mvcc: xact-marker hook (xid=%d, kind=%v): %w", xid, kind, err)
 			}
 		}
@@ -908,6 +924,9 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 	s.pinnedSnap.Store(false)
 	s.xmin.Store(^uint64(0))
 	s.inTxn.Store(0)
+	if xid != storage.InvalidTransactionID {
+		m.xactEndFinished.Add(1)
+	}
 
 	// M0100-0002: track rolled-back XIDs so their rows stay invisible
 	// even after the XID falls below future snapshots' Xmin — the
@@ -1582,6 +1601,102 @@ func (m *Manager) captureSnapshot() Snapshot {
 		inRecovery:           m.inRecovery.Load(),
 		PartitionDetachEpoch: CurrentPartitionDetachEpoch(),
 	}
+}
+
+// PinSnapshotAtCommitFence gives a REPEATABLE READ transaction that has no
+// snapshot yet one that matches a WAL position, and returns that position:
+// every transaction whose commit record ends at or before it is visible, and
+// every transaction that commits after it is not. It is the goopg half of
+// CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') (walsender.c
+// CreateReplicationSlot, SnapBuildInitialSnapshot + RestoreTransactionSnapshot),
+// whose consistent point is where a table sync starts applying changes after
+// copying the table in this snapshot (tablesync.c LogicalRepSyncTableStart).
+//
+// insertLSN reports the end of everything appended to WAL. The snapshot and
+// the position are taken while no transaction is between its xact-marker
+// record and its proc-array clear: a commit that is visible
+// was then fully appended (so it ends at or before the position), and a
+// commit that starts later reserves its record after the position. Like
+// PG's initial snapshot build, which waits for the transactions running at
+// slot creation, it waits for the commits in flight (including a
+// synchronous-replication wait inside one). M0149-0069a1.
+func (m *Manager) PinSnapshotAtCommitFence(tx Transaction, insertLSN func() uint64) (uint64, error) {
+	procNum := int32(tx.Handle) - 1
+	if procNum < 0 || int(procNum) >= len(m.procArray.slots) {
+		return 0, ErrUnknownTransaction
+	}
+	s := &m.procArray.slots[procNum]
+	if s.inTxn.Load() == 0 {
+		return 0, ErrUnknownTransaction
+	}
+	if tx.Isolation != IsolationRepeatableRead || IsolationLevel(s.isolation) != tx.Isolation {
+		return 0, fmt.Errorf("mvcc: snapshot fence needs a REPEATABLE READ transaction (handle=%d)", tx.Handle)
+	}
+	if s.firstSnap != nil {
+		return 0, fmt.Errorf("mvcc: transaction already has a snapshot (handle=%d)", tx.Handle)
+	}
+	for {
+		m.fencePending.Add(1)
+		deadline := time.Now().Add(commitFenceDrain)
+		for backoff := time.Microsecond; ; {
+			finished := m.xactEndFinished.Load()
+			started := m.xactEndStarted.Load()
+			if started == finished {
+				snap := m.captureSnapshot()
+				lsn := insertLSN()
+				if m.xactEndStarted.Load() == started {
+					m.fencePending.Add(-1)
+					s.firstSnap = &snap
+					s.xmin.Store(uint64(snap.Xmin))
+					s.pinnedSnap.Store(true)
+					return lsn, nil
+				}
+			}
+			if time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(backoff)
+			if backoff < 100*time.Microsecond {
+				backoff *= 2
+			}
+		}
+		// A commit in flight did not end within the drain window (a
+		// synchronous-replication wait, say, which may itself need a
+		// paused commit to proceed): let the paused commits through, then
+		// try again.
+		m.fencePending.Add(-1)
+		time.Sleep(commitFenceDrain / 10)
+	}
+}
+
+// commitFenceDrain bounds both how long PinSnapshotAtCommitFence waits for
+// the commits in flight to end before it retries and how long a commit
+// pauses for a pending fence.
+const commitFenceDrain = 100 * time.Millisecond
+
+// waitCommitFence pauses a transaction about to write its end record while a
+// PinSnapshotAtCommitFence call waits for the ones in flight to drain, so a
+// steady stream of commits cannot starve it. The pause is bounded: a fence
+// that cannot drain (a commit waiting on a paused one) times out and retries.
+func (m *Manager) waitCommitFence() {
+	if m.fencePending.Load() == 0 {
+		return
+	}
+	deadline := time.Now().Add(commitFenceDrain)
+	for m.fencePending.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Microsecond)
+	}
+}
+
+// HasSnapshot reports whether a REPEATABLE READ or SERIALIZABLE transaction
+// has taken its transaction snapshot (FirstSnapshotSet). M0149-0069a1.
+func (m *Manager) HasSnapshot(tx Transaction) bool {
+	procNum := int32(tx.Handle) - 1
+	if procNum < 0 || int(procNum) >= len(m.procArray.slots) {
+		return false
+	}
+	s := &m.procArray.slots[procNum]
+	return s.inTxn.Load() != 0 && s.firstSnap != nil
 }
 
 // insertSortedXID returns a NEW sorted slice with xid inserted (ascending),

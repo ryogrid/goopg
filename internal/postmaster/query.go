@@ -164,6 +164,15 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	}
 
 	if strings.EqualFold(matchable, "SELECT 1") {
+		// A SELECT takes the transaction snapshot (exec_simple_query's
+		// GetTransactionSnapshot): in a REPEATABLE READ block it is the
+		// one every later statement sees, and CREATE_REPLICATION_SLOT ...
+		// (SNAPSHOT 'use') can no longer replace it. M0149-0069a1.
+		if connTx != nil && connTx.InExplicit() && s.cfg.TxnMgr != nil {
+			if _, err := s.cfg.TxnMgr.SnapshotFor(connTx.Tx()); err != nil {
+				return s.writeQueryError(w, errcodes.SystemError, err.Error())
+			}
+		}
 		return s.respondSelectOne(w)
 	}
 
