@@ -18171,6 +18171,19 @@ verify each at HEAD when the task starts.
   - 2026\-11\-30 \(M0149\-0080f\): 022 passed once more in a full port run. Both questions are still open.
   - 2026\-12\-01 \(M0149\-0080g\): 022 failed again in the full port run, in the same pairing \(pg18\-B\-goopg\-A\-C\) and with the same insert\_exists loop. Both questions are still open; srsublsn is still not captured.
   - 2026-12-01 \(M0149-0125\): 022 failed in the same pairing and at a wait\_for\_catchup, with the same insert\_exists loop \(57 lines\), but on test\_tab instead of tab\_full. It is probably the same bug, but that is not proven: srsublsn is still not captured. The failing link \(PG node B to C\) uses no goopg slot, but goopg node A feeds B through one, so this run alone does not rule out M0149-0125.
+  - 2026-12-04 \(selected\): cause PROVEN on PG 18.3 \(tmp/synclsn-probe.sh\): after a commit with synchronous\_commit = off, a new REPEATABLE READ snapshot sees the row while pg\_current\_wal\_lsn\(\) \(GetXLogWriteRecPtr\) is still before the commit record \(20 of 20 tries\). goopg's sync LSN is that write pointer, so the apply worker replays a transaction the copy already holds: insert\_exists. 022 pg18-B-goopg-A-C passed 4 of 4 when run alone \(the failures come in loaded full runs\).
+  - No single LSN read is exact: the write pointer gives duplicates; pg\_current\_wal\_insert\_lsn\(\) gives a loss window for a commit that is in WAL but not yet out of the proc array. PG's protocol is exact: BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ, then CREATE\_REPLICATION\_SLOT ... LOGICAL pgoutput \(SNAPSHOT 'use'\), whose consistent point is the sync LSN \(tablesync.c LogicalRepSyncTableStart\). The goopg walsender ignores SNAPSHOT \(walsender.go replyCreateReplicationSlot\), so the subscriber change alone would break goopg publishers. Split into 0069a1 \(publisher\) then 0069a2 \(subscriber\); design: docs/design/0100-0149/0149-0068-subscription-twophase.md §M0149-0069a.
+- [ ] **M0149-0069a1 — a goopg walsender's CREATE\_REPLICATION\_SLOT ... \(SNAPSHOT 'use'\) gives the transaction the slot's snapshot**
+  Kind: impl
+  Parent: M0149-0069a
+  - Path-to-TAP: 022 \(all three pairings\) ← 0069a2 needs a publisher that honours SNAPSHOT 'use' ← this \(2 links; a goopg publisher feeds a goopg subscriber in all-goopg and goopg-B\).
+  - PG \(walsender.c CreateReplicationSlot, CRS\_USE\_SNAPSHOT\): must be inside a transaction block, REPEATABLE READ, read-only, before any query, not in a subtransaction \(each its own error\); RestoreTransactionSnapshot\(SnapBuildInitialSnapshot\) makes the transaction see exactly the commits before the consistent point.
+  - Design: a commit fence in transam.Manager \(counters bumped before the commit WAL insert and after the xid leaves the proc array\). Under the fence, with no commit in flight, capture the snapshot and the WAL insert position P, retry if a commit started meanwhile; P is the consistent point and the snapshot becomes the transaction's first snapshot. The handler needs the session's transaction: pass a hook from server.go into HandleCommand. Check that WrittenLSN covers P before using it, since goopg WAL insertion is striped.
+- [ ] **M0149-0069a2 — the table sync copies in its own slot's snapshot**
+  Kind: impl
+  Parent: M0149-0069a
+  - Path-to-TAP: 022 pg18-B-goopg-A-C \(stable\) ← the sync LSN matches the copy's snapshot \(1 link\).
+  - Replace the SELECT pg\_current\_wal\_lsn\(\) in RunTableSync \(tablesync.go\) with CREATE\_REPLICATION\_SLOT "pg\_<suboid>\_sync\_<relid>\_<sysid>" LOGICAL pgoutput \(SNAPSHOT 'use'\) inside the REPEATABLE READ transaction, record consistent\_point as the sync LSN, and drop the slot when the sync ends \(PG: ReplicationSlotDropAtPubNode\). Needs 0069a1 first.
 - [ ] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none

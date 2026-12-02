@@ -145,3 +145,68 @@ out. This is M0149\-0056d, the same blocker as 021's PG\-publisher pairing.
   - subscriber: ALTER SET two\_phase does not check for a still\-running worker; a re\-sent prepare whose gid
     exists is discarded; subfailover is not stored; pg\_replication\_origin has no pg\_replication\_origin\_status
     \(remote\_lsn\).
+
+## M0149\-0069a: the sync LSN must match the copy's snapshot
+
+022's pg18\-B\-goopg\-A\-C pairing sometimes loops on `insert_exists`. Node C
+copies a table, then the apply worker replays a transaction that the copy
+already holds.
+
+### Cause, proven on PG 18.3
+
+goopg's table sync opens `BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ` and
+records `pg_current_wal_lsn()` as the sync LSN. That function returns the WAL
+*write* pointer (`GetXLogWriteRecPtr`).
+
+`tmp/synclsn-probe.sh` commits a row with `synchronous_commit = off`, then opens
+a new REPEATABLE READ transaction. That transaction sees the row while
+`pg_current_wal_lsn()` is still before the commit record: 20 of 20 tries. Node B's
+apply workers commit in exactly this way, so the recorded LSN can be too low.
+
+### No single LSN read is exact
+
+- **The write pointer** gives duplicates: a visible commit can lie after it.
+- **The insert pointer** (`pg_current_wal_insert_lsn()`) gives a loss window. A
+  commit whose record is already in WAL but whose xid has not yet left the
+  proc array is invisible to the snapshot, yet lies before the LSN.
+
+PG avoids both. `LogicalRepSyncTableStart` (tablesync.c) creates the sync
+slot with `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput (SNAPSHOT 'use')` inside
+the REPEATABLE READ transaction. The walsender then installs
+`SnapBuildInitialSnapshot` (walsender.c `CreateReplicationSlot`), so the
+transaction sees exactly the commits before the slot's consistent point. That
+consistent point becomes the sync LSN.
+
+### Plan
+
+**0069a1, publisher.** The goopg walsender currently ignores `SNAPSHOT`. It must
+honour `SNAPSHOT 'use'`.
+- Check PG's preconditions, each with PG's error text:
+  - inside a transaction block
+  - REPEATABLE READ
+  - read\-only
+  - before any query
+  - not in a subtransaction
+- Capture the snapshot and the consistent point together under a *commit
+  fence*. `transam.Manager` counts commits that have started (before the
+  commit WAL insert) and commits that have finished (after the xid leaves the
+  proc array).
+- With no commit in flight, take the snapshot, then read the WAL insert
+  position P. Retry if a commit started in between.
+- Every visible commit then lies before P, and every commit that starts later
+  lies after P.
+- P must be covered by `WrittenLSN`, because goopg's WAL insertion is striped.
+- The snapshot becomes the transaction's first snapshot.
+- `HandleCommand` needs a hook from `server.go` to reach the session's
+  transaction.
+
+**0069a2, subscriber.** `RunTableSync` creates
+`pg_<suboid>_sync_<relid>_<sysid>` with `SNAPSHOT 'use'` in place of the
+`pg_current_wal_lsn()` read. It records the slot's consistent point as the sync
+LSN and drops the slot when the sync ends (PG: `ReplicationSlotDropAtPubNode`).
+
+### Order
+
+0069a1 must land first. Without it, a goopg publisher would take the copy's
+snapshot at COPY time, after the consistent point, and the copy would hold
+commits the stream also sends.
