@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // SlotKind narrows what a slot is for. Physical slots support
@@ -128,7 +129,18 @@ type Slots struct {
 	// shutdownLSN is where the shutdown checkpoint record starts, once
 	// there is one (LimitSavedLSNs).
 	shutdownLSN uint64
+
+	// maxWALKeepMB is the current max_slot_wal_keep_size, in MB.
+	maxWALKeepMB atomic.Int64
 }
+
+// SetMaxWALKeepSizeMB records the current max_slot_wal_keep_size (MB; -1 =
+// no limit), at startup and on every reload. pg_replication_slots reads it.
+func (s *Slots) SetMaxWALKeepSizeMB(mb int64) { s.maxWALKeepMB.Store(mb) }
+
+// MaxWALKeepSizeMB is the value SetMaxWALKeepSizeMB recorded last, or PG's
+// default of -1.
+func (s *Slots) MaxWALKeepSizeMB() int64 { return s.maxWALKeepMB.Load() }
 
 var (
 	ErrSlotExists       = errors.New("replication slot already exists")
@@ -149,6 +161,7 @@ func OpenSlots(dataDir string) (*Slots, error) {
 		return nil, fmt.Errorf("slots: mkdir %s: %w", root, err)
 	}
 	s := &Slots{dir: root, m: make(map[string]*Slot)}
+	s.maxWALKeepMB.Store(-1)
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, fmt.Errorf("slots: readdir %s: %w", root, err)
@@ -173,9 +186,10 @@ func OpenSlots(dataDir string) (*Slots, error) {
 // Create persists a new physical slot (CreateLogical makes logical ones,
 // which need a plugin and a database). Returns ErrSlotExists if a slot with
 // that name already exists. The new slot starts with RestartLSN =
-// ConfirmedFlushLSN = startLSN; callers (CREATE_REPLICATION_SLOT
-// handler) typically pass the current write LSN so retention only
-// holds WAL produced from that point forward.
+// ConfirmedFlushLSN = startLSN. Callers pass the current write position to
+// reserve WAL from there on, or 0 (InvalidXLogRecPtr) to reserve none: such a
+// slot holds back no WAL until its first standby reply sets restart_lsn
+// (PhysicalConfirmReceivedLocation, walsender.c). M0149-0078a.
 func (s *Slots) Create(name string, kind SlotKind, startLSN uint64) (*Slot, error) {
 	if !validSlotName(name) {
 		return nil, ErrSlotInvalidName
@@ -495,22 +509,21 @@ func (s *Slots) Release(name string, pid int32) {
 // MinRestartLSN returns the smallest RestartLSN across all slots that
 // are still usable for WAL retention. Invalidated slots are skipped:
 // the operator already accepted the lag-based eviction, so their
-// stale RestartLSN must not pin WAL anymore. Returns 0 when no slots
-// (or no live slots) exist — the WAL retention path then degenerates
-// to "checkpoint horizon only", which is the v0 unbounded-by-slots
-// case.
+// stale RestartLSN must not pin WAL anymore. Slots that have not reserved
+// WAL (RestartLSN 0) are skipped too, as in ReplicationSlotsComputeRequiredLSN
+// (slot.c): counting one would return 0 and so release the WAL every other
+// slot needs. M0149-0078a. Returns 0 when no slot holds back WAL — the WAL
+// retention path then degenerates to "checkpoint horizon only".
 func (s *Slots) MinRestartLSN() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var min uint64
-	first := true
 	for _, slot := range s.m {
-		if slot.Invalidated {
+		if slot.Invalidated || slot.RestartLSN == 0 {
 			continue
 		}
-		if first || slot.RestartLSN < min {
+		if min == 0 || slot.RestartLSN < min {
 			min = slot.RestartLSN
-			first = false
 		}
 	}
 	return min
@@ -619,6 +632,9 @@ func (s *Slots) AdvanceCatalogXmin(name string, xid uint64) error {
 // before computing the keep horizon so a single laggy standby can't
 // pin WAL forever.
 //
+// A slot that has not reserved WAL (RestartLSN 0) has no lag and is left
+// alone (DetermineSlotInvalidationCause, slot.c). M0149-0078a.
+//
 // maxKeepBytes <= 0 disables the bound — no slot is ever invalidated.
 // This matches upstream's `max_slot_wal_keep_size = -1` default
 // (unlimited retention).
@@ -641,7 +657,7 @@ func (s *Slots) InvalidateLagging(currentLSN uint64, maxKeepBytes int64) ([]stri
 	defer s.mu.Unlock()
 	var invalidated []string
 	for _, slot := range s.m {
-		if slot.Invalidated {
+		if slot.Invalidated || slot.RestartLSN == 0 {
 			continue
 		}
 		if slot.RestartLSN >= currentLSN {

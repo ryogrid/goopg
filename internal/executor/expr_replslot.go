@@ -70,11 +70,10 @@ func replSlotBoolArg(x *optimizer.FuncCall, idx int, def bool, slot SlotView, ct
 // Upstream (slotfuncs.c) returns the slot's name plus the reserved LSN,
 // where the LSN column is NULL unless `immediately_reserve` was passed —
 // without it, upstream defers WAL reservation until a walsender attaches.
-// goopg's registry has no "created but unreserved" state (wal.Slots.Create
-// always anchors RestartLSN), so the slot always reserves at the current
-// write position; only the *reported* LSN follows upstream's NULL/value
-// rule. That is strictly safer for retention (it never retains more WAL
-// than upstream would) and is recorded in the deferral ledger.
+// Such a slot has no restart_lsn and holds back no WAL until then.
+// M0149-0078a. A reserving slot starts at the current write position, where
+// PG starts at the last checkpoint's redo pointer (ReplicationSlotReserveWal,
+// slot.c); deferral ledger.
 func evalPgCreatePhysicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
 	if len(x.Args) == 0 {
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(),
@@ -116,8 +115,9 @@ func evalPgCreatePhysicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, c
 	// replyCreateReplicationSlot: WrittenLSN() is the last appended byte,
 	// and a consumer resumes at +1. Starting at the last byte instead
 	// makes the record iterator decode garbage (M0094-0005).
+	// Without immediately_reserve the slot reserves nothing.
 	var startLSN uint64
-	if ctx.WAL != nil {
+	if reserve && ctx.WAL != nil {
 		startLSN = ctx.WAL.WrittenLSN() + 1
 	}
 	repSlot, err := ctx.ReplSlots.Create(name, xlog.SlotPhysical, startLSN)

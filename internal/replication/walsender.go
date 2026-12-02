@@ -351,9 +351,10 @@ func (s *Handler) replyIdentifySystem(w *libpq.FrameWriter, dbName string, dbBou
 // USE_SNAPSHOT, TWO_PHASE, RESERVE_WAL) are still accepted for
 // backwards-compatibility. The parenthesised options list is the
 // PG14+ shape libpqwalreceiver uses: SNAPSHOT 'export'|'use'|'nothing',
-// TWO_PHASE [bool], RESERVE_WAL [bool], FAILOVER [bool]. All known
-// options are no-ops in v0 because goopg does not yet ship a snapshot
-// exporter; snapshot_name is always returned NULL.
+// TWO_PHASE [bool], RESERVE_WAL [bool], FAILOVER [bool]. goopg has no
+// snapshot exporter yet, so SNAPSHOT does nothing and snapshot_name is
+// always returned NULL. A physical slot reserves WAL only with RESERVE_WAL
+// (M0149-0078a).
 func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName string, dbBound bool) error {
 	if s.cfg.Slots == nil {
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
@@ -387,15 +388,16 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 
 	var slotKind xlog.SlotKind
 	var plugin string
+	var reserveWAL bool
 	switch kind {
 	case "PHYSICAL":
 		slotKind = xlog.SlotPhysical
-		// Tolerate trailing RESERVE_WAL (no-op).
 		for idx < len(tokens) {
 			if !strings.EqualFold(tokens[idx], "RESERVE_WAL") {
 				return s.writeQueryError(w, errcodes.SyntaxError,
 					fmt.Sprintf("unexpected token %q after PHYSICAL", tokens[idx]))
 			}
+			reserveWAL = true
 			idx++
 		}
 	case "LOGICAL":
@@ -433,6 +435,7 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 		if slotOpts, err = parseReplicationSlotOptionValues(optsBlock, slotKind); err != nil {
 			return s.writeQueryError(w, errcodes.SyntaxError, err.Error())
 		}
+		reserveWAL = reserveWAL || slotOpts.reserveWAL
 	}
 
 	// Slot RestartLSN is the LSN at which the consumer will resume
@@ -478,6 +481,11 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 		}
 		slot, err = s.cfg.Slots.CreateLogical(name, plugin, dbOID, startLSN)
 	} else {
+		// Without RESERVE_WAL the slot has no restart_lsn until the first
+		// standby reply sets it (CreateReplicationSlot, walsender.c).
+		if !reserveWAL {
+			startLSN = 0
+		}
 		slot, err = s.cfg.Slots.Create(name, slotKind, startLSN)
 	}
 	if err != nil {
@@ -492,7 +500,9 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 	// Upstream replies with (slot_name, consistent_point, snapshot_name,
 	// output_plugin). For PHYSICAL, snapshot_name and output_plugin
 	// are NULL. For LOGICAL, snapshot_name is NULL in v0 and
-	// output_plugin echoes the requested plugin.
+	// output_plugin echoes the requested plugin. consistent_point is the
+	// slot's confirmed_flush, which a physical slot never has: PG sends 0/0
+	// with and without RESERVE_WAL. M0149-0078a.
 	if err := w.WriteRowDescription([]libpq.FieldDescription{
 		{Name: "slot_name", TypeOID: oidText, TypeSize: -1, TypeModifier: -1, Format: 0},
 		{Name: "consistent_point", TypeOID: oidText, TypeSize: -1, TypeModifier: -1, Format: 0},
@@ -502,12 +512,14 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 		return err
 	}
 	var pluginCol []byte
+	var consistentPoint uint64
 	if slotKind == xlog.SlotLogical {
 		pluginCol = []byte(plugin)
+		consistentPoint = slot.RestartLSN
 	}
 	row := [][]byte{
 		[]byte(slot.Name),
-		[]byte(formatLSN(slot.RestartLSN)),
+		[]byte(formatLSN(consistentPoint)),
 		nil,
 		pluginCol,
 	}
@@ -1405,7 +1417,7 @@ func splitReplicationSlotOptionsBlock(args string) (prefix, opts string, has boo
 //	  goopg has no snapshot exporter yet, so all three values are
 //	  no-ops and snapshot_name is returned NULL regardless.
 //	TWO_PHASE [ boolean ]   — two-phase commit decoding (no-op).
-//	RESERVE_WAL [ boolean ] — PHYSICAL only (no-op).
+//	RESERVE_WAL [ boolean ] — PHYSICAL only: reserve WAL at creation.
 //	FAILOVER [ boolean ]    — PG17+ failover slots (no-op).
 //
 // Unknown options return a syntax error so future probe rungs surface
@@ -1421,22 +1433,23 @@ func parseReplicationSlotOptions(raw string, kind xlog.SlotKind) error {
 type slotOptionValues struct {
 	twoPhase, twoPhaseSet bool
 	failover, failoverSet bool
+	reserveWAL            bool
 }
 
-// parseSlotBool reads an option's boolean value; no value means true
-// (defGetBoolean).
-func parseSlotBool(val string) (bool, error) {
+// parseSlotBool reads the value of the named boolean option; no value means
+// true (defGetBoolean).
+func parseSlotBool(name, val string) (bool, error) {
 	switch strings.ToLower(strings.Trim(val, "'")) {
 	case "", "true", "on", "1":
 		return true, nil
 	case "false", "off", "0":
 		return false, nil
 	}
-	return false, fmt.Errorf("%s requires a Boolean value", val)
+	return false, fmt.Errorf("%s requires a Boolean value", strings.ToLower(name))
 }
 
 // parseReplicationSlotOptionValues is parseReplicationSlotOptions keeping
-// the TWO_PHASE / FAILOVER values.
+// the TWO_PHASE / FAILOVER / RESERVE_WAL values.
 func parseReplicationSlotOptionValues(raw string, kind xlog.SlotKind) (slotOptionValues, error) {
 	var out slotOptionValues
 	parts := splitStartReplicationOptionList(raw)
@@ -1468,7 +1481,7 @@ func parseReplicationSlotOptionValues(raw string, kind xlog.SlotKind) (slotOptio
 				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: SNAPSHOT %q not recognised (export|use|nothing)", v)
 			}
 		case "TWO_PHASE":
-			b, err := parseSlotBool(val)
+			b, err := parseSlotBool(name, val)
 			if err != nil {
 				return out, err
 			}
@@ -1477,11 +1490,16 @@ func parseReplicationSlotOptionValues(raw string, kind xlog.SlotKind) (slotOptio
 			if kind == xlog.SlotLogical {
 				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: RESERVE_WAL is not valid for LOGICAL slots")
 			}
+			b, err := parseSlotBool(name, val)
+			if err != nil {
+				return out, err
+			}
+			out.reserveWAL = b
 		case "FAILOVER":
 			if kind == xlog.SlotPhysical {
 				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: FAILOVER is not valid for PHYSICAL slots")
 			}
-			b, err := parseSlotBool(val)
+			b, err := parseSlotBool(name, val)
 			if err != nil {
 				return out, err
 			}

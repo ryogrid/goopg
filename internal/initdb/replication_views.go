@@ -412,9 +412,9 @@ func registerReplicationOriginStatusView(cat *catalog.InMemory, ps *catalog.PubS
 // registerReplicationSlotsView installs `pg_catalog.pg_replication_slots`
 // backed by the process-wide *wal.Slots registry. Renders both
 // physical and logical slots with the upstream PG 18.x column shape;
-// columns goopg doesn't track yet (`temporary`, `xmin`, `safe_wal_size`,
-// `two_phase`, `inactive_since`, `failover`, `synced`,
-// `conflict_reason`) emit empty strings. See
+// columns goopg doesn't track yet (`temporary`, the value of `safe_wal_size`)
+// are placeholders, and `inactive_since`, `failover`, `synced` and the
+// columns after them are missing. See
 // docs/design/0008-0001-logical-decoding-pipeline.md.
 func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) error {
 	tbl := &catalog.Table{
@@ -467,10 +467,10 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) erro
 				// (M0149-0077i); NULL when invalid (M0149-0077g).
 				formatXmin(sl.Xmin),
 				formatXmin(sl.CatalogXmin),
-				formatLSN(sl.RestartLSN),
-				formatLSN(sl.ConfirmedFlushLSN),
+				lsnOrNull(sl.RestartLSN),
+				slotConfirmedFlush(sl),
 				slotWalStatus(sl),
-				"",                    // safe_wal_size: not yet computed
+				slotSafeWALSize(sl, slots.MaxWALKeepSizeMB()),
 				boolText(sl.TwoPhase), // two_phase (M0149-0068a)
 				twoPhaseAtText(sl),
 			})
@@ -904,14 +904,48 @@ func formatStringList(xs []string) string {
 	return out + "}"
 }
 
+// lsnOrNull renders an LSN column that is NULL for InvalidXLogRecPtr
+// (pg_get_replication_slots, slotfuncs.c). M0149-0078a.
+func lsnOrNull(lsn uint64) string {
+	if lsn == 0 {
+		return catalog.VirtualNull
+	}
+	return formatLSN(lsn)
+}
+
+// slotConfirmedFlush renders confirmed_flush_lsn. A PG physical slot never
+// sets confirmed_flush, so it is NULL there. goopg's registry moves both
+// positions of a physical slot; only the view hides it (deferral ledger).
+func slotConfirmedFlush(s xlog.Slot) string {
+	if s.Kind == xlog.SlotPhysical {
+		return catalog.VirtualNull
+	}
+	return lsnOrNull(s.ConfirmedFlushLSN)
+}
+
+// slotSafeWALSize renders safe_wal_size. It is NULL for a lost slot and
+// while max_slot_wal_keep_size is negative (pg_get_replication_slots).
+// Otherwise PG shows a byte count, even for a slot that has not reserved
+// WAL; goopg does not compute it yet (M0149-0078b).
+func slotSafeWALSize(s xlog.Slot, maxKeepMB int64) string {
+	if s.Invalidated || maxKeepMB < 0 {
+		return catalog.VirtualNull
+	}
+	return ""
+}
+
 // slotWalStatus mirrors upstream's pg_replication_slots.wal_status:
-// `reserved` for live slots, `lost` for invalidated ones. The
+// `reserved` for live slots, `lost` for invalidated ones, and NULL for a
+// slot that has not reserved WAL (WALAVAIL_INVALID_LSN). The
 // `extended` / `unreserved` states upstream uses for the in-between
 // lag tier aren't surfaced yet — v0's retention path either keeps
 // the slot live or invalidates it outright.
 func slotWalStatus(s xlog.Slot) string {
 	if s.Invalidated {
 		return "lost"
+	}
+	if s.RestartLSN == 0 {
+		return catalog.VirtualNull
 	}
 	return "reserved"
 }

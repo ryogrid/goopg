@@ -924,6 +924,10 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
+		// pg_replication_slots shows safe_wal_size only under a limit.
+		if rt.Slots != nil {
+			rt.Slots.SetMaxWALKeepSizeMB(int64(intGUC(registry, "max_slot_wal_keep_size", -1)))
+		}
 		// The walwriter and bgwriter re-read their PGC_SIGHUP settings on a
 		// reload (M0122-0008); before this they were boot-time only.
 		rt.ApplyWriterSettings(initdb.WriterSettings{

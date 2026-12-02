@@ -245,7 +245,8 @@ func (r *SlotAwareRetainer) warnLaggingSlots(currentLSN uint64) {
 		return
 	}
 	for _, slot := range r.Slots.List() {
-		if slot.Invalidated {
+		// A slot that has not reserved WAL has no lag (M0149-0078a).
+		if slot.Invalidated || slot.RestartLSN == 0 {
 			continue
 		}
 		if slot.RestartLSN >= currentLSN {

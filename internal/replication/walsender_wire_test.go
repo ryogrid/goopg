@@ -282,7 +282,7 @@ func TestReplicationReadReplicationSlot(t *testing.T) {
 	conn, r, w := dialReplication(t, addr)
 	defer conn.Close()
 
-	sendQuery(t, w, `CREATE_REPLICATION_SLOT primary PHYSICAL`)
+	sendQuery(t, w, `CREATE_REPLICATION_SLOT primary PHYSICAL RESERVE_WAL`)
 	_ = readUntilReadyForQuery(t, r)
 
 	// Existing physical slot: physical / non-NULL LSN / tli=1.
