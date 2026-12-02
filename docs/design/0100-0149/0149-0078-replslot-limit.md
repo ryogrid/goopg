@@ -43,13 +43,13 @@ section is the same kind of server as the standby.
 
 ## Assertions passed (of 26)
 
-| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | stops at (after 0078k) |
-|---|---|---|---|---|---|---|---|---|
-| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | fails 15 (0078o, 0078e); stops before 17 (0078c) and before 21 (0078d) |
-| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | fails 15 (0078o); stops before 17 and 21 |
-| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
+| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | after 0078o | stops at (after 0078o) |
+|---|---|---|---|---|---|---|---|---|---|
+| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | 15 | fails 15 (0078e); stops before 17 (0078c) and before 21 (0078d) |
+| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | 16 | stops before 17 (0078c) and 21 |
+| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
 
-That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j and 52 after 0078k (the
+That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j, 52 after 0078k and 53 after 0078o (the
 0078h to 0078j columns reran only the two limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
 primary yet.
 
@@ -200,4 +200,26 @@ The instrumented run also showed that after every `reconnect()` the slot's `rest
 current LSN with a goopg standby, which disproves 0078n's hypothesis for 019. A second, redundant `wal` checkpoint
 still runs when the poll reads the old redo point while a CHECKPOINT command is running; PG rereads `RedoRecPtr`
 before requesting (filed as 0078p, not on 019's path).
+
+## Using an invalidated slot (0078o)
+
+PG acquires a slot with `ReplicationSlotAcquire(name, nowait, error_if_invalid)` (slot.c). Every caller that uses the
+slot passes `error_if_invalid = true`: START_REPLICATION in both modes (walsender.c), `pg_logical_slot_get_changes`
+and its variants (logicalfuncs.c), `pg_replication_slot_advance` (slotfuncs.c) and ALTER_REPLICATION_SLOT. After the
+slot is taken (so after the "is active for PID" check) an invalidated slot raises
+
+```
+ERROR:  can no longer access replication slot "rep1"
+DETAIL:  This replication slot has been invalidated due to "wal_removed".
+```
+
+with SQLSTATE 55000, and the error path frees the slot again. goopg's `Slots.Acquire` took an invalidated slot
+without looking, so a standby streamed from it: the PG 18.3 standby of 019 hung until the primary stopped. `Acquire`
+now returns `SlotInvalidatedError` (cause `wal_removed`, the only one goopg records), the walsender sends its DETAIL,
+and the SQL decoding functions and `pg_replication_slot_advance` report the same error; the advance used to say
+"cannot be advanced", because it checked restart_lsn first. `tmp/inv-probe.sh` compares all of these with a private
+PG 18.3. With a PG standby assertion 15 now passes; a goopg standby does not log the DETAIL yet (0078e).
+
+Not done (ledger): ALTER_REPLICATION_SLOT does not check invalidation; the textual `pg_logical_slot_get_changes`
+does not exist in goopg, and the binary one is not supported in the select list.
 

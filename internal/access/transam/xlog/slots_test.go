@@ -149,6 +149,48 @@ func TestSlotsAcquireRelease(t *testing.T) {
 // TestSlotsAdvanceLSN: AdvanceConfirmedFlushLSN moves both
 // ConfirmedFlushLSN and RestartLSN forward but never backward.
 // MinRestartLSN reflects the minimum across the registry.
+// TestSlotsAcquireInvalidated pins ReplicationSlotAcquire's error_if_invalid
+// (slot.c), which START_REPLICATION, the SQL decoding functions and
+// pg_replication_slot_advance all use: an invalidated slot is refused with
+// "can no longer access replication slot" and the cause in the DETAIL, and it
+// stays free. A slot another backend holds still reports that first.
+// M0149-0078o.
+func TestSlotsAcquireInvalidated(t *testing.T) {
+	s, _ := OpenSlots(t.TempDir())
+	if _, err := s.Create("a", SlotPhysical, 0x100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create("b", SlotPhysical, 0x100); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Acquire("b", 7); err != nil {
+		t.Fatal(err)
+	}
+	if inv, err := s.InvalidateWALRemoved(0x1000); err != nil || len(inv) != 2 {
+		t.Fatalf("InvalidateWALRemoved = %v, %v", inv, err)
+	}
+	if err := s.Acquire("b", 42); !errors.Is(err, ErrSlotInUse) {
+		t.Errorf("Acquire held invalidated slot err = %v, want ErrSlotInUse first", err)
+	}
+	s.Release("b", 7)
+	_, advErr := s.AdvancePhysical("a", 0x2000)
+	for what, err := range map[string]error{"Acquire": s.Acquire("a", 42), "AdvancePhysical": advErr} {
+		var inv *SlotInvalidatedError
+		if !errors.As(err, &inv) || !errors.Is(err, ErrSlotInvalidated) {
+			t.Fatalf("%s err = %v, want SlotInvalidatedError", what, err)
+		}
+		if got, want := err.Error(), `can no longer access replication slot "a"`; got != want {
+			t.Errorf("%s message = %q, want %q", what, got, want)
+		}
+		if got, want := inv.Detail(), `This replication slot has been invalidated due to "wal_removed".`; got != want {
+			t.Errorf("%s detail = %q, want %q", what, got, want)
+		}
+	}
+	if sl, _ := s.Get("a"); sl.Active() {
+		t.Errorf("refused slot is held by %d", sl.ActivePID)
+	}
+}
+
 func TestSlotsAdvanceLSN(t *testing.T) {
 	s, _ := OpenSlots(t.TempDir())
 	_, _ = s.Create("a", SlotPhysical, 0x100)

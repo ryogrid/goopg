@@ -38,6 +38,10 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek bool, options 
 		if errors.Is(err, xlog.ErrSlotNotFound) {
 			return nil, &executor.ExecError{Code: "42704", Message: fmt.Sprintf("replication slot \"%s\" does not exist", slotName)}
 		}
+		var inv *xlog.SlotInvalidatedError
+		if errors.As(err, &inv) {
+			return nil, &executor.ExecError{Code: "55000", Message: err.Error(), Detail: inv.Detail()}
+		}
 		return nil, &executor.ExecError{Code: string(replicationSlotErrCode(err)), Message: err.Error()}
 	}
 	defer s.cfg.Slots.Release(slotName, pid)

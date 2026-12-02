@@ -729,6 +729,11 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 				"replication slots are not configured on this server")
 		}
 		if err := s.cfg.Slots.Acquire(args.SlotName, pid); err != nil {
+			var inv *xlog.SlotInvalidatedError
+			if errors.As(err, &inv) {
+				return s.writeQueryError(w, replicationSlotErrCode(err), err.Error(),
+					libpq.ErrorField{Code: 'D', Value: inv.Detail()})
+			}
 			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
 		}
 		defer s.cfg.Slots.Release(args.SlotName, pid)
@@ -1562,6 +1567,8 @@ func replicationSlotErrCode(err error) errcodes.Code {
 		return errcodes.ObjectInUse
 	case errors.Is(err, xlog.ErrSlotInvalidName):
 		return errcodes.InvalidParameterValue
+	case errors.Is(err, xlog.ErrSlotInvalidated):
+		return errcodes.ObjectNotInPrerequisiteState
 	}
 	return errcodes.InternalError
 }

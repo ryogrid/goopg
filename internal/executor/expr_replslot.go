@@ -284,7 +284,10 @@ func evalPgReplicationSlotAdvance(x *optimizer.FuncCall, slot SlotView, ctx *Con
 	end, err := ctx.ReplSlots.AdvancePhysical(name, moveto)
 	if err != nil {
 		var below *xlog.SlotAdvanceBelowMinimumError
+		var inv *xlog.SlotInvalidatedError
 		switch {
+		case errors.As(err, &inv):
+			return Datum{}, &ExecError{Code: "55000", Message: inv.Error(), Detail: inv.Detail()}
 		case errors.As(err, &below):
 			return Datum{}, &ExecError{Code: "55000", Message: below.Error()}
 		case errors.Is(err, xlog.ErrSlotNotReserved):

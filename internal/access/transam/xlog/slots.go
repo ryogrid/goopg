@@ -118,6 +118,32 @@ func (e *SlotInUseError) Error() string {
 
 func (e *SlotInUseError) Is(target error) bool { return target == ErrSlotInUse }
 
+// SlotInvalidatedError is ReplicationSlotAcquire's error_if_invalid error
+// (slot.c): the slot exists and is free, but it has been invalidated, so it
+// can no longer be used to stream or decode. It matches ErrSlotInvalidated.
+// M0149-0078o.
+type SlotInvalidatedError struct {
+	Name string
+	// Cause is the invalidation cause's name (GetSlotInvalidationCauseName);
+	// goopg invalidates only for removed WAL, so it is "wal_removed".
+	Cause string
+}
+
+func (e *SlotInvalidatedError) Error() string {
+	return fmt.Sprintf("can no longer access replication slot \"%s\"", e.Name)
+}
+
+// Detail is the error's DETAIL line.
+func (e *SlotInvalidatedError) Detail() string {
+	return fmt.Sprintf("This replication slot has been invalidated due to \"%s\".", e.Cause)
+}
+
+func (e *SlotInvalidatedError) Is(target error) bool { return target == ErrSlotInvalidated }
+
+// slotInvalidationCause is GetSlotInvalidationCauseName for the one cause
+// goopg records (RS_INVAL_WAL_REMOVED).
+const slotInvalidationCause = "wal_removed"
+
 // Slots is the process-wide registry. v0 keeps slots in a Go map
 // guarded by a single RWMutex — the cardinality is small (default
 // `max_replication_slots = 10`).
@@ -151,6 +177,7 @@ var (
 	ErrSlotExists       = errors.New("replication slot already exists")
 	ErrSlotNotFound     = errors.New("replication slot does not exist")
 	ErrSlotInUse        = errors.New("replication slot is active")
+	ErrSlotInvalidated  = errors.New("replication slot has been invalidated") // SlotInvalidatedError, M0149-0078o
 	ErrSlotInvalidName  = errors.New("invalid replication slot name")
 	ErrSlotMaxExceeded  = errors.New("max_replication_slots exceeded")
 	ErrSlotKindMismatch = errors.New("replication slot kind mismatch")
@@ -462,7 +489,13 @@ func (s *Slots) AdvancePhysical(name string, moveto uint64) (uint64, error) {
 	if slot.Active() {
 		return 0, &SlotInUseError{Name: name, PID: slot.ActivePID}
 	}
-	if slot.RestartLSN == 0 || slot.Invalidated {
+	// pg_replication_slot_advance acquires the slot with error_if_invalid
+	// before it looks at restart_lsn (slotfuncs.c), so an invalidated slot
+	// is "can no longer access", not "cannot be advanced".
+	if slot.Invalidated {
+		return 0, &SlotInvalidatedError{Name: name, Cause: slotInvalidationCause}
+	}
+	if slot.RestartLSN == 0 {
 		return 0, ErrSlotNotReserved
 	}
 	if moveto < slot.RestartLSN {
@@ -495,6 +528,13 @@ func (s *Slots) Acquire(name string, pid int32) error {
 	}
 	if slot.Active() {
 		return &SlotInUseError{Name: name, PID: slot.ActivePID}
+	}
+	// error_if_invalid: every caller that acquires a slot to use it
+	// (START_REPLICATION, the SQL decoding functions) refuses an invalidated
+	// one. PG raises the error after taking the slot and frees it again on
+	// the error path, so the net effect is a slot that stays free.
+	if slot.Invalidated {
+		return &SlotInvalidatedError{Name: name, Cause: slotInvalidationCause}
 	}
 	slot.ActivePID = pid
 	return nil
