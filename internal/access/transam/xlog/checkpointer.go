@@ -828,22 +828,26 @@ func (c *Checkpointer) volumeTriggerFires(vr volumeReporter) bool {
 	return true
 }
 
-// elapsedSegmentsNeeded is XLogCheckpointNeeded's `CheckPointSegments - 1`
-// with a floor of one elapsed segment. The floor exists because of WHERE
-// the two engines evaluate the test: upstream calls XLogCheckpointNeeded
-// from XLogWrite only when it has just opened a NEW segment
-// (xlog.c:2415-2440), so at CheckPointSegments == 1 — any max_wal_size
-// below two segments' worth — it still checkpoints once per segment.
-// goopg instead polls on VolumeCheckInterval, where a bare
-// `elapsed >= 0` is satisfied on every tick: measured on a 48 MB
-// max_wal_size cluster, that produced 42 checkpoints in 40 s of pgbench,
-// most of them against WAL that had not advanced a single segment
-// (M0131-S30.4).
+// elapsedSegmentsNeeded is how many segment boundaries the written (or, on a
+// standby, replayed) position must be past the redo segment before a volume
+// checkpoint is requested. Upstream tests XLogCheckpointNeeded(new_segno) only
+// when a segment is FINISHED (XLogWrite's finishing_seg arm, xlog.c; on a
+// standby XLogPageRead when replay leaves readSegNo, xlogrecovery.c), with
+// new_segno the finished segment:
+//
+//	finished >= redoSeg + (CheckPointSegments - 1)
+//
+// goopg polls a position instead, and a position in segment N means segment
+// N-1 is the last finished one, so the same test reads
+// N - redoSeg >= CheckPointSegments. Using CheckPointSegments - 1 here fired
+// one segment early (M0149-0078k: with max_wal_size = 4MB, 1MB segments and
+// the default target, goopg started a checkpoint as soon as the redo segment
+// was finished, which invalidated recovery 019's slot one checkpoint early).
+// CheckPointSegments is floored at 1, so a position that has not left the
+// redo segment never fires, even at a tiny max_wal_size (M0131-S30.4: a bare
+// elapsed >= 0 fired on every poll).
 func (c *Checkpointer) elapsedSegmentsNeeded() uint64 {
-	if segs := c.checkpointSegments(); segs > 1 {
-		return segs - 1
-	}
-	return 1
+	return c.checkpointSegments()
 }
 
 // CheckpointNow performs a synchronous, IMMEDIATE-speed

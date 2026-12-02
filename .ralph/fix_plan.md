@@ -17769,16 +17769,21 @@ verify each at HEAD when the task starts.
   - Test: TestPort\_PhysicalSlotReservesOnlyOnRequest \(goopg and PG 18.3\) now also checks named and typed columns, 019's pg\_walfile\_name\(lsn\) and an alias list. It fails when the analyzer entry is removed.
   - 019 limit sections: assertion 14 passes in both goopg-primary pairings \(all-goopg 11 -> 12, goopg primary->PG standby 13 -> 14\). Both now reach 15 and fail it: filed as 0078o.
   Movement: yes — tap 019\_replslot\_limit assertions 48/78→50/78
-- [ ] **M0149-0078k — the volume checkpoint fires one segment early**
+- [x] **M0149-0078k — the volume checkpoint fires one segment early**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 assertion 12 \(all-goopg only: got rep1\|f\|f\|lost\|, want rep1\|f\|t\|lost\|\) ← no checkpoint runs while max\_wal\_size is 40MB \(1 link; the early trigger is proven from the code, its effect on 12 is not yet: check with 0078l\).
   - PG \(XLogCheckpointNeeded, xlog.c\) checks in XLogWrite, on a finished segment, openLogSegNo >= redoSeg + CheckPointSegments - 1, with CheckPointSegments = max\_wal\_size in segments / \(1 + checkpoint\_completion\_target\). goopg's volumeTriggerFires \(checkpointer.go\) fires one segment earlier when CheckPointSegments >= 2. Compare when a checkpoint starts with a private PG 18.3.
+  - Done 2026-12-02: the link is proven. An instrumented all-goopg run logged a "checkpoint starting: wal" at segment 22, as soon as the redo segment 21 was finished; PG requests one only when it finishes segment 22. That checkpoint invalidated rep1 while the standby was still connected, before the test's own CHECKPOINT, so assertion 11 saw the message too early and the walsender then set restart\_lsn again \(12\).
+  - Fix: elapsedSegmentsNeeded is now CheckPointSegments, not CheckPointSegments - 1. goopg polls a position, and a position in segment N means segment N-1 is the last finished one. The same rule applies to a standby's replay position \(XLogPageRead\). Unit tests updated: TestCheckpointerCheckPointSegments, TestCheckpointerVolumeTriggerThreshold, TestCheckpointerVolumeTriggerRecoveryMeasuresReplay.
+  Movement: yes — tap 019\_replslot\_limit assertions 50/78→52/78
+  - all-goopg 13→15 \(11 and 12 pass\); goopg→PG 15 and PG→goopg 22 unchanged. Log: tmp/019-78k.txt.
 - [ ] **M0149-0078l — an invalidated slot keeps its walsender, and standby replies move it again**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 assertion 12 \(all-goopg: restart\_lsn is set again after the invalidation\) ← PG terminates the walsender that holds the slot, and an invalidated slot is never advanced \(1 link, proven by the 2026-12-02 run after 0078b; check 0078k first\).
   - PG \(InvalidatePossiblyObsoleteSlot, slot.c\) signals the walsender with an active\_pid and waits for it to go. goopg's AdvanceConfirmedFlushLSN moves restart\_lsn on every reply, invalidated or not. Without real processes, end the walsender's stream from inside \(no signal to a goopg pid\).
+  - 2026-12-02 \(0078k loop\): assertion 12 now passes. The slot was invalidated while its walsender was active only because of the early volume checkpoint \(0078k\); in 019's limit section the slot is now inactive when it is invalidated. The defect is real but its Path-to-TAP link is no longer proven; the only 019 step that invalidates an active slot is the SIGSTOP one \(0078g\).
 - [ ] **M0149-0078m — temporary slots outlive their session**
   Kind: impl
   Parent: M0149-0078
@@ -17788,11 +17793,17 @@ verify each at HEAD when the task starts.
   Parent: M0149-0078
   - Path-to-TAP: 019 assertion 11 \(all-goopg: the slot is invalidated at the CHECKPOINT before logstart, so the message comes too early\) ← after reconnect\(\) the slot's restart\_lsn is where the standby flushed, as with a PG standby \(1 link, proven by the 2026-12-02 0078h run: invalidated at segment 22 with a goopg standby, kept until segment 29 with a PG one\).
   - The walsender moves restart\_lsn from each reply's flush position \(handleStandbyCopyData, AdvanceConfirmedFlushLSN\), and waitForCatchup waits for replay\_lsn in pg\_stat\_replication, which comes from the same reply. So either the goopg standby's flush position is behind its replay position, or a reply is lost or comes from a different session. Probe first: print restart\_lsn, pg\_stat\_replication and the standby's reply positions after each reconnect\(\) on goopg and PG standbys. May also explain all-goopg assertion 12 \(0078k, 0078l\).
+  - 2026-12-02 \(0078k loop\): DISPROVEN for 019. The instrumented run showed restart\_lsn equal to pg\_current\_wal\_lsn\(\) after every reconnect\(\) with a goopg standby. The early invalidation came from the early volume checkpoint \(0078k\), and assertion 11 now passes. Nothing left on 019's path; close or re-scope when selected.
 - [ ] **M0149-0078o — a goopg primary lets a standby stream from an invalidated slot**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 assertion 15 \(both goopg-primary pairings: the standby never logs This replication slot has been invalidated due to "wal\_removed".\) ← START\_REPLICATION on an invalidated slot fails as in PG \(1 link, proven by the 2026-12-02 0078j run: the PG 18.3 standby's START\_REPLICATION on rep1 was not refused and hung about 3 minutes, until the primary stopped\).
   - PG 18 \(StartReplication and StartLogicalReplication, walsender.c, ReplicationSlotAcquire with error\_if\_invalid; RaiseSlotInvalidationError, slot.c\): ERROR 55000 can no longer access replication slot "rep1", DETAIL This replication slot has been invalidated due to "wal\_removed". goopg's replyStartReplication acquires the slot without looking at Invalidated. Check the SQL functions that acquire a slot too \(pg\_replication\_slot\_advance, pg\_logical\_slot\_get\_changes\), and how goopg sends a DETAIL on the replication protocol. With a goopg standby, 15 also needs 0078e. Compare with a private PG 18.3 primary.
+- [ ] **M0149-0078p — a volume checkpoint request made on a stale redo point runs a second checkpoint**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: none proven. Found in the 0078k loop: right after the test's CHECKPOINT, the primary logged a second "checkpoint starting: wal" while the WAL position was still in the new redo segment \(tmp/019k-primary.log of that loop\). The poll evaluated volumeTriggerFires against the previous redo while the CHECKPOINT command was running, then ran the checkpoint after it.
+  - PG \(XLogWrite, xlog.c\) re-reads RedoRecPtr with GetRedoRecPtr and tests XLogCheckpointNeeded again before RequestCheckpoint, and the checkpointer merges pending requests. Re-test the trigger after taking the checkpoint lock \(checkpointer.go, the volumeC arm\).
 - [ ] **M0149-0078c — pg_stat_activity does not show the walsender**
   Kind: impl
   Parent: M0149-0078

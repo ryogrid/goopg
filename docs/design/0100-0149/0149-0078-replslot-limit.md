@@ -43,14 +43,14 @@ section is the same kind of server as the standby.
 
 ## Assertions passed (of 26)
 
-| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | stops at (after 0078j) |
-|---|---|---|---|---|---|---|---|
-| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | fails 11 (0078n), 12 (0078k/l/n) and 15 (0078o, 0078e); stops before 17 (0078c) and before 21 (0078d) |
-| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | fails 15 (0078o); stops before 17 and 21 |
-| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
+| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | stops at (after 0078k) |
+|---|---|---|---|---|---|---|---|---|
+| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | fails 15 (0078o, 0078e); stops before 17 (0078c) and before 21 (0078d) |
+| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | fails 15 (0078o); stops before 17 and 21 |
+| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
 
-That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i and 50 after 0078j (the
-last three columns reran only the two limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
+That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j and 52 after 0078k (the
+0078h to 0078j columns reran only the two limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
 primary yet.
 
 ## The SIGSTOP step (0078g, owner: architecture)
@@ -178,3 +178,26 @@ goopg's pg_proc seed also has (ledger). In the select list goopg still types the
 
 Assertion 15 now runs with a goopg primary and fails: the primary accepts START_REPLICATION on the invalidated slot
 instead of refusing it with PG's "can no longer access replication slot" error (0078o).
+
+## The volume checkpoint trigger (0078k)
+
+PG requests a checkpoint for WAL volume only when a segment is finished (`XLogWrite`, the `finishing_seg` arm; on a
+standby `XLogPageRead` when replay leaves a segment), and asks `XLogCheckpointNeeded` about the finished segment:
+
+```
+finished_segno >= redo_segno + (CheckPointSegments - 1)
+```
+
+goopg's checkpointer polls a position instead (`volumeTriggerFires`). A position in segment N means segment N-1 is
+the last finished one, so the same rule is `N - redo_segno >= CheckPointSegments`. goopg compared against
+`CheckPointSegments - 1` and so fired one segment early. In 019 (1MB segments, `max_wal_size = 4MB`, so
+CheckPointSegments = 2) the primary started a `wal` checkpoint as soon as the redo segment was finished. That
+checkpoint invalidated rep1 while the standby of the last `reconnect()` was still connected, before the test's own
+CHECKPOINT: assertion 11 found the message before `logstart`, and the still-running walsender set `restart_lsn`
+again (12). With the fix both pass with a goopg standby, and the slot is inactive when it is invalidated.
+
+The instrumented run also showed that after every `reconnect()` the slot's `restart_lsn` equals the primary's
+current LSN with a goopg standby, which disproves 0078n's hypothesis for 019. A second, redundant `wal` checkpoint
+still runs when the poll reads the old redo point while a CHECKPOINT command is running; PG rereads `RedoRecPtr`
+before requesting (filed as 0078p, not on 019's path).
+
