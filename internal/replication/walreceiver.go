@@ -571,8 +571,7 @@ func (r *WalReceiver) startStreaming() error {
 		case libpq.MsgCopyBothResponse:
 			return nil
 		case libpq.MsgErrorResponse:
-			return fmt.Errorf("walreceiver: START_REPLICATION rejected: %s",
-				summariseErrorResponse(f.Payload))
+			return newStartStreamingError(f.Payload)
 		case libpq.MsgRowDescription:
 			if len(f.Payload) >= 2 {
 				noCopy.nfields = int(binary.BigEndian.Uint16(f.Payload))
@@ -1034,9 +1033,16 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 				if restarted.Load() {
 					continue
 				}
-				logger.Warn("walreceiver dial failed; will retry",
-					"event", xlog.EventWalreceiverDialFailed,
-					"primary", addr, "err", err, "backoff", backoff)
+				var sse *StartStreamingError
+				if errors.As(err, &sse) {
+					// PG's walreceiver exits with this FATAL and is started
+					// again; goopg retries in place. M0149-0078e.
+					logger.Log(ctx, xlog.LogLevelFatal, sse.LogMessage())
+				} else {
+					logger.Warn("walreceiver dial failed; will retry",
+						"event", xlog.EventWalreceiverDialFailed,
+						"primary", addr, "err", err, "backoff", backoff)
+				}
 				select {
 				case <-ctx.Done():
 					return

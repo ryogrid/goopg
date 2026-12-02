@@ -43,13 +43,13 @@ section is the same kind of server as the standby.
 
 ## Assertions passed (of 26)
 
-| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | after 0078o | after 0078c | after 0078d | stops at (after 0078d) |
+| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | after 0078o | after 0078c | after 0078d | after 0078e | stops at (after 0078e) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | 15 | 16 | 22 | fails 15 (0078e) and 18 (0078f); 19 and 20 are not ported (0078g) |
-| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | 16 | 18 | 24 | all 24 ported assertions pass |
-| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f); 19 and 20 are not ported (0078g) |
+| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | 15 | 16 | 22 | 23 | fails 18 (0078f); 19 and 20 are not ported (0078g) |
+| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | 16 | 18 | 24 | 24 | all 24 ported assertions pass |
+| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 23 | fails 18 (0078f); 19 and 20 are not ported (0078g) |
 
-That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j, 52 after 0078k, 53 after 0078o, 56 after 0078c and 68 after 0078d (the
+That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j, 52 after 0078k, 53 after 0078o, 56 after 0078c, 68 after 0078d and 70 after 0078e (the
 0078h to 0078j columns reran only the two limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
 primary yet.
 
@@ -271,3 +271,19 @@ Known gaps, ledgered and not on the 019 path:
 - The planner still types `now()`, `current_timestamp` and the two-argument
   `to_timestamp` as `timestamp`, so they print without an offset.
 - A `timestamptz` view cell ignores the session TimeZone.
+
+## A refused START_REPLICATION in the standby log (0078e)
+
+PG's walreceiver raises `could not start WAL streaming: %s` with
+`pchomp(PQerrorMessage(conn))` when the primary answers START_REPLICATION with an
+error (libpqrcv_startstreaming). The walreceiver has no exception handler, so the
+ERROR becomes FATAL. libpq's message (pqBuildErrorMessage3, default verbosity)
+carries the primary's severity and message, then its DETAIL, HINT, QUERY and, for
+an error, CONTEXT lines. Assertion 15 looks for the invalidation DETAIL there.
+
+goopg's walreceiver now returns a `StartStreamingError` that holds both the old
+summary (`Error()`, still matched by the logical receiver's retry rules) and
+`pqErrorMessage`. The launcher logs `LogMessage()` at `xlog.LogLevelFatal` in
+place of its "dial failed; will retry" warning. Unlike PG, goopg retries in the
+same goroutine instead of exiting and being restarted. The logical apply worker
+and the other `summariseErrorResponse` users still log only the code and message.

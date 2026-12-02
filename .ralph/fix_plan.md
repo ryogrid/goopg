@@ -17835,11 +17835,14 @@ verify each at HEAD when the task starts.
   - Done 2026-12-03: Slot.InactiveSince \(not saved\) is set at create, release, advance, a refused acquire of an invalidated slot, and per slot at load; cleared on acquire. pg\_replication\_slots.inactive\_since is a timestamptz, NULL while active. to\_timestamp\(float8\) is PG's float8\_timestamptz \(rounding after the Postgres-epoch shift, NaN and range errors\), typed timestamptz. Tests: TestSlotsInactiveSince, TestToTimestampFloat8 \(both mutation-checked\); tmp/inact-probe.sh and tmp/tots-probe.sh match PG 18.3 except two pre-existing gaps in the ledger \(a timestamptz view cell ignores the session TimeZone; a set-returning call in FROM of pg\_replication\_slot\_advance\). Not done: now\(\)/current\_timestamp and to\_timestamp\(text, text\) are still typed timestamp \(ledger\).
   Movement: yes — tap 019\_replslot\_limit assertions 56/78→68/78
   - all-goopg 16→22, goopg→PG 18→24, PG→goopg 22. Remaining: "check that replication has been broken" \(0078e/0078f\) and "have walreceiver pid" \(terminate-walsender\). Log: tmp/019d-full.txt.
-- [ ] **M0149-0078e — a goopg standby drops the DETAIL of a rejected START_REPLICATION**
+- [x] **M0149-0078e — a goopg standby drops the DETAIL of a rejected START_REPLICATION**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 assertion 15 \(PG primary→goopg standby: the DETAIL is never logged\) ← the standby logs the primary's whole error \(1 link, proven by the 2026-12-01 run\).
   - The standby logs only "START\_REPLICATION rejected: 55000: can no longer access replication slot rep1", because summariseErrorResponse \(replication\_util.go\) keeps only the code and message. 019 looks for the DETAIL: This replication slot has been invalidated due to "wal\_removed". PG logs the error as: could not start WAL streaming: ERROR: ..., followed by DETAIL: ... \(libpqrcv\_startstreaming with pchomp\(PQerrorMessage\)\). Check every user of summariseErrorResponse, the apply worker's retry check on SQLSTATE 55006 \(isPermanent\) among them. Compare with a private PG 18.3 standby.
+  - Done 2026-12-04: the physical walreceiver returns a StartStreamingError for a refused START\_REPLICATION; the launcher logs it at FATAL as PG does: could not start WAL streaming: followed by pchomp\(PQerrorMessage\) \(pqErrorMessage, after libpq's pqBuildErrorMessage3: severity, message, DETAIL, HINT, QUERY, CONTEXT\). Error\(\) keeps the old text, so the isPermanent matchers are unchanged. TestStartStreamingErrorMessage. Not done \(ledger\): the logical apply worker and the other summariseErrorResponse users still log the summary only; goopg retries in place where PG's walreceiver exits and is restarted.
+  Movement: yes — tap 019\_replslot\_limit assertions 68/78→70/78
+  - all-goopg 22→23, PG→goopg 22→23 \(assertion 15 passes\), goopg→PG 24. Only 18 \(0078f\) fails; 19 and 20 are not ported \(0078g\). Log: tmp/019e-full.txt.
 - [ ] **M0149-0078f — pg_stat_activity does not show the walreceiver**
   Kind: impl
   Parent: M0149-0078
