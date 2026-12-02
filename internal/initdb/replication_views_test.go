@@ -188,7 +188,7 @@ func TestPgReplicationSlotsViewRendersBothKinds(t *testing.T) {
 	if _, err := slots.CreateLogical("logical1", "pgoutput", dbOID, 0x500); err != nil {
 		t.Fatal(err)
 	}
-	if err := registerReplicationSlotsView(cat, slots); err != nil {
+	if err := registerReplicationSlotsView(cat, slots, nil); err != nil {
 		t.Fatal(err)
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: "pg_catalog", Name: "pg_replication_slots"})

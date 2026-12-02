@@ -43,15 +43,14 @@ section is the same kind of server as the standby.
 
 ## Assertions passed (of 26)
 
-| pairing | first run | after 0078a | stops at |
-|---|---|---|---|
-| all-goopg | 3 | 7 | assertion 9 (0078b), before 17 (0078c) and before 21 (0078d) |
-| goopg primary → PG 18.3 standby | 3 | 7 | the same |
-| PG 18.3 primary → goopg standby | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
+| pairing | first run | after 0078a | after 0078b | stops at (after 0078b) |
+|---|---|---|---|---|
+| all-goopg | 3 | 7 | 11 | fails 11 (0078h), 12 (0078k/l) and 13 (0078i); stops at 14 (0078j), before 17 (0078c) and before 21 (0078d) |
+| goopg primary → PG 18.3 standby | 3 | 7 | 12 | the same, but 12 passes |
+| PG 18.3 primary → goopg standby | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
 
-That was 28 of 78 at first, and 36 after 0078a. With a goopg primary, 5, 6 and 16 pass. Assertion 1 (0078a), and 2, 3, 4, 7 and 8 (0078b) fail.
-Assertions 10 to 15 have not run there, so slot invalidation and its messages are not tested yet, and more blockers may
-appear.
+That was 28 of 78 at first, 36 after 0078a and 45 after 0078b. With a goopg primary, assertions 1 to 10 and 16 now
+pass. Assertion 15 has not run there yet.
 
 ## The SIGSTOP step (0078g, owner: architecture)
 
@@ -84,3 +83,40 @@ standby reply (`PhysicalConfirmReceivedLocation`). goopg now does the same, with
 
 Not ported (ledger): a reserving slot starts at the current write position, where PG starts at the last checkpoint's redo
 pointer; goopg still saves a physical slot's `confirmed_flush` in its state file; repeated options are not rejected.
+
+## WAL availability and invalidation by segment (0078b)
+
+`xlog/walavail.go` ports `GetWALAvailability`, `KeepLogSeg` and `XLogMBVarToSegs` (xlog.c), and the `safe_wal_size`
+arithmetic of `pg_get_replication_slots` (slotfuncs.c). The four states come from the slot's `restart_lsn`, the write
+position, the slots' oldest `restart_lsn`, the last removed segment and the live `max_wal_size`, `wal_keep_size` and
+`max_slot_wal_keep_size`:
+
+- **reserved**: the slot's segment is kept, and is within `max_wal_size` of the write position;
+- **extended**: kept, but only because of the slots or `wal_keep_size`;
+- **unreserved**: not kept, but still on disk; the next checkpoint removes it;
+- **lost**: removed, or the slot was invalidated.
+
+`safe_wal_size` is an `int8`: `(restart segment + max(slot limit, wal_keep_size) + 1) × segment size − write position`.
+It can be negative, and is NULL for a lost slot or while `max_slot_wal_keep_size` is -1.
+
+- **The last removed segment.** `Writer.LastRemovedSegNo` (PG: `XLogCtl->lastRemovedSegNo`) is raised before each segment
+  is removed or recycled, so a reader never sees a file as present after it is gone. It is 0 after a restart, as in PG.
+- **Invalidation.** PG invalidates at the checkpoint, after `KeepLogSeg`, every slot whose `restart_lsn` is before the
+  first kept segment (`InvalidateObsoleteReplicationSlots`, `RS_INVAL_WAL_REMOVED`), and clears its `restart_lsn`.
+  `Slots.InvalidateWALRemoved` does the same; it replaces `InvalidateLagging`, which compared byte lag with the limit
+  and so dropped a slot exactly at the limit, where PG keeps it for the rest of its segment.
+- **Live settings.** `Slots.KeepSettings` (set by `applyCheckpointGUCs` at startup and on every reload) feeds both the
+  view and the retainer, so a reload of any of the three settings reaches the WAL removal too.
+
+`tmp/avail-probe.sh` runs the same steps on goopg and a private PG 18.3 with 1MB segments. `wal_status` matches at every
+step; `safe_wal_size` differs only by goopg's write position inside the segment. `TestPort_SlotWALAvailability` checks the
+same sequence on both.
+
+The race this exposed in `TestPort_PgReceivewal020` is a test fix: pg_receivewal now streams from the current position,
+because its slot has no `restart_lsn` (0078a), and the drop right after the kill can reach the server before the
+walsender has seen the EOF. PG also frees the slot only when the walsender exits; upstream avoids the race with `--endpos`.
+
+Not ported (ledger): `max_slot_wal_keep_size = 0` is still no limit for the retainer, where PG keeps no slot WAL; the
+view ignores the WAL summarizer's kept LSN; there is no `invalidation_reason` column. Filed as children: the log lines
+(0078h, 0078i), the record from `pg_create_physical_replication_slot` (0078j), the early volume checkpoint (0078k), the
+walsender of an invalidated slot (0078l) and temporary slots that outlive their session (0078m).

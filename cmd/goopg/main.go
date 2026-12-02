@@ -924,9 +924,14 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 				}
 			}
 		}
-		// pg_replication_slots shows safe_wal_size only under a limit.
+		// The WAL-keeping settings in force, for pg_replication_slots
+		// (wal_status, safe_wal_size) and the slot-aware WAL retention.
 		if rt.Slots != nil {
-			rt.Slots.SetMaxWALKeepSizeMB(int64(intGUC(registry, "max_slot_wal_keep_size", -1)))
+			rt.Slots.SetKeepSettings(xlog.KeepSettings{
+				MaxWALSizeMB:         int64(intGUC(registry, "max_wal_size", 1024)),
+				WALKeepSizeMB:        int64(intGUC(registry, "wal_keep_size", 0)),
+				MaxSlotWALKeepSizeMB: int64(intGUC(registry, "max_slot_wal_keep_size", -1)),
+			})
 		}
 		// The walwriter and bgwriter re-read their PGC_SIGHUP settings on a
 		// reload (M0122-0008); before this they were boot-time only.
@@ -968,6 +973,11 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			// max_wal_size, wired into rt.WAL's Config above via
 			// WALMaxSize).
 			CheckPointDistanceEstimateFn: rt.Checkpointer.CheckPointDistanceEstimate,
+		}
+		// Reloads of wal_keep_size and max_slot_wal_keep_size apply at the
+		// next checkpoint (M0149-0078b).
+		if rt.Slots != nil {
+			retainer.Settings = rt.Slots.KeepSettings
 		}
 		if v, ok := cfg.Registry.Get("checkpoint_completion_target"); ok {
 			if f, err := strconv.ParseFloat(v.Display(), 64); err == nil {

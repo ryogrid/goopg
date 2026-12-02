@@ -33,7 +33,7 @@ import (
 // streaming replication (M0005); logical slots support
 // logical-decoding-based replication (M0008). The shape is shared
 // to keep retention paths uniform — `MinRestartLSN` /
-// `InvalidateLagging` already work the same for both kinds.
+// `InvalidateWALRemoved` work the same for both kinds.
 type SlotKind string
 
 const (
@@ -130,17 +130,22 @@ type Slots struct {
 	// there is one (LimitSavedLSNs).
 	shutdownLSN uint64
 
-	// maxWALKeepMB is the current max_slot_wal_keep_size, in MB.
-	maxWALKeepMB atomic.Int64
+	// keep holds the settings in force that decide how much WAL is kept.
+	keep atomic.Pointer[KeepSettings]
 }
 
-// SetMaxWALKeepSizeMB records the current max_slot_wal_keep_size (MB; -1 =
-// no limit), at startup and on every reload. pg_replication_slots reads it.
-func (s *Slots) SetMaxWALKeepSizeMB(mb int64) { s.maxWALKeepMB.Store(mb) }
+// SetKeepSettings records max_wal_size, wal_keep_size and
+// max_slot_wal_keep_size as they are now, at startup and on every reload.
+// pg_replication_slots and the WAL retention read them. M0149-0078a/b.
+func (s *Slots) SetKeepSettings(set KeepSettings) { s.keep.Store(&set) }
 
-// MaxWALKeepSizeMB is the value SetMaxWALKeepSizeMB recorded last, or PG's
-// default of -1.
-func (s *Slots) MaxWALKeepSizeMB() int64 { return s.maxWALKeepMB.Load() }
+// KeepSettings returns what SetKeepSettings recorded last, or PG's defaults.
+func (s *Slots) KeepSettings() KeepSettings {
+	if p := s.keep.Load(); p != nil {
+		return *p
+	}
+	return DefaultKeepSettings
+}
 
 var (
 	ErrSlotExists       = errors.New("replication slot already exists")
@@ -161,7 +166,6 @@ func OpenSlots(dataDir string) (*Slots, error) {
 		return nil, fmt.Errorf("slots: mkdir %s: %w", root, err)
 	}
 	s := &Slots{dir: root, m: make(map[string]*Slot)}
-	s.maxWALKeepMB.Store(-1)
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, fmt.Errorf("slots: readdir %s: %w", root, err)
@@ -625,53 +629,30 @@ func (s *Slots) AdvanceCatalogXmin(name string, xid uint64) error {
 	return s.writeSlotLocked(slot)
 }
 
-// InvalidateLagging marks every non-invalidated slot whose lag
-// (currentLSN - RestartLSN) exceeds maxKeepBytes as invalidated, and
-// returns the names of the slots that were just invalidated. Callers
-// (the slot-aware retention hook on the checkpointer) drive this
-// before computing the keep horizon so a single laggy standby can't
-// pin WAL forever.
+// InvalidateWALRemoved is InvalidateObsoleteReplicationSlots with
+// RS_INVAL_WAL_REMOVED (slot.c): every valid slot whose restart_lsn is before
+// oldestLSN, the first byte of the oldest segment the checkpoint keeps, is
+// invalidated, and its restart_lsn becomes InvalidXLogRecPtr
+// (InvalidatePossiblyObsoleteSlot). A slot that reserves no WAL is left alone.
+// It returns the names of the slots it invalidated. M0149-0078b.
 //
-// A slot that has not reserved WAL (RestartLSN 0) has no lag and is left
-// alone (DetermineSlotInvalidationCause, slot.c). M0149-0078a.
-//
-// maxKeepBytes <= 0 disables the bound — no slot is ever invalidated.
-// This matches upstream's `max_slot_wal_keep_size = -1` default
-// (unlimited retention).
-//
-// currentLSN is typically the writer's WrittenLSN at checkpoint time;
-// it must be ≥ every slot's RestartLSN for the lag computation to be
-// meaningful (slots that somehow advanced past it are treated as
-// zero-lag and left alone).
-//
-// Active slots are still invalidated — upstream behaves the same way:
-// the next standby-status reply from the laggy walsender will fail
-// because the slot's RestartLSN is now considered stale, and the
-// operator must rebuild the standby from a fresh base backup. v0
-// inherits that semantics.
-func (s *Slots) InvalidateLagging(currentLSN uint64, maxKeepBytes int64) ([]string, error) {
-	if maxKeepBytes <= 0 || currentLSN == 0 {
-		return nil, nil
-	}
+// Not ported (deferral ledger): PG also terminates a walsender that holds
+// the slot and logs "invalidating obsolete replication slot".
+func (s *Slots) InvalidateWALRemoved(oldestLSN uint64) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var invalidated []string
 	for _, slot := range s.m {
-		if slot.Invalidated || slot.RestartLSN == 0 {
+		if slot.Invalidated || slot.RestartLSN == 0 || slot.RestartLSN >= oldestLSN {
 			continue
 		}
-		if slot.RestartLSN >= currentLSN {
-			continue
-		}
-		if currentLSN-slot.RestartLSN <= uint64(maxKeepBytes) {
-			continue
-		}
-		slot.Invalidated = true
+		restart := slot.RestartLSN
+		slot.Invalidated, slot.RestartLSN = true, 0
 		if err := s.writeSlotLocked(slot); err != nil {
-			// Roll back the in-memory flip so a transient I/O
-			// failure doesn't strand the slot in a "logically
-			// invalidated, durably alive" inconsistent state.
-			slot.Invalidated = false
+			// Roll back the in-memory flip so a transient I/O failure
+			// does not strand the slot "logically invalidated, durably
+			// alive".
+			slot.Invalidated, slot.RestartLSN = false, restart
 			return invalidated, err
 		}
 		invalidated = append(invalidated, slot.Name)

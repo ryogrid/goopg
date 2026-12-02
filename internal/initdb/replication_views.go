@@ -416,7 +416,7 @@ func registerReplicationOriginStatusView(cat *catalog.InMemory, ps *catalog.PubS
 // are placeholders, and `inactive_since`, `failover`, `synced` and the
 // columns after them are missing. See
 // docs/design/0008-0001-logical-decoding-pipeline.md.
-func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) error {
+func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal *xlog.Writer) error {
 	tbl := &catalog.Table{
 		Schema: "pg_catalog",
 		Name:   "pg_replication_slots",
@@ -434,7 +434,7 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) erro
 			{Name: "restart_lsn", Type: catalog.Type{Name: "text"}},
 			{Name: "confirmed_flush_lsn", Type: catalog.Type{Name: "text"}},
 			{Name: "wal_status", Type: catalog.Type{Name: "text"}},
-			{Name: "safe_wal_size", Type: catalog.Type{Name: "text"}},
+			{Name: "safe_wal_size", Type: catalog.Type{Name: "int8"}},
 			{Name: "two_phase", Type: catalog.Type{Name: "text"}},
 			{Name: "two_phase_at", Type: catalog.Type{Name: "text"}},
 		},
@@ -445,8 +445,20 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) erro
 			return nil
 		}
 		all := slots.List()
+		// PG reads the write position and the settings once per call.
+		var st *xlog.WALState
+		if wal != nil && wal.SegmentSize() > 0 {
+			st = &xlog.WALState{
+				CurrPos:          max(wal.DrainedLSN(), wal.FlushedLSN()),
+				MinSlotLSN:       slots.MinRestartLSN(),
+				LastRemovedSegNo: wal.LastRemovedSegNo(),
+				SegSize:          wal.SegmentSize(),
+				Settings:         slots.KeepSettings(),
+			}
+		}
 		out := make([][]string, 0, len(all))
 		for _, sl := range all {
+			walStatus, safeWALSize := slotWALColumns(sl, st)
 			// pg_replication_slots is pg_get_replication_slots() LEFT
 			// JOIN pg_database ON datoid = oid. M0149-0125.
 			datoid, database := catalog.VirtualNull, sl.LegacyDatabase
@@ -469,8 +481,8 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) erro
 				formatXmin(sl.CatalogXmin),
 				lsnOrNull(sl.RestartLSN),
 				slotConfirmedFlush(sl),
-				slotWalStatus(sl),
-				slotSafeWALSize(sl, slots.MaxWALKeepSizeMB()),
+				walStatus,
+				safeWALSize,
 				boolText(sl.TwoPhase), // two_phase (M0149-0068a)
 				twoPhaseAtText(sl),
 			})
@@ -923,31 +935,43 @@ func slotConfirmedFlush(s xlog.Slot) string {
 	return lsnOrNull(s.ConfirmedFlushLSN)
 }
 
-// slotSafeWALSize renders safe_wal_size. It is NULL for a lost slot and
-// while max_slot_wal_keep_size is negative (pg_get_replication_slots).
-// Otherwise PG shows a byte count, even for a slot that has not reserved
-// WAL; goopg does not compute it yet (M0149-0078b).
-func slotSafeWALSize(s xlog.Slot, maxKeepMB int64) string {
-	if s.Invalidated || maxKeepMB < 0 {
-		return catalog.VirtualNull
+// slotWALColumns renders wal_status and safe_wal_size as
+// pg_get_replication_slots does (slotfuncs.c): wal_status from
+// GetWALAvailability (NULL for a slot that reserves no WAL, lost for an
+// invalidated one unless a walsender still holds it, which shows
+// unreserved), and safe_wal_size NULL for a lost slot and while
+// max_slot_wal_keep_size is negative. st is nil when no WAL writer is
+// attached; then a valid slot shows reserved and safe_wal_size is NULL.
+// M0149-0078a/b.
+func slotWALColumns(s xlog.Slot, st *xlog.WALState) (walStatus, safeWALSize string) {
+	state := xlog.WALAvailReserved
+	switch {
+	case s.Invalidated:
+		state = xlog.WALAvailRemoved
+	case s.RestartLSN == 0:
+		state = xlog.WALAvailInvalidLSN
+	case st != nil:
+		state = xlog.GetWALAvailability(s.RestartLSN, *st)
 	}
-	return ""
-}
-
-// slotWalStatus mirrors upstream's pg_replication_slots.wal_status:
-// `reserved` for live slots, `lost` for invalidated ones, and NULL for a
-// slot that has not reserved WAL (WALAVAIL_INVALID_LSN). The
-// `extended` / `unreserved` states upstream uses for the in-between
-// lag tier aren't surfaced yet — v0's retention path either keeps
-// the slot live or invalidates it outright.
-func slotWalStatus(s xlog.Slot) string {
-	if s.Invalidated {
-		return "lost"
+	switch state {
+	case xlog.WALAvailInvalidLSN:
+		walStatus = catalog.VirtualNull
+	case xlog.WALAvailReserved:
+		walStatus = "reserved"
+	case xlog.WALAvailExtended:
+		walStatus = "extended"
+	case xlog.WALAvailUnreserved:
+		walStatus = "unreserved"
+	default:
+		walStatus = "lost"
+		if s.RestartLSN != 0 && s.Active() {
+			walStatus, state = "unreserved", xlog.WALAvailUnreserved
+		}
 	}
-	if s.RestartLSN == 0 {
-		return catalog.VirtualNull
+	if state == xlog.WALAvailRemoved || st == nil || st.Settings.MaxSlotWALKeepSizeMB < 0 {
+		return walStatus, catalog.VirtualNull
 	}
-	return "reserved"
+	return walStatus, fmt.Sprintf("%d", xlog.SafeWALSize(s.RestartLSN, st.CurrPos, st.Settings, st.SegSize))
 }
 
 // slotActivePID renders active_pid: the holder's pid, or NULL when nobody

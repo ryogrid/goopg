@@ -17724,12 +17724,49 @@ verify each at HEAD when the task starts.
   - 019: 28 -> 36 of 78. Both goopg-primary pairings 3 -> 7 \(assertions 1 to 4 now pass\), PG primary 22. 2 to 4 are genuine: no limit is set there, so NULL is PG's answer; wal\_status is still always reserved \(0078b\).
   - Ports: 019 shortcut, 001 \(both\), 013, 038 shortcut, 047, basebackup 010 \(6\), receivewal 020, the SlotConfirmedFlush interop and the five e2e standby and failover tests pass. Race: xlog clean; replication fails only on M0149-0112 \(HEAD 2 of 6 runs, this change 3 of 6\).
   Movement: yes — tap 019\_replslot\_limit assertions 28/78→36/78
-- [ ] **M0149-0078b — wal_status is only reserved or lost, and safe_wal_size is always an empty text value**
+- [x] **M0149-0078b — wal_status is only reserved or lost, and safe_wal_size is always an empty text value**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 assertions 2, 3, 4, 7 and 8 fail, and the limit section stops at assertion 9 with "operator <= has incompatible operand types text and int8" \(both goopg-primary pairings\) ← wal\_status and safe\_wal\_size as in PG \(1 link, proven by the 2026-12-01 run\).
   - PG: GetWALAvailability \(xlog.c\) and pg\_get\_replication\_slots \(slotfuncs.c\): reserved, extended, unreserved and lost from max\_wal\_size, wal\_keep\_size, max\_slot\_wal\_keep\_size and the oldest segment on disk. safe\_wal\_size is int8, or NULL when the slot is lost or max\_slot\_wal\_keep\_size is -1. slotWalStatus looks only at Invalidated. Use the settings that are in force, so a reload counts \(main.go sets MaxSlotKeepBytes when it starts\). Compare with a private PG 18.3. File a blocker after assertion 9 only once a run proves it.
   - 2026-12-02 \(after 0078a\): assertions 2 to 4 pass now; 7 and 8 still fail and the section still stops at 9. safe\_wal\_size is NULL while the limit is negative and still '' \(text\) under a limit. Slots.MaxWALKeepSizeMB holds the live limit for the view; the WAL retention still uses the limit read at startup \(MaxSlotKeepBytes\), so a reload does not reach it.
+  - 2026-12-02 \(done\): ported GetWALAvailability, KeepLogSeg and XLogMBVarToSegs \(xlog.c\) and the safe\_wal\_size arithmetic of pg\_get\_replication\_slots \(slotfuncs.c\) to xlog/walavail.go. wal\_status is now reserved, extended, unreserved or lost, from max\_wal\_size, wal\_keep\_size, max\_slot\_wal\_keep\_size, the slots' oldest restart\_lsn and the last removed segment \(Writer.LastRemovedSegNo, set before each segment is removed or recycled\). safe\_wal\_size is int8, NULL when the slot is lost or the limit is -1.
+  - The invalidation is PG's too: InvalidateWALRemoved drops each slot whose restart\_lsn is before the oldest kept segment, as KeepLogSeg computes it, and clears its restart\_lsn \(InvalidateObsoleteReplicationSlots, RS\_INVAL\_WAL\_REMOVED\). It replaces InvalidateLagging, which compared bytes and so invalidated a slot exactly at the limit, where PG still keeps it. The retainer reads the live settings \(Slots.KeepSettings, set at start and on every reload\), so a reload now reaches the WAL removal.
+  - tmp/avail-probe.sh: goopg and a private PG 18.3 \(1MB segments\) give the same wal\_status at every step: reserved, reserved after a reload, extended, unreserved, lost after CHECKPOINT. safe\_wal\_size differs by 176 bytes, goopg's write position inside the segment. The only other difference is the missing invalidation\_reason column \(ledger\).
+  - Tests: walavail\_test.go, TestRetainInvalidatesByWholeSegments \(at the limit, one segment past, kept by wal\_keep\_size, no limit\), TestSlotsInvalidateWALRemoved, replication\_slots\_walavail\_test.go \(the view on a real writer\), TestPort\_SlotWALAvailability \(goopg and PG 18.3, 3 of 3 runs\). Two mutations were missed at first \(the column type and the view's last removed segment\); a pg\_typeof check and the real-writer test now catch them. A small-segment divide by zero in applyWalKeepSize was fixed on the way.
+  - It also fixes a race that 0078a exposed in TestPort\_PgReceivewal020: pg\_receivewal's slot has no restart\_lsn now, so it streams from the current position, and the drop that follows the kill lost the race with the walsender's exit \(HEAD failed 6 of 6, d384e524f passed 6 of 6\). The slot is free about 5 ms after the kill, as in PG, which frees it at walsender exit. Upstream never races this because pg\_receivewal exits by itself at --endpos. The test now waits for active = f before the drop \(5 of 5\).
+  - 019: 36 -> 45 of 78. all-goopg 7 -> 11, goopg primary->PG standby 7 -> 12, PG primary 22. Both goopg-primary pairings now reach 14. The blockers it proved are 0078h to 0078l below.
+  - Ports: slot, retention and basebackup ports pass, and also 004, 025, 026 and 043. Race: xlog clean; replication fails only on M0149-0112.
+  Movement: yes — tap 019\_replslot\_limit assertions 36/78→45/78
+- [ ] **M0149-0078h — no "invalidating obsolete replication slot" log**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 11 \(both goopg-primary pairings: not logged\) ← the checkpoint that invalidates a slot logs PG's message \(1 link, proven by the 2026-12-02 run after 0078b\).
+  - PG \(ReportSlotInvalidation, slot.c\): LOG invalidating obsolete replication slot "rep1", with a DETAIL for the cause \(The slot's restart\_lsn %X/%X exceeds the limit by %llu bytes.\) and a HINT \(You might need to increase "max\_slot\_wal\_keep\_size".\). If an active walsender held the slot, PG first logs terminating process %d to release replication slot "rep1" \(0078l\). Compare the log lines with a private PG 18.3.
+- [ ] **M0149-0078i — no "checkpoint complete: " log line**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 13 \(both goopg-primary pairings: not logged\) ← a checkpoint logs PG's "checkpoint complete: " line \(1 link, proven by the 2026-12-02 run after 0078b\).
+  - PG logs it when log\_checkpoints is on \(the PG 18 default\), from LogCheckpointEnd \(xlog.c\), with the buffers, WAL file and timing fields. Check the "checkpoint starting: " line and the restartpoint lines too. Compare with a private PG 18.3.
+- [ ] **M0149-0078j — pg_create_physical_replication_slot returns text, not a record**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 stops at assertion 14 \(both goopg-primary pairings\): SELECT pg\_walfile\_name\(lsn\) FROM pg\_create\_physical\_replication\_slot\('s2', true\) has no column lsn ← the function returns the record \(slot\_name name, lsn pg\_lsn\) as in PG \(1 link, proven by the 2026-12-02 run after 0078b\).
+  - Check the other slot functions that return records \(pg\_create\_logical\_replication\_slot, pg\_replication\_slot\_advance, pg\_copy\_\*\) in the FROM clause and in the select list. Compare with a private PG 18.3.
+- [ ] **M0149-0078k — the volume checkpoint fires one segment early**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 12 \(all-goopg only: got rep1\|f\|f\|lost\|, want rep1\|f\|t\|lost\|\) ← no checkpoint runs while max\_wal\_size is 40MB \(1 link; the early trigger is proven from the code, its effect on 12 is not yet: check with 0078l\).
+  - PG \(XLogCheckpointNeeded, xlog.c\) checks in XLogWrite, on a finished segment, openLogSegNo >= redoSeg + CheckPointSegments - 1, with CheckPointSegments = max\_wal\_size in segments / \(1 + checkpoint\_completion\_target\). goopg's volumeTriggerFires \(checkpointer.go\) fires one segment earlier when CheckPointSegments >= 2. Compare when a checkpoint starts with a private PG 18.3.
+- [ ] **M0149-0078l — an invalidated slot keeps its walsender, and standby replies move it again**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 12 \(all-goopg: restart\_lsn is set again after the invalidation\) ← PG terminates the walsender that holds the slot, and an invalidated slot is never advanced \(1 link, proven by the 2026-12-02 run after 0078b; check 0078k first\).
+  - PG \(InvalidatePossiblyObsoleteSlot, slot.c\) signals the walsender with an active\_pid and waits for it to go. goopg's AdvanceConfirmedFlushLSN moves restart\_lsn on every reply, invalidated or not. Without real processes, end the walsender's stream from inside \(no signal to a goopg pid\).
+- [ ] **M0149-0078m — temporary slots outlive their session**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: none proven yet. Found during 0078b: after PG's pg\_basebackup ran against a goopg primary, its pg\_basebackup\_N slot was still listed. PG drops a temporary slot when its session ends \(ReplicationSlotCleanup\). Prove which 019 assertion it changes before working on it.
 - [ ] **M0149-0078c — pg_stat_activity does not show the walsender**
   Kind: impl
   Parent: M0149-0078

@@ -100,7 +100,7 @@ func TestUnreservedSlotHasNoLag(t *testing.T) {
 	if got := slots.MinRestartLSN(); got != 10 {
 		t.Fatalf("MinRestartLSN after the first reply = %d, want 10", got)
 	}
-	if inv, err := slots.InvalidateLagging(w.WrittenLSN(), 32); err != nil || len(inv) != 1 {
+	if inv, err := slots.InvalidateWALRemoved(w.WrittenLSN()); err != nil || len(inv) != 1 {
 		t.Fatalf("invalidated after the first reply = %v, %v; want [u]", inv, err)
 	}
 }

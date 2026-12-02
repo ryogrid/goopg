@@ -422,6 +422,11 @@ type Writer struct {
 type state struct {
 	cfg Config
 
+	// lastRemovedSeg is the newest segment number removed or recycled since
+	// startup (0 = none): XLogCtl->lastRemovedSegNo, which
+	// UpdateLastRemovedPtr sets before each file goes (xlog.c).
+	lastRemovedSeg atomic.Uint64
+
 	writePos   int64
 	writeLSN   uint64
 	flushedLSN uint64
@@ -836,6 +841,15 @@ func (w *Writer) WrittenLSN() uint64 {
 // a record whose EndLSN is at or below it survives a crash. Lock-free.
 func (w *Writer) FlushedLSN() uint64 {
 	return w.flushedLSNAtomic.Load()
+}
+
+// LastRemovedSegNo is XLogGetLastRemovedSegno: the newest segment number
+// removed or recycled since startup, or 0. M0149-0078b.
+func (w *Writer) LastRemovedSegNo() uint64 {
+	if st := w.stateRef; st != nil {
+		return st.lastRemovedSeg.Load()
+	}
+	return 0
 }
 
 // DrainedLSN returns the last byte position already written into segment
@@ -2587,6 +2601,9 @@ func (s *state) removeOldSegments(keepLSN uint64, distanceEstimateBytes, complet
 		}
 		delete(s.dirty, o.segNo)
 		oldPath := filepath.Join(s.cfg.WALDir, o.name)
+		// UpdateLastRemovedPtr: recorded before the file goes.
+		for cur := s.lastRemovedSeg.Load(); o.segNo > cur && !s.lastRemovedSeg.CompareAndSwap(cur, o.segNo); cur = s.lastRemovedSeg.Load() {
+		}
 
 		if recycled < spares {
 			for existing[nextTarget] {

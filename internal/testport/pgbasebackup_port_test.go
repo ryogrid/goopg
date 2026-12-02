@@ -1013,6 +1013,22 @@ func TestPort_PgReceivewal020(t *testing.T) {
 	}
 	killStream()
 
+	// The walsender frees the slot when it sees the client's EOF, a few ms
+	// after the kill, as PG's does at process exit; DROP_REPLICATION_SLOT
+	// without WAIT fails until then. Upstream never races this because its
+	// pg_receivewal exits on its own at --endpos. Wait for active = false.
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		rows, err := c.Query(context.Background(),
+			"SELECT active FROM pg_replication_slots WHERE slot_name = '"+slotName+"'")
+		if err == nil && len(rows) == 1 && rows[0][0] == "f" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot %q still active 10s after pg_receivewal was killed: %v %v", slotName, rows, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	// Upstream: command_ok([pg_receivewal --slot test --drop-slot]) dropping
 	// the replication slot via DROP_REPLICATION_SLOT.
 	dropArgs := append([]string{"--slot=" + slotName, "--drop-slot"}, connArgs...)

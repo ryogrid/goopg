@@ -2681,7 +2681,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 	// pg_replication_slots: one row per persistent replication slot
 	// (physical or logical). Backed by the *wal.Slots registry.
-	if err := registerReplicationSlotsView(cat, slotsReg); err != nil {
+	if err := registerReplicationSlotsView(cat, slotsReg, walWriter); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
