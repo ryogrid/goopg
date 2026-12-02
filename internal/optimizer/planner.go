@@ -17998,6 +17998,11 @@ func exprType(e Expr) catalog.Type {
 		case "current_date", "to_date":
 			return catalog.Type{Name: "date"}
 		case "to_timestamp":
+			// to_timestamp(double precision) is float8_timestamptz (pg_proc
+			// 1158, prorettype 1184). M0149-0078d.
+			if len(x.Args) == 1 {
+				return catalog.Type{Name: "timestamptz"}
+			}
 			return catalog.Type{Name: "timestamp"}
 		case "substr", "substring":
 			// bytea_substr returns bytea; text_substring returns text. The

@@ -17826,11 +17826,15 @@ verify each at HEAD when the task starts.
   Parent: M0149-0078
   - Path-to-TAP: none proven. Found in the 0078c loop \(tmp/wsact-probe.sh\): a caught-up physical walsender shows Client/ClientRead, PG shows Activity/WalSenderMain \(WalSndLoop, walsender.c\); a logical one shows nothing, PG shows Client/WalSenderWaitForWal \(WalSndWaitForWal\).
   - The goroutine that reads standby replies runs the frame reader's OnBeforeRead hook \(server.go\), which reports ClientRead on the connection's slot. The replication package has no handle on the activity registry; the stream loops in walsender.go and logicalwalsender.go need one, and the read hook must not report while streaming.
-- [ ] **M0149-0078d — pg_replication_slots has no inactive_since**
+- [x] **M0149-0078d — pg_replication_slots has no inactive_since**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 stops before assertion 21 with: column "inactive\_since" does not exist \(both goopg-primary pairings\) ← inactive\_since exists and is correct \(1 link, proven by the 2026-12-01 run\).
   - PG \(slot.c\): timestamptz; set when a slot is created and released, cleared \(NULL\) when it is acquired, and set for every slot loaded at startup \(RestoreSlotFromDisk\), where it is not saved. Slots.Acquire and Release are the places to update. View times are stored as text \(ledger, M0149-0081a\), so check the comparisons that 019 makes, in other time zones too. Compare with a private PG 18.3.
+  - Second link found 2026-12-03 \(still within 3\): validate\_slot\_inactive\_since compares the value with to\_timestamp\(0\), and goopg had no to\_timestamp\(double precision\) \(error "to\_timestamp\(text, text\) requires exactly 2 arguments"\).
+  - Done 2026-12-03: Slot.InactiveSince \(not saved\) is set at create, release, advance, a refused acquire of an invalidated slot, and per slot at load; cleared on acquire. pg\_replication\_slots.inactive\_since is a timestamptz, NULL while active. to\_timestamp\(float8\) is PG's float8\_timestamptz \(rounding after the Postgres-epoch shift, NaN and range errors\), typed timestamptz. Tests: TestSlotsInactiveSince, TestToTimestampFloat8 \(both mutation-checked\); tmp/inact-probe.sh and tmp/tots-probe.sh match PG 18.3 except two pre-existing gaps in the ledger \(a timestamptz view cell ignores the session TimeZone; a set-returning call in FROM of pg\_replication\_slot\_advance\). Not done: now\(\)/current\_timestamp and to\_timestamp\(text, text\) are still typed timestamp \(ledger\).
+  Movement: yes — tap 019\_replslot\_limit assertions 56/78→68/78
+  - all-goopg 16→22, goopg→PG 18→24, PG→goopg 22. Remaining: "check that replication has been broken" \(0078e/0078f\) and "have walreceiver pid" \(terminate-walsender\). Log: tmp/019d-full.txt.
 - [ ] **M0149-0078e — a goopg standby drops the DETAIL of a rejected START_REPLICATION**
   Kind: impl
   Parent: M0149-0078

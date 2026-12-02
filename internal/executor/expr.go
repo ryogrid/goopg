@@ -19567,6 +19567,9 @@ func evalSubstrRegex(src, pattern string, pos int) (Datum, error) {
 // deliberately scoped to "make the loader work without rejecting
 // rows".
 func evalToTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	if len(x.Args) == 1 {
+		return evalFloat8Timestamptz(x, slot, ctx)
+	}
 	if len(x.Args) != 2 {
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "to_timestamp(text, text) requires exactly 2 arguments"}
 	}
@@ -19590,6 +19593,43 @@ func evalToTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 		return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("to_timestamp: %v (format=%q value=%q)", perr, fmtArg.StringValue(), src.StringValue())}
 	}
 	return NewTimeDatum(t.UTC()), nil
+}
+
+// evalFloat8Timestamptz is to_timestamp(double precision), PG's
+// float8_timestamptz (postgres/src/backend/utils/adt/timestamp.c): Unix-epoch
+// seconds to a timestamptz, rounded to the microsecond; NaN is an error, the
+// infinities map to the infinite timestamps, and a value outside the timestamp
+// range is "timestamp out of range". recovery/t/019_replslot_limit.pl compares
+// inactive_since with to_timestamp(0). M0149-0078d.
+func evalFloat8Timestamptz(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	src, err := evalExprSlot(x.Args[0], slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	if src.IsNull() {
+		return NullDatum, nil
+	}
+	seconds, ok := datumToFloat64(src)
+	if !ok {
+		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type double precision: %q", src.Format())}
+	}
+	if math.IsNaN(seconds) {
+		return Datum{}, &ExecError{Code: "22008", Message: "timestamp cannot be NaN"}
+	}
+	if math.IsInf(seconds, 0) {
+		return NewTimestampInfinity(seconds > 0), nil
+	}
+	// DATETIME_MIN_JULIAN (4713-11-24 BC) .. TIMESTAMP_END_JULIAN (294277-01-01),
+	// both as Unix seconds: SECS_PER_DAY * (julian - UNIX_EPOCH_JDATE).
+	const minSecs, endSecs = 86400 * (0 - 2440588), 86400 * (109203528 - 2440588)
+	if seconds < minSecs || seconds >= endSecs {
+		return Datum{}, &ExecError{Code: "22008", Message: fmt.Sprintf("timestamp out of range: \"%s\"", strconv.FormatFloat(seconds, 'g', 6, 64))}
+	}
+	// Shift to the Postgres epoch (2000-01-01) before scaling, as PG does: the
+	// float product, and so its rounding, depends on the shifted value.
+	const pgEpochUnixSecs = (2451545 - 2440588) * 86400
+	usecs := int64(math.RoundToEven((seconds-pgEpochUnixSecs)*1e6)) + pgEpochUnixSecs*1e6
+	return NewTimestampTZDatum(time.UnixMicro(usecs).UTC()), nil
 }
 
 // pgFormatToGoLayout translates a v0 subset of upstream PG's

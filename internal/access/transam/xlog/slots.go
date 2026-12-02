@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // SlotKind narrows what a slot is for. Physical slots support
@@ -100,6 +101,12 @@ type Slot struct {
 	// holds the slot, or 0 when nobody does. It is in-memory only, so every
 	// slot is free after a restart. M0149-0082b.
 	ActivePID int32 `json:"-"`
+
+	// InactiveSince is ReplicationSlot.inactive_since: when the slot was last
+	// released, zero (NULL) while a backend holds it. Like PG it is not
+	// saved: a slot loaded at startup gets its load time
+	// (RestoreSlotFromDisk). M0149-0078d.
+	InactiveSince time.Time `json:"-"`
 }
 
 // Active reports whether a backend holds the slot.
@@ -209,6 +216,9 @@ func OpenSlots(dataDir string) (*Slots, error) {
 			// must decide how to recover.
 			return nil, fmt.Errorf("slots: load %q: %w", e.Name(), err)
 		}
+		// RestoreSlotFromDisk stamps each slot when it loads it (its now
+		// is local to the call, so every slot gets its own time).
+		slot.InactiveSince = slotsNow()
 		s.m[slot.Name] = slot
 	}
 	return s, nil
@@ -239,6 +249,9 @@ func (s *Slots) Create(name string, kind SlotKind, startLSN uint64) (*Slot, erro
 		Kind:              kind,
 		RestartLSN:        startLSN,
 		ConfirmedFlushLSN: startLSN,
+		// ReplicationSlotCreate leaves the new slot acquired by its creator;
+		// the release at the end of the command stamps it.
+		InactiveSince: slotsNow(),
 	}
 	if err := s.writeSlotLocked(slot); err != nil {
 		return nil, err
@@ -280,6 +293,7 @@ func (s *Slots) CreateLogical(name, plugin string, dbOID uint32, startLSN uint64
 		ConfirmedFlushLSN: startLSN,
 		Plugin:            plugin,
 		DatabaseOID:       dbOID,
+		InactiveSince:     slotsNow(),
 	}
 	if err := s.writeSlotLocked(slot); err != nil {
 		return nil, err
@@ -489,6 +503,9 @@ func (s *Slots) AdvancePhysical(name string, moveto uint64) (uint64, error) {
 	if slot.Active() {
 		return 0, &SlotInUseError{Name: name, PID: slot.ActivePID}
 	}
+	// pg_replication_slot_advance holds the slot for the call and releases
+	// it at the end, on success or error, which stamps inactive_since.
+	slot.InactiveSince = slotsNow()
 	// pg_replication_slot_advance acquires the slot with error_if_invalid
 	// before it looks at restart_lsn (slotfuncs.c), so an invalidated slot
 	// is "can no longer access", not "cannot be advanced".
@@ -534,9 +551,12 @@ func (s *Slots) Acquire(name string, pid int32) error {
 	// one. PG raises the error after taking the slot and frees it again on
 	// the error path, so the net effect is a slot that stays free.
 	if slot.Invalidated {
+		// The release on the error path stamps inactive_since.
+		slot.InactiveSince = slotsNow()
 		return &SlotInvalidatedError{Name: name, Cause: slotInvalidationCause}
 	}
 	slot.ActivePID = pid
+	slot.InactiveSince = time.Time{}
 	return nil
 }
 
@@ -547,8 +567,13 @@ func (s *Slots) Release(name string, pid int32) {
 	defer s.mu.Unlock()
 	if slot, ok := s.m[name]; ok && slot.ActivePID == pid {
 		slot.ActivePID = 0
+		slot.InactiveSince = slotsNow()
 	}
 }
+
+// slotsNow is GetCurrentTimestamp for inactive_since; PG's timestamps have
+// microsecond resolution. A variable so tests can pin it.
+var slotsNow = func() time.Time { return time.Now().Truncate(time.Microsecond) }
 
 // MinRestartLSN returns the smallest RestartLSN across all slots that
 // are still usable for WAL retention. Invalidated slots are skipped:

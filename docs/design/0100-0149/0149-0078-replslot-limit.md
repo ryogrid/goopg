@@ -43,13 +43,13 @@ section is the same kind of server as the standby.
 
 ## Assertions passed (of 26)
 
-| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | after 0078o | after 0078c | stops at (after 0078c) |
+| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | after 0078o | after 0078c | after 0078d | stops at (after 0078d) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | 15 | 16 | fails 15 (0078e) and 18 (0078f); stops before 19 (0078g) and 21 (0078d) |
-| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | 16 | 18 | stops before 19 (0078g) and 21 (0078d) |
-| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
+| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | 15 | 16 | 22 | fails 15 (0078e) and 18 (0078f); 19 and 20 are not ported (0078g) |
+| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | 16 | 18 | 24 | all 24 ported assertions pass |
+| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f); 19 and 20 are not ported (0078g) |
 
-That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j, 52 after 0078k, 53 after 0078o and 56 after 0078c (the
+That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j, 52 after 0078k, 53 after 0078o, 56 after 0078c and 68 after 0078d (the
 0078h to 0078j columns reran only the two limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
 primary yet.
 
@@ -248,3 +248,26 @@ physical walsender (WalSndLoop) and `Client`/`WalSenderWaitForWal` for a logical
 `Client`/`ClientRead`, because the goroutine that reads standby replies runs the connection's read hooks, and nothing
 for a logical walsender.
 
+## inactive_since (0078d)
+
+PG keeps `ReplicationSlot.inactive_since` in memory only (slot.c). It is set when a
+slot is created (through the release at the end of creation), when it is released,
+including the release on the error path when an invalidated slot is refused, and
+around `pg_replication_slot_advance`. It is cleared while a process holds the slot.
+At startup `RestoreSlotFromDisk` sets it for every slot it loads, each with its own
+`GetCurrentTimestamp()`. goopg's `Slot.InactiveSince` follows the same points
+(`slotsNow` is the clock, at microsecond precision) and is not written to the state
+file. `pg_replication_slots.inactive_since` is a `timestamptz`, NULL while the slot
+is active.
+
+The section's `validate_slot_inactive_since` compares the value with
+`to_timestamp(0)`. goopg had only the two-argument text form, so the one-argument
+`to_timestamp(double precision)` was added as PG's `float8_timestamptz`. As in PG,
+the value is shifted to the Postgres epoch before it is scaled and rounded, which
+matters for halfway cases such as `to_timestamp(1.0000005)`. It also reports PG's
+NaN and range errors.
+
+Known gaps, ledgered and not on the 019 path:
+- The planner still types `now()`, `current_timestamp` and the two-argument
+  `to_timestamp` as `timestamp`, so they print without an offset.
+- A `timestamptz` view cell ignores the session TimeZone.

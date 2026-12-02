@@ -412,9 +412,8 @@ func registerReplicationOriginStatusView(cat *catalog.InMemory, ps *catalog.PubS
 // registerReplicationSlotsView installs `pg_catalog.pg_replication_slots`
 // backed by the process-wide *wal.Slots registry. Renders both
 // physical and logical slots with the upstream PG 18.x column shape;
-// columns goopg doesn't track yet (`temporary`, the value of `safe_wal_size`)
-// are placeholders, and `inactive_since`, `failover`, `synced` and the
-// columns after them are missing. See
+// columns goopg doesn't track yet (`temporary`) are placeholders, and
+// `conflicting`, `invalidation_reason`, `failover` and `synced` are missing. See
 // docs/design/0008-0001-logical-decoding-pipeline.md.
 func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal *xlog.Writer) error {
 	tbl := &catalog.Table{
@@ -437,6 +436,9 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal 
 			{Name: "safe_wal_size", Type: catalog.Type{Name: "int8"}},
 			{Name: "two_phase", Type: catalog.Type{Name: "text"}},
 			{Name: "two_phase_at", Type: catalog.Type{Name: "text"}},
+			// inactive_since (PG 17+): when the slot was last released;
+			// NULL while it is in use. M0149-0078d.
+			{Name: "inactive_since", Type: catalog.Type{Name: "timestamptz"}},
 		},
 		Virtual: true,
 	}
@@ -485,11 +487,21 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal 
 				safeWALSize,
 				boolText(sl.TwoPhase), // two_phase (M0149-0068a)
 				twoPhaseAtText(sl),
+				slotInactiveSince(sl),
 			})
 		}
 		return out
 	}
 	return cat.RegisterVirtualTable(tbl)
+}
+
+// slotInactiveSince renders pg_replication_slots.inactive_since: NULL while a
+// backend holds the slot (or if it was never stamped), else the time in UTC.
+func slotInactiveSince(sl xlog.Slot) string {
+	if sl.Active() || sl.InactiveSince.IsZero() {
+		return catalog.VirtualNull
+	}
+	return sl.InactiveSince.UTC().Format("2006-01-02 15:04:05.999999-07")
 }
 
 // registerPublicationViews installs `pg_catalog.pg_publication`,

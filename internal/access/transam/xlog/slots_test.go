@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // TestSlotsCreateGetList pins the basic CRUD shape: creating a slot
@@ -533,5 +534,74 @@ func TestSlotsAdvanceCatalogXminMonotonicAndDurable(t *testing.T) {
 	}
 	if min := s2.MinCatalogXmin(); min != 1000 {
 		t.Fatalf("MinCatalogXmin after reopen = %d, want 1000", min)
+	}
+}
+
+// TestSlotsInactiveSince follows PG's ReplicationSlot.inactive_since
+// (slot.c): set when a slot is created, released, refused because it is
+// invalidated, advanced, or loaded at startup — each slot gets its own time
+// at load — and cleared while a process holds it. M0149-0078d.
+func TestSlotsInactiveSince(t *testing.T) {
+	base := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	tick := 0
+	saved := slotsNow
+	slotsNow = func() time.Time { tick++; return base.Add(time.Duration(tick) * time.Second) }
+	t.Cleanup(func() { slotsNow = saved })
+	at := func(n int) time.Time { return base.Add(time.Duration(n) * time.Second) }
+	get := func(s *Slots, name string) time.Time {
+		t.Helper()
+		sl, err := s.Get(name)
+		if err != nil {
+			t.Fatalf("slot %q: %v", name, err)
+		}
+		return sl.InactiveSince
+	}
+
+	dir := t.TempDir()
+	s, _ := OpenSlots(dir)
+	if _, err := s.Create("a", SlotPhysical, 0x100); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(s, "a"); !got.Equal(at(1)) {
+		t.Errorf("after create = %v, want %v", got, at(1))
+	}
+	if err := s.Acquire("a", 7); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(s, "a"); !got.IsZero() {
+		t.Errorf("while acquired = %v, want zero", got)
+	}
+	s.Release("a", 7)
+	if got := get(s, "a"); !got.Equal(at(2)) {
+		t.Errorf("after release = %v, want %v", got, at(2))
+	}
+	if _, err := s.AdvancePhysical("a", 0x200); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(s, "a"); !got.Equal(at(3)) {
+		t.Errorf("after advance = %v, want %v", got, at(3))
+	}
+	if _, err := s.Create("b", SlotPhysical, 0x100); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := OpenSlots(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ta, tb := get(s2, "a"), get(s2, "b")
+	if ta.Equal(tb) || ta.Before(at(5)) || tb.Before(at(5)) {
+		t.Errorf("after load a=%v b=%v, want distinct times after %v", ta, tb, at(4))
+	}
+
+	if _, err := s2.InvalidateWALRemoved(0x1000); err != nil {
+		t.Fatal(err)
+	}
+	before := get(s2, "a")
+	if err := s2.Acquire("a", 9); !errors.Is(err, ErrSlotInvalidated) {
+		t.Fatalf("Acquire invalidated err = %v", err)
+	}
+	if got := get(s2, "a"); !got.After(before) {
+		t.Errorf("refused acquire left inactive_since at %v, want it set after %v", got, before)
 	}
 }
