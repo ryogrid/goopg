@@ -63,10 +63,6 @@ func TestPort_Subscription100Bugs(t *testing.T) {
 // subscription100Blocked names the sections each pairing still fails, with
 // the task that unblocks them; they are skipped unless GOOPG_TAP_100 is set.
 var subscription100Blocked = map[string]map[string]string{
-	"schema-rename": {
-		"all-goopg":                       "M0149-0073c (a change made before an in-transaction schema rename goes out under the new name)",
-		"goopg-publisher-pg18-subscriber": "M0149-0073c (a change made before an in-transaction schema rename goes out under the new name)",
-	},
 	"origin-advance": {
 		"all-goopg":                       "M0149-0056d (no pg_replication_origin_status / origin remote_lsn on a goopg subscriber)",
 		"pg18-publisher-goopg-subscriber": "M0149-0056d (no pg_replication_origin_status / origin remote_lsn on a goopg subscriber)",

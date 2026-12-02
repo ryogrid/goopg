@@ -346,7 +346,7 @@ func (p *PgOutput) Change(c Change) error {
 	if c.Kind == ChangeTruncate {
 		return p.truncate(c)
 	}
-	rel, changed, ok := p.snap.Current(c.Rel)
+	rel, changed, ok := p.snap.CurrentAt(c.Rel, c.LSN)
 	if changed {
 		// The relation's schema changed since its Relation message
 		// went out: send it again before this change (pgoutput's
@@ -392,7 +392,7 @@ func (p *PgOutput) Change(c Change) error {
 	// M0149-0057d.
 	if vf, ok := p.filter.(ViaRootFilter); ok {
 		if oid, ok := vf.PublishAsAncestor(rel); ok {
-			if root, rchanged, rok := p.snap.Current(storage.RelFileNode{RelOid: oid}); rok {
+			if root, rchanged, rok := p.snap.CurrentAt(storage.RelFileNode{RelOid: oid}, c.LSN); rok {
 				// A leaf laid out differently from the root (columns in
 				// another order) is converted through an attribute map,
 				// as get_rel_sync_entry's attrmap does. M0149-0061b.
@@ -466,7 +466,7 @@ func (p *PgOutput) Change(c Change) error {
 func (p *PgOutput) truncate(c Change) error {
 	relids := make([]uint32, 0, len(c.Relids))
 	for _, oid := range c.Relids {
-		rel, changed, ok := p.snap.Current(storage.RelFileNode{RelOid: oid})
+		rel, changed, ok := p.snap.CurrentAt(storage.RelFileNode{RelOid: oid}, c.LSN)
 		if !ok || !relationIsPublishable(rel) {
 			continue
 		}

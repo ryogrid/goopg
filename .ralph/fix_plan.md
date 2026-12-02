@@ -18280,11 +18280,17 @@ verify each at HEAD when the task starts.
     - Cause 2: pg\_get\_publication\_tables looked up FOR TABLE members in the default database, while its FOR ALL TABLES and schema siblings already passed the current one.
     - Tests: TestPublisherConnSendsDatabase, TestPgGetPublicationTablesOtherDatabase \(fails without the fix\).
   Movement: yes — tap 100\_bugs bug16643 FAIL → PASS on all\-goopg and pg18\-publisher\-goopg\-subscriber \(un\-gated\)
-- [ ] **M0149-0073c — a change made before an in\-transaction ALTER SCHEMA RENAME is published under the new name \(100\_bugs schema\-rename\)**
+- [x] **M0149-0073c — a change made before an in\-transaction ALTER SCHEMA RENAME is published under the new name \(100\_bugs schema\-rename\)**
   Kind: impl
   Parent: M0149-0073
   - `begin; insert into sch1.t1 values(1); alter schema sch1 rename to sch2; create schema sch1; …; commit` → the subscriber's sch1.t1 gets only 2 \(PG: 1 and 2\). PG decodes each change with the historic catalog snapshot at its LSN, so row 1 still goes out as sch1.t1. goopg's pgoutput names the relation from the catalog at decode time. Only the goopg publisher is affected.
   - 2026\-11\-30 \(CORRECTED — not a detour\): the earlier "4 links" split one feature into its internal steps. Path\-to\-TAP: 100\_bugs schema\-rename ← a change is decoded with the catalog as of that change \(historic snapshot, including the transaction's own DDL by command id\) \(1 link; failing assertion: "check data in subscriber sch1.t1 after schema rename"\). It is large, and it is selectable.
+  - 2026-12-03 \(done\):
+    - xlog/relhistory.go: while a logical slot exists, executeOneSimpleStmt captures every table's RelationDef before a DDL statement \(CaptureRelationDefs\). After the statement succeeds, RecordRelationDefChanges records each changed or dropped relation's old definition at WAL.WrittenLSN\(\).
+    - CatalogSnapshot.CurrentAt\(rel, lsn\) takes the first recorded definition whose boundary is at or after the change's end LSN, else the live catalog; a switch re-sends the Relation message. pgoutput's change, truncate and publish-via-root lookups pass the change's LSN.
+    - Not covered \(ledgered\): DDL via the extended protocol or PL/pgSQL EXECUTE; another transaction's change between an uncommitted DDL and its commit; the history is in memory, so it is lost at a restart.
+    - Tests: TestCurrentAtUsesDefinitionAsOfChange. The schema-rename gate entries were removed; 100\_bugs passes in all three pairings, with origin-advance still gated on M0149-0056d. Ports 001, 007, 008 and 013 pass. Design doc 0149-0073 §0073c.
+  Movement: yes — tap 100\_bugs all-goopg 12/16→15/16, goopg-publisher-pg18-subscriber 13/16→16/16
 - [x] **M0149-0073d — REPLICA IDENTITY FULL old tuple carries NULL for an attribute missing from the stored tuple \(100\_bugs missing\-attrs\)**
   Kind: impl
   Parent: M0149-0073

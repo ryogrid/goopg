@@ -238,9 +238,10 @@ func (s *CatalogSnapshot) Lookup(rel storage.RelFileNode) (*RelationDef, bool) {
 // changes until the subscriber reconnected).
 //
 // PG decodes each change against the catalog as of that change (a
-// historic snapshot); goopg uses the catalog as of decoding, so a change
-// decoded after a later DDL already carries the new shape (ledgered).
-// M0149-0042b.
+// historic snapshot). Current uses the catalog as of decoding; CurrentAt
+// (relhistory.go) first consults the definitions DDL statements replaced,
+// so a change made before a later DDL keeps its old shape. M0149-0042b,
+// M0149-0073c.
 func (s *CatalogSnapshot) Current(rel storage.RelFileNode) (def *RelationDef, changed, ok bool) {
 	def, ok = s.Lookup(rel)
 	// System catalogs are never published (relationIsPublishable), so

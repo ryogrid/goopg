@@ -3813,6 +3813,16 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		// SAVEPOINT, ROLLBACK TO, and RELEASE fall through to BuildFastIterator
 		// so execSavepoint / execRollbackTo / execRelease run properly (M0097-0023).
 	}
+	// While logical slots exist, a DDL statement records the relation
+	// definitions it replaces, so a change made before it in WAL is still
+	// decoded with the old ones (PG's historic snapshot). M0149-0073c.
+	var relDefsBefore map[uint32]*xlog.RelationDef
+	relDefsDB := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	if _, isDDL := node.(*optimizer.DDL); isDDL && s.logicalSlotsExist() {
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+			relDefsBefore = xlog.CaptureRelationDefs(im, relDefsDB)
+		}
+	}
 	op, err := executor.BuildFastIterator(node)
 	if err != nil {
 		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
@@ -3936,7 +3946,27 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	if s.pc != nil && planCacheInvalidatingStmt(node) {
 		s.pc.Invalidate()
 	}
+	if relDefsBefore != nil && s.cfg.WAL != nil {
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+			xlog.RecordRelationDefChanges(im, relDefsDB, relDefsBefore, s.cfg.WAL.WrittenLSN())
+		}
+	}
 	return w.WriteCommandComplete(tag)
+}
+
+// logicalSlotsExist reports whether any logical replication slot exists,
+// the condition under which DDL records relation-definition history
+// (M0149-0073c).
+func (s *Server) logicalSlotsExist() bool {
+	if s.cfg.Slots == nil {
+		return false
+	}
+	for _, sl := range s.cfg.Slots.List() {
+		if sl.Kind == xlog.SlotLogical {
+			return true
+		}
+	}
+	return false
 }
 
 // planCacheInvalidatingStmt reports whether the executed statement can have

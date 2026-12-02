@@ -83,3 +83,37 @@ the old tuple then failed to match on a PG subscriber.
 tuple, which stays NULL.
 
 Tests: TestPgoTupleMissingAttribute, TestXlogMissingValueText.
+
+## 0073c — a change keeps the relation definition it was made under (done 2026-12-03)
+
+PG decodes each change with a historic catalog snapshot that includes the transaction's own catalog changes up to
+the change (`ReorderBufferProcessTXN`, `SnapBuildProcessChange`). A row inserted into `sch1.t1` before
+`ALTER SCHEMA sch1 RENAME TO sch2` in the same transaction therefore still goes out as `sch1.t1`. goopg decodes a
+transaction after it commits and named every change from the catalog at that time, so the row went out as
+`sch2.t1`.
+
+goopg's catalog is not versioned, so the publisher now keeps a relation-definition history
+(`internal/access/transam/xlog/relhistory.go`):
+
+- While a logical slot exists, `executeOneSimpleStmt` (dispatch.go) captures every table's `RelationDef` before a
+  planned DDL statement runs (`CaptureRelationDefs`).
+- After the statement succeeds, `RecordRelationDefChanges` diffs that capture against the catalog. It records the
+  old definition of each changed or dropped relation, with the WAL insert position at that moment
+  (`WAL.WrittenLSN()`) as the boundary.
+- `CatalogSnapshot.CurrentAt(rel, lsn)` is `Current` for a change whose record ends at `lsn`. It uses the first
+  recorded definition whose boundary is at or after `lsn`, otherwise the live catalog. A switch between definitions
+  reports `changed`, so pgoutput sends the Relation message again. pgoutput's change, truncate and
+  publish\-via\-root lookups all pass the change's LSN.
+- A rolled\-back DDL leaves entries behind. They stay correct: the changes after the DDL roll back with it, and a
+  change made after the rollback lies past the boundary and reads the restored live definition.
+- Each relation keeps at most 32 versions.
+
+Not covered (ledgered):
+
+- DDL run outside `executeOneSimpleStmt`: the extended protocol and PL/pgSQL `EXECUTE`.
+- Another transaction's change made between an uncommitted DDL and its commit. PG decodes it with the old
+  definition; goopg uses the new one.
+- History is in memory only, so it is lost at a restart.
+
+Tests: TestCurrentAtUsesDefinitionAsOfChange. 100\_bugs schema\-rename now runs ungated and passes in all three
+pairings. Movement: tap 100\_bugs all\-goopg 12/16 → 15/16, goopg publisher → PG subscriber 13/16 → 16/16.
