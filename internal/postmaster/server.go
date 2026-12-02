@@ -1432,16 +1432,27 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 		// state/query columns at their initial Register-time values for the
 		// backend's entire lifetime (found via the partition-drop-index-locking
 		// isolation spec: s.query always blank, s.state always "active").
+		// A replication connection is a walsender from its startup packet on
+		// (am_walsender, B_WAL_SENDER), and a physical one (replication=true)
+		// is connected to no database, so its datname is NULL; a logical one
+		// (replication=database) has its database. M0149-0078c.
+		backendType, datName := "client_backend", params["database"]
+		if isReplication {
+			backendType = "walsender"
+			if params["replication"] != "database" {
+				datName = ""
+			}
+		}
 		reg.RegisterAt(procNum, &activity.Backend{
 			PID:             pidStr,
-			DatName:         params["database"],
+			DatName:         datName,
 			UserName:        user,
 			ApplicationName: app,
 			ClientAddr:      clientAddr,
 			ClientPort:      clientPort,
 			BackendStart:    time.Now().UTC().Format(time.RFC3339Nano),
 			State:           "active",
-			BackendType:     "client_backend",
+			BackendType:     backendType,
 		})
 		// Register this goroutine so pool / AIO / spill wait-event hooks
 		// can find the correct procNum via activity.LookupCurrentGoroutine.
@@ -1977,6 +1988,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// SESSION AUTHORIZATION. M0134-0009.
 	connTx.LoginUser = loginUser
 	connTx.SessionUser = loginUser
+	// PostgresMain reports STATE_IDLE before it reads the first command
+	// (pgstat_report_activity(STATE_IDLE, NULL)), so a walsender that has not
+	// run a replication command yet shows state idle. M0149-0078c.
+	if reg := s.cfg.Activity; reg != nil && isReplication {
+		reg.UpdateState(procNum, "idle", "")
+	}
 	// set_config_option's PGC_SUSET check: a non-superuser role may SET /
 	// RESET a superuser-only parameter only with SET on it
 	// (pg_parameter_acl). A SECURITY DEFINER call overrides the role

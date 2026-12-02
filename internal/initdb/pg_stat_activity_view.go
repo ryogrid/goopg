@@ -25,6 +25,17 @@ func numericPIDOrNull(pid string) string {
 	return pid
 }
 
+// nullIfEmpty is SQL NULL for a column the registry leaves unset: PG's
+// pg_stat_get_activity returns NULL for a backend with no database (a
+// physical walsender), no transaction, no query yet, no wait, no xid and no
+// xmin, not an empty string. M0149-0078c.
+func nullIfEmpty(v string) string {
+	if v == "" {
+		return catalog.VirtualNull
+	}
+	return v
+}
+
 // registerPgStatActivityView registers the pg_catalog.pg_stat_activity
 // virtual view (M0022 Stage A).
 func registerPgStatActivityView(cat *catalog.InMemory, reg *activity.Registry) error {
@@ -71,7 +82,7 @@ func registerPgStatActivityView(cat *catalog.InMemory, reg *activity.Registry) e
 		for _, b := range snap {
 			rows = append(rows, []string{
 				b.DatID,
-				b.DatName,
+				nullIfEmpty(b.DatName),
 				numericPIDOrNull(b.PID),
 				catalog.VirtualNull, // leader_pid: always NULL
 				b.UserSysID,
@@ -81,14 +92,14 @@ func registerPgStatActivityView(cat *catalog.InMemory, reg *activity.Registry) e
 				"", // client_hostname: always NULL
 				b.ClientPort,
 				b.BackendStart,
-				b.XactStart,
-				b.QueryStart,
+				nullIfEmpty(b.XactStart),
+				nullIfEmpty(b.QueryStart),
 				b.StateChange,
-				b.WaitEventType,
-				b.WaitEvent,
+				nullIfEmpty(b.WaitEventType),
+				nullIfEmpty(b.WaitEvent),
 				b.State,
-				b.BackendXID,
-				b.BackendXMin,
+				nullIfEmpty(b.BackendXID),
+				nullIfEmpty(b.BackendXMin),
 				b.Query,
 				upstreamBackendType(b.BackendType),
 			})

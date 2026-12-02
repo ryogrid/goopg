@@ -1272,7 +1272,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		switch bt {
 		case "checkpointer", "autovacuum", "walwriter", "":
 			// expected callers
-		case "client_backend":
+		case "client_backend", "walsender":
+			// A walsender requests one too: BASE_BACKUP's
+			// do_pg_backup_start, and SQL CHECKPOINT on a logical
+			// (replication=database) connection (M0149-0078c).
 			// A client_backend executing SQL `CHECKPOINT` calls
 			// checkpointOp.Open() → Checkpointer.CheckpointNow() →
 			// flusher.FlushAll() — this is the legitimate Postgres-style

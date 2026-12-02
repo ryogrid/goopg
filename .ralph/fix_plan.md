@@ -17811,11 +17811,21 @@ verify each at HEAD when the task starts.
   Parent: M0149-0078
   - Path-to-TAP: none proven. Found in the 0078k loop: right after the test's CHECKPOINT, the primary logged a second "checkpoint starting: wal" while the WAL position was still in the new redo segment \(tmp/019k-primary.log of that loop\). The poll evaluated volumeTriggerFires against the previous redo while the CHECKPOINT command was running, then ran the checkpoint after it.
   - PG \(XLogWrite, xlog.c\) re-reads RedoRecPtr with GetRedoRecPtr and tests XLogCheckpointNeeded again before RequestCheckpoint, and the checkpointer merges pending requests. Re-test the trigger after taking the checkpoint lock \(checkpointer.go, the volumeC arm\).
-- [ ] **M0149-0078c — pg_stat_activity does not show the walsender**
+- [x] **M0149-0078c — pg_stat_activity does not show the walsender**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 stops before assertion 17 because no row has backend\_type = walsender \(both goopg-primary pairings, 180 s\) ← pg\_stat\_activity has a row for each walsender, with its pid \(1 link, proven by the 2026-12-01 run\).
   - The pid must be the one in pg\_stat\_replication and pg\_replication\_slots.active\_pid. This makes assertions 17 and 18 reachable, but not 19 and 20 \(0078g\). Compare the row \(backend\_type, state, query, wait events, application\_name, client columns\) with a private PG 18.3, for physical and logical walsenders, and check that it goes away on every exit. See initdb/pg\_stat\_activity\_view.go \(upstreamBackendType\).
+  - Selection 2026-12-02: 0078l, 0078m, 0078n and 0078p were skipped as unproven \(no Path-to-TAP link\); 0078c was the next child in file order with a proven link.
+  - Done 2026-12-03: a replication connection registers with backend\_type walsender; datname is NULL for a physical one; state is idle before its first command; the view returns NULL, not an empty string, for unset datname, xact\_start, query\_start, wait events, backend\_xid and backend\_xmin \(all backends\). The FlushAll guard accepts a walsender. New TestPort\_WalsenderActivity \(goopg and PG 18.3; mutation caught\); tmp/wsact-probe.sh matches PG except the streaming wait events \(filed as 0078q\).
+  Movement: yes — tap 019\_replslot\_limit assertions 53/78→56/78
+  - all-goopg 15→16 \(17 passes; 18 needs 0078f\), goopg→PG 16→18 \(17 and 18 pass\), PG→goopg 22. Log: tmp/019-78c-full.txt.
+
+- [ ] **M0149-0078q — a streaming walsender reports the wrong wait event**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: none proven. Found in the 0078c loop \(tmp/wsact-probe.sh\): a caught-up physical walsender shows Client/ClientRead, PG shows Activity/WalSenderMain \(WalSndLoop, walsender.c\); a logical one shows nothing, PG shows Client/WalSenderWaitForWal \(WalSndWaitForWal\).
+  - The goroutine that reads standby replies runs the frame reader's OnBeforeRead hook \(server.go\), which reports ClientRead on the connection's slot. The replication package has no handle on the activity registry; the stream loops in walsender.go and logicalwalsender.go need one, and the read hook must not report while streaming.
 - [ ] **M0149-0078d — pg_replication_slots has no inactive_since**
   Kind: impl
   Parent: M0149-0078

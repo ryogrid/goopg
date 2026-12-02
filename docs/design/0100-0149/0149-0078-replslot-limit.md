@@ -43,13 +43,13 @@ section is the same kind of server as the standby.
 
 ## Assertions passed (of 26)
 
-| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | after 0078o | stops at (after 0078o) |
-|---|---|---|---|---|---|---|---|---|---|
-| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | 15 | fails 15 (0078e); stops before 17 (0078c) and before 21 (0078d) |
-| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | 16 | stops before 17 (0078c) and 21 |
-| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
+| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | after 0078o | after 0078c | stops at (after 0078c) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | 15 | 16 | fails 15 (0078e) and 18 (0078f); stops before 19 (0078g) and 21 (0078d) |
+| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | 16 | 18 | stops before 19 (0078g) and 21 (0078d) |
+| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | fails 15 (0078e) and 18 (0078f), and stops before 19 (0078g) |
 
-That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j, 52 after 0078k and 53 after 0078o (the
+That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j, 52 after 0078k, 53 after 0078o and 56 after 0078c (the
 0078h to 0078j columns reran only the two limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
 primary yet.
 
@@ -222,4 +222,29 @@ PG 18.3. With a PG standby assertion 15 now passes; a goopg standby does not log
 
 Not done (ledger): ALTER_REPLICATION_SLOT does not check invalidation; the textual `pg_logical_slot_get_changes`
 does not exist in goopg, and the binary one is not supported in the select list.
+
+## The walsender in pg_stat_activity (0078c)
+
+019 finds the walsender with `SELECT pid FROM pg_stat_activity WHERE backend_type = 'walsender'` (assertion 17). In PG a
+connection whose startup packet asks for replication is a walsender from then on (`am_walsender`, `B_WAL_SENDER`), and
+pg_stat_activity shows it with backend_type `walsender`. goopg registered every connection as a client backend. The
+row now has:
+
+- backend_type `walsender`, with the same pid as pg_stat_replication and the slot's active_pid;
+- datname NULL for a physical walsender (`replication=true` connects to no database) and the database for a logical
+  one (`replication=database`);
+- state idle before the first replication command (PostgresMain reports `STATE_IDLE` before it reads one), then the
+  command text and active while it runs (already done in 0077l);
+- NULL, not an empty string, for datname, xact_start, query_start, wait_event_type, wait_event, backend_xid and
+  backend_xmin when the registry has no value (`pg_stat_get_activity`); this applies to every backend.
+
+`TestPort_WalsenderActivity` checks the idle row, the row after IDENTIFY_SYSTEM, and the streaming row (pid equal to
+pg_stat_replication and active_pid, removed on disconnect) on goopg and PG 18.3; `tmp/wsact-probe.sh` compares the
+whole row. The buffer pool's FlushAll guard accepts a walsender caller, since BASE_BACKUP and SQL on a logical
+walsender request checkpoints.
+
+Not done (filed as 0078q): the wait events while streaming. PG shows `Activity`/`WalSenderMain` for a caught-up
+physical walsender (WalSndLoop) and `Client`/`WalSenderWaitForWal` for a logical one (WalSndWaitForWal); goopg shows
+`Client`/`ClientRead`, because the goroutine that reads standby replies runs the connection's read hooks, and nothing
+for a logical walsender.
 
