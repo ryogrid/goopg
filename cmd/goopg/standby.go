@@ -1428,6 +1428,7 @@ func startWalReceiverForStandby(rcvCtx context.Context, rcvDone chan struct{}, r
 	replication.StartWalReceiver(rcvCtx, rcvDone, replication.WalReceiverLauncherConfig{
 		WAL:          rt.WAL,
 		Receivers:    rt.WalReceivers,
+		Activity:     rt.Activity,
 		Registry:     registry,
 		Logger:       logger,
 		ApplyLSNFunc: standbyApplyLSNFunc(replayer),

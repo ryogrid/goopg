@@ -17843,11 +17843,15 @@ verify each at HEAD when the task starts.
   - Done 2026-12-04: the physical walreceiver returns a StartStreamingError for a refused START\_REPLICATION; the launcher logs it at FATAL as PG does: could not start WAL streaming: followed by pchomp\(PQerrorMessage\) \(pqErrorMessage, after libpq's pqBuildErrorMessage3: severity, message, DETAIL, HINT, QUERY, CONTEXT\). Error\(\) keeps the old text, so the isPermanent matchers are unchanged. TestStartStreamingErrorMessage. Not done \(ledger\): the logical apply worker and the other summariseErrorResponse users still log the summary only; goopg retries in place where PG's walreceiver exits and is restarted.
   Movement: yes — tap 019\_replslot\_limit assertions 68/78→70/78
   - all-goopg 22→23, PG→goopg 22→23 \(assertion 15 passes\), goopg→PG 24. Only 18 \(0078f\) fails; 19 and 20 are not ported \(0078g\). Log: tmp/019e-full.txt.
-- [ ] **M0149-0078f — pg_stat_activity does not show the walreceiver**
+- [x] **M0149-0078f — pg_stat_activity does not show the walreceiver**
   Kind: impl
   Parent: M0149-0078
   - Path-to-TAP: 019 assertion 18 \(PG primary→goopg standby: got an empty pid\) ← pg\_stat\_activity on the standby has a row for the walreceiver \(1 link, proven by the 2026-12-01 run\).
   - Its pid must be the one in pg\_stat\_wal\_receiver. Compare the row with a private PG 18.3 standby, and check that it goes away when streaming stops and after a promotion.
+  - Done 2026-12-04: the walreceiver holds a background activity slot \(WalReceiverIdx\) while it streams: backend\_type walreceiver, the pid of pg\_stat\_wal\_receiver \(now int4, as in PG\), state STATE\_UNDEFINED \(new activity.StateUndefined; state and state\_change NULL\), wait event Activity/WalReceiverMain; released on Close, so it goes with the stream and after a promotion. pg\_stat\_activity returns NULL for unset datid, usesysid, usename, client\_addr, client\_port, state and state\_change. New TestPort\_WalreceiverActivity \(PG 18.3 and goopg standbys of a PG primary, same steps; tmp/walrcv-probe.sh is the PG reference\).
+  - Race gate: TestReplicationStartReplicationStreamsRecord still races about 1 run in 8 to 16, also at HEAD e0f2a1a08 in a clean worktree \(already filed, see the 0080d note\); the rest of the package was race-clean in 4 runs.
+  Movement: yes — tap 019\_replslot\_limit assertions 70/78→72/78
+  - all-goopg 23→24, PG→goopg 23→24, goopg→PG 24: every ported assertion passes in every pairing; 19 and 20 need 0078g \(owner\). Log: tmp/019f-full.txt.
 - [!] **M0149-0078g — 019 pauses a walsender and a walreceiver with SIGSTOP** — blocked-on owner: architecture
   Kind: impl
   Parent: M0149-0078

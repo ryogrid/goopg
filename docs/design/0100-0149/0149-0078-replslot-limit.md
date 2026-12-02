@@ -43,13 +43,13 @@ section is the same kind of server as the standby.
 
 ## Assertions passed (of 26)
 
-| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | after 0078o | after 0078c | after 0078d | after 0078e | stops at (after 0078e) |
+| pairing | first run | after 0078a | after 0078b | after 0078h | after 0078i | after 0078j | after 0078k | after 0078o | after 0078c | after 0078d | after 0078e | after 0078f | stops at (after 0078f) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | 15 | 16 | 22 | 23 | fails 18 (0078f); 19 and 20 are not ported (0078g) |
-| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | 16 | 18 | 24 | 24 | all 24 ported assertions pass |
-| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 23 | fails 18 (0078f); 19 and 20 are not ported (0078g) |
+| all-goopg | 3 | 7 | 11 | 11 | 12 | 13 | 15 | 15 | 16 | 22 | 23 | 24 | all 24 ported assertions pass; 19 and 20 are not ported (0078g) |
+| goopg primary → PG 18.3 standby | 3 | 7 | 12 | 13 | 14 | 15 | 15 | 16 | 18 | 24 | 24 | 24 | all 24 ported assertions pass |
+| PG 18.3 primary → goopg standby | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 22 | 23 | 24 | all 24 ported assertions pass; 19 and 20 are not ported (0078g) |
 
-That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j, 52 after 0078k, 53 after 0078o, 56 after 0078c, 68 after 0078d and 70 after 0078e (the
+That was 28 of 78 at first, 36 after 0078a, 45 after 0078b, 46 after 0078h, 48 after 0078i, 50 after 0078j, 52 after 0078k, 53 after 0078o, 56 after 0078c, 68 after 0078d, 70 after 0078e and 72 after 0078f (the
 0078h to 0078j columns reran only the two limit sections with a goopg primary; nothing else can reach the changed code). Assertion 15 has not run with a goopg
 primary yet.
 
@@ -287,3 +287,33 @@ summary (`Error()`, still matched by the logical receiver's retry rules) and
 place of its "dial failed; will retry" warning. Unlike PG, goopg retries in the
 same goroutine instead of exiting and being restarted. The logical apply worker
 and the other `summariseErrorResponse` users still log only the code and message.
+
+## The walreceiver in pg\_stat\_activity (0078f)
+
+PG's walreceiver is an auxiliary process with a pg\_stat\_activity row
+(B\_WAL\_RECEIVER, pgstat\_bestart). A private PG 18.3 standby
+(tmp/walrcv-probe.sh) shows these columns:
+- pid, the same as in pg\_stat\_wal\_receiver, and backend\_start.
+- An empty application\_name and query.
+- The wait event Activity/WalReceiverMain.
+- NULL in every other column, state and state\_change included (STATE\_UNDEFINED).
+
+The row goes when streaming stops and is gone after a promotion.
+
+goopg's walreceiver now takes the background activity slot `WalReceiverIdx` once
+it streams. The row uses the pid it reports in pg\_stat\_wal\_receiver, which is
+the server's process id. The receiver releases the slot in `Close`, so the row
+lives as long as the `xlog.Receivers` entry. `activity.StateUndefined` gives
+state and state\_change as NULL.
+
+The view now returns NULL rather than an empty string for unset datid,
+usesysid, usename, client\_addr and client\_port. pg\_stat\_wal\_receiver.pid is
+int4, as in PG. `TestPort_WalreceiverActivity` runs the same steps with a PG
+standby and a goopg standby of a PG primary.
+
+Still different from PG, and ledgered:
+- The registry never fills datid or usesysid, so a client backend shows NULL
+  there instead of an oid.
+- The checkpointer and other background workers still show state active.
+- The walreceiver row appears only once streaming starts. PG's process has its
+  row while it connects.

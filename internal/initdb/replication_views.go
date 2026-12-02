@@ -161,7 +161,7 @@ func registerStatWalReceiverView(cat *catalog.InMemory, receivers *xlog.Receiver
 		Schema: "pg_catalog",
 		Name:   "pg_stat_wal_receiver",
 		Columns: []catalog.Column{
-			{Name: "pid", Type: catalog.Type{Name: "text"}},
+			{Name: "pid", Type: catalog.Type{Name: "int4"}}, // PG int4; M0149-0078f
 			{Name: "status", Type: catalog.Type{Name: "text"}},
 			{Name: "receive_start_lsn", Type: catalog.Type{Name: "text"}},
 			{Name: "receive_start_tli", Type: catalog.Type{Name: "text"}},

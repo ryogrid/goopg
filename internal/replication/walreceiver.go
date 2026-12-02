@@ -44,6 +44,7 @@ import (
 
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
@@ -86,6 +87,11 @@ type WalReceiverConfig struct {
 	// no-op (suitable for unit tests that don't care about
 	// observability).
 	Receivers *xlog.Receivers
+
+	// Activity, when set, is the pg_stat_activity registry: the receiver
+	// holds the walreceiver's background slot while it streams, with the
+	// pid pg_stat_wal_receiver shows. M0149-0078f.
+	Activity *activity.Registry
 
 	// Conninfo is the original conninfo string the start-up code
 	// parsed before constructing PrimaryAddr. Stored verbatim in
@@ -166,6 +172,10 @@ type WalReceiver struct {
 	// (in which case all the SetReceivedLSN / MarkMessageReceived
 	// calls become no-ops via the nil-check helpers below).
 	monHandle *xlog.Receiver
+
+	// activityPID is the pid of the walreceiver's pg_stat_activity row,
+	// empty when it holds none.
+	activityPID string
 
 	// primaryHasStandbyXmin is walreceiver.c's primary_has_standby_xmin:
 	// the last 'h' message carried a valid horizon, so turning
@@ -268,7 +278,29 @@ func DialWalReceiver(ctx context.Context, cfg WalReceiverConfig) (*WalReceiver, 
 			Conninfo:        conninfo,
 		})
 	}
+	if cfg.Activity != nil {
+		rec.registerActivity()
+	}
 	return rec, nil
+}
+
+// registerActivity gives the walreceiver its pg_stat_activity row, as PG's
+// walreceiver process has one (B_WAL_RECEIVER, pgstat_bestart): backend_type
+// walreceiver, the pid pg_stat_wal_receiver shows, no database, user or
+// client, no state (STATE_UNDEFINED), an empty query and application_name,
+// and the wait event Activity/WalReceiverMain it reports while it waits for
+// data. The row goes away with the stream (Close), as the process exits in
+// PG. recovery/t/019_replslot_limit.pl reads its pid. M0149-0078f.
+func (r *WalReceiver) registerActivity() {
+	pid := strconv.FormatUint(uint64(os.Getpid()), 10)
+	procNum := r.cfg.Activity.RegisterBackground(activity.WalReceiverIdx, &activity.Backend{
+		PID:          pid,
+		BackendStart: time.Now().UTC().Format(time.RFC3339Nano),
+		State:        activity.StateUndefined,
+		BackendType:  "walreceiver",
+	})
+	r.cfg.Activity.WaitEventStart(procNum, activity.WaitTypeActivity, activity.WaitWalReceiverMain)
+	r.activityPID = pid
 }
 
 // handshake performs the v3 startup with replication=true and drains
@@ -859,6 +891,9 @@ func (r *WalReceiver) Close() error {
 	if r.cfg.Receivers != nil && r.monHandle != nil {
 		r.cfg.Receivers.Unregister(r.monHandle)
 	}
+	if r.activityPID != "" {
+		r.cfg.Activity.ReleaseBackground(activity.WalReceiverIdx, r.activityPID)
+	}
 	return r.conn.Close()
 }
 
@@ -905,6 +940,10 @@ type WalReceiverLauncherConfig struct {
 	// Receivers is the process-wide observability registry backing
 	// pg_stat_wal_receiver. nil disables registration.
 	Receivers *xlog.Receivers
+
+	// Activity is the pg_stat_activity registry, forwarded to each
+	// WalReceiverConfig. nil disables the walreceiver row.
+	Activity *activity.Registry
 
 	// Registry supplies primary_conninfo, primary_slot_name and
 	// wal_receiver_status_interval. Upstream's WalReceiverMain reads the
@@ -1012,6 +1051,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 				StatusInterval:  statusInterval,
 				DialTimeout:     10 * time.Second,
 				Receivers:       cfg.Receivers,
+				Activity:        cfg.Activity,
 				Conninfo:        conninfo,
 				ApplicationName: appName,
 				ApplyLSNFunc:    cfg.ApplyLSNFunc,

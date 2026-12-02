@@ -122,6 +122,9 @@ const (
 	WaitLogicalApplyMain    = "LogicalApplyMain"
 	WaitLogicalLauncherMain = "LogicalLauncherMain"
 	WaitBgwriterHibernate   = "BgwriterHibernate"
+	// WaitWalReceiverMain is the walreceiver waiting for data
+	// (WAIT_EVENT_WAL_RECEIVER_MAIN). M0149-0078f.
+	WaitWalReceiverMain = "WalReceiverMain"
 )
 
 // Timeout-type events  (PG_WAIT_TIMEOUT).

@@ -28,7 +28,9 @@ func numericPIDOrNull(pid string) string {
 // nullIfEmpty is SQL NULL for a column the registry leaves unset: PG's
 // pg_stat_get_activity returns NULL for a backend with no database (a
 // physical walsender), no transaction, no query yet, no wait, no xid and no
-// xmin, not an empty string. M0149-0078c.
+// xmin, not an empty string. M0149-0078c. An auxiliary process such as the
+// walreceiver also has no user, client address or port, and no state
+// (STATE_UNDEFINED), so state and state_change are NULL. M0149-0078f.
 func nullIfEmpty(v string) string {
 	if v == "" {
 		return catalog.VirtualNull
@@ -81,23 +83,23 @@ func registerPgStatActivityView(cat *catalog.InMemory, reg *activity.Registry) e
 		rows := make([][]string, 0, len(snap))
 		for _, b := range snap {
 			rows = append(rows, []string{
-				b.DatID,
+				nullIfEmpty(b.DatID),
 				nullIfEmpty(b.DatName),
 				numericPIDOrNull(b.PID),
 				catalog.VirtualNull, // leader_pid: always NULL
-				b.UserSysID,
-				b.UserName,
+				nullIfEmpty(b.UserSysID),
+				nullIfEmpty(b.UserName),
 				b.ApplicationName,
-				b.ClientAddr,
+				nullIfEmpty(b.ClientAddr),
 				"", // client_hostname: always NULL
-				b.ClientPort,
+				nullIfEmpty(b.ClientPort),
 				b.BackendStart,
 				nullIfEmpty(b.XactStart),
 				nullIfEmpty(b.QueryStart),
-				b.StateChange,
+				nullIfEmpty(b.StateChange),
 				nullIfEmpty(b.WaitEventType),
 				nullIfEmpty(b.WaitEvent),
-				b.State,
+				nullIfEmpty(b.State),
 				nullIfEmpty(b.BackendXID),
 				nullIfEmpty(b.BackendXMin),
 				b.Query,
