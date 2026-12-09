@@ -267,3 +267,22 @@ included.
   raises leaves the row out of the index where PG aborts the INSERT.
 - `textcat` is missing from goopg's functions. create_index's
   `func_index_heap (textcat(f1,f2))` therefore enforces nothing.
+
+## Follow-up: ON CONFLICT DO UPDATE unique-check order (AI-20261210-000429-001, 2026-12-10)
+
+Once expression keys became probeable, `insert-conflict-do-update-2` broke:
+`ON CONFLICT (lower(key)) DO UPDATE SET key = EXCLUDED.key` raised 23505 on
+its own arbiter. `upsertOp` checked unique indexes for the new version before
+`applyUpdate` stamped the old version deleted. `indexKeyColumnsChanged`
+cannot fingerprint an expression key without an executor context, so the
+probe ran and found the still-live old version.
+
+The check now runs inside `applyUpdate`, after the stamp and after the
+BEFORE UPDATE trigger. This is ExecUpdate's order: heap\_update, then
+ExecInsertIndexTuples with `_bt_check_unique`, which treats a version
+deleted by its own transaction as dead.
+
+No extra expression evaluation is added, so the side-effect counts in
+`insert-conflict-specconflict` are unchanged. Regress triggers moved
+784→783 because the check now sees the post-trigger row. Test:
+`TestUpsertExpressionArbiterUpdatesOwnRow`.

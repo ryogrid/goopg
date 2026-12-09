@@ -2082,12 +2082,23 @@ heuristic stays live.)
   - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
     reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
     re\-run the repro on an idle host before treating it as a defect.
-- [ ] **testport/TestPort\_IsolationInsertConflictDoUpdate2 — insert\-conflict\-do\-update\-2.spec no longer matches PG** \(AI\-20261210\-000429\-001; repro: `go test \-v \-run '^TestPort\_IsolationInsertConflictDoUpdate2$' \./internal/testport/`\)
+- [x] **testport/TestPort\_IsolationInsertConflictDoUpdate2 — insert\-conflict\-do\-update\-2.spec no longer matches PG** \(AI\-20261210\-000429\-001; repro: `go test \-v \-run '^TestPort\_IsolationInsertConflictDoUpdate2$' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Filed 2026\-12\-10, not worked. New in the 20261210\-000429 nightly. Also fails at 05:40 on an idle host with the
     M0149\-0030a tree staged \(that change touches no ON CONFLICT path\). Commits since the last green run include
     184c6776b \(ProjectSet\) and the M0149\-0030b CREATE DATABASE work: bisect there first.
+  - 2026\-12\-10 DONE. Not 184c6776b / 0030b. It reproduces in one session:
+    `ON CONFLICT \(lower\(key\)\) DO UPDATE SET key = EXCLUDED.key` raised 23505 on the arbiter itself.
+    - Cause: upsertOp ran checkUniqueIndexesForUpdate before applyUpdate stamped the old version's xmax. The old
+      version still looked live, and the expression arbiter's key, probeable since a135c52ac \(M0148\-0001c3a8 tuple
+      keys\), matched it. indexKeyColumnsChanged cannot fingerprint an expression key without a context, so it
+      reports "changed" and the probe ran.
+    - Fix: the check moves into applyUpdate after the stamp and the BEFORE UPDATE trigger, as ExecUpdate runs
+      ExecInsertIndexTuples after heap\_update. Real collisions still raise 23505 \(arbiter and secondary unique\).
+    - Test TestUpsertExpressionArbiterUpdatesOwnRow; the InsertConflict isolation family passes 7/7 \(incl.
+      specconflict\).
+    - Movement: regress insert\_conflict 111→111, triggers 784→783 \(inventory updated\).
 - [ ] **testport/TestPort\_RoutinesArePerDatabase\-nightly\-20261210 — failed again in the 20261210 nightly** \(AI\-20261210\-000429\-002; repro: `go test \-v \-run '^TestPort\_RoutinesArePerDatabase$' \./internal/testport/`\)
   Kind: test
   Parent: none

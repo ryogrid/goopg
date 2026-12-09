@@ -571,13 +571,6 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				}, o.ctx, o.plan.Pos()); cerr != nil {
 					return nil, cerr
 				}
-				// Check secondary unique constraints. The arbiter index is implicitly
-				// valid (already resolved above); checkUniqueIndexesForUpdate skips
-				// indexes whose key columns are unchanged, so the arbiter is normally
-				// skipped. This catches violations in non-arbiter unique indexes.
-				if uerr := checkUniqueIndexesForUpdate(o.ctx, writeTbl, cols, conflictRow, updatedForLeaf, false, o.plan.Pos()); uerr != nil {
-					return nil, uerr
-				}
 				// Fire BEFORE UPDATE trigger per-row before applying the update (M0100-0011).
 				if len(writeTbl.Triggers) > 0 {
 					ret, ok, err := fireTriggersCols(o.ctx, writeTbl, "before", "update", conflictRow, updatedForLeaf, o.updateColumns())
@@ -594,7 +587,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 						updated = updatedForLeaf
 					}
 				}
-				if err := o.applyUpdate(rel, writeTbl, cols, conflictPtr, updatedForLeaf, updated); err != nil {
+				if err := o.applyUpdate(rel, writeTbl, cols, conflictPtr, conflictRow, updatedForLeaf, updated); err != nil {
 					return nil, err
 				}
 				if len(writeTbl.Triggers) > 0 {
@@ -1143,7 +1136,16 @@ func (o *upsertOp) trackWrittenPtr(ptr storage.ItemPointer) {
 // (used for the heap write). arbiterRow is in parent column order (used for
 // arbiter key encoding). When they are the same — no partition column
 // remapping needed — pass the same slice for both. M0097-0028.
-func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, oldPtr storage.ItemPointer, updatedLeaf Row, updatedParent Row) error {
+//
+// oldRow is the conflicting row's current version. The unique check of the
+// new version runs after that version is stamped deleted, as ExecUpdate's
+// ExecInsertIndexTuples runs after heap_update: _bt_check_unique then sees
+// the old version as deleted by this transaction, never as a duplicate of
+// the row that replaces it. Checking first made an expression arbiter whose
+// key value is unchanged (lower('FooFoo') = lower('FOOFOO')) collide with
+// itself once expression keys became probeable (M0148-0001c3a8;
+// AI-20261210-000429-001, insert-conflict-do-update-2).
+func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, oldPtr storage.ItemPointer, oldRow Row, updatedLeaf Row, updatedParent Row) error {
 	// Honour a row lock propagated forward onto this live version before
 	// writing (M0118-0003 write-path wait, wired here for ON CONFLICT DO
 	// UPDATE sibling-path parity — M0119-0009; applyUpdate previously
@@ -1205,6 +1207,11 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// of these).
 	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, updatedLeaf); cerr != nil {
 		return cerr
+	}
+	// Unique indexes whose key changed (the arbiter included) are probed
+	// for the new version; unchanged ones are skipped.
+	if uerr := checkUniqueIndexesForUpdate(o.ctx, tbl, cols, oldRow, updatedLeaf, false, o.plan.Pos()); uerr != nil {
+		return uerr
 	}
 	newPtr, err := writeHeapRowReturning(o.ctx, rel, cols, updatedLeaf)
 	if err != nil {

@@ -9520,9 +9520,7 @@ func indexKeyColumnsChanged(idx *catalog.Index, cols []catalog.Column, oldRow, n
 		// it as "changed" to force the probe (which then no-ops). Under NULLS
 		// NOT DISTINCT the NULL columns DO form part of the key, so compare the
 		// NULL pattern + non-NULL values directly: a no-key-change NULL→NULL
-		// UPDATE is genuinely unchanged and must skip the probe to avoid
-		// self-conflicting with the not-yet-stamped old version (the ON CONFLICT
-		// DO UPDATE path checks before stamping). Design 0119-0004.
+		// UPDATE is genuinely unchanged and skips the probe. Design 0119-0004.
 		if idx.NullsNotDistinct {
 			return !nndKeyColumnsEqual(idx, cols, oldRow, newRow)
 		}
