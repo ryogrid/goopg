@@ -1,10 +1,13 @@
 # M0149 — Recovery/subscription TAP port with prerequisite implementation
 
 **Filed:** 2026-11-15 (owner decision)
-**Status:** planned — banner item 10, after the already-filed M0122 queue and
-**immediately before M0148**. M0148 is paused while M0149 has a selectable
-task; the M0148-0001c3a10 state recorded in the baton/fix_plan is resumed
-when M0148 becomes selectable again. **M0149 tasks and all their descendants inherit item-10 rank — the S7
+**Status:** active item-10 milestone — owner decision 2026-12-09. M0148 is
+HELD (`FROZEN-PREFIXES: M0148`), not merely paused: it is not selectable, and
+the "enter M0148 when M0149 has no selectable task" / "resume when M0148
+becomes selectable" text is superseded. An M0149 task or descendant blocked
+on M0148 is parked `[!] blocked-on M0148 (held)`; if every open M0149 task is
+a detour or owner-held, the loop reports BLOCKED instead of entering M0148.
+**M0149 tasks and all their descendants inherit item-10 rank — the S7
 correctness-only carve-out does not demote them.**
 **Coverage authority:** `docs/test-port/postgres-oracle-target-inventory.csv`
 (suites `recovery-tap`, `subscription-tap`)

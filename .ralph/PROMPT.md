@@ -78,6 +78,13 @@ loop.
   tools or offset/limit reads for follow-ups; keep notes instead of re-reading.
 - Write comprehensive tests with clear documentation
 - Update .ralph/fix_plan.md with your learnings
+- Keep `.ralph/fix_plan.md` task entries in ascending natural task-id order
+  within each contiguous milestone-family run. Insert a new task at its
+  sorted position; never append it out of order. `QUEUE-ORDER-FAMILIES:`
+  (today M0149) is exempt because its file order is a binding canonical
+  queue. `make fix-plan-order-check` must pass.
+- The S9 census is not a per-fix gate: when item 10 is selected, skip it per
+  the banner's item-10 exemption.
 - Commit working changes with descriptive messages
 - A loop that changes a non-trivial subsystem is not complete unless its design doc is created/updated and indexed
 - Guard denials are durable, not transient: a denied operation (the bash,

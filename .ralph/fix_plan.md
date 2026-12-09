@@ -70,8 +70,17 @@ banner at the next `## ` line).
   write one escalation block into `.ralph/working_set.md` listing each
   blocker, and end the loop without code changes. Do not invent work.
 - **S9 Parity replenishment** (owner directive 2026-10-13; this pass is
-  owner-delegated — S8's "do not invent work" does not apply to it):
-  when no item 0-9 holds a selectable ACTIONABLE task — the standing
+  owner-delegated — S8's "do not invent work" does not apply to it).
+  **Item-10 exemption (owner decision 2026-12-09):** S9 is a parity-campaign
+  replenishment pass, not a per-fix regression gate. When the loop is
+  selecting item 10 (M0149 or any later milestone), skip S9 entirely: do not
+  run `scripts/s9-census-due.sh`, do not capture, and do not file a census
+  note. The selected item-10 task's own gates (the G-table gates for a
+  planner change, the TAP/inventory gates for an M0149 port) cover its
+  change. S9 resumes only when the owner explicitly requests a census, or
+  when the item-10 campaign is exhausted and the loop is about to return to
+  the parity milestones.
+  Otherwise, when no item 0-9 holds a selectable ACTIONABLE task — the standing
   census root M0146-0014 is a filing channel, not stock, and does not
   count; burn-down parents (today: M0146-0042, M0146-0007) count only
   while they hold an ungated actionable slice or a fileable census
@@ -212,6 +221,18 @@ it to hold the lineage.)
 - **M-NIGHTLY** filing is unconditional (the paragraph at this section's
   tail); **selecting** one ahead of the order above is allowed only when
   it breaks the build or a gate this banner's work needs.
+- **Task order (owner decision 2026-12-09).** Within each `## Mxxxx`
+  milestone section, each contiguous run of top-level task blocks that share
+  one milestone family (`M0149`, `M0148`, ...) is kept in ascending natural
+  task-id order. A new task is inserted at its sorted position inside its
+  run — never appended after a larger id and never inserted above a smaller
+  one. Nested child bullets stay attached to their parent block and move with
+  it. Families listed under `QUEUE-ORDER-FAMILIES:` are exempt: their file
+  order is the binding canonical queue, not id order. `scripts/ralph-fix-plan-order-guard.py --check`
+  (run by `make fix-plan-order-check` and by `make ralph-state-guard`)
+  enforces the rule. An explicit "next task" statement in this banner
+  overrides file order; otherwise file order is the tie-breaker and the
+  depth-first order.
 
 0. **P0 — incident recovery.** P0-E4..E7 DISCHARGED `[x]`
    (2026-09-18; archive `completed_fix_plan_013.md`).
@@ -276,20 +297,22 @@ it to hold the lineage.)
 9. **M0143 remaining tasks: DISCHARGED** (milestone complete; archive 014).
 10. M-NIGHTLY open items, then the pre-existing milestones
     (M0119 → **M0147** → the already-filed M0122 tasks → **M0149** →
-    **M0148** → M0131 →
-    M0134 → M0135/M0136 → M0095/M0110).
+    M0131 → M0134 → M0135/M0136 → M0095/M0110).
     (Reachable only after the S9 pass above files nothing.)
     **M0122 filing pause (owner decision 2026-10-29).** M0122-0012 is complete
     and its return-first/performance-candidate procedure is retired. Finish only
     the M0122 tasks already present in this file at this decision; do not file
     new M0122 tasks until the owner lifts this pause. Mandatory S2 and M-NIGHTLY
-    defect filing continues under their own rules, and M0148 discoveries are
-    filed under the selected M0148 suite task, not under M0122.
+    defect filing continues under their own rules. M0148 is HELD (owner
+    decision 2026-12-09); its discoveries are filed as S2 tasks and are not
+    worked under a selected M0148 suite task.
     **M0149 recovery/subscription TAP port (owner decision 2026-11-15).**
     After the already-filed M0122 queue has no selectable task, take M0149's
-    first open task in its canonical queue. M0148 is paused while M0149 has
-    a selectable task; the M0148-0001c3a10 state recorded in the
-    baton/fix_plan is resumed when M0148 becomes selectable again. M0149
+    first open task in its canonical queue. M0148 is HELD (owner decision
+    2026-12-09): it is not selectable, and its M0148-0001c3a10 state is
+    preserved for when the owner lifts the hold. While any M0149
+    canonical-queue task is open, do not advance past M0149; if every open
+    M0149 task is a detour or owner-held, report BLOCKED. M0149
     tasks and all their descendants inherit item-10 rank — the S7
     correctness-only carve-out does not demote them. One task per upstream
     `recovery/t/` or `subscription/t/` TAP test (74 ports + 9 re-ports of
@@ -338,16 +361,16 @@ it to hold the lineage.)
     re-port closes. Design doc
     `docs/design/0100-0149/0149-00NN-<slug>.md` is created when the task is
     STARTED, not up front. Rules: `docs/milestones/0149-replication-tap-port.md`.
-    **M0148 regress coverage closure (owner decision 2026-10-29).** After
-    M0149 has no selectable task, take M0148's first open suite task in its
-    canonical queue. A failing suite is not parked or closed
-    with a deferral-ledger row alone: immediately file each required missing
-    feature as an implementation child of that suite task, implement the
-    children, and keep the suite task open until the PG 18.3 expected output
-    matches. The first queue entries are `aggregates`, `copy`, `copy2`,
-    `copyselect`, `explain`, `float4`, `float8`; `create_*` cases and the
-    encoding/collation family are at the end. The binding queue and completion
-    rules are in `docs/milestones/0148-regress-coverage-closure.md`.
+    **M0148 is HELD (owner decision 2026-12-09).** M0148 is not in the
+    fallback chain and is not selectable: it is listed under
+    `FROZEN-PREFIXES:` below. An M0149 task or descendant that names M0148
+    as a prerequisite is parked `[!] blocked-on M0148 (held)` and skipped;
+    that dependency never authorizes selecting M0148. The 2026-10-29
+    regress-coverage queue is suspended until the owner lifts the hold.
+    While any M0149 canonical-queue task is open, do not advance past
+    M0149 to M0148 or to a later milestone. If every open M0149 task is a
+    detour or owner-held, report BLOCKED with the `id(gate)` list; do not
+    fall through to another milestone.
     M0147 descendants inherit item-10 rank — the S7 correctness-only
     carve-out does not demote them. **M0147-0000 is a channel, not stock**
     (like M0146-0014): never select it; take its first open child in file
@@ -375,9 +398,18 @@ why this matters for S4's budget). For M0147 lever-retirement tasks only,
 assertions passing in the all-goopg + mixed PG 18.3 runs) is an instrument:
 `Movement: yes — tap 034_create_database 3/12→7/12` (owner decision 2026-11-15).
 
-FROZEN-PREFIXES:
-(empty — the M0142-0008 chain was UNFROZEN by owner decision 2026-09-20;
-see item 8 and archive 013)
+FROZEN-PREFIXES: M0148
+(owner decision 2026-12-09: M0148 is HELD. The 2026-10-29 regress-coverage
+queue is suspended; its tasks stay `[ ]`/`[!]` but may not be selected,
+re-statused, given children, or reopened. The owner lifts the hold by
+removing the prefix. The M0142-0008 chain was UNFROZEN by owner decision
+2026-09-20; see item 8 and archive 013.)
+
+QUEUE-ORDER-FAMILIES: M0149
+(owner decision 2026-12-09: M0149's top-level task order is the canonical
+queue in `docs/milestones/0149-replication-tap-port.md`. It is exempt from
+the id-sort rule; do not reorder its top-level tasks. Within each canonical
+task's own family, keep the filed order.)
 
 LINEAGE-BASELINE: M0145-0001 M0145-0003 M0145-0006 M0145-0014 M0145-0015 M0145-0016 M0145-0017 M0145-0004a M0145-0005 M0145-0007 M0145-0027 M0145-0028 M0145-0004 M0145-0026 M0145-0026a M0145-0029 M0145-0030
 (owner pin(s) — resolves the S4 exhaustion on root `M0145-0001`; full pin history in archive 013)
@@ -554,25 +586,35 @@ OWNER DECISIONS 2026-10-21 — M0147 lever retirement filed:
   M0146-0010a `[!]`→`[ ]` (owner authorisation recorded here).
 
 OWNER DECISION 2026-10-29 — M0122-0012 closed; regress closure queued:
+**SUPERSEDED 2026-12-09 (owner):** M0148 is HELD (banner item 10,
+`FROZEN-PREFIXES: M0148`). The "enter M0148's regress-coverage queue"
+clause no longer applies until the owner lifts the hold.
 - M0122-0012 is complete by owner decision. Its 2026-10-27 return-first,
   candidate-generation, yield and exhaustion rules are retired.
 - New M0122 filing is paused. Finish the tasks already filed under M0122,
-  then enter M0148's regress-coverage queue as specified in banner item 10.
+  then enter M0148's regress-coverage queue only if the owner has lifted the
+  2026-12-09 hold (banner item 10).
 - M0148 must implement missing prerequisites as suite-task children; a
   deferral-ledger row by itself never completes or parks a suite task.
 
 OWNER DECISION 2026-11-15 — M0149 filed:
+**SUPERSEDED 2026-12-09 (owner):** M0148 is HELD. The "enter M0148 only
+when M0149 has no selectable task" and "M0148 is paused ... resumed when
+M0148 becomes selectable again" clauses no longer apply. M0149 remains the
+active item-10 milestone; an M0149 task blocked on M0148 is parked `[!]`,
+and the loop reports BLOCKED instead of entering M0148.
 - M0149 (`docs/milestones/0149-replication-tap-port.md`, section
   `## M0149`) ports the 74 non-`port` `recovery/t/` + `subscription/t/`
   TAP tests, one task per test, with every missing feature implemented as a
-  child of its test task. It ranks immediately above M0148 in item 10:
-  after the already-filed M0122 queue, before M0148.
+  child of its test task. It ranks immediately after the already-filed M0122
+  queue in item 10; M0148 is HELD.
 - The 2026-10-29 sequencing "finish the already-filed M0122 tasks, then
   enter M0148" is superseded accordingly: after the M0122 queue, enter
-  M0149; enter M0148 only when M0149 has no selectable task.
-- M0148 is paused while M0149 has selectable work. The M0148-0001c3a10
-  state recorded in the baton/fix_plan is resumed, not discarded, when
-  M0148 becomes selectable again.
+  M0149; M0148 is HELD by the 2026-12-09 decision and is never entered
+  while the hold stands.
+- M0148 is HELD by the 2026-12-09 decision. The M0148-0001c3a10 state
+  recorded in the baton/fix_plan is preserved, not discarded, for when the
+  owner lifts the hold.
 - A port counts only at PG 18.3 compatibility on the wire and in every
   file goopg writes, proven against real PG 18.3 nodes (milestone doc
   C1–C4).
@@ -2101,6 +2143,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
       M0149\-0001h1a25\), and current\_schema\(\) under search\_path pg\_temp \(filed M0149\-0134\).
   Movement: yes — regress temp TIMEOUT \(recorded 61/521\) → 51/521\.
 - [ ] **M0095-0003**.
+
 ## M0110 — Additional TAP Test Porting (beyond M0094/M0095) (filed 2026-05-22)
 
 _(completed entries archived → `completed_milestones/completed_fix_plan_015.md`)_
@@ -2115,6 +2158,7 @@ prev-link fixes.
 - [ ] **M0110-0001 — pg_dump TAP**.
 - [ ] **M0110-0002 — pg_waldump TAP**.
 - [ ] **M0110-0003 — pg_amcheck TAP**.
+
 ## M0119 — Deferral-Ledger Backlog Consumption (filed 2026-06-29)
 
 _(completed entries archived → `completed_milestones/completed_fix_plan_015.md`)_
@@ -4913,338 +4957,6 @@ Priority` banner at the head of this file currently says (item 10 tail as of
       channelSource hands back on a free list once past the batch\.
     - Q95 −21\.5 % bytes, −8 % objects, ws\_wh build −27 to −48 %; end\-to\-end within noise; Q4 −2\.0 %, Q59
       −1\.2 % instructions\. Rule \(b\): ≥ 3 % on its target \(bytes\)\.
-- [x] **M0122-0016 — every big\-mantissa numeric result is written to the never\-reset permanent arena \(unbounded growth \+ a process\-wide lock\)**\.
-  Kind: impl
-  Parent: M0122-0012
-  - Filed 2026\-10\-23 from M0122\-0012 slice 68 \(found while trimming numericDiv's big\.Int path for TPC\-DS Q39\)\.
-  - `newNumeric` → `newBigNumericInCtx\(mmgr\.Perm\(\), …\)` stores the sign byte \+ magnitude of every numeric whose
-    mantissa passes int64 in the process\-global permanent context, which `mmgr\.Perm` documents as "never reset or
-    released"\. Measured: 100 000 big\-lane divisions grew `Perm\(\)\.Usage\(\)` by 1 179 648 bytes \(~12 B per result\)\.
-    Q39 alone produces on the order of a million such results per run \(16\-decimal avg / stddev / their quotient\)\.
-  - Every such write also takes `permMu` \(a package\-level RWMutex, write\-locked per allocation\), so parallel
-    workers producing big numerics serialise on one lock\.
-  - PG: a numeric result is palloc'd in the current memory context \(per\-tuple / per\-aggregate\), freed when that
-    context resets \(`make\_result`, `numeric.c`\); nothing accumulates across statements\.
-  - Resume point: `internal/executor/numeric.go` newNumeric / `datum.go` newBigNumericInCtx — allocate the payload in
-    the statement's or expression's context and detach it at the retention boundaries that already exist for
-    arena\-backed strings \(`Datum.MaterializeArena`, `cloneRowOwned`, `transferRowForQueue*`\), then drop the
-    "big numerics live in Perm" assumption that `AssertTransferable`'s comment records\.
-  - Gate: an allocation probe over repeated statements \(Perm usage flat\), the executor package with the deform
-    poison, sf025 \(numeric values, 61 ck\), RegressSuite \(numeric\.sql, aggregates\.sql\)\.
-  - **LANDED 2026\-10\-23\.** Movement: none — resource fix\. Doc part 6 "M0122\-0016"\.
-    - NewNumericBigDatum builds an owned payload \(Datum\.Buf, ArenaID 0, Int = payload length\); bigNumericPayload
-      reads owned or arena payloads for NumericBigValue / numericMagUint64; newNumeric, unary minus and
-      MaterializeArena produce owned values; newBigNumericInCtx stays as the arena\-backed constructor \(dense builds\)\.
-    - TestCloneRowOwnedStillAssertTransferable re\-pinned to the owned contract \(it pinned the Perm one on purpose\)\.
-    - Pins: Perm usage flat over 20 000 big\-lane divisions \+ additions; owned round trip incl\. arena detach after
-      reset; restoring the Perm write fails both\.
-    - Gates: units, spotcheck, acceptance 24 MATCH, sf025 PASS=99 \(61 ck\) PLAN\-SHAPE same, RegressSuite, Isolation,
-      executor package with the deform poison — all PASS\. Q39 −0\.4 %, Q4 −1\.4 % instructions\.
-    - Q39's "bimodal" wall = a fresh server's heap growing to its memory limit \(~300 K page faults/run for 7 runs\);
-      steady state 1\.09–1\.11 s\.
-    - Left: `internal/utils/mmgr/mctx.go`'s permanentContext comment still says big numerics allocate there —
-      fix in the next executor slice \(a comment\-only change after the gates would have invalidated their stamps\)\.
-- [x] **M0122-0017 — EXPLAIN ANALYZE counts an index scan's rows before its own Filter**\.
-  Kind: impl
-  Movement: none — correctness fix — no plan instrument \(EXPLAIN ANALYZE text fidelity; census 22/22, regress outputs unchanged\)
-  Parent: none
-  - Done 2026\-10\-27 \(selected as item 10's "rest of M0122": M0122\-0012 yields, every M0147 child is done or held\)\.
-    Cause: the witness is a parameterised NL's inner probe whose residual conjunct EXPLAIN moves onto the scan's
-    `Filter:` \(M0146\-0005aj\) while goopg still evaluates it at the join, so the scan's rowsOut is pre\-filter\.
-    `walkPlanAnalyzeFiltered` now subtracts the probe's attributed rejections on that branch\. Design doc
-    `docs/design/0100\-0149/m0122\-0017\-param\-probe\-actual\-rows\.md`\.
-  - Test `TestExplainAnalyzeParamProbeRowsAfterMovedFilter`: `Index Scan … \(actual rows=0\.09 loops=100\)` / `Rows
-    Removed by Filter: 0` — identical to scratch PG 18\.3 for the same NL shape\.
-  - JSON/YAML/XML sibling gap ledgered \(2026\-10\-27\)\.
-  - Gates: units, spotcheck, acceptance 24 MATCH, sf025 PASS=99 \(61 ck\) \+ plans same=99, TPC\-H census on tree 22/22,
-    RegressSuite PASS \(81 mismatches; plpgsql flapper only\), Isolation PASS; fire\-set out of scope \(executor only\)\.
-  - Filed 2026\-10\-23 from the M0122\-0012 slice\-73/74 per\-node rows census \(tmp/rows\-census\.sh\)\.
-  - TPC\-DS Q17 / Q25 / Q29: `Index Scan using catalog\_sales\_pkey … Filter: \(cs\_bill\_customer\_sk = …\)` reports
-    `actual rows=25\.63 loops=7511` with `Rows Removed by Filter: 26`; PG reports `rows=0\.00` — PG counts the tuples the
-    node returns \(InstrStopNode after ExecScan's qual\), goopg counts them before the Filter\.
-  - Resume point: the instrumentation wrapper around an index scan with a pushed\-down Filter \(maybeInstrument
-    placement vs the filterOp the builder adds\) — count emitted rows, keep Rows Removed by Filter as is\.
-- [x] **M0122-0018 — EXPLAIN \(ANALYZE, TIMING OFF\) runs TPC\-DS Q72 4\.4× slower than the bare query**\.
-  Kind: impl
-  Parent: M0122-0012
-  Movement: none — premise stale: the 3\.04 s was a once\-per\-server stall, not EXPLAIN overhead\.
-  - **Closed 2026\-10\-23 \(loop \#118\)\.** Warm, on one server \(`7050dc003`\): bare 0\.58–0\.62 s, `EXPLAIN \(ANALYZE,
-    TIMING OFF\)` 0\.60–0\.67 s \(\+7 %; instructions 27\.39 vs 27\.64 G\)\. The filed 3\.04 s was the server's first
-    EXPLAIN run\.
-  - A ~3\.4 s run recurs ONCE per server lifetime, bare or EXPLAIN alike, when RSS first crosses ~5 GB \(4 948 /
-    5 058 MB in two series\)\. gctrace shows the first GC only at 11\.4 GB, 10 s later — not GC\. Reading: the
-    WSL2 VM committing fresh host memory on first touch \(an environment stall\)\.
-  - What drives RSS there is real: Q72 allocates ~202 MB and 2\.4 M objects per run \(MemStats TotalAlloc /
-    Mallocs over 5 runs\), and GOGC=200 over a 2\.8 GB live heap \(2 GB buffer\-pool arena\) lets it pile to ~11 GB
-    before the first GC\. Lead for the next M0122\-0012 slice\.
-  - Filed 2026\-10\-23 from M0122\-0012 slice 76\. On the SF0\.25 clone \(binary `88998a861`\) Q72 takes 0\.69 s bare
-    and 3\.04 s under `EXPLAIN \(ANALYZE, COSTS OFF, TIMING OFF\)`; PG's InstrStartNode/InstrStopNode without
-    timing only bump counters \(instrument\.c\), and PG's own EXPLAIN ANALYZE of Q72 takes 0\.87 s\.
-  - Q72 is a 9\-deep parameterised nested loop in 4 parallel participants: ~1M inner rescans of index scans, so a
-    per\-rescan or per\-node\-start instrumentation cost multiplies\. Every per\-node timing a slice reads off EXPLAIN
-    ANALYZE on such a plan is distorted until this is understood\.
-  - Resume point: profile the EXPLAIN ANALYZE run vs the bare run \(tmp/ds\-iprof\.sh with the `explain \(analyze,
-    timing off\)` file\); look at the instrumentation wrapper \(maybeInstrument\) on rescans and in parallel workers\.
-- [x] **M0122-0020 — EXPLAIN ANALYZE prints a looped node's actual time as the total over loops, PG prints the per\-loop average**\.
-  Kind: impl
-  Movement: none — correctness fix — no plan instrument \(EXPLAIN ANALYZE time fidelity; census 22/22, sf025 plans 99/99 same\)
-  Parent: none
-  - Done 2026\-10\-27 \(loop \#185, item 10's "rest of M0122"\)\. All four `actual time` renderers \(text label, Hash
-    line, Worker line, JSON\) divide by loops via `msPerLoop`, as explain\.c does\. Testing exposed a second defect:
-    `instrumentedOp` timed the gap between returns \(the parent's work included\), skipped the EOF call, and kept one
-    loop's startup, so a child out\-timed its parent\. It now times only its own Open/Next calls and sums startup per
-    loop \(InstrEndLoop\)\. Test `TestExplainAnalyzeActualTimePerLoop`\. Design doc
-    `docs/design/0100\-0149/m0122\-0020\-actual\-time\-per\-loop\.md`\. JSON `Node Type` label gap ledgered\.
-  - Filed 2026\-10\-24 from M0122\-0012 post\-slice\-91 recon\. TPC\-DS Q14 on the SF0\.25 clone:
-    `Index Scan using store\_sales\_pkey … \(actual time=0\.003\.\.1857\.725 rows=42\.54 loops=16173\)` — rows is the
-    per\-loop average but time is the total; PG's ExplainNode \(explain\.c\) divides startup and total time by nloops\.
-  - Resume point: internal/executor/operators\_explain\.go, the actual\-time renderer: divide by loops as explain\.c
-    does; ledger row 2026\-10\-24 \(post slice 91 recon\)\.
-- [x] **M0122-0019 — EXPLAIN ANALYZE "Planning Time" omits the join search: TPC\-DS Q64 reports 0\.17 ms for ~1\.6 s**\.
-  Kind: impl
-  Movement: none — correctness fix — no plan instrument \(EXPLAIN summary fidelity; census 22/22, sf025 plans 99/99 same\)
-  Parent: none
-  - Done 2026\-10\-27 \(loop \#186, item 10's "rest of M0122"\)\. Cause: the timer wrapped executor `buildNode` \(PG's
-    ExecInitNode, an Execution Time item\), never the optimizer, which ran earlier in the planner's ExplainStmt arm\.
-    The planner now stamps its inner `PlanWithSettings` duration on `optimizer.Explain.PlanningNs`; `buildNode` moved
-    into Execution Time; plain `EXPLAIN \(SUMMARY ON\)` prints Planning Time as PG does\. Live Q64 on the SF0\.25
-    clone: Planning 836/843 ms, Execution 632/315 ms, wall 1\.47/1\.16 s\. Test
-    `TestExplainPlanningTimeIsPlannerDuration`\. Design doc
-    `docs/design/0100\-0149/m0122\-0019\-planning\-time\-is\-planner\-duration\.md`\. Analysis\+rewrite inside the
-    timer ledgered\.
-  - Filed 2026\-10\-23 from M0122\-0012 slice 78\. On the SF0\.25 clone `EXPLAIN \(ANALYZE\)` of Q64 prints
-    `Planning Time: 0\.169 ms` while a plan\-only EXPLAIN of the same text takes 1\.6–2\.0 s wall \(profile: 96 % under
-    optimizer\.PlanWithSettings → geqoSearch\); PG prints its whole planner time \(ExplainOnePlan's planduration,
-    measured around pg\_plan\_query\)\.
-  - Resume point: where the EXPLAIN path starts its planning timer relative to optimizer\.PlanWithSettings \(the
-    CTE pre\-planning `preplanWithClause` → join search may run before the timer, or the figure is taken from a
-    cached/second plan\)\.
-- [x] **M0122\-0021 — EXPLAIN ANALYZE inside a parallel worker subtree prints per\-worker lines without VERBOSE, drops the node's own actual line, and counts a probe's rows before its moved Filter**\.
-  Kind: impl
-  Parent: none
-  - Filed 2026\-10\-28 \(loop \#245\) from the M0122\-0012 G3 rows census of TPC\-DS Q72 \(SF0\.25\)\. Captures:
-    `analysis/m0122/m0122\-0021/q72\-goopg\-e5cad94b5\.explain` \(goopg, private clone\) and
-    `q72\-pg18\-tpcds025\.explain` \(PG 18\.3 `:65438`, read\-only EXPLAIN ANALYZE\)\.
-  - Symptom: under the Gather, `Index Scan using inventory\_pkey on inventory` shows no `\(actual rows=… loops=…\)` on its
-    node line and four `Worker N:  actual time=… rows=180\.66…216\.30 loops=…` lines; PG prints `\(actual rows=9\.88
-    loops=2185\)` on the node line, `Rows Removed by Filter: 191`, and no per\-worker lines \(explain\.c prints them only
-    when `es\->workers\_state && es\->verbose`, line ~1885\)\. goopg's worker rows ≈ 9\.88 \+ 191, the pre\-filter count:
-    M0122\-0017's rowsOut subtraction covers the node line only\. The next node's loops prove the filter IS applied
-    \(date\_dim d2 loops 4981\+5354\+5370\+5888 = 21593 = PG\) — a reporting gap, not extra work\.
-  - First step: in the text ANALYZE renderer, aggregate worker instrumentation onto the node line \(PG's
-    InstrAggNode / ExplainNode totals\), print `Worker N:` lines only with VERBOSE, and apply the M0122\-0017
-    attributed\-rejection subtraction to the aggregate; Rows Removed by Filter summed across workers\.
-  - Expected instrument: Q72's inventory line identical to the PG capture \(modulo timing\); regress outputs unchanged\.
-  - **Scope measured 2026\-10\-28 \(loop \#260, M0122\-0012 G3 rows census\)**: the gap blinds the rows census on the
-    largest\-excess queries\. Node lines carrying `actual` at `5a89cc5f5` vs PG 18 \(`tmp/rowcensus/`\): DS Q14 35 vs 80, DS Q23
-    19 vs 39, DS Q47 9 vs 23, DS Q59 18 vs 23\. The unreported nodes are the parallel worker subtrees \(Parallel Hash Join,
-    Parallel Hash, Gather children, Parallel Seq Scan, Partial Aggregate — this task's symptom\) and, in Q47, the whole
-    materialised CTE body \(`v1`: WindowAgg → GroupAggregate → Gather Merge → Sort … show no actuals\)\. The loop \#245
-    "no algorithmic gap" verdict for Q14/Q23 therefore covered only about half of their nodes\.
-  - Correction \(loop \#261\): the CTE\-body and InitPlan blindness holds **serially too** \(`max\_parallel\_workers\_per\_gather =
-    0`: Q14 35 vs PG 76 node lines with actuals; `CTE cross\_items` / `CTE avg\_sales` bodies and `InitPlan` subtrees print no
-    actuals\), and a Hash built before the probe reports `rows=0\.00 loops=0` with its child scan\. So this task's fix must
-    instrument CTE bodies and InitPlans as well as worker subtrees\.
-  - PG prints each node's own `\(actual … loops=…\)` everywhere, CTE bodies included \(ExplainNode recurses into
-    `planstate\->initPlan` / CTE subplans with their own Instrumentation\); goopg's CTE body nodes are built lazily outside
-    the instrumentation scope \(ledger 2026\-07\-04 M0122\-0003 rows describe the DML\-CTE variant\)\.
-  - Slice 1 done 2026\-10\-29 \(`fc4b696a3`\): worker instrumentation is aggregated onto the node line\.
-    - `aggregateWorkerInstrumentation` \(internal/executor/instrument\.go\) folds every site's counters \(workers \+
-      leader\) into one node entry before rendering — PG's InstrAggNode \(instrument\.c\) via
-      ExecParallelRetrieveInstrumentation; `Worker N:` lines print only with VERBOSE, never for the leader slot,
-      skip zero\-loop sites, honour TIMING OFF, and subtract the probe share per site \(`paramProbeRejectedAtSite`\)\.
-    - Q72 SF0\.25 \(private clone `tmp/q64\-clone` :5592\): node lines with actuals 8 → 24 of PG's 26; the inventory line
-      is identical to PG \(`actual rows=9\.88 loops=2185`, `Rows Removed by Filter: 191`\)\. Captures
-      `analysis/m0122/m0122\-0021/q72\-goopg\-slice1\{,\-verbose\}\.explain`\.
-    - Tests: `TestAggregateWorkerInstrumentationSumsSites`, `TestExplainAnalyzeParallelNodeLineAggregatesSites`;
-      `TestExplainAnalyzeParallelWorkerLinesShape` now runs under VERBOSE\.
-    - Gates: units, tpch\-spotcheck \(Q12=2, Q13=35\), tpch\-acceptance\-arm \(24 MATCH\), tpcds\-sf025 sweep PASS \(PLAN\-SHAPE same=99\)\.
-    - Design: `docs/design/0100\-0149/m0122\-0021\-worker\-instrumentation\-aggregate\.md`\.
-    - Movement \(slice\): yes — Q72 SF0\.25 EXPLAIN ANALYZE node lines with actuals 8→24 \(PG 26\)\.
-  - Remaining slices \(each ledgered 2026\-10\-29\), in order:
-    - Slice 2 done 2026\-10\-29 \(`28a5ff4c9`\): the cause was the NLI inner protocol, not the Gather — the probe and its
-      Memoize are driven through `nliInner` \(BindOuter/Rescan/Next\), so `maybeInstrument` never wrapped them, serially
-      too\.
-      - `instrumentedNLIInner` / `instrumentedMemoProbe` \(instrument\.go\): a loop per Rescan, rows/time per Next, keyed
-        on `NestedLoopIndexJoin\.Inner` / `InnerMemo` — PG's ExecReScanMemoize per outer row, probe only on a miss
-        \(nodeMemoize\.c ExecMemoize\); `unwrapNLIInner` keeps the FOR UPDATE TID walks on the concrete probe\.
-      - Q72 SF0\.25: `Memoize \(actual rows=0\.19 loops=61015\)` identical to PG; d1 probe loops 2954 \(PG 2852, per\-worker
-        cache fill\)\. Serial Q72: every node line carries actuals; probe loops = misses \(1718\)\.
-      - Test `TestMemoizeAnalyzeNodeActuals`; gates units, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99;
-        census `routing\-20261029b` 22/22·99/99·99/99\.
-      - Residuals \(ledgered\): the `Hits:` line below a Gather shows one site, not PG's leader line \+ per\-worker lines;
-        the NLI probe's own Cond filter has no rejection counter \(no `Rows Removed by Filter`\)\.
-    - Slice 3 done 2026\-10\-29 \(`132bf92d2`\): CTE bodies, SubPlans/InitPlans and cooperative hash\-build inputs are
-      instrumented; zero\-loop nodes print `\(never executed\)`\.
-      - CTE body: `newCteScanOp` builds under the scan's scope\. SubPlan/InitPlan: `acquireSubPlanOp` builds under
-        `Context\.explainScope`, published by explainOp for its run \(nil in workers\)\. `scopeStats`: one record per plan
-        node per scope \(PG one Instrumentation per node\)\.
-      - Cooperative build \(E\-18\): per\-producer tables folded as ONE execution of the build input
-        \(`foldCoopBuildStats`\) — the input sat at loops=0 before \(main tree too\)\.
-      - `\(never executed\)` on node and Hash lines \(explain\.c, nloops = 0\); Memoize `Hits:` only when misses \> 0
-        \(show\_memoize\_info\); memoized probe keyed on `InnerMemo\.Child` \(the rendered node\)\.
-      - DS SF0\.25 serial: Q14 node lines with actuals 35 → 76 \(PG 76\); Q23 23 → 41 \+ 6 never executed, identical
-        to PG's node set\. Captures `analysis/m0122/m0122\-0021/ds\-g\{14,23\}\-serial\-slice3\.explain`\.
-      - Tests `TestExplainAnalyzeCTEBodyAndSubPlanActuals`, `TestExplainAnalyzeCoopBuildInputActuals`
-        \(mutation\-checked\); `TestExplainAnalyzeSubPlanScopeObservation` inverted \(it pinned the gap\)\.
-      - Gates units, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99; census `routing\-20261029c`
-        22/22·99/99·99/99\.
-      - Residuals \(ledgered\): goopg\-only `\(calls=… rebuilds=…\)` SubPlan header annotation; SubPlan value cache
-        lowers loops vs PG; SubPlans in workers and ARRAY\(\)/row\-IN/multi\-assign/corr\-hash\-map subqueries uninstrumented\.
-    - Slice 4 done 2026\-10\-29 \(`b93ad5337`\): the Gather's shared hash prebuild builds under a fresh table and folds as
-      one leader\-flagged site \(`prebuildScope` / `foldPrebuildStats`\) — the input reports loops=1, every row\.
-      - Design call taken and recorded: PG \(parallel\_hash off\) has each participant build \(loops=4 on Q72\); goopg
-        builds once and shares, so it reports one loop — an execution difference, not imitated\.
-      - Worker Contexts get their site instrumenter as `explainScope` \(worker SubPlans, cooperative builds\); the site
-        aggregate now ADDS to an existing statement\-scope entry\.
-      - Q72 SF0\.25 node lines with actuals 24 → 26 \(PG 26\)\. Test `TestExplainAnalyzeSharedPrebuildInputActuals`
-        \(mutation\-checked; switches off only the runtime coop build\); \-race clean; gates PASS; census
-        `routing\-20261029d` 22/22·99/99·99/99\.
-    - Residual 1 done 2026\-10\-29 \(`04cc96f3b`\): the SubPlan/InitPlan label is PG's bare `SubPlan N` \(explain\.c
-      ExplainSubPlans\); goopg's `\(calls= rebuilds= rescans= hits= misses=\)` annotation dropped, counters kept in
-      `ctx\.SubPlanStats`\. Tests read them there\. Gates units, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025
-      PASS=99; census `routing\-20261029e` 22/22·99/99·99/99\.
-    - Residual 2 done 2026\-10\-29 \(`d38dd96ed`\): expression\-level subqueries and bitmap producers report actuals\.
-      - ARRAY\(\), row IN, `ROW\(\) = \(SELECT\)`, multi\-assign SET and the corr hash map build in `ctx\.explainScope`
-        \(were `Build\(\)`\)\. The correlated ARRAY\(\) line is identical to a scratch PG 18\.3's\.
-      - Found on the way: Bitmap Index Scan / BitmapAnd / BitmapOr printed no actuals anywhere \(the heap scan built
-        the producer in Open with nil scope\)\. Now the bitmap ops carry the scope \(instrumentScopeCarrier, also via
-        the NLI probe sidecar\), and `instrumentedBitmapOp` counts PG's MultiExec semantics: one loop per
-        `buildBitmap`, rows = TIDs \(nodeBitmapIndexscan\.c nTuples\), 0 for And/Or\. The Gather's bitmap prebuild
-        folds as one leader site \(loops=1, as PG's parallel bitmap heap scan\)\. Serial and NLI\-probe lines identical
-        to scratch PG apart from `Heap Blocks:` / `Index Searches:`, which goopg does not print \(ledgered\)\.
-      - Tests `TestExplainAnalyzeExpressionSubqueryActuals` \(fails 4 assertions without the fix\),
-        `TestExplainAnalyzeBitmapProducerActuals` \(serial \+ Gather\)\.
-      - Gates units, tpch\-spotcheck \(Q12=2, Q13=35\), tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE
-        same=99\); census `routing\-20261029f` 22/22·99/99·99/99\.
-      - New residuals \(ledgered 2026\-10\-29\): DML \(Update/Delete\) child scans print no actuals and a MULTIEXPR
-        SubPlan is not rendered; an uncorrelated ARRAY\(\) prints `SubPlan 1` where PG prints `InitPlan 1`; no
-        `Heap Blocks:` line; the corr hash map scans once \(loops=1\) where PG re\-runs the SubPlan per call
-        \(execution difference\)\.
-      - Filed: M0122\-0022 \(row comparison against a multi\-column subquery errors\)\.
-    - Residual 4 done 2026\-10\-29 \(`c49bd9b71`\): index, index\-only and bitmap heap probes count their own Cond
-      rejections \(`filterRemoveCounter`; PG nfiltered1, execScan\.h InstrCountFiltered1\), so a nested\-loop probe
-      prints `Rows Removed by Filter`\.
-      - Taken ahead of the DML residual: no TPC\-H/TPC\-DS query is DML, and the DML path is a hand\-written heap
-        scanner \(`extractScan` → `scanMatching` / `updateViaIndex`\) with no operator tree to instrument\.
-      - The memoized probe is identical to a scratch PG 18\.3 \(`Rows Removed by Filter: 0` for 3 rejects over 10
-        loops\), apart from Memoize `Memory Usage` and `Index Searches`, which were already ledgered\.
-      - Test `TestExplainAnalyzeProbeCondRowsRemoved` \(mutation\-checked\)\. Gates: units, tpch\-spotcheck, tpch\-acceptance\-arm
-        \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE same=99\); census `routing\-20261029g` 22/22·99/99·99/99\.
-    - Residual 3 done 2026\-10\-29 \(`910e30183`\): below a Gather each worker's Memoize counters print as a
-      `Worker N:  Hits: …` line\.
-      - `MergeWorkerContext` folds each worker Context's `MemoizeStats` into `Context\.MemoizeWorkerStats`, tagged
-        with the worker's slot \(the SortWorkerStats discipline\)\. Before this, the worker counters were dropped at
-        the join\. The leader's own counters stay the main line, as PG's `mstate\->stats` do\.
-      - The renderer prints one line per worker that missed at least once, sorted by slot, after
-        Buffers/WAL/Memory, and without VERBOSE \(explain\.c show\_memoize\_info over `shared\_info`\)\.
-      - TPC\-DS Q72 SF0\.25 \(private clone `tmp/q64\-clone`\): the leader line plus Worker 0\.\.2 lines\. Their hits \+
-        misses sum to loops=61015, the same shape and total as PG\. Capture
-        `analysis/m0122/m0122\-0021/q72\-goopg\-residual3\.explain`\.
-      - Test `TestExplainAnalyzeMemoizeWorkerLines` \(mutation\-checked; leader participation off, so PG prints no main
-        line\)\. Gates: units, `\-race` on the parallel/explain families, tpch\-spotcheck, tpch\-acceptance\-arm
-        \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE same=99\); census `routing\-20261029h` 22/22·99/99·99/99\.
-      - New residual \(ledgered\): the VERBOSE per\-worker block layout\. PG nests each worker's Hits / Sort Method
-        lines under its `Worker N:  actual …` line, after Buffers\. goopg prints them as flat lines, and its Sort
-        worker lines come before Buffers\.
-    - Residual 10 done 2026\-10\-29 \(`431cec8d7`\): Bitmap Heap Scan prints PG's `Heap Blocks: exact=N lossy=M`\.
-      - The op already counted pages but nothing reported them\. It now hands the counts to `nodeStats` through
-        `heapBlocksCounter` \(maybeInstrument and the NLI probe sidecar\)\. Text mode prints non\-zero counts only,
-        after Recheck Cond / Filter / Rows Removed \(explain\.c show\_tidbitmap\_info\)\.
-      - Below a Gather PG does not sum the pages: the main line is the leader's own, and every worker that fetched a
-        page gets a `Worker N:  Heap Blocks:` line\. goopg now matches: `workerNodeStat` carries
-        ExactPages/LossyPages, the aggregate adds only the leader site's, and the worker lines print at the node's
-        end\.
-      - Serial and NLI\-probe lines are identical to a scratch PG 18\.3\. At work\_mem=64kB goopg's TID bitmap goes
-        lossy where PG stays exact\. That is goopg's own lossify heuristic, an execution difference, ledgered\.
-      - Test `TestExplainAnalyzeBitmapHeapBlocks` \(serial; Gather with the leader on and off; mutation\-checked\)\.
-        Gates: units, `\-race`, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE
-        same=99\); census `routing\-20261029i` 22/22·99/99·99/99\.
-      - New residuals \(ledgered\): goopg's TID\-bitmap sizing / lossification is not PG's tidbitmap\.c;
-        `Rows Removed by Index Recheck` is not counted\.
-    - Residual 9 done 2026\-10\-29 \(`7ad6a9d6b`\): an uncorrelated ARRAY\(SELECT …\) is an initplan, as in PG
-      \(subselect\.c make\_subplan\)\.
-      - `SublinkIsInitPlan` classifies it, so it gets the `InitPlan N` label, placement with its level's initPlans
-        and PG's initplan cost charge \(`cost=1\.12\.\.2\.52`, PG's numbers\)\. The reference prints
-        `\(InitPlan N\)\.col1`\.
-      - `evalArraySubquery` caches the result in the scoped sublink store, so it runs once \(ANALYZE loops=1\)\.
-      - Root cause of the misplacement: `NodeSublinks` walked with `walkExprTree`, which never descends into
-        `InExpr`, so `= ANY \(ARRAY\(…\)\)` was invisible to the level\. It now uses the slot walker
-        \(`walkExprRefs`\) and falls back to `walkExprTree` when that walk aborts, so no sublink found before is
-        lost\. Pre\-order and CASE slot order are unchanged\.
-      - The probe's plain EXPLAIN is identical to PG 18\.3's\. Test `TestExplainUncorrelatedArraySublinkIsInitPlan`\.
-      - Gates: units, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE same=99\),
-        tpcds\-fireset PASS \(no query fired\); census `routing\-20261029j` 22/22·99/99·99/99, plan text byte\-identical\.
-      - New residuals \(ledgered\): ARRAY target width estimate \(8 vs PG 36\); VERBOSE Output lines for Result
-        and sublink bodies; ARRAY result is a text string, not a typed array; `walkExprTree`'s other planner
-        callers still stop at InExpr\.
-    - Residual 14 done 2026\-10\-29 \(`28c6de6c8`\): a Bitmap Heap Scan counts the tuples its BitmapQual recheck
-      rejects \(PG nfiltered2\) and prints `Rows Removed by Index Recheck` directly under `Recheck Cond:`\.
-      - Carried per site like FilterRejected \(summed\); the coop and prebuild folds carry it too\.
-      - Line order identical to a scratch PG 18\.3 at work\_mem=64kB\. The counts differ because goopg's bitmap
-        goes fully lossy \(2942 pages\) where PG keeps 869 exact and 2073 lossy\. That is the ledgered tbmLossify
-        heuristic, now quantified in the ledger\.
-      - Test `TestExplainAnalyzeBitmapIndexRecheckRemoved` \(mutation\-checked\)\. Gates: units, `\-race`,
-        tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE same=99\); census
-        `routing\-20261029k` 22/22·99/99·99/99\.
-    - Residual 12 done 2026\-10\-29 \(`fdde69739`\): per\-worker lines print as PG's per\-worker blocks\.
-      - The VERBOSE `actual …` line and the Sort Method / Memoize Hits / Heap Blocks lines go into one `workerBlocks`
-        entry per slot\. The blocks are flushed after Buffers/WAL/Memory: first line `Worker N:  `, the rest indented
-        one level \(explain\.c ExplainOpenWorker / ExplainFlushWorkersState\)\. Non\-VERBOSE output is unchanged\.
-      - Layout identical to a scratch PG 18\.3 for a parallel Sort over a Parallel Bitmap Heap Scan\.
-      - Also: the BitmapHeapScan label honours the plan's Parallel flag \(`Parallel Bitmap Heap Scan`; the label half
-        of the open M0134\-0001 ledger row\)\.
-      - Test `TestExplainAnalyzeVerboseWorkerBlocks` \(mutation\-checked\)\. Gates: units, `\-race`, tpch\-spotcheck,
-        tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE same=99\); census `routing\-20261029l`
-        22/22·99/99·99/99, plan text byte\-identical\.
-      - Discoveries \(ledgered\): no bounded \(top\-N\) sort, i\.e\. no ExecSetTupleBound through Limit / Gather Merge;
-        VERBOSE `Output:` placement, qualification and narrowing differ from PG\.
-    - BUFFERS default done 2026\-10\-29 \(`ee57789ff`\): EXPLAIN ANALYZE now defaults BUFFERS on, as PG 18 does
-      \(explain\_state\.c `es\->buffers = buffers\_set ? es\->buffers : es\->analyze`\)\. An explicit BUFFERS OFF still
-      wins\.
-      - The old PG 17\-default test is inverted \(`TestExplainBuffersDefaultsToAnalyze` plus its JSON twin\)\.
-      - Pass\-required regress cases that run EXPLAIN ANALYZE without BUFFERS OFF \(select\_into\) print errors or
-        zero\-row plans only, so they are unaffected\.
-      - Gates: units, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99; census
-        `routing\-20261029m` 22/22·99/99·99/99\.
-      - `make ea\-ratchet` FAILs: 8 NEW findings \(Q64 x7, Q99\)\. The binaries of the staged tree, HEAD and this
-        session's start \(997db829b\) all give the same result, so the failure is pre\-existing\. Ledgered with a bisect
-        resume point\.
-      - Ledgered: no `Planning:` Buffers section, because goopg's catalogs are not shared\-buffer pages\. The
-        per\-node Buffers numbers that now print by default are pool\-global deltas \(residual 5\)\.
-    - Remaining \(ledgered rows 2026\-10\-29, worked next in this order\): per\-site Buffers/WAL/memory \(now visible
-      by default, so next\); DML child actuals \+ MULTIEXPR SubPlan rendering \(last: no benchmark query is DML\)\. Execution differences \(record
-      only\): SubPlan value cache, shared/coop builds, corr hash map, TID\-bitmap lossify\. Adjacent renderer work
-      ledgered outside this task's actuals scope: VERBOSE Output lines\.
-    - Residuals: Buffers/WAL/memory not aggregated across sites \(pool\-global deltas\)\. \(`\(never executed\)` landed
-      in slice 3\.\)
-  - **Closed 2026\-10\-29 \(loop \#6 session\)\.** The stated scope is done: worker subtrees fold onto the node line,
-    and CTE bodies, SubPlans/InitPlans, Memoize, shared/coop builds, expression subqueries and bitmap producers report
-    actuals\. Added on top: `Heap Blocks:`, `Rows Removed by Index Recheck`, probe `Rows Removed by Filter`,
-    per\-worker Memoize and Heap Blocks lines in PG's per\-worker block layout, the bare SubPlan label, uncorrelated
-    ARRAY as an initplan, and BUFFERS defaulting to ANALYZE \(PG 18\)\.
-    - Not fixed here. Each item has a deferral\-ledger row dated 2026\-10\-29\. They were first filed as
-      M0122\-0022\.\.0030; those entries were withdrawn, because the owner's M0122 filing pause \(banner item 10,
-      `fd2491dab`, 2026\-10\-29\) predates them\.
-      - The row\-compare error became P0\-E16 \(M\-NIGHTLY, S2 filing\)\.
-      - The rest await owner placement — see the escalation below\.
-    - Wrong\-results regression from residual 9, found and fixed in the next loop \(`45b925ffd`\)\. `7ad6a9d6b` made an
-      uncorrelated ARRAY sublink an initplan computed once per statement\. The planner's escape check could not see an
-      outer reference inside an IN list or `= ANY \(…\)` operand \(walkExprTree\), so
-      `ARRAY\(SELECT v FROM mi WHERE mi\.id IN \(mo\.k, 99\)\)` returned the first row's array on every row\.
-      - Both escape walks now use `walkSameScopeExprs`\. Pin `TestEscapingOuterRefInsideInList`\.
-      - Gates incl\. fire\-set \(no fires\); census `routing\-20261029n` 22/22·99/99·99/99, plan text unchanged\.
-    - > **ESCALATION 2026\-10\-29 — OWNER PLACEMENT NEEDED \(M0122 filing pause\)\.** Ledgered, not filed:
-      > per\-backend/per\-site buffer usage for EXPLAIN BUFFERS; UPDATE/DELETE child actuals \+ MULTIEXPR SubPlan; bounded
-      > top\-N sort \(ExecSetTupleBound\); tidbitmap\.c sizing/lossify port; VERBOSE Output lines \+ ARRAY width/typed
-      > result; the remaining walkExprTree callers \(the escape check is fixed; ~105 other sites still stop at InExpr\);
-      > BitmapOr paths \+ `Disabled:` line; the pre\-existing ea\-ratchet drift \(8 NEW, same at 997db829b\)\. The EXPLAIN
-      > items fit M0148's `explain` suite when it is selected; the rest need a home\.
-    - Recorded, not imitated: execution differences — SubPlan value cache, the corr hash map, one shared/coop build
-      where PG builds per participant\.
-    - Movement: none — instrument artefact — EXPLAIN ANALYZE instrumentation is invisible to the plan instruments
-      \(the census captures plain EXPLAIN\); parity held 22/22·99/99·99/99 at every commit; rows\-census coverage:
-      TPC\-DS Q72 node lines with actuals 8→26 \(PG 26\), DS Q14 serial 35→76 \(PG 76\)\.
 - [!] **M0122-0013 — Physical/streaming replication & standby**. HELD by the loop 2026\-10\-30 under S4 \(lineage
   budget\)\.
   - > **ESCALATION 2026\-10\-30 \(S4 lineage budget\) — OWNER DECISION NEEDED to re\-open \(a `LINEAGE\-BASELINE`
@@ -6241,6 +5953,339 @@ Priority` banner at the head of this file currently says (item 10 tail as of
       `pgdump_connsetup_test.go` — the script itself is genuinely unported, so
       `not-tried` stands.
 
+- [x] **M0122-0016 — every big\-mantissa numeric result is written to the never\-reset permanent arena \(unbounded growth \+ a process\-wide lock\)**\.
+  Kind: impl
+  Parent: M0122-0012
+  - Filed 2026\-10\-23 from M0122\-0012 slice 68 \(found while trimming numericDiv's big\.Int path for TPC\-DS Q39\)\.
+  - `newNumeric` → `newBigNumericInCtx\(mmgr\.Perm\(\), …\)` stores the sign byte \+ magnitude of every numeric whose
+    mantissa passes int64 in the process\-global permanent context, which `mmgr\.Perm` documents as "never reset or
+    released"\. Measured: 100 000 big\-lane divisions grew `Perm\(\)\.Usage\(\)` by 1 179 648 bytes \(~12 B per result\)\.
+    Q39 alone produces on the order of a million such results per run \(16\-decimal avg / stddev / their quotient\)\.
+  - Every such write also takes `permMu` \(a package\-level RWMutex, write\-locked per allocation\), so parallel
+    workers producing big numerics serialise on one lock\.
+  - PG: a numeric result is palloc'd in the current memory context \(per\-tuple / per\-aggregate\), freed when that
+    context resets \(`make\_result`, `numeric.c`\); nothing accumulates across statements\.
+  - Resume point: `internal/executor/numeric.go` newNumeric / `datum.go` newBigNumericInCtx — allocate the payload in
+    the statement's or expression's context and detach it at the retention boundaries that already exist for
+    arena\-backed strings \(`Datum.MaterializeArena`, `cloneRowOwned`, `transferRowForQueue*`\), then drop the
+    "big numerics live in Perm" assumption that `AssertTransferable`'s comment records\.
+  - Gate: an allocation probe over repeated statements \(Perm usage flat\), the executor package with the deform
+    poison, sf025 \(numeric values, 61 ck\), RegressSuite \(numeric\.sql, aggregates\.sql\)\.
+  - **LANDED 2026\-10\-23\.** Movement: none — resource fix\. Doc part 6 "M0122\-0016"\.
+    - NewNumericBigDatum builds an owned payload \(Datum\.Buf, ArenaID 0, Int = payload length\); bigNumericPayload
+      reads owned or arena payloads for NumericBigValue / numericMagUint64; newNumeric, unary minus and
+      MaterializeArena produce owned values; newBigNumericInCtx stays as the arena\-backed constructor \(dense builds\)\.
+    - TestCloneRowOwnedStillAssertTransferable re\-pinned to the owned contract \(it pinned the Perm one on purpose\)\.
+    - Pins: Perm usage flat over 20 000 big\-lane divisions \+ additions; owned round trip incl\. arena detach after
+      reset; restoring the Perm write fails both\.
+    - Gates: units, spotcheck, acceptance 24 MATCH, sf025 PASS=99 \(61 ck\) PLAN\-SHAPE same, RegressSuite, Isolation,
+      executor package with the deform poison — all PASS\. Q39 −0\.4 %, Q4 −1\.4 % instructions\.
+    - Q39's "bimodal" wall = a fresh server's heap growing to its memory limit \(~300 K page faults/run for 7 runs\);
+      steady state 1\.09–1\.11 s\.
+    - Left: `internal/utils/mmgr/mctx.go`'s permanentContext comment still says big numerics allocate there —
+      fix in the next executor slice \(a comment\-only change after the gates would have invalidated their stamps\)\.
+- [x] **M0122-0017 — EXPLAIN ANALYZE counts an index scan's rows before its own Filter**\.
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument \(EXPLAIN ANALYZE text fidelity; census 22/22, regress outputs unchanged\)
+  Parent: none
+  - Done 2026\-10\-27 \(selected as item 10's "rest of M0122": M0122\-0012 yields, every M0147 child is done or held\)\.
+    Cause: the witness is a parameterised NL's inner probe whose residual conjunct EXPLAIN moves onto the scan's
+    `Filter:` \(M0146\-0005aj\) while goopg still evaluates it at the join, so the scan's rowsOut is pre\-filter\.
+    `walkPlanAnalyzeFiltered` now subtracts the probe's attributed rejections on that branch\. Design doc
+    `docs/design/0100\-0149/m0122\-0017\-param\-probe\-actual\-rows\.md`\.
+  - Test `TestExplainAnalyzeParamProbeRowsAfterMovedFilter`: `Index Scan … \(actual rows=0\.09 loops=100\)` / `Rows
+    Removed by Filter: 0` — identical to scratch PG 18\.3 for the same NL shape\.
+  - JSON/YAML/XML sibling gap ledgered \(2026\-10\-27\)\.
+  - Gates: units, spotcheck, acceptance 24 MATCH, sf025 PASS=99 \(61 ck\) \+ plans same=99, TPC\-H census on tree 22/22,
+    RegressSuite PASS \(81 mismatches; plpgsql flapper only\), Isolation PASS; fire\-set out of scope \(executor only\)\.
+  - Filed 2026\-10\-23 from the M0122\-0012 slice\-73/74 per\-node rows census \(tmp/rows\-census\.sh\)\.
+  - TPC\-DS Q17 / Q25 / Q29: `Index Scan using catalog\_sales\_pkey … Filter: \(cs\_bill\_customer\_sk = …\)` reports
+    `actual rows=25\.63 loops=7511` with `Rows Removed by Filter: 26`; PG reports `rows=0\.00` — PG counts the tuples the
+    node returns \(InstrStopNode after ExecScan's qual\), goopg counts them before the Filter\.
+  - Resume point: the instrumentation wrapper around an index scan with a pushed\-down Filter \(maybeInstrument
+    placement vs the filterOp the builder adds\) — count emitted rows, keep Rows Removed by Filter as is\.
+- [x] **M0122-0018 — EXPLAIN \(ANALYZE, TIMING OFF\) runs TPC\-DS Q72 4\.4× slower than the bare query**\.
+  Kind: impl
+  Parent: M0122-0012
+  Movement: none — premise stale: the 3\.04 s was a once\-per\-server stall, not EXPLAIN overhead\.
+  - **Closed 2026\-10\-23 \(loop \#118\)\.** Warm, on one server \(`7050dc003`\): bare 0\.58–0\.62 s, `EXPLAIN \(ANALYZE,
+    TIMING OFF\)` 0\.60–0\.67 s \(\+7 %; instructions 27\.39 vs 27\.64 G\)\. The filed 3\.04 s was the server's first
+    EXPLAIN run\.
+  - A ~3\.4 s run recurs ONCE per server lifetime, bare or EXPLAIN alike, when RSS first crosses ~5 GB \(4 948 /
+    5 058 MB in two series\)\. gctrace shows the first GC only at 11\.4 GB, 10 s later — not GC\. Reading: the
+    WSL2 VM committing fresh host memory on first touch \(an environment stall\)\.
+  - What drives RSS there is real: Q72 allocates ~202 MB and 2\.4 M objects per run \(MemStats TotalAlloc /
+    Mallocs over 5 runs\), and GOGC=200 over a 2\.8 GB live heap \(2 GB buffer\-pool arena\) lets it pile to ~11 GB
+    before the first GC\. Lead for the next M0122\-0012 slice\.
+  - Filed 2026\-10\-23 from M0122\-0012 slice 76\. On the SF0\.25 clone \(binary `88998a861`\) Q72 takes 0\.69 s bare
+    and 3\.04 s under `EXPLAIN \(ANALYZE, COSTS OFF, TIMING OFF\)`; PG's InstrStartNode/InstrStopNode without
+    timing only bump counters \(instrument\.c\), and PG's own EXPLAIN ANALYZE of Q72 takes 0\.87 s\.
+  - Q72 is a 9\-deep parameterised nested loop in 4 parallel participants: ~1M inner rescans of index scans, so a
+    per\-rescan or per\-node\-start instrumentation cost multiplies\. Every per\-node timing a slice reads off EXPLAIN
+    ANALYZE on such a plan is distorted until this is understood\.
+  - Resume point: profile the EXPLAIN ANALYZE run vs the bare run \(tmp/ds\-iprof\.sh with the `explain \(analyze,
+    timing off\)` file\); look at the instrumentation wrapper \(maybeInstrument\) on rescans and in parallel workers\.
+- [x] **M0122-0019 — EXPLAIN ANALYZE "Planning Time" omits the join search: TPC\-DS Q64 reports 0\.17 ms for ~1\.6 s**\.
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument \(EXPLAIN summary fidelity; census 22/22, sf025 plans 99/99 same\)
+  Parent: none
+  - Done 2026\-10\-27 \(loop \#186, item 10's "rest of M0122"\)\. Cause: the timer wrapped executor `buildNode` \(PG's
+    ExecInitNode, an Execution Time item\), never the optimizer, which ran earlier in the planner's ExplainStmt arm\.
+    The planner now stamps its inner `PlanWithSettings` duration on `optimizer.Explain.PlanningNs`; `buildNode` moved
+    into Execution Time; plain `EXPLAIN \(SUMMARY ON\)` prints Planning Time as PG does\. Live Q64 on the SF0\.25
+    clone: Planning 836/843 ms, Execution 632/315 ms, wall 1\.47/1\.16 s\. Test
+    `TestExplainPlanningTimeIsPlannerDuration`\. Design doc
+    `docs/design/0100\-0149/m0122\-0019\-planning\-time\-is\-planner\-duration\.md`\. Analysis\+rewrite inside the
+    timer ledgered\.
+  - Filed 2026\-10\-23 from M0122\-0012 slice 78\. On the SF0\.25 clone `EXPLAIN \(ANALYZE\)` of Q64 prints
+    `Planning Time: 0\.169 ms` while a plan\-only EXPLAIN of the same text takes 1\.6–2\.0 s wall \(profile: 96 % under
+    optimizer\.PlanWithSettings → geqoSearch\); PG prints its whole planner time \(ExplainOnePlan's planduration,
+    measured around pg\_plan\_query\)\.
+  - Resume point: where the EXPLAIN path starts its planning timer relative to optimizer\.PlanWithSettings \(the
+    CTE pre\-planning `preplanWithClause` → join search may run before the timer, or the figure is taken from a
+    cached/second plan\)\.
+- [x] **M0122-0020 — EXPLAIN ANALYZE prints a looped node's actual time as the total over loops, PG prints the per\-loop average**\.
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument \(EXPLAIN ANALYZE time fidelity; census 22/22, sf025 plans 99/99 same\)
+  Parent: none
+  - Done 2026\-10\-27 \(loop \#185, item 10's "rest of M0122"\)\. All four `actual time` renderers \(text label, Hash
+    line, Worker line, JSON\) divide by loops via `msPerLoop`, as explain\.c does\. Testing exposed a second defect:
+    `instrumentedOp` timed the gap between returns \(the parent's work included\), skipped the EOF call, and kept one
+    loop's startup, so a child out\-timed its parent\. It now times only its own Open/Next calls and sums startup per
+    loop \(InstrEndLoop\)\. Test `TestExplainAnalyzeActualTimePerLoop`\. Design doc
+    `docs/design/0100\-0149/m0122\-0020\-actual\-time\-per\-loop\.md`\. JSON `Node Type` label gap ledgered\.
+  - Filed 2026\-10\-24 from M0122\-0012 post\-slice\-91 recon\. TPC\-DS Q14 on the SF0\.25 clone:
+    `Index Scan using store\_sales\_pkey … \(actual time=0\.003\.\.1857\.725 rows=42\.54 loops=16173\)` — rows is the
+    per\-loop average but time is the total; PG's ExplainNode \(explain\.c\) divides startup and total time by nloops\.
+  - Resume point: internal/executor/operators\_explain\.go, the actual\-time renderer: divide by loops as explain\.c
+    does; ledger row 2026\-10\-24 \(post slice 91 recon\)\.
+- [x] **M0122\-0021 — EXPLAIN ANALYZE inside a parallel worker subtree prints per\-worker lines without VERBOSE, drops the node's own actual line, and counts a probe's rows before its moved Filter**\.
+  Kind: impl
+  Parent: none
+  - Filed 2026\-10\-28 \(loop \#245\) from the M0122\-0012 G3 rows census of TPC\-DS Q72 \(SF0\.25\)\. Captures:
+    `analysis/m0122/m0122\-0021/q72\-goopg\-e5cad94b5\.explain` \(goopg, private clone\) and
+    `q72\-pg18\-tpcds025\.explain` \(PG 18\.3 `:65438`, read\-only EXPLAIN ANALYZE\)\.
+  - Symptom: under the Gather, `Index Scan using inventory\_pkey on inventory` shows no `\(actual rows=… loops=…\)` on its
+    node line and four `Worker N:  actual time=… rows=180\.66…216\.30 loops=…` lines; PG prints `\(actual rows=9\.88
+    loops=2185\)` on the node line, `Rows Removed by Filter: 191`, and no per\-worker lines \(explain\.c prints them only
+    when `es\->workers\_state && es\->verbose`, line ~1885\)\. goopg's worker rows ≈ 9\.88 \+ 191, the pre\-filter count:
+    M0122\-0017's rowsOut subtraction covers the node line only\. The next node's loops prove the filter IS applied
+    \(date\_dim d2 loops 4981\+5354\+5370\+5888 = 21593 = PG\) — a reporting gap, not extra work\.
+  - First step: in the text ANALYZE renderer, aggregate worker instrumentation onto the node line \(PG's
+    InstrAggNode / ExplainNode totals\), print `Worker N:` lines only with VERBOSE, and apply the M0122\-0017
+    attributed\-rejection subtraction to the aggregate; Rows Removed by Filter summed across workers\.
+  - Expected instrument: Q72's inventory line identical to the PG capture \(modulo timing\); regress outputs unchanged\.
+  - **Scope measured 2026\-10\-28 \(loop \#260, M0122\-0012 G3 rows census\)**: the gap blinds the rows census on the
+    largest\-excess queries\. Node lines carrying `actual` at `5a89cc5f5` vs PG 18 \(`tmp/rowcensus/`\): DS Q14 35 vs 80, DS Q23
+    19 vs 39, DS Q47 9 vs 23, DS Q59 18 vs 23\. The unreported nodes are the parallel worker subtrees \(Parallel Hash Join,
+    Parallel Hash, Gather children, Parallel Seq Scan, Partial Aggregate — this task's symptom\) and, in Q47, the whole
+    materialised CTE body \(`v1`: WindowAgg → GroupAggregate → Gather Merge → Sort … show no actuals\)\. The loop \#245
+    "no algorithmic gap" verdict for Q14/Q23 therefore covered only about half of their nodes\.
+  - Correction \(loop \#261\): the CTE\-body and InitPlan blindness holds **serially too** \(`max\_parallel\_workers\_per\_gather =
+    0`: Q14 35 vs PG 76 node lines with actuals; `CTE cross\_items` / `CTE avg\_sales` bodies and `InitPlan` subtrees print no
+    actuals\), and a Hash built before the probe reports `rows=0\.00 loops=0` with its child scan\. So this task's fix must
+    instrument CTE bodies and InitPlans as well as worker subtrees\.
+  - PG prints each node's own `\(actual … loops=…\)` everywhere, CTE bodies included \(ExplainNode recurses into
+    `planstate\->initPlan` / CTE subplans with their own Instrumentation\); goopg's CTE body nodes are built lazily outside
+    the instrumentation scope \(ledger 2026\-07\-04 M0122\-0003 rows describe the DML\-CTE variant\)\.
+  - Slice 1 done 2026\-10\-29 \(`fc4b696a3`\): worker instrumentation is aggregated onto the node line\.
+    - `aggregateWorkerInstrumentation` \(internal/executor/instrument\.go\) folds every site's counters \(workers \+
+      leader\) into one node entry before rendering — PG's InstrAggNode \(instrument\.c\) via
+      ExecParallelRetrieveInstrumentation; `Worker N:` lines print only with VERBOSE, never for the leader slot,
+      skip zero\-loop sites, honour TIMING OFF, and subtract the probe share per site \(`paramProbeRejectedAtSite`\)\.
+    - Q72 SF0\.25 \(private clone `tmp/q64\-clone` :5592\): node lines with actuals 8 → 24 of PG's 26; the inventory line
+      is identical to PG \(`actual rows=9\.88 loops=2185`, `Rows Removed by Filter: 191`\)\. Captures
+      `analysis/m0122/m0122\-0021/q72\-goopg\-slice1\{,\-verbose\}\.explain`\.
+    - Tests: `TestAggregateWorkerInstrumentationSumsSites`, `TestExplainAnalyzeParallelNodeLineAggregatesSites`;
+      `TestExplainAnalyzeParallelWorkerLinesShape` now runs under VERBOSE\.
+    - Gates: units, tpch\-spotcheck \(Q12=2, Q13=35\), tpch\-acceptance\-arm \(24 MATCH\), tpcds\-sf025 sweep PASS \(PLAN\-SHAPE same=99\)\.
+    - Design: `docs/design/0100\-0149/m0122\-0021\-worker\-instrumentation\-aggregate\.md`\.
+    - Movement \(slice\): yes — Q72 SF0\.25 EXPLAIN ANALYZE node lines with actuals 8→24 \(PG 26\)\.
+  - Remaining slices \(each ledgered 2026\-10\-29\), in order:
+    - Slice 2 done 2026\-10\-29 \(`28a5ff4c9`\): the cause was the NLI inner protocol, not the Gather — the probe and its
+      Memoize are driven through `nliInner` \(BindOuter/Rescan/Next\), so `maybeInstrument` never wrapped them, serially
+      too\.
+      - `instrumentedNLIInner` / `instrumentedMemoProbe` \(instrument\.go\): a loop per Rescan, rows/time per Next, keyed
+        on `NestedLoopIndexJoin\.Inner` / `InnerMemo` — PG's ExecReScanMemoize per outer row, probe only on a miss
+        \(nodeMemoize\.c ExecMemoize\); `unwrapNLIInner` keeps the FOR UPDATE TID walks on the concrete probe\.
+      - Q72 SF0\.25: `Memoize \(actual rows=0\.19 loops=61015\)` identical to PG; d1 probe loops 2954 \(PG 2852, per\-worker
+        cache fill\)\. Serial Q72: every node line carries actuals; probe loops = misses \(1718\)\.
+      - Test `TestMemoizeAnalyzeNodeActuals`; gates units, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99;
+        census `routing\-20261029b` 22/22·99/99·99/99\.
+      - Residuals \(ledgered\): the `Hits:` line below a Gather shows one site, not PG's leader line \+ per\-worker lines;
+        the NLI probe's own Cond filter has no rejection counter \(no `Rows Removed by Filter`\)\.
+    - Slice 3 done 2026\-10\-29 \(`132bf92d2`\): CTE bodies, SubPlans/InitPlans and cooperative hash\-build inputs are
+      instrumented; zero\-loop nodes print `\(never executed\)`\.
+      - CTE body: `newCteScanOp` builds under the scan's scope\. SubPlan/InitPlan: `acquireSubPlanOp` builds under
+        `Context\.explainScope`, published by explainOp for its run \(nil in workers\)\. `scopeStats`: one record per plan
+        node per scope \(PG one Instrumentation per node\)\.
+      - Cooperative build \(E\-18\): per\-producer tables folded as ONE execution of the build input
+        \(`foldCoopBuildStats`\) — the input sat at loops=0 before \(main tree too\)\.
+      - `\(never executed\)` on node and Hash lines \(explain\.c, nloops = 0\); Memoize `Hits:` only when misses \> 0
+        \(show\_memoize\_info\); memoized probe keyed on `InnerMemo\.Child` \(the rendered node\)\.
+      - DS SF0\.25 serial: Q14 node lines with actuals 35 → 76 \(PG 76\); Q23 23 → 41 \+ 6 never executed, identical
+        to PG's node set\. Captures `analysis/m0122/m0122\-0021/ds\-g\{14,23\}\-serial\-slice3\.explain`\.
+      - Tests `TestExplainAnalyzeCTEBodyAndSubPlanActuals`, `TestExplainAnalyzeCoopBuildInputActuals`
+        \(mutation\-checked\); `TestExplainAnalyzeSubPlanScopeObservation` inverted \(it pinned the gap\)\.
+      - Gates units, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99; census `routing\-20261029c`
+        22/22·99/99·99/99\.
+      - Residuals \(ledgered\): goopg\-only `\(calls=… rebuilds=…\)` SubPlan header annotation; SubPlan value cache
+        lowers loops vs PG; SubPlans in workers and ARRAY\(\)/row\-IN/multi\-assign/corr\-hash\-map subqueries uninstrumented\.
+    - Slice 4 done 2026\-10\-29 \(`b93ad5337`\): the Gather's shared hash prebuild builds under a fresh table and folds as
+      one leader\-flagged site \(`prebuildScope` / `foldPrebuildStats`\) — the input reports loops=1, every row\.
+      - Design call taken and recorded: PG \(parallel\_hash off\) has each participant build \(loops=4 on Q72\); goopg
+        builds once and shares, so it reports one loop — an execution difference, not imitated\.
+      - Worker Contexts get their site instrumenter as `explainScope` \(worker SubPlans, cooperative builds\); the site
+        aggregate now ADDS to an existing statement\-scope entry\.
+      - Q72 SF0\.25 node lines with actuals 24 → 26 \(PG 26\)\. Test `TestExplainAnalyzeSharedPrebuildInputActuals`
+        \(mutation\-checked; switches off only the runtime coop build\); \-race clean; gates PASS; census
+        `routing\-20261029d` 22/22·99/99·99/99\.
+    - Residual 1 done 2026\-10\-29 \(`04cc96f3b`\): the SubPlan/InitPlan label is PG's bare `SubPlan N` \(explain\.c
+      ExplainSubPlans\); goopg's `\(calls= rebuilds= rescans= hits= misses=\)` annotation dropped, counters kept in
+      `ctx\.SubPlanStats`\. Tests read them there\. Gates units, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025
+      PASS=99; census `routing\-20261029e` 22/22·99/99·99/99\.
+    - Residual 2 done 2026\-10\-29 \(`d38dd96ed`\): expression\-level subqueries and bitmap producers report actuals\.
+      - ARRAY\(\), row IN, `ROW\(\) = \(SELECT\)`, multi\-assign SET and the corr hash map build in `ctx\.explainScope`
+        \(were `Build\(\)`\)\. The correlated ARRAY\(\) line is identical to a scratch PG 18\.3's\.
+      - Found on the way: Bitmap Index Scan / BitmapAnd / BitmapOr printed no actuals anywhere \(the heap scan built
+        the producer in Open with nil scope\)\. Now the bitmap ops carry the scope \(instrumentScopeCarrier, also via
+        the NLI probe sidecar\), and `instrumentedBitmapOp` counts PG's MultiExec semantics: one loop per
+        `buildBitmap`, rows = TIDs \(nodeBitmapIndexscan\.c nTuples\), 0 for And/Or\. The Gather's bitmap prebuild
+        folds as one leader site \(loops=1, as PG's parallel bitmap heap scan\)\. Serial and NLI\-probe lines identical
+        to scratch PG apart from `Heap Blocks:` / `Index Searches:`, which goopg does not print \(ledgered\)\.
+      - Tests `TestExplainAnalyzeExpressionSubqueryActuals` \(fails 4 assertions without the fix\),
+        `TestExplainAnalyzeBitmapProducerActuals` \(serial \+ Gather\)\.
+      - Gates units, tpch\-spotcheck \(Q12=2, Q13=35\), tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE
+        same=99\); census `routing\-20261029f` 22/22·99/99·99/99\.
+      - New residuals \(ledgered 2026\-10\-29\): DML \(Update/Delete\) child scans print no actuals and a MULTIEXPR
+        SubPlan is not rendered; an uncorrelated ARRAY\(\) prints `SubPlan 1` where PG prints `InitPlan 1`; no
+        `Heap Blocks:` line; the corr hash map scans once \(loops=1\) where PG re\-runs the SubPlan per call
+        \(execution difference\)\.
+      - Filed: M0122\-0022 \(row comparison against a multi\-column subquery errors\)\.
+    - Residual 4 done 2026\-10\-29 \(`c49bd9b71`\): index, index\-only and bitmap heap probes count their own Cond
+      rejections \(`filterRemoveCounter`; PG nfiltered1, execScan\.h InstrCountFiltered1\), so a nested\-loop probe
+      prints `Rows Removed by Filter`\.
+      - Taken ahead of the DML residual: no TPC\-H/TPC\-DS query is DML, and the DML path is a hand\-written heap
+        scanner \(`extractScan` → `scanMatching` / `updateViaIndex`\) with no operator tree to instrument\.
+      - The memoized probe is identical to a scratch PG 18\.3 \(`Rows Removed by Filter: 0` for 3 rejects over 10
+        loops\), apart from Memoize `Memory Usage` and `Index Searches`, which were already ledgered\.
+      - Test `TestExplainAnalyzeProbeCondRowsRemoved` \(mutation\-checked\)\. Gates: units, tpch\-spotcheck, tpch\-acceptance\-arm
+        \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE same=99\); census `routing\-20261029g` 22/22·99/99·99/99\.
+    - Residual 3 done 2026\-10\-29 \(`910e30183`\): below a Gather each worker's Memoize counters print as a
+      `Worker N:  Hits: …` line\.
+      - `MergeWorkerContext` folds each worker Context's `MemoizeStats` into `Context\.MemoizeWorkerStats`, tagged
+        with the worker's slot \(the SortWorkerStats discipline\)\. Before this, the worker counters were dropped at
+        the join\. The leader's own counters stay the main line, as PG's `mstate\->stats` do\.
+      - The renderer prints one line per worker that missed at least once, sorted by slot, after
+        Buffers/WAL/Memory, and without VERBOSE \(explain\.c show\_memoize\_info over `shared\_info`\)\.
+      - TPC\-DS Q72 SF0\.25 \(private clone `tmp/q64\-clone`\): the leader line plus Worker 0\.\.2 lines\. Their hits \+
+        misses sum to loops=61015, the same shape and total as PG\. Capture
+        `analysis/m0122/m0122\-0021/q72\-goopg\-residual3\.explain`\.
+      - Test `TestExplainAnalyzeMemoizeWorkerLines` \(mutation\-checked; leader participation off, so PG prints no main
+        line\)\. Gates: units, `\-race` on the parallel/explain families, tpch\-spotcheck, tpch\-acceptance\-arm
+        \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE same=99\); census `routing\-20261029h` 22/22·99/99·99/99\.
+      - New residual \(ledgered\): the VERBOSE per\-worker block layout\. PG nests each worker's Hits / Sort Method
+        lines under its `Worker N:  actual …` line, after Buffers\. goopg prints them as flat lines, and its Sort
+        worker lines come before Buffers\.
+    - Residual 10 done 2026\-10\-29 \(`431cec8d7`\): Bitmap Heap Scan prints PG's `Heap Blocks: exact=N lossy=M`\.
+      - The op already counted pages but nothing reported them\. It now hands the counts to `nodeStats` through
+        `heapBlocksCounter` \(maybeInstrument and the NLI probe sidecar\)\. Text mode prints non\-zero counts only,
+        after Recheck Cond / Filter / Rows Removed \(explain\.c show\_tidbitmap\_info\)\.
+      - Below a Gather PG does not sum the pages: the main line is the leader's own, and every worker that fetched a
+        page gets a `Worker N:  Heap Blocks:` line\. goopg now matches: `workerNodeStat` carries
+        ExactPages/LossyPages, the aggregate adds only the leader site's, and the worker lines print at the node's
+        end\.
+      - Serial and NLI\-probe lines are identical to a scratch PG 18\.3\. At work\_mem=64kB goopg's TID bitmap goes
+        lossy where PG stays exact\. That is goopg's own lossify heuristic, an execution difference, ledgered\.
+      - Test `TestExplainAnalyzeBitmapHeapBlocks` \(serial; Gather with the leader on and off; mutation\-checked\)\.
+        Gates: units, `\-race`, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE
+        same=99\); census `routing\-20261029i` 22/22·99/99·99/99\.
+      - New residuals \(ledgered\): goopg's TID\-bitmap sizing / lossification is not PG's tidbitmap\.c;
+        `Rows Removed by Index Recheck` is not counted\.
+    - Residual 9 done 2026\-10\-29 \(`7ad6a9d6b`\): an uncorrelated ARRAY\(SELECT …\) is an initplan, as in PG
+      \(subselect\.c make\_subplan\)\.
+      - `SublinkIsInitPlan` classifies it, so it gets the `InitPlan N` label, placement with its level's initPlans
+        and PG's initplan cost charge \(`cost=1\.12\.\.2\.52`, PG's numbers\)\. The reference prints
+        `\(InitPlan N\)\.col1`\.
+      - `evalArraySubquery` caches the result in the scoped sublink store, so it runs once \(ANALYZE loops=1\)\.
+      - Root cause of the misplacement: `NodeSublinks` walked with `walkExprTree`, which never descends into
+        `InExpr`, so `= ANY \(ARRAY\(…\)\)` was invisible to the level\. It now uses the slot walker
+        \(`walkExprRefs`\) and falls back to `walkExprTree` when that walk aborts, so no sublink found before is
+        lost\. Pre\-order and CASE slot order are unchanged\.
+      - The probe's plain EXPLAIN is identical to PG 18\.3's\. Test `TestExplainUncorrelatedArraySublinkIsInitPlan`\.
+      - Gates: units, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE same=99\),
+        tpcds\-fireset PASS \(no query fired\); census `routing\-20261029j` 22/22·99/99·99/99, plan text byte\-identical\.
+      - New residuals \(ledgered\): ARRAY target width estimate \(8 vs PG 36\); VERBOSE Output lines for Result
+        and sublink bodies; ARRAY result is a text string, not a typed array; `walkExprTree`'s other planner
+        callers still stop at InExpr\.
+    - Residual 14 done 2026\-10\-29 \(`28c6de6c8`\): a Bitmap Heap Scan counts the tuples its BitmapQual recheck
+      rejects \(PG nfiltered2\) and prints `Rows Removed by Index Recheck` directly under `Recheck Cond:`\.
+      - Carried per site like FilterRejected \(summed\); the coop and prebuild folds carry it too\.
+      - Line order identical to a scratch PG 18\.3 at work\_mem=64kB\. The counts differ because goopg's bitmap
+        goes fully lossy \(2942 pages\) where PG keeps 869 exact and 2073 lossy\. That is the ledgered tbmLossify
+        heuristic, now quantified in the ledger\.
+      - Test `TestExplainAnalyzeBitmapIndexRecheckRemoved` \(mutation\-checked\)\. Gates: units, `\-race`,
+        tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE same=99\); census
+        `routing\-20261029k` 22/22·99/99·99/99\.
+    - Residual 12 done 2026\-10\-29 \(`fdde69739`\): per\-worker lines print as PG's per\-worker blocks\.
+      - The VERBOSE `actual …` line and the Sort Method / Memoize Hits / Heap Blocks lines go into one `workerBlocks`
+        entry per slot\. The blocks are flushed after Buffers/WAL/Memory: first line `Worker N:  `, the rest indented
+        one level \(explain\.c ExplainOpenWorker / ExplainFlushWorkersState\)\. Non\-VERBOSE output is unchanged\.
+      - Layout identical to a scratch PG 18\.3 for a parallel Sort over a Parallel Bitmap Heap Scan\.
+      - Also: the BitmapHeapScan label honours the plan's Parallel flag \(`Parallel Bitmap Heap Scan`; the label half
+        of the open M0134\-0001 ledger row\)\.
+      - Test `TestExplainAnalyzeVerboseWorkerBlocks` \(mutation\-checked\)\. Gates: units, `\-race`, tpch\-spotcheck,
+        tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99 \(PLAN\-SHAPE same=99\); census `routing\-20261029l`
+        22/22·99/99·99/99, plan text byte\-identical\.
+      - Discoveries \(ledgered\): no bounded \(top\-N\) sort, i\.e\. no ExecSetTupleBound through Limit / Gather Merge;
+        VERBOSE `Output:` placement, qualification and narrowing differ from PG\.
+    - BUFFERS default done 2026\-10\-29 \(`ee57789ff`\): EXPLAIN ANALYZE now defaults BUFFERS on, as PG 18 does
+      \(explain\_state\.c `es\->buffers = buffers\_set ? es\->buffers : es\->analyze`\)\. An explicit BUFFERS OFF still
+      wins\.
+      - The old PG 17\-default test is inverted \(`TestExplainBuffersDefaultsToAnalyze` plus its JSON twin\)\.
+      - Pass\-required regress cases that run EXPLAIN ANALYZE without BUFFERS OFF \(select\_into\) print errors or
+        zero\-row plans only, so they are unaffected\.
+      - Gates: units, tpch\-spotcheck, tpch\-acceptance\-arm \(24 MATCH\), sf025 PASS=99; census
+        `routing\-20261029m` 22/22·99/99·99/99\.
+      - `make ea\-ratchet` FAILs: 8 NEW findings \(Q64 x7, Q99\)\. The binaries of the staged tree, HEAD and this
+        session's start \(997db829b\) all give the same result, so the failure is pre\-existing\. Ledgered with a bisect
+        resume point\.
+      - Ledgered: no `Planning:` Buffers section, because goopg's catalogs are not shared\-buffer pages\. The
+        per\-node Buffers numbers that now print by default are pool\-global deltas \(residual 5\)\.
+    - Remaining \(ledgered rows 2026\-10\-29, worked next in this order\): per\-site Buffers/WAL/memory \(now visible
+      by default, so next\); DML child actuals \+ MULTIEXPR SubPlan rendering \(last: no benchmark query is DML\)\. Execution differences \(record
+      only\): SubPlan value cache, shared/coop builds, corr hash map, TID\-bitmap lossify\. Adjacent renderer work
+      ledgered outside this task's actuals scope: VERBOSE Output lines\.
+    - Residuals: Buffers/WAL/memory not aggregated across sites \(pool\-global deltas\)\. \(`\(never executed\)` landed
+      in slice 3\.\)
+  - **Closed 2026\-10\-29 \(loop \#6 session\)\.** The stated scope is done: worker subtrees fold onto the node line,
+    and CTE bodies, SubPlans/InitPlans, Memoize, shared/coop builds, expression subqueries and bitmap producers report
+    actuals\. Added on top: `Heap Blocks:`, `Rows Removed by Index Recheck`, probe `Rows Removed by Filter`,
+    per\-worker Memoize and Heap Blocks lines in PG's per\-worker block layout, the bare SubPlan label, uncorrelated
+    ARRAY as an initplan, and BUFFERS defaulting to ANALYZE \(PG 18\)\.
+    - Not fixed here. Each item has a deferral\-ledger row dated 2026\-10\-29\. They were first filed as
+      M0122\-0022\.\.0030; those entries were withdrawn, because the owner's M0122 filing pause \(banner item 10,
+      `fd2491dab`, 2026\-10\-29\) predates them\.
+      - The row\-compare error became P0\-E16 \(M\-NIGHTLY, S2 filing\)\.
+      - The rest await owner placement — see the escalation below\.
+    - Wrong\-results regression from residual 9, found and fixed in the next loop \(`45b925ffd`\)\. `7ad6a9d6b` made an
+      uncorrelated ARRAY sublink an initplan computed once per statement\. The planner's escape check could not see an
+      outer reference inside an IN list or `= ANY \(…\)` operand \(walkExprTree\), so
+      `ARRAY\(SELECT v FROM mi WHERE mi\.id IN \(mo\.k, 99\)\)` returned the first row's array on every row\.
+      - Both escape walks now use `walkSameScopeExprs`\. Pin `TestEscapingOuterRefInsideInList`\.
+      - Gates incl\. fire\-set \(no fires\); census `routing\-20261029n` 22/22·99/99·99/99, plan text unchanged\.
+    - > **ESCALATION 2026\-10\-29 — OWNER PLACEMENT NEEDED \(M0122 filing pause\)\.** Ledgered, not filed:
+      > per\-backend/per\-site buffer usage for EXPLAIN BUFFERS; UPDATE/DELETE child actuals \+ MULTIEXPR SubPlan; bounded
+      > top\-N sort \(ExecSetTupleBound\); tidbitmap\.c sizing/lossify port; VERBOSE Output lines \+ ARRAY width/typed
+      > result; the remaining walkExprTree callers \(the escape check is fixed; ~105 other sites still stop at InExpr\);
+      > BitmapOr paths \+ `Disabled:` line; the pre\-existing ea\-ratchet drift \(8 NEW, same at 997db829b\)\. The EXPLAIN
+      > items fit M0148's `explain` suite when it is selected; the rest need a home\.
+    - Recorded, not imitated: execution differences — SubPlan value cache, the corr hash map, one shared/coop build
+      where PG builds per participant\.
+    - Movement: none — instrument artefact — EXPLAIN ANALYZE instrumentation is invisible to the plan instruments
+      \(the census captures plain EXPLAIN\); parity held 22/22·99/99·99/99 at every commit; rows\-census coverage:
+      TPC\-DS Q72 node lines with actuals 8→26 \(PG 26\), DS Q14 serial 35→76 \(PG 76\)\.
+
 ## M0131 — Bidirectional cluster-directory cold-start + real-PG system-view hosting (filed 2026-08-11)
 
 _(completed entries archived → `completed_milestones/completed_fix_plan_015.md`)_
@@ -6295,6 +6340,7 @@ Theme F — Crash-state cluster-directory interchange (added 2026-08-11, user di
     `BTreeTupleSetNAtts\(raw, 0, false\)` as the leftmost root item already is; then grow
     `TestInsertSplitProducesPivotTuples` past three levels\.
   - S7: correctness/format only, no plan\-instrument rationale → queues below item 10\.
+
 ## Archived — complete (see `completed_milestones/completed_fix_plan_012.md`)
 
 _(completed entries archived → `completed_milestones/completed_fix_plan_015.md`)_
@@ -6526,6 +6572,7 @@ listed `select.sql`, `delete.sql` and `sysviews.sql` already carry CSV status
 - [ ] **M0134-0182 — type_sanity.sql** — regress-sql `not-tried` (PARKED).
 - [ ] **M0134-0183 — typed_table.sql** — regress-sql `not-tried` (PARKED).
 - [ ] **M0134-0186 — without_overlaps.sql** — PARKED.
+
 ## M0135 — SQL/JSON `jsonpath` subsystem (filed 2026-08-20, from M0134-0039/0040/0041 sizing)
 
 _(completed entries archived → `completed_milestones/completed_fix_plan_015.md`)_
@@ -6576,6 +6623,7 @@ wants to unblock the shared type-kernel gap properly.
 - [ ] **M0136-S2 — `tsvector` comparison + editing/utility functions**.
 - [ ] **M0136-S3 — `@@` match operator + `<->` phrase-distance operator**.
 - [ ] **M0136-S4 — `ts_rank`/`ts_rank_cd` scoring**.
+
 ## M0137 — Parity measurement harness and instrument repair (filed 2026-09-14)
 
 _(completed entries archived → `completed_milestones/completed_fix_plan_015.md`)_
@@ -7044,6 +7092,7 @@ spill route is net-negative.
     then restarted again at its default flag state before this commit (env
     vars unset from the systemd `--user` manager's environment block too, so
     they can't leak into an unrelated later gate in this session).
+
 ## M0142 — Join-order costing (filed 2026-09-14)
 
 _(completed entries archived → `completed_milestones/completed_fix_plan_015.md`)_
@@ -7355,6 +7404,7 @@ cross-layer programme that has never been scoped.
   **Post-producer note 2026-10-13 (owner): producer `[x]` landed and
   reachability re-measured ZERO — residual blocker is the leaf-count /
   lateral class owned by the M0145-0003 line; parked, not selectable.**
+
 ## Archived — complete (see `completed_milestones/completed_fix_plan_014.md`)
 
 M0143 (Engine correctness carry-overs from the parity programme (filed 2026-09-14)).
@@ -7475,6 +7525,8 @@ Sequencing: the S9 replenishment rule in the banner.)
 
 - [x] **M0146-0009 — statistics/cardinality burn-down** (impl). Work
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
+- [x] **M0146\-0009p — a parameterised probe\'s rows ignore its scan
+  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [x] **M0146-0010 — `Materialize` node** (impl; M0144-0011c's sizing is
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [!] **M0146\-0010a — retire the legacy bare\-inner replay wrap** \(filed
@@ -7544,74 +7596,6 @@ Sequencing: the S9 replenishment rule in the banner.)
     t1\), under a Nested Loop with Memoize\. No hashed alternative appears there\.
     - TPC\-H/TPC\-DS PG plans still show no EXISTS SubPlan, so the witness is regress\-only\.
     - Rank: below item 10 under the S7 carve\-out \(same rule as M0146\-0175\)\.
-- [x] **M0146\-0028 — pull simple FROM\-clause subqueries into the parent
-  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
-- [!] **M0146\-0035 — WRONG RESULTS / DATA LOSS: an online TPC\-H clone
-  loses database `tpch` and role `tpch`** \(filed 2026\-09\-29 by
-  M0146\-0005ap; S2\)\. `tpch\_private\_clone\_snapshot` \(pg\_basebackup of the
-  live bench cluster\) produced clones whose first start lists only
-  postgres/template0/template1 and rejects role `tpch` \(09:37 and ~09:50\),
-  while the arm\'s own clones at 09:32 and 09:41 had them\. The source still
-  lists `tpch` in memory \(up since 2026\-09\-24\); the on\-disk
-  `global/1262` row for `tpch` is `xmin=5`, `xmax=0`, infomask 0x803, and
-  xid 5 is COMMITTED in `pg\_xact/0000` of both the source and the clones,
-  so the heap row is visible — the listing comes from another store\. A
-  restarted arm clone also lost `tpch` \(base/16408 present, row absent from
-  `pg\_database`\)\. If the source keeps the same state on disk, its next
-  restart would lose `tpch` too\. Evidence
-  `analysis/m0146/m0146\-0035/`\.
-  Kind: bug
-  Parent: none
-  - First step: find which store the per\-database catalog list is loaded
-    from at startup \(goopg\-private catalog WAL/replay vs the 1262 heap\) and
-    why the `tpch` entry is missing from it in a clone taken after a
-    checkpoint\.
-  - Recon 2026\-10\-02 \(banner item 2a\)\. Design
-    `docs/design/0100\-0149/m0146\-0035\-clone\-catalog\-loss.md`; evidence
-    `analysis/m0146/m0146\-0035/recon\-20261002\.txt`\.
-    - Store: databases and roles reload from the shared heaps through
-      `scanCatalogHeapRows`\. The only exit for a decodable, xmax\-free row
-      is `catalogRowLive` seeing xmin Aborted\. Open runs
-      `MarkUnknownAsAborted` before the reload, so an Unknown lane for
-      xid 5 would drop both rows and persist the loss\.
-    - Ruled out: decode \(a probe decodes the tpch row\), xid reuse
-      \(`XidGen\.SetNext` is monotonic\), redo start \(the shipped pg\_control
-      names the backup\-start checkpoint\), torn `pg\_xact` copy, and code
-      changes since the incident\.
-    - Not reproduced in 13 clone starts: today's arm clone ×3, and 6
-      online clones of a busy throwaway source ×2
-      \(`clone\-harness\.sh`\)\. The :65433 source restarted 2026\-10\-01
-      and kept `tpch`\.
-    - Landed: a shared\-catalog reload row that is rejected, or fails to
-      decode, now logs a WARN with catalog, slot, xmin and CLOG status
-      \(test `shared\_catalog\_reject\_log\_test\.go`\)\. The next clone
-      that loses `tpch` names its cause\.
-    - Next: search clone start logs for `shared catalog reload` WARNs.
-      Until a reproduction, re\-run `clone\-harness\.sh` with the source
-      under CLOG\-page\-0 churn \(new xids every few ms\) and with
-      `-X stream`\.
-    - Side finding: `txid\_current\(\)` returns 0, filed as M0146\-0043
-      \(S2\)\.
-  - Follow\-up 2026\-10\-02 \(loop \#34\): `clone\-harness\.sh` gained
-    `CHURN=pgbench` \(4 clients committing single\-row inserts, CLOG page\-0
-    churn\) and `XMODE=stream` \(`pg\_basebackup \-X stream`\)\. Both variants:
-    12/12 clone starts kept `tpch`\. Total 37 clean starts on current code\.
-  - **BLOCKED \(`\[\!\]`\) on recurrence** — not reproducible, with the
-    diagnostic WARN in place\. Unblock when a clone start logs
-    `shared catalog reload: row rejected by xmin status` \(or a decode
-    WARN\) for `pg\_database`/`pg\_authid`, or by owner direction\. Banner
-    item 2a continues with M0146\-0039\.
-
-  > ## ESCALATION 2026\-09\-29 \(S2\) — online TPC\-H clones lose database `tpch`
-  >
-  > A private clone of the TPC\-H bench cluster can come up without its
-  > `tpch` database and role, although the files and the committed heap row
-  > are present; the TPC\-H gates that clone the cluster may then fail to
-  > connect, and a restart of the source may lose the database the same
-  > way\. Filed and not selected ahead of the banner, per S2; the owner
-  > decides its placement\. The loop did not touch the source cluster
-  > \(reads and pg\_basebackup only\)\.
-
 - [ ] **M0146-0014 — parity-closure sweep** (recon; the milestone's
   exit report). Re-run the first-divergence census on both corpora and
   prove every remaining record is either assigned to a live task above
@@ -8618,6 +8602,87 @@ Sequencing: the S9 replenishment rule in the banner.)
     `routing\-20261031b/ROUTING\.md` only \(unchanged census, S9\(4a\)\; capture at head `bd20cec5b` with
     `tree=e3df993166e67fc78c7a8aecdbece6910db2c39a` — `git diff --quiet -- internal cmd scripts bench go.mod go.sum`
     held at capture time\)\; the id\(gate\) list is unchanged from the note above\.
+- [!] **M0146-0014-s9rename — s9\-census\-due.sh misses a census directory that was renamed** (filed 2026-11-23 by the census routing-20261123a pass; owner-only file)
+  Kind: harness
+  Parent: M0146-0014
+  - The local census helper tmp/census.sh had a bug: one shell variable held both the series name and the binary's
+    sha256. It committed 5bf05c07e under `routing-<sha>a`. 2246e213c renamed the directory to `routing-20261123a`.
+  - scripts/s9-census-due.sh finds the newest census with `--diff-filter=A`, so it does not see a renamed ROUTING.md.
+    It then reports DUE with `unparsable-capture-sha`, read from the old path.
+  > \#\# ESCALATION 2026\-11\-23 \(owner\-only\) — M0146\-0014\-s9rename
+  > The loop changed both `--diff-filter=A` in scripts/s9\-census\-due.sh to `AR`, and with that the check reports
+  > REUSE on routing\-20261123a. The pre\-commit protected\-region guard rejected the commit, and the shell guard
+  > blocks reverting the file. The change is still in the working tree and STAGED. Please commit or revert it.
+  > Without it, the next census that adds routing\-20261123b restores discovery: an added ROUTING.md is the newest
+  > again. Until then the check reports a spurious DUE.
+- [x] **M0146\-0028 — pull simple FROM\-clause subqueries into the parent
+  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
+- [!] **M0146\-0035 — WRONG RESULTS / DATA LOSS: an online TPC\-H clone
+  loses database `tpch` and role `tpch`** \(filed 2026\-09\-29 by
+  M0146\-0005ap; S2\)\. `tpch\_private\_clone\_snapshot` \(pg\_basebackup of the
+  live bench cluster\) produced clones whose first start lists only
+  postgres/template0/template1 and rejects role `tpch` \(09:37 and ~09:50\),
+  while the arm\'s own clones at 09:32 and 09:41 had them\. The source still
+  lists `tpch` in memory \(up since 2026\-09\-24\); the on\-disk
+  `global/1262` row for `tpch` is `xmin=5`, `xmax=0`, infomask 0x803, and
+  xid 5 is COMMITTED in `pg\_xact/0000` of both the source and the clones,
+  so the heap row is visible — the listing comes from another store\. A
+  restarted arm clone also lost `tpch` \(base/16408 present, row absent from
+  `pg\_database`\)\. If the source keeps the same state on disk, its next
+  restart would lose `tpch` too\. Evidence
+  `analysis/m0146/m0146\-0035/`\.
+  Kind: bug
+  Parent: none
+  - First step: find which store the per\-database catalog list is loaded
+    from at startup \(goopg\-private catalog WAL/replay vs the 1262 heap\) and
+    why the `tpch` entry is missing from it in a clone taken after a
+    checkpoint\.
+  - Recon 2026\-10\-02 \(banner item 2a\)\. Design
+    `docs/design/0100\-0149/m0146\-0035\-clone\-catalog\-loss.md`; evidence
+    `analysis/m0146/m0146\-0035/recon\-20261002\.txt`\.
+    - Store: databases and roles reload from the shared heaps through
+      `scanCatalogHeapRows`\. The only exit for a decodable, xmax\-free row
+      is `catalogRowLive` seeing xmin Aborted\. Open runs
+      `MarkUnknownAsAborted` before the reload, so an Unknown lane for
+      xid 5 would drop both rows and persist the loss\.
+    - Ruled out: decode \(a probe decodes the tpch row\), xid reuse
+      \(`XidGen\.SetNext` is monotonic\), redo start \(the shipped pg\_control
+      names the backup\-start checkpoint\), torn `pg\_xact` copy, and code
+      changes since the incident\.
+    - Not reproduced in 13 clone starts: today's arm clone ×3, and 6
+      online clones of a busy throwaway source ×2
+      \(`clone\-harness\.sh`\)\. The :65433 source restarted 2026\-10\-01
+      and kept `tpch`\.
+    - Landed: a shared\-catalog reload row that is rejected, or fails to
+      decode, now logs a WARN with catalog, slot, xmin and CLOG status
+      \(test `shared\_catalog\_reject\_log\_test\.go`\)\. The next clone
+      that loses `tpch` names its cause\.
+    - Next: search clone start logs for `shared catalog reload` WARNs.
+      Until a reproduction, re\-run `clone\-harness\.sh` with the source
+      under CLOG\-page\-0 churn \(new xids every few ms\) and with
+      `-X stream`\.
+    - Side finding: `txid\_current\(\)` returns 0, filed as M0146\-0043
+      \(S2\)\.
+  - Follow\-up 2026\-10\-02 \(loop \#34\): `clone\-harness\.sh` gained
+    `CHURN=pgbench` \(4 clients committing single\-row inserts, CLOG page\-0
+    churn\) and `XMODE=stream` \(`pg\_basebackup \-X stream`\)\. Both variants:
+    12/12 clone starts kept `tpch`\. Total 37 clean starts on current code\.
+  - **BLOCKED \(`\[\!\]`\) on recurrence** — not reproducible, with the
+    diagnostic WARN in place\. Unblock when a clone start logs
+    `shared catalog reload: row rejected by xmin status` \(or a decode
+    WARN\) for `pg\_database`/`pg\_authid`, or by owner direction\. Banner
+    item 2a continues with M0146\-0039\.
+
+  > ## ESCALATION 2026\-09\-29 \(S2\) — online TPC\-H clones lose database `tpch`
+  >
+  > A private clone of the TPC\-H bench cluster can come up without its
+  > `tpch` database and role, although the files and the committed heap row
+  > are present; the TPC\-H gates that clone the cluster may then fail to
+  > connect, and a restart of the source may lose the database the same
+  > way\. Filed and not selected ahead of the banner, per S2; the owner
+  > decides its placement\. The loop did not touch the source cluster
+  > \(reads and pg\_basebackup only\)\.
+
 - [ ] **M0146-0042 — EXPLAIN text-identity burn-down** (impl; owner
   decision 2026-10-02, split out of M0146-0005's scope — see banner
   item 3 and OWNER DECISIONS 2026-10-02). Work the `rendering`-category
@@ -8774,14 +8839,32 @@ Movement: yes — PLAN\-PARITY match SF0\.25 71→72, SF1 45→46; CATEGORIES\-E
     renders as its Index Cond sibling\.
     - Q54\'s `my\_customers\.\*` now prints `customer\.\*`, and Q49\'s first key is `\(\'web\'::text\)`\.
 Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54\)
+- [x] **M0146\-0055 — WRONG RESULTS: COPY FROM fires no BEFORE ROW
+  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
+- [x] **M0146\-0076 — WRONG RESULTS: DML statement\-level triggers do not
+  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [x] **M0146\-0080 — WRONG RESULTS: PL/pgSQL RAISE parameters that are
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [x] **M0146\-0081 — WRONG RESULTS: a writable\-CTE INSERT reports the
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [x] **M0146\-0084 — WRONG RESULTS: regress polymorphism\'s `testpolym`
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
+- [x] **M0146\-0086 — WRONG RESULTS: `text \|\| bool` renders the bool as
+  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [x] **M0146\-0165 — functions with OUT parameters are incomplete** \(filed 2026\-10\-12 by M0146\-0084\)\.
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
+- [ ] **M0146\-0166 — WRONG RESULTS: `inet::text` and `text \|\| inet` omit the mask length** \(filed
+  2026\-10\-13 by M0146\-0086\)\. PG 18\.3: `\'1\.2\.3\.4\'::inet::text` → `1\.2\.3\.4/32`, `\'::1\'::inet::text` →
+  `::1/128`, `\'x\' \|\| \'1\.2\.3\.4\'::inet` → `x1\.2\.3\.4/32` \(the text cast is `network\_show`, not
+  `inet\_out`\); goopg prints `1\.2\.3\.4` for all three\. `concat\(\'x\', i\)` correctly keeps `x1\.2\.3\.4`\.
+  Probe: `tmp/m0086/probe3\.sql`\.
+  Kind: bug
+  Parent: M0146\-0086
+  - Rank: below item 10 — correctness\-only, no owner placement \(S7 carve\-out, OWNER DECISIONS 2026\-10\-13\)\.
+  - First step: an inet datum is an untyped `KindString` at run time — find the evalCast arm that
+    casts to text/varchar and render an inet/cidr source through `network\_show` \(always `/bits`\) using
+    the static source type; then give `concatModeOf` the operand\'s static type so `\|\|` does the same
+    in both evaluator twins\.
 - [ ] **M0146\-0167 — user\-function DEFAULT arguments are never applied** \(filed 2026\-10\-13 by
   M0146\-0165\)\. `CREATE FUNCTION g\(a int, b int DEFAULT 2\) RETURNS int AS \$\$ SELECT \$1 \+ \$2 \$\$ LANGUAGE sql;
   SELECT g\(1\)` raises `function g does not exist`; PG 18\.3 returns 3 \(plpgsql the same\)\. Overload resolution
@@ -8802,27 +8885,35 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
   Parent: M0146\-0165
   - Rank: below item 10 — correctness\-only, no owner placement \(S7 carve\-out, OWNER DECISIONS 2026\-10\-13\)\.
   - First step: `executeSQLRoutine`\'s last\-statement loop — keep the first row and drop the second\-row check\.
-- [x] **M0146\-0086 — WRONG RESULTS: `text \|\| bool` renders the bool as
-  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
-- [ ] **M0146\-0166 — WRONG RESULTS: `inet::text` and `text \|\| inet` omit the mask length** \(filed
-  2026\-10\-13 by M0146\-0086\)\. PG 18\.3: `\'1\.2\.3\.4\'::inet::text` → `1\.2\.3\.4/32`, `\'::1\'::inet::text` →
-  `::1/128`, `\'x\' \|\| \'1\.2\.3\.4\'::inet` → `x1\.2\.3\.4/32` \(the text cast is `network\_show`, not
-  `inet\_out`\); goopg prints `1\.2\.3\.4` for all three\. `concat\(\'x\', i\)` correctly keeps `x1\.2\.3\.4`\.
-  Probe: `tmp/m0086/probe3\.sql`\.
-  Kind: bug
-  Parent: M0146\-0086
-  - Rank: below item 10 — correctness\-only, no owner placement \(S7 carve\-out, OWNER DECISIONS 2026\-10\-13\)\.
-  - First step: an inet datum is an untyped `KindString` at run time — find the evalCast arm that
-    casts to text/varchar and render an inet/cidr source through `network\_show` \(always `/bits`\) using
-    the static source type; then give `concatModeOf` the operand\'s static type so `\|\|` does the same
-    in both evaluator twins\.
-- [x] **M0146\-0076 — WRONG RESULTS: DML statement\-level triggers do not
-  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
-- [x] **M0146\-0055 — WRONG RESULTS: COPY FROM fires no BEFORE ROW
-  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
-- [x] **M0146\-0009p — a parameterised probe\'s rows ignore its scan
-  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [x] **M0141\-S2a\-fix2r\-c — plan\-schema types carry no typmod, so
+  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
+- [x] **M0146\-0060 — the single\-table rule\-based index producer overrides
+  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
+- [ ] **M0146\-0067 — PlaceHolderVar\-wrapped FROM\-subquery pull\-up**
+  \(filed 2026\-10\-05 by M0146\-0028's closure\)\. `pull\_up\_simple\_subquery`
+  wraps substituted outputs in PlaceHolderVars when the parent uses grouping
+  sets \(`REPLACE\_WRAP\_ALL`\), when the subquery sits on the nullable side
+  of an outer join, and for LATERAL references under a join
+  \(`pullup\_replace\_vars\_callback`, prepjointree\.c\)\. goopg has no
+  PlaceHolderVar, so `parentFromAdmitsDerivedPullup` declines
+  grouping\-sets parents and `splitInnerJoinChainForPullup` declines outer
+  links\.
+  Kind: impl
+  Parent: M0146\-0028
+  - Rank: below item 10 under the S7 carve\-out — no TPC witness \(M0146\-0028 §14\); expected
+    `Movement:` is regress/`none`\. Select when a corpus query or regress case names it\.
+  - **Held `\[\!\]` 2026\-10\-09** by the S4 lineage escalation in M0146\-0005 \(its last five completed descendants, 0111–0115, all carry `Movement: none`\)\. Only the owner reopens it\.
+  - **RE-OPENED 2026\-10\-12 \(owner, delegated\):** M0146\-0005's pin
+    \(LINEAGE\-BASELINE 0111–0115\) resolves the exhaustion this hold
+    proxied\.
+  - No witness today: no TPC\-H or TPC\-DS query pulls up a simple subquery
+    in these positions \(M0146\-0028 §14\)\. Select it when a corpus query or
+    regress case needs it\.
+  - First step: a PlaceHolderVar expression \(phexpr \+ phrels \+
+    phnullingrels\) evaluated at its eval\_at level, the way
+    `add\_placeholders\_to\_base\_rels` / `fix\_placeholder\_input\_needed\_levels`
+    place it\.
+- [x] **M0146\-0126 — WRONG RESULTS: COALESCE does not resolve its arguments\' common type**
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [ ] **M0146\-0153 — a GENERATED ALWAYS identity column accepts an explicit
   value on plain INSERT** \(filed 2026\-10\-10 by M0141\-S2a\-fix2r\-c\)\. `create
@@ -8851,8 +8942,32 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
     crash recovery\.
 - [x] **M0146\-0155 — WRONG RESULTS: a function\'s SET clauses are never
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
+- [x] **M0146\-0156 — DATA LOSS: a function created in a CREATE DATABASE\'d
+  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [x] **M0146\-0157 — WRONG RESULTS: a SECURITY DEFINER routine runs as its
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
+- [x] **M0146\-0158 — PGC\_SUSET parameters can be SET by a non\-superuser**
+  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
+- [ ] **M0146\-0160 — DATA LOSS: catalog objects other than routines in a CREATE DATABASE\'d
+  database are lost on restart** \(filed 2026\-10\-12 by M0146\-0156; S2\)\. After one clean
+  restart in `CREATE DATABASE dx`: `CREATE SEQUENCE sq` is gone \(`relation "sq" does not exist`\),
+  a domain\'s CHECK no longer applies \(`\(\-1\)::posint` succeeds\), and a serial column\'s default
+  is gone \(INSERT fails with a not\-null violation\)\. Every reload in
+  `internal/initdb/catalog\_heap\_reload\.go` that builds its RelFileNode from `cat\.DBOID\(\)` scans
+  only the default database: sequences, domains, enums, casts, operators, collations,
+  conversions, opfamilies/opclasses \+ amop/amproc, transforms, event triggers, publications,
+  FDWs / servers / user mappings / foreign tables, text\-search dicts/configs, access methods\.
+  PG: every per\-database catalog is that database\'s heap, durable\.
+  Kind: impl
+  Parent: M0146\-0156
+  - Rank: below item 10 — correctness\-only, no owner placement \(S7 carve\-out, OWNER DECISIONS 2026\-10\-13\)\.
+  - First step: per object kind, apply the `reloadUserRoutinesFromHeap` pattern \(default heap,
+    then each `cat\.ListDatabases\(\)` database with the schema\-reload skip set\), stamping the
+    database where the registry is per\-database \(sequences live in the per\-database table
+    namespace; domains/enums carry DBOid\); start with sequences and domains \(wrong results\)\.
+  > \#\# ESCALATION 2026\-10\-12 \(S2\) — M0146\-0160 loses data
+  > Sequences, domain constraints and serial defaults in any CREATE DATABASE\'d database vanish
+  > on restart\. Filed under M0146\-0156\. RESOLVED 2026\-10\-13 (OWNER DECISIONS 2026\-10\-13): NOT placed — queues below item 10 under the S7 correctness carve\-out\.
 - [ ] **M0146\-0161 — WRONG RESULTS: table GRANTs \(relacl\) are lost on restart** \(filed
   2026\-10\-12 by M0146\-0157; S2\)\. At HEAD `0fbe34f51`'s parent: `CREATE ROLE ro; CREATE TABLE
   sx\(v int\); GRANT SELECT ON sx TO ro` shows `relacl = \{postgres=arwdDxtm/postgres,ro=r/postgres\}`;
@@ -8890,8 +9005,6 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
     - parser change: read the goyacc playbook §12 first.
   > \#\# ESCALATION 2026\-11\-16 \(S2\) — M0146\-0161a drops GRANT/REVOKE issued inside BEGIN … COMMIT
   > Filed under M0146\-0161 \(below item 10 by the 2026\-10\-13 carve\-out\). The privilege is silently lost and pg\_dump omits it. Owner placement requested.
-- [x] **M0146\-0158 — PGC\_SUSET parameters can be SET by a non\-superuser**
-  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [ ] **M0146\-0162 — WRONG RESULTS: a non\-superuser that logs in directly runs with superuser
   rights** \(filed 2026\-10\-12 by M0146\-0158; S2\)\. `CREATE ROLE lu LOGIN; CREATE TABLE privt\(a
   int\)`; connecting as `lu` \(no SET ROLE\), `SELECT count\(\*\) FROM privt` succeeds \(PG: permission
@@ -8908,56 +9021,6 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
     testport families that log in as other roles\.
   > \#\# ESCALATION 2026\-10\-12 \(S2\) — M0146\-0162 grants superuser rights to every login role
   > Filed under M0146\-0158\. RESOLVED 2026\-10\-13 (OWNER DECISIONS 2026\-10\-13): NOT placed — queues below item 10 under the S7 correctness carve\-out\. Severity\-high RBAC hole; first candidate for the next correctness batch\.
-- [x] **M0146\-0156 — DATA LOSS: a function created in a CREATE DATABASE\'d
-  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
-- [ ] **M0146\-0160 — DATA LOSS: catalog objects other than routines in a CREATE DATABASE\'d
-  database are lost on restart** \(filed 2026\-10\-12 by M0146\-0156; S2\)\. After one clean
-  restart in `CREATE DATABASE dx`: `CREATE SEQUENCE sq` is gone \(`relation "sq" does not exist`\),
-  a domain\'s CHECK no longer applies \(`\(\-1\)::posint` succeeds\), and a serial column\'s default
-  is gone \(INSERT fails with a not\-null violation\)\. Every reload in
-  `internal/initdb/catalog\_heap\_reload\.go` that builds its RelFileNode from `cat\.DBOID\(\)` scans
-  only the default database: sequences, domains, enums, casts, operators, collations,
-  conversions, opfamilies/opclasses \+ amop/amproc, transforms, event triggers, publications,
-  FDWs / servers / user mappings / foreign tables, text\-search dicts/configs, access methods\.
-  PG: every per\-database catalog is that database\'s heap, durable\.
-  Kind: impl
-  Parent: M0146\-0156
-  - Rank: below item 10 — correctness\-only, no owner placement \(S7 carve\-out, OWNER DECISIONS 2026\-10\-13\)\.
-  - First step: per object kind, apply the `reloadUserRoutinesFromHeap` pattern \(default heap,
-    then each `cat\.ListDatabases\(\)` database with the schema\-reload skip set\), stamping the
-    database where the registry is per\-database \(sequences live in the per\-database table
-    namespace; domains/enums carry DBOid\); start with sequences and domains \(wrong results\)\.
-  > \#\# ESCALATION 2026\-10\-12 \(S2\) — M0146\-0160 loses data
-  > Sequences, domain constraints and serial defaults in any CREATE DATABASE\'d database vanish
-  > on restart\. Filed under M0146\-0156\. RESOLVED 2026\-10\-13 (OWNER DECISIONS 2026\-10\-13): NOT placed — queues below item 10 under the S7 correctness carve\-out\.
-- [x] **M0146\-0060 — the single\-table rule\-based index producer overrides
-  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
-- [ ] **M0146\-0067 — PlaceHolderVar\-wrapped FROM\-subquery pull\-up**
-  \(filed 2026\-10\-05 by M0146\-0028's closure\)\. `pull\_up\_simple\_subquery`
-  wraps substituted outputs in PlaceHolderVars when the parent uses grouping
-  sets \(`REPLACE\_WRAP\_ALL`\), when the subquery sits on the nullable side
-  of an outer join, and for LATERAL references under a join
-  \(`pullup\_replace\_vars\_callback`, prepjointree\.c\)\. goopg has no
-  PlaceHolderVar, so `parentFromAdmitsDerivedPullup` declines
-  grouping\-sets parents and `splitInnerJoinChainForPullup` declines outer
-  links\.
-  Kind: impl
-  Parent: M0146\-0028
-  - Rank: below item 10 under the S7 carve\-out — no TPC witness \(M0146\-0028 §14\); expected
-    `Movement:` is regress/`none`\. Select when a corpus query or regress case names it\.
-  - **Held `\[\!\]` 2026\-10\-09** by the S4 lineage escalation in M0146\-0005 \(its last five completed descendants, 0111–0115, all carry `Movement: none`\)\. Only the owner reopens it\.
-  - **RE-OPENED 2026\-10\-12 \(owner, delegated\):** M0146\-0005's pin
-    \(LINEAGE\-BASELINE 0111–0115\) resolves the exhaustion this hold
-    proxied\.
-  - No witness today: no TPC\-H or TPC\-DS query pulls up a simple subquery
-    in these positions \(M0146\-0028 §14\)\. Select it when a corpus query or
-    regress case needs it\.
-  - First step: a PlaceHolderVar expression \(phexpr \+ phrels \+
-    phnullingrels\) evaluated at its eval\_at level, the way
-    `add\_placeholders\_to\_base\_rels` / `fix\_placeholder\_input\_needed\_levels`
-    place it\.
-- [x] **M0146\-0126 — WRONG RESULTS: COALESCE does not resolve its arguments\' common type**
-  (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [ ] **M0146\-0163 — now\(\) is typed timestamp, not timestamptz** \(filed 2026\-10\-12 by
   M0146\-0126\)\. `pg\_typeof\(now\(\)\)` is `timestamp without time zone` on goopg, `timestamp with
   time zone` on PG 18\.3 \(pg\_proc prorettype 1184\); it also skews the COALESCE mismatch error text\.
@@ -8998,6 +9061,105 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
   - Rank: below item 10 — regress\-only witness, no TPC query named \(S7 carve\-out\)\.
   - First step: skip the ordered producer for an index the restriction producer already built a clause path for
     \(the same rule `restrictionPathIsIndexOnly` applies to its index\-only twin\), then re\-run the fire set\.
+- [x] **M0146-0178 — index-only-scan heap-fetch term and int4 index density (TPC-DS Q24)**
+  (filed 2026-10-13 by the owner from the M0146-0014d sweep finding F3). Q24 SF0.25 elects a Parallel
+  Index Only Scan on `store_returns_pkey` (1441.32, no heap-fetch I/O) where PG keeps a Parallel Seq
+  Scan (1653.62); PG's index-only scan must carry ~212 more, i.e. heap fetches (`cost_index`
+  allvisfrac, costsize.c). Full index-only scans on `item_pkey` / `customer_pkey` price +101 / +255
+  higher in PG. Separately, goopg's int4 pkeys hold ~458 tuples per page, past PG's maximum for
+  16-byte tuples (40 vs ~52 pages for item_pkey).
+  Kind: impl
+  Parent: M0146-0014
+  - First step: read-only `relpages, relallvisible` for store_returns, item, customer on :65438
+    (tpcds025) and a private SF0.25 clone; PG `SET enable_seqscan=off; EXPLAIN SELECT sr_item_sk,
+    sr_ticket_number FROM store_returns`; then decide whether goopg's relallvisible (VACUUM VM
+    accounting) or the index density differs.
+  - 2026\-10\-13 slice 1 landed \(design `docs/design/0100\-0149/m0146\-0178\-btree\-rightmost\-split\-fillfactor\.md`,
+    evidence `analysis/m0146/m0146\-0178/`\)\. Three mechanisms, not one:
+    - Heap\-fetch term: PG\'s heaps keep trailing bulk\-extension pages that are not all\-visible
+      \(store\_returns 1232 pages / 1196 all\-visible; goopg 1196 / 1196\), so PG\'s `allvisfrac` is below 1\. This is
+      the RELPAGES owner residual\.
+    - Index pages: `catalog\.IndexRealPages` resolves a DBOid\-0 index under `base/1`, while the file is in
+      `base/5`, so the planner uses a width estimate \(item\_pkey 40 pages; the real file is 90, PG 52\)\. This is the
+      same mismatch M0145\-0029 slice 5 fixed for `relallvisible`\.
+    - Index density, fixed: `\_bt\_findsplitloc` splits a rightmost page at the fillfactor \(leaf 90, internal 70\);
+      goopg split evenly\. Ascending inserts now build PG\'s page counts \(18000 int4 keys: 52, was 90; 100000:
+      276, was 494\)\. Test `TestAscendingInsertsSplitRightmostAtFillfactor`\.
+    - No plan moved: the gate clusters keep their old index files\.
+    - Remaining, in order: \(1\) owner reload of the goopg TPC\-DS clusters, so their indexes are rebuilt under the
+      new rule — **DONE \(owner, 2026\-10\-15\)**: SF1 was reloaded 2026\-10\-13 \(`eef67e635`, post\-fillfactor\)
+      and SF0\.25 `data\-sf025` was re\-initialised and reloaded 2026\-10\-15 from a clean\-HEAD binary
+      \(`32fe610c7`, ancestor check on `d5d6f8c52` PASS\)\. Verified on\-disk: item\_pkey 52 = PG 52,
+      customer\_pkey 276 = PG 276, date\_dim\_pkey 202 = PG 202 \(were 90 / 494 / —\); heap `relpages` now
+      equal PG `tpcds025` on every probed table \(item 1284, customer 2872, store\_sales 12936,
+      store\_returns 1232, date\_dim 1424, catalog\_sales 9416, time\_dim 1408, web\_sales 4744\)\.
+      **This corpus reload is recorded here — it invalidates `routing\-20261014j` under S9\(1\); the next
+      census pass must re\-capture\.**; \(2\) slice 2, resolving `IndexRealPages` through the catalog\'s database
+      and threading `searchCtx\.cat`
+      into `estimateIndexGeometry` — done earlier it would price today\'s half\-empty files; \(3\) the heap
+      residual\.
+    - Gates: units, postmaster, tpch\-spotcheck, sf025 PASS=99, TPC\-DS fire set PASS \(no change\), TPC\-H
+      acceptance arm PASS, regress A/B 5 index suites identical, nbtree `\-race`\.
+  - **2026\-10\-15 slice 2 implemented and PARKED as a patch** \(`analysis/m0146/m0146\-0178/slice2/slice2\.patch`,
+    applies to `d7c05acde`; design doc §"Slice 2"\)\.
+    - Cause: an index in the `postgres` database carries the namespace key DefaultDBOid \(1\); its file sits under
+      `base/5`\. `catalog\.IndexRealPages` took the key literally, missed the file, and `estimateIndexGeometry`
+      priced the width guess\. `get\_relation\_info` sizes the opened relation \(plancat\.c:466\)\.
+    - Change: `catalog\.IndexRealPagesIn\(cat, idx\)` via `cat\.IndexRelFileNode`; the catalog threaded into
+      `estimateIndexGeometry`, `indexPagesForPath`, `seqWinsEqualityProbe`; the pg\_class view maps its namespace key
+      to the storage database\. Two tests\.
+    - Measured on the reloaded SF0\.25 corpus \(HEAD vs patched captures in `slice2/`\): match 80 → 80;
+      CATEGORIES\-EXCL\-MATCH identical except parallelism 10 → 9 \(Q77\); changed index\-scan nodes 45 closer to PG,
+      4 farther; plan totals 45 closer, 36 farther; Σ\|log goopg/PG\| 11\.940 → 11\.899\.
+    - Gates on the patched tree: units PASS, tpch\-spotcheck PASS \(Q12=2, Q13=35\), sf025 PASS=99, fire set PASS
+      \(introduced=none\)\. tpch\-acceptance\-arm: 23 MATCH \+ Q5 BOTH\-ERROR → VERDICT FAIL\.
+  - **ESCALATION 2026\-10\-15 \(gate unpassable, G1\) — marked `\[!\]`, OWNER ACTION NEEDED\.**
+    - The 2026\-10\-15 \(b\) realign pinned TPC\-H Q5 as an error in `bench/tpch/baseline\-digests\.txt` \(it runs past
+      the 600s cap on goopg's divergent plan\)\. `cmd/tpch\-runner` digestdiff fails a both\-arms\-identical error as
+      `BOTH\-ERROR` by design \(`TestDiffBothErrorDoesNotPass`\), so `tpch\-acceptance\-arm` FAILs for EVERY tree, HEAD
+      included\. `\.githooks/commit\-msg` requires its PASS stamp for any non\-test \.go under internal/optimizer,
+      internal/planner, internal/executor or a cost/stat/selfuncs path — i\.e\. all banner item\-3 implementation work\.
+    - The loop may not edit `\.ralph/gate\-exceptions\.md`, the hook, or weaken digestdiff\. Owner options: \(a\) a
+      gate\-exceptions row for this task \+ gate; \(b\) a digestdiff rule accepting an error the baseline itself pins;
+      \(c\) re\-pin Q5 once it completes \(raise the cap, or fix Q5's plan first\)\.
+    - **RESOLVED 2026\-10\-15 \(owner\) — option \(b\), narrowed to a baseline pin.** digestdiff gained an `XFAIL`
+      status: a baseline line `Q5: XFAIL — <detail>` passes only when the run reproduces the identical error
+      \(`EXPECTED\-ERROR`\); a different error is `ERROR\-DIFF`, a recovered OK is `XFAIL\-RESOLVED` \(still a gate
+      failure — forces re\-pin, so the pin cannot outlive its cause\), and `XFAIL` in a run log is
+      `XFAIL\-IN\-RUN`\. `bench/tpch/baseline\-digests\.txt` Q5 is now an XFAIL pin\. \(a\) was inert —
+      gate\-exceptions waive only `SKIP\-BLOCKED` stamps and the arm returned FAIL; \(c\) deadlocks because the
+      planner fix for Q5's plan itself needs the arm\. Verified: the parked slice\-2 arm output re\-diffed as
+      23 MATCH \+ 1 EXPECTED\-ERROR → `VERDICT: PASS`\.
+    - Expected movement once unblocked: CATEGORIES\-EXCL\-MATCH parallelism 10 → 9 at SF0\.25 \(Q77\); index\-scan
+      node costs at PG's for 45 nodes\. Resume: `git apply analysis/m0146/m0146\-0178/slice2/slice2\.patch`, re\-run
+      the arm, commit\.
+  - **2026\-10\-15 slice 2 LANDED** \(the parked patch, unchanged; design §"Slice 2"\)\.
+    - Gates on the staged tree, after the owner's `:65433` reload finished: units rc=0, tpch\-spotcheck PASS \(Q12=2,
+      Q13=35\), tpch\-acceptance\-arm PASS \(23 MATCH \+ Q5 EXPECTED\-ERROR\), sf025 PASS=99, fire set PASS
+      \(introduced=none\)\.
+    - Parity \(measured on the patched binary, `slice2/` and `analysis/m0146/m0146\-0195/m0195\-s2\-asis\*`\): SF0\.25 match
+      80 → 80, CATEGORIES\-EXCL\-MATCH identical except parallelism 10 → 9 \(Q77, inside the ±3 band\); TPC-H 12 → 12\.
+      45 of 49 changed index\-scan nodes moved to PG's cost\.
+    - Movement: none — parity held; the only category move \(parallelism 10 → 9\) is inside the ±3 noise band\.
+    - Open: the two parallel worker\-count sites and `catalog\.TableRealPages` still use the default\-database lookup
+      \(no catalog reaches them\); the heap trailing\-page term is the RELPAGES owner residual\.
+  - **2026\-10\-16 worker\-count slice landed** \(design §"Worker\-count sizing"\)\.
+    - `catalog\.TableRealPagesIn`; the upper\-rel split \(`upperSplitWorkersForScan`\) reads table and index sizes through
+      the statement's catalog \(`upperRels\.cat`\); the post\-pass reads index pages through
+      `ParallelSettings\.BlocksForIndex`, wired in both postmaster dispatch paths\.
+    - Tests `TestTableRealPagesInUsesCatalogDatabase`, `TestUpperSplitWorkersSizeOnCatalogDatabase`\.
+    - Captures vs the M0146\-0197 head arms and a fresh TPC-H HEAD arm on the reloaded corpus: plan text byte\-identical
+      on TPC-H and SF0\.25; fire\-set SF1 A/B no changed query\. Inert today\.
+    - Gates: units rc=0, postmaster tests, tpch\-spotcheck PASS, tpch\-acceptance\-arm PASS \(24 MATCH\), sf025 PASS=99,
+      fire set PASS\.
+    - Movement: none — plans byte\-identical\. Remaining: only the RELPAGES heap trailing\-page term \(owner residual\)\.
+    - **Closed 2026\-10\-16 \(owner\) — RELPAGES residual.** The remaining heap\-fetch gap is a corpus
+      data\-layout artifact, not an engine defect: PG's bulk load leaves a non\-all\-visible tail
+      \(store\_returns 1232 pages / 1196 all\-visible\) so its allvisfrac < 1, while goopg's corpus is
+      fully all\-visible after the owner corpus VACUUM \(2026\-10\-16, on a181f6bfd: tpch 8/8, tpcds SF1
+      25/25, SF0\.25 25/25; relallvisible <= relpages everywhere\)\. Index density landed \(fillfactor
+      rightmost split; item\_pkey 52 = PG 52\) and slice 2 \(catalog\-resolved IndexRealPages\) landed\.
+      No parity lever remains in the record\.
 - [x] **M0146-0195 — TPC-H lineitem order-key probe: PG's parameterised `idx_lineitem_orderkey_fkidx` Nested Loop, goopg's hash join \(Q3/Q7 join-method, Q5 scan-type\)**
   \(filed 2026-10-15 by the M0146-0014 S9 pass, `analysis/m0146/m0146-0014/routing-20261015/ROUTING.md`\)\.
   Kind: impl
@@ -9120,6 +9282,338 @@ Movement: yes — TPCH match 12→15; CATEGORIES-EXCL-MATCH scan-type 8→4
     on a private cluster: all three REINDEX forms succeed in a CREATE DATABASE'd db\. Recorded residual, not
     blocking: `REINDEX DATABASE`/`SYSTEM` still parse but fall through the switch as silent no\-ops;
     `LookupEnum`/`LookupToastRel` inside the rebuild paths are dbOid\-agnostic \(no caller impact today\)\.
+- [x] **M0146\-0197 — a parameterised index path for EVERY eligible index, not one picked by heuristic** \(filed
+  2026\-10\-15 by M0146\-0195\)\. `addOneParameterizedIndexPath` \(`pathparamindex\.go`\) builds one path per
+  parameterisation from `pickIndexCoveringLeadingPrefix` \(`nl\_index\_join\.go`: most bound columns, ties → first
+  index by name\)\. PG's `build\_index\_paths` \(indxpath\.c\) builds a path for each usable index and `add\_path` keeps
+  the cheapest, so two indexes on the same column are chosen between by cost\.
+  Kind: impl
+  Parent: M0146\-0195
+  - Witness: TPC-H on a private clone with compact fk\-index twins — goopg kept the bloated `order\_customer\_fkidx`
+    at 7\.07 per probe over a 4\.65 twin until the twin's name sorted first \(`analysis/m0146/m0146\-0195/`\)\.
+  - Expected instrument: TPC-H PLAN\-PARITY where an index choice is decided by cost \(Q5's lineitem probe: PG's
+    `idx\_lineitem\_orderkey\_fkidx` vs goopg's `lineitem\_pk` skip probe\); CATEGORIES\-EXCL\-MATCH scan\-type\.
+  - Optimizer change: landing needs the acceptance arm \(M0146\-0178 escalation\)\.
+  - **2026\-10\-15 leading\-prefix half landed** \(design `docs/design/0100\-0149/m0146\-0197\-param\-index\-path\-per\-index\.md`\)\.
+    - `addOneParameterizedIndexPath` builds a path per eligible index \(`eligibleLeadingPrefixIndexes`, rule
+      `leadingPrefixProbeKeys`\); `tryBuildNLI` keeps its single pick\. Test `TestParameterizedPathsCostEveryEligibleIndex`
+      \(old pick: only the large index, 58\.61\)\.
+    - Captures HEAD vs patched \(`analysis/m0146/m0146\-0197/`\): TPC-H 12 → 12, SF0\.25 80 → 80, plan text
+      byte\-identical on both; fire\-set SF1 A/B: no changed query\. Inert today \(C6\), active once two indexes cover
+      a probe\.
+    - Gates: units rc=0, tpch\-spotcheck PASS, tpch\-acceptance\-arm PASS \(23 MATCH \+ Q5 EXPECTED\-ERROR\), sf025
+      PASS=99, fire set PASS\.
+    - Movement: none — plans byte\-identical on both corpora\.
+    - Remaining: the skip\-scan arm \(`pickIndexSkipRun`\) still builds one skip path on one index\.
+  - **2026\-10\-16 skip\-scan half landed — task CLOSED\.** `skipRunFor` \(rule unchanged\), `eligibleSkipRuns`,
+    `addParamSkipPathFor`: a skip path per eligible index, each with its own row/lifetime guards\. Test
+    `TestParameterizedSkipPathsCostEveryEligibleIndex` \(old pick: only the large index, 66\.52\)\.
+    - Captures vs the M0146\-0178 baselines \(`analysis/m0146/m0146\-0197/skip/`\): plan text byte\-identical on TPC-H
+      \(15/22\) and SF0\.25 \(80/99\); fire\-set SF1 A/B no changed query\.
+    - Gates: units rc=0, tpch\-spotcheck PASS, tpch\-acceptance\-arm PASS \(24 MATCH\), sf025 PASS=99, fire set PASS\.
+    - Residual \(ledger\): the legacy `tryBuildNLI` rewrite keeps a single pick\.
+Movement: none — plans byte-identical on TPC-H and SF0.25 (inert on today's corpora)
+- [x] **M0146-0198 — TPC-DS Q43: goopg nested-loops `date_dim` after `store_sales ⋈ store` where PG hash-joins `store` after `store_sales ⋈ date_dim` \(join-method\)**
+  \(filed 2026-10-16 by the M0146-0014 S9 pass, `analysis/m0146/m0146-0014/routing-20261016/ROUTING.md`\)\.
+  Kind: impl
+  Parent: M0146-0014
+  - Census: join\-method is the top actionable category \(3, tied with scan\-type, parameterisation and qual\-placement;
+    differ order breaks the tie\): SF0\.25 Q43, SF1 Q68, TPC-H Q18\. Verdict SHAPE\-DIFF\.
+  - SF0\.25 Q43 \(first divergence depth 6, under Sort\): goopg `Seq Scan on store` estimates 1 row under
+    `s\_gmt\_offset = \-5` where PG estimates 12; goopg joins `store\_sales ⋈ store` first \(18495 rows\) and nested\-loops
+    `date\_dim` \(88 rows out\); PG joins `store\_sales ⋈ date\_dim` first \(Parallel Hash Join, 1110 rows\), then hash\-joins
+    `store` \(1062 rows\)\.
+  - First step: compare the restriction selectivity of `s\_gmt\_offset = \-5` on `store` \(goopg 1 row vs PG 12 of 12\)
+    against PG's `eqsel` / `var\_eq\_const` \(selfuncs\.c\): pg\_stats for `store\.s\_gmt\_offset` on :65438 tpcds025 vs the
+    goopg SF0\.25 clone \(MCV list, n\_distinct, null\_frac\), and the numeric constant's comparison against the MCVs\.
+  - Other join\-method records, possibly other mechanisms: SF1 Q68; TPC-H Q18 \(PG hash\-joins a parallel\-scanned
+    `customer` last, goopg joins `customer` earlier with a serial scan\)\.
+  - Expected instrument: TPC-DS SF0\.25 PLAN\-PARITY match 80 → 81 \(Q43\); CATEGORIES\-EXCL\-MATCH join\-method down\.
+  - Closed 2026\-10\-16: root cause was the MCV compare, not the join search\. `statLiteralEqual` \(`selectivity\.go`\)
+    matched the ANALYZE\-stamped `\-5\.00` against the literal `\-5` byte for byte; `var\_eq\_const` uses `numeric\_eq`\.
+    New `statNumericEqual` compares number\-family values by value\. Design: `docs/design/0100\-0149/m0146\-0198\-mcv\-numeric\-equality\.md`\.
+  Movement: yes — SF0\.25 match 80 → 84 \(Q33, Q43, Q56, Q60\); SF1 67 → 69 \(Q33, Q60\); TPC-H byte\-identical \(15/22\)\.
+    Captures: `analysis/m0146/m0146\-0198/`\. SF1 Q68 and TPC-H Q18 \(other join\-method records\) unmoved — census\.
+- [x] **M0146-0199 — TPC-DS SF1 Q32/Q92: PG memoizes the `date\_dim\_pkey` probe inside SubPlan 1's Nested Loop; goopg probes it bare \(parameterisation\)**
+  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016b/ROUTING\.md`\)\.
+  Kind: impl
+  Parent: M0146-0014
+  - Census at 7eec2fed8: parameterisation is the top actionable category \(3, tied with qual\-placement; differ
+    order breaks the tie\): TPC-H Q2, SF1 Q32, SF1 Q92\. scan\-type \(SF0\.25 Q23, TPC-H Q13/Q16\) re\-routed to the
+    M0146\-0019 owner corpus residual \(goopg corpora carry no visibility map; PG's were autovacuumed\)\.
+  - SF1 Q32 \(verdict SHAPE\-DIFF, first divergence depth 6, under Nested Loop\): PG `Memoize` \(Cache Key
+    `catalog\_sales\_1\.cs\_sold\_date\_sk`, 88 outer rows\) over `Index Scan using date\_dim\_pkey`, Nested Loop 996\.41;
+    goopg the bare Index Scan, 88 × 7\.54 → 1009\.29\. SF1 Q92 has the same shape \(depth 7\)\. Both MATCH at SF0\.25
+    \(`date\_dim` is the outer there, no Memoize\)\.
+  - First step: check whether goopg generates a Memoize candidate for this inner at all, inside the SubPlan's
+    join search \(instrument `addPath`, not the cost function\), then compare `cost\_memoize\_rescan`
+    \(costsize\.c\) inputs — `ndistinct` of `cs\_sold\_date\_sk` over 88 calls, `est\_entries`, hit ratio — with goopg's\.
+  - Other record, possibly another mechanism: TPC-H Q2 \(depth 1 under Sort\)\.
+  - Expected instrument: TPC-DS SF1 PLAN\-PARITY match 69 → 71 \(Q32, Q92\); CATEGORIES\-EXCL\-MATCH parameterisation down\.
+  - Closed 2026\-10\-16: two causes\. \(1\) `memoizeKeyNDistinct` multiplied raw ndistincts with no per\-relation
+    clamp or Yao/Dell'Era restriction term \(`estimate\_num\_groups`, selfuncs\.c:3721\), so 1830 distinct keys over 88
+    calls gave hit ratio 0 \(PG: 86 distinct, ~2%\)\. \(2\) The kept\-sublink rebase clones the SubPlan through
+    `clonePlanReplacingOuter`, which dropped `InnerMemo`; `rebindInnerMemo` rebuilds it \(also in `remapSourceTableIdx`\)\.
+    Design: `docs/design/0100\-0149/m0146\-0199\-memoize\-ndistinct\-restriction\.md`\.
+  Movement: yes — SF1 match 69 → 71 \(Q32, Q92\); SF0\.25 84 and TPC-H 15 byte\-identical\.
+- [x] **M0146-0200 — TPC-H Q21: PG keeps the EC\-derived `orders\.o\_orderkey = l2\.l\_orderkey` as the semi join's Join Filter over a parameterised `l2` probe; goopg drops it \(qual\-placement\)**
+  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016c/ROUTING\.md`\)\.
+  Kind: impl
+  Parent: M0146-0014
+  - Census at 891d2127f: qual\-placement is the top actionable category \(3: TPC-H Q20, Q21, SF1 Q54\); no SF0\.25
+    record in it\. Verdict SHAPE\-DIFF, first divergence depth 3 under Sort; plan shapes otherwise identical\.
+  - PG 18 `create\_nestloop\_path` \(pathnode\.c:2703\) drops a join restrict clause only when its `rinfo\_serial` is
+    one the parameterised inner enforces \(`get\_param\_path\_clause\_serials`, relnode\.c\)\. The inner enforces
+    `l2\.l\_orderkey = l1\.l\_orderkey`; the joinrel's EC clause pairs `orders` with `l2`, a different serial, so PG
+    keeps it as a redundant Join Filter\.
+  - First step: find where goopg removes the joinrel's EC\-derived clauses that a parameterised inner covers \(it
+    likely matches by equivalence class, not by clause identity\) and compare with the serial rule; check the
+    clause `generate\_join\_implied\_equalities` picks for this joinrel \(the outer member it pairs with `l2`\)\.
+  - Other records, possibly other mechanisms: TPC-H Q20 \(join order, `Hash Right Semi Join`\); SF1 Q54 \(Join
+    Filters at different nested\-loop levels\)\.
+  - Expected instrument: TPC-H PLAN\-PARITY match 15 → 16 \(Q21\); CATEGORIES\-EXCL\-MATCH qual\-placement down\.
+  - Closed 2026\-10\-16: goopg reduced one clause per class only at inner joins, `dropRedundantSemiDerived` removed
+    the derived `o\_orderkey = l2\.l\_orderkey` PG picks \(first outer member\), and `ecReduce` was off because the ANTI
+    qual joined the class\. ANTI quals now stay out of the classes \(`buildRestrictInfosExcluding`, `antiRighthands`\),
+    `ecReduce` = `onlySemiOrAntiJoins`, and a SEMI join is reduced before the derived drop\.
+    Design: `docs/design/0100\-0149/m0146\-0200\-semi\-join\-ec\-restrictlist\.md`\.
+  Movement: yes — TPCH match 15 → 16 \(Q21\); SF0\.25 84 and SF1 71 byte\-identical\.
+- [x] **M0146-0201 — TPC-H Q18: PG joins `customer` last by Parallel Hash Join above the `lineitem` probe; goopg hash\-joins it serially before the probe \(join\-method\)**
+  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016d/ROUTING\.md`\)\.
+  Kind: impl
+  Parent: M0146-0014
+  - Census at d1042cfb6: join\-method, sort\-strategy and qual\-placement tie at 2; differ order picks join\-method
+    \(TPC-H Q18, SF1 Q68\)\. Verdict SHAPE\-DIFF \[join\-order, join\-method, scan\-type\], first divergence depth 3 under
+    Gather: PG `Parallel Hash Join` \(customer, Parallel Hash over Parallel Seq Scan, 301873\.25\) | goopg `Nested Loop`
+    \(lineitem probe over a serial Hash Join with `customer`\)\. Totals: PG 404713\.55, goopg 388186\.47\.
+  - First step: price PG's shape in goopg — is `\(orders ⋈ agg\) ⋈ lineitem` then Parallel Hash Join `customer` generated
+    \(instrument `addPath` at the 4\-rel joinrel\), and how does its cost compare with goopg's winner; compare the
+    parallel hash cost terms \(`final\_cost\_hashjoin` with `parallel\_hash`, inner rows / workers\) with PG's\.
+  - Also visible: goopg keeps `Subquery Scan on "ANY\_subquery"` \(PG removes the trivial subquery scan\) and prints an
+    unqualified Sort Key \(rendering\)\.
+  - Other record, possibly another mechanism: SF1 Q68 \(household\_demographics: PG Hash Join, goopg pkey probe; near\-tie\)\.
+  - Expected instrument: TPC-H PLAN\-PARITY match 16 → 17 \(Q18\); CATEGORIES\-EXCL\-MATCH join\-method down\.
+  - Closed 2026\-10\-16: \(1\) `subtreeHasNoParallelHazard` refused `\*SubqueryScan` as unmodelled, so the ANY\_subquery
+    rel was parallel\-unsafe \(DP trace `veto=B2 leaf=other`\) and no joinrel above it had a partial path; it now descends
+    the label\. \(2\) The ANY wrapper's consumption was counted by SourceTableIdx in the body's numbering, colliding
+    with the outer first FROM item; `SubqueryScan\.anyLink` gives it the link's position 0, so it is stripped\.
+    Design: `docs/design/0100\-0149/m0146\-0201\-subqueryscan\-parallel\-safe\-any\-strip\.md`\.
+  Movement: yes — TPCH match 16 → 17 \(Q18\); SF0\.25 84 and SF1 71 byte\-identical\.
+- [x] **M0146-0202 — TPC-H Q9: the FK `lineitem\_partsupp\_fk` join selectivity misses its EC\-matched `l\_suppkey` column, so the lineitem probe is estimated at 39 rows where PG has 116871 \(sort\-strategy\)**
+  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016e/ROUTING\.md`\)\.
+  Kind: impl
+  Parent: M0146-0014
+  - Census at a08d4ceb4: sort\-strategy ties qual\-placement at 2 \(TPC-H Q9, SF1 Q18\); differ order picks it\.
+    Verdict SHAPE\-DIFF, first divergence depth 0: PG `Sort` over `Finalize HashAggregate` \| goopg `GroupAggregate` over
+    `Gather Merge` — downstream of a join estimate 3000x low \(goopg Nested Loop 39 rows from 13034 outer; PG 116871 from
+    15640, about 6M/800k per outer row\)\.
+  - PG: `get\_foreign\_key\_join\_selectivity` \(costsize\.c:5651\) matches FK columns through equivalence classes
+    \(`fkinfo\->eclass\[i\]` against `rinfo\->parent\_ec`, :5718\-5733\), so the applied clause `s\_suppkey = l\_suppkey` of
+    the class \{ps\_suppkey, s\_suppkey, l\_suppkey\} covers the FK's `l\_suppkey` column; selectivity 1/800000\.
+  - goopg: `superkeyJoinSelectivity` \(joinrelsize\.go\) runs over `oneClausePerEquivClass` \(first explicit clause\);
+    `joinKeyPairOf` pairs lineitem with supplier, the FK is not covered, and eqjoinsel multiplies 1/200000 × 1/10000\.
+  - First step: port the EC arm of FK matching — a clause whose class contains both the FK column and its referenced
+    column covers that FK column \(and is consumed\), as `match\_eclasses\_to\_foreign\_key\_col` /
+    `get\_foreign\_key\_join\_selectivity` do; then re\-capture Q9\.
+  - Other record, possibly another mechanism: SF1 Q18 \(PG Sort \| goopg Gather Merge under GroupAggregate\)\.
+  - Expected instrument: TPC-H PLAN\-PARITY match 17 → 18 \(Q9\); CATEGORIES\-EXCL\-MATCH sort\-strategy down\.
+  - Closed 2026\-10\-16: `ecFKPairs` adds equivalence\-class stand\-in pairs owned by the applied clause;
+    `fkCoveringClauses` requires each referencing column equated to its own referenced column \(the old cover test
+    accepted `l\_suppkey = s\_suppkey` toward an FK onto partsupp\)\. Q9's probe now 97734 rows \(PG 116871\)\.
+    Design: `docs/design/0100\-0149/m0146\-0202\-fk\-selectivity\-equivalence\-class\.md`\.
+  Movement: yes — TPCH match 17 → 18 \(Q9\); SF0\.25 84 and SF1 71 byte\-identical\.
+- [x] **M0146-0203 — TPC-H Q20: goopg seq\-scans `supplier` at 100\.00 and applies `n\_name = 'CANADA'` on the Nested Loop over a Memoize'd `nation\_pk` probe, where PG filters `nation` and bitmap\-probes `supplier` \(qual\-placement\)**
+  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016f/ROUTING\.md`\)\.
+  Kind: impl
+  Parent: M0146-0014
+  - Census at 692c9df93: qual\-placement is the top actionable category \(2: TPC-H Q20, SF1 Q54\)\. Verdict SHAPE\-DIFF,
+    first divergence depth 2 under the semi join: PG Nested Loop \(Seq Scan nation Filter n\_name, Bitmap Heap Scan
+    supplier on supplier\_nation\_fkidx\) 252\.34 \| goopg Nested Loop \(Seq Scan supplier, Memoize nation\_pk\) 104\.00 with
+    the nation restriction as the join's Filter\.
+  - Two suspects: \(a\) goopg's `supplier` seq scan costs 100\.00 here but 325\.00 in its own Q9 plan and PG's — no page
+    term, which may be what lets the order win; \(b\) the nation base restriction rides the join instead of the
+    parameterised probe \(PG would print it as the Index Scan's Filter\)\.
+  - First step: trace the supplier leaf's path costs \(DP\_TRACE=1, audit arm `\-queries 20`\) and the nation probe's
+    restriction placement; compare with PG `cost\_seqscan` inputs for supplier\.
+  - Other record, possibly another mechanism: SF1 Q54 \(Join Filters swapped between two nested\-loop levels\)\.
+  - Expected instrument: TPC-H PLAN\-PARITY match 18 → 19 \(Q20\); CATEGORIES\-EXCL\-MATCH qual\-placement down\.
+  - Closed 2026\-10\-16: neither suspect — the search had priced PG's plan cheapest, but the seam declined it
+    \(`residual\-hits\-pad`\): `ps\_availqty > \(SubPlan 1\)`, already in PARAM\_EXEC form from the kept\-sublink rebase,
+    was refused as partsupp's leaf restriction and held above the root over padded semi\-RHS columns; the fallback
+    syntactic plan carried the 100\.00 supplier scan\. `correlatedScalarSublinkBinding` now admits Args/ParParam
+    SubPlans \(off under GOOPG\_SCALAR\_UNNEST\)\.
+    Design: `docs/design/0100\-0149/m0146\-0203\-param\-subplan\-leaf\-restriction\.md`\.
+  Movement: yes — TPCH match 18 → 19 \(Q20\); SF0\.25 84 and SF1 71 byte\-identical\.
+- [x] **M0146-0204 — TPC\-DS SF1 Q68: goopg probes `household\_demographics\_pkey` in a Nested Loop above the `store` join, where PG hash\-joins a 1800\-row seq\-scanned `household\_demographics` below it \(join\-method\)**
+  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016g/ROUTING\.md`\)\.
+  Kind: impl
+  Parent: M0146-0014
+  - Census at 355cf2d1f: five categories tie at 1 actionable record \(join\-method SF1 Q68, parameterisation TPC-H Q2,
+    aggregation SF1 Q45, sort\-strategy SF1 Q18, qual\-placement SF1 Q54\); the differ's category order puts join\-method
+    first\. Verdict SHAPE\-DIFF, first divergence depth 8 under the Nested Loop of the parallel subtree below
+    `Gather Merge`\. SF0\.25 Q68 is MATCH\.
+  - PG: `store\_sales ⋈ date\_dim` \(63104\.18, 687 rows\), then a Hash Join on `ss\_hdemo\_sk` over a Hash on a Seq Scan
+    of `household\_demographics` \(161\.00, 1800 rows\), then `store`, 63291\.35, 157 rows\. goopg: `store\_sales ⋈
+    date\_dim` \(63105\.03, 658 rows\), then `store`, then a Nested Loop probing `household\_demographics\_pkey`,
+    63300\.56, 150 rows\. Row estimates agree at every level, so the difference is in the costs\.
+  - PG's `cost\_hashjoin` arithmetic on goopg's inputs gives about 63294 for the hash\-first order, about 6 below
+    goopg's choice\. Suspects: \(a\) the partial hash join with a serial Hash inner on `household\_demographics` is not
+    generated \(goopg does build one for `store`\); \(b\) it is generated but priced higher, for example by the
+    seq scan's filter cost, the unnarrowed inner width, or the bucket\-size term\.
+  - First step: DP trace of SF1 Q68 \(estimate\-audit arm, `\-queries 68`, on a private clone\); check that the
+    hash\-`household\_demographics` candidate is in the pathlist \(instrument `addPath`\) and compare its cost terms
+    with PG's `final\_cost\_hashjoin`\. The gap is about 0\.01%, so also measure whether the record belongs in the
+    COSTTIE band; if it does, record it as a waived residual instead of changing costs\.
+  - Expected instrument: SF1 PLAN\-PARITY match 71 → 72 \(Q68\); CATEGORIES\-EXCL\-MATCH join\-method down; SF0\.25 Q68 stays
+    MATCH\.
+  - Closed 2026\-10\-16: neither suspect\. The cause is the corpus, not the planner\. Evidence in
+    `analysis/m0146/m0146\-0204/FINDINGS\.md`\.
+    - Both candidates are built, and the hash order was priced \(`join\.hash\.partial` 63301\.26 for
+      `\{ss, dd, hd\}`\)\. It lost only through the `household\_demographics` seq scan, 172 against PG's 161\.00:
+      64 heap blocks against 53\.
+    - goopg's file holds PG's exact tuple layout on 53 pages, plus 11 empty pages left by the COPY bulk extension\.
+      PG's autovacuum truncated that tail \(`lazy\_truncate\_heap`, 11 ≥ 64/16, vacuumlazy\.c:3189\); goopg's corpus
+      has never been vacuumed\.
+    - `VACUUM household\_demographics` on a private clone gives 53 blocks and PG's plan shape\.
+    - Re\-routed to the M0146\-0019 owner corpus\-VACUUM residual\. SF1 `catalog\_page` \(272 vs 242\) has the same cause\.
+    - Premise stale: the record was a corpus\-maintenance residual, not a costing mechanism\.
+    - Found on the way and filed: M0146\-0205 \(COPY in an explicit block survives ROLLBACK, S2\) and M0146\-0206
+      \(VACUUM truncation leaves the VM untruncated and relallvisible above relpages\)\.
+  Movement: none — premise stale: SF1 Q68's record is the M0146\-0019 corpus\-VACUUM residual \(an unvacuumed bulk\-extension tail on household\_demographics\); no planner change\.
+- [ ] **M0146-0205 — WRONG RESULTS: COPY FROM inside an explicit transaction block survives ROLLBACK** \(filed
+  2026\-10\-16 by M0146\-0204; S2\)\. On a fresh goopg server at `7010eab30`, `CREATE TABLE c5\(\.\.\.\); BEGIN; \\copy c5 FROM
+  file \(4000 rows\); ROLLBACK; SELECT count\(\*\) FROM c5` returns 4000\. An inline `COPY c5 FROM STDIN` of 1 row in a second
+  block also survives, giving 4001\. `INSERT` in the same kind of block rolls back correctly\. PG 18\.3 returns 0 both times
+  \(scratch PG on 5545\)\. Ledgered on 2026\-08\-13 under M0132\-S7 \("COPY ignores explicit blocks both protocols"\),
+  with resume point `dispatchCopyViaExecutor`, but never filed\.
+  Kind: impl
+  Parent: M0146-0204
+  - Rank: below item 10 — correctness\-only, no plan instrument \(S7 carve\-out\)\. Owner placement
+    2026\-10\-16: below item 10 CONFIRMED — filed, does not displace parity work\.
+  - First step: `dispatchCopyViaExecutor` / the executor's copy path \(`copy\.go` "always runs in its own auto\-commit
+    transaction"\): when `connTx\.InExplicit\(\)`, join the block's transaction \(`connTx\.Tx\(\)`\) and make the commit
+    sites no\-ops, as the M0132\-S3 in\-block `Execute` did\. Test both protocols and COPY inside a SAVEPOINT\.
+  - Repro: `analysis/m0146/m0146\-0204/repro\-scratch\.sql`\.
+  > \#\# ESCALATION 2026\-10\-16 \(S2\) — M0146\-0205: COPY inside BEGIN … ROLLBACK keeps its rows
+  > Wrong results and loss of atomicity: a client that rolls back a failed load keeps its partial rows\. Filed under
+  > M0146\-0204\. Owner: place it, or confirm below item 10\.
+- [x] **M0146-0206 — VACUUM tail truncation leaves the visibility map untruncated, so relallvisible exceeds relpages; a tail emptied by DELETE is not truncated** \(filed 2026\-10\-16 by M0146\-0204\)\.
+  DONE 2026\-10\-16 \(owner, a181f6bfd\): `VisibilityMap\.TruncateRel` beside `opts\.FSM\.TruncateRel`,
+  `VMTruncateForkForHeap` as the smgr\_redo `SMGR\_TRUNCATE\_VM` arm \(visibilitymap\_prepare\_truncate —
+  tail bits of the last surviving map page cleared, fork truncated, idempotent\), `PageUsedLinePointerCount`
+  \(ItemIdIsUsed\) for lastNonEmpty, reclaimed\-only pages no longer keep the tail\. relallvisible derives from
+  the map so the clamp is automatic\. Tests: VMTruncateRel / VMTruncateForkForHeap /
+  VacuumTailTruncationDropsUnusedTail / VacuumTailTruncationTruncatesVM\. units gate green\.
+  Checked on a scratch goopg server against a scratch PG 18\.3:
+  - COPY 7200 rows, then `VACUUM`: PG gives relpages 53, relallvisible 53; goopg gives 53 and 64\.
+  - goopg's `\_vm` fork still marks blocks 53\-63, which are past the end of the heap, all\-visible and all\-frozen\.
+    PG clears them when it truncates \(`RelationTruncate` → `visibilitymap\_prepare\_truncate`\) and clamps
+    `new\_rel\_allvisible` to `new\_rel\_pages` \(vacuumlazy\.c:904\)\.
+  - Insert 20000 rows, delete 18000, `VACUUM` twice: PG truncates to 59 pages; goopg keeps 589\.
+  - goopg truncates the FSM on this path, but not the VM \(`internal/commands/vacuum/vacuum\.go`, after
+    `pool\.TruncateRelationTail`\)\.
+  - No wrong result was observed: in the probes, re\-extension cleared the stale bits, and the planner clamps
+    `allvisfrac`\. A stale all\-frozen bit on a re\-extended page could still let VACUUM skip that page\.
+  Kind: impl
+  Parent: M0146-0204
+  - Rank: below item 10 — correctness\-only \(S7 carve\-out\)\. It touches the plan instruments only through relpages
+    and relallvisible after the owner's corpus VACUUM \(M0146\-0019\)\.
+  - First step: add `VisibilityMap\.TruncateRel\(rel, nblocks\)`, clearing the bits of blocks ≥ nblocks, beside
+    `opts\.FSM\.TruncateRel`, and on the WAL replay of the truncate record \(smgr\_redo `SMGR\_TRUNCATE\_VM`\)\. Clamp the
+    relallvisible that VACUUM writes\. Then find why `lastNonEmpty` treats a page of LP\_UNUSED items as non\-empty
+    \(PG's `count\_nondeletable\_pages` checks `ItemIdIsUsed`\)\.
+- [x] **M0146-0207 — TPC-H Q2: PG hash\-joins on `\(SubPlan 1\) = partsupp\.ps\_supplycost` as a second hash key with `part` outer; goopg keeps the SubPlan equality as a Join Filter and hashes `part` \(parameterisation\)**
+  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016h/ROUTING\.md`\)\.
+  Kind: impl
+  Parent: M0146-0014
+  - Census `routing\-20261016g`, still fresh at 0d1c2d879; SF1 Q68 was re\-routed by M0146\-0204\. Four categories tie
+    at 1 \(parameterisation TPC-H Q2, aggregation SF1 Q45, sort\-strategy SF1 Q18, qual\-placement SF1 Q54\); the
+    differ's category order puts parameterisation first\. Verdict SHAPE\-DIFF, first divergence at depth 1, the
+    top Hash Join under the Sort\.
+  - PG: `Hash Cond: \(part\.p\_partkey = partsupp\.ps\_partkey\) AND \(\(SubPlan 1\) = partsupp\.ps\_supplycost\)`,
+    outer `Gather` over `part` \(779 rows\), and the 160000\-row `nation ⋈ region ⋈ supplier ⋈ partsupp` hashed;
+    48872\.73\. goopg: `Hash Cond: \(partsupp\.ps\_partkey = part\.p\_partkey\)` plus `Join Filter: \(ps\_supplycost =
+    \(SubPlan 1\)\)`, with `part` hashed; 27264\.24\. The join tree below and the SubPlan body otherwise match\.
+  - Mechanism: SubPlan 1's only outer reference is `part\.p\_partkey`, so pull\_varnos gives the SubPlan relids \{part\}\.
+    The equality is then a hashjoinable join clause \{part\} vs \{partsupp\} \(`check\_hashjoinable`, initsplan\.c:3833\)\.
+    `final\_cost\_hashjoin` charges `hash\_qual\_cost\.per\_tuple`, SubPlan included, per outer row \(costsize\.c:4496\),
+    so `part`\-outer wins\. This is the join\-clause twin of M0146\-0203, which landed the restriction case\.
+  - First step: DP trace of Q2 \(audit arm `\-queries 2`\)\. Check whether the top join's clause list classifies
+    `ps\_supplycost = \(SubPlan 1\)` as a join clause with relids \{part, partsupp\} and whether it is hashjoinable
+    there\. Then check that hash\-path generation \(`hashclauses`\) admits it and that the hash qual cost charges the
+    SubPlan's per\-tuple cost per outer row\. Instrument `addPath` for the `part`\-outer two\-key candidate\.
+  - Expected instrument: TPC-H PLAN\-PARITY match 19 → 20 \(Q2\); CATEGORIES\-EXCL\-MATCH parameterisation down; TPC\-DS
+    SF0\.25 / SF1 byte\-identical or improved \(SubPlan hash keys may recur there\)\.
+  - Closed 2026\-10\-16\. goopg kept every sublink\-bearing equality as a residual \(`exprCarriesSublink`, M0146\-0012a\)\.
+    The SubPlan's cost then rode the few hash matches of an inner\-unique `part` build, so partsupp\-outer won
+    \(27264\.24\)\. A PG `\-DOPTIMIZER\_DEBUG` build keeps only the part\-outer HashPath \(47670\.17\) at the top
+    joinrel: PG prices the SubPlan inside `hash\_qual\_cost`, per outer row \(costsize\.c:4458/4475/4497\)\.
+    - The PARAM\_EXEC SubPlan equality is now a hash\-only key: `restrictInfo\.subplanKey`,
+      `paramExecScalarSublinksOnly`\.
+    - It is priced through `qualEvalOps`' sublink pricing\.
+    - It is published through `hashKeyExprSide`, which is `exprSideUnder` with `scopeIgnore`\.
+    - The merge arms and the parameterised\-index arms skip it \(ledgered\)\.
+    - Design: `docs/design/0100\-0149/m0146\-0207\-subplan\-equality\-hash\-key\.md`\.
+    - Q2's cost gap \(50310\.96 vs PG 48872\.73\) is the `part` estimate, 899 vs 779 \(ledgered\)\.
+    - Gates: units rc=0, tpch\-spotcheck PASS \(Q12=2, Q13=35\), tpch\-acceptance\-arm PASS \(24 MATCH, Q2 469 rows\),
+      tpcds\-sf025 PASS=99 \(plan shapes 99 same\), tpcds\-fireset PASS \(no changed plan on SF0\.25 or SF1\), ea\-ratchet
+      PASS\.
+  Movement: yes — TPC\-H PLAN\-PARITY match 19 → 20 \(Q2\); CATEGORIES\-EXCL\-MATCH join\-order 1 → 0, parameterisation 1 → 0; SF0\.25 84 and SF1 71 unchanged\.
+- [x] **M0146-0208 — TPC\-DS Q45: goopg estimates the OR\-with\-hashed\-SubPlan Join Filter at 0\.75 where PG has 0\.52, so it plans a partial \(Finalize\) GroupAggregate where PG plans a plain GroupAggregate over Sort over Gather \(aggregation\-strategy\)**
+  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016i/ROUTING\.md`\)\.
+  Kind: impl
+  Parent: M0146-0014
+  - Census at 6c0d1a3ac: aggregation\-strategy is the top actionable category \(2: SF0\.25 Q45, SF1 Q45\); sort\-strategy
+    SF1 Q18 and qual\-placement SF1 Q54 have 1 each\. Verdict SHAPE\-DIFF, first divergence depth 1 under the Limit: PG
+    `GroupAggregate` \| goopg `Finalize GroupAggregate`\. SF0\.25 is the primary record \(S9\(3\)\)\. Its 2026\-10\-13 COSTTIE
+    waiver was measured on a different record \(sort\-strategy, depth 2\), so it no longer applies\.
+  - Estimate: the Nested Loop's Join Filter is `substr\(ca\_zip, 1, 5\) = ANY \('\{\.\.\.\}'\) OR ANY \(i\_item\_id =
+    \(hashed SubPlan 1\)\.col1\)`\. PG keeps 0\.53 of the rows at SF0\.25 \(95 → 50\) and 0\.524 at SF1 \(292 → 153\)\.
+    goopg keeps 0\.75 \(91 → 68\) and 0\.749 \(283 → 212\)\. The larger group input makes goopg's partial aggregation the
+    cheaper plan\.
+  - PG's mechanism: the hashed SubPlan arm has no estimator\. It falls to `boolvarsel`'s default of 0\.5
+    \(clausesel\.c:956\)\. The OR is s1 \+ s2 − s1·s2 = 0\.524, so the `substr\(\.\.\.\) = ANY` arm is about 0\.048 \(an
+    expression with no statistics; scalararraysel over 9 constants\)\.
+  - First step: compute goopg's selectivity of each OR arm for this clause \(clauseSelectivity / the join\-clause
+    path, joinselectivity\.go\), and find which arm departs from PG's 0\.048 / 0\.5\. Then port the PG arm\.
+  - Expected instrument: TPC\-DS SF0\.25 PLAN\-PARITY match 84 → 85 and SF1 71 → 72 \(Q45\); CATEGORIES\-EXCL\-MATCH
+    aggregation\-strategy down\.
+  - Closed 2026\-10\-16: the substr arm was the departing one\. `orInListSelectivity` priced an OR arm's IN\-list only
+    over a bare column and declined `substr\(ca\_zip, 1, 5\)` to the whole\-OR 0\.5, so 0\.5 \+ 0\.5 − 0\.25 = 0\.75\.
+    - `orInListExprSelectivity` prices a single\-relation expression operand through the restriction sibling
+      `inListExprSelectivity`: 1/200 per element, the disjoint sum 9 × 0\.005\. The OR becomes 0\.5225, PG's figure\.
+    - Design: `docs/design/0100\-0149/m0146\-0208\-or\-inlist\-expression\-selectivity\.md`\.
+    - Q15 also changed plan and stays MATCH \(its estimate is now 55 rows, PG 54\)\.
+    - Gates: units rc=0, tpch\-spotcheck PASS, tpch\-acceptance\-arm PASS \(24 MATCH\), tpcds\-sf025 PASS=99 \(Q15/Q45
+      ck\-verified\), tpcds\-fireset PASS \(fires Q15 Q45, introduced=none\), ea\-ratchet PASS; TPC\-H plan text
+      byte\-identical\.
+  Movement: yes — TPC\-DS SF0\.25 PLAN\-PARITY match 84 → 85, SF1 71 → 72 \(Q45\); CATEGORIES\-EXCL\-MATCH aggregation\-strategy SF0\.25 1 → 0, SF1 6 → 5\.
+- [x] **M0146-0209 — TPC\-DS SF1 Q18: goopg plans a Gather Merge over per\-worker Sorts below the grouping\-sets GroupAggregate, where PG plans a Sort over a Gather \(sort\-strategy\)**
+  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016j/ROUTING\.md`\)\.
+  Kind: impl
+  Parent: M0146-0014
+  - Census at 4a75cefbb: sort\-strategy and qual\-placement tie at 1 \(SF1 Q18, SF1 Q54\); the differ's order puts
+    sort\-strategy first\. Verdict SHAPE\-DIFF, first divergence at depth 3 under the GroupAggregate: PG `Sort`
+    \(46169\.49\) over `Gather` \(46167\.84, 53 rows\) \| goopg `Gather Merge` \(46015\.57, 49 rows\)\. SF0\.25 Q18 is MATCH\.
+  - Near tie: goopg's own Gather would cost 45009\.43 \+ 1000 \+ 0\.1 × 49 = 46014\.33, plus a sort of 49 rows, against
+    Gather Merge's 46015\.57\. That is inside add\_path's fuzz\. Upstream, the estimates also differ: `d\_year = 2001`
+    gives 214 rows per worker vs PG's 252, and `catalog\_sales ⋈ date\_dim` 1788 vs 2105\.
+  - First step: DP/path trace of SF1 Q18 on a private clone\. Instrument `addPath` for both the Gather\+Sort and the
+    Gather Merge candidates at the grouping input, and compare with PG's `cost\_gather\_merge` / `cost\_sort` inputs
+    \(the PG debug build, tmp/pgdbg\)\. Then decide between a COSTTIE residual \(record and waive\), a stats\-sample
+    difference \(STALE\-SF1 / estimate\), or a costing defect to port\.
+  - Expected instrument: TPC\-DS SF1 PLAN\-PARITY match 72 → 73 \(Q18\); CATEGORIES\-EXCL\-MATCH sort\-strategy down\.
+  - Closed 2026\-10\-16: a COSTTIE residual, not a costing defect\. Evidence in `analysis/m0146/m0146\-0209/FINDINGS\.md`\.
+    - A PG debug build with probes shows PG builds the Gather Merge \(45984\.01\), cheaper than Sort\-over\-Gather
+      \(45984\.22\)\. `add\_path` rejects it because it is fuzzily equal \(ratio 1\.00973\) to a serial sorted path \(46431\.42\),
+      and the tie\-break prefers the parallel\-safe incumbent\.
+    - goopg has the same candidates and the same tie\-break \(path\.go:1205\)\. Its serial path sits 1\.154% above the
+      GM, so both survive and the GM wins\.
+    - Part of the gap is the M0146\-0019 corpus residual: relallvisible is 0, so the cd2 index\-only probe costs 2\.67 vs
+      PG's 0\.88\. VACUUM on a private clone brings the ratio to 1\.01007, still about 3 cost units outside the fuzz\.
+    - The rest is ANALYZE\-sample noise \(rows: goopg 49, reference PG 53, a freshly analysed PG 45\)\.
+    - Premise stale: the record is a fuzz\-boundary tie, not a mechanism to port\.
+  Movement: none — premise stale: SF1 Q18 is a COSTTIE residual \(add\_path fuzz boundary, 0\.007% after the M0146\-0019 corpus VACUUM\); goopg's paths and add\_path tie\-break match PG's\.
 - [x] **M0146-0210 — TPC\-DS SF1 Q54: goopg's semi\-join Unique estimates 1 row from a 2\-row input, and the join order above it differs from PG's \(qual\-placement\)**
   \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016k/ROUTING\.md`\)\.
   Kind: impl
@@ -9251,451 +9745,6 @@ Movement: yes — TPCH match 12→15; CATEGORIES-EXCL-MATCH scan-type 8→4
   Movement: none — instrument artefact: the corpus index was insert\-built by the replay, and the plan follows PG's
   once it is rebuilt \(clone\-verified\).
   - Expected instrument: TPC\-H PLAN\-PARITY match 21 → 22.
-- [x] **M0146-0209 — TPC\-DS SF1 Q18: goopg plans a Gather Merge over per\-worker Sorts below the grouping\-sets GroupAggregate, where PG plans a Sort over a Gather \(sort\-strategy\)**
-  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016j/ROUTING\.md`\)\.
-  Kind: impl
-  Parent: M0146-0014
-  - Census at 4a75cefbb: sort\-strategy and qual\-placement tie at 1 \(SF1 Q18, SF1 Q54\); the differ's order puts
-    sort\-strategy first\. Verdict SHAPE\-DIFF, first divergence at depth 3 under the GroupAggregate: PG `Sort`
-    \(46169\.49\) over `Gather` \(46167\.84, 53 rows\) \| goopg `Gather Merge` \(46015\.57, 49 rows\)\. SF0\.25 Q18 is MATCH\.
-  - Near tie: goopg's own Gather would cost 45009\.43 \+ 1000 \+ 0\.1 × 49 = 46014\.33, plus a sort of 49 rows, against
-    Gather Merge's 46015\.57\. That is inside add\_path's fuzz\. Upstream, the estimates also differ: `d\_year = 2001`
-    gives 214 rows per worker vs PG's 252, and `catalog\_sales ⋈ date\_dim` 1788 vs 2105\.
-  - First step: DP/path trace of SF1 Q18 on a private clone\. Instrument `addPath` for both the Gather\+Sort and the
-    Gather Merge candidates at the grouping input, and compare with PG's `cost\_gather\_merge` / `cost\_sort` inputs
-    \(the PG debug build, tmp/pgdbg\)\. Then decide between a COSTTIE residual \(record and waive\), a stats\-sample
-    difference \(STALE\-SF1 / estimate\), or a costing defect to port\.
-  - Expected instrument: TPC\-DS SF1 PLAN\-PARITY match 72 → 73 \(Q18\); CATEGORIES\-EXCL\-MATCH sort\-strategy down\.
-  - Closed 2026\-10\-16: a COSTTIE residual, not a costing defect\. Evidence in `analysis/m0146/m0146\-0209/FINDINGS\.md`\.
-    - A PG debug build with probes shows PG builds the Gather Merge \(45984\.01\), cheaper than Sort\-over\-Gather
-      \(45984\.22\)\. `add\_path` rejects it because it is fuzzily equal \(ratio 1\.00973\) to a serial sorted path \(46431\.42\),
-      and the tie\-break prefers the parallel\-safe incumbent\.
-    - goopg has the same candidates and the same tie\-break \(path\.go:1205\)\. Its serial path sits 1\.154% above the
-      GM, so both survive and the GM wins\.
-    - Part of the gap is the M0146\-0019 corpus residual: relallvisible is 0, so the cd2 index\-only probe costs 2\.67 vs
-      PG's 0\.88\. VACUUM on a private clone brings the ratio to 1\.01007, still about 3 cost units outside the fuzz\.
-    - The rest is ANALYZE\-sample noise \(rows: goopg 49, reference PG 53, a freshly analysed PG 45\)\.
-    - Premise stale: the record is a fuzz\-boundary tie, not a mechanism to port\.
-  Movement: none — premise stale: SF1 Q18 is a COSTTIE residual \(add\_path fuzz boundary, 0\.007% after the M0146\-0019 corpus VACUUM\); goopg's paths and add\_path tie\-break match PG's\.
-- [x] **M0146-0208 — TPC\-DS Q45: goopg estimates the OR\-with\-hashed\-SubPlan Join Filter at 0\.75 where PG has 0\.52, so it plans a partial \(Finalize\) GroupAggregate where PG plans a plain GroupAggregate over Sort over Gather \(aggregation\-strategy\)**
-  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016i/ROUTING\.md`\)\.
-  Kind: impl
-  Parent: M0146-0014
-  - Census at 6c0d1a3ac: aggregation\-strategy is the top actionable category \(2: SF0\.25 Q45, SF1 Q45\); sort\-strategy
-    SF1 Q18 and qual\-placement SF1 Q54 have 1 each\. Verdict SHAPE\-DIFF, first divergence depth 1 under the Limit: PG
-    `GroupAggregate` \| goopg `Finalize GroupAggregate`\. SF0\.25 is the primary record \(S9\(3\)\)\. Its 2026\-10\-13 COSTTIE
-    waiver was measured on a different record \(sort\-strategy, depth 2\), so it no longer applies\.
-  - Estimate: the Nested Loop's Join Filter is `substr\(ca\_zip, 1, 5\) = ANY \('\{\.\.\.\}'\) OR ANY \(i\_item\_id =
-    \(hashed SubPlan 1\)\.col1\)`\. PG keeps 0\.53 of the rows at SF0\.25 \(95 → 50\) and 0\.524 at SF1 \(292 → 153\)\.
-    goopg keeps 0\.75 \(91 → 68\) and 0\.749 \(283 → 212\)\. The larger group input makes goopg's partial aggregation the
-    cheaper plan\.
-  - PG's mechanism: the hashed SubPlan arm has no estimator\. It falls to `boolvarsel`'s default of 0\.5
-    \(clausesel\.c:956\)\. The OR is s1 \+ s2 − s1·s2 = 0\.524, so the `substr\(\.\.\.\) = ANY` arm is about 0\.048 \(an
-    expression with no statistics; scalararraysel over 9 constants\)\.
-  - First step: compute goopg's selectivity of each OR arm for this clause \(clauseSelectivity / the join\-clause
-    path, joinselectivity\.go\), and find which arm departs from PG's 0\.048 / 0\.5\. Then port the PG arm\.
-  - Expected instrument: TPC\-DS SF0\.25 PLAN\-PARITY match 84 → 85 and SF1 71 → 72 \(Q45\); CATEGORIES\-EXCL\-MATCH
-    aggregation\-strategy down\.
-  - Closed 2026\-10\-16: the substr arm was the departing one\. `orInListSelectivity` priced an OR arm's IN\-list only
-    over a bare column and declined `substr\(ca\_zip, 1, 5\)` to the whole\-OR 0\.5, so 0\.5 \+ 0\.5 − 0\.25 = 0\.75\.
-    - `orInListExprSelectivity` prices a single\-relation expression operand through the restriction sibling
-      `inListExprSelectivity`: 1/200 per element, the disjoint sum 9 × 0\.005\. The OR becomes 0\.5225, PG's figure\.
-    - Design: `docs/design/0100\-0149/m0146\-0208\-or\-inlist\-expression\-selectivity\.md`\.
-    - Q15 also changed plan and stays MATCH \(its estimate is now 55 rows, PG 54\)\.
-    - Gates: units rc=0, tpch\-spotcheck PASS, tpch\-acceptance\-arm PASS \(24 MATCH\), tpcds\-sf025 PASS=99 \(Q15/Q45
-      ck\-verified\), tpcds\-fireset PASS \(fires Q15 Q45, introduced=none\), ea\-ratchet PASS; TPC\-H plan text
-      byte\-identical\.
-  Movement: yes — TPC\-DS SF0\.25 PLAN\-PARITY match 84 → 85, SF1 71 → 72 \(Q45\); CATEGORIES\-EXCL\-MATCH aggregation\-strategy SF0\.25 1 → 0, SF1 6 → 5\.
-- [x] **M0146-0207 — TPC-H Q2: PG hash\-joins on `\(SubPlan 1\) = partsupp\.ps\_supplycost` as a second hash key with `part` outer; goopg keeps the SubPlan equality as a Join Filter and hashes `part` \(parameterisation\)**
-  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016h/ROUTING\.md`\)\.
-  Kind: impl
-  Parent: M0146-0014
-  - Census `routing\-20261016g`, still fresh at 0d1c2d879; SF1 Q68 was re\-routed by M0146\-0204\. Four categories tie
-    at 1 \(parameterisation TPC-H Q2, aggregation SF1 Q45, sort\-strategy SF1 Q18, qual\-placement SF1 Q54\); the
-    differ's category order puts parameterisation first\. Verdict SHAPE\-DIFF, first divergence at depth 1, the
-    top Hash Join under the Sort\.
-  - PG: `Hash Cond: \(part\.p\_partkey = partsupp\.ps\_partkey\) AND \(\(SubPlan 1\) = partsupp\.ps\_supplycost\)`,
-    outer `Gather` over `part` \(779 rows\), and the 160000\-row `nation ⋈ region ⋈ supplier ⋈ partsupp` hashed;
-    48872\.73\. goopg: `Hash Cond: \(partsupp\.ps\_partkey = part\.p\_partkey\)` plus `Join Filter: \(ps\_supplycost =
-    \(SubPlan 1\)\)`, with `part` hashed; 27264\.24\. The join tree below and the SubPlan body otherwise match\.
-  - Mechanism: SubPlan 1's only outer reference is `part\.p\_partkey`, so pull\_varnos gives the SubPlan relids \{part\}\.
-    The equality is then a hashjoinable join clause \{part\} vs \{partsupp\} \(`check\_hashjoinable`, initsplan\.c:3833\)\.
-    `final\_cost\_hashjoin` charges `hash\_qual\_cost\.per\_tuple`, SubPlan included, per outer row \(costsize\.c:4496\),
-    so `part`\-outer wins\. This is the join\-clause twin of M0146\-0203, which landed the restriction case\.
-  - First step: DP trace of Q2 \(audit arm `\-queries 2`\)\. Check whether the top join's clause list classifies
-    `ps\_supplycost = \(SubPlan 1\)` as a join clause with relids \{part, partsupp\} and whether it is hashjoinable
-    there\. Then check that hash\-path generation \(`hashclauses`\) admits it and that the hash qual cost charges the
-    SubPlan's per\-tuple cost per outer row\. Instrument `addPath` for the `part`\-outer two\-key candidate\.
-  - Expected instrument: TPC-H PLAN\-PARITY match 19 → 20 \(Q2\); CATEGORIES\-EXCL\-MATCH parameterisation down; TPC\-DS
-    SF0\.25 / SF1 byte\-identical or improved \(SubPlan hash keys may recur there\)\.
-  - Closed 2026\-10\-16\. goopg kept every sublink\-bearing equality as a residual \(`exprCarriesSublink`, M0146\-0012a\)\.
-    The SubPlan's cost then rode the few hash matches of an inner\-unique `part` build, so partsupp\-outer won
-    \(27264\.24\)\. A PG `\-DOPTIMIZER\_DEBUG` build keeps only the part\-outer HashPath \(47670\.17\) at the top
-    joinrel: PG prices the SubPlan inside `hash\_qual\_cost`, per outer row \(costsize\.c:4458/4475/4497\)\.
-    - The PARAM\_EXEC SubPlan equality is now a hash\-only key: `restrictInfo\.subplanKey`,
-      `paramExecScalarSublinksOnly`\.
-    - It is priced through `qualEvalOps`' sublink pricing\.
-    - It is published through `hashKeyExprSide`, which is `exprSideUnder` with `scopeIgnore`\.
-    - The merge arms and the parameterised\-index arms skip it \(ledgered\)\.
-    - Design: `docs/design/0100\-0149/m0146\-0207\-subplan\-equality\-hash\-key\.md`\.
-    - Q2's cost gap \(50310\.96 vs PG 48872\.73\) is the `part` estimate, 899 vs 779 \(ledgered\)\.
-    - Gates: units rc=0, tpch\-spotcheck PASS \(Q12=2, Q13=35\), tpch\-acceptance\-arm PASS \(24 MATCH, Q2 469 rows\),
-      tpcds\-sf025 PASS=99 \(plan shapes 99 same\), tpcds\-fireset PASS \(no changed plan on SF0\.25 or SF1\), ea\-ratchet
-      PASS\.
-  Movement: yes — TPC\-H PLAN\-PARITY match 19 → 20 \(Q2\); CATEGORIES\-EXCL\-MATCH join\-order 1 → 0, parameterisation 1 → 0; SF0\.25 84 and SF1 71 unchanged\.
-- [ ] **M0146-0205 — WRONG RESULTS: COPY FROM inside an explicit transaction block survives ROLLBACK** \(filed
-  2026\-10\-16 by M0146\-0204; S2\)\. On a fresh goopg server at `7010eab30`, `CREATE TABLE c5\(\.\.\.\); BEGIN; \\copy c5 FROM
-  file \(4000 rows\); ROLLBACK; SELECT count\(\*\) FROM c5` returns 4000\. An inline `COPY c5 FROM STDIN` of 1 row in a second
-  block also survives, giving 4001\. `INSERT` in the same kind of block rolls back correctly\. PG 18\.3 returns 0 both times
-  \(scratch PG on 5545\)\. Ledgered on 2026\-08\-13 under M0132\-S7 \("COPY ignores explicit blocks both protocols"\),
-  with resume point `dispatchCopyViaExecutor`, but never filed\.
-  Kind: impl
-  Parent: M0146-0204
-  - Rank: below item 10 — correctness\-only, no plan instrument \(S7 carve\-out\)\. Owner placement
-    2026\-10\-16: below item 10 CONFIRMED — filed, does not displace parity work\.
-  - First step: `dispatchCopyViaExecutor` / the executor's copy path \(`copy\.go` "always runs in its own auto\-commit
-    transaction"\): when `connTx\.InExplicit\(\)`, join the block's transaction \(`connTx\.Tx\(\)`\) and make the commit
-    sites no\-ops, as the M0132\-S3 in\-block `Execute` did\. Test both protocols and COPY inside a SAVEPOINT\.
-  - Repro: `analysis/m0146/m0146\-0204/repro\-scratch\.sql`\.
-  > \#\# ESCALATION 2026\-10\-16 \(S2\) — M0146\-0205: COPY inside BEGIN … ROLLBACK keeps its rows
-  > Wrong results and loss of atomicity: a client that rolls back a failed load keeps its partial rows\. Filed under
-  > M0146\-0204\. Owner: place it, or confirm below item 10\.
-- [ ] **M0146-0243 — Incremental Sort path counts `enable_sort` in `DisabledNodes`; PG's does not** \(filed 2026\-10\-27
-  by M0147\-0043\)\. `incrementalSortPathWithGroups` \(`internal/optimizer/incrementalsortpaths.go`\) sets
-  `DisabledNodes: disabledNodesFor\(\!cp\.enableSort, sub\)` and its comment says cost\_incremental\_sort folds
-  enable\_sort in via cost\_sort\. It does not: PG 18\.3 `cost_incremental_sort` asserts `enable_incremental_sort`
-  and sets `path\->disabled_nodes = input_disabled_nodes` \(`postgres/src/backend/optimizer/path/costsize.c:2123\-2125`\);
-  only `cost_sort` adds `enable_sort ? 0 : 1` \(:2162\)\. With `enable_sort=off` goopg disables an Incremental Sort that
-  PG would keep, so the ORDERED tournament can pick a different arm\.
-  Kind: impl
-  Parent: none
-  - Rank: below item 10 — no TPC\-H/TPC\-DS query diverges at default GUCs \(the census runs with enable\_sort on\)
-    \(S7 carve\-out\)\.
-  - First step: set `DisabledNodes` to the input's own count \(`sub\.DisabledNodes`\), fix the comment, and pin it with
-    a unit test that plans the ORDERED rel under `enable_sort=off` and expects the Incremental Sort to keep zero
-    disabled nodes; cross\-check one `SET enable_sort = off` EXPLAIN against a scratch PG\.
-- [x] **M0146-0206 — VACUUM tail truncation leaves the visibility map untruncated, so relallvisible exceeds relpages; a tail emptied by DELETE is not truncated** \(filed 2026\-10\-16 by M0146\-0204\)\.
-  DONE 2026\-10\-16 \(owner, a181f6bfd\): `VisibilityMap\.TruncateRel` beside `opts\.FSM\.TruncateRel`,
-  `VMTruncateForkForHeap` as the smgr\_redo `SMGR\_TRUNCATE\_VM` arm \(visibilitymap\_prepare\_truncate —
-  tail bits of the last surviving map page cleared, fork truncated, idempotent\), `PageUsedLinePointerCount`
-  \(ItemIdIsUsed\) for lastNonEmpty, reclaimed\-only pages no longer keep the tail\. relallvisible derives from
-  the map so the clamp is automatic\. Tests: VMTruncateRel / VMTruncateForkForHeap /
-  VacuumTailTruncationDropsUnusedTail / VacuumTailTruncationTruncatesVM\. units gate green\.
-  Checked on a scratch goopg server against a scratch PG 18\.3:
-  - COPY 7200 rows, then `VACUUM`: PG gives relpages 53, relallvisible 53; goopg gives 53 and 64\.
-  - goopg's `\_vm` fork still marks blocks 53\-63, which are past the end of the heap, all\-visible and all\-frozen\.
-    PG clears them when it truncates \(`RelationTruncate` → `visibilitymap\_prepare\_truncate`\) and clamps
-    `new\_rel\_allvisible` to `new\_rel\_pages` \(vacuumlazy\.c:904\)\.
-  - Insert 20000 rows, delete 18000, `VACUUM` twice: PG truncates to 59 pages; goopg keeps 589\.
-  - goopg truncates the FSM on this path, but not the VM \(`internal/commands/vacuum/vacuum\.go`, after
-    `pool\.TruncateRelationTail`\)\.
-  - No wrong result was observed: in the probes, re\-extension cleared the stale bits, and the planner clamps
-    `allvisfrac`\. A stale all\-frozen bit on a re\-extended page could still let VACUUM skip that page\.
-  Kind: impl
-  Parent: M0146-0204
-  - Rank: below item 10 — correctness\-only \(S7 carve\-out\)\. It touches the plan instruments only through relpages
-    and relallvisible after the owner's corpus VACUUM \(M0146\-0019\)\.
-  - First step: add `VisibilityMap\.TruncateRel\(rel, nblocks\)`, clearing the bits of blocks ≥ nblocks, beside
-    `opts\.FSM\.TruncateRel`, and on the WAL replay of the truncate record \(smgr\_redo `SMGR\_TRUNCATE\_VM`\)\. Clamp the
-    relallvisible that VACUUM writes\. Then find why `lastNonEmpty` treats a page of LP\_UNUSED items as non\-empty
-    \(PG's `count\_nondeletable\_pages` checks `ItemIdIsUsed`\)\.
-- [x] **M0146-0204 — TPC\-DS SF1 Q68: goopg probes `household\_demographics\_pkey` in a Nested Loop above the `store` join, where PG hash\-joins a 1800\-row seq\-scanned `household\_demographics` below it \(join\-method\)**
-  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016g/ROUTING\.md`\)\.
-  Kind: impl
-  Parent: M0146-0014
-  - Census at 355cf2d1f: five categories tie at 1 actionable record \(join\-method SF1 Q68, parameterisation TPC-H Q2,
-    aggregation SF1 Q45, sort\-strategy SF1 Q18, qual\-placement SF1 Q54\); the differ's category order puts join\-method
-    first\. Verdict SHAPE\-DIFF, first divergence depth 8 under the Nested Loop of the parallel subtree below
-    `Gather Merge`\. SF0\.25 Q68 is MATCH\.
-  - PG: `store\_sales ⋈ date\_dim` \(63104\.18, 687 rows\), then a Hash Join on `ss\_hdemo\_sk` over a Hash on a Seq Scan
-    of `household\_demographics` \(161\.00, 1800 rows\), then `store`, 63291\.35, 157 rows\. goopg: `store\_sales ⋈
-    date\_dim` \(63105\.03, 658 rows\), then `store`, then a Nested Loop probing `household\_demographics\_pkey`,
-    63300\.56, 150 rows\. Row estimates agree at every level, so the difference is in the costs\.
-  - PG's `cost\_hashjoin` arithmetic on goopg's inputs gives about 63294 for the hash\-first order, about 6 below
-    goopg's choice\. Suspects: \(a\) the partial hash join with a serial Hash inner on `household\_demographics` is not
-    generated \(goopg does build one for `store`\); \(b\) it is generated but priced higher, for example by the
-    seq scan's filter cost, the unnarrowed inner width, or the bucket\-size term\.
-  - First step: DP trace of SF1 Q68 \(estimate\-audit arm, `\-queries 68`, on a private clone\); check that the
-    hash\-`household\_demographics` candidate is in the pathlist \(instrument `addPath`\) and compare its cost terms
-    with PG's `final\_cost\_hashjoin`\. The gap is about 0\.01%, so also measure whether the record belongs in the
-    COSTTIE band; if it does, record it as a waived residual instead of changing costs\.
-  - Expected instrument: SF1 PLAN\-PARITY match 71 → 72 \(Q68\); CATEGORIES\-EXCL\-MATCH join\-method down; SF0\.25 Q68 stays
-    MATCH\.
-  - Closed 2026\-10\-16: neither suspect\. The cause is the corpus, not the planner\. Evidence in
-    `analysis/m0146/m0146\-0204/FINDINGS\.md`\.
-    - Both candidates are built, and the hash order was priced \(`join\.hash\.partial` 63301\.26 for
-      `\{ss, dd, hd\}`\)\. It lost only through the `household\_demographics` seq scan, 172 against PG's 161\.00:
-      64 heap blocks against 53\.
-    - goopg's file holds PG's exact tuple layout on 53 pages, plus 11 empty pages left by the COPY bulk extension\.
-      PG's autovacuum truncated that tail \(`lazy\_truncate\_heap`, 11 ≥ 64/16, vacuumlazy\.c:3189\); goopg's corpus
-      has never been vacuumed\.
-    - `VACUUM household\_demographics` on a private clone gives 53 blocks and PG's plan shape\.
-    - Re\-routed to the M0146\-0019 owner corpus\-VACUUM residual\. SF1 `catalog\_page` \(272 vs 242\) has the same cause\.
-    - Premise stale: the record was a corpus\-maintenance residual, not a costing mechanism\.
-    - Found on the way and filed: M0146\-0205 \(COPY in an explicit block survives ROLLBACK, S2\) and M0146\-0206
-      \(VACUUM truncation leaves the VM untruncated and relallvisible above relpages\)\.
-  Movement: none — premise stale: SF1 Q68's record is the M0146\-0019 corpus\-VACUUM residual \(an unvacuumed bulk\-extension tail on household\_demographics\); no planner change\.
-- [x] **M0146-0203 — TPC-H Q20: goopg seq\-scans `supplier` at 100\.00 and applies `n\_name = 'CANADA'` on the Nested Loop over a Memoize'd `nation\_pk` probe, where PG filters `nation` and bitmap\-probes `supplier` \(qual\-placement\)**
-  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016f/ROUTING\.md`\)\.
-  Kind: impl
-  Parent: M0146-0014
-  - Census at 692c9df93: qual\-placement is the top actionable category \(2: TPC-H Q20, SF1 Q54\)\. Verdict SHAPE\-DIFF,
-    first divergence depth 2 under the semi join: PG Nested Loop \(Seq Scan nation Filter n\_name, Bitmap Heap Scan
-    supplier on supplier\_nation\_fkidx\) 252\.34 \| goopg Nested Loop \(Seq Scan supplier, Memoize nation\_pk\) 104\.00 with
-    the nation restriction as the join's Filter\.
-  - Two suspects: \(a\) goopg's `supplier` seq scan costs 100\.00 here but 325\.00 in its own Q9 plan and PG's — no page
-    term, which may be what lets the order win; \(b\) the nation base restriction rides the join instead of the
-    parameterised probe \(PG would print it as the Index Scan's Filter\)\.
-  - First step: trace the supplier leaf's path costs \(DP\_TRACE=1, audit arm `\-queries 20`\) and the nation probe's
-    restriction placement; compare with PG `cost\_seqscan` inputs for supplier\.
-  - Other record, possibly another mechanism: SF1 Q54 \(Join Filters swapped between two nested\-loop levels\)\.
-  - Expected instrument: TPC-H PLAN\-PARITY match 18 → 19 \(Q20\); CATEGORIES\-EXCL\-MATCH qual\-placement down\.
-  - Closed 2026\-10\-16: neither suspect — the search had priced PG's plan cheapest, but the seam declined it
-    \(`residual\-hits\-pad`\): `ps\_availqty > \(SubPlan 1\)`, already in PARAM\_EXEC form from the kept\-sublink rebase,
-    was refused as partsupp's leaf restriction and held above the root over padded semi\-RHS columns; the fallback
-    syntactic plan carried the 100\.00 supplier scan\. `correlatedScalarSublinkBinding` now admits Args/ParParam
-    SubPlans \(off under GOOPG\_SCALAR\_UNNEST\)\.
-    Design: `docs/design/0100\-0149/m0146\-0203\-param\-subplan\-leaf\-restriction\.md`\.
-  Movement: yes — TPCH match 18 → 19 \(Q20\); SF0\.25 84 and SF1 71 byte\-identical\.
-- [x] **M0146-0202 — TPC-H Q9: the FK `lineitem\_partsupp\_fk` join selectivity misses its EC\-matched `l\_suppkey` column, so the lineitem probe is estimated at 39 rows where PG has 116871 \(sort\-strategy\)**
-  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016e/ROUTING\.md`\)\.
-  Kind: impl
-  Parent: M0146-0014
-  - Census at a08d4ceb4: sort\-strategy ties qual\-placement at 2 \(TPC-H Q9, SF1 Q18\); differ order picks it\.
-    Verdict SHAPE\-DIFF, first divergence depth 0: PG `Sort` over `Finalize HashAggregate` \| goopg `GroupAggregate` over
-    `Gather Merge` — downstream of a join estimate 3000x low \(goopg Nested Loop 39 rows from 13034 outer; PG 116871 from
-    15640, about 6M/800k per outer row\)\.
-  - PG: `get\_foreign\_key\_join\_selectivity` \(costsize\.c:5651\) matches FK columns through equivalence classes
-    \(`fkinfo\->eclass\[i\]` against `rinfo\->parent\_ec`, :5718\-5733\), so the applied clause `s\_suppkey = l\_suppkey` of
-    the class \{ps\_suppkey, s\_suppkey, l\_suppkey\} covers the FK's `l\_suppkey` column; selectivity 1/800000\.
-  - goopg: `superkeyJoinSelectivity` \(joinrelsize\.go\) runs over `oneClausePerEquivClass` \(first explicit clause\);
-    `joinKeyPairOf` pairs lineitem with supplier, the FK is not covered, and eqjoinsel multiplies 1/200000 × 1/10000\.
-  - First step: port the EC arm of FK matching — a clause whose class contains both the FK column and its referenced
-    column covers that FK column \(and is consumed\), as `match\_eclasses\_to\_foreign\_key\_col` /
-    `get\_foreign\_key\_join\_selectivity` do; then re\-capture Q9\.
-  - Other record, possibly another mechanism: SF1 Q18 \(PG Sort \| goopg Gather Merge under GroupAggregate\)\.
-  - Expected instrument: TPC-H PLAN\-PARITY match 17 → 18 \(Q9\); CATEGORIES\-EXCL\-MATCH sort\-strategy down\.
-  - Closed 2026\-10\-16: `ecFKPairs` adds equivalence\-class stand\-in pairs owned by the applied clause;
-    `fkCoveringClauses` requires each referencing column equated to its own referenced column \(the old cover test
-    accepted `l\_suppkey = s\_suppkey` toward an FK onto partsupp\)\. Q9's probe now 97734 rows \(PG 116871\)\.
-    Design: `docs/design/0100\-0149/m0146\-0202\-fk\-selectivity\-equivalence\-class\.md`\.
-  Movement: yes — TPCH match 17 → 18 \(Q9\); SF0\.25 84 and SF1 71 byte\-identical\.
-- [x] **M0146-0201 — TPC-H Q18: PG joins `customer` last by Parallel Hash Join above the `lineitem` probe; goopg hash\-joins it serially before the probe \(join\-method\)**
-  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016d/ROUTING\.md`\)\.
-  Kind: impl
-  Parent: M0146-0014
-  - Census at d1042cfb6: join\-method, sort\-strategy and qual\-placement tie at 2; differ order picks join\-method
-    \(TPC-H Q18, SF1 Q68\)\. Verdict SHAPE\-DIFF \[join\-order, join\-method, scan\-type\], first divergence depth 3 under
-    Gather: PG `Parallel Hash Join` \(customer, Parallel Hash over Parallel Seq Scan, 301873\.25\) | goopg `Nested Loop`
-    \(lineitem probe over a serial Hash Join with `customer`\)\. Totals: PG 404713\.55, goopg 388186\.47\.
-  - First step: price PG's shape in goopg — is `\(orders ⋈ agg\) ⋈ lineitem` then Parallel Hash Join `customer` generated
-    \(instrument `addPath` at the 4\-rel joinrel\), and how does its cost compare with goopg's winner; compare the
-    parallel hash cost terms \(`final\_cost\_hashjoin` with `parallel\_hash`, inner rows / workers\) with PG's\.
-  - Also visible: goopg keeps `Subquery Scan on "ANY\_subquery"` \(PG removes the trivial subquery scan\) and prints an
-    unqualified Sort Key \(rendering\)\.
-  - Other record, possibly another mechanism: SF1 Q68 \(household\_demographics: PG Hash Join, goopg pkey probe; near\-tie\)\.
-  - Expected instrument: TPC-H PLAN\-PARITY match 16 → 17 \(Q18\); CATEGORIES\-EXCL\-MATCH join\-method down\.
-  - Closed 2026\-10\-16: \(1\) `subtreeHasNoParallelHazard` refused `\*SubqueryScan` as unmodelled, so the ANY\_subquery
-    rel was parallel\-unsafe \(DP trace `veto=B2 leaf=other`\) and no joinrel above it had a partial path; it now descends
-    the label\. \(2\) The ANY wrapper's consumption was counted by SourceTableIdx in the body's numbering, colliding
-    with the outer first FROM item; `SubqueryScan\.anyLink` gives it the link's position 0, so it is stripped\.
-    Design: `docs/design/0100\-0149/m0146\-0201\-subqueryscan\-parallel\-safe\-any\-strip\.md`\.
-  Movement: yes — TPCH match 16 → 17 \(Q18\); SF0\.25 84 and SF1 71 byte\-identical\.
-- [x] **M0146-0200 — TPC-H Q21: PG keeps the EC\-derived `orders\.o\_orderkey = l2\.l\_orderkey` as the semi join's Join Filter over a parameterised `l2` probe; goopg drops it \(qual\-placement\)**
-  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016c/ROUTING\.md`\)\.
-  Kind: impl
-  Parent: M0146-0014
-  - Census at 891d2127f: qual\-placement is the top actionable category \(3: TPC-H Q20, Q21, SF1 Q54\); no SF0\.25
-    record in it\. Verdict SHAPE\-DIFF, first divergence depth 3 under Sort; plan shapes otherwise identical\.
-  - PG 18 `create\_nestloop\_path` \(pathnode\.c:2703\) drops a join restrict clause only when its `rinfo\_serial` is
-    one the parameterised inner enforces \(`get\_param\_path\_clause\_serials`, relnode\.c\)\. The inner enforces
-    `l2\.l\_orderkey = l1\.l\_orderkey`; the joinrel's EC clause pairs `orders` with `l2`, a different serial, so PG
-    keeps it as a redundant Join Filter\.
-  - First step: find where goopg removes the joinrel's EC\-derived clauses that a parameterised inner covers \(it
-    likely matches by equivalence class, not by clause identity\) and compare with the serial rule; check the
-    clause `generate\_join\_implied\_equalities` picks for this joinrel \(the outer member it pairs with `l2`\)\.
-  - Other records, possibly other mechanisms: TPC-H Q20 \(join order, `Hash Right Semi Join`\); SF1 Q54 \(Join
-    Filters at different nested\-loop levels\)\.
-  - Expected instrument: TPC-H PLAN\-PARITY match 15 → 16 \(Q21\); CATEGORIES\-EXCL\-MATCH qual\-placement down\.
-  - Closed 2026\-10\-16: goopg reduced one clause per class only at inner joins, `dropRedundantSemiDerived` removed
-    the derived `o\_orderkey = l2\.l\_orderkey` PG picks \(first outer member\), and `ecReduce` was off because the ANTI
-    qual joined the class\. ANTI quals now stay out of the classes \(`buildRestrictInfosExcluding`, `antiRighthands`\),
-    `ecReduce` = `onlySemiOrAntiJoins`, and a SEMI join is reduced before the derived drop\.
-    Design: `docs/design/0100\-0149/m0146\-0200\-semi\-join\-ec\-restrictlist\.md`\.
-  Movement: yes — TPCH match 15 → 16 \(Q21\); SF0\.25 84 and SF1 71 byte\-identical\.
-- [x] **M0146-0199 — TPC-DS SF1 Q32/Q92: PG memoizes the `date\_dim\_pkey` probe inside SubPlan 1's Nested Loop; goopg probes it bare \(parameterisation\)**
-  \(filed 2026\-10\-16 by the M0146\-0014 S9 pass, `analysis/m0146/m0146\-0014/routing\-20261016b/ROUTING\.md`\)\.
-  Kind: impl
-  Parent: M0146-0014
-  - Census at 7eec2fed8: parameterisation is the top actionable category \(3, tied with qual\-placement; differ
-    order breaks the tie\): TPC-H Q2, SF1 Q32, SF1 Q92\. scan\-type \(SF0\.25 Q23, TPC-H Q13/Q16\) re\-routed to the
-    M0146\-0019 owner corpus residual \(goopg corpora carry no visibility map; PG's were autovacuumed\)\.
-  - SF1 Q32 \(verdict SHAPE\-DIFF, first divergence depth 6, under Nested Loop\): PG `Memoize` \(Cache Key
-    `catalog\_sales\_1\.cs\_sold\_date\_sk`, 88 outer rows\) over `Index Scan using date\_dim\_pkey`, Nested Loop 996\.41;
-    goopg the bare Index Scan, 88 × 7\.54 → 1009\.29\. SF1 Q92 has the same shape \(depth 7\)\. Both MATCH at SF0\.25
-    \(`date\_dim` is the outer there, no Memoize\)\.
-  - First step: check whether goopg generates a Memoize candidate for this inner at all, inside the SubPlan's
-    join search \(instrument `addPath`, not the cost function\), then compare `cost\_memoize\_rescan`
-    \(costsize\.c\) inputs — `ndistinct` of `cs\_sold\_date\_sk` over 88 calls, `est\_entries`, hit ratio — with goopg's\.
-  - Other record, possibly another mechanism: TPC-H Q2 \(depth 1 under Sort\)\.
-  - Expected instrument: TPC-DS SF1 PLAN\-PARITY match 69 → 71 \(Q32, Q92\); CATEGORIES\-EXCL\-MATCH parameterisation down\.
-  - Closed 2026\-10\-16: two causes\. \(1\) `memoizeKeyNDistinct` multiplied raw ndistincts with no per\-relation
-    clamp or Yao/Dell'Era restriction term \(`estimate\_num\_groups`, selfuncs\.c:3721\), so 1830 distinct keys over 88
-    calls gave hit ratio 0 \(PG: 86 distinct, ~2%\)\. \(2\) The kept\-sublink rebase clones the SubPlan through
-    `clonePlanReplacingOuter`, which dropped `InnerMemo`; `rebindInnerMemo` rebuilds it \(also in `remapSourceTableIdx`\)\.
-    Design: `docs/design/0100\-0149/m0146\-0199\-memoize\-ndistinct\-restriction\.md`\.
-  Movement: yes — SF1 match 69 → 71 \(Q32, Q92\); SF0\.25 84 and TPC-H 15 byte\-identical\.
-- [x] **M0146-0198 — TPC-DS Q43: goopg nested-loops `date_dim` after `store_sales ⋈ store` where PG hash-joins `store` after `store_sales ⋈ date_dim` \(join-method\)**
-  \(filed 2026-10-16 by the M0146-0014 S9 pass, `analysis/m0146/m0146-0014/routing-20261016/ROUTING.md`\)\.
-  Kind: impl
-  Parent: M0146-0014
-  - Census: join\-method is the top actionable category \(3, tied with scan\-type, parameterisation and qual\-placement;
-    differ order breaks the tie\): SF0\.25 Q43, SF1 Q68, TPC-H Q18\. Verdict SHAPE\-DIFF\.
-  - SF0\.25 Q43 \(first divergence depth 6, under Sort\): goopg `Seq Scan on store` estimates 1 row under
-    `s\_gmt\_offset = \-5` where PG estimates 12; goopg joins `store\_sales ⋈ store` first \(18495 rows\) and nested\-loops
-    `date\_dim` \(88 rows out\); PG joins `store\_sales ⋈ date\_dim` first \(Parallel Hash Join, 1110 rows\), then hash\-joins
-    `store` \(1062 rows\)\.
-  - First step: compare the restriction selectivity of `s\_gmt\_offset = \-5` on `store` \(goopg 1 row vs PG 12 of 12\)
-    against PG's `eqsel` / `var\_eq\_const` \(selfuncs\.c\): pg\_stats for `store\.s\_gmt\_offset` on :65438 tpcds025 vs the
-    goopg SF0\.25 clone \(MCV list, n\_distinct, null\_frac\), and the numeric constant's comparison against the MCVs\.
-  - Other join\-method records, possibly other mechanisms: SF1 Q68; TPC-H Q18 \(PG hash\-joins a parallel\-scanned
-    `customer` last, goopg joins `customer` earlier with a serial scan\)\.
-  - Expected instrument: TPC-DS SF0\.25 PLAN\-PARITY match 80 → 81 \(Q43\); CATEGORIES\-EXCL\-MATCH join\-method down\.
-  - Closed 2026\-10\-16: root cause was the MCV compare, not the join search\. `statLiteralEqual` \(`selectivity\.go`\)
-    matched the ANALYZE\-stamped `\-5\.00` against the literal `\-5` byte for byte; `var\_eq\_const` uses `numeric\_eq`\.
-    New `statNumericEqual` compares number\-family values by value\. Design: `docs/design/0100\-0149/m0146\-0198\-mcv\-numeric\-equality\.md`\.
-  Movement: yes — SF0\.25 match 80 → 84 \(Q33, Q43, Q56, Q60\); SF1 67 → 69 \(Q33, Q60\); TPC-H byte\-identical \(15/22\)\.
-    Captures: `analysis/m0146/m0146\-0198/`\. SF1 Q68 and TPC-H Q18 \(other join\-method records\) unmoved — census\.
-- [x] **M0146\-0197 — a parameterised index path for EVERY eligible index, not one picked by heuristic** \(filed
-  2026\-10\-15 by M0146\-0195\)\. `addOneParameterizedIndexPath` \(`pathparamindex\.go`\) builds one path per
-  parameterisation from `pickIndexCoveringLeadingPrefix` \(`nl\_index\_join\.go`: most bound columns, ties → first
-  index by name\)\. PG's `build\_index\_paths` \(indxpath\.c\) builds a path for each usable index and `add\_path` keeps
-  the cheapest, so two indexes on the same column are chosen between by cost\.
-  Kind: impl
-  Parent: M0146\-0195
-  - Witness: TPC-H on a private clone with compact fk\-index twins — goopg kept the bloated `order\_customer\_fkidx`
-    at 7\.07 per probe over a 4\.65 twin until the twin's name sorted first \(`analysis/m0146/m0146\-0195/`\)\.
-  - Expected instrument: TPC-H PLAN\-PARITY where an index choice is decided by cost \(Q5's lineitem probe: PG's
-    `idx\_lineitem\_orderkey\_fkidx` vs goopg's `lineitem\_pk` skip probe\); CATEGORIES\-EXCL\-MATCH scan\-type\.
-  - Optimizer change: landing needs the acceptance arm \(M0146\-0178 escalation\)\.
-  - **2026\-10\-15 leading\-prefix half landed** \(design `docs/design/0100\-0149/m0146\-0197\-param\-index\-path\-per\-index\.md`\)\.
-    - `addOneParameterizedIndexPath` builds a path per eligible index \(`eligibleLeadingPrefixIndexes`, rule
-      `leadingPrefixProbeKeys`\); `tryBuildNLI` keeps its single pick\. Test `TestParameterizedPathsCostEveryEligibleIndex`
-      \(old pick: only the large index, 58\.61\)\.
-    - Captures HEAD vs patched \(`analysis/m0146/m0146\-0197/`\): TPC-H 12 → 12, SF0\.25 80 → 80, plan text
-      byte\-identical on both; fire\-set SF1 A/B: no changed query\. Inert today \(C6\), active once two indexes cover
-      a probe\.
-    - Gates: units rc=0, tpch\-spotcheck PASS, tpch\-acceptance\-arm PASS \(23 MATCH \+ Q5 EXPECTED\-ERROR\), sf025
-      PASS=99, fire set PASS\.
-    - Movement: none — plans byte\-identical on both corpora\.
-    - Remaining: the skip\-scan arm \(`pickIndexSkipRun`\) still builds one skip path on one index\.
-  - **2026\-10\-16 skip\-scan half landed — task CLOSED\.** `skipRunFor` \(rule unchanged\), `eligibleSkipRuns`,
-    `addParamSkipPathFor`: a skip path per eligible index, each with its own row/lifetime guards\. Test
-    `TestParameterizedSkipPathsCostEveryEligibleIndex` \(old pick: only the large index, 66\.52\)\.
-    - Captures vs the M0146\-0178 baselines \(`analysis/m0146/m0146\-0197/skip/`\): plan text byte\-identical on TPC-H
-      \(15/22\) and SF0\.25 \(80/99\); fire\-set SF1 A/B no changed query\.
-    - Gates: units rc=0, tpch\-spotcheck PASS, tpch\-acceptance\-arm PASS \(24 MATCH\), sf025 PASS=99, fire set PASS\.
-    - Residual \(ledger\): the legacy `tryBuildNLI` rewrite keeps a single pick\.
-Movement: none — plans byte-identical on TPC-H and SF0.25 (inert on today's corpora)
-- [x] **M0146-0178 — index-only-scan heap-fetch term and int4 index density (TPC-DS Q24)**
-  (filed 2026-10-13 by the owner from the M0146-0014d sweep finding F3). Q24 SF0.25 elects a Parallel
-  Index Only Scan on `store_returns_pkey` (1441.32, no heap-fetch I/O) where PG keeps a Parallel Seq
-  Scan (1653.62); PG's index-only scan must carry ~212 more, i.e. heap fetches (`cost_index`
-  allvisfrac, costsize.c). Full index-only scans on `item_pkey` / `customer_pkey` price +101 / +255
-  higher in PG. Separately, goopg's int4 pkeys hold ~458 tuples per page, past PG's maximum for
-  16-byte tuples (40 vs ~52 pages for item_pkey).
-  Kind: impl
-  Parent: M0146-0014
-  - First step: read-only `relpages, relallvisible` for store_returns, item, customer on :65438
-    (tpcds025) and a private SF0.25 clone; PG `SET enable_seqscan=off; EXPLAIN SELECT sr_item_sk,
-    sr_ticket_number FROM store_returns`; then decide whether goopg's relallvisible (VACUUM VM
-    accounting) or the index density differs.
-  - 2026\-10\-13 slice 1 landed \(design `docs/design/0100\-0149/m0146\-0178\-btree\-rightmost\-split\-fillfactor\.md`,
-    evidence `analysis/m0146/m0146\-0178/`\)\. Three mechanisms, not one:
-    - Heap\-fetch term: PG\'s heaps keep trailing bulk\-extension pages that are not all\-visible
-      \(store\_returns 1232 pages / 1196 all\-visible; goopg 1196 / 1196\), so PG\'s `allvisfrac` is below 1\. This is
-      the RELPAGES owner residual\.
-    - Index pages: `catalog\.IndexRealPages` resolves a DBOid\-0 index under `base/1`, while the file is in
-      `base/5`, so the planner uses a width estimate \(item\_pkey 40 pages; the real file is 90, PG 52\)\. This is the
-      same mismatch M0145\-0029 slice 5 fixed for `relallvisible`\.
-    - Index density, fixed: `\_bt\_findsplitloc` splits a rightmost page at the fillfactor \(leaf 90, internal 70\);
-      goopg split evenly\. Ascending inserts now build PG\'s page counts \(18000 int4 keys: 52, was 90; 100000:
-      276, was 494\)\. Test `TestAscendingInsertsSplitRightmostAtFillfactor`\.
-    - No plan moved: the gate clusters keep their old index files\.
-    - Remaining, in order: \(1\) owner reload of the goopg TPC\-DS clusters, so their indexes are rebuilt under the
-      new rule — **DONE \(owner, 2026\-10\-15\)**: SF1 was reloaded 2026\-10\-13 \(`eef67e635`, post\-fillfactor\)
-      and SF0\.25 `data\-sf025` was re\-initialised and reloaded 2026\-10\-15 from a clean\-HEAD binary
-      \(`32fe610c7`, ancestor check on `d5d6f8c52` PASS\)\. Verified on\-disk: item\_pkey 52 = PG 52,
-      customer\_pkey 276 = PG 276, date\_dim\_pkey 202 = PG 202 \(were 90 / 494 / —\); heap `relpages` now
-      equal PG `tpcds025` on every probed table \(item 1284, customer 2872, store\_sales 12936,
-      store\_returns 1232, date\_dim 1424, catalog\_sales 9416, time\_dim 1408, web\_sales 4744\)\.
-      **This corpus reload is recorded here — it invalidates `routing\-20261014j` under S9\(1\); the next
-      census pass must re\-capture\.**; \(2\) slice 2, resolving `IndexRealPages` through the catalog\'s database
-      and threading `searchCtx\.cat`
-      into `estimateIndexGeometry` — done earlier it would price today\'s half\-empty files; \(3\) the heap
-      residual\.
-    - Gates: units, postmaster, tpch\-spotcheck, sf025 PASS=99, TPC\-DS fire set PASS \(no change\), TPC\-H
-      acceptance arm PASS, regress A/B 5 index suites identical, nbtree `\-race`\.
-  - **2026\-10\-15 slice 2 implemented and PARKED as a patch** \(`analysis/m0146/m0146\-0178/slice2/slice2\.patch`,
-    applies to `d7c05acde`; design doc §"Slice 2"\)\.
-    - Cause: an index in the `postgres` database carries the namespace key DefaultDBOid \(1\); its file sits under
-      `base/5`\. `catalog\.IndexRealPages` took the key literally, missed the file, and `estimateIndexGeometry`
-      priced the width guess\. `get\_relation\_info` sizes the opened relation \(plancat\.c:466\)\.
-    - Change: `catalog\.IndexRealPagesIn\(cat, idx\)` via `cat\.IndexRelFileNode`; the catalog threaded into
-      `estimateIndexGeometry`, `indexPagesForPath`, `seqWinsEqualityProbe`; the pg\_class view maps its namespace key
-      to the storage database\. Two tests\.
-    - Measured on the reloaded SF0\.25 corpus \(HEAD vs patched captures in `slice2/`\): match 80 → 80;
-      CATEGORIES\-EXCL\-MATCH identical except parallelism 10 → 9 \(Q77\); changed index\-scan nodes 45 closer to PG,
-      4 farther; plan totals 45 closer, 36 farther; Σ\|log goopg/PG\| 11\.940 → 11\.899\.
-    - Gates on the patched tree: units PASS, tpch\-spotcheck PASS \(Q12=2, Q13=35\), sf025 PASS=99, fire set PASS
-      \(introduced=none\)\. tpch\-acceptance\-arm: 23 MATCH \+ Q5 BOTH\-ERROR → VERDICT FAIL\.
-  - **ESCALATION 2026\-10\-15 \(gate unpassable, G1\) — marked `\[!\]`, OWNER ACTION NEEDED\.**
-    - The 2026\-10\-15 \(b\) realign pinned TPC\-H Q5 as an error in `bench/tpch/baseline\-digests\.txt` \(it runs past
-      the 600s cap on goopg's divergent plan\)\. `cmd/tpch\-runner` digestdiff fails a both\-arms\-identical error as
-      `BOTH\-ERROR` by design \(`TestDiffBothErrorDoesNotPass`\), so `tpch\-acceptance\-arm` FAILs for EVERY tree, HEAD
-      included\. `\.githooks/commit\-msg` requires its PASS stamp for any non\-test \.go under internal/optimizer,
-      internal/planner, internal/executor or a cost/stat/selfuncs path — i\.e\. all banner item\-3 implementation work\.
-    - The loop may not edit `\.ralph/gate\-exceptions\.md`, the hook, or weaken digestdiff\. Owner options: \(a\) a
-      gate\-exceptions row for this task \+ gate; \(b\) a digestdiff rule accepting an error the baseline itself pins;
-      \(c\) re\-pin Q5 once it completes \(raise the cap, or fix Q5's plan first\)\.
-    - **RESOLVED 2026\-10\-15 \(owner\) — option \(b\), narrowed to a baseline pin.** digestdiff gained an `XFAIL`
-      status: a baseline line `Q5: XFAIL — <detail>` passes only when the run reproduces the identical error
-      \(`EXPECTED\-ERROR`\); a different error is `ERROR\-DIFF`, a recovered OK is `XFAIL\-RESOLVED` \(still a gate
-      failure — forces re\-pin, so the pin cannot outlive its cause\), and `XFAIL` in a run log is
-      `XFAIL\-IN\-RUN`\. `bench/tpch/baseline\-digests\.txt` Q5 is now an XFAIL pin\. \(a\) was inert —
-      gate\-exceptions waive only `SKIP\-BLOCKED` stamps and the arm returned FAIL; \(c\) deadlocks because the
-      planner fix for Q5's plan itself needs the arm\. Verified: the parked slice\-2 arm output re\-diffed as
-      23 MATCH \+ 1 EXPECTED\-ERROR → `VERDICT: PASS`\.
-    - Expected movement once unblocked: CATEGORIES\-EXCL\-MATCH parallelism 10 → 9 at SF0\.25 \(Q77\); index\-scan
-      node costs at PG's for 45 nodes\. Resume: `git apply analysis/m0146/m0146\-0178/slice2/slice2\.patch`, re\-run
-      the arm, commit\.
-  - **2026\-10\-15 slice 2 LANDED** \(the parked patch, unchanged; design §"Slice 2"\)\.
-    - Gates on the staged tree, after the owner's `:65433` reload finished: units rc=0, tpch\-spotcheck PASS \(Q12=2,
-      Q13=35\), tpch\-acceptance\-arm PASS \(23 MATCH \+ Q5 EXPECTED\-ERROR\), sf025 PASS=99, fire set PASS
-      \(introduced=none\)\.
-    - Parity \(measured on the patched binary, `slice2/` and `analysis/m0146/m0146\-0195/m0195\-s2\-asis\*`\): SF0\.25 match
-      80 → 80, CATEGORIES\-EXCL\-MATCH identical except parallelism 10 → 9 \(Q77, inside the ±3 band\); TPC-H 12 → 12\.
-      45 of 49 changed index\-scan nodes moved to PG's cost\.
-    - Movement: none — parity held; the only category move \(parallelism 10 → 9\) is inside the ±3 noise band\.
-    - Open: the two parallel worker\-count sites and `catalog\.TableRealPages` still use the default\-database lookup
-      \(no catalog reaches them\); the heap trailing\-page term is the RELPAGES owner residual\.
-  - **2026\-10\-16 worker\-count slice landed** \(design §"Worker\-count sizing"\)\.
-    - `catalog\.TableRealPagesIn`; the upper\-rel split \(`upperSplitWorkersForScan`\) reads table and index sizes through
-      the statement's catalog \(`upperRels\.cat`\); the post\-pass reads index pages through
-      `ParallelSettings\.BlocksForIndex`, wired in both postmaster dispatch paths\.
-    - Tests `TestTableRealPagesInUsesCatalogDatabase`, `TestUpperSplitWorkersSizeOnCatalogDatabase`\.
-    - Captures vs the M0146\-0197 head arms and a fresh TPC-H HEAD arm on the reloaded corpus: plan text byte\-identical
-      on TPC-H and SF0\.25; fire\-set SF1 A/B no changed query\. Inert today\.
-    - Gates: units rc=0, postmaster tests, tpch\-spotcheck PASS, tpch\-acceptance\-arm PASS \(24 MATCH\), sf025 PASS=99,
-      fire set PASS\.
-    - Movement: none — plans byte\-identical\. Remaining: only the RELPAGES heap trailing\-page term \(owner residual\)\.
-    - **Closed 2026\-10\-16 \(owner\) — RELPAGES residual.** The remaining heap\-fetch gap is a corpus
-      data\-layout artifact, not an engine defect: PG's bulk load leaves a non\-all\-visible tail
-      \(store\_returns 1232 pages / 1196 all\-visible\) so its allvisfrac < 1, while goopg's corpus is
-      fully all\-visible after the owner corpus VACUUM \(2026\-10\-16, on a181f6bfd: tpch 8/8, tpcds SF1
-      25/25, SF0\.25 25/25; relallvisible <= relpages everywhere\)\. Index density landed \(fillfactor
-      rightmost split; item\_pkey 52 = PG 52\) and slice 2 \(catalog\-resolved IndexRealPages\) landed\.
-      No parity lever remains in the record\.
 - [x] **M0146\-0214 — GEQO\-RNG: goopg's GEQO uses a bespoke Knuth LCG where PG uses pg\_prng \(splitmix64
   fseed + xoroshiro128\*\* + bitmask\-reject range\)** \(filed 2026\-10\-16 by owner directive;
   un\-waives GEQO\-RNG under S9\(2\)\)\.
@@ -10030,58 +10079,6 @@ Movement: none — plans byte-identical on TPC-H and SF0.25 (inert on today's co
     `analysis/m0146/m0146\-0214/physical/` has the pg\_class pairs. A `pg\_dump \-\-statistics` restore into the
     `tmp/pgdbg` scratch PG reproduces the reference's stats exactly and is a ready control rig; dump at
     `tmp/g14\-tpcds025\-stats\.sql`\.
-- [x] **M0146\-0236 — WRONG RESULTS: system columns lost above a WindowAgg — `ctid` reads NULL, `xmin` does not
-  resolve** \(filed 2026\-10\-20 by M0146\-0216 slice 5; S2 escalation, owner to place\)\.
-  Kind: impl
-  Parent: M0146-0216
-  - Repro \(any table\): `CREATE TABLE zt\(id int, x int\); INSERT INTO zt VALUES \(1,1\),\(2,2\);`
-    - `SELECT ctid, row\_number\(\) OVER \(\) FROM zt` returns NULL for ctid; PG returns \(0,1\) and \(0,2\)\.
-    - `SELECT ctid, sum\(x\) OVER \(ORDER BY id\) FROM zt` and `lag\(ctid\) OVER \(...\)` give NULL as well\.
-    - `SELECT xmin::text, row\_number\(\) OVER \(\) FROM zt` errors `column "xmin" does not exist`\.
-    - Plain `SELECT ctid FROM zt` and `ctid` in a subquery or GROUP BY are correct\.
-  - First step: find where the WindowAgg path builds its input target list. The system attribute is probably
-    dropped there \(ctid\), or never offered to name resolution \(xmin\)\. Compare with the Agg path, which keeps
-    `ctid` correctly\.
-  - Gate: correctness\-only under the S7 carve\-out; no plan instrument\.
-  - **LANDED 2026\-10\-20 \(loop \#34\), the window case; selected as the child OWNER DECISIONS 2026\-10\-20 names
-    for closing M0146\-0216\.** Design `docs/design/0100-0149/m0146-0236-window-ctid.md`\.
-    - Cause: goopg's `ctid` is a CTIDExpr reading the slot's TID side\-channel\. windowOp buffered and re\-sorted its
-      input and emitted fresh slots, so the channel was lost\. markSortWantCTIDs passed through the window without
-      asking it to keep anything\.
-    - Change: windowOp keeps a per\-row TID array \(captured with slot\.TID\(\) while buffering, permuted with the
-      partition sort, re\-attached on emit\); markSortWantCTIDs sets its wantCTIDs\.
-    - Result: ctid beside window functions equals each row's TID, including over a Sort on 200000 rows\. Pin:
-      TestCtidSurvivesWindowAgg, mutation\-checked\.
-    - Not window\-specific, so filed separately: `xmin` and the other system columns do not resolve anywhere
-      \(M0146\-0239\); `ctid` is NULL in every join and binds to non\-relation range entries \(M0146\-0238\)\. `ctid`
-      inside the window's own expressions stays NULL \(ledger, same root as 0238\)\.
-    - Gates: units, internal/postmaster, TestPort\_RegressSuite, TestPort\_Isolation\*, tpch\-spotcheck, acceptance
-      arm, sf025 PASS=99 same=99, tpcds\-fireset PASS \(no change; 98/99, 96/99\)\.
-  Movement: none — correctness fix — no plan instrument
-- [ ] **M0146\-0238 — WRONG RESULTS: `ctid` reads NULL in every join and binds to non\-relation range entries** \(filed
-  2026\-10\-20 by M0146\-0236; S2 escalation, owner to place\)\.
-  Kind: impl
-  Parent: M0146-0236
-  - Repro: `CREATE TABLE a\(id int\); CREATE TABLE b\(id int\); INSERT ...;`
-    - `SELECT a\.ctid, b\.ctid FROM a JOIN b USING \(id\)` returns NULL for both; PG returns each row's TID\.
-    - `SELECT ctid FROM \(SELECT \* FROM a LIMIT 5\) s` returns values; PG errors 42703 \(a subquery has no ctid\)\.
-    - `SELECT ctid FROM a, LATERAL \(SELECT 1\) l` errors "ambiguous"; PG resolves it to a\.
-    - `lag\(ctid\)`, `PARTITION BY ctid` and a run condition over ctid read NULL inside a WindowAgg\.
-  - Cause: ctid is a CTIDExpr reading one TID side\-channel per slot; a join row has two sources, and
-    resolveColumnRefAt binds `ctid` to any range binding, not only to relations\.
-  - PG: ctid is a Var with attno \-1 of its relation, projected by the scan and carried up like any column\.
-    Resume: give CTIDExpr \(or a system\-column Var\) its source binding, have the scan emit it as a column, and
-    resolve only against RTE\_RELATION bindings\.
-  - Gate: correctness\-only under the S7 carve\-out; no plan instrument\.
-- [ ] **M0146\-0239 — `xmin`, `xmax`, `cmin` and `cmax` system columns do not resolve** \(filed 2026\-10\-20 by
-  M0146\-0236\)\.
-  Kind: impl
-  Parent: M0146-0236
-  - Repro: `SELECT xmin, xmax, cmin, cmax FROM t` errors 42703 `column "xmin" does not exist`; PG returns the heap
-    tuple header's values \(heap\_getsysattr\)\.
-  - Resume: resolve them as system\-column Vars of their relation \(the same design as M0146\-0238\) and read
-    t\_xmin, t\_xmax \(HeapTupleHeaderGetRawXmax\) and the combo\-cid–aware cmin/cmax from the scanned tuple\.
-  - Gate: correctness\-only under the S7 carve\-out; no plan instrument\.
 - [x] **M0146\-0217 — sort\-strategy: TPC\-DS Q38/Q87 — PG dedups each DISTINCT set\-operation leg per worker \(Unique under
   Gather Merge\), goopg sorts only** \(filed 2026\-10\-16 by the S9 pass at 4334a3714\)\.
   Kind: impl
@@ -10744,6 +10741,39 @@ Movement: yes — TPC\-DS SF0\.25 match 89→90, SF1 76→77 \(Q39\)
       sf025 PASS=99 \(only Q64's plan changed; 21 s→32 s on PG's plan, same ck\), tpcds\-fireset PASS \(fired Q64/Q77
       byte\-identical\)\.
     - Residual → M0146\-0232\.
+- [x] **M0146\-0232 — set\_subquery\_pathlist coverage: subquery partial paths and ungrouped subqueries** \(filed
+  2026\-10\-19 by M0146\-0231\)\.
+  Kind: impl
+  Parent: M0146-0214
+  - PG: set\_subquery\_pathlist also files the final rel's partial paths \(when the rel considers parallel\), and offers
+    the final rel's paths for EVERY subquery — join\-only bodies and bodies with ORDER BY / DISTINCT / window above
+    the grouping included\. goopg offers alternatives only for a grouped body reached through
+    Filter/Project/SubqueryScan/inlined CTEScan wrappers \(subqueryLeafAggregate\)\.
+  - Also: the precheck reads the pathlist in goopg's producer order; PG's add\_paths\_to\_joinrel order is
+    sort\_inner\_and\_outer, match\_unsorted\_outer, hash\_inner\_and\_outer — audit where goopg's order differs\.
+  - First step: a census of fired TPC\-DS queries whose divergence sits under a SubqueryScan / inlined CTE leaf
+    with no grouped body \(first\-divergence parent chain\)\.
+  - Expected instrument: TPC\-DS PLAN\-PARITY match count on the queries that census names\.
+  - **Done 2026\-10\-20 \(slice 1\) — CLOSED\.** Design
+    `docs/design/0100\-0149/m0146\-0232\-inlined\-cte\-rescan\-and\-material\.md`; evidence `analysis/m0146/m0146\-0232/`\.
+    - Census: SF1 Q13 \(join order\), SF1 Q72 \(qual placement\) and SF0\.25 Q77 c0 diverge outside any subquery leaf\.
+      The only divergence under one is Q77's c1 branch \(grouped inlined CTE `cr`\)\. No record needs a subquery
+      partial path or an ungrouped\-subquery alternative\.
+    - Q77 c1: an inlined CTE reference is PG's T\_SubqueryScan \(inline\_cte\)\. isTuplestoreScanNode and
+      nodeMaterializesOutput now answer `!Inlined\(\)` for a CTEScan, so rescans re\-execute the body and
+      match\_unsorted\_outer's Material wins, as in PG\.
+    - A MaterialPath's child keeps the CP\_SMALL\_TLIST regime \(subqueryStripTlistReset gains a Materialize arm\), so
+      `Subquery Scan on cr` renders\. A merge join's make\_material \(Path\.mergeJoinMaterial →
+      Materialize\.mergeJoinInner\) does not reset it: Q58's ws\_items and Q78's cs still strip\.
+    - Instrument: SF0\.25 Q77 CATEGORIES\-EXCL\-MATCH scan\-type 1 → 0 \(within ±3\); match 98 → 98\. SF1 Q77's c1 now
+      matches, and its first divergence moves to the pre\-existing c2 web branch \(Merge vs Hash Left Join\); SF1
+      96 → 96\. TPC\-H 22/22\.
+    - Pin: TestInlinedCTEInnerIsMaterialized \(both halves mutation\-checked\)\.
+    - Gates: units, internal/postmaster, TestPort\_RegressSuite, TestPort\_Isolation\*, tpch\-spotcheck, acceptance
+      arm \(values identical\), TPC\-H parity 22/22, sf025 PASS=99 same=98 \(Q77 changed\), tpcds\-fireset PASS\.
+    - Not done \(ledgered\): subquery partial paths, ungrouped\-subquery alternatives and the producer\-order audit, none
+      of which a fired record needs\.
+  Movement: none — SF0\.25 Q77 scan\-type 1 → 0 is inside ±3; match counts 98/99 and 96/99 unchanged
 - [x] **M0146\-0233 — ineq\_histogram\_selectivity's cutoff clamp and get\_actual\_variable\_range** \(filed 2026\-10\-20 by
   M0146\-0214 slice 6\)\.
   Kind: impl
@@ -10778,46 +10808,6 @@ Movement: yes — TPC\-DS SF0\.25 match 89→90, SF1 76→77 \(Q39\)
       tpch\-spotcheck, acceptance arm, TPC\-H parity 22/22, sf025 PASS=99 \(changed Q13 Q48\), tpcds\-fireset PASS\.
     - Residuals \(ledger\): aborted\-inserter visibility in the probe, a per\-call btree open, no indisvalid check\.
   Movement: none — parity held; estimate\-identical queries SF0\.25 86→87, SF1 85→86 \(Q48\)
-- [x] **M0146\-0237 — estimate\_rel\_size: scale a stale reltuples by the relation's current page count** \(filed
-  2026\-10\-20 by M0146\-0233\)\.
-  Kind: impl
-  Parent: M0146-0233
-  - Record: after ANALYZE of 10000 rows and 10000 more inserted \(autovacuum off\), PG estimates a scan of the
-    table at 19778 rows; goopg keeps reltuples, 10000\. Every estimate on the table is halved
-    \(`analysis/m0146/m0146\-0233/endpoint\-probe\-pg\-vs\-goopg\.txt`\)\.
-  - PG \(plancat\.c estimate\_rel\_size → table\_block\_relation\_estimate\_size\): curpages =
-    RelationGetNumberOfBlocks; with relpages \> 0 the density is reltuples / relpages, and tuples = rint\(density ×
-    curpages\)\. goopg applies its page\-based fallback only to never\-analysed relations \(relsize\.go
-    applyRelSizeFallback\)\.
-  - Scope: every reader of a base rel's tuples \(baseRelInfo\.baseRows, EstimateRows of a scan, the cost
-    functions\); sibling paths change together\.
-  - Expected instrument: shipped corpora are unaffected \(relpages = actual pages\); the plan instruments move only
-    on tables changed since ANALYZE\. Pin against PG on the same stale\-statistics workload\.
-  - **LANDED 2026\-10\-20 \(loop \#33\)\.** Design `docs/design/0100-0149/m0146-0237-estimate-rel-size-scaling.md`;
-    evidence `analysis/m0146/m0146\-0237/`\.
-    - liveRelSize \(relsize\.go\) is estimate\_rel\_size for an analysed table with a stored page count: pages =
-      curpages, tuples = rint\(reltuples / relpages × curpages\)\. It is fed by catalog\.RelationBlocksFunc \(initdb;
-      storage CachedNBlocks, no syscall for an open fork\)\. tableRows, baseRelPages and the direct RowCount readers go
-      through it\.
-    - Sibling fix: ResolvedNDistinct resolves the form StaDistinct reports \(relative once the fraction exceeds
-      0\.1\), so a key column's distinct count scales with rel\-\>tuples as PG's does\.
-    - Result: the stale\-statistics workload matches PG's EXPLAIN line for line, costs included \(19778 rows /
-      286\.78; id \< 9500 18788\)\. Shipped corpora unchanged \(sf025 same=99, SF1 fired none, TPC\-H 22/22, acceptance
-      identical\)\.
-    - Pin: TestInequalityEstimateReadsActualIndexEndpoints now asserts PG's exact lines; mutation\-checked
-      \(liveRelSize off → 50 rows; old ResolvedNDistinct order → 18787\)\.
-    - Gates: units, internal/postmaster, TestPort\_RegressSuite, TestPort\_Isolation\*, tpch\-spotcheck, acceptance
-      arm, TPC\-H parity 22/22 \(audit arm moved to 5586: the owner's SF1 corpus rebuild held 5582\)\. On the corpora
-      the owner rebuilt and swapped in at 11:44/11:49: sf025 PASS=99, 61 ck\-verified \(15 shapes changed against
-      the pre\-rebuild sweep, the corpus's doing\); tpcds\-fireset A/B PASS, no query changed, 98/99 and 96/99\.
-    - Re the owner's note on bb7b36ceb \(a dirty\-tree sweep at 11:54 ERRORed Q34/Q64/Q75 after 102/209/172 s\): the same
-      staged code swept the rebuilt corpus at 12:12 with Q34 PASS 0\.23 s, Q64 PASS 37 s and Q75 PASS 0\.9 s, all
-      ck\-matched \(`bench/tpcds/runtime_goopg/tpcds\-results\-sf025/sweep\-20261020\-121227\.txt`\)\. At 11:54 this
-      loop's three Q64 EXPLAIN timing servers were running in the same goopg\-workloads memory slice, so the
-      errors are attributed to that contention, not the code\.
-    - Note: the first fire\-set baseline failed SF0\.25 Q64's EXPLAIN on the capture's 120 s timeout\. Q64 plans in
-      40\-235 s on every binary, pre\-0233 included \(ledger\)\.
-  Movement: none — instrument artefact: the shipped corpora have relpages = actual pages, so no plan instrument can see the scaling; a stale\-statistics workload now matches PG line for line
 - [x] **M0146\-0234 — sort cost byte currency: PG relation\_byte\_size and the joinrel's reltarget width** \(filed
   2026\-10\-20 by M0146\-0214 slice 6\)\.
   Kind: impl
@@ -10891,39 +10881,98 @@ Movement: yes — TPC\-DS SF0\.25 match 89→90, SF1 76→77 \(Q39\)
     - Closure: the record \(SF1 Q64 GEQO eval 41\) is stale, since SF1 Q64 has matched PG since M0146\-0214 closed
       \(d1446d972\); every item named here has landed\.
   Movement: none — record stale: SF1 Q64 has matched since M0146\-0214; slices 3–4 are fidelity ports no capture reads
-- [x] **M0146\-0232 — set\_subquery\_pathlist coverage: subquery partial paths and ungrouped subqueries** \(filed
-  2026\-10\-19 by M0146\-0231\)\.
+- [x] **M0146\-0236 — WRONG RESULTS: system columns lost above a WindowAgg — `ctid` reads NULL, `xmin` does not
+  resolve** \(filed 2026\-10\-20 by M0146\-0216 slice 5; S2 escalation, owner to place\)\.
   Kind: impl
-  Parent: M0146-0214
-  - PG: set\_subquery\_pathlist also files the final rel's partial paths \(when the rel considers parallel\), and offers
-    the final rel's paths for EVERY subquery — join\-only bodies and bodies with ORDER BY / DISTINCT / window above
-    the grouping included\. goopg offers alternatives only for a grouped body reached through
-    Filter/Project/SubqueryScan/inlined CTEScan wrappers \(subqueryLeafAggregate\)\.
-  - Also: the precheck reads the pathlist in goopg's producer order; PG's add\_paths\_to\_joinrel order is
-    sort\_inner\_and\_outer, match\_unsorted\_outer, hash\_inner\_and\_outer — audit where goopg's order differs\.
-  - First step: a census of fired TPC\-DS queries whose divergence sits under a SubqueryScan / inlined CTE leaf
-    with no grouped body \(first\-divergence parent chain\)\.
-  - Expected instrument: TPC\-DS PLAN\-PARITY match count on the queries that census names\.
-  - **Done 2026\-10\-20 \(slice 1\) — CLOSED\.** Design
-    `docs/design/0100\-0149/m0146\-0232\-inlined\-cte\-rescan\-and\-material\.md`; evidence `analysis/m0146/m0146\-0232/`\.
-    - Census: SF1 Q13 \(join order\), SF1 Q72 \(qual placement\) and SF0\.25 Q77 c0 diverge outside any subquery leaf\.
-      The only divergence under one is Q77's c1 branch \(grouped inlined CTE `cr`\)\. No record needs a subquery
-      partial path or an ungrouped\-subquery alternative\.
-    - Q77 c1: an inlined CTE reference is PG's T\_SubqueryScan \(inline\_cte\)\. isTuplestoreScanNode and
-      nodeMaterializesOutput now answer `!Inlined\(\)` for a CTEScan, so rescans re\-execute the body and
-      match\_unsorted\_outer's Material wins, as in PG\.
-    - A MaterialPath's child keeps the CP\_SMALL\_TLIST regime \(subqueryStripTlistReset gains a Materialize arm\), so
-      `Subquery Scan on cr` renders\. A merge join's make\_material \(Path\.mergeJoinMaterial →
-      Materialize\.mergeJoinInner\) does not reset it: Q58's ws\_items and Q78's cs still strip\.
-    - Instrument: SF0\.25 Q77 CATEGORIES\-EXCL\-MATCH scan\-type 1 → 0 \(within ±3\); match 98 → 98\. SF1 Q77's c1 now
-      matches, and its first divergence moves to the pre\-existing c2 web branch \(Merge vs Hash Left Join\); SF1
-      96 → 96\. TPC\-H 22/22\.
-    - Pin: TestInlinedCTEInnerIsMaterialized \(both halves mutation\-checked\)\.
+  Parent: M0146-0216
+  - Repro \(any table\): `CREATE TABLE zt\(id int, x int\); INSERT INTO zt VALUES \(1,1\),\(2,2\);`
+    - `SELECT ctid, row\_number\(\) OVER \(\) FROM zt` returns NULL for ctid; PG returns \(0,1\) and \(0,2\)\.
+    - `SELECT ctid, sum\(x\) OVER \(ORDER BY id\) FROM zt` and `lag\(ctid\) OVER \(...\)` give NULL as well\.
+    - `SELECT xmin::text, row\_number\(\) OVER \(\) FROM zt` errors `column "xmin" does not exist`\.
+    - Plain `SELECT ctid FROM zt` and `ctid` in a subquery or GROUP BY are correct\.
+  - First step: find where the WindowAgg path builds its input target list. The system attribute is probably
+    dropped there \(ctid\), or never offered to name resolution \(xmin\)\. Compare with the Agg path, which keeps
+    `ctid` correctly\.
+  - Gate: correctness\-only under the S7 carve\-out; no plan instrument\.
+  - **LANDED 2026\-10\-20 \(loop \#34\), the window case; selected as the child OWNER DECISIONS 2026\-10\-20 names
+    for closing M0146\-0216\.** Design `docs/design/0100-0149/m0146-0236-window-ctid.md`\.
+    - Cause: goopg's `ctid` is a CTIDExpr reading the slot's TID side\-channel\. windowOp buffered and re\-sorted its
+      input and emitted fresh slots, so the channel was lost\. markSortWantCTIDs passed through the window without
+      asking it to keep anything\.
+    - Change: windowOp keeps a per\-row TID array \(captured with slot\.TID\(\) while buffering, permuted with the
+      partition sort, re\-attached on emit\); markSortWantCTIDs sets its wantCTIDs\.
+    - Result: ctid beside window functions equals each row's TID, including over a Sort on 200000 rows\. Pin:
+      TestCtidSurvivesWindowAgg, mutation\-checked\.
+    - Not window\-specific, so filed separately: `xmin` and the other system columns do not resolve anywhere
+      \(M0146\-0239\); `ctid` is NULL in every join and binds to non\-relation range entries \(M0146\-0238\)\. `ctid`
+      inside the window's own expressions stays NULL \(ledger, same root as 0238\)\.
     - Gates: units, internal/postmaster, TestPort\_RegressSuite, TestPort\_Isolation\*, tpch\-spotcheck, acceptance
-      arm \(values identical\), TPC\-H parity 22/22, sf025 PASS=99 same=98 \(Q77 changed\), tpcds\-fireset PASS\.
-    - Not done \(ledgered\): subquery partial paths, ungrouped\-subquery alternatives and the producer\-order audit, none
-      of which a fired record needs\.
-  Movement: none — SF0\.25 Q77 scan\-type 1 → 0 is inside ±3; match counts 98/99 and 96/99 unchanged
+      arm, sf025 PASS=99 same=99, tpcds\-fireset PASS \(no change; 98/99, 96/99\)\.
+  Movement: none — correctness fix — no plan instrument
+- [x] **M0146\-0237 — estimate\_rel\_size: scale a stale reltuples by the relation's current page count** \(filed
+  2026\-10\-20 by M0146\-0233\)\.
+  Kind: impl
+  Parent: M0146-0233
+  - Record: after ANALYZE of 10000 rows and 10000 more inserted \(autovacuum off\), PG estimates a scan of the
+    table at 19778 rows; goopg keeps reltuples, 10000\. Every estimate on the table is halved
+    \(`analysis/m0146/m0146\-0233/endpoint\-probe\-pg\-vs\-goopg\.txt`\)\.
+  - PG \(plancat\.c estimate\_rel\_size → table\_block\_relation\_estimate\_size\): curpages =
+    RelationGetNumberOfBlocks; with relpages \> 0 the density is reltuples / relpages, and tuples = rint\(density ×
+    curpages\)\. goopg applies its page\-based fallback only to never\-analysed relations \(relsize\.go
+    applyRelSizeFallback\)\.
+  - Scope: every reader of a base rel's tuples \(baseRelInfo\.baseRows, EstimateRows of a scan, the cost
+    functions\); sibling paths change together\.
+  - Expected instrument: shipped corpora are unaffected \(relpages = actual pages\); the plan instruments move only
+    on tables changed since ANALYZE\. Pin against PG on the same stale\-statistics workload\.
+  - **LANDED 2026\-10\-20 \(loop \#33\)\.** Design `docs/design/0100-0149/m0146-0237-estimate-rel-size-scaling.md`;
+    evidence `analysis/m0146/m0146\-0237/`\.
+    - liveRelSize \(relsize\.go\) is estimate\_rel\_size for an analysed table with a stored page count: pages =
+      curpages, tuples = rint\(reltuples / relpages × curpages\)\. It is fed by catalog\.RelationBlocksFunc \(initdb;
+      storage CachedNBlocks, no syscall for an open fork\)\. tableRows, baseRelPages and the direct RowCount readers go
+      through it\.
+    - Sibling fix: ResolvedNDistinct resolves the form StaDistinct reports \(relative once the fraction exceeds
+      0\.1\), so a key column's distinct count scales with rel\-\>tuples as PG's does\.
+    - Result: the stale\-statistics workload matches PG's EXPLAIN line for line, costs included \(19778 rows /
+      286\.78; id \< 9500 18788\)\. Shipped corpora unchanged \(sf025 same=99, SF1 fired none, TPC\-H 22/22, acceptance
+      identical\)\.
+    - Pin: TestInequalityEstimateReadsActualIndexEndpoints now asserts PG's exact lines; mutation\-checked
+      \(liveRelSize off → 50 rows; old ResolvedNDistinct order → 18787\)\.
+    - Gates: units, internal/postmaster, TestPort\_RegressSuite, TestPort\_Isolation\*, tpch\-spotcheck, acceptance
+      arm, TPC\-H parity 22/22 \(audit arm moved to 5586: the owner's SF1 corpus rebuild held 5582\)\. On the corpora
+      the owner rebuilt and swapped in at 11:44/11:49: sf025 PASS=99, 61 ck\-verified \(15 shapes changed against
+      the pre\-rebuild sweep, the corpus's doing\); tpcds\-fireset A/B PASS, no query changed, 98/99 and 96/99\.
+    - Re the owner's note on bb7b36ceb \(a dirty\-tree sweep at 11:54 ERRORed Q34/Q64/Q75 after 102/209/172 s\): the same
+      staged code swept the rebuilt corpus at 12:12 with Q34 PASS 0\.23 s, Q64 PASS 37 s and Q75 PASS 0\.9 s, all
+      ck\-matched \(`bench/tpcds/runtime_goopg/tpcds\-results\-sf025/sweep\-20261020\-121227\.txt`\)\. At 11:54 this
+      loop's three Q64 EXPLAIN timing servers were running in the same goopg\-workloads memory slice, so the
+      errors are attributed to that contention, not the code\.
+    - Note: the first fire\-set baseline failed SF0\.25 Q64's EXPLAIN on the capture's 120 s timeout\. Q64 plans in
+      40\-235 s on every binary, pre\-0233 included \(ledger\)\.
+  Movement: none — instrument artefact: the shipped corpora have relpages = actual pages, so no plan instrument can see the scaling; a stale\-statistics workload now matches PG line for line
+- [ ] **M0146\-0238 — WRONG RESULTS: `ctid` reads NULL in every join and binds to non\-relation range entries** \(filed
+  2026\-10\-20 by M0146\-0236; S2 escalation, owner to place\)\.
+  Kind: impl
+  Parent: M0146-0236
+  - Repro: `CREATE TABLE a\(id int\); CREATE TABLE b\(id int\); INSERT ...;`
+    - `SELECT a\.ctid, b\.ctid FROM a JOIN b USING \(id\)` returns NULL for both; PG returns each row's TID\.
+    - `SELECT ctid FROM \(SELECT \* FROM a LIMIT 5\) s` returns values; PG errors 42703 \(a subquery has no ctid\)\.
+    - `SELECT ctid FROM a, LATERAL \(SELECT 1\) l` errors "ambiguous"; PG resolves it to a\.
+    - `lag\(ctid\)`, `PARTITION BY ctid` and a run condition over ctid read NULL inside a WindowAgg\.
+  - Cause: ctid is a CTIDExpr reading one TID side\-channel per slot; a join row has two sources, and
+    resolveColumnRefAt binds `ctid` to any range binding, not only to relations\.
+  - PG: ctid is a Var with attno \-1 of its relation, projected by the scan and carried up like any column\.
+    Resume: give CTIDExpr \(or a system\-column Var\) its source binding, have the scan emit it as a column, and
+    resolve only against RTE\_RELATION bindings\.
+  - Gate: correctness\-only under the S7 carve\-out; no plan instrument\.
+- [ ] **M0146\-0239 — `xmin`, `xmax`, `cmin` and `cmax` system columns do not resolve** \(filed 2026\-10\-20 by
+  M0146\-0236\)\.
+  Kind: impl
+  Parent: M0146-0236
+  - Repro: `SELECT xmin, xmax, cmin, cmax FROM t` errors 42703 `column "xmin" does not exist`; PG returns the heap
+    tuple header's values \(heap\_getsysattr\)\.
+  - Resume: resolve them as system\-column Vars of their relation \(the same design as M0146\-0238\) and read
+    t\_xmin, t\_xmax \(HeapTupleHeaderGetRawXmax\) and the combo\-cid–aware cmin/cmax from the scanned tuple\.
+  - Gate: correctness\-only under the S7 carve\-out; no plan instrument\.
 - [x] **M0146\-0240 — join\-method: TPC\-DS SF1 Q77 web branch — PG Merge Left Joins the ws and wr CTEs; goopg Hash
   Left Joins them, and sorts a merge join's output that already carries the group key's order** \(filed 2026\-10\-20
   by the S9 pass at cdb6a4513\)\.
@@ -11029,6 +11078,21 @@ Movement: yes — TPC\-DS SF0\.25 match 89→90, SF1 76→77 \(Q39\)
     - Gates: units, internal/postmaster, TestPort\_RegressSuite, TestPort\_Isolation\*, tpch\-spotcheck, acceptance
       arm \(values identical\), TPC\-H parity 22/22 \(plans unchanged\), sf025 PASS=99 same=99, tpcds\-fireset PASS\.
   Movement: yes — TPC\-DS SF1 match 98→99 \(Q72\)
+
+- [ ] **M0146-0243 — Incremental Sort path counts `enable_sort` in `DisabledNodes`; PG's does not** \(filed 2026\-10\-27
+  by M0147\-0043\)\. `incrementalSortPathWithGroups` \(`internal/optimizer/incrementalsortpaths.go`\) sets
+  `DisabledNodes: disabledNodesFor\(\!cp\.enableSort, sub\)` and its comment says cost\_incremental\_sort folds
+  enable\_sort in via cost\_sort\. It does not: PG 18\.3 `cost_incremental_sort` asserts `enable_incremental_sort`
+  and sets `path\->disabled_nodes = input_disabled_nodes` \(`postgres/src/backend/optimizer/path/costsize.c:2123\-2125`\);
+  only `cost_sort` adds `enable_sort ? 0 : 1` \(:2162\)\. With `enable_sort=off` goopg disables an Incremental Sort that
+  PG would keep, so the ORDERED tournament can pick a different arm\.
+  Kind: impl
+  Parent: none
+  - Rank: below item 10 — no TPC\-H/TPC\-DS query diverges at default GUCs \(the census runs with enable\_sort on\)
+    \(S7 carve\-out\)\.
+  - First step: set `DisabledNodes` to the input's own count \(`sub\.DisabledNodes`\), fix the comment, and pin it with
+    a unit test that plans the ORDERED rel under `enable_sort=off` and expects the Incremental Sort to keep zero
+    disabled nodes; cross\-check one `SET enable_sort = off` EXPLAIN against a scratch PG\.
 
 ## M0147 — Lever retirement (filed 2026-10-21, owner decision)
 
@@ -11624,10 +11688,13 @@ Basis: the 2026-10-21 lever census and its review
 **Milestone doc:** `docs/milestones/0149-replication-tap-port.md` — its
 compatibility contract \(C1–C4\), task model, inventory rule and canonical
 queue are binding.
-**Rank:** banner item 10, after the already-filed M0122 queue and
-immediately before M0148; M0148 is paused while M0149 has a selectable
-task. M0149 tasks and all their descendants inherit item-10 rank — the S7
-correctness-only carve-out does not demote them.
+**Rank:** banner item 10, after the already-filed M0122 queue. M0148 is
+HELD (owner decision 2026-12-09) and is not selectable; M0149 remains the
+active item-10 milestone. M0149 tasks and all their descendants inherit
+item-10 rank — the S7 correctness-only carve-out does not demote them.
+**Queue order:** the top-level task order below is the canonical queue in
+`docs/milestones/0149-replication-tap-port.md`; it is exempt from the
+id-sort rule (`QUEUE-ORDER-FAMILIES: M0149`).
 **Task model:** one task per upstream TAP test, in the order below, plus
 nine re-port tasks \(`M0149-0075` … `M0149-0083`\) for the shortcut ports
 already `port` at filing — their inventory rows stay `port` while the
@@ -12864,19 +12931,6 @@ verify each at HEAD when the task starts.
     - string\_to\_table is missing; this is filed as M0149\-0001h1a78f.
     - Design: docs/design/0100\-0149/0149\-0001h1a78b\-array\-constructor\-type.md \(new section\).
     Movement: yes — regress runner arrays 1271 → 1214 \(same\-list A/B against HEAD over 19 cases, none worse\)
-- [!] **M0146-0014-s9rename — s9\-census\-due.sh misses a census directory that was renamed** (filed 2026-11-23 by the census routing-20261123a pass; owner-only file)
-  Kind: harness
-  Parent: M0146-0014
-  - The local census helper tmp/census.sh had a bug: one shell variable held both the series name and the binary's
-    sha256. It committed 5bf05c07e under `routing-<sha>a`. 2246e213c renamed the directory to `routing-20261123a`.
-  - scripts/s9-census-due.sh finds the newest census with `--diff-filter=A`, so it does not see a renamed ROUTING.md.
-    It then reports DUE with `unparsable-capture-sha`, read from the old path.
-  > \#\# ESCALATION 2026\-11\-23 \(owner\-only\) — M0146\-0014\-s9rename
-  > The loop changed both `--diff-filter=A` in scripts/s9\-census\-due.sh to `AR`, and with that the check reports
-  > REUSE on routing\-20261123a. The pre\-commit protected\-region guard rejected the commit, and the shell guard
-  > blocks reverting the file. The change is still in the working tree and STAGED. Please commit or revert it.
-  > Without it, the next census that adds routing\-20261123b restores discovery: an added ROUTING.md is the newest
-  > again. Until then the check reports a spurious DUE.
 - [x] **M0149-0001h1a78f — string\_to\_table is missing** (filed 2026-11-23 by M0149-0001h1a78c)
   Kind: impl
   Parent: M0149-0001h1a
@@ -18570,25 +18624,32 @@ verify each at HEAD when the task starts.
 - [!] **M0149-0074 — port recovery/t/027_stream_regress.pl** — blocked-on M0148 regress parity (and M0149-0074a)
   Kind: impl
   Parent: none
+  - HELD 2026-12-09: M0148 is frozen by the banner; this task stays `[!]`
+    and is not selectable. The owner lifts the hold.
   Upstream: `postgres/src/test/recovery/t/027_stream_regress.pl` — full regress schedule on a streaming primary; `pg_dumpall` of primary and standby compared.
   Likely prerequisites \(verify at start\): replay of every regress-exercised WAL record; pass requires M0148 regress parity — if reached first, land the replication children, then mark `[!] blocked-on M0148 regress parity` \(explicit blocker, not a ledger park\).
+
+- [!] **M0149-0074a — after the regress schedule on a goopg primary, a goopg standby's pg\_dumpall and pg\_catalog dump equal the primary's**
+  Kind: impl
+  Parent: M0149-0074
+  - HELD 2026-12-09: `[!] blocked-on M0148 (held)` with parent M0149-0074;
+    M0148 is frozen by the banner. Not selectable until the owner lifts the
+    M0148 hold.
+  - Discovery run: tapnode primary \+ streaming standby with a physical slot \(max\_connections 25, max\_prepared\_transactions 10, synchronize\_seqscans off\); run scripts/pg\-regress\-runner.sh's parallel\_schedule against the primary \(regress failures expected until M0148\); `select setval(seqrelid, nextval(seqrelid)) from pg_sequence`; wait for replay; diff `pg_dumpall --no-sync --no-statistics --restrict-key=test` \(primary with \-\-no\-unlogged\-table\-data\). Each differing object is a replay\-fidelity child. Then the same with pg\_dump \-\-schema pg\_catalog after a restart with autovacuum off.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
 **Milestone doc:** `docs/milestones/0148-regress-coverage-closure.md`.
-**Rank:** banner item 10 after the already-filed M0122 queue and after M0149
-(paused while M0149 has a selectable task; owner decision 2026-11-15). The
-milestone document defines the canonical suite queue and is binding. A suite
-parent stays
+**Rank:** HELD by the owner (2026-12-09). M0148 is not in the item-10
+fallback chain and is not selectable; the 2026-10-29 queue decision is
+suspended until the owner lifts the hold. The milestone document defines the
+canonical suite queue and is binding once the hold is lifted. A suite parent
+stays
 open until its output matches PostgreSQL 18.3; every missing prerequisite is
 filed and implemented as that suite task's child. Ledger-only parking is not a
 completion path.
 
   - 2026\-11\-25 \(blocked\): 027's "regression tests pass" assertion runs pg\_regress parallel\_schedule against the primary, so it needs M0148 regress parity, per this entry. It also loads pg\_stat\_statements through shared\_preload\_libraries \(compute\_query\_id = regress, pg\_stat\_statements.max\) and checks its contents. The replication part — the standby replays everything the regress workload writes, and pg\_dumpall / pg\_dump \-\-schema pg\_catalog of primary and standby are identical — is filed as M0149\-0074a.
-- [ ] **M0149-0074a — after the regress schedule on a goopg primary, a goopg standby's pg\_dumpall and pg\_catalog dump equal the primary's**
-  Kind: impl
-  Parent: M0149-0074
-  - Discovery run: tapnode primary \+ streaming standby with a physical slot \(max\_connections 25, max\_prepared\_transactions 10, synchronize\_seqscans off\); run scripts/pg\-regress\-runner.sh's parallel\_schedule against the primary \(regress failures expected until M0148\); `select setval(seqrelid, nextval(seqrelid)) from pg_sequence`; wait for replay; diff `pg_dumpall --no-sync --no-statistics --restrict-key=test` \(primary with \-\-no\-unlogged\-table\-data\). Each differing object is a replay\-fidelity child. Then the same with pg\_dump \-\-schema pg\_catalog after a restart with autovacuum off.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
@@ -18887,536 +18948,6 @@ completion path.
     M0148-0001c3 (filed after the regress-closing children: it closes no
     regress hunk).
   Movement: none — instrument artefact — costs moved to PG's exactly (scratch-PG witnesses; TPC-H Q2/Q11 cost text in routing-20261102f) but no regress text, plan shape or census verdict depends on them.
-- [x] **M0148-0001d — GROUP BY column reduction via functional dependencies
-  and canonical pathkey key order**.
-  Kind: impl
-  Parent: M0148-0001
-  `group by t1.a,t1.b,t1.c,t1.d` over a unique-indexed join key reduces the
-  Group Key to `t1.a, t1.b` (partitioned p_t1 PK case: parent Vars, not
-  leaf-branch Vars); key ORDER is canonical pathkey order (`Group Key: x, y`
-  for `group by y, x` when the index presorts). PG:
-  `remove_useless_groupby_columns` (planner.c) + EC-driven grouping keys
-  (`optimizer/inherit/agg_group_keys`? no: `pathkeys.c`/`equivalences.c`
-  canonical ordering). Verify hunks 1172-1232.
-  - Recon run-2 loop #5 (2026-11-02, no code; the nightly batch held the
-    gates): current hunks 1211/1225 are this task. goopg already removes
-    t1.c/t1.d (PK, `pruneUselessGroupByColumns`) and t2.z (t2 PK covered),
-    but keeps `t2.x`/`t2.y`. PG drops them in standard\_qp\_callback
-    (planner.c:3502-3525): `make_pathkeys_for_sortclauses_extended(...,
-    remove_redundant = true)` removes from processed\_groupClause every item
-    whose pathkey is redundant — `pathkey_is_redundant` (pathkeys.c): its EC
-    holds a constant (ported: `redundantConstGroupKeys`,
-    groupkeyconst.go, M0146-0005ak) OR its EC is already in the pathkey list
-    (NOT ported). The inner-join ON `t1.a = t2.x and t1.b = t2.y` merges
-    {t1.a, t2.x} and {t1.b, t2.y}, so the later members go.
-    - Plan: beside the const arm (planner.go ~9823), union-find the input
-      column indices over top-level WHERE and INNER-join ON `col = col`
-      conjuncts (bare columns, same type; outer-join ON clauses form no
-      merged EC in PG 16+ and must not count), walk groupExprs in order and
-      drop a key whose class already had a kept member; the dropped column
-      rides the same functionally-determined passthrough the const arm uses
-      (`pruned` map).
-    - Expected: hunks 1211 (`Group Key: t1.a, t1.b`) and 1225
-      (`t1.a, t1.b, t2.z`) close. Hunks 1248/1271 are M0148-0001k's (member
-      aliases `t1_1`/`t1_2`; partitioned parent Var naming `p_t1.a` vs
-      goopg's `p_t1_1.a`).
-  - LANDED run-2 loop #10 slice 1 `5ae6f5416` — `redundantConstGroupKeys`
-    gains pathkey\_is\_redundant's duplicate-EC arm (union-find over WHERE +
-    inner-join ON `col = col`, same type, no outer join in FROM; a const pin
-    propagates through the class; a repeat of the SAME column stays a key).
-    Pin `TestGroupByKeysRedundantByEquivalence` (6 shapes vs scratch PG 18.3
-    + values; mutation-checked). Hunks 1211/1225 closed byte-exact.
-    - Gates: spotcheck Q12=2/Q13=35, sf025 PASS=99 shapes 99 same,
-      acceptance arm 24 MATCH, fireset SF0.25+SF1 fires=none, pgbench smoke.
-    - Remaining in 0001d's scope: hunk 1271 — the partitioned `p_t1` group
-      key prints the first leaf's Var (`p_t1_1.a, p_t1_1.b`) where PG prints
-      the parent's (`p_t1.a, p_t1.b`): PG groups over the appendrel parent's
-      Vars (the Append's tlist is the parent rel's), goopg's key chase
-      descends into the first Append member. Hunk 1248 is 0001k's (member
-      aliases); 1341 is 0001h's (DROP CASCADE view notices).
-  Movement: yes — regress aggregates 26 → 24 hunks (slice 1).
-  - LANDED run-2 loop #11 slice 2 `896430e99` — hunk 1271: a multi-leaf
-    partition fan-out's top SetOp carries the parent RTE (SetOp.RTID /
-    AppendRelName, the c2 apprelids mechanism) and every leaf allocates a
-    fresh RTID, so Append-level columns print the partitioned parent's
-    Vars (`Group Key: p_t1.a, p_t1.b`). Pin
-    `TestPartitionedGroupKeyNamesParent`. Regress runner HEAD vs change:
-    aggregates 24 → 23, partition\_join −383/−376 lines, partition\_aggregate
-    −60/−65, inherit −7/−6, partition\_prune +6/−1 (member labels that
-    matched only through goopg's default-partition-first expansion order —
-    see M0148-0001k).
-    - Gates: spotcheck Q12=2/Q13=35, sf025 PASS=99 shapes 99 same,
-      acceptance arm 24 MATCH, fireset SF0.25+SF1 fires=none, pgbench smoke.
-  - CLOSED run-2 loop #11: every 0001d hunk is closed (1248 is 0001k's,
-    1341 is 0001h's).
-  Movement: yes — regress aggregates 26 → 23 hunks over slices 1-2.
-- [x] **M0148-0001e — Incremental Sort presorted-key plans and
-  GroupAggregate pathkey alignment**.
-  Kind: impl
-  Parent: M0148-0001
-  `GROUP BY z,y,w,x` over `btg_x_y_idx` → GroupAggregate + Incremental Sort
-  (Presorted Key: x, y) with Group Key reordered to index pathkeys; merge-join
-  presorted group input; the `HashAggregate` vs `GroupAggregate+Sort` election
-  for `group by g%10000` on `agg_data_20k`; Index Cond pushdown (no
-  duplicated Filter) and Subquery-Scan elision (`q1` case). PG:
-  `pathkeys.c`, `createplan.c create_incremental_sort`, `costsize.c
-  cost_incremental_sort`, projection-capable scan pathkeys. Verify hunks
-  2607-2759, 2847, 3129.
-  - LANDED slice 1 `fed4f53ed` (2026-11-02, run-2 loop #15): GROUP BY keys
-    reordered to the input's pathkeys (get_useful_group_keys_orderings /
-    group_keys_reorder_by_pathkeys) for the sorted GROUP_AGG arms;
-    `enable_group_by_reordering` consumed. btg `GROUP BY y, x` and
-    `GROUP BY z, y, w, x` now byte-identical; q1 lost its Sort + Subquery
-    Scan. Design: docs/design/0100-0149/0148-0001e-group-by-reordering.md.
-Movement: yes — regress aggregates diff lines -126/+150 → -105/+122
-  - LANDED slice 2 `f1709f7ab` (2026-11-02, run-2 loop #16): EXPLAIN
-    qualifies upper-node columns by the statement's range-table size
-    (es->rtable_size counts RTEs left with no plan node: pulled-up or
-    stripped subqueries, views, removed joins) via Explain.RtableSize. Fixes
-    q1 (PG prints `Group Key: btg.x, …`; slice 1's records had the direction
-    reversed). Regress: incremental_sort -66/-66, window -60/-60,
-    groupingsets -7/-7, aggregates -3/-3, subselect -3/-3, join -2/-2,
-    select_distinct -1/-1; 27 suites unchanged.
-Movement: yes — regress aggregates diff lines -217/+179 → -214/+176
-  - LANDED slice 3 `f26987104` (2026-11-02, run-2 loop #17): merge join
-    sorts a presorted outer with an Incremental Sort (PG 18
-    try_mergejoin_path outer_presorted_keys); the rotation election already
-    existed. btg merge-join block byte-identical; incremental_sort 326 → 307
-    diff lines.
-Movement: yes — regress aggregates diff lines 390 → 377
-  - LANDED slice 4 `058e52bae` (2026-11-02, run-2 loop #18): GROUP BY
-    reordering also over the presorted-aggregate keys (reorder the
-    num_groupby_pathkeys prefix, keep the aggregate keys behind it); the
-    array_agg(DISTINCT w) block lost its Sort and groups as `y, x`.
-Movement: yes — regress aggregates diff lines 377 → 372
-  - LANDED slice 5 `11579ae1d` (2026-11-02, run-2 loop #19): grouping Agg
-    paths carry their input's disabled_nodes (cost_agg's
-    input_disabled_nodes floor, in addAggPath); `group by g%10000` under
-    work_mem 64kB + enable_sort off is now PG's HashAggregate.
-Movement: yes — regress aggregates diff lines 372 → 362
-  - LANDED slice 6 `6d6fa7019` (2026-11-02, run-2 loop #20): EXPLAIN
-    VERBOSE qualifies quals and keys (show_scan_qual `SubqueryScan ||
-    verbose`, upper quals/keys `rtable_size > 1 || verbose`); resolves
-    ledger M0125-0039 arm a. 7 suites improved, 27 unchanged.
-Movement: yes — regress aggregates diff lines 362 → 360 (explain 592 → 578, subselect 1462 → 1438)
-  - CLOSED 2026-11-02 (run-2 loop #21): every btg-region plan gap the
-    task named is landed (slices 1-6). Residue moved, not dropped:
-    - the array_agg(DISTINCT …) block's Output line and the `Disabled:
-      true` lines → M0148-0001f (its stated scope);
-    - the Index Only Scan `Filter` repeating its Index Cond → filed as
-      M0148-0001e1 (an executor-sensitive composite-index range-scan
-      change; ledger row 2026-11-02);
-    - the `group by g%10000` election landed as slice 5; "hunks 2847,
-      3129" were stale expected-file numbers for the btg / g%10000 hunks,
-      both now closed.
-- [x] **M0148-0001f — EXPLAIN Output() targetlist rendering**.
-  Kind: impl
-  Parent: M0148-0001
-  PG's verbose/explain prints the PRUNED per-node targetlist with qualified
-  Vars (`tenk1_2.unique1`, not all columns bare), aggregate-expression labels
-  (`(sum((s1.s1 + s2.s2)))`, `ARRAY(SubPlan 1)`, `PARTIAL variance(...)`,
-  `(InitPlan 1).col1`), `ORDER BY`/`Group Key` operand parenthesization
-  (`(g % 10000)` not `((g % 10000))`), `Function Call:` before `Output:`, and
-  the merge-scan `Disabled: true` lines. PG: `explain.c` `show_tle`/
-  `explain_target_list` + `ruleutils.c` deparse context. Verify hunks
-  608-690, 1899-1929, 2910-2947, 3129 key-text lines.
-  - LANDED slice 1 `29d2af8d5` (2026-11-02, run-2 loop #22): `Disabled:
-    true` per PG 18 plan_is_disabled (PlanCost.Disabled stamped from the
-    producing path; prebuilt re-stamps keep the bit; JSON property), and
-    Incremental Sort no longer counts enable_sort (cost_incremental_sort).
-    The three merge-join blocks are byte-identical. Design:
-    docs/design/0100-0149/0148-0001f-explain-output-rendering.md.
-Movement: yes — regress aggregates hunks 24 → 21 (diff lines 360 → 348)
-  - LANDED slice 2 `2faedaef2` (2026-11-02, run-2 loop #23): VERBOSE
-    Output: printed right after the node line (before Inner Unique and every
-    qual/key) and its columns qualified by show_plan_tlist's
-    `rtable_size > 1` rule. Unmatched PG Output: lines 979 → 895 across 34
-    suites; 0 wrongly-qualified.
-Movement: yes — regress join diff lines 15034 → 14932 (subselect 1438 → 1384)
-  - LANDED slice 3 `52feaacf9` (2026-11-02, run-2 loop #24): an
-    Aggregate's VERBOSE Output: deparses its targetlist (grouping columns +
-    aggregate calls, via aggOutputKeyExpr). Unmatched PG Output: lines
-    895 → 889.
-Movement: yes — regress aggregates diff lines 348 → 344
-  - LANDED slice 4 `5d9870a21` (2026-11-02, run-2 loop #25):
-    generate_series FROM items carry their RTE's RTID, so EXPLAIN names
-    their columns (`s2.s2`). Unmatched PG Output: lines 889 → 884.
-Movement: yes — regress aggregates diff lines 344 → 328
-  - LANDED slice 5 `c2c98388e` (2026-11-02, run-2 loop #26): Output: of
-    an Aggregate and of a Sort/IncrementalSort/Limit over it follows the
-    select list (from the invisible Project) with resjunk grouping columns,
-    parenthesised on pass-through nodes. Unmatched PG Output: 884 → 881.
-Movement: yes — regress aggregates diff lines 328 → 322
-  - LANDED slice 6 `be7ff69eb` (2026-11-02, run-2 loop #27): Partial
-    Aggregate Output: prints `PARTIAL sum(a)` (get_agg_expr skip-final
-    marking), the Gather / Gather Merge above `(PARTIAL sum(a))`. Unmatched
-    PG Output: lines 242 → 238 on the 9 aggregate/Gather suites.
-Movement: yes — regress aggregates diff lines 169 → 161
-  - CLOSED 2026-11-02 (run-2 loop #27): the named items are landed —
-    Disabled lines (slice 1), Output placement + show_plan_tlist prefix
-    (slice 2), aggregate labels (slices 3, 6), function-RTE naming (slice 4),
-    select-list order + resjunk + parenthesisation over aggregates (slice 5);
-    `Function Call:` already prints after `Output:` as in PG, and the
-    `(g % 10000)` group-key parenthesisation matched with M0148-0001e slice 5.
-    Residue moved, not dropped: pruned per-node targetlists (planner-side,
-    the dominant remaining Output gap) → filed M0148-0001f1; cast deparsing,
-    other SRF kinds, resjunk sort keys and join outputs over aggregates are
-    ledgered (2026-11-02 rows) and listed in M0148-0001f1's scope.
-- [x] **M0148-0001g — pg_get_viewdef deparser fidelity**.
-  Kind: impl
-  Parent: M0148-0001
-  goopg echoes a lowercase near-verbatim view text; PG deparses the stored
-  parse tree: upper-case keywords, qualified column refs (`v.a`),
-  coerced-constant casts (`(0,NULL::integer,NULL::text)`,
-  `(0.5)::double precision`, `'AZZZZ'::name`), output AS names, function-RTE
-  column aliases (`i(i)`), `ORDER BY c USING ~<~ NULLS LAST` rendering, and
-  WITHIN GROUP/FILTER aggregate clauses. PG: `ruleutils.c
-  pg_get_viewdef_worker`/`generate_viewdef`/`get_rule_expr` (+
-  `transformRuleExpr` T_Aggref agg_order/agg_within_group/agg_filter arms).
-  Verify hunks 1637-1726, 2284.
-  - LANDED slice 1 `cc0d25b7f` (2026-11-02, run-2 loop #28): subset port of
-    get_query_def (viewdef_deparse.go): pretty-indent layout, qualification
-    by rtable size, output names, FROM aliases + column-alias lists, typed
-    VALUES constants, get_simple_values_rte, aggregate DISTINCT/ORDER
-    BY/USING/FILTER; stored text outside the subset. The seven agg_view1
-    hunks match. Design: docs/design/0100-0149/0148-0001g-viewdef-deparser.md.
-Movement: yes — regress aggregates hunks 21 → 14 (diff lines 314 → 266)
-  - LANDED slice 2 `025d72204` (2026-11-02, run-2 loop #29): ordered-set
-    aggregates (WITHIN GROUP) with coerced direct arguments
-    (`(0.5)::double precision`, hypothetical-set `'AZZZZ'::name`).
-    aggordview1 matches.
-Movement: yes — regress aggregates hunks 14 → 13 (diff lines 266 → 251)
-  - CLOSED 2026-11-02 (run-2 loop #29): both hunk groups the task names
-    (1637-1726 agg_view1, 2284 aggordview1) match. Breadth residue filed as
-    M0148-0001g1 (pretty mode / psql \d+, joins, set ops, CTEs, windows,
-    CASE, casts, sublinks, literals outside VALUES, search-path schema
-    qualification) — ledgered 2026-11-02.
-- [x] **M0148-0001h — DROP … CASCADE records and reports view dependencies**.
-  Kind: impl
-  Parent: M0148-0001
-  `drop table t1 cascade` must emit "drop cascades to 8 other objects /
-  DETAIL: drop cascades to view nontemp1 … temporal4" — CREATE VIEW must
-  record AUTO dependencies on its referenced relations (pg_depend). PG:
-  `recordDependencyOn` from `parse_analysis` (dependency.c
-  reportDependentObjects). Verify hunk 1302.
-  - CORRECTION 2026-11-02 (run-2 loop #30): the hunk is the reverse of the
-    text above — PG prints only `drop cascades to table t1c`; goopg
-    additionally dropped create_view.sql's eight testviewschm2 views
-    (nontemp1 … temporal4) when aggregates.sql dropped its TEMP t1. A
-    data-loss defect: view dependencies are matched by NAME, not OID.
-    Root causes found: (1) the DROP TABLE CASCADE path passed the raw
-    unqualified name (empty schema = "any"), unlike RESTRICT (M0134-0069);
-    (2) qualified references were compared by name only; (3) CREATE VIEW
-    under `search_path = s, public` places the view in public, not s;
-    (4) a temp table resolves with the public-equivalent empty schema, so
-    its drop matches public views over an unqualified same name.
-  - Slice 1 LANDED 73b858090 (2026-11-03): (1)+(2) fixed in operators_ddl.go
-    viewsDependingOnTable / selectRefsRelation + the CASCADE call; pin
-    TestDropTableCascadeLeavesOtherSchemasViews (fails before the fix).
-    Gates on one code_tree 8d2a3340fd7a: units, tpch-spotcheck, sf025 (99),
-    acceptance arm (24 MATCH), fire-set (fires=none on all three corpora).
-    Design docs/design/0100-0149/0148-0001h-drop-cascade-view-scope.md.
-    (3)+(4) are the remaining causes of the aggregates hunk — next slices;
-    the faithful fix is OID-bound dependencies recorded at CREATE VIEW
-    (pg_depend).
-  Movement: none — correctness fix (data loss) — no plan instrument; the aggregates single-suite hunk stays until causes (3)+(4) land; pin TestDropTableCascadeLeavesOtherSchemasViews
-  - Slice 2 LANDED 605d654ed (2026-11-03): CREATE VIEW placement by search_path,
-    DROP SCHEMA CASCADE member-first order, DROP VIEW search_path resolution,
-    visibility-qualified cascade notices; also fixed the must-pass
-    create_function_sql regression slice 1 introduced.
-    - aggregates `drop table t1 cascade` hunk: the four nontemp views are
-      gone; the four temporal views remain — implicitly temporary views over
-      create_view's temp t1 that PG drops at that session's end (cause 4,
-      temp-object session scope). Next slice.
-  - Slice 3 LANDED 7dddb23c0 (2026-11-03) — CLOSED: temporary views are
-    session-scoped. A view declared TEMP, or unqualified over a temp relation
-    (implicit, with PG's `view "v" will be a temporary view` NOTICE), is
-    stamped Temp/TempOwner and dropped at backend exit. Pin
-    TestImplicitTempViewIsSessionScoped (mutation-checked). Gates on
-    code_tree aa857a73053a: units, RegressSuite + PgDump + Isolation,
-    spotcheck, sf025 99/99, acceptance 24 MATCH, fire-set fires=none.
-    Residue filed as M0148-0001h1.
-  Movement: yes — regress runner aggregates 11 → 10 hunks / 247 → 231 diff lines (drop-cascade hunk matched), create_view 2467 → 2427
-- [x] **M0148-0001i — parallel-aggregation plan election (Finalize/Gather/
-  Partial over parallel scans)**.
-  Kind: impl
-  Parent: M0148-0001
-  `v_pagg_test` (view over GROUP BY agg) with `parallel_setup_cost=0`,
-  `max_parallel_workers_per_gather=4`, `parallel_workers=4` reloption:
-  Finalize HashAggregate → Gather → Partial HashAggregate → Parallel Seq
-  Scan (view-expanded), and `balk(hundred)` → Finalize Aggregate → Gather →
-  Partial → Parallel Index Only Scan. goopg has the split machinery
-  (parallel_agg_combine.go) but declines the election through the view /
-  for balk. PG: `createplan.c` (create_gatherwp) + `costsize.c
-  final_cost_agg`/`cost_gather` + reloption parallel workers
-  (`relation_get_parallel_workers`). Verify hunks 1899, 2847.
-  - Slice 1 LANDED d4a5f0b30 (2026-11-03): PARALLEL SAFE user aggregates with a
-    COMBINEFUNC split (Finalize/Gather/Partial); combineUserAggState is
-    nodeAgg's combine phase (INITCOND start, strict rules); the row
-    transport ships user states. The `balk(hundred)` hunk (~2880) now
-    matches. Design docs/design/0100-0149/0148-0001i-user-aggregate-combine.md.
-    - Fixed on the way (S2 class, PG 18.3-measured): the serial finish
-      called COMBINEFUNC(NULL, state) — PG never calls it outside a split
-      (p_csum returns 6; a strict SQL combinefn turned a sum NULL); and
-      int4_sum/int2_sum were missing as builtin SFUNCs (sum returned
-      INITCOND 0).
-    - Gates on code_tree 2c62d08629d2: units, RegressSuite + PgDump,
-      spotcheck, sf025 99/99, acceptance 24 MATCH, fire-set fires=none.
-    - Remaining here: the `v_pagg_test` hunk (~1929) — PG elects Finalize
-      HashAggregate -> Gather -> Partial HashAggregate -> Parallel Seq Scan
-      under GroupAggregate/Sort/ProjectSet; goopg plans serially and adds a
-      top Sort.
-  Movement: yes — regress runner aggregates 10 → 9 hunks / 231 → 209 diff lines (balk hunk matched)
-  - Slice 2 LANDED 8397f3cdd (2026-11-03) — CLOSED: unordered array_agg /
-    string_agg split as in PG 18 (combine functions; RECORD argument refused
-    per agg_args_support_sendreceive), and a view's body is planned under
-    the session's PlannerSettings (Plan(tbl.View) used the defaults, so no
-    planner GUC reached a view). The v_pagg_test inner aggregate now plans
-    PG's Finalize HashAggregate -> Gather -> Partial HashAggregate split.
-    Gates on code_tree dc912175300d: units, RegressSuite + PgDump +
-    Isolation, spotcheck, sf025 99/99, acceptance 24 MATCH, fire-set
-    fires=none. Residue (view pull-up) filed as M0148-0001i1.
-  Movement: yes — regress runner aggregates single-suite 209 → 208 diff lines (v_pagg_test hunk now differs only in view pull-up)
-- [x] **M0148-0001k — inheritance/partition appendrel scans: per-member
-  restriction pushdown and `<parent>_N` member aliases**.
-  Kind: impl
-  Parent: M0148-0001
-  Witnessed while scoping M0148-0001c (c2): `select * from minmaxtest where
-  f1 > 1` over an inheritance tree plans `Append  Filter: (minmaxtest.f1 >
-  1)` with members `Seq Scan on minmaxtest1`, where PG pushes the
-  translated restriction into every member (`Seq Scan on minmaxtest1
-  minmaxtest_2 / Filter: (f1 > 1)`); partitions likewise (`Seq Scan on pp1`
-  vs PG `pp1 pp_1`). PG: `set_append_rel_size` (allpaths.c, restriction
-  translation via `adjust_appendrel_attrs`), `expand_single_inheritance_child`
-  (child RTE alias = parent's eref aliasname), `ExplainPreScanNode`
-  apprelids. Resume: the fan-outs in `internal/optimizer/planner.go`
-  (~5277 inheritance, the partition-leaf loop above it); member naming can
-  reuse c2's `SetOp.RTID`/`AppendRelName`. Scope: also moves `inherit`,
-  `partition_*` regress EXPLAINs; record the affected-hunk census first.
-  - Found run-2 loop #11 (M0148-0001d slice 2): goopg expands a partitioned
-    table's DEFAULT partition first; PG orders the members by partition
-    bound with the default last (PartitionDesc order, expand_partitioned_rtentry).
-    With the parent now claiming the bare alias, members print `t2_1` for
-    `mc3p_default` where PG prints `t2_9` (partition\_prune). Resume:
-    collectAllPartitionLeaves' order (planner.go) against PG's bound order.
-  - LANDED c0c648b80 (2026-11-03) — CLOSED: members carry the parent's
-    refname (`Seq Scan on minmaxtest1 minmaxtest_2`; inheritance Append
-    takes the parent RTID); a restriction filters at every member scan
-    (appendrel_pushdown.go, set_append_rel_size; moved, not copied); keys
-    above the Append name the parent (resolveKeySourceDepth declines the
-    first-branch chase for an inheritance/partition appendrel). Locking /
-    modifying plans keep the Append Filter — their EPQ recheck reads the
-    qual above the scan chain (isolation eval-plan-qual returned a removed
-    row when it moved). Design
-    docs/design/0100-0149/0148-0001k-appendrel-member-quals.md. Pin
-    TestExplainAppendRelMembers (mutation-checked). Gates on code_tree
-    4d6897878bca: units, RegressSuite + PgDump + Isolation, spotcheck,
-    sf025 99/99, acceptance 24 MATCH, fire-set fires=none. Residue filed as
-    M0148-0001k1.
-  Movement: yes — regress runner aggregates 9 → 8 hunks (208 → 193 lines), partition_join 5974 → 5801, partition_aggregate 1540 → 1473, tablesample 5 → 4 hunks; partition_prune 6382 → 6785 (no plan-time pruning)
-
-- [x] **M0148-0001j — DISTINCT-aggregate transition call ordering (NOTICE
-  interleave) + group output order for `mode() within group`**.
-  Kind: impl
-  Parent: M0148-0001
-  PG transitions the DISTINCT-agg input through the sort/tuplestore per
-  aggregate: `my_avg(distinct one), my_sum(one)` prints
-  `avg_transfn called with 1,1,3,3` (per-agg drain), goopg interleaves
-  `1,3,1,3`; the `mode() within group` group rows come out sorted (PG's
-  GroupAggregate) vs goopg hash order. PG: `nodeAgg.c
-  process_ordered_aggregate_single/multi` (tuplestore drain per agg per
-  group). Verify hunks 2186, 2420.
-  - LANDED a4f88b4aa (2026-11-03) — CLOSED: a grouping with a DISTINCT /
-    ORDER BY / WITHIN GROUP aggregate is never hashed (groupingHashable =
-    PG numOrderedAggs == 0; sorted arms take the group-key order when no
-    presorted keys exist); the elected aggregate marks PG's aggpresorted
-    (AggregateCall.Presorted, markPresortedAggs — only when the winner's
-    input pathkeys carry group keys + the agg's sort list; also on the
-    winner's spec, which an ORDER BY above rebuilds) and applyAgg runs it
-    per row, a DISTINCT repeat skipped (NOTICE 1,1,3,3); the state-sharing
-    key covers all args and the ORDER BY clause (find_compatible_trans).
-    Design docs/design/0100-0149/0148-0001j-ordered-aggregate-strategy-and-presorted.md.
-    Pins TestOrderedSetAggregateGroupingIsNotHashed,
-    TestPresortedAggregatesAreMarked, TestSharedStateSlotSeparatesOrderBy,
-    executor TestPresortedUserAggTransitionOrder. Gates on code_tree
-    5cb5da4c30a4: units, RegressSuite + PgDump + Isolation, spotcheck,
-    sf025 99/99, acceptance 24 MATCH, fire-set fires=none x3. Residue filed
-    as M0148-0001j1.
-  Movement: yes — regress runner aggregates 605 → 567 lines (mode() group-order hunk and DISTINCT NOTICE-order hunk gone); 13 other suites byte-identical
-
-- [x] **M0148-0001j1 — ordered aggregates under grouping sets run sorted;
-  DROP TYPE CASCADE drops dependent functions**.
-  Kind: impl
-  Parent: M0148-0001j
-  Residue of M0148-0001j. (1) PG never hashes a grouping with an ordered
-  aggregate, grouping sets included: `select ten, count(distinct s) from jt
-  group by rollup(ten)` plans `GroupAggregate  Group Key: ten  Group Key:
-  ()` over `Sort`; goopg plans `MixedAggregate` (no sorted grouping-sets
-  executor; groupingHashable's callers OR in GroupingSets). PG:
-  planner.c consider_groupingsets_paths / nodeAgg.c AGG_SORTED phases.
-  (2) `DROP TYPE avg_state CASCADE` leaves functions whose signature uses
-  the type (PG drops them with "drop cascades to function
-  avg_finalfn(avg_state)"); a re-CREATE then fails "function already
-  exists" and the stale function returns NULL. PG: dependency.c
-  (pg_depend type → proc). Resume: internal/executor DROP TYPE cascade
-  path (operators_ddl.go).
-  - LANDED 41be0e3ca (2026-11-03) — CLOSED: the sorted-rollup arm admits
-    ordered aggregates with no Mixed path and groupingSetsHashable keeps
-    hashing only when no sorted rollup exists (rollup/cube/grouping sets
-    with count(distinct)/array_agg ORDER BY/mode() plan and return as PG);
-    drop_type_dependents.go rebuilds the pg_depend edges (functions,
-    array type internal, aggregates via their support functions not
-    stype, typed tables) and runs findDependentObjects' walk — 2BP01 with
-    PG's DETAIL under RESTRICT, reported + dropped under CASCADE (enum,
-    composite, range). Design
-    docs/design/0100-0149/0148-0001j1-sorted-grouping-sets-and-drop-type-dependents.md.
-    Pins TestGroupingSetsOrderedAggRunsSorted, TestDropTypeDependents.
-    Gates on code_tree d7155d26414d: units, RegressSuite + PgDump +
-    Isolation, spotcheck, sf025 99/99, acceptance 24 MATCH, fire-set
-    fires=none x3. Residue filed as M0148-0001j2.
-  Movement: yes — regress runner groupingsets 1653 → 1614, typed_table 135 → 133
-
-- [x] **M0148-0001j2 — DROP TYPE: column / attribute / domain dependents,
-  OID order across catalogs; pg_proc array-arg OIDs**.
-  Kind: impl
-  Parent: M0148-0001j1
-  Residue of M0148-0001j1. (1) findDependentObjects also reaches columns
-  of ordinary tables (`drop cascades to column x of table t`, the column
-  dropped), attributes of other composite types and domains over the type
-  — drop_type_dependents.go covers functions, aggregates and typed tables
-  only. (2) goopg's routine OIDs come from a counter apart from relation
-  OIDs, so a mixed table/function dependent list reports in a different
-  order (regress typed_table: PG `persons, get_all_persons(), persons2`).
-  (3) pg_proc.proargtypes holds 0 for a composite-array argument (`st[]`;
-  ArgTypeOIDs unresolved). (4) Seen while probing: a SQL function using
-  `(s).total` on a composite parameter errors "column notation .total
-  applied to type unknown"; `CREATE TABLE … OF t (name WITH OPTIONS …)`
-  repeating a column is accepted where PG raises 42701 (typed_table
-  persons4). (5) Grouping sets that form no sorted rollup still hash with
-  an ordered aggregate (PG sorts or errors). Resume:
-  internal/executor/drop_type_dependents.go typeDependentObjects; catalog
-  OID allocation (routines vs relations); routine ArgTypeOIDs resolution
-  at CREATE FUNCTION.
-  - LANDED 2026-11-04 in 05b02362f — CLOSED (residue split to
-    M0148-0001j3): item (1). The walk reaches table columns (also through
-    the array type), composite attributes and domains, recursing through
-    the domain, in object_address_comparator order. CASCADE drops columns
-    (dropColumn fromDependency: no typed-table/inherited guard), attributes
-    (shared replaceCompositeFields) and domains (dropDomainObject).
-    execDropDomain uses the same walk; DROP DOMAIN CASCADE used to drop
-    whole TABLES. Also fixed: a CREATE TABLE failing after registration
-    (inline FK type check) left the relation behind, even under ROLLBACK.
-    Design docs/design/0100-0149/0148-0001j2-drop-type-column-dependents.md.
-    Pin TestDropTypeColumnDependents. Live probes byte-identical to a
-    scratch PG. Gates on code_tree 43a470fd: units, RegressSuite + PgDump
-    + Isolation, spotcheck, sf025 99/99, acceptance, fire-set fires=none x3.
-  Movement: regress — 37-suite A/B: alter_table 3648→3623, domain 1752→1718, create_table 639→615, plpgsql 4009→4000, insert 1057→1055; enum unchanged; create_type 402→406 and privileges 3879→3925 on residue (routine OID order, missing type USAGE checks)
-- [x] **M0148-0001j3 — DROP TYPE residue: OID order across catalogs,
-  type USAGE privilege checks, DROP TYPE of a domain, composite-array
-  pg\_proc OIDs**.
-  Kind: impl
-  Parent: M0148-0001j2
-  Residue of M0148-0001j2 (items 2-5 carried over plus new findings).
-  (1) Routine OIDs come from a counter apart from relation/type OIDs, so a
-  mixed function/column/domain dependent list reports out of PG order
-  (regress create\_type myvarchar: PG lists the domain last; typed\_table
-  `persons, get_all_persons(), persons2`). (2) pg\_proc.proargtypes holds 0
-  for a composite-array argument (`st[]`). (3) `(s).total` on a composite
-  SQL-function parameter errors "applied to type unknown"; `CREATE TABLE …
-  OF t (name WITH OPTIONS …)` repeating a column is accepted (PG 42701).
-  (4) Grouping sets with no sorted rollup hash an ordered aggregate. (5)
-  NEW: type USAGE privilege checks are missing (aclcheck\_error\_type:
-  CREATE TABLE / ALTER TABLE ADD COLUMN / ALTER COLUMN TYPE / CREATE TYPE /
-  ALTER TYPE ADD ATTRIBUTE / CREATE DOMAIN / CREATE FUNCTION / CREATE
-  AGGREGATE / CREATE CAST / CREATE OPERATOR) — regress privileges creates
-  objects PG refuses, which then block `DROP DOMAIN priv_testdomain1`.
-  (6) NEW: `DROP TYPE <domain>` is accepted by PG (RemoveObjects over
-  pg\_type); goopg's execDropType does not resolve domains. (7) NEW: view
-  columns over the type depend through the `_RETURN` rule, not modelled.
-  Resume: catalog OID allocation (one counter for routines and relations,
-  as PG's GetNewOidWithIndex); executor type-reference resolution for an
-  aclcheck on USAGE (pg_type typacl); execDropType domain arm.
-  - LANDED 88ef78511 + d5a987211 (2026-11-11) — CLOSED (residue split to
-    M0148-0001j4): items (5) and (6). Type USAGE aclchecks at every
-    aclcheck\_error\_type site (type\_usage\_acl.go checkTypeUsage; array
-    types use the element ACL, NULL typacl grants PUBLIC), ExecGrant\_Type
-    0LP01/42809 and restrict\_and\_check\_grant, ROLLBACK reverting
-    session-level SET ROLE / SESSION AUTHORIZATION (AtEOXact\_GUC;
-    connTxState.txRolePrior), CREATE CAST domain warning, user types in DROP
-    AGGREGATE/OPERATOR args; DROP TYPE resolves a domain. The 88ef78511 part
-    was committed together with the deepwiki docs, outside a loop.
-    Design doc docs/design/0100-0149/0148-0001j3-type-usage-privilege-and-drop-type-domain.md.
-  - Gates: units, postmaster, TestPort\_RegressSuite PASS; tpch-spotcheck
-    PASS; sf025 99/99; acceptance 24 MATCH; nightly 20261111-165815 PASS on
-    88ef78511; census routing-20261111a IDENTICAL x3.
-Movement: yes — regress privileges 3925→3781 (create\_operator 243→196, alter\_generic 840→804, domain 1718→1717)
-- [x] **M0148-0001j4 — DROP TYPE residue (2): OID order across catalogs,
-  composite-array pg\_proc OIDs, composite field-select on SQL-function
-  params, typed-table column options, view `_RETURN` type dependency**.
-  Kind: impl
-  Parent: M0148-0001j3
-  Residue of M0148-0001j3 items (1)-(4) and (7), unchanged in substance.
-  (1) Routine OIDs come from a counter apart from relation/type OIDs, so a
-  mixed function/column/domain dependent list reports out of PG order
-  (regress create\_type myvarchar; typed\_table `persons, get_all_persons(),
-  persons2`). (2) pg\_proc.proargtypes holds 0 for a composite-array
-  argument (`st[]`). (3) `(s).total` on a composite SQL-function parameter
-  errors "applied to type unknown"; `CREATE TABLE … OF t (name WITH OPTIONS
-  …)` repeating a column is accepted (PG 42701, transformOfType). (4)
-  Grouping sets with no sorted rollup hash an ordered aggregate. (5) View
-  columns over the type depend through the `_RETURN` rule, not modelled.
-  Also seen in regress privileges, outside type USAGE: the EXECUTE check
-  on an array-element coercion function (`'{1}'::int4[]::int8[]` as an
-  ungranted user), and `has_type_privilege` / `has_function_privilege`
-  failing "function … does not exist" in the default-privileges block.
-  Resume: catalog OID allocation (one GetNewOidWithIndex-style counter for
-  routines and relations/types); routine proargtypes for array-of-composite.
-  - Item (1) LANDED (2026-11-11, ddl(M0148-0001j4) commit): Routines.Create
-    draws from InMemory's counter (shareOIDCounter in NewInMemory; recovery
-    advances it); create\_type 406→402, typed\_table 133→131. Design doc
-    docs/design/0100-0149/0148-0001j4-shared-oid-counter.md. Gates: units,
-    TestPort\_RegressSuite + PgDump PASS, tpch-spotcheck PASS, sf025 99/99.
-  - Found: goopg CREATE TABLE draws one OID; PG draws three (relation, row
-    type, array type), so absolute OIDs drift while relative order is PG's
-    (ledger row).
-  - Item (2) LANDED (2026-11-11, 9de6fc9a8): pg\_proc proargtypes /
-    proallargtypes / prorettype carry user enum/domain/composite/range OIDs
-    and their array OIDs (executor.PGProcTypeOID; heap row, index key and
-    virtual view agree). It was TypeNameToOID's text fallback (25) in the heap
-    and 0 in the view. Regress neutral; gates units, RegressSuite+PgDump,
-    spotcheck, sf025 99/99, acceptance 24 MATCH.
-    - Found P0-E26: composite types are not re-registered at restart, so their
-      OIDs fall back after a restart (filed S2, escalated).
-  - Item (3a) LANDED (2026-11-11, 608929548): `(s).f`, `($1).f`, `s.f`,
-    `fn.s` over composite SQL-function parameters (typed Params through
-    SearchPathCatalog.ParamTypes, the sql\_fn\_parser\_setup analogue) and
-    PL/pgSQL `(v).f`. Regress rangefuncs 2289→2268, rowtypes −1,
-    updatable\_views −1. Gates units, RegressSuite+PgDump, spotcheck, sf025
-    99/99, acceptance 24 MATCH, fire-set fires=none ×3.
-    - Remaining (ledger): column-over-parameter precedence not modelled by
-      the text rewrite; a view row type is not a composite for
-      compositeTypeFields (rw\_view1\_aa); `(param).*` as a function
-      argument (IndirectionStar, rowtypes fcompos3).
-  - Item (3b) LANDED (2026-11-11, 2b010424e): a typed table's repeated
-    `col WITH OPTIONS` entry raises 42701 (MergeAttributes). Regress
-    typed\_table 131→117. Gates units, RegressSuite, spotcheck, sf025 99/99,
-    acceptance 24 MATCH.
-  - Item (4) LANDED (2026-11-11, 3ccf96d89): the residue was really the
-    unsortable-column case. Grouping sets mixing an unsortable (xid/cid/
-    aclitem) and an unhashable (bit/varbit/money/tsquery/tsvector) column,
-    or an unsortable set beside an ordered/DISTINCT aggregate, raise 0A000
-    could not implement GROUP BY (+DETAIL). Regress groupingsets 1523→1472.
-    Gates units, RegressSuite, spotcheck, sf025 99/99, acceptance 24 MATCH,
-    fire-set fires=none ×3.
-    - Remaining (ledger): sortability does not yet steer path choice, plain
-      GROUP BY has no check, domains over one-sided types are not classified.
-  - CLOSED 2026-11-11: items (1)-(4) landed. Item (5) — DROP TYPE reaching
-    views — moved to M0148-0001h1, whose OID-recorded view dependencies
-    (recordDependencyOnExpr at CREATE VIEW) it needs; goopg's view edges are
-    found by FROM-clause name matching with no column or type edges, and a
-    name-based shortcut here would cut against h1. Oracle output recorded
-    under h1.
-Movement: yes — regress create\_type 406→402, typed\_table 133→117, rangefuncs 2289→2268, groupingsets 1523→1472 (rowtypes −1, updatable\_views −1)
 - [x] **M0148-0001c3 — searched index paths take a NullTest as an index
   qual; NullTest-proven partial indexes; unanalysed partial-index size**.
   Kind: impl
@@ -19975,165 +19506,6 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
     - (f) has no witness: no regress expected output and no TPC-H/TPC-DS
       plan has a parameterized BitmapOr, and join.out's 8 BitmapOr plans
       already match.
-- [x] **M0148-0001c3a6 — c3a4 residue: join OR bitmap paths and the
-  array-literal / index-only leftovers**.
-  Kind: impl
-  Parent: M0148-0001c3a4
-  No regress or corpus witness today; ledgered 2026-11-14
-  (.ralph/deferral\_ledger.md, M0148-0001c3a4 rows).
-  - (f) generate\_bitmap\_or\_paths over join OR clauses (indxpath.c
-    bitjoinpaths / consider\_index\_join\_outer\_rels with OR clauses):
-    parameterized BitmapOr arms.
-  - (i) residue:
-    - a lone `= ANY ('{}')` as the probe (zero-element probe shape);
-    - cross-type array literals (`'{33,44}'::bigint[]` on int4);
-    - index-only scan width from the reltarget;
-    - an index-only prefix + range.
-  - Resume: (i) cross-type literals (moves one create\_index line); (f)
-    when a witness appears.
-  - 2026-11-14 (i) slice 1 LANDED: cross-type integer array literals
-    (`int4col = ANY ('{33,44}'::bigint[])`) merge into the index probe
-    as column quals (crossIntArrayLiteral).
-    - Out-of-range elements are dropped from the probe and kept in the
-      printed Const.
-    - Design: docs/design/0100-0149/0148-0001c3a6-c3a4-residue.md.
-    Movement: yes — regress create\_index 2708→2689
-    - Resume (i): the int2 untyped-literal rendering (`smallint[]`); the
-      primary cross-type probe; mixed-type OR bitmap arms (create\_index's
-      `tenthous = 1::int2 OR … 3::int8` BitmapOr).
-  - 2026-11-14 (i) slice 2 LANDED: explicitly cast integer literals of
-    another width (`int4col = 3::int8`, `-3::int8`, `1::int2`) are index
-    quals, plain and bitmap.
-    - They print as their own Const and are estimated from the column's
-      statistics.
-    Movement: yes — regress create\_index 2689→2664, partition\_prune
-    6755→6754
-    - Resume (i): group\_similar\_or\_args (per-type `= ANY` OR arms); an
-      out-of-range equality key as an empty-result probe; the int2
-      untyped-literal rendering.
-  - 2026-11-14 (i) slice 3 LANDED: an OR group of one cast integer type
-    becomes `= ANY ('{3,42}'::bigint[])` (orEqualitySAOP admits cast
-    Consts and requires one constant type).
-    - The create\_index mixed-type BitmapOr witness is identical to PG.
-    Movement: yes — regress create\_index 2664→2637
-    - Resume (i): an out-of-range equality key as an empty-result probe;
-      the int2 untyped-literal rendering; the primary cross-type array
-      probe. Then (f) when a witness appears.
-  - 2026-11-14 (i) slice 4 LANDED: every range bound is an index clause
-    (tightestIntBound + ExtraBounds).
-    - The tightest integer bound per direction is probed; the others print
-      in Index Cond in restriction order.
-    - Cast integer bounds merge behind an array and behind a leading
-      range.
-    Movement: yes — regress create\_index 2637→2535
-    - Resume (i): redundant bounds on bitmap scans and behind an array;
-      non-integer comparable bounds (text, numeric); out-of-range equality
-      probe; int2 literal rendering; primary cross-type array probe.
-  - 2026-11-14 (i) slice 5 LANDED: `col IN (…) AND col = const` is the
-    array path with the equality merged and printed after it, on plain,
-    index-only and bitmap producers (equalityMergedIntoLeadingSAOP).
-    Movement: yes — regress create\_index 2535→2500
-    - Resume (i): an equality behind the array on the next column
-      (multi-column prefix); the earlier leftovers.
-  - 2026-11-14 CLOSED. (i) landed in 5 slices (create\_index 2708→2500).
-    The remaining items have no regress or corpus witness, or belong to
-    another mechanism:
-    - (f) join OR bitmaps and every (i) leftover → M0148-0001c3a11
-      (parking item, no witness);
-    - row-comparison index quals with a non-catalog witness (create\_index
-      `ROW(thousand, tenthous) > ROW(NULL::integer, 5)`) →
-      M0148-0001c3a12;
-    - constant-NULL row elimination (create\_index `(thousand, tenthous)
-      in ((1,1001), (null,null))`) → M0148-0001c3a13.
-    Movement: none — instrument artefact — close-out bookkeeping; the
-    slices' own movement is recorded above
-- [ ] **M0148-0001c3a11 — c3a6 residue with no witness: join OR bitmaps and
-  array / bound leftovers**.
-  Kind: impl
-  Parent: M0148-0001c3a6
-  Parked 2026-11-14; take an item when a regress or corpus witness appears.
-  Ledgered in the M0148-0001c3a6 rows.
-  - (f) generate\_bitmap\_or\_paths over join OR clauses (parameterized
-    BitmapOr arms).
-  - A cross-type literal as the primary probe array.
-  - An untyped `'{1,2}'` on an int2 column printing `smallint[]`.
-  - An out-of-range equality key as an empty probe.
-  - Redundant bounds on bitmap scans, behind an array, beside a leading
-    NullTest; non-integer redundant bounds.
-  - An equality behind the array on the next column.
-  - A lone `= ANY ('{}')` probe; index-only width from the reltarget.
-  - From M0148-0001c3a12 \(closed 2026-11-14\):
-    - UPDATE / DELETE planning never takes a row-comparison index path;
-    - a row comparison behind an equality prefix, over DESC columns, or
-      one PG truncates to the index columns.
-- [x] **M0148-0001c3a12 — row-comparison index quals
-  (match\_rowcompare\_to\_indexcol)**.
-  Kind: impl
-  Parent: M0148-0001c3a6
-  Found 2026-11-14.
-  - Witness: create\_index `(thousand, tenthous) > (NULL, 5)` → PG `Index
-    Scan … Index Cond: (ROW(thousand, tenthous) > ROW(NULL::integer,
-    5))`; goopg `Seq Scan … Filter: (ROW(thousand, tenthous) > ROW(NULL,
-    5))`.
-    - It also names the NULL Const's type (`NULL::integer`).
-  - btree\_index's 5 pg\_proc lines (c3a5 (c)) need this too, plus
-    M0148-0001c3a7.
-  - Resume:
-    - indxpath.c match\_rowcompare\_to\_indexcol / expand\_indexqual\_
-      rowcompare: a RowExpr comparison whose leading columns are the
-      index's leading columns becomes an index qual;
-    - executor: a lexicographic row bound on the index (nbtree treats it
-      as an SK\_ROW\_HEADER scan key);
-    - EXPLAIN: `ROW(…) > ROW(…)` with typed Consts.
-  - 2026-11-14 slice 1 LANDED: a row comparison over the index's leading
-    columns is an index qual on Index Scan / Index Only Scan.
-    - The lossy leading bound is probed and the comparison checked per
-      entry (newIndexRowCheck); EXPLAIN prints `ROW(…) op ROW(NULL::integer,
-      …)`.
-    - A NULL constant estimates 0 rows.
-    - Design: docs/design/0100-0149/0148-0001c3a12-row-compare-index-quals.md.
-    Movement: yes — regress create\_index 2500→2483
-    - Resume: the bitmap form (BitmapIndexScan RowCompare + Recheck Cond);
-      prefix / DESC / truncated rows; btree\_index waits on c3a7.
-  - 2026-11-14 slice 2 LANDED: the bitmap form.
-    - BitmapIndexScan.RowCompare, a per-entry check and PG's Recheck Cond.
-    - indexScanPredicate (DML / FOR UPDATE reconstruction) includes the
-      comparison.
-    - Found and filed P0-E27 (S2, wrong results).
-    Movement: none — instrument artefact — the bitmap witnesses are not in
-    the diffed regress suites; the probe plans are identical to PG 18.3
-    (TestRowCompareIndexQual)
-    - Resume: DML index paths for row comparisons; prefix / DESC /
-      truncated rows; btree\_index waits on c3a7.
-  - 2026-11-14 CLOSED: the leftovers have no regress or corpus witness, so
-    they moved to M0148-0001c3a11 \(ledger row 2026-11-14\). btree\_index's
-    pg\_proc lines stay with M0148-0001c3a7.
-- [x] **M0148-0001c3a13 — constant-NULL row elimination in a row IN list**.
-  Kind: impl
-  Parent: M0148-0001c3a6
-  Found 2026-11-14.
-  - Witness: create\_index `(thousand, tenthous) in ((1,1001),
-    (null,null))` → PG `Index Scan … Index Cond: ((thousand = 1) AND
-    (tenthous = 1001))`; goopg `Seq Scan … Filter: (ROW(thousand,
-    tenthous) = ANY (ROW(1, 1001), ROW(NULL, NULL)))`.
-  - PG:
-    - transformAExprIn expands a row IN list into an OR of per-column
-      AND equalities (make\_row\_comparison\_op);
-    - eval\_const\_expressions folds the all-NULL AND to NULL;
-    - canonicalize\_qual / find\_duplicate\_ors drops a NULL or FALSE OR
-      arm in WHERE context (is\_check = false).
-  - Resume: expand RowExpr IN lists in the resolver (or a planner
-    pre-pass), then drop constant NULL OR arms in qual context.
-  - 2026-11-14 LANDED: planInExpr expands a row IN list
-    \(rowInListAsBooleanTree\); the existing FoldConstants and
-    reduceQualConstArms drop the NULL item.
-    - Both `(a, b)` and `ROW(a, b)` qualify; a width mismatch is 42601.
-    - Also fixes wrong values: a NULL item now gives NULL, not false
-      \(NOT IN: NULL, not true\).
-    - EXPLAIN prints a NULL AND / OR arm as `NULL::boolean`.
-    - Design: docs/design/0100-0149/0148-0001c3a13-row-in-list-expansion.md.
-    - Leftovers ledgered \(mixed row / scalar list; Result Output line\).
-    Movement: yes — regress create\_index 2483→2466
 - [x] **M0148-0001c3a5 — c3a3 residue: the plans that hold the last 21
   `… Backward` regress lines**.
   Kind: impl
@@ -20296,6 +19668,272 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
     - (c) btree\_index's 5 lines → M0148-0001c3a7.
     Movement: none — instrument artefact — close-out bookkeeping; the
     slices' own movement is recorded above
+- [x] **M0148-0001c3a6 — c3a4 residue: join OR bitmap paths and the
+  array-literal / index-only leftovers**.
+  Kind: impl
+  Parent: M0148-0001c3a4
+  No regress or corpus witness today; ledgered 2026-11-14
+  (.ralph/deferral\_ledger.md, M0148-0001c3a4 rows).
+  - (f) generate\_bitmap\_or\_paths over join OR clauses (indxpath.c
+    bitjoinpaths / consider\_index\_join\_outer\_rels with OR clauses):
+    parameterized BitmapOr arms.
+  - (i) residue:
+    - a lone `= ANY ('{}')` as the probe (zero-element probe shape);
+    - cross-type array literals (`'{33,44}'::bigint[]` on int4);
+    - index-only scan width from the reltarget;
+    - an index-only prefix + range.
+  - Resume: (i) cross-type literals (moves one create\_index line); (f)
+    when a witness appears.
+  - 2026-11-14 (i) slice 1 LANDED: cross-type integer array literals
+    (`int4col = ANY ('{33,44}'::bigint[])`) merge into the index probe
+    as column quals (crossIntArrayLiteral).
+    - Out-of-range elements are dropped from the probe and kept in the
+      printed Const.
+    - Design: docs/design/0100-0149/0148-0001c3a6-c3a4-residue.md.
+    Movement: yes — regress create\_index 2708→2689
+    - Resume (i): the int2 untyped-literal rendering (`smallint[]`); the
+      primary cross-type probe; mixed-type OR bitmap arms (create\_index's
+      `tenthous = 1::int2 OR … 3::int8` BitmapOr).
+  - 2026-11-14 (i) slice 2 LANDED: explicitly cast integer literals of
+    another width (`int4col = 3::int8`, `-3::int8`, `1::int2`) are index
+    quals, plain and bitmap.
+    - They print as their own Const and are estimated from the column's
+      statistics.
+    Movement: yes — regress create\_index 2689→2664, partition\_prune
+    6755→6754
+    - Resume (i): group\_similar\_or\_args (per-type `= ANY` OR arms); an
+      out-of-range equality key as an empty-result probe; the int2
+      untyped-literal rendering.
+  - 2026-11-14 (i) slice 3 LANDED: an OR group of one cast integer type
+    becomes `= ANY ('{3,42}'::bigint[])` (orEqualitySAOP admits cast
+    Consts and requires one constant type).
+    - The create\_index mixed-type BitmapOr witness is identical to PG.
+    Movement: yes — regress create\_index 2664→2637
+    - Resume (i): an out-of-range equality key as an empty-result probe;
+      the int2 untyped-literal rendering; the primary cross-type array
+      probe. Then (f) when a witness appears.
+  - 2026-11-14 (i) slice 4 LANDED: every range bound is an index clause
+    (tightestIntBound + ExtraBounds).
+    - The tightest integer bound per direction is probed; the others print
+      in Index Cond in restriction order.
+    - Cast integer bounds merge behind an array and behind a leading
+      range.
+    Movement: yes — regress create\_index 2637→2535
+    - Resume (i): redundant bounds on bitmap scans and behind an array;
+      non-integer comparable bounds (text, numeric); out-of-range equality
+      probe; int2 literal rendering; primary cross-type array probe.
+  - 2026-11-14 (i) slice 5 LANDED: `col IN (…) AND col = const` is the
+    array path with the equality merged and printed after it, on plain,
+    index-only and bitmap producers (equalityMergedIntoLeadingSAOP).
+    Movement: yes — regress create\_index 2535→2500
+    - Resume (i): an equality behind the array on the next column
+      (multi-column prefix); the earlier leftovers.
+  - 2026-11-14 CLOSED. (i) landed in 5 slices (create\_index 2708→2500).
+    The remaining items have no regress or corpus witness, or belong to
+    another mechanism:
+    - (f) join OR bitmaps and every (i) leftover → M0148-0001c3a11
+      (parking item, no witness);
+    - row-comparison index quals with a non-catalog witness (create\_index
+      `ROW(thousand, tenthous) > ROW(NULL::integer, 5)`) →
+      M0148-0001c3a12;
+    - constant-NULL row elimination (create\_index `(thousand, tenthous)
+      in ((1,1001), (null,null))`) → M0148-0001c3a13.
+    Movement: none — instrument artefact — close-out bookkeeping; the
+    slices' own movement is recorded above
+- [ ] **M0148-0001c3a7 — system catalogs plan as a bare `Result`: no
+  heap or index scan paths**.
+  Kind: impl
+  Parent: M0148-0001c3a5
+  Found 2026-11-14 by c3a5 (c).
+  - `select proname from pg_proc where proname = 'abs'` plans as `Result`
+    / `One-Time Filter: (proname = 'abs'::text)`. PG plans an Index (Only)
+    Scan using pg\_proc\_proname\_args\_nsp\_index.
+  - pg\_index lists no index on pg\_proc, and joins against pg\_proc
+    materialise a Result.
+  - Blocks btree\_index's 5 row-comparison lines (c3a5 (c)) and any
+    catalog-scan plan parity.
+  - Resume: find where catalog relations are lowered to Result
+    (virtual-catalog scan producer), give them a SeqScan path over their
+    rows, and decide whether the bootstrap catalog indexes
+    (pg\_proc\_oid\_index, pg\_proc\_proname\_args\_nsp\_index) are to be
+    materialised.
+- [x] **M0148-0001c3a8 — expression index keys in the tuple key format
+  (NULL-keyed entries)**.
+  Kind: impl
+  Parent: M0148-0001c3a5
+  Found 2026-11-14 by c3a5 (a) slice 2.
+  - buildPGIndexKeyDesc (internal/executor/pgindex\_keydesc.go) refuses an
+    expression key ("key N is an expression"), so expression indexes keep
+    the blob format.
+    - The blob format stores no NULL-keyed entries.
+    - catalog.IndexHasNullKeyedEntries is therefore false, and
+      indexUnboundKeysNotNull refuses any unbound expression column.
+  - PG stores every heap row in an expression index, NULL results
+    included. Its full ordered scans (the mcrparted ordered Append and
+    Merge Append, ORDER BY expr via index) return every row.
+  - Blocks regress inherit's 6 mcrparted `Index Scan Backward using
+    mcrparted*_a_abs_c_idx` lines and the forward / Merge Append forms.
+  - Resume:
+    - give the key descriptor an expression column, typed from
+      exprType of ColExprs[i] (the pg\_attribute text fallback in
+      buildUserPGAttributeRowsForIndex is the same missing typer);
+    - build / insert / decode the computed key image;
+    - re-run the arm on the mcrparted witness.
+  - 2026\-12\-09 SELECTED \(c3a11 parked, c3a9 blocked on P0\-E30, c3a10 blocked on k1 pruning\). Witness: regress
+    inherit's unrestricted `select * from mcrparted order by a, abs\(b\), c` \(and DESC\) after `create index
+    mcrparted_a_abs_c_idx on mcrparted \(a, abs\(b\), c\)`: PG plans an Append / Merge Append of `Index Scan
+    \[Backward\] using mcrparted*_a_abs_c_idx`; goopg sorts \(diff lines 2187\-2239 at a10617c55\). No pruning needed.
+    - Plan, from reading the funnels \(pgindex\_keydesc.go, pgindex\_btree.go, pgindex\_tuplekey.go,
+      operators\_storage.go\):
+      - Data safety first: a blob\-format expression index already on disk must keep its format. Add a cluster
+        capability \(like null\_keyed\_index\_entries in catalog/null\_keyed\_index\_entries.go: initdb writes it to
+        global/pg\_goopg\_features, open sets the flag\) and accept expression keys in buildPGIndexKeyDesc only when
+        it is on.
+      - Slice 1 \(write side\): a synthetic \*catalog.Column per expression key, typed by
+        optimizer.ExprResultType of ResolveIndexPredicate\(ColExprs\[i\], idx.Table\), returned by
+        pgIndexKeyColumns and used by buildPGIndexKeyDesc; indexRowKeyValuesOpt evaluates expression keys \(it
+        needs an evaluator: its callers are Context methods\); indexBuildEntryKey's tuple branch uses its keyExprs;
+        remove the "never an expression index" fallback assumption in maintainUniqueIndexesForInsert
+        \(operators\_storage.go encodeExprIndexKey stays blob\-only\).
+      - Slice 2 \(read side\): pgIndexTupleKeyDatums for index\-only scans of expression keys; indexProbeKey
+        accepts an expression key attribute \(today it requires p.col to equal keyCols\[i\] by name\).
+      - Slice 3: the planner's NULL\-key guard then admits the full ordered scans; re\-run the inherit witness and
+        measure inherit \(622 at a10617c55\), plus create\_index / indexing / expressions cases that use
+        expression indexes, alone, before and after.
+      - Value fingerprints \(indexKeyFingerprint, indexKeyColumnsChanged, SSI hash\) stay on the blob encoding,
+        as their comments require.
+  - 2026\-12\-09 SLICE 1 LANDED \(design 0148\-0001c3a8\-expression\-index\-tuple\-keys.md\):
+    - Done:
+      - the `expression_index_tuple_keys` capability; synthetic exprType key columns;
+      - FormIndexDatum evaluation on insert, build and the arbiter key;
+      - arbiter expressions taken in index key order \(were in inference order, so the blob path skipped
+        the check\);
+      - the default opclass on an expression normalised by its type;
+      - 23505 DETAIL for expression keys;
+      - the restart reload restoring expression keys \(indkey 0 was skipped: an all\-expression index
+        vanished at restart, a mixed one reloaded short\).
+    - Witness: the no\-default `Append` of `Index Scan using mcrparted*_a_abs_c_idx` and its Backward
+      form now match PG.
+    - Measured alone vs HEAD the same day:
+      - better: inherit 622→604, create\_index 636→634, partition\_prune 1674→1672, expressions 45→44;
+      - unchanged: insert\_conflict 112, alter\_table 614, btree\_index 90, collate 152;
+      - worse: indexing 234→237, the exposed CIC gap, filed as M0148\-0001c3a8a.
+    - Next \(slice 3, planner\):
+      - inherit's Merge Append of the a\_abs\_c index scans when mcrparted\_def exists;
+      - the mixed Append \+ Merge Append \(mcrparted5 sub\-partitioned\);
+      - `select a, abs\(b\) from mcrparted order by a, abs\(b\), c`;
+      - a plain table's `ORDER BY a, abs\(b\), c` plans `Incremental Sort \(Presorted Key: a\)` over the
+        index where PG uses the index order. The expression\-column pathkeys in the index path builder stop
+        at the expression.
+    - Then: expression index quals \(`where lower\(k\) = …` plans no index path\).
+  - 2026\-12\-09 SLICE 3 LANDED, task CLOSED \(design 0148\-0001c3a8, section "Slice 3"\):
+    - Done:
+      - expression sort keys are query pathkeys \(resolvePresearchSortExprTree; ordered\-aggregate keys stay
+        columns\-only like their aggregate\-stage twin\);
+      - buildIndexPathkeys names expression columns \(addQueryPathkeyIndexExprs, base rel and appendrel child\);
+      - the search boundary confirms expression keys \(validatedSearchPathkeys, orderPreservingExpr\);
+      - expression\-keyed partitioned tables get a child\-rel scheme \(partScheme.exprKey: no partitionwise join,
+        no partitions\_are\_ordered\);
+      - indexRangeBounds resolves an expression key column \(a full scan of `u \(lower\(k\)\)` raised
+        `indexed column ""`\).
+    - Witnesses now as PG: plain `ORDER BY a, abs\(b\), c` → `Index Scan \[Backward\]`; `ORDER BY lower\(k\)`;
+      inherit mcrparted with a default partition → `Merge Append` of the seven index scans.
+    - Movement: regress inherit 604→594. Unchanged vs HEAD 7676aa4d0: create\_index, indexing, partition\_prune,
+      aggregates, select, union, window, groupingsets, select\_distinct, limit, incremental\_sort, partition\_join,
+      collate, subselect, with, partition\_aggregate, tsrf, rangefuncs. Fire\-set: no changed query.
+    - Residue filed: M0148\-0001c3a8c \(sub\-partitioned members\); expression index quals and DISTINCT over an
+      ordered expression scan are ledgered.
+- [x] **M0148-0001c3a8a — a failed CREATE INDEX CONCURRENTLY leaves an INVALID index**.
+  Kind: impl
+  Parent: M0148-0001c3a8
+  Found 2026-12-09 by c3a8 slice 1.
+  - PG's concurrent build commits the catalog entry first, so an error in the build phase leaves the index
+    with indisvalid = false. A later `create index` on the partitioned parent attaches that invalid index
+    and is itself invalid.
+  - goopg drops the index on a build error.
+  - Witness: regress indexing `parted_isvalid_idx_11 ((a/b))` over a row with b = 0. PG lists 6 rows with
+    the invalid chain; goopg errors `division by zero` twice and lists none. c3a8 exposed it: HEAD's blob
+    build swallowed the error.
+  - 2026\-12\-09 LANDED and CLOSED \(design 0148\-0001c3a8a\-index\-validity.md\):
+    - Done:
+      - Index.Invalid / NotReady rendered, persisted and decoded at restart;
+      - a failed CIC keeps an empty, invalid, not\-ready index;
+      - plannerIndexes keeps invalid indexes out of every optimizer use;
+      - partitioned CREATE INDEX attaches matching partition indexes and inherits their invalidity;
+      - ON ONLY starts invalid; validatePartitionedIndex runs on ATTACH;
+      - ATTACH PARTITION skips invalid candidates and its clone recurses;
+      - REINDEX repairs validity; REINDEX TABLE CONCURRENTLY skips invalid indexes with PG's WARNING \+ HINT;
+      - a failed REINDEX CONCURRENTLY leaves `\_ccnew`.
+    - Movement: regress indexing 237→196, create\_index 634→619, insert\_conflict 112→111 \(no new mismatch line
+      vs HEAD a686f4f54\); 17 other cases unchanged. foreign\_key 796→786 is a stale\-inventory correction \(HEAD
+      786\).
+    - Ledgered: durability of a failed CIC across restart, NotReady indexes still maintained, inline timing of
+      other warnings.
+- [x] **M0148-0001c3a8b — index maintenance swallows key-expression errors; `textcat` missing**.
+  Kind: impl
+  Parent: M0148-0001c3a8
+  Found 2026-12-09 by c3a8 slice 1.
+  - maintainUniqueIndexesForInsert \(operators\_storage.go\) and the upsert siblings
+    \(operators\_upsert.go\) `continue` when the index key cannot be built. An expression that raises
+    \(`create index on z \(\(a/b\)\)`, insert b = 0\) silently leaves the row out of the index, where
+    PG's FormIndexDatum aborts the INSERT.
+  - `textcat\(text, text\)` is not a goopg function, so create\_index's
+    `func_index_heap \(textcat\(f1,f2\)\)` builds an index that enforces nothing. PG raises
+    `Key \(textcat\(f1, f2\)\)=\(ABCDEF\) already exists.`
+  - 2026\-12\-09 LANDED and CLOSED \(design 0148\-0001c3a8b\-index\-expression\-maintenance.md\):
+    - maintenance loops return key\-expression errors \(indexKeyEvaluationError\) at every caller;
+    - HOT is blocked by index\-expression columns \(indexExpressionColumns\) — an UPDATE of `k` under an index on
+      `lower\(k\)` was HOT and left the old key, so ordered scans returned stale order;
+    - textcat implemented.
+    - Movement: regress create\_index 619→617; 15 other cases unchanged vs HEAD 1dbfe60c2.
+- [x] **M0148-0001c3a8c — nested appendrels: a sub-partitioned member breaks the partition scheme**.
+  Kind: impl
+  Parent: M0148-0001c3a8
+  Found 2026-12-09 by c3a8 slice 3.
+  - newPartScheme \(internal/optimizer/partscheme.go\) returns nil when a leaf's parent is not the queried
+    table. A sub\-partitioned member therefore removes the child rels and their ordered Append / Merge Append.
+  - PG plans the member as a nested appendrel \(accumulate\_append\_subpath flattens a single\-child or ordered
+    one into the parent's Append; otherwise a Merge Append child\).
+  - Witnesses \(regress inherit\):
+    - mcrparted5 partitioned by list \(a\) with mcrparted5a and mcrparted5\_def: PG
+      `Append → … Index Scan …, Merge Append \(mcrparted5a, mcrparted5\_def\)`;
+    - after dropping mcrparted5\_def, `select a, abs\(b\) …`: PG flattens into one Append of 6 Index Scans.
+    - goopg plans Sort over Append of Seq Scans for both.
+  - 2026\-12\-09 SLICE 1 LANDED \(design 0148\-0001c3a8 section "M0148\-0001c3a8c slice 1"\):
+    - addOrderedPartitionAppendPaths flattens a single\-leaf sub\-partitioned member, as
+      accumulate\_append\_subpath does. It orders by the top\-level partition's own bound \(partitionCommonAncestor,
+      topPartitionOf, ownPartitionBound\).
+    - The flattened witness now matches PG. Movement: regress inherit 594→585, no new mismatch line; partition\_prune,
+      partition\_join, partition\_aggregate, aggregates, union, select\_distinct and incremental\_sort unchanged.
+    - Next \(slice 2\): the mixed Append \+ nested Merge Append when the sub\-partitioned member has a default. This
+      needs a Merge Append node as an Append child, with its own Sort Key rendering \(mcrparted\_7 aliases\), in
+      orderedpartitionappend.go, or a nested\-appendrel scheme so addOrderedAppendRelChildPath can recurse.
+  - 2026\-12\-09 SLICE 2 LANDED, task CLOSED:
+    - A multi\-leaf sub\-partitioned member becomes a nested Merge Append \(MergeKeys chain\) inside the ordered
+      Append.
+    - Expansion allocates the intermediate partition's RTID in PG's range\-table position
+      \(SetOp.subpartRTIDs\); the merge carries it.
+    - SetOp.SubpartitionMerge: keys deparse through the first subplan.
+    - rebuildUnionAllChain keeps the top link.
+    - Both mcrparted5 witnesses now print PG's plans verbatim. Movement: regress inherit 585→574, no new mismatch
+      line; partition\_prune, partition\_join, partition\_aggregate, aggregates, union, select\_distinct,
+      incremental\_sort and partition\_info unchanged.
+    - Ledgered: no search\-side scheme for nested appendrels \(newPartScheme\).
+- [ ] **M0148-0001c3a8d — ON CONFLICT does not infer an expression index over an operator**.
+  Kind: impl
+  Parent: M0148-0001c3a8
+  Found 2026-12-09 by c3a8b.
+  - `create unique index zu on z \(\(a\*2\)\); insert into z values \(2, 2\) on conflict \(\(a\*2\)\) do nothing`
+    raises 42P10 "there is no unique or exclusion constraint matching the ON CONFLICT specification"; PG infers zu
+    \(infer\_arbiter\_indexes matches the index expression\).
+  - Resume: planner.go resolveArbiterIndex expression comparison \(parserExprStructEqual\) for BinaryOp operands.
+- [ ] **M0148-0001c3a8e — pg\_typeof of a built-in call over literals reports unknown**.
+  Kind: impl
+  Parent: M0148-0001c3a8
+  Found 2026-12-09 by c3a8b.
+  - `select pg_typeof\(upper\('a'\)\), pg_typeof\(textcat\('a', 'b'\)\)` returns unknown, unknown; PG returns text, text.
+  - Resume: planner.go exprType FuncCall arm \(foldPgTypeof reads it\); funcCallResultType needs unknown\-literal
+    argument coercion to resolve the pg\_proc overload.
 - [ ] **M0148-0001c3a9 — partitionwise join (enable\_partitionwise\_join)**.
   Kind: impl
   Parent: M0148-0001c3a5
@@ -20627,238 +20265,93 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
     queries \(PG's Append over the two matching RANGE partitions; goopg scans all four\). goopg has no plan\-time
     pruning at all \(no partprune.c port\); that is M0148\-0001k1 \(b\). c3a10's next slice is therefore blocked on k1.
     Next in file order to check: c3a8, c3a7, c3b, g1, f3, then k1.
-- [x] **M0148-0001c3a8 — expression index keys in the tuple key format
-  (NULL-keyed entries)**.
+- [ ] **M0148-0001c3a11 — c3a6 residue with no witness: join OR bitmaps and
+  array / bound leftovers**.
   Kind: impl
-  Parent: M0148-0001c3a5
-  Found 2026-11-14 by c3a5 (a) slice 2.
-  - buildPGIndexKeyDesc (internal/executor/pgindex\_keydesc.go) refuses an
-    expression key ("key N is an expression"), so expression indexes keep
-    the blob format.
-    - The blob format stores no NULL-keyed entries.
-    - catalog.IndexHasNullKeyedEntries is therefore false, and
-      indexUnboundKeysNotNull refuses any unbound expression column.
-  - PG stores every heap row in an expression index, NULL results
-    included. Its full ordered scans (the mcrparted ordered Append and
-    Merge Append, ORDER BY expr via index) return every row.
-  - Blocks regress inherit's 6 mcrparted `Index Scan Backward using
-    mcrparted*_a_abs_c_idx` lines and the forward / Merge Append forms.
+  Parent: M0148-0001c3a6
+  Parked 2026-11-14; take an item when a regress or corpus witness appears.
+  Ledgered in the M0148-0001c3a6 rows.
+  - (f) generate\_bitmap\_or\_paths over join OR clauses (parameterized
+    BitmapOr arms).
+  - A cross-type literal as the primary probe array.
+  - An untyped `'{1,2}'` on an int2 column printing `smallint[]`.
+  - An out-of-range equality key as an empty probe.
+  - Redundant bounds on bitmap scans, behind an array, beside a leading
+    NullTest; non-integer redundant bounds.
+  - An equality behind the array on the next column.
+  - A lone `= ANY ('{}')` probe; index-only width from the reltarget.
+  - From M0148-0001c3a12 \(closed 2026-11-14\):
+    - UPDATE / DELETE planning never takes a row-comparison index path;
+    - a row comparison behind an equality prefix, over DESC columns, or
+      one PG truncates to the index columns.
+- [x] **M0148-0001c3a12 — row-comparison index quals
+  (match\_rowcompare\_to\_indexcol)**.
+  Kind: impl
+  Parent: M0148-0001c3a6
+  Found 2026-11-14.
+  - Witness: create\_index `(thousand, tenthous) > (NULL, 5)` → PG `Index
+    Scan … Index Cond: (ROW(thousand, tenthous) > ROW(NULL::integer,
+    5))`; goopg `Seq Scan … Filter: (ROW(thousand, tenthous) > ROW(NULL,
+    5))`.
+    - It also names the NULL Const's type (`NULL::integer`).
+  - btree\_index's 5 pg\_proc lines (c3a5 (c)) need this too, plus
+    M0148-0001c3a7.
   - Resume:
-    - give the key descriptor an expression column, typed from
-      exprType of ColExprs[i] (the pg\_attribute text fallback in
-      buildUserPGAttributeRowsForIndex is the same missing typer);
-    - build / insert / decode the computed key image;
-    - re-run the arm on the mcrparted witness.
-  - 2026\-12\-09 SELECTED \(c3a11 parked, c3a9 blocked on P0\-E30, c3a10 blocked on k1 pruning\). Witness: regress
-    inherit's unrestricted `select * from mcrparted order by a, abs\(b\), c` \(and DESC\) after `create index
-    mcrparted_a_abs_c_idx on mcrparted \(a, abs\(b\), c\)`: PG plans an Append / Merge Append of `Index Scan
-    \[Backward\] using mcrparted*_a_abs_c_idx`; goopg sorts \(diff lines 2187\-2239 at a10617c55\). No pruning needed.
-    - Plan, from reading the funnels \(pgindex\_keydesc.go, pgindex\_btree.go, pgindex\_tuplekey.go,
-      operators\_storage.go\):
-      - Data safety first: a blob\-format expression index already on disk must keep its format. Add a cluster
-        capability \(like null\_keyed\_index\_entries in catalog/null\_keyed\_index\_entries.go: initdb writes it to
-        global/pg\_goopg\_features, open sets the flag\) and accept expression keys in buildPGIndexKeyDesc only when
-        it is on.
-      - Slice 1 \(write side\): a synthetic \*catalog.Column per expression key, typed by
-        optimizer.ExprResultType of ResolveIndexPredicate\(ColExprs\[i\], idx.Table\), returned by
-        pgIndexKeyColumns and used by buildPGIndexKeyDesc; indexRowKeyValuesOpt evaluates expression keys \(it
-        needs an evaluator: its callers are Context methods\); indexBuildEntryKey's tuple branch uses its keyExprs;
-        remove the "never an expression index" fallback assumption in maintainUniqueIndexesForInsert
-        \(operators\_storage.go encodeExprIndexKey stays blob\-only\).
-      - Slice 2 \(read side\): pgIndexTupleKeyDatums for index\-only scans of expression keys; indexProbeKey
-        accepts an expression key attribute \(today it requires p.col to equal keyCols\[i\] by name\).
-      - Slice 3: the planner's NULL\-key guard then admits the full ordered scans; re\-run the inherit witness and
-        measure inherit \(622 at a10617c55\), plus create\_index / indexing / expressions cases that use
-        expression indexes, alone, before and after.
-      - Value fingerprints \(indexKeyFingerprint, indexKeyColumnsChanged, SSI hash\) stay on the blob encoding,
-        as their comments require.
-  - 2026\-12\-09 SLICE 1 LANDED \(design 0148\-0001c3a8\-expression\-index\-tuple\-keys.md\):
-    - Done:
-      - the `expression_index_tuple_keys` capability; synthetic exprType key columns;
-      - FormIndexDatum evaluation on insert, build and the arbiter key;
-      - arbiter expressions taken in index key order \(were in inference order, so the blob path skipped
-        the check\);
-      - the default opclass on an expression normalised by its type;
-      - 23505 DETAIL for expression keys;
-      - the restart reload restoring expression keys \(indkey 0 was skipped: an all\-expression index
-        vanished at restart, a mixed one reloaded short\).
-    - Witness: the no\-default `Append` of `Index Scan using mcrparted*_a_abs_c_idx` and its Backward
-      form now match PG.
-    - Measured alone vs HEAD the same day:
-      - better: inherit 622→604, create\_index 636→634, partition\_prune 1674→1672, expressions 45→44;
-      - unchanged: insert\_conflict 112, alter\_table 614, btree\_index 90, collate 152;
-      - worse: indexing 234→237, the exposed CIC gap, filed as M0148\-0001c3a8a.
-    - Next \(slice 3, planner\):
-      - inherit's Merge Append of the a\_abs\_c index scans when mcrparted\_def exists;
-      - the mixed Append \+ Merge Append \(mcrparted5 sub\-partitioned\);
-      - `select a, abs\(b\) from mcrparted order by a, abs\(b\), c`;
-      - a plain table's `ORDER BY a, abs\(b\), c` plans `Incremental Sort \(Presorted Key: a\)` over the
-        index where PG uses the index order. The expression\-column pathkeys in the index path builder stop
-        at the expression.
-    - Then: expression index quals \(`where lower\(k\) = …` plans no index path\).
-  - 2026\-12\-09 SLICE 3 LANDED, task CLOSED \(design 0148\-0001c3a8, section "Slice 3"\):
-    - Done:
-      - expression sort keys are query pathkeys \(resolvePresearchSortExprTree; ordered\-aggregate keys stay
-        columns\-only like their aggregate\-stage twin\);
-      - buildIndexPathkeys names expression columns \(addQueryPathkeyIndexExprs, base rel and appendrel child\);
-      - the search boundary confirms expression keys \(validatedSearchPathkeys, orderPreservingExpr\);
-      - expression\-keyed partitioned tables get a child\-rel scheme \(partScheme.exprKey: no partitionwise join,
-        no partitions\_are\_ordered\);
-      - indexRangeBounds resolves an expression key column \(a full scan of `u \(lower\(k\)\)` raised
-        `indexed column ""`\).
-    - Witnesses now as PG: plain `ORDER BY a, abs\(b\), c` → `Index Scan \[Backward\]`; `ORDER BY lower\(k\)`;
-      inherit mcrparted with a default partition → `Merge Append` of the seven index scans.
-    - Movement: regress inherit 604→594. Unchanged vs HEAD 7676aa4d0: create\_index, indexing, partition\_prune,
-      aggregates, select, union, window, groupingsets, select\_distinct, limit, incremental\_sort, partition\_join,
-      collate, subselect, with, partition\_aggregate, tsrf, rangefuncs. Fire\-set: no changed query.
-    - Residue filed: M0148\-0001c3a8c \(sub\-partitioned members\); expression index quals and DISTINCT over an
-      ordered expression scan are ledgered.
-- [x] **M0148-0001c3a8c — nested appendrels: a sub-partitioned member breaks the partition scheme**.
+    - indxpath.c match\_rowcompare\_to\_indexcol / expand\_indexqual\_
+      rowcompare: a RowExpr comparison whose leading columns are the
+      index's leading columns becomes an index qual;
+    - executor: a lexicographic row bound on the index (nbtree treats it
+      as an SK\_ROW\_HEADER scan key);
+    - EXPLAIN: `ROW(…) > ROW(…)` with typed Consts.
+  - 2026-11-14 slice 1 LANDED: a row comparison over the index's leading
+    columns is an index qual on Index Scan / Index Only Scan.
+    - The lossy leading bound is probed and the comparison checked per
+      entry (newIndexRowCheck); EXPLAIN prints `ROW(…) op ROW(NULL::integer,
+      …)`.
+    - A NULL constant estimates 0 rows.
+    - Design: docs/design/0100-0149/0148-0001c3a12-row-compare-index-quals.md.
+    Movement: yes — regress create\_index 2500→2483
+    - Resume: the bitmap form (BitmapIndexScan RowCompare + Recheck Cond);
+      prefix / DESC / truncated rows; btree\_index waits on c3a7.
+  - 2026-11-14 slice 2 LANDED: the bitmap form.
+    - BitmapIndexScan.RowCompare, a per-entry check and PG's Recheck Cond.
+    - indexScanPredicate (DML / FOR UPDATE reconstruction) includes the
+      comparison.
+    - Found and filed P0-E27 (S2, wrong results).
+    Movement: none — instrument artefact — the bitmap witnesses are not in
+    the diffed regress suites; the probe plans are identical to PG 18.3
+    (TestRowCompareIndexQual)
+    - Resume: DML index paths for row comparisons; prefix / DESC /
+      truncated rows; btree\_index waits on c3a7.
+  - 2026-11-14 CLOSED: the leftovers have no regress or corpus witness, so
+    they moved to M0148-0001c3a11 \(ledger row 2026-11-14\). btree\_index's
+    pg\_proc lines stay with M0148-0001c3a7.
+- [x] **M0148-0001c3a13 — constant-NULL row elimination in a row IN list**.
   Kind: impl
-  Parent: M0148-0001c3a8
-  Found 2026-12-09 by c3a8 slice 3.
-  - newPartScheme \(internal/optimizer/partscheme.go\) returns nil when a leaf's parent is not the queried
-    table. A sub\-partitioned member therefore removes the child rels and their ordered Append / Merge Append.
-  - PG plans the member as a nested appendrel \(accumulate\_append\_subpath flattens a single\-child or ordered
-    one into the parent's Append; otherwise a Merge Append child\).
-  - Witnesses \(regress inherit\):
-    - mcrparted5 partitioned by list \(a\) with mcrparted5a and mcrparted5\_def: PG
-      `Append → … Index Scan …, Merge Append \(mcrparted5a, mcrparted5\_def\)`;
-    - after dropping mcrparted5\_def, `select a, abs\(b\) …`: PG flattens into one Append of 6 Index Scans.
-    - goopg plans Sort over Append of Seq Scans for both.
-  - 2026\-12\-09 SLICE 1 LANDED \(design 0148\-0001c3a8 section "M0148\-0001c3a8c slice 1"\):
-    - addOrderedPartitionAppendPaths flattens a single\-leaf sub\-partitioned member, as
-      accumulate\_append\_subpath does. It orders by the top\-level partition's own bound \(partitionCommonAncestor,
-      topPartitionOf, ownPartitionBound\).
-    - The flattened witness now matches PG. Movement: regress inherit 594→585, no new mismatch line; partition\_prune,
-      partition\_join, partition\_aggregate, aggregates, union, select\_distinct and incremental\_sort unchanged.
-    - Next \(slice 2\): the mixed Append \+ nested Merge Append when the sub\-partitioned member has a default. This
-      needs a Merge Append node as an Append child, with its own Sort Key rendering \(mcrparted\_7 aliases\), in
-      orderedpartitionappend.go, or a nested\-appendrel scheme so addOrderedAppendRelChildPath can recurse.
-  - 2026\-12\-09 SLICE 2 LANDED, task CLOSED:
-    - A multi\-leaf sub\-partitioned member becomes a nested Merge Append \(MergeKeys chain\) inside the ordered
-      Append.
-    - Expansion allocates the intermediate partition's RTID in PG's range\-table position
-      \(SetOp.subpartRTIDs\); the merge carries it.
-    - SetOp.SubpartitionMerge: keys deparse through the first subplan.
-    - rebuildUnionAllChain keeps the top link.
-    - Both mcrparted5 witnesses now print PG's plans verbatim. Movement: regress inherit 585→574, no new mismatch
-      line; partition\_prune, partition\_join, partition\_aggregate, aggregates, union, select\_distinct,
-      incremental\_sort and partition\_info unchanged.
-    - Ledgered: no search\-side scheme for nested appendrels \(newPartScheme\).
-- [x] **M0148-0001c3a8a — a failed CREATE INDEX CONCURRENTLY leaves an INVALID index**.
-  Kind: impl
-  Parent: M0148-0001c3a8
-  Found 2026-12-09 by c3a8 slice 1.
-  - PG's concurrent build commits the catalog entry first, so an error in the build phase leaves the index
-    with indisvalid = false. A later `create index` on the partitioned parent attaches that invalid index
-    and is itself invalid.
-  - goopg drops the index on a build error.
-  - Witness: regress indexing `parted_isvalid_idx_11 ((a/b))` over a row with b = 0. PG lists 6 rows with
-    the invalid chain; goopg errors `division by zero` twice and lists none. c3a8 exposed it: HEAD's blob
-    build swallowed the error.
-  - 2026\-12\-09 LANDED and CLOSED \(design 0148\-0001c3a8a\-index\-validity.md\):
-    - Done:
-      - Index.Invalid / NotReady rendered, persisted and decoded at restart;
-      - a failed CIC keeps an empty, invalid, not\-ready index;
-      - plannerIndexes keeps invalid indexes out of every optimizer use;
-      - partitioned CREATE INDEX attaches matching partition indexes and inherits their invalidity;
-      - ON ONLY starts invalid; validatePartitionedIndex runs on ATTACH;
-      - ATTACH PARTITION skips invalid candidates and its clone recurses;
-      - REINDEX repairs validity; REINDEX TABLE CONCURRENTLY skips invalid indexes with PG's WARNING \+ HINT;
-      - a failed REINDEX CONCURRENTLY leaves `\_ccnew`.
-    - Movement: regress indexing 237→196, create\_index 634→619, insert\_conflict 112→111 \(no new mismatch line
-      vs HEAD a686f4f54\); 17 other cases unchanged. foreign\_key 796→786 is a stale\-inventory correction \(HEAD
-      786\).
-    - Ledgered: durability of a failed CIC across restart, NotReady indexes still maintained, inline timing of
-      other warnings.
-- [x] **M0148-0001c3a8b — index maintenance swallows key-expression errors; `textcat` missing**.
-  Kind: impl
-  Parent: M0148-0001c3a8
-  Found 2026-12-09 by c3a8 slice 1.
-  - maintainUniqueIndexesForInsert \(operators\_storage.go\) and the upsert siblings
-    \(operators\_upsert.go\) `continue` when the index key cannot be built. An expression that raises
-    \(`create index on z \(\(a/b\)\)`, insert b = 0\) silently leaves the row out of the index, where
-    PG's FormIndexDatum aborts the INSERT.
-  - `textcat\(text, text\)` is not a goopg function, so create\_index's
-    `func_index_heap \(textcat\(f1,f2\)\)` builds an index that enforces nothing. PG raises
-    `Key \(textcat\(f1, f2\)\)=\(ABCDEF\) already exists.`
-  - 2026\-12\-09 LANDED and CLOSED \(design 0148\-0001c3a8b\-index\-expression\-maintenance.md\):
-    - maintenance loops return key\-expression errors \(indexKeyEvaluationError\) at every caller;
-    - HOT is blocked by index\-expression columns \(indexExpressionColumns\) — an UPDATE of `k` under an index on
-      `lower\(k\)` was HOT and left the old key, so ordered scans returned stale order;
-    - textcat implemented.
-    - Movement: regress create\_index 619→617; 15 other cases unchanged vs HEAD 1dbfe60c2.
-- [ ] **M0148-0001c3a8d — ON CONFLICT does not infer an expression index over an operator**.
-  Kind: impl
-  Parent: M0148-0001c3a8
-  Found 2026-12-09 by c3a8b.
-  - `create unique index zu on z \(\(a\*2\)\); insert into z values \(2, 2\) on conflict \(\(a\*2\)\) do nothing`
-    raises 42P10 "there is no unique or exclusion constraint matching the ON CONFLICT specification"; PG infers zu
-    \(infer\_arbiter\_indexes matches the index expression\).
-  - Resume: planner.go resolveArbiterIndex expression comparison \(parserExprStructEqual\) for BinaryOp operands.
-- [ ] **M0148-0001c3a8e — pg\_typeof of a built-in call over literals reports unknown**.
-  Kind: impl
-  Parent: M0148-0001c3a8
-  Found 2026-12-09 by c3a8b.
-  - `select pg_typeof\(upper\('a'\)\), pg_typeof\(textcat\('a', 'b'\)\)` returns unknown, unknown; PG returns text, text.
-  - Resume: planner.go exprType FuncCall arm \(foldPgTypeof reads it\); funcCallResultType needs unknown\-literal
-    argument coercion to resolve the pg\_proc overload.
-- [ ] **M0148-0001c3a7 — system catalogs plan as a bare `Result`: no
-  heap or index scan paths**.
-  Kind: impl
-  Parent: M0148-0001c3a5
-  Found 2026-11-14 by c3a5 (c).
-  - `select proname from pg_proc where proname = 'abs'` plans as `Result`
-    / `One-Time Filter: (proname = 'abs'::text)`. PG plans an Index (Only)
-    Scan using pg\_proc\_proname\_args\_nsp\_index.
-  - pg\_index lists no index on pg\_proc, and joins against pg\_proc
-    materialise a Result.
-  - Blocks btree\_index's 5 row-comparison lines (c3a5 (c)) and any
-    catalog-scan plan parity.
-  - Resume: find where catalog relations are lowered to Result
-    (virtual-catalog scan producer), give them a SeqScan path over their
-    rows, and decide whether the bootstrap catalog indexes
-    (pg\_proc\_oid\_index, pg\_proc\_proname\_args\_nsp\_index) are to be
-    materialised.
-  - 2026\-12\-09 SELECTED \(first open M0148 task in the owner's re\-sorted file order\); recon findings:
-    - The pg\_proc heap \(base/<db>/1255\) and both bootstrap indexes \(2690 pg\_proc\_oid\_index, 2691
-      pg\_proc\_proname\_args\_nsp\_index\) exist and are kept current: routine DDL writes real heap rows
-      \(sys\_pg\_proc.go buildPGProcRow, B1.2\) and maintains both trees \(sys\_catalog\_btree\_multilevel.go\).
-    - goopg still serves pg\_proc as a Virtual table \(catalog.Table.Virtual, rows from the routines registry\),
-      which the planner lowers to `Result` \+ One\-Time Filter. pg\_type, pg\_attribute and the large\-object
-      catalogs are heap\-served: initdb/open.go loadSystemCatalogsForDB registers them with RegisterRealTable,
-      and they plan as Seq Scan.
-    - RegisterRealTable is a no\-op when a same\-named entry with the same OID already exists, so the virtual
-      pg\_proc \(OID 1255\) blocks it. A heap\-served pg\_proc needs a replace path.
-    - pg\_index lists no system\-catalog index, so even a heap\-served pg\_proc has no index path. The PG
-      bootstrap trees key `name` columns as cstring \(memory: PG name\_ops index keys are cstring\), which
-      goopg's index scan does not read.
-  - Slice plan:
-    - slice 1: register pg\_proc as a real table \(PGProcColumnsPG18\) replacing the virtual entry, behind an
-      A/B of every pg\_proc reader \(psql \\df, pg\_dump, regress cases selecting from pg\_proc\). The heap
-      row content must equal the virtual rows, so first diff `select \* from pg\_proc order by oid` between
-      the two sources.
-    - slice 2: pg\_index / pg\_class rows for the two pg\_proc indexes, and an index path whose key encoding
-      reads the bootstrap trees \(cstring name keys, oidvector\).
-    - slice 3: the witness, btree\_index's `\(proname, pronamespace\) > \('abs', 0\)` row\-comparison Index
-      Only Scans.
-- [x] **M0148-0001c3c — DROP VIEW / DROP INDEX / RENAME after a restart
-  fail "does not exist"**.
-  Kind: impl
-  Parent: M0148-0001c3
-  Split from M0148-0001c3b item (4). A restart's pg_class / pg_index reload
-  keys relations `public.<name>` while a live session keys them bare;
-  LookupTable / lookupIndexLocked accept either, but DropView, DropTable,
-  RenameTable and DropIndex deleted by the exact key, so the executor's
-  existence check passed and the catalog delete missed. PG drops them.
-  - LANDED c544710da (2026-11-04) — CLOSED: lookupTableKeyLocked +
-    lookupIndexLocked give the mutators the key the relation lives under.
-    Design docs/design/0100-0149/0148-0001c3c-restart-catalog-key-resolution.md.
-    Pin TestDropResolvesRestartKeySpelling; live restart repro (DROP VIEW
-    bare/qualified, DROP INDEX, RENAME, drops persist across a further
-    restart).
-  Movement: none — correctness fix — no plan instrument (post-restart DDL; regress runs never restart)
+  Parent: M0148-0001c3a6
+  Found 2026-11-14.
+  - Witness: create\_index `(thousand, tenthous) in ((1,1001),
+    (null,null))` → PG `Index Scan … Index Cond: ((thousand = 1) AND
+    (tenthous = 1001))`; goopg `Seq Scan … Filter: (ROW(thousand,
+    tenthous) = ANY (ROW(1, 1001), ROW(NULL, NULL)))`.
+  - PG:
+    - transformAExprIn expands a row IN list into an OR of per-column
+      AND equalities (make\_row\_comparison\_op);
+    - eval\_const\_expressions folds the all-NULL AND to NULL;
+    - canonicalize\_qual / find\_duplicate\_ors drops a NULL or FALSE OR
+      arm in WHERE context (is\_check = false).
+  - Resume: expand RowExpr IN lists in the resolver (or a planner
+    pre-pass), then drop constant NULL OR arms in qual context.
+  - 2026-11-14 LANDED: planInExpr expands a row IN list
+    \(rowInListAsBooleanTree\); the existing FoldConstants and
+    reduceQualConstArms drop the NULL item.
+    - Both `(a, b)` and `ROW(a, b)` qualify; a width mismatch is 42601.
+    - Also fixes wrong values: a NULL item now gives NULL, not false
+      \(NOT IN: NULL, not true\).
+    - EXPLAIN prints a NULL AND / OR arm as `NULL::boolean`.
+    - Design: docs/design/0100-0149/0148-0001c3a13-row-in-list-expansion.md.
+    - Leftovers ledgered \(mixed row / scalar list; Result Output line\).
+    Movement: yes — regress create\_index 2483→2466
 - [ ] **M0148-0001c3b — index-only scans over a proven partial index;
   unanalysed partial-index size; expression columns block HOT**.
   Kind: impl
@@ -20885,25 +20378,278 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
   failed `relation "public.nt_y_part" already exists` — reproduce on a
   fresh cluster (create table + partial index, restart twice, DROP INDEX)
   before fixing; PG drops it.
-- [ ] **M0148-0001g1 — pg_get_viewdef deparser breadth (pretty mode,
-  joins, set operations, CTEs, coercions)**.
+- [x] **M0148-0001c3c — DROP VIEW / DROP INDEX / RENAME after a restart
+  fail "does not exist"**.
+  Kind: impl
+  Parent: M0148-0001c3
+  Split from M0148-0001c3b item (4). A restart's pg_class / pg_index reload
+  keys relations `public.<name>` while a live session keys them bare;
+  LookupTable / lookupIndexLocked accept either, but DropView, DropTable,
+  RenameTable and DropIndex deleted by the exact key, so the executor's
+  existence check passed and the catalog delete missed. PG drops them.
+  - LANDED c544710da (2026-11-04) — CLOSED: lookupTableKeyLocked +
+    lookupIndexLocked give the mutators the key the relation lives under.
+    Design docs/design/0100-0149/0148-0001c3c-restart-catalog-key-resolution.md.
+    Pin TestDropResolvesRestartKeySpelling; live restart repro (DROP VIEW
+    bare/qualified, DROP INDEX, RENAME, drops persist across a further
+    restart).
+  Movement: none — correctness fix — no plan instrument (post-restart DDL; regress runs never restart)
+- [x] **M0148-0001d — GROUP BY column reduction via functional dependencies
+  and canonical pathkey key order**.
   Kind: impl
   Parent: M0148-0001
-  Split from M0148-0001g (closed). internal/executor/viewdef_deparse.go
-  deparses a subset of view queries and falls back to the stored body text
-  elsewhere. Missing PG behaviour (ruleutils.c): pretty mode
-  (pg_get_viewdef(v, true) and psql's \d+ — PRETTYFLAG_PAREN elides
-  parentheses by precedence via isSimpleNode / get_simple_binary_op_name);
-  JOIN syntax (get_from_clause_item JoinExpr arms, USING/NATURAL column
-  merging), set operations (get_setop_query), WITH (get_with_clause),
-  window functions and WINDOW clauses, CASE, explicit casts, sublinks,
-  string/numeric literals outside VALUES and function arguments (their
-  coercion labels need the analysed types), composite-returning FROM
-  functions (attribute alias lists). (Relations outside the search path —
-  generate_relation_name qualification — landed in f3f0d0d02 under
-  M-NIGHTLY AI-20261103-004134-003.) The rules and create_view suites
-  are the measurement targets (most of their viewdef lines come through
-  \d+, i.e. pretty mode). Measure with the regress runner HEAD vs change.
+  `group by t1.a,t1.b,t1.c,t1.d` over a unique-indexed join key reduces the
+  Group Key to `t1.a, t1.b` (partitioned p_t1 PK case: parent Vars, not
+  leaf-branch Vars); key ORDER is canonical pathkey order (`Group Key: x, y`
+  for `group by y, x` when the index presorts). PG:
+  `remove_useless_groupby_columns` (planner.c) + EC-driven grouping keys
+  (`optimizer/inherit/agg_group_keys`? no: `pathkeys.c`/`equivalences.c`
+  canonical ordering). Verify hunks 1172-1232.
+  - Recon run-2 loop #5 (2026-11-02, no code; the nightly batch held the
+    gates): current hunks 1211/1225 are this task. goopg already removes
+    t1.c/t1.d (PK, `pruneUselessGroupByColumns`) and t2.z (t2 PK covered),
+    but keeps `t2.x`/`t2.y`. PG drops them in standard\_qp\_callback
+    (planner.c:3502-3525): `make_pathkeys_for_sortclauses_extended(...,
+    remove_redundant = true)` removes from processed\_groupClause every item
+    whose pathkey is redundant — `pathkey_is_redundant` (pathkeys.c): its EC
+    holds a constant (ported: `redundantConstGroupKeys`,
+    groupkeyconst.go, M0146-0005ak) OR its EC is already in the pathkey list
+    (NOT ported). The inner-join ON `t1.a = t2.x and t1.b = t2.y` merges
+    {t1.a, t2.x} and {t1.b, t2.y}, so the later members go.
+    - Plan: beside the const arm (planner.go ~9823), union-find the input
+      column indices over top-level WHERE and INNER-join ON `col = col`
+      conjuncts (bare columns, same type; outer-join ON clauses form no
+      merged EC in PG 16+ and must not count), walk groupExprs in order and
+      drop a key whose class already had a kept member; the dropped column
+      rides the same functionally-determined passthrough the const arm uses
+      (`pruned` map).
+    - Expected: hunks 1211 (`Group Key: t1.a, t1.b`) and 1225
+      (`t1.a, t1.b, t2.z`) close. Hunks 1248/1271 are M0148-0001k's (member
+      aliases `t1_1`/`t1_2`; partitioned parent Var naming `p_t1.a` vs
+      goopg's `p_t1_1.a`).
+  - LANDED run-2 loop #10 slice 1 `5ae6f5416` — `redundantConstGroupKeys`
+    gains pathkey\_is\_redundant's duplicate-EC arm (union-find over WHERE +
+    inner-join ON `col = col`, same type, no outer join in FROM; a const pin
+    propagates through the class; a repeat of the SAME column stays a key).
+    Pin `TestGroupByKeysRedundantByEquivalence` (6 shapes vs scratch PG 18.3
+    + values; mutation-checked). Hunks 1211/1225 closed byte-exact.
+    - Gates: spotcheck Q12=2/Q13=35, sf025 PASS=99 shapes 99 same,
+      acceptance arm 24 MATCH, fireset SF0.25+SF1 fires=none, pgbench smoke.
+    - Remaining in 0001d's scope: hunk 1271 — the partitioned `p_t1` group
+      key prints the first leaf's Var (`p_t1_1.a, p_t1_1.b`) where PG prints
+      the parent's (`p_t1.a, p_t1.b`): PG groups over the appendrel parent's
+      Vars (the Append's tlist is the parent rel's), goopg's key chase
+      descends into the first Append member. Hunk 1248 is 0001k's (member
+      aliases); 1341 is 0001h's (DROP CASCADE view notices).
+  Movement: yes — regress aggregates 26 → 24 hunks (slice 1).
+  - LANDED run-2 loop #11 slice 2 `896430e99` — hunk 1271: a multi-leaf
+    partition fan-out's top SetOp carries the parent RTE (SetOp.RTID /
+    AppendRelName, the c2 apprelids mechanism) and every leaf allocates a
+    fresh RTID, so Append-level columns print the partitioned parent's
+    Vars (`Group Key: p_t1.a, p_t1.b`). Pin
+    `TestPartitionedGroupKeyNamesParent`. Regress runner HEAD vs change:
+    aggregates 24 → 23, partition\_join −383/−376 lines, partition\_aggregate
+    −60/−65, inherit −7/−6, partition\_prune +6/−1 (member labels that
+    matched only through goopg's default-partition-first expansion order —
+    see M0148-0001k).
+    - Gates: spotcheck Q12=2/Q13=35, sf025 PASS=99 shapes 99 same,
+      acceptance arm 24 MATCH, fireset SF0.25+SF1 fires=none, pgbench smoke.
+  - CLOSED run-2 loop #11: every 0001d hunk is closed (1248 is 0001k's,
+    1341 is 0001h's).
+  Movement: yes — regress aggregates 26 → 23 hunks over slices 1-2.
+- [x] **M0148-0001e — Incremental Sort presorted-key plans and
+  GroupAggregate pathkey alignment**.
+  Kind: impl
+  Parent: M0148-0001
+  `GROUP BY z,y,w,x` over `btg_x_y_idx` → GroupAggregate + Incremental Sort
+  (Presorted Key: x, y) with Group Key reordered to index pathkeys; merge-join
+  presorted group input; the `HashAggregate` vs `GroupAggregate+Sort` election
+  for `group by g%10000` on `agg_data_20k`; Index Cond pushdown (no
+  duplicated Filter) and Subquery-Scan elision (`q1` case). PG:
+  `pathkeys.c`, `createplan.c create_incremental_sort`, `costsize.c
+  cost_incremental_sort`, projection-capable scan pathkeys. Verify hunks
+  2607-2759, 2847, 3129.
+  - LANDED slice 1 `fed4f53ed` (2026-11-02, run-2 loop #15): GROUP BY keys
+    reordered to the input's pathkeys (get_useful_group_keys_orderings /
+    group_keys_reorder_by_pathkeys) for the sorted GROUP_AGG arms;
+    `enable_group_by_reordering` consumed. btg `GROUP BY y, x` and
+    `GROUP BY z, y, w, x` now byte-identical; q1 lost its Sort + Subquery
+    Scan. Design: docs/design/0100-0149/0148-0001e-group-by-reordering.md.
+Movement: yes — regress aggregates diff lines -126/+150 → -105/+122
+  - LANDED slice 2 `f1709f7ab` (2026-11-02, run-2 loop #16): EXPLAIN
+    qualifies upper-node columns by the statement's range-table size
+    (es->rtable_size counts RTEs left with no plan node: pulled-up or
+    stripped subqueries, views, removed joins) via Explain.RtableSize. Fixes
+    q1 (PG prints `Group Key: btg.x, …`; slice 1's records had the direction
+    reversed). Regress: incremental_sort -66/-66, window -60/-60,
+    groupingsets -7/-7, aggregates -3/-3, subselect -3/-3, join -2/-2,
+    select_distinct -1/-1; 27 suites unchanged.
+Movement: yes — regress aggregates diff lines -217/+179 → -214/+176
+  - LANDED slice 3 `f26987104` (2026-11-02, run-2 loop #17): merge join
+    sorts a presorted outer with an Incremental Sort (PG 18
+    try_mergejoin_path outer_presorted_keys); the rotation election already
+    existed. btg merge-join block byte-identical; incremental_sort 326 → 307
+    diff lines.
+Movement: yes — regress aggregates diff lines 390 → 377
+  - LANDED slice 4 `058e52bae` (2026-11-02, run-2 loop #18): GROUP BY
+    reordering also over the presorted-aggregate keys (reorder the
+    num_groupby_pathkeys prefix, keep the aggregate keys behind it); the
+    array_agg(DISTINCT w) block lost its Sort and groups as `y, x`.
+Movement: yes — regress aggregates diff lines 377 → 372
+  - LANDED slice 5 `11579ae1d` (2026-11-02, run-2 loop #19): grouping Agg
+    paths carry their input's disabled_nodes (cost_agg's
+    input_disabled_nodes floor, in addAggPath); `group by g%10000` under
+    work_mem 64kB + enable_sort off is now PG's HashAggregate.
+Movement: yes — regress aggregates diff lines 372 → 362
+  - LANDED slice 6 `6d6fa7019` (2026-11-02, run-2 loop #20): EXPLAIN
+    VERBOSE qualifies quals and keys (show_scan_qual `SubqueryScan ||
+    verbose`, upper quals/keys `rtable_size > 1 || verbose`); resolves
+    ledger M0125-0039 arm a. 7 suites improved, 27 unchanged.
+Movement: yes — regress aggregates diff lines 362 → 360 (explain 592 → 578, subselect 1462 → 1438)
+  - CLOSED 2026-11-02 (run-2 loop #21): every btg-region plan gap the
+    task named is landed (slices 1-6). Residue moved, not dropped:
+    - the array_agg(DISTINCT …) block's Output line and the `Disabled:
+      true` lines → M0148-0001f (its stated scope);
+    - the Index Only Scan `Filter` repeating its Index Cond → filed as
+      M0148-0001e1 (an executor-sensitive composite-index range-scan
+      change; ledger row 2026-11-02);
+    - the `group by g%10000` election landed as slice 5; "hunks 2847,
+      3129" were stale expected-file numbers for the btg / g%10000 hunks,
+      both now closed.
+- [x] **M0148-0001e1 — composite-index range quals as Index Cond (no
+  repeated Filter)**.
+  Kind: impl
+  Parent: M0148-0001
+  Split from M0148-0001e (its "Index Cond pushdown" item). A range qual on
+  the leading column of a MULTI-column btree index keeps the whole WHERE as a
+  Filter above the scan (`Index Cond: (y < 3)` + `Filter: (y < 3)`), and a
+  clause on a later index column stays Filter-only (`a < 3 AND b > 5` on
+  (a, b, c, d) → `Index Cond: (a < 3)`, `Filter: ((a < 3) AND (b > 5))`)
+  where PG puts every index-matchable clause in `Index Cond` and drops the
+  quals the index clauses imply (createplan.c create\_indexscan\_plan:
+  qpqual = scan\_clauses minus is\_redundant\_with\_indexclauses; nbtree
+  \_bt\_checkkeys evaluates non-boundary scan keys per index tuple).
+  goopg's guard is deliberate: tryRangeIndexScan (planner.go) drops the
+  Filter only for a single-column index because "a composite index's
+  trailing columns can leak on an exclusive-lo blob-padded bound" (the
+  btree range scan compares encoded composite keys bytewise). Resume:
+  internal/access/nbtree/btree.go rangeScanPosLeaf — prove or fix prefix
+  semantics for strict/inclusive bounds on composite keys (PG's
+  \_bt\_first / \_bt\_compare treat a shorter scan key as a prefix);
+  then let the planner's index-scan builders (tryRangeIndexScan and the
+  searched index paths) drop the redundant Filter and carry the extra
+  index-column clauses as index quals the executor checks per tuple.
+  Measure the regress movement (create\_index, btree\_index, select,
+  aggregates, join, inherit) HEAD vs change and run the TPC gates (wrong
+  results here are row-count regressions).
+  - LANDED a147188c6 (2026-11-03) — CLOSED (residue split): a
+    leading-column range on a composite btree records `local`
+    (restrictionRangeOnColumn), so no Filter repeats it — the executor's
+    strictness-aware composite padding (M0134-0001 S4) already made the
+    bound exact; a 52-query differential probe (index / bitmap / seq,
+    NULLs + duplicates, tuple AND blob key formats) is identical. VERBOSE
+    qualifies the index-column side (indexCondColumnPrefix; `Index Cond:
+    (btg.y < 0)`). Design
+    docs/design/0100-0149/0148-0001e1-composite-range-index-quals.md. Pin
+    TestRangeScanCompositeIndexDropsFilter (replaces ...KeepsFilter).
+    Gates on code_tree 8c5a94c41cfa: units, RegressSuite + PgDump +
+    Isolation, spotcheck, sf025 99/99, acceptance 24 MATCH, fire-set
+    fires=none x3. Residue filed as M0148-0001e2.
+  Movement: yes — regress runner aggregates 459 → 443 (btg hunk gone; 10 → 9 hunks), subselect 2492 → 2488, join 17855 → 17853
+
+- [ ] **M0148-0001e2 — clauses on later index columns as per-tuple Index
+  Cond; ranges behind an equality prefix without the Filter recheck**.
+  Kind: impl
+  Parent: M0148-0001e1
+  Residue of M0148-0001e1. (1) `a < 3 AND b > 5` on (a, b, c, d) prints
+  `Index Cond: (a < 3)` + `Filter: (b > 5)`; PG prints `Index Cond: ((a <
+  3) AND (b > 5))` — every index-matchable clause is an index qual, the
+  non-boundary ones checked per index tuple (nbtree \_bt\_checkkeys,
+  build\_index\_paths' index\_clauses over all columns). Needs the
+  executor's index scans to evaluate extra scan keys against the index
+  tuple. (2) `a = 1 AND b > 5`: the bound behind an equality prefix keeps
+  its Filter recheck (restrictionRangeOnColumn pos > 0 records no
+  `local`) because the open-ended scan runs to the prefix's padded upper
+  bound, past entries whose b is NULL; PG's strict scan keys stop at
+  NULLs (\_bt\_first / required-key end-of-scan). (3) The legacy rule
+  path tryRangeIndexScan (planner.go) keeps its composite guard. Resume:
+  internal/executor/operators_index.go (scan-key check per entry),
+  internal/optimizer/pathindexrestrict.go, createplanindex.go. Verify with
+  the e1 differential probe extended to later-column clauses + regress
+  create\_index / btree\_index.
+
+- Pre-existing gate flakes recorded (NOT caused by 0001a/b — reproduced on
+  the stashed clean HEAD under identical load):
+  `TestExplainSplitAggregateChainCosts` (2s absolute conn deadline from dial
+  covering ~1.2M in-process inserted rows; deterministic failure on the
+  loaded host 2026-11-01 noon, passed loop #14's morning run and nightly CI
+  on idle hosts), and the instant-fail family
+  `TestSimpleQueryBatchAbortUndoesEarlierCreate{Table,Type}` +
+  `TestConnTxSessionNilWhenNotExplicit` (fail under `-parallel 4`, pass
+  isolated; CreateTable already documented 2026-11-01 loop #14).
+  Pre-commit smoke excludes internal/postmaster (cluster-backed), so the
+  commit gate is unaffected.
+- Loop #16 adds a date-boundary flake of the same documentation class:
+  `internal/executor TestCopyFromZonelessTimetzTakesSessionZone` asserts a
+  \-14400 \(EDT\) zone offset "on today's date" for TimeZone="America/New_York";
+  US DST ended 2026-11-01 \(02:00 local\) so the offset is \-18000 \(EST\) and
+  the assertion inverts. Reproduced identically on the stashed clean HEAD
+  \(0.079s, no code change\); it goes green again as the host date moves
+  inside the DST period. Test-side date sensitivity, not a product defect;
+  no fix filed \(candidate: pin a fixed evaluation date in the test\).
+- [x] **M0148-0001f — EXPLAIN Output() targetlist rendering**.
+  Kind: impl
+  Parent: M0148-0001
+  PG's verbose/explain prints the PRUNED per-node targetlist with qualified
+  Vars (`tenk1_2.unique1`, not all columns bare), aggregate-expression labels
+  (`(sum((s1.s1 + s2.s2)))`, `ARRAY(SubPlan 1)`, `PARTIAL variance(...)`,
+  `(InitPlan 1).col1`), `ORDER BY`/`Group Key` operand parenthesization
+  (`(g % 10000)` not `((g % 10000))`), `Function Call:` before `Output:`, and
+  the merge-scan `Disabled: true` lines. PG: `explain.c` `show_tle`/
+  `explain_target_list` + `ruleutils.c` deparse context. Verify hunks
+  608-690, 1899-1929, 2910-2947, 3129 key-text lines.
+  - LANDED slice 1 `29d2af8d5` (2026-11-02, run-2 loop #22): `Disabled:
+    true` per PG 18 plan_is_disabled (PlanCost.Disabled stamped from the
+    producing path; prebuilt re-stamps keep the bit; JSON property), and
+    Incremental Sort no longer counts enable_sort (cost_incremental_sort).
+    The three merge-join blocks are byte-identical. Design:
+    docs/design/0100-0149/0148-0001f-explain-output-rendering.md.
+Movement: yes — regress aggregates hunks 24 → 21 (diff lines 360 → 348)
+  - LANDED slice 2 `2faedaef2` (2026-11-02, run-2 loop #23): VERBOSE
+    Output: printed right after the node line (before Inner Unique and every
+    qual/key) and its columns qualified by show_plan_tlist's
+    `rtable_size > 1` rule. Unmatched PG Output: lines 979 → 895 across 34
+    suites; 0 wrongly-qualified.
+Movement: yes — regress join diff lines 15034 → 14932 (subselect 1438 → 1384)
+  - LANDED slice 3 `52feaacf9` (2026-11-02, run-2 loop #24): an
+    Aggregate's VERBOSE Output: deparses its targetlist (grouping columns +
+    aggregate calls, via aggOutputKeyExpr). Unmatched PG Output: lines
+    895 → 889.
+Movement: yes — regress aggregates diff lines 348 → 344
+  - LANDED slice 4 `5d9870a21` (2026-11-02, run-2 loop #25):
+    generate_series FROM items carry their RTE's RTID, so EXPLAIN names
+    their columns (`s2.s2`). Unmatched PG Output: lines 889 → 884.
+Movement: yes — regress aggregates diff lines 344 → 328
+  - LANDED slice 5 `c2c98388e` (2026-11-02, run-2 loop #26): Output: of
+    an Aggregate and of a Sort/IncrementalSort/Limit over it follows the
+    select list (from the invisible Project) with resjunk grouping columns,
+    parenthesised on pass-through nodes. Unmatched PG Output: 884 → 881.
+Movement: yes — regress aggregates diff lines 328 → 322
+  - LANDED slice 6 `be7ff69eb` (2026-11-02, run-2 loop #27): Partial
+    Aggregate Output: prints `PARTIAL sum(a)` (get_agg_expr skip-final
+    marking), the Gather / Gather Merge above `(PARTIAL sum(a))`. Unmatched
+    PG Output: lines 242 → 238 on the 9 aggregate/Gather suites.
+Movement: yes — regress aggregates diff lines 169 → 161
+  - CLOSED 2026-11-02 (run-2 loop #27): the named items are landed —
+    Disabled lines (slice 1), Output placement + show_plan_tlist prefix
+    (slice 2), aggregate labels (slices 3, 6), function-RTE naming (slice 4),
+    select-list order + resjunk + parenthesisation over aggregates (slice 5);
+    `Function Call:` already prints after `Output:` as in PG, and the
+    `(g % 10000)` group-key parenthesisation matched with M0148-0001e slice 5.
+    Residue moved, not dropped: pruned per-node targetlists (planner-side,
+    the dominant remaining Output gap) → filed M0148-0001f1; cast deparsing,
+    other SRF kinds, resjunk sort keys and join outputs over aggregates are
+    ledgered (2026-11-02 rows) and listed in M0148-0001f1's scope.
 - [x] **M0148-0001f1 — EXPLAIN VERBOSE Output: content: pruned per-node
   targetlists and remaining deparse gaps**.
   Kind: impl
@@ -20995,87 +20741,100 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
   Resume:
   internal/executor/operators_explain.go explainOutputNames (join arm:
   needed columns from the parent), optimizer sort-input target placement.
-- [x] **M0148-0001e1 — composite-index range quals as Index Cond (no
-  repeated Filter)**.
+- [x] **M0148-0001g — pg_get_viewdef deparser fidelity**.
   Kind: impl
   Parent: M0148-0001
-  Split from M0148-0001e (its "Index Cond pushdown" item). A range qual on
-  the leading column of a MULTI-column btree index keeps the whole WHERE as a
-  Filter above the scan (`Index Cond: (y < 3)` + `Filter: (y < 3)`), and a
-  clause on a later index column stays Filter-only (`a < 3 AND b > 5` on
-  (a, b, c, d) → `Index Cond: (a < 3)`, `Filter: ((a < 3) AND (b > 5))`)
-  where PG puts every index-matchable clause in `Index Cond` and drops the
-  quals the index clauses imply (createplan.c create\_indexscan\_plan:
-  qpqual = scan\_clauses minus is\_redundant\_with\_indexclauses; nbtree
-  \_bt\_checkkeys evaluates non-boundary scan keys per index tuple).
-  goopg's guard is deliberate: tryRangeIndexScan (planner.go) drops the
-  Filter only for a single-column index because "a composite index's
-  trailing columns can leak on an exclusive-lo blob-padded bound" (the
-  btree range scan compares encoded composite keys bytewise). Resume:
-  internal/access/nbtree/btree.go rangeScanPosLeaf — prove or fix prefix
-  semantics for strict/inclusive bounds on composite keys (PG's
-  \_bt\_first / \_bt\_compare treat a shorter scan key as a prefix);
-  then let the planner's index-scan builders (tryRangeIndexScan and the
-  searched index paths) drop the redundant Filter and carry the extra
-  index-column clauses as index quals the executor checks per tuple.
-  Measure the regress movement (create\_index, btree\_index, select,
-  aggregates, join, inherit) HEAD vs change and run the TPC gates (wrong
-  results here are row-count regressions).
-  - LANDED a147188c6 (2026-11-03) — CLOSED (residue split): a
-    leading-column range on a composite btree records `local`
-    (restrictionRangeOnColumn), so no Filter repeats it — the executor's
-    strictness-aware composite padding (M0134-0001 S4) already made the
-    bound exact; a 52-query differential probe (index / bitmap / seq,
-    NULLs + duplicates, tuple AND blob key formats) is identical. VERBOSE
-    qualifies the index-column side (indexCondColumnPrefix; `Index Cond:
-    (btg.y < 0)`). Design
-    docs/design/0100-0149/0148-0001e1-composite-range-index-quals.md. Pin
-    TestRangeScanCompositeIndexDropsFilter (replaces ...KeepsFilter).
-    Gates on code_tree 8c5a94c41cfa: units, RegressSuite + PgDump +
-    Isolation, spotcheck, sf025 99/99, acceptance 24 MATCH, fire-set
-    fires=none x3. Residue filed as M0148-0001e2.
-  Movement: yes — regress runner aggregates 459 → 443 (btg hunk gone; 10 → 9 hunks), subselect 2492 → 2488, join 17855 → 17853
-
-- [ ] **M0148-0001e2 — clauses on later index columns as per-tuple Index
-  Cond; ranges behind an equality prefix without the Filter recheck**.
+  goopg echoes a lowercase near-verbatim view text; PG deparses the stored
+  parse tree: upper-case keywords, qualified column refs (`v.a`),
+  coerced-constant casts (`(0,NULL::integer,NULL::text)`,
+  `(0.5)::double precision`, `'AZZZZ'::name`), output AS names, function-RTE
+  column aliases (`i(i)`), `ORDER BY c USING ~<~ NULLS LAST` rendering, and
+  WITHIN GROUP/FILTER aggregate clauses. PG: `ruleutils.c
+  pg_get_viewdef_worker`/`generate_viewdef`/`get_rule_expr` (+
+  `transformRuleExpr` T_Aggref agg_order/agg_within_group/agg_filter arms).
+  Verify hunks 1637-1726, 2284.
+  - LANDED slice 1 `cc0d25b7f` (2026-11-02, run-2 loop #28): subset port of
+    get_query_def (viewdef_deparse.go): pretty-indent layout, qualification
+    by rtable size, output names, FROM aliases + column-alias lists, typed
+    VALUES constants, get_simple_values_rte, aggregate DISTINCT/ORDER
+    BY/USING/FILTER; stored text outside the subset. The seven agg_view1
+    hunks match. Design: docs/design/0100-0149/0148-0001g-viewdef-deparser.md.
+Movement: yes — regress aggregates hunks 21 → 14 (diff lines 314 → 266)
+  - LANDED slice 2 `025d72204` (2026-11-02, run-2 loop #29): ordered-set
+    aggregates (WITHIN GROUP) with coerced direct arguments
+    (`(0.5)::double precision`, hypothetical-set `'AZZZZ'::name`).
+    aggordview1 matches.
+Movement: yes — regress aggregates hunks 14 → 13 (diff lines 266 → 251)
+  - CLOSED 2026-11-02 (run-2 loop #29): both hunk groups the task names
+    (1637-1726 agg_view1, 2284 aggordview1) match. Breadth residue filed as
+    M0148-0001g1 (pretty mode / psql \d+, joins, set ops, CTEs, windows,
+    CASE, casts, sublinks, literals outside VALUES, search-path schema
+    qualification) — ledgered 2026-11-02.
+- [ ] **M0148-0001g1 — pg_get_viewdef deparser breadth (pretty mode,
+  joins, set operations, CTEs, coercions)**.
   Kind: impl
-  Parent: M0148-0001e1
-  Residue of M0148-0001e1. (1) `a < 3 AND b > 5` on (a, b, c, d) prints
-  `Index Cond: (a < 3)` + `Filter: (b > 5)`; PG prints `Index Cond: ((a <
-  3) AND (b > 5))` — every index-matchable clause is an index qual, the
-  non-boundary ones checked per index tuple (nbtree \_bt\_checkkeys,
-  build\_index\_paths' index\_clauses over all columns). Needs the
-  executor's index scans to evaluate extra scan keys against the index
-  tuple. (2) `a = 1 AND b > 5`: the bound behind an equality prefix keeps
-  its Filter recheck (restrictionRangeOnColumn pos > 0 records no
-  `local`) because the open-ended scan runs to the prefix's padded upper
-  bound, past entries whose b is NULL; PG's strict scan keys stop at
-  NULLs (\_bt\_first / required-key end-of-scan). (3) The legacy rule
-  path tryRangeIndexScan (planner.go) keeps its composite guard. Resume:
-  internal/executor/operators_index.go (scan-key check per entry),
-  internal/optimizer/pathindexrestrict.go, createplanindex.go. Verify with
-  the e1 differential probe extended to later-column clauses + regress
-  create\_index / btree\_index.
-
-- Pre-existing gate flakes recorded (NOT caused by 0001a/b — reproduced on
-  the stashed clean HEAD under identical load):
-  `TestExplainSplitAggregateChainCosts` (2s absolute conn deadline from dial
-  covering ~1.2M in-process inserted rows; deterministic failure on the
-  loaded host 2026-11-01 noon, passed loop #14's morning run and nightly CI
-  on idle hosts), and the instant-fail family
-  `TestSimpleQueryBatchAbortUndoesEarlierCreate{Table,Type}` +
-  `TestConnTxSessionNilWhenNotExplicit` (fail under `-parallel 4`, pass
-  isolated; CreateTable already documented 2026-11-01 loop #14).
-  Pre-commit smoke excludes internal/postmaster (cluster-backed), so the
-  commit gate is unaffected.
-- Loop #16 adds a date-boundary flake of the same documentation class:
-  `internal/executor TestCopyFromZonelessTimetzTakesSessionZone` asserts a
-  \-14400 \(EDT\) zone offset "on today's date" for TimeZone="America/New_York";
-  US DST ended 2026-11-01 \(02:00 local\) so the offset is \-18000 \(EST\) and
-  the assertion inverts. Reproduced identically on the stashed clean HEAD
-  \(0.079s, no code change\); it goes green again as the host date moves
-  inside the DST period. Test-side date sensitivity, not a product defect;
-  no fix filed \(candidate: pin a fixed evaluation date in the test\).
+  Parent: M0148-0001
+  Split from M0148-0001g (closed). internal/executor/viewdef_deparse.go
+  deparses a subset of view queries and falls back to the stored body text
+  elsewhere. Missing PG behaviour (ruleutils.c): pretty mode
+  (pg_get_viewdef(v, true) and psql's \d+ — PRETTYFLAG_PAREN elides
+  parentheses by precedence via isSimpleNode / get_simple_binary_op_name);
+  JOIN syntax (get_from_clause_item JoinExpr arms, USING/NATURAL column
+  merging), set operations (get_setop_query), WITH (get_with_clause),
+  window functions and WINDOW clauses, CASE, explicit casts, sublinks,
+  string/numeric literals outside VALUES and function arguments (their
+  coercion labels need the analysed types), composite-returning FROM
+  functions (attribute alias lists). (Relations outside the search path —
+  generate_relation_name qualification — landed in f3f0d0d02 under
+  M-NIGHTLY AI-20261103-004134-003.) The rules and create_view suites
+  are the measurement targets (most of their viewdef lines come through
+  \d+, i.e. pretty mode). Measure with the regress runner HEAD vs change.
+- [x] **M0148-0001h — DROP … CASCADE records and reports view dependencies**.
+  Kind: impl
+  Parent: M0148-0001
+  `drop table t1 cascade` must emit "drop cascades to 8 other objects /
+  DETAIL: drop cascades to view nontemp1 … temporal4" — CREATE VIEW must
+  record AUTO dependencies on its referenced relations (pg_depend). PG:
+  `recordDependencyOn` from `parse_analysis` (dependency.c
+  reportDependentObjects). Verify hunk 1302.
+  - CORRECTION 2026-11-02 (run-2 loop #30): the hunk is the reverse of the
+    text above — PG prints only `drop cascades to table t1c`; goopg
+    additionally dropped create_view.sql's eight testviewschm2 views
+    (nontemp1 … temporal4) when aggregates.sql dropped its TEMP t1. A
+    data-loss defect: view dependencies are matched by NAME, not OID.
+    Root causes found: (1) the DROP TABLE CASCADE path passed the raw
+    unqualified name (empty schema = "any"), unlike RESTRICT (M0134-0069);
+    (2) qualified references were compared by name only; (3) CREATE VIEW
+    under `search_path = s, public` places the view in public, not s;
+    (4) a temp table resolves with the public-equivalent empty schema, so
+    its drop matches public views over an unqualified same name.
+  - Slice 1 LANDED 73b858090 (2026-11-03): (1)+(2) fixed in operators_ddl.go
+    viewsDependingOnTable / selectRefsRelation + the CASCADE call; pin
+    TestDropTableCascadeLeavesOtherSchemasViews (fails before the fix).
+    Gates on one code_tree 8d2a3340fd7a: units, tpch-spotcheck, sf025 (99),
+    acceptance arm (24 MATCH), fire-set (fires=none on all three corpora).
+    Design docs/design/0100-0149/0148-0001h-drop-cascade-view-scope.md.
+    (3)+(4) are the remaining causes of the aggregates hunk — next slices;
+    the faithful fix is OID-bound dependencies recorded at CREATE VIEW
+    (pg_depend).
+  Movement: none — correctness fix (data loss) — no plan instrument; the aggregates single-suite hunk stays until causes (3)+(4) land; pin TestDropTableCascadeLeavesOtherSchemasViews
+  - Slice 2 LANDED 605d654ed (2026-11-03): CREATE VIEW placement by search_path,
+    DROP SCHEMA CASCADE member-first order, DROP VIEW search_path resolution,
+    visibility-qualified cascade notices; also fixed the must-pass
+    create_function_sql regression slice 1 introduced.
+    - aggregates `drop table t1 cascade` hunk: the four nontemp views are
+      gone; the four temporal views remain — implicitly temporary views over
+      create_view's temp t1 that PG drops at that session's end (cause 4,
+      temp-object session scope). Next slice.
+  - Slice 3 LANDED 7dddb23c0 (2026-11-03) — CLOSED: temporary views are
+    session-scoped. A view declared TEMP, or unqualified over a temp relation
+    (implicit, with PG's `view "v" will be a temporary view` NOTICE), is
+    stamped Temp/TempOwner and dropped at backend exit. Pin
+    TestImplicitTempViewIsSessionScoped (mutation-checked). Gates on
+    code_tree aa857a73053a: units, RegressSuite + PgDump + Isolation,
+    spotcheck, sf025 99/99, acceptance 24 MATCH, fire-set fires=none.
+    Residue filed as M0148-0001h1.
+  Movement: yes — regress runner aggregates 11 → 10 hunks / 247 → 231 diff lines (drop-cascade hunk matched), create_view 2467 → 2427
 - [ ] **M0148-0001h1 — view/relation dependencies by OID, pg_temp placement,
   DROP SCHEMA cascade listing**.
   Kind: impl
@@ -21104,6 +20863,46 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
     (find\_expr\_references\_walker: Var → column, Const/typed expression →
     type), then a view node in executor/drop\_type\_dependents.go
     typeDependentObjects that follows column nodes to their dependent views.
+- [x] **M0148-0001i — parallel-aggregation plan election (Finalize/Gather/
+  Partial over parallel scans)**.
+  Kind: impl
+  Parent: M0148-0001
+  `v_pagg_test` (view over GROUP BY agg) with `parallel_setup_cost=0`,
+  `max_parallel_workers_per_gather=4`, `parallel_workers=4` reloption:
+  Finalize HashAggregate → Gather → Partial HashAggregate → Parallel Seq
+  Scan (view-expanded), and `balk(hundred)` → Finalize Aggregate → Gather →
+  Partial → Parallel Index Only Scan. goopg has the split machinery
+  (parallel_agg_combine.go) but declines the election through the view /
+  for balk. PG: `createplan.c` (create_gatherwp) + `costsize.c
+  final_cost_agg`/`cost_gather` + reloption parallel workers
+  (`relation_get_parallel_workers`). Verify hunks 1899, 2847.
+  - Slice 1 LANDED d4a5f0b30 (2026-11-03): PARALLEL SAFE user aggregates with a
+    COMBINEFUNC split (Finalize/Gather/Partial); combineUserAggState is
+    nodeAgg's combine phase (INITCOND start, strict rules); the row
+    transport ships user states. The `balk(hundred)` hunk (~2880) now
+    matches. Design docs/design/0100-0149/0148-0001i-user-aggregate-combine.md.
+    - Fixed on the way (S2 class, PG 18.3-measured): the serial finish
+      called COMBINEFUNC(NULL, state) — PG never calls it outside a split
+      (p_csum returns 6; a strict SQL combinefn turned a sum NULL); and
+      int4_sum/int2_sum were missing as builtin SFUNCs (sum returned
+      INITCOND 0).
+    - Gates on code_tree 2c62d08629d2: units, RegressSuite + PgDump,
+      spotcheck, sf025 99/99, acceptance 24 MATCH, fire-set fires=none.
+    - Remaining here: the `v_pagg_test` hunk (~1929) — PG elects Finalize
+      HashAggregate -> Gather -> Partial HashAggregate -> Parallel Seq Scan
+      under GroupAggregate/Sort/ProjectSet; goopg plans serially and adds a
+      top Sort.
+  Movement: yes — regress runner aggregates 10 → 9 hunks / 231 → 209 diff lines (balk hunk matched)
+  - Slice 2 LANDED 8397f3cdd (2026-11-03) — CLOSED: unordered array_agg /
+    string_agg split as in PG 18 (combine functions; RECORD argument refused
+    per agg_args_support_sendreceive), and a view's body is planned under
+    the session's PlannerSettings (Plan(tbl.View) used the defaults, so no
+    planner GUC reached a view). The v_pagg_test inner aggregate now plans
+    PG's Finalize HashAggregate -> Gather -> Partial HashAggregate split.
+    Gates on code_tree dc912175300d: units, RegressSuite + PgDump +
+    Isolation, spotcheck, sf025 99/99, acceptance 24 MATCH, fire-set
+    fires=none. Residue (view pull-up) filed as M0148-0001i1.
+  Movement: yes — regress runner aggregates single-suite 209 → 208 diff lines (v_pagg_test hunk now differs only in view pull-up)
 - [x] **M0148-0001i1 — views plan as opaque sub-plans: no pull-up into the
   outer query (top Sort, Result node, unqualified names)**.
   Kind: impl
@@ -21135,6 +20934,22 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
     M0148-0001i2.
   Movement: yes — regress runner aggregates −6 lines (v_pagg_test top Sort and qualification gone), select_views 1503 → 1502
 
+- [ ] **M0148-0001i2 — simple views pulled up into the parent join search;
+  SRF-targetlist Result with the cast sort key**.
+  Kind: impl
+  Parent: M0148-0001i1
+  Residue of M0148-0001i1. (1) pull\_up\_subqueries flattens a simple,
+  non-security-barrier view into the parent's join search; goopg plans
+  the expanded view as a derived leaf (expandDerivedPullups runs on the
+  syntactic FROM list, before view expansion) — the view-owner
+  checkAsUser must travel with the pulled-up RTEs (tagViewOwnerScans works
+  on the planned subtree). (2) aggregates.sql v\_pagg\_test: PG evaluates
+  `unnest(...)::integer` in a `Result` above the `ProjectSet` and sorts by
+  the full expression (`Sort Key: pagg_test.y,
+  (((unnest(...)))::integer)`); goopg sorts by the subquery column `t`
+  with no Result. — MOVED to M0148-0001i3 (closed 2026-11-04). Resume: internal/optimizer/derivedpullup.go (admit
+  view RangeVars), the ProjectSet / SRF target placement in the subquery
+  planner.
 - [x] **M0148-0001i3 — a cast over an SRF prints as a Result above the
   ProjectSet; the sort key deparses through it**.
   Kind: impl
@@ -21152,22 +20967,246 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
     RegressSuite + PgDump + Isolation, spotcheck, sf025 99/99, acceptance
     24 MATCH, fire-set fires=none x3.
   Movement: yes — regress runner aggregates 31 → 20 (the v_pagg_test hunk now differs only by the `','::text` literal label)
-- [ ] **M0148-0001i2 — simple views pulled up into the parent join search;
-  SRF-targetlist Result with the cast sort key**.
+- [x] **M0148-0001j — DISTINCT-aggregate transition call ordering (NOTICE
+  interleave) + group output order for `mode() within group`**.
   Kind: impl
-  Parent: M0148-0001i1
-  Residue of M0148-0001i1. (1) pull\_up\_subqueries flattens a simple,
-  non-security-barrier view into the parent's join search; goopg plans
-  the expanded view as a derived leaf (expandDerivedPullups runs on the
-  syntactic FROM list, before view expansion) — the view-owner
-  checkAsUser must travel with the pulled-up RTEs (tagViewOwnerScans works
-  on the planned subtree). (2) aggregates.sql v\_pagg\_test: PG evaluates
-  `unnest(...)::integer` in a `Result` above the `ProjectSet` and sorts by
-  the full expression (`Sort Key: pagg_test.y,
-  (((unnest(...)))::integer)`); goopg sorts by the subquery column `t`
-  with no Result. — MOVED to M0148-0001i3 (closed 2026-11-04). Resume: internal/optimizer/derivedpullup.go (admit
-  view RangeVars), the ProjectSet / SRF target placement in the subquery
-  planner.
+  Parent: M0148-0001
+  PG transitions the DISTINCT-agg input through the sort/tuplestore per
+  aggregate: `my_avg(distinct one), my_sum(one)` prints
+  `avg_transfn called with 1,1,3,3` (per-agg drain), goopg interleaves
+  `1,3,1,3`; the `mode() within group` group rows come out sorted (PG's
+  GroupAggregate) vs goopg hash order. PG: `nodeAgg.c
+  process_ordered_aggregate_single/multi` (tuplestore drain per agg per
+  group). Verify hunks 2186, 2420.
+  - LANDED a4f88b4aa (2026-11-03) — CLOSED: a grouping with a DISTINCT /
+    ORDER BY / WITHIN GROUP aggregate is never hashed (groupingHashable =
+    PG numOrderedAggs == 0; sorted arms take the group-key order when no
+    presorted keys exist); the elected aggregate marks PG's aggpresorted
+    (AggregateCall.Presorted, markPresortedAggs — only when the winner's
+    input pathkeys carry group keys + the agg's sort list; also on the
+    winner's spec, which an ORDER BY above rebuilds) and applyAgg runs it
+    per row, a DISTINCT repeat skipped (NOTICE 1,1,3,3); the state-sharing
+    key covers all args and the ORDER BY clause (find_compatible_trans).
+    Design docs/design/0100-0149/0148-0001j-ordered-aggregate-strategy-and-presorted.md.
+    Pins TestOrderedSetAggregateGroupingIsNotHashed,
+    TestPresortedAggregatesAreMarked, TestSharedStateSlotSeparatesOrderBy,
+    executor TestPresortedUserAggTransitionOrder. Gates on code_tree
+    5cb5da4c30a4: units, RegressSuite + PgDump + Isolation, spotcheck,
+    sf025 99/99, acceptance 24 MATCH, fire-set fires=none x3. Residue filed
+    as M0148-0001j1.
+  Movement: yes — regress runner aggregates 605 → 567 lines (mode() group-order hunk and DISTINCT NOTICE-order hunk gone); 13 other suites byte-identical
+
+- [x] **M0148-0001j1 — ordered aggregates under grouping sets run sorted;
+  DROP TYPE CASCADE drops dependent functions**.
+  Kind: impl
+  Parent: M0148-0001j
+  Residue of M0148-0001j. (1) PG never hashes a grouping with an ordered
+  aggregate, grouping sets included: `select ten, count(distinct s) from jt
+  group by rollup(ten)` plans `GroupAggregate  Group Key: ten  Group Key:
+  ()` over `Sort`; goopg plans `MixedAggregate` (no sorted grouping-sets
+  executor; groupingHashable's callers OR in GroupingSets). PG:
+  planner.c consider_groupingsets_paths / nodeAgg.c AGG_SORTED phases.
+  (2) `DROP TYPE avg_state CASCADE` leaves functions whose signature uses
+  the type (PG drops them with "drop cascades to function
+  avg_finalfn(avg_state)"); a re-CREATE then fails "function already
+  exists" and the stale function returns NULL. PG: dependency.c
+  (pg_depend type → proc). Resume: internal/executor DROP TYPE cascade
+  path (operators_ddl.go).
+  - LANDED 41be0e3ca (2026-11-03) — CLOSED: the sorted-rollup arm admits
+    ordered aggregates with no Mixed path and groupingSetsHashable keeps
+    hashing only when no sorted rollup exists (rollup/cube/grouping sets
+    with count(distinct)/array_agg ORDER BY/mode() plan and return as PG);
+    drop_type_dependents.go rebuilds the pg_depend edges (functions,
+    array type internal, aggregates via their support functions not
+    stype, typed tables) and runs findDependentObjects' walk — 2BP01 with
+    PG's DETAIL under RESTRICT, reported + dropped under CASCADE (enum,
+    composite, range). Design
+    docs/design/0100-0149/0148-0001j1-sorted-grouping-sets-and-drop-type-dependents.md.
+    Pins TestGroupingSetsOrderedAggRunsSorted, TestDropTypeDependents.
+    Gates on code_tree d7155d26414d: units, RegressSuite + PgDump +
+    Isolation, spotcheck, sf025 99/99, acceptance 24 MATCH, fire-set
+    fires=none x3. Residue filed as M0148-0001j2.
+  Movement: yes — regress runner groupingsets 1653 → 1614, typed_table 135 → 133
+
+- [x] **M0148-0001j2 — DROP TYPE: column / attribute / domain dependents,
+  OID order across catalogs; pg_proc array-arg OIDs**.
+  Kind: impl
+  Parent: M0148-0001j1
+  Residue of M0148-0001j1. (1) findDependentObjects also reaches columns
+  of ordinary tables (`drop cascades to column x of table t`, the column
+  dropped), attributes of other composite types and domains over the type
+  — drop_type_dependents.go covers functions, aggregates and typed tables
+  only. (2) goopg's routine OIDs come from a counter apart from relation
+  OIDs, so a mixed table/function dependent list reports in a different
+  order (regress typed_table: PG `persons, get_all_persons(), persons2`).
+  (3) pg_proc.proargtypes holds 0 for a composite-array argument (`st[]`;
+  ArgTypeOIDs unresolved). (4) Seen while probing: a SQL function using
+  `(s).total` on a composite parameter errors "column notation .total
+  applied to type unknown"; `CREATE TABLE … OF t (name WITH OPTIONS …)`
+  repeating a column is accepted where PG raises 42701 (typed_table
+  persons4). (5) Grouping sets that form no sorted rollup still hash with
+  an ordered aggregate (PG sorts or errors). Resume:
+  internal/executor/drop_type_dependents.go typeDependentObjects; catalog
+  OID allocation (routines vs relations); routine ArgTypeOIDs resolution
+  at CREATE FUNCTION.
+  - LANDED 2026-11-04 in 05b02362f — CLOSED (residue split to
+    M0148-0001j3): item (1). The walk reaches table columns (also through
+    the array type), composite attributes and domains, recursing through
+    the domain, in object_address_comparator order. CASCADE drops columns
+    (dropColumn fromDependency: no typed-table/inherited guard), attributes
+    (shared replaceCompositeFields) and domains (dropDomainObject).
+    execDropDomain uses the same walk; DROP DOMAIN CASCADE used to drop
+    whole TABLES. Also fixed: a CREATE TABLE failing after registration
+    (inline FK type check) left the relation behind, even under ROLLBACK.
+    Design docs/design/0100-0149/0148-0001j2-drop-type-column-dependents.md.
+    Pin TestDropTypeColumnDependents. Live probes byte-identical to a
+    scratch PG. Gates on code_tree 43a470fd: units, RegressSuite + PgDump
+    + Isolation, spotcheck, sf025 99/99, acceptance, fire-set fires=none x3.
+  Movement: regress — 37-suite A/B: alter_table 3648→3623, domain 1752→1718, create_table 639→615, plpgsql 4009→4000, insert 1057→1055; enum unchanged; create_type 402→406 and privileges 3879→3925 on residue (routine OID order, missing type USAGE checks)
+- [x] **M0148-0001j3 — DROP TYPE residue: OID order across catalogs,
+  type USAGE privilege checks, DROP TYPE of a domain, composite-array
+  pg\_proc OIDs**.
+  Kind: impl
+  Parent: M0148-0001j2
+  Residue of M0148-0001j2 (items 2-5 carried over plus new findings).
+  (1) Routine OIDs come from a counter apart from relation/type OIDs, so a
+  mixed function/column/domain dependent list reports out of PG order
+  (regress create\_type myvarchar: PG lists the domain last; typed\_table
+  `persons, get_all_persons(), persons2`). (2) pg\_proc.proargtypes holds 0
+  for a composite-array argument (`st[]`). (3) `(s).total` on a composite
+  SQL-function parameter errors "applied to type unknown"; `CREATE TABLE …
+  OF t (name WITH OPTIONS …)` repeating a column is accepted (PG 42701).
+  (4) Grouping sets with no sorted rollup hash an ordered aggregate. (5)
+  NEW: type USAGE privilege checks are missing (aclcheck\_error\_type:
+  CREATE TABLE / ALTER TABLE ADD COLUMN / ALTER COLUMN TYPE / CREATE TYPE /
+  ALTER TYPE ADD ATTRIBUTE / CREATE DOMAIN / CREATE FUNCTION / CREATE
+  AGGREGATE / CREATE CAST / CREATE OPERATOR) — regress privileges creates
+  objects PG refuses, which then block `DROP DOMAIN priv_testdomain1`.
+  (6) NEW: `DROP TYPE <domain>` is accepted by PG (RemoveObjects over
+  pg\_type); goopg's execDropType does not resolve domains. (7) NEW: view
+  columns over the type depend through the `_RETURN` rule, not modelled.
+  Resume: catalog OID allocation (one counter for routines and relations,
+  as PG's GetNewOidWithIndex); executor type-reference resolution for an
+  aclcheck on USAGE (pg_type typacl); execDropType domain arm.
+  - LANDED 88ef78511 + d5a987211 (2026-11-11) — CLOSED (residue split to
+    M0148-0001j4): items (5) and (6). Type USAGE aclchecks at every
+    aclcheck\_error\_type site (type\_usage\_acl.go checkTypeUsage; array
+    types use the element ACL, NULL typacl grants PUBLIC), ExecGrant\_Type
+    0LP01/42809 and restrict\_and\_check\_grant, ROLLBACK reverting
+    session-level SET ROLE / SESSION AUTHORIZATION (AtEOXact\_GUC;
+    connTxState.txRolePrior), CREATE CAST domain warning, user types in DROP
+    AGGREGATE/OPERATOR args; DROP TYPE resolves a domain. The 88ef78511 part
+    was committed together with the deepwiki docs, outside a loop.
+    Design doc docs/design/0100-0149/0148-0001j3-type-usage-privilege-and-drop-type-domain.md.
+  - Gates: units, postmaster, TestPort\_RegressSuite PASS; tpch-spotcheck
+    PASS; sf025 99/99; acceptance 24 MATCH; nightly 20261111-165815 PASS on
+    88ef78511; census routing-20261111a IDENTICAL x3.
+Movement: yes — regress privileges 3925→3781 (create\_operator 243→196, alter\_generic 840→804, domain 1718→1717)
+- [x] **M0148-0001j4 — DROP TYPE residue (2): OID order across catalogs,
+  composite-array pg\_proc OIDs, composite field-select on SQL-function
+  params, typed-table column options, view `_RETURN` type dependency**.
+  Kind: impl
+  Parent: M0148-0001j3
+  Residue of M0148-0001j3 items (1)-(4) and (7), unchanged in substance.
+  (1) Routine OIDs come from a counter apart from relation/type OIDs, so a
+  mixed function/column/domain dependent list reports out of PG order
+  (regress create\_type myvarchar; typed\_table `persons, get_all_persons(),
+  persons2`). (2) pg\_proc.proargtypes holds 0 for a composite-array
+  argument (`st[]`). (3) `(s).total` on a composite SQL-function parameter
+  errors "applied to type unknown"; `CREATE TABLE … OF t (name WITH OPTIONS
+  …)` repeating a column is accepted (PG 42701, transformOfType). (4)
+  Grouping sets with no sorted rollup hash an ordered aggregate. (5) View
+  columns over the type depend through the `_RETURN` rule, not modelled.
+  Also seen in regress privileges, outside type USAGE: the EXECUTE check
+  on an array-element coercion function (`'{1}'::int4[]::int8[]` as an
+  ungranted user), and `has_type_privilege` / `has_function_privilege`
+  failing "function … does not exist" in the default-privileges block.
+  Resume: catalog OID allocation (one GetNewOidWithIndex-style counter for
+  routines and relations/types); routine proargtypes for array-of-composite.
+  - Item (1) LANDED (2026-11-11, ddl(M0148-0001j4) commit): Routines.Create
+    draws from InMemory's counter (shareOIDCounter in NewInMemory; recovery
+    advances it); create\_type 406→402, typed\_table 133→131. Design doc
+    docs/design/0100-0149/0148-0001j4-shared-oid-counter.md. Gates: units,
+    TestPort\_RegressSuite + PgDump PASS, tpch-spotcheck PASS, sf025 99/99.
+  - Found: goopg CREATE TABLE draws one OID; PG draws three (relation, row
+    type, array type), so absolute OIDs drift while relative order is PG's
+    (ledger row).
+  - Item (2) LANDED (2026-11-11, 9de6fc9a8): pg\_proc proargtypes /
+    proallargtypes / prorettype carry user enum/domain/composite/range OIDs
+    and their array OIDs (executor.PGProcTypeOID; heap row, index key and
+    virtual view agree). It was TypeNameToOID's text fallback (25) in the heap
+    and 0 in the view. Regress neutral; gates units, RegressSuite+PgDump,
+    spotcheck, sf025 99/99, acceptance 24 MATCH.
+    - Found P0-E26: composite types are not re-registered at restart, so their
+      OIDs fall back after a restart (filed S2, escalated).
+  - Item (3a) LANDED (2026-11-11, 608929548): `(s).f`, `($1).f`, `s.f`,
+    `fn.s` over composite SQL-function parameters (typed Params through
+    SearchPathCatalog.ParamTypes, the sql\_fn\_parser\_setup analogue) and
+    PL/pgSQL `(v).f`. Regress rangefuncs 2289→2268, rowtypes −1,
+    updatable\_views −1. Gates units, RegressSuite+PgDump, spotcheck, sf025
+    99/99, acceptance 24 MATCH, fire-set fires=none ×3.
+    - Remaining (ledger): column-over-parameter precedence not modelled by
+      the text rewrite; a view row type is not a composite for
+      compositeTypeFields (rw\_view1\_aa); `(param).*` as a function
+      argument (IndirectionStar, rowtypes fcompos3).
+  - Item (3b) LANDED (2026-11-11, 2b010424e): a typed table's repeated
+    `col WITH OPTIONS` entry raises 42701 (MergeAttributes). Regress
+    typed\_table 131→117. Gates units, RegressSuite, spotcheck, sf025 99/99,
+    acceptance 24 MATCH.
+  - Item (4) LANDED (2026-11-11, 3ccf96d89): the residue was really the
+    unsortable-column case. Grouping sets mixing an unsortable (xid/cid/
+    aclitem) and an unhashable (bit/varbit/money/tsquery/tsvector) column,
+    or an unsortable set beside an ordered/DISTINCT aggregate, raise 0A000
+    could not implement GROUP BY (+DETAIL). Regress groupingsets 1523→1472.
+    Gates units, RegressSuite, spotcheck, sf025 99/99, acceptance 24 MATCH,
+    fire-set fires=none ×3.
+    - Remaining (ledger): sortability does not yet steer path choice, plain
+      GROUP BY has no check, domains over one-sided types are not classified.
+  - CLOSED 2026-11-11: items (1)-(4) landed. Item (5) — DROP TYPE reaching
+    views — moved to M0148-0001h1, whose OID-recorded view dependencies
+    (recordDependencyOnExpr at CREATE VIEW) it needs; goopg's view edges are
+    found by FROM-clause name matching with no column or type edges, and a
+    name-based shortcut here would cut against h1. Oracle output recorded
+    under h1.
+Movement: yes — regress create\_type 406→402, typed\_table 133→117, rangefuncs 2289→2268, groupingsets 1523→1472 (rowtypes −1, updatable\_views −1)
+- [x] **M0148-0001k — inheritance/partition appendrel scans: per-member
+  restriction pushdown and `<parent>_N` member aliases**.
+  Kind: impl
+  Parent: M0148-0001
+  Witnessed while scoping M0148-0001c (c2): `select * from minmaxtest where
+  f1 > 1` over an inheritance tree plans `Append  Filter: (minmaxtest.f1 >
+  1)` with members `Seq Scan on minmaxtest1`, where PG pushes the
+  translated restriction into every member (`Seq Scan on minmaxtest1
+  minmaxtest_2 / Filter: (f1 > 1)`); partitions likewise (`Seq Scan on pp1`
+  vs PG `pp1 pp_1`). PG: `set_append_rel_size` (allpaths.c, restriction
+  translation via `adjust_appendrel_attrs`), `expand_single_inheritance_child`
+  (child RTE alias = parent's eref aliasname), `ExplainPreScanNode`
+  apprelids. Resume: the fan-outs in `internal/optimizer/planner.go`
+  (~5277 inheritance, the partition-leaf loop above it); member naming can
+  reuse c2's `SetOp.RTID`/`AppendRelName`. Scope: also moves `inherit`,
+  `partition_*` regress EXPLAINs; record the affected-hunk census first.
+  - Found run-2 loop #11 (M0148-0001d slice 2): goopg expands a partitioned
+    table's DEFAULT partition first; PG orders the members by partition
+    bound with the default last (PartitionDesc order, expand_partitioned_rtentry).
+    With the parent now claiming the bare alias, members print `t2_1` for
+    `mc3p_default` where PG prints `t2_9` (partition\_prune). Resume:
+    collectAllPartitionLeaves' order (planner.go) against PG's bound order.
+  - LANDED c0c648b80 (2026-11-03) — CLOSED: members carry the parent's
+    refname (`Seq Scan on minmaxtest1 minmaxtest_2`; inheritance Append
+    takes the parent RTID); a restriction filters at every member scan
+    (appendrel_pushdown.go, set_append_rel_size; moved, not copied); keys
+    above the Append name the parent (resolveKeySourceDepth declines the
+    first-branch chase for an inheritance/partition appendrel). Locking /
+    modifying plans keep the Append Filter — their EPQ recheck reads the
+    qual above the scan chain (isolation eval-plan-qual returned a removed
+    row when it moved). Design
+    docs/design/0100-0149/0148-0001k-appendrel-member-quals.md. Pin
+    TestExplainAppendRelMembers (mutation-checked). Gates on code_tree
+    4d6897878bca: units, RegressSuite + PgDump + Isolation, spotcheck,
+    sf025 99/99, acceptance 24 MATCH, fire-set fires=none. Residue filed as
+    M0148-0001k1.
+  Movement: yes — regress runner aggregates 9 → 8 hunks (208 → 193 lines), partition_join 5974 → 5801, partition_aggregate 1540 → 1473, tablesample 5 → 4 hunks; partition_prune 6382 → 6785 (no plan-time pruning)
+
 - [ ] **M0148-0001k1 — appendrel residue: EPQ-aware member quals, plan-time
   partition pruning, member order**.
   Kind: impl

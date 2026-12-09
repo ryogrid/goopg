@@ -476,6 +476,12 @@ If Go symbol operations fail:
 - Update `.ralph/fix_plan.md` at the end of every loop: tick boxes, add
   newly-discovered follow-ups, and note any tasks that turned out to be
   larger than expected.
+- Keep task entries in ascending natural task-id order within each
+  contiguous milestone-family run; insert a new task at its sorted
+  position, never appended after a larger id. `QUEUE-ORDER-FAMILIES:`
+  (today M0149) is exempt because its file order is a binding canonical
+  queue. `make fix-plan-order-check` (also run by `make ralph-state-guard`)
+  enforces it.
 
 ## Ralph loop operations on the opencode backend (2026-10-31)
 
