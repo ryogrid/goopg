@@ -333,7 +333,7 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 	saved := s.neededColsKnown
 	s.neededColsKnown = false
 	defer func() { s.neededColsKnown = saved }()
-	for _, idx := range s.cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(s.cat, tbl) {
 		if !idx.HasStorage() {
 			continue
 		}
@@ -362,7 +362,7 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 			T = 1
 		}
 		maxEntries := bitmapMaxEntries(s.cp.workMem)
-		for _, idx := range s.cat.IndexesOnTable(tbl) {
+		for _, idx := range plannerIndexes(s.cat, tbl) {
 			if !idx.HasStorage() {
 				continue
 			}
@@ -1128,7 +1128,7 @@ func (s *searchCtx) addChildIndexOnlyPaths(rel *RelOptInfo, tbl *catalog.Table, 
 	if len(needed) == 0 {
 		return
 	}
-	for _, idx := range s.cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(s.cat, tbl) {
 		if !idx.HasStorage() {
 			continue
 		}

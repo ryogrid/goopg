@@ -4712,6 +4712,8 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		hasPred          bool
 		predText         string
 		exprsText        string
+		isValid          bool
+		isReady          bool
 	}
 	byIndexRelid := make(map[uint32]recoveredIndex, len(indexRows))
 
@@ -4752,6 +4754,8 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 					hasPred:          row.IndHasPred,
 					predText:         row.IndPred,
 					exprsText:        row.IndExprs,
+					isValid:          row.IndIsValid,
+					isReady:          row.IndIsReady,
 				}
 			}
 		}
@@ -4909,6 +4913,13 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// ApplyIndexReloptions call just below (reads pg_class.reloptions
 		// text), not through this call.
 		cat.RegisterIndexDuringRecoveryForDB(nsDBOid, schema, ir.name, pgIdx.indRelid, colNames, pgIdx.isUnique, "btree", pgIdx.isPrimary, ir.oid, colDescending, colNullsFirst, pgIdx.hasPred, pgIdx.predText, includeColNames, colOpClasses, colCollations, 0, nil, pgIdx.nullsNotDistinct, ir.tablespace)
+		if !pgIdx.isValid || !pgIdx.isReady {
+			// indisvalid / indisready survive the restart (M0148-0001c3a8a).
+			if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+				idx.Invalid = !pgIdx.isValid
+				idx.NotReady = !pgIdx.isReady
+			}
+		}
 		if colExprs != nil {
 			if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok && idx.ColExprs == nil {
 				idx.ColExprs = colExprs

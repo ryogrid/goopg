@@ -721,7 +721,7 @@ type skipRunCandidate struct {
 // (M0146-0197). pickIndexSkipRun keeps the single-index ranking.
 func eligibleSkipRuns(cat catalog.Catalog, tbl *catalog.Table, innerToOuter map[string]Expr) []skipRunCandidate {
 	var out []skipRunCandidate
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if skip, run, ok := skipRunFor(tbl, idx, innerToOuter); ok {
 			out = append(out, skipRunCandidate{idx: idx, skip: skip, run: run})
 		}

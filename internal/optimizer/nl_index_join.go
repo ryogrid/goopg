@@ -24,7 +24,7 @@ import (
 // PG's build_index_paths walks, one path per index (indxpath.c).
 func eligibleLeadingPrefixIndexes(cat catalog.Catalog, tbl *catalog.Table, innerToOuter map[string]Expr) []*catalog.Index {
 	var out []*catalog.Index
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if _, ok := leadingPrefixProbeKeys(tbl, idx, innerToOuter); ok {
 			out = append(out, idx)
 		}

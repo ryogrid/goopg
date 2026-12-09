@@ -1564,9 +1564,9 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		NewBoolDatum(false),                               // indisexclusion
 		NewBoolDatum(idx.IsImmediate()),                   // indimmediate (M0134-0161)
 		NewBoolDatum(idx.IsClustered),                     // indisclustered (DU-002 slice 320)
-		NewBoolDatum(true),                                // indisvalid
+		NewBoolDatum(!idx.Invalid),                        // indisvalid (M0148-0001c3a8a)
 		NewBoolDatum(false),                               // indcheckxmin
-		NewBoolDatum(true),                                // indisready
+		NewBoolDatum(!idx.NotReady),                       // indisready
 		NewBoolDatum(true),                                // indislive
 		NewBoolDatum(idx.IsReplicaIdentity),               // indisreplident (DU-002 slice 306)
 		NewBytesDatum(pgInt2VectorBytes(attnums)),         // indkey

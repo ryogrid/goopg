@@ -1201,6 +1201,8 @@ type PGIndexRow struct {
 	IndNullsNotDistinct bool     // indnullsnotdistinct
 	IndIsPrimary        bool     // indisprimary
 	IndIsReplIdent      bool     // indisreplident (M0149-0080h)
+	IndIsValid          bool     // indisvalid (M0148-0001c3a8a)
+	IndIsReady          bool     // indisready (M0148-0001c3a8a)
 	IndCollation        []uint32 // per-key-column indcollation OIDs (M0122-0006 follow-up 3)
 	IndClass            []uint32 // per-key-column indclass (opclass) OIDs (M0122-0006 follow-up 3)
 	IndOption           []int16  // per-key ASC/DESC + NULLS FIRST/LAST bitmask (INDOPTION_DESC=0x1, INDOPTION_NULLS_FIRST=0x2)
@@ -1223,6 +1225,8 @@ const (
 	pgIndexOffIndIsUnique         = 12
 	pgIndexOffIndNullsNotDistinct = 13
 	pgIndexOffIndIsPrimary        = 14
+	pgIndexOffIndIsValid          = 18
+	pgIndexOffIndIsReady          = 20
 	pgIndexOffIndIsReplIdent      = 22
 	// indkey int2vector starts at offset 24 after the 1-byte alignment pad.
 	pgIndexOffIndKey = 24
@@ -1244,6 +1248,8 @@ func DecodePGIndexPhysicalRow(data, bitmap []byte) (PGIndexRow, error) {
 	r.IndNullsNotDistinct = data[pgIndexOffIndNullsNotDistinct] != 0
 	r.IndIsPrimary = data[pgIndexOffIndIsPrimary] != 0
 	r.IndIsReplIdent = data[pgIndexOffIndIsReplIdent] != 0
+	r.IndIsValid = data[pgIndexOffIndIsValid] != 0
+	r.IndIsReady = data[pgIndexOffIndIsReady] != 0
 
 	// Decode indkey int2vector (ArrayType varlena) at fixed offset 24.
 	// int2VectorBytes layout: vl_len_[4] + ndim[4] + dataoff[4] +

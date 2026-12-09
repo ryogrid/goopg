@@ -20726,7 +20726,7 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
       `Append → … Index Scan …, Merge Append \(mcrparted5a, mcrparted5\_def\)`;
     - after dropping mcrparted5\_def, `select a, abs\(b\) …`: PG flattens into one Append of 6 Index Scans.
     - goopg plans Sort over Append of Seq Scans for both.
-- [ ] **M0148-0001c3a8a — a failed CREATE INDEX CONCURRENTLY leaves an INVALID index**.
+- [x] **M0148-0001c3a8a — a failed CREATE INDEX CONCURRENTLY leaves an INVALID index**.
   Kind: impl
   Parent: M0148-0001c3a8
   Found 2026-12-09 by c3a8 slice 1.
@@ -20737,6 +20737,21 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
   - Witness: regress indexing `parted_isvalid_idx_11 ((a/b))` over a row with b = 0. PG lists 6 rows with
     the invalid chain; goopg errors `division by zero` twice and lists none. c3a8 exposed it: HEAD's blob
     build swallowed the error.
+  - 2026\-12\-09 LANDED and CLOSED \(design 0148\-0001c3a8a\-index\-validity.md\):
+    - Done:
+      - Index.Invalid / NotReady rendered, persisted and decoded at restart;
+      - a failed CIC keeps an empty, invalid, not\-ready index;
+      - plannerIndexes keeps invalid indexes out of every optimizer use;
+      - partitioned CREATE INDEX attaches matching partition indexes and inherits their invalidity;
+      - ON ONLY starts invalid; validatePartitionedIndex runs on ATTACH;
+      - ATTACH PARTITION skips invalid candidates and its clone recurses;
+      - REINDEX repairs validity; REINDEX TABLE CONCURRENTLY skips invalid indexes with PG's WARNING \+ HINT;
+      - a failed REINDEX CONCURRENTLY leaves `\_ccnew`.
+    - Movement: regress indexing 237→196, create\_index 634→619, insert\_conflict 112→111 \(no new mismatch line
+      vs HEAD a686f4f54\); 17 other cases unchanged. foreign\_key 796→786 is a stale\-inventory correction \(HEAD
+      786\).
+    - Ledgered: durability of a failed CIC across restart, NotReady indexes still maintained, inline timing of
+      other warnings.
 - [ ] **M0148-0001c3a8b — index maintenance swallows key-expression errors; `textcat` missing**.
   Kind: impl
   Parent: M0148-0001c3a8

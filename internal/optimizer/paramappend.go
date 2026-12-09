@@ -236,7 +236,7 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 			T = 1
 		}
 		maxEntries := bitmapMaxEntries(s.cp.workMem)
-		for _, idx := range cat.IndexesOnTable(tbl) {
+		for _, idx := range plannerIndexes(cat, tbl) {
 			// A catalog-only index (gist/spgist/gin/brin) has nothing to scan (M0146-0069).
 			if !idx.HasStorage() {
 				continue

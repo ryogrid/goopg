@@ -9863,9 +9863,26 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 		Fillfactor:       s.Fillfactor,
 		DeduplicateItems: s.DeduplicateItems,
 		Tablespace:       idxTablespaceOID,
+		Concurrent:       s.Concurrently,
 	}
 	if err := o.createBTreeIndex(s.Pos(), idxName, tbl, s.Columns, s.ColExprs, s.Unique, false, s.NullsNotDistinct, colDescending, colNullsFirst, props); err != nil {
 		return err
+	}
+	// DefineIndex: an index created ON ONLY a partitioned table that has
+	// partitions starts invalid (INDEX_CREATE_INVALID); ALTER INDEX …
+	// ATTACH PARTITION validates it once every partition has a valid
+	// attached index (validatePartitionedIndex). M0148-0001c3a8a.
+	if tbl.PartitionMethod != "" && s.OnOnly {
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(im.PartitionChildren(tbl.OID)) > 0 {
+			if pidx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
+				pidx.Invalid = true
+				if catalogHeapSyncAvailable(o.ctx) {
+					if err := resyncIndexHeapRow(o.ctx, pidx); err != nil {
+						return err
+					}
+				}
+			}
+		}
 	}
 	if declaredHash {
 		// Record the declared hash access method on the freshly built index so a
@@ -9981,7 +9998,20 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 		Fillfactor:       s.Fillfactor,
 		DeduplicateItems: s.DeduplicateItems,
 	}
+	invalidateParent := false
 	for _, childTbl := range im.PartitionChildren(parentTbl.OID) {
+		// DefineIndex: a partition that already has a matching index not yet
+		// attached to any parent gets that index attached instead of a new
+		// one — even an invalid one, which then invalidates the parent
+		// (`invalidate_parent`). M0148-0001c3a8a.
+		if existing := o.matchingUnattachedIndex(childTbl, parentIdx); existing != nil {
+			existing.PartitionParentOID = parentIdx.OID
+			im.RegisterIndexPartitionChild(parentIdx.OID, existing.OID)
+			if existing.Invalid {
+				invalidateParent = true
+			}
+			continue
+		}
 		childIdxName := parser.ObjectName{
 			Schema: childTbl.Schema,
 			Name:   o.autoIndexNameWithIncludes(childTbl, nameCols, s.IncludeColumns, "idx"),
@@ -10033,6 +10063,32 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 			if err := o.createPartitionChildIndexes(s, childTbl, childIdx, resolvedPred); err != nil {
 				return err
 			}
+		}
+		if childIdx.Invalid {
+			invalidateParent = true
+		}
+	}
+	if invalidateParent && !parentIdx.Invalid {
+		parentIdx.Invalid = true
+		if catalogHeapSyncAvailable(o.ctx) {
+			if err := resyncIndexHeapRow(o.ctx, parentIdx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// matchingUnattachedIndex is DefineIndex's search of a partition's own
+// indexes for one equivalent to the parent's (CompareIndexInfo) that is not
+// already a partition of another index; nil when there is none.
+func (o *ddlOp) matchingUnattachedIndex(childTbl *catalog.Table, parentIdx *catalog.Index) *catalog.Index {
+	for _, cand := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(childTbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
+		if cand == nil || cand.OID == parentIdx.OID || cand.PartitionParentOID != 0 || cand.IsConstraint {
+			continue
+		}
+		if attachIndexMatches(parentIdx, cand) {
+			return cand
 		}
 	}
 	return nil
@@ -10910,6 +10966,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						childIdx.PartitionParentOID = idx.OID
 						if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
 							im2.RegisterIndexPartitionChild(idx.OID, childIdx.OID)
+							if err := o.validatePartitionedIndex(im2, idx); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -11732,7 +11791,10 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// parent indexes entirely. M0149-0001h1a29.
 				var matched *catalog.Index
 				for _, childIdx := range o.ctx.Catalog.IndexesOnTable(childTbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					if childIdx.PartitionParentOID != 0 || !attachIndexMatches(parentIdx, childIdx) {
+					// AttachPartitionEnsureIndexes skips an invalid index
+					// ("If this index is invalid, can't use it") and builds
+					// a clone instead. M0148-0001c3a8a.
+					if childIdx.PartitionParentOID != 0 || childIdx.Invalid || !attachIndexMatches(parentIdx, childIdx) {
 						continue
 					}
 					matched = childIdx
@@ -11769,6 +11831,21 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						clone.PartitionParentOID = parentIdx.OID
 						if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
 							im2.RegisterIndexPartitionChild(parentIdx.OID, clone.OID)
+						}
+						// AttachPartitionEnsureIndexes builds the clone with
+						// DefineIndex, which recurses into a partitioned
+						// partition's own partitions (attaching a matching
+						// index there or building one). M0148-0001c3a8a.
+						if childTbl.PartitionMethod != "" {
+							var pred optimizer.Expr
+							if clone.HasPredicate {
+								pred, _ = optimizer.ResolveIndexPredicateOf(clone, childTbl)
+							}
+							sub := &parser.CreateIndexStmt{Columns: parentIdx.Columns, ColExprs: colExprs,
+								HasPredicate: parentIdx.HasPredicate, Predicate: parentIdx.Predicate}
+							if err := o.createPartitionChildIndexes(sub, childTbl, clone, pred); err != nil {
+								return err
+							}
 						}
 					}
 					continue
@@ -16658,6 +16735,11 @@ type btreeIndexProps struct {
 	Deferrable        bool
 	InitiallyDeferred bool
 	IsConstraint      bool
+	// Concurrent marks a CREATE INDEX CONCURRENTLY build. PG commits the
+	// catalog entry (indisready = indisvalid = false, empty storage) before
+	// it builds, so a build error leaves that INVALID index behind
+	// (DefineIndex phase 1 / index_concurrently_build). M0148-0001c3a8a.
+	Concurrent bool
 	// CheckDup forces collectBTreeEntries' existing-row duplicate scan on even
 	// when unique is false. M0134-0005af: `ALTER TABLE … ADD EXCLUDE (col WITH
 	// =)` builds a non-unique btree (idx.Unique must stay false — it is not a
@@ -16859,6 +16941,20 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 	// EMPTY index while INSERT-time maintenance did populate it.
 	keyExprs := resolveIndexKeyExprs(tbl, idx)
 	buildErr = o.bulkBuildBTreeFull(idx, idxRel, tbl, cols, keyExprs, unique, checkDup, nullsNotDistinct, idxName.String(), pos, predExpr)
+	if buildErr != nil && xp != nil && xp.Concurrent {
+		// The concurrent build failed after PG's phase 1 committed the
+		// index: it stays, empty, not ready and not valid, until DROP INDEX
+		// or REINDEX. The partial storage is replaced by an empty tree.
+		o.ctx.Pool.InvalidateRel(idxRel)
+		_ = o.ctx.Pool.Manager().DropRelation(idxRel)
+		if _, err := bulkCreateIndexBTree(o.ctx, idx, idxRel, nil); err != nil {
+			_ = o.ctx.Catalog.DropIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			return buildErr
+		}
+		idx.Invalid = true
+		idx.NotReady = true
+		return buildErr
+	}
 	if buildErr != nil {
 		_ = o.ctx.Catalog.DropIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		o.ctx.Pool.InvalidateRel(idxRel)
@@ -31304,6 +31400,41 @@ func resyncPartitionLinkCtx(ctx *Context, childTbl *catalog.Table) error {
 	}
 	if err := syncTableToCatalogHeap(ctx, childTbl); err != nil {
 		return fmt.Errorf("DDL catalog sync: %w", err)
+	}
+	return nil
+}
+
+// validatePartitionedIndex is PG's validatePartitionedIndex (tablecmds.c),
+// run after ALTER INDEX … ATTACH PARTITION: an invalid partitioned index
+// becomes valid once every partition of its table has a VALID index attached
+// to it, and the check then moves up to the index it is itself a partition
+// of. M0148-0001c3a8a.
+func (o *ddlOp) validatePartitionedIndex(im *catalog.InMemory, idx *catalog.Index) error {
+	for idx != nil && idx.Invalid && idx.Table != nil {
+		parts := im.PartitionChildren(idx.Table.OID)
+		valid := 0
+		for _, child := range im.IndexPartitionChildren(idx.OID) {
+			if child != nil && !child.Invalid {
+				valid++
+			}
+		}
+		if valid != len(parts) {
+			return nil
+		}
+		idx.Invalid = false
+		if catalogHeapSyncAvailable(o.ctx) {
+			if err := resyncIndexHeapRow(o.ctx, idx); err != nil {
+				return err
+			}
+		}
+		if idx.PartitionParentOID == 0 {
+			return nil
+		}
+		parent, ok := im.LookupIndexByOID(idx.PartitionParentOID)
+		if !ok {
+			return nil
+		}
+		idx = parent
 	}
 	return nil
 }

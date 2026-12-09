@@ -260,7 +260,24 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	}
 	defer release()
 	dop := &ddlOp{ctx: o.ctx}
-	return dop.bulkBuildBTreeFull(idx, idxRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
+	if err := dop.bulkBuildBTreeFull(idx, idxRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
+		return err
+	}
+	return o.markRebuiltIndexValid(idx)
+}
+
+// markRebuiltIndexValid is reindex_index's flag repair: an index rebuilt in
+// full is ready and valid again, whatever a failed CREATE INDEX CONCURRENTLY
+// left it as (index_set_state_flags). M0148-0001c3a8a.
+func (o *reindexOp) markRebuiltIndexValid(idx *catalog.Index) error {
+	if !idx.Invalid && !idx.NotReady {
+		return nil
+	}
+	idx.Invalid, idx.NotReady = false, false
+	if catalogHeapSyncAvailable(o.ctx) {
+		return resyncIndexHeapRow(o.ctx, idx)
+	}
+	return nil
 }
 
 // noticeIfNothingReindexed is ReindexTable's NOTICE (indexcmds.c): when the
@@ -282,8 +299,13 @@ func (o *reindexOp) noticeIfNothingReindexed(tbl *catalog.Table, relname string)
 	if catalog.IsSystemRelation(tbl.OID) {
 		return
 	}
-	if len(o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) > 0 ||
-		catalog.TableHasToastRelation(tbl) {
+	idxs := o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	if o.stmt.Concurrently && !tbl.Temp {
+		// ReindexRelationConcurrently counts only the indexes it will
+		// process: an invalid one was skipped with a WARNING.
+		idxs = o.concurrentlyReindexableIndexes(tbl, false)
+	}
+	if len(idxs) > 0 || catalog.TableHasToastRelation(tbl) {
 		return
 	}
 	if o.stmt.Concurrently && !tbl.Temp {
@@ -341,7 +363,7 @@ func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error 
 	}
 	shadowRel, built, err := o.buildIndexShadow(idx, pos)
 	if err != nil {
-		return err
+		return o.leaveFailedConcurrentCopy(idx, pos, err)
 	}
 	if !built {
 		return nil
@@ -357,7 +379,7 @@ func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error 
 	if err := dop.swapRelationPhysicalFile(idxRel, shadowRel); err != nil {
 		return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 	}
-	return nil
+	return o.markRebuiltIndexValid(idx)
 }
 
 // rebuildTableIndexesConcurrently is REINDEX TABLE/SCHEMA CONCURRENTLY's
@@ -383,7 +405,7 @@ func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error 
 // inserted *during* the build; goopg implements neither CONCURRENTLY form's
 // second phase (design 0122-0007-reindex-physical-rebuild "Deferral").
 func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int) error {
-	idxs := o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	idxs := o.concurrentlyReindexableIndexes(tbl, true)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
 	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
 		return err
@@ -395,7 +417,7 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 			for _, sr := range shadows {
 				o.removeShadowFile(sr)
 			}
-			return err
+			return o.leaveFailedConcurrentCopy(idx, pos, err)
 		}
 		if built {
 			shadows[idx.OID] = shadowRel
@@ -416,6 +438,9 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 		release()
 		if swapErr != nil {
 			return &ExecError{Code: "XX000", Pos: pos, Message: swapErr.Error()}
+		}
+		if err := o.markRebuiltIndexValid(idx); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -593,4 +618,86 @@ func indexOfDot(s string) int {
 		}
 	}
 	return -1
+}
+
+// concurrentlyReindexableIndexes is ReindexRelationConcurrently's index
+// list for tbl: an invalid index is skipped — with PG's WARNING when warn is
+// set — because rebuilding it concurrently would need the very build that
+// failed; REINDEX INDEX fixes it instead. M0148-0001c3a8a.
+func (o *reindexOp) concurrentlyReindexableIndexes(tbl *catalog.Table, warn bool) []*catalog.Index {
+	all := o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	out := make([]*catalog.Index, 0, len(all))
+	for _, idx := range all {
+		if idx != nil && idx.Invalid {
+			if warn {
+				schema := idx.Schema
+				if schema == "" {
+					schema = tbl.Schema
+				}
+				if schema == "" {
+					schema = "public"
+				}
+				o.ctx.AddWarningWithHintInline("XX002",
+					fmt.Sprintf("skipping reindex of invalid index \"%s.%s\"", schema, idx.Name),
+					"Use DROP INDEX or REINDEX INDEX.")
+			}
+			continue
+		}
+		out = append(out, idx)
+	}
+	return out
+}
+
+// leaveFailedConcurrentCopy reproduces what a failed REINDEX CONCURRENTLY
+// leaves behind in PG: phase 1 committed a copy of the index named
+// `<index>_ccnew` (ChooseRelationName) before index_concurrently_build ran,
+// so the build error leaves that copy INVALID and names it in the error
+// (`could not create unique index "x_ccnew"`). The copy is created here by
+// a concurrent build of the same definition, which fails the same way and
+// so stays registered invalid (createBTreeIndex's Concurrent path). A build
+// error that does not recur is returned unchanged. M0148-0001c3a8a.
+func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, buildErr error) error {
+	ee, ok := buildErr.(*ExecError)
+	if !ok || idx == nil || idx.Table == nil || ee.Code == "42703" {
+		return buildErr
+	}
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	name := idx.Name + "_ccnew"
+	for n := 1; ; n++ {
+		if _, taken := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: idx.Schema, Name: name}, dbOid); !taken {
+			break
+		}
+		name = fmt.Sprintf("%s_ccnew%d", idx.Name, n)
+	}
+	var colExprs []parser.Expr
+	if len(idx.ColExprs) > 0 {
+		colExprs = make([]parser.Expr, len(idx.ColExprs))
+		for i, e := range idx.ColExprs {
+			if e != nil {
+				colExprs[i] = *e
+			}
+		}
+	}
+	var predExpr optimizer.Expr
+	if idx.HasPredicate {
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, idx.Table)
+	}
+	dop := &ddlOp{ctx: o.ctx}
+	copyName := parser.ObjectName{Schema: idx.Schema, Name: name}
+	err := dop.createBTreeIndex(pos, copyName, idx.Table, idx.Columns, colExprs, idx.Unique, false, idx.NullsNotDistinct,
+		idx.ColDescending, idx.ColNullsFirst, &btreeIndexProps{
+			Predicate:       predExpr,
+			HasPredicate:    idx.HasPredicate,
+			PredicateString: idx.PredicateString,
+			IncludeColumns:  idx.IncludeColumns,
+			ColOpClasses:    idx.ColOpClasses,
+			ColCollations:   idx.ColCollations,
+			Concurrent:      true,
+		})
+	if err == nil {
+		// The build succeeded this time: no failure to leave behind.
+		_ = o.ctx.Catalog.DropIndex(copyName, dbOid)
+		return buildErr
+	}
+	return err
 }

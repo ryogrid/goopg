@@ -59,7 +59,7 @@ func (s *searchCtx) addBaseRelBitmapPaths(cat catalog.Catalog) {
 
 		// Generate single-index bitmap paths, collecting them for AND combination.
 		var singlePaths []*Path
-		for _, idx := range cat.IndexesOnTable(tbl) {
+		for _, idx := range plannerIndexes(cat, tbl) {
 			// A catalog-only index (gist/spgist/gin/brin) has nothing to scan (M0146-0069).
 			if !idx.HasStorage() {
 				continue
@@ -71,7 +71,7 @@ func (s *searchCtx) addBaseRelBitmapPaths(cat catalog.Catalog) {
 
 		// M0148-0001c3a2: BitmapOr paths over the leaf's OR conjuncts
 		// (generate_bitmap_or_paths over rel->baserestrictinfo).
-		orPaths := s.bitmapOrHeapPaths(rel, tbl, cat.IndexesOnTable(tbl), relPages, relTuples, T, totalPages, maxEntries, rel.baseLeaf)
+		orPaths := s.bitmapOrHeapPaths(rel, tbl, plannerIndexes(cat, tbl), relPages, relTuples, T, totalPages, maxEntries, rel.baseLeaf)
 		for _, p := range orPaths {
 			addPath(rel, p, "bitmap.orclause")
 		}
@@ -822,7 +822,7 @@ func (s *searchCtx) addParameterizedBitmapPaths(cat catalog.Catalog) {
 		maxEntries := bitmapMaxEntries(s.cp.workMem)
 		added := false
 		for _, req := range consideredParameterizations(cands) {
-			for _, idx := range cat.IndexesOnTable(tbl) {
+			for _, idx := range plannerIndexes(cat, tbl) {
 				// A catalog-only index (gist/spgist/gin/brin) has nothing to scan (M0146-0069).
 				if !idx.HasStorage() {
 					continue

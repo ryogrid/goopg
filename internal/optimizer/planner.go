@@ -10002,7 +10002,7 @@ func uselessGroupByKeyForBinding(groupExprs []Expr, base *rangeBinding, cat cata
 	}
 	var bestKey []string
 	bestN := int(^uint(0) >> 1)
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		// Non-unique, deferrable, partial, or expression indexes cannot prove
 		// a functional dependency (initsplan.c:527-532).
 		if !idx.Unique || idx.Deferrable || idx.InitiallyDeferred || idx.HasPredicate {
@@ -14117,7 +14117,7 @@ func minmaxMemberIndex(cat catalog.Catalog, tbl *catalog.Table, col string) (idx
 	if idx := findBTreeIndexForColumn(cat, tbl, col, nil, nil); idx != nil {
 		return idx, false
 	}
-	for _, ix := range cat.IndexesOnTable(tbl) {
+	for _, ix := range plannerIndexes(cat, tbl) {
 		if strings.ToLower(ix.Method) != "btree" || !ix.HasPredicate ||
 			len(ix.Columns) != 1 || ix.Columns[0] != col {
 			continue
@@ -14513,7 +14513,7 @@ func minmaxPresortedIndexExists(cat catalog.Catalog, tbl *catalog.Table, col str
 		}
 	}
 	walk(where)
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if strings.ToLower(idx.Method) != "btree" || idx.HasPredicate {
 			continue
 		}
@@ -14531,7 +14531,7 @@ func minmaxPresortedIndexExists(cat catalog.Catalog, tbl *catalog.Table, col str
 
 func findBTreeIndexForColumn(cat catalog.Catalog, tbl *catalog.Table, col string, queryClause, quals Expr) *catalog.Index {
 	var composite *catalog.Index
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if strings.ToLower(idx.Method) != "btree" {
 			continue
 		}
@@ -14658,7 +14658,7 @@ func findCompositePrefixIndexForColumn(cat catalog.Catalog, tbl *catalog.Table, 
 	if !allEq {
 		return nil, nil, 0, false
 	}
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if strings.ToLower(idx.Method) != "btree" {
 			continue
 		}
@@ -15669,7 +15669,7 @@ func resolveDefaultDoNothingArbiter(tbl *catalog.Table, targetAlias string, cat 
 		return nil, nil, nil, nil
 	}
 	var chosen *catalog.Index
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if !idx.Unique {
 			continue
 		}
@@ -15808,7 +15808,7 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 			plainWanted[strings.ToLower(c)] = struct{}{}
 		}
 	}
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if !idx.Unique {
 			continue
 		}
@@ -20812,7 +20812,7 @@ func tryPromoteOrderedIndexOnlyScan(proj *Project, cat catalog.Catalog) Node {
 		projCols = append(projCols, cr.Name)
 	}
 	// Find a covering, ordering-providing index.
-	for _, idx := range cat.IndexesOnTable(seqScan.Table) {
+	for _, idx := range plannerIndexes(cat, seqScan.Table) {
 		if idx == nil || idx.DeclaredHash || idx.HasPredicate {
 			continue
 		}
@@ -21027,7 +21027,7 @@ func isColumnFunctionallyDetermined(col *ColumnRef, agg *aggregateSurface) bool 
 		return false
 	}
 	// Get all indexes on the source table.
-	idxs := agg.input.cat.IndexesOnTable(srcTable)
+	idxs := plannerIndexes(agg.input.cat, srcTable)
 	// Build a map from column name → input schema index for this table.
 	colByName := map[string]int{}
 	for i, sc := range agg.input.schema {

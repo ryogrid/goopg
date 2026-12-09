@@ -2389,6 +2389,15 @@ type Index struct {
 	// trees (ALTER INDEX parent ATTACH PARTITION child). Zero if not a partition
 	// index child. M0097-0023.
 	PartitionParentOID uint32
+	// Invalid is pg_index.indisvalid = false: the index may not be used for
+	// queries (get_relation_info / infer_arbiter_indexes skip it). A failed
+	// CREATE INDEX CONCURRENTLY leaves its index invalid, and a partitioned
+	// index is invalid until every partition has a valid attached index
+	// (validatePartitionedIndex). M0148-0001c3a8a.
+	Invalid bool
+	// NotReady is pg_index.indisready = false: a failed concurrent build
+	// never reached index_concurrently_build's ready flip.
+	NotReady bool
 	// Fillfactor stores the index's `WITH (fillfactor=N)` storage parameter
 	// (btree/hash/gist accept it; range 10–100). Zero means unset — no
 	// reloptions are emitted, so a plain index dumps byte-identically. The
@@ -8278,9 +8287,9 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 			boolStr(idx.IsExclusion),         // indisexclusion
 			boolStr(idx.IsImmediate()),       // indimmediate (M0134-0161)
 			boolStr(idx.IsClustered),         // indisclustered (DU-002 slice 320)
-			"t",                              // indisvalid
+			boolStr(!idx.Invalid),            // indisvalid (M0148-0001c3a8a)
 			"f",                              // indcheckxmin
-			"t",                              // indisready
+			boolStr(!idx.NotReady),           // indisready
 			"t",                              // indislive
 			boolStr(idx.IsReplicaIdentity),   // indisreplident (DU-002 slice 306)
 			indkey,                           // indkey

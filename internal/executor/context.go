@@ -615,6 +615,10 @@ type Context struct {
 	// NoticeFieldsFlush is NoticeFlush for a NOTICE with its own SQLSTATE,
 	// DETAIL and HINT fields (AddNoticeFields).
 	NoticeFieldsFlush func(code, msg, detail, hint string)
+	// WarningFieldsFlush sends a WARNING with its own SQLSTATE, DETAIL and
+	// HINT to the client at once, as ereport(WARNING) does, so it keeps its
+	// place before a later inline NOTICE (AddWarningWithHintInline).
+	WarningFieldsFlush func(code, msg, detail, hint string)
 
 	// Warnings accumulates WARNING-severity messages emitted during statement
 	// execution (e.g. "you don't own a lock of type ExclusiveLock" from
@@ -1460,6 +1464,19 @@ type WarningWithHint struct {
 // AddWarningWithHint queues a WARNING carrying SQLSTATE code and a HINT.
 func (c *Context) AddWarningWithHint(code, msg, hint string) {
 	c.WarningsWithHint = append(c.WarningsWithHint, WarningWithHint{Code: code, Message: msg, Hint: hint})
+}
+
+// AddWarningWithHintInline is AddWarningWithHint sent at once through
+// WarningFieldsFlush when the server wired it (buffered otherwise), for a
+// WARNING an inline NOTICE of the same statement must follow, as in
+// REINDEX TABLE CONCURRENTLY's skipped-invalid-index WARNING before its
+// no-indexes NOTICE. M0148-0001c3a8a.
+func (c *Context) AddWarningWithHintInline(code, msg, hint string) {
+	if c.WarningFieldsFlush != nil {
+		c.WarningFieldsFlush(code, msg, "", hint)
+		return
+	}
+	c.AddWarningWithHint(code, msg, hint)
 }
 
 // TakeWarningsWithHint returns and clears the hint-carrying warnings.

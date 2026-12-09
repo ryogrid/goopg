@@ -347,7 +347,7 @@ func partitionParentOf(cat catalog.Catalog, child *catalog.Table) *catalog.Table
 // orderedMemberIndex is a plain ascending btree index on tbl whose leading
 // columns (or expression columns) are keys, in order; nil when there is none.
 func orderedMemberIndex(cat catalog.Catalog, tbl *catalog.Table, keys []Expr) *catalog.Index {
-	for _, ix := range cat.IndexesOnTable(tbl) {
+	for _, ix := range plannerIndexes(cat, tbl) {
 		if !ix.HasStorage() || ix.HasPredicate || !isBTreeIndex(ix) || ix.DeclaredHash || len(ix.Columns) < len(keys) {
 			continue
 		}

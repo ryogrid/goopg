@@ -156,7 +156,7 @@ func (s *searchCtx) addOrderedIndexPaths(cat catalog.Catalog) {
 		}
 		relPages := baseRelPages(tbl, relTuples)
 		added := false
-		for _, idx := range cat.IndexesOnTable(tbl) {
+		for _, idx := range plannerIndexes(cat, tbl) {
 			// A catalog-only index (gist/spgist/gin/brin) has nothing to scan (M0146-0069).
 			if !idx.HasStorage() {
 				continue

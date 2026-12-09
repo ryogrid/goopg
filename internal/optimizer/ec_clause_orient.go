@@ -125,7 +125,7 @@ func orientECJoinClauses(conjuncts []Expr, scans []Node, spans []leafSpan, cat c
 		if len(out) != spans[i].hi-spans[i].lo {
 			continue
 		}
-		for _, idx := range cat.IndexesOnTable(tbl) {
+		for _, idx := range plannerIndexes(cat, tbl) {
 			if idx == nil || idx.HasPredicate || idx.DeclaredHash || !strings.EqualFold(idx.Method, "btree") && idx.Method != "" {
 				continue
 			}
