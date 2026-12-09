@@ -20821,6 +20821,28 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
     rows, and decide whether the bootstrap catalog indexes
     (pg\_proc\_oid\_index, pg\_proc\_proname\_args\_nsp\_index) are to be
     materialised.
+  - 2026\-12\-09 SELECTED \(first open M0148 task in the owner's re\-sorted file order\); recon findings:
+    - The pg\_proc heap \(base/<db>/1255\) and both bootstrap indexes \(2690 pg\_proc\_oid\_index, 2691
+      pg\_proc\_proname\_args\_nsp\_index\) exist and are kept current: routine DDL writes real heap rows
+      \(sys\_pg\_proc.go buildPGProcRow, B1.2\) and maintains both trees \(sys\_catalog\_btree\_multilevel.go\).
+    - goopg still serves pg\_proc as a Virtual table \(catalog.Table.Virtual, rows from the routines registry\),
+      which the planner lowers to `Result` \+ One\-Time Filter. pg\_type, pg\_attribute and the large\-object
+      catalogs are heap\-served: initdb/open.go loadSystemCatalogsForDB registers them with RegisterRealTable,
+      and they plan as Seq Scan.
+    - RegisterRealTable is a no\-op when a same\-named entry with the same OID already exists, so the virtual
+      pg\_proc \(OID 1255\) blocks it. A heap\-served pg\_proc needs a replace path.
+    - pg\_index lists no system\-catalog index, so even a heap\-served pg\_proc has no index path. The PG
+      bootstrap trees key `name` columns as cstring \(memory: PG name\_ops index keys are cstring\), which
+      goopg's index scan does not read.
+  - Slice plan:
+    - slice 1: register pg\_proc as a real table \(PGProcColumnsPG18\) replacing the virtual entry, behind an
+      A/B of every pg\_proc reader \(psql \\df, pg\_dump, regress cases selecting from pg\_proc\). The heap
+      row content must equal the virtual rows, so first diff `select \* from pg\_proc order by oid` between
+      the two sources.
+    - slice 2: pg\_index / pg\_class rows for the two pg\_proc indexes, and an index path whose key encoding
+      reads the bootstrap trees \(cstring name keys, oidvector\).
+    - slice 3: the witness, btree\_index's `\(proname, pronamespace\) > \('abs', 0\)` row\-comparison Index
+      Only Scans.
 - [x] **M0148-0001c3c — DROP VIEW / DROP INDEX / RENAME after a restart
   fail "does not exist"**.
   Kind: impl
