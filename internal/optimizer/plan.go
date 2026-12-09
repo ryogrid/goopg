@@ -3622,6 +3622,16 @@ type SetOp struct {
 	// partitions when this chain is a one-level partitioned table's
 	// appendrel (M0148-0001c3a9 slice 2, partscheme.go); nil otherwise.
 	partScheme *partScheme
+	// subpartRTIDs maps each intermediate (sub-partitioned) partition of
+	// this appendrel to the RTID expand_partitioned_rtentry gives it, for a
+	// nested Merge Append that names it (M0148-0001c3a8c).
+	subpartRTIDs map[uint32]int32
+	// SubpartitionMerge marks the Merge Append of a sub-partitioned member
+	// under its parent's ordered Append. Its RTID names the intermediate
+	// partition (apprelids), but its Sort Key deparses through its first
+	// subplan, as set_deparse_plan resolves an Append's Vars
+	// (`mcrparted_7.a` under the `mcrparted_6` merge). M0148-0001c3a8c.
+	SubpartitionMerge bool
 	// PartitionwiseParents, on the Append of a partitionwise join's child
 	// joins, are the two partitioned appendrels the join replaced — PG's
 	// Append apprelids, the parent RTEs EXPLAIN names before the children

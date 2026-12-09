@@ -95,11 +95,9 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 		tops[i] = t
 		perTop[t.OID]++
 	}
-	for _, t := range tops {
-		if t.PartitionMethod != "" && perTop[t.OID] != 1 {
-			return
-		}
-	}
+	// A sub-partitioned member with several leaves gets a Merge Append of
+	// their ordered scans in its place (slice 2): accumulate_append_subpath
+	// keeps a child MergeAppend as one subpath of the ordered Append.
 
 	// ORDER BY keys as expressions over the SetOp's output (through a top
 	// Project, adjust_appendrel_attrs' direction).
@@ -163,17 +161,29 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 		plans = append(plans, memberPlan{member: m, idx: idx, top: tops[mi]})
 	}
 
-	// partitions_are_ordered: RANGE with no default partition; the members
-	// in lower-bound order.
-	bounds := make([][]int64, len(plans))
+	// partitions_are_ordered: RANGE with no default partition; the
+	// top-level partitions in lower-bound order. A sub-partitioned member's
+	// leaves stay together, in PartitionDesc order, under its Merge Append.
+	var groups [][]int
+	groupOf := map[uint32]int{}
 	for i, mp := range plans {
-		b, ok := rangeLowerBound(mp.top, len(parent.PartitionKey))
+		gi, seen := groupOf[mp.top.OID]
+		if !seen {
+			gi = len(groups)
+			groupOf[mp.top.OID] = gi
+			groups = append(groups, nil)
+		}
+		groups[gi] = append(groups[gi], i)
+	}
+	bounds := make([][]int64, len(groups))
+	for gi, g := range groups {
+		b, ok := rangeLowerBound(plans[g[0]].top, len(parent.PartitionKey))
 		if !ok {
 			return
 		}
-		bounds[i] = b
+		bounds[gi] = b
 	}
-	order := make([]int, len(plans))
+	order := make([]int, len(groups))
 	for i := range order {
 		order[i] = i
 	}
@@ -189,16 +199,52 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 	for _, mp := range plans {
 		totalPages += float64(baseRelPages(mp.member.scan.Table, minmaxRelTuples(cat, mp.member.scan.Table)))
 	}
-	newRoots := make([]Node, 0, len(plans))
+	mergeKeys := make([]SortKey, len(keys))
+	for i, k := range keys {
+		mergeKeys[i] = SortKey{Expr: k, Desc: !sortPathkeys[i].SortAsc, NullsFirst: sortPathkeys[i].NullsFirst}
+	}
+	newRoots := make([]Node, 0, len(groups))
 	var startup, total, rows float64
-	for _, oi := range order {
-		mp := plans[oi]
-		scan := orderedMemberScan(cat, cp, mp.member.scan, mp.idx, backward, totalPages)
-		pc, _ := scan.(PlanCostCarrier).PlanCostInfo()
-		startup += pc.StartupCost
-		total += pc.TotalCost
-		rows += pc.PlanRows
-		newRoots = append(newRoots, replaceMemberLeaf(mp.member.root, scan))
+	for _, gi := range order {
+		var gStartup, gTotal, gRows float64
+		var gRoots []Node
+		for _, pi := range groups[gi] {
+			mp := plans[pi]
+			scan := orderedMemberScan(cat, cp, mp.member.scan, mp.idx, backward, totalPages)
+			pc, _ := scan.(PlanCostCarrier).PlanCostInfo()
+			gStartup += pc.StartupCost
+			gTotal += pc.TotalCost
+			gRows += pc.PlanRows
+			gRoots = append(gRoots, replaceMemberLeaf(mp.member.root, scan))
+		}
+		if len(gRoots) == 1 {
+			startup += gStartup
+			total += gTotal
+			rows += gRows
+			newRoots = append(newRoots, gRoots[0])
+			continue
+		}
+		// The sub-partitioned member's Merge Append (create_merge_append_path,
+		// cost_merge_append): a left-deep chain of merge links over its
+		// leaves, in PartitionDesc order.
+		var merge Node = gRoots[0]
+		for _, r := range gRoots[1:] {
+			merge = &SetOp{pos: head.pos, Left: merge, Right: r, Op: parser.SetOpUnion, All: true, MergeKeys: mergeKeys}
+		}
+		// The merge stands for the intermediate partition's own RTE
+		// (its apprelids), so EXPLAIN names it before its leaves.
+		if top := merge.(*SetOp); head.subpartRTIDs != nil {
+			if rt, ok := head.subpartRTIDs[plans[groups[gi][0]].top.OID]; ok {
+				top.RTID = rt
+				top.AppendRelName = head.AppendRelName
+				top.SubpartitionMerge = true
+			}
+		}
+		mc := mergeAppendCost(cp, len(gRoots), gRows, gStartup, gTotal)
+		startup += mc.Startup
+		total += mc.Total
+		rows += gRows
+		newRoots = append(newRoots, merge)
 	}
 	total += cp.cpuTupleCost * appendCPUCostMultiplier * rows
 
@@ -329,7 +375,11 @@ func rebuildUnionAllChain(head *SetOp, members []Node) *SetOp {
 	// links[0] is the top; links[len-1] joins the first two members.
 	var chain Node = members[0]
 	for i := 1; i < len(members); i++ {
-		src := links[len(links)-i]
+		// The top link (links[0], which carries the appendrel's RTID and
+		// name) always tops the rebuilt chain, also when it has fewer
+		// members than the original (a sub-partitioned member's leaves
+		// merged into one, M0148-0001c3a8c).
+		src := links[len(members)-1-i]
 		cp := *src
 		cp.PlanCost = PlanCost{}
 		cp.InitPlanCharge = InitPlanCharge{}

@@ -192,3 +192,78 @@ func TestOrderedAppendFlattensSingleLeafSubpartition(t *testing.T) {
 		}
 	}
 }
+
+// TestOrderedAppendNestedSubpartitionMergeAppend: a sub-partitioned member
+// with several leaves (a default included) becomes a Merge Append of their
+// ordered scans inside the root's ordered Append. The merge names the
+// intermediate partition's own RTE (mcr_3) while its Sort Key deparses
+// through its first subplan (mcr_4) — regress inherit's mcrparted5 /
+// mcrparted5_def plan, alias numbering included. M0148-0001c3a8c slice 2.
+func TestOrderedAppendNestedSubpartitionMergeAppend(t *testing.T) {
+	dir := t.TempDir()
+	if err := initdb.Init(initdb.Options{DataDir: dir}); err != nil {
+		t.Fatalf("initdb.Init: %v", err)
+	}
+	ctx := context.Background()
+	s := startDBIDRestartServer(t, dir)
+	defer s.close(t)
+	db := s.open(t, "postgres")
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	defer conn.Close()
+	for _, stmt := range []string{
+		"CREATE TABLE mcr (a int, b int, c int) PARTITION BY RANGE (a, abs(b), c)",
+		"CREATE TABLE mcr0 PARTITION OF mcr FOR VALUES FROM (MINVALUE, MINVALUE, MINVALUE) TO (10, 10, 10)",
+		"CREATE TABLE mcr1 PARTITION OF mcr FOR VALUES FROM (10, 10, 10) TO (20, 20, 20)",
+		"CREATE TABLE mcr5 PARTITION OF mcr FOR VALUES FROM (20, 20, 20) TO (MAXVALUE, MAXVALUE, MAXVALUE) PARTITION BY LIST (a)",
+		"CREATE TABLE mcr5a PARTITION OF mcr5 FOR VALUES IN (20)",
+		"CREATE TABLE mcr5_def PARTITION OF mcr5 DEFAULT",
+		"CREATE INDEX mcr_a_abs_c_idx ON mcr (a, abs(b), c)",
+		"INSERT INTO mcr SELECT g % 10, g - 30, g FROM generate_series(1, 60) g",
+		"INSERT INTO mcr SELECT 20 + g % 3, 30 + g, g FROM generate_series(1, 40) g",
+		"INSERT INTO mcr VALUES (3, NULL, 5), (21, NULL, 1)",
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	want := strings.Join([]string{
+		"Append",
+		"  ->  Index Scan using mcr0_a_abs_c_idx on mcr0 mcr_1",
+		"  ->  Index Scan using mcr1_a_abs_c_idx on mcr1 mcr_2",
+		"  ->  Merge Append",
+		"        Sort Key: mcr_4.a, (abs(mcr_4.b)), mcr_4.c",
+		"        ->  Index Scan using mcr5a_a_abs_c_idx on mcr5a mcr_4",
+		"        ->  Index Scan using mcr5_def_a_abs_c_idx on mcr5_def mcr_5",
+	}, "\n") + "\n"
+	if got := exprIndexExplain(t, ctx, conn, "SELECT * FROM mcr ORDER BY a, abs(b), c"); got != want {
+		t.Errorf("plan:\n%s\nwant\n%s", got, want)
+	}
+	const sum = "SELECT count(*), md5(string_agg(a || ',' || coalesce(abs(b)::text, 'N') || ',' || c, ';')) FROM (%s) s"
+	for _, q := range []string{
+		"SELECT * FROM mcr ORDER BY a, abs(b), c",
+		"SELECT * FROM mcr ORDER BY a DESC, abs(b) DESC, c DESC",
+	} {
+		qq := strings.Replace(sum, "%s", q, 1)
+		var nIdx, nSeq int
+		var hIdx, hSeq string
+		if err := conn.QueryRowContext(ctx, qq).Scan(&nIdx, &hIdx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(ctx, "SET enable_indexscan = off"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(ctx, qq).Scan(&nSeq, &hSeq); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(ctx, "RESET enable_indexscan"); err != nil {
+			t.Fatal(err)
+		}
+		if nIdx != nSeq || hIdx != hSeq {
+			t.Errorf("%s: ordered plan %d rows (%s), sorted seq scan %d rows (%s)", q, nIdx, hIdx, nSeq, hSeq)
+		}
+	}
+}

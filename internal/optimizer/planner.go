@@ -5358,7 +5358,34 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				if memberAlias == "" && len(leaves) > 1 {
 					memberAlias = strings.ToLower(tbl.Name)
 				}
+				// expand_partitioned_rtentry gives an intermediate
+				// partitioned child its own RTE just before its own
+				// partitions (depth first). It is named only when a node
+				// references it — the Merge Append of a sub-partitioned
+				// member (M0148-0001c3a8c) — so its RTID is allocated here
+				// in that position and kept on the appendrel.
+				var subpartRTIDs map[uint32]int32
 				for _, leaf := range leaves {
+					if len(leaves) > 1 {
+						var chain []*catalog.Table
+						for anc := leaf; anc != nil && anc.PartitionParentOID != 0 && anc.PartitionParentOID != tbl.OID; {
+							p, ok := im.LookupTableByOID(anc.PartitionParentOID)
+							if !ok {
+								break
+							}
+							chain = append(chain, p)
+							anc = p
+						}
+						for ci := len(chain) - 1; ci >= 0; ci-- {
+							if _, done := subpartRTIDs[chain[ci].OID]; done {
+								continue
+							}
+							if subpartRTIDs == nil {
+								subpartRTIDs = map[uint32]int32{}
+							}
+							subpartRTIDs[chain[ci].OID] = scope.Alloc()
+						}
+					}
 					leafRTID := rtid
 					if !firstLeaf {
 						leafRTID = scope.Alloc()
@@ -5395,6 +5422,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 						top.AppendRelName = strings.ToLower(tbl.Name)
 					}
 					top.partScheme = newPartScheme(tbl, leaves)
+					top.subpartRTIDs = subpartRTIDs
 				}
 				if root != nil {
 					b.tableOidColIdx = len(b.table.Columns)

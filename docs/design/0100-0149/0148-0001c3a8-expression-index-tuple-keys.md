@@ -209,14 +209,50 @@ after `drop table mcrparted5_def`. It now plans PG's flattened Append of six
 Index Scans; DESC gives the reversed Backward form. inherit 594→585.
 Test: `TestOrderedAppendFlattensSingleLeafSubpartition`.
 
+## M0148-0001c3a8c slice 2: the nested Merge Append
+
+A sub-partitioned member with several leaves (a default partition included)
+cannot be flattened. accumulate\_append\_subpath keeps its MergeAppend as
+one subpath of the parent's ordered Append. `addOrderedPartitionAppendPaths`
+now groups the leaves by top-level partition:
+
+- a group with one leaf is a plain member;
+- a larger group becomes a left-deep `MergeKeys` SetOp chain over the
+  leaves' ordered scans, in PartitionDesc order, costed by
+  `mergeAppendCost`.
+
+EXPLAIN parity needed three pieces:
+
+- **Range-table position.** expand\_partitioned\_rtentry gives the
+  intermediate partition its own RTE just before its partitions. Expansion
+  (planner.go, the partition-aware scan) now allocates that RTID in the same
+  depth-first position, keeps it in `SetOp.subpartRTIDs`, and puts it on
+  the nested merge. The intermediate is then named `mcrparted_6` and its
+  leaves `_7`/`_8`. An unused intermediate RTID names nothing, so a plain
+  Append's aliases are unchanged.
+- **Key deparsing.** `SetOp.SubpartitionMerge`: the nested merge's Sort Key
+  deparses through its first subplan (set\_deparse\_plan), giving
+  `mcrparted_7.a`. It registers a name but binds no column source
+  (explain\_names.go collect / scopeSources), and `appendRelMergeKeyParts`
+  skips it.
+- **The rebuilt chain's top link.** `rebuildUnionAllChain` always tops the
+  chain with the original top link, which carries the appendrel's RTID and
+  name, also when the rebuilt chain has fewer members.
+
+Witness: inherit's mcrparted with mcrparted5 (LIST) = {mcrparted5a,
+mcrparted5\_def} now prints PG's plan verbatim. inherit 585→574.
+Test: `TestOrderedAppendNestedSubpartitionMergeAppend`, alias numbering
+included.
+
 ## Residue
 
 - Sub-partitioned expression-keyed tables:
   - The single-leaf flattened form landed in c3a8c slice 1.
-  - The mixed `Append + Merge Append` (mcrparted5 with mcrparted5\_def) still
-    plans Sort over Append. It needs a nested ordered Append node, and a
-    child-rel scheme for nested appendrels (`newPartScheme` declines a leaf
-    whose parent is a sub-partitioned member).
+  - The mixed `Append + Merge Append` landed in c3a8c slice 2, on the
+    ORDERED upper rel.
+  - The search side still has no nested-appendrel scheme. `newPartScheme`
+    declines a leaf whose parent is a sub-partitioned member, so restricted
+    or join queries over such tables get no child rels.
   - PG builds nested appendrels with their own schemes
     (accumulate_append_subpath).
 - The `where a < 20` form needs plan-time pruning (M0148-0001k1).

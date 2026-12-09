@@ -20713,7 +20713,7 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
       collate, subselect, with, partition\_aggregate, tsrf, rangefuncs. Fire\-set: no changed query.
     - Residue filed: M0148\-0001c3a8c \(sub\-partitioned members\); expression index quals and DISTINCT over an
       ordered expression scan are ledgered.
-- [ ] **M0148-0001c3a8c — nested appendrels: a sub-partitioned member breaks the partition scheme**.
+- [x] **M0148-0001c3a8c — nested appendrels: a sub-partitioned member breaks the partition scheme**.
   Kind: impl
   Parent: M0148-0001c3a8
   Found 2026-12-09 by c3a8 slice 3.
@@ -20735,6 +20735,17 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
     - Next \(slice 2\): the mixed Append \+ nested Merge Append when the sub\-partitioned member has a default. This
       needs a Merge Append node as an Append child, with its own Sort Key rendering \(mcrparted\_7 aliases\), in
       orderedpartitionappend.go, or a nested\-appendrel scheme so addOrderedAppendRelChildPath can recurse.
+  - 2026\-12\-09 SLICE 2 LANDED, task CLOSED:
+    - A multi\-leaf sub\-partitioned member becomes a nested Merge Append \(MergeKeys chain\) inside the ordered
+      Append.
+    - Expansion allocates the intermediate partition's RTID in PG's range\-table position
+      \(SetOp.subpartRTIDs\); the merge carries it.
+    - SetOp.SubpartitionMerge: keys deparse through the first subplan.
+    - rebuildUnionAllChain keeps the top link.
+    - Both mcrparted5 witnesses now print PG's plans verbatim. Movement: regress inherit 585→574, no new mismatch
+      line; partition\_prune, partition\_join, partition\_aggregate, aggregates, union, select\_distinct,
+      incremental\_sort and partition\_info unchanged.
+    - Ledgered: no search\-side scheme for nested appendrels \(newPartScheme\).
 - [x] **M0148-0001c3a8a — a failed CREATE INDEX CONCURRENTLY leaves an INVALID index**.
   Kind: impl
   Parent: M0148-0001c3a8
