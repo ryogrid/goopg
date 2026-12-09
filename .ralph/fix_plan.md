@@ -20649,6 +20649,29 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
       buildUserPGAttributeRowsForIndex is the same missing typer);
     - build / insert / decode the computed key image;
     - re-run the arm on the mcrparted witness.
+  - 2026\-12\-09 SELECTED \(c3a11 parked, c3a9 blocked on P0\-E30, c3a10 blocked on k1 pruning\). Witness: regress
+    inherit's unrestricted `select * from mcrparted order by a, abs\(b\), c` \(and DESC\) after `create index
+    mcrparted_a_abs_c_idx on mcrparted \(a, abs\(b\), c\)`: PG plans an Append / Merge Append of `Index Scan
+    \[Backward\] using mcrparted*_a_abs_c_idx`; goopg sorts \(diff lines 2187\-2239 at a10617c55\). No pruning needed.
+    - Plan, from reading the funnels \(pgindex\_keydesc.go, pgindex\_btree.go, pgindex\_tuplekey.go,
+      operators\_storage.go\):
+      - Data safety first: a blob\-format expression index already on disk must keep its format. Add a cluster
+        capability \(like null\_keyed\_index\_entries in catalog/null\_keyed\_index\_entries.go: initdb writes it to
+        global/pg\_goopg\_features, open sets the flag\) and accept expression keys in buildPGIndexKeyDesc only when
+        it is on.
+      - Slice 1 \(write side\): a synthetic \*catalog.Column per expression key, typed by
+        optimizer.ExprResultType of ResolveIndexPredicate\(ColExprs\[i\], idx.Table\), returned by
+        pgIndexKeyColumns and used by buildPGIndexKeyDesc; indexRowKeyValuesOpt evaluates expression keys \(it
+        needs an evaluator: its callers are Context methods\); indexBuildEntryKey's tuple branch uses its keyExprs;
+        remove the "never an expression index" fallback assumption in maintainUniqueIndexesForInsert
+        \(operators\_storage.go encodeExprIndexKey stays blob\-only\).
+      - Slice 2 \(read side\): pgIndexTupleKeyDatums for index\-only scans of expression keys; indexProbeKey
+        accepts an expression key attribute \(today it requires p.col to equal keyCols\[i\] by name\).
+      - Slice 3: the planner's NULL\-key guard then admits the full ordered scans; re\-run the inherit witness and
+        measure inherit \(622 at a10617c55\), plus create\_index / indexing / expressions cases that use
+        expression indexes, alone, before and after.
+      - Value fingerprints \(indexKeyFingerprint, indexKeyColumnsChanged, SSI hash\) stay on the blob encoding,
+        as their comments require.
 - [ ] **M0148-0001c3a7 — system catalogs plan as a bare `Result`: no
   heap or index scan paths**.
   Kind: impl
