@@ -60,3 +60,28 @@ Next:
 - M0149-0030a, the database's own tablespace.
 
 Test: `TestCreateDatabaseStrategyAndTablespaceOptions`.
+
+## M0149-0030b slice 2: STRATEGY=FILE\_COPY copies the template (2026-12-10)
+
+When the template holds no user relations or schemas, as in 033's case of a
+pristine template1, createdb now follows CreateDatabaseUsingFileCopy:
+
+1. a checkpoint (`createDatabaseByFileCopy`);
+2. copydir `base/<template>` → `base/<new>` (`initdb.CopyDatabaseDirectory`,
+   regular files, fsynced);
+3. one `XLOG_DBASE_CREATE_FILE_COPY` record
+   (`xlog.EncodeDbaseCreateFileCopyPG`) in place of CREATE\_WAL\_LOG, the
+   catalog FPIs and the relmap record;
+4. a second checkpoint.
+
+pg\_waldump prints PG's own `CREATE_FILE_COPY copy dir 1663/1 to
+1663/16385`. 033's FILE\_COPY sub-test passes on every pairing, so a goopg
+standby and a PG 18.3 standby both replay the record (applyDbaseCreateFileCopy
+on goopg).
+
+A template with user objects keeps the WAL\_LOG-style build. Registering the
+new database's user catalog from its copied heap needs a per-database
+version of the startup reload passes (ledgered). The tablespace destination
+is M0149-0030a.
+
+Test: `TestCreateDatabaseFileCopy` (create, use, restart).

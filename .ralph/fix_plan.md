@@ -16608,6 +16608,14 @@ verify each at HEAD when the task starts.
     otherwise 22023 with PG's HINT\), and a TABLESPACE other than pg\_default must exist \(42704\)
     \(createDatabaseOptionValue, createDatabaseFileCopy\). Test TestCreateDatabaseStrategyAndTablespaceOptions.
     Regress database 0 and tablespace 164 unchanged. Next: slice 2, the FILE\_COPY path.
+  - 2026\-12\-10 slice 2 LANDED: STRATEGY=FILE\_COPY from a template without user objects \(srcOid 0\) does
+    checkpoint → copydir base/<tmpl> → base/<new> → CREATE\_FILE\_COPY → checkpoint \(createDatabaseByFileCopy,
+    initdb.CopyDatabaseDirectory, xlog.EncodeDbaseCreateFileCopyPG\). pg\_waldump: `CREATE\_FILE\_COPY copy dir 1663/1 to
+    1663/16385`.
+    - 033: FILE\_COPY and WAL\_LOG pass on all three pairings; missing\-directory still fails on the two goopg\-primary
+      pairings and needs 0030a.
+    - Test TestCreateDatabaseFileCopy. Ledgered: a template with user objects keeps the WAL\_LOG\-style build.
+    - Next: M0149\-0030a, the database's own tablespace.
 - [x] **M0149-0030c — dbase\_redo of CREATE\_FILE\_COPY creates a missing tablespace directory like recovery\_create\_dbdir**
   Kind: impl
   Parent: M0149-0030

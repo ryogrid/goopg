@@ -967,6 +967,18 @@ func (s *Server) createDatabasePhysicalDirectory(oid uint32) error {
 	return initdb.CreatePerDatabaseScaffolding(dataDir, oid)
 }
 
+// createDatabaseByFileCopy is CreateDatabaseUsingFileCopy's copy step for the
+// default tablespace: a checkpoint first, so every dirty buffer of the template
+// is on disk, then copydir base/<srcDB> → base/<oid>. M0149-0030b.
+func (s *Server) createDatabaseByFileCopy(oid, srcDB uint32) error {
+	if s.cfg.Checkpointer != nil {
+		if err := s.cfg.Checkpointer.CheckpointNow(); err != nil {
+			return err
+		}
+	}
+	return initdb.CopyDatabaseDirectory(s.cfg.Pool.Manager().DataDir(), srcDB, oid)
+}
+
 // registerSystemCatalogsForNewDB registers pg_type/pg_attribute (M0143-0002e,
 // read side of the per-database type-catalog fix,
 // docs/design/0100-0149/m0143-0002d-per-database-type-catalog.md) into the
@@ -1713,8 +1725,24 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 				}
 			}
 		}
-		if _, err := createDatabaseFileCopy(sql); err != nil {
+		fileCopy, err := createDatabaseFileCopy(sql)
+		if err != nil {
 			return true, "", err
+		}
+		// STRATEGY=FILE_COPY copies the template's directory as
+		// CreateDatabaseUsingFileCopy does. Taken when the template holds no
+		// user relations or schemas (srcOid == 0 from
+		// resolveCreateDatabaseTemplate): its files are then the whole
+		// database, and the catalog needs only the system-catalog
+		// registration every new database gets. A template with user objects
+		// keeps the WAL_LOG-style build (ledgered). M0149-0030b.
+		fileCopySrc := uint32(0)
+		if fileCopy && srcOid == 0 && s.cfg.Pool != nil && s.cfg.Pool.Manager().DataDir() != "" {
+			if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+				if t := im.DatabaseOid(templateName); t != 0 && len(im.UserSchemasInDB(t)) == 0 {
+					fileCopySrc = t
+				}
+			}
 		}
 		if len(tmplTables) > 0 || len(tmplSequences) > 0 || len(tmplViews) > 0 || len(tmplMatViews) > 0 {
 			// PG: dbcommands.c createdb(), CountOtherDBBackends(src_dboid)
@@ -1759,7 +1787,13 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// physical artifact must exist before the operation that commits to
 		// it). A failure here rolls back the catalog allocation exactly like
 		// a WAL-append failure does below.
-		if err := s.createDatabasePhysicalDirectory(oid); err != nil {
+		if fileCopySrc != 0 {
+			if err := s.createDatabaseByFileCopy(oid, fileCopySrc); err != nil {
+				_ = cat.DropDatabase(name)
+				s.removeDatabasePhysicalDirectory(oid)
+				return true, "", err
+			}
+		} else if err := s.createDatabasePhysicalDirectory(oid); err != nil {
 			_ = cat.DropDatabase(name)
 			return true, "", err
 		}
@@ -1782,12 +1816,26 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// catalog INSERTs below, so on a standby the pristine catalog pages come
 		// first and the user rows append on top. Best-effort stream parity (the
 		// files already exist locally via the image copy above).
-		if s.cfg.WAL != nil {
+		if fileCopySrc != 0 {
+			// The copied directory is the whole database: PG logs one
+			// CREATE_FILE_COPY per tablespace and no catalog images or relmap
+			// record, then checkpoints so replay never needs the copy's WAL.
+			if s.cfg.WAL != nil {
+				if rec, encErr := xlog.EncodeDbaseCreateFileCopyPG(oid, catalog.DefaultTablespaceOID, fileCopySrc, catalog.DefaultTablespaceOID, 0); encErr == nil {
+					_, _, _ = s.cfg.WAL.Append(rec)
+				}
+			}
+			if s.cfg.Checkpointer != nil {
+				_ = s.cfg.Checkpointer.CheckpointNow()
+			}
+		} else if s.cfg.WAL != nil {
 			if rec, encErr := xlog.EncodeDbaseCreateWalLogPG(oid, catalog.DefaultTablespaceOID, 0); encErr == nil {
 				_, _, _ = s.cfg.WAL.Append(rec)
 			}
 		}
-		s.walLogNewDatabaseCatalogFPIs(oid)
+		if fileCopySrc == 0 {
+			s.walLogNewDatabaseCatalogFPIs(oid)
+		}
 		// B0.4: journal the new database's pg_filenode.map as a real
 		// XLOG_RELMAP_UPDATE record (upstream WAL_LOG createdb's
 		// RelationMapCopy analog) so the map is reconstructible from WAL —
@@ -1795,7 +1843,9 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// record. Best-effort: the FILE already exists via the image copy
 		// (FILE_COPY semantics), so a WAL-less/embedded setup loses only the
 		// stream-parity record, not the file.
-		s.walLogRelmapForNewDatabase(oid)
+		if fileCopySrc == 0 {
+			s.walLogRelmapForNewDatabase(oid)
+		}
 		// pg_namespace is per-database: the new database starts with the
 		// template's user schemas (createdb copies the template's catalogs),
 		// journalled as rows of its own pg_namespace heap the way CREATE

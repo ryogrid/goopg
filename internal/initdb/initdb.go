@@ -501,6 +501,56 @@ func CreatePerDatabaseScaffolding(dataDir string, dbOID uint32) error {
 	return copyBootstrapCatalogImage(dataDir, dbOID)
 }
 
+// CopyDatabaseDirectory is copydir(src, dst, false) as CREATE DATABASE …
+// STRATEGY=FILE_COPY uses it: every regular file of base/<srcDB> is copied
+// into a new base/<dstDB> (fsynced, written via temp + rename), subdirectories
+// are not. M0149-0030b.
+func CopyDatabaseDirectory(dataDir string, srcDB, dstDB uint32) error {
+	srcDir := filepath.Join(dataDir, "base", strconv.FormatUint(uint64(srcDB), 10))
+	dstDir := filepath.Join(dataDir, "base", strconv.FormatUint(uint64(dstDB), 10))
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return fmt.Errorf("could not open directory %q: %w", srcDir, err)
+	}
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return fmt.Errorf("could not create directory %q: %w", dstDir, err)
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(srcDir, e.Name()))
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dstDir, e.Name())
+		tmp := dst + ".tmp"
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			return err
+		}
+	}
+	if d, err := os.Open(dstDir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
 // template0DbOid is template0's pg_database OID (initdb seeds 1=template1,
 // 4=template0, 5=postgres).
 const template0DbOid uint32 = 4

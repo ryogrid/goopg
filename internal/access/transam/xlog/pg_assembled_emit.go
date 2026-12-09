@@ -1539,6 +1539,20 @@ func EncodeDbaseCreateWalLogPG(dbOID, tsOID uint32, xid storage.TransactionID) (
 	return framedAssemble(RmgrDbase, xlogDbaseCreateWalLog, uint32(xid), mainData, nil)
 }
 
+// EncodeDbaseCreateFileCopyPG builds PG's RM_DBASE XLOG_DBASE_CREATE_FILE_COPY
+// record: xl_dbase_create_file_copy_rec {db_id, tablespace_id, src_db_id,
+// src_tablespace_id} (dbcommands_xlog.h), logged once per copied tablespace
+// directory by CreateDatabaseUsingFileCopy. Its redo copies the source
+// directory into the new one (applyDbaseCreateFileCopy). M0149-0030b.
+func EncodeDbaseCreateFileCopyPG(dbOID, tsOID, srcDBOID, srcTsOID uint32, xid storage.TransactionID) ([]byte, error) {
+	mainData := make([]byte, 0, 16)
+	mainData = binary.LittleEndian.AppendUint32(mainData, dbOID)
+	mainData = binary.LittleEndian.AppendUint32(mainData, tsOID)
+	mainData = binary.LittleEndian.AppendUint32(mainData, srcDBOID)
+	mainData = binary.LittleEndian.AppendUint32(mainData, srcTsOID)
+	return framedAssemble(RmgrDbase, xlogDbaseCreateFileCopy, uint32(xid), mainData, nil)
+}
+
 // EncodeDbaseDropPG builds a PostgreSQL RM_DBASE drop record (XLOG_DBASE_DROP)
 // with an `xl_dbase_drop_rec` main-data body {db_id Oid, ntablespaces int32,
 // tablespace_ids[] Oid}, mirroring PG's dropdb XLogInsert. goopg databases all
