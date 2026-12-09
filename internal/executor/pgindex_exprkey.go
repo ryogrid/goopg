@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -207,4 +208,17 @@ func indexKeyColumnAt(ctx *Context, tbl *catalog.Table, idx *catalog.Index, i in
 		return col, ok
 	}
 	return ctx.Catalog.LookupColumn(tbl, idx.Columns[i])
+}
+
+// indexKeyEvaluationError is the part of an index key build failure that
+// must abort the INSERT/UPDATE: an error a key expression raised (division
+// by zero, a failed cast), which FormIndexDatum ereports in PG. Internal key
+// encoding failures (XX000, plain errors) keep the maintenance loops'
+// skip-the-index behaviour. M0148-0001c3a8b.
+func indexKeyEvaluationError(err error) error {
+	var ee *ExecError
+	if errors.As(err, &ee) && ee.Code != "" && ee.Code != "XX000" {
+		return err
+	}
+	return nil
 }

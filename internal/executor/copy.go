@@ -781,7 +781,9 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	// writeHeapRow only inserts the heap tuple; unique/primary-key
 	// indexes must be updated separately, otherwise index scans
 	// return zero rows for COPY-loaded data.
-	maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptr)
+	if err := maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptr); err != nil {
+		return err
+	}
 	// CIM_SINGLE twin of the flushBatch emit: heap_insert ends with
 	// pgstat_count_heap_insert(relation, 1) (heapam.c:2251), so each single-row
 	// COPY insert counts one tuple (M-NIGHTLY, 2026-10-31).
@@ -849,7 +851,9 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err != nil {
 		return err
 	}
-	maintainUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, ptr)
+	if err := maintainUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, ptr); err != nil {
+		return err
+	}
 	recordRelInsert(c.ctx, tableOIDFromCatalog(leaf), 1)
 	c.rowsIn++
 	return nil
@@ -922,7 +926,9 @@ func (c *CopyFromExecutor) flushBatch() error {
 		if err := checkUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, c.plan.Pos()); err != nil {
 			return err
 		}
-		maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptrs[i])
+		if err := maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptrs[i]); err != nil {
+			return err
+		}
 	}
 	return nil
 }

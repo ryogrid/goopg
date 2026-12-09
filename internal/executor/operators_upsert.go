@@ -1115,7 +1115,11 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// skipping it here prevents double-insertion and expression re-evaluation.
 	// Capture each index's key so the DO UPDATE retry can reuse it without
 	// re-evaluating a side-effectful expression index. M0100-0006b.
-	o.specIndexKeys = o.maintainNonArbiterIndexesCapture(tbl, cols, insertedLeaf, ptr, o.arbiterIndexOIDOn(tbl))
+	specKeys, err := o.maintainNonArbiterIndexesCapture(tbl, cols, insertedLeaf, ptr, o.arbiterIndexOIDOn(tbl))
+	if err != nil {
+		return storage.ItemPointer{}, err
+	}
+	o.specIndexKeys = specKeys
 	o.specInsertedLeaf = insertedLeaf
 	return ptr, nil
 }
@@ -1226,11 +1230,15 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 			return err
 		}
 		_ = o.maintainArbiter(key, newPtr)
-		o.maintainNonArbiterIndexesForUpdate(tbl, cols, updatedLeaf, newPtr, o.arbiterIndexOIDOn(tbl))
+		if err := o.maintainNonArbiterIndexesForUpdate(tbl, cols, updatedLeaf, newPtr, o.arbiterIndexOIDOn(tbl)); err != nil {
+			return err
+		}
 	} else {
 		// No explicit arbiter: maintain all indexes, reusing speculative keys
 		// where the indexed columns are unchanged. M0097-0028 / M0100-0006b.
-		o.maintainNonArbiterIndexesForUpdate(tbl, cols, updatedLeaf, newPtr, 0)
+		if err := o.maintainNonArbiterIndexesForUpdate(tbl, cols, updatedLeaf, newPtr, 0); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1302,9 +1310,9 @@ func (o *upsertOp) maintainArbiter(key []byte, ptr storage.ItemPointer) error {
 // CONFLICT DO UPDATE retry reuse a side-effectful expression index's key
 // without re-evaluating it. Mirrors maintainUniqueIndexesForInsertSkipArbiter
 // but records what it wrote. M0100-0006b.
-func (o *upsertOp) maintainNonArbiterIndexesCapture(tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer, skipOID uint32) map[uint32][]byte {
+func (o *upsertOp) maintainNonArbiterIndexesCapture(tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer, skipOID uint32) (map[uint32][]byte, error) {
 	if o.ctx.Catalog == nil || o.ctx.Pool == nil {
-		return nil
+		return nil, nil
 	}
 	captured := make(map[uint32][]byte)
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
@@ -1322,6 +1330,9 @@ func (o *upsertOp) maintainNonArbiterIndexesCapture(tbl *catalog.Table, cols []c
 			continue
 		}
 		key, err := o.ctx.indexEntryKey(idx, cols, row, ptr)
+		if keyErr := indexKeyEvaluationError(err); keyErr != nil {
+			return nil, keyErr
+		}
 		if err != nil || key == nil {
 			// Blob-format repair only — see maintainUniqueIndexesForInsert's note
 			// on this fallback (M0130-S11.4 slice 3b-2c-ii-B2-c-vii).
@@ -1336,7 +1347,7 @@ func (o *upsertOp) maintainNonArbiterIndexesCapture(tbl *catalog.Table, cols []c
 		_ = tree.Insert(key, ptr)
 		captured[idx.OID] = key
 	}
-	return captured
+	return captured, nil
 }
 
 // maintainNonArbiterIndexesForUpdate inserts (key → ptr) entries for the
@@ -1347,9 +1358,9 @@ func (o *upsertOp) maintainNonArbiterIndexesCapture(tbl *catalog.Table, cols []c
 // update, which touches no index when no indexed column changed. Indexes whose
 // referenced columns changed, whose expression we cannot statically analyse, or
 // that were never speculatively inserted are evaluated normally. M0100-0006b.
-func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer, skipOID uint32) {
+func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer, skipOID uint32) error {
 	if o.ctx.Catalog == nil || o.ctx.Pool == nil {
-		return
+		return nil
 	}
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 		if skipOID != 0 && idx.OID == skipOID {
@@ -1377,6 +1388,9 @@ func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols [
 			continue
 		}
 		key, err := o.ctx.indexEntryKey(idx, cols, row, ptr)
+		if keyErr := indexKeyEvaluationError(err); keyErr != nil {
+			return keyErr
+		}
 		if err != nil || key == nil {
 			// Blob-format repair only — see maintainUniqueIndexesForInsert's note
 			// on this fallback (M0130-S11.4 slice 3b-2c-ii-B2-c-vii).
@@ -1390,6 +1404,7 @@ func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols [
 		}
 		_ = tree.Insert(key, ptr)
 	}
+	return nil
 }
 
 // indexKeyUnchangedFromSpec reports whether idx's key value is provably the same

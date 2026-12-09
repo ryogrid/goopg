@@ -587,7 +587,9 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// though SeqScan still sees the tuple — the M0103-0007 rung-1
 	// fresh-session visibility gap surfaced in
 	// `TestPubSubClusterSmokePGToGoopgFreshSessionVisibility`.
-	maintainUniqueIndexesForInsert(ctx, tgt, tgt.Columns, row, ptr)
+	if err := maintainUniqueIndexesForInsert(ctx, tgt, tgt.Columns, row, ptr); err != nil {
+		return err
+	}
 	if err := queueAfterRowTriggers(trigCtx, tgt, "insert", nil, row, nil); err != nil {
 		return fmt.Errorf("applyworker: AFTER INSERT trigger on %q: %w", tgt.Name, err)
 	}
@@ -932,7 +934,9 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 		return err
 	}
 	if tbl != nil {
-		maintainUniqueIndexesForInsert(ctx, tbl, cols, newRow, ptr)
+		if err := maintainUniqueIndexesForInsert(ctx, tbl, cols, newRow, ptr); err != nil {
+			return err
+		}
 	}
 	// simple_table_tuple_update is a heap_update: the old version's t_ctid
 	// points at the new one, so a concurrent READ COMMITTED DELETE or

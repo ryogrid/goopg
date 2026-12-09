@@ -669,7 +669,9 @@ func (o *mergeOp) next() (TupleSlot, error) {
 			}
 			// M0125-0052: a MERGE running as a data-modifying CTE fences the
 			// rows it writes from the rest of the statement, like INSERT.
-			maintainUniqueIndexesForInsert(o.ctx, insertTbl, insertTbl.Columns, row, ptr)
+			if err := maintainUniqueIndexesForInsert(o.ctx, insertTbl, insertTbl.Columns, row, ptr); err != nil {
+				return nil, err
+			}
 			// AFTER INSERT triggers, queued to the end of the query (M0146-0076).
 			if len(insertTbl.Triggers) > 0 {
 				if err := queueAfterRowTriggers(o.ctx, insertTbl, "insert", nil, row, nil); err != nil {
@@ -1113,7 +1115,9 @@ func mergeApplyUpdate(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	// index scan reached only the dead old version and missed the row
 	// (M0146-0169).
 	if destTbl != nil {
-		maintainUniqueIndexesForInsert(ctx, destTbl, destCols, newRow, newPtr)
+		if err := maintainUniqueIndexesForInsert(ctx, destTbl, destCols, newRow, newPtr); err != nil {
+			return err
+		}
 	}
 	// M0125-0052: fence the new version like the UPDATE paths do.
 	// Link old→new via t_ctid for same-partition updates so EPQ chain

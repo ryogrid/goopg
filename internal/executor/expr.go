@@ -15591,6 +15591,23 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			return NewStringDatum(parts[fldnum-1]), nil
 		}
+	case "textcat":
+		// textcat(text, text) → text: the function behind `text || text`
+		// (pg_proc 1258, strict). M0148-0001c3a8b.
+		if len(x.Args) == 2 {
+			l, err := evalExprSlot(x.Args[0], slot, ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			r, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			if l.IsNull() || r.IsNull() {
+				return NullDatum, nil
+			}
+			return NewStringDatum(l.Format() + r.Format()), nil
+		}
 	case "concat":
 		// concat(any, ...) → text — NULL inputs are treated as empty string.
 		// concat(VARIADIC NULL::anyarray) → NULL (not empty string). M0097-0063.

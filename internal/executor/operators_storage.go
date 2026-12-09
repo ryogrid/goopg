@@ -3394,7 +3394,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			if serr := ssiRecordGinIndexInsert(o.ctx, partTable, partTable.Columns, partRow, targetRel.DBOid); serr != nil {
 				return nil, serr
 			}
-			maintainUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, ptr)
+			if err := maintainUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, ptr); err != nil {
+				return nil, err
+			}
 			o.appendInsertRetRow(row)
 			o.rowsAffected++
 			continue
@@ -3440,7 +3442,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		if serr := ssiRecordGinIndexInsert(o.ctx, o.plan.Table, cols, row, targetRel.DBOid); serr != nil {
 			return nil, serr
 		}
-		maintainUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, ptr)
+		if err := maintainUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, ptr); err != nil {
+			return nil, err
+		}
 		// AFTER INSERT triggers (M0097-0140), queued to the end of the
 		// query (M0146-0076).
 		if len(o.plan.Table.Triggers) > 0 {
@@ -4341,6 +4345,8 @@ func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
 	// strength and HEAP_KEYS_UPDATED) leaves them out.
 	for _, idx := range ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		attrs := append(append([]string(nil), idx.IncludeColumns...), indexPredicateColumns(idx, plan.Table)...)
+		// …and the columns its key expressions read (M0148-0001c3a8b).
+		attrs = append(attrs, indexExpressionColumns(idx, plan.Table)...)
 		for _, name := range attrs {
 			for i, set := range plan.Set {
 				if set != nil && plan.Table.Columns[i].Name == name {
@@ -6023,9 +6029,13 @@ func (o *updateOp) updateViaIndex(rel storage.RelFileNode, cols []catalog.Column
 				}
 				// Maintain unique/PK btree entries for the new row version.
 				if destPartIdx != nil {
-					maintainUniqueIndexesForInsert(o.ctx, destPartIdx, targetWriteCols, pu.newRow, newPtr)
+					if err := maintainUniqueIndexesForInsert(o.ctx, destPartIdx, targetWriteCols, pu.newRow, newPtr); err != nil {
+						return nil, err
+					}
 				} else {
-					maintainUniqueIndexesForInsert(o.ctx, idxTbl, cols, pu.newRow, newPtr)
+					if err := maintainUniqueIndexesForInsert(o.ctx, idxTbl, cols, pu.newRow, newPtr); err != nil {
+						return nil, err
+					}
 				}
 				// M0100-0005z: link old tuple to new version via t_ctid for
 				// EPQ chain followers (non-cross-partition only).
@@ -6981,12 +6991,16 @@ func (o *updateOp) next() (TupleSlot, error) {
 					return nil, werr
 				}
 				if destPart != nil {
-					maintainUniqueIndexesForInsert(o.ctx, destPart, targetWriteCols, pu.newRow, newPtr)
+					if err := maintainUniqueIndexesForInsert(o.ctx, destPart, targetWriteCols, pu.newRow, newPtr); err != nil {
+						return nil, err
+					}
 				} else if pu.scanTbl != nil {
 					// Non-partition in-place UPDATE: maintain unique/PK btree entries for
 					// the new row version. Enables ON CONFLICT arbiters and unique-constraint
 					// checks to find the live committed row after a concurrent UPDATE.
-					maintainUniqueIndexesForInsert(o.ctx, pu.scanTbl, targetWriteCols, pu.newRow, newPtr)
+					if err := maintainUniqueIndexesForInsert(o.ctx, pu.scanTbl, targetWriteCols, pu.newRow, newPtr); err != nil {
+						return nil, err
+					}
 				}
 				// M0100-0005z: link the old tuple to the new version via t_ctid
 				// for in-place (non-cross-partition) updates so EPQ chain
@@ -8208,7 +8222,9 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 					return nil, cerr
 				}
 			}
-			maintainUniqueIndexesForInsert(o.ctx, o.plan.Table, puCols, pu.newRow, newPtr)
+			if err := maintainUniqueIndexesForInsert(o.ctx, o.plan.Table, puCols, pu.newRow, newPtr); err != nil {
+				return nil, err
+			}
 			if !isCrossPartMove {
 				if cerr := stampOldCtid(o.ctx, puSrcRel, pu.blk, pu.slot, newPtr); cerr != nil {
 					return nil, cerr
@@ -9017,9 +9033,9 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 // index scans (updateViaIndex, planIndexScanFromWhere) can locate the row.
 // Non-fatal: errors are silently swallowed so a missing or empty index
 // does not prevent the INSERT from completing. M0100-0005.
-func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) {
+func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) error {
 	if ctx.Catalog == nil || ctx.Pool == nil {
-		return
+		return nil
 	}
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		// A partial index files only the rows its predicate admits
@@ -9033,6 +9049,9 @@ func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []cat
 			continue
 		}
 		key, err := ctx.indexEntryKey(idx, cols, row, ptr)
+		if keyErr := indexKeyEvaluationError(err); keyErr != nil {
+			return keyErr
+		}
 		if err != nil || key == nil {
 			// Fall back to expression-column encoding for expression-based indexes
 			// (e.g. CREATE UNIQUE INDEX ON t(lower(col))). encodeIndexKeyFromCols
@@ -9058,6 +9077,7 @@ func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []cat
 		}
 		_ = tree.Insert(key, ptr)
 	}
+	return nil
 }
 
 // encodeExprIndexKey encodes a btree key for an expression-based index by

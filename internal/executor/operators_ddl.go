@@ -30234,7 +30234,9 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 			endNoLogical()
 			return werr
 		}
-		maintainUniqueIndexesForInsert(o.ctx, tbl, tbl.Columns, row, ptr)
+		if err := maintainUniqueIndexesForInsert(o.ctx, tbl, tbl.Columns, row, ptr); err != nil {
+			return err
+		}
 	}
 	endNoLogical()
 

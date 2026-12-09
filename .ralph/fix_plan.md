@@ -20752,7 +20752,7 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
       786\).
     - Ledgered: durability of a failed CIC across restart, NotReady indexes still maintained, inline timing of
       other warnings.
-- [ ] **M0148-0001c3a8b — index maintenance swallows key-expression errors; `textcat` missing**.
+- [x] **M0148-0001c3a8b — index maintenance swallows key-expression errors; `textcat` missing**.
   Kind: impl
   Parent: M0148-0001c3a8
   Found 2026-12-09 by c3a8 slice 1.
@@ -20763,6 +20763,27 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
   - `textcat\(text, text\)` is not a goopg function, so create\_index's
     `func_index_heap \(textcat\(f1,f2\)\)` builds an index that enforces nothing. PG raises
     `Key \(textcat\(f1, f2\)\)=\(ABCDEF\) already exists.`
+  - 2026\-12\-09 LANDED and CLOSED \(design 0148\-0001c3a8b\-index\-expression\-maintenance.md\):
+    - maintenance loops return key\-expression errors \(indexKeyEvaluationError\) at every caller;
+    - HOT is blocked by index\-expression columns \(indexExpressionColumns\) — an UPDATE of `k` under an index on
+      `lower\(k\)` was HOT and left the old key, so ordered scans returned stale order;
+    - textcat implemented.
+    - Movement: regress create\_index 619→617; 15 other cases unchanged vs HEAD 1dbfe60c2.
+- [ ] **M0148-0001c3a8d — ON CONFLICT does not infer an expression index over an operator**.
+  Kind: impl
+  Parent: M0148-0001c3a8
+  Found 2026-12-09 by c3a8b.
+  - `create unique index zu on z \(\(a\*2\)\); insert into z values \(2, 2\) on conflict \(\(a\*2\)\) do nothing`
+    raises 42P10 "there is no unique or exclusion constraint matching the ON CONFLICT specification"; PG infers zu
+    \(infer\_arbiter\_indexes matches the index expression\).
+  - Resume: planner.go resolveArbiterIndex expression comparison \(parserExprStructEqual\) for BinaryOp operands.
+- [ ] **M0148-0001c3a8e — pg\_typeof of a built-in call over literals reports unknown**.
+  Kind: impl
+  Parent: M0148-0001c3a8
+  Found 2026-12-09 by c3a8b.
+  - `select pg_typeof\(upper\('a'\)\), pg_typeof\(textcat\('a', 'b'\)\)` returns unknown, unknown; PG returns text, text.
+  - Resume: planner.go exprType FuncCall arm \(foldPgTypeof reads it\); funcCallResultType needs unknown\-literal
+    argument coercion to resolve the pg\_proc overload.
 - [ ] **M0148-0001c3a7 — system catalogs plan as a bare `Result`: no
   heap or index scan paths**.
   Kind: impl
