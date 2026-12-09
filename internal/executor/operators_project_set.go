@@ -293,6 +293,24 @@ func (o *projectSetOp) openSelectSrfMode(ctx *Context) error {
 		// 3. Zip: emit maxLen rows, null-padding shorter series.
 		hasWrappers := len(o.plan.Wrappers) > 0
 		for step := 0; step < maxLen; step++ {
+			// ExecProjectSRF (nodeProjectSet.c) evaluates every non-SRF
+			// target entry once per OUTPUT row, so a volatile one such as a
+			// serial column's nextval() DEFAULT yields a fresh value on each
+			// row the SRF expands to (`INSERT … VALUES (DEFAULT,
+			// generate_series(1,3))` inserts ids 1..3). Row 0 reuses the
+			// evaluation above. M0149-0104.
+			if step > 0 {
+				for j, expr := range o.plan.OtherExprs {
+					if expr == nil {
+						continue
+					}
+					d, err := evalExpr(expr, childRow, ctx)
+					if err != nil {
+						return err
+					}
+					otherVals[j] = d
+				}
+			}
 			outRow := make(Row, n)
 			copy(outRow, otherVals)
 			// Eval row for nested-SRF wrappers: child row in [0:ChildWidth),

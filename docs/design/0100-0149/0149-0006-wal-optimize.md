@@ -93,3 +93,22 @@ Only `base/5/9410` is still an orphan, at both wal\_levels. It is the goopg\-pri
   temporary sequences, still get permanent names and WAL.
 - `pg_relation_filepath` reports `base/<db>/<n>` for shared catalogs such as pg\_database, where PG reports
   `global/<n>`. This predates the slice.
+
+## M0149-0104: volatile target entries beside a set-returning function
+
+018 creates `ins_trunc`, `trunc_copy` and `spc_abort` with
+`INSERT … VALUES (DEFAULT, generate_series(1, N))` on a serial primary key.
+goopg's ProjectSet (`openSelectSrfMode`, operators_project_set.go) evaluated
+the non-SRF target entries, here the serial column's `nextval()` default,
+once per input row and copied the value into every expanded row. The second
+row therefore raised 23505 and `safe_psql` aborted the test.
+
+PG's ExecProjectSRF (nodeProjectSet.c) evaluates every non-SRF entry once
+per output row. goopg now re-evaluates them for each output row after the
+first. A plain `SELECT nextval('s'), generate_series(1,3)` had the same bug
+and now gives 1, 2, 3.
+
+Residue (ledgered): goopg materialises each SRF's whole result before
+emitting rows. Side effects therefore happen in a different order than PG's
+row-by-row interleaving of SRF and non-SRF entries. Results are identical
+unless an SRF and a volatile entry share a side channel.

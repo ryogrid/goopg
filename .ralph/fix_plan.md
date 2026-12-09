@@ -15868,6 +15868,23 @@ verify each at HEAD when the task starts.
   Parent: M0149-0006
   - Repro \(fresh `goopg init`\): `CREATE TABLE x \(id serial PRIMARY KEY, id2 int\); INSERT INTO x VALUES \(DEFAULT, generate\_series\(1,3\)\)` → `duplicate key value violates unique constraint "x\_pkey"`, Key \(id\)=\(1\) \(PG 18.3: three rows, id 1..3 — the SRF expands the VALUES row and each output row evaluates nextval\). Same at HEAD 9cdad306b \(worktree\); it is the first error of TestPort\_Recovery018WalOptimize \(R\-018, status failed\).
   - First step: find where the planner expands a target\-list SRF inside a single VALUES row \(internal/optimizer planInsert VALUES path / ProjectSet\) — the DEFAULT expression is evaluated before the expansion and its value copied into each row.
+  - **ESCALATION 2026\-12\-09 \(status flip blocked by a guard false positive\).** The work below is complete, but the
+    loop cannot mark this task `[x]`. scripts/ralph\-lineage\-guard.py frozen\_prefixes\(\) takes every token after
+    `FROZEN\-PREFIXES:` on ANY banner line. Banner line 375 is prose \("`FROZEN\-PREFIXES:` below. An M0149 task or
+    descendant …"\), so M0149 parses as frozen and Rule C rejects every M0149 status change. Proposed fix
+    \(owner\): parse only lines that start with `FROZEN\-PREFIXES:`, or reword line 375. Then flip this task to `[x]`.
+  - 2026\-12\-09 DONE \(selected as the first M0149 task in file order without a held ancestor; Path\-to\-TAP:
+    018 ← safe\_psql error at `INSERT INTO ins\_trunc VALUES \(DEFAULT, generate\_series\(1,10000\)\)` ← 0104\):
+    - The cause was in the executor, not the INSERT planner: the ProjectSet operator \(operators\_project\_set.go
+      openSelectSrfMode\) evaluated the non\-SRF target entries once per input row and copied them into every
+      output row. PG's ExecProjectSRF evaluates them once per OUTPUT row. Plain SELECT had the same bug:
+      `select nextval\('s'\), generate\_series\(1,3\)` gave 1,1,1.
+    - Fix: re\-evaluate the non\-SRF entries for each output row after the first.
+    - Test: TestProjectSetEvaluatesVolatileEntriesPerOutputRow. TestPort\_Recovery018WalOptimize: the
+      duplicate\-key abort is gone; the only failures left are the two orphan checks \(base/5/9410, owner\-held
+      M0149\-0006b\).
+    - Movement: none on regress. tsrf, rangefuncs, sequence, insert and identity equal HEAD \(insert and identity's
+      inventory rows were stale\).
 - [x] **M0149-0007 — port recovery/t/029_stats_restart.pl**
   Kind: impl
   Parent: none
