@@ -1968,12 +1968,23 @@ heuristic stays live.)
     - Ledgered: the apply worker does not run with the subscription's synchronous\_commit, and the value is not
       validated against the GUC.
   Movement: none — correctness fix — no plan instrument \(pg\_dump output\)\.
-- [ ] **testport/TestPort\_Recovery001StreamRepFull — pg18\-primary\-goopg\-standbys: the standbys' expected\-error INSERT check failed** \(AI\-20261209\-094030\-004; repro: `go test \-v \-run '^TestPort\_Recovery001StreamRepFull$' \./internal/testport/`\)
+- [x] **testport/TestPort\_Recovery001StreamRepFull — pg18\-primary\-goopg\-standbys: the standbys' expected\-error INSERT check failed** \(AI\-20261209\-094030\-004; repro: `go test \-v \-run '^TestPort\_Recovery001StreamRepFull$' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
     reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
     re\-run the repro on an idle host before treating it as a defect.
+  - 2026\-12\-09 Stale, not reproduced. The nightly failure was the PG 18.3 primary's walsender never showing WAL
+    reads in pg\_stat\_io within 180 s \(recovery\_001\_stream\_rep\_test.go:239\). The `read-only transaction` lines
+    are expected\-error output. At HEAD a66426bd7 the whole test passed once and the pg18\-primary subtest 3/3 on an
+    idle host and 4/4 with 12 busy\-loop CPUs.
+    - PG flushes walsender IO stats only when the walsender is caught up and about to sleep \(walsender.c WalSndLoop,
+      WALSENDER\_STATS\_FLUSH\_INTERVAL 1 s\), and it wakes at least every wal\_sender\_timeout/2. No flush in 180 s points
+      to the goopg standbys not streaming at that moment, but the nightly kept no node logs.
+    - Harness change so a recurrence leaves evidence: tapnode's cleanup now logs each node's server\-log tail \(80
+      lines\) when the test has failed, before the t.TempDir data directory is removed. Checked with a throwaway
+      failing test \(deleted\).
+  Movement: none — not reproduced; test harness only\.
 - [ ] **testport/TestPort\_Recovery012Subtransactions — pg18\-primary\-goopg\-standby: function hs\_subxids is not unique; prepared xact\_012\_1 missing after promotion** \(AI\-20261209\-094030\-005; repro: `go test \-v \-run '^TestPort\_Recovery012Subtransactions$' \./internal/testport/`\)
   Kind: test
   Parent: none

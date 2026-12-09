@@ -282,6 +282,13 @@ func ColdStartPG(t testing.TB, src *Node, name string) *Node {
 }
 
 func (n *Node) cleanup() {
+	// A failed test logs each node's server-log tail before the data
+	// directory (a t.TempDir) is removed: the nightly batch keeps only the go
+	// test output, so without this a failure that does not reproduce leaves
+	// nothing to diagnose (AI-20261209-094030-004).
+	if n.t.Failed() {
+		n.t.Logf("tapnode %s (%s): test failed; server log tail:\n%s", n.name, n.flavor, n.logTail(80))
+	}
 	if !n.running {
 		return
 	}
