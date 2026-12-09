@@ -16582,6 +16582,28 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: M0149-0030
   - goopg always does WAL\_LOG \(CREATE\_WAL\_LOG \+ FPIs\). PG's FILE\_COPY strategy checkpoints, copies the template directory per tablespace and logs xl\_dbase\_create\_file\_copy\_rec \(CreateDatabaseUsingFileCopy\).
+  - 2026\-12\-09 recon \(selected via M0149\-0030 in file order; Path\-to\-TAP 033 missing\-directory ← 0030a ←
+    0030b, at most 3 links now that 0030c has landed\):
+    - postmaster/database\_ddl.go parses neither STRATEGY nor TABLESPACE. createdb always takes the WAL\_LOG\-like
+      route:
+      - createDatabasePhysicalDirectory copies the template0 catalog image;
+      - EncodeDbaseCreateWalLogPG\(oid, 1663\);
+      - walLogNewDatabaseCatalogFPIs and walLogRelmapForNewDatabase;
+      - copyTemplateTables re\-inserts the template's relations row by row, WAL\-logged.
+    - A faithful FILE\_COPY \(dbcommands.c CreateDatabaseUsingFileCopy\):
+      - checkpoint \(flush the template's buffers\);
+      - copydir base/<src> → base/<new> \(per tablespace\) and log xl\_dbase\_create\_file\_copy\_rec
+        \{db, tablespace, src\_db, src\_tablespace\} — the redo side already exists \(applyDbaseCreateFileCopy\);
+      - checkpoint again.
+    - goopg\-specific consequence: the copied directory already holds the template's catalog heap rows and relation
+      files. The new database's catalog must therefore be REGISTERED from its own heap \(the per\-database startup
+      reload, loadUserTablesFromHeap / loadUserIndexesFromHeap for the new dbOid\) instead of copyTemplateTables
+      re\-inserting rows; otherwise a standby that copied the directory would apply the rows twice. Relfilenodes stay
+      the template's, as in PG.
+    - Slice plan: \(1\) parse STRATEGY / TABLESPACE options; \(2\) FILE\_COPY path = checkpoint \+ copydir \+
+      record \+ heap reload, behind a test that a goopg standby and a PG 18.3 standby both see the new database's
+      tables; \(3\) 0030a puts the destination under the database's tablespace, giving 033's
+      `copy dir 1663/1 to 16384/16385`.
 - [x] **M0149-0030c — dbase\_redo of CREATE\_FILE\_COPY creates a missing tablespace directory like recovery\_create\_dbdir**
   Kind: impl
   Parent: M0149-0030
