@@ -173,9 +173,16 @@ func pgIndexKeyColumns(idx *catalog.Index) []*catalog.Column {
 		return nil
 	}
 	out := make([]*catalog.Column, 0, len(idx.Columns))
-	for _, name := range idx.Columns {
+	for i, name := range idx.Columns {
 		if name == "" {
-			return nil
+			// An expression key: its synthetic, expression-typed column in a
+			// cluster with expression_index_tuple_keys (M0148-0001c3a8).
+			col, _, ok := pgIndexExprKey(idx, i)
+			if !ok {
+				return nil
+			}
+			out = append(out, col)
+			continue
 		}
 		col := findColumnByName(idx.Table, name)
 		if col == nil {

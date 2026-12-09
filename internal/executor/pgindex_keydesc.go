@@ -276,13 +276,20 @@ func buildPGIndexKeyDesc(idx *catalog.Index) (*nbtree.PGIndexKeyDesc, error) {
 	}
 	attrs := make([]nbtree.PGKeyAttr, 0, len(idx.Columns))
 	for i, name := range idx.Columns {
+		var col *catalog.Column
 		if name == "" {
-			// Columns[i]=="" marks an expression key (ColExprs[i]); its output
-			// type is not recorded in the catalog, so nothing here can name a
-			// comparator for it.
-			return nil, fmt.Errorf("btree key descriptor: index %q key %d is an expression", idx.Name, i+1)
+			// Columns[i]=="" marks an expression key (ColExprs[i]). In a
+			// cluster with expression_index_tuple_keys it is typed by the
+			// expression's result, as PG's index pg_attribute row takes
+			// exprType (M0148-0001c3a8); elsewhere the index stays blob.
+			ec, _, ok := pgIndexExprKey(idx, i)
+			if !ok {
+				return nil, fmt.Errorf("btree key descriptor: index %q key %d is an expression", idx.Name, i+1)
+			}
+			col = ec
+		} else {
+			col = findColumnByName(idx.Table, name)
 		}
-		col := findColumnByName(idx.Table, name)
 		if col == nil {
 			return nil, fmt.Errorf("btree key descriptor: index %q key column %q not found on table %q", idx.Name, name, idx.Table.Name)
 		}

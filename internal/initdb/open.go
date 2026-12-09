@@ -22,6 +22,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/aio"
 	"github.com/goopg/goopg/internal/utils/activity"
@@ -384,6 +385,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		catalog.SetFixedLengthGeoTid(features[catalog.FixedLengthGeoTidFeature])
 		catalog.SetFixedLengthMoney(features[catalog.FixedLengthMoneyFeature])
 		catalog.SetFixedLengthAclItem(features[catalog.FixedLengthAclItemFeature])
+		catalog.SetExpressionIndexTupleKeys(features[catalog.ExpressionIndexTupleKeysFeature])
 	}
 	if err != nil {
 		return nil, fmt.Errorf("goopg: resolve %q: %w", opts.DataDir, err)
@@ -4709,6 +4711,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		nullsNotDistinct bool
 		hasPred          bool
 		predText         string
+		exprsText        string
 	}
 	byIndexRelid := make(map[uint32]recoveredIndex, len(indexRows))
 
@@ -4748,6 +4751,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 					nullsNotDistinct: row.IndNullsNotDistinct,
 					hasPred:          row.IndHasPred,
 					predText:         row.IndPred,
+					exprsText:        row.IndExprs,
 				}
 			}
 		}
@@ -4789,11 +4793,52 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		btreeMethodOID := catalog.AccessMethodOIDByName("btree")
 		colOpClasses := make([]string, 0, nKeyAtts)
 		colCollations := make([]string, 0, nKeyAtts)
-		for i, attnum := range pgIdx.indKey[:nKeyAtts] {
-			if attnum <= 0 || int(attnum) > len(tbl.Columns) {
+		// indkey 0 marks an expression key whose expression is the next
+		// entry of indexprs (as in PG's RelationGetIndexExpressions). Before
+		// M0148-0001c3a8 these were skipped, so a restart dropped an
+		// all-expression index and rebuilt (a, abs(b), c) as (a, c).
+		var exprKeys []executor.IndexExprKey
+		if pgIdx.exprsText != "" {
+			ek, err := executor.ParseIndexExprsText(pgIdx.exprsText, tbl)
+			if err != nil {
+				slog.Warn("index expressions not restored", "index", ir.name, "indexprs", pgIdx.exprsText, "err", err)
 				continue
 			}
-			col := tbl.Columns[attnum-1]
+			exprKeys = ek
+		}
+		var colExprs []*parser.Expr
+		var colExprStrings []string
+		nextExpr := 0
+		exprsBad := false
+		for i, attnum := range pgIdx.indKey[:nKeyAtts] {
+			var col catalog.Column
+			var exprKey *executor.IndexExprKey
+			if attnum == 0 {
+				if nextExpr >= len(exprKeys) {
+					exprsBad = true
+					break
+				}
+				exprKey = &exprKeys[nextExpr]
+				nextExpr++
+				col = catalog.Column{Type: catalog.Type{Name: exprKey.TypeName}}
+			} else if attnum < 0 || int(attnum) > len(tbl.Columns) {
+				continue
+			} else {
+				col = tbl.Columns[attnum-1]
+			}
+			if exprKey != nil || colExprs != nil {
+				for len(colExprs) < len(colNames) {
+					colExprs = append(colExprs, nil)
+					colExprStrings = append(colExprStrings, "")
+				}
+				if exprKey != nil {
+					colExprs = append(colExprs, exprKey.Expr)
+					colExprStrings = append(colExprStrings, exprKey.Text)
+				} else {
+					colExprs = append(colExprs, nil)
+					colExprStrings = append(colExprStrings, "")
+				}
+			}
 			colNames = append(colNames, col.Name)
 			var opt int16
 			if i < len(pgIdx.indOption) {
@@ -4820,10 +4865,22 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			// (ruleutils.c): print COLLATE only when indcollation differs from
 			// the column's collation.
 			collName := ""
-			if collOID != 0 && collOID != executor.IndexKeyColumnCollationOID(cat, tbl, col.Name) {
+			if exprKey != nil {
+				// buildUserPGIndexRow writes a nonzero indcollation for an
+				// expression key only for an explicit COLLATE.
+				collName = cat.ResolveIndexColumnCollationName(collOID)
+			} else if collOID != 0 && collOID != executor.IndexKeyColumnCollationOID(cat, tbl, col.Name) {
 				collName = cat.ResolveIndexColumnCollationName(collOID)
 			}
 			colCollations = append(colCollations, collName)
+		}
+		if exprsBad || nextExpr != len(exprKeys) {
+			slog.Warn("index expressions do not match indkey", "index", ir.name, "indexprs", pgIdx.exprsText)
+			continue
+		}
+		for len(colExprs) > 0 && len(colExprs) < len(colNames) {
+			colExprs = append(colExprs, nil)
+			colExprStrings = append(colExprStrings, "")
 		}
 		if len(colNames) == 0 {
 			continue
@@ -4852,6 +4909,12 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// ApplyIndexReloptions call just below (reads pg_class.reloptions
 		// text), not through this call.
 		cat.RegisterIndexDuringRecoveryForDB(nsDBOid, schema, ir.name, pgIdx.indRelid, colNames, pgIdx.isUnique, "btree", pgIdx.isPrimary, ir.oid, colDescending, colNullsFirst, pgIdx.hasPred, pgIdx.predText, includeColNames, colOpClasses, colCollations, 0, nil, pgIdx.nullsNotDistinct, ir.tablespace)
+		if colExprs != nil {
+			if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok && idx.ColExprs == nil {
+				idx.ColExprs = colExprs
+				idx.ColExprStrings = colExprStrings
+			}
+		}
 		// Restore fillfactor/deduplicate_items/fastupdate/gin_pending_list_limit/
 		// pages_per_range/autosummarize from the heap-persisted pg_class row —
 		// without this they silently revert to defaults across every restart

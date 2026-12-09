@@ -16814,6 +16814,16 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		var typeName string
 		if i < len(cols) && cols[i] != nil {
 			typeName = cols[i].Type.Name
+		} else if i < len(colExprs) && colExprs[i] != nil {
+			// An expression key's opclass is checked against the
+			// expression's type (ComputeIndexAttrs uses exprType), so
+			// `((f1 || f2) text_ops)` normalises like a text column.
+			// M0148-0001c3a8.
+			if pe, rerr := optimizer.ResolveIndexPredicate(colExprs[i], tbl); rerr == nil && pe != nil {
+				if rt, ok := optimizer.ExprResultType(pe); ok {
+					typeName = rt.Name
+				}
+			}
 		}
 		methodOID := catalog.AccessMethodOIDByName(idx.Method)
 		if named := o.ctx.Catalog.ResolveIndexColumnOpclassOID(opName, typeName, methodOID); named != 0 &&

@@ -9199,7 +9199,14 @@ func nndKeyColumnsEqual(idx *catalog.Index, cols []catalog.Column, oldRow, newRo
 func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row) string {
 	colNames := make([]string, 0, len(idx.Columns))
 	colVals := make([]string, 0, len(idx.Columns))
-	for _, idxCol := range idx.Columns {
+	for k, idxCol := range idx.Columns {
+		if idxCol == "" {
+			// Expression key (BuildIndexValueDescription). M0148-0001c3a8.
+			name, val := expressionKeyDetail(ctx, idx, k, row, "null")
+			colNames = append(colNames, name)
+			colVals = append(colVals, val)
+			continue
+		}
 		colNames = append(colNames, idxCol)
 		val := "null"
 		for i, col := range cols {
@@ -9950,7 +9957,14 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 func buildUniqueConstraintDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row) string {
 	colNames := make([]string, 0, len(idx.Columns))
 	colVals := make([]string, 0, len(idx.Columns))
-	for _, idxCol := range idx.Columns {
+	for k, idxCol := range idx.Columns {
+		if idxCol == "" {
+			// Expression key (BuildIndexValueDescription). M0148-0001c3a8.
+			name, val := expressionKeyDetail(ctx, idx, k, row, "")
+			colNames = append(colNames, name)
+			colVals = append(colVals, val)
+			continue
+		}
 		colNames = append(colNames, idxCol)
 		val := ""
 		for i, col := range cols {

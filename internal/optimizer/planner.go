@@ -15571,8 +15571,23 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, resolveTbl 
 				exprCtx.rtScope = scope
 				out.ArbiterExprs = make([]Expr, len(ords))
 				for i, o2 := range ords {
-					if o2 == -1 && i < len(oc.Target.Exprs) && oc.Target.Exprs[i] != nil {
-						resolved, rerr := resolveExpr(oc.Target.Exprs[i], exprCtx)
+					if o2 != -1 {
+						continue
+					}
+					// ords follows the arbiter index's key order, the
+					// inference target need not (`ON CONFLICT (lower(f),
+					// key)` infers an index on (key, lower(f))): evaluate
+					// the index's own key expression, as
+					// ExecCheckIndexConstraints does through FormIndexDatum.
+					// M0148-0001c3a8.
+					var src parser.Expr
+					if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
+						src = *idx.ColExprs[i]
+					} else if i < len(oc.Target.Exprs) && oc.Target.Exprs[i] != nil {
+						src = oc.Target.Exprs[i]
+					}
+					if src != nil {
+						resolved, rerr := resolveExpr(src, exprCtx)
 						if rerr != nil {
 							return nil, rerr
 						}

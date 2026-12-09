@@ -1,0 +1,198 @@
+package executor
+
+import (
+	"fmt"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// Expression key attributes in the tuple key format (M0148-0001c3a8).
+//
+// PostgreSQL stores an expression index like any other: FormIndexDatum
+// evaluates each key expression over the heap row and index_form_tuple stores
+// the results, NULL included, typed by the expression (the index's
+// pg_attribute row takes exprType). goopg's tuple-format funnels are written
+// in terms of one *catalog.Column per key attribute; an expression key gets a
+// synthetic column carrying the expression's result type, Ordinal -1 and no
+// name, which no table column lookup can match. Only clusters with the
+// expression_index_tuple_keys capability use it; elsewhere expression indexes
+// keep the blob format.
+
+// pgIndexExprKey resolves idx's key attribute i when it is an expression:
+// a synthetic column typed by the expression's result, and the expression
+// resolved against idx.Table. ok is false when the capability is off, the
+// attribute is a plain column, or the expression cannot be resolved or typed.
+func pgIndexExprKey(idx *catalog.Index, i int) (*catalog.Column, optimizer.Expr, bool) {
+	if !catalog.ExpressionIndexTupleKeys() || idx == nil || idx.Table == nil ||
+		i >= len(idx.Columns) || idx.Columns[i] != "" ||
+		i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
+		return nil, nil, false
+	}
+	e, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], idx.Table)
+	if err != nil || e == nil {
+		return nil, nil, false
+	}
+	t, ok := optimizer.ExprResultType(e)
+	if !ok || t.Name == "" {
+		return nil, nil, false
+	}
+	return &catalog.Column{Type: t, Ordinal: -1}, e, true
+}
+
+// indexHasExprKey reports whether any key attribute of idx is an expression.
+func indexHasExprKey(idx *catalog.Index) bool {
+	if idx == nil {
+		return false
+	}
+	for _, name := range idx.Columns {
+		if name == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// indexRowKeyValuesWithExprs is indexRowKeyValuesOpt for an index with
+// expression keys: plain key columns are projected exactly as there (enum
+// normalisation included), and each expression key is evaluated over the
+// row (FormIndexDatum). ok is false when a key cannot be produced, or is NULL
+// and keepNull is off — the projection's "no entry" answer. An error raised
+// by a key expression is returned, as FormIndexDatum's ereport aborts the
+// INSERT/UPDATE in PG; swallowing it would leave the row out of the index.
+func (ctx *Context) indexRowKeyValuesWithExprs(idx *catalog.Index, cols []catalog.Column, row Row, keepNull bool) ([]*catalog.Column, []Datum, bool, error) {
+	keyCols := make([]*catalog.Column, 0, len(idx.Columns))
+	vals := make([]Datum, 0, len(idx.Columns))
+	for i, name := range idx.Columns {
+		if name != "" {
+			one := &catalog.Index{Columns: []string{name}}
+			kc, kv, ok := indexRowKeyValuesOpt(one, cols, row, keepNull, ctx.Catalog)
+			if !ok || len(kc) != 1 {
+				return nil, nil, false, nil
+			}
+			keyCols = append(keyCols, kc[0])
+			vals = append(vals, kv[0])
+			continue
+		}
+		col, e, ok := pgIndexExprKey(idx, i)
+		if !ok {
+			return nil, nil, false, nil
+		}
+		v, err := evalExpr(e, row, ctx)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if v.IsNull() && !keepNull {
+			return nil, nil, false, nil
+		}
+		keyCols = append(keyCols, col)
+		vals = append(vals, v)
+	}
+	return keyCols, vals, true, nil
+}
+
+// expressionKeyDetail renders expression key k of idx for a 23505 DETAIL as
+// BuildIndexValueDescription does: the column text pg_get_indexdef_columns
+// prints and the expression's value for row (nullText when it is NULL or
+// cannot be evaluated). It does not depend on the key storage format.
+func expressionKeyDetail(ctx *Context, idx *catalog.Index, k int, row Row, nullText string) (string, string) {
+	name := prettyIndexColumn(catalog.BuildIndexDefColumn(idx, k+1))
+	if k >= len(idx.ColExprs) || idx.ColExprs[k] == nil || idx.Table == nil {
+		return name, nullText
+	}
+	e, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[k], idx.Table)
+	if err != nil || e == nil {
+		return name, nullText
+	}
+	t, ok := optimizer.ExprResultType(e)
+	if !ok {
+		return name, nullText
+	}
+	v, err := evalExpr(e, row, ctx)
+	if err != nil || v.IsNull() {
+		return name, nullText
+	}
+	return name, detailValueText(ctx, t, v)
+}
+
+// IndexExprKey is one expression key restored from pg_index.indexprs.
+type IndexExprKey struct {
+	Expr     *parser.Expr
+	Text     string // ColExprStrings form (defaultExprToSQL)
+	TypeName string // result type name over the owning table, "" if unresolved
+}
+
+// ParseIndexExprsText splits a heap-persisted indexprs text (IndexExprsText:
+// the expression keys' SQL joined by ", ") back into its expressions, typed
+// over tbl, so restart can restore an expression index's keys instead of
+// dropping them. M0148-0001c3a8.
+func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error) {
+	stmts, err := parser.Parse("SELECT " + text)
+	if err != nil {
+		return nil, err
+	}
+	if len(stmts) != 1 {
+		return nil, fmt.Errorf("indexprs: %d statements", len(stmts))
+	}
+	sel, ok := stmts[0].(*parser.SelectStmt)
+	if !ok || len(sel.Targets) == 0 {
+		return nil, fmt.Errorf("indexprs: not an expression list")
+	}
+	out := make([]IndexExprKey, 0, len(sel.Targets))
+	for _, t := range sel.Targets {
+		e := t.Expr
+		k := IndexExprKey{Expr: &e, Text: defaultExprToSQL(e)}
+		if tbl != nil {
+			if pe, err := optimizer.ResolveIndexPredicate(e, tbl); err == nil && pe != nil {
+				if rt, ok := optimizer.ExprResultType(pe); ok {
+					k.TypeName = rt.Name
+				}
+			}
+		}
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+// prettyIndexColumn turns pg_get_indexdef's column text into the pretty form
+// BuildIndexValueDescription prints (pg_get_indexdef_columns_extended with
+// PRETTYFLAG_PAREN): the non-pretty deparse already parenthesises an operator
+// expression, and the column wrap adds a second pair, `((f1 || f2))`, where
+// the pretty form keeps one, `(f1 || f2)`. Only that redundant outer pair is
+// dropped; a function-call key has none.
+func prettyIndexColumn(s string) string {
+	if len(s) >= 4 && s[0] == '(' && s[1] == '(' &&
+		matchingParen(s, 0) == len(s)-1 && matchingParen(s, 1) == len(s)-2 {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+// matchingParen returns the index of the ')' closing the '(' at open, or -1.
+// Quoted literals and identifiers are skipped.
+func matchingParen(s string, open int) int {
+	depth := 0
+	var quote byte
+	for i := open; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}

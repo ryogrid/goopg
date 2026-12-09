@@ -210,7 +210,7 @@ func defaultGoopgFeatures() []byte {
 		storage.VMWALLoggedFeature + "\n" + clogCompleteHistoryFeature + "\n" +
 		PostgresCatalogsAtBase5Feature + "\n" + Template1AtBase1Feature + "\n" +
 		catalog.FixedLengthGeoTidFeature + "\n" + catalog.FixedLengthMoneyFeature + "\n" +
-		catalog.FixedLengthAclItemFeature + "\n")
+		catalog.FixedLengthAclItemFeature + "\n" + catalog.ExpressionIndexTupleKeysFeature + "\n")
 }
 
 // clogCompleteHistoryFeature says this binary's initdb created the cluster:

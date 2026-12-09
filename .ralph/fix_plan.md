@@ -20672,6 +20672,52 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
         expression indexes, alone, before and after.
       - Value fingerprints \(indexKeyFingerprint, indexKeyColumnsChanged, SSI hash\) stay on the blob encoding,
         as their comments require.
+  - 2026\-12\-09 SLICE 1 LANDED \(design 0148\-0001c3a8\-expression\-index\-tuple\-keys.md\):
+    - Done:
+      - the `expression_index_tuple_keys` capability; synthetic exprType key columns;
+      - FormIndexDatum evaluation on insert, build and the arbiter key;
+      - arbiter expressions taken in index key order \(were in inference order, so the blob path skipped
+        the check\);
+      - the default opclass on an expression normalised by its type;
+      - 23505 DETAIL for expression keys;
+      - the restart reload restoring expression keys \(indkey 0 was skipped: an all\-expression index
+        vanished at restart, a mixed one reloaded short\).
+    - Witness: the no\-default `Append` of `Index Scan using mcrparted*_a_abs_c_idx` and its Backward
+      form now match PG.
+    - Measured alone vs HEAD the same day:
+      - better: inherit 622→604, create\_index 636→634, partition\_prune 1674→1672, expressions 45→44;
+      - unchanged: insert\_conflict 112, alter\_table 614, btree\_index 90, collate 152;
+      - worse: indexing 234→237, the exposed CIC gap, filed as M0148\-0001c3a8a.
+    - Next \(slice 3, planner\):
+      - inherit's Merge Append of the a\_abs\_c index scans when mcrparted\_def exists;
+      - the mixed Append \+ Merge Append \(mcrparted5 sub\-partitioned\);
+      - `select a, abs\(b\) from mcrparted order by a, abs\(b\), c`;
+      - a plain table's `ORDER BY a, abs\(b\), c` plans `Incremental Sort \(Presorted Key: a\)` over the
+        index where PG uses the index order. The expression\-column pathkeys in the index path builder stop
+        at the expression.
+    - Then: expression index quals \(`where lower\(k\) = …` plans no index path\).
+- [ ] **M0148-0001c3a8a — a failed CREATE INDEX CONCURRENTLY leaves an INVALID index**.
+  Kind: impl
+  Parent: M0148-0001c3a8
+  Found 2026-12-09 by c3a8 slice 1.
+  - PG's concurrent build commits the catalog entry first, so an error in the build phase leaves the index
+    with indisvalid = false. A later `create index` on the partitioned parent attaches that invalid index
+    and is itself invalid.
+  - goopg drops the index on a build error.
+  - Witness: regress indexing `parted_isvalid_idx_11 ((a/b))` over a row with b = 0. PG lists 6 rows with
+    the invalid chain; goopg errors `division by zero` twice and lists none. c3a8 exposed it: HEAD's blob
+    build swallowed the error.
+- [ ] **M0148-0001c3a8b — index maintenance swallows key-expression errors; `textcat` missing**.
+  Kind: impl
+  Parent: M0148-0001c3a8
+  Found 2026-12-09 by c3a8 slice 1.
+  - maintainUniqueIndexesForInsert \(operators\_storage.go\) and the upsert siblings
+    \(operators\_upsert.go\) `continue` when the index key cannot be built. An expression that raises
+    \(`create index on z \(\(a/b\)\)`, insert b = 0\) silently leaves the row out of the index, where
+    PG's FormIndexDatum aborts the INSERT.
+  - `textcat\(text, text\)` is not a goopg function, so create\_index's
+    `func_index_heap \(textcat\(f1,f2\)\)` builds an index that enforces nothing. PG raises
+    `Key \(textcat\(f1, f2\)\)=\(ABCDEF\) already exists.`
 - [ ] **M0148-0001c3a7 — system catalogs plan as a bare `Result`: no
   heap or index scan paths**.
   Kind: impl
