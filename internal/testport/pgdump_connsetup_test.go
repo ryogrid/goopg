@@ -11399,8 +11399,11 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// runSQLSimple call above). subenabled is unconditionally dumped as
 		// `false` by real pg_dump outside binary-upgrade mode, so `WITH (...)`
 		// never carries an `enabled = ...` clause here regardless of the
-		// subscription's actual enabled state.
-		subStmt := "CREATE SUBSCRIPTION goopg_sub1 CONNECTION 'host=localhost port=5432 dbname=goopg_remote' PUBLICATION goopg_pub1 WITH (connect = false, slot_name = 'goopg_sub1', streaming = off, synchronous_commit = local);"
+		// subscription's actual enabled state. PG 18.3's pg_dump prints
+		// `streaming = parallel` (CREATE SUBSCRIPTION's default) and no
+		// synchronous_commit clause (subsynccommit is the default "off");
+		// verified against a scratch PG 18.3 with the same statements.
+		subStmt := "CREATE SUBSCRIPTION goopg_sub1 CONNECTION 'host=localhost port=5432 dbname=goopg_remote' PUBLICATION goopg_pub1 WITH (connect = false, slot_name = 'goopg_sub1', streaming = parallel);"
 		if !strings.Contains(res.Stdout, subStmt) {
 			t.Errorf("pg_dump dropped the CREATE SUBSCRIPTION round-trip (slice-423); missing %q\n  full stdout=%q", subStmt, res.Stdout)
 		}

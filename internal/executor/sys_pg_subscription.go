@@ -69,6 +69,7 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 		stream = sub.Streaming
 	}
 	twoPhase := sub.TwoPhase()
+	syncCommit := NewStringDatum(sub.SubSyncCommit())
 	origin := "any" // LOGICALREP_ORIGIN_ANY
 	if sub.Origin != "" {
 		origin = sub.Origin
@@ -89,7 +90,7 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 		NewBoolDatum(false),           // subfailover
 		NewStringDatum(sub.Conninfo),  // subconninfo
 		slot,                          // subslotname (NULL when unset)
-		NewStringDatum("off"),         // subsynccommit
+		syncCommit,                    // subsynccommit
 		NewStringDatum(formatTextArray(sub.Publications)), // subpublications text[]
 		NewStringDatum(origin),                            // suborigin
 	}

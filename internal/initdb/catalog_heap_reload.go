@@ -1807,6 +1807,7 @@ func reloadSubscriptionsFromHeap(mgr *storage.Manager, pubsub *catalog.PubSub, c
 				Publications: executor.ParseTextArrayLiteral(decoded[16].StringValue()),
 				Origin:       reloadSubOrigin(decoded),
 				Streaming:    decoded[7].StringValue(),
+				SyncCommit:   decoded[15].StringValue(), // subsynccommit
 				// subtwophasestate (M0149-0068b).
 				TwoPhaseState: decoded[8].StringValue(),
 			}, false, nil

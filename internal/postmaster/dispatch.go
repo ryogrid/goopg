@@ -3638,7 +3638,7 @@ func subscriptionRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
 			"f",   // subfailover (upstream default)
 			sub.Conninfo,
 			sub.SlotName,
-			"local", // subsynccommit
+			sub.SubSyncCommit(), // subsynccommit
 			formatStringList(sub.Publications),
 		})
 	}

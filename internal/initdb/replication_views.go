@@ -743,7 +743,7 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 				"f",   // subfailover (upstream default)
 				sub.Conninfo,
 				sub.SlotName,
-				"local", // subsynccommit
+				sub.SubSyncCommit(), // subsynccommit
 				formatStringList(sub.Publications),
 			})
 		}

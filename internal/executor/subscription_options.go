@@ -70,7 +70,10 @@ type subOpts struct {
 	runAsOwner       bool
 	failover         bool
 	origin           string
-	specified        map[string]bool
+	// synchronousCommit is subsynccommit: the value as given, "off" by
+	// default (subscriptioncmds.c:637-639).
+	synchronousCommit string
+	specified         map[string]bool
 }
 
 // createSubscriptionSupportedOpts is upstream's `supported_opts` for
@@ -296,6 +299,8 @@ func parseSubscriptionOptions(with map[string]string, pos int) (*subOpts, error)
 			// in PGC_S_TEST mode (subscriptioncmds.c:229-231). goopg's GUC
 			// registry is not reachable from the DDL operator, so the value is
 			// accepted unvalidated here — ledgered, not silently intended.
+			// It is stored as given (opts->synchronous_commit).
+			opts.synchronousCommit = val
 		}
 	}
 

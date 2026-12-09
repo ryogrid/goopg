@@ -360,6 +360,11 @@ func TestPgSubscriptionViewRendersRows(t *testing.T) {
 	if row[17] != "{p1}" {
 		t.Errorf("subpublications=%q want {p1}", row[17])
 	}
+	// subsynccommit defaults to "off" (subscriptioncmds.c CreateSubscription);
+	// it was a hard-coded "local" here while the heap row said "off".
+	if row[16] != "off" {
+		t.Errorf("subsynccommit=%q want off", row[16])
+	}
 	none := byName["s2"]
 	if none == nil {
 		t.Fatalf("no row for s2: %v", rows)

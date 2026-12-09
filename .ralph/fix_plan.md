@@ -1946,7 +1946,7 @@ heuristic stays live.)
       past ref\_before. 3/3 PASS. Mutation check: a CREATE TYPE / DROP TYPE pair inside the DROP step \(burns OIDs,
       creates no file\) fails it \(16394, want 16391\).
   Movement: none — test\-only \(stale expectation\)\.
-- [ ] **testport/TestPort\_PgDumpConnectionSetup\-nightly\-reopen\-20261209 — DU\-002 round\-trip restore: schema "grant\_sch" already exists** \(AI\-20261209\-094030\-003; repro: `go test \-v \-run '^TestPort\_PgDumpConnectionSetup$' \./internal/testport/`\)
+- [x] **testport/TestPort\_PgDumpConnectionSetup\-nightly\-reopen\-20261209 — DU\-002 round\-trip restore: schema "grant\_sch" already exists** \(AI\-20261209\-094030\-003; repro: `go test \-v \-run '^TestPort\_PgDumpConnectionSetup$' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
@@ -1954,6 +1954,20 @@ heuristic stays live.)
     re\-run the repro on an idle host before treating it as a defect.
   - Reopen: the checked entry for this test \(AI\-20261103\-004134\-003, view bodies\) did not hold or this is a new
     failure in it. Compare also with the open M0149\-0107 on the same test \(a different pin\).
+  - 2026\-12\-09 DONE. Fails at HEAD 28540aa2e on an idle host. The DU\-002 line is a logged, expected gap; the real
+    failure was the pinned CREATE SUBSCRIPTION line \(slice 423\), which differed from PG 18.3 in two places:
+    - `streaming = off` was a stale pin \(M0149\-0107; CREATE SUBSCRIPTION defaults to parallel since M0149\-0063b,
+      as in PG 18\).
+    - `synchronous_commit = local` was an engine bug: the heap row stored `off` but both virtual\-view row builders
+      hard\-coded `local`, so pg\_dump printed a clause PG omits. goopg now stores the option
+      \(catalog.Subscription.SyncCommit; CREATE default `off`, ALTER SET updates it, heap row and reload carry it\) and
+      both builders read it.
+    - Scratch PG 18.3 vs goopg: same statements \(remote\_apply, default, ALTER SET local, restart on goopg\) give
+      identical pg\_subscription.subsynccommit and pg\_dump lines. TestPort\_PgDumpConnectionSetup and
+      TestPgSubscriptionViewRendersRows \(new subsynccommit assertion\) PASS.
+    - Ledgered: the apply worker does not run with the subscription's synchronous\_commit, and the value is not
+      validated against the GUC.
+  Movement: none — correctness fix — no plan instrument \(pg\_dump output\)\.
 - [ ] **testport/TestPort\_Recovery001StreamRepFull — pg18\-primary\-goopg\-standbys: the standbys' expected\-error INSERT check failed** \(AI\-20261209\-094030\-004; repro: `go test \-v \-run '^TestPort\_Recovery001StreamRepFull$' \./internal/testport/`\)
   Kind: test
   Parent: none
@@ -17115,11 +17129,14 @@ verify each at HEAD when the task starts.
   Movement: none — client-visible error fields — no plan instrument
   Parent: none
   - `printf '1\\n' | psql -c "COPY a FROM STDIN"` on a table already holding key 1 → goopg sends only `ERROR: duplicate key value violates unique constraint "a_pkey"`; PG 18.3 adds `DETAIL: Key (i)=(1) already exists.` and `CONTEXT: COPY a, line 1`. The same applies to every COPY FROM row error \(NOT NULL, CHECK\). internal/postmaster/copy.go writes `writeQueryError(w, execErrCode(perr), execErrMsg(perr))`, which drops ExecError.Detail / Hint / Context; storeCopyRow's errors carry no copyContext\(\).
-- [ ] **M0149-0107 — TestPort\_PgDumpConnectionSetup pins `streaming = off` for a default subscription** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
+- [x] **M0149-0107 — TestPort\_PgDumpConnectionSetup pins `streaming = off` for a default subscription** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
   Kind: impl
   Movement: none — test pin — no plan instrument
   Parent: none
   - The test fails at HEAD 39783c8d5 too \(verified in a clean worktree\). Since M0149\-0063b, CREATE SUBSCRIPTION defaults to streaming = parallel, as PG 18 does, and pg\_dump then prints `streaming = parallel` \(dumpSubscription\). Re\-pin the expected statement at internal/testport/pgdump\_connsetup\_test.go:11402 after checking PG 18.3's dump of the same subscription.
+  - 2026\-12\-09 DONE with the PgDumpConnectionSetup nightly reopen \(AI\-20261209\-094030\-003\): the pin is now PG
+    18.3's `streaming = parallel` and no synchronous\_commit clause.
+  Movement: none — test pin — no plan instrument\.
 - [ ] **M0149-0108 — regress copydml fails at HEAD: a COPY \(DML RETURNING\) TO stdout row comes after the AFTER ROW trigger's NOTICE** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
   Kind: impl
   Movement: regress — copydml pass→failed at HEAD 39783c8d5 \(3/116\)

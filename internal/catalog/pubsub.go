@@ -124,6 +124,11 @@ type Subscription struct {
 	// subscription restored from a heap row written before the field
 	// existed). M0149-0063b.
 	Streaming string
+	// SyncCommit is pg_subscription.subsynccommit: the WITH (synchronous_commit
+	// = ...) value as given, "off" by default (subscriptioncmds.c
+	// CreateSubscription); "" reads as "off" (a subscription restored from a
+	// heap row written before the field existed).
+	SyncCommit string
 	// TwoPhaseState is pg_subscription.subtwophasestate: "d" (disabled),
 	// "p" (pending: two_phase requested, enabled once every table is
 	// synced) or "e" (enabled). Empty reads as "d". M0149-0068b.
@@ -795,6 +800,28 @@ func (p *PubSub) SetSubscriptionStreaming(name, mode string, dbOid ...uint32) er
 	}
 	sub.Streaming = mode
 	return nil
+}
+
+// SetSubscriptionSyncCommit sets pg_subscription.subsynccommit. Returns
+// ErrSubscriptionNotFound when the subscription does not exist.
+func (p *PubSub) SetSubscriptionSyncCommit(name, value string, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.SyncCommit = value
+	return nil
+}
+
+// SubSyncCommit is pg_subscription.subsynccommit for sub: its stored value,
+// or "off", CreateSubscription's default, when none is stored.
+func (s *Subscription) SubSyncCommit() string {
+	if s.SyncCommit == "" {
+		return "off"
+	}
+	return s.SyncCommit
 }
 
 // SetSubscriptionTwoPhaseState sets pg_subscription.subtwophasestate ("d",

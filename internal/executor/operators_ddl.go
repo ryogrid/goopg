@@ -1555,6 +1555,15 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 	if serr := o.ctx.PubSub.SetSubscriptionStreaming(s.Name, opts.streaming, subDBOid); serr == nil {
 		sub.Streaming = opts.streaming
 	}
+	// subsynccommit (WITH (synchronous_commit = ...), default "off";
+	// subscriptioncmds.c:637-639).
+	syncCommit := opts.synchronousCommit
+	if syncCommit == "" {
+		syncCommit = "off"
+	}
+	if serr := o.ctx.PubSub.SetSubscriptionSyncCommit(s.Name, syncCommit, subDBOid); serr == nil {
+		sub.SyncCommit = syncCommit
+	}
 	if opts.twoPhase {
 		// WITH (two_phase = true): subtwophasestate pending, enabled by the
 		// apply worker once every table is synced (CreateSubscription).
@@ -2561,6 +2570,18 @@ func (o *ddlOp) execAlterSubscriptionSet(s *parser.AlterSubscriptionSetStmt) err
 			return merr
 		}
 		if serr := o.ctx.PubSub.SetSubscriptionStreaming(s.Name, mode, subDBOid); serr != nil {
+			return &ExecError{Code: "42704", Pos: s.Pos(), Message: serr.Error()}
+		}
+		if cur, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
+			if herr := syncSubscriptionRow(o.ctx, cur.OID, cur); herr != nil {
+				return fmt.Errorf("pg_subscription heap write: %w", herr)
+			}
+		}
+	}
+	if v, ok := s.Options["synchronous_commit"]; ok {
+		// subsynccommit (AlterSubscription's SUBOPT_SYNCHRONOUS_COMMIT): the
+		// value as given.
+		if serr := o.ctx.PubSub.SetSubscriptionSyncCommit(s.Name, v, subDBOid); serr != nil {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: serr.Error()}
 		}
 		if cur, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
