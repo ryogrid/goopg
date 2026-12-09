@@ -1985,13 +1985,28 @@ heuristic stays live.)
       lines\) when the test has failed, before the t.TempDir data directory is removed. Checked with a throwaway
       failing test \(deleted\).
   Movement: none — not reproduced; test harness only\.
-- [ ] **testport/TestPort\_Recovery012Subtransactions — pg18\-primary\-goopg\-standby: function hs\_subxids is not unique; prepared xact\_012\_1 missing after promotion** \(AI\-20261209\-094030\-005; repro: `go test \-v \-run '^TestPort\_Recovery012Subtransactions$' \./internal/testport/`\)
+- [x] **testport/TestPort\_Recovery012Subtransactions — pg18\-primary\-goopg\-standby: function hs\_subxids is not unique; prepared xact\_012\_1 missing after promotion** \(AI\-20261209\-094030\-005; repro: `go test \-v \-run '^TestPort\_Recovery012Subtransactions$' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
     reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
     re\-run the repro on an idle host before treating it as a defect.
   - Compare with the open M0149\-0123 \(recovery 012 and 018 fail\).
+  - 2026\-12\-09 DONE. Reproduced at HEAD a306ee615 \(deterministic, idle host\); same failure as M0149\-0123's 012 half.
+    - Cause 1: routine signature keys compared argument type names as spelled. The goopg standby registered the PG
+      primary's hs\_subxids from its pg\_proc row with types named by OID \(`int4`, pgProcRowRoutine\); after promotion
+      CREATE OR REPLACE hs\_subxids\(integer\) keyed `\(integer\)`, missed it, and registered a second routine
+      \(16388\), so the next call failed "function hs\_subxids is not unique" and the PREPARE never happened. Fix:
+      Routine.Signature\(\) keys builtin types by their canonical name \(signatureTypeName: integer/int/int4 → int4,
+      double precision → float8, ...; user types and `char` unchanged\), as PG keys proargtypes by OID. Pure goopg had
+      the same bug: CREATE FUNCTION f\(int4\) then CREATE OR REPLACE f\(integer\) made two routines.
+    - Cause 2, exposed once the replace found the routine: goopg's pg\_proc\_proname\_args\_nsp\_index insert was held out
+      of the cstring\-key conversion \(insertCanonicalSysBtreeLeaf, waiting on M0149\-0015f\), so on a node whose index
+      PG built the new row version got a NameData\-layout key PG could not find: after the next promotion PG said
+      "function hs\_subxids\(integer\) does not exist". The index now converts like the others.
+    - TestPort\_Recovery012Subtransactions 3/3 pairings, twice; TestRoutineSignatureKeysBuiltinAliasesAlike \(mutation
+      check: without the canonical names it fails\).
+  Movement: yes — tap 012\_subtransactions pg18\-primary\-goopg\-standby fail→pass \(3/3 pairings\)\.
 - [ ] **testport/TestPort\_RoutinesArePerDatabase — restart 1: server exited early** \(AI\-20261209\-094030\-006; repro: `go test \-v \-run '^TestPort\_RoutinesArePerDatabase$' \./internal/testport/`\)
   Kind: test
   Parent: none
@@ -16028,7 +16043,7 @@ verify each at HEAD when the task starts.
   - Movement: 012 goopg\-primary/PG\-standby 2 not\-ok → 0; 012 3/3 pairings; R\-012 `port`, env gate removed.
   - Regress, same build vs HEAD worktree: create\_function\_sql 39→39, create\_procedure 28→28 \(inventory said 33\);
     reloptions 28, polymorphism 683, rangefuncs 796, stats\_ext 432 all equal to the inventory.
-- [ ] **M0149-0015f — CREATE OR REPLACE FUNCTION panics on a node promoted from a PG backup**
+- [x] **M0149-0015f — CREATE OR REPLACE FUNCTION panics on a node promoted from a PG backup**
   Kind: impl
   Parent: M0149-0015
   Update 2026\-11\-24 \(0016e\): truncated pivots \(0016f\) and cstring keys \(0016e\) are handled now. Converting
@@ -16042,6 +16057,10 @@ verify each at HEAD when the task starts.
   truncated\-attribute semantics: compare only BTreeTupleGetNAtts attributes; missing ones are minus infinity. Seen in
   012's pg18\-primary pairing \(the error is ignored, so the test passes\). Reproduce: PG primary creates a function;
   promote the goopg standby; CREATE OR REPLACE it.
+  - 2026\-12\-09 DONE with AI\-20261209\-094030\-005: CREATE OR REPLACE now finds the PG\-created function \(signature
+    keys canonicalise builtin type names\), and pg\_proc\_proname\_args\_nsp\_index takes the cstring\-key conversion.
+    012's pg18\-primary pairing passes.
+  Movement: yes — tap 012\_subtransactions pg18\-primary\-goopg\-standby fail→pass\.
 - [ ] **M0149-0015g — create\_function\_sql is recorded `pass` but fails 39/761 at HEAD**
   Kind: test
   Parent: M0149-0015
@@ -17244,6 +17263,8 @@ verify each at HEAD when the task starts.
   Movement: none — filed only
   Parent: none
   - Same failures at a207ebb9b and 0ea86111b. 012, pg18-primary-goopg-standby: after promotion "function hs\_subxids is not unique", then "prepared transaction with identifier xact\_012\_1 does not exist". M0149-0015 is marked done, so this is a regression. 018, minimal and replica: "duplicate key value violates unique constraint ins\_trunc\_pkey" \(M0149-0006 is still open\). Start by bisecting both.
+  - 2026\-12\-09: the 012 half is fixed \(AI\-20261209\-094030\-005: routine signature keys and the pg\_proc name
+    index; 012 passes 3/3 pairings\). The 018 half \(duplicate key on ins\_trunc\_pkey\) remains; M0149\-0006 owns it.
 - [ ] **M0149-0127 — SQL decoding loses the changes of a transaction that is open when it runs** \(filed 2026-12-01 by M0149-0083a; S2 — logical decoding loses data, reproduced\)
   Kind: impl
   Movement: none — logical decoding — no plan instrument

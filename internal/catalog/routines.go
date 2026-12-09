@@ -192,9 +192,38 @@ func (r *Routine) Signature() string {
 		if mode == "o" {
 			continue
 		}
-		parts = append(parts, strings.ToLower(t.Name))
+		parts = append(parts, signatureTypeName(t.Name))
 	}
 	return "(" + strings.Join(parts, ",") + ")"
+}
+
+// signatureTypeName is an argument type's spelling in a signature key: a
+// builtin type under any of its names keys the same way (integer, int and
+// int4 are one type, as PG's proargtypes stores the OID), so CREATE OR
+// REPLACE f(integer) finds a routine registered as f(int4) — a PG 18.3
+// primary's pg_proc row replayed on a goopg standby names its types by OID
+// (pgProcRowRoutine). Names that are not builtin types (user types) keep
+// their lowercased spelling. `char` is left alone: unquoted it is bpchar,
+// quoted it is the one-byte "char", and the name alone cannot tell them
+// apart. AI-20261209-094030-005 / M0149-0123.
+func signatureTypeName(name string) string {
+	lower := strings.ToLower(name)
+	base, suffix := lower, ""
+	if strings.HasSuffix(base, "[]") {
+		base, suffix = strings.TrimSuffix(base, "[]"), "[]"
+	}
+	if base == "char" {
+		return lower
+	}
+	oid := TypeNameToOID(base)
+	if oid == OIDText && base != "text" {
+		return lower
+	}
+	canon := OIDToTypeName(oid)
+	if canon == "text" && oid != OIDText {
+		return lower
+	}
+	return canon + suffix
 }
 
 // Routines is the process-wide routine registry. Guarded by a

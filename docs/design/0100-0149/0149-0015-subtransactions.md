@@ -58,6 +58,24 @@ Upstream: `postgres/src/test/recovery/t/012_subtransactions.pl`; walsender.c `Wa
 - Test: `TestE2E_OldPrimaryRejoinsAfterPromotion`, two role swaps, all\-goopg and goopg primary over a PG 18.3
   standby.
 
+## 0015f — replacing a function a PG primary created \(2026\-12\-09, AI\-20261209\-094030\-005\)
+
+- 012's PG\-primary pairing promotes the goopg standby, which then runs CREATE OR REPLACE hs\_subxids\(integer\) on a
+  function the PG primary created. Two gaps made that fail, and a later swap back to PG then lost the function:
+  - **Signature keys.** The routine registry keys a routine by database, schema, name and argument type names. The
+    replayed PG row names its types by OID \(`int4`, pgProcRowRoutine\); the parser keeps the spelling \(`integer`\). The
+    replace missed the routine and registered a second one, and the next call failed "function hs\_subxids is not
+    unique". `Routine.Signature\(\)` now spells a builtin type by its canonical name \(signatureTypeName, through
+    TypeNameToOID/OIDToTypeName\), as PG compares proargtypes by OID. User types keep their names; `char` is left as
+    written because the name alone cannot tell bpchar from the one\-byte "char".
+  - **pg\_proc\_proname\_args\_nsp\_index.** On a node whose catalog indexes PG built, name keys are cstrings
+    \(name\_ops\). insertCanonicalSysBtreeLeaf converts goopg's NameData tuples for those indexes, but held 2691 out
+    until the replace worked. Without the conversion the new row version was invisible to PG's name lookup: after the
+    next promotion PG reported "function hs\_subxids\(integer\) does not exist" although the heap and the oid index had
+    the row.
+- Test: TestRoutineSignatureKeysBuiltinAliasesAlike; TestPort\_Recovery012Subtransactions passes in all three
+  pairings.
+
 ## 0015a — durable two\-phase commit on a goopg primary
 
 Slices:
