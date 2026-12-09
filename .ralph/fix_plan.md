@@ -20726,6 +20726,15 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
       `Append → … Index Scan …, Merge Append \(mcrparted5a, mcrparted5\_def\)`;
     - after dropping mcrparted5\_def, `select a, abs\(b\) …`: PG flattens into one Append of 6 Index Scans.
     - goopg plans Sort over Append of Seq Scans for both.
+  - 2026\-12\-09 SLICE 1 LANDED \(design 0148\-0001c3a8 section "M0148\-0001c3a8c slice 1"\):
+    - addOrderedPartitionAppendPaths flattens a single\-leaf sub\-partitioned member, as
+      accumulate\_append\_subpath does. It orders by the top\-level partition's own bound \(partitionCommonAncestor,
+      topPartitionOf, ownPartitionBound\).
+    - The flattened witness now matches PG. Movement: regress inherit 594→585, no new mismatch line; partition\_prune,
+      partition\_join, partition\_aggregate, aggregates, union, select\_distinct and incremental\_sort unchanged.
+    - Next \(slice 2\): the mixed Append \+ nested Merge Append when the sub\-partitioned member has a default. This
+      needs a Merge Append node as an Append child, with its own Sort Key rendering \(mcrparted\_7 aliases\), in
+      orderedpartitionappend.go, or a nested\-appendrel scheme so addOrderedAppendRelChildPath can recurse.
 - [x] **M0148-0001c3a8a — a failed CREATE INDEX CONCURRENTLY leaves an INVALID index**.
   Kind: impl
   Parent: M0148-0001c3a8

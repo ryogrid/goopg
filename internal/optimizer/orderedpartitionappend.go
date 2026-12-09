@@ -70,13 +70,34 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 		}
 		members = append(members, partitionMember{root: m, scan: sc})
 	}
-	parent := partitionParentOf(cat, members[0].scan.Table)
+	// The queried (root) table is every leaf's topmost partitioned ancestor.
+	// A sub-partitioned member whose partitions are ordered trivially — one
+	// leaf — is flattened into the root's ordered Append, as
+	// accumulate_append_subpath pulls an ordered child Append's subpaths up
+	// (M0148-0001c3a8c). Each leaf is ordered by its top-level partition's
+	// bound in the root. A sub-partitioned member with more than one leaf
+	// would need its own Merge Append under the Append: not taken.
+	leaves := make([]*catalog.Table, len(members))
+	for i, m := range members {
+		leaves[i] = m.scan.Table
+	}
+	parent := partitionCommonAncestor(cat, leaves)
 	if parent == nil || !strings.EqualFold(parent.PartitionMethod, "RANGE") || len(parent.PartitionKey) == 0 {
 		return
 	}
-	for _, m := range members {
-		if m.scan.Table.PartitionParentOID != members[0].scan.Table.PartitionParentOID {
-			return // a multi-level hierarchy: not taken
+	tops := make([]*catalog.Table, len(members))
+	perTop := map[uint32]int{}
+	for i, m := range members {
+		t := topPartitionOf(cat, m.scan.Table, parent.OID)
+		if t == nil {
+			return
+		}
+		tops[i] = t
+		perTop[t.OID]++
+	}
+	for _, t := range tops {
+		if t.PartitionMethod != "" && perTop[t.OID] != 1 {
+			return
 		}
 	}
 
@@ -112,9 +133,10 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 	type memberPlan struct {
 		member partitionMember
 		idx    *catalog.Index
+		top    *catalog.Table
 	}
 	plans := make([]memberPlan, 0, len(members))
-	for _, m := range members {
+	for mi, m := range members {
 		mkeys := make([]Expr, len(keys))
 		for i, k := range keys {
 			mk, ok := memberKeyExpr(m.root, k)
@@ -138,14 +160,14 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 		if idx == nil {
 			return
 		}
-		plans = append(plans, memberPlan{member: m, idx: idx})
+		plans = append(plans, memberPlan{member: m, idx: idx, top: tops[mi]})
 	}
 
 	// partitions_are_ordered: RANGE with no default partition; the members
 	// in lower-bound order.
 	bounds := make([][]int64, len(plans))
 	for i, mp := range plans {
-		b, ok := rangeLowerBound(mp.member.scan.Table, len(parent.PartitionKey))
+		b, ok := rangeLowerBound(mp.top, len(parent.PartitionKey))
 		if !ok {
 			return
 		}
@@ -344,6 +366,43 @@ func partitionParentOf(cat catalog.Catalog, child *catalog.Table) *catalog.Table
 	return t
 }
 
+// partitionCommonAncestor is the lowest partitioned table every leaf is a
+// partition (or sub-partition) of: the appendrel's own table, whatever its
+// level in a deeper hierarchy. nil when there is none.
+func partitionCommonAncestor(cat catalog.Catalog, leaves []*catalog.Table) *catalog.Table {
+	if len(leaves) == 0 {
+		return nil
+	}
+	for cand := partitionParentOf(cat, leaves[0]); cand != nil; cand = partitionParentOf(cat, cand) {
+		all := true
+		for _, l := range leaves[1:] {
+			if topPartitionOf(cat, l, cand.OID) == nil {
+				all = false
+				break
+			}
+		}
+		if all {
+			return cand
+		}
+	}
+	return nil
+}
+
+// topPartitionOf is leaf's ancestor (or leaf itself) that is a direct
+// partition of rootOID; nil when leaf is not under it.
+func topPartitionOf(cat catalog.Catalog, leaf *catalog.Table, rootOID uint32) *catalog.Table {
+	for t := leaf; t != nil; {
+		if t.PartitionParentOID == rootOID {
+			return t
+		}
+		if t.PartitionParentOID == 0 {
+			return nil
+		}
+		t = partitionParentOf(cat, t)
+	}
+	return nil
+}
+
 // orderedMemberIndex is a plain ascending btree index on tbl whose leading
 // columns (or expression columns) are keys, in order; nil when there is none.
 func orderedMemberIndex(cat catalog.Catalog, tbl *catalog.Table, keys []Expr) *catalog.Index {
@@ -378,10 +437,12 @@ func orderedMemberIndex(cat catalog.Catalog, tbl *catalog.Table, keys []Expr) *c
 // key columns, integer-valued; MINVALUE sorts first. false for a default or
 // list partition, or a non-integer bound.
 func rangeLowerBound(tbl *catalog.Table, n int) ([]int64, bool) {
-	if len(tbl.PartitionBounds) != 1 {
+	// A sub-partitioned partition carries its own bound beside its
+	// children's (ownPartitionBound, M0148-0001c3a8c).
+	b, ok := ownPartitionBound(tbl)
+	if !ok {
 		return nil, false
 	}
-	b := tbl.PartitionBounds[0]
 	if b.IsDefault || b.IsHash || len(b.InValues) > 0 || len(b.FromValues) < n {
 		return nil, false
 	}

@@ -127,3 +127,68 @@ func TestExpressionIndexOrderedPlans(t *testing.T) {
 		t.Errorf("ORDER BY lower(k) = %v, want A,b,c,N", got)
 	}
 }
+
+// TestOrderedAppendFlattensSingleLeafSubpartition: a sub-partitioned member
+// with one partition is ordered trivially, so PG flattens it into the root's
+// ordered Append (accumulate_append_subpath), ordering it by the member's own
+// bound — regress inherit's `select a, abs(b) from mcrparted …` after
+// mcrparted5_def is dropped. M0148-0001c3a8c.
+func TestOrderedAppendFlattensSingleLeafSubpartition(t *testing.T) {
+	dir := t.TempDir()
+	if err := initdb.Init(initdb.Options{DataDir: dir}); err != nil {
+		t.Fatalf("initdb.Init: %v", err)
+	}
+	ctx := context.Background()
+	s := startDBIDRestartServer(t, dir)
+	defer s.close(t)
+	db := s.open(t, "postgres")
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	defer conn.Close()
+	for _, stmt := range []string{
+		"CREATE TABLE mcr (a int, b int, c int) PARTITION BY RANGE (a, abs(b), c)",
+		"CREATE TABLE mcr0 PARTITION OF mcr FOR VALUES FROM (MINVALUE, MINVALUE, MINVALUE) TO (10, 10, 10)",
+		"CREATE TABLE mcr1 PARTITION OF mcr FOR VALUES FROM (10, 10, 10) TO (20, 20, 20)",
+		"CREATE TABLE mcr5 PARTITION OF mcr FOR VALUES FROM (20, 20, 20) TO (MAXVALUE, MAXVALUE, MAXVALUE) PARTITION BY LIST (a)",
+		"CREATE TABLE mcr5a PARTITION OF mcr5 FOR VALUES IN (20)",
+		"CREATE INDEX mcr_a_abs_c_idx ON mcr (a, abs(b), c)",
+		"INSERT INTO mcr SELECT g % 10, g - 30, g FROM generate_series(1, 60) g",
+		"INSERT INTO mcr SELECT 20, 30 + g, g FROM generate_series(1, 20) g",
+		"INSERT INTO mcr VALUES (3, NULL, 5)",
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	const sum = "SELECT count(*), md5(string_agg(a || ',' || coalesce(abs(b)::text, 'N') || ',' || c, ';')) FROM (%s) s"
+	for _, tc := range []struct{ query, scan string }{
+		{"SELECT * FROM mcr ORDER BY a, abs(b), c", "Index Scan using mcr5a_a_abs_c_idx"},
+		{"SELECT * FROM mcr ORDER BY a DESC, abs(b) DESC, c DESC", "Index Scan Backward using mcr5a_a_abs_c_idx"},
+	} {
+		plan := exprIndexExplain(t, ctx, conn, tc.query)
+		if !strings.HasPrefix(plan, "Append\n") || strings.Contains(plan, "Sort") || !strings.Contains(plan, tc.scan) {
+			t.Errorf("%s: plan\n%s\nwant an Append of index scans including %q", tc.query, plan, tc.scan)
+		}
+		q := strings.Replace(sum, "%s", tc.query, 1)
+		var nIdx, nSeq int
+		var hIdx, hSeq string
+		if err := conn.QueryRowContext(ctx, q).Scan(&nIdx, &hIdx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(ctx, "SET enable_indexscan = off"); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(ctx, q).Scan(&nSeq, &hSeq); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(ctx, "RESET enable_indexscan"); err != nil {
+			t.Fatal(err)
+		}
+		if nIdx != nSeq || hIdx != hSeq {
+			t.Errorf("%s: ordered Append %d rows (%s), sorted seq scan %d rows (%s)", tc.query, nIdx, hIdx, nSeq, hSeq)
+		}
+	}
+}

@@ -187,13 +187,36 @@ Regress, one case per run, against HEAD 7676aa4d0 measured the same day:
 
 TPC-H and TPC-DS plan channels: fire-set has no changed query.
 
+## M0148-0001c3a8c slice 1: a sub-partitioned member in the ordered Append
+
+`addOrderedPartitionAppendPaths` (orderedpartitionappend.go) refused any
+multi-level hierarchy. PG's accumulate_append_subpath pulls an ordered
+child Append's subpaths into the parent Append. A sub-partitioned member with
+a single partition is ordered trivially, so it is flattened. The producer
+now does the same:
+
+- the appendrel's table is the leaves' lowest common partitioned ancestor
+  (`partitionCommonAncestor`);
+- each leaf is ordered by its top-level partition's bound in that table
+  (`topPartitionOf`);
+- `rangeLowerBound` reads the partition's own bound (`ownPartitionBound`): a
+  sub-partitioned partition also carries its children's bounds;
+- a sub-partitioned member with more than one leaf still declines. PG puts
+  a Merge Append of its leaves under the Append there.
+
+Witness: inherit `select a, abs(b) from mcrparted order by a, abs(b), c`
+after `drop table mcrparted5_def`. It now plans PG's flattened Append of six
+Index Scans; DESC gives the reversed Backward form. inherit 594→585.
+Test: `TestOrderedAppendFlattensSingleLeafSubpartition`.
+
 ## Residue
 
 - Sub-partitioned expression-keyed tables:
-  - `newPartScheme` declines a leaf whose parent is a sub-partitioned member,
-    so inherit's mcrparted5 (LIST sub-partitioned) forms still plan Sort
-    over Append: the mixed `Append + Merge Append` and the flattened
-    single-sub-partition `select a, abs(b)` Append.
+  - The single-leaf flattened form landed in c3a8c slice 1.
+  - The mixed `Append + Merge Append` (mcrparted5 with mcrparted5\_def) still
+    plans Sort over Append. It needs a nested ordered Append node, and a
+    child-rel scheme for nested appendrels (`newPartScheme` declines a leaf
+    whose parent is a sub-partitioned member).
   - PG builds nested appendrels with their own schemes
     (accumulate_append_subpath).
 - The `where a < 20` form needs plan-time pruning (M0148-0001k1).
