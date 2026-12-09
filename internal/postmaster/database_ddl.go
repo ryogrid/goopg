@@ -750,6 +750,9 @@ func extractFirstIdentifierSpan(s string) (name string, end int) {
 // for a CREATE/DROP/ALTER(SET/RESET) DATABASE statement. Mirrors
 // upstream's tag.
 func databaseDDLCommandTag(sql string) string {
+	if _, _, ok := parseAlterDatabaseTablespace(sql); ok {
+		return "ALTER DATABASE"
+	}
 	if _, ok := parseAlterDatabaseConfig(sql); ok {
 		return "ALTER DATABASE"
 	}
@@ -970,13 +973,16 @@ func (s *Server) createDatabasePhysicalDirectory(oid uint32) error {
 // createDatabaseByFileCopy is CreateDatabaseUsingFileCopy's copy step for the
 // default tablespace: a checkpoint first, so every dirty buffer of the template
 // is on disk, then copydir base/<srcDB> → base/<oid>. M0149-0030b.
-func (s *Server) createDatabaseByFileCopy(oid, srcDB uint32) error {
+//
+// dstSpc places the copy (GetDatabasePath(oid, dstSpc)): a database created
+// WITH TABLESPACE lives in pg_tblspc/<spc>/<version>/<oid>. M0149-0030a.
+func (s *Server) createDatabaseByFileCopy(oid, srcDB, srcSpc, dstSpc uint32) error {
 	if s.cfg.Checkpointer != nil {
 		if err := s.cfg.Checkpointer.CheckpointNow(); err != nil {
 			return err
 		}
 	}
-	return initdb.CopyDatabaseDirectory(s.cfg.Pool.Manager().DataDir(), srcDB, oid)
+	return initdb.CopyDatabaseDirectory(s.cfg.Pool.Manager().DataDir(), srcDB, srcSpc, oid, dstSpc)
 }
 
 // registerSystemCatalogsForNewDB registers pg_type/pg_attribute (M0143-0002e,
@@ -1510,9 +1516,9 @@ func (s *Server) syncCopiedTableCatalogHeap(newOid uint32, tbl *catalog.Table) e
 // real PG18 standby replays the XLOG_HEAP_INSERT; goopg's own pg_database is
 // still served from the registry VirtualRows. A nil Pool/TxnMgr (test/embedded)
 // is a no-op, matching syncCopiedTableCatalogHeap.
-func (s *Server) syncPgDatabaseHeapRow(newOid uint32, name string, owner, templateOid uint32, encodingOverride int32) error {
+func (s *Server) syncPgDatabaseHeapRow(newOid uint32, name string, owner, templateOid uint32, encodingOverride int32, tablespace uint32) error {
 	return s.runPgDatabaseHeapTxn(func(ectx *executor.Context) error {
-		return executor.SyncPgDatabaseCatalogRow(ectx, newOid, name, owner, templateOid, encodingOverride)
+		return executor.SyncPgDatabaseCatalogRow(ectx, newOid, name, owner, templateOid, encodingOverride, tablespace)
 	})
 }
 
@@ -1663,6 +1669,9 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 	if err := s.refuseAlterInvalidDatabase(sql); err != nil {
 		return true, "", err
 	}
+	if db, spc, ok := parseAlterDatabaseTablespace(sql); ok {
+		return true, "", s.alterDatabaseSetTablespace(db, spc, liveDBName, actingRole)
+	}
 	if op, ok := parseAlterDatabaseConfig(sql); ok {
 		return s.applyAlterDatabaseConfig(op, liveDBName, resolveCurrent)
 	}
@@ -1710,19 +1719,29 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		}
 		// createdb resolves the TABLESPACE option (get_tablespace_oid, 42704
 		// for an unknown name) and validates STRATEGY before it copies
-		// anything. Placing the database in that tablespace is M0149-0030a;
-		// the FILE_COPY copy itself is M0149-0030b slice 2 — both still build
-		// the database the WAL_LOG way under pg_default.
+		// anything. dstSpc is dst_deftablespace: the FILE_COPY path places
+		// the database there (M0149-0030a); the WAL_LOG-style build still
+		// lays it out under pg_default (ledgered).
+		dstSpc := catalog.DefaultTablespaceOID
 		if spc, ok := createDatabaseOptionValue(sql, createDatabaseTablespaceRe); ok && !strings.EqualFold(spc, "pg_default") {
 			if lk, isLk := s.cfg.Catalog.(interface {
 				LookupTablespaceOID(string) (uint32, bool)
 			}); isLk {
-				if _, found := lk.LookupTablespaceOID(spc); !found {
+				spcOid, found := lk.LookupTablespaceOID(spc)
+				if !found {
 					return true, "", &databaseDDLError{
 						code: errcodes.UndefinedObject,
 						msg:  fmt.Sprintf("tablespace %q does not exist", spc),
 					}
 				}
+				// createdb: "pg_global cannot be used as default tablespace".
+				if spcOid == catalog.GlobalTablespaceOID {
+					return true, "", &databaseDDLError{
+						code: errcodes.InvalidParameterValue,
+						msg:  "pg_global cannot be used as default tablespace",
+					}
+				}
+				dstSpc = spcOid
 			}
 		}
 		fileCopy, err := createDatabaseFileCopy(sql)
@@ -1787,10 +1806,19 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// physical artifact must exist before the operation that commits to
 		// it). A failure here rolls back the catalog allocation exactly like
 		// a WAL-append failure does below.
+		if fileCopySrc == 0 {
+			dstSpc = catalog.DefaultTablespaceOID
+		}
+		srcSpc := storage.DatabaseTablespace(fileCopySrc)
 		if fileCopySrc != 0 {
-			if err := s.createDatabaseByFileCopy(oid, fileCopySrc); err != nil {
+			// MyDatabaseTableSpace of the new database: relations with
+			// reltablespace 0 resolve into dstSpc from here on (and the
+			// rollback below removes the right directory).
+			storage.SetDatabaseTablespace(oid, dstSpc)
+			if err := s.createDatabaseByFileCopy(oid, fileCopySrc, srcSpc, dstSpc); err != nil {
 				_ = cat.DropDatabase(name)
 				s.removeDatabasePhysicalDirectory(oid)
+				storage.SetDatabaseTablespace(oid, 0)
 				return true, "", err
 			}
 		} else if err := s.createDatabasePhysicalDirectory(oid); err != nil {
@@ -1821,7 +1849,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 			// CREATE_FILE_COPY per tablespace and no catalog images or relmap
 			// record, then checkpoints so replay never needs the copy's WAL.
 			if s.cfg.WAL != nil {
-				if rec, encErr := xlog.EncodeDbaseCreateFileCopyPG(oid, catalog.DefaultTablespaceOID, fileCopySrc, catalog.DefaultTablespaceOID, 0); encErr == nil {
+				if rec, encErr := xlog.EncodeDbaseCreateFileCopyPG(oid, dstSpc, fileCopySrc, srcSpc, 0); encErr == nil {
 					_, _, _ = s.cfg.WAL.Append(rec)
 				}
 			}
@@ -1932,7 +1960,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		}
 		// The template's pg_database ROW oid, not its namespace oid: they
 		// differ for template1 (catalog.PgDatabaseRowOid).
-		if err := s.syncPgDatabaseHeapRow(oid, name, owner, catalog.PgDatabaseRowOid(cloneTemplateOid), dbEncodingID); err != nil && s.cfg.Logger != nil {
+		if err := s.syncPgDatabaseHeapRow(oid, name, owner, catalog.PgDatabaseRowOid(cloneTemplateOid), dbEncodingID, storage.DatabaseTablespace(oid)); err != nil && s.cfg.Logger != nil {
 			s.cfg.Logger.Warn("pg_database heap row sync failed", "database", name, "err", err)
 		}
 		// The RM_DBASE XLOG_DBASE_CREATE_WAL_LOG record + the template0 catalog
@@ -2050,10 +2078,11 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		if s.cfg.WAL != nil {
 			// B4.6 Stage 3: journal a real RM_DBASE XLOG_DBASE_DROP record
 			// (removes base/<oid> on a standby) instead of the retired goopg-
-			// private RecordKindDropDatabase(19). goopg databases live in the
-			// default tablespace, so the record carries [1663]. The pg_database
-			// heap row is stamped deleted just below.
-			rec, encErr := xlog.EncodeDbaseDropPG(droppedOid, []uint32{catalog.DefaultTablespaceOID}, 0)
+			// private RecordKindDropDatabase(19). remove_dbtablespaces lists
+			// the tablespace the database lives in (dattablespace,
+			// M0149-0030a). The pg_database heap row is stamped deleted just
+			// below.
+			rec, encErr := xlog.EncodeDbaseDropPG(droppedOid, []uint32{storage.DatabaseTablespace(droppedOid)}, 0)
 			if encErr == nil {
 				if _, _, werr := s.cfg.WAL.Append(rec); werr != nil {
 					// Re-create the catalog entry (with its original owner) so
@@ -2081,6 +2110,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// once nothing can roll the operation back anymore). A nil Pool/
 		// empty DataDir is a silent no-op, same as the CREATE-side helper.
 		s.removeDatabasePhysicalDirectory(droppedOid)
+		storage.SetDatabaseTablespace(droppedOid, 0)
 		return true, "", nil
 	}
 	return false, "", nil

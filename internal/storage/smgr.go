@@ -197,6 +197,27 @@ func (m *Manager) CloseAllRelations() error {
 	return firstErr
 }
 
+// CloseDatabaseRelations closes and forgets every open file of database
+// dbOid — smgr's side of movedb's DropDatabaseBuffers: once the database's
+// tablespace changes, its relations resolve to new paths, and handles on the
+// old directory must not be reused. M0149-0030a.
+func (m *Manager) CloseDatabaseRelations(dbOid uint32) error {
+	dbOid = StorageDBOid(dbOid)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var firstErr error
+	for rel, f := range m.files {
+		if rel.DBOid != dbOid {
+			continue
+		}
+		if err := f.close(); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("close %v: %w", rel, err)
+		}
+		delete(m.files, rel)
+	}
+	return firstErr
+}
+
 // DataDir returns the root data directory this Manager was configured with.
 func (m *Manager) DataDir() string { return m.cfg.DataDir }
 
@@ -844,6 +865,7 @@ func relDir(rel RelFileNode) string {
 // common/relpath.c): global/<n>, base/<db>/<n>, or
 // pg_tblspc/<spc>/<version dir>/<db>/<n>. It names the file relPath opens.
 func RelMainPath(rel RelFileNode) string {
+	rel = rel.Canonical()
 	return relDir(rel) + "/" + strconv.FormatUint(uint64(rel.RelOid), 10)
 }
 

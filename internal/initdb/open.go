@@ -3817,7 +3817,7 @@ func loadSystemCatalogsIfPresent(dataDir string, cat *catalog.InMemory) error {
 // base/<dbOid>/1247|1249 files (copyBootstrapCatalogImage) — no reload
 // asymmetry to preserve there.
 func loadSystemCatalogsIfPresentForDB(dataDir string, cat *catalog.InMemory, heapDBOid, nsDBOid uint32) error {
-	base := filepath.Join(dataDir, "base", fmt.Sprint(heapDBOid))
+	base := filepath.Join(dataDir, storage.DatabaseDir(heapDBOid, storage.DatabaseTablespace(heapDBOid)))
 
 	// heapFilePresent returns true only when the file exists AND has at least
 	// one full block. The storage manager opens files with O_CREATE, so a

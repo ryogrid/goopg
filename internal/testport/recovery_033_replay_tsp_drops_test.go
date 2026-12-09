@@ -21,15 +21,11 @@ import (
 // removed must log "creating missing directory: pg_tblspc/…" when replaying
 // a FILE_COPY CREATE DATABASE into it. It runs in three pairings:
 // all-goopg, a PG 18.3 primary with a goopg standby, and a goopg primary
-// with a PG 18.3 standby.
-//
-// Gated by GOOPG_TAP_033=1 until it passes (M0149-0030).
+// with a PG 18.3 standby. Ungated once M0149-0030a placed databases in
+// their tablespace.
 func TestPort_Recovery033ReplayTspDrops(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_033") == "" {
-		t.Skip("033 re-port is not passing yet (M0149-0030); set GOOPG_TAP_033=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

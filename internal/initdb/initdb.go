@@ -502,12 +502,14 @@ func CreatePerDatabaseScaffolding(dataDir string, dbOID uint32) error {
 }
 
 // CopyDatabaseDirectory is copydir(src, dst, false) as CREATE DATABASE …
-// STRATEGY=FILE_COPY uses it: every regular file of base/<srcDB> is copied
-// into a new base/<dstDB> (fsynced, written via temp + rename), subdirectories
-// are not. M0149-0030b.
-func CopyDatabaseDirectory(dataDir string, srcDB, dstDB uint32) error {
-	srcDir := filepath.Join(dataDir, "base", strconv.FormatUint(uint64(srcDB), 10))
-	dstDir := filepath.Join(dataDir, "base", strconv.FormatUint(uint64(dstDB), 10))
+// STRATEGY=FILE_COPY and movedb use it: every regular file of the source
+// database directory (GetDatabasePath(srcDB, srcSpc): base/<db> or
+// pg_tblspc/<spc>/<version>/<db>) is copied into a new destination directory
+// (fsynced, written via temp + rename), subdirectories are not.
+// M0149-0030b/0030a.
+func CopyDatabaseDirectory(dataDir string, srcDB, srcSpc, dstDB, dstSpc uint32) error {
+	srcDir := filepath.Join(dataDir, storage.DatabaseDir(srcDB, srcSpc))
+	dstDir := filepath.Join(dataDir, storage.DatabaseDir(dstDB, dstSpc))
 	entries, err := os.ReadDir(srcDir)
 	if err != nil {
 		return fmt.Errorf("could not open directory %q: %w", srcDir, err)
@@ -675,9 +677,9 @@ func refreshTemplate0Image(dataDir string) error {
 // matters for replay: a crash between the removal and the DROP DATABASE
 // WAL record becoming durable must not turn a replay into a hard failure.
 func RemovePerDatabaseScaffolding(dataDir string, dbOID uint32) error {
-	dbDir := filepath.Join(dataDir, "base", strconv.FormatUint(uint64(dbOID), 10))
-	if err := os.RemoveAll(dbDir); err != nil {
-		return fmt.Errorf("remove base/%d: %w", dbOID, err)
+	rel := storage.DatabaseDir(dbOID, storage.DatabaseTablespace(dbOID))
+	if err := os.RemoveAll(filepath.Join(dataDir, rel)); err != nil {
+		return fmt.Errorf("remove %s: %w", rel, err)
 	}
 	return nil
 }

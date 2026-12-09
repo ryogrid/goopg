@@ -1518,6 +1518,12 @@ func reloadDatabasesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 		name      string
 		owner     uint32
 		connLimit int32
+		spc       uint32
+	}
+	if !replay {
+		// A fresh start rebuilds MyDatabaseTableSpace for every database
+		// from pg_database.dattablespace below. M0149-0030a.
+		storage.ResetDatabaseTablespaces()
 	}
 	rel := storage.RelFileNode{DBOid: 0, RelOid: catalog.PgDatabaseRelationOID, Fork: storage.MainFork}
 	cols := catalog.PgDatabaseColumnsPG18()
@@ -1533,6 +1539,7 @@ func reloadDatabasesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 				name:      d[1].StringValue(),
 				owner:     uint32(d[2].Int),
 				connLimit: int32(d[catalog.PgDatabaseDatConnLimitOrdinal].Int),
+				spc:       uint32(d[catalog.PgDatabaseDatTablespaceOrdinal].Int),
 			}, replay, nil
 		})
 	if err != nil {
@@ -1546,6 +1553,7 @@ func reloadDatabasesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 		}
 		live[db.name] = true
 		cat.RegisterDatabaseDuringRecovery(db.name, db.owner, db.oid)
+		storage.SetDatabaseTablespace(db.oid, db.spc)
 		// M0122-0006: restore datconnlimit from the heap row so a
 		// restart preserves the value set by UPDATE pg_database SET
 		// datconnlimit.
@@ -1553,7 +1561,8 @@ func reloadDatabasesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 	}
 	if replay {
 		for _, name := range cat.ListDatabases() {
-			if cat.DatabaseOid(name) >= catalog.FirstUserOID && !live[name] {
+			if oid := cat.DatabaseOid(name); oid >= catalog.FirstUserOID && !live[name] {
+				storage.SetDatabaseTablespace(oid, 0)
 				cat.UnregisterDatabaseDuringRecovery(name)
 			}
 		}

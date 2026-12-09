@@ -1543,6 +1543,22 @@ func (p *Pool) InvalidateRelForTruncate(rel RelFileNode) {
 	p.invalidateRel(rel, true)
 }
 
+// DropDatabaseBuffers discards every buffer of database dbOid without
+// writing it (bufmgr.c DropDatabaseBuffers). The caller has checkpointed
+// and holds the database exclusively (movedb), so no page is dirty and a
+// pin can only be transient. M0149-0030a.
+func (p *Pool) DropDatabaseBuffers(dbOid uint32) {
+	dbOid = StorageDBOid(dbOid)
+	match := func(t BufferTag) bool { return t.Rel.DBOid == dbOid }
+	for i := range p.slots {
+		s := &p.slots[i]
+		if !match(s.tag) {
+			continue
+		}
+		p.invalidateSlot(s, int32(i), match, true)
+	}
+}
+
 func (p *Pool) invalidateRel(rel RelFileNode, waitPins bool) {
 	for i := range p.slots {
 		s := &p.slots[i]

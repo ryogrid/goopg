@@ -9657,6 +9657,7 @@ func (c *InMemory) registerSystemTables() {
 			// subdbid and pg_db_role_setting follow it). Shared with
 			// PGStatDatabaseRows so pg_stat_database.datid joins to this exactly.
 			oid := c.databaseDisplayOID(n)
+			dattablespace := strconv.FormatUint(uint64(storage.DatabaseTablespace(c.DatabaseOid(n))), 10)
 			datallowconn, datistemplate := "true", "false"
 			switch n {
 			case "template1":
@@ -9725,7 +9726,7 @@ func (c *InMemory) registerSystemTables() {
 				datistemplate,  // datistemplate: true for template0/template1
 				datFrozenStr,   // datfrozenxid: cluster-wide min(relfrozenxid), bootstrap floor 2
 				"1",            // datminmxid: FirstMultiXactId bootstrap floor
-				"1663",         // dattablespace: pg_default (goopg v0 has no per-DB tablespace override)
+				dattablespace,  // dattablespace: the database's tablespace (M0149-0030a)
 				"C",            // datcollate: fresh `initdb --locale=C` bootstrap value
 				"C",            // datctype: fresh `initdb --locale=C` bootstrap value
 				"c",            // datlocprovider: 'c' = libc (bootstrap default provider)

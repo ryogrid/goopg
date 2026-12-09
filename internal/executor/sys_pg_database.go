@@ -46,7 +46,7 @@ func pgDatabaseRel() storage.RelFileNode {
 // (e.g. from CREATE DATABASE ... ENCODING 'LATIN1'); when -1 the template's
 // encoding is inherited verbatim. It maintains the 2671/2672 indexes. Exported
 // for the server-layer CREATE DATABASE handler. M0122-0008.
-func SyncPgDatabaseCatalogRow(ctx *Context, newOid uint32, name string, owner, templateOid uint32, encodingOverride int32) error {
+func SyncPgDatabaseCatalogRow(ctx *Context, newOid uint32, name string, owner, templateOid uint32, encodingOverride int32, tablespace uint32) error {
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
@@ -66,6 +66,11 @@ func SyncPgDatabaseCatalogRow(ctx *Context, newOid uint32, name string, owner, t
 		return err
 	}
 	row := clonePgDatabaseRowForCreate(tmpl, newOid, name, owner, encodingOverride)
+	// tablespace, when non-zero, is createdb's dst_deftablespace
+	// (M0149-0030a); 0 inherits the template's dattablespace.
+	if tablespace != 0 {
+		row[catalog.PgDatabaseDatTablespaceOrdinal] = NewIntDatum(int64(tablespace))
+	}
 	tid, err := writeHeapRowCanonical(ctx, pgDatabaseRel(), cols, row)
 	if err != nil {
 		return err
@@ -207,7 +212,7 @@ func PersistDatConnLimit(ctx *Context, dbOid uint32, newLimit int32) error {
 		if err != nil {
 			return err
 		}
-		updated, done, err := updatePgDatabaseConnLimitOnPage(ctx, slot, rel, cols, dbOid, newLimit)
+		updated, done, err := updatePgDatabaseIntColumnOnPage(ctx, slot, cols, dbOid, catalog.PgDatabaseDatConnLimitOrdinal, int64(newLimit))
 		ctx.Pool.Unpin(slot)
 		if err != nil {
 			return err
@@ -220,11 +225,39 @@ func PersistDatConnLimit(ctx *Context, dbOid uint32, newLimit int32) error {
 	return nil
 }
 
-// updatePgDatabaseConnLimitOnPage scans one pg_database page for the live tuple
-// whose oid matches dbOid, performs an in-place overwrite of datconnlimit, and
-// marks the page dirty. done is true once the row has been located on this
-// page. Mirrors updatePgDatabaseTupleOnPage (operators_vacuum_datfrozenxid.go).
-func updatePgDatabaseConnLimitOnPage(ctx *Context, slot *storage.Slot, rel storage.RelFileNode, cols []catalog.Column, dbOid uint32, newLimit int32) (updated, done bool, err error) {
+// PersistDatTablespace overwrites pg_database.dattablespace of dbOid's row in
+// place — movedb's new tablespace. Same in-place, unlogged write as
+// PersistDatConnLimit (PG heap_updates the row; ledgered). M0149-0030a.
+func PersistDatTablespace(ctx *Context, dbOid, spcOid uint32) error {
+	if !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	rel := pgDatabaseRel()
+	cols := catalog.PgDatabaseColumnsPG18()
+	nblocks, err := ctx.Pool.NBlocks(rel)
+	if err != nil {
+		return err
+	}
+	for blk := storage.BlockNumber(0); blk < nblocks; blk++ {
+		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
+		if err != nil {
+			return err
+		}
+		_, done, err := updatePgDatabaseIntColumnOnPage(ctx, slot, cols, dbOid, catalog.PgDatabaseDatTablespaceOrdinal, int64(spcOid))
+		ctx.Pool.Unpin(slot)
+		if err != nil || done {
+			return err
+		}
+	}
+	return nil
+}
+
+// updatePgDatabaseIntColumnOnPage scans one pg_database page for the live
+// tuple whose oid matches dbOid, performs an in-place overwrite of the
+// fixed-width column at ordinal ord (datconnlimit, dattablespace), and marks
+// the page dirty. done is true once the row has been located on this page.
+// Mirrors updatePgDatabaseTupleOnPage (operators_vacuum_datfrozenxid.go).
+func updatePgDatabaseIntColumnOnPage(ctx *Context, slot *storage.Slot, cols []catalog.Column, dbOid uint32, ord int, val int64) (updated, done bool, err error) {
 	slot.Lock()
 	defer slot.Unlock()
 	page := slot.Page()
@@ -250,11 +283,10 @@ func updatePgDatabaseConnLimitOnPage(ctx *Context, slot *storage.Slot, rel stora
 			return false, true, derr
 		}
 
-		current := int32(row[catalog.PgDatabaseDatConnLimitOrdinal].Int)
-		if current == newLimit {
+		if row[ord].Int == val {
 			return false, true, nil // already at target — no write
 		}
-		row[catalog.PgDatabaseDatConnLimitOrdinal] = NewIntDatum(int64(newLimit))
+		row[ord] = NewIntDatum(val)
 
 		newData, eerr := EncodeRowPG(cols, row)
 		if eerr != nil {

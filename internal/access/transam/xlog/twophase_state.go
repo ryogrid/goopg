@@ -66,7 +66,7 @@ func relFileLocatorBytes(rels []storage.RelFileNode) []byte {
 		case r.DBOid == 0:
 			spc = pgGlobalTableSpaceOID
 		case spc == 0:
-			spc = pgDefaultTableSpaceOID
+			spc = storage.DatabaseTablespace(r.DBOid)
 		}
 		out = binary.LittleEndian.AppendUint32(out, spc)
 		out = binary.LittleEndian.AppendUint32(out, storage.StorageDBOid(r.DBOid))

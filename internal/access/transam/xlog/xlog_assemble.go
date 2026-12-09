@@ -162,7 +162,7 @@ func assembleXLogRecordOriginInto(prefix []byte, mainData []byte, blocks []Block
 				// spcOid=1664/dbOid=0 (B4.1a).
 				spc = pgGlobalTableSpaceOID
 			case spc == 0:
-				spc = pgDefaultTableSpaceOID
+				spc = storage.DatabaseTablespace(b.Rel.DBOid)
 			}
 			header = binary.LittleEndian.AppendUint32(header, spc)
 			// PG's database OID (storage.StorageDBOid): goopg's postgres

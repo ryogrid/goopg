@@ -589,7 +589,7 @@ func appendXactRelFileLocators(mainData []byte, rels []storage.RelFileNode) []by
 		case r.DBOid == 0:
 			spc = pgGlobalTableSpaceOID
 		case spc == 0:
-			spc = pgDefaultTableSpaceOID
+			spc = storage.DatabaseTablespace(r.DBOid)
 		}
 		mainData = binary.LittleEndian.AppendUint32(mainData, spc)
 		mainData = binary.LittleEndian.AppendUint32(mainData, storage.StorageDBOid(r.DBOid))
@@ -1459,7 +1459,7 @@ func EncodeSmgrCreatePG(rel storage.RelFileNode, xid storage.TransactionID) ([]b
 		// block-ref encoder above.
 		spc = pgGlobalTableSpaceOID
 	case spc == 0:
-		spc = pgDefaultTableSpaceOID
+		spc = storage.DatabaseTablespace(rel.DBOid)
 	}
 	mainData := make([]byte, 0, 16)
 	mainData = binary.LittleEndian.AppendUint32(mainData, spc)
@@ -1490,7 +1490,7 @@ func EncodeSmgrTruncatePG(rel storage.RelFileNode, blkno storage.BlockNumber, fl
 	case rel.DBOid == 0:
 		spc = pgGlobalTableSpaceOID
 	case spc == 0:
-		spc = pgDefaultTableSpaceOID
+		spc = storage.DatabaseTablespace(rel.DBOid)
 	}
 	mainData := make([]byte, 0, 20)
 	mainData = binary.LittleEndian.AppendUint32(mainData, uint32(blkno))

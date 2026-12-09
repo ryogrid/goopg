@@ -2082,6 +2082,18 @@ heuristic stays live.)
   - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
     reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
     re\-run the repro on an idle host before treating it as a defect.
+- [ ] **testport/TestPort\_IsolationInsertConflictDoUpdate2 — insert\-conflict\-do\-update\-2.spec no longer matches PG** \(AI\-20261210\-000429\-001; repro: `go test \-v \-run '^TestPort\_IsolationInsertConflictDoUpdate2$' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-10, not worked. New in the 20261210\-000429 nightly. Also fails at 05:40 on an idle host with the
+    M0149\-0030a tree staged \(that change touches no ON CONFLICT path\). Commits since the last green run include
+    184c6776b \(ProjectSet\) and the M0149\-0030b CREATE DATABASE work: bisect there first.
+- [ ] **testport/TestPort\_RoutinesArePerDatabase\-nightly\-20261210 — failed again in the 20261210 nightly** \(AI\-20261210\-000429\-002; repro: `go test \-v \-run '^TestPort\_RoutinesArePerDatabase$' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-10, not worked. The nightly testport stage \(00:04–02:xx\) ran beside this loop's postmaster and
+    testport gates. The repro passes at 05:40 on an idle host \(M0149\-0030a tree\). Treat it as load\-induced unless it
+    recurs; the 2026\-12\-09 item \(restart 1: server exited early\) is the same test.
 
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
@@ -16574,10 +16586,33 @@ verify each at HEAD when the task starts.
   Likely prerequisites \(verify at start\): `XLOG_TBLSPC_*` replay, `allow_in_place_tablespaces`, missing-directory tracking during `CREATE DATABASE` replay with PG log texts. Overlap: SET TABLESPACE copying files without WAL is the M0122-0009b finding \(deferral ledger 2026-10-13; no fix\_plan entry at filing — reference it if filed, else file it here\).
   - Path\-to\-TAP: 033 missing\-directory ← \(1\) M0149\-0030a database default tablespaces ← \(2\) M0149\-0030b STRATEGY=FILE\_COPY emits XLOG\_DBASE\_CREATE\_FILE\_COPY ← \(3\) M0149\-0030c dbase\_redo creates a missing directory with PG's WARNING. \(1\) is architecture\-sized.
   - 2026\-11\-25 \(skipped as detour\): TestPort\_Recovery033ReplayTspDrops written, gated GOOPG\_TAP\_033. The FILE\_COPY and WAL\_LOG sub\-tests pass on all three pairings \(the standby restarts after the drops\); missing\-directory fails on all three. With a goopg primary even a PG 18.3 standby never logs it: pg\_waldump shows goopg writes CREATE\_WAL\_LOG "create dir 1663/16386" for `CREATE DATABASE db2 WITH TABLESPACE ts1 STRATEGY=FILE_COPY`, where PG writes CREATE\_FILE\_COPY "copy dir 1663/1 to 16384/16385".
+  - 2026\-12\-10 PORT PASSING: with 0030a, TestPort\_Recovery033ReplayTspDrops passes 9/9 \(three pairings ×
+    FILE\_COPY / WAL\_LOG / missing\-directory\), is ungated, and is promoted to `port`/pass\_required in the
+    inventory. The task is complete; `[x]` waits on the lineage\-guard ESCALATION \(see M0149\-0104\). Open follow\-up:
+    the pg\_relation\_filepath defect noted under 0030a \(to be filed once the guard allows new M0149 tasks\).
 - [ ] **M0149-0030a — CREATE DATABASE … TABLESPACE / ALTER DATABASE … SET TABLESPACE place the database in the tablespace**
   Kind: impl
   Parent: M0149-0030
   - goopg ignores a database's tablespace: postmaster/database\_ddl.go writes the database under 1663 \(pg\_default\), and relations with no explicit tablespace never route to pg\_tblspc/<dattablespace>/PG\_18\_…/<db>. PG: createdb / movedb \(dbcommands.c\), GetDatabasePath, and a relation's reltablespace 0 meaning MyDatabaseTableSpace.
+  - 2026\-12\-10 DONE \(this loop's commit; status stays `[ ]` until the lineage\-guard ESCALATION is fixed, see
+    M0149\-0104\):
+    - storage registry SetDatabaseTablespace / DatabaseTablespace: RelFileNode.Canonical resolves TblOid 0 into the
+      database's tablespace, so buffer tags, smgr paths and the WAL RelFileLocator encoders all name it;
+    - startup and the standby refresh reload it from pg\_database.dattablespace \(reloadDatabasesFromHeapMode\);
+    - createdb FILE\_COPY copies into pg\_tblspc/<ts>/<version>/<oid>, the record names \{oid, ts, tmpl, tmpl spc\},
+      and the row carries dattablespace; pg\_global is refused with 22023;
+    - dropdb removes the directory from its tablespace and logs \[ts\];
+    - DROP TABLESPACE gives 55000 "is not empty" while a database lives there;
+    - movedb \(database\_movedb.go\) follows PG's checks and steps \(checkpoint, DropDatabaseBuffers, copydir,
+      CREATE\_FILE\_COPY, dattablespace, checkpoint, remove, DROP\).
+    - Test TestCreateDatabaseInTablespace. TestPort\_Recovery033ReplayTspDrops passes 9/9 on the three pairings and is
+      ungated. Regress database 0 / tablespace 164 unchanged.
+    - Ledgered: WAL\_LOG createdb with TABLESPACE still builds under pg\_default; an explicit `TABLESPACE pg_default`
+      inside a tablespace database normalises to 0; movedb's dattablespace write is in place and unlogged.
+    - Found, NOT filed \(the lineage guard rejects any new M0149 task while its frozen\-prefix bug stands — ESCALATION\):
+      in a database other than postgres, `pg_relation_filepath\('t'\)` is NULL for a user table and
+      `pg_relation_filepath\('pg_class'\)` reports base/5/1259. PG: dbsize.c. goopg: executor/expr.go
+      evalPgRelationFilepath \(relationStorageForOID / seedRelationStorage ignore the session's database\).
 - [ ] **M0149-0030b — CREATE DATABASE … STRATEGY=FILE\_COPY copies the template and writes XLOG\_DBASE\_CREATE\_FILE\_COPY**
   Kind: impl
   Parent: M0149-0030

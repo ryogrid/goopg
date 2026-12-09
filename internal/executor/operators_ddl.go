@@ -601,6 +601,12 @@ func (o *ddlOp) execDropTablespace(s *parser.DropTablespaceStmt) error {
 	// touching the registry or filesystem. Resolve the OID without mutating
 	// first so a rejected DROP leaves the tablespace fully intact.
 	if oid, found := o.ctx.Catalog.LookupTablespaceOID(s.Name); found {
+		// destroy_tablespace_directories finds a database directory under
+		// the version directory: a database created WITH TABLESPACE still
+		// lives there. M0149-0030a.
+		if len(storage.DatabasesInTablespace(oid)) > 0 {
+			return &ExecError{Code: "55000", Pos: s.Pos(), Message: fmt.Sprintf("tablespace %q is not empty", s.Name)}
+		}
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			for _, tbl := range im.AllTables() {
 				if tbl.Tablespace == oid {

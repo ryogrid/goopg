@@ -116,7 +116,93 @@ func SetLegacyRedoDBOidMap(on bool) { legacyRedoDBOidMap.Store(on) }
 // references) uses, so (1, rel) and (5, rel) are one relation.
 func (r RelFileNode) Canonical() RelFileNode {
 	r.DBOid = StorageDBOid(r.DBOid)
+	if r.TblOid == 0 && r.DBOid != 0 {
+		if m := databaseTablespaces.Load(); m != nil {
+			r.TblOid = (*m)[r.DBOid]
+		}
+	}
 	return r
+}
+
+// defaultTablespaceOID is pg_default (DEFAULTTABLESPACE_OID).
+const defaultTablespaceOID uint32 = 1663
+
+// databaseTablespaces maps a database OID to its pg_database.dattablespace
+// when that is not pg_default. It plays MyDatabaseTableSpace's role: a
+// relation with reltablespace 0 lives in its database's tablespace
+// (relpath's spcOid, GetDatabasePath). Canonical resolves goopg's TblOid 0
+// through it, so buffer tags, smgr paths and WAL RelFileLocators all name
+// the real tablespace. Copy-on-write; nil while no database lives outside
+// pg_default, which keeps Canonical's hot path a single atomic load.
+//
+// It is process-wide, like the WAL encoders that read it. A server
+// rebuilds it at startup (ResetDatabaseTablespaces + the pg_database
+// reload), so two servers in one process must not share database OIDs
+// across tablespaces. M0149-0030a.
+var databaseTablespaces atomic.Pointer[map[uint32]uint32]
+
+// SetDatabaseTablespace records database dbOid's tablespace. pg_default (or
+// 0) removes the entry.
+func SetDatabaseTablespace(dbOid, spcOid uint32) {
+	for {
+		old := databaseTablespaces.Load()
+		next := map[uint32]uint32{}
+		if old != nil {
+			for k, v := range *old {
+				next[k] = v
+			}
+		}
+		if spcOid == 0 || spcOid == defaultTablespaceOID {
+			delete(next, dbOid)
+		} else {
+			next[dbOid] = spcOid
+		}
+		var p *map[uint32]uint32
+		if len(next) > 0 {
+			p = &next
+		}
+		if databaseTablespaces.CompareAndSwap(old, p) {
+			return
+		}
+	}
+}
+
+// DatabaseTablespace is database dbOid's tablespace OID: pg_default (1663)
+// unless SetDatabaseTablespace placed it elsewhere.
+func DatabaseTablespace(dbOid uint32) uint32 {
+	if m := databaseTablespaces.Load(); m != nil {
+		if spc, ok := (*m)[StorageDBOid(dbOid)]; ok {
+			return spc
+		}
+	}
+	return defaultTablespaceOID
+}
+
+// DatabasesInTablespace lists the databases placed in spcOid.
+func DatabasesInTablespace(spcOid uint32) []uint32 {
+	var out []uint32
+	if m := databaseTablespaces.Load(); m != nil {
+		for db, spc := range *m {
+			if spc == spcOid {
+				out = append(out, db)
+			}
+		}
+	}
+	return out
+}
+
+// ResetDatabaseTablespaces forgets every placement; server startup calls it
+// before reloading pg_database.
+func ResetDatabaseTablespaces() { databaseTablespaces.Store(nil) }
+
+// DatabaseDir is the data-directory-relative directory of database dbOid in
+// tablespace spcOid (GetDatabasePath): base/<db> for pg_default,
+// pg_tblspc/<spc>/<version dir>/<db> otherwise.
+func DatabaseDir(dbOid, spcOid uint32) string {
+	if spcOid == 0 || spcOid == defaultTablespaceOID {
+		return sharedOrPerDBRelDir(dbOid)
+	}
+	return relDir(RelFileNode{TblOid: spcOid, DBOid: dbOid})
 }
 
 // BufferTag is RelFileNode + BlockNumber. Used as the buffer-pool
