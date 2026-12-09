@@ -746,10 +746,12 @@ var waitTypeStringCode = map[string]uint32{
 	WaitTypeIPC:       6 << 16,
 	WaitTypeLWLock:    7 << 16,
 	WaitTypeBufferPin: 8 << 16,
+
+	WaitTypeInjectionPoint: 9 << 16,
 }
 
 // waitTypeCodeString maps high-word code back to string (built from waitTypeStringCode).
-var waitTypeCodeString [9]string
+var waitTypeCodeString [10]string
 
 var waitEventStringCode = map[string]uint32{
 	// IO events
@@ -834,7 +836,13 @@ func init() {
 }
 
 func packWaitStrings(typeStr, eventStr string) uint32 {
-	return waitTypeStringCode[typeStr] | waitEventStringCode[eventStr]
+	ec, ok := waitEventStringCode[eventStr]
+	if !ok && eventStr != "" {
+		customWaitMu.RLock()
+		ec = customWaitCode[eventStr]
+		customWaitMu.RUnlock()
+	}
+	return waitTypeStringCode[typeStr] | ec
 }
 
 func unpackWaitStrings(packed uint32) (typeStr, eventStr string) {
@@ -845,8 +853,41 @@ func unpackWaitStrings(packed uint32) (typeStr, eventStr string) {
 	}
 	if int(ec) < len(waitEventCodeString) {
 		eventStr = waitEventCodeString[ec]
+	} else if ec >= customWaitBase {
+		customWaitMu.RLock()
+		eventStr = customWaitName[ec]
+		customWaitMu.RUnlock()
 	}
 	return
+}
+
+// Custom wait events (wait_event.c WaitEventCustomNew, used by
+// WaitEventInjectionPointNew): names registered at run time get codes from
+// customWaitBase up, past every built-in event code. Like PG's, a
+// registration is never released. M0149-0079a.
+const customWaitBase = 1000
+
+var (
+	customWaitMu   sync.RWMutex
+	customWaitCode = map[string]uint32{}
+	customWaitName = map[uint32]string{}
+)
+
+// RegisterCustomWaitEvent makes name usable as a wait_event string and
+// returns its code; registering an existing name returns the same code.
+func RegisterCustomWaitEvent(name string) uint32 {
+	customWaitMu.Lock()
+	defer customWaitMu.Unlock()
+	if c, ok := customWaitCode[name]; ok {
+		return c
+	}
+	c := uint32(customWaitBase + len(customWaitCode))
+	if c > 0xFFFF {
+		return 0
+	}
+	customWaitCode[name] = c
+	customWaitName[c] = name
+	return c
 }
 
 // ——— Package-level goroutine → (ActivityRegistry, procNum) map ———————————

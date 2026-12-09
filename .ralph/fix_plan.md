@@ -16520,12 +16520,17 @@ verify each at HEAD when the task starts.
   `SELECT ctid, xmin, xmax FROM pg_event_trigger` fails with `column "xmin" does not exist`. On PG every catalog is a
   heap with system attributes. goopg renders pg\_event\_trigger from the in\-memory registry
   \(catalog.go VirtualRows\), so the heap's system columns are not reachable.
-- [ ] **M0149-0088 — data race on the server's frame reader in the START\_REPLICATION path**
+- [x] **M0149-0088 — data race on the server's frame reader in the START\_REPLICATION path**
   Kind: impl
   Parent: none \(found while fixing M0149-0077i; pre\-existing — HEAD fails 3 of 10 runs\)
   `go test -race ./internal/replication/ -run TestReplicationStartReplicationStreamsRecord` reports a race between
   postmaster runPostStartupLoop's FrameReader.ReadFrame and the walsender's standby\-reply reader goroutine on the
   same bufio.Reader.
+  - 2026\-12\-09 DONE by 18e9669a3 \(AI\-20261209\-094030\-001\): walSndDone now ends the session instead of returning
+    to the read loop, and the stream count is no longer a WaitGroup. TestReplicationStartReplicationStreamsRecord and
+    TestWalReceiverEndsHistoricTimeline: 0 races in 30 runs under \-race at 281e19efd. The mid\-stream error path keeps
+    the same two\-reader shape and is M0149\-0133.
+  Movement: none — race fix — no plan instrument\.
 - [ ] **M0149-0089 — slot SQL functions: FROM\-clause calls and creation LSN differ from PG**
   Kind: impl
   Parent: none \(found while fixing M0149-0077j; not a 001 assertion\)
@@ -16946,6 +16951,37 @@ verify each at HEAD when the task starts.
   Upstream: `postgres/src/test/recovery/t/047_checkpoint_physical_slot.pl` — physical slot advanced during a checkpoint keeps a valid `restart_lsn` across a crash.
   Current shortcut \(audit\): `TestPort_Recovery047CheckpointPhysicalSlot` has no injection point, no `pg_replication_slot_advance`, no `advance_wal`, and no crash + restart check that the WAL at `restart_lsn` still exists. `restart_lsn` is only logged, never asserted. The slot is created offline through the Go API, and the upstream `enable_injection_points` / `check_extension` skip gates are absent.
   Likely prerequisites \(verify at start\): `injection_points` \(M0149-0034\) incl. `checkpoint-before-old-wal-removal` \(shared with M0149-0038\), `pg_replication_slot_advance`, slot `restart_lsn` vs old-WAL removal ordering. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034. Inventory row stays `port` until this closes.
+  - 2026\-12\-09 STARTED. Path\-to\-TAP: 047 ← injection\_points \(CREATE EXTENSION, attach 'wait', wakeup; the
+    checkpointer's checkpoint\-before\-old\-wal\-removal point and its pg\_stat\_activity wait\) ← 0079a. Every arrow is a
+    047 statement: `CREATE EXTENSION injection_points`, `injection_points_attach\(…,'wait'\)`,
+    `wait_for_event\('checkpointer', …\)`, `injection_points_wakeup`. Design doc 0149\-0079.
+- [x] **M0149-0079a — injection points: the injection\_points extension, wait/wakeup, and the checkpointer's checkpoint\-before\-old\-wal\-removal point**
+  Kind: impl
+  Parent: M0149-0079
+  - 2026\-12\-09 DONE. internal/utils/injection ports injection\_point.c's registry and injection\_points.c's actions
+    \(error, notice, wait with 8 wait slots and wakeup counters\) with PG's texts. SQL: injection\_points\_attach /
+    detach / wakeup \(STRICT, void, XX000 errors\); CREATE EXTENSION injection\_points \(knownExtensions\). The
+    checkpointer runs the point after the checkpoint record and before WAL retention \(xlog.c:7351\), reporting
+    wait\_event\_type InjectionPoint and the point's name: activity gained custom wait events
+    \(RegisterCustomWaitEvent, WaitEventInjectionPointNew\).
+    - Probe on a scratch goopg: CHECKPOINT blocks; `SELECT count\(*\) > 0 FROM pg_stat_activity WHERE backend_type =
+      'checkpointer' AND wait_event = 'checkpoint-before-old-wal-removal'` is t; wakeup releases it and clears the
+      wait. Tests TestInjectionPointActions \(\-race\), TestCustomWaitEventRoundTrip.
+  Movement: none — prerequisite; 047's re\-port runs in 0079c\.
+- [ ] **M0149-0079b — pg\_replication\_slot\_advance during a held checkpoint, and the slot's restart\_lsn segment after an immediate stop**
+  Kind: impl
+  Parent: M0149-0079
+  - Check at start whether goopg already passes: 047 advances slot\_physical to pg\_current\_wal\_lsn\(\) while the
+    checkpoint waits before WAL removal, wakes it, stops immediate, starts, and asserts pg\_wal holds the segment of
+    the slot's restart\_lsn. PG keeps it because the checkpoint computes its removal horizon from the slots'
+    restart\_lsn as of the checkpoint start \(ReplicationSlotsComputeRequiredLSN / the saved slot state, PG 18 fix for
+    047\). File what fails as its own child.
+- [ ] **M0149-0079c — faithful port of 047 replacing the shortcut TestPort\_Recovery047CheckpointPhysicalSlot**
+  Kind: impl
+  Parent: M0149-0079
+  - RE\-PORT RULES \(baton\): the shortcut function and its inventory row stay until the faithful port closes; then
+    replace both in one commit with make regen\-testport and make check\-testport\-inventory. All assertions, all
+    pairings, 3 stable runs. tapnode has BackgroundPSQL and AdvanceWAL; a WaitForEvent helper is needed.
 - [x] **M0149-0040 — port subscription/t/003_constraints.pl**
   Kind: impl
   Parent: none
@@ -17213,12 +17249,17 @@ verify each at HEAD when the task starts.
   - > **ESCALATION 2026\-11\-30 \(possible S2, NOT reproduced\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - Found by reading the code. RecordIterator.NextRaw is bounded by WrittenLSN; PG's XLogSendPhysical stops at GetFlushRecPtr \(GetStandbyFlushRecPtr when cascading\). After a primary crash, a standby could hold WAL the primary lost, and then diverge. First step: reproduce it.
   - CountWALSenderRead \(walsender.go:863, M0149\-0077d\) counts every chunk as a read, including chunks served from the ring. PG tries WALReadFromBuffers first and counts only what WALRead reads from the file. So 001\_stream\_rep's pg\_stat\_io poll passes on counts that may not be file reads. Re\-check that poll when this is fixed. The SQL decoding functions \(sql\_slot\_changes.go:93\) also stop at WrittenLSN instead of the flush position, and they do not count their reads.
-- [ ] **M0149-0112 — data race: the physical walsender reader goroutine and the connection command loop read the same socket buffer** \(filed 2026\-11\-30 by M0149\-0080b; nearby, not worked\)
+- [x] **M0149-0112 — data race: the physical walsender reader goroutine and the connection command loop read the same socket buffer** \(filed 2026\-11\-30 by M0149\-0080b; nearby, not worked\)
   Kind: impl
   Movement: none — race fix — no plan instrument
   Parent: none
   - `go test \-race \-count=1 \-run TestWalReceiverEndsHistoricTimeline ./internal/replication/` reports it in 1 of 3 runs at a207ebb9b in a clean worktree, so M0149\-0080b did not cause it. replyStartReplication's reader goroutine \(walsender.go:822\) and runPostStartupLoop \(server.go:2056\) both use the connection's bufio.Reader.
   - 2026\-11\-30 \(M0149\-0080d\): TestReplicationStartReplicationStreamsRecord reports the same race, also at fedbeb288 \(1 of 6 runs in a clean worktree\).
+  - 2026\-12\-09 DONE by 18e9669a3 \(AI\-20261209\-094030\-001\): walSndDone now ends the session instead of returning
+    to the read loop, and the stream count is no longer a WaitGroup. TestReplicationStartReplicationStreamsRecord and
+    TestWalReceiverEndsHistoricTimeline: 0 races in 30 runs under \-race at 281e19efd. The mid\-stream error path keeps
+    the same two\-reader shape and is M0149\-0133.
+  Movement: none — race fix — no plan instrument\.
 - [ ] **M0149-0113 — a goopg publisher crashed once: slice bounds out of range \[44:39\]** \(filed 2026\-11\-30 by M0149\-0080d; S2 — server crash, cause unknown\)
   Kind: impl
   Movement: none — crash fix — no plan instrument

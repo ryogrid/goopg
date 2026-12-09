@@ -18241,6 +18241,9 @@ func exprType(e Expr) catalog.Type {
 		case "pg_prewarm":
 			// contrib/pg_prewarm: the number of blocks processed.
 			return catalog.Type{Name: "int8"}
+		case "injection_points_attach", "injection_points_detach", "injection_points_wakeup":
+			// src/test/modules/injection_points: RETURNS void (M0149-0079a).
+			return catalog.Type{Name: "void"}
 		case "pg_sleep", "pg_sleep_for", "pg_sleep_until",
 			"pg_advisory_lock", "pg_advisory_lock_shared", "pg_advisory_unlock_all",
 			"pg_advisory_xact_lock", "pg_advisory_xact_lock_shared",

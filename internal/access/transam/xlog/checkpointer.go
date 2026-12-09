@@ -275,6 +275,13 @@ type CheckpointerConfig struct {
 	// simplification 3 follow-up).
 	OnLoopStart func()
 	OnLoopEnd   func()
+
+	// BeforeOldWALRemoval runs where CreateCheckPoint reaches
+	// INJECTION_POINT("checkpoint-before-old-wal-removal") (xlog.c): after
+	// the checkpoint record and before old WAL segments are removed. A test
+	// that attaches a wait action there holds the checkpoint at that point.
+	// M0149-0079a.
+	BeforeOldWALRemoval func()
 }
 
 func (c *CheckpointerConfig) withDefaults() {
@@ -1392,6 +1399,9 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 	// replication slot. A retainer error is logged but does not
 	// fail the checkpoint — the marker is already durable, and
 	// retention is best-effort.
+	if c.cfg.BeforeOldWALRemoval != nil {
+		c.cfg.BeforeOldWALRemoval()
+	}
 	if c.retainer != nil {
 		// C2-S3 (review MUST-FIX): retain from the REDO pointer, not the
 		// checkpoint record — recycling the (redo, record] window would

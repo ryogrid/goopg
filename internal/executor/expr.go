@@ -14468,6 +14468,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// contrib/pg_prewarm (M0149-0029).
 		return evalPgPrewarm(x, slot, ctx)
 
+	case "injection_points_attach", "injection_points_detach", "injection_points_wakeup":
+		// src/test/modules/injection_points (M0149-0079a).
+		return evalInjectionPoints(name, x, slot, ctx)
+
 	case "pg_relation_filepath":
 		return evalPgRelationFilepath(x, slot, ctx)
 

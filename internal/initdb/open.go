@@ -25,6 +25,7 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/aio"
 	"github.com/goopg/goopg/internal/utils/activity"
+	"github.com/goopg/goopg/internal/utils/injection"
 )
 
 // Runtime is the bundle of long-lived handles a running goopg
@@ -2436,6 +2437,24 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		},
 		OnLoopEnd: func() {
 			activity.ClearCurrentGoroutine()
+		},
+		// INJECTION_POINT("checkpoint-before-old-wal-removal") (xlog.c
+		// CreateCheckPoint); a wait shows on the checkpointer's
+		// pg_stat_activity row. An "error" action is logged, not raised:
+		// goopg's checkpoint has no ERROR path to abort through.
+		// M0149-0079a.
+		BeforeOldWALRemoval: func() {
+			if _, err := injection.Run("checkpoint-before-old-wal-removal", injection.Reporter{
+				WaitStart: func(typ, ev string) {
+					// WaitEventInjectionPointNew: the point's name is a
+					// custom wait event.
+					activity.RegisterCustomWaitEvent(ev)
+					act.WaitEventStart(checkpointerProcNum, typ, ev)
+				},
+				WaitEnd: func() { act.WaitEventEnd(checkpointerProcNum) },
+			}); err != nil {
+				slog.Warn("checkpoint injection point", "err", err)
+			}
 		},
 		// M0106-0010 batched-45: refresh checkPointCopy.nextXid into
 		// pg_control at every checkpoint from the live mvcc manager.

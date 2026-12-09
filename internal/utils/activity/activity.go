@@ -39,6 +39,10 @@ const (
 	WaitTypeIPC       = "IPC"
 	WaitTypeLWLock    = "LWLock"
 	WaitTypeBufferPin = "BufferPin"
+
+	// WaitTypeInjectionPoint is PG_WAIT_INJECTIONPOINT: the type of the
+	// custom wait events injection points register (RegisterCustomWaitEvent).
+	WaitTypeInjectionPoint = "InjectionPoint"
 )
 
 // Wait event name constants  (pgstat_get_wait_* display names  —
