@@ -54,6 +54,11 @@ type Transaction struct {
 	XID storage.TransactionID
 
 	Isolation IsolationLevel
+
+	// CatalogChangeLoggedXID is the (sub)transaction xid an
+	// XLOG_XACT_INVALIDATIONS record was last logged for, so a transaction
+	// writing many catalog rows logs it once (M0149-0036).
+	CatalogChangeLoggedXID storage.TransactionID
 }
 
 // Manager tracks active transactions and creates statement snapshots.

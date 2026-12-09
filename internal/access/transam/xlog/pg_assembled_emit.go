@@ -1813,3 +1813,26 @@ func EncodeXLogFPWChangePG(fpw bool) ([]byte, error) {
 	}
 	return framePGAssembled(RmgrXLog, xlogXLogFPWChange, 0, body), nil
 }
+
+// sizeofSharedInvalidationMessage is sizeof(SharedInvalidationMessage).
+const sizeofSharedInvalidationMessage = 16
+
+// EncodeXactInvalidationsPG builds PG's XLOG_XACT_INVALIDATIONS record
+// (LogLogicalInvalidations, wal_level = logical): xl_xact_invals {int nmsgs;
+// SharedInvalidationMessage msgs[]} with one SharedInvalRelcacheMsg {id = -2,
+// dbId, relId} per relation, and xid in the record header. Logical decoding
+// marks the transaction as having catalog changes from it
+// (ReorderBufferXidSetCatalogChanges), so a decoder's historic snapshot sees
+// the catalog rows the transaction wrote. M0149-0036.
+func EncodeXactInvalidationsPG(xid storage.TransactionID, dbOID uint32, relOIDs []uint32) ([]byte, error) {
+	main := make([]byte, 4+sizeofSharedInvalidationMessage*len(relOIDs))
+	le := binary.LittleEndian
+	le.PutUint32(main[0:4], uint32(int32(len(relOIDs))))
+	for i, rel := range relOIDs {
+		m := main[4+i*sizeofSharedInvalidationMessage:]
+		m[0] = uint8(0xFE) // sharedInvalRelcacheID (-2) as int8
+		le.PutUint32(m[4:8], dbOID)
+		le.PutUint32(m[8:12], rel)
+	}
+	return framedAssemble(RmgrXact, xlogXactInvalidations, uint32(xid), main, nil)
+}

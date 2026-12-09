@@ -16847,6 +16847,9 @@ verify each at HEAD when the task starts.
     - Next link \(e\): emit XLOG\_XACT\_INVALIDATIONS \(LogLogicalInvalidations\) or XLOG\_HEAP2\_NEW\_CID for catalog
       writes at wal\_level = logical \(SnapBuildXidHasCatalogChanges\). Path\-to\-TAP: 010 ← \(e\).
     - Movement: tap 010 still 2/3 pairings; the third now fails one step later.
+  - Slice 3 LANDED — DONE \(the `[!]` → `[x]` flip is lineage\-guard\-blocked\): \(e\) at wal\_level = logical a catalog
+    row write logs XLOG\_XACT\_INVALIDATIONS with the writer xid \(logLogicalCatalogChange, EncodeXactInvalidationsPG\).
+    - Movement: tap 010 3/3 pairings — TestPort\_Recovery010LogicalDecodingTimelines ungated, promoted to port.
 - [!] **M0149-0037 — port recovery/t/044_invalidate_inactive_slots.pl** — blocked-on M0149-0037a
   Kind: impl
   Parent: none

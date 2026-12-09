@@ -90,3 +90,32 @@ transactions under wal\_level = logical.
 
 Checks: alter\_table regress 614 (unchanged; one run read 616 and two reruns
 614, a flake); create\_table 119 (unchanged).
+
+## Slice 3: catalog changes in the WAL; port passing (2026-12-10)
+
+`logLogicalCatalogChange` (executor/operators\_ddl.go, called by
+`writeHeapRowCanonical`) is LogLogicalInvalidations for goopg's catalog
+writes. At `wal_level = logical`, the first catalog row a (sub)transaction
+writes within a statement appends XLOG\_XACT\_INVALIDATIONS
+(`xlog.EncodeXactInvalidationsPG`):
+- the body is xl\_xact\_invals with one SharedInvalRelcacheMsg
+  {id -2, dbId, relId} for the catalog written;
+- the xid is in the record header.
+
+PG's decode.c then calls ReorderBufferXidSetCatalogChanges, so the
+snapshot builder counts the transaction as catalog-modifying and the
+historic snapshot sees its pg\_class / pg\_attribute rows. goopg's own
+decoder reads the live catalog and ignores the record; goopg's redo treats
+it as a no-op.
+
+**Result.** TestPort\_Recovery010LogicalDecodingTimelines passes on all three
+pairings. It is ungated and promoted to `port` / pass-required. The
+logical-decoding ports and subscription 001–004 and 006–012 still pass.
+
+Ledgered:
+- the relcache message names the catalog written, not the user relation;
+  PG logs the precise catcache/relcache messages;
+- only rows written through `writeHeapRowCanonical` are covered; in-place
+  updates and xmax stamps are not;
+- goopg writes no XLOG\_HEAP2\_NEW\_CID, so a decoder cannot tell catalog
+  versions apart within one transaction (command ids).

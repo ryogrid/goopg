@@ -2,7 +2,6 @@ package testport
 
 import (
 	"context"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -25,14 +24,9 @@ import (
 // It runs in three pairings: all-goopg, a PG 18.3 primary with a goopg
 // standby, and a goopg primary with a PG 18.3 standby. PG nodes use the
 // test-module toolchain (test_decoding). M0149-0036.
-//
-// Gated by GOOPG_TAP_010=1 until it passes.
 func TestPort_Recovery010LogicalDecodingTimelines(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_010") == "" {
-		t.Skip("010 port is not passing yet (M0149-0036); set GOOPG_TAP_010=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

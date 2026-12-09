@@ -22351,7 +22351,36 @@ func writeHeapRowCanonical(ctx *Context, rel storage.RelFileNode, cols []catalog
 	if err := maintainCatalogIndexes(ctx, rel, row, tid); err != nil {
 		return tid, err
 	}
+	logLogicalCatalogChange(ctx, rel)
 	return tid, nil
+}
+
+// logLogicalCatalogChange is LogLogicalInvalidations for goopg's catalog
+// writes: at wal_level = logical, the first catalog row a (sub)transaction
+// writes appends an XLOG_XACT_INVALIDATIONS record naming the catalog, so a
+// PostgreSQL node decoding this WAL counts the transaction as catalog-
+// modifying and its historic snapshot sees the rows (snapbuild.c
+// SnapBuildXidHasCatalogChanges). goopg's own decoder reads the live
+// catalog and ignores the record. Best-effort, like the other catalog WAL.
+// M0149-0036.
+func logLogicalCatalogChange(ctx *Context, rel storage.RelFileNode) {
+	if ctx == nil || ctx.WAL == nil || rel.RelOid >= catalog.FirstUserOID || ctx.GetSetting == nil {
+		return
+	}
+	xid := effectiveWriterXID(ctx)
+	if xid == storage.InvalidTransactionID || ctx.Tx.CatalogChangeLoggedXID == xid {
+		return
+	}
+	if lvl, ok := ctx.GetSetting("wal_level"); !ok || !strings.EqualFold(lvl, "logical") {
+		return
+	}
+	rec, err := xlog.EncodeXactInvalidationsPG(xid, storage.StorageDBOid(rel.DBOid), []uint32{rel.RelOid})
+	if err != nil {
+		return
+	}
+	if _, _, err := ctx.WAL.Append(rec); err == nil {
+		ctx.Tx.CatalogChangeLoggedXID = xid
+	}
 }
 
 // execCreateTrigger registers a trigger on a table. M0096-0012.
