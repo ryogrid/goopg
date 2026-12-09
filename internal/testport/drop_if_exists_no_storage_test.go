@@ -25,8 +25,12 @@ import (
 //
 //   - the pgbench-style DROP IF EXISTS creates NO relation file (no
 //     user-range 0-byte stubs),
-//   - it consumes no OIDs: the first CREATE afterwards lands on the
-//     next-in-sequence relfilenode (max pg_class oid + 1).
+//   - it consumes no OIDs: the first CREATE afterwards lands exactly one
+//     CREATE's OID stride past the previous one. A CREATE TABLE takes three
+//     OIDs, as in PG 18.3 (heap_create_with_catalog: the relation, then its
+//     array type and row type), so the stride is measured from two CREATEs
+//     in a row rather than assumed; PG 18.3 gives 16384, 16387 across this
+//     DROP.
 //
 // NOTICE wording ("table ... does not exist, skipping") is asserted at the
 // executor level (internal/executor/drop_truncate_nostorage_test.go); the
@@ -64,12 +68,16 @@ func TestDropTableIfExistsMissingNoStorage(t *testing.T) {
 		}
 		return out
 	}
-	// Baseline: a simple CREATE TABLE takes the next free OID, so a second
-	// simple CREATE right after it gets +1. If the DROP burned oids, the
-	// post-drop CREATE would land further along.
+	// Baseline: two CREATEs in a row give one CREATE's OID stride. If the
+	// DROP burned oids, the post-drop CREATE would land further along than
+	// one stride past ref_before.
+	if err := runSQLSimple(t, c, "CREATE TABLE ref_first(b int)"); err != nil {
+		t.Fatalf("CREATE ref_first: %v", err)
+	}
 	if err := runSQLSimple(t, c, "CREATE TABLE ref_before(b int)"); err != nil {
 		t.Fatalf("CREATE ref_before: %v", err)
 	}
+	firstRFN := queryScalar(t, c, "SELECT relfilenode::text FROM pg_class WHERE relname='ref_first'")
 	refRFN := queryScalar(t, c, "SELECT relfilenode::text FROM pg_class WHERE relname='ref_before'")
 	maxOID := queryScalar(t, c, "SELECT coalesce(max(oid),0)::text FROM pg_class WHERE oid >= 16384")
 	before := fileSet()
@@ -100,15 +108,17 @@ func TestDropTableIfExistsMissingNoStorage(t *testing.T) {
 	if err := runSQLSimple(t, c, "CREATE TABLE probe_after(b int)"); err != nil {
 		t.Fatalf("CREATE probe_after: %v", err)
 	}
-	wantNext := func() string {
-		n, err := strconv.Atoi(refRFN)
+	atoi := func(name, v string) int {
+		n, err := strconv.Atoi(v)
 		if err != nil {
-			t.Fatalf("parse ref_before relfilenode %q: %v", refRFN, err)
+			t.Fatalf("parse %s relfilenode %q: %v", name, v, err)
 		}
-		return strconv.Itoa(n + 1)
+		return n
 	}
+	stride := atoi("ref_before", refRFN) - atoi("ref_first", firstRFN)
+	want := strconv.Itoa(atoi("ref_before", refRFN) + stride)
 	gotRFN := queryScalar(t, c, "SELECT relfilenode::text FROM pg_class WHERE relname='probe_after'")
-	if gotRFN != wantNext() {
-		t.Fatalf("probe_after relfilenode = %s, want %s (ref_before %s + 1; the drop burned no oids)", gotRFN, wantNext(), refRFN)
+	if gotRFN != want {
+		t.Fatalf("probe_after relfilenode = %s, want %s (ref_before %s + one CREATE stride %d; the drop burned no oids)", gotRFN, want, refRFN, stride)
 	}
 }

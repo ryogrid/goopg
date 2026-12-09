@@ -1932,12 +1932,20 @@ heuristic stays live.)
     - Filed: M0149\-0132 \(PG ends this stream with CommandComplete COPY 0, goopg with CopyDone\), M0149\-0133 \(the
       mid\-stream error path still returns to the read loop while the feedback reader runs\).
   Movement: none — correctness fix — no plan instrument \(race detector\)\.
-- [ ] **testport/TestDropTableIfExistsMissingNoStorage — probe\_after relfilenode 16388, want 16386 \(the drop burned oids\)** \(AI\-20261209\-094030\-002; repro: `go test \-v \-run '^TestDropTableIfExistsMissingNoStorage$' \./internal/testport/`\)
+- [x] **testport/TestDropTableIfExistsMissingNoStorage — probe\_after relfilenode 16388, want 16386 \(the drop burned oids\)** \(AI\-20261209\-094030\-002; repro: `go test \-v \-run '^TestDropTableIfExistsMissingNoStorage$' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
     reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
     re\-run the repro on an idle host before treating it as a defect.
+  - 2026\-12\-09 DONE \(test\-only\). Fails 3/3 at HEAD 38735321e on an idle host: not load. The DROP burns no OIDs; the
+    test's hard\-coded \+1 was wrong. A CREATE TABLE takes three OIDs in PG 18.3 \(the relation, its array type and
+    row type, heap\_create\_with\_catalog\), and goopg now takes three too: on a scratch PG 18.3, ref\_before 16384
+    and, across this DROP, probe\_after 16387; goopg 16385 and 16388.
+    - Fix: the test measures one CREATE's OID stride from two CREATEs in a row and expects probe\_after one stride
+      past ref\_before. 3/3 PASS. Mutation check: a CREATE TYPE / DROP TYPE pair inside the DROP step \(burns OIDs,
+      creates no file\) fails it \(16394, want 16391\).
+  Movement: none — test\-only \(stale expectation\)\.
 - [ ] **testport/TestPort\_PgDumpConnectionSetup\-nightly\-reopen\-20261209 — DU\-002 round\-trip restore: schema "grant\_sch" already exists** \(AI\-20261209\-094030\-003; repro: `go test \-v \-run '^TestPort\_PgDumpConnectionSetup$' \./internal/testport/`\)
   Kind: test
   Parent: none
