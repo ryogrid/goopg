@@ -461,8 +461,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 		ectx.OnSubscriptionChange = s.applyLauncher.Wake
 		if s.replHandler != nil && connTx != nil {
 			pid := int32(connTx.BackendPID)
-			ectx.LogicalSlotChanges = func(slot string, peek bool, options []string, physDBOid, nsDBOid uint32) ([]executor.LogicalSlotChange, error) {
-				return s.replHandler.SQLSlotChanges(pid, slot, peek, options, physDBOid, nsDBOid)
+			ectx.LogicalSlotChanges = func(slot string, peek, binary bool, options []string, physDBOid, nsDBOid uint32) ([]executor.LogicalSlotChange, error) {
+				return s.replHandler.SQLSlotChanges(pid, slot, peek, binary, options, physDBOid, nsDBOid)
 			}
 		}
 		ectx.CreateSubscriptionSlot, ectx.DropSubscriptionSlot, ectx.CheckPublicationsOnPublisher,

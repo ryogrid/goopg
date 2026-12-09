@@ -718,7 +718,7 @@ type Context struct {
 	// where it is, options are the VARIADIC name/value list. physDBOid is
 	// the connection's pg_database.oid, nsDBOid its catalog namespace. Nil
 	// when the server has no walsender handler.
-	LogicalSlotChanges func(slot string, peek bool, options []string, physDBOid, nsDBOid uint32) ([]LogicalSlotChange, error)
+	LogicalSlotChanges func(slot string, peek, binary bool, options []string, physDBOid, nsDBOid uint32) ([]LogicalSlotChange, error)
 	// CreateSubscriptionSlot / DropSubscriptionSlot create and drop a
 	// subscription's slot on its publisher (CreateSubscription's
 	// walrcv_create_slot, DropSubscription's ReplicationSlotDropAtPubNode).

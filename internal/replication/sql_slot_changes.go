@@ -26,7 +26,11 @@ import (
 // connection's database (logical messages from another database are
 // skipped), nsDBOid its catalog namespace. pid is the calling backend's
 // pid: it holds the slot for the whole call, as PG's backend does.
-func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek bool, options []string, physDBOid, nsDBOid uint32) ([]executor.LogicalSlotChange, error) {
+//
+// binary is false for pg_logical_slot_{get,peek}_changes, whose data
+// column is text: the slot's plugin must then produce textual output
+// (test_decoding), as pg_logical_slot_get_changes_guts checks.
+func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, options []string, physDBOid, nsDBOid uint32) ([]executor.LogicalSlotChange, error) {
 	if s.cfg.WAL == nil || s.cfg.Slots == nil || s.cfg.WALDirPath == "" {
 		return nil, &executor.ExecError{Code: "0A000", Message: "logical decoding requires a configured WAL writer and slot registry"}
 	}
@@ -52,15 +56,34 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek bool, options 
 	if slot.Kind != xlog.SlotLogical {
 		return nil, &executor.ExecError{Code: "55000", Message: "cannot use physical replication slot for logical decoding"}
 	}
-	if slot.Plugin != "" && slot.Plugin != "pgoutput" {
+	if slot.Plugin != "" && slot.Plugin != "pgoutput" && slot.Plugin != "test_decoding" {
 		return nil, &executor.ExecError{Code: "0A000", Message: fmt.Sprintf("logical decoding output plugin \"%s\" is not supported", slot.Plugin)}
 	}
 	if len(options)%2 != 0 {
 		return nil, &executor.ExecError{Code: "0A000", Message: "array must have even number of elements"}
 	}
 	opts := map[string]string{}
+	pairs := make([][2]string, 0, len(options)/2)
 	for i := 0; i+1 < len(options); i += 2 {
 		opts[strings.ToLower(options[i])] = options[i+1]
+		pairs = append(pairs, [2]string{options[i], options[i+1]})
+	}
+	textual := slot.Plugin == "test_decoding"
+	if !binary && !textual {
+		// pgoutput's startup callback runs first and wants its two
+		// options (pgoutput.c parse_output_parameters).
+		for _, o := range []string{"proto_version", "publication_names"} {
+			if _, ok := opts[o]; !ok {
+				return nil, &executor.ExecError{Code: "22023", Message: fmt.Sprintf("option \"%s\" missing", o)}
+			}
+		}
+		fn := "pg_logical_slot_get_changes"
+		if peek {
+			fn = "pg_logical_slot_peek_changes"
+		}
+		return nil, &executor.ExecError{Code: "0A000", Message: fmt.Sprintf(
+			"logical decoding output plugin \"%s\" produces binary output, but function \"%s(name,pg_lsn,integer,text[])\" expects textual data",
+			slot.Plugin, fn)}
 	}
 
 	dbOidVar := []uint32{nsDBOid}
@@ -68,6 +91,29 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek bool, options 
 		func(schema string) bool { return schema == "" || schema == "pg_catalog" || schema == "public" },
 		dbOidVar...), dbOidVar...)
 	col := &sqlChangeCollector{}
+	var dec *xlog.Decoder
+	if textual {
+		td, terr := xlog.NewTestDecoding(snap, col, pairs)
+		if terr != nil {
+			return nil, &executor.ExecError{Code: "22023", Message: terr.Error()}
+		}
+		dec = xlog.NewDecoder(&textChangePlugin{td: td, col: col})
+		// ctx->write_location: each row carries the LSN of the callback
+		// that wrote it — the transaction's first record for BEGIN, the
+		// change's, the commit record's for COMMIT.
+		dec.SetWriteLocationHook(func(lsn uint64) { col.lsn = lsn })
+	} else {
+		var derr error
+		if dec, derr = s.pgoutputSQLDecoder(im, snap, col, opts, dbOidVar); derr != nil {
+			return nil, derr
+		}
+	}
+	dec.SetDatabase(physDBOid)
+	return s.runSQLDecoding(dec, col, slotName, slot, peek)
+}
+
+// pgoutputSQLDecoder is the binary functions' pgoutput setup.
+func (s *Handler) pgoutputSQLDecoder(im *catalog.InMemory, snap *xlog.CatalogSnapshot, col *sqlChangeCollector, opts map[string]string, dbOidVar []uint32) (*xlog.Decoder, error) {
 	pg := xlog.NewPgOutput(snap, col)
 	pg.SetLogger(s.cfg.Logger)
 	if pubNames := splitPublicationNames(opts["publication_names"]); len(pubNames) > 0 && s.cfg.PubSub != nil {
@@ -81,8 +127,12 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek bool, options 
 		pg.SetMessages(on)
 	}
 	plugin := &sqlChangePlugin{pg: pg, col: col}
-	dec := xlog.NewDecoder(plugin)
-	dec.SetDatabase(physDBOid)
+	return xlog.NewDecoder(plugin), nil
+}
+
+// runSQLDecoding reads the slot's WAL to the current end through dec and,
+// unless peeking, advances the slot's confirmed_flush_lsn.
+func (s *Handler) runSQLDecoding(dec *xlog.Decoder, col *sqlChangeCollector, slotName string, slot xlog.Slot, peek bool) ([]executor.LogicalSlotChange, error) {
 
 	segSize := s.cfg.WALSegmentSize
 	if segSize <= 0 {
@@ -185,6 +235,35 @@ func (p *sqlChangePlugin) LogicalMessage(xid storage.TransactionID, lsn uint64, 
 		p.col.xid = 0
 	}
 	err := p.pg.LogicalMessage(xid, lsn, transactional, prefix, content)
+	p.col.xid = saved
+	return err
+}
+
+// textChangePlugin forwards to test_decoding; the decoder's write-location
+// hook has already set the row's LSN, so only the xid is tracked here.
+type textChangePlugin struct {
+	td  *xlog.TestDecoding
+	col *sqlChangeCollector
+}
+
+func (p *textChangePlugin) Begin(xid storage.TransactionID, commitLSN uint64) error {
+	p.col.xid = uint32(xid)
+	return p.td.Begin(xid, commitLSN)
+}
+
+func (p *textChangePlugin) Change(c xlog.Change) error { return p.td.Change(c) }
+
+func (p *textChangePlugin) Commit(xid storage.TransactionID, commitLSN uint64) error {
+	return p.td.Commit(xid, commitLSN)
+}
+
+func (p *textChangePlugin) LogicalMessage(xid storage.TransactionID, lsn uint64, transactional bool, prefix string, content []byte) error {
+	saved := p.col.xid
+	p.col.lsn = lsn
+	if !transactional {
+		p.col.xid = 0
+	}
+	err := p.td.LogicalMessage(xid, lsn, transactional, prefix, content)
 	p.col.xid = saved
 	return err
 }

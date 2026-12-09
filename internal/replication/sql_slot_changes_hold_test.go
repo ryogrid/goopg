@@ -37,7 +37,7 @@ func TestSQLSlotChangesHoldsSlot(t *testing.T) {
 	const pid, other = 41, 42
 	check := func(slot string, options []string, wantCode, wantMsg string) {
 		t.Helper()
-		_, err := h.SQLSlotChanges(pid, slot, false, options, 5, 0)
+		_, err := h.SQLSlotChanges(pid, slot, false, true, options, 5, 0)
 		if wantCode == "" {
 			if err != nil {
 				t.Errorf("%s %v: %v", slot, options, err)

@@ -2099,12 +2099,17 @@ heuristic stays live.)
     - Test TestUpsertExpressionArbiterUpdatesOwnRow; the InsertConflict isolation family passes 7/7 \(incl.
       specconflict\).
     - Movement: regress insert\_conflict 111→111, triggers 784→783 \(inventory updated\).
-- [ ] **testport/TestPort\_RoutinesArePerDatabase\-nightly\-20261210 — failed again in the 20261210 nightly** \(AI\-20261210\-000429\-002; repro: `go test \-v \-run '^TestPort\_RoutinesArePerDatabase$' \./internal/testport/`\)
+- [x] **testport/TestPort\_RoutinesArePerDatabase\-nightly\-20261210 — failed again in the 20261210 nightly** \(AI\-20261210\-000429\-002; repro: `go test \-v \-run '^TestPort\_RoutinesArePerDatabase$' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Filed 2026\-12\-10, not worked. The nightly testport stage \(00:04–02:xx\) ran beside this loop's postmaster and
     testport gates. The repro passes at 05:40 on an idle host \(M0149\-0030a tree\). Treat it as load\-induced unless it
     recurs; the 2026\-12\-09 item \(restart 1: server exited early\) is the same test.
+  - 2026\-12\-10 CORRECTED and merged into M0149\-0120. The earlier "load flake" reading is wrong. The nightly log shows
+    a clean shutdown followed by a start refused with "early end of WAL: replay stopped at lsn 33562641 \(bad xlog
+    total length: xl\_tot\_len=9\)". That is M0149\-0120's exact signature, and the run is intermittent \(one idle
+    pass proves nothing\). M0149\-0120 is an S2 awaiting owner placement; not self\-selected.
+  Movement: none — merged into M0149\-0120\.
 
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
@@ -16779,6 +16784,18 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: M0149-0035
   - Shared prerequisite of 006 \(M0149\-0035\) and 010 \(M0149\-0036\). An xlog.OutputPlugin \(internal/access/transam/xlog/decoder.go\) producing contrib/test\_decoding's text \("BEGIN <xid>", "table public.t: INSERT: a\[integer\]:1", "COMMIT <xid>"; include\-xids / skip\-empty\-xacts options\); the four SRFs over a logical slot \(confirmed\_flush advance for get, none for peek\); the walsender accepting test\_decoding for pg\_recvlogical. CREATE EXTENSION is not needed \(test\_decoding is a plugin, loaded by name\).
+  - 2026\-12\-10 selected \(item 10 in file order; 0031 / 0032g / 0032h / 0033\* skipped as detours, 0034 `[!]`\).
+    Path\-to\-TAP: 006 ← 0035a \(006 creates a test\_decoding slot and decodes it via SQL and pg\_recvlogical\).
+  - 2026\-12\-10 slice 1 LANDED:
+    - xlog.TestDecoding \(test\_decoding.c: startup options and errors, BEGIN/COMMIT, change / truncate /
+      message lines, print\_literal, key\-only old tuples\);
+    - text pg\_logical\_slot\_\{get,peek\}\_changes as FROM SRFs; SQLSlotChanges binary flag and the PG
+      text\-vs\-binary errors; test\_decoding accepted by pg\_create\_logical\_replication\_slot.
+    - Test TestPort\_TestDecodingSQLMatchesPG: byte\-identical to PG 18.3 \(pg183\-inj\) on 13 checks.
+    - Movement: tap 006 — no port yet \(it still needs slices 2\-3\).
+    - Next: slice 2, builtin SRFs in the select list \(006 runs `SELECT pg_logical_slot_get_changes\(…\);`\); then
+      slice 3, test\_decoding through the walsender for pg\_recvlogical. Design:
+      docs/design/0100\-0149/0149\-0035a\-test\-decoding.md.
 - [!] **M0149-0036 — port recovery/t/010_logical_decoding_timelines.pl** — blocked-on M0149-0035a
   Kind: impl
   Parent: none
@@ -18649,6 +18666,7 @@ verify each at HEAD when the task starts.
   - Older than M0149-0080b: a207ebb9b passed 1 of 4 runs. Three runs each: fedbeb288, 0eb30eb22 and 2e6c1be66 failed 2, 076eb4c13 failed 1, 3f70952ea failed 2. The start of the bug has not been found. Dropping and recreating a database, with or without a function in it, did not reproduce it \(one run each\). Do not use GOOPG\_WAL\_ALLOW\_EARLY\_END to hide it: it discards WAL.
   - 2026\-12\-09: also nightly AI\-20261209\-094030\-006 \(TestPort\_RoutinesArePerDatabase "restart 1: start failed;
     process exited early"\). Still reproduces: 2 of 3 runs at HEAD 544ffddc1 on an idle host.
+  - 2026\-12\-10: again in nightly AI\-20261210\-000429\-002 at the same lsn 33562641 \(the third nightly sighting\).
 - [ ] **M0149-0121 — a rolled-back ALTER TABLE ... REPLICA IDENTITY stays in effect until a restart** \(filed 2026-12-01 by M0149-0080h\)
   Kind: impl
   Movement: none — correctness — no plan instrument

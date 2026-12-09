@@ -56,14 +56,14 @@ func TestSQLDecodingStart(t *testing.T) {
 	var buf bytes.Buffer
 	h := &Handler{cfg: Config{WAL: w, Slots: slots, WALDirPath: walDir, Catalog: catalog.NewInMemory(),
 		Logger: slog.New(slog.NewTextHandler(&buf, nil))}}
-	if _, err := h.SQLSlotChanges(41, "lo", true, []string{"messages"}, db, 0); err == nil {
+	if _, err := h.SQLSlotChanges(41, "lo", true, true, []string{"messages"}, db, 0); err == nil {
 		t.Error("an odd option list succeeded")
 	}
 	if buf.Len() != 0 {
 		t.Errorf("a refused call logged %q", buf.String())
 	}
 
-	rows, err := h.SQLSlotChanges(41, "lo", true, []string{"messages", "true"}, db, 0)
+	rows, err := h.SQLSlotChanges(41, "lo", true, true, []string{"messages", "true"}, db, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

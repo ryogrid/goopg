@@ -29,6 +29,8 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 
 	"pg_logical_slot_get_binary_changes":  pgLogicalSlotGetBinaryChanges,
 	"pg_logical_slot_peek_binary_changes": pgLogicalSlotPeekBinaryChanges,
+	"pg_logical_slot_get_changes":         pgLogicalSlotGetChanges,
+	"pg_logical_slot_peek_changes":        pgLogicalSlotPeekChanges,
 }
 
 // builtinSRFNotStrict names the functions whose NULL arguments are
@@ -37,6 +39,8 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 var builtinSRFNotStrict = map[string]bool{
 	"pg_logical_slot_get_binary_changes":  true,
 	"pg_logical_slot_peek_binary_changes": true,
+	"pg_logical_slot_get_changes":         true,
+	"pg_logical_slot_peek_changes":        true,
 }
 
 type builtinSRFScanOp struct {
@@ -240,19 +244,29 @@ func pgStatFile(ctx *Context, args []Datum) ([]Row, error) {
 }
 
 func pgLogicalSlotGetBinaryChanges(ctx *Context, args []Datum) ([]Row, error) {
-	return pgLogicalSlotBinaryChanges(ctx, args, false)
+	return pgLogicalSlotChanges(ctx, args, false, true)
 }
 
 func pgLogicalSlotPeekBinaryChanges(ctx *Context, args []Datum) ([]Row, error) {
-	return pgLogicalSlotBinaryChanges(ctx, args, true)
+	return pgLogicalSlotChanges(ctx, args, true, true)
 }
 
-// pgLogicalSlotBinaryChanges is pg_logical_slot_get_changes_guts with
-// binary output: (slot_name, upto_lsn, upto_nchanges, VARIADIC options).
+// pgLogicalSlotGetChanges / pgLogicalSlotPeekChanges are the textual
+// variants: data is text, and the slot's plugin must produce textual
+// output (test_decoding). M0149-0035a.
+func pgLogicalSlotGetChanges(ctx *Context, args []Datum) ([]Row, error) {
+	return pgLogicalSlotChanges(ctx, args, false, false)
+}
+
+func pgLogicalSlotPeekChanges(ctx *Context, args []Datum) ([]Row, error) {
+	return pgLogicalSlotChanges(ctx, args, true, false)
+}
+
+// pgLogicalSlotChanges is pg_logical_slot_get_changes_guts: (slot_name, upto_lsn, upto_nchanges, VARIADIC options).
 // The slot name is required (22004 "slot name must not be null", as
 // pg_logical_slot_get_changes_guts reports); upto_lsn / upto_nchanges are
 // accepted but only NULL (decode to the current end of WAL) is honoured.
-func pgLogicalSlotBinaryChanges(ctx *Context, args []Datum, peek bool) ([]Row, error) {
+func pgLogicalSlotChanges(ctx *Context, args []Datum, peek, binary bool) ([]Row, error) {
 	if len(args) < 3 {
 		return nil, &ExecError{Code: "42883", Message: "function requires slot_name, upto_lsn and upto_nchanges"}
 	}
@@ -269,14 +283,18 @@ func pgLogicalSlotBinaryChanges(ctx *Context, args []Datum, peek bool) ([]Row, e
 		}
 		options = append(options, a.StringValue())
 	}
-	changes, err := ctx.LogicalSlotChanges(args[0].StringValue(), peek, options,
+	changes, err := ctx.LogicalSlotChanges(args[0].StringValue(), peek, binary, options,
 		logicalMessageDBOid(ctx), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if err != nil {
 		return nil, err
 	}
 	rows := make([]Row, 0, len(changes))
 	for _, c := range changes {
-		rows = append(rows, Row{NewStringDatum(formatPgLSN(c.LSN)), NewIntDatum(int64(c.XID)), NewBytesDatum(c.Data)})
+		data := NewBytesDatum(c.Data)
+		if !binary {
+			data = NewStringDatum(string(c.Data))
+		}
+		rows = append(rows, Row{NewStringDatum(formatPgLSN(c.LSN)), NewIntDatum(int64(c.XID)), data})
 	}
 	return rows, nil
 }

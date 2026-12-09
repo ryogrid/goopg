@@ -178,7 +178,7 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 		return Datum{}, &ExecError{Code: "0A000", Pos: x.Pos(),
 			Message: "temporary replication slots are not supported"}
 	}
-	if plugin := pluginD.StringValue(); plugin != "pgoutput" {
+	if plugin := pluginD.StringValue(); plugin != "pgoutput" && plugin != "test_decoding" {
 		// LoadOutputPluginCallbacks: an output plugin goopg does not have.
 		return Datum{}, &ExecError{Code: "58P01", Pos: x.Pos(),
 			Message: fmt.Sprintf("could not access file \"%s\": No such file or directory", plugin)}

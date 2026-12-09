@@ -26,6 +26,8 @@ var builtinSRFSpecs = map[string]builtinSRFSpec{
 	// name/value pairs arrive as further arguments.
 	"pg_logical_slot_get_binary_changes":  {minArgs: 3, maxArgs: 1 << 16},
 	"pg_logical_slot_peek_binary_changes": {minArgs: 3, maxArgs: 1 << 16},
+	"pg_logical_slot_get_changes":         {minArgs: 3, maxArgs: 1 << 16},
+	"pg_logical_slot_peek_changes":        {minArgs: 3, maxArgs: 1 << 16},
 }
 
 // IsBuiltinSRF reports whether name is planned as a BuiltinSRFScan.
