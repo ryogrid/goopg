@@ -76,6 +76,16 @@ if [[ ! -e "${NIGHTLY_SRC_ROOT}/postgres/local_install" ]]; then
             || progress "RUN" "WARN: could not link postgres/ into ${NIGHTLY_SRC_ROOT} — testport fixture lookups will miss"
     fi
 fi
+# The PG 18.3 test-module toolchain (scripts/build-pg183-toolchain.sh) lives
+# in the git-ignored tmp/pg183-inj, which a worktree does not carry; ports
+# that start PG nodes with test modules look for it under the source root
+# (tapnode.ModulesBinDir). Link it in like postgres/ (AI-20261209-094030-007:
+# TestPort_Subscription002Types failed "test-module toolchain is missing").
+if [[ -d "${REPO_ROOT}/tmp/pg183-inj" && ! -e "${NIGHTLY_SRC_ROOT}/tmp/pg183-inj" ]]; then
+    mkdir -p "${NIGHTLY_SRC_ROOT}/tmp" \
+        && ln -s "${REPO_ROOT}/tmp/pg183-inj" "${NIGHTLY_SRC_ROOT}/tmp/pg183-inj" 2>/dev/null \
+        || progress "RUN" "WARN: could not link tmp/pg183-inj into ${NIGHTLY_SRC_ROOT} — test-module ports will fail"
+fi
 
 # --- meta.json ----------------------------------------------------------------
 sha="$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)"

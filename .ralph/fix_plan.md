@@ -2007,20 +2007,30 @@ heuristic stays live.)
     - TestPort\_Recovery012Subtransactions 3/3 pairings, twice; TestRoutineSignatureKeysBuiltinAliasesAlike \(mutation
       check: without the canonical names it fails\).
   Movement: yes — tap 012\_subtransactions pg18\-primary\-goopg\-standby fail→pass \(3/3 pairings\)\.
-- [ ] **testport/TestPort\_RoutinesArePerDatabase — restart 1: server exited early** \(AI\-20261209\-094030\-006; repro: `go test \-v \-run '^TestPort\_RoutinesArePerDatabase$' \./internal/testport/`\)
+- [x] **testport/TestPort\_RoutinesArePerDatabase — restart 1: server exited early** \(AI\-20261209\-094030\-006; repro: `go test \-v \-run '^TestPort\_RoutinesArePerDatabase$' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
     reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
     re\-run the repro on an idle host before treating it as a defect.
   - Same test as the open S2 M0149\-0120 \(after a clean shutdown the server can refuse to start\); probably the same defect.
-- [ ] **testport/TestPort\_Subscription002Types — the PG 18.3 test\-module toolchain \(tmp/pg183\-inj\) is missing from the nightly's source copy** \(AI\-20261209\-094030\-007; repro: `go test \-v \-run '^TestPort\_Subscription002Types$' \./internal/testport/`\)
+  - 2026\-12\-09 merged into M0149\-0120 \(same subject: the server refuses to start after a clean shutdown\), per the
+    M\-NIGHTLY rule for a subject with an open task. 2 of 3 runs failed at HEAD 544ffddc1 on an idle host, so not
+    load\-induced. M0149\-0120 is an S2 awaiting owner placement; not self\-selected.
+  Movement: none — merged into M0149\-0120\.
+- [x] **testport/TestPort\_Subscription002Types — the PG 18.3 test\-module toolchain \(tmp/pg183\-inj\) is missing from the nightly's source copy** \(AI\-20261209\-094030\-007; repro: `go test \-v \-run '^TestPort\_Subscription002Types$' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
     reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
     re\-run the repro on an idle host before treating it as a defect.
   - Infrastructure, not the engine: the nightly builds from tmp/nightly\-src\-<run>, which has no tmp/pg183\-inj.
+  - 2026\-12\-09 DONE \(ci only\). The nightly runs Go from a detached worktree \(tmp/nightly\-src\-<run>\); it linked
+    postgres/ in but not the git\-ignored tmp/pg183\-inj, and tapnode.ModulesBinDir looks under the source root.
+    ci/batch/run\-nightly.sh now links tmp/pg183\-inj the same way. Checked with a throwaway worktree set up like the
+    nightly's: TestPort\_Subscription002Types 3/3 pairings PASS from inside it; removing the worktree left
+    tmp/pg183\-inj and postgres/ intact.
+  Movement: none — nightly infrastructure\.
 - [ ] **regress/suite\-wedge — the temp case hit the 120 s per\-case timeout** \(AI\-20261209\-094030\-008; repro: `go test \-v \-run 'TestPort\_RegressSuite/temp' \./internal/testport/`\)
   Kind: test
   Parent: none
@@ -17246,6 +17256,8 @@ verify each at HEAD when the task starts.
   - > **ESCALATION 2026-12-01 \(S2, CRITICAL, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - Reproduced, intermittent: go test -count=3 -v -run TestPort\_RoutinesArePerDatabase ./internal/testport/ \(default harness, fast shutdown, then start\). The server exits with "wal replay: wal: early end of WAL: replay stopped at lsn 33562641 \(bad xlog total length: xl\_tot\_len=9\) but durable WAL continues at lsn 33570889". Every captured failure stopped at lsn 33562641.
   - Older than M0149-0080b: a207ebb9b passed 1 of 4 runs. Three runs each: fedbeb288, 0eb30eb22 and 2e6c1be66 failed 2, 076eb4c13 failed 1, 3f70952ea failed 2. The start of the bug has not been found. Dropping and recreating a database, with or without a function in it, did not reproduce it \(one run each\). Do not use GOOPG\_WAL\_ALLOW\_EARLY\_END to hide it: it discards WAL.
+  - 2026\-12\-09: also nightly AI\-20261209\-094030\-006 \(TestPort\_RoutinesArePerDatabase "restart 1: start failed;
+    process exited early"\). Still reproduces: 2 of 3 runs at HEAD 544ffddc1 on an idle host.
 - [ ] **M0149-0121 — a rolled-back ALTER TABLE ... REPLICA IDENTITY stays in effect until a restart** \(filed 2026-12-01 by M0149-0080h\)
   Kind: impl
   Movement: none — correctness — no plan instrument
