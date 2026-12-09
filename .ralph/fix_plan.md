@@ -16811,6 +16811,14 @@ verify each at HEAD when the task starts.
     - Movement: tap 006 — goopg passes every assertion up to "slot advancing with logical slot".
     - Next: logical slot advance \(executor/expr\_replslot.go evalPgReplicationSlotAdvance refuses logical
       slots\), then pg\_stat\_replication\_slots \+ pg\_stat\_reset\_replication\_slot; then ungate and promote 006.
+  - 2026\-12\-10 slice 4 LANDED — DONE \(status stays `[ ]` only because of the lineage\-guard ESCALATION\):
+    - logical pg\_replication\_slot\_advance \(Handler.SQLSlotAdvance: fast\-forward decode, AdvanceLogicalFeedback,
+      persisted\);
+    - pg\_stat\_replication\_slots \+ pg\_stat\_reset\_replication\_slot, fed by the decoder's stats hook and persisted
+      in pg\_stat/pgstat.stat as PG's 'N' entries.
+    - Movement: tap 006 — TestPort\_Recovery006LogicalDecoding passes \(goopg \+ PG 18.3 reference\); ungated,
+      promoted to port in the inventory. M0149\-0035 \(`[!]` blocked\-on 0035a\) and M0149\-0036 \(010, blocked on
+      0035a\) are now unblocked.
 - [!] **M0149-0036 — port recovery/t/010_logical_decoding_timelines.pl** — blocked-on M0149-0035a
   Kind: impl
   Parent: none

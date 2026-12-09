@@ -1058,3 +1058,52 @@ func twoPhaseAtText(sl xlog.Slot) string {
 	}
 	return formatLSN(sl.TwoPhaseAt)
 }
+
+// registerStatReplicationSlotsView installs
+// `pg_catalog.pg_stat_replication_slots`: one row per logical slot
+// (system_views.sql joins pg_replication_slots to
+// pg_stat_get_replication_slot WHERE datoid IS NOT NULL) with the
+// decoding statistics executor.ReplSlotStatsFor holds; stats_reset is
+// NULL until the slot's statistics are reset. M0149-0035a.
+func registerStatReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots) error {
+	tbl := &catalog.Table{
+		Schema: "pg_catalog",
+		Name:   "pg_stat_replication_slots",
+		Columns: []catalog.Column{
+			{Name: "slot_name", Type: catalog.Type{Name: "text"}},
+			{Name: "spill_txns", Type: catalog.Type{Name: "int8"}},
+			{Name: "spill_count", Type: catalog.Type{Name: "int8"}},
+			{Name: "spill_bytes", Type: catalog.Type{Name: "int8"}},
+			{Name: "stream_txns", Type: catalog.Type{Name: "int8"}},
+			{Name: "stream_count", Type: catalog.Type{Name: "int8"}},
+			{Name: "stream_bytes", Type: catalog.Type{Name: "int8"}},
+			{Name: "total_txns", Type: catalog.Type{Name: "int8"}},
+			{Name: "total_bytes", Type: catalog.Type{Name: "int8"}},
+			{Name: "stats_reset", Type: catalog.Type{Name: "timestamptz"}},
+		},
+		Virtual: true,
+	}
+	tbl.VirtualRows = func() [][]string {
+		if slots == nil {
+			return nil
+		}
+		var out [][]string
+		for _, sl := range slots.List() {
+			if sl.Kind != xlog.SlotLogical {
+				continue
+			}
+			st := executor.ReplSlotStatsFor(sl.Name)
+			reset := catalog.VirtualNull
+			if !st.Reset.IsZero() {
+				reset = st.Reset.UTC().Format("2006-01-02 15:04:05.999999-07")
+			}
+			row := []string{sl.Name}
+			for _, n := range []int64{st.SpillTxns, st.SpillCount, st.SpillBytes, st.StreamTxns, st.StreamCount, st.StreamBytes, st.TotalTxns, st.TotalBytes} {
+				row = append(row, fmt.Sprintf("%d", n))
+			}
+			out = append(out, append(row, reset))
+		}
+		return out
+	}
+	return cat.RegisterVirtualTable(tbl)
+}

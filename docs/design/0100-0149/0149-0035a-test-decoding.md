@@ -131,12 +131,47 @@ string\_to\_table, regexp\_matches and SQL/PL/pgSQL routines.
   - It fails at logical slot advance and `pg_stat_replication_slots`.
   - The port is gated by `GOOPG_TAP_006`.
 
-## Remaining slices
+## Slice 4: logical slot advance and pg\_stat\_replication\_slots (2026-12-10)
 
-1. **Logical slot advance.** `pg_replication_slot_advance` on a logical
-   slot (pg\_logical\_replication\_slot\_advance: a fast-forward decoding
-   pass to the target moving confirmed\_flush and restart\_lsn) is refused
-   today ("advancing a logical replication slot is not supported",
-   executor/expr\_replslot.go). The advance must persist across a restart.
-2. **pg\_stat\_replication\_slots.** The view (total\_bytes, stats\_reset,
-   …) and `pg_stat_reset_replication_slot(name | NULL)` do not exist.
+**Logical slot advance.** `pg_replication_slot_advance` on a logical slot
+calls the new `ctx.LogicalSlotAdvance` hook, which runs
+`Handler.SQLSlotAdvance` (pg\_logical\_replication\_slot\_advance /
+LogicalSlotAdvanceAndCheckSnapState):
+- the slot is acquired and must belong to this database;
+- a target below confirmed\_flush is refused ("minimum is"), and an equal
+  one is a no-op;
+- WAL from restart\_lsn is decoded with a discard plugin up to the
+  target;
+- `AdvanceLogicalFeedback(moveto, SafeRestartLSN)` moves confirmed\_flush
+  to the target and restart\_lsn as far as an open transaction allows. The
+  slot file is written at once, so the advance survives a restart.
+
+The function returns the slot's confirmed\_flush.
+
+**pg\_stat\_replication\_slots.**
+- The decoder reports each transaction handed to the output plugin
+  through `SetStatsHook` (UpdateDecodingStats). The SQL functions and the
+  walsender record them in `executor.ReportReplSlotDecoding`.
+- The virtual view (initdb `registerStatReplicationSlotsView`) has one row
+  per logical slot, with PG 18's columns.
+- `pg_stat_reset_replication_slot(name | NULL)` resets one slot (22023 for
+  an unknown name; a physical slot has nothing to reset) or every logical
+  slot. Creating or dropping a slot through the SQL functions starts its
+  statistics afresh.
+- The statistics are persisted in `pg_stat/pgstat.stat` as PG writes them:
+  an `'N'` entry, then PGSTAT\_KIND\_REPLSLOT, the slot's NameData and
+  PgStat\_StatReplSlotEntry. The loader now keeps those entries instead of
+  skipping them. TestPort\_Recovery029StatsRestart still passes.
+
+**Result.** `TestPort_Recovery006LogicalDecoding` passes on goopg (and on
+the PG 18.3 reference). It is ungated and promoted to `port` /
+pass-required.
+
+Ledgered:
+- spill and stream counters stay 0 (no spilling or streaming on these
+  paths);
+- total\_bytes uses goopg's change-size estimate, not ReorderBuffer's
+  exact accounting;
+- a fast-forward advance does not count statistics;
+- CREATE\_REPLICATION\_SLOT / DROP\_REPLICATION\_SLOT over the replication
+  protocol do not reset a slot's statistics.

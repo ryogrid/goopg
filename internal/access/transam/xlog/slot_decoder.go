@@ -131,6 +131,9 @@ func (s *SlotDecoder) SetFeedbackOnly(on bool) {
 // SetWriteLocationHook is Decoder.SetWriteLocationHook.
 func (s *SlotDecoder) SetWriteLocationHook(fn func(lsn uint64)) { s.decoder.SetWriteLocationHook(fn) }
 
+// SetStatsHook forwards to Decoder.SetStatsHook (pg_stat_replication_slots).
+func (s *SlotDecoder) SetStatsHook(fn func(txns, bytes int64)) { s.decoder.SetStatsHook(fn) }
+
 // SetStreaming is Decoder.SetStreaming.
 func (s *SlotDecoder) SetStreaming(limitBytes int64, immediate bool) {
 	s.decoder.SetStreaming(limitBytes, immediate)

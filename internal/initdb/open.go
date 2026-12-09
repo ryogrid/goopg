@@ -2711,6 +2711,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, err
 	}
+	if err := registerStatReplicationSlotsView(cat, slotsReg); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
+	}
 	// pg_stat_wal_io: M0010-0003 observability surface. One row
 	// when a WAL writer is attached; surfaces direct-I/O write
 	// counters and walsender in-memory ring metrics. See

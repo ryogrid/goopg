@@ -114,6 +114,9 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, 
 		}
 	}
 	dec.SetDatabase(physDBOid)
+	// UpdateDecodingStats: pg_stat_replication_slots.total_txns /
+	// total_bytes. M0149-0035a.
+	dec.SetStatsHook(func(txns, bytes int64) { executor.ReportReplSlotDecoding(slotName, txns, bytes) })
 	return s.runSQLDecoding(dec, col, slotName, slot, peek)
 }
 
@@ -285,4 +288,96 @@ func (c *sqlChangeCollector) Write(b []byte) (int, error) {
 	row := executor.LogicalSlotChange{LSN: c.lsn, XID: c.xid, Data: append([]byte(nil), b...)}
 	c.rows = append(c.rows, row)
 	return len(b), nil
+}
+
+// discardPlugin is a fast-forward decoding context's output plugin: the
+// pass only moves the slot, nothing is written.
+type discardPlugin struct{}
+
+func (discardPlugin) Begin(storage.TransactionID, uint64) error  { return nil }
+func (discardPlugin) Change(xlog.Change) error                   { return nil }
+func (discardPlugin) Commit(storage.TransactionID, uint64) error { return nil }
+
+// SQLSlotAdvance is pg_logical_replication_slot_advance
+// (LogicalSlotAdvanceAndCheckSnapState): the slot is acquired and must be a
+// logical slot of this database; WAL from its restart point is decoded,
+// fast-forward (no output), up to moveto; then confirmed_flush moves to
+// moveto and restart_lsn to the oldest point a decoding restart still needs
+// (LogicalConfirmReceivedLocation). The slot is saved at once. It returns
+// the slot's confirmed_flush afterwards — the function's end_lsn. moveto
+// below confirmed_flush is refused ("minimum is"); equal is a no-op.
+// M0149-0035a.
+func (s *Handler) SQLSlotAdvance(pid int32, slotName string, moveto uint64, physDBOid uint32) (uint64, error) {
+	if s.cfg.WAL == nil || s.cfg.Slots == nil || s.cfg.WALDirPath == "" {
+		return 0, &executor.ExecError{Code: "0A000", Message: "logical decoding requires a configured WAL writer and slot registry"}
+	}
+	if err := s.cfg.Slots.Acquire(slotName, pid); err != nil {
+		if errors.Is(err, xlog.ErrSlotNotFound) {
+			return 0, &executor.ExecError{Code: "42704", Message: fmt.Sprintf("replication slot \"%s\" does not exist", slotName)}
+		}
+		var inv *xlog.SlotInvalidatedError
+		if errors.As(err, &inv) {
+			return 0, &executor.ExecError{Code: "55000", Message: err.Error(), Detail: inv.Detail()}
+		}
+		return 0, &executor.ExecError{Code: string(replicationSlotErrCode(err)), Message: err.Error()}
+	}
+	defer s.cfg.Slots.Release(slotName, pid)
+	slot, err := s.cfg.Slots.Get(slotName)
+	if err != nil {
+		return 0, err
+	}
+	if slot.DatabaseOID != 0 && physDBOid != 0 && slot.DatabaseOID != physDBOid {
+		return 0, &executor.ExecError{Code: "55000", Message: fmt.Sprintf("replication slot \"%s\" was not created in this database", slotName)}
+	}
+	if moveto < slot.ConfirmedFlushLSN {
+		return 0, &executor.ExecError{Code: "55000", Message: (&xlog.SlotAdvanceBelowMinimumError{Target: moveto, Minimum: slot.ConfirmedFlushLSN}).Error()}
+	}
+	if moveto == slot.ConfirmedFlushLSN {
+		return moveto, nil
+	}
+	dec := xlog.NewDecoder(discardPlugin{})
+	dec.SetSkipThrough(slot.ConfirmedFlushLSN)
+	segSize := s.cfg.WALSegmentSize
+	if segSize <= 0 {
+		segSize = xlog.WALSegmentSize()
+	}
+	start := slot.RestartLSN
+	if start > 0 {
+		start++
+	}
+	it, err := xlog.NewRecordIterator(s.cfg.WAL, s.cfg.WALDirPath, segSize, start)
+	if err != nil {
+		return 0, err
+	}
+	defer it.Close()
+	end := min(moveto, s.cfg.WAL.WrittenLSN())
+	it.SetReadLimit(func() uint64 { return end })
+	prev := slot.RestartLSN
+	for it.ConsumedThrough() < end {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		rec, nerr := it.Next(ctx)
+		cancel()
+		if nerr != nil {
+			if errors.Is(nerr, context.DeadlineExceeded) {
+				if it.ConsumedThrough() >= end {
+					break
+				}
+				continue
+			}
+			return 0, nerr
+		}
+		dec.SetRecordStart(prev)
+		if err := xlog.Classify(dec, rec); err != nil {
+			return 0, err
+		}
+		prev = rec.EndLSN
+	}
+	if err := s.cfg.Slots.AdvanceLogicalFeedback(slotName, moveto, dec.SafeRestartLSN(prev)); err != nil {
+		return 0, err
+	}
+	after, err := s.cfg.Slots.Get(slotName)
+	if err != nil {
+		return 0, err
+	}
+	return after.ConfirmedFlushLSN, nil
 }

@@ -368,6 +368,20 @@ func WritePgStatFile(dataDir string) {
 		w.Write(st.encode())
 	}
 	subStats.mu.Unlock()
+	// Replication slots are written by name ('N', kind, NameData, then
+	// PgStat_StatReplSlotEntry): to_serialized_name. M0149-0035a.
+	replSlotStats.mu.Lock()
+	for name, st := range replSlotStats.entries {
+		w.WriteByte(pgstatFileEntryName)
+		var kb [4]byte
+		le.PutUint32(kb[:], pgstatKindReplSlot)
+		w.Write(kb[:])
+		nd := make([]byte, pgstatNameDataLen)
+		copy(nd[:pgstatNameDataLen-1], name)
+		w.Write(nd)
+		w.Write(st.encode())
+	}
+	replSlotStats.mu.Unlock()
 	w.WriteByte(pgstatFileEntryEnd)
 
 	err = w.Flush()
@@ -434,6 +448,9 @@ func resetAllCumulativeStats() {
 	subStats.mu.Lock()
 	subStats.entries = make(map[uint32]*SubscriptionStats)
 	subStats.mu.Unlock()
+	replSlotStats.mu.Lock()
+	replSlotStats.entries = make(map[string]*ReplSlotStats)
+	replSlotStats.mu.Unlock()
 	dbStats.mu.Lock()
 	dbStats.databases = make(map[uint32]time.Time)
 	dbStats.relDB = make(map[uint32]uint32)
@@ -501,6 +518,7 @@ func loadPgStatFile(data []byte) error {
 	rels := make(map[uint32]*relStatCounters)
 	funcs := make(map[uint32]*funcStatCounters)
 	subs := make(map[uint32]*SubscriptionStats)
+	slots := make(map[string]*ReplSlotStats)
 	dbs := make(map[uint32]time.Time)
 	relDB := make(map[uint32]uint32)
 	funcDB := make(map[uint32]uint32)
@@ -602,9 +620,15 @@ func loadPgStatFile(data []byte) error {
 			if err != nil || le.Uint32(kb) != pgstatKindReplSlot {
 				return errCorruptStatsFile
 			}
-			if _, err := take(pgstatNameDataLen + pgstatReplSlotEntryLen); err != nil {
+			body, err := take(pgstatNameDataLen + pgstatReplSlotEntryLen)
+			if err != nil {
 				return errCorruptStatsFile
 			}
+			name := body[:pgstatNameDataLen]
+			if i := indexZero(name); i >= 0 {
+				name = name[:i]
+			}
+			slots[string(name)] = decodeReplSlotStats(body[pgstatNameDataLen:])
 		case pgstatFileEntryEnd:
 			if len(r) != 0 {
 				return errCorruptStatsFile
@@ -618,6 +642,9 @@ func loadPgStatFile(data []byte) error {
 			subStats.mu.Lock()
 			subStats.entries = subs
 			subStats.mu.Unlock()
+			replSlotStats.mu.Lock()
+			replSlotStats.entries = slots
+			replSlotStats.mu.Unlock()
 			dbStats.mu.Lock()
 			dbStats.databases = dbs
 			dbStats.relDB = relDB

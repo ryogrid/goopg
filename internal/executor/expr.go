@@ -18382,6 +18382,8 @@ case "pg_char_to_encoding":
 		return evalPgDropReplicationSlot(x, slot, ctx)
 	case "pg_replication_slot_advance":
 		return evalPgReplicationSlotAdvance(x, slot, ctx)
+	case "pg_stat_reset_replication_slot":
+		return evalPgStatResetReplicationSlot(x, slot, ctx)
 	// Session-level online backups (xlogfuncs.c). See session_backup.go.
 	// M0149-0077k.
 	case "pg_backup_start":

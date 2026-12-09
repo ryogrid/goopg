@@ -68,6 +68,8 @@ var ErrNoPlugin = errors.New("wal: decoder has no output plugin")
 // Decoder orchestrates the reorder-buffer → output-plugin flow.
 // One Decoder per active logical slot; not goroutine-safe.
 type Decoder struct {
+	// stats is SetStatsHook's callback (nil: none).
+	stats  func(txns, bytes int64)
 	buf    *ReorderBuffer
 	plugin OutputPlugin
 	// dbOid filters logical messages by their database (SetDatabase).
@@ -124,6 +126,11 @@ func (d *Decoder) SetSentHook(fn func(commitEnd, restart uint64)) { d.onSent = f
 // it confirm a transaction it had only begun to apply, and a restart then
 // skipped it. M0149-0057c.
 func (d *Decoder) SetWriteLocationHook(fn func(lsn uint64)) { d.writeLocation = fn }
+
+// SetStatsHook reports each transaction handed to the output plugin and
+// the bytes of its changes — UpdateDecodingStats' total_txns / total_bytes
+// for pg_stat_replication_slots. M0149-0035a.
+func (d *Decoder) SetStatsHook(fn func(txns, bytes int64)) { d.stats = fn }
 
 func (d *Decoder) at(lsn uint64) {
 	if d.writeLocation != nil && lsn != 0 {
@@ -276,6 +283,13 @@ func (d *Decoder) ApplyCommitSubxactsAt(xid storage.TransactionID, subxacts []st
 	d.at(commitLSN)
 	if err := d.plugin.Commit(xid, commitLSN); err != nil {
 		return fmt.Errorf("wal: decoder Commit(xid=%d): %w", xid, err)
+	}
+	if d.stats != nil {
+		var bytes int64
+		for _, c := range changes {
+			bytes += int64(changeSize(c))
+		}
+		d.stats(1, bytes)
 	}
 	return nil
 }

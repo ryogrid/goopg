@@ -2,7 +2,6 @@ package testport
 
 import (
 	"context"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -20,16 +19,9 @@ import (
 // resets. 006 has a single node, so it runs on a goopg node and, as the
 // reference for the port itself, on a PG 18.3 node with the test-module
 // toolchain (test_decoding). M0149-0035 / M0149-0035a.
-//
-// Gated by GOOPG_TAP_006=1 until goopg passes: logical slot advance
-// (pg_logical_replication_slot_advance) and pg_stat_replication_slots are
-// still missing.
 func TestPort_Recovery006LogicalDecoding(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_006") == "" {
-		t.Skip("006 port is not passing on goopg yet (M0149-0035a); set GOOPG_TAP_006=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

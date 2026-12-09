@@ -719,6 +719,11 @@ type Context struct {
 	// the connection's pg_database.oid, nsDBOid its catalog namespace. Nil
 	// when the server has no walsender handler.
 	LogicalSlotChanges func(slot string, peek, binary bool, options []string, physDBOid, nsDBOid uint32) ([]LogicalSlotChange, error)
+	// LogicalSlotAdvance is pg_logical_replication_slot_advance: a
+	// fast-forward decoding pass moving a logical slot to moveto; it
+	// returns the slot's confirmed_flush afterwards. Nil outside a server
+	// with a replication handler. M0149-0035a.
+	LogicalSlotAdvance func(slot string, moveto uint64, physDBOid uint32) (uint64, error)
 	// CreateSubscriptionSlot / DropSubscriptionSlot create and drop a
 	// subscription's slot on its publisher (CreateSubscription's
 	// walrcv_create_slot, DropSubscription's ReplicationSlotDropAtPubNode).

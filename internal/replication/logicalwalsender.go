@@ -315,6 +315,7 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 	dec.SetFeedbackOnly(true)
 	dec.SetSkipThrough(startSent)
 	dec.SetWriteLocationHook(adapter.setWriteLocation)
+	dec.SetStatsHook(func(txns, bytes int64) { executor.ReportReplSlotDecoding(args.SlotName, txns, bytes) })
 
 	// Receive-side goroutine: parse standby-status frames so the
 	// slot's confirmed_flush_lsn advances. The decoder's commit

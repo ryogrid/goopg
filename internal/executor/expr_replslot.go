@@ -200,6 +200,7 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 	if err != nil {
 		return Datum{}, replSlotExecError(err, x.Pos(), "")
 	}
+	DropReplSlotStats(repSlot.Name) // pgstat_create_replslot: fresh statistics
 	return NewStringDatum(fmt.Sprintf("(%s,%X/%X)", repSlot.Name, uint32(repSlot.RestartLSN>>32), uint32(repSlot.RestartLSN))), nil
 }
 
@@ -228,6 +229,7 @@ func evalPgDropReplicationSlot(x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	if err := ctx.ReplSlots.Drop(nameD.StringValue()); err != nil {
 		return Datum{}, replSlotExecError(err, x.Pos(), "")
 	}
+	DropReplSlotStats(nameD.StringValue()) // pgstat_drop_replslot
 	return NullDatum, nil
 }
 
@@ -240,8 +242,9 @@ func evalPgDropReplicationSlot(x *optimizer.FuncCall, slot SlotView, ctx *Contex
 // standby, at the WAL replayed (GetXLogReplayRecPtr) — and an invalid
 // (0/0) target is an error. Physical slots move restart_lsn
 // (pg_physical_replication_slot_advance); advancing a logical slot needs
-// a decoding pass up to the target (pg_logical_replication_slot_advance),
-// which goopg does not run here yet — it is refused. M0149-0077j.
+// a fast-forward decoding pass up to the target
+// (pg_logical_replication_slot_advance, ctx.LogicalSlotAdvance; M0149-0035a).
+// M0149-0077j.
 func evalPgReplicationSlotAdvance(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
 	if len(x.Args) != 2 {
 		return Datum{}, &ExecError{Code: "42883",
@@ -271,10 +274,6 @@ func evalPgReplicationSlotAdvance(x *optimizer.FuncCall, slot SlotView, ctx *Con
 		return Datum{}, &ExecError{Code: "22023", Message: "invalid target WAL LSN"}
 	}
 	name := nameD.StringValue()
-	if sl, gerr := ctx.ReplSlots.Get(name); gerr == nil && sl.Kind != xlog.SlotPhysical {
-		return Datum{}, &ExecError{Code: "0A000",
-			Message: "advancing a logical replication slot is not supported"}
-	}
 	var limit uint64
 	if ctx.IsStandby {
 		if ctx.RecoveryLSNs != nil {
@@ -284,6 +283,18 @@ func evalPgReplicationSlotAdvance(x *optimizer.FuncCall, slot SlotView, ctx *Con
 		limit = ctx.WAL.FlushedLSN()
 	}
 	moveto := min(target, limit)
+	if sl, gerr := ctx.ReplSlots.Get(name); gerr == nil && sl.Kind != xlog.SlotPhysical {
+		// pg_logical_replication_slot_advance. M0149-0035a.
+		if ctx.LogicalSlotAdvance == nil {
+			return Datum{}, &ExecError{Code: "0A000",
+				Message: "advancing a logical replication slot is not supported"}
+		}
+		end, aerr := ctx.LogicalSlotAdvance(name, moveto, logicalMessageDBOid(ctx))
+		if aerr != nil {
+			return Datum{}, aerr
+		}
+		return NewStringDatum(fmt.Sprintf("(%s,%s)", name, formatPgLSN(end))), nil
+	}
 	end, err := ctx.ReplSlots.AdvancePhysical(name, moveto)
 	if err != nil {
 		var below *xlog.SlotAdvanceBelowMinimumError
