@@ -602,6 +602,12 @@ func New(cfg Config) *Server {
 			Timeline:       cfg.Timeline,
 			Stopping:       s.walsndStopping,
 			TopLevelXid:    topLevelXidFunc(cfg.TxnMgr),
+			OldestSafeDecodingXid: func() storage.TransactionID {
+				if cfg.TxnMgr == nil {
+					return 0
+				}
+				return cfg.TxnMgr.OldestRunningXid()
+			},
 			CheckpointRedoLSN: func() uint64 {
 				if cfg.Checkpointer == nil {
 					return 0

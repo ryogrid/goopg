@@ -90,6 +90,10 @@ type Config struct {
 	// changes under its top-level transaction, as PG does from the WAL's
 	// XLR_BLOCK_ID_TOPLEVEL_XID. nil: commit-time merge only. M0149-0064.
 	TopLevelXid func(storage.TransactionID) storage.TransactionID
+	// OldestSafeDecodingXid is GetOldestSafeDecodingTransactionId: a new
+	// logical slot's catalog_xmin, the oldest xid whose catalog rows a
+	// decoder of it may still need. nil: the slot gets none. M0149-0036.
+	OldestSafeDecodingXid func() storage.TransactionID
 	// CheckpointRedoLSN is the last checkpoint's redo pointer (goopg's
 	// 1-based LSN, 0 = none), where CREATE_REPLICATION_SLOT ... PHYSICAL
 	// RESERVE_WAL reserves (ReplicationSlotReserveWal → GetRedoRecPtr).
@@ -537,6 +541,15 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 			}
 		}
 		slot, err = s.cfg.Slots.CreateLogical(name, plugin, dbOID, startLSN)
+		if err == nil && s.cfg.OldestSafeDecodingXid != nil {
+			// CreateInitDecodingContext: the slot's catalog_xmin.
+			if aerr := s.cfg.Slots.AdvanceCatalogXmin(name, uint64(s.cfg.OldestSafeDecodingXid())); aerr == nil {
+				if sl, gerr := s.cfg.Slots.Get(name); gerr == nil {
+					slot = &sl
+				}
+			}
+		}
+		executor.DropReplSlotStats(name)
 	} else {
 		// Without RESERVE_WAL the slot has no restart_lsn until the first
 		// standby reply sets it (CreateReplicationSlot, walsender.c).

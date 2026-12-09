@@ -23,6 +23,9 @@ import (
 type DbaseRedoState struct {
 	Consistent              func() bool
 	AllowInPlaceTablespaces func() bool
+	// DropDBSlots is ReplicationSlotsDropDBSlots: XLOG_DBASE_DROP replay
+	// drops the database's logical slots. M0149-0036.
+	DropDBSlots func(dbOID uint32)
 }
 
 var dbaseRedoState atomic.Pointer[DbaseRedoState]

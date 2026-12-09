@@ -247,6 +247,16 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	xlog.SetDbaseRedoState(&xlog.DbaseRedoState{
 		Consistent:              sc.Consistent,
 		AllowInPlaceTablespaces: func() bool { return boolGUC(registry, "allow_in_place_tablespaces", false) },
+		DropDBSlots: func(dbOID uint32) {
+			if rt.Slots == nil {
+				return
+			}
+			for _, sl := range rt.Slots.List() {
+				if sl.Kind == xlog.SlotLogical && sl.DatabaseOID == dbOID {
+					_ = rt.Slots.Drop(sl.Name)
+				}
+			}
+		},
 	})
 	// Clear any stale promote signal file left by a previous run before
 	// starting the watcher. Upstream's xlogrecovery.c initialises

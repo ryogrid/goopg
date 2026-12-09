@@ -2849,11 +2849,11 @@ func replayDecodedXLogRecord(mgr *storage.Manager, r Record) (bool, error) {
 			}
 			return true, nil
 		case xlogDbaseDrop:
-			dbOID, err := decodeXLogDbaseDrop(xlog.MainData)
+			dbOID, spcs, err := decodeXLogDbaseDropTablespaces(xlog.MainData)
 			if err != nil {
 				return false, err
 			}
-			if err := applyDbaseDrop(mgr, dbOID); err != nil {
+			if err := applyDbaseDrop(mgr, dbOID, spcs...); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -6904,13 +6904,27 @@ func decodeXLogDbaseCreateWalLog(mainData []byte) (dbOID, tsOID uint32, err erro
 }
 
 // decodeXLogDbaseDrop parses a PG xl_dbase_drop_rec main-data body {db_id Oid,
-// ntablespaces int32, tablespace_ids[] Oid}. Only db_id is needed for goopg's
-// single-tablespace replay. B4.6 Stage 3.
+// ntablespaces int32, tablespace_ids[] Oid}. B4.6 Stage 3; the tablespace
+// list since M0149-0036.
 func decodeXLogDbaseDrop(mainData []byte) (dbOID uint32, err error) {
+	dbOID, _, err = decodeXLogDbaseDropTablespaces(mainData)
+	return dbOID, err
+}
+
+// decodeXLogDbaseDropTablespaces is decodeXLogDbaseDrop with the record's
+// tablespace list, the directories dbase_redo removes.
+func decodeXLogDbaseDropTablespaces(mainData []byte) (dbOID uint32, spcs []uint32, err error) {
 	if len(mainData) < 8 {
-		return 0, fmt.Errorf("wal: xl_dbase_drop_rec main-data len %d (want >= 8)", len(mainData))
+		return 0, nil, fmt.Errorf("wal: xl_dbase_drop_rec main-data len %d (want >= 8)", len(mainData))
 	}
-	return binary.LittleEndian.Uint32(mainData[0:4]), nil
+	n := int(int32(binary.LittleEndian.Uint32(mainData[4:8])))
+	if n < 0 || len(mainData) < 8+4*n {
+		return 0, nil, fmt.Errorf("wal: xl_dbase_drop_rec with %d tablespaces in %d bytes", n, len(mainData))
+	}
+	for i := 0; i < n; i++ {
+		spcs = append(spcs, binary.LittleEndian.Uint32(mainData[8+4*i:]))
+	}
+	return binary.LittleEndian.Uint32(mainData[0:4]), spcs, nil
 }
 
 // applyDbaseCreate recreates the base/<db_id> directory (idempotent). goopg's
@@ -6927,11 +6941,22 @@ func applyDbaseCreate(mgr *storage.Manager, dbOID uint32) error {
 	return nil
 }
 
-// applyDbaseDrop removes the base/<db_id> directory (idempotent). B4.6 Stage 3.
-func applyDbaseDrop(mgr *storage.Manager, dbOID uint32) error {
-	dir := filepath.Join(mgr.DataDir(), "base", strconv.FormatUint(uint64(dbOID), 10))
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("wal: dbase-drop replay RemoveAll %q: %w", dir, err)
+// applyDbaseDrop is dbase_redo's XLOG_DBASE_DROP arm (idempotent): the
+// database's logical slots are dropped (ReplicationSlotsDropDBSlots) and its
+// directory in each listed tablespace is removed. An empty list removes
+// base/<db_id>. B4.6 Stage 3; slots and tablespaces since M0149-0036.
+func applyDbaseDrop(mgr *storage.Manager, dbOID uint32, spcs ...uint32) error {
+	if st := dbaseRedoState.Load(); st != nil && st.DropDBSlots != nil {
+		st.DropDBSlots(dbOID)
+	}
+	if len(spcs) == 0 {
+		spcs = []uint32{defaultTablespaceOID}
+	}
+	for _, spc := range spcs {
+		dir := filepath.Join(mgr.DataDir(), databasePath(dbOID, spc))
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("wal: dbase-drop replay RemoveAll %q: %w", dir, err)
+		}
 	}
 	return nil
 }

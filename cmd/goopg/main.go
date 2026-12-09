@@ -931,6 +931,12 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		}
 		// The WAL-keeping settings in force, for pg_replication_slots
 		// (wal_status, safe_wal_size) and the slot-aware WAL retention.
+		if rt.Slots != nil && rt.TxnMgr != nil {
+			// Logical slots' catalog_xmin advances to the oldest running
+			// xid once decoding has caught up (M0149-0036).
+			txnMgr := rt.TxnMgr
+			rt.Slots.SetOldestSafeXidSource(func() uint64 { return uint64(txnMgr.OldestRunningXid()) })
+		}
 		if rt.Slots != nil {
 			rt.Slots.SetKeepSettings(xlog.KeepSettings{
 				MaxWALSizeMB:         int64(intGUC(registry, "max_wal_size", 1024)),

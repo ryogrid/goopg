@@ -347,6 +347,25 @@ func (m *Manager) oldestDataXmin() storage.TransactionID {
 	return result
 }
 
+// OldestRunningXid is a running-xacts record's oldestRunningXid
+// (GetRunningTransactionData): the oldest xid of a running transaction, or
+// the next xid when none runs. Snapshot xmins and replication slots do not
+// count. A logical slot's catalog_xmin starts and advances from it
+// (CreateInitDecodingContext, LogicalIncreaseXminForSlot). M0149-0036.
+func (m *Manager) OldestRunningXid() storage.TransactionID {
+	result := storage.TransactionID(m.xidgen.Peek())
+	for i := range m.procArray.slots {
+		s := &m.procArray.slots[i]
+		if s.inTxn.Load() == 0 {
+			continue
+		}
+		if xid := s.xid.Load(); xid != 0 && storage.TransactionID(xid) < result {
+			result = storage.TransactionID(xid)
+		}
+	}
+	return result
+}
+
 // xidWarnAge is how many XIDs before uint32 overflow to emit a warning.
 // Mirrors upstream's GetNewTransactionId warning threshold (~40M before max).
 const xidWarnAge = storage.TransactionID(40_000_000)

@@ -165,6 +165,10 @@ type Slots struct {
 
 	// keep holds the settings in force that decide how much WAL is kept.
 	keep atomic.Pointer[KeepSettings]
+	// oldestSafeXid is GetOldestSafeDecodingTransactionId
+	// (SetOldestSafeXidSource): where a logical slot's catalog_xmin moves
+	// once decoding has confirmed everything (M0149-0036).
+	oldestSafeXid atomic.Pointer[func() uint64]
 }
 
 // SetKeepSettings records max_wal_size, wal_keep_size and
@@ -398,6 +402,31 @@ func (s *Slots) List() []Slot {
 	return out
 }
 
+// SetOldestSafeXidSource installs GetOldestSafeDecodingTransactionId for
+// catalog_xmin advancement.
+func (s *Slots) SetOldestSafeXidSource(fn func() uint64) { s.oldestSafeXid.Store(&fn) }
+
+// advanceCatalogXminLocked is LogicalIncreaseXminForSlot at a point with no
+// transaction in flight: when the slot's restart_lsn has caught up with its
+// confirmed_flush, no decoding restart needs older catalog rows, so
+// catalog_xmin moves to the oldest xid still running. Without it a logical
+// slot would pin the (goopg-global) vacuum horizon at its creation xid
+// forever. Reports whether the value moved.
+func (s *Slots) advanceCatalogXminLocked(slot *Slot) bool {
+	if slot.Kind != SlotLogical || slot.CatalogXmin == 0 || slot.RestartLSN < slot.ConfirmedFlushLSN {
+		return false
+	}
+	fn := s.oldestSafeXid.Load()
+	if fn == nil {
+		return false
+	}
+	if x := (*fn)(); x > slot.CatalogXmin {
+		slot.CatalogXmin = x
+		return true
+	}
+	return false
+}
+
 // AdvanceConfirmedFlushLSN updates the slot's ConfirmedFlushLSN to
 // max(current, lsn). Callers (walsender on each standby status
 // update) drive this. RestartLSN is also advanced to the same value
@@ -418,6 +447,9 @@ func (s *Slots) AdvanceConfirmedFlushLSN(name string, lsn uint64) error {
 	}
 	if lsn > slot.RestartLSN {
 		slot.RestartLSN = lsn
+		changed = true
+	}
+	if s.advanceCatalogXminLocked(slot) {
 		changed = true
 	}
 	if !changed {
@@ -474,6 +506,9 @@ func (s *Slots) AdvanceLogicalFeedback(name string, flush, restartCap uint64) er
 	}
 	if restart > slot.RestartLSN {
 		slot.RestartLSN = restart
+		changed = true
+	}
+	if s.advanceCatalogXminLocked(slot) {
 		changed = true
 	}
 	if !changed {

@@ -200,6 +200,11 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 	if err != nil {
 		return Datum{}, replSlotExecError(err, x.Pos(), "")
 	}
+	// CreateInitDecodingContext: catalog_xmin =
+	// GetOldestSafeDecodingTransactionId. M0149-0036.
+	if ctx.TxnMgr != nil {
+		_ = ctx.ReplSlots.AdvanceCatalogXmin(repSlot.Name, uint64(ctx.TxnMgr.OldestRunningXid()))
+	}
 	DropReplSlotStats(repSlot.Name) // pgstat_create_replslot: fresh statistics
 	return NewStringDatum(fmt.Sprintf("(%s,%X/%X)", repSlot.Name, uint32(repSlot.RestartLSN>>32), uint32(repSlot.RestartLSN))), nil
 }

@@ -16824,6 +16824,19 @@ verify each at HEAD when the task starts.
   Parent: none
   Upstream: `postgres/src/test/recovery/t/010_logical_decoding_timelines.pl` — logical slots surviving a timeline switch.
   Likely prerequisites \(verify at start\): `pg_replslot` copied by `backup_fs_cold` and loaded at startup, catalog\_xmin via `hot_standby_feedback`, decoding across TLI. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034.
+  - 2026\-12\-10 worked: the blocker 0035a has landed \(a0247d7ef; its `[x]` flip and this `[!]` → `[ ]` flip are
+    lineage\-guard\-blocked\). Path\-to\-TAP: 010 ← \(a\) DROP DATABASE replay drops slots, \(b\) logical\-slot catalog\_xmin,
+    \(c\) pg\_class\_tblspc\_relfilenode\_index \(3455\) maintenance — each is a failing 010 assertion.
+  - Slice 1 LANDED: \(a\) and \(b\).
+    - applyDbaseDrop calls DbaseRedoState.DropDBSlots and removes the listed tablespaces' directories.
+    - Logical slots get catalog\_xmin = OldestRunningXid at creation, and advance it when decoding has caught up.
+    - TestPort\_Recovery010LogicalDecodingTimelines written, gated GOOPG\_TAP\_010: all\-goopg and
+      pg18\-primary\-goopg\-standby PASS; goopg\-primary\-pg18\-standby fails after promotion with PG's "could not map
+      filenumber base/5/16385 to relation OID" — \(c\).
+    - Movement: tap 010 0/3 → 2/3 pairings.
+    - Next: \(c\) — maintain 3455 for goopg\-created relations. It was withdrawn for a BTMaxItemSize assert on a PG
+      node promoted from goopg; see executor/sys\_catalog\_index\_generic.go and the M0149\-0001g lineage.
+      M0149\-0129 may also be needed. Design: docs/design/0100\-0149/0149\-0036\-logical\-decoding\-timelines.md.
 - [!] **M0149-0037 — port recovery/t/044_invalidate_inactive_slots.pl** — blocked-on M0149-0037a
   Kind: impl
   Parent: none
