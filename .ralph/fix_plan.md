@@ -18052,6 +18052,10 @@ verify each at HEAD when the task starts.
   - PG \(InvalidatePossiblyObsoleteSlot, slot.c\) signals the walsender with an active\_pid and waits for it to go. goopg's AdvanceConfirmedFlushLSN moves restart\_lsn on every reply, invalidated or not. Without real processes, end the walsender's stream from inside \(no signal to a goopg pid\).
   - 2026-12-02 \(0078k loop\): assertion 12 now passes. The slot was invalidated while its walsender was active only because of the early volume checkpoint \(0078k\); in 019's limit section the slot is now inactive when it is invalidated. The defect is real but its Path-to-TAP link is no longer proven; the only 019 step that invalidates an active slot is the SIGSTOP one \(0078g\).
   - 2026-12-02 \(0078o loop\): seen once more, intermittently, in the goopg→PG pairing: assertions 11 and 12 failed with the slot lost and restart\_lsn set again. Something still invalidates the slot early now and then while a standby is connected; this task's fix would turn that into a stable 12 but not 11. Keep the node log on the next failure \(see the baton's instrumentation note\) before claiming the link.
+  - 2026\-12\-09 \(selection check\): not reproduced. 019 goopg\-primary\-pg18\-standby, 10 runs idle and 10 with 12
+    busy\-loop CPUs at HEAD 4f5ee5b6a: 24/26 every time \(the two unreached are 0078g\). The link stays unproven; tapnode
+    now prints each node's log tail on a failure \(a306ee615\), so the next failure carries the evidence this note asks
+    for. Skipped as unproven, with 0078m, 0078n \(disproven\), 0078p and 0078q.
 - [ ] **M0149-0078m — temporary slots outlive their session**
   Kind: impl
   Parent: M0149-0078
@@ -20616,6 +20620,13 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
     - Resume: plan-time pruning \(k1\) for bool\_rp's extra partitions;
       `order by b, a desc` under `b` \(PG Incremental Sort on the pinned
       prefix\); restricted-appendrel cost\_append; joins.
+  - 2026\-12\-09 \(selection check, M0149 has no selectable task\): inherit measured 622/3628 at HEAD 4f5ee5b6a
+    \(recorded 651; earlier commits moved it; inventory re\-measured\). Every remaining c3a10 witness in the inherit
+    diff needs plan\-time partition pruning first: `mclparted where a in\(3,4,5\) order by a` \(PG's Merge Append over
+    mclparted3\_5 and mclparted4 only; goopg keeps all four LIST partitions\) and the four `bool_rp where b = …`
+    queries \(PG's Append over the two matching RANGE partitions; goopg scans all four\). goopg has no plan\-time
+    pruning at all \(no partprune.c port\); that is M0148\-0001k1 \(b\). c3a10's next slice is therefore blocked on k1.
+    Next in file order to check: c3a8, c3a7, c3b, g1, f3, then k1.
 - [ ] **M0148-0001c3a8 — expression index keys in the tuple key format
   (NULL-keyed entries)**.
   Kind: impl
