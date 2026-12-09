@@ -200,6 +200,11 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 	if err != nil {
 		return Datum{}, replSlotExecError(err, x.Pos(), "")
 	}
+	// ReplicationSlotReserveWal: the running-xacts record right after the
+	// slot's restart point. M0149-0036 / M0149-0129.
+	if ctx.WAL != nil && ctx.TxnMgr != nil {
+		_ = LogStandbySnapshot(ctx.WAL, ctx.TxnMgr)
+	}
 	// CreateInitDecodingContext: catalog_xmin =
 	// GetOldestSafeDecodingTransactionId. M0149-0036.
 	if ctx.TxnMgr != nil {

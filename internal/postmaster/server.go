@@ -602,6 +602,9 @@ func New(cfg Config) *Server {
 			Timeline:       cfg.Timeline,
 			Stopping:       s.walsndStopping,
 			TopLevelXid:    topLevelXidFunc(cfg.TxnMgr),
+			LogStandbySnapshot: func() error {
+				return executor.LogStandbySnapshot(cfg.WAL, cfg.TxnMgr)
+			},
 			OldestSafeDecodingXid: func() storage.TransactionID {
 				if cfg.TxnMgr == nil {
 					return 0

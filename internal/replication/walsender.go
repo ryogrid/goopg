@@ -94,6 +94,10 @@ type Config struct {
 	// logical slot's catalog_xmin, the oldest xid whose catalog rows a
 	// decoder of it may still need. nil: the slot gets none. M0149-0036.
 	OldestSafeDecodingXid func() storage.TransactionID
+	// LogStandbySnapshot appends an XLOG_RUNNING_XACTS record
+	// (LogStandbySnapshot), after a new logical slot's restart point.
+	// M0149-0036 / M0149-0129.
+	LogStandbySnapshot func() error
 	// CheckpointRedoLSN is the last checkpoint's redo pointer (goopg's
 	// 1-based LSN, 0 = none), where CREATE_REPLICATION_SLOT ... PHYSICAL
 	// RESERVE_WAL reserves (ReplicationSlotReserveWal → GetRedoRecPtr).
@@ -541,6 +545,9 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 			}
 		}
 		slot, err = s.cfg.Slots.CreateLogical(name, plugin, dbOID, startLSN)
+		if err == nil && s.cfg.LogStandbySnapshot != nil {
+			_ = s.cfg.LogStandbySnapshot()
+		}
 		if err == nil && s.cfg.OldestSafeDecodingXid != nil {
 			// CreateInitDecodingContext: the slot's catalog_xmin.
 			if aerr := s.cfg.Slots.AdvanceCatalogXmin(name, uint64(s.cfg.OldestSafeDecodingXid())); aerr == nil {

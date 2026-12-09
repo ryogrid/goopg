@@ -61,3 +61,32 @@ M0149-0001g lineage).
 BTMaxItemSize assertion (find which index tuple is oversized in
 TestE2E\_FailoverGoopgToPG). M0149-0129 (no running-xacts record at slot
 creation) may also be needed for that pairing.
+
+## Slice 2 (2026-12-10)
+
+- **pg\_class\_tblspc\_relfilenode\_index (3455) is maintained again.**
+  pg\_class rows go through the generic catalog-index maintenance
+  (`catalogIndexDefs[1259]`: reltablespace, relfilenode). It had been held
+  back over a BTMaxItemSize assertion in TestE2E\_FailoverGoopgToPG (2 of 5
+  runs in November). With today's engine that test passed 15 of 15 runs with
+  the index maintained. PG's RelidByRelfilenumber now finds goopg-created
+  relations, and the "could not map filenumber" error is gone.
+- **Logical slot creation logs XLOG\_RUNNING\_XACTS** (`executor.LogStandbySnapshot`,
+  ReplicationSlotReserveWal → LogStandbySnapshot), from the SQL function and
+  from the walsender (`Config.LogStandbySnapshot`). A PG node decoding the
+  slot finds a consistent point right after the slot's restart point, so it
+  no longer skips the first transactions. This is the substance of
+  M0149-0129.
+- **Remaining failure (goopg primary, PG standby).** The transaction that
+  created `decoding` after the slot is now decoded, but PG's historic catalog
+  snapshot does not see its pg_class row. PG marks a transaction as
+  catalog-modifying from XLOG\_HEAP2\_NEW\_CID records (log\_heap\_new\_cid)
+  or an XLOG\_XACT\_INVALIDATIONS record (LogLogicalInvalidations).
+  goopg writes neither for its catalog changes at wal\_level = logical
+  (SnapBuildXidHasCatalogChanges).
+
+Next: emit XLOG\_XACT\_INVALIDATIONS (or NEW\_CID) for catalog-modifying
+transactions under wal\_level = logical.
+
+Checks: alter\_table regress 614 (unchanged; one run read 616 and two reruns
+614, a flake); create\_table 119 (unchanged).

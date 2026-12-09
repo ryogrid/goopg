@@ -16837,6 +16837,16 @@ verify each at HEAD when the task starts.
     - Next: \(c\) — maintain 3455 for goopg\-created relations. It was withdrawn for a BTMaxItemSize assert on a PG
       node promoted from goopg; see executor/sys\_catalog\_index\_generic.go and the M0149\-0001g lineage.
       M0149\-0129 may also be needed. Design: docs/design/0100\-0149/0149\-0036\-logical\-decoding\-timelines.md.
+  - Slice 2 LANDED:
+    - \(c\) 3455 maintained via catalogIndexDefs\[1259\]. TestE2E\_FailoverGoopgToPG 15/15 with it; the old BTMaxItemSize
+      trip no longer reproduces.
+    - \(d\) logical slot creation logs XLOG\_RUNNING\_XACTS \(executor.LogStandbySnapshot\). This is M0149\-0129 in
+      substance; its flip is guard\-blocked.
+    - goopg\-primary\-pg18\-standby moved from "could not map filenumber" to a missing catalog change: PG's historic
+      snapshot does not treat the CREATE TABLE transaction as catalog\-modifying.
+    - Next link \(e\): emit XLOG\_XACT\_INVALIDATIONS \(LogLogicalInvalidations\) or XLOG\_HEAP2\_NEW\_CID for catalog
+      writes at wal\_level = logical \(SnapBuildXidHasCatalogChanges\). Path\-to\-TAP: 010 ← \(e\).
+    - Movement: tap 010 still 2/3 pairings; the third now fails one step later.
 - [!] **M0149-0037 — port recovery/t/044_invalidate_inactive_slots.pl** — blocked-on M0149-0037a
   Kind: impl
   Parent: none
