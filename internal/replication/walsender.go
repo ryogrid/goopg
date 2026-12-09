@@ -34,7 +34,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"log/slog"
@@ -114,24 +114,32 @@ type Handler struct {
 	// feature_not_supported while every other verb keeps working.
 	bb *backup.Handler
 	// streams counts physical walsenders currently streaming, so a shutdown
-	// can wait for them to finish sending (WaitStreams).
-	streams sync.WaitGroup
+	// can wait for them to finish sending (WaitStreams). A counter, not a
+	// sync.WaitGroup: a walsender may start streaming while a shutdown is
+	// already waiting, and WaitGroup forbids an Add from zero concurrent
+	// with Wait (the race detector reports it; AI-20261209-094030-001).
+	streams atomic.Int64
 }
 
+// ErrWalSndDone is returned once WalSndDone has sent the end of the stream
+// during a shutdown. The walsender then exits (proc_exit(0) in walsender.c
+// WalSndDone): the caller closes the connection and never reads from it
+// again, because the stream's feedback reader may still be blocked reading
+// the same connection.
+var ErrWalSndDone = errors.New("walsender: streaming done at shutdown")
+
 // WaitStreams waits up to timeout for every streaming physical walsender
-// to end its stream; it reports whether they all did.
+// to end its stream; it reports whether they all did. It polls every 10 ms,
+// as walsender.c WalSndWaitStopping does.
 func (s *Handler) WaitStreams(timeout time.Duration) bool {
-	done := make(chan struct{})
-	go func() {
-		s.streams.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return true
-	case <-time.After(timeout):
-		return false
+	deadline := time.Now().Add(timeout)
+	for s.streams.Load() > 0 {
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	return true
 }
 
 // NewHandler returns a Handler. werr must be non-nil in production; see
@@ -836,7 +844,7 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 	// the FIRST/ANY quorum. Empty appName is harmless (ForgetStandby
 	// removes the "" key, which never matches any rule entry).
 	s.streams.Add(1)
-	defer s.streams.Done()
+	defer s.streams.Add(-1)
 	// The walsender takes a SyncRep slot (WalSndCtl->walsnds) and frees it
 	// on exit, so a disconnected standby no longer counts toward
 	// synchronous_standby_names and the next one reuses the lowest slot.
@@ -1213,7 +1221,10 @@ func (s *Handler) walSndDone(w *libpq.FrameWriter, senderHandle *xlog.Sender, se
 		err = w.Flush()
 	}
 	streamCancel()
-	return err
+	if err != nil {
+		return err
+	}
+	return ErrWalSndDone
 }
 
 // walsenderClientAddr returns a best-effort `host:port` string for

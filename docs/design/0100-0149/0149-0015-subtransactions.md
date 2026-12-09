@@ -41,6 +41,15 @@ Upstream: `postgres/src/test/recovery/t/012_subtransactions.pl`; walsender.c `Wa
     3. each physical walsender sends to the flushed end, waits up to 10 s for the standby's flush, and ends with
        CopyDone;
     4. the server waits up to 30 s for the streams to end, then closes the connections.
+  - After that CopyDone the walsender exits, as `WalSndDone` does with `proc_exit\(0\)`. `walSndDone` returns
+    `replication.ErrWalSndDone` and the connection loop returns without reading again. Before, the loop read the
+    next frame while the stream's feedback reader goroutine was still blocked on the same connection: two readers on
+    one socket, reported by the race detector \(AI\-20261209\-094030\-001\).
+  - The stream count is an atomic counter that `WaitStreams` polls every 10 ms, as `WalSndWaitStopping` does. It
+    was a `sync.WaitGroup`, and a walsender starting to stream while a shutdown already waited was an `Add` from
+    zero concurrent with `Wait`, which WaitGroup forbids.
+  - Still different from PG: PG ends the stream with CommandComplete `COPY 0` \(`EndCommand\(CMDTAG\_COPY\)`\),
+    not CopyDone \(M0149\-0132\).
   - An immediate stop skips the checkpoint and closes the walsenders at once.
 - **History after following a timeline.** A standby that streamed onto its primary's newer timeline was promoted
   from the persisted `timeline_id`, which can still name the older timeline. The new history then skipped the

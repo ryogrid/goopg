@@ -2207,6 +2207,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 						}
 						break
 					}
+					if errors.Is(err, replication.ErrWalSndDone) {
+						// WalSndDone ended the stream at shutdown; the
+						// walsender exits (proc_exit(0)). Reading on would
+						// race the stream's feedback reader for the socket.
+						return
+					}
 					logger.Info("replication command write error", "err", err)
 					return
 				}

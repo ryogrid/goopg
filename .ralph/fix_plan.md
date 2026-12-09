@@ -1908,7 +1908,7 @@ heuristic stays live.)
     the cluster dirs; then check u for duplicate ids and the walsender's publication filter for the
     historic\-snapshot rule.
 
-- [ ] **race/internal/replication — DATA RACE in TestWalReceiverEndsHistoricTimeline and TestWalReceiverFetchesMissingTimelineHistory** \(AI\-20261209\-094030\-001; repro: `go test \-race \-timeout 45m \./internal/replication/`\)
+- [x] **race/internal/replication — DATA RACE in TestWalReceiverEndsHistoricTimeline and TestWalReceiverFetchesMissingTimelineHistory** \(AI\-20261209\-094030\-001; repro: `go test \-race \-timeout 45m \./internal/replication/`\)
   Kind: test
   Parent: none
   - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
@@ -1916,6 +1916,22 @@ heuristic stays live.)
     re\-run the repro on an idle host before treating it as a defect.
   - A data race report is not a timing bound: the stack runs through walsender.go:213 and postmaster/server.go:2100
     \(frame.go:115 read\). Likely a real race; load only changes how often it shows.
+  - 2026\-12\-09 DONE. Two races, both in the walsender's shutdown path:
+    - Two readers on one socket. walSndDone \(the shutdown end of a physical stream\) wrote CopyDone and returned
+      to the connection loop, which read the next frame while the stream's feedback reader goroutine was still
+      blocked reading the same connection. PG's WalSndDone ends with proc\_exit\(0\). Now walSndDone returns
+      replication.ErrWalSndDone and runPostStartupLoop returns on it without reading again.
+    - Handler.streams was a sync.WaitGroup: a walsender starting to stream \(Add from zero\) while finishWalsenders
+      already waited is a misuse WaitGroup forbids. Now an atomic counter that WaitStreams polls every 10 ms, as
+      walsender.c WalSndWaitStopping does.
+    - Evidence: the two tests under \-race, 150 iterations with 12 busy\-loop CPUs: HEAD 8d3022931 6 races, fixed 0;
+      unloaded 100 iterations: HEAD 1, fixed 0. go test \-race ./internal/replication/ PASS;
+      go test ./internal/postmaster/ PASS; TestE2E\_OldPrimaryRejoinsAfterPromotion PASS \(both pairings\).
+    - Not caused here: under \-race, seven EXPLAIN tests in internal/postmaster time out on their 2 s client read
+      deadline, identically at HEAD. The nightly race lane does not run that package.
+    - Filed: M0149\-0132 \(PG ends this stream with CommandComplete COPY 0, goopg with CopyDone\), M0149\-0133 \(the
+      mid\-stream error path still returns to the read loop while the feedback reader runs\).
+  Movement: none — correctness fix — no plan instrument \(race detector\)\.
 - [ ] **testport/TestDropTableIfExistsMissingNoStorage — probe\_after relfilenode 16388, want 16386 \(the drop burned oids\)** \(AI\-20261209\-094030\-002; repro: `go test \-v \-run '^TestDropTableIfExistsMissingNoStorage$' \./internal/testport/`\)
   Kind: test
   Parent: none
@@ -17218,6 +17234,22 @@ verify each at HEAD when the task starts.
     18.3 returns numeric \(pg\_proc.dat pg\_lsn\_mi, prorettype numeric\). The value itself is a string datum
     \(internal/executor/expr.go, the OpSub arm for pg\_lsn\), so only the declared type differs. Check RowDescription
     and a difference beyond the bigint range.
+- [ ] **M0149-0132 — at shutdown a goopg walsender ends the stream with CopyDone; PG sends CommandComplete COPY 0** \(filed 2026\-12\-09 by AI\-20261209\-094030\-001; wire divergence; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected. No TAP assertion is known to need it: 0015c's rejoin test passes.
+  - walsender.c WalSndDone: once the standby has flushed everything it calls EndCommand\(CMDTAG\_COPY\) \('C'
+    "COPY 0"\) and proc\_exit\(0\); goopg's walSndDone \(internal/replication/walsender.go\) writes CopyDone. Check what
+    libpq's walreceiver does with each \(libpqrcv\_receive\) before changing it.
+- [ ] **M0149-0133 — after a mid\-stream error the walsender reads the connection while its feedback reader still runs** \(filed 2026\-12\-09 by AI\-20261209\-094030\-001; race; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected.
+  - replyStartReplication's recErrCh path writes an ErrorResponse and returns without waiting for receiveDone \(the
+    comment explains why: the reader is blocked in ReadFrame\). runPostStartupLoop then reads the next frame, so two
+    goroutines read one socket, the race fixed for walSndDone. PG has one reader: after an ERROR in a streaming
+    walsender, WalSndErrorCleanup exits when stopping and otherwise returns to command mode. Resume: make the
+    feedback reader stoppable \(a read deadline on the connection\), or end the session as walSndDone now does.
 - [ ] **M0149-0128 — a renamed database gets its old name back after a restart** \(filed 2026-12-01 by M0149-0125; S2 — lost catalog change, reproduced\)
   Kind: impl
   Movement: none — durability — no plan instrument
