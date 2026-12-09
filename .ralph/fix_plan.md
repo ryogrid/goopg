@@ -16945,7 +16945,7 @@ verify each at HEAD when the task starts.
   Parent: none
   Upstream: `postgres/src/test/recovery/t/035_standby_logical_decoding.pl` — logical decoding on a standby, conflicts and promotion.
   Likely prerequisites \(verify at start\): logical slots on standby \(`pg_log_standby_snapshot`\), invalidation `rows_removed`/`wal_level_insufficient`, `confl_active_logicalslot` stats, slots kept through promotion. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034.
-- [ ] **M0149-0079 — re-port recovery/t/047_checkpoint_physical_slot.pl to the M0149 contract**
+- [x] **M0149-0079 — re-port recovery/t/047_checkpoint_physical_slot.pl to the M0149 contract**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/047_checkpoint_physical_slot.pl` — physical slot advanced during a checkpoint keeps a valid `restart_lsn` across a crash.
@@ -16955,6 +16955,9 @@ verify each at HEAD when the task starts.
     checkpointer's checkpoint\-before\-old\-wal\-removal point and its pg\_stat\_activity wait\) ← 0079a. Every arrow is a
     047 statement: `CREATE EXTENSION injection_points`, `injection_points_attach\(…,'wait'\)`,
     `wait_for_event\('checkpointer', …\)`, `injection_points_wakeup`. Design doc 0149\-0079.
+  - 2026\-12\-09 CLOSED: children 0079a \(injection points\), 0079b \(physical slot reserves at the redo pointer\), 0079c
+    \(faithful port\) all done; the TAP test passes on goopg and in the PG 18.3 cold\-start cross\-check, 3/3 runs.
+  Movement: yes — tap 047\_checkpoint\_physical\_slot shortcut → 1/1\.
 - [x] **M0149-0079a — injection points: the injection\_points extension, wait/wakeup, and the checkpointer's checkpoint\-before\-old\-wal\-removal point**
   Kind: impl
   Parent: M0149-0079
@@ -16990,12 +16993,20 @@ verify each at HEAD when the task starts.
       pairings; 019 all\-goopg and goopg\-primary\-pg18\-standby 24/26 each \(the two unreached assertions are the known
       walsender\-freeze limit, M0149\-0078g\); the 047 shortcut and 12 physical\-slot E2E/port tests PASS.
   Movement: none — prerequisite; 047's re\-port runs in 0079c\.
-- [ ] **M0149-0079c — faithful port of 047 replacing the shortcut TestPort\_Recovery047CheckpointPhysicalSlot**
+- [x] **M0149-0079c — faithful port of 047 replacing the shortcut TestPort\_Recovery047CheckpointPhysicalSlot**
   Kind: impl
   Parent: M0149-0079
   - RE\-PORT RULES \(baton\): the shortcut function and its inventory row stay until the faithful port closes; then
     replace both in one commit with make regen\-testport and make check\-testport\-inventory. All assertions, all
     pairings, 3 stable runs. tapnode has BackgroundPSQL and AdvanceWAL; a WaitForEvent helper is needed.
+  - 2026\-12\-09 DONE. internal/testport/recovery\_047\_checkpoint\_physical\_slot\_test.go follows the .pl step by step
+    \(injection\_points, slot create/advance, checkpoint, advance\_wal 20 twice, background CHECKPOINT held at the point,
+    wait\_for\_event as a pg\_stat\_activity poll, advance, wakeup, "checkpoint complete" in the log, stop immediate,
+    restart, segment check\). C3 for a single\-node test: a PG 18.3 server cold\-started on a copy of the crashed goopg
+    directory reports the same restart\_lsn \(0/290000F8\) and finds its segment. The shortcut function in
+    recovery\_port\_test.go is removed; inventory R\-047 names the new file; make regen\-testport and
+    make check\-testport\-inventory run. 3/3 stable runs \(about 6 s each\).
+  Movement: yes — tap 047\_checkpoint\_physical\_slot shortcut → 1/1 \(goopg and PG 18.3 cold start\)\.
 - [x] **M0149-0040 — port subscription/t/003_constraints.pl**
   Kind: impl
   Parent: none

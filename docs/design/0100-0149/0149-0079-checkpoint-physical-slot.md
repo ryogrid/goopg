@@ -52,6 +52,16 @@ crash check. It stays until the faithful port (0079c) replaces it.
 - The rest of 047 already held on goopg: probe `tmp/047-probe.sh` passes every step, including the restart\_lsn
   segment check after the immediate stop.
 
+## 0079c — the port
+
+- `internal/testport/recovery_047_checkpoint_physical_slot_test.go` follows the .pl step by step. Cluster.pm's
+  `wait_for_event` is a `pg_stat_activity` poll on the checkpointer's wait event, and `wait_for_log` waits for
+  "checkpoint complete", which goopg logs with log\_checkpoints on.
+- C3 for a single\-node test: after the immediate stop, a PG 18.3 server cold\-started on a copy of the goopg data
+  directory must report the same `restart_lsn` and find its WAL segment. It does \(`0/290000F8`, segment
+  `000000010000000000000029`\).
+- The shortcut in `recovery_port_test.go` is gone; inventory row R\-047 names the new file.
+
 ## Not covered
 
 - The functions exist whether or not the extension was created, as for pg\_prewarm.
