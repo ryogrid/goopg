@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,17 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
+
+// sortedOptionKeys returns the START_REPLICATION option names in order,
+// so plugin option errors do not depend on map iteration.
+func sortedOptionKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
 
 // runLogicalWalsender is invoked by replyStartReplication after the
 // CopyBoth handshake when the client requested `... LOGICAL`. It
@@ -115,41 +127,64 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		w:       w,
 		sentPtr: startSent,
 	}
-	plugin := xlog.NewPgOutput(snap, adapter)
-	plugin.SetLogger(s.cfg.Logger)
-	// WalSndUpdateProgress: a transaction that was not sent can't be
-	// acknowledged by its COMMIT, so under synchronous replication a
-	// keepalive carries its end instead of delaying the committing
-	// session. M0149-0080i.
-	plugin.SetSkippedHook(func() error {
-		if s.cfg.SyncRep == nil || !s.cfg.SyncRep.NeedsWait() || !s.syncRepRequested() {
-			return nil
+	// The slot's output plugin: pgoutput, or contrib/test_decoding for
+	// pg_recvlogical (each text row one XLogData message, which
+	// pg_recvlogical writes as a line). M0149-0035a.
+	var outPlugin xlog.OutputPlugin
+	var plugin *xlog.PgOutput
+	if s.cfg.Slots != nil {
+		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil && sl.Plugin == "test_decoding" {
+			pairs := make([][2]string, 0, len(args.Options))
+			for _, k := range sortedOptionKeys(args.Options) {
+				pairs = append(pairs, [2]string{k, args.Options[k]})
+			}
+			td, terr := xlog.NewTestDecoding(snap, adapter, pairs)
+			if terr != nil {
+				return s.writeStreamingError(w, errcodes.InvalidParameterValue, terr.Error())
+			}
+			outPlugin = td
 		}
-		return adapter.writeSkippedKeepalive(time.Now().UTC())
-	})
+	}
+	if outPlugin == nil {
+		plugin = xlog.NewPgOutput(snap, adapter)
+		outPlugin = plugin
+	}
+	if plugin != nil {
+		plugin.SetLogger(s.cfg.Logger)
+		// WalSndUpdateProgress: a transaction that was not sent can't be
+		// acknowledged by its COMMIT, so under synchronous replication a
+		// keepalive carries its end instead of delaying the committing
+		// session. M0149-0080i.
+		plugin.SetSkippedHook(func() error {
+			if s.cfg.SyncRep == nil || !s.cfg.SyncRep.NeedsWait() || !s.syncRepRequested() {
+				return nil
+			}
+			return adapter.writeSkippedKeepalive(time.Now().UTC())
+		})
 
-	// Apply the publication-membership filter from the slot's
-	// requested publication_names option (parsed by
-	// parseStartReplicationArgs). Empty list / missing PubSub
-	// registry leaves the filter nil — emit every change in the
-	// snapshot, matching the v0 pre-filter behaviour. See
-	// docs/design/0008-0003-publication-subscription-ddl.md.
-	if pubNames := splitPublicationNames(args.Options["publication_names"]); len(pubNames) > 0 && s.cfg.PubSub != nil {
-		plugin.SetFilter(newLivePublicationFilter(s.cfg.PubSub, pubNames, dbOidVar...).withCatalog(im))
+		// Apply the publication-membership filter from the slot's
+		// requested publication_names option (parsed by
+		// parseStartReplicationArgs). Empty list / missing PubSub
+		// registry leaves the filter nil — emit every change in the
+		// snapshot, matching the v0 pre-filter behaviour. See
+		// docs/design/0008-0003-publication-subscription-ddl.md.
+		if pubNames := splitPublicationNames(args.Options["publication_names"]); len(pubNames) > 0 && s.cfg.PubSub != nil {
+			plugin.SetFilter(newLivePublicationFilter(s.cfg.PubSub, pubNames, dbOidVar...).withCatalog(im))
+		}
+
+		// pgoutput's "messages" option (parse_output_parameters,
+		// defGetBoolean): logical decoding messages reach the subscriber only
+		// when it asked for them.
+		if v, ok := args.Options["messages"]; ok {
+			on, perr := parsePgoutputBool(v)
+			if perr != nil {
+				return s.writeStreamingError(w, errcodes.SyntaxError, perr.Error())
+			}
+			plugin.SetMessages(on)
+		}
 	}
 
-	// pgoutput's "messages" option (parse_output_parameters,
-	// defGetBoolean): logical decoding messages reach the subscriber only
-	// when it asked for them.
-	if v, ok := args.Options["messages"]; ok {
-		on, perr := parsePgoutputBool(v)
-		if perr != nil {
-			return s.writeStreamingError(w, errcodes.SyntaxError, perr.Error())
-		}
-		plugin.SetMessages(on)
-	}
-
-	dec, err := xlog.NewSlotDecoderWithSnapshot(s.cfg.Slots, args.SlotName, s.cfg.WAL, walDir, segSize, plugin, xlog.SlotSnapshot{Catalog: snap})
+	dec, err := xlog.NewSlotDecoderWithSnapshot(s.cfg.Slots, args.SlotName, s.cfg.WAL, walDir, segSize, outPlugin, xlog.SlotSnapshot{Catalog: snap})
 	if err != nil {
 		return s.writeStreamingError(w, errcodes.InternalError, err.Error())
 	}
@@ -164,7 +199,7 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 	// defGetStreamingMode) and pgoutput_startup's proto_version checks:
 	// with it on, the decoder streams in-progress transactions past
 	// logical_decoding_work_mem (ReorderBufferCheckMemoryLimit). M0149-0063a.
-	if v, ok := args.Options["streaming"]; ok {
+	if v, ok := args.Options["streaming"]; ok && plugin != nil {
 		on, parallel := false, false
 		switch strings.ToLower(strings.TrimSpace(v)) {
 		case "true", "on", "1":
@@ -205,7 +240,7 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 	// without two_phase gets it now, two_phase_at = the start point.
 	// M0149-0068a.
 	twoPhaseOpt := false
-	if v, ok := args.Options["two_phase"]; ok {
+	if v, ok := args.Options["two_phase"]; ok && plugin != nil {
 		on, perr := parsePgoutputBool(v)
 		if perr != nil {
 			return s.writeStreamingError(w, errcodes.SyntaxError, perr.Error())
@@ -217,7 +252,7 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		twoPhaseOpt = on
 	}
 	if s.cfg.Slots != nil {
-		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil && (sl.TwoPhase || twoPhaseOpt) {
+		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil && plugin != nil && (sl.TwoPhase || twoPhaseOpt) {
 			if !sl.TwoPhase {
 				_ = s.cfg.Slots.SetTwoPhase(args.SlotName, true, startSent)
 				sl, _ = s.cfg.Slots.Get(args.SlotName)
@@ -230,7 +265,7 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 	// none, pgoutput_origin_filter skips every transaction that came from
 	// a replication origin, so a bidirectional pair does not loop changes
 	// back. M0149-0062a.
-	if v, ok := args.Options["origin"]; ok {
+	if v, ok := args.Options["origin"]; ok && plugin != nil {
 		switch {
 		case strings.EqualFold(v, "none"):
 			dec.SetOriginFilter(func(origin uint16) bool { return origin != 0 })

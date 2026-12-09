@@ -75,10 +75,12 @@ import (
 // sqlstate.SystemError via databaseDDLErrorSQLState, matching an
 // internal-error rather than a user-facing PG error condition.
 type databaseDDLError struct {
-	code  errcodes.Code
-	msg   string
-	hint  string
-	fatal bool // ereport(FATAL): the session ends after the error (M0149-0005)
+	code errcodes.Code
+	msg  string
+	hint string
+	// detail is the errdetail line, when the error has one (M0149-0035a).
+	detail string
+	fatal  bool // ereport(FATAL): the session ends after the error (M0149-0005)
 }
 
 func (e *databaseDDLError) Error() string { return e.msg }
@@ -1094,6 +1096,36 @@ func (s *Server) walLogNewDatabaseCatalogFPIs(dbOid uint32) {
 	}
 }
 
+// activeLogicalSlotsInDB counts the logical slots of database dbOid that
+// a backend holds (ReplicationSlotsCountDBSlots' nactive).
+func (s *Server) activeLogicalSlotsInDB(dbOid uint32) int {
+	if s.cfg.Slots == nil || dbOid == 0 {
+		return 0
+	}
+	n := 0
+	for _, sl := range s.cfg.Slots.List() {
+		if sl.Kind == xlog.SlotLogical && sl.DatabaseOID == dbOid && sl.Active() {
+			n++
+		}
+	}
+	return n
+}
+
+// dropLogicalSlotsInDB is ReplicationSlotsDropDBSlots: every logical slot
+// created in database dbOid is dropped with it.
+func (s *Server) dropLogicalSlotsInDB(dbOid uint32) {
+	if s.cfg.Slots == nil || dbOid == 0 {
+		return
+	}
+	for _, sl := range s.cfg.Slots.List() {
+		if sl.Kind == xlog.SlotLogical && sl.DatabaseOID == dbOid {
+			if err := s.cfg.Slots.Drop(sl.Name); err != nil && s.cfg.Logger != nil {
+				s.cfg.Logger.Warn("dropping a logical slot of a dropped database failed", "slot", sl.Name, "err", err)
+			}
+		}
+	}
+}
+
 // removeDatabasePhysicalDirectory best-effort removes base/<oid>. Two
 // callers: (1) CREATE DATABASE rollback when a later step (currently only
 // the WAL append in the databaseDDLCreate branch above) fails — keeps the
@@ -2022,6 +2054,19 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 				msg:  "cannot drop the currently open database",
 			}
 		}
+		// dropdb: ReplicationSlotsCountDBSlots — an active logical slot of
+		// the database refuses the drop. M0149-0035a.
+		if n := s.activeLogicalSlotsInDB(cat.DatabaseOid(name)); n > 0 {
+			detail := "There is 1 active slot."
+			if n > 1 {
+				detail = fmt.Sprintf("There are %d active slots.", n)
+			}
+			return true, "", &databaseDDLError{
+				code:   errcodes.ObjectInUse,
+				msg:    fmt.Sprintf("database \"%s\" is used by an active logical replication slot", name),
+				detail: detail,
+			}
+		}
 		// PG: dropdb(), "Attempt to terminate all existing connections to
 		// the target database if the user has requested to do so"
 		// (dbcommands.c, `if (force) TerminateOtherDBBackends(db_id)`). Only
@@ -2111,6 +2156,9 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// empty DataDir is a silent no-op, same as the CREATE-side helper.
 		s.removeDatabasePhysicalDirectory(droppedOid)
 		storage.SetDatabaseTablespace(droppedOid, 0)
+		// ReplicationSlotsDropDBSlots: the database's logical slots go
+		// with it. M0149-0035a.
+		s.dropLogicalSlotsInDB(droppedOid)
 		return true, "", nil
 	}
 	return false, "", nil
@@ -2178,12 +2226,19 @@ func (s *Server) handleDatabaseDDLBypass(st *ddlCallState, sql, liveDBName, acti
 		return false, nil
 	}
 	if herr != nil {
-		if de, ok := herr.(*databaseDDLError); ok && (de.fatal || de.hint != "") {
+		if de, ok := herr.(*databaseDDLError); ok && (de.fatal || de.hint != "" || de.detail != "") {
 			if de.fatal {
 				s.writeFatalHint(w, de.code, de.msg, de.hint)
 				return true, errDatabaseDDLFatal
 			}
-			return true, s.writeQueryError(w, de.code, de.msg, libpq.ErrorField{Code: libpq.FieldHint, Value: de.hint})
+			var fields []libpq.ErrorField
+			if de.detail != "" {
+				fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: de.detail})
+			}
+			if de.hint != "" {
+				fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: de.hint})
+			}
+			return true, s.writeQueryError(w, de.code, de.msg, fields...)
 		}
 		return true, s.writeQueryError(w, databaseDDLErrorSQLState(herr), herr.Error())
 	}

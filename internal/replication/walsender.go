@@ -223,7 +223,7 @@ func (s *Handler) HandleCommand(ctx, stmtCtx context.Context, r *libpq.FrameRead
 	case strings.HasPrefix(upper, "READ_REPLICATION_SLOT "):
 		return true, s.replyReadReplicationSlot(w, trimmed[len("READ_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "START_REPLICATION"):
-		return true, s.replyStartReplication(ctx, r, w, trimmed, appName, dbName, pid)
+		return true, s.replyStartReplication(ctx, r, w, trimmed, appName, dbName, dbBound, pid)
 	case strings.HasPrefix(upper, "TIMELINE_HISTORY "):
 		return true, s.replyTimelineHistory(w, trimmed[len("TIMELINE_HISTORY "):])
 	case upper == "BASE_BACKUP" || strings.HasPrefix(upper, "BASE_BACKUP "):
@@ -423,9 +423,9 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 		}
 		plugin = unquoteIdent(tokens[idx])
 		idx++
-		if !strings.EqualFold(plugin, "pgoutput") {
+		if !strings.EqualFold(plugin, "pgoutput") && plugin != "test_decoding" {
 			return s.writeQueryError(w, errcodes.FeatureNotSupported,
-				fmt.Sprintf("logical output plugin %q is not supported (pgoutput only)", plugin))
+				fmt.Sprintf("logical output plugin %q is not supported (pgoutput or test_decoding)", plugin))
 		}
 		// Legacy positional trailing keywords (pre-PG14 grammar):
 		// EXPORT_SNAPSHOT | NOEXPORT_SNAPSHOT | USE_SNAPSHOT | TWO_PHASE.
@@ -747,7 +747,29 @@ func (s *Handler) replyReadReplicationSlot(w *libpq.FrameWriter, args string) er
 // arrive. When absent the walsender streams without slot-backed WAL
 // retention — fine for one-shot test traffic, dangerous in
 // production. Upstream behaves identically.
-func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReader, w *libpq.FrameWriter, raw string, appName, dbName string, pid int32) error {
+// checkSlotDatabase is CreateDecodingContext's "replication slot %s was
+// not created in this database" check: a logical slot's DatabaseOID must
+// be the connection's database. A slot with no recorded database (an
+// older state file) passes. M0149-0035a.
+func (s *Handler) checkSlotDatabase(slotName, dbName string) error {
+	if s.cfg.Slots == nil {
+		return nil
+	}
+	sl, err := s.cfg.Slots.Get(slotName)
+	if err != nil || sl.Kind != xlog.SlotLogical || sl.DatabaseOID == 0 {
+		return nil
+	}
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	if oid, ok := im.DatabaseDisplayOIDByName(dbName); ok && oid != sl.DatabaseOID {
+		return fmt.Errorf("replication slot \"%s\" was not created in this database", slotName)
+	}
+	return nil
+}
+
+func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReader, w *libpq.FrameWriter, raw string, appName, dbName string, dbBound bool, pid int32) error {
 	if s.cfg.WAL == nil {
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"START_REPLICATION requires a configured WAL writer")
@@ -780,6 +802,12 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 			return s.writeQueryError(w, code, err.Error())
 		}
 	}
+	// StartLogicalReplication: CheckLogicalDecodingRequirements comes
+	// before the slot is acquired. M0149-0035a.
+	if args.Mode == "LOGICAL" && (!dbBound || dbName == "") {
+		return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
+			"logical decoding requires a database connection")
+	}
 	if args.SlotName != "" {
 		if s.cfg.Slots == nil {
 			return s.writeQueryError(w, errcodes.FeatureNotSupported,
@@ -794,6 +822,13 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
 		}
 		defer s.cfg.Slots.Release(args.SlotName, pid)
+		// CreateDecodingContext: a logical slot decodes only in the
+		// database it was created in.
+		if args.Mode == "LOGICAL" {
+			if err := s.checkSlotDatabase(args.SlotName, dbName); err != nil {
+				return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState, err.Error())
+			}
+		}
 	}
 
 	// "If there is nothing to stream, don't even enter COPY mode": the

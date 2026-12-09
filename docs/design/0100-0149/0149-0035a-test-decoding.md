@@ -99,15 +99,44 @@ expression or field selection (`(pg_stat_file(f)).size`, `f(x) + 1`).
 The nested-SRF wrapper path knows only generate\_series, unnest,
 string\_to\_table, regexp\_matches and SQL/PL/pgSQL routines.
 
-## Remaining slice
+## Slice 3: pg\_recvlogical and the slot's database (2026-12-10)
 
-1. **pg\_recvlogical.** The walsender accepts only pgoutput
-   (`internal/replication/walsender.go` CREATE\_REPLICATION\_SLOT /
-   START\_REPLICATION); test\_decoding must stream its text rows as
-   XLogData.
+- **Walsender plugin.** CREATE\_REPLICATION\_SLOT LOGICAL accepts
+  `test_decoding`. For a test\_decoding slot, `runLogicalWalsender`
+  builds `xlog.TestDecoding` over the same XLogData adapter.
+  - The START\_REPLICATION `(name 'value')` options are passed in sorted
+    order.
+  - Each text row is one XLogData message stamped with its callback's
+    write location, so pg\_recvlogical prints one line per row and stops
+    at `--endpos`.
+  - pgoutput-only option handling (publications, messages, streaming,
+    two\_phase, origin) applies only to pgoutput.
+- **Database checks**, as StartLogicalReplication / CreateDecodingContext
+  order them:
+  - START\_REPLICATION LOGICAL on a walsender without a database gives 55000
+    `logical decoding requires a database connection`, before the slot is
+    acquired.
+  - A logical slot used from another database gives 55000 `replication
+    slot "s" was not created in this database`, before CopyBoth. The SQL
+    functions check the same thing.
+- **DROP DATABASE.** It gives 55006 `database "d" is used by an active
+  logical replication slot` with DETAIL `There is 1 active slot.`
+  (ReplicationSlotsCountDBSlots), and drops the database's logical slots
+  with it (ReplicationSlotsDropDBSlots). `databaseDDLError` carries a
+  detail on both protocols.
+- **Port.** `TestPort_Recovery006LogicalDecoding` runs 006 on a goopg node
+  and on PG 18.3 (pg183-inj); PG passes all of it.
+  - goopg passes the decoding, restart, pg\_recvlogical, wrong-database,
+    non-database-walsender and DROP DATABASE assertions.
+  - It fails at logical slot advance and `pg_stat_replication_slots`.
+  - The port is gated by `GOOPG_TAP_006`.
 
-Ledgered: `include-timestamp`'s `(at …)` suffix (the decoder passes no
-commit time); the no-effect options; prepared-transaction callbacks;
-`format_type_be` for non-built-in types (the type name is printed); and
-pgoutput's missing-option checks, which still run only on the text-function
-path.
+## Remaining slices
+
+1. **Logical slot advance.** `pg_replication_slot_advance` on a logical
+   slot (pg\_logical\_replication\_slot\_advance: a fast-forward decoding
+   pass to the target moving confirmed\_flush and restart\_lsn) is refused
+   today ("advancing a logical replication slot is not supported",
+   executor/expr\_replslot.go). The advance must persist across a restart.
+2. **pg\_stat\_replication\_slots.** The view (total\_bytes, stats\_reset,
+   …) and `pg_stat_reset_replication_slot(name | NULL)` do not exist.

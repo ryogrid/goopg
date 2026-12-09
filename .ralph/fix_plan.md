@@ -16802,6 +16802,15 @@ verify each at HEAD when the task starts.
     - Movement: regress misc\_functions 203→183. TestPort\_TestDecodingSQLMatchesPG covers the record form.
     - Next: slice 3, test\_decoding through the walsender for pg\_recvlogical \(walsender.go is pgoutput\-only\);
       then write TestPort\_Recovery006LogicalDecoding.
+  - 2026\-12\-10 slice 3 LANDED:
+    - the walsender streams test\_decoding \(pg\_recvlogical prints 006's block and stops at \-\-endpos\);
+    - START\_REPLICATION LOGICAL checks the database connection and the slot's database before CopyBoth, and the
+      SQL functions check the slot's database;
+    - DROP DATABASE refuses an active logical slot \(55006 with DETAIL\) and drops the database's slots.
+    - TestPort\_Recovery006LogicalDecoding written \(goopg \+ PG 18.3 reference; PG passes\), gated GOOPG\_TAP\_006.
+    - Movement: tap 006 — goopg passes every assertion up to "slot advancing with logical slot".
+    - Next: logical slot advance \(executor/expr\_replslot.go evalPgReplicationSlotAdvance refuses logical
+      slots\), then pg\_stat\_replication\_slots \+ pg\_stat\_reset\_replication\_slot; then ungate and promote 006.
 - [!] **M0149-0036 — port recovery/t/010_logical_decoding_timelines.pl** — blocked-on M0149-0035a
   Kind: impl
   Parent: none
