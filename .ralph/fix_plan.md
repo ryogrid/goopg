@@ -20627,7 +20627,7 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
     queries \(PG's Append over the two matching RANGE partitions; goopg scans all four\). goopg has no plan\-time
     pruning at all \(no partprune.c port\); that is M0148\-0001k1 \(b\). c3a10's next slice is therefore blocked on k1.
     Next in file order to check: c3a8, c3a7, c3b, g1, f3, then k1.
-- [ ] **M0148-0001c3a8 — expression index keys in the tuple key format
+- [x] **M0148-0001c3a8 — expression index keys in the tuple key format
   (NULL-keyed entries)**.
   Kind: impl
   Parent: M0148-0001c3a5
@@ -20696,6 +20696,36 @@ Movement: yes — regress select 270→256, subselect 2477→2452, create\_index
         index where PG uses the index order. The expression\-column pathkeys in the index path builder stop
         at the expression.
     - Then: expression index quals \(`where lower\(k\) = …` plans no index path\).
+  - 2026\-12\-09 SLICE 3 LANDED, task CLOSED \(design 0148\-0001c3a8, section "Slice 3"\):
+    - Done:
+      - expression sort keys are query pathkeys \(resolvePresearchSortExprTree; ordered\-aggregate keys stay
+        columns\-only like their aggregate\-stage twin\);
+      - buildIndexPathkeys names expression columns \(addQueryPathkeyIndexExprs, base rel and appendrel child\);
+      - the search boundary confirms expression keys \(validatedSearchPathkeys, orderPreservingExpr\);
+      - expression\-keyed partitioned tables get a child\-rel scheme \(partScheme.exprKey: no partitionwise join,
+        no partitions\_are\_ordered\);
+      - indexRangeBounds resolves an expression key column \(a full scan of `u \(lower\(k\)\)` raised
+        `indexed column ""`\).
+    - Witnesses now as PG: plain `ORDER BY a, abs\(b\), c` → `Index Scan \[Backward\]`; `ORDER BY lower\(k\)`;
+      inherit mcrparted with a default partition → `Merge Append` of the seven index scans.
+    - Movement: regress inherit 604→594. Unchanged vs HEAD 7676aa4d0: create\_index, indexing, partition\_prune,
+      aggregates, select, union, window, groupingsets, select\_distinct, limit, incremental\_sort, partition\_join,
+      collate, subselect, with, partition\_aggregate, tsrf, rangefuncs. Fire\-set: no changed query.
+    - Residue filed: M0148\-0001c3a8c \(sub\-partitioned members\); expression index quals and DISTINCT over an
+      ordered expression scan are ledgered.
+- [ ] **M0148-0001c3a8c — nested appendrels: a sub-partitioned member breaks the partition scheme**.
+  Kind: impl
+  Parent: M0148-0001c3a8
+  Found 2026-12-09 by c3a8 slice 3.
+  - newPartScheme \(internal/optimizer/partscheme.go\) returns nil when a leaf's parent is not the queried
+    table. A sub\-partitioned member therefore removes the child rels and their ordered Append / Merge Append.
+  - PG plans the member as a nested appendrel \(accumulate\_append\_subpath flattens a single\-child or ordered
+    one into the parent's Append; otherwise a Merge Append child\).
+  - Witnesses \(regress inherit\):
+    - mcrparted5 partitioned by list \(a\) with mcrparted5a and mcrparted5\_def: PG
+      `Append → … Index Scan …, Merge Append \(mcrparted5a, mcrparted5\_def\)`;
+    - after dropping mcrparted5\_def, `select a, abs\(b\) …`: PG flattens into one Append of 6 Index Scans.
+    - goopg plans Sort over Append of Seq Scans for both.
 - [ ] **M0148-0001c3a8a — a failed CREATE INDEX CONCURRENTLY leaves an INVALID index**.
   Kind: impl
   Parent: M0148-0001c3a8

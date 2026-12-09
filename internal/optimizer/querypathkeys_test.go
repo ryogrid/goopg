@@ -269,9 +269,24 @@ func TestDeriveQueryPathkeys(t *testing.T) {
 			want: []string{"a/ASC/NL", "b/ASC/NL"},
 		},
 		{
-			// A key naming no column of the searched relations ends the list.
-			name: "ORDER BY an expression yields nothing",
+			// An expression over the searched relations' columns is a
+			// pathkey, as make_pathkeys_for_sortclauses builds one for any
+			// sort expression (an expression index can deliver it,
+			// M0148-0001c3a8).
+			name: "ORDER BY an expression over a column yields its pathkey",
 			sql:  "SELECT a FROM t ORDER BY a + 1",
+			want: []string{"?/ASC/NL"},
+		},
+		{
+			// A volatile key is never delivered by a path; it ends the list.
+			name: "ORDER BY a volatile expression yields nothing",
+			sql:  "SELECT a FROM t ORDER BY a + random(), a",
+			want: nil,
+		},
+		{
+			// A sublink is not an expression a scan computes.
+			name: "ORDER BY a sublink expression yields nothing",
+			sql:  "SELECT a FROM t ORDER BY (SELECT 1) + a",
 			want: nil,
 		},
 		{

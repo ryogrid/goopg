@@ -1811,7 +1811,7 @@ func (ctx *Context) indexRangeBounds(sp indexRangeSpec, outerSlot SlotView) (loK
 	}
 	prefix := make([]indexProbeKeyPart, 0, np+1)
 	for i, ke := range sp.prefix {
-		pcol, pfound := ctx.Catalog.LookupColumn(sp.table, sp.index.Columns[i])
+		pcol, pfound := indexKeyColumnAt(ctx, sp.table, sp.index, i)
 		if !pfound {
 			return nil, nil, false, false, false, &ExecError{
 				Code: "XX000", Pos: sp.pos,
@@ -1828,7 +1828,7 @@ func (ctx *Context) indexRangeBounds(sp indexRangeSpec, outerSlot SlotView) (loK
 		}
 		prefix = append(prefix, indexProbeKeyPart{col: pcol, val: v, pos: ke.Pos()})
 	}
-	col, found := ctx.Catalog.LookupColumn(sp.table, sp.index.Columns[np])
+	col, found := indexKeyColumnAt(ctx, sp.table, sp.index, np)
 	if !found {
 		return nil, nil, false, false, false, &ExecError{
 			Code:    "XX000",

@@ -35,6 +35,8 @@ package optimizer
 // whole story — the DS05 fixed-binary A/B moved 86 of 99 plans (09 §3.15).
 
 import (
+	"strings"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -101,12 +103,14 @@ func buildIndexPathkeys(idx *catalog.Index, colExprs map[string]Expr, backward b
 		if name == "" {
 			// An expression index column (`Columns[i] == ""`, the expression
 			// living in `ColExprs[i]`). PG builds a pathkey from the index
-			// tlist's expression; goopg would have to translate a parser.Expr
-			// into the planner expression the query's own clauses carry, which
-			// is a resolution step this seam has no binding context for. Stop
-			// here for the same reason an unnameable column stops the list.
-			// Ledgered.
-			break
+			// tlist's expression; the caller names it under
+			// indexExprColumnKey when the query orders by that very
+			// expression (addQueryPathkeyIndexExprs). Otherwise it stops the
+			// list like an unnameable column. M0148-0001c3a8.
+			name = indexExprColumnKey(idx, i)
+			if name == "" {
+				break
+			}
 		}
 		e, ok := colExprs[name]
 		if !ok || e == nil {
@@ -198,3 +202,58 @@ func constEquatedColumn(conj Expr) (string, bool) {
 	return "", false
 }
 
+// indexExprColumnKey is the colExprs key of idx's expression column i: its
+// stored expression text behind a NUL, which no column name can contain.
+// "" when the column is not an expression or has no stored text.
+func indexExprColumnKey(idx *catalog.Index, i int) string {
+	if idx == nil || i >= len(idx.Columns) || idx.Columns[i] != "" ||
+		i >= len(idx.ColExprStrings) || idx.ColExprStrings[i] == "" {
+		return ""
+	}
+	return "\x00expr:" + idx.ColExprStrings[i]
+}
+
+// addQueryPathkeyIndexExprs is addQueryPathkeyColumnExprs for idx's expression
+// columns: a query pathkey whose expression equals the index expression
+// (resolved over tbl) names that column, as PG's EquivalenceClass match of
+// the index tlist expression does (build_index_pathkeys). Only a pathkey
+// over this rel alone, laid out as tbl's own columns, is compared — planner
+// ColumnRefs compare by schema position, so a joined layout would need a
+// rebinding this seam does not have. M0148-0001c3a8.
+func addQueryPathkeyIndexExprs(out map[string]Expr, cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, keys []PathKey, sourceIdx int16) {
+	if out == nil || tbl == nil || idx == nil || len(keys) == 0 || sourceIdx <= 0 {
+		return
+	}
+	for i := range idx.Columns {
+		k := indexExprColumnKey(idx, i)
+		if k == "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
+			continue
+		}
+		if _, dup := out[k]; dup {
+			continue
+		}
+		for _, pk := range keys {
+			if _, isCol := pk.Expr.(*ColumnRef); isCol || !pathkeyExprOverTableAlone(pk.Expr, tbl, sourceIdx) {
+				continue
+			}
+			if keyMatchesTableColumn(cat, tbl, pk.Expr, "", idx.ColExprs[i]) {
+				out[k] = pk.Expr
+				break
+			}
+		}
+	}
+}
+
+// pathkeyExprOverTableAlone reports whether every column e reads is a column
+// of the rel at sourceIdx, at tbl's own ordinal.
+func pathkeyExprOverTableAlone(e Expr, tbl *catalog.Table, sourceIdx int16) bool {
+	ok, any := true, false
+	visitColumnRefNodes(e, func(cr *ColumnRef) {
+		any = true
+		if cr.SourceTableIdx != sourceIdx || cr.Index < 0 || cr.Index >= len(tbl.Columns) ||
+			!strings.EqualFold(tbl.Columns[cr.Index].Name, cr.Name) {
+			ok = false
+		}
+	}, func() { ok = false })
+	return ok && any
+}

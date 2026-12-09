@@ -303,6 +303,11 @@ func orderedAggPresearchPathkeys(fc *parser.FuncCall, s *parser.SelectStmt, ctx 
 		if parserIsPlainConst(it.expr) {
 			continue
 		}
+		// Columns only: the aggregate stage's twin (presortedAggKeysOrAbsent)
+		// names columns only, and the two must elect the same set.
+		if _, isCol := resolveOrderBySubstitution(it.expr, s.Targets).(*parser.ColumnRef); !isCol {
+			return nil, false
+		}
 		col, ok := resolvePresearchSortExpr(it.expr, s, ctx)
 		if !ok {
 			return nil, false
@@ -615,7 +620,7 @@ func resolvePresearchSortExpr(e parser.Expr, s *parser.SelectStmt, ctx *resolveC
 	e = resolveOrderBySubstitution(e, s.Targets)
 	cr, ok := e.(*parser.ColumnRef)
 	if !ok {
-		return nil, false
+		return resolvePresearchSortExprTree(e, ctx)
 	}
 	resolved, err := resolveColumnRef(cr, ctx)
 	if err != nil || resolved == nil {
@@ -721,6 +726,75 @@ func (s *searchCtx) relHasJoinClause(relids RelSet) bool {
 		if relsOverlap(ri.relids, relids) {
 			return true
 		}
+	}
+	return false
+}
+
+// resolvePresearchSortExprTree admits a sort item that is an expression over
+// the searched relations' columns — `ORDER BY a, abs(b), c` — as a pathkey.
+// PG's make_pathkeys_for_sortclauses builds a pathkey for any sort
+// expression; a path can deliver it when an expression index computes it
+// (build_index_pathkeys matches the index tlist expression,
+// M0148-0001c3a8). The shapes admitted are the ones an index expression can
+// take: function calls, operators, casts and COLLATE over columns and
+// literals. Aggregates, window calls, sublinks and anything else decline, as
+// do volatile functions (an expression index cannot hold one, and a volatile
+// sort key is never equal to a stored value).
+func resolvePresearchSortExprTree(e parser.Expr, ctx *resolveContext) (Expr, bool) {
+	hasCol := false
+	if !presearchSortExprShape(e, &hasCol) || !hasCol {
+		return nil, false
+	}
+	resolved, err := resolveExpr(e, ctx)
+	if err != nil || resolved == nil {
+		return nil, false
+	}
+	ok := true
+	visitColumnRefNodes(resolved, func(cr *ColumnRef) {
+		if cr.Name == "" {
+			ok = false
+		}
+	}, func() { ok = false })
+	if !ok || exprListHasVolatileBuiltin([]Expr{resolved}, ctx.cat) {
+		return nil, false
+	}
+	return resolved, true
+}
+
+// presearchSortExprShape is the written-form allowlist for
+// resolvePresearchSortExprTree; hasCol records whether a column was seen.
+func presearchSortExprShape(e parser.Expr, hasCol *bool) bool {
+	switch x := e.(type) {
+	case *parser.ColumnRef:
+		*hasCol = true
+		return x.Column != "" && x.Column != "*"
+	case *parser.IntegerConst, *parser.StringConst, *parser.NumericConst,
+		*parser.TypedStringLit, *parser.BooleanConst:
+		return true
+	case *parser.BinaryOp:
+		return presearchSortExprShape(x.Left, hasCol) && presearchSortExprShape(x.Right, hasCol)
+	case *parser.UnaryOp:
+		return presearchSortExprShape(x.Operand, hasCol)
+	case *parser.CastExpr:
+		return presearchSortExprShape(x.Operand, hasCol)
+	case *parser.CollateExpr:
+		return presearchSortExprShape(x.Operand, hasCol)
+	case *parser.FuncCall:
+		if x.Star || x.Distinct || x.Over != nil || x.Filter != nil || len(x.OrderBy) > 0 ||
+			len(x.WithinGroup) > 0 || exprHasAggregate(x) {
+			return false
+		}
+		for _, v := range x.Variadic {
+			if v {
+				return false
+			}
+		}
+		for _, a := range x.Args {
+			if !presearchSortExprShape(a, hasCol) {
+				return false
+			}
+		}
+		return true
 	}
 	return false
 }

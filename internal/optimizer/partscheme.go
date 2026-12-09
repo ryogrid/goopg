@@ -36,8 +36,15 @@ type partScheme struct {
 	// member in member order.
 	parts []*catalog.Table
 	// keyPos are the partition key columns' positions in the appendrel's
-	// output (the parent's columns, then tableoid).
+	// output (the parent's columns, then tableoid); -1 for an expression key.
 	keyPos []int
+	// exprKey marks a scheme with an expression partition key
+	// (`partition by range (a, abs(b), c)`). Such a scheme only carries the
+	// partitions for set_append_rel_pathlist's child rels (the ordered
+	// Merge Append over their expression indexes, M0148-0001c3a8): the
+	// partitionwise-join match and partitions_are_ordered, which read key
+	// columns, decline it. PG matches key expressions there; ledgered.
+	exprKey bool
 }
 
 // newPartScheme builds the scheme for parent expanded into leaves (already in
@@ -46,9 +53,10 @@ func newPartScheme(parent *catalog.Table, leaves []*catalog.Table) *partScheme {
 	if parent == nil || len(parent.PartitionKey) == 0 || len(leaves) < 2 {
 		return nil
 	}
+	exprKey := false
 	for i := range parent.PartitionKey {
 		if i < len(parent.PartitionKeyExprs) && parent.PartitionKeyExprs[i] != nil {
-			return nil
+			exprKey = true
 		}
 	}
 	for _, l := range leaves {
@@ -62,6 +70,9 @@ func newPartScheme(parent *catalog.Table, leaves []*catalog.Table) *partScheme {
 	keyPos := make([]int, len(parent.PartitionKey))
 	for i, k := range parent.PartitionKey {
 		keyPos[i] = -1
+		if i < len(parent.PartitionKeyExprs) && parent.PartitionKeyExprs[i] != nil {
+			continue
+		}
 		for j, c := range parent.Columns {
 			if strings.EqualFold(c.Name, k) {
 				keyPos[i] = j
@@ -72,7 +83,7 @@ func newPartScheme(parent *catalog.Table, leaves []*catalog.Table) *partScheme {
 			return nil
 		}
 	}
-	return &partScheme{parent: parent, parts: leaves, keyPos: keyPos}
+	return &partScheme{parent: parent, parts: leaves, keyPos: keyPos, exprKey: exprKey}
 }
 
 // keyType is the i-th partition key column's type.
@@ -84,7 +95,7 @@ func (ps *partScheme) keyType(i int) catalog.Type {
 // strategy, key count, and per key the same type, operator class and
 // collation.
 func samePartitionScheme(a, b *partScheme) bool {
-	if a == nil || b == nil {
+	if a == nil || b == nil || a.exprKey || b.exprKey {
 		return false
 	}
 	pa, pb := a.parent, b.parent
@@ -217,7 +228,7 @@ func listBoundsEqual(k boundKind, a, b catalog.PartitionBound) bool {
 // source and name. A clause equating key i with key j ≠ i does not count,
 // as upstream's match_expr_to_partition_keys pairs key positions.
 func partkeyEquiJoined(outer, inner *partScheme, outerSrc, innerSrc int16, clauses []*restrictInfo) bool {
-	if outer == nil || inner == nil || len(outer.keyPos) != len(inner.keyPos) {
+	if outer == nil || inner == nil || outer.exprKey || inner.exprKey || len(outer.keyPos) != len(inner.keyPos) {
 		return false
 	}
 	isKey := func(ps *partScheme, src int16, e Expr) int {

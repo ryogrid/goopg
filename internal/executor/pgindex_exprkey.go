@@ -196,3 +196,15 @@ func matchingParen(s string, open int) int {
 	}
 	return -1
 }
+
+// indexKeyColumnAt is the column an index range bound on key attribute i is
+// encoded under: the table column for a plain key, the expression key's
+// synthetic column otherwise (a full scan of an index whose leading key is
+// an expression still resolves its unbound column). M0148-0001c3a8.
+func indexKeyColumnAt(ctx *Context, tbl *catalog.Table, idx *catalog.Index, i int) (*catalog.Column, bool) {
+	if i < len(idx.Columns) && idx.Columns[i] == "" {
+		col, _, ok := pgIndexExprKey(idx, i)
+		return col, ok
+	}
+	return ctx.Catalog.LookupColumn(tbl, idx.Columns[i])
+}

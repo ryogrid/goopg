@@ -62,6 +62,8 @@ package optimizer
 // file makes the seam carry ordering; it does not open that gate. See the
 // ledger row `c07-single-rel-never-reaches-ordered-index-producer`.
 
+import "github.com/goopg/goopg/internal/catalog"
+
 // validatedSearchPathkeys is rule 1 above: the prefix of `keys` that `out`
 // provably supports, in `out`'s own coordinates.
 //
@@ -82,24 +84,27 @@ func validatedSearchPathkeys(keys []PathKey, out Schema) []PathKey {
 	for _, pk := range keys {
 		cr, ok := pk.Expr.(*ColumnRef)
 		if !ok {
-			break
+			// An expression key (an expression index's ordering,
+			// M0148-0001c3a8) is confirmed when it is deterministic and every
+			// column it reads is confirmed in `out`: the rows are ordered by
+			// its value over those columns.
+			if !orderPreservingExpr(pk.Expr) {
+				break
+			}
+			allOK, anyCol := true, false
+			visitColumnRefNodes(pk.Expr, func(c *ColumnRef) {
+				anyCol = true
+				if !searchColumnConfirmed(c, out) {
+					allOK = false
+				}
+			}, func() { allOK = false })
+			if !allOK || !anyCol {
+				break
+			}
+			kept = append(kept, pk)
+			continue
 		}
-		if cr.Index < 0 || cr.Index >= len(out) {
-			break
-		}
-		col := out[cr.Index]
-		// Name is the identity the boundary preserves; an empty name on
-		// either side is a column nobody can address by name, so it cannot be
-		// confirmed and the claim stops there.
-		if col.Name == "" || cr.Name == "" || col.Name != cr.Name {
-			break
-		}
-		// SourceTableIdx separates a self-join's two copies of the same
-		// column name. Zero on the schema side means "not recorded", which is
-		// not evidence of agreement — but it is also the value every
-		// non-base-rel column carries, so it is accepted rather than treated
-		// as a mismatch; a recorded value on both sides must agree.
-		if col.SourceTableIdx != 0 && cr.SourceTableIdx != 0 && col.SourceTableIdx != cr.SourceTableIdx {
+		if !searchColumnConfirmed(cr, out) {
 			break
 		}
 		kept = append(kept, pk)
@@ -108,6 +113,30 @@ func validatedSearchPathkeys(keys []PathKey, out Schema) []PathKey {
 		return nil
 	}
 	return kept
+}
+
+// searchColumnConfirmed is validatedSearchPathkeys' per-column test: cr names
+// the column at its position in `out`.
+func searchColumnConfirmed(cr *ColumnRef, out Schema) bool {
+	if cr.Index < 0 || cr.Index >= len(out) {
+		return false
+	}
+	col := out[cr.Index]
+	// Name is the identity the boundary preserves; an empty name on
+	// either side is a column nobody can address by name, so it cannot be
+	// confirmed and the claim stops there.
+	if col.Name == "" || cr.Name == "" || col.Name != cr.Name {
+		return false
+	}
+	// SourceTableIdx separates a self-join's two copies of the same
+	// column name. Zero on the schema side means "not recorded", which is
+	// not evidence of agreement — but it is also the value every
+	// non-base-rel column carries, so it is accepted rather than treated
+	// as a mismatch; a recorded value on both sides must agree.
+	if col.SourceTableIdx != 0 && cr.SourceTableIdx != 0 && col.SourceTableIdx != cr.SourceTableIdx {
+		return false
+	}
+	return true
 }
 
 // validatedSearchCandidateKeys is rule 1 generalized from the single winning
@@ -852,10 +881,18 @@ func projectEmissionPathkeys(p *Project) []PathKey {
 func orderPreservingExpr(e Expr) bool {
 	ok := true
 	walkExprTree(e, func(x Expr) {
-		switch x.(type) {
+		switch f := x.(type) {
 		case *ColumnRef, *IntegerConst, *StringConst, *NumericConst, *BooleanConst,
 			*NullConst, *TypedStringLit, *CaseExpr, *IsNullExpr, *IsBoolExpr,
 			*IsDistinctFromExpr, *CastExpr, *CollateExpr, *BinaryOp, *UnaryOp:
+		case *FuncCall:
+			// A built-in whose every overload is non-volatile and returns
+			// a scalar (`abs(b)`, `lower(k)`); a user-defined routine's
+			// volatility is not visible here. M0148-0001c3a8.
+			if f.ReturnType != "" || !catalog.IsBuiltinProcName(f.Name) ||
+				catalog.BuiltinProcIsVolatile(f.Name) || catalog.BuiltinProcReturnsSet(f.Name) {
+				ok = false
+			}
 		default:
 			ok = false
 		}

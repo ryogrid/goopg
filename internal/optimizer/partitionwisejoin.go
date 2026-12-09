@@ -340,6 +340,13 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 		if len(conjuncts) > 0 {
 			s.addOneRestrictionIndexPath(s.cat, rel, tbl, idx, conjuncts, colExprs, relPages, relTuples, totalPages)
 		}
+		if colExprs != nil {
+			// The child's expression index columns name the query's
+			// expression keys, as on a base rel (M0148-0001c3a8).
+			if i, ok := s.baseRelIndex2(rel.Relids); ok {
+				addQueryPathkeyIndexExprs(colExprs, s.cat, tbl, idx, s.queryPathkeys, s.relInfos[i].sourceIdx)
+			}
+		}
 		if len(colExprs) > 0 {
 			s.addOneOrderedIndexPath(rel, tbl, idx, colExprs, relPages, relTuples, totalPages)
 		}
@@ -504,9 +511,24 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 	src := appendRelLeafSource(so.Output())
 	for _, pk := range qk {
 		c, ok := pk.Expr.(*ColumnRef)
-		if !ok || c.SourceTableIdx != src {
+		if !ok {
+			// An expression over this appendrel's columns: a child's
+			// expression index can deliver it (M0148-0001c3a8).
+			if !exprOverAppendRelSource(pk.Expr, src) {
+				return
+			}
+			continue
+		}
+		if c.SourceTableIdx != src {
 			return
 		}
+	}
+	if _, ok := qk[0].Expr.(*ColumnRef); !ok {
+		// partitions_are_ordered is judged on a leading column key only.
+		for _, keys := range childOrderingPrefixes(childRels, qk) {
+			s.addMergeAppendRelChildPaths(rel, so, childRels, fills, keys)
+		}
+		return
 	}
 	isList := strings.EqualFold(ps.parent.PartitionMethod, "LIST")
 	if !rangePartitionsOrderedOn(ps, qk[0].Expr.(*ColumnRef), pinned) {
@@ -562,6 +584,14 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 // interleaved partitions (listPartitionsOrdered, slice 8), whose (first)
 // partition key column is col.
 func rangePartitionsOrderedOn(ps *partScheme, col *ColumnRef, pinned map[string]bool) bool {
+	if ps.exprKey {
+		// partitions_are_ordered on an expression key needs the key
+		// expressions matched to the query's (build_partition_pathkeys);
+		// such a table's ordered plain Append is
+		// addOrderedPartitionAppendPaths' and the Merge Append arm stays
+		// open here. M0148-0001c3a8.
+		return false
+	}
 	// build_partition_pathkeys drops a partition key column the restriction
 	// pins to a constant (its pathkey is redundant): partitions in bound
 	// order, restricted to that one value, are ordered on the next key
@@ -1114,4 +1144,20 @@ func (s *searchCtx) addChildIndexOnlyPaths(rel *RelOptInfo, tbl *catalog.Table, 
 		}
 		s.addOneIndexOnlyPath(s.cat, rel, tbl, idx, needed, clauses, colExprs, relPages, relTuples, totalPages)
 	}
+}
+
+// exprOverAppendRelSource reports whether e is a deterministic expression
+// reading only columns of the appendrel at src.
+func exprOverAppendRelSource(e Expr, src int16) bool {
+	if !orderPreservingExpr(e) {
+		return false
+	}
+	ok, anyCol := true, false
+	visitColumnRefNodes(e, func(c *ColumnRef) {
+		anyCol = true
+		if c.SourceTableIdx != src {
+			ok = false
+		}
+	}, func() { ok = false })
+	return ok && anyCol
 }

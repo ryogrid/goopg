@@ -62,11 +62,16 @@ func TestPartSchemeMatching(t *testing.T) {
 	if partitionBoundsEqual(l1, l3) {
 		t.Errorf("a list partition without NULL matched one with NULL")
 	}
-	// Scope: an expression key or a sub-partitioned member carries no scheme.
+	// Scope: an expression-keyed table carries a scheme for its child rels
+	// (M0148-0001c3a8) that no partitionwise join can match, not even its
+	// own; a sub-partitioned member carries none.
 	pe := parent(7, "RANGE", "a")
 	pe.PartitionKeyExprs = []parser.Expr{&parser.RowExpr{}}
-	if newPartScheme(pe, []*catalog.Table{rng(pe, "e1", "0", "1"), rng(pe, "e2", "1", "2")}) != nil {
-		t.Errorf("expression-keyed table got a scheme")
+	es := newPartScheme(pe, []*catalog.Table{rng(pe, "e1", "0", "1"), rng(pe, "e2", "1", "2")})
+	if es == nil || !es.exprKey || len(es.parts) != 2 {
+		t.Errorf("expression-keyed table: scheme %+v, want exprKey with two parts", es)
+	} else if samePartitionScheme(es, es) || partitionBoundsEqual(es, es) {
+		t.Errorf("an expression-keyed scheme matched for a partitionwise join")
 	}
 	if newPartScheme(p1, []*catalog.Table{rng(p1, "x1", "0", "1"), {Name: "deep", PartitionParentOID: 99}}) != nil {
 		t.Errorf("a grandchild leaf got a scheme")

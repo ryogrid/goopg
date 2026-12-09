@@ -143,7 +143,10 @@ func (s *searchCtx) addOrderedIndexPaths(cat catalog.Catalog) {
 		// that selects it FOR its ordering instead of only being able to lose
 		// on cost.
 		addQueryPathkeyColumnExprs(colExprs, s.queryPathkeys, s.relInfos[i].sourceIdx)
-		if len(colExprs) == 0 {
+		// An ORDER BY over expressions only (`ORDER BY lower(k)`) names no
+		// column here; its index expression columns are named per index
+		// below (addQueryPathkeyIndexExprs, M0148-0001c3a8).
+		if len(colExprs) == 0 && len(s.queryPathkeys) == 0 {
 			continue
 		}
 		addConstEquatedColumns(colExprs, rel)
@@ -163,6 +166,7 @@ func (s *searchCtx) addOrderedIndexPaths(cat catalog.Catalog) {
 			if s.orderedFullIndexOnlyCovers(cat, rel, tbl, idx) {
 				continue
 			}
+			addQueryPathkeyIndexExprs(colExprs, cat, tbl, idx, s.queryPathkeys, s.relInfos[i].sourceIdx)
 			if s.addOneOrderedIndexPath(rel, tbl, idx, colExprs, relPages, relTuples, totalPages) {
 				added = true
 			}

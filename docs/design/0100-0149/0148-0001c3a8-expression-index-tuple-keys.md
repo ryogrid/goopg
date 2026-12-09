@@ -1,7 +1,7 @@
 # M0148-0001c3a8 — expression index keys in the tuple key format
 
-Status: slice 1 landed 2026-12-09. Planner admission of the remaining ordered
-plans (slice 3) is open.
+Status: slice 1 landed 2026-12-09 (a135c52ac); slice 3 (planner) landed
+2026-12-09. Sub-partitioned members and expression index quals are open.
 
 ## Problem
 
@@ -115,18 +115,91 @@ indexing +3 is a newly exposed gap, not a wrong result:
   instead, so the parent build evaluates `a/b` again and errors too.
 - Filed as M0148-0001c3a8a.
 
+## Slice 3: ordered plans over expression keys
+
+PG's query_pathkeys hold every sort expression
+(make_pathkeys_for_sortclauses), and build_index_pathkeys matches an
+expression index column to them through the index tlist. goopg's planner
+stopped at each of these steps; slice 3 opens them in order.
+
+- **Query pathkeys (querypathkeys.go).** `resolvePresearchSortExprTree` admits
+  a sort, group, distinct or window item that is an expression over the
+  searched relations' columns. The written form must be function calls,
+  operators, casts or COLLATE over columns and literals, and the resolved
+  form must be non-volatile with no sublink. Ordered-aggregate keys
+  (adjust_group_pathkeys_for_groupagg) stay columns-only, because their
+  aggregate-stage twin `presortedAggKeysOrAbsent` still names columns only
+  and the two must elect the same set.
+- **Index pathkeys (pathkeysindex.go).** `buildIndexPathkeys` names an
+  expression column through `colExprs[indexExprColumnKey(idx, i)]`.
+  `addQueryPathkeyIndexExprs` fills that key for each index when a query
+  pathkey equals the index expression resolved over the table
+  (`keyMatchesTableColumn`, the comparison the ordered partition Append
+  already used). Only a pathkey over this one relation, in the table's own
+  column layout, is compared: planner ColumnRefs compare by schema position,
+  so a joined layout would need rebinding. Both the base-rel producer
+  (`addOrderedIndexPaths`) and the appendrel child producer
+  (`addChildIndexPaths`) call it.
+- **Search boundary (upperorderedinput.go).** `validatedSearchPathkeys` used
+  to stop at the first non-column key. It now keeps an expression key that
+  is deterministic and whose every column is confirmed in the published
+  schema. `orderPreservingExpr` accepts a FuncCall to a built-in whose every
+  overload is non-volatile and scalar.
+- **Expression-keyed partitioned tables (partscheme.go).** `newPartScheme`
+  returned nil for an expression partition key, so `partition by range (a,
+  abs(b), c)` never got child rels and therefore no Merge Append. The scheme
+  now carries such a table, with `keyPos = -1` for expression keys and
+  `exprKey` set.
+  - `samePartitionScheme`, `partkeyEquiJoined` and `rangePartitionsOrderedOn`
+    decline an expr-key scheme (no partitionwise join, no
+    partitions_are_ordered).
+  - The no-default case keeps `addOrderedPartitionAppendPaths`' plain
+    Append.
+  - `addOrderedAppendRelChildPath` accepts expression query keys over the
+    appendrel and files the Merge Append arm.
+- **Executor (operators_index.go).** `indexRangeBounds` resolved its column
+  by name. A full ordered scan of an index whose leading key is an
+  expression (`u (lower(k))`) therefore failed with `indexed column ""`. It
+  now takes the expression key's synthetic column (`indexKeyColumnAt`).
+
+Witnesses (all now plan as PG and return the sorted seq scan's rows):
+
+- `select * from t order by a, abs(b), c` and its DESC form: a single
+  `Index Scan [Backward]`.
+- `select * from u order by lower(k)`, also under LIMIT, GROUP BY lower(k)
+  and a WHERE filter.
+- inherit's `mcrparted` with `mcrparted_def`: `Merge Append` of seven
+  `Index Scan using mcrparted*_a_abs_c_idx`.
+
+Tests: `internal/postmaster/expression_index_ordered_plans_test.go`. Unit
+tests updated: `TestDeriveQueryPathkeys` (expression, volatile and sublink
+keys) and `TestPartSchemeMatching` (an expr-key scheme matches no
+partitionwise join).
+
+Regress, one case per run, against HEAD 7676aa4d0 measured the same day:
+
+- inherit 604→594;
+- unchanged: create_index, indexing, partition_prune, aggregates (PASS),
+  select, union, window, groupingsets, select_distinct, limit,
+  incremental_sort, partition_join, collate, subselect, with,
+  partition_aggregate, tsrf and rangefuncs. join times out at 300 s on both
+  builds.
+
+TPC-H and TPC-DS plan channels: fire-set has no changed query.
+
 ## Residue
 
-- Slice 3 (planner):
-  - Merge Append over expression-key child paths when a default partition
-    exists;
-  - the mixed Append + Merge Append for a sub-partitioned member;
-  - `select a, abs(b) …` projections;
-  - single-relation pathkeys from an expression key. `ORDER BY a, abs(b), c`
-    on a plain table plans `Incremental Sort (Presorted Key: a)` over the
-    index scan, where PG uses the index order directly (build_index_pathkeys
-    on expression index columns).
-  - The `where a < 20` form needs plan-time pruning (M0148-0001k1).
+- Sub-partitioned expression-keyed tables:
+  - `newPartScheme` declines a leaf whose parent is a sub-partitioned member,
+    so inherit's mcrparted5 (LIST sub-partitioned) forms still plan Sort
+    over Append: the mixed `Append + Merge Append` and the flattened
+    single-sub-partition `select a, abs(b)` Append.
+  - PG builds nested appendrels with their own schemes
+    (accumulate_append_subpath).
+- The `where a < 20` form needs plan-time pruning (M0148-0001k1).
+- Joins: an expression pathkey is matched only over one relation in the
+  table's own column layout.
+- `SELECT DISTINCT lower(k)` keeps a Sort above the ordered index scan.
 - Expression index quals (`where lower(k) = 'ab'`) are not generated as index
   paths. `indexProbeKey` and the probe form still match key attributes by
   column name.
