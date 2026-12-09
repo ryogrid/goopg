@@ -1908,6 +1908,62 @@ heuristic stays live.)
     the cluster dirs; then check u for duplicate ids and the walsender's publication filter for the
     historic\-snapshot rule.
 
+- [ ] **race/internal/replication — DATA RACE in TestWalReceiverEndsHistoricTimeline and TestWalReceiverFetchesMissingTimelineHistory** \(AI\-20261209\-094030\-001; repro: `go test \-race \-timeout 45m \./internal/replication/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
+    reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
+    re\-run the repro on an idle host before treating it as a defect.
+  - A data race report is not a timing bound: the stack runs through walsender.go:213 and postmaster/server.go:2100
+    \(frame.go:115 read\). Likely a real race; load only changes how often it shows.
+- [ ] **testport/TestDropTableIfExistsMissingNoStorage — probe\_after relfilenode 16388, want 16386 \(the drop burned oids\)** \(AI\-20261209\-094030\-002; repro: `go test \-v \-run '^TestDropTableIfExistsMissingNoStorage$' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
+    reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
+    re\-run the repro on an idle host before treating it as a defect.
+- [ ] **testport/TestPort\_PgDumpConnectionSetup\-nightly\-reopen\-20261209 — DU\-002 round\-trip restore: schema "grant\_sch" already exists** \(AI\-20261209\-094030\-003; repro: `go test \-v \-run '^TestPort\_PgDumpConnectionSetup$' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
+    reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
+    re\-run the repro on an idle host before treating it as a defect.
+  - Reopen: the checked entry for this test \(AI\-20261103\-004134\-003, view bodies\) did not hold or this is a new
+    failure in it. Compare also with the open M0149\-0107 on the same test \(a different pin\).
+- [ ] **testport/TestPort\_Recovery001StreamRepFull — pg18\-primary\-goopg\-standbys: the standbys' expected\-error INSERT check failed** \(AI\-20261209\-094030\-004; repro: `go test \-v \-run '^TestPort\_Recovery001StreamRepFull$' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
+    reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
+    re\-run the repro on an idle host before treating it as a defect.
+- [ ] **testport/TestPort\_Recovery012Subtransactions — pg18\-primary\-goopg\-standby: function hs\_subxids is not unique; prepared xact\_012\_1 missing after promotion** \(AI\-20261209\-094030\-005; repro: `go test \-v \-run '^TestPort\_Recovery012Subtransactions$' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
+    reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
+    re\-run the repro on an idle host before treating it as a defect.
+  - Compare with the open M0149\-0123 \(recovery 012 and 018 fail\).
+- [ ] **testport/TestPort\_RoutinesArePerDatabase — restart 1: server exited early** \(AI\-20261209\-094030\-006; repro: `go test \-v \-run '^TestPort\_RoutinesArePerDatabase$' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
+    reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
+    re\-run the repro on an idle host before treating it as a defect.
+  - Same test as the open S2 M0149\-0120 \(after a clean shutdown the server can refuse to start\); probably the same defect.
+- [ ] **testport/TestPort\_Subscription002Types — the PG 18.3 test\-module toolchain \(tmp/pg183\-inj\) is missing from the nightly's source copy** \(AI\-20261209\-094030\-007; repro: `go test \-v \-run '^TestPort\_Subscription002Types$' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
+    reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
+    re\-run the repro on an idle host before treating it as a defect.
+  - Infrastructure, not the engine: the nightly builds from tmp/nightly\-src\-<run>, which has no tmp/pg183\-inj.
+- [ ] **regress/suite\-wedge — the temp case hit the 120 s per\-case timeout** \(AI\-20261209\-094030\-008; repro: `go test \-v \-run 'TestPort\_RegressSuite/temp' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
+    reproductions, which kept 12 busy\-loop CPUs spinning from about 09:43 to 10:05, and its units and spotcheck gates:
+    re\-run the repro on an idle host before treating it as a defect.
+
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
 
@@ -15942,9 +15998,18 @@ verify each at HEAD when the task starts.
   Parent: M0149-0015
   The inventory row says pass/pass\_required, but pg\-regress\-runner fails it identically at HEAD and on this branch
   \(SQL\-body deparse, EXPLAIN of SQL functions\). Re\-measure with \-\-update\-inventory and file the deparse gap.
-- [ ] **M0149-0013a — TestPort\_Recovery005ReplayDelay flaked once**
+- [x] **M0149-0013a — TestPort\_Recovery005ReplayDelay flaked once**
   Kind: test
   Parent: M0149-0013
+  - 2026\-12\-09 DONE. Movement: 005 under 12 busy\-loop CPUs, 8 iterations x 3 pairings: 22/24 \(twice\) → 24/24.
+    - Cause: the port measured the delay with Go's monotonic clock \(time.Since\); the standby holds a commit by
+      wall clock \(xact\_time \+ delay, xlogrecovery.c recoveryApplyDelay\), and upstream's check uses wall\-clock
+      time\(\). Under load the WSL2 host steps its wall clock forward by seconds; a poll trace showed the standby
+      reach the LSN 3.38 s and 5.17 s after the insert by wall clock while time.Since read 1.16 s and 2.94 s.
+      Server\-side tracing showed every delayed commit held the full 3 s. No engine defect.
+    - Fix: the test measures wall\-clock time \(time.Now\(\).Round\(0\)\). No other testport timing check has the pattern.
+    - Not checked: whether the same clock step explains the one TestE2E\_PhysicalStandbyRestartPointAdvancesPgControl
+      failure noted below.
   It failed once, 2026\-11\-24, inside the large replication regression set; the failing check was not captured. Five
   reruns, alone and in the set, passed. Rerun the set with \-v until a failure shows its check.
   - Same pattern 2026\-11\-24 for TestE2E\_PhysicalStandbyRestartPointAdvancesPgControl: it failed once in the 18\-min
@@ -17145,6 +17210,14 @@ verify each at HEAD when the task starts.
   Parent: none
   - OWNER PLACEMENT NEEDED. Filed, not selected. Not on the 022 path: PG's table sync sends BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ and the slot command directly.
   - Reproduced \(tmp/spsnap-probe.sh <binary>\): BEGIN ISOLATION LEVEL REPEATABLE READ; SAVEPOINT a; another session inserts a row; SELECT count\(\*\). PG 18.3 sees the row \(a transaction statement takes no snapshot; the first query does\), goopg does not: dispatchSimpleQueryViaExecutor calls TxnMgr.SnapshotFor before every statement, which pins the RR snapshot. SET and SHOW already match \(their fast paths take none\); SELECT 1 matches since 0069a1. Side effect: CREATE\_REPLICATION\_SLOT ... \(SNAPSHOT 'use'\) after a SAVEPOINT reports "must be called before any query" where PG reports "must not be called in a subtransaction".
+- [ ] **M0149-0131 — pg\_lsn \- pg\_lsn is typed bigint; PG's pg\_lsn\_mi returns numeric** \(filed 2026\-12\-09 by M0149\-0013a; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected. Not on any TAP path: the comparisons 005 uses give PG's results.
+  - Reproduced on a scratch goopg: SELECT pg\_typeof\('0/20004A0'::pg\_lsn \- '0/20004A8'::pg\_lsn\) returns bigint; PG
+    18.3 returns numeric \(pg\_proc.dat pg\_lsn\_mi, prorettype numeric\). The value itself is a string datum
+    \(internal/executor/expr.go, the OpSub arm for pg\_lsn\), so only the declared type differs. Check RowDescription
+    and a difference beyond the bigint range.
 - [ ] **M0149-0128 — a renamed database gets its old name back after a restart** \(filed 2026-12-01 by M0149-0125; S2 — lost catalog change, reproduced\)
   Kind: impl
   Movement: none — durability — no plan instrument
