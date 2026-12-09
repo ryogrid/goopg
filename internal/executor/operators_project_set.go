@@ -276,7 +276,9 @@ func (o *projectSetOp) openSelectSrfMode(ctx *Context) error {
 				vals   []Datum
 				srfErr error
 			)
-			if strings.EqualFold(usc.Routine.Language, "plpgsql") {
+			if strings.EqualFold(usc.Routine.Language, "internal") {
+				vals, srfErr = builtinSRFSetofValues(usc.Routine.Name, args, ctx)
+			} else if strings.EqualFold(usc.Routine.Language, "plpgsql") {
 				vals, srfErr = evalPLpgSQLFunctionSetof(usc.Routine, args, ctx, usc.FuncPos)
 			} else {
 				vals, srfErr = evalSQLFunctionSetof(usc.Routine, args, ctx, usc.FuncPos)

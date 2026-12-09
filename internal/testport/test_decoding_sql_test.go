@@ -1,6 +1,7 @@
 package testport
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -51,6 +52,11 @@ func TestPort_TestDecodingSQLMatchesPG(t *testing.T) {
 		// differs between the servers; the row's xid column must match it.
 		got := n.SafePSQL("postgres", `SELECT count(*) FROM pg_logical_slot_peek_changes('td', NULL, NULL) WHERE data ~ '^(BEGIN|COMMIT) ' AND split_part(data, ' ', 2) <> xid::text`)
 		out = append(out, "-- xid mismatches", got)
+		// In the select list each result row is a record "(lsn,xid,data)",
+		// as 006 runs it; lsn and xid differ between the servers.
+		sel := n.SafePSQL("postgres", `SELECT pg_logical_slot_peek_changes('td', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1'), 1 AS one`)
+		out = append(out, "-- select-list record", recordLSNXid.ReplaceAllString(sel, "(L,X,"))
+		out = append(out, "-- select-list strict NULL", n.SafePSQL("postgres", `SELECT count(*) FROM (SELECT pg_ls_dir(NULL)) s`))
 		for _, bad := range []string{`, 'include-xids', 'maybe'`, `, 'no-such-option', '1'`} {
 			_, err := n.PSQL("postgres", "SELECT data FROM pg_logical_slot_peek_changes('td', NULL, NULL"+bad+")")
 			out = append(out, "-- error"+bad, firstErrorLine(err))
@@ -71,6 +77,8 @@ func TestPort_TestDecodingSQLMatchesPG(t *testing.T) {
 		}
 	}
 }
+
+var recordLSNXid = regexp.MustCompile(`(?m)^\([0-9A-F]+/[0-9A-F]+,[0-9]+,`)
 
 func firstErrorLine(err error) string {
 	if err == nil {

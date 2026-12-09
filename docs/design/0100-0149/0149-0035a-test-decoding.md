@@ -70,14 +70,38 @@ goopg, and compares every result byte for byte. The script covers:
 - both option errors, the pgoutput-through-text-function error, and get
   consuming the changes.
 
-## Remaining slices
+## Slice 2: built-in table functions in the select list (2026-12-10)
 
-1. **Builtin SRFs in the select list.** 006 runs
-   `SELECT pg_logical_slot_get_changes('test_slot', NULL, NULL);` (a
-   record per row). goopg resolves builtin SRFs (pg\_ls\_dir,
-   pg\_stat\_file, the slot-change functions) only in FROM; in a select
-   list they fail with "function … does not exist".
-2. **pg\_recvlogical.** The walsender accepts only pgoutput
+006 runs `SELECT pg_logical_slot_get_changes('test_slot', NULL, NULL);`.
+goopg planned built-in table functions (pg\_ls\_dir, pg\_stat\_file, the
+slot-change functions) only as FROM-clause `BuiltinSRFScan`s; in a select
+list they failed with "function … does not exist".
+
+- **Planner.** `buildSelectSrfProjectSet` now recognises them
+  (`builtinSRFRoutine`: pg\_catalog or unqualified, an argument count
+  pg\_proc accepts). Each becomes a `UserSrfCol` with a synthetic routine
+  of Language "internal". Its return type is the single column's type, or
+  `record` for a multi-column result.
+- **Executor.** The ProjectSet's user-SRF loop calls
+  `builtinSRFSetofValues`, which runs the same `builtinSRFFuncs` the FROM
+  scan uses. A NULL argument of a strict function gives no rows. A
+  multi-column row becomes its record\_out text
+  `(0/1A2B3C8,751,"BEGIN 751")` (`recordText`), as
+  ExecMakeFunctionResultSet returns the composite.
+- **Movement.** Regress misc\_functions 203→183 (its select-list
+  pg\_ls\_dir / pg\_stat\_file calls).
+- **Tests.** `TestPort_TestDecodingSQLMatchesPG` adds the select-list
+  record form (LSN and xid normalised) and the strict-NULL case; both
+  match PG 18.3.
+
+Not covered (ledgered): a built-in table function nested inside an
+expression or field selection (`(pg_stat_file(f)).size`, `f(x) + 1`).
+The nested-SRF wrapper path knows only generate\_series, unnest,
+string\_to\_table, regexp\_matches and SQL/PL/pgSQL routines.
+
+## Remaining slice
+
+1. **pg\_recvlogical.** The walsender accepts only pgoutput
    (`internal/replication/walsender.go` CREATE\_REPLICATION\_SLOT /
    START\_REPLICATION); test\_decoding must stream its text rows as
    XLogData.

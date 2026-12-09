@@ -16796,6 +16796,12 @@ verify each at HEAD when the task starts.
     - Next: slice 2, builtin SRFs in the select list \(006 runs `SELECT pg_logical_slot_get_changes\(…\);`\); then
       slice 3, test\_decoding through the walsender for pg\_recvlogical. Design:
       docs/design/0100\-0149/0149\-0035a\-test\-decoding.md.
+  - 2026\-12\-10 slice 2 LANDED: built\-in table functions \(pg\_ls\_dir, pg\_stat\_file, pg\_logical\_slot\_\*\_changes\)
+    run in the select list: planner builtinSRFRoutine → UserSrfCol \(Language internal\) → executor
+    builtinSRFSetofValues; a multi\-column row is its record text.
+    - Movement: regress misc\_functions 203→183. TestPort\_TestDecodingSQLMatchesPG covers the record form.
+    - Next: slice 3, test\_decoding through the walsender for pg\_recvlogical \(walsender.go is pgoutput\-only\);
+      then write TestPort\_Recovery006LogicalDecoding.
 - [!] **M0149-0036 — port recovery/t/010_logical_decoding_timelines.pl** — blocked-on M0149-0035a
   Kind: impl
   Parent: none

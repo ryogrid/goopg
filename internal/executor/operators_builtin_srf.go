@@ -86,6 +86,36 @@ func (o *builtinSRFScanOp) Open(ctx *Context) error {
 	return nil
 }
 
+// builtinSRFSetofValues runs a built-in table function called in a select
+// list (a UserSrfCol whose routine is Language "internal"): one value per
+// result row — the column itself for a SETOF scalar, the record_out text
+// for a multi-column result. A NULL argument of a strict function yields
+// no rows. M0149-0035a.
+func builtinSRFSetofValues(name string, args []Datum, ctx *Context) ([]Datum, error) {
+	fn, ok := builtinSRFFuncs[name]
+	if !ok {
+		return nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", name)}
+	}
+	for _, d := range args {
+		if d.IsNull() && !builtinSRFNotStrict[name] {
+			return nil, nil
+		}
+	}
+	rows, err := fn(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	vals := make([]Datum, len(rows))
+	for i, r := range rows {
+		if len(r) == 1 {
+			vals[i] = r[0]
+			continue
+		}
+		vals[i] = NewStringDatum(recordText(r))
+	}
+	return vals, nil
+}
+
 func (o *builtinSRFScanOp) Next() (TupleSlot, error) {
 	if o.idx >= len(o.rows) {
 		return nil, EOF

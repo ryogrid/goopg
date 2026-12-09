@@ -6714,6 +6714,33 @@ func projectSetCompositeSchema(name string) Schema {
 	return nil
 }
 
+// builtinSRFRoutine is the synthetic routine a select-list call of a
+// built-in table function runs through (UserSrfCol, Language "internal"),
+// or nil when fc is not one or has an argument count pg_proc does not
+// accept. Its return type is the single column's type, or record.
+func builtinSRFRoutine(fc *parser.FuncCall) *catalog.Routine {
+	if fc.Name.Schema != "" && !strings.EqualFold(fc.Name.Schema, "pg_catalog") {
+		return nil
+	}
+	name := strings.ToLower(fc.Name.Name)
+	spec, ok := builtinSRFSpecs[name]
+	if !ok || len(fc.Args) < spec.minArgs || len(fc.Args) > spec.maxArgs {
+		return nil
+	}
+	if name == "pg_ls_dir" && len(fc.Args) == 2 {
+		return nil
+	}
+	cols, ok := catalog.LookupBuiltinSRFColumns(name)
+	if !ok {
+		return nil
+	}
+	ret := catalog.Type{Name: "record"}
+	if len(cols.Types) == 1 {
+		ret = catalog.Type{Name: cols.Types[0]}
+	}
+	return &catalog.Routine{Name: name, Language: "internal", ReturnsSet: true, ReturnType: ret}
+}
+
 // isNestedSRFName reports whether fname is a built-in set-returning function
 // that buildSelectSrfProjectSet expands when it appears nested inside a larger
 // SELECT-list target expression (e.g. `generate_series(1,n) % 4`,
@@ -6927,6 +6954,15 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				e.flagsExpr = fc.Args[2]
 			}
 			regexpMatchesEntries = append(regexpMatchesEntries, e)
+			continue
+		}
+		// A built-in table function planned as a BuiltinSRFScan in FROM
+		// (pg_ls_dir, pg_stat_file, pg_logical_slot_*_changes) may also be
+		// called in the select list: one row per result row, the value
+		// itself for a SETOF scalar and the record for a multi-column
+		// result, as ExecMakeFunctionResultSet does. M0149-0035a.
+		if r := builtinSRFRoutine(fc); r != nil {
+			userSrfs = append(userSrfs, userSrfEntry{colIdx: i, fc: fc, routine: r})
 			continue
 		}
 		// Check if the function is a user-defined SETOF SQL function. M0097-0020.
