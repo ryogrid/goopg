@@ -37,3 +37,26 @@ CREATE DATABASE therefore left the goopg standby with an empty database in the w
 
 The standby supplies reachedConsistency and the GUC through `xlog.SetDbaseRedoState`. 033's PG\-primary pairing now
 passes all three sub\-tests.
+
+## M0149-0030b slice 1: STRATEGY and TABLESPACE are parsed (2026-12-09)
+
+CREATE DATABASE ignored both options silently.
+`postmaster/database_ddl.go` now reads them the way createdb does:
+
+- `createDatabaseOptionValue` reads an option's value after the new
+  database's name, like the TEMPLATE / ENCODING helpers;
+- `createDatabaseFileCopy` validates STRATEGY. It accepts `wal_log` or
+  `file_copy` in any case; anything else raises 22023 `invalid create
+  database strategy "x"` with PG's HINT;
+- a TABLESPACE other than pg\_default must exist: 42704
+  `tablespace "x" does not exist`.
+
+Both strategies still build the database the WAL\_LOG way under pg\_default.
+Next:
+
+- slice 2, the FILE\_COPY copy itself (copydir, then
+  `xl_dbase_create_file_copy_rec`, then a catalog reload from the copied
+  heap);
+- M0149-0030a, the database's own tablespace.
+
+Test: `TestCreateDatabaseStrategyAndTablespaceOptions`.

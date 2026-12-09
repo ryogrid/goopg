@@ -16604,6 +16604,10 @@ verify each at HEAD when the task starts.
       record \+ heap reload, behind a test that a goopg standby and a PG 18.3 standby both see the new database's
       tables; \(3\) 0030a puts the destination under the database's tablespace, giving 033's
       `copy dir 1663/1 to 16384/16385`.
+  - 2026\-12\-09 slice 1 LANDED: STRATEGY is validated as createdb does \(wal\_log / file\_copy, any case;
+    otherwise 22023 with PG's HINT\), and a TABLESPACE other than pg\_default must exist \(42704\)
+    \(createDatabaseOptionValue, createDatabaseFileCopy\). Test TestCreateDatabaseStrategyAndTablespaceOptions.
+    Regress database 0 and tablespace 164 unchanged. Next: slice 2, the FILE\_COPY path.
 - [x] **M0149-0030c — dbase\_redo of CREATE\_FILE\_COPY creates a missing tablespace directory like recovery\_create\_dbdir**
   Kind: impl
   Parent: M0149-0030

@@ -615,6 +615,61 @@ func createDatabaseTemplateName(sql string) string {
 	return m[2]
 }
 
+// createDatabaseStrategyRe / createDatabaseTablespaceRe match the
+// `STRATEGY [=] <name>` and `TABLESPACE [=] <name>` options (gram.y's
+// createdb_opt_item) in a CREATE DATABASE statement's trailing option list,
+// like createDatabaseTemplateRe. M0149-0030b.
+var (
+	createDatabaseStrategyRe   = regexp.MustCompile(`(?i)\bstrategy\s*=?\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z_][A-Za-z0-9_$]*))`)
+	createDatabaseTablespaceRe = regexp.MustCompile(`(?i)\btablespace\s*=?\s*(?:"([^"]*)"|([A-Za-z_][A-Za-z0-9_$]*))`)
+)
+
+// createDatabaseOptionValue returns the value re captures in a CREATE
+// DATABASE statement's options (after the new database's name), and whether
+// the option is present. A bare identifier is folded to lower case.
+func createDatabaseOptionValue(sql string, re *regexp.Regexp) (string, bool) {
+	s := strings.TrimSpace(sql)
+	for strings.HasSuffix(s, ";") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, ";"))
+	}
+	if !strings.HasPrefix(strings.ToLower(s), "create database ") {
+		return "", false
+	}
+	rest := s[len("create database "):]
+	_, end := extractFirstIdentifierSpan(rest)
+	m := re.FindStringSubmatch(rest[end:])
+	if m == nil {
+		return "", false
+	}
+	for i := 1; i < len(m)-1; i++ {
+		if m[i] != "" {
+			return m[i], true
+		}
+	}
+	return strings.ToLower(m[len(m)-1]), true
+}
+
+// createDatabaseFileCopy validates the STRATEGY option as createdb does
+// (dbcommands.c: "wal_log" or "file_copy", case-insensitive, WAL_LOG by
+// default) and reports whether FILE_COPY was asked for.
+func createDatabaseFileCopy(sql string) (bool, error) {
+	v, ok := createDatabaseOptionValue(sql, createDatabaseStrategyRe)
+	if !ok {
+		return false, nil
+	}
+	switch strings.ToLower(v) {
+	case "wal_log":
+		return false, nil
+	case "file_copy":
+		return true, nil
+	}
+	return false, &databaseDDLError{
+		code: errcodes.InvalidParameterValue,
+		msg:  fmt.Sprintf("invalid create database strategy %q", v),
+		hint: `Valid strategies are "wal_log" and "file_copy".`,
+	}
+}
+
 // createDatabaseEncodingRe matches the `ENCODING [=] <name>` option
 // (gram.y's createdb_opt_item ENCODING case) within a CREATE DATABASE
 // statement's trailing option list. Applied only to the substring AFTER the
@@ -1640,6 +1695,26 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 					msg:  fmt.Sprintf("encoding %q does not exist", rawEnc),
 				}
 			}
+		}
+		// createdb resolves the TABLESPACE option (get_tablespace_oid, 42704
+		// for an unknown name) and validates STRATEGY before it copies
+		// anything. Placing the database in that tablespace is M0149-0030a;
+		// the FILE_COPY copy itself is M0149-0030b slice 2 — both still build
+		// the database the WAL_LOG way under pg_default.
+		if spc, ok := createDatabaseOptionValue(sql, createDatabaseTablespaceRe); ok && !strings.EqualFold(spc, "pg_default") {
+			if lk, isLk := s.cfg.Catalog.(interface {
+				LookupTablespaceOID(string) (uint32, bool)
+			}); isLk {
+				if _, found := lk.LookupTablespaceOID(spc); !found {
+					return true, "", &databaseDDLError{
+						code: errcodes.UndefinedObject,
+						msg:  fmt.Sprintf("tablespace %q does not exist", spc),
+					}
+				}
+			}
+		}
+		if _, err := createDatabaseFileCopy(sql); err != nil {
+			return true, "", err
 		}
 		if len(tmplTables) > 0 || len(tmplSequences) > 0 || len(tmplViews) > 0 || len(tmplMatViews) > 0 {
 			// PG: dbcommands.c createdb(), CountOtherDBBackends(src_dboid)
