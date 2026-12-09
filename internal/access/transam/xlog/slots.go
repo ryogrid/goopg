@@ -866,3 +866,24 @@ func readSlotFile(slotDir string) (*Slot, error) {
 	}
 	return &slot, nil
 }
+
+// PhysicalSlotReserveLSN is the restart_lsn ReplicationSlotReserveWal
+// (slot.c) gives a physical slot that reserves WAL: the redo pointer of the
+// last checkpoint (GetRedoRecPtr), where a base backup taken now starts
+// replay — not the end of WAL, so pg_replication_slot_advance to
+// pg_current_wal_lsn() right after creation succeeds. redo1 is the
+// checkpointer's 1-based redo LSN (0 = no checkpoint yet), and the result
+// is a PG byte LSN; without a checkpoint it falls back to the end of WAL,
+// writtenLSN. An empty WAL (no position at all, only in unit fixtures; a
+// server always has its initdb checkpoint) reserves LSN 1, since 0 is
+// InvalidXLogRecPtr and would read as "not reserved". M0149-0079b.
+func PhysicalSlotReserveLSN(redo1, writtenLSN uint64) uint64 {
+	if redo1 > 1 && redo1-1 <= writtenLSN {
+		return redo1 - 1
+	}
+	if writtenLSN == 0 {
+		return 1
+	}
+	return writtenLSN
+}
+

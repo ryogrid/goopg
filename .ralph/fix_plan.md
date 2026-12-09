@@ -16968,7 +16968,7 @@ verify each at HEAD when the task starts.
       'checkpointer' AND wait_event = 'checkpoint-before-old-wal-removal'` is t; wakeup releases it and clears the
       wait. Tests TestInjectionPointActions \(\-race\), TestCustomWaitEventRoundTrip.
   Movement: none — prerequisite; 047's re\-port runs in 0079c\.
-- [ ] **M0149-0079b — pg\_replication\_slot\_advance during a held checkpoint, and the slot's restart\_lsn segment after an immediate stop**
+- [x] **M0149-0079b — pg\_replication\_slot\_advance during a held checkpoint, and the slot's restart\_lsn segment after an immediate stop**
   Kind: impl
   Parent: M0149-0079
   - Check at start whether goopg already passes: 047 advances slot\_physical to pg\_current\_wal\_lsn\(\) while the
@@ -16976,6 +16976,20 @@ verify each at HEAD when the task starts.
     the slot's restart\_lsn. PG keeps it because the checkpoint computes its removal horizon from the slots'
     restart\_lsn as of the checkpoint start \(ReplicationSlotsComputeRequiredLSN / the saved slot state, PG 18 fix for
     047\). File what fails as its own child.
+  - 2026\-12\-09 DONE. Probe tmp/047\-probe.sh <binary> runs 047's sequence on a scratch goopg. The crash check already
+    held \(the restart\_lsn segment exists after the immediate stop\). The failure was earlier: 047's first
+    `pg_replication_slot_advance\('slot_physical', pg_current_wal_lsn\(\)\)` right after creation raised "cannot advance
+    replication slot to 0/1000408, minimum is 0/1000409" \(safe\_psql would die\). goopg reserved a physical slot at
+    end of WAL \+ 1; PG reserves at the last checkpoint's redo pointer \(slot.c ReplicationSlotReserveWal →
+    GetRedoRecPtr\), on a scratch PG 18.3 below pg\_current\_wal\_lsn\(\).
+    - Fix: xlog.PhysicalSlotReserveLSN \(redo pointer as a PG byte LSN, else end of WAL\) on both sibling paths:
+      pg\_create\_physical\_replication\_slot\(…, true\) and CREATE\_REPLICATION\_SLOT … PHYSICAL RESERVE\_WAL
+      \(replication.Config.CheckpointRedoLSN\). No iterator starts from a physical restart\_lsn; advance and standby
+      feedback already store PG byte LSNs.
+    - Probe passes every step. TestPhysicalSlotReserveLSN; replication and xlog packages PASS; recovery 001 3/3
+      pairings; 019 all\-goopg and goopg\-primary\-pg18\-standby 24/26 each \(the two unreached assertions are the known
+      walsender\-freeze limit, M0149\-0078g\); the 047 shortcut and 12 physical\-slot E2E/port tests PASS.
+  Movement: none — prerequisite; 047's re\-port runs in 0079c\.
 - [ ] **M0149-0079c — faithful port of 047 replacing the shortcut TestPort\_Recovery047CheckpointPhysicalSlot**
   Kind: impl
   Parent: M0149-0079

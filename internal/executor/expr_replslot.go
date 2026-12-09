@@ -111,14 +111,17 @@ func evalPgCreatePhysicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, c
 			Message: "temporary replication slots are not supported"}
 	}
 
-	// Reserve at the first byte of the NEXT record, matching
-	// replyCreateReplicationSlot: WrittenLSN() is the last appended byte,
-	// and a consumer resumes at +1. Starting at the last byte instead
-	// makes the record iterator decode garbage (M0094-0005).
-	// Without immediately_reserve the slot reserves nothing.
+	// Reserve at the last checkpoint's redo pointer, as
+	// ReplicationSlotReserveWal does for a physical slot (GetRedoRecPtr);
+	// replyCreateReplicationSlot's RESERVE_WAL does the same. Without
+	// immediately_reserve the slot reserves nothing. M0149-0079b.
 	var startLSN uint64
 	if reserve && ctx.WAL != nil {
-		startLSN = ctx.WAL.WrittenLSN() + 1
+		var redo1 uint64
+		if ctx.Checkpointer != nil {
+			redo1 = ctx.Checkpointer.CheckpointRedoLSN()
+		}
+		startLSN = xlog.PhysicalSlotReserveLSN(redo1, ctx.WAL.WrittenLSN())
 	}
 	repSlot, err := ctx.ReplSlots.Create(name, xlog.SlotPhysical, startLSN)
 	if err != nil {

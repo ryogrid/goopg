@@ -90,6 +90,11 @@ type Config struct {
 	// changes under its top-level transaction, as PG does from the WAL's
 	// XLR_BLOCK_ID_TOPLEVEL_XID. nil: commit-time merge only. M0149-0064.
 	TopLevelXid func(storage.TransactionID) storage.TransactionID
+	// CheckpointRedoLSN is the last checkpoint's redo pointer (goopg's
+	// 1-based LSN, 0 = none), where CREATE_REPLICATION_SLOT ... PHYSICAL
+	// RESERVE_WAL reserves (ReplicationSlotReserveWal → GetRedoRecPtr).
+	// nil: the end of WAL. M0149-0079b.
+	CheckpointRedoLSN func() uint64
 }
 
 // WriteQueryErrorFunc writes an ErrorResponse plus a trailing ReadyForQuery on
@@ -483,6 +488,16 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 		// 1-based start. M0149-0040f.
 		if slotKind == xlog.SlotLogical {
 			startLSN = s.cfg.WAL.WrittenLSN()
+		} else {
+			// A physical slot reserves at the last checkpoint's redo
+			// pointer (ReplicationSlotReserveWal → GetRedoRecPtr), a PG
+			// byte LSN like every later value it takes (advance, standby
+			// feedback). No iterator starts from it. M0149-0079b.
+			var redo1 uint64
+			if s.cfg.CheckpointRedoLSN != nil {
+				redo1 = s.cfg.CheckpointRedoLSN()
+			}
+			startLSN = xlog.PhysicalSlotReserveLSN(redo1, s.cfg.WAL.WrittenLSN())
 		}
 	}
 	var slot *xlog.Slot

@@ -602,6 +602,12 @@ func New(cfg Config) *Server {
 			Timeline:       cfg.Timeline,
 			Stopping:       s.walsndStopping,
 			TopLevelXid:    topLevelXidFunc(cfg.TxnMgr),
+			CheckpointRedoLSN: func() uint64 {
+				if cfg.Checkpointer == nil {
+					return 0
+				}
+				return cfg.Checkpointer.CheckpointRedoLSN()
+			},
 			Setting: func(name string) (string, bool) {
 				if cfg.Registry == nil {
 					return "", false

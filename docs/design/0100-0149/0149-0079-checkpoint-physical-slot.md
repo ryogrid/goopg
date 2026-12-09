@@ -37,6 +37,21 @@ crash check. It stays until the faithful port (0079c) replaces it.
   as a custom wait event (WaitEventInjectionPointNew); goopg's activity registry packed wait events through fixed
   tables, so it gained `RegisterCustomWaitEvent`, whose codes start at 1000 and are never released, like PG's.
 
+## 0079b — where a physical slot reserves WAL
+
+- 047 advances `slot_physical` to `pg_current_wal_lsn()` right after creating it with `immediately_reserve`. goopg
+  reserved at the end of WAL \+ 1, one byte above `pg_current_wal_lsn()`, and the advance failed "cannot advance
+  replication slot to X, minimum is X\+1".
+- PG's ReplicationSlotReserveWal \(slot.c\) reserves a physical slot at the last checkpoint's redo pointer
+  \(GetRedoRecPtr\), where a base backup taken now would start replay. `xlog.PhysicalSlotReserveLSN` returns that
+  pointer as a PG byte LSN \(the checkpointer's 1\-based redo minus one\), or the end of WAL before any checkpoint.
+  Both paths use it: `pg_create_physical_replication_slot\(…, true\)` and `CREATE_REPLICATION_SLOT … PHYSICAL
+  RESERVE_WAL` \(through `replication.Config.CheckpointRedoLSN`\).
+- Nothing reads a physical restart\_lsn as an iterator start; advance and standby feedback already store PG byte
+  LSNs, so the value is now in one unit throughout.
+- The rest of 047 already held on goopg: probe `tmp/047-probe.sh` passes every step, including the restart\_lsn
+  segment check after the immediate stop.
+
 ## Not covered
 
 - The functions exist whether or not the extension was created, as for pg\_prewarm.
@@ -44,3 +59,5 @@ crash check. It stays until the faithful port (0079c) replaces it.
   point other than `checkpoint-before-old-wal-removal` exists in goopg's code.
 - An `error` action on the checkpointer's point is logged, not raised: goopg's checkpoint has no ERROR path to abort
   through.
+- Before the first checkpoint of a server run the checkpointer reports no redo pointer, so a physical slot reserves at
+  the end of WAL; PG would use the redo pointer in pg\_control.
