@@ -255,6 +255,13 @@ type OnCommitAction struct {
 // BasicSession is a minimal Session implementation for the v0
 // executor path.
 type BasicSession struct {
+	// accessedTempNamespace is xact.c's XACT_FLAGS_ACCESSEDTEMPNAMESPACE: the
+	// transaction opened a temporary relation or created/dropped an object in
+	// the temporary namespace. PREPARE TRANSACTION refuses such a transaction
+	// (PrepareTransaction). Cleared at BeginExplicitTransaction.
+	// AI-20261209-094030-008.
+	accessedTempNamespace bool
+
 	isolation           transam.IsolationLevel
 	inTx                bool
 	tx                  transam.Transaction
@@ -344,6 +351,9 @@ func (s *BasicSession) BeginExplicitTransaction(tx transam.Transaction, snap tra
 	s.snap = snap.Clone()
 	s.inTx = true
 	s.cmdCounter.Reset() // M0129-S8.3: fresh command counter per transaction
+	// MyXactFlags is per transaction (StartTransaction clears it); the
+	// connection reuses its session across blocks.
+	s.accessedTempNamespace = false
 }
 
 // CmdCounter returns a pointer to the session's per-transaction command counter
@@ -1265,4 +1275,31 @@ func (s *BasicSession) UnmarkTableActive(oid uint32) {
 // by an active DML statement in this session.
 func (s *BasicSession) IsTableActive(oid uint32) bool {
 	return s.activeQueryTables[oid]
+}
+
+// MarkAccessedTempNamespace records that the transaction operated on a
+// temporary object (namespace.c AccessTempTableNamespace, relation.c
+// relation_open of a temp relation, lockcmds.c, dropcmds.c).
+func (s *BasicSession) MarkAccessedTempNamespace() {
+	if s != nil {
+		s.accessedTempNamespace = true
+	}
+}
+
+// AccessedTempNamespace reports whether MarkAccessedTempNamespace was called
+// in this transaction.
+func (s *BasicSession) AccessedTempNamespace() bool {
+	return s != nil && s.accessedTempNamespace
+}
+
+// MarkSessionAccessedTempNamespace marks ctx's session, when it tracks the
+// flag (a transaction block's BasicSession; autocommit statements have
+// nothing to prepare).
+func MarkSessionAccessedTempNamespace(ctx *Context) {
+	if ctx == nil {
+		return
+	}
+	if m, ok := ctx.Session.(interface{ MarkAccessedTempNamespace() }); ok {
+		m.MarkAccessedTempNamespace()
+	}
 }

@@ -143,6 +143,77 @@ func (o *ddlOp) checkCreationNamespace() error {
 	return o.requireSchema(schema, pos)
 }
 
+// isTempSchemaName reports whether schema names the session's temporary
+// namespace (pg_temp, or its pg_temp_N spelling).
+func isTempSchemaName(schema string) bool {
+	lc := strings.ToLower(schema)
+	return lc == "pg_temp" || strings.HasPrefix(lc, "pg_temp_")
+}
+
+// noteTempNamespaceAccess marks the transaction block's session when this
+// DDL statement operates on a temporary object, so PREPARE TRANSACTION
+// refuses the transaction (xact.c PrepareTransaction checks
+// XACT_FLAGS_ACCESSEDTEMPNAMESPACE). PG sets the flag when a creation lands
+// in the temporary namespace (namespace.c AccessTempTableNamespace, via
+// RangeVarGetCreationNamespace / QualifiedNameGetCreationNamespace), when
+// DROP names an object there (dropcmds.c), when LOCK takes a temporary table
+// (lockcmds.c) and when a temporary relation is opened (relation.c). A
+// relation resolved through the plan catalog marks the session itself
+// (SearchPathCatalog.OnTempAccess); DROP TABLE and LOCK resolve here.
+// AI-20261209-094030-008.
+func (o *ddlOp) noteTempNamespaceAccess() {
+	temp := false
+	tempTable := func(name parser.ObjectName) bool {
+		if isTempSchemaName(name.Schema) {
+			return true
+		}
+		tbl, ok := ctxPlanCatalog(o.ctx).LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		return ok && tbl != nil && tbl.Temp
+	}
+	switch s := o.plan.Stmt.(type) {
+	case *parser.CreateTableStmt:
+		temp = s.Temporary || isTempSchemaName(s.Name.Schema)
+	case *parser.CreateViewStmt:
+		temp = s.Temporary || isTempSchemaName(s.Name.Schema)
+	case *parser.CreateSequenceStmt:
+		temp = s.Temporary || isTempSchemaName(s.Name.Schema)
+	case *parser.CreateMatViewStmt:
+		temp = isTempSchemaName(s.Name.Schema)
+	case *parser.CreateFunctionStmt:
+		temp = isTempSchemaName(s.Name.Schema)
+	case *parser.CreateProcedureStmt:
+		temp = isTempSchemaName(s.Name.Schema)
+	case *parser.CreateTypeStmt:
+		temp = isTempSchemaName(s.Schema)
+	case *parser.CreateDomainStmt:
+		temp = isTempSchemaName(s.Schema)
+	case *parser.CompatNoopStmt:
+		temp = isTempSchemaName(s.ObjName.Schema)
+	case *parser.DropFunctionStmt:
+		temp = isTempSchemaName(s.Name.Schema)
+		for _, e := range s.Extras {
+			temp = temp || isTempSchemaName(e.Name.Schema)
+		}
+	case *parser.DropTableStmt:
+		for _, n := range s.Names {
+			if tempTable(n) {
+				temp = true
+				break
+			}
+		}
+	case *parser.LockTableStmt:
+		for _, r := range s.Relations {
+			if tempTable(parser.ObjectName{Schema: r.Schema, Name: r.Name}) {
+				temp = true
+				break
+			}
+		}
+	}
+	if temp {
+		MarkSessionAccessedTempNamespace(o.ctx)
+	}
+}
+
 // requireSchema raises get_namespace_oid's 3F000 when schema (non-empty, not
 // the session's pg_temp) does not exist in the connection's database.
 func (o *ddlOp) requireSchema(schema string, pos int) error {
@@ -173,6 +244,7 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 	if err := o.checkCreationNamespace(); err != nil {
 		return nil, err
 	}
+	o.noteTempNamespaceAccess()
 	switch s := o.plan.Stmt.(type) {
 	case *parser.CreateTableStmt:
 		return nil, o.execCreateTable(s)

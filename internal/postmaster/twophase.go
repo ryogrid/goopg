@@ -42,6 +42,7 @@ package postmaster
 
 import (
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/goopg/goopg/internal/executor"
@@ -173,6 +174,16 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		// ends the txn); the subsequent COMMIT/ROLLBACK PREPARED of this gid then
 		// reports "does not exist", exactly as upstream. M0118-0009.
 		return s.executeOneSimpleStmt(w, ctx, &parser.RollbackStmt{}, connTx, autoCommitPtr)
+	}
+	// PrepareTransaction (xact.c) refuses a transaction that operated on
+	// temporary objects before it checks the gid, and the error aborts the
+	// transaction: roll it back through the canonical ROLLBACK path (catalog
+	// and DDL undo included) without its command tag, then report the error.
+	// AI-20261209-094030-008.
+	if bs := connTx.Session(); bs != nil && bs.AccessedTempNamespace() {
+		_ = s.executeOneSimpleStmt(libpq.NewFrameWriter(io.Discard), ctx, &parser.RollbackStmt{}, connTx, autoCommitPtr)
+		return s.writeQueryError(w, errcodes.FeatureNotSupported,
+			"cannot PREPARE a transaction that has operated on temporary objects")
 	}
 	if s.preparedXacts.has(st.Gid) {
 		return s.writeQueryError(w, errcodes.DuplicateObject,

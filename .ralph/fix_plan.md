@@ -2031,7 +2031,7 @@ heuristic stays live.)
     nightly's: TestPort\_Subscription002Types 3/3 pairings PASS from inside it; removing the worktree left
     tmp/pg183\-inj and postgres/ intact.
   Movement: none — nightly infrastructure\.
-- [ ] **regress/suite\-wedge — the temp case hit the 120 s per\-case timeout** \(AI\-20261209\-094030\-008; repro: `go test \-v \-run 'TestPort\_RegressSuite/temp' \./internal/testport/`\)
+- [x] **regress/suite\-wedge — the temp case hit the 120 s per\-case timeout** \(AI\-20261209\-094030\-008; repro: `go test \-v \-run 'TestPort\_RegressSuite/temp' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Filed 2026\-12\-09, not worked. The 09:40 catch\-up nightly \(sha 7000eda46\) ran beside this loop's M0149\-0013a
@@ -2087,6 +2087,19 @@ engine features its `t.Skip`'d scripts need. (`pg_ctl` 001–004 already PASS.)
 
 _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan_010.md`)_
 
+  - 2026\-12\-09 DONE. Reproduced at HEAD 8e6e9e333 on an idle host \(TIMEOUT at 300 s, twice\). goopg let PREPARE
+    TRANSACTION succeed for transactions that had operated on temporary objects; the one that read twophase\_tab
+    stayed prepared and `drop table twophase_tab` waited on it forever. PG refuses them \(xact.c PrepareTransaction,
+    XACT\_FLAGS\_ACCESSEDTEMPNAMESPACE, 0A000\).
+    - Fix: per\-transaction flag on BasicSession, set when the plan catalog resolves a temporary relation
+      \(SearchPathCatalog.OnTempAccess\) and by ddlOp.noteTempNamespaceAccess \(temp CREATEs, CREATE/DROP in pg\_temp,
+      DROP TABLE and LOCK of a temp table\); execPrepareTransaction checks it before the gid check, rolls back
+      through the canonical ROLLBACK path and reports the error.
+    - TestPrepareTransactionRefusesTemporaryObjects \(mutation check: without the check it fails\);
+      TestPrepareTransactionDuplicateGidSerializable still passes; prepared\_xacts unchanged \(48/242\).
+    - Still different in temp's two\-phase block: a rolled\-back CREATE FUNCTION persists \(already filed as
+      M0149\-0001h1a25\), and current\_schema\(\) under search\_path pg\_temp \(filed M0149\-0134\).
+  Movement: yes — regress temp TIMEOUT \(recorded 61/521\) → 51/521\.
 - [ ] **M0095-0003**.
 ## M0110 — Additional TAP Test Porting (beyond M0094/M0095) (filed 2026-05-22)
 
@@ -17319,6 +17332,15 @@ verify each at HEAD when the task starts.
     goroutines read one socket, the race fixed for walSndDone. PG has one reader: after an ERROR in a streaming
     walsender, WalSndErrorCleanup exits when stopping and otherwise returns to command mode. Resume: make the
     feedback reader stoppable \(a read deadline on the connection\), or end the session as walSndDone now does.
+- [ ] **M0149-0134 — current\_schema\(\) with search\_path = pg\_temp returns nothing; PG creates the temporary namespace and returns its name** \(filed 2026\-12\-09 by AI\-20261209\-094030\-008; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected.
+  - Regress temp.sql: `\c -`, `SET search_path TO 'pg_temp'`, `BEGIN`, `SELECT current_schema\(\) ~ 'pg_temp'` gives
+    an empty result on goopg, `t` on PG 18.3; PG's current\_schema creates the pending temporary namespace
+    \(namespace.c fetch\_search\_path → AccessTempTableNamespace\), which also sets
+    XACT\_FLAGS\_ACCESSEDTEMPNAMESPACE, so the following PREPARE TRANSACTION is refused. Resume: the current\_schema
+    builtin and goopg's search\_path handling of `pg_temp`.
 - [ ] **M0149-0128 — a renamed database gets its old name back after a restart** \(filed 2026-12-01 by M0149-0125; S2 — lost catalog change, reproduced\)
   Kind: impl
   Movement: none — durability — no plan instrument

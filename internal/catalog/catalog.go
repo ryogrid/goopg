@@ -26665,6 +26665,11 @@ type SearchPathCatalog struct {
 	// database instead of always DefaultDBOid. Design 0122-0018 (M0122-0007
 	// slice 4c).
 	DBOid uint32
+	// OnTempAccess, when set, is called each time LookupTable resolves a
+	// temporary relation: the transaction has operated on a temporary object
+	// (relation.c relation_open sets XACT_FLAGS_ACCESSEDTEMPNAMESPACE), so it
+	// cannot be prepared. AI-20261209-094030-008.
+	OnTempAccess func()
 }
 
 // WithSearchPath returns a SearchPathCatalog that falls back to the schemas
@@ -26802,6 +26807,14 @@ func (c *SearchPathCatalog) UnregisterSchema(name string, dbOid ...uint32) {
 // public.t (M0146-0155: a function's SET search_path depends on it). A name
 // found in no listed schema keeps the bare answer, as before.
 func (c *SearchPathCatalog) LookupTable(name parser.ObjectName, dbOid ...uint32) (*Table, bool) {
+	tbl, ok := c.lookupTable(name, dbOid...)
+	if ok && tbl != nil && tbl.Temp && c.OnTempAccess != nil {
+		c.OnTempAccess()
+	}
+	return tbl, ok
+}
+
+func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32) (*Table, bool) {
 	dbOid = c.effectiveDBOid(dbOid)
 	tbl, ok := c.Catalog.LookupTable(name, dbOid...)
 	if name.Schema != "" || c.GetSchemas == nil {

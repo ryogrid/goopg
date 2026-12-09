@@ -129,7 +129,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 			s.discardAllSessionState(connTx, nil)
 		}
 		var perr error
-		node, perr = optimizer.PlanWithSettings(stmt, sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), sessionPlannerSettings(sess))
+		node, perr = optimizer.PlanWithSettings(stmt, withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), sessionPlannerSettings(sess))
 		if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
 		}

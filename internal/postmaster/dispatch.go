@@ -491,7 +491,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if connTx != nil {
 			connDBName = connTx.DBName
 		}
-		ectx.PlanCatalog = sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName))
+		ectx.PlanCatalog = withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName)), connTx)
 	}
 	// Match advisorySessionIDFromContext's preference order: the per-connection
 	// AdvisorySessionIdentity (SessionRegistry) is the stable advisory owner, so
@@ -795,7 +795,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				// Infer result column types and undeclared parameter types by planning/walking.
 				if ectx.Catalog != nil {
-					if plan, planErr := optimizer.PlanWithSettings(ps.Query, sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), sessionPlannerSettings(sess)); planErr == nil {
+					if plan, planErr := optimizer.PlanWithSettings(ps.Query, withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess)); planErr == nil {
 						schema := plan.Output()
 						if len(schema) > 0 {
 							resultTypes := make([]string, len(schema))
@@ -842,7 +842,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					// without RETURNING, DDL, …) has none, mirroring PG's
 					// fixed_result gate.
 					if len(prepDef.resultTypes) > 0 && ectx.Catalog != nil {
-						if plan, planErr := optimizer.PlanWithSettings(prepDef.stmt, sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), sessionPlannerSettings(sess)); planErr == nil {
+						if plan, planErr := optimizer.PlanWithSettings(prepDef.stmt, withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess)); planErr == nil {
 							schema := plan.Output()
 							changed := len(schema) != len(prepDef.resultTypes)
 							if !changed {
@@ -1129,7 +1129,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				precached = cached
 			} else {
 				// Cache miss: plan now so we can store it.
-				freshNode, perr := optimizer.PlanWithSettings(stmt, sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), sessionPlannerSettings(sess))
+				freshNode, perr := optimizer.PlanWithSettings(stmt, withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess))
 				if perr != nil {
 					// M0132-S5 (S1 finding (i)): a PLAN-time error must abort
 					// the block too. Every other error path reaches
@@ -2157,6 +2157,22 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 	return wrapped
 }
 
+// withTempAccessHook makes a plan catalog record, in connTx's transaction
+// block, that the statement resolved a temporary relation (relation.c
+// relation_open sets XACT_FLAGS_ACCESSEDTEMPNAMESPACE), so PREPARE
+// TRANSACTION can refuse the transaction. Outside a block there is nothing
+// to prepare and the hook does nothing. AI-20261209-094030-008.
+func withTempAccessHook(cat catalog.Catalog, connTx *connTxState) catalog.Catalog {
+	if spc, ok := cat.(*catalog.SearchPathCatalog); ok && connTx != nil {
+		spc.OnTempAccess = func() {
+			if bs := connTx.Session(); bs != nil {
+				bs.MarkAccessedTempNamespace()
+			}
+		}
+	}
+	return cat
+}
+
 // resolveConnDBOid resolves dbName to its real, physical pg_database.oid via
 // cat's databaseOidResolver, returning 0 (SearchPathCatalog.effectiveDBOid's
 // "use DefaultDBOid" sentinel) when dbName is empty or unresolvable — the
@@ -2197,6 +2213,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	// off its own namespace (M0122-0007 slice 4c). Zero (no live connection)
 	// falls back to DefaultDBOid via effectiveDBOid.
 	wrapped.DBOid = ctx.CurrentDatabaseOid
+	// A resolved temporary relation marks the transaction block's session
+	// (withTempAccessHook's executor-context twin). AI-20261209-094030-008.
+	wrapped.OnTempAccess = func() { executor.MarkSessionAccessedTempNamespace(ctx) }
 	// Carry the session temp-owner token (matches executor.sessionTempOwner) so
 	// the planner applies the RELATION_IS_OTHER_TEMP exclusion. Design 0118-0036.
 	if s, ok := ctx.AdvisorySessionIdentity.(interface{ UniqueID() uint64 }); ok && s != nil {
