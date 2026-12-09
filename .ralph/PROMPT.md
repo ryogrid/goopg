@@ -47,7 +47,7 @@ loop.
      working_set and confirm each link is a proven requirement of the TAP test
      passing (see the ANTI-DETOUR RULE in fix_plan.md item 10). Defects found
      "nearby" are filed, not worked. If the chain exceeds 3 links, skip the
-     task as `detour` and take the next M0149 canonical-queue task.
+     task as `detour` and take the next M0149 task in file order.
 6. Use parallel subagents for complex tasks (max 8 concurrent; default to 2-4)
 7. Run tests after each implementation
    - **Record progress and learnings as nested bullet points.** When a task or
@@ -80,9 +80,9 @@ loop.
 - Update .ralph/fix_plan.md with your learnings
 - Keep `.ralph/fix_plan.md` task entries in ascending natural task-id order
   within each contiguous milestone-family run. Insert a new task at its
-  sorted position; never append it out of order. `QUEUE-ORDER-FAMILIES:`
-  (today M0149) is exempt because its file order is a binding canonical
-  queue. `make fix-plan-order-check` must pass.
+  sorted position; never append it out of order. In M0149, a child whose id
+  does not extend its parent is placed immediately after that parent.
+  `make fix-plan-order-check` must pass.
 - The S9 census is not a per-fix gate: when item 10 is selected, skip it per
   the banner's item-10 exemption.
 - Commit working changes with descriptive messages

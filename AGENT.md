@@ -478,9 +478,9 @@ If Go symbol operations fail:
   larger than expected.
 - Keep task entries in ascending natural task-id order within each
   contiguous milestone-family run; insert a new task at its sorted
-  position, never appended after a larger id. `QUEUE-ORDER-FAMILIES:`
-  (today M0149) is exempt because its file order is a binding canonical
-  queue. `make fix-plan-order-check` (also run by `make ralph-state-guard`)
+  position, never appended after a larger id. In M0149, a child whose id
+  does not extend its parent is placed immediately after that parent.
+  `make fix-plan-order-check` (also run by `make ralph-state-guard`)
   enforces it.
 
 ## Ralph loop operations on the opencode backend (2026-10-31)

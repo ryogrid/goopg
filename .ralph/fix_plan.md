@@ -227,8 +227,10 @@ it to hold the lineage.)
   task-id order. A new task is inserted at its sorted position inside its
   run — never appended after a larger id and never inserted above a smaller
   one. Nested child bullets stay attached to their parent block and move with
-  it. Families listed under `QUEUE-ORDER-FAMILIES:` are exempt: their file
-  order is the binding canonical queue, not id order. `scripts/ralph-fix-plan-order-guard.py --check`
+  it. **Non-prefix child exception:** in the M0149 section, a child whose
+  `Parent:` id is not a prefix of its own id is placed immediately after that
+  parent, before the next natural-id sibling. This is the only exception to
+  ascending id order. `scripts/ralph-fix-plan-order-guard.py --check`
   (run by `make fix-plan-order-check` and by `make ralph-state-guard`)
   enforces the rule. An explicit "next task" statement in this banner
   overrides file order; otherwise file order is the tie-breaker and the
@@ -308,16 +310,18 @@ it to hold the lineage.)
     worked under a selected M0148 suite task.
     **M0149 recovery/subscription TAP port (owner decision 2026-11-15).**
     After the already-filed M0122 queue has no selectable task, take M0149's
-    first open task in its canonical queue. M0148 is HELD (owner decision
+    first open task in ascending natural ID order (file order; a non-prefix
+    child follows its parent immediately). M0148 is HELD (owner decision
     2026-12-09): it is not selectable, and its M0148-0001c3a10 state is
-    preserved for when the owner lifts the hold. While any M0149
-    canonical-queue task is open, do not advance past M0149; if every open
+    preserved for when the owner lifts the hold. While any open M0149
+    task remains, do not advance past M0149; if every open
     M0149 task is a detour or owner-held, report BLOCKED. M0149
     tasks and all their descendants inherit item-10 rank — the S7
     correctness-only carve-out does not demote them. One task per upstream
     `recovery/t/` or `subscription/t/` TAP test (74 ports + 9 re-ports of
-    the shortcut ports); every missing feature
-    is filed immediately as a `Kind: impl` child directly below its parent.
+    the shortcut ports); every missing feature is filed as a `Kind: impl`
+    child at its ascending ID position (a non-prefix child immediately after
+    its parent).
     A task with an open descendant is not selected itself — take its first
     open descendant in file order (depth-first); the parent returns for its
     close-out run once all descendants are `[x]`. One task per loop. A
@@ -330,14 +334,19 @@ it to hold the lineage.)
     A defect that is merely *found nearby* (client-tool conformance such as
     `psql \l+`, regress-suite diffs, other types' output/labels, WRONG
     RESULTS in features the TAP test never touches) is filed (S2 where it
-    applies) and is NOT selected under M0149. Before selecting any
+    applies) and is NOT selected under M0149. A task whose entry says
+    "found nearby", "not a proven <test> blocker", "not a TAP prerequisite",
+    or names a regress/isolation case rather than a TAP test is a detour too:
+    file it, record it in `Skip-rationale:`, and take the next M0149 task in
+    file order. Never select a task on the assumption that its blocker will
+    be removed. Before selecting any
     `Kind: impl` child, the loop writes in working_set `Path-to-TAP:` one
     line `<TAP test> ← <blocker> ← … ← <task>` and checks each arrow is a
     *proven requirement* (a failing TAP assertion or PG-node crash that names
     it), not "same family" or "found while fixing". If the chain is longer
     than 3 links, or any arrow is only "found by", the task is a DETOUR:
     do not select it, record it in `Skip-rationale:` as `detour`, and take the
-    next M0149 canonical-queue task. Every loop's status block states which
+    next M0149 task in file order. Every loop's status block states which
     TAP assertion count (`a/n`) the work moved; `Movement: none` twice in a
     row on one lineage = stop that lineage (park `[!]`, like M0149-0001g).
     The parked roots M0149-0001h / -0001i / -0001l (and with them h1, h1a and
@@ -367,7 +376,7 @@ it to hold the lineage.)
     as a prerequisite is parked `[!] blocked-on M0148 (held)` and skipped;
     that dependency never authorizes selecting M0148. The 2026-10-29
     regress-coverage queue is suspended until the owner lifts the hold.
-    While any M0149 canonical-queue task is open, do not advance past
+    While any open M0149 task remains, do not advance past
     M0149 to M0148 or to a later milestone. If every open M0149 task is a
     detour or owner-held, report BLOCKED with the `id(gate)` list; do not
     fall through to another milestone.
@@ -404,12 +413,6 @@ queue is suspended; its tasks stay `[ ]`/`[!]` but may not be selected,
 re-statused, given children, or reopened. The owner lifts the hold by
 removing the prefix. The M0142-0008 chain was UNFROZEN by owner decision
 2026-09-20; see item 8 and archive 013.)
-
-QUEUE-ORDER-FAMILIES: M0149
-(owner decision 2026-12-09: M0149's top-level task order is the canonical
-queue in `docs/milestones/0149-replication-tap-port.md`. It is exempt from
-the id-sort rule; do not reorder its top-level tasks. Within each canonical
-task's own family, keep the filed order.)
 
 LINEAGE-BASELINE: M0145-0001 M0145-0003 M0145-0006 M0145-0014 M0145-0015 M0145-0016 M0145-0017 M0145-0004a M0145-0005 M0145-0007 M0145-0027 M0145-0028 M0145-0004 M0145-0026 M0145-0026a M0145-0029 M0145-0030
 (owner pin(s) — resolves the S4 exhaustion on root `M0145-0001`; full pin history in archive 013)
@@ -11686,23 +11689,26 @@ Basis: the 2026-10-21 lever census and its review
 ## M0149 — Recovery/subscription TAP port with prerequisite implementation (filed 2026-11-15, owner decision)
 
 **Milestone doc:** `docs/milestones/0149-replication-tap-port.md` — its
-compatibility contract \(C1–C4\), task model, inventory rule and canonical
-queue are binding.
+compatibility contract \(C1–C4\), task model, inventory rule and queue
+order are binding; the tier list is the dependency rationale, not the
+selection order.
 **Rank:** banner item 10, after the already-filed M0122 queue. M0148 is
 HELD (owner decision 2026-12-09) and is not selectable; M0149 remains the
 active item-10 milestone. M0149 tasks and all their descendants inherit
 item-10 rank — the S7 correctness-only carve-out does not demote them.
-**Queue order:** the top-level task order below is the canonical queue in
-`docs/milestones/0149-replication-tap-port.md`; it is exempt from the
-id-sort rule (`QUEUE-ORDER-FAMILIES: M0149`).
+**Queue order:** top-level tasks are in ascending natural ID order; a child
+whose id does not extend its parent is placed immediately after that parent.
+The tier list in `docs/milestones/0149-replication-tap-port.md` is the
+dependency rationale, not the selection order.
 **Task model:** one task per upstream TAP test, in the order below, plus
 nine re-port tasks \(`M0149-0075` … `M0149-0083`\) for the shortcut ports
 already `port` at filing — their inventory rows stay `port` while the
 re-port is open; when a re-port closes, its row's rationale is rewritten to
 name the faithful `TestPort_*` func and its mixed PG 18.3 variants. Every
-missing feature is filed immediately as a `Kind: impl` child
-\(`M0149-00NNa`, `b`, …; `Parent: M0149-00NN`\), placed immediately below
-its parent entry, and implemented before the test task can close. A test
+missing feature is filed as a `Kind: impl` child
+\(`M0149-00NNa`, `b`, …; `Parent: M0149-00NN`\) at its ascending ID
+position; a child whose id does not extend its parent is placed immediately
+after that parent, and implemented before the test task can close. A test
 task with an open descendant is not selected itself: take its first open
 descendant in file order \(depth-first\); the parent is re-selected for its
 close-out run once all descendants are `[x]`. A test task normally spans
@@ -12033,2708 +12039,44 @@ verify each at HEAD when the task starts.
     - Gates: units, postmaster, testport \(pg\_dump, Recovery, interop, template1,
       CREATE DATABASE\), spotcheck, sf025 99.
     Movement: yes — regress misc\_sanity 18→15, privileges 1252→1242
-- [!] **M0149-0001h — has\_database\_privilege is not implemented: psql \\l+ fails** \(filed 2026-11-16; correctness / client-tool conformance, below the item-10 rank\)
+- [x] **M0149-0001e — bootstrapped catalogs carry no system-column pg\_attribute rows \(ctid, xmin, …\)**
   Kind: impl
   Parent: none
-  - **PARKED `[!]` 2026-11-23 (owner, anti-detour):** not a proven prerequisite of any M0149 TAP test (M0149-0001 closed `[x]` with 034 passing). Reopen only when a selected TAP task cites this as a proven blocker; its descendants stay unselectable (S7).
-  - Repro: goopg `psql -c '\\l+'` → "function pg\_catalog.has\_database\_privilege does not exist". pg\_proc
-    seeds OIDs 2250/2251 \(and the other overloads\), but the executor has no handler.
-  - PG: `has_database_privilege` family in utils/adt/acl.c \(name/oid user × text/oid database × privilege
-    text, plus the two-argument current\_user forms\), with CREATE / CONNECT / TEMP / TEMPORARY privileges.
-  - First step: implement the six overloads over goopg's datacl store \(the same ACL source pg\_database.datacl
-    renders\), then compare `\\l+` against the PG oracle.
-  - 2026-11-17 first slice: has\_database\_privilege works and `\\l+` equals PG.
-    - executor has\_database\_privilege.go is a port of acl.c's six
-      overloads:
-      - role by name via get\_role\_oid\_or\_public \(42704\), by OID, or the
-        effective user;
-      - database by name \(3D000\) or display OID \(NULL when unknown, via the
-        new catalog DatabaseNameByDisplayOID\);
-      - convert\_database\_priv\_string: comma list, case\-insensitive,
-        WITH GRANT OPTION, 22023;
-      - aclmask: superuser; the owner's privileges give every grant option;
-        entries for PUBLIC, the role and the roles it has privileges of;
-        NULL datacl = acldefault\('d'\).
-      - The planner's exprType gives bool.
-    - Found and fixed: goopg's initdb left template0 / template1 datacl NULL.
-      PG's initdb REVOKEs CREATE,TEMPORARY FROM public, giving
-      `\{=c/postgres,postgres=CTc/postgres\}`. templateDatacl seeds it, and
-      the heap reload restores it on restart.
-      TestDatabaseACLSurvivesRestartViaCatalogHeap's control now asserts PG's
-      value instead of the old NULL divergence.
-    - Probe \(tmp/catidx/s53\):
-      - a 13\-statement script \(grants, revokes, PUBLIC, grant options,
-        errors\) is identical to PG 18.3;
-      - `\\l+` is identical apart from database sizes;
-      - restart\-stable.
-    - Test: TestHasDatabasePrivilege.
-    - Regress A/B over 7 cases unchanged.
-    - Gates: units, postmaster, fire\-set \(fires=none\), testport interop
-      set, spotcheck, sf025 99, acceptance.
-    - The rest of the has\_\*\_privilege family is missing \(filed as
-      M0149\-0001h1\).
-    Movement: none — client\-tool conformance \(psql `\\l\+`\); regress A/B unchanged
-- [ ] **M0149-0001h1 — the rest of the has\_\*\_privilege family is missing: has\_table / schema / column / sequence / function / type / language / foreign\_data\_wrapper / server / tablespace / parameter / largeobject\_privilege** \(filed 2026-11-17 by M0149-0001h\)
-  Kind: impl
-  Parent: M0149-0001h
-  - Repro on goopg: `select has\_table\_privilege\('pg\_class','select'\)` →
-    "function has\_table\_privilege does not exist". The same holds for
-    has\_schema\_privilege and the rest. pg\_proc seeds them; there is no
-    executor handler. psql `\\dp`, pg\_dump and many regress cases
-    \(privileges, rowsecurity\) call them.
-  - PG: utils/adt/acl.c, one family per object kind, with the same role /
-    object / privilege\-string resolution as has\_database\_privilege.
-  - First step: generalise has\_database\_privilege.go's aclmask evaluation
-    over goopg's per\-object ACL texts \(relacl / nspacl / attacl / proacl /
-    typacl\). Start with has\_table\_privilege and has\_schema\_privilege,
-    then measure regress privileges.
-  - 2026-11-17 first slice: has\_table\_privilege and has\_schema\_privilege; shared evaluator.
-    - executor has\_privilege\_common.go:
-      - privilegeArgs: role via get\_role\_oid\_or\_public / OID / effective
-        user;
-      - parsePrivList: convert\_\*\_priv\_string, WITH GRANT OPTION, 22023;
-      - aclAnyHeld: aclmask with ACLMASK\_ANY — superuser; owner\-privileged
-        roles hold every grant option; PUBLIC / role / HasPrivsOfRole
-        entries; acldefault for a NULL ACL; pg\_read\_all\_data /
-        pg\_write\_all\_data / pg\_maintain implied privileges.
-      - has\_database\_privilege now uses it.
-    - has\_table\_privilege:
-      - a name goes through regclass input \(42P01, no cursor\); an OID
-        returns NULL when unknown;
-      - letters arwdDxtm; sequences use SequenceRelaclText / rwU.
-    - has\_schema\_privilege: by name \(3F000\) or OID \(NULL\); UC.
-    - Probe \(tmp/catidx/s54\): a 34\-statement grant / role / PUBLIC /
-      predefined\-role / error script matches PG 18.3 on every function
-      result. The remaining differences: the GRANT role command tag
-      \("GRANT" vs PG's "GRANT ROLE", pre\-existing\).
-    - Regress: privileges 1242→993 \(inventory updated\); 11 other cases
-      unchanged.
-    - Still missing in privileges.sql: has\_largeobject / function / column /
-      sequence / type\_privilege. Also missing: pg\_read\_all\_stats SELECT
-      grants on the stats views \(system\_views.sql\), and the
-      pg\_shmem\_allocations\* views.
-    - Tests: TestHasTableSchemaPrivilege.
-    - Gates: units, fire\-set \(fires=none\), testport, spotcheck, sf025 99,
-      acceptance.
-    Movement: regress privileges 1242→993
-  - 2026-11-17 second slice: has\_column / has\_any\_column / has\_sequence / has\_function / has\_type\_privilege.
-    - executor has\_privilege\_objects.go, on the shared evaluator:
-      - column: column\_privilege\_check — attacl first, then relacl; a name
-        \(42703; the pg.dropped name → NULL\) or an int2 attnum; system
-        columns; a missing table OID or attnum → NULL;
-      - any\_column: table privilege, else any non\-dropped column;
-      - sequence: USAGE / SELECT / UPDATE parsed before the name; 42809 for a
-        non\-sequence;
-      - function: regprocedure input \(42883\) or OID; user routines,
-        aggregates and the full builtin pg\_proc table; PUBLIC EXECUTE;
-      - type: regtype input \(42704\) or OID; arrays follow the element type;
-        PUBLIC USAGE.
-    - Found: object\_aclmask\_ext checks superuser before the lookup, so a
-      superuser gets **true** for an unknown function / type / schema /
-      database OID \(NULL for other roles\). has\_schema / has\_database
-      returned NULL; missingObjectResult fixes all four. Relations stay NULL.
-    - Probe \(tmp/s55 vs PG 18.3\): grants, revokes, dropped / system /
-      unknown columns, sequences, arrays, unknown OIDs, errors, and a
-      `SET ROLE` non\-superuser pass — identical.
-    - Regress: privileges 993→889 \(inventory updated\); 10 other cases
-      unchanged.
-    - Remaining in privileges.diff: has\_largeobject\_privilege \(26\) —
-      goopg has no large objects \(filed M0149\-0001h1a\). Still missing
-      here: has\_language / foreign\_data\_wrapper / server / tablespace /
-      parameter\_privilege.
-    - Test: TestHasObjectPrivileges.
-    - Gates: units, fire\-set \(fires=none\), spotcheck, sf025 99,
-      acceptance \(values identical\).
-    Movement: regress privileges 993→889
-- [ ] **M0149-0001h1a — large objects are not implemented: lo\_create / lo\_unlink / lo\_\* and has\_largeobject\_privilege do not exist** \(filed 2026-11-17 by M0149-0001h1\)
-  Kind: impl
-  Parent: M0149-0001h1
-  - Repro on goopg: `select lo_create(1001)` → "function lo\_create does not
-    exist"; `select has_largeobject_privilege(1001, 'SELECT')` → "function
-    has\_largeobject\_privilege does not exist". Regress privileges has 26
-    such errors plus 8 lo\_create and 4 lo\_unlink.
-  - PG: be\-fsstubs.c / inv\_api.c over pg\_largeobject\_metadata \(lomowner,
-    lomacl\) and pg\_largeobject \(loid, pageno, data\); GRANT / REVOKE ON
-    LARGE OBJECT; has\_largeobject\_privilege \(acl.c, pg\_largeobject\_aclmask\_snapshot;
-    lo\_compat\_privileges\).
-  - goopg bootstraps pg\_largeobject \(2613\) and its index for PG nodes
-    \(M0149\-0001g slice 30\) but has no SQL\-side store or functions.
-  - First step: a metadata store \(OID, owner, ACL\) with lo\_create /
-    lo\_unlink / lo\_from\_bytea / lo\_get, rendered as
-    pg\_largeobject\_metadata; then has\_largeobject\_privilege on the shared
-    evaluator \(letters rw, acldefault owner rw, no PUBLIC\).
-  - 2026-11-17 first slice: pg\_largeobject\_metadata as a real heap; lo\_create / lo\_creat / lo\_unlink; has\_largeobject\_privilege.
-    - initdb open.go registers pg\_largeobject\_metadata \(2995\) per database
-      as a real MVCC table; RegisterRealTable replaces the virtual placeholder.
-    - executor largeobject.go:
-      - lo\_create: OID 0 → fresh OID ≥ 16384; duplicate → 23505 on
-        pg\_largeobject\_metadata\_oid\_index; row via writeHeapRowCanonical;
-        catalogIndexDefs gains 2995 → 2996;
-      - lo\_unlink: 42704, 42501 "must be owner", lo\_compat\_privileges;
-        DELETE through internal SQL so rollback is MVCC;
-      - has\_largeobject\_privilege: missing → NULL even for a superuser;
-        compat → true; owner rw default, no PUBLIC;
-      - read\-only transactions → 25006.
-    - Found: stampCatalogRows sets XMAX\_COMMITTED at once, so it cannot
-      carry a transactional delete; the internal\-SQL DELETE does.
-    - New GUC lo\_compat\_privileges \(PGC\_SUSET, off; sample config\).
-    - Probe \(tmp/s56 vs PG 18.3\): identical, including non\-superuser,
-      rollback, other databases, restart, and a PG cold start reading the
-      objects through index 2996.
-    - Regress: privileges 889→700; largeobject 176→218 — the case now runs
-      past lo\_create into the missing data functions, ALTER LARGE OBJECT
-      and libpq's lo\_\* OID lookup \(inventory updated\); 7 other cases
-      unchanged.
-    - Test: TestLargeObjectMetadataSurvivesRestart \(testport\).
-    - Gates: units, fire\-set \(fires=none\), spotcheck, sf025 99,
-      acceptance \(values identical\), PG cold\-start e2e.
-    - Next slice: pg\_largeobject data pages and the descriptor API
-      \(lo\_open / loread / lowrite / lo\_lseek / lo\_tell / lo\_truncate /
-      lo\_close, lo\_get / lo\_put / lo\_from\_bytea\); then GRANT / REVOKE
-      ON LARGE OBJECT and ALTER LARGE OBJECT OWNER.
-    Movement: regress privileges 889→700
-  - 2026-11-17 second slice: pg\_largeobject data pages and the descriptor API.
-    - initdb registers pg\_largeobject \(2613\) as a real heap; catalogIndexDefs
-      gains 2613 → 2683.
-    - executor largeobject\_data.go:
-      - inv\_read / inv\_write / inv\_truncate over 2048\-byte pages, with holes
-        as zeros; a page is replaced by an internal\-SQL DELETE plus
-        writeHeapRowCanonical;
-      - descriptors: lowest free slot, INV\_READ / INV\_WRITE, 42704 / 42501 /
-        55000 / 22023 / 22003 as be\-fsstubs.c;
-      - lo\_get / lo\_put / lo\_from\_bytea; lo\_import / lo\_export
-        \(superuser only\);
-      - lo\_unlink drops the pages and closes the session's descriptors on it.
-    - Found: transam.Transaction.Handle is procNum\+1, the same for every
-      transaction of a backend. Descriptor lifetime therefore hooks
-      ReleaseAdvisoryTransactionLocks, which every transaction\-end path
-      calls with the connection identity.
-    - Probe \(80 statements, tmp/s57 vs PG 18.3\): identical. A PG cold
-      start reads and updates goopg\-written pages through index 2683.
-      Data survives a restart, and lo\_put rollback holds.
-    - Regress: privileges 700→692; largeobject 218→220 \(inventory
-      updated\). Both are now blocked mainly by the bit\-string gap: filed
-      M0149\-0001h1a1.
-    - Test: TestLargeObjectMetadataSurvivesRestart extended \(pages, rollback,
-      descriptor lifetime\).
-    - Gates: units, fire\-set \(fires=none\), spotcheck, sf025 99,
-      acceptance, PG cold\-start e2e.
-    Movement: regress privileges 700→692
-  - 2026-11-17 third slice \(landed\): GRANT / REVOKE ON LARGE OBJECT and ALTER LARGE OBJECT … OWNER TO.
-    - parser: LargeObjectACLChange on CompatNoopStmt \(dump:"omitempty"\);
-      alter\_large\_object\_stmt grammar rule, routed via
-      routedCreatePairs\["alter"\]\["large"\]. postmaster/query.go sends
-      `ON LARGE OBJECT` to the executor.
-    - executor largeobject\_acl.go: ExecGrant\_Largeobject
-      \(select\_best\_grantor, restrict\_and\_check\_grant, aclupdate with
-      RESTRICT / CASCADE\), AlterObjectOwner\_internal and aclnewowner. The row
-      is rewritten by an internal\-SQL DELETE plus writeHeapRowCanonical, and
-      lomacl is a PG\-native \_aclitem blob.
-    - Found:
-      - a string\-encoded aclitem\[\] column gets the text element type,
-        which PG's check\_acl rejects;
-      - PG prints "permission denied for large object large object %u"
-        \(the doubled phrase is real\).
-    - Probes identical \(GRANT 43 statements, OWNER 22\); a PG cold start
-      agrees.
-    - Regress: privileges 673→616, largeobject 46→45 \(inventory updated,
-      staged\).
-    - Gates so far: units PASS, internal/postmaster PASS, parser goldens
-      PASS, e2e TestLargeObjectMetadataSurvivesRestart PASS. The fire\-set
-      gate ran out of disk twice \(ENOSPC\) in the first attempt.
-    - Gates on the committed tree \(next loop, after the disk was
-      relieved\): fire\-set PASS \(fires=none, sf025 and sf1 99/99\),
-      spotcheck Q12=2 Q13=35, sf025 sweep PASS, acceptance arm 24 MATCH
-      against tmp/h1a1\-arm\-on.txt, units PASS.
-    Movement: regress privileges 673→616, largeobject 46→45
-    - > **ESCALATION 2026\-11\-17 \(disk\) — the root volume is 100% full
-      \(about 6.6 GB free\); the fire\-set gate's SF1 clones need more.**
-      `tmp/fireset-bin` holds about 76 GB of per\-label engine binaries from
-      earlier loops; the gate never prunes them. This loop removed only its
-      own artefacts. Owner action requested: prune `tmp/fireset-bin` \(or
-      approve the loop doing it\).
-      Mitigation 2026\-11\-17 \(loop\): Go build\-cache entries unused for
-      more than 2 days were deleted \(about 50 GB; regenerable, Go trims them
-      at 5 days anyway\), which leaves about 56 GB free. `tmp/fireset-bin`
-      \(77 GB\) and the old `tmp/*-tpcds-sf1-data-*` clones are still
-      untouched and still need an owner prune.
-  - 2026-11-17 fourth slice \(landed\): COMMENT ON LARGE OBJECT, PL/pgSQL exception\-condition matching, zero\-filled lo holes.
-    - COMMENT ON LARGE OBJECT: grammar comment\_target arm, routed kind
-      "large"; executor checks existence \(42704\) and ownership \(42501,
-      lo\_compat\_privileges\), classoid 2613; lo\_unlink drops the comment.
-    - cmd/gen\-sqlstate emits plerrcodes.h's 251\-entry name table;
-      exceptionHandlerMatches ports exception\_matches\_conditions \(OTHERS
-      exclusions, class match\); `WHEN SQLSTATE 'xxxxx'` keeps its code.
-    - Found:
-      - `EXCEPTION WHEN SQLSTATE '…'` never matched: the PL/pgSQL parser
-        dropped the string literal;
-      - only about 12 condition names were known, so `WHEN undefined_file`
-        missed lo\_export's 58P01.
-    - loRead zero\-fills a hole before a later page \(lo\_truncate extend\).
-    - Regress: largeobject 45→35 \(inventory updated\). privileges
-      unchanged on an A/B against HEAD \(616 = 616\). plpgsql A/B 1244→1236
-      \(nondeterministic case, inventory not re\-pinned\): `WHEN sqlstate
-      '22012'` handlers now fire.
-    - The remaining 35 lines are all libpq lo\_\*: pg\_proc OID lookup plus
-      the fast\-path FunctionCall protocol — next slice.
-    Movement: regress largeobject 45→35
-  - 2026-11-17 fifth slice \(landed\): fast\-path FunctionCall protocol; libpq lo\_\* client calls work; regress largeobject PASSES.
-    - postmaster fastpath.go: 'F' → lowered `SELECT pg_catalog.f\(…\)` over
-      the simple\-query path with a capture writer → 'V' + ReadyForQuery.
-      The result is encoded with prorettype.
-    - The virtual pg\_proc gains the 13 lo\_\* rows lo\_initialize looks up,
-      from pg\_proc.dat.
-    - Found:
-      - exprType typed every pg\_catalog\-qualified call as text \(fixed\);
-      - lo\_get over a 4 GB hole tried to zero\-fill it \(23 GB RSS\) —
-        PG's MaxAllocSize check is ported;
-      - untyped literals to lowrite / lo\_put / lo\_from\_bytea now go
-        through byteain;
-      - goopg's wire RowDescription advertises bytea / void / other unlisted
-        types as text \(filed M0149\-0001h1a3\).
-    - Regress: largeobject 35→0 \(status pass, pass\_required yes;
-      TestPort\_RegressSuite/largeobject PASS after the harness exports
-      PG\_ABS\_BUILDDIR\); opr\_sanity 733→717. A/B against HEAD over 15
-      cases: no other movement \(alter\_generic ±2, a known flaky case\).
-    Movement: regress largeobject 35→0, opr\_sanity 733→717
-- [x] **M0149-0001h1a3 — the wire RowDescription advertises bytea, void and every other type typeOIDFor does not list as text \(OID 25\)** \(filed 2026-11-17 by M0149-0001h1a\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Repro: `create table tb\(b bytea\); select b from tb \\gdesc` → text
-    \(PG: bytea\); `select decode\('00','hex'\)`, `lo_put\(…\)` likewise.
-  - A client that asks for binary results \(or keys its decoding on the
-    type OID — JDBC, psycopg, libpq PQftype users\) decodes bytea's text
-    form as data.
-  - goopg: internal/postmaster/dispatch.go typeOIDFor falls back to 25 for
-    every type name it does not list. PG sends the column's real type OID
-    \(printtup.c SendRowDescriptionMessage\).
-  - > **ESCALATION \(S2, wrong results for binary\-format clients\):** filed
-    here; owner to place.
-  - 2026\-11\-18 \(landed\): RowDescription carries the column's real pg\_type OID on every path.
-    - Selected in M0149 depth\-first order; the entry's S2 note asked for placement, and the banner's item 10
-      rule already reaches this task.
-    - internal/postmaster/wire\_type\_oid.go: wireTypeOID resolves built\-ins \(typeOIDFor, TypeNameToOID, captured
-      format\_type names\), arrays, and the connection database's enums, domains \(sent as their base type,
-      printtup.c\), composites, ranges, multiranges and relation rowtypes.
-    - Simple query, FETCH, extended Execute and Describe share it. The two extended paths had also dropped
-      IsArray, reporting an array column as its element type.
-    - Functions whose every overload returns void are typed void in exprType.
-    - Client impact is narrower than the entry says: Bind refuses binary result formats \(0A000\), so no client
-      can receive binary values under a wrong OID.
-    - Probe: a protocol client compared reported types with PG 18.3 for about 60 table column types and expressions;
-      the remaining differences are planner or catalog\-stub types, filed as h1a38.
-    - Regress, all 165 failed cases on HEAD and this build, same list: 80454→80425 mismatch lines, 5 better,
-      alter\_generic \+1 from tied\-row order \(a known flaky case\). Inventory re\-measured for the moved cases.
-    - Tests: TestWireTypeOID, TestExprTypeWireTypeOID.
-    Movement: yes — regress groupingsets 468→454, domain 431→419, xid 212→211
-- [x] **M0149-0001h1a38 — RowDescription sends typlen and typmod; result expressions carry PG's typmod** (filed 2026-11-18 by M0149-0001h1a3)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - 2026\-11\-18 \(landed\): wireFieldDescription sends the column's OID, typlen and typmod on every path.
-    - Compared through a protocol client with PG 18.3: typlen matches for all 303 built\-in scalar, range and
-      multirange types queried, and typlen and typmod match for table columns apart from domains \(h1a39\).
-    - exprType follows PG's exprTypmod: a length\-coercing cast keeps its typmod; min, max, sum, string\_agg,
-      NULLIF, unary operators and rounding functions have none; CASE, COALESCE, GREATEST and LEAST keep one
-      only when every input has the same typmod.
-    - char\(n\) without its typmod is named bpchar, so it cannot read as the one\-byte `"char"`.
-    - Side effect, toward PG: views and CREATE TABLE AS keep types such as `varchar(4)` and `numeric(16,4)`.
-    - Plan shapes are unchanged \(99/99, 99/99 MATCH\). EXPLAIN widths moved on 363 SF0.25 nodes and 374 SF1
-      nodes: 85 and 89 now equal PG, 3 on Q5 at each scale moved away, and costs did not change. The next
-      census is therefore not IDENTICAL and commits its full capture.
-    - Regress, all 165 failed cases on HEAD and this build, same list: 80421→80415 mismatch lines.
-      polymorphism and plpgsql move either way between runs: HEAD alone gave polymorphism 683 and 677 \(h1a44\).
-    - Residual filed: h1a39, h1a40, h1a41; found while probing: h1a42, h1a43, h1a44.
-    - Tests: TestWireFieldDescription, TestExprTypeTypmod.
-    Movement: yes — regress create\_view 1189→1148, expressions 48→44, psql 299→297
-- [x] **M0149-0001h1a39 — WRONG RESULTS: a domain's typmod is dropped, so `varchar(5)` and `numeric(4,1)` domains are not enforced** (filed 2026-11-18 by M0149-0001h1a38; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Repro: `create domain d5 as varchar(5); create domain dn as numeric(4,1); create table td(a d5, b dn);`
-    - `insert into td values ('123456', 1)` succeeded; PG raises `value too long for type character varying(5)`.
-    - `insert into td values ('12345', 123.456)` stored 123.456; PG stores 123.5.
-    - `select 'abcdefg'::d5` returned abcdefg, PG abcde; `select 1.26::dn` returned 1.26, PG 1.3.
-  - Cause, corrected from the filing: Domain.Base did keep the typmod, and pg\_type.typtypmod was right. Table
-    columns took only the base type's name, and casts never applied the base typmod.
-  - 2026\-11\-18 \(landed\):
-    - CREATE TABLE, ADD COLUMN and ALTER COLUMN TYPE resolve a domain through resolveDomainColumnType. ADD COLUMN
-      and ALTER COLUMN TYPE did not resolve domains at all before.
-    - A cast to a domain converts to the base type and then applies an explicit length cast
-      \(domainCastWithTypmod\), so it truncates and rounds as PG does.
-    - Data loss fixed on the way: ALTER COLUMN TYPE truncated the heap before a too\-long value failed, leaving
-      the table empty, for plain types too. Values are now encoded before the truncate.
-    - ALTER COLUMN TYPE now replaces the pg\_attribute row, which kept the old type.
-    - Probe against PG 18.3 covers varchar, char, numeric, bit, varbit, interval and domains over domains.
-    - Regress, all 165 failed cases on HEAD and this build, same list: 80405→80371 mismatch lines; polymorphism
-      and plpgsql moved within their known variation \(h1a44\).
-    - Not covered \(ledgered\): after a restart the column reloads as text \(P0\-E25\), so the typmod stops
-      applying until that is fixed; h1a45, h1a46 and h1a47 hold the differences found alongside.
-    - Tests: TestDomainTypmodIsEnforced, TestAlterColumnTypeFailureKeepsRows.
-    Movement: yes — regress alter\_table 697→685, domain 419→404, fast\_default 117→88, replica\_identity 20→14, compression 90→87, identity 320→318
-- [x] **M0149-0001h1a45 — WRONG RESULTS: `timestamp(p)` is not applied: columns and casts keep all fractional digits** (filed 2026-11-18 by M0149-0001h1a39; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `create table t(ts timestamp(0)); insert into t values ('2020-01-01 00:00:01.6')` stored `00:00:01.6`; PG stores
-    `00:00:02`. `select '2020-01-01 00:00:01.6'::timestamp(0)` showed the same difference.
-  - PG: AdjustTimestampForTypmod \(timestamp.c\), used by timestamp\_in, timestamp\_scale and timestamptz\_scale.
-  - 2026\-11\-18 \(landed\):
-    - Columns round on INSERT, UPDATE, COPY and defaults; `RETURNING` shows the rounded value. Casts round too.
-    - `::timestamp(0)` and `::time(0)` were no\-ops because Typmod 0 means no modifier. encodeTypmod now stores \-1
-      for an explicit precision 0 on these types; CastExpr.FractionalPrecision reads it.
-    - `infinity` and `\-infinity` printed as dates in 2262 and 1677 for every timestamp column and cast. Fixed in
-      the wire formatter.
-    - EXPLAIN prints `'2020\-01\-01 00:00:00'::timestamp(0) without time zone`, as PG does.
-    - A probe of columns, casts, RETURNING, UPDATE, COPY, ALTER COLUMN TYPE and infinity matches PG 18.3, except
-      the two items under Not covered.
-    - Regress, all 165 failed cases on HEAD and this build, same list: 80405→80374 mismatch lines.
-    - `timestamp` 1570→1595 and `timestamptz` 2191→2223 got worse only in column padding. 18 and 20 real lines
-      were fixed, but the expected tables are as wide as BC and far\-future dates goopg rejects \(h1a48\), and the
-      old wrong infinity text happened to produce that width.
-    - Not covered \(ledgered\): EXPLAIN literals ignore DateStyle; a cast to a domain over a time type prints six
-      fractional digits \(h1a47\).
-    - Tests: TestTimestampPrecisionIsApplied, TestExprTypeTypmod.
-    Movement: yes — regress window 1112→1082, interval 771→764
-- [x] **M0149-0001h1a48 — timestamps outside 1677 to 2262 are rejected** (filed 2026-11-18 by M0149-0001h1a45)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `'4714-11-23 23:59:59 BC'::timestamp` and `'0055-06-10 15:44:17.71393 BC'::timestamp` fail with `date/time value out
-    of range for timestamp`, and the message says goopg's range. PG accepts 4713 BC to 294276 AD.
-  - Cause: KindTime keeps nanoseconds since 1970 in an int64 \(Datum.Int\). The on\-disk format is already PG's
-    microseconds, so the limit is in the in\-memory value.
-  - This also sets the column width of most tables in regress timestamp and timestamptz.
-  - Resume: carry timestamps as PG\-epoch microseconds in the Datum, then the parser, formatter and arithmetic.
-  - 2026\-11\-18: sized and split into h1a48a to h1a48e; plan in docs/design/0100\-0149/0149\-0001h1a48\-timestamp\-range.md.
-  - 2026\-11\-18 \(closed\): all five slices landed. Timestamps run from 4714\-11\-24 BC to 294276 AD as in PG. Dates past
-    294276 AD moved to h1a54.
-- [x] **M0149-0001h1a48a — every use of the time carrier's unit goes through helpers in datum.go** (filed 2026-11-18 by M0149-0001h1a48)
-  Kind: impl
-  Parent: M0149-0001h1a48
-  - timeToCarrier, timeFromCarrier, timeCarrierUnitsPerSecond and timeTZCompareKey now hold the unit. Spill frames
-    and the subplan hash key use Int directly, and timezone\(\) works from microseconds of the day.
-  - Check: with the helpers switched to microseconds in a throwaway worktree, executor, postmaster, optimizer and
-    catalog tests passed, except TestExecCurrentTimestamp, which compares now\(\) at nanosecond precision.
-  - Also fixed: `'infinity'::date` and `'\-infinity'::date` printed 2262\-04\-11 and 1677\-09\-21.
-  - Tests: TestTimeCarrierRoundTrip, TestTimeTZCompareKey, TestInfinityCellText.
-  Movement: yes — regress date 407→405
-- [x] **M0149-0001h1a48b — KindTime holds microseconds since 2000** (filed 2026-11-18 by M0149-0001h1a48)
-  Kind: impl
-  Parent: M0149-0001h1a48
-  - 2026\-11\-18 \(landed\): Datum.Int is PG's Timestamp value. The accepted input range is unchanged.
-    - The heap codec reads and writes it directly. Infinity stays at the int64 extremes and survives a trip
-      through time.Time.
-    - Precision below a microsecond is dropped when a Datum is built, as in PG.
-    - Audit result: the only persisted use of the raw value was the hash partition fallback.
-      hashPartitionFallbackWord keeps the old word, so stored rows stay reachable; PG's hash is filed as h1a50.
-    - Regress, all 165 failed cases on HEAD and this build, same list: 80402→80391 mismatch lines.
-    - Measure horology after timestamp's sibling cases: alone it needs their tables and reads 2606.
-    - Tests: TestTimeCarrierIsPGMicroseconds, TestHashPartitionWordIsStableForTimeValues.
-    Movement: yes — regress uuid 21→18, horology 2576→2574, timestamp 1595→1594
-- [x] **M0149-0001h1a48c — date and time arithmetic that overflows past 292 years** (filed 2026-11-18 by M0149-0001h1a48)
-  Kind: impl
-  Parent: M0149-0001h1a48
-  - 2026\-11\-18 \(landed\): timestamp and date differences, interval addition, binary COPY, index keys and index\-only
-    decoding work on the carrier, not on time.Duration. The planner's date folding was fixed too: `'2200\-01\-01'::date
-    \- '1700\-01\-01'::date` gave 106751, the 292\-year limit, and now gives 182621.
-    - Wrong results fixed: `'2020\-01\-31'::timestamp \+ '1 month'` gave March 2; PG's month\-end clamp is ported.
-    - `date_bin` returned NULL for a literal stride or one under a day. It is now a port of timestamp\_bin.
-    - Infinity is stored in timestamp and date index keys as PG stores it. An existing index holding infinity needs
-      REINDEX, because its entry was written under the old finite key.
-    - A probe of arithmetic, indexes, index\-only order, binary COPY and ON CONFLICT matches PG 18.3 except h1a51.
-    - Regress, all 165 failed cases on HEAD and this build, same list: 80393→80384 mismatch lines; alter\_generic,
-      plpgsql and polymorphism moved within their known variation.
-    - Tests: TestAddMonthsClamped, TestTimeArithmeticBeyondDurationRange, TestPGDaysOfDatum, TestDateBinFollowsTimestampBin.
-    Movement: yes — regress timestamp 1594→1580, interval 764→760, timestamptz 2223→2222
-- [x] **M0149-0001h1a48d — BC and long\-year output in every formatter** (filed 2026-11-18 by M0149-0001h1a48)
-  Kind: impl
-  Parent: M0149-0001h1a48
-  - 2026\-11\-18 \(landed\):
-    - DateStyle output keeps the value's own month and day, so a BC leap day no longer prints as March 1.
-    - Datum.Format and AppendValueText print ` BC`, not a negative year.
-    - to\_char for dates and times is a port of DCH\_to\_char: every template pattern, FM, TM, TH, quoting, the session
-      zone for timestamptz and for dates.
-    - Tests compare with output captured from PG 18.3 for BC dates, BC leap days, five\-digit years and ordinary dates.
-    - Regress, all 165 failed cases on HEAD and this build, same list: 80383→80111 mismatch lines, none worse.
-    Movement: yes — regress timestamptz 2222→2060, timestamp 1580→1482, horology 2574→2566
-- [x] **M0149-0001h1a48e — accept PG's full timestamp and date range** (filed 2026-11-18 by M0149-0001h1a48)
-  Kind: impl
-  Parent: M0149-0001h1a48
-  - Parse years over four digits; enforce MIN\_TIMESTAMP and END\_TIMESTAMP with PG's errors; range\-check arithmetic
-    and decoded values; then replace checkTimeCarrierRange's bounds \(copy\_text.go\).
-  - Decide how to hold dates past 294276 AD, which PG allows up to 5874897 AD.
-  - Afterwards re\-measure regress timestamp and timestamptz, whose column widths depend on these dates.
-  - 2026\-11\-18 \(landed\):
-    - Text, binary COPY, arithmetic and date\_bin use PG's bounds and errors: `timestamp out of range: "x"` and
-      `date out of range: "x"`, 22008. Years over four digits and BC years parse.
-    - EXTRACT and date\_trunc follow PG for BC years. A bad cast literal is reported at the literal, and
-      `'x'::timestamp` has PG's wording.
-    - Dates past 294276 AD stay refused, because they do not fit the carrier \(h1a54\).
-    - Regress, all 165 failed cases on HEAD and this build: 80106→79870 mismatch lines. polymorphism +2 is the known
-      flake \(`column "x" does not exist`, seen in plpgsql on the other build\).
-    Movement: yes — regress date 405→294, horology 2566→2517, timestamp 1482→1441, timestamptz 2060→2030
-- [x] **M0149-0001h1a53 — WRONG RESULTS: to\_char on numbers truncates instead of rounding; to\_char\(interval\) is not ported** (filed 2026-11-18 by M0149-0001h1a48d; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select to_char(12345.678, '99999.99')` returns ` 12345.67`; PG 18.3 returns ` 12345.68`.
-  - An interval argument reaches toCharNumericFormat, because only KindTime takes the date path. PG formats it with
-    DCH\_to\_char and is\_interval set \(interval\_to\_char, formatting.c\). The output has not been compared yet.
-  - Resume: toCharNumericFormat in expr.go, then an interval dchValue in to\_char\_datetime.go.
-  - 2026\-11\-18 \(landed\):
-    - to\_char for numbers is a port of NUM\_processor and the int4, int8, float4, float8 and numeric entry points, with
-      PG's template errors. The argument's SQL type selects the entry point; int2 resolves to float8.
-    - to\_char\(interval\) and to\_char\(time\) use the date formatter with interval rules.
-    - An error in an argument is raised, not turned into NULL.
-    - About 7,800 statements give the same output and errors as PG 18.3; a sample is kept as a test.
-    - Regress, all 165 failed cases on HEAD and this build: 79879→79726 mismatch lines, none worse.
-    Movement: yes — regress numeric 1139→995, timestamp 1441→1438, timestamptz 2030→2027
-  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a53: to\_char prints a different number
-  > The formatted value differs from PG 18.3. Found while checking the to\_char port.
-- [x] **M0149-0001h1a51 — WRONG RESULTS: timestamptz plus an interval ignores the session time zone and loses its type** (filed 2026-11-18 by M0149-0001h1a48c; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - With `set timezone='America/New_York'`, `'2020\-03\-07 12:00\-05'::timestamptz \+ '1 day'` should cross the DST change
-    and give `2020\-03\-08 12:00:00\-04`; goopg gives `2020\-03\-08 17:00:00`, adding in UTC and printing no zone.
-    `date\_bin` on timestamptz also prints no zone.
-  - PG: timestamptz\_pl\_interval \(timestamp.c\) does month and day steps in the session zone.
-  - Resume: addTimeInterval in expr.go needs the session zone and must keep TimeSubTimestampTZ; exprType for the result.
-  - 2026\-11\-19 \(landed\):
-    - Month and day steps work on the session zone's wall clock, each settled by the DST rule, and the result stays a
-      timestamptz.
-    - date\_add and date\_subtract exist, with the optional zone argument.
-    - date\_bin resolves between its timestamp and timestamptz forms as PG does; date::timestamptz is local midnight.
-    - exprType reports the result types, and interval for an interval literal.
-    - Regress, all 165 failed cases on HEAD and this build: 79726→79650 mismatch lines. plpgsql +3 is the known flake
-      \(`column "x" does not exist`\).
-    Movement: yes — regress timestamptz 2027→1999, horology 2517→2482, timestamp 1438→1426, interval 760→756
-  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a51: timestamptz arithmetic gives a different instant across DST
-  > The returned instant differs from PG 18.3. Found while porting month arithmetic.
-- [x] **M0149-0001h1a57 — WRONG RESULTS: later rows of a VALUES list keep their literal text instead of the column type** (filed 2026-11-18 by M0149-0001h1a53; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `with v(x) as (values ('0'::numeric),('4.2e9')) select x from v` prints `4.2e9`; PG 18.3 prints `4200000000`.
-  - `select d + interval '1 day' from (values ('2018-11-02'::timestamp),('2019-01-01')) v(d)` fails with `operator + requires
-    integer operands`. pg\_typeof reports the right type, so the column is typed but the values are not converted.
-  - Resume: coerce each VALUES cell to the column type that transformValuesClause resolves \(select\_common\_type\).
-  - 2026\-11\-19 \(landed\):
-    - Every cell takes the column's common type, in both VALUES planners, with PG's `cannot be matched` errors.
-    - select\_common\_type is shared with COALESCE, GREATEST and LEAST.
-    - A cast to numeric and `numeric 'x'` yield a value, so `'4.2e9'::numeric` prints 4200000000.
-    - var\_pop, var\_samp and the stddev aggregates give NaN when a group mixes finite values and an infinity.
-    - to\_char no longer needs its own text cast.
-    - Regress, all 165 failed cases on HEAD and this build: 79650→79621 mismatch lines. polymorphism moves with the known
-      flake.
-    Movement: yes — regress numeric 995→980, rangetypes 837→832, window 1082→1081
-  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a57: VALUES rows are not converted to the column type
-  > Values print and compare as text. Found while checking to\_char in regress numeric and timestamp.
-- [x] **M0149-0001h1a60 — WRONG RESULTS: generate\_series over timestamps returns zeros or fails** (filed 2026-11-19 by M0149-0001h1a51; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select * from generate_series('2020-03-07 12:00'::timestamp, '2020-03-09 12:00', '1 day')` returns one row holding 0;
-    PG 18.3 returns three timestamps. The four\-argument timestamptz form fails with `generate_series requires 2 or 3 arguments`.
-  - PG: generate\_series\_timestamp and generate\_series\_timestamptz\_internal \(timestamp.c\).
-  - Resume: internal/executor/operators\_generate\_series.go, stepping with addTimeIntervalInZone.
-  - 2026\-11\-19 \(landed\):
-    - The numeric, timestamp and timestamptz forms work in FROM and in the target list, including the zone argument, with PG's
-      argument errors. The result column has the resolved type.
-    - A NULL argument gives no rows.
-    - A LATERAL call can use columns of earlier FROM items; this failed for integers too.
-    - Regress, all 165 failed cases on HEAD and this build: 79624→79379 mismatch lines. polymorphism +3 is the known flake.
-    Movement: yes — regress rangefuncs 895→802, numeric 980→929, timestamptz 1999→1949, timestamp 1426→1392, stats\_ext 440→432, misc\_functions 236→231
-  > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a60: generate\_series over timestamps returns wrong rows
-  > The rows differ from PG 18.3. Found while checking timestamptz arithmetic.
-- [x] **M0149-0001h1a63 — WRONG RESULTS: a timestamptz compared with an untyped literal reads the literal in UTC** (filed 2026-11-19 by M0149-0001h1a60; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - With `set timezone='America/New_York'`, `select t from yz where t = '2020-01-01'` misses a row holding `2020-01-01 00:00-05`,
-    and `t > '2020-01-01'` returns it. PG 18.3 reads the literal in the session zone. `IN`, `BETWEEN` and `CASE` are affected too.
-  - Resume: the comparison's literal coercion \(coerceUnknownLit and its interpreted twin\) must use the session zone for timestamptz.
-  - 2026\-11\-19 \(landed\):
-    - The planner types a bare literal opposite a timestamp or timestamptz in comparisons, row comparisons, IS DISTINCT FROM,
-      NULLIF, IN lists and simple CASE, so timestamptz reads it in the session zone and timestamp discards its zone.
-    - Only spellings the executor can read are typed, until h1a56 ports the input parser.
-    - Regress, all 165 failed cases on HEAD and this build: 79382→79368 mismatch lines, none worse apart from the known flakes.
-    Movement: yes — regress horology 2482→2480
-  > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a63: timestamptz filters return different rows
-  > WHERE clauses return different rows from PG 18.3 outside UTC. Found while checking generate\_series.
-- [x] **M0149-0001h1a67 — WRONG RESULTS: timestamp array literals keep their text** (filed 2026-11-19 by M0149-0001h1a63; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - With `set timezone='America/New_York'`, `'{2020-07-01}'::timestamptz[]` prints `{2020-07-01}`; PG prints
-    `{"2020-07-01 00:00:00-04"}`. `t = ANY ('{2020-07-01}'::timestamptz[])` misses the matching row.
-  - Resume: the array input path must run each element through the element type's input function \(array\_in\).
-  - 2026\-11\-19 \(landed\):
-    - Casts to date, time, timetz, timestamp, timestamptz and interval arrays read and reprint every element, with PG's errors.
-    - ARRAY\[...\] and bare literals opposite such arrays do the same, and stored elements use the session zone.
-    - Interval input skips `@`, which is most of the interval movement.
-    - Regress, all 165 failed cases on HEAD and this build: 79373→79293 mismatch lines. plpgsql and polymorphism moved within
-      their known flake range.
-    Movement: yes — regress interval 756→662
-  > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a67: timestamp arrays print and compare differently
-  > Output and matched rows differ from PG 18.3. Found while checking timestamp literal comparison.
-- [x] **M0149-0001h1a56 — most PG date and timestamp input spellings are rejected** (filed 2026-11-18 by M0149-0001h1a48e)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `'Feb 10 17:32:01 1997'`, `'Mon Feb 10 17:32:01 1997 PST'`, `'19970210 173201 PST'`, `'1997/02/10 17:32:01-0800'`,
-    `'1997-06-10 18:32:01 PDT'` and `'01-08-1999'` fail with `invalid input syntax`. PG accepts them.
-  - This is the largest remaining cause in regress timestamp \(58 errors\), timestamptz \(153\) and date \(54\).
-  - Resume: port ParseDateTime, DecodeDateTime and DecodeDate \(datetime.c\) with the zone abbreviation table, in place
-    of the layout list in copy\_text.go.
-  - When this lands, remove timestampLiteralIsReadable \(internal/optimizer/common\_type.go\), so every untyped literal opposite
-    a timestamp is typed and a bad one raises PG's input error.
-  - 2026\-11\-19 \(landed\):
-    - ParseDateTime, DecodeDateTime and their helpers are ported, with the Default zone abbreviation table. date, timestamp and
-      timestamptz input from literals, casts, COPY and row encoding all use them, and follow DateStyle.
-    - timestampLiteralIsReadable is gone: every untyped literal opposite a timestamp is typed.
-    - Errors follow DateTimeParseError, including the DateStyle hint and the time zone errors.
-    - About 2,000 inputs under three field orders match PG 18.3, apart from dates past 294276 AD \(h1a54\).
-    - Regress, all 165 failed cases on HEAD and this build: 79283→76077 mismatch lines. subscription +3 now raises PG's error
-      for an empty `stats_reset` value, which an earlier gap in that case produces.
-    Movement: yes — regress timestamp 1392→213, timestamptz 1949→343, date 294→56, horology 2480→2360, merge 759→431, interval 662→654, copy2 254→249
-- [x] **M0149-0001h1a55 — date and timestamp literal errors: caret and DateStyle hint** (filed 2026-11-18 by M0149-0001h1a48e)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `date 'x'` and `timestamp 'x'` put the caret on the type name. PG puts it on the string \(makeStringConstCast\).
-    The position comes from the grammar \(NewTypedStringLit\).
-  - 2026\-11\-19: the DateStyle hint landed with h1a56; the caret remains.
-  - 2026\-11\-19 \(landed\): a typed literal's position is its string, for the one\-word, char\(n\) and multi\-word forms.
-    The TYPEDLIT token keeps the type name's position for source spans.
-    Movement: none — error positions only; regress over all 165 failed cases changed only in the known flakes
-- [x] **M0149-0001h1a54 — dates from 294277 to 5874897 AD are rejected** (filed 2026-11-18 by M0149-0001h1a48e)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `'294276-12-31'::date + 1` and `date '294277-01-01'` fail with `date out of range`. PG accepts dates up to 5874897 AD.
-  - Cause: KindDate shares the KindTime carrier, microseconds since 2000, which ends at 294277 AD.
-  - Resume: hold a date as PG's day count, then the formatter, comparison, arithmetic and codec paths.
-  - 2026\-11\-19 \(landed\):
-    - A date past 294276 AD is held as a day count above the timestamp range and below \+infinity, so ordering and hashing are unchanged.
-    - Input, arithmetic, output, indexes and COPY cover dates up to 5874897\-12\-31.
-    - Converting such a date to a timestamp raises `date out of range for timestamp`.
-    - COPY writes `infinity` and `\-infinity` for dates and timestamps; it wrote a far\-future date before.
-    - Regress, all 165 failed cases on HEAD and this build: 76082→76067 mismatch lines, none worse apart from the known flakes.
-    Movement: yes — regress horology 2360→2342, date 56→52
-- [x] **M0149-0001h1a58 — to\_char ignores lc\_numeric and lc\_monetary** (filed 2026-11-18 by M0149-0001h1a53)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `L`, `G`, `D` and `S` print the C locale's values. PG takes them from localeconv \(NUM\_prepare\_locale, PGLC\_localeconv\).
-  - Resume: numProcess in internal/executor/to\_char\_number.go.
-  - 2026\-11\-19 \(landed\):
-    - to\_char reads the decimal point, thousands separator, signs and currency symbol from the glibc locale data of
-      lc\_numeric and lc\_monetary, from a locale directory, LOCPATH or locale\-archive.
-    - About 3,800 statements under C, C.UTF\-8, en\_US, de\_DE, fr\_FR and ja\_JP match PG 18.3 started with the same LOCPATH.
-    Movement: none — the regress suite runs in the C locale; all 165 failed cases changed only in the known flakes
-- [x] **M0149-0001h1a59 — time plus or minus an interval prints a date and has no result type** (filed 2026-11-19 by M0149-0001h1a51)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `'10:00'::time + '1 hour'::interval` prints `1970-01-01 11:00:00`, and pg\_typeof says unknown. PG prints `11:00:00` and wraps
-    at midnight \(time\_pl\_interval\).
-  - Cause: a time value is an ordinary KindTime Datum, because TimeSubTime is declared but not set.
-  - Resume: set TimeSubTime where time values are made, then handle it in addTimeIntervalInZone and exprType.
-  - 2026\-11\-19 \(landed\):
-    - `+` and `-` on time and timetz resolve from static types through one table, parser.ResolveTimeOperator, used by the
-      analyzer and the planner. This includes untyped operands and the implicit time to interval cast.
-    - timetz keeps its offset in text output. timestamptz casts to time and timetz, current\_time and localtime use the session zone.
-    - Design: docs/design/0100\-0149/0149\-0001h1a59\-time\-operators.md. Remaining gaps are filed as M0149\-0001h1a74.
-    Movement: yes — regress runner over all 165 failed cases 76077 → 76007 lines; horology 2348 → 2294, interval 654 → 646
-- [x] **M0149-0001h1a61 — date\_add matches time zone names case\-sensitively** (filed 2026-11-19 by M0149-0001h1a51)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG finds zone names without regard to case \(pg\_tzset\). lookupTimeZoneName uses time.LoadLocation, which follows the file
-    system. This comes from reading the code and has not been run.
-  - 2026\-11\-19 \(landed\):
-    - date\_add, date\_subtract and generate\_series find zones in any case through misc.CanonicalZoneName, the pg\_tzset lookup.
-    - Zone tokens in date/time input, timetz input and `AT TIME ZONE` on timetz use the same lookup.
-    - The comparison with PG found wrong results under other zone functions, filed as M0149\-0001h1a75 \(S2\), and smaller gaps, M0149\-0001h1a76.
-    Movement: yes — `date_add(..., 'america/new_york')` errored and now equals PG; regress over all 165 failed cases changed only in the known flakes, 76007 → 76008
-- [x] **M0149-0001h1a62 — numeric variance and stddev use a fixed result scale** (filed 2026-11-19 by M0149-0001h1a57)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `var_pop(x::numeric)` over `1e30`, `2e30` and `3` prints 12 fractional digits; PG 18.3 prints none, because
-    numeric\_stddev\_internal uses select\_div\_scale. stddev goes through 15 significant digits instead of sqrt\_var.
-  - Resume: exactNumericVariance in internal/executor/operators\_join\_agg.go; the state must keep the input display scale.
-  - 2026\-11\-19 \(landed\):
-    - exactNumericVariance follows numeric\_stddev\_internal with exact integers: select\_div\_scale, rounded division and sqrt\_var.
-    - The largest input scale is kept in aggRuntime.numericScale, merged across parallel workers and serialized.
-    - 150 randomized input sets plus NaN, infinity, window and grouped queries match PG 18.3. The numeric scale\(\) function is missing \(M0149\-0001h1a77\).
-    - Design: docs/design/0100\-0149/0149\-0001h1a62\-numeric\-variance.md.
-    Movement: yes — regress runner numeric 929 → 925, window 1081 → 1069
-- [x] **M0149-0001h1a64 — a set\-returning call inside pg\_typeof returns one row** (filed 2026-11-19 by M0149-0001h1a60)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select pg_typeof(generate_series(1,2))` returns one row; PG 18.3 returns two.
-  - 2026\-11\-19 \(landed\):
-    - foldPgTypeof keeps a nested set\-returning argument beside the folded type name, so the call still sets the row
-      count. Correlated, grouped and filtered forms match PG 18.3.
-    - Remaining nested set\-returning differences are filed as M0149\-0001h1a78.
-    Movement: none — regress runner over all 165 failed cases changed only in known flakes \(75996 → 76001: plpgsql, alter\_generic, copy2's FREEZE block\)
-- [x] **M0149-0001h1a65 — a number times an interval is rejected** (filed 2026-11-19 by M0149-0001h1a60)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select 2 * interval '1 day'` fails with `operator * requires numeric operands`; PG gives `2 days` \(mul\_d\_interval\).
-    Swapping the operands in evalBinary was not enough, so another path rejects it first.
-  - `interval * interval` should raise `operator does not exist: interval * interval` with PG's hint.
-  - `t - '2020-01-01'` and `t + '1 day'` on a timestamptz fail the same way, with `operator - requires numeric operands`.
-  - 2026\-11\-19 \(landed\):
-    - parser.ResolveDateTimeLiteralOperator, shared by the analyzer and the planner, types interval, timestamp and date
-      next to an untyped literal, and an interval times or divided by a number. A number times an interval is mul\_d\_interval.
-    - PG's errors for `interval * interval`, `interval / interval`, `number / interval` and `date + unknown` are raised.
-    - sum and avg over interval are missing \(M0149\-0001h1a79\). EXPLAIN keeps the spelling of these literals \(h1a74\).
-    Movement: yes — regress runner timestamp 213 → 185
-- [x] **M0149-0001h1a66 — compare generate\_series row estimates for numeric and timestamps with PG** (filed 2026-11-19 by M0149-0001h1a60)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG has planner support functions for these forms \(generate\_series\_numeric\_support, generate\_series\_timestamp\_support\).
-    goopg's estimates for them have not been compared.
-  - 2026\-11\-19 \(landed\):
-    - Every FROM generate\_series was estimated at 1 row, the integer form included. generateSeriesRows now applies the
-      formulas of the support functions to arguments evaluated at plan time, and prorows 1000 otherwise.
-    - Rows match PG 18.3 for integer, numeric and timestamp forms, NULL, zero step, now\(\), volatile and correlated
-      arguments. Remaining cost differences are M0149\-0001h1a80.
-    - Design: docs/design/0100\-0149/0149\-0001h1a66\-generate\-series\-estimates.md.
-    Movement: yes — regress runner misc\_functions 231 → 208
-- [x] **M0149-0001h1a68 — timestamp literals are read at execution instead of parse time** (filed 2026-11-19 by M0149-0001h1a63)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - A prepared statement or view with `t = '2020-01-01'` follows the zone in force when it runs. PG fixes the value when the
-    statement is parsed, so it keeps the earlier zone, and pg\_get\_viewdef shows the resolved instant.
-  - EXPLAIN has the same cause: it prints `'2020-01-01'::timestamp with time zone`, where PG prints the resolved
-    `'2020-01-01 00:00:00-05'::timestamp with time zone`.
-  - Resume: the planner needs the session TimeZone to fold these literals; views need their stored text rewritten.
-  - 2026\-11\-19 \(landed\):
-    - TimeZone and DateStyle are planner settings and part of the plan cache key. After planning, every date/time literal,
-      cast string and compared string gets its output text, checked to read back as the same value.
-    - PREPARE keeps its TimeZone and DateStyle for EXECUTE, so a prepared statement keeps the zone it was prepared under.
-    - The regress A/B found an endless loop when reading a zone abbreviation under a POSIX session zone \(horology\); fixed in zonePeriods.
-    - Views, current\-time literals and the `epoch` index condition remain \(M0149\-0001h1a81\).
-    - Design: docs/design/0100\-0149/0149\-0001h1a68\-datetime\-literals\-at\-plan\-time.md.
-    Movement: yes — regress runner alter\_table 685 → 672, partition\_prune 1675 → 1674
-- [x] **M0149-0001h1a69 — interval input rejects `ago`** (filed 2026-11-19 by M0149-0001h1a67)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `'3 mons ago'::interval` fails with `invalid input syntax`, and `interval '3 mons ago'` with a syntax error. PG gives `-3 mons`
-    \(DecodeInterval negates every field\).
-  - Resume: decodeIntervalFields in internal/parser/interval.go.
-  - 2026\-11\-19 \(landed\):
-    - decodeIntervalFields negates every field when the last one is `ago`, and rejects it elsewhere, twice, or after a bare
-      number, as DecodeInterval does. The cast and the typed literal both match PG 18.3.
-    - Design: docs/design/0100\-0149/0119\-0006\-interval\-column\-storage.md \(new section\).
-    Movement: yes — regress runner interval 646 → 605
-- [x] **M0149-0001h1a70 — time and timetz input do not use PG's parser** (filed 2026-11-19 by M0149-0001h1a56)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `'10:00+05:30:15'::timetz` loses its offset, because parseTimeString and parseTimeTZString are separate from DecodeTimeOnly.
-  - timezone\_abbreviations is not honoured: input always uses the Default set.
-  - Resume: port DecodeTimeOnly onto internal/utils/adt/datetime/decode.go; load the abbreviation set the setting names.
-  - 2026\-11\-19 \(landed\):
-    - DecodeTimeOnlyInput ports DecodeTimeOnly onto the shared decoder; every time and timetz input path uses it.
-    - timetz offsets keep their seconds \(Datum.Hi\) and print them. `now` reads the session zone, not UTC.
-    - About 120 inputs match PG 18.3 apart from the clock value of `now`. timezone\_abbreviations is filed as M0149\-0001h1a82.
-    - Design: docs/design/0100\-0149/0149\-0001h1a56\-datetime\-input\-parser.md \(new section\).
-    Movement: yes — regress runner horology 2328 → 2318
-- [x] **M0149-0001h1a71 — typed literals the grammar does not accept** (filed 2026-11-19 by M0149-0001h1a55)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `uuid 'x'`, `inet 'x'`, `cidr 'x'`, `macaddr 'x'`, `money 'x'`, `bytea 'x'`, `bit '1'`, `varbit '1'`, `regclass 'x'`, `xml 'x'`,
-    `double precision 'x'`, `timestamp(3) 'x'`, `time(3) 'x'`, `numeric(5,2) 'x'`, `pg_catalog.date 'x'` and `"date" 'x'` are syntax errors.
-    PG accepts them \(ConstTypename Sconst, func_name Sconst\).
-  - `interval 'x'` is a syntax error and `interval(3) 'x'` says `invalid interval count`, where PG reports
-    `invalid input syntax for type interval` at the string.
-  - Resume: replace knownTypeNames in internal/parser/adapter.go with gram.y's productions; playbook §12 first.
-  - 2026\-11\-19 \(landed\):
-    - The adapter folds type modifiers, pg\_catalog qualification, double precision and more type names into TYPEDLIT, and
-      typedLitExpr builds a cast of the string for them. An invalid interval body is interval\_in's error at the string.
-    - Parity goldens 1716 → 1721 statements; only the new forms changed.
-    - Accepting `tid '(2, 0)'` sent brin.sql into an endless DO loop because RETURNING ctid is NULL; tid stays out \(M0149\-0001h1a84\).
-    - Remaining forms are M0149\-0001h1a85; string casts to bit\(n\) are M0149\-0001h1a83.
-    - Design: docs/design/0100\-0149/0149\-0001h1a71\-typed\-literals.md.
-    Movement: yes — regress runner interval 605 → 586
-- [x] **M0149-0001h1a72 — range operators such as `@>` reject range operands** (filed 2026-11-19 by M0149-0001h1a54)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `daterange('2020-01-01','2020-01-05') @> '2020-01-02'::date` and `int4range(1,5) @> 2` fail with `operator @> requires box
-    operands`. PG returns true \(range\_contains\_elem\).
-  - Resume: the operator's dispatch in evalBinary, by operand type.
-  - 2026\-11\-19 \(landed\):
-    - The planner resolves range operators by type to the rangetypes.c functions \(rangeOpCall\); the executor ports their
-      bodies over the canonical text. New operator codes for `&<`, `&>` and `-|-`.
-    - Containment, overlap, position, adjacency, union, intersection, difference and ordering match PG 18.3.
-    - Equality on non\-canonical numrange text, range ordering in sorts, the range functions and user range types are M0149\-0001h1a86.
-    - Design: docs/design/0100\-0149/0149\-0001h1a72\-range\-operators.md.
-    Movement: yes — regress runner rangetypes 832 → 463, multirangetypes 1843 → 1830, without\_overlaps 563 → 558, box 312 → 310, polygon 155 → 151
-- [x] **M0149-0001h1a73 — monetary and numeric locale data beyond to\_char** (filed 2026-11-19 by M0149-0001h1a58)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Locale strings are not converted to the database encoding when the locale's codeset differs \(db\_encoding\_convert in
-    PGLC\_localeconv\), and PG's warning for an undeterminable codeset is not raised.
-  - money input and output ignore lc\_monetary \(cash\_in, cash\_out\); internal/utils/adt/cash is fixed to the C locale's form.
-  - Resume: misc.LocaleConvFor needs the remaining monetary fields; pass them to cash.In and cash.Out.
-  - 2026\-11\-19 \(landed\):
-    - misc.MonetaryConvFor reads all monetary localeconv fields; cash.InLocale and cash.OutLocale port cash\_in and cash\_out
-      over them. Money casts, int and numeric to money scaling, and the wire output follow lc\_monetary.
-    - 90 statements under C, en\_US, de\_DE, fr\_FR and ja\_JP match PG 18.3 with the same LOCPATH.
-    - COPY and array money, money::numeric under other frac\_digits, codeset conversion and `-1234.56::money` precedence are M0149\-0001h1a87.
-    - Design: docs/design/0100\-0149/0149\-0001h1a53\-to\-char\-numbers.md \(new section\).
-    Movement: none — the regress suite runs in the C locale; regress runner over all 165 failed cases changed only in known flakes \(75464 → 75465\)
-- [x] **M0149-0001h1a74 — remaining time output and operator error gaps** (filed 2026-11-19 by M0149-0001h1a59)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - A plain time value prints with a date in format, concat and row output: `format('%s', '10:00'::time)` gives
-    `1970-01-01 10:00:00`, PG gives `10:00:00`. TimeSubTime is declared but never set.
-  - `'10:00'::time + 1` raises `operator + requires integer operands`; PG raises `operator does not exist: time without
-    time zone + integer` with its hint. Bare integer literals are typed int8 here, so the message needs the literal's PG type.
-  - EXPLAIN prints a time literal as written \(`'09:00'`, or `'11:00'` in a comparison\); PG prints `'09:00:00'::time without
-    time zone`.
-  - A literal range operand prints without its type label \(`'[1,3)'` for PG's `'[1,3)'::int4range`\).
-  - The same holds for timestamptz literals \(`'2020-01-01'` for PG's `'2020-01-01 00:00:00+00'`\), and PG prints a number
-    multiplying an interval as `'2'::double precision`.
-  - Resume: set TimeSubTime in NewTimeDatum's time\-of\-day callers, parser.ResolveTimeOperator for the error, castLiteralConstText for EXPLAIN.
-  - 2026\-11\-19 \(landed\):
-    - NewTimeOfDayDatum tags every time\-of\-day value with TimeSubTime; the generic renderers print it as time\_out, 24:00:00
-      included. The packed\-tuple round trip now keeps the subtype.
-    - time and timetz with a number, text or boolean operand raise PG's `operator does not exist`.
-    - EXPLAIN prints `'2'::double precision` for a constant interval factor and labels literal range operands.
-    - Fixed on the way: `2::float8 * interval` had been rejected since h1a65; the analyzer now reads numeric cast targets.
-    - to\_json, EXPLAIN over VALUES, CURRENT\_DATE deparse and `'1 day' * 2` are M0149\-0001h1a88.
-    Movement: none — regress runner over all 165 failed cases changed only in known flakes \(75468 → 75467\)
-- [ ] **M0149-0001h1a75 — WRONG RESULTS: time zone arguments on timestamps are mishandled** (filed 2026-11-19 by M0149-0001h1a61; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `'2020-07-01 00:00+00'::timestamptz at time zone 'Asia/Tokyo'` returns `1970-01-01 09:00:00`; PG returns
-    `2020-07-01 09:00:00`. `timestamp at time zone` also loses the date, and so does timezone\(\).
-  - `date_trunc('day', '2020-07-01 12:00+00'::timestamptz, 'asia/tokyo')` ignores the zone: `2020-07-01 00:00:00`, PG
-    `2020-06-30 15:00:00+00`.
-  - `make_timestamptz(2020,7,1,0,0,0,'asia/tokyo')` ignores the zone: `2020-07-01 00:00:00`, PG `2020-06-30 15:00:00+00`.
-  - `AT LOCAL` assumes the session zone is UTC.
-  - 2026\-11\-23 \(found by M0149\-0001h1a81\): the session zone is ignored in three more places.
-    - Under `set timezone='Asia/Tokyo'`, `'2020-01-01 20:00+00'::timestamptz::date` and `date(...)` return
-      `2020-01-01`; PG returns `2020-01-02` \(timestamptz\_date\).
-    - Two\-argument `date_trunc('day', timestamptz)` truncates in UTC and returns a timestamp; PG truncates in the
-      session zone and returns `2020-01-02 00:00:00+09`.
-    - `current_date` and the `'today'`/`'now'` literals already read the local date since h1a81, so
-      `current_date = now()::date` is `f` near midnight.
-  - Resume: the timezone arm of expr.go treats every value as timetz; add timestamp\_zone and timestamptz\_zone, then the
-    zone arguments of date\_trunc and evalMakeTimestamp.
-  > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a75: `AT TIME ZONE` on a timestamp returns a 1970 date
-  > The result differs from PG 18.3 for every timestamp input. Found while comparing zone names in h1a61.
-- [x] **M0149-0001h1a76 — smaller differences in time zone input and listing** (filed 2026-11-19 by M0149-0001h1a61)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `'12:00 asia/tokyo'::timetz` is accepted as `12:00:00+09`; PG raises invalid input syntax because the zone needs a date.
-  - `pg_timezone_names` returns no row for `Asia/Tokyo`.
-  - Resume: parseTimeTZString for the first; the pg\_timezone\_names source for the second.
-  - 2026\-11\-20 \(landed\):
-    - The timetz case was already fixed by M0149\-0001h1a70's DecodeTimeOnly port.
-    - pg\_timezone\_names enumerates the tz database \(pg\_tzenumerate\_next\); pg\_timezone\_abbrevs lists the session zone's
-      abbreviations and then the Default set, as its view does. Names, abbreviations, offsets and DST flags match PG 18.3.
-    - utc\_offset stays in postgres\_verbose: goopg has no IntervalStyle output \(M0149\-0001h1a89\).
-    - Design: docs/design/0100\-0149/0149\-0001h1a51\-timestamptz\-interval.md \(new section\).
-    Movement: none — regress runner over all 165 failed cases changed only in known flakes \(75461 → 75455\); sysviews stays passing
-- [x] **M0149-0001h1a77 — the numeric scale function is missing** (filed 2026-11-19 by M0149-0001h1a62)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select scale(1.50)` raises `function scale does not exist`; PG returns 2 \(numeric\_scale\). min\_scale and trim\_scale exist.
-  - Resume: the trim\_scale and min\_scale arm in internal/executor/expr.go, plus the function's result type.
-  - 2026\-11\-20 \(landed\):
-    - scale\(\) is numeric\_scale, with NULL for NaN and infinity and PG's error for other argument types; scale, min\_scale
-      and trim\_scale have result types in exprType.
-    - Design: docs/design/0100\-0149/0149\-0001h1a62\-numeric\-variance.md \(new section\).
-    Movement: yes — regress runner numeric 925 → 871, numeric\_big 688 → 685
-- [x] **M0149-0001h1a78 — other set\-returning calls nested in an expression** (filed 2026-11-19 by M0149-0001h1a64)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select unnest(array[1,2]) + 1` raises `function unnest does not exist`; PG returns 2 and 3. Only
-    generate\_series is expanded when nested \(isNestedSRFName\).
-  - `select case when generate_series(1,2) > 1 then 'a' else 'b' end` returns rows; PG raises `argument of CASE/WHEN must
-    not return a set`. `coalesce(generate_series(1,2), 0)` likewise returns rows where PG raises an error.
-  - EXPLAIN VERBOSE of `select generate_series(1,2) + 1` prints a ProjectSet with `Output: ?column?`; PG prints a Result
-    over a ProjectSet with the expressions.
-  - Resume: isNestedSRFName and buildSelectSrfProjectSet in internal/optimizer/planner.go; the analyzer for the errors.
-  - 2026\-11\-22 \(landed\):
-    - unnest, regexp\_matches and user SETOF routines nested in an expression expand like generate\_series. Every
-      SRF in one expression gets its own slot, and they run in lockstep: `unnest(array[1,2]) * generate_series(1,3)`
-      is 1, 4, NULL. `abs(unnest(...))` used to return one NULL row, and `(regexp_matches(s, p, 'g'))[1]` one row.
-    - The analyzer raises PG's CASE and COALESCE errors: 42804 for a WHEN that returns a set, and 0A000 at the last
-      SRF otherwise \(transformCaseExpr, transformCoalesceExpr\).
-    - Subscripted targets are named by FigureColname's A\_Indirection arm, so `(array[1,2])[1]` is `array`.
-    - The EXPLAIN shape is split out as M0149\-0001h1a78a. Two gaps found along the way are M0149\-0001h1a78b and
-      M0149\-0001h1a78c.
-    - Design: docs/design/0100\-0149/0118\-0034\-select\-list\-srf\-nested\-in\-expression.md \(new section\).
-    Movement: yes — regress runner tsrf 205 → 197, arrays 1281 → 1277, subselect 852 → 844, jsonb 2484 → 2473 \(same\-list A/B against HEAD; plpgsql moved only in its known nondeterministic block\)
-- [x] **M0149-0001h1a78a — EXPLAIN of a set\-returning call nested in an expression** (filed 2026-11-22 by M0149-0001h1a78)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `explain verbose select generate_series(1,2) + 1`: PG prints `Result (rows=2)` with
-    `Output: ((generate_series(1, 2)) + 1)` over `ProjectSet (rows=2)` with `Output: generate_series(1, 2)`.
-    goopg prints only the ProjectSet, with `rows=1` and `Output: ?column?`. The same applies to unnest.
-  - Resume: srfNeedsResultAbove in internal/executor/operators\_explain.go synthesises the Result only below a
-    Sort; the row estimate for a wrapped SRF is missing in the ProjectSet costing.
-  - 2026\-11\-22 \(landed\):
-    - A SELECT\-list ProjectSet now carries PG's rows and costs \(create\_set\_projection\_path\), and the Result above
-      it carries create\_projection\_path's. That Result is now printed at the top level too.
-    - A Project that returns the ProjectSet's columns unchanged costs nothing, as in PG.
-    - The verbose Output lists, the Sort Key deparse and the `width=0` input Result are split out as
-      M0149\-0001h1a78d.
-    - Design: docs/design/0100\-0149/0118\-0034\-select\-list\-srf\-nested\-in\-expression.md \(new section\).
-    Movement: yes — regress runner tsrf 197 → 193 \(same\-list A/B against HEAD over 20 cases; plpgsql moved only in its known nondeterministic block\)
-- [x] **M0149-0001h1a78d — VERBOSE output for a SELECT\-list ProjectSet** (filed 2026-11-22 by M0149-0001h1a78a)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `explain verbose select generate_series(1,2) + 1`:
-    - PG prints `Output: ((generate_series(1, 2)) + 1)` on the Result and `Output: generate_series(1, 2)` on the ProjectSet.
-    - goopg prints no Output on the Result and `Output: ?column?` on the ProjectSet.
-    - A bare `generate_series(1,2)` prints `Output: generate_series` without its arguments.
-  - The Sort Key over a wrapped column is `?column?`; PG deparses `(((generate_series(1, 2)) % 2))`.
-  - An input Result with no columns prints `width=1`; PG prints `width=0`. This is also true under `select count(*)`.
-  - Resume: explainOutputNames for *optimizer.ProjectSet and the synthesised Result in
-    internal/executor/operators\_explain.go. srfFunctionCallArgs already deparses the FROM\-clause SRF calls.
-  - 2026\-11\-23 \(landed\):
-    - VERBOSE Output of the ProjectSet and of the Result above it follows split\_pathtarget\_at\_srfs, with ruleutils'
-      parentheses. So do pass\-through Sort and Limit Output and the Sort Key over a wrapped column.
-    - formatExprQual deparses array\_construct as `'{..}'::T[]` or `ARRAY[..]`, and array\_subscript as `(x)[i]`.
-    - A display width of 0 is printed for an empty targetlist.
-    - The Values Scan column naming \(`x` vs `"*VALUES*".column1`\) and the stamped Seq Scan width under count\(\*\)
-      are not specific to ProjectSet and stay open; they are recorded in the ledger.
-    - Design: docs/design/0100\-0149/0118\-0034\-select\-list\-srf\-nested\-in\-expression.md \(new section\).
-    Movement: yes — regress runner tsrf 193 → 181, rangefuncs 802 → 796, subselect 844 → 839 \(same\-list A/B against HEAD over 22 cases; plpgsql flaps 1213/1221 on one build\)
-- [x] **M0149-0001h1a78b — arithmetic on an array subscript is rejected** (filed 2026-11-22 by M0149-0001h1a78)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select (array[1,2])[1] + 1` fails with `operator + requires numeric operands`; PG returns 2. The same happens
-    on HEAD before M0149\-0001h1a78.
-  - Resume: the element type that exprType gives an ArraySubscript over an ARRAY constructor.
-  - 2026\-11\-22 \(landed\):
-    - The analyzer types ARRAY\[...\] as the array of its elements' common type \(transformArrayExpr\), not text\[\].
-      A chained subscript over a multidimensional array keeps the element type.
-    - A subscript over a date\[\] yields a date datum read with the session DateStyle, so `d[1] + 1` is date\_pli.
-    - FigureColname drops a cast's array bounds, so the column of `('{1}'::date[])` is named `date`.
-    - Multidimensional subscripts return wrong values; this is filed as M0149\-0001h1a78e \(S2\).
-    - Design: docs/design/0100\-0149/0149\-0001h1a78b\-array\-constructor\-type.md \(new\).
-    Movement: yes — regress runner arrays 1277 → 1271 \(same\-list A/B against HEAD over 23 cases; plpgsql and polymorphism moved only in their known nondeterministic OUT\-parameter block\)
-- [ ] **M0149-0001h1a78e — WRONG RESULTS: subscripts of a multidimensional array** (filed 2026-11-22 by M0149-0001h1a78b; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select ('{{1,2},{3,4}}'::int[])[2][1]` returns `}`; PG returns 3. `(array[array[1,2],array[3,4]])[2]` returns `2}`;
-    PG returns NULL, because a single subscript of a 2\-D array is out of range for the element fetch.
-  - Resume: the array\_subscript arm in internal/executor/expr.go. parseTextArray splits only the top level, and goopg
-    nests `[2][1]` as two subscripts where PG's SubscriptingRef carries both. Fold the chain into one multi\-index fetch
-    in the planner, and return NULL for fewer subscripts than dimensions.
-  > \#\# ESCALATION 2026\-11\-22 \(S2\) — M0149\-0001h1a78e: multidimensional array subscripts return wrong values
-  > Any `a[i][j]` over a 2\-D array returns a fragment of the array text instead of the element. Found while fixing
-  > h1a78b; this is not new, because array literals fail the same way on HEAD.
-- [x] **M0149-0001h1a78c — string\_to\_array is missing** (filed 2026-11-22 by M0149-0001h1a78)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select string_to_array('a,b', ',')` raises `function string_to_array does not exist`; PG returns `{a,b}`
-    \(text\_to\_array, text\_to\_array\_null in varlena.c\). Only the pg\_proc rows exist.
-  - Resume: add the function to the executor's builtin dispatch next to array\_to\_string.
-  - 2026\-11\-23 \(landed\):
-    - string\_to\_array ports split\_text, including NULL\-delimiter character splitting, null\_string and the empty cases.
-    - string\_to\_array and regexp\_split\_to\_array have the result type text\[\].
-    - array output quotes an element spelling NULL.
-    - string\_to\_table is missing; this is filed as M0149\-0001h1a78f.
-    - Design: docs/design/0100\-0149/0149\-0001h1a78b\-array\-constructor\-type.md \(new section\).
-    Movement: yes — regress runner arrays 1271 → 1214 \(same\-list A/B against HEAD over 19 cases, none worse\)
-- [x] **M0149-0001h1a78f — string\_to\_table is missing** (filed 2026-11-23 by M0149-0001h1a78c)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select * from string_to_table('a,b', ',')` raises `table-valued function "string_to_table" not supported`;
-    PG returns two rows \(text\_to\_table, text\_to\_table\_null in varlena.c\). The target\-list form is missing too.
-  - Resume: planTableFuncRangeVar in internal/optimizer/planner.go, next to regexp\_split\_to\_table. Reuse
-    splitTextToArray from internal/executor/expr.go.
-  - 2026\-11\-23 \(landed\):
-    - FROM, bare target\-list and nested string\_to\_table are planned as unnest\(string\_to\_array\(...\)\). EXPLAIN keeps
-      the function name and its prorows of 1000.
-    - `ROWS FROM (string_to_table(...))` is not covered and is recorded in the ledger.
-    - Design: docs/design/0100\-0149/0149\-0001h1a78b\-array\-constructor\-type.md \(new section\).
-    Movement: yes — regress runner arrays 1214 → 1134 \(same\-list A/B against HEAD over 14 cases, none worse\)
-- [x] **M0149-0001h1a79 — sum and avg over interval are rejected** (filed 2026-11-19 by M0149-0001h1a65)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select sum(i), avg(i) from (values ('1 hour'::interval),('2 hours')) v(i)` raises `aggregate sum requires numeric argument
-    in v0`; PG returns `03:00:00` and `01:30:00` \(interval\_sum, interval\_avg\).
-  - Resume: the sum/avg transition in internal/executor/operators\_join\_agg.go.
-  - 2026\-11\-23 \(landed\):
-    - sum and avg take an interval argument, ported from interval\_accum, interval\_sum and interval\_avg.
-      - The finite sum adds with overflow checking. Infinities are counted by sign, and mixed signs raise 22008.
-      - avg divides the finite sum by the finite count with interval\_div.
-      - avg\(interval\) is typed interval in the analyzer, the planner and window functions.
-    - The parallel combine \(interval\_combine\) and the state serialization share the numericSum/floatSpecial fields.
-      Results matched PG under a parallel plan and with a spilling hash aggregate.
-    - interval input overflow returns wrong values; this is filed as M0149\-0001h1a79a \(S2\).
-    - Design: docs/design/0100\-0149/0149\-0001h1a79\-interval\-sum\-avg.md \(new\).
-    Movement: yes — regress runner window 1069 → 1050, interval 586 → 584 \(same\-list A/B against HEAD over 13 cases, none worse\)
-- [ ] **M0149-0001h1a79a — WRONG RESULTS: interval input overflow wraps instead of raising** (filed 2026-11-23 by M0149-0001h1a79; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select interval '2147483647 years 1 decade'` returns `9 years`; PG raises 22008 `interval field value out of range`.
-    The same happens for every `2147483647 years` plus a decade, century or millennium, and for the fractional forms
-    \(`'0.1 millennium 2147483647 months'` returns `-178956870 years -9 mons`\). This is interval.sql's overflow block.
-  - Resume: the interval input parser \(parser.ParseIntervalBody and DecodeInterval's unit scaling\). Port PG's
-    overflow\-checked accumulation \(int64 multiply and add with the 22008 error\) from datetime.c DecodeInterval and
-    AdjustYears/AdjustFractYears.
-  > \#\# ESCALATION 2026\-11\-23 \(S2\) — M0149\-0001h1a79a: interval input overflow returns wrong values
-  > An out\-of\-range interval literal silently wraps to a different interval instead of raising 22008. Found in the
-  > interval.sql regress diff while working on h1a79. It is not caused by that change: HEAD has the same lines.
-- [x] **M0149-0001h1a80 — function scan and small\-table costs differ from PG** (filed 2026-11-19 by M0149-0001h1a66)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `generate_series(now(), now() + '1 day', '1 hour')` costs `0.00..0.25`; PG `0.01..0.26`, because cost\_functionscan
-    charges the argument evaluation as startup cost.
-  - A one\-row table analyzed just after insert shows `Seq Scan ... cost=0.00..0.01`; PG `0.00..1.01` \(one page\).
-  - A Hash Join over two function scans costs `0.33..2.80`, PG `0.23..1.71`.
-  - Resume: DeriveLegacyDisplayCost's GenerateSeries arm in internal/optimizer/plancost.go; then compare the join costs.
-  - 2026\-11\-23 \(landed\):
-    - Function scans follow cost\_functionscan: the call's evaluation is startup cost, and each returned tuple costs
-      cpu\_tuple\_cost plus the quals. This covers the display cost, a Filter over the scan, and the join\-search leaf.
-    - unnest estimates the array length, and a SETOF routine its prorows.
-    - The one\-row table case already matched PG \(`0.00..1.01`\) when re\-measured.
-    - Three divergences that are not specific to function scans are in the ledger: lateral Seq Scan filter cost,
-      `a = b + 1` join selectivity, and the scan width under count\(\*\).
-    - Design: docs/design/0100\-0149/0149\-0001h1a80\-function\-scan\-cost.md \(new\).
-    Movement: yes — regress runner misc\_functions 210 → 207 \(same\-list A/B against HEAD over 18 cases, none worse\)
-- [x] **M0149-0001h1a81 — date/time literals in views, current\-time literals and epoch** (filed 2026-11-19 by M0149-0001h1a68)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - A view keeps its source text and is planned again at each use, so `create view v as select t = '2020-01-01' ...`
-    compares with the zone of the query; PG fixes the instant at CREATE VIEW and pg\_get\_viewdef prints it.
-  - `'now'`, `'today'`, `'tomorrow'` and `'yesterday'` are read at run time and EXPLAIN prints them as written; PG converts them
-    at parse time. goopg's plan cache reuses plans across statements, so converting needs a cache rule first.
-  - `t > 'epoch'` on an indexed timestamptz column stays a filter; PG uses it as an index condition.
-  - Resume: the view definition store \(CREATE VIEW\) for the first; the plan cache key for the second.
-  - 2026\-11\-23 \(landed\):
-    - `today`, `tomorrow`, `yesterday`, `now` \(as a timestamp\) and `current_date` read the session zone's date and
-      wall clock. They used UTC: `'today'::timestamptz` in New York was 19:00 the day before, and in Tokyo a whole
-      day off.
-    - EXPLAIN \(text\) prints current\-time literals as the instant they denote; a literal compared with a date column is
-      typed `::date`.
-    - Evaluation stays at run time, so the plan cache is unaffected.
-    - `t > 'epoch'` was already an index condition when re\-measured.
-    - Views are split out as M0149\-0001h1a81a. Zone gaps in `timestamptz::date` and `date_trunc` were appended to
-      the S2 M0149\-0001h1a75.
-    - Design: docs/design/0100\-0149/0149\-0001h1a68\-datetime\-literals\-at\-plan\-time.md \(new section\).
-    Movement: yes — regress runner timestamptz 343 → 341 \(same\-list A/B against HEAD over 14 cases, none worse\)
-- [x] **M0149-0001h1a81a — date/time literals in a view follow the querying session's zone** (filed 2026-11-23 by M0149-0001h1a81)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `create view v as select t = '2020-01-01 00:00' as m from tz1` is created under UTC. Selected under
-    `set timezone='Asia/Tokyo'` it returns `f` for the 00:00 UTC row; PG returns `t`, because the literal became a Const
-    at CREATE VIEW.
-  - pg\_get\_viewdef prints the stored source text. PG prints the deparsed query with
-    `'2020-01-01 00:00:00+00'::timestamp with time zone`.
-  - Resume: CREATE VIEW in internal/executor. Store the canonicalized literals \(canonicalizeDateTimeLiterals under the
-    creating session's settings\) in the view definition, or record the creation\-time TimeZone and DateStyle and plan
-    view bodies with them, the way PREPARE does \(PreparedLiterals\).
-  - 2026\-11\-23 \(landed\):
-    - CREATE VIEW rewrites the stored view text. Each date/time literal is replaced by its value read under the
-      creating session's TimeZone and DateStyle, printed in ISO style \(`bindViewDateTimeLiterals`\). The view then
-      answers the same in any zone or DateStyle, and the binding survives a restart.
-    - pg\_get\_viewdef prints the bound literal but not PG's deparsed query or cast.
-    - After a restart, pg\_get\_viewdef returns the raw pg\_rewrite node tree, on HEAD as well; this is filed as
-      M0149\-0001h1a81b \(S2\).
-    - Design: docs/design/0100\-0149/0149\-0001h1a68\-datetime\-literals\-at\-plan\-time.md \(new section\).
-    Movement: none — regress runner same\-list A/B over 12 view and date cases unchanged; probes match PG under UTC,
-    Asia/Tokyo, America/New\_York and German DMY
-- [ ] **M0149-0001h1a81b — WRONG RESULTS: pg\_get\_viewdef returns the rule's node tree after a restart** (filed 2026-11-23 by M0149-0001h1a81a; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Steps: `create view v as select t + 1 as m from tz3`, restart the server, then `select pg_get_viewdef('v')`. It returns
-    `({QUERY :commandType 1 ...})`, the pg\_rewrite ev\_action, and not the view's SQL. pg\_dump of any view breaks after
-    a restart.
-  - Resume: internal/initdb/catalog\_heap\_reload.go sets `tbl.ViewDef = r.evAction`. Keep the SQL text somewhere
-    durable, or deparse the node tree as ruleutils does, and have pg\_get\_viewdef use it.
-  > \#\# ESCALATION 2026\-11\-23 \(S2\) — M0149\-0001h1a81b: pg\_get\_viewdef returns a node tree after restart
-  > Every view's definition is unreadable through pg\_get\_viewdef \(and pg\_dump\) after a server restart. Found while
-  > checking that h1a81a's literal binding persists. HEAD behaves the same.
-- [x] **M0149-0001h1a82 — the timezone\_abbreviations setting is ignored** (filed 2026-11-19 by M0149-0001h1a70)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Date/time input always reads abbreviations from the Default set; PG loads the file the setting names
-    \(load\_tzoffsets, share/timezonesets\), and `SET timezone_abbreviations = 'India'` changes what `IST` means.
-  - pg\_timezone\_abbrevs should list the active set.
-  - Resume: defaultZoneAbbrevs in internal/utils/adt/datetime; a loader for share/timezonesets and the GUC hook.
-  - 2026\-11\-23 \(landed\):
-    - The Default, Australia and India sets are embedded and parsed by a ParseTzFile port.
-      - Date/time input, the plan\-time literal canonicalizer \(part of the plan cache key\), PREPARE and
-        pg\_timezone\_abbrevs all use the set the setting names.
-      - An unknown or dotted name is rejected with 22023.
-    - Probes match PG: IST under India, EST and CST under Australia, timetz input.
-    - pg\_timezone\_abbrevs' utc\_offset formatting remains M0149\-0001h1a89.
-    - Design: docs/design/0100\-0149/0149\-0001h1a82\-timezone\-abbreviations.md \(new\).
-    Movement: none — regress runner same\-list A/B over 9 date/time and GUC cases unchanged \(sysviews stays PASS\)
-- [x] **M0149-0001h1a83 — a string cast to bit\(n\) or varbit\(n\) raises instead of padding** (filed 2026-11-19 by M0149-0001h1a71)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select '10'::bit(4)` and `bit(4) '10'` raise `bit string length 2 does not match type bit(4)`; PG returns `1000`.
-    `'111'::varbit(2)` raises where PG returns `11`. coerce\_type reads an unknown literal with typmod \-1 and then applies
-    the explicit length coercion \(bit\(\), varbit\(\) with isExplicit\).
-  - Resume: bitStringCast in internal/executor/expr.go, for a StringConst operand.
-  - 2026\-11\-23 \(landed\):
-    - An explicit cast with a typmod from a string \(literal, typed literal or text column\) is read with typmod \-1 and
-      then padded or truncated \(bit\(\)/varbit\(\) with isExplicit\). Assignment keeps the length errors.
-    - An invalid\-digit error points at the literal, as in PG.
-    - The pin in TestBitTextPrefixInsert expected `'B01'::bit(4)` to raise. PG stores `0100`, so it now checks the
-      assignment form.
-    - Design: docs/design/0100\-0149/0149\-0001h1a1\-bit\-string\-operators.md \(new section\).
-    Movement: none — regress runner same\-list A/B over 6 cases unchanged \(bit 27 → 27\); probes match PG
-- [ ] **M0149-0001h1a84 — WRONG RESULTS: RETURNING ctid is NULL and RETURNING xmin is rejected** (filed 2026-11-19 by M0149-0001h1a71; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `insert into t values (1) returning ctid` returns NULL; PG returns `(0,1)`. The same in PL/pgSQL `RETURNING ctid INTO`.
-    `returning xmin` raises `column "xmin" does not exist`.
-  - brin.sql's `LOOP INSERT ... RETURNING ctid INTO curtid; EXIT WHEN curtid > tid '(2, 0)'` never ends once the tid literal
-    parses, so the `tid` typed literal waits for this \(M0149\-0001h1a85\).
-  - Resume: the RETURNING projection of Insert/Update/Delete in internal/executor; system columns of the new tuple.
-  > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a84: RETURNING ctid returns NULL
-  > The result differs from PG 18.3 for every INSERT. Found while testing typed literals in h1a71.
-- [x] **M0149-0001h1a85 — remaining typed literal forms** (filed 2026-11-19 by M0149-0001h1a71)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - User\-defined and unknown types \(`mood 'happy'`, `nosuchtype 'x'` → PG `type "nosuchtype" does not exist`\), `nchar`,
-    `national character` and `tid` are not folded; `schema.type 'x'` only for pg\_catalog.
-  - A general `IDENT Sconst` fold must not capture FDW option lists \(`OPTIONS (host 'x')`\); gram.y separates them by context.
-  - Resume: peekTypedLitForm in internal/parser/adapter.go; tid after M0149\-0001h1a84.
-  - 2026\-11\-23 \(landed\):
-    - `mood 'happy'` is a grammar rule \(IDENT SCONST, gram.y func\_name Sconst\); option lists are untouched and there
-      are still 60 conflicts.
-    - `schema.type 'x'` is folded by the lexer for any schema; `nchar 'x'` and `national character 'x'` are bpchar.
-    - An unknown type name raises 42704 at the type name, through analyzer.TypeNameExists \(the regtype resolver\).
-    - Goldens: 3 new statements; `nchar 'c'` flipped from rejected to accepted, which PG 18.3 accepts.
-    - The remaining `tid 'x'` and `'x'::nosuchtype` are split out as M0149\-0001h1a85a.
-    - Design: docs/design/0100\-0149/0149\-0001h1a71\-typed\-literals.md \(new section\).
-    Movement: none — regress runner same\-list A/B over 15 cases unchanged; probes match PG
-- [x] **M0149-0001h1a85a — `tid 'x'` and a cast to an unknown type** (filed 2026-11-23 by M0149-0001h1a85)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select 'x'::nosuchtype` returns `x`; PG raises 42704 `type "nosuchtype" does not exist` at the type name.
-    analyzer.TypeNameExists already checks typed literals; extend it to every CastExpr target. First confirm that
-    the regtype resolver knows every name goopg accepts as a cast target, including the SQL aliases.
-  - `tid '(0,1)'` is not folded; this waits for M0149\-0001h1a84.
-  - 2026\-11\-23 \(partial, still open\):
-    - The typed\-literal check \(h1a85\) refused types that the resolver cannot see; it is fixed for three cases.
-      - A type in a schema reached only through search\_path is accepted: the analyzer has no session, so an
-        unqualified user type of that name in any schema passes.
-      - Array spellings check their element type.
-      - `float` and `dec` are accepted as SQL aliases.
-    - `::` casts now record the type name's position \(`typePos`, stripped from the goldens like `pos`\).
-    - Checking every cast target was tried and reverted: the same\-list A/B regressed domain 400 → 404, copy2
-      249 → 253 and subselect 839 → 844, with false 42704 errors on valid casts.
-    - The resolver \(regtype input plus userTypeOIDForName\) misses:
-      - a domain over an array \(`create domain orderedpair as int[2] ...`; `array[1,2]::orderedpair` then
-        fails\);
-      - the information\_schema domains \(`'1'::information_schema.sql_identifier`\);
-      - whatever copy2 casts to, which is not yet diagnosed.
-    - Resume: make `'orderedpair'::regtype` and `'information_schema.sql_identifier'::regtype` resolve, and diagnose
-      copy2's delta in tmp/h1a78/rd15\-new/copy2.diff. Then widen the check in the analyzer's CastExpr arm \(drop
-      `x.IsTypedLiteral() &&`\) and repeat the 60\-case A/B.
-  - 2026\-11\-23 \(done\): every cast target is checked, and `'x'::nosuchtype` is 42704 at the type name.
-    - Array bounds parse in type names \(`int[2]`\); the Makefile conflict count is 61.
-    - The information\_schema domains resolve through regtype.
-    - The copy2 delta was the COPY FREEZE vistest block, not a cast.
-    - The 56\-case same\-list A/B \(tmp/h1a78/ab60.txt\) moved two cases. plpgsql went 1221 → 1213 \(flaky\).
-      multirangetypes went 1830 → 1834: `varbitmultirange` comes from rangetypes.sql, which is not in the list,
-      so the new error is PG's. With the type created, the query matches PG.
-    - The `tid` literal moves to M0149\-0001h1a84; follow\-ups are in M0149\-0001h1a85b.
-- [ ] **M0149-0001h1a85b — casts to information_schema domains and the `int[][]` column name** (filed 2026-11-23 by M0149-0001h1a85a)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Casts to the information\_schema domains evaluate as text.
-    - PG: `pg_typeof('1'::information_schema.cardinal_number)` is cardinal\_number, and the value is right\-aligned
-      as an integer.
-    - goopg: text.
-  - `select '{{1}}'::int[][]` names its column `int[]`; PG names it `int4` \(FigureColname takes the last name
-    component\). A single `[]` is already right.
-  - Resume: the CastExpr evaluator's domain lookup \(information\_schema OIDs are in
-    internal/catalog/information\_schema\_types.go\); systemTypeColname in internal/parser/figurecolname.go.
-  - 2026\-11\-23 \(partial, still open\):
-    - The `int[][]` column name is fixed. The label came from the planner's castTargetLabel, which stripped one `[]`;
-      the parser's systemTypeColname was already right.
-    - Still open: casts to the information\_schema domains.
-      - PG evaluates them as domains: the base type's input plus the CHECK. `'-1'::cardinal_number` and
-        `'maybe'::yes_or_no` fail the check; time\_stamp is timestamptz.
-      - goopg has no built\-in domain objects. User domains live in catalog.Domain, and the cast evaluator looks
-        them up by name \(expr.go LookupDomain, domainCastWithTypmod\).
-      - Resume: register the five domains \(base types and CHECKs from information\_schema.sql\) where both the
-        cast evaluator and exprType see them. Keep them out of the user\-domain pg\_type/pg\_dump output: they
-        already have bootstrap pg\_type rows.
-- [ ] **M0149-0001h1a86 — remaining range type behaviour** (filed 2026-11-19 by M0149-0001h1a72)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `numrange(1.50, 2) = numrange(1.5, 2)` is false; PG compares bounds with the subtype \(range\_eq\).
-  - `order by` over a range column sorts the text: `[1,20)` after `[1,3)`; PG sorts by range\_cmp.
-  - isempty, lower\_inc, upper\_inf, range\_merge and the rest of the range functions do not exist.
-  - Operators over user\-defined range types and multiranges are not resolved.
-  - Resume: range\_ops.go in internal/executor; the sort comparator for range types; rangeOpCall for catalog range types.
-- [ ] **M0149-0001h1a87 — money locale gaps outside casts and output** (filed 2026-11-19 by M0149-0001h1a73)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - COPY text input and output and array input of money use the C locale; PG uses cash\_in and cash\_out under lc\_monetary.
-  - `money::numeric` divides by 100 whatever frac\_digits is \(cash\_numeric uses the locale's scale\).
-  - Locale strings in a codeset other than the database encoding are not converted \(PGLC\_localeconv's db\_encoding\_convert\),
-    and PG's warning for an undeterminable codeset is not raised.
-  - `select -1234.56::money` returns a value; PG applies the cast first and raises `operator does not exist: - money`.
-  - Resume: datumToCopyText and copyTextToDatum need the session's lc\_monetary; the money to numeric cast; doNegate in the parser.
-- [ ] **M0149-0001h1a88 — to\_json and remaining EXPLAIN spellings** (filed 2026-11-19 by M0149-0001h1a74)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select to_json('10:00'::time)` raises `function to_json does not exist`; PG returns `"10:00:00"` \(to\_json, json.c\).
-  - `explain (verbose) select '10:00'::time + i from (values ('1 hour'::interval)) v(i)` prints `Output: i`; PG pulls the
-    VALUES up and prints the folded constant. `CURRENT_DATE` deparses as `current_date()`.
-  - `select '1 day' * 2` raises `operator * requires integer operands`; PG reads the literal as an integer and raises
-    `invalid input syntax for type integer`.
-  - Resume: the json function table in internal/executor; VALUES pull\-up in the planner; the SQLValueFunction deparse.
-- [ ] **M0149-0001h1a89 — IntervalStyle is ignored** (filed 2026-11-20 by M0149-0001h1a76)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `set intervalstyle = postgres_verbose; select '05:30:00'::interval` prints `05:30:00`; PG prints `@ 5 hours 30 mins`.
-    sql\_standard and iso\_8601 are ignored too. pg\_regress and goopg's regress runner set postgres\_verbose, so every
-    interval in the regress output follows the wrong style.
-  - The timezone views pre\-render utc\_offset in postgres\_verbose to keep sysviews passing; once this lands they should
-    emit interval values.
-  - Resume: EncodeInterval's four styles in internal/utils/adt/datetime/interval\_format.go, read from the session in the
-    wire output and the text casts.
-- [ ] **M0149-0001h1a52 — btree indexes on timestamp and date arrays fail to build** (filed 2026-11-18 by M0149-0001h1a48c)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `create table a(x timestamp[]); insert ...; create index on a(x)` raises `column "x" is not a timestamp at runtime`;
-    `date[]` raises the matching error. PG builds both with array\_ops.
-  - Resume: the scalar arms of the key encoder in operators\_ddl.go are reached for array columns; compare btree\_array\_key.go.
-- [ ] **M0149-0001h1a50 — hash partitioning on date, timestamp and other non\-int4, non\-text keys does not use PG's hash** (filed 2026-11-18 by M0149-0001h1a48b)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - computeHashPartitionRowHash hashes the low 32 bits of a value for every type it does not list. PG calls the type's
-    extended hash function \(hashint8extended for timestamp, hashint4extended for date, and so on\), so a row lands in
-    a different partition from PG's, which breaks physical compatibility.
-  - Changing it moves rows between partitions, so a cluster with such tables needs a rewrite or a compatibility rule.
-  - Resume: internal/executor/hash\_partition.go, then satisfies\_hash\_partition and partition pruning.
-- [ ] **M0149-0001h1a49 — WRONG RESULTS: `AT TIME ZONE '+05'` on timetz uses the opposite sign** (filed 2026-11-18 by M0149-0001h1a48; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select '10:00+01'::timetz at time zone '+05'` returns `14:00:00+05`; PG 18.3 returns `04:00:00\-05`, because a
-    POSIX zone string counts hours west of Greenwich.
-  - Resume: parseTimezoneOffsetString's callers in the timezone\(\) arm of expr.go; compare the timestamptz path.
-  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a49: `AT TIME ZONE` with a numeric zone string gives a different time
-  > The result differs from PG 18.3. Found while checking the timetz arithmetic in h1a48a.
-- [ ] **M0149-0001h1a46 — WRONG RESULTS: array elements and CREATE TABLE AS columns ignore their typmod** (filed 2026-11-18 by M0149-0001h1a39; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `create table t(a varchar(5)[]); insert into t values ('{123456}')` succeeds; PG raises value too long. A
-    `d5[]` column behaves the same.
-  - `create table c as select 'abc'::varchar(5) a, 1.26::numeric(4,1) b`, then inserting `'123456'` into a and
-    1.26 into b: goopg accepts and stores them unchanged; PG raises and rounds to 1.3.
-  - Resume: encodeArrayValuePGCtx for element typmods; execCreateTableAs for the column Args.
-  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a46: declared lengths are not enforced for arrays and CREATE TABLE AS
-  > Over\-long values are stored. Found while testing domain typmods.
-- [ ] **M0149-0001h1a47 — remaining domain differences from PG 18.3** (filed 2026-11-18 by M0149-0001h1a39)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - A cast to a domain over time or timestamp prints as a timestamp with six fractional digits
-    \(`'00:00:01.26'::dtm` is `1970-01-01 00:00:01.300000`, PG `00:00:01.3`\): the output formatter sees the domain
-    name, not the base type.
-  - `length('a'::dc)` for a `char(3)` domain is 3; PG returns 1.
-  - On INSERT the domain's CHECK runs before the typmod, so an over\-long value reports the check; PG reports
-    value too long.
-  - `format_type(oid, typtypmod)` of a domain prints `dn`; PG prints `dn(262149)`.
-  - Resume: exprType for casts to domains needs the catalog; operators\_fk.go's domain check runs before encoding.
-- [ ] **M0149-0001h1a40 — RowDescription sends table OID 0 and column 0 for every field** (filed 2026-11-18 by M0149-0001h1a38)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG sends resorigtbl and resorigcol for a column that is a plain reference to a table column
-    \(printtup.c; set by markTargetListOrigins, parse\_target.c\). libpq exposes them as PQftable and PQftablecol.
-  - Resume: record the origin on optimizer.SchemaColumn where the target list is built, carry it through
-    subqueries and views as markTargetListOrigin does, and fill FieldDescription in wireFieldDescription.
-- [ ] **M0149-0001h1a41 — result types and labels that still differ from PG 18.3** (filed 2026-11-18 by M0149-0001h1a38)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Types: `select wt from wt` is record \(PG: the rowtype\); a `wdom[]` column is `integer[]`; `current_user`
-    and `current_schema()` are text \(name\); `generate_series(1,1)` is bigint \(integer\); `abs(numeric)` is
-    bigint; `max(varchar)` and `nullif(varchar, ...)` are varchar \(text\); `now()` is M0146\-0163.
-  - Catalog stubs: pg\_proc.proname and provolatile are text, pg\_attribute.attoptions, attfdwoptions and
-    attmissingval are text; other catalogs have similar gaps.
-  - Typmod: UNION with differing branch typmods keeps the left one \(PG \-1\); `array[vc]` and `array[nu]` drop
-    the element typmod \(PG keeps it\).
-  - Labels: `case when true then vc end` is named vc \(PG case\); `vc collate "C"` is `?column?` \(PG vc\).
-  - `order by` and `distinct` on a void column succeed; PG raises 42883.
-  - Resume: optimizer exprType and targetMeta \(compare parser.figureColnameInternal\); the catalog stub schemas.
-- [ ] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select trim('a')` and `select trim(ch) from t` fail with `syntax error at or near ")"`; `trim(both from 'a')`
-    works. PG accepts both \(gram.y func\_expr\_common\_subexpr, trim\_list\) and maps the first to btrim.
-  - Read docs/design/not\_ralph/06\-goyacc\-parser\-playbook.md before changing the grammar.
-- [ ] **M0149-0001h1a43 — WRONG RESULTS: timestamp plus or minus an interval: a cast operand is rejected and the result prints `.000000`** (filed 2026-11-18 by M0149-0001h1a38; S2)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - On a timestamp column: `ts + '1 s'::interval` and `ts - '1 s'::interval` fail with `operator + requires numeric
-    operands`; PG returns the timestamp.
-  - `ts + interval '1 s'` returns `2020-01-01 00:00:01.000000`; PG prints `2020-01-01 00:00:01`.
-  - Resume: the analyzer's BinaryOp operand check for a CastExpr to interval, and the result's output formatter.
-  - `date\_trunc('hour', ts)` also prints `.000000`, so the formatter problem is wider than interval arithmetic: the result column's type is not timestamp there.
-  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a43: timestamp arithmetic prints a different value text
-  > Valid queries fail, and a result row differs from PG's output.
-- [ ] **M0149-0001h1a44 — regress polymorphism and plpgsql vary between runs on one build: `column "x" does not exist`** (filed 2026-11-18 by M0149-0001h1a38)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - `select x, pg_typeof(x), y, pg_typeof(y) from polyf(11, array[1, 2], 42, 34.5)`, where polyf has polymorphic
-    OUT parameters, sometimes fails. Four isolated runs of polymorphism on HEAD gave 683, 683, 683 and 677.
-  - Resume: reproduce in a loop and look for map iteration in the resolution of a function's OUT columns.
-- [x] **M0149-0001h1a12 — `'name'::regrole` returned the text unresolved; to\_regrole and the other to\_reg\* functions did not exist; `col::a::b` was labelled with the type name** \(filed 2026-11-17 by M0149-0001h1a9, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG:
-    - regproc.c regrolein and to\_regclass / to\_regtype / to\_regrole /
-      to\_regcollation / to\_regproc / to\_regprocedure, which use a soft
-      error context: NULL for a missing object and \(PG 16\+\) for bad
-      syntax;
-    - parse\_target.c FigureColnameInternal T\_TypeCast: an argument's
-      column or function name survives the cast chain.
-  - Landed:
-    - the CastExpr evaluator routes string → regrole through
-      regIdentifierInput \(42704 / 42602 / '\-' / numeric OID\);
-    - the to\_reg\* family in evalFuncCall, with result types in exprType;
-    - targetMeta looks through nested casts for a named base.
-  - Tests: TestRegroleInput, TestCastChainColumnName.
-  - Regress A/B vs HEAD over 29 cases: privileges 576→553, regproc
-    288→197, update 274→267, constraints 17→16, insert 254→253 \(inventory
-    updated\); the other 24 unchanged.
-  Movement: regress privileges 576→553, regproc 288→197, update 274→267, constraints 17→16, insert 254→253
-- [x] **M0149-0001h1a13 — `'pg_catalog'::regnamespace`, the reg\* function-call forms, to\_regtypemod / to\_regnamespace, and builtin names in regprocin / regprocedurein** \(filed 2026-11-17 by M0149-0001h1a12, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG:
-    - regproc.c regnamespacein, regprocin \(42725 when the name is not
-      unique\), regprocedurein \(exact signature\) and regcollationin;
-    - to\_regtypemod and to\_regnamespace; pg\_input\_is\_valid /
-      pg\_input\_error\_info over the reg types.
-  - Landed:
-    - reg\_identifier.go: a regnamespace arm \(3F000 / 42602\) and output;
-      regproc / regprocedure fall back to the full pg\_proc seed; a
-      pg\_catalog-qualified seeded collation resolves; a regtype input with
-      a typmod clause resolves the base type;
-    - the regproc / regprocedure cast shares regIdentifierInput with the
-      function form; regclass\(\) / regtype\(\) / regnamespace\(\) / regrole\(\)
-      / regcollation\(\) calls exist;
-    - to\_regtypemod and to\_regnamespace; soft-error arms for the reg types.
-  - Tests: TestRegnamespaceAndRegprocInput.
-  - Regress A/B vs HEAD over 13 cases: regproc 197→72, misc\_sanity 15→7
-    \(inventory updated\); type\_sanity and misc\_sanity now run queries that
-    errored before and show catalog-seed gaps \(ledger row\); the other 11
-    unchanged.
-  Movement: regress regproc 197→72, misc_sanity 15→7
-- [x] **M0149-0001h1a14 — regoper / regoperator inputs and to\_regoper / to\_regoperator over the full pg\_operator seed; regprocedurein syntax errors** \(filed 2026-11-17 by M0149-0001h1a13, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: regproc.c regoperin \(parseNumericOid, OpernameGetCandidates,
-    42883 / 42725\), regoperatorin \(parseNameAndArgTypes with NONE, 42P02
-    missing argument, 54023 too many arguments, OpernameGetOprid\),
-    regoperout / regoperatorout \(format\_operator\).
-  - Landed:
-    - catalog: name / OID indexes over PGOperatorAllEntries and
-      InMemory.UserOperatorsByName;
-    - executor regoper\_input.go: regoperIn / regoperatorIn /
-      regParseNameAndArgTypes / regoperOut / regoperatorOut, reached from
-      regIdentifierInput, the CastExpr arm \(its curated-table copy is
-      gone\), the regoper\(\) / regoperator\(\) / to\_regoper\(\) /
-      to\_regoperator\(\) forms, the soft-error arms and regOutShared;
-    - isRegIdentifierTypeName now includes regnamespace / regoper /
-      regoperator, so column coercion and COPY agree with the cast;
-    - regprocedurein reports parseNameAndArgTypes' 22P02 syntax errors.
-  - Tests: TestRegoperInputOutput; TestRegInputSyntaxErrors corrected to the
-    oracle's 22P02 for an unterminated quoted regprocedure name.
-  - Design: docs/design/0100-0149/m0149-0001h1a14-reg-type-input-port.md.
-  - Regress A/B vs HEAD over 14 cases: regproc 72→14 \(inventory
-    updated\); the other 13 unchanged \(psql table-size jitter only\).
-  Movement: regress regproc 72→14
-- [x] **M0149-0001h1a15 — pg\_type typmodin / typmodout / typanalyze \(and typcollation, record's typarray, time\_stamp's typdefault\) match a PG 18.3 initdb; user arrays carry array\_typanalyze / array\_subscript\_handler** \(filed 2026-11-17 by M0149-0001h1a13's type\_sanity exposure, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: genbki assigns array\_typanalyze and the element's typmod I/O to
-    every array type; typecmds.c DefineRange / DefineDomain / DefineEnum and
-    heap.c AddNewRelationType choose typanalyze / typsubscript per kind.
-  - Landed:
-    - scripts/gen-pg-type-support-procs.py →
-      internal/initdb/pg\_type\_support\_generated.go \(621 rows\); pgTypeRow
-      reads it — every pg\_type column for OID < 16384 now equals the
-      oracle;
-    - user array rows: typanalyze 3816, typsubscript 6179; range 3916,
-      multirange 4242; a domain copies its base's \(domainTypanalyze /
-      domainTypsubscript\).
-  - Tests: TestPgTypeRowSupportProcsMatchInitdb,
-    TestUserPGTypeRowSupportProcs; TestPgTypeRowCanonicalTypcollation
-    extended with the four newly collatable types.
-  - Design: docs/design/0100-0149/0106-0010-step3da-pg-type-io-regproc-oids.md
-    \(follow-up section\).
-  - Regress A/B vs HEAD: type\_sanity 75→62 \(inventory 82→62\),
-    create\_type 115→112; domain, rangetypes, multirangetypes, enum,
-    oidjoins, arrays, opr\_sanity, misc\_sanity, psql, alter\_table,
-    regproc unchanged.
-  Movement: regress type_sanity 82→62, create_type 115→112
-- [x] **M0149-0001h1a16 — pg\_class.relam follows RELKIND\_HAS\_TABLE\_AM: TOAST rows carry heap, views / partitioned tables / composite / foreign rows InvalidOid** \(filed 2026-11-17 by M0149-0001h1a15's type\_sanity residue, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: pg\_class.h RELKIND\_HAS\_TABLE\_AM \(r, t, m\); heap\_create gives
-    every other relkind relam = InvalidOid unless an explicit ACCESS METHOD
-    is set on a partitioned table.
-  - Landed: the virtual pg\_class builder \(catalog\) and relamFor
-    \(executor heap rows\) share the rule; the virtual TOAST rows say 2.
-  - Tests: TestPgClassRelamFollowsRelkindHasTableAM; the pg\_amcheck and
-    pg\_dump testport families pass with TOAST rows now heap-verified.
-  - Regress A/B vs HEAD over 13 cases: type\_sanity 59→56 \(inventory
-    62→56\), create\_am 148→145; the other 11 unchanged \(psql: a view's
-    access-method column now blank, as in PG\).
-  Movement: regress type_sanity 62→56, create_am 148→145
-- [x] **M0149-0001h1a17 — `<oid>::regproc::oid` \(and every reg\* type\) returns the OID instead of oidin's 22P02 on the rendered name** \(found 2026-11-17 by the pg\_proc column-diff probe, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: pg\_cast reg\* → oid / int is binary-coercible \(castmethod 'b'\);
-    `prosupport::oid` on a '\-' regproc is 0.
-  - Landed: evalCastTyped resolves a reg\*-typed datum that the
-    `<oid>::reg*` arm already rendered as a name back through
-    regIdentifierInput before an oid / int4 / int8 cast.
-  - Tests: TestRegCastBackToOid.
-  - Regress A/B vs HEAD over 13 cases: no movement \(those cases fail
-    earlier; alter\_generic +1 is its known owner-order flake\).
-  Movement: none \(correctness: `0::regproc::oid` errored\)
-- [x] **M0149-0001h1a18 — serve the full pg\_proc \(3413 builtin rows\) instead of the 45-row curated list** \(filed 2026-11-17 by M0149-0001h1a17, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Finding: `select count\(\*\) from pg_proc` is 45 on goopg vs 3413 on
-    PG 18.3 \(oid < 16384\); `now` \(1299\) is absent, so every
-    opr\_sanity / type\_sanity / oidjoins / psql \\df query over builtins
-    diverges. Ledger row 2026-11-17 M0149-0001h1a "virtual pg\_proc gains
-    the 13 lo\_\* functions".
-  - Resume: internal/initdb/pg\_proc\_view.go registerPgProcView rowsFor —
-    render every pgProcInitialEntries / PGProcAllEntries row with the PG
-    column values \(capture a column diff vs a scratch PG initdb, as
-    M0149-0001h1a15 did for pg\_type\); then A/B opr\_sanity, type\_sanity,
-    oidjoins, psql, pg\_dump testport.
-  - Landed:
-    - scripts/gen-pg-proc-view-rows.py →
-      internal/initdb/pg\_proc\_view\_rows\_generated.go \(3413 rows in the
-      view's column order; NULL as catalog.VirtualNull\); rowsFor serves
-      them, then user routines; the curated builtinProcs stubs, the
-      catalog.BuiltinProcs\(\) block and the lo\_\* block are gone;
-    - a column-wise diff of the view vs the :5545 oracle is empty.
-  - Tests: the pg\_proc view tests now compare built-in rows with the
-    generated table and keep the user-routine expectations.
-  - Design: docs/design/0000-0049/0015-0002-pg-proc-catalog-and-routine-registry.md
-    \(follow-up\).
-  - Regress A/B vs HEAD over 23 cases: opr\_sanity 705→360 \(inventory
-    717→369\), type\_sanity 56→41, psql 739→608, plpgsql 1221→1208 \(flaky
-    case, inventory not updated\); polymorphism equal when run alone on
-    fresh servers \(683 both\); the rest unchanged.
-  Movement: regress opr_sanity 717→369, type_sanity 56→41, psql 739→608
-- [x] **M0149-0001h1a19 — the virtual pg\_operator serves all 799 pg\_operator.dat rows; regprocout qualifies an overloaded built-in name** \(filed 2026-11-17 by M0149-0001h1a18's catalog census, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: pg\_operator holds every built-in operator; oprcode / oprrest /
-    oprjoin are regproc; regprocout schema-qualifies a name regprocin would
-    not resolve uniquely.
-  - Landed: seedOperatorViewRows \(PGOperatorAllEntries\) leads the view;
-    the three function columns are regproc-typed; RegOut's regproc arm
-    qualifies an overloaded built-in. A column-wise diff of pg\_operator and
-    of pg\_type's regproc columns vs the :5545 oracle is empty.
-  - Tests: TestPgOperatorViewServesSeed,
-    TestRegprocOutQualifiesOverloadedBuiltin; pgOperatorVirtualRows \(test
-    helper\) skips the seed rows.
-  - Design: docs/design/0100-0149/m0149-0001h1a19-builtin-catalog-views.md
-    \(new; lists the catalogs still empty\).
-  - Regress A/B vs HEAD over 18 cases: opr\_sanity 360→306 \(inventory
-    369→315\), psql 608→601, alter\_operator 55→47; the other 15 unchanged.
-  Movement: regress opr_sanity 369→315, psql 608→601, alter_operator 55→47
-- [x] **M0149-0001h1a20 — serve the built-in rows of pg\_amop / pg\_amproc / pg\_opclass / pg\_opfamily / pg\_cast \(all empty on goopg\)** \(filed 2026-11-17 by M0149-0001h1a19, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Finding: goopg 0 rows each vs PG 945 / 714 / 177 / 146 / 235; the
-    remaining opr\_sanity lines are mostly these cross-checks. Full list in
-    the h1a19 design doc.
-  - Resume: internal/catalog/catalog.go pg\_amop / pg\_amproc / pg\_opclass
-    / pg\_opfamily / pg\_cast VirtualRows — lead with initdb-captured rows
-    \(the gen-pg-proc-view-rows.py pattern, or the initdb seed tables
-    pg\_amop\_oids\_generated.go et al.\); column-diff vs :5545; A/B
-    opr\_sanity, alter\_generic, create\_operator, pg\_dump testport.
-  - Landed: scripts/gen-pg-catalog-seed-rows.py →
-    internal/catalog/pg\_catalog\_seed\_rows\_generated.go; each view leads
-    with its seed rows; pg\_opclass's range-subtype special case is
-    subsumed. Column-wise diffs of all five vs :5545 are empty.
-  - Tests: TestBuiltinCatalogViewsServeSeed; the executor test helpers
-    skip the seed via catalog.SeedPg\*RowCount\(\).
-  - Design: m0149-0001h1a19-builtin-catalog-views.md updated.
-  - Regress A/B vs HEAD over 18 cases: opr\_sanity 313→155 \(inventory
-    315→155\), psql 601→511; the other 16 unchanged.
-  Movement: regress opr_sanity 315→155, psql 601→511
-- [x] **M0149-0001h1a21 — format\_type / regtypeout render many built-in types as ??? or a bare OID \(jsonb, anyrange, anyelement, int4range\)** \(filed 2026-11-17 by M0149-0001h1a20, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Finding: psql \\dAo prints `@>\(3802,3802\)` for `@>\(jsonb,jsonb\)`,
-    \\dAc prints `???` for anyrange; formatTypeOID is a hand list and
-    RegtypeName misses most built-ins.
-  - Resume: make the pg\_type seed \(internal/initdb pgTypeInitialEntries /
-    pg\_type\_seed\_data.go\) reachable from the executor \(move the
-    name/category table to the catalog package\) and port
-    format\_type\_extended \(utils/adt/format\_type.c\) over it, sharing
-    it with regtypeout; A/B psql, opr\_sanity, type\_sanity.
-  - Landed: gen-pg-catalog-seed-rows.py also captures format\_type\(oid,
-    NULL\) for the 473 pg\_catalog types \(builtinFormatTypeNames\);
-    catalog.BuiltinFormatTypeName is oidToBuiltinTypeName's first lookup
-    \(every ::regtype path\) and formatTypeOID's untypmodded fallback.
-    `oid::regtype` and `format_type\(oid, NULL\)` now equal the oracle for
-    all 473.
-  - Tests: TestBuiltinTypeNamesFollowFormatTypeBe.
-  - Regress A/B vs HEAD over 19 cases: psql 510→504 \(inventory 511→505\),
-    opr\_sanity 149→137 \(inventory 155→146\), polymorphism 683→677
-    \(inventory 683→680\); 16 unchanged.
-  Movement: regress psql 511→505, opr_sanity 155→146, polymorphism 683→680
-- [x] **M0149-0001h1a22 — pg\_conversion / pg\_range serve their built-in rows; oidvector / int2vector subscripts are 0-based OIDs; regtypein resolves every built-in name** \(filed 2026-11-18 by M0149-0001h1a21's next-step list, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: pg\_conversion \(128 rows\) and pg\_range \(6\) at initdb;
-    oidvector is a 0-based array of oid \(int2vector of int2\); regtypein
-    resolves any visible type name.
-  - Landed:
-    - gen-pg-catalog-seed-rows.py gains pg\_conversion and pg\_range \(KEY
-      map for pg\_range's rngtypid\); PGConversionRowsForDBOid and the
-      pg\_range view lead with the seed; column-wise diffs vs :5545 empty;
-    - the array\_subscript element type for an oidvector / int2vector base
-      is oid / int2 \(planner\), and the executor splits the
-      space-separated value 0-based — `proargtypes[0]` was the first
-      CHARACTER;
-    - regIdentifierInput's regtype arm falls back to
-      catalog.BuiltinTypeOIDByFormatName \(`'cstring'::regtype` was 42704\).
-  - Tests: TestOidvectorSubscriptIsZeroBasedOid,
-    TestRegtypeInputResolvesEveryBuiltin; the catalog conversion tests skip
-    the seed rows.
-  - Design: m0149-0001h1a19-builtin-catalog-views.md updated.
-  - Regress A/B vs HEAD: opr\_sanity 146→112, type\_sanity 41→20, psql
-    505→493 \(inventory updated\); conversion, rangetypes,
-    multirangetypes, oidjoins, alter\_generic, create\_type, misc\_sanity,
-    dependency, object\_address, create\_index, indexing unchanged.
-  Movement: regress opr_sanity 146→112, type_sanity 41→20, psql 505→493
-- [x] **M0149-0001h1a23 — pg\_get\_function\_result / \_arguments / \_identity\_arguments return PG's text for built-in functions \(psql \\df showed blank types\)** \(filed 2026-11-18 by M0149-0001h1a22's ledger row, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: ruleutils.c pg\_get\_function\_result / print\_function\_arguments
-    over every pg\_proc row.
-  - Landed: gen-pg-catalog-seed-rows.py captures the three texts for all
-    3413 built-ins \(builtinFunctionSignatures\);
-    catalog.LookupBuiltinFunctionSignature backs the three executor arms
-    after the user-routine lookup; NULL result for a procedure. A
-    column-wise diff vs :5545 is empty.
-  - Tests: TestBuiltinFunctionSignatureTexts.
-  - Regress A/B vs HEAD over 14 cases: psql 493→399 \(inventory
-    updated\); polymorphism ±1 is its known OUT-parameter variance; the
-    other 12 unchanged.
-  Movement: regress psql 493→399
-- [x] **M0149-0001h1a24 — pg\_get\_functiondef for built-in functions \(psql \\sf\); LANGUAGE internal validates the C symbol \(prosrc\), not the proname** \(filed 2026-11-18 by ranking psql's remaining hunks, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: ruleutils.c pg\_get\_functiondef; fmgr.c fmgr\_internal\_function
-    looks the AS clause up among the built-in C symbols.
-  - Landed: the seed generator captures pg\_get\_functiondef for every
-    non-aggregate built-in and the LANGUAGE internal prosrc set; the
-    executor arm falls back to the former, execCreateFunction validates
-    against the latter \(`AS 'dsin'` was rejected\). pg\_get\_functiondef
-    column-diff vs :5545 is empty.
-  - Finding \(filed as M0149-0001h1a25, S2\): ROLLBACK does not undo
-    CREATE FUNCTION.
-  - Tests: TestInternalFunctionSymbolsAndBuiltinDefs.
-  - Regress A/B vs HEAD over 11 cases: psql 399→361, misc\_functions
-    244→236 \(inventory 279→236\); opr\_sanity +3 in the shared-database
-    run only \(psql's rolled-back functions now leak into it — h1a25\);
-    the rest unchanged.
-  Movement: regress psql 399→361, misc_functions 279→236
-- [ ] **M0149-0001h1a25 — ROLLBACK does not undo CREATE FUNCTION: the routine stays in pg\_proc and callable** \(filed 2026-11-18 by M0149-0001h1a24; S2 — a rolled-back DDL persists\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - **ESCALATION 2026-11-18 \(S2\).** `BEGIN; CREATE FUNCTION f\(\) ...;
-    ROLLBACK;` leaves f in pg\_proc on HEAD and on this build \(probed on
-    :5533 / :5534\). In PG the pg\_proc insert is transactional. Effect:
-    catalog state diverges from what committed; regress cases leak
-    routines into later cases \(psql.sql's psql\_df\_\* reached
-    opr\_sanity\). Awaiting owner placement.
-  - Resume: the routine registry \(catalog.Routines Create\) needs the
-    RecordCatalogUndo treatment pg\_default\_acl got in M0149-0001h1a6 —
-    undo the registration and the pg\_proc heap row on abort.
-  - 2026-11-18 \(h1a29\): CREATE SCHEMA inside a rolled-back transaction
-    also persists — the same class; scope the fix to transactional DDL in
-    general.
-- [x] **M0149-0001h1a26 — pg\_class.relowner is the creating role \(SET ROLE counts\); an index on a partitioned table is relkind 'I' from creation** \(filed 2026-11-18 by ranking psql's \\dP hunks, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: heap\_create\_with\_catalog's ownerId = GetUserId\(\);
-    index\_create gives an index on a partitioned table
-    RELKIND\_PARTITIONED\_INDEX \(no storage\).
-  - Landed:
-    - the virtual pg\_class and the executor heap row render relowner from
-      Table.Owner \(set from the effective role at CREATE TABLE, and by ALTER
-      ... OWNER TO\); pg\_tables.tableowner likewise. Both used the
-      hardcoded 10. catalog.roleOIDLocked avoids a nested RLock;
-    - catalog.IndexRelkind: 'I' when the index's table is partitioned \(was:
-      only once partition children existed\); both builders use it, with
-      relfilenode 0.
-  - Findings, filed:
-    - S2 M0149-0001h1a27: INSERT ... VALUES \(srf\(\)\) inserts one row;
-    - ledger: PARTITION OF ... PARTITION BY leaves the child relkind 'r';
-      policy deparse prints Go pointers.
-  - Tests: TestPgClassOwnerAndPartitionedIndexRelkind.
-  - Regress A/B vs HEAD over 16 cases: psql 360→336 \(inventory
-    361→339\), indexing 309→299, dependency 27→26; the rest unchanged
-    \(alter\_generic ±1 flake\).
-  Movement: regress psql 361→339, indexing 309→299, dependency 27→26
-- [ ] **M0149-0001h1a27 — INSERT ... VALUES \(generate\_series\(1,5\)\) inserts ONE row \(PG: five\)** \(filed 2026-11-18 by M0149-0001h1a26; S2 — silent data loss\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - **ESCALATION 2026-11-18 \(S2\).** A set-returning function in a VALUES
-    row is evaluated as a scalar. `insert into t values
-    \(generate_series\(1,5\)\)` reports INSERT 0 1 and stores 1. PG 18.3
-    \(:5545\) reports INSERT 0 5. INSERT ... SELECT generate\_series\(1,5\)
-    is correct. It affects every regress case that seeds a table this way
-    \(psql.sql's parent\_tab\). Awaiting owner placement.
-  - Resume: the planner's VALUES → Result path must expand target-list SRFs
-    the way a SELECT target list does \(ProjectSet; PG's
-    transformValuesClause keeps the SRF, and the planner adds a ProjectSet
-    above the Values scan\).
-- [x] **M0149-0001h1a28 — a sub-partitioned partition \(PARTITION OF ... PARTITION BY\) is relkind 'p'; an index's relowner is its table's owner** \(filed 2026-11-18 by M0149-0001h1a26's ledger row, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: heap\_create\_with\_catalog gives any table with a PARTITION BY
-    RELKIND\_PARTITIONED\_TABLE, partition or not; index\_create's
-    relowner is the heap's.
-  - Landed:
-    - catalog.TableRelkind drops its `PartitionParentOID == 0` guard;
-      PartitionMethod is only set from the table's own PARTITION BY, and
-      the executor sibling already treated it so;
-    - InMemory.IndexRelkind follows the package rule \('I' on a
-      partitioned table\);
-    - index relowner = the table owner in both builders \(indexOwnerOID /
-      idxOwner\).
-  - Tests: TestPgClassOwnerAndPartitionedIndexRelkind \(sub / leaf
-    relkind\).
-  - Regress A/B vs HEAD over 14 cases: psql 339→324, create\_table
-    122→119, indexing 299→282, insert 253→249 \(inventory updated\); the
-    other 10 unchanged.
-  Movement: regress psql 339→324, create_table 122→119, indexing 299→282, insert 253→249
-- [x] **M0149-0001h1a29 — index partitions are linked \(pg\_inherits, relispartition\) on PARTITION OF and ATTACH; an ATTACHed table is relispartition** \(filed 2026-11-18 by M0149-0001h1a28's ledger row, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: DefineIndex / IndexSetParentIndex record the clone as a partition
-    of the parent index; AttachPartitionEnsureIndexes attaches a matching
-    child index \(CompareIndexInfo\) or builds a clone, for every parent
-    index; pg\_inherits and relispartition cover attached partitions.
-  - Landed:
-    - the non-unique index clone at CREATE TABLE ... PARTITION OF records
-      PartitionParentOID and registers the child;
-    - ATTACH links a matching child index \(attachIndexMatches\) for every
-      btree parent index, and clones the non-unique ones \(was:
-      unique / primary only, and a match was skipped unlinked\);
-    - pg\_inherits and table relispartition read the live partition
-      registry \(partitionParentsLocked / PartitionParentOf\), because
-      ATTACH leaves PartitionParentOID 0; index relispartition from
-      PartitionParentOID, in both pg\_class builders.
-  - Findings, filed:
-    - h1a25 class: CREATE SCHEMA also survives ROLLBACK;
-    - ledger: ATTACH and `'x'::regclass` resolve unqualified names without
-      the session search\_path \(ATTACH then silently does nothing\);
-      an ATTACH inside BEGIN is not visible to its own session until
-      COMMIT; conparentid of cloned FKs \(foreign\_key +2\).
-  - Tests: TestIndexPartitionsAreLinked; partition isolation specs
-    \(concurrent attach, detach 1-4, fk-partitioned 1-2, key-update\) pass.
-  - Regress A/B vs HEAD over 14 cases: psql 324→306, indexing 282→241,
-    alter\_table 726→720, tablespace 172→171; foreign\_key 801→803 \(a \\d
-    FK listing now takes the partition branch and exposes the conparentid
-    gap\); the rest unchanged. Inventory updated.
-  Movement: regress psql 324→306, indexing 282→241, alter_table 732→718, tablespace 177→171, foreign_key 801→803
-- [x] **M0149-0001h1a30 — unqualified ATTACH PARTITION children and '\<name\>'::regclass resolve through the session search\_path; a missing ATTACH child is 42P01; partition pg\_inherits rows carry inhseqno 1** \(filed 2026-11-18 by M0149-0001h1a29's ledger row, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: RangeVarGetRelid walks the search\_path for any unqualified
-    relation \(table or index\); a partition's single parent gets inhseqno 1.
-  - Landed:
-    - lookupTableOnSearchPath \(executor\): the planner's
-      catalog.SearchPathCatalog over the session search\_path;
-    - the regclass input arm and both ATTACH child lookups use it; the
-      regclass index fallback walks the path too;
-    - ATTACH of a missing child raises 42P01 \(was `break` — a silent
-      no-op, which is how search\_path misses went unnoticed\);
-    - pg\_inherits partition / index-partition rows: inhseqno 1 \(was a
-      per-parent counter\).
-  - Tests: TestAttachAndRegclassFollowSearchPath; partition isolation
-    specs, pg\_dump / psql testport pass.
-  - Regress A/B vs HEAD over 19 cases: alter\_table 720→719 \(inventory
-    718→717\); the rest unchanged \(indexing / foreign\_key now report
-    42P01 for children an earlier failure never created — same count\).
-  Movement: regress alter_table 718→717
-- [x] **M0149-0001h1a31 — pg\_partition\_tree / pg\_partition\_ancestors / pg\_partition\_root walk OIDs; regclassout qualifies by the relation's own schema visibility** \(filed 2026-11-18 by M0149-0001h1a30's ledger row, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: partfuncs.c takes a regclass and walks find\_all\_inheritors /
-    get\_partition\_ancestors by OID; regclassout qualifies unless
-    RelationIsVisible.
-  - Landed:
-    - operators\_pg\_partition\_tree.go rewritten OID-based: the argument
-      through regclassin \(search\_path\), parents from PartitionParentOID or
-      the live registry \(ATTACHed partitions\), detach-pending partitions
-      as one-node trees; pg\_partition\_root shares the walk and renders via
-      regclassout;
-    - regclassOIDToName \(the `<oid>::regclass` cast\) delegates to the
-      shared regOutShared renderer with per-object visibility — it returned
-      bare names and was a divergent sibling; the reg\* → text cast uses the
-      same per-object rule. A context with no GUC hook keeps the old
-      unqualified output.
-  - Tests: TestPartitionTreeByOIDAcrossSchemas; partition isolation specs
-    \(detach-concurrently-3 caught a first-cut regression on detach-pending
-    roots\), pg\_dump / psql / pg\_amcheck testport pass.
-  - Regress A/B vs HEAD over 22 cases: foreign\_key 803→796 \(inventory
-    updated\); the rest unchanged. stats\_ext now qualifies a stats object's
-    table in a \\dX whose search\_path excludes it — correct, but the row
-    should not be listed at all \(pg\_\*\_is\_visible are constant true,
-    ledgered\).
-  Movement: regress foreign_key 803→796
-- [x] **M0149-0001h1a32 — pg\_table / type / function / statistics\_obj\_is\_visible follow search\_path; regproc, regprocedure and regtype input resolve through it** \(filed 2026-11-18 by M0149-0001h1a31's ledger row, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: namespace.c RelationIsVisible / TypeIsVisible / FunctionIsVisible /
-    StatisticsObjIsVisible \(NULL for a missing OID; an earlier schema's
-    same\-named object hides a later one\); regprocin / regprocedurein /
-    regtypein resolve a bare name through the path \(FuncnameGetCandidates,
-    TypenameGetTypid\).
-  - goopg before: every pg\_\*\_is\_visible returned true; regproc and
-    regprocedure took the first same\-named routine in ANY schema and
-    ignored the argument list; regtype resolved a user type in any schema;
-    SELECT / COPY qualified every reg name once public was off the path.
-  - Landed:
-    - pg\_is\_visible.go: the four \*IsVisibleExt functions, by round\-trip of
-      the bare spelling through the reg\* input functions \(statistics
-      objects walk the path\);
-    - resolveUserRoutineOnPath \(schema order, argument match for
-      regprocedure, 42725 for an ambiguous regproc\); userTypeOnPath;
-    - builtin regprocedure matches the exact signature first
-      \(builtinProcByArgs; catalog.BuiltinProcOIDsByName and
-      BuiltinTypnameOID\): the name\-only shortcut sent
-      `'exp(double precision)'` to exp\(numeric\), which hid builtins from
-      psql's \\df;
-    - regtype input: multi\-word names, quoted keyword typnames \(`"char"`,
-      `"any"`\), `_elem` array typnames;
-    - output: RegOutVisible \(per\-object qualification\) on the SELECT and
-      COPY TO paths; builtin argument typnames render as format\_type
-      \(`aclitem[]`, `"any"`\).
-  - Found:
-    - TestRegCastToTextSiblingAgreeQualify cast a bare
-      `'f_varbit(varbit)'` under search\_path='', which PG 18.3 rejects
-      with 42883; the test now casts `public.f_varbit(varbit)`;
-    - CREATE STATISTICS accepts a duplicate column \(`ON a, a`\), which PG
-      rejects \(ledgered\).
-  - Probe \(tmp/vis.sql vs PG 18.3 on :5545\): identical except error cursor
-    positions, which also differ for regclass at HEAD \(ledgered\).
-  - Tests: TestObjectVisibilityFollowsSearchPath,
-    TestBuiltinFunctionsAreVisible \(all 3397 builtins visible\).
-  - Regress A/B vs HEAD over 24 cases: opr\_sanity 112→104 and stats\_ext
-    467→440 \(inventory updated\); alter\_generic 209→208 alone \(a
-    case\-order flake in the batch run\); the rest unchanged, psql 303 = 303.
-  Movement: regress opr_sanity 112→104, stats_ext 467→440
-- [x] **M0149-0001h1a33 — a reg value inside concat / concat\_ws / format / \|\| printed its OID, not its name** \(filed 2026-11-18 from M0149-0001h1a31's ledger row, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: concat\_internal and text\_format call each "any" argument's type
-    output function; `||` with a non-text operand is anytextcat /
-    textanycat. `format('%s', 'pt'::regclass)` is `pt`.
-  - goopg printed the OID \(Datum.Format of the KindInt\) in all four.
-  - Landed:
-    - regArgText: an argument whose static type \(ExprResultType\) is a
-      scalar reg type renders through the reg to text cast \(per\-object
-      qualification\), in concat, concat\_ws, format and the interpreted
-      `||`;
-    - the compiled twin sends a `||` with a reg operand to the adapter
-      \(payload\[16\] has no free bit\).
-  - Probe vs PG 18.3: identical for literals, per\-row `oid::regclass`
-    columns and search\_path changes. Remaining differences belong to other
-    gaps: a reg array prints OIDs \(ledgered\); `reltype::regtype` is `-`
-    because pg\_class.reltype is 0 \(filed M0149\-0001h1a34\).
-  - Test: TestRegArgsRenderAsNames.
-  - Regress A/B vs HEAD over 18 cases: no movement. plpgsql moved within
-    its known nondeterminism \(HEAD 1209–1220, new 1216–1221 over three
-    standalone runs; the extra lines are OUT\-parameter SRF expansion after
-    a DROP / CREATE FUNCTION, unrelated to reg values\).
-  Movement: probe format/concat/concat\_ws/\|\| reg rendering 0/9→9/9 vs PG 18.3
-- [x] **M0149-0001h1a34 — pg\_class.reltype is 0 for every relation; a user table has no composite row type in pg\_type** \(filed 2026-11-18 by M0149-0001h1a33\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: heap\_create\_with\_catalog → AddNewRelationType creates the
-    relation's composite type \(typtype 'c', typrelid = the relation\) and
-    its array type, and stores the type OID in pg\_class.reltype; views,
-    sequences, foreign and partitioned tables get one too, indexes and
-    TOAST tables do not \(reltype 0\).
-  - goopg: `select reltype from pg_class` is 0 for user tables and for
-    pg\_class itself, and `pg_type where typrelid = <table>` is empty for a
-    user table; `reltype::regtype` renders `-`.
-  - Resume: the pg\_class renderer and the user pg\_type rows
-    \(pg18\_user\_catalog\_rows.go\); check how ROW types of tables are typed
-    today \(composite type registry\) before allocating new OIDs.
-  - 2026-11-18 slice 1 \(landed\): reltype for system relations.
-    - catalog.SetBuiltinRelTypes / BuiltinRelType; initdb registers
-      pgClassRowtypeOIDs \(captured PG 18.3 rowtypes\) at package init; the
-      virtual pg\_class table arm and the hard\-coded pg\_class row read it.
-    - All 11 system relations goopg's pg\_class lists equal PG 18.3's
-      reltype \(pg\_type 71, pg\_attribute 75, pg\_class 83, pg\_largeobject
-      10025, pg\_largeobject\_metadata 10023, indexes 0\).
-    - Found: goopg's pg\_class lists only 11 system relations against PG's
-      415 \(filed M0149\-0001h1a35\).
-    - Test: TestBuiltinRelTypesRegistered.
-    - Next slice \(2\): user relations. Reserve OIDs as
-      heap\_create\_with\_catalog does \(relation N, array N\+1, rowtype N\+2,
-      except index / sequence / TOAST\), carry them on catalog.Table and
-      persist them with the pg\_class row, render the rowtype and array rows
-      in pg\_type, and resolve `'tbl'::regtype` / pg\_typeof\(row\) to them.
-      Check which tests pin consecutive user OIDs before changing the
-      allocator.
-    Movement: probe pg\_class.reltype for system relations 3/11→11/11 vs PG 18.3
-  - 2026-11-18 slice 2 \(landed\): user relations get PG's rowtype and array type.
-    - CreateTable / CreateView reserve relation N, array N\+1, rowtype N\+2
-      \(Table.RowTypeOID\); sequences use CreateSequenceRelation \(one OID\).
-    - syncTableToCatalogHeap writes the rowtype and `_name` array pg\_type
-      rows before the pg\_class row; deleteCatalogRowsForOID stamps them; the
-      reload restores RowTypeOID from reltype and advances the OID counter.
-    - `'tbl'::regtype`, `'tbl[]'::regtype`, regtypeout and format\_type resolve
-      relation rowtypes.
-    - Probe vs PG 18.3: reltype offset \(\+2\), typtype / typrelid / typarray /
-      typnamespace / typlen / typalign / record\_in, the array row, regtype both
-      ways, DROP removes both rows — identical; survives a restart without OID
-      reuse. Remaining OID differences come from TOAST and view rules \(h1a36\).
-    - Found and fixed an h1a32 regression: pg\_table\_is\_visible returned NULL
-      for a composite type's relation \(relkind 'c'\), so psql `\d <type>`
-      printed nothing; regress alter\_table went 717→775 at 6462c0800
-      \(bisected 617f1f80d / 38b9618ad = 717, 6462c0800 = 775\). Now 697.
-    - The h1a32 A/B left alter\_table out; the wide check over 20 more cases
-      found no other loss \(inherit / publication / opr\_sanity differences were
-      case\-order effects of a multi\-case run, identical to HEAD on the same
-      case list\).
-    - Tests: TestRelationRowtypeOIDReservation,
-      TestPort\_RelationRowtypeSurvivesRestart,
-      TestCompositeTypeRelationIsVisible; TestDropTableIfExistsMissingNoSideEffects
-      now expects the next table at OID \+3.
-    Movement: regress alter_table 717→697
-- [ ] **M0149-0001h1a37 — WRONG TYPE: schema\-qualified `pg_catalog."char"` resolves to character\(1\), not the one\-byte `"char"`** \(filed 2026-11-18 by M0149-0001h1a35; S2\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Repro on goopg vs PG 18.3:
-    - `pg_typeof('a'::pg_catalog."char")` is `character`; PG says `"char"`.
-      `pg_catalog.char` \(unquoted\) and `cast('a' as pg_catalog."char")` do
-      the same. `"pg_catalog"."char"` and bare `"char"` are right.
-    - `octet_length('é'::pg_catalog."char"::text)` is 2; PG returns 4.
-    - `create table t(c pg_catalog."char")` stores atttypid character with
-      atttypmod 5; PG stores `"char"` with \-1.
-    - The column label is also wrong: `bpchar`, PG `char`.
-  - Cause: parser/select.go synthesizeBareCharTypmod's two callers pass
-    `firstTok.Kind == TokenQuotedIdent`. For a qualified name the first token
-    is the schema, so the quoted type name counts as the bare CHAR keyword and
-    gets typmod 1.
-  - PG: gram.y maps only the keyword CHAR to SystemTypeName\("bpchar"\); any
-    qualified name goes through GenericType and looks up pg\_type.char.
-  - Resume: apply the synthesised typmod only to an unqualified, unquoted
-    name \(both callers, plus parseColumnType's sibling path for column
-    definitions\); then parser.figureColnameInternal's and the planner's
-    `"char"` tests cover the qualified form.
-  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a37: `pg_catalog."char"` is treated as character\(1\)
-  > Wrong type and wrong values for casts and for columns declared with the qualified name. Found while verifying h1a35's column\-label fix against PG 18.3. Owner placement requested \(below item 10 per the S7 carve\-out unless placed\).
-- [ ] **M0149-0001h1a36 — relation rowtype residue: RENAME / SET SCHEMA / OWNER leave the rowtype rows stale; TOAST relations and view rules take no OIDs; pg\_typeof\(whole row\) is text** \(filed 2026-11-18 by M0149-0001h1a34\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: RenameRelationInternal → RenameTypeInternal \(and the `_name` array
-    rename, makeArrayTypeName's collision rule `__name`\); AlterTableNamespace
-    / ATExecChangeOwner move the rowtype with the relation;
-    create\_toast\_table and DefineQueryRewrite allocate OIDs from the same
-    counter, so PG's user OIDs run rel, \_rel, rel type, toast, toast index.
-  - goopg: the rowtype rows keep the old name / namespace / owner \(regress
-    alter\_table's attmp\_array / \_\_attmp\_array lines\); TOAST relations use
-    synthetic OIDs \(\+100M\) and rules none, so a later user OID differs from
-    PG's; `pg_typeof(t)` for a whole\-row reference prints text.
-  - Resume: re\-write the rowtype rows in the rename / set\-schema / owner
-    paths \(deleteRelationRowtypeFromCatalogHeap \+ the two builders\); the
-    planner's whole\-row Var type.
-- [x] **M0149-0001h1a35 — the virtual pg\_class lists 11 system relations; PG 18.3 lists 415** \(filed 2026-11-18 by M0149-0001h1a34\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Probe: `select count(*) from pg_class where oid < 16384` is 11 on goopg
-    \(pg\_type, pg\_attribute, pg\_class, pg\_largeobject\[\_metadata\] and a
-    few indexes\), 415 on PG 18.3: pg\_namespace, pg\_proc, the other
-    catalogs, their indexes, TOAST tables and the system views are absent,
-    so psql `\dS`, `\dtS` and `pg_class` joins over system objects miss them.
-  - PG: genbki writes every catalog's pg\_class row; system\_views.sql and
-    information\_schema.sql add the views.
-  - Resume: catalog.go's virtual pg\_class renderer; the captured relation
-    list initdb already has \(pgBootstrapRelNameByOID, relcache\_init.go, the
-    system view OID pins\) as the row source.
-  - 2026-11-18 \(landed\): pg\_class lists all 415 system relations, identical to PG 18.3.
-    - gen\-pg\-catalog\-seed\-rows.py captures the 415 rows as seedPgClassRows
-      \(34 columns in PGClassRowsForDBOid's order\); the builder appends the
-      ones it did not produce and replaces its bootstrap facsimiles of the 11
-      live ones \(relhasindex, relisshared, index namespace and relnatts were
-      wrong\), keeping a live non\-empty relacl.
-    - Probe: a 17\-column diff of `pg_class where oid < 16384` vs the oracle
-      is empty \(415 = 415 rows\).
-    - Regress, same 24\-case list on HEAD and this build: psql 306→299,
-      misc\_sanity 7→2, privileges 553→543 \(inventory updated\); no case
-      worse. Five cases sit above their pins on both builds \(case\-order
-      effects of a multi\-case run\).
-    - Test: TestPGClassListsEverySystemRelation.
-    - Not covered \(ledgered\): pg\_attribute / pg\_index rows for most system
-      relations \(psql `\d pg_namespace` lists no columns\); the captured
-      relpages / reltuples / relfrozenxid are the initdb's.
-    - pg\_amcheck walks pg\_class, so it now reaches captured relations with
-      no goopg storage: verify\_heapam and bt\_index\_check report no findings
-      for them \(catalog.IsCapturedSystemRelation; ledgered, PG really checks
-      those relations\).
-    - The full TestPort\_ run exposed an older must\-pass failure, regress
-      `char`: a cast to quoted `"char"` was named `bpchar` \(same at HEAD\).
-      Fixed in both namers, parser.figureColnameInternal and the planner's
-      targetMeta; the schema\-qualified spelling is filed as h1a37.
-    - Re\-measured on the committed build: psql 299/6452, misc\_sanity 2/93,
-      privileges 543/3144, char PASS.
-    Movement: regress psql 306→299, misc_sanity 7→2, privileges 553→543
-- [x] **M0149-0001h1a11 — `'x'::uuid` returned 'x': the uuid input cast did no validation, and storage rejected forms PG accepts** \(filed 2026-11-17 by M0149-0001h1a9, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: uuid.c string\_to\_uuid. Braces are optional, and a hyphen may
-    follow any odd byte index except the last; the result is uuid\_out's
-    lowercase 8\-4\-4\-4\-12.
-  - goopg:
-    - evalCast had no uuid arm;
-    - isValidUUIDStr, uuidToBytes and normalizeUUIDStr each accepted only
-      the 32\-digit and canonical 36\-character forms. INSERT therefore
-      rejected `a0ee-bc99-…`, which PG accepts.
-
-    All of them now share parseUUIDText \(a string\_to\_uuid port\) and
-    formatUUID, and the cast raises 22P02 like uuid\_in.
-  - Test: TestParseUUIDTextPG.
-  - Regress A/B vs HEAD over 10 cases \(uuid, btree\_index, create\_index,
-    hash\_func, hash\_index, brin\_bloom, brin\_multi, gin, opr\_sanity,
-    type\_sanity\): no change. The rest of uuid's 21 lines are INSERT error
-    carets, EXPLAIN rendering of uuid constants without `::uuid`, and
-    uuidv7 timestamps.
-  Movement: none \(correctness: invalid uuid input rejected; PG\-accepted forms stored\)
-- [x] **M0149-0001h1a10 — CREATE / DROP ROLE with a doubled\-quote identifier: `"regress_""quoted"` registered the role `regress_`** \(filed 2026-11-17 by M0149-0001h1a9, fixed the same day\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: scan.l quoted identifiers, where `""` inside a quoted name is one
-    literal quote.
-  - goopg: postmaster role\_ddl.go extractFirstSQLIdent cut the name at the
-    first `"`. It now unescapes doubled quotes. This covers every compat
-    role statement that uses it \(CREATE / DROP / ALTER ROLE, USER and
-    GROUP\).
-  - Test: TestExtractFirstSQLIdentQuoted.
-  - Regress A/B vs HEAD: privileges 584→576 \(inventory updated\);
-    create\_role / roleattributes / password / dependency / psql unchanged.
-  Movement: regress privileges 584→576
-- [x] **M0149-0001h1a9 — makeaclitem\(\) did not exist and aclitem input did no validation: `'""=r*/""'::aclitem`, an unknown role and a bad mode letter were all accepted** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: acl.c aclitemin / aclparse / getid / is\_safe\_acl\_char; makeaclitem
-    and convert\_any\_priv\_string.
-  - Landed: executor aclitem\_input.go:
-    - aclitemIn validates and canonicalises, and is wired into the
-      `::aclitem` cast, pg\_input\_is\_valid and pg\_input\_error\_info.
-      Its errors are 22P02 for a missing "/" name, a bad mode character,
-      garbage after the item or a bad key word, and 42704 for an unknown
-      role. It emits the "defaulting grantor to user ID 10" WARNING.
-    - evalMakeAclItem, with its privilege list \(22023 on an unknown
-      privilege\) and grant option.
-  - Found:
-    - `CREATE ROLE "regress_""quoted"` registers no findable role \(it is
-      missing from pg\_roles, and DROP ROLE fails\);
-    - `'name'::regrole` passes the text through without resolving it;
-    - the caret of a cast input error points at `::`, not at the literal.
-
-    All three are ledgered.
-  - Regress A/B vs HEAD: privileges 604→584 \(inventory updated\). One
-    line HEAD matched by echoing text \(the quoted\-role aclitem\) now
-    hits the quoted\-role gap. database / hash\_func / psql /
-    type\_sanity / opr\_sanity / largeobject unchanged.
-  Movement: regress privileges 604→584
-- [x] **M0149-0001h1a8 — SCHEMAS default ACLs never applied at CREATE SCHEMA; a schema and the next object minted shared one OID** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: NamespaceCreate → get\_user\_default\_acl\(OBJECT\_SCHEMA, owner,
-    InvalidOid\) \(global entries only\). OIDs come from GetNewOid and are
-    unique per catalog.
-  - Found:
-    - catalog RegisterSchema \(and CreateTablespace\) pre\-incremented
-      nextOID, so nextOID kept naming the OID just used. The next object —
-      e.g. the first table created in the schema, or a pg\_default\_acl
-      entry — got the same OID and shared its entry in every OID\-keyed store
-      \(a GRANT USAGE ON SCHEMA materialised the table's relacl\).
-    - Both now mint with allocOIDLocked \(use, then advance\).
-  - Landed: executor.ApplySchemaDefaultACL, called by both CREATE SCHEMA
-    paths \(the executor and the postmaster compat\-noop one\).
-  - Tests: TestSchemaAndNextObjectGetDistinctOIDs; catalog / initdb /
-    postmaster / units PASS; the PG cold\-start / crash\-start, pg\_dump and
-    schema testport families PASS.
-  - Regress A/B vs HEAD over 12 cases: privileges 607→604 \(inventory
-    updated\); namespace / create\_schema / alter\_table / dependency /
-    rowsecurity / create\_view / alter\_generic / object\_address /
-    tablespace / psql / largeobject unchanged.
-  Movement: regress privileges 607→604
-- [x] **M0149-0001h1a7 — default ACLs were never applied when a relation was created: ALTER DEFAULT PRIVILEGES [IN SCHEMA] ... ON TABLES / SEQUENCES only rendered in pg\_default\_acl** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: heap\_create\_with\_catalog → get\_user\_default\_acl \(aclchk.c\):
-    the global entry \(or acldefault\) aclmerge'd with the schema entry,
-    NULL when equal to acldefault. OBJECT\_SEQUENCE for sequences,
-    OBJECT\_TABLE for every other relkind.
-  - Landed: InMemory.ApplyDefaultACL plus applyRelationDefaultACL, called by
-    CREATE TABLE, CREATE VIEW \(TABLES default\) and CREATE SEQUENCE
-    \(SEQUENCES default\) before the heap sync writes relacl.
-  - Regress A/B vs HEAD over 7 cases: privileges 611→607 \(inventory
-    updated\); the rest unchanged.
-  Movement: regress privileges 611→607
-- [x] **M0149-0001h1a6 — ALTER DEFAULT PRIVILEGES ... ON LARGE OBJECTS was accepted and dropped; lo\_create never applied a default ACL; pg\_default\_acl changes did not roll back** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: aclchk.c SetDefaultACL \(DEFACLOBJ\_LARGEOBJECT\), get\_user\_default\_acl
-    at LargeObjectCreate \(pg\_largeobject\_metadata.c\); the catalog row is
-    transactional.
-  - Landed:
-    - catalog: 'L' privilege table and owner string;
-    - executor: the large\-object early return is removed, and
-      loDefaultACLText stamps lomacl at lo\_create;
-    - BasicSession.RecordCatalogUndo plus InMemory.SnapshotACLEntry make
-      pg\_default\_acl edits roll back.
-  - Regress A/B vs HEAD: privileges 615→611, largeobject stays PASS \(it
-    regressed to 1 before the rollback undo existed, because of the leaked
-    default\); dependency / event\_trigger / matview / object\_address /
-    select\_into / init\_privs unchanged on fresh servers.
-  Movement: regress privileges 615→611
-- [x] **M0149-0001h1a5 — psql `\\du` / `\\dg` failed for every user: pg\_roles was a four\-column stub \("column r.rolinherit does not exist"\)** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: system\_views.sql pg\_roles \(13 columns over pg\_authid, rolpassword
-    masked, rolconfig from pg\_db\_role\_setting\); pg\_authid.dat bootstrap
-    superuser \(every flag true, rolpassword / rolvaliduntil NULL\).
-  - Landed:
-    - catalog pg\_roles is the full view, projected from pg\_authid's rows;
-    - initdb bootstrap pg\_authid rows are PG\-shaped, with a null bitmap
-      \(the "Password valid until 1970\-01\-01" and missing Create DB on the
-      superuser came from the old non\-NULL defaults\);
-    - VALID UNTIL text is normalised to timestamptz output.
-  - Tests: TestPgRolesIsPgAuthidProjection; catalog / initdb tests updated
-    for the PG layout; TestPort\_CreateRoleSurvivesRestart now reads the
-    bool column; PG cold\-start and crash\-start e2e PASS; the pg\_dump /
-    pg\_dumpall testport family PASS.
-  - Regress A/B vs HEAD over 10 role cases: psql 748→739 \(inventory
-    updated\); the rest unchanged.
-  Movement: regress psql 748→739
-- [x] **M0149-0001h1a4 — every role could SELECT pg\_authid \(password hashes\) and pg\_largeobject: the PUBLIC revokes initdb applies to six catalogs were not modelled** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - PG: initdb.c `REVOKE ALL ON pg_authid FROM public` and
-    `... ON pg_largeobject FROM PUBLIC`; system\_views.sql revokes
-    pg\_statistic, pg\_statistic\_ext\_data, pg\_user\_mapping and
-    pg\_subscription.
-  - goopg: dmlPrivilegePermittedAs granted SELECT on every system relation.
-    These six are now checked like a user table \(explicit grant, owner,
-    superuser, or pg\_read\_all\_data membership, as in
-    pg\_class\_aclmask\_ext\). The virtual\-catalog scan
-    \(valuesOp, e.g. pg\_authid\) applies the same check.
-  - Regress A/B vs HEAD over 16 cases that read these catalogs: privileges
-    617→616 \(inventory 616→615\); the rest unchanged apart from
-    alter\_generic ±1 and polymorphism's known pg\_typeof flip.
-  Movement: regress privileges 616→615
-- [x] **M0149-0001h1a2 — RAISE without a format string ignores `USING MESSAGE = <expr>`: `raise notice using message = sqlstate` prints the expression text** \(filed 2026-11-17 by M0149-0001h1a\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Repro: regress plpgsql raise\_test — PG prints `NOTICE:  22012`; goopg
-    prints `NOTICE:  using message = sqlstate`.
-  - PG: pl\_gram.y stmt\_raise \(the RAISE level USING … form with no
-    format string\) and exec\_stmt\_raise, which evaluates the USING option
-    expressions \(pl\_exec.c\).
-  - 2026-11-17 \(landed\): RAISE ... USING ported from pl\_gram.y stmt\_raise and
-    pl\_exec.c exec\_stmt\_raise.
-    - Parser: the format and its arguments stop at a top\-level USING; the
-      options parse as `name = expr` / `name := expr`, and an unknown name is
-      "unrecognized RAISE statement option". `RAISE SQLSTATE 'xxxxx'` is a
-      condition, and a bare `RAISE;` re\-raises.
-    - Runtime \(execRaise\):
-      - ERRCODE takes a SQLSTATE or a condition name \(42704 when unknown\);
-        an option given twice is 42601 "RAISE option already specified: X";
-        a NULL option is 22004;
-      - with no message, the condition name, else the SQLSTATE, is used;
-      - level ERROR defaults to P0001;
-      - DETAIL / HINT reach errors, inline notices \(new NoticeFieldsFlush\)
-        and warnings \(hint only\);
-      - RAISE errors carry no query position, as in PG;
-      - `RAISE;` re\-throws the handled error \(0Z002 outside a handler\).
-    - Regress A/B vs HEAD over 14 cases: plpgsql 1231→1213 and triggers
-      788→784 \(inventory updated\); the rest unchanged apart from plpgsql's
-      known polymorphic f1 / pg\_typeof flake.
-    Movement: regress triggers 788→784
-- [x] **M0149-0001h1a1 — bit strings have no `\|` / `&` / `#` operators and no bit → int4 / int8 cast: `x'20000'::int` and `x'20000' \| x'40000'` fail** \(filed 2026-11-17 by M0149-0001h1a\)
-  Kind: impl
-  Parent: M0149-0001h1a
-  - Repro on goopg: `select x'20000'::int` → "value "00100000000000000000"
-    is out of range for type integer"; `select B'101' \| B'011'` →
-    "operator \| requires integer operands". PG: 131072 and 111.
-  - Impact: regress privileges and largeobject open every large object with
-    `x'20000'::int` / `x'40000'::int`, so most of their large\-object steps
-    fail before reaching the LO functions. Regress `bit` is also affected.
-  - PG: utils/adt/varbit.c — bitand / bitor / bitxor / bitnot / bitshiftleft /
-    bitshiftright, "cannot AND/OR/XOR bit strings of different sizes" \(22026\),
-    bittoint4 / bittoint8 \("integer out of range" 22003 when more than
-    32 / 64 bits are significant\), int4 → bit\(n\).
-  - First step: probe the bit operator and cast surface against PG; implement
-    the executor operators and casts; then re\-measure bit, privileges and
-    largeobject.
-  - 2026-11-17 DONE: bit literals typed bit; operators, casts and bit overloads.
-    - The root cause was more than missing operators: `B'…'` / `X'…'` were
-      plain StringConsts typed text. Now:
-      - decodeBitStringLit sets StringConst.BitString \(dump:"omitempty", so
-        only the 5 bit\-literal goldens changed\);
-      - exprType / inferExprType say bit;
-      - parserExprKey keys `b:`.
-    - Planner bitStringOpCall \(3 BinaryOp resolvers\) and the UnaryOp
-      resolvers map & \| \# ~ << >> \|\| to bitand / bitor / bitxor / bitnot /
-      bitshiftleft / bitshiftright / bitcat. An unknown literal operand is
-      read through a varbit cast at its own position.
-    - bitStringFuncOverload: octet\_length / bit\_length / bit\_count /
-      get\_bit / set\_bit on a bit string, with FuncCall.SQLName for the label
-      and EXPLAIN.
-    - Executor bitstring\_ops.go:
-      - varbit.c errors 22026 / 2202E / 22023;
-      - bit → int4 / int8 \(22003, and 42846 for int2 / varbit\);
-      - explicit bit\(n\) / varbit\(n\) length coercion.
-    - Analyzer: bit \|\| bit types as varbit.
-    - Labels: a cast over an operator call takes the type label; int →
-      int4, decimal → numeric, char → bpchar.
-    - Probe \(39 statements, tmp/s58 vs PG 18.3\): identical.
-    - Regress A/B over 51 cases: bit 254→27, largeobject 220→46, privileges
-      693→673, arrays 1286→1281; nothing else moved \(join ±1 flake\).
-      Inventory updated.
-    - Found an S2: explicit numeric\(p\) casts apply p as the scale \(filed
-      M0149\-0001l\).
-    - Residuals ledgered: position\(B'' IN B''\), the `\\d` default deparse,
-      pg\_input\_is\_valid bit\(n\), `::dec`, and post\-aggregate overload
-      resolution.
-    - Test: TestBitStringOps; parser goldens regenerated unfiltered.
-    - Gates: units \(TestParserExprKeyUsesEveryField caught the key; fixed\),
-      fire\-set \(fires=none\), spotcheck, sf025 99, acceptance.
-    Movement: regress bit 254→27, largeobject 220→46, privileges 693→673
-- [!] **M0149-0001l — WRONG RESULTS: an explicit cast to numeric\(p\) without a scale applies p as the scale and skips the overflow check** \(filed 2026-11-17 by M0149-0001h1a1; S2\)
-  Kind: impl
-  Parent: none
-  - **PARKED `[!]` 2026-11-23 (owner, anti-detour):** not a proven prerequisite of any M0149 TAP test (M0149-0001 closed `[x]` with 034 passing). Reopen only when a selected TAP task cites this as a proven blocker; its descendants stay unselectable (S7).
-  - Repro on goopg:
-    - `select 1.5::numeric(3), 12345::numeric(3), 1::numeric(3)` →
-      `1.500 | 12345.000 | 1.000`;
-    - PG 18.3 gives `2`, then 22003 "numeric field overflow" \(DETAIL "A field
-      with precision 3, scale 0 must round to an absolute value less than
-      10^3."\), and `1`.
-    - A numeric\(3\) column rounds correctly on INSERT, so only the cast path
-      is wrong.
-  - PG: numeric\(\) / apply\_typmod \(utils/adt/numeric.c\). `numeric(p)` is
-    scale 0, and typmod = \(\(p << 16\) \| s\) \+ VARHDRSZ.
-  - First step: find the cast\-path typmod decode in evalCastTyped's numeric
-    arm, compare it with the assignment path, and make the two agree \(Hard\-won
-    Rule \#2\).
-  > \#\# ESCALATION 2026\-11\-17 \(S2\) — M0149\-0001l: `x::numeric(p)` returns wrong values \(precision used as scale, no overflow check\)
-  > Wrong results for any query casting to a precision\-only numeric typmod. Found while probing bit casts. Owner placement requested \(below item 10 per the S7 carve\-out unless placed\).
-- [ ] **M0149-0001k — WRONG RESULTS on a PG node: goopg stores money / point / lseg / box / line / circle / tid / aclitem columns as varlena, not PG's fixed\-length form** \(filed 2026-11-16 by M0149-0001g; S2\)
-  Kind: impl
-  Parent: M0149-0001g
-  - Repro, 2026\-11\-16, at f2068bdbf:
-    - goopg: `CREATE TABLE g(id int, m money, p point, b box, t tid, after int)`
-      and `INSERT … VALUES (1, '12.34', '(1.5,2)', '(1,1),(0,0)', '(3,4)', 99)`;
-      goopg reads the row back correctly.
-    - PG 18.3 cold start on the directory reads m = $33,284,856,530,830,756.35,
-      p = \(8.03e\-96, 2.69e\-110\), b = garbage and t = \(535830532,0\).
-    - `after` reads **340322** instead of 99: the varlena widths shift every
-      later column, so one such column corrupts the whole row.
-  - PG: these are fixed\-length pass\-by\-reference \(or, for money, int8\-like
-    by\-value\) types. pg\_type typlen / typalign:
-    - money 8 'd';
-    - point 16 'd', lseg 32 'd', box 32 'd', line 24 'd', circle 24 'd';
-    - tid 6 's';
-    - aclitem 16 'd'.
-  - goopg: catalog.PhysicalTypeIsVarlena defaults them to varlena
-    \(knownAlignGaps in catalog/physical\_align\_bki\_test.go\).
-  - Fix design:
-    - give each type its PG fixed\-length encode/decode in the heap codec
-      \(executor codec.go encodeValuePG / decodePhysicalPGValueMctx\) and in
-      every sibling: physical\_align / PhysicalTypeIsVarlena, coltypeinfo,
-      pgoutput \(xlog\), COPY binary, array element encode/decode, and
-      btree keys for money / tid;
-    - then drop those knownAlignGaps entries.
-    - Existing goopg data in the old varlena form becomes unreadable, so a
-      decision is needed: dual\-read by format version, or accept for
-      pre\-release clusters. The bench corpora carry none of these types.
-    - Rule \#5: run the full regress suite.
-  - Also seen: goopg rejects `12.34::numeric` into a money column \("column
-    m has type money but expression has type numeric"\); PG has an
-    assignment cast numeric→money.
-  - Rank: S2, awaiting owner placement \(below item 10 per the S7
-    carve\-out unless placed\).
-  > \#\# ESCALATION 2026\-11\-16 \(S2\) — M0149\-0001k: a PG node misreads goopg\-written money/point/box/tid/… columns and every column after them
-  > Filed under M0149\-0001g. Wrong results in the C3 PG\-on\-goopg\-data setting; goopg itself reads its data correctly. The fix is a heap\-codec format change that needs an owner decision on existing data. Owner placement requested.
-  - 2026-11-16 first slice: point / lseg / box / line / circle / tid are stored in PG's fixed\-length form, behind a cluster capability.
-    - The data\-compat question is avoided rather than decided:
-      - initdb lists `fixed\_length\_geometric\_tid` in
-        global/pg\_goopg\_features, and open sets
-        catalog.FixedLengthGeoTid from it;
-      - this is the null\_keyed\_index\_entries pattern: older clusters
-        keep reading and writing varlena, so no stored value changes
-        meaning.
-    - New leaf package internal/utils/adt/fixedgeo: Width / Encode /
-      Decode over PG's structs \(Point, LSEG, BOX high\-then\-low, LINE,
-      CIRCLE, ItemPointerData bi\_hi/bi\_lo/ip\_posid\). Rendering uses
-      catalog.PGFloatOut, so a decoded value equals goopg's canonical text.
-    - Consumers:
-      - catalog PhysicalTypeIsVarlena / PhysicalTypeAlign \('d', or 's'
-        for tid\);
-      - executor encodeValuePG / decodePhysicalPGValueLowered \(the decode
-        arm falls through to the varlena default when the flag is off\);
-      - the pgoutput decoder.
-      The Datum stays the canonical text.
-    - Probe \(tmp/catidx/s42\):
-      - goopg round\-trips the rows and is identical across two restarts;
-      - a PG 18.3 cold start reads every value and the column after them
-        \(99, not 340322\), at PG's sizes \(16 / 32 / 6\);
-      - PG\-inserted rows read back on goopg;
-      - a cluster with the feature line removed keeps the varlena format.
-    - Tests:
-      - fixedgeo TestRoundTrip / TestPGLayout;
-      - catalog TestFixedLengthGeoTidMatchesPostgresBKI \(typlen/typalign
-        from postgres.bki, flag on and off\);
-      - executor TestFixedLengthGeoTidHeapImage \(36\-byte PG row\);
-      - xlog TestEncodePgoTuplePhysicalFixedGeoTid;
-      - TestGoopgFeaturesMarker now lists 7 features.
-    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99,
-      acceptance. Rule \#5 regress A/B over 31 cases \(all geometric / tid
-      cases, create\_index, copy, arrays, alter\_table, type\_sanity,
-      opr\_sanity, …\): every count identical.
-    - Still open: money and aclitem \(children below\); the
-      knownAlignGaps entries stay for the flag\-off format.
-    Movement: none — C3 interop fix \(regress A/B 31 cases unchanged\)
-- [x] **M0149-0001k1 — money is not a real type: no fixed 8\-byte int64 cash image, cash\_in / cash\_out, arithmetic or ordering** \(filed 2026-11-16 by M0149-0001k\)
-  Kind: impl
-  Parent: M0149-0001k
-  - Repro on goopg: `create table m(v money)`, insert '12.34', '\-0.5', '1000000'.
-    - `ORDER BY v` returns \-0.5, 1000000, 12.34: it compares text.
-    - Output is `12.34`; PG prints `$12.34`.
-    - `sum\(v\)` errors; `create index on m\(v\)` errors.
-  - PG: cash.c. Cash is an int64 in the currency's minor units, typlen 8,
-    typbyval, typalign 'd'. cash\_in / cash\_out follow lc\_monetary.
-  - Depends on M0134\-0143 \(money.sql, PARKED as a from\-scratch type\).
-    The fixed image needs the int64 Datum first.
-  - First step: a KindInt\-backed money Datum with cash\_in / cash\_out
-    under lc\_monetary=C. Then put the 8\-byte image behind its own
-    capability, as fixedgeo did.
-  - 2026-11-16 first slice: money is a real value with cash\_in / cash\_out and 8\-byte Cash storage.
-    - New leaf internal/utils/adt/cash: In / Out are ports of cash\_in /
-      cash\_out under the C monetary locale \(`$`, `,` grouped by 3, two
-      places, `\-$1.00`\).
-    - The Datum is a scale\-2 KindNumeric whose mantissa is the Cash count
-      \(executor money.go\), not KindInt. Ordering, comparison and
-      max / min are then exact numeric ops with no money arm.
-    - Wired:
-      - evalCast `money` \(cash\_in, numeric rounded half away from zero,
-        int × 100\);
-      - the heap codec \(8 bytes behind the new `fixed\_length\_money`
-        cluster capability; legacy clusters store the cash\_out text and
-        decode it with cash\_in\);
-      - wire output and COPY TO / FROM;
-      - the pgoutput decoder;
-      - catalog varlena / align answers;
-      - the planner: a text literal compared with a money column becomes
-        CastExpr money.
-    - Probe \(tmp/catidx/s43\):
-      - a 12\-statement script is identical to PG 18.3 except two
-        error\-cursor positions \(goopg points at `::` for every cast
-        input error, e.g. int4 and pg\_lsn too; generic, ledgered\);
-      - a PG cold start reads the 8\-byte values, sums them and inserts;
-        goopg reads PG's rows back;
-      - legacy clusters now sort money correctly too.
-    - Regress: money 216→130 \(inventory updated\); 22 other cases
-      unchanged \(plpgsql 1244→1241, its known flake band\).
-    - Still open in money.sql:
-      - arithmetic: `\+ \- \* /` are rejected with "requires numeric
-        operands" because the planner/evaluator type\-checks by name;
-      - cashlarger / cashsmaller / cash\_words;
-      - sum\(money\) typing;
-      - money::text;
-      - the numeric→money assignment cast;
-      - lc\_monetary other than C;
-      - btree cash\_ops;
-      - typed stavalues.
-    - Gates: units, fire\-set \(fires=none\), postmaster, testport interop
-      set, spotcheck, sf025 99, acceptance.
-    Movement: regress money 216→130
-  - 2026-11-16 second slice (CLOSES k1): arithmetic and the remaining cash.c functions; regress money passes.
-    - The analyzer types money arithmetic by PG's pg\_operator table
-      \(moneyArithResultType\).
-    - The planner rewrites `\+ \- \* /` with a money operand into the cash\_\*
-      builtins \(moneyArithCall\), in all three BinaryOp resolvers:
-      resolveExpr, resolveExprAfterAggregate and resolveExprAfterWindow.
-      - The FuncCall carries ReturnType and the new Operator field, so the
-        column is `?column?` and EXPLAIN prints infix.
-      - Every FuncCall copier copies Operator.
-    - Executor evalCashBuiltin implements PG's semantics:
-      - cash\_pl / cash\_mi with overflow checks;
-      - rint for float operands;
-      - truncating integer division;
-      - 22012 on a zero divisor;
-      - cash\_div\_cash → float8;
-      - cashlarger / cashsmaller / cash\_words.
-    - Also:
-      - pg\_input\_is\_valid / pg\_input\_error\_info know money;
-      - the wire advertises CASHOID 790 \(psql right\-aligns it\);
-      - the most negative Cash rides the big\-numeric lane, so money::numeric
-        prints one minus sign.
-    - Regress: money 130→0, PASS; the inventory row is flipped to
-      pass / required. 24 other cases are unchanged \(join \+1, a known
-      flake\).
-    - Gates: units, fire\-set \(fires=none\), postmaster, testport interop
-      set, spotcheck, sf025 99, acceptance.
-    - Residue filed as M0149\-0001k5.
-    Movement: regress money 130→0 \(PASS\)
-- [x] **M0149-0001k2 — aclitem column values are stored as varlena text, not PG's 16\-byte AclItem** \(filed 2026-11-16 by M0149-0001k\)
-  Kind: impl
-  Parent: M0149-0001k
-  - PG: AclItem \{Oid ai\_grantee; Oid ai\_grantor; AclMode ai\_privs \(uint64\)\},
-    typlen 16, typalign 'd' \(utils/acl.h\). Output needs role\-name
-    resolution \(aclitemout\).
-  - goopg stores a user aclitem column as text; catalog aclitem\[\] arrays
-    are already PG\-format \(initdbACLDatum\).
-  - First step: reuse the catalog aclitem\[\] element encoder for the
-    scalar, behind a capability; decode through the role\-name renderer.
-  - 2026-11-16 \(CLOSES k2\): aclitem columns are PG's 16\-byte AclItem behind the `fixed\_length\_aclitem` capability.
-    - Encode \(executor aclitem\_scalar.go encodeAclItemScalar\):
-      parseAclItemText, then role names through the session catalog
-      \(RoleOID\). An unknown role is 42704, as get\_role\_oid reports it.
-    - Decode: the new leaf internal/utils/adt/aclitem \(Decode / Putid /
-      PrivLetters / RoleName\) is shared with pgoutput.
-      - The executor's aclPutid / aclModeToPrivLetters now delegate to it.
-      - Role names come from the scan's st.RegOut.
-      - colsHaveArray now also binds the renderer for scalar aclitem
-        columns. Without a renderer a role prints as its numeric OID, as
-        aclitemout prints a dropped role.
-    - Catalog varlena / align are gated on the capability;
-      TestGoopgFeaturesMarker lists 9 features.
-    - Probe \(tmp/catidx/s45\):
-      - goopg's SELECT and COPY render names, identical across a
-        restart;
-      - a PG cold start reads every value at 16 bytes;
-      - a PG\-inserted row reads back on goopg.
-    - Regress A/B over 19 cases unchanged \(alter\_generic −1, a known
-      flake\).
-    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99,
-      acceptance.
-    Movement: none — C3 interop fix \(regress A/B unchanged\)
-- [x] **M0149-0001k3 — arrays of point / lseg / box / line / circle / tid still hold text elements \(elemtype 25\)** \(filed 2026-11-16 by M0149-0001k\)
-  Kind: impl
-  Parent: M0149-0001k
-  - goopg's ArrayType for `point\[\]` says elemtype 25, while
-    pg\_attribute.atttypid says \_point \(1017\). PG would deform the
-    elements wrongly.
-  - First step: utils/adt/array ElemTypeInfo arms \(sizes / aligns from
-    fixedgeo.Width\) plus encode / decode arms calling fixedgeo, gated on
-    catalog.FixedLengthGeoTid. Legacy elemtype\-25 blobs keep decoding on
-    the text path.
-  - 2026-11-17 \(CLOSES k3\): array elements of the six types are PG's fixed images, and box arrays use typdelim `;`.
-    - utils/adt/array ElemTypeInfo gains point / lseg / box / line /
-      circle / tid \(elemtype 600 / 601 / 603 / 628 / 718 / 27\), with sizes
-      and aligns from fixedgeo.Width, gated on catalog.FixedLengthGeoTid.
-      The encode and decode element arms call fixedgeo.
-    - box typdelim:
-      - parseTextArrayDelim splits a box\[\] literal on `;`, still taking
-        `,` after a quoted element for goopg's own constructor output;
-      - RenderTextStyled joins on ElemDelim, and QuoteTextElemDelim quotes
-        by it on both the typed and the legacy text paths.
-      - goopg's array output for box\[\] now equals PG's; `ARRAY\[box\]`
-        used to print quoted.
-    - Found and fixed on the way: goopg's bootstrap pg\_type wrote typdelim
-      `,` for every type. pgTypeDelim now gives `;` for box \(603\) and
-      \_box \(1020\). With `,`, a PG node could not even parse
-      `'\{\(1,1\),\(0,0\)\}'::box\[\]` on goopg data.
-    - Probe \(tmp/catidx/s46\):
-      - goopg's output equals PG on every column;
-      - a PG cold start reads elements and subscripts at PG's sizes
-        \(point\[2\] 56 B, box\[2\] 88 B\);
-      - PG\-inserted box\[\] rows read back on goopg;
-      - a legacy cluster also prints box\[\] as PG does.
-    - Tests: TestFixedGeoArrayElements \(capability on / off\),
-      TestPgTypeDelimBox.
-    - Regress A/B over 25 cases unchanged.
-    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99,
-      acceptance.
-    Movement: none — C3 interop fix \(regress A/B unchanged\)
-- [x] **M0149-0001k4 — COPY BINARY sends point / lseg / box / line / circle / tid as text, not their send format** \(filed 2026-11-16 by M0149-0001k\)
-  Kind: impl
-  Parent: M0149-0001k
-  - Repro: `copy \(select p, t from ti\) to stdout with \(format binary\)`
-    writes the text `\(1,1\)` as the field body.
-  - PG point\_send writes two big\-endian float8. tidsend writes a
-    big\-endian uint32 block, then a uint16 offset. lseg, box, line and
-    circle work the same way \(geo\_ops.c, tid.c\).
-  - First step: executor copy\_binary.go send / recv arms for the six types.
-  - 2026-11-17 \(CLOSES k4\): binary COPY ships the six types and money in PG's send formats.
-    - fixedgeo Send / Recv:
-      - fields big\-endian in storage order; tid as a uint32 block then a
-        uint16 offset;
-      - Recv reorders box corners and rejects a negative circle radius and
-        line A = B = 0, as geo\_ops.c does \(22P02\).
-    - copy\_binary.go send / recv arms for point / lseg / box / line /
-      circle / tid, plus money \(cash\_send / cash\_recv, int64\).
-    - Found and fixed: server\-side `COPY … FROM 'file' WITH \(FORMAT
-      binary\)` ignored the format and split the file into text lines
-      \(an int column failed on the "PGCOPY" signature\). RunCopyFromFile
-      now feeds a binary file through PushBinaryData, the STDIN reader.
-    - Probe \(tmp/catidx/s47\):
-      - goopg's binary COPY of a 7\-type table is byte\-identical to PG
-        18.3's \(cmp\);
-      - PG loads goopg's file, and goopg loads PG's file through both STDIN
-        and a server\-side file.
-    - Tests: fixedgeo TestSendRecv, TestCopyBinaryGeoTidMoney.
-    - Regress A/B over 13 cases unchanged.
-    - Gates: units, testport interop set \(\+ copy ports\), spotcheck, sf025
-      99, acceptance.
-    Movement: none — C3 / client\-tool interop fix \(regress A/B unchanged\)
-- [ ] **M0149-0001k5 — money residue: btree cash\_ops index keys, lc\_monetary, typed stavalues, source\-typed money casts** \(filed 2026-11-16 by M0149-0001k1\)
-  Kind: impl
-  Parent: M0149-0001k
-  - `create index on m\(v\)` errors "btree v0 only supports int4 / numeric
-    keys, got money"; PG has cash\_ops \(cash\_cmp\).
-  - Only lc\_monetary=C is supported. PG reads PGLC\_localeconv for the
-    symbols, grouping and sign positions \(cash.c\).
-  - money stavalues still use the legacy text blob.
-  - Two cast gaps:
-    - money::text renders the bare numeric: evalCast "text" does not see
-      the source type;
-    - the numeric→money assignment cast is rejected by the analyzer
-      \("column … has type money but expression has type numeric"\).
-  - First step: the btree key codec for money \(int8\-like over the Cash
-    count\), then the analyzer's assignment\-cast table.
-  - 2026-11-17 first slice: btree indexes on money, PG\-valid indclass for every indexable type, the assignment casts and money::text.
-    - btree key \(operators\_ddl encodeBTreeKeyForColumn, decodeScalarBTreeKey\):
-      the int64 Cash count as an int8 key \(cash\_cmp order\). Probes go
-      through moneyCents.
-    - Tuple\-format \(PG\-on\-disk\) index keys: pgindex\_keydesc maps money
-      to OIDMoney with the int8 comparator, only under fixed\_length\_money,
-      where the heap image is the Cash.
-    - Found and fixed: pg\_index.indclass was written as 0 for money, time,
-      timetz, cidr and the reg\* family, because
-      defaultColumnOpclassNameForType had no arm for them. A PG node then
-      failed every query on such a table with "bogus pg\_index tuple". They
-      now map to money\_ops / time\_ops / timetz\_ops / inet\_ops /
-      oid\_ops.
-    - EXPLAIN prints a literal against money as `'$12.00'::money`, in both
-      the qual and the Index Cond paths.
-    - Analyzer: numeric / int4 / int8 → money are assignment casts
-      \(pg\_cast castcontext 'a'\).
-    - `money::text` and the other text targets go through cash\_out \(CastExpr
-      SourceType\).
-    - Probe \(tmp/catidx/s48\):
-      - goopg index scans return the right rows, order both ways and
-        enforce unique;
-      - a PG cold start uses goopg's money index for equality, range and
-        ORDER BY;
-      - a PG\-inserted row reads back through the index on goopg.
-    - Still open in k5:
-      - lc\_monetary other than C;
-      - typed stavalues and money\[\] elements;
-      - `money \|\| text` prints the bare numeric;
-      - float8 → money is wrongly accepted as an assignment.
-    - Tests: TestMoneyBTreeKey, TestDefaultBtreeOpclassForIndexableTypes.
-    - Regress A/B over 18 cases unchanged.
-    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99,
-      acceptance.
-    Movement: none — C3 interop and correctness fix \(regress A/B unchanged\)
-  - 2026-11-17 second slice: money\[\] elements and money \|\| text.
-    - utils/adt/array ElemTypeInfo money arm \(790, 8, 'd'\), gated on
-      fixed\_length\_money. The encode element arm runs moneyCents; decode
-      renders cash\_out with array\_out quoting. A PG node reads the arrays
-      at 48 / 40 bytes.
-    - Planner moneyConcatOperand: a money operand of `\|\|` is cast to text
-      with SourceType money, so cash\_out renders it, as anytextcat does:
-      `m \|\| 'x'` = `$7.00x`. All three BinaryOp resolvers call it.
-    - Probe \(tmp/catidx/s49\): output equals PG 18.3, except the subscript
-      column name \(the pre\-existing k3 ledger row\) and the float8
-      assignment, filed as k5a.
-    - Test: TestMoneyArrayElements.
-    - Regress A/B over 10 cases unchanged.
-    - Gates: units, fire\-set \(fires=none\), testport interop set,
+  - Found 2026-11-15: PG 18.3 on a goopg directory answers `SELECT ctid FROM pg_database` with "column \"ctid\" does
+    not exist". goopg's bootstrap writes attnum > 0 rows only.
+  - PG: genbki / heap\_create\_with\_catalog writes the six system attributes \(attnum −1 … −6: ctid, xmin, cmin,
+    xmax, cmax, tableoid\) for every heap relation \(`heap.c` AddNewAttributeTuples, SysAtt\[\]\).
+  - First step: in bootstrapPgAttributeTuples, emit the six system rows for every relkind 'r' / 't' nailed
+    relation, then rebuild pg\_attribute's indexes. Verify `SELECT ctid, xmin FROM pg_database` on a PG cold start.
+  - 2026-11-15 COMPLETE:
+    - initdb writes PG's six system attributes \(SysAtt\[\]: ctid −1, xmin −2,
+      cmin −3, xmax −4, cmax −5, tableoid −6, with values checked against a
+      scratch initdb\) for every bootstrapped relkind r / t catalog, and
+      indexes them in pg\_attribute\_relid\_attnum\_index 2659.
+    - User tables get the same rows at CREATE / ALTER TABLE through the
+      table-persist funnel \(buildUserPGSystemAttributeRows; every relkind
+      but views, per heap\_create\_with\_catalog\). goopg's reload already
+      filters attnum > 0.
+    - PG 18.3 cold start: `SELECT ctid, xmin, tableoid` works on pg\_database,
+      pg\_class and a goopg-created user table \(before: "column \"ctid\" does
+      not exist"\). goopg's own pg\_attribute now lists the system rows, as PG
+      does.
+    - goopg itself still rejects `SELECT xmin` / cmin / xmax / cmax: already
+      filed as M0146-0239.
+    - Seven tests that counted user columns now filter attnum > 0 or expect
+      the extra index entries.
+    - Gates: units, postmaster, testport interop set, regress A/B on the 20
+      pg\_attribute cases \(no movement; join ±1 is the known flapper\),
       spotcheck, sf025 99, acceptance.
-    - Still open in k5: typed money stavalues \(they need money\-aware MCV
-      and histogram comparison in the optimizer\) and lc\_monetary for
-      non\-C locales.
-    Movement: none — correctness / interop fix \(regress A/B unchanged\)
-  - 2026-11-17 third slice: typed money statistics, with money\-aware optimizer comparison.
-    - executor statValueText renders money samples through cash\_out
-      \(`$42.00`\), so goopg's pg\_stats equals PG's. typedStatValueTypes
-      gains money \(8\-byte Cash elements under fixed\_length\_money, behind
-      the round\-trip guard\).
-    - Optimizer:
-      - moneyCastLiteral folds CastExpr\{StringConst → money\} to the
-        cash\_out text in both shape recognisers;
-      - numericValue and statNumericEqual compare money via cash\_in,
-        as convert\_numeric\_to\_scalar does for CASHOID.
-      - Before: money quals priced as column = expression, and histogram
-        bounds compared as text.
-    - Probe \(tmp/catidx/s51\): goopg vs PG 18.3 estimates for `=`, `=`,
-      `<` and `>` are 600 / 600 / 840 / 598 against 600 / 600 / 840 / 608,
-      with identical pg\_stats. Identical across a restart; a PG cold start
-      reads goopg's typed money stats.
-    - lc\_monetary: this host offers only C / C.utf8 / POSIX, which print
-      money identically, and PG rejects any other value here. goopg accepts
-      any lc\_\* value and always formats as C; filed as k5b.
-    - Tests: TestMoneyStatsComparison, plus a money case in
-      TestTypedStatValuesRoundTrip.
-    - Regress A/B over 9 cases unchanged \(join −1, a known flake\).
-    - Gates: units, fire\-set \(fires=none\), testport, spotcheck, sf025 99,
-      acceptance.
-    Movement: none — estimate / interop fix \(regress A/B unchanged; TPC fire\-set fires=none\)
-- [x] **M0149-0001k5b — lc\_monetary / lc\_numeric / lc\_time accept any value, and money always formats as C** \(filed 2026-11-17 by M0149-0001k5\)
-  Kind: impl
-  Parent: M0149-0001k5
-  - Repro on goopg: `set lc\_monetary = 'de\_DE.UTF\-8'` succeeds and `show`
-    returns it. PG 18.3 on the same host: 22023 "invalid value for
-    parameter "lc\_monetary"" \(check\_locale runs setlocale; the host has
-    only C / C.utf8 / POSIX\).
-  - On a host with other locales installed, PG formats money through
-    PGLC\_localeconv \(symbol, separators, sign position\). goopg's cash
-    package is C\-only.
-  - goopg's GUC registry has no check\-hook mechanism yet \(defaults.go
-    Variables carry no validator\).
-  - First step:
-    - a validator for the lc\_\* string GUCs that accepts "", C, POSIX and
-      the host's installed locales \(codeset spellings normalised\);
-    - then a cash locale table filled from the chosen lc\_monetary.
-  - 2026-11-17 \(CLOSES k5b\): lc\_\* values are validated as check\_locale does. Non\-C money formatting is not filed \(the lineage guard refused it\); it is in the 2026\-11\-17 ledger row.
-    - utils/misc locale\_check.go LocaleAvailable is setlocale's
-      availability answer on glibc:
-      - "", C, POSIX and C.UTF\-8 / C.utf8 are built in;
-      - otherwise a compiled locale directory under /usr/lib/locale or an
-        entry in locale\-archive \(its namehash table is read\), with the
-        codeset normalised as \_nl\_normalize\_codeset does \(UTF\-8 →
-        utf8\);
-      - LOCPATH, when set, replaces the default search, as in glibc.
-    - CheckFn localeCheck on lc\_monetary / lc\_numeric / lc\_time /
-      lc\_messages. The error is PG's 22023 "invalid value for parameter
-      "lc\_monetary": "de\_DE.UTF\-8"".
-    - Probe \(tmp/catidx/s52\): an 8\-statement SET / SHOW script is
-      identical to PG 18.3 on this C\-only host, apart from the verbose
-      LOCATION line.
-    - Test: TestLocaleAvailable \(fake locale dir, LOCPATH\).
-    - Regress A/B over 7 cases unchanged.
-    - Gates: units, postmaster, testport, spotcheck, sf025 99, acceptance.
-    Movement: none — correctness fix \(regress A/B unchanged\)
-- [x] **M0149-0001k5a — the analyzer accepts an explicit cast of any type into an INSERT / UPDATE target** \(filed 2026-11-17 by M0149-0001k5\)
-  Kind: impl
-  Parent: M0149-0001k5
-  - Repro on goopg: `create table zz\(d date, b bool, m money\)`, then:
-    - `insert into zz\(m\) values \(1.5::float8\)` stores $1.50;
-    - `insert into zz\(d\) values \(1.5::float8\)` fails "expected time,
-      got kind 7";
-    - `insert into zz\(b\) …` fails "expected bool, got kind 7".
-  - PG 18.3 rejects all three at parse analysis: 42804 "column "m" is of
-    type money but expression is of type double precision", with HINT "You
-    will need to rewrite or cast the expression."
-  - Cause: the analyzer's INSERT / UPDATE check does not see the cast's
-    target type. The analyzeExpr result for `x::float8` passes isAssignable.
-  - First step: find what analyzeExpr returns for a CastExpr in the VALUES
-    list, then make isAssignable reject casts with no pg\_cast assignment
-    path. Also adopt PG's message and HINT.
-  - 2026-11-17 \(CLOSES k5a\): explicit casts in assignment targets are judged by PG's assignment coercions.
-    - Analyzer castAssignmentError, called at INSERT VALUES, UPDATE SET and
-      ON CONFLICT DO UPDATE SET. A top\-level `x::T` is checked against
-      pg\_cast's assignment paths over a modelled family set:
-      - numbers inter\-convert;
-      - numeric / int4 / int8 → money \(not float or int2\);
-      - date ↔ timestamp\(tz\), and timestamp\(tz\) → time;
-      - anything → a string type;
-      - nothing else crosses families.
-    - The error is PG's 42804 "column "c" is of type X but expression is of
-      type Y", with HINT "You will need to rewrite or cast the expression."
-      and the cursor at the expression. Types outside the set \(domains,
-      user types, arrays\) keep today's acceptance.
-    - isAssignable now admits date ↔ timestamp\(tz\) and timestamp\(tz\) →
-      time. The analyzer types `::date` as date, so `'…'::date` into a
-      timestamp column used to be rejected.
-    - Probe \(tmp/catidx/s50\): a 12\-statement script \(INSERT / UPDATE
-      across money, date, bool, int, text, time, timestamp\) is identical to
-      PG 18.3, error text and cursors included.
-    - Test: TestCastAssignmentError.
-    - Regress A/B over 22 cases unchanged \(plpgsql 1233→1244→1235 on
-      re\-run, a known flake; no new message in its diff\).
-    - Gates: units, testport \(cold\-start / pg\_dump / logical\), spotcheck,
-      sf025 99, acceptance.
-    Movement: none — correctness fix \(regress A/B unchanged\)
-- [ ] **M0149-0001j — goopg-written pg\_statistic stavalues are unreadable on a PG node: 0-dimensional, text-typed arrays** \(filed 2026-11-16 by M0149-0001g; C3 interop, estimates only, below the item-10 rank\)
-  Kind: impl
-  Parent: M0149-0001g
-  - Repro, 2026\-11\-16, at 136ba8262:
-    - goopg: `CREATE TABLE s(i int, t text, d date)`, insert 2000 rows,
-      ANALYZE. goopg's own pg\_stats shows the right MCVs.
-    - PG 18.3 cold start on the directory: pg\_stats.most\_common\_vals is
-      `{}` and histogram\_bounds is NULL for all three columns.
-    - `EXPLAIN … WHERE i = 3` then estimates rows=1, where the true count
-      is 200.
-  - Cause 1: executor pgTextArrayBytes \(pg18\_user\_catalog\_rows.go\) never
-    writes ndim, so the ArrayType header says 0 dimensions.
-  - Cause 2: every stavalues slot is text\-element \(elemtype 25\) whatever
-    the column type. PG's update\_attstats \(analyze.c\) stores an anyarray of
-    the column's own type, and selfuncs compare its elements with the
-    column's operators.
-    - Fixing ndim alone would therefore be WORSE: int4eq / date\_lt /
-      numeric\_lt would run on text datums \(garbage selectivity; numeric
-      could crash\).
-  - Fix design:
-    - encode stavalues per column type in writeColumnStatRow: element
-      Datums from the value strings, encodeValuePG, typalign padding,
-      4\-byte varlena headers, ndim 1, elemtype = the column type's OID;
-    - decode in catalog.DecodePGStatisticRow: elemtype 25 keeps the legacy
-      path, which also reads the existing text blobs, including the TPC\-DS
-      corpora imports. Other element types go through a hook the executor
-      installs \(the RelAllVisibleFunc pattern\), formatting each element
-      exactly as ANALYZE produced it;
-    - siblings to keep in step: pg\_restore\_attribute\_stats import,
-      truncateColumnStatsToFit, the pg\_stats view.
-  - Gates: plan\-relevant through goopg's restart round\-trip. Run the census,
-    spotcheck and acceptance arm, plus a restart A/B of a goopg ANALYZE
-    \(EXPLAIN estimates must not move\). Then the PG cold\-start probe above:
-    the MCVs must be visible and the estimate rows=200.
-  - Unblocks: capturing the 412 catalog pg\_statistic rows of PG's initdb
-    \(the same typed encoder\).
-  - 2026-11-16 first slice: stavalues are typed for 10 column types.
-    - The types are int2, int4, int8, oid, numeric, float8, text, varchar,
-      bpchar and date. Their text form does not depend on session settings,
-      so ANALYZE's strings round\-trip exactly.
-    - pg\_statistic\_typed\_values.go:
-      - pgStatValuesBytes builds a 1\-D anyarray of the column's own type
-        through goopg's array codec \(ndim 1, elemtype = the type's OID\);
-      - decodeTypedStatValues is catalog.StatValuesDecoder, the hook that
-        catalog.DecodePGStatisticRow uses for non\-text element types. The
-        legacy text blobs on disk, including the TPC\-DS corpora imports,
-        still decode as before.
-    - The ANALYZE writer and truncateColumnStatsToFit pass the column type
-      \(buildUserPGStatisticRowTyped\). Other types keep the legacy
-      text\-element blob, which a PG node reads as empty rather than
-      mis\-typed.
-    - Probe \(tmp/catidx/s36\):
-      - a PG node now shows the MCVs of int / text / date / numeric columns;
-      - estimates move from rows=1 to rows=231 for i = 3 \(actual 200\) and
-        to 1132 for n > 50.5 \(actual 980\);
-      - timestamptz stays legacy;
-      - goopg's own EXPLAIN estimates are byte\-identical across a restart.
-    - TestTypedStatValuesRoundTrip pins ndim, elemtype and the exact
-      round\-trip for every type.
-    - Still open: timestamp / timestamptz / time \(DateStyle and TimeZone
-      dependent text\), bool, interval, array columns \(MCELEM / DECHIST
-      kinds\), and the 412 catalog pg\_statistic rows.
-    - Gates: units, initdb, postmaster, testport interop set, spotcheck,
-      sf025 99 \(run twice: \+20% then −25%, timing noise, plans 99/99 same\),
-      acceptance.
-    Movement: none — C3 interop fix \(goopg plans unchanged: restart A/B identical\)
-  - 2026-11-16 second slice: bool stavalues are typed too.
-    - ANALYZE renders bool as t / f \(Datum.Format\), the same as boolout and
-      the bool\[\] codec, so it round\-trips exactly.
-    - name was tried and dropped: goopg's array codec does not encode
-      name\[\] here and falls back to the text blob \(ledgered\).
-    - Probe \(tmp/catidx/s38\):
-      - a PG node reads b's MCVs `{f,t}` with frequencies `{0.9,0.1}`;
-      - PG estimates WHERE b at 222 and NOT b at 2001;
-      - goopg's own estimates are identical across a restart.
-    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99,
-      acceptance.
-    Movement: none — C3 interop fix \(goopg restart A/B identical\)
-  - 2026-11-16 third slice: name\[\] has a real element image, and name stavalues are typed.
-    - utils/adt/array ElemTypeInfo gains name \(OID 19, typlen 64,
-      typalign 'c'\). Encode and decode arms are siblings of the scalar
-      NameData arm: 64 bytes NUL\-padded, input truncated to 63 bytes.
-      Legacy name\[\] blobs \(elemtype 25, text bodies\) still decode on
-      their text path.
-    - "name" joins typedStatValueTypes.
-    - Probe \(tmp/catidx/s39\):
-      - a PG node reads name MCVs with their frequencies \(0.2 / 0.04\);
-      - a PG node reads goopg\-written name\[\] columns at PG's sizes
-        \(152 bytes for 2 elements, 88 for 1\); subscripts and `= ANY`
-        work;
-      - goopg's pg\_stats and name\[\] values survive two restarts.
-    - Pre\-existing goopg\-side gaps, also present at HEAD, ledgered:
-      - goopg's planner ignores name MCVs \(rows=119 = 1/ndistinct, where
-        PG uses the 0.2 frequency\);
-      - goopg's pg\_column\_size\(name\[\]\) prints 6.
-    - Regress A/B: arrays / name / stats / rowtypes / privileges unchanged.
-    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99
-      \(PLAN\-SHAPE same\), acceptance.
-    Movement: none — C3 interop fix \(regress A/B unchanged; goopg restart round\-trip identical\)
-  - 2026-11-16 fourth slice: goopg's planner reads name statistics.
-    - Cause: the resolver wraps a literal compared with a name column in
-      CastExpr\{StringConst → name\} \(planner.go, M0097\-0003\).
-      normalizeColumnConst did not see that as a constant, so `c = 'hot'`
-      was priced as column = expression \(1/ndistinct: rows=119 where PG
-      says 500\).
-    - Fix: optimizer nameCastLiteral folds that cast \(implicit or
-      explicit, no typmod\) to the name Const eval\_const\_expressions
-      produces, truncated to 63 bytes as namein does. Both shape
-      recognisers use it: normalizeColumnConst and
-      normalizeColumnConstRange.
-    - Probe vs PG 18.3 \(tmp/catidx/s40\):
-      - `c = 'hot'`: 500 = 500; `'hot' = c`: 500 = 500;
-      - `c <> 'hot'`: 2000 = 2000; `c < 'nm1'`: 600 = 600;
-      - on a 3000\-row unique\-ish column: `c < 'k2'`: 1139 = 1139,
-        `c = 'k5'`: 1 = 1.
-      - Still off: `c = 'zzz'` \(a value outside an MCV list that covers
-        every distinct value\) gives 12 where PG gives 1. Text columns do
-        the same; it is the generic fallback in eqSelectivityForColumn
-        \(ledgered\).
-    - TestNameCastLiteralReadsStatistics pins the fold, the truncation and
-      the MCV hit.
-    - Gates: units, fire\-set \(fires=none on all corpora\), spotcheck,
-      sf025 99 \(PLAN\-SHAPE same\), acceptance. Regress A/B over 9 cases
-      unchanged \(join 2837→2836, a known flake\).
-    Movement: none — estimate fix on name columns \(TPC\-H/TPC\-DS plans unchanged: fire\-set fires=none\)
-  - 2026-11-16 fifth slice: the date\-time types are typed, behind a round\-trip guard.
-    - Round\-trip guard \(pgStatValuesBytes\):
-      - a typed blob is kept only if it decodes back to exactly the
-        strings ANALYZE produced;
-      - so text rendered under a non\-default DateStyle / TimeZone keeps
-        the legacy blob, which a PG node reads as no statistics;
-      - this also closes a latent slice\-1 hole: a DMY `05/11/2026` date
-        would have been encoded as May 11.
-    - typedStatValueTypes gains time, timetz, timestamp, timestamptz and
-      interval.
-    - ANALYZE rendered time / timetz values as timestamps
-      \(`1970\-01\-01 23:00:00`, timetz losing its zone\). New
-      statValueText renders them through time\_out / timetz\_out, the leaf
-      functions COPY TO uses. All four sibling sites use it: MCVs,
-      histogram bounds, stats import \(statsColumnValueText\) and the index
-      endpoint probe.
-    - goopg's own estimates: `t < '06:00'` on a time column moved from
-      rows=1 \(HEAD\) to 764 \(actual 750\); timetz from 1 to 750.
-      Identical across two restarts.
-    - PG cold\-start probe \(tmp/catidx/s41\):
-      - all five types' MCVs and histograms are read;
-      - range estimates are 791\-814 against 750\-753 actual \(reltuples
-        scaling\);
-      - the DMY session's date column stays legacy.
-    - Pre\-existing gaps, ledgered:
-      - goopg ANALYZE writes no histogram for interval;
-      - goopg's timetz histogram order differs from timetz\_cmp;
-      - goopg lacks `timestamp \+ make\_interval\(…\)` and
-        `int \* interval`.
-    - Tests: TestTypedStatValuesRoundTrip gains the five types;
-      TestTypedStatValuesNonCanonicalFallsBack covers DMY, German, a \+09
-      session and Postgres style.
-    - Gates: units, spotcheck, sf025 99 \(PLAN\-SHAPE same\), acceptance.
-      Regress A/B over 11 cases unchanged \(join −1, a known flake\).
-    Movement: none — C3 interop fix plus a goopg time/timetz estimate fix \(TPC plans unchanged\)
-- [!] **M0149-0001i — regnamespace has no name-resolution seam: `'public'::regnamespace::oid` errors, `99::regnamespace` prints 99** \(filed 2026-11-16 by M0149-0001g slice 24; correctness, below the item-10 rank\)
+    Movement: none — C3 cold-start fix \(regress A/B unchanged\)
+- [x] **M0149-0001f — goopg's own catalog does not expose pg\_shdepend / pg\_shdescription**
   Kind: impl
   Parent: none
-  - **PARKED `[!]` 2026-11-23 (owner, anti-detour):** not a proven prerequisite of any M0149 TAP test (M0149-0001 closed `[x]` with 034 passing). Reopen only when a selected TAP task cites this as a proven blocker; its descendants stay unselectable (S7).
-  - Repro on goopg: `select 'public'::regnamespace::oid` → "invalid input syntax for type oid"; `select 99::regnamespace` → `99`. PG 18.3: 2200 and `pg_toast`.
-  - PG: regnamespacein / regnamespaceout \(postgres/src/backend/utils/adt/regproc.c\): a single identifier \(42602 "invalid name syntax" otherwise\), resolved by get\_namespace\_oid \(3F000 when missing\); output is quote\_identifier of the name, or the numeric OID when dangling.
-  - goopg: "regnamespace" is missing from every reg\* sibling list, so it stays unresolved text:
-    - regIdentifierInput / regOutShared / isRegIdentifierTypeName \(executor/reg\_identifier.go\);
-    - the 4\-byte encode arms \(executor/codec.go 649 / 1772, copy\_binary.go, codec\_array.go, btree\_scalar\_keys.go\);
-    - postmaster/dispatch.go's wire output list, utils/adt/array/pgarray.go, xlog/pgoutput.go, optimizer/planner.go, catalog physical\_align.go.
-  - First step:
-    - add the input and output arms;
-    - add "regnamespace" to all the lists above together \(Hard-won Rule \#2\);
-    - re-run the full regress suite, since a regnamespace column's on-disk encoding changes \(Rule \#5\).
+  - Found 2026-11-15: on goopg, `SELECT count(*) FROM pg_shdepend` returns 42P01 "relation \"pg\_shdepend\" does not
+    exist", although the on-disk catalog now exists \(M0149-0001c\). PG always has both relations.
+  - First step: register pg\_shdepend and pg\_shdescription as catalog tables backed by global/1214 and
+    global/2396. Then decide whether goopg records shared dependencies \(owner and ACL of databases, roles,
+    tablespaces: `shdepend.c`\).
 - [!] **M0149-0001g — goopg's bootstrap catalog image diverges from PG 18.3: 20 catalog descriptors, 19 missing and some empty indexes, 29 missing TOAST relations, local relhasindex false; PG-side CREATE TABLE segfaults** \(filed 2026-11-15; S2 — a PG 18.3 node crashes and would write malformed catalog rows on a goopg directory\)
   Kind: impl
   Parent: none
@@ -15649,44 +12991,2708 @@ verify each at HEAD when the task starts.
       6 cases \(dependency, misc\_sanity, object\_address, psql, sequence,
       alter\_table; no movement\), spotcheck, sf025 99, acceptance.
     Movement: none — catalog conformance \(regress A/B unchanged\)
-- [x] **M0149-0001e — bootstrapped catalogs carry no system-column pg\_attribute rows \(ctid, xmin, …\)**
+- [ ] **M0149-0001j — goopg-written pg\_statistic stavalues are unreadable on a PG node: 0-dimensional, text-typed arrays** \(filed 2026-11-16 by M0149-0001g; C3 interop, estimates only, below the item-10 rank\)
+  Kind: impl
+  Parent: M0149-0001g
+  - Repro, 2026\-11\-16, at 136ba8262:
+    - goopg: `CREATE TABLE s(i int, t text, d date)`, insert 2000 rows,
+      ANALYZE. goopg's own pg\_stats shows the right MCVs.
+    - PG 18.3 cold start on the directory: pg\_stats.most\_common\_vals is
+      `{}` and histogram\_bounds is NULL for all three columns.
+    - `EXPLAIN … WHERE i = 3` then estimates rows=1, where the true count
+      is 200.
+  - Cause 1: executor pgTextArrayBytes \(pg18\_user\_catalog\_rows.go\) never
+    writes ndim, so the ArrayType header says 0 dimensions.
+  - Cause 2: every stavalues slot is text\-element \(elemtype 25\) whatever
+    the column type. PG's update\_attstats \(analyze.c\) stores an anyarray of
+    the column's own type, and selfuncs compare its elements with the
+    column's operators.
+    - Fixing ndim alone would therefore be WORSE: int4eq / date\_lt /
+      numeric\_lt would run on text datums \(garbage selectivity; numeric
+      could crash\).
+  - Fix design:
+    - encode stavalues per column type in writeColumnStatRow: element
+      Datums from the value strings, encodeValuePG, typalign padding,
+      4\-byte varlena headers, ndim 1, elemtype = the column type's OID;
+    - decode in catalog.DecodePGStatisticRow: elemtype 25 keeps the legacy
+      path, which also reads the existing text blobs, including the TPC\-DS
+      corpora imports. Other element types go through a hook the executor
+      installs \(the RelAllVisibleFunc pattern\), formatting each element
+      exactly as ANALYZE produced it;
+    - siblings to keep in step: pg\_restore\_attribute\_stats import,
+      truncateColumnStatsToFit, the pg\_stats view.
+  - Gates: plan\-relevant through goopg's restart round\-trip. Run the census,
+    spotcheck and acceptance arm, plus a restart A/B of a goopg ANALYZE
+    \(EXPLAIN estimates must not move\). Then the PG cold\-start probe above:
+    the MCVs must be visible and the estimate rows=200.
+  - Unblocks: capturing the 412 catalog pg\_statistic rows of PG's initdb
+    \(the same typed encoder\).
+  - 2026-11-16 first slice: stavalues are typed for 10 column types.
+    - The types are int2, int4, int8, oid, numeric, float8, text, varchar,
+      bpchar and date. Their text form does not depend on session settings,
+      so ANALYZE's strings round\-trip exactly.
+    - pg\_statistic\_typed\_values.go:
+      - pgStatValuesBytes builds a 1\-D anyarray of the column's own type
+        through goopg's array codec \(ndim 1, elemtype = the type's OID\);
+      - decodeTypedStatValues is catalog.StatValuesDecoder, the hook that
+        catalog.DecodePGStatisticRow uses for non\-text element types. The
+        legacy text blobs on disk, including the TPC\-DS corpora imports,
+        still decode as before.
+    - The ANALYZE writer and truncateColumnStatsToFit pass the column type
+      \(buildUserPGStatisticRowTyped\). Other types keep the legacy
+      text\-element blob, which a PG node reads as empty rather than
+      mis\-typed.
+    - Probe \(tmp/catidx/s36\):
+      - a PG node now shows the MCVs of int / text / date / numeric columns;
+      - estimates move from rows=1 to rows=231 for i = 3 \(actual 200\) and
+        to 1132 for n > 50.5 \(actual 980\);
+      - timestamptz stays legacy;
+      - goopg's own EXPLAIN estimates are byte\-identical across a restart.
+    - TestTypedStatValuesRoundTrip pins ndim, elemtype and the exact
+      round\-trip for every type.
+    - Still open: timestamp / timestamptz / time \(DateStyle and TimeZone
+      dependent text\), bool, interval, array columns \(MCELEM / DECHIST
+      kinds\), and the 412 catalog pg\_statistic rows.
+    - Gates: units, initdb, postmaster, testport interop set, spotcheck,
+      sf025 99 \(run twice: \+20% then −25%, timing noise, plans 99/99 same\),
+      acceptance.
+    Movement: none — C3 interop fix \(goopg plans unchanged: restart A/B identical\)
+  - 2026-11-16 second slice: bool stavalues are typed too.
+    - ANALYZE renders bool as t / f \(Datum.Format\), the same as boolout and
+      the bool\[\] codec, so it round\-trips exactly.
+    - name was tried and dropped: goopg's array codec does not encode
+      name\[\] here and falls back to the text blob \(ledgered\).
+    - Probe \(tmp/catidx/s38\):
+      - a PG node reads b's MCVs `{f,t}` with frequencies `{0.9,0.1}`;
+      - PG estimates WHERE b at 222 and NOT b at 2001;
+      - goopg's own estimates are identical across a restart.
+    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99,
+      acceptance.
+    Movement: none — C3 interop fix \(goopg restart A/B identical\)
+  - 2026-11-16 third slice: name\[\] has a real element image, and name stavalues are typed.
+    - utils/adt/array ElemTypeInfo gains name \(OID 19, typlen 64,
+      typalign 'c'\). Encode and decode arms are siblings of the scalar
+      NameData arm: 64 bytes NUL\-padded, input truncated to 63 bytes.
+      Legacy name\[\] blobs \(elemtype 25, text bodies\) still decode on
+      their text path.
+    - "name" joins typedStatValueTypes.
+    - Probe \(tmp/catidx/s39\):
+      - a PG node reads name MCVs with their frequencies \(0.2 / 0.04\);
+      - a PG node reads goopg\-written name\[\] columns at PG's sizes
+        \(152 bytes for 2 elements, 88 for 1\); subscripts and `= ANY`
+        work;
+      - goopg's pg\_stats and name\[\] values survive two restarts.
+    - Pre\-existing goopg\-side gaps, also present at HEAD, ledgered:
+      - goopg's planner ignores name MCVs \(rows=119 = 1/ndistinct, where
+        PG uses the 0.2 frequency\);
+      - goopg's pg\_column\_size\(name\[\]\) prints 6.
+    - Regress A/B: arrays / name / stats / rowtypes / privileges unchanged.
+    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99
+      \(PLAN\-SHAPE same\), acceptance.
+    Movement: none — C3 interop fix \(regress A/B unchanged; goopg restart round\-trip identical\)
+  - 2026-11-16 fourth slice: goopg's planner reads name statistics.
+    - Cause: the resolver wraps a literal compared with a name column in
+      CastExpr\{StringConst → name\} \(planner.go, M0097\-0003\).
+      normalizeColumnConst did not see that as a constant, so `c = 'hot'`
+      was priced as column = expression \(1/ndistinct: rows=119 where PG
+      says 500\).
+    - Fix: optimizer nameCastLiteral folds that cast \(implicit or
+      explicit, no typmod\) to the name Const eval\_const\_expressions
+      produces, truncated to 63 bytes as namein does. Both shape
+      recognisers use it: normalizeColumnConst and
+      normalizeColumnConstRange.
+    - Probe vs PG 18.3 \(tmp/catidx/s40\):
+      - `c = 'hot'`: 500 = 500; `'hot' = c`: 500 = 500;
+      - `c <> 'hot'`: 2000 = 2000; `c < 'nm1'`: 600 = 600;
+      - on a 3000\-row unique\-ish column: `c < 'k2'`: 1139 = 1139,
+        `c = 'k5'`: 1 = 1.
+      - Still off: `c = 'zzz'` \(a value outside an MCV list that covers
+        every distinct value\) gives 12 where PG gives 1. Text columns do
+        the same; it is the generic fallback in eqSelectivityForColumn
+        \(ledgered\).
+    - TestNameCastLiteralReadsStatistics pins the fold, the truncation and
+      the MCV hit.
+    - Gates: units, fire\-set \(fires=none on all corpora\), spotcheck,
+      sf025 99 \(PLAN\-SHAPE same\), acceptance. Regress A/B over 9 cases
+      unchanged \(join 2837→2836, a known flake\).
+    Movement: none — estimate fix on name columns \(TPC\-H/TPC\-DS plans unchanged: fire\-set fires=none\)
+  - 2026-11-16 fifth slice: the date\-time types are typed, behind a round\-trip guard.
+    - Round\-trip guard \(pgStatValuesBytes\):
+      - a typed blob is kept only if it decodes back to exactly the
+        strings ANALYZE produced;
+      - so text rendered under a non\-default DateStyle / TimeZone keeps
+        the legacy blob, which a PG node reads as no statistics;
+      - this also closes a latent slice\-1 hole: a DMY `05/11/2026` date
+        would have been encoded as May 11.
+    - typedStatValueTypes gains time, timetz, timestamp, timestamptz and
+      interval.
+    - ANALYZE rendered time / timetz values as timestamps
+      \(`1970\-01\-01 23:00:00`, timetz losing its zone\). New
+      statValueText renders them through time\_out / timetz\_out, the leaf
+      functions COPY TO uses. All four sibling sites use it: MCVs,
+      histogram bounds, stats import \(statsColumnValueText\) and the index
+      endpoint probe.
+    - goopg's own estimates: `t < '06:00'` on a time column moved from
+      rows=1 \(HEAD\) to 764 \(actual 750\); timetz from 1 to 750.
+      Identical across two restarts.
+    - PG cold\-start probe \(tmp/catidx/s41\):
+      - all five types' MCVs and histograms are read;
+      - range estimates are 791\-814 against 750\-753 actual \(reltuples
+        scaling\);
+      - the DMY session's date column stays legacy.
+    - Pre\-existing gaps, ledgered:
+      - goopg ANALYZE writes no histogram for interval;
+      - goopg's timetz histogram order differs from timetz\_cmp;
+      - goopg lacks `timestamp \+ make\_interval\(…\)` and
+        `int \* interval`.
+    - Tests: TestTypedStatValuesRoundTrip gains the five types;
+      TestTypedStatValuesNonCanonicalFallsBack covers DMY, German, a \+09
+      session and Postgres style.
+    - Gates: units, spotcheck, sf025 99 \(PLAN\-SHAPE same\), acceptance.
+      Regress A/B over 11 cases unchanged \(join −1, a known flake\).
+    Movement: none — C3 interop fix plus a goopg time/timetz estimate fix \(TPC plans unchanged\)
+- [ ] **M0149-0001k — WRONG RESULTS on a PG node: goopg stores money / point / lseg / box / line / circle / tid / aclitem columns as varlena, not PG's fixed\-length form** \(filed 2026-11-16 by M0149-0001g; S2\)
+  Kind: impl
+  Parent: M0149-0001g
+  - Repro, 2026\-11\-16, at f2068bdbf:
+    - goopg: `CREATE TABLE g(id int, m money, p point, b box, t tid, after int)`
+      and `INSERT … VALUES (1, '12.34', '(1.5,2)', '(1,1),(0,0)', '(3,4)', 99)`;
+      goopg reads the row back correctly.
+    - PG 18.3 cold start on the directory reads m = $33,284,856,530,830,756.35,
+      p = \(8.03e\-96, 2.69e\-110\), b = garbage and t = \(535830532,0\).
+    - `after` reads **340322** instead of 99: the varlena widths shift every
+      later column, so one such column corrupts the whole row.
+  - PG: these are fixed\-length pass\-by\-reference \(or, for money, int8\-like
+    by\-value\) types. pg\_type typlen / typalign:
+    - money 8 'd';
+    - point 16 'd', lseg 32 'd', box 32 'd', line 24 'd', circle 24 'd';
+    - tid 6 's';
+    - aclitem 16 'd'.
+  - goopg: catalog.PhysicalTypeIsVarlena defaults them to varlena
+    \(knownAlignGaps in catalog/physical\_align\_bki\_test.go\).
+  - Fix design:
+    - give each type its PG fixed\-length encode/decode in the heap codec
+      \(executor codec.go encodeValuePG / decodePhysicalPGValueMctx\) and in
+      every sibling: physical\_align / PhysicalTypeIsVarlena, coltypeinfo,
+      pgoutput \(xlog\), COPY binary, array element encode/decode, and
+      btree keys for money / tid;
+    - then drop those knownAlignGaps entries.
+    - Existing goopg data in the old varlena form becomes unreadable, so a
+      decision is needed: dual\-read by format version, or accept for
+      pre\-release clusters. The bench corpora carry none of these types.
+    - Rule \#5: run the full regress suite.
+  - Also seen: goopg rejects `12.34::numeric` into a money column \("column
+    m has type money but expression has type numeric"\); PG has an
+    assignment cast numeric→money.
+  - Rank: S2, awaiting owner placement \(below item 10 per the S7
+    carve\-out unless placed\).
+  > \#\# ESCALATION 2026\-11\-16 \(S2\) — M0149\-0001k: a PG node misreads goopg\-written money/point/box/tid/… columns and every column after them
+  > Filed under M0149\-0001g. Wrong results in the C3 PG\-on\-goopg\-data setting; goopg itself reads its data correctly. The fix is a heap\-codec format change that needs an owner decision on existing data. Owner placement requested.
+  - 2026-11-16 first slice: point / lseg / box / line / circle / tid are stored in PG's fixed\-length form, behind a cluster capability.
+    - The data\-compat question is avoided rather than decided:
+      - initdb lists `fixed\_length\_geometric\_tid` in
+        global/pg\_goopg\_features, and open sets
+        catalog.FixedLengthGeoTid from it;
+      - this is the null\_keyed\_index\_entries pattern: older clusters
+        keep reading and writing varlena, so no stored value changes
+        meaning.
+    - New leaf package internal/utils/adt/fixedgeo: Width / Encode /
+      Decode over PG's structs \(Point, LSEG, BOX high\-then\-low, LINE,
+      CIRCLE, ItemPointerData bi\_hi/bi\_lo/ip\_posid\). Rendering uses
+      catalog.PGFloatOut, so a decoded value equals goopg's canonical text.
+    - Consumers:
+      - catalog PhysicalTypeIsVarlena / PhysicalTypeAlign \('d', or 's'
+        for tid\);
+      - executor encodeValuePG / decodePhysicalPGValueLowered \(the decode
+        arm falls through to the varlena default when the flag is off\);
+      - the pgoutput decoder.
+      The Datum stays the canonical text.
+    - Probe \(tmp/catidx/s42\):
+      - goopg round\-trips the rows and is identical across two restarts;
+      - a PG 18.3 cold start reads every value and the column after them
+        \(99, not 340322\), at PG's sizes \(16 / 32 / 6\);
+      - PG\-inserted rows read back on goopg;
+      - a cluster with the feature line removed keeps the varlena format.
+    - Tests:
+      - fixedgeo TestRoundTrip / TestPGLayout;
+      - catalog TestFixedLengthGeoTidMatchesPostgresBKI \(typlen/typalign
+        from postgres.bki, flag on and off\);
+      - executor TestFixedLengthGeoTidHeapImage \(36\-byte PG row\);
+      - xlog TestEncodePgoTuplePhysicalFixedGeoTid;
+      - TestGoopgFeaturesMarker now lists 7 features.
+    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99,
+      acceptance. Rule \#5 regress A/B over 31 cases \(all geometric / tid
+      cases, create\_index, copy, arrays, alter\_table, type\_sanity,
+      opr\_sanity, …\): every count identical.
+    - Still open: money and aclitem \(children below\); the
+      knownAlignGaps entries stay for the flag\-off format.
+    Movement: none — C3 interop fix \(regress A/B 31 cases unchanged\)
+- [!] **M0149-0001h — has\_database\_privilege is not implemented: psql \\l+ fails** \(filed 2026-11-16; correctness / client-tool conformance, below the item-10 rank\)
   Kind: impl
   Parent: none
-  - Found 2026-11-15: PG 18.3 on a goopg directory answers `SELECT ctid FROM pg_database` with "column \"ctid\" does
-    not exist". goopg's bootstrap writes attnum > 0 rows only.
-  - PG: genbki / heap\_create\_with\_catalog writes the six system attributes \(attnum −1 … −6: ctid, xmin, cmin,
-    xmax, cmax, tableoid\) for every heap relation \(`heap.c` AddNewAttributeTuples, SysAtt\[\]\).
-  - First step: in bootstrapPgAttributeTuples, emit the six system rows for every relkind 'r' / 't' nailed
-    relation, then rebuild pg\_attribute's indexes. Verify `SELECT ctid, xmin FROM pg_database` on a PG cold start.
-  - 2026-11-15 COMPLETE:
-    - initdb writes PG's six system attributes \(SysAtt\[\]: ctid −1, xmin −2,
-      cmin −3, xmax −4, cmax −5, tableoid −6, with values checked against a
-      scratch initdb\) for every bootstrapped relkind r / t catalog, and
-      indexes them in pg\_attribute\_relid\_attnum\_index 2659.
-    - User tables get the same rows at CREATE / ALTER TABLE through the
-      table-persist funnel \(buildUserPGSystemAttributeRows; every relkind
-      but views, per heap\_create\_with\_catalog\). goopg's reload already
-      filters attnum > 0.
-    - PG 18.3 cold start: `SELECT ctid, xmin, tableoid` works on pg\_database,
-      pg\_class and a goopg-created user table \(before: "column \"ctid\" does
-      not exist"\). goopg's own pg\_attribute now lists the system rows, as PG
-      does.
-    - goopg itself still rejects `SELECT xmin` / cmin / xmax / cmax: already
-      filed as M0146-0239.
-    - Seven tests that counted user columns now filter attnum > 0 or expect
-      the extra index entries.
-    - Gates: units, postmaster, testport interop set, regress A/B on the 20
-      pg\_attribute cases \(no movement; join ±1 is the known flapper\),
+  - **PARKED `[!]` 2026-11-23 (owner, anti-detour):** not a proven prerequisite of any M0149 TAP test (M0149-0001 closed `[x]` with 034 passing). Reopen only when a selected TAP task cites this as a proven blocker; its descendants stay unselectable (S7).
+  - Repro: goopg `psql -c '\\l+'` → "function pg\_catalog.has\_database\_privilege does not exist". pg\_proc
+    seeds OIDs 2250/2251 \(and the other overloads\), but the executor has no handler.
+  - PG: `has_database_privilege` family in utils/adt/acl.c \(name/oid user × text/oid database × privilege
+    text, plus the two-argument current\_user forms\), with CREATE / CONNECT / TEMP / TEMPORARY privileges.
+  - First step: implement the six overloads over goopg's datacl store \(the same ACL source pg\_database.datacl
+    renders\), then compare `\\l+` against the PG oracle.
+  - 2026-11-17 first slice: has\_database\_privilege works and `\\l+` equals PG.
+    - executor has\_database\_privilege.go is a port of acl.c's six
+      overloads:
+      - role by name via get\_role\_oid\_or\_public \(42704\), by OID, or the
+        effective user;
+      - database by name \(3D000\) or display OID \(NULL when unknown, via the
+        new catalog DatabaseNameByDisplayOID\);
+      - convert\_database\_priv\_string: comma list, case\-insensitive,
+        WITH GRANT OPTION, 22023;
+      - aclmask: superuser; the owner's privileges give every grant option;
+        entries for PUBLIC, the role and the roles it has privileges of;
+        NULL datacl = acldefault\('d'\).
+      - The planner's exprType gives bool.
+    - Found and fixed: goopg's initdb left template0 / template1 datacl NULL.
+      PG's initdb REVOKEs CREATE,TEMPORARY FROM public, giving
+      `\{=c/postgres,postgres=CTc/postgres\}`. templateDatacl seeds it, and
+      the heap reload restores it on restart.
+      TestDatabaseACLSurvivesRestartViaCatalogHeap's control now asserts PG's
+      value instead of the old NULL divergence.
+    - Probe \(tmp/catidx/s53\):
+      - a 13\-statement script \(grants, revokes, PUBLIC, grant options,
+        errors\) is identical to PG 18.3;
+      - `\\l+` is identical apart from database sizes;
+      - restart\-stable.
+    - Test: TestHasDatabasePrivilege.
+    - Regress A/B over 7 cases unchanged.
+    - Gates: units, postmaster, fire\-set \(fires=none\), testport interop
+      set, spotcheck, sf025 99, acceptance.
+    - The rest of the has\_\*\_privilege family is missing \(filed as
+      M0149\-0001h1\).
+    Movement: none — client\-tool conformance \(psql `\\l\+`\); regress A/B unchanged
+- [ ] **M0149-0001h1 — the rest of the has\_\*\_privilege family is missing: has\_table / schema / column / sequence / function / type / language / foreign\_data\_wrapper / server / tablespace / parameter / largeobject\_privilege** \(filed 2026-11-17 by M0149-0001h\)
+  Kind: impl
+  Parent: M0149-0001h
+  - Repro on goopg: `select has\_table\_privilege\('pg\_class','select'\)` →
+    "function has\_table\_privilege does not exist". The same holds for
+    has\_schema\_privilege and the rest. pg\_proc seeds them; there is no
+    executor handler. psql `\\dp`, pg\_dump and many regress cases
+    \(privileges, rowsecurity\) call them.
+  - PG: utils/adt/acl.c, one family per object kind, with the same role /
+    object / privilege\-string resolution as has\_database\_privilege.
+  - First step: generalise has\_database\_privilege.go's aclmask evaluation
+    over goopg's per\-object ACL texts \(relacl / nspacl / attacl / proacl /
+    typacl\). Start with has\_table\_privilege and has\_schema\_privilege,
+    then measure regress privileges.
+  - 2026-11-17 first slice: has\_table\_privilege and has\_schema\_privilege; shared evaluator.
+    - executor has\_privilege\_common.go:
+      - privilegeArgs: role via get\_role\_oid\_or\_public / OID / effective
+        user;
+      - parsePrivList: convert\_\*\_priv\_string, WITH GRANT OPTION, 22023;
+      - aclAnyHeld: aclmask with ACLMASK\_ANY — superuser; owner\-privileged
+        roles hold every grant option; PUBLIC / role / HasPrivsOfRole
+        entries; acldefault for a NULL ACL; pg\_read\_all\_data /
+        pg\_write\_all\_data / pg\_maintain implied privileges.
+      - has\_database\_privilege now uses it.
+    - has\_table\_privilege:
+      - a name goes through regclass input \(42P01, no cursor\); an OID
+        returns NULL when unknown;
+      - letters arwdDxtm; sequences use SequenceRelaclText / rwU.
+    - has\_schema\_privilege: by name \(3F000\) or OID \(NULL\); UC.
+    - Probe \(tmp/catidx/s54\): a 34\-statement grant / role / PUBLIC /
+      predefined\-role / error script matches PG 18.3 on every function
+      result. The remaining differences: the GRANT role command tag
+      \("GRANT" vs PG's "GRANT ROLE", pre\-existing\).
+    - Regress: privileges 1242→993 \(inventory updated\); 11 other cases
+      unchanged.
+    - Still missing in privileges.sql: has\_largeobject / function / column /
+      sequence / type\_privilege. Also missing: pg\_read\_all\_stats SELECT
+      grants on the stats views \(system\_views.sql\), and the
+      pg\_shmem\_allocations\* views.
+    - Tests: TestHasTableSchemaPrivilege.
+    - Gates: units, fire\-set \(fires=none\), testport, spotcheck, sf025 99,
+      acceptance.
+    Movement: regress privileges 1242→993
+  - 2026-11-17 second slice: has\_column / has\_any\_column / has\_sequence / has\_function / has\_type\_privilege.
+    - executor has\_privilege\_objects.go, on the shared evaluator:
+      - column: column\_privilege\_check — attacl first, then relacl; a name
+        \(42703; the pg.dropped name → NULL\) or an int2 attnum; system
+        columns; a missing table OID or attnum → NULL;
+      - any\_column: table privilege, else any non\-dropped column;
+      - sequence: USAGE / SELECT / UPDATE parsed before the name; 42809 for a
+        non\-sequence;
+      - function: regprocedure input \(42883\) or OID; user routines,
+        aggregates and the full builtin pg\_proc table; PUBLIC EXECUTE;
+      - type: regtype input \(42704\) or OID; arrays follow the element type;
+        PUBLIC USAGE.
+    - Found: object\_aclmask\_ext checks superuser before the lookup, so a
+      superuser gets **true** for an unknown function / type / schema /
+      database OID \(NULL for other roles\). has\_schema / has\_database
+      returned NULL; missingObjectResult fixes all four. Relations stay NULL.
+    - Probe \(tmp/s55 vs PG 18.3\): grants, revokes, dropped / system /
+      unknown columns, sequences, arrays, unknown OIDs, errors, and a
+      `SET ROLE` non\-superuser pass — identical.
+    - Regress: privileges 993→889 \(inventory updated\); 10 other cases
+      unchanged.
+    - Remaining in privileges.diff: has\_largeobject\_privilege \(26\) —
+      goopg has no large objects \(filed M0149\-0001h1a\). Still missing
+      here: has\_language / foreign\_data\_wrapper / server / tablespace /
+      parameter\_privilege.
+    - Test: TestHasObjectPrivileges.
+    - Gates: units, fire\-set \(fires=none\), spotcheck, sf025 99,
+      acceptance \(values identical\).
+    Movement: regress privileges 993→889
+- [ ] **M0149-0001h1a — large objects are not implemented: lo\_create / lo\_unlink / lo\_\* and has\_largeobject\_privilege do not exist** \(filed 2026-11-17 by M0149-0001h1\)
+  Kind: impl
+  Parent: M0149-0001h1
+  - Repro on goopg: `select lo_create(1001)` → "function lo\_create does not
+    exist"; `select has_largeobject_privilege(1001, 'SELECT')` → "function
+    has\_largeobject\_privilege does not exist". Regress privileges has 26
+    such errors plus 8 lo\_create and 4 lo\_unlink.
+  - PG: be\-fsstubs.c / inv\_api.c over pg\_largeobject\_metadata \(lomowner,
+    lomacl\) and pg\_largeobject \(loid, pageno, data\); GRANT / REVOKE ON
+    LARGE OBJECT; has\_largeobject\_privilege \(acl.c, pg\_largeobject\_aclmask\_snapshot;
+    lo\_compat\_privileges\).
+  - goopg bootstraps pg\_largeobject \(2613\) and its index for PG nodes
+    \(M0149\-0001g slice 30\) but has no SQL\-side store or functions.
+  - First step: a metadata store \(OID, owner, ACL\) with lo\_create /
+    lo\_unlink / lo\_from\_bytea / lo\_get, rendered as
+    pg\_largeobject\_metadata; then has\_largeobject\_privilege on the shared
+    evaluator \(letters rw, acldefault owner rw, no PUBLIC\).
+  - 2026-11-17 first slice: pg\_largeobject\_metadata as a real heap; lo\_create / lo\_creat / lo\_unlink; has\_largeobject\_privilege.
+    - initdb open.go registers pg\_largeobject\_metadata \(2995\) per database
+      as a real MVCC table; RegisterRealTable replaces the virtual placeholder.
+    - executor largeobject.go:
+      - lo\_create: OID 0 → fresh OID ≥ 16384; duplicate → 23505 on
+        pg\_largeobject\_metadata\_oid\_index; row via writeHeapRowCanonical;
+        catalogIndexDefs gains 2995 → 2996;
+      - lo\_unlink: 42704, 42501 "must be owner", lo\_compat\_privileges;
+        DELETE through internal SQL so rollback is MVCC;
+      - has\_largeobject\_privilege: missing → NULL even for a superuser;
+        compat → true; owner rw default, no PUBLIC;
+      - read\-only transactions → 25006.
+    - Found: stampCatalogRows sets XMAX\_COMMITTED at once, so it cannot
+      carry a transactional delete; the internal\-SQL DELETE does.
+    - New GUC lo\_compat\_privileges \(PGC\_SUSET, off; sample config\).
+    - Probe \(tmp/s56 vs PG 18.3\): identical, including non\-superuser,
+      rollback, other databases, restart, and a PG cold start reading the
+      objects through index 2996.
+    - Regress: privileges 889→700; largeobject 176→218 — the case now runs
+      past lo\_create into the missing data functions, ALTER LARGE OBJECT
+      and libpq's lo\_\* OID lookup \(inventory updated\); 7 other cases
+      unchanged.
+    - Test: TestLargeObjectMetadataSurvivesRestart \(testport\).
+    - Gates: units, fire\-set \(fires=none\), spotcheck, sf025 99,
+      acceptance \(values identical\), PG cold\-start e2e.
+    - Next slice: pg\_largeobject data pages and the descriptor API
+      \(lo\_open / loread / lowrite / lo\_lseek / lo\_tell / lo\_truncate /
+      lo\_close, lo\_get / lo\_put / lo\_from\_bytea\); then GRANT / REVOKE
+      ON LARGE OBJECT and ALTER LARGE OBJECT OWNER.
+    Movement: regress privileges 889→700
+  - 2026-11-17 second slice: pg\_largeobject data pages and the descriptor API.
+    - initdb registers pg\_largeobject \(2613\) as a real heap; catalogIndexDefs
+      gains 2613 → 2683.
+    - executor largeobject\_data.go:
+      - inv\_read / inv\_write / inv\_truncate over 2048\-byte pages, with holes
+        as zeros; a page is replaced by an internal\-SQL DELETE plus
+        writeHeapRowCanonical;
+      - descriptors: lowest free slot, INV\_READ / INV\_WRITE, 42704 / 42501 /
+        55000 / 22023 / 22003 as be\-fsstubs.c;
+      - lo\_get / lo\_put / lo\_from\_bytea; lo\_import / lo\_export
+        \(superuser only\);
+      - lo\_unlink drops the pages and closes the session's descriptors on it.
+    - Found: transam.Transaction.Handle is procNum\+1, the same for every
+      transaction of a backend. Descriptor lifetime therefore hooks
+      ReleaseAdvisoryTransactionLocks, which every transaction\-end path
+      calls with the connection identity.
+    - Probe \(80 statements, tmp/s57 vs PG 18.3\): identical. A PG cold
+      start reads and updates goopg\-written pages through index 2683.
+      Data survives a restart, and lo\_put rollback holds.
+    - Regress: privileges 700→692; largeobject 218→220 \(inventory
+      updated\). Both are now blocked mainly by the bit\-string gap: filed
+      M0149\-0001h1a1.
+    - Test: TestLargeObjectMetadataSurvivesRestart extended \(pages, rollback,
+      descriptor lifetime\).
+    - Gates: units, fire\-set \(fires=none\), spotcheck, sf025 99,
+      acceptance, PG cold\-start e2e.
+    Movement: regress privileges 700→692
+  - 2026-11-17 third slice \(landed\): GRANT / REVOKE ON LARGE OBJECT and ALTER LARGE OBJECT … OWNER TO.
+    - parser: LargeObjectACLChange on CompatNoopStmt \(dump:"omitempty"\);
+      alter\_large\_object\_stmt grammar rule, routed via
+      routedCreatePairs\["alter"\]\["large"\]. postmaster/query.go sends
+      `ON LARGE OBJECT` to the executor.
+    - executor largeobject\_acl.go: ExecGrant\_Largeobject
+      \(select\_best\_grantor, restrict\_and\_check\_grant, aclupdate with
+      RESTRICT / CASCADE\), AlterObjectOwner\_internal and aclnewowner. The row
+      is rewritten by an internal\-SQL DELETE plus writeHeapRowCanonical, and
+      lomacl is a PG\-native \_aclitem blob.
+    - Found:
+      - a string\-encoded aclitem\[\] column gets the text element type,
+        which PG's check\_acl rejects;
+      - PG prints "permission denied for large object large object %u"
+        \(the doubled phrase is real\).
+    - Probes identical \(GRANT 43 statements, OWNER 22\); a PG cold start
+      agrees.
+    - Regress: privileges 673→616, largeobject 46→45 \(inventory updated,
+      staged\).
+    - Gates so far: units PASS, internal/postmaster PASS, parser goldens
+      PASS, e2e TestLargeObjectMetadataSurvivesRestart PASS. The fire\-set
+      gate ran out of disk twice \(ENOSPC\) in the first attempt.
+    - Gates on the committed tree \(next loop, after the disk was
+      relieved\): fire\-set PASS \(fires=none, sf025 and sf1 99/99\),
+      spotcheck Q12=2 Q13=35, sf025 sweep PASS, acceptance arm 24 MATCH
+      against tmp/h1a1\-arm\-on.txt, units PASS.
+    Movement: regress privileges 673→616, largeobject 46→45
+    - > **ESCALATION 2026\-11\-17 \(disk\) — the root volume is 100% full
+      \(about 6.6 GB free\); the fire\-set gate's SF1 clones need more.**
+      `tmp/fireset-bin` holds about 76 GB of per\-label engine binaries from
+      earlier loops; the gate never prunes them. This loop removed only its
+      own artefacts. Owner action requested: prune `tmp/fireset-bin` \(or
+      approve the loop doing it\).
+      Mitigation 2026\-11\-17 \(loop\): Go build\-cache entries unused for
+      more than 2 days were deleted \(about 50 GB; regenerable, Go trims them
+      at 5 days anyway\), which leaves about 56 GB free. `tmp/fireset-bin`
+      \(77 GB\) and the old `tmp/*-tpcds-sf1-data-*` clones are still
+      untouched and still need an owner prune.
+  - 2026-11-17 fourth slice \(landed\): COMMENT ON LARGE OBJECT, PL/pgSQL exception\-condition matching, zero\-filled lo holes.
+    - COMMENT ON LARGE OBJECT: grammar comment\_target arm, routed kind
+      "large"; executor checks existence \(42704\) and ownership \(42501,
+      lo\_compat\_privileges\), classoid 2613; lo\_unlink drops the comment.
+    - cmd/gen\-sqlstate emits plerrcodes.h's 251\-entry name table;
+      exceptionHandlerMatches ports exception\_matches\_conditions \(OTHERS
+      exclusions, class match\); `WHEN SQLSTATE 'xxxxx'` keeps its code.
+    - Found:
+      - `EXCEPTION WHEN SQLSTATE '…'` never matched: the PL/pgSQL parser
+        dropped the string literal;
+      - only about 12 condition names were known, so `WHEN undefined_file`
+        missed lo\_export's 58P01.
+    - loRead zero\-fills a hole before a later page \(lo\_truncate extend\).
+    - Regress: largeobject 45→35 \(inventory updated\). privileges
+      unchanged on an A/B against HEAD \(616 = 616\). plpgsql A/B 1244→1236
+      \(nondeterministic case, inventory not re\-pinned\): `WHEN sqlstate
+      '22012'` handlers now fire.
+    - The remaining 35 lines are all libpq lo\_\*: pg\_proc OID lookup plus
+      the fast\-path FunctionCall protocol — next slice.
+    Movement: regress largeobject 45→35
+  - 2026-11-17 fifth slice \(landed\): fast\-path FunctionCall protocol; libpq lo\_\* client calls work; regress largeobject PASSES.
+    - postmaster fastpath.go: 'F' → lowered `SELECT pg_catalog.f\(…\)` over
+      the simple\-query path with a capture writer → 'V' + ReadyForQuery.
+      The result is encoded with prorettype.
+    - The virtual pg\_proc gains the 13 lo\_\* rows lo\_initialize looks up,
+      from pg\_proc.dat.
+    - Found:
+      - exprType typed every pg\_catalog\-qualified call as text \(fixed\);
+      - lo\_get over a 4 GB hole tried to zero\-fill it \(23 GB RSS\) —
+        PG's MaxAllocSize check is ported;
+      - untyped literals to lowrite / lo\_put / lo\_from\_bytea now go
+        through byteain;
+      - goopg's wire RowDescription advertises bytea / void / other unlisted
+        types as text \(filed M0149\-0001h1a3\).
+    - Regress: largeobject 35→0 \(status pass, pass\_required yes;
+      TestPort\_RegressSuite/largeobject PASS after the harness exports
+      PG\_ABS\_BUILDDIR\); opr\_sanity 733→717. A/B against HEAD over 15
+      cases: no other movement \(alter\_generic ±2, a known flaky case\).
+    Movement: regress largeobject 35→0, opr\_sanity 733→717
+- [x] **M0149-0001h1a1 — bit strings have no `\|` / `&` / `#` operators and no bit → int4 / int8 cast: `x'20000'::int` and `x'20000' \| x'40000'` fail** \(filed 2026-11-17 by M0149-0001h1a\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Repro on goopg: `select x'20000'::int` → "value "00100000000000000000"
+    is out of range for type integer"; `select B'101' \| B'011'` →
+    "operator \| requires integer operands". PG: 131072 and 111.
+  - Impact: regress privileges and largeobject open every large object with
+    `x'20000'::int` / `x'40000'::int`, so most of their large\-object steps
+    fail before reaching the LO functions. Regress `bit` is also affected.
+  - PG: utils/adt/varbit.c — bitand / bitor / bitxor / bitnot / bitshiftleft /
+    bitshiftright, "cannot AND/OR/XOR bit strings of different sizes" \(22026\),
+    bittoint4 / bittoint8 \("integer out of range" 22003 when more than
+    32 / 64 bits are significant\), int4 → bit\(n\).
+  - First step: probe the bit operator and cast surface against PG; implement
+    the executor operators and casts; then re\-measure bit, privileges and
+    largeobject.
+  - 2026-11-17 DONE: bit literals typed bit; operators, casts and bit overloads.
+    - The root cause was more than missing operators: `B'…'` / `X'…'` were
+      plain StringConsts typed text. Now:
+      - decodeBitStringLit sets StringConst.BitString \(dump:"omitempty", so
+        only the 5 bit\-literal goldens changed\);
+      - exprType / inferExprType say bit;
+      - parserExprKey keys `b:`.
+    - Planner bitStringOpCall \(3 BinaryOp resolvers\) and the UnaryOp
+      resolvers map & \| \# ~ << >> \|\| to bitand / bitor / bitxor / bitnot /
+      bitshiftleft / bitshiftright / bitcat. An unknown literal operand is
+      read through a varbit cast at its own position.
+    - bitStringFuncOverload: octet\_length / bit\_length / bit\_count /
+      get\_bit / set\_bit on a bit string, with FuncCall.SQLName for the label
+      and EXPLAIN.
+    - Executor bitstring\_ops.go:
+      - varbit.c errors 22026 / 2202E / 22023;
+      - bit → int4 / int8 \(22003, and 42846 for int2 / varbit\);
+      - explicit bit\(n\) / varbit\(n\) length coercion.
+    - Analyzer: bit \|\| bit types as varbit.
+    - Labels: a cast over an operator call takes the type label; int →
+      int4, decimal → numeric, char → bpchar.
+    - Probe \(39 statements, tmp/s58 vs PG 18.3\): identical.
+    - Regress A/B over 51 cases: bit 254→27, largeobject 220→46, privileges
+      693→673, arrays 1286→1281; nothing else moved \(join ±1 flake\).
+      Inventory updated.
+    - Found an S2: explicit numeric\(p\) casts apply p as the scale \(filed
+      M0149\-0001l\).
+    - Residuals ledgered: position\(B'' IN B''\), the `\\d` default deparse,
+      pg\_input\_is\_valid bit\(n\), `::dec`, and post\-aggregate overload
+      resolution.
+    - Test: TestBitStringOps; parser goldens regenerated unfiltered.
+    - Gates: units \(TestParserExprKeyUsesEveryField caught the key; fixed\),
+      fire\-set \(fires=none\), spotcheck, sf025 99, acceptance.
+    Movement: regress bit 254→27, largeobject 220→46, privileges 693→673
+- [x] **M0149-0001h1a2 — RAISE without a format string ignores `USING MESSAGE = <expr>`: `raise notice using message = sqlstate` prints the expression text** \(filed 2026-11-17 by M0149-0001h1a\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Repro: regress plpgsql raise\_test — PG prints `NOTICE:  22012`; goopg
+    prints `NOTICE:  using message = sqlstate`.
+  - PG: pl\_gram.y stmt\_raise \(the RAISE level USING … form with no
+    format string\) and exec\_stmt\_raise, which evaluates the USING option
+    expressions \(pl\_exec.c\).
+  - 2026-11-17 \(landed\): RAISE ... USING ported from pl\_gram.y stmt\_raise and
+    pl\_exec.c exec\_stmt\_raise.
+    - Parser: the format and its arguments stop at a top\-level USING; the
+      options parse as `name = expr` / `name := expr`, and an unknown name is
+      "unrecognized RAISE statement option". `RAISE SQLSTATE 'xxxxx'` is a
+      condition, and a bare `RAISE;` re\-raises.
+    - Runtime \(execRaise\):
+      - ERRCODE takes a SQLSTATE or a condition name \(42704 when unknown\);
+        an option given twice is 42601 "RAISE option already specified: X";
+        a NULL option is 22004;
+      - with no message, the condition name, else the SQLSTATE, is used;
+      - level ERROR defaults to P0001;
+      - DETAIL / HINT reach errors, inline notices \(new NoticeFieldsFlush\)
+        and warnings \(hint only\);
+      - RAISE errors carry no query position, as in PG;
+      - `RAISE;` re\-throws the handled error \(0Z002 outside a handler\).
+    - Regress A/B vs HEAD over 14 cases: plpgsql 1231→1213 and triggers
+      788→784 \(inventory updated\); the rest unchanged apart from plpgsql's
+      known polymorphic f1 / pg\_typeof flake.
+    Movement: regress triggers 788→784
+- [x] **M0149-0001h1a3 — the wire RowDescription advertises bytea, void and every other type typeOIDFor does not list as text \(OID 25\)** \(filed 2026-11-17 by M0149-0001h1a\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Repro: `create table tb\(b bytea\); select b from tb \\gdesc` → text
+    \(PG: bytea\); `select decode\('00','hex'\)`, `lo_put\(…\)` likewise.
+  - A client that asks for binary results \(or keys its decoding on the
+    type OID — JDBC, psycopg, libpq PQftype users\) decodes bytea's text
+    form as data.
+  - goopg: internal/postmaster/dispatch.go typeOIDFor falls back to 25 for
+    every type name it does not list. PG sends the column's real type OID
+    \(printtup.c SendRowDescriptionMessage\).
+  - > **ESCALATION \(S2, wrong results for binary\-format clients\):** filed
+    here; owner to place.
+  - 2026\-11\-18 \(landed\): RowDescription carries the column's real pg\_type OID on every path.
+    - Selected in M0149 depth\-first order; the entry's S2 note asked for placement, and the banner's item 10
+      rule already reaches this task.
+    - internal/postmaster/wire\_type\_oid.go: wireTypeOID resolves built\-ins \(typeOIDFor, TypeNameToOID, captured
+      format\_type names\), arrays, and the connection database's enums, domains \(sent as their base type,
+      printtup.c\), composites, ranges, multiranges and relation rowtypes.
+    - Simple query, FETCH, extended Execute and Describe share it. The two extended paths had also dropped
+      IsArray, reporting an array column as its element type.
+    - Functions whose every overload returns void are typed void in exprType.
+    - Client impact is narrower than the entry says: Bind refuses binary result formats \(0A000\), so no client
+      can receive binary values under a wrong OID.
+    - Probe: a protocol client compared reported types with PG 18.3 for about 60 table column types and expressions;
+      the remaining differences are planner or catalog\-stub types, filed as h1a38.
+    - Regress, all 165 failed cases on HEAD and this build, same list: 80454→80425 mismatch lines, 5 better,
+      alter\_generic \+1 from tied\-row order \(a known flaky case\). Inventory re\-measured for the moved cases.
+    - Tests: TestWireTypeOID, TestExprTypeWireTypeOID.
+    Movement: yes — regress groupingsets 468→454, domain 431→419, xid 212→211
+- [x] **M0149-0001h1a4 — every role could SELECT pg\_authid \(password hashes\) and pg\_largeobject: the PUBLIC revokes initdb applies to six catalogs were not modelled** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: initdb.c `REVOKE ALL ON pg_authid FROM public` and
+    `... ON pg_largeobject FROM PUBLIC`; system\_views.sql revokes
+    pg\_statistic, pg\_statistic\_ext\_data, pg\_user\_mapping and
+    pg\_subscription.
+  - goopg: dmlPrivilegePermittedAs granted SELECT on every system relation.
+    These six are now checked like a user table \(explicit grant, owner,
+    superuser, or pg\_read\_all\_data membership, as in
+    pg\_class\_aclmask\_ext\). The virtual\-catalog scan
+    \(valuesOp, e.g. pg\_authid\) applies the same check.
+  - Regress A/B vs HEAD over 16 cases that read these catalogs: privileges
+    617→616 \(inventory 616→615\); the rest unchanged apart from
+    alter\_generic ±1 and polymorphism's known pg\_typeof flip.
+  Movement: regress privileges 616→615
+- [x] **M0149-0001h1a5 — psql `\\du` / `\\dg` failed for every user: pg\_roles was a four\-column stub \("column r.rolinherit does not exist"\)** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: system\_views.sql pg\_roles \(13 columns over pg\_authid, rolpassword
+    masked, rolconfig from pg\_db\_role\_setting\); pg\_authid.dat bootstrap
+    superuser \(every flag true, rolpassword / rolvaliduntil NULL\).
+  - Landed:
+    - catalog pg\_roles is the full view, projected from pg\_authid's rows;
+    - initdb bootstrap pg\_authid rows are PG\-shaped, with a null bitmap
+      \(the "Password valid until 1970\-01\-01" and missing Create DB on the
+      superuser came from the old non\-NULL defaults\);
+    - VALID UNTIL text is normalised to timestamptz output.
+  - Tests: TestPgRolesIsPgAuthidProjection; catalog / initdb tests updated
+    for the PG layout; TestPort\_CreateRoleSurvivesRestart now reads the
+    bool column; PG cold\-start and crash\-start e2e PASS; the pg\_dump /
+    pg\_dumpall testport family PASS.
+  - Regress A/B vs HEAD over 10 role cases: psql 748→739 \(inventory
+    updated\); the rest unchanged.
+  Movement: regress psql 748→739
+- [x] **M0149-0001h1a6 — ALTER DEFAULT PRIVILEGES ... ON LARGE OBJECTS was accepted and dropped; lo\_create never applied a default ACL; pg\_default\_acl changes did not roll back** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: aclchk.c SetDefaultACL \(DEFACLOBJ\_LARGEOBJECT\), get\_user\_default\_acl
+    at LargeObjectCreate \(pg\_largeobject\_metadata.c\); the catalog row is
+    transactional.
+  - Landed:
+    - catalog: 'L' privilege table and owner string;
+    - executor: the large\-object early return is removed, and
+      loDefaultACLText stamps lomacl at lo\_create;
+    - BasicSession.RecordCatalogUndo plus InMemory.SnapshotACLEntry make
+      pg\_default\_acl edits roll back.
+  - Regress A/B vs HEAD: privileges 615→611, largeobject stays PASS \(it
+    regressed to 1 before the rollback undo existed, because of the leaked
+    default\); dependency / event\_trigger / matview / object\_address /
+    select\_into / init\_privs unchanged on fresh servers.
+  Movement: regress privileges 615→611
+- [x] **M0149-0001h1a7 — default ACLs were never applied when a relation was created: ALTER DEFAULT PRIVILEGES [IN SCHEMA] ... ON TABLES / SEQUENCES only rendered in pg\_default\_acl** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: heap\_create\_with\_catalog → get\_user\_default\_acl \(aclchk.c\):
+    the global entry \(or acldefault\) aclmerge'd with the schema entry,
+    NULL when equal to acldefault. OBJECT\_SEQUENCE for sequences,
+    OBJECT\_TABLE for every other relkind.
+  - Landed: InMemory.ApplyDefaultACL plus applyRelationDefaultACL, called by
+    CREATE TABLE, CREATE VIEW \(TABLES default\) and CREATE SEQUENCE
+    \(SEQUENCES default\) before the heap sync writes relacl.
+  - Regress A/B vs HEAD over 7 cases: privileges 611→607 \(inventory
+    updated\); the rest unchanged.
+  Movement: regress privileges 611→607
+- [x] **M0149-0001h1a8 — SCHEMAS default ACLs never applied at CREATE SCHEMA; a schema and the next object minted shared one OID** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: NamespaceCreate → get\_user\_default\_acl\(OBJECT\_SCHEMA, owner,
+    InvalidOid\) \(global entries only\). OIDs come from GetNewOid and are
+    unique per catalog.
+  - Found:
+    - catalog RegisterSchema \(and CreateTablespace\) pre\-incremented
+      nextOID, so nextOID kept naming the OID just used. The next object —
+      e.g. the first table created in the schema, or a pg\_default\_acl
+      entry — got the same OID and shared its entry in every OID\-keyed store
+      \(a GRANT USAGE ON SCHEMA materialised the table's relacl\).
+    - Both now mint with allocOIDLocked \(use, then advance\).
+  - Landed: executor.ApplySchemaDefaultACL, called by both CREATE SCHEMA
+    paths \(the executor and the postmaster compat\-noop one\).
+  - Tests: TestSchemaAndNextObjectGetDistinctOIDs; catalog / initdb /
+    postmaster / units PASS; the PG cold\-start / crash\-start, pg\_dump and
+    schema testport families PASS.
+  - Regress A/B vs HEAD over 12 cases: privileges 607→604 \(inventory
+    updated\); namespace / create\_schema / alter\_table / dependency /
+    rowsecurity / create\_view / alter\_generic / object\_address /
+    tablespace / psql / largeobject unchanged.
+  Movement: regress privileges 607→604
+- [x] **M0149-0001h1a9 — makeaclitem\(\) did not exist and aclitem input did no validation: `'""=r*/""'::aclitem`, an unknown role and a bad mode letter were all accepted** \(filed and fixed 2026-11-17 by M0149-0001h1a\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: acl.c aclitemin / aclparse / getid / is\_safe\_acl\_char; makeaclitem
+    and convert\_any\_priv\_string.
+  - Landed: executor aclitem\_input.go:
+    - aclitemIn validates and canonicalises, and is wired into the
+      `::aclitem` cast, pg\_input\_is\_valid and pg\_input\_error\_info.
+      Its errors are 22P02 for a missing "/" name, a bad mode character,
+      garbage after the item or a bad key word, and 42704 for an unknown
+      role. It emits the "defaulting grantor to user ID 10" WARNING.
+    - evalMakeAclItem, with its privilege list \(22023 on an unknown
+      privilege\) and grant option.
+  - Found:
+    - `CREATE ROLE "regress_""quoted"` registers no findable role \(it is
+      missing from pg\_roles, and DROP ROLE fails\);
+    - `'name'::regrole` passes the text through without resolving it;
+    - the caret of a cast input error points at `::`, not at the literal.
+
+    All three are ledgered.
+  - Regress A/B vs HEAD: privileges 604→584 \(inventory updated\). One
+    line HEAD matched by echoing text \(the quoted\-role aclitem\) now
+    hits the quoted\-role gap. database / hash\_func / psql /
+    type\_sanity / opr\_sanity / largeobject unchanged.
+  Movement: regress privileges 604→584
+- [x] **M0149-0001h1a10 — CREATE / DROP ROLE with a doubled\-quote identifier: `"regress_""quoted"` registered the role `regress_`** \(filed 2026-11-17 by M0149-0001h1a9, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: scan.l quoted identifiers, where `""` inside a quoted name is one
+    literal quote.
+  - goopg: postmaster role\_ddl.go extractFirstSQLIdent cut the name at the
+    first `"`. It now unescapes doubled quotes. This covers every compat
+    role statement that uses it \(CREATE / DROP / ALTER ROLE, USER and
+    GROUP\).
+  - Test: TestExtractFirstSQLIdentQuoted.
+  - Regress A/B vs HEAD: privileges 584→576 \(inventory updated\);
+    create\_role / roleattributes / password / dependency / psql unchanged.
+  Movement: regress privileges 584→576
+- [x] **M0149-0001h1a11 — `'x'::uuid` returned 'x': the uuid input cast did no validation, and storage rejected forms PG accepts** \(filed 2026-11-17 by M0149-0001h1a9, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: uuid.c string\_to\_uuid. Braces are optional, and a hyphen may
+    follow any odd byte index except the last; the result is uuid\_out's
+    lowercase 8\-4\-4\-4\-12.
+  - goopg:
+    - evalCast had no uuid arm;
+    - isValidUUIDStr, uuidToBytes and normalizeUUIDStr each accepted only
+      the 32\-digit and canonical 36\-character forms. INSERT therefore
+      rejected `a0ee-bc99-…`, which PG accepts.
+
+    All of them now share parseUUIDText \(a string\_to\_uuid port\) and
+    formatUUID, and the cast raises 22P02 like uuid\_in.
+  - Test: TestParseUUIDTextPG.
+  - Regress A/B vs HEAD over 10 cases \(uuid, btree\_index, create\_index,
+    hash\_func, hash\_index, brin\_bloom, brin\_multi, gin, opr\_sanity,
+    type\_sanity\): no change. The rest of uuid's 21 lines are INSERT error
+    carets, EXPLAIN rendering of uuid constants without `::uuid`, and
+    uuidv7 timestamps.
+  Movement: none \(correctness: invalid uuid input rejected; PG\-accepted forms stored\)
+- [x] **M0149-0001h1a12 — `'name'::regrole` returned the text unresolved; to\_regrole and the other to\_reg\* functions did not exist; `col::a::b` was labelled with the type name** \(filed 2026-11-17 by M0149-0001h1a9, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG:
+    - regproc.c regrolein and to\_regclass / to\_regtype / to\_regrole /
+      to\_regcollation / to\_regproc / to\_regprocedure, which use a soft
+      error context: NULL for a missing object and \(PG 16\+\) for bad
+      syntax;
+    - parse\_target.c FigureColnameInternal T\_TypeCast: an argument's
+      column or function name survives the cast chain.
+  - Landed:
+    - the CastExpr evaluator routes string → regrole through
+      regIdentifierInput \(42704 / 42602 / '\-' / numeric OID\);
+    - the to\_reg\* family in evalFuncCall, with result types in exprType;
+    - targetMeta looks through nested casts for a named base.
+  - Tests: TestRegroleInput, TestCastChainColumnName.
+  - Regress A/B vs HEAD over 29 cases: privileges 576→553, regproc
+    288→197, update 274→267, constraints 17→16, insert 254→253 \(inventory
+    updated\); the other 24 unchanged.
+  Movement: regress privileges 576→553, regproc 288→197, update 274→267, constraints 17→16, insert 254→253
+- [x] **M0149-0001h1a13 — `'pg_catalog'::regnamespace`, the reg\* function-call forms, to\_regtypemod / to\_regnamespace, and builtin names in regprocin / regprocedurein** \(filed 2026-11-17 by M0149-0001h1a12, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG:
+    - regproc.c regnamespacein, regprocin \(42725 when the name is not
+      unique\), regprocedurein \(exact signature\) and regcollationin;
+    - to\_regtypemod and to\_regnamespace; pg\_input\_is\_valid /
+      pg\_input\_error\_info over the reg types.
+  - Landed:
+    - reg\_identifier.go: a regnamespace arm \(3F000 / 42602\) and output;
+      regproc / regprocedure fall back to the full pg\_proc seed; a
+      pg\_catalog-qualified seeded collation resolves; a regtype input with
+      a typmod clause resolves the base type;
+    - the regproc / regprocedure cast shares regIdentifierInput with the
+      function form; regclass\(\) / regtype\(\) / regnamespace\(\) / regrole\(\)
+      / regcollation\(\) calls exist;
+    - to\_regtypemod and to\_regnamespace; soft-error arms for the reg types.
+  - Tests: TestRegnamespaceAndRegprocInput.
+  - Regress A/B vs HEAD over 13 cases: regproc 197→72, misc\_sanity 15→7
+    \(inventory updated\); type\_sanity and misc\_sanity now run queries that
+    errored before and show catalog-seed gaps \(ledger row\); the other 11
+    unchanged.
+  Movement: regress regproc 197→72, misc_sanity 15→7
+- [x] **M0149-0001h1a14 — regoper / regoperator inputs and to\_regoper / to\_regoperator over the full pg\_operator seed; regprocedurein syntax errors** \(filed 2026-11-17 by M0149-0001h1a13, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: regproc.c regoperin \(parseNumericOid, OpernameGetCandidates,
+    42883 / 42725\), regoperatorin \(parseNameAndArgTypes with NONE, 42P02
+    missing argument, 54023 too many arguments, OpernameGetOprid\),
+    regoperout / regoperatorout \(format\_operator\).
+  - Landed:
+    - catalog: name / OID indexes over PGOperatorAllEntries and
+      InMemory.UserOperatorsByName;
+    - executor regoper\_input.go: regoperIn / regoperatorIn /
+      regParseNameAndArgTypes / regoperOut / regoperatorOut, reached from
+      regIdentifierInput, the CastExpr arm \(its curated-table copy is
+      gone\), the regoper\(\) / regoperator\(\) / to\_regoper\(\) /
+      to\_regoperator\(\) forms, the soft-error arms and regOutShared;
+    - isRegIdentifierTypeName now includes regnamespace / regoper /
+      regoperator, so column coercion and COPY agree with the cast;
+    - regprocedurein reports parseNameAndArgTypes' 22P02 syntax errors.
+  - Tests: TestRegoperInputOutput; TestRegInputSyntaxErrors corrected to the
+    oracle's 22P02 for an unterminated quoted regprocedure name.
+  - Design: docs/design/0100-0149/m0149-0001h1a14-reg-type-input-port.md.
+  - Regress A/B vs HEAD over 14 cases: regproc 72→14 \(inventory
+    updated\); the other 13 unchanged \(psql table-size jitter only\).
+  Movement: regress regproc 72→14
+- [x] **M0149-0001h1a15 — pg\_type typmodin / typmodout / typanalyze \(and typcollation, record's typarray, time\_stamp's typdefault\) match a PG 18.3 initdb; user arrays carry array\_typanalyze / array\_subscript\_handler** \(filed 2026-11-17 by M0149-0001h1a13's type\_sanity exposure, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: genbki assigns array\_typanalyze and the element's typmod I/O to
+    every array type; typecmds.c DefineRange / DefineDomain / DefineEnum and
+    heap.c AddNewRelationType choose typanalyze / typsubscript per kind.
+  - Landed:
+    - scripts/gen-pg-type-support-procs.py →
+      internal/initdb/pg\_type\_support\_generated.go \(621 rows\); pgTypeRow
+      reads it — every pg\_type column for OID < 16384 now equals the
+      oracle;
+    - user array rows: typanalyze 3816, typsubscript 6179; range 3916,
+      multirange 4242; a domain copies its base's \(domainTypanalyze /
+      domainTypsubscript\).
+  - Tests: TestPgTypeRowSupportProcsMatchInitdb,
+    TestUserPGTypeRowSupportProcs; TestPgTypeRowCanonicalTypcollation
+    extended with the four newly collatable types.
+  - Design: docs/design/0100-0149/0106-0010-step3da-pg-type-io-regproc-oids.md
+    \(follow-up section\).
+  - Regress A/B vs HEAD: type\_sanity 75→62 \(inventory 82→62\),
+    create\_type 115→112; domain, rangetypes, multirangetypes, enum,
+    oidjoins, arrays, opr\_sanity, misc\_sanity, psql, alter\_table,
+    regproc unchanged.
+  Movement: regress type_sanity 82→62, create_type 115→112
+- [x] **M0149-0001h1a16 — pg\_class.relam follows RELKIND\_HAS\_TABLE\_AM: TOAST rows carry heap, views / partitioned tables / composite / foreign rows InvalidOid** \(filed 2026-11-17 by M0149-0001h1a15's type\_sanity residue, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: pg\_class.h RELKIND\_HAS\_TABLE\_AM \(r, t, m\); heap\_create gives
+    every other relkind relam = InvalidOid unless an explicit ACCESS METHOD
+    is set on a partitioned table.
+  - Landed: the virtual pg\_class builder \(catalog\) and relamFor
+    \(executor heap rows\) share the rule; the virtual TOAST rows say 2.
+  - Tests: TestPgClassRelamFollowsRelkindHasTableAM; the pg\_amcheck and
+    pg\_dump testport families pass with TOAST rows now heap-verified.
+  - Regress A/B vs HEAD over 13 cases: type\_sanity 59→56 \(inventory
+    62→56\), create\_am 148→145; the other 11 unchanged \(psql: a view's
+    access-method column now blank, as in PG\).
+  Movement: regress type_sanity 62→56, create_am 148→145
+- [x] **M0149-0001h1a17 — `<oid>::regproc::oid` \(and every reg\* type\) returns the OID instead of oidin's 22P02 on the rendered name** \(found 2026-11-17 by the pg\_proc column-diff probe, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: pg\_cast reg\* → oid / int is binary-coercible \(castmethod 'b'\);
+    `prosupport::oid` on a '\-' regproc is 0.
+  - Landed: evalCastTyped resolves a reg\*-typed datum that the
+    `<oid>::reg*` arm already rendered as a name back through
+    regIdentifierInput before an oid / int4 / int8 cast.
+  - Tests: TestRegCastBackToOid.
+  - Regress A/B vs HEAD over 13 cases: no movement \(those cases fail
+    earlier; alter\_generic +1 is its known owner-order flake\).
+  Movement: none \(correctness: `0::regproc::oid` errored\)
+- [x] **M0149-0001h1a18 — serve the full pg\_proc \(3413 builtin rows\) instead of the 45-row curated list** \(filed 2026-11-17 by M0149-0001h1a17, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Finding: `select count\(\*\) from pg_proc` is 45 on goopg vs 3413 on
+    PG 18.3 \(oid < 16384\); `now` \(1299\) is absent, so every
+    opr\_sanity / type\_sanity / oidjoins / psql \\df query over builtins
+    diverges. Ledger row 2026-11-17 M0149-0001h1a "virtual pg\_proc gains
+    the 13 lo\_\* functions".
+  - Resume: internal/initdb/pg\_proc\_view.go registerPgProcView rowsFor —
+    render every pgProcInitialEntries / PGProcAllEntries row with the PG
+    column values \(capture a column diff vs a scratch PG initdb, as
+    M0149-0001h1a15 did for pg\_type\); then A/B opr\_sanity, type\_sanity,
+    oidjoins, psql, pg\_dump testport.
+  - Landed:
+    - scripts/gen-pg-proc-view-rows.py →
+      internal/initdb/pg\_proc\_view\_rows\_generated.go \(3413 rows in the
+      view's column order; NULL as catalog.VirtualNull\); rowsFor serves
+      them, then user routines; the curated builtinProcs stubs, the
+      catalog.BuiltinProcs\(\) block and the lo\_\* block are gone;
+    - a column-wise diff of the view vs the :5545 oracle is empty.
+  - Tests: the pg\_proc view tests now compare built-in rows with the
+    generated table and keep the user-routine expectations.
+  - Design: docs/design/0000-0049/0015-0002-pg-proc-catalog-and-routine-registry.md
+    \(follow-up\).
+  - Regress A/B vs HEAD over 23 cases: opr\_sanity 705→360 \(inventory
+    717→369\), type\_sanity 56→41, psql 739→608, plpgsql 1221→1208 \(flaky
+    case, inventory not updated\); polymorphism equal when run alone on
+    fresh servers \(683 both\); the rest unchanged.
+  Movement: regress opr_sanity 717→369, type_sanity 56→41, psql 739→608
+- [x] **M0149-0001h1a19 — the virtual pg\_operator serves all 799 pg\_operator.dat rows; regprocout qualifies an overloaded built-in name** \(filed 2026-11-17 by M0149-0001h1a18's catalog census, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: pg\_operator holds every built-in operator; oprcode / oprrest /
+    oprjoin are regproc; regprocout schema-qualifies a name regprocin would
+    not resolve uniquely.
+  - Landed: seedOperatorViewRows \(PGOperatorAllEntries\) leads the view;
+    the three function columns are regproc-typed; RegOut's regproc arm
+    qualifies an overloaded built-in. A column-wise diff of pg\_operator and
+    of pg\_type's regproc columns vs the :5545 oracle is empty.
+  - Tests: TestPgOperatorViewServesSeed,
+    TestRegprocOutQualifiesOverloadedBuiltin; pgOperatorVirtualRows \(test
+    helper\) skips the seed rows.
+  - Design: docs/design/0100-0149/m0149-0001h1a19-builtin-catalog-views.md
+    \(new; lists the catalogs still empty\).
+  - Regress A/B vs HEAD over 18 cases: opr\_sanity 360→306 \(inventory
+    369→315\), psql 608→601, alter\_operator 55→47; the other 15 unchanged.
+  Movement: regress opr_sanity 369→315, psql 608→601, alter_operator 55→47
+- [x] **M0149-0001h1a20 — serve the built-in rows of pg\_amop / pg\_amproc / pg\_opclass / pg\_opfamily / pg\_cast \(all empty on goopg\)** \(filed 2026-11-17 by M0149-0001h1a19, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Finding: goopg 0 rows each vs PG 945 / 714 / 177 / 146 / 235; the
+    remaining opr\_sanity lines are mostly these cross-checks. Full list in
+    the h1a19 design doc.
+  - Resume: internal/catalog/catalog.go pg\_amop / pg\_amproc / pg\_opclass
+    / pg\_opfamily / pg\_cast VirtualRows — lead with initdb-captured rows
+    \(the gen-pg-proc-view-rows.py pattern, or the initdb seed tables
+    pg\_amop\_oids\_generated.go et al.\); column-diff vs :5545; A/B
+    opr\_sanity, alter\_generic, create\_operator, pg\_dump testport.
+  - Landed: scripts/gen-pg-catalog-seed-rows.py →
+    internal/catalog/pg\_catalog\_seed\_rows\_generated.go; each view leads
+    with its seed rows; pg\_opclass's range-subtype special case is
+    subsumed. Column-wise diffs of all five vs :5545 are empty.
+  - Tests: TestBuiltinCatalogViewsServeSeed; the executor test helpers
+    skip the seed via catalog.SeedPg\*RowCount\(\).
+  - Design: m0149-0001h1a19-builtin-catalog-views.md updated.
+  - Regress A/B vs HEAD over 18 cases: opr\_sanity 313→155 \(inventory
+    315→155\), psql 601→511; the other 16 unchanged.
+  Movement: regress opr_sanity 315→155, psql 601→511
+- [x] **M0149-0001h1a21 — format\_type / regtypeout render many built-in types as ??? or a bare OID \(jsonb, anyrange, anyelement, int4range\)** \(filed 2026-11-17 by M0149-0001h1a20, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Finding: psql \\dAo prints `@>\(3802,3802\)` for `@>\(jsonb,jsonb\)`,
+    \\dAc prints `???` for anyrange; formatTypeOID is a hand list and
+    RegtypeName misses most built-ins.
+  - Resume: make the pg\_type seed \(internal/initdb pgTypeInitialEntries /
+    pg\_type\_seed\_data.go\) reachable from the executor \(move the
+    name/category table to the catalog package\) and port
+    format\_type\_extended \(utils/adt/format\_type.c\) over it, sharing
+    it with regtypeout; A/B psql, opr\_sanity, type\_sanity.
+  - Landed: gen-pg-catalog-seed-rows.py also captures format\_type\(oid,
+    NULL\) for the 473 pg\_catalog types \(builtinFormatTypeNames\);
+    catalog.BuiltinFormatTypeName is oidToBuiltinTypeName's first lookup
+    \(every ::regtype path\) and formatTypeOID's untypmodded fallback.
+    `oid::regtype` and `format_type\(oid, NULL\)` now equal the oracle for
+    all 473.
+  - Tests: TestBuiltinTypeNamesFollowFormatTypeBe.
+  - Regress A/B vs HEAD over 19 cases: psql 510→504 \(inventory 511→505\),
+    opr\_sanity 149→137 \(inventory 155→146\), polymorphism 683→677
+    \(inventory 683→680\); 16 unchanged.
+  Movement: regress psql 511→505, opr_sanity 155→146, polymorphism 683→680
+- [x] **M0149-0001h1a22 — pg\_conversion / pg\_range serve their built-in rows; oidvector / int2vector subscripts are 0-based OIDs; regtypein resolves every built-in name** \(filed 2026-11-18 by M0149-0001h1a21's next-step list, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: pg\_conversion \(128 rows\) and pg\_range \(6\) at initdb;
+    oidvector is a 0-based array of oid \(int2vector of int2\); regtypein
+    resolves any visible type name.
+  - Landed:
+    - gen-pg-catalog-seed-rows.py gains pg\_conversion and pg\_range \(KEY
+      map for pg\_range's rngtypid\); PGConversionRowsForDBOid and the
+      pg\_range view lead with the seed; column-wise diffs vs :5545 empty;
+    - the array\_subscript element type for an oidvector / int2vector base
+      is oid / int2 \(planner\), and the executor splits the
+      space-separated value 0-based — `proargtypes[0]` was the first
+      CHARACTER;
+    - regIdentifierInput's regtype arm falls back to
+      catalog.BuiltinTypeOIDByFormatName \(`'cstring'::regtype` was 42704\).
+  - Tests: TestOidvectorSubscriptIsZeroBasedOid,
+    TestRegtypeInputResolvesEveryBuiltin; the catalog conversion tests skip
+    the seed rows.
+  - Design: m0149-0001h1a19-builtin-catalog-views.md updated.
+  - Regress A/B vs HEAD: opr\_sanity 146→112, type\_sanity 41→20, psql
+    505→493 \(inventory updated\); conversion, rangetypes,
+    multirangetypes, oidjoins, alter\_generic, create\_type, misc\_sanity,
+    dependency, object\_address, create\_index, indexing unchanged.
+  Movement: regress opr_sanity 146→112, type_sanity 41→20, psql 505→493
+- [x] **M0149-0001h1a23 — pg\_get\_function\_result / \_arguments / \_identity\_arguments return PG's text for built-in functions \(psql \\df showed blank types\)** \(filed 2026-11-18 by M0149-0001h1a22's ledger row, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: ruleutils.c pg\_get\_function\_result / print\_function\_arguments
+    over every pg\_proc row.
+  - Landed: gen-pg-catalog-seed-rows.py captures the three texts for all
+    3413 built-ins \(builtinFunctionSignatures\);
+    catalog.LookupBuiltinFunctionSignature backs the three executor arms
+    after the user-routine lookup; NULL result for a procedure. A
+    column-wise diff vs :5545 is empty.
+  - Tests: TestBuiltinFunctionSignatureTexts.
+  - Regress A/B vs HEAD over 14 cases: psql 493→399 \(inventory
+    updated\); polymorphism ±1 is its known OUT-parameter variance; the
+    other 12 unchanged.
+  Movement: regress psql 493→399
+- [x] **M0149-0001h1a24 — pg\_get\_functiondef for built-in functions \(psql \\sf\); LANGUAGE internal validates the C symbol \(prosrc\), not the proname** \(filed 2026-11-18 by ranking psql's remaining hunks, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: ruleutils.c pg\_get\_functiondef; fmgr.c fmgr\_internal\_function
+    looks the AS clause up among the built-in C symbols.
+  - Landed: the seed generator captures pg\_get\_functiondef for every
+    non-aggregate built-in and the LANGUAGE internal prosrc set; the
+    executor arm falls back to the former, execCreateFunction validates
+    against the latter \(`AS 'dsin'` was rejected\). pg\_get\_functiondef
+    column-diff vs :5545 is empty.
+  - Finding \(filed as M0149-0001h1a25, S2\): ROLLBACK does not undo
+    CREATE FUNCTION.
+  - Tests: TestInternalFunctionSymbolsAndBuiltinDefs.
+  - Regress A/B vs HEAD over 11 cases: psql 399→361, misc\_functions
+    244→236 \(inventory 279→236\); opr\_sanity +3 in the shared-database
+    run only \(psql's rolled-back functions now leak into it — h1a25\);
+    the rest unchanged.
+  Movement: regress psql 399→361, misc_functions 279→236
+- [ ] **M0149-0001h1a25 — ROLLBACK does not undo CREATE FUNCTION: the routine stays in pg\_proc and callable** \(filed 2026-11-18 by M0149-0001h1a24; S2 — a rolled-back DDL persists\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - **ESCALATION 2026-11-18 \(S2\).** `BEGIN; CREATE FUNCTION f\(\) ...;
+    ROLLBACK;` leaves f in pg\_proc on HEAD and on this build \(probed on
+    :5533 / :5534\). In PG the pg\_proc insert is transactional. Effect:
+    catalog state diverges from what committed; regress cases leak
+    routines into later cases \(psql.sql's psql\_df\_\* reached
+    opr\_sanity\). Awaiting owner placement.
+  - Resume: the routine registry \(catalog.Routines Create\) needs the
+    RecordCatalogUndo treatment pg\_default\_acl got in M0149-0001h1a6 —
+    undo the registration and the pg\_proc heap row on abort.
+  - 2026-11-18 \(h1a29\): CREATE SCHEMA inside a rolled-back transaction
+    also persists — the same class; scope the fix to transactional DDL in
+    general.
+- [x] **M0149-0001h1a26 — pg\_class.relowner is the creating role \(SET ROLE counts\); an index on a partitioned table is relkind 'I' from creation** \(filed 2026-11-18 by ranking psql's \\dP hunks, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: heap\_create\_with\_catalog's ownerId = GetUserId\(\);
+    index\_create gives an index on a partitioned table
+    RELKIND\_PARTITIONED\_INDEX \(no storage\).
+  - Landed:
+    - the virtual pg\_class and the executor heap row render relowner from
+      Table.Owner \(set from the effective role at CREATE TABLE, and by ALTER
+      ... OWNER TO\); pg\_tables.tableowner likewise. Both used the
+      hardcoded 10. catalog.roleOIDLocked avoids a nested RLock;
+    - catalog.IndexRelkind: 'I' when the index's table is partitioned \(was:
+      only once partition children existed\); both builders use it, with
+      relfilenode 0.
+  - Findings, filed:
+    - S2 M0149-0001h1a27: INSERT ... VALUES \(srf\(\)\) inserts one row;
+    - ledger: PARTITION OF ... PARTITION BY leaves the child relkind 'r';
+      policy deparse prints Go pointers.
+  - Tests: TestPgClassOwnerAndPartitionedIndexRelkind.
+  - Regress A/B vs HEAD over 16 cases: psql 360→336 \(inventory
+    361→339\), indexing 309→299, dependency 27→26; the rest unchanged
+    \(alter\_generic ±1 flake\).
+  Movement: regress psql 361→339, indexing 309→299, dependency 27→26
+- [ ] **M0149-0001h1a27 — INSERT ... VALUES \(generate\_series\(1,5\)\) inserts ONE row \(PG: five\)** \(filed 2026-11-18 by M0149-0001h1a26; S2 — silent data loss\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - **ESCALATION 2026-11-18 \(S2\).** A set-returning function in a VALUES
+    row is evaluated as a scalar. `insert into t values
+    \(generate_series\(1,5\)\)` reports INSERT 0 1 and stores 1. PG 18.3
+    \(:5545\) reports INSERT 0 5. INSERT ... SELECT generate\_series\(1,5\)
+    is correct. It affects every regress case that seeds a table this way
+    \(psql.sql's parent\_tab\). Awaiting owner placement.
+  - Resume: the planner's VALUES → Result path must expand target-list SRFs
+    the way a SELECT target list does \(ProjectSet; PG's
+    transformValuesClause keeps the SRF, and the planner adds a ProjectSet
+    above the Values scan\).
+- [x] **M0149-0001h1a28 — a sub-partitioned partition \(PARTITION OF ... PARTITION BY\) is relkind 'p'; an index's relowner is its table's owner** \(filed 2026-11-18 by M0149-0001h1a26's ledger row, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: heap\_create\_with\_catalog gives any table with a PARTITION BY
+    RELKIND\_PARTITIONED\_TABLE, partition or not; index\_create's
+    relowner is the heap's.
+  - Landed:
+    - catalog.TableRelkind drops its `PartitionParentOID == 0` guard;
+      PartitionMethod is only set from the table's own PARTITION BY, and
+      the executor sibling already treated it so;
+    - InMemory.IndexRelkind follows the package rule \('I' on a
+      partitioned table\);
+    - index relowner = the table owner in both builders \(indexOwnerOID /
+      idxOwner\).
+  - Tests: TestPgClassOwnerAndPartitionedIndexRelkind \(sub / leaf
+    relkind\).
+  - Regress A/B vs HEAD over 14 cases: psql 339→324, create\_table
+    122→119, indexing 299→282, insert 253→249 \(inventory updated\); the
+    other 10 unchanged.
+  Movement: regress psql 339→324, create_table 122→119, indexing 299→282, insert 253→249
+- [x] **M0149-0001h1a29 — index partitions are linked \(pg\_inherits, relispartition\) on PARTITION OF and ATTACH; an ATTACHed table is relispartition** \(filed 2026-11-18 by M0149-0001h1a28's ledger row, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: DefineIndex / IndexSetParentIndex record the clone as a partition
+    of the parent index; AttachPartitionEnsureIndexes attaches a matching
+    child index \(CompareIndexInfo\) or builds a clone, for every parent
+    index; pg\_inherits and relispartition cover attached partitions.
+  - Landed:
+    - the non-unique index clone at CREATE TABLE ... PARTITION OF records
+      PartitionParentOID and registers the child;
+    - ATTACH links a matching child index \(attachIndexMatches\) for every
+      btree parent index, and clones the non-unique ones \(was:
+      unique / primary only, and a match was skipped unlinked\);
+    - pg\_inherits and table relispartition read the live partition
+      registry \(partitionParentsLocked / PartitionParentOf\), because
+      ATTACH leaves PartitionParentOID 0; index relispartition from
+      PartitionParentOID, in both pg\_class builders.
+  - Findings, filed:
+    - h1a25 class: CREATE SCHEMA also survives ROLLBACK;
+    - ledger: ATTACH and `'x'::regclass` resolve unqualified names without
+      the session search\_path \(ATTACH then silently does nothing\);
+      an ATTACH inside BEGIN is not visible to its own session until
+      COMMIT; conparentid of cloned FKs \(foreign\_key +2\).
+  - Tests: TestIndexPartitionsAreLinked; partition isolation specs
+    \(concurrent attach, detach 1-4, fk-partitioned 1-2, key-update\) pass.
+  - Regress A/B vs HEAD over 14 cases: psql 324→306, indexing 282→241,
+    alter\_table 726→720, tablespace 172→171; foreign\_key 801→803 \(a \\d
+    FK listing now takes the partition branch and exposes the conparentid
+    gap\); the rest unchanged. Inventory updated.
+  Movement: regress psql 324→306, indexing 282→241, alter_table 732→718, tablespace 177→171, foreign_key 801→803
+- [x] **M0149-0001h1a30 — unqualified ATTACH PARTITION children and '\<name\>'::regclass resolve through the session search\_path; a missing ATTACH child is 42P01; partition pg\_inherits rows carry inhseqno 1** \(filed 2026-11-18 by M0149-0001h1a29's ledger row, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: RangeVarGetRelid walks the search\_path for any unqualified
+    relation \(table or index\); a partition's single parent gets inhseqno 1.
+  - Landed:
+    - lookupTableOnSearchPath \(executor\): the planner's
+      catalog.SearchPathCatalog over the session search\_path;
+    - the regclass input arm and both ATTACH child lookups use it; the
+      regclass index fallback walks the path too;
+    - ATTACH of a missing child raises 42P01 \(was `break` — a silent
+      no-op, which is how search\_path misses went unnoticed\);
+    - pg\_inherits partition / index-partition rows: inhseqno 1 \(was a
+      per-parent counter\).
+  - Tests: TestAttachAndRegclassFollowSearchPath; partition isolation
+    specs, pg\_dump / psql testport pass.
+  - Regress A/B vs HEAD over 19 cases: alter\_table 720→719 \(inventory
+    718→717\); the rest unchanged \(indexing / foreign\_key now report
+    42P01 for children an earlier failure never created — same count\).
+  Movement: regress alter_table 718→717
+- [x] **M0149-0001h1a31 — pg\_partition\_tree / pg\_partition\_ancestors / pg\_partition\_root walk OIDs; regclassout qualifies by the relation's own schema visibility** \(filed 2026-11-18 by M0149-0001h1a30's ledger row, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: partfuncs.c takes a regclass and walks find\_all\_inheritors /
+    get\_partition\_ancestors by OID; regclassout qualifies unless
+    RelationIsVisible.
+  - Landed:
+    - operators\_pg\_partition\_tree.go rewritten OID-based: the argument
+      through regclassin \(search\_path\), parents from PartitionParentOID or
+      the live registry \(ATTACHed partitions\), detach-pending partitions
+      as one-node trees; pg\_partition\_root shares the walk and renders via
+      regclassout;
+    - regclassOIDToName \(the `<oid>::regclass` cast\) delegates to the
+      shared regOutShared renderer with per-object visibility — it returned
+      bare names and was a divergent sibling; the reg\* → text cast uses the
+      same per-object rule. A context with no GUC hook keeps the old
+      unqualified output.
+  - Tests: TestPartitionTreeByOIDAcrossSchemas; partition isolation specs
+    \(detach-concurrently-3 caught a first-cut regression on detach-pending
+    roots\), pg\_dump / psql / pg\_amcheck testport pass.
+  - Regress A/B vs HEAD over 22 cases: foreign\_key 803→796 \(inventory
+    updated\); the rest unchanged. stats\_ext now qualifies a stats object's
+    table in a \\dX whose search\_path excludes it — correct, but the row
+    should not be listed at all \(pg\_\*\_is\_visible are constant true,
+    ledgered\).
+  Movement: regress foreign_key 803→796
+- [x] **M0149-0001h1a32 — pg\_table / type / function / statistics\_obj\_is\_visible follow search\_path; regproc, regprocedure and regtype input resolve through it** \(filed 2026-11-18 by M0149-0001h1a31's ledger row, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: namespace.c RelationIsVisible / TypeIsVisible / FunctionIsVisible /
+    StatisticsObjIsVisible \(NULL for a missing OID; an earlier schema's
+    same\-named object hides a later one\); regprocin / regprocedurein /
+    regtypein resolve a bare name through the path \(FuncnameGetCandidates,
+    TypenameGetTypid\).
+  - goopg before: every pg\_\*\_is\_visible returned true; regproc and
+    regprocedure took the first same\-named routine in ANY schema and
+    ignored the argument list; regtype resolved a user type in any schema;
+    SELECT / COPY qualified every reg name once public was off the path.
+  - Landed:
+    - pg\_is\_visible.go: the four \*IsVisibleExt functions, by round\-trip of
+      the bare spelling through the reg\* input functions \(statistics
+      objects walk the path\);
+    - resolveUserRoutineOnPath \(schema order, argument match for
+      regprocedure, 42725 for an ambiguous regproc\); userTypeOnPath;
+    - builtin regprocedure matches the exact signature first
+      \(builtinProcByArgs; catalog.BuiltinProcOIDsByName and
+      BuiltinTypnameOID\): the name\-only shortcut sent
+      `'exp(double precision)'` to exp\(numeric\), which hid builtins from
+      psql's \\df;
+    - regtype input: multi\-word names, quoted keyword typnames \(`"char"`,
+      `"any"`\), `_elem` array typnames;
+    - output: RegOutVisible \(per\-object qualification\) on the SELECT and
+      COPY TO paths; builtin argument typnames render as format\_type
+      \(`aclitem[]`, `"any"`\).
+  - Found:
+    - TestRegCastToTextSiblingAgreeQualify cast a bare
+      `'f_varbit(varbit)'` under search\_path='', which PG 18.3 rejects
+      with 42883; the test now casts `public.f_varbit(varbit)`;
+    - CREATE STATISTICS accepts a duplicate column \(`ON a, a`\), which PG
+      rejects \(ledgered\).
+  - Probe \(tmp/vis.sql vs PG 18.3 on :5545\): identical except error cursor
+    positions, which also differ for regclass at HEAD \(ledgered\).
+  - Tests: TestObjectVisibilityFollowsSearchPath,
+    TestBuiltinFunctionsAreVisible \(all 3397 builtins visible\).
+  - Regress A/B vs HEAD over 24 cases: opr\_sanity 112→104 and stats\_ext
+    467→440 \(inventory updated\); alter\_generic 209→208 alone \(a
+    case\-order flake in the batch run\); the rest unchanged, psql 303 = 303.
+  Movement: regress opr_sanity 112→104, stats_ext 467→440
+- [x] **M0149-0001h1a33 — a reg value inside concat / concat\_ws / format / \|\| printed its OID, not its name** \(filed 2026-11-18 from M0149-0001h1a31's ledger row, fixed the same day\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: concat\_internal and text\_format call each "any" argument's type
+    output function; `||` with a non-text operand is anytextcat /
+    textanycat. `format('%s', 'pt'::regclass)` is `pt`.
+  - goopg printed the OID \(Datum.Format of the KindInt\) in all four.
+  - Landed:
+    - regArgText: an argument whose static type \(ExprResultType\) is a
+      scalar reg type renders through the reg to text cast \(per\-object
+      qualification\), in concat, concat\_ws, format and the interpreted
+      `||`;
+    - the compiled twin sends a `||` with a reg operand to the adapter
+      \(payload\[16\] has no free bit\).
+  - Probe vs PG 18.3: identical for literals, per\-row `oid::regclass`
+    columns and search\_path changes. Remaining differences belong to other
+    gaps: a reg array prints OIDs \(ledgered\); `reltype::regtype` is `-`
+    because pg\_class.reltype is 0 \(filed M0149\-0001h1a34\).
+  - Test: TestRegArgsRenderAsNames.
+  - Regress A/B vs HEAD over 18 cases: no movement. plpgsql moved within
+    its known nondeterminism \(HEAD 1209–1220, new 1216–1221 over three
+    standalone runs; the extra lines are OUT\-parameter SRF expansion after
+    a DROP / CREATE FUNCTION, unrelated to reg values\).
+  Movement: probe format/concat/concat\_ws/\|\| reg rendering 0/9→9/9 vs PG 18.3
+- [x] **M0149-0001h1a34 — pg\_class.reltype is 0 for every relation; a user table has no composite row type in pg\_type** \(filed 2026-11-18 by M0149-0001h1a33\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: heap\_create\_with\_catalog → AddNewRelationType creates the
+    relation's composite type \(typtype 'c', typrelid = the relation\) and
+    its array type, and stores the type OID in pg\_class.reltype; views,
+    sequences, foreign and partitioned tables get one too, indexes and
+    TOAST tables do not \(reltype 0\).
+  - goopg: `select reltype from pg_class` is 0 for user tables and for
+    pg\_class itself, and `pg_type where typrelid = <table>` is empty for a
+    user table; `reltype::regtype` renders `-`.
+  - Resume: the pg\_class renderer and the user pg\_type rows
+    \(pg18\_user\_catalog\_rows.go\); check how ROW types of tables are typed
+    today \(composite type registry\) before allocating new OIDs.
+  - 2026-11-18 slice 1 \(landed\): reltype for system relations.
+    - catalog.SetBuiltinRelTypes / BuiltinRelType; initdb registers
+      pgClassRowtypeOIDs \(captured PG 18.3 rowtypes\) at package init; the
+      virtual pg\_class table arm and the hard\-coded pg\_class row read it.
+    - All 11 system relations goopg's pg\_class lists equal PG 18.3's
+      reltype \(pg\_type 71, pg\_attribute 75, pg\_class 83, pg\_largeobject
+      10025, pg\_largeobject\_metadata 10023, indexes 0\).
+    - Found: goopg's pg\_class lists only 11 system relations against PG's
+      415 \(filed M0149\-0001h1a35\).
+    - Test: TestBuiltinRelTypesRegistered.
+    - Next slice \(2\): user relations. Reserve OIDs as
+      heap\_create\_with\_catalog does \(relation N, array N\+1, rowtype N\+2,
+      except index / sequence / TOAST\), carry them on catalog.Table and
+      persist them with the pg\_class row, render the rowtype and array rows
+      in pg\_type, and resolve `'tbl'::regtype` / pg\_typeof\(row\) to them.
+      Check which tests pin consecutive user OIDs before changing the
+      allocator.
+    Movement: probe pg\_class.reltype for system relations 3/11→11/11 vs PG 18.3
+  - 2026-11-18 slice 2 \(landed\): user relations get PG's rowtype and array type.
+    - CreateTable / CreateView reserve relation N, array N\+1, rowtype N\+2
+      \(Table.RowTypeOID\); sequences use CreateSequenceRelation \(one OID\).
+    - syncTableToCatalogHeap writes the rowtype and `_name` array pg\_type
+      rows before the pg\_class row; deleteCatalogRowsForOID stamps them; the
+      reload restores RowTypeOID from reltype and advances the OID counter.
+    - `'tbl'::regtype`, `'tbl[]'::regtype`, regtypeout and format\_type resolve
+      relation rowtypes.
+    - Probe vs PG 18.3: reltype offset \(\+2\), typtype / typrelid / typarray /
+      typnamespace / typlen / typalign / record\_in, the array row, regtype both
+      ways, DROP removes both rows — identical; survives a restart without OID
+      reuse. Remaining OID differences come from TOAST and view rules \(h1a36\).
+    - Found and fixed an h1a32 regression: pg\_table\_is\_visible returned NULL
+      for a composite type's relation \(relkind 'c'\), so psql `\d <type>`
+      printed nothing; regress alter\_table went 717→775 at 6462c0800
+      \(bisected 617f1f80d / 38b9618ad = 717, 6462c0800 = 775\). Now 697.
+    - The h1a32 A/B left alter\_table out; the wide check over 20 more cases
+      found no other loss \(inherit / publication / opr\_sanity differences were
+      case\-order effects of a multi\-case run, identical to HEAD on the same
+      case list\).
+    - Tests: TestRelationRowtypeOIDReservation,
+      TestPort\_RelationRowtypeSurvivesRestart,
+      TestCompositeTypeRelationIsVisible; TestDropTableIfExistsMissingNoSideEffects
+      now expects the next table at OID \+3.
+    Movement: regress alter_table 717→697
+- [x] **M0149-0001h1a35 — the virtual pg\_class lists 11 system relations; PG 18.3 lists 415** \(filed 2026-11-18 by M0149-0001h1a34\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Probe: `select count(*) from pg_class where oid < 16384` is 11 on goopg
+    \(pg\_type, pg\_attribute, pg\_class, pg\_largeobject\[\_metadata\] and a
+    few indexes\), 415 on PG 18.3: pg\_namespace, pg\_proc, the other
+    catalogs, their indexes, TOAST tables and the system views are absent,
+    so psql `\dS`, `\dtS` and `pg_class` joins over system objects miss them.
+  - PG: genbki writes every catalog's pg\_class row; system\_views.sql and
+    information\_schema.sql add the views.
+  - Resume: catalog.go's virtual pg\_class renderer; the captured relation
+    list initdb already has \(pgBootstrapRelNameByOID, relcache\_init.go, the
+    system view OID pins\) as the row source.
+  - 2026-11-18 \(landed\): pg\_class lists all 415 system relations, identical to PG 18.3.
+    - gen\-pg\-catalog\-seed\-rows.py captures the 415 rows as seedPgClassRows
+      \(34 columns in PGClassRowsForDBOid's order\); the builder appends the
+      ones it did not produce and replaces its bootstrap facsimiles of the 11
+      live ones \(relhasindex, relisshared, index namespace and relnatts were
+      wrong\), keeping a live non\-empty relacl.
+    - Probe: a 17\-column diff of `pg_class where oid < 16384` vs the oracle
+      is empty \(415 = 415 rows\).
+    - Regress, same 24\-case list on HEAD and this build: psql 306→299,
+      misc\_sanity 7→2, privileges 553→543 \(inventory updated\); no case
+      worse. Five cases sit above their pins on both builds \(case\-order
+      effects of a multi\-case run\).
+    - Test: TestPGClassListsEverySystemRelation.
+    - Not covered \(ledgered\): pg\_attribute / pg\_index rows for most system
+      relations \(psql `\d pg_namespace` lists no columns\); the captured
+      relpages / reltuples / relfrozenxid are the initdb's.
+    - pg\_amcheck walks pg\_class, so it now reaches captured relations with
+      no goopg storage: verify\_heapam and bt\_index\_check report no findings
+      for them \(catalog.IsCapturedSystemRelation; ledgered, PG really checks
+      those relations\).
+    - The full TestPort\_ run exposed an older must\-pass failure, regress
+      `char`: a cast to quoted `"char"` was named `bpchar` \(same at HEAD\).
+      Fixed in both namers, parser.figureColnameInternal and the planner's
+      targetMeta; the schema\-qualified spelling is filed as h1a37.
+    - Re\-measured on the committed build: psql 299/6452, misc\_sanity 2/93,
+      privileges 543/3144, char PASS.
+    Movement: regress psql 306→299, misc_sanity 7→2, privileges 553→543
+- [ ] **M0149-0001h1a36 — relation rowtype residue: RENAME / SET SCHEMA / OWNER leave the rowtype rows stale; TOAST relations and view rules take no OIDs; pg\_typeof\(whole row\) is text** \(filed 2026-11-18 by M0149-0001h1a34\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG: RenameRelationInternal → RenameTypeInternal \(and the `_name` array
+    rename, makeArrayTypeName's collision rule `__name`\); AlterTableNamespace
+    / ATExecChangeOwner move the rowtype with the relation;
+    create\_toast\_table and DefineQueryRewrite allocate OIDs from the same
+    counter, so PG's user OIDs run rel, \_rel, rel type, toast, toast index.
+  - goopg: the rowtype rows keep the old name / namespace / owner \(regress
+    alter\_table's attmp\_array / \_\_attmp\_array lines\); TOAST relations use
+    synthetic OIDs \(\+100M\) and rules none, so a later user OID differs from
+    PG's; `pg_typeof(t)` for a whole\-row reference prints text.
+  - Resume: re\-write the rowtype rows in the rename / set\-schema / owner
+    paths \(deleteRelationRowtypeFromCatalogHeap \+ the two builders\); the
+    planner's whole\-row Var type.
+- [ ] **M0149-0001h1a37 — WRONG TYPE: schema\-qualified `pg_catalog."char"` resolves to character\(1\), not the one\-byte `"char"`** \(filed 2026-11-18 by M0149-0001h1a35; S2\)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Repro on goopg vs PG 18.3:
+    - `pg_typeof('a'::pg_catalog."char")` is `character`; PG says `"char"`.
+      `pg_catalog.char` \(unquoted\) and `cast('a' as pg_catalog."char")` do
+      the same. `"pg_catalog"."char"` and bare `"char"` are right.
+    - `octet_length('é'::pg_catalog."char"::text)` is 2; PG returns 4.
+    - `create table t(c pg_catalog."char")` stores atttypid character with
+      atttypmod 5; PG stores `"char"` with \-1.
+    - The column label is also wrong: `bpchar`, PG `char`.
+  - Cause: parser/select.go synthesizeBareCharTypmod's two callers pass
+    `firstTok.Kind == TokenQuotedIdent`. For a qualified name the first token
+    is the schema, so the quoted type name counts as the bare CHAR keyword and
+    gets typmod 1.
+  - PG: gram.y maps only the keyword CHAR to SystemTypeName\("bpchar"\); any
+    qualified name goes through GenericType and looks up pg\_type.char.
+  - Resume: apply the synthesised typmod only to an unqualified, unquoted
+    name \(both callers, plus parseColumnType's sibling path for column
+    definitions\); then parser.figureColnameInternal's and the planner's
+    `"char"` tests cover the qualified form.
+  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a37: `pg_catalog."char"` is treated as character\(1\)
+  > Wrong type and wrong values for casts and for columns declared with the qualified name. Found while verifying h1a35's column\-label fix against PG 18.3. Owner placement requested \(below item 10 per the S7 carve\-out unless placed\).
+- [x] **M0149-0001h1a38 — RowDescription sends typlen and typmod; result expressions carry PG's typmod** (filed 2026-11-18 by M0149-0001h1a3)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - 2026\-11\-18 \(landed\): wireFieldDescription sends the column's OID, typlen and typmod on every path.
+    - Compared through a protocol client with PG 18.3: typlen matches for all 303 built\-in scalar, range and
+      multirange types queried, and typlen and typmod match for table columns apart from domains \(h1a39\).
+    - exprType follows PG's exprTypmod: a length\-coercing cast keeps its typmod; min, max, sum, string\_agg,
+      NULLIF, unary operators and rounding functions have none; CASE, COALESCE, GREATEST and LEAST keep one
+      only when every input has the same typmod.
+    - char\(n\) without its typmod is named bpchar, so it cannot read as the one\-byte `"char"`.
+    - Side effect, toward PG: views and CREATE TABLE AS keep types such as `varchar(4)` and `numeric(16,4)`.
+    - Plan shapes are unchanged \(99/99, 99/99 MATCH\). EXPLAIN widths moved on 363 SF0.25 nodes and 374 SF1
+      nodes: 85 and 89 now equal PG, 3 on Q5 at each scale moved away, and costs did not change. The next
+      census is therefore not IDENTICAL and commits its full capture.
+    - Regress, all 165 failed cases on HEAD and this build, same list: 80421→80415 mismatch lines.
+      polymorphism and plpgsql move either way between runs: HEAD alone gave polymorphism 683 and 677 \(h1a44\).
+    - Residual filed: h1a39, h1a40, h1a41; found while probing: h1a42, h1a43, h1a44.
+    - Tests: TestWireFieldDescription, TestExprTypeTypmod.
+    Movement: yes — regress create\_view 1189→1148, expressions 48→44, psql 299→297
+- [x] **M0149-0001h1a39 — WRONG RESULTS: a domain's typmod is dropped, so `varchar(5)` and `numeric(4,1)` domains are not enforced** (filed 2026-11-18 by M0149-0001h1a38; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Repro: `create domain d5 as varchar(5); create domain dn as numeric(4,1); create table td(a d5, b dn);`
+    - `insert into td values ('123456', 1)` succeeded; PG raises `value too long for type character varying(5)`.
+    - `insert into td values ('12345', 123.456)` stored 123.456; PG stores 123.5.
+    - `select 'abcdefg'::d5` returned abcdefg, PG abcde; `select 1.26::dn` returned 1.26, PG 1.3.
+  - Cause, corrected from the filing: Domain.Base did keep the typmod, and pg\_type.typtypmod was right. Table
+    columns took only the base type's name, and casts never applied the base typmod.
+  - 2026\-11\-18 \(landed\):
+    - CREATE TABLE, ADD COLUMN and ALTER COLUMN TYPE resolve a domain through resolveDomainColumnType. ADD COLUMN
+      and ALTER COLUMN TYPE did not resolve domains at all before.
+    - A cast to a domain converts to the base type and then applies an explicit length cast
+      \(domainCastWithTypmod\), so it truncates and rounds as PG does.
+    - Data loss fixed on the way: ALTER COLUMN TYPE truncated the heap before a too\-long value failed, leaving
+      the table empty, for plain types too. Values are now encoded before the truncate.
+    - ALTER COLUMN TYPE now replaces the pg\_attribute row, which kept the old type.
+    - Probe against PG 18.3 covers varchar, char, numeric, bit, varbit, interval and domains over domains.
+    - Regress, all 165 failed cases on HEAD and this build, same list: 80405→80371 mismatch lines; polymorphism
+      and plpgsql moved within their known variation \(h1a44\).
+    - Not covered \(ledgered\): after a restart the column reloads as text \(P0\-E25\), so the typmod stops
+      applying until that is fixed; h1a45, h1a46 and h1a47 hold the differences found alongside.
+    - Tests: TestDomainTypmodIsEnforced, TestAlterColumnTypeFailureKeepsRows.
+    Movement: yes — regress alter\_table 697→685, domain 419→404, fast\_default 117→88, replica\_identity 20→14, compression 90→87, identity 320→318
+- [ ] **M0149-0001h1a40 — RowDescription sends table OID 0 and column 0 for every field** (filed 2026-11-18 by M0149-0001h1a38)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG sends resorigtbl and resorigcol for a column that is a plain reference to a table column
+    \(printtup.c; set by markTargetListOrigins, parse\_target.c\). libpq exposes them as PQftable and PQftablecol.
+  - Resume: record the origin on optimizer.SchemaColumn where the target list is built, carry it through
+    subqueries and views as markTargetListOrigin does, and fill FieldDescription in wireFieldDescription.
+- [ ] **M0149-0001h1a41 — result types and labels that still differ from PG 18.3** (filed 2026-11-18 by M0149-0001h1a38)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Types: `select wt from wt` is record \(PG: the rowtype\); a `wdom[]` column is `integer[]`; `current_user`
+    and `current_schema()` are text \(name\); `generate_series(1,1)` is bigint \(integer\); `abs(numeric)` is
+    bigint; `max(varchar)` and `nullif(varchar, ...)` are varchar \(text\); `now()` is M0146\-0163.
+  - Catalog stubs: pg\_proc.proname and provolatile are text, pg\_attribute.attoptions, attfdwoptions and
+    attmissingval are text; other catalogs have similar gaps.
+  - Typmod: UNION with differing branch typmods keeps the left one \(PG \-1\); `array[vc]` and `array[nu]` drop
+    the element typmod \(PG keeps it\).
+  - Labels: `case when true then vc end` is named vc \(PG case\); `vc collate "C"` is `?column?` \(PG vc\).
+  - `order by` and `distinct` on a void column succeed; PG raises 42883.
+  - Resume: optimizer exprType and targetMeta \(compare parser.figureColnameInternal\); the catalog stub schemas.
+- [ ] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select trim('a')` and `select trim(ch) from t` fail with `syntax error at or near ")"`; `trim(both from 'a')`
+    works. PG accepts both \(gram.y func\_expr\_common\_subexpr, trim\_list\) and maps the first to btrim.
+  - Read docs/design/not\_ralph/06\-goyacc\-parser\-playbook.md before changing the grammar.
+- [ ] **M0149-0001h1a43 — WRONG RESULTS: timestamp plus or minus an interval: a cast operand is rejected and the result prints `.000000`** (filed 2026-11-18 by M0149-0001h1a38; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - On a timestamp column: `ts + '1 s'::interval` and `ts - '1 s'::interval` fail with `operator + requires numeric
+    operands`; PG returns the timestamp.
+  - `ts + interval '1 s'` returns `2020-01-01 00:00:01.000000`; PG prints `2020-01-01 00:00:01`.
+  - Resume: the analyzer's BinaryOp operand check for a CastExpr to interval, and the result's output formatter.
+  - `date\_trunc('hour', ts)` also prints `.000000`, so the formatter problem is wider than interval arithmetic: the result column's type is not timestamp there.
+  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a43: timestamp arithmetic prints a different value text
+  > Valid queries fail, and a result row differs from PG's output.
+- [ ] **M0149-0001h1a44 — regress polymorphism and plpgsql vary between runs on one build: `column "x" does not exist`** (filed 2026-11-18 by M0149-0001h1a38)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select x, pg_typeof(x), y, pg_typeof(y) from polyf(11, array[1, 2], 42, 34.5)`, where polyf has polymorphic
+    OUT parameters, sometimes fails. Four isolated runs of polymorphism on HEAD gave 683, 683, 683 and 677.
+  - Resume: reproduce in a loop and look for map iteration in the resolution of a function's OUT columns.
+- [x] **M0149-0001h1a45 — WRONG RESULTS: `timestamp(p)` is not applied: columns and casts keep all fractional digits** (filed 2026-11-18 by M0149-0001h1a39; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `create table t(ts timestamp(0)); insert into t values ('2020-01-01 00:00:01.6')` stored `00:00:01.6`; PG stores
+    `00:00:02`. `select '2020-01-01 00:00:01.6'::timestamp(0)` showed the same difference.
+  - PG: AdjustTimestampForTypmod \(timestamp.c\), used by timestamp\_in, timestamp\_scale and timestamptz\_scale.
+  - 2026\-11\-18 \(landed\):
+    - Columns round on INSERT, UPDATE, COPY and defaults; `RETURNING` shows the rounded value. Casts round too.
+    - `::timestamp(0)` and `::time(0)` were no\-ops because Typmod 0 means no modifier. encodeTypmod now stores \-1
+      for an explicit precision 0 on these types; CastExpr.FractionalPrecision reads it.
+    - `infinity` and `\-infinity` printed as dates in 2262 and 1677 for every timestamp column and cast. Fixed in
+      the wire formatter.
+    - EXPLAIN prints `'2020\-01\-01 00:00:00'::timestamp(0) without time zone`, as PG does.
+    - A probe of columns, casts, RETURNING, UPDATE, COPY, ALTER COLUMN TYPE and infinity matches PG 18.3, except
+      the two items under Not covered.
+    - Regress, all 165 failed cases on HEAD and this build, same list: 80405→80374 mismatch lines.
+    - `timestamp` 1570→1595 and `timestamptz` 2191→2223 got worse only in column padding. 18 and 20 real lines
+      were fixed, but the expected tables are as wide as BC and far\-future dates goopg rejects \(h1a48\), and the
+      old wrong infinity text happened to produce that width.
+    - Not covered \(ledgered\): EXPLAIN literals ignore DateStyle; a cast to a domain over a time type prints six
+      fractional digits \(h1a47\).
+    - Tests: TestTimestampPrecisionIsApplied, TestExprTypeTypmod.
+    Movement: yes — regress window 1112→1082, interval 771→764
+- [ ] **M0149-0001h1a46 — WRONG RESULTS: array elements and CREATE TABLE AS columns ignore their typmod** (filed 2026-11-18 by M0149-0001h1a39; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `create table t(a varchar(5)[]); insert into t values ('{123456}')` succeeds; PG raises value too long. A
+    `d5[]` column behaves the same.
+  - `create table c as select 'abc'::varchar(5) a, 1.26::numeric(4,1) b`, then inserting `'123456'` into a and
+    1.26 into b: goopg accepts and stores them unchanged; PG raises and rounds to 1.3.
+  - Resume: encodeArrayValuePGCtx for element typmods; execCreateTableAs for the column Args.
+  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a46: declared lengths are not enforced for arrays and CREATE TABLE AS
+  > Over\-long values are stored. Found while testing domain typmods.
+- [ ] **M0149-0001h1a47 — remaining domain differences from PG 18.3** (filed 2026-11-18 by M0149-0001h1a39)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - A cast to a domain over time or timestamp prints as a timestamp with six fractional digits
+    \(`'00:00:01.26'::dtm` is `1970-01-01 00:00:01.300000`, PG `00:00:01.3`\): the output formatter sees the domain
+    name, not the base type.
+  - `length('a'::dc)` for a `char(3)` domain is 3; PG returns 1.
+  - On INSERT the domain's CHECK runs before the typmod, so an over\-long value reports the check; PG reports
+    value too long.
+  - `format_type(oid, typtypmod)` of a domain prints `dn`; PG prints `dn(262149)`.
+  - Resume: exprType for casts to domains needs the catalog; operators\_fk.go's domain check runs before encoding.
+- [x] **M0149-0001h1a48 — timestamps outside 1677 to 2262 are rejected** (filed 2026-11-18 by M0149-0001h1a45)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `'4714-11-23 23:59:59 BC'::timestamp` and `'0055-06-10 15:44:17.71393 BC'::timestamp` fail with `date/time value out
+    of range for timestamp`, and the message says goopg's range. PG accepts 4713 BC to 294276 AD.
+  - Cause: KindTime keeps nanoseconds since 1970 in an int64 \(Datum.Int\). The on\-disk format is already PG's
+    microseconds, so the limit is in the in\-memory value.
+  - This also sets the column width of most tables in regress timestamp and timestamptz.
+  - Resume: carry timestamps as PG\-epoch microseconds in the Datum, then the parser, formatter and arithmetic.
+  - 2026\-11\-18: sized and split into h1a48a to h1a48e; plan in docs/design/0100\-0149/0149\-0001h1a48\-timestamp\-range.md.
+  - 2026\-11\-18 \(closed\): all five slices landed. Timestamps run from 4714\-11\-24 BC to 294276 AD as in PG. Dates past
+    294276 AD moved to h1a54.
+- [x] **M0149-0001h1a48a — every use of the time carrier's unit goes through helpers in datum.go** (filed 2026-11-18 by M0149-0001h1a48)
+  Kind: impl
+  Parent: M0149-0001h1a48
+  - timeToCarrier, timeFromCarrier, timeCarrierUnitsPerSecond and timeTZCompareKey now hold the unit. Spill frames
+    and the subplan hash key use Int directly, and timezone\(\) works from microseconds of the day.
+  - Check: with the helpers switched to microseconds in a throwaway worktree, executor, postmaster, optimizer and
+    catalog tests passed, except TestExecCurrentTimestamp, which compares now\(\) at nanosecond precision.
+  - Also fixed: `'infinity'::date` and `'\-infinity'::date` printed 2262\-04\-11 and 1677\-09\-21.
+  - Tests: TestTimeCarrierRoundTrip, TestTimeTZCompareKey, TestInfinityCellText.
+  Movement: yes — regress date 407→405
+- [x] **M0149-0001h1a48b — KindTime holds microseconds since 2000** (filed 2026-11-18 by M0149-0001h1a48)
+  Kind: impl
+  Parent: M0149-0001h1a48
+  - 2026\-11\-18 \(landed\): Datum.Int is PG's Timestamp value. The accepted input range is unchanged.
+    - The heap codec reads and writes it directly. Infinity stays at the int64 extremes and survives a trip
+      through time.Time.
+    - Precision below a microsecond is dropped when a Datum is built, as in PG.
+    - Audit result: the only persisted use of the raw value was the hash partition fallback.
+      hashPartitionFallbackWord keeps the old word, so stored rows stay reachable; PG's hash is filed as h1a50.
+    - Regress, all 165 failed cases on HEAD and this build, same list: 80402→80391 mismatch lines.
+    - Measure horology after timestamp's sibling cases: alone it needs their tables and reads 2606.
+    - Tests: TestTimeCarrierIsPGMicroseconds, TestHashPartitionWordIsStableForTimeValues.
+    Movement: yes — regress uuid 21→18, horology 2576→2574, timestamp 1595→1594
+- [x] **M0149-0001h1a48c — date and time arithmetic that overflows past 292 years** (filed 2026-11-18 by M0149-0001h1a48)
+  Kind: impl
+  Parent: M0149-0001h1a48
+  - 2026\-11\-18 \(landed\): timestamp and date differences, interval addition, binary COPY, index keys and index\-only
+    decoding work on the carrier, not on time.Duration. The planner's date folding was fixed too: `'2200\-01\-01'::date
+    \- '1700\-01\-01'::date` gave 106751, the 292\-year limit, and now gives 182621.
+    - Wrong results fixed: `'2020\-01\-31'::timestamp \+ '1 month'` gave March 2; PG's month\-end clamp is ported.
+    - `date_bin` returned NULL for a literal stride or one under a day. It is now a port of timestamp\_bin.
+    - Infinity is stored in timestamp and date index keys as PG stores it. An existing index holding infinity needs
+      REINDEX, because its entry was written under the old finite key.
+    - A probe of arithmetic, indexes, index\-only order, binary COPY and ON CONFLICT matches PG 18.3 except h1a51.
+    - Regress, all 165 failed cases on HEAD and this build, same list: 80393→80384 mismatch lines; alter\_generic,
+      plpgsql and polymorphism moved within their known variation.
+    - Tests: TestAddMonthsClamped, TestTimeArithmeticBeyondDurationRange, TestPGDaysOfDatum, TestDateBinFollowsTimestampBin.
+    Movement: yes — regress timestamp 1594→1580, interval 764→760, timestamptz 2223→2222
+- [x] **M0149-0001h1a48d — BC and long\-year output in every formatter** (filed 2026-11-18 by M0149-0001h1a48)
+  Kind: impl
+  Parent: M0149-0001h1a48
+  - 2026\-11\-18 \(landed\):
+    - DateStyle output keeps the value's own month and day, so a BC leap day no longer prints as March 1.
+    - Datum.Format and AppendValueText print ` BC`, not a negative year.
+    - to\_char for dates and times is a port of DCH\_to\_char: every template pattern, FM, TM, TH, quoting, the session
+      zone for timestamptz and for dates.
+    - Tests compare with output captured from PG 18.3 for BC dates, BC leap days, five\-digit years and ordinary dates.
+    - Regress, all 165 failed cases on HEAD and this build, same list: 80383→80111 mismatch lines, none worse.
+    Movement: yes — regress timestamptz 2222→2060, timestamp 1580→1482, horology 2574→2566
+- [x] **M0149-0001h1a48e — accept PG's full timestamp and date range** (filed 2026-11-18 by M0149-0001h1a48)
+  Kind: impl
+  Parent: M0149-0001h1a48
+  - Parse years over four digits; enforce MIN\_TIMESTAMP and END\_TIMESTAMP with PG's errors; range\-check arithmetic
+    and decoded values; then replace checkTimeCarrierRange's bounds \(copy\_text.go\).
+  - Decide how to hold dates past 294276 AD, which PG allows up to 5874897 AD.
+  - Afterwards re\-measure regress timestamp and timestamptz, whose column widths depend on these dates.
+  - 2026\-11\-18 \(landed\):
+    - Text, binary COPY, arithmetic and date\_bin use PG's bounds and errors: `timestamp out of range: "x"` and
+      `date out of range: "x"`, 22008. Years over four digits and BC years parse.
+    - EXTRACT and date\_trunc follow PG for BC years. A bad cast literal is reported at the literal, and
+      `'x'::timestamp` has PG's wording.
+    - Dates past 294276 AD stay refused, because they do not fit the carrier \(h1a54\).
+    - Regress, all 165 failed cases on HEAD and this build: 80106→79870 mismatch lines. polymorphism +2 is the known
+      flake \(`column "x" does not exist`, seen in plpgsql on the other build\).
+    Movement: yes — regress date 405→294, horology 2566→2517, timestamp 1482→1441, timestamptz 2060→2030
+- [ ] **M0149-0001h1a49 — WRONG RESULTS: `AT TIME ZONE '+05'` on timetz uses the opposite sign** (filed 2026-11-18 by M0149-0001h1a48; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select '10:00+01'::timetz at time zone '+05'` returns `14:00:00+05`; PG 18.3 returns `04:00:00\-05`, because a
+    POSIX zone string counts hours west of Greenwich.
+  - Resume: parseTimezoneOffsetString's callers in the timezone\(\) arm of expr.go; compare the timestamptz path.
+  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a49: `AT TIME ZONE` with a numeric zone string gives a different time
+  > The result differs from PG 18.3. Found while checking the timetz arithmetic in h1a48a.
+- [ ] **M0149-0001h1a50 — hash partitioning on date, timestamp and other non\-int4, non\-text keys does not use PG's hash** (filed 2026-11-18 by M0149-0001h1a48b)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - computeHashPartitionRowHash hashes the low 32 bits of a value for every type it does not list. PG calls the type's
+    extended hash function \(hashint8extended for timestamp, hashint4extended for date, and so on\), so a row lands in
+    a different partition from PG's, which breaks physical compatibility.
+  - Changing it moves rows between partitions, so a cluster with such tables needs a rewrite or a compatibility rule.
+  - Resume: internal/executor/hash\_partition.go, then satisfies\_hash\_partition and partition pruning.
+- [x] **M0149-0001h1a51 — WRONG RESULTS: timestamptz plus an interval ignores the session time zone and loses its type** (filed 2026-11-18 by M0149-0001h1a48c; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - With `set timezone='America/New_York'`, `'2020\-03\-07 12:00\-05'::timestamptz \+ '1 day'` should cross the DST change
+    and give `2020\-03\-08 12:00:00\-04`; goopg gives `2020\-03\-08 17:00:00`, adding in UTC and printing no zone.
+    `date\_bin` on timestamptz also prints no zone.
+  - PG: timestamptz\_pl\_interval \(timestamp.c\) does month and day steps in the session zone.
+  - Resume: addTimeInterval in expr.go needs the session zone and must keep TimeSubTimestampTZ; exprType for the result.
+  - 2026\-11\-19 \(landed\):
+    - Month and day steps work on the session zone's wall clock, each settled by the DST rule, and the result stays a
+      timestamptz.
+    - date\_add and date\_subtract exist, with the optional zone argument.
+    - date\_bin resolves between its timestamp and timestamptz forms as PG does; date::timestamptz is local midnight.
+    - exprType reports the result types, and interval for an interval literal.
+    - Regress, all 165 failed cases on HEAD and this build: 79726→79650 mismatch lines. plpgsql +3 is the known flake
+      \(`column "x" does not exist`\).
+    Movement: yes — regress timestamptz 2027→1999, horology 2517→2482, timestamp 1438→1426, interval 760→756
+  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a51: timestamptz arithmetic gives a different instant across DST
+  > The returned instant differs from PG 18.3. Found while porting month arithmetic.
+- [ ] **M0149-0001h1a52 — btree indexes on timestamp and date arrays fail to build** (filed 2026-11-18 by M0149-0001h1a48c)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `create table a(x timestamp[]); insert ...; create index on a(x)` raises `column "x" is not a timestamp at runtime`;
+    `date[]` raises the matching error. PG builds both with array\_ops.
+  - Resume: the scalar arms of the key encoder in operators\_ddl.go are reached for array columns; compare btree\_array\_key.go.
+- [x] **M0149-0001h1a53 — WRONG RESULTS: to\_char on numbers truncates instead of rounding; to\_char\(interval\) is not ported** (filed 2026-11-18 by M0149-0001h1a48d; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select to_char(12345.678, '99999.99')` returns ` 12345.67`; PG 18.3 returns ` 12345.68`.
+  - An interval argument reaches toCharNumericFormat, because only KindTime takes the date path. PG formats it with
+    DCH\_to\_char and is\_interval set \(interval\_to\_char, formatting.c\). The output has not been compared yet.
+  - Resume: toCharNumericFormat in expr.go, then an interval dchValue in to\_char\_datetime.go.
+  - 2026\-11\-18 \(landed\):
+    - to\_char for numbers is a port of NUM\_processor and the int4, int8, float4, float8 and numeric entry points, with
+      PG's template errors. The argument's SQL type selects the entry point; int2 resolves to float8.
+    - to\_char\(interval\) and to\_char\(time\) use the date formatter with interval rules.
+    - An error in an argument is raised, not turned into NULL.
+    - About 7,800 statements give the same output and errors as PG 18.3; a sample is kept as a test.
+    - Regress, all 165 failed cases on HEAD and this build: 79879→79726 mismatch lines, none worse.
+    Movement: yes — regress numeric 1139→995, timestamp 1441→1438, timestamptz 2030→2027
+  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a53: to\_char prints a different number
+  > The formatted value differs from PG 18.3. Found while checking the to\_char port.
+- [x] **M0149-0001h1a54 — dates from 294277 to 5874897 AD are rejected** (filed 2026-11-18 by M0149-0001h1a48e)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `'294276-12-31'::date + 1` and `date '294277-01-01'` fail with `date out of range`. PG accepts dates up to 5874897 AD.
+  - Cause: KindDate shares the KindTime carrier, microseconds since 2000, which ends at 294277 AD.
+  - Resume: hold a date as PG's day count, then the formatter, comparison, arithmetic and codec paths.
+  - 2026\-11\-19 \(landed\):
+    - A date past 294276 AD is held as a day count above the timestamp range and below \+infinity, so ordering and hashing are unchanged.
+    - Input, arithmetic, output, indexes and COPY cover dates up to 5874897\-12\-31.
+    - Converting such a date to a timestamp raises `date out of range for timestamp`.
+    - COPY writes `infinity` and `\-infinity` for dates and timestamps; it wrote a far\-future date before.
+    - Regress, all 165 failed cases on HEAD and this build: 76082→76067 mismatch lines, none worse apart from the known flakes.
+    Movement: yes — regress horology 2360→2342, date 56→52
+- [x] **M0149-0001h1a55 — date and timestamp literal errors: caret and DateStyle hint** (filed 2026-11-18 by M0149-0001h1a48e)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `date 'x'` and `timestamp 'x'` put the caret on the type name. PG puts it on the string \(makeStringConstCast\).
+    The position comes from the grammar \(NewTypedStringLit\).
+  - 2026\-11\-19: the DateStyle hint landed with h1a56; the caret remains.
+  - 2026\-11\-19 \(landed\): a typed literal's position is its string, for the one\-word, char\(n\) and multi\-word forms.
+    The TYPEDLIT token keeps the type name's position for source spans.
+    Movement: none — error positions only; regress over all 165 failed cases changed only in the known flakes
+- [x] **M0149-0001h1a56 — most PG date and timestamp input spellings are rejected** (filed 2026-11-18 by M0149-0001h1a48e)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `'Feb 10 17:32:01 1997'`, `'Mon Feb 10 17:32:01 1997 PST'`, `'19970210 173201 PST'`, `'1997/02/10 17:32:01-0800'`,
+    `'1997-06-10 18:32:01 PDT'` and `'01-08-1999'` fail with `invalid input syntax`. PG accepts them.
+  - This is the largest remaining cause in regress timestamp \(58 errors\), timestamptz \(153\) and date \(54\).
+  - Resume: port ParseDateTime, DecodeDateTime and DecodeDate \(datetime.c\) with the zone abbreviation table, in place
+    of the layout list in copy\_text.go.
+  - When this lands, remove timestampLiteralIsReadable \(internal/optimizer/common\_type.go\), so every untyped literal opposite
+    a timestamp is typed and a bad one raises PG's input error.
+  - 2026\-11\-19 \(landed\):
+    - ParseDateTime, DecodeDateTime and their helpers are ported, with the Default zone abbreviation table. date, timestamp and
+      timestamptz input from literals, casts, COPY and row encoding all use them, and follow DateStyle.
+    - timestampLiteralIsReadable is gone: every untyped literal opposite a timestamp is typed.
+    - Errors follow DateTimeParseError, including the DateStyle hint and the time zone errors.
+    - About 2,000 inputs under three field orders match PG 18.3, apart from dates past 294276 AD \(h1a54\).
+    - Regress, all 165 failed cases on HEAD and this build: 79283→76077 mismatch lines. subscription +3 now raises PG's error
+      for an empty `stats_reset` value, which an earlier gap in that case produces.
+    Movement: yes — regress timestamp 1392→213, timestamptz 1949→343, date 294→56, horology 2480→2360, merge 759→431, interval 662→654, copy2 254→249
+- [x] **M0149-0001h1a57 — WRONG RESULTS: later rows of a VALUES list keep their literal text instead of the column type** (filed 2026-11-18 by M0149-0001h1a53; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `with v(x) as (values ('0'::numeric),('4.2e9')) select x from v` prints `4.2e9`; PG 18.3 prints `4200000000`.
+  - `select d + interval '1 day' from (values ('2018-11-02'::timestamp),('2019-01-01')) v(d)` fails with `operator + requires
+    integer operands`. pg\_typeof reports the right type, so the column is typed but the values are not converted.
+  - Resume: coerce each VALUES cell to the column type that transformValuesClause resolves \(select\_common\_type\).
+  - 2026\-11\-19 \(landed\):
+    - Every cell takes the column's common type, in both VALUES planners, with PG's `cannot be matched` errors.
+    - select\_common\_type is shared with COALESCE, GREATEST and LEAST.
+    - A cast to numeric and `numeric 'x'` yield a value, so `'4.2e9'::numeric` prints 4200000000.
+    - var\_pop, var\_samp and the stddev aggregates give NaN when a group mixes finite values and an infinity.
+    - to\_char no longer needs its own text cast.
+    - Regress, all 165 failed cases on HEAD and this build: 79650→79621 mismatch lines. polymorphism moves with the known
+      flake.
+    Movement: yes — regress numeric 995→980, rangetypes 837→832, window 1082→1081
+  > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a57: VALUES rows are not converted to the column type
+  > Values print and compare as text. Found while checking to\_char in regress numeric and timestamp.
+- [x] **M0149-0001h1a58 — to\_char ignores lc\_numeric and lc\_monetary** (filed 2026-11-18 by M0149-0001h1a53)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `L`, `G`, `D` and `S` print the C locale's values. PG takes them from localeconv \(NUM\_prepare\_locale, PGLC\_localeconv\).
+  - Resume: numProcess in internal/executor/to\_char\_number.go.
+  - 2026\-11\-19 \(landed\):
+    - to\_char reads the decimal point, thousands separator, signs and currency symbol from the glibc locale data of
+      lc\_numeric and lc\_monetary, from a locale directory, LOCPATH or locale\-archive.
+    - About 3,800 statements under C, C.UTF\-8, en\_US, de\_DE, fr\_FR and ja\_JP match PG 18.3 started with the same LOCPATH.
+    Movement: none — the regress suite runs in the C locale; all 165 failed cases changed only in the known flakes
+- [x] **M0149-0001h1a59 — time plus or minus an interval prints a date and has no result type** (filed 2026-11-19 by M0149-0001h1a51)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `'10:00'::time + '1 hour'::interval` prints `1970-01-01 11:00:00`, and pg\_typeof says unknown. PG prints `11:00:00` and wraps
+    at midnight \(time\_pl\_interval\).
+  - Cause: a time value is an ordinary KindTime Datum, because TimeSubTime is declared but not set.
+  - Resume: set TimeSubTime where time values are made, then handle it in addTimeIntervalInZone and exprType.
+  - 2026\-11\-19 \(landed\):
+    - `+` and `-` on time and timetz resolve from static types through one table, parser.ResolveTimeOperator, used by the
+      analyzer and the planner. This includes untyped operands and the implicit time to interval cast.
+    - timetz keeps its offset in text output. timestamptz casts to time and timetz, current\_time and localtime use the session zone.
+    - Design: docs/design/0100\-0149/0149\-0001h1a59\-time\-operators.md. Remaining gaps are filed as M0149\-0001h1a74.
+    Movement: yes — regress runner over all 165 failed cases 76077 → 76007 lines; horology 2348 → 2294, interval 654 → 646
+- [x] **M0149-0001h1a60 — WRONG RESULTS: generate\_series over timestamps returns zeros or fails** (filed 2026-11-19 by M0149-0001h1a51; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select * from generate_series('2020-03-07 12:00'::timestamp, '2020-03-09 12:00', '1 day')` returns one row holding 0;
+    PG 18.3 returns three timestamps. The four\-argument timestamptz form fails with `generate_series requires 2 or 3 arguments`.
+  - PG: generate\_series\_timestamp and generate\_series\_timestamptz\_internal \(timestamp.c\).
+  - Resume: internal/executor/operators\_generate\_series.go, stepping with addTimeIntervalInZone.
+  - 2026\-11\-19 \(landed\):
+    - The numeric, timestamp and timestamptz forms work in FROM and in the target list, including the zone argument, with PG's
+      argument errors. The result column has the resolved type.
+    - A NULL argument gives no rows.
+    - A LATERAL call can use columns of earlier FROM items; this failed for integers too.
+    - Regress, all 165 failed cases on HEAD and this build: 79624→79379 mismatch lines. polymorphism +3 is the known flake.
+    Movement: yes — regress rangefuncs 895→802, numeric 980→929, timestamptz 1999→1949, timestamp 1426→1392, stats\_ext 440→432, misc\_functions 236→231
+  > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a60: generate\_series over timestamps returns wrong rows
+  > The rows differ from PG 18.3. Found while checking timestamptz arithmetic.
+- [x] **M0149-0001h1a61 — date\_add matches time zone names case\-sensitively** (filed 2026-11-19 by M0149-0001h1a51)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG finds zone names without regard to case \(pg\_tzset\). lookupTimeZoneName uses time.LoadLocation, which follows the file
+    system. This comes from reading the code and has not been run.
+  - 2026\-11\-19 \(landed\):
+    - date\_add, date\_subtract and generate\_series find zones in any case through misc.CanonicalZoneName, the pg\_tzset lookup.
+    - Zone tokens in date/time input, timetz input and `AT TIME ZONE` on timetz use the same lookup.
+    - The comparison with PG found wrong results under other zone functions, filed as M0149\-0001h1a75 \(S2\), and smaller gaps, M0149\-0001h1a76.
+    Movement: yes — `date_add(..., 'america/new_york')` errored and now equals PG; regress over all 165 failed cases changed only in the known flakes, 76007 → 76008
+- [x] **M0149-0001h1a62 — numeric variance and stddev use a fixed result scale** (filed 2026-11-19 by M0149-0001h1a57)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `var_pop(x::numeric)` over `1e30`, `2e30` and `3` prints 12 fractional digits; PG 18.3 prints none, because
+    numeric\_stddev\_internal uses select\_div\_scale. stddev goes through 15 significant digits instead of sqrt\_var.
+  - Resume: exactNumericVariance in internal/executor/operators\_join\_agg.go; the state must keep the input display scale.
+  - 2026\-11\-19 \(landed\):
+    - exactNumericVariance follows numeric\_stddev\_internal with exact integers: select\_div\_scale, rounded division and sqrt\_var.
+    - The largest input scale is kept in aggRuntime.numericScale, merged across parallel workers and serialized.
+    - 150 randomized input sets plus NaN, infinity, window and grouped queries match PG 18.3. The numeric scale\(\) function is missing \(M0149\-0001h1a77\).
+    - Design: docs/design/0100\-0149/0149\-0001h1a62\-numeric\-variance.md.
+    Movement: yes — regress runner numeric 929 → 925, window 1081 → 1069
+- [x] **M0149-0001h1a63 — WRONG RESULTS: a timestamptz compared with an untyped literal reads the literal in UTC** (filed 2026-11-19 by M0149-0001h1a60; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - With `set timezone='America/New_York'`, `select t from yz where t = '2020-01-01'` misses a row holding `2020-01-01 00:00-05`,
+    and `t > '2020-01-01'` returns it. PG 18.3 reads the literal in the session zone. `IN`, `BETWEEN` and `CASE` are affected too.
+  - Resume: the comparison's literal coercion \(coerceUnknownLit and its interpreted twin\) must use the session zone for timestamptz.
+  - 2026\-11\-19 \(landed\):
+    - The planner types a bare literal opposite a timestamp or timestamptz in comparisons, row comparisons, IS DISTINCT FROM,
+      NULLIF, IN lists and simple CASE, so timestamptz reads it in the session zone and timestamp discards its zone.
+    - Only spellings the executor can read are typed, until h1a56 ports the input parser.
+    - Regress, all 165 failed cases on HEAD and this build: 79382→79368 mismatch lines, none worse apart from the known flakes.
+    Movement: yes — regress horology 2482→2480
+  > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a63: timestamptz filters return different rows
+  > WHERE clauses return different rows from PG 18.3 outside UTC. Found while checking generate\_series.
+- [x] **M0149-0001h1a64 — a set\-returning call inside pg\_typeof returns one row** (filed 2026-11-19 by M0149-0001h1a60)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select pg_typeof(generate_series(1,2))` returns one row; PG 18.3 returns two.
+  - 2026\-11\-19 \(landed\):
+    - foldPgTypeof keeps a nested set\-returning argument beside the folded type name, so the call still sets the row
+      count. Correlated, grouped and filtered forms match PG 18.3.
+    - Remaining nested set\-returning differences are filed as M0149\-0001h1a78.
+    Movement: none — regress runner over all 165 failed cases changed only in known flakes \(75996 → 76001: plpgsql, alter\_generic, copy2's FREEZE block\)
+- [x] **M0149-0001h1a65 — a number times an interval is rejected** (filed 2026-11-19 by M0149-0001h1a60)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select 2 * interval '1 day'` fails with `operator * requires numeric operands`; PG gives `2 days` \(mul\_d\_interval\).
+    Swapping the operands in evalBinary was not enough, so another path rejects it first.
+  - `interval * interval` should raise `operator does not exist: interval * interval` with PG's hint.
+  - `t - '2020-01-01'` and `t + '1 day'` on a timestamptz fail the same way, with `operator - requires numeric operands`.
+  - 2026\-11\-19 \(landed\):
+    - parser.ResolveDateTimeLiteralOperator, shared by the analyzer and the planner, types interval, timestamp and date
+      next to an untyped literal, and an interval times or divided by a number. A number times an interval is mul\_d\_interval.
+    - PG's errors for `interval * interval`, `interval / interval`, `number / interval` and `date + unknown` are raised.
+    - sum and avg over interval are missing \(M0149\-0001h1a79\). EXPLAIN keeps the spelling of these literals \(h1a74\).
+    Movement: yes — regress runner timestamp 213 → 185
+- [x] **M0149-0001h1a66 — compare generate\_series row estimates for numeric and timestamps with PG** (filed 2026-11-19 by M0149-0001h1a60)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - PG has planner support functions for these forms \(generate\_series\_numeric\_support, generate\_series\_timestamp\_support\).
+    goopg's estimates for them have not been compared.
+  - 2026\-11\-19 \(landed\):
+    - Every FROM generate\_series was estimated at 1 row, the integer form included. generateSeriesRows now applies the
+      formulas of the support functions to arguments evaluated at plan time, and prorows 1000 otherwise.
+    - Rows match PG 18.3 for integer, numeric and timestamp forms, NULL, zero step, now\(\), volatile and correlated
+      arguments. Remaining cost differences are M0149\-0001h1a80.
+    - Design: docs/design/0100\-0149/0149\-0001h1a66\-generate\-series\-estimates.md.
+    Movement: yes — regress runner misc\_functions 231 → 208
+- [x] **M0149-0001h1a67 — WRONG RESULTS: timestamp array literals keep their text** (filed 2026-11-19 by M0149-0001h1a63; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - With `set timezone='America/New_York'`, `'{2020-07-01}'::timestamptz[]` prints `{2020-07-01}`; PG prints
+    `{"2020-07-01 00:00:00-04"}`. `t = ANY ('{2020-07-01}'::timestamptz[])` misses the matching row.
+  - Resume: the array input path must run each element through the element type's input function \(array\_in\).
+  - 2026\-11\-19 \(landed\):
+    - Casts to date, time, timetz, timestamp, timestamptz and interval arrays read and reprint every element, with PG's errors.
+    - ARRAY\[...\] and bare literals opposite such arrays do the same, and stored elements use the session zone.
+    - Interval input skips `@`, which is most of the interval movement.
+    - Regress, all 165 failed cases on HEAD and this build: 79373→79293 mismatch lines. plpgsql and polymorphism moved within
+      their known flake range.
+    Movement: yes — regress interval 756→662
+  > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a67: timestamp arrays print and compare differently
+  > Output and matched rows differ from PG 18.3. Found while checking timestamp literal comparison.
+- [x] **M0149-0001h1a68 — timestamp literals are read at execution instead of parse time** (filed 2026-11-19 by M0149-0001h1a63)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - A prepared statement or view with `t = '2020-01-01'` follows the zone in force when it runs. PG fixes the value when the
+    statement is parsed, so it keeps the earlier zone, and pg\_get\_viewdef shows the resolved instant.
+  - EXPLAIN has the same cause: it prints `'2020-01-01'::timestamp with time zone`, where PG prints the resolved
+    `'2020-01-01 00:00:00-05'::timestamp with time zone`.
+  - Resume: the planner needs the session TimeZone to fold these literals; views need their stored text rewritten.
+  - 2026\-11\-19 \(landed\):
+    - TimeZone and DateStyle are planner settings and part of the plan cache key. After planning, every date/time literal,
+      cast string and compared string gets its output text, checked to read back as the same value.
+    - PREPARE keeps its TimeZone and DateStyle for EXECUTE, so a prepared statement keeps the zone it was prepared under.
+    - The regress A/B found an endless loop when reading a zone abbreviation under a POSIX session zone \(horology\); fixed in zonePeriods.
+    - Views, current\-time literals and the `epoch` index condition remain \(M0149\-0001h1a81\).
+    - Design: docs/design/0100\-0149/0149\-0001h1a68\-datetime\-literals\-at\-plan\-time.md.
+    Movement: yes — regress runner alter\_table 685 → 672, partition\_prune 1675 → 1674
+- [x] **M0149-0001h1a69 — interval input rejects `ago`** (filed 2026-11-19 by M0149-0001h1a67)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `'3 mons ago'::interval` fails with `invalid input syntax`, and `interval '3 mons ago'` with a syntax error. PG gives `-3 mons`
+    \(DecodeInterval negates every field\).
+  - Resume: decodeIntervalFields in internal/parser/interval.go.
+  - 2026\-11\-19 \(landed\):
+    - decodeIntervalFields negates every field when the last one is `ago`, and rejects it elsewhere, twice, or after a bare
+      number, as DecodeInterval does. The cast and the typed literal both match PG 18.3.
+    - Design: docs/design/0100\-0149/0119\-0006\-interval\-column\-storage.md \(new section\).
+    Movement: yes — regress runner interval 646 → 605
+- [x] **M0149-0001h1a70 — time and timetz input do not use PG's parser** (filed 2026-11-19 by M0149-0001h1a56)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `'10:00+05:30:15'::timetz` loses its offset, because parseTimeString and parseTimeTZString are separate from DecodeTimeOnly.
+  - timezone\_abbreviations is not honoured: input always uses the Default set.
+  - Resume: port DecodeTimeOnly onto internal/utils/adt/datetime/decode.go; load the abbreviation set the setting names.
+  - 2026\-11\-19 \(landed\):
+    - DecodeTimeOnlyInput ports DecodeTimeOnly onto the shared decoder; every time and timetz input path uses it.
+    - timetz offsets keep their seconds \(Datum.Hi\) and print them. `now` reads the session zone, not UTC.
+    - About 120 inputs match PG 18.3 apart from the clock value of `now`. timezone\_abbreviations is filed as M0149\-0001h1a82.
+    - Design: docs/design/0100\-0149/0149\-0001h1a56\-datetime\-input\-parser.md \(new section\).
+    Movement: yes — regress runner horology 2328 → 2318
+- [x] **M0149-0001h1a71 — typed literals the grammar does not accept** (filed 2026-11-19 by M0149-0001h1a55)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `uuid 'x'`, `inet 'x'`, `cidr 'x'`, `macaddr 'x'`, `money 'x'`, `bytea 'x'`, `bit '1'`, `varbit '1'`, `regclass 'x'`, `xml 'x'`,
+    `double precision 'x'`, `timestamp(3) 'x'`, `time(3) 'x'`, `numeric(5,2) 'x'`, `pg_catalog.date 'x'` and `"date" 'x'` are syntax errors.
+    PG accepts them \(ConstTypename Sconst, func_name Sconst\).
+  - `interval 'x'` is a syntax error and `interval(3) 'x'` says `invalid interval count`, where PG reports
+    `invalid input syntax for type interval` at the string.
+  - Resume: replace knownTypeNames in internal/parser/adapter.go with gram.y's productions; playbook §12 first.
+  - 2026\-11\-19 \(landed\):
+    - The adapter folds type modifiers, pg\_catalog qualification, double precision and more type names into TYPEDLIT, and
+      typedLitExpr builds a cast of the string for them. An invalid interval body is interval\_in's error at the string.
+    - Parity goldens 1716 → 1721 statements; only the new forms changed.
+    - Accepting `tid '(2, 0)'` sent brin.sql into an endless DO loop because RETURNING ctid is NULL; tid stays out \(M0149\-0001h1a84\).
+    - Remaining forms are M0149\-0001h1a85; string casts to bit\(n\) are M0149\-0001h1a83.
+    - Design: docs/design/0100\-0149/0149\-0001h1a71\-typed\-literals.md.
+    Movement: yes — regress runner interval 605 → 586
+- [x] **M0149-0001h1a72 — range operators such as `@>` reject range operands** (filed 2026-11-19 by M0149-0001h1a54)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `daterange('2020-01-01','2020-01-05') @> '2020-01-02'::date` and `int4range(1,5) @> 2` fail with `operator @> requires box
+    operands`. PG returns true \(range\_contains\_elem\).
+  - Resume: the operator's dispatch in evalBinary, by operand type.
+  - 2026\-11\-19 \(landed\):
+    - The planner resolves range operators by type to the rangetypes.c functions \(rangeOpCall\); the executor ports their
+      bodies over the canonical text. New operator codes for `&<`, `&>` and `-|-`.
+    - Containment, overlap, position, adjacency, union, intersection, difference and ordering match PG 18.3.
+    - Equality on non\-canonical numrange text, range ordering in sorts, the range functions and user range types are M0149\-0001h1a86.
+    - Design: docs/design/0100\-0149/0149\-0001h1a72\-range\-operators.md.
+    Movement: yes — regress runner rangetypes 832 → 463, multirangetypes 1843 → 1830, without\_overlaps 563 → 558, box 312 → 310, polygon 155 → 151
+- [x] **M0149-0001h1a73 — monetary and numeric locale data beyond to\_char** (filed 2026-11-19 by M0149-0001h1a58)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Locale strings are not converted to the database encoding when the locale's codeset differs \(db\_encoding\_convert in
+    PGLC\_localeconv\), and PG's warning for an undeterminable codeset is not raised.
+  - money input and output ignore lc\_monetary \(cash\_in, cash\_out\); internal/utils/adt/cash is fixed to the C locale's form.
+  - Resume: misc.LocaleConvFor needs the remaining monetary fields; pass them to cash.In and cash.Out.
+  - 2026\-11\-19 \(landed\):
+    - misc.MonetaryConvFor reads all monetary localeconv fields; cash.InLocale and cash.OutLocale port cash\_in and cash\_out
+      over them. Money casts, int and numeric to money scaling, and the wire output follow lc\_monetary.
+    - 90 statements under C, en\_US, de\_DE, fr\_FR and ja\_JP match PG 18.3 with the same LOCPATH.
+    - COPY and array money, money::numeric under other frac\_digits, codeset conversion and `-1234.56::money` precedence are M0149\-0001h1a87.
+    - Design: docs/design/0100\-0149/0149\-0001h1a53\-to\-char\-numbers.md \(new section\).
+    Movement: none — the regress suite runs in the C locale; regress runner over all 165 failed cases changed only in known flakes \(75464 → 75465\)
+- [x] **M0149-0001h1a74 — remaining time output and operator error gaps** (filed 2026-11-19 by M0149-0001h1a59)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - A plain time value prints with a date in format, concat and row output: `format('%s', '10:00'::time)` gives
+    `1970-01-01 10:00:00`, PG gives `10:00:00`. TimeSubTime is declared but never set.
+  - `'10:00'::time + 1` raises `operator + requires integer operands`; PG raises `operator does not exist: time without
+    time zone + integer` with its hint. Bare integer literals are typed int8 here, so the message needs the literal's PG type.
+  - EXPLAIN prints a time literal as written \(`'09:00'`, or `'11:00'` in a comparison\); PG prints `'09:00:00'::time without
+    time zone`.
+  - A literal range operand prints without its type label \(`'[1,3)'` for PG's `'[1,3)'::int4range`\).
+  - The same holds for timestamptz literals \(`'2020-01-01'` for PG's `'2020-01-01 00:00:00+00'`\), and PG prints a number
+    multiplying an interval as `'2'::double precision`.
+  - Resume: set TimeSubTime in NewTimeDatum's time\-of\-day callers, parser.ResolveTimeOperator for the error, castLiteralConstText for EXPLAIN.
+  - 2026\-11\-19 \(landed\):
+    - NewTimeOfDayDatum tags every time\-of\-day value with TimeSubTime; the generic renderers print it as time\_out, 24:00:00
+      included. The packed\-tuple round trip now keeps the subtype.
+    - time and timetz with a number, text or boolean operand raise PG's `operator does not exist`.
+    - EXPLAIN prints `'2'::double precision` for a constant interval factor and labels literal range operands.
+    - Fixed on the way: `2::float8 * interval` had been rejected since h1a65; the analyzer now reads numeric cast targets.
+    - to\_json, EXPLAIN over VALUES, CURRENT\_DATE deparse and `'1 day' * 2` are M0149\-0001h1a88.
+    Movement: none — regress runner over all 165 failed cases changed only in known flakes \(75468 → 75467\)
+- [ ] **M0149-0001h1a75 — WRONG RESULTS: time zone arguments on timestamps are mishandled** (filed 2026-11-19 by M0149-0001h1a61; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `'2020-07-01 00:00+00'::timestamptz at time zone 'Asia/Tokyo'` returns `1970-01-01 09:00:00`; PG returns
+    `2020-07-01 09:00:00`. `timestamp at time zone` also loses the date, and so does timezone\(\).
+  - `date_trunc('day', '2020-07-01 12:00+00'::timestamptz, 'asia/tokyo')` ignores the zone: `2020-07-01 00:00:00`, PG
+    `2020-06-30 15:00:00+00`.
+  - `make_timestamptz(2020,7,1,0,0,0,'asia/tokyo')` ignores the zone: `2020-07-01 00:00:00`, PG `2020-06-30 15:00:00+00`.
+  - `AT LOCAL` assumes the session zone is UTC.
+  - 2026\-11\-23 \(found by M0149\-0001h1a81\): the session zone is ignored in three more places.
+    - Under `set timezone='Asia/Tokyo'`, `'2020-01-01 20:00+00'::timestamptz::date` and `date(...)` return
+      `2020-01-01`; PG returns `2020-01-02` \(timestamptz\_date\).
+    - Two\-argument `date_trunc('day', timestamptz)` truncates in UTC and returns a timestamp; PG truncates in the
+      session zone and returns `2020-01-02 00:00:00+09`.
+    - `current_date` and the `'today'`/`'now'` literals already read the local date since h1a81, so
+      `current_date = now()::date` is `f` near midnight.
+  - Resume: the timezone arm of expr.go treats every value as timetz; add timestamp\_zone and timestamptz\_zone, then the
+    zone arguments of date\_trunc and evalMakeTimestamp.
+  > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a75: `AT TIME ZONE` on a timestamp returns a 1970 date
+  > The result differs from PG 18.3 for every timestamp input. Found while comparing zone names in h1a61.
+- [x] **M0149-0001h1a76 — smaller differences in time zone input and listing** (filed 2026-11-19 by M0149-0001h1a61)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `'12:00 asia/tokyo'::timetz` is accepted as `12:00:00+09`; PG raises invalid input syntax because the zone needs a date.
+  - `pg_timezone_names` returns no row for `Asia/Tokyo`.
+  - Resume: parseTimeTZString for the first; the pg\_timezone\_names source for the second.
+  - 2026\-11\-20 \(landed\):
+    - The timetz case was already fixed by M0149\-0001h1a70's DecodeTimeOnly port.
+    - pg\_timezone\_names enumerates the tz database \(pg\_tzenumerate\_next\); pg\_timezone\_abbrevs lists the session zone's
+      abbreviations and then the Default set, as its view does. Names, abbreviations, offsets and DST flags match PG 18.3.
+    - utc\_offset stays in postgres\_verbose: goopg has no IntervalStyle output \(M0149\-0001h1a89\).
+    - Design: docs/design/0100\-0149/0149\-0001h1a51\-timestamptz\-interval.md \(new section\).
+    Movement: none — regress runner over all 165 failed cases changed only in known flakes \(75461 → 75455\); sysviews stays passing
+- [x] **M0149-0001h1a77 — the numeric scale function is missing** (filed 2026-11-19 by M0149-0001h1a62)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select scale(1.50)` raises `function scale does not exist`; PG returns 2 \(numeric\_scale\). min\_scale and trim\_scale exist.
+  - Resume: the trim\_scale and min\_scale arm in internal/executor/expr.go, plus the function's result type.
+  - 2026\-11\-20 \(landed\):
+    - scale\(\) is numeric\_scale, with NULL for NaN and infinity and PG's error for other argument types; scale, min\_scale
+      and trim\_scale have result types in exprType.
+    - Design: docs/design/0100\-0149/0149\-0001h1a62\-numeric\-variance.md \(new section\).
+    Movement: yes — regress runner numeric 925 → 871, numeric\_big 688 → 685
+- [x] **M0149-0001h1a78 — other set\-returning calls nested in an expression** (filed 2026-11-19 by M0149-0001h1a64)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select unnest(array[1,2]) + 1` raises `function unnest does not exist`; PG returns 2 and 3. Only
+    generate\_series is expanded when nested \(isNestedSRFName\).
+  - `select case when generate_series(1,2) > 1 then 'a' else 'b' end` returns rows; PG raises `argument of CASE/WHEN must
+    not return a set`. `coalesce(generate_series(1,2), 0)` likewise returns rows where PG raises an error.
+  - EXPLAIN VERBOSE of `select generate_series(1,2) + 1` prints a ProjectSet with `Output: ?column?`; PG prints a Result
+    over a ProjectSet with the expressions.
+  - Resume: isNestedSRFName and buildSelectSrfProjectSet in internal/optimizer/planner.go; the analyzer for the errors.
+  - 2026\-11\-22 \(landed\):
+    - unnest, regexp\_matches and user SETOF routines nested in an expression expand like generate\_series. Every
+      SRF in one expression gets its own slot, and they run in lockstep: `unnest(array[1,2]) * generate_series(1,3)`
+      is 1, 4, NULL. `abs(unnest(...))` used to return one NULL row, and `(regexp_matches(s, p, 'g'))[1]` one row.
+    - The analyzer raises PG's CASE and COALESCE errors: 42804 for a WHEN that returns a set, and 0A000 at the last
+      SRF otherwise \(transformCaseExpr, transformCoalesceExpr\).
+    - Subscripted targets are named by FigureColname's A\_Indirection arm, so `(array[1,2])[1]` is `array`.
+    - The EXPLAIN shape is split out as M0149\-0001h1a78a. Two gaps found along the way are M0149\-0001h1a78b and
+      M0149\-0001h1a78c.
+    - Design: docs/design/0100\-0149/0118\-0034\-select\-list\-srf\-nested\-in\-expression.md \(new section\).
+    Movement: yes — regress runner tsrf 205 → 197, arrays 1281 → 1277, subselect 852 → 844, jsonb 2484 → 2473 \(same\-list A/B against HEAD; plpgsql moved only in its known nondeterministic block\)
+- [x] **M0149-0001h1a78a — EXPLAIN of a set\-returning call nested in an expression** (filed 2026-11-22 by M0149-0001h1a78)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `explain verbose select generate_series(1,2) + 1`: PG prints `Result (rows=2)` with
+    `Output: ((generate_series(1, 2)) + 1)` over `ProjectSet (rows=2)` with `Output: generate_series(1, 2)`.
+    goopg prints only the ProjectSet, with `rows=1` and `Output: ?column?`. The same applies to unnest.
+  - Resume: srfNeedsResultAbove in internal/executor/operators\_explain.go synthesises the Result only below a
+    Sort; the row estimate for a wrapped SRF is missing in the ProjectSet costing.
+  - 2026\-11\-22 \(landed\):
+    - A SELECT\-list ProjectSet now carries PG's rows and costs \(create\_set\_projection\_path\), and the Result above
+      it carries create\_projection\_path's. That Result is now printed at the top level too.
+    - A Project that returns the ProjectSet's columns unchanged costs nothing, as in PG.
+    - The verbose Output lists, the Sort Key deparse and the `width=0` input Result are split out as
+      M0149\-0001h1a78d.
+    - Design: docs/design/0100\-0149/0118\-0034\-select\-list\-srf\-nested\-in\-expression.md \(new section\).
+    Movement: yes — regress runner tsrf 197 → 193 \(same\-list A/B against HEAD over 20 cases; plpgsql moved only in its known nondeterministic block\)
+- [x] **M0149-0001h1a78b — arithmetic on an array subscript is rejected** (filed 2026-11-22 by M0149-0001h1a78)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select (array[1,2])[1] + 1` fails with `operator + requires numeric operands`; PG returns 2. The same happens
+    on HEAD before M0149\-0001h1a78.
+  - Resume: the element type that exprType gives an ArraySubscript over an ARRAY constructor.
+  - 2026\-11\-22 \(landed\):
+    - The analyzer types ARRAY\[...\] as the array of its elements' common type \(transformArrayExpr\), not text\[\].
+      A chained subscript over a multidimensional array keeps the element type.
+    - A subscript over a date\[\] yields a date datum read with the session DateStyle, so `d[1] + 1` is date\_pli.
+    - FigureColname drops a cast's array bounds, so the column of `('{1}'::date[])` is named `date`.
+    - Multidimensional subscripts return wrong values; this is filed as M0149\-0001h1a78e \(S2\).
+    - Design: docs/design/0100\-0149/0149\-0001h1a78b\-array\-constructor\-type.md \(new\).
+    Movement: yes — regress runner arrays 1277 → 1271 \(same\-list A/B against HEAD over 23 cases; plpgsql and polymorphism moved only in their known nondeterministic OUT\-parameter block\)
+- [x] **M0149-0001h1a78c — string\_to\_array is missing** (filed 2026-11-22 by M0149-0001h1a78)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select string_to_array('a,b', ',')` raises `function string_to_array does not exist`; PG returns `{a,b}`
+    \(text\_to\_array, text\_to\_array\_null in varlena.c\). Only the pg\_proc rows exist.
+  - Resume: add the function to the executor's builtin dispatch next to array\_to\_string.
+  - 2026\-11\-23 \(landed\):
+    - string\_to\_array ports split\_text, including NULL\-delimiter character splitting, null\_string and the empty cases.
+    - string\_to\_array and regexp\_split\_to\_array have the result type text\[\].
+    - array output quotes an element spelling NULL.
+    - string\_to\_table is missing; this is filed as M0149\-0001h1a78f.
+    - Design: docs/design/0100\-0149/0149\-0001h1a78b\-array\-constructor\-type.md \(new section\).
+    Movement: yes — regress runner arrays 1271 → 1214 \(same\-list A/B against HEAD over 19 cases, none worse\)
+- [x] **M0149-0001h1a78d — VERBOSE output for a SELECT\-list ProjectSet** (filed 2026-11-22 by M0149-0001h1a78a)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `explain verbose select generate_series(1,2) + 1`:
+    - PG prints `Output: ((generate_series(1, 2)) + 1)` on the Result and `Output: generate_series(1, 2)` on the ProjectSet.
+    - goopg prints no Output on the Result and `Output: ?column?` on the ProjectSet.
+    - A bare `generate_series(1,2)` prints `Output: generate_series` without its arguments.
+  - The Sort Key over a wrapped column is `?column?`; PG deparses `(((generate_series(1, 2)) % 2))`.
+  - An input Result with no columns prints `width=1`; PG prints `width=0`. This is also true under `select count(*)`.
+  - Resume: explainOutputNames for *optimizer.ProjectSet and the synthesised Result in
+    internal/executor/operators\_explain.go. srfFunctionCallArgs already deparses the FROM\-clause SRF calls.
+  - 2026\-11\-23 \(landed\):
+    - VERBOSE Output of the ProjectSet and of the Result above it follows split\_pathtarget\_at\_srfs, with ruleutils'
+      parentheses. So do pass\-through Sort and Limit Output and the Sort Key over a wrapped column.
+    - formatExprQual deparses array\_construct as `'{..}'::T[]` or `ARRAY[..]`, and array\_subscript as `(x)[i]`.
+    - A display width of 0 is printed for an empty targetlist.
+    - The Values Scan column naming \(`x` vs `"*VALUES*".column1`\) and the stamped Seq Scan width under count\(\*\)
+      are not specific to ProjectSet and stay open; they are recorded in the ledger.
+    - Design: docs/design/0100\-0149/0118\-0034\-select\-list\-srf\-nested\-in\-expression.md \(new section\).
+    Movement: yes — regress runner tsrf 193 → 181, rangefuncs 802 → 796, subselect 844 → 839 \(same\-list A/B against HEAD over 22 cases; plpgsql flaps 1213/1221 on one build\)
+- [ ] **M0149-0001h1a78e — WRONG RESULTS: subscripts of a multidimensional array** (filed 2026-11-22 by M0149-0001h1a78b; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select ('{{1,2},{3,4}}'::int[])[2][1]` returns `}`; PG returns 3. `(array[array[1,2],array[3,4]])[2]` returns `2}`;
+    PG returns NULL, because a single subscript of a 2\-D array is out of range for the element fetch.
+  - Resume: the array\_subscript arm in internal/executor/expr.go. parseTextArray splits only the top level, and goopg
+    nests `[2][1]` as two subscripts where PG's SubscriptingRef carries both. Fold the chain into one multi\-index fetch
+    in the planner, and return NULL for fewer subscripts than dimensions.
+  > \#\# ESCALATION 2026\-11\-22 \(S2\) — M0149\-0001h1a78e: multidimensional array subscripts return wrong values
+  > Any `a[i][j]` over a 2\-D array returns a fragment of the array text instead of the element. Found while fixing
+  > h1a78b; this is not new, because array literals fail the same way on HEAD.
+- [x] **M0149-0001h1a78f — string\_to\_table is missing** (filed 2026-11-23 by M0149-0001h1a78c)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select * from string_to_table('a,b', ',')` raises `table-valued function "string_to_table" not supported`;
+    PG returns two rows \(text\_to\_table, text\_to\_table\_null in varlena.c\). The target\-list form is missing too.
+  - Resume: planTableFuncRangeVar in internal/optimizer/planner.go, next to regexp\_split\_to\_table. Reuse
+    splitTextToArray from internal/executor/expr.go.
+  - 2026\-11\-23 \(landed\):
+    - FROM, bare target\-list and nested string\_to\_table are planned as unnest\(string\_to\_array\(...\)\). EXPLAIN keeps
+      the function name and its prorows of 1000.
+    - `ROWS FROM (string_to_table(...))` is not covered and is recorded in the ledger.
+    - Design: docs/design/0100\-0149/0149\-0001h1a78b\-array\-constructor\-type.md \(new section\).
+    Movement: yes — regress runner arrays 1214 → 1134 \(same\-list A/B against HEAD over 14 cases, none worse\)
+- [x] **M0149-0001h1a79 — sum and avg over interval are rejected** (filed 2026-11-19 by M0149-0001h1a65)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select sum(i), avg(i) from (values ('1 hour'::interval),('2 hours')) v(i)` raises `aggregate sum requires numeric argument
+    in v0`; PG returns `03:00:00` and `01:30:00` \(interval\_sum, interval\_avg\).
+  - Resume: the sum/avg transition in internal/executor/operators\_join\_agg.go.
+  - 2026\-11\-23 \(landed\):
+    - sum and avg take an interval argument, ported from interval\_accum, interval\_sum and interval\_avg.
+      - The finite sum adds with overflow checking. Infinities are counted by sign, and mixed signs raise 22008.
+      - avg divides the finite sum by the finite count with interval\_div.
+      - avg\(interval\) is typed interval in the analyzer, the planner and window functions.
+    - The parallel combine \(interval\_combine\) and the state serialization share the numericSum/floatSpecial fields.
+      Results matched PG under a parallel plan and with a spilling hash aggregate.
+    - interval input overflow returns wrong values; this is filed as M0149\-0001h1a79a \(S2\).
+    - Design: docs/design/0100\-0149/0149\-0001h1a79\-interval\-sum\-avg.md \(new\).
+    Movement: yes — regress runner window 1069 → 1050, interval 586 → 584 \(same\-list A/B against HEAD over 13 cases, none worse\)
+- [ ] **M0149-0001h1a79a — WRONG RESULTS: interval input overflow wraps instead of raising** (filed 2026-11-23 by M0149-0001h1a79; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select interval '2147483647 years 1 decade'` returns `9 years`; PG raises 22008 `interval field value out of range`.
+    The same happens for every `2147483647 years` plus a decade, century or millennium, and for the fractional forms
+    \(`'0.1 millennium 2147483647 months'` returns `-178956870 years -9 mons`\). This is interval.sql's overflow block.
+  - Resume: the interval input parser \(parser.ParseIntervalBody and DecodeInterval's unit scaling\). Port PG's
+    overflow\-checked accumulation \(int64 multiply and add with the 22008 error\) from datetime.c DecodeInterval and
+    AdjustYears/AdjustFractYears.
+  > \#\# ESCALATION 2026\-11\-23 \(S2\) — M0149\-0001h1a79a: interval input overflow returns wrong values
+  > An out\-of\-range interval literal silently wraps to a different interval instead of raising 22008. Found in the
+  > interval.sql regress diff while working on h1a79. It is not caused by that change: HEAD has the same lines.
+- [x] **M0149-0001h1a80 — function scan and small\-table costs differ from PG** (filed 2026-11-19 by M0149-0001h1a66)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `generate_series(now(), now() + '1 day', '1 hour')` costs `0.00..0.25`; PG `0.01..0.26`, because cost\_functionscan
+    charges the argument evaluation as startup cost.
+  - A one\-row table analyzed just after insert shows `Seq Scan ... cost=0.00..0.01`; PG `0.00..1.01` \(one page\).
+  - A Hash Join over two function scans costs `0.33..2.80`, PG `0.23..1.71`.
+  - Resume: DeriveLegacyDisplayCost's GenerateSeries arm in internal/optimizer/plancost.go; then compare the join costs.
+  - 2026\-11\-23 \(landed\):
+    - Function scans follow cost\_functionscan: the call's evaluation is startup cost, and each returned tuple costs
+      cpu\_tuple\_cost plus the quals. This covers the display cost, a Filter over the scan, and the join\-search leaf.
+    - unnest estimates the array length, and a SETOF routine its prorows.
+    - The one\-row table case already matched PG \(`0.00..1.01`\) when re\-measured.
+    - Three divergences that are not specific to function scans are in the ledger: lateral Seq Scan filter cost,
+      `a = b + 1` join selectivity, and the scan width under count\(\*\).
+    - Design: docs/design/0100\-0149/0149\-0001h1a80\-function\-scan\-cost.md \(new\).
+    Movement: yes — regress runner misc\_functions 210 → 207 \(same\-list A/B against HEAD over 18 cases, none worse\)
+- [x] **M0149-0001h1a81 — date/time literals in views, current\-time literals and epoch** (filed 2026-11-19 by M0149-0001h1a68)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - A view keeps its source text and is planned again at each use, so `create view v as select t = '2020-01-01' ...`
+    compares with the zone of the query; PG fixes the instant at CREATE VIEW and pg\_get\_viewdef prints it.
+  - `'now'`, `'today'`, `'tomorrow'` and `'yesterday'` are read at run time and EXPLAIN prints them as written; PG converts them
+    at parse time. goopg's plan cache reuses plans across statements, so converting needs a cache rule first.
+  - `t > 'epoch'` on an indexed timestamptz column stays a filter; PG uses it as an index condition.
+  - Resume: the view definition store \(CREATE VIEW\) for the first; the plan cache key for the second.
+  - 2026\-11\-23 \(landed\):
+    - `today`, `tomorrow`, `yesterday`, `now` \(as a timestamp\) and `current_date` read the session zone's date and
+      wall clock. They used UTC: `'today'::timestamptz` in New York was 19:00 the day before, and in Tokyo a whole
+      day off.
+    - EXPLAIN \(text\) prints current\-time literals as the instant they denote; a literal compared with a date column is
+      typed `::date`.
+    - Evaluation stays at run time, so the plan cache is unaffected.
+    - `t > 'epoch'` was already an index condition when re\-measured.
+    - Views are split out as M0149\-0001h1a81a. Zone gaps in `timestamptz::date` and `date_trunc` were appended to
+      the S2 M0149\-0001h1a75.
+    - Design: docs/design/0100\-0149/0149\-0001h1a68\-datetime\-literals\-at\-plan\-time.md \(new section\).
+    Movement: yes — regress runner timestamptz 343 → 341 \(same\-list A/B against HEAD over 14 cases, none worse\)
+- [x] **M0149-0001h1a81a — date/time literals in a view follow the querying session's zone** (filed 2026-11-23 by M0149-0001h1a81)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `create view v as select t = '2020-01-01 00:00' as m from tz1` is created under UTC. Selected under
+    `set timezone='Asia/Tokyo'` it returns `f` for the 00:00 UTC row; PG returns `t`, because the literal became a Const
+    at CREATE VIEW.
+  - pg\_get\_viewdef prints the stored source text. PG prints the deparsed query with
+    `'2020-01-01 00:00:00+00'::timestamp with time zone`.
+  - Resume: CREATE VIEW in internal/executor. Store the canonicalized literals \(canonicalizeDateTimeLiterals under the
+    creating session's settings\) in the view definition, or record the creation\-time TimeZone and DateStyle and plan
+    view bodies with them, the way PREPARE does \(PreparedLiterals\).
+  - 2026\-11\-23 \(landed\):
+    - CREATE VIEW rewrites the stored view text. Each date/time literal is replaced by its value read under the
+      creating session's TimeZone and DateStyle, printed in ISO style \(`bindViewDateTimeLiterals`\). The view then
+      answers the same in any zone or DateStyle, and the binding survives a restart.
+    - pg\_get\_viewdef prints the bound literal but not PG's deparsed query or cast.
+    - After a restart, pg\_get\_viewdef returns the raw pg\_rewrite node tree, on HEAD as well; this is filed as
+      M0149\-0001h1a81b \(S2\).
+    - Design: docs/design/0100\-0149/0149\-0001h1a68\-datetime\-literals\-at\-plan\-time.md \(new section\).
+    Movement: none — regress runner same\-list A/B over 12 view and date cases unchanged; probes match PG under UTC,
+    Asia/Tokyo, America/New\_York and German DMY
+- [ ] **M0149-0001h1a81b — WRONG RESULTS: pg\_get\_viewdef returns the rule's node tree after a restart** (filed 2026-11-23 by M0149-0001h1a81a; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Steps: `create view v as select t + 1 as m from tz3`, restart the server, then `select pg_get_viewdef('v')`. It returns
+    `({QUERY :commandType 1 ...})`, the pg\_rewrite ev\_action, and not the view's SQL. pg\_dump of any view breaks after
+    a restart.
+  - Resume: internal/initdb/catalog\_heap\_reload.go sets `tbl.ViewDef = r.evAction`. Keep the SQL text somewhere
+    durable, or deparse the node tree as ruleutils does, and have pg\_get\_viewdef use it.
+  > \#\# ESCALATION 2026\-11\-23 \(S2\) — M0149\-0001h1a81b: pg\_get\_viewdef returns a node tree after restart
+  > Every view's definition is unreadable through pg\_get\_viewdef \(and pg\_dump\) after a server restart. Found while
+  > checking that h1a81a's literal binding persists. HEAD behaves the same.
+- [x] **M0149-0001h1a82 — the timezone\_abbreviations setting is ignored** (filed 2026-11-19 by M0149-0001h1a70)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Date/time input always reads abbreviations from the Default set; PG loads the file the setting names
+    \(load\_tzoffsets, share/timezonesets\), and `SET timezone_abbreviations = 'India'` changes what `IST` means.
+  - pg\_timezone\_abbrevs should list the active set.
+  - Resume: defaultZoneAbbrevs in internal/utils/adt/datetime; a loader for share/timezonesets and the GUC hook.
+  - 2026\-11\-23 \(landed\):
+    - The Default, Australia and India sets are embedded and parsed by a ParseTzFile port.
+      - Date/time input, the plan\-time literal canonicalizer \(part of the plan cache key\), PREPARE and
+        pg\_timezone\_abbrevs all use the set the setting names.
+      - An unknown or dotted name is rejected with 22023.
+    - Probes match PG: IST under India, EST and CST under Australia, timetz input.
+    - pg\_timezone\_abbrevs' utc\_offset formatting remains M0149\-0001h1a89.
+    - Design: docs/design/0100\-0149/0149\-0001h1a82\-timezone\-abbreviations.md \(new\).
+    Movement: none — regress runner same\-list A/B over 9 date/time and GUC cases unchanged \(sysviews stays PASS\)
+- [x] **M0149-0001h1a83 — a string cast to bit\(n\) or varbit\(n\) raises instead of padding** (filed 2026-11-19 by M0149-0001h1a71)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select '10'::bit(4)` and `bit(4) '10'` raise `bit string length 2 does not match type bit(4)`; PG returns `1000`.
+    `'111'::varbit(2)` raises where PG returns `11`. coerce\_type reads an unknown literal with typmod \-1 and then applies
+    the explicit length coercion \(bit\(\), varbit\(\) with isExplicit\).
+  - Resume: bitStringCast in internal/executor/expr.go, for a StringConst operand.
+  - 2026\-11\-23 \(landed\):
+    - An explicit cast with a typmod from a string \(literal, typed literal or text column\) is read with typmod \-1 and
+      then padded or truncated \(bit\(\)/varbit\(\) with isExplicit\). Assignment keeps the length errors.
+    - An invalid\-digit error points at the literal, as in PG.
+    - The pin in TestBitTextPrefixInsert expected `'B01'::bit(4)` to raise. PG stores `0100`, so it now checks the
+      assignment form.
+    - Design: docs/design/0100\-0149/0149\-0001h1a1\-bit\-string\-operators.md \(new section\).
+    Movement: none — regress runner same\-list A/B over 6 cases unchanged \(bit 27 → 27\); probes match PG
+- [ ] **M0149-0001h1a84 — WRONG RESULTS: RETURNING ctid is NULL and RETURNING xmin is rejected** (filed 2026-11-19 by M0149-0001h1a71; S2)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `insert into t values (1) returning ctid` returns NULL; PG returns `(0,1)`. The same in PL/pgSQL `RETURNING ctid INTO`.
+    `returning xmin` raises `column "xmin" does not exist`.
+  - brin.sql's `LOOP INSERT ... RETURNING ctid INTO curtid; EXIT WHEN curtid > tid '(2, 0)'` never ends once the tid literal
+    parses, so the `tid` typed literal waits for this \(M0149\-0001h1a85\).
+  - Resume: the RETURNING projection of Insert/Update/Delete in internal/executor; system columns of the new tuple.
+  > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a84: RETURNING ctid returns NULL
+  > The result differs from PG 18.3 for every INSERT. Found while testing typed literals in h1a71.
+- [x] **M0149-0001h1a85 — remaining typed literal forms** (filed 2026-11-19 by M0149-0001h1a71)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - User\-defined and unknown types \(`mood 'happy'`, `nosuchtype 'x'` → PG `type "nosuchtype" does not exist`\), `nchar`,
+    `national character` and `tid` are not folded; `schema.type 'x'` only for pg\_catalog.
+  - A general `IDENT Sconst` fold must not capture FDW option lists \(`OPTIONS (host 'x')`\); gram.y separates them by context.
+  - Resume: peekTypedLitForm in internal/parser/adapter.go; tid after M0149\-0001h1a84.
+  - 2026\-11\-23 \(landed\):
+    - `mood 'happy'` is a grammar rule \(IDENT SCONST, gram.y func\_name Sconst\); option lists are untouched and there
+      are still 60 conflicts.
+    - `schema.type 'x'` is folded by the lexer for any schema; `nchar 'x'` and `national character 'x'` are bpchar.
+    - An unknown type name raises 42704 at the type name, through analyzer.TypeNameExists \(the regtype resolver\).
+    - Goldens: 3 new statements; `nchar 'c'` flipped from rejected to accepted, which PG 18.3 accepts.
+    - The remaining `tid 'x'` and `'x'::nosuchtype` are split out as M0149\-0001h1a85a.
+    - Design: docs/design/0100\-0149/0149\-0001h1a71\-typed\-literals.md \(new section\).
+    Movement: none — regress runner same\-list A/B over 15 cases unchanged; probes match PG
+- [x] **M0149-0001h1a85a — `tid 'x'` and a cast to an unknown type** (filed 2026-11-23 by M0149-0001h1a85)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select 'x'::nosuchtype` returns `x`; PG raises 42704 `type "nosuchtype" does not exist` at the type name.
+    analyzer.TypeNameExists already checks typed literals; extend it to every CastExpr target. First confirm that
+    the regtype resolver knows every name goopg accepts as a cast target, including the SQL aliases.
+  - `tid '(0,1)'` is not folded; this waits for M0149\-0001h1a84.
+  - 2026\-11\-23 \(partial, still open\):
+    - The typed\-literal check \(h1a85\) refused types that the resolver cannot see; it is fixed for three cases.
+      - A type in a schema reached only through search\_path is accepted: the analyzer has no session, so an
+        unqualified user type of that name in any schema passes.
+      - Array spellings check their element type.
+      - `float` and `dec` are accepted as SQL aliases.
+    - `::` casts now record the type name's position \(`typePos`, stripped from the goldens like `pos`\).
+    - Checking every cast target was tried and reverted: the same\-list A/B regressed domain 400 → 404, copy2
+      249 → 253 and subselect 839 → 844, with false 42704 errors on valid casts.
+    - The resolver \(regtype input plus userTypeOIDForName\) misses:
+      - a domain over an array \(`create domain orderedpair as int[2] ...`; `array[1,2]::orderedpair` then
+        fails\);
+      - the information\_schema domains \(`'1'::information_schema.sql_identifier`\);
+      - whatever copy2 casts to, which is not yet diagnosed.
+    - Resume: make `'orderedpair'::regtype` and `'information_schema.sql_identifier'::regtype` resolve, and diagnose
+      copy2's delta in tmp/h1a78/rd15\-new/copy2.diff. Then widen the check in the analyzer's CastExpr arm \(drop
+      `x.IsTypedLiteral() &&`\) and repeat the 60\-case A/B.
+  - 2026\-11\-23 \(done\): every cast target is checked, and `'x'::nosuchtype` is 42704 at the type name.
+    - Array bounds parse in type names \(`int[2]`\); the Makefile conflict count is 61.
+    - The information\_schema domains resolve through regtype.
+    - The copy2 delta was the COPY FREEZE vistest block, not a cast.
+    - The 56\-case same\-list A/B \(tmp/h1a78/ab60.txt\) moved two cases. plpgsql went 1221 → 1213 \(flaky\).
+      multirangetypes went 1830 → 1834: `varbitmultirange` comes from rangetypes.sql, which is not in the list,
+      so the new error is PG's. With the type created, the query matches PG.
+    - The `tid` literal moves to M0149\-0001h1a84; follow\-ups are in M0149\-0001h1a85b.
+- [ ] **M0149-0001h1a85b — casts to information_schema domains and the `int[][]` column name** (filed 2026-11-23 by M0149-0001h1a85a)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - Casts to the information\_schema domains evaluate as text.
+    - PG: `pg_typeof('1'::information_schema.cardinal_number)` is cardinal\_number, and the value is right\-aligned
+      as an integer.
+    - goopg: text.
+  - `select '{{1}}'::int[][]` names its column `int[]`; PG names it `int4` \(FigureColname takes the last name
+    component\). A single `[]` is already right.
+  - Resume: the CastExpr evaluator's domain lookup \(information\_schema OIDs are in
+    internal/catalog/information\_schema\_types.go\); systemTypeColname in internal/parser/figurecolname.go.
+  - 2026\-11\-23 \(partial, still open\):
+    - The `int[][]` column name is fixed. The label came from the planner's castTargetLabel, which stripped one `[]`;
+      the parser's systemTypeColname was already right.
+    - Still open: casts to the information\_schema domains.
+      - PG evaluates them as domains: the base type's input plus the CHECK. `'-1'::cardinal_number` and
+        `'maybe'::yes_or_no` fail the check; time\_stamp is timestamptz.
+      - goopg has no built\-in domain objects. User domains live in catalog.Domain, and the cast evaluator looks
+        them up by name \(expr.go LookupDomain, domainCastWithTypmod\).
+      - Resume: register the five domains \(base types and CHECKs from information\_schema.sql\) where both the
+        cast evaluator and exprType see them. Keep them out of the user\-domain pg\_type/pg\_dump output: they
+        already have bootstrap pg\_type rows.
+- [ ] **M0149-0001h1a86 — remaining range type behaviour** (filed 2026-11-19 by M0149-0001h1a72)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `numrange(1.50, 2) = numrange(1.5, 2)` is false; PG compares bounds with the subtype \(range\_eq\).
+  - `order by` over a range column sorts the text: `[1,20)` after `[1,3)`; PG sorts by range\_cmp.
+  - isempty, lower\_inc, upper\_inf, range\_merge and the rest of the range functions do not exist.
+  - Operators over user\-defined range types and multiranges are not resolved.
+  - Resume: range\_ops.go in internal/executor; the sort comparator for range types; rangeOpCall for catalog range types.
+- [ ] **M0149-0001h1a87 — money locale gaps outside casts and output** (filed 2026-11-19 by M0149-0001h1a73)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - COPY text input and output and array input of money use the C locale; PG uses cash\_in and cash\_out under lc\_monetary.
+  - `money::numeric` divides by 100 whatever frac\_digits is \(cash\_numeric uses the locale's scale\).
+  - Locale strings in a codeset other than the database encoding are not converted \(PGLC\_localeconv's db\_encoding\_convert\),
+    and PG's warning for an undeterminable codeset is not raised.
+  - `select -1234.56::money` returns a value; PG applies the cast first and raises `operator does not exist: - money`.
+  - Resume: datumToCopyText and copyTextToDatum need the session's lc\_monetary; the money to numeric cast; doNegate in the parser.
+- [ ] **M0149-0001h1a88 — to\_json and remaining EXPLAIN spellings** (filed 2026-11-19 by M0149-0001h1a74)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `select to_json('10:00'::time)` raises `function to_json does not exist`; PG returns `"10:00:00"` \(to\_json, json.c\).
+  - `explain (verbose) select '10:00'::time + i from (values ('1 hour'::interval)) v(i)` prints `Output: i`; PG pulls the
+    VALUES up and prints the folded constant. `CURRENT_DATE` deparses as `current_date()`.
+  - `select '1 day' * 2` raises `operator * requires integer operands`; PG reads the literal as an integer and raises
+    `invalid input syntax for type integer`.
+  - Resume: the json function table in internal/executor; VALUES pull\-up in the planner; the SQLValueFunction deparse.
+- [ ] **M0149-0001h1a89 — IntervalStyle is ignored** (filed 2026-11-20 by M0149-0001h1a76)
+  Kind: impl
+  Parent: M0149-0001h1a
+  - `set intervalstyle = postgres_verbose; select '05:30:00'::interval` prints `05:30:00`; PG prints `@ 5 hours 30 mins`.
+    sql\_standard and iso\_8601 are ignored too. pg\_regress and goopg's regress runner set postgres\_verbose, so every
+    interval in the regress output follows the wrong style.
+  - The timezone views pre\-render utc\_offset in postgres\_verbose to keep sysviews passing; once this lands they should
+    emit interval values.
+  - Resume: EncodeInterval's four styles in internal/utils/adt/datetime/interval\_format.go, read from the session in the
+    wire output and the text casts.
+- [!] **M0149-0001i — regnamespace has no name-resolution seam: `'public'::regnamespace::oid` errors, `99::regnamespace` prints 99** \(filed 2026-11-16 by M0149-0001g slice 24; correctness, below the item-10 rank\)
+  Kind: impl
+  Parent: none
+  - **PARKED `[!]` 2026-11-23 (owner, anti-detour):** not a proven prerequisite of any M0149 TAP test (M0149-0001 closed `[x]` with 034 passing). Reopen only when a selected TAP task cites this as a proven blocker; its descendants stay unselectable (S7).
+  - Repro on goopg: `select 'public'::regnamespace::oid` → "invalid input syntax for type oid"; `select 99::regnamespace` → `99`. PG 18.3: 2200 and `pg_toast`.
+  - PG: regnamespacein / regnamespaceout \(postgres/src/backend/utils/adt/regproc.c\): a single identifier \(42602 "invalid name syntax" otherwise\), resolved by get\_namespace\_oid \(3F000 when missing\); output is quote\_identifier of the name, or the numeric OID when dangling.
+  - goopg: "regnamespace" is missing from every reg\* sibling list, so it stays unresolved text:
+    - regIdentifierInput / regOutShared / isRegIdentifierTypeName \(executor/reg\_identifier.go\);
+    - the 4\-byte encode arms \(executor/codec.go 649 / 1772, copy\_binary.go, codec\_array.go, btree\_scalar\_keys.go\);
+    - postmaster/dispatch.go's wire output list, utils/adt/array/pgarray.go, xlog/pgoutput.go, optimizer/planner.go, catalog physical\_align.go.
+  - First step:
+    - add the input and output arms;
+    - add "regnamespace" to all the lists above together \(Hard-won Rule \#2\);
+    - re-run the full regress suite, since a regnamespace column's on-disk encoding changes \(Rule \#5\).
+- [x] **M0149-0001k1 — money is not a real type: no fixed 8\-byte int64 cash image, cash\_in / cash\_out, arithmetic or ordering** \(filed 2026-11-16 by M0149-0001k\)
+  Kind: impl
+  Parent: M0149-0001k
+  - Repro on goopg: `create table m(v money)`, insert '12.34', '\-0.5', '1000000'.
+    - `ORDER BY v` returns \-0.5, 1000000, 12.34: it compares text.
+    - Output is `12.34`; PG prints `$12.34`.
+    - `sum\(v\)` errors; `create index on m\(v\)` errors.
+  - PG: cash.c. Cash is an int64 in the currency's minor units, typlen 8,
+    typbyval, typalign 'd'. cash\_in / cash\_out follow lc\_monetary.
+  - Depends on M0134\-0143 \(money.sql, PARKED as a from\-scratch type\).
+    The fixed image needs the int64 Datum first.
+  - First step: a KindInt\-backed money Datum with cash\_in / cash\_out
+    under lc\_monetary=C. Then put the 8\-byte image behind its own
+    capability, as fixedgeo did.
+  - 2026-11-16 first slice: money is a real value with cash\_in / cash\_out and 8\-byte Cash storage.
+    - New leaf internal/utils/adt/cash: In / Out are ports of cash\_in /
+      cash\_out under the C monetary locale \(`$`, `,` grouped by 3, two
+      places, `\-$1.00`\).
+    - The Datum is a scale\-2 KindNumeric whose mantissa is the Cash count
+      \(executor money.go\), not KindInt. Ordering, comparison and
+      max / min are then exact numeric ops with no money arm.
+    - Wired:
+      - evalCast `money` \(cash\_in, numeric rounded half away from zero,
+        int × 100\);
+      - the heap codec \(8 bytes behind the new `fixed\_length\_money`
+        cluster capability; legacy clusters store the cash\_out text and
+        decode it with cash\_in\);
+      - wire output and COPY TO / FROM;
+      - the pgoutput decoder;
+      - catalog varlena / align answers;
+      - the planner: a text literal compared with a money column becomes
+        CastExpr money.
+    - Probe \(tmp/catidx/s43\):
+      - a 12\-statement script is identical to PG 18.3 except two
+        error\-cursor positions \(goopg points at `::` for every cast
+        input error, e.g. int4 and pg\_lsn too; generic, ledgered\);
+      - a PG cold start reads the 8\-byte values, sums them and inserts;
+        goopg reads PG's rows back;
+      - legacy clusters now sort money correctly too.
+    - Regress: money 216→130 \(inventory updated\); 22 other cases
+      unchanged \(plpgsql 1244→1241, its known flake band\).
+    - Still open in money.sql:
+      - arithmetic: `\+ \- \* /` are rejected with "requires numeric
+        operands" because the planner/evaluator type\-checks by name;
+      - cashlarger / cashsmaller / cash\_words;
+      - sum\(money\) typing;
+      - money::text;
+      - the numeric→money assignment cast;
+      - lc\_monetary other than C;
+      - btree cash\_ops;
+      - typed stavalues.
+    - Gates: units, fire\-set \(fires=none\), postmaster, testport interop
+      set, spotcheck, sf025 99, acceptance.
+    Movement: regress money 216→130
+  - 2026-11-16 second slice (CLOSES k1): arithmetic and the remaining cash.c functions; regress money passes.
+    - The analyzer types money arithmetic by PG's pg\_operator table
+      \(moneyArithResultType\).
+    - The planner rewrites `\+ \- \* /` with a money operand into the cash\_\*
+      builtins \(moneyArithCall\), in all three BinaryOp resolvers:
+      resolveExpr, resolveExprAfterAggregate and resolveExprAfterWindow.
+      - The FuncCall carries ReturnType and the new Operator field, so the
+        column is `?column?` and EXPLAIN prints infix.
+      - Every FuncCall copier copies Operator.
+    - Executor evalCashBuiltin implements PG's semantics:
+      - cash\_pl / cash\_mi with overflow checks;
+      - rint for float operands;
+      - truncating integer division;
+      - 22012 on a zero divisor;
+      - cash\_div\_cash → float8;
+      - cashlarger / cashsmaller / cash\_words.
+    - Also:
+      - pg\_input\_is\_valid / pg\_input\_error\_info know money;
+      - the wire advertises CASHOID 790 \(psql right\-aligns it\);
+      - the most negative Cash rides the big\-numeric lane, so money::numeric
+        prints one minus sign.
+    - Regress: money 130→0, PASS; the inventory row is flipped to
+      pass / required. 24 other cases are unchanged \(join \+1, a known
+      flake\).
+    - Gates: units, fire\-set \(fires=none\), postmaster, testport interop
+      set, spotcheck, sf025 99, acceptance.
+    - Residue filed as M0149\-0001k5.
+    Movement: regress money 130→0 \(PASS\)
+- [x] **M0149-0001k2 — aclitem column values are stored as varlena text, not PG's 16\-byte AclItem** \(filed 2026-11-16 by M0149-0001k\)
+  Kind: impl
+  Parent: M0149-0001k
+  - PG: AclItem \{Oid ai\_grantee; Oid ai\_grantor; AclMode ai\_privs \(uint64\)\},
+    typlen 16, typalign 'd' \(utils/acl.h\). Output needs role\-name
+    resolution \(aclitemout\).
+  - goopg stores a user aclitem column as text; catalog aclitem\[\] arrays
+    are already PG\-format \(initdbACLDatum\).
+  - First step: reuse the catalog aclitem\[\] element encoder for the
+    scalar, behind a capability; decode through the role\-name renderer.
+  - 2026-11-16 \(CLOSES k2\): aclitem columns are PG's 16\-byte AclItem behind the `fixed\_length\_aclitem` capability.
+    - Encode \(executor aclitem\_scalar.go encodeAclItemScalar\):
+      parseAclItemText, then role names through the session catalog
+      \(RoleOID\). An unknown role is 42704, as get\_role\_oid reports it.
+    - Decode: the new leaf internal/utils/adt/aclitem \(Decode / Putid /
+      PrivLetters / RoleName\) is shared with pgoutput.
+      - The executor's aclPutid / aclModeToPrivLetters now delegate to it.
+      - Role names come from the scan's st.RegOut.
+      - colsHaveArray now also binds the renderer for scalar aclitem
+        columns. Without a renderer a role prints as its numeric OID, as
+        aclitemout prints a dropped role.
+    - Catalog varlena / align are gated on the capability;
+      TestGoopgFeaturesMarker lists 9 features.
+    - Probe \(tmp/catidx/s45\):
+      - goopg's SELECT and COPY render names, identical across a
+        restart;
+      - a PG cold start reads every value at 16 bytes;
+      - a PG\-inserted row reads back on goopg.
+    - Regress A/B over 19 cases unchanged \(alter\_generic −1, a known
+      flake\).
+    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99,
+      acceptance.
+    Movement: none — C3 interop fix \(regress A/B unchanged\)
+- [x] **M0149-0001k3 — arrays of point / lseg / box / line / circle / tid still hold text elements \(elemtype 25\)** \(filed 2026-11-16 by M0149-0001k\)
+  Kind: impl
+  Parent: M0149-0001k
+  - goopg's ArrayType for `point\[\]` says elemtype 25, while
+    pg\_attribute.atttypid says \_point \(1017\). PG would deform the
+    elements wrongly.
+  - First step: utils/adt/array ElemTypeInfo arms \(sizes / aligns from
+    fixedgeo.Width\) plus encode / decode arms calling fixedgeo, gated on
+    catalog.FixedLengthGeoTid. Legacy elemtype\-25 blobs keep decoding on
+    the text path.
+  - 2026-11-17 \(CLOSES k3\): array elements of the six types are PG's fixed images, and box arrays use typdelim `;`.
+    - utils/adt/array ElemTypeInfo gains point / lseg / box / line /
+      circle / tid \(elemtype 600 / 601 / 603 / 628 / 718 / 27\), with sizes
+      and aligns from fixedgeo.Width, gated on catalog.FixedLengthGeoTid.
+      The encode and decode element arms call fixedgeo.
+    - box typdelim:
+      - parseTextArrayDelim splits a box\[\] literal on `;`, still taking
+        `,` after a quoted element for goopg's own constructor output;
+      - RenderTextStyled joins on ElemDelim, and QuoteTextElemDelim quotes
+        by it on both the typed and the legacy text paths.
+      - goopg's array output for box\[\] now equals PG's; `ARRAY\[box\]`
+        used to print quoted.
+    - Found and fixed on the way: goopg's bootstrap pg\_type wrote typdelim
+      `,` for every type. pgTypeDelim now gives `;` for box \(603\) and
+      \_box \(1020\). With `,`, a PG node could not even parse
+      `'\{\(1,1\),\(0,0\)\}'::box\[\]` on goopg data.
+    - Probe \(tmp/catidx/s46\):
+      - goopg's output equals PG on every column;
+      - a PG cold start reads elements and subscripts at PG's sizes
+        \(point\[2\] 56 B, box\[2\] 88 B\);
+      - PG\-inserted box\[\] rows read back on goopg;
+      - a legacy cluster also prints box\[\] as PG does.
+    - Tests: TestFixedGeoArrayElements \(capability on / off\),
+      TestPgTypeDelimBox.
+    - Regress A/B over 25 cases unchanged.
+    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99,
+      acceptance.
+    Movement: none — C3 interop fix \(regress A/B unchanged\)
+- [x] **M0149-0001k4 — COPY BINARY sends point / lseg / box / line / circle / tid as text, not their send format** \(filed 2026-11-16 by M0149-0001k\)
+  Kind: impl
+  Parent: M0149-0001k
+  - Repro: `copy \(select p, t from ti\) to stdout with \(format binary\)`
+    writes the text `\(1,1\)` as the field body.
+  - PG point\_send writes two big\-endian float8. tidsend writes a
+    big\-endian uint32 block, then a uint16 offset. lseg, box, line and
+    circle work the same way \(geo\_ops.c, tid.c\).
+  - First step: executor copy\_binary.go send / recv arms for the six types.
+  - 2026-11-17 \(CLOSES k4\): binary COPY ships the six types and money in PG's send formats.
+    - fixedgeo Send / Recv:
+      - fields big\-endian in storage order; tid as a uint32 block then a
+        uint16 offset;
+      - Recv reorders box corners and rejects a negative circle radius and
+        line A = B = 0, as geo\_ops.c does \(22P02\).
+    - copy\_binary.go send / recv arms for point / lseg / box / line /
+      circle / tid, plus money \(cash\_send / cash\_recv, int64\).
+    - Found and fixed: server\-side `COPY … FROM 'file' WITH \(FORMAT
+      binary\)` ignored the format and split the file into text lines
+      \(an int column failed on the "PGCOPY" signature\). RunCopyFromFile
+      now feeds a binary file through PushBinaryData, the STDIN reader.
+    - Probe \(tmp/catidx/s47\):
+      - goopg's binary COPY of a 7\-type table is byte\-identical to PG
+        18.3's \(cmp\);
+      - PG loads goopg's file, and goopg loads PG's file through both STDIN
+        and a server\-side file.
+    - Tests: fixedgeo TestSendRecv, TestCopyBinaryGeoTidMoney.
+    - Regress A/B over 13 cases unchanged.
+    - Gates: units, testport interop set \(\+ copy ports\), spotcheck, sf025
+      99, acceptance.
+    Movement: none — C3 / client\-tool interop fix \(regress A/B unchanged\)
+- [ ] **M0149-0001k5 — money residue: btree cash\_ops index keys, lc\_monetary, typed stavalues, source\-typed money casts** \(filed 2026-11-16 by M0149-0001k1\)
+  Kind: impl
+  Parent: M0149-0001k
+  - `create index on m\(v\)` errors "btree v0 only supports int4 / numeric
+    keys, got money"; PG has cash\_ops \(cash\_cmp\).
+  - Only lc\_monetary=C is supported. PG reads PGLC\_localeconv for the
+    symbols, grouping and sign positions \(cash.c\).
+  - money stavalues still use the legacy text blob.
+  - Two cast gaps:
+    - money::text renders the bare numeric: evalCast "text" does not see
+      the source type;
+    - the numeric→money assignment cast is rejected by the analyzer
+      \("column … has type money but expression has type numeric"\).
+  - First step: the btree key codec for money \(int8\-like over the Cash
+    count\), then the analyzer's assignment\-cast table.
+  - 2026-11-17 first slice: btree indexes on money, PG\-valid indclass for every indexable type, the assignment casts and money::text.
+    - btree key \(operators\_ddl encodeBTreeKeyForColumn, decodeScalarBTreeKey\):
+      the int64 Cash count as an int8 key \(cash\_cmp order\). Probes go
+      through moneyCents.
+    - Tuple\-format \(PG\-on\-disk\) index keys: pgindex\_keydesc maps money
+      to OIDMoney with the int8 comparator, only under fixed\_length\_money,
+      where the heap image is the Cash.
+    - Found and fixed: pg\_index.indclass was written as 0 for money, time,
+      timetz, cidr and the reg\* family, because
+      defaultColumnOpclassNameForType had no arm for them. A PG node then
+      failed every query on such a table with "bogus pg\_index tuple". They
+      now map to money\_ops / time\_ops / timetz\_ops / inet\_ops /
+      oid\_ops.
+    - EXPLAIN prints a literal against money as `'$12.00'::money`, in both
+      the qual and the Index Cond paths.
+    - Analyzer: numeric / int4 / int8 → money are assignment casts
+      \(pg\_cast castcontext 'a'\).
+    - `money::text` and the other text targets go through cash\_out \(CastExpr
+      SourceType\).
+    - Probe \(tmp/catidx/s48\):
+      - goopg index scans return the right rows, order both ways and
+        enforce unique;
+      - a PG cold start uses goopg's money index for equality, range and
+        ORDER BY;
+      - a PG\-inserted row reads back through the index on goopg.
+    - Still open in k5:
+      - lc\_monetary other than C;
+      - typed stavalues and money\[\] elements;
+      - `money \|\| text` prints the bare numeric;
+      - float8 → money is wrongly accepted as an assignment.
+    - Tests: TestMoneyBTreeKey, TestDefaultBtreeOpclassForIndexableTypes.
+    - Regress A/B over 18 cases unchanged.
+    - Gates: units, postmaster, testport interop set, spotcheck, sf025 99,
+      acceptance.
+    Movement: none — C3 interop and correctness fix \(regress A/B unchanged\)
+  - 2026-11-17 second slice: money\[\] elements and money \|\| text.
+    - utils/adt/array ElemTypeInfo money arm \(790, 8, 'd'\), gated on
+      fixed\_length\_money. The encode element arm runs moneyCents; decode
+      renders cash\_out with array\_out quoting. A PG node reads the arrays
+      at 48 / 40 bytes.
+    - Planner moneyConcatOperand: a money operand of `\|\|` is cast to text
+      with SourceType money, so cash\_out renders it, as anytextcat does:
+      `m \|\| 'x'` = `$7.00x`. All three BinaryOp resolvers call it.
+    - Probe \(tmp/catidx/s49\): output equals PG 18.3, except the subscript
+      column name \(the pre\-existing k3 ledger row\) and the float8
+      assignment, filed as k5a.
+    - Test: TestMoneyArrayElements.
+    - Regress A/B over 10 cases unchanged.
+    - Gates: units, fire\-set \(fires=none\), testport interop set,
       spotcheck, sf025 99, acceptance.
-    Movement: none — C3 cold-start fix \(regress A/B unchanged\)
-- [x] **M0149-0001f — goopg's own catalog does not expose pg\_shdepend / pg\_shdescription**
+    - Still open in k5: typed money stavalues \(they need money\-aware MCV
+      and histogram comparison in the optimizer\) and lc\_monetary for
+      non\-C locales.
+    Movement: none — correctness / interop fix \(regress A/B unchanged\)
+  - 2026-11-17 third slice: typed money statistics, with money\-aware optimizer comparison.
+    - executor statValueText renders money samples through cash\_out
+      \(`$42.00`\), so goopg's pg\_stats equals PG's. typedStatValueTypes
+      gains money \(8\-byte Cash elements under fixed\_length\_money, behind
+      the round\-trip guard\).
+    - Optimizer:
+      - moneyCastLiteral folds CastExpr\{StringConst → money\} to the
+        cash\_out text in both shape recognisers;
+      - numericValue and statNumericEqual compare money via cash\_in,
+        as convert\_numeric\_to\_scalar does for CASHOID.
+      - Before: money quals priced as column = expression, and histogram
+        bounds compared as text.
+    - Probe \(tmp/catidx/s51\): goopg vs PG 18.3 estimates for `=`, `=`,
+      `<` and `>` are 600 / 600 / 840 / 598 against 600 / 600 / 840 / 608,
+      with identical pg\_stats. Identical across a restart; a PG cold start
+      reads goopg's typed money stats.
+    - lc\_monetary: this host offers only C / C.utf8 / POSIX, which print
+      money identically, and PG rejects any other value here. goopg accepts
+      any lc\_\* value and always formats as C; filed as k5b.
+    - Tests: TestMoneyStatsComparison, plus a money case in
+      TestTypedStatValuesRoundTrip.
+    - Regress A/B over 9 cases unchanged \(join −1, a known flake\).
+    - Gates: units, fire\-set \(fires=none\), testport, spotcheck, sf025 99,
+      acceptance.
+    Movement: none — estimate / interop fix \(regress A/B unchanged; TPC fire\-set fires=none\)
+- [x] **M0149-0001k5a — the analyzer accepts an explicit cast of any type into an INSERT / UPDATE target** \(filed 2026-11-17 by M0149-0001k5\)
+  Kind: impl
+  Parent: M0149-0001k5
+  - Repro on goopg: `create table zz\(d date, b bool, m money\)`, then:
+    - `insert into zz\(m\) values \(1.5::float8\)` stores $1.50;
+    - `insert into zz\(d\) values \(1.5::float8\)` fails "expected time,
+      got kind 7";
+    - `insert into zz\(b\) …` fails "expected bool, got kind 7".
+  - PG 18.3 rejects all three at parse analysis: 42804 "column "m" is of
+    type money but expression is of type double precision", with HINT "You
+    will need to rewrite or cast the expression."
+  - Cause: the analyzer's INSERT / UPDATE check does not see the cast's
+    target type. The analyzeExpr result for `x::float8` passes isAssignable.
+  - First step: find what analyzeExpr returns for a CastExpr in the VALUES
+    list, then make isAssignable reject casts with no pg\_cast assignment
+    path. Also adopt PG's message and HINT.
+  - 2026-11-17 \(CLOSES k5a\): explicit casts in assignment targets are judged by PG's assignment coercions.
+    - Analyzer castAssignmentError, called at INSERT VALUES, UPDATE SET and
+      ON CONFLICT DO UPDATE SET. A top\-level `x::T` is checked against
+      pg\_cast's assignment paths over a modelled family set:
+      - numbers inter\-convert;
+      - numeric / int4 / int8 → money \(not float or int2\);
+      - date ↔ timestamp\(tz\), and timestamp\(tz\) → time;
+      - anything → a string type;
+      - nothing else crosses families.
+    - The error is PG's 42804 "column "c" is of type X but expression is of
+      type Y", with HINT "You will need to rewrite or cast the expression."
+      and the cursor at the expression. Types outside the set \(domains,
+      user types, arrays\) keep today's acceptance.
+    - isAssignable now admits date ↔ timestamp\(tz\) and timestamp\(tz\) →
+      time. The analyzer types `::date` as date, so `'…'::date` into a
+      timestamp column used to be rejected.
+    - Probe \(tmp/catidx/s50\): a 12\-statement script \(INSERT / UPDATE
+      across money, date, bool, int, text, time, timestamp\) is identical to
+      PG 18.3, error text and cursors included.
+    - Test: TestCastAssignmentError.
+    - Regress A/B over 22 cases unchanged \(plpgsql 1233→1244→1235 on
+      re\-run, a known flake; no new message in its diff\).
+    - Gates: units, testport \(cold\-start / pg\_dump / logical\), spotcheck,
+      sf025 99, acceptance.
+    Movement: none — correctness fix \(regress A/B unchanged\)
+- [x] **M0149-0001k5b — lc\_monetary / lc\_numeric / lc\_time accept any value, and money always formats as C** \(filed 2026-11-17 by M0149-0001k5\)
+  Kind: impl
+  Parent: M0149-0001k5
+  - Repro on goopg: `set lc\_monetary = 'de\_DE.UTF\-8'` succeeds and `show`
+    returns it. PG 18.3 on the same host: 22023 "invalid value for
+    parameter "lc\_monetary"" \(check\_locale runs setlocale; the host has
+    only C / C.utf8 / POSIX\).
+  - On a host with other locales installed, PG formats money through
+    PGLC\_localeconv \(symbol, separators, sign position\). goopg's cash
+    package is C\-only.
+  - goopg's GUC registry has no check\-hook mechanism yet \(defaults.go
+    Variables carry no validator\).
+  - First step:
+    - a validator for the lc\_\* string GUCs that accepts "", C, POSIX and
+      the host's installed locales \(codeset spellings normalised\);
+    - then a cash locale table filled from the chosen lc\_monetary.
+  - 2026-11-17 \(CLOSES k5b\): lc\_\* values are validated as check\_locale does. Non\-C money formatting is not filed \(the lineage guard refused it\); it is in the 2026\-11\-17 ledger row.
+    - utils/misc locale\_check.go LocaleAvailable is setlocale's
+      availability answer on glibc:
+      - "", C, POSIX and C.UTF\-8 / C.utf8 are built in;
+      - otherwise a compiled locale directory under /usr/lib/locale or an
+        entry in locale\-archive \(its namehash table is read\), with the
+        codeset normalised as \_nl\_normalize\_codeset does \(UTF\-8 →
+        utf8\);
+      - LOCPATH, when set, replaces the default search, as in glibc.
+    - CheckFn localeCheck on lc\_monetary / lc\_numeric / lc\_time /
+      lc\_messages. The error is PG's 22023 "invalid value for parameter
+      "lc\_monetary": "de\_DE.UTF\-8"".
+    - Probe \(tmp/catidx/s52\): an 8\-statement SET / SHOW script is
+      identical to PG 18.3 on this C\-only host, apart from the verbose
+      LOCATION line.
+    - Test: TestLocaleAvailable \(fake locale dir, LOCPATH\).
+    - Regress A/B over 7 cases unchanged.
+    - Gates: units, postmaster, testport, spotcheck, sf025 99, acceptance.
+    Movement: none — correctness fix \(regress A/B unchanged\)
+- [!] **M0149-0001l — WRONG RESULTS: an explicit cast to numeric\(p\) without a scale applies p as the scale and skips the overflow check** \(filed 2026-11-17 by M0149-0001h1a1; S2\)
   Kind: impl
   Parent: none
-  - Found 2026-11-15: on goopg, `SELECT count(*) FROM pg_shdepend` returns 42P01 "relation \"pg\_shdepend\" does not
-    exist", although the on-disk catalog now exists \(M0149-0001c\). PG always has both relations.
-  - First step: register pg\_shdepend and pg\_shdescription as catalog tables backed by global/1214 and
-    global/2396. Then decide whether goopg records shared dependencies \(owner and ACL of databases, roles,
-    tablespaces: `shdepend.c`\).
+  - **PARKED `[!]` 2026-11-23 (owner, anti-detour):** not a proven prerequisite of any M0149 TAP test (M0149-0001 closed `[x]` with 034 passing). Reopen only when a selected TAP task cites this as a proven blocker; its descendants stay unselectable (S7).
+  - Repro on goopg:
+    - `select 1.5::numeric(3), 12345::numeric(3), 1::numeric(3)` →
+      `1.500 | 12345.000 | 1.000`;
+    - PG 18.3 gives `2`, then 22003 "numeric field overflow" \(DETAIL "A field
+      with precision 3, scale 0 must round to an absolute value less than
+      10^3."\), and `1`.
+    - A numeric\(3\) column rounds correctly on INSERT, so only the cast path
+      is wrong.
+  - PG: numeric\(\) / apply\_typmod \(utils/adt/numeric.c\). `numeric(p)` is
+    scale 0, and typmod = \(\(p << 16\) \| s\) \+ VARHDRSZ.
+  - First step: find the cast\-path typmod decode in evalCastTyped's numeric
+    arm, compare it with the assignment path, and make the two agree \(Hard\-won
+    Rule \#2\).
+  > \#\# ESCALATION 2026\-11\-17 \(S2\) — M0149\-0001l: `x::numeric(p)` returns wrong values \(precision used as scale, no overflow check\)
+  > Wrong results for any query casting to a precision\-only numeric typmod. Found while probing bit casts. Owner placement requested \(below item 10 per the S7 carve\-out unless placed\).
 - [x] **M0149-0002 — port recovery/t/036_truncated_dropped.pl**
   Kind: impl
   Parent: none
@@ -15856,6 +15862,12 @@ verify each at HEAD when the task starts.
     - Also found and fixed on the way, because the path above required them:
       - data rolled back to a savepoint came back after a crash;
       - a re\-insert after ROLLBACK TO raised 23505.
+- [ ] **M0149-0104 — INSERT ... VALUES \(DEFAULT, generate\_series\(...\)\) evaluates the serial DEFAULT once for every row** \(filed 2026\-11\-29 by M0149\-0066\)
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument
+  Parent: M0149-0006
+  - Repro \(fresh `goopg init`\): `CREATE TABLE x \(id serial PRIMARY KEY, id2 int\); INSERT INTO x VALUES \(DEFAULT, generate\_series\(1,3\)\)` → `duplicate key value violates unique constraint "x\_pkey"`, Key \(id\)=\(1\) \(PG 18.3: three rows, id 1..3 — the SRF expands the VALUES row and each output row evaluates nextval\). Same at HEAD 9cdad306b \(worktree\); it is the first error of TestPort\_Recovery018WalOptimize \(R\-018, status failed\).
+  - First step: find where the planner expands a target\-list SRF inside a single VALUES row \(internal/optimizer planInsert VALUES path / ProjectSet\) — the DEFAULT expression is evaluated before the expansion and its value copied into each row.
 - [x] **M0149-0007 — port recovery/t/029_stats_restart.pl**
   Kind: impl
   Parent: none
@@ -15898,40 +15910,6 @@ verify each at HEAD when the task starts.
       `wait_pid` function from regress.so.
     - The milestone's C4 escape hatch names 017\_shm. Path\-to\-TAP: 017 ← orphan backend after postmaster kill9 ←
       per\-backend OS processes \(architecture\). Reopen with M0149\-0004's process\-model decision.
-- [!] **M0149-0075 — re-port recovery/t/013_crash_restart.pl to the M0149 contract**
-  Kind: impl
-  Parent: none
-  Upstream: `postgres/src/test/recovery/t/013_crash_restart.pl` — postmaster crash-restart after a backend is killed with SIGQUIT and then SIGKILL.
-  Current shortcut \(audit\): `TestPort_Recovery013CrashRestart` kills the whole server \(`c.Kill()`\) and restarts it by hand instead of killing one backend and letting the postmaster run its crash-restart cycle. It makes 1 assertion against \~18 upstream: the in-progress-transaction loss, the client "server closed the connection" / "terminating connection" errors and the second SIGKILL round are dropped. No PG 18.3 cross-check.
-  Likely prerequisites \(verify at start\): the backend crash-restart child of M0149-0004 \(`restart_after_crash`\). Never `kill()` the synthetic `pg_backend_pid()` \(`internal/executor/expr.go`\); if a faithful backend kill needs per-backend OS processes, escalate `[!] blocked-on owner: architecture`. If its dependency \(the backend crash-restart child of M0149-0004\) is `[!]` on architecture, 0075 is too. Inventory row stays `port` until this closes.
-  - **PARKED `[!]` 2026\-11\-23 — blocked\-on owner: architecture**, by this entry's own rule: its dependency, the
-    backend crash\-restart of M0149\-0004, is `[!]` on architecture. 013's central steps `pg_ctl kill` QUIT/KILL a
-    backend by its OS PID and expect the postmaster to survive and run restart\_after\_crash \(milestone C4 names
-    013\_crash\_restart\). The inventory row stays `port` \(shortcut port\) until this closes.
-- [x] **M0149-0076 — re-port recovery/t/039_end_of_wal.pl to the M0149 contract**
-  Kind: impl
-  Parent: none
-  Upstream: `postgres/src/test/recovery/t/039_end_of_wal.pl` — end-of-WAL detection with hand-crafted defective page and record headers written into WAL files.
-  Current shortcut \(audit\): `TestPort_Recovery039EndOfWal` only checks that 24-character segment files exist after a checkpoint. None of the upstream defective-header cases \(`write_wal` page/record corruption\) and none of the "invalid magic number" / "invalid record length" / "invalid contrecord length" / "invalid info bits" log matches are ported \(\~14 upstream assertions\). No PG 18.3 cross-check.
-  Likely prerequisites \(verify at start\): PG-exact WAL page/record layout so byte-level writes land where PG's would \(`pg_logical_emit_message`, insert-LSN arithmetic\); PG 18.3 end-of-WAL log texts from `xlogreader.c`; a PG 18.3 server recovering the same doctored goopg WAL in the mixed run. Inventory row stays `port` until this closes.
-  - 2026\-11\-23 slice 1 \(partial, still open\): TestPort\_Recovery039EndOfWal is now a full transcription of the .pl
-    \(the shortcut is removed\), listed in ci/batch/expected\-failures.csv; inventory R\-039 stays `port`. Design
-    docs/design/0100\-0149/0149\-0076\-end\-of\-wal.md. Movement: tap 039 assertions 0/14 → 0/14; the run now gets past
-    the setup queries. Regress misc\_functions 207 → 203.
-    - Path\-to\-TAP:
-      - 039 setup ← `pg_settings` lacked wal\_segment\_size / wal\_block\_size. Fixed: preset rows.
-      - 039 setup ← `pg_control_checkpoint()` not a table function. Fixed.
-      - 039 setup ← `pg_switch_wal()` does not exist: no XLOG\_SWITCH in the WAL writer. Fixed in slice 2.
-      - 039 every case ← goopg's end\-of\-WAL log text is its own, not xlogreader.c's. Fixed in slice 3.
-  - 2026\-11\-23 slice 2: Writer.SwitchSegment \(XLOG\_SWITCH + zero\-filled segment tail + xl\_prev = switch record,
-    flushed\); pg\_switch\_wal\(\); readAllPageAware and the writer's position scan step to the next segment after
-    a switch. Movement: tap 039 0/14 → 0/14, now running all 14 cases \(before: stopped in setup\).
-  - 2026\-11\-23 slice 3, DONE: pgDecodeFailure / PGEndOfWALMessage reproduce XLogDecodeNextRecord's checks and
-    texts at goopg's replay stop point, logged after crash recovery. Each case also runs PG 18.3 on a copy of the
-    doctored directory \(C3\). Movement: tap 039 0/14 → 14/14. Inventory R\-039 stays `port` with the new
-    rationale; the expected\-failures row is removed.
-    - Filed nearby, not worked: `pg_settings` is a hard\-coded list of \~60 rows, not the GUC registry \(PG's
-      show\_all\_settings\); the other pg\_control\_\* functions \(system, init, recovery\) are missing.
 - [ ] **M0149-0009 — port recovery/t/008_fsm_truncation.pl**
   Kind: impl
   Parent: none
@@ -16062,6 +16040,22 @@ verify each at HEAD when the task starts.
         \(int, ms, sighup\) and applied in the stream replayer to COMMIT/COMMIT PREPARED records;
       - 005 pause checks ← `pg_wal_replay_pause/resume` and `pg_get_wal_replay_pause_state` missing: added with PG's
         not\-in\-recovery and promotion\-ongoing errors; promotion releases a paused standby.
+- [x] **M0149-0013a — TestPort\_Recovery005ReplayDelay flaked once**
+  Kind: test
+  Parent: M0149-0013
+  - 2026\-12\-09 DONE. Movement: 005 under 12 busy\-loop CPUs, 8 iterations x 3 pairings: 22/24 \(twice\) → 24/24.
+    - Cause: the port measured the delay with Go's monotonic clock \(time.Since\); the standby holds a commit by
+      wall clock \(xact\_time \+ delay, xlogrecovery.c recoveryApplyDelay\), and upstream's check uses wall\-clock
+      time\(\). Under load the WSL2 host steps its wall clock forward by seconds; a poll trace showed the standby
+      reach the LSN 3.38 s and 5.17 s after the insert by wall clock while time.Since read 1.16 s and 2.94 s.
+      Server\-side tracing showed every delayed commit held the full 3 s. No engine defect.
+    - Fix: the test measures wall\-clock time \(time.Now\(\).Round\(0\)\). No other testport timing check has the pattern.
+    - Not checked: whether the same clock step explains the one TestE2E\_PhysicalStandbyRestartPointAdvancesPgControl
+      failure noted below.
+  It failed once, 2026\-11\-24, inside the large replication regression set; the failing check was not captured. Five
+  reruns, alone and in the set, passed. Rerun the set with \-v until a failure shows its check.
+  - Same pattern 2026\-11\-24 for TestE2E\_PhysicalStandbyRestartPointAdvancesPgControl: it failed once in the 18\-min
+    set and passed 4/4 alone.
 - [x] **M0149-0014 — port recovery/t/007_sync_rep.pl**
   Kind: impl
   Parent: none
@@ -16109,6 +16103,25 @@ verify each at HEAD when the task starts.
   - Movement: 012 all\-goopg 0 → full pass, pg18\-primary\-goopg\-standby → full pass \(GOOPG\_TAP\_012=1\);
     TestE2E\_PreparedXactSurvivesPromotion 2/2.
   - Restore runs before the production stamp: restoring after it let COMMIT PREPARED race pg\_ctl promote.
+- [x] **M0149-0015c — a stopped goopg primary rejoins its promoted standby**
+  Kind: impl
+  Parent: M0149-0015
+  - 2026\-11\-24 DONE. Movement: TestE2E\_OldPrimaryRejoinsAfterPromotion 0/2 → 2/2 pairings; 012 probe now passes both
+    rejoins.
+    - A fast stop now writes the shutdown checkpoint once regular backends are gone and before the walsenders finish.
+      The walsenders send it and wait for the standby's flush \(WalSndDone\). Before, the old primary's WAL ended one
+      checkpoint record past the promoted standby's switch point.
+    - Promotion chains the new history through the timeline replay is on \(recoveryTargetTLI\), not the stale
+      timeline\_id file.
+- [ ] **M0149-0015d — a goopg standby of a PG primary cannot see a user table after promotion**
+  Kind: impl
+  Parent: M0149-0015
+  2026\-11\-24: seen \(table in the base backup\) and \(table created while the standby streams\); a table created after
+  the backup but before the standby starts is visible.
+  Found nearby, not a proven 012 blocker \(012's pg18\-primary pairing reads its table\). In
+  TestE2E\_OldPrimaryRejoinsAfterPromotion's PG\-primary variant, a table created before the base backup, or after it,
+  gave `relation "r" does not exist` on the goopg standby and after its promotion. Filed per the detour guard; not
+  selectable ahead of 0015a/b.
 - [x] **M0149-0015e — PG refuses goopg\-written pg\_proc rows \(was filed as a rejoined\-standby replay stall\)** \(2026\-11\-24\)
   Kind: impl
   Parent: M0149-0015
@@ -16143,41 +16156,6 @@ verify each at HEAD when the task starts.
   Parent: M0149-0015
   The inventory row says pass/pass\_required, but pg\-regress\-runner fails it identically at HEAD and on this branch
   \(SQL\-body deparse, EXPLAIN of SQL functions\). Re\-measure with \-\-update\-inventory and file the deparse gap.
-- [x] **M0149-0013a — TestPort\_Recovery005ReplayDelay flaked once**
-  Kind: test
-  Parent: M0149-0013
-  - 2026\-12\-09 DONE. Movement: 005 under 12 busy\-loop CPUs, 8 iterations x 3 pairings: 22/24 \(twice\) → 24/24.
-    - Cause: the port measured the delay with Go's monotonic clock \(time.Since\); the standby holds a commit by
-      wall clock \(xact\_time \+ delay, xlogrecovery.c recoveryApplyDelay\), and upstream's check uses wall\-clock
-      time\(\). Under load the WSL2 host steps its wall clock forward by seconds; a poll trace showed the standby
-      reach the LSN 3.38 s and 5.17 s after the insert by wall clock while time.Since read 1.16 s and 2.94 s.
-      Server\-side tracing showed every delayed commit held the full 3 s. No engine defect.
-    - Fix: the test measures wall\-clock time \(time.Now\(\).Round\(0\)\). No other testport timing check has the pattern.
-    - Not checked: whether the same clock step explains the one TestE2E\_PhysicalStandbyRestartPointAdvancesPgControl
-      failure noted below.
-  It failed once, 2026\-11\-24, inside the large replication regression set; the failing check was not captured. Five
-  reruns, alone and in the set, passed. Rerun the set with \-v until a failure shows its check.
-  - Same pattern 2026\-11\-24 for TestE2E\_PhysicalStandbyRestartPointAdvancesPgControl: it failed once in the 18\-min
-    set and passed 4/4 alone.
-- [x] **M0149-0015c — a stopped goopg primary rejoins its promoted standby**
-  Kind: impl
-  Parent: M0149-0015
-  - 2026\-11\-24 DONE. Movement: TestE2E\_OldPrimaryRejoinsAfterPromotion 0/2 → 2/2 pairings; 012 probe now passes both
-    rejoins.
-    - A fast stop now writes the shutdown checkpoint once regular backends are gone and before the walsenders finish.
-      The walsenders send it and wait for the standby's flush \(WalSndDone\). Before, the old primary's WAL ended one
-      checkpoint record past the promoted standby's switch point.
-    - Promotion chains the new history through the timeline replay is on \(recoveryTargetTLI\), not the stale
-      timeline\_id file.
-- [ ] **M0149-0015d — a goopg standby of a PG primary cannot see a user table after promotion**
-  Kind: impl
-  Parent: M0149-0015
-  2026\-11\-24: seen \(table in the base backup\) and \(table created while the standby streams\); a table created after
-  the backup but before the standby starts is visible.
-  Found nearby, not a proven 012 blocker \(012's pg18\-primary pairing reads its table\). In
-  TestE2E\_OldPrimaryRejoinsAfterPromotion's PG\-primary variant, a table created before the base backup, or after it,
-  gave `relation "r" does not exist` on the goopg standby and after its promotion. Filed per the detour guard; not
-  selectable ahead of 0015a/b.
 - [x] **M0149-0016 — port recovery/t/009_twophase.pl** \(2026\-11\-24\)
   - Done: TestPort\_Recovery009Twophase passes ungated in all three pairings \(all\-goopg 330 s, PG london 268 s, PG
     paris 188 s\). Inventory R\-009 → port/pass\_required.
@@ -16364,256 +16342,6 @@ verify each at HEAD when the task starts.
     Parent: none \(re\-parented 2026\-11\-24: a nearby defect, not a 026 requirement\)
     Found while porting 026 \(not a 026 blocker: safe\_psql ignores stderr\). PG sends LOG to the server log only
     \(below client\_min\_messages=notice\); goopg prints "NOTICE:  exiting after …" to psql.
-- [x] **M0149-0077 — re-port recovery/t/001_stream_rep.pl to the M0149 contract** \(2026\-11\-25\)
-  Kind: impl
-  Parent: none
-  Upstream: `postgres/src/test/recovery/t/001_stream_rep.pl` — streaming replication with a cascading standby, hot-standby feedback, read-only checks and replication-connection commands.
-  Current shortcut \(audit\): `TestPort_Recovery001StreamRep` covers 2 of \~47 upstream assertions \(walreceiver streaming, one row visible\). Missing: the cascading `standby_2`; read-only transaction errors; `hot_standby_feedback` xmin/catalog\_xmin on slots; sequence and unlogged checks on the standby; replication-connection `SHOW` and `READ_REPLICATION_SLOT`; the `pg_backup_start` checks. The slot is pre-created by the harness. All-goopg only — no PG 18.3 primary/standby variant.
-  Likely prerequisites \(verify at start\): the Tier 2 substrate \(streaming, promotion, harness `wait_for_catchup` / `background_psql`\), a cascading walsender on a standby, `READ_REPLICATION_SLOT`, mixed goopg↔PG streaming \(`e2e_failover_*` precedents\). Inventory row stays `port` until this closes.
-  - 2026\-11\-24 slice 1: full port TestPort\_Recovery001StreamRepFull \(gated by GOOPG\_TAP\_001\), three pairings.
-    Design docs/design/0100\-0149/0149\-0077\-stream\-rep\-report.md.
-    - Path\-to\-TAP, fixed: 001 ← "function pg\_sequence\_last\_value does not exist" \(fatal\): implemented.
-    Movement: yes — tap 001 all\-goopg: fatal at the unlogged\-sequence check → runs to the walsender pg\_stat\_io wait \(25 of \~47 assertions evaluated, 19 not ok\)
-  - [x] **M0149-0077a — goopg standby shows no sequence state \(SELECT \* FROM seq1 is empty\)** \(2026\-11\-24\)
-    - Two gaps:
-      - the heap catalog reload registers a relkind S relation first, and CreateSequenceCatalogRelation then bailed
-        out on "already exists", so the sequence had no reader at all;
-      - nothing updated the sequence registry from replayed XLOG\_SEQ\_LOG.
-    - Now: the reader is wired onto the existing relation; a StreamReplayer sequence hook
-      \(Runtime.RefreshSequenceAfterReplay\) takes the counter from the replayed page; the standby's catalog refresh
-      reloads sequences.
-    - SELECT \* FROM seq shows the page \(last\_value, log\_cnt, is\_called\) as read\_seq\_tuple does, until this
-      server's own nextval/setval \(SetSequencePageState\). That also holds after a primary restart.
-    - Regression: 005 flaked 1 of 2 alone \(0013a timing\); 007, 009, 012, 026 and the physical/hot\-standby/failover
-      E2Es PASS.
-    Movement: yes — tap 001 all\-goopg: "check streamed sequence content on standby 1/2" not ok → ok \(2 assertions\)
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 "check streamed sequence content on standby 1/2" ← sequence state lives in memory
-    \(Table.VirtualRows\) and is not rebuilt from replayed WAL \(seq\_redo, sequence.c\).
-  - [x] **M0149-0077b — goopg standby is not read\-only** \(2026\-11\-24\)
-    - INSERT, UPDATE, DELETE, MERGE and upsert on a hot standby fail "cannot execute <CMD> in a read\-only transaction"
-      \(25006\), as ExecCheckXactReadOnly does while recovery forces XactReadOnly \(preventCommandDuringRecovery\).
-      The goopg standby had applied the INSERT.
-    - A standby session reports in\_hot\_standby=on in its startup ParameterStatus, which libpq's
-      target\_session\_attrs reads.
-    - Regression: postmaster package; 007, 009, 012, 026, 039 and the physical/hot\-standby/failover/standby/prepared
-      E2Es PASS.
-    Movement: yes — tap 001 all\-goopg: "read\-only queries on standby 1/2" not ok → ok; target\_session\_attrs routing now connects to the right node in all 17 cases \(13 still not ok only on SHOW port, 0077c\)
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 "read\-only queries on standby 1/2" \(INSERT exits 0, want 3\); the target\_session\_attrs
-    read\-only/standby/read\-write cases ← the standby must reject writes \(cannot execute INSERT in a read\-only
-    transaction\) and report in\_hot\_standby=on and default\_transaction\_read\_only=on in ParameterStatus.
-  - [x] **M0149-0077c — SHOW port reports 5432, not the listening port** \(2026\-11\-24\)
-    - `goopg start --listen host:port` now sets the port GUC from the listen port with command\-line source, as
-      postmaster's \-p does \(PGC\_S\_ARGV\).
-    - Also fixed, found in the same runs: a standby's commit\-time catalog refresh could put an older sequence page
-      read back over the counter the sequence replay hook had set \(1 run in 3 showed 1\|0\|f\). The refresh now registers
-      only sequences not yet known \(reloadSequencesFromHeapMode onlyNew\). 3/3 runs then clean.
-    Movement: yes — tap 001 all\-goopg: 13 target\_session\_attrs "connect to node" not ok → ok; every assertion before the walsender pg\_stat\_io wait now passes \(3/3 runs\)
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 target\_session\_attrs "connect to node … " compares SHOW port with the node's port.
-  - [x] **M0149-0077d — the walsender records no pg\_stat\_io WAL reads** \(2026\-11\-24\)
-    - The walsender counts each WAL chunk it reads for a standby as one walsender/wal/normal read with its bytes
-      \(WALRead's pgstat\_count\_io\_op\_time\). The walreceiver counts each received chunk it writes as one
-      walreceiver/wal/normal write \(XLogWalRcvWrite\). executor.CountWALSenderRead / CountWALReceiverWrite feed the
-      cumulative pg\_stat\_io store.
-    Movement: yes — tap 001 all\-goopg: fatal walsender pg\_stat\_io timeout → passes; the run now stops at the slot xmin wait \(0077g\)
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 waits for `sum(reads) > 0 FROM pg_stat_io WHERE backend_type = 'walsender' AND object = 'wal'`
-    \(fatal timeout\); later the walreceiver `writes` check.
-  - [x] **M0149-0077g — pg\_replication\_slots.xmin is 0 instead of NULL** \(2026\-11\-24\)
-    - pg\_replication\_slots renders xmin and catalog\_xmin as NULL for InvalidTransactionId \(catalog.VirtualNull\),
-      as pg\_get\_replication\_slots does; physical\-slot xmin is not tracked yet, so it is always NULL.
-    Movement: yes — tap 001 all\-goopg: fatal get\_slot\_xmins timeout → the 4 null\-xmin assertions pass on both slots; the run now stops at ALTER SYSTEM SET hot\_standby\_feedback \(0077i\)
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 get\_slot\_xmins waits for `xmin IS NULL AND catalog_xmin IS NULL` on the primary's physical
-    slot \(fatal timeout\): goopg shows `standby_1|t|0||…` — xmin 0, catalog\_xmin NULL. PG prints NULL for
-    InvalidTransactionId \(pg\_get\_replication\_slots: `nulls[i] = true` when !TransactionIdIsValid\).
-  - [x] **M0149-0077e — PG 18.3 standby of a goopg primary cannot read an unlogged sequence** \(2026\-11\-24\)
-    - Root cause: CREATE UNLOGGED SEQUENCE \(and an UNLOGGED table's serial/identity sequence\) stamped
-      relpersistence 'u' with a second syncTableToCatalogHeap. That function is insert\-only, so the catalog heap held
-      two live pg_class rows for the relation, one 'p' and one 'u', each with its own pg\_attribute rows and index
-      entries. The PG standby resolved the name to the 'p' row, and pg\_sequence\_last\_value read the missing main
-      fork in recovery.
-    - The unlogged flag now goes into createSeqCatalogTable's single write. The PG standby shows one 'u' row and
-      pg\_sequence\_last\_value returns NULL, as in PG.
-    - TestPort\_Recovery001StreamRepFull/goopg\-primary\-pg18\-standbys passes \(3/3, about 15 s\) and runs ungated.
-      Regress sequence 40→39 mismatch lines.
-    Movement: yes — tap 001 goopg\-primary/pg18\-standbys: fatal "could not open file base/5/<n>" → pairing PASS end to end; regress sequence 40→39
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 goopg\-primary/pg18\-standbys: pg\_sequence\_last\_value\('ulseq'\) on the PG standby fails "could
-    not open file base/5/<n>". PG returns NULL for an unlogged sequence in recovery, so its relpersistence must
-    not read 'u'; check goopg's pg\_class row and init fork for unlogged sequences.
-  - [x] **M0149-0077f — goopg standby does not serve a cascading standby** \(2026\-11\-25\)
-    - Two causes behind the timed\-out cascade wait.
-    - First cause, BASE\_BACKUP from a goopg standby that has not adopted a restartpoint:
-      - the checkpointer reports no redo, so BASE\_BACKUP started at the end of WAL;
-      - pg\_basebackup \-X stream got nothing, the label named an unwritten redo, and standby\_2 asked for segment 0;
-      - fix: BASE\_BACKUP now falls back to pg\_control's checkPoint/checkPointCopy.redo, as do\_pg\_backup\_start does.
-    - Second cause, intermittent, behind "SELECT \* FROM seq1" being empty:
-      - virtual pg\_catalog relations registered without an OID took user\-range OIDs \(pg\_subscription\_rel 16397,
-        pg\_stat\_wal\_io 16387\);
-      - a PG primary assigns those OIDs to user objects, so the standby's OID lookup sometimes found the catalog
-        instead of the sequence \(map order\);
-      - fix: RegisterVirtualTable gives such relations PG's own OID \(seeded pg\_class row, or the pinned system and
-        information\_schema view OIDs\). goopg\-only system views count down from 16383.
-    - All three 001 pairings pass 3/3 and run ungated. The must\-pass regress cases are identical to HEAD.
-    Movement: yes — tap 001 pg18\-primary/goopg\-standbys: fatal cascade catch\-up timeout → pairing PASS; TestPort\_Recovery001StreamRepFull PASS on all three pairings \(M0149 contract met\)
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 pg18\-primary/goopg\-standbys: standby\_2 never appears in standby\_1's pg\_stat\_replication
-    \(the first cascaded catch\-up wait times out\).
-  - [x] **M0149-0077h — a running standby does not see replayed event triggers** \(2026\-11\-24\)
-    - Corrected diagnosis: the failing assertion was standby\_2's, not standby\_1's. standby\_1 restarts, and its
-      startup reload reads pg\_event\_trigger from the heap; standby\_2 never restarts, and the running standby's
-      catalog refresh \(RefreshCatalogAfterReplay\) reloaded tables and sequences only.
-    - The refresh now replaces the event trigger registry and TID cache with the replayed heap's committed rows
-      \(reloadUserEventTriggersFromHeapMode sync, catalog.ReplaceEventTriggersDuringRecovery\). Verified live:
-      CREATE, ENABLE ALWAYS, RENAME and DROP on the primary all show on the streaming standby without a restart.
-    Movement: yes — tap 001 all\-goopg: "Name of login trigger" not ok → ok on both standbys; the run now stops at ALTER SYSTEM SET hot\_standby\_feedback \(0077i\)
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 all\-goopg "Name of login trigger": `SELECT evtname FROM pg_event_trigger WHERE evtevent='login'`
-    returned "" on the never\-restarted standby\_2. Non\-fatal assertion.
-  - [x] **M0149-0077i — hot\_standby\_feedback is not implemented** \(2026\-11\-24\)
-    - hot\_standby\_feedback GUC \(SIGHUP, off\). The walreceiver sends PG's 'h' message after each status update
-      with the standby's GetReplicationHorizons xmin \(transam.Manager.ReplicationHorizons\), and one invalid
-      message after the GUC is turned off \(primary\_has\_standby\_xmin\).
-    - The walsender sets the physical slot's xmin and catalog\_xmin from it \(Slots.SetPhysicalXmins, persisted in
-      slotdata.xmin\). Slots.MinXmin floors OldestXmin, as replication\_slot\_xmin does, so a cascading standby
-      forwards its downstream slot's xmin.
-    - Second link found on the way: standby\_2 changes primary\_slot\_name by reload only. The walreceiver read it once
-      at start, so the cascaded slot stayed inactive. The launcher now re\-reads primary\_conninfo and
-      primary\_slot\_name per connection and restarts the connection when a reload changes either
-      \(StartupRereadConfig pendingWalRcvRestart\). This also passes 001's "change primary\_conninfo without restart".
-    Movement: yes — tap 001 all\-goopg: fatal ALTER SYSTEM SET hot\_standby\_feedback → all 12 hs\_feedback slot xmin assertions, the primary\_conninfo reload and the walreceiver pg\_stat\_io writes check pass; next not ok is pg\_replication\_slot\_advance \(0077j\)
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 all\-goopg `ALTER SYSTEM SET hot_standby_feedback = on` on standby\_1 fails "unrecognized
-    configuration parameter" \(fatal\). Then get\_slot\_xmins needs a non\-null xmin on the primary's slot and on
-    standby\_1's slot: the GUC, walreceiver feedback messages and slot xmin tracking \(PhysicalReplicationSlotNewXmin\).
-  - [x] **M0149-0077j — pg\_replication\_slot\_advance does not exist** \(2026\-11\-24\)
-    - pg\_replication\_slot\_advance\(name, pg\_lsn\) for physical slots: the target is capped at the flushed WAL
-      \(the replayed WAL on a standby\). An invalid target, an unknown slot, an unreserved slot or a backward
-      target errors with PG's messages. Slots.AdvancePhysical persists the new restart\_lsn. A logical slot is
-      refused: decoding up to the target is not wired.
-    - Second link: retention read a slot's restart\_lsn \(a PG byte position\) as the writer's 1\-based LSN. A
-      restart\_lsn on a segment boundary therefore kept the previous segment; the retainer now adds 1, matching
-      KeepLogSeg's XLByteToSeg\(restart\_lsn\).
-    Movement: yes — tap 001 all\-goopg: "slot advancing with physical slot" and "WAL segment … recycled after physical slot advancing" not ok → ok; remaining not ok are the three 0077k backup checks
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 all\-goopg "slot advancing with physical slot": `SELECT pg_replication_slot_advance('phys_slot', lsn)`
-    fails "function does not exist". Then the advance must persist across a clean restart, and the shutdown checkpoint
-    must recycle the segment the slot no longer holds \("WAL segment … recycled after physical slot advancing"\).
-  - [x] **M0149-0077k — pg\_backup\_start / pg\_backup\_stop do not exist** \(2026\-11\-24\)
-    - Session\-level online backups, keyed by the connection's ProcNum \(PG's backend\-local sessionBackupState\).
-      - pg\_backup\_start\(label, fast\): refuses a second backup in the session, a too\-long label and wal\_level
-        minimal; checkpoints and returns the redo LSN.
-      - pg\_backup\_stop\(wait\): without a backup, "backup is not in progress" plus PG's hint; otherwise it switches
-        WAL and returns \(lsn, labelfile, spcmapfile\), with the archiving NOTICE.
-      - BASE\_BACKUP refuses while the session's backup runs; a disconnect aborts it with PG's WARNING.
-    - The label builder is shared with BASE\_BACKUP \(executor.BuildBackupLabel\).
-    Movement: yes — tap 001 all\-goopg: "BASE\_BACKUP cannot run in session already running backup" and "base backup cleanly canceled" not ok → ok; the only remaining all\-goopg not ok is "WAL sender sending base backup killed" \(0077l\)
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 all\-goopg: BASE\_BACKUP in a replication session after `SELECT pg_backup_start('backup', true)`
-    must fail "a backup is already in progress in this session"; pg\_backup\_stop with no backup must fail "backup is
-    not in progress".
-  - [x] **M0149-0077l — a running BASE\_BACKUP cannot be found and cancelled** \(2026\-11\-24\)
-    - Every piece is in place:
-      - pg\_stat\_progress\_basebackup reads a live BASEBACKUP progress registry \(phase, backup\_streamed, tablespace
-        counts; backup\_total NULL\);
-      - a walsender reports its replication command in pg\_stat\_activity \(exec\_replication\_command's
-        pgstat\_report\_activity\);
-      - MAX\_RATE is validated \(32..1048576 kB/s, 22003\) and throttles the copy stream;
-      - BASE\_BACKUP runs on the statement context, so pg\_cancel\_backend ends it with 57014 "canceling statement due
-        to user request" and the session continues.
-    - TestPort\_Recovery001StreamRepFull/all\-goopg now passes \(3/3, about 45 s\) and runs ungated. The two mixed
-      pairings stay behind GOOPG\_TAP\_001 until 0077e and 0077f land.
-    - 0077f observation \(not worked\): in the PG\-primary pairing, standby\_2 now appears in standby\_1's
-      pg\_stat\_replication as streaming, but at 0/0.
-    Movement: yes — tap 001 all\-goopg: "WAL sender sending base backup killed" not ok → ok; all\-goopg PASS end to end
-    Kind: impl
-    Parent: M0149-0077
-    Path\-to\-TAP: 001 all\-goopg "WAL sender sending base backup killed": the poll joins pg\_stat\_activity
-    \(`query ~ 'BASE_BACKUP'`\) with pg\_stat\_progress\_basebackup \(`phase = 'streaming database files'`\) and runs
-    pg\_cancel\_backend on the pid. Needs:
-    - live progress rows for a walsender running BASE\_BACKUP;
-    - the walsender's query text in pg\_stat\_activity;
-    - MAX\_RATE throttling, so the backup stays in that phase long enough;
-    - a cancel that reaches the BASE\_BACKUP stream, which runs on the connection ctx, not on queryCtx.
-
-- [ ] **M0149-0084 — read\-only transactions do not restrict DML on a primary**
-  Kind: impl
-  Parent: none \(found while fixing M0149-0077b; not a 001 requirement\)
-  `BEGIN READ ONLY; INSERT …` and `SET default_transaction_read_only = on; INSERT …` succeed on goopg. PG raises
-  "cannot execute INSERT in a read\-only transaction" \(ExecCheckXactReadOnly / PreventCommandIfReadOnly, also for
-  DDL\). `SHOW transaction_read_only` is unrecognised. On a standby, DDL is not refused either, and in\_hot\_standby
-  is not re\-reported to existing sessions at promotion.
-- [ ] **M0149-0085 — pg\_settings has 62 rows; PG 18.3 has 401**
-  Kind: impl
-  Parent: none \(found while fixing M0149-0077c; not a 001 requirement\)
-  `SELECT … FROM pg_settings WHERE name IN \('port', 'wal\_keep\_size', 'work\_mem'\)` returns no row on goopg. PG lists
-  every GUC with setting and source \(`port|5545|command line`\). pg\_settings should come from the GUC registry.
-- [ ] **M0149-0086 — pg\_basebackup's temporary slot survives the backup**
-  Kind: impl
-  Parent: none \(found while fixing M0149-0077d; not a 001 assertion\)
-  After `pg_basebackup` against a goopg primary, pg\_replication\_slots still lists `pg_basebackup_<pid>`
-  \(inactive\). PG creates it TEMPORARY \(CREATE\_REPLICATION\_SLOT … TEMPORARY\) and drops it when the walsender
-  session ends \(ReplicationSlotCleanup\).
-- [ ] **M0149-0087 — system columns are missing on virtual catalogs such as pg\_event\_trigger**
-  Kind: impl
-  Parent: none \(found while fixing M0149-0077h; not a 001 assertion\)
-  `SELECT ctid, xmin, xmax FROM pg_event_trigger` fails with `column "xmin" does not exist`. On PG every catalog is a
-  heap with system attributes. goopg renders pg\_event\_trigger from the in\-memory registry
-  \(catalog.go VirtualRows\), so the heap's system columns are not reachable.
-- [x] **M0149-0088 — data race on the server's frame reader in the START\_REPLICATION path**
-  Kind: impl
-  Parent: none \(found while fixing M0149-0077i; pre\-existing — HEAD fails 3 of 10 runs\)
-  `go test -race ./internal/replication/ -run TestReplicationStartReplicationStreamsRecord` reports a race between
-  postmaster runPostStartupLoop's FrameReader.ReadFrame and the walsender's standby\-reply reader goroutine on the
-  same bufio.Reader.
-  - 2026\-12\-09 DONE by 18e9669a3 \(AI\-20261209\-094030\-001\): walSndDone now ends the session instead of returning
-    to the read loop, and the stream count is no longer a WaitGroup. TestReplicationStartReplicationStreamsRecord and
-    TestWalReceiverEndsHistoricTimeline: 0 races in 30 runs under \-race at 281e19efd. The mid\-stream error path keeps
-    the same two\-reader shape and is M0149\-0133.
-  Movement: none — race fix — no plan instrument\.
-- [ ] **M0149-0089 — slot SQL functions: FROM\-clause calls and creation LSN differ from PG**
-  Kind: impl
-  Parent: none \(found while fixing M0149-0077j; not a 001 assertion\)
-  - `SELECT * FROM pg_replication_slot_advance(…)` and the other record\-returning slot functions fail with
-    "table\-valued function … not supported"; the scalar form returns record text, not a composite.
-  - `pg_create_physical_replication_slot(name, true)` reports WrittenLSN\+1 \(0/10000A1\), where PG reports the insert
-    position. Without immediately\_reserve, goopg still reserves WAL, so "cannot be advanced" \(never reserved\) cannot
-    happen.
-- [ ] **M0149-0090 — a walsender's pg\_stat\_activity backend\_type is "client backend"**
-  Kind: impl
-  Parent: none \(found while fixing M0149-0077l; not a 001 assertion\)
-  A replication connection running BASE\_BACKUP or START\_REPLICATION shows `backend_type = 'client backend'`. PG
-  reports `walsender` \(am\_walsender sets B\_WAL\_SENDER\).
-- [ ] **M0149-0091 — ALTER SEQUENCE … SET LOGGED/UNLOGGED duplicates the sequence's catalog rows**
-  Kind: impl
-  Parent: none \(found while fixing M0149-0077e; not a 001 assertion\)
-  - The ALTER path calls the insert\-only syncTableToCatalogHeap again, as CREATE UNLOGGED SEQUENCE did. The result is
-    a second pg\_class row plus pg\_attribute rows and index entries for the same oid, and a PG standby reads the stale
-    one.
-  - PG's ATExecSetRelPersistence rewrites the relation into a new relfilenode and updates the pg\_class row in place
-    \(heap\_update\).
-  - Audit the other callers that run syncTableToCatalogHeap on an already\-written relation.
-- [ ] **M0149-0092 — a backup taken from a goopg standby says "BACKUP FROM: primary"**
-  Kind: impl
-  Parent: none \(found while fixing M0149-0077f; not a 001 assertion\)
-  - do\_pg\_backup\_start in recovery writes "BACKUP FROM: standby", which tells a restoring server to treat
-    minRecoveryPoint as the backup end. goopg's BuildBackupLabel always writes "primary".
-  - BASE\_BACKUP on a standby also skips PG's checks: the full\_page\_writes requirement, and "the standby was
-    promoted during online backup".
 - [x] **M0149-0018 — port recovery/t/002_archiving.pl** \(2026\-11\-25\)
   Kind: impl
   Parent: none
@@ -16732,10 +16460,6 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: none \(found while porting 045; NOT a 045 blocker\)
   - Diagnosed 2026\-11\-25: an idle goopg primary writes no XLOG\_RUNNING\_XACTS between checkpoints. PG's bgwriter writes one every 15 s when important WAL was written since the last \(bgwriter.c, GetLastImportantRecPtr\), so a hot standby reaches a consistent snapshot without a checkpoint, and WAL ending at a switch gets a record in the next segment. A tested implementation \(Checkpointer.LogStandbySnapshot \+ a 1 s ticker goroutine in cmd/goopg/main.go, compared with the snapshot's own end because goopg has no XLOG\_MARK\_UNIMPORTANT\) was written and set aside as off\-path: it reproduced PG's oracle output \(RUNNING\_XACTS at 0/1500028, PG restore paused at 0/1500060\).
-- [ ] **M0149-0093 — a TEMPORARY physical slot survives as a permanent one**
-  Kind: impl
-  Parent: none \(found while porting 045; not a 045 assertion\)
-  - After a failed pg\_basebackup against a goopg primary, its `pg_basebackup_<pid>` slot \(CREATE\_REPLICATION\_SLOT … TEMPORARY\) was still listed after a restart with temporary = f. PG drops temporary slots at session end and never persists them \(ReplicationSlotCleanup, RS\_TEMPORARY\). goopg's per\-start backend PIDs then make the next pg\_basebackup's slot name collide: "replication slot already exists".
 - [x] **M0149-0023 — port recovery/t/003_recovery_targets.pl**
   Kind: impl
   Parent: none
@@ -16759,22 +16483,6 @@ verify each at HEAD when the task starts.
   Parent: M0149-0023
   - Path\-to\-TAP: 003 all\-goopg ← `INSERT INTO tab_int VALUES (generate_series(1001,2000))` inserts 1000 rows on the goopg primary ← M0149\-0023.
   - 2026\-11\-25 \(done\): not the standby and not the epoch — the goopg primary inserted ONE row per `VALUES (generate_series(…))`, so five inserts gave 1005. transformInsertStmt treats a single VALUES row as a target list \(SRFs expand, in lockstep, NULL\-padded\); a multi\-row VALUES list is a VALUES RTE \("set\-returning functions are not allowed in VALUES", 0A000, caret at the SRF\). analyzeInsert now plans a single SRF row as INSERT … SELECT <row> and raises the error for multi\-row lists; output identical to PG 18.3 on the probe set. Regress: insert 249→240, tsrf 181→179, psql 297→297, vacuum 64→64 \(psql measured alone: run after insert it shows insert's leftover mlparted tables\). 003 all\-goopg now fails only on the standby\-mode target stops \(0023b\).
-- [ ] **M0149-0094 — pg\_current\_xact\_id\(\) ignores the xid epoch**
-  Kind: impl
-  Parent: none \(found while diagnosing M0149\-0023c; not a 003 assertion — recovery\_target\_xid truncates to 32 bits\)
-  - After `pg_resetwal --epoch 1`, PG's pg\_current\_xact\_id\(\) returns epoch<<32 \| xid \(4294968049 for xid 753\); goopg returns 753. pg\_control's nextXid epoch \(FullTransactionId\) is not carried into xid8 values.
-- [ ] **M0149-0095 — a standalone VALUES with a set\-returning function returns one row instead of erroring**
-  Kind: impl
-  Parent: none \(found while fixing M0149\-0023c\)
-  - `VALUES (generate_series(1,3))` and `SELECT … FROM (VALUES (generate_series(1,3))) v` return 1 row on goopg; PG raises "set\-returning functions are not allowed in VALUES" \(0A000\) — the check transformValuesClause applies to every VALUES RTE.
-- [ ] **M0149-0097 — 018\_wal\_optimize now fails earlier: duplicate key in the ins\_trunc case**
-  Kind: impl
-  Parent: none \(found while porting M0149\-0028\)
-  - TestPort\_Recovery018WalOptimize minimal and replica fail at "BEGIN; CREATE TABLE ins\_trunc \(id serial PRIMARY KEY …\); INSERT …; TRUNCATE ins\_trunc; INSERT …" with "Key \(id\)=\(1\) already exists" — reproduced on HEAD 91bd9e77b before the M0149\-0028 changes. The inventory row records 40/42 with only check\_orphan\_relfilenodes failing, so the TRUNCATE\-in\-transaction case regressed since 2bd12fdbe.
-- [ ] **M0149-0096 — promotion does not archive the old timeline's last segment as .partial**
-  Kind: impl
-  Parent: none \(found while porting M0149\-0027\)
-  - PG's CleanupAfterArchiveRecovery renames the last, partly\-filled segment of the old timeline to `<seg>.partial` and XLogArchiveNotify\-s it when archiving is active \(028's comment lists `000000010000000000000003.partial` in the archive\); goopg's standby and archive\-recovery promotions leave the segment under its full name with no .partial. 028 does not depend on it.
 - [x] **M0149-0023d — a PG 18.3 standby of a goopg primary with recovery\_target = 'immediate' never becomes ready**
   Kind: impl
   Parent: M0149-0023
@@ -16893,25 +16601,6 @@ verify each at HEAD when the task starts.
   Parent: M0149-0032
   - initdb RefreshCatalogAfterReplay reloads tables, event triggers and sequences, not pg\_proc. Add the routines reload in the committed\-only, only\-new mode \(as reloadSequencesFromHeapMode\). reloadUserRoutinesFromHeapForDB decodes only goopg rows \(Routine JSON in proargdefaults\); a PG 18.3 primary's pg\_proc row needs a decoder from the real columns \(proname, pronamespace, prolang, prorettype, proargtypes, provolatile, prosrc\). A replayed DROP FUNCTION should also unregister the routine.
   - 2026\-11\-25 \(done\): RefreshCatalogAfterReplay runs reloadUserRoutinesFromHeapForDBMode\(replay\): committed rows only, new routines registered, a registered user routine whose row is gone is dropped. pgProcRowRoutine decodes a PG 18.3 primary's pg\_proc row \(name, namespace, language, types by OID, volatility, strictness, kind, prosrc\); parseOIDVector reads proargtypes' raw oidvector image \(the text parser had turned it into garbage\). Both goopg\-standby pairings now resolve `'public.drop_func_test1()'::regprocedure`. Unit test TestParseOIDVector.
-- [x] **M0149-0032d — a goopg standby registers schemas the primary creates**
-  Kind: impl
-  Parent: M0149-0032
-  - 030 "schema creation": after a replayed CREATE SCHEMA drop\_schema\_test1 \+ CREATE TABLE in it, `'drop_schema_test1.drop_tab_test1'::regclass` fails on goopg standbys \(both pairings\). RefreshCatalogAfterReplay has no pg\_namespace reload \(ReloadUserDatabaseSchemasFromHeap exists for startup\).
-  - 2026\-11\-25 \(done\): RefreshCatalogAfterReplay now first runs reloadUserSchemasFromHeapForDBMode\(replay\): committed rows only, new schemas registered, and a user schema whose pg\_namespace row is gone \(replayed DROP SCHEMA\) unregistered via the new catalog.UserSchemasInDB. Running it before the table reload lets a table in a new schema resolve its namespace. 030's "schema creation" step now resolves `'drop_schema_test1.drop_tab_test1'::regclass` on both goopg\-standby pairings and fails only on stats \(0032e\). Unit test TestUserSchemasInDB.
-- [x] **M0149-0032f — a goopg standby accepts connections to a database the primary created after the base backup**
-  Kind: impl
-  Parent: M0149-0032
-  - 030 "createdb": after a replayed CREATE DATABASE test, `psql -d test` on the goopg standby fails to connect \(both goopg\-standby pairings\). The standby's catalog does not learn databases from replayed pg\_database \(a shared catalog\) — check RefreshCatalogAfterReplay's dbOid 0 / global path and the database list.
-  - 2026\-11\-25 \(done\): pg\_database is shared, so its blocks have DBOid 0 and StreamReplayer.noteCatalogBlocks skipped them. A replayed CREATE/DROP DATABASE refreshed nothing, and the standby rejected connections to the new database. Now a global/1262 block marks key 0, and RefreshCatalogAfterReplay\(0\) runs reloadDatabasesFromHeapMode\(replay\): committed rows only, new databases registered, vanished ones unregistered. Unit test TestNoteCatalogBlocksSharedPgDatabase. 030's createdb step connects; both goopg\-standby pairings now fail only on standby stats \(0032e\).
-- [x] **M0149-0032e — queries on a goopg hot standby create relation and function stats**
-  Kind: impl
-  Parent: M0149-0032
-  - 030 "initial": after `SELECT * FROM t` and `SELECT f()` on a goopg standby, pg\_stat\_have\_stats\('relation'/'function', …\) is f \(PG: t\). Check whether standby sessions record pending stats and flush them to the shared stats \(pgstat\_report\_stat\) with track\_functions = all inherited from the primary's conf.
-  - 2026\-11\-25 \(done\): not standby\-specific. goopg flushed a session's pending relation/function stats only on pg\_stat\_force\_next\_flush\(\), so a backend that disconnected left pg\_stat\_have\_stats false on primaries too. New executor.FlushSessionStats, called from the connection\-teardown defer \(postmaster/server.go\), is pgstat\_shutdown\_hook's flush at backend exit. Unit test TestFlushSessionStatsAtExit. 030's creation checks \(initial, schema creation, createdb, pre restart\) now pass on goopg standbys; the drop checks need 0032b/c, and stats across a clean standby restart need 0032c's pgstat\_restore\_stats part. Regress stats 235→234; isolation stats spec still passes.
-- [ ] **M0149-0032g — pg\_stat\_user\_tables seq\_scan / n\_tup\_ins and pg\_stat\_user\_functions calls stay 0 after a flushed session's SELECT / CTAS / function call**
-  Kind: impl
-  Parent: none \(found while fixing M0149\-0032e; not on 030's path\)
-  - After `CREATE TABLE t2 AS SELECT 1`, `SELECT * FROM t2` and `SELECT f1()` \(SQL, track\_functions = all\), each in its own session, pg\_stat\_have\_stats is t but pg\_stat\_user\_tables shows seq\_scan 0, n\_tup\_ins 0 and pg\_stat\_user\_functions has no row \(PG: 1, 1, 1 call\). Check recordRelScan / recordRelInsert call sites for these paths, and SQL\-function call accounting \(funcStats.record is only in plpgsql\_runtime\).
 - [x] **M0149-0032b — goopg commit/abort records carry xl\_xact\_stats\_items for dropped objects**
   Kind: impl
   Parent: M0149-0032
@@ -16923,10 +16612,6 @@ verify each at HEAD when the task starts.
     - DROP SCHEMA CASCADE \(which now also drops its objects' stats on the primary\);
     - DROP DATABASE.
   - Results: TestPort\_Recovery030 goopg\-primary\-pg18\-standby PASSES end to end; the two goopg\-standby pairings fail only on 0032c. Unit tests TestPendingStatsDrops, TestXactCommitDroppedStatsItems. Regress stats 234 unchanged; isolation stats PASS.
-- [ ] **M0149-0032h — DROP SCHEMA CASCADE removes its tables from the catalog only**
-  Kind: impl
-  Parent: none \(found while fixing M0149\-0032b; not on 030's path\)
-  - execDropCompat's schema branch calls Catalog.DropTable for each table in the schema, without dropTableByRefImmediate's dropRelationStorage, pg\_class / pg\_attribute heap deletes or index removal. Check whether the relation files and catalog heap rows survive a DROP SCHEMA CASCADE \(PG: performDeletion → heap\_drop\_with\_catalog for each\) and route the cascade through the table\-drop path.
 - [x] **M0149-0032c — a goopg standby drops stats named by replayed commit records**
   Kind: impl
   Parent: M0149-0032
@@ -16938,6 +16623,29 @@ verify each at HEAD when the task starts.
     - Default\-database attribution: dbStats.noteFlush skipped database OID 0 \(a connection to the default database\), so pgstat.stat wrote those entries under dboid 0 and after a restart pg\_stat\_have\_stats\('relation', 5, …\) missed them. It now maps 0 through catalog.NamespaceDBOid.
     - Clean standby shutdown \(PG\-primary pairing\): the shutdown restartpoint failed "WriteBlockAIO base/5/16384 blk 0: out of range \(nblocks=0\)", so pg\_control never reached DB\_SHUTDOWNED\_IN\_RECOVERY and the next start discarded the stats. A buffer a hot\-standby read had dirtied outlived the replayed DROP that removed its file. New SetRelDropReplayHook discards a dropped relation's buffers \(Pool.InvalidateRelForTruncate\) before the files go, as DropRelationFiles → smgrdounlinkall → DropRelationsAllBuffers does.
   - Results: TestPort\_Recovery030StatsCleanupReplica ungated, PASS 3/3 in all three pairings; inventory → port. Unit tests TestExecuteTransactionalStatsDrops, TestNoteFlushDefaultDatabase, TestBeginRecoveryDidCrash, TestDropReplayedRelBuffers. Regress stats 234 unchanged; isolation stats PASS.
+- [x] **M0149-0032d — a goopg standby registers schemas the primary creates**
+  Kind: impl
+  Parent: M0149-0032
+  - 030 "schema creation": after a replayed CREATE SCHEMA drop\_schema\_test1 \+ CREATE TABLE in it, `'drop_schema_test1.drop_tab_test1'::regclass` fails on goopg standbys \(both pairings\). RefreshCatalogAfterReplay has no pg\_namespace reload \(ReloadUserDatabaseSchemasFromHeap exists for startup\).
+  - 2026\-11\-25 \(done\): RefreshCatalogAfterReplay now first runs reloadUserSchemasFromHeapForDBMode\(replay\): committed rows only, new schemas registered, and a user schema whose pg\_namespace row is gone \(replayed DROP SCHEMA\) unregistered via the new catalog.UserSchemasInDB. Running it before the table reload lets a table in a new schema resolve its namespace. 030's "schema creation" step now resolves `'drop_schema_test1.drop_tab_test1'::regclass` on both goopg\-standby pairings and fails only on stats \(0032e\). Unit test TestUserSchemasInDB.
+- [x] **M0149-0032e — queries on a goopg hot standby create relation and function stats**
+  Kind: impl
+  Parent: M0149-0032
+  - 030 "initial": after `SELECT * FROM t` and `SELECT f()` on a goopg standby, pg\_stat\_have\_stats\('relation'/'function', …\) is f \(PG: t\). Check whether standby sessions record pending stats and flush them to the shared stats \(pgstat\_report\_stat\) with track\_functions = all inherited from the primary's conf.
+  - 2026\-11\-25 \(done\): not standby\-specific. goopg flushed a session's pending relation/function stats only on pg\_stat\_force\_next\_flush\(\), so a backend that disconnected left pg\_stat\_have\_stats false on primaries too. New executor.FlushSessionStats, called from the connection\-teardown defer \(postmaster/server.go\), is pgstat\_shutdown\_hook's flush at backend exit. Unit test TestFlushSessionStatsAtExit. 030's creation checks \(initial, schema creation, createdb, pre restart\) now pass on goopg standbys; the drop checks need 0032b/c, and stats across a clean standby restart need 0032c's pgstat\_restore\_stats part. Regress stats 235→234; isolation stats spec still passes.
+- [x] **M0149-0032f — a goopg standby accepts connections to a database the primary created after the base backup**
+  Kind: impl
+  Parent: M0149-0032
+  - 030 "createdb": after a replayed CREATE DATABASE test, `psql -d test` on the goopg standby fails to connect \(both goopg\-standby pairings\). The standby's catalog does not learn databases from replayed pg\_database \(a shared catalog\) — check RefreshCatalogAfterReplay's dbOid 0 / global path and the database list.
+  - 2026\-11\-25 \(done\): pg\_database is shared, so its blocks have DBOid 0 and StreamReplayer.noteCatalogBlocks skipped them. A replayed CREATE/DROP DATABASE refreshed nothing, and the standby rejected connections to the new database. Now a global/1262 block marks key 0, and RefreshCatalogAfterReplay\(0\) runs reloadDatabasesFromHeapMode\(replay\): committed rows only, new databases registered, vanished ones unregistered. Unit test TestNoteCatalogBlocksSharedPgDatabase. 030's createdb step connects; both goopg\-standby pairings now fail only on standby stats \(0032e\).
+- [ ] **M0149-0032g — pg\_stat\_user\_tables seq\_scan / n\_tup\_ins and pg\_stat\_user\_functions calls stay 0 after a flushed session's SELECT / CTAS / function call**
+  Kind: impl
+  Parent: none \(found while fixing M0149\-0032e; not on 030's path\)
+  - After `CREATE TABLE t2 AS SELECT 1`, `SELECT * FROM t2` and `SELECT f1()` \(SQL, track\_functions = all\), each in its own session, pg\_stat\_have\_stats is t but pg\_stat\_user\_tables shows seq\_scan 0, n\_tup\_ins 0 and pg\_stat\_user\_functions has no row \(PG: 1, 1, 1 call\). Check recordRelScan / recordRelInsert call sites for these paths, and SQL\-function call accounting \(funcStats.record is only in plpgsql\_runtime\).
+- [ ] **M0149-0032h — DROP SCHEMA CASCADE removes its tables from the catalog only**
+  Kind: impl
+  Parent: none \(found while fixing M0149\-0032b; not on 030's path\)
+  - execDropCompat's schema branch calls Catalog.DropTable for each table in the schema, without dropTableByRefImmediate's dropRelationStorage, pg\_class / pg\_attribute heap deletes or index removal. Check whether the relation files and catalog heap rows survive a DROP SCHEMA CASCADE \(PG: performDeletion → heap\_drop\_with\_catalog for each\) and route the cascade through the table\-drop path.
 - [ ] **M0149-0033 — port recovery/t/048_vacuum_horizon_floor.pl**
   Kind: impl
   Parent: none
@@ -16999,68 +16707,6 @@ verify each at HEAD when the task starts.
   Parent: none
   Upstream: `postgres/src/test/recovery/t/035_standby_logical_decoding.pl` — logical decoding on a standby, conflicts and promotion.
   Likely prerequisites \(verify at start\): logical slots on standby \(`pg_log_standby_snapshot`\), invalidation `rows_removed`/`wal_level_insufficient`, `confl_active_logicalslot` stats, slots kept through promotion. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034.
-- [x] **M0149-0079 — re-port recovery/t/047_checkpoint_physical_slot.pl to the M0149 contract**
-  Kind: impl
-  Parent: none
-  Upstream: `postgres/src/test/recovery/t/047_checkpoint_physical_slot.pl` — physical slot advanced during a checkpoint keeps a valid `restart_lsn` across a crash.
-  Current shortcut \(audit\): `TestPort_Recovery047CheckpointPhysicalSlot` has no injection point, no `pg_replication_slot_advance`, no `advance_wal`, and no crash + restart check that the WAL at `restart_lsn` still exists. `restart_lsn` is only logged, never asserted. The slot is created offline through the Go API, and the upstream `enable_injection_points` / `check_extension` skip gates are absent.
-  Likely prerequisites \(verify at start\): `injection_points` \(M0149-0034\) incl. `checkpoint-before-old-wal-removal` \(shared with M0149-0038\), `pg_replication_slot_advance`, slot `restart_lsn` vs old-WAL removal ordering. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034. Inventory row stays `port` until this closes.
-  - 2026\-12\-09 STARTED. Path\-to\-TAP: 047 ← injection\_points \(CREATE EXTENSION, attach 'wait', wakeup; the
-    checkpointer's checkpoint\-before\-old\-wal\-removal point and its pg\_stat\_activity wait\) ← 0079a. Every arrow is a
-    047 statement: `CREATE EXTENSION injection_points`, `injection_points_attach\(…,'wait'\)`,
-    `wait_for_event\('checkpointer', …\)`, `injection_points_wakeup`. Design doc 0149\-0079.
-  - 2026\-12\-09 CLOSED: children 0079a \(injection points\), 0079b \(physical slot reserves at the redo pointer\), 0079c
-    \(faithful port\) all done; the TAP test passes on goopg and in the PG 18.3 cold\-start cross\-check, 3/3 runs.
-  Movement: yes — tap 047\_checkpoint\_physical\_slot shortcut → 1/1\.
-- [x] **M0149-0079a — injection points: the injection\_points extension, wait/wakeup, and the checkpointer's checkpoint\-before\-old\-wal\-removal point**
-  Kind: impl
-  Parent: M0149-0079
-  - 2026\-12\-09 DONE. internal/utils/injection ports injection\_point.c's registry and injection\_points.c's actions
-    \(error, notice, wait with 8 wait slots and wakeup counters\) with PG's texts. SQL: injection\_points\_attach /
-    detach / wakeup \(STRICT, void, XX000 errors\); CREATE EXTENSION injection\_points \(knownExtensions\). The
-    checkpointer runs the point after the checkpoint record and before WAL retention \(xlog.c:7351\), reporting
-    wait\_event\_type InjectionPoint and the point's name: activity gained custom wait events
-    \(RegisterCustomWaitEvent, WaitEventInjectionPointNew\).
-    - Probe on a scratch goopg: CHECKPOINT blocks; `SELECT count\(*\) > 0 FROM pg_stat_activity WHERE backend_type =
-      'checkpointer' AND wait_event = 'checkpoint-before-old-wal-removal'` is t; wakeup releases it and clears the
-      wait. Tests TestInjectionPointActions \(\-race\), TestCustomWaitEventRoundTrip.
-  Movement: none — prerequisite; 047's re\-port runs in 0079c\.
-- [x] **M0149-0079b — pg\_replication\_slot\_advance during a held checkpoint, and the slot's restart\_lsn segment after an immediate stop**
-  Kind: impl
-  Parent: M0149-0079
-  - Check at start whether goopg already passes: 047 advances slot\_physical to pg\_current\_wal\_lsn\(\) while the
-    checkpoint waits before WAL removal, wakes it, stops immediate, starts, and asserts pg\_wal holds the segment of
-    the slot's restart\_lsn. PG keeps it because the checkpoint computes its removal horizon from the slots'
-    restart\_lsn as of the checkpoint start \(ReplicationSlotsComputeRequiredLSN / the saved slot state, PG 18 fix for
-    047\). File what fails as its own child.
-  - 2026\-12\-09 DONE. Probe tmp/047\-probe.sh <binary> runs 047's sequence on a scratch goopg. The crash check already
-    held \(the restart\_lsn segment exists after the immediate stop\). The failure was earlier: 047's first
-    `pg_replication_slot_advance\('slot_physical', pg_current_wal_lsn\(\)\)` right after creation raised "cannot advance
-    replication slot to 0/1000408, minimum is 0/1000409" \(safe\_psql would die\). goopg reserved a physical slot at
-    end of WAL \+ 1; PG reserves at the last checkpoint's redo pointer \(slot.c ReplicationSlotReserveWal →
-    GetRedoRecPtr\), on a scratch PG 18.3 below pg\_current\_wal\_lsn\(\).
-    - Fix: xlog.PhysicalSlotReserveLSN \(redo pointer as a PG byte LSN, else end of WAL\) on both sibling paths:
-      pg\_create\_physical\_replication\_slot\(…, true\) and CREATE\_REPLICATION\_SLOT … PHYSICAL RESERVE\_WAL
-      \(replication.Config.CheckpointRedoLSN\). No iterator starts from a physical restart\_lsn; advance and standby
-      feedback already store PG byte LSNs.
-    - Probe passes every step. TestPhysicalSlotReserveLSN; replication and xlog packages PASS; recovery 001 3/3
-      pairings; 019 all\-goopg and goopg\-primary\-pg18\-standby 24/26 each \(the two unreached assertions are the known
-      walsender\-freeze limit, M0149\-0078g\); the 047 shortcut and 12 physical\-slot E2E/port tests PASS.
-  Movement: none — prerequisite; 047's re\-port runs in 0079c\.
-- [x] **M0149-0079c — faithful port of 047 replacing the shortcut TestPort\_Recovery047CheckpointPhysicalSlot**
-  Kind: impl
-  Parent: M0149-0079
-  - RE\-PORT RULES \(baton\): the shortcut function and its inventory row stay until the faithful port closes; then
-    replace both in one commit with make regen\-testport and make check\-testport\-inventory. All assertions, all
-    pairings, 3 stable runs. tapnode has BackgroundPSQL and AdvanceWAL; a WaitForEvent helper is needed.
-  - 2026\-12\-09 DONE. internal/testport/recovery\_047\_checkpoint\_physical\_slot\_test.go follows the .pl step by step
-    \(injection\_points, slot create/advance, checkpoint, advance\_wal 20 twice, background CHECKPOINT held at the point,
-    wait\_for\_event as a pg\_stat\_activity poll, advance, wakeup, "checkpoint complete" in the log, stop immediate,
-    restart, segment check\). C3 for a single\-node test: a PG 18.3 server cold\-started on a copy of the crashed goopg
-    directory reports the same restart\_lsn \(0/290000F8\) and finds its segment. The shortcut function in
-    recovery\_port\_test.go is removed; inventory R\-047 names the new file; make regen\-testport and
-    make check\-testport\-inventory run. 3/3 stable runs \(about 6 s each\).
-  Movement: yes — tap 047\_checkpoint\_physical\_slot shortcut → 1/1 \(goopg and PG 18.3 cold start\)\.
 - [x] **M0149-0040 — port subscription/t/003_constraints.pl**
   Kind: impl
   Parent: none
@@ -17083,6 +16729,15 @@ verify each at HEAD when the task starts.
     - 'w' frames carry the write location as dataStart and walEnd \(WalSndPrepareWrite\): the end of the WAL record being decoded, set by the new SlotDecoder.SetRecordHooks before each record.
     - Keepalives carry sentPtr, the end of the last record read; it starts at the slot's confirmed\_flush\_lsn \(StartLogicalReplication\). A keepalive goes out early while the subscriber's write and flush are both behind sentPtr and none awaits a reply \(WalSndWaitForWal\), otherwise every 10 s.
   - Results: 003 goopg\-publisher\-pg18\-subscriber PASSES end to end; all\-goopg catches up and fails only the last check \(0040d/e\). Unit tests TestWalsenderPgoutputAdapterWrapsAsCopyData and TestWalsenderPgoutputAdapterKeepalive rewritten for the real positions; the pgoutput interop, subscription and pubsubcluster tests pass.
+- [x] **M0149-0040c — a goopg apply worker fires the table's triggers under session\_replication\_role = replica**
+  Kind: impl
+  Parent: M0149-0040
+  - 003 \(PG publisher\): after ALTER TABLE … ENABLE REPLICA TRIGGER filter\_basic\_dml\_trg \(BEFORE INSERT OR UPDATE OF bid, RETURN NULL for id ≥ 10 and for any UPDATE\), applied changes still land: got 3\|1\|10, want 2\|1\|2. applyInsert / applyUpdate / applyDelete \(internal/executor/applyworker.go\) write the heap directly. PG: ExecSimpleRelationInsert/Update/Delete fire the BR/AR row triggers, the apply worker runs with session\_replication\_role = replica \(so REPLICA and ALWAYS triggers fire\), and apply\_handle\_update marks every column the remote tuple carries as updated \(so an UPDATE OF bid trigger fires for UPDATE … SET id\). fireTriggersCols \(operators\_trigger.go\) needs a Context with the routine registry and GetSetting returning replica.
+  - 2026\-11\-26 \(done\): applyInsert / applyUpdate / applyDelete fire the table's row triggers as ExecSimpleRelationInsert / Update / Delete do:
+    - BEFORE ROW may replace the row or skip the change \(RETURN NULL\); AFTER ROW fires after it \(queueAfterRowTriggers, immediately: the worker has no after\-trigger query level\).
+    - The trigger Context \(ApplyWorker.triggerContext\) resolves the subscriber database's routines and reports session\_replication\_role = replica, so only REPLICA and ALWAYS triggers fire.
+    - UPDATE: the located old row feeds OLD and fills NEW's unchanged\-TOAST and subscriber\-only cells; updCols = every column the remote tuple carries \(remoteUpdatedColumns, apply\_handle\_update\), so UPDATE OF bid fires for SET id.
+  - Results: TestPort\_Subscription003Constraints pg18\-publisher\-goopg\-subscriber PASSES end to end. Unit test TestApplyWorkerFiresReplicaTriggers \(replica trigger replaces/skips; origin trigger silent\).
 - [x] **M0149-0040d — a goopg publisher sends the old key \('K'\), not the full old row, for UPDATE/DELETE under REPLICA IDENTITY DEFAULT/INDEX**
   Kind: impl
   Parent: M0149-0040
@@ -17102,15 +16757,6 @@ verify each at HEAD when the task starts.
     - Fix: a logical slot now holds PG's 0\-based positions — created at WrittenLSN, advanced to the commit's EndLSN — and NewSlotDecoder opens the iterator at RestartLSN\+1. Physical slots are unchanged.
     - Results: 006's and 008's goopg\-publisher → PG pairings pass; 003 and 007 still 3 pairings PASS; pg\_replication\_slots now shows positions equal to pg\_current\_wal\_lsn. Unit test TestSlotDecoderResumesFromConfirmedPosition; TestSlotDecoderRunDrivesPluginThroughCommit, TestSlotDecoderAdvancesOnPGFormatCommit and TestReplicationCreateLogicalSlotRestartLSNIsNextRecord updated to the 0\-based convention.
     - Not done: the empty plugin column \(filed in this row's original scope; still open, ledger\).
-- [x] **M0149-0040c — a goopg apply worker fires the table's triggers under session\_replication\_role = replica**
-  Kind: impl
-  Parent: M0149-0040
-  - 003 \(PG publisher\): after ALTER TABLE … ENABLE REPLICA TRIGGER filter\_basic\_dml\_trg \(BEFORE INSERT OR UPDATE OF bid, RETURN NULL for id ≥ 10 and for any UPDATE\), applied changes still land: got 3\|1\|10, want 2\|1\|2. applyInsert / applyUpdate / applyDelete \(internal/executor/applyworker.go\) write the heap directly. PG: ExecSimpleRelationInsert/Update/Delete fire the BR/AR row triggers, the apply worker runs with session\_replication\_role = replica \(so REPLICA and ALWAYS triggers fire\), and apply\_handle\_update marks every column the remote tuple carries as updated \(so an UPDATE OF bid trigger fires for UPDATE … SET id\). fireTriggersCols \(operators\_trigger.go\) needs a Context with the routine registry and GetSetting returning replica.
-  - 2026\-11\-26 \(done\): applyInsert / applyUpdate / applyDelete fire the table's row triggers as ExecSimpleRelationInsert / Update / Delete do:
-    - BEFORE ROW may replace the row or skip the change \(RETURN NULL\); AFTER ROW fires after it \(queueAfterRowTriggers, immediately: the worker has no after\-trigger query level\).
-    - The trigger Context \(ApplyWorker.triggerContext\) resolves the subscriber database's routines and reports session\_replication\_role = replica, so only REPLICA and ALWAYS triggers fire.
-    - UPDATE: the located old row feeds OLD and fills NEW's unchanged\-TOAST and subscriber\-only cells; updCols = every column the remote tuple carries \(remoteUpdatedColumns, apply\_handle\_update\), so UPDATE OF bid fires for SET id.
-  - Results: TestPort\_Subscription003Constraints pg18\-publisher\-goopg\-subscriber PASSES end to end. Unit test TestApplyWorkerFiresReplicaTriggers \(replica trigger replaces/skips; origin trigger silent\).
 - [ ] **M0149-0041 — port subscription/t/005_encoding.pl**
   Kind: impl
   Parent: none
@@ -17118,11 +16764,6 @@ verify each at HEAD when the task starts.
   Likely prerequisites \(verify at start\): non-UTF8 database encodings \(LATIN1\), `client_encoding` conversion in the apply connection.
   - Path\-to\-TAP: 005 \(goopg\-subscriber pairings\) ← M0149\-0041a LATIN1 databases ← \(1\) pg\_database.encoding / server\_encoding honored at runtime ← \(2\) text stored and compared in the database encoding ← \(3\) client↔server encoding conversion ← \(4\) the apply worker converts incoming UTF8 to the local encoding. More than 3 links.
   - 2026\-11\-26 \(skipped as detour\): TestPort\_Subscription005Encoding written \(three pairings\), gated GOOPG\_TAP\_005. goopg init \-\-encoding=LATIN1 exits 0 but the running server reports server\_encoding UTF8 and every database UTF8, so a goopg subscriber stores the value as UTF8 and the LATIN1 literal does not match \(0041a\). The goopg\-publisher pairing needs 0041b \(landed\) and 0042a.
-- [ ] **M0149-0041d — TestPort\_PgoutputInteropPGToGoopgPgbenchKillAsync fails its row\-loss bound inside the batch run**
-  Kind: test
-  Parent: none \(nearby, seen while gating M0149\-0040d/0041b; not on any TAP path\)
-  - In `go test -p 1 -run 'TestPort_PgoutputInterop|TestPort_Subscription|TestPubSubCluster'` it failed on 3 of 4 runs since 2026\-11\-26 \("async DoD lower bound: count\(\*\)=407 < 489 … too many rows lost"\) and passes every time alone \(6 s\). The PG publisher and goopg subscriber paths it uses were not changed by those loops. Check whether a preceding test's leftover server or slot load shortens the window \(timing\-based kill\), or whether asyncLossBound is too tight.
-  - 2026\-11\-26: now also fails standalone, 5/5 runs, on HEAD 514c91732 and on the M0149\-0048c tree alike \(count 258\-393 vs bound \~500\); it passed inside the replication set at 49a081800 earlier the same day.
 - [ ] **M0149-0041a — a goopg database uses the encoding goopg init \-E / CREATE DATABASE ENCODING names**
   Kind: impl
   Parent: M0149-0041
@@ -17132,6 +16773,11 @@ verify each at HEAD when the task starts.
   Parent: M0149-0041
   - A goopg FOR ALL TABLES publication listed pg\_catalog.pg\_type, pg\_attribute, pg\_largeobject and pg\_largeobject\_metadata in pg\_publication\_tables and pg\_get\_publication\_tables, across every database. A PG subscriber then tried to sync them and never finished \(005, 006: pg\_subscription\_rel stuck in 'd' on four catalogs\).
   - 2026\-11\-26 \(done\): new catalog.IsPublishableTable \(is\_publishable\_class\) — permanent ordinary tables with OID ≥ FirstNormalObjectId outside pg\_catalog / information\_schema / pg\_toast; not views, matviews, foreign tables, sequences, virtual relations. pg\_get\_publication\_tables and the pg\_publication\_tables view apply it, limited to the publication's database. Unit test TestIsPublishableTable. 005/006 with a goopg publisher now list only test1.
+- [ ] **M0149-0041d — TestPort\_PgoutputInteropPGToGoopgPgbenchKillAsync fails its row\-loss bound inside the batch run**
+  Kind: test
+  Parent: none \(nearby, seen while gating M0149\-0040d/0041b; not on any TAP path\)
+  - In `go test -p 1 -run 'TestPort_PgoutputInterop|TestPort_Subscription|TestPubSubCluster'` it failed on 3 of 4 runs since 2026\-11\-26 \("async DoD lower bound: count\(\*\)=407 < 489 … too many rows lost"\) and passes every time alone \(6 s\). The PG publisher and goopg subscriber paths it uses were not changed by those loops. Check whether a preceding test's leftover server or slot load shortens the window \(timing\-based kill\), or whether asyncLossBound is too tight.
+  - 2026\-11\-26: now also fails standalone, 5/5 runs, on HEAD 514c91732 and on the M0149\-0048c tree alike \(count 258\-393 vs bound \~500\); it passed inside the replication set at 49a081800 earlier the same day.
 - [x] **M0149-0042 — port subscription/t/006_rewrite.pl**
   Kind: impl
   Parent: none
@@ -17142,14 +16788,6 @@ verify each at HEAD when the task starts.
   - 2026\-11\-26 \(skipped as detour, 4 links\): 0041b, 0042a step 1 \(pg\_get\_replica\_identity\_index\) and 0042a step 2 \(end\-of\-streaming reply\) landed; the goopg\-publisher pairings now fail at the post\-ALTER catch\-up because the reconnecting apply worker reads its slot from one byte past the record end \("wal: invalid record header: padding bytes nonzero"\) — M0149\-0040f, a 4th link. 0040f is now a proven blocker of 006 and of every reconnect after a table sync.
   - 2026\-11\-26 \(update\): with 0040f, 006's goopg\-publisher → PG pairing passes. all\-goopg: after the goopg subscriber's table sync, its apply worker never resumes streaming \(publisher slot inactive, pg\_stat\_replication empty\) — filed M0149\-0042b.
   - 2026\-11\-26 \(done, closed by M0149\-0042b\): TestPort\_Subscription006Rewrite ungated, 3/3 in all three pairings; inventory 006 → port.
-- [x] **M0149-0042b — a goopg subscriber's apply worker resumes streaming after its table sync**
-  Kind: impl
-  Parent: M0149-0042
-  - 006 all\-goopg: the initial sync of test1 completes, then the publisher shows mysub's slot inactive and no walsender; the first catch\-up times out. Check the goopg apply launcher / worker restart after tablesync \(internal/postmaster/subscription\_refresh.go\) and what START\_REPLICATION it sends.
-  - 2026\-11\-26 \(done\): the title's diagnosis was wrong. The goopg publisher's walsender died: an ALTER TABLE writes pg\_type rows, FOR ALL TABLES admitted them, and pgoutput failed to encode them \("pglz: truncated compressed varlena"\). Every reconnect died on the same record, so the slot showed inactive.
-    - PgOutput.Change skips non\-publishable relations \(relationIsPublishable: OID < FirstNormalObjectId, pg\_catalog / information\_schema / pg\_toast\), as reorderbuffer.c RelationIsLogicallyLogged and pgoutput\_change is\_publishable\_relation do.
-    - CatalogSnapshot.Current re\-reads a relation from the live catalog on a shape change and pgoutput re\-sends the Relation message \(schema\_sent reset\). Relations created after START\_REPLICATION are resolved live too; 008's goopg\-publisher pairing had relied on the crash\-reconnect to see test\_tab2.
-  - Results: 006 and 008 ungated, 3/3 in all three pairings. Unit tests TestPgOutputResendsRelationAfterSchemaChange, TestPgOutputSkipsCatalogRelations.
 - [x] **M0149-0042a — a subscriber's table sync from a goopg publisher completes**
   Kind: impl
   Parent: M0149-0042
@@ -17160,6 +16798,14 @@ verify each at HEAD when the task starts.
     - It now answers exactly that \(walsenderPgoutputAdapter.endStreaming\), once the decoder and keepalive goroutines have stopped.
     - After the subscriber's CopyDone it sends no further 'w' or 'k' frame \(stopSending, PG's streamingDoneSending\).
   - Results: with a goopg publisher the PG subscriber's table sync completes \(test1 reaches r\). Unit test TestWalsenderPgoutputAdapterEndStreaming; the interop, subscription and pubsubcluster tests pass.
+- [x] **M0149-0042b — a goopg subscriber's apply worker resumes streaming after its table sync**
+  Kind: impl
+  Parent: M0149-0042
+  - 006 all\-goopg: the initial sync of test1 completes, then the publisher shows mysub's slot inactive and no walsender; the first catch\-up times out. Check the goopg apply launcher / worker restart after tablesync \(internal/postmaster/subscription\_refresh.go\) and what START\_REPLICATION it sends.
+  - 2026\-11\-26 \(done\): the title's diagnosis was wrong. The goopg publisher's walsender died: an ALTER TABLE writes pg\_type rows, FOR ALL TABLES admitted them, and pgoutput failed to encode them \("pglz: truncated compressed varlena"\). Every reconnect died on the same record, so the slot showed inactive.
+    - PgOutput.Change skips non\-publishable relations \(relationIsPublishable: OID < FirstNormalObjectId, pg\_catalog / information\_schema / pg\_toast\), as reorderbuffer.c RelationIsLogicallyLogged and pgoutput\_change is\_publishable\_relation do.
+    - CatalogSnapshot.Current re\-reads a relation from the live catalog on a shape change and pgoutput re\-sends the Relation message \(schema\_sent reset\). Relations created after START\_REPLICATION are resolved live too; 008's goopg\-publisher pairing had relied on the crash\-reconnect to see test\_tab2.
+  - Results: 006 and 008 ungated, 3/3 in all three pairings. Unit tests TestPgOutputResendsRelationAfterSchemaChange, TestPgOutputSkipsCatalogRelations.
 - [x] **M0149-0043 — port subscription/t/007_ddl.pl**
   Kind: impl
   Parent: none
@@ -17245,10 +16891,6 @@ verify each at HEAD when the task starts.
   - `INSERT … ROW\(1.0, 'a', 1\)` into a \(float8, text, int\) composite prints `\(1.0,a,1\)` \(PG: `\(1,a,1\)`\). An array field keeps its input spelling: `\(1.0,"\{a, b, c\}",1\)` \(PG: `\(1,"\{a,b,c\}",1\)`\). PG runs each field through its type's input/cast \(ExecEvalRow → coercion, record\_in\).
   - 2026\-11\-26 \(done\): record\_in.go recordIn / typedFieldInput / arrayInElems; evalCast composite and composite\-array targets; coerceRowForConstraintChecks composite columns \(INSERT and UPDATE share it\). encodeBTreeKeyForColumn resolves a text enum label to its sort order, so composite and array keys with enum parts encode. Unit test TestRecordInNormalizesFields.
   - Movement: 002's array, enum and composite tables all match PG on a goopg node; only ranges remain in the insert check, plus hstore.
-- [ ] **M0149-0098 — an index key that fails to encode silently drops the row from the index**
-  Kind: impl
-  Parent: none
-  - Nearby defect \(found by M0149\-0046c\), filed, not worked. Before the enum\-label fix, an INSERT into a table whose composite PK had an enum field succeeded, but the row was missing from the PK index: an ordered index scan returned 0 rows and uniqueness went unchecked. encodeIndexKeyFromCols returns the encode error, so a caller on the row\-insert path \(pgindex\_btree.go tuple\-format funnel or its caller\) treats the error as "no entry". PG raises the error and the INSERT fails.
 - [x] **M0149-0046d — range input canonicalised**
   Kind: impl
   Parent: M0149-0046
@@ -17261,244 +16903,6 @@ verify each at HEAD when the task starts.
   - tstzrange bounds print at \+00 under `SET timezone = '\+2'` \(PG range\_out → timestamptz\_out in the session zone\).
   - 2026\-11\-26 \(done\): decodePhysicalPGValueLowered re\-renders tstzrange / tsrange / daterange bounds with restyleRangeText under the scan's OutputStyle; colsHaveArray makes the style live for those columns. Unit test TestRangeOutputSessionStyle.
   - Movement: 002's insert check now differs from PG only in hstore \(the table cannot be created\).
-- [ ] **M0149-0100 — generated columns stop being generated after a server restart** \(filed 2026\-11\-26 by M0149\-0048b; S2 — wrong results\)
-  Kind: impl
-  Movement: none — correctness fix — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026\-11\-26 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
-    > continues with the banner\.
-  - Repro \(fresh `goopg init`\): `CREATE TABLE tab1 \(a int PRIMARY KEY, b int GENERATED ALWAYS AS \(a \* 2\) STORED, c int GENERATED ALWAYS AS \(a \* 3\) VIRTUAL\)`; restart the server; `INSERT INTO tab1 \(a\) VALUES \(5\); SELECT \* FROM tab1` → `5||` \(PG: `5|10|15`\). After the restart `pg_attrdef` has no row for tab1, and the in\-memory catalog.Column has an empty GeneratedExpr, so pg\_get\_publication\_tables and pgoutput also treat b and c as ordinary columns. pg\_attribute \(a heap read\) still shows attgenerated s / v.
-  - First step: find where the restart reload rebuilds catalog.Column \(internal/initdb catalog\_heap\_reload.go / open.go\) and restore GeneratedExpr / GeneratedVirtual from pg\_attrdef \+ attgenerated, then check the write side persists the pg\_attrdef row for a generated column.
-- [ ] **M0149-0102 — ALTER COLUMN TYPE after a DROP COLUMN and an UPDATE loses every row** \(filed 2026\-11\-27 by M0149\-0061l; S2 — data loss\)
-  Kind: impl
-  Movement: none — correctness fix — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026\-11\-27 \(S2, data loss\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
-    > continues with the banner\.
-  - Repro \(fresh `goopg init`, reproduced on HEAD 2cbea62af before 0061l\): `CREATE TABLE tab5 \(a int NOT NULL, b int\); CREATE UNIQUE INDEX tab5\_a\_idx ON tab5 \(a\); INSERT INTO tab5 VALUES \(3, 1\); ALTER TABLE tab5 DROP COLUMN b, ADD COLUMN c int; UPDATE tab5 SET c = 1 WHERE a = 3; ALTER TABLE tab5 ALTER COLUMN c TYPE bigint; SELECT \* FROM tab5` → no rows \(PG: `3\|1`\). Neither UPDATE \+ ALTER TYPE nor DROP COLUMN \+ ALTER TYPE alone loses the row.
-  - First step: instrument execAlterColumnType's Phase 1 row collection \(internal/executor/operators\_ddl.go\) — it likely reads the heap with a layout or visibility rule that drops the post\-rewrite UPDATE's new version.
-- [ ] **M0149-0103 — ROLLBACK TO a savepoint keeps the rows of a child savepoint released inside it** \(filed 2026\-11\-29 by M0149\-0064; S2 — wrong results\)
-  Kind: impl
-  Movement: none — correctness fix — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026\-11\-29 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
-    > continues with the banner\.
-  - Repro \(fresh `goopg init`\): `CREATE TABLE t \(a int PRIMARY KEY\); BEGIN; INSERT INTO t VALUES \(1\); SAVEPOINT s1; INSERT INTO t VALUES \(2\); SAVEPOINT s2; INSERT INTO t VALUES \(3\); RELEASE s2; ROLLBACK TO s1; INSERT INTO t VALUES \(4\); COMMIT; SELECT array\_agg\(a ORDER BY a\) FROM t` → `\{1,3,4\}` \(PG 18.3: `\{1,4\}`, checked on a scratch PG\). The released s2's row survives the rollback of its parent s1.
-  - A streaming goopg subscriber already shows PG's `\{1,4\}` for the same transaction \(it discards everything from s1's first change\), so publisher and subscriber diverge.
-  - First step: execRollbackTo \(internal/executor/operators\_tx.go\) marks only the savepoint stack's live levels aborted; a RELEASEd child's subxid is no longer on the stack — mark every subxid whose parent chain reaches a rolled\-back level aborted \(PG: RELEASE merges the child into its parent, xact.c CommitSubTransaction → its xid becomes a child of the parent; AbortSubTransaction aborts the children\).
-- [ ] **M0149-0104 — INSERT ... VALUES \(DEFAULT, generate\_series\(...\)\) evaluates the serial DEFAULT once for every row** \(filed 2026\-11\-29 by M0149\-0066\)
-  Kind: impl
-  Movement: none — correctness fix — no plan instrument
-  Parent: M0149-0006
-  - Repro \(fresh `goopg init`\): `CREATE TABLE x \(id serial PRIMARY KEY, id2 int\); INSERT INTO x VALUES \(DEFAULT, generate\_series\(1,3\)\)` → `duplicate key value violates unique constraint "x\_pkey"`, Key \(id\)=\(1\) \(PG 18.3: three rows, id 1..3 — the SRF expands the VALUES row and each output row evaluates nextval\). Same at HEAD 9cdad306b \(worktree\); it is the first error of TestPort\_Recovery018WalOptimize \(R\-018, status failed\).
-  - First step: find where the planner expands a target\-list SRF inside a single VALUES row \(internal/optimizer planInsert VALUES path / ProjectSet\) — the DEFAULT expression is evaluated before the expansion and its value copied into each row.
-- [ ] **M0149-0106 — a COPY FROM error loses its DETAIL / CONTEXT on the wire** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
-  Kind: impl
-  Movement: none — client-visible error fields — no plan instrument
-  Parent: none
-  - `printf '1\\n' | psql -c "COPY a FROM STDIN"` on a table already holding key 1 → goopg sends only `ERROR: duplicate key value violates unique constraint "a_pkey"`; PG 18.3 adds `DETAIL: Key (i)=(1) already exists.` and `CONTEXT: COPY a, line 1`. The same applies to every COPY FROM row error \(NOT NULL, CHECK\). internal/postmaster/copy.go writes `writeQueryError(w, execErrCode(perr), execErrMsg(perr))`, which drops ExecError.Detail / Hint / Context; storeCopyRow's errors carry no copyContext\(\).
-- [x] **M0149-0107 — TestPort\_PgDumpConnectionSetup pins `streaming = off` for a default subscription** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
-  Kind: impl
-  Movement: none — test pin — no plan instrument
-  Parent: none
-  - The test fails at HEAD 39783c8d5 too \(verified in a clean worktree\). Since M0149\-0063b, CREATE SUBSCRIPTION defaults to streaming = parallel, as PG 18 does, and pg\_dump then prints `streaming = parallel` \(dumpSubscription\). Re\-pin the expected statement at internal/testport/pgdump\_connsetup\_test.go:11402 after checking PG 18.3's dump of the same subscription.
-  - 2026\-12\-09 DONE with the PgDumpConnectionSetup nightly reopen \(AI\-20261209\-094030\-003\): the pin is now PG
-    18.3's `streaming = parallel` and no synchronous\_commit clause.
-  Movement: none — test pin — no plan instrument\.
-- [ ] **M0149-0108 — regress copydml fails at HEAD: a COPY \(DML RETURNING\) TO stdout row comes after the AFTER ROW trigger's NOTICE** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
-  Kind: impl
-  Movement: regress — copydml pass→failed at HEAD 39783c8d5 \(3/116\)
-  Parent: none
-  - The inventory marks copydml `pass`, but `scripts/pg-regress-runner.sh copydml` fails at HEAD 39783c8d5 in a clean worktree, and again with M0149\-0071a. The diff: `copy (insert … returning id) to stdout` prints `8` after `NOTICE:  AFTER INSERT 8`; PG prints it between the BEFORE and AFTER notices. The same happens for update and delete. PG sends each RETURNING row while the statement runs and fires the AFTER ROW triggers at statement end. goopg seems to fire them before it streams the rows.
-- [ ] **M0149-0109 — pg\_replication\_slots.database is empty for a slot made by pg\_create\_logical\_replication\_slot** \(filed 2026\-11\-30 by M0149\-0073b; nearby, not worked\)
-  Kind: impl
-  Movement: none — catalog view field — no plan instrument
-  Parent: none
-  - `SELECT pg_create_logical_replication_slot('testslot', 'pgoutput')` run in database d1 → `pg_replication_slots.database` is empty. PG records MyDatabaseId \(ReplicationSlotCreate with SlotIsLogical → slot.data.database\) and shows the database's name. Decoding still works on goopg, so this is a visibility gap. Check whether the walsender then filters changes by the slot's database.
-  - 2026\-11\-30 \(M0149\-0080e\): `SELECT slot\_name FROM pg\_create\_logical\_replication\_slot\('s', 'pgoutput'\)` fails with "column "slot\_name" does not exist". PG exposes the function's OUT columns there.
-- [ ] **M0149-0110 — the apply worker takes no table lock, so concurrent DDL can change a table while a change is being applied** \(filed 2026\-11\-30 by M0149\-0080c; nearby, not worked\)
-  Kind: impl
-  Movement: none — concurrency correctness — no plan instrument
-  Parent: none
-  - Found by reading the code; not reproduced. logicalrep\_rel\_open takes RowExclusiveLock and holds it to the end of the transaction. goopg's apply worker takes none, and DROP COLUMN edits tbl.Columns in place \(operators\_ddl.go:29787, 29846\). DDL between openRel / columnMapValid and the write could still cause a panic or a wrong\-column write. First step: reproduce with \-race. If it is confirmed, this is S2 and needs an escalation.
-- [ ] **M0149-0111 — the physical walsender sends WAL the primary has not flushed, and counts memory copies as WAL reads** \(filed 2026\-11\-30 by M0149\-0080b; possible S2 — standby divergence; nearby, not worked\)
-  Kind: impl
-  Movement: none — replication durability — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026\-11\-30 \(possible S2, NOT reproduced\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
-  - Found by reading the code. RecordIterator.NextRaw is bounded by WrittenLSN; PG's XLogSendPhysical stops at GetFlushRecPtr \(GetStandbyFlushRecPtr when cascading\). After a primary crash, a standby could hold WAL the primary lost, and then diverge. First step: reproduce it.
-  - CountWALSenderRead \(walsender.go:863, M0149\-0077d\) counts every chunk as a read, including chunks served from the ring. PG tries WALReadFromBuffers first and counts only what WALRead reads from the file. So 001\_stream\_rep's pg\_stat\_io poll passes on counts that may not be file reads. Re\-check that poll when this is fixed. The SQL decoding functions \(sql\_slot\_changes.go:93\) also stop at WrittenLSN instead of the flush position, and they do not count their reads.
-- [x] **M0149-0112 — data race: the physical walsender reader goroutine and the connection command loop read the same socket buffer** \(filed 2026\-11\-30 by M0149\-0080b; nearby, not worked\)
-  Kind: impl
-  Movement: none — race fix — no plan instrument
-  Parent: none
-  - `go test \-race \-count=1 \-run TestWalReceiverEndsHistoricTimeline ./internal/replication/` reports it in 1 of 3 runs at a207ebb9b in a clean worktree, so M0149\-0080b did not cause it. replyStartReplication's reader goroutine \(walsender.go:822\) and runPostStartupLoop \(server.go:2056\) both use the connection's bufio.Reader.
-  - 2026\-11\-30 \(M0149\-0080d\): TestReplicationStartReplicationStreamsRecord reports the same race, also at fedbeb288 \(1 of 6 runs in a clean worktree\).
-  - 2026\-12\-09 DONE by 18e9669a3 \(AI\-20261209\-094030\-001\): walSndDone now ends the session instead of returning
-    to the read loop, and the stream count is no longer a WaitGroup. TestReplicationStartReplicationStreamsRecord and
-    TestWalReceiverEndsHistoricTimeline: 0 races in 30 runs under \-race at 281e19efd. The mid\-stream error path keeps
-    the same two\-reader shape and is M0149\-0133.
-  Movement: none — race fix — no plan instrument\.
-- [ ] **M0149-0113 — a goopg publisher crashed once: slice bounds out of range \[44:39\]** \(filed 2026\-11\-30 by M0149\-0080d; S2 — server crash, cause unknown\)
-  Kind: impl
-  Movement: none — crash fix — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026\-11\-30 \(S2, seen once, NOT reproduced\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
-  - Seen in the goopg→PG pairing of the 001 port, with M0149\-0080d's first edits on top of fedbeb288. It happened between 11:22:28 and 11:22:33, about two minutes into the apply worker's 5\-second retries of the external TOAST record \(0080f\). The test's log filter dropped the stack, so the code that panicked is unknown.
-  - Not reproduced: two runs of that pairing on the same product code, two later full 001 runs, and a scratch server \(150 s; 15,383 pg\_recvlogical retries of the TOAST record, each followed by an UPDATE, queries, ANALYZE and VACUUM; autovacuum\_naptime = 1\). This does not rule out the walsender, autovacuum or any other code.
-  - Next step: the 001 port now logs the whole panic stack on failure, so read it at the next occurrence.
-- [ ] **M0149-0114 — autovacuum\_naptime rejects a unit, and SHOW data\_directory is unrecognized** \(filed 2026\-11\-30 by M0149\-0080d; nearby, not worked\)
-  Kind: impl
-  Movement: none — GUC parity — no plan instrument
-  Parent: none
-  - `autovacuum\_naptime = 1s` in postgresql.conf stops the server from starting: "variable does not accept unit". PG declares it GUC\_UNIT\_S, but defaults.go:1277 sets no Unit; check its neighbours too. `SHOW data\_directory` fails with "unrecognized configuration parameter".
-- [ ] **M0149-0115 — a publication created outside the default database is gone after a restart** \(filed 2026\-11\-30 by M0149\-0080e; S2 — lost catalog object, reproduced\)
-  Kind: impl
-  Movement: none — durability — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED at 51aeddd6e\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
-  - Reproduced on an unmodified build: CREATE DATABASE pub2; in pub2, CREATE PUBLICATION p FOR TABLE t. pg\_publication there lists p before a clean restart and is empty after it. A subscription to it stays READY but no longer replicates: the slot is inactive, there is no walsender, and nothing is logged. The lost publication probably causes that, but the link is not proven. With publisher and subscriber in default databases, replication resumed after a subscriber restart; a publisher restart was not tested there. First step: how the startup reload reads pg\_publication for each database.
-- [ ] **M0149-0116 — any role can alter or drop any subscription** \(filed 2026\-11\-30 by M0149\-0080e; S2 — missing permission checks, reproduced\)
-  Kind: impl
-  Movement: none — security — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
-  - Reproduced on a live server: a LOGIN role that does not own the subscription ran SET \(binary\), SKIP, SET PUBLICATION, ENABLE, DISABLE, SET \(slot\_name = NONE\), OWNER TO itself, and DROP SUBSCRIPTION, all without an error. RENAME TO and CONNECTION are fixed \(checkSubscriptionOwner\). ADD / DROP / REFRESH PUBLICATION were not probed; from reading, they have no check either. PG: AlterSubscription and DropSubscription need object\_ownercheck; AlterSubscriptionOwner also needs the right to SET ROLE to the new owner and CREATE on the database. password\_required is not modelled. The existing checkCommentObjectOwnerOID helper is not a safe model: it skips its check when the catalog is wrapped, and ignores inherited membership. currentDDLOwnerOID returns the bootstrap superuser for a role it cannot resolve \(from reading; not reproduced\); check that as well.
-- [ ] **M0149-0117 — a failed DROP SUBSCRIPTION restores the subscription without its table sync state** \(filed 2026\-11\-30 by M0149\-0080e; possible S2 — lost changes, NOT reproduced\)
-  Kind: impl
-  Movement: none — correctness — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026\-11\-30 \(possible S2, from reading the code\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
-  - execDropSubscription drops the registry entry and its pg\_subscription\_rel rows before it drops the publisher slot. When the slot drop fails, CreateSubscriptionDuringRecovery restores only the entry. The worker would then find no row for any table and skip every change while still confirming it. PG rolls the whole command back. First step: reproduce it with an unreachable publisher.
-- [ ] **M0149-0118 — old tuples are logged without flattening their out-of-line values** \(filed 2026\-11\-30 by M0149\-0080f; replication stops with an error; nearby, not worked\)
-  Kind: impl
-  Movement: none — logical decoding — no plan instrument
-  Parent: none
-  - PG's ExtractReplicaIdentity \(heapam.c\) flattens the old row or key with toast\_flatten\_tuple, and logs the key when it has an out\-of\-line column even if the key did not change. goopg logs the stored tuple with its pointers: oldImage in tryApplyHOTUpdate and the oldTupleBytes sites in operators\_storage.go. pgoutput therefore reports an error, and replication on the slot stops, for an UPDATE or DELETE under REPLICA IDENTITY FULL whose old row has an out\-of\-line value, and for an out\-of\-line identity column. Covered by unit tests \(TestToastDecodeOldTuple, TestToastDecodeErrors\), not by a live run. These cases failed before M0149\-0080f too. The error is deliberate: 'u' there would match no row, so the change would be lost silently. Flatten when the old tuple is logged, in one helper for every site, and check which page locks are held while the value is read. Then remove the two errors in toast\_decode.go.
-- [ ] **M0149-0124 — two subscriptions writing to one table store a duplicate primary key** \(filed 2026-12-01 by M0149-0081a; S2 — data corruption, reproduced\)
-  Kind: impl
-  Movement: none — correctness — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
-  - Reproduced \(tmp/dup-probe.sh, all-goopg\): two subscriptions to one publication, both writing to t\(a int primary key\). One INSERT on the publisher leaves 2 rows with a = 1 on the subscriber, also when index scans are off, and no insert\_exists is logged. 3 of 3 runs at ab14ce029 and 3 of 3 with M0149-0081a, so 0081a did not cause it. PG 18.3: the second worker stops with insert\_exists.
-  - The cause is not known. Check whether the two apply workers' concurrent inserts both pass the unique check \(applyWaitForUniqueInserters, applyFindConflicts and the index insert itself\). Only concurrent apply workers were tested: also test an apply worker against an ordinary INSERT, and whether the duplicate survives a restart. A link to M0149-0069a is not shown.
-- [ ] **M0149-0120 — after a clean shutdown the server can refuse to start: "early end of WAL"** \(filed 2026-12-01 by M0149-0080h; S2 — critical, reproduced\)
-  Kind: impl
-  Movement: none — durability — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026-12-01 \(S2, CRITICAL, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
-  - Reproduced, intermittent: go test -count=3 -v -run TestPort\_RoutinesArePerDatabase ./internal/testport/ \(default harness, fast shutdown, then start\). The server exits with "wal replay: wal: early end of WAL: replay stopped at lsn 33562641 \(bad xlog total length: xl\_tot\_len=9\) but durable WAL continues at lsn 33570889". Every captured failure stopped at lsn 33562641.
-  - Older than M0149-0080b: a207ebb9b passed 1 of 4 runs. Three runs each: fedbeb288, 0eb30eb22 and 2e6c1be66 failed 2, 076eb4c13 failed 1, 3f70952ea failed 2. The start of the bug has not been found. Dropping and recreating a database, with or without a function in it, did not reproduce it \(one run each\). Do not use GOOPG\_WAL\_ALLOW\_EARLY\_END to hide it: it discards WAL.
-  - 2026\-12\-09: also nightly AI\-20261209\-094030\-006 \(TestPort\_RoutinesArePerDatabase "restart 1: start failed;
-    process exited early"\). Still reproduces: 2 of 3 runs at HEAD 544ffddc1 on an idle host.
-- [ ] **M0149-0121 — a rolled-back ALTER TABLE ... REPLICA IDENTITY stays in effect until a restart** \(filed 2026-12-01 by M0149-0080h\)
-  Kind: impl
-  Movement: none — correctness — no plan instrument
-  Parent: none
-  - Reproduced: after BEGIN; ALTER TABLE u REPLICA IDENTITY FULL; ROLLBACK, pg\_class shows f instead of i, and the indisreplident flag is cleared. The rows on disk are right, so a restart restores the old values. Same area as M0149-0105.
-- [ ] **M0149-0122 — CLUSTER and row-security state are lost at a restart** \(filed 2026-12-01 by M0149-0080h; possible S2 — the apply worker RLS check reads the lost flag\)
-  Kind: impl
-  Movement: none — durability — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026-12-01 — OWNER PLACEMENT NEEDED.** Filed, not selected.
-  - Reproduced: after a clean restart pg\_index.indisclustered is false, relrowsecurity and relforcerowsecurity are false, and pg\_policy has no rows. The apply worker refuses a table with row security only while the flag is set \(applyworker\_privilege.go:115\), so that refusal is probably lost too \(not tested\). Policies are never enforced on scans anyway \(M0134-0163a\). Grants: M0146-0161.
-  - Also reproduced: in a database other than the default one, CLUSTER plain USING ix\_plain fails with: index "ix\_plain" for table "plain" does not exist.
-- [ ] **M0149-0123 — recovery ports 012 and 018 fail** \(filed 2026-12-01 by M0149-0080h\)
-  Kind: impl
-  Movement: none — filed only
-  Parent: none
-  - Same failures at a207ebb9b and 0ea86111b. 012, pg18-primary-goopg-standby: after promotion "function hs\_subxids is not unique", then "prepared transaction with identifier xact\_012\_1 does not exist". M0149-0015 is marked done, so this is a regression. 018, minimal and replica: "duplicate key value violates unique constraint ins\_trunc\_pkey" \(M0149-0006 is still open\). Start by bisecting both.
-  - 2026\-12\-09: the 012 half is fixed \(AI\-20261209\-094030\-005: routine signature keys and the pg\_proc name
-    index; 012 passes 3/3 pairings\). The 018 half \(duplicate key on ins\_trunc\_pkey\) remains; M0149\-0006 owns it.
-- [ ] **M0149-0127 — SQL decoding loses the changes of a transaction that is open when it runs** \(filed 2026-12-01 by M0149-0083a; S2 — logical decoding loses data, reproduced\)
-  Kind: impl
-  Movement: none — logical decoding — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
-  - Reproduced on 41da664ac and with M0149-0083a \(tmp/decstart-probe.sh\): a transaction inserts a row and stays open, another one commits, and pg\_logical\_slot\_get\_binary\_changes returns the second one's row. Once the first commits, the next call returns nothing. PG 18.3 returns its row. Other readers of the same slot would lose it too, because the slot itself has moved.
-  - Cause, from reading the code: SQLSlotChanges ends with AdvanceConfirmedFlushLSN, which moves restart\_lsn as well as confirmed\_flush to the end of what it read, past the open transaction's first record. PG \(LogicalConfirmReceivedLocation\) moves restart\_lsn only as far as a running-transactions snapshot allows. First step: use AdvanceLogicalFeedback with the decoder's SafeRestartLSN, as the walsender's feedback path does, and add a test with an open transaction.
-- [ ] **M0149-0129 — creating a logical slot logs no running-xacts record, so PG 18.3 decodes nothing from it** \(filed 2026-12-01 by M0149-0125; C2, reproduced; nearby, not worked\)
-  Kind: impl
-  Movement: none — logical decoding — no plan instrument
-  Parent: none
-  - OWNER PLACEMENT NEEDED. Filed, not selected. Not on the 038 path.
-  - Reproduced \(tmp/slotwal-probe.sh\): PG 18.3 logs RUNNING\_XACTS at the new slot's restart\_lsn \(ReplicationSlotReserveWal, LogStandbySnapshot\); goopg logs nothing. PG, started on a copy of goopg's data directory, accepts the slot but returns neither goopg's insert nor its own next one, because its snapshot builder has not reached a consistent point. Changes after a switch from goopg to PG on the same files could therefore be skipped. goopg itself is not affected.
-- [ ] **M0149-0130 — SAVEPOINT takes a REPEATABLE READ transaction's snapshot; PG's does not** \(filed 2026-12-03 by M0149-0069a1; wrong results, reproduced; nearby, not worked\)
-  Kind: impl
-  Parent: none
-  - OWNER PLACEMENT NEEDED. Filed, not selected. Not on the 022 path: PG's table sync sends BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ and the slot command directly.
-  - Reproduced \(tmp/spsnap-probe.sh <binary>\): BEGIN ISOLATION LEVEL REPEATABLE READ; SAVEPOINT a; another session inserts a row; SELECT count\(\*\). PG 18.3 sees the row \(a transaction statement takes no snapshot; the first query does\), goopg does not: dispatchSimpleQueryViaExecutor calls TxnMgr.SnapshotFor before every statement, which pins the RR snapshot. SET and SHOW already match \(their fast paths take none\); SELECT 1 matches since 0069a1. Side effect: CREATE\_REPLICATION\_SLOT ... \(SNAPSHOT 'use'\) after a SAVEPOINT reports "must be called before any query" where PG reports "must not be called in a subtransaction".
-- [ ] **M0149-0131 — pg\_lsn \- pg\_lsn is typed bigint; PG's pg\_lsn\_mi returns numeric** \(filed 2026\-12\-09 by M0149\-0013a; nearby, not worked\)
-  Kind: impl
-  Parent: none
-  - OWNER PLACEMENT NEEDED. Filed, not selected. Not on any TAP path: the comparisons 005 uses give PG's results.
-  - Reproduced on a scratch goopg: SELECT pg\_typeof\('0/20004A0'::pg\_lsn \- '0/20004A8'::pg\_lsn\) returns bigint; PG
-    18.3 returns numeric \(pg\_proc.dat pg\_lsn\_mi, prorettype numeric\). The value itself is a string datum
-    \(internal/executor/expr.go, the OpSub arm for pg\_lsn\), so only the declared type differs. Check RowDescription
-    and a difference beyond the bigint range.
-- [ ] **M0149-0132 — at shutdown a goopg walsender ends the stream with CopyDone; PG sends CommandComplete COPY 0** \(filed 2026\-12\-09 by AI\-20261209\-094030\-001; wire divergence; nearby, not worked\)
-  Kind: impl
-  Parent: none
-  - OWNER PLACEMENT NEEDED. Filed, not selected. No TAP assertion is known to need it: 0015c's rejoin test passes.
-  - walsender.c WalSndDone: once the standby has flushed everything it calls EndCommand\(CMDTAG\_COPY\) \('C'
-    "COPY 0"\) and proc\_exit\(0\); goopg's walSndDone \(internal/replication/walsender.go\) writes CopyDone. Check what
-    libpq's walreceiver does with each \(libpqrcv\_receive\) before changing it.
-- [ ] **M0149-0133 — after a mid\-stream error the walsender reads the connection while its feedback reader still runs** \(filed 2026\-12\-09 by AI\-20261209\-094030\-001; race; nearby, not worked\)
-  Kind: impl
-  Parent: none
-  - OWNER PLACEMENT NEEDED. Filed, not selected.
-  - replyStartReplication's recErrCh path writes an ErrorResponse and returns without waiting for receiveDone \(the
-    comment explains why: the reader is blocked in ReadFrame\). runPostStartupLoop then reads the next frame, so two
-    goroutines read one socket, the race fixed for walSndDone. PG has one reader: after an ERROR in a streaming
-    walsender, WalSndErrorCleanup exits when stopping and otherwise returns to command mode. Resume: make the
-    feedback reader stoppable \(a read deadline on the connection\), or end the session as walSndDone now does.
-- [ ] **M0149-0134 — current\_schema\(\) with search\_path = pg\_temp returns nothing; PG creates the temporary namespace and returns its name** \(filed 2026\-12\-09 by AI\-20261209\-094030\-008; nearby, not worked\)
-  Kind: impl
-  Parent: none
-  - OWNER PLACEMENT NEEDED. Filed, not selected.
-  - Regress temp.sql: `\c -`, `SET search_path TO 'pg_temp'`, `BEGIN`, `SELECT current_schema\(\) ~ 'pg_temp'` gives
-    an empty result on goopg, `t` on PG 18.3; PG's current\_schema creates the pending temporary namespace
-    \(namespace.c fetch\_search\_path → AccessTempTableNamespace\), which also sets
-    XACT\_FLAGS\_ACCESSEDTEMPNAMESPACE, so the following PREPARE TRANSACTION is refused. Resume: the current\_schema
-    builtin and goopg's search\_path handling of `pg_temp`.
-- [ ] **M0149-0128 — a renamed database gets its old name back after a restart** \(filed 2026-12-01 by M0149-0125; S2 — lost catalog change, reproduced\)
-  Kind: impl
-  Movement: none — durability — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
-  - Reproduced \(tmp/slotdb-probe.sh\): after ALTER DATABASE app RENAME TO app2 and a clean restart, pg\_database says app again \(PG 18.3: app2\). M0149-0125 does not touch database names, but no A/B was run. First step: check whether the rename \(M0134-0117\) updates the pg\_database heap row that reloadDatabasesFromHeap reads.
-- [x] **M0149-0126 — a logical slot made with SQL becomes a physical slot after a restart** \(filed 2026-12-01 by M0149-0083; S2 — the slot is unusable after a clean restart, reproduced\)
-  Kind: impl
-  Parent: none
-  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
-  - Reproduced on 918849a14 \(tmp/slotkind-probe.sh\): pg\_create\_logical\_replication\_slot\('sqlslot','pgoutput'\) makes a logical slot with no plugin and no database. After a clean restart it is physical, and pg\_logical\_slot\_get\_binary\_changes fails with "cannot use physical replication slot for logical decoding". PG 18.3 keeps it logical, with its plugin and database. A slot made with CREATE\_REPLICATION\_SLOT, which subscriptions use, survives.
-  - Cause, from reading the code: evalPgCreateLogicalReplicationSlot \(expr\_replslot.go\) calls Slots.Create, which saves no plugin or database, and the loader \(slots\_pg.go\) decides the kind from the plugin name. First step: create it as the replication command does, and add a restart test. Existing slots made this way have lost their plugin. Related: M0149-0125.
-  - 2026-12-01 \(fixed by M0149-0125, not selected separately\): its file format needs every creator of a logical slot to save the database OID and plugin, and this function was the one that did not. tmp/slotkind-probe.sh now matches PG 18.3, and TestPort\_LogicalSlotFilesOnPG covers the restart. A slot that an older build made this way has neither value in its file, so it cannot be recovered: drop it and make it again.
-  Movement: none — correctness fix — no plan instrument
-- [ ] **M0149-0119 — a directly logged-in non-superuser gets superuser access: it can read any table** \(filed 2026\-12\-01 by M0149\-0080g; S2 — critical security hole, reproduced\)
-  Kind: impl
-  Movement: none — security — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026\-12\-01 \(S2, CRITICAL, REPRODUCED\) — OWNER PLACEMENT NEEDED, ahead of M0149\-0116.** Filed, not selected.
-  - Reproduced on a build of d5c30fe57: `CREATE ROLE d LOGIN; CREATE TABLE secret \(a int\); INSERT INTO secret VALUES \(42\)` as postgres. `psql \-U d \-c 'SELECT * FROM secret'` returns 42. After `SET ROLE d` the same query fails with "permission denied for table secret". \(tmp/suset\-probe.sh\)
-  - Cause, from reading the code: an empty connTx.NonSuperuserRole means "superuser", and only SET ROLE and SET SESSION AUTHORIZATION fill it, never a login. Only the table read and the superuser\-only settings were tested; every check that reads the field needs an audit. The settings check is fixed \(settingsRole, SetStartup\). PG: InitializeSessionUserId sets the role and its superuser status at connection start. First step: set the field from the catalog at login, as applySetSessionAuthorization does, treat other superuser roles correctly \(only the name postgres counts today\), and handle RESET and SET SESSION AUTHORIZATION DEFAULT. Also check is\_superuser, whether SET ROLE postgres needs membership \(not tested\), and test the change on the whole regress and TAP sets, because many tests log in directly. Related: currentDDLOwnerOID returns the bootstrap superuser for a role it cannot resolve \(M0149\-0116\).
-- [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
-  Kind: impl
-  Movement: none — correctness fix — no plan instrument
-  Parent: none
-  - > **ESCALATION 2026\-11\-29 \(S2, data loss\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
-    > continues with the banner\. Blocks M0149\-0067 \(019\_stream\_subxact\_ddl\_abort\).
-  - Repro \(fresh `goopg init`\): `CREATE TABLE d1 \(a int, c int\); INSERT INTO d1 VALUES \(1,10\),\(2,20\); BEGIN; ALTER TABLE d1 DROP COLUMN c; ROLLBACK; SELECT \* FROM d1` → no rows \(PG 18.3: both rows, column c intact\). Same with `ROLLBACK TO` a savepoint taken before the DROP \(and there the session's column list also stays without c, so later INSERTs silently lose that column — what 019 sees\), and with `ALTER COLUMN TYPE` \(count 0 after ROLLBACK\). A rolled\-back volatile ADD COLUMN keeps its rows.
-  - Cause: dropColumn / the ALTER TYPE rewrite \(internal/executor/operators\_ddl.go\) read every row, TruncateRelation the heap and its indexes, and re\-insert under the current \(sub\)xid; nothing undoes it — the old tuples are physically gone, the new ones die with the aborted xid, and tbl.Columns is not restored.
-  - First step: rewrite into a new relfilenode as PG does \(cluster.c make\_new\_heap → finish\_heap\_swap; tablecmds.c ATRewriteTable\): give the table \(and its rebuilt indexes\) a fresh relfilenode via Table.RelFileNodeOID, schedule the old files' removal at commit \(dropRelationStorage deferred, as deferTablespaceMove does\), and record full\-ROLLBACK and RecordSavepointUndo undos that restore the old relfilenodes and the column list. PG's DROP COLUMN does not rewrite at all \(attisdropped\) — a later, larger option.
-- [ ] **M0149-0101 — equality under a nondeterministic ICU collation compares bytes** \(filed 2026\-11\-26 by M0149\-0049a; wrong results\)
-  Kind: impl
-  Parent: none
-  - `CREATE COLLATION c (provider = icu, locale = 'und', deterministic = false); SELECT U&'\00E4bc' = U&'\0061\0308bc' COLLATE c` → goopg `f`, PG `t` \(texteq → varstr\_cmp under a nondeterministic collation\). The same applies to WHERE, unique indexes, GROUP BY and DISTINCT on such columns. The apply worker's row lookup now uses internal/executor/collation\_nondet.go; the SQL evaluator, btree and hashing do not.
-- [ ] **M0149-0099 — a range column reloads as text after a server restart**
-  Kind: impl
-  Parent: none
-  - Nearby defect \(found by M0149\-0046e\), filed, not worked. pg\_attribute.atttypid for an int4range / tstzrange column is text \(25\), because catalog.TypeNameToOID falls back to text for range names. The catalog reload rebuilds the column as text, so after a restart range\_in canonicalisation, range operators' typing and range\_out styling no longer apply. PG stores the range type OIDs \(3904 int4range, 3910 tstzrange, …\).
 - [x] **M0149-0046f — hstore extension**
   Kind: impl
   Parent: M0149-0046
@@ -17598,13 +17002,6 @@ verify each at HEAD when the task starts.
   - 2026\-11\-26 \(done\): applyInsert / applyUpdateByKey compute generated columns after BEFORE triggers; IncompatibleGeneratedColumnsError in applyRel.columnMap and postmaster copyColumnIndex; FetchRemoteColumns follows PG 18 fetch\_remote\_table\_info \(attrs column set over the subscription's publications, no attgenerated filter, gencol\_published → COPY \(SELECT …\)\). Tests TestApplyColumnMapRejectsGeneratedTarget, TestComputeGeneratedColumnsOverwritesReplicatedRow.
   - The t1 error is logged once, during CREATE SUBSCRIPTION, before the test's log offset → M0149\-0048f.
   Movement: yes — tap 011 pg18-publisher-goopg-subscriber 1/12 -> 11/12, all-goopg 3/12 -> 7/12 assertions
-- [x] **M0149-0048f — a failed table sync is retried after wal\_retrieve\_retry\_interval**
-  Kind: impl
-  Parent: M0149-0048
-  - 011 pg18\-publisher\-goopg\-subscriber: `waitForLog(... has incompatible generated columns: "c2", "c3")` from an offset taken after CREATE SUBSCRIPTION returns. PG's tablesync worker fails, exits and is relaunched by the apply worker after wal\_retrieve\_retry\_interval \(process\_syncing\_tables\_for\_apply, logicalrep\_worker\_launch\), logging the ERROR each time. goopg's RefreshSubscriptionOnPublisher syncs inside the command, logs once and leaves the rel at i / d until the next refresh.
-  - Path\-to\-TAP: 011 pg18\-publisher\-goopg\-subscriber ← 0048f \(1 link\).
-  - 2026\-11\-26 \(done\): runSubscriptionTableSyncs \(extracted\) \+ scheduleTableSyncRetry / pendingTableSyncRels \(internal/postmaster/tablesync\_retry.go\), a90ea1e25. 011 ungated, 3/3 in all three pairings; inventory 011 → port.
-  Movement: yes — tap 011 all-goopg 11/12 -> 12/12, pg18-publisher-goopg-subscriber 11/12 -> 12/12 (3/3 x 3 pairings)
 - [x] **M0149-0048d — goopg tablesync copies the publisher's published stored generated columns**
   Kind: impl
   Parent: M0149-0048
@@ -17619,6 +17016,13 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 011 ← 0048e \(1 link\).
   - 2026\-11\-26 \(done\): parser TableColumns; publicationColumnList \(pub\_collist\_validate codes\); Publication.Columns \+ SetPublicationColumnLists; prattrs written and reloaded \(int2VectorDatumAttnums\) and shown in the virtual pg\_publication\_rel; attrs from the list; pgoutput ColumnListFilter arm. Restart verified on a scratch server \(attrs `1 3` before and after\).
   Movement: yes — tap 011 goopg-publisher-pg18-subscriber 7/12 -> 12/12, all-goopg 7/12 -> 11/12 assertions; regress publication 595 -> 576
+- [x] **M0149-0048f — a failed table sync is retried after wal\_retrieve\_retry\_interval**
+  Kind: impl
+  Parent: M0149-0048
+  - 011 pg18\-publisher\-goopg\-subscriber: `waitForLog(... has incompatible generated columns: "c2", "c3")` from an offset taken after CREATE SUBSCRIPTION returns. PG's tablesync worker fails, exits and is relaunched by the apply worker after wal\_retrieve\_retry\_interval \(process\_syncing\_tables\_for\_apply, logicalrep\_worker\_launch\), logging the ERROR each time. goopg's RefreshSubscriptionOnPublisher syncs inside the command, logs once and leaves the rel at i / d until the next refresh.
+  - Path\-to\-TAP: 011 pg18\-publisher\-goopg\-subscriber ← 0048f \(1 link\).
+  - 2026\-11\-26 \(done\): runSubscriptionTableSyncs \(extracted\) \+ scheduleTableSyncRetry / pendingTableSyncRels \(internal/postmaster/tablesync\_retry.go\), a90ea1e25. 011 ungated, 3/3 in all three pairings; inventory 011 → port.
+  Movement: yes — tap 011 all-goopg 11/12 -> 12/12, pg18-publisher-goopg-subscriber 11/12 -> 12/12 (3/3 x 3 pairings)
 - [x] **M0149-0049 — port subscription/t/012_collation.pl**
   Kind: impl
   Parent: none
@@ -17818,371 +17222,6 @@ verify each at HEAD when the task starts.
   - 2026\-11\-30: the origin\-progress half is a proven blocker of 021 and 023 \(PG publisher → goopg subscriber, crash sections\) and 100\_bugs origin\-advance. The S2 gate above still applies: filed, not selected, until the owner places it. \(An earlier version of this note said inherited item\-10 rank made it selectable; that was wrong. Rank does not override an explicit owner gate.\)
   - > **ESCALATION 2026\-11\-27 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: after any apply error the goopg apply worker re\-applies transactions it had already committed \(no replication\-origin progress\), and an UPDATE whose row is gone installs the new row — duplicated or diverging subscriber data. Per S2 the owner places it in the banner.
 
-- [x] **M0149-0080 — re-port subscription/t/001_rep_changes.pl to the M0149 contract**
-  Kind: impl
-  Parent: none
-  Upstream: `postgres/src/test/subscription/t/001_rep_changes.pl` — the canonical publisher/subscriber logical-replication test.
-  Current shortcut \(audit\): `TestPort_Subscription001RepChanges` drives pgoutput in-process \(`PgOutput` → `DecodeMessage` → `ApplyWorker`\) with hand-built tuples. There are no publisher/subscriber servers, no CREATE PUBLICATION / SUBSCRIPTION, and no walsender or libpq connection. It covers 3 operations against \~38 upstream assertions \(publication add/drop table, replica identity full, publish options, ALTER SUBSCRIPTION, `wal_level=minimal` subscriber restart, slot checks, …\). No PG 18.3 variant.
-  Likely prerequisites \(verify at start\): the Tier 7 wire-apply substrate \(`internal/executor/applyworker.go`, `internal/postmaster/subscription_refresh.go`\); overlap M0122-0014 \(`Prerequisite: M0122-0014` where it covers a gap\). Inventory row stays `port` until this closes.
-  - 2026\-11\-30 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription001RepChangesWire \(gated GOOPG\_TAP\_001\) has all 38 upstream assertions, in order, on one publisher and one subscriber. First run: 0/38 all\-goopg, 0/38 PG→goopg, 9/38 goopg→PG. The shortcut func and its row stay until this closes \(re\-port rules 2 and 3\). Design doc 0149\-0080.
-  - 2026-12-01 \(done\): the faithful port replaced the in-process shortcut under the same name, TestPort\_Subscription001RepChanges, now in subscription\_001\_rep\_changes\_test.go with no gate. The old test and the two helpers only it used \(subTuple2, subScanInt2\) are gone. The port was compared with the whole .pl first: the same SQL, waits, log checks and expected values, with all 38 assertions in order. The final test passed 3 runs in a row, 38/38 in each pairing. Row S-001 names it and its pairings. It was not in expected-failures.csv.
-  Movement: none — close\-out: tap 001\_rep\_changes stays 114/114, reached by 0080i \(9/114 in the first run\)
-- [x] **M0149-0080a — COPY FROM accepts rows for a table with no columns**
-  Kind: impl
-  Parent: M0149-0080
-  - Path\-to\-TAP: 001 initial wait\_for\_subscription\_sync \(tab\_no\_col\) ← COPY FROM zero\-column row \(1 link\).
-  - 2026\-11\-30 \(done\): decodeZeroColumnCopyRow, shared by the TEXT and CSV readers \(CopyReadAttributesText / CSV max\_fields <= 0\): an empty line is a row; anything else is 22P04 "extra data after last expected column". Test TestCopyFromZeroColumnTable. Regress copy / copy2 unchanged \(49 / 225\).
-  Movement: yes — tap 001\_rep\_changes assertions 9/114→41/114 \(all\-goopg 0→9, PG→goopg 0→23, goopg→PG 9→9, of 38 each\)
-- [x] **M0149-0080c — the apply worker's cached column map goes stale after local DDL: the goopg server panics** \(S2 — crash; possible wrong\-column writes\)
-  Kind: impl
-  Parent: M0149-0080
-  - > **ESCALATION 2026\-11\-30 \(S2, server crash\) — the owner may raise its rank.** Filed as a proven child of the selected test \(precedent 0061k / 0061m\).
-  - Path\-to\-TAP: 001 "update works with dropped subscriber column" \(assertion 24\) ← the map is rebuilt after local DDL \(1 link\).
-  - Repro: `GOOPG_TAP_001=1 go test -run 'TestPort_Subscription001RepChangesWire/pg18-publisher' ./internal/testport/`. After the subscriber's `ALTER TABLE tab_mixed DROP COLUMN d`, the next replicated UPDATE panics: "index out of range \[3\] with length 3" at applyworker.go:1277, via applyUpdate \(:679\). It is in the apply goroutine, so the whole server dies.
-  - Cause: applyRel.localIdx / claimed / local are cached until the next Relation message. PG invalidates the entry on any relcache change \(logicalrep\_relmap\_invalidate\_cb → logicalrep\_rel\_open rebuilds attrmap\). Untested, from reading the code: DROP then ADD keeps the length, so a stale map could write to the wrong column. Test that case too.
-  - 2026\-11\-30 \(done\): openRel \(logicalrep\_rel\_open\) serves INSERT / UPDATE / DELETE / TRUNCATE and looks the local table up by name for every change; columnMapValid checks the cached map against the live columns before each use. Reproduced on the unfixed code by TestApplyWorkerFollowsLocalDDL: DROP COLUMN panicked; DROP then ADD of the same length decoded "two" into column a \(a parse error only because a is int4, otherwise a silent wrong\-column write\); a re\-created table silently lost the row. Cost of lookup plus check: 54 / 89 / 253 ns for 4 / 16 / 64 columns, 0 allocs. Not covered: DDL concurrent with a change \(M0149\-0110\).
-  Movement: yes — tap 001\_rep\_changes assertions 41/114→43/114 \(PG→goopg 23→25\)
-- [x] **M0149-0080b — pg\_stat\_io counts walsender WAL reads**
-  Kind: impl
-  Parent: M0149-0080
-  - Path\-to\-TAP: 001 poll `sum(reads) > 0 … backend_type = 'walsender' AND object = 'wal'` ← the walsender counts and flushes its WAL reads \(1 link\). Both goopg\-publisher pairings time out there after assertion 9. PG: WALRead counts IOOBJECT\_WAL reads; the walsender flushes them \(pgstat\_flush\_io\).
-  - 2026\-11\-30 \(done\): on a workload that fits the 16 MB sender ring, the goopg logical walsender read no file. It served WAL from the ring or the WAL buffer, and read the file only when both missed, so a true count was 0; counting memory copies would have passed the poll with invented numbers. Ported logical\_read\_xlog\_page instead \(RecordIterator.SetFlushedPageReads\): decode only up to FlushedLSN, read XLOG\_BLCKSZ pages from the segment files, and count each pread \(CountWALSenderRead\). A flush with no append wakes the decoder \(Writer.notifyFlush\). Before this, the sender also decoded WAL that was not flushed yet. Test TestRecordIteratorFlushedPageReads: an unflushed record is held back, a flush wakes the reader, and 13 pages take 13 reads. Every assertion reached passes.
-  Movement: yes — tap 001\_rep\_changes assertions 43/114→65/114 \(all-goopg 9→20, goopg→PG 9→20, PG→goopg 25\)
-- [x] **M0149-0080d — ALTER SUBSCRIPTION … CONNECTION is accepted but does nothing**
-  Kind: impl
-  Parent: M0149-0080
-  - Path\-to\-TAP: 001 "Timed out while waiting for apply to restart after changing CONNECTION" ← the command stores subconninfo and the worker restarts with it \(1 link\). The next assertion also needs the conninfo's `options=''-c log_statement_stats=on''` to reach the publisher's walsender.
-  - It parses to CompatNoopStmt, so the client is told it worked. PG: ALTER\_SUBSCRIPTION\_CONNECTION \(subscriptioncmds.c\) checks the conninfo and updates subconninfo; maybe\_reread\_subscription restarts the worker. The launcher compares only Binary / Origin / Streaming \(applylauncher.go:275\), and the conninfo parser splits on spaces, so a quoted `options` value needs real PQconninfoParse rules.
-  - 2026\-11\-30 \(done\): AlterSubscriptionConnectionStmt checks the conninfo, writes subconninfo and wakes the launcher. remoteParamsChanged ports maybe\_reread\_subscription's comparison: conninfo, slot name, binary, streaming, origin, owner and publications. ParseConninfo \(conninfo\_parse\) now serves both the DDL check and the workers, which used to split on spaces. The startup packet carries the conninfo's options followed by libpqrcv\_connect's datestyle / intervalstyle / extra\_float\_digits. A table sync retry reads the current conninfo.
-  - QUERY STATISTICS needed one more part of libpqrcv\_connect: replication commands do not go through exec\_simple\_query, so PG logs it for ALWAYS\_SECURE\_SEARCH\_PATH\_SQL, which goopg never sent. Sending it exposed a goopg bug: table sync named public tables without a schema, so no table synced \(PG→goopg fell to 0/38\). publisherRelName now always sends the publisher's schema and name \(quote\_qualified\_identifier\).
-  - Results: 001 assertions, all\-goopg 20, PG→goopg 32 \(was 25\), goopg→PG 20. Every assertion reached passes. Regress subscription 121→119 mismatch lines. All other subscription and pgoutput ports pass except 022 \(0069a\). One earlier 001 run crashed the goopg publisher \(M0149\-0113\).
-  Movement: yes — tap 001\_rep\_changes assertions 65/114→72/114 \(PG→goopg 25→32\); regress subscription 121→119
-- [x] **M0149-0080e — ALTER SUBSCRIPTION … RENAME TO is accepted but does nothing**
-  - 2026\-11\-30: now reached. PG→goopg stops at "renaming SUBSCRIPTION" after assertion 32.
-  Kind: impl
-  Parent: M0149-0080
-  - Path\-to\-TAP: 001 "check restart on rename" ← the subscription is renamed and its worker restarts under the new name \(1 link\). Not reached by a run yet. Probed: it also parses to CompatNoopStmt, so the .pl's poll for tap\_sub\_renamed cannot succeed. PG: RenameObjectStmt → AlterObjectRename\_internal on pg\_subscription.
-  - 2026\-11\-30 \(done\): AlterSubscriptionRenameStmt renames the registry entry and rewrites the pg\_subscription row; the OID, slot name and pg\_subscription\_rel rows stay. Sync state, apply workers, table syncs, retry timers and the launcher's workers are now keyed by subscription OID, as in PG. Keyed by name, a rename had three failure modes, found by reading the code: \(1\) until its restart the worker found no pg\_subscription\_rel row and skipped changes whose commits it still confirmed, which loses rows; \(2\) it fell back to the bootstrap superuser as the owner; \(3\) a table sync renamed between its commit and its state update copied every row again. Each has a test. remoteParamsChanged now compares the name too.
-  - The regress case exposed a missing permission check \(119→130\): a non\-owner could rename any subscription. RENAME TO now makes AlterObjectRename\_internal's checks \(owner's privileges, then CREATE on the database, before the new name is checked\). CONNECTION, which M0149\-0080d had made effective without an ownership check, now checks ownership too. Checked through real sessions in two databases. The other commands are still open: M0149\-0116.
-  - Also fixed: StopWorker waited forever for a worker that was removed before it started. Two parser tests had pinned the no\-op; one, left without any case, was removed. On two scratch servers, streaming continued after the rename and after a subscriber restart, the slot kept its old name, and DROP left nothing behind.
-  Movement: yes — tap 001\_rep\_changes assertions 72/114→78/114 \(PG→goopg 32→38, complete: 38/38 in both runs\); regress subscription 119→118
-- [x] **M0149-0080f — a goopg publisher sends an externally TOASTed value**
-  Kind: impl
-  Parent: M0149-0080
-  - Path\-to\-TAP: 001 "update transmits large column value" \(assertion 21\) ← the publisher reassembles an external TOAST value \(1 link\). Both goopg\-publisher pairings stop in the wait\_for\_catchup before it.
-  - `UPDATE tab\_mixed SET b = repeat\('xyzzy', 100000\)` → "external TOAST pointer in logical change not supported" \(pgoutput.go:1012\). Every reconnect hits the same record, so replication on that slot stops for good. PG: ReorderBufferToastAppendChunk collects the transaction's toast\-table inserts and ReorderBufferToastReplace rebuilds the value; a value the UPDATE did not change goes out as 'u' \(LOGICALREP\_COLUMN\_UNCHANGED\).
-  - 2026\-11\-30 \(done\): toast\_decode.go ports ReorderBufferToast*. txn.replay, used by every replay path \(commit, stream segment, streamed commit, prepare\), moves TOAST\-table inserts into a per\-transaction set. pgoutput rebuilds each value from that set and checks the chunk count, order and total size. An UPDATE pointer without chunks goes out as 'u'. The set belongs to the transaction, so a stream segment may end between a value's chunks and its row. A value is dropped once its own row has been handled, published or not, because a batch can log several rows' chunks before the rows.
-  - A TOASTed non\-key column in a key\-only old tuple is now NULL; it used to be an error. These stay errors, because sending 'u' or a short value would lose data silently: an out\-of\-line value in a REPLICA IDENTITY FULL old row or an old key, an unchanged out\-of\-line identity column \(M0149\-0118\), an INSERT without chunks, and incomplete chunks.
-  - Checked against a real PG 18.3 subscriber by checksum, 10 of 10 equal: compressed, external, bytea and jsonb values; unchanged values; one new value; a key change; DELETE; a 40\-row COPY; savepoints; a large insert; two\-phase; after a publisher restart. Streaming was checked on the wire: with the transaction still open, pg\_recvlogical had received 468,558 bytes, which matches 18 whole rows \(1 and 10 checked\). Every other subscription and pgoutput port that ran passes \(61\).
-  Movement: yes — tap 001\_rep\_changes assertions 78/114→92/114 \(all-goopg 20→27, goopg→PG 20→27, PG→goopg 38\)
-- [x] **M0149-0080g — goopg implements log\_statement\_stats \(QUERY STATISTICS\)**
-  Kind: impl
-  Parent: M0149-0080
-  - Path\-to\-TAP: 001 "log\_statement\_stats in CONNECTION string had effect on publisher's walsender" \(assertion 26, both goopg\-publisher pairings; proven by the 2026\-11\-30 run\) ← the goopg publisher logs QUERY STATISTICS \(1 link\).
-  - The GUC exists only in the generated table \(pg\_gucs\_gen.go:226\). PG: ResetUsage / ShowUsage in exec\_simple\_query and the extended\-protocol functions \(postgres.c\). The subscriber already sends the option and runs the search\_path query through the simple\-query path, so that query must log it on a walsender connection. Include the GUC check hooks \(log\_statement\_stats excludes log\_parser\_stats, log\_planner\_stats and log\_executor\_stats\).
-  - 2026\-12\-01 \(done\): statement\_usage.go ports ResetUsage / ShowUsage. A simple query \(a COPY FROM STDIN when its data ends\), Parse, Bind and Execute log QUERY / PARSE MESSAGE / BIND MESSAGE / EXECUTE MESSAGE STATISTICS, only on success and with the setting they started with. A private PG 18.3 server and goopg were asked the same questions and gave the same answers, except for the conflict with log\_parser\_stats and its siblings, which goopg does not have. The numbers, except elapsed time, cover the whole server process, because goopg runs every session in one process.
-  - Security: the parameter is superuser\-only, but two checks did not work for a direct login. Startup options were never checked, and SET read connTx.NonSuperuserRole, which is empty after any login. SetStartup now checks, with the hook installed first, and refuses the connection like PG \(FATAL 42501\). settingsRole uses the session user when no other role is set. This covers every superuser\-only parameter. The same empty field opens much more: M0149\-0119.
-  - Regress: 13 role and settings cases gave the same results on this build and at d5c30fe57 in the same batch. subscription \(118\), publication \(385\) and security\_label \(PASS\) are also the same alone. Cases that run together change each other's results, so the recorded numbers were measured one case at a time. publication 576→385 and create\_procedure 33→28 replace out\-of\-date records and are not credited to this task.
-  - TestApplyLauncherStopAllOnShutdown had been flaky since M0149\-0080e \(1 of 60 with \-race; 0 of 60 at 0eb30eb22\): it took a registered worker for a running one. It now waits for the workers to start \(400 of 400\). The product code was right.
-  Movement: yes — tap 001\_rep\_changes assertions 92/114→94/114 \(all-goopg 27→28, goopg→PG 27→28, PG→goopg 38\)
-- [x] **M0149-0080h — REPLICA IDENTITY is lost at a restart** \(S2 — lost catalog state\)
-  Kind: impl
-  Parent: M0149-0080
-  - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED\) — the owner may raise its rank.** Filed as a proven child of the selected test \(precedent 0061k / 0061m / 0080c\).
-  - Path\-to\-TAP: 001 `DELETE FROM tab\_ins WHERE a > 0` fails after the publisher restart, where both goopg\-publisher pairings stop after assertion 28 ← the replica identity survives a restart \(1 link\).
-  - Reproduced on a scratch server: pg\_class.relreplident is f after ALTER TABLE ... REPLICA IDENTITY FULL and d after a clean restart. UPDATE and DELETE on a published table without a primary key are then refused: "cannot delete from table ... because it does not have a replica identity and publishes deletes". Check that the ALTER writes the pg\_class row and that the startup reload reads it, for FULL, NOTHING and USING INDEX \(pg\_index.indisreplident\), in every database, and after a crash.
-  - 2026-12-01 \(done\): two bugs. The reload never read pg\_class.relreplident or pg\_index.indisreplident. resyncIndexHeapRow \(since 29daeb725, 2026-08-04\) removed the old pg\_index row from the session database but wrote the new one to the default database, so in any other database every index made by CREATE INDEX, unique ones included, was gone after a clean restart. Both were reproduced and are fixed. Indexes already lost have to be created again. Test: TestPort\_ReplicaIdentitySurvivesRestart \(two databases, two clean restarts, a kill\).
-  Movement: yes — tap 001\_rep\_changes assertions 94/114→112/114 \(all-goopg 28→37, goopg→PG 28→37, PG→goopg 38\)
-- [x] **M0149-0080i — a goopg publisher does not log that it skipped an empty transaction**
-  Kind: impl
-  Parent: M0149-0080
-  - Path-to-TAP: 001 assertion 29, "empty transaction is skipped" \(both goopg-publisher pairings; the only failure left, proven by the 2026-12-01 run\) ← pgoutput logs DEBUG1 "skipped replication of an empty transaction with XID: %u" \(1 link\).
-  - PG: pgoutput\_commit\_txn \(pgoutput.c:649\). Check the streamed and two-phase cases against PG, and that log\_min\_messages from the test reaches the walsender.
-  - 2026-12-01 \(done\): the missing line was a symptom: goopg sent BEGIN and COMMIT for every transaction, even with nothing published. PgOutput now sends the BEGIN with the first message that goes out \(pgoutput\_send\_begin\) and no COMMIT without one \(pgoutput\_commit\_txn\). Streamed and two-phase transactions are not held back. Under synchronous replication, the walsender sends a keepalive for a skipped transaction \(WalSndUpdateProgress\). A DELETE without an old tuple is not sent. The SQL functions use the same rule. The plugin logs to the server's logger, because log\_min\_messages does not affect a plain slog.Debug.
-  - Checked against a private PG 18.3: the LSNs of the SQL function rows match for inserts and messages, and unpublished commits take about 5 ms with a synchronous PG subscriber and 10 ms with a goopg one. No automated test covers the keepalive. Three 001 runs in a row passed 114/114. Next: close M0149-0080 \(replace the shortcut and its inventory row in one commit\).
-  Movement: yes — tap 001\_rep\_changes assertions 112/114→114/114 \(all three pairings 38/38\)
-- [x] **M0149-0081 — re-port subscription/t/004_sync.pl to the M0149 contract**
-  Kind: impl
-  Parent: none
-  Upstream: `postgres/src/test/subscription/t/004_sync.pl` — initial table synchronisation by tablesync workers.
-  Current shortcut \(audit\): `TestPort_Subscription004Sync` simulates the initial COPY as a batch of INSERT messages applied in-process. There is no tablesync worker, no `copy_data`, no `pg_subscription_rel` state waits, no unique-violation-during-sync recovery, no REFRESH and no tablesync-slot cleanup check \(\~9 upstream\). No PG 18.3 variant.
-  Likely prerequisites \(verify at start\): tablesync over libpq \(COPY from the publisher, `pg_subscription_rel` i→d→s→r states\), sync-worker error retry, tablesync slot / origin cleanup on DROP SUBSCRIPTION; overlap M0122-0014. Inventory row stays `port` until this closes.
-  - 2026-12-01 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription004SyncWire \(gated GOOPG\_TAP\_004\) has all 9 upstream assertions, in order, in three pairings. First run 13/27: all-goopg 2/9, PG→goopg 2/9, goopg→PG 9/9. Both goopg-subscriber pairings stop at the same wait \(0081a\). The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0081.
-  Movement: none — baseline 13/27; no product change
-  - 2026-12-01 \(done\): the faithful port replaced the in-process shortcut under the same name, TestPort\_Subscription004Sync, now in subscription\_004\_sync\_test.go with no gate. The old test and the three helpers only it used \(subDrive, subScanInt1, scanIntCol\) are gone. A script compared the port with the .pl first: all 52 steps are the same and in the same order. The final test passed 3 runs in a row, 9/9 in each pairing. Row S-004 names it and its pairings. It was not in expected-failures.csv.
-  Movement: none — close\-out: tap 004\_sync stays 27/27, reached by 0081b \(13/27 in the first run\)
-- [x] **M0149-0081a — pg_stat_subscription shows no subscriptions or workers**
-  Kind: impl
-  Parent: M0149-0081
-  - Path-to-TAP: 004 times out waiting for "SELECT pid IS NOT NULL FROM pg\_stat\_subscription WHERE subname = 'tap\_sub2' AND worker\_type = 'apply'" \(both goopg-subscriber pairings, after assertion 2; proven by the 2026-12-01 run\) ← pg\_stat\_subscription shows the running apply worker \(1 link\).
-  - Reproduced \(tmp/sub2-probe.sh\): two subscriptions are streaming and the view is empty. From reading the code: initdb/open.go creates the xlog.Subscribers registry, but only tests register workers in it.
-  - PG: pg\_stat\_subscription \(system\_views.sql\) is pg\_subscription LEFT JOIN pg\_stat\_get\_subscription\(NULL\) \(launcher.c\), so a subscription without a worker still has a row, with a NULL pid. worker\_type is apply, parallel apply or table synchronization; goopg has leader and tablesync. goopg declares every column as text, with empty strings for NULL. Check where the apply, table sync and parallel apply workers start and stop \(applylauncher.go, tablesync\_manager.go, the parallel apply workers\), that a worker's row goes away on every exit, the pg\_stat\_get\_subscription function, and a renamed subscription. Compare with a private PG 18.3.
-  - 2026-12-01 \(done\): the view is pg\_subscription LEFT JOIN the running workers, with PG's types, NULLs, worker\_type names and -infinity times. The server now registers its workers, with pids from the backends' sequence: each connection attempt of the apply worker \(new pid each time\), each parallel apply worker \(with its leader's pid\) and each table sync worker. All are removed on every exit. UpdateStats is UpdateWorkerStats. Compared with a private PG 18.3: the same rows, types and NULLs, with one difference, caused by M0149-0124. The -infinity times come from PG's code and a unit test.
-  Movement: yes — tap 004\_sync assertions 13/27→25/27 \(all-goopg 2→8, PG→goopg 2→8, goopg→PG 9\)
-- [x] **M0149-0081b — pg_replication_origin_status does not exist**
-  Kind: impl
-  Parent: M0149-0081
-  - Path-to-TAP: 004 assertion 9 "all replication origins have been cleaned up" \(both goopg-subscriber pairings fail with: relation "pg\_replication\_origin\_status" does not exist; proven by the 2026-12-01 run\) ← the view exists and has no rows after DROP SUBSCRIPTION \(1 link\).
-  - PG: SELECT * FROM pg\_show\_replication\_origin\_status\(\) \(system\_views.sql; origin.c\), revoked from public. Show the real origins and their progress \(local\_id, external\_id, remote\_lsn, local\_lsn\), not an empty view that would pass the test without checking anything. Port the permission checks too. Check where goopg keeps origin progress \(pg\_replication\_origin, replication\_views.go\). Related: M0149-0069a and the pg\_replication\_origin\_* functions.
-  - 2026-12-01 \(done\): transam/replorigin.go keeps PG's replication\_states in memory, and the view shows them. Starting a worker makes the entry. Commit, PREPARE, COMMIT PREPARED and ROLLBACK PREPARED records move it, and a failed apply never does. DROP SUBSCRIPTION removes it. Both of PG's permission checks are ported \(SELECT on the view, then EXECUTE on its function\). Compared with a private PG 18.3: every progress step is the same, and remote\_lsn is exactly the publisher's commit end. The only permission difference is that goopg does not record GRANT EXECUTE on a built-in function, so it still refuses. Three 004 runs in a row passed 27/27. Next: close M0149-0081 \(replace the shortcut and its inventory row in one commit\).
-  - Also fixed: after a PREPARE, DetachToDedicatedSlot left the origin on the released transaction slot, so the next transaction there, even a local one, could commit with the subscription's origin. TestDetachClearsTxnOrigin fails without the fix.
-  - Not covered: progress is lost at a restart and is not used to choose where streaming starts \(M0149-0056d, owner-gated\), and table sync origins are not shown.
-  - Regress, measured one case at a time and recorded with the runner: prepared\_xacts 65→48, replica\_identity 14→12 and cluster 242→239. The old records were out of date and no A/B was run, so these are not credited to this task. The last two had already changed when M0149-0080h measured them, but it did not record them.
-  Movement: yes — tap 004\_sync assertions 25/27→27/27 \(all three pairings 9/9\)
-- [x] **M0149-0082 — re-port subscription/t/026_stats.pl to the M0149 contract**
-  Kind: impl
-  Parent: none
-  Upstream: `postgres/src/test/subscription/t/026_stats.pl` — `pg_stat_subscription_stats` error and conflict counters and their reset.
-  Current shortcut \(audit\): `TestPort_Subscription026Stats` checks goopg's in-process `xlog.Subscribers` registry \(the `pg_stat_subscription` backing\) — not the view upstream tests. `apply_error_count`, `sync_error_count`, `confl_insert_exists`, `confl_delete_missing`, `stats_reset`, `pg_stat_reset_subscription_stats` and stats removal on DROP SUBSCRIPTION are all absent \(\~12 upstream\). No servers, no PG 18.3 variant.
-  Likely prerequisites \(verify at start\): `pg_stat_subscription_stats` counters fed by real apply/sync errors and conflicts, `pg_stat_reset_subscription_stats`, stats persistence/drop; overlap M0122-0014 and M0149-0056 \(conflict stats\). Inventory row stays `port` until this closes.
-  - 2026-12-01 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription026StatsWire \(gated GOOPG\_TAP\_026\) has every upstream assertion, in order, in three pairings. There are 13: 12 in the file, one of which runs twice. First run 15/39: all-goopg 1/13, PG→goopg 1/13 \(0082a\), goopg→PG 13/13 but not complete, because the last wait times out \(0082b\). The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0082.
-  Movement: none — baseline 15/39; no product change
-  - 2026-12-01 \(done\): the faithful port replaced the in-process shortcut under the same name, TestPort\_Subscription026Stats, in subscription\_026\_stats\_test.go with no gate. The old test and its helpers were all of subscription\_port\_test.go, so that file is gone. Nothing lost coverage: applyworker\_test.go and subscriber\_mon\_test.go still test SetStatHandle, MarkMessage and AdvanceReceivedLSN.
-  - The comparison ran both tests against recording stubs \(tmp/cmp026.py\): the .pl itself with stubbed Perl modules, and the Go body converted to Python. All 69 steps are the same and in the same order, including 13 assertions and 9 waits. It caught all five errors put into a copy of the port on purpose.
-  - The final test passed 3 runs in a row, 13/13 in each pairing. Row S-026 names it and its pairings. It was not in expected-failures.csv.
-  Movement: none — close-out: tap 026\_stats stays 39/39, reached by 0082c \(15/39 in the first run\)
-- [x] **M0149-0082a — pg_stat_subscription_stats counts nothing**
-  Kind: impl
-  Parent: M0149-0082
-  - Path-to-TAP: 026 times out waiting for sync\_error\_count > 0 \(both goopg-subscriber pairings, after assertion 1; proven by the 2026-12-01 run\) ← a failed table copy counts in pg\_stat\_subscription\_stats \(1 link\).
-  - The failed copy is logged, but registerStatSubscriptionStatsView \(initdb/replication\_views.go\) returns a constant 0 for every counter. PG: pgstat\_subscription.c keeps an entry for each subscription, created by CREATE SUBSCRIPTION and dropped by DROP SUBSCRIPTION. Callers: start\_table\_sync, start\_apply and DisableSubscriptionAndExit \(errors\), and ReportApplyConflict \(conflicts\). Check all seven conflict counters, when PG makes pending counts visible, and whether they survive a clean restart and are discarded after a crash. Compare with a private PG 18.3.
-  - Do not let assertions 12 and 13 pass without checking anything: pg\_stat\_have\_stats\('subscription', ...\) always returns false \(haveStats, pgstat\_file.go\). It must be true before the drop, and a test must check that. The run has not reached pg\_stat\_reset\_subscription\_stats; file it as its own task only if a run proves it is a blocker.
-  - 2026-12-01 \(done\): executor/pgstat\_subscription.go keeps an entry per subscription, made by CREATE and removed by DROP. A late report cannot bring a dropped entry back. Table sync errors, apply errors and all seven conflict types are counted at PG's call points. Entries use PG's 80-byte layout in pgstat.stat: a clean restart keeps them and a crash discards them. pg\_stat\_have\_stats is true until the drop, with tests, so assertions 12 and 13 check something. stats\_reset is NULL until a reset.
-  - Compared with a private PG 18.3 over 20 steps \(tmp/substats-probe.sh\): the same counters changed in every step \(which ones, not by how much\). The comparison corrected one assumption: PG counts an apply error when a walsender shuts down, because walrcv\_endstreaming fails after the bare CommandComplete. The receive loop now handles every received frame before it looks at a closed connection; it used to choose at random.
-  - The loop that did this work was cut off after its gates, before the commit. The next loop found the staged code identical to the stamped code \(code\_tree 9239c7f1\), reran 026 on it, ran 015 and committed.
-  Movement: yes — tap 026\_stats assertions 15/39→19/39 \(all-goopg 1→3, PG→goopg 1→3, goopg→PG 13, not complete\)
-- [x] **M0149-0082b — pg_replication_slots.active_pid is never NULL and never a pid**
-  Kind: impl
-  Parent: M0149-0082
-  - Path-to-TAP: 026 times out after assertion 13, waiting for a slot with active\_pid IS NULL \(goopg→PG; proven by the 2026-12-01 run\) ← active\_pid is NULL for an inactive slot \(1 link\).
-  - Reproduced \(tmp/slot-probe.sh\): active becomes false within 2 seconds and the slot can be dropped, but active\_pid is always an empty text value, even while walsender 8 is streaming. PG \(pg\_get\_replication\_slots, slotfuncs.c\): int4, the owner's pid while the slot is in use, otherwise NULL. Slots.SetActive records no pid. Set it wherever a slot is acquired \(logical and physical walsenders, the SQL functions\) and clear it on every release. Check the messages that name the pid, such as "replication slot ... is active for PID ...", and compare with a private PG 18.3. Other columns of the view are also text; file those separately if they matter.
-  - 2026-12-01 \(done\): Slots.Acquire\(name, pid\) and Release\(name, pid\) replace SetActive, and the pid is the only record that a slot is in use, as in PG. It is not saved, so every slot is free after a restart. Logical and physical walsenders hold the slot while they stream. pg\_logical\_slot\_get\_binary\_changes and its peek variant now hold it for the whole call \(they only checked it before\) and free it on every exit. active\_pid is int4, or NULL for a free slot. Every refusal says "replication slot ... is active for PID ...", without a statement position.
-  - The subscriber decided whether to retry by matching the old message text, so the new text would have stopped its retries. It never matched a PG publisher's message. It now matches SQLSTATE 55006 in a START\_REPLICATION rejection, so it retries with both.
-  - Compared with a private PG 18.3 \(tmp/slotpid-probe.sh\): the same columns, type, pids \(joined to pg\_stat\_replication\), messages and SQLSTATEs while idle, streaming, after kill -9 of both clients, and after SQL decoding. Two SQL decoding SQLSTATEs were corrected from it and from the source \(odd option count 0A000, physical slot 55000\). Two differences remain \(ledger\): ALTER\_REPLICATION\_SLOT does not wait for the holder, and pg\_drop\_replication\_slot returns NULL instead of void.
-  - Movement detail: the goopg→PG pairing already had 13/13, so the count cannot change. It now also passes the final active\_pid wait and completes \(1 run\).
-  - Ports: 93 passed, 6 skipped behind their own gates, 0 failed. The first batch hit its 58-minute limit 36 seconds into 029 because it was too large, so the last 8 ran separately. 015 passed, but its goopg→PG pairing took 447 s \(407 s for 0082a, 291–315 s before\): the cause is not known, so keep watching it. The race run failed only on M0149-0112, and the changed files are not in its trace.
-  - The loop that did this work was cut off after its gates and records, before the commit. The next loop found the staged code unchanged \(code\_tree 1e1168bc, the same as all three required stamps\) and committed it.
-  Movement: none — 026\_stats stays 19/39; the goopg→PG pairing \(13/13\) now completes
-- [x] **M0149-0082c — pg_stat_reset_subscription_stats does not exist**
-  Kind: impl
-  Parent: M0149-0082
-  - Path-to-TAP: 026 stops after assertion 3 in both goopg-subscriber pairings with: function pg\_stat\_reset\_subscription\_stats does not exist \(proven by the 2026-12-01 run\) ← the function resets the statistics and sets stats\_reset \(1 link\).
-  - PG \(pgstatfuncs.c\): NULL resets every subscription; OID 0 is ERROR 22023 "invalid subscription OID 0"; EXECUTE is revoked from PUBLIC \(system\_functions.sql\). Check what PG does for an OID without an entry, and after a crash, when entries are missing. optimizer/planner.go already lists the name. The test also compares stats\_reset with a timestamptz text value, and system view times are stored as text \(ledger row for M0149-0081a\), so check that the comparison is right. Compare with a private PG 18.3.
-  - 2026-12-01 \(done\): an OID resets one entry and NULL resets them all, with the same reset time. A reset zeroes the counters and sets stats\_reset; it never makes an entry \(an unknown OID, or after a crash\), and a rollback does not undo it. OID 0 is 22023. EXECUTE, revoked from PUBLIC, is checked before the argument is evaluated, for SET ROLE and for a direct login \(so M0149-0119 does not affect this function\). The check is now shared with pg\_replication\_origin\_status \(checkRevokedFunctionExecute\).
-  - Compared with a private PG 18.3 \(tmp/subreset-probe.sh\): the same resets, NULLs, errors and permissions, the same comparisons of stats\_reset with a timestamptz in two other time zones, and the same state after a clean restart and after a crash. The differences that remain are in the ledger.
-  - 026 passed 39/39 in all three pairings \(1 run\), with no further blocker. Next: close M0149-0082 \(compare the port with the .pl by script, 3 runs in a row, then replace the shortcut and its inventory row in one commit\).
-  - Ports: 9 related ports passed \(001, 004, 027, 029\_on\_error, 030, 035, 100, recovery 029 and TestPort\_ReplicationOriginStatus, which now also covers the reset\). 015 and 022 were not run. The change adds only a reset function and moves one permission check.
-  - A/B for the regress case, same runner, one case at a time: the previous commit \(c335ad106\) measures 118 and this one 107. The 11 lines that now match are exactly the output of the reset function. The stats case is unchanged \(234\).
-  - The loop that did this work was cut off after its gates. The next loop found the staged code unchanged \(code\_tree f9d89af9, the same as all three required stamps\), ran the ports and the A/B, recorded the count and committed.
-  Movement: yes — tap 026\_stats assertions 19/39→39/39 \(all three pairings 13/13\); regress subscription 118→107
-- [!] **M0149-0083 — re-port recovery/t/038_save_logical_slots_shutdown.pl to the M0149 contract**
-  Kind: impl
-  Parent: none
-  - > **[!] blocked-on owner: the stop rule \(2026-12-01\).** Banner item 10: "`Movement: none` twice in a row on one lineage = stop that lineage". M0149-0125 and M0149-0083b were both `none`, one after the other: the count was already 6/6 \(reached by 0083a\). Neither was a detour. 0125 fixed a proven PG-node failure under contract C2, and 0083b fixed a proven intermittent failure of assertion 2. Neither can change the count, and the rule has no exception, so 0083b was not relabelled.
-  - OWNER DECISION NEEDED: may the close-out go ahead? No product work is known to remain. 038 passed 20 of 20 runs \(60 of 60 pairing runs at 2/2\). All children are closed. Left to do: compare the port with the .pl by running both against stubs, run the final test 3 times in a row, and replace the shortcut and row R-038 in one commit. Its Movement will also be `none`, as every close-out's is. Until then the old test and its row stay as they are \(re-port rule 2\), and the faithful port stays gated by GOOPG\_TAP\_038.
-  Upstream: `postgres/src/test/recovery/t/038_save_logical_slots_shutdown.pl` — logical slots flushed at the shutdown checkpoint; `confirmed_flush_lsn` equals the latest checkpoint location.
-  Current shortcut \(audit\): `TestPort_Recovery038SaveLogicalSlots` creates a logical slot offline through the Go API and only checks that it survives a restart. Upstream's publisher + subscriber setup and the comparison of `confirmed_flush_lsn` with `pg_controldata`'s "Latest checkpoint location" are dropped. The func comment claims JSON slot files \(stale: `slots_pg.go` writes PG's 200-byte `ReplicationSlotOnDisk` plus a 64-byte goopg NameData extension — verify that extension against C2\). No PG 18.3 variant.
-  Likely prerequisites \(verify at start\): wire subscription \(Tier 7\), shutdown-checkpoint slot flush \(`CheckPointReplicationSlots` with `is_shutdown`\), PG 18.3 `pg_controldata` on the goopg data dir, a slot state file byte-identical to PG's. Inventory row stays `port` until this closes.
-  - 2026-12-01 \(started\): audit confirmed; the shortcut starts a server but makes its slot offline through the Go API, never compares the two positions, and has no subscriber. TestPort\_Recovery038SaveLogicalSlotsWire \(gated GOOPG\_TAP\_038\) makes both upstream assertions, in order, in three pairings, on durable nodes, and reads the control file with PG's pg\_controldata. First run 4/6: PG→goopg 2/2, all-goopg and goopg→PG 1/2 each. Both stop at the same wait \(0083a\). Assertion 2 has not run with a goopg publisher, so whether the slot is flushed at the right position is not known. The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0083.
-  - The slot state file check that this task asks for found two goopg defects that no 038 assertion covers: M0149-0125 \(file format\) and M0149-0126 \(S2\). Both are filed, not worked. OWNER DECISION NEEDED: can 0083 close while 0125 is open? C2 names this file. \(2026-12-01: answered by the rules, see 0125: no, so 0125 became a child of 0083.\)
-  Movement: none — baseline 4/6; no product change
-- [x] **M0149-0083a — the walsender does not log where logical decoding starts**
-  Kind: impl
-  Parent: M0149-0083
-  - Path-to-TAP: 038 times out after assertion 1, waiting for "Streaming transactions committing after X/X, reading WAL from X/X." in the restarted publisher's log \(all-goopg and goopg→PG; proven by the 2026-12-01 run\) ← the publisher logs it \(1 link\).
-  - PG \(CreateDecodingContext, logical.c\): LOG 'starting logical decoding for slot "%s"' with that text as its DETAIL, where X/X are the slot's confirmed\_flush and restart\_lsn. No goopg file contains the text. Log the slot's real values at the point where PG does, for walsenders and for the SQL decoding functions, through cfg.Logger \(plain slog calls never reach the log\). Assertion 2 compares this value with the control file, so the values must be the ones decoding really uses. Compare with a private PG 18.3. File a wrong confirmed\_flush position as its own task only if the next run proves it.
-  - 2026-12-01 \(done\): logDecodingStart logs PG's message and DETAIL as the last step before decoding, for logical walsenders and the SQL decoding functions, with the slot's confirmed\_flush and restart\_lsn. The caller holds the slot, so they cannot change. A start refused because of its options logs nothing. The walsender also logs "X/X has been already streamed, forwarding to X/X" \(same PG function\).
-  - The message would have been false for the SQL functions. They never set the decoding start point, so when restart\_lsn was behind confirmed\_flush they returned transactions that had already been confirmed. They now set it, as the walsender does.
-  - Compared with a private PG 18.3 \(tmp/decstart-probe.sh\): the same log text, positions and timing, and the same row counts, except for one older bug, which is also there on 41da664ac: M0149-0127 \(S2, filed, not worked\). TestSQLDecodingStart fails without the start point fix.
-  - 038 passed 6/6 \(1 run\). Assertion 2 ran with a goopg publisher for the first time and passed, so the shutdown checkpoint saves the right position and no new blocker appeared. Next: close M0149-0083, after the owner's decision about M0149-0125.
-  - Ports: 50 passed, 0 failed; 1 skip, the gated 038 port \(run separately\). 015 and the other recovery ports were not run. The race run failed only on M0149-0112, and the changed code is not in its trace.
-  Movement: yes — tap 038\_save\_logical\_slots\_shutdown assertions 4/6→6/6 \(all three pairings 2/2\)
-- [x] **M0149-0125 — the state file of a logical slot is not in PG's format** \(filed 2026-12-01 by M0149-0083; breaks contract C2, reproduced; nearby, not worked\)
-  Kind: impl
-  Parent: M0149-0083
-  - 2026-12-01: moved under M0149-0083 as its child. No owner decision was needed, because the milestone's rules already answer the question: a task stays open until the contract holds for everything its test exercises \(038 is about saving these files, and C2 names them\), every PG-incompatible feature is a child \(task model 3\), and 0083 lists "a slot state file byte-identical to PG's" as a prerequisite. The banner makes pg\_replslot part of the pass condition.
-  - Path-to-TAP: 038 under contract C2 ← PG 18.3 can use the slot files that goopg saves at shutdown \(1 link; proven by a PG node: started on a copy of goopg's data directory, it shows every logical slot as physical and fails with "cannot use physical replication slot for logical decoding", tmp/slotpg-probe.sh\).
-  - Reproduced on 918849a14 \(tmp/slotfile-probe.sh, against a private PG 18.3\). \(1\) goopg writes database OID 0 for every logical slot; PG writes the database's OID \(5 for postgres\). PG calls a slot physical when that OID is 0 \(SlotIsPhysical, slot.h\), so a PG server started on goopg's data directory should treat them as physical; that was not run. \(2\) A slot made with CREATE\_REPLICATION\_SLOT has 264 bytes: goopg adds the database name after PG's 200. PG's loader reads only the fixed part and its length.
-  - First step: set DatabaseOID when the slot is created and drop the extra bytes, taking the name from the OID. Decide the kind from the OID, as PG does, and handle state files that older builds wrote. Then start PG 18.3 on a goopg data directory that has a logical slot, and the reverse.
-  - 2026-12-01 \(done\): the state file of every slot is PG's 200 bytes. A logical slot stores its database's pg\_database.oid \(1 for template1, not its namespace OID\), and the kind is read from it, as in PG. The view's datoid and database come from the OID, so a renamed database shows its new name. SQL-created slots use the same path and save their plugin \(this fixes the cause of M0149-0126\); Create now makes only physical slots. Files from older builds are converted once at startup, before anything can save a slot. A slot whose database is gone is kept and logged.
-  - CREATE\_REPLICATION\_SLOT ... LOGICAL on a connection without a database is now refused with 55000 "logical decoding requires a database connection" \(CheckLogicalDecodingRequirements\); goopg used to make the slot in postgres. Four wire tests relied on that and now connect to a database.
-  - Compared with a private PG 18.3 \(tmp/slotdb-probe.sh: files, view, rename, restart\): the same, except that a renamed database gets its old name back after a restart \(M0149-0128, filed\). PG 18.3 on a copy of goopg's data directory now shows the slots as logical and decodes them without an error, but returns none of goopg's changes, because goopg logs no RUNNING\_XACTS record when it creates a slot \(M0149-0129, filed\). TestPort\_LogicalSlotFilesOnPG checks the slots, not what PG returns, and says so; it fails with the old format.
-  - Not done: starting goopg on a PG data directory that has a logical slot.
-  - Ports: 64 of 65 that ran passed \(49 logical, 15 recovery and client ports; PgRecvlogical030 skipped\). 022 pg18-B-goopg-A-C failed: see M0149-0069a. 038 failed once: see M0149-0083b. 015 was not run. The race run failed only on M0149-0112. Regress database 0 and subscription 107, both unchanged.
-  Movement: none — file format under contract C2; no 038 assertion reads it
-- [x] **M0149-0083b — a confirmation during shutdown is saved after the shutdown checkpoint**
-  Kind: impl
-  Parent: M0149-0083
-  - Path-to-TAP: 038 assertion 2 \(all-goopg, intermittent\) ← at shutdown, the saved confirmed\_flush is the one from before the shutdown checkpoint record \(1 link; proven by the failing assertion on 2026-12-01: got 0/2000708, want 0/2000690\).
-  - 0/2000708 is the end of the shutdown checkpoint record. It failed in 1 of 10 all-goopg runs \(one with M0149-0083a, the failure, then 8 repeats that passed\); goopg→PG passed all 10. The code involved was not changed by M0149-0125, but no A/B was run. This corrects the M0149-0083a note that the saved position is right: that was one run.
-  - Cause, from reading the code \(not proven by a trace\): goopg saves a slot on every confirmation \(AdvanceLogicalFeedback writes the file\), so when the subscriber confirms the shutdown checkpoint record before the connection closes, that position reaches the disk. PG \(LogicalConfirmReceivedLocation\) changes only memory unless restart\_lsn or xmin moves, and saves a dirty slot at a checkpoint. CheckPointReplicationSlots\(is\_shutdown\), in CheckPointGuts, runs before the checkpoint record is written, and nothing saves the slot afterwards.
-  - First step: log each slot save with its LSN during shutdown, and reproduce. Then port PG's rules: the dirty flag, last\_saved\_confirmed\_flush, and the save at each checkpoint. Check crash behaviour: after a crash, PG can send already confirmed changes again, and the subscriber's origin skips them, but goopg's origins are lost at a restart \(M0149-0056d, owner-gated\). So saving less often could make a goopg subscriber apply changes twice after a publisher crash: prove that it does not. Repeat 038 at least 20 times.
-  - 2026-12-01 \(cause proven\): a temporary 1-second delay between the shutdown checkpoint and the end of the walsenders made assertion 2 fail in 6 of 6 pairing runs \(all-goopg and goopg→PG, 3 each\), always with got 0/2000708, want 0/2000690. So goopg→PG has the bug too. With the fix and the same delay, 6 of 6 passed. The delay was removed.
-  - 2026-12-01 \(done\): before the shutdown checkpoint writes its record, it gives the slots that record's position \(SetShutdownSlotsFn, Slots.LimitSavedLSNs\). From then on, a logical slot is never saved with confirmed\_flush or restart\_lsn past it. Values in memory are not limited. Online checkpoints set no limit. TestShutdownCheckpointLimitsSavedSlots also checks that the limit is set before the record is written, and fails without the limit.
-  - This is NOT PG's mechanism. PG saves slots at checkpoints and keeps later confirmations in memory \(dirty flag, last\_saved\_confirmed\_flush\). Porting that now would be unsafe: a new goopg apply worker starts from position 0 \(applylauncher.go\), so only the publisher's saved position stops it from applying a transaction again. After a publisher crash and a subscriber restart, a lost confirmation could cause a second apply. This comes from reading the code; no crash test was run, because the saves were not made less frequent. The full port needs M0149-0056d first \(ledger\). Nothing decodable follows the limit, so it loses no transaction's confirmation.
-  - 038 then passed 20 of 20 runs with no delay: all 60 pairing runs were 2/2. Before the fix, all-goopg failed 1 of 10. Next: close M0149-0083.
-  - Ports: 51 passed \(022 included\), 0 failed, 1 skip \(the gated 038, run separately\). 015 and the other recovery ports were not run. xlog passed with -race; replication failed only on M0149-0112, and the changed files are not in its trace.
-  - The loop that did this work was cut off after its gates, before the records. The next loop found the staged code unchanged \(code\_tree 7263ba2f, the same as all three required stamps\) and committed it.
-  Movement: none — stability: tap 038\_save\_logical\_slots\_shutdown stays 6/6, now 20 of 20 runs \(before: 1 of 10 all-goopg runs failed\)
-- [ ] **M0149-0078 — re-port recovery/t/019_replslot_limit.pl to the M0149 contract**
-  Kind: impl
-  Parent: none
-  Upstream: `postgres/src/test/recovery/t/019_replslot_limit.pl` — `max_slot_wal_keep_size` WAL retention, `wal_status` / `safe_wal_size`, and slot invalidation.
-  Current shortcut \(audit\): `TestPort_Recovery019ReplslotLimit` creates two slots offline through the Go API \(`xlog.OpenSlots`\) and checks only that they are listed after start \(2 of \~24 upstream assertions\). Missing: no standby, no `max_slot_wal_keep_size`, no `wal_status` reserved/extended/unreserved/lost transitions, no `safe_wal_size`, no "invalidating obsolete replication slot" log, no walsender STOP/CONT termination case. No PG 18.3 variant.
-  Likely prerequisites \(verify at start\): `max_slot_wal_keep_size` retention and checkpoint-time invalidation \(`InvalidateObsoleteReplicationSlots`\) with PG log texts, `pg_replication_slots.wal_status` / `safe_wal_size`, standby on a slot, walsender termination on invalidation; wire subscription \(Tier 7\) for its `CREATE SUBSCRIPTION` / `wait_for_subscription_sync` steps. It `kill`s \(STOP/CONT\) the walsender and walreceiver pids read from `pg_stat_activity`: never `kill()` a synthetic goopg pid — without a faithful equivalent this needs the process-model escalation `[!] blocked-on owner: architecture`. Inventory row stays `port` until this closes.
-  - 2026-12-01 \(started\): audit confirmed, except that upstream makes 26 assertions, not ~24: 16 is, 6 ok, 2 like, and the is in validate\_slot\_inactive\_since, which runs twice. TestPort\_Recovery019ReplslotLimitWire \(gated GOOPG\_TAP\_019\) has 24 of them, in order, in three pairings on durable goopg nodes. The other two \(19 and 20\) come after the SIGSTOP step, which is not ported \(0078g\). Each section with its own servers is a subtest. First run 28/78: all-goopg 3/26, goopg primary→PG standby 3/26, PG primary→goopg standby 22/26. The checkpoint section passes in all three.
-  - With a goopg primary, the limit section stops at assertion 9, so slot invalidation, its messages and the "checkpoint complete: " text have not run; more blockers may appear there. The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0078.
-  Movement: none — baseline 28/78; no product change
-- [x] **M0149-0078a — a new physical slot reserves WAL at once**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 assertion 1 \(both goopg-primary pairings: got f|f|f, want t|t|t\) ← a slot made without immediately\_reserve has NULL restart\_lsn, wal\_status and safe\_wal\_size \(1 link, proven by the 2026-12-01 run\).
-  - evalPgCreatePhysicalReplicationSlot always sets restart\_lsn \(its comment says so\). PG \(create\_physical\_replication\_slot, slotfuncs.c; CreateReplicationSlot, walsender.c\) reserves WAL only with immediately\_reserve or RESERVE\_WAL; otherwise the first standby reply sets restart\_lsn. Port it for SQL and the replication command. restart\_lsn 0 must not count in MinRestartLSN \(WAL retention\) or InvalidateLagging, and must show as NULL. safe\_wal\_size is NULL here because max\_slot\_wal\_keep\_size is -1, and shares its column with 0078b. Compare with a private PG 18.3.
-  - 2026-12-02 \(done\): a physical slot reserves WAL only with immediately\_reserve \(SQL\) or RESERVE\_WAL \(wire: the legacy keyword, \(RESERVE\_WAL\) and \(RESERVE\_WAL true|false\)\); otherwise restart\_lsn stays 0 until the first standby reply. MinRestartLSN, InvalidateLagging and the lag warning skip restart\_lsn 0. Before this, one slot at 0 would have made MinRestartLSN return 0, which the WAL removal reads as no slot: it could have removed WAL that another slot needs.
-  - The view shows NULL restart\_lsn and wal\_status for such a slot, NULL confirmed\_flush\_lsn for every physical slot, and NULL safe\_wal\_size while the live max\_slot\_wal\_keep\_size is negative \(Slots.SetMaxWALKeepSizeMB, set at startup and on every reload by applyCheckpointGUCs\). The wire reply's consistent\_point is 0/0 for a physical slot, and a bad boolean says 'reserve\_wal requires a Boolean value'.
-  - tmp/unres-probe.sh: goopg and a private PG 18.3 give the same output at every step \(SQL and wire creation, READ\_REPLICATION\_SLOT, advance, restart, WAL kept beside unreserved slots, 1MB limit, first client use\). Before: 9 lines differed.
-  - Tests: slots\_unreserved\_test.go, slot\_reserve\_wal\_test.go, TestPort\_PhysicalSlotReservesOnlyOnRequest \(goopg and PG 18.3, with a reload and a restart\); TestReplicationReadReplicationSlot now asks for RESERVE\_WAL, as PG needs. 12 of 12 mutations caught; the WAL-removal one was missed by the first test, because map order hid it half the time; the test now loops, and catches it 10 of 10.
-  - 019: 28 -> 36 of 78. Both goopg-primary pairings 3 -> 7 \(assertions 1 to 4 now pass\), PG primary 22. 2 to 4 are genuine: no limit is set there, so NULL is PG's answer; wal\_status is still always reserved \(0078b\).
-  - Ports: 019 shortcut, 001 \(both\), 013, 038 shortcut, 047, basebackup 010 \(6\), receivewal 020, the SlotConfirmedFlush interop and the five e2e standby and failover tests pass. Race: xlog clean; replication fails only on M0149-0112 \(HEAD 2 of 6 runs, this change 3 of 6\).
-  Movement: yes — tap 019\_replslot\_limit assertions 28/78→36/78
-- [x] **M0149-0078b — wal_status is only reserved or lost, and safe_wal_size is always an empty text value**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 assertions 2, 3, 4, 7 and 8 fail, and the limit section stops at assertion 9 with "operator <= has incompatible operand types text and int8" \(both goopg-primary pairings\) ← wal\_status and safe\_wal\_size as in PG \(1 link, proven by the 2026-12-01 run\).
-  - PG: GetWALAvailability \(xlog.c\) and pg\_get\_replication\_slots \(slotfuncs.c\): reserved, extended, unreserved and lost from max\_wal\_size, wal\_keep\_size, max\_slot\_wal\_keep\_size and the oldest segment on disk. safe\_wal\_size is int8, or NULL when the slot is lost or max\_slot\_wal\_keep\_size is -1. slotWalStatus looks only at Invalidated. Use the settings that are in force, so a reload counts \(main.go sets MaxSlotKeepBytes when it starts\). Compare with a private PG 18.3. File a blocker after assertion 9 only once a run proves it.
-  - 2026-12-02 \(after 0078a\): assertions 2 to 4 pass now; 7 and 8 still fail and the section still stops at 9. safe\_wal\_size is NULL while the limit is negative and still '' \(text\) under a limit. Slots.MaxWALKeepSizeMB holds the live limit for the view; the WAL retention still uses the limit read at startup \(MaxSlotKeepBytes\), so a reload does not reach it.
-  - 2026-12-02 \(done\): ported GetWALAvailability, KeepLogSeg and XLogMBVarToSegs \(xlog.c\) and the safe\_wal\_size arithmetic of pg\_get\_replication\_slots \(slotfuncs.c\) to xlog/walavail.go. wal\_status is now reserved, extended, unreserved or lost, from max\_wal\_size, wal\_keep\_size, max\_slot\_wal\_keep\_size, the slots' oldest restart\_lsn and the last removed segment \(Writer.LastRemovedSegNo, set before each segment is removed or recycled\). safe\_wal\_size is int8, NULL when the slot is lost or the limit is -1.
-  - The invalidation is PG's too: InvalidateWALRemoved drops each slot whose restart\_lsn is before the oldest kept segment, as KeepLogSeg computes it, and clears its restart\_lsn \(InvalidateObsoleteReplicationSlots, RS\_INVAL\_WAL\_REMOVED\). It replaces InvalidateLagging, which compared bytes and so invalidated a slot exactly at the limit, where PG still keeps it. The retainer reads the live settings \(Slots.KeepSettings, set at start and on every reload\), so a reload now reaches the WAL removal.
-  - tmp/avail-probe.sh: goopg and a private PG 18.3 \(1MB segments\) give the same wal\_status at every step: reserved, reserved after a reload, extended, unreserved, lost after CHECKPOINT. safe\_wal\_size differs by 176 bytes, goopg's write position inside the segment. The only other difference is the missing invalidation\_reason column \(ledger\).
-  - Tests: walavail\_test.go, TestRetainInvalidatesByWholeSegments \(at the limit, one segment past, kept by wal\_keep\_size, no limit\), TestSlotsInvalidateWALRemoved, replication\_slots\_walavail\_test.go \(the view on a real writer\), TestPort\_SlotWALAvailability \(goopg and PG 18.3, 3 of 3 runs\). Two mutations were missed at first \(the column type and the view's last removed segment\); a pg\_typeof check and the real-writer test now catch them. A small-segment divide by zero in applyWalKeepSize was fixed on the way.
-  - It also fixes a race that 0078a exposed in TestPort\_PgReceivewal020: pg\_receivewal's slot has no restart\_lsn now, so it streams from the current position, and the drop that follows the kill lost the race with the walsender's exit \(HEAD failed 6 of 6, d384e524f passed 6 of 6\). The slot is free about 5 ms after the kill, as in PG, which frees it at walsender exit. Upstream never races this because pg\_receivewal exits by itself at --endpos. The test now waits for active = f before the drop \(5 of 5\).
-  - 019: 36 -> 45 of 78. all-goopg 7 -> 11, goopg primary->PG standby 7 -> 12, PG primary 22. Both goopg-primary pairings now reach 14. The blockers it proved are 0078h to 0078l below.
-  - Ports: slot, retention and basebackup ports pass, and also 004, 025, 026 and 043. Race: xlog clean; replication fails only on M0149-0112.
-  Movement: yes — tap 019\_replslot\_limit assertions 36/78→45/78
-- [x] **M0149-0078h — no "invalidating obsolete replication slot" log**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 assertion 11 \(both goopg-primary pairings: not logged\) ← the checkpoint that invalidates a slot logs PG's message \(1 link, proven by the 2026-12-02 run after 0078b\).
-  - PG \(ReportSlotInvalidation, slot.c\): LOG invalidating obsolete replication slot "rep1", with a DETAIL for the cause \(The slot's restart\_lsn %X/%X exceeds the limit by %llu bytes.\) and a HINT \(You might need to increase "max\_slot\_wal\_keep\_size".\). If an active walsender held the slot, PG first logs terminating process %d to release replication slot "rep1" \(0078l\). Compare the log lines with a private PG 18.3.
-  - 2026-12-02 \(done\): the checkpoint that invalidates a slot now logs ReportSlotInvalidation's LOG: invalidating obsolete replication slot "rep1", with DETAIL The slot's restart\_lsn %X/%X exceeds the limit by N bytes \(byte for 1\) and HINT You might need to increase "max\_slot\_wal\_keep\_size". N is the distance from the old restart\_lsn to the first byte the checkpoint keeps, as in PG. InvalidateWALRemoved now returns each slot with its old restart\_lsn. The goopg-only WARN "replication slot invalidated by retention" is gone; the summary line stays.
-  - tmp/avail-probe.sh: goopg and a private PG 18.3 print the same three lines \(slog's detail and hint attributes, rendered as DETAIL and HINT by tapnode\). The byte counts differ only because the PG cluster starts at a later segment; both equal the distance to the first kept segment.
-  - Tests: TestRetainInvalidatesByWholeSegments now checks the LOG, DETAIL and HINT \(and that nothing is logged when no slot is invalidated\); TestLogSlotInvalidationText checks the LSN format and the singular. 4 of 4 mutations caught.
-  - 019 \(limit sections only, both goopg-primary pairings\): goopg primary->PG standby passes 11 now \(11 -> 12 of 26\). all-goopg still fails 11, for another reason: its slot is invalidated at the "stability" CHECKPOINT before logstart \(checkpoint\_lsn 23068713, segment 22\), so the message is logged, but too early. With a PG standby the same slot had restart\_lsn 0/1600000 there and was invalidated only at the last CHECKPOINT. Filed as 0078n.
-  - Not rerun: the other 019 sections and the PG primary pairing, which this change cannot reach \(a goopg primary's checkpoint only\). Race: xlog clean.
-  Movement: yes — tap 019\_replslot\_limit assertions 45/78→46/78
-- [x] **M0149-0078i — no "checkpoint complete: " log line**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 assertion 13 \(both goopg-primary pairings: not logged\) ← a checkpoint logs PG's "checkpoint complete: " line \(1 link, proven by the 2026-12-02 run after 0078b\).
-  - PG logs it when log\_checkpoints is on \(the PG 18 default\), from LogCheckpointEnd \(xlog.c\), with the buffers, WAL file and timing fields. Check the "checkpoint starting: " line and the restartpoint lines too. Compare with a private PG 18.3.
-  - 2026-12-02 \(done\): ported LogCheckpointStart and LogCheckpointEnd \(xlog.c\) for checkpoints. "checkpoint starting:" lists the request flags in PG's order: the CHECKPOINT command logs immediate force wait, shutdown logs shutdown immediate, end of recovery logs end-of-recovery immediate wait, the timeout logs time, max\_wal\_size logs wal and a request logs force. "checkpoint complete:" has PG's text and fields: buffers written \(the pool's checkpoint write counter, as a delta\) and their share of NBuffers, removed and recycled WAL files \(SlotAwareRetainer.LastRetainCounts\), write, sync and total times, distance and estimate in kB, lsn and redo lsn. Both lines follow log\_checkpoints, at start and on every reload; before, goopg logged its own "checkpoint start" and "checkpoint complete" lines whatever the setting.
-  - tmp/ckptlog-probe.sh: goopg and a private PG 18.3 print the same lines, field for field. lsn and redo lsn equal pg\_control\_checkpoint\(\), and log\_checkpoints = off silences both servers. Zero in goopg, nonzero in PG: SLRU buffers, WAL files added, sync files, longest and average \(ledger\). Restartpoints still log goopg's own lines \(ledger\).
-  - Tests: checkpoint\_log\_test.go \(the flags, the text, and a real checkpoint with a counting pool and retainer, then log\_checkpoints = off\). 6 of 6 mutations caught.
-  - 019 limit sections: assertion 13 passes in both goopg-primary pairings now \(all-goopg 10 -> 11, goopg primary->PG standby 12 -> 13\). Both still stop at 14 \(0078j\).
-  Movement: yes — tap 019\_replslot\_limit assertions 46/78→48/78
-- [x] **M0149-0078j — pg_create_physical_replication_slot returns text, not a record**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 stops at assertion 14 \(both goopg-primary pairings\): SELECT pg\_walfile\_name\(lsn\) FROM pg\_create\_physical\_replication\_slot\('s2', true\) has no column lsn ← the function returns the record \(slot\_name name, lsn pg\_lsn\) as in PG \(1 link, proven by the 2026-12-02 run after 0078b\).
-  - Check the other slot functions that return records \(pg\_create\_logical\_replication\_slot, pg\_replication\_slot\_advance, pg\_copy\_\*\) in the FROM clause and in the select list. Compare with a private PG 18.3.
-  - 2026-12-02 \(done\): the cause was narrower than the title. In FROM, the planner already scanned the function as a record \(planRecordFuncScan, M0149-0060\), so SELECT \* worked; but the analyzer, which resolves column names first, has its own table of function result columns, and the two slot-creation functions were missing from it. So any named column \(lsn, slot\_name, an alias list\) failed with "column does not exist". Both are now in the analyzer table, with PG's names and types \(slot\_name name, lsn pg\_lsn\).
-  - tmp/rec-probe.sh: goopg and a private PG 18.3 now agree on the FROM forms: 019's own query, named columns, IS NULL on lsn, pg\_typeof, the logical function. Still different, not on 019's path: in the select list the function is typed unknown, not record, so \(f\(\)\).lsn fails \(already ledgered, row of 2026-08-10\); pg\_copy\_physical\_replication\_slot and pg\_copy\_logical\_replication\_slot are refused in FROM \(ledger\).
-  - Test: TestPort\_PhysicalSlotReservesOnlyOnRequest \(goopg and PG 18.3\) now also checks named and typed columns, 019's pg\_walfile\_name\(lsn\) and an alias list. It fails when the analyzer entry is removed.
-  - 019 limit sections: assertion 14 passes in both goopg-primary pairings \(all-goopg 11 -> 12, goopg primary->PG standby 13 -> 14\). Both now reach 15 and fail it: filed as 0078o.
-  Movement: yes — tap 019\_replslot\_limit assertions 48/78→50/78
-- [x] **M0149-0078k — the volume checkpoint fires one segment early**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 assertion 12 \(all-goopg only: got rep1\|f\|f\|lost\|, want rep1\|f\|t\|lost\|\) ← no checkpoint runs while max\_wal\_size is 40MB \(1 link; the early trigger is proven from the code, its effect on 12 is not yet: check with 0078l\).
-  - PG \(XLogCheckpointNeeded, xlog.c\) checks in XLogWrite, on a finished segment, openLogSegNo >= redoSeg + CheckPointSegments - 1, with CheckPointSegments = max\_wal\_size in segments / \(1 + checkpoint\_completion\_target\). goopg's volumeTriggerFires \(checkpointer.go\) fires one segment earlier when CheckPointSegments >= 2. Compare when a checkpoint starts with a private PG 18.3.
-  - Done 2026-12-02: the link is proven. An instrumented all-goopg run logged a "checkpoint starting: wal" at segment 22, as soon as the redo segment 21 was finished; PG requests one only when it finishes segment 22. That checkpoint invalidated rep1 while the standby was still connected, before the test's own CHECKPOINT, so assertion 11 saw the message too early and the walsender then set restart\_lsn again \(12\).
-  - Fix: elapsedSegmentsNeeded is now CheckPointSegments, not CheckPointSegments - 1. goopg polls a position, and a position in segment N means segment N-1 is the last finished one. The same rule applies to a standby's replay position \(XLogPageRead\). Unit tests updated: TestCheckpointerCheckPointSegments, TestCheckpointerVolumeTriggerThreshold, TestCheckpointerVolumeTriggerRecoveryMeasuresReplay.
-  Movement: yes — tap 019\_replslot\_limit assertions 50/78→52/78
-  - all-goopg 13→15 \(11 and 12 pass\); goopg→PG 15 and PG→goopg 22 unchanged. Log: tmp/019-78k.txt.
-- [ ] **M0149-0078l — an invalidated slot keeps its walsender, and standby replies move it again**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 assertion 12 \(all-goopg: restart\_lsn is set again after the invalidation\) ← PG terminates the walsender that holds the slot, and an invalidated slot is never advanced \(1 link, proven by the 2026-12-02 run after 0078b; check 0078k first\).
-  - PG \(InvalidatePossiblyObsoleteSlot, slot.c\) signals the walsender with an active\_pid and waits for it to go. goopg's AdvanceConfirmedFlushLSN moves restart\_lsn on every reply, invalidated or not. Without real processes, end the walsender's stream from inside \(no signal to a goopg pid\).
-  - 2026-12-02 \(0078k loop\): assertion 12 now passes. The slot was invalidated while its walsender was active only because of the early volume checkpoint \(0078k\); in 019's limit section the slot is now inactive when it is invalidated. The defect is real but its Path-to-TAP link is no longer proven; the only 019 step that invalidates an active slot is the SIGSTOP one \(0078g\).
-  - 2026-12-02 \(0078o loop\): seen once more, intermittently, in the goopg→PG pairing: assertions 11 and 12 failed with the slot lost and restart\_lsn set again. Something still invalidates the slot early now and then while a standby is connected; this task's fix would turn that into a stable 12 but not 11. Keep the node log on the next failure \(see the baton's instrumentation note\) before claiming the link.
-  - 2026\-12\-09 \(selection check\): not reproduced. 019 goopg\-primary\-pg18\-standby, 10 runs idle and 10 with 12
-    busy\-loop CPUs at HEAD 4f5ee5b6a: 24/26 every time \(the two unreached are 0078g\). The link stays unproven; tapnode
-    now prints each node's log tail on a failure \(a306ee615\), so the next failure carries the evidence this note asks
-    for. Skipped as unproven, with 0078m, 0078n \(disproven\), 0078p and 0078q.
-- [ ] **M0149-0078m — temporary slots outlive their session**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: none proven yet. Found during 0078b: after PG's pg\_basebackup ran against a goopg primary, its pg\_basebackup\_N slot was still listed. PG drops a temporary slot when its session ends \(ReplicationSlotCleanup\). Prove which 019 assertion it changes before working on it.
-- [ ] **M0149-0078n — after a goopg standby catches up and stops, the slot's restart\_lsn is still far behind**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 assertion 11 \(all-goopg: the slot is invalidated at the CHECKPOINT before logstart, so the message comes too early\) ← after reconnect\(\) the slot's restart\_lsn is where the standby flushed, as with a PG standby \(1 link, proven by the 2026-12-02 0078h run: invalidated at segment 22 with a goopg standby, kept until segment 29 with a PG one\).
-  - The walsender moves restart\_lsn from each reply's flush position \(handleStandbyCopyData, AdvanceConfirmedFlushLSN\), and waitForCatchup waits for replay\_lsn in pg\_stat\_replication, which comes from the same reply. So either the goopg standby's flush position is behind its replay position, or a reply is lost or comes from a different session. Probe first: print restart\_lsn, pg\_stat\_replication and the standby's reply positions after each reconnect\(\) on goopg and PG standbys. May also explain all-goopg assertion 12 \(0078k, 0078l\).
-  - 2026-12-02 \(0078k loop\): DISPROVEN for 019. The instrumented run showed restart\_lsn equal to pg\_current\_wal\_lsn\(\) after every reconnect\(\) with a goopg standby. The early invalidation came from the early volume checkpoint \(0078k\), and assertion 11 now passes. Nothing left on 019's path; close or re-scope when selected.
-- [x] **M0149-0078o — a goopg primary lets a standby stream from an invalidated slot**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 assertion 15 \(both goopg-primary pairings: the standby never logs This replication slot has been invalidated due to "wal\_removed".\) ← START\_REPLICATION on an invalidated slot fails as in PG \(1 link, proven by the 2026-12-02 0078j run: the PG 18.3 standby's START\_REPLICATION on rep1 was not refused and hung about 3 minutes, until the primary stopped\).
-  - PG 18 \(StartReplication and StartLogicalReplication, walsender.c, ReplicationSlotAcquire with error\_if\_invalid; RaiseSlotInvalidationError, slot.c\): ERROR 55000 can no longer access replication slot "rep1", DETAIL This replication slot has been invalidated due to "wal\_removed". goopg's replyStartReplication acquires the slot without looking at Invalidated. Check the SQL functions that acquire a slot too \(pg\_replication\_slot\_advance, pg\_logical\_slot\_get\_changes\), and how goopg sends a DETAIL on the replication protocol. With a goopg standby, 15 also needs 0078e. Compare with a private PG 18.3 primary.
-  - Selection 2026-12-02: 0078l, 0078m and 0078n were skipped as unproven \(no Path-to-TAP link after 0078k; see their notes\); 0078o was the first child in file order with a proven link.
-  - Done 2026-12-02: Slots.Acquire refuses an invalidated slot with SlotInvalidatedError \(55000, "can no longer access replication slot", DETAIL with the cause\) after the in-use check, as ReplicationSlotAcquire with error\_if\_invalid does, and the slot stays free. START\_REPLICATION \(physical and logical\) sends the DETAIL; SQL decoding \(SQLSlotChanges\) and pg\_replication\_slot\_advance \(AdvancePhysical\) report the same error. New unit test TestSlotsAcquireInvalidated \(mutation caught\). tmp/inv-probe.sh: advance, get/peek binary changes, both START\_REPLICATION forms, active and drop all match a private PG 18.3.
-  Movement: yes — tap 019\_replslot\_limit assertions 52/78→53/78
-  - goopg→PG 15→16 \(15 passes: the PG standby logs the DETAIL\); all-goopg 15 \(15 still needs 0078e\), PG→goopg 22. Log: tmp/019-78o-full.txt.
-  - Intermittent, seen once in four goopg→PG runs this loop \(tmp/019-78o.txt\): 11 and 12 failed with rep1\|f\|f\|lost\|, the slot invalidated before logstart and its restart\_lsn set again by the connected walsender \(the 0078l symptom\). The node log was not kept; two reruns with logs saved passed. Not attributed.
-
-- [ ] **M0149-0078p — a volume checkpoint request made on a stale redo point runs a second checkpoint**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: none proven. Found in the 0078k loop: right after the test's CHECKPOINT, the primary logged a second "checkpoint starting: wal" while the WAL position was still in the new redo segment \(tmp/019k-primary.log of that loop\). The poll evaluated volumeTriggerFires against the previous redo while the CHECKPOINT command was running, then ran the checkpoint after it.
-  - PG \(XLogWrite, xlog.c\) re-reads RedoRecPtr with GetRedoRecPtr and tests XLogCheckpointNeeded again before RequestCheckpoint, and the checkpointer merges pending requests. Re-test the trigger after taking the checkpoint lock \(checkpointer.go, the volumeC arm\).
-- [x] **M0149-0078c — pg_stat_activity does not show the walsender**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 stops before assertion 17 because no row has backend\_type = walsender \(both goopg-primary pairings, 180 s\) ← pg\_stat\_activity has a row for each walsender, with its pid \(1 link, proven by the 2026-12-01 run\).
-  - The pid must be the one in pg\_stat\_replication and pg\_replication\_slots.active\_pid. This makes assertions 17 and 18 reachable, but not 19 and 20 \(0078g\). Compare the row \(backend\_type, state, query, wait events, application\_name, client columns\) with a private PG 18.3, for physical and logical walsenders, and check that it goes away on every exit. See initdb/pg\_stat\_activity\_view.go \(upstreamBackendType\).
-  - Selection 2026-12-02: 0078l, 0078m, 0078n and 0078p were skipped as unproven \(no Path-to-TAP link\); 0078c was the next child in file order with a proven link.
-  - Done 2026-12-03: a replication connection registers with backend\_type walsender; datname is NULL for a physical one; state is idle before its first command; the view returns NULL, not an empty string, for unset datname, xact\_start, query\_start, wait events, backend\_xid and backend\_xmin \(all backends\). The FlushAll guard accepts a walsender. New TestPort\_WalsenderActivity \(goopg and PG 18.3; mutation caught\); tmp/wsact-probe.sh matches PG except the streaming wait events \(filed as 0078q\).
-  Movement: yes — tap 019\_replslot\_limit assertions 53/78→56/78
-  - all-goopg 15→16 \(17 passes; 18 needs 0078f\), goopg→PG 16→18 \(17 and 18 pass\), PG→goopg 22. Log: tmp/019-78c-full.txt.
-
-- [ ] **M0149-0078q — a streaming walsender reports the wrong wait event**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: none proven. Found in the 0078c loop \(tmp/wsact-probe.sh\): a caught-up physical walsender shows Client/ClientRead, PG shows Activity/WalSenderMain \(WalSndLoop, walsender.c\); a logical one shows nothing, PG shows Client/WalSenderWaitForWal \(WalSndWaitForWal\).
-  - The goroutine that reads standby replies runs the frame reader's OnBeforeRead hook \(server.go\), which reports ClientRead on the connection's slot. The replication package has no handle on the activity registry; the stream loops in walsender.go and logicalwalsender.go need one, and the read hook must not report while streaming.
-- [x] **M0149-0078d — pg_replication_slots has no inactive_since**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 stops before assertion 21 with: column "inactive\_since" does not exist \(both goopg-primary pairings\) ← inactive\_since exists and is correct \(1 link, proven by the 2026-12-01 run\).
-  - PG \(slot.c\): timestamptz; set when a slot is created and released, cleared \(NULL\) when it is acquired, and set for every slot loaded at startup \(RestoreSlotFromDisk\), where it is not saved. Slots.Acquire and Release are the places to update. View times are stored as text \(ledger, M0149-0081a\), so check the comparisons that 019 makes, in other time zones too. Compare with a private PG 18.3.
-  - Second link found 2026-12-03 \(still within 3\): validate\_slot\_inactive\_since compares the value with to\_timestamp\(0\), and goopg had no to\_timestamp\(double precision\) \(error "to\_timestamp\(text, text\) requires exactly 2 arguments"\).
-  - Done 2026-12-03: Slot.InactiveSince \(not saved\) is set at create, release, advance, a refused acquire of an invalidated slot, and per slot at load; cleared on acquire. pg\_replication\_slots.inactive\_since is a timestamptz, NULL while active. to\_timestamp\(float8\) is PG's float8\_timestamptz \(rounding after the Postgres-epoch shift, NaN and range errors\), typed timestamptz. Tests: TestSlotsInactiveSince, TestToTimestampFloat8 \(both mutation-checked\); tmp/inact-probe.sh and tmp/tots-probe.sh match PG 18.3 except two pre-existing gaps in the ledger \(a timestamptz view cell ignores the session TimeZone; a set-returning call in FROM of pg\_replication\_slot\_advance\). Not done: now\(\)/current\_timestamp and to\_timestamp\(text, text\) are still typed timestamp \(ledger\).
-  Movement: yes — tap 019\_replslot\_limit assertions 56/78→68/78
-  - all-goopg 16→22, goopg→PG 18→24, PG→goopg 22. Remaining: "check that replication has been broken" \(0078e/0078f\) and "have walreceiver pid" \(terminate-walsender\). Log: tmp/019d-full.txt.
-- [x] **M0149-0078e — a goopg standby drops the DETAIL of a rejected START_REPLICATION**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 assertion 15 \(PG primary→goopg standby: the DETAIL is never logged\) ← the standby logs the primary's whole error \(1 link, proven by the 2026-12-01 run\).
-  - The standby logs only "START\_REPLICATION rejected: 55000: can no longer access replication slot rep1", because summariseErrorResponse \(replication\_util.go\) keeps only the code and message. 019 looks for the DETAIL: This replication slot has been invalidated due to "wal\_removed". PG logs the error as: could not start WAL streaming: ERROR: ..., followed by DETAIL: ... \(libpqrcv\_startstreaming with pchomp\(PQerrorMessage\)\). Check every user of summariseErrorResponse, the apply worker's retry check on SQLSTATE 55006 \(isPermanent\) among them. Compare with a private PG 18.3 standby.
-  - Done 2026-12-04: the physical walreceiver returns a StartStreamingError for a refused START\_REPLICATION; the launcher logs it at FATAL as PG does: could not start WAL streaming: followed by pchomp\(PQerrorMessage\) \(pqErrorMessage, after libpq's pqBuildErrorMessage3: severity, message, DETAIL, HINT, QUERY, CONTEXT\). Error\(\) keeps the old text, so the isPermanent matchers are unchanged. TestStartStreamingErrorMessage. Not done \(ledger\): the logical apply worker and the other summariseErrorResponse users still log the summary only; goopg retries in place where PG's walreceiver exits and is restarted.
-  Movement: yes — tap 019\_replslot\_limit assertions 68/78→70/78
-  - all-goopg 22→23, PG→goopg 22→23 \(assertion 15 passes\), goopg→PG 24. Only 18 \(0078f\) fails; 19 and 20 are not ported \(0078g\). Log: tmp/019e-full.txt.
-- [x] **M0149-0078f — pg_stat_activity does not show the walreceiver**
-  Kind: impl
-  Parent: M0149-0078
-  - Path-to-TAP: 019 assertion 18 \(PG primary→goopg standby: got an empty pid\) ← pg\_stat\_activity on the standby has a row for the walreceiver \(1 link, proven by the 2026-12-01 run\).
-  - Its pid must be the one in pg\_stat\_wal\_receiver. Compare the row with a private PG 18.3 standby, and check that it goes away when streaming stops and after a promotion.
-  - Done 2026-12-04: the walreceiver holds a background activity slot \(WalReceiverIdx\) while it streams: backend\_type walreceiver, the pid of pg\_stat\_wal\_receiver \(now int4, as in PG\), state STATE\_UNDEFINED \(new activity.StateUndefined; state and state\_change NULL\), wait event Activity/WalReceiverMain; released on Close, so it goes with the stream and after a promotion. pg\_stat\_activity returns NULL for unset datid, usesysid, usename, client\_addr, client\_port, state and state\_change. New TestPort\_WalreceiverActivity \(PG 18.3 and goopg standbys of a PG primary, same steps; tmp/walrcv-probe.sh is the PG reference\).
-  - Race gate: TestReplicationStartReplicationStreamsRecord still races about 1 run in 8 to 16, also at HEAD e0f2a1a08 in a clean worktree \(already filed, see the 0080d note\); the rest of the package was race-clean in 4 runs.
-  Movement: yes — tap 019\_replslot\_limit assertions 70/78→72/78
-  - all-goopg 23→24, PG→goopg 23→24, goopg→PG 24: every ported assertion passes in every pairing; 19 and 20 need 0078g \(owner\). Log: tmp/019f-full.txt.
-- [!] **M0149-0078g — 019 pauses a walsender and a walreceiver with SIGSTOP** — blocked-on owner: architecture
-  Kind: impl
-  Parent: M0149-0078
-  - > **[!] blocked-on owner: architecture \(2026-12-01\).** Not selectable.
-  - Path-to-TAP: 019 assertions 19 and 20 ← the walsender and walreceiver are paused, then continued one at a time \(1 link; the PG primary→goopg standby run reached this step\).
-  - Upstream runs kill STOP and CONT on both pids. A goopg pid is a made-up number with no process behind it, and can be somebody else's process, so it must never be signalled. Every pairing has a goopg node, so this step can run in none of them. The port has no code that sends a signal: it stops there with a message. OWNER DECISION NEEDED \(C4's architecture escape hatch\): real processes for these two, as in M0149-0004, or a goopg-only way to pause them, which needs approval as a difference from upstream. Until then 019 can reach at most 72 of 78, so 0078 cannot close.
 - [x] **M0149-0057 — port subscription/t/027_nosuperuser.pl**
   Kind: impl
   Parent: none
@@ -18207,14 +17246,6 @@ verify each at HEAD when the task starts.
   - 2026\-11\-27 \(done\): FetchRemoteColumns reads the remote relkind; anything but 'r' uses COPY \(SELECT …\).
   Movement: yes — tap 027 pg18-publisher-goopg-subscriber hashpart table sync fail -> pass
 
-- [x] **M0149-0057e — the apply worker routes UPDATE / DELETE for a partitioned local table**
-  Kind: impl
-  Parent: M0149-0057
-  - 027 \(goopg subscriber, hashpart via root\): changes arrive for the partitioned root; only INSERT is routed \(M0149\-0056b\). PG: apply\_handle\_tuple\_routing \(find the leaf by the old tuple; cross\-partition UPDATE = delete \+ insert\).
-  - Path\-to\-TAP: 027 goopg\-subscriber pairings ← 0057e \(1 link\).
-  - 2026\-11\-27 \(done\): applyworker\_partition.go — applyDeletePartitioned / applyUpdatePartitioned \(route the old tuple to its leaf, same\-leaf update or cross\-partition delete \+ insert, conflict checks in the target leaf\).
-  Movement: yes — tap 027 goopg-subscriber hashpart check fail -> pass
-
 - [x] **M0149-0057c — a goopg publisher re\-sends what the subscriber has not confirmed: feedback\-only slot advance, start\_decoding\_at skip, PG write locations, restart\_lsn at the oldest unfinished transaction** \(data loss, found by 027\)
   Kind: impl
   Parent: M0149-0057
@@ -18229,6 +17260,14 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 027 goopg\-publisher pairing ← 0057d \(1 link\).
   - 2026\-11\-27 \(done\): Publication.PublishViaRoot \(option, ALTER SET, pubviaroot journal \+ reload, views\); table lists keep a partitioned member as itself and schema lists drop partitions \(PublicationSchemaTablesMode\); RelationDef.AncestorOIDs \+ filter PublishAsAncestor; PgOutput sends the change as the root's when the layouts match \(sameTupleLayout\).
   Movement: yes — tap 027 goopg-publisher-pg18-subscriber hashpart check fail -> pass
+
+- [x] **M0149-0057e — the apply worker routes UPDATE / DELETE for a partitioned local table**
+  Kind: impl
+  Parent: M0149-0057
+  - 027 \(goopg subscriber, hashpart via root\): changes arrive for the partitioned root; only INSERT is routed \(M0149\-0056b\). PG: apply\_handle\_tuple\_routing \(find the leaf by the old tuple; cross\-partition UPDATE = delete \+ insert\).
+  - Path\-to\-TAP: 027 goopg\-subscriber pairings ← 0057e \(1 link\).
+  - 2026\-11\-27 \(done\): applyworker\_partition.go — applyDeletePartitioned / applyUpdatePartitioned \(route the old tuple to its leaf, same\-leaf update or cross\-partition delete \+ insert, conflict checks in the target leaf\).
+  Movement: yes — tap 027 goopg-subscriber hashpart check fail -> pass
 
 - [x] **M0149-0057f — a partial REVOKE from a table's owner restricts the owner**
   Kind: impl
@@ -18313,6 +17352,24 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 013 sub2 catch\-up ← 0061b \(1 link\).
   - 2026\-11\-27 \(done\): RunTableSync copies inside BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ whose first statement reads pg\_current\_wal\_lsn\(\) and records it as the SYNCDONE LSN \(CaptureSyncLSN\); the refresh no longer promotes such a rel to READY; shouldApplyChangesForRel applies a SYNCDONE rel when statelsn <= remote\_final\_lsn \(Begin final\_lsn\); keepalives promote idle SYNCDONE rels \(PromoteSyncedRels\). Uncovered on the goopg publisher, each 1 link from 013's sub2 catch\-up: pgoutput sent the commit record's END as Begin final\_lsn / Commit commit\_lsn \(PG: start, decode.c buf\->origptr\) — now start, with end\_lsn the end \(CommitStartAware, ApplyCommitAt; goopg's subscriber reports end\_lsn\); FOR ALL TABLES ignored publish\_via\_partition\_root \(viaRootAll; AllTablesPublicationRelations lists roots / leaves as GetAllTablesPublicationRelations, partitioned parents were listed in every mode\); a leaf in another column order was published as itself instead of through the root's attribute map \(tupleConv\). Tests TestApplyWorkerSkipsChangesBeforeSyncLSN, TestApplyWorkerPromotesSyncDoneToReadyOnCommit \(updated to PG's rule\).
   Movement: yes — tap 013 all three pairings: sub2 catch-up after SET PUBLICATION timeout -> pass (stops move to 0061d/f/g)
+- [x] **M0149-0061c — apply fires the subscriber partition's AFTER ROW triggers for routed UPDATEs**
+  Kind: impl
+  Parent: M0149-0061
+  - 013 \(goopg subscriber\): "check replica update after trigger applied on subscriber" — sub1's tab1\_2\_2 ENABLE ALWAYS AFTER trigger records nothing for UPDATEs routed into it \(apply\_handle\_tuple\_routing\). Path\-to\-TAP: 013 ← 0061c \(1 link\).
+  - 2026\-11\-27 \(done\): applyworker\_partition.go fires the leaf's row triggers — same\-leaf UPDATE fires UPDATE \(updated columns remapped to the leaf\), a cross\-partition move fires DELETE on the old leaf \+ INSERT on the new, routed DELETE fires DELETE \(applyLeafDelete\). Test TestApplyWorkerFiresLeafPartitionTriggers \(fails on HEAD\). 013 pg18\-pub → goopg\-sub pairing now PASSES end to end; the goopg\-publisher pairings still fail at 629 \(0061l\).
+  Movement: TestPort\_Subscription013Partition pairings passing 0/3 → 1/3 \(pg18\-publisher\-goopg\-subscriber PASS\).
+- [x] **M0149-0061d — replicated TRUNCATE of a partitioned table truncates its sub\-partitions**
+  Kind: impl
+  Parent: M0149-0061
+  - 013 \(goopg subscriber\): "truncate of tab1\_2 replicated" leaves row 5 \(subscriber's tab1\_2 is itself partitioned\). PG: apply\_handle\_truncate adds the partitions of a partitioned target \(find\_all\_inheritors\). Path\-to\-TAP: 013 ← 0061d \(1 link\).
+  - 2026\-11\-27 \(done\): applyTruncate skips a rel should\_apply\_changes\_for\_rel rejects and truncates every partition of a partitioned target \(PartitionChildren, recursively, via underlyingInMemory — w.cat is a SearchPathCatalog wrapper\). Test TestApplyWorkerTruncatePartitionedTarget. Also cleared 0061h \(the sub\_viaroot stall at 588 followed from the un\-truncated rows\).
+  Movement: yes — tap 013 goopg-subscriber pairings: truncate checks (305/316/568/571) fail -> pass; 588 stall -> pass (stops at 612-621)
+- [x] **M0149-0061e — update\_missing / delete\_missing conflict log lines for routed changes**
+  Kind: impl
+  Parent: M0149-0061
+  - 013 \(goopg subscriber\): the `conflict detected on relation "public.tab1\_2\_2": conflict=update\_missing` / delete\_missing log checks do not match \(routed UPDATE / DELETE of a missing row; overlaps M0149-0056d\). Path\-to\-TAP: 013 ← 0061e \(1 link\).
+  - 2026\-11\-27 \(done\): logApplyConflict is ReportApplyConflict at LOG \(conflict.c errdetail\_apply\_conflict \+ build\_tuple\_value\_details: "Existing local row …; remote row …; replica identity \(a\)=\(…\)." with the replica identity / PK index, else "replica identity full …"\); update\_missing / delete\_missing are logged and skipped in the plain and the partitioned \(leaf\) paths. Test TestApplyWorkerOriginDiffersAndMissingConflicts.
+  Movement: yes — tap 013 goopg-subscriber update/delete-missing log checks (340-346, 612-614) fail -> pass
 - [x] **M0149-0061f — a leaf TRUNCATE is not published when the leaf is published via its root**
   Kind: impl
   Parent: M0149-0061
@@ -18330,6 +17387,11 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: M0149-0061
   - 2026\-11\-27 \(done\): resolved by 0061d — the stall followed from the TRUNCATE that left rows behind.
+- [x] **M0149-0061i — 013 "updating a row that was modified by a different origin" and the later sub2 catch\-up \(goopg publisher → PG subscriber, lines 629 / 686\)**
+  Kind: impl
+  Parent: M0149-0061
+  - Path\-to\-TAP: 013 goopg\-publisher pairings ← 0061i \(1 link\); not yet diagnosed \(origin / track\_commit\_timestamp conflict detection\).
+  - 2026\-11\-27: superseded by 0061l \(done\).
 - [x] **M0149-0061j — goopg subscriber1 fails to restart with track\_commit\_timestamp \(013 line \~621\)**
   Kind: impl
   Parent: M0149-0061
@@ -18358,29 +17420,6 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 013 "updating a row that was modified by a different origin" \(goopg subscriber, after the restart\) ← 0061m \(1 link\).
   - 2026\-11\-27 \(done\): PubSub subscription\-rel journal hook \(add / advance / drop / DROP SUBSCRIPTION, fired outside the lock\); the postmaster journals each change to the subscription database's pg\_subscription\_rel heap \(executor.JournalSubscriptionRel, own transaction\); reloadSubscriptionRelsFromHeap restores the rows at startup \(RestoreSubscriptionRel\). Test TestSubscriptionRelHookJournalsEveryChange.
   Movement: yes — tap 013 goopg-subscriber pairings: post-restart origin_differs check fail -> pass (pg18-publisher pairing now fails only at 243)
-- [x] **M0149-0061i — 013 "updating a row that was modified by a different origin" and the later sub2 catch\-up \(goopg publisher → PG subscriber, lines 629 / 686\)**
-  Kind: impl
-  Parent: M0149-0061
-  - Path\-to\-TAP: 013 goopg\-publisher pairings ← 0061i \(1 link\); not yet diagnosed \(origin / track\_commit\_timestamp conflict detection\).
-  - 2026\-11\-27: superseded by 0061l \(done\).
-- [x] **M0149-0061c — apply fires the subscriber partition's AFTER ROW triggers for routed UPDATEs**
-  Kind: impl
-  Parent: M0149-0061
-  - 013 \(goopg subscriber\): "check replica update after trigger applied on subscriber" — sub1's tab1\_2\_2 ENABLE ALWAYS AFTER trigger records nothing for UPDATEs routed into it \(apply\_handle\_tuple\_routing\). Path\-to\-TAP: 013 ← 0061c \(1 link\).
-  - 2026\-11\-27 \(done\): applyworker\_partition.go fires the leaf's row triggers — same\-leaf UPDATE fires UPDATE \(updated columns remapped to the leaf\), a cross\-partition move fires DELETE on the old leaf \+ INSERT on the new, routed DELETE fires DELETE \(applyLeafDelete\). Test TestApplyWorkerFiresLeafPartitionTriggers \(fails on HEAD\). 013 pg18\-pub → goopg\-sub pairing now PASSES end to end; the goopg\-publisher pairings still fail at 629 \(0061l\).
-  Movement: TestPort\_Subscription013Partition pairings passing 0/3 → 1/3 \(pg18\-publisher\-goopg\-subscriber PASS\).
-- [x] **M0149-0061d — replicated TRUNCATE of a partitioned table truncates its sub\-partitions**
-  Kind: impl
-  Parent: M0149-0061
-  - 013 \(goopg subscriber\): "truncate of tab1\_2 replicated" leaves row 5 \(subscriber's tab1\_2 is itself partitioned\). PG: apply\_handle\_truncate adds the partitions of a partitioned target \(find\_all\_inheritors\). Path\-to\-TAP: 013 ← 0061d \(1 link\).
-  - 2026\-11\-27 \(done\): applyTruncate skips a rel should\_apply\_changes\_for\_rel rejects and truncates every partition of a partitioned target \(PartitionChildren, recursively, via underlyingInMemory — w.cat is a SearchPathCatalog wrapper\). Test TestApplyWorkerTruncatePartitionedTarget. Also cleared 0061h \(the sub\_viaroot stall at 588 followed from the un\-truncated rows\).
-  Movement: yes — tap 013 goopg-subscriber pairings: truncate checks (305/316/568/571) fail -> pass; 588 stall -> pass (stops at 612-621)
-- [x] **M0149-0061e — update\_missing / delete\_missing conflict log lines for routed changes**
-  Kind: impl
-  Parent: M0149-0061
-  - 013 \(goopg subscriber\): the `conflict detected on relation "public.tab1\_2\_2": conflict=update\_missing` / delete\_missing log checks do not match \(routed UPDATE / DELETE of a missing row; overlaps M0149-0056d\). Path\-to\-TAP: 013 ← 0061e \(1 link\).
-  - 2026\-11\-27 \(done\): logApplyConflict is ReportApplyConflict at LOG \(conflict.c errdetail\_apply\_conflict \+ build\_tuple\_value\_details: "Existing local row …; remote row …; replica identity \(a\)=\(…\)." with the replica identity / PK index, else "replica identity full …"\); update\_missing / delete\_missing are logged and skipped in the plain and the partitioned \(leaf\) paths. Test TestApplyWorkerOriginDiffersAndMissingConflicts.
-  Movement: yes — tap 013 goopg-subscriber update/delete-missing log checks (340-346, 612-614) fail -> pass
 - [x] **M0149-0062 — port subscription/t/030_origin.pl**
   Kind: impl
   Parent: none
@@ -18636,6 +17675,974 @@ verify each at HEAD when the task starts.
     M0148 is frozen by the banner. Not selectable until the owner lifts the
     M0148 hold.
   - Discovery run: tapnode primary \+ streaming standby with a physical slot \(max\_connections 25, max\_prepared\_transactions 10, synchronize\_seqscans off\); run scripts/pg\-regress\-runner.sh's parallel\_schedule against the primary \(regress failures expected until M0148\); `select setval(seqrelid, nextval(seqrelid)) from pg_sequence`; wait for replay; diff `pg_dumpall --no-sync --no-statistics --restrict-key=test` \(primary with \-\-no\-unlogged\-table\-data\). Each differing object is a replay\-fidelity child. Then the same with pg\_dump \-\-schema pg\_catalog after a restart with autovacuum off.
+
+- [!] **M0149-0075 — re-port recovery/t/013_crash_restart.pl to the M0149 contract**
+  Kind: impl
+  Parent: none
+  Upstream: `postgres/src/test/recovery/t/013_crash_restart.pl` — postmaster crash-restart after a backend is killed with SIGQUIT and then SIGKILL.
+  Current shortcut \(audit\): `TestPort_Recovery013CrashRestart` kills the whole server \(`c.Kill()`\) and restarts it by hand instead of killing one backend and letting the postmaster run its crash-restart cycle. It makes 1 assertion against \~18 upstream: the in-progress-transaction loss, the client "server closed the connection" / "terminating connection" errors and the second SIGKILL round are dropped. No PG 18.3 cross-check.
+  Likely prerequisites \(verify at start\): the backend crash-restart child of M0149-0004 \(`restart_after_crash`\). Never `kill()` the synthetic `pg_backend_pid()` \(`internal/executor/expr.go`\); if a faithful backend kill needs per-backend OS processes, escalate `[!] blocked-on owner: architecture`. If its dependency \(the backend crash-restart child of M0149-0004\) is `[!]` on architecture, 0075 is too. Inventory row stays `port` until this closes.
+  - **PARKED `[!]` 2026\-11\-23 — blocked\-on owner: architecture**, by this entry's own rule: its dependency, the
+    backend crash\-restart of M0149\-0004, is `[!]` on architecture. 013's central steps `pg_ctl kill` QUIT/KILL a
+    backend by its OS PID and expect the postmaster to survive and run restart\_after\_crash \(milestone C4 names
+    013\_crash\_restart\). The inventory row stays `port` \(shortcut port\) until this closes.
+- [x] **M0149-0076 — re-port recovery/t/039_end_of_wal.pl to the M0149 contract**
+  Kind: impl
+  Parent: none
+  Upstream: `postgres/src/test/recovery/t/039_end_of_wal.pl` — end-of-WAL detection with hand-crafted defective page and record headers written into WAL files.
+  Current shortcut \(audit\): `TestPort_Recovery039EndOfWal` only checks that 24-character segment files exist after a checkpoint. None of the upstream defective-header cases \(`write_wal` page/record corruption\) and none of the "invalid magic number" / "invalid record length" / "invalid contrecord length" / "invalid info bits" log matches are ported \(\~14 upstream assertions\). No PG 18.3 cross-check.
+  Likely prerequisites \(verify at start\): PG-exact WAL page/record layout so byte-level writes land where PG's would \(`pg_logical_emit_message`, insert-LSN arithmetic\); PG 18.3 end-of-WAL log texts from `xlogreader.c`; a PG 18.3 server recovering the same doctored goopg WAL in the mixed run. Inventory row stays `port` until this closes.
+  - 2026\-11\-23 slice 1 \(partial, still open\): TestPort\_Recovery039EndOfWal is now a full transcription of the .pl
+    \(the shortcut is removed\), listed in ci/batch/expected\-failures.csv; inventory R\-039 stays `port`. Design
+    docs/design/0100\-0149/0149\-0076\-end\-of\-wal.md. Movement: tap 039 assertions 0/14 → 0/14; the run now gets past
+    the setup queries. Regress misc\_functions 207 → 203.
+    - Path\-to\-TAP:
+      - 039 setup ← `pg_settings` lacked wal\_segment\_size / wal\_block\_size. Fixed: preset rows.
+      - 039 setup ← `pg_control_checkpoint()` not a table function. Fixed.
+      - 039 setup ← `pg_switch_wal()` does not exist: no XLOG\_SWITCH in the WAL writer. Fixed in slice 2.
+      - 039 every case ← goopg's end\-of\-WAL log text is its own, not xlogreader.c's. Fixed in slice 3.
+  - 2026\-11\-23 slice 2: Writer.SwitchSegment \(XLOG\_SWITCH + zero\-filled segment tail + xl\_prev = switch record,
+    flushed\); pg\_switch\_wal\(\); readAllPageAware and the writer's position scan step to the next segment after
+    a switch. Movement: tap 039 0/14 → 0/14, now running all 14 cases \(before: stopped in setup\).
+  - 2026\-11\-23 slice 3, DONE: pgDecodeFailure / PGEndOfWALMessage reproduce XLogDecodeNextRecord's checks and
+    texts at goopg's replay stop point, logged after crash recovery. Each case also runs PG 18.3 on a copy of the
+    doctored directory \(C3\). Movement: tap 039 0/14 → 14/14. Inventory R\-039 stays `port` with the new
+    rationale; the expected\-failures row is removed.
+    - Filed nearby, not worked: `pg_settings` is a hard\-coded list of \~60 rows, not the GUC registry \(PG's
+      show\_all\_settings\); the other pg\_control\_\* functions \(system, init, recovery\) are missing.
+- [x] **M0149-0077 — re-port recovery/t/001_stream_rep.pl to the M0149 contract** \(2026\-11\-25\)
+  Kind: impl
+  Parent: none
+  Upstream: `postgres/src/test/recovery/t/001_stream_rep.pl` — streaming replication with a cascading standby, hot-standby feedback, read-only checks and replication-connection commands.
+  Current shortcut \(audit\): `TestPort_Recovery001StreamRep` covers 2 of \~47 upstream assertions \(walreceiver streaming, one row visible\). Missing: the cascading `standby_2`; read-only transaction errors; `hot_standby_feedback` xmin/catalog\_xmin on slots; sequence and unlogged checks on the standby; replication-connection `SHOW` and `READ_REPLICATION_SLOT`; the `pg_backup_start` checks. The slot is pre-created by the harness. All-goopg only — no PG 18.3 primary/standby variant.
+  Likely prerequisites \(verify at start\): the Tier 2 substrate \(streaming, promotion, harness `wait_for_catchup` / `background_psql`\), a cascading walsender on a standby, `READ_REPLICATION_SLOT`, mixed goopg↔PG streaming \(`e2e_failover_*` precedents\). Inventory row stays `port` until this closes.
+  - 2026\-11\-24 slice 1: full port TestPort\_Recovery001StreamRepFull \(gated by GOOPG\_TAP\_001\), three pairings.
+    Design docs/design/0100\-0149/0149\-0077\-stream\-rep\-report.md.
+    - Path\-to\-TAP, fixed: 001 ← "function pg\_sequence\_last\_value does not exist" \(fatal\): implemented.
+    Movement: yes — tap 001 all\-goopg: fatal at the unlogged\-sequence check → runs to the walsender pg\_stat\_io wait \(25 of \~47 assertions evaluated, 19 not ok\)
+  - [x] **M0149-0077a — goopg standby shows no sequence state \(SELECT \* FROM seq1 is empty\)** \(2026\-11\-24\)
+    - Two gaps:
+      - the heap catalog reload registers a relkind S relation first, and CreateSequenceCatalogRelation then bailed
+        out on "already exists", so the sequence had no reader at all;
+      - nothing updated the sequence registry from replayed XLOG\_SEQ\_LOG.
+    - Now: the reader is wired onto the existing relation; a StreamReplayer sequence hook
+      \(Runtime.RefreshSequenceAfterReplay\) takes the counter from the replayed page; the standby's catalog refresh
+      reloads sequences.
+    - SELECT \* FROM seq shows the page \(last\_value, log\_cnt, is\_called\) as read\_seq\_tuple does, until this
+      server's own nextval/setval \(SetSequencePageState\). That also holds after a primary restart.
+    - Regression: 005 flaked 1 of 2 alone \(0013a timing\); 007, 009, 012, 026 and the physical/hot\-standby/failover
+      E2Es PASS.
+    Movement: yes — tap 001 all\-goopg: "check streamed sequence content on standby 1/2" not ok → ok \(2 assertions\)
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 "check streamed sequence content on standby 1/2" ← sequence state lives in memory
+    \(Table.VirtualRows\) and is not rebuilt from replayed WAL \(seq\_redo, sequence.c\).
+  - [x] **M0149-0077b — goopg standby is not read\-only** \(2026\-11\-24\)
+    - INSERT, UPDATE, DELETE, MERGE and upsert on a hot standby fail "cannot execute <CMD> in a read\-only transaction"
+      \(25006\), as ExecCheckXactReadOnly does while recovery forces XactReadOnly \(preventCommandDuringRecovery\).
+      The goopg standby had applied the INSERT.
+    - A standby session reports in\_hot\_standby=on in its startup ParameterStatus, which libpq's
+      target\_session\_attrs reads.
+    - Regression: postmaster package; 007, 009, 012, 026, 039 and the physical/hot\-standby/failover/standby/prepared
+      E2Es PASS.
+    Movement: yes — tap 001 all\-goopg: "read\-only queries on standby 1/2" not ok → ok; target\_session\_attrs routing now connects to the right node in all 17 cases \(13 still not ok only on SHOW port, 0077c\)
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 "read\-only queries on standby 1/2" \(INSERT exits 0, want 3\); the target\_session\_attrs
+    read\-only/standby/read\-write cases ← the standby must reject writes \(cannot execute INSERT in a read\-only
+    transaction\) and report in\_hot\_standby=on and default\_transaction\_read\_only=on in ParameterStatus.
+  - [x] **M0149-0077c — SHOW port reports 5432, not the listening port** \(2026\-11\-24\)
+    - `goopg start --listen host:port` now sets the port GUC from the listen port with command\-line source, as
+      postmaster's \-p does \(PGC\_S\_ARGV\).
+    - Also fixed, found in the same runs: a standby's commit\-time catalog refresh could put an older sequence page
+      read back over the counter the sequence replay hook had set \(1 run in 3 showed 1\|0\|f\). The refresh now registers
+      only sequences not yet known \(reloadSequencesFromHeapMode onlyNew\). 3/3 runs then clean.
+    Movement: yes — tap 001 all\-goopg: 13 target\_session\_attrs "connect to node" not ok → ok; every assertion before the walsender pg\_stat\_io wait now passes \(3/3 runs\)
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 target\_session\_attrs "connect to node … " compares SHOW port with the node's port.
+  - [x] **M0149-0077d — the walsender records no pg\_stat\_io WAL reads** \(2026\-11\-24\)
+    - The walsender counts each WAL chunk it reads for a standby as one walsender/wal/normal read with its bytes
+      \(WALRead's pgstat\_count\_io\_op\_time\). The walreceiver counts each received chunk it writes as one
+      walreceiver/wal/normal write \(XLogWalRcvWrite\). executor.CountWALSenderRead / CountWALReceiverWrite feed the
+      cumulative pg\_stat\_io store.
+    Movement: yes — tap 001 all\-goopg: fatal walsender pg\_stat\_io timeout → passes; the run now stops at the slot xmin wait \(0077g\)
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 waits for `sum(reads) > 0 FROM pg_stat_io WHERE backend_type = 'walsender' AND object = 'wal'`
+    \(fatal timeout\); later the walreceiver `writes` check.
+  - [x] **M0149-0077g — pg\_replication\_slots.xmin is 0 instead of NULL** \(2026\-11\-24\)
+    - pg\_replication\_slots renders xmin and catalog\_xmin as NULL for InvalidTransactionId \(catalog.VirtualNull\),
+      as pg\_get\_replication\_slots does; physical\-slot xmin is not tracked yet, so it is always NULL.
+    Movement: yes — tap 001 all\-goopg: fatal get\_slot\_xmins timeout → the 4 null\-xmin assertions pass on both slots; the run now stops at ALTER SYSTEM SET hot\_standby\_feedback \(0077i\)
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 get\_slot\_xmins waits for `xmin IS NULL AND catalog_xmin IS NULL` on the primary's physical
+    slot \(fatal timeout\): goopg shows `standby_1|t|0||…` — xmin 0, catalog\_xmin NULL. PG prints NULL for
+    InvalidTransactionId \(pg\_get\_replication\_slots: `nulls[i] = true` when !TransactionIdIsValid\).
+  - [x] **M0149-0077e — PG 18.3 standby of a goopg primary cannot read an unlogged sequence** \(2026\-11\-24\)
+    - Root cause: CREATE UNLOGGED SEQUENCE \(and an UNLOGGED table's serial/identity sequence\) stamped
+      relpersistence 'u' with a second syncTableToCatalogHeap. That function is insert\-only, so the catalog heap held
+      two live pg_class rows for the relation, one 'p' and one 'u', each with its own pg\_attribute rows and index
+      entries. The PG standby resolved the name to the 'p' row, and pg\_sequence\_last\_value read the missing main
+      fork in recovery.
+    - The unlogged flag now goes into createSeqCatalogTable's single write. The PG standby shows one 'u' row and
+      pg\_sequence\_last\_value returns NULL, as in PG.
+    - TestPort\_Recovery001StreamRepFull/goopg\-primary\-pg18\-standbys passes \(3/3, about 15 s\) and runs ungated.
+      Regress sequence 40→39 mismatch lines.
+    Movement: yes — tap 001 goopg\-primary/pg18\-standbys: fatal "could not open file base/5/<n>" → pairing PASS end to end; regress sequence 40→39
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 goopg\-primary/pg18\-standbys: pg\_sequence\_last\_value\('ulseq'\) on the PG standby fails "could
+    not open file base/5/<n>". PG returns NULL for an unlogged sequence in recovery, so its relpersistence must
+    not read 'u'; check goopg's pg\_class row and init fork for unlogged sequences.
+  - [x] **M0149-0077f — goopg standby does not serve a cascading standby** \(2026\-11\-25\)
+    - Two causes behind the timed\-out cascade wait.
+    - First cause, BASE\_BACKUP from a goopg standby that has not adopted a restartpoint:
+      - the checkpointer reports no redo, so BASE\_BACKUP started at the end of WAL;
+      - pg\_basebackup \-X stream got nothing, the label named an unwritten redo, and standby\_2 asked for segment 0;
+      - fix: BASE\_BACKUP now falls back to pg\_control's checkPoint/checkPointCopy.redo, as do\_pg\_backup\_start does.
+    - Second cause, intermittent, behind "SELECT \* FROM seq1" being empty:
+      - virtual pg\_catalog relations registered without an OID took user\-range OIDs \(pg\_subscription\_rel 16397,
+        pg\_stat\_wal\_io 16387\);
+      - a PG primary assigns those OIDs to user objects, so the standby's OID lookup sometimes found the catalog
+        instead of the sequence \(map order\);
+      - fix: RegisterVirtualTable gives such relations PG's own OID \(seeded pg\_class row, or the pinned system and
+        information\_schema view OIDs\). goopg\-only system views count down from 16383.
+    - All three 001 pairings pass 3/3 and run ungated. The must\-pass regress cases are identical to HEAD.
+    Movement: yes — tap 001 pg18\-primary/goopg\-standbys: fatal cascade catch\-up timeout → pairing PASS; TestPort\_Recovery001StreamRepFull PASS on all three pairings \(M0149 contract met\)
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 pg18\-primary/goopg\-standbys: standby\_2 never appears in standby\_1's pg\_stat\_replication
+    \(the first cascaded catch\-up wait times out\).
+  - [x] **M0149-0077h — a running standby does not see replayed event triggers** \(2026\-11\-24\)
+    - Corrected diagnosis: the failing assertion was standby\_2's, not standby\_1's. standby\_1 restarts, and its
+      startup reload reads pg\_event\_trigger from the heap; standby\_2 never restarts, and the running standby's
+      catalog refresh \(RefreshCatalogAfterReplay\) reloaded tables and sequences only.
+    - The refresh now replaces the event trigger registry and TID cache with the replayed heap's committed rows
+      \(reloadUserEventTriggersFromHeapMode sync, catalog.ReplaceEventTriggersDuringRecovery\). Verified live:
+      CREATE, ENABLE ALWAYS, RENAME and DROP on the primary all show on the streaming standby without a restart.
+    Movement: yes — tap 001 all\-goopg: "Name of login trigger" not ok → ok on both standbys; the run now stops at ALTER SYSTEM SET hot\_standby\_feedback \(0077i\)
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 all\-goopg "Name of login trigger": `SELECT evtname FROM pg_event_trigger WHERE evtevent='login'`
+    returned "" on the never\-restarted standby\_2. Non\-fatal assertion.
+  - [x] **M0149-0077i — hot\_standby\_feedback is not implemented** \(2026\-11\-24\)
+    - hot\_standby\_feedback GUC \(SIGHUP, off\). The walreceiver sends PG's 'h' message after each status update
+      with the standby's GetReplicationHorizons xmin \(transam.Manager.ReplicationHorizons\), and one invalid
+      message after the GUC is turned off \(primary\_has\_standby\_xmin\).
+    - The walsender sets the physical slot's xmin and catalog\_xmin from it \(Slots.SetPhysicalXmins, persisted in
+      slotdata.xmin\). Slots.MinXmin floors OldestXmin, as replication\_slot\_xmin does, so a cascading standby
+      forwards its downstream slot's xmin.
+    - Second link found on the way: standby\_2 changes primary\_slot\_name by reload only. The walreceiver read it once
+      at start, so the cascaded slot stayed inactive. The launcher now re\-reads primary\_conninfo and
+      primary\_slot\_name per connection and restarts the connection when a reload changes either
+      \(StartupRereadConfig pendingWalRcvRestart\). This also passes 001's "change primary\_conninfo without restart".
+    Movement: yes — tap 001 all\-goopg: fatal ALTER SYSTEM SET hot\_standby\_feedback → all 12 hs\_feedback slot xmin assertions, the primary\_conninfo reload and the walreceiver pg\_stat\_io writes check pass; next not ok is pg\_replication\_slot\_advance \(0077j\)
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 all\-goopg `ALTER SYSTEM SET hot_standby_feedback = on` on standby\_1 fails "unrecognized
+    configuration parameter" \(fatal\). Then get\_slot\_xmins needs a non\-null xmin on the primary's slot and on
+    standby\_1's slot: the GUC, walreceiver feedback messages and slot xmin tracking \(PhysicalReplicationSlotNewXmin\).
+  - [x] **M0149-0077j — pg\_replication\_slot\_advance does not exist** \(2026\-11\-24\)
+    - pg\_replication\_slot\_advance\(name, pg\_lsn\) for physical slots: the target is capped at the flushed WAL
+      \(the replayed WAL on a standby\). An invalid target, an unknown slot, an unreserved slot or a backward
+      target errors with PG's messages. Slots.AdvancePhysical persists the new restart\_lsn. A logical slot is
+      refused: decoding up to the target is not wired.
+    - Second link: retention read a slot's restart\_lsn \(a PG byte position\) as the writer's 1\-based LSN. A
+      restart\_lsn on a segment boundary therefore kept the previous segment; the retainer now adds 1, matching
+      KeepLogSeg's XLByteToSeg\(restart\_lsn\).
+    Movement: yes — tap 001 all\-goopg: "slot advancing with physical slot" and "WAL segment … recycled after physical slot advancing" not ok → ok; remaining not ok are the three 0077k backup checks
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 all\-goopg "slot advancing with physical slot": `SELECT pg_replication_slot_advance('phys_slot', lsn)`
+    fails "function does not exist". Then the advance must persist across a clean restart, and the shutdown checkpoint
+    must recycle the segment the slot no longer holds \("WAL segment … recycled after physical slot advancing"\).
+  - [x] **M0149-0077k — pg\_backup\_start / pg\_backup\_stop do not exist** \(2026\-11\-24\)
+    - Session\-level online backups, keyed by the connection's ProcNum \(PG's backend\-local sessionBackupState\).
+      - pg\_backup\_start\(label, fast\): refuses a second backup in the session, a too\-long label and wal\_level
+        minimal; checkpoints and returns the redo LSN.
+      - pg\_backup\_stop\(wait\): without a backup, "backup is not in progress" plus PG's hint; otherwise it switches
+        WAL and returns \(lsn, labelfile, spcmapfile\), with the archiving NOTICE.
+      - BASE\_BACKUP refuses while the session's backup runs; a disconnect aborts it with PG's WARNING.
+    - The label builder is shared with BASE\_BACKUP \(executor.BuildBackupLabel\).
+    Movement: yes — tap 001 all\-goopg: "BASE\_BACKUP cannot run in session already running backup" and "base backup cleanly canceled" not ok → ok; the only remaining all\-goopg not ok is "WAL sender sending base backup killed" \(0077l\)
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 all\-goopg: BASE\_BACKUP in a replication session after `SELECT pg_backup_start('backup', true)`
+    must fail "a backup is already in progress in this session"; pg\_backup\_stop with no backup must fail "backup is
+    not in progress".
+  - [x] **M0149-0077l — a running BASE\_BACKUP cannot be found and cancelled** \(2026\-11\-24\)
+    - Every piece is in place:
+      - pg\_stat\_progress\_basebackup reads a live BASEBACKUP progress registry \(phase, backup\_streamed, tablespace
+        counts; backup\_total NULL\);
+      - a walsender reports its replication command in pg\_stat\_activity \(exec\_replication\_command's
+        pgstat\_report\_activity\);
+      - MAX\_RATE is validated \(32..1048576 kB/s, 22003\) and throttles the copy stream;
+      - BASE\_BACKUP runs on the statement context, so pg\_cancel\_backend ends it with 57014 "canceling statement due
+        to user request" and the session continues.
+    - TestPort\_Recovery001StreamRepFull/all\-goopg now passes \(3/3, about 45 s\) and runs ungated. The two mixed
+      pairings stay behind GOOPG\_TAP\_001 until 0077e and 0077f land.
+    - 0077f observation \(not worked\): in the PG\-primary pairing, standby\_2 now appears in standby\_1's
+      pg\_stat\_replication as streaming, but at 0/0.
+    Movement: yes — tap 001 all\-goopg: "WAL sender sending base backup killed" not ok → ok; all\-goopg PASS end to end
+    Kind: impl
+    Parent: M0149-0077
+    Path\-to\-TAP: 001 all\-goopg "WAL sender sending base backup killed": the poll joins pg\_stat\_activity
+    \(`query ~ 'BASE_BACKUP'`\) with pg\_stat\_progress\_basebackup \(`phase = 'streaming database files'`\) and runs
+    pg\_cancel\_backend on the pid. Needs:
+    - live progress rows for a walsender running BASE\_BACKUP;
+    - the walsender's query text in pg\_stat\_activity;
+    - MAX\_RATE throttling, so the backup stays in that phase long enough;
+    - a cancel that reaches the BASE\_BACKUP stream, which runs on the connection ctx, not on queryCtx.
+
+- [ ] **M0149-0078 — re-port recovery/t/019_replslot_limit.pl to the M0149 contract**
+  Kind: impl
+  Parent: none
+  Upstream: `postgres/src/test/recovery/t/019_replslot_limit.pl` — `max_slot_wal_keep_size` WAL retention, `wal_status` / `safe_wal_size`, and slot invalidation.
+  Current shortcut \(audit\): `TestPort_Recovery019ReplslotLimit` creates two slots offline through the Go API \(`xlog.OpenSlots`\) and checks only that they are listed after start \(2 of \~24 upstream assertions\). Missing: no standby, no `max_slot_wal_keep_size`, no `wal_status` reserved/extended/unreserved/lost transitions, no `safe_wal_size`, no "invalidating obsolete replication slot" log, no walsender STOP/CONT termination case. No PG 18.3 variant.
+  Likely prerequisites \(verify at start\): `max_slot_wal_keep_size` retention and checkpoint-time invalidation \(`InvalidateObsoleteReplicationSlots`\) with PG log texts, `pg_replication_slots.wal_status` / `safe_wal_size`, standby on a slot, walsender termination on invalidation; wire subscription \(Tier 7\) for its `CREATE SUBSCRIPTION` / `wait_for_subscription_sync` steps. It `kill`s \(STOP/CONT\) the walsender and walreceiver pids read from `pg_stat_activity`: never `kill()` a synthetic goopg pid — without a faithful equivalent this needs the process-model escalation `[!] blocked-on owner: architecture`. Inventory row stays `port` until this closes.
+  - 2026-12-01 \(started\): audit confirmed, except that upstream makes 26 assertions, not ~24: 16 is, 6 ok, 2 like, and the is in validate\_slot\_inactive\_since, which runs twice. TestPort\_Recovery019ReplslotLimitWire \(gated GOOPG\_TAP\_019\) has 24 of them, in order, in three pairings on durable goopg nodes. The other two \(19 and 20\) come after the SIGSTOP step, which is not ported \(0078g\). Each section with its own servers is a subtest. First run 28/78: all-goopg 3/26, goopg primary→PG standby 3/26, PG primary→goopg standby 22/26. The checkpoint section passes in all three.
+  - With a goopg primary, the limit section stops at assertion 9, so slot invalidation, its messages and the "checkpoint complete: " text have not run; more blockers may appear there. The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0078.
+  Movement: none — baseline 28/78; no product change
+- [x] **M0149-0078a — a new physical slot reserves WAL at once**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 1 \(both goopg-primary pairings: got f|f|f, want t|t|t\) ← a slot made without immediately\_reserve has NULL restart\_lsn, wal\_status and safe\_wal\_size \(1 link, proven by the 2026-12-01 run\).
+  - evalPgCreatePhysicalReplicationSlot always sets restart\_lsn \(its comment says so\). PG \(create\_physical\_replication\_slot, slotfuncs.c; CreateReplicationSlot, walsender.c\) reserves WAL only with immediately\_reserve or RESERVE\_WAL; otherwise the first standby reply sets restart\_lsn. Port it for SQL and the replication command. restart\_lsn 0 must not count in MinRestartLSN \(WAL retention\) or InvalidateLagging, and must show as NULL. safe\_wal\_size is NULL here because max\_slot\_wal\_keep\_size is -1, and shares its column with 0078b. Compare with a private PG 18.3.
+  - 2026-12-02 \(done\): a physical slot reserves WAL only with immediately\_reserve \(SQL\) or RESERVE\_WAL \(wire: the legacy keyword, \(RESERVE\_WAL\) and \(RESERVE\_WAL true|false\)\); otherwise restart\_lsn stays 0 until the first standby reply. MinRestartLSN, InvalidateLagging and the lag warning skip restart\_lsn 0. Before this, one slot at 0 would have made MinRestartLSN return 0, which the WAL removal reads as no slot: it could have removed WAL that another slot needs.
+  - The view shows NULL restart\_lsn and wal\_status for such a slot, NULL confirmed\_flush\_lsn for every physical slot, and NULL safe\_wal\_size while the live max\_slot\_wal\_keep\_size is negative \(Slots.SetMaxWALKeepSizeMB, set at startup and on every reload by applyCheckpointGUCs\). The wire reply's consistent\_point is 0/0 for a physical slot, and a bad boolean says 'reserve\_wal requires a Boolean value'.
+  - tmp/unres-probe.sh: goopg and a private PG 18.3 give the same output at every step \(SQL and wire creation, READ\_REPLICATION\_SLOT, advance, restart, WAL kept beside unreserved slots, 1MB limit, first client use\). Before: 9 lines differed.
+  - Tests: slots\_unreserved\_test.go, slot\_reserve\_wal\_test.go, TestPort\_PhysicalSlotReservesOnlyOnRequest \(goopg and PG 18.3, with a reload and a restart\); TestReplicationReadReplicationSlot now asks for RESERVE\_WAL, as PG needs. 12 of 12 mutations caught; the WAL-removal one was missed by the first test, because map order hid it half the time; the test now loops, and catches it 10 of 10.
+  - 019: 28 -> 36 of 78. Both goopg-primary pairings 3 -> 7 \(assertions 1 to 4 now pass\), PG primary 22. 2 to 4 are genuine: no limit is set there, so NULL is PG's answer; wal\_status is still always reserved \(0078b\).
+  - Ports: 019 shortcut, 001 \(both\), 013, 038 shortcut, 047, basebackup 010 \(6\), receivewal 020, the SlotConfirmedFlush interop and the five e2e standby and failover tests pass. Race: xlog clean; replication fails only on M0149-0112 \(HEAD 2 of 6 runs, this change 3 of 6\).
+  Movement: yes — tap 019\_replslot\_limit assertions 28/78→36/78
+- [x] **M0149-0078b — wal_status is only reserved or lost, and safe_wal_size is always an empty text value**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertions 2, 3, 4, 7 and 8 fail, and the limit section stops at assertion 9 with "operator <= has incompatible operand types text and int8" \(both goopg-primary pairings\) ← wal\_status and safe\_wal\_size as in PG \(1 link, proven by the 2026-12-01 run\).
+  - PG: GetWALAvailability \(xlog.c\) and pg\_get\_replication\_slots \(slotfuncs.c\): reserved, extended, unreserved and lost from max\_wal\_size, wal\_keep\_size, max\_slot\_wal\_keep\_size and the oldest segment on disk. safe\_wal\_size is int8, or NULL when the slot is lost or max\_slot\_wal\_keep\_size is -1. slotWalStatus looks only at Invalidated. Use the settings that are in force, so a reload counts \(main.go sets MaxSlotKeepBytes when it starts\). Compare with a private PG 18.3. File a blocker after assertion 9 only once a run proves it.
+  - 2026-12-02 \(after 0078a\): assertions 2 to 4 pass now; 7 and 8 still fail and the section still stops at 9. safe\_wal\_size is NULL while the limit is negative and still '' \(text\) under a limit. Slots.MaxWALKeepSizeMB holds the live limit for the view; the WAL retention still uses the limit read at startup \(MaxSlotKeepBytes\), so a reload does not reach it.
+  - 2026-12-02 \(done\): ported GetWALAvailability, KeepLogSeg and XLogMBVarToSegs \(xlog.c\) and the safe\_wal\_size arithmetic of pg\_get\_replication\_slots \(slotfuncs.c\) to xlog/walavail.go. wal\_status is now reserved, extended, unreserved or lost, from max\_wal\_size, wal\_keep\_size, max\_slot\_wal\_keep\_size, the slots' oldest restart\_lsn and the last removed segment \(Writer.LastRemovedSegNo, set before each segment is removed or recycled\). safe\_wal\_size is int8, NULL when the slot is lost or the limit is -1.
+  - The invalidation is PG's too: InvalidateWALRemoved drops each slot whose restart\_lsn is before the oldest kept segment, as KeepLogSeg computes it, and clears its restart\_lsn \(InvalidateObsoleteReplicationSlots, RS\_INVAL\_WAL\_REMOVED\). It replaces InvalidateLagging, which compared bytes and so invalidated a slot exactly at the limit, where PG still keeps it. The retainer reads the live settings \(Slots.KeepSettings, set at start and on every reload\), so a reload now reaches the WAL removal.
+  - tmp/avail-probe.sh: goopg and a private PG 18.3 \(1MB segments\) give the same wal\_status at every step: reserved, reserved after a reload, extended, unreserved, lost after CHECKPOINT. safe\_wal\_size differs by 176 bytes, goopg's write position inside the segment. The only other difference is the missing invalidation\_reason column \(ledger\).
+  - Tests: walavail\_test.go, TestRetainInvalidatesByWholeSegments \(at the limit, one segment past, kept by wal\_keep\_size, no limit\), TestSlotsInvalidateWALRemoved, replication\_slots\_walavail\_test.go \(the view on a real writer\), TestPort\_SlotWALAvailability \(goopg and PG 18.3, 3 of 3 runs\). Two mutations were missed at first \(the column type and the view's last removed segment\); a pg\_typeof check and the real-writer test now catch them. A small-segment divide by zero in applyWalKeepSize was fixed on the way.
+  - It also fixes a race that 0078a exposed in TestPort\_PgReceivewal020: pg\_receivewal's slot has no restart\_lsn now, so it streams from the current position, and the drop that follows the kill lost the race with the walsender's exit \(HEAD failed 6 of 6, d384e524f passed 6 of 6\). The slot is free about 5 ms after the kill, as in PG, which frees it at walsender exit. Upstream never races this because pg\_receivewal exits by itself at --endpos. The test now waits for active = f before the drop \(5 of 5\).
+  - 019: 36 -> 45 of 78. all-goopg 7 -> 11, goopg primary->PG standby 7 -> 12, PG primary 22. Both goopg-primary pairings now reach 14. The blockers it proved are 0078h to 0078l below.
+  - Ports: slot, retention and basebackup ports pass, and also 004, 025, 026 and 043. Race: xlog clean; replication fails only on M0149-0112.
+  Movement: yes — tap 019\_replslot\_limit assertions 36/78→45/78
+- [x] **M0149-0078c — pg_stat_activity does not show the walsender**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 stops before assertion 17 because no row has backend\_type = walsender \(both goopg-primary pairings, 180 s\) ← pg\_stat\_activity has a row for each walsender, with its pid \(1 link, proven by the 2026-12-01 run\).
+  - The pid must be the one in pg\_stat\_replication and pg\_replication\_slots.active\_pid. This makes assertions 17 and 18 reachable, but not 19 and 20 \(0078g\). Compare the row \(backend\_type, state, query, wait events, application\_name, client columns\) with a private PG 18.3, for physical and logical walsenders, and check that it goes away on every exit. See initdb/pg\_stat\_activity\_view.go \(upstreamBackendType\).
+  - Selection 2026-12-02: 0078l, 0078m, 0078n and 0078p were skipped as unproven \(no Path-to-TAP link\); 0078c was the next child in file order with a proven link.
+  - Done 2026-12-03: a replication connection registers with backend\_type walsender; datname is NULL for a physical one; state is idle before its first command; the view returns NULL, not an empty string, for unset datname, xact\_start, query\_start, wait events, backend\_xid and backend\_xmin \(all backends\). The FlushAll guard accepts a walsender. New TestPort\_WalsenderActivity \(goopg and PG 18.3; mutation caught\); tmp/wsact-probe.sh matches PG except the streaming wait events \(filed as 0078q\).
+  Movement: yes — tap 019\_replslot\_limit assertions 53/78→56/78
+  - all-goopg 15→16 \(17 passes; 18 needs 0078f\), goopg→PG 16→18 \(17 and 18 pass\), PG→goopg 22. Log: tmp/019-78c-full.txt.
+
+- [x] **M0149-0078d — pg_replication_slots has no inactive_since**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 stops before assertion 21 with: column "inactive\_since" does not exist \(both goopg-primary pairings\) ← inactive\_since exists and is correct \(1 link, proven by the 2026-12-01 run\).
+  - PG \(slot.c\): timestamptz; set when a slot is created and released, cleared \(NULL\) when it is acquired, and set for every slot loaded at startup \(RestoreSlotFromDisk\), where it is not saved. Slots.Acquire and Release are the places to update. View times are stored as text \(ledger, M0149-0081a\), so check the comparisons that 019 makes, in other time zones too. Compare with a private PG 18.3.
+  - Second link found 2026-12-03 \(still within 3\): validate\_slot\_inactive\_since compares the value with to\_timestamp\(0\), and goopg had no to\_timestamp\(double precision\) \(error "to\_timestamp\(text, text\) requires exactly 2 arguments"\).
+  - Done 2026-12-03: Slot.InactiveSince \(not saved\) is set at create, release, advance, a refused acquire of an invalidated slot, and per slot at load; cleared on acquire. pg\_replication\_slots.inactive\_since is a timestamptz, NULL while active. to\_timestamp\(float8\) is PG's float8\_timestamptz \(rounding after the Postgres-epoch shift, NaN and range errors\), typed timestamptz. Tests: TestSlotsInactiveSince, TestToTimestampFloat8 \(both mutation-checked\); tmp/inact-probe.sh and tmp/tots-probe.sh match PG 18.3 except two pre-existing gaps in the ledger \(a timestamptz view cell ignores the session TimeZone; a set-returning call in FROM of pg\_replication\_slot\_advance\). Not done: now\(\)/current\_timestamp and to\_timestamp\(text, text\) are still typed timestamp \(ledger\).
+  Movement: yes — tap 019\_replslot\_limit assertions 56/78→68/78
+  - all-goopg 16→22, goopg→PG 18→24, PG→goopg 22. Remaining: "check that replication has been broken" \(0078e/0078f\) and "have walreceiver pid" \(terminate-walsender\). Log: tmp/019d-full.txt.
+- [x] **M0149-0078e — a goopg standby drops the DETAIL of a rejected START_REPLICATION**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 15 \(PG primary→goopg standby: the DETAIL is never logged\) ← the standby logs the primary's whole error \(1 link, proven by the 2026-12-01 run\).
+  - The standby logs only "START\_REPLICATION rejected: 55000: can no longer access replication slot rep1", because summariseErrorResponse \(replication\_util.go\) keeps only the code and message. 019 looks for the DETAIL: This replication slot has been invalidated due to "wal\_removed". PG logs the error as: could not start WAL streaming: ERROR: ..., followed by DETAIL: ... \(libpqrcv\_startstreaming with pchomp\(PQerrorMessage\)\). Check every user of summariseErrorResponse, the apply worker's retry check on SQLSTATE 55006 \(isPermanent\) among them. Compare with a private PG 18.3 standby.
+  - Done 2026-12-04: the physical walreceiver returns a StartStreamingError for a refused START\_REPLICATION; the launcher logs it at FATAL as PG does: could not start WAL streaming: followed by pchomp\(PQerrorMessage\) \(pqErrorMessage, after libpq's pqBuildErrorMessage3: severity, message, DETAIL, HINT, QUERY, CONTEXT\). Error\(\) keeps the old text, so the isPermanent matchers are unchanged. TestStartStreamingErrorMessage. Not done \(ledger\): the logical apply worker and the other summariseErrorResponse users still log the summary only; goopg retries in place where PG's walreceiver exits and is restarted.
+  Movement: yes — tap 019\_replslot\_limit assertions 68/78→70/78
+  - all-goopg 22→23, PG→goopg 22→23 \(assertion 15 passes\), goopg→PG 24. Only 18 \(0078f\) fails; 19 and 20 are not ported \(0078g\). Log: tmp/019e-full.txt.
+- [x] **M0149-0078f — pg_stat_activity does not show the walreceiver**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 18 \(PG primary→goopg standby: got an empty pid\) ← pg\_stat\_activity on the standby has a row for the walreceiver \(1 link, proven by the 2026-12-01 run\).
+  - Its pid must be the one in pg\_stat\_wal\_receiver. Compare the row with a private PG 18.3 standby, and check that it goes away when streaming stops and after a promotion.
+  - Done 2026-12-04: the walreceiver holds a background activity slot \(WalReceiverIdx\) while it streams: backend\_type walreceiver, the pid of pg\_stat\_wal\_receiver \(now int4, as in PG\), state STATE\_UNDEFINED \(new activity.StateUndefined; state and state\_change NULL\), wait event Activity/WalReceiverMain; released on Close, so it goes with the stream and after a promotion. pg\_stat\_activity returns NULL for unset datid, usesysid, usename, client\_addr, client\_port, state and state\_change. New TestPort\_WalreceiverActivity \(PG 18.3 and goopg standbys of a PG primary, same steps; tmp/walrcv-probe.sh is the PG reference\).
+  - Race gate: TestReplicationStartReplicationStreamsRecord still races about 1 run in 8 to 16, also at HEAD e0f2a1a08 in a clean worktree \(already filed, see the 0080d note\); the rest of the package was race-clean in 4 runs.
+  Movement: yes — tap 019\_replslot\_limit assertions 70/78→72/78
+  - all-goopg 23→24, PG→goopg 23→24, goopg→PG 24: every ported assertion passes in every pairing; 19 and 20 need 0078g \(owner\). Log: tmp/019f-full.txt.
+- [!] **M0149-0078g — 019 pauses a walsender and a walreceiver with SIGSTOP** — blocked-on owner: architecture
+  Kind: impl
+  Parent: M0149-0078
+  - > **[!] blocked-on owner: architecture \(2026-12-01\).** Not selectable.
+  - Path-to-TAP: 019 assertions 19 and 20 ← the walsender and walreceiver are paused, then continued one at a time \(1 link; the PG primary→goopg standby run reached this step\).
+  - Upstream runs kill STOP and CONT on both pids. A goopg pid is a made-up number with no process behind it, and can be somebody else's process, so it must never be signalled. Every pairing has a goopg node, so this step can run in none of them. The port has no code that sends a signal: it stops there with a message. OWNER DECISION NEEDED \(C4's architecture escape hatch\): real processes for these two, as in M0149-0004, or a goopg-only way to pause them, which needs approval as a difference from upstream. Until then 019 can reach at most 72 of 78, so 0078 cannot close.
+- [x] **M0149-0078h — no "invalidating obsolete replication slot" log**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 11 \(both goopg-primary pairings: not logged\) ← the checkpoint that invalidates a slot logs PG's message \(1 link, proven by the 2026-12-02 run after 0078b\).
+  - PG \(ReportSlotInvalidation, slot.c\): LOG invalidating obsolete replication slot "rep1", with a DETAIL for the cause \(The slot's restart\_lsn %X/%X exceeds the limit by %llu bytes.\) and a HINT \(You might need to increase "max\_slot\_wal\_keep\_size".\). If an active walsender held the slot, PG first logs terminating process %d to release replication slot "rep1" \(0078l\). Compare the log lines with a private PG 18.3.
+  - 2026-12-02 \(done\): the checkpoint that invalidates a slot now logs ReportSlotInvalidation's LOG: invalidating obsolete replication slot "rep1", with DETAIL The slot's restart\_lsn %X/%X exceeds the limit by N bytes \(byte for 1\) and HINT You might need to increase "max\_slot\_wal\_keep\_size". N is the distance from the old restart\_lsn to the first byte the checkpoint keeps, as in PG. InvalidateWALRemoved now returns each slot with its old restart\_lsn. The goopg-only WARN "replication slot invalidated by retention" is gone; the summary line stays.
+  - tmp/avail-probe.sh: goopg and a private PG 18.3 print the same three lines \(slog's detail and hint attributes, rendered as DETAIL and HINT by tapnode\). The byte counts differ only because the PG cluster starts at a later segment; both equal the distance to the first kept segment.
+  - Tests: TestRetainInvalidatesByWholeSegments now checks the LOG, DETAIL and HINT \(and that nothing is logged when no slot is invalidated\); TestLogSlotInvalidationText checks the LSN format and the singular. 4 of 4 mutations caught.
+  - 019 \(limit sections only, both goopg-primary pairings\): goopg primary->PG standby passes 11 now \(11 -> 12 of 26\). all-goopg still fails 11, for another reason: its slot is invalidated at the "stability" CHECKPOINT before logstart \(checkpoint\_lsn 23068713, segment 22\), so the message is logged, but too early. With a PG standby the same slot had restart\_lsn 0/1600000 there and was invalidated only at the last CHECKPOINT. Filed as 0078n.
+  - Not rerun: the other 019 sections and the PG primary pairing, which this change cannot reach \(a goopg primary's checkpoint only\). Race: xlog clean.
+  Movement: yes — tap 019\_replslot\_limit assertions 45/78→46/78
+- [x] **M0149-0078i — no "checkpoint complete: " log line**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 13 \(both goopg-primary pairings: not logged\) ← a checkpoint logs PG's "checkpoint complete: " line \(1 link, proven by the 2026-12-02 run after 0078b\).
+  - PG logs it when log\_checkpoints is on \(the PG 18 default\), from LogCheckpointEnd \(xlog.c\), with the buffers, WAL file and timing fields. Check the "checkpoint starting: " line and the restartpoint lines too. Compare with a private PG 18.3.
+  - 2026-12-02 \(done\): ported LogCheckpointStart and LogCheckpointEnd \(xlog.c\) for checkpoints. "checkpoint starting:" lists the request flags in PG's order: the CHECKPOINT command logs immediate force wait, shutdown logs shutdown immediate, end of recovery logs end-of-recovery immediate wait, the timeout logs time, max\_wal\_size logs wal and a request logs force. "checkpoint complete:" has PG's text and fields: buffers written \(the pool's checkpoint write counter, as a delta\) and their share of NBuffers, removed and recycled WAL files \(SlotAwareRetainer.LastRetainCounts\), write, sync and total times, distance and estimate in kB, lsn and redo lsn. Both lines follow log\_checkpoints, at start and on every reload; before, goopg logged its own "checkpoint start" and "checkpoint complete" lines whatever the setting.
+  - tmp/ckptlog-probe.sh: goopg and a private PG 18.3 print the same lines, field for field. lsn and redo lsn equal pg\_control\_checkpoint\(\), and log\_checkpoints = off silences both servers. Zero in goopg, nonzero in PG: SLRU buffers, WAL files added, sync files, longest and average \(ledger\). Restartpoints still log goopg's own lines \(ledger\).
+  - Tests: checkpoint\_log\_test.go \(the flags, the text, and a real checkpoint with a counting pool and retainer, then log\_checkpoints = off\). 6 of 6 mutations caught.
+  - 019 limit sections: assertion 13 passes in both goopg-primary pairings now \(all-goopg 10 -> 11, goopg primary->PG standby 12 -> 13\). Both still stop at 14 \(0078j\).
+  Movement: yes — tap 019\_replslot\_limit assertions 46/78→48/78
+- [x] **M0149-0078j — pg_create_physical_replication_slot returns text, not a record**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 stops at assertion 14 \(both goopg-primary pairings\): SELECT pg\_walfile\_name\(lsn\) FROM pg\_create\_physical\_replication\_slot\('s2', true\) has no column lsn ← the function returns the record \(slot\_name name, lsn pg\_lsn\) as in PG \(1 link, proven by the 2026-12-02 run after 0078b\).
+  - Check the other slot functions that return records \(pg\_create\_logical\_replication\_slot, pg\_replication\_slot\_advance, pg\_copy\_\*\) in the FROM clause and in the select list. Compare with a private PG 18.3.
+  - 2026-12-02 \(done\): the cause was narrower than the title. In FROM, the planner already scanned the function as a record \(planRecordFuncScan, M0149-0060\), so SELECT \* worked; but the analyzer, which resolves column names first, has its own table of function result columns, and the two slot-creation functions were missing from it. So any named column \(lsn, slot\_name, an alias list\) failed with "column does not exist". Both are now in the analyzer table, with PG's names and types \(slot\_name name, lsn pg\_lsn\).
+  - tmp/rec-probe.sh: goopg and a private PG 18.3 now agree on the FROM forms: 019's own query, named columns, IS NULL on lsn, pg\_typeof, the logical function. Still different, not on 019's path: in the select list the function is typed unknown, not record, so \(f\(\)\).lsn fails \(already ledgered, row of 2026-08-10\); pg\_copy\_physical\_replication\_slot and pg\_copy\_logical\_replication\_slot are refused in FROM \(ledger\).
+  - Test: TestPort\_PhysicalSlotReservesOnlyOnRequest \(goopg and PG 18.3\) now also checks named and typed columns, 019's pg\_walfile\_name\(lsn\) and an alias list. It fails when the analyzer entry is removed.
+  - 019 limit sections: assertion 14 passes in both goopg-primary pairings \(all-goopg 11 -> 12, goopg primary->PG standby 13 -> 14\). Both now reach 15 and fail it: filed as 0078o.
+  Movement: yes — tap 019\_replslot\_limit assertions 48/78→50/78
+- [x] **M0149-0078k — the volume checkpoint fires one segment early**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 12 \(all-goopg only: got rep1\|f\|f\|lost\|, want rep1\|f\|t\|lost\|\) ← no checkpoint runs while max\_wal\_size is 40MB \(1 link; the early trigger is proven from the code, its effect on 12 is not yet: check with 0078l\).
+  - PG \(XLogCheckpointNeeded, xlog.c\) checks in XLogWrite, on a finished segment, openLogSegNo >= redoSeg + CheckPointSegments - 1, with CheckPointSegments = max\_wal\_size in segments / \(1 + checkpoint\_completion\_target\). goopg's volumeTriggerFires \(checkpointer.go\) fires one segment earlier when CheckPointSegments >= 2. Compare when a checkpoint starts with a private PG 18.3.
+  - Done 2026-12-02: the link is proven. An instrumented all-goopg run logged a "checkpoint starting: wal" at segment 22, as soon as the redo segment 21 was finished; PG requests one only when it finishes segment 22. That checkpoint invalidated rep1 while the standby was still connected, before the test's own CHECKPOINT, so assertion 11 saw the message too early and the walsender then set restart\_lsn again \(12\).
+  - Fix: elapsedSegmentsNeeded is now CheckPointSegments, not CheckPointSegments - 1. goopg polls a position, and a position in segment N means segment N-1 is the last finished one. The same rule applies to a standby's replay position \(XLogPageRead\). Unit tests updated: TestCheckpointerCheckPointSegments, TestCheckpointerVolumeTriggerThreshold, TestCheckpointerVolumeTriggerRecoveryMeasuresReplay.
+  Movement: yes — tap 019\_replslot\_limit assertions 50/78→52/78
+  - all-goopg 13→15 \(11 and 12 pass\); goopg→PG 15 and PG→goopg 22 unchanged. Log: tmp/019-78k.txt.
+- [ ] **M0149-0078l — an invalidated slot keeps its walsender, and standby replies move it again**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 12 \(all-goopg: restart\_lsn is set again after the invalidation\) ← PG terminates the walsender that holds the slot, and an invalidated slot is never advanced \(1 link, proven by the 2026-12-02 run after 0078b; check 0078k first\).
+  - PG \(InvalidatePossiblyObsoleteSlot, slot.c\) signals the walsender with an active\_pid and waits for it to go. goopg's AdvanceConfirmedFlushLSN moves restart\_lsn on every reply, invalidated or not. Without real processes, end the walsender's stream from inside \(no signal to a goopg pid\).
+  - 2026-12-02 \(0078k loop\): assertion 12 now passes. The slot was invalidated while its walsender was active only because of the early volume checkpoint \(0078k\); in 019's limit section the slot is now inactive when it is invalidated. The defect is real but its Path-to-TAP link is no longer proven; the only 019 step that invalidates an active slot is the SIGSTOP one \(0078g\).
+  - 2026-12-02 \(0078o loop\): seen once more, intermittently, in the goopg→PG pairing: assertions 11 and 12 failed with the slot lost and restart\_lsn set again. Something still invalidates the slot early now and then while a standby is connected; this task's fix would turn that into a stable 12 but not 11. Keep the node log on the next failure \(see the baton's instrumentation note\) before claiming the link.
+  - 2026\-12\-09 \(selection check\): not reproduced. 019 goopg\-primary\-pg18\-standby, 10 runs idle and 10 with 12
+    busy\-loop CPUs at HEAD 4f5ee5b6a: 24/26 every time \(the two unreached are 0078g\). The link stays unproven; tapnode
+    now prints each node's log tail on a failure \(a306ee615\), so the next failure carries the evidence this note asks
+    for. Skipped as unproven, with 0078m, 0078n \(disproven\), 0078p and 0078q.
+- [ ] **M0149-0078m — temporary slots outlive their session**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: none proven yet. Found during 0078b: after PG's pg\_basebackup ran against a goopg primary, its pg\_basebackup\_N slot was still listed. PG drops a temporary slot when its session ends \(ReplicationSlotCleanup\). Prove which 019 assertion it changes before working on it.
+- [ ] **M0149-0078n — after a goopg standby catches up and stops, the slot's restart\_lsn is still far behind**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 11 \(all-goopg: the slot is invalidated at the CHECKPOINT before logstart, so the message comes too early\) ← after reconnect\(\) the slot's restart\_lsn is where the standby flushed, as with a PG standby \(1 link, proven by the 2026-12-02 0078h run: invalidated at segment 22 with a goopg standby, kept until segment 29 with a PG one\).
+  - The walsender moves restart\_lsn from each reply's flush position \(handleStandbyCopyData, AdvanceConfirmedFlushLSN\), and waitForCatchup waits for replay\_lsn in pg\_stat\_replication, which comes from the same reply. So either the goopg standby's flush position is behind its replay position, or a reply is lost or comes from a different session. Probe first: print restart\_lsn, pg\_stat\_replication and the standby's reply positions after each reconnect\(\) on goopg and PG standbys. May also explain all-goopg assertion 12 \(0078k, 0078l\).
+  - 2026-12-02 \(0078k loop\): DISPROVEN for 019. The instrumented run showed restart\_lsn equal to pg\_current\_wal\_lsn\(\) after every reconnect\(\) with a goopg standby. The early invalidation came from the early volume checkpoint \(0078k\), and assertion 11 now passes. Nothing left on 019's path; close or re-scope when selected.
+- [x] **M0149-0078o — a goopg primary lets a standby stream from an invalidated slot**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: 019 assertion 15 \(both goopg-primary pairings: the standby never logs This replication slot has been invalidated due to "wal\_removed".\) ← START\_REPLICATION on an invalidated slot fails as in PG \(1 link, proven by the 2026-12-02 0078j run: the PG 18.3 standby's START\_REPLICATION on rep1 was not refused and hung about 3 minutes, until the primary stopped\).
+  - PG 18 \(StartReplication and StartLogicalReplication, walsender.c, ReplicationSlotAcquire with error\_if\_invalid; RaiseSlotInvalidationError, slot.c\): ERROR 55000 can no longer access replication slot "rep1", DETAIL This replication slot has been invalidated due to "wal\_removed". goopg's replyStartReplication acquires the slot without looking at Invalidated. Check the SQL functions that acquire a slot too \(pg\_replication\_slot\_advance, pg\_logical\_slot\_get\_changes\), and how goopg sends a DETAIL on the replication protocol. With a goopg standby, 15 also needs 0078e. Compare with a private PG 18.3 primary.
+  - Selection 2026-12-02: 0078l, 0078m and 0078n were skipped as unproven \(no Path-to-TAP link after 0078k; see their notes\); 0078o was the first child in file order with a proven link.
+  - Done 2026-12-02: Slots.Acquire refuses an invalidated slot with SlotInvalidatedError \(55000, "can no longer access replication slot", DETAIL with the cause\) after the in-use check, as ReplicationSlotAcquire with error\_if\_invalid does, and the slot stays free. START\_REPLICATION \(physical and logical\) sends the DETAIL; SQL decoding \(SQLSlotChanges\) and pg\_replication\_slot\_advance \(AdvancePhysical\) report the same error. New unit test TestSlotsAcquireInvalidated \(mutation caught\). tmp/inv-probe.sh: advance, get/peek binary changes, both START\_REPLICATION forms, active and drop all match a private PG 18.3.
+  Movement: yes — tap 019\_replslot\_limit assertions 52/78→53/78
+  - goopg→PG 15→16 \(15 passes: the PG standby logs the DETAIL\); all-goopg 15 \(15 still needs 0078e\), PG→goopg 22. Log: tmp/019-78o-full.txt.
+  - Intermittent, seen once in four goopg→PG runs this loop \(tmp/019-78o.txt\): 11 and 12 failed with rep1\|f\|f\|lost\|, the slot invalidated before logstart and its restart\_lsn set again by the connected walsender \(the 0078l symptom\). The node log was not kept; two reruns with logs saved passed. Not attributed.
+
+- [ ] **M0149-0078p — a volume checkpoint request made on a stale redo point runs a second checkpoint**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: none proven. Found in the 0078k loop: right after the test's CHECKPOINT, the primary logged a second "checkpoint starting: wal" while the WAL position was still in the new redo segment \(tmp/019k-primary.log of that loop\). The poll evaluated volumeTriggerFires against the previous redo while the CHECKPOINT command was running, then ran the checkpoint after it.
+  - PG \(XLogWrite, xlog.c\) re-reads RedoRecPtr with GetRedoRecPtr and tests XLogCheckpointNeeded again before RequestCheckpoint, and the checkpointer merges pending requests. Re-test the trigger after taking the checkpoint lock \(checkpointer.go, the volumeC arm\).
+- [ ] **M0149-0078q — a streaming walsender reports the wrong wait event**
+  Kind: impl
+  Parent: M0149-0078
+  - Path-to-TAP: none proven. Found in the 0078c loop \(tmp/wsact-probe.sh\): a caught-up physical walsender shows Client/ClientRead, PG shows Activity/WalSenderMain \(WalSndLoop, walsender.c\); a logical one shows nothing, PG shows Client/WalSenderWaitForWal \(WalSndWaitForWal\).
+  - The goroutine that reads standby replies runs the frame reader's OnBeforeRead hook \(server.go\), which reports ClientRead on the connection's slot. The replication package has no handle on the activity registry; the stream loops in walsender.go and logicalwalsender.go need one, and the read hook must not report while streaming.
+- [x] **M0149-0079 — re-port recovery/t/047_checkpoint_physical_slot.pl to the M0149 contract**
+  Kind: impl
+  Parent: none
+  Upstream: `postgres/src/test/recovery/t/047_checkpoint_physical_slot.pl` — physical slot advanced during a checkpoint keeps a valid `restart_lsn` across a crash.
+  Current shortcut \(audit\): `TestPort_Recovery047CheckpointPhysicalSlot` has no injection point, no `pg_replication_slot_advance`, no `advance_wal`, and no crash + restart check that the WAL at `restart_lsn` still exists. `restart_lsn` is only logged, never asserted. The slot is created offline through the Go API, and the upstream `enable_injection_points` / `check_extension` skip gates are absent.
+  Likely prerequisites \(verify at start\): `injection_points` \(M0149-0034\) incl. `checkpoint-before-old-wal-removal` \(shared with M0149-0038\), `pg_replication_slot_advance`, slot `restart_lsn` vs old-WAL removal ordering. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034. Inventory row stays `port` until this closes.
+  - 2026\-12\-09 STARTED. Path\-to\-TAP: 047 ← injection\_points \(CREATE EXTENSION, attach 'wait', wakeup; the
+    checkpointer's checkpoint\-before\-old\-wal\-removal point and its pg\_stat\_activity wait\) ← 0079a. Every arrow is a
+    047 statement: `CREATE EXTENSION injection_points`, `injection_points_attach\(…,'wait'\)`,
+    `wait_for_event\('checkpointer', …\)`, `injection_points_wakeup`. Design doc 0149\-0079.
+  - 2026\-12\-09 CLOSED: children 0079a \(injection points\), 0079b \(physical slot reserves at the redo pointer\), 0079c
+    \(faithful port\) all done; the TAP test passes on goopg and in the PG 18.3 cold\-start cross\-check, 3/3 runs.
+  Movement: yes — tap 047\_checkpoint\_physical\_slot shortcut → 1/1\.
+- [x] **M0149-0079a — injection points: the injection\_points extension, wait/wakeup, and the checkpointer's checkpoint\-before\-old\-wal\-removal point**
+  Kind: impl
+  Parent: M0149-0079
+  - 2026\-12\-09 DONE. internal/utils/injection ports injection\_point.c's registry and injection\_points.c's actions
+    \(error, notice, wait with 8 wait slots and wakeup counters\) with PG's texts. SQL: injection\_points\_attach /
+    detach / wakeup \(STRICT, void, XX000 errors\); CREATE EXTENSION injection\_points \(knownExtensions\). The
+    checkpointer runs the point after the checkpoint record and before WAL retention \(xlog.c:7351\), reporting
+    wait\_event\_type InjectionPoint and the point's name: activity gained custom wait events
+    \(RegisterCustomWaitEvent, WaitEventInjectionPointNew\).
+    - Probe on a scratch goopg: CHECKPOINT blocks; `SELECT count\(*\) > 0 FROM pg_stat_activity WHERE backend_type =
+      'checkpointer' AND wait_event = 'checkpoint-before-old-wal-removal'` is t; wakeup releases it and clears the
+      wait. Tests TestInjectionPointActions \(\-race\), TestCustomWaitEventRoundTrip.
+  Movement: none — prerequisite; 047's re\-port runs in 0079c\.
+- [x] **M0149-0079b — pg\_replication\_slot\_advance during a held checkpoint, and the slot's restart\_lsn segment after an immediate stop**
+  Kind: impl
+  Parent: M0149-0079
+  - Check at start whether goopg already passes: 047 advances slot\_physical to pg\_current\_wal\_lsn\(\) while the
+    checkpoint waits before WAL removal, wakes it, stops immediate, starts, and asserts pg\_wal holds the segment of
+    the slot's restart\_lsn. PG keeps it because the checkpoint computes its removal horizon from the slots'
+    restart\_lsn as of the checkpoint start \(ReplicationSlotsComputeRequiredLSN / the saved slot state, PG 18 fix for
+    047\). File what fails as its own child.
+  - 2026\-12\-09 DONE. Probe tmp/047\-probe.sh <binary> runs 047's sequence on a scratch goopg. The crash check already
+    held \(the restart\_lsn segment exists after the immediate stop\). The failure was earlier: 047's first
+    `pg_replication_slot_advance\('slot_physical', pg_current_wal_lsn\(\)\)` right after creation raised "cannot advance
+    replication slot to 0/1000408, minimum is 0/1000409" \(safe\_psql would die\). goopg reserved a physical slot at
+    end of WAL \+ 1; PG reserves at the last checkpoint's redo pointer \(slot.c ReplicationSlotReserveWal →
+    GetRedoRecPtr\), on a scratch PG 18.3 below pg\_current\_wal\_lsn\(\).
+    - Fix: xlog.PhysicalSlotReserveLSN \(redo pointer as a PG byte LSN, else end of WAL\) on both sibling paths:
+      pg\_create\_physical\_replication\_slot\(…, true\) and CREATE\_REPLICATION\_SLOT … PHYSICAL RESERVE\_WAL
+      \(replication.Config.CheckpointRedoLSN\). No iterator starts from a physical restart\_lsn; advance and standby
+      feedback already store PG byte LSNs.
+    - Probe passes every step. TestPhysicalSlotReserveLSN; replication and xlog packages PASS; recovery 001 3/3
+      pairings; 019 all\-goopg and goopg\-primary\-pg18\-standby 24/26 each \(the two unreached assertions are the known
+      walsender\-freeze limit, M0149\-0078g\); the 047 shortcut and 12 physical\-slot E2E/port tests PASS.
+  Movement: none — prerequisite; 047's re\-port runs in 0079c\.
+- [x] **M0149-0079c — faithful port of 047 replacing the shortcut TestPort\_Recovery047CheckpointPhysicalSlot**
+  Kind: impl
+  Parent: M0149-0079
+  - RE\-PORT RULES \(baton\): the shortcut function and its inventory row stay until the faithful port closes; then
+    replace both in one commit with make regen\-testport and make check\-testport\-inventory. All assertions, all
+    pairings, 3 stable runs. tapnode has BackgroundPSQL and AdvanceWAL; a WaitForEvent helper is needed.
+  - 2026\-12\-09 DONE. internal/testport/recovery\_047\_checkpoint\_physical\_slot\_test.go follows the .pl step by step
+    \(injection\_points, slot create/advance, checkpoint, advance\_wal 20 twice, background CHECKPOINT held at the point,
+    wait\_for\_event as a pg\_stat\_activity poll, advance, wakeup, "checkpoint complete" in the log, stop immediate,
+    restart, segment check\). C3 for a single\-node test: a PG 18.3 server cold\-started on a copy of the crashed goopg
+    directory reports the same restart\_lsn \(0/290000F8\) and finds its segment. The shortcut function in
+    recovery\_port\_test.go is removed; inventory R\-047 names the new file; make regen\-testport and
+    make check\-testport\-inventory run. 3/3 stable runs \(about 6 s each\).
+  Movement: yes — tap 047\_checkpoint\_physical\_slot shortcut → 1/1 \(goopg and PG 18.3 cold start\)\.
+- [x] **M0149-0080 — re-port subscription/t/001_rep_changes.pl to the M0149 contract**
+  Kind: impl
+  Parent: none
+  Upstream: `postgres/src/test/subscription/t/001_rep_changes.pl` — the canonical publisher/subscriber logical-replication test.
+  Current shortcut \(audit\): `TestPort_Subscription001RepChanges` drives pgoutput in-process \(`PgOutput` → `DecodeMessage` → `ApplyWorker`\) with hand-built tuples. There are no publisher/subscriber servers, no CREATE PUBLICATION / SUBSCRIPTION, and no walsender or libpq connection. It covers 3 operations against \~38 upstream assertions \(publication add/drop table, replica identity full, publish options, ALTER SUBSCRIPTION, `wal_level=minimal` subscriber restart, slot checks, …\). No PG 18.3 variant.
+  Likely prerequisites \(verify at start\): the Tier 7 wire-apply substrate \(`internal/executor/applyworker.go`, `internal/postmaster/subscription_refresh.go`\); overlap M0122-0014 \(`Prerequisite: M0122-0014` where it covers a gap\). Inventory row stays `port` until this closes.
+  - 2026\-11\-30 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription001RepChangesWire \(gated GOOPG\_TAP\_001\) has all 38 upstream assertions, in order, on one publisher and one subscriber. First run: 0/38 all\-goopg, 0/38 PG→goopg, 9/38 goopg→PG. The shortcut func and its row stay until this closes \(re\-port rules 2 and 3\). Design doc 0149\-0080.
+  - 2026-12-01 \(done\): the faithful port replaced the in-process shortcut under the same name, TestPort\_Subscription001RepChanges, now in subscription\_001\_rep\_changes\_test.go with no gate. The old test and the two helpers only it used \(subTuple2, subScanInt2\) are gone. The port was compared with the whole .pl first: the same SQL, waits, log checks and expected values, with all 38 assertions in order. The final test passed 3 runs in a row, 38/38 in each pairing. Row S-001 names it and its pairings. It was not in expected-failures.csv.
+  Movement: none — close\-out: tap 001\_rep\_changes stays 114/114, reached by 0080i \(9/114 in the first run\)
+- [x] **M0149-0080a — COPY FROM accepts rows for a table with no columns**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 initial wait\_for\_subscription\_sync \(tab\_no\_col\) ← COPY FROM zero\-column row \(1 link\).
+  - 2026\-11\-30 \(done\): decodeZeroColumnCopyRow, shared by the TEXT and CSV readers \(CopyReadAttributesText / CSV max\_fields <= 0\): an empty line is a row; anything else is 22P04 "extra data after last expected column". Test TestCopyFromZeroColumnTable. Regress copy / copy2 unchanged \(49 / 225\).
+  Movement: yes — tap 001\_rep\_changes assertions 9/114→41/114 \(all\-goopg 0→9, PG→goopg 0→23, goopg→PG 9→9, of 38 each\)
+- [x] **M0149-0080b — pg\_stat\_io counts walsender WAL reads**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 poll `sum(reads) > 0 … backend_type = 'walsender' AND object = 'wal'` ← the walsender counts and flushes its WAL reads \(1 link\). Both goopg\-publisher pairings time out there after assertion 9. PG: WALRead counts IOOBJECT\_WAL reads; the walsender flushes them \(pgstat\_flush\_io\).
+  - 2026\-11\-30 \(done\): on a workload that fits the 16 MB sender ring, the goopg logical walsender read no file. It served WAL from the ring or the WAL buffer, and read the file only when both missed, so a true count was 0; counting memory copies would have passed the poll with invented numbers. Ported logical\_read\_xlog\_page instead \(RecordIterator.SetFlushedPageReads\): decode only up to FlushedLSN, read XLOG\_BLCKSZ pages from the segment files, and count each pread \(CountWALSenderRead\). A flush with no append wakes the decoder \(Writer.notifyFlush\). Before this, the sender also decoded WAL that was not flushed yet. Test TestRecordIteratorFlushedPageReads: an unflushed record is held back, a flush wakes the reader, and 13 pages take 13 reads. Every assertion reached passes.
+  Movement: yes — tap 001\_rep\_changes assertions 43/114→65/114 \(all-goopg 9→20, goopg→PG 9→20, PG→goopg 25\)
+- [x] **M0149-0080c — the apply worker's cached column map goes stale after local DDL: the goopg server panics** \(S2 — crash; possible wrong\-column writes\)
+  Kind: impl
+  Parent: M0149-0080
+  - > **ESCALATION 2026\-11\-30 \(S2, server crash\) — the owner may raise its rank.** Filed as a proven child of the selected test \(precedent 0061k / 0061m\).
+  - Path\-to\-TAP: 001 "update works with dropped subscriber column" \(assertion 24\) ← the map is rebuilt after local DDL \(1 link\).
+  - Repro: `GOOPG_TAP_001=1 go test -run 'TestPort_Subscription001RepChangesWire/pg18-publisher' ./internal/testport/`. After the subscriber's `ALTER TABLE tab_mixed DROP COLUMN d`, the next replicated UPDATE panics: "index out of range \[3\] with length 3" at applyworker.go:1277, via applyUpdate \(:679\). It is in the apply goroutine, so the whole server dies.
+  - Cause: applyRel.localIdx / claimed / local are cached until the next Relation message. PG invalidates the entry on any relcache change \(logicalrep\_relmap\_invalidate\_cb → logicalrep\_rel\_open rebuilds attrmap\). Untested, from reading the code: DROP then ADD keeps the length, so a stale map could write to the wrong column. Test that case too.
+  - 2026\-11\-30 \(done\): openRel \(logicalrep\_rel\_open\) serves INSERT / UPDATE / DELETE / TRUNCATE and looks the local table up by name for every change; columnMapValid checks the cached map against the live columns before each use. Reproduced on the unfixed code by TestApplyWorkerFollowsLocalDDL: DROP COLUMN panicked; DROP then ADD of the same length decoded "two" into column a \(a parse error only because a is int4, otherwise a silent wrong\-column write\); a re\-created table silently lost the row. Cost of lookup plus check: 54 / 89 / 253 ns for 4 / 16 / 64 columns, 0 allocs. Not covered: DDL concurrent with a change \(M0149\-0110\).
+  Movement: yes — tap 001\_rep\_changes assertions 41/114→43/114 \(PG→goopg 23→25\)
+- [x] **M0149-0080d — ALTER SUBSCRIPTION … CONNECTION is accepted but does nothing**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 "Timed out while waiting for apply to restart after changing CONNECTION" ← the command stores subconninfo and the worker restarts with it \(1 link\). The next assertion also needs the conninfo's `options=''-c log_statement_stats=on''` to reach the publisher's walsender.
+  - It parses to CompatNoopStmt, so the client is told it worked. PG: ALTER\_SUBSCRIPTION\_CONNECTION \(subscriptioncmds.c\) checks the conninfo and updates subconninfo; maybe\_reread\_subscription restarts the worker. The launcher compares only Binary / Origin / Streaming \(applylauncher.go:275\), and the conninfo parser splits on spaces, so a quoted `options` value needs real PQconninfoParse rules.
+  - 2026\-11\-30 \(done\): AlterSubscriptionConnectionStmt checks the conninfo, writes subconninfo and wakes the launcher. remoteParamsChanged ports maybe\_reread\_subscription's comparison: conninfo, slot name, binary, streaming, origin, owner and publications. ParseConninfo \(conninfo\_parse\) now serves both the DDL check and the workers, which used to split on spaces. The startup packet carries the conninfo's options followed by libpqrcv\_connect's datestyle / intervalstyle / extra\_float\_digits. A table sync retry reads the current conninfo.
+  - QUERY STATISTICS needed one more part of libpqrcv\_connect: replication commands do not go through exec\_simple\_query, so PG logs it for ALWAYS\_SECURE\_SEARCH\_PATH\_SQL, which goopg never sent. Sending it exposed a goopg bug: table sync named public tables without a schema, so no table synced \(PG→goopg fell to 0/38\). publisherRelName now always sends the publisher's schema and name \(quote\_qualified\_identifier\).
+  - Results: 001 assertions, all\-goopg 20, PG→goopg 32 \(was 25\), goopg→PG 20. Every assertion reached passes. Regress subscription 121→119 mismatch lines. All other subscription and pgoutput ports pass except 022 \(0069a\). One earlier 001 run crashed the goopg publisher \(M0149\-0113\).
+  Movement: yes — tap 001\_rep\_changes assertions 65/114→72/114 \(PG→goopg 25→32\); regress subscription 121→119
+- [x] **M0149-0080e — ALTER SUBSCRIPTION … RENAME TO is accepted but does nothing**
+  - 2026\-11\-30: now reached. PG→goopg stops at "renaming SUBSCRIPTION" after assertion 32.
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 "check restart on rename" ← the subscription is renamed and its worker restarts under the new name \(1 link\). Not reached by a run yet. Probed: it also parses to CompatNoopStmt, so the .pl's poll for tap\_sub\_renamed cannot succeed. PG: RenameObjectStmt → AlterObjectRename\_internal on pg\_subscription.
+  - 2026\-11\-30 \(done\): AlterSubscriptionRenameStmt renames the registry entry and rewrites the pg\_subscription row; the OID, slot name and pg\_subscription\_rel rows stay. Sync state, apply workers, table syncs, retry timers and the launcher's workers are now keyed by subscription OID, as in PG. Keyed by name, a rename had three failure modes, found by reading the code: \(1\) until its restart the worker found no pg\_subscription\_rel row and skipped changes whose commits it still confirmed, which loses rows; \(2\) it fell back to the bootstrap superuser as the owner; \(3\) a table sync renamed between its commit and its state update copied every row again. Each has a test. remoteParamsChanged now compares the name too.
+  - The regress case exposed a missing permission check \(119→130\): a non\-owner could rename any subscription. RENAME TO now makes AlterObjectRename\_internal's checks \(owner's privileges, then CREATE on the database, before the new name is checked\). CONNECTION, which M0149\-0080d had made effective without an ownership check, now checks ownership too. Checked through real sessions in two databases. The other commands are still open: M0149\-0116.
+  - Also fixed: StopWorker waited forever for a worker that was removed before it started. Two parser tests had pinned the no\-op; one, left without any case, was removed. On two scratch servers, streaming continued after the rename and after a subscriber restart, the slot kept its old name, and DROP left nothing behind.
+  Movement: yes — tap 001\_rep\_changes assertions 72/114→78/114 \(PG→goopg 32→38, complete: 38/38 in both runs\); regress subscription 119→118
+- [x] **M0149-0080f — a goopg publisher sends an externally TOASTed value**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 "update transmits large column value" \(assertion 21\) ← the publisher reassembles an external TOAST value \(1 link\). Both goopg\-publisher pairings stop in the wait\_for\_catchup before it.
+  - `UPDATE tab\_mixed SET b = repeat\('xyzzy', 100000\)` → "external TOAST pointer in logical change not supported" \(pgoutput.go:1012\). Every reconnect hits the same record, so replication on that slot stops for good. PG: ReorderBufferToastAppendChunk collects the transaction's toast\-table inserts and ReorderBufferToastReplace rebuilds the value; a value the UPDATE did not change goes out as 'u' \(LOGICALREP\_COLUMN\_UNCHANGED\).
+  - 2026\-11\-30 \(done\): toast\_decode.go ports ReorderBufferToast*. txn.replay, used by every replay path \(commit, stream segment, streamed commit, prepare\), moves TOAST\-table inserts into a per\-transaction set. pgoutput rebuilds each value from that set and checks the chunk count, order and total size. An UPDATE pointer without chunks goes out as 'u'. The set belongs to the transaction, so a stream segment may end between a value's chunks and its row. A value is dropped once its own row has been handled, published or not, because a batch can log several rows' chunks before the rows.
+  - A TOASTed non\-key column in a key\-only old tuple is now NULL; it used to be an error. These stay errors, because sending 'u' or a short value would lose data silently: an out\-of\-line value in a REPLICA IDENTITY FULL old row or an old key, an unchanged out\-of\-line identity column \(M0149\-0118\), an INSERT without chunks, and incomplete chunks.
+  - Checked against a real PG 18.3 subscriber by checksum, 10 of 10 equal: compressed, external, bytea and jsonb values; unchanged values; one new value; a key change; DELETE; a 40\-row COPY; savepoints; a large insert; two\-phase; after a publisher restart. Streaming was checked on the wire: with the transaction still open, pg\_recvlogical had received 468,558 bytes, which matches 18 whole rows \(1 and 10 checked\). Every other subscription and pgoutput port that ran passes \(61\).
+  Movement: yes — tap 001\_rep\_changes assertions 78/114→92/114 \(all-goopg 20→27, goopg→PG 20→27, PG→goopg 38\)
+- [x] **M0149-0080g — goopg implements log\_statement\_stats \(QUERY STATISTICS\)**
+  Kind: impl
+  Parent: M0149-0080
+  - Path\-to\-TAP: 001 "log\_statement\_stats in CONNECTION string had effect on publisher's walsender" \(assertion 26, both goopg\-publisher pairings; proven by the 2026\-11\-30 run\) ← the goopg publisher logs QUERY STATISTICS \(1 link\).
+  - The GUC exists only in the generated table \(pg\_gucs\_gen.go:226\). PG: ResetUsage / ShowUsage in exec\_simple\_query and the extended\-protocol functions \(postgres.c\). The subscriber already sends the option and runs the search\_path query through the simple\-query path, so that query must log it on a walsender connection. Include the GUC check hooks \(log\_statement\_stats excludes log\_parser\_stats, log\_planner\_stats and log\_executor\_stats\).
+  - 2026\-12\-01 \(done\): statement\_usage.go ports ResetUsage / ShowUsage. A simple query \(a COPY FROM STDIN when its data ends\), Parse, Bind and Execute log QUERY / PARSE MESSAGE / BIND MESSAGE / EXECUTE MESSAGE STATISTICS, only on success and with the setting they started with. A private PG 18.3 server and goopg were asked the same questions and gave the same answers, except for the conflict with log\_parser\_stats and its siblings, which goopg does not have. The numbers, except elapsed time, cover the whole server process, because goopg runs every session in one process.
+  - Security: the parameter is superuser\-only, but two checks did not work for a direct login. Startup options were never checked, and SET read connTx.NonSuperuserRole, which is empty after any login. SetStartup now checks, with the hook installed first, and refuses the connection like PG \(FATAL 42501\). settingsRole uses the session user when no other role is set. This covers every superuser\-only parameter. The same empty field opens much more: M0149\-0119.
+  - Regress: 13 role and settings cases gave the same results on this build and at d5c30fe57 in the same batch. subscription \(118\), publication \(385\) and security\_label \(PASS\) are also the same alone. Cases that run together change each other's results, so the recorded numbers were measured one case at a time. publication 576→385 and create\_procedure 33→28 replace out\-of\-date records and are not credited to this task.
+  - TestApplyLauncherStopAllOnShutdown had been flaky since M0149\-0080e \(1 of 60 with \-race; 0 of 60 at 0eb30eb22\): it took a registered worker for a running one. It now waits for the workers to start \(400 of 400\). The product code was right.
+  Movement: yes — tap 001\_rep\_changes assertions 92/114→94/114 \(all-goopg 27→28, goopg→PG 27→28, PG→goopg 38\)
+- [x] **M0149-0080h — REPLICA IDENTITY is lost at a restart** \(S2 — lost catalog state\)
+  Kind: impl
+  Parent: M0149-0080
+  - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED\) — the owner may raise its rank.** Filed as a proven child of the selected test \(precedent 0061k / 0061m / 0080c\).
+  - Path\-to\-TAP: 001 `DELETE FROM tab\_ins WHERE a > 0` fails after the publisher restart, where both goopg\-publisher pairings stop after assertion 28 ← the replica identity survives a restart \(1 link\).
+  - Reproduced on a scratch server: pg\_class.relreplident is f after ALTER TABLE ... REPLICA IDENTITY FULL and d after a clean restart. UPDATE and DELETE on a published table without a primary key are then refused: "cannot delete from table ... because it does not have a replica identity and publishes deletes". Check that the ALTER writes the pg\_class row and that the startup reload reads it, for FULL, NOTHING and USING INDEX \(pg\_index.indisreplident\), in every database, and after a crash.
+  - 2026-12-01 \(done\): two bugs. The reload never read pg\_class.relreplident or pg\_index.indisreplident. resyncIndexHeapRow \(since 29daeb725, 2026-08-04\) removed the old pg\_index row from the session database but wrote the new one to the default database, so in any other database every index made by CREATE INDEX, unique ones included, was gone after a clean restart. Both were reproduced and are fixed. Indexes already lost have to be created again. Test: TestPort\_ReplicaIdentitySurvivesRestart \(two databases, two clean restarts, a kill\).
+  Movement: yes — tap 001\_rep\_changes assertions 94/114→112/114 \(all-goopg 28→37, goopg→PG 28→37, PG→goopg 38\)
+- [x] **M0149-0080i — a goopg publisher does not log that it skipped an empty transaction**
+  Kind: impl
+  Parent: M0149-0080
+  - Path-to-TAP: 001 assertion 29, "empty transaction is skipped" \(both goopg-publisher pairings; the only failure left, proven by the 2026-12-01 run\) ← pgoutput logs DEBUG1 "skipped replication of an empty transaction with XID: %u" \(1 link\).
+  - PG: pgoutput\_commit\_txn \(pgoutput.c:649\). Check the streamed and two-phase cases against PG, and that log\_min\_messages from the test reaches the walsender.
+  - 2026-12-01 \(done\): the missing line was a symptom: goopg sent BEGIN and COMMIT for every transaction, even with nothing published. PgOutput now sends the BEGIN with the first message that goes out \(pgoutput\_send\_begin\) and no COMMIT without one \(pgoutput\_commit\_txn\). Streamed and two-phase transactions are not held back. Under synchronous replication, the walsender sends a keepalive for a skipped transaction \(WalSndUpdateProgress\). A DELETE without an old tuple is not sent. The SQL functions use the same rule. The plugin logs to the server's logger, because log\_min\_messages does not affect a plain slog.Debug.
+  - Checked against a private PG 18.3: the LSNs of the SQL function rows match for inserts and messages, and unpublished commits take about 5 ms with a synchronous PG subscriber and 10 ms with a goopg one. No automated test covers the keepalive. Three 001 runs in a row passed 114/114. Next: close M0149-0080 \(replace the shortcut and its inventory row in one commit\).
+  Movement: yes — tap 001\_rep\_changes assertions 112/114→114/114 \(all three pairings 38/38\)
+- [x] **M0149-0081 — re-port subscription/t/004_sync.pl to the M0149 contract**
+  Kind: impl
+  Parent: none
+  Upstream: `postgres/src/test/subscription/t/004_sync.pl` — initial table synchronisation by tablesync workers.
+  Current shortcut \(audit\): `TestPort_Subscription004Sync` simulates the initial COPY as a batch of INSERT messages applied in-process. There is no tablesync worker, no `copy_data`, no `pg_subscription_rel` state waits, no unique-violation-during-sync recovery, no REFRESH and no tablesync-slot cleanup check \(\~9 upstream\). No PG 18.3 variant.
+  Likely prerequisites \(verify at start\): tablesync over libpq \(COPY from the publisher, `pg_subscription_rel` i→d→s→r states\), sync-worker error retry, tablesync slot / origin cleanup on DROP SUBSCRIPTION; overlap M0122-0014. Inventory row stays `port` until this closes.
+  - 2026-12-01 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription004SyncWire \(gated GOOPG\_TAP\_004\) has all 9 upstream assertions, in order, in three pairings. First run 13/27: all-goopg 2/9, PG→goopg 2/9, goopg→PG 9/9. Both goopg-subscriber pairings stop at the same wait \(0081a\). The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0081.
+  Movement: none — baseline 13/27; no product change
+  - 2026-12-01 \(done\): the faithful port replaced the in-process shortcut under the same name, TestPort\_Subscription004Sync, now in subscription\_004\_sync\_test.go with no gate. The old test and the three helpers only it used \(subDrive, subScanInt1, scanIntCol\) are gone. A script compared the port with the .pl first: all 52 steps are the same and in the same order. The final test passed 3 runs in a row, 9/9 in each pairing. Row S-004 names it and its pairings. It was not in expected-failures.csv.
+  Movement: none — close\-out: tap 004\_sync stays 27/27, reached by 0081b \(13/27 in the first run\)
+- [x] **M0149-0081a — pg_stat_subscription shows no subscriptions or workers**
+  Kind: impl
+  Parent: M0149-0081
+  - Path-to-TAP: 004 times out waiting for "SELECT pid IS NOT NULL FROM pg\_stat\_subscription WHERE subname = 'tap\_sub2' AND worker\_type = 'apply'" \(both goopg-subscriber pairings, after assertion 2; proven by the 2026-12-01 run\) ← pg\_stat\_subscription shows the running apply worker \(1 link\).
+  - Reproduced \(tmp/sub2-probe.sh\): two subscriptions are streaming and the view is empty. From reading the code: initdb/open.go creates the xlog.Subscribers registry, but only tests register workers in it.
+  - PG: pg\_stat\_subscription \(system\_views.sql\) is pg\_subscription LEFT JOIN pg\_stat\_get\_subscription\(NULL\) \(launcher.c\), so a subscription without a worker still has a row, with a NULL pid. worker\_type is apply, parallel apply or table synchronization; goopg has leader and tablesync. goopg declares every column as text, with empty strings for NULL. Check where the apply, table sync and parallel apply workers start and stop \(applylauncher.go, tablesync\_manager.go, the parallel apply workers\), that a worker's row goes away on every exit, the pg\_stat\_get\_subscription function, and a renamed subscription. Compare with a private PG 18.3.
+  - 2026-12-01 \(done\): the view is pg\_subscription LEFT JOIN the running workers, with PG's types, NULLs, worker\_type names and -infinity times. The server now registers its workers, with pids from the backends' sequence: each connection attempt of the apply worker \(new pid each time\), each parallel apply worker \(with its leader's pid\) and each table sync worker. All are removed on every exit. UpdateStats is UpdateWorkerStats. Compared with a private PG 18.3: the same rows, types and NULLs, with one difference, caused by M0149-0124. The -infinity times come from PG's code and a unit test.
+  Movement: yes — tap 004\_sync assertions 13/27→25/27 \(all-goopg 2→8, PG→goopg 2→8, goopg→PG 9\)
+- [x] **M0149-0081b — pg_replication_origin_status does not exist**
+  Kind: impl
+  Parent: M0149-0081
+  - Path-to-TAP: 004 assertion 9 "all replication origins have been cleaned up" \(both goopg-subscriber pairings fail with: relation "pg\_replication\_origin\_status" does not exist; proven by the 2026-12-01 run\) ← the view exists and has no rows after DROP SUBSCRIPTION \(1 link\).
+  - PG: SELECT * FROM pg\_show\_replication\_origin\_status\(\) \(system\_views.sql; origin.c\), revoked from public. Show the real origins and their progress \(local\_id, external\_id, remote\_lsn, local\_lsn\), not an empty view that would pass the test without checking anything. Port the permission checks too. Check where goopg keeps origin progress \(pg\_replication\_origin, replication\_views.go\). Related: M0149-0069a and the pg\_replication\_origin\_* functions.
+  - 2026-12-01 \(done\): transam/replorigin.go keeps PG's replication\_states in memory, and the view shows them. Starting a worker makes the entry. Commit, PREPARE, COMMIT PREPARED and ROLLBACK PREPARED records move it, and a failed apply never does. DROP SUBSCRIPTION removes it. Both of PG's permission checks are ported \(SELECT on the view, then EXECUTE on its function\). Compared with a private PG 18.3: every progress step is the same, and remote\_lsn is exactly the publisher's commit end. The only permission difference is that goopg does not record GRANT EXECUTE on a built-in function, so it still refuses. Three 004 runs in a row passed 27/27. Next: close M0149-0081 \(replace the shortcut and its inventory row in one commit\).
+  - Also fixed: after a PREPARE, DetachToDedicatedSlot left the origin on the released transaction slot, so the next transaction there, even a local one, could commit with the subscription's origin. TestDetachClearsTxnOrigin fails without the fix.
+  - Not covered: progress is lost at a restart and is not used to choose where streaming starts \(M0149-0056d, owner-gated\), and table sync origins are not shown.
+  - Regress, measured one case at a time and recorded with the runner: prepared\_xacts 65→48, replica\_identity 14→12 and cluster 242→239. The old records were out of date and no A/B was run, so these are not credited to this task. The last two had already changed when M0149-0080h measured them, but it did not record them.
+  Movement: yes — tap 004\_sync assertions 25/27→27/27 \(all three pairings 9/9\)
+- [x] **M0149-0082 — re-port subscription/t/026_stats.pl to the M0149 contract**
+  Kind: impl
+  Parent: none
+  Upstream: `postgres/src/test/subscription/t/026_stats.pl` — `pg_stat_subscription_stats` error and conflict counters and their reset.
+  Current shortcut \(audit\): `TestPort_Subscription026Stats` checks goopg's in-process `xlog.Subscribers` registry \(the `pg_stat_subscription` backing\) — not the view upstream tests. `apply_error_count`, `sync_error_count`, `confl_insert_exists`, `confl_delete_missing`, `stats_reset`, `pg_stat_reset_subscription_stats` and stats removal on DROP SUBSCRIPTION are all absent \(\~12 upstream\). No servers, no PG 18.3 variant.
+  Likely prerequisites \(verify at start\): `pg_stat_subscription_stats` counters fed by real apply/sync errors and conflicts, `pg_stat_reset_subscription_stats`, stats persistence/drop; overlap M0122-0014 and M0149-0056 \(conflict stats\). Inventory row stays `port` until this closes.
+  - 2026-12-01 \(started\): audit confirmed; the shortcut starts no server. TestPort\_Subscription026StatsWire \(gated GOOPG\_TAP\_026\) has every upstream assertion, in order, in three pairings. There are 13: 12 in the file, one of which runs twice. First run 15/39: all-goopg 1/13, PG→goopg 1/13 \(0082a\), goopg→PG 13/13 but not complete, because the last wait times out \(0082b\). The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0082.
+  Movement: none — baseline 15/39; no product change
+  - 2026-12-01 \(done\): the faithful port replaced the in-process shortcut under the same name, TestPort\_Subscription026Stats, in subscription\_026\_stats\_test.go with no gate. The old test and its helpers were all of subscription\_port\_test.go, so that file is gone. Nothing lost coverage: applyworker\_test.go and subscriber\_mon\_test.go still test SetStatHandle, MarkMessage and AdvanceReceivedLSN.
+  - The comparison ran both tests against recording stubs \(tmp/cmp026.py\): the .pl itself with stubbed Perl modules, and the Go body converted to Python. All 69 steps are the same and in the same order, including 13 assertions and 9 waits. It caught all five errors put into a copy of the port on purpose.
+  - The final test passed 3 runs in a row, 13/13 in each pairing. Row S-026 names it and its pairings. It was not in expected-failures.csv.
+  Movement: none — close-out: tap 026\_stats stays 39/39, reached by 0082c \(15/39 in the first run\)
+- [x] **M0149-0082a — pg_stat_subscription_stats counts nothing**
+  Kind: impl
+  Parent: M0149-0082
+  - Path-to-TAP: 026 times out waiting for sync\_error\_count > 0 \(both goopg-subscriber pairings, after assertion 1; proven by the 2026-12-01 run\) ← a failed table copy counts in pg\_stat\_subscription\_stats \(1 link\).
+  - The failed copy is logged, but registerStatSubscriptionStatsView \(initdb/replication\_views.go\) returns a constant 0 for every counter. PG: pgstat\_subscription.c keeps an entry for each subscription, created by CREATE SUBSCRIPTION and dropped by DROP SUBSCRIPTION. Callers: start\_table\_sync, start\_apply and DisableSubscriptionAndExit \(errors\), and ReportApplyConflict \(conflicts\). Check all seven conflict counters, when PG makes pending counts visible, and whether they survive a clean restart and are discarded after a crash. Compare with a private PG 18.3.
+  - Do not let assertions 12 and 13 pass without checking anything: pg\_stat\_have\_stats\('subscription', ...\) always returns false \(haveStats, pgstat\_file.go\). It must be true before the drop, and a test must check that. The run has not reached pg\_stat\_reset\_subscription\_stats; file it as its own task only if a run proves it is a blocker.
+  - 2026-12-01 \(done\): executor/pgstat\_subscription.go keeps an entry per subscription, made by CREATE and removed by DROP. A late report cannot bring a dropped entry back. Table sync errors, apply errors and all seven conflict types are counted at PG's call points. Entries use PG's 80-byte layout in pgstat.stat: a clean restart keeps them and a crash discards them. pg\_stat\_have\_stats is true until the drop, with tests, so assertions 12 and 13 check something. stats\_reset is NULL until a reset.
+  - Compared with a private PG 18.3 over 20 steps \(tmp/substats-probe.sh\): the same counters changed in every step \(which ones, not by how much\). The comparison corrected one assumption: PG counts an apply error when a walsender shuts down, because walrcv\_endstreaming fails after the bare CommandComplete. The receive loop now handles every received frame before it looks at a closed connection; it used to choose at random.
+  - The loop that did this work was cut off after its gates, before the commit. The next loop found the staged code identical to the stamped code \(code\_tree 9239c7f1\), reran 026 on it, ran 015 and committed.
+  Movement: yes — tap 026\_stats assertions 15/39→19/39 \(all-goopg 1→3, PG→goopg 1→3, goopg→PG 13, not complete\)
+- [x] **M0149-0082b — pg_replication_slots.active_pid is never NULL and never a pid**
+  Kind: impl
+  Parent: M0149-0082
+  - Path-to-TAP: 026 times out after assertion 13, waiting for a slot with active\_pid IS NULL \(goopg→PG; proven by the 2026-12-01 run\) ← active\_pid is NULL for an inactive slot \(1 link\).
+  - Reproduced \(tmp/slot-probe.sh\): active becomes false within 2 seconds and the slot can be dropped, but active\_pid is always an empty text value, even while walsender 8 is streaming. PG \(pg\_get\_replication\_slots, slotfuncs.c\): int4, the owner's pid while the slot is in use, otherwise NULL. Slots.SetActive records no pid. Set it wherever a slot is acquired \(logical and physical walsenders, the SQL functions\) and clear it on every release. Check the messages that name the pid, such as "replication slot ... is active for PID ...", and compare with a private PG 18.3. Other columns of the view are also text; file those separately if they matter.
+  - 2026-12-01 \(done\): Slots.Acquire\(name, pid\) and Release\(name, pid\) replace SetActive, and the pid is the only record that a slot is in use, as in PG. It is not saved, so every slot is free after a restart. Logical and physical walsenders hold the slot while they stream. pg\_logical\_slot\_get\_binary\_changes and its peek variant now hold it for the whole call \(they only checked it before\) and free it on every exit. active\_pid is int4, or NULL for a free slot. Every refusal says "replication slot ... is active for PID ...", without a statement position.
+  - The subscriber decided whether to retry by matching the old message text, so the new text would have stopped its retries. It never matched a PG publisher's message. It now matches SQLSTATE 55006 in a START\_REPLICATION rejection, so it retries with both.
+  - Compared with a private PG 18.3 \(tmp/slotpid-probe.sh\): the same columns, type, pids \(joined to pg\_stat\_replication\), messages and SQLSTATEs while idle, streaming, after kill -9 of both clients, and after SQL decoding. Two SQL decoding SQLSTATEs were corrected from it and from the source \(odd option count 0A000, physical slot 55000\). Two differences remain \(ledger\): ALTER\_REPLICATION\_SLOT does not wait for the holder, and pg\_drop\_replication\_slot returns NULL instead of void.
+  - Movement detail: the goopg→PG pairing already had 13/13, so the count cannot change. It now also passes the final active\_pid wait and completes \(1 run\).
+  - Ports: 93 passed, 6 skipped behind their own gates, 0 failed. The first batch hit its 58-minute limit 36 seconds into 029 because it was too large, so the last 8 ran separately. 015 passed, but its goopg→PG pairing took 447 s \(407 s for 0082a, 291–315 s before\): the cause is not known, so keep watching it. The race run failed only on M0149-0112, and the changed files are not in its trace.
+  - The loop that did this work was cut off after its gates and records, before the commit. The next loop found the staged code unchanged \(code\_tree 1e1168bc, the same as all three required stamps\) and committed it.
+  Movement: none — 026\_stats stays 19/39; the goopg→PG pairing \(13/13\) now completes
+- [x] **M0149-0082c — pg_stat_reset_subscription_stats does not exist**
+  Kind: impl
+  Parent: M0149-0082
+  - Path-to-TAP: 026 stops after assertion 3 in both goopg-subscriber pairings with: function pg\_stat\_reset\_subscription\_stats does not exist \(proven by the 2026-12-01 run\) ← the function resets the statistics and sets stats\_reset \(1 link\).
+  - PG \(pgstatfuncs.c\): NULL resets every subscription; OID 0 is ERROR 22023 "invalid subscription OID 0"; EXECUTE is revoked from PUBLIC \(system\_functions.sql\). Check what PG does for an OID without an entry, and after a crash, when entries are missing. optimizer/planner.go already lists the name. The test also compares stats\_reset with a timestamptz text value, and system view times are stored as text \(ledger row for M0149-0081a\), so check that the comparison is right. Compare with a private PG 18.3.
+  - 2026-12-01 \(done\): an OID resets one entry and NULL resets them all, with the same reset time. A reset zeroes the counters and sets stats\_reset; it never makes an entry \(an unknown OID, or after a crash\), and a rollback does not undo it. OID 0 is 22023. EXECUTE, revoked from PUBLIC, is checked before the argument is evaluated, for SET ROLE and for a direct login \(so M0149-0119 does not affect this function\). The check is now shared with pg\_replication\_origin\_status \(checkRevokedFunctionExecute\).
+  - Compared with a private PG 18.3 \(tmp/subreset-probe.sh\): the same resets, NULLs, errors and permissions, the same comparisons of stats\_reset with a timestamptz in two other time zones, and the same state after a clean restart and after a crash. The differences that remain are in the ledger.
+  - 026 passed 39/39 in all three pairings \(1 run\), with no further blocker. Next: close M0149-0082 \(compare the port with the .pl by script, 3 runs in a row, then replace the shortcut and its inventory row in one commit\).
+  - Ports: 9 related ports passed \(001, 004, 027, 029\_on\_error, 030, 035, 100, recovery 029 and TestPort\_ReplicationOriginStatus, which now also covers the reset\). 015 and 022 were not run. The change adds only a reset function and moves one permission check.
+  - A/B for the regress case, same runner, one case at a time: the previous commit \(c335ad106\) measures 118 and this one 107. The 11 lines that now match are exactly the output of the reset function. The stats case is unchanged \(234\).
+  - The loop that did this work was cut off after its gates. The next loop found the staged code unchanged \(code\_tree f9d89af9, the same as all three required stamps\), ran the ports and the A/B, recorded the count and committed.
+  Movement: yes — tap 026\_stats assertions 19/39→39/39 \(all three pairings 13/13\); regress subscription 118→107
+- [!] **M0149-0083 — re-port recovery/t/038_save_logical_slots_shutdown.pl to the M0149 contract**
+  Kind: impl
+  Parent: none
+  - > **[!] blocked-on owner: the stop rule \(2026-12-01\).** Banner item 10: "`Movement: none` twice in a row on one lineage = stop that lineage". M0149-0125 and M0149-0083b were both `none`, one after the other: the count was already 6/6 \(reached by 0083a\). Neither was a detour. 0125 fixed a proven PG-node failure under contract C2, and 0083b fixed a proven intermittent failure of assertion 2. Neither can change the count, and the rule has no exception, so 0083b was not relabelled.
+  - OWNER DECISION NEEDED: may the close-out go ahead? No product work is known to remain. 038 passed 20 of 20 runs \(60 of 60 pairing runs at 2/2\). All children are closed. Left to do: compare the port with the .pl by running both against stubs, run the final test 3 times in a row, and replace the shortcut and row R-038 in one commit. Its Movement will also be `none`, as every close-out's is. Until then the old test and its row stay as they are \(re-port rule 2\), and the faithful port stays gated by GOOPG\_TAP\_038.
+  Upstream: `postgres/src/test/recovery/t/038_save_logical_slots_shutdown.pl` — logical slots flushed at the shutdown checkpoint; `confirmed_flush_lsn` equals the latest checkpoint location.
+  Current shortcut \(audit\): `TestPort_Recovery038SaveLogicalSlots` creates a logical slot offline through the Go API and only checks that it survives a restart. Upstream's publisher + subscriber setup and the comparison of `confirmed_flush_lsn` with `pg_controldata`'s "Latest checkpoint location" are dropped. The func comment claims JSON slot files \(stale: `slots_pg.go` writes PG's 200-byte `ReplicationSlotOnDisk` plus a 64-byte goopg NameData extension — verify that extension against C2\). No PG 18.3 variant.
+  Likely prerequisites \(verify at start\): wire subscription \(Tier 7\), shutdown-checkpoint slot flush \(`CheckPointReplicationSlots` with `is_shutdown`\), PG 18.3 `pg_controldata` on the goopg data dir, a slot state file byte-identical to PG's. Inventory row stays `port` until this closes.
+  - 2026-12-01 \(started\): audit confirmed; the shortcut starts a server but makes its slot offline through the Go API, never compares the two positions, and has no subscriber. TestPort\_Recovery038SaveLogicalSlotsWire \(gated GOOPG\_TAP\_038\) makes both upstream assertions, in order, in three pairings, on durable nodes, and reads the control file with PG's pg\_controldata. First run 4/6: PG→goopg 2/2, all-goopg and goopg→PG 1/2 each. Both stop at the same wait \(0083a\). Assertion 2 has not run with a goopg publisher, so whether the slot is flushed at the right position is not known. The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0083.
+  - The slot state file check that this task asks for found two goopg defects that no 038 assertion covers: M0149-0125 \(file format\) and M0149-0126 \(S2\). Both are filed, not worked. OWNER DECISION NEEDED: can 0083 close while 0125 is open? C2 names this file. \(2026-12-01: answered by the rules, see 0125: no, so 0125 became a child of 0083.\)
+  Movement: none — baseline 4/6; no product change
+- [x] **M0149-0125 — the state file of a logical slot is not in PG's format** \(filed 2026-12-01 by M0149-0083; breaks contract C2, reproduced; nearby, not worked\)
+  Kind: impl
+  Parent: M0149-0083
+  - 2026-12-01: moved under M0149-0083 as its child. No owner decision was needed, because the milestone's rules already answer the question: a task stays open until the contract holds for everything its test exercises \(038 is about saving these files, and C2 names them\), every PG-incompatible feature is a child \(task model 3\), and 0083 lists "a slot state file byte-identical to PG's" as a prerequisite. The banner makes pg\_replslot part of the pass condition.
+  - Path-to-TAP: 038 under contract C2 ← PG 18.3 can use the slot files that goopg saves at shutdown \(1 link; proven by a PG node: started on a copy of goopg's data directory, it shows every logical slot as physical and fails with "cannot use physical replication slot for logical decoding", tmp/slotpg-probe.sh\).
+  - Reproduced on 918849a14 \(tmp/slotfile-probe.sh, against a private PG 18.3\). \(1\) goopg writes database OID 0 for every logical slot; PG writes the database's OID \(5 for postgres\). PG calls a slot physical when that OID is 0 \(SlotIsPhysical, slot.h\), so a PG server started on goopg's data directory should treat them as physical; that was not run. \(2\) A slot made with CREATE\_REPLICATION\_SLOT has 264 bytes: goopg adds the database name after PG's 200. PG's loader reads only the fixed part and its length.
+  - First step: set DatabaseOID when the slot is created and drop the extra bytes, taking the name from the OID. Decide the kind from the OID, as PG does, and handle state files that older builds wrote. Then start PG 18.3 on a goopg data directory that has a logical slot, and the reverse.
+  - 2026-12-01 \(done\): the state file of every slot is PG's 200 bytes. A logical slot stores its database's pg\_database.oid \(1 for template1, not its namespace OID\), and the kind is read from it, as in PG. The view's datoid and database come from the OID, so a renamed database shows its new name. SQL-created slots use the same path and save their plugin \(this fixes the cause of M0149-0126\); Create now makes only physical slots. Files from older builds are converted once at startup, before anything can save a slot. A slot whose database is gone is kept and logged.
+  - CREATE\_REPLICATION\_SLOT ... LOGICAL on a connection without a database is now refused with 55000 "logical decoding requires a database connection" \(CheckLogicalDecodingRequirements\); goopg used to make the slot in postgres. Four wire tests relied on that and now connect to a database.
+  - Compared with a private PG 18.3 \(tmp/slotdb-probe.sh: files, view, rename, restart\): the same, except that a renamed database gets its old name back after a restart \(M0149-0128, filed\). PG 18.3 on a copy of goopg's data directory now shows the slots as logical and decodes them without an error, but returns none of goopg's changes, because goopg logs no RUNNING\_XACTS record when it creates a slot \(M0149-0129, filed\). TestPort\_LogicalSlotFilesOnPG checks the slots, not what PG returns, and says so; it fails with the old format.
+  - Not done: starting goopg on a PG data directory that has a logical slot.
+  - Ports: 64 of 65 that ran passed \(49 logical, 15 recovery and client ports; PgRecvlogical030 skipped\). 022 pg18-B-goopg-A-C failed: see M0149-0069a. 038 failed once: see M0149-0083b. 015 was not run. The race run failed only on M0149-0112. Regress database 0 and subscription 107, both unchanged.
+  Movement: none — file format under contract C2; no 038 assertion reads it
+- [x] **M0149-0083a — the walsender does not log where logical decoding starts**
+  Kind: impl
+  Parent: M0149-0083
+  - Path-to-TAP: 038 times out after assertion 1, waiting for "Streaming transactions committing after X/X, reading WAL from X/X." in the restarted publisher's log \(all-goopg and goopg→PG; proven by the 2026-12-01 run\) ← the publisher logs it \(1 link\).
+  - PG \(CreateDecodingContext, logical.c\): LOG 'starting logical decoding for slot "%s"' with that text as its DETAIL, where X/X are the slot's confirmed\_flush and restart\_lsn. No goopg file contains the text. Log the slot's real values at the point where PG does, for walsenders and for the SQL decoding functions, through cfg.Logger \(plain slog calls never reach the log\). Assertion 2 compares this value with the control file, so the values must be the ones decoding really uses. Compare with a private PG 18.3. File a wrong confirmed\_flush position as its own task only if the next run proves it.
+  - 2026-12-01 \(done\): logDecodingStart logs PG's message and DETAIL as the last step before decoding, for logical walsenders and the SQL decoding functions, with the slot's confirmed\_flush and restart\_lsn. The caller holds the slot, so they cannot change. A start refused because of its options logs nothing. The walsender also logs "X/X has been already streamed, forwarding to X/X" \(same PG function\).
+  - The message would have been false for the SQL functions. They never set the decoding start point, so when restart\_lsn was behind confirmed\_flush they returned transactions that had already been confirmed. They now set it, as the walsender does.
+  - Compared with a private PG 18.3 \(tmp/decstart-probe.sh\): the same log text, positions and timing, and the same row counts, except for one older bug, which is also there on 41da664ac: M0149-0127 \(S2, filed, not worked\). TestSQLDecodingStart fails without the start point fix.
+  - 038 passed 6/6 \(1 run\). Assertion 2 ran with a goopg publisher for the first time and passed, so the shutdown checkpoint saves the right position and no new blocker appeared. Next: close M0149-0083, after the owner's decision about M0149-0125.
+  - Ports: 50 passed, 0 failed; 1 skip, the gated 038 port \(run separately\). 015 and the other recovery ports were not run. The race run failed only on M0149-0112, and the changed code is not in its trace.
+  Movement: yes — tap 038\_save\_logical\_slots\_shutdown assertions 4/6→6/6 \(all three pairings 2/2\)
+- [x] **M0149-0083b — a confirmation during shutdown is saved after the shutdown checkpoint**
+  Kind: impl
+  Parent: M0149-0083
+  - Path-to-TAP: 038 assertion 2 \(all-goopg, intermittent\) ← at shutdown, the saved confirmed\_flush is the one from before the shutdown checkpoint record \(1 link; proven by the failing assertion on 2026-12-01: got 0/2000708, want 0/2000690\).
+  - 0/2000708 is the end of the shutdown checkpoint record. It failed in 1 of 10 all-goopg runs \(one with M0149-0083a, the failure, then 8 repeats that passed\); goopg→PG passed all 10. The code involved was not changed by M0149-0125, but no A/B was run. This corrects the M0149-0083a note that the saved position is right: that was one run.
+  - Cause, from reading the code \(not proven by a trace\): goopg saves a slot on every confirmation \(AdvanceLogicalFeedback writes the file\), so when the subscriber confirms the shutdown checkpoint record before the connection closes, that position reaches the disk. PG \(LogicalConfirmReceivedLocation\) changes only memory unless restart\_lsn or xmin moves, and saves a dirty slot at a checkpoint. CheckPointReplicationSlots\(is\_shutdown\), in CheckPointGuts, runs before the checkpoint record is written, and nothing saves the slot afterwards.
+  - First step: log each slot save with its LSN during shutdown, and reproduce. Then port PG's rules: the dirty flag, last\_saved\_confirmed\_flush, and the save at each checkpoint. Check crash behaviour: after a crash, PG can send already confirmed changes again, and the subscriber's origin skips them, but goopg's origins are lost at a restart \(M0149-0056d, owner-gated\). So saving less often could make a goopg subscriber apply changes twice after a publisher crash: prove that it does not. Repeat 038 at least 20 times.
+  - 2026-12-01 \(cause proven\): a temporary 1-second delay between the shutdown checkpoint and the end of the walsenders made assertion 2 fail in 6 of 6 pairing runs \(all-goopg and goopg→PG, 3 each\), always with got 0/2000708, want 0/2000690. So goopg→PG has the bug too. With the fix and the same delay, 6 of 6 passed. The delay was removed.
+  - 2026-12-01 \(done\): before the shutdown checkpoint writes its record, it gives the slots that record's position \(SetShutdownSlotsFn, Slots.LimitSavedLSNs\). From then on, a logical slot is never saved with confirmed\_flush or restart\_lsn past it. Values in memory are not limited. Online checkpoints set no limit. TestShutdownCheckpointLimitsSavedSlots also checks that the limit is set before the record is written, and fails without the limit.
+  - This is NOT PG's mechanism. PG saves slots at checkpoints and keeps later confirmations in memory \(dirty flag, last\_saved\_confirmed\_flush\). Porting that now would be unsafe: a new goopg apply worker starts from position 0 \(applylauncher.go\), so only the publisher's saved position stops it from applying a transaction again. After a publisher crash and a subscriber restart, a lost confirmation could cause a second apply. This comes from reading the code; no crash test was run, because the saves were not made less frequent. The full port needs M0149-0056d first \(ledger\). Nothing decodable follows the limit, so it loses no transaction's confirmation.
+  - 038 then passed 20 of 20 runs with no delay: all 60 pairing runs were 2/2. Before the fix, all-goopg failed 1 of 10. Next: close M0149-0083.
+  - Ports: 51 passed \(022 included\), 0 failed, 1 skip \(the gated 038, run separately\). 015 and the other recovery ports were not run. xlog passed with -race; replication failed only on M0149-0112, and the changed files are not in its trace.
+  - The loop that did this work was cut off after its gates, before the records. The next loop found the staged code unchanged \(code\_tree 7263ba2f, the same as all three required stamps\) and committed it.
+  Movement: none — stability: tap 038\_save\_logical\_slots\_shutdown stays 6/6, now 20 of 20 runs \(before: 1 of 10 all-goopg runs failed\)
+- [ ] **M0149-0084 — read\-only transactions do not restrict DML on a primary**
+  Kind: impl
+  Parent: none \(found while fixing M0149-0077b; not a 001 requirement\)
+  `BEGIN READ ONLY; INSERT …` and `SET default_transaction_read_only = on; INSERT …` succeed on goopg. PG raises
+  "cannot execute INSERT in a read\-only transaction" \(ExecCheckXactReadOnly / PreventCommandIfReadOnly, also for
+  DDL\). `SHOW transaction_read_only` is unrecognised. On a standby, DDL is not refused either, and in\_hot\_standby
+  is not re\-reported to existing sessions at promotion.
+- [ ] **M0149-0085 — pg\_settings has 62 rows; PG 18.3 has 401**
+  Kind: impl
+  Parent: none \(found while fixing M0149-0077c; not a 001 requirement\)
+  `SELECT … FROM pg_settings WHERE name IN \('port', 'wal\_keep\_size', 'work\_mem'\)` returns no row on goopg. PG lists
+  every GUC with setting and source \(`port|5545|command line`\). pg\_settings should come from the GUC registry.
+- [ ] **M0149-0086 — pg\_basebackup's temporary slot survives the backup**
+  Kind: impl
+  Parent: none \(found while fixing M0149-0077d; not a 001 assertion\)
+  After `pg_basebackup` against a goopg primary, pg\_replication\_slots still lists `pg_basebackup_<pid>`
+  \(inactive\). PG creates it TEMPORARY \(CREATE\_REPLICATION\_SLOT … TEMPORARY\) and drops it when the walsender
+  session ends \(ReplicationSlotCleanup\).
+- [ ] **M0149-0087 — system columns are missing on virtual catalogs such as pg\_event\_trigger**
+  Kind: impl
+  Parent: none \(found while fixing M0149-0077h; not a 001 assertion\)
+  `SELECT ctid, xmin, xmax FROM pg_event_trigger` fails with `column "xmin" does not exist`. On PG every catalog is a
+  heap with system attributes. goopg renders pg\_event\_trigger from the in\-memory registry
+  \(catalog.go VirtualRows\), so the heap's system columns are not reachable.
+- [x] **M0149-0088 — data race on the server's frame reader in the START\_REPLICATION path**
+  Kind: impl
+  Parent: none \(found while fixing M0149-0077i; pre\-existing — HEAD fails 3 of 10 runs\)
+  `go test -race ./internal/replication/ -run TestReplicationStartReplicationStreamsRecord` reports a race between
+  postmaster runPostStartupLoop's FrameReader.ReadFrame and the walsender's standby\-reply reader goroutine on the
+  same bufio.Reader.
+  - 2026\-12\-09 DONE by 18e9669a3 \(AI\-20261209\-094030\-001\): walSndDone now ends the session instead of returning
+    to the read loop, and the stream count is no longer a WaitGroup. TestReplicationStartReplicationStreamsRecord and
+    TestWalReceiverEndsHistoricTimeline: 0 races in 30 runs under \-race at 281e19efd. The mid\-stream error path keeps
+    the same two\-reader shape and is M0149\-0133.
+  Movement: none — race fix — no plan instrument\.
+- [ ] **M0149-0089 — slot SQL functions: FROM\-clause calls and creation LSN differ from PG**
+  Kind: impl
+  Parent: none \(found while fixing M0149-0077j; not a 001 assertion\)
+  - `SELECT * FROM pg_replication_slot_advance(…)` and the other record\-returning slot functions fail with
+    "table\-valued function … not supported"; the scalar form returns record text, not a composite.
+  - `pg_create_physical_replication_slot(name, true)` reports WrittenLSN\+1 \(0/10000A1\), where PG reports the insert
+    position. Without immediately\_reserve, goopg still reserves WAL, so "cannot be advanced" \(never reserved\) cannot
+    happen.
+- [ ] **M0149-0090 — a walsender's pg\_stat\_activity backend\_type is "client backend"**
+  Kind: impl
+  Parent: none \(found while fixing M0149-0077l; not a 001 assertion\)
+  A replication connection running BASE\_BACKUP or START\_REPLICATION shows `backend_type = 'client backend'`. PG
+  reports `walsender` \(am\_walsender sets B\_WAL\_SENDER\).
+- [ ] **M0149-0091 — ALTER SEQUENCE … SET LOGGED/UNLOGGED duplicates the sequence's catalog rows**
+  Kind: impl
+  Parent: none \(found while fixing M0149-0077e; not a 001 assertion\)
+  - The ALTER path calls the insert\-only syncTableToCatalogHeap again, as CREATE UNLOGGED SEQUENCE did. The result is
+    a second pg\_class row plus pg\_attribute rows and index entries for the same oid, and a PG standby reads the stale
+    one.
+  - PG's ATExecSetRelPersistence rewrites the relation into a new relfilenode and updates the pg\_class row in place
+    \(heap\_update\).
+  - Audit the other callers that run syncTableToCatalogHeap on an already\-written relation.
+- [ ] **M0149-0092 — a backup taken from a goopg standby says "BACKUP FROM: primary"**
+  Kind: impl
+  Parent: none \(found while fixing M0149-0077f; not a 001 assertion\)
+  - do\_pg\_backup\_start in recovery writes "BACKUP FROM: standby", which tells a restoring server to treat
+    minRecoveryPoint as the backup end. goopg's BuildBackupLabel always writes "primary".
+  - BASE\_BACKUP on a standby also skips PG's checks: the full\_page\_writes requirement, and "the standby was
+    promoted during online backup".
+- [ ] **M0149-0093 — a TEMPORARY physical slot survives as a permanent one**
+  Kind: impl
+  Parent: none \(found while porting 045; not a 045 assertion\)
+  - After a failed pg\_basebackup against a goopg primary, its `pg_basebackup_<pid>` slot \(CREATE\_REPLICATION\_SLOT … TEMPORARY\) was still listed after a restart with temporary = f. PG drops temporary slots at session end and never persists them \(ReplicationSlotCleanup, RS\_TEMPORARY\). goopg's per\-start backend PIDs then make the next pg\_basebackup's slot name collide: "replication slot already exists".
+- [ ] **M0149-0094 — pg\_current\_xact\_id\(\) ignores the xid epoch**
+  Kind: impl
+  Parent: none \(found while diagnosing M0149\-0023c; not a 003 assertion — recovery\_target\_xid truncates to 32 bits\)
+  - After `pg_resetwal --epoch 1`, PG's pg\_current\_xact\_id\(\) returns epoch<<32 \| xid \(4294968049 for xid 753\); goopg returns 753. pg\_control's nextXid epoch \(FullTransactionId\) is not carried into xid8 values.
+- [ ] **M0149-0095 — a standalone VALUES with a set\-returning function returns one row instead of erroring**
+  Kind: impl
+  Parent: none \(found while fixing M0149\-0023c\)
+  - `VALUES (generate_series(1,3))` and `SELECT … FROM (VALUES (generate_series(1,3))) v` return 1 row on goopg; PG raises "set\-returning functions are not allowed in VALUES" \(0A000\) — the check transformValuesClause applies to every VALUES RTE.
+- [ ] **M0149-0096 — promotion does not archive the old timeline's last segment as .partial**
+  Kind: impl
+  Parent: none \(found while porting M0149\-0027\)
+  - PG's CleanupAfterArchiveRecovery renames the last, partly\-filled segment of the old timeline to `<seg>.partial` and XLogArchiveNotify\-s it when archiving is active \(028's comment lists `000000010000000000000003.partial` in the archive\); goopg's standby and archive\-recovery promotions leave the segment under its full name with no .partial. 028 does not depend on it.
+- [ ] **M0149-0097 — 018\_wal\_optimize now fails earlier: duplicate key in the ins\_trunc case**
+  Kind: impl
+  Parent: none \(found while porting M0149\-0028\)
+  - TestPort\_Recovery018WalOptimize minimal and replica fail at "BEGIN; CREATE TABLE ins\_trunc \(id serial PRIMARY KEY …\); INSERT …; TRUNCATE ins\_trunc; INSERT …" with "Key \(id\)=\(1\) already exists" — reproduced on HEAD 91bd9e77b before the M0149\-0028 changes. The inventory row records 40/42 with only check\_orphan\_relfilenodes failing, so the TRUNCATE\-in\-transaction case regressed since 2bd12fdbe.
+- [ ] **M0149-0098 — an index key that fails to encode silently drops the row from the index**
+  Kind: impl
+  Parent: none
+  - Nearby defect \(found by M0149\-0046c\), filed, not worked. Before the enum\-label fix, an INSERT into a table whose composite PK had an enum field succeeded, but the row was missing from the PK index: an ordered index scan returned 0 rows and uniqueness went unchecked. encodeIndexKeyFromCols returns the encode error, so a caller on the row\-insert path \(pgindex\_btree.go tuple\-format funnel or its caller\) treats the error as "no entry". PG raises the error and the INSERT fails.
+- [ ] **M0149-0099 — a range column reloads as text after a server restart**
+  Kind: impl
+  Parent: none
+  - Nearby defect \(found by M0149\-0046e\), filed, not worked. pg\_attribute.atttypid for an int4range / tstzrange column is text \(25\), because catalog.TypeNameToOID falls back to text for range names. The catalog reload rebuilds the column as text, so after a restart range\_in canonicalisation, range operators' typing and range\_out styling no longer apply. PG stores the range type OIDs \(3904 int4range, 3910 tstzrange, …\).
+- [ ] **M0149-0100 — generated columns stop being generated after a server restart** \(filed 2026\-11\-26 by M0149\-0048b; S2 — wrong results\)
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-26 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
+    > continues with the banner\.
+  - Repro \(fresh `goopg init`\): `CREATE TABLE tab1 \(a int PRIMARY KEY, b int GENERATED ALWAYS AS \(a \* 2\) STORED, c int GENERATED ALWAYS AS \(a \* 3\) VIRTUAL\)`; restart the server; `INSERT INTO tab1 \(a\) VALUES \(5\); SELECT \* FROM tab1` → `5||` \(PG: `5|10|15`\). After the restart `pg_attrdef` has no row for tab1, and the in\-memory catalog.Column has an empty GeneratedExpr, so pg\_get\_publication\_tables and pgoutput also treat b and c as ordinary columns. pg\_attribute \(a heap read\) still shows attgenerated s / v.
+  - First step: find where the restart reload rebuilds catalog.Column \(internal/initdb catalog\_heap\_reload.go / open.go\) and restore GeneratedExpr / GeneratedVirtual from pg\_attrdef \+ attgenerated, then check the write side persists the pg\_attrdef row for a generated column.
+- [ ] **M0149-0101 — equality under a nondeterministic ICU collation compares bytes** \(filed 2026\-11\-26 by M0149\-0049a; wrong results\)
+  Kind: impl
+  Parent: none
+  - `CREATE COLLATION c (provider = icu, locale = 'und', deterministic = false); SELECT U&'\00E4bc' = U&'\0061\0308bc' COLLATE c` → goopg `f`, PG `t` \(texteq → varstr\_cmp under a nondeterministic collation\). The same applies to WHERE, unique indexes, GROUP BY and DISTINCT on such columns. The apply worker's row lookup now uses internal/executor/collation\_nondet.go; the SQL evaluator, btree and hashing do not.
+- [ ] **M0149-0102 — ALTER COLUMN TYPE after a DROP COLUMN and an UPDATE loses every row** \(filed 2026\-11\-27 by M0149\-0061l; S2 — data loss\)
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-27 \(S2, data loss\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
+    > continues with the banner\.
+  - Repro \(fresh `goopg init`, reproduced on HEAD 2cbea62af before 0061l\): `CREATE TABLE tab5 \(a int NOT NULL, b int\); CREATE UNIQUE INDEX tab5\_a\_idx ON tab5 \(a\); INSERT INTO tab5 VALUES \(3, 1\); ALTER TABLE tab5 DROP COLUMN b, ADD COLUMN c int; UPDATE tab5 SET c = 1 WHERE a = 3; ALTER TABLE tab5 ALTER COLUMN c TYPE bigint; SELECT \* FROM tab5` → no rows \(PG: `3\|1`\). Neither UPDATE \+ ALTER TYPE nor DROP COLUMN \+ ALTER TYPE alone loses the row.
+  - First step: instrument execAlterColumnType's Phase 1 row collection \(internal/executor/operators\_ddl.go\) — it likely reads the heap with a layout or visibility rule that drops the post\-rewrite UPDATE's new version.
+- [ ] **M0149-0103 — ROLLBACK TO a savepoint keeps the rows of a child savepoint released inside it** \(filed 2026\-11\-29 by M0149\-0064; S2 — wrong results\)
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-29 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
+    > continues with the banner\.
+  - Repro \(fresh `goopg init`\): `CREATE TABLE t \(a int PRIMARY KEY\); BEGIN; INSERT INTO t VALUES \(1\); SAVEPOINT s1; INSERT INTO t VALUES \(2\); SAVEPOINT s2; INSERT INTO t VALUES \(3\); RELEASE s2; ROLLBACK TO s1; INSERT INTO t VALUES \(4\); COMMIT; SELECT array\_agg\(a ORDER BY a\) FROM t` → `\{1,3,4\}` \(PG 18.3: `\{1,4\}`, checked on a scratch PG\). The released s2's row survives the rollback of its parent s1.
+  - A streaming goopg subscriber already shows PG's `\{1,4\}` for the same transaction \(it discards everything from s1's first change\), so publisher and subscriber diverge.
+  - First step: execRollbackTo \(internal/executor/operators\_tx.go\) marks only the savepoint stack's live levels aborted; a RELEASEd child's subxid is no longer on the stack — mark every subxid whose parent chain reaches a rolled\-back level aborted \(PG: RELEASE merges the child into its parent, xact.c CommitSubTransaction → its xid becomes a child of the parent; AbortSubTransaction aborts the children\).
+- [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
+  Kind: impl
+  Movement: none — correctness fix — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-29 \(S2, data loss\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
+    > continues with the banner\. Blocks M0149\-0067 \(019\_stream\_subxact\_ddl\_abort\).
+  - Repro \(fresh `goopg init`\): `CREATE TABLE d1 \(a int, c int\); INSERT INTO d1 VALUES \(1,10\),\(2,20\); BEGIN; ALTER TABLE d1 DROP COLUMN c; ROLLBACK; SELECT \* FROM d1` → no rows \(PG 18.3: both rows, column c intact\). Same with `ROLLBACK TO` a savepoint taken before the DROP \(and there the session's column list also stays without c, so later INSERTs silently lose that column — what 019 sees\), and with `ALTER COLUMN TYPE` \(count 0 after ROLLBACK\). A rolled\-back volatile ADD COLUMN keeps its rows.
+  - Cause: dropColumn / the ALTER TYPE rewrite \(internal/executor/operators\_ddl.go\) read every row, TruncateRelation the heap and its indexes, and re\-insert under the current \(sub\)xid; nothing undoes it — the old tuples are physically gone, the new ones die with the aborted xid, and tbl.Columns is not restored.
+  - First step: rewrite into a new relfilenode as PG does \(cluster.c make\_new\_heap → finish\_heap\_swap; tablecmds.c ATRewriteTable\): give the table \(and its rebuilt indexes\) a fresh relfilenode via Table.RelFileNodeOID, schedule the old files' removal at commit \(dropRelationStorage deferred, as deferTablespaceMove does\), and record full\-ROLLBACK and RecordSavepointUndo undos that restore the old relfilenodes and the column list. PG's DROP COLUMN does not rewrite at all \(attisdropped\) — a later, larger option.
+- [ ] **M0149-0106 — a COPY FROM error loses its DETAIL / CONTEXT on the wire** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
+  Kind: impl
+  Movement: none — client-visible error fields — no plan instrument
+  Parent: none
+  - `printf '1\\n' | psql -c "COPY a FROM STDIN"` on a table already holding key 1 → goopg sends only `ERROR: duplicate key value violates unique constraint "a_pkey"`; PG 18.3 adds `DETAIL: Key (i)=(1) already exists.` and `CONTEXT: COPY a, line 1`. The same applies to every COPY FROM row error \(NOT NULL, CHECK\). internal/postmaster/copy.go writes `writeQueryError(w, execErrCode(perr), execErrMsg(perr))`, which drops ExecError.Detail / Hint / Context; storeCopyRow's errors carry no copyContext\(\).
+- [x] **M0149-0107 — TestPort\_PgDumpConnectionSetup pins `streaming = off` for a default subscription** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
+  Kind: impl
+  Movement: none — test pin — no plan instrument
+  Parent: none
+  - The test fails at HEAD 39783c8d5 too \(verified in a clean worktree\). Since M0149\-0063b, CREATE SUBSCRIPTION defaults to streaming = parallel, as PG 18 does, and pg\_dump then prints `streaming = parallel` \(dumpSubscription\). Re\-pin the expected statement at internal/testport/pgdump\_connsetup\_test.go:11402 after checking PG 18.3's dump of the same subscription.
+  - 2026\-12\-09 DONE with the PgDumpConnectionSetup nightly reopen \(AI\-20261209\-094030\-003\): the pin is now PG
+    18.3's `streaming = parallel` and no synchronous\_commit clause.
+  Movement: none — test pin — no plan instrument\.
+- [ ] **M0149-0108 — regress copydml fails at HEAD: a COPY \(DML RETURNING\) TO stdout row comes after the AFTER ROW trigger's NOTICE** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
+  Kind: impl
+  Movement: regress — copydml pass→failed at HEAD 39783c8d5 \(3/116\)
+  Parent: none
+  - The inventory marks copydml `pass`, but `scripts/pg-regress-runner.sh copydml` fails at HEAD 39783c8d5 in a clean worktree, and again with M0149\-0071a. The diff: `copy (insert … returning id) to stdout` prints `8` after `NOTICE:  AFTER INSERT 8`; PG prints it between the BEFORE and AFTER notices. The same happens for update and delete. PG sends each RETURNING row while the statement runs and fires the AFTER ROW triggers at statement end. goopg seems to fire them before it streams the rows.
+- [ ] **M0149-0109 — pg\_replication\_slots.database is empty for a slot made by pg\_create\_logical\_replication\_slot** \(filed 2026\-11\-30 by M0149\-0073b; nearby, not worked\)
+  Kind: impl
+  Movement: none — catalog view field — no plan instrument
+  Parent: none
+  - `SELECT pg_create_logical_replication_slot('testslot', 'pgoutput')` run in database d1 → `pg_replication_slots.database` is empty. PG records MyDatabaseId \(ReplicationSlotCreate with SlotIsLogical → slot.data.database\) and shows the database's name. Decoding still works on goopg, so this is a visibility gap. Check whether the walsender then filters changes by the slot's database.
+  - 2026\-11\-30 \(M0149\-0080e\): `SELECT slot\_name FROM pg\_create\_logical\_replication\_slot\('s', 'pgoutput'\)` fails with "column "slot\_name" does not exist". PG exposes the function's OUT columns there.
+- [ ] **M0149-0110 — the apply worker takes no table lock, so concurrent DDL can change a table while a change is being applied** \(filed 2026\-11\-30 by M0149\-0080c; nearby, not worked\)
+  Kind: impl
+  Movement: none — concurrency correctness — no plan instrument
+  Parent: none
+  - Found by reading the code; not reproduced. logicalrep\_rel\_open takes RowExclusiveLock and holds it to the end of the transaction. goopg's apply worker takes none, and DROP COLUMN edits tbl.Columns in place \(operators\_ddl.go:29787, 29846\). DDL between openRel / columnMapValid and the write could still cause a panic or a wrong\-column write. First step: reproduce with \-race. If it is confirmed, this is S2 and needs an escalation.
+- [ ] **M0149-0111 — the physical walsender sends WAL the primary has not flushed, and counts memory copies as WAL reads** \(filed 2026\-11\-30 by M0149\-0080b; possible S2 — standby divergence; nearby, not worked\)
+  Kind: impl
+  Movement: none — replication durability — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-30 \(possible S2, NOT reproduced\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Found by reading the code. RecordIterator.NextRaw is bounded by WrittenLSN; PG's XLogSendPhysical stops at GetFlushRecPtr \(GetStandbyFlushRecPtr when cascading\). After a primary crash, a standby could hold WAL the primary lost, and then diverge. First step: reproduce it.
+  - CountWALSenderRead \(walsender.go:863, M0149\-0077d\) counts every chunk as a read, including chunks served from the ring. PG tries WALReadFromBuffers first and counts only what WALRead reads from the file. So 001\_stream\_rep's pg\_stat\_io poll passes on counts that may not be file reads. Re\-check that poll when this is fixed. The SQL decoding functions \(sql\_slot\_changes.go:93\) also stop at WrittenLSN instead of the flush position, and they do not count their reads.
+- [x] **M0149-0112 — data race: the physical walsender reader goroutine and the connection command loop read the same socket buffer** \(filed 2026\-11\-30 by M0149\-0080b; nearby, not worked\)
+  Kind: impl
+  Movement: none — race fix — no plan instrument
+  Parent: none
+  - `go test \-race \-count=1 \-run TestWalReceiverEndsHistoricTimeline ./internal/replication/` reports it in 1 of 3 runs at a207ebb9b in a clean worktree, so M0149\-0080b did not cause it. replyStartReplication's reader goroutine \(walsender.go:822\) and runPostStartupLoop \(server.go:2056\) both use the connection's bufio.Reader.
+  - 2026\-11\-30 \(M0149\-0080d\): TestReplicationStartReplicationStreamsRecord reports the same race, also at fedbeb288 \(1 of 6 runs in a clean worktree\).
+  - 2026\-12\-09 DONE by 18e9669a3 \(AI\-20261209\-094030\-001\): walSndDone now ends the session instead of returning
+    to the read loop, and the stream count is no longer a WaitGroup. TestReplicationStartReplicationStreamsRecord and
+    TestWalReceiverEndsHistoricTimeline: 0 races in 30 runs under \-race at 281e19efd. The mid\-stream error path keeps
+    the same two\-reader shape and is M0149\-0133.
+  Movement: none — race fix — no plan instrument\.
+- [ ] **M0149-0113 — a goopg publisher crashed once: slice bounds out of range \[44:39\]** \(filed 2026\-11\-30 by M0149\-0080d; S2 — server crash, cause unknown\)
+  Kind: impl
+  Movement: none — crash fix — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-30 \(S2, seen once, NOT reproduced\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Seen in the goopg→PG pairing of the 001 port, with M0149\-0080d's first edits on top of fedbeb288. It happened between 11:22:28 and 11:22:33, about two minutes into the apply worker's 5\-second retries of the external TOAST record \(0080f\). The test's log filter dropped the stack, so the code that panicked is unknown.
+  - Not reproduced: two runs of that pairing on the same product code, two later full 001 runs, and a scratch server \(150 s; 15,383 pg\_recvlogical retries of the TOAST record, each followed by an UPDATE, queries, ANALYZE and VACUUM; autovacuum\_naptime = 1\). This does not rule out the walsender, autovacuum or any other code.
+  - Next step: the 001 port now logs the whole panic stack on failure, so read it at the next occurrence.
+- [ ] **M0149-0114 — autovacuum\_naptime rejects a unit, and SHOW data\_directory is unrecognized** \(filed 2026\-11\-30 by M0149\-0080d; nearby, not worked\)
+  Kind: impl
+  Movement: none — GUC parity — no plan instrument
+  Parent: none
+  - `autovacuum\_naptime = 1s` in postgresql.conf stops the server from starting: "variable does not accept unit". PG declares it GUC\_UNIT\_S, but defaults.go:1277 sets no Unit; check its neighbours too. `SHOW data\_directory` fails with "unrecognized configuration parameter".
+- [ ] **M0149-0115 — a publication created outside the default database is gone after a restart** \(filed 2026\-11\-30 by M0149\-0080e; S2 — lost catalog object, reproduced\)
+  Kind: impl
+  Movement: none — durability — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED at 51aeddd6e\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced on an unmodified build: CREATE DATABASE pub2; in pub2, CREATE PUBLICATION p FOR TABLE t. pg\_publication there lists p before a clean restart and is empty after it. A subscription to it stays READY but no longer replicates: the slot is inactive, there is no walsender, and nothing is logged. The lost publication probably causes that, but the link is not proven. With publisher and subscriber in default databases, replication resumed after a subscriber restart; a publisher restart was not tested there. First step: how the startup reload reads pg\_publication for each database.
+- [ ] **M0149-0116 — any role can alter or drop any subscription** \(filed 2026\-11\-30 by M0149\-0080e; S2 — missing permission checks, reproduced\)
+  Kind: impl
+  Movement: none — security — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced on a live server: a LOGIN role that does not own the subscription ran SET \(binary\), SKIP, SET PUBLICATION, ENABLE, DISABLE, SET \(slot\_name = NONE\), OWNER TO itself, and DROP SUBSCRIPTION, all without an error. RENAME TO and CONNECTION are fixed \(checkSubscriptionOwner\). ADD / DROP / REFRESH PUBLICATION were not probed; from reading, they have no check either. PG: AlterSubscription and DropSubscription need object\_ownercheck; AlterSubscriptionOwner also needs the right to SET ROLE to the new owner and CREATE on the database. password\_required is not modelled. The existing checkCommentObjectOwnerOID helper is not a safe model: it skips its check when the catalog is wrapped, and ignores inherited membership. currentDDLOwnerOID returns the bootstrap superuser for a role it cannot resolve \(from reading; not reproduced\); check that as well.
+- [ ] **M0149-0117 — a failed DROP SUBSCRIPTION restores the subscription without its table sync state** \(filed 2026\-11\-30 by M0149\-0080e; possible S2 — lost changes, NOT reproduced\)
+  Kind: impl
+  Movement: none — correctness — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-11\-30 \(possible S2, from reading the code\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - execDropSubscription drops the registry entry and its pg\_subscription\_rel rows before it drops the publisher slot. When the slot drop fails, CreateSubscriptionDuringRecovery restores only the entry. The worker would then find no row for any table and skip every change while still confirming it. PG rolls the whole command back. First step: reproduce it with an unreachable publisher.
+- [ ] **M0149-0118 — old tuples are logged without flattening their out-of-line values** \(filed 2026\-11\-30 by M0149\-0080f; replication stops with an error; nearby, not worked\)
+  Kind: impl
+  Movement: none — logical decoding — no plan instrument
+  Parent: none
+  - PG's ExtractReplicaIdentity \(heapam.c\) flattens the old row or key with toast\_flatten\_tuple, and logs the key when it has an out\-of\-line column even if the key did not change. goopg logs the stored tuple with its pointers: oldImage in tryApplyHOTUpdate and the oldTupleBytes sites in operators\_storage.go. pgoutput therefore reports an error, and replication on the slot stops, for an UPDATE or DELETE under REPLICA IDENTITY FULL whose old row has an out\-of\-line value, and for an out\-of\-line identity column. Covered by unit tests \(TestToastDecodeOldTuple, TestToastDecodeErrors\), not by a live run. These cases failed before M0149\-0080f too. The error is deliberate: 'u' there would match no row, so the change would be lost silently. Flatten when the old tuple is logged, in one helper for every site, and check which page locks are held while the value is read. Then remove the two errors in toast\_decode.go.
+- [ ] **M0149-0119 — a directly logged-in non-superuser gets superuser access: it can read any table** \(filed 2026\-12\-01 by M0149\-0080g; S2 — critical security hole, reproduced\)
+  Kind: impl
+  Movement: none — security — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026\-12\-01 \(S2, CRITICAL, REPRODUCED\) — OWNER PLACEMENT NEEDED, ahead of M0149\-0116.** Filed, not selected.
+  - Reproduced on a build of d5c30fe57: `CREATE ROLE d LOGIN; CREATE TABLE secret \(a int\); INSERT INTO secret VALUES \(42\)` as postgres. `psql \-U d \-c 'SELECT * FROM secret'` returns 42. After `SET ROLE d` the same query fails with "permission denied for table secret". \(tmp/suset\-probe.sh\)
+  - Cause, from reading the code: an empty connTx.NonSuperuserRole means "superuser", and only SET ROLE and SET SESSION AUTHORIZATION fill it, never a login. Only the table read and the superuser\-only settings were tested; every check that reads the field needs an audit. The settings check is fixed \(settingsRole, SetStartup\). PG: InitializeSessionUserId sets the role and its superuser status at connection start. First step: set the field from the catalog at login, as applySetSessionAuthorization does, treat other superuser roles correctly \(only the name postgres counts today\), and handle RESET and SET SESSION AUTHORIZATION DEFAULT. Also check is\_superuser, whether SET ROLE postgres needs membership \(not tested\), and test the change on the whole regress and TAP sets, because many tests log in directly. Related: currentDDLOwnerOID returns the bootstrap superuser for a role it cannot resolve \(M0149\-0116\).
+- [ ] **M0149-0120 — after a clean shutdown the server can refuse to start: "early end of WAL"** \(filed 2026-12-01 by M0149-0080h; S2 — critical, reproduced\)
+  Kind: impl
+  Movement: none — durability — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 \(S2, CRITICAL, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced, intermittent: go test -count=3 -v -run TestPort\_RoutinesArePerDatabase ./internal/testport/ \(default harness, fast shutdown, then start\). The server exits with "wal replay: wal: early end of WAL: replay stopped at lsn 33562641 \(bad xlog total length: xl\_tot\_len=9\) but durable WAL continues at lsn 33570889". Every captured failure stopped at lsn 33562641.
+  - Older than M0149-0080b: a207ebb9b passed 1 of 4 runs. Three runs each: fedbeb288, 0eb30eb22 and 2e6c1be66 failed 2, 076eb4c13 failed 1, 3f70952ea failed 2. The start of the bug has not been found. Dropping and recreating a database, with or without a function in it, did not reproduce it \(one run each\). Do not use GOOPG\_WAL\_ALLOW\_EARLY\_END to hide it: it discards WAL.
+  - 2026\-12\-09: also nightly AI\-20261209\-094030\-006 \(TestPort\_RoutinesArePerDatabase "restart 1: start failed;
+    process exited early"\). Still reproduces: 2 of 3 runs at HEAD 544ffddc1 on an idle host.
+- [ ] **M0149-0121 — a rolled-back ALTER TABLE ... REPLICA IDENTITY stays in effect until a restart** \(filed 2026-12-01 by M0149-0080h\)
+  Kind: impl
+  Movement: none — correctness — no plan instrument
+  Parent: none
+  - Reproduced: after BEGIN; ALTER TABLE u REPLICA IDENTITY FULL; ROLLBACK, pg\_class shows f instead of i, and the indisreplident flag is cleared. The rows on disk are right, so a restart restores the old values. Same area as M0149-0105.
+- [ ] **M0149-0122 — CLUSTER and row-security state are lost at a restart** \(filed 2026-12-01 by M0149-0080h; possible S2 — the apply worker RLS check reads the lost flag\)
+  Kind: impl
+  Movement: none — durability — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced: after a clean restart pg\_index.indisclustered is false, relrowsecurity and relforcerowsecurity are false, and pg\_policy has no rows. The apply worker refuses a table with row security only while the flag is set \(applyworker\_privilege.go:115\), so that refusal is probably lost too \(not tested\). Policies are never enforced on scans anyway \(M0134-0163a\). Grants: M0146-0161.
+  - Also reproduced: in a database other than the default one, CLUSTER plain USING ix\_plain fails with: index "ix\_plain" for table "plain" does not exist.
+- [ ] **M0149-0123 — recovery ports 012 and 018 fail** \(filed 2026-12-01 by M0149-0080h\)
+  Kind: impl
+  Movement: none — filed only
+  Parent: none
+  - Same failures at a207ebb9b and 0ea86111b. 012, pg18-primary-goopg-standby: after promotion "function hs\_subxids is not unique", then "prepared transaction with identifier xact\_012\_1 does not exist". M0149-0015 is marked done, so this is a regression. 018, minimal and replica: "duplicate key value violates unique constraint ins\_trunc\_pkey" \(M0149-0006 is still open\). Start by bisecting both.
+  - 2026\-12\-09: the 012 half is fixed \(AI\-20261209\-094030\-005: routine signature keys and the pg\_proc name
+    index; 012 passes 3/3 pairings\). The 018 half \(duplicate key on ins\_trunc\_pkey\) remains; M0149\-0006 owns it.
+- [ ] **M0149-0124 — two subscriptions writing to one table store a duplicate primary key** \(filed 2026-12-01 by M0149-0081a; S2 — data corruption, reproduced\)
+  Kind: impl
+  Movement: none — correctness — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced \(tmp/dup-probe.sh, all-goopg\): two subscriptions to one publication, both writing to t\(a int primary key\). One INSERT on the publisher leaves 2 rows with a = 1 on the subscriber, also when index scans are off, and no insert\_exists is logged. 3 of 3 runs at ab14ce029 and 3 of 3 with M0149-0081a, so 0081a did not cause it. PG 18.3: the second worker stops with insert\_exists.
+  - The cause is not known. Check whether the two apply workers' concurrent inserts both pass the unique check \(applyWaitForUniqueInserters, applyFindConflicts and the index insert itself\). Only concurrent apply workers were tested: also test an apply worker against an ordinary INSERT, and whether the duplicate survives a restart. A link to M0149-0069a is not shown.
+- [x] **M0149-0126 — a logical slot made with SQL becomes a physical slot after a restart** \(filed 2026-12-01 by M0149-0083; S2 — the slot is unusable after a clean restart, reproduced\)
+  Kind: impl
+  Parent: none
+  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
+  - Reproduced on 918849a14 \(tmp/slotkind-probe.sh\): pg\_create\_logical\_replication\_slot\('sqlslot','pgoutput'\) makes a logical slot with no plugin and no database. After a clean restart it is physical, and pg\_logical\_slot\_get\_binary\_changes fails with "cannot use physical replication slot for logical decoding". PG 18.3 keeps it logical, with its plugin and database. A slot made with CREATE\_REPLICATION\_SLOT, which subscriptions use, survives.
+  - Cause, from reading the code: evalPgCreateLogicalReplicationSlot \(expr\_replslot.go\) calls Slots.Create, which saves no plugin or database, and the loader \(slots\_pg.go\) decides the kind from the plugin name. First step: create it as the replication command does, and add a restart test. Existing slots made this way have lost their plugin. Related: M0149-0125.
+  - 2026-12-01 \(fixed by M0149-0125, not selected separately\): its file format needs every creator of a logical slot to save the database OID and plugin, and this function was the one that did not. tmp/slotkind-probe.sh now matches PG 18.3, and TestPort\_LogicalSlotFilesOnPG covers the restart. A slot that an older build made this way has neither value in its file, so it cannot be recovered: drop it and make it again.
+  Movement: none — correctness fix — no plan instrument
+- [ ] **M0149-0127 — SQL decoding loses the changes of a transaction that is open when it runs** \(filed 2026-12-01 by M0149-0083a; S2 — logical decoding loses data, reproduced\)
+  Kind: impl
+  Movement: none — logical decoding — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
+  - Reproduced on 41da664ac and with M0149-0083a \(tmp/decstart-probe.sh\): a transaction inserts a row and stays open, another one commits, and pg\_logical\_slot\_get\_binary\_changes returns the second one's row. Once the first commits, the next call returns nothing. PG 18.3 returns its row. Other readers of the same slot would lose it too, because the slot itself has moved.
+  - Cause, from reading the code: SQLSlotChanges ends with AdvanceConfirmedFlushLSN, which moves restart\_lsn as well as confirmed\_flush to the end of what it read, past the open transaction's first record. PG \(LogicalConfirmReceivedLocation\) moves restart\_lsn only as far as a running-transactions snapshot allows. First step: use AdvanceLogicalFeedback with the decoder's SafeRestartLSN, as the walsender's feedback path does, and add a test with an open transaction.
+- [ ] **M0149-0128 — a renamed database gets its old name back after a restart** \(filed 2026-12-01 by M0149-0125; S2 — lost catalog change, reproduced\)
+  Kind: impl
+  Movement: none — durability — no plan instrument
+  Parent: none
+  - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
+  - Reproduced \(tmp/slotdb-probe.sh\): after ALTER DATABASE app RENAME TO app2 and a clean restart, pg\_database says app again \(PG 18.3: app2\). M0149-0125 does not touch database names, but no A/B was run. First step: check whether the rename \(M0134-0117\) updates the pg\_database heap row that reloadDatabasesFromHeap reads.
+- [ ] **M0149-0129 — creating a logical slot logs no running-xacts record, so PG 18.3 decodes nothing from it** \(filed 2026-12-01 by M0149-0125; C2, reproduced; nearby, not worked\)
+  Kind: impl
+  Movement: none — logical decoding — no plan instrument
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected. Not on the 038 path.
+  - Reproduced \(tmp/slotwal-probe.sh\): PG 18.3 logs RUNNING\_XACTS at the new slot's restart\_lsn \(ReplicationSlotReserveWal, LogStandbySnapshot\); goopg logs nothing. PG, started on a copy of goopg's data directory, accepts the slot but returns neither goopg's insert nor its own next one, because its snapshot builder has not reached a consistent point. Changes after a switch from goopg to PG on the same files could therefore be skipped. goopg itself is not affected.
+- [ ] **M0149-0130 — SAVEPOINT takes a REPEATABLE READ transaction's snapshot; PG's does not** \(filed 2026-12-03 by M0149-0069a1; wrong results, reproduced; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected. Not on the 022 path: PG's table sync sends BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ and the slot command directly.
+  - Reproduced \(tmp/spsnap-probe.sh <binary>\): BEGIN ISOLATION LEVEL REPEATABLE READ; SAVEPOINT a; another session inserts a row; SELECT count\(\*\). PG 18.3 sees the row \(a transaction statement takes no snapshot; the first query does\), goopg does not: dispatchSimpleQueryViaExecutor calls TxnMgr.SnapshotFor before every statement, which pins the RR snapshot. SET and SHOW already match \(their fast paths take none\); SELECT 1 matches since 0069a1. Side effect: CREATE\_REPLICATION\_SLOT ... \(SNAPSHOT 'use'\) after a SAVEPOINT reports "must be called before any query" where PG reports "must not be called in a subtransaction".
+- [ ] **M0149-0131 — pg\_lsn \- pg\_lsn is typed bigint; PG's pg\_lsn\_mi returns numeric** \(filed 2026\-12\-09 by M0149\-0013a; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected. Not on any TAP path: the comparisons 005 uses give PG's results.
+  - Reproduced on a scratch goopg: SELECT pg\_typeof\('0/20004A0'::pg\_lsn \- '0/20004A8'::pg\_lsn\) returns bigint; PG
+    18.3 returns numeric \(pg\_proc.dat pg\_lsn\_mi, prorettype numeric\). The value itself is a string datum
+    \(internal/executor/expr.go, the OpSub arm for pg\_lsn\), so only the declared type differs. Check RowDescription
+    and a difference beyond the bigint range.
+- [ ] **M0149-0132 — at shutdown a goopg walsender ends the stream with CopyDone; PG sends CommandComplete COPY 0** \(filed 2026\-12\-09 by AI\-20261209\-094030\-001; wire divergence; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected. No TAP assertion is known to need it: 0015c's rejoin test passes.
+  - walsender.c WalSndDone: once the standby has flushed everything it calls EndCommand\(CMDTAG\_COPY\) \('C'
+    "COPY 0"\) and proc\_exit\(0\); goopg's walSndDone \(internal/replication/walsender.go\) writes CopyDone. Check what
+    libpq's walreceiver does with each \(libpqrcv\_receive\) before changing it.
+- [ ] **M0149-0133 — after a mid\-stream error the walsender reads the connection while its feedback reader still runs** \(filed 2026\-12\-09 by AI\-20261209\-094030\-001; race; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected.
+  - replyStartReplication's recErrCh path writes an ErrorResponse and returns without waiting for receiveDone \(the
+    comment explains why: the reader is blocked in ReadFrame\). runPostStartupLoop then reads the next frame, so two
+    goroutines read one socket, the race fixed for walSndDone. PG has one reader: after an ERROR in a streaming
+    walsender, WalSndErrorCleanup exits when stopping and otherwise returns to command mode. Resume: make the
+    feedback reader stoppable \(a read deadline on the connection\), or end the session as walSndDone now does.
+- [ ] **M0149-0134 — current\_schema\(\) with search\_path = pg\_temp returns nothing; PG creates the temporary namespace and returns its name** \(filed 2026\-12\-09 by AI\-20261209\-094030\-008; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  - OWNER PLACEMENT NEEDED. Filed, not selected.
+  - Regress temp.sql: `\c -`, `SET search_path TO 'pg_temp'`, `BEGIN`, `SELECT current_schema\(\) ~ 'pg_temp'` gives
+    an empty result on goopg, `t` on PG 18.3; PG's current\_schema creates the pending temporary namespace
+    \(namespace.c fetch\_search\_path → AccessTempTableNamespace\), which also sets
+    XACT\_FLAGS\_ACCESSEDTEMPNAMESPACE, so the following PREPARE TRANSACTION is refused. Resume: the current\_schema
+    builtin and goopg's search\_path handling of `pg_temp`.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
