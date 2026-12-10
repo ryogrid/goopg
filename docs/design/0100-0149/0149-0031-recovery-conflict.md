@@ -166,3 +166,32 @@ becomes a call into the server's cancel registry.
   - `pg_stat_reset()` does not clear the database's conflict counters.
   - The logical-slot invalidation for catalog relations (`InvalidateObsoleteReplicationSlots` with
     `RS_INVAL_HORIZON`).
+
+## Remaining sections (2026-12-10 recon): cursor execution state must outlive DECLARE
+
+Buffer pin, tablespace and startup deadlock are still failing on the goopg-standby pairings. All three conflict
+with state that a PG cursor keeps between FETCHes:
+
+- In PG, `DECLARE` opens the portal and each `FETCH` pulls rows (`PortalRunFetch`). The 031 cursor's heap scan sits
+  on block 0 with the buffer pinned.
+  - That pin is what `heap_xlog_prune_freeze`'s cleanup lock waits for (buffer pin).
+  - In the startup-deadlock section, the session holding the pin also waits for a lock that replay holds.
+  - The `generate_series` function scan's tuplestore spills past `work_mem = 64kB` into a temp file under
+    `temp_tablespaces`. That file makes `destroy_tablespace_directories` fail during `XLOG_TBLSPC_DROP` replay
+    (tablespace).
+- goopg's `materializeCursor` (`postmaster/dispatch.go`) runs the plan to completion at `DECLARE`, buffers every
+  row and closes the plan. No pin and no temp file survive the statement. goopg's seq scan also unpins each page
+  before it returns the page's tuples. Replay applies records without consulting buffer pins, and temp files ignore
+  `temp_tablespaces`.
+
+The rest is filed as ordered children of M0149-0031a:
+
+- **0031b**: lazy cursor portals — keep the operator open, use a cursor-scoped executor context and spill registry,
+  and fill `Rows` on demand.
+- **0031c**: scan pins held while a page's tuples are returned, per-backend pin tracking, and a cleanup-lock wait
+  (`ResolveRecoveryConflictWithBufferPin`) in replay.
+- **0031d**: temp files in `temp_tablespaces` that live as long as the cursor, and the tablespace conflict in drop
+  replay.
+- **0031e**: the startup-deadlock signal from the cleanup-lock wait.
+
+`pg_stat_database.conflicts = 5` follows once all five counted sections pass.

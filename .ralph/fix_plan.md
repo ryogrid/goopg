@@ -16777,6 +16777,39 @@ verify each at HEAD when the task starts.
     - The conflict counters are kept in the statistics file \(PgStat\_StatDBEntry.conflict\_\*\), so pg\_stat\_database.conflicts survives the standby restart in the startup\-deadlock section.
     - Next: buffer pin \(does a goopg cursor keep a pin between FETCHes?\), tablespace, startup deadlock.
   Movement: tap 031 all\-goopg 2/7 → 3/7 and pg18\-primary\-goopg\-standby 2/7 → 3/7 sections
+  - 2026\-12\-10 \(recon for the remaining sections\): buffer pin, tablespace and startup deadlock all need cursor execution state that outlives DECLARE, and goopg has none.
+    - materializeCursor \(postmaster/dispatch.go\) runs the cursor's plan to completion at DECLARE, buffers every row in cursorEntry.Rows and closes the plan, so no scan keeps a buffer pin and no tuplestore keeps a temp file between FETCHes.
+    - In PG, the 031 cursor's heap scan is suspended on block 0 holding a pin \(buffer pin, startup deadlock\), and the generate\_series function scan's tuplestore holds a temp file in temp\_tablespaces \(tablespace\).
+    - Path\-to\-TAP for the rest: 031 ← M0149\-0031b lazy cursor portals ← \{M0149\-0031c scan pins \+ cleanup\-lock replay wait, M0149\-0031d temp files in temp\_tablespaces with cursor lifetime \+ tablespace\-drop replay conflict\} ← M0149\-0031e startup deadlock. All are fixable goopg defects, not detours.
+- [ ] **M0149-0031b — lazy cursor portals: a DECLAREd cursor keeps its plan open and pulls rows on FETCH**
+  Kind: impl
+  Parent: M0149-0031a
+  - PG: PortalStart at DECLARE opens the executor; PortalRunFetch pulls rows on each FETCH, and the portal \(with its snapshot, scan state, pins and temp files\) lives until CLOSE or transaction end. goopg runs the plan to completion at DECLARE \(materializeCursor\) and buffers every row.
+  - Resume point: internal/postmaster/dispatch.go materializeCursor / executeFetch, conn\_tx.go cursorEntry.
+    - Keep the opened operator in cursorEntry and fill Rows on demand, so backward FETCH, MOVE and WHERE CURRENT OF keep using the buffered rows and TIDs.
+    - The executor Context must be cursor\-scoped: a Ctx that is not cancelled at the DECLARE statement's end, its own spill\-file registry, and the DECLARE\-time snapshot.
+    - Values that alias statement arenas must be copied before the statement's memory context goes away.
+    - Close the operator at CLOSE, at transaction end, and when the cursor is exhausted.
+  - Risk: the isolation specs that rely on DECLARE\-time locking \(detach\-partition\-concurrently\-4\), regress portals, and WHERE CURRENT OF. Gate on the isolation suite \+ dedicated isolation ports \+ regress portals.
+- [ ] **M0149-0031c — buffer pins held by a suspended scan, and the cleanup\-lock wait in replay \(ResolveRecoveryConflictWithBufferPin\)**
+  Kind: impl
+  Parent: M0149-0031a
+  - PG: a heap scan keeps its current page pinned between rows; heap\_xlog\_prune\_freeze takes a cleanup lock \(XLogReadBufferForRedoExtended with get\_cleanup\_lock\). While a standby backend holds a pin, LockBufferForCleanup waits until max\_standby\_streaming\_delay, then signals every backend with PROCSIG\_RECOVERY\_CONFLICT\_BUFFERPIN, and the backends holding that pin cancel themselves \(HoldingBufferPinThatDelaysRecovery\).
+  - Resume point: the executor's seq scan unpins each page before returning its tuples. Keep the page pinned while its tuples are being returned, through a suspended cursor \(needs M0149\-0031b\). Track which backend holds pins in storage.Pool, so the conflict can find the holders. In StreamReplayer, call a cleanup\-lock hook before records with XLHP\_CLEANUP\_LOCK.
+  - 031 sections: buffer pin conflict; startup deadlock needs it too.
+- [ ] **M0149-0031d — temp files in temp\_tablespaces for a cursor's lifetime; the tablespace conflict in XLOG\_TBLSPC\_DROP replay**
+  Kind: impl
+  Parent: M0149-0031a
+  - PG: OpenTemporaryFile puts temp files in temp\_tablespaces \(GetNextTempTableSpace\), under pg\_tblspc/<oid>/<version>/pgsql\_tmp.
+    - A function scan's tuplestore spills past work\_mem and lives as long as the portal.
+    - tblspc\_redo first tries destroy\_tablespace\_directories. If that fails, ResolveRecoveryConflictWithTablespace cancels every backend that holds a vxid, after the delay, and replay retries.
+  - Resume point: newSpillWriter / tempFileRegistry.dirFor \(executor/spill.go, tempfiles.go\) ignore temp\_tablespaces. The generate\_series function scan must materialise through a work\_mem\-bounded tuplestore. applyTblspcDrop \(xlog/recovery.go\) needs the conflict hook.
+  - Needs M0149\-0031b for the cursor lifetime.
+- [ ] **M0149-0031e — startup deadlock: replay waiting on a pin held by a backend that waits on a replayed lock**
+  Kind: impl
+  Parent: M0149-0031a
+  - PG: while LockBufferForCleanup waits, it sends PROCSIG\_RECOVERY\_CONFLICT\_STARTUP\_DEADLOCK after deadlock\_timeout \(ResolveRecoveryConflictWithBufferPin\). A backend that is waiting for a lock and holds the pin is cancelled \(CheckDeadLockAlert\): "User transaction caused buffer deadlock with recovery.".
+  - Resume point: after M0149\-0031c, the cleanup\-lock wait also signals, after deadlock\_timeout, the pin holders that are themselves waiting in tableLockMgr.
 - [x] **M0149-0032 — port recovery/t/030_stats_cleanup_replica.pl**
   Kind: impl
   Parent: none
