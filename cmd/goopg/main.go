@@ -1277,6 +1277,8 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		sc.onSnapshotConflict.Store(&resolveSnap)
 		resolvePin := srv.ResolveRecoveryConflictWithBufferPin
 		sc.onBufferPinConflict.Store(&resolvePin)
+		resolveTblspc := srv.ResolveRecoveryConflictWithTablespace
+		sc.onTablespaceConflict.Store(&resolveTblspc)
 	}
 	quit.setServer(srv)
 	if quit.Requested() {

@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -46,6 +47,27 @@ const (
 func Dir(dataDir string) string {
 	return filepath.Join(dataDir, "base", DirName)
 }
+
+// TablespaceDir is TempTablespacePath (fd.c): a temp file directory in
+// tablespace spcOid — `base/pgsql_tmp` for pg_default (or 0), otherwise
+// `pg_tblspc/<oid>/<version dir>/pgsql_tmp`. M0149-0031d.
+func TablespaceDir(dataDir string, spcOid uint32, versionDir string) string {
+	if spcOid == 0 || spcOid == defaultTablespaceOid {
+		return Dir(dataDir)
+	}
+	return filepath.Join(dataDir, "pg_tblspc", strconv.FormatUint(uint64(spcOid), 10), versionDir, DirName)
+}
+
+// EnsureTablespaceDir creates TablespaceDir and returns its path.
+func EnsureTablespaceDir(dataDir string, spcOid uint32, versionDir string) (string, error) {
+	dir := TablespaceDir(dataDir, spcOid, versionDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("pgtemp: create %s: %w", dir, err)
+	}
+	return dir, nil
+}
+
+const defaultTablespaceOid = 1663 // DEFAULTTABLESPACE_OID
 
 // EnsureDir creates the temp directory if it does not exist and returns its
 // path. PG creates it lazily too (`PathNameCreateTemporaryDir`), because a

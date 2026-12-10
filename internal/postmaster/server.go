@@ -2106,6 +2106,11 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// forever, deadlocking every concurrent backend waiting on it via
 	// epqWait → WaitForXID (the pgbench TPC-B UPDATE-contention hang).
 	defer s.rollbackOpenTxnOnTeardown(connTx, logger)
+	// A backend's portals go before its transaction is rolled back
+	// (AtAbort_Portals at proc exit): their plans close and their temp files
+	// are unlinked, instead of being drained by the rollback. Deferred after
+	// the rollback, so it runs first. M0149-0031d.
+	defer connTx.cursorClose("")
 	prepStmts := newPreparedStatements() // per-connection prepared statements (M0096-0006)
 	var copyIn *copyInState
 	for {

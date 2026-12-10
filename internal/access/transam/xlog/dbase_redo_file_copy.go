@@ -30,6 +30,10 @@ type DbaseRedoState struct {
 	// (standby.c): in hot standby, XLOG_DBASE_DROP replay first forces every
 	// backend connected to the database off. M0149-0031a.
 	ResolveConflictWithDatabase func(dbOID uint32)
+	// ResolveConflictWithTablespace is ResolveRecoveryConflictWithTablespace
+	// (standby.c): XLOG_TBLSPC_DROP replay that finds temp files left in the
+	// tablespace cancels the backends that may be using it. M0149-0031d.
+	ResolveConflictWithTablespace func(spcOID uint32)
 }
 
 var dbaseRedoState atomic.Pointer[DbaseRedoState]

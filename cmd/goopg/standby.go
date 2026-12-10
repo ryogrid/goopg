@@ -120,6 +120,9 @@ type standbyController struct {
 	// onBufferPinConflict is the running server's
 	// ResolveRecoveryConflictWithBufferPin (M0149-0031c).
 	onBufferPinConflict atomic.Pointer[func(ctx context.Context, tag storage.BufferTag, limit time.Time)]
+	// onTablespaceConflict is the running server's
+	// ResolveRecoveryConflictWithTablespace (M0149-0031d).
+	onTablespaceConflict atomic.Pointer[func(spcOid uint32, limit time.Time)]
 
 	// lastReceived is the highest WAL position a walreceiver reported. PG's
 	// pg_last_wal_receive_lsn keeps answering WalRcv->flushedUpto after the
@@ -323,6 +326,11 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 			}
 			// The dropped database's statistics go with it.
 			catalog.DropRecoveryConflictStats(dbOID)
+		},
+		ResolveConflictWithTablespace: func(spcOID uint32) {
+			if fn := sc.onTablespaceConflict.Load(); fn != nil {
+				(*fn)(spcOID, standbyLimitTime(registry))
+			}
 		},
 	})
 	// Clear any stale promote signal file left by a previous run before

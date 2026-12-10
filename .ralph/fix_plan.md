@@ -16818,7 +16818,7 @@ verify each at HEAD when the task starts.
     - 031 pg18\-primary\-goopg\-standby: buffer pin passes \(3/7 → 4/7\).
     - The all\-goopg pairing still fails it: the goopg primary writes a bare XLOG\_FPI instead of the prune/freeze record whenever the page needs a full\-page image \(MarkDirtyChangeRecord\), so no cleanup\-lock record reaches the standby. Filed M0149\-0031f.
   Movement: tap 031 pg18\-primary\-goopg\-standby 3/7 → 4/7 sections
-- [ ] **M0149-0031d — temp files in temp\_tablespaces for a cursor's lifetime; the tablespace conflict in XLOG\_TBLSPC\_DROP replay**
+- [x] **M0149-0031d — temp files in temp\_tablespaces for a cursor's lifetime; the tablespace conflict in XLOG\_TBLSPC\_DROP replay**
   Kind: impl
   Parent: M0149-0031a
   - PG: OpenTemporaryFile puts temp files in temp\_tablespaces \(GetNextTempTableSpace\), under pg\_tblspc/<oid>/<version>/pgsql\_tmp.
@@ -16826,6 +16826,14 @@ verify each at HEAD when the task starts.
     - tblspc\_redo first tries destroy\_tablespace\_directories. If that fails, ResolveRecoveryConflictWithTablespace cancels every backend that holds a vxid, after the delay, and replay retries.
   - Resume point: newSpillWriter / tempFileRegistry.dirFor \(executor/spill.go, tempfiles.go\) ignore temp\_tablespaces. The generate\_series function scan must materialise through a work\_mem\-bounded tuplestore. applyTblspcDrop \(xlog/recovery.go\) needs the conflict hook.
   - Needs M0149\-0031b for the cursor lifetime.
+  - 2026\-12\-11 \(done\):
+    - A FROM\-clause generate\_series fills a work\_mem\-bounded tuplestore \(materialBuffer\) before its first row, as ExecMakeTableFunctionResult does, and spills past work\_mem.
+    - Spill files go to the temp\_tablespaces tablespace \(Context.tempTablespaceOid → file.EnsureTablespaceDir, PG's TempTablespacePath\).
+    - Connection teardown drops the cursor portals before the rollback.
+    - XLOG\_TBLSPC\_DROP replay removes only empty directories \(storage.DestroyTablespaceDirectoriesRedo\). On failure it calls Server.ResolveRecoveryConflictWithTablespace, which waits for every backend in a transaction, cancels them past the standby delay with the tablespace reason, and retries.
+    - 031: tablespace passes on both goopg\-standby pairings — pg18\-primary 4/7 → 5/7, all\-goopg 3/7 → 4/7.
+    - The 65 passing regress cases run sequentially are identical to the HEAD baseline, 30/65 on both with the same mismatch counts. The 35 failures are run\-order effects present at HEAD.
+  Movement: tap 031 pg18\-primary\-goopg\-standby 4/7 → 5/7, all\-goopg 3/7 → 4/7 sections
 - [ ] **M0149-0031e — startup deadlock: replay waiting on a pin held by a backend that waits on a replayed lock**
   Kind: impl
   Parent: M0149-0031a

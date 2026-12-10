@@ -248,3 +248,26 @@ The rest is filed as ordered children of M0149-0031a:
   - Index access-method cleanup locks (btree vacuum, hash) do not wait.
   - The startup-deadlock signal after `deadlock_timeout` is 0031e.
   - An active statement is not cancelled with ERROR instead of FATAL.
+
+## M0149-0031d (2026-12-11): tablespace conflict
+
+- **The temp file.** A FROM-clause `generate_series` now fills a `work_mem`-bounded tuplestore (`materialBuffer`)
+  before returning its first row, as `FunctionScan` does through `ExecMakeTableFunctionResult`. Past `work_mem` the
+  store spills to one temp file, which lives until the scan closes. Through a lazy portal (0031b), that is until the
+  cursor closes.
+- **Where it goes.** `Context.tempTablespaceOid` follows `PrepareTempTablespaces` / `GetNextTempTableSpace`.
+  - It takes the `temp_tablespaces` entries that name an existing tablespace and picks one at random; an empty entry
+    means the default tablespace, and `pg_global` is never used.
+  - `file.EnsureTablespaceDir` is `TempTablespacePath`: `base/pgsql_tmp` or
+    `pg_tblspc/<oid>/<version dir>/pgsql_tmp`.
+- **Teardown.** A terminated backend's portals are dropped before its transaction is rolled back, so their temp
+  files are unlinked rather than drained (`AtAbort_Portals` at proc exit).
+- **Replay.** `XLOG_TBLSPC_DROP` replay uses `storage.DestroyTablespaceDirectoriesRedo`, which is
+  `destroy_tablespace_directories(redo)`: it removes only empty directories and fails while temp files remain.
+  - On failure, replay calls `Server.ResolveRecoveryConflictWithTablespace`. It finds every backend running a
+    transaction (`GetConflictingVirtualXIDs(InvalidTransactionId, InvalidOid)` → `transam.ProcsInTransaction`),
+    waits until the standby limit time, cancels them with the tablespace reason, and retries.
+  - If something still remains, PG only LOGs. goopg LOGs and then removes the rest, as it always has.
+- **Movement.** PG primary → goopg standby goes from 4/7 to 5/7; all-goopg from 3/7 to 4/7.
+- **Regress check.** The 65 regress cases marked pass, run sequentially, match the HEAD baseline case for case
+  (30/65 on both).

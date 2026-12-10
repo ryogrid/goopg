@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestExplainSplitAggregateChainCosts pins M0146-0182 against PG 18.3's
@@ -24,6 +25,9 @@ func TestExplainSplitAggregateChainCosts(t *testing.T) {
 	defer stop()
 	conn := dialAndComplete(t, addr)
 	defer conn.Close()
+	// dialAndComplete's 2s deadline covers the whole connection; this test
+	// loads 1.2M rows, which alone takes most of that.
+	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
 
 	for _, q := range []string{
 		"CREATE TABLE sc1 (c int, x int)",

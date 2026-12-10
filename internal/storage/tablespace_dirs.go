@@ -115,3 +115,48 @@ func DestroyTablespaceDirectories(dataDir string, oid uint32) error {
 	}
 	return os.RemoveAll(linkloc)
 }
+
+// DestroyTablespaceDirectoriesRedo is destroy_tablespace_directories with
+// redo = true, as tblspc_redo calls it for XLOG_TBLSPC_DROP: every
+// subdirectory of the version directory is removed only if it is empty, then
+// the version directory and pg_tblspc/<oid>. A DROP TABLESPACE is WAL-logged
+// only once the tablespace holds no permanent files, so what can still be
+// there on a standby is temp files — a standby backend's pgsql_tmp. It
+// reports false while anything could not be removed: tblspc_redo then
+// resolves the conflict with the backends using the tablespace
+// (ResolveRecoveryConflictWithTablespace) and tries again. M0149-0031d.
+func DestroyTablespaceDirectoriesRedo(dataDir string, oid uint32) bool {
+	linkloc := filepath.Join(dataDir, "pg_tblspc", strconv.FormatUint(uint64(oid), 10))
+	st, err := os.Lstat(linkloc)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	base := linkloc
+	if st.Mode()&os.ModeSymlink != 0 {
+		if base, err = os.Readlink(linkloc); err != nil {
+			return false
+		}
+	}
+	versionDir := filepath.Join(base, misc.TablespaceVersionDirectory)
+	entries, err := os.ReadDir(versionDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if err == nil {
+		for _, e := range entries {
+			// rmdir: a non-empty directory (a database directory, or a
+			// backend's pgsql_tmp still holding temp files) stays.
+			_ = os.Remove(filepath.Join(versionDir, e.Name()))
+		}
+		if err := os.Remove(versionDir); err != nil {
+			return false
+		}
+	}
+	// remove_symlink: the symlink — or, for an in-place tablespace, the
+	// directory (TablespaceCreateDbspace during replay).
+	_ = os.Remove(linkloc)
+	return true
+}

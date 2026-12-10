@@ -1,10 +1,13 @@
 package executor
 
 import (
+	"math/rand/v2"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/goopg/goopg/internal/storage/file"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // tempFileRegistry is the per-query owner of every spill file the executor
@@ -49,7 +52,10 @@ func newTempFileRegistry() *tempFileRegistry {
 // dataDir == "" means "no cluster" — unit tests and the synthetic contexts
 // built by FK/partition DDL — and falls back to the OS temp directory, which
 // is what every caller did before P3.3.
-func (r *tempFileRegistry) dirFor(dataDir string) (string, error) {
+//
+// spcOid is the temp tablespace (0 = the database's default, base/pgsql_tmp):
+// PG's TempTablespacePath under the tablespace GetNextTempTableSpace picked.
+func (r *tempFileRegistry) dirFor(dataDir string, spcOid uint32) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.dirDone {
@@ -60,7 +66,7 @@ func (r *tempFileRegistry) dirFor(dataDir string) (string, error) {
 		r.dir = os.TempDir()
 		return r.dir, nil
 	}
-	r.dir, r.dirErr = file.EnsureDir(dataDir)
+	r.dir, r.dirErr = file.EnsureTablespaceDir(dataDir, spcOid, misc.TablespaceVersionDirectory)
 	if r.dirErr != nil {
 		// A cluster whose datadir is read-only should still be able to
 		// spill somewhere rather than fail the query outright; PG would
@@ -109,8 +115,52 @@ func (c *Context) spillDir() (string, error) {
 	if c == nil || c.tempFiles == nil {
 		return os.TempDir(), nil
 	}
-	return c.tempFiles.dirFor(c.DataDir)
+	return c.tempFiles.dirFor(c.DataDir, c.tempTablespaceOid())
 }
+
+// tempTablespaceOid is PrepareTempTablespaces + GetNextTempTableSpace
+// (tablespace.c, fd.c): the temp_tablespaces entries that name an existing
+// tablespace, one picked at random (PG starts its round robin at a random
+// entry); an empty entry is the database's default tablespace. 0 when the
+// setting is empty or names nothing usable: the default, base/pgsql_tmp.
+// M0149-0031d.
+func (c *Context) tempTablespaceOid() uint32 {
+	if c == nil || c.GetSetting == nil {
+		return 0
+	}
+	v, ok := c.GetSetting("temp_tablespaces")
+	if !ok || strings.TrimSpace(v) == "" {
+		return 0
+	}
+	lookup, ok := c.Catalog.(interface {
+		LookupTablespaceOID(name string) (uint32, bool)
+	})
+	if !ok {
+		return 0
+	}
+	var oids []uint32
+	for _, name := range strings.Split(v, ",") {
+		name = strings.TrimSpace(name)
+		if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
+			name = strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
+		} else {
+			name = strings.ToLower(name)
+		}
+		if name == "" {
+			oids = append(oids, 0)
+			continue
+		}
+		if oid, found := lookup.LookupTablespaceOID(name); found && oid != globalTablespaceOID {
+			oids = append(oids, oid)
+		}
+	}
+	if len(oids) == 0 {
+		return 0
+	}
+	return oids[rand.IntN(len(oids))]
+}
+
+const globalTablespaceOID = 1664 // GLOBALTABLESPACE_OID: never a temp tablespace
 
 // registerSpillFile takes ownership of path for the rest of the statement.
 func (c *Context) registerSpillFile(path string) {

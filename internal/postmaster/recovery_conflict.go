@@ -204,3 +204,29 @@ func (s *Server) ResolveRecoveryConflictWithBufferPin(ctx context.Context, tag s
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// ResolveRecoveryConflictWithTablespace is standby.c's
+// ResolveRecoveryConflictWithTablespace: XLOG_TBLSPC_DROP replay found files
+// left in the tablespace — standby backends' temp files — so every backend
+// running a transaction might be using it (GetConflictingVirtualXIDs with no
+// xmin or database limit). Replay waits for them until limit (the zero time
+// waits forever), then cancels them with PROCSIG_RECOVERY_CONFLICT_TABLESPACE
+// and waits for their transactions to end; their temp files go with them.
+// M0149-0031d.
+func (s *Server) ResolveRecoveryConflictWithTablespace(spcOid uint32, limit time.Time) {
+	if s.cfg.TxnMgr == nil {
+		return
+	}
+	for {
+		pids := s.cancelReg.backendsAt(s.cfg.TxnMgr.ProcsInTransaction(), "")
+		if len(pids) == 0 {
+			return
+		}
+		if !limit.IsZero() && !time.Now().Before(limit) {
+			for _, pid := range pids {
+				s.cancelReg.signalRecoveryConflict(pid, catalog.RecoveryConflictTablespace)
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

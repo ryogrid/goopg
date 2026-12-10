@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -6887,7 +6888,25 @@ func applyTblspcCreate(mgr *storage.Manager, oid uint32, location string) error 
 }
 
 // applyTblspcDrop removes the pg_tblspc/<oid> directory (idempotent). B4.1d.
+//
+// tblspc_redo: the directories go only if empty. A standby backend's temp
+// files can still be there, so on failure replay resolves the conflict with
+// the backends that may use the tablespace (ResolveRecoveryConflictWithTablespace)
+// and tries again (M0149-0031d). If something still remains, PG only LOGs it;
+// goopg then removes the rest, as it did before, so goopg-private files it may
+// leave in a tablespace do not linger.
 func applyTblspcDrop(mgr *storage.Manager, oid uint32) error {
+	if storage.DestroyTablespaceDirectoriesRedo(mgr.DataDir(), oid) {
+		return nil
+	}
+	if st := dbaseRedoState.Load(); st != nil && st.ResolveConflictWithTablespace != nil {
+		st.ResolveConflictWithTablespace(oid)
+		if storage.DestroyTablespaceDirectoriesRedo(mgr.DataDir(), oid) {
+			return nil
+		}
+	}
+	slog.Info("directories for tablespace could not be removed", "tablespace", oid,
+		"hint", "You can remove the directories manually if necessary.")
 	if err := storage.DestroyTablespaceDirectories(mgr.DataDir(), oid); err != nil {
 		return fmt.Errorf("wal: tblspc-drop replay: %w", err)
 	}
