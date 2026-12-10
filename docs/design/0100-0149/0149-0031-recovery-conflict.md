@@ -48,3 +48,23 @@ section per conflict type:
 3. One goopg-standby trigger per type: replay waits for a buffer pin (`LockBufferForCleanup`), the prune conflict
    horizon against standby snapshots, replayed AccessExclusive locks against session locks, temp files against a
    tablespace drop, startup deadlock detection, and database drop.
+
+## Slice 1a (2026-12-10): XLOG\_STANDBY\_LOCK from a goopg primary
+
+Following `LockAcquireExtended`'s `log_lock` step (lock.c): a relation AccessExclusiveLock taken outside recovery at
+`wal_level >= replica` assigns the transaction an xid and writes `XLOG_STANDBY_LOCK`, via `LogAccessExclusiveLock`
+(standby.c).
+
+- **Encoder.** `xlog.EncodeStandbyLockPG` writes `xl_standby_locks {nlocks; {xid, dbOid, relOid}}`, with the header
+  xid set to the locking transaction. `pg_waldump` shows `Standby LOCK xid 753 db 5 rel 16385`, 42 bytes as in PG.
+- **Where it is logged.** `Context.logAccessExclusiveLock` runs where the lock is requested: `acquireDDLLockTxn`,
+  `acquireRelLockTxn` (LOCK TABLE) and `acquireRelLockMaybeTransient`. goopg's lock bookkeeping is a no-op in
+  autocommit, but PG logs the lock in every transaction.
+- **Scope.** Each relation is logged once per statement. System catalogs are skipped, as the lock helpers skip them.
+- **Movement.** goopg primary → PG 18.3 standby goes from 2/7 to 5/7 sections; lock conflict and buffer pin now pass.
+- **Next on this pairing.**
+  - snapshot: prune/freeze records carrying `snapshotConflictHorizon`;
+  - startup deadlock: the PG standby's `SELECT` never waits on the prepared transaction's lock. Check that the
+    replayed lock survives `RUNNING_XACTS` (`StandbyReleaseOldLocks` drops locks of xids it does not see running,
+    and prepared xids must be listed) and the PREPARE record.
+- goopg standbys still ignore the record (slice 2).

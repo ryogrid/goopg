@@ -673,6 +673,9 @@ type Context struct {
 	// disables the bound and the wait reverts to async behaviour
 	// (commit returns immediately). M0102-0005.
 	WAL *xlog.Writer
+	// loggedAELocks: relations whose AccessExclusiveLock this statement
+	// already logged as XLOG_STANDBY_LOCK (logAccessExclusiveLock).
+	loggedAELocks map[[2]uint32]bool
 
 	// ReplSlots exposes the cluster's replication-slot registry to the
 	// SQL-callable slot functions (pg_create_physical_replication_slot,
@@ -1712,6 +1715,9 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 // historical display-only behaviour and never leaks a lock that nothing
 // would release.
 func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, nowait bool) error {
+	if mode == lmgr.AccessExclusiveLock {
+		c.logAccessExclusiveLock(rel)
+	}
 	if c.TxnLockBackendID == 0 {
 		return nil
 	}
@@ -1868,6 +1874,11 @@ func (c *Context) acquireWriteLockTxn(rel storage.RelFileNode) error {
 // scan/write siblings: a no-op outside an explicit transaction and for system
 // catalogs. M0118-0008.
 func (c *Context) acquireDDLLockTxn(rel storage.RelFileNode, mode lmgr.Mode) error {
+	// PG takes (and logs) the lock in every transaction, autocommit too; the
+	// log does not depend on goopg's autocommit no-op below. M0149-0031a.
+	if mode == lmgr.AccessExclusiveLock {
+		c.logAccessExclusiveLock(rel)
+	}
 	if c.TxnLockBackendID == 0 || rel.RelOid < firstNormalObjectOID {
 		return nil
 	}
@@ -1910,6 +1921,9 @@ func (c *Context) acquireSequenceLockTxn(rel storage.RelFileNode) error {
 func (c *Context) acquireRelLockMaybeTransient(rel storage.RelFileNode, mode lmgr.Mode) error {
 	if rel.RelOid < firstNormalObjectOID {
 		return nil
+	}
+	if mode == lmgr.AccessExclusiveLock {
+		c.logAccessExclusiveLock(rel)
 	}
 	if c.TxnLockBackendID != 0 {
 		// Explicit transaction: held until end-of-transaction.
@@ -2263,4 +2277,45 @@ type LogicalSlotChange struct {
 	LSN  uint64
 	XID  uint32
 	Data []byte
+}
+
+// logAccessExclusiveLock is LockAcquireExtended's log_lock step
+// (LogAccessExclusiveLockPrepare + LogAccessExclusiveLock, lock.c /
+// standby.c): an AccessExclusiveLock on a relation, taken outside recovery at
+// wal_level >= replica, assigns the transaction an xid and writes
+// XLOG_STANDBY_LOCK, so a hot standby replays the lock and resolves any
+// standby session holding a conflicting one (recovery/t/031's lock
+// conflict). goopg's lock bookkeeping is a no-op in autocommit, so the log
+// is taken at the request, not at the grant; each relation is logged once
+// per statement context. System catalogs are skipped, as the lock helpers
+// skip them. M0149-0031a.
+func (c *Context) logAccessExclusiveLock(rel storage.RelFileNode) {
+	if c == nil || c.WAL == nil || c.IsStandby || rel.RelOid < firstNormalObjectOID {
+		return
+	}
+	if c.GetSetting != nil {
+		if lvl, ok := c.GetSetting("wal_level"); ok && strings.EqualFold(lvl, "minimal") {
+			return
+		}
+	}
+	key := [2]uint32{rel.DBOid, rel.RelOid}
+	if c.loggedAELocks == nil {
+		c.loggedAELocks = map[[2]uint32]bool{}
+	}
+	if c.loggedAELocks[key] {
+		return
+	}
+	if c.TxnMgr == nil || c.MaterializeWriterXID() != nil {
+		return
+	}
+	xid := uint32(effectiveWriterXID(c))
+	payload, err := xlog.EncodeStandbyLockPG(xid, []xlog.StandbyLock{{
+		Xid: xid, DbOid: storage.StorageDBOid(rel.DBOid), RelOid: rel.RelOid,
+	}})
+	if err != nil {
+		return
+	}
+	if _, _, err := c.WAL.Append(payload); err == nil {
+		c.loggedAELocks[key] = true
+	}
 }

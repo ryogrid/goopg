@@ -1742,6 +1742,32 @@ func EncodeRunningXactsPG(nextXid, oldestRunning, latestCompleted uint32, xids [
 	return framedAssemble(RmgrStandby, xlogStandbyRunningXacts, 0, mainData, nil)
 }
 
+// StandbyLock is one xl_standby_lock: the AccessExclusiveLock a transaction
+// took on a relation (standbydefs.h).
+type StandbyLock struct {
+	Xid    uint32
+	DbOid  uint32
+	RelOid uint32
+}
+
+// EncodeStandbyLockPG builds XLOG_STANDBY_LOCK (LogAccessExclusiveLocks,
+// standby.c): xl_standby_locks {int nlocks; xl_standby_lock locks[]}, each
+// {xid, dbOid, relOid}. The header names xid, the transaction that took the
+// locks (XLogInsert's GetCurrentTransactionIdIfAny). A standby replays it by
+// taking the same AccessExclusiveLocks for that transaction, which is what
+// makes a standby session holding a conflicting lock a recovery conflict.
+// M0149-0031a.
+func EncodeStandbyLockPG(xid uint32, locks []StandbyLock) ([]byte, error) {
+	le := binary.LittleEndian
+	mainData := le.AppendUint32(nil, uint32(int32(len(locks))))
+	for _, l := range locks {
+		mainData = le.AppendUint32(mainData, l.Xid)
+		mainData = le.AppendUint32(mainData, l.DbOid)
+		mainData = le.AppendUint32(mainData, l.RelOid)
+	}
+	return framedAssemble(RmgrStandby, xlogStandbyLock, xid, mainData, nil)
+}
+
 // EncodeXLogNextOidPG builds the pre-assembled envelope for an XLOG_NEXTOID
 // record carrying nextOID — the encode sibling of DecodeXLogNextOid.
 //

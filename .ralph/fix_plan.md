@@ -16752,6 +16752,11 @@ verify each at HEAD when the task starts.
     - startup deadlock \(buffer pin \+ lock wait; "User transaction caused buffer deadlock with recovery."\);
     - database \(DROP DATABASE replay; "User was connected to a database that must be dropped."\).
   - Driven by max\_standby\_streaming\_delay / max\_standby\_archive\_delay, deadlock\_timeout and log\_recovery\_conflict\_waits.
+  - 2026\-12\-10 slice 1a: a goopg primary writes XLOG\_STANDBY\_LOCK for relation AccessExclusiveLocks \(EncodeStandbyLockPG, Context.logAccessExclusiveLock; pg\_waldump `Standby LOCK xid … db 5 rel …`, 42 bytes as in PG\).
+    - 031 goopg\-primary\-pg18\-standby: lock conflict and buffer pin now pass \(5/7 sections\).
+    - Next on that pairing: snapshot \(snapshotConflictHorizon in prune/freeze records\) and startup deadlock \(the replayed prepared\-transaction lock must survive RUNNING\_XACTS\).
+    - Recovery 001/004/012/033, 006 and subscription 001/007 unaffected.
+  Movement: tap 031 goopg\-primary\-pg18\-standby 2/7 → 5/7 sections
 - [x] **M0149-0032 — port recovery/t/030_stats_cleanup_replica.pl**
   Kind: impl
   Parent: none
