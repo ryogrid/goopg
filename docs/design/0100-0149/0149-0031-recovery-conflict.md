@@ -300,3 +300,27 @@ The rest is filed as ordered children of M0149-0031a:
   transaction.
 - **Movement.** PG 18.3 primary → goopg standby passes 7/7. All-goopg stays 4/7 until the goopg primary writes the
   prune/freeze record with its image attached (0031f).
+
+## M0149-0031f (2026-12-11): change records carry their full-page image; 031 promoted
+
+- **The defect.** When a page needed a full-page image (its first change since the checkpoint's redo pointer),
+  `storage.Pool.MarkDirtyChangeRecord` wrote a bare `XLOG_FPI` *instead of* the change record. PG's
+  `XLogRecordAssemble` attaches the image to the change record's block reference. The record keeps its rmgr, info
+  and main data — the `snapshotConflictHorizon` and `XLHP_CLEANUP_LOCK` a standby's conflict handling reads — and
+  redo restores the image (`BKPIMAGE_APPLY`) instead of re-running the change.
+- **The new path.** `Pool.MarkDirtyChangeRecordImage` hands the emitter a copy of the page when a full-page write is
+  due, and nil otherwise. The emitter attaches the copy to block 0 (`xlog.withFullPageImage`), dropping the block's
+  data as for a `REGBUF_STANDARD` buffer.
+  - It is used by heap prune (on access, index-only prune, VACUUM), freeze and VACUUM's cleanup records. Their Pool
+    hooks and encoders take the image.
+  - goopg's replay already restored an attached image.
+- **Movement.** After a checkpoint, `VACUUM FREEZE` writes `PRUNE_VACUUM_CLEANUP … blk 0 FPW`. 031 all-goopg goes
+  from 4/7 to 7/7.
+- **031 is now a required port.** `TestPort_Recovery031RecoveryConflict` is ungated and passes all 7 sections in
+  all three pairings (21/21). Its inventory row is `port`, `pass_required yes`.
+- **Still on the old path (ledger).** The other `MarkDirtyChangeRecord` callers — btree insert/split/vacuum and the
+  row-lock record — still substitute an FPI for their record.
+- **Regression fixed in the same change (recovery 009).** A goopg standby re-replayed lock records of a transaction
+  whose commit it had already replayed, and took locks nothing would ever release; recovery 009's standby `SELECT`
+  then blocked forever. `StandbyAcquireAccessExclusiveLock`'s "Already processed?" test
+  (`TransactionIdDidCommit || TransactionIdDidAbort`) is now applied through `transam.Manager.TransactionFinished`.

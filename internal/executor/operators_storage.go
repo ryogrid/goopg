@@ -4401,8 +4401,8 @@ func markHeapPruneOptDirty(
 		pool.MarkDirty(slot)
 		return nil
 	}
-	return pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-		return logPrune(rel, blk, result.Redirects, result.Dead, result.Unused, result.ConflictHorizon)
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logPrune(rel, blk, result.Redirects, result.Dead, result.Unused, result.ConflictHorizon, image)
 	})
 }
 

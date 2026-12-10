@@ -77,8 +77,8 @@ func vacuumDeadItemsOnPage(pool *storage.Pool, rel storage.RelFileNode, blk stor
 		return 0, err
 	}
 	if logCleanup != nil {
-		if err := pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-			return logCleanup(rel, blk, slots)
+		if err := pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+			return logCleanup(rel, blk, slots, image)
 		}); err != nil {
 			return 0, err
 		}

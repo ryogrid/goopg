@@ -831,7 +831,7 @@ type LogBtreeMarkPageHalfDeadFunc func(rel RelFileNode, req BtreeMarkPageHalfDea
 // LogHeapFreezeFunc emits the M0080-0001 heap-freeze redo record.
 // page is the page after the freeze: the PG record's freeze plans carry the
 // frozen tuples' header fields (M0149-0002).
-type LogHeapFreezeFunc func(rel RelFileNode, blk BlockNumber, page Page, frozenSlots []uint16) (LSN, error)
+type LogHeapFreezeFunc func(rel RelFileNode, blk BlockNumber, page Page, frozenSlots []uint16, image Page) (LSN, error)
 
 // LogHeapHotUpdateFunc emits one atomic HOT-update redo record. newSlot is the
 // line-pointer slot the new tuple version landed at (PG's xl_heap_update
@@ -845,11 +845,11 @@ type LogHeapUpdateFunc func(rel RelFileNode, oldBlk BlockNumber, oldSlot uint16,
 
 // LogHeapPruneOptFunc emits one page-pruning redo record: the redirected, the
 // now-LP_DEAD and the now-unused line pointers (PruneResult's three lists).
-type LogHeapPruneOptFunc func(rel RelFileNode, blk BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon TransactionID) (LSN, error)
+type LogHeapPruneOptFunc func(rel RelFileNode, blk BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon TransactionID, image Page) (LSN, error)
 
 // LogHeapVacuumCleanupFunc emits one VACUUM second-heap-pass record: the
 // LP_DEAD items set LP_UNUSED once their index entries were removed.
-type LogHeapVacuumCleanupFunc func(rel RelFileNode, blk BlockNumber, unused []uint16) (LSN, error)
+type LogHeapVacuumCleanupFunc func(rel RelFileNode, blk BlockNumber, unused []uint16, image Page) (LSN, error)
 
 // NewPool allocates a Pool of cfg.Slots fixed buffers backed by a
 // Go-heap arena.
@@ -2695,6 +2695,57 @@ func (p *Pool) MarkDirtyForceFPI(s *Slot) {
 			break
 		}
 	}
+}
+
+// MarkDirtyChangeRecordImage is MarkDirtyChangeRecord for an emitter that
+// can carry the full-page write itself: when the page needs an image (its
+// first change since the checkpoint's redo pointer) the emitter receives a
+// copy of the page and attaches it to its own record, as XLogRecordAssemble
+// does for a registered buffer that needs a backup block; otherwise it
+// receives nil. The change record is therefore always written — never
+// replaced by a separate XLOG_FPI — so a standby still sees what the record
+// is (a prune's cleanup lock and conflict horizon). M0149-0031f.
+func (p *Pool) MarkDirtyChangeRecordImage(s *Slot, emitter func(image Page) (LSN, error)) error {
+	p.fpiPublishMu.RLock()
+	err := func() error {
+		if p.relSkipsWAL(s.tag.Rel) {
+			return nil
+		}
+		var image Page
+		withImage := p.needsImage(s) && p.fullPageWrites.Load()
+		if withImage {
+			image = make(Page, BlockSize)
+			copy(image, s.page)
+		}
+		lsn, err := emitter(image)
+		if err != nil {
+			return err
+		}
+		MustHeader(s.page).SetLSN(lsn)
+		if withImage || p.needsImage(s) {
+			// The record carries the image (or, with full_page_writes off,
+			// stands in for it as the legacy path does).
+			s.nativeImageLSN.Store(uint64(lsn))
+		}
+		return nil
+	}()
+	p.fpiPublishMu.RUnlock()
+	if err != nil {
+		return err
+	}
+	for {
+		old := s.state.Load()
+		if old&slotDirtyBit != 0 {
+			break
+		}
+		newSt := old | slotDirtyBit
+		if s.state.CompareAndSwap(old, newSt) {
+			p.sharedDirtiedCount.Add(1)
+			p.traceSlotEvent(s.idx, evMarkDirtyChangeRecord, s.tag, old, newSt)
+			break
+		}
+	}
+	return nil
 }
 
 // MarkDirtyWillInitRecord is MarkDirtyChangeRecord for a record whose block

@@ -38,3 +38,20 @@ func (m *Manager) ProcsInTransaction() []int32 {
 	}
 	return out
 }
+
+// TransactionFinished is StandbyAcquireAccessExclusiveLock's "Already
+// processed?" test (standby.c): TransactionIdDidCommit(xid) ||
+// TransactionIdDidAbort(xid). A lock record replayed again for a transaction
+// whose commit or abort replay has already stamped clog — a standby
+// re-replaying from its restartpoint, or a checkpoint's lock re-logging —
+// must not take a lock nothing will ever release.
+func (m *Manager) TransactionFinished(xid storage.TransactionID) bool {
+	if m.clog == nil {
+		return false
+	}
+	switch m.clog.GetStatus(xid) {
+	case TxnStatusCommitted, TxnStatusAborted:
+		return true
+	}
+	return false
+}

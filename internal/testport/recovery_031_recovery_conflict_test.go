@@ -18,16 +18,12 @@ import (
 // dropped database — with PG's DETAIL texts, and counts each conflict in
 // pg_stat_database_conflicts / pg_stat_database.conflicts.
 //
-// Not passing yet (M0149-0031a, one slice per conflict type): gated by
-// GOOPG_TAP_031. Each conflict type is a subtest so a run reports every
-// section; while gated the log wait is short (GOOPG_TAP_031_LOG_WAIT,
-// default 60s), as upstream's wait_for_log would die at the first miss.
+// Each conflict type is a subtest so a run reports every section. The log
+// wait (default 60s, as upstream's wait_for_log) can be shortened with
+// GOOPG_TAP_031_LOG_WAIT for quick probes. M0149-0031.
 func TestPort_Recovery031RecoveryConflict(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_031") == "" {
-		t.Skip("031 port is not passing yet (M0149-0031a: hot-standby recovery conflicts); set GOOPG_TAP_031=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

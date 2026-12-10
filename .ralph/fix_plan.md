@@ -16753,7 +16753,7 @@ verify each at HEAD when the task starts.
   Parent: M0149-0030
   - PG \(dbcommands.c recovery\_create\_dbdir\): a missing parent of the destination is created with WARNING "creating missing directory: <path>" once consistent and allow\_in\_place\_tablespaces is on \(PANIC "missing directory" otherwise, DEBUG1 before consistency\); a missing source dir is created empty. This alone fixes 033's PG\-primary pairing.
   - 2026\-11\-25 \(done\): goopg decoded XLOG\_DBASE\_CREATE\_FILE\_COPY as a WAL\_LOG body and only created base/<db> — the wrong place for a tablespace target, and empty, since no source files were copied. New applyDbaseCreateFileCopy \(xlog/dbase\_redo\_file\_copy.go\) follows dbase\_redo's FILE\_COPY arm: it decodes \{db, tablespace, src\_db, src\_tablespace\}, removes an existing target, and creates a missing parent \(only under pg\_tblspc\) and a missing source via recoveryCreateDBDir \(WARNING "creating missing directory: <path>" once consistent with allow\_in\_place\_tablespaces, DEBUG1 before, RecoveryFatalError "missing directory" when consistent without it\). It then copies the source directory's files \(copydir\). The standby supplies consistency and the GUC through xlog.SetDbaseRedoState. Unit test TestDbaseRedoFileCopy. 033's PG\-primary pairing passes all three sub\-tests; the goopg\-primary pairings still need 0030a/0030b.
-- [ ] **M0149-0031 — port recovery/t/031_recovery_conflict.pl**
+- [x] **M0149-0031 — port recovery/t/031_recovery_conflict.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/031_recovery_conflict.pl` — hot-standby query cancellation on recovery conflicts.
@@ -16768,7 +16768,9 @@ verify each at HEAD when the task starts.
       - goopg primary → PG standby: tablespace and database pass; buffer pin / snapshot / lock / deadlock never fire, because goopg's WAL lacks XLOG\_STANDBY\_LOCK and conflict\-horizon prune/freeze records.
     - Slice plan in design doc 0149\-0031; ledger 2026\-12\-10 M0149\-0031 row.
   Movement: tap 031 not\-tried → goopg\-primary\-pg18\-standby 2/7 sections \(tablespace, database\); goopg\-standby pairings 0/7 \(each section now runs\)
-- [ ] **M0149-0031a — hot\-standby recovery conflict resolution \(standby.c ResolveRecoveryConflictWith\*\)**
+  - 2026\-12\-11 \(done, close\-out\): every child 0031a–f is landed. TestPort\_Recovery031RecoveryConflict is ungated and passes 7/7 sections in all three pairings. Inventory row → port, pass\_required yes.
+  Movement: tap 031 → 21/21 sections \(3 pairings × 7\); port promoted
+- [x] **M0149-0031a — hot\-standby recovery conflict resolution \(standby.c ResolveRecoveryConflictWith\*\)**
   Kind: impl
   Parent: M0149-0031
   - One slice per conflict, each with PG's FATAL/ERROR text, SQLSTATE 40001/57P04 and the pg\_stat\_database\_conflicts / pg\_stat\_database.conflicts counters:
@@ -16865,7 +16867,7 @@ verify each at HEAD when the task starts.
     - 031 pg18\-primary\-goopg\-standby: 5/7 → 7/7, all sections incl. pg\_stat\_database.conflicts = 5.
     - all\-goopg stays 4/7: buffer pin and startup deadlock both need the primary's cleanup\-lock record \(M0149\-0031f\).
   Movement: tap 031 pg18\-primary\-goopg\-standby 5/7 → 7/7 sections
-- [ ] **M0149-0031f — a goopg primary's change records carry their full\-page image instead of being replaced by a bare XLOG\_FPI**
+- [x] **M0149-0031f — a goopg primary's change records carry their full\-page image instead of being replaced by a bare XLOG\_FPI**
   Kind: impl
   Parent: M0149-0031a
   - PG: XLogRegisterBuffer attaches the full\-page write to the change record itself \(XLogRecordAssemble's needs\_backup\), so a prune/freeze record keeps its meaning on a standby \(XLHP\_CLEANUP\_LOCK → cleanup lock, snapshotConflictHorizon → snapshot conflict\) even when it carries the page image.
@@ -16874,6 +16876,17 @@ verify each at HEAD when the task starts.
     - It also explains the intermittent all\-goopg snapshot section: the horizon\-carrying on\-access prune was replaced by an FPI.
   - Resume point: MarkDirtyChangeRecord's needFPI branch should ask the emitter for the record with the block image attached. The PG encoders \(EncodeHeapPruneOptPG, EncodeHeapFreezePG, …\) need a with\-image variant via framedAssemble's block\-image support, and replay must accept an image on these records.
   - Path\-to\-TAP: 031 all\-goopg buffer pin and snapshot ← M0149\-0031f.
+  - 2026\-12\-11 \(done\): storage.Pool.MarkDirtyChangeRecordImage hands the emitter a copy of the page when a full\-page write is due.
+    - The emitter attaches the copy to block 0 of its own record \(BKPIMAGE\_APPLY, block data dropped as for a REGBUF\_STANDARD buffer; xlog.withFullPageImage\).
+    - Heap prune \(on access, index\-only prune, VACUUM\), freeze and VACUUM's cleanup records use it, through an image parameter on their Pool hooks and encoders.
+    - After a checkpoint, VACUUM FREEZE now writes "PRUNE\_VACUUM\_CLEANUP … blk 0 FPW" instead of a bare FPI. goopg replay already restores an attached image.
+    - 031: all three pairings pass all 7 sections — all\-goopg 4/7 → 7/7.
+  Movement: tap 031 all\-goopg 4/7 → 7/7 sections
+  - 2026\-12\-11: the full recovery sweep found a regression from 9674739d4 \(0031a slice 2a\). Recovery 009 goopg\-london\-pg18\-paris hung: a goopg standby's SELECT after COMMIT PREPARED blocked forever.
+    - The standby re\-replayed lock records of a transaction whose commit it had already replayed, and took locks that nothing would release.
+    - Fixed with StandbyAcquireAccessExclusiveLock's "Already processed?" test \(TransactionIdDidCommit \|\| DidAbort → transam.Manager.TransactionFinished\), which the ledger had deferred.
+    - Bisected: passes at 4072512cc, hangs from 9674739d4; 009 now passes all three pairings.
+    - Recovery 001–048 and subscription 001/007/013/021 pass.
 
 - [x] **M0149-0032 — port recovery/t/030_stats_cleanup_replica.pl**
   Kind: impl

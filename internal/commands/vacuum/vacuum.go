@@ -251,8 +251,8 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		stats.Live += liveOnPage
 		if reclaimed > 0 {
 			if logPrune != nil {
-				err = pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-					return logPrune(rel, blk, pr.Redirects, pr.Dead, pr.Unused, pr.ConflictHorizon)
+				err = pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+					return logPrune(rel, blk, pr.Redirects, pr.Dead, pr.Unused, pr.ConflictHorizon, image)
 				})
 				if err != nil {
 					slot.Unlock()
@@ -291,8 +291,8 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 				// when the hook is wired; falls back to MarkDirty
 				// (FPI) for test harnesses without WAL.
 				if logFrz := pool.LogHeapFreeze(); logFrz != nil {
-					if err := pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-						return logFrz(rel, blk, page, fs.FrozenSlots)
+					if err := pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+						return logFrz(rel, blk, page, fs.FrozenSlots, image)
 					}); err != nil {
 						slot.Unlock()
 						pool.Unpin(slot)

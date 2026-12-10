@@ -763,7 +763,7 @@ const sizeOfXLogHeapPruneData = 2
 // valid the record sets XLHP_HAS_CONFLICT_HORIZON and carries it after the
 // flags, as log_heap_prune_and_freeze does, so a hot standby resolves
 // snapshot conflicts with it. M0149-0031a.
-func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon uint32) ([]byte, error) {
+func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon uint32, image ...storage.Page) ([]byte, error) {
 	// XLHP_CLEANUP_LOCK unconditionally: goopg's prune redirects chain roots
 	// and reclaims slots that still have storage, which is precisely the
 	// full-prune shape upstream refuses to replay without this flag. See the
@@ -799,7 +799,7 @@ func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redi
 	if horizon != 0 {
 		mainData = binary.LittleEndian.AppendUint32(mainData, horizon)
 	}
-	return framedAssemble(RmgrHeap2, xlogHeap2PruneOnAccess, 0, mainData, []BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}})
+	return framedAssemble(RmgrHeap2, xlogHeap2PruneOnAccess, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}}, image))
 }
 
 // EncodeHeapVacuumCleanupPG builds the xl_heap_prune record VACUUM's second
@@ -809,7 +809,7 @@ func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redi
 // No XLHP_CLEANUP_LOCK: no tuple byte moves, so PG's redo only marks the items
 // unused and truncates the line-pointer array (heap_page_prune_execute's
 // lp_truncate_only arm). M0145-0008v.
-func EncodeHeapVacuumCleanupPG(rel storage.RelFileNode, blk storage.BlockNumber, unused []uint16) ([]byte, error) {
+func EncodeHeapVacuumCleanupPG(rel storage.RelFileNode, blk storage.BlockNumber, unused []uint16, image ...storage.Page) ([]byte, error) {
 	if len(unused) == 0 {
 		return nil, fmt.Errorf("wal: heap vacuum-cleanup record needs at least one now-unused item")
 	}
@@ -818,7 +818,7 @@ func EncodeHeapVacuumCleanupPG(rel storage.RelFileNode, blk storage.BlockNumber,
 		blockData = binary.LittleEndian.AppendUint16(blockData, u)
 	}
 	mainData := []byte{pruneReasonVacuumCleanup, xlhpHasNowUnusedItems}
-	return framedAssemble(RmgrHeap2, xlogHeap2PruneVacuumClean, 0, mainData, []BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}})
+	return framedAssemble(RmgrHeap2, xlogHeap2PruneVacuumClean, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}}, image))
 }
 
 // pruneReasonVacuumCleanup is PG's PRUNE_VACUUM_CLEANUP (PruneReason, heapam.h),
@@ -842,7 +842,7 @@ const pruneReasonVacuumCleanup = 2
 // other fields unchanged, so PG's redo leaves those headers as goopg wrote
 // them, except xmin, which plans do not carry. goopg's own replay rewrites
 // xmin through PageFreezeBySlots. M0149-0002.
-func EncodeHeapFreezePG(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page, frozenSlots []uint16) ([]byte, error) {
+func EncodeHeapFreezePG(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page, frozenSlots []uint16, image ...storage.Page) ([]byte, error) {
 	if len(frozenSlots) == 0 {
 		return nil, fmt.Errorf("wal: heap-freeze with no frozen slots")
 	}
@@ -912,7 +912,7 @@ func EncodeHeapFreezePG(rel storage.RelFileNode, blk storage.BlockNumber, page s
 	// upstream's redo derives its buffer-lock mode and its lp_truncate_only
 	// decision from this bit alone (heapam_xlog.c:77,106).
 	mainData := []byte{0, xlhpHasFreezePlans | xlhpCleanupLock} // reason = 0, flags
-	return framedAssemble(RmgrHeap2, xlogHeap2PruneVacuumClean, 0, mainData, []BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}})
+	return framedAssemble(RmgrHeap2, xlogHeap2PruneVacuumClean, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}}, image))
 }
 
 // sizeOfXLogBtreeSplitData is PG's SizeOfBtreeSplit: level(4) + firstrightoff(2)
@@ -1914,4 +1914,20 @@ func EncodeXactInvalidationsPG(xid storage.TransactionID, dbOID uint32, relOIDs 
 		le.PutUint32(m[8:12], rel)
 	}
 	return framedAssemble(RmgrXact, xlogXactInvalidations, uint32(xid), main, nil)
+}
+
+// withFullPageImage attaches a full-page write to block 0 when image holds a
+// page: XLogRecordAssemble's needs_backup case for a REGBUF_STANDARD buffer.
+// The block's data is dropped (only REGBUF_KEEP_DATA keeps it) and the image is
+// flagged BKPIMAGE_APPLY, so redo restores it instead of running the change —
+// while the record keeps its rmgr, info and main data, which is what a
+// standby's conflict handling reads (snapshotConflictHorizon,
+// XLHP_CLEANUP_LOCK). M0149-0031f.
+func withFullPageImage(blocks []BlockRef, image []storage.Page) []BlockRef {
+	if len(image) == 0 || image[0] == nil || len(blocks) == 0 {
+		return blocks
+	}
+	blocks[0].Data = nil
+	blocks[0].Image = &FullPageImage{Page: image[0], Apply: true}
+	return blocks
 }

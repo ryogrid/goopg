@@ -582,3 +582,29 @@ func TestCleanupLockOf(t *testing.T) {
 		t.Fatal("XLOG_HEAP2_VISIBLE needs no cleanup lock")
 	}
 }
+
+// TestPruneRecordCarriesItsImage: with an image the prune record keeps its
+// rmgr, info and main data (the cleanup-lock flag a standby reads) and its
+// block 0 carries the image instead of the redirect data. M0149-0031f.
+func TestPruneRecordCarriesItsImage(t *testing.T) {
+	rel := storage.RelFileNode{DBOid: 16384, RelOid: 16390}
+	page := make(storage.Page, storage.BlockSize)
+	if err := storage.InitPage(page); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := EncodeHeapVacuumCleanupPG(rel, 0, []uint16{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withImg, err := EncodeHeapVacuumCleanupPG(rel, 0, []uint16{2}, page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withImg) <= len(plain) {
+		t.Fatalf("record with image is %d bytes, without %d: no image attached", len(withImg), len(plain))
+	}
+	rmid, info, _, _, ok := unframePGAssembled(withImg)
+	if !ok || rmid != RmgrHeap2 || info != xlogHeap2PruneVacuumClean {
+		t.Fatalf("framed record rmid/info = %d/%#x, want heap2 vacuum-cleanup", rmid, info)
+	}
+}

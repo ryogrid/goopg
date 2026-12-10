@@ -77,3 +77,59 @@ func TestMarkDirtyWillInitRecordNeverSubstitutesAnImage(t *testing.T) {
 		t.Fatalf("change record after a checkpoint: %d images, %d records; want 1, 2", images, records)
 	}
 }
+
+// TestMarkDirtyChangeRecordImageAttachesTheImage: when the page needs a
+// full-page write the emitter receives a copy of the page to attach to its
+// own record (XLogRecordAssemble's backup block), never a separate FPI; the
+// next change in the same checkpoint cycle gets nil. M0149-0031f.
+func TestMarkDirtyChangeRecordImageAttachesTheImage(t *testing.T) {
+	mgr := NewManager(ManagerConfig{DataDir: t.TempDir()})
+	defer mgr.Close()
+	var nextLSN LSN = 100
+	images := 0
+	pool, err := NewPool(mgr, PoolConfig{
+		Slots: 2,
+		LogPageImage: func(_ RelFileNode, _ BlockNumber, _ Page) (LSN, error) {
+			images++
+			nextLSN++
+			return nextLSN, nil
+		},
+		FullPageWrites: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	s, _, err := pool.PinNew(RelFileNode{DBOid: 16384, RelOid: 603, Fork: MainFork})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Unpin(s)
+	var got []Page
+	emit := func(image Page) (LSN, error) {
+		got = append(got, image)
+		nextLSN++
+		return nextLSN, nil
+	}
+	pool.PublishRedoRecPtr(uint64(nextLSN) + 1)
+	nextLSN += 10
+	s.Lock()
+	s.Page()[400] = 7
+	if err := pool.MarkDirtyChangeRecordImage(s, emit); err != nil {
+		t.Fatal(err)
+	}
+	s.Page()[401] = 8
+	if err := pool.MarkDirtyChangeRecordImage(s, emit); err != nil {
+		t.Fatal(err)
+	}
+	s.Unlock()
+	if images != 0 {
+		t.Fatalf("%d separate full-page images written, want 0", images)
+	}
+	if len(got) != 2 || got[0] == nil || got[1] != nil {
+		t.Fatalf("images handed to the emitter: first nil=%v, second nil=%v; want an image then none", got[0] == nil, got[1] == nil)
+	}
+	if got[0][400] != 7 || len(got[0]) != BlockSize {
+		t.Fatal("the attached image is not the page as changed")
+	}
+}

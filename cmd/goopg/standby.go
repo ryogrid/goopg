@@ -221,6 +221,10 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	// once max_standby_streaming_delay has passed.
 	replayer.SetStandbyLockHooks(xlog.StandbyLockHooks{
 		Acquire: func(ctx context.Context, l xlog.StandbyLock) {
+			// Already processed? (StandbyAcquireAccessExclusiveLock)
+			if rt.TxnMgr != nil && rt.TxnMgr.TransactionFinished(storage.TransactionID(l.Xid)) {
+				return
+			}
 			executor.StandbyAcquireAccessExclusiveLock(ctx, l.Xid, l.DbOid, l.RelOid,
 				standbyLimitTime(registry), func(pid uint32) {
 					if sc := scRef.Load(); sc != nil {

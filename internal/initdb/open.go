@@ -950,11 +950,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 
 	// M0080-0001: heap-freeze logical record.
-	logHeapFreeze := func(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page, frozenSlots []uint16) (storage.LSN, error) {
+	logHeapFreeze := func(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page, frozenSlots []uint16, image storage.Page) (storage.LSN, error) {
 		// A7: emit a PostgreSQL xl_heap_prune (RM_HEAP2) record whose freeze
 		// plans carry the frozen tuples' headers. Recovery routes it to
 		// replayDecodedXLogHeapPrune (PageFreezeBySlots).
-		payload, err := xlog.EncodeHeapFreezePG(rel, blk, page, frozenSlots)
+		payload, err := xlog.EncodeHeapFreezePG(rel, blk, page, frozenSlots, image)
 		if err != nil {
 			return 0, err
 		}
@@ -979,11 +979,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Opportunistic page-pruning change record (M0046-0002). Carries
 	// the freed slot list so replay can deterministically reclaim the
 	// same dead slots without re-running the isDead predicate.
-	logHeapPruneOpt := func(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon storage.TransactionID) (storage.LSN, error) {
+	logHeapPruneOpt := func(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon storage.TransactionID, image storage.Page) (storage.LSN, error) {
 		// A7: emit a PostgreSQL xl_heap_prune (RM_HEAP2) record with the redirect
 		// + now-unused sub-records instead of the goopg-native body. Recovery
 		// routes it to replayDecodedXLogHeapPrune.
-		payload, err := xlog.EncodeHeapPruneOptPG(rel, blk, redirects, dead, unused, uint32(horizon))
+		payload, err := xlog.EncodeHeapPruneOptPG(rel, blk, redirects, dead, unused, uint32(horizon), image)
 		if err != nil {
 			return 0, err
 		}
@@ -997,8 +997,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// VACUUM's second-heap-pass record (M0145-0008v): the LP_DEAD items whose
 	// index entries are gone become LP_UNUSED, as a PG
 	// XLOG_HEAP2_PRUNE_VACUUM_CLEANUP record.
-	logHeapVacuumCleanup := func(rel storage.RelFileNode, blk storage.BlockNumber, unused []uint16) (storage.LSN, error) {
-		payload, err := xlog.EncodeHeapVacuumCleanupPG(rel, blk, unused)
+	logHeapVacuumCleanup := func(rel storage.RelFileNode, blk storage.BlockNumber, unused []uint16, image storage.Page) (storage.LSN, error) {
+		payload, err := xlog.EncodeHeapVacuumCleanupPG(rel, blk, unused, image)
 		if err != nil {
 			return 0, err
 		}
