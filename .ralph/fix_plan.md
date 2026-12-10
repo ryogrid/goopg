@@ -16806,12 +16806,18 @@ verify each at HEAD when the task starts.
     - Cursors outside a transaction block still materialise eagerly.
     - Gates: isolation 202 PASS / 0 FAIL; the 13 cursor\-using regress cases are unchanged against the HEAD baseline. limit and select\_into fail identically at HEAD and are filed under M\-NIGHTLY.
   Movement: regress 13 cursor cases M→M \(unchanged\); tap 031 3/7 \(unchanged — 0031c/d next\)
-- [ ] **M0149-0031c — buffer pins held by a suspended scan, and the cleanup\-lock wait in replay \(ResolveRecoveryConflictWithBufferPin\)**
+- [x] **M0149-0031c — buffer pins held by a suspended scan, and the cleanup\-lock wait in replay \(ResolveRecoveryConflictWithBufferPin\)**
   Kind: impl
   Parent: M0149-0031a
   - PG: a heap scan keeps its current page pinned between rows; heap\_xlog\_prune\_freeze takes a cleanup lock \(XLogReadBufferForRedoExtended with get\_cleanup\_lock\). While a standby backend holds a pin, LockBufferForCleanup waits until max\_standby\_streaming\_delay, then signals every backend with PROCSIG\_RECOVERY\_CONFLICT\_BUFFERPIN, and the backends holding that pin cancel themselves \(HoldingBufferPinThatDelaysRecovery\).
   - Resume point: the executor's seq scan unpins each page before returning its tuples. Keep the page pinned while its tuples are being returned, through a suspended cursor \(needs M0149\-0031b\). Track which backend holds pins in storage.Pool, so the conflict can find the holders. In StreamReplayer, call a cleanup\-lock hook before records with XLHP\_CLEANUP\_LOCK.
   - 031 sections: buffer pin conflict; startup deadlock needs it too.
+  - 2026\-12\-10 \(done\): the seq scan already holds its current page pinned between rows. Through a lazy portal \(0031b\) that pin now outlives the FETCH.
+    - On a standby, scans register the page they pin by proc slot \(executor/standby\_pins.go\).
+    - xlog.CleanupLockOf finds block 0 of a heap prune record with XLHP\_CLEANUP\_LOCK. Before such a record is applied, Server.ResolveRecoveryConflictWithBufferPin waits for the pin holders until the standby limit time, then cancels them with the buffer\-pin reason.
+    - 031 pg18\-primary\-goopg\-standby: buffer pin passes \(3/7 → 4/7\).
+    - The all\-goopg pairing still fails it: the goopg primary writes a bare XLOG\_FPI instead of the prune/freeze record whenever the page needs a full\-page image \(MarkDirtyChangeRecord\), so no cleanup\-lock record reaches the standby. Filed M0149\-0031f.
+  Movement: tap 031 pg18\-primary\-goopg\-standby 3/7 → 4/7 sections
 - [ ] **M0149-0031d — temp files in temp\_tablespaces for a cursor's lifetime; the tablespace conflict in XLOG\_TBLSPC\_DROP replay**
   Kind: impl
   Parent: M0149-0031a
@@ -16825,6 +16831,16 @@ verify each at HEAD when the task starts.
   Parent: M0149-0031a
   - PG: while LockBufferForCleanup waits, it sends PROCSIG\_RECOVERY\_CONFLICT\_STARTUP\_DEADLOCK after deadlock\_timeout \(ResolveRecoveryConflictWithBufferPin\). A backend that is waiting for a lock and holds the pin is cancelled \(CheckDeadLockAlert\): "User transaction caused buffer deadlock with recovery.".
   - Resume point: after M0149\-0031c, the cleanup\-lock wait also signals, after deadlock\_timeout, the pin holders that are themselves waiting in tableLockMgr.
+- [ ] **M0149-0031f — a goopg primary's change records carry their full\-page image instead of being replaced by a bare XLOG\_FPI**
+  Kind: impl
+  Parent: M0149-0031a
+  - PG: XLogRegisterBuffer attaches the full\-page write to the change record itself \(XLogRecordAssemble's needs\_backup\), so a prune/freeze record keeps its meaning on a standby \(XLHP\_CLEANUP\_LOCK → cleanup lock, snapshotConflictHorizon → snapshot conflict\) even when it carries the page image.
+  - goopg: storage.Pool.MarkDirtyChangeRecord logs a separate XLOG\_FPI and skips the change record when the page needs an image. Right after a checkpoint \(e.g. the base backup's\), 031's VACUUM FREEZE reaches the standby as FPI \+ VISIBLE only.
+    - That breaks the all\-goopg buffer\-pin section.
+    - It also explains the intermittent all\-goopg snapshot section: the horizon\-carrying on\-access prune was replaced by an FPI.
+  - Resume point: MarkDirtyChangeRecord's needFPI branch should ask the emitter for the record with the block image attached. The PG encoders \(EncodeHeapPruneOptPG, EncodeHeapFreezePG, …\) need a with\-image variant via framedAssemble's block\-image support, and replay must accept an image on these records.
+  - Path\-to\-TAP: 031 all\-goopg buffer pin and snapshot ← M0149\-0031f.
+
 - [x] **M0149-0032 — port recovery/t/030_stats_cleanup_replica.pl**
   Kind: impl
   Parent: none

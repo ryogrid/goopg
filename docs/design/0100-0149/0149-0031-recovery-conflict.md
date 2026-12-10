@@ -221,3 +221,30 @@ The rest is filed as ordered children of M0149-0031a:
   - The 13 cursor-using regress cases are unchanged against the HEAD baseline.
 - **Next for 031.** 0031c: the seq scan must keep its page pinned while that page's tuples are returned (now
   observable through a suspended portal), and replay must wait for the cleanup lock.
+
+## M0149-0031c (2026-12-10): buffer pin conflict on a goopg standby
+
+- **The pin.** The seq scan already holds its current page pinned while returning that page's rows. With lazy
+  portals (0031b) a suspended cursor keeps that pin between FETCHes, as PG's heap scan keeps `rs_cbuf`.
+- **Finding the holder.** goopg's buffer pool counts pins but has no owners, so a standby's seq scans register the
+  page they pin by proc slot (`executor/standby_pins.go`). PG finds holders differently: each backend checks its
+  private refcount (`HoldingBufferPinThatDelaysRecovery`). Only standbys track, so a primary pays nothing.
+- **The wait.** `xlog.CleanupLockOf` returns block 0 of a heap prune record carrying `XLHP_CLEANUP_LOCK`. That is
+  the page `heap_xlog_prune_freeze` reads with a cleanup lock, after it has resolved the snapshot conflict.
+  - Before such a record is applied, `Server.ResolveRecoveryConflictWithBufferPin` waits for the pin holders until
+    the standby limit time.
+  - It then cancels them with the buffer-pin reason and re-checks every 5 ms (`ResolveRecoveryConflictWithBufferPin`
+    / `SendRecoveryConflictWithBufferPin`).
+- **Movement.** PG 18.3 primary → goopg standby goes from 3/7 to 4/7; buffer pin passes.
+- **The all-goopg pairing still fails buffer pin, because of the primary.** When a page needs a full-page image
+  (first change after a checkpoint), `storage.Pool.MarkDirtyChangeRecord` writes a bare `XLOG_FPI` instead of the
+  change record. 031's `VACUUM FREEZE` right after the base backup's checkpoint therefore reaches the standby as FPI +
+  VISIBLE only. PG attaches the image to the prune record itself, so the record still means "cleanup lock" and
+  "horizon".
+  - The same substitution explains the intermittent all-goopg snapshot section.
+  - Filed as M0149-0031f.
+- **Not yet (ledger).**
+  - Pins held by index, bitmap and TID scans are not registered.
+  - Index access-method cleanup locks (btree vacuum, hash) do not wait.
+  - The startup-deadlock signal after `deadlock_timeout` is 0031e.
+  - An active statement is not cancelled with ERROR instead of FATAL.

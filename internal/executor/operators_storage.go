@@ -1249,6 +1249,11 @@ type seqScanOp struct {
 	pscan   *parallelScanState
 	slotMax int
 	pinned  *storage.Slot
+	// pinTag / pinTracked: the pinned page as registered with the standby
+	// pin registry (noteStandbyPin), so replay can find the backend whose
+	// pin delays it. M0149-0031c.
+	pinTag     storage.BufferTag
+	pinTracked bool
 
 	// activePage holds the current page bytes regardless of source
 	// (pool slot or ring buffer). Set alongside pinned (for pool) or
@@ -1945,6 +1950,7 @@ func (o *seqScanOp) releaseScanState() {
 		// (e.g. Limit, top-N Sort, or any client that closes
 		// before exhausting the scan). M0100-0005y caught this
 		// via `SELECT tableoid::regclass FROM t LIMIT 1`.
+		o.dropPin()
 		o.ctx.Pool.Unpin(o.pinned)
 		o.pinned = nil
 		o.activePage = nil
@@ -1979,6 +1985,7 @@ func (o *seqScanOp) rewind() error {
 		o.ring = nil
 		o.activePage = nil
 	} else if o.pinned != nil {
+		o.dropPin()
 		o.ctx.Pool.Unpin(o.pinned)
 		o.pinned = nil
 		o.activePage = nil
@@ -2098,6 +2105,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				pruneHeapPageOnAccess(o.ctx, slot, o.tbl, rel, o.curBlock)
 				o.pinned = slot
 				o.activePage = slot.Page()
+				o.notePin(storage.BufferTag{Rel: rel, Block: o.curBlock})
 			}
 			page := o.activePage
 			if storage.IsNew(page) {
@@ -2672,6 +2680,7 @@ func (o *seqScanOp) releasePinned() {
 		// Next() (acquired before PageGetHeapTuple, released
 		// before yielding the slot). When releasePinned runs we
 		// hold only the pin — drop it.
+		o.dropPin()
 		o.ctx.Pool.Unpin(o.pinned)
 		o.pinned = nil
 		o.activePage = nil

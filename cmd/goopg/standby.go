@@ -117,6 +117,9 @@ type standbyController struct {
 	// onSnapshotConflict is the running server's
 	// ResolveRecoveryConflictWithSnapshot (M0149-0031a).
 	onSnapshotConflict atomic.Pointer[func(ctx context.Context, horizon, dbOid uint32, limit time.Time)]
+	// onBufferPinConflict is the running server's
+	// ResolveRecoveryConflictWithBufferPin (M0149-0031c).
+	onBufferPinConflict atomic.Pointer[func(ctx context.Context, tag storage.BufferTag, limit time.Time)]
 
 	// lastReceived is the highest WAL position a walreceiver reported. PG's
 	// pg_last_wal_receive_lsn keeps answering WalRcv->flushedUpto after the
@@ -239,6 +242,15 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 		if sc := scRef.Load(); sc != nil {
 			if fn := sc.onSnapshotConflict.Load(); fn != nil {
 				(*fn)(ctx, horizon, dbOid, standbyLimitTime(registry))
+			}
+		}
+	})
+	// M0149-0031c: a record whose redo takes a cleanup lock waits for the
+	// standby backends pinning the page.
+	replayer.SetCleanupLockHook(func(ctx context.Context, tag storage.BufferTag) {
+		if sc := scRef.Load(); sc != nil {
+			if fn := sc.onBufferPinConflict.Load(); fn != nil {
+				(*fn)(ctx, tag, standbyLimitTime(registry))
 			}
 		}
 	})

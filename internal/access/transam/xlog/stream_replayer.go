@@ -66,6 +66,9 @@ type StreamReplayer struct {
 	standbyLocks StandbyLockHooks
 	// onSnapshotConflict: ResolveRecoveryConflictWithSnapshot (M0149-0031a).
 	onSnapshotConflict func(ctx context.Context, horizon, dbOid uint32)
+	// onCleanupLock: LockBufferForCleanup's wait in hot standby
+	// (ResolveRecoveryConflictWithBufferPin, M0149-0031c).
+	onCleanupLock func(ctx context.Context, tag storage.BufferTag)
 	// Recovery pause / apply delay (stream_replayer_pause.go). M0149-0013.
 	applyDelay       atomic.Pointer[func() time.Duration]
 	pauseState       atomic.Int32
@@ -203,6 +206,13 @@ func (sr *StreamReplayer) SetStandbyLockHooks(h StandbyLockHooks) {
 // no standby backend's snapshot conflicts with the horizon any longer.
 func (sr *StreamReplayer) SetSnapshotConflictHook(fn func(ctx context.Context, horizon, dbOid uint32)) {
 	sr.onSnapshotConflict = fn
+}
+
+// SetCleanupLockHook installs fn, called before a record whose redo takes a
+// cleanup lock on a page (CleanupLockOf) is applied; it returns once no
+// standby backend holds a pin on that page.
+func (sr *StreamReplayer) SetCleanupLockHook(fn func(ctx context.Context, tag storage.BufferTag)) {
+	sr.onCleanupLock = fn
 }
 
 // acquireStandbyLocks is standby_redo's XLOG_STANDBY_LOCK arm.
@@ -372,6 +382,13 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 		if sr.onSnapshotConflict != nil {
 			if horizon, db, ok := SnapshotConflictOf(rec); ok {
 				sr.onSnapshotConflict(ctx, horizon, db)
+			}
+		}
+		// heap_xlog_prune_freeze resolves the snapshot conflict first, then
+		// reads the page with a cleanup lock.
+		if sr.onCleanupLock != nil {
+			if tag, ok := CleanupLockOf(rec); ok {
+				sr.onCleanupLock(ctx, tag)
 			}
 		}
 		applied, err := ApplyRecord(sr.mgr, rec)
@@ -558,4 +575,28 @@ func SnapshotConflictOf(rec Record) (horizon, dbOid uint32, ok bool) {
 		return 0, 0, false
 	}
 	return horizon, b.Rel.DBOid, true
+}
+
+// CleanupLockOf returns the page a record's redo reads with a cleanup lock
+// (XLogReadBufferForRedoExtended with get_cleanup_lock): block 0 of an
+// XLOG_HEAP2_PRUNE_* record carrying XLHP_CLEANUP_LOCK
+// (heap_xlog_prune_freeze). M0149-0031c.
+func CleanupLockOf(rec Record) (storage.BufferTag, bool) {
+	x := rec.XLog
+	if x == nil || x.Header.Rmid != RmgrHeap2 {
+		return storage.BufferTag{}, false
+	}
+	switch x.Header.Info & XLRRmgrInfoMask & xlogHeapOpMask {
+	case xlogHeap2PruneOnAccess, xlogHeap2PruneVacuumScan, xlogHeap2PruneVacuumClean:
+	default:
+		return storage.BufferTag{}, false
+	}
+	if len(x.MainData) < sizeOfXLogHeapPruneData || x.MainData[1]&xlhpCleanupLock == 0 {
+		return storage.BufferTag{}, false
+	}
+	b, ok := xlogBlockRefByID(x, 0)
+	if !ok {
+		return storage.BufferTag{}, false
+	}
+	return storage.BufferTag{Rel: b.Rel, Block: b.Block}, true
 }

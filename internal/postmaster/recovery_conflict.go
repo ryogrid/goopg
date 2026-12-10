@@ -8,6 +8,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/errcodes"
@@ -178,6 +179,28 @@ func (s *Server) ResolveRecoveryConflictWithSnapshot(ctx context.Context, horizo
 			}
 		}
 		// Wait a little bit for them to finish or die.
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// ResolveRecoveryConflictWithBufferPin is LockBufferForCleanup's wait in hot
+// standby (bufmgr.c, standby.c ResolveRecoveryConflictWithBufferPin): replay
+// needs a cleanup lock on tag, and the backends holding a pin on it
+// (HoldingBufferPinThatDelaysRecovery) delay it. Replay waits for them to
+// release the pin until limit (GetStandbyLimitTime; the zero time waits
+// forever), then cancels them with PROCSIG_RECOVERY_CONFLICT_BUFFERPIN and
+// waits for the pins to go. It returns early when ctx ends. M0149-0031c.
+func (s *Server) ResolveRecoveryConflictWithBufferPin(ctx context.Context, tag storage.BufferTag, limit time.Time) {
+	for ctx.Err() == nil {
+		pids := s.cancelReg.backendsAt(executor.StandbyPinHolders(tag), "")
+		if len(pids) == 0 {
+			return
+		}
+		if !limit.IsZero() && !time.Now().Before(limit) {
+			for _, pid := range pids {
+				s.cancelReg.signalRecoveryConflict(pid, catalog.RecoveryConflictBufferPin)
+			}
+		}
 		time.Sleep(5 * time.Millisecond)
 	}
 }

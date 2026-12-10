@@ -563,3 +563,22 @@ func TestSnapshotConflictOf(t *testing.T) {
 		}
 	}
 }
+
+// TestCleanupLockOf: heap_xlog_prune_freeze reads block 0 with a cleanup
+// lock only when the record carries XLHP_CLEANUP_LOCK. M0149-0031c.
+func TestCleanupLockOf(t *testing.T) {
+	rel := storage.RelFileNode{DBOid: 16386, RelOid: 16387}
+	blocks := []XLogBlockRef{{ID: 0, Rel: rel, Block: 3}}
+	mk := func(rmid Rmgr, info uint8, main []byte) Record {
+		return Record{XLog: &XLogDecodedRecord{Header: XLogRecord{Rmid: rmid, Info: info}, MainData: main, Blocks: blocks}}
+	}
+	if tag, ok := CleanupLockOf(mk(RmgrHeap2, xlogHeap2PruneVacuumClean, []byte{0, xlhpCleanupLock | xlhpHasFreezePlans})); !ok || tag.Rel != rel || tag.Block != 3 {
+		t.Fatalf("cleanup-lock prune: got %+v, %v", tag, ok)
+	}
+	if _, ok := CleanupLockOf(mk(RmgrHeap2, xlogHeap2PruneOnAccess, []byte{0, xlhpHasRedirections})); ok {
+		t.Fatal("a prune without XLHP_CLEANUP_LOCK needs no cleanup lock")
+	}
+	if _, ok := CleanupLockOf(mk(RmgrHeap2, xlogHeap2Visible, []byte{0, 0, 0, 0, 3})); ok {
+		t.Fatal("XLOG_HEAP2_VISIBLE needs no cleanup lock")
+	}
+}
