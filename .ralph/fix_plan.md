@@ -15982,11 +15982,16 @@ verify each at HEAD when the task starts.
       `wait_pid` function from regress.so.
     - The milestone's C4 escape hatch names 017\_shm. Path\-to\-TAP: 017 ← orphan backend after postmaster kill9 ←
       per\-backend OS processes \(architecture\). Reopen with M0149\-0004's process\-model decision.
-- [ ] **M0149-0009 — port recovery/t/008_fsm_truncation.pl**
+- [x] **M0149-0009 — port recovery/t/008_fsm_truncation.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/008_fsm_truncation.pl` — FSM-driven INSERT after truncation on a promoted standby.
   Likely prerequisites \(verify at start\): PG-format FSM fork + FPIs, FSM/VM truncation in `XLOG_SMGR_TRUNCATE` replay, promotion of a streaming standby. Overlap: VACUUM tail truncation emitting no `XLOG_SMGR_TRUNCATE` is the M0122-0009c finding \(deferral ledger 2026-10-13; no fix\_plan entry exists at filing — reference it if filed, else file it here\).
+  - 2026\-12\-10 \(done\): ported as TestPort\_Recovery008FsmTruncation \(three pairings\).
+    - all\-goopg and goopg → PG passed at once.
+    - Path\-to\-TAP: 008 pg18\-primary\-goopg\-standby ← the promoted goopg standby could not restart \("2 pages is not a well\-formed FSM tree"\) ← the FSM fork loader assumed goopg's leaves\-first layout, while the fork came from PG's replayed hint FPIs ← M0149\-0016h \(fixed here\).
+    - Inventory R\-008 is `port`. Design doc 0149\-0009; residuals in the ledger \(2026\-12\-10 M0149\-0009 row\).
+  Movement: tap 008 not\-tried → 1/1 \(all three pairings\)
 - [x] **M0149-0009a — a standby in recovery must be read-only: every transaction during recovery raises 25006 on writes** \(filed 2026-11-15 by the owner session; S2 — divergent data on a standby\)
   Kind: impl
   Parent: none
@@ -16311,13 +16316,14 @@ verify each at HEAD when the task starts.
     Movement: yes — tap 009 pg18\-london: "short read at block" → only the pg\_subtrans step remains
     Parent: M0149-0016
     Path\-to\-TAP: 009 pg18\-london ← CREATE TABLE on promoted paris ← FSM names pg\_type block 4069 of 15.
-  - [ ] **M0149-0016h — ReadFSMFork misreads a PG\-built FSM file**
+  - [x] **M0149-0016h — ReadFSMFork misreads a PG\-built FSM file**
     Kind: impl
     Parent: M0149-0016
     Found while fixing 0016g \(not a 009 requirement once 0016g guards it\). The loader assumes goopg's leaves\-first
     layout. PG's file is root\-first with three levels, so a 3\-page PG FSM is read as two leaf pages: page 1 \(an inner
     page\) yields free space for heap block 4069, and the real leaf \(page 2\) is dropped. Either read the PG layout
     \(fsm\_pgtree.go has the addressing\) or detect it.
+    - 2026\-12\-10 \(done, proven by recovery/t/008 under M0149\-0009\): the FSM fork is written and read in PG's layout \(fsm\_logical\_to\_physical\); a fork of any length reads, with missing pages empty. Test: storage TestFSMForkUsesPGLayout, against a real PG 18.3 fork, node for node.
   - [ ] **M0149-0016i — a promoted goopg node keeps backup\_label**
     Kind: impl
     Parent: M0149-0016

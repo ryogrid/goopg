@@ -205,7 +205,7 @@ func writeFSMFork(path string, freeSpace []uint16, checksums bool) error {
 		cats[i] = fsmSpaceAvailToCat(free)
 	}
 
-	// Build multi-level FSM tree.
+	// PG's physical layout (fsm_logical_to_physical). M0149-0016h.
 	pages := buildFSMTree(cats)
 
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
@@ -245,60 +245,45 @@ func writeFSMFork(path string, freeSpace []uint16, checksums bool) error {
 	return nil
 }
 
-// buildFSMTree builds the complete multi-level FSM page tree from leaf categories.
-// Returns pages in physical order: level 0 pages first, then level 1, ..., root last.
+// buildFSMTree lays the FSM fork out as PostgreSQL does (freespace.c):
+// FSM_TREE_DEPTH (3) levels, addressed (level, logpageno) and stored at
+// fsm_logical_to_physical's block — the root at block 0, then depth-first,
+// each upper page before the pages under it. The fork ends at the last leaf
+// page's block, as fsm_extend leaves it. goopg used to write its own
+// leaves-first layout, which a PG node misreads and which goopg could not
+// read back from a PG-written fork (M0149-0016h, recovery/t/008).
 func buildFSMTree(cats []uint8) [][]byte {
 	if len(cats) == 0 {
 		return nil
 	}
-
-	// Build level 0: leaf pages.
-	type levelInfo struct {
-		pages   [][]byte
-		maxCats []uint8 // max category for each page
-	}
-	var levels []levelInfo
-
-	// Level 0: from actual heap page categories.
-	l0 := levelInfo{}
-	for i := 0; i < len(cats); i += fsmSlotsPerPage {
-		end := i + fsmSlotsPerPage
-		if end > len(cats) {
-			end = len(cats)
+	leaves := (len(cats) + fsmSlotsPerPage - 1) / fsmSlotsPerPage
+	nblocks := fsmLogicalToPhysical(fsmAddr{level: fsmBottomLevel, logpageno: uint32(leaves - 1)}) + 1
+	pages := make([][]byte, nblocks)
+	// Level 0: the heap blocks' categories; each upper level: the maxima of
+	// the pages below it.
+	levelCats := cats
+	for level := fsmBottomLevel; level <= fsmRootLevel; level++ {
+		var upper []uint8
+		for lp := 0; lp*fsmSlotsPerPage < len(levelCats) || (lp == 0 && len(levelCats) == 0); lp++ {
+			end := min((lp+1)*fsmSlotsPerPage, len(levelCats))
+			pg := buildFSMPage(levelCats[lp*fsmSlotsPerPage:end], end-lp*fsmSlotsPerPage)
+			pages[fsmLogicalToPhysical(fsmAddr{level: level, logpageno: uint32(lp)})] = pg
+			upper = append(upper, fsmPageMaxCat(pg))
 		}
-		pg := buildFSMPage(cats[i:end], end-i)
-		l0.pages = append(l0.pages, pg)
-		l0.maxCats = append(l0.maxCats, fsmPageMaxCat(pg))
+		levelCats = upper
 	}
-	levels = append(levels, l0)
-
-	// Build higher levels until we reach a single root page.
-	for len(levels[len(levels)-1].pages) > 1 {
-		prev := levels[len(levels)-1]
-		cur := levelInfo{}
-		for i := 0; i < len(prev.maxCats); i += fsmSlotsPerPage {
-			end := i + fsmSlotsPerPage
-			if end > len(prev.maxCats) {
-				end = len(prev.maxCats)
-			}
-			pg := buildFSMPage(prev.maxCats[i:end], end-i)
-			cur.pages = append(cur.pages, pg)
-			cur.maxCats = append(cur.maxCats, fsmPageMaxCat(pg))
+	for i := range pages {
+		if pages[i] == nil {
+			pages[i] = buildFSMPage(nil, 0)
 		}
-		levels = append(levels, cur)
 	}
-
-	// Flatten: level 0 first, then level 1, ..., root last.
-	var all [][]byte
-	for _, l := range levels {
-		all = append(all, l.pages...)
-	}
-	return all
+	return pages
 }
 
-// ReadFSMFork reads a PG-compatible FSM fork file and returns the free-space
+// ReadFSMFork reads an FSM fork in PG's layout and returns the free-space
 // estimates indexed by heap block number. Returns nil if the file does not
-// exist (fresh cluster / no FSM data yet).
+// exist or holds no leaf page (fresh cluster / no FSM data yet, or a fork
+// truncated to its upper pages).
 func ReadFSMFork(path string) ([]uint16, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -319,46 +304,23 @@ func ReadFSMFork(path string) ([]uint16, error) {
 		return nil, nil
 	}
 
-	// Determine the tree structure. buildFSMTree writes level 0 (the LEAF
-	// pages) first, then each successive level, root last — so the leaves
-	// start at offset 0 and only their COUNT has to be recovered.
-	//
-	// It used to be derived by walking backwards from the root
-	// (`need = ceil(levelCount / fsmSlotsPerPage)`), which is 1 at every step
-	// and therefore claimed exactly one leaf page for any file. Every relation
-	// past fsmSlotsPerPage (4069) heap blocks needs more, so all free-space
-	// entries from block 4069 on were silently dropped on load
-	// (review/260831-2 ST-1). Recover the count FORWARD instead: the total
-	// page count is a strictly increasing function of the leaf count, so scan
-	// for the leaf count whose tree is exactly this file.
-	leafPages := 0
-	for l := 1; l <= numPages; l++ {
-		total := l
-		for c := l; c > 1; {
-			c = (c + fsmSlotsPerPage - 1) / fsmSlotsPerPage
-			total += c
-		}
-		if total == numPages {
-			leafPages = l
+	// PG's layout (freespace.c): leaf page logpageno at
+	// fsm_logical_to_physical(0, logpageno). A fork may end anywhere — PG
+	// reads a page past the end as empty (fsm_readbuf without extend), and a
+	// truncation (FreeSpaceMapPrepareTruncateRel) or a fork rebuilt from
+	// replayed hint FPIs can leave fewer pages than a full tree — so every
+	// leaf page that exists is read and the rest are empty. M0149-0016h.
+	var freeSpace []uint16
+	for lp := uint32(0); ; lp++ {
+		blk := fsmLogicalToPhysical(fsmAddr{level: fsmBottomLevel, logpageno: lp})
+		if int(blk) >= numPages {
 			break
 		}
-		if total > numPages {
-			break
-		}
-	}
-	if leafPages == 0 {
-		return nil, fmt.Errorf("fsm fork: %q: %d pages is not a well-formed FSM tree", path, numPages)
-	}
-
-	freeSpace := make([]uint16, 0, leafPages*fsmSlotsPerPage)
-	for i := 0; i < leafPages; i++ {
-		pageOff := i * BlockSize
-		cats, _ := parseFSMPage(data[pageOff : pageOff+BlockSize])
+		cats, _ := parseFSMPage(data[int(blk)*BlockSize : int(blk+1)*BlockSize])
 		for _, c := range cats {
 			freeSpace = append(freeSpace, fsmSpaceCatToAvail(c))
 		}
 	}
-
 	return freeSpace, nil
 }
 
