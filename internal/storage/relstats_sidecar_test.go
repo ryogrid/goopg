@@ -83,6 +83,39 @@ func TestGoopgRelStatsSidecarLivesOutsideBase(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "pg_goopg_relstats/10")); !os.IsNotExist(err) {
 		t.Errorf("copy from a database without a sidecar created a directory: %v", err)
 	}
+	// movedb copies a database onto itself: the sidecar stays put.
+	if err := CopyGoopgRelStatsSidecar(dir, 5, 5); err != nil {
+		t.Fatal(err)
+	}
+	if got := read("pg_goopg_relstats/5/9410"); got != "old5" {
+		t.Errorf("self-copy = %q", got)
+	}
+	// Drop redo of a movedb (old tablespace only): base/5 still exists.
+	if err := RemoveGoopgRelStatsSidecarIfDatabaseGone(dir, 5); err != nil {
+		t.Fatal(err)
+	}
+	if got := read("pg_goopg_relstats/5/9410"); got != "old5" {
+		t.Errorf("sidecar removed while the database remains: %q", got)
+	}
+	write("pg_tblspc/16400/PG_18_202506291/9/x", "")
+	if err := RemoveGoopgRelStatsSidecarIfDatabaseGone(dir, 9); err != nil {
+		t.Fatal(err)
+	}
+	if got := read("pg_goopg_relstats/9/9410"); got != "old5" {
+		t.Errorf("sidecar removed while the database remains in a tablespace: %q", got)
+	}
+	if err := os.RemoveAll(filepath.Join(dir, "pg_tblspc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RemoveGoopgRelStatsSidecarIfDatabaseGone(dir, 9); err != nil {
+		t.Fatal(err)
+	}
+	if got := read("pg_goopg_relstats/9/9410"); got != "<missing>" {
+		t.Errorf("dropped database's sidecar = %q", got)
+	}
+	if err := CopyGoopgRelStatsSidecar(dir, 5, 9); err != nil {
+		t.Fatal(err)
+	}
 	if err := RemoveGoopgRelStatsSidecar(dir, 9); err != nil {
 		t.Fatal(err)
 	}

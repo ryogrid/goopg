@@ -16640,7 +16640,7 @@ verify each at HEAD when the task starts.
   Parent: M0149-0029
   - 032 cause\_eviction on the standby \(pg18\-primary\-goopg\-standby\): some pg\_class row whose pg\_relation\_filenode is nonzero has no main\-fork file where relationStorageForOID says. Likely a PG\-origin relation whose relfilenode differs from its OID \(goopg's catalog maps by OID\), or a mapped catalog \(relfilenode 0 → pg\_filenode.map\). List the rows as in the M0149\-0029 \(C\) probe \(pg\_relation\_filepath vs files on disk\).
   - 2026\-11\-25 \(root cause\): on the goopg standby of a PG 18.3 primary the only pg\_class row with a nonzero filenode and no file is `100016398|pg_toast_16398|t|100016398|base/5/100016398`. That is goopg's synthetic TOAST relation \(parent OID \+ toastRelidOffset 100M, catalog.ToastRelFileNode\) for replace\_sb, which the PG primary created with a real TOAST relation of its own OID/relfilenode. PG's TOAST tuples are replayed into PG's relfilenode, which goopg's catalog never maps. So detoasting PG\-origin values on a goopg standby \(or after a PG cold start\) reads the wrong \(absent\) file in general, not only in 032's pg\_prewarm. A faithful fix gives goopg's Table a real TOAST relation identity \(reltoastrelid/relfilenode from the pg\_class row, a TOAST\-relation pg\_class entry, the toast index\) instead of the parent\+100M scheme. That is an architecture decision across catalog, storage and detoasting.
-- [ ] **M0149-0030 — port recovery/t/033_replay_tsp_drops.pl**
+- [x] **M0149-0030 — port recovery/t/033_replay_tsp_drops.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/033_replay_tsp_drops.pl` — replay of tablespace/database create/drop incl. missing directories.
@@ -16651,7 +16651,16 @@ verify each at HEAD when the task starts.
     FILE\_COPY / WAL\_LOG / missing\-directory\), is ungated, and is promoted to `port`/pass\_required in the
     inventory. The task is complete; `[x]` waits on the lineage\-guard ESCALATION \(see M0149\-0104\). Open follow\-up:
     the pg\_relation\_filepath defect noted under 0030a \(to be filed once the guard allows new M0149 tasks\).
-- [ ] **M0149-0030a — CREATE DATABASE … TABLESPACE / ALTER DATABASE … SET TABLESPACE place the database in the tablespace**
+  - 2026\-12\-10 \(closed\): status flips for 0030 / 0030a / 0030b, blocked by the lineage\-guard false positive fixed in 39f2fc58e.
+    - The re\-run on HEAD failed in all three pairings, a regression from M0149\-0006b \(e7066dc0f\), now fixed:
+      - ALTER DATABASE SET TABLESPACE copies a database onto itself, and the relation\-size sidecar copy removed its own source;
+      - the movedb XLOG\_DBASE\_DROP of the old tablespace's copy removed the sidecar on a standby.
+    - Fix: a self\-copy is a no\-op, and drop redo removes the sidecar only when no directory of the database remains \(storage.RemoveGoopgRelStatsSidecarIfDatabaseGone\).
+    - TestPort\_Recovery033ReplayTspDrops passes 9/9 again.
+    - Two runs under host load hit a `goopg init` failure with no stderr detail. cluster.initDataDir now reports the exit status.
+    - The pg\_relation\_filepath defect noted under 0030a is filed as M0149\-0136.
+  Movement: tap 033 9/9 \(re\-verified; regression from 0006b fixed\)
+- [x] **M0149-0030a — CREATE DATABASE … TABLESPACE / ALTER DATABASE … SET TABLESPACE place the database in the tablespace**
   Kind: impl
   Parent: M0149-0030
   - goopg ignores a database's tablespace: postmaster/database\_ddl.go writes the database under 1663 \(pg\_default\), and relations with no explicit tablespace never route to pg\_tblspc/<dattablespace>/PG\_18\_…/<db>. PG: createdb / movedb \(dbcommands.c\), GetDatabasePath, and a relation's reltablespace 0 meaning MyDatabaseTableSpace.
@@ -16674,7 +16683,7 @@ verify each at HEAD when the task starts.
       in a database other than postgres, `pg_relation_filepath\('t'\)` is NULL for a user table and
       `pg_relation_filepath\('pg_class'\)` reports base/5/1259. PG: dbsize.c. goopg: executor/expr.go
       evalPgRelationFilepath \(relationStorageForOID / seedRelationStorage ignore the session's database\).
-- [ ] **M0149-0030b — CREATE DATABASE … STRATEGY=FILE\_COPY copies the template and writes XLOG\_DBASE\_CREATE\_FILE\_COPY**
+- [x] **M0149-0030b — CREATE DATABASE … STRATEGY=FILE\_COPY copies the template and writes XLOG\_DBASE\_CREATE\_FILE\_COPY**
   Kind: impl
   Parent: M0149-0030
   - goopg always does WAL\_LOG \(CREATE\_WAL\_LOG \+ FPIs\). PG's FILE\_COPY strategy checkpoints, copies the template directory per tablespace and logs xl\_dbase\_create\_file\_copy\_rec \(CreateDatabaseUsingFileCopy\).
@@ -18956,6 +18965,12 @@ verify each at HEAD when the task starts.
   Movement: regress — truncate pass→failed at HEAD ea788a763 \(2/543\)
   Parent: none
   - The inventory marks truncate `pass`, but `scripts/pg-regress-runner.sh truncate` fails identically at HEAD ea788a763 \(clean worktree\) and with M0149\-0105: after `DROP TABLE truncate_a`, `SELECT nextval\('truncate_a_id1'\)` reports `relation "truncate_a_id1" does not exist` without PG's `LINE 1: …` / caret. PG raises it from the regclass input inside parse analysis \(parser\_errposition on the string constant, regclassin via coerce\_type\); goopg raises it later, with no position.
+- [ ] **M0149-0136 — pg\_relation\_filepath in a database other than postgres: NULL for a user table, base/5/1259 for pg\_class** \(filed 2026\-12\-10 from M0149\-0030a; nearby, not worked\)
+  Kind: impl
+  Movement: none — function result — no plan instrument
+  Parent: none
+  - Connected to a database other than postgres, `pg_relation_filepath('t')` returns NULL for a user table, and `pg_relation_filepath('pg_class')` reports base/5/1259. PG 18.3 \(dbsize.c pg\_relation\_filepath\) uses the relation's own database and tablespace: base/<db>/<relfilenode> or pg\_tblspc/…/<db>/….
+  - goopg: executor/expr.go evalPgRelationFilepath — relationStorageForOID / seedRelationStorage ignore the session's database. Not on 033's path, since 033 uses pg\_database / tablespace paths only.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

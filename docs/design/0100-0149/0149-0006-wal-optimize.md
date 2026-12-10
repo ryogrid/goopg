@@ -147,3 +147,13 @@ Operational note: `scripts/tpcds-sf025-regression.sh sweep` runs goopg directly 
 change cannot read the new location: it plans that corpus without relation sizes. The fire-set gate's HEAD-baseline
 arm showed this as 40 shape differences on SF0.25. Other corpora migrate the first time a binary containing this
 change starts on them.
+
+Follow-up (2026-12-10, found by re-running recovery/t/033): ALTER DATABASE SET TABLESPACE (movedb) copies a database
+onto itself in another tablespace, then logs an `XLOG_DBASE_DROP` naming only the old tablespace. The sidecar is not
+part of either step:
+
+- `CopyGoopgRelStatsSidecar` with the same source and destination is a no-op. It had removed its own source.
+- Drop redo calls `RemoveGoopgRelStatsSidecarIfDatabaseGone`, which keeps the sidecar while any directory of the
+  database remains (`base/<db>` or `pg_tblspc/*/*/<db>`).
+
+033 passes 9/9 again.

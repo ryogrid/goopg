@@ -43,6 +43,11 @@ func isGoopgRelStatsRel(rel RelFileNode) bool {
 // FILE_COPY (and its redo) copies that is no longer under base/<db>. A
 // database without a sidecar copies nothing.
 func CopyGoopgRelStatsSidecar(dataDir string, srcDB, dstDB uint32) error {
+	// ALTER DATABASE SET TABLESPACE (movedb) copies a database onto itself
+	// in another tablespace; its sidecar does not move.
+	if srcDB == dstDB {
+		return nil
+	}
 	src := filepath.Join(dataDir, GoopgRelStatsDir(srcDB))
 	entries, err := os.ReadDir(src)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -74,9 +79,24 @@ func CopyGoopgRelStatsSidecar(dataDir string, srcDB, dstDB uint32) error {
 }
 
 // RemoveGoopgRelStatsSidecar removes dbOid's sidecar directory (DROP
-// DATABASE and its redo).
+// DATABASE).
 func RemoveGoopgRelStatsSidecar(dataDir string, dbOid uint32) error {
 	return os.RemoveAll(filepath.Join(dataDir, GoopgRelStatsDir(dbOid)))
+}
+
+// RemoveGoopgRelStatsSidecarIfDatabaseGone is the XLOG_DBASE_DROP redo
+// step: the record names the tablespaces whose directories it removes,
+// which for ALTER DATABASE SET TABLESPACE is only the old one. The sidecar
+// goes only when no directory of the database is left in any tablespace.
+func RemoveGoopgRelStatsSidecarIfDatabaseGone(dataDir string, dbOid uint32) error {
+	name := strconv.FormatUint(uint64(dbOid), 10)
+	if st, err := os.Stat(filepath.Join(dataDir, "base", name)); err == nil && st.IsDir() {
+		return nil
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dataDir, "pg_tblspc", "*", "*", name)); len(matches) > 0 {
+		return nil
+	}
+	return RemoveGoopgRelStatsSidecar(dataDir, dbOid)
 }
 
 // MigrateGoopgRelStatsSidecar moves sidecar files an older goopg left in a
