@@ -15849,7 +15849,7 @@ verify each at HEAD when the task starts.
   - DROP DATABASE is not one transaction: PG deletes the pg\_database tuple transactionally.
   - The shared\-catalog lock\-tag list omits the shared catalogs' indexes and TOAST relations.
   - A SERIALIZABLE prepared transaction is not detached and keeps its connection's lock identity.
-- [ ] **M0149-0006 — port recovery/t/018_wal_optimize.pl**
+- [x] **M0149-0006 — port recovery/t/018_wal_optimize.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/018_wal_optimize.pl` — replay after `wal_level=minimal` WAL-skipping operations.
@@ -15877,6 +15877,10 @@ verify each at HEAD when the task starts.
         removed at startup → **M0149-0006a**.
       - Path\-to\-TAP: 018 orphan check ← goopg\-private stats sidecar 9410 in base/<db> \(owner waiver
         M0125-0029\) → **M0149-0006b** \[!\] owner.
+  - 2026\-12\-10 \(done\): with M0149\-0006b the orphan check passes. TestPort\_Recovery018WalOptimize passes 42/42 at wal\_level minimal and replica.
+    - Inventory R\-018 is `port` / pass\_required yes; the ci/batch/expected\-failures.csv row was removed.
+    - 0006c was re\-parented to none \(not an 018 blocker\).
+  Movement: tap 018 40/42 → 42/42
   - [x] **M0149-0006a — temp relation file naming `t<procno>_<oid>` + RemovePgTempFiles at startup**
     Kind: impl
     Parent: M0149-0006
@@ -15893,11 +15897,11 @@ verify each at HEAD when the task starts.
       base/<db>/<n> for shared catalogs \(PG: global/<n>\) — see M0149-0006c.
   - [ ] **M0149-0006c — temp-relation and relation-path residuals \(filed from M0149-0006a\)**
     Kind: impl
-    Parent: M0149-0006
+    Parent: none \(re\-parented 2026\-12\-10 when M0149\-0006 closed: not an 018 blocker; 018 passes without it\)
     Not a proven 018 blocker; do not self-select under the anti-detour rule unless a TAP assertion needs it.
     - RemoveTempRelations at backend exit \(namespace.c\); non\-btree index AMs and temp sequences via
       Pool.SetRelTemp; pg\_relation\_filepath for shared catalogs \(global/<n>, relpath.c\).
-  - [ ] **M0149-0006b — relocate the goopg relation\-stats sidecar 9410 out of base/<db>**
+  - [x] **M0149-0006b — relocate the goopg relation\-stats sidecar 9410 out of base/<db>**
     Kind: impl
     Parent: M0149-0006
     - 2026-12-10 owner decision: the M0125-0029 waiver is lifted; this task
@@ -15906,7 +15910,13 @@ verify each at HEAD when the task starts.
     - Also found and fixed on the way, because the path above required them:
       - data rolled back to a savepoint came back after a crash;
       - a re\-insert after ROLLBACK TO raised 23505.
-- [ ] **M0149-0104 — INSERT ... VALUES \(DEFAULT, generate\_series\(...\)\) evaluates the serial DEFAULT once for every row** \(filed 2026\-11\-29 by M0149\-0066\)
+    - 2026\-12\-10 \(done\): storage.relDir maps relation 9410 to pg\_goopg\_relstats/<db>/ \(every tablespace configuration\).
+      - Startup moves an older cluster's base/<db>/9410\* there \(MigrateGoopgRelStatsSidecar\), before the storage manager or WAL replay opens it.
+      - CREATE / DROP DATABASE and XLOG\_DBASE\_CREATE\_FILE\_COPY / XLOG\_DBASE\_DROP redo copy and remove it.
+      - Test: storage TestGoopgRelStatsSidecarLivesOutsideBase; a manual restart and migration kept reltuples.
+      - The pg\_class\-faithful storage is ledgered \(2026\-12\-10 M0149\-0006b row\).
+    Movement: tap 018 40/42 → 42/42 \(minimal and replica\)
+- [x] **M0149-0104 — INSERT ... VALUES \(DEFAULT, generate\_series\(...\)\) evaluates the serial DEFAULT once for every row** \(filed 2026\-11\-29 by M0149\-0066\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
   Parent: M0149-0006
@@ -15929,6 +15939,7 @@ verify each at HEAD when the task starts.
       M0149\-0006b\).
     - Movement: none on regress. tsrf, rangefuncs, sequence, insert and identity equal HEAD \(insert and identity's
       inventory rows were stale\).
+  - 2026\-12\-10: status flipped to \[x\]. The lineage\-guard false positive was fixed by 39f2fc58e \(frozen\_prefixes\).
 - [x] **M0149-0007 — port recovery/t/029_stats_restart.pl**
   Kind: impl
   Parent: none

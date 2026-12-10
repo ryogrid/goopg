@@ -853,6 +853,11 @@ func sharedOrPerDBRelDir(dbOid uint32) string {
 // creates (internal/executor/operators_ddl.go). M0122-0007 tablespace
 // physical relocation.
 func relDir(rel RelFileNode) string {
+	// The goopg-private relation-size sidecar lives outside base/, in every
+	// tablespace configuration (relstats_sidecar.go). M0149-0006b.
+	if isGoopgRelStatsRel(rel) {
+		return GoopgRelStatsDir(rel.DBOid)
+	}
 	if rel.TblOid == 0 {
 		return sharedOrPerDBRelDir(rel.DBOid)
 	}

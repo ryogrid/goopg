@@ -4360,8 +4360,10 @@ const (
 
 // GoopgRelStatsRelationId is the goopg-PRIVATE sidecar heap that persists a
 // relation's ANALYZE-measured size (reltuples/relpages) per database, beside
-// that database's pg_statistic heap (base/<dbOid>/9410 next to
-// base/<dbOid>/2619). PG has no such relation: upstream stores these counts
+// that database's pg_statistic heap. Its file is
+// pg_goopg_relstats/<dbOid>/9410, outside base/<dbOid> (M0149-0006b): in
+// base/ it was a relation file with no pg_class row, which PG tools and
+// recovery/t/018's orphan check report. PG has no such relation: upstream stores these counts
 // in pg_class, which goopg renders VIRTUALLY from Table.Stats, so the counts
 // had no durable home and every restart forgot them (ledger pq-P6). The
 // M0125-0029 user directive explicitly waives PG-faithfulness for this one
@@ -4372,7 +4374,7 @@ const (
 // beside goopg's existing private use of 9400. Layout:
 // executor.GoopgRelStatsColumns; writer: executor.persistStatsToPGStatistic;
 // reader: initdb.loadStatisticsFromHeapForDB.
-const GoopgRelStatsRelationId uint32 = 9410
+const GoopgRelStatsRelationId uint32 = storage.GoopgRelStatsRelOid
 
 // FirstUserOID is the first OID handed out for user-created tables.
 // 16384 is upstream's `FirstNormalObjectId` — anything below is

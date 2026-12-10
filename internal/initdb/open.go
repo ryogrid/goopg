@@ -433,6 +433,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		checksumsEnabled = pgCtrl.DataChecksumVersion != 0
 	}
 
+	// M0149-0006b: the goopg relation-size sidecar moved from base/<db>/9410
+	// to pg_goopg_relstats/<db>/9410. Move an older cluster's files before
+	// anything opens the relation, and before replay can recreate it.
+	if abs != "" {
+		if err := storage.MigrateGoopgRelStatsSidecar(abs); err != nil {
+			return nil, fmt.Errorf("goopg: relocate relation-size sidecar: %w", err)
+		}
+	}
 	mgr := storage.NewManager(storage.ManagerConfig{
 		DataDir:          abs,
 		ChecksumsEnabled: checksumsEnabled,
@@ -4983,7 +4991,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 // loadStatisticsFromHeap restores planner statistics for EVERY database:
 // first the shared default namespace from base/<DefaultDBOid>, then each
 // distinct-dbOid database's own base/<dbOid>/2619 +
-// base/<dbOid>/9410 pair reloads into that database's namespace — the same
+// pg_goopg_relstats/<dbOid>/9410 pair reloads into that database's namespace — the same
 // per-DB sweep (and the same skip set) as the loadUserTablesFromHeapForDB
 // loop in Open, which MUST have run first so the relids resolve. Before
 // M0125-0029 only the main pass existed, and since the writer also routes

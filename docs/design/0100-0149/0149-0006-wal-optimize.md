@@ -112,3 +112,38 @@ Residue (ledgered): goopg materialises each SRF's whole result before
 emitting rows. Side effects therefore happen in a different order than PG's
 row-by-row interleaving of SRF and non-SRF entries. Results are identical
 unless an SRF and a volatile entry share a side channel.
+
+## M0149-0006b — the relation-size sidecar leaves base/<db> (2026-12-10, port complete)
+
+The last two 018 assertions (`check_orphan_relfilenodes` at both wal\_levels) listed `base/5/9410`. That file is
+goopg's private relation-size sidecar, which holds reltuples, relpages and relallvisible because goopg renders
+`pg_class` virtually. It has no `pg_class` row. The owner lifted the M0125-0029 waiver on 2026-12-10, and the sidecar
+now lives outside `base/`:
+
+- `storage.relDir` maps relation 9410 of any database to `pg_goopg_relstats/<db>/`, in every tablespace
+  configuration, so the buffer pool, WAL replay and the startup reader are unchanged. Its WAL records still name
+  `{db, 9410}`.
+- `storage.MigrateGoopgRelStatsSidecar` runs at startup before the storage manager opens anything, and before WAL
+  replay can recreate the file. It moves an older cluster's `base/<db>/9410[_fsm|_vm]`, or the copy in the
+  database's tablespace directory. If the new file already exists, the stale old one is removed.
+- CREATE DATABASE (`initdb.CopyDatabaseDirectory`) and its `XLOG_DBASE_CREATE_FILE_COPY` redo copy the sidecar
+  with the database. DROP DATABASE (`initdb.RemovePerDatabaseScaffolding`) and `XLOG_DBASE_DROP` redo remove it.
+  Base backups walk the whole data directory, so they include it.
+- Movement: tap 018 40/42 → 42/42 at both wal\_levels. The inventory row R-018 is `port`, and the
+  expected-failures row was removed.
+
+Residue (ledgered, 2026-12-10 M0149-0006b):
+
+- PG keeps these counts in `pg_class` (`vac_update_relstats`, in-place). goopg's `pg_class` heap rows still carry
+  relpages = reltuples = 0, so a PG node reading goopg's `pg_class` sees no sizes.
+- A PG standby replaying goopg's WAL still creates `base/<db>/9410`, because PG maps the relation by its ids.
+
+Test: `storage` `TestGoopgRelStatsSidecarLivesOutsideBase` covers the path mapping, migration, copy and remove. A
+manual check confirmed reltuples 1234 across a restart, and across a migration from the old layout.
+
+Operational note: `scripts/tpcds-sf025-regression.sh sweep` runs goopg directly on
+`bench/tpcds/runtime_goopg/data-sf025`. The 2026-12-10 gate run of this change migrated that corpus's sidecar into
+`pg_goopg_relstats/`; the contents are unchanged and the candidate's plans match PG 99/99. A binary older than this
+change cannot read the new location: it plans that corpus without relation sizes. The fire-set gate's HEAD-baseline
+arm showed this as 40 shape differences on SF0.25. Other corpora migrate the first time a binary containing this
+change starts on them.

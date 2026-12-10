@@ -550,7 +550,9 @@ func CopyDatabaseDirectory(dataDir string, srcDB, srcSpc, dstDB, dstSpc uint32) 
 		_ = d.Sync()
 		_ = d.Close()
 	}
-	return nil
+	// The relation-size sidecar is part of the database's files but lives
+	// outside its directory. M0149-0006b.
+	return storage.CopyGoopgRelStatsSidecar(dataDir, srcDB, dstDB)
 }
 
 // template0DbOid is template0's pg_database OID (initdb seeds 1=template1,
@@ -681,7 +683,8 @@ func RemovePerDatabaseScaffolding(dataDir string, dbOID uint32) error {
 	if err := os.RemoveAll(filepath.Join(dataDir, rel)); err != nil {
 		return fmt.Errorf("remove %s: %w", rel, err)
 	}
-	return nil
+	// The relation-size sidecar's directory goes with it. M0149-0006b.
+	return storage.RemoveGoopgRelStatsSidecar(dataDir, dbOID)
 }
 
 // setupWALDir relocates pg_wal outside the data directory, mirroring

@@ -6958,7 +6958,9 @@ func applyDbaseDrop(mgr *storage.Manager, dbOID uint32, spcs ...uint32) error {
 			return fmt.Errorf("wal: dbase-drop replay RemoveAll %q: %w", dir, err)
 		}
 	}
-	return nil
+	// The goopg relation-size sidecar's directory goes with the database.
+	// M0149-0006b.
+	return storage.RemoveGoopgRelStatsSidecar(mgr.DataDir(), dbOID)
 }
 
 // clogSLRUPagesPerSegment mirrors mvcc's slruPagesPerSegment (clog.go:549) —

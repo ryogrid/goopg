@@ -135,7 +135,12 @@ func applyDbaseCreateFileCopyAt(dataDir string, mainData []byte) error {
 			return err
 		}
 	}
-	return copyDatabaseDir(filepath.Join(dataDir, srcRel), dst)
+	if err := copyDatabaseDir(filepath.Join(dataDir, srcRel), dst); err != nil {
+		return err
+	}
+	// The goopg relation-size sidecar lives outside the database directory
+	// and is copied with it. M0149-0006b.
+	return storage.CopyGoopgRelStatsSidecar(dataDir, srcDB, db)
 }
 
 // copyDatabaseDir is copydir(src, dst, false): create dst and copy every
