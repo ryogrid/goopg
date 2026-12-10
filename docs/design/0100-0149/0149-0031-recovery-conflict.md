@@ -271,3 +271,16 @@ The rest is filed as ordered children of M0149-0031a:
 - **Movement.** PG primary → goopg standby goes from 4/7 to 5/7; all-goopg from 3/7 to 4/7.
 - **Regress check.** The 65 regress cases marked pass, run sequentially, match the HEAD baseline case for case
   (30/65 on both).
+
+## Related fix (2026-12-11, nightly AI-20261211-003156-001): will-init records are never replaced by an FPI
+
+- **Same root as 0031f, applied to sequences.** `storage.Pool.MarkDirtyChangeRecord` writes a bare `XLOG_FPI`
+  *instead of* the change record when the page needs a full-page image (the first change after a checkpoint).
+- **The failure.** A checkpoint between `CREATE SEQUENCE` and `nextval` turned `nextval`'s `XLOG_SEQ_LOG` into an
+  FPI. The standby's sequence refresh hook fires only on `XLOG_SEQ_LOG`, so the standby kept the creation-time state.
+  This was recovery 001's intermittent all-goopg failure.
+- **Why PG never images it.** `XLOG_SEQ_LOG`'s block is `REGBUF_WILL_INIT`, which implies `REGBUF_NO_IMAGE`: redo
+  rebuilds the page from the record alone.
+- **The fix.** `MarkDirtyWillInitRecord` always writes the record and makes it the page's image watermark; sequences
+  use it.
+- **Still open.** Non-will-init records (prune/freeze) still need PG's attached image: 0031f.

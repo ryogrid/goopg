@@ -2697,6 +2697,48 @@ func (p *Pool) MarkDirtyForceFPI(s *Slot) {
 	}
 }
 
+// MarkDirtyWillInitRecord is MarkDirtyChangeRecord for a record whose block
+// reference re-initialises the whole page (REGBUF_WILL_INIT, e.g.
+// XLOG_SEQ_LOG): XLogRecordAssemble never takes a full-page image for such a
+// block (REGBUF_WILL_INIT implies REGBUF_NO_IMAGE), because redo rebuilds the
+// page from the record alone. So the change record is always written — never
+// replaced by a separate XLOG_FPI, which would hide the record's meaning from
+// a standby's replay (a replayed XLOG_SEQ_LOG refreshes the standby's sequence
+// state) — and it is the page's image watermark. M-NIGHTLY
+// AI-20261211-003156-001.
+func (p *Pool) MarkDirtyWillInitRecord(s *Slot, emitter func() (LSN, error)) error {
+	p.fpiPublishMu.RLock()
+	err := func() error {
+		if p.relSkipsWAL(s.tag.Rel) {
+			return nil
+		}
+		lsn, err := emitter()
+		if err != nil {
+			return err
+		}
+		MustHeader(s.page).SetLSN(lsn)
+		s.nativeImageLSN.Store(uint64(lsn))
+		return nil
+	}()
+	p.fpiPublishMu.RUnlock()
+	if err != nil {
+		return err
+	}
+	for {
+		old := s.state.Load()
+		if old&slotDirtyBit != 0 {
+			break
+		}
+		newSt := old | slotDirtyBit
+		if s.state.CompareAndSwap(old, newSt) {
+			p.sharedDirtiedCount.Add(1)
+			p.traceSlotEvent(s.idx, evMarkDirtyChangeRecord, s.tag, old, newSt)
+			break
+		}
+	}
+	return nil
+}
+
 // MarkDirtyChangeRecord is the change-record-aware variant of MarkDirty.
 func (p *Pool) MarkDirtyChangeRecord(s *Slot, emitter func() (LSN, error)) error {
 	// RLock spans the FPI decision AND the record append so a concurrent
