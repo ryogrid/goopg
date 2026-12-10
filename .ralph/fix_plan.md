@@ -18793,7 +18793,7 @@ verify each at HEAD when the task starts.
   - > **ESCALATION 2026\-12\-01 \(S2, CRITICAL, REPRODUCED\) — OWNER PLACEMENT NEEDED, ahead of M0149\-0116.** Filed, not selected.
   - Reproduced on a build of d5c30fe57: `CREATE ROLE d LOGIN; CREATE TABLE secret \(a int\); INSERT INTO secret VALUES \(42\)` as postgres. `psql \-U d \-c 'SELECT * FROM secret'` returns 42. After `SET ROLE d` the same query fails with "permission denied for table secret". \(tmp/suset\-probe.sh\)
   - Cause, from reading the code: an empty connTx.NonSuperuserRole means "superuser", and only SET ROLE and SET SESSION AUTHORIZATION fill it, never a login. Only the table read and the superuser\-only settings were tested; every check that reads the field needs an audit. The settings check is fixed \(settingsRole, SetStartup\). PG: InitializeSessionUserId sets the role and its superuser status at connection start. First step: set the field from the catalog at login, as applySetSessionAuthorization does, treat other superuser roles correctly \(only the name postgres counts today\), and handle RESET and SET SESSION AUTHORIZATION DEFAULT. Also check is\_superuser, whether SET ROLE postgres needs membership \(not tested\), and test the change on the whole regress and TAP sets, because many tests log in directly. Related: currentDDLOwnerOID returns the bootstrap superuser for a role it cannot resolve \(M0149\-0116\).
-- [ ] **M0149-0120 — after a clean shutdown the server can refuse to start: "early end of WAL"** \(filed 2026-12-01 by M0149-0080h; S2 — critical, reproduced\)
+- [x] **M0149-0120 — after a clean shutdown the server can refuse to start: "early end of WAL"** \(filed 2026-12-01 by M0149-0080h; S2 — critical, reproduced\)
   Kind: impl
   Movement: none — durability — no plan instrument
   Parent: none
@@ -18803,6 +18803,22 @@ verify each at HEAD when the task starts.
   - 2026\-12\-09: also nightly AI\-20261209\-094030\-006 \(TestPort\_RoutinesArePerDatabase "restart 1: start failed;
     process exited early"\). Still reproduces: 2 of 3 runs at HEAD 544ffddc1 on an idle host.
   - 2026\-12\-10: again in nightly AI\-20261210\-000429\-002 at the same lsn 33562641 \(the third nightly sighting\).
+  - 2026\-12\-10 FIXED \(selected at banner item 0, S2 \#1\):
+    - Root cause: a reader bug, not lost WAL — PG's pg\_waldump reads the failing directory's WAL cleanly.
+      An 8 KB FPI that starts 32 bytes before a segment boundary leaves the next segment opening with a
+      continuation tail on pages 0 and 1 \(page 0 xlp\_rem\_len 8161, page 1 xlp\_rem\_len 9; first record at
+      0/02002028\). The root\-0032 start\-of\-stream skip used `hsize + MAXALIGN(xlp_rem_len)` of page 0 alone
+      \(0x2010, inside page 1's header\) and decoded xlp\_rem\_len as a record header \(xl\_tot\_len=9\).
+    - The writer twin \(`scanLastSegmentEnd`\) computed the same offset, so a reopened writer would resume
+      over durable records.
+    - Fix: `skipLeadingContRecord` \(internal/access/transam/xlog/contrecord\_skip.go\) follows the tail page
+      by page as `XLogFindNextRecord` \(xlogreader.c\) does; used by `readAllPageAware` and
+      `scanLastSegmentEnd`. Design: docs/design/root/root\-0032 §7.
+    - Tests: `TestSkipLeadingContRecordSpansPages`, `TestReplayAfterSegmentOpeningWithMultiPageTail` and
+      `TestScanLastSegmentEndAfterMultiPageTail` \(both fail on HEAD: 0 records; resume 0x2010\).
+    - Verified: repro tmp/m0149\-0120/repro.sh 4/6 failed before, 10/10 ok after; the kept failing directory
+      starts with its committed routines intact; `TestPort_RoutinesArePerDatabase -count=4` ok; xlog
+      package and `-race` on the WAL tests ok; units gate ok.
 - [ ] **M0149-0121 — a rolled-back ALTER TABLE ... REPLICA IDENTITY stays in effect until a restart** \(filed 2026-12-01 by M0149-0080h\)
   Kind: impl
   Movement: none — correctness — no plan instrument

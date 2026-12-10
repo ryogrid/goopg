@@ -1684,8 +1684,11 @@ func scanLastSegmentEnd(walDir string, segNo uint64, tli uint32, segSize int64, 
 				return 0, 0, nil
 			}
 		}
+		// M0149-0120: follow a tail that spans several pages, as upstream's
+		// XLogFindNextRecord does; the single-page form resumed appending
+		// inside the next page's header, over durable records.
 		if hdr, derr := DecodeXLogPageHeader(data[:hsize]); derr == nil && hdr.Info&XLPFirstIsContRecord != 0 {
-			off = hsize + maxAlignXLog(int(hdr.RemLen))
+			off = skipLeadingContRecord(data, streamBase, cfgSegSize, &pv)
 			if off >= len(data) {
 				return int64(len(data)), 0, nil
 			}

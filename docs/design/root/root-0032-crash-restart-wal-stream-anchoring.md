@@ -176,3 +176,43 @@ which is indistinguishable in the nightly log from a genuine divergence.
 negative control on both halves of the fix (each new test fails with its fix
 disabled); end-to-end crash reproduction advances from "cannot start" to the
 §5 redo error; `RALPH_PRECOMMIT_SCOPE=units scripts/ralph-precommit-test.sh` PASS.
+
+## 7. Addendum (M0149-0120, 2026-12-10): a continuation tail can span pages
+
+The §2 skip (`hdr + MAXALIGN(xlp_rem_len)` of the segment's first page) is only
+upstream's last step. `xlp_rem_len` is the length of the *whole* remaining tail,
+not of the part on that page; when `MAXALIGN(xlp_rem_len) >= XLOG_BLCKSZ -
+header size`, the tail continues past the next page header, and that page's own
+`xlp_rem_len` holds what is left. `XLogFindNextRecord`
+(`postgres/src/backend/access/transam/xlogreader.c`) therefore moves page by
+page until it finds the page where the tail ends.
+
+The case is ordinary: an 8 KB full-page image that starts 32 bytes before a
+segment boundary. Measured on a kept data directory: page 0 of segment 2 had
+`xlp_rem_len = 8161` (8152 bytes on page 0 plus 9 on page 1), page 1 had
+`xlp_rem_len = 9`, and `pg_waldump` placed the first record of the segment at
+`0/02002028`. Both goopg scanners computed `40 + MAXALIGN(8161) = 0x2010`,
+inside page 1's header:
+
+- replay decoded page 1's `xlp_rem_len` as a record header and stopped —
+  `early end of WAL ... bad xlog total length: xl_tot_len=9 ... durable WAL
+  continues` — so the server refused to start after a *clean* shutdown, once
+  retention had removed the segment holding the record's head;
+- `scanLastSegmentEnd`, the writer's resume scan, returned the same offset, so
+  a reopened writer would append over the durable records behind it.
+
+The WAL itself was valid throughout. Fix: one helper, `skipLeadingContRecord`
+(`internal/access/transam/xlog/contrecord_skip.go`), used by both scanners
+(Hard-won Rule #2). It follows upstream's page loop and hands any page that does
+not continue the tail as expected (zero, invalid or not flagged) back to the
+caller's own page-header handling. `find_next_record.go` already looped
+correctly; `reader_early_end.go` treats a filled page as "continue", which is
+equivalent.
+
+Tests: `TestSkipLeadingContRecordSpansPages`,
+`TestReplayAfterSegmentOpeningWithMultiPageTail` (0 records before the fix),
+`TestScanLastSegmentEndAfterMultiPageTail` (resume at 0x2010 before the fix).
+End to end: `TestPort_RoutinesArePerDatabase`, intermittent since before
+M0149-0080b, passes `-count=4`; the standalone reproduction
+(`tmp/m0149-0120/repro.sh`) went from 4 failures in 6 runs to 10 clean runs,
+and the kept failing directory starts with its committed routines intact.

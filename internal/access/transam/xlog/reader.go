@@ -164,8 +164,10 @@ func readAllPageAware(stream []byte, segSize int64, baseOffset uint64) ([]Record
 				return nil, early
 			}
 		}
+		// M0149-0120: the tail can span several pages (an FPI straddling the
+		// segment boundary); follow it page by page as upstream does.
 		if hdr, err := DecodeXLogPageHeader(stream[:hsize]); err == nil && hdr.Info&XLPFirstIsContRecord != 0 {
-			off = hsize + maxAlignXLog(int(hdr.RemLen))
+			off = skipLeadingContRecord(stream, int64(baseOffset), segSize, &pv)
 			if off > len(stream) {
 				return nil, nil
 			}
