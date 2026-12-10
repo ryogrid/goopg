@@ -788,6 +788,20 @@ func BuildDefaultRegistry() *Registry {
 		Context:     ContextPostmaster,
 		Scope:       ScopeServer,
 	}))
+	// effective_io_concurrency / maintenance_io_concurrency (guc_tables.c,
+	// RESOURCES_IO): how many simultaneous I/O requests a read stream issues,
+	// default DEFAULT_*_IO_CONCURRENCY = 16, range 0 to MAX_IO_CONCURRENCY =
+	// 1000. Declared for configuration parity — goopg's reads do not use them
+	// yet; 048_vacuum_horizon_floor sets maintenance_io_concurrency = 0
+	// before its VACUUM (M0149-0033).
+	for _, name := range []string{"effective_io_concurrency", "maintenance_io_concurrency"} {
+		r.MustRegister(NewVariable(Variable{
+			Name: name, Type: TypeInt, BootVal: "16",
+			MinVal: 0, MaxVal: 1000,
+			Context: ContextUserset,
+			Scope:   ScopeSession | ScopeTransaction,
+		}))
+	}
 	// io_max_combine_limit / io_combine_limit (guc_tables.c, GUC_UNIT_BLOCKS):
 	// the largest read or write the read stream combines, default
 	// DEFAULT_IO_COMBINE_LIMIT = 128kB / BLCKSZ = 16 blocks, range 1 to

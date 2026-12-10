@@ -14,6 +14,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/activity"
 )
 
 // Stats summarises the outcome of one Vacuum invocation across every
@@ -221,7 +222,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 				lastNonEmpty = blk
 				continue
 			}
-			pool.LockForCleanup(slot)
+			lockForCleanupReportingWait(pool, slot)
 		}
 
 		pageDirty := false
@@ -508,4 +509,21 @@ func setPageAllVisible(pool *storage.Pool, slot *storage.Slot, page storage.Page
 	storage.PageSetAllVisible(page)
 	pool.MarkDirty(slot)
 	return true
+}
+
+// lockForCleanupReportingWait is LockBufferForCleanup's wait as
+// pg_stat_activity shows it: while another backend's pin keeps the cleanup
+// lock away, the vacuuming backend reports wait_event_type BufferPin /
+// wait_event BufferPin (pgstat_report_wait_start(WAIT_EVENT_BUFFER_PIN) in
+// bufmgr.c). M0149-0033c.
+func lockForCleanupReportingWait(pool *storage.Pool, slot *storage.Slot) {
+	if pool.ConditionalLockForCleanup(slot) {
+		return
+	}
+	reg, procNum, ok := activity.LookupCurrentGoroutine()
+	if ok && reg != nil {
+		reg.WaitEventStart(procNum, activity.WaitTypeBufferPin, activity.WaitBufferPin)
+		defer reg.WaitEventEnd(procNum)
+	}
+	pool.LockForCleanup(slot)
 }

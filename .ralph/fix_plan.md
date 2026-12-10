@@ -16959,10 +16959,15 @@ verify each at HEAD when the task starts.
   Parent: M0149-0033
   - 048 polls `SELECT EXISTS (SELECT * FROM pg_stat_wal_receiver)` connected to test\_db \(a database created on the primary after the backup\); it never turns t on goopg standbys although streaming works. PG: the view is cluster\-wide \(pg\_stat\_get\_wal\_receiver\).
   - 2026\-11\-25 \(done by M0149\-0032f\): the poll failed because the standby refused connections to test\_db, a database created on the primary after the backup, not because pg\_stat\_wal\_receiver was empty. With 0032f, 048's pg18\-primary\-goopg\-standby pairing PASSES end to end; the goopg\-primary pairings still need 0033c \(VACUUM BufferPin wait\).
-- [ ] **M0149-0033c — VACUUM \(FREEZE\) waits for a cleanup lock on a pinned page and reports wait\_event BufferPin**
+- [x] **M0149-0033c — VACUUM \(FREEZE\) waits for a cleanup lock on a pinned page and reports wait\_event BufferPin**
   Kind: impl
   Parent: M0149-0033
   - 048: a cursor in an open transaction \(FETCH of a seq scan\) keeps the first heap page pinned; VACUUM \(FREEZE\) must wait in LockBufferForCleanup with pg\_stat\_activity.wait\_event = 'BufferPin' and resume when the cursor moves on. Check whether goopg cursors hold the scan's pin between FETCHes at all.
+  - 2026\-12\-11 \(done\): lazy cursor portals \(M0149\-0031b\) keep the cursor's page pinned, and VACUUM's existing Pool.LockForCleanup wait now reports wait\_event\_type / wait\_event BufferPin \(commands/vacuum lockForCleanupReportingWait\).
+    - effective\_io\_concurrency / maintenance\_io\_concurrency are registered; 048's `SET maintenance_io_concurrency = 0` had stopped its VACUUM session.
+    - Pinned by TestVacuumFreezeWaitsOnCursorPin.
+    - 048 goopg\-primary pairings now pass the BufferPin wait and the walreceiver reconnect, and stop at "an index vacuum pass happened" \(0033d\).
+  Movement: tap 048 goopg\-primary\-pg18\-standby: BufferPin wait → passes; next failure index\_vacuum\_count \(0033d\)
 - [ ] **M0149-0033d — pg\_stat\_progress\_vacuum reports live index\_vacuum\_count**
   Kind: impl
   Parent: M0149-0033
