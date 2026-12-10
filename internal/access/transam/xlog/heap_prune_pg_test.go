@@ -17,7 +17,7 @@ func TestEncodeHeapPruneOptPGRoundTrip(t *testing.T) {
 	dead := []uint16{7, 8}
 	unused := []uint16{2, 5}
 
-	framed, err := EncodeHeapPruneOptPG(rel, 7, redirects, dead, unused)
+	framed, err := EncodeHeapPruneOptPG(rel, 7, redirects, dead, unused, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

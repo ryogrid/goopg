@@ -2309,13 +2309,24 @@ func (c *Context) logAccessExclusiveLock(rel storage.RelFileNode) {
 		return
 	}
 	xid := uint32(effectiveWriterXID(c))
+	// The lock tag's database is MyDatabaseId (SET_LOCKTAG_RELATION in
+	// LockRelationOid); some goopg callers (LOCK TABLE) build their lock
+	// RelFileNode with the catalog's default database, so the session's
+	// database is used for every non-shared relation.
+	dbOid := storage.StorageDBOid(rel.DBOid)
+	if rel.DBOid != 0 && c.CurrentDatabaseOid != 0 {
+		dbOid = storage.StorageDBOid(c.CurrentDatabaseOid)
+	}
 	payload, err := xlog.EncodeStandbyLockPG(xid, []xlog.StandbyLock{{
-		Xid: xid, DbOid: storage.StorageDBOid(rel.DBOid), RelOid: rel.RelOid,
+		Xid: xid, DbOid: dbOid, RelOid: rel.RelOid,
 	}})
 	if err != nil {
 		return
 	}
 	if _, _, err := c.WAL.Append(payload); err == nil {
 		c.loggedAELocks[key] = true
+		// The commit / abort record must then carry
+		// XACT_XINFO_HAS_AE_LOCKS, or a standby never releases the lock.
+		c.TxnMgr.MarkAccessExclusiveLocked(c.TxnMgr.TopLevelXid(storage.TransactionID(xid)))
 	}
 }

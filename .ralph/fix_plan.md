@@ -16757,6 +16757,14 @@ verify each at HEAD when the task starts.
     - Next on that pairing: snapshot \(snapshotConflictHorizon in prune/freeze records\) and startup deadlock \(the replayed prepared\-transaction lock must survive RUNNING\_XACTS\).
     - Recovery 001/004/012/033, 006 and subscription 001/007 unaffected.
   Movement: tap 031 goopg\-primary\-pg18\-standby 2/7 → 5/7 sections
+  - 2026\-12\-10 slices 1b–1d: goopg\-primary\-pg18\-standby passes 7/7.
+    - Prune records carry snapshotConflictHorizon.
+    - XLOG\_SMGR\_CREATE is written at relation creation: an empty table had no file on the standby.
+    - The XLOG\_STANDBY\_LOCK database is the session's: LOCK TABLE logged db 5.
+    - Commit and abort records carry XACT\_XINFO\_HAS\_AE\_LOCKS: the standby never released the replayed lock and blocked every later reader.
+    - Recovery 001/004/006/008/012/015/016/018/033/036 and subscription 001/007/021 still pass.
+    - Next: slice 2, conflict resolution on a goopg standby \(both goopg\-standby pairings at 0/7\).
+  Movement: tap 031 goopg\-primary\-pg18\-standby 5/7 → 7/7 sections
 - [x] **M0149-0032 — port recovery/t/030_stats_cleanup_replica.pl**
   Kind: impl
   Parent: none

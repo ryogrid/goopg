@@ -979,11 +979,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Opportunistic page-pruning change record (M0046-0002). Carries
 	// the freed slot list so replay can deterministically reclaim the
 	// same dead slots without re-running the isDead predicate.
-	logHeapPruneOpt := func(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16) (storage.LSN, error) {
+	logHeapPruneOpt := func(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon storage.TransactionID) (storage.LSN, error) {
 		// A7: emit a PostgreSQL xl_heap_prune (RM_HEAP2) record with the redirect
 		// + now-unused sub-records instead of the goopg-native body. Recovery
 		// routes it to replayDecodedXLogHeapPrune.
-		payload, err := xlog.EncodeHeapPruneOptPG(rel, blk, redirects, dead, unused)
+		payload, err := xlog.EncodeHeapPruneOptPG(rel, blk, redirects, dead, unused, uint32(horizon))
 		if err != nil {
 			return 0, err
 		}
@@ -1517,9 +1517,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			if txnMgr.TakeRelcacheInvalPending() {
 				// A6: PG xl_xact_commit with HAS_INVALS (xid in the header).
 				if twoPhase {
-					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin)
+					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin, xlog.XactAELocks)
 				} else {
-					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, txnMgr.SubxidsOf(xid, true), dropped, droppedStats, true, origin)
+					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, txnMgr.SubxidsOf(xid, true), dropped, droppedStats, true, origin, xactAELockOpts(txnMgr, xid)...)
 				}
 				_ = catalog.WithRelCacheInitLock(func() error {
 					if err := catalog.RelcacheInitFileUnlink(abs, catalog.DefaultDBOid); err != nil {
@@ -1538,9 +1538,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 					return bootstrapRelcacheInitFiles(abs)
 				})
 			} else if twoPhase {
-				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin)
+				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin, xlog.XactAELocks)
 			} else {
-				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, txnMgr.SubxidsOf(xid, true), dropped, droppedStats, false, origin)
+				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, txnMgr.SubxidsOf(xid, true), dropped, droppedStats, false, origin, xactAELockOpts(txnMgr, xid)...)
 			}
 		case transam.XactAbort:
 			// The relations the transaction created go into the abort record;
@@ -1553,10 +1553,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				// (start_apply resets the origin first). M0149-0081b.
 				origin, _ = txnMgr.TxnOriginOfXID(xid)
 				finishedSubs = mergeSubxids(prepEntry.Subxacts, txnMgr.SubxidsOf(xid, false))
-				payload, perr = xlog.EncodeXactAbortPreparedPGWithOriginAt(stopTime, xid, finishedSubs, txnMgr.PendingAbortRelDeletes(xid), origin)
+				payload, perr = xlog.EncodeXactAbortPreparedPGWithOriginAt(stopTime, xid, finishedSubs, txnMgr.PendingAbortRelDeletes(xid), origin, xlog.XactAELocks)
 			} else {
 				abortSubs = txnMgr.SubxidsOf(xid, false)
-				payload, perr = xlog.EncodeXactAbortPGWithStatsAt(stopTime, xid, abortSubs, txnMgr.PendingAbortRelDeletes(xid), txnMgr.PendingStatsDrops(xid, false))
+				payload, perr = xlog.EncodeXactAbortPGWithStatsAt(stopTime, xid, abortSubs, txnMgr.PendingAbortRelDeletes(xid), txnMgr.PendingStatsDrops(xid, false), xactAELockOpts(txnMgr, xid)...)
 			}
 		default:
 			return fmt.Errorf("goopg: unknown xact marker %v", kind)
@@ -5277,4 +5277,16 @@ func flushOriginCommit(w *xlog.Writer) func(lsn uint64) error {
 			time.Sleep(200 * time.Microsecond)
 		}
 	}
+}
+
+// xactAELockOpts is XactLogCommitRecord / XactLogAbortRecord's
+// XACT_FLAGS_ACQUIREDACCESSEXCLUSIVELOCK test: when the transaction logged an
+// AccessExclusiveLock (XLOG_STANDBY_LOCK), its commit or abort record carries
+// XACT_XINFO_HAS_AE_LOCKS so a hot standby releases the lock. COMMIT /
+// ROLLBACK PREPARED always carry it, as twophase.c does. M0149-0031a.
+func xactAELockOpts(txnMgr *transam.Manager, xid storage.TransactionID) []xlog.XactOption {
+	if txnMgr.TakeAccessExclusiveLocked(xid) {
+		return []xlog.XactOption{xlog.XactAELocks}
+	}
+	return nil
 }

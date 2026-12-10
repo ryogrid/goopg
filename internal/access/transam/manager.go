@@ -64,6 +64,10 @@ type Transaction struct {
 // Manager tracks active transactions and creates statement snapshots.
 // It is safe for concurrent use.
 type Manager struct {
+	// aeLocked: top-level xids that logged an AccessExclusiveLock
+	// (MarkAccessExclusiveLocked). M0149-0031a.
+	aeLocked sync.Map
+
 	xidgen    XidGen
 	procArray ProcArray
 

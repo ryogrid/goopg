@@ -252,7 +252,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		if reclaimed > 0 {
 			if logPrune != nil {
 				err = pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-					return logPrune(rel, blk, pr.Redirects, pr.Dead, pr.Unused)
+					return logPrune(rel, blk, pr.Redirects, pr.Dead, pr.Unused, pr.ConflictHorizon)
 				})
 				if err != nil {
 					slot.Unlock()

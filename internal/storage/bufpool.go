@@ -116,6 +116,10 @@ type Pool struct {
 	// unloggedRels holds the main-fork RelFileNodes of UNLOGGED relations,
 	// whose changes are not WAL-logged (RelationNeedsWAL). M0149-0003.
 	unloggedRels sync.Map
+	// createLogged: relations whose XLOG_SMGR_CREATE LogRelationCreate
+	// already wrote; PinNew does not write it again for their block 0.
+	createLogged sync.Map
+
 	mgr   *Manager
 	arena *arena
 	slots []Slot
@@ -841,7 +845,7 @@ type LogHeapUpdateFunc func(rel RelFileNode, oldBlk BlockNumber, oldSlot uint16,
 
 // LogHeapPruneOptFunc emits one page-pruning redo record: the redirected, the
 // now-LP_DEAD and the now-unused line pointers (PruneResult's three lists).
-type LogHeapPruneOptFunc func(rel RelFileNode, blk BlockNumber, redirects [][2]uint16, dead, unused []uint16) (LSN, error)
+type LogHeapPruneOptFunc func(rel RelFileNode, blk BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon TransactionID) (LSN, error)
 
 // LogHeapVacuumCleanupFunc emits one VACUUM second-heap-pass record: the
 // LP_DEAD items set LP_UNUSED once their index entries were removed.
@@ -979,6 +983,34 @@ func (p *Pool) LogSmgrCreate(rel RelFileNode, xid TransactionID) error {
 		return nil
 	}
 	return p.logSmgrCreate(rel.Canonical(), xid)
+}
+
+// LogRelationCreate is RelationCreateStorage's log_smgrcreate for a relation
+// whose empty main-fork file was created with the relation (CREATE TABLE,
+// CREATE INDEX, a TOAST table, a SET TABLESPACE copy): XLOG_SMGR_CREATE at
+// creation, so a standby has the file even if no row ever reaches it. A
+// relation written without WAL (unlogged, temporary) is skipped, as PG skips
+// it (RelationNeedsWAL). Once logged, PinNew does not log the create again
+// for the relation's first block. M0149-0031a (recovery/t/031: a PG standby
+// of a goopg primary could not open an empty table's file).
+func (p *Pool) LogRelationCreate(rel RelFileNode, xid TransactionID) error {
+	if p == nil || p.logSmgrCreate == nil {
+		return nil
+	}
+	key := rel.Canonical()
+	key.Fork = MainFork
+	if p.relSkipsWAL(key) {
+		return nil
+	}
+	// A relation already extended (an index build writes its metapage before
+	// the caller registers the storage) had its create logged by PinNew.
+	if n, err := p.mgr.NBlocks(key); err == nil && n > 0 {
+		return nil
+	}
+	if _, loaded := p.createLogged.LoadOrStore(key, struct{}{}); loaded {
+		return nil
+	}
+	return p.logSmgrCreate(key, xid)
 }
 
 // LogChangeRecord appends a pre-encoded WAL change record.
@@ -2043,7 +2075,7 @@ func (p *Pool) pinNewXID(rel RelFileNode, createXID TransactionID) (*Slot, Block
 	p.pinMu.Lock()
 
 	// Emit SmgrCreate WAL record on first block creation.
-	if blk == 0 && p.logSmgrCreate != nil && !p.relSkipsWAL(rel) {
+	if blk == 0 && p.logSmgrCreate != nil && !p.relSkipsWAL(rel) && !p.consumeCreateLogged(rel) {
 		if emitErr := p.logSmgrCreate(rel, createXID); emitErr != nil {
 			p.logger.Error("SmgrCreate WAL emission failed", "rel", rel, "err", emitErr)
 		}
@@ -2132,7 +2164,7 @@ func (p *Pool) ExtendRelationBatchWithXID(rel RelFileNode, n int, createXID Tran
 	if err != nil {
 		return InvalidBlockNumber, err
 	}
-	if first == 0 && p.logSmgrCreate != nil && !p.relSkipsWAL(rel) {
+	if first == 0 && p.logSmgrCreate != nil && !p.relSkipsWAL(rel) && !p.consumeCreateLogged(rel) {
 		if emitErr := p.logSmgrCreate(rel, createXID); emitErr != nil {
 			p.logger.Error("SmgrCreate WAL emission failed",
 				"rel", rel, "err", emitErr)
@@ -3164,4 +3196,15 @@ func (p *Pool) WriteDirtyPages(maxPages int) int {
 // and bootstrap wiring).
 func (p *Pool) SetLogSmgrTruncateTo(fn func(rel RelFileNode, keep BlockNumber) error) {
 	p.logSmgrTruncateTo = fn
+}
+
+// consumeCreateLogged reports whether LogRelationCreate already wrote rel's
+// XLOG_SMGR_CREATE, and forgets it: a later re-extension from block 0 (after
+// a truncation) logs the create as before.
+func (p *Pool) consumeCreateLogged(rel RelFileNode) bool {
+	if rel.Fork != MainFork {
+		return false
+	}
+	_, ok := p.createLogged.LoadAndDelete(rel.Canonical())
+	return ok
 }

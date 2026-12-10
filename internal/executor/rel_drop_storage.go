@@ -57,6 +57,13 @@ func createdRelationStorage(ctx *Context, rel storage.RelFileNode, heap bool) bo
 		return false
 	}
 	pool, fsm, vm := ctx.Pool, ctx.FSM, ctx.VM
+	// RelationCreateStorage: log_smgrcreate, then the delete-at-abort entry.
+	// M0149-0031a.
+	if pool != nil {
+		if err := pool.LogRelationCreate(rel, effectiveWriterXID(ctx)); err != nil {
+			slog.Warn("could not log relation create", "rel", rel, "err", err)
+		}
+	}
 	ctx.TxnMgr.AddPendingRelDelete(ctx.TxnMgr.TopLevelXid(ctx.Tx.XID), transam.PendingRelDelete{
 		Rel: rel,
 		Xid: effectiveWriterXID(ctx),

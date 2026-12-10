@@ -68,3 +68,28 @@ Following `LockAcquireExtended`'s `log_lock` step (lock.c): a relation AccessExc
     replayed lock survives `RUNNING_XACTS` (`StandbyReleaseOldLocks` drops locks of xids it does not see running,
     and prepared xids must be listed) and the PREPARE record.
 - goopg standbys still ignore the record (slice 2).
+
+## Slices 1b–1d (2026-12-10): goopg primary → PG 18.3 standby passes 7/7
+
+- **1b, prune conflict horizon.** `pagePruneCore` accumulates `PruneResult.ConflictHorizon`, pruneheap.c's
+  `latest_xid_removed`, via `HeapTupleHeaderAdvanceConflictHorizon`: the newest update or delete xmax of a removed
+  tuple, skipping aborted inserters, lock-only and multixact xmax, and self-deletes.
+  - `EncodeHeapPruneOptPG` sets `XLHP_HAS_CONFLICT_HORIZON` and writes the horizon after the flags; the prune log hook
+    carries it.
+  - `pg_waldump`: `PRUNE_ON_ACCESS snapshotConflictHorizon: 755`. The PG standby now raises the snapshot conflict.
+- **1c, the create record at creation.** `XLOG_SMGR_CREATE` used to be written only when block 0 was first extended,
+  so an empty table never had a file on a standby ("could not open file …"). `Pool.LogRelationCreate`, called from
+  `createdRelationStorage` (goopg's `RelationCreateStorage`), now logs it when the relation is created.
+  - Unlogged and temporary relations are skipped, as is a relation already extended (an index build writes its
+    metapage first).
+  - `PinNew` does not log the create again for that relation's first block.
+- **1d, standby lock correctness.**
+  - The `XLOG_STANDBY_LOCK` database is the session's (`MyDatabaseId`). `LOCK TABLE` built its lock RelFileNode with
+    the catalog's default database, so the standby locked a different relation.
+  - Commit and abort records of a transaction that logged an AccessExclusiveLock carry `XACT_XINFO_HAS_AE_LOCKS`
+    (`xlog.XactAELocks`; `transam.Manager.MarkAccessExclusiveLocked` / `TakeAccessExclusiveLocked`). COMMIT /
+    ROLLBACK PREPARED always carry it, as twophase.c does. Without it, PG's `xact_redo_commit` never releases the
+    replayed lock and the standby blocks every later reader.
+
+All seven sections now pass on the goopg-primary → PG 18.3 standby pairing. The goopg-standby pairings remain at 0/7
+and need slice 2: conflict resolution on a goopg standby.

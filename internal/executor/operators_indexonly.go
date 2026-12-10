@@ -672,7 +672,7 @@ func (o *indexOnlyScanOp) pruneTouchedTempPages(ctx *Context, heapRel storage.Re
 		if logPrune != nil {
 			blkCopy := blk
 			_ = ctx.Pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-				return logPrune(heapRel, blkCopy, pr.Redirects, pr.Dead, pr.Unused)
+				return logPrune(heapRel, blkCopy, pr.Redirects, pr.Dead, pr.Unused, pr.ConflictHorizon)
 			})
 		} else {
 			ctx.Pool.MarkDirty(slot)

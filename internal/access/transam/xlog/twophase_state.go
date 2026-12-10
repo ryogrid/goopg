@@ -257,9 +257,9 @@ func EncodeXactCommitPreparedPGAt(xactTime int64, xid storage.TransactionID, sub
 // a session with a replication origin: XACT_XINFO_HAS_ORIGIN +
 // xl_xact_origin after xl_xact_twophase, and the record names the origin
 // (XLOG_INCLUDE_ORIGIN), which xact_redo_commit advances. M0149-0056d.
-func EncodeXactCommitPreparedPGWithOriginAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, hasInvals bool, origin transam.TxnOrigin) ([]byte, error) {
+func EncodeXactCommitPreparedPGWithOriginAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, hasInvals bool, origin transam.TxnOrigin, opts ...XactOption) ([]byte, error) {
 	info := xlogXactCommitPrepared | xlogXactHasInfo
-	xinfo := uint32(xactXinfoHasTwophase)
+	xinfo := uint32(xactXinfoHasTwophase) | xactOptsXinfo(opts)
 	if origin.ID != 0 {
 		xinfo |= xactXinfoHasOrigin
 	}
@@ -307,9 +307,9 @@ func EncodeXactAbortPreparedPGAt(xactTime int64, xid storage.TransactionID, subx
 // EncodeXactAbortPreparedPGWithOriginAt is EncodeXactAbortPreparedPGAt with
 // the session's replication origin (RecordTransactionAbort's
 // XACT_XINFO_HAS_ORIGIN), which xact_redo_abort advances. M0149-0056d.
-func EncodeXactAbortPreparedPGWithOriginAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, origin transam.TxnOrigin) ([]byte, error) {
+func EncodeXactAbortPreparedPGWithOriginAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, origin transam.TxnOrigin, opts ...XactOption) ([]byte, error) {
 	info := xlogXactAbortPrepared | xlogXactHasInfo
-	xinfo := uint32(xactXinfoHasTwophase)
+	xinfo := uint32(xactXinfoHasTwophase) | xactOptsXinfo(opts)
 	if origin.ID != 0 {
 		xinfo |= xactXinfoHasOrigin
 	}

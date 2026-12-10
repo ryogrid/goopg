@@ -489,6 +489,30 @@ func EncodeXactCommitPGWithStatsAt(xactTime int64, xid storage.TransactionID, su
 	return EncodeXactCommitPGWithOriginAt(xactTime, xid, subxacts, rels, stats, hasInvals, transam.TxnOrigin{})
 }
 
+// XactOption adjusts a commit / abort record.
+type XactOption uint8
+
+// XactAELocks sets XACT_XINFO_HAS_AE_LOCKS: the transaction took (and
+// logged, XLOG_STANDBY_LOCK) an AccessExclusiveLock, so a hot standby
+// releases the replayed locks when it replays this record
+// (StandbyReleaseLockTree; XactLogCommitRecord / XactLogAbortRecord set it
+// from XACT_FLAGS_ACQUIREDACCESSEXCLUSIVELOCK). Without it the standby keeps
+// the lock forever. M0149-0031a.
+const XactAELocks XactOption = 1
+
+// xactXinfoHasAELocks is XACT_XINFO_HAS_AE_LOCKS (xact.h).
+const xactXinfoHasAELocks = 1 << 6
+
+func xactOptsXinfo(opts []XactOption) uint32 {
+	var x uint32
+	for _, o := range opts {
+		if o == XactAELocks {
+			x |= xactXinfoHasAELocks
+		}
+	}
+	return x
+}
+
 // xactXinfoHasOrigin is XACT_XINFO_HAS_ORIGIN (xact.h).
 const xactXinfoHasOrigin = 1 << 5
 
@@ -499,9 +523,9 @@ const xactXinfoHasOrigin = 1 << 5
 // last, and the record header names the origin (XLOG_INCLUDE_ORIGIN), which
 // logical decoding filters on (DecodeCommit → FilterByOrigin). A zero
 // origin.ID writes the plain record. M0149-0062a.
-func EncodeXactCommitPGWithOriginAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, stats []transam.XactStatsItem, hasInvals bool, origin transam.TxnOrigin) ([]byte, error) {
+func EncodeXactCommitPGWithOriginAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, stats []transam.XactStatsItem, hasInvals bool, origin transam.TxnOrigin, opts ...XactOption) ([]byte, error) {
 	info := xlogXactCommit
-	var xinfo uint32
+	xinfo := xactOptsXinfo(opts)
 	if hasInvals {
 		xinfo |= xactXinfoHasInvals
 	}
@@ -630,9 +654,9 @@ func EncodeXactAbortPGWithRelsAt(xactTime int64, xid storage.TransactionID, subx
 // stats entries of the objects the aborting transaction created
 // (pgstat_get_transactional_drops(false), XactLogAbortRecord's
 // HAS_DROPPED_STATS chunk, xact.c:6101-6107).
-func EncodeXactAbortPGWithStatsAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, stats []transam.XactStatsItem) ([]byte, error) {
+func EncodeXactAbortPGWithStatsAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, stats []transam.XactStatsItem, opts ...XactOption) ([]byte, error) {
 	info := xlogXactAbort
-	var xinfo uint32
+	xinfo := xactOptsXinfo(opts)
 	if len(subxacts) > 0 {
 		xinfo |= xactXinfoHasSubxacts
 	}
@@ -721,8 +745,7 @@ const (
 )
 
 // sizeOfXLogHeapPruneData is PG's SizeOfHeapPrune: reason(1) + flags(1). A
-// snapshot_conflict_horizon (u4) follows when XLHP_HAS_CONFLICT_HORIZON is set;
-// goopg does not persist a horizon, so it is omitted.
+// snapshot_conflict_horizon (u4) follows when XLHP_HAS_CONFLICT_HORIZON is set.
 const sizeOfXLogHeapPruneData = 2
 
 // EncodeHeapPruneOptPG builds a PostgreSQL xl_heap_prune record for one page
@@ -735,7 +758,12 @@ const sizeOfXLogHeapPruneData = 2
 // sub-record order.
 // opcode = XLOG_HEAP2_PRUNE_ON_ACCESS; xl_xid = 0 (pruning is not transactional
 // user-data).
-func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16) ([]byte, error) {
+//
+// horizon is the prune's snapshotConflictHorizon (latest_xid_removed); when
+// valid the record sets XLHP_HAS_CONFLICT_HORIZON and carries it after the
+// flags, as log_heap_prune_and_freeze does, so a hot standby resolves
+// snapshot conflicts with it. M0149-0031a.
+func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon uint32) ([]byte, error) {
 	// XLHP_CLEANUP_LOCK unconditionally: goopg's prune redirects chain roots
 	// and reclaims slots that still have storage, which is precisely the
 	// full-prune shape upstream refuses to replay without this flag. See the
@@ -764,7 +792,13 @@ func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redi
 			blockData = binary.LittleEndian.AppendUint16(blockData, u)
 		}
 	}
+	if horizon != 0 {
+		flags |= xlhpHasConflictHorizon
+	}
 	mainData := []byte{0, flags} // reason = 0, flags
+	if horizon != 0 {
+		mainData = binary.LittleEndian.AppendUint32(mainData, horizon)
+	}
 	return framedAssemble(RmgrHeap2, xlogHeap2PruneOnAccess, 0, mainData, []BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}})
 }
 
