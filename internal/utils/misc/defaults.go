@@ -1882,6 +1882,14 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextSigHup,
 		Scope:   ScopeServer,
 	}))
+	// sync_replication_slots (guc_tables.c): a standby runs the slot sync
+	// worker, which keeps the primary's failover logical slots in step
+	// locally. M0149-0038.
+	r.MustRegister(NewVariable(Variable{
+		Name: "sync_replication_slots", Type: TypeBool, BootVal: "off",
+		Context: ContextSigHup,
+		Scope:   ScopeServer,
+	}))
 	// idle_replication_slot_timeout (PG 18, guc_tables.c): seconds a slot
 	// may stay idle before a checkpoint invalidates it; 0 = off. M0149-0037.
 	r.MustRegister(NewVariable(Variable{

@@ -24,6 +24,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/initdb"
 	"github.com/goopg/goopg/internal/postmaster"
@@ -224,6 +225,11 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 		go runArchiveThenStream(rcvCtx, rcvDone, rt, registry, logger, replayer, systemID, rcvWALDir)
 	} else {
 		startWalReceiverForStandby(rcvCtx, rcvDone, rt, registry, logger, replayer, systemID, rcvWALDir)
+	}
+	// The slot sync worker runs while the server is a hot standby; the
+	// receiver context ends at promotion (ShutDownSlotSync). M0149-0038.
+	if rt.Slots != nil {
+		go replication.RunSlotSyncLauncher(rcvCtx, standbySlotSyncConfig(rt, registry, logger, &scRef))
 	}
 
 	sc := &standbyController{
@@ -1623,4 +1629,45 @@ func restoreReplayedPrepared(rt *initdb.Runtime, logger *slog.Logger, known []in
 		})
 	}
 	return out
+}
+
+// standbySlotSyncConfig is what the slot sync worker reads from this
+// standby: its flush position (GetStandbyFlushRecPtr), the redo pointer
+// (GetRedoRecPtr) and get_database_oid. M0149-0038.
+func standbySlotSyncConfig(rt *initdb.Runtime, registry *misc.Registry, logger *slog.Logger, scRef *atomic.Pointer[standbyController]) replication.SlotSyncConfig {
+	return replication.SlotSyncConfig{
+		Registry: registry,
+		Slots:    rt.Slots,
+		Logger:   logger,
+		StandbyFlushLSN: func() uint64 {
+			sc := scRef.Load()
+			if sc == nil {
+				return 0
+			}
+			receive, replay := sc.recoveryLSNs()
+			return max(receive, replay)
+		},
+		RedoLSN: func() uint64 {
+			if rt.Checkpointer != nil {
+				if r := rt.Checkpointer.CheckpointRedoLSN(); r > 0 {
+					return r - 1
+				}
+			}
+			if r := control.StartupRedoLSN1(rt.DataDir); r > 0 {
+				return r - 1
+			}
+			return 0
+		},
+		DatabaseOID: func(name string) (uint32, bool) {
+			im, ok := rt.Catalog.(*catalog.InMemory)
+			if !ok || im == nil {
+				return 0, false
+			}
+			return im.DatabaseDisplayOIDByName(name)
+		},
+		Promoting: func() bool {
+			sc := scRef.Load()
+			return sc != nil && (sc.promoting.Load() || sc.promoteTriggered.Load() || sc.promoted.Load())
+		},
+	}
 }

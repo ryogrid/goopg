@@ -71,6 +71,11 @@ const (
 	rsInvalWALRemoved = 1
 	// rsInvalIdleTimeout is RS_INVAL_IDLE_TIMEOUT (1 << 3). M0149-0037.
 	rsInvalIdleTimeout = 8
+
+	// ReplicationSlotPersistency (slot.h): RS_PERSISTENT, RS_EPHEMERAL,
+	// RS_TEMPORARY. M0149-0038.
+	rsPersistent = 0
+	rsTemporary  = 2
 )
 
 var pgSlotCRCTable = crc32.MakeTable(crc32.Castagnoli)
@@ -88,7 +93,10 @@ func marshalSlotBinary(slot *Slot) []byte {
 	// slotdata fields.
 	putNameData(buf[slotOffName:], slot.Name)
 	binary.LittleEndian.PutUint32(buf[slotOffDatabase:], slot.DatabaseOID)
-	// slotdata.persistency = RS_PERSISTENT = 0 (already zero)
+	// slotdata.persistency: RS_PERSISTENT = 0, RS_TEMPORARY = 2.
+	if slot.Temporary {
+		binary.LittleEndian.PutUint32(buf[slotOffPersistency:], rsTemporary)
+	}
 	binary.LittleEndian.PutUint32(buf[slotOffXmin:], uint32(slot.Xmin))
 	binary.LittleEndian.PutUint32(buf[slotOffCatalogXmin:], uint32(slot.CatalogXmin))
 	binary.LittleEndian.PutUint64(buf[slotOffRestartLSN:], slot.RestartLSN)
@@ -104,7 +112,12 @@ func marshalSlotBinary(slot *Slot) []byte {
 	if slot.TwoPhase {
 		buf[slotOffTwoPhase] = 1
 	}
-	// slotdata.synced = 0, failover = false (zero)
+	if slot.Synced {
+		buf[slotOffSynced] = 1
+	}
+	if slot.Failover {
+		buf[slotOffFailover] = 1
+	}
 	putNameData(buf[slotOffPlugin:], slot.Plugin)
 
 	// CRC32C over the checksummed region [8:200].
@@ -158,6 +171,9 @@ func unmarshalSlotBinary(data []byte, dirName string) (*Slot, error) {
 	plugin := getNameData(data[slotOffPlugin : slotOffPlugin+64])
 	twoPhaseAt := binary.LittleEndian.Uint64(data[slotOffTwoPhaseAt:])
 	twoPhase := data[slotOffTwoPhase] != 0
+	persistency := binary.LittleEndian.Uint32(data[slotOffPersistency:])
+	synced := data[slotOffSynced] != 0
+	failover := data[slotOffFailover] != 0
 
 	// A slot with a database is logical (SlotIsLogical, slot.h). Older
 	// goopg builds wrote OID 0 for every slot, but a plugin only for
@@ -187,6 +203,9 @@ func unmarshalSlotBinary(data []byte, dirName string) (*Slot, error) {
 		Xmin:              uint64(xmin),
 		TwoPhase:          twoPhase,
 		TwoPhaseAt:        twoPhaseAt,
+		Temporary:         persistency != rsPersistent,
+		Synced:            synced,
+		Failover:          failover,
 	}, nil
 }
 

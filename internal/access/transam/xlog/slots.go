@@ -106,6 +106,15 @@ type Slot struct {
 	// slot is free after a restart. M0149-0082b.
 	ActivePID int32 `json:"-"`
 
+	// Temporary is persistency RS_TEMPORARY (RS_PERSISTENT when false):
+	// such a slot is not restored at startup (RestoreSlotFromDisk drops
+	// it). Failover is the slot's failover flag (synchronized to standbys
+	// by the slot sync worker); Synced marks a standby slot the worker
+	// created and keeps in step with the primary's. M0149-0038.
+	Temporary bool `json:"-"`
+	Failover  bool `json:"-"`
+	Synced    bool `json:"-"`
+
 	// InactiveSince is ReplicationSlot.inactive_since: when the slot was last
 	// released, zero (NULL) while a backend holds it. Like PG it is not
 	// saved: a slot loaded at startup gets its load time
@@ -251,6 +260,14 @@ func OpenSlots(dataDir string) (*Slots, error) {
 			// have lost the standby's anchor, and the operator
 			// must decide how to recover.
 			return nil, fmt.Errorf("slots: load %q: %w", e.Name(), err)
+		}
+		// RestoreSlotFromDisk: a slot that is not RS_PERSISTENT does not
+		// survive a restart — its directory is removed. M0149-0038.
+		if slot.Temporary {
+			if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
+				return nil, fmt.Errorf("slots: remove non-persistent slot %q: %w", e.Name(), err)
+			}
+			continue
 		}
 		// RestoreSlotFromDisk stamps each slot when it loads it (its now
 		// is local to the call, so every slot gets its own time).

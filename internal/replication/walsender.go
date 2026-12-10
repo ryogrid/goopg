@@ -574,6 +574,13 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 	if slotKind == xlog.SlotLogical && slotOpts.twoPhase {
 		_ = s.cfg.Slots.SetTwoPhase(name, true, slot.RestartLSN)
 	}
+	// CREATE_REPLICATION_SLOT ... (FAILOVER): the slot is synchronized to
+	// standbys by their slot sync workers. M0149-0038.
+	if slotKind == xlog.SlotLogical && slotOpts.failover {
+		if err := s.cfg.Slots.SetFailover(name, true); err != nil {
+			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+		}
+	}
 	// Upstream replies with (slot_name, consistent_point, snapshot_name,
 	// output_plugin). For PHYSICAL, snapshot_name and output_plugin
 	// are NULL. For LOGICAL, snapshot_name is NULL in v0 and
@@ -643,6 +650,12 @@ func (s *Handler) replyAlterReplicationSlot(w *libpq.FrameWriter, args string) e
 	if opts.twoPhaseSet {
 		at := slot.ConfirmedFlushLSN
 		if err := s.cfg.Slots.SetTwoPhase(name, opts.twoPhase, at); err != nil {
+			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+		}
+	}
+	// ReplicationSlotAlter: FAILOVER. M0149-0038.
+	if opts.failoverSet {
+		if err := s.cfg.Slots.SetFailover(name, opts.failover); err != nil {
 			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
 		}
 	}
@@ -1538,7 +1551,7 @@ func splitReplicationSlotOptionsBlock(args string) (prefix, opts string, has boo
 //	  no-ops and snapshot_name is returned NULL regardless.
 //	TWO_PHASE [ boolean ]   — two-phase commit decoding (no-op).
 //	RESERVE_WAL [ boolean ] — PHYSICAL only: reserve WAL at creation.
-//	FAILOVER [ boolean ]    — PG17+ failover slots (no-op).
+//	FAILOVER [ boolean ]    — PG17+ failover slots (M0149-0038).
 //
 // Unknown options return a syntax error so future probe rungs surface
 // loudly. RESERVE_WAL is rejected on LOGICAL slots and FAILOVER on

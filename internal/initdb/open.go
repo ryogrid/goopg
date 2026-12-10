@@ -2458,6 +2458,20 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				slog.Warn("checkpoint injection point", "err", err)
 			}
 		},
+		// INJECTION_POINT("restartpoint-before-slot-invalidation")
+		// (xlog.c CreateRestartPoint), reported like the point above.
+		// M0149-0038.
+		BeforeRestartpointSlotInvalidation: func() {
+			if _, err := injection.Run("restartpoint-before-slot-invalidation", injection.Reporter{
+				WaitStart: func(typ, ev string) {
+					activity.RegisterCustomWaitEvent(ev)
+					act.WaitEventStart(checkpointerProcNum, typ, ev)
+				},
+				WaitEnd: func() { act.WaitEventEnd(checkpointerProcNum) },
+			}); err != nil {
+				slog.Warn("restartpoint injection point", "err", err)
+			}
+		},
 		// M0106-0010 batched-45: refresh checkPointCopy.nextXid into
 		// pg_control at every checkpoint from the live mvcc manager.
 		// batched-47: DataDir above was previously unset on the runtime

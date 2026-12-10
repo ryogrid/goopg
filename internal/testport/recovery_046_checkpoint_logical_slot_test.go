@@ -15,25 +15,32 @@ import (
 // slot's SQL decoding itself held when its restart_lsn moves to the next WAL
 // segment (injection point logical-replication-slot-advance-segment), must
 // still be usable after an immediate stop and restart ("Logical slot still
-// valid"). 046 is single-node here: it runs on a goopg node and, as the
-// reference for the port, on a PG 18.3 node with the test-module toolchain.
-//
-// The script's second half (a failover slot synchronized to a standby by
-// sync_replication_slots while the standby's restartpoint waits at
-// restartpoint-before-slot-invalidation) needs the slot sync worker, which
-// goopg does not have; it is recorded in the deferral ledger under
-// M0149-0038 and is not ported here.
+// valid"). The second half makes that node a primary with a failover
+// logical slot, starts a standby from a backup of it and holds the
+// standby's restartpoint at restartpoint-before-slot-invalidation while
+// sync_replication_slots lets the slot sync worker copy the slot: the
+// synced slot must not be invalidated by the held restartpoint. The test
+// runs all-goopg and, as the reference for the port, all-PG 18.3 with the
+// test-module toolchain.
 func TestPort_Recovery046CheckpointLogicalSlot(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)
-	t.Run("goopg", func(t *testing.T) { run046(t, tapnode.NewGoopg(t, repo, "mike")) })
-	t.Run("pg18", func(t *testing.T) { run046(t, tapnode.NewPGModules(t, repo, "mike")) })
+	t.Run("goopg", func(t *testing.T) {
+		run046(t, tapnode.NewGoopg(t, repo, "mike"), func(root *tapnode.Node, backup string) *tapnode.Node {
+			return tapnode.InitFromBackupGoopg(t, repo, "standby", root, backup, true)
+		})
+	})
+	t.Run("pg18", func(t *testing.T) {
+		run046(t, tapnode.NewPGModules(t, repo, "mike"), func(root *tapnode.Node, backup string) *tapnode.Node {
+			return tapnode.InitFromBackupPGModules(t, repo, "standby", root, backup, true)
+		})
+	})
 }
 
-func run046(t *testing.T, node *tapnode.Node) {
+func run046(t *testing.T, node *tapnode.Node, initStandby func(root *tapnode.Node, backup string) *tapnode.Node) {
 	// init(allows_streaming => 'logical')
 	for _, l := range []string{
 		"wal_level = logical",
@@ -127,6 +134,73 @@ func run046(t *testing.T, node *tapnode.Node) {
 	_ = xacts.Quit()
 	_ = checkpoint.Quit()
 	_ = logical.Quit()
+
+	// Verify that the synchronized slots won't be invalidated immediately
+	// after synchronization in the presence of a concurrent checkpoint.
+	primary := node
+	primary.AppendConf("autovacuum = off")
+	primary.Reload()
+
+	backup := primary.Backup("backup")
+
+	// Create a standby.
+	standby := initStandby(primary, backup)
+	standby.AppendConf("hot_standby_feedback = on")
+	standby.AppendConf("primary_slot_name = 'phys_slot'")
+	standby.AppendConf("primary_conninfo = '" + primary.ConnStr() + " dbname=postgres'")
+
+	primary.SafePSQL("postgres", `SELECT pg_create_logical_replication_slot('failover_slot', 'test_decoding', false, false, true);
+	 SELECT pg_create_physical_replication_slot('phys_slot');`)
+
+	standby.Start()
+
+	// Generate some activity and switch WAL file on the primary.
+	primary.AdvanceWAL(1)
+	primary.SafePSQL("postgres", "CHECKPOINT")
+	waitForReplayOf(t, primary, standby)
+
+	// Checkpoint on the standby and make it wait on the injection point so
+	// that the checkpoint stops right before invalidating replication slots.
+	t.Log("starting checkpoint")
+	checkpoint = standby.BackgroundPSQL("postgres", false)
+	checkpoint.QuerySafe(`select injection_points_attach('restartpoint-before-slot-invalidation','wait')`)
+	checkpoint.Send("checkpoint;\n")
+
+	// Wait until the checkpoint stops right before invalidating slots.
+	t.Log("waiting for injection_point")
+	waitForEvent(t, standby, "checkpointer", "restartpoint-before-slot-invalidation")
+	t.Log("injection_point is reached")
+
+	// Enable slot sync worker to synchronize the failover slot to the standby.
+	standby.AppendConf("sync_replication_slots = on")
+	standby.Reload()
+
+	// Wait for the slot to be synced.
+	if !standby.PollQueryUntil("postgres",
+		"SELECT COUNT(*) > 0 FROM pg_replication_slots WHERE slot_name = 'failover_slot'", "t") {
+		t.Fatalf("timed out waiting for failover_slot to be synced (%s)", standby.Flavor())
+	}
+
+	// Release the checkpointer.
+	standby.SafePSQL("postgres", `select injection_points_wakeup('restartpoint-before-slot-invalidation');
+	  select injection_points_detach('restartpoint-before-slot-invalidation')`)
+
+	if err := checkpoint.Quit(); err != nil {
+		t.Errorf("background checkpoint session: %v", err)
+	}
+
+	// Not a .pl assertion: the synced slot's state, for comparing the
+	// goopg and PG 18.3 runs.
+	t.Logf("%s: standby failover_slot: %s", standby.Flavor(), standby.SafePSQL("postgres",
+		`SELECT restart_lsn, confirmed_flush_lsn, temporary, synced, failover FROM pg_replication_slots WHERE slot_name = 'failover_slot'`))
+	t.Logf("%s: primary failover_slot: %s", primary.Flavor(), primary.SafePSQL("postgres",
+		`SELECT restart_lsn, confirmed_flush_lsn, temporary, synced, failover FROM pg_replication_slots WHERE slot_name = 'failover_slot'`))
+
+	// Confirm that the slot is not invalidated.
+	if got := standby.SafePSQL("postgres",
+		`SELECT invalidation_reason IS NULL AND synced FROM pg_replication_slots WHERE slot_name = 'failover_slot';`); got != "t" {
+		t.Errorf("not ok: logical slot is not invalidated (%s): got %q, want \"t\"", standby.Flavor(), got)
+	}
 }
 
 // waitForEvent is Cluster.pm wait_for_event: poll pg_stat_activity until a

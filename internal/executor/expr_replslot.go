@@ -184,6 +184,17 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 		return Datum{}, &ExecError{Code: "0A000", Pos: x.Pos(),
 			Message: "temporary replication slots are not supported"}
 	}
+	// failover (argument 5): the slot is synchronized to standbys by their
+	// slot sync workers. ReplicationSlotCreate refuses it on a standby.
+	// M0149-0038.
+	failover, err := replSlotBoolArg(x, 4, false, slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	if failover && ctx.IsStandby {
+		return Datum{}, &ExecError{Code: "55000", Pos: x.Pos(),
+			Message: "cannot enable failover for a replication slot created on the standby"}
+	}
 	if plugin := pluginD.StringValue(); plugin != "pgoutput" && plugin != "test_decoding" {
 		// LoadOutputPluginCallbacks: an output plugin goopg does not have.
 		return Datum{}, &ExecError{Code: "58P01", Pos: x.Pos(),
@@ -205,6 +216,11 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 	repSlot, err := ctx.ReplSlots.CreateLogical(nameD.StringValue(), pluginD.StringValue(), dbOID, startLSN)
 	if err != nil {
 		return Datum{}, replSlotExecError(err, x.Pos(), "")
+	}
+	if failover {
+		if err := ctx.ReplSlots.SetFailover(repSlot.Name, true); err != nil {
+			return Datum{}, err
+		}
 	}
 	// ReplicationSlotReserveWal: the running-xacts record right after the
 	// slot's restart point. M0149-0036 / M0149-0129.

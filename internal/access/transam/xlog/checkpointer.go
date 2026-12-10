@@ -282,6 +282,12 @@ type CheckpointerConfig struct {
 	// that attaches a wait action there holds the checkpoint at that point.
 	// M0149-0079a.
 	BeforeOldWALRemoval func()
+	// BeforeRestartpointSlotInvalidation runs where CreateRestartPoint
+	// reaches INJECTION_POINT("restartpoint-before-slot-invalidation")
+	// (xlog.c): after the restartpoint's old-segment horizon is known,
+	// before InvalidateObsoleteReplicationSlots and the WAL removal. nil:
+	// none. M0149-0038.
+	BeforeRestartpointSlotInvalidation func()
 }
 
 func (c *CheckpointerConfig) withDefaults() {
@@ -1626,6 +1632,9 @@ func (c *Checkpointer) runRecoveryFlush(ctx context.Context, shutdown bool) erro
 			c.lastCheckpointLSN.Store(rp.EndLSN)
 			c.lastCheckpointStartLSN.Store(rp.StartLSN)
 			c.noteRestartPointDistance(priorRedo, rp.Fields.RedoLSN0)
+			if c.cfg.BeforeRestartpointSlotInvalidation != nil {
+				c.cfg.BeforeRestartpointSlotInvalidation()
+			}
 			if c.retainer != nil {
 				if err := c.retainer.Retain(rp.Fields.RedoLSN0 + 1); err != nil {
 					c.cfg.Logger.Warn("restartpoint wal retention failed", "err", err)

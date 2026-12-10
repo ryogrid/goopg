@@ -425,7 +425,7 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal 
 			{Name: "slot_type", Type: catalog.Type{Name: "text"}},
 			{Name: "datoid", Type: catalog.Type{Name: "oid"}},
 			{Name: "database", Type: catalog.Type{Name: "text"}},
-			{Name: "temporary", Type: catalog.Type{Name: "text"}},
+			{Name: "temporary", Type: catalog.Type{Name: "bool"}}, // M0149-0038: PG types it bool
 			{Name: "active", Type: catalog.Type{Name: "text"}},
 			{Name: "active_pid", Type: catalog.Type{Name: "int4"}},
 			{Name: "xmin", Type: catalog.Type{Name: "text"}},
@@ -480,7 +480,7 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal 
 				string(sl.Kind),
 				datoid,
 				database,
-				"f", // temporary: temp slots deferred
+				boolText(sl.Temporary), // RS_TEMPORARY (synced slots not yet sync-ready; M0149-0038)
 				boolText(sl.Active()),
 				slotActivePID(sl),
 				// xmin: a physical slot's hot_standby_feedback xmin
@@ -496,8 +496,8 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal 
 				slotInactiveSince(sl),
 				slotConflicting(sl),
 				slotInvalidationReason(sl),
-				"f", // failover: goopg has no failover slots
-				"f", // synced: nor slot synchronization
+				boolText(sl.Failover), // M0149-0038
+				boolText(sl.Synced),   // set by the slot sync worker (M0149-0038)
 			})
 		}
 		return out

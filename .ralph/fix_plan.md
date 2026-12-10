@@ -16885,6 +16885,23 @@ verify each at HEAD when the task starts.
     - Open: the second half \(failover slot synced to a standby during a held restartpoint\) needs the slot sync worker
       and the restartpoint\-before\-slot\-invalidation point; ledgered. Inventory row: failed \(port in progress\).
     - Proposed child \(owner to file; guard blocks new M0149 ids\): slot sync worker for 046's second half.
+  - 2026\-12\-10 DONE \(status flip blocked by the lineage guard; see the baton's escalation\). Second half landed.
+    - Selection: every other M0149 TAP task is a detour \(0039: 6 links; 0041; 0055\), held \(0069a, 0006b, 0078g\) or
+      waits on an S2 item \(0056d, 0105\); this task's open half had a 3\-link Path\-to\-TAP: 046 ← failover slots on
+      the primary ← slot sync worker on the standby ← restartpoint\-before\-slot\-invalidation point.
+    - Also on the path: pg\_replication\_slots.temporary was typed text, so the slot sync query's `NOT temporary`
+      failed on a goopg primary.
+    - Landed:
+      - Slot.Failover / Synced / Temporary in PG's state\-file bytes; non\-persistent slots dropped at startup;
+      - failover from SQL, CREATE\_REPLICATION\_SLOT and ALTER\_REPLICATION\_SLOT;
+      - replication/slotsync.go \(launcher, worker, synchronize\_slots, synchronize\_one\_slot, Slots.CreateSynced =
+        reserve\_wal\_for\_local\_slot\);
+      - the restartpoint injection point; the sync\_replication\_slots GUC.
+    - TestPort\_Recovery046CheckpointLogicalSlot, both halves, passes on goopg and PG 18.3, 4/4 full runs. goopg's synced
+      slot ends in PG's state \(restart\_lsn at the restartpoint redo, temporary, synced\). Inventory 046 → port.
+    - Ledgered: no snapbuild consistency check before persisting a synced slot; promotion handling of synced slots;
+      pg\_sync\_replication\_slots\(\); other pg\_replication\_slots column types.
+  Movement: yes — tap 046 first half 1/1, second half not ported → 2/2 assertions \(goopg and PG 18.3\); 046 port
 - [!] **M0149-0039 — port recovery/t/035_standby_logical_decoding.pl** — blocked-on M0149-0037a
   Kind: impl
   Parent: none
