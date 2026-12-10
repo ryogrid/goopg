@@ -1269,6 +1269,10 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	if sc != nil {
 		add := srv.AddRecoveredPrepared
 		sc.onRecoveredPrepared.Store(&add)
+		resolveDB := srv.ResolveRecoveryConflictWithDatabase
+		sc.onDatabaseConflict.Store(&resolveDB)
+		signal := srv.SignalRecoveryConflict
+		sc.onSignalConflict.Store(&signal)
 	}
 	quit.setServer(srv)
 	if quit.Requested() {

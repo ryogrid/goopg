@@ -1,7 +1,9 @@
 package xlog
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -502,5 +504,33 @@ func TestStreamReplayerEndOfWALOnPartialTail(t *testing.T) {
 	cancel()
 	if err := <-runErr; err != nil {
 		t.Fatalf("Run err=%v", err)
+	}
+}
+
+// TestDecodeStandbyLocksRoundTrip: XLOG_STANDBY_LOCK replay reads back the
+// xl_standby_locks EncodeStandbyLockPG writes. M0149-0031a.
+func TestDecodeStandbyLocksRoundTrip(t *testing.T) {
+	locks := []StandbyLock{{Xid: 900, DbOid: 16384, RelOid: 16390}, {Xid: 900, DbOid: 0, RelOid: 1262}}
+	raw, err := EncodeStandbyLockPG(900, locks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	le := binary.LittleEndian
+	mainData := le.AppendUint32(nil, 2)
+	for _, l := range locks {
+		mainData = le.AppendUint32(le.AppendUint32(le.AppendUint32(mainData, l.Xid), l.DbOid), l.RelOid)
+	}
+	if !bytes.Contains(raw, mainData) {
+		t.Fatalf("encoded record %x lacks xl_standby_locks %x", raw, mainData)
+	}
+	got, err := DecodeStandbyLocks(mainData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != locks[0] || got[1] != locks[1] {
+		t.Fatalf("decoded %+v, want %+v", got, locks)
+	}
+	if _, err := DecodeStandbyLocks([]byte{2, 0, 0, 0, 1}); err == nil {
+		t.Fatal("a truncated xl_standby_locks decoded")
 	}
 }

@@ -93,3 +93,45 @@ Following `LockAcquireExtended`'s `log_lock` step (lock.c): a relation AccessExc
 
 All seven sections now pass on the goopg-primary → PG 18.3 standby pairing. The goopg-standby pairings remain at 0/7
 and need slice 2: conflict resolution on a goopg standby.
+
+## Slice 2a (2026-12-10): conflict resolution on a goopg standby — database and lock
+
+A goopg standby replays WAL in a goroutine of the server process, so PG's procsignal to a conflicting backend
+becomes a call into the server's cancel registry.
+
+- **Signal and FATAL.** `cancelEntry.conflictReason` is PG's `RecoveryConflictPendingReasons`.
+  `backendCancelRegistry.signalRecoveryConflict` (`Server.SignalRecoveryConflict`) records the reason, then cancels
+  the backend's connection context.
+  - The serve loop's termination path (`writeTerminationFatal`) then follows `ProcessRecoveryConflictInterrupt` for a
+    session waiting for client input. It sends and logs FATAL "terminating connection due to conflict with recovery"
+    with `errdetail_recovery_conflict`'s DETAIL and the reconnect HINT.
+  - The SQLSTATE is 57P04 for a dropped database, 40001 otherwise.
+  - It counts the conflict (`catalog.ReportRecoveryConflict`, `pgstat_report_recovery_conflict`; a database conflict
+    is not counted).
+- **Counters.** `pg_stat_database_conflicts.confl_*` and `pg_stat_database.conflicts`
+  (`pg_stat_get_db_conflict_all`) read the per-database counters. Replaying the database drop discards them.
+- **Database conflict.** `xlog.DbaseRedoState.ResolveConflictWithDatabase` runs first in `XLOG_DBASE_DROP` replay.
+  It is `Server.ResolveRecoveryConflictWithDatabase`: every backend connected to the database is signalled every
+  10 ms until none remain, with no delay grace, as in `ResolveRecoveryConflictWithDatabase`.
+- **Lock conflict.** `StreamReplayer.SetStandbyLockHooks` covers both directions:
+  - before an `XLOG_STANDBY_LOCK` is applied, each lock goes to `executor.StandbyAcquireAccessExclusiveLock`;
+  - after a commit or abort record, the transaction tree goes to `executor.StandbyReleaseLockTree`.
+  - Each replayed xid holds its locks in `tableLockMgr` (the table standby sessions lock relations in) under its own
+    identity, `1<<31 | xid`.
+  - The wait runs until `GetStandbyLimitTime`: now + `max_standby_streaming_delay`, or forever for -1. Then every
+    session holding a lock on the relation is cancelled with the lock reason, re-signalled every 10 ms until the lock
+    is granted.
+  - Promotion releases every replayed lock (`StandbyReleaseAllLocks`).
+- **LOCK TABLE's tag.** `LOCK TABLE` tagged its relation lock with the catalog's default database (5), not the
+  session's. It never conflicted with a replayed lock, nor with the implicit locks of the session's own scans, which
+  are tagged by the RelFileNode database. It now uses `CurrentDatabaseOid`.
+- **Movement.** Both goopg-standby pairings go from 0/7 to 2/7: lock conflict and database conflict pass. The
+  goopg-primary → PG pairing stays at 7/7.
+- **Not yet (ledger).**
+  - A conflict that interrupts a running statement at top level should end in ERROR (canceling statement), not FATAL.
+  - The limit time counts from the replay start, not the last WAL receipt time.
+  - Archive replay should use `max_standby_archive_delay`.
+  - `log_recovery_conflict_waits` messages are not written.
+  - `RUNNING_XACTS` does not release the locks of transactions no longer running (`StandbyReleaseOldLocks`).
+  - Prepared transactions' replayed locks are not handed over at promotion (`lock_twophase_recover`).
+- **Next.** Snapshot conflict (prune horizon vs. standby snapshots), then buffer pin, tablespace and startup deadlock.

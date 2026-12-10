@@ -1,0 +1,145 @@
+package postmaster
+
+import (
+	"context"
+	"log/slog"
+	"strconv"
+	"time"
+
+	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/utils/errcodes"
+)
+
+// Hot-standby recovery conflicts (standby.c / postgres.c), M0149-0031a.
+//
+// A goopg standby replays WAL in a goroutine of the same process its
+// backends run in, so PG's procsignal (SendProcSignal with a
+// PROCSIG_RECOVERY_CONFLICT_* reason) becomes: record the reason on the
+// backend's cancel entry, then cancel its connection context. The backend's
+// serve loop then reports the conflict the way ProcessRecoveryConflictInterrupt
+// does for a session idle in (or outside) a transaction — FATAL "terminating
+// connection due to conflict with recovery" with the reason's DETAIL — and
+// counts it (pgstat_report_recovery_conflict).
+
+// recoveryConflictDetail is errdetail_recovery_conflict (postgres.c).
+func recoveryConflictDetail(reason catalog.RecoveryConflictReason) string {
+	switch reason {
+	case catalog.RecoveryConflictBufferPin:
+		return "User was holding shared buffer pin for too long."
+	case catalog.RecoveryConflictLock:
+		return "User was holding a relation lock for too long."
+	case catalog.RecoveryConflictTablespace:
+		return "User was or might have been using tablespace that must be dropped."
+	case catalog.RecoveryConflictSnapshot:
+		return "User query might have needed to see row versions that must be removed."
+	case catalog.RecoveryConflictLogicalSlot:
+		return "User was using a logical replication slot that must be invalidated."
+	case catalog.RecoveryConflictStartupDeadlock:
+		return "User transaction caused buffer deadlock with recovery."
+	case catalog.RecoveryConflictDatabase:
+		return "User was connected to a database that must be dropped."
+	}
+	return ""
+}
+
+const (
+	recoveryConflictFatalMsg  = "terminating connection due to conflict with recovery"
+	recoveryConflictFatalHint = "In a moment you should be able to reconnect to the database and repeat your command."
+)
+
+// writeRecoveryConflictFatal is ProcessRecoveryConflictInterrupt's session
+// cancel: the conflict is counted for the backend's database, logged, and
+// sent to the client as FATAL (57P04 for a dropped database, 40001
+// otherwise) with the reason's DETAIL and the reconnect HINT.
+func (s *Server) writeRecoveryConflictFatal(w *libpq.FrameWriter, logger *slog.Logger, reason catalog.RecoveryConflictReason, dbName string) {
+	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && im != nil {
+		catalog.ReportRecoveryConflict(im.DatabaseOid(dbName), reason)
+	}
+	code := errcodes.TRSerializationFailure
+	if reason == catalog.RecoveryConflictDatabase {
+		code = errcodes.DatabaseDropped
+	}
+	detail := recoveryConflictDetail(reason)
+	if logger != nil {
+		logger.Log(context.Background(), xlog.LogLevelFatal, recoveryConflictFatalMsg,
+			"detail", detail, "hint", recoveryConflictFatalHint)
+	}
+	_ = w.WriteErrorResponse([]libpq.ErrorField{
+		{Code: libpq.FieldSeverity, Value: "FATAL"},
+		{Code: libpq.FieldSeverityNonLocal, Value: "FATAL"},
+		{Code: libpq.FieldSQLState, Value: string(code)},
+		{Code: libpq.FieldMessage, Value: recoveryConflictFatalMsg},
+		{Code: libpq.FieldDetail, Value: detail},
+		{Code: libpq.FieldHint, Value: recoveryConflictFatalHint},
+	})
+	_ = w.Flush()
+}
+
+// writeTerminationFatal reports why a backend's connection context ended:
+// a recovery conflict the startup process signalled, else die()'s
+// administrator-command FATAL.
+func (s *Server) writeTerminationFatal(w *libpq.FrameWriter, logger *slog.Logger, entry *cancelEntry, dbName string) {
+	if entry != nil {
+		if reason := catalog.RecoveryConflictReason(entry.conflictReason.Load()); reason != 0 {
+			s.writeRecoveryConflictFatal(w, logger, reason, dbName)
+			return
+		}
+	}
+	s.writeFatal(w, errcodes.AdminShutdown, "terminating connection due to administrator command")
+}
+
+// databaseBackendPIDs lists the backends connected to the database with
+// physical oid dbOid (CountDBBackends' scan of the proc array).
+func (s *Server) databaseBackendPIDs(dbOid uint32) []uint32 {
+	if s.cfg.Activity == nil {
+		return nil
+	}
+	im, _ := s.cfg.Catalog.(*catalog.InMemory)
+	if im == nil {
+		return nil
+	}
+	var out []uint32
+	for _, b := range s.cfg.Activity.Snapshot() {
+		if b.DatName == "" || im.DatabaseOid(b.DatName) != dbOid {
+			continue
+		}
+		pid, err := strconv.ParseUint(b.PID, 10, 32)
+		if err != nil {
+			continue
+		}
+		if s.cancelReg.has(uint32(pid)) {
+			out = append(out, uint32(pid))
+		}
+	}
+	return out
+}
+
+// ResolveRecoveryConflictWithDatabase is standby.c's
+// ResolveRecoveryConflictWithDatabase, run by XLOG_DBASE_DROP replay before
+// the database's files go: every backend connected to the database is
+// forced off (CancelDBBackends with PROCSIG_RECOVERY_CONFLICT_DATABASE), and
+// replay waits until none remain — no max_standby_*_delay grace.
+func (s *Server) ResolveRecoveryConflictWithDatabase(dbOid uint32) {
+	for {
+		pids := s.databaseBackendPIDs(dbOid)
+		if len(pids) == 0 {
+			return
+		}
+		for _, pid := range pids {
+			s.cancelReg.signalRecoveryConflict(pid, catalog.RecoveryConflictDatabase)
+		}
+		// Wait awhile for them to die so that we avoid flooding an
+		// unresponsive backend when system is heavily loaded.
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// SignalRecoveryConflict is SendProcSignal with a
+// PROCSIG_RECOVERY_CONFLICT_* reason (CancelVirtualTransaction): the startup
+// process cancels backend pid, which blocks replay. Returns false when no
+// such backend is registered.
+func (s *Server) SignalRecoveryConflict(pid uint32, reason catalog.RecoveryConflictReason) bool {
+	return s.cancelReg.signalRecoveryConflict(pid, reason)
+}

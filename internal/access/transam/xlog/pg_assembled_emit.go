@@ -1802,6 +1802,25 @@ func EncodeStandbyLockPG(xid uint32, locks []StandbyLock) ([]byte, error) {
 	return framedAssemble(RmgrStandby, xlogStandbyLock, xid, mainData, nil)
 }
 
+// DecodeStandbyLocks parses XLOG_STANDBY_LOCK's xl_standby_locks main data
+// (EncodeStandbyLockPG's inverse). M0149-0031a.
+func DecodeStandbyLocks(mainData []byte) ([]StandbyLock, error) {
+	le := binary.LittleEndian
+	if len(mainData) < 4 {
+		return nil, fmt.Errorf("wal: xl_standby_locks main-data len %d (want >= 4)", len(mainData))
+	}
+	n := int32(le.Uint32(mainData))
+	if n < 0 || len(mainData) < 4+12*int(n) {
+		return nil, fmt.Errorf("wal: xl_standby_locks nlocks %d does not fit main-data len %d", n, len(mainData))
+	}
+	out := make([]StandbyLock, n)
+	for i := range out {
+		b := mainData[4+12*i:]
+		out[i] = StandbyLock{Xid: le.Uint32(b), DbOid: le.Uint32(b[4:]), RelOid: le.Uint32(b[8:])}
+	}
+	return out, nil
+}
+
 // EncodeXLogNextOidPG builds the pre-assembled envelope for an XLOG_NEXTOID
 // record carrying nextOID — the encode sibling of DecodeXLogNextOid.
 //

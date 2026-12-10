@@ -6941,11 +6941,16 @@ func applyDbaseCreate(mgr *storage.Manager, dbOID uint32) error {
 	return nil
 }
 
-// applyDbaseDrop is dbase_redo's XLOG_DBASE_DROP arm (idempotent): the
+// applyDbaseDrop is dbase_redo's XLOG_DBASE_DROP arm (idempotent): in hot
+// standby the database's backends are forced off first
+// (ResolveRecoveryConflictWithDatabase, M0149-0031a), then the
 // database's logical slots are dropped (ReplicationSlotsDropDBSlots) and its
 // directory in each listed tablespace is removed. An empty list removes
 // base/<db_id>. B4.6 Stage 3; slots and tablespaces since M0149-0036.
 func applyDbaseDrop(mgr *storage.Manager, dbOID uint32, spcs ...uint32) error {
+	if st := dbaseRedoState.Load(); st != nil && st.ResolveConflictWithDatabase != nil {
+		st.ResolveConflictWithDatabase(dbOID)
+	}
 	if st := dbaseRedoState.Load(); st != nil && st.DropDBSlots != nil {
 		st.DropDBSlots(dbOID)
 	}

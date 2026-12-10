@@ -61,6 +61,8 @@ type StreamReplayer struct {
 	onRelDropReplay func(rel storage.RelFileNode)
 	onSeqReplay     func(rel storage.RelFileNode) // M0149-0077a
 	catalogDBs      map[uint32]struct{}
+	// standbyLocks: hot-standby AccessExclusiveLock replay (M0149-0031a).
+	standbyLocks StandbyLockHooks
 	// Recovery pause / apply delay (stream_replayer_pause.go). M0149-0013.
 	applyDelay       atomic.Pointer[func() time.Duration]
 	pauseState       atomic.Int32
@@ -175,6 +177,37 @@ func (sr *StreamReplayer) SetStatsDropReplayHook(fn func(items []transam.XactSta
 // M0149-0032c.
 func (sr *StreamReplayer) SetRelDropReplayHook(fn func(rel storage.RelFileNode)) {
 	sr.onRelDropReplay = fn
+}
+
+// StandbyLockHooks are the hot-standby lock replay callbacks (standby.c):
+// Acquire is StandbyAcquireAccessExclusiveLock for each lock of a replayed
+// XLOG_STANDBY_LOCK — it returns once the lock is held, having resolved any
+// conflict with the standby's sessions (ResolveRecoveryConflictWithLock);
+// Release is StandbyReleaseLockTree for a replayed commit or abort.
+// M0149-0031a.
+type StandbyLockHooks struct {
+	Acquire func(ctx context.Context, lock StandbyLock)
+	Release func(xid storage.TransactionID, subxids []storage.TransactionID)
+}
+
+// SetStandbyLockHooks installs the hot-standby lock replay callbacks.
+func (sr *StreamReplayer) SetStandbyLockHooks(h StandbyLockHooks) {
+	sr.standbyLocks = h
+}
+
+// acquireStandbyLocks is standby_redo's XLOG_STANDBY_LOCK arm.
+func (sr *StreamReplayer) acquireStandbyLocks(ctx context.Context, rec Record) {
+	if sr.standbyLocks.Acquire == nil || rec.XLog == nil || rec.XLog.Header.Rmid != RmgrStandby ||
+		rec.XLog.Header.Info&XLRRmgrInfoMask != xlogStandbyLock {
+		return
+	}
+	locks, err := DecodeStandbyLocks(rec.XLog.MainData)
+	if err != nil {
+		return
+	}
+	for _, l := range locks {
+		sr.standbyLocks.Acquire(ctx, l)
+	}
 }
 
 func (sr *StreamReplayer) SetCatalogReplayHook(fn func(dbOid uint32)) {
@@ -325,6 +358,7 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 			return err
 		}
 		sr.dropReplayedRelBuffers(rec)
+		sr.acquireStandbyLocks(ctx, rec)
 		applied, err := ApplyRecord(sr.mgr, rec)
 		if err != nil {
 			return fmt.Errorf("wal: stream replay record lsn[%d,%d]: %w", rec.StartLSN, rec.EndLSN, err)
@@ -361,6 +395,11 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 					sr.onXactReplay(sub, committed)
 				}
 				sr.onXactReplay(xid, committed)
+			}
+			// xact_redo_commit / xact_redo_abort: StandbyReleaseLockTree
+			// once the transaction tree is marked (M0149-0031a).
+			if sr.standbyLocks.Release != nil {
+				sr.standbyLocks.Release(xid, replayedSubxacts(rec))
 			}
 			if finishesPrepared && sr.onPreparedFinish != nil {
 				sr.onPreparedFinish(xid)

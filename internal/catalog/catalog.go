@@ -6223,7 +6223,11 @@ func (c *InMemory) PGStatDatabaseRows() [][]string {
 	// every row's numbackends is already 0, so no special-case is needed.
 	out = append(out, row("0", VirtualNull))
 	for _, n := range c.ListDatabases() {
-		out = append(out, row(c.databaseDisplayOID(n), n))
+		r := row(c.databaseDisplayOID(n), n)
+		// conflicts: pg_stat_get_db_conflict_all — the hot-standby recovery
+		// conflicts counted for this database (M0149-0031a).
+		r[12] = strconv.FormatInt(recoveryConflictsOf(c.DatabaseOid(n)).all(), 10)
+		out = append(out, r)
 	}
 	return out
 }
@@ -6234,12 +6238,11 @@ func (c *InMemory) PGStatDatabaseRows() [][]string {
 // leading shared-objects (datid=0) row — the upstream view has no "SELECT 0,
 // NULL UNION ALL" prefix.
 //
-// Every confl_* counter is a faithful 0. These counters only ever increment on
-// a *standby* when a query is cancelled by a hot-standby recovery conflict
-// (see PgStat_StatDBEntry.conflict_* in pgstat_database.c, bumped only from
-// pgstat_report_recovery_conflict). goopg is a primary with no recovery-
-// conflict accumulator, so — exactly like a real PG 18.3 primary — all five
-// (six with the PG16+ logical-slot column) counters read 0. datid uses the
+// The confl_* counters only ever increment on a *standby* when a backend is
+// cancelled by a hot-standby recovery conflict (PgStat_StatDBEntry.conflict_*
+// in pgstat_database.c, bumped only from pgstat_report_recovery_conflict;
+// goopg's ReportRecoveryConflict, M0149-0031a), so on a primary — exactly
+// like a real PG 18.3 primary — they read 0. datid uses the
 // same catalog.databaseDisplayOID helper as pg_stat_database so the two views
 // join to pg_database.oid byte-for-byte. See
 // docs/design/0122-0003-pg-stat-user-tables.md.
@@ -6258,7 +6261,13 @@ func (c *InMemory) PGStatDatabaseConflictsRows() [][]string {
 	}
 	out := make([][]string, 0, 4)
 	for _, n := range c.ListDatabases() {
-		out = append(out, row(c.databaseDisplayOID(n), n))
+		r := row(c.databaseDisplayOID(n), n)
+		// The standby's recovery-conflict counters (M0149-0031a).
+		cc := recoveryConflictsOf(c.DatabaseOid(n))
+		for i, v := range []int64{cc.tablespace, cc.lock, cc.snapshot, cc.bufferpin, cc.startupDeadlock, cc.logicalslot} {
+			r[2+i] = strconv.FormatInt(v, 10)
+		}
+		out = append(out, r)
 	}
 	return out
 }

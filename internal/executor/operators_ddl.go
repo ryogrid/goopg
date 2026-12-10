@@ -30704,9 +30704,15 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 	if sess == nil {
 		return nil
 	}
-	dbOID := uint32(16384) // default DB OID
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		dbOID = im.DBOID()
+	// The lock tag names the session's database (SET_LOCKTAG_RELATION with
+	// MyDatabaseId), so it conflicts with the AccessExclusiveLock a standby
+	// replays for the same relation (M0149-0031a).
+	dbOID := o.ctx.CurrentDatabaseOid
+	if dbOID == 0 {
+		dbOID = uint32(16384) // default DB OID
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			dbOID = im.DBOID()
+		}
 	}
 	// Resolve search_path schemas for unqualified names.
 	searchSchemas := lockTableSearchSchemas(o.ctx)

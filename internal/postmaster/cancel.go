@@ -3,6 +3,9 @@ package postmaster
 import (
 	"context"
 	"sync"
+	"sync/atomic"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // cancelEntry holds per-connection cancel state: a fixed secretKey
@@ -17,6 +20,10 @@ type cancelEntry struct {
 	// — the engine behind pg_terminate_backend(pid) for a peer backend. nil
 	// until set by the backend goroutine. M0118-0009.
 	terminate context.CancelFunc
+	// conflictReason is the hot-standby recovery conflict the startup
+	// process terminated this backend for (a catalog.RecoveryConflictReason;
+	// 0 = none) — PG's RecoveryConflictPendingReasons. M0149-0031a.
+	conflictReason atomic.Int32
 }
 
 // setTerminate installs fn as the connection-termination function (the
@@ -150,5 +157,34 @@ func (r *backendCancelRegistry) cancelByPID(pid uint32) bool {
 		return false
 	}
 	e.cancelNoSecret()
+	return true
+}
+
+// has reports whether a backend with pid is registered.
+func (r *backendCancelRegistry) has(pid uint32) bool {
+	r.mu.Lock()
+	_, ok := r.entries[pid]
+	r.mu.Unlock()
+	return ok
+}
+
+// signalRecoveryConflict is SendProcSignal with a PROCSIG_RECOVERY_CONFLICT_*
+// reason for a backend that must go: the reason is recorded first, then the
+// connection is terminated, so the backend's FATAL names the conflict.
+// Returns false when pid is not registered. M0149-0031a.
+func (r *backendCancelRegistry) signalRecoveryConflict(pid uint32, reason catalog.RecoveryConflictReason) bool {
+	r.mu.Lock()
+	e, ok := r.entries[pid]
+	r.mu.Unlock()
+	if !ok {
+		return false
+	}
+	e.conflictReason.CompareAndSwap(0, int32(reason))
+	e.mu.Lock()
+	fn := e.terminate
+	e.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 	return true
 }

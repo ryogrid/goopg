@@ -2112,7 +2112,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			if s.immediateStopping.Load() {
 				s.writeQuickdie(w)
 			} else {
-				s.writeFatal(w, errcodes.AdminShutdown, "terminating connection due to administrator command")
+				s.writeTerminationFatal(w, logger, entry, dbName)
 			}
 			return
 		}
@@ -2146,7 +2146,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				if s.immediateStopping.Load() {
 					s.writeQuickdie(w)
 				} else {
-					s.writeFatal(w, errcodes.AdminShutdown, "terminating connection due to administrator command")
+					s.writeTerminationFatal(w, logger, entry, dbName)
 				}
 			}
 			return

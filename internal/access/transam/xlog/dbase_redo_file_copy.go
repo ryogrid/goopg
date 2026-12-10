@@ -26,6 +26,10 @@ type DbaseRedoState struct {
 	// DropDBSlots is ReplicationSlotsDropDBSlots: XLOG_DBASE_DROP replay
 	// drops the database's logical slots. M0149-0036.
 	DropDBSlots func(dbOID uint32)
+	// ResolveConflictWithDatabase is ResolveRecoveryConflictWithDatabase
+	// (standby.c): in hot standby, XLOG_DBASE_DROP replay first forces every
+	// backend connected to the database off. M0149-0031a.
+	ResolveConflictWithDatabase func(dbOID uint32)
 }
 
 var dbaseRedoState atomic.Pointer[DbaseRedoState]

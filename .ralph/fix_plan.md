@@ -16765,6 +16765,13 @@ verify each at HEAD when the task starts.
     - Recovery 001/004/006/008/012/015/016/018/033/036 and subscription 001/007/021 still pass.
     - Next: slice 2, conflict resolution on a goopg standby \(both goopg\-standby pairings at 0/7\).
   Movement: tap 031 goopg\-primary\-pg18\-standby 5/7 → 7/7 sections
+  - 2026\-12\-10 slice 2a: a goopg standby resolves database and lock conflicts.
+    - The startup process's signal records the conflict reason on the backend's cancel entry and terminates it; the backend sends and logs PG's FATAL with DETAIL, HINT and SQLSTATE 57P04 or 40001, and counts the conflict in pg\_stat\_database\_conflicts / pg\_stat\_database.conflicts.
+    - XLOG\_DBASE\_DROP replay forces the database's backends off first.
+    - XLOG\_STANDBY\_LOCK replay takes the AccessExclusiveLock per xid in the session lock table; it cancels holders after max\_standby\_streaming\_delay and releases the lock at the replayed commit or abort, or at promotion.
+    - LOCK TABLE tagged its lock with database 5 instead of the session's database; fixed.
+    - Next: the snapshot conflict \(prune horizon vs standby snapshots\), then buffer pin, tablespace and startup deadlock.
+  Movement: tap 031 all\-goopg 0/7 → 2/7 and pg18\-primary\-goopg\-standby 0/7 → 2/7 sections
 - [x] **M0149-0032 — port recovery/t/030_stats_cleanup_replica.pl**
   Kind: impl
   Parent: none
