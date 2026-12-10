@@ -17714,6 +17714,7 @@ verify each at HEAD when the task starts.
   Likely prerequisites \(verify at start\): aborted-subxact catalog changes invisible to later decoding.
   - Path\-to\-TAP: 019 goopg\-publisher pairings \(count\(c\) 0, want 1\) ← a DROP COLUMN inside a savepoint is not undone by ROLLBACK TO on the publisher, so the transaction's last INSERT loses column c \(1 link\) = M0149\-0105.
   - 2026\-11\-29: port TestPort\_Subscription019StreamSubxactDDLAbort written, gated by GOOPG\_TAP\_019; pg18\-publisher\-goopg\-subscriber PASSES; inventory row `failed`. Blocked on M0149\-0105 \(S2, awaiting owner placement\): the fix is a transactional table rewrite \(PG make\_new\_heap / finish\_heap\_swap\), not a 019 slice.
+  - 2026\-12\-10: M0149\-0105 fixed the publisher side \(after the test's transaction the goopg publisher's table holds rows 1\-4 with c = 4 on row 4, as PG\). Both goopg\-publisher pairings still fail: the subscriber receives row 4 without c \(count\(c\) 0, want 1\), and the all\-goopg pairing then times out catching up. Next link: what the goopg walsender decodes for the final INSERT after ROLLBACK TO s1 \(the RELATION message / tuple descriptor it sends\). Gate reason updated to M0149\-0067.
   Movement: tap 019 pg18-publisher-goopg-subscriber PASS; goopg-publisher pairings not-tried → FAIL at the final count \(M0149-0105\)
 - [ ] **M0149-0068 — port subscription/t/021_twophase.pl**
   Kind: impl
@@ -18700,7 +18701,7 @@ verify each at HEAD when the task starts.
   - Repro \(fresh `goopg init`\): `CREATE TABLE t \(a int PRIMARY KEY\); BEGIN; INSERT INTO t VALUES \(1\); SAVEPOINT s1; INSERT INTO t VALUES \(2\); SAVEPOINT s2; INSERT INTO t VALUES \(3\); RELEASE s2; ROLLBACK TO s1; INSERT INTO t VALUES \(4\); COMMIT; SELECT array\_agg\(a ORDER BY a\) FROM t` → `\{1,3,4\}` \(PG 18.3: `\{1,4\}`, checked on a scratch PG\). The released s2's row survives the rollback of its parent s1.
   - A streaming goopg subscriber already shows PG's `\{1,4\}` for the same transaction \(it discards everything from s1's first change\), so publisher and subscriber diverge.
   - First step: execRollbackTo \(internal/executor/operators\_tx.go\) marks only the savepoint stack's live levels aborted; a RELEASEd child's subxid is no longer on the stack — mark every subxid whose parent chain reaches a rolled\-back level aborted \(PG: RELEASE merges the child into its parent, xact.c CommitSubTransaction → its xid becomes a child of the parent; AbortSubTransaction aborts the children\).
-- [ ] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
+- [x] **M0149-0105 — a rolled\-back DROP COLUMN or ALTER COLUMN TYPE empties the table** \(filed 2026\-11\-29 by M0149\-0067; S2 — data loss\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
   Parent: none
@@ -18709,6 +18710,12 @@ verify each at HEAD when the task starts.
   - Repro \(fresh `goopg init`\): `CREATE TABLE d1 \(a int, c int\); INSERT INTO d1 VALUES \(1,10\),\(2,20\); BEGIN; ALTER TABLE d1 DROP COLUMN c; ROLLBACK; SELECT \* FROM d1` → no rows \(PG 18.3: both rows, column c intact\). Same with `ROLLBACK TO` a savepoint taken before the DROP \(and there the session's column list also stays without c, so later INSERTs silently lose that column — what 019 sees\), and with `ALTER COLUMN TYPE` \(count 0 after ROLLBACK\). A rolled\-back volatile ADD COLUMN keeps its rows.
   - Cause: dropColumn / the ALTER TYPE rewrite \(internal/executor/operators\_ddl.go\) read every row, TruncateRelation the heap and its indexes, and re\-insert under the current \(sub\)xid; nothing undoes it — the old tuples are physically gone, the new ones die with the aborted xid, and tbl.Columns is not restored.
   - First step: rewrite into a new relfilenode as PG does \(cluster.c make\_new\_heap → finish\_heap\_swap; tablecmds.c ATRewriteTable\): give the table \(and its rebuilt indexes\) a fresh relfilenode via Table.RelFileNodeOID, schedule the old files' removal at commit \(dropRelationStorage deferred, as deferTablespaceMove does\), and record full\-ROLLBACK and RecordSavepointUndo undos that restore the old relfilenodes and the column list. PG's DROP COLUMN does not rewrite at all \(attisdropped\) — a later, larger option.
+  - 2026\-12\-10 \(done\): dropColumn and execAlterColumnType record, before the in\-place rewrite, the heap and index before\-images \(the TRUNCATE undo\) and an undo restoring the column list and the indexes DROP COLUMN drops \(recordRewriteUndo\).
+    - Truncate undos now carry their savepoint depth: ROLLBACK TO restores the ones at or above its level \(TRUNCATE inside a rolled\-back savepoint lost its rows too\), ROLLBACK restores all, newest first \(TRUNCATE; INSERT; TRUNCATE; ROLLBACK came back with the INSERT's state\).
+    - RELEASE moves depth\-keyed undos to the parent level, so a later sibling's ROLLBACK TO no longer undoes a released change.
+    - Test: internal/postmaster TestRolledBackTableRewriteKeepsRows \(fails without the fix: empty table, index lost, column gone\).
+    - Not PG's mechanism \(new relfilenode / attisdropped\): deferral ledger 2026\-12\-10 M0149\-0105 row. 019's goopg\-publisher pairings still fail at the final count for a decoding reason \(M0149\-0067 note\).
+    - Regress \(this build\): transactions 257→244 mismatch lines \(inventory not re\-pinned: HEAD not re\-measured, and the coverage doc carries a peer's uncommitted edits\); alter\_table 614, rowtypes 438, foreign\_key 786 unchanged; truncate 2/543 fails identically at HEAD \(filed M0149\-0135\).
 - [ ] **M0149-0106 — a COPY FROM error loses its DETAIL / CONTEXT on the wire** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
   Kind: impl
   Movement: none — client-visible error fields — no plan instrument
@@ -18916,6 +18923,11 @@ verify each at HEAD when the task starts.
     \(namespace.c fetch\_search\_path → AccessTempTableNamespace\), which also sets
     XACT\_FLAGS\_ACCESSEDTEMPNAMESPACE, so the following PREPARE TRANSACTION is refused. Resume: the current\_schema
     builtin and goopg's search\_path handling of `pg_temp`.
+- [ ] **M0149-0135 — regress truncate fails at HEAD: nextval on a dropped sequence loses its LINE / errposition** \(filed 2026\-12\-10 by M0149\-0105; nearby, not worked\)
+  Kind: impl
+  Movement: regress — truncate pass→failed at HEAD ea788a763 \(2/543\)
+  Parent: none
+  - The inventory marks truncate `pass`, but `scripts/pg-regress-runner.sh truncate` fails identically at HEAD ea788a763 \(clean worktree\) and with M0149\-0105: after `DROP TABLE truncate_a`, `SELECT nextval\('truncate_a_id1'\)` reports `relation "truncate_a_id1" does not exist` without PG's `LINE 1: …` / caret. PG raises it from the regclass input inside parse analysis \(parser\_errposition on the string constant, regclassin via coerce\_type\); goopg raises it later, with no position.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

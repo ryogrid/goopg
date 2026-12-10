@@ -30207,15 +30207,10 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		o.ctx.Pool.Unpin(bufSlot)
 	}
 
-	// Phase 2: update the catalog — remove the dropped column and update ordinals.
-	tbl.Columns = append(tbl.Columns[:dropIdx], tbl.Columns[dropIdx+1:]...)
-	for i := range tbl.Columns {
-		tbl.Columns[i].Ordinal = i
-	}
-
-	// Phase 3: drop indexes that reference the dropped column (key or INCLUDE),
-	// then truncate the heap and remaining indexes.
+	// The indexes that reference the dropped column (key or INCLUDE) are
+	// dropped with it.
 	droppedColName := strings.ToLower(act.ColumnName)
+	var droppedIdxs []*catalog.Index
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 		refsDropped := false
 		for _, c := range idx.Columns {
@@ -30233,12 +30228,27 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 			}
 		}
 		if refsDropped {
-			idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-			o.ctx.Pool.InvalidateRel(idxRel)
-			_ = o.ctx.Pool.Manager().TruncateRelation(idxRel)
-			idxName := parser.ObjectName{Schema: idx.Schema, Name: idx.Name}
-			_ = o.ctx.Catalog.DropIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			droppedIdxs = append(droppedIdxs, idx)
 		}
+	}
+	// Before anything changes: ROLLBACK / ROLLBACK TO restore the pages, the
+	// column list and the dropped indexes. M0149-0105.
+	o.recordRewriteUndo(tbl, rel, oldCols, droppedIdxs)
+
+	// Phase 2: update the catalog — remove the dropped column and update ordinals.
+	tbl.Columns = append(tbl.Columns[:dropIdx], tbl.Columns[dropIdx+1:]...)
+	for i := range tbl.Columns {
+		tbl.Columns[i].Ordinal = i
+	}
+
+	// Phase 3: drop the indexes that reference the dropped column, then
+	// truncate the heap and remaining indexes.
+	for _, idx := range droppedIdxs {
+		idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
+		o.ctx.Pool.InvalidateRel(idxRel)
+		_ = o.ctx.Pool.Manager().TruncateRelation(idxRel)
+		idxName := parser.ObjectName{Schema: idx.Schema, Name: idx.Name}
+		_ = o.ctx.Catalog.DropIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	}
 	o.ctx.Pool.InvalidateRel(rel)
 	if terr := o.ctx.Pool.Manager().TruncateRelation(rel); terr != nil {
@@ -30289,6 +30299,45 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		}
 	}
 	return nil
+}
+
+// recordRewriteUndo makes an in-place table rewrite (DROP COLUMN, ALTER
+// COLUMN TYPE) undoable. Both read every row, truncate the heap and its
+// indexes, and re-insert under the current (sub)transaction, so after a
+// ROLLBACK the old tuples were physically gone and the new ones dead: the
+// table came back empty, and its column list stayed changed.
+//
+// PG never loses the old rows: ATRewriteTable writes into a new relfilenode
+// (make_new_heap / finish_heap_swap) whose old file is removed only at
+// commit, and DROP COLUMN only marks the attribute attisdropped. goopg keeps
+// the in-place rewrite and records, before it starts, the before-image of
+// the heap and every index (the TRUNCATE undo, restored by ROLLBACK and by
+// ROLLBACK TO a savepoint taken earlier) and an undo that puts back oldCols
+// and the indexes the rewrite drops. rel zero records only the column undo
+// (a rewrite with no rows to move). M0149-0105.
+func (o *ddlOp) recordRewriteUndo(tbl *catalog.Table, rel storage.RelFileNode, oldCols []catalog.Column, droppedIdxs []*catalog.Index) {
+	sess, ok := o.ctx.Session.(*BasicSession)
+	if !ok || !sess.TracksDDLUndo() {
+		return
+	}
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if o.ctx.Pool != nil && rel != (storage.RelFileNode{}) {
+		entry := TruncateUndoEntry{Heap: snapshotRelPages(o.ctx, rel)}
+		for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOid) {
+			entry.Indexes = append(entry.Indexes, snapshotRelPages(o.ctx, o.ctx.Catalog.IndexRelFileNode(idx)))
+		}
+		sess.RecordTruncate(entry)
+	}
+	cols := append([]catalog.Column(nil), oldCols...)
+	im, _ := o.ctx.Catalog.(*catalog.InMemory)
+	sess.RecordSavepointUndo(func() {
+		tbl.Columns = cols
+		if im != nil {
+			for _, idx := range droppedIdxs {
+				im.RestoreIndex(idx, dbOid)
+			}
+		}
+	})
 }
 
 // canAssignCast is the static assignment-coercibility gate for ALTER TYPE
@@ -30467,6 +30516,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 
 	// If the table is empty, just update the catalog — nothing to rewrite.
 	if nBlocks == 0 {
+		o.recordRewriteUndo(tbl, storage.RelFileNode{}, tbl.Columns, nil)
 		tbl.Columns[colIdx].Type = newCatalogType
 		tbl.Columns[colIdx].DeclaredTypeName = newDeclaredType
 		return nil
@@ -30588,6 +30638,10 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	if convErr != nil {
 		return convErr
 	}
+
+	// Before anything changes: ROLLBACK / ROLLBACK TO restore the pages and
+	// the column type. M0149-0105.
+	o.recordRewriteUndo(tbl, rel, oldCols, nil)
 
 	// Phase 2: update the catalog column type.
 	tbl.Columns[colIdx].Type = newCatalogType

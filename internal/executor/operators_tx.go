@@ -393,7 +393,9 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 		rollbackDDLCreate(ctx, entry)
 	}
 	if ctx.Pool != nil {
-		for _, entry := range sess.TakePendingTruncates() {
+		// Newest first: a later snapshot of the same relation holds the
+		// rolled-back state an earlier one restores past. M0149-0105.
+		for _, entry := range sess.TakePendingTruncatesToDepth(0) {
 			restoreTruncateUndo(ctx, entry)
 		}
 	}
@@ -657,6 +659,13 @@ func (o *transactionOp) execRollbackTo() error {
 	// savepoint. Their storage was only scheduled for removal under the
 	// now-aborted sub-XID, so it is kept (dropRelationStorage). M0097-0023.
 	newDepth := sess.SavepointDepth()
+	// TRUNCATE and the table rewrites (DROP COLUMN, ALTER COLUMN TYPE) made
+	// inside the rolled-back savepoint get their pages back. M0149-0105.
+	if o.ctx.Pool != nil {
+		for _, entry := range sess.TakePendingTruncatesToDepth(newDepth) {
+			restoreTruncateUndo(o.ctx, entry)
+		}
+	}
 	sess.RunSavepointUndosToDepth(newDepth)
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 		dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)

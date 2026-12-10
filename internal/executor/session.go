@@ -234,6 +234,11 @@ type relPageSnapshot struct {
 type TruncateUndoEntry struct {
 	Heap    relPageSnapshot
 	Indexes []relPageSnapshot
+	// Depth is the savepoint depth the truncate or rewrite ran at
+	// (RecordTruncate sets it): ROLLBACK TO restores the entries at or above
+	// its level, ROLLBACK all of them, RELEASE moves them to the parent's.
+	// M0149-0105.
+	Depth int
 }
 
 // SeqRestoreEntry records the pre-restart sequence counter for rollback.
@@ -821,6 +826,17 @@ func (s *BasicSession) ReleaseSavepoint(name string) ([]*transam.SubTransactionS
 	if err != nil {
 		return nil, err
 	}
+	// A released subtransaction's changes belong to its parent: their undos
+	// move to the parent's level, so only a rollback of an enclosing
+	// savepoint (or ROLLBACK) runs them — not a ROLLBACK TO a later sibling
+	// savepoint at the same depth. M0149-0105.
+	depth := s.SavepointDepth()
+	for i := range s.savepointUndos {
+		s.savepointUndos[i].depth = min(s.savepointUndos[i].depth, depth)
+	}
+	for i := range s.pendingTruncates {
+		s.pendingTruncates[i].Depth = min(s.pendingTruncates[i].Depth, depth)
+	}
 	top := s.subxactStack.Top()
 	if top != nil {
 		s.currentSubXid = top.SubXid
@@ -946,7 +962,27 @@ func (s *BasicSession) TakePendingDropConstraintUndos() []DropConstraintUndoEntr
 // RecordTruncate saves the before-image of a table (heap + indexes) so
 // ROLLBACK can restore them. Must be called BEFORE the physical truncation.
 func (s *BasicSession) RecordTruncate(e TruncateUndoEntry) {
+	e.Depth = s.SavepointDepth()
 	s.pendingTruncates = append(s.pendingTruncates, e)
+}
+
+// TakePendingTruncatesToDepth returns, newest first, and forgets the
+// truncate undo entries recorded at savepoint depth >= depth (ROLLBACK TO).
+// M0149-0105.
+func (s *BasicSession) TakePendingTruncatesToDepth(depth int) []TruncateUndoEntry {
+	var keep, run []TruncateUndoEntry
+	for _, e := range s.pendingTruncates {
+		if e.Depth >= depth {
+			run = append(run, e)
+		} else {
+			keep = append(keep, e)
+		}
+	}
+	s.pendingTruncates = keep
+	for i, j := 0, len(run)-1; i < j; i, j = i+1, j-1 {
+		run[i], run[j] = run[j], run[i]
+	}
+	return run
 }
 
 // TakePendingTruncates returns and clears the queued truncate undo entries.
