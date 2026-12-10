@@ -9,6 +9,13 @@ on M0148 is parked `[!] blocked-on M0148 (held)`; if every open M0149 task is
 a detour or owner-held, the loop reports BLOCKED instead of entering M0148.
 **M0149 tasks and all their descendants inherit item-10 rank — the S7
 correctness-only carve-out does not demote them.**
+**Owner decisions 2026-12-10:** the S2 critical batch (`0120`, `0056d`,
+`0105`, `0009a`) is placed at banner item 0 and selected first; `0009a` is
+re-parented to `none`; `040` is split into `0072a`..`0072f` by test section;
+the `0006b` stats-sidecar waiver is lifted; a TAP port whose blockers are
+fixable code defects is selectable even when the chain is longer than 3
+links, while M0148 / owner-held / milestone-completion blockers keep it
+parked. The `frozen_prefixes()` banner-prose bug is fixed.
 **Coverage authority:** `docs/test-port/postgres-oracle-target-inventory.csv`
 (suites `recovery-tap`, `subscription-tap`)
 **Readable roll-up:** `docs/test-port/upstream-tap-coverage.md`
@@ -211,6 +218,8 @@ heterogeneous precedents: `e2e_failover_goopg_to_pg_test.go`,
    `.ralph/fix_plan.md`, in ascending natural ID order, each `Kind: impl`,
    `Parent: none`; plus one re-port task per shortcut port,
    `M0149-0075` … `M0149-0083` (see "Re-port of the nine shortcut ports").
+   The owner may split a large port into section children (`0072a`..`0072f`
+   for 040); the parent returns for close-out once all children are `[x]`.
 2. **Start of a task.** Read the `.pl` end to end and the PG 18.3 code it
    exercises; verify the entry's "Likely prerequisites" hint at HEAD (it is
    a filing-time hint, not a finding); run whatever of the test is already

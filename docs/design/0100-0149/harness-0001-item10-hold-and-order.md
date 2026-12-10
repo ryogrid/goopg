@@ -1,7 +1,7 @@
 # Harness: item-10 hold and fix_plan task order
 
 Status: accepted
-Date: 2026-12-09
+Date: 2026-12-09 (amended 2026-12-10)
 Supersedes: none
 
 ## Owner decisions
@@ -44,6 +44,30 @@ plan-file discipline:
    `Skip-rationale:`, and not selected. The loop never selects a task on the
    assumption that its blocker will be removed.
 
+## 2026-12-10 owner decisions
+
+- **S2 critical batch at banner item 0.** `M0149-0120`, `M0149-0056d`,
+  `M0149-0105` and `M0149-0009a` are selected first, in that order. They are
+  correctness/durability fixes, not TAP ports; the M0149 anti-detour scan does
+  not gate them.
+- **`M0149-0009a` re-parented.** `Parent: none`; `M0149-0009` (008) becomes
+  selectable after it closes.
+- **`M0149-0072` split.** 040 is split into `0072a`..`0072f` by test section;
+  the parent returns for its close-out run once all children are `[x]`.
+- **`M0149-0006b` waiver lifted.** The `M0125-0029` waiver is lifted; the
+  stats-sidecar `9410` relocation is selectable under `M0149-0006`.
+- **TAP-port unblocking.** A chain of fixable code defects longer than 3 links
+  is not a detour for a TAP port: select the first such port in file order
+  (the port or its first blocker child). A link that is M0148, an
+  owner-held/frozen task, or another milestone's completion is a detour and
+  parks the port. The "found nearby" / "not a proven <test> blocker" /
+  "not a TAP prerequisite" / regress-only cases remain detours.
+- **Lineage-guard fix.** `frozen_prefixes()` now reads only lines that START
+  with `FROZEN-PREFIXES:`, so banner prose mentioning the token no longer
+  freezes M0149. `scripts/ralph-lineage-guard-test.py` covers the prose case.
+- **P0-E8 banner.** The stale `P0-E8 OPEN` line is replaced by the discharged
+  note; P0-E8 is `[x]` in the task list.
+
 ## Implementation
 
 - `.ralph/fix_plan.md`: the banner carries the M0148 hold, the S9 item-10
@@ -52,6 +76,11 @@ plan-file discipline:
   No family is listed under `QUEUE-ORDER-FAMILIES:`. The old 2026-10-29 and
   2026-11-15 OWNER DECISION blocks carry a 2026-12-09 SUPERSEDED note. The
   M0148 and M0149 section rank notes say HELD / active item-10 respectively.
+  Item 0 now carries the S2 critical batch and the P0-E8 discharge note;
+  `M0149-0009a` is `Parent: none`; `M0149-0006b` is `[ ]`; `M0149-0072` is
+  `[ ]` with children `0072a`..`0072f`.
+- `scripts/ralph-lineage-guard.py`: `frozen_prefixes()` parses only directive
+  lines; the self-test adds the banner-prose regression case.
 - `scripts/ralph-fix-plan-order-guard.py`: `--check` reports out-of-order task
   blocks; `--sort` rewrites the file atomically. It handles escaped ids
   (`M0146\-0010a`), multi-line titles, `[X]` status, nested child blocks and
@@ -88,7 +117,9 @@ plan-file discipline:
   passes; an adversarial swap fixture is rejected with a line number.
 - `python3 scripts/ralph-lineage-guard.py` passes. With the new file as the
   baseline, flipping an M0148 task or adding a new M0148 child is rejected by
-  Rule C (`frozen prefix M0148`).
+  Rule C (`frozen prefix M0148`). `frozen_prefixes()` returns only `M0148` on
+  the real banner, and `python3 scripts/ralph-lineage-guard-test.py` reports
+  89 passed, including the banner-prose regression case.
 - The running Ralph loop was stopped before the final edit. The commit is a
   seven-path pathspec commit; it excludes the loop's already-staged WIP
   (`ci/logs/*`, `internal/*`, `scripts/s9-census-due.sh`).

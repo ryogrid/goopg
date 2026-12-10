@@ -221,6 +221,7 @@ def _fields(cur, ln, n, inline):
 
 
 FROZEN_PREFIXES_TOKEN = "FROZEN-PREFIXES:"
+FROZEN_PREFIXES_RE = re.compile(r"^\s*FROZEN-PREFIXES:\s*(.*)$")
 LINEAGE_BASELINE_TOKEN = "LINEAGE-BASELINE:"
 FILEABLE_ROOTS_TOKEN = "FILEABLE-ROOTS:"
 BANNER_HEADING = "## Current Priority"
@@ -241,13 +242,18 @@ def banner_lines(text):
 
 
 def frozen_prefixes(text):
-    """Id prefixes from `FROZEN-PREFIXES: A B C` lines in the banner."""
+    """Id prefixes from `FROZEN-PREFIXES: A B C` directive lines in the banner.
+
+    Only lines that START with the directive are read.  Banner prose that
+    merely mentions the token (e.g. "`FROZEN-PREFIXES:` below. An M0149
+    task ...") must not turn its words into frozen prefixes.
+    """
     out = []
     for ln in banner_lines(text):
-        i = ln.find(FROZEN_PREFIXES_TOKEN)
-        if i < 0:
+        m = FROZEN_PREFIXES_RE.match(ln)
+        if not m:
             continue
-        for tok in ln[i + len(FROZEN_PREFIXES_TOKEN):].split():
+        for tok in m.group(1).split():
             tok = tok.strip("`*,;.").replace("\\", "")
             if tok:
                 out.append(tok)

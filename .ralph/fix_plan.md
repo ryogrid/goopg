@@ -236,13 +236,17 @@ it to hold the lineage.)
   overrides file order; otherwise file order is the tie-breaker and the
   depth-first order.
 
-0. **P0 — incident recovery.** P0-E4..E7 DISCHARGED `[x]`
-   (2026-09-18; archive `completed_fix_plan_013.md`).
-   **P0-E8 OPEN — owner placement 2026-10-19 (S2): select FIRST.**
-   Concurrent sessions intermittently fail to resolve a CTE name
-   (`relation "x" does not exist` on a valid `WITH x AS (...) SELECT ...
-   FROM x`), wrong-error class; entry under M-NIGHTLY "Manually
-   discovered".
+0. **P0 — incident recovery / S2 critical batch.** P0-E4..E8
+   DISCHARGED `[x]` (2026-09-18; archive `completed_fix_plan_013.md`).
+   **S2 owner placement 2026-12-10 — select FIRST, in this order:**
+   1. `M0149-0120` — clean-shutdown "early end of WAL" (critical durability).
+   2. `M0149-0056d` — apply-worker origin progress / update_missing (wrong
+      results).
+   3. `M0149-0105` — rolled-back DROP COLUMN / ALTER TYPE data loss.
+   4. `M0149-0009a` — standby read-only violation (re-parented to `none`).
+   These four are selected directly at item 0, before M-NIGHTLY and M0149.
+   They are correctness/durability fixes, not TAP ports; the M0149
+   anti-detour scan does not gate them.
    `.ralph/gate-exceptions.md` stays empty — a blocked TPC-H gate is a
    failed gate (AGENT.md G1).
 1. **Regressions found by P0-E7: DISCHARGED** (drained; archive 013).
@@ -343,10 +347,16 @@ it to hold the lineage.)
     `Kind: impl` child, the loop writes in working_set `Path-to-TAP:` one
     line `<TAP test> ← <blocker> ← … ← <task>` and checks each arrow is a
     *proven requirement* (a failing TAP assertion or PG-node crash that names
-    it), not "same family" or "found while fixing". If the chain is longer
-    than 3 links, or any arrow is only "found by", the task is a DETOUR:
-    do not select it, record it in `Skip-rationale:` as `detour`, and take the
-    next M0149 task in file order. Every loop's status block states which
+    it), not "same family" or "found while fixing". **Owner decision
+    2026-12-10 — TAP-port unblocking:** a chain of fixable code defects
+    longer than 3 links is NOT a detour for a TAP port; select the first
+    such TAP port in file order (the port or its first blocker child). A
+    link that is M0148, an owner-held/frozen task, or another milestone's
+    completion IS a detour: park the port. Also a detour: any arrow that is
+    only "found by", and the "found nearby"/"not a proven <test>
+    blocker"/"not a TAP prerequisite"/regress-only cases above. For a
+    detour, record it in `Skip-rationale:` as `detour` and take the next
+    M0149 task in file order. Every loop's status block states which
     TAP assertion count (`a/n`) the work moved; `Movement: none` twice in a
     row on one lineage = stop that lineage (park `[!]`, like M0149-0001g).
     The parked roots M0149-0001h / -0001i / -0001l (and with them h1, h1a and
@@ -11724,6 +11734,9 @@ selection order.
 HELD (owner decision 2026-12-09) and is not selectable; M0149 remains the
 active item-10 milestone. M0149 tasks and all their descendants inherit
 item-10 rank — the S7 correctness-only carve-out does not demote them.
+**Item-0 exception:** the four S2 tasks named at banner item 0
+\(`M0149-0120`, `M0149-0056d`, `M0149-0105`, `M0149-0009a`\) are explicitly
+placed there and selected before M0149; they do not take item-10 rank.
 **Queue order:** top-level tasks are in ascending natural ID order; a child
 whose id does not extend its parent is placed immediately after that parent.
 The tier list in `docs/milestones/0149-replication-tap-port.md` is the
@@ -15883,9 +15896,11 @@ verify each at HEAD when the task starts.
     Not a proven 018 blocker; do not self-select under the anti-detour rule unless a TAP assertion needs it.
     - RemoveTempRelations at backend exit \(namespace.c\); non\-btree index AMs and temp sequences via
       Pool.SetRelTemp; pg\_relation\_filepath for shared catalogs \(global/<n>, relpath.c\).
-  - [!] **M0149-0006b — relocate the goopg relation\-stats sidecar 9410 out of base/<db>**
-    Kind: impl \(owner\-gated: owner waiver M0125-0029 placed it there\)
+  - [ ] **M0149-0006b — relocate the goopg relation\-stats sidecar 9410 out of base/<db>**
+    Kind: impl
     Parent: M0149-0006
+    - 2026-12-10 owner decision: the M0125-0029 waiver is lifted; this task
+      is selectable under M0149-0006 and relocates the sidecar out of base/<db>.
     Proven by: 018 check\_orphan\_relfilenodes lists `base/5/9410` \(no pg\_class row\) at both wal\_levels.
     - Also found and fixed on the way, because the path above required them:
       - data rolled back to a savepoint came back after a crash;
@@ -15962,7 +15977,9 @@ verify each at HEAD when the task starts.
   Likely prerequisites \(verify at start\): PG-format FSM fork + FPIs, FSM/VM truncation in `XLOG_SMGR_TRUNCATE` replay, promotion of a streaming standby. Overlap: VACUUM tail truncation emitting no `XLOG_SMGR_TRUNCATE` is the M0122-0009c finding \(deferral ledger 2026-10-13; no fix\_plan entry exists at filing — reference it if filed, else file it here\).
 - [ ] **M0149-0009a — a standby in recovery must be read-only: every transaction during recovery raises 25006 on writes** \(filed 2026-11-15 by the owner session; S2 — divergent data on a standby\)
   Kind: impl
-  Parent: M0149-0009
+  Parent: none
+  - 2026-12-10 owner placement: re-parented to `none` and placed in the
+    banner item-0 S2 batch. 0009 (008) becomes selectable after this closes.
   - Found while verifying the 2026-11-15 promote-file rename \(`promote.signal` → PG's `promote`\): on a goopg
     streaming standby with `pg_is_in_recovery()` = `t`, `CREATE TABLE zz\_sb \(x int\)` and
     `INSERT INTO zz\_sb VALUES \(1\)` both succeed, `SELECT count\(\*\)` returns 1, and `txid\_current\(\)` assigns
@@ -17801,11 +17818,44 @@ verify each at HEAD when the task starts.
     - Tests: TestApplyWorkerSkipTransaction, TestConflictKeyExistsDetailOrigins, TestAlterSubscriptionSkipAndDisableOnError, TestParseAlterSubscriptionSkip.
   - 2026\-11\-30: stability evidence added after the close: 3/3 consecutive runs on all three pairings at 1d9fec30b.
   Movement: yes — tap 029 all three pairings PASS \(un\-gated\); regress subscription 162→121
-- [!] **M0149-0072 — port recovery/t/040_standby_failover_slots_sync.pl** — blocked-on M0149-0035a
+- [ ] **M0149-0072 — port recovery/t/040_standby_failover_slots_sync.pl**
   Kind: impl
   Parent: none
+  - 2026-12-10 owner split: 0035a and the slot sync worker landed; the port
+    is split into 0072a..0072f by test section. The parent returns for its
+    close-out run once all children are `[x]`.
   Upstream: `postgres/src/test/recovery/t/040_standby_failover_slots_sync.pl` — failover slots synced to a standby and used after promotion.
   Likely prerequisites \(verify at start\): `failover` slots + `ALTER_REPLICATION_SLOT`, slotsync worker \(`sync_replication_slots`, `synchronized_standby_slots`\), `pg_sync_replication_slots()`, subscriber switching to the promoted standby. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034.
+- [ ] **M0149-0072a — failover slot flag on subscription create/alter; enabled-subscription restriction**
+  Kind: impl
+  Parent: M0149-0072
+  Upstream: 040 lines 11-107: create a failover subscription; the publisher's slot gets `failover`; ALTER SUBSCRIPTION SET (failover) toggles it; an enabled subscription refuses the change.
+  - Path-to-TAP: 040 failover-flag section ← the slot's `failover` property and the enabled-subscription ALTER restriction (fixable code links; owner 2026-12-10).
+- [ ] **M0149-0072b — pg_sync_replication_slots() non-standby refusal; multi-plugin sync; synced flag and inactive_since**
+  Kind: impl
+  Parent: M0149-0072
+  Upstream: 040 lines 108-211: pg_sync_replication_slots() refuses a non-standby; pgoutput and test_decoding failover slots sync to a standby; the synced flag and the synced slot's own inactive_since.
+  - Path-to-TAP: 040 slot-sync section ← the SQL sync function, the synced-slot flag/inactive_since, and multi-plugin slot creation (fixable code links; owner 2026-12-10).
+- [ ] **M0149-0072c — synced-slot drop and invalidated re-create; protections; dbname and cascading-standby checks**
+  Kind: impl
+  Parent: M0149-0072
+  Upstream: 040 lines 212-388: a synced slot is dropped when its remote slot is dropped; an invalidated synced slot is dropped and re-created by pg_sync_replication_slots(); a synced slot cannot be decoded, altered or dropped; the function requires dbname and refuses a cascading standby.
+  - Path-to-TAP: 040 invalidation/protection section ← the synced-slot lifecycle and the SQL-function guards (fixable code links; owner 2026-12-10).
+- [ ] **M0149-0072d — snapbuild/consistent-snapshot sync; malicious slot-name protection; slot-sync worker GUC validation and confirmed_flush_lsn**
+  Kind: impl
+  Parent: M0149-0072
+  Upstream: 040 lines 389-595: a snapbuild slot's consistent point reaches the standby; a malicious slot name is rejected; the slot sync worker exits on invalid GUCs and restarts on reload; confirmed_flush_lsn is synced.
+  - Path-to-TAP: 040 snapbuild/slot-sync-worker section ← the consistent-snapshot sync, slot-name validation and the worker's GUC/restart handling (fixable code links; owner 2026-12-10).
+- [ ] **M0149-0072e — synchronized_standby_slots waits**
+  Kind: impl
+  Parent: M0149-0072
+  Upstream: 040 lines 596-838: the primary waits for a synchronized standby's slot before removing WAL; the log warning and the wait are asserted.
+  - Path-to-TAP: 040 synchronized-standby-waits section ← the WAL-removal wait on synchronized_standby_slots (fixable code links; owner 2026-12-10).
+- [ ] **M0149-0072f — two_phase sync, promotion, synced-slot retention, prepared transaction and subscriber switchover**
+  Kind: impl
+  Parent: M0149-0072
+  Upstream: 040 lines 839-end: a subscription's two_phase setting is synced to the standby; the standby is promoted; the synced slot is retained on the new primary; the prepared transaction and the data reach the subscriber; the subscriber switches to the promoted standby.
+  - Path-to-TAP: 040 promotion/switchover section ← two_phase sync, promotion and synced-slot retention, then the subscriber switchover (fixable code links; owner 2026-12-10).
 - [ ] **M0149-0073 — port subscription/t/100_bugs.pl**
   Kind: impl
   Parent: none
