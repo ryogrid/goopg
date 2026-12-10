@@ -1,6 +1,7 @@
 package xlog
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 
@@ -75,6 +76,13 @@ type XactParsed struct {
 	// PREPARED record finishes (XACT_XINFO_HAS_TWOPHASE, xl_xact_twophase),
 	// or 0. M0149-0012.
 	TwophaseXid uint32
+	// HasOrigin, OriginLSN and OriginTimestamp are xl_xact_origin
+	// (XACT_XINFO_HAS_ORIGIN): the remote transaction an apply worker's
+	// commit or abort finished. Redo moves the record's origin to OriginLSN.
+	// M0149-0056d.
+	HasOrigin       bool
+	OriginLSN       uint64
+	OriginTimestamp int64
 }
 
 // XactRelFileLocator is a RelFileLocator as an xact record carries it.
@@ -200,12 +208,30 @@ func ParseXactRecord(info uint8, mainData []byte) (XactParsed, error) {
 			return out, fmt.Errorf("wal: xact record xinfo has TWOPHASE but only %d bytes remain", len(data))
 		}
 		out.TwophaseXid = binary.LittleEndian.Uint32(data[:4])
+		data = data[4:]
+		if out.Xinfo&xactXinfoHasGID != 0 {
+			nul := bytes.IndexByte(data, 0)
+			if nul < 0 {
+				return out, fmt.Errorf("wal: xact record xinfo has GID but no terminator in %d bytes", len(data))
+			}
+			data = data[nul+1:]
+		}
+	}
+	// No alignment is guaranteed from here on (ParseCommitRecord).
+	if out.Xinfo&xactXinfoHasOrigin != 0 {
+		if len(data) < 16 {
+			return out, fmt.Errorf("wal: xact record xinfo has ORIGIN but only %d bytes remain", len(data))
+		}
+		out.HasOrigin = true
+		out.OriginLSN = binary.LittleEndian.Uint64(data[0:8])
+		out.OriginTimestamp = int64(binary.LittleEndian.Uint64(data[8:16]))
 	}
 	return out, nil
 }
 
 const (
 	xactXinfoHasTwophase     = 1 << 4 // XACT_XINFO_HAS_TWOPHASE
+	xactXinfoHasGID          = 1 << 7 // XACT_XINFO_HAS_GID
 	xactXinfoHasDroppedStats = 1 << 8 // XACT_XINFO_HAS_DROPPED_STATS
 	sizeOfXactStatsItem      = 16     // sizeof(xl_xact_stats_item)
 	sizeOfSharedInvalMsg     = 16     // sizeof(SharedInvalidationMessage)

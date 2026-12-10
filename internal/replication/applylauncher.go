@@ -427,8 +427,19 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	if slotName == "" {
 		slotName = sub.Name
 	}
+	// run_apply_worker: origin_startpos = replorigin_session_get_progress —
+	// streaming starts after the last remote transaction this subscriber
+	// applied, so a restarted worker (after an apply error or a crash) does
+	// not apply it again. An origin with no progress yet falls back to a
+	// slot of the same name on this node (a subscription to itself).
+	// M0149-0056d.
 	var startLSN uint64
-	if cfg.Slots != nil {
+	if cfg.TxnMgr != nil {
+		if remote, ok := cfg.TxnMgr.ReplOriginProgress(executor.ReplOriginID(sub.OID)); ok {
+			startLSN = remote
+		}
+	}
+	if startLSN == 0 && cfg.Slots != nil {
 		if slot, err := cfg.Slots.Get(slotName); err == nil {
 			startLSN = slot.ConfirmedFlushLSN
 		}

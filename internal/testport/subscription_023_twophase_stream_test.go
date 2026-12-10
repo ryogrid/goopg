@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -42,16 +41,6 @@ func TestPort_Subscription023TwoPhaseStream(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "pg18-publisher-goopg-subscriber" && os.Getenv("GOOPG_TAP_023") == "" {
-				// After both nodes crash the PG publisher resends the
-				// already-prepared streamed transaction from its lazily
-				// saved slot position (PG's subscriber starts past it from
-				// its replication origin's remote_lsn); the goopg subscriber
-				// re-applies its inserts, which wait on the recovered
-				// prepared transaction's keys, and the walsender times out
-				// (M0149-0056d). Set GOOPG_TAP_023=1 to run.
-				t.Skip("blocked on M0149-0056d (replication origin progress); set GOOPG_TAP_023=1 to run")
-			}
 			runSubscriptionTwoPhaseStream(t, tc.pub(t, "publisher"), tc.sub(t, "subscriber"))
 		})
 	}

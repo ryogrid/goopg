@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -44,6 +45,11 @@ type TwoPhaseState struct {
 	Subxacts   []storage.TransactionID
 	CommitRels []storage.RelFileNode // dropped if the transaction commits
 	AbortRels  []storage.RelFileNode // dropped if it aborts (relations it created)
+	// OriginLSN and OriginTimestamp are the header's origin_lsn and
+	// origin_timestamp: the remote prepare an apply worker's transaction
+	// finished (replorigin_session_origin_lsn), else 0. M0149-0056d.
+	OriginLSN       uint64
+	OriginTimestamp int64
 }
 
 func maxAlign8(n int) int { return (n + 7) &^ 7 }
@@ -95,7 +101,8 @@ func EncodeTwoPhaseState(st TwoPhaseState) []byte {
 	le.PutUint32(hdr[36:], uint32(int32(len(st.AbortRels))))
 	// ncommitstats, nabortstats, ninvalmsgs = 0; initfileinval = false.
 	le.PutUint16(hdr[54:], uint16(len(gid)))
-	// origin_lsn, origin_timestamp = 0 (no replication origin).
+	le.PutUint64(hdr[56:], st.OriginLSN)
+	le.PutUint64(hdr[64:], uint64(st.OriginTimestamp))
 
 	buf := appendAligned(nil, hdr)
 	buf = appendAligned(buf, gid)
@@ -130,6 +137,10 @@ type ParsedTwoPhaseState struct {
 	CommitRels []XactRelFileLocator
 	AbortRels  []XactRelFileLocator
 	TotalLen   uint32
+	// OriginLSN and OriginTimestamp are the header's origin fields
+	// (PrepareRedoAdd advances the record's origin to OriginLSN).
+	OriginLSN       uint64
+	OriginTimestamp int64
 }
 
 // ParseTwoPhaseState decodes a two-phase state buffer — an XLOG_XACT_PREPARE
@@ -157,6 +168,8 @@ func ParseTwoPhaseState(buf []byte) (ParsedTwoPhaseState, error) {
 	nabortStats := int(int32(le.Uint32(buf[44:])))
 	ninval := int(int32(le.Uint32(buf[48:])))
 	gidlen := int(le.Uint16(buf[54:]))
+	out.OriginLSN = le.Uint64(buf[56:])
+	out.OriginTimestamp = int64(le.Uint64(buf[64:]))
 	if nsub < 0 || ncommit < 0 || nabort < 0 || ncommitStats < 0 || nabortStats < 0 || ninval < 0 {
 		return out, fmt.Errorf("wal: two-phase state has a negative count")
 	}
@@ -213,7 +226,23 @@ func ParseTwoPhaseState(buf []byte) (ParsedTwoPhaseState, error) {
 // state buffer. The header xid is the prepared transaction's own: PREPARE
 // TRANSACTION writes it as that transaction.
 func EncodeXactPreparePG(xid storage.TransactionID, state []byte) ([]byte, error) {
-	return framedAssemble(RmgrXact, xlogXactPrepare, uint32(xid), state, nil)
+	return EncodeXactPreparePGWithOrigin(xid, state, 0)
+}
+
+// EncodeXactPreparePGWithOrigin is EncodeXactPreparePG for an apply
+// worker's transaction: EndPrepare sets XLOG_INCLUDE_ORIGIN, so the record
+// names the session's replication origin, which PrepareRedoAdd advances.
+// origin 0 writes no origin. M0149-0056d.
+func EncodeXactPreparePGWithOrigin(xid storage.TransactionID, state []byte, origin uint16) ([]byte, error) {
+	if origin == 0 {
+		return framedAssemble(RmgrXact, xlogXactPrepare, uint32(xid), state, nil)
+	}
+	var env [pgAssembledEnvelopeHeader]byte
+	env[0] = pgAssembledMarker
+	env[1] = byte(RmgrXact)
+	env[2] = xlogXactPrepare
+	binary.LittleEndian.PutUint32(env[3:7], uint32(xid))
+	return assembleXLogRecordOriginInto(env[:], state, nil, origin)
 }
 
 // EncodeXactCommitPreparedPGAt is RecordTransactionCommitPrepared's record:
@@ -221,8 +250,19 @@ func EncodeXactPreparePG(xid storage.TransactionID, state []byte) ([]byte, error
 // the xl_xact_twophase chunk (XACT_XINFO_HAS_TWOPHASE). The finishing
 // backend's own transaction has no xid, so the header xid is 0.
 func EncodeXactCommitPreparedPGAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, hasInvals bool) ([]byte, error) {
+	return EncodeXactCommitPreparedPGWithOriginAt(xactTime, xid, subxacts, rels, hasInvals, transam.TxnOrigin{})
+}
+
+// EncodeXactCommitPreparedPGWithOriginAt is EncodeXactCommitPreparedPGAt for
+// a session with a replication origin: XACT_XINFO_HAS_ORIGIN +
+// xl_xact_origin after xl_xact_twophase, and the record names the origin
+// (XLOG_INCLUDE_ORIGIN), which xact_redo_commit advances. M0149-0056d.
+func EncodeXactCommitPreparedPGWithOriginAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, hasInvals bool, origin transam.TxnOrigin) ([]byte, error) {
 	info := xlogXactCommitPrepared | xlogXactHasInfo
 	xinfo := uint32(xactXinfoHasTwophase)
+	if origin.ID != 0 {
+		xinfo |= xactXinfoHasOrigin
+	}
 	if hasInvals {
 		xinfo |= xactXinfoHasInvals
 	}
@@ -240,14 +280,39 @@ func EncodeXactCommitPreparedPGAt(xactTime int64, xid storage.TransactionID, sub
 		mainData = binary.LittleEndian.AppendUint32(mainData, 0)
 	}
 	mainData = binary.LittleEndian.AppendUint32(mainData, uint32(xid)) // xl_xact_twophase
-	return framedAssemble(RmgrXact, info, 0, mainData, nil)
+	return assembleXactWithOrigin(info, mainData, origin)
+}
+
+// assembleXactWithOrigin appends xl_xact_origin when origin names one and
+// assembles the record with that origin; otherwise a plain record.
+func assembleXactWithOrigin(info uint8, mainData []byte, origin transam.TxnOrigin) ([]byte, error) {
+	if origin.ID == 0 {
+		return framedAssemble(RmgrXact, info, 0, mainData, nil)
+	}
+	mainData = binary.LittleEndian.AppendUint64(mainData, origin.LSN)
+	mainData = binary.LittleEndian.AppendUint64(mainData, uint64(origin.Time))
+	var env [pgAssembledEnvelopeHeader]byte
+	env[0] = pgAssembledMarker
+	env[1] = byte(RmgrXact)
+	env[2] = info
+	return assembleXLogRecordOriginInto(env[:], mainData, nil, origin.ID)
 }
 
 // EncodeXactAbortPreparedPGAt is RecordTransactionAbortPrepared's record:
 // XLOG_XACT_ABORT_PREPARED with the prepared xid in xl_xact_twophase.
 func EncodeXactAbortPreparedPGAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode) ([]byte, error) {
+	return EncodeXactAbortPreparedPGWithOriginAt(xactTime, xid, subxacts, rels, transam.TxnOrigin{})
+}
+
+// EncodeXactAbortPreparedPGWithOriginAt is EncodeXactAbortPreparedPGAt with
+// the session's replication origin (RecordTransactionAbort's
+// XACT_XINFO_HAS_ORIGIN), which xact_redo_abort advances. M0149-0056d.
+func EncodeXactAbortPreparedPGWithOriginAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, origin transam.TxnOrigin) ([]byte, error) {
 	info := xlogXactAbortPrepared | xlogXactHasInfo
 	xinfo := uint32(xactXinfoHasTwophase)
+	if origin.ID != 0 {
+		xinfo |= xactXinfoHasOrigin
+	}
 	if len(subxacts) > 0 {
 		xinfo |= xactXinfoHasSubxacts
 	}
@@ -259,5 +324,5 @@ func EncodeXactAbortPreparedPGAt(xactTime int64, xid storage.TransactionID, subx
 	mainData = appendXactSubxacts(mainData, subxacts)
 	mainData = appendXactRelFileLocators(mainData, rels)
 	mainData = binary.LittleEndian.AppendUint32(mainData, uint32(xid))
-	return framedAssemble(RmgrXact, info, 0, mainData, nil)
+	return assembleXactWithOrigin(info, mainData, origin)
 }

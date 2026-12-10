@@ -62,12 +62,7 @@ func TestPort_Subscription100Bugs(t *testing.T) {
 
 // subscription100Blocked names the sections each pairing still fails, with
 // the task that unblocks them; they are skipped unless GOOPG_TAP_100 is set.
-var subscription100Blocked = map[string]map[string]string{
-	"origin-advance": {
-		"all-goopg":                       "M0149-0056d (no pg_replication_origin_status / origin remote_lsn on a goopg subscriber)",
-		"pg18-publisher-goopg-subscriber": "M0149-0056d (no pg_replication_origin_status / origin remote_lsn on a goopg subscriber)",
-	},
-}
+var subscription100Blocked = map[string]map[string]string{}
 
 func runSubscription100Bugs(t *testing.T, pairing string, newPub, newSub func(t *testing.T, name string) *tapnode.Node) {
 	section := func(name string, fn func(t *testing.T)) {

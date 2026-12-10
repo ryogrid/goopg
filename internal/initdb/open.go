@@ -1509,7 +1509,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			if txnMgr.TakeRelcacheInvalPending() {
 				// A6: PG xl_xact_commit with HAS_INVALS (xid in the header).
 				if twoPhase {
-					payload, perr = xlog.EncodeXactCommitPreparedPGAt(stopTime, xid, commitSubs, dropped, true)
+					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin)
 				} else {
 					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, txnMgr.SubxidsOf(xid, true), dropped, droppedStats, true, origin)
 				}
@@ -1530,7 +1530,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 					return bootstrapRelcacheInitFiles(abs)
 				})
 			} else if twoPhase {
-				payload, perr = xlog.EncodeXactCommitPreparedPGAt(stopTime, xid, commitSubs, dropped, false)
+				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin)
 			} else {
 				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, txnMgr.SubxidsOf(xid, true), dropped, droppedStats, false, origin)
 			}
@@ -1545,7 +1545,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				// (start_apply resets the origin first). M0149-0081b.
 				origin, _ = txnMgr.TxnOriginOfXID(xid)
 				finishedSubs = mergeSubxids(prepEntry.Subxacts, txnMgr.SubxidsOf(xid, false))
-				payload, perr = xlog.EncodeXactAbortPreparedPGAt(stopTime, xid, finishedSubs, txnMgr.PendingAbortRelDeletes(xid))
+				payload, perr = xlog.EncodeXactAbortPreparedPGWithOriginAt(stopTime, xid, finishedSubs, txnMgr.PendingAbortRelDeletes(xid), origin)
 			} else {
 				abortSubs = txnMgr.SubxidsOf(xid, false)
 				payload, perr = xlog.EncodeXactAbortPGWithStatsAt(stopTime, xid, abortSubs, txnMgr.PendingAbortRelDeletes(xid), txnMgr.PendingStatsDrops(xid, false))
@@ -1715,6 +1715,15 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// this window.
 	xlog.BeginRecoveryCache(filepath.Join(abs, "pg_wal"))
 	defer xlog.EndRecoveryCache()
+	// StartupReplicationOrigin: the origins' progress saved by the last
+	// checkpoint, which the commit records replayed below move on.
+	// M0149-0056d.
+	if oerr := txnMgr.StartupReplicationOrigin(abs); oerr != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: %w", oerr)
+	}
 	// C2-S3 (review MUST-FIX): IsEmpty alone no longer implies "no txn
 	// history" — post-cut, a crashed cluster that never reached its first
 	// checkpoint has an all-zero on-disk pg_xact. Any xact record in the
@@ -3230,7 +3239,15 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// The promotion leaves recovery mode before its end-of-recovery
 	// checkpoint.
 	cp.SetRecoveryMode(standby || recovery)
-	cp.SetTwoPhaseCheckpointFn(txnMgr.CheckPointTwoPhase)
+	// CheckPointGuts: CheckPointReplicationOrigin, then CheckPointTwoPhase.
+	// The origin file names no commit that is not flushed (XLogFlush of each
+	// origin's local_lsn). M0149-0056d.
+	cp.SetTwoPhaseCheckpointFn(func(redo uint64) error {
+		if err := txnMgr.CheckPointReplicationOrigin(abs, flushOriginCommit(walWriter)); err != nil {
+			return err
+		}
+		return txnMgr.CheckPointTwoPhase(redo)
+	})
 	cp.SetShutdownSlotsFn(slotsReg.LimitSavedLSNs)
 
 	rt := &Runtime{
@@ -5235,6 +5252,21 @@ func installPgStatWal(cat *catalog.InMemory, w *xlog.Writer) {
 			strconv.FormatInt(s.Bytes, 10),
 			strconv.FormatInt(s.BuffersFull, 10),
 			s.StatResetTimestamp.UTC().Format("2006-01-02 15:04:05.999999-07"),
+		}
+	}
+}
+
+// flushOriginCommit is CheckPointReplicationOrigin's XLogFlush(local_lsn).
+// A commit whose record a concurrent appender has not finished writing
+// (ErrLSNNotWritten) is waited for, as the commit path does. M0149-0056d.
+func flushOriginCommit(w *xlog.Writer) func(lsn uint64) error {
+	return func(lsn uint64) error {
+		for attempt := 0; ; attempt++ {
+			err := w.FlushUpTo(lsn)
+			if err == nil || !errors.Is(err, xlog.ErrLSNNotWritten) || attempt >= 5000 {
+				return err
+			}
+			time.Sleep(200 * time.Microsecond)
 		}
 	}
 }

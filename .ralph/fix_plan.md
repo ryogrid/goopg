@@ -17432,12 +17432,18 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 035 goopg\-subscriber pairings ← 0056c \(1 link\).
   - 2026\-11\-27 \(done\): partitionCloneIndexName \+ indexesInOIDOrder in the PARTITION OF and ATTACH PARTITION clone loops. Test TestPartitionCloneIndexName.
   Movement: yes — tap 035 goopg-subscriber pairings 2/3 -> 3/3
-- [ ] **M0149-0056d — update\_missing / delete\_missing, and no replay of an applied transaction after an apply error** \(filed 2026\-11\-27 by M0149\-0056; S2 — wrong results\)
+- [x] **M0149-0056d — update\_missing / delete\_missing, and no replay of an applied transaction after an apply error** \(filed 2026\-11\-27 by M0149\-0056; S2 — wrong results\)
   Kind: impl
   Parent: M0149-0056
   - Observed in 035 after its last step: the worker restarts from the slot's confirmed position, re\-applies an already\-committed UPDATE whose old row is gone, installs the new row \(M0149\-0044c\), and then loops on update\_exists against that row. PG: replication origins \(replorigin\_session\_origin\_lsn\) skip transactions already applied; a missing row is the update\_missing / delete\_missing conflict, LOGged and skipped \(conflict.c, apply\_handle\_update\_internal\). Data\-correctness risk on any apply restart; not a 035 blocker.
   - 2026\-11\-30: the origin\-progress half is a proven blocker of 021 and 023 \(PG publisher → goopg subscriber, crash sections\) and 100\_bugs origin\-advance. The S2 gate above still applies: filed, not selected, until the owner places it. \(An earlier version of this note said inherited item\-10 rank made it selectable; that was wrong. Rank does not override an explicit owner gate.\)
   - > **ESCALATION 2026\-11\-27 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: after any apply error the goopg apply worker re\-applies transactions it had already committed \(no replication\-origin progress\), and an UPDATE whose row is gone installs the new row — duplicated or diverging subscriber data. Per S2 the owner places it in the banner.
+  - 2026\-12\-10 \(done\): update\_missing / delete\_missing were already LOGged and skipped \(M0149\-0061e\). Origin progress is now durable and decides the start position:
+    - The apply worker starts at the origin's remote\_lsn \(origin\_startpos\).
+    - pg\_logical/replorigin\_checkpoint is written at each checkpoint and read back before redo.
+    - xact redo advances origins from commit / abort / prepare records; PREPARE, COMMIT PREPARED and ROLLBACK PREPARED records carry the origin.
+    - Tests: TestReplOriginCheckpointRoundTrip, TestXactRecordsCarryOriginForRedo. 021 / 023 \(PG publisher → goopg subscriber\) and 100\_bugs origin\-advance ungated, all three pairings pass; all 36 subscription ports pass. Design doc 0149\-0056d; residuals in the ledger \(2026\-12\-10 row\).
+  Movement: yes — tap 021 and 023 pg18-publisher-goopg-subscriber skip -> pass; 100_bugs origin-advance (all-goopg, pg18-publisher-goopg-subscriber) skip -> pass
 
 - [x] **M0149-0057 — port subscription/t/027_nosuperuser.pl**
   Kind: impl

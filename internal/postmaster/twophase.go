@@ -322,17 +322,24 @@ func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owne
 		return 0, 0, fmt.Errorf("PREPARE TRANSACTION: assign xid: %w", err)
 	}
 	subxacts := s.cfg.TxnMgr.SubxidsOf(xid, true)
+	// An apply worker's prepare names its replication origin and the remote
+	// prepare it finished (StartPrepare's origin_lsn / origin_timestamp,
+	// EndPrepare's XLOG_INCLUDE_ORIGIN), so redo moves the origin past it.
+	// M0149-0056d.
+	origin, _ := s.cfg.TxnMgr.TxnOriginOfXID(xid)
 	state := xlog.EncodeTwoPhaseState(xlog.TwoPhaseState{
-		XID:        xid,
-		Database:   db,
-		PreparedAt: xlog.TimestampTzNow(),
-		Owner:      owner,
-		GID:        gid,
-		Subxacts:   subxacts,
-		CommitRels: s.cfg.TxnMgr.PendingRelDeletes(xid),
-		AbortRels:  s.cfg.TxnMgr.PendingAbortRelDeletes(xid),
+		XID:             xid,
+		Database:        db,
+		PreparedAt:      xlog.TimestampTzNow(),
+		Owner:           owner,
+		GID:             gid,
+		Subxacts:        subxacts,
+		CommitRels:      s.cfg.TxnMgr.PendingRelDeletes(xid),
+		AbortRels:       s.cfg.TxnMgr.PendingAbortRelDeletes(xid),
+		OriginLSN:       origin.LSN,
+		OriginTimestamp: origin.Time,
 	})
-	payload, err := xlog.EncodeXactPreparePG(xid, state)
+	payload, err := xlog.EncodeXactPreparePGWithOrigin(xid, state, origin.ID)
 	if err != nil {
 		return 0, 0, err
 	}

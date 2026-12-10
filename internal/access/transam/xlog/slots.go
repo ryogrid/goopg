@@ -884,10 +884,11 @@ func validSlotName(name string) bool {
 // PG gets there another way: CheckPointReplicationSlots saves the slots
 // before the record is written, and a later confirmation stays in memory
 // (LogicalConfirmReceivedLocation). goopg still saves each confirmation up
-// to the limit, because its subscribers keep no durable origin progress: a
-// new worker starts from the saved position, so a lost confirmation could
-// make it apply a transaction twice (M0149-0056d). Nothing decodable can
-// follow the limit, so this loses no confirmed transaction. M0149-0083b.
+// to the limit. Before M0149-0056d its subscribers kept no durable origin
+// progress, so a lost confirmation could make one apply a transaction twice;
+// they now start from their origin's remote_lsn, which unblocks the port of
+// PG's lazy saves (M0149-0083b ledger item 1). Nothing decodable can follow
+// the limit, so this loses no confirmed transaction. M0149-0083b.
 func (s *Slots) LimitSavedLSNs(lsn uint64) {
 	s.mu.Lock()
 	s.shutdownLSN = lsn
