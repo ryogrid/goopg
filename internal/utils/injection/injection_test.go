@@ -78,3 +78,48 @@ func TestInjectionPointActions(t *testing.T) {
 		t.Fatal("waiter not released by wakeup")
 	}
 }
+
+// TestWaitInterrupt: a waiting point leaves through Reporter.Interrupt with
+// ErrInterrupted, frees its wait slot, and reports the end of its wait.
+func TestWaitInterrupt(t *testing.T) {
+	reset()
+	defer reset()
+	if err := Attach("w", "wait"); err != nil {
+		t.Fatal(err)
+	}
+	interrupt := make(chan struct{})
+	ended := make(chan struct{}, 1)
+	started := make(chan struct{}, 1)
+	errc := make(chan error, 1)
+	go func() {
+		_, err := Run("w", Reporter{
+			WaitStart: func(string, string) { started <- struct{}{} },
+			WaitEnd:   func() { ended <- struct{}{} },
+			Interrupt: interrupt,
+		})
+		errc <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiter never started")
+	}
+	close(interrupt)
+	select {
+	case err := <-errc:
+		if err != ErrInterrupted {
+			t.Fatalf("err = %v, want ErrInterrupted", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiter not released by interrupt")
+	}
+	select {
+	case <-ended:
+	default:
+		t.Fatal("WaitEnd not called")
+	}
+	// The slot is free again: nothing is left to wake.
+	if err := Wakeup("w"); err == nil {
+		t.Fatal("Wakeup found a waiter after the interrupt")
+	}
+}

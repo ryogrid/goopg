@@ -16875,6 +16875,16 @@ verify each at HEAD when the task starts.
   Parent: none
   Upstream: `postgres/src/test/recovery/t/046_checkpoint_logical_slot.pl` — logical slot advanced during a checkpoint keeps a valid `restart_lsn`.
   Likely prerequisites \(verify at start\): injection points in checkpoint/slot code \(`checkpoint-before-old-wal-removal`, etc.\), `restart_lsn` vs WAL removal ordering, standby slot sync paths. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034.
+  - 2026\-12\-10 FIRST HALF DONE \(status unchanged: the lineage guard blocks M0149 flips and new M0149 tasks\).
+    - Path\-to\-TAP: 046 ← logical\-replication\-slot\-advance\-segment point \(a 046 statement\) ← physical slot reserves
+      at pg\_control's redo \(046's first `pg_replication_slot_advance` failed "minimum is"\) ← interruptible injection
+      wait \(046's `stop\('immediate'\)` hung on the held backend\).
+    - Landed: SQL decoding beforeSave hook with the injection point; injection.Reporter.Interrupt; control.StartupRedoLSN1
+      used by both physical reservation paths. Design doc 0149\-0038.
+    - TestPort\_Recovery046CheckpointLogicalSlot \(first half\) passes on goopg and on PG 18.3, 3/3 runs.
+    - Open: the second half \(failover slot synced to a standby during a held restartpoint\) needs the slot sync worker
+      and the restartpoint\-before\-slot\-invalidation point; ledgered. Inventory row: failed \(port in progress\).
+    - Proposed child \(owner to file; guard blocks new M0149 ids\): slot sync worker for 046's second half.
 - [!] **M0149-0039 — port recovery/t/035_standby_logical_decoding.pl** — blocked-on M0149-0037a
   Kind: impl
   Parent: none

@@ -564,7 +564,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if s.replHandler != nil && connTx != nil {
 			pid := int32(connTx.BackendPID)
 			ectx.LogicalSlotChanges = func(slot string, peek, binary bool, options []string, physDBOid, nsDBOid uint32) ([]executor.LogicalSlotChange, error) {
-				return s.replHandler.SQLSlotChanges(pid, slot, peek, binary, options, physDBOid, nsDBOid)
+				return s.replHandler.SQLSlotChanges(pid, slot, peek, binary, options, physDBOid, nsDBOid, s.slotAdvanceSegmentHook(connTx.ProcNum, func() context.Context { return ectx.Ctx }))
 			}
 			ectx.LogicalSlotAdvance = func(slot string, moveto uint64, physDBOid uint32) (uint64, error) {
 				return s.replHandler.SQLSlotAdvance(pid, slot, moveto, physDBOid)

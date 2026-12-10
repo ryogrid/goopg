@@ -30,7 +30,14 @@ import (
 // binary is false for pg_logical_slot_{get,peek}_changes, whose data
 // column is text: the slot's plugin must then produce textual output
 // (test_decoding), as pg_logical_slot_get_changes_guts checks.
-func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, options []string, physDBOid, nsDBOid uint32) ([]executor.LogicalSlotChange, error) {
+//
+// beforeSave, when given, runs where LogicalConfirmReceivedLocation saves a
+// moved restart_lsn whose segment changed — PG's
+// INJECTION_POINT("logical-replication-slot-advance-segment") — before the
+// slot is updated; an error it returns (the point's "error" action, or a
+// wait cut short by termination) aborts the call before the slot moves.
+// M0149-0038.
+func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, options []string, physDBOid, nsDBOid uint32, beforeSave ...func() error) ([]executor.LogicalSlotChange, error) {
 	if s.cfg.WAL == nil || s.cfg.Slots == nil || s.cfg.WALDirPath == "" {
 		return nil, &executor.ExecError{Code: "0A000", Message: "logical decoding requires a configured WAL writer and slot registry"}
 	}
@@ -117,7 +124,11 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, 
 	// UpdateDecodingStats: pg_stat_replication_slots.total_txns /
 	// total_bytes. M0149-0035a.
 	dec.SetStatsHook(func(txns, bytes int64) { executor.ReportReplSlotDecoding(slotName, txns, bytes) })
-	return s.runSQLDecoding(dec, col, slotName, slot, peek)
+	var hook func() error
+	if len(beforeSave) > 0 {
+		hook = beforeSave[0]
+	}
+	return s.runSQLDecoding(dec, col, slotName, slot, peek, hook)
 }
 
 // pgoutputSQLDecoder is the binary functions' pgoutput setup.
@@ -140,7 +151,7 @@ func (s *Handler) pgoutputSQLDecoder(im *catalog.InMemory, snap *xlog.CatalogSna
 
 // runSQLDecoding reads the slot's WAL to the current end through dec and,
 // unless peeking, advances the slot's confirmed_flush_lsn.
-func (s *Handler) runSQLDecoding(dec *xlog.Decoder, col *sqlChangeCollector, slotName string, slot xlog.Slot, peek bool) ([]executor.LogicalSlotChange, error) {
+func (s *Handler) runSQLDecoding(dec *xlog.Decoder, col *sqlChangeCollector, slotName string, slot xlog.Slot, peek bool, beforeSave func() error) ([]executor.LogicalSlotChange, error) {
 
 	segSize := s.cfg.WALSegmentSize
 	if segSize <= 0 {
@@ -187,6 +198,12 @@ func (s *Handler) runSQLDecoding(dec *xlog.Decoder, col *sqlChangeCollector, slo
 		lastEnd = rec.EndLSN
 	}
 	if !peek && lastEnd > 0 {
+		if beforeSave != nil && lastEnd > slot.RestartLSN && segSize > 0 &&
+			slot.RestartLSN/uint64(segSize) != lastEnd/uint64(segSize) {
+			if err := beforeSave(); err != nil {
+				return nil, err
+			}
+		}
 		if err := s.cfg.Slots.AdvanceConfirmedFlushLSN(slotName, lastEnd); err != nil {
 			return nil, err
 		}

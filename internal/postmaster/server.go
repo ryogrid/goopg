@@ -612,10 +612,14 @@ func New(cfg Config) *Server {
 				return cfg.TxnMgr.OldestRunningXid()
 			},
 			CheckpointRedoLSN: func() uint64 {
-				if cfg.Checkpointer == nil {
-					return 0
+				if cfg.Checkpointer != nil {
+					if r := cfg.Checkpointer.CheckpointRedoLSN(); r > 0 {
+						return r
+					}
 				}
-				return cfg.Checkpointer.CheckpointRedoLSN()
+				// Before this run's first checkpoint, GetRedoRecPtr is the
+				// redo pointer recovery started from (pg_control).
+				return control.StartupRedoLSN1(cfg.DataDir)
 			},
 			Setting: func(name string) (string, bool) {
 				if cfg.Registry == nil {

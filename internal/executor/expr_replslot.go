@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
 
@@ -120,6 +121,11 @@ func evalPgCreatePhysicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, c
 		var redo1 uint64
 		if ctx.Checkpointer != nil {
 			redo1 = ctx.Checkpointer.CheckpointRedoLSN()
+		}
+		if redo1 == 0 {
+			// Before this run's first checkpoint, GetRedoRecPtr is the
+			// redo pointer recovery started from (pg_control).
+			redo1 = control.StartupRedoLSN1(ctx.DataDir)
 		}
 		startLSN = xlog.PhysicalSlotReserveLSN(redo1, ctx.WAL.WrittenLSN())
 	}

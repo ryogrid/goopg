@@ -16,6 +16,7 @@
 package injection
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -101,7 +102,16 @@ func Attached(name string) bool {
 type Reporter struct {
 	WaitStart func(eventType, event string)
 	WaitEnd   func()
+	// Interrupt, when non-nil, ends a "wait" early once it is closed —
+	// the CHECK_FOR_INTERRUPTS inside PG's ConditionVariableSleep, which
+	// lets a cancelled or terminated process leave the point. Run then
+	// returns ErrInterrupted.
+	Interrupt <-chan struct{}
 }
+
+// ErrInterrupted is Run's error for a wait ended through
+// Reporter.Interrupt rather than Wakeup.
+var ErrInterrupted = errors.New("canceling statement due to user request")
 
 // Run is INJECTION_POINT(name): run the action attached to name, if any.
 // "error" returns the error the point raises; "notice" returns its message
@@ -139,13 +149,32 @@ func Run(name string, rep Reporter) (notice string, err error) {
 	if rep.WaitStart != nil {
 		rep.WaitStart(WaitEventType, name)
 	}
-	for waitCounts[index] == old {
+	interrupted := false
+	if rep.Interrupt != nil {
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			select {
+			case <-rep.Interrupt:
+				mu.Lock()
+				interrupted = true
+				cond.Broadcast()
+				mu.Unlock()
+			case <-stop:
+			}
+		}()
+	}
+	for waitCounts[index] == old && !interrupted {
 		cond.Wait()
 	}
 	waitNames[index] = ""
+	wasInterrupted := interrupted && waitCounts[index] == old
 	mu.Unlock()
 	if rep.WaitEnd != nil {
 		rep.WaitEnd()
+	}
+	if wasInterrupted {
+		return "", ErrInterrupted
 	}
 	return "", nil
 }
