@@ -1668,6 +1668,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// can tear this connection down (cancelling connCtx fires the FATAL path at the
 	// top of the serve loop). M0118-0009.
 	cancelEntry.setTerminate(cancel)
+	cancelEntry.setBackend(procNum, params["database"])
 
 	if err := s.sendStartupReply(w, sess, pid, secret); err != nil {
 		logger.Info("startup reply failed", "err", err)

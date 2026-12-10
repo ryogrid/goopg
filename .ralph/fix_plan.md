@@ -16772,6 +16772,11 @@ verify each at HEAD when the task starts.
     - LOCK TABLE tagged its lock with database 5 instead of the session's database; fixed.
     - Next: the snapshot conflict \(prune horizon vs standby snapshots\), then buffer pin, tablespace and startup deadlock.
   Movement: tap 031 all\-goopg 0/7 → 2/7 and pg18\-primary\-goopg\-standby 0/7 → 2/7 sections
+  - 2026\-12\-10 slice 2b: a goopg standby resolves the snapshot conflict.
+    - The horizon of prune and visible records is read before replay, and the backends of the record's database whose snapshot xmin is at or before it are cancelled after the standby delay.
+    - The conflict counters are kept in the statistics file \(PgStat\_StatDBEntry.conflict\_\*\), so pg\_stat\_database.conflicts survives the standby restart in the startup\-deadlock section.
+    - Next: buffer pin \(does a goopg cursor keep a pin between FETCHes?\), tablespace, startup deadlock.
+  Movement: tap 031 all\-goopg 2/7 → 3/7 and pg18\-primary\-goopg\-standby 2/7 → 3/7 sections
 - [x] **M0149-0032 — port recovery/t/030_stats_cleanup_replica.pl**
   Kind: impl
   Parent: none

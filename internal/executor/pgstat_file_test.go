@@ -1,9 +1,12 @@
 package executor
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // TestPgStatFileRoundTripAndDiscard checks the PG 18 stats-file layout
@@ -68,5 +71,37 @@ func TestPgStatFileRoundTripAndDiscard(t *testing.T) {
 			t.Fatal(err)
 		}
 		RestorePgStatFile(dir)
+	}
+}
+
+// TestPgStatFileKeepsRecoveryConflicts: a standby's recovery-conflict
+// counters are PgStat_StatDBEntry.conflict_* in the statistics file, so they
+// survive a clean restart (pg_stat_database.conflicts in 031's
+// startup-deadlock section restarts the standby). M0149-0031a.
+func TestPgStatFileKeepsRecoveryConflicts(t *testing.T) {
+	resetAllCumulativeStats()
+	defer resetAllCumulativeStats()
+	catalog.ReportRecoveryConflict(16500, catalog.RecoveryConflictLock)
+	catalog.ReportRecoveryConflict(16500, catalog.RecoveryConflictSnapshot)
+	catalog.ReportRecoveryConflict(16500, catalog.RecoveryConflictSnapshot)
+	dir := t.TempDir()
+	WritePgStatFile(dir)
+	data, err := os.ReadFile(filepath.Join(dir, pgstatStatFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetAllCumulativeStats()
+	if len(catalog.AllRecoveryConflictStats()) != 0 {
+		t.Fatal("reset kept recovery-conflict counters")
+	}
+	RestorePgStatFile(dir)
+	got := catalog.AllRecoveryConflictStats()[16500]
+	// tablespace, lock, snapshot, logicalslot, bufferpin, startup_deadlock
+	if got != (catalog.RecoveryConflictCounters{0, 1, 2, 0, 0, 0}) {
+		t.Fatalf("restored counters %v", got)
+	}
+	// The database entry stores them at PgStat_StatDBEntry's offsets.
+	if !bytes.Contains(data, []byte{1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0}) {
+		t.Fatal("conflict_lock/conflict_snapshot not adjacent in the file")
 	}
 }

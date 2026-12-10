@@ -76,3 +76,40 @@ func recoveryConflictsOf(dbOid uint32) recoveryConflictCounts {
 	defer recoveryConflictMu.Unlock()
 	return recoveryConflictStats[dbOid]
 }
+
+// RecoveryConflictCounters is a database's conflict_* counters in
+// PgStat_StatDBEntry's field order: tablespace, lock, snapshot,
+// logicalslot, bufferpin, startup_deadlock. The statistics file stores them
+// there.
+type RecoveryConflictCounters [6]int64
+
+func (c recoveryConflictCounts) counters() RecoveryConflictCounters {
+	return RecoveryConflictCounters{c.tablespace, c.lock, c.snapshot, c.logicalslot, c.bufferpin, c.startupDeadlock}
+}
+
+// AllRecoveryConflictStats returns every database's conflict counters, for
+// the statistics file written at shutdown (pgstat_write_statsfile).
+func AllRecoveryConflictStats() map[uint32]RecoveryConflictCounters {
+	recoveryConflictMu.Lock()
+	defer recoveryConflictMu.Unlock()
+	out := make(map[uint32]RecoveryConflictCounters, len(recoveryConflictStats))
+	for db, c := range recoveryConflictStats {
+		out[db] = c.counters()
+	}
+	return out
+}
+
+// RestoreRecoveryConflictStats replaces every database's conflict counters,
+// from the statistics file read at startup (pgstat_read_statsfile), or with
+// nothing when the statistics are discarded or reset.
+func RestoreRecoveryConflictStats(m map[uint32]RecoveryConflictCounters) {
+	recoveryConflictMu.Lock()
+	defer recoveryConflictMu.Unlock()
+	recoveryConflictStats = make(map[uint32]recoveryConflictCounts, len(m))
+	for db, v := range m {
+		c := recoveryConflictCounts{tablespace: v[0], lock: v[1], snapshot: v[2], logicalslot: v[3], bufferpin: v[4], startupDeadlock: v[5]}
+		if c.all() != 0 {
+			recoveryConflictStats[db] = c
+		}
+	}
+}

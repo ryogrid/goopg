@@ -23,6 +23,7 @@ package xlog
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -63,6 +64,8 @@ type StreamReplayer struct {
 	catalogDBs      map[uint32]struct{}
 	// standbyLocks: hot-standby AccessExclusiveLock replay (M0149-0031a).
 	standbyLocks StandbyLockHooks
+	// onSnapshotConflict: ResolveRecoveryConflictWithSnapshot (M0149-0031a).
+	onSnapshotConflict func(ctx context.Context, horizon, dbOid uint32)
 	// Recovery pause / apply delay (stream_replayer_pause.go). M0149-0013.
 	applyDelay       atomic.Pointer[func() time.Duration]
 	pauseState       atomic.Int32
@@ -193,6 +196,13 @@ type StandbyLockHooks struct {
 // SetStandbyLockHooks installs the hot-standby lock replay callbacks.
 func (sr *StreamReplayer) SetStandbyLockHooks(h StandbyLockHooks) {
 	sr.standbyLocks = h
+}
+
+// SetSnapshotConflictHook installs fn, called before a record carrying a
+// snapshotConflictHorizon is applied (SnapshotConflictOf); it returns once
+// no standby backend's snapshot conflicts with the horizon any longer.
+func (sr *StreamReplayer) SetSnapshotConflictHook(fn func(ctx context.Context, horizon, dbOid uint32)) {
+	sr.onSnapshotConflict = fn
 }
 
 // acquireStandbyLocks is standby_redo's XLOG_STANDBY_LOCK arm.
@@ -359,6 +369,11 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 		}
 		sr.dropReplayedRelBuffers(rec)
 		sr.acquireStandbyLocks(ctx, rec)
+		if sr.onSnapshotConflict != nil {
+			if horizon, db, ok := SnapshotConflictOf(rec); ok {
+				sr.onSnapshotConflict(ctx, horizon, db)
+			}
+		}
 		applied, err := ApplyRecord(sr.mgr, rec)
 		if err != nil {
 			return fmt.Errorf("wal: stream replay record lsn[%d,%d]: %w", rec.StartLSN, rec.EndLSN, err)
@@ -507,4 +522,40 @@ func replayedSubxacts(rec Record) []storage.TransactionID {
 		out[i] = storage.TransactionID(x)
 	}
 	return out
+}
+
+// SnapshotConflictOf returns the snapshotConflictHorizon a heap redo routine
+// hands ResolveRecoveryConflictWithSnapshot before it applies rec, and the
+// database of the relation it touches: XLOG_HEAP2_PRUNE_* with
+// XLHP_HAS_CONFLICT_HORIZON (heap_xlog_prune_freeze) and XLOG_HEAP2_VISIBLE
+// (heap_xlog_visible). ok is false for other records and for an invalid
+// horizon (no conflict). M0149-0031a.
+func SnapshotConflictOf(rec Record) (horizon, dbOid uint32, ok bool) {
+	x := rec.XLog
+	if x == nil || x.Header.Rmid != RmgrHeap2 {
+		return 0, 0, false
+	}
+	le := binary.LittleEndian
+	switch x.Header.Info & XLRRmgrInfoMask & xlogHeapOpMask {
+	case xlogHeap2PruneOnAccess, xlogHeap2PruneVacuumScan, xlogHeap2PruneVacuumClean:
+		if len(x.MainData) < sizeOfXLogHeapPruneData+4 || x.MainData[1]&xlhpHasConflictHorizon == 0 {
+			return 0, 0, false
+		}
+		horizon = le.Uint32(x.MainData[sizeOfXLogHeapPruneData:])
+	case xlogHeap2Visible:
+		if len(x.MainData) < 4 {
+			return 0, 0, false
+		}
+		horizon = le.Uint32(x.MainData)
+	default:
+		return 0, 0, false
+	}
+	if horizon == 0 {
+		return 0, 0, false
+	}
+	b, found := xlogBlockRefByID(x, 0)
+	if !found {
+		return 0, 0, false
+	}
+	return horizon, b.Rel.DBOid, true
 }

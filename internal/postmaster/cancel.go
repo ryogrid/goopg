@@ -24,6 +24,18 @@ type cancelEntry struct {
 	// process terminated this backend for (a catalog.RecoveryConflictReason;
 	// 0 = none) — PG's RecoveryConflictPendingReasons. M0149-0031a.
 	conflictReason atomic.Int32
+	// procNum and dbName identify the backend for recovery-conflict
+	// resolution: its proc slot (snapshot xmin) and database. Set once at
+	// connection start (setBackend). M0149-0031a.
+	procNum int32
+	dbName  string
+}
+
+// setBackend records the backend's proc slot and database.
+func (e *cancelEntry) setBackend(procNum int32, dbName string) {
+	e.mu.Lock()
+	e.procNum, e.dbName = procNum, dbName
+	e.mu.Unlock()
 }
 
 // setTerminate installs fn as the connection-termination function (the
@@ -187,4 +199,28 @@ func (r *backendCancelRegistry) signalRecoveryConflict(pid uint32, reason catalo
 		fn()
 	}
 	return true
+}
+
+// backendsAt returns the pids of the backends occupying procNums whose
+// database is dbName ("" = any database).
+func (r *backendCancelRegistry) backendsAt(procNums []int32, dbName string) []uint32 {
+	if len(procNums) == 0 {
+		return nil
+	}
+	want := make(map[int32]bool, len(procNums))
+	for _, p := range procNums {
+		want[p] = true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []uint32
+	for pid, e := range r.entries {
+		e.mu.Lock()
+		match := want[e.procNum] && e.procNum != 0 && (dbName == "" || e.dbName == dbName)
+		e.mu.Unlock()
+		if match {
+			out = append(out, pid)
+		}
+	}
+	return out
 }

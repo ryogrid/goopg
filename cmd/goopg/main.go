@@ -1273,6 +1273,8 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		sc.onDatabaseConflict.Store(&resolveDB)
 		signal := srv.SignalRecoveryConflict
 		sc.onSignalConflict.Store(&signal)
+		resolveSnap := srv.ResolveRecoveryConflictWithSnapshot
+		sc.onSnapshotConflict.Store(&resolveSnap)
 	}
 	quit.setServer(srv)
 	if quit.Requested() {

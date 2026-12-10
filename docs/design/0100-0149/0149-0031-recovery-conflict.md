@@ -135,3 +135,34 @@ becomes a call into the server's cancel registry.
   - `RUNNING_XACTS` does not release the locks of transactions no longer running (`StandbyReleaseOldLocks`).
   - Prepared transactions' replayed locks are not handed over at promotion (`lock_twophase_recover`).
 - **Next.** Snapshot conflict (prune horizon vs. standby snapshots), then buffer pin, tablespace and startup deadlock.
+
+## Slice 2b (2026-12-10): snapshot conflict on a goopg standby; conflict counters survive restart
+
+- **Snapshot conflict.** `xlog.SnapshotConflictOf` reads the `snapshotConflictHorizon` a heap redo routine passes
+  to `ResolveRecoveryConflictWithSnapshot`, with the database of block 0's relation:
+  - `XLOG_HEAP2_PRUNE_ON_ACCESS`, `PRUNE_VACUUM_SCAN` and `PRUNE_VACUUM_CLEANUP` with `XLHP_HAS_CONFLICT_HORIZON`;
+  - `XLOG_HEAP2_VISIBLE`.
+  - An invalid (0) horizon is no conflict.
+- **Who conflicts.** `StreamReplayer.SetSnapshotConflictHook` calls `Server.ResolveRecoveryConflictWithSnapshot`
+  before the record is applied.
+  - It is `GetConflictingVirtualXIDs`: the proc slots whose snapshot xmin is set and at or before the horizon
+    (`transam.Manager.ProcsWithXminAtOrBefore`), limited to backends of the record's database.
+  - Cancel entries now carry the backend's proc slot and database (`cancelEntry.setBackend`).
+- **Waiting and cancelling.** Replay waits for those backends until the standby limit time, then cancels them with
+  the snapshot reason. It re-checks every 5 ms until none conflict (`ResolveRecoveryConflictWithVirtualXIDs`).
+  - A read-committed goopg session's slot xmin is the lowest xmin of any snapshot it took in the transaction, and it
+    holds that until the transaction ends. PG instead uses the oldest snapshot still registered. goopg's choice is
+    conservative: it cancels the same 031 cursor session.
+- **Counters across a restart.** The conflict counters are written into the statistics file's
+  `PgStat_StatDBEntry.conflict_*` fields at offsets 80–127. They are restored at a clean start and discarded with
+  the rest of the statistics. A database with counters gets a database entry. 031's startup-deadlock section restarts
+  the standby, and `pg_stat_database.conflicts` now keeps the counts from before the restart.
+- **Movement.** Both goopg-standby pairings go from 2/7 to 3/7; the snapshot conflict passes.
+- **Observed on the goopg primary.** In one all-goopg run, the primary's `VACUUM FREEZE` wrote only a freeze record
+  for the snapshot section's dead HOT versions, with no prune and no horizon; normally a `PRUNE_ON_ACCESS` record
+  carries the horizon. Re-check if the snapshot section flakes.
+- **Not yet (ledger).**
+  - Index deletion records' horizons (btree, hash, gist, spgist) and the freeze half of a prune record.
+  - `pg_stat_reset()` does not clear the database's conflict counters.
+  - The logical-slot invalidation for catalog relations (`InvalidateObsoleteReplicationSlots` with
+    `RS_INVAL_HORIZON`).

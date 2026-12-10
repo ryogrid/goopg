@@ -114,6 +114,9 @@ type standbyController struct {
 	// onSignalConflict is the running server's SignalRecoveryConflict:
 	// replay cancels a backend that blocks it (M0149-0031a).
 	onSignalConflict atomic.Pointer[func(pid uint32, reason catalog.RecoveryConflictReason) bool]
+	// onSnapshotConflict is the running server's
+	// ResolveRecoveryConflictWithSnapshot (M0149-0031a).
+	onSnapshotConflict atomic.Pointer[func(ctx context.Context, horizon, dbOid uint32, limit time.Time)]
 
 	// lastReceived is the highest WAL position a walreceiver reported. PG's
 	// pg_last_wal_receive_lsn keeps answering WalRcv->flushedUpto after the
@@ -228,6 +231,16 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 			}
 			executor.StandbyReleaseLockTree(uint32(xid), subs)
 		},
+	})
+	// M0149-0031a: a record carrying a snapshotConflictHorizon first
+	// resolves the conflict with standby snapshots that may need the row
+	// versions it removes.
+	replayer.SetSnapshotConflictHook(func(ctx context.Context, horizon, dbOid uint32) {
+		if sc := scRef.Load(); sc != nil {
+			if fn := sc.onSnapshotConflict.Load(); fn != nil {
+				(*fn)(ctx, horizon, dbOid, standbyLimitTime(registry))
+			}
+		}
 	})
 	// M0149-0013: recovery_min_apply_delay (SIGHUP; re-read per commit).
 	replayer.SetApplyDelay(func() time.Duration {

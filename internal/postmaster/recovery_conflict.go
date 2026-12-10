@@ -9,6 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
@@ -142,4 +143,41 @@ func (s *Server) ResolveRecoveryConflictWithDatabase(dbOid uint32) {
 // such backend is registered.
 func (s *Server) SignalRecoveryConflict(pid uint32, reason catalog.RecoveryConflictReason) bool {
 	return s.cancelReg.signalRecoveryConflict(pid, reason)
+}
+
+// ResolveRecoveryConflictWithSnapshot is standby.c's
+// ResolveRecoveryConflictWithSnapshot, run before a record carrying a
+// snapshotConflictHorizon is applied: the backends of database dbOid whose
+// snapshot xmin is at or before the horizon (GetConflictingVirtualXIDs)
+// might still need the row versions the record removes. Replay waits for
+// them to finish until limit (GetStandbyLimitTime; the zero time waits
+// forever), then cancels them with PROCSIG_RECOVERY_CONFLICT_SNAPSHOT and
+// waits for them to go (ResolveRecoveryConflictWithVirtualXIDs). It returns
+// early when ctx ends.
+func (s *Server) ResolveRecoveryConflictWithSnapshot(ctx context.Context, horizon, dbOid uint32, limit time.Time) {
+	if horizon == 0 || s.cfg.TxnMgr == nil {
+		return
+	}
+	dbName := ""
+	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && im != nil && dbOid != 0 {
+		for _, n := range im.ListDatabases() {
+			if im.DatabaseOid(n) == dbOid {
+				dbName = n
+				break
+			}
+		}
+	}
+	for ctx.Err() == nil {
+		pids := s.cancelReg.backendsAt(s.cfg.TxnMgr.ProcsWithXminAtOrBefore(storage.TransactionID(horizon)), dbName)
+		if len(pids) == 0 {
+			return
+		}
+		if !limit.IsZero() && !time.Now().Before(limit) {
+			for _, pid := range pids {
+				s.cancelReg.signalRecoveryConflict(pid, catalog.RecoveryConflictSnapshot)
+			}
+		}
+		// Wait a little bit for them to finish or die.
+		time.Sleep(5 * time.Millisecond)
+	}
 }

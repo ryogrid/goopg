@@ -77,6 +77,7 @@ const (
 	tabOffInsSinceVacuum  = 12 * 8
 	tabOffVacuumCount     = 16 * 8
 	dbOffStatReset        = 32 * 8 // PgStat_StatDBEntry.stat_reset_timestamp
+	dbOffConflicts        = 10 * 8 // PgStat_StatDBEntry.conflict_tablespace … conflict_startup_deadlock (M0149-0031a)
 )
 
 // PgStatCheckpointer is PgStat_CheckpointerStats, the checkpointer's
@@ -329,9 +330,20 @@ func WritePgStatFile(dataDir string) {
 	}
 	dbStats.mu.Unlock()
 
+	// A standby's recovery-conflict counters (M0149-0031a) live in the
+	// database entry too; a database with counters has an entry.
+	confl := catalog.AllRecoveryConflictStats()
+	for dboid := range confl {
+		if _, ok := dbs[dboid]; !ok {
+			dbs[dboid] = time.Time{}
+		}
+	}
 	for dboid, reset := range dbs {
 		writeKey(pgstatKindDatabase, dboid, 0)
 		b := make([]byte, pgstatDBEntryLen)
+		for i, v := range confl[dboid] {
+			put(b, dbOffConflicts+8*i, v)
+		}
 		put(b, dbOffStatReset, timestampTz(reset))
 		w.Write(b)
 	}
@@ -456,6 +468,7 @@ func resetAllCumulativeStats() {
 	dbStats.relDB = make(map[uint32]uint32)
 	dbStats.funcDB = make(map[uint32]uint32)
 	dbStats.mu.Unlock()
+	catalog.RestoreRecoveryConflictStats(nil)
 	restoredFixed.mu.Lock()
 	restoredFixed.checkpointer = nil
 	restoredFixed.wal = nil
@@ -520,6 +533,7 @@ func loadPgStatFile(data []byte) error {
 	subs := make(map[uint32]*SubscriptionStats)
 	slots := make(map[string]*ReplSlotStats)
 	dbs := make(map[uint32]time.Time)
+	confl := make(map[uint32]catalog.RecoveryConflictCounters)
 	relDB := make(map[uint32]uint32)
 	funcDB := make(map[uint32]uint32)
 	var ckpt *PgStatCheckpointer
@@ -590,6 +604,11 @@ func loadPgStatFile(data []byte) error {
 			switch kind {
 			case pgstatKindDatabase:
 				dbs[dboid] = fromTimestampTz(get(body, dbOffStatReset))
+				var cc catalog.RecoveryConflictCounters
+				for i := range cc {
+					cc[i] = get(body, dbOffConflicts+8*i)
+				}
+				confl[dboid] = cc
 			case pgstatKindRelation:
 				rels[uint32(objid)] = &relStatCounters{
 					numScans:       get(body, tabOffNumScans),
@@ -650,6 +669,7 @@ func loadPgStatFile(data []byte) error {
 			dbStats.relDB = relDB
 			dbStats.funcDB = funcDB
 			dbStats.mu.Unlock()
+			catalog.RestoreRecoveryConflictStats(confl)
 			restoredFixed.mu.Lock()
 			restoredFixed.checkpointer = ckpt
 			restoredFixed.wal = walc
