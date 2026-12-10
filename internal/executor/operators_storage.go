@@ -2910,7 +2910,7 @@ func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role string) string {
 }
 
 func (o *insertOp) Open(ctx *Context) error {
-	if err := preventCommandDuringRecovery(ctx, "INSERT"); err != nil {
+	if err := checkXactReadOnlyTarget(ctx, "INSERT", o.plan.Table); err != nil {
 		return err
 	}
 	if ctx.Pool == nil || ctx.Catalog == nil {
@@ -5261,7 +5261,7 @@ func (o *updateOp) appendUpdateRetRowWithFrom(newRow Row, fromPortion Row) {
 }
 
 func (o *updateOp) Open(ctx *Context) error {
-	if err := preventCommandDuringRecovery(ctx, "UPDATE"); err != nil {
+	if err := checkXactReadOnlyTarget(ctx, "UPDATE", o.plan.Table); err != nil {
 		return err
 	}
 	if ctx.Pool == nil || ctx.Catalog == nil {
@@ -7206,7 +7206,7 @@ func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) {
 }
 
 func (o *deleteOp) Open(ctx *Context) error {
-	if err := preventCommandDuringRecovery(ctx, "DELETE"); err != nil {
+	if err := checkXactReadOnlyTarget(ctx, "DELETE", o.plan.Table); err != nil {
 		return err
 	}
 	if ctx.Pool == nil || ctx.Catalog == nil {

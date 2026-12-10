@@ -277,6 +277,11 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	// the parser for a single-statement simple-query message).
 	case upper == "SHOW TIME ZONE":
 		return s.handleShow(w, sess, "timezone")
+	// transaction_read_only is the transaction's XactReadOnly, which only
+	// the executor knows (a standby, the block's mode,
+	// default_transaction_read_only). M0149-0009a.
+	case isTransactionReadOnlyGUCStmt(upper) && s.cfg.hasStorage():
+		return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts)
 	case strings.HasPrefix(upper, "SHOW "):
 		name := strings.TrimSpace(matchable[len("SHOW "):])
 		if strings.EqualFold(name, "ALL") {
@@ -853,4 +858,24 @@ func extractCString(buf []byte) (string, error) {
 		}
 	}
 	return "", errors.New("missing NUL terminator")
+}
+
+// isTransactionReadOnlyGUCStmt reports a SHOW or SET [SESSION | LOCAL] of
+// transaction_read_only (upper-cased statement text). M0149-0009a.
+func isTransactionReadOnlyGUCStmt(upper string) bool {
+	f := strings.Fields(strings.NewReplacer("=", " = ").Replace(upper))
+	if len(f) < 2 {
+		return false
+	}
+	switch f[0] {
+	case "SHOW":
+		return strings.Trim(f[1], `"`) == "TRANSACTION_READ_ONLY"
+	case "SET":
+		i := 1
+		if f[1] == "SESSION" || f[1] == "LOCAL" {
+			i = 2
+		}
+		return i < len(f) && strings.Trim(f[i], `"`) == "TRANSACTION_READ_ONLY"
+	}
+	return false
 }

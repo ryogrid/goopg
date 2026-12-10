@@ -221,6 +221,10 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	}
 	ectx := executor.NewContext()
 	ectx.Ctx = ctx
+	// COPY FROM is refused on a standby (checkCopyFromReadOnly). M0149-0009a.
+	if s.cfg.IsStandby != nil {
+		ectx.IsStandby = s.cfg.IsStandby()
+	}
 	ectx.Pool = s.cfg.Pool
 	ectx.Catalog = s.cfg.Catalog
 	ectx.TxnMgr = s.cfg.TxnMgr

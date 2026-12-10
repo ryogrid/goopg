@@ -1,6 +1,7 @@
 package postmaster
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 
@@ -250,6 +251,19 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 	switch txNode.Verb {
 	case optimizer.TxBegin:
 		if connTx != nil && !connTx.InExplicit() && autoCommitPtr != nil {
+			// StartTransaction's XactReadOnly, then the BEGIN's own READ
+			// ONLY / READ WRITE item; READ WRITE is refused during recovery
+			// (check_transaction_read_only), and the BEGIN fails with no
+			// block entered. M0149-0009a.
+			readOnly, roErr := executor.BeginReadOnlyMode(ctx, txNode.ReadOnly, txNode.ReadWrite)
+			if roErr != nil {
+				code, msg := errcodes.SystemError, roErr.Error()
+				var ee *executor.ExecError
+				if errors.As(roErr, &ee) {
+					code, msg = errcodes.Code(ee.Code), ee.Message
+				}
+				return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: msg}}
+			}
 			// Promote the current auto-commit transaction to explicit.
 			*autoCommitPtr = false
 			// M0104-0008: honour `BEGIN ISOLATION LEVEL <level>`. The
@@ -328,7 +342,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 			}
 			// Propagate READ ONLY / READ WRITE mode from START TRANSACTION / BEGIN.
 			if connTx.Session() != nil {
-				connTx.Session().SetReadOnlyTxn(txNode.ReadOnly)
+				connTx.Session().SetReadOnlyTxn(readOnly)
 			}
 			// Record the declared READ ONLY / DEFERRABLE modes on the SSI
 			// xact so the snapshot path applies PostgreSQL's GetSafeSnapshot

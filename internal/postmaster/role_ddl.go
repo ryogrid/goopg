@@ -64,6 +64,12 @@ func (s *Server) tryHandleRoleDDL(sql string, dbName string, resolveCurrent curr
 		acting = actingRole[0]
 	}
 	norm := normalizeCompatSQL(sql)
+	// CREATE / ALTER / DROP ROLE are not read-only commands
+	// (ClassifyUtilityCommandAsReadOnly): a standby refuses them.
+	// M0149-0009a.
+	if tag := roleDDLReadOnlyTag(norm); tag != "" && s.cfg.IsStandby != nil && s.cfg.IsStandby() {
+		return true, &roleError{code: errcodes.ReadOnlySQLTransaction, msg: "cannot execute " + tag + " in a read-only transaction"}
+	}
 	switch {
 	case strings.HasPrefix(norm, "create role "), strings.HasPrefix(norm, "create user "),
 		strings.HasPrefix(norm, "create group "):
@@ -1395,6 +1401,19 @@ func roleErrorDetailFields(err error) []libpq.ErrorField {
 func roleErrorDetail(err error) string {
 	if re, ok := err.(*roleError); ok {
 		return re.detail
+	}
+	return ""
+}
+
+// roleDDLReadOnlyTag is the command tag of the role statement norm starts
+// with (CREATE / ALTER / DROP ROLE | USER | GROUP), or "". M0149-0009a.
+func roleDDLReadOnlyTag(norm string) string {
+	for _, verb := range []string{"create", "alter", "drop"} {
+		for _, obj := range []string{"role ", "user ", "group "} {
+			if strings.HasPrefix(norm, verb+" "+obj) {
+				return strings.ToUpper(verb) + " ROLE"
+			}
+		}
 	}
 	return ""
 }

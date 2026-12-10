@@ -67,6 +67,18 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		if stmt.Local && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
 			o.ctx.AddWarningWithHint("25P01", SetLocalOutsideBlockMessage, "")
 		}
+		// transaction_read_only is the current transaction's XactReadOnly,
+		// not a stored setting (check_transaction_read_only). M0149-0009a.
+		if strings.EqualFold(stmt.Name, "transaction_read_only") {
+			ro := !stmt.Default && gucBoolOn(stmt.Value)
+			if !stmt.Default && !gucBoolOn(stmt.Value) && !isGucBoolOff(stmt.Value) {
+				return nil, &ExecError{Code: "22023", Message: fmt.Sprintf("parameter %q requires a Boolean value", "transaction_read_only")}
+			}
+			if stmt.Default {
+				ro = DefaultXactReadOnly(o.ctx)
+			}
+			return nil, setTransactionReadOnly(o.ctx, ro)
+		}
 		// GUC_NOT_WHILE_SEC_REST (guc.c set_config_option): role and
 		// session_authorization cannot change inside a security-definer
 		// function (InLocalUserIdChange). M0146-0157.
@@ -307,6 +319,10 @@ func (o *utilitySettingsOp) nextShow(stmt *parser.ShowStmt) (TupleSlot, error) {
 				return nil, &ExecError{Code: "0A000", Pos: stmt.Pos(), Message: "SHOW is not supported in this executor context"}
 			}
 			value, ok := getSetting(stmt.Name)
+			// transaction_read_only shows the live XactReadOnly. M0149-0009a.
+			if strings.EqualFold(stmt.Name, "transaction_read_only") {
+				value, ok = onOff(XactReadOnly(o.ctx)), true
+			}
 			if !ok {
 				return nil, &ExecError{Code: "42704", Pos: stmt.Pos(), Message: fmt.Sprintf("unrecognized configuration parameter %q", stmt.Name)}
 			}

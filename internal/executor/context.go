@@ -2203,6 +2203,12 @@ func (c *Context) MaterializeWriterXID() error {
 	if c.TxnMgr == nil {
 		return &ExecError{Code: "XX000", Message: "executor: no TxnMgr in context"}
 	}
+	// GetNewTransactionId (access/transam/varsup.c): a standby never
+	// assigns an xid — every write path is refused before reaching here, and
+	// this is the backstop. M0149-0009a.
+	if c.IsStandby {
+		return &ExecError{Code: "XX000", Message: "cannot assign TransactionIds during recovery"}
+	}
 	xid, err := c.TxnMgr.AssignXID(c.Tx)
 	if err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}

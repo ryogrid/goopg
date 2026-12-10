@@ -763,6 +763,14 @@ func (o *lockRowsOp) Schema() optimizer.Schema { return o.plan.Output() }
 
 func (o *lockRowsOp) Open(ctx *Context) error {
 	o.ctx = ctx
+	// ExecCheckXactReadOnly: a row lock needs UPDATE permission, so a
+	// read-only transaction (and a standby) refuses SELECT ... FOR
+	// UPDATE / SHARE on a non-temporary table. M0149-0009a.
+	for _, l := range o.plan.Locks {
+		if err := checkXactReadOnlyTarget(ctx, lockRowsCommandName(o.plan.Locks), l.Table); err != nil {
+			return err
+		}
+	}
 	// Per-execution state reset — Open doubles as this operator's ExecReScan
 	// entry point. A correlated sublink that carries FOR UPDATE is re-run per
 	// outer row, and again during an EvalPlanQual recheck (classifySubPlan maps

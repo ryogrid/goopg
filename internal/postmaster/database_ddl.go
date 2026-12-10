@@ -1698,6 +1698,12 @@ func (s *Server) tryHandleDatabaseDDL(sql string, liveDBName string, actingRole 
 // tryHandleDatabaseDDLWith is tryHandleDatabaseDDL with the calling
 // session's statement context and lock identity (st may be nil).
 func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBName string, actingRole string, resolveCurrent currentGUCResolver) (bool, string, error) {
+	// CREATE / ALTER / DROP DATABASE are not read-only commands
+	// (ClassifyUtilityCommandAsReadOnly): a standby refuses them.
+	// M0149-0009a.
+	if tag := databaseDDLCommandTag(sql); tag != "" && s.cfg.IsStandby != nil && s.cfg.IsStandby() {
+		return true, "", &databaseDDLError{code: errcodes.ReadOnlySQLTransaction, msg: "cannot execute " + tag + " in a read-only transaction"}
+	}
 	if err := s.refuseAlterInvalidDatabase(sql); err != nil {
 		return true, "", err
 	}

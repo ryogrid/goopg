@@ -282,19 +282,19 @@ ANALYZE ANALYZE	AnalyzeStmt{Verbose=false,SkipLocked=false,Targets=∅,TargetCol
 ANALYZE VERBOSE t	AnalyzeStmt{Verbose=true,SkipLocked=false,Targets=[ObjectName{Schema="",Name="t"}],TargetCols=[∅]}
 ANALYZE t	AnalyzeStmt{Verbose=false,SkipLocked=false,Targets=[ObjectName{Schema="",Name="t"}],TargetCols=[∅]}
 ANALYZE t (a, b)	AnalyzeStmt{Verbose=false,SkipLocked=false,Targets=[ObjectName{Schema="",Name="t"}],TargetCols=[["a","b"]]}
-BEGIN	BeginStmt{IsolationLevel="",ReadOnly=false,Deferrable=false}
-BEGIN ISOLATION LEVEL REPEATABLE READ, READ WRITE	BeginStmt{IsolationLevel="repeatable read",ReadOnly=false,Deferrable=false}
-BEGIN ISOLATION LEVEL SERIALIZABLE	BeginStmt{IsolationLevel="serializable",ReadOnly=false,Deferrable=false}
-BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY	BeginStmt{IsolationLevel="serializable",ReadOnly=true,Deferrable=false}
-BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY	BeginStmt{IsolationLevel="serializable",ReadOnly=true,Deferrable=false}
-BEGIN NOT DEFERRABLE	BeginStmt{IsolationLevel="",ReadOnly=false,Deferrable=false}
-BEGIN READ ONLY	BeginStmt{IsolationLevel="",ReadOnly=true,Deferrable=false}
-BEGIN READ ONLY, DEFERRABLE	BeginStmt{IsolationLevel="",ReadOnly=true,Deferrable=true}
-BEGIN TRANSACTION	BeginStmt{IsolationLevel="",ReadOnly=false,Deferrable=false}
-BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ	BeginStmt{IsolationLevel="repeatable read",ReadOnly=false,Deferrable=false}
-BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE	BeginStmt{IsolationLevel="serializable",ReadOnly=true,Deferrable=true}
-BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY	BeginStmt{IsolationLevel="serializable",ReadOnly=true,Deferrable=false}
-BEGIN WORK	BeginStmt{IsolationLevel="",ReadOnly=false,Deferrable=false}
+BEGIN	BeginStmt{IsolationLevel="",ReadOnly=false,ReadWrite=false,Deferrable=false}
+BEGIN ISOLATION LEVEL REPEATABLE READ, READ WRITE	BeginStmt{IsolationLevel="repeatable read",ReadOnly=false,ReadWrite=true,Deferrable=false}
+BEGIN ISOLATION LEVEL SERIALIZABLE	BeginStmt{IsolationLevel="serializable",ReadOnly=false,ReadWrite=false,Deferrable=false}
+BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY	BeginStmt{IsolationLevel="serializable",ReadOnly=true,ReadWrite=false,Deferrable=false}
+BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY	BeginStmt{IsolationLevel="serializable",ReadOnly=true,ReadWrite=false,Deferrable=false}
+BEGIN NOT DEFERRABLE	BeginStmt{IsolationLevel="",ReadOnly=false,ReadWrite=false,Deferrable=false}
+BEGIN READ ONLY	BeginStmt{IsolationLevel="",ReadOnly=true,ReadWrite=false,Deferrable=false}
+BEGIN READ ONLY, DEFERRABLE	BeginStmt{IsolationLevel="",ReadOnly=true,ReadWrite=false,Deferrable=true}
+BEGIN TRANSACTION	BeginStmt{IsolationLevel="",ReadOnly=false,ReadWrite=false,Deferrable=false}
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ	BeginStmt{IsolationLevel="repeatable read",ReadOnly=false,ReadWrite=false,Deferrable=false}
+BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE	BeginStmt{IsolationLevel="serializable",ReadOnly=true,ReadWrite=false,Deferrable=true}
+BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY	BeginStmt{IsolationLevel="serializable",ReadOnly=true,ReadWrite=false,Deferrable=false}
+BEGIN WORK	BeginStmt{IsolationLevel="",ReadOnly=false,ReadWrite=false,Deferrable=false}
 CALL p	CallStmt{Name=ObjectName{Schema="",Name="p"},Args=∅,ArgNames=∅}
 CALL p()	CallStmt{Name=ObjectName{Schema="",Name="p"},Args=[],ArgNames=∅}
 CALL p(1, 2)	CallStmt{Name=ObjectName{Schema="",Name="p"},Args=[IntegerConst{Value=1},IntegerConst{Value=2}],ArgNames=∅}
@@ -1561,7 +1561,7 @@ SET CONSTRAINTS s.a, t.b DEFERRED	SetConstraintsStmt{All=false,Names=["a","b"],D
 SET LOCAL ROLE admin	SetStmt{Local=true,Name="role",Value="admin",Default=false,Args=∅}
 SET LOCAL ROLE r1	SetStmt{Local=true,Name="role",Value="r1",Default=false,Args=∅}
 SET LOCAL SESSION AUTHORIZATION regress_seq_user	SetStmt{Local=true,Name="session_authorization",Value="regress_seq_user",Default=false,Args=∅}
-SET LOCAL TRANSACTION ISOLATION LEVEL SERIALIZABLE	SetTransactionStmt{IsolationLevel="serializable",Local=true}
+SET LOCAL TRANSACTION ISOLATION LEVEL SERIALIZABLE	SetTransactionStmt{IsolationLevel="serializable",Local=true,ReadOnly=false,ReadWrite=false}
 SET LOCAL x = 1	SetStmt{Local=true,Name="x",Value="1",Default=false,Args=[SetArg{Kind=0,Val="1"}]}
 SET LOCAL x = off	SetStmt{Local=true,Name="x",Value="off",Default=false,Args=[SetArg{Kind=2,Val="off"}]}
 SET ROLE NONE	SetStmt{Local=false,Name="role",Value="none",Default=false,Args=∅}
@@ -1573,11 +1573,11 @@ SET SESSION AUTHORIZATION u	SetStmt{Local=false,Name="session_authorization",Val
 SET SESSION AUTHORIZATION x	SetStmt{Local=false,Name="session_authorization",Value="x",Default=false,Args=∅}
 SET SESSION ROLE admin	SetStmt{Local=false,Name="role",Value="admin",Default=false,Args=∅}
 SET SESSION x = 1	SetStmt{Local=false,Name="x",Value="1",Default=false,Args=[SetArg{Kind=0,Val="1"}]}
-SET TRANSACTION ISOLATION LEVEL READ COMMITTED	SetTransactionStmt{IsolationLevel="read committed",Local=false}
-SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY	SetTransactionStmt{IsolationLevel="read committed",Local=false}
-SET TRANSACTION ISOLATION LEVEL REPEATABLE READ	SetTransactionStmt{IsolationLevel="repeatable read",Local=false}
-SET TRANSACTION ISOLATION LEVEL SERIALIZABLE	SetTransactionStmt{IsolationLevel="serializable",Local=false}
-SET TRANSACTION READ ONLY	SetTransactionStmt{IsolationLevel="",Local=false}
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED	SetTransactionStmt{IsolationLevel="read committed",Local=false,ReadOnly=false,ReadWrite=false}
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY	SetTransactionStmt{IsolationLevel="read committed",Local=false,ReadOnly=true,ReadWrite=false}
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ	SetTransactionStmt{IsolationLevel="repeatable read",Local=false,ReadOnly=false,ReadWrite=false}
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE	SetTransactionStmt{IsolationLevel="serializable",Local=false,ReadOnly=false,ReadWrite=false}
+SET TRANSACTION READ ONLY	SetTransactionStmt{IsolationLevel="",Local=false,ReadOnly=true,ReadWrite=false}
 SET debug_parallel_query = off	SetStmt{Local=false,Name="debug_parallel_query",Value="off",Default=false,Args=[SetArg{Kind=2,Val="off"}]}
 SET debug_parallel_query = on	SetStmt{Local=false,Name="debug_parallel_query",Value="on",Default=false,Args=[SetArg{Kind=2,Val="on"}]}
 SET default_transaction_isolation = 'read committed'	SetStmt{Local=false,Name="default_transaction_isolation",Value="read committed",Default=false,Args=[SetArg{Kind=2,Val="read committed"}]}
@@ -1599,10 +1599,10 @@ SET x TO on	SetStmt{Local=false,Name="x",Value="on",Default=false,Args=[SetArg{K
 SET x TO true	SetStmt{Local=false,Name="x",Value="true",Default=false,Args=[SetArg{Kind=2,Val="true"}]}
 SHOW ALL	ShowStmt{All=true,Name=""}
 SHOW x	ShowStmt{All=false,Name="x"}
-START TRANSACTION	BeginStmt{IsolationLevel="",ReadOnly=false,Deferrable=false}
-START TRANSACTION ISOLATION LEVEL READ COMMITTED	BeginStmt{IsolationLevel="read committed",ReadOnly=false,Deferrable=false}
-START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY, DEFERRABLE	BeginStmt{IsolationLevel="read committed",ReadOnly=true,Deferrable=true}
-START TRANSACTION READ ONLY DEFERRABLE	BeginStmt{IsolationLevel="",ReadOnly=true,Deferrable=true}
+START TRANSACTION	BeginStmt{IsolationLevel="",ReadOnly=false,ReadWrite=false,Deferrable=false}
+START TRANSACTION ISOLATION LEVEL READ COMMITTED	BeginStmt{IsolationLevel="read committed",ReadOnly=false,ReadWrite=false,Deferrable=false}
+START TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY, DEFERRABLE	BeginStmt{IsolationLevel="read committed",ReadOnly=true,ReadWrite=false,Deferrable=true}
+START TRANSACTION READ ONLY DEFERRABLE	BeginStmt{IsolationLevel="",ReadOnly=true,ReadWrite=false,Deferrable=true}
 TABLE s.t	SelectStmt{With=∅,Distinct=false,DistinctOn=∅,Targets=[ResTarget{Alias="",Expr=StarExpr{Schema="",Table=""}}],From=[RangeVar{Schema="s",Name="t",Alias="",Columns=∅,Subquery=∅,TableFunc=∅,Only=false,Lateral=false,GroupedJoinUnaliased=false,TableSample=∅}],FromExprs=[FromExpr{Base=RangeVar{Schema="s",Name="t",Alias="",Columns=∅,Subquery=∅,TableFunc=∅,Only=false,Lateral=false,GroupedJoinUnaliased=false,TableSample=∅},Joins=∅}],Where=∅,GroupBy=∅,Having=∅,OrderBy=∅,Limit=∅,Offset=∅,WithTies=false,SetOp=∅,Parenthesized=false,SetOpOperand=∅,Locking=∅,ValuesRows=∅,WindowClause=∅,GroupingSets=∅}
 TABLE sometable	SelectStmt{With=∅,Distinct=false,DistinctOn=∅,Targets=[ResTarget{Alias="",Expr=StarExpr{Schema="",Table=""}}],From=[RangeVar{Schema="",Name="sometable",Alias="",Columns=∅,Subquery=∅,TableFunc=∅,Only=false,Lateral=false,GroupedJoinUnaliased=false,TableSample=∅}],FromExprs=[FromExpr{Base=RangeVar{Schema="",Name="sometable",Alias="",Columns=∅,Subquery=∅,TableFunc=∅,Only=false,Lateral=false,GroupedJoinUnaliased=false,TableSample=∅},Joins=∅}],Where=∅,GroupBy=∅,Having=∅,OrderBy=∅,Limit=∅,Offset=∅,WithTies=false,SetOp=∅,Parenthesized=false,SetOpOperand=∅,Locking=∅,ValuesRows=∅,WindowClause=∅,GroupingSets=∅}
 TABLE sometable ORDER BY a	SelectStmt{With=∅,Distinct=false,DistinctOn=∅,Targets=[ResTarget{Alias="",Expr=StarExpr{Schema="",Table=""}}],From=[RangeVar{Schema="",Name="sometable",Alias="",Columns=∅,Subquery=∅,TableFunc=∅,Only=false,Lateral=false,GroupedJoinUnaliased=false,TableSample=∅}],FromExprs=[FromExpr{Base=RangeVar{Schema="",Name="sometable",Alias="",Columns=∅,Subquery=∅,TableFunc=∅,Only=false,Lateral=false,GroupedJoinUnaliased=false,TableSample=∅},Joins=∅}],Where=∅,GroupBy=∅,Having=∅,OrderBy=[SortBy{Expr=ColumnRef{Schema="",Table="",Column="a"},Desc=false,UsingOp="",NullsFirst=∅}],Limit=∅,Offset=∅,WithTies=false,SetOp=∅,Parenthesized=false,SetOpOperand=∅,Locking=∅,ValuesRows=∅,WindowClause=∅,GroupingSets=∅}

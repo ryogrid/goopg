@@ -2685,7 +2685,7 @@ Priority` banner at the head of this file currently says (item 10 tail as of
       `quote\_all\_identifiers`, `transform\_null\_equals`, `array\_nulls`\), so they must not be registered
       inert\.
 
-- [ ] **Read\-only transactions are not enforced; `default\_transaction\_read\_only` is ignored** \(found 2026\-10\-14
+- [x] **Read\-only transactions are not enforced; `default\_transaction\_read\_only` is ignored** \(found 2026\-10\-14
   during the GUC registry work\)\.
   Kind: bug
   Placement: below item 10 \(owner decision 2026\-10\-16, S7 carve\-out\) — filed, does not displace parity work\.
@@ -2705,6 +2705,7 @@ Priority` banner at the head of this file currently says (item 10 tail as of
     default\_transaction\_read\_only at transaction start; register the transaction\_\* characteristic GUCs as
     views of the live transaction state \(check\_transaction\_read\_only / check\_XactIsoLevel rules\)\.
   - Expected instrument: regress `transactions` \(read\-only cases\) and `guc`; a postmaster test of each repro\.
+  - 2026\-12\-10 \(done with M0149\-0009a\): enforcement landed \(BEGIN / SET TRANSACTION READ ONLY, default\_transaction\_read\_only, SHOW transaction\_read\_only, the SET tag\). The live transaction\_isolation / transaction\_deferrable views and FirstSnapshotSet are ledgered \(2026\-12\-10 M0149\-0009a row\).
 
 - [ ] **A rolled\-back DROP of a partition, an inheritance tree or a CASCADE target loses the table** \(found
   2026\-10\-14 during M0122\-0009 S6b\)\.
@@ -15975,7 +15976,7 @@ verify each at HEAD when the task starts.
   Parent: none
   Upstream: `postgres/src/test/recovery/t/008_fsm_truncation.pl` — FSM-driven INSERT after truncation on a promoted standby.
   Likely prerequisites \(verify at start\): PG-format FSM fork + FPIs, FSM/VM truncation in `XLOG_SMGR_TRUNCATE` replay, promotion of a streaming standby. Overlap: VACUUM tail truncation emitting no `XLOG_SMGR_TRUNCATE` is the M0122-0009c finding \(deferral ledger 2026-10-13; no fix\_plan entry exists at filing — reference it if filed, else file it here\).
-- [ ] **M0149-0009a — a standby in recovery must be read-only: every transaction during recovery raises 25006 on writes** \(filed 2026-11-15 by the owner session; S2 — divergent data on a standby\)
+- [x] **M0149-0009a — a standby in recovery must be read-only: every transaction during recovery raises 25006 on writes** \(filed 2026-11-15 by the owner session; S2 — divergent data on a standby\)
   Kind: impl
   Parent: none
   - 2026-12-10 owner placement: re-parented to `none` and placed in the
@@ -16000,6 +16001,16 @@ verify each at HEAD when the task starts.
   - Verification: postmaster/testport test on a goopg standby \(writes, DDL, `txid\_current\(\)`, `SET TRANSACTION
     READ WRITE` all fail with PG's SQLSTATEs and texts; `SHOW transaction\_read\_only` = `on`\), then the same
     statements succeed after `pg\_ctl promote`; mixed variant with a PG 18.3 primary → goopg standby.
+  - 2026\-12\-10 \(done\): read\-only transactions are enforced, and a standby runs every transaction read\-only.
+    - XactReadOnly is true on a standby, follows BEGIN / SET TRANSACTION READ ONLY \| READ WRITE in a block, and follows default\_transaction\_read\_only otherwise. check\_transaction\_read\_only rules apply: 25001 inside a subtransaction, 0A000 during recovery.
+    - ExecCheckXactReadOnly covers DML and row locks, with the temp\-table exemption.
+    - ClassifyUtilityCommandAsReadOnly and PreventCommandDuringRecovery cover DDL / VACUUM / ANALYZE / CLUSTER / REINDEX \(command tags moved to executor/command\_tag.go\).
+    - On a standby, role and database DDL, LISTEN / NOTIFY, 2PC and COPY FROM are refused, and xid assignment fails.
+    - SET / SHOW transaction\_read\_only are live; SET TRANSACTION now completes with tag SET.
+    - The extended\-protocol and COPY contexts now set IsStandby; extended\-protocol writes on a standby used to succeed.
+    - Tests: TestReadOnlyTransactionsAndStandby \(postmaster\), TestXactReadOnlyChecks \(executor\), and TestE2E\_NativeOnlyReplicationAndPromotion now asserts the standby refuses writes before promotion.
+    - Texts were checked against a PG 18.3 primary / standby pair. Residuals are in the ledger \(2026\-12\-10 M0149\-0009a row\). Also closes the prerequisite "Read\-only transactions are not enforced".
+  Movement: regress — transactions 257→208 mismatch lines \(inventory re\-pinned\)
 - [x] **M0149-0010 — port recovery/t/015_promotion_pages.pl**
   Kind: impl
   Parent: none

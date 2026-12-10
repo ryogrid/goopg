@@ -1720,10 +1720,10 @@ func (p *parser) parseBeginModes(s *BeginStmt) (Stmt, error) {
 			s.IsolationLevel = level
 		case p.acceptIdentKeyword("read"):
 			if p.acceptIdentKeyword("only") {
-				s.ReadOnly = true
+				s.ReadOnly, s.ReadWrite = true, false
 			} else {
 				_ = p.acceptIdentKeyword("write")
-				s.ReadOnly = false
+				s.ReadOnly, s.ReadWrite = false, true
 			}
 		case p.acceptKeyword(KwNot):
 			// DEFERRABLE is an unreserved keyword token (KwDeferrable), not an

@@ -1072,6 +1072,7 @@ tx_begin:
 				m := $4.(*txModes)
 				b := NewBeginStmt($3)
 				b.IsolationLevel, b.ReadOnly, b.Deferrable = m.iso, m.ro, m.def
+				b.ReadWrite = m.rwSet && !m.ro
 				$$ = b
 			}
 	| START TRANSACTION begin_pos opt_tx_modes
@@ -1079,6 +1080,7 @@ tx_begin:
 				m := $4.(*txModes)
 				b := NewBeginStmt($3)
 				b.IsolationLevel, b.ReadOnly, b.Deferrable = m.iso, m.ro, m.def
+				b.ReadWrite = m.rwSet && !m.ro
 				$$ = b
 			}
 
@@ -1098,8 +1100,8 @@ tx_mode_list:
 
 tx_mode:
 		ISOLATION LEVEL iso_level     { i := &txModes{}; i.iso = $3.(string); $$ = i }
-	| READ ONLY                         { i := &txModes{}; i.ro = true; $$ = i }
-	| READ WRITE                       { $$ = &txModes{} }
+	| READ ONLY                         { i := &txModes{}; i.ro = true; i.rwSet = true; $$ = i }
+	| READ WRITE                       { i := &txModes{}; i.rwSet = true; $$ = i }
 	| DEFERRABLE                       { i := &txModes{}; i.def = true; $$ = i }
 	| NOT DEFERRABLE                   { $$ = &txModes{} } /* gram.y transaction_mode_item */
 
@@ -1244,12 +1246,15 @@ set_value_atom:
 
 /* SET [SESSION|LOCAL] TRANSACTION <modes> — gram.y TransactionStmt. Reuses
    tx_mode_list, so ISOLATION LEVEL / READ ONLY|WRITE / [NOT] DEFERRABLE all
-   parse; only the isolation level reaches the AST, as in legacy. */
+   parse; the isolation level and READ ONLY / READ WRITE reach the AST
+   (M0149-0009a), DEFERRABLE does not. */
 set_transaction_stmt:
 		SET set_scope TRANSACTION tx_mode_list
 			{
 				m := $4.(*txModes)
-				$$ = NewSetTransactionStmt(0, m.iso, $2)
+				st := NewSetTransactionStmt(0, m.iso, $2)
+				st.ReadOnly, st.ReadWrite = m.ro, m.rwSet && !m.ro
+				$$ = st
 			}
 
 set_scope:

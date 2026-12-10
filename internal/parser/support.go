@@ -1141,6 +1141,10 @@ type txModes struct {
 	iso string
 	ro  bool
 	def bool
+	// rwSet is true when READ ONLY or READ WRITE was given; ro then holds the
+	// last one (transaction_read_only is set item by item, so the later item
+	// wins). M0149-0009a.
+	rwSet bool
 }
 
 // constrAttrs carries a table-level constraint's ConstraintAttributeSpec
@@ -1607,8 +1611,8 @@ func mergeTxModes(acc, next *txModes) *txModes {
 	if next.iso != "" {
 		acc.iso = next.iso
 	}
-	if next.ro {
-		acc.ro = true
+	if next.rwSet {
+		acc.ro, acc.rwSet = next.ro, true
 	}
 	if next.def {
 		acc.def = true

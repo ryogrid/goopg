@@ -241,6 +241,11 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
+	// standard_ProcessUtility's read-only gate: catalog changes are refused
+	// in a read-only transaction and on a standby. M0149-0009a.
+	if err := checkUtilityReadOnly(o.ctx, o.plan.Stmt, DDLCommandTag(o.plan.Stmt)); err != nil {
+		return nil, err
+	}
 	if err := o.checkCreationNamespace(); err != nil {
 		return nil, err
 	}

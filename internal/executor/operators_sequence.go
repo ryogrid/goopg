@@ -785,7 +785,7 @@ func evalNextval(args []Datum, ctx *Context) (Datum, error) {
 	name := seqNameFromDatum(args[0], ctx)
 	dbOid := ctxSeqDBOid(ctx)
 	// Read-only transaction guard: non-temp sequences cannot be advanced.
-	if ctx != nil && ctx.Session != nil && ctx.Session.IsReadOnlyTxn() && !IsSequenceTemporary(name, dbOid) {
+	if XactReadOnly(ctx) && !IsSequenceTemporary(name, dbOid) {
 		return Datum{}, &ExecError{Code: "25006", Message: "cannot execute nextval() in a read-only transaction"}
 	}
 	s := LookupSequence(name, dbOid)
@@ -872,7 +872,7 @@ func evalSetval(args []Datum, ctx *Context) (Datum, error) {
 	name := seqNameFromDatum(args[0], ctx)
 	dbOid := ctxSeqDBOid(ctx)
 	// Read-only transaction guard: non-temp sequences cannot be set.
-	if ctx != nil && ctx.Session != nil && ctx.Session.IsReadOnlyTxn() && !IsSequenceTemporary(name, dbOid) {
+	if XactReadOnly(ctx) && !IsSequenceTemporary(name, dbOid) {
 		return Datum{}, &ExecError{Code: "25006", Message: "cannot execute setval() in a read-only transaction"}
 	}
 	value := args[1].Int

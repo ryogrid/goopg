@@ -53,7 +53,9 @@ func (o *vacuumOp) Schema() optimizer.Schema { return nil }
 
 func (o *vacuumOp) Open(ctx *Context) error {
 	o.ctx = ctx
-	return nil
+	// Allowed in a read-only transaction, refused during recovery
+	// (ClassifyUtilityCommandAsReadOnly). M0149-0009a.
+	return checkUtilityReadOnly(ctx, o.plan.Stmt, UtilityCommandTag(o.plan.Stmt))
 }
 
 func (o *vacuumOp) Close() error { return nil }

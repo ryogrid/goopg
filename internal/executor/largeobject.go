@@ -105,7 +105,7 @@ func loCompatPrivileges(ctx *Context) bool {
 
 // loPreventReadOnly is PreventCommandIfReadOnly for the large-object writers.
 func loPreventReadOnly(ctx *Context, fn string) error {
-	if ctx.Session != nil && ctx.Session.IsReadOnlyTxn() {
+	if XactReadOnly(ctx) {
 		return &ExecError{Code: "25006", Message: fmt.Sprintf("cannot execute %s in a read-only transaction", fn)}
 	}
 	return nil

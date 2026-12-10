@@ -18114,6 +18114,11 @@ case "pg_char_to_encoding":
 		// M0146-0043: GetTopTransactionId (xact.c) — assigns the top-level
 		// transaction's xid on first use, as a read-only transaction has
 		// none yet, and returns it (never a savepoint's subxact xid).
+		// pg_current_xact_id (xid8funcs.c): PreventCommandDuringRecovery
+		// first. M0149-0009a.
+		if err := preventCommandDuringRecovery(ctx, "pg_current_xact_id()"); err != nil {
+			return Datum{}, err
+		}
 		if top := topLevelXID(ctx); top != 0 {
 			return Datum{Kind: KindInt, Int: int64(top)}, nil
 		}

@@ -231,6 +231,11 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// Stage 9 (D4.2): tear down SubPlan rescan handles with the
 	// statement's Context (see dispatch.go for rationale).
 	defer ectx.CloseSubPlans()
+	// A standby runs every statement read-only, whichever protocol carries
+	// it (the simple path's twin, dispatch.go). M0149-0009a.
+	if s.cfg.IsStandby != nil {
+		ectx.IsStandby = s.cfg.IsStandby()
+	}
 	// M0127-P3.3: the extended protocol's twin of the simple path's
 	// per-statement spill-file release (dispatch.go). Extended Execute is
 	// one statement, so the dispatch scope IS the statement scope here.

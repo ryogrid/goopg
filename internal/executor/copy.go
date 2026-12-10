@@ -323,6 +323,9 @@ func NewCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 	if plan.Table == nil {
 		return nil, &ExecError{Code: "0A000", Pos: plan.Pos(), Message: "COPY FROM requires a target table"}
 	}
+	if err := checkCopyFromReadOnly(ctx, plan.Table); err != nil {
+		return nil, err
+	}
 	if err := rejectFileEndpoint(plan); err != nil {
 		return nil, err
 	}
@@ -1072,6 +1075,9 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 	}
 	if plan.Table == nil {
 		return 0, &ExecError{Code: "0A000", Pos: plan.Pos(), Message: "COPY FROM requires a target table"}
+	}
+	if err := checkCopyFromReadOnly(ctx, plan.Table); err != nil {
+		return 0, err
 	}
 	f, err := os.Open(plan.Filename)
 	if err != nil {

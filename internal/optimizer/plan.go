@@ -3415,6 +3415,7 @@ type Transaction struct {
 	Name           string // savepoint name for TxSavepoint / TxRelease / TxRollbackTo
 	IsolationLevel string // for TxBegin: "read committed", "repeatable read", etc.; "" = session default
 	ReadOnly       bool   // for TxBegin: true when BEGIN/START TRANSACTION READ ONLY
+	ReadWrite      bool   // for TxBegin: true when BEGIN/START TRANSACTION READ WRITE (M0149-0009a)
 	Deferrable     bool   // for TxBegin: true when BEGIN/START TRANSACTION DEFERRABLE
 }
 

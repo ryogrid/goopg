@@ -144,6 +144,20 @@ func isTwoPhaseStmt(stmt parser.Stmt) bool {
 // PREPARED. It returns handled=true when stmt is one of those (err carries the
 // protocol result); handled=false leaves stmt for the normal planning path.
 func (s *Server) execTwoPhaseStmt(w *libpq.FrameWriter, ctx *executor.Context, stmt parser.Stmt, connTx *connTxState, autoCommitPtr *bool) (bool, error) {
+	// PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED are allowed
+	// in a read-only transaction but not during recovery
+	// (ClassifyUtilityCommandAsReadOnly): a standby writes no WAL of its own.
+	// M0149-0009a.
+	if isTwoPhaseStmt(stmt) && s.cfg.IsStandby != nil && s.cfg.IsStandby() {
+		tag := "PREPARE TRANSACTION"
+		switch stmt.(type) {
+		case *parser.CommitPreparedStmt:
+			tag = "COMMIT PREPARED"
+		case *parser.RollbackPreparedStmt:
+			tag = "ROLLBACK PREPARED"
+		}
+		return true, s.writeQueryError(w, errcodes.ReadOnlySQLTransaction, "cannot execute "+tag+" during recovery")
+	}
 	switch st := stmt.(type) {
 	case *parser.PrepareTransactionStmt:
 		return true, s.execPrepareTransaction(w, ctx, st, connTx, autoCommitPtr)

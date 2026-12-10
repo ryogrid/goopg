@@ -41,6 +41,10 @@ type BeginStmt struct {
 	pos            int
 	IsolationLevel string // "" = use session default
 	ReadOnly       bool   // true when START TRANSACTION READ ONLY / BEGIN READ ONLY
+	// ReadWrite is true when READ WRITE was given (and not overridden by a
+	// later READ ONLY): it overrides default_transaction_read_only, and is
+	// refused during recovery. M0149-0009a.
+	ReadWrite bool
 	// Deferrable is true when the DEFERRABLE transaction mode was supplied
 	// (and NOT cleared by a later NOT DEFERRABLE). For a SERIALIZABLE READ ONLY
 	// transaction it requests the GetSafeSnapshot deferral (predicate.c): the
@@ -53,12 +57,16 @@ func (s *BeginStmt) Pos() int  { return s.pos }
 func (s *BeginStmt) stmtNode() {}
 
 // SetTransactionStmt — `SET [LOCAL] TRANSACTION transaction_mode ...`.
-// Currently only parses ISOLATION LEVEL; other modes (READ ONLY / READ WRITE,
-// DEFERRABLE) are accepted syntactically but silently ignored.  M0096-0002.
+// ISOLATION LEVEL and READ ONLY / READ WRITE reach the AST; DEFERRABLE is
+// accepted syntactically but ignored.  M0096-0002, M0149-0009a.
 type SetTransactionStmt struct {
 	pos            int
 	IsolationLevel string // "" = not specified; set isolation level on session
 	Local          bool
+	// ReadOnly / ReadWrite: READ ONLY or READ WRITE was given (the later one
+	// wins); neither when the statement names no access mode. M0149-0009a.
+	ReadOnly  bool
+	ReadWrite bool
 }
 
 func (s *SetTransactionStmt) Pos() int  { return s.pos }

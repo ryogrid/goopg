@@ -59,7 +59,9 @@ func (o *analyzeOp) Schema() optimizer.Schema { return nil }
 
 func (o *analyzeOp) Open(ctx *Context) error {
 	o.ctx = ctx
-	return nil
+	// Allowed in a read-only transaction, refused during recovery
+	// (ClassifyUtilityCommandAsReadOnly). M0149-0009a.
+	return checkUtilityReadOnly(ctx, o.stmt, UtilityCommandTag(o.stmt))
 }
 
 func (o *analyzeOp) Next() (TupleSlot, error) {

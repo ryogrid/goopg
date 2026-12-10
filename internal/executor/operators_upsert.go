@@ -134,7 +134,7 @@ func (o *upsertOp) appendUpsertRetRow(row Row) {
 }
 
 func (o *upsertOp) Open(ctx *Context) error {
-	if err := preventCommandDuringRecovery(ctx, "INSERT"); err != nil {
+	if err := checkXactReadOnlyTarget(ctx, "INSERT", o.plan.Table); err != nil {
 		return err
 	}
 	if ctx.Pool == nil || ctx.Catalog == nil {
