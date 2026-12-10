@@ -59,6 +59,10 @@ type Slot struct {
 	// docs/design/0005-0001-streaming-replication-architecture.md
 	// (§ Replication slot retention semantics).
 	Invalidated bool `json:"invalidated"`
+	// InvalidationCause is GetSlotInvalidationCauseName of the reason the
+	// slot was invalidated ("wal_removed", "idle_timeout"); empty while it is
+	// valid. pg_replication_slots.invalidation_reason. M0149-0037.
+	InvalidationCause string `json:"-"`
 
 	// Plugin names the output plugin a logical slot drives
 	// (e.g. "pgoutput"). Empty for physical slots. Maps to
@@ -147,9 +151,22 @@ func (e *SlotInvalidatedError) Detail() string {
 
 func (e *SlotInvalidatedError) Is(target error) bool { return target == ErrSlotInvalidated }
 
-// slotInvalidationCause is GetSlotInvalidationCauseName for the one cause
-// goopg records (RS_INVAL_WAL_REMOVED).
-const slotInvalidationCause = "wal_removed"
+// slotInvalidationCause is GetSlotInvalidationCauseName for
+// RS_INVAL_WAL_REMOVED, and SlotInvalidationCauseIdle for
+// RS_INVAL_IDLE_TIMEOUT.
+const (
+	slotInvalidationCause     = "wal_removed"
+	SlotInvalidationCauseIdle = "idle_timeout"
+)
+
+// causeOf is the slot's invalidation cause name (wal_removed for a slot
+// invalidated before causes were recorded).
+func causeOf(slot *Slot) string {
+	if slot.InvalidationCause != "" {
+		return slot.InvalidationCause
+	}
+	return slotInvalidationCause
+}
 
 // Slots is the process-wide registry. v0 keeps slots in a Go map
 // guarded by a single RWMutex — the cardinality is small (default
@@ -560,7 +577,7 @@ func (s *Slots) AdvancePhysical(name string, moveto uint64) (uint64, error) {
 	// before it looks at restart_lsn (slotfuncs.c), so an invalidated slot
 	// is "can no longer access", not "cannot be advanced".
 	if slot.Invalidated {
-		return 0, &SlotInvalidatedError{Name: name, Cause: slotInvalidationCause}
+		return 0, &SlotInvalidatedError{Name: name, Cause: causeOf(slot)}
 	}
 	if slot.RestartLSN == 0 {
 		return 0, ErrSlotNotReserved
@@ -603,7 +620,7 @@ func (s *Slots) Acquire(name string, pid int32) error {
 	if slot.Invalidated {
 		// The release on the error path stamps inactive_since.
 		slot.InactiveSince = slotsNow()
-		return &SlotInvalidatedError{Name: name, Cause: slotInvalidationCause}
+		return &SlotInvalidatedError{Name: name, Cause: causeOf(slot)}
 	}
 	slot.ActivePID = pid
 	slot.InactiveSince = time.Time{}
@@ -763,15 +780,51 @@ func (s *Slots) InvalidateWALRemoved(oldestLSN uint64) ([]InvalidatedSlot, error
 			continue
 		}
 		restart := slot.RestartLSN
-		slot.Invalidated, slot.RestartLSN = true, 0
+		slot.Invalidated, slot.RestartLSN, slot.InvalidationCause = true, 0, slotInvalidationCause
 		if err := s.writeSlotLocked(slot); err != nil {
 			// Roll back the in-memory flip so a transient I/O failure
 			// does not strand the slot "logically invalidated, durably
 			// alive".
-			slot.Invalidated, slot.RestartLSN = false, restart
+			slot.Invalidated, slot.RestartLSN, slot.InvalidationCause = false, restart, ""
 			return invalidated, err
 		}
 		invalidated = append(invalidated, InvalidatedSlot{Name: slot.Name, RestartLSN: restart})
+	}
+	sort.Slice(invalidated, func(i, j int) bool { return invalidated[i].Name < invalidated[j].Name })
+	return invalidated, nil
+}
+
+// InvalidateIdle is InvalidateObsoleteReplicationSlots with
+// RS_INVAL_IDLE_TIMEOUT (slot.c CanInvalidateIdleSlot /
+// DetermineSlotInvalidationCause): a valid slot that reserves WAL, is not in
+// use, and has been inactive longer than timeoutSec seconds is invalidated;
+// its restart_lsn is kept (only RS_INVAL_WAL_REMOVED clears it). force is
+// the "slot-timeout-inval" injection point: every eligible slot counts as
+// idle since the beginning of time. timeoutSec 0 disables the check, as
+// idle_replication_slot_timeout = 0 does. M0149-0037.
+func (s *Slots) InvalidateIdle(timeoutSec int64, force bool, now time.Time) ([]InvalidatedSlot, error) {
+	if timeoutSec <= 0 {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var invalidated []InvalidatedSlot
+	for _, slot := range s.m {
+		if slot.Invalidated || slot.RestartLSN == 0 || slot.ActivePID != 0 || slot.InactiveSince.IsZero() {
+			continue
+		}
+		idle := now.Sub(slot.InactiveSince)
+		if force {
+			idle = now.Sub(time.Unix(946684800, 0)) // since the PG epoch, as inactive_since = 0
+		} else if idle < time.Duration(timeoutSec)*time.Second {
+			continue
+		}
+		slot.Invalidated, slot.InvalidationCause = true, SlotInvalidationCauseIdle
+		if err := s.writeSlotLocked(slot); err != nil {
+			slot.Invalidated, slot.InvalidationCause = false, ""
+			return invalidated, err
+		}
+		invalidated = append(invalidated, InvalidatedSlot{Name: slot.Name, RestartLSN: slot.RestartLSN, IdleSeconds: int64(idle / time.Second)})
 	}
 	sort.Slice(invalidated, func(i, j int) bool { return invalidated[i].Name < invalidated[j].Name })
 	return invalidated, nil
@@ -782,6 +835,8 @@ func (s *Slots) InvalidateWALRemoved(oldestLSN uint64) ([]InvalidatedSlot, error
 type InvalidatedSlot struct {
 	Name       string
 	RestartLSN uint64
+	// IdleSeconds is the slot's idle time, for an idle_timeout invalidation.
+	IdleSeconds int64
 }
 
 // validSlotName mirrors upstream's check in

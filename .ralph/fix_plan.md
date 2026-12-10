@@ -16856,6 +16856,16 @@ verify each at HEAD when the task starts.
   Upstream: `postgres/src/test/recovery/t/044_invalidate_inactive_slots.pl` — slot invalidation by `idle_replication_slot_timeout`.
   Likely prerequisites \(verify at start\): checkpoint-time idle invalidation, `invalidation_reason = idle_timeout`, injection point `slot-timeout-inval`, PG log text. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034.
   - 2026\-11\-25 \(blocked\): 044 attaches injection points \(slot\-timeout\-inval\) and skips without the extension; filed the shared prerequisite M0149\-0037a. 046 \(M0149\-0038\) and 035 \(M0149\-0039\) need it too; 041 \(M0149\-0034\) also needs a backend kill.
+  - 2026\-12\-10 DONE \(status flips lineage\-guard\-blocked\). The injection\_points extension already existed
+    \(M0149\-0079a, 3d09f8d55\), so 0037a holds in substance for 044.
+    - Path\-to\-TAP: 044 ← idle\-timeout invalidation.
+    - Landed:
+      - the idle\_replication\_slot\_timeout GUC;
+      - Slots.InvalidateIdle in the checkpoint retention pass, with the slot\-timeout\-inval injection point;
+      - InvalidationCause persisted as RS\_INVAL\_\*;
+      - the pg\_replication\_slots conflicting / invalidation\_reason / failover / synced columns.
+    - Movement: tap 044 — TestPort\_Recovery044InvalidateInactiveSlots passes \(goopg \+ PG 18.3 reference\), promoted to
+      port. Design docs/design/0100\-0149/0149\-0037\-invalidate\-inactive\-slots.md.
 - [ ] **M0149-0037a — an injection\_points equivalent for goopg \(CREATE EXTENSION injection\_points; attach/wakeup/detach; wait and error modes\)**
   Kind: impl
   Parent: M0149-0037

@@ -25,6 +25,9 @@ type KeepSettings struct {
 	MaxWALSizeMB         int64 // max_wal_size
 	WALKeepSizeMB        int64 // wal_keep_size
 	MaxSlotWALKeepSizeMB int64 // max_slot_wal_keep_size
+	// IdleSlotTimeoutSec is idle_replication_slot_timeout in seconds
+	// (0 = off). M0149-0037.
+	IdleSlotTimeoutSec int64
 }
 
 // DefaultKeepSettings are PG 18's defaults.

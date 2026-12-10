@@ -23,13 +23,13 @@ func TestGetWALAvailability(t *testing.T) {
 		{"oldest within max_wal_size", at(5), def, 0, WALAvailReserved},
 		{"kept by the slot beyond max_wal_size", at(3), def, 0, WALAvailExtended},
 		// max_slot_wal_keep_size 2MB: slots keep from segment 8 only.
-		{"past the slot limit, still on disk", at(3), KeepSettings{4, 0, 2}, 2, WALAvailUnreserved},
-		{"past the slot limit, removed", at(3), KeepSettings{4, 0, 2}, 3, WALAvailRemoved},
-		{"within the slot limit", at(8), KeepSettings{4, 0, 2}, 7, WALAvailReserved},
+		{"past the slot limit, still on disk", at(3), KeepSettings{4, 0, 2, 0}, 2, WALAvailUnreserved},
+		{"past the slot limit, removed", at(3), KeepSettings{4, 0, 2, 0}, 3, WALAvailRemoved},
+		{"within the slot limit", at(8), KeepSettings{4, 0, 2, 0}, 7, WALAvailReserved},
 		// wal_keep_size 8MB keeps from segment 2, overriding the slot limit.
-		{"wal_keep_size overrides the slot limit", at(3), KeepSettings{4, 8, 2}, 0, WALAvailExtended},
+		{"wal_keep_size overrides the slot limit", at(3), KeepSettings{4, 8, 2, 0}, 0, WALAvailExtended},
 		// wal_keep_size larger than the WAL written: down to segment 1.
-		{"wal_keep_size from segment 1", at(1), KeepSettings{4, 64, 2}, 0, WALAvailExtended},
+		{"wal_keep_size from segment 1", at(1), KeepSettings{4, 64, 2, 0}, 0, WALAvailExtended},
 	} {
 		st := WALState{CurrPos: curr, MinSlotLSN: tc.target, LastRemovedSegNo: tc.lastRemoved, SegSize: M, Settings: tc.set}
 		if got := GetWALAvailability(tc.target, st); got != tc.want {
@@ -43,7 +43,7 @@ func TestGetWALAvailability(t *testing.T) {
 		t.Errorf("kept by another slot: got %d, want extended", got)
 	}
 	// The oldest unsummarized LSN keeps WAL too.
-	st = WALState{CurrPos: curr, MinSlotLSN: at(8), ExtraKeepLSN: at(3), SegSize: M, Settings: KeepSettings{4, 0, 2}}
+	st = WALState{CurrPos: curr, MinSlotLSN: at(8), ExtraKeepLSN: at(3), SegSize: M, Settings: KeepSettings{4, 0, 2, 0}}
 	if got := GetWALAvailability(at(3), st); got != WALAvailExtended {
 		t.Errorf("kept for summarization: got %d, want extended", got)
 	}
@@ -60,10 +60,10 @@ func TestSafeWALSize(t *testing.T) {
 		set     KeepSettings
 		want    int64
 	}{
-		{8*M + 5, KeepSettings{4, 0, 6}, 15*M - int64(curr)},
-		{8*M + 5, KeepSettings{4, 8, 6}, 17*M - int64(curr)},
-		{3*M + 5, KeepSettings{4, 0, 2}, 6*M - int64(curr)}, // negative: unreserved
-		{0, KeepSettings{4, 0, 1}, 2*M - int64(curr)},       // a slot that reserves no WAL
+		{8*M + 5, KeepSettings{4, 0, 6, 0}, 15*M - int64(curr)},
+		{8*M + 5, KeepSettings{4, 8, 6, 0}, 17*M - int64(curr)},
+		{3*M + 5, KeepSettings{4, 0, 2, 0}, 6*M - int64(curr)}, // negative: unreserved
+		{0, KeepSettings{4, 0, 1, 0}, 2*M - int64(curr)},       // a slot that reserves no WAL
 	} {
 		if got := SafeWALSize(tc.restart, curr, tc.set, M); got != tc.want {
 			t.Errorf("restart %d %+v: got %d, want %d", tc.restart, tc.set, got, tc.want)

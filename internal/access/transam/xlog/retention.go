@@ -33,6 +33,9 @@ import (
 	"fmt"
 	"log/slog"
 	"sync/atomic"
+	"time"
+
+	"github.com/goopg/goopg/internal/utils/injection"
 )
 
 // Retainer is the seam the Checkpointer calls after a checkpoint
@@ -166,6 +169,22 @@ func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
 		}
 		for _, inv := range invalidated {
 			logSlotInvalidation(r.logger(), inv, oldestLSN)
+		}
+	}
+
+	// InvalidateObsoleteReplicationSlots(RS_INVAL_WAL_REMOVED |
+	// RS_INVAL_IDLE_TIMEOUT): the same checkpoint pass invalidates slots
+	// idle longer than idle_replication_slot_timeout. M0149-0037.
+	if r.Slots != nil && r.Settings != nil {
+		if sec := r.Settings().IdleSlotTimeoutSec; sec > 0 {
+			idle, err := r.Slots.InvalidateIdle(sec, injection.Attached("slot-timeout-inval"), time.Now())
+			if err != nil {
+				r.logger().Warn("wal retention: idle slot invalidation failed",
+					"event", EventSlotInvalidated, "err", err)
+			}
+			for _, inv := range idle {
+				logIdleSlotInvalidation(r.logger(), inv, sec)
+			}
 		}
 	}
 
@@ -337,6 +356,16 @@ func logSlotInvalidation(logger *slog.Logger, inv InvalidatedSlot, oldestLSN uin
 		"detail", fmt.Sprintf("The slot's restart_lsn %X/%X exceeds the limit by %d %s.",
 			uint32(inv.RestartLSN>>32), uint32(inv.RestartLSN), ex, unit),
 		"hint", "You might need to increase \"max_slot_wal_keep_size\".",
+		"event", EventSlotInvalidated)
+}
+
+// logIdleSlotInvalidation is ReportSlotInvalidation for
+// RS_INVAL_IDLE_TIMEOUT. M0149-0037.
+func logIdleSlotInvalidation(logger *slog.Logger, inv InvalidatedSlot, timeoutSec int64) {
+	logger.Info(fmt.Sprintf("invalidating obsolete replication slot \"%s\"", inv.Name),
+		"detail", fmt.Sprintf("The slot's idle time of %ds exceeds the configured \"%s\" duration of %ds.",
+			inv.IdleSeconds, "idle_replication_slot_timeout", timeoutSec),
+		"hint", fmt.Sprintf("You might need to increase \"%s\".", "idle_replication_slot_timeout"),
 		"event", EventSlotInvalidated)
 }
 

@@ -942,6 +942,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 				MaxWALSizeMB:         int64(intGUC(registry, "max_wal_size", 1024)),
 				WALKeepSizeMB:        int64(intGUC(registry, "wal_keep_size", 0)),
 				MaxSlotWALKeepSizeMB: int64(intGUC(registry, "max_slot_wal_keep_size", -1)),
+				IdleSlotTimeoutSec:   int64(intGUC(registry, "idle_replication_slot_timeout", 0)),
 			})
 		}
 		// The walwriter and bgwriter re-read their PGC_SIGHUP settings on a

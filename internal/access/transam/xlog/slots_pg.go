@@ -67,8 +67,10 @@ const (
 	slotExtNameLen = 64
 	slotExtSize    = slotExtNameLen // 64
 
-	// RS_INVAL_WAL_REMOVED — the only invalidation cause goopg raises.
+	// RS_INVAL_WAL_REMOVED.
 	rsInvalWALRemoved = 1
+	// rsInvalIdleTimeout is RS_INVAL_IDLE_TIMEOUT (1 << 3). M0149-0037.
+	rsInvalIdleTimeout = 8
 )
 
 var pgSlotCRCTable = crc32.MakeTable(crc32.Castagnoli)
@@ -91,7 +93,11 @@ func marshalSlotBinary(slot *Slot) []byte {
 	binary.LittleEndian.PutUint32(buf[slotOffCatalogXmin:], uint32(slot.CatalogXmin))
 	binary.LittleEndian.PutUint64(buf[slotOffRestartLSN:], slot.RestartLSN)
 	if slot.Invalidated {
-		binary.LittleEndian.PutUint32(buf[slotOffInvalidated:], rsInvalWALRemoved)
+		v := uint32(rsInvalWALRemoved)
+		if slot.InvalidationCause == SlotInvalidationCauseIdle {
+			v = rsInvalIdleTimeout
+		}
+		binary.LittleEndian.PutUint32(buf[slotOffInvalidated:], v)
 	}
 	binary.LittleEndian.PutUint64(buf[slotOffConfirmedFlush:], slot.ConfirmedFlushLSN)
 	binary.LittleEndian.PutUint64(buf[slotOffTwoPhaseAt:], slot.TwoPhaseAt)
@@ -173,6 +179,7 @@ func unmarshalSlotBinary(data []byte, dirName string) (*Slot, error) {
 		RestartLSN:        restartLSN,
 		ConfirmedFlushLSN: confirmedFlush,
 		Invalidated:       invalidatedVal != 0,
+		InvalidationCause: invalidationCauseName(invalidatedVal),
 		Plugin:            plugin,
 		LegacyDatabase:    dbName,
 		DatabaseOID:       dbOID,
@@ -202,4 +209,20 @@ func getNameData(b []byte) string {
 		}
 	}
 	return string(b)
+}
+
+// invalidationCauseName is GetSlotInvalidationCauseName for a state file's
+// ReplicationSlotInvalidationCause value.
+func invalidationCauseName(v uint32) string {
+	switch v {
+	case 0:
+		return ""
+	case rsInvalIdleTimeout:
+		return SlotInvalidationCauseIdle
+	case 2:
+		return "rows_removed"
+	case 4:
+		return "wal_level_insufficient"
+	}
+	return slotInvalidationCause
 }

@@ -439,6 +439,12 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal 
 			// inactive_since (PG 17+): when the slot was last released;
 			// NULL while it is in use. M0149-0078d.
 			{Name: "inactive_since", Type: catalog.Type{Name: "timestamptz"}},
+			// conflicting / invalidation_reason / failover / synced (PG 17+,
+			// pg_get_replication_slots). M0149-0037.
+			{Name: "conflicting", Type: catalog.Type{Name: "bool"}},
+			{Name: "invalidation_reason", Type: catalog.Type{Name: "text"}},
+			{Name: "failover", Type: catalog.Type{Name: "bool"}},
+			{Name: "synced", Type: catalog.Type{Name: "bool"}},
 		},
 		Virtual: true,
 	}
@@ -488,11 +494,41 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal 
 				boolText(sl.TwoPhase), // two_phase (M0149-0068a)
 				twoPhaseAtText(sl),
 				slotInactiveSince(sl),
+				slotConflicting(sl),
+				slotInvalidationReason(sl),
+				"f", // failover: goopg has no failover slots
+				"f", // synced: nor slot synchronization
 			})
 		}
 		return out
 	}
 	return cat.RegisterVirtualTable(tbl)
+}
+
+// slotConflicting is pg_replication_slots.conflicting: NULL for a physical
+// slot; for a logical one, whether it was invalidated by a recovery
+// conflict (rows_removed or wal_level_insufficient).
+func slotConflicting(sl xlog.Slot) string {
+	if sl.Kind != xlog.SlotLogical {
+		return catalog.VirtualNull
+	}
+	switch sl.InvalidationCause {
+	case "rows_removed", "wal_level_insufficient":
+		return "t"
+	}
+	return "f"
+}
+
+// slotInvalidationReason is pg_replication_slots.invalidation_reason:
+// NULL for a valid slot, else GetSlotInvalidationCauseName.
+func slotInvalidationReason(sl xlog.Slot) string {
+	if !sl.Invalidated {
+		return catalog.VirtualNull
+	}
+	if sl.InvalidationCause == "" {
+		return "wal_removed"
+	}
+	return sl.InvalidationCause
 }
 
 // slotInactiveSince renders pg_replication_slots.inactive_since: NULL while a

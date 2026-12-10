@@ -1882,6 +1882,14 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextSigHup,
 		Scope:   ScopeServer,
 	}))
+	// idle_replication_slot_timeout (PG 18, guc_tables.c): seconds a slot
+	// may stay idle before a checkpoint invalidates it; 0 = off. M0149-0037.
+	r.MustRegister(NewVariable(Variable{
+		Name: "idle_replication_slot_timeout", Type: TypeInt, Unit: UnitS, BootVal: "0",
+		MinVal: 0, MaxVal: 2147483647,
+		Context: ContextSigHup,
+		Scope:   ScopeServer,
+	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "wal_receiver_status_interval", Type: TypeInt, Unit: UnitS, BootVal: "10",
 		MinVal: 0, MaxVal: 2147483,
