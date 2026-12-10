@@ -195,3 +195,29 @@ The rest is filed as ordered children of M0149-0031a:
 - **0031e**: the startup-deadlock signal from the cleanup-lock wait.
 
 `pg_stat_database.conflicts = 5` follows once all five counted sections pass.
+
+## M0149-0031b (2026-12-10): lazy cursor portals
+
+- **Portal.** A cursor declared in a transaction block keeps its plan open as a `cursorPortal`
+  (`postmaster/cursor_portal.go`), PG's Portal between `PortalStart` and `PortalDrop`. `DECLARE` opens the plan;
+  `FETCH` pulls only the rows it reaches (`fillCursor`, PG's `PortalRunFetch`). Pulled rows stay in
+  `cursorEntry.Rows`, which serves as the portal's tuplestore for backward `FETCH` and `WHERE CURRENT OF`.
+- **Executor context.** The portal runs under `executor.NewPortalContext`, a copy of the `DECLARE` statement's
+  context. Later statements in the transaction refresh their snapshot and command counter without changing the
+  cursor's.
+  - It owns its spill-file registry, sublink plan handles and memory context.
+  - It owns a cursor-lifetime cancel context, so operators that keep the context they were opened with are not
+    cancelled when the `DECLARE` message ends.
+  - Each pull runs under the `FETCH` statement's context, and notices raised during the pull go to that `FETCH`.
+- **Planning.** A cursor's plan is not parallel: `PerformCursorOpen` does not pass `CURSOR_OPT_PARALLEL_OK`.
+- **Lifetime.** `CLOSE` and `DISCARD ALL` drop the portal. At transaction end the portal is drained and dropped, so
+  goopg's existing behaviour — a cursor survives `COMMIT` with the rows it would have returned — is unchanged.
+  PG instead drops a non-holdable cursor and persists a `WITH HOLD` one (ledger).
+- **Eager path.** Cursors outside a transaction block still materialise at `DECLARE`.
+- **Verification.**
+  - `TestCursorPortalPullsOnFetch`: an error at the fifth row surfaces at the `FETCH` that reaches it, and the
+    `DECLARE` snapshot holds across an `UPDATE`.
+  - Isolation ports: 202 pass, 0 fail.
+  - The 13 cursor-using regress cases are unchanged against the HEAD baseline.
+- **Next for 031.** 0031c: the seq scan must keep its page pinned while that page's tuples are returned (now
+  observable through a suspended portal), and replay must wait for the cleanup lock.

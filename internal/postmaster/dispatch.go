@@ -1012,7 +1012,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				// (design 0118-0063). A materialisation error surfaces at DECLARE
 				// (as in PG, where planning/opening happens at DECLARE).
 				if cur, found := connTx.cursorLookup(dc.Name); found {
-					if err := s.materializeCursor(ectx, cur, dc.Name); err != nil {
+					if err := s.materializeCursor(ectx, cur, dc.Name, connTx.InExplicit(), connTx.SessCtx); err != nil {
 						return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 					}
 				}
@@ -4538,10 +4538,22 @@ func typeOIDFor(t catalog.Type) uint32 {
 // result set on first access and then tracks the cursor position across FETCH
 // FORWARD / FETCH BACKWARD calls. count < 0 means ALL. forward=true for FORWARD
 // (default), false for BACKWARD. M0097-0042 cursor position tracking.
-func (s *Server) executeFetch(_ context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, cursorName string, count int64, forward bool) error {
+func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, cursorName string, count int64, forward bool) error {
 	// Materialise on first access.
 	if !cur.Materialized {
-		if err := s.materializeCursor(ectx, cur, cursorName); err != nil {
+		if err := s.materializeCursor(ectx, cur, cursorName, false, nil); err != nil {
+			return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+		}
+	}
+	// PortalRunFetch: pull from the cursor's open portal only the rows this
+	// FETCH reaches (M0149-0031b). A backward fetch reads rows already
+	// pulled; one that starts past the end (AtEnd) has drained the portal.
+	if forward && cur.portal != nil {
+		want := -1
+		if count >= 0 {
+			want = cur.Pos + int(count)
+		}
+		if err := fillCursor(ctx, ectx, cur, want); err != nil {
 			return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
 	}
@@ -4669,7 +4681,11 @@ func (s *Server) executeFetch(_ context.Context, w *libpq.FrameWriter, ectx *exe
 }
 
 // materializeCursor executes the cursor's SELECT once and buffers all rows in cur.
-func (s *Server) materializeCursor(ectx *executor.Context, cur *cursorEntry, cursorName string) error {
+//
+// With lazy (a cursor declared inside a transaction block), the plan is only
+// opened — PortalStart — and kept as the cursor's portal; FETCH pulls rows from
+// it on demand (M0149-0031b). Otherwise every row is pulled now.
+func (s *Server) materializeCursor(ectx *executor.Context, cur *cursorEntry, cursorName string, lazy bool, sessMctx *mmgr.Context) error {
 	stmts, err := parser.Parse(cur.SQL)
 	if err != nil {
 		return &executor.ExecError{Code: "26000", Message: fmt.Sprintf("cursor query parse error: %v", err)}
@@ -4691,7 +4707,12 @@ func (s *Server) materializeCursor(ectx *executor.Context, cur *cursorEntry, cur
 		return &executor.ExecError{Code: "26000", Message: fmt.Sprintf("cursor \"%s\" query not found", cursorName)}
 	}
 
-	node, planErr := optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ctxPlannerSettings(ectx))
+	// A cursor's plan is not parallel: DECLARE plans without
+	// CURSOR_OPT_PARALLEL_OK (PerformCursorOpen), since a portal can be
+	// suspended between FETCHes.
+	ps := ctxPlannerSettings(ectx)
+	ps.MaxParallelWorkersPerGather = 0
+	node, planErr := optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
 	if planErr != nil {
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}
@@ -4700,40 +4721,45 @@ func (s *Server) materializeCursor(ectx *executor.Context, cur *cursorEntry, cur
 	if buildErr != nil {
 		return buildErr
 	}
-	if openErr := op.Open(ectx); openErr != nil {
-		_ = op.Close()
+	closeCursorPortals([]*cursorEntry{cur})
+	var mctx *mmgr.Context
+	if lazy {
+		mctx = mmgr.Acquire(sessMctx, mmgr.KindStmt)
+	}
+	runCtx := ectx
+	var portal *cursorPortal
+	if lazy {
+		portal = &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
+		// The portal outlives the DECLARE message, whose query context is
+		// cancelled when it ends; an operator that keeps the context it was
+		// opened with keeps the portal's instead.
+		portal.ectx.Ctx, portal.cancel = context.WithCancel(context.Background())
+		runCtx = portal.ectx
+	}
+	if openErr := op.Open(runCtx); openErr != nil {
+		if portal != nil {
+			portal.close()
+		} else {
+			_ = op.Close()
+		}
 		return openErr
 	}
-	defer func() { _ = op.Close() }()
-
 	cur.Schema = op.Schema()
 	cur.Rows = nil
 	cur.TIDs = nil
-	for {
-		slot, nextErr := op.Next()
-		if nextErr == executor.EOF {
-			break
-		}
-		if nextErr != nil {
-			return nextErr
-		}
-		// Clone the row so it survives after the operator is closed.
-		if slot != nil {
-			row := slot.Row()
-			cloned := make(executor.Row, len(row))
-			copy(cloned, row)
-			cur.Rows = append(cur.Rows, cloned)
-			// Capture the slot's carried self-tid for WHERE CURRENT OF
-			// resolution (M0134-0074), in lockstep with Rows. A zero
-			// tid is stored when the slot does not carry one (synthesized
-			// rows) — CURRENT OF on such a row is a pre-existing gap.
-			block, off, ok := slot.TID()
-			tid := storage.ItemPointer{}
-			if ok {
-				tid.Block = storage.BlockNumber(block)
-				tid.Offset = off
+	if lazy {
+		cur.portal = portal
+	} else {
+		defer func() { _ = op.Close() }()
+		for {
+			slot, nextErr := op.Next()
+			if nextErr == executor.EOF {
+				break
 			}
-			cur.TIDs = append(cur.TIDs, tid)
+			if nextErr != nil {
+				return nextErr
+			}
+			appendCursorRow(cur, slot)
 		}
 	}
 	cur.Pos = 0

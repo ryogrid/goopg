@@ -2120,6 +2120,12 @@ heuristic stays live.)
     total length: xl\_tot\_len=9\)". That is M0149\-0120's exact signature, and the run is intermittent \(one idle
     pass proves nothing\). M0149\-0120 is an S2 awaiting owner placement; not self\-selected.
   Movement: none — merged into M0149\-0120\.
+- [ ] **regress limit and select\_into fail at HEAD while the inventory says pass**
+  Kind: test
+  Parent: none
+  - Found 2026\-12\-10 while gating M0149\-0031b, not worked. On the HEAD build 9f499aedb \(before 0031b\), pg\-regress\-runner measures limit 54/643 and select\_into 31/208 mismatch lines. Both rows in postgres\-oracle\-target\-inventory.csv are pass, pass\_required yes.
+  - First diff hunk in limit: EXPLAIN VERBOSE of `SELECT unique1, unique2, nextval\('testseq'\) FROM tenk1 ORDER BY unique2 LIMIT 10` shows the Limit node's Output as every tenk1 column instead of the projected three, and renders `nextval\('testseq'\)` without the `::regclass` cast.
+  - Resume point: bisect the commit that turned them red, using tmp/regress\-diffs/limit.diff and select\_into.diff from a fresh run. If it recurs in the nightly, merge into that AI item.
 
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
@@ -16781,7 +16787,7 @@ verify each at HEAD when the task starts.
     - materializeCursor \(postmaster/dispatch.go\) runs the cursor's plan to completion at DECLARE, buffers every row in cursorEntry.Rows and closes the plan, so no scan keeps a buffer pin and no tuplestore keeps a temp file between FETCHes.
     - In PG, the 031 cursor's heap scan is suspended on block 0 holding a pin \(buffer pin, startup deadlock\), and the generate\_series function scan's tuplestore holds a temp file in temp\_tablespaces \(tablespace\).
     - Path\-to\-TAP for the rest: 031 ← M0149\-0031b lazy cursor portals ← \{M0149\-0031c scan pins \+ cleanup\-lock replay wait, M0149\-0031d temp files in temp\_tablespaces with cursor lifetime \+ tablespace\-drop replay conflict\} ← M0149\-0031e startup deadlock. All are fixable goopg defects, not detours.
-- [ ] **M0149-0031b — lazy cursor portals: a DECLAREd cursor keeps its plan open and pulls rows on FETCH**
+- [x] **M0149-0031b — lazy cursor portals: a DECLAREd cursor keeps its plan open and pulls rows on FETCH**
   Kind: impl
   Parent: M0149-0031a
   - PG: PortalStart at DECLARE opens the executor; PortalRunFetch pulls rows on each FETCH, and the portal \(with its snapshot, scan state, pins and temp files\) lives until CLOSE or transaction end. goopg runs the plan to completion at DECLARE \(materializeCursor\) and buffers every row.
@@ -16791,6 +16797,15 @@ verify each at HEAD when the task starts.
     - Values that alias statement arenas must be copied before the statement's memory context goes away.
     - Close the operator at CLOSE, at transaction end, and when the cursor is exhausted.
   - Risk: the isolation specs that rely on DECLARE\-time locking \(detach\-partition\-concurrently\-4\), regress portals, and WHERE CURRENT OF. Gate on the isolation suite \+ dedicated isolation ports \+ regress portals.
+  - 2026\-12\-10 \(done\): a cursor declared in a transaction block keeps its plan open as a cursorPortal \(postmaster/cursor\_portal.go\).
+    - DECLARE opens the plan under executor.NewPortalContext: a copy of the statement context with the DECLARE snapshot, its own spill\-file registry, sublink handles, memory context and a cursor\-lifetime cancel context.
+    - FETCH pulls only the rows it reaches \(fillCursor\) under the FETCH's own context, and the notices it raises go to the FETCH.
+    - Backward FETCH and WHERE CURRENT OF read the rows already pulled.
+    - CLOSE and DISCARD drop the portal. At transaction end the portal is drained and dropped, so goopg's existing "cursor survives COMMIT" behaviour is unchanged \(ledger\).
+    - The cursor's plan is planned without parallelism \(no CURSOR\_OPT\_PARALLEL\_OK\).
+    - Cursors outside a transaction block still materialise eagerly.
+    - Gates: isolation 202 PASS / 0 FAIL; the 13 cursor\-using regress cases are unchanged against the HEAD baseline. limit and select\_into fail identically at HEAD and are filed under M\-NIGHTLY.
+  Movement: regress 13 cursor cases M→M \(unchanged\); tap 031 3/7 \(unchanged — 0031c/d next\)
 - [ ] **M0149-0031c — buffer pins held by a suspended scan, and the cleanup\-lock wait in replay \(ResolveRecoveryConflictWithBufferPin\)**
   Kind: impl
   Parent: M0149-0031a

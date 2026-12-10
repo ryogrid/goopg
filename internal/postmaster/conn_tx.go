@@ -20,6 +20,7 @@ package postmaster
 // is still open at the time the second session tries the same key.
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"sync"
@@ -55,6 +56,10 @@ type cursorEntry struct {
 	// UPDATE/DELETE … WHERE CURRENT OF at dispatch time. M0134-0074.
 	TIDs []storage.ItemPointer
 	Materialized bool
+	// portal is the cursor's open plan while it still has rows to give
+	// (nil once exhausted, closed, or for a cursor materialised eagerly).
+	// FETCH pulls from it on demand (fillCursor). M0149-0031b.
+	portal *cursorPortal
 }
 
 // connTxState is the per-connection explicit-transaction holder.
@@ -584,6 +589,7 @@ func (c *connTxState) Session() *executor.BasicSession {
 // End clears the explicit transaction state. Should be called after
 // TxnMgr.Commit() or TxnMgr.Rollback().
 func (c *connTxState) End() {
+	c.drainCursorPortals()
 	c.mu.Lock()
 	if c.sess != nil {
 		// Release xact-scoped advisory locks under the stable per-connection
@@ -915,12 +921,40 @@ func (c *connTxState) cursorLookup(name string) (*cursorEntry, bool) {
 }
 
 // cursorClose removes a named cursor (or all cursors when name is "").
+// A closed cursor's portal is dropped (PortalDrop).
 func (c *connTxState) cursorClose(name string) {
+	var closed []*cursorEntry
 	c.mu.Lock()
 	if name == "" {
+		for _, e := range c.Cursors {
+			closed = append(closed, e)
+		}
 		c.Cursors = nil
 	} else if c.Cursors != nil {
+		if e, ok := c.Cursors[strings.ToLower(name)]; ok {
+			closed = append(closed, e)
+		}
 		delete(c.Cursors, strings.ToLower(name))
 	}
 	c.mu.Unlock()
+	closeCursorPortals(closed)
+}
+
+// drainCursorPortals runs every open cursor portal to completion and drops
+// it, keeping the rows in the cursor's buffer. Called at the end of the
+// transaction: goopg keeps cursors across COMMIT with the rows they would
+// have returned, where PG drops a non-holdable cursor and materialises a
+// WITH HOLD one (PersistHoldablePortal). M0149-0031b.
+func (c *connTxState) drainCursorPortals() {
+	var open []*cursorEntry
+	c.mu.Lock()
+	for _, e := range c.Cursors {
+		if e.portal != nil {
+			open = append(open, e)
+		}
+	}
+	c.mu.Unlock()
+	for _, e := range open {
+		_ = fillCursor(context.Background(), nil, e, -1)
+	}
 }
