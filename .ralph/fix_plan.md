@@ -2120,12 +2120,25 @@ heuristic stays live.)
     total length: xl\_tot\_len=9\)". That is M0149\-0120's exact signature, and the run is intermittent \(one idle
     pass proves nothing\). M0149\-0120 is an S2 awaiting owner placement; not self\-selected.
   Movement: none — merged into M0149\-0120\.
-- [ ] **regress limit and select\_into fail at HEAD while the inventory says pass**
+- [x] **regress limit and select\_into fail at HEAD while the inventory says pass**
   Kind: test
   Parent: none
   - Found 2026\-12\-10 while gating M0149\-0031b, not worked. On the HEAD build 9f499aedb \(before 0031b\), pg\-regress\-runner measures limit 54/643 and select\_into 31/208 mismatch lines. Both rows in postgres\-oracle\-target\-inventory.csv are pass, pass\_required yes.
   - First diff hunk in limit: EXPLAIN VERBOSE of `SELECT unique1, unique2, nextval\('testseq'\) FROM tenk1 ORDER BY unique2 LIMIT 10` shows the Limit node's Output as every tenk1 column instead of the projected three, and renders `nextval\('testseq'\)` without the `::regclass` cast.
   - Resume point: bisect the commit that turned them red, using tmp/regress\-diffs/limit.diff and select\_into.diff from a fresh run. If it recurs in the nightly, merge into that AI item.
+  - 2026\-12\-11 \(closed, not a regression\): the inventory's pass for both rows is TestPort\_RegressSuite's verdict \("PASS via TestPort\_RegressSuite"\), and that suite still passes both.
+    - TestPort\_RegressSuite/limit and /select\_into PASS at HEAD 260bd2e71.
+    - framework.NormalizeRegressOutput strips every EXPLAIN block \(QUERY PLAN through "\(N rows\)"\) on both sides by design. pg\-regress\-runner.sh does not, so its 54/643 and 31/208 are almost all EXPLAIN lines.
+    - Real divergences inside those diffs, not worked here:
+      - EXPLAIN VERBOSE of a Limit over volatile / SRF target lists renders different Output lists and casts — plan\-parity territory.
+      - EXPLAIN \(ANALYZE\) CREATE TABLE AS prints "DDL \*parser.CreateTableStmt" instead of PG's ProjectSet/Result plan.
+      - One missing "permission denied for table tbl\_withdata1" in select\_into's runner diff.
+  Movement: none — closed as a harness\-semantics finding
+- [ ] **testport/TestPort\_Recovery001StreamRepFull\-nightly\-20261211 — all\-goopg: streamed sequence content missing on the standbys** \(AI\-20261211\-003156\-001; repro: `go test \-v \-run '^TestPort\_Recovery001StreamRepFull$' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Nightly 20261211 at d412371c3: "check streamed sequence content on standby 1/2: got 1|0|f, want 33|0|t" \(all\-goopg only; pg18\-primary and goopg\-primary\-pg18 pairings pass\). Evidence ci/logs/20261211\-003156/testport/go\-test.log:19698.
+  - The same test passed in the loop gates at d412371c3 and 260bd2e71, so it is intermittent, or load\-dependent \(the nightly ran beside this loop's gates\).
 
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
