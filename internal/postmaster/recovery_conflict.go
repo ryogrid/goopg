@@ -11,6 +11,7 @@ import (
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
@@ -190,19 +191,52 @@ func (s *Server) ResolveRecoveryConflictWithSnapshot(ctx context.Context, horizo
 // release the pin until limit (GetStandbyLimitTime; the zero time waits
 // forever), then cancels them with PROCSIG_RECOVERY_CONFLICT_BUFFERPIN and
 // waits for the pins to go. It returns early when ctx ends. M0149-0031c.
-func (s *Server) ResolveRecoveryConflictWithBufferPin(ctx context.Context, tag storage.BufferTag, limit time.Time) {
+func (s *Server) ResolveRecoveryConflictWithBufferPin(ctx context.Context, tag storage.BufferTag, limit time.Time, deadlockTimeout time.Duration) {
+	start := time.Now()
 	for ctx.Err() == nil {
 		pids := s.cancelReg.backendsAt(executor.StandbyPinHolders(tag), "")
 		if len(pids) == 0 {
 			return
 		}
-		if !limit.IsZero() && !time.Now().Before(limit) {
+		now := time.Now()
+		switch {
+		case !limit.IsZero() && !now.Before(limit):
 			for _, pid := range pids {
 				s.cancelReg.signalRecoveryConflict(pid, catalog.RecoveryConflictBufferPin)
+			}
+		case deadlockTimeout > 0 && now.Sub(start) >= deadlockTimeout:
+			// STANDBY_DEADLOCK_TIMEOUT: SendRecoveryConflictWithBufferPin
+			// (PROCSIG_RECOVERY_CONFLICT_STARTUP_DEADLOCK). A backend that
+			// holds the pin AND waits for a lock (GetAwaitedLock) may be
+			// waiting for a lock replay holds while replay waits for its
+			// pin: it is cancelled (ProcessRecoveryConflictInterrupt).
+			for _, pid := range s.lockWaitingBackends(pids) {
+				s.cancelReg.signalRecoveryConflict(pid, catalog.RecoveryConflictStartupDeadlock)
 			}
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// lockWaitingBackends filters pids to the backends waiting for a
+// heavyweight lock (wait_event_type Lock), PG's GetAwaitedLock() != NULL.
+func (s *Server) lockWaitingBackends(pids []uint32) []uint32 {
+	if s.cfg.Activity == nil || len(pids) == 0 {
+		return nil
+	}
+	waiting := map[string]bool{}
+	for _, b := range s.cfg.Activity.Snapshot() {
+		if b.WaitEventType == activity.WaitTypeLock {
+			waiting[b.PID] = true
+		}
+	}
+	var out []uint32
+	for _, pid := range pids {
+		if waiting[strconv.FormatUint(uint64(pid), 10)] {
+			out = append(out, pid)
+		}
+	}
+	return out
 }
 
 // ResolveRecoveryConflictWithTablespace is standby.c's

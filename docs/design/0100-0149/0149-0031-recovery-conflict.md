@@ -284,3 +284,19 @@ The rest is filed as ordered children of M0149-0031a:
 - **The fix.** `MarkDirtyWillInitRecord` always writes the record and makes it the page's image watermark; sequences
   use it.
 - **Still open.** Non-will-init records (prune/freeze) still need PG's attached image: 0031f.
+
+## M0149-0031e (2026-12-11): startup deadlock
+
+- **What PG does.** While `LockBufferForCleanup` waits during replay, `ResolveRecoveryConflictWithBufferPin` arms
+  `STANDBY_DEADLOCK_TIMEOUT` after `deadlock_timeout`. When it fires it sends
+  `PROCSIG_RECOVERY_CONFLICT_STARTUP_DEADLOCK`. A backend that holds the delaying pin and is itself waiting for a lock
+  (`GetAwaitedLock`) may be waiting for a lock that replay holds, so it is cancelled: "User transaction caused buffer
+  deadlock with recovery."
+- **goopg.** `Server.ResolveRecoveryConflictWithBufferPin` now takes `deadlock_timeout`. Past it, the pin holders
+  whose activity shows a `Lock` wait get the startup-deadlock reason. The standby limit still cancels every holder
+  with the buffer-pin reason.
+- **031's case.** The standby is restarted with `max_standby_streaming_delay = 180s`, so only this path resolves
+  it. The session's cursor holds table1's page and its `SELECT` waits for table2's lock, held by a replayed prepared
+  transaction.
+- **Movement.** PG 18.3 primary → goopg standby passes 7/7. All-goopg stays 4/7 until the goopg primary writes the
+  prune/freeze record with its image attached (0031f).

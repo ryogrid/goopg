@@ -16855,11 +16855,16 @@ verify each at HEAD when the task starts.
     - 031: tablespace passes on both goopg\-standby pairings — pg18\-primary 4/7 → 5/7, all\-goopg 3/7 → 4/7.
     - The 65 passing regress cases run sequentially are identical to the HEAD baseline, 30/65 on both with the same mismatch counts. The 35 failures are run\-order effects present at HEAD.
   Movement: tap 031 pg18\-primary\-goopg\-standby 4/7 → 5/7, all\-goopg 3/7 → 4/7 sections
-- [ ] **M0149-0031e — startup deadlock: replay waiting on a pin held by a backend that waits on a replayed lock**
+- [x] **M0149-0031e — startup deadlock: replay waiting on a pin held by a backend that waits on a replayed lock**
   Kind: impl
   Parent: M0149-0031a
   - PG: while LockBufferForCleanup waits, it sends PROCSIG\_RECOVERY\_CONFLICT\_STARTUP\_DEADLOCK after deadlock\_timeout \(ResolveRecoveryConflictWithBufferPin\). A backend that is waiting for a lock and holds the pin is cancelled \(CheckDeadLockAlert\): "User transaction caused buffer deadlock with recovery.".
   - Resume point: after M0149\-0031c, the cleanup\-lock wait also signals, after deadlock\_timeout, the pin holders that are themselves waiting in tableLockMgr.
+  - 2026\-12\-11 \(done\): ResolveRecoveryConflictWithBufferPin now handles the deadlock timeout.
+    - Once deadlock\_timeout has passed \(STANDBY\_DEADLOCK\_TIMEOUT\), it signals the pin holders that are waiting for a heavyweight lock \(wait\_event\_type Lock, PG's GetAwaitedLock\) with the startup\-deadlock reason. The standby limit still applies to every holder.
+    - 031 pg18\-primary\-goopg\-standby: 5/7 → 7/7, all sections incl. pg\_stat\_database.conflicts = 5.
+    - all\-goopg stays 4/7: buffer pin and startup deadlock both need the primary's cleanup\-lock record \(M0149\-0031f\).
+  Movement: tap 031 pg18\-primary\-goopg\-standby 5/7 → 7/7 sections
 - [ ] **M0149-0031f — a goopg primary's change records carry their full\-page image instead of being replaced by a bare XLOG\_FPI**
   Kind: impl
   Parent: M0149-0031a
