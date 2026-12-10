@@ -1518,6 +1518,49 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextSuset,
 		Scope:   ScopeSession | ScopeTransaction,
 	}))
+	// Hot-standby conflict GUCs (guc_tables.c, REPLICATION_STANDBY):
+	// max_standby_{streaming,archive}_delay bound how long replay waits for
+	// conflicting standby queries (-1 = forever). Registered for
+	// recovery/t/031_recovery_conflict, whose postgresql.conf sets them; the
+	// conflict resolution that reads them is M0149-0031a.
+	r.MustRegister(NewVariable(Variable{
+		Name: "max_standby_streaming_delay", Type: TypeInt, Unit: UnitMs, BootVal: "30s",
+		MinVal: -1, MaxVal: 2147483647,
+		Context: ContextSigHup,
+		Scope:   ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "max_standby_archive_delay", Type: TypeInt, Unit: UnitMs, BootVal: "30s",
+		MinVal: -1, MaxVal: 2147483647,
+		Context: ContextSigHup,
+		Scope:   ScopeSession,
+	}))
+	// log_recovery_conflict_waits (LOGGING_WHAT, PGC_SIGHUP): log a recovery
+	// conflict wait longer than deadlock_timeout. Read by the conflict
+	// resolution of M0149-0031a.
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_recovery_conflict_waits", Type: TypeBool, BootVal: "off",
+		Context: ContextSigHup,
+		Scope:   ScopeSession,
+	}))
+	// log_temp_files (LOGGING_WHAT, PGC_SUSET, kB): log temporary files at
+	// least this large when they are deleted; -1 disables. goopg does not log
+	// them yet (deferral ledger M0149-0031).
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_temp_files", Type: TypeInt, Unit: UnitKB, BootVal: "-1",
+		MinVal: -1, MaxVal: 2147483647,
+		Context: ContextSuset,
+		Scope:   ScopeSession | ScopeTransaction,
+	}))
+	// temp_tablespaces (CLIENT_CONN_STATEMENT, PGC_USERSET, list): where
+	// temporary tables and sort files go; "" = the database's default
+	// tablespace. goopg does not place temp files by it yet (deferral ledger
+	// M0149-0031).
+	r.MustRegister(NewVariable(Variable{
+		Name: "temp_tablespaces", Type: TypeString, BootVal: "",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+	}))
 	// transaction_timeout (PG 17+). pg_dump's setup_connection disables it
 	// (SET transaction_timeout = 0) alongside the other timeouts; goopg does
 	// not enforce it, but SET must succeed. Mirrors guc_tables.c.

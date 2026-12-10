@@ -1,0 +1,50 @@
+# 0149-0031 — Port recovery/t/031\_recovery\_conflict.pl (hot-standby recovery conflicts)
+
+Status: in progress. `TestPort_Recovery031RecoveryConflict`
+(`internal/testport/recovery_031_recovery_conflict_test.go`) is written and gated by `GOOPG_TAP_031`. The 2026-11-25
+detour classification was lifted by the owner's amendment of 2026-12-10: a long chain of fixable defects is no longer
+a detour for a TAP port.
+
+## The test
+
+A hot standby with `max_standby_streaming_delay = 50ms` must cancel the session that blocks replay, log PG's DETAIL
+text, and count the conflict in `pg_stat_database_conflicts.confl_*` and `pg_stat_database.conflicts`. There is one
+section per conflict type:
+
+| section | standby session | primary action | DETAIL |
+|---|---|---|---|
+| buffer pin | cursor FETCH holds a heap page pin | `VACUUM FREEZE` (cleanup lock on replay) | User was holding shared buffer pin for too long |
+| snapshot | cursor snapshot | UPDATE + `VACUUM FREEZE` (prune with a conflict horizon) | User query might have needed to see row versions that must be removed |
+| lock | `LOCK TABLE … IN ACCESS SHARE MODE` in a transaction | `DROP TABLE` (replayed AccessExclusiveLock) | User was holding a relation lock for too long |
+| tablespace | cursor with a temp file (`temp_tablespaces`) | `DROP TABLESPACE` | User was or might have been using tablespace that must be dropped |
+| startup deadlock | pin held while waiting for a lock a prepared transaction holds | `VACUUM FREEZE` | User transaction caused buffer deadlock with recovery. |
+| database | connected to `test_db` | `DROP DATABASE` | User was connected to a database that must be dropped |
+
+## State on 2026-12-10
+
+- **Fixed in this slice:**
+  - goopg would not start with 031's `postgresql.conf`. `max_standby_streaming_delay`, `max_standby_archive_delay`,
+    `log_recovery_conflict_waits`, `log_temp_files` and `temp_tablespaces` are now registered with PG's boot values
+    and contexts, and appear in the sample file.
+  - A goopg standby refused `LOCK TABLE … IN ACCESS SHARE MODE` ("cannot execute LOCK TABLE during recovery"). The
+    M0149-0009a classifier compared the lock mode against words, but the parser stores the lock name
+    (`AccessShareLock`), so every mode counted as stronger than ROW EXCLUSIVE.
+- **Remaining failures:**
+  - goopg standby (both pairings): none of the six conflicts fires. Replay never waits on or cancels a standby
+    session, and nothing counts. `pg_stat_database.conflicts` = 2 comes from unrelated counting.
+  - goopg primary → PG 18.3 standby: the tablespace and database sections pass. Buffer pin, snapshot, lock and
+    startup deadlock never fire on the PG standby, because goopg's WAL lacks the records that trigger them:
+    - a `VACUUM FREEZE` prune/freeze record needing a cleanup lock, with `snapshotConflictHorizon`;
+    - `XLOG_STANDBY_LOCK` for the AccessExclusiveLock of `DROP TABLE`.
+
+## Slices (M0149-0031a)
+
+1. goopg primary WAL: `XLOG_STANDBY_LOCK` for AccessExclusiveLocks (`LogAccessExclusiveLock`), and
+   `XLOG_HEAP2_PRUNE_VACUUM_SCAN` / freeze records carrying `snapshotConflictHorizon` and the cleanup-lock flag. Both
+   are proven by the goopg → PG pairing.
+2. goopg standby: `ResolveRecoveryConflictWithVirtualXIDs`, i.e. cancel the conflicting sessions after
+   `max_standby_streaming_delay`. The FATAL/ERROR text has DETAIL, SQLSTATE 40001 (57P04 for a database), and
+   `pgstat_report_recovery_conflict` counters. This is shared by every conflict type.
+3. One goopg-standby trigger per type: replay waits for a buffer pin (`LockBufferForCleanup`), the prune conflict
+   horizon against standby snapshots, replayed AccessExclusive locks against session locks, temp files against a
+   tablespace drop, startup deadlock detection, and database drop.

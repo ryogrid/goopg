@@ -16732,6 +16732,15 @@ verify each at HEAD when the task starts.
   Upstream: `postgres/src/test/recovery/t/031_recovery_conflict.pl` — hot-standby query cancellation on recovery conflicts.
   Likely prerequisites \(verify at start\): buffer-pin/lock/snapshot/tablespace/startup-deadlock/database conflicts with `max_standby_streaming_delay`, PG cancel texts + SQLSTATEs, `pg_stat_database_conflicts`.
   - 2026\-11\-25 \(skipped as detour, no port written\): Path\-to\-TAP has six independent links — one per conflict type — and none exist in goopg. No PG cancel/log text for buffer pin, snapshot, lock, tablespace, startup deadlock or database conflicts; max\_standby\_streaming\_delay has a single reference; pg\_stat\_database\_conflicts confl\_\* columns exist but nothing counts. The lock conflict needs replayed AccessExclusive locks \(XLOG\_STANDBY\_LOCK\) to conflict with a standby session's ACCESS SHARE lock held across statements, and goopg's lock manager is statement\-scoped \(possible owner\-architecture item\). Filed M0149\-0031a.
+  - 2026\-12\-10 \(re\-selected: the owner's 2026\-12\-10 amendment makes a long chain of fixable defects not a detour for a TAP port\; progress, still open\):
+    - TestPort\_Recovery031RecoveryConflict written, gated GOOPG\_TAP\_031, three pairings, one subtest per section.
+    - Link fixed: goopg refused 031's postgresql.conf. max\_standby\_streaming\_delay / \_archive\_delay, log\_recovery\_conflict\_waits, log\_temp\_files and temp\_tablespaces are now registered.
+    - Link fixed: a goopg standby refused `LOCK TABLE … IN ACCESS SHARE MODE` \(the M0149\-0009a classifier misread the parser's lock\-mode names\).
+    - Baseline after both fixes:
+      - goopg standby pairings: 0/7 sections.
+      - goopg primary → PG standby: tablespace and database pass; buffer pin / snapshot / lock / deadlock never fire, because goopg's WAL lacks XLOG\_STANDBY\_LOCK and conflict\-horizon prune/freeze records.
+    - Slice plan in design doc 0149\-0031; ledger 2026\-12\-10 M0149\-0031 row.
+  Movement: tap 031 not\-tried → goopg\-primary\-pg18\-standby 2/7 sections \(tablespace, database\); goopg\-standby pairings 0/7 \(each section now runs\)
 - [ ] **M0149-0031a — hot\-standby recovery conflict resolution \(standby.c ResolveRecoveryConflictWith\*\)**
   Kind: impl
   Parent: M0149-0031

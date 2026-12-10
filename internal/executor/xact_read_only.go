@@ -155,14 +155,14 @@ func classifyUtilityReadOnly(stmt parser.Stmt) int {
 	return commandIsNotReadOnly
 }
 
-// lockModeAboveRowExclusive reports stmt->mode > RowExclusiveLock.
+// lockModeAboveRowExclusive reports stmt->mode > RowExclusiveLock. The
+// parser stores the lock's name (AccessShareLock, …; LockModeName); an
+// absent mode is ACCESS EXCLUSIVE.
 func lockModeAboveRowExclusive(mode string) bool {
-	switch strings.ToUpper(strings.Join(strings.Fields(mode), " ")) {
-	case "ACCESS SHARE", "ROW SHARE", "ROW EXCLUSIVE":
+	switch strings.ToUpper(strings.ReplaceAll(mode, " ", "")) {
+	case "ACCESSSHARELOCK", "ROWSHARELOCK", "ROWEXCLUSIVELOCK",
+		"ACCESSSHARE", "ROWSHARE", "ROWEXCLUSIVE":
 		return false
-	case "":
-		// LOCK TABLE without IN ... MODE is ACCESS EXCLUSIVE.
-		return true
 	}
 	return true
 }

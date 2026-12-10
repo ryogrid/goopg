@@ -50,8 +50,10 @@ func TestXactReadOnlyChecks(t *testing.T) {
 		{"default RO VACUUM", checkUtilityReadOnly(defaultRO, &parser.VacuumStmt{}, "VACUUM"), ""},
 		{"standby SET", checkUtilityReadOnly(standby, &parser.SetStmt{}, "SET"), ""},
 		{"standby DO", checkUtilityReadOnly(standby, &parser.DoStmt{}, "DO"), ""},
-		{"standby LOCK ACCESS SHARE", checkUtilityReadOnly(standby, &parser.LockTableStmt{Mode: "ACCESS SHARE"}, "LOCK TABLE"), ""},
+		{"standby LOCK ACCESS SHARE", checkUtilityReadOnly(standby, &parser.LockTableStmt{Mode: "AccessShareLock"}, "LOCK TABLE"), ""},
 		{"standby LOCK default mode", checkUtilityReadOnly(standby, &parser.LockTableStmt{}, "LOCK TABLE"), "25006:cannot execute LOCK TABLE during recovery"},
+		{"standby LOCK ROW EXCLUSIVE", checkUtilityReadOnly(standby, &parser.LockTableStmt{Mode: "RowExclusiveLock"}, "LOCK TABLE"), ""},
+		{"standby LOCK SHARE", checkUtilityReadOnly(standby, &parser.LockTableStmt{Mode: "ShareLock"}, "LOCK TABLE"), "25006:cannot execute LOCK TABLE during recovery"},
 		{"primary DDL", checkUtilityReadOnly(primary, &parser.CreateTableStmt{}, "CREATE TABLE"), ""},
 	} {
 		if got := msg(tc.got); got != tc.want {
