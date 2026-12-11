@@ -18152,11 +18152,16 @@ verify each at HEAD when the task starts.
     close-out run once all children are `[x]`.
   Upstream: `postgres/src/test/recovery/t/040_standby_failover_slots_sync.pl` — failover slots synced to a standby and used after promotion.
   Likely prerequisites \(verify at start\): `failover` slots + `ALTER_REPLICATION_SLOT`, slotsync worker \(`sync_replication_slots`, `synchronized_standby_slots`\), `pg_sync_replication_slots()`, subscriber switching to the promoted standby. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034.
-- [ ] **M0149-0072a — failover slot flag on subscription create/alter; enabled-subscription restriction**
+- [x] **M0149-0072a — failover slot flag on subscription create/alter; enabled-subscription restriction**
   Kind: impl
   Parent: M0149-0072
   Upstream: 040 lines 11-107: create a failover subscription; the publisher's slot gets `failover`; ALTER SUBSCRIPTION SET (failover) toggles it; an enabled subscription refuses the change.
   - Path-to-TAP: 040 failover-flag section ← the slot's `failover` property and the enabled-subscription ALTER restriction (fixable code links; owner 2026-12-10).
+  - 2026\-12\-12 \(done\): TestPort\_Recovery040StandbyFailoverSlotsSync written \(gated GOOPG\_TAP\_040; four pairings incl. an all\-PG reference\).
+    - Only `CREATE SUBSCRIPTION … (failover = true)` failed on a goopg subscriber: its slot was created without FAILOVER.
+    - CreateSubscriptionSlot now passes opts.failover; CreateRemoteLogicalSlot sends `(FAILOVER, SNAPSHOT 'nothing')` as libpqrcv\_create\_slot does.
+    - ALTER SET \(failover\) and the enabled\-subscription refusal already worked. TestSubscriptionPublisherSlotHooks checks the flag.
+  Movement: tap 040 section a: goopg\-subscriber pairings FAIL → PASS \(4/4 pairings\)
 - [ ] **M0149-0072b — pg_sync_replication_slots() non-standby refusal; multi-plugin sync; synced flag and inactive_since**
   Kind: impl
   Parent: M0149-0072

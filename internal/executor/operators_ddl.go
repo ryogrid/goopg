@@ -1644,7 +1644,7 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 		}
 	}
 	if opts.connect && opts.createSlot && o.ctx.CreateSubscriptionSlot != nil {
-		if err := o.ctx.CreateSubscriptionSlot(s.Name, s.Conninfo, slotName); err != nil {
+		if err := o.ctx.CreateSubscriptionSlot(s.Name, s.Conninfo, slotName, opts.failover); err != nil {
 			return err
 		}
 		o.ctx.AddNotice(fmt.Sprintf("created replication slot \"%s\" on publisher", slotName))

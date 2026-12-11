@@ -651,11 +651,13 @@ func TestSubscriptionPublisherSlotHooks(t *testing.T) {
 	ctx.PubSub = catalog.NewPubSub()
 	var created, dropped []string
 	var failCreate, failDrop error
-	ctx.CreateSubscriptionSlot = func(sub, conninfo, slot string) error {
+	failoverOf := map[string]bool{}
+	ctx.CreateSubscriptionSlot = func(sub, conninfo, slot string, failover bool) error {
 		if failCreate != nil {
 			return failCreate
 		}
 		created = append(created, slot)
+		failoverOf[slot] = failover
 		return nil
 	}
 	ctx.DropSubscriptionSlot = func(sub uint32, conninfo, slot string) error {
@@ -680,6 +682,13 @@ func TestSubscriptionPublisherSlotHooks(t *testing.T) {
 	if fmt.Sprint(created) != "[s1]" {
 		t.Errorf("publisher slots created = %v, want only s1's", created)
 	}
+	// walrcv_create_slot carries the subscription's failover option as the
+	// slot's FAILOVER (M0149-0072a).
+	mustDDL("CREATE SUBSCRIPTION sf CONNECTION '" + conn + "' PUBLICATION p WITH (failover = true)")
+	if !failoverOf["sf"] || failoverOf["s1"] {
+		t.Errorf("slot failover flags = %v, want sf true and s1 false", failoverOf)
+	}
+	created = created[:1]
 	failCreate = &ExecError{Code: "08006", Message: `subscription "s4" could not connect to the publisher: refused`}
 	if err := runDDL(t, ctx, "CREATE SUBSCRIPTION s4 CONNECTION '"+conn+"' PUBLICATION p"); err == nil || exists("s4") {
 		t.Errorf("failed slot creation: err=%v, subscription exists=%v; want an error and no subscription", err, exists("s4"))

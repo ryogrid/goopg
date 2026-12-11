@@ -149,8 +149,8 @@ func NewApplyLauncher(cfg ApplyLauncherConfig) *ApplyLauncher {
 // conninfo names (CREATE SUBSCRIPTION with connect and create_slot). The
 // connection is made the way the apply worker makes it: the conninfo's host,
 // port and application_name, and this server's own user.
-func (l *ApplyLauncher) CreatePublisherSlot(conninfo, slotName string) error {
-	return CreateRemoteLogicalSlot(context.Background(), l.publisherConfig(conninfo, slotName))
+func (l *ApplyLauncher) CreatePublisherSlot(conninfo, slotName string, failover bool) error {
+	return CreateRemoteLogicalSlot(context.Background(), l.publisherConfig(conninfo, slotName), failover)
 }
 
 // AlterPublisherSlot changes slotName's two_phase / failover on the

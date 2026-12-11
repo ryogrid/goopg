@@ -26,12 +26,12 @@ import (
 //   - the publisher refuses check_publications' SELECT: XX000 "could not
 //     receive list of publications from the publisher: %s" (:455-459, the
 //     res->status != WALRCV_OK_TUPLES arm carries no errcode).
-func (s *Server) subscriptionSlotHooks() (create func(subName, conninfo, slotName string) error,
+func (s *Server) subscriptionSlotHooks() (create func(subName, conninfo, slotName string, failover bool) error,
 	drop func(subOID uint32, conninfo, slotName string) error,
 	checkPubs func(subName, conninfo string, pubs []string) ([]string, error),
 	refresh func(subName, conninfo string, dbOid uint32, pubs []string, copyData bool) error) {
-	create = func(subName, conninfo, slotName string) error {
-		err := s.applyLauncher.CreatePublisherSlot(conninfo, slotName)
+	create = func(subName, conninfo, slotName string, failover bool) error {
+		err := s.applyLauncher.CreatePublisherSlot(conninfo, slotName, failover)
 		var rce *replication.RemoteCommandError
 		switch {
 		case err == nil:

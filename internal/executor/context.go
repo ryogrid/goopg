@@ -732,7 +732,9 @@ type Context struct {
 	// walrcv_create_slot, DropSubscription's ReplicationSlotDropAtPubNode).
 	// They return a ready *ExecError (PG's message and SQLSTATE) on
 	// failure. nil — tests without a server — skips the publisher side.
-	CreateSubscriptionSlot func(subName, conninfo, slotName string) error
+	// failover is the subscription's failover option, the slot's FAILOVER
+	// (walrcv_create_slot). M0149-0072a.
+	CreateSubscriptionSlot func(subName, conninfo, slotName string, failover bool) error
 	DropSubscriptionSlot   func(subOID uint32, conninfo, slotName string) error
 	// AlterSubscriptionSlot changes a subscription slot's two_phase /
 	// failover on its publisher (walrcv_alter_slot → ALTER_REPLICATION_SLOT);

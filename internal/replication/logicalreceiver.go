@@ -394,8 +394,15 @@ func runRemoteReplicationCommand(ctx context.Context, cfg LogicalReceiverConfig,
 // publisher, as CreateSubscription does through walrcv_create_slot with
 // CRS_NOEXPORT_SNAPSHOT: `CREATE_REPLICATION_SLOT "name" LOGICAL pgoutput
 // (SNAPSHOT 'nothing')`.
-func CreateRemoteLogicalSlot(ctx context.Context, cfg LogicalReceiverConfig) error {
-	return runRemoteReplicationCommand(ctx, cfg, fmt.Sprintf(`CREATE_REPLICATION_SLOT %s LOGICAL pgoutput (SNAPSHOT 'nothing')`, quoteSlotIdent(cfg.SlotName)))
+func CreateRemoteLogicalSlot(ctx context.Context, cfg LogicalReceiverConfig, failover ...bool) error {
+	// libpqrcv_create_slot: "( [TWO_PHASE, ] [FAILOVER, ] SNAPSHOT 'nothing' )"
+	// — CreateSubscription passes the subscription's failover option
+	// (walrcv_create_slot). M0149-0072a.
+	opts := ""
+	if len(failover) > 0 && failover[0] {
+		opts = "FAILOVER, "
+	}
+	return runRemoteReplicationCommand(ctx, cfg, fmt.Sprintf(`CREATE_REPLICATION_SLOT %s LOGICAL pgoutput (%sSNAPSHOT 'nothing')`, quoteSlotIdent(cfg.SlotName), opts))
 }
 
 // AlterRemoteSlot changes the subscription slot's two_phase / failover on
