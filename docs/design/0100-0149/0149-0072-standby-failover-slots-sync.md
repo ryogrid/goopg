@@ -19,9 +19,26 @@ with a PG 18.3 subscriber, and all-PG 18.3 as the port's own reference. PG nodes
 - **Already worked.** An enabled subscription refuses `SET (failover)` with PG's message.
 - **Movement.** Section a passes in 4/4 pairings.
 
+## 0072b (2026-12-12): pg_sync_replication_slots()
+
+- **Symptom.** The function did not exist on goopg, so its call failed both on the primary and on the standby.
+- **Fix.** `executor.evalPgSyncReplicationSlots` mirrors `slotfuncs.c`.
+  - Off a standby it raises 55000 "replication slots can only be synchronized to a standby server".
+  - On a standby it calls the hook `goopg start` installs, `replication.SyncReplicationSlotsOnce`, which reuses the slot
+    sync worker's code:
+    - `ValidateSlotSyncParams` (22023);
+    - the `primary_conninfo` dbname check (`CheckAndGetDbnameFromConninfo`, 22023);
+    - a connection to the primary named `<cluster_name>_slotsync` (08006 on failure);
+    - `validate_remote_info`, then one `synchronize_slots` pass (`SyncReplicationSlots`).
+- **Already worked.** Synced slots are `synced`, not temporary, and carry their own `inactive_since` (M0149-0038's
+  worker code).
+- **Movement.** Section b passes in 4/4 pairings.
+
 ## Not yet
 
-- **Sections b to f** (slot sync, synced-slot lifecycle, the slot sync worker, `synchronized_standby_slots`, promotion
+- **Concurrent synchronization.** `pg_sync_replication_slots()` does not refuse to run while the slot sync worker is
+  active. PG raises "cannot synchronize replication slots concurrently" (`SyncReplicationSlots` / `SlotSyncCtx`).
+- **Sections c to f** (slot sync, synced-slot lifecycle, the slot sync worker, `synchronized_standby_slots`, promotion
   and switchover) are 0072b..f.
 - **two_phase at creation.** goopg still enables two_phase on a new subscription's slot with a follow-up
   `ALTER_REPLICATION_SLOT`, where `libpqrcv_create_slot` passes `TWO_PHASE` in the same `CREATE_REPLICATION_SLOT`

@@ -18162,11 +18162,16 @@ verify each at HEAD when the task starts.
     - CreateSubscriptionSlot now passes opts.failover; CreateRemoteLogicalSlot sends `(FAILOVER, SNAPSHOT 'nothing')` as libpqrcv\_create\_slot does.
     - ALTER SET \(failover\) and the enabled\-subscription refusal already worked. TestSubscriptionPublisherSlotHooks checks the flag.
   Movement: tap 040 section a: goopg\-subscriber pairings FAIL → PASS \(4/4 pairings\)
-- [ ] **M0149-0072b — pg_sync_replication_slots() non-standby refusal; multi-plugin sync; synced flag and inactive_since**
+- [x] **M0149-0072b — pg_sync_replication_slots() non-standby refusal; multi-plugin sync; synced flag and inactive_since**
   Kind: impl
   Parent: M0149-0072
   Upstream: 040 lines 108-211: pg_sync_replication_slots() refuses a non-standby; pgoutput and test_decoding failover slots sync to a standby; the synced flag and the synced slot's own inactive_since.
   - Path-to-TAP: 040 slot-sync section ← the SQL sync function, the synced-slot flag/inactive_since, and multi-plugin slot creation (fixable code links; owner 2026-12-10).
+  - 2026\-12\-12 \(done\): pg\_sync\_replication\_slots\(\) did not exist.
+    - It is now evalPgSyncReplicationSlots: 55000 "replication slots can only be synchronized to a standby server" off a standby.
+    - On a standby it runs replication.SyncReplicationSlotsOnce, reusing the worker's code: ValidateSlotSyncParams, the dbname check, "<cluster>\_slotsync" connection, validate\_remote\_info, one synchronize\_slots pass. goopg start installs it beside the slot sync launcher.
+    - Synced flag and inactive\_since already worked \(0038\). Unit test TestPgSyncReplicationSlots.
+  Movement: tap 040 section b: goopg\-primary pairings FAIL → PASS \(4/4 pairings\)
 - [ ] **M0149-0072c — synced-slot drop and invalidated re-create; protections; dbname and cascading-standby checks**
   Kind: impl
   Parent: M0149-0072

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -410,4 +411,28 @@ func evalPgCopyReplicationSlot(x *optimizer.FuncCall, slot SlotView, ctx *Contex
 		DropReplSlotStats(repSlot.Name)
 	}
 	return NewStringDatum(fmt.Sprintf("(%s,%X/%X)", repSlot.Name, uint32(repSlot.RestartLSN>>32), uint32(repSlot.RestartLSN))), nil
+}
+
+// SyncReplicationSlotsFunc runs one slot synchronization pass against the
+// primary (replication.SyncReplicationSlotsOnce). goopg start sets it on a
+// standby; nil elsewhere. M0149-0072b.
+var SyncReplicationSlotsFunc func(ctx context.Context) error
+
+// evalPgSyncReplicationSlots is pg_sync_replication_slots() (slotfuncs.c):
+// only a standby can synchronize its failover slots from the primary.
+func evalPgSyncReplicationSlots(x *optimizer.FuncCall, ctx *Context) (Datum, error) {
+	if !ctx.IsStandby {
+		return Datum{}, &ExecError{Code: "55000", Message: "replication slots can only be synchronized to a standby server"}
+	}
+	if SyncReplicationSlotsFunc == nil {
+		return Datum{}, &ExecError{Code: "0A000", Message: "replication slot synchronization is not configured on this server"}
+	}
+	if err := SyncReplicationSlotsFunc(context.Background()); err != nil {
+		code := "XX000"
+		if c, ok := err.(interface{ SQLState() string }); ok {
+			code = c.SQLState()
+		}
+		return Datum{}, &ExecError{Code: code, Message: err.Error()}
+	}
+	return NewStringDatum(""), nil
 }

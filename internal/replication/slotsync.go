@@ -138,6 +138,63 @@ func RunSlotSyncLauncher(ctx context.Context, cfg SlotSyncConfig) {
 	}
 }
 
+// SyncReplicationSlotsOnce is pg_sync_replication_slots() on a standby
+// (slotfuncs.c): ValidateSlotSyncParams, a connection to the primary as
+// "<cluster_name>_slotsync" (or "slotsync"), validate_remote_info, then one
+// synchronize_slots pass (SyncReplicationSlots). The caller has checked that
+// the server is in recovery. M0149-0072b.
+func SyncReplicationSlotsOnce(ctx context.Context, cfg SlotSyncConfig) error {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	p := readSlotSyncParams(cfg.Registry)
+	if msg := p.validate(); msg != "" {
+		return &SlotSyncError{Code: "22023", Msg: msg}
+	}
+	opts, err := executor.ParseConninfo(p.conninfo)
+	if err != nil {
+		return err
+	}
+	dbname := opts["dbname"]
+	if dbname == "" {
+		// CheckAndGetDbnameFromConninfo.
+		return &SlotSyncError{Code: "22023",
+			Msg: fmt.Sprintf(`replication slot synchronization requires "%s" to be specified in "%s"`, "dbname", "primary_conninfo")}
+	}
+	appName := "slotsync"
+	if p.clusterName != "" {
+		appName = p.clusterName + "_slotsync"
+	}
+	addr, _, user, _ := parsePrimaryConninfoFull(p.conninfo)
+	conn, err := OpenPublisherConn(ctx, LogicalReceiverConfig{
+		PrimaryAddr:     addr,
+		Database:        dbname,
+		User:            user,
+		ApplicationName: appName,
+	})
+	if err != nil {
+		return &SlotSyncError{Code: "08006",
+			Msg: fmt.Sprintf(`synchronization worker "%s" could not connect to the primary server: %v`, appName, err)}
+	}
+	defer conn.Close()
+	query := func(sql string) ([][][]byte, error) { return queryRowsOn(conn.Reader, conn.Writer, sql) }
+	if err := validateSlotSyncRemote(query, p.slotName); err != nil {
+		return err
+	}
+	_, err = synchronizeSlots(cfg, query)
+	return err
+}
+
+// SlotSyncError is a slot synchronization ERROR with its SQLSTATE.
+type SlotSyncError struct {
+	Code, Msg string
+}
+
+func (e *SlotSyncError) Error() string { return e.Msg }
+
+// SQLState is the error's SQLSTATE.
+func (e *SlotSyncError) SQLState() string { return e.Code }
+
 // errSlotSyncExit ends the worker without an ERROR report.
 var errSlotSyncExit = errors.New("slot sync worker exit")
 

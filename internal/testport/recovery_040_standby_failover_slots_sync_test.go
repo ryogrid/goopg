@@ -17,6 +17,9 @@ import (
 //   - 0072a (lines 11-107): CREATE SUBSCRIPTION ... (failover = true) sets
 //     the publisher slot's failover flag; ALTER SUBSCRIPTION ... SET
 //     (failover) toggles it; an enabled subscription refuses the change.
+//   - 0072b (lines 108-211): pg_sync_replication_slots() refuses a
+//     non-standby; pgoutput and test_decoding failover slots sync to a
+//     standby, flagged synced, with the synced slot's own inactive_since.
 //
 // Pairings: all-goopg, a PG 18.3 publisher with a goopg subscriber, a goopg
 // publisher with a PG 18.3 subscriber, and all-PG 18.3 as the port's own
@@ -34,22 +37,32 @@ func TestPort_Recovery040StandbyFailoverSlotsSync(t *testing.T) {
 	tapnode.Available(t, repo)
 	goopg := func(t *testing.T, name string) *tapnode.Node { return tapnode.NewGoopg(t, repo, name) }
 	pg := func(t *testing.T, name string) *tapnode.Node { return tapnode.NewPGModules(t, repo, name) }
+	goopgFrom := func(t *testing.T, name string, root *tapnode.Node, bkp string) *tapnode.Node {
+		return tapnode.InitFromBackupGoopg(t, repo, name, root, bkp, true)
+	}
+	pgFrom := func(t *testing.T, name string, root *tapnode.Node, bkp string) *tapnode.Node {
+		return tapnode.InitFromBackupPGModules(t, repo, name, root, bkp, true)
+	}
 	for _, tc := range []struct {
 		name                  string
 		publisher, subscriber func(t *testing.T, name string) *tapnode.Node
+		// standby is the publisher's flavor: standby1 is built from a
+		// backup of the publisher (the primary).
+		standby func(t *testing.T, name string, root *tapnode.Node, bkp string) *tapnode.Node
 	}{
-		{"all-goopg", goopg, goopg},
-		{"pg18-publisher-goopg-subscriber", pg, goopg},
-		{"goopg-publisher-pg18-subscriber", goopg, pg},
-		{"all-pg18-reference", pg, pg},
+		{"all-goopg", goopg, goopg, goopgFrom},
+		{"pg18-publisher-goopg-subscriber", pg, goopg, pgFrom},
+		{"goopg-publisher-pg18-subscriber", goopg, pg, goopgFrom},
+		{"all-pg18-reference", pg, pg, pgFrom},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			run040(t, tc.publisher(t, "publisher"), tc.subscriber(t, "subscriber1"))
+			run040(t, tc.publisher(t, "publisher"), tc.subscriber(t, "subscriber1"),
+				func(name string, root *tapnode.Node, bkp string) *tapnode.Node { return tc.standby(t, name, root, bkp) })
 		})
 	}
 }
 
-func run040(t *testing.T, publisher, subscriber1 *tapnode.Node) {
+func run040(t *testing.T, publisher, subscriber1 *tapnode.Node, fromBackup func(name string, root *tapnode.Node, bkp string) *tapnode.Node) {
 	is := func(got, want, name string) {
 		t.Helper()
 		if got != want {
@@ -74,6 +87,10 @@ func run040(t *testing.T, publisher, subscriber1 *tapnode.Node) {
 	subscriber1.AppendConf("max_prepared_transactions = 1")
 	subscriber1.Start()
 
+	// Capture the time before the logical failover slot is created on the
+	// primary. We later call this publisher as primary anyway.
+	slotCreationTimeOnPrimary := publisher.SafePSQL("postgres", "SELECT current_timestamp;")
+
 	// Create a subscription that enables failover.
 	subscriber1.SafePSQL("postgres", "CREATE SUBSCRIPTION regress_mysub1 CONNECTION '"+publisherConnstr+
 		"' PUBLICATION regress_mypub WITH (slot_name = lsub1_slot, copy_data = false, failover = true, enabled = false);")
@@ -96,4 +113,63 @@ func run040(t *testing.T, publisher, subscriber1 *tapnode.Node) {
 	if !strings.Contains(stderr, `ERROR:  cannot set option "failover" for enabled subscription`) {
 		t.Errorf("altering failover is not allowed for enabled subscription: stderr %q", stderr)
 	}
+
+	// Test that pg_sync_replication_slots() cannot be executed on a
+	// non-standby server.
+	_, stderr, _ = publisher.PSQLExit("postgres", "SELECT pg_sync_replication_slots();")
+	if !strings.Contains(stderr, `ERROR:  replication slots can only be synchronized to a standby server`) {
+		t.Errorf("cannot sync slots on a non-standby server: stderr %q", stderr)
+	}
+
+	// Test logical failover slots corresponding to different plugins can be
+	// synced to the standby.
+	primary := publisher
+	bkp := primary.Backup("backup")
+	standby1 := fromBackup("standby1", primary, bkp)
+	standby1.AppendConf("hot_standby_feedback = on")
+	standby1.AppendConf("primary_slot_name = 'sb1_slot'")
+	standby1.AppendConf("primary_conninfo = '" + primary.ConnStr() + "'")
+	standby1.AppendConf("log_min_messages = 'debug2'")
+	primary.AppendConf("log_min_messages = 'debug2'")
+	primary.Reload()
+
+	// Drop the subscription to prevent further advancement of the
+	// restart_lsn for the lsub1_slot.
+	subscriber1.SafePSQL("postgres", "DROP SUBSCRIPTION regress_mysub1;")
+	// To ensure that restart_lsn has moved to a recent WAL position, we
+	// re-create the lsub1_slot.
+	_, _ = primary.PSQL("postgres", "SELECT pg_create_logical_replication_slot('lsub1_slot', 'pgoutput', false, false, true);")
+	_, _ = primary.PSQL("postgres", "SELECT pg_create_logical_replication_slot('lsub2_slot', 'test_decoding', false, false, true);")
+	_, _ = primary.PSQL("postgres", "SELECT pg_create_physical_replication_slot('sb1_slot');")
+
+	// Start the standby so that slot syncing can begin
+	standby1.Start()
+
+	// Capture the inactive_since of the slot from the primary.
+	inactiveSinceOnPrimary := validateSlotInactiveSince(t, primary, "lsub1_slot", slotCreationTimeOnPrimary)
+
+	// Wait for the standby to catch up so that the standby is not lagging
+	// behind the failover slots.
+	waitForReplayOf(t, primary, standby1)
+
+	// Synchronize the primary server slots to the standby.
+	standby1.SafePSQL("postgres", "SELECT pg_sync_replication_slots();")
+	is(standby1.SafePSQL("postgres",
+		"SELECT count(*) = 2 FROM pg_replication_slots WHERE slot_name IN ('lsub1_slot', 'lsub2_slot') AND synced AND NOT temporary;"),
+		"t", "logical slots have synced as true on standby")
+	inactiveSinceOnStandby := validateSlotInactiveSince(t, standby1, "lsub1_slot", slotCreationTimeOnPrimary)
+	is(standby1.SafePSQL("postgres",
+		"SELECT '"+inactiveSinceOnPrimary+"'::timestamptz < '"+inactiveSinceOnStandby+"'::timestamptz;"),
+		"t", "synchronized slot has got its own inactive_since")
+}
+
+// validateSlotInactiveSince is Cluster.pm's validate_slot_inactive_since:
+// the slot's inactive_since is set, after the epoch and after reference.
+func validateSlotInactiveSince(t *testing.T, node *tapnode.Node, slot, reference string) string {
+	t.Helper()
+	got := node.SafePSQL("postgres", "SELECT inactive_since FROM pg_replication_slots WHERE slot_name = '"+slot+"' AND inactive_since IS NOT NULL;")
+	if ok := node.SafePSQL("postgres", "SELECT '"+got+"'::timestamptz > to_timestamp(0) AND '"+got+"'::timestamptz > '"+reference+"'::timestamptz;"); ok != "t" {
+		t.Fatalf("last inactive time for slot %s is valid on node %s: inactive_since %q, reference %q", slot, node.Name(), got, reference)
+	}
+	return got
 }

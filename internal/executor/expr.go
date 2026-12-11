@@ -18392,6 +18392,8 @@ case "pg_char_to_encoding":
 		return NewBytesDatum(buf), nil
 	case "pg_create_logical_replication_slot":
 		return evalPgCreateLogicalReplicationSlot(x, slot, ctx)
+	case "pg_sync_replication_slots":
+		return evalPgSyncReplicationSlots(x, ctx)
 	case "pg_copy_logical_replication_slot", "pg_copy_physical_replication_slot":
 		return evalPgCopyReplicationSlot(x, slot, ctx, name == "pg_copy_logical_replication_slot")
 	// pg_logical_emit_message(transactional, prefix, message[, flush]) —

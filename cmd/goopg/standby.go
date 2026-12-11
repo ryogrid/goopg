@@ -303,7 +303,12 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	// The slot sync worker runs while the server is a hot standby; the
 	// receiver context ends at promotion (ShutDownSlotSync). M0149-0038.
 	if rt.Slots != nil {
-		go replication.RunSlotSyncLauncher(rcvCtx, standbySlotSyncConfig(rt, registry, logger, &scRef))
+		syncCfg := standbySlotSyncConfig(rt, registry, logger, &scRef)
+		go replication.RunSlotSyncLauncher(rcvCtx, syncCfg)
+		// pg_sync_replication_slots() runs the same pass once (M0149-0072b).
+		executor.SyncReplicationSlotsFunc = func(ctx context.Context) error {
+			return replication.SyncReplicationSlotsOnce(ctx, syncCfg)
+		}
 	}
 
 	sc := &standbyController{
