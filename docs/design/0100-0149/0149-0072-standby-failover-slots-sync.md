@@ -34,11 +34,31 @@ with a PG 18.3 subscriber, and all-PG 18.3 as the port's own reference. PG nodes
   worker code).
 - **Movement.** Section b passes in 4/4 pairings.
 
+## 0072c (2026-12-12): synced-slot lifecycle and protections
+
+- **`max_slot_wal_keep_size = 0`.**
+  - 040 sets `64kB` on the standby; the MB GUC rounds it to 0.
+  - In PG, 0 is a limit that keeps no slot WAL: `KeepLogSeg` caps slots whenever `max_slot_wal_keep_size_mb >= 0`, and
+    only -1 is unlimited. goopg's retainer read 0 as no limit, so the synced slot was never invalidated at the
+    restartpoint.
+  - `SlotAwareRetainer.Retain` now passes a signed segment cap (`slotKeepSegs`, < 0 = none) to `keepLogSegSegs` on the
+    Settings path. A struct-literal `MaxSlotKeepBytes` keeps its `<= 0` = unlimited meaning.
+- **Synced-slot protections.** In recovery, a synced slot is refused as in PG, each with the DETAIL "This replication
+  slot is being synchronized from the primary server.":
+  - decoding: `SQLSlotChanges`, after the database check, as in `CreateDecodingContext`;
+  - `ALTER_REPLICATION_SLOT`: `ReplicationSlotAlter`, which also refuses to enable failover on a standby;
+  - `DROP_REPLICATION_SLOT` and `pg_drop_replication_slot()`: `ReplicationSlotDrop`.
+  - The walsender learns recovery state from the new `replication.Config.IsStandby`.
+- **Already worked.** A synced slot whose remote slot was dropped is dropped by the next sync. An invalidated synced
+  slot is dropped ("dropped replication slot … of database with OID …") and re-created. The dbname and
+  cascading-standby refusals were already in `SyncReplicationSlotsOnce` and `validateSlotSyncRemote`.
+- **Movement.** Section c passes in 4/4 pairings.
+
 ## Not yet
 
 - **Concurrent synchronization.** `pg_sync_replication_slots()` does not refuse to run while the slot sync worker is
   active. PG raises "cannot synchronize replication slots concurrently" (`SyncReplicationSlots` / `SlotSyncCtx`).
-- **Sections c to f** (slot sync, synced-slot lifecycle, the slot sync worker, `synchronized_standby_slots`, promotion
+- **Sections d to f** (slot sync, synced-slot lifecycle, the slot sync worker, `synchronized_standby_slots`, promotion
   and switchover) are 0072b..f.
 - **two_phase at creation.** goopg still enables two_phase on a new subscription's slot with a follow-up
   `ALTER_REPLICATION_SLOT`, where `libpqrcv_create_slot` passes `TWO_PHASE` in the same `CREATE_REPLICATION_SLOT`

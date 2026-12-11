@@ -59,6 +59,10 @@ type Config struct {
 	// wal_level (GetActiveWalLevelOnStandby, pg_control) is below logical.
 	// nil: never. M0149-0039.
 	StandbyWalLevelInsufficient func() bool
+	// IsStandby is RecoveryInProgress(): the server is a standby. It gates
+	// the synced-slot protections (slot.c ReplicationSlotAlter /
+	// ReplicationSlotDrop). nil: never. M0149-0072c.
+	IsStandby func() bool
 
 	// Logger receives walsender lifecycle events. nil means slog.Default().
 	Logger *slog.Logger
@@ -667,6 +671,20 @@ func (s *Handler) replyAlterReplicationSlot(w *libpq.FrameWriter, args string) e
 		return s.writeQueryError(w, replicationSlotErrCode(inv), inv.Error(),
 			libpq.ErrorField{Code: 'D', Value: inv.Detail()})
 	}
+	// ReplicationSlotAlter in recovery: a synced slot cannot be altered,
+	// and failover cannot be enabled on a standby (no sync to a cascading
+	// standby). M0149-0072c.
+	if s.inRecovery() {
+		if slot.Synced {
+			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
+				fmt.Sprintf("cannot alter replication slot \"%s\"", name),
+				libpq.ErrorField{Code: 'D', Value: syncedSlotDetail})
+		}
+		if opts.failoverSet && opts.failover {
+			return s.writeQueryError(w, errcodes.FeatureNotSupported,
+				"cannot enable failover for a replication slot on the standby")
+		}
+	}
 	if opts.twoPhaseSet {
 		at := slot.ConfirmedFlushLSN
 		if err := s.cfg.Slots.SetTwoPhase(name, opts.twoPhase, at); err != nil {
@@ -708,6 +726,15 @@ func (s *Handler) replyDropReplicationSlot(w *libpq.FrameWriter, args string) er
 	// once that connection has wound down. goopg bounds the wait (PG's is
 	// interruptible but unbounded): this handler has no client context to
 	// notice a vanished client.
+	// ReplicationSlotDrop: a synced slot cannot be dropped in recovery.
+	// M0149-0072c.
+	if s.inRecovery() {
+		if slot, err := s.cfg.Slots.Get(name); err == nil && slot.Synced {
+			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
+				fmt.Sprintf("cannot drop replication slot \"%s\"", name),
+				libpq.ErrorField{Code: 'D', Value: syncedSlotDetail})
+		}
+	}
 	wait := len(tokens) > 1 && strings.EqualFold(tokens[1], "WAIT")
 	deadline := time.Now().Add(5 * time.Minute)
 	for {
@@ -1730,6 +1757,15 @@ func replicationSlotErrCode(err error) errcodes.Code {
 // standbyWalLevelMsg is CheckLogicalDecodingRequirements' error on a standby
 // whose primary runs below wal_level logical (logical.c).
 const standbyWalLevelMsg = `logical decoding on standby requires "wal_level" >= "logical" on the primary`
+
+// syncedSlotDetail is the errdetail slot.c and logical.c give for a synced
+// slot a user may not decode, alter or drop.
+const syncedSlotDetail = "This replication slot is being synchronized from the primary server."
+
+// inRecovery is RecoveryInProgress().
+func (s *Handler) inRecovery() bool {
+	return s.cfg.IsStandby != nil && s.cfg.IsStandby()
+}
 
 func (s *Handler) standbyWalLevelInsufficient() bool {
 	return s.cfg.StandbyWalLevelInsufficient != nil && s.cfg.StandbyWalLevelInsufficient()

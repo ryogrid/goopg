@@ -604,6 +604,7 @@ func New(cfg Config) *Server {
 				cd, err := control.ReadControlFile(cfg.DataDir)
 				return err == nil && cd.WalLevel < 2 // WAL_LEVEL_LOGICAL
 			},
+			IsStandby:      func() bool { return cfg.IsStandby != nil && cfg.IsStandby() },
 			Logger:         cfg.Logger,
 			Catalog:        cfg.Catalog,
 			PubSub:         cfg.PubSub,

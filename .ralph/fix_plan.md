@@ -18181,11 +18181,23 @@ verify each at HEAD when the task starts.
     - On a standby it runs replication.SyncReplicationSlotsOnce, reusing the worker's code: ValidateSlotSyncParams, the dbname check, "<cluster>\_slotsync" connection, validate\_remote\_info, one synchronize\_slots pass. goopg start installs it beside the slot sync launcher.
     - Synced flag and inactive\_since already worked \(0038\). Unit test TestPgSyncReplicationSlots.
   Movement: tap 040 section b: goopg\-primary pairings FAIL → PASS \(4/4 pairings\)
-- [ ] **M0149-0072c — synced-slot drop and invalidated re-create; protections; dbname and cascading-standby checks**
+- [x] **M0149-0072c — synced-slot drop and invalidated re-create; protections; dbname and cascading-standby checks**
   Kind: impl
   Parent: M0149-0072
   Upstream: 040 lines 212-388: a synced slot is dropped when its remote slot is dropped; an invalidated synced slot is dropped and re-created by pg_sync_replication_slots(); a synced slot cannot be decoded, altered or dropped; the function requires dbname and refuses a cascading standby.
   - Path-to-TAP: 040 invalidation/protection section ← the synced-slot lifecycle and the SQL-function guards (fixable code links; owner 2026-12-10).
+  - 2026\-12\-12 \(done\): two defects on 040's path, both fixed\.
+    - `max\_slot\_wal\_keep\_size = 0` \(040's 64kB rounds to 0 MB\) read as no limit, so the synced slot was never invalidated\.
+      - `SlotAwareRetainer.Retain` now caps slot WAL at KeepLogSeg's whole\-segment limit for any value >= 0; only \-1 is unlimited\.
+      - This closes item \(1\) of the 2026\-12\-02 M0149\-0078b ledger row\.
+    - A synced slot on a standby could be decoded, altered and dropped\. Now refused, as in PG:
+      - `SQLSlotChanges`: CreateDecodingContext's 55000 "cannot use replication slot … for logical decoding", with DETAIL and HINT\.
+      - `ALTER\_REPLICATION\_SLOT`: ReplicationSlotAlter's 55000 "cannot alter replication slot …", plus "cannot enable failover for a replication slot on the standby"\.
+      - `DROP\_REPLICATION\_SLOT` and `pg\_drop\_replication\_slot`: ReplicationSlotDrop's 55000 "cannot drop replication slot …"\.
+      - `replication.Config` gained `IsStandby`\.
+    - Already worked: a dropped remote slot drops the synced one; the dbname and cascading\-standby refusals\.
+    - Unit tests: `TestRetainZeroSlotKeepSizeInvalidates`, `TestPgDropReplicationSlotRefusesSyncedOnStandby`; `TestRetainerFollowsLiveSettings` now expects PG's 0\.
+  Movement: tap 040 section c: goopg\-standby pairings FAIL → PASS \(4/4 pairings\)
 - [ ] **M0149-0072d — snapbuild/consistent-snapshot sync; malicious slot-name protection; slot-sync worker GUC validation and confirmed_flush_lsn**
   Kind: impl
   Parent: M0149-0072

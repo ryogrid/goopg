@@ -132,11 +132,12 @@ func TestRetainerFollowsLiveSettings(t *testing.T) {
 	if err := r.Retain(uint64(3*segSize + 1)); err != nil {
 		t.Fatal(err)
 	}
-	if sl, _ := slots.Get("laggy"); sl.Invalidated {
-		t.Fatal("max_slot_wal_keep_size 0 invalidated the slot; goopg still reads 0 as unlimited (ledger)")
+	// 0 is a limit that keeps no slot WAL, as in PG (KeepLogSeg); only -1
+	// is unlimited. M0149-0072c.
+	if sl, _ := slots.Get("laggy"); !sl.Invalidated {
+		t.Fatal("max_slot_wal_keep_size 0 did not invalidate the lagging slot")
 	}
-	// The smallest positive limit, 1MB, is far below the slot's lag only
-	// with 1MB segments; here it is not, so the slot stays.
+	// A reload to a positive limit reaches MaxSlotKeepBytes.
 	slots.SetKeepSettings(KeepSettings{MaxWALSizeMB: 1024, MaxSlotWALKeepSizeMB: 1})
 	if err := r.Retain(uint64(3*segSize + 1)); err != nil {
 		t.Fatal(err)

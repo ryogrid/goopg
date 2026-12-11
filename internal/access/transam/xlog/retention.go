@@ -133,6 +133,24 @@ func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
 			r.MaxSlotKeepBytes = set.MaxSlotWALKeepSizeMB * 1024 * 1024
 		}
 	}
+	// slotKeepSegs is KeepLogSeg's max_slot_wal_keep_size cap in whole
+	// segments, < 0 for no limit. PG's only "no limit" value is -1: 0 is a
+	// limit that keeps no WAL for slots (KeepLogSeg: `if
+	// (max_slot_wal_keep_size_mb >= 0)`, ConvertToXSegs rounding down), so
+	// a slot behind the redo pointer's segment is invalidated. 040 sets
+	// 64kB, which the MB GUC rounds to 0. The Settings path carries the
+	// GUC as stored; a struct-literal MaxSlotKeepBytes keeps its "<= 0
+	// unlimited" meaning.
+	slotKeepSegs := int64(-1)
+	if r.Settings != nil {
+		if mb := r.Settings().MaxSlotWALKeepSizeMB; mb >= 0 {
+			slotKeepSegs = int64(mbToSegs(mb, r.Writer.SegmentSize()))
+		}
+	} else if r.MaxSlotKeepBytes > 0 {
+		if seg := r.Writer.SegmentSize(); seg > 0 {
+			slotKeepSegs = r.MaxSlotKeepBytes / seg
+		}
+	}
 
 	// Step 1 + 3: invalidate slots whose lag exceeds the cap.
 	// Done BEFORE computing the keep horizon so the freshly-
@@ -143,7 +161,7 @@ func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
 	// the current write position, not the checkpoint redo.
 	currentLSN := r.Writer.WrittenLSN()
 	var invalidated []InvalidatedSlot
-	if r.Slots != nil && r.MaxSlotKeepBytes > 0 {
+	if r.Slots != nil && slotKeepSegs >= 0 {
 		// Pre-eviction warning sweep: any slot whose lag has
 		// crossed LagWarnFraction of the cap gets an INFO log so
 		// the operator can react (raise the cap, fix the standby)
@@ -159,7 +177,7 @@ func (r *SlotAwareRetainer) Retain(checkpointLSN uint64) error {
 		// invalidated (InvalidateObsoleteReplicationSlots,
 		// RS_INVAL_WAL_REMOVED). In whole segments, and wal_keep_size
 		// counts, as in PG. M0149-0078b.
-		oldestLSN := r.oldestKeptSegment(checkpointLSN, currentLSN) * uint64(r.Writer.SegmentSize())
+		oldestLSN := r.oldestKeptSegment(checkpointLSN, currentLSN, slotKeepSegs) * uint64(r.Writer.SegmentSize())
 		invalidated, err = r.Slots.InvalidateWALRemoved(oldestLSN)
 		if err != nil {
 			r.logger().Warn("wal retention: slot invalidation failed",
@@ -276,9 +294,9 @@ func (r *SlotAwareRetainer) applyWalKeepSize(recptr, keepLSN uint64) uint64 {
 // oldestKeptSegment is the segment number CreateCheckPoint passes to
 // InvalidateObsoleteReplicationSlots: XLByteToSeg(RedoRecPtr) then
 // KeepLogSeg(recptr). checkpointLSN uses the writer's 1-based convention;
-// slot positions and currentLSN are PG byte positions. Callers ensure
-// MaxSlotKeepBytes > 0.
-func (r *SlotAwareRetainer) oldestKeptSegment(checkpointLSN, currentLSN uint64) uint64 {
+// slot positions and currentLSN are PG byte positions; slotKeepSegs is the
+// max_slot_wal_keep_size cap in segments (callers pass >= 0).
+func (r *SlotAwareRetainer) oldestKeptSegment(checkpointLSN, currentLSN uint64, slotKeepSegs int64) uint64 {
 	segSize := r.Writer.SegmentSize()
 	if segSize <= 0 {
 		return 0
@@ -292,7 +310,7 @@ func (r *SlotAwareRetainer) oldestKeptSegment(checkpointLSN, currentLSN uint64) 
 		walKeepSegs = mbToSegs(r.KeepMB, segSize)
 	}
 	redoSeg := (checkpointLSN - 1) / uint64(segSize)
-	return keepLogSegSegs(currentLSN, r.Slots.MinRestartLSN(), extra, r.MaxSlotKeepBytes/segSize, walKeepSegs, segSize, redoSeg)
+	return keepLogSegSegs(currentLSN, r.Slots.MinRestartLSN(), extra, slotKeepSegs, walKeepSegs, segSize, redoSeg)
 }
 
 // warnLaggingSlots emits an INFO event for any slot whose lag has

@@ -73,6 +73,13 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, 
 	if slot.DatabaseOID != 0 && physDBOid != 0 && slot.DatabaseOID != physDBOid {
 		return nil, &executor.ExecError{Code: "55000", Message: fmt.Sprintf("replication slot \"%s\" was not created in this database", slotName)}
 	}
+	// CreateDecodingContext: a slot synced from the primary is kept for
+	// use after failover and cannot be decoded on the standby. M0149-0072c.
+	if s.inRecovery() && slot.Synced {
+		return nil, &executor.ExecError{Code: "55000",
+			Message: fmt.Sprintf("cannot use replication slot \"%s\" for logical decoding", slotName),
+			Detail:  syncedSlotDetail, Hint: "Specify another replication slot."}
+	}
 	if slot.Plugin != "" && slot.Plugin != "pgoutput" && slot.Plugin != "test_decoding" {
 		return nil, &executor.ExecError{Code: "0A000", Message: fmt.Sprintf("logical decoding output plugin \"%s\" is not supported", slot.Plugin)}
 	}

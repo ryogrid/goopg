@@ -2,6 +2,7 @@ package testport
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -161,6 +162,98 @@ func run040(t *testing.T, publisher, subscriber1 *tapnode.Node, fromBackup func(
 	is(standby1.SafePSQL("postgres",
 		"SELECT '"+inactiveSinceOnPrimary+"'::timestamptz < '"+inactiveSinceOnStandby+"'::timestamptz;"),
 		"t", "synchronized slot has got its own inactive_since")
+
+	run040SectionC(t, primary, standby1, fromBackup)
+}
+
+// run040SectionC is 040 lines 212-388 (M0149-0072c): synced-slot drop and
+// invalidated re-create, the synced-slot protections, and the dbname and
+// cascading-standby checks of pg_sync_replication_slots().
+func run040SectionC(t *testing.T, primary, standby1 *tapnode.Node, fromBackup func(name string, root *tapnode.Node, bkp string) *tapnode.Node) {
+	is := func(got, want, name string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("not ok: %s: got %q, want %q", name, got, want)
+		}
+	}
+	errLike := func(stderr, want, name string) {
+		t.Helper()
+		if !strings.Contains(stderr, want) {
+			t.Errorf("not ok: %s: stderr %q, want it to contain %q", name, stderr, want)
+		}
+	}
+
+	// Test that the synchronized slot will be dropped if the corresponding
+	// remote slot on the primary server has been dropped.
+	_, _ = primary.PSQL("postgres", "SELECT pg_drop_replication_slot('lsub2_slot');")
+	standby1.SafePSQL("postgres", "SELECT pg_sync_replication_slots();")
+	is(standby1.SafePSQL("postgres", "SELECT count(*) = 0 FROM pg_replication_slots WHERE slot_name = 'lsub2_slot';"),
+		"t", "synchronized slot has been dropped")
+
+	// Test that if the synchronized slot is invalidated while the remote
+	// slot is still valid, the slot will be dropped and re-created on the
+	// standby by executing pg_sync_replication_slots() again.
+	standby1.AppendConf("max_slot_wal_keep_size = 64kB")
+	standby1.Reload()
+	primary.AdvanceWAL(1)
+	_, _ = primary.PSQL("postgres", "CHECKPOINT")
+	waitForReplayOf(t, primary, standby1)
+	standby1.SafePSQL("postgres", "CHECKPOINT")
+	is(standby1.SafePSQL("postgres", "SELECT invalidation_reason = 'wal_removed' FROM pg_replication_slots WHERE slot_name = 'lsub1_slot';"),
+		"t", "synchronized slot has been invalidated")
+	standby1.AppendConf("max_slot_wal_keep_size = -1")
+	standby1.Reload()
+
+	slotCreationTimeOnPrimary := primary.SafePSQL("postgres", "SELECT current_timestamp;")
+	primary.SafePSQL("postgres", `SELECT pg_drop_replication_slot('lsub1_slot');
+SELECT pg_create_logical_replication_slot('lsub1_slot', 'pgoutput', false, false, true);`)
+	validateSlotInactiveSince(t, primary, "lsub1_slot", slotCreationTimeOnPrimary)
+	waitForReplayOf(t, primary, standby1)
+
+	logOffset := standby1.LogSize()
+	standby1.SafePSQL("postgres", "SELECT pg_sync_replication_slots();")
+	waitForLog(t, standby1, regexp.MustCompile(`dropped replication slot "lsub1_slot" of database with OID [0-9]+`), logOffset)
+	is(standby1.SafePSQL("postgres", "SELECT invalidation_reason IS NULL AND synced AND NOT temporary FROM pg_replication_slots WHERE slot_name = 'lsub1_slot';"),
+		"t", "logical slot is re-synced")
+
+	primary.AppendConf("log_min_messages = 'warning'")
+	primary.Reload()
+	standby1.AppendConf("log_min_messages = 'warning'")
+	standby1.Reload()
+
+	// Test that a synchronized slot can not be decoded, altered or dropped
+	// by the user.
+	_, stderr, _ := standby1.PSQLExit("postgres", "select * from pg_logical_slot_get_changes('lsub1_slot', NULL, NULL);")
+	errLike(stderr, `ERROR:  cannot use replication slot "lsub1_slot" for logical decoding`,
+		"logical decoding is not allowed on synced slot")
+	_, stderr, _ = standby1.PSQLConnstr(standby1.ConnStr()+" replication=database", "ALTER_REPLICATION_SLOT lsub1_slot (failover);", false)
+	errLike(stderr, `ERROR:  cannot alter replication slot "lsub1_slot"`, "synced slot on standby cannot be altered")
+	_, stderr, _ = standby1.PSQLExit("postgres", "SELECT pg_drop_replication_slot('lsub1_slot');")
+	errLike(stderr, `ERROR:  cannot drop replication slot "lsub1_slot"`, "synced slot on standby cannot be dropped")
+
+	// Test that we cannot synchronize slots if dbname is not specified in
+	// the primary_conninfo.
+	connstr1 := "port=" + primary.Port() + " host=" + primary.Host() + " user=" + primary.User()
+	standby1.AppendConf("primary_conninfo = '" + connstr1 + "'")
+	standby1.Reload()
+	_, stderr, _ = standby1.PSQLExit("postgres", "SELECT pg_sync_replication_slots();")
+	errLike(stderr, `ERROR:  replication slot synchronization requires "dbname" to be specified in "primary_conninfo"`,
+		"cannot sync slots if dbname is not specified in primary_conninfo")
+	standby1.AppendConf("primary_conninfo = '" + connstr1 + " dbname=postgres'")
+	standby1.Reload()
+
+	// Test that we cannot synchronize slots to a cascading standby server.
+	bkp2 := standby1.Backup("backup2")
+	cascading := fromBackup("cascading_standby", standby1, bkp2)
+	cascading.AppendConf("hot_standby_feedback = on")
+	cascading.AppendConf("primary_slot_name = 'cascading_sb_slot'")
+	cascading.AppendConf("primary_conninfo = '" + standby1.ConnStr() + "'")
+	_, _ = standby1.PSQL("postgres", "SELECT pg_create_physical_replication_slot('cascading_sb_slot');")
+	cascading.Start()
+	_, stderr, _ = cascading.PSQLExit("postgres", "SELECT pg_sync_replication_slots();")
+	errLike(stderr, `ERROR:  cannot synchronize replication slots from a standby server`,
+		"cannot sync slots to a cascading standby server")
+	cascading.Stop(tapnode.StopFast)
 }
 
 // validateSlotInactiveSince is Cluster.pm's validate_slot_inactive_since:

@@ -259,6 +259,15 @@ func evalPgDropReplicationSlot(x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	if nameD.IsNull() {
 		return NullDatum, nil
 	}
+	// ReplicationSlotDrop (slot.c): in recovery a slot synced from the
+	// primary cannot be dropped by the user. M0149-0072c.
+	if ctx.IsStandby {
+		if sl, err := ctx.ReplSlots.Get(nameD.StringValue()); err == nil && sl.Synced {
+			return Datum{}, &ExecError{Code: "55000",
+				Message: fmt.Sprintf("cannot drop replication slot \"%s\"", nameD.StringValue()),
+				Detail:  "This replication slot is being synchronized from the primary server."}
+		}
+	}
 	if err := ctx.ReplSlots.Drop(nameD.StringValue()); err != nil {
 		return Datum{}, replSlotExecError(err, x.Pos(), "")
 	}
