@@ -17145,7 +17145,7 @@ verify each at HEAD when the task starts.
     - Ledgered: no snapbuild consistency check before persisting a synced slot; promotion handling of synced slots;
       pg\_sync\_replication\_slots\(\); other pg\_replication\_slots column types.
   Movement: yes — tap 046 first half 1/1, second half not ported → 2/2 assertions \(goopg and PG 18.3\); 046 port
-- [ ] **M0149-0039 — port recovery/t/035_standby_logical_decoding.pl**
+- [x] **M0149-0039 — port recovery/t/035_standby_logical_decoding.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/035_standby_logical_decoding.pl` — logical decoding on a standby, conflicts and promotion.
@@ -17198,6 +17198,11 @@ verify each at HEAD when the task starts.
     - CheckLogicalDecodingRequirements on a standby: START\_REPLICATION LOGICAL, CREATE\_REPLICATION\_SLOT LOGICAL and the SQL decoding functions refuse with "logical decoding on standby requires "wal\_level" >= "logical" on the primary" while pg\_control's replayed wal\_level is below logical.
     - Movement: tap 035 through scenario 6, 4/4 pairings.
     - Next: "DROP DATABASE should drop its slots, including active slots" \(upstream line ~900\), then promotion and the cascading standby.
+  - 2026\-12\-12 \(done\): the last two sections needed no goopg change.
+    - DROP DATABASE drops the standby's slots; the active walsender ends with "conflict with recovery".
+    - Promotion with a cascading standby: both standbys decode the inserts from before and after the promotion, through SQL and through a pg\_recvlogical started before it.
+    - TestPort\_Recovery035StandbyLogicalDecoding is ungated and promoted to port, 4/4 pairings.
+  Movement: tap 035 not\-tried → port \(4/4 pairings, every section\)
 - [x] **M0149-0039a — a goopg primary writes the catalog snapshot\-conflict records PG does: PRUNE\_ON\_ACCESS with isCatalogRel on catalog heaps**
   Kind: impl
   Parent: M0149-0039

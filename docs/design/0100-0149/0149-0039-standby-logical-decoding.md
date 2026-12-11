@@ -3,7 +3,7 @@
 Upstream: `postgres/src/test/recovery/t/035_standby_logical_decoding.pl`. The test covers logical decoding on a hot
 standby, the recovery conflicts that invalidate a standby's logical slots, and promotion. The Go port is
 `TestPort_Recovery035StandbyLogicalDecoding` (`internal/testport/recovery_035_standby_logical_decoding_test.go`),
-gated by `GOOPG_TAP_035=1` until every section passes.
+ungated and promoted to `port` on 2026-12-12, once every section passed.
 
 It runs in four pairings:
 - all-goopg;
@@ -138,6 +138,18 @@ PG nodes use the test-module toolchain (`tmp/pg183-inj`: test_decoding, injectio
     `CheckLogicalDecodingRequirements` does.
   - `pg_replication_slot_advance` checks only `CheckSlotRequirements` in PG, and does not refuse.
 - **Movement.** Through scenario 6, 4/4 pairings.
+
+## Final sections (2026-12-12): DROP DATABASE, promotion, cascading standby
+
+- **No goopg change was needed.**
+  - DROP DATABASE on the primary drops the standby's slots in that database. The active pg_recvlogical ends with
+    "conflict with recovery", and a slot in another database survives.
+  - The standby, promoted with a cascading standby behind it, decodes the inserts from before and after the
+    promotion, through SQL and through a pg_recvlogical started before it. So does the cascading standby.
+- **An upstream quirk is kept.** `check_slots_dropped('drop_db', …)` passes the prefix without its underscore, so its
+  two slot checks look up names that never existed. The pg_recvlogical check is the real assertion.
+- **Movement.** `TestPort_Recovery035StandbyLogicalDecoding` passes every section in all four pairings. It is ungated,
+  and its inventory row is `port`.
 
 ## Not yet (ledger)
 

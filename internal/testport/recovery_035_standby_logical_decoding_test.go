@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,32 +19,24 @@ import (
 // logical decoding on a standby, the recovery conflicts that invalidate a
 // standby's logical slots, and promotion.
 //
-// Ported so far:
-//   - a standby with logical slots refuses to start with hot_standby = off;
-//   - logical slots created on the standby (pg_recvlogical --create-slot,
-//     unblocked by pg_log_standby_snapshot on the primary) decode the
-//     primary's changes through SQL and pg_recvlogical, and refuse another
-//     database;
-//   - a subscriber subscribes to the standby with a publication created on
-//     the primary and receives the primary's inserts;
-//   - scenario 1: VACUUM FULL pg_class with hot_standby_feedback off
-//     invalidates the standby's logical slots (rows_removed), and an
-//     invalidated slot cannot be used, altered or copied. The goopg-primary
-//     pairings needed M0149-0039a (catalog prune records on a goopg
-//     primary).
+// Every section is ported: hot_standby = off with logical slots; decoding
+// on the standby through SQL and pg_recvlogical; subscribing to the standby;
+// the recovery-conflict scenarios 1-6 (catalog row removal by VACUUM FULL,
+// VACUUM, a shared catalog, a user table with no conflict, on-access pruning
+// of a user_catalog_table, the primary dropping to wal_level replica); DROP
+// DATABASE dropping the standby's slots; and promotion with a cascading
+// standby decoding across it.
 //
 // Pairings: all-goopg, a PG 18.3 primary with a goopg standby, a goopg
 // primary with a PG 18.3 standby, and all-PG 18.3 as the port's own
 // reference. PG nodes use the test-module toolchain (test_decoding,
 // injection_points).
 //
-// Gated by GOOPG_TAP_035=1 until it passes (M0149-0039).
+// Promoted 2026-12-12 (M0149-0039): every section passes in all four
+// pairings; ungated.
 func TestPort_Recovery035StandbyLogicalDecoding(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_035") == "" {
-		t.Skip("035 port is not passing yet (M0149-0039); set GOOPG_TAP_035=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)
@@ -69,14 +62,14 @@ func TestPort_Recovery035StandbyLogicalDecoding(t *testing.T) {
 		{"all-pg18-reference", pg, pgFrom, pg},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			run035(t, repo, tc.primary(t, "primary"), func(root *tapnode.Node, bkp string) *tapnode.Node {
-				return tc.standby(t, "standby", root, bkp)
+			run035(t, repo, tc.primary(t, "primary"), func(root *tapnode.Node, bkp, name string) *tapnode.Node {
+				return tc.standby(t, name, root, bkp)
 			}, func() *tapnode.Node { return tc.subscriber(t, "subscriber") })
 		})
 	}
 }
 
-func run035(t *testing.T, repo string, primary *tapnode.Node, fromBackup func(root *tapnode.Node, bkp string) *tapnode.Node, newSubscriber func() *tapnode.Node) {
+func run035(t *testing.T, repo string, primary *tapnode.Node, fromBackup func(root *tapnode.Node, bkp, name string) *tapnode.Node, newSubscriber func() *tapnode.Node) {
 	const primarySlot = "primary_physical"
 
 	// Initialize primary node
@@ -112,7 +105,7 @@ func run035(t *testing.T, repo string, primary *tapnode.Node, fromBackup func(ro
 	_, _ = primary.PSQL("testdb", `CREATE TABLE flush_wal();`)
 
 	// Initialize standby node
-	standby := fromBackup(primary, bkp)
+	standby := fromBackup(primary, bkp, "standby")
 	standby.AppendConf("primary_slot_name = '" + primarySlot + "'")
 	standby.AppendConf("max_replication_slots = 5")
 	standby.Start()
@@ -433,6 +426,182 @@ COMMIT`
 	h.makeSlotActive("wal_level_", false)
 	// as the slot has been invalidated we should not be able to read
 	h.checkPgRecvlogicalStderr(`can no longer access replication slot "wal_level_activeslot"`)
+
+	// DROP DATABASE should drop its slots, including active slots.
+	h.dropLogicalSlots("wal_level_")
+	createLogicalSlots035(standby, primary, "drop_db_")
+	h.makeSlotActive("drop_db_", true)
+	// Create a slot on a database that would not be dropped. This slot
+	// should not get dropped.
+	standby.CreateLogicalSlotOnStandby(primary, "otherslot", "postgres")
+	// dropdb on the primary to verify slots are dropped on standby
+	primary.SafePSQL("postgres", `DROP DATABASE testdb`)
+	waitForReplayOf(t, primary, standby)
+	if got := standby.SafePSQL("postgres", `SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = 'testdb')`); got != "f" {
+		t.Errorf("database dropped on standby: got %q", got)
+	}
+	// check_slots_dropped('drop_db', $handle): upstream passes the prefix
+	// without its underscore, so its two slot_type checks look up names
+	// that never existed; the pg_recvlogical check is the real one.
+	h.checkSlotsDropped("drop_db")
+	h.checkPgRecvlogicalStderr("conflict with recovery")
+	if got := standby.SafePSQL("postgres", `SELECT slot_type FROM pg_replication_slots WHERE slot_name = 'otherslot'`); got != "logical" {
+		t.Errorf("otherslot on standby not dropped: slot_type %q", got)
+	}
+	// Cleanup : manually drop the slot that was not dropped.
+	_, _ = standby.PSQL("postgres", `SELECT pg_drop_replication_slot('otherslot')`)
+
+	// Test standby promotion and logical decoding behavior after the
+	// standby gets promoted.
+	standby.Reload()
+	_, _ = primary.PSQL("postgres", `CREATE DATABASE testdb`)
+	primary.SafePSQL("testdb", `CREATE TABLE decoding_test(x integer, y text);`)
+	// Wait for the standby to catchup before initializing the cascading
+	// standby
+	waitForReplayOf(t, primary, standby)
+	// Create a physical replication slot on the standby.
+	standby.SafePSQL("testdb", `SELECT * FROM pg_create_physical_replication_slot('standby_physical');`)
+	// Initialize cascading standby node
+	cascadeBkp := standby.Backup("b1")
+	cascading := fromBackup(standby, cascadeBkp, "cascading_standby")
+	cascading.AppendConf("primary_slot_name = 'standby_physical'")
+	cascading.AppendConf("hot_standby_feedback = on")
+	cascading.Start()
+	// create the logical slots
+	createLogicalSlots035(standby, primary, "promotion_")
+	// Wait for the cascading standby to catchup before creating the slots
+	waitForCascadeReplay(t, standby, cascading, primary)
+	// create the logical slots on the cascading standby too
+	createLogicalSlots035(cascading, primary, "promotion_")
+	// Make slots actives
+	recv := startRecvlogical035(t, repo, standby, "promotion_activeslot")
+	cascadingRecv := startRecvlogical035(t, repo, cascading, "promotion_activeslot")
+	// Insert some rows before the promotion
+	primary.SafePSQL("testdb", `INSERT INTO decoding_test(x,y) SELECT s, s::text FROM generate_series(1,4) s;`)
+	// Wait for both standbys to catchup
+	waitForReplayOf(t, primary, standby)
+	waitForCascadeReplay(t, standby, cascading, primary)
+	// promote
+	standby.Promote()
+	if !standby.PollQueryUntil("postgres", "SELECT NOT pg_is_in_recovery()", "t") {
+		t.Fatalf("standby never left recovery after promote")
+	}
+	// insert some rows on promoted standby
+	standby.SafePSQL("testdb", `INSERT INTO decoding_test(x,y) SELECT s, s::text FROM generate_series(5,7) s;`)
+	// Wait for the cascading standby to catchup
+	waitForReplayOf(t, standby, cascading)
+	promoExpected := `BEGIN
+table public.decoding_test: INSERT: x[integer]:1 y[text]:'1'
+table public.decoding_test: INSERT: x[integer]:2 y[text]:'2'
+table public.decoding_test: INSERT: x[integer]:3 y[text]:'3'
+table public.decoding_test: INSERT: x[integer]:4 y[text]:'4'
+COMMIT
+BEGIN
+table public.decoding_test: INSERT: x[integer]:5 y[text]:'5'
+table public.decoding_test: INSERT: x[integer]:6 y[text]:'6'
+table public.decoding_test: INSERT: x[integer]:7 y[text]:'7'
+COMMIT`
+	peek := `SELECT data FROM pg_logical_slot_peek_changes('promotion_inactiveslot', NULL, NULL, 'include-xids', '0', 'skip-empty-xacts', '1');`
+	if got := standby.SafePSQL("testdb", peek); got != promoExpected {
+		t.Errorf("got expected output from SQL decoding session on promoted standby:\n%s\nwant\n%s", got, promoExpected)
+	}
+	if got := recv.untilTwoCommits(); got != promoExpected {
+		t.Errorf("got same expected output from pg_recvlogical decoding session:\n%s\nwant\n%s", got, promoExpected)
+	}
+	if got := cascading.SafePSQL("testdb", peek); got != promoExpected {
+		t.Errorf("got expected output from SQL decoding session on cascading standby:\n%s\nwant\n%s", got, promoExpected)
+	}
+	if got := cascadingRecv.untilTwoCommits(); got != promoExpected {
+		t.Errorf("got same expected output from pg_recvlogical decoding session on cascading standby:\n%s\nwant\n%s", got, promoExpected)
+	}
+}
+
+// waitForCascadeReplay is Cluster.pm's
+// mid->wait_for_replay_catchup(cascade, primary): the target LSN is the
+// primary's current write position (mid is itself in recovery), and mid's
+// walsender to cascade must have replayed it.
+func waitForCascadeReplay(t *testing.T, mid, cascade, primary *tapnode.Node) {
+	t.Helper()
+	target := primary.SafePSQL("postgres", "SELECT pg_current_wal_lsn()")
+	q := "SELECT '" + target + "' <= replay_lsn AND state = 'streaming' FROM pg_catalog.pg_stat_replication WHERE application_name IN ('" + cascade.Name() + "', 'walreceiver')"
+	if !mid.PollQueryUntil("postgres", q, "t") {
+		st, _, _ := mid.PSQLExit("postgres", "SELECT application_name, state, sent_lsn, replay_lsn FROM pg_catalog.pg_stat_replication")
+		t.Fatalf("timed out waiting for %s to replay %s on %s; pg_stat_replication: %q", cascade.Name(), target, mid.Name(), st)
+	}
+}
+
+// recv035 is a running pg_recvlogical --start whose stdout is collected
+// (035's make_slot_active with the stdout pumped by pump_until).
+type recv035 struct {
+	t   *testing.T
+	out *syncBuf035
+}
+
+type syncBuf035 struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuf035) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf035) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// startRecvlogical035 starts pg_recvlogical on node's slot in testdb and
+// waits until the slot is active.
+func startRecvlogical035(t *testing.T, repo string, node *tapnode.Node, slot string) *recv035 {
+	t.Helper()
+	cmd := exec.Command(filepath.Join(tapnode.BinDir(repo), "pg_recvlogical"),
+		"--dbname", node.ConnStr()+" dbname=testdb", "--slot", slot,
+		"--option", "include-xids=0", "--option", "skip-empty-xacts=1",
+		"--file", "-", "--no-loop", "--start")
+	out := &syncBuf035{}
+	cmd.Stdout = out
+	cmd.Stderr = &syncBuf035{}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("pg_recvlogical: %v", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	if !node.PollQueryUntil("testdb",
+		`SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '`+slot+`' AND active_pid IS NOT NULL)`, "t") {
+		t.Fatalf("slot never became active")
+	}
+	return &recv035{t: t, out: out}
+}
+
+// untilTwoCommits is pump_until(handle, timeout, stdout, qr/^.*COMMIT.*COMMIT$/s)
+// followed by chomp: it waits for the second COMMIT and returns the output.
+func (r *recv035) untilTwoCommits() string {
+	r.t.Helper()
+	re := regexp.MustCompile(`(?s)^.*COMMIT.*COMMIT\n?$`)
+	deadline := time.Now().Add(tapnode.TimeoutDefault())
+	for !re.MatchString(r.out.String()) {
+		if time.Now().After(deadline) {
+			r.t.Errorf("got 2 COMMIT from pg_recvlogical output: timed out; output so far %q", r.out.String())
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return strings.TrimRight(r.out.String(), "\n")
+}
+
+// checkSlotsDropped is check_slots_dropped's slot half: neither of the
+// prefix's slots exists any longer on the standby.
+func (h *h035) checkSlotsDropped(prefix string) {
+	h.t.Helper()
+	for _, slot := range []string{prefix + "inactiveslot", prefix + "activeslot"} {
+		if got := h.standby.SafePSQL("postgres", `SELECT slot_type FROM pg_replication_slots WHERE slot_name = '`+slot+`'`); got != "" {
+			h.t.Errorf("%s on standby dropped: slot_type %q", slot, got)
+		}
+	}
 }
 
 // h035 carries 035's shared state for its helper subs.
