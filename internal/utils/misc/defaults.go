@@ -670,6 +670,16 @@ func BuildDefaultRegistry() *Registry {
 		Flags:   FlagListInput,
 	}))
 
+	// synchronized_standby_slots (PGC_SIGHUP, GUC_LIST_INPUT, guc_tables.c):
+	// the physical slots a logical failover slot may not get ahead of
+	// (replication/standby_slots.go). M0149-0072e.
+	r.MustRegister(NewVariable(Variable{
+		Name: "synchronized_standby_slots", Type: TypeString, BootVal: "",
+		Context: ContextSigHup,
+		Scope:   ScopeServer,
+		Flags:   FlagListInput,
+	}))
+
 	// cluster_name (PGC_POSTMASTER, guc_tables.c) names the server. PG puts
 	// it in process titles; a standby's walreceiver also sends it as its
 	// fallback_application_name (libpqwalreceiver.c), so a primary sees the

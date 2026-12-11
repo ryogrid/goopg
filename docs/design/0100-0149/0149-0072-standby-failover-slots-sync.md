@@ -65,11 +65,30 @@ with a PG 18.3 subscriber, and all-PG 18.3 as the port's own reference. PG nodes
 - **Port fix.** Section a's port created `repl_role`, which upstream does not do. The PG pairings exposed it at
   line 475's `CREATE ROLE`. goopg accepting the duplicate is filed as M0149-0139.
 
+## 0072e (2026-12-12): synchronized_standby_slots
+
+- **Symptom.** The GUC was not even registered, so a logical failover slot never waited for any standby.
+- **Fix.** It is now registered as in `guc_tables.c`: PGC_SIGHUP, list input, boot value `''`.
+- **`replication/standby_slots.go`.**
+  - `standbySlotsWaiter.caughtUp` is `StandbySlotsHaveCaughtup`. Each listed slot must exist, be physical, be valid
+    and have `restart_lsn >= target`. On the first slot that fails, it logs PG's WARNING for that reason: does not
+    exist, logical slot, invalidated, or "does not have active_pid" when the slot is behind with no walsender.
+  - It keeps `ss_oldest_flush_lsn` and never waits on a standby.
+  - `wait` re-checks every second, the timed sleep of `WaitForStandbyConfirmation`. It re-reads the GUC each time, so
+    a reload that empties it releases the waiter.
+- **Callers.** All of them act only for failover slots:
+  - the logical walsender, via `SlotDecoder.SetRecordGate`, run before each record is decoded. This is `WalSndWaitForWal`
+    → `NeedToWaitForStandbys`. The target is the WAL flushed when the wait began and stays fixed while waiting, as
+    `RecentFlushPtr` does.
+  - `SQLSlotChanges`: `WaitForStandbyConfirmation(end of WAL)`, from `pg_logical_slot_get_changes_guts`;
+  - `SQLSlotAdvance`: `WaitForStandbyConfirmation(moveto)`, from `LogicalSlotAdvanceAndCheckSnapState`.
+- **Movement.** Section e passes in 4/4 pairings.
+
 ## Not yet
 
 - **Concurrent synchronization.** `pg_sync_replication_slots()` does not refuse to run while the slot sync worker is
   active. PG raises "cannot synchronize replication slots concurrently" (`SyncReplicationSlots` / `SlotSyncCtx`).
-- **Sections e and f** (slot sync, synced-slot lifecycle, the slot sync worker, `synchronized_standby_slots`, promotion
+- **Section f** (slot sync, synced-slot lifecycle, the slot sync worker, `synchronized_standby_slots`, promotion
   and switchover) are 0072b..f.
 - **two_phase at creation.** goopg still enables two_phase on a new subscription's slot with a follow-up
   `ALTER_REPLICATION_SLOT`, where `libpqrcv_create_slot` passes `TWO_PHASE` in the same `CREATE_REPLICATION_SLOT`

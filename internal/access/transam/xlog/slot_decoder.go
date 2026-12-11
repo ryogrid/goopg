@@ -57,6 +57,12 @@ type SlotDecoder struct {
 	// reader EndRecPtr (its sentPtr). M0149-0040b.
 	beforeRecord, afterRecord func(rec Record)
 
+	// gate, when set, runs before each record is decoded and may block:
+	// the logical walsender's wait for synchronized_standby_slots
+	// (WalSndWaitForWal → NeedToWaitForStandbys). An error ends Run.
+	// M0149-0072e.
+	gate func(ctx context.Context, rec Record) error
+
 	// feedbackOnly: the slot's confirmed position moves only on the
 	// consumer's feedback, not on each decoded commit (SetFeedbackOnly).
 	feedbackOnly bool
@@ -152,6 +158,9 @@ func (s *SlotDecoder) SetOriginFilter(fn func(origin uint16) bool) { s.decoder.S
 
 // SetSkipThrough is Decoder.SetSkipThrough.
 func (s *SlotDecoder) SetSkipThrough(lsn uint64) { s.decoder.SetSkipThrough(lsn) }
+
+// SetRecordGate installs gate (see SlotDecoder.gate).
+func (s *SlotDecoder) SetRecordGate(gate func(ctx context.Context, rec Record) error) { s.gate = gate }
 
 // SetRecordHooks installs callbacks run before and after each record
 // is classified (either may be nil). Must be called before Run.
@@ -266,6 +275,11 @@ func (s *SlotDecoder) Run(ctx context.Context) error {
 				return err
 			}
 			return fmt.Errorf("wal: slot %q decoder iterator: %w", s.slotName, err)
+		}
+		if s.gate != nil {
+			if err := s.gate(ctx, rec); err != nil {
+				return err
+			}
 		}
 		if s.beforeRecord != nil {
 			s.beforeRecord(rec)

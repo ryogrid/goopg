@@ -58,12 +58,13 @@ func TestPort_Recovery040StandbyFailoverSlotsSync(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run040(t, tc.publisher(t, "publisher"), tc.subscriber(t, "subscriber1"),
-				func(name string, root *tapnode.Node, bkp string) *tapnode.Node { return tc.standby(t, name, root, bkp) })
+				func(name string, root *tapnode.Node, bkp string) *tapnode.Node { return tc.standby(t, name, root, bkp) },
+				func(name string) *tapnode.Node { return tc.subscriber(t, name) })
 		})
 	}
 }
 
-func run040(t *testing.T, publisher, subscriber1 *tapnode.Node, fromBackup func(name string, root *tapnode.Node, bkp string) *tapnode.Node) {
+func run040(t *testing.T, publisher, subscriber1 *tapnode.Node, fromBackup func(name string, root *tapnode.Node, bkp string) *tapnode.Node, newSubscriber func(name string) *tapnode.Node) {
 	is := func(got, want, name string) {
 		t.Helper()
 		if got != want {
@@ -164,6 +165,7 @@ func run040(t *testing.T, publisher, subscriber1 *tapnode.Node, fromBackup func(
 
 	run040SectionC(t, primary, standby1, fromBackup)
 	run040SectionD(t, primary, standby1, subscriber1, publisherConnstr)
+	run040SectionE(t, primary, standby1, subscriber1, publisherConnstr, fromBackup, newSubscriber)
 }
 
 // run040SectionC is 040 lines 212-388 (M0149-0072c): synced-slot drop and
@@ -354,4 +356,112 @@ CREATE SUBSCRIPTION regress_mysub1 CONNECTION '`+publisherConnstr+`' PUBLICATION
 		"SELECT '"+primaryFlushLSN+"' = confirmed_flush_lsn from pg_replication_slots WHERE slot_name = 'lsub1_slot' AND synced AND NOT temporary;", "t") {
 		t.Errorf("not ok: confirmed_flush_lsn of slot lsub1_slot synced to standby")
 	}
+}
+
+// waitForAppCatchup is Cluster.pm's wait_for_catchup(appname) on the
+// publisher: the walsender serving appname has replayed (for a logical
+// walsender: confirmed) up to the current WAL position.
+func waitForAppCatchup(t *testing.T, publisher *tapnode.Node, appname string) {
+	t.Helper()
+	target := publisher.SafePSQL("postgres", "SELECT pg_current_wal_lsn()")
+	q := "SELECT '" + target + "' <= replay_lsn AND state = 'streaming' FROM pg_catalog.pg_stat_replication WHERE application_name = '" + appname + "'"
+	if !publisher.PollQueryUntil("postgres", q, "t") {
+		st, _, _ := publisher.PSQLExit("postgres", "SELECT application_name, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_catalog.pg_stat_replication")
+		t.Fatalf("timed out waiting for %s to catch up to %s; pg_stat_replication: %q", appname, target, st)
+	}
+}
+
+// run040SectionE is 040 lines 596-838 (M0149-0072e): logical failover slots
+// wait for the physical slots in synchronized_standby_slots — the walsender
+// of a failover subscription, pg_logical_slot_get_changes, and an inactive
+// standby slot until it is removed from the list.
+func run040SectionE(t *testing.T, primary, standby1, subscriber1 *tapnode.Node, publisherConnstr string,
+	fromBackup func(name string, root *tapnode.Node, bkp string) *tapnode.Node, newSubscriber func(name string) *tapnode.Node) {
+	is := func(got, want, name string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("not ok: %s: got %q, want %q", name, got, want)
+		}
+	}
+	waitingRe := regexp.MustCompile(`replication slot "sb1_slot" specified in parameter "synchronized_standby_slots" does not have active_pid`)
+
+	_, _ = primary.PSQL("postgres", "SELECT pg_create_physical_replication_slot('sb2_slot');")
+	bkp := primary.Backup("backup3")
+	standby2 := fromBackup("standby2", primary, bkp)
+	standby2.AppendConf("primary_slot_name = 'sb2_slot'")
+	standby2.Start()
+	waitForReplayOf(t, primary, standby2)
+
+	primary.AppendConf("synchronized_standby_slots = 'sb1_slot'")
+	primary.Reload()
+
+	subscriber2 := newSubscriber("subscriber2")
+	subscriber2.Start()
+	subscriber2.SafePSQL("postgres", `CREATE TABLE tab_int (a int PRIMARY KEY);
+CREATE SUBSCRIPTION regress_mysub2 CONNECTION '`+publisherConnstr+`' PUBLICATION regress_mypub WITH (slot_name = lsub2_slot);`)
+	waitForSubscriberSync(t, subscriber2)
+
+	subscriber1.SafePSQL("postgres", "ALTER SUBSCRIPTION regress_mysub1 ENABLE")
+	offset := primary.LogSize()
+	standby1.Stop(tapnode.StopFast)
+
+	primaryRowCount := "20"
+	primary.SafePSQL("postgres", "INSERT INTO tab_int SELECT generate_series(11, "+primaryRowCount+");")
+	waitForReplayOf(t, primary, standby2)
+	is(standby2.SafePSQL("postgres", "SELECT count(*) = "+primaryRowCount+" FROM tab_int;"), "t", "standby2 gets data from primary")
+	waitForAppCatchup(t, primary, "regress_mysub2")
+	is(subscriber2.SafePSQL("postgres", "SELECT count(*) = "+primaryRowCount+" FROM tab_int;"), "t", "subscriber2 gets data from primary")
+	waitForLog(t, primary, waitingRe, offset)
+	is(subscriber1.SafePSQL("postgres", "SELECT count(*) <> "+primaryRowCount+" FROM tab_int;"), "t",
+		"subscriber1 doesn't get data from primary until standby1 acknowledges changes")
+
+	standby1.Start()
+	waitForReplayOf(t, primary, standby1)
+	is(standby1.SafePSQL("postgres", "SELECT count(*) = "+primaryRowCount+" FROM tab_int;"), "t", "standby1 gets data from primary")
+	waitForAppCatchup(t, primary, "regress_mysub1")
+	is(subscriber1.SafePSQL("postgres", "SELECT count(*) = "+primaryRowCount+" FROM tab_int;"), "t",
+		"subscriber1 gets data from primary after standby1 acknowledges changes")
+
+	// Verify that when using pg_logical_slot_get_changes to consume changes
+	// from a logical failover slot, it will also wait for the slots
+	// specified in synchronized_standby_slots to catch up.
+	primary.SafePSQL("postgres", "TRUNCATE tab_int;")
+	waitForAppCatchup(t, primary, "regress_mysub1")
+	standby1.Stop(tapnode.StopFast)
+	subscriber1.SafePSQL("postgres", "ALTER SUBSCRIPTION regress_mysub1 DISABLE")
+	if !primary.PollQueryUntil("postgres",
+		"SELECT COUNT(*) FROM pg_catalog.pg_replication_slots WHERE slot_name = 'lsub1_slot' AND active = 'f'", "1") {
+		t.Fatalf("lsub1_slot never became inactive")
+	}
+	primary.SafePSQL("postgres", "SELECT pg_create_logical_replication_slot('test_slot', 'test_decoding', false, false, true);")
+	backQ := primary.BackgroundPSQL("postgres", false)
+	offset = primary.LogSize()
+	backQ.Send("\\echo logical_slot_get_changes\nSELECT pg_logical_slot_get_changes('test_slot', NULL, NULL);\n")
+	waitForLog(t, primary, waitingRe, offset)
+	primary.AppendConf("synchronized_standby_slots = ''")
+	primary.Reload()
+	if err := backQ.Quit(); err != nil {
+		t.Errorf("not ok: pg_logical_slot_get_changes session did not end after synchronized_standby_slots was cleared: %v", err)
+	}
+	primary.SafePSQL("postgres", "SELECT pg_drop_replication_slot('test_slot');")
+	primary.AppendConf("synchronized_standby_slots = 'sb1_slot'")
+	primary.Reload()
+	subscriber1.SafePSQL("postgres", "ALTER SUBSCRIPTION regress_mysub1 ENABLE")
+
+	// Test that logical replication will wait for the user-created inactive
+	// physical slot to catch up until we remove the slot from
+	// synchronized_standby_slots.
+	offset = primary.LogSize()
+	primaryRowCount = "10"
+	primary.SafePSQL("postgres", "INSERT INTO tab_int SELECT generate_series(1, "+primaryRowCount+");")
+	waitForLog(t, primary, waitingRe, offset)
+	is(subscriber1.SafePSQL("postgres", "SELECT count(*) = 0 FROM tab_int;"), "t",
+		"subscriber1 doesn't get data as the sb1_slot doesn't catch up")
+	primary.AppendConf("synchronized_standby_slots = ''")
+	primary.Reload()
+	waitForAppCatchup(t, primary, "regress_mysub1")
+	is(subscriber1.SafePSQL("postgres", "SELECT count(*) = "+primaryRowCount+" FROM tab_int;"), "t",
+		"subscriber1 gets data from primary after standby1 is removed from the synchronized_standby_slots list")
+	primary.AppendConf("synchronized_standby_slots = 'sb1_slot'")
+	primary.Reload()
 }

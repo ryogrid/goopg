@@ -18209,11 +18209,24 @@ verify each at HEAD when the task starts.
       - The PG pairings caught it at line 475's CREATE ROLE\.
       - The goopg pairings did not, which exposed M0149\-0139: goopg accepts a duplicate CREATE ROLE\. Filed, nearby, not worked\.
   Movement: tap 040 section d: not ported → PASS \(4/4 pairings\)
-- [ ] **M0149-0072e — synchronized_standby_slots waits**
+- [x] **M0149-0072e — synchronized_standby_slots waits**
   Kind: impl
   Parent: M0149-0072
   Upstream: 040 lines 596-838: the primary waits for a synchronized standby's slot before removing WAL; the log warning and the wait are asserted.
   - Path-to-TAP: 040 synchronized-standby-waits section ← the WAL-removal wait on synchronized_standby_slots (fixable code links; owner 2026-12-10).
+  - 2026\-12\-12 \(done\): synchronized\_standby\_slots was not implemented, nor even registered as a GUC\. `Setting` returned nothing, so nothing ever waited\.
+    - Registered it as in guc\_tables\.c: PGC\_SIGHUP, list input, boot value ''\.
+    - `replication/standby\_slots\.go` ports StandbySlotsHaveCaughtup:
+      - the four WARNINGs: missing slot, logical slot, invalidated slot, behind with no active\_pid;
+      - ss\_oldest\_flush\_lsn;
+      - no waiting in recovery\.
+    - It also ports the wait loop: a 1 s re\-check, so a reload that empties the list ends the wait\.
+    - Callers, all for failover slots only:
+      - the logical walsender, through a new `SlotDecoder.SetRecordGate` \(WalSndWaitForWal → NeedToWaitForStandbys, target = WAL flushed when the wait began\);
+      - `SQLSlotChanges` \(WaitForStandbyConfirmation\(end of WAL\)\);
+      - `SQLSlotAdvance` \(WaitForStandbyConfirmation\(moveto\)\)\.
+    - Unit test: `TestStandbySlotsHaveCaughtup`\.
+  Movement: tap 040 section e: goopg\-publisher pairings FAIL → PASS \(4/4 pairings\)
 - [ ] **M0149-0072f — two_phase sync, promotion, synced-slot retention, prepared transaction and subscriber switchover**
   Kind: impl
   Parent: M0149-0072

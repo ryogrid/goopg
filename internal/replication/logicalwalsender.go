@@ -316,6 +316,21 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 	dec.SetSkipThrough(startSent)
 	dec.SetWriteLocationHook(adapter.setWriteLocation)
 	dec.SetStatsHook(func(txns, bytes int64) { executor.ReportReplSlotDecoding(args.SlotName, txns, bytes) })
+	// WalSndWaitForWal → NeedToWaitForStandbys: a failover slot's changes
+	// are not decoded past what the physical slots in
+	// synchronized_standby_slots have received. Like RecentFlushPtr, the
+	// target is the WAL flushed when the wait began and stays fixed while
+	// waiting. M0149-0072e.
+	standbyWait := &standbySlotsWaiter{s: s}
+	dec.SetRecordGate(func(ctx context.Context, rec xlog.Record) error {
+		if len(s.synchronizedStandbySlots()) == 0 || !s.failoverSlot(args.SlotName) {
+			return nil
+		}
+		if standbyWait.caughtUp(rec.EndLSN) {
+			return nil
+		}
+		return standbyWait.wait(ctx, max(rec.EndLSN, s.cfg.WAL.WrittenLSN()))
+	})
 
 	// Receive-side goroutine: parse standby-status frames so the
 	// slot's confirmed_flush_lsn advances. The decoder's commit

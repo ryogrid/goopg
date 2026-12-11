@@ -188,6 +188,12 @@ func (s *Handler) runSQLDecoding(dec *xlog.Decoder, col *sqlChangeCollector, slo
 	// Decode up to the end of WAL as of the call (GetFlushRecPtr in
 	// pg_logical_slot_get_changes_guts).
 	end := s.cfg.WAL.WrittenLSN()
+	// pg_logical_slot_get_changes_guts → WaitForStandbyConfirmation(end of
+	// WAL): a failover slot waits for synchronized_standby_slots first.
+	// M0149-0072e.
+	if slot.Failover {
+		_ = (&standbySlotsWaiter{s: s}).wait(context.Background(), end)
+	}
 	it.SetReadLimit(func() uint64 { return end })
 	var lastEnd uint64
 	for it.ConsumedThrough() < end {
@@ -363,6 +369,11 @@ func (s *Handler) SQLSlotAdvance(pid int32, slotName string, moveto uint64, phys
 	}
 	if moveto == slot.ConfirmedFlushLSN {
 		return moveto, nil
+	}
+	// LogicalSlotAdvanceAndCheckSnapState → WaitForStandbyConfirmation(moveto).
+	// M0149-0072e.
+	if slot.Failover {
+		_ = (&standbySlotsWaiter{s: s}).wait(context.Background(), moveto)
 	}
 	dec := xlog.NewDecoder(discardPlugin{})
 	dec.SetSkipThrough(slot.ConfirmedFlushLSN)
