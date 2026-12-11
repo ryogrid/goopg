@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
@@ -745,6 +746,25 @@ const (
 	xlhpHasNowUnusedItems  uint8 = 1 << 7 // XLHP_HAS_NOW_UNUSED_ITEMS
 )
 
+// logicalWAL is XLogLogicalInfoActive(): wal_level is logical. goopg start
+// sets it from the GUC (SetWALLevelLogical). M0149-0039a.
+var logicalWAL atomic.Bool
+
+// SetWALLevelLogical records whether the server runs at wal_level logical.
+func SetWALLevelLogical(on bool) { logicalWAL.Store(on) }
+
+// catalogRelForLogical is RelationIsAccessibleInLogicalDecoding for the
+// relation a heap record touches: wal_level logical and a system catalog
+// (or a catalog's TOAST table), i.e. a relfilenode below
+// FirstNormalObjectId — goopg never rewrites a catalog, so its relfilenode is
+// its OID. Its prune and visible records then carry XLHP_IS_CATALOG_REL /
+// VISIBILITYMAP_XLOG_CATALOG_REL, which makes a standby's snapshot conflicts
+// invalidate logical slots (ResolveRecoveryConflictWithSnapshot).
+// user_catalog_table is not modelled (deferral ledger). M0149-0039a.
+func catalogRelForLogical(rel storage.RelFileNode) bool {
+	return logicalWAL.Load() && rel.RelOid != 0 && rel.RelOid < firstNormalObjectID
+}
+
 // sizeOfXLogHeapPruneData is PG's SizeOfHeapPrune: reason(1) + flags(1). A
 // snapshot_conflict_horizon (u4) follows when XLHP_HAS_CONFLICT_HORIZON is set.
 const sizeOfXLogHeapPruneData = 2
@@ -796,6 +816,9 @@ func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redi
 	if horizon != 0 {
 		flags |= xlhpHasConflictHorizon
 	}
+	if catalogRelForLogical(rel) {
+		flags |= xlhpIsCatalogRel
+	}
 	mainData := []byte{0, flags} // reason = 0, flags
 	if horizon != 0 {
 		mainData = binary.LittleEndian.AppendUint32(mainData, horizon)
@@ -819,6 +842,9 @@ func EncodeHeapVacuumCleanupPG(rel storage.RelFileNode, blk storage.BlockNumber,
 		blockData = binary.LittleEndian.AppendUint16(blockData, u)
 	}
 	mainData := []byte{pruneReasonVacuumCleanup, xlhpHasNowUnusedItems}
+	if catalogRelForLogical(rel) {
+		mainData[1] |= xlhpIsCatalogRel
+	}
 	return framedAssemble(RmgrHeap2, xlogHeap2PruneVacuumClean, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}}, image))
 }
 
@@ -913,6 +939,9 @@ func EncodeHeapFreezePG(rel storage.RelFileNode, blk storage.BlockNumber, page s
 	// upstream's redo derives its buffer-lock mode and its lp_truncate_only
 	// decision from this bit alone (heapam_xlog.c:77,106).
 	mainData := []byte{0, xlhpHasFreezePlans | xlhpCleanupLock} // reason = 0, flags
+	if catalogRelForLogical(rel) {
+		mainData[1] |= xlhpIsCatalogRel
+	}
 	return framedAssemble(RmgrHeap2, xlogHeap2PruneVacuumClean, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}}, image))
 }
 
@@ -1711,6 +1740,9 @@ func EncodeHeapVisiblePG(rel storage.RelFileNode, heapBlk storage.BlockNumber, s
 	mainData := make([]byte, sizeOfXLogHeapVisibleData)
 	binary.LittleEndian.PutUint32(mainData[0:4], uint32(snapshotConflictHorizon))
 	mainData[4] = flags
+	if catalogRelForLogical(heapRel) {
+		mainData[4] |= xlogVisibilitymapXLogCatalogRel
+	}
 	return framedAssemble(RmgrHeap2, xlogHeap2Visible, 0, mainData, []BlockRef{
 		{ID: 0, Rel: vmRel, Block: storage.VMBlockForHeapBlock(heapBlk)},
 		{ID: 1, Rel: heapRel, Block: heapBlk},

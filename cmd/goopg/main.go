@@ -676,6 +676,10 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// truncated-away multixact gives upstream.
 		cfg.MultiXact = multixact.NewStoreAt(multixact.MultiXactId(rt.NextMultiXact))
 
+		// XLogLogicalInfoActive for the heap emitters: at wal_level logical a
+		// catalog's prune / visible records carry isCatalogRel. M0149-0039a.
+		xlog.SetWALLevelLogical(stringGUC(registry, "wal_level", "replica") == "logical")
+
 		// PostmasterMain's sanity check (postmaster.c): WAL written at
 		// wal_level=minimal cannot be summarized.
 		if boolGUC(registry, "summarize_wal", false) && stringGUC(registry, "wal_level", "replica") == "minimal" {

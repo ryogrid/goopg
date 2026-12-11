@@ -466,8 +466,19 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 		}
 	}
 	add = func(tbl *catalog.Table, explicit bool) {
-		if tbl == nil || tbl.Virtual {
+		if tbl == nil {
 			return
+		}
+		if tbl.Virtual {
+			// A virtual catalog is one in-memory table shared by every
+			// database, but its heap is per database (base/<db>/1259 for
+			// pg_class): vacuum the connection's own heap. M0149-0039a.
+			cp := *tbl
+			cp.DBOid = nsOid
+			if !o.virtualCatalogHasHeap(&cp) {
+				return
+			}
+			tbl = &cp
 		}
 		if tbl.PartitionMethod != "" && im != nil {
 			expandChildren(tbl)
@@ -774,4 +785,23 @@ func (o *vacuumOp) startVacuumProgress(tbl *catalog.Table, prog *vacuum.Progress
 			i(prog.NumDeadItemIDs.Load()), i(prog.IndexesTotal.Load()), i(prog.IndexesProcessed.Load()), "0",
 		}
 	})
+}
+
+// virtualCatalogHasHeap reports whether a virtual catalog table (served from
+// goopg's in-memory catalog) also has an on-disk heap that VACUUM can clean:
+// a system catalog such as pg_class, whose heap goopg appends rows to and
+// marks dead on DROP. PG vacuums that heap, and at wal_level logical its
+// prune records carry isCatalogRel, which a hot standby turns into logical
+// slot invalidations (035's VACUUM FULL pg_class). M0149-0039a.
+func (o *vacuumOp) virtualCatalogHasHeap(tbl *catalog.Table) bool {
+	if tbl.OID == 0 || tbl.OID >= firstNormalObjectOID || o.ctx.Pool == nil {
+		return false
+	}
+	rel := o.ctx.Catalog.RelFileNode(tbl)
+	// Exists first: NBlocks on a missing fork would create it empty.
+	if !o.ctx.Pool.Exists(rel) {
+		return false
+	}
+	n, err := o.ctx.Pool.NBlocks(rel)
+	return err == nil && n > 0
 }

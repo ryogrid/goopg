@@ -17177,8 +17177,8 @@ verify each at HEAD when the task starts.
     - ALTER\_REPLICATION\_SLOT refuses an invalidated slot. pg\_copy\_logical/physical\_replication\_slot implemented \(Slots.Copy, copy\_replication\_slot's checks\).
     - Movement: tap 035 scenario 1: pg18\-primary\-goopg\-standby PASS through "invalidated slots stay invalidated across a restart"; all\-pg18 reference PASS.
     - Both goopg\-primary pairings fail at scenario 1: a goopg primary writes no catalog snapshot\-conflict record for VACUUM FULL pg\_class \(M0149\-0039a\).
-    - Next: M0149\-0039a.
-- [ ] **M0149-0039a — a goopg primary writes the catalog snapshot\-conflict records PG does: PRUNE\_ON\_ACCESS with isCatalogRel on catalog heaps**
+    - Next: M0149\-0039a \(done the same day; scenario 1 now 4/4 pairings\). Then scenario 1's tail \(WAL retention of invalidated slots\) and scenarios 2\+.
+- [x] **M0149-0039a — a goopg primary writes the catalog snapshot\-conflict records PG does: PRUNE\_ON\_ACCESS with isCatalogRel on catalog heaps**
   Kind: impl
   Parent: M0149-0039
   - 035 scenario 1 on a goopg primary \(either standby\): CREATE TABLE / DROP TABLE, then VACUUM FULL pg\_class with hot\_standby\_feedback off. The standby never invalidates its logical slots.
@@ -17186,6 +17186,13 @@ verify each at HEAD when the task starts.
     - PG 18.3 writes Heap2 PRUNE\_ON\_ACCESS "snapshotConflictHorizon: 753, isCatalogRel: T" while VACUUM FULL scans the catalog heaps \(heap\_page\_prune\_opt\).
     - goopg writes no prune, visible or btree\-delete record at all. VACUUM FULL pg\_class does not touch the pg\_class heap, and goopg's prune records never set XLHP\_IS\_CATALOG\_REL \(pg\_assembled\_emit.go\).
   - Resume point: set XLHP\_IS\_CATALOG\_REL / VISIBILITYMAP\_XLOG\_CATALOG\_REL for catalog relations \(RelationIsAccessibleInLogicalDecoding: catalog OIDs, user\_catalog\_table\) in goopg's prune / visible emitters. Then make VACUUM \(FULL\) of a catalog prune its heap, with the dead pg\_class / pg\_attribute rows DROP TABLE leaves.
+  - 2026\-12\-11 \(done\):
+    - At wal\_level logical, goopg's prune \(on\-access, vacuum cleanup, freeze\) and visible records on a catalog relation \(relfilenode < FirstNormalObjectId\) carry XLHP\_IS\_CATALOG\_REL / VISIBILITYMAP\_XLOG\_CATALOG\_REL \(xlog.catalogRelForLogical, set by goopg start through SetWALLevelLogical\).
+    - VACUUM of a virtual catalog with an on\-disk heap \(pg\_class\) now vacuums the connection's own database heap \(base/<db>/1259\).
+      - Before, it was skipped as Virtual; the first attempt vacuumed base/5/1259 from every database, because the shared virtual table resolves to the default database.
+    - DROP TABLE's dead pg\_class row is pruned with "PRUNE\_ON\_ACCESS snapshotConflictHorizon: N, isCatalogRel: T", as on PG.
+    - TestCatalogRelFlagOnPruneAndVisible.
+  Movement: tap 035 scenario 1: all\-goopg and goopg\-primary\-pg18\-standby FAIL → PASS \(4/4 pairings\)
 - [x] **M0149-0040 — port subscription/t/003_constraints.pl**
   Kind: impl
   Parent: none

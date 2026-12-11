@@ -29,7 +29,8 @@ import (
 //   - scenario 1: VACUUM FULL pg_class with hot_standby_feedback off
 //     invalidates the standby's logical slots (rows_removed), and an
 //     invalidated slot cannot be used, altered or copied. The goopg-primary
-//     pairings fail here until M0149-0039a.
+//     pairings needed M0149-0039a (catalog prune records on a goopg
+//     primary).
 //
 // Pairings: all-goopg, a PG 18.3 primary with a goopg standby, a goopg
 // primary with a PG 18.3 standby, and all-PG 18.3 as the port's own

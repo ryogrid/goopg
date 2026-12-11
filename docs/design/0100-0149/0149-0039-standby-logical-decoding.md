@@ -77,7 +77,27 @@ PG nodes use the test-module toolchain (`tmp/pg183-inj`: test_decoding, injectio
   writes `PRUNE_ON_ACCESS … isCatalogRel: T` while it scans the catalog heaps. A goopg primary writes no prune record
   for its catalog heaps, so no standby, goopg or PG, sees a conflict.
 
+## M0149-0039a (2026-12-11): catalog conflict records on a goopg primary
+
+- **The catalog flag.** At `wal_level = logical`, goopg's prune records (on-access, vacuum cleanup, freeze) and
+  visible records on a catalog relation now carry `XLHP_IS_CATALOG_REL` / `VISIBILITYMAP_XLOG_CATALOG_REL`. This is
+  `RelationIsAccessibleInLogicalDecoding`.
+  - A catalog relation is one with a relfilenode below `FirstNormalObjectId`: goopg never rewrites a catalog, so its
+    relfilenode is its OID.
+  - `goopg start` sets the wal_level switch with `xlog.SetWALLevelLogical`.
+- **VACUUM of pg_class.** pg_class is a virtual table in goopg's catalog, but DROP TABLE marks its row dead in the
+  on-disk heap `base/<db>/1259`, and VACUUM skipped every virtual table.
+  - VACUUM (FULL included, which goopg runs as a lazy vacuum for catalogs) now vacuums the heap of a virtual system
+    catalog that has one, in the connection's own database.
+  - The shared virtual table would otherwise resolve to the default database.
+  - The dead row is pruned with "PRUNE_ON_ACCESS snapshotConflictHorizon: N, isCatalogRel: T", the record PG writes
+    while VACUUM FULL scans pg_class.
+- **Movement.** Scenario 1 passes in all four pairings.
+
 ## Not yet (ledger)
+
+- **user_catalog_table.** Relations with this option are not treated as catalogs for the flag.
+- **VACUUM FULL of a catalog.** It is a lazy vacuum; PG rewrites the relation.
 
 - **Other conflict records.** Hash, GiST and SP-GiST delete records, and `XLOG_BTREE_REUSE_PAGE`, do not yet resolve
   snapshot conflicts or invalidate slots.
