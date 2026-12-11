@@ -117,6 +117,9 @@ type standbyController struct {
 	// onSnapshotConflict is the running server's
 	// ResolveRecoveryConflictWithSnapshot (M0149-0031a).
 	onSnapshotConflict atomic.Pointer[func(ctx context.Context, horizon, dbOid uint32, isCatalog bool, limit time.Time)]
+	// onParameterChange is the running server's
+	// InvalidateSlotsForWalLevel (M0149-0039).
+	onParameterChange atomic.Pointer[func(ctx context.Context, walLevel uint32)]
 	// onBufferPinConflict is the running server's
 	// ResolveRecoveryConflictWithBufferPin (M0149-0031c).
 	onBufferPinConflict atomic.Pointer[func(ctx context.Context, tag storage.BufferTag, limit time.Time, deadlockTimeout time.Duration)]
@@ -249,6 +252,15 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 		if sc := scRef.Load(); sc != nil {
 			if fn := sc.onSnapshotConflict.Load(); fn != nil {
 				(*fn)(ctx, horizon, dbOid, isCatalog, standbyLimitTime(registry))
+			}
+		}
+	})
+	// M0149-0039: an XLOG_PARAMETER_CHANGE below wal_level logical
+	// invalidates the standby's logical slots.
+	replayer.SetParameterChangeHook(func(ctx context.Context, walLevel uint32) {
+		if sc := scRef.Load(); sc != nil {
+			if fn := sc.onParameterChange.Load(); fn != nil {
+				(*fn)(ctx, walLevel)
 			}
 		}
 	})

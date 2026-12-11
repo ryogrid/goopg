@@ -17191,6 +17191,13 @@ verify each at HEAD when the task starts.
       - It uses TryRLock, so a prune under the catalog lock never blocks.
     - Movement: tap 035 through scenario 5, 4/4 pairings \(goopg primaries FAIL → PASS\).
     - Next: scenario 6 \(primary restarted at wal\_level replica → wal\_level\_insufficient invalidation and "logical decoding on standby requires …"\), upstream line ~838.
+  - 2026\-12\-11 slice 6 LANDED \(scenario 6: the primary drops to wal\_level replica\):
+    - On replaying XLOG\_PARAMETER\_CHANGE with wal\_level < logical, a hot standby at wal\_level logical invalidates every logical slot as wal\_level\_insufficient \(RS\_INVAL\_WAL\_LEVEL = 4 in the state file\).
+      - StreamReplayer.SetParameterChangeHook runs before the control file update, as xlog\_redo does.
+      - postmaster.InvalidateSlotsForWalLevel shares invalidateObsoleteSlots \(terminate the active walsender, then mark\) with RS\_INVAL\_HORIZON.
+    - CheckLogicalDecodingRequirements on a standby: START\_REPLICATION LOGICAL, CREATE\_REPLICATION\_SLOT LOGICAL and the SQL decoding functions refuse with "logical decoding on standby requires "wal\_level" >= "logical" on the primary" while pg\_control's replayed wal\_level is below logical.
+    - Movement: tap 035 through scenario 6, 4/4 pairings.
+    - Next: "DROP DATABASE should drop its slots, including active slots" \(upstream line ~900\), then promotion and the cascading standby.
 - [x] **M0149-0039a — a goopg primary writes the catalog snapshot\-conflict records PG does: PRUNE\_ON\_ACCESS with isCatalogRel on catalog heaps**
   Kind: impl
   Parent: M0149-0039

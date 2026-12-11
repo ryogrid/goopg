@@ -74,6 +74,9 @@ const (
 	// rsInvalHorizon is RS_INVAL_HORIZON: a logical slot on a standby
 	// whose (catalog_)xmin conflicted with a replayed snapshot horizon.
 	rsInvalHorizon = 2
+	// rsInvalWalLevel is RS_INVAL_WAL_LEVEL: a standby's logical slot after
+	// the primary dropped below wal_level logical.
+	rsInvalWalLevel = 4
 
 	// ReplicationSlotPersistency (slot.h): RS_PERSISTENT, RS_EPHEMERAL,
 	// RS_TEMPORARY. M0149-0038.
@@ -110,6 +113,8 @@ func marshalSlotBinary(slot *Slot) []byte {
 			v = rsInvalIdleTimeout
 		case SlotInvalidationCauseHorizon:
 			v = rsInvalHorizon
+		case SlotInvalidationCauseWalLevel:
+			v = rsInvalWalLevel
 		}
 		binary.LittleEndian.PutUint32(buf[slotOffInvalidated:], v)
 	}
@@ -246,8 +251,8 @@ func invalidationCauseName(v uint32) string {
 		return SlotInvalidationCauseIdle
 	case rsInvalHorizon:
 		return SlotInvalidationCauseHorizon
-	case 4:
-		return "wal_level_insufficient"
+	case rsInvalWalLevel:
+		return SlotInvalidationCauseWalLevel
 	}
 	return slotInvalidationCause
 }

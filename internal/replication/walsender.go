@@ -54,6 +54,12 @@ import (
 // rather than per connection. Adding a field here means adding it to
 // postmaster's New wiring too.
 type Config struct {
+	// StandbyWalLevelInsufficient is CheckLogicalDecodingRequirements'
+	// standby test: the server is in recovery and the primary's replayed
+	// wal_level (GetActiveWalLevelOnStandby, pg_control) is below logical.
+	// nil: never. M0149-0039.
+	StandbyWalLevelInsufficient func() bool
+
 	// Logger receives walsender lifecycle events. nil means slog.Default().
 	Logger *slog.Logger
 	// Stopping, when closed, tells physical walsenders the server is
@@ -518,6 +524,9 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
 				"logical decoding requires a database connection")
 		}
+		if s.standbyWalLevelInsufficient() {
+			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState, standbyWalLevelMsg)
+		}
 		dbOID, ok := uint32(0), false
 		if im, isIM := s.cfg.Catalog.(*catalog.InMemory); isIM {
 			dbOID, ok = im.DatabaseDisplayOIDByName(dbName)
@@ -851,6 +860,9 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 	if args.Mode == "LOGICAL" && (!dbBound || dbName == "") {
 		return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
 			"logical decoding requires a database connection")
+	}
+	if args.Mode == "LOGICAL" && s.standbyWalLevelInsufficient() {
+		return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState, standbyWalLevelMsg)
 	}
 	if args.SlotName != "" {
 		if s.cfg.Slots == nil {
@@ -1713,4 +1725,12 @@ func replicationSlotErrCode(err error) errcodes.Code {
 		return errcodes.ObjectNotInPrerequisiteState
 	}
 	return errcodes.InternalError
+}
+
+// standbyWalLevelMsg is CheckLogicalDecodingRequirements' error on a standby
+// whose primary runs below wal_level logical (logical.c).
+const standbyWalLevelMsg = `logical decoding on standby requires "wal_level" >= "logical" on the primary`
+
+func (s *Handler) standbyWalLevelInsufficient() bool {
+	return s.cfg.StandbyWalLevelInsufficient != nil && s.cfg.StandbyWalLevelInsufficient()
 }

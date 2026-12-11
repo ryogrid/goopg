@@ -406,6 +406,33 @@ COMMIT`
 	h.checkPgRecvlogicalStderr(`can no longer access replication slot "pruning_activeslot"`)
 	// Turn hot_standby_feedback back on
 	h.changeHotStandbyFeedbackAndWaitForXmins(true, true)
+
+	// Recovery conflict: Invalidate conflicting slots, including in-use
+	// slots. Scenario 6: incorrect wal_level on primary.
+	logStart = standby.LogSize()
+	h.dropLogicalSlots("pruning_")
+	createLogicalSlots035(standby, primary, "wal_level_")
+	h.makeSlotActive("wal_level_", true)
+	// reset stat: easier to check for confl_active_logicalslot in
+	// pg_stat_database_conflicts
+	_, _ = standby.PSQL("testdb", `select pg_stat_reset();`)
+	// Make primary wal_level replica. This will trigger slot conflict.
+	primary.AppendConf("wal_level = 'replica'")
+	primary.Restart()
+	waitForReplayOf(t, primary, standby)
+	h.checkForInvalidation("wal_level_", logStart, "due to wal_level")
+	h.checkSlotsConflictReason("wal_level_", "wal_level_insufficient")
+	h.makeSlotActive("wal_level_", false)
+	// We are not able to read from the slot as it requires wal_level >=
+	// logical on the primary server
+	h.checkPgRecvlogicalStderr(`logical decoding on standby requires "wal_level" >= "logical" on the primary`)
+	// Restore primary wal_level
+	primary.AppendConf("wal_level = 'logical'")
+	primary.Restart()
+	waitForReplayOf(t, primary, standby)
+	h.makeSlotActive("wal_level_", false)
+	// as the slot has been invalidated we should not be able to read
+	h.checkPgRecvlogicalStderr(`can no longer access replication slot "wal_level_activeslot"`)
 }
 
 // h035 carries 035's shared state for its helper subs.

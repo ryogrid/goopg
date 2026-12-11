@@ -122,6 +122,23 @@ PG nodes use the test-module toolchain (`tmp/pg183-inj`: test_decoding, injectio
     the lock is busy it answers false (ledger).
 - **Movement.** Through scenario 5, 4/4 pairings.
 
+## Slice 6 (2026-12-11): scenario 6, the primary drops to wal_level replica
+
+- **RS_INVAL_WAL_LEVEL.** `xlog_redo` handles `XLOG_PARAMETER_CHANGE` before updating the control file: on a hot
+  standby running at `wal_level = logical`, a primary below logical invalidates every logical slot.
+  - goopg: `StreamReplayer.SetParameterChangeHook` hands the replayed wal_level to
+    `postmaster.InvalidateSlotsForWalLevel`.
+  - That shares `invalidateObsoleteSlots` with RS_INVAL_HORIZON: terminate the active walsender, then mark the slot.
+  - The cause is `wal_level_insufficient` (state-file value 4), with PG's DETAIL "Logical decoding on standby requires
+    "wal_level" >= "logical" on the primary server."
+- **GetActiveWalLevelOnStandby.** `replication.Config.StandbyWalLevelInsufficient` reads pg_control's replayed
+  wal_level on a standby.
+  - `START_REPLICATION … LOGICAL`, `CREATE_REPLICATION_SLOT … LOGICAL` and the SQL decoding functions refuse with
+    "logical decoding on standby requires "wal_level" >= "logical" on the primary" before acquiring the slot, as
+    `CheckLogicalDecodingRequirements` does.
+  - `pg_replication_slot_advance` checks only `CheckSlotRequirements` in PG, and does not refuse.
+- **Movement.** Through scenario 6, 4/4 pairings.
+
 ## Not yet (ledger)
 
 - **VACUUM FULL of a catalog.** It is a lazy vacuum; PG rewrites the relation.

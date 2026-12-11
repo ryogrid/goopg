@@ -1299,6 +1299,8 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		sc.onSignalConflict.Store(&signal)
 		resolveSnap := srv.ResolveRecoveryConflictWithSnapshot
 		sc.onSnapshotConflict.Store(&resolveSnap)
+		walLevelInval := srv.InvalidateSlotsForWalLevel
+		sc.onParameterChange.Store(&walLevelInval)
 		resolvePin := srv.ResolveRecoveryConflictWithBufferPin
 		sc.onBufferPinConflict.Store(&resolvePin)
 		resolveTblspc := srv.ResolveRecoveryConflictWithTablespace

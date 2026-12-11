@@ -67,6 +67,10 @@ type StreamReplayer struct {
 	// onSnapshotConflict: ResolveRecoveryConflictWithSnapshot (M0149-0031a).
 	// isCatalog is the record's isCatalogRel (M0149-0039).
 	onSnapshotConflict func(ctx context.Context, horizon, dbOid uint32, isCatalog bool)
+	// onParameterChange: xlog_redo's XLOG_PARAMETER_CHANGE, before the
+	// control file is updated; walLevel is the primary's new wal_level
+	// (RS_INVAL_WAL_LEVEL invalidation, M0149-0039).
+	onParameterChange func(ctx context.Context, walLevel uint32)
 	// onCleanupLock: LockBufferForCleanup's wait in hot standby
 	// (ResolveRecoveryConflictWithBufferPin, M0149-0031c).
 	onCleanupLock func(ctx context.Context, tag storage.BufferTag)
@@ -207,6 +211,22 @@ func (sr *StreamReplayer) SetStandbyLockHooks(h StandbyLockHooks) {
 // no standby backend's snapshot conflicts with the horizon any longer.
 func (sr *StreamReplayer) SetSnapshotConflictHook(fn func(ctx context.Context, horizon, dbOid uint32, isCatalog bool)) {
 	sr.onSnapshotConflict = fn
+}
+
+// SetParameterChangeHook installs fn, called with the replayed wal_level
+// before an XLOG_PARAMETER_CHANGE record is applied. M0149-0039.
+func (sr *StreamReplayer) SetParameterChangeHook(fn func(ctx context.Context, walLevel uint32)) {
+	sr.onParameterChange = fn
+}
+
+// ParameterChangeWalLevelOf returns the wal_level an XLOG_PARAMETER_CHANGE
+// record carries (xl_parameter_change.wal_level). M0149-0039.
+func ParameterChangeWalLevelOf(rec Record) (uint32, bool) {
+	x := rec.XLog
+	if x == nil || x.Header.Rmid != RmgrXLog || x.Header.Info&XLRRmgrInfoMask != xlogXLogParameterChange || len(x.MainData) < 24 {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(x.MainData[20:24]), true
 }
 
 // SetCleanupLockHook installs fn, called before a record whose redo takes a
@@ -390,6 +410,11 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 		if sr.onCleanupLock != nil {
 			if tag, ok := CleanupLockOf(rec); ok {
 				sr.onCleanupLock(ctx, tag)
+			}
+		}
+		if sr.onParameterChange != nil {
+			if lvl, ok := ParameterChangeWalLevelOf(rec); ok {
+				sr.onParameterChange(ctx, lvl)
 			}
 		}
 		applied, err := ApplyRecord(sr.mgr, rec)

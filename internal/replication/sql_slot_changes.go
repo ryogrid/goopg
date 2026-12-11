@@ -45,6 +45,11 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, 
 	if !ok {
 		return nil, &executor.ExecError{Code: "0A000", Message: "logical decoding requires *catalog.InMemory backing"}
 	}
+	// pg_logical_slot_get_changes_guts: CheckLogicalDecodingRequirements
+	// before the slot is acquired. M0149-0039.
+	if s.standbyWalLevelInsufficient() {
+		return nil, &executor.ExecError{Code: "55000", Message: standbyWalLevelMsg}
+	}
 	if err := s.cfg.Slots.Acquire(slotName, pid); err != nil {
 		if errors.Is(err, xlog.ErrSlotNotFound) {
 			return nil, &executor.ExecError{Code: "42704", Message: fmt.Sprintf("replication slot \"%s\" does not exist", slotName)}

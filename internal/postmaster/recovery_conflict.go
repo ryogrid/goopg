@@ -273,14 +273,10 @@ func (s *Server) ResolveRecoveryConflictWithTablespace(spcOid uint32, limit time
 }
 
 // invalidateHorizonSlots is InvalidateObsoleteReplicationSlots(RS_INVAL_HORIZON,
-// 0, dbOid, horizon) as the startup process runs it (slot.c
-// InvalidatePossiblyObsoleteSlot): every logical slot of the record's
-// database whose xmin or catalog_xmin the horizon passes is invalidated
-// ("rows_removed"). A slot in use is released first: its process is told so
-// ("terminating process …") and signalled with
-// PROCSIG_RECOVERY_CONFLICT_LOGICALSLOT, and replay waits for it to let go.
-// dbOid is the record's physical database oid (0 = a shared catalog, which
-// conflicts with every database). M0149-0039.
+// 0, dbOid, horizon) as the startup process runs it: every logical slot of the
+// record's database whose xmin or catalog_xmin the horizon passes is
+// invalidated ("rows_removed"). dbOid is the record's physical database oid
+// (0 = a shared catalog, which conflicts with every database). M0149-0039.
 func (s *Server) invalidateHorizonSlots(ctx context.Context, horizon, dbOid uint32) {
 	if s.cfg.Slots == nil {
 		return
@@ -296,16 +292,40 @@ func (s *Server) invalidateHorizonSlots(ctx context.Context, horizon, dbOid uint
 			}
 		}
 	}
+	s.invalidateObsoleteSlots(ctx, xlog.SlotInvalidationCauseHorizon,
+		"The slot conflicted with xid horizon "+strconv.FormatUint(uint64(horizon), 10)+".",
+		func() []xlog.Slot { return s.cfg.Slots.HorizonConflicts(slotDB, horizon) })
+}
+
+// InvalidateSlotsForWalLevel is xlog_redo's XLOG_PARAMETER_CHANGE arm: on a
+// hot standby running at wal_level logical, a primary that now runs below
+// logical invalidates every logical slot (InvalidateObsoleteReplicationSlots
+// with RS_INVAL_WAL_LEVEL, "wal_level_insufficient"). walLevel is the replayed
+// wal_level enum (WAL_LEVEL_LOGICAL = 2). M0149-0039.
+func (s *Server) InvalidateSlotsForWalLevel(ctx context.Context, walLevel uint32) {
+	if walLevel >= 2 || s.cfg.WalLevel != "logical" || s.cfg.HotStandbyDisabled || s.cfg.Slots == nil {
+		return
+	}
+	s.invalidateObsoleteSlots(ctx, xlog.SlotInvalidationCauseWalLevel,
+		`Logical decoding on standby requires "wal_level" >= "logical" on the primary server.`,
+		s.cfg.Slots.LogicalConflicts)
+}
+
+// invalidateObsoleteSlots is InvalidatePossiblyObsoleteSlot's loop (slot.c)
+// for the slots conflicts lists: a slot in use is released first — its
+// process is told so ("terminating process …") and signalled with
+// PROCSIG_RECOVERY_CONFLICT_LOGICALSLOT, and replay waits for it to let go —
+// then the slot is saved invalidated with cause and the invalidation logged
+// with detail (ReportSlotInvalidation). M0149-0039.
+func (s *Server) invalidateObsoleteSlots(ctx context.Context, cause, detail string, conflicts func() []xlog.Slot) {
 	logger := s.cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
-	detail := "The slot conflicted with xid horizon " + strconv.FormatUint(uint64(horizon), 10) + "."
 	signalled := map[string]int32{}
 	for ctx.Err() == nil {
-		conflicts := s.cfg.Slots.HorizonConflicts(slotDB, horizon)
 		waiting := false
-		for _, sl := range conflicts {
+		for _, sl := range conflicts() {
 			if sl.ActivePID != 0 {
 				waiting = true
 				if signalled[sl.Name] != sl.ActivePID {
@@ -316,7 +336,7 @@ func (s *Server) invalidateHorizonSlots(ctx context.Context, horizon, dbOid uint
 				}
 				continue
 			}
-			done, err := s.cfg.Slots.InvalidateHorizon(sl.Name)
+			done, err := s.cfg.Slots.InvalidateLogical(sl.Name, cause)
 			if err != nil {
 				logger.Warn("could not save invalidated replication slot", "slot", sl.Name, "err", err)
 				continue

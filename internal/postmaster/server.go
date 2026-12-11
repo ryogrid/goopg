@@ -594,6 +594,16 @@ func New(cfg Config) *Server {
 	// replication.WriteQueryErrorFunc.
 	s.replHandler = replication.NewHandler(
 		replication.Config{
+			// GetActiveWalLevelOnStandby: the primary's wal_level as the
+			// replayed XLOG_PARAMETER_CHANGE left it in pg_control.
+			// M0149-0039.
+			StandbyWalLevelInsufficient: func() bool {
+				if cfg.IsStandby == nil || !cfg.IsStandby() || cfg.DataDir == "" {
+					return false
+				}
+				cd, err := control.ReadControlFile(cfg.DataDir)
+				return err == nil && cd.WalLevel < 2 // WAL_LEVEL_LOGICAL
+			},
 			Logger:         cfg.Logger,
 			Catalog:        cfg.Catalog,
 			PubSub:         cfg.PubSub,

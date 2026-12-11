@@ -168,6 +168,8 @@ const (
 	SlotInvalidationCauseIdle = "idle_timeout"
 	// SlotInvalidationCauseHorizon is RS_INVAL_HORIZON's name. M0149-0039.
 	SlotInvalidationCauseHorizon = "rows_removed"
+	// SlotInvalidationCauseWalLevel is RS_INVAL_WAL_LEVEL's name. M0149-0039.
+	SlotInvalidationCauseWalLevel = "wal_level_insufficient"
 )
 
 // causeOf is the slot's invalidation cause name (wal_removed for a slot
@@ -990,13 +992,35 @@ func (s *Slots) HorizonConflicts(dbOid, horizon uint32) []Slot {
 // reports false when the slot is gone, already invalid, or in use again.
 // M0149-0039.
 func (s *Slots) InvalidateHorizon(name string) (bool, error) {
+	return s.InvalidateLogical(name, SlotInvalidationCauseHorizon)
+}
+
+// LogicalConflicts is DetermineSlotInvalidationCause's RS_INVAL_WAL_LEVEL
+// test: every valid logical slot. M0149-0039.
+func (s *Slots) LogicalConflicts() []Slot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []Slot
+	for _, slot := range s.m {
+		if !slot.Invalidated && slot.Kind == SlotLogical {
+			out = append(out, *slot)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// InvalidateLogical marks an inactive slot invalidated with cause (a
+// GetSlotInvalidationCauseName) and saves it; false when the slot is gone,
+// already invalid, or in use again. M0149-0039.
+func (s *Slots) InvalidateLogical(name, cause string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	slot, ok := s.m[name]
 	if !ok || slot.Invalidated || slot.ActivePID != 0 {
 		return false, nil
 	}
-	slot.Invalidated, slot.InvalidationCause = true, SlotInvalidationCauseHorizon
+	slot.Invalidated, slot.InvalidationCause = true, cause
 	if err := s.writeSlotLocked(slot); err != nil {
 		slot.Invalidated, slot.InvalidationCause = false, ""
 		return false, err
