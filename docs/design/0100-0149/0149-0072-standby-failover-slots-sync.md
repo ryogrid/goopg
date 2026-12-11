@@ -54,11 +54,22 @@ with a PG 18.3 subscriber, and all-PG 18.3 as the port's own reference. PG nodes
   cascading-standby refusals were already in `SyncReplicationSlotsOnce` and `validateSlotSyncRemote`.
 - **Movement.** Section c passes in 4/4 pairings.
 
+## 0072d (2026-12-12): snapbuild sync, malicious search_path, worker GUC restart
+
+- Section d (040 lines 389-595) passed as soon as it was ported. No engine change was needed:
+  - the snapbuild slot's `confirmed_flush_lsn` reaches the standby through `pg_sync_replication_slots()`;
+  - the sync queries resist a `search_path` that redirects `=`;
+  - the slot sync worker logs the restart on a parameter change and the `hot_standby_feedback` requirement, then starts
+    again;
+  - the worker syncs `lsub1_slot`'s `confirmed_flush_lsn`.
+- **Port fix.** Section a's port created `repl_role`, which upstream does not do. The PG pairings exposed it at
+  line 475's `CREATE ROLE`. goopg accepting the duplicate is filed as M0149-0139.
+
 ## Not yet
 
 - **Concurrent synchronization.** `pg_sync_replication_slots()` does not refuse to run while the slot sync worker is
   active. PG raises "cannot synchronize replication slots concurrently" (`SyncReplicationSlots` / `SlotSyncCtx`).
-- **Sections d to f** (slot sync, synced-slot lifecycle, the slot sync worker, `synchronized_standby_slots`, promotion
+- **Sections e and f** (slot sync, synced-slot lifecycle, the slot sync worker, `synchronized_standby_slots`, promotion
   and switchover) are 0072b..f.
 - **two_phase at creation.** goopg still enables two_phase on a new subscription's slot with a follow-up
   `ALTER_REPLICATION_SLOT`, where `libpqrcv_create_slot` passes `TWO_PHASE` in the same `CREATE_REPLICATION_SLOT`

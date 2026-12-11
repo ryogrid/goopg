@@ -81,7 +81,6 @@ func run040(t *testing.T, publisher, subscriber1 *tapnode.Node, fromBackup func(
 		publisher.AppendConf(l)
 	}
 	publisher.Start()
-	publisher.SafePSQL("postgres", "CREATE ROLE repl_role REPLICATION LOGIN;")
 	publisher.SafePSQL("postgres", "CREATE PUBLICATION regress_mypub FOR ALL TABLES;")
 	publisherConnstr := publisher.ConnStr()
 
@@ -164,6 +163,7 @@ func run040(t *testing.T, publisher, subscriber1 *tapnode.Node, fromBackup func(
 		"t", "synchronized slot has got its own inactive_since")
 
 	run040SectionC(t, primary, standby1, fromBackup)
+	run040SectionD(t, primary, standby1, subscriber1, publisherConnstr)
 }
 
 // run040SectionC is 040 lines 212-388 (M0149-0072c): synced-slot drop and
@@ -265,4 +265,93 @@ func validateSlotInactiveSince(t *testing.T, node *tapnode.Node, slot, reference
 		t.Fatalf("last inactive time for slot %s is valid on node %s: inactive_since %q, reference %q", slot, node.Name(), got, reference)
 	}
 	return got
+}
+
+// run040SectionD is 040 lines 389-595 (M0149-0072d): a snapbuild slot's
+// confirmed_flush_lsn reaches the standby, slot sync resists a malicious
+// search_path, the slot sync worker restarts on invalid then valid GUCs, and
+// the worker syncs confirmed_flush_lsn.
+func run040SectionD(t *testing.T, primary, standby1, subscriber1 *tapnode.Node, publisherConnstr string) {
+	// Create a failover slot and advance the restart_lsn to a position where
+	// a running transaction exists.
+	primary.SafePSQL("postgres", "SELECT pg_create_logical_replication_slot('snap_test_slot', 'test_decoding', false, false, true);")
+	waitForReplayOf(t, primary, standby1)
+	standby1.SafePSQL("postgres", "SELECT pg_sync_replication_slots();")
+	primary.SafePSQL("postgres", `BEGIN;
+SELECT txid_current();
+SELECT pg_log_standby_snapshot();
+COMMIT;
+BEGIN;
+SELECT txid_current();
+SELECT pg_log_standby_snapshot();
+COMMIT;`)
+	primary.SafePSQL("postgres", "SELECT pg_replication_slot_advance('snap_test_slot', pg_current_wal_lsn());")
+	waitForReplayOf(t, primary, standby1)
+	primary.SafePSQL("postgres", "SELECT pg_logical_emit_message(false, 'test', 'test');")
+	confirmedFlushLSN := primary.SafePSQL("postgres", "SELECT confirmed_flush_lsn from pg_replication_slots WHERE slot_name = 'snap_test_slot';")
+	standby1.SafePSQL("postgres", "SELECT pg_sync_replication_slots();")
+	if !standby1.PollQueryUntil("postgres",
+		"SELECT '"+confirmedFlushLSN+"' = confirmed_flush_lsn from pg_replication_slots WHERE slot_name = 'snap_test_slot' AND synced AND NOT temporary;", "t") {
+		t.Errorf("not ok: confirmed_flush_lsn of slot snap_test_slot synced to standby")
+	}
+
+	// Test to confirm that the slot synchronization is protected from
+	// malicious users.
+	_, _ = primary.PSQL("postgres", "CREATE DATABASE slotsync_test_db")
+	waitForReplayOf(t, primary, standby1)
+	standby1.Stop(tapnode.StopFast)
+	primary.SafePSQL("slotsync_test_db", `CREATE ROLE repl_role REPLICATION LOGIN;
+CREATE SCHEMA myschema;
+CREATE FUNCTION myschema.myintne(bigint, int) RETURNS bool as $$
+		BEGIN
+		  RETURN $1 <> $2;
+		END;
+	  $$ LANGUAGE plpgsql immutable;
+CREATE OPERATOR myschema.= (
+	  leftarg    = bigint,
+	  rightarg   = int,
+	  procedure  = myschema.myintne);
+ALTER DATABASE slotsync_test_db SET SEARCH_PATH TO myschema,pg_catalog;
+GRANT USAGE on SCHEMA myschema TO repl_role;`)
+	connstr1 := "port=" + primary.Port() + " host=" + primary.Host() + " user=" + primary.User()
+	standby1.AppendConf("primary_conninfo = '" + connstr1 + " dbname=slotsync_test_db user=repl_role'")
+	standby1.Start()
+	standby1.SafePSQL("slotsync_test_db", "SELECT pg_sync_replication_slots();")
+	standby1.AppendConf("primary_conninfo = '" + connstr1 + " dbname=postgres'")
+	standby1.Reload()
+	_, _ = primary.PSQL("postgres", "DROP DATABASE slotsync_test_db;")
+
+	// Test to confirm that the slot sync worker exits on invalid GUC(s) and
+	// get started again on valid GUC(s).
+	logOffset := standby1.LogSize()
+	standby1.AppendConf("sync_replication_slots = on")
+	standby1.Reload()
+	waitForLog(t, standby1, regexp.MustCompile(`slot sync worker started`), logOffset)
+	logOffset = standby1.LogSize()
+	standby1.AppendConf("hot_standby_feedback = off")
+	standby1.Reload()
+	waitForLog(t, standby1, regexp.MustCompile(`slot synchronization worker will restart because of a parameter change`), logOffset)
+	waitForLog(t, standby1, regexp.MustCompile(`slot synchronization requires "hot_standby_feedback" to be enabled`), logOffset)
+	logOffset = standby1.LogSize()
+	standby1.AppendConf("hot_standby_feedback = on")
+	standby1.Reload()
+	waitForLog(t, standby1, regexp.MustCompile(`slot sync worker started`), logOffset)
+
+	// Test to confirm that confirmed_flush_lsn of the logical slot on the
+	// primary is synced to the standby via the slot sync worker.
+	primary.SafePSQL("postgres", `CREATE TABLE tab_int (a int PRIMARY KEY);
+INSERT INTO tab_int SELECT generate_series(1, 10);`)
+	subscriber1.SafePSQL("postgres", `CREATE TABLE tab_int (a int PRIMARY KEY);
+CREATE SUBSCRIPTION regress_mysub1 CONNECTION '`+publisherConnstr+`' PUBLICATION regress_mypub WITH (slot_name = lsub1_slot, failover = true, create_slot = false);`)
+	waitForSubscriberSync(t, subscriber1)
+	subscriber1.SafePSQL("postgres", "ALTER SUBSCRIPTION regress_mysub1 DISABLE")
+	if !primary.PollQueryUntil("postgres",
+		"SELECT COUNT(*) FROM pg_catalog.pg_replication_slots WHERE slot_name = 'lsub1_slot' AND active='f'", "1") {
+		t.Fatalf("lsub1_slot never became inactive on the publisher")
+	}
+	primaryFlushLSN := primary.SafePSQL("postgres", "SELECT confirmed_flush_lsn from pg_replication_slots WHERE slot_name = 'lsub1_slot';")
+	if !standby1.PollQueryUntil("postgres",
+		"SELECT '"+primaryFlushLSN+"' = confirmed_flush_lsn from pg_replication_slots WHERE slot_name = 'lsub1_slot' AND synced AND NOT temporary;", "t") {
+		t.Errorf("not ok: confirmed_flush_lsn of slot lsub1_slot synced to standby")
+	}
 }

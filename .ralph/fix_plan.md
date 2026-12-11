@@ -18198,11 +18198,17 @@ verify each at HEAD when the task starts.
     - Already worked: a dropped remote slot drops the synced one; the dbname and cascading\-standby refusals\.
     - Unit tests: `TestRetainZeroSlotKeepSizeInvalidates`, `TestPgDropReplicationSlotRefusesSyncedOnStandby`; `TestRetainerFollowsLiveSettings` now expects PG's 0\.
   Movement: tap 040 section c: goopg\-standby pairings FAIL → PASS \(4/4 pairings\)
-- [ ] **M0149-0072d — snapbuild/consistent-snapshot sync; malicious slot-name protection; slot-sync worker GUC validation and confirmed_flush_lsn**
+- [x] **M0149-0072d — snapbuild/consistent-snapshot sync; malicious slot-name protection; slot-sync worker GUC validation and confirmed_flush_lsn**
   Kind: impl
   Parent: M0149-0072
   Upstream: 040 lines 389-595: a snapbuild slot's consistent point reaches the standby; a malicious slot name is rejected; the slot sync worker exits on invalid GUCs and restarts on reload; confirmed_flush_lsn is synced.
   - Path-to-TAP: 040 snapbuild/slot-sync-worker section ← the consistent-snapshot sync, slot-name validation and the worker's GUC/restart handling (fixable code links; owner 2026-12-10).
+  - 2026\-12\-12 \(done, no engine change\): section d passes as ported\.
+    - Covers the snapbuild slot's confirmed\_flush\_lsn sync, the malicious search\_path, the worker's restart on invalid then valid GUCs, and the worker syncing confirmed\_flush\_lsn\.
+    - Port fix: section a created repl\_role, which upstream does not\. auth\_extra only edits pg\_hba\.conf\.
+      - The PG pairings caught it at line 475's CREATE ROLE\.
+      - The goopg pairings did not, which exposed M0149\-0139: goopg accepts a duplicate CREATE ROLE\. Filed, nearby, not worked\.
+  Movement: tap 040 section d: not ported → PASS \(4/4 pairings\)
 - [ ] **M0149-0072e — synchronized_standby_slots waits**
   Kind: impl
   Parent: M0149-0072
@@ -19298,6 +19304,13 @@ verify each at HEAD when the task starts.
   - The walsender parses `CREATE_REPLICATION_SLOT … TEMPORARY` \(internal/replication/walsender.go\) and then creates a persistent slot. `pg_basebackup_N` stays in pg\_replslot after the backup and through restarts, and holds WAL back.
   - PG 18.3 creates the slot RS\_TEMPORARY and drops it when the walsender exits \(ReplicationSlotCleanup\). A temporary slot is also never restored at startup.
   - Found by RestoreSlotFromDisk's physical\-slot check, "physical replication slot "pg\_basebackup\_2" exists, but "wal\_level" < "replica"": it refused recovery 024's restart at wal\_level minimal. That check is deferred until this lands.
+- [ ] **M0149-0139 — CREATE ROLE of an existing role succeeds on goopg; PG raises 42710 role "…" already exists** \(filed 2026\-12\-12 from M0149\-0072d; nearby, not worked\)
+  Kind: impl
+  Movement: none — role DDL — no plan instrument
+  Parent: none
+  - Seen on a fresh goopg cluster: `CREATE ROLE r1 LOGIN` twice reports CREATE ROLE both times, and so does a third from another database\. pg\_roles then shows one r1\.
+  - PG 18\.3: CreateRole \(user\.c\) raises ERRCODE\_DUPLICATE\_OBJECT "role \"%s\" already exists"\.
+  - Found when the 040 port wrongly created repl\_role twice: the PG pairings failed and the goopg pairings did not\. The port is fixed, so 040 no longer depends on this\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
