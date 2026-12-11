@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"os"
 	"strings"
 	"testing"
 
@@ -20,9 +19,6 @@ import (
 func TestPort_Subscription019StreamSubxactDDLAbort(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping subscription TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_019") == "" {
-		t.Skip("019 port is not passing yet (M0149-0067: a goopg publisher sends the INSERT after ROLLBACK TO s1 without column c); set GOOPG_TAP_019=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

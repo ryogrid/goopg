@@ -70,3 +70,23 @@ rewrite and makes it undoable with the machinery TRUNCATE already used:
   - a released `DROP COLUMN` surviving a sibling savepoint's `ROLLBACK TO`.
 
   With the undo disabled it fails: the table is empty, the index is lost and the column is gone.
+
+## M0149-0067 (2026-12-12): a rolled-back ADD COLUMN
+
+- **Symptom.** `BEGIN; ALTER TABLE t ADD COLUMN z int; ROLLBACK` left `z` in goopg's in-memory column list, so
+  `SELECT *` showed it. The same held under `ROLLBACK TO` a savepoint taken before the ADD.
+  - The `pg_attribute` heap rows died with the aborted (sub)xid, but the catalog the executor and logical decoding read
+    did not change back.
+  - Recovery test `019_stream_subxact_ddl_abort` decoded its final INSERT with the rolled-back columns, and the
+    subscriber's apply worker rejected it.
+- **Fix.** `addColumnRecursive` records a savepoint undo before each table's `AddColumn`, for the root and every
+  inherited or partition child (`recordAddColumnUndo`). The undo restores the column list and the NOT NULL constraint
+  list.
+  - It uses the same `RecordSavepointUndo` path as the DROP COLUMN / ALTER TYPE undos, so ROLLBACK, ROLLBACK TO and
+    RELEASE behave alike.
+  - ADD COLUMN writes no tuples (a constant default is the column's missing value), so no heap before-image is
+    needed.
+- **Decoding.** `xlog.ColumnDef` carries `Dropped` (`attisdropped`). pgoutput's published-column mask and test_decoding
+  skip dropped columns, as `logicalrep_write_attrs` / `logicalrep_write_tuple` and `tuple_to_stringinfo` do.
+- **Not PG's mechanism.** PG reloads the relation's tuple descriptor at abort through relcache invalidation. goopg
+  replays explicit undos; see the M0149-0105 ledger row.

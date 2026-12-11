@@ -276,6 +276,11 @@ func (t *TestDecoding) tuple(b *strings.Builder, rel *RelationDef, raw []byte, s
 		return err
 	}
 	for i, col := range rel.Columns {
+		// tuple_to_stringinfo: "print attribute name, type and value",
+		// skipping attisdropped columns.
+		if col.Dropped {
+			continue
+		}
 		var dc DecodedColumn
 		if i < len(cols) {
 			dc = cols[i]

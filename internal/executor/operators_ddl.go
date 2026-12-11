@@ -14174,6 +14174,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 // goopg v0 just treats "already exists" as a no-op so subsequent SELECTs
 // project the inherited column rather than erroring. M0097-0077.
 func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, col catalog.Column, act parser.AlterTableAction, stmt *parser.AlterTableStmt, isRoot bool) error {
+	o.recordAddColumnUndo(tbl)
 	if _, err := o.ctx.Catalog.AddColumn(tbl, col, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 		if !strings.Contains(strings.ToLower(err.Error()), "already exists") {
 			return &ExecError{Code: "XX000", Pos: stmt.Pos(), Message: err.Error()}
@@ -30326,6 +30327,27 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		}
 	}
 	return nil
+}
+
+// recordAddColumnUndo makes ALTER TABLE ... ADD COLUMN undoable: ROLLBACK,
+// or ROLLBACK TO a savepoint taken before it, puts tbl's column list and
+// NOT NULL constraints back. ADD COLUMN writes no tuples (a constant default
+// is the column's missing value), and its pg_attribute / pg_class heap rows
+// die with the aborted (sub)xid, but the in-memory column list did not, so
+// a rolled-back column stayed visible to SELECT * and to logical decoding
+// (019_stream_subxact_ddl_abort). PG's relcache invalidation at abort
+// reloads the old tuple descriptor. M0149-0067.
+func (o *ddlOp) recordAddColumnUndo(tbl *catalog.Table) {
+	sess, ok := o.ctx.Session.(*BasicSession)
+	if !ok || !sess.TracksDDLUndo() {
+		return
+	}
+	cols := append([]catalog.Column(nil), tbl.Columns...)
+	notNull := append([]catalog.NamedNotNullConstraint(nil), tbl.NotNullConstraints...)
+	sess.RecordSavepointUndo(func() {
+		tbl.Columns = cols
+		tbl.NotNullConstraints = notNull
+	})
 }
 
 // recordRewriteUndo makes an in-place table rewrite (DROP COLUMN, ALTER

@@ -2147,6 +2147,11 @@ heuristic stays live.)
     - Verified: CREATE SEQUENCE; CHECKPOINT; nextval now writes "Sequence LOG" \(pg\_waldump\). TestMarkDirtyWillInitRecordNeverSubstitutesAnImage; TestPort\_Recovery001StreamRepFull PASS in all three pairings.
     - The general substitution for non\-will\-init records \(prune/freeze\) stays M0149\-0031f.
   Movement: tap 001 all\-goopg intermittent → deterministic pass \(sequence\-after\-checkpoint path\)
+- [ ] **regress/suite\-wedge\-nightly\-20261212 — the join case hit the 120 s per\-case timeout** \(AI\-20261212\-002211\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/join' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Nightly 20261212 at 66e50e1ae: 1 case wedged \(join\), not a baseline\-pass case; its output is truncated, so this is a wedge, not an output divergence. Evidence ci/logs/20261212\-002211/testport/go\-test.log.
+  - join is one of the four known nondeterministic regress cases \(regress\_plpgsql\_case\_is\_nondeterministic\). Check first whether the cluster was starved \(the nightly ran beside this loop's 035 / 019 TAP runs\) before suspecting a planner hang.
 
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
@@ -17275,10 +17280,16 @@ verify each at HEAD when the task starts.
   Likely prerequisites \(verify at start\): non-UTF8 database encodings \(LATIN1\), `client_encoding` conversion in the apply connection.
   - Path\-to\-TAP: 005 \(goopg\-subscriber pairings\) ← M0149\-0041a LATIN1 databases ← \(1\) pg\_database.encoding / server\_encoding honored at runtime ← \(2\) text stored and compared in the database encoding ← \(3\) client↔server encoding conversion ← \(4\) the apply worker converts incoming UTF8 to the local encoding. More than 3 links.
   - 2026\-11\-26 \(skipped as detour\): TestPort\_Subscription005Encoding written \(three pairings\), gated GOOPG\_TAP\_005. goopg init \-\-encoding=LATIN1 exits 0 but the running server reports server\_encoding UTF8 and every database UTF8, so a goopg subscriber stores the value as UTF8 and the LATIN1 literal does not match \(0041a\). The goopg\-publisher pairing needs 0041b \(landed\) and 0042a.
-- [ ] **M0149-0041a — a goopg database uses the encoding goopg init \-E / CREATE DATABASE ENCODING names**
+- [!] **M0149-0041a — a goopg database uses the encoding goopg init \-E / CREATE DATABASE ENCODING names** — blocked-on owner: architecture \(non\-UTF8 database encodings\)
   Kind: impl
   Parent: M0149-0041
   - goopg init \-\-locale=C \-\-encoding=LATIN1 writes the encoding but the server reports server\_encoding = UTF8 and pg\_database.encoding = UTF8 for postgres/template0/template1. PG stores text in the database encoding, converts between client\_encoding and it \(pg\_do\_encoding\_conversion\), validates literals in it, and the apply worker's connection asks the publisher for the subscriber's encoding \(client\_encoding = GetDatabaseEncodingName\(\)\). Owner\-architecture: every text path assumes UTF8.
+  - 2026\-12\-12 \(held, owner architecture\): 005 needs a LATIN1 subscriber database to store and compare text in LATIN1.
+    - goopg keeps every text Datum as a UTF\-8 Go string. A per\-database encoding means one of two designs, and choosing is the owner's call:
+      - \(a\) Store text in the database encoding on disk, as PG does. That is byte\-faithful for PG standbys and file\-level tools, but every string operator, collation, length, LIKE, regex and codec path must become encoding\-aware.
+      - \(b\) Keep UTF\-8 internally and convert at the edges: server\_encoding / pg\_database.encoding reporting, client I/O, E'\\xNN' escapes in database bytes, apply\-worker input. Smaller, but a LATIN1 database's heap bytes would differ from PG's, which breaks the absolute PG\-compatibility rule for physical standbys and pg\_upgrade.
+    - Already present: output conversion UTF8 → client\_encoding \(dispatch.go maybeConvertCellsForClientEncoding\), COPY input conversion, convert\_from / convert\_to. Missing: query\-text input conversion, and per\-database server\_encoding.
+    - 0041 is held with it \(a held link holds its lineage\).
 - [x] **M0149-0041b — a FOR ALL TABLES publication covers publishable user tables only**
   Kind: impl
   Parent: M0149-0041
@@ -17697,6 +17708,9 @@ verify each at HEAD when the task starts.
   Likely prerequisites \(verify at start\): PG 18 `WITHOUT OVERLAPS` constraints, replica-identity rules and error texts.
   - 2026\-11\-27: skipped as `detour` \(ANTI\-DETOUR RULE\). Probe: `PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)` is a syntax error, and a UNIQUE index on int4range fails "btree v0 only supports int4 / numeric keys". Path\-to\-TAP 034 ← WITHOUT OVERLAPS grammar \+ temporal constraint ← exclusion/GiST overlap enforcement ← range\-typed index keys ← GiST\-backed replica identity in apply — more than 3 links. Took M0149\-0056.
 
+  - 2026\-12\-12 \(skipped as detour, re\-checked under the 2026\-12\-10 rule\): the chain is longer than 3 links, which no longer makes it a detour, but its first real link is a missing subsystem, not a defect.
+    - Probe on HEAD: `PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)` is a syntax error; `EXCLUDE USING gist (r WITH &&)` fails "data type int4range has no default operator class for access method "gist"". goopg has no GiST access method at all \(deferral ledger "no GiST AM \(#118\)"\).
+    - A GiST AM \(PG on\-disk pages and GiST WAL records, so that PG standbys can replay it; range opclasses; exclusion enforcement\) is the gist.sql regress coverage, under M0148 — owner\-held/frozen. Per the detour guard, a link that is M0148 is a detour.
 - [x] **M0149-0056 — port subscription/t/035_conflicts.pl**
   Kind: impl
   Parent: none
@@ -18001,7 +18015,7 @@ verify each at HEAD when the task starts.
     - isLiveForUniqueCheck: a row of another transaction's rolled\-back subtransaction \(ROLLBACK TO\) is dead, not only our own.
   - Tests TestApplyWorkerStreamedSubtransactionAbort, TestRollbackAbortsSubtransactions. Design doc 0149\-0066.
   Movement: yes — tap 018: all three pairings FAIL → PASS
-- [ ] **M0149-0067 — port subscription/t/019_stream_subxact_ddl_abort.pl**
+- [x] **M0149-0067 — port subscription/t/019_stream_subxact_ddl_abort.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/019_stream_subxact_ddl_abort.pl` — streamed subxacts mixing DDL, DML and rollbacks.
@@ -18010,6 +18024,13 @@ verify each at HEAD when the task starts.
   - 2026\-11\-29: port TestPort\_Subscription019StreamSubxactDDLAbort written, gated by GOOPG\_TAP\_019; pg18\-publisher\-goopg\-subscriber PASSES; inventory row `failed`. Blocked on M0149\-0105 \(S2, awaiting owner placement\): the fix is a transactional table rewrite \(PG make\_new\_heap / finish\_heap\_swap\), not a 019 slice.
   - 2026\-12\-10: M0149\-0105 fixed the publisher side \(after the test's transaction the goopg publisher's table holds rows 1\-4 with c = 4 on row 4, as PG\). Both goopg\-publisher pairings still fail: the subscriber receives row 4 without c \(count\(c\) 0, want 1\), and the all\-goopg pairing then times out catching up. Next link: what the goopg walsender decodes for the final INSERT after ROLLBACK TO s1 \(the RELATION message / tuple descriptor it sends\). Gate reason updated to M0149\-0067.
   Movement: tap 019 pg18-publisher-goopg-subscriber PASS; goopg-publisher pairings not-tried → FAIL at the final count \(M0149-0105\)
+  - 2026\-12\-12 \(done\): the last link was a rolled\-back ADD COLUMN, not decoding.
+    - With a goopg publisher, test\_decoding showed the final INSERT with columns a, b, c, d, e.
+    - The live in\-memory table still had d and e after ROLLBACK TO s1, while the pg\_attribute heap had 3 rows. Even a plain `BEGIN; ALTER TABLE t ADD COLUMN z int; ROLLBACK` left z in SELECT \*: ADD COLUMN recorded no undo. 0105 covered only DROP COLUMN / ALTER TYPE.
+    - Fix: addColumnRecursive records a savepoint undo restoring the column list and NOT NULL constraints of the root and every child \(recordAddColumnUndo\). PG reloads the tuple descriptor by relcache invalidation at abort.
+    - Also: RelationDef columns carry Dropped \(attisdropped\). pgoutput's column mask and test\_decoding skip such columns, as logicalrep\_write\_attrs / tuple\_to\_stringinfo do.
+    - Test TestRolledBackAddColumnIsUndone \(fails without the fix\); TestPort\_Subscription019StreamSubxactDDLAbort ungated, 3/3 pairings, 3 runs.
+  Movement: tap 019 goopg\-publisher pairings FAIL → PASS; 019 promoted to port \(3/3 pairings\)
 - [ ] **M0149-0068 — port subscription/t/021_twophase.pl**
   Kind: impl
   Parent: none

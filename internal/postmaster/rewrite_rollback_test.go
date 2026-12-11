@@ -82,3 +82,54 @@ func TestRolledBackTableRewriteKeepsRows(t *testing.T) {
 	exec("BEGIN; SAVEPOINT a; ALTER TABLE rw DROP COLUMN c; RELEASE a; SAVEPOINT b; ROLLBACK TO b; COMMIT")
 	check("SELECT * FROM rw ORDER BY a", "1,2,3", "released DROP COLUMN survives a sibling ROLLBACK TO")
 }
+
+// TestRolledBackAddColumnIsUndone pins M0149-0067 against PG 18.3: an ALTER
+// TABLE ... ADD COLUMN that is rolled back — by ROLLBACK, or by ROLLBACK TO
+// a savepoint taken before it — leaves no column behind (PG's abort
+// invalidates the relcache entry, so the old tuple descriptor comes back).
+// goopg kept the rolled-back column in its in-memory column list: SELECT *
+// showed it, and logical decoding published it
+// (019_stream_subxact_ddl_abort).
+func TestRolledBackAddColumnIsUndone(t *testing.T) {
+	addr, _, stop := startCopyExecServer(t)
+	defer stop()
+	conn := dialAndComplete(t, addr)
+	defer conn.Close()
+	exec := func(sql string) {
+		t.Helper()
+		writeQuery(t, conn, sql)
+		for _, f := range readUntilReady(t, conn) {
+			if f.Type == 'E' {
+				t.Fatalf("%s: error %q", sql, f.Payload)
+			}
+		}
+	}
+	columns := func(table string) string {
+		t.Helper()
+		writeQuery(t, conn, "SELECT * FROM "+table+" LIMIT 0")
+		var names []string
+		for _, f := range readUntilReady(t, conn) {
+			switch f.Type {
+			case 'E':
+				t.Fatalf("SELECT * FROM %s: error %q", table, f.Payload)
+			case libpq.MsgRowDescription:
+				names = rowDescriptionNames(t, f.Payload)
+			}
+		}
+		return strings.Join(names, ",")
+	}
+
+	exec("CREATE TABLE ac (a int4)")
+	exec("BEGIN; ALTER TABLE ac ADD COLUMN z int4; ROLLBACK")
+	if got := columns("ac"); got != "a" {
+		t.Errorf("ROLLBACK of ADD COLUMN: columns %q, want a", got)
+	}
+	exec("BEGIN; ALTER TABLE ac ADD COLUMN c int4; SAVEPOINT s1; ALTER TABLE ac ADD COLUMN d int4 NOT NULL DEFAULT 1; SAVEPOINT s2; ALTER TABLE ac ADD COLUMN e int4; ROLLBACK TO s1; INSERT INTO ac VALUES (1, 2); COMMIT")
+	if got := columns("ac"); got != "a,c" {
+		t.Errorf("ROLLBACK TO before two ADD COLUMNs: columns %q, want a,c", got)
+	}
+	exec("BEGIN; SAVEPOINT a; ALTER TABLE ac ADD COLUMN r int4; RELEASE a; SAVEPOINT b; ROLLBACK TO b; COMMIT")
+	if got := columns("ac"); got != "a,c,r" {
+		t.Errorf("released ADD COLUMN survives a sibling ROLLBACK TO: columns %q, want a,c,r", got)
+	}
+}

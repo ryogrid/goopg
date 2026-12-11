@@ -74,6 +74,11 @@ type RelationDef struct {
 // land here.
 type ColumnDef struct {
 	Name    string
+	// Dropped is pg_attribute.attisdropped: the column keeps its attnum
+	// slot in stored tuples but is never published — logicalrep_write_attrs
+	// / logicalrep_write_tuple and test_decoding skip it. A column added by
+	// a subtransaction that was rolled back is one (M0149-0067).
+	Dropped bool
 	Type    catalog.Type
 	NotNull bool
 	Ordinal int
@@ -169,6 +174,7 @@ func relationDefFor(c *catalog.InMemory, t *catalog.Table, dbOid ...uint32) *Rel
 	ident := identityColumns(c, t, def.ReplIdent, dbOid...)
 	for i, col := range t.Columns {
 		def.Columns[i] = ColumnDef{
+			Dropped:   col.Dropped,
 			Name:      col.Name,
 			Type:      col.Type,
 			NotNull:   col.NotNull,
@@ -275,7 +281,7 @@ func relationDefMatches(def *RelationDef, t *catalog.Table) bool {
 	}
 	for i, col := range t.Columns {
 		dc := def.Columns[i]
-		if dc.Name != col.Name || dc.NotNull != col.NotNull || dc.Type.IsArray != col.Type.IsArray ||
+		if dc.Name != col.Name || dc.Dropped != col.Dropped || dc.NotNull != col.NotNull || dc.Type.IsArray != col.Type.IsArray ||
 			!strings.EqualFold(dc.Type.Name, col.Type.Name) {
 			return false
 		}

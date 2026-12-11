@@ -603,7 +603,7 @@ func (p *PgOutput) publishedColumns(rel *RelationDef) []bool {
 			}
 			include := make([]bool, len(rel.Columns))
 			for i, col := range rel.Columns {
-				include[i] = want[col.Name]
+				include[i] = want[col.Name] && !col.Dropped
 			}
 			return include
 		}
@@ -614,7 +614,8 @@ func (p *PgOutput) publishedColumns(rel *RelationDef) []bool {
 	}
 	var include []bool
 	for i, col := range rel.Columns {
-		if col.Generated == 0 || (col.Generated == 's' && stored) {
+		// A dropped column is never published (logicalrep_write_attrs).
+		if !col.Dropped && (col.Generated == 0 || (col.Generated == 's' && stored)) {
 			continue
 		}
 		if include == nil {
@@ -1363,7 +1364,7 @@ func sameTupleLayout(a, b *RelationDef) bool {
 	}
 	for i := range a.Columns {
 		x, y := a.Columns[i], b.Columns[i]
-		if x.Name != y.Name || x.Typmod != y.Typmod || x.Type.IsArray != y.Type.IsArray || !strings.EqualFold(x.Type.Name, y.Type.Name) {
+		if x.Name != y.Name || x.Dropped != y.Dropped || x.Typmod != y.Typmod || x.Type.IsArray != y.Type.IsArray || !strings.EqualFold(x.Type.Name, y.Type.Name) {
 			return false
 		}
 	}
