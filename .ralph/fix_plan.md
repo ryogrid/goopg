@@ -16980,7 +16980,7 @@ verify each at HEAD when the task starts.
     - Gates: regress suite, isolation suite, 120 isolation ports and the pg\_dump/scripts ports pass.
     - 048 goopg\-primary pairings now stop at "vacuum\_count increments" — filed M0149\-0033e.
   Movement: tap 048 goopg\-primary pairings: index\_vacuum\_count check → passes; next failure vacuum\_count \(0033e\)
-- [ ] **M0149-0033e — pg\_stat\_all\_tables.vacuum\_count does not increment after 048's VACUUM \(FREEZE\) finishes**
+- [x] **M0149-0033e — pg\_stat\_all\_tables.vacuum\_count does not increment after 048's VACUUM \(FREEZE\) finishes**
   Kind: impl
   Parent: M0149-0033
   - 048 polls `SELECT vacuum_count > 0 FROM pg_stat_all_tables WHERE relname = …` from another session right after the cursor's COMMIT lets VACUUM finish.
@@ -16988,6 +16988,19 @@ verify each at HEAD when the task starts.
   - Check both:
     - whether the VACUUM finished at all — PG fixed "cannot freeze committed xmax" here, and goopg's freeze of a tuple whose xmax precedes OldestXmin is the hazard the test is about;
     - whether goopg's relStats.reportVacuum is visible to other sessions before the vacuuming session flushes \(session A stays open\).
+  - 2026\-12\-11 \(done\): the VACUUM did finish, and pg\_stat\_get\_vacuum\_count read 1; the view did not.
+    - pg\_stat\_\*\_tables is a virtual view whose row builder hard\-coded vacuum\_count = 0. It now reads the shared table entry through catalog.UserTableVacuumCountFunc, the value pgstat\_report\_vacuum writes at once.
+    - The view's other zeroed counters \(seq\_scan, n\_tup\_\*\) remain M0149\-0032g.
+    - 048: all\-goopg PASSES \(with pg18\-primary\-goopg\-standby that is 2/3 pairings\).
+    - goopg\-primary\-pg18\-standby: the PG standby's startup process dies on goopg's Btree/VACUUM record — filed M0149\-0033f.
+  Movement: tap 048 all\-goopg FAIL → PASS \(2/3 pairings\)
+- [ ] **M0149-0033f — a PG 18.3 standby dies replaying a goopg Btree/VACUUM record: "incorrect index offsets supplied"** \(S2 — a goopg primary crashes its PG standby\)
+  Kind: impl
+  Parent: M0149-0033
+  - 048 goopg\-primary\-pg18\-standby, 2026\-12\-11: `FATAL: incorrect index offsets supplied` / `CONTEXT: WAL redo at 0/251E278 for Btree/VACUUM: ndeleted: 227, nupdated: 0, deleted: [2, 3, 4, …]`, then "startup process exited with exit code 1".
+  - PG's btree\_xlog\_vacuum hands the record's offsets to PageIndexMultiDelete, which requires them sorted, unique and present on the page as the standby has it.
+  - Suspect: 0033d's mid\-scan index passes now write several Btree/VACUUM records for the same leaf page. goopg may log offsets against the page as it was before an earlier deletion, so after the first record has removed items they no longer match; or the deleted set includes items an earlier record already removed. Check the leaf's offsets on the primary against the record with pg\_waldump.
+  - Resume point: access/nbtree/btree\_vacuum.go \(the record's deleted offsets\) and xlog's Btree VACUUM encoder; reproduce with 048's table \(fillfactor 10, 2000 rows, index on col1, delete col1 = 0, VACUUM \(FREEZE\) at maintenance\_work\_mem = 64\) and pg\_waldump plus a scratch PG standby.
 - [!] **M0149-0034 — port recovery/t/041_checkpoint_at_promote.pl** — blocked-on owner: architecture \(backend kill\)
   Kind: impl
   Parent: none

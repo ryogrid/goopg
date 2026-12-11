@@ -140,6 +140,10 @@ func init() {
 		c, _ := relStats.get(oid)
 		return strconv.FormatInt(c.deltaDead, 10), strconv.FormatInt(c.changedTuples, 10), strconv.FormatInt(c.insSinceVacuum, 10)
 	}
+	catalog.UserTableVacuumCountFunc = func(oid uint32) string {
+		c, _ := relStats.get(oid)
+		return strconv.FormatInt(c.vacuumCount, 10)
+	}
 }
 
 // triggersFor returns (creating if needed) the shared trigger counters for an

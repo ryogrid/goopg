@@ -67,6 +67,12 @@ var VirtualSpecLockRowsFunc func() [][]string
 // built in this package; the executor owns the live counters.
 var UserTableTriggerStatsFunc func(oid uint32) (dead, mod, ins string)
 
+// UserTableVacuumCountFunc is optionally set by the executor to supply
+// pg_stat_*_tables.vacuum_count (pg_stat_get_vacuum_count): the count VACUUM
+// writes into the shared table entry at once (pgstat_report_vacuum), visible
+// to every session. M0149-0033e.
+var UserTableVacuumCountFunc func(oid uint32) string
+
 // IndexScanStatsFunc is optionally set by the executor to supply an index's
 // cumulative scan count (pg_stat_get_numscans(indexrelid), the
 // pg_stat_all_indexes.idx_scan column). nil renders 0. M0149-0054a.
@@ -9041,6 +9047,10 @@ func (c *InMemory) PGStatTablesRowsForDBOid(dbOid uint32, scope StatTableScope) 
 		if UserTableTriggerStatsFunc != nil {
 			deadTup, modSince, insSince = UserTableTriggerStatsFunc(t.OID)
 		}
+		vacuumCount := "0"
+		if UserTableVacuumCountFunc != nil {
+			vacuumCount = UserTableVacuumCountFunc(t.OID)
+		}
 		N := VirtualNull
 		out = append(out, []string{
 			strconv.Itoa(int(t.OID)), // 0:  relid
@@ -9065,7 +9075,7 @@ func (c *InMemory) PGStatTablesRowsForDBOid(dbOid uint32, scope StatTableScope) 
 			N,                        // 19: last_autovacuum
 			N,                        // 20: last_analyze
 			N,                        // 21: last_autoanalyze
-			"0",                      // 22: vacuum_count
+			vacuumCount,              // 22: vacuum_count
 			"0",                      // 23: autovacuum_count
 			"0",                      // 24: analyze_count
 			"0",                      // 25: autoanalyze_count

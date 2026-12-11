@@ -56,3 +56,16 @@ reconnected standby's `hot_standby_feedback` xmin still needs: the horizon floor
   cast is now a relabel that keeps the OID (pg_cast `b`), and the value renders as the name on output, in text casts,
   `||`, `concat` and aggregates.
 - **Movement.** 048's goopg-primary pairings pass the `index_vacuum_count` check and stop at `vacuum_count` (0033e).
+
+## M0149-0033e (2026-12-11): pg_stat_all_tables.vacuum_count
+
+- **Symptom.** 048 polls `pg_stat_all_tables.vacuum_count` until the VACUUM (FREEZE) is counted. The VACUUM did
+  finish, and `pg_stat_get_vacuum_count(oid)` returned 1, but the view's virtual row builder hard-coded column 22 to 0.
+- **Fix.** The row builder reads `catalog.UserTableVacuumCountFunc`, which the executor installs over the shared
+  relation-stats entry. That entry is the one `pgstat_report_vacuum` writes when the VACUUM finishes, so every session
+  sees the count straight away, as on PG.
+- **Not here.** The view's other zeroed counters (`seq_scan`, `n_tup_*`, `autovacuum_count`, `analyze_count`) are
+  M0149-0032g.
+- **Movement.** 048's all-goopg pairing passes. With pg18-primary→goopg-standby that is 2 of 3 pairings.
+  goopg-primary→pg18-standby gets past `vacuum_count`, then the PG standby dies replaying goopg's Btree/VACUUM record
+  ("incorrect index offsets supplied"). That is filed as M0149-0033f.
