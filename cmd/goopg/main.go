@@ -679,6 +679,13 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// XLogLogicalInfoActive for the heap emitters: at wal_level logical a
 		// catalog's prune / visible records carry isCatalogRel. M0149-0039a.
 		xlog.SetWALLevelLogical(stringGUC(registry, "wal_level", "replica") == "logical")
+		if im, ok := rt.Catalog.(*catalog.InMemory); ok && im != nil {
+			// RelationIsUsedAsCatalogTable for user relations: a table with
+			// user_catalog_table, found by its heap's relfilenode. M0149-0039.
+			xlog.SetUserCatalogRelFunc(func(rel storage.RelFileNode) bool {
+				return im.IsUserCatalogTableRelfilenode(rel.RelOid)
+			})
+		}
 
 		// PostmasterMain's sanity check (postmaster.c): WAL written at
 		// wal_level=minimal cannot be summarized.

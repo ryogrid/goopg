@@ -17184,6 +17184,13 @@ verify each at HEAD when the task starts.
     - VACUUM of a shared virtual catalog \(pg\_authid\) vacuums global/<oid>. Its prune carries dbOid 0, which invalidates the slots of every database.
     - Movement: tap 035 through scenario 4, 4/4 pairings.
     - Next: scenario 5 \(on\-access pruning on a user\_catalog\_table relation\), upstream line ~790.
+  - 2026\-12\-11 slice 5 LANDED \(scenario 5: on\-access pruning of a user\_catalog\_table\):
+    - goopg already pruned 035's HOT chain on access with a conflict horizon, but marked it isCatalogRel: F.
+    - At wal\_level logical, catalogRelForLogical now also asks the catalog through xlog.SetUserCatalogRelFunc \(RelationIsUsedAsCatalogTable\).
+      - goopg start installs InMemory.IsUserCatalogTableRelfilenode: it matches by relfilenode, so a rewritten table is found by its new file.
+      - It uses TryRLock, so a prune under the catalog lock never blocks.
+    - Movement: tap 035 through scenario 5, 4/4 pairings \(goopg primaries FAIL → PASS\).
+    - Next: scenario 6 \(primary restarted at wal\_level replica → wal\_level\_insufficient invalidation and "logical decoding on standby requires …"\), upstream line ~838.
 - [x] **M0149-0039a — a goopg primary writes the catalog snapshot\-conflict records PG does: PRUNE\_ON\_ACCESS with isCatalogRel on catalog heaps**
   Kind: impl
   Parent: M0149-0039

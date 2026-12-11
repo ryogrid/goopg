@@ -216,3 +216,26 @@ func TestAvailableExtensionRows(t *testing.T) {
 		t.Fatalf("amcheck row = %q", rows[0])
 	}
 }
+
+// TestIsUserCatalogTableRelfilenode pins M0149-0039: the heap emitters ask by
+// relfilenode whether a user table has user_catalog_table=true; a rewritten
+// table (RelFileNodeOID set) is found by its new file, not its OID.
+func TestIsUserCatalogTableRelfilenode(t *testing.T) {
+	c := NewInMemory()
+	uc := &Table{Name: "prun", OID: 70001, UserCatalogTable: true, UserCatalogTableSet: true,
+		Columns: []Column{{Name: "id", Type: Type{Name: "int4"}}}}
+	plain := &Table{Name: "plain", OID: 70002, Columns: []Column{{Name: "id", Type: Type{Name: "int4"}}}}
+	rewritten := &Table{Name: "rw", OID: 70003, RelFileNodeOID: 70099, UserCatalogTable: true, UserCatalogTableSet: true,
+		Columns: []Column{{Name: "id", Type: Type{Name: "int4"}}}}
+	for _, tb := range []*Table{uc, plain, rewritten} {
+		c.RegisterTable(tb)
+	}
+	for _, tc := range []struct {
+		file uint32
+		want bool
+	}{{70001, true}, {70002, false}, {70099, true}, {70003, false}, {12345, false}} {
+		if got := c.IsUserCatalogTableRelfilenode(tc.file); got != tc.want {
+			t.Errorf("IsUserCatalogTableRelfilenode(%d) = %v, want %v", tc.file, got, tc.want)
+		}
+	}
+}

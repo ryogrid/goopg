@@ -760,10 +760,30 @@ func SetWALLevelLogical(on bool) { logicalWAL.Store(on) }
 // its OID. Its prune and visible records then carry XLHP_IS_CATALOG_REL /
 // VISIBILITYMAP_XLOG_CATALOG_REL, which makes a standby's snapshot conflicts
 // invalidate logical slots (ResolveRecoveryConflictWithSnapshot).
-// user_catalog_table is not modelled (deferral ledger). M0149-0039a.
+// A user table with user_catalog_table counts too (SetUserCatalogRelFunc,
+// M0149-0039). M0149-0039a.
 func catalogRelForLogical(rel storage.RelFileNode) bool {
-	return logicalWAL.Load() && rel.RelOid != 0 && rel.RelOid < firstNormalObjectID
+	if !logicalWAL.Load() || rel.RelOid == 0 {
+		return false
+	}
+	if rel.RelOid < firstNormalObjectID {
+		return true
+	}
+	// RelationIsUsedAsCatalogTable: a user table with user_catalog_table.
+	// M0149-0039.
+	if fn := userCatalogRel.Load(); fn != nil {
+		return (*fn)(rel)
+	}
+	return false
 }
+
+// userCatalogRel answers RelationIsUsedAsCatalogTable for a user relation's
+// relfilenode; goopg start installs it over the catalog (SetUserCatalogRelFunc).
+var userCatalogRel atomic.Pointer[func(storage.RelFileNode) bool]
+
+// SetUserCatalogRelFunc installs the user_catalog_table lookup the heap
+// emitters consult at wal_level logical. fn must not block. M0149-0039.
+func SetUserCatalogRelFunc(fn func(storage.RelFileNode) bool) { userCatalogRel.Store(&fn) }
 
 // sizeOfXLogHeapPruneData is PG's SizeOfHeapPrune: reason(1) + flags(1). A
 // snapshot_conflict_horizon (u4) follows when XLHP_HAS_CONFLICT_HORIZON is set.

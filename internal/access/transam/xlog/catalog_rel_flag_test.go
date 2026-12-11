@@ -47,6 +47,17 @@ func TestCatalogRelFlagOnPruneAndVisible(t *testing.T) {
 	if pruneIsCatalog(user) || visibleIsCatalog(user) {
 		t.Errorf("wal_level logical: a user relation's records carry isCatalogRel")
 	}
+	// A user table with user_catalog_table counts as a catalog
+	// (RelationIsUsedAsCatalogTable). M0149-0039.
+	t.Cleanup(func() { userCatalogRel.Store(nil) })
+	SetUserCatalogRelFunc(func(rel storage.RelFileNode) bool { return rel.RelOid == user.RelOid })
+	if !pruneIsCatalog(user) || !visibleIsCatalog(user) {
+		t.Errorf("wal_level logical: a user_catalog_table relation's records lack isCatalogRel")
+	}
+	SetWALLevelLogical(false)
+	if pruneIsCatalog(user) {
+		t.Errorf("wal_level replica: a user_catalog_table relation's prune carries isCatalogRel")
+	}
 }
 
 // decodeFramedForTest decodes an encoder's framed record as replay sees it.

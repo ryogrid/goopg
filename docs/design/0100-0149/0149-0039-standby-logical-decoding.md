@@ -109,9 +109,21 @@ PG nodes use the test-module toolchain (`tmp/pg183-inj`: test_decoding, injectio
     `InvalidOid`.
 - **Movement.** Through scenario 4, 4/4 pairings.
 
+## Slice 5 (2026-12-11): scenario 5, on-access pruning of a user_catalog_table
+
+- **The gap.** goopg already prunes 035's HOT chain on access with a conflict horizon, but it marked the record
+  `isCatalogRel: F`.
+- **The fix.** PG treats a user table with `user_catalog_table = true` as a catalog
+  (`RelationIsUsedAsCatalogTable`).
+  - At `wal_level = logical`, `xlog.catalogRelForLogical` now also consults a hook. `goopg start` installs it as
+    `catalog.InMemory.IsUserCatalogTableRelfilenode`.
+  - The lookup matches the heap's relfilenode, so a rewritten table (`RelFileNodeOID`) is found by its new file.
+  - It takes the catalog lock with `TryRLock`, because the emitters can run on a goroutine that already holds it. When
+    the lock is busy it answers false (ledger).
+- **Movement.** Through scenario 5, 4/4 pairings.
+
 ## Not yet (ledger)
 
-- **user_catalog_table.** Relations with this option are not treated as catalogs for the flag.
 - **VACUUM FULL of a catalog.** It is a lazy vacuum; PG rewrites the relation.
 
 - **Other conflict records.** Hash, GiST and SP-GiST delete records, and `XLOG_BTREE_REUSE_PAGE`, do not yet resolve

@@ -1279,9 +1279,10 @@ type Table struct {
 	// specified (the slice-196 boolean path). When set, pg_class.reloptions
 	// gains the text[] element `user_catalog_table=true|false`, which pg_dump
 	// renders back as `WITH (user_catalog_table='true'|'false')`. The option
-	// marks a heap as a catalog table for logical-decoding tuple-visibility
-	// purposes; goopg has no logical decoding, so the value is catalog/dump-only
-	// (advisory; runtime unaffected). M0110-0001 (DU-002 slice 214).
+	// marks a heap as a catalog table for logical decoding: at wal_level
+	// logical its prune / visible records carry isCatalogRel, so a hot
+	// standby's snapshot conflicts invalidate logical slots
+	// (IsUserCatalogTableRelfilenode, M0149-0039). M0110-0001 (DU-002 slice 214).
 	UserCatalogTable    bool
 	UserCatalogTableSet bool
 
@@ -7546,6 +7547,41 @@ func (c *InMemory) UnloggedRelFileNodes() []storage.RelFileNode {
 		out = append(out, c.IndexRelFileNode(idx))
 	}
 	return out
+}
+
+// IsUserCatalogTableRelfilenode reports whether the user table whose heap
+// file is relfilenode has user_catalog_table=true
+// (RelationIsUsedAsCatalogTable). A table's relfilenode is its OID until a
+// rewrite (TRUNCATE, VACUUM FULL, ALTER TYPE) gives it a new one, recorded
+// as RelFileNodeOID, so a table found by OID with a different relfilenode
+// does not match, and a miss falls back to matching RelFileNodeOID. It is
+// called from the heap WAL emitters, which may run while this goroutine
+// already holds the catalog lock, so it never blocks: when the lock is busy
+// it answers false. M0149-0039.
+func (c *InMemory) IsUserCatalogTableRelfilenode(relfilenode uint32) bool {
+	if !c.mu.TryRLock() {
+		return false
+	}
+	defer c.mu.RUnlock()
+	fileOf := func(t *Table) uint32 {
+		if t.RelFileNodeOID != 0 {
+			return t.RelFileNodeOID
+		}
+		return t.OID
+	}
+	for nsOid := range c.namespaces {
+		if t, ok := c.tableByOID(relfilenode, nsOid); ok && fileOf(t) == relfilenode {
+			return t.UserCatalogTable
+		}
+	}
+	for _, n := range c.namespaces {
+		for _, t := range n.tables {
+			if t.RelFileNodeOID == relfilenode {
+				return t.UserCatalogTable
+			}
+		}
+	}
+	return false
 }
 
 func (c *InMemory) LookupTableByOIDAllDBs(oid uint32) (*Table, uint32, bool) {

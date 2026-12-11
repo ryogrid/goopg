@@ -383,6 +383,29 @@ COMMIT`
 	h.changeHotStandbyFeedbackAndWaitForXmins(true, false)
 	// Restart the standby node to ensure no slots are still active
 	standby.Restart()
+
+	// Recovery conflict: Invalidate conflicting slots, including in-use
+	// slots. Scenario 5: conflict due to on-access pruning.
+	logStart = standby.LogSize()
+	// One way to produce recovery conflict is to trigger an on-access
+	// pruning on a relation marked as user_catalog_table.
+	h.reactiveSlotsChangeHFSAndWaitForXmins("no_conflict_", "pruning_", false, false)
+	// Injection point avoids seeing a xl_running_xacts (see
+	// waitUntilVacuumCanRemove).
+	primary.SafePSQL("testdb", `SELECT injection_points_attach('skip-log-running-xacts', 'error');`)
+	primary.SafePSQL("testdb", `CREATE TABLE prun(id integer, s char(2000)) WITH (fillfactor = 75, user_catalog_table = true);`)
+	primary.SafePSQL("testdb", `INSERT INTO prun VALUES (1, 'A');`)
+	for _, v := range []string{"B", "C", "D", "E"} {
+		primary.SafePSQL("testdb", `UPDATE prun SET s = '`+v+`';`)
+	}
+	waitForReplayOf(t, primary, standby)
+	primary.SafePSQL("testdb", `SELECT injection_points_detach('skip-log-running-xacts');`)
+	h.checkForInvalidation("pruning_", logStart, "with on-access pruning")
+	h.checkSlotsConflictReason("pruning_", "rows_removed")
+	h.makeSlotActive("pruning_", false)
+	h.checkPgRecvlogicalStderr(`can no longer access replication slot "pruning_activeslot"`)
+	// Turn hot_standby_feedback back on
+	h.changeHotStandbyFeedbackAndWaitForXmins(true, true)
 }
 
 // h035 carries 035's shared state for its helper subs.
