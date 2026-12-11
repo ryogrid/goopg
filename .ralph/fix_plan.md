@@ -18094,12 +18094,14 @@ verify each at HEAD when the task starts.
   Parent: M0149-0069a
   - Path-to-TAP: 022 pg18-B-goopg-A-C \(stable\) ← the sync LSN matches the copy's snapshot \(1 link\).
   - Replace the SELECT pg\_current\_wal\_lsn\(\) in RunTableSync \(tablesync.go\) with CREATE\_REPLICATION\_SLOT "pg\_<suboid>\_sync\_<relid>\_<sysid>" LOGICAL pgoutput \(SNAPSHOT 'use'\) inside the REPEATABLE READ transaction, record consistent\_point as the sync LSN, and drop the slot when the sync ends \(PG: ReplicationSlotDropAtPubNode\). Needs 0069a1 first.
-- [ ] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
+- [x] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/023_twophase_stream.pl` — 2PC with streaming.
   Likely prerequisites \(verify at start\): Stream Prepare message, parallel apply of prepared streamed xacts.
   - 2026\-11\-29: port TestPort\_Subscription023TwoPhaseStream written. all\-goopg and goopg\-publisher\-pg18\-subscriber PASS after 0070a. The PG\-publisher → goopg\-subscriber pairing passes up to the crash\-restart section, then is blocked on M0149\-0056d \(S2\): the PG publisher resends the already\-prepared streamed transaction from its lazily saved slot position, the goopg subscriber re\-applies its inserts, they wait on the recovered prepared transaction's keys, and the walsender times out. That pairing is skipped unless GOOPG\_TAP\_023 is set. The parent stays \[ \] for it.
+  - 2026\-12\-12 \(done\): M0149\-0056d \(replication\-origin progress\) closed the PG\-publisher pairing's crash\-restart section. All three pairings pass, 3 consecutive runs, with no env gate. Inventory 023 → port/yes.
+  Movement: tap 023 pg18\-publisher\-goopg\-subscriber blocked → PASS; 023 promoted to port \(3/3 pairings x 3 runs\)
 - [x] **M0149-0070a — parallel apply worker error reporting: the worker logs its own error, the leader raises "logical replication parallel apply worker exited due to error"**
   Kind: impl
   Parent: M0149-0070
