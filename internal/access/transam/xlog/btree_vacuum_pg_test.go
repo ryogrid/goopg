@@ -55,7 +55,7 @@ func TestEncodeBtreeVacuumPGIncremental(t *testing.T) {
 	post := vacuumTestPage(t, []string{"a", "c"}, false)
 	deleted := []uint16{3, 5}
 
-	framed, err := EncodeBtreeVacuumPG(rel, 0, pre, post, deleted)
+	framed, err := EncodeBtreeVacuumPG(rel, 0, pre, post, deleted, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestReplayBtreeVacuumPGReproducesPage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	framed, err := EncodeBtreeVacuumPG(rel, 0, pre, post, []uint16{3, 5})
+	framed, err := EncodeBtreeVacuumPG(rel, 0, pre, post, []uint16{3, 5}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestEncodeBtreeVacuumPGFallsBackToImage(t *testing.T) {
 	// the survivors into a differently-shaped item.
 	post := vacuumTestPage(t, []string{"a+c"}, false)
 
-	framed, err := EncodeBtreeVacuumPG(rel, 0, pre, post, []uint16{3, 5})
+	framed, err := EncodeBtreeVacuumPG(rel, 0, pre, post, []uint16{3, 5}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1117,20 +1117,33 @@ const sizeOfXLogBtreeVacuumData = 4
 // The image form is upstream-legal for the same reason block 0 of the split
 // record is: redo takes BLK_RESTORED and skips the incremental arm entirely.
 // xl_xid = 0 (index maintenance is not a logical user-data event).
-func EncodeBtreeVacuumPG(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16) ([]byte, error) {
+func EncodeBtreeVacuumPG(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate) ([]byte, error) {
 	if len(page) != storage.BlockSize {
 		return nil, fmt.Errorf("wal: btree-vacuum page must be %d bytes", storage.BlockSize)
 	}
-	incremental := len(deleted) > 0 && len(prePage) == storage.BlockSize &&
-		nbtree.CheckVacuumDelete(prePage, page, deleted) == nil
+	incremental := len(deleted)+len(updates) > 0 && len(prePage) == storage.BlockSize &&
+		nbtree.CheckVacuumDelete(prePage, page, deleted, updates...) == nil
 
 	mainData := make([]byte, sizeOfXLogBtreeVacuumData)
 	var block BlockRef
 	if incremental {
+		// Block data in _bt_delitems_vacuum's order (nbtxlog.h): deleted
+		// offsets, updated offsets, then one xl_btree_update per updated
+		// offset — the layout decodeXLogBtreeDeletePayload reads back.
 		binary.LittleEndian.PutUint16(mainData[0:2], uint16(len(deleted)))
-		blockData := make([]byte, 0, 2*len(deleted))
+		binary.LittleEndian.PutUint16(mainData[2:4], uint16(len(updates)))
+		blockData := make([]byte, 0, 2*(len(deleted)+2*len(updates)))
 		for _, off := range deleted {
 			blockData = binary.LittleEndian.AppendUint16(blockData, off)
+		}
+		for _, u := range updates {
+			blockData = binary.LittleEndian.AppendUint16(blockData, u.Offset)
+		}
+		for _, u := range updates {
+			blockData = binary.LittleEndian.AppendUint16(blockData, uint16(len(u.DeleteTIDs)))
+			for _, t := range u.DeleteTIDs {
+				blockData = binary.LittleEndian.AppendUint16(blockData, t)
+			}
 		}
 		block = BlockRef{ID: 0, Rel: rel, Block: blk, Data: blockData}
 	} else {

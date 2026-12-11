@@ -869,11 +869,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// `btree.VacuumIndexPages` so per-page vacuum cost is
 	// proportional to surviving items rather than 8 KiB of
 	// page bytes.
-	logBtreeVacuum := func(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16) (storage.LSN, error) {
+	logBtreeVacuum := func(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate) (storage.LSN, error) {
 		// M0130-S11.5c: emit PG's xl_btree_vacuum — main data {ndeleted,
 		// nupdated} plus the deleted offset numbers as block-0 data, or a
 		// full-page image when the rewrite is not a plain deletion.
-		payload, err := xlog.EncodeBtreeVacuumPG(rel, blk, prePage, page, deleted)
+		payload, err := xlog.EncodeBtreeVacuumPG(rel, blk, prePage, page, deleted, updates)
 		if err != nil {
 			return 0, err
 		}

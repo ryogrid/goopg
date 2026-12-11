@@ -48,8 +48,8 @@ func TestVacuumEmitsPGPageDeletionPair(t *testing.T) {
 
 	pool, err := storage.NewPool(mgr, storage.PoolConfig{
 		Slots: 256,
-		LogBtreeVacuum: func(r storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16) (storage.LSN, error) {
-			p, err := EncodeBtreeVacuumPG(r, blk, prePage, page, deleted)
+		LogBtreeVacuum: func(r storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate) (storage.LSN, error) {
+			p, err := EncodeBtreeVacuumPG(r, blk, prePage, page, deleted, updates)
 			return record(xlogBtreeVacuum, p, err)
 		},
 		LogBtreeNewRoot: func(r storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page) (storage.LSN, error) {

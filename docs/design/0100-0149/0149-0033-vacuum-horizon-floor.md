@@ -69,3 +69,27 @@ reconnected standby's `hot_standby_feedback` xmin still needs: the horizon floor
 - **Movement.** 048's all-goopg pairing passes. With pg18-primary→goopg-standby that is 2 of 3 pairings.
   goopg-primary→pg18-standby gets past `vacuum_count`, then the PG standby dies replaying goopg's Btree/VACUUM record
   ("incorrect index offsets supplied"). That is filed as M0149-0033f.
+
+## M0149-0033f (2026-12-11): partly-dead posting lists shrink in place
+
+- **Symptom.** With a goopg primary, the PG 18.3 standby's startup process died on a Btree/VACUUM record:
+  "incorrect index offsets supplied" (ndeleted 227).
+- **Cause.** CREATE INDEX deduplicates, so 048's leaf 1 holds one posting list of the 666 `col1 = 0` TIDs. With
+  `maintenance_work_mem = 64`, the first index pass covers only 227 of them.
+  - `VacuumIndexPages` re-marshalled the 439 survivors as separate tuples. They do not fit on one page, so
+    `PageAddItemRaw` failed after about 406.
+  - The half-refilled page stayed in the buffer with no WAL record, and 33 index entries were lost on the primary.
+    `vacuumIndexesImpl` swallowed the error.
+  - The next pass logged 227 deletions against a page the standby had never seen.
+- **Fix (PG's `btvacuumpage`).** Each line pointer is decided on its own:
+  - an item whose every heap TID is dead (or that is LP_DEAD) is deleted by offset;
+  - a posting list with only some dead TIDs is rewritten in place over its survivors (`_bt_update_posting`, one
+    `xl_btree_update`).
+  - The page changes through `nbtree.ReplayDeletePage`, the same redo the standby runs. `LogBtreeVacuumFunc` and
+    `xlog.EncodeBtreeVacuumPG` carry the updates (`storage.BtreePostingUpdate`, aliased as `nbtree.PostingUpdate`),
+    and the record sets `nupdated` in the `_bt_delitems_vacuum` block-data layout. `CheckVacuumDelete` replays
+    updates as well as deletions before the encoder picks the incremental form.
+- **Movement.** 048 passes in all three pairings and is promoted to `port` (ungated).
+- **Not yet (ledger).**
+  - A `VacuumIndexPages` error is still swallowed rather than failing the VACUUM.
+  - A leaf that goes empty is still logged as a full-page image carrying BTDeleted and BTHalfDead.

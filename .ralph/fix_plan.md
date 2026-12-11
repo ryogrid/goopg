@@ -16947,13 +16947,15 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: none \(found while fixing M0149\-0032b; not on 030's path\)
   - execDropCompat's schema branch calls Catalog.DropTable for each table in the schema, without dropTableByRefImmediate's dropRelationStorage, pg\_class / pg\_attribute heap deletes or index removal. Check whether the relation files and catalog heap rows survive a DROP SCHEMA CASCADE \(PG: performDeletion → heap\_drop\_with\_catalog for each\) and route the cascade through the table\-drop path.
-- [ ] **M0149-0033 — port recovery/t/048_vacuum_horizon_floor.pl**
+- [x] **M0149-0033 — port recovery/t/048_vacuum_horizon_floor.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/048_vacuum_horizon_floor.pl` — VACUUM removes all tuples dead before OldestXmin while the standby feedback horizon moves.
   Likely prerequisites \(verify at start\): `hot_standby_feedback` xmin on the walsender slot, `GlobalVisState`/OldestXmin floor in VACUUM, walreceiver reconnect mid-VACUUM. `pg_backend_pid()` is used only at SQL level here \(fine\); never `kill()` it — on goopg it is a synthetic per-connection number \(`internal/executor/expr.go`\), not an OS PID.
   - Path\-to\-TAP: 048 ← \(1\) io\_combine\_limit GUC \(landed\) ← \(2\) M0149\-0033b pg\_stat\_wal\_receiver from a non\-default database on a goopg standby ← \(3\) M0149\-0033c VACUUM \(FREEZE\) waits for a cleanup lock with wait\_event BufferPin while a cursor pins the page ← \(4\) M0149\-0033d live pg\_stat\_progress\_vacuum.index\_vacuum\_count ← \(5\) the GlobalVisState / OldestXmin horizon floor with hot\_standby\_feedback.
   - 2026\-11\-25 \(skipped as detour, 5 links\): io\_combine\_limit / io\_max\_combine\_limit registered \(goopg refused to start on 048's conf: "unknown parameter io\_combine\_limit"\). TestPort\_Recovery048VacuumHorizonFloor written, gated GOOPG\_TAP\_048. First run: both goopg\-standby pairings time out on `SELECT EXISTS (SELECT * FROM pg_stat_wal_receiver)` in test\_db; the goopg\-primary pairing times out waiting for the VACUUM's BufferPin wait.
+  - 2026\-12\-11 \(done\): TestPort\_Recovery048VacuumHorizonFloor passes in all three pairings and runs ungated; the inventory row is port/yes. Links landed: io\_combine\_limit, 0033b, 0033c, 0033d, 0033e, 0033f. The horizon floor \(link 5\) needed no change.
+  Movement: tap 048 failed → port \(3/3 pairings\)
 - [x] **M0149-0033b — pg\_stat\_wal\_receiver is empty when queried from a non\-default database on a goopg standby**
   Kind: impl
   Parent: M0149-0033
@@ -16994,13 +16996,21 @@ verify each at HEAD when the task starts.
     - 048: all\-goopg PASSES \(with pg18\-primary\-goopg\-standby that is 2/3 pairings\).
     - goopg\-primary\-pg18\-standby: the PG standby's startup process dies on goopg's Btree/VACUUM record — filed M0149\-0033f.
   Movement: tap 048 all\-goopg FAIL → PASS \(2/3 pairings\)
-- [ ] **M0149-0033f — a PG 18.3 standby dies replaying a goopg Btree/VACUUM record: "incorrect index offsets supplied"** \(S2 — a goopg primary crashes its PG standby\)
+- [x] **M0149-0033f — a PG 18.3 standby dies replaying a goopg Btree/VACUUM record: "incorrect index offsets supplied"** \(S2 — a goopg primary crashes its PG standby\)
   Kind: impl
   Parent: M0149-0033
   - 048 goopg\-primary\-pg18\-standby, 2026\-12\-11: `FATAL: incorrect index offsets supplied` / `CONTEXT: WAL redo at 0/251E278 for Btree/VACUUM: ndeleted: 227, nupdated: 0, deleted: [2, 3, 4, …]`, then "startup process exited with exit code 1".
   - PG's btree\_xlog\_vacuum hands the record's offsets to PageIndexMultiDelete, which requires them sorted, unique and present on the page as the standby has it.
   - Suspect: 0033d's mid\-scan index passes now write several Btree/VACUUM records for the same leaf page. goopg may log offsets against the page as it was before an earlier deletion, so after the first record has removed items they no longer match; or the deleted set includes items an earlier record already removed. Check the leaf's offsets on the primary against the record with pg\_waldump.
   - Resume point: access/nbtree/btree\_vacuum.go \(the record's deleted offsets\) and xlog's Btree VACUUM encoder; reproduce with 048's table \(fillfactor 10, 2000 rows, index on col1, delete col1 = 0, VACUUM \(FREEZE\) at maintenance\_work\_mem = 64\) and pg\_waldump plus a scratch PG standby.
+  - 2026\-12\-11 \(done\): the suspect was wrong. The record's offsets were right for the page goopg had; that page had been changed without any WAL.
+    - CREATE INDEX deduplicates: leaf 1 holds one posting list of the 666 col1 = 0 TIDs. The first maintenance\_work\_mem batch covers 227 of them.
+    - VacuumIndexPages re\-marshalled the 439 survivors as separate tuples. They do not fit on the page, so PageAddItemRaw failed after about 406. The half\-refilled page stayed in the buffer unlogged, 33 index entries were lost, and vacuumIndexesImpl swallowed the error.
+    - The next pass then logged 227 deletions against that page. The PG standby still had the one\-posting page and rejected the offsets.
+    - Fix: decide per line pointer, as btvacuumpage does. A fully dead item is deleted by offset; a partly dead posting list shrinks in place \(\_bt\_update\_posting, xl\_btree\_update\). The page changes through ReplayDeletePage, the very redo a standby runs.
+    - LogBtreeVacuumFunc and EncodeBtreeVacuumPG now carry the updates \(storage.BtreePostingUpdate, aliased as nbtree.PostingUpdate\), and the record has nupdated. CheckVacuumDelete validates updates as well.
+    - TestVacuumIndexPagesShrinksPartlyDeadPostingInPlace fails on the old code \("not enough free space in page"\) and passes now.
+  Movement: tap 048 goopg\-primary\-pg18\-standby FAIL → PASS; 048 promoted to port \(3/3 pairings\)
 - [!] **M0149-0034 — port recovery/t/041_checkpoint_at_promote.pl** — blocked-on owner: architecture \(backend kill\)
   Kind: impl
   Parent: none

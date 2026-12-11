@@ -45,10 +45,7 @@ const SizeOfBtreeUpdate = 2
 //
 // DeleteTIDs are indexes INTO the posting list's own TID array — 0-based, as
 // nbtxlog.h:258-263 is at pains to say — NOT page offset numbers.
-type PostingUpdate struct {
-	Offset     uint16
-	DeleteTIDs []uint16
-}
+type PostingUpdate = storage.BtreePostingUpdate
 
 // ReplayDeletePage is upstream's btree_xlog_delete page work: apply the
 // posting-list updates, drop the deleted items, and clear the page's

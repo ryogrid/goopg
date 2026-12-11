@@ -760,7 +760,20 @@ type LogHeapVacuumFunc func(rel RelFileNode, blk BlockNumber, deadSlots []uint16
 // reproduces the written page and fall back to a full-page image when it does
 // not. `prePage` may be nil and `deleted` empty; that asks for the image form
 // outright (the dedup-recovery rewrite is a consolidation, not a deletion).
-type LogBtreeVacuumFunc func(rel RelFileNode, blk BlockNumber, prePage, page Page, deleted []uint16) (LSN, error)
+//
+// M0149-0033f: `updates` are the posting lists VACUUM shrank in place (PG's
+// xl_btree_update array, nupdated); a partly-dead posting list is rewritten
+// over its surviving TIDs, never deleted.
+type LogBtreeVacuumFunc func(rel RelFileNode, blk BlockNumber, prePage, page Page, deleted []uint16, updates []BtreePostingUpdate) (LSN, error)
+
+// BtreePostingUpdate is one xl_btree_update paired with the page offset number
+// it applies to (nbtxlog.h). DeleteTIDs index the posting list's own TID array
+// (0-based), not the page. It lives here, not in nbtree, so the WAL hook type
+// can name it; nbtree.PostingUpdate is an alias.
+type BtreePostingUpdate struct {
+	Offset     uint16
+	DeleteTIDs []uint16
+}
 
 // BtreeUnlinkPageRequest is the PHASE 2 half of btree page deletion — upstream's
 // xl_btree_unlink_page (M0130-S11.5d-3b-2). It carries PAGES, not link fields:

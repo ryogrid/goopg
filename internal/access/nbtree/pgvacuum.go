@@ -105,13 +105,13 @@ func ReplayVacuumDelete(page storage.Page, deleted []uint16) error {
 // those cases at the emit site and hope the list stays complete, the encoder
 // asks this question of the two pages it actually has and falls back to a
 // full-page image when the answer is no.
-func CheckVacuumDelete(prePage, postPage storage.Page, deleted []uint16) error {
+func CheckVacuumDelete(prePage, postPage storage.Page, deleted []uint16, updates ...PostingUpdate) error {
 	if len(prePage) != storage.BlockSize || len(postPage) != storage.BlockSize {
 		return fmt.Errorf("btree: vacuum check needs two %d-byte pages", storage.BlockSize)
 	}
 	replayed := make(storage.Page, storage.BlockSize)
 	copy(replayed, prePage)
-	if err := ReplayVacuumDelete(replayed, deleted); err != nil {
+	if err := ReplayDeletePage(replayed, deleted, updates); err != nil {
 		return err
 	}
 	if got, want := readOpaque(replayed), readOpaque(postPage); got != want {

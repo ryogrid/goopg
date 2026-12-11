@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"os"
 	"strings"
 	"testing"
 
@@ -17,13 +16,10 @@ import (
 // erroring. It runs in three pairings: all-goopg, a PG 18.3 primary with a
 // goopg standby, and a goopg primary with a PG 18.3 standby.
 //
-// Gated by GOOPG_TAP_048=1 until it passes (M0149-0033).
+// Promoted 2026-12-11 (M0149-0033f): passes in all three pairings, ungated.
 func TestPort_Recovery048VacuumHorizonFloor(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_048") == "" {
-		t.Skip("048 re-port is not passing yet (M0149-0033); set GOOPG_TAP_048=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

@@ -3153,7 +3153,7 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 			// deleted offset numbers describes it. Pass none and let the
 			// encoder log the page as a full-page image.
 			if err := bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-				return logVac(bt.rel, blk, nil, slot.Page(), nil)
+				return logVac(bt.rel, blk, nil, slot.Page(), nil, nil)
 			}); err != nil {
 				held.release()
 				return err

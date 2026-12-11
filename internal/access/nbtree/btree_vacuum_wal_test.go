@@ -26,18 +26,20 @@ type capturedVacuumEmission struct {
 	// deleted is the record's xl_btree_vacuum offset array (M0130-S11.5c);
 	// empty when the emission fell back to a full-page image.
 	deleted  []uint16
+	// updates is the record's xl_btree_update array (M0149-0033f).
+	updates  []PostingUpdate
 	checkErr error
 }
 
-func (c *captureLogBtreeVacuum) emit(rel storage.RelFileNode, blk storage.BlockNumber, prePage storage.Page, page storage.Page, deleted []uint16) (storage.LSN, error) {
+func (c *captureLogBtreeVacuum) emit(rel storage.RelFileNode, blk storage.BlockNumber, prePage storage.Page, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate) (storage.LSN, error) {
 	// M0130-S11.5c: when VACUUM names deleted offsets, replaying them against
 	// the pre-vacuum page must reproduce the page it wrote — the same question
 	// wal.EncodeBtreeVacuumPG asks before choosing the incremental form. Doing
 	// it here checks the offsets VacuumIndexPages actually computes, which no
 	// encoder-level test can see.
 	var checkErr error
-	if len(deleted) > 0 {
-		checkErr = CheckVacuumDelete(prePage, page, deleted)
+	if len(deleted)+len(updates) > 0 {
+		checkErr = CheckVacuumDelete(prePage, page, deleted, updates...)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -48,6 +50,7 @@ func (c *captureLogBtreeVacuum) emit(rel storage.RelFileNode, blk storage.BlockN
 		keptCount: int(count),
 		flags:     readOpaque(page).Flags,
 		deleted:   append([]uint16(nil), deleted...),
+		updates:   append([]PostingUpdate(nil), updates...),
 		checkErr:  checkErr,
 	})
 	c.nextLSN += uint64(64)
@@ -279,5 +282,80 @@ func TestVacuumIndexPagesFallsBackToFPIWhenHookNil(t *testing.T) {
 	})
 	if count != 1 {
 		t.Errorf("post-vacuum count=%d want 1", count)
+	}
+}
+
+// TestVacuumIndexPagesShrinksPartlyDeadPostingInPlace pins M0149-0033f. A
+// deduplicated leaf holds one posting list of 666 equal keys (048's col1 = 0)
+// and VACUUM's first dead-item batch covers only 227 of its heap TIDs.
+//
+// The old rewrite re-marshalled the 439 survivors as separate tuples, which
+// do not fit on one page: PageAddItemRaw failed after about 406, the
+// half-refilled page stayed in the buffer with no WAL record, and 33 index
+// entries were lost. A PG standby then rejected the next xl_btree_vacuum on
+// that page ("incorrect index offsets supplied").
+//
+// Like upstream's btvacuumpage, the posting list must instead shrink in place
+// (one xl_btree_update), and the record must replay to the page it wrote.
+func TestVacuumIndexPagesShrinksPartlyDeadPostingInPlace(t *testing.T) {
+	dir := t.TempDir()
+	mgr := storage.NewManager(storage.ManagerConfig{DataDir: dir})
+	t.Cleanup(func() { _ = mgr.Close() })
+	cap := &captureLogBtreeVacuum{}
+	pool, err := storage.NewPool(mgr, storage.PoolConfig{Slots: 128, LogBtreeVacuum: cap.emit})
+	if err != nil {
+		t.Fatalf("NewPool: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	rel := storage.RelFileNode{DBOid: 1, RelOid: 16406, Fork: storage.MainFork}
+
+	const n, ndead = 666, 227
+	entries := make([]BulkEntry, n)
+	for i := range entries {
+		entries[i] = BulkEntry{Key: EncodeInt4(0), Ptr: storage.ItemPointer{Block: storage.BlockNumber(i / 7), Offset: uint16(i%7 + 1)}}
+	}
+	tree, err := BulkCreate(pool, rel, entries)
+	if err != nil {
+		t.Fatalf("BulkCreate: %v", err)
+	}
+	dead := make([]storage.ItemPointer, 0, ndead)
+	isDead := map[storage.ItemPointer]bool{}
+	for i := 0; i < ndead; i++ {
+		dead = append(dead, entries[i].Ptr)
+		isDead[entries[i].Ptr] = true
+	}
+	removed, err := tree.VacuumIndexPages(dead)
+	if err != nil {
+		t.Fatalf("VacuumIndexPages: %v", err)
+	}
+	if removed != ndead {
+		t.Errorf("removed=%d want %d", removed, ndead)
+	}
+
+	survivors := 0
+	if err := tree.ScanFromEnd(func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+		if isDead[ptr] {
+			t.Errorf("dead TID %v still indexed", ptr)
+		}
+		survivors++
+		return true, nil
+	}); err != nil {
+		t.Fatalf("ScanFromEnd: %v", err)
+	}
+	if survivors != n-ndead {
+		t.Errorf("survivors=%d want %d (index entries lost)", survivors, n-ndead)
+	}
+
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	updates := 0
+	for i, e := range cap.emitted {
+		updates += len(e.updates)
+		if e.checkErr != nil {
+			t.Errorf("emission[%d]: deleted %v / updates %d do not reproduce the written page: %v", i, e.deleted, len(e.updates), e.checkErr)
+		}
+	}
+	if updates == 0 {
+		t.Errorf("no xl_btree_update emitted for the partly-dead posting list (emissions %d)", len(cap.emitted))
 	}
 }
