@@ -116,7 +116,7 @@ type standbyController struct {
 	onSignalConflict atomic.Pointer[func(pid uint32, reason catalog.RecoveryConflictReason) bool]
 	// onSnapshotConflict is the running server's
 	// ResolveRecoveryConflictWithSnapshot (M0149-0031a).
-	onSnapshotConflict atomic.Pointer[func(ctx context.Context, horizon, dbOid uint32, limit time.Time)]
+	onSnapshotConflict atomic.Pointer[func(ctx context.Context, horizon, dbOid uint32, isCatalog bool, limit time.Time)]
 	// onBufferPinConflict is the running server's
 	// ResolveRecoveryConflictWithBufferPin (M0149-0031c).
 	onBufferPinConflict atomic.Pointer[func(ctx context.Context, tag storage.BufferTag, limit time.Time, deadlockTimeout time.Duration)]
@@ -245,10 +245,10 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	// M0149-0031a: a record carrying a snapshotConflictHorizon first
 	// resolves the conflict with standby snapshots that may need the row
 	// versions it removes.
-	replayer.SetSnapshotConflictHook(func(ctx context.Context, horizon, dbOid uint32) {
+	replayer.SetSnapshotConflictHook(func(ctx context.Context, horizon, dbOid uint32, isCatalog bool) {
 		if sc := scRef.Load(); sc != nil {
 			if fn := sc.onSnapshotConflict.Load(); fn != nil {
-				(*fn)(ctx, horizon, dbOid, standbyLimitTime(registry))
+				(*fn)(ctx, horizon, dbOid, isCatalog, standbyLimitTime(registry))
 			}
 		}
 	})

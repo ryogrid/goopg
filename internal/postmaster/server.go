@@ -276,6 +276,11 @@ type Config struct {
 	// docs/design/0005-0001-streaming-replication-architecture.md.
 	Slots *xlog.Slots
 
+	// WalLevel is the server's wal_level GUC. On a standby at "logical",
+	// a replayed catalog snapshot conflict also invalidates the logical
+	// slots it obsoletes (ResolveRecoveryConflictWithSnapshot). M0149-0039.
+	WalLevel string
+
 	// SyncRep is the synchronous-replication wait primitive
 	// (M0102-0005). When non-nil the commit path may call
 	// SyncRep.WaitForLSN(commitLSN, mode) after local flush, and the

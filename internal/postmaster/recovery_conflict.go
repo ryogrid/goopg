@@ -156,9 +156,16 @@ func (s *Server) SignalRecoveryConflict(pid uint32, reason catalog.RecoveryConfl
 // forever), then cancels them with PROCSIG_RECOVERY_CONFLICT_SNAPSHOT and
 // waits for them to go (ResolveRecoveryConflictWithVirtualXIDs). It returns
 // early when ctx ends.
-func (s *Server) ResolveRecoveryConflictWithSnapshot(ctx context.Context, horizon, dbOid uint32, limit time.Time) {
+//
+// A record on a catalog relation (isCatalog) at wal_level logical then also
+// invalidates the logical slots whose xmin or catalog_xmin the horizon passes
+// (InvalidateObsoleteReplicationSlots with RS_INVAL_HORIZON). M0149-0039.
+func (s *Server) ResolveRecoveryConflictWithSnapshot(ctx context.Context, horizon, dbOid uint32, isCatalog bool, limit time.Time) {
 	if horizon == 0 || s.cfg.TxnMgr == nil {
 		return
+	}
+	if isCatalog && s.cfg.WalLevel == "logical" {
+		defer s.invalidateHorizonSlots(ctx, horizon, dbOid)
 	}
 	dbName := ""
 	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && im != nil && dbOid != 0 {
@@ -260,6 +267,68 @@ func (s *Server) ResolveRecoveryConflictWithTablespace(spcOid uint32, limit time
 			for _, pid := range pids {
 				s.cancelReg.signalRecoveryConflict(pid, catalog.RecoveryConflictTablespace)
 			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// invalidateHorizonSlots is InvalidateObsoleteReplicationSlots(RS_INVAL_HORIZON,
+// 0, dbOid, horizon) as the startup process runs it (slot.c
+// InvalidatePossiblyObsoleteSlot): every logical slot of the record's
+// database whose xmin or catalog_xmin the horizon passes is invalidated
+// ("rows_removed"). A slot in use is released first: its process is told so
+// ("terminating process …") and signalled with
+// PROCSIG_RECOVERY_CONFLICT_LOGICALSLOT, and replay waits for it to let go.
+// dbOid is the record's physical database oid (0 = a shared catalog, which
+// conflicts with every database). M0149-0039.
+func (s *Server) invalidateHorizonSlots(ctx context.Context, horizon, dbOid uint32) {
+	if s.cfg.Slots == nil {
+		return
+	}
+	slotDB := dbOid
+	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && im != nil && dbOid != 0 {
+		for _, n := range im.ListDatabases() {
+			if im.DatabaseOid(n) == dbOid {
+				if disp, ok := im.DatabaseDisplayOIDByName(n); ok {
+					slotDB = disp
+				}
+				break
+			}
+		}
+	}
+	logger := s.cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	detail := "The slot conflicted with xid horizon " + strconv.FormatUint(uint64(horizon), 10) + "."
+	signalled := map[string]int32{}
+	for ctx.Err() == nil {
+		conflicts := s.cfg.Slots.HorizonConflicts(slotDB, horizon)
+		waiting := false
+		for _, sl := range conflicts {
+			if sl.ActivePID != 0 {
+				waiting = true
+				if signalled[sl.Name] != sl.ActivePID {
+					logger.Info("terminating process "+strconv.Itoa(int(sl.ActivePID))+
+						" to release replication slot \""+sl.Name+"\"", "detail", detail)
+					s.cancelReg.signalRecoveryConflict(uint32(sl.ActivePID), catalog.RecoveryConflictLogicalSlot)
+					signalled[sl.Name] = sl.ActivePID
+				}
+				continue
+			}
+			done, err := s.cfg.Slots.InvalidateHorizon(sl.Name)
+			if err != nil {
+				logger.Warn("could not save invalidated replication slot", "slot", sl.Name, "err", err)
+				continue
+			}
+			if done {
+				logger.Info("invalidating obsolete replication slot \""+sl.Name+"\"", "detail", detail)
+			} else {
+				waiting = true // became active again: look once more
+			}
+		}
+		if !waiting {
+			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

@@ -544,22 +544,30 @@ func TestSnapshotConflictOf(t *testing.T) {
 	mk := func(info uint8, main []byte) Record {
 		return Record{XLog: &XLogDecodedRecord{Header: XLogRecord{Rmid: RmgrHeap2, Info: info}, MainData: main, Blocks: blocks}}
 	}
+	mkB := func(info uint8, main []byte) Record {
+		return Record{XLog: &XLogDecodedRecord{Header: XLogRecord{Rmid: RmgrBtree, Info: info}, MainData: main, Blocks: blocks}}
+	}
 	cases := []struct {
-		name    string
-		rec     Record
-		horizon uint32
-		ok      bool
+		name      string
+		rec       Record
+		horizon   uint32
+		isCatalog bool
+		ok        bool
 	}{
-		{"prune on access with horizon", mk(xlogHeap2PruneOnAccess, []byte{0, xlhpHasConflictHorizon | xlhpHasRedirections, 0xf9, 0x02, 0, 0}), 761, true},
-		{"vacuum scan with horizon", mk(xlogHeap2PruneVacuumScan, []byte{0, xlhpHasConflictHorizon, 10, 0, 0, 0}), 10, true},
-		{"cleanup without horizon", mk(xlogHeap2PruneVacuumClean, []byte{0, xlhpHasFreezePlans}), 0, false},
-		{"visible", mk(xlogHeap2Visible, []byte{7, 0, 0, 0, 1}), 7, true},
-		{"visible invalid horizon", mk(xlogHeap2Visible, []byte{0, 0, 0, 0, 3}), 0, false},
+		{"prune on access with horizon", mk(xlogHeap2PruneOnAccess, []byte{0, xlhpHasConflictHorizon | xlhpHasRedirections, 0xf9, 0x02, 0, 0}), 761, false, true},
+		{"prune on a catalog relation", mk(xlogHeap2PruneOnAccess, []byte{0, xlhpHasConflictHorizon | xlhpIsCatalogRel, 9, 0, 0, 0}), 9, true, true},
+		{"vacuum scan with horizon", mk(xlogHeap2PruneVacuumScan, []byte{0, xlhpHasConflictHorizon, 10, 0, 0, 0}), 10, false, true},
+		{"cleanup without horizon", mk(xlogHeap2PruneVacuumClean, []byte{0, xlhpHasFreezePlans}), 0, false, false},
+		{"visible", mk(xlogHeap2Visible, []byte{7, 0, 0, 0, 1}), 7, false, true},
+		{"visible on a catalog relation", mk(xlogHeap2Visible, []byte{7, 0, 0, 0, 1 | xlogVisibilitymapXLogCatalogRel}), 7, true, true},
+		{"visible invalid horizon", mk(xlogHeap2Visible, []byte{0, 0, 0, 0, 3}), 0, false, false},
+		{"btree delete on a catalog index", mkB(xlogBtreeDelete, []byte{12, 0, 0, 0, 1, 0, 0, 0, 1}), 12, true, true},
+		{"btree vacuum is no conflict", mkB(xlogBtreeVacuum, []byte{1, 0, 0, 0}), 0, false, false},
 	}
 	for _, c := range cases {
-		h, db, ok := SnapshotConflictOf(c.rec)
-		if ok != c.ok || h != c.horizon || (ok && db != 16386) {
-			t.Errorf("%s: got (%d, %d, %v), want (%d, 16386, %v)", c.name, h, db, ok, c.horizon, c.ok)
+		h, db, isCat, ok := SnapshotConflictOf(c.rec)
+		if ok != c.ok || h != c.horizon || isCat != c.isCatalog || (ok && db != 16386) {
+			t.Errorf("%s: got (%d, %d, %v, %v), want (%d, 16386, %v, %v)", c.name, h, db, isCat, ok, c.horizon, c.isCatalog, c.ok)
 		}
 	}
 }

@@ -42,3 +42,58 @@ func TestSlotsCheckStartupRequirements(t *testing.T) {
 		}
 	}
 }
+
+// TestSlotsHorizonConflictsAndInvalidate pins RS_INVAL_HORIZON (slot.c
+// DetermineSlotInvalidationCause), M0149-0039: only valid logical slots of
+// the record's database (or any, for a shared catalog) whose catalog_xmin the
+// horizon passes conflict; an active one is not marked until released; the
+// cause survives as rows_removed in the state file.
+func TestSlotsHorizonConflictsAndInvalidate(t *testing.T) {
+	dir := t.TempDir()
+	s, err := OpenSlots(dir)
+	if err != nil {
+		t.Fatalf("OpenSlots: %v", err)
+	}
+	for _, n := range []string{"a", "b", "c"} {
+		if _, err := s.CreateLogical(n, "test_decoding", 16384, 100); err != nil {
+			t.Fatalf("CreateLogical: %v", err)
+		}
+	}
+	_ = s.AdvanceCatalogXmin("a", 700)
+	_ = s.AdvanceCatalogXmin("b", 800)
+	_ = s.AdvanceCatalogXmin("c", 700)
+	s.m["c"].DatabaseOID = 5
+	got := s.HorizonConflicts(16384, 750)
+	if len(got) != 1 || got[0].Name != "a" {
+		t.Fatalf("HorizonConflicts(16384, 750) = %v, want [a]", got)
+	}
+	if got := s.HorizonConflicts(0, 750); len(got) != 2 {
+		t.Fatalf("HorizonConflicts(shared, 750) = %d slots, want 2 (a, c)", len(got))
+	}
+	s.m["a"].ActivePID = 42
+	if done, _ := s.InvalidateHorizon("a"); done {
+		t.Fatalf("an active slot was invalidated")
+	}
+	s.m["a"].ActivePID = 0
+	if done, err := s.InvalidateHorizon("a"); !done || err != nil {
+		t.Fatalf("InvalidateHorizon(a) = %v, %v", done, err)
+	}
+	if _, err := s.Copy("a", "a_copy", true, ""); err == nil || err.Error() != `cannot copy invalidated replication slot "a"` {
+		t.Fatalf("Copy(invalidated) err = %v", err)
+	}
+	cp, err := s.Copy("b", "b_copy", true, "")
+	if err != nil || cp.CatalogXmin != 800 || cp.RestartLSN != 100 || cp.Plugin != "test_decoding" {
+		t.Fatalf("Copy(b) = %+v, %v", cp, err)
+	}
+	if _, err := s.Copy("b", "b_phys", false, ""); err == nil {
+		t.Fatalf("copying a logical slot as physical succeeded")
+	}
+	re, err := OpenSlots(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	a, _ := re.Get("a")
+	if !a.Invalidated || a.InvalidationCause != SlotInvalidationCauseHorizon {
+		t.Fatalf("after restart a = invalidated %v cause %q, want rows_removed", a.Invalidated, a.InvalidationCause)
+	}
+}

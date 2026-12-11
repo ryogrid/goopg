@@ -166,6 +166,8 @@ func (e *SlotInvalidatedError) Is(target error) bool { return target == ErrSlotI
 const (
 	slotInvalidationCause     = "wal_removed"
 	SlotInvalidationCauseIdle = "idle_timeout"
+	// SlotInvalidationCauseHorizon is RS_INVAL_HORIZON's name. M0149-0039.
+	SlotInvalidationCauseHorizon = "rows_removed"
 )
 
 // causeOf is the slot's invalidation cause name (wal_removed for a slot
@@ -399,6 +401,73 @@ func (s *Slots) CreateLogical(name, plugin string, dbOID uint32, startLSN uint64
 		return nil, err
 	}
 	s.m[name] = slot
+	out := *slot
+	return &out, nil
+}
+
+// CopySlotError is one of copy_replication_slot's refusals (slotfuncs.c),
+// with its SQLSTATE. M0149-0039.
+type CopySlotError struct {
+	Code, Msg, Hint string
+}
+
+func (e *CopySlotError) Error() string { return e.Msg }
+
+// Copy is copy_replication_slot (slotfuncs.c) for a persistent copy: dst is
+// created with src's kind, restart_lsn, confirmed_flush, xmin and
+// catalog_xmin (and, for a logical slot, its database and plugin, or plugin
+// when non-empty). The source must exist, be of the requested kind
+// (logical), reserve WAL, be valid, and, if logical, have a confirmed flush
+// position. M0149-0039.
+func (s *Slots) Copy(src, dst string, logical bool, plugin string) (*Slot, error) {
+	if !validSlotName(dst) {
+		return nil, ErrSlotInvalidName
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	from, ok := s.m[src]
+	if !ok {
+		return nil, &CopySlotError{Code: "42704", Msg: fmt.Sprintf("replication slot \"%s\" does not exist", src)}
+	}
+	if isLogical := from.Kind == SlotLogical; isLogical != logical {
+		msg := fmt.Sprintf("cannot copy logical replication slot \"%s\" as a physical replication slot", src)
+		if !isLogical {
+			msg = fmt.Sprintf("cannot copy physical replication slot \"%s\" as a logical replication slot", src)
+		}
+		return nil, &CopySlotError{Code: "0A000", Msg: msg}
+	}
+	if from.RestartLSN == 0 {
+		return nil, &CopySlotError{Code: "55000", Msg: "cannot copy a replication slot that doesn't reserve WAL"}
+	}
+	if from.Invalidated {
+		return nil, &CopySlotError{Code: "55000", Msg: fmt.Sprintf("cannot copy invalidated replication slot \"%s\"", src)}
+	}
+	if logical && from.ConfirmedFlushLSN == 0 {
+		return nil, &CopySlotError{Code: "0A000",
+			Msg:  fmt.Sprintf("cannot copy unfinished logical replication slot \"%s\"", src),
+			Hint: "Retry when the source replication slot's confirmed_flush_lsn is valid."}
+	}
+	if _, exists := s.m[dst]; exists {
+		return nil, slotExistsError(dst)
+	}
+	slot := &Slot{
+		Name:              dst,
+		Kind:              from.Kind,
+		RestartLSN:        from.RestartLSN,
+		ConfirmedFlushLSN: from.ConfirmedFlushLSN,
+		Xmin:              from.Xmin,
+		CatalogXmin:       from.CatalogXmin,
+		Plugin:            from.Plugin,
+		DatabaseOID:       from.DatabaseOID,
+		InactiveSince:     slotsNow(),
+	}
+	if logical && plugin != "" {
+		slot.Plugin = plugin
+	}
+	if err := s.writeSlotLocked(slot); err != nil {
+		return nil, err
+	}
+	s.m[dst] = slot
 	out := *slot
 	return &out, nil
 }
@@ -892,6 +961,56 @@ func (s *Slots) InvalidateIdle(timeoutSec int64, force bool, now time.Time) ([]I
 	}
 	sort.Slice(invalidated, func(i, j int) bool { return invalidated[i].Name < invalidated[j].Name })
 	return invalidated, nil
+}
+
+// HorizonConflicts is DetermineSlotInvalidationCause's RS_INVAL_HORIZON test
+// for every slot: the valid logical slots of database dbOid (0 = a shared
+// relation, which conflicts with every database) whose xmin or catalog_xmin
+// precedes or equals horizon. It returns copies; the caller terminates an
+// active slot's process before InvalidateHorizon marks it. M0149-0039.
+func (s *Slots) HorizonConflicts(dbOid, horizon uint32) []Slot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []Slot
+	for _, slot := range s.m {
+		if slot.Invalidated || slot.Kind != SlotLogical || (dbOid != 0 && slot.DatabaseOID != dbOid) {
+			continue
+		}
+		if (slot.Xmin != 0 && xidPrecedesOrEquals(uint32(slot.Xmin), horizon)) ||
+			(slot.CatalogXmin != 0 && xidPrecedesOrEquals(uint32(slot.CatalogXmin), horizon)) {
+			out = append(out, *slot)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// InvalidateHorizon marks an inactive slot invalidated by RS_INVAL_HORIZON
+// and saves it (InvalidatePossiblyObsoleteSlot's active_pid == 0 arm). It
+// reports false when the slot is gone, already invalid, or in use again.
+// M0149-0039.
+func (s *Slots) InvalidateHorizon(name string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slot, ok := s.m[name]
+	if !ok || slot.Invalidated || slot.ActivePID != 0 {
+		return false, nil
+	}
+	slot.Invalidated, slot.InvalidationCause = true, SlotInvalidationCauseHorizon
+	if err := s.writeSlotLocked(slot); err != nil {
+		slot.Invalidated, slot.InvalidationCause = false, ""
+		return false, err
+	}
+	return true, nil
+}
+
+// xidPrecedesOrEquals is TransactionIdPrecedesOrEquals: modulo-2^32
+// comparison for normal xids.
+func xidPrecedesOrEquals(a, b uint32) bool {
+	if a < 3 || b < 3 {
+		return a <= b
+	}
+	return int32(a-b) <= 0
 }
 
 // InvalidatedSlot is a slot that InvalidateWALRemoved has just invalidated,

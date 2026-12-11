@@ -348,3 +348,66 @@ func evalPgReplicationSlotAdvance(x *optimizer.FuncCall, slot SlotView, ctx *Con
 	}
 	return NewStringDatum(fmt.Sprintf("(%s,%s)", name, formatPgLSN(end))), nil
 }
+
+// evalPgCopyReplicationSlot implements copy_replication_slot (slotfuncs.c):
+//
+//	pg_copy_logical_replication_slot(src name, dst name
+//	    [, temporary boolean [, plugin name]]) → record (slot_name, lsn)
+//	pg_copy_physical_replication_slot(src name, dst name
+//	    [, temporary boolean]) → record (slot_name, lsn)
+//
+// The copy starts at the source's restart_lsn and keeps its xmins and
+// confirmed flush position. A temporary copy is refused, as for the create
+// functions (goopg has no session-owned slots). M0149-0039.
+func evalPgCopyReplicationSlot(x *optimizer.FuncCall, slot SlotView, ctx *Context, logical bool) (Datum, error) {
+	if len(x.Args) < 2 {
+		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "copy of a replication slot requires a source and a destination name"}
+	}
+	if ctx.ReplSlots == nil {
+		return Datum{}, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "replication slots are not configured on this server"}
+	}
+	srcD, err := evalExprSlot(x.Args[0], slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	dstD, err := evalExprSlot(x.Args[1], slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	if srcD.IsNull() || dstD.IsNull() {
+		return NullDatum, nil // STRICT
+	}
+	temporary, err := replSlotBoolArg(x, 2, false, slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	plugin := ""
+	if logical && len(x.Args) > 3 {
+		pd, err := evalExprSlot(x.Args[3], slot, ctx)
+		if err != nil {
+			return Datum{}, err
+		}
+		if pd.IsNull() {
+			return NullDatum, nil
+		}
+		plugin = pd.StringValue()
+	}
+	repSlot, err := ctx.ReplSlots.Copy(srcD.StringValue(), dstD.StringValue(), logical, plugin)
+	if err != nil {
+		var ce *xlog.CopySlotError
+		if errors.As(err, &ce) {
+			return Datum{}, &ExecError{Code: ce.Code, Message: ce.Msg, Hint: ce.Hint}
+		}
+		return Datum{}, replSlotExecError(err, x.Pos(), "")
+	}
+	if temporary {
+		// Checked after the source, as PG reads the argument only once the
+		// source passed its checks; the copy is not kept.
+		_ = ctx.ReplSlots.Drop(repSlot.Name)
+		return Datum{}, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "temporary replication slots are not supported"}
+	}
+	if logical {
+		DropReplSlotStats(repSlot.Name)
+	}
+	return NewStringDatum(fmt.Sprintf("(%s,%X/%X)", repSlot.Name, uint32(repSlot.RestartLSN>>32), uint32(repSlot.RestartLSN))), nil
+}

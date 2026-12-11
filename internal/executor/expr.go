@@ -18146,7 +18146,10 @@ case "pg_char_to_encoding":
 	// snapshot rendered in xmin:xmax:xip,... form. Mirrors pg_current_snapshot
 	// (xid8funcs.c), reading ctx.Snap directly rather than the procarray (v0
 	// has no separate GetActiveSnapshot() call). M0134-0080 (pg_proc OID 2944).
-	case "txid_current_snapshot":
+	// pg_current_snapshot() is the PG 13+ name of the same function
+	// (xid8funcs.c pg_current_snapshot; txid_current_snapshot is its alias).
+	// M0149-0039.
+	case "txid_current_snapshot", "pg_current_snapshot":
 		xmin := uint64(ctx.Snap.Xmin)
 		xmax := uint64(ctx.Snap.Xmax)
 		var xips []uint64
@@ -18162,7 +18165,7 @@ case "pg_char_to_encoding":
 	// txid_snapshot_xmin(pg_snapshot) / txid_snapshot_xmax(pg_snapshot) → xid8.
 	// Mirrors pg_snapshot_xmin/pg_snapshot_xmax (xid8funcs.c). M0134-0080
 	// (pg_proc OID 2945/2946).
-	case "txid_snapshot_xmin", "txid_snapshot_xmax":
+	case "txid_snapshot_xmin", "txid_snapshot_xmax", "pg_snapshot_xmin", "pg_snapshot_xmax":
 		if len(x.Args) != 1 {
 			return NullDatum, nil
 		}
@@ -18175,14 +18178,14 @@ case "pg_char_to_encoding":
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
 				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", argD.StringValue())}
 		}
-		if name == "txid_snapshot_xmin" {
+		if name == "txid_snapshot_xmin" || name == "pg_snapshot_xmin" {
 			return Datum{Kind: KindInt, Int: int64(xmin)}, nil
 		}
 		return Datum{Kind: KindInt, Int: int64(xmax)}, nil
 	// txid_visible_in_snapshot(xid8, pg_snapshot) → bool. Mirrors
 	// pg_visible_in_snapshot/is_visible_fxid (xid8funcs.c). M0134-0080
 	// (pg_proc OID 2948).
-	case "txid_visible_in_snapshot":
+	case "txid_visible_in_snapshot", "pg_visible_in_snapshot":
 		if len(x.Args) != 2 {
 			return NullDatum, nil
 		}
@@ -18389,6 +18392,8 @@ case "pg_char_to_encoding":
 		return NewBytesDatum(buf), nil
 	case "pg_create_logical_replication_slot":
 		return evalPgCreateLogicalReplicationSlot(x, slot, ctx)
+	case "pg_copy_logical_replication_slot", "pg_copy_physical_replication_slot":
+		return evalPgCopyReplicationSlot(x, slot, ctx, name == "pg_copy_logical_replication_slot")
 	// pg_logical_emit_message(transactional, prefix, message[, flush]) —
 	// LogLogicalMessage. See expr_logicalmsg.go.
 	case "pg_logical_emit_message":

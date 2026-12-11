@@ -65,7 +65,8 @@ type StreamReplayer struct {
 	// standbyLocks: hot-standby AccessExclusiveLock replay (M0149-0031a).
 	standbyLocks StandbyLockHooks
 	// onSnapshotConflict: ResolveRecoveryConflictWithSnapshot (M0149-0031a).
-	onSnapshotConflict func(ctx context.Context, horizon, dbOid uint32)
+	// isCatalog is the record's isCatalogRel (M0149-0039).
+	onSnapshotConflict func(ctx context.Context, horizon, dbOid uint32, isCatalog bool)
 	// onCleanupLock: LockBufferForCleanup's wait in hot standby
 	// (ResolveRecoveryConflictWithBufferPin, M0149-0031c).
 	onCleanupLock func(ctx context.Context, tag storage.BufferTag)
@@ -204,7 +205,7 @@ func (sr *StreamReplayer) SetStandbyLockHooks(h StandbyLockHooks) {
 // SetSnapshotConflictHook installs fn, called before a record carrying a
 // snapshotConflictHorizon is applied (SnapshotConflictOf); it returns once
 // no standby backend's snapshot conflicts with the horizon any longer.
-func (sr *StreamReplayer) SetSnapshotConflictHook(fn func(ctx context.Context, horizon, dbOid uint32)) {
+func (sr *StreamReplayer) SetSnapshotConflictHook(fn func(ctx context.Context, horizon, dbOid uint32, isCatalog bool)) {
 	sr.onSnapshotConflict = fn
 }
 
@@ -380,8 +381,8 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 		sr.dropReplayedRelBuffers(rec)
 		sr.acquireStandbyLocks(ctx, rec)
 		if sr.onSnapshotConflict != nil {
-			if horizon, db, ok := SnapshotConflictOf(rec); ok {
-				sr.onSnapshotConflict(ctx, horizon, db)
+			if horizon, db, isCatalog, ok := SnapshotConflictOf(rec); ok {
+				sr.onSnapshotConflict(ctx, horizon, db, isCatalog)
 			}
 		}
 		// heap_xlog_prune_freeze resolves the snapshot conflict first, then
@@ -541,40 +542,61 @@ func replayedSubxacts(rec Record) []storage.TransactionID {
 	return out
 }
 
-// SnapshotConflictOf returns the snapshotConflictHorizon a heap redo routine
-// hands ResolveRecoveryConflictWithSnapshot before it applies rec, and the
-// database of the relation it touches: XLOG_HEAP2_PRUNE_* with
-// XLHP_HAS_CONFLICT_HORIZON (heap_xlog_prune_freeze) and XLOG_HEAP2_VISIBLE
-// (heap_xlog_visible). ok is false for other records and for an invalid
-// horizon (no conflict). M0149-0031a.
-func SnapshotConflictOf(rec Record) (horizon, dbOid uint32, ok bool) {
+// SnapshotConflictOf returns the snapshotConflictHorizon a redo routine hands
+// ResolveRecoveryConflictWithSnapshot before it applies rec, the database of
+// the relation it touches, and the record's isCatalogRel (a catalog or
+// user_catalog_table relation, whose conflicts also invalidate logical slots):
+// XLOG_HEAP2_PRUNE_* with XLHP_HAS_CONFLICT_HORIZON (heap_xlog_prune_freeze),
+// XLOG_HEAP2_VISIBLE (heap_xlog_visible) and XLOG_BTREE_DELETE
+// (btree_xlog_delete). ok is false for other records and for an invalid
+// horizon (no conflict). M0149-0031a; isCatalogRel and btree delete
+// M0149-0039.
+func SnapshotConflictOf(rec Record) (horizon, dbOid uint32, isCatalog, ok bool) {
 	x := rec.XLog
-	if x == nil || x.Header.Rmid != RmgrHeap2 {
-		return 0, 0, false
+	if x == nil {
+		return 0, 0, false, false
 	}
 	le := binary.LittleEndian
-	switch x.Header.Info & XLRRmgrInfoMask & xlogHeapOpMask {
-	case xlogHeap2PruneOnAccess, xlogHeap2PruneVacuumScan, xlogHeap2PruneVacuumClean:
-		if len(x.MainData) < sizeOfXLogHeapPruneData+4 || x.MainData[1]&xlhpHasConflictHorizon == 0 {
-			return 0, 0, false
+	switch x.Header.Rmid {
+	case RmgrHeap2:
+		switch x.Header.Info & XLRRmgrInfoMask & xlogHeapOpMask {
+		case xlogHeap2PruneOnAccess, xlogHeap2PruneVacuumScan, xlogHeap2PruneVacuumClean:
+			if len(x.MainData) < sizeOfXLogHeapPruneData+4 || x.MainData[1]&xlhpHasConflictHorizon == 0 {
+				return 0, 0, false, false
+			}
+			horizon = le.Uint32(x.MainData[sizeOfXLogHeapPruneData:])
+			isCatalog = x.MainData[1]&xlhpIsCatalogRel != 0
+		case xlogHeap2Visible:
+			if len(x.MainData) < 4 {
+				return 0, 0, false, false
+			}
+			horizon = le.Uint32(x.MainData)
+			isCatalog = len(x.MainData) > 4 && x.MainData[4]&xlogVisibilitymapXLogCatalogRel != 0
+		default:
+			return 0, 0, false, false
 		}
-		horizon = le.Uint32(x.MainData[sizeOfXLogHeapPruneData:])
-	case xlogHeap2Visible:
-		if len(x.MainData) < 4 {
-			return 0, 0, false
+	case RmgrBtree:
+		if x.Header.Info&XLRRmgrInfoMask != xlogBtreeDelete {
+			return 0, 0, false, false
+		}
+		// xl_btree_delete: snapshotConflictHorizon(4) ndeleted(2)
+		// nupdated(2) isCatalogRel(1).
+		if len(x.MainData) < 9 {
+			return 0, 0, false, false
 		}
 		horizon = le.Uint32(x.MainData)
+		isCatalog = x.MainData[8] != 0
 	default:
-		return 0, 0, false
+		return 0, 0, false, false
 	}
 	if horizon == 0 {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
 	b, found := xlogBlockRefByID(x, 0)
 	if !found {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
-	return horizon, b.Rel.DBOid, true
+	return horizon, b.Rel.DBOid, isCatalog, true
 }
 
 // CleanupLockOf returns the page a record's redo reads with a cleanup lock

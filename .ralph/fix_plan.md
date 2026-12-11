@@ -17168,6 +17168,24 @@ verify each at HEAD when the task starts.
     - RefreshCatalogAfterReplay now reloads publications too, and prunes the dropped ones \(reloadUserPublicationsFromHeapMode\).
     - Movement: tap 035 sections through "subscribe on the standby": goopg\-standby pairings 0 rows → PASS; 4/4 pairings.
     - Next: scenario 1, vacuum full on pg\_class with hot\_standby\_feedback off. It needs invalidation\_reason rows\_removed, confl\_active\_logicalslot, pg\_stat\_replication\_slots, the injection point skip\-log\-running\-xacts, ALTER\_REPLICATION\_SLOT and pg\_copy\_logical\_replication\_slot errors.
+  - 2026\-12\-11 slice 3 LANDED \(scenario 1 on a goopg standby\):
+    - pg\_current\_snapshot\(\) / pg\_snapshot\_xmin/xmax\(\) / pg\_visible\_in\_snapshot\(\) exist \(the txid\_\* implementations; result types pg\_snapshot / xid8\).
+    - SnapshotConflictOf reports isCatalogRel \(XLHP\_IS\_CATALOG\_REL, VISIBILITYMAP\_XLOG\_CATALOG\_REL\) and covers XLOG\_BTREE\_DELETE.
+    - On a standby at wal\_level logical, a catalog conflict runs InvalidateObsoleteReplicationSlots\(RS\_INVAL\_HORIZON\): postmaster invalidateHorizonSlots.
+      - An active slot's walsender is told "terminating process N to release replication slot" and gets PROCSIG\_RECOVERY\_CONFLICT\_LOGICALSLOT, which counts confl\_active\_logicalslot.
+      - Then the slot is marked rows\_removed \(RS\_INVAL\_HORIZON = 2 in the state file\) and "invalidating obsolete replication slot" is logged.
+    - ALTER\_REPLICATION\_SLOT refuses an invalidated slot. pg\_copy\_logical/physical\_replication\_slot implemented \(Slots.Copy, copy\_replication\_slot's checks\).
+    - Movement: tap 035 scenario 1: pg18\-primary\-goopg\-standby PASS through "invalidated slots stay invalidated across a restart"; all\-pg18 reference PASS.
+    - Both goopg\-primary pairings fail at scenario 1: a goopg primary writes no catalog snapshot\-conflict record for VACUUM FULL pg\_class \(M0149\-0039a\).
+    - Next: M0149\-0039a.
+- [ ] **M0149-0039a — a goopg primary writes the catalog snapshot\-conflict records PG does: PRUNE\_ON\_ACCESS with isCatalogRel on catalog heaps**
+  Kind: impl
+  Parent: M0149-0039
+  - 035 scenario 1 on a goopg primary \(either standby\): CREATE TABLE / DROP TABLE, then VACUUM FULL pg\_class with hot\_standby\_feedback off. The standby never invalidates its logical slots.
+  - Measured 2026\-12\-11 with pg\_waldump on the same SQL:
+    - PG 18.3 writes Heap2 PRUNE\_ON\_ACCESS "snapshotConflictHorizon: 753, isCatalogRel: T" while VACUUM FULL scans the catalog heaps \(heap\_page\_prune\_opt\).
+    - goopg writes no prune, visible or btree\-delete record at all. VACUUM FULL pg\_class does not touch the pg\_class heap, and goopg's prune records never set XLHP\_IS\_CATALOG\_REL \(pg\_assembled\_emit.go\).
+  - Resume point: set XLHP\_IS\_CATALOG\_REL / VISIBILITYMAP\_XLOG\_CATALOG\_REL for catalog relations \(RelationIsAccessibleInLogicalDecoding: catalog OIDs, user\_catalog\_table\) in goopg's prune / visible emitters. Then make VACUUM \(FULL\) of a catalog prune its heap, with the dead pg\_class / pg\_attribute rows DROP TABLE leaves.
 - [x] **M0149-0040 — port subscription/t/003_constraints.pl**
   Kind: impl
   Parent: none

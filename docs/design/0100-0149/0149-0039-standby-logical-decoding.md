@@ -48,7 +48,40 @@ PG nodes use the test-module toolchain (`tmp/pg183-inj`: test_decoding, injectio
   - This works for both goopg and PG primaries: the standby reads the `pg_publication` rows either one wrote.
 - **Subscriber node.** It has the standby's flavor in each pairing.
 
+## Slice 3 (2026-12-11): scenario 1 on a goopg standby: invalidating logical slots on a catalog conflict
+
+- **Snapshot functions.** `pg_current_snapshot()`, `pg_snapshot_xmin/xmax()` and `pg_visible_in_snapshot()` are the
+  existing `txid_*` implementations under their PG 13+ names. The result types are `pg_snapshot` and `xid8`.
+- **isCatalogRel.**
+  - `xlog.SnapshotConflictOf` returns the record's isCatalogRel: `XLHP_IS_CATALOG_REL` on the prune records and
+    `VISIBILITYMAP_XLOG_CATALOG_REL` on `XLOG_HEAP2_VISIBLE`.
+  - It also covers `XLOG_BTREE_DELETE`, whose redo resolves a snapshot conflict too.
+  - The replayer hook passes the flag to `postmaster.ResolveRecoveryConflictWithSnapshot`.
+- **RS_INVAL_HORIZON.** At `wal_level = logical`, a catalog conflict runs `invalidateHorizonSlots`. This is
+  `InvalidateObsoleteReplicationSlots(RS_INVAL_HORIZON)` as the startup process runs it.
+  - `Slots.HorizonConflicts` lists the valid logical slots of the record's database whose xmin or catalog_xmin the
+    horizon passes. Database 0 is a shared catalog and matches every database.
+  - For an active slot, it logs "terminating process N to release replication slot …" and signals the slot's
+    walsender with `PROCSIG_RECOVERY_CONFLICT_LOGICALSLOT`. The session ends with "terminating connection due to
+    conflict with recovery" and counts `confl_active_logicalslot`.
+  - Once the slot is free, `Slots.InvalidateHorizon` marks it `rows_removed`, saved as `RS_INVAL_HORIZON` = 2 in the
+    state file, and logs "invalidating obsolete replication slot …" with PG's DETAIL "The slot conflicted with xid
+    horizon N."
+- **Using an invalidated slot.**
+  - `ALTER_REPLICATION_SLOT` refuses an invalidated slot with the error and DETAIL of
+    `ReplicationSlotAcquire(error_if_invalid)`.
+  - `pg_copy_logical_replication_slot` / `pg_copy_physical_replication_slot` are implemented: `Slots.Copy` applies
+    `copy_replication_slot`'s checks and messages, then clones the source's positions and xmins.
+- **Movement.** Scenario 1 passes on PG 18.3 primary → goopg standby, and on the all-PG reference.
+- **Goopg primaries (M0149-0039a).** Both goopg-primary pairings stop at scenario 1. PG's `VACUUM FULL pg_class`
+  writes `PRUNE_ON_ACCESS … isCatalogRel: T` while it scans the catalog heaps. A goopg primary writes no prune record
+  for its catalog heaps, so no standby, goopg or PG, sees a conflict.
+
 ## Not yet (ledger)
+
+- **Other conflict records.** Hash, GiST and SP-GiST delete records, and `XLOG_BTREE_REUSE_PAGE`, do not yet resolve
+  snapshot conflicts or invalidate slots.
+- **Temporary copies.** A temporary slot copy is refused, as temporary slots are.
 
 - **Publications outside the default database.** The publication refresh, like the startup reload, reads only the
   default database's `pg_publication`.

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
@@ -24,7 +25,11 @@ import (
 //     primary's changes through SQL and pg_recvlogical, and refuse another
 //     database;
 //   - a subscriber subscribes to the standby with a publication created on
-//     the primary and receives the primary's inserts.
+//     the primary and receives the primary's inserts;
+//   - scenario 1: VACUUM FULL pg_class with hot_standby_feedback off
+//     invalidates the standby's logical slots (rows_removed), and an
+//     invalidated slot cannot be used, altered or copied. The goopg-primary
+//     pairings fail here until M0149-0039a.
 //
 // Pairings: all-goopg, a PG 18.3 primary with a goopg standby, a goopg
 // primary with a PG 18.3 standby, and all-PG 18.3 as the port's own
@@ -244,6 +249,236 @@ COMMIT`
 	// We do not need the subscription and the subscriber anymore
 	subscriber.SafePSQL("postgres", `DROP SUBSCRIPTION tap_sub`)
 	subscriber.Stop(tapnode.StopFast)
+
+	// Create the injection_points extension
+	primary.SafePSQL("testdb", `CREATE EXTENSION injection_points;`)
+
+	h := &h035{t: t, repo: repo, primary: primary, standby: standby}
+
+	// Recovery conflict: Invalidate conflicting slots, including in-use
+	// slots. Scenario 1: hot_standby_feedback off and vacuum FULL.
+	//
+	// In passing, ensure that replication slot stats are not removed when
+	// the active slot is invalidated, and check that an error occurs when
+	// attempting to alter the invalid slot.
+	h.reactiveSlotsChangeHFSAndWaitForXmins("behaves_ok_", "vacuum_full_", false, true)
+	logStart := standby.LogSize()
+
+	// Ensure that replication slot stats are not empty before triggering
+	// the conflict.
+	primary.SafePSQL("testdb", `INSERT INTO decoding_test(x,y) SELECT 100,'100';`)
+	if !standby.PollQueryUntil("testdb",
+		`SELECT total_txns > 0 FROM pg_stat_replication_slots WHERE slot_name = 'vacuum_full_activeslot'`, "t") {
+		t.Fatalf("replication slot stats of vacuum_full_activeslot not updated")
+	}
+
+	// This should trigger the conflict
+	h.waitUntilVacuumCanRemove("full", `CREATE TABLE conflict_test(x integer, y text);
+								 DROP TABLE conflict_test;`, "pg_class")
+
+	// Check invalidation in the logfile and in pg_stat_database_conflicts
+	h.checkForInvalidation("vacuum_full_", logStart, "with vacuum FULL on pg_class")
+
+	// Verify reason for conflict is 'rows_removed' in pg_replication_slots
+	h.checkSlotsConflictReason("vacuum_full_", "rows_removed")
+
+	// Attempting to alter an invalidated slot should result in an error
+	_, stderr, _ := standby.PSQLConnstr(standby.ConnStr()+" replication=database",
+		`ALTER_REPLICATION_SLOT vacuum_full_inactiveslot (failover);`, false)
+	if !strings.Contains(stderr, `ERROR:  can no longer access replication slot "vacuum_full_inactiveslot"`) ||
+		!strings.Contains(stderr, `DETAIL:  This replication slot has been invalidated due to "rows_removed".`) {
+		t.Errorf("invalidated slot cannot be altered: stderr %q", stderr)
+	}
+
+	// Ensure that replication slot stats are not removed after invalidation.
+	if got := standby.SafePSQL("testdb",
+		`SELECT total_txns > 0 FROM pg_stat_replication_slots WHERE slot_name = 'vacuum_full_activeslot'`); got != "t" {
+		t.Errorf("replication slot stats not removed after invalidation: got %q", got)
+	}
+
+	// We are not able to read from the slot as it has been invalidated
+	h.makeSlotActive("vacuum_full_", false)
+	h.checkPgRecvlogicalStderr(`can no longer access replication slot "vacuum_full_activeslot"`)
+
+	// Attempt to copy an invalidated logical replication slot
+	_, stderr, _ = standby.PSQLConnstr(standby.ConnStr()+" replication=database",
+		`select pg_copy_logical_replication_slot('vacuum_full_inactiveslot', 'vacuum_full_inactiveslot_copy');`, false)
+	if !strings.Contains(stderr, `ERROR:  cannot copy invalidated replication slot "vacuum_full_inactiveslot"`) {
+		t.Errorf("invalidated slot cannot be copied: stderr %q", stderr)
+	}
+
+	// Set hot_standby_feedback to on
+	h.changeHotStandbyFeedbackAndWaitForXmins(true, true)
+
+	// Verify that invalidated logical slots stay invalidated across a
+	// restart.
+	standby.Restart()
+	h.checkSlotsConflictReason("vacuum_full_", "rows_removed")
+}
+
+// h035 carries 035's shared state for its helper subs.
+type h035 struct {
+	t                *testing.T
+	repo             string
+	primary, standby *tapnode.Node
+	// recv is make_slot_active's pg_recvlogical: its process and stderr.
+	recv       *exec.Cmd
+	recvStderr *strings.Builder
+	recvDone   chan error
+}
+
+// waitForXmins is 035's wait_for_xmins(node, slot, check_expr).
+func (h *h035) waitForXmins(node *tapnode.Node, slot, checkExpr string) {
+	h.t.Helper()
+	if !node.PollQueryUntil("postgres", "SELECT "+checkExpr+" FROM pg_catalog.pg_replication_slots WHERE slot_name = '"+slot+"';", "t") {
+		got, _, _ := node.PSQLExit("postgres", "SELECT xmin, catalog_xmin FROM pg_catalog.pg_replication_slots WHERE slot_name = '"+slot+"'")
+		h.t.Fatalf("Timed out waiting for slot xmins to advance (%s); xmin|catalog_xmin = %q", checkExpr, got)
+	}
+}
+
+// dropLogicalSlots is 035's drop_logical_slots(prefix).
+func (h *h035) dropLogicalSlots(prefix string) {
+	_, _ = h.standby.PSQL("postgres", `SELECT pg_drop_replication_slot('`+prefix+`inactiveslot')`)
+	_, _ = h.standby.PSQL("postgres", `SELECT pg_drop_replication_slot('`+prefix+`activeslot')`)
+}
+
+// changeHotStandbyFeedbackAndWaitForXmins is 035's
+// change_hot_standby_feedback_and_wait_for_xmins(hsf, invalidated).
+func (h *h035) changeHotStandbyFeedbackAndWaitForXmins(hsf, invalidated bool) {
+	h.t.Helper()
+	v := "off"
+	if hsf {
+		v = "on"
+	}
+	h.standby.AppendConf("hot_standby_feedback = " + v)
+	h.standby.Reload()
+	const ps = "primary_physical"
+	switch {
+	case hsf && invalidated:
+		// With hot_standby_feedback on, xmin should advance, but
+		// catalog_xmin should still remain NULL since there is no logical
+		// slot.
+		h.waitForXmins(h.primary, ps, "xmin IS NOT NULL AND catalog_xmin IS NULL")
+	case hsf:
+		// With hot_standby_feedback on, xmin and catalog_xmin should advance.
+		h.waitForXmins(h.primary, ps, "xmin IS NOT NULL AND catalog_xmin IS NOT NULL")
+	default:
+		// Both should be NULL since hs_feedback is off
+		h.waitForXmins(h.primary, ps, "xmin IS NULL AND catalog_xmin IS NULL")
+	}
+}
+
+// makeSlotActive is 035's make_slot_active(node, prefix, wait): a
+// pg_recvlogical --start on the active slot, left running; with wait, until
+// the slot shows an active_pid.
+func (h *h035) makeSlotActive(prefix string, wait bool) {
+	h.t.Helper()
+	slot := prefix + "activeslot"
+	h.recv = exec.Command(filepath.Join(tapnode.BinDir(h.repo), "pg_recvlogical"),
+		"--dbname", h.standby.ConnStr()+" dbname=testdb", "--slot", slot,
+		"--option", "include-xids=0", "--option", "skip-empty-xacts=1",
+		"--file", "-", "--no-loop", "--start")
+	h.recvStderr = &strings.Builder{}
+	h.recv.Stderr = h.recvStderr
+	if err := h.recv.Start(); err != nil {
+		h.t.Fatalf("pg_recvlogical: %v", err)
+	}
+	cmd, done := h.recv, make(chan error, 1)
+	h.recvDone = done
+	go func() { done <- cmd.Wait() }()
+	h.t.Cleanup(func() { _ = cmd.Process.Kill() })
+	if wait && !h.standby.PollQueryUntil("testdb",
+		`SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '`+slot+`' AND active_pid IS NOT NULL)`, "t") {
+		h.t.Fatalf("slot never became active")
+	}
+}
+
+// checkPgRecvlogicalStderr is 035's check_pg_recvlogical_stderr(handle,
+// pattern): the pg_recvlogical client exits non-zero with pattern in stderr.
+func (h *h035) checkPgRecvlogicalStderr(pattern string) {
+	h.t.Helper()
+	var err error
+	select {
+	case err = <-h.recvDone:
+	case <-time.After(tapnode.TimeoutDefault()):
+		h.t.Fatalf("pg_recvlogical did not exit (want %q)", pattern)
+	}
+	if err == nil {
+		h.t.Errorf("pg_recvlogical exited non-zero: it exited 0")
+		return
+	}
+	if !strings.Contains(h.recvStderr.String(), pattern) {
+		h.t.Errorf("slot has been invalidated: pg_recvlogical stderr %q, want %q", h.recvStderr.String(), pattern)
+	}
+}
+
+// reactiveSlotsChangeHFSAndWaitForXmins is 035's
+// reactive_slots_change_hfs_and_wait_for_xmins(prev, prefix, hsf,
+// invalidated).
+func (h *h035) reactiveSlotsChangeHFSAndWaitForXmins(prev, prefix string, hsf, invalidated bool) {
+	h.t.Helper()
+	h.dropLogicalSlots(prev)
+	createLogicalSlots035(h.standby, h.primary, prefix)
+	h.changeHotStandbyFeedbackAndWaitForXmins(hsf, invalidated)
+	h.makeSlotActive(prefix, true)
+	// reset stat: easier to check for confl_active_logicalslot in
+	// pg_stat_database_conflicts
+	_, _ = h.standby.PSQL("testdb", `select pg_stat_reset();`)
+}
+
+// checkForInvalidation is 035's check_for_invalidation(prefix, log_start,
+// test_name).
+func (h *h035) checkForInvalidation(prefix string, logStart int64, name string) {
+	h.t.Helper()
+	for _, slot := range []string{prefix + "inactiveslot", prefix + "activeslot"} {
+		want := `invalidating obsolete replication slot "` + slot + `"`
+		deadline := time.Now().Add(tapnode.TimeoutDefault())
+		for !strings.Contains(h.standby.LogFrom(logStart), want) {
+			if time.Now().After(deadline) {
+				h.t.Errorf("%s slot invalidation is logged %s", slot, name)
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	// Verify that pg_stat_database_conflicts.confl_active_logicalslot has
+	// been updated
+	if !h.standby.PollQueryUntil("postgres",
+		"select (confl_active_logicalslot = 1) from pg_stat_database_conflicts where datname = 'testdb'", "t") {
+		h.t.Fatalf("Timed out waiting confl_active_logicalslot to be updated")
+	}
+}
+
+// checkSlotsConflictReason is 035's check_slots_conflict_reason(prefix,
+// reason).
+func (h *h035) checkSlotsConflictReason(prefix, reason string) {
+	h.t.Helper()
+	for _, slot := range []string{prefix + "activeslot", prefix + "inactiveslot"} {
+		if got := h.standby.SafePSQL("postgres",
+			`select invalidation_reason from pg_replication_slots where slot_name = '`+slot+`' and conflicting;`); got != reason {
+			h.t.Errorf("%s reason for conflict is %s: got %q", slot, reason, got)
+		}
+	}
+}
+
+// waitUntilVacuumCanRemove is 035's wait_until_vacuum_can_remove(vac_option,
+// sql, to_vac): with standby snapshots suppressed, run sql, wait for a newer
+// xmin horizon, VACUUM, and wait for the standby to replay it.
+func (h *h035) waitUntilVacuumCanRemove(vacOption, sql, toVac string) {
+	h.t.Helper()
+	// Note that from this point the checkpointer and bgwriter will skip
+	// writing xl_running_xacts record.
+	h.primary.SafePSQL("testdb", `SELECT injection_points_attach('skip-log-running-xacts', 'error');`)
+	xidHorizon := h.primary.SafePSQL("testdb", `select pg_snapshot_xmin(pg_current_snapshot());`)
+	h.primary.SafePSQL("testdb", sql)
+	if !h.primary.PollQueryUntil("testdb",
+		"SELECT (select pg_snapshot_xmin(pg_current_snapshot())::text::int - "+xidHorizon+") > 0", "t") {
+		h.t.Fatalf("new snapshot does not have a newer horizon")
+	}
+	h.primary.SafePSQL("testdb", `VACUUM `+vacOption+` verbose `+toVac+`;
+										  INSERT INTO flush_wal DEFAULT VALUES;`)
+	waitForReplayOf(h.t, h.primary, h.standby)
+	h.primary.SafePSQL("testdb", `SELECT injection_points_detach('skip-log-running-xacts');`)
 }
 
 // waitForStandbyPublisherCatchup is Cluster.pm's wait_for_catchup(appname) on

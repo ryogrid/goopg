@@ -647,6 +647,17 @@ func (s *Handler) replyAlterReplicationSlot(w *libpq.FrameWriter, args string) e
 		err := &xlog.SlotInUseError{Name: name, PID: slot.ActivePID}
 		return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
 	}
+	// ReplicationSlotAlter acquires the slot with error_if_invalid: an
+	// invalidated slot cannot be altered. M0149-0039.
+	if slot.Invalidated {
+		cause := slot.InvalidationCause
+		if cause == "" {
+			cause = "wal_removed"
+		}
+		inv := &xlog.SlotInvalidatedError{Name: name, Cause: cause}
+		return s.writeQueryError(w, replicationSlotErrCode(inv), inv.Error(),
+			libpq.ErrorField{Code: 'D', Value: inv.Detail()})
+	}
 	if opts.twoPhaseSet {
 		at := slot.ConfirmedFlushLSN
 		if err := s.cfg.Slots.SetTwoPhase(name, opts.twoPhase, at); err != nil {

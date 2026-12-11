@@ -736,6 +736,7 @@ const (
 	// aborted the startup process at pruneheap.c:1677, taking the postmaster
 	// with it; an assert-disabled build would instead have silently applied a
 	// truncate-only prune to slots that still had storage).
+	xlhpIsCatalogRel       uint8 = 1 << 1 // XLHP_IS_CATALOG_REL (snapshot conflicts invalidate logical slots)
 	xlhpCleanupLock        uint8 = 1 << 2 // XLHP_CLEANUP_LOCK
 	xlhpHasConflictHorizon uint8 = 1 << 3 // XLHP_HAS_CONFLICT_HORIZON (snapshot horizon in main data)
 	xlhpHasFreezePlans     uint8 = 1 << 4 // XLHP_HAS_FREEZE_PLANS

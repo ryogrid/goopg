@@ -1210,6 +1210,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	// hot_standby (PGC_POSTMASTER): off refuses every connection while the
 	// server is a standby (canAcceptConnections, CAC_NOTHOTSTANDBY).
 	cfg.HotStandbyDisabled = !boolGUC(registry, "hot_standby", true)
+	cfg.WalLevel = stringGUC(registry, "wal_level", "replica")
 	// RestoreSlotFromDisk (slot.c) refuses slots the configuration cannot
 	// honour while loading pg_replslot, before any startup work: a logical
 	// slot under wal_level < logical or, on a standby, hot_standby = off.
