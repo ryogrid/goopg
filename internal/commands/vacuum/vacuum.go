@@ -90,6 +90,15 @@ type VacuumOptions struct {
 	// relations so a concurrent session's older snapshot does not pin reclamation
 	// of temp-table rows it cannot see (horizons.spec, M0118-0009).
 	Horizon storage.TransactionID
+	// MaxDeadItemBytes is the dead-item store's budget, maintenance_work_mem
+	// (autovacuum_work_mem for autovacuum) in bytes; 0 = unlimited. When the
+	// store passes it mid-scan, FlushDeadItems runs the index and second heap
+	// passes on what was collected so far (lazy_scan_heap → lazy_vacuum) and
+	// the scan continues with an empty store. M0149-0033d.
+	MaxDeadItemBytes int64
+	FlushDeadItems   func(tids []storage.ItemPointer) error
+	// Progress, when non-nil, receives pg_stat_progress_vacuum updates.
+	Progress *Progress
 }
 
 // VacuumWithOptions is the full-featured Vacuum entry point. All optional
@@ -161,7 +170,30 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 	}
 	lastNonEmpty := storage.BlockNumber(0)
 	skipping := !opts.Aggressive
+	if p := opts.Progress; p != nil {
+		p.HeapBlksTotal.Store(int64(nBlocks))
+		p.MaxDeadTupleBytes.Store(opts.MaxDeadItemBytes)
+		p.setPhase(PhaseScanHeap)
+	}
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+		// lazy_scan_heap: when the dead-item store has outgrown its budget,
+		// vacuum the indexes and the heap for what it holds (lazy_vacuum)
+		// before reading the next block.
+		if opts.FlushDeadItems != nil && opts.MaxDeadItemBytes > 0 && len(stats.DeadTIDs) > 0 &&
+			deadItemsBytes(stats.DeadTIDs) > opts.MaxDeadItemBytes {
+			if err := opts.FlushDeadItems(stats.DeadTIDs); err != nil {
+				return stats, err
+			}
+			stats.DeadTIDs = nil
+			if p := opts.Progress; p != nil {
+				p.DeadTupleBytes.Store(0)
+				p.NumDeadItemIDs.Store(0)
+				p.setPhase(PhaseScanHeap)
+			}
+		}
+		if p := opts.Progress; p != nil {
+			p.HeapBlksScanned.Store(int64(blk))
+		}
 		// VM skip (upstream heap_vac_scan_next_block): a non-aggressive pass
 		// jumps all-visible blocks entirely — EXCEPT the final block, which
 		// upstream always scans for tail-truncation decisions
@@ -283,6 +315,10 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		for _, s := range deadItems {
 			stats.DeadTIDs = append(stats.DeadTIDs, storage.ItemPointer{Block: blk, Offset: s})
 		}
+		if p := opts.Progress; p != nil && len(deadItems) > 0 {
+			p.NumDeadItemIDs.Store(int64(len(stats.DeadTIDs)))
+			p.DeadTupleBytes.Store(deadItemsBytes(stats.DeadTIDs))
+		}
 
 		// Tuple-freeze pass (M0046-0005): rewrite old xmin → FrozenTransactionID.
 		if opts.FreezeBelow > 0 {
@@ -379,6 +415,9 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		// stats.Live / stats.Dead are accumulated in the reclamation pass above.
 	}
 
+	if p := opts.Progress; p != nil {
+		p.HeapBlksScanned.Store(int64(nBlocks))
+	}
 	// lazy_scan_heap's last FreeSpaceMapVacuumRange (vacuumlazy.c): the
 	// space recorded above becomes visible to searches from the FSM root,
 	// which RecordPageWithFreeSpace alone does not do (M0146-0216).

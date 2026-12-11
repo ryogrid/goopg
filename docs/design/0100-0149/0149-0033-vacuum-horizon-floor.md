@@ -37,3 +37,22 @@ reconnected standby's `hot_standby_feedback` xmin still needs: the horizon floor
     holds no shared pin, so VACUUM does not wait for such a cursor. PG's ring buffers are shared buffers, so its
     pin does block.
   - The wait is a retry loop, not PG's `BM_PIN_COUNT_WAITER` signal.
+
+## M0149-0033d (2026-12-11): live pg_stat_progress_vacuum and the dead-item budget
+
+- **Live view.** `pg_stat_progress_vacuum` was a static empty view. A running VACUUM now registers a row under its
+  backend pid (`catalog.StartCommandProgress`, PG's `pgstat_progress_start_command`). The row reads a
+  `vacuum.Progress` that carries the `PROGRESS_VACUUM_*` parameters: phase, heap blocks total/scanned/vacuumed,
+  `index_vacuum_count`, max/current dead-item bytes and dead item ids.
+- **Dead-item budget.** `VacuumOptions.MaxDeadItemBytes` is `maintenance_work_mem`. At the top of each block,
+  `lazy_scan_heap` runs `lazy_vacuum` when the dead-item store is over budget: the index pass and the second heap
+  pass for what it holds (`VacuumOptions.FlushDeadItems`, the executor's `vacuumDeadItemsPass`). Each pass increments
+  `index_vacuum_count`.
+- **The budget estimate is not `TidStoreMemoryUsage`.** It is 2176 bytes per heap block holding dead items,
+  calibrated against PG 18.3: 048's table (92 pages, 667 dead items) at `maintenance_work_mem = 64` takes 3 index
+  passes on both.
+- **Regclass equality.** `oid::regclass` used to become the relation-name string, so it never compared equal to
+  `'name'::regclass`, whose value is the OID. 048's `relid::regclass = '…'::regclass` filter matched nothing. The
+  cast is now a relabel that keeps the OID (pg_cast `b`), and the value renders as the name on output, in text casts,
+  `||`, `concat` and aggregates.
+- **Movement.** 048's goopg-primary pairings pass the `index_vacuum_count` check and stop at `vacuum_count` (0033e).

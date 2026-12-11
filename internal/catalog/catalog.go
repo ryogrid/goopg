@@ -10703,6 +10703,11 @@ func (c *InMemory) registerSystemTables() {
 			tbl.Columns = append(tbl.Columns, Column{Name: col[0], Type: Type{Name: col[1]}, Ordinal: i})
 		}
 		tbl.VirtualRows = func() [][]string { return [][]string{} }
+		// VACUUM reports live progress (M0149-0033d); the other commands
+		// are not instrumented yet.
+		if name == "pg_stat_progress_vacuum" {
+			tbl.VirtualRows = func() [][]string { return commandProgressRows("VACUUM") }
+		}
 		c.ns(DefaultDBOid).tables["pg_catalog."+name] = tbl
 	}
 	mkProgressView("pg_stat_progress_vacuum", 9103, [][2]string{

@@ -898,7 +898,15 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 			switch v.Kind {
 			case KindInt:
-				return NewStringDatum(regclassOIDToName(ctx, connDBOid, uint32(v.Int))), nil
+				// oid → regclass is a binary-coercible relabel (pg_cast
+				// 'b'): the value stays the OID, so it compares equal to
+				// 'name'::regclass (regIdentifierInput's OID datum) and
+				// renders as the relation name through regclassout on
+				// output. It used to become the name string here, so
+				// `relid::regclass = 't1'::regclass` was false
+				// (recovery/t/048, M0149-0033d).
+				_ = connDBOid
+				return NewIntDatum(v.Int), nil
 			case KindString:
 				// Delegate the whole NAME path to regIdentifierInput — the
 				// shared regclassin port (reg_identifier.go). This arm used to

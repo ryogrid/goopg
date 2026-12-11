@@ -16968,10 +16968,26 @@ verify each at HEAD when the task starts.
     - Pinned by TestVacuumFreezeWaitsOnCursorPin.
     - 048 goopg\-primary pairings now pass the BufferPin wait and the walreceiver reconnect, and stop at "an index vacuum pass happened" \(0033d\).
   Movement: tap 048 goopg\-primary\-pg18\-standby: BufferPin wait → passes; next failure index\_vacuum\_count \(0033d\)
-- [ ] **M0149-0033d — pg\_stat\_progress\_vacuum reports live index\_vacuum\_count**
+- [x] **M0149-0033d — pg\_stat\_progress\_vacuum reports live index\_vacuum\_count**
   Kind: impl
   Parent: M0149-0033
   - pgstat\_progress\_update\_param\(PROGRESS\_VACUUM\_NUM\_INDEX\_VACUUMS\) per index pass; with maintenance\_work\_mem = 64 the dead\-item store fills and forces several passes \(TidStore limit\).
+  - 2026\-12\-11 \(done\):
+    - pg\_stat\_progress\_vacuum lists a live row per running VACUUM \(catalog.StartCommandProgress; vacuum.Progress carries the PROGRESS\_VACUUM\_\* parameters\).
+    - VACUUM's dead\-item store has a maintenance\_work\_mem budget. When it is over budget, lazy\_scan\_heap's lazy\_vacuum runs mid\-scan \(VacuumOptions.FlushDeadItems → index pass \+ second heap pass\), and each pass counts in index\_vacuum\_count.
+    - The budget estimate is 2176 bytes per dead\-item block, calibrated to PG 18.3, where 92 pages and 667 dead items take 3 index passes \(ledger\).
+    - Second link fixed on the way: `oid::regclass` turned the OID into a name string, so `relid::regclass = 't1'::regclass` was false. It now keeps the OID as 'name'::regclass does, and renders as the name on output.
+    - Gates: regress suite, isolation suite, 120 isolation ports and the pg\_dump/scripts ports pass.
+    - 048 goopg\-primary pairings now stop at "vacuum\_count increments" — filed M0149\-0033e.
+  Movement: tap 048 goopg\-primary pairings: index\_vacuum\_count check → passes; next failure vacuum\_count \(0033e\)
+- [ ] **M0149-0033e — pg\_stat\_all\_tables.vacuum\_count does not increment after 048's VACUUM \(FREEZE\) finishes**
+  Kind: impl
+  Parent: M0149-0033
+  - 048 polls `SELECT vacuum_count > 0 FROM pg_stat_all_tables WHERE relname = …` from another session right after the cursor's COMMIT lets VACUUM finish.
+  - PG's pgstat\_report\_vacuum writes the shared table entry at once.
+  - Check both:
+    - whether the VACUUM finished at all — PG fixed "cannot freeze committed xmax" here, and goopg's freeze of a tuple whose xmax precedes OldestXmin is the hazard the test is about;
+    - whether goopg's relStats.reportVacuum is visible to other sessions before the vacuuming session flushes \(session A stays open\).
 - [!] **M0149-0034 — port recovery/t/041_checkpoint_at_promote.pl** — blocked-on owner: architecture \(backend kill\)
   Kind: impl
   Parent: none

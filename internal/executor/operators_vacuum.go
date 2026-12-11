@@ -278,6 +278,17 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		vacuumed := false
 		func() {
 			defer releaseVacuum()
+			// pg_stat_progress_vacuum and the dead-item budget
+			// (maintenance_work_mem) with its mid-scan index/heap passes
+			// (lazy_vacuum). M0149-0033d.
+			prog := &vacuum.Progress{}
+			defer o.startVacuumProgress(tbl, prog)()
+			relOpts.Progress = prog
+			relOpts.MaxDeadItemBytes = o.maintenanceWorkMemBytes()
+			relOpts.FlushDeadItems = func(tids []storage.ItemPointer) error {
+				o.vacuumDeadItemsPass(tbl, rel, tids, prog)
+				return nil
+			}
 			stats, err := vacuum.VacuumWithOptions(o.ctx.Pool, o.ctx.TxnMgr, rel, relOpts)
 			vacuumed = err == nil
 			if err == nil {
@@ -335,9 +346,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel,
 			// M0145-0008v).
 			if err == nil && len(stats.DeadTIDs) > 0 && o.ctx.Pool != nil {
-				if vacuumIndexes(o.ctx, tbl, stats.DeadTIDs) {
-					_, _ = vacuum.VacuumDeadItems(o.ctx.Pool, rel, stats.DeadTIDs)
-				}
+				o.vacuumDeadItemsPass(tbl, rel, stats.DeadTIDs, prog)
 			}
 		}()
 
@@ -701,4 +710,68 @@ func (o *vacuumOp) vacuumTargets(vs *parser.VacuumStmt) []storage.RelFileNode {
 		out = append(out, o.ctx.Catalog.RelFileNode(t))
 	}
 	return out
+}
+
+// vacuumDeadItemsPass is lazy_vacuum: the index pass over tids, then — only
+// if every index is now free of those entries — the second heap pass that
+// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel, M0145-0008v).
+// Each pass counts in pg_stat_progress_vacuum.index_vacuum_count.
+func (o *vacuumOp) vacuumDeadItemsPass(tbl *catalog.Table, rel storage.RelFileNode, tids []storage.ItemPointer, prog *vacuum.Progress) {
+	if o.ctx.Pool == nil || len(tids) == 0 {
+		return
+	}
+	prog.Phase.Store(vacuum.PhaseVacuumIndex)
+	ok := vacuumIndexes(o.ctx, tbl, tids)
+	prog.IndexVacuumCount.Add(1)
+	if ok {
+		prog.Phase.Store(vacuum.PhaseVacuumHeap)
+		if _, err := vacuum.VacuumDeadItems(o.ctx.Pool, rel, tids); err == nil {
+			blocks := int64(0)
+			for i, t := range tids {
+				if i == 0 || t.Block != tids[i-1].Block {
+					blocks++
+				}
+			}
+			prog.HeapBlksVacuumed.Add(blocks)
+		}
+	}
+}
+
+// maintenanceWorkMemBytes is maintenance_work_mem in bytes (the GUC's
+// effective value is kB); 0 when unset.
+func (o *vacuumOp) maintenanceWorkMemBytes() int64 {
+	if o.ctx.GetSetting == nil {
+		return 0
+	}
+	v, ok := o.ctx.GetSetting("maintenance_work_mem")
+	if !ok {
+		return 0
+	}
+	kb, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil || kb <= 0 {
+		return 0
+	}
+	return kb * 1024
+}
+
+// startVacuumProgress registers this backend's pg_stat_progress_vacuum row
+// for tbl (pgstat_progress_start_command(PROGRESS_COMMAND_VACUUM)) and
+// returns its end.
+func (o *vacuumOp) startVacuumProgress(tbl *catalog.Table, prog *vacuum.Progress) func() {
+	pid := o.ctx.backendPID()
+	if pid == "" {
+		return func() {}
+	}
+	datid := strconv.FormatUint(uint64(o.ctx.CurrentDatabaseOid), 10)
+	datname := o.ctx.CurrentDatabase
+	relid := strconv.FormatUint(uint64(tbl.OID), 10)
+	return catalog.StartCommandProgress("VACUUM", pid, func() []string {
+		i := func(v int64) string { return strconv.FormatInt(v, 10) }
+		return []string{
+			pid, datid, datname, relid, vacuum.PhaseName(prog.Phase.Load()),
+			i(prog.HeapBlksTotal.Load()), i(prog.HeapBlksScanned.Load()), i(prog.HeapBlksVacuumed.Load()),
+			i(prog.IndexVacuumCount.Load()), i(prog.MaxDeadTupleBytes.Load()), i(prog.DeadTupleBytes.Load()),
+			i(prog.NumDeadItemIDs.Load()), i(prog.IndexesTotal.Load()), i(prog.IndexesProcessed.Load()), "0",
+		}
+	})
 }
