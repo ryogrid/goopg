@@ -17017,13 +17017,13 @@ verify each at HEAD when the task starts.
   Upstream: `postgres/src/test/recovery/t/041_checkpoint_at_promote.pl` — restartpoint racing a promotion; WAL removal stays correct.
   Likely prerequisites \(verify at start\): `injection_points` extension equivalent \(`injection_points_attach/wakeup/detach`, wait mode, PG point names\) — first test to need it; restartpoint/promotion race. Never `kill()` a goopg "backend pid" — `pg_backend_pid()` is a synthetic per-connection number \(`internal/executor/expr.go`\), not an OS PID; a backend-kill step that needs per-backend OS processes goes to `[!] blocked-on owner: architecture`. PG side: first task needing `injection_points` — file the one-time child "build the PG 18.3 test-module toolchain" first: `mkdir -p tmp/pg183-src && git -C postgres archive HEAD | tar -x -C tmp/pg183-src`; in `tmp/pg183-src` run `./configure --enable-cassert --enable-tap-tests --enable-injection-points --prefix=$PWD/../pg183-inj`, `make`, `make install`, `make -C contrib/test_decoding install`, `make -C src/test/modules/injection_points install`. Do not reuse the `--prefix` from `pg_config --configure` \(it is `postgres/local_install`\); never touch `./postgres` or `postgres/local_install` \(milestone C3\). If M0149-0034 is ever `[!]`, re-parent the toolchain child to M0149-0035 \(a held root holds its children\).
   - 2026\-11\-25 \(blocked\): after the restartpoint completes, 041 runs `SELECT pg_backend_pid()` on the promoted standby and `pg_ctl kill KILL <pid>` to crash one backend, then expects restart\_after\_crash and the WAL needed for crash recovery to survive. goopg backends are goroutines and pg\_backend\_pid\(\) is synthetic, so per this entry's own rule the backend\-kill step is `blocked-on owner: architecture`. It also needs a goopg injection\_points equivalent \(create\-restart\-point wait/wakeup\). The PG 18.3 test\-module toolchain child is already done: scripts/build\-pg183\-toolchain.sh builds tmp/pg183\-inj with injection\_points, test\_decoding and pg\_prewarm \(M0149\-0029\). M0149\-0035 and later use it.
-- [!] **M0149-0035 — port recovery/t/006_logical_decoding.pl** — blocked-on M0149-0035a
+- [x] **M0149-0035 — port recovery/t/006_logical_decoding.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/006_logical_decoding.pl` — logical decoding via SQL and `pg_recvlogical`.
   Likely prerequisites \(verify at start\): `test_decoding` output plugin \(absent today\), `pg_logical_slot_get/peek_changes`, PG 18.3 `pg_recvlogical` against goopg, slot persistence/`pg_replslot` format, drop-database-with-slot errors. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034.
   - 2026\-11\-25 \(skipped as detour, no port written\): goopg has no test\_decoding plugin; pg\_logical\_slot\_get/peek\_changes exist only as catalog rows \(no executor implementation\); the walsender rejects every plugin but pgoutput \(internal/replication/walsender.go:397\). Path\-to\-TAP ≥ 4 links: plugin, SQL decoding SRFs, pg\_recvlogical through the walsender, slot behaviours. Filed the shared prerequisite M0149\-0035a, which also gates M0149\-0036 \(010 creates test\_decoding slots\).
-- [ ] **M0149-0035a — test\_decoding output plugin and SQL logical decoding \(pg\_logical\_slot\_get/peek\_\[binary\_\]changes\)**
+- [x] **M0149-0035a — test\_decoding output plugin and SQL logical decoding \(pg\_logical\_slot\_get/peek\_\[binary\_\]changes\)**
   Kind: impl
   Parent: M0149-0035
   - Shared prerequisite of 006 \(M0149\-0035\) and 010 \(M0149\-0036\). An xlog.OutputPlugin \(internal/access/transam/xlog/decoder.go\) producing contrib/test\_decoding's text \("BEGIN <xid>", "table public.t: INSERT: a\[integer\]:1", "COMMIT <xid>"; include\-xids / skip\-empty\-xacts options\); the four SRFs over a logical slot \(confirmed\_flush advance for get, none for peek\); the walsender accepting test\_decoding for pg\_recvlogical. CREATE EXTENSION is not needed \(test\_decoding is a plugin, loaded by name\).
@@ -17062,7 +17062,7 @@ verify each at HEAD when the task starts.
     - Movement: tap 006 — TestPort\_Recovery006LogicalDecoding passes \(goopg \+ PG 18.3 reference\); ungated,
       promoted to port in the inventory. M0149\-0035 \(`[!]` blocked\-on 0035a\) and M0149\-0036 \(010, blocked on
       0035a\) are now unblocked.
-- [!] **M0149-0036 — port recovery/t/010_logical_decoding_timelines.pl** — blocked-on M0149-0035a
+- [x] **M0149-0036 — port recovery/t/010_logical_decoding_timelines.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/010_logical_decoding_timelines.pl` — logical slots surviving a timeline switch.
@@ -17093,7 +17093,7 @@ verify each at HEAD when the task starts.
   - Slice 3 LANDED — DONE \(the `[!]` → `[x]` flip is lineage\-guard\-blocked\): \(e\) at wal\_level = logical a catalog
     row write logs XLOG\_XACT\_INVALIDATIONS with the writer xid \(logLogicalCatalogChange, EncodeXactInvalidationsPG\).
     - Movement: tap 010 3/3 pairings — TestPort\_Recovery010LogicalDecodingTimelines ungated, promoted to port.
-- [!] **M0149-0037 — port recovery/t/044_invalidate_inactive_slots.pl** — blocked-on M0149-0037a
+- [x] **M0149-0037 — port recovery/t/044_invalidate_inactive_slots.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/044_invalidate_inactive_slots.pl` — slot invalidation by `idle_replication_slot_timeout`.
@@ -17109,11 +17109,11 @@ verify each at HEAD when the task starts.
       - the pg\_replication\_slots conflicting / invalidation\_reason / failover / synced columns.
     - Movement: tap 044 — TestPort\_Recovery044InvalidateInactiveSlots passes \(goopg \+ PG 18.3 reference\), promoted to
       port. Design docs/design/0100\-0149/0149\-0037\-invalidate\-inactive\-slots.md.
-- [ ] **M0149-0037a — an injection\_points equivalent for goopg \(CREATE EXTENSION injection\_points; attach/wakeup/detach; wait and error modes\)**
+- [x] **M0149-0037a — an injection\_points equivalent for goopg \(CREATE EXTENSION injection\_points; attach/wakeup/detach; wait and error modes\)**
   Kind: impl
   Parent: M0149-0037
   - Shared prerequisite of 041 \(M0149\-0034\), 044 \(M0149\-0037\), 046 \(M0149\-0038\) and 035 \(M0149\-0039\). PG: src/test/modules/injection\_points \(injection\_points\_attach\(name, 'wait'\|'error'\|'notice'\), injection\_points\_wakeup, injection\_points\_detach, wait\_event 'injection\_point' in pg\_stat\_activity \(Cluster.pm wait\_for\_event\)\) and the INJECTION\_POINT\(name\) call sites in the server \(create\-restart\-point, slot\-timeout\-inval, checkpoint\-before\-old\-wal\-removal, …\). Each test names its points; goopg needs the same names at the same code positions. The PG side uses tmp/pg183\-inj \(built with \-\-enable\-injection\-points\).
-- [!] **M0149-0038 — port recovery/t/046_checkpoint_logical_slot.pl** — blocked-on M0149-0037a
+- [x] **M0149-0038 — port recovery/t/046_checkpoint_logical_slot.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/046_checkpoint_logical_slot.pl` — logical slot advanced during a checkpoint keeps a valid `restart_lsn`.
@@ -17145,11 +17145,23 @@ verify each at HEAD when the task starts.
     - Ledgered: no snapbuild consistency check before persisting a synced slot; promotion handling of synced slots;
       pg\_sync\_replication\_slots\(\); other pg\_replication\_slots column types.
   Movement: yes — tap 046 first half 1/1, second half not ported → 2/2 assertions \(goopg and PG 18.3\); 046 port
-- [!] **M0149-0039 — port recovery/t/035_standby_logical_decoding.pl** — blocked-on M0149-0037a
+- [ ] **M0149-0039 — port recovery/t/035_standby_logical_decoding.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/recovery/t/035_standby_logical_decoding.pl` — logical decoding on a standby, conflicts and promotion.
   Likely prerequisites \(verify at start\): logical slots on standby \(`pg_log_standby_snapshot`\), invalidation `rows_removed`/`wal_level_insufficient`, `confl_active_logicalslot` stats, slots kept through promotion. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034.
+  - 2026\-12\-11 selected \(item 10 in file order\). 0035/0035a/0036/0037/0037a/0038 were done in substance; their TAPs \(006, 010, 044, 046\) are port/yes in the inventory, so they are flipped `[x]` now that only M0148 is frozen. That clears this task's `[!]` blocker. Skipped, in file order: 0029 \(its child 0029c is owner\-held, architecture\); 0032g/0032h \(nearby filings under a closed port\).
+    - Path\-to\-TAP: 035 ← \(1\) pg\_available\_extensions lists injection\_points \(check\_extension\) ← \(2\) pg\_log\_standby\_snapshot\(\) on a goopg primary ← \(3\) a goopg standby refuses hot\_standby = off with a logical slot ← \(4…\) the later sections \(conflict invalidation, stats, promotion\), not yet measured.
+  - 2026\-12\-11 slice 1 LANDED \(links 1\-3\):
+    - pg\_available\_extensions is backed by the extensions goopg ships \(catalog.AvailableExtensionsFunc over knownExtensions, plus plpgsql\), with installed\_version per database.
+    - pg\_log\_standby\_snapshot\(\) writes XLOG\_RUNNING\_XACTS and returns its end LSN \(pg\_lsn\), with PG's recovery and wal\_level errors.
+    - Slots.CheckStartupRequirements \(RestoreSlotFromDisk\): FATAL "logical replication slot … exists on the standby, but "hot\_standby" = "off"".
+    - Ledgered: the wal\_level < logical check \(goopg does not refuse creating such slots\) and the physical\-slot wal\_level minimal check.
+      - The physical check made recovery 024 fail: after pg\_basebackup, goopg still had a persistent `pg_basebackup_N` slot \(filed M0149\-0138\).
+    - testutil: cluster.Start forgets a server that exited during startup; tapnode.TryStart / LogStandbySnapshot / CreateLogicalSlotOnStandby.
+    - TestPort\_Recovery035StandbyLogicalDecoding \(gated GOOPG\_TAP\_035\) ports setup, the hot\_standby section and "logical decoding on the standby behaves correctly". 4/4 pairings pass, including all\-PG 18.3 as the reference.
+    - Movement: tap 035 not\-tried → first two sections 4/4 pairings \(port in progress\)
+    - Next: port the "behaves correctly" tail \(the subscriber node and pg\_recvlogical with a SIGTERM restart\), then the first conflict scenario \(vacuum full on pg\_class, invalidation\_reason rows\_removed\).
 - [x] **M0149-0040 — port subscription/t/003_constraints.pl**
   Kind: impl
   Parent: none
@@ -19160,6 +19172,20 @@ verify each at HEAD when the task starts.
   Parent: none
   - Connected to a database other than postgres, `pg_relation_filepath('t')` returns NULL for a user table, and `pg_relation_filepath('pg_class')` reports base/5/1259. PG 18.3 \(dbsize.c pg\_relation\_filepath\) uses the relation's own database and tablespace: base/<db>/<relfilenode> or pg\_tblspc/…/<db>/….
   - goopg: executor/expr.go evalPgRelationFilepath — relationStorageForOID / seedRelationStorage ignore the session's database. Not on 033's path, since 033 uses pg\_database / tablespace paths only.
+- [ ] **M0149-0137 — a database made by CREATE DATABASE has no plpgsql in pg\_extension** \(filed 2026\-12\-11 from M0149\-0039; nearby, not worked\)
+  Kind: impl
+  Movement: none — catalog row — no plan instrument
+  Parent: none
+  - In a database made by CREATE DATABASE, `SELECT extname FROM pg_extension` is empty on goopg; PG 18.3 copies template1, so plpgsql \(1.0\) is present in every new database.
+  - So pg\_available\_extensions.installed\_version for plpgsql is NULL there too.
+  - The registry entry comes from the default database's pg\_extension heap \(initdb/pg\_plpgsql\_bootstrap.go\). CREATE DATABASE does not give the new database a scoped copy \(catalog extensionForDBLocked\).
+- [ ] **M0149-0138 — pg\_basebackup's TEMPORARY replication slot outlives the backup on a goopg server** \(filed 2026\-12\-11 from M0149\-0039; nearby, not worked\)
+  Kind: impl
+  Movement: none — slot lifecycle — no plan instrument
+  Parent: none
+  - The walsender parses `CREATE_REPLICATION_SLOT … TEMPORARY` \(internal/replication/walsender.go\) and then creates a persistent slot. `pg_basebackup_N` stays in pg\_replslot after the backup and through restarts, and holds WAL back.
+  - PG 18.3 creates the slot RS\_TEMPORARY and drops it when the walsender exits \(ReplicationSlotCleanup\). A temporary slot is also never restored at startup.
+  - Found by RestoreSlotFromDisk's physical\-slot check, "physical replication slot "pg\_basebackup\_2" exists, but "wal\_level" < "replica"": it refused recovery 024's restart at wal\_level minimal. That check is deferred until this lands.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

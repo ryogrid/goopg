@@ -193,3 +193,26 @@ func TestCreateExtensionDuringRecoveryPerDatabase(t *testing.T) {
 		t.Fatalf("post-recovery oid = %d, want > 16401 (no collision with recovered oids)", oid)
 	}
 }
+
+// TestAvailableExtensionRows pins M0149-0039: pg_available_extensions lists
+// every extension goopg ships (Cluster.pm's check_extension probes it), sorted
+// by name, with installed_version only where the connection's database has
+// the extension installed.
+func TestAvailableExtensionRows(t *testing.T) {
+	saved := AvailableExtensionsFunc
+	t.Cleanup(func() { AvailableExtensionsFunc = saved })
+	AvailableExtensionsFunc = func() [][3]string {
+		return [][3]string{{"pg_prewarm", "1.2", "prewarm relation data"}, {"amcheck", "1.4", "functions for verifying relation integrity"}}
+	}
+	c := NewInMemory()
+	if _, err := c.CreateExtension("amcheck", "public", "1.4", "postgres", false); err != nil {
+		t.Fatalf("CreateExtension: %v", err)
+	}
+	rows := c.availableExtensionRows(0)
+	if len(rows) != 2 || rows[0][0] != "amcheck" || rows[0][2] != "1.4" || rows[1][0] != "pg_prewarm" || rows[1][2] != VirtualNull {
+		t.Fatalf("rows = %q", rows)
+	}
+	if rows[0][1] != "1.4" || rows[0][3] != "functions for verifying relation integrity" {
+		t.Fatalf("amcheck row = %q", rows[0])
+	}
+}

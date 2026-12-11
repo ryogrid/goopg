@@ -87,6 +87,32 @@ func evalPgSwitchWAL(ctx *Context) (Datum, error) {
 	return NewStringDatum(formatPgLSN(lsn)), nil
 }
 
+// evalPgLogStandbySnapshot is pg_log_standby_snapshot() (xlogfuncs.c): it
+// writes an XLOG_RUNNING_XACTS record now (LogStandbySnapshot) and returns the
+// record's end LSN, so a standby creating a logical slot need not wait for
+// the next checkpoint or bgwriter snapshot. During recovery, or below
+// wal_level replica, it raises 55000 with PG's messages. M0149-0039.
+func evalPgLogStandbySnapshot(ctx *Context) (Datum, error) {
+	if ctx.IsStandby {
+		return Datum{}, &ExecError{
+			Code:    "55000",
+			Message: "recovery is in progress",
+			Hint:    "pg_log_standby_snapshot() cannot be executed during recovery.",
+		}
+	}
+	if backupGUC(ctx, "wal_level") == "minimal" {
+		return Datum{}, &ExecError{
+			Code:    "55000",
+			Message: `pg_log_standby_snapshot() can only be used if "wal_level" >= "replica"`,
+		}
+	}
+	end, err := logStandbySnapshotLSN(ctx.WAL, ctx.TxnMgr)
+	if err != nil {
+		return Datum{}, &ExecError{Code: "XX000", Message: err.Error()}
+	}
+	return NewStringDatum(formatPgLSN(end)), nil
+}
+
 // evalPgWalReplayPause implements pg_wal_replay_pause, pg_wal_replay_resume
 // and pg_get_wal_replay_pause_state (xlogfuncs.c). Outside recovery they raise
 // 55000 "recovery is not in progress"; once promotion is triggered pause and

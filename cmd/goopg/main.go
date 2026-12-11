@@ -1210,6 +1210,18 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	// hot_standby (PGC_POSTMASTER): off refuses every connection while the
 	// server is a standby (canAcceptConnections, CAC_NOTHOTSTANDBY).
 	cfg.HotStandbyDisabled = !boolGUC(registry, "hot_standby", true)
+	// RestoreSlotFromDisk (slot.c) refuses slots the configuration cannot
+	// honour while loading pg_replslot, before any startup work: a logical
+	// slot under wal_level < logical or, on a standby, hot_standby = off.
+	// M0149-0039.
+	if rt != nil && rt.Slots != nil {
+		var serr *xlog.SlotStartupError
+		if err := rt.Slots.CheckStartupRequirements(stringGUC(registry, "wal_level", "replica"),
+			rt.Standby, !cfg.HotStandbyDisabled); errors.As(err, &serr) {
+			logger.Log(context.Background(), xlog.LogLevelFatal, serr.Msg, "hint", serr.Hint)
+			return 1
+		}
+	}
 	var sc *standbyController
 	if rt != nil && rt.Standby {
 		sc = startStandby(ctx, rt, registry, logger)

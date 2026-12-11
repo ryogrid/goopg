@@ -277,6 +277,53 @@ func OpenSlots(dataDir string) (*Slots, error) {
 	return s, nil
 }
 
+// SlotStartupError is one of RestoreSlotFromDisk's startup FATALs: a slot
+// left on disk that the server's configuration cannot honour.
+type SlotStartupError struct {
+	Msg  string
+	Hint string
+}
+
+func (e *SlotStartupError) Error() string { return e.Msg }
+
+// CheckStartupRequirements is the per-slot configuration check
+// RestoreSlotFromDisk (slot.c) makes while loading pg_replslot: a logical
+// slot needs, in standby mode, hot_standby on (else a primary that lowers wal_level could leave the standby's logical slots valid
+// after promotion). The first offending slot, in name order, is reported.
+// walLevel is unused until the deferred wal_level checks land. M0149-0039.
+func (s *Slots) CheckStartupRequirements(walLevel string, standbyMode, hotStandby bool) error {
+	s.mu.Lock()
+	names := make([]string, 0, len(s.m))
+	for n := range s.m {
+		names = append(names, n)
+	}
+	s.mu.Unlock()
+	sort.Strings(names)
+	for _, n := range names {
+		s.mu.Lock()
+		kind := s.m[n].Kind
+		s.mu.Unlock()
+		if kind == SlotLogical {
+			// PG's first check here, wal_level < logical, is deferred: goopg
+			// does not refuse to CREATE a logical slot below wal_level logical
+			// (CheckLogicalDecodingRequirements), so refusing to start on one
+			// would strand clusters goopg itself produced. See the deferral
+			// ledger (M0149-0039).
+			if standbyMode && !hotStandby {
+				return &SlotStartupError{
+					Msg:  fmt.Sprintf(`logical replication slot "%s" exists on the standby, but "hot_standby" = "off"`, n),
+					Hint: `Change "hot_standby" to be "on".`,
+				}
+			}
+		}
+		// PG's physical-slot check (wal_level < replica) is deferred too:
+		// goopg's walsender keeps pg_basebackup's TEMPORARY slot as a
+		// persistent one (M0149-0138), so the check would refuse the restart
+		// to wal_level minimal that 024 makes after a base backup.
+	}
+	return nil
+}
+
 // Create persists a new physical slot (CreateLogical makes logical ones,
 // which need a plugin and a database). Returns ErrSlotExists if a slot with
 // that name already exists. The new slot starts with RestartLSN =

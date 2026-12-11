@@ -294,6 +294,10 @@ func (c *Cluster) Start() error {
 		}
 		select {
 		case <-exited:
+			// The server is gone, so forget it: like pg_ctl, a later Start
+			// may try again (a test that expects a startup FATAL fixes the
+			// configuration and restarts). M0149-0039.
+			c.cmd, c.exited = nil, nil
 			return fmt.Errorf("start failed; process exited early (see %s)%s",
 				c.logPath, c.startFailureLogTail())
 		default:

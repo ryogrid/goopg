@@ -416,6 +416,28 @@ var knownExtensions = map[string]string{
 	"injection_points": "1.0",
 }
 
+// availableExtensionComments are the control files' `comment` fields, for
+// pg_available_extensions. plpgsql has no knownExtensions entry (initdb
+// installs it, so CREATE EXTENSION reports "already exists") but PG lists it
+// as available too. M0149-0039.
+var availableExtensionComments = map[string]string{
+	"amcheck":          "functions for verifying relation integrity",
+	"pg_prewarm":       "prewarm relation data",
+	"hstore":           "data type for storing sets of (key, value) pairs",
+	"injection_points": "Test code for injection points",
+	"plpgsql":          "PL/pgSQL procedural language",
+}
+
+func init() {
+	catalog.AvailableExtensionsFunc = func() [][3]string {
+		out := make([][3]string, 0, len(knownExtensions)+1)
+		for name, ver := range knownExtensions {
+			out = append(out, [3]string{name, ver, availableExtensionComments[name]})
+		}
+		return append(out, [3]string{"plpgsql", "1.0", availableExtensionComments["plpgsql"]})
+	}
+}
+
 // execCreateExtension handles CREATE EXTENSION by inserting a pg_extension
 // catalog row via the runtime registry (Catalog.CreateExtension). It mirrors
 // PG's CreateExtension (commands/extension.c): an unknown extension errors as

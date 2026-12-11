@@ -67,6 +67,42 @@ var VirtualSpecLockRowsFunc func() [][]string
 // built in this package; the executor owns the live counters.
 var UserTableTriggerStatsFunc func(oid uint32) (dead, mod, ins string)
 
+// AvailableExtensionsFunc is set by the executor to the extensions goopg
+// ships (its CREATE EXTENSION registry): name, default_version, comment per
+// row, the control-file fields pg_available_extensions shows. M0149-0039.
+var AvailableExtensionsFunc func() [][3]string
+
+// availableExtensionRows builds pg_available_extensions for a connection to
+// dbOid (0 = the default database): each shipped extension, sorted by name,
+// with installed_version set when that database has it installed.
+func (c *InMemory) availableExtensionRows(dbOid uint32) [][]string {
+	if AvailableExtensionsFunc == nil {
+		return nil
+	}
+	exts := AvailableExtensionsFunc()
+	sort.Slice(exts, func(i, j int) bool { return exts[i][0] < exts[j][0] })
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	db := "postgres"
+	if ns := NamespaceDBOid(dbOid); ns != DefaultDBOid {
+		for name, oid := range c.databaseOid {
+			if NamespaceDBOid(oid) == ns {
+				db = name
+				break
+			}
+		}
+	}
+	out := make([][]string, 0, len(exts))
+	for _, e := range exts {
+		installed := VirtualNull
+		if row := c.extensionForDBLocked(e[0], db); row != nil {
+			installed = row.version
+		}
+		out = append(out, []string{e[0], e[1], installed, e[2]})
+	}
+	return out
+}
+
 // UserTableVacuumCountFunc is optionally set by the executor to supply
 // pg_stat_*_tables.vacuum_count (pg_stat_get_vacuum_count): the count VACUUM
 // writes into the shared table entry at once (pgstat_report_vacuum), visible
@@ -10246,7 +10282,9 @@ func (c *InMemory) registerSystemTables() {
 		return rows
 	}
 
-	// pg_available_extensions — 0 rows is fine.
+	// pg_available_extensions: one row per extension goopg ships (PG's
+	// pg_available_extensions() lists every control file in sharedir), with
+	// installed_version from the connection's pg_extension. M0149-0039.
 	pgAvailExt := &Table{
 		Schema: "pg_catalog", Name: "pg_available_extensions", Virtual: true,
 		Columns: []Column{
@@ -10257,7 +10295,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3391,
 	}
-	pgAvailExt.VirtualRows = func() [][]string { return nil }
+	pgAvailExt.VirtualRows = func() [][]string { return c.availableExtensionRows(0) }
+	pgAvailExt.VirtualRowsForDB = c.availableExtensionRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_available_extensions"] = pgAvailExt
 
 	// pg_available_extension_versions — 0 rows is fine.

@@ -15,8 +15,16 @@ import (
 // checkpointer's RunningXactsFn does: InProgress = running xids, Xmin =
 // oldest running, Xmax-1 = latestCompletedXid. M0149-0036 / M0149-0129.
 func LogStandbySnapshot(w *xlog.Writer, mgr *transam.Manager) error {
+	_, err := logStandbySnapshotLSN(w, mgr)
+	return err
+}
+
+// logStandbySnapshotLSN is LogStandbySnapshot returning the record's end LSN
+// (what PG's LogStandbySnapshot returns from XLogInsert); 0 when nothing was
+// written.
+func logStandbySnapshotLSN(w *xlog.Writer, mgr *transam.Manager) (uint64, error) {
 	if w == nil || mgr == nil {
-		return nil
+		return 0, nil
 	}
 	snap := mgr.FreshSnapshot()
 	var xids []uint32
@@ -29,8 +37,8 @@ func LogStandbySnapshot(w *xlog.Writer, mgr *transam.Manager) error {
 	}
 	rec, err := xlog.EncodeRunningXactsPG(next, uint32(snap.Xmin), uint32(snap.Xmax-1), xids)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, _, err = w.Append(rec)
-	return err
+	_, end, err := w.Append(rec)
+	return end, err
 }
