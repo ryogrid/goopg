@@ -17162,6 +17162,12 @@ verify each at HEAD when the task starts.
     - TestPort\_Recovery035StandbyLogicalDecoding \(gated GOOPG\_TAP\_035\) ports setup, the hot\_standby section and "logical decoding on the standby behaves correctly". 4/4 pairings pass, including all\-PG 18.3 as the reference.
     - Movement: tap 035 not\-tried → first two sections 4/4 pairings \(port in progress\)
     - Next: port the "behaves correctly" tail \(the subscriber node and pg\_recvlogical with a SIGTERM restart\), then the first conflict scenario \(vacuum full on pg\_class, invalidation\_reason rows\_removed\).
+  - 2026\-12\-11 slice 2 LANDED \(link 4: publications on a goopg standby\):
+    - Ported: decoding from another database fails, and a subscriber subscribes to the standby with a publication created on the primary.
+    - On a goopg standby the walsender logged "skipped loading publication "tap\_pub"" and the subscriber got 0 rows. PubSub was loaded from pg\_publication only at startup.
+    - RefreshCatalogAfterReplay now reloads publications too, and prunes the dropped ones \(reloadUserPublicationsFromHeapMode\).
+    - Movement: tap 035 sections through "subscribe on the standby": goopg\-standby pairings 0 rows → PASS; 4/4 pairings.
+    - Next: scenario 1, vacuum full on pg\_class with hot\_standby\_feedback off. It needs invalidation\_reason rows\_removed, confl\_active\_logicalslot, pg\_stat\_replication\_slots, the injection point skip\-log\-running\-xacts, ALTER\_REPLICATION\_SLOT and pg\_copy\_logical\_replication\_slot errors.
 - [x] **M0149-0040 — port subscription/t/003_constraints.pl**
   Kind: impl
   Parent: none

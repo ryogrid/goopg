@@ -3375,6 +3375,14 @@ func reloadUserEventTriggersFromHeapMode(mgr *storage.Manager, cat *catalog.InMe
 // registers each into the PubSub registry. Seeds the InMemory TID cache so a
 // post-restart ALTER PUBLICATION OWNER updates the base row in place.
 func reloadUserPublicationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, pubsub *catalog.PubSub, clog *transam.CLog) error {
+	return reloadUserPublicationsFromHeapMode(mgr, cat, pubsub, clog, false)
+}
+
+// reloadUserPublicationsFromHeapMode is reloadUserPublicationsFromHeap; with
+// prune (a running standby's refresh after replay) it also forgets
+// publications the replayed heap no longer holds, so a DROP PUBLICATION on the
+// primary reaches the standby's walsenders. M0149-0039.
+func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, pubsub *catalog.PubSub, clog *transam.CLog, prune bool) error {
 	// Pass 1: member rows, grouped by publication OID.
 	membersByPub := map[uint32][]string{}
 	colsByPub := map[uint32]map[string][]string{}
@@ -3514,6 +3522,17 @@ func reloadUserPublicationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory,
 		pr.pub.Schemas = schemasByPub[pr.pub.OID]
 		pubsub.CreatePublicationDuringRecovery(&pr.pub)
 		cat.SetPublicationHeapTID(pr.pub.OID, catalog.SchemaHeapTID{Block: uint32(pr.tid.Block), Offset: pr.tid.Offset})
+	}
+	if prune {
+		live := make(map[string]bool, len(rows))
+		for _, raw := range rows {
+			live[raw.(pubRow).pub.Name] = true
+		}
+		for _, pub := range pubsub.PublicationsForDBOid(nsDBOid) {
+			if pub.OID >= catalog.FirstUserOID && !live[pub.Name] {
+				pubsub.DropPublicationDuringRecovery(pub.Name, nsDBOid)
+			}
+		}
 	}
 	return nil
 }
@@ -4097,6 +4116,14 @@ func (r *Runtime) RefreshCatalogAfterReplay(dbOid uint32) error {
 		// Routines the primary created or dropped (M0149-0032a).
 		if err := reloadUserRoutinesFromHeapForDBMode(r.StorageMgr, cat, clog, cat.DBOID(), true); err != nil {
 			return err
+		}
+		// Publications the primary created or dropped, so the standby's
+		// logical walsenders see them (035 subscribes to the standby;
+		// M0149-0039).
+		if r.PubSub != nil {
+			if err := reloadUserPublicationsFromHeapMode(r.StorageMgr, cat, r.PubSub, clog, true); err != nil {
+				return err
+			}
 		}
 		// Sequences the primary created register here, with their counters
 		// from the replayed pages (M0149-0077a); known ones are left to the

@@ -17,11 +17,14 @@ import (
 // logical decoding on a standby, the recovery conflicts that invalidate a
 // standby's logical slots, and promotion.
 //
-// Ported so far (slice 1):
+// Ported so far:
 //   - a standby with logical slots refuses to start with hot_standby = off;
 //   - logical slots created on the standby (pg_recvlogical --create-slot,
 //     unblocked by pg_log_standby_snapshot on the primary) decode the
-//     primary's changes through SQL and pg_recvlogical.
+//     primary's changes through SQL and pg_recvlogical, and refuse another
+//     database;
+//   - a subscriber subscribes to the standby with a publication created on
+//     the primary and receives the primary's inserts.
 //
 // Pairings: all-goopg, a PG 18.3 primary with a goopg standby, a goopg
 // primary with a PG 18.3 standby, and all-PG 18.3 as the port's own
@@ -50,21 +53,24 @@ func TestPort_Recovery035StandbyLogicalDecoding(t *testing.T) {
 		name    string
 		primary func(t *testing.T, name string) *tapnode.Node
 		standby func(t *testing.T, name string, root *tapnode.Node, bkp string) *tapnode.Node
+		// subscriber is the node that subscribes to the standby: the
+		// standby's flavor.
+		subscriber func(t *testing.T, name string) *tapnode.Node
 	}{
-		{"all-goopg", goopg, goopgFrom},
-		{"pg18-primary-goopg-standby", pg, goopgFrom},
-		{"goopg-primary-pg18-standby", goopg, pgFrom},
-		{"all-pg18-reference", pg, pgFrom},
+		{"all-goopg", goopg, goopgFrom, goopg},
+		{"pg18-primary-goopg-standby", pg, goopgFrom, goopg},
+		{"goopg-primary-pg18-standby", goopg, pgFrom, pg},
+		{"all-pg18-reference", pg, pgFrom, pg},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run035(t, repo, tc.primary(t, "primary"), func(root *tapnode.Node, bkp string) *tapnode.Node {
 				return tc.standby(t, "standby", root, bkp)
-			})
+			}, func() *tapnode.Node { return tc.subscriber(t, "subscriber") })
 		})
 	}
 }
 
-func run035(t *testing.T, repo string, primary *tapnode.Node, fromBackup func(root *tapnode.Node, bkp string) *tapnode.Node) {
+func run035(t *testing.T, repo string, primary *tapnode.Node, fromBackup func(root *tapnode.Node, bkp string) *tapnode.Node, newSubscriber func() *tapnode.Node) {
 	const primarySlot = "primary_physical"
 
 	// Initialize primary node
@@ -105,6 +111,10 @@ func run035(t *testing.T, repo string, primary *tapnode.Node, fromBackup func(ro
 	standby.AppendConf("max_replication_slots = 5")
 	standby.Start()
 	waitForReplayOf(t, primary, standby)
+
+	// Initialize subscriber node
+	subscriber := newSubscriber()
+	subscriber.Start()
 
 	// Test that the standby requires hot_standby to be enabled for
 	// pre-existing logical slots.
@@ -182,6 +192,70 @@ COMMIT`
 	}
 	if got := recvlogical("behaves_ok_activeslot", endpos, "include-xids=0", "skip-empty-xacts=1"); got != "" {
 		t.Errorf("pg_recvlogical acknowledged changes: got %q", got)
+	}
+
+	primary.SafePSQL("postgres", `CREATE DATABASE otherdb`)
+	// Wait for catchup to ensure that the new database is visible to other
+	// sessions on the standby.
+	waitForReplayOf(t, primary, standby)
+	if _, stderr, _ := standby.PSQLExit("otherdb",
+		`SELECT lsn FROM pg_logical_slot_peek_changes('behaves_ok_activeslot', NULL, NULL) ORDER BY lsn DESC LIMIT 1;`); !strings.Contains(stderr,
+		`replication slot "behaves_ok_activeslot" was not created in this database`) {
+		t.Errorf("replaying logical slot from another database fails: stderr %q", stderr)
+	}
+
+	// Test that we can subscribe on the standby with the publication created
+	// on the primary.
+	primary.SafePSQL("postgres", `CREATE TABLE tab_rep (a int primary key)`)
+	subscriber.SafePSQL("postgres", `CREATE TABLE tab_rep (a int primary key)`)
+	primary.SafePSQL("postgres", `CREATE PUBLICATION tap_pub for table tab_rep`)
+	waitForReplayOf(t, primary, standby)
+
+	// CREATE SUBSCRIPTION waits for the slot it creates on the standby,
+	// which waits for a standby snapshot from the primary: run it in the
+	// background and log the snapshot meanwhile.
+	standbyConnstr := standby.ConnStr()
+	subDone := make(chan string, 1)
+	go func() {
+		_, stderr, _ := subscriber.PSQLExit("postgres", `CREATE SUBSCRIPTION tap_sub
+     CONNECTION '`+standbyConnstr+`'
+     PUBLICATION tap_pub
+     WITH (copy_data = off);`)
+		subDone <- stderr
+	}()
+	primary.LogStandbySnapshot(standby, "tap_sub")
+	if stderr := <-subDone; strings.Contains(stderr, "ERROR") {
+		t.Fatalf("CREATE SUBSCRIPTION on the standby: %s", stderr)
+	}
+	waitForSubscriptionSync(t, subscriber, nil, "tap_sub")
+
+	primary.SafePSQL("postgres", `INSERT INTO tab_rep select generate_series(1,10);`)
+	waitForReplayOf(t, primary, standby)
+	waitForStandbyPublisherCatchup(t, standby, "tap_sub")
+	if got := subscriber.SafePSQL("postgres", `SELECT count(*) FROM tab_rep`); got != "10" {
+		t.Errorf("check replicated inserts after subscription on standby: got %q", got)
+		st, _, _ := standby.PSQLExit("postgres", "SELECT application_name, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication")
+		sl, _, _ := standby.PSQLExit("postgres", "SELECT slot_name, plugin, active, restart_lsn, confirmed_flush_lsn FROM pg_replication_slots")
+		rp, _, _ := standby.PSQLExit("postgres", "SELECT pg_last_wal_replay_lsn(), (SELECT count(*) FROM tab_rep)")
+		ss, _, _ := subscriber.PSQLExit("postgres", "SELECT subname, received_lsn, latest_end_lsn FROM pg_stat_subscription")
+		t.Logf("diagnostics: standby repl=%q slots=%q replay=%q sub=%q", st, sl, rp, ss)
+		t.Logf("diagnostics: standby log tail:\n%s\nsubscriber log tail:\n%s", fileTail(standby.LogPath(), 3000), fileTail(subscriber.LogPath(), 2000))
+	}
+	// We do not need the subscription and the subscriber anymore
+	subscriber.SafePSQL("postgres", `DROP SUBSCRIPTION tap_sub`)
+	subscriber.Stop(tapnode.StopFast)
+}
+
+// waitForStandbyPublisherCatchup is Cluster.pm's wait_for_catchup(appname) on
+// a node in recovery: the target is the node's pg_last_wal_replay_lsn(), and
+// the walsender serving appname must have replayed up to it.
+func waitForStandbyPublisherCatchup(t *testing.T, node *tapnode.Node, appname string) {
+	t.Helper()
+	target := node.SafePSQL("postgres", "SELECT pg_last_wal_replay_lsn()")
+	q := "SELECT '" + target + "' <= replay_lsn AND state = 'streaming' FROM pg_catalog.pg_stat_replication WHERE application_name IN ('" + appname + "', 'walreceiver')"
+	if !node.PollQueryUntil("postgres", q, "t") {
+		st, _, _ := node.PSQLExit("postgres", "SELECT application_name, state, sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_catalog.pg_stat_replication")
+		t.Fatalf("timed out waiting for %s to catch up to %s; pg_stat_replication: %q", appname, target, st)
 	}
 }
 

@@ -34,7 +34,24 @@ PG nodes use the test-module toolchain (`tmp/pg183-inj`: test_decoding, injectio
 - **Already worked, with no change:** a goopg standby creates logical slots (pg_recvlogical `--create-slot`) and
   decodes the primary's changes through SQL and pg_recvlogical, for both a goopg and a PG primary.
 
+## Slice 2 (2026-12-11): another database, and subscribing to the standby
+
+- **Another database.** Decoding a standby slot from another database fails with PG's message. No change was
+  needed.
+- **Publications on a goopg standby.** A subscriber subscribes to the standby with a publication created on the
+  primary.
+  - Before: the goopg standby's walsender logged "skipped loading publication" and sent nothing. Its `PubSub`
+    registry is loaded from `pg_publication` at startup only.
+  - `RefreshCatalogAfterReplay` (the standby's relcache invalidation after a replayed catalog commit) now also
+    reloads publications from the replayed heaps. It prunes the ones the primary dropped:
+    `reloadUserPublicationsFromHeapMode`, with prune on.
+  - This works for both goopg and PG primaries: the standby reads the `pg_publication` rows either one wrote.
+- **Subscriber node.** It has the standby's flavor in each pairing.
+
 ## Not yet (ledger)
+
+- **Publications outside the default database.** The publication refresh, like the startup reload, reads only the
+  default database's `pg_publication`.
 
 - **Physical slot under wal_level minimal.** RestoreSlotFromDisk's FATAL for this is deferred. goopg's walsender keeps
   pg_basebackup's `TEMPORARY` slot as a persistent slot (M0149-0138), so the check refused 024's restart to
