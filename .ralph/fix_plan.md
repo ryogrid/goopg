@@ -716,6 +716,15 @@ Loop rule:
 placeholder is a comment, not a checkbox, so the plan-complete exit
 heuristic stays live.)
 
+- [x] regress/suite\-wedge — join hit the 120s per\-case timeout in the nightly regress suite \(AI\-20261212\-002211\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/join' \./internal/testport/`\)\.
+  - Reproduced at HEAD 59c8b55c2: join wedged on `int4\_tbl a right join lateral generate\_series\(0, a\.f1\) g on true`\.
+    - goopg accepted the left\-side reference that PG rejects, so it ran the series up to 2^31\.
+  - Fixed: the analyzer's `checkLateralJoinTypeRefs` ports `check\_lateral\_ref\_ok` for a table function on the right of a RIGHT/FULL join\.
+    - It raises 42P10 "invalid reference to FROM\-clause entry for table …" with the DETAIL "The combining JOIN type must be INNER or LEFT for a LATERAL reference\."
+    - `AnalyzeError` gained `Detail`, which `toPlanError` carries through\.
+    - Unit test: `TestLateralRefAcrossRightFullJoinRejected`\.
+  - Deferred \(ledger\): the same check for a LATERAL sub\-SELECT on the right side\.
+  Movement: regress join 2686→2626 mismatch lines \(of 9403\); the case now finishes in 27 s instead of hitting the 120 s per\-case timeout\.
 - [x] units/internal/access/transam/xlog — TestCheckpointerSpreadHonoursDeadlines: spread checkpoint 559 ms against the 500 ms bound \(AI\-20261017\-005127\-001; repro: `go test \-timeout 10m \./internal/access/transam/xlog/`\)\.
   - Stale, passes at HEAD 1390b3901: the package passed, and the test passed 3 of 3 in isolation\. It is a timing bound
     under load: the 2026\-10\-17 00:51 nightly overlapped this loop's own gate runs, with host load average 7\.

@@ -452,7 +452,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 
 func toPlanError(err error) error {
 	if ae, ok := err.(*analyzer.AnalyzeError); ok {
-		return &PlanError{Pos: ae.Pos, Code: ae.Code, Message: ae.Message, Hint: ae.Hint}
+		return &PlanError{Pos: ae.Pos, Code: ae.Code, Message: ae.Message, Hint: ae.Hint, Detail: ae.Detail}
 	}
 	return err
 }
