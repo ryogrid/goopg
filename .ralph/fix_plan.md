@@ -17178,6 +17178,12 @@ verify each at HEAD when the task starts.
     - Movement: tap 035 scenario 1: pg18\-primary\-goopg\-standby PASS through "invalidated slots stay invalidated across a restart"; all\-pg18 reference PASS.
     - Both goopg\-primary pairings fail at scenario 1: a goopg primary writes no catalog snapshot\-conflict record for VACUUM FULL pg\_class \(M0149\-0039a\).
     - Next: M0149\-0039a \(done the same day; scenario 1 now 4/4 pairings\). Then scenario 1's tail \(WAL retention of invalidated slots\) and scenarios 2\+.
+  - 2026\-12\-11 slice 4 LANDED \(WAL retention, scenarios 2\-4\):
+    - Ported: invalidated slots do not retain WAL; scenario 2 \(VACUUM pg\_class\); scenario 3 \(VACUUM pg\_authid, a shared catalog\); scenario 4 \(VACUUM of a user table: no conflict\).
+    - pg\_stat\_reset\(\) now also clears the database's conflict counters \(pgstat\_reset\_counters\). confl\_active\_logicalslot read 2 in scenario 2 on goopg standbys.
+    - VACUUM of a shared virtual catalog \(pg\_authid\) vacuums global/<oid>. Its prune carries dbOid 0, which invalidates the slots of every database.
+    - Movement: tap 035 through scenario 4, 4/4 pairings.
+    - Next: scenario 5 \(on\-access pruning on a user\_catalog\_table relation\), upstream line ~790.
 - [x] **M0149-0039a — a goopg primary writes the catalog snapshot\-conflict records PG does: PRUNE\_ON\_ACCESS with isCatalogRel on catalog heaps**
   Kind: impl
   Parent: M0149-0039

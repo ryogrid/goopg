@@ -18637,6 +18637,14 @@ case "pg_char_to_encoding":
 	case "pg_stat_reset":
 		funcStats.resetAll()
 		relStats.resetAll()
+		// pgstat_reset_counters resets the current database's entry, its
+		// conflict_* counters (pg_stat_database_conflicts) included.
+		// M0149-0039.
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			if dbOid := im.DatabaseOid(currentDatabaseName(ctx)); dbOid != 0 {
+				catalog.DropRecoveryConflictStats(dbOid)
+			}
+		}
 		return NewStringDatum(""), nil
 	// pg_stat_clear_snapshot() → void: discards the current transaction's cached
 	// statistics snapshot (used with stats_fetch_consistency = 'snapshot'/'cache')

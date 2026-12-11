@@ -94,6 +94,21 @@ PG nodes use the test-module toolchain (`tmp/pg183-inj`: test_decoding, injectio
     while VACUUM FULL scans pg_class.
 - **Movement.** Scenario 1 passes in all four pairings.
 
+## Slice 4 (2026-12-11): WAL retention, scenarios 2 to 4
+
+- **Ported.**
+  - Invalidated slots do not retain WAL.
+  - Scenario 2: VACUUM pg_class with hot_standby_feedback off.
+  - Scenario 3: VACUUM pg_authid, a shared catalog.
+  - Scenario 4: VACUUM of a user table, where no conflict is expected.
+- **pg_stat_reset().** `pgstat_reset_counters` resets the current database's whole entry. goopg's reset now also
+  clears its `pg_stat_database_conflicts` counters. Without that, `confl_active_logicalslot` read 2 in scenario 2.
+- **Shared catalogs.** VACUUM of a shared virtual catalog vacuums its `global/<oid>` heap. The vacuum target carries
+  that RelFileNode, because `Catalog.RelFileNode` cannot name database 0.
+  - The prune record's database is 0, so the standby invalidates the matching slots in every database, as PG does for
+    `InvalidOid`.
+- **Movement.** Through scenario 4, 4/4 pairings.
+
 ## Not yet (ledger)
 
 - **user_catalog_table.** Relations with this option are not treated as catalogs for the flag.

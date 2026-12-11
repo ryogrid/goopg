@@ -218,6 +218,9 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			continue
 		}
 		rel := o.ctx.Catalog.RelFileNode(tbl)
+		if vt.heapRel != nil {
+			rel = *vt.heapRel
+		}
 		if vs.SkipLocked {
 			if !o.ctx.tryAcquireMaintenanceLock(rel, lmMode) {
 				// Only a relation the user named explicitly produces a WARNING;
@@ -425,6 +428,10 @@ func (o *vacuumOp) waitForDatabaseACLChange() {
 type vacuumTarget struct {
 	tbl      *catalog.Table
 	explicit bool
+	// heapRel, when set, is the on-disk heap of a virtual catalog
+	// (virtualCatalogHeap): Catalog.RelFileNode cannot name a shared
+	// catalog's global/ file. M0149-0039.
+	heapRel *storage.RelFileNode
 }
 
 // expandVacuumTargets resolves the VACUUM target list into the concrete heap
@@ -469,22 +476,25 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 		if tbl == nil {
 			return
 		}
+		var heapRel *storage.RelFileNode
 		if tbl.Virtual {
 			// A virtual catalog is one in-memory table shared by every
 			// database, but its heap is per database (base/<db>/1259 for
-			// pg_class): vacuum the connection's own heap. M0149-0039a.
+			// pg_class) or, for a shared catalog, global/ (global/1260 for
+			// pg_authid): vacuum that heap. M0149-0039a, M0149-0039.
 			cp := *tbl
 			cp.DBOid = nsOid
-			if !o.virtualCatalogHasHeap(&cp) {
+			rel, ok := o.virtualCatalogHeap(&cp)
+			if !ok {
 				return
 			}
-			tbl = &cp
+			tbl, heapRel = &cp, &rel
 		}
 		if tbl.PartitionMethod != "" && im != nil {
 			expandChildren(tbl)
 			return
 		}
-		out = append(out, vacuumTarget{tbl: tbl, explicit: explicit})
+		out = append(out, vacuumTarget{tbl: tbl, explicit: explicit, heapRel: heapRel})
 	}
 	if len(vs.Targets) > 0 {
 		for i, name := range vs.Targets {
@@ -787,21 +797,28 @@ func (o *vacuumOp) startVacuumProgress(tbl *catalog.Table, prog *vacuum.Progress
 	})
 }
 
-// virtualCatalogHasHeap reports whether a virtual catalog table (served from
-// goopg's in-memory catalog) also has an on-disk heap that VACUUM can clean:
-// a system catalog such as pg_class, whose heap goopg appends rows to and
-// marks dead on DROP. PG vacuums that heap, and at wal_level logical its
-// prune records carry isCatalogRel, which a hot standby turns into logical
-// slot invalidations (035's VACUUM FULL pg_class). M0149-0039a.
-func (o *vacuumOp) virtualCatalogHasHeap(tbl *catalog.Table) bool {
+// virtualCatalogHeap returns the on-disk heap of a virtual catalog table
+// (served from goopg's in-memory catalog) that VACUUM can clean: the
+// connection database's own heap (base/<db>/<oid>, pg_class) or, for a
+// shared catalog, global/<oid> (pg_authid), whichever exists with blocks.
+// goopg appends catalog rows to these heaps and marks them dead on DROP; PG
+// vacuums them, and at wal_level logical their prune records carry
+// isCatalogRel, which a hot standby turns into logical slot invalidations
+// (035's VACUUM pg_class / pg_authid). M0149-0039a, M0149-0039.
+func (o *vacuumOp) virtualCatalogHeap(tbl *catalog.Table) (storage.RelFileNode, bool) {
 	if tbl.OID == 0 || tbl.OID >= firstNormalObjectOID || o.ctx.Pool == nil {
-		return false
+		return storage.RelFileNode{}, false
 	}
-	rel := o.ctx.Catalog.RelFileNode(tbl)
-	// Exists first: NBlocks on a missing fork would create it empty.
-	if !o.ctx.Pool.Exists(rel) {
-		return false
+	perDB := o.ctx.Catalog.RelFileNode(tbl)
+	shared := storage.RelFileNode{DBOid: 0, RelOid: perDB.RelOid, Fork: storage.MainFork}
+	for _, rel := range []storage.RelFileNode{perDB, shared} {
+		// Exists first: NBlocks on a missing fork would create it empty.
+		if !o.ctx.Pool.Exists(rel) {
+			continue
+		}
+		if n, err := o.ctx.Pool.NBlocks(rel); err == nil && n > 0 {
+			return rel, true
+		}
 	}
-	n, err := o.ctx.Pool.NBlocks(rel)
-	return err == nil && n > 0
+	return storage.RelFileNode{}, false
 }

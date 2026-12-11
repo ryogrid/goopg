@@ -315,6 +315,74 @@ COMMIT`
 	// restart.
 	standby.Restart()
 	h.checkSlotsConflictReason("vacuum_full_", "rows_removed")
+
+	// Verify that invalidated logical slots do not lead to retaining WAL.
+	restartLSN := standby.SafePSQL("postgres", `SELECT restart_lsn FROM pg_replication_slots
+		WHERE slot_name = 'vacuum_full_activeslot' AND conflicting;`)
+	// As pg_walfile_name() can not be executed on the standby, get the WAL
+	// file name associated to this lsn from the primary
+	walfileName := primary.SafePSQL("postgres", "SELECT pg_walfile_name('"+restartLSN+"')")
+	// Generate some activity and switch WAL file on the primary
+	primary.AdvanceWAL(1)
+	primary.SafePSQL("postgres", "checkpoint;")
+	waitForReplayOf(t, primary, standby)
+	// Request a checkpoint on the standby to trigger the WAL file(s) removal
+	standby.SafePSQL("postgres", "checkpoint;")
+	if _, err := os.Stat(filepath.Join(standby.DataDir(), "pg_wal", walfileName)); err == nil {
+		t.Errorf("invalidated logical slots do not lead to retaining WAL: %s still in the standby's pg_wal (restart_lsn %s)", walfileName, restartLSN)
+	}
+
+	// Recovery conflict: Invalidate conflicting slots, including in-use
+	// slots. Scenario 2: conflict due to row removal with
+	// hot_standby_feedback off.
+	logStart = standby.LogSize()
+	h.reactiveSlotsChangeHFSAndWaitForXmins("vacuum_full_", "row_removal_", false, true)
+	h.waitUntilVacuumCanRemove("", `CREATE TABLE conflict_test(x integer, y text);
+							 DROP TABLE conflict_test;`, "pg_class")
+	h.checkForInvalidation("row_removal_", logStart, "with vacuum on pg_class")
+	h.checkSlotsConflictReason("row_removal_", "rows_removed")
+	h.makeSlotActive("row_removal_", false)
+	h.checkPgRecvlogicalStderr(`can no longer access replication slot "row_removal_activeslot"`)
+
+	// Recovery conflict: Same as Scenario 2 but on a shared catalog table.
+	// Scenario 3: conflict due to row removal with hot_standby_feedback off.
+	logStart = standby.LogSize()
+	h.reactiveSlotsChangeHFSAndWaitForXmins("row_removal_", "shared_row_removal_", false, true)
+	h.waitUntilVacuumCanRemove("", `CREATE ROLE create_trash;
+							 DROP ROLE create_trash;`, "pg_authid")
+	h.checkForInvalidation("shared_row_removal_", logStart, "with vacuum on pg_authid")
+	h.checkSlotsConflictReason("shared_row_removal_", "rows_removed")
+	h.makeSlotActive("shared_row_removal_", false)
+	h.checkPgRecvlogicalStderr(`can no longer access replication slot "shared_row_removal_activeslot"`)
+
+	// Recovery conflict: Same as Scenario 2 but on a non catalog table.
+	// Scenario 4: No conflict expected.
+	logStart = standby.LogSize()
+	h.reactiveSlotsChangeHFSAndWaitForXmins("shared_row_removal_", "no_conflict_", false, true)
+	h.waitUntilVacuumCanRemove("", `CREATE TABLE conflict_test(x integer, y text);
+							 INSERT INTO conflict_test(x,y) SELECT s, s::text FROM generate_series(1,4) s;
+							 UPDATE conflict_test set x=1, y=1;`, "conflict_test")
+	for _, slot := range []string{"no_conflict_inactiveslot", "no_conflict_activeslot"} {
+		if strings.Contains(standby.LogFrom(logStart), `invalidating obsolete replication slot "`+slot+`"`) {
+			t.Errorf("%s slot invalidation is not logged with vacuum on conflict_test", slot)
+		}
+	}
+	// Verify that pg_stat_database_conflicts.confl_active_logicalslot has not
+	// been updated
+	if !standby.PollQueryUntil("postgres",
+		"select (confl_active_logicalslot = 0) from pg_stat_database_conflicts where datname = 'testdb'", "t") {
+		t.Fatalf("confl_active_logicalslot not updated: timed out")
+	}
+	// Verify slots are reported as non conflicting in pg_replication_slots
+	if got := standby.SafePSQL("postgres", `select bool_or(conflicting) from
+		  (select conflicting from pg_replication_slots
+			where slot_type = 'logical')`); got != "f" {
+		t.Errorf("Logical slots are reported as non conflicting: got %q", got)
+	}
+	// Turn hot_standby_feedback back on
+	h.changeHotStandbyFeedbackAndWaitForXmins(true, false)
+	// Restart the standby node to ensure no slots are still active
+	standby.Restart()
 }
 
 // h035 carries 035's shared state for its helper subs.
