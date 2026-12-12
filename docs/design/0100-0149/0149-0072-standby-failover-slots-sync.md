@@ -111,7 +111,7 @@ with a PG 18.3 subscriber, and all-PG 18.3 as the port's own reference. PG nodes
   active. PG raises "cannot synchronize replication slots concurrently" (`SyncReplicationSlots` / `SlotSyncCtx`).
 - **Replay deviations.** goopg's heap update emitter never sets `XLOG_HEAP_INIT_PAGE`, so update redo still
   extends past EOF. No invalid-page table is kept. Both are in the ledger.
-- **Nearby, filed.** M0149-0140: `now()` is typed timestamp. M0149-0141: the `twophase` argument of
+- **Nearby, filed.** M0146-0163 (already open): `now()` is typed timestamp. M0149-0141: the `twophase` argument of
   `pg_create_logical_replication_slot` is ignored.
 - **two_phase at creation.** goopg still enables two_phase on a new subscription's slot with a follow-up
   `ALTER_REPLICATION_SLOT`, where `libpqrcv_create_slot` passes `TWO_PHASE` in the same `CREATE_REPLICATION_SLOT`

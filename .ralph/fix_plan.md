@@ -2156,11 +2156,13 @@ heuristic stays live.)
     - Verified: CREATE SEQUENCE; CHECKPOINT; nextval now writes "Sequence LOG" \(pg\_waldump\). TestMarkDirtyWillInitRecordNeverSubstitutesAnImage; TestPort\_Recovery001StreamRepFull PASS in all three pairings.
     - The general substitution for non\-will\-init records \(prune/freeze\) stays M0149\-0031f.
   Movement: tap 001 all\-goopg intermittent → deterministic pass \(sequence\-after\-checkpoint path\)
-- [ ] **regress/suite\-wedge\-nightly\-20261212 — the join case hit the 120 s per\-case timeout** \(AI\-20261212\-002211\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/join' \./internal/testport/`\)
+- [x] **regress/suite\-wedge\-nightly\-20261212 — the join case hit the 120 s per\-case timeout** \(AI\-20261212\-002211\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/join' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Nightly 20261212 at 66e50e1ae: 1 case wedged \(join\), not a baseline\-pass case; its output is truncated, so this is a wedge, not an output divergence. Evidence ci/logs/20261212\-002211/testport/go\-test.log.
   - join is one of the four known nondeterministic regress cases \(regress\_plpgsql\_case\_is\_nondeterministic\). Check first whether the cluster was starved \(the nightly ran beside this loop's 035 / 019 TAP runs\) before suspecting a planner hang.
+  - 2026\-12\-12 \(fixed in f25ef36ab\): a missing check, not a starved cluster: goopg ran `generate\_series\(0, a\.f1\)` across a RIGHT JOIN that PG rejects\. The fix notes are in the duplicate entry "regress/suite\-wedge" at the top of this section, filed because a search for this one missed its escaped hyphens\.
+  Movement: yes — regress join 2686→2626
 
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
@@ -19046,10 +19048,12 @@ verify each at HEAD when the task starts.
   Kind: impl
   Parent: none \(found while porting M0149\-0027\)
   - PG's CleanupAfterArchiveRecovery renames the last, partly\-filled segment of the old timeline to `<seg>.partial` and XLogArchiveNotify\-s it when archiving is active \(028's comment lists `000000010000000000000003.partial` in the archive\); goopg's standby and archive\-recovery promotions leave the segment under its full name with no .partial. 028 does not depend on it.
-- [ ] **M0149-0097 — 018\_wal\_optimize now fails earlier: duplicate key in the ins\_trunc case**
+- [x] **M0149-0097 — 018\_wal\_optimize now fails earlier: duplicate key in the ins\_trunc case**
   Kind: impl
   Parent: none \(found while porting M0149\-0028\)
   - TestPort\_Recovery018WalOptimize minimal and replica fail at "BEGIN; CREATE TABLE ins\_trunc \(id serial PRIMARY KEY …\); INSERT …; TRUNCATE ins\_trunc; INSERT …" with "Key \(id\)=\(1\) already exists" — reproduced on HEAD 91bd9e77b before the M0149\-0028 changes. The inventory row records 40/42 with only check\_orphan\_relfilenodes failing, so the TRUNCATE\-in\-transaction case regressed since 2bd12fdbe.
+  - 2026\-12\-12 \(stale, no change here\): TestPort\_Recovery018WalOptimize passes minimal and replica at e0c736e98, 3 of 3 runs\. e7066dc0f \(M0149\-0006b\) recorded 42/42\.
+  Movement: none — stale: the failure is gone at HEAD
 - [ ] **M0149-0098 — an index key that fails to encode silently drops the row from the index**
   Kind: impl
   Parent: none
@@ -19230,13 +19234,14 @@ verify each at HEAD when the task starts.
   - > **ESCALATION 2026-12-01 — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - Reproduced: after a clean restart pg\_index.indisclustered is false, relrowsecurity and relforcerowsecurity are false, and pg\_policy has no rows. The apply worker refuses a table with row security only while the flag is set \(applyworker\_privilege.go:115\), so that refusal is probably lost too \(not tested\). Policies are never enforced on scans anyway \(M0134-0163a\). Grants: M0146-0161.
   - Also reproduced: in a database other than the default one, CLUSTER plain USING ix\_plain fails with: index "ix\_plain" for table "plain" does not exist.
-- [ ] **M0149-0123 — recovery ports 012 and 018 fail** \(filed 2026-12-01 by M0149-0080h\)
+- [x] **M0149-0123 — recovery ports 012 and 018 fail** \(filed 2026-12-01 by M0149-0080h\)
   Kind: impl
   Movement: none — filed only
   Parent: none
   - Same failures at a207ebb9b and 0ea86111b. 012, pg18-primary-goopg-standby: after promotion "function hs\_subxids is not unique", then "prepared transaction with identifier xact\_012\_1 does not exist". M0149-0015 is marked done, so this is a regression. 018, minimal and replica: "duplicate key value violates unique constraint ins\_trunc\_pkey" \(M0149-0006 is still open\). Start by bisecting both.
   - 2026\-12\-09: the 012 half is fixed \(AI\-20261209\-094030\-005: routine signature keys and the pg\_proc name
     index; 012 passes 3/3 pairings\). The 018 half \(duplicate key on ins\_trunc\_pkey\) remains; M0149\-0006 owns it.
+  - 2026\-12\-12 \(stale\): the 018 half is the M0149\-0097 failure and passes too; 012 passes 3/3 pairings\. 3 of 3 runs at e0c736e98\.
 - [ ] **M0149-0124 — two subscriptions writing to one table store a duplicate primary key** \(filed 2026-12-01 by M0149-0081a; S2 — data corruption, reproduced\)
   Kind: impl
   Movement: none — correctness — no plan instrument
@@ -19341,13 +19346,14 @@ verify each at HEAD when the task starts.
   - Seen on a fresh goopg cluster: `CREATE ROLE r1 LOGIN` twice reports CREATE ROLE both times, and so does a third from another database\. pg\_roles then shows one r1\.
   - PG 18\.3: CreateRole \(user\.c\) raises ERRCODE\_DUPLICATE\_OBJECT "role \"%s\" already exists"\.
   - Found when the 040 port wrongly created repl\_role twice: the PG pairings failed and the goopg pairings did not\. The port is fixed, so 040 no longer depends on this\.
-- [ ] **M0149-0140 — now\(\) and current\_timestamp are typed timestamp without time zone; PG types them timestamptz** \(filed 2026\-12\-12 from M0149\-0072f; nearby, not worked\)
+- [x] **M0149-0140 — now\(\) and current\_timestamp are typed timestamp without time zone; PG types them timestamptz** \(filed 2026\-12\-12 from M0149\-0072f; nearby, not worked\)
   Kind: impl
   Movement: none — expression typing — no plan instrument
   Parent: none
   - Seen on a fresh goopg cluster: `SELECT pg\_typeof\(now\(\)\), pg\_typeof\(current\_timestamp\)` gives timestamp without time zone twice\.
   - So `SELECT current\_timestamp` prints no UTC offset, while now\(\)::text does\.
   - PG 18\.3: now\(\) returns timestamptz \(pg\_proc prorettype 1184\), and SQLValueFunction SVFOP\_CURRENT\_TIMESTAMP is timestamptz\.
+  - 2026\-12\-12 \(closed as a duplicate\): M0146\-0163 already files this defect and stays open\.
 - [ ] **M0149-0141 — pg\_create\_logical\_replication\_slot ignores its twophase argument** \(filed 2026\-12\-12 from M0149\-0072f; nearby, not worked\)
   Kind: impl
   Movement: none — slot creation — no plan instrument
