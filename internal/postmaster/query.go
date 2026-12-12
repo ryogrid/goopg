@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/utils/misc"
-	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/errcodes"
@@ -111,92 +110,6 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 			}
 		}
 		return s.respondSelectOne(w)
-	}
-
-	// A GRANT/REVOKE … ON TYPE|DOMAIN … changes pg_type.typacl, which is
-	// heap-backed (PG18-standby basebackup parity, M0097-0022) — unlike the
-	// table/sequence/schema/function ACLs the server records virtually below. It
-	// must run through the executor (dispatchSimpleQueryViaExecutor at the foot of
-	// this function), where an *executor.Context is in scope to re-sync the heap
-	// row; execCompatNoop updates the OID-keyed ACL store and rewrites the
-	// pg_type row. Exclude it from the server GRANT/REVOKE fast path so it falls
-	// through. M0119-0004-ACLHEAP.
-	// `GRANT/REVOKE … ON DATABASE …` changes pg_database.datacl, also heap-backed
-	// (a SHARED cluster-wide catalog), so it must run through the executor
-	// alongside TYPE/DOMAIN rather than the server's own ACL fast path below
-	// (which only records the virtually-served relation/schema/function ACLs).
-	// "database" is already excluded from that fast path's actual recording via
-	// nonTableGrantObjects (grant_ddl.go), but without this the fast path still
-	// short-circuits with an empty no-op "GRANT"/"REVOKE" completion before the
-	// executor ever sees the statement, so execDatabaseACLChange never ran for a
-	// single-statement autocommit GRANT ON DATABASE. M0119-0004-ACLHEAP (datacl
-	// half).
-	// `GRANT/REVOKE … ON PARAMETER …` changes pg_parameter_acl. It is a
-	// goopg-virtual-only catalog (no heap row to re-sync), but like role
-	// membership the server's virtual-ACL fast path below has no model for
-	// it (tryRecordTableGrant/tryRecordTableRevoke's nonTableGrantObjects
-	// already excludes "parameter" from being recorded there, but without
-	// this it would still short-circuit to an empty no-op completion before
-	// the executor ever sees the statement) — route it to the executor
-	// alongside TYPE/DOMAIN/DATABASE instead. M0119-0004-ACLHEAP (parameter
-	// ACL half).
-	isHeapACLObject := strings.Contains(upper, " ON TYPE ") || strings.Contains(upper, " ON DOMAIN ") ||
-		strings.Contains(upper, " ON DATABASE ") || strings.Contains(upper, " ON PARAMETER ") ||
-		// pg_largeobject_metadata.lomacl is heap-backed (M0149-0001h1a).
-		strings.Contains(upper, " ON LARGE OBJECT")
-	// A column-level GRANT/REVOKE — `GRANT <priv>(<cols>) ON [TABLE] <name> …` —
-	// changes pg_attribute.attacl, which is heap-backed like pg_type.typacl, so it
-	// too must run through the executor (where an *executor.Context re-syncs the heap
-	// row). Its signature is a parenthesised column list BEFORE the ON keyword (a
-	// function GRANT's parens follow ON), so a '(' earlier than " ON " marks it.
-	// M0119-0004-ACLHEAP (attacl half).
-	if onPos := strings.Index(upper, " ON "); onPos > 0 {
-		if lp := strings.IndexByte(upper, '('); lp >= 0 && lp < onPos {
-			isHeapACLObject = true
-		}
-	}
-	// GRANT/REVOKE role membership (`GRANT <role> TO <role>`) has no `ON
-	// <object>` clause at all — the discriminator vs. every privilege-GRANT
-	// variant above, which all require one. It changes pg_auth_members, which
-	// the server's virtual-ACL fast path below does not model
-	// (tryRecordTableGrant/tryRecordTableRevoke, grant_ddl.go, both bail
-	// immediately on a missing " on "), so it must run through the executor
-	// (execCompatNoop → execRoleMembershipChange) where the parser's
-	// RoleMembershipChange is available. M0119-0004-ACLHEAP.
-	if !strings.Contains(upper, " ON ") {
-		isHeapACLObject = true
-	}
-
-	// A single-statement, autocommit table-level GRANT is recorded in the
-	// catalog ACL store so SET ROLE + a privileged command (e.g. TRUNCATE) is
-	// enforced (truncate-conflict isolation spec, M0118-0008). Inside an
-	// explicit transaction we fall through to the executor's no-op path so
-	// transaction state and the protocol response are handled normally.
-	// A REVOKE is recorded symmetrically (DU-002 slice 338). The changed
-	// catalog rows are written too, so the privileges survive a restart
-	// (M0146-0161).
-	if tag := strings.ToUpper(firstWordLower(matchable)); (tag == "GRANT" || tag == "REVOKE") && !isHeapACLObject && (connTx == nil || !connTx.InExplicit()) {
-		readOnly := false
-		if _, v, ok := sess.Get("default_transaction_read_only"); ok {
-			readOnly = v == "on"
-		}
-		if err := s.execAutocommitACL(matchable, connTx, searchPathSchemas(sess), readOnly); err != nil {
-			code := errcodes.FeatureNotSupported
-			var ee *executor.ExecError
-			switch {
-			case errors.Is(err, errGrantOptionToPublic):
-				code = errcodes.InvalidGrantOperation
-			case errors.As(err, &ee):
-				return s.writeQueryError(w, errcodes.Code(ee.Code), ee.Message)
-			case !errors.Is(err, errGrantorMustBeCurrentUser):
-				code = errcodes.InternalError
-			}
-			return s.writeQueryError(w, code, err.Error())
-		}
-		if err := w.WriteCommandComplete(tag); err != nil {
-			return err
-		}
-		return w.ReadyForQuery()
 	}
 
 	switch {

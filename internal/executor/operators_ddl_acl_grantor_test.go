@@ -7,6 +7,16 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
+// catalogWithRoles is an empty catalog with the given roles: a GRANT or REVOKE
+// refuses one that does not exist.
+func catalogWithRoles(roles ...string) *catalog.InMemory {
+	cat := catalog.NewInMemory()
+	for _, r := range roles {
+		cat.RegisterRole(r)
+	}
+	return cat
+}
+
 // attrACLTestTable creates a minimal one-column table for execAttrACLChange
 // tests, mirroring the CreateTable fixture shape used across the executor
 // package (e.g. applyworker_test.go's TestPrimaryKeyOnlyRow).
@@ -29,7 +39,7 @@ func attrACLTestTable(t *testing.T, cat *catalog.InMemory, name string) *catalog
 // TestRelaclTextGrantor/TestAttrACLTextGrantor for the shared tableACLs/
 // tableACLGrantor store typacl also renders through.
 func TestExecTypeACLChangeStampsActingRoleAsGrantor(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	et, err := cat.RegisterEnum("acl_grantor_enum", []string{"a", "b"})
 	if err != nil {
 		t.Fatalf("RegisterEnum: %v", err)
@@ -64,7 +74,7 @@ func TestExecTypeACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 // analogue of TestExecTypeACLChangeStampsActingRoleAsGrantor — datacl shares
 // the same grantor-aware GrantTablePrivilegeAs primitive.
 func TestExecDatabaseACLChangeStampsActingRoleAsGrantor(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	dbOid := cat.DBOID()
 	op := &ddlOp{ctx: &Context{Catalog: cat, CurrentDatabase: "postgres", NonSuperuserRole: "bob"}}
 
@@ -87,7 +97,7 @@ func TestExecDatabaseACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 // analogue of TestExecTypeACLChangeStampsActingRoleAsGrantor — paracl shares
 // the same grantor-aware GrantTablePrivilegeAs primitive.
 func TestExecParameterACLChangeStampsActingRoleAsGrantor(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	op := &ddlOp{ctx: &Context{Catalog: cat, GetSetting: sessionGetSetting(), NonSuperuserRole: "bob"}}
 
 	pc := &parser.ParameterACLChange{
@@ -113,7 +123,7 @@ func TestExecParameterACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 // omitting the clause, mirroring
 // TestTryRecordTableGrantGrantedByCurrentUserIsNoop for the table-ACL path.
 func TestExecACLChangeGrantedByCurrentUserIsNoop(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	et, err := cat.RegisterEnum("acl_grantedby_enum", []string{"a", "b"})
 	if err != nil {
 		t.Fatalf("RegisterEnum: %v", err)
@@ -153,7 +163,7 @@ func TestExecACLChangeGrantedByCurrentUserIsNoop(t *testing.T) {
 // aclchk.c:394-412, the shared InternalGrant check every object-privilege
 // GRANT/REVOKE variant runs through).
 func TestExecACLChangeGrantedByOtherRoleErrors(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	et, err := cat.RegisterEnum("acl_grantedby_err_enum", []string{"a", "b"})
 	if err != nil {
 		t.Fatalf("RegisterEnum: %v", err)
@@ -209,7 +219,7 @@ func TestExecACLChangeGrantedByOtherRoleErrors(t *testing.T) {
 // `GRANTED BY <acting role>` clause on a column GRANT is accepted as a no-op
 // confirmation exactly like omitting the clause.
 func TestExecAttrACLChangeGrantedByCurrentUserIsNoop(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	tbl := attrACLTestTable(t, cat, "attracl_grantedby_noop")
 	op := &ddlOp{ctx: &Context{Catalog: cat, NonSuperuserRole: "bob"}}
 
@@ -233,7 +243,7 @@ func TestExecAttrACLChangeGrantedByCurrentUserIsNoop(t *testing.T) {
 // naming a role other than the acting one is rejected 0A000, never silently
 // substituted as the recorded grantor.
 func TestExecAttrACLChangeGrantedByOtherRoleErrors(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	tbl := attrACLTestTable(t, cat, "attracl_grantedby_err")
 	op := &ddlOp{ctx: &Context{Catalog: cat, NonSuperuserRole: "bob"}}
 

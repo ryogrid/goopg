@@ -471,9 +471,6 @@ type Server struct {
 	// extended dispatch paths (statement_log.go). logStmtNone (the
 	// default) makes logStatement a cheap no-op.
 	logStmtLevel logStatementLevel
-
-	// aclMu serialises autocommit GRANT / REVOKE (execAutocommitACL).
-	aclMu sync.Mutex
 }
 
 // New constructs a Server but does not start listening. Use Run to start.
@@ -1952,6 +1949,21 @@ func (s *Server) sendStartupReply(w *libpq.FrameWriter, sess *misc.SessionRegist
 func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Logger) {
 	if connTx == nil || !connTx.InExplicit() || s.cfg.TxnMgr == nil {
 		return
+	}
+	// As on ROLLBACK, what the transaction changed outside its heap rows
+	// (TRUNCATE, created and dropped relations, ACLs) is put back first.
+	if sess := connTx.Session(); sess != nil && s.cfg.Catalog != nil {
+		ectx := executor.NewContext()
+		defer ectx.CloseSubPlans()
+		ectx.Ctx = context.Background() // the connection's is cancelled
+		ectx.Pool, ectx.Catalog, ectx.TxnMgr = s.cfg.Pool, s.cfg.Catalog, s.cfg.TxnMgr
+		ectx.WAL, ectx.VM, ectx.FSM, ectx.Tx = s.cfg.WAL, s.cfg.VM, s.cfg.FSM, connTx.Tx()
+		if s.pc != nil {
+			ectx.OnCommitDDL = s.pc.Invalidate
+		}
+		ectx.CurrentDatabaseOid = resolveConnDBOid(s.cfg.Catalog, connTx.DBName)
+		ectx.Session = sess
+		executor.ProcessRollbackUndos(ectx, sess)
 	}
 	_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
 	if s.cfg.Catalog != nil {

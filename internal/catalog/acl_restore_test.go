@@ -18,7 +18,9 @@ func TestRestoreObjectACL(t *testing.T) {
 		{"only the owner's full entry", "postgres", []ACLEntry{{"postgres", "postgres", "arwdDxtm"}}, "{postgres=arwdDxtm/postgres}", true},
 		{"owner revoked, one grantee", "postgres", []ACLEntry{{"r", "postgres", "r"}}, "{r=r/postgres}", false},
 		{"emptied", "d", nil, "{}", false},
-		{"entry for postgres on another role's object", "d", []ACLEntry{{"d", "d", "r"}, {"postgres", "d", "arwdDxtm"}}, "{d=r/d}", false},
+		{"entry for postgres on another role's object", "d", []ACLEntry{{"d", "d", "r"}, {"postgres", "d", "arwdDxtm"}}, "{d=r/d,postgres=arwdDxtm/d}", false},
+		{"two grantors, owner's entry last", "d", []ACLEntry{{"r", "d", "r*"}, {"x", "r", "r"}, {"x", "d", "r"}, {"d", "d", "arwdDxtm"}},
+			"{r=r*/d,x=r/r,x=r/d,d=arwdDxtm/d}", true},
 	} {
 		im := NewInMemory()
 		im.GrantTablePrivilege(oid, "stale", "SELECT")

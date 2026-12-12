@@ -2742,13 +2742,13 @@ type Catalog interface {
 	// ForeignServerOID returns the stable OID of the named foreign server
 	// (CREATE SERVER) under dbOid (variadic, defaults to DefaultDBOid), or 0
 	// if not found. Used by the FOREIGN SERVER GRANT recorder
-	// (internal/server/grant_ddl.go) to resolve the object named in
+	// (executor/object_acl.go) to resolve the object named in
 	// `GRANT … ON FOREIGN SERVER <name> TO …` to the OID-keyed ACL store key.
 	// DU-002 slice 427; dbOid scoping: M0122-0007 4e follow-up 36.
 	ForeignServerOID(name string, dbOid ...uint32) uint32
 	// ForeignDataWrapperOID returns the stable OID of the named FDW (CREATE
 	// FOREIGN DATA WRAPPER), or 0 if not found. Used by the FOREIGN DATA WRAPPER
-	// GRANT recorder (internal/server/grant_ddl.go) to resolve the object named
+	// GRANT recorder (executor/object_acl.go) to resolve the object named
 	// in `GRANT … ON FOREIGN DATA WRAPPER <name> TO …` to the OID-keyed ACL
 	// store key. DU-002 slice 428.
 	ForeignDataWrapperOID(name string, dbOid ...uint32) uint32
@@ -3313,6 +3313,12 @@ type InMemory struct {
 	// different, nonexistent role). DU-002 slice 337.
 	roleACLDisplay map[string]string
 
+	// aclItems is the same ACL as its exact aclitem list, which the maps above
+	// cannot express (two grantors for one grantee, the order of the owner's
+	// entry). RestoreObjectACL sets it and any other writer drops it; while it
+	// is set, the ACL columns are rendered from it. M0146-0161a.
+	aclItems map[uint32][]aclExactItem
+
 	// relACLEmptied records relations whose ACL was explicitly materialized to an
 	// empty aclitem array {} — the state PostgreSQL leaves pg_class.relacl in after
 	// a `REVOKE ALL ON TABLE t FROM <owner>` (the owner's implicit default
@@ -3560,6 +3566,7 @@ type InMemory struct {
 	// PRIMARY KEY wait on it (mvcc.WaitForXID). Design 0118-0109
 	// (intra-grant-inplace).
 	tableACLChangeXID   map[uint32]uint32
+	aclWriterXID        map[uint32]uint32 // see ClaimACLChange; same mutex
 	tableACLChangeXIDMu sync.Mutex
 
 	// tablePendingDropXID maps a table OID → the XID of the in-flight transaction
@@ -4654,6 +4661,7 @@ func NewInMemory() *InMemory {
 		tableACLs:          make(map[uint32]map[string]map[string]bool),
 		tableACLGrantor:    make(map[uint32]map[string]string),
 		tableACLOrder:      make(map[uint32][]string),
+		aclItems:           make(map[uint32][]aclExactItem),
 		roleACLDisplay:     make(map[string]string),
 		relACLEmptied:      make(map[uint32]bool),
 		relACLOwnerRevoked: make(map[uint32]bool),
@@ -18517,6 +18525,7 @@ func (c *InMemory) GrantTablePrivilegeAs(relOID uint32, role, priv string, withG
 		delete(c.relACLEmptied, relOID)
 		delete(c.relACLOwnerRevoked, relOID)
 	}
+	delete(c.aclItems, relOID)
 	byRole := c.tableACLs[relOID]
 	if byRole == nil {
 		byRole = make(map[string]map[string]bool)
@@ -18588,6 +18597,7 @@ func (c *InMemory) RevokeTablePrivilege(relOID uint32, role, priv string) {
 	if privs == nil {
 		return
 	}
+	delete(c.aclItems, relOID)
 	delete(privs, priv)
 	if len(privs) == 0 {
 		delete(byRole, role)
@@ -18769,6 +18779,7 @@ func (c *InMemory) MaterializeOwnerACL(relOID uint32, owner string, ownerPrivs [
 	if _, ok := byRole[owner]; ok {
 		return // owner entry already materialized; do not clobber a prior revoke
 	}
+	delete(c.aclItems, relOID)
 	privs := make(map[string]bool, len(ownerPrivs))
 	for _, p := range ownerPrivs {
 		p = strings.ToUpper(strings.TrimSpace(p))
@@ -19464,6 +19475,12 @@ func (c *InMemory) relaclTextLockedFor(relOID uint32, privOrder []aclPrivLetter,
 	ownerName, ownerNamed := c.aclOwnerDisplay[relOID]
 	if len(ownerRole) > 0 && ownerRole[0] != "" {
 		ownerName, ownerNamed = ownerRole[0], true
+	}
+	if items, ok := c.aclItems[relOID]; ok {
+		if !ownerNamed {
+			ownerName = aclOwnerRole
+		}
+		return renderExactACL(items, ownerName, privOrder)
 	}
 	if len(byRole) == 0 {
 		if c.relACLEmptied[relOID] || c.relACLOwnerRevoked[relOID] {
@@ -23266,6 +23283,7 @@ func (c *InMemory) DropTable(name parser.ObjectName, dbOid ...uint32) error {
 	delete(ns.tables, k)
 	delete(c.tableACLs, tbl.OID) // forget any granted privileges (M0118-0008)
 	delete(c.tableACLOrder, tbl.OID)
+	delete(c.aclItems, tbl.OID)
 	return nil
 }
 
@@ -23299,6 +23317,7 @@ func (c *InMemory) DropSessionTempObjects(owner string) int {
 		delete(c.ns(DefaultDBOid).tables, k)
 		delete(c.tableACLs, tbl.OID)
 		delete(c.tableACLOrder, tbl.OID)
+		delete(c.aclItems, tbl.OID)
 	}
 	return len(victims)
 }
@@ -23963,6 +23982,21 @@ func (c *InMemory) IndexRelFileNode(index *Index) storage.RelFileNode {
 	return storage.RelFileNode{TblOid: index.Tablespace, DBOid: dbOid, RelOid: index.OID, Fork: storage.MainFork}
 }
 
+// UserRelations returns every user relation of one database: tables, views,
+// materialized views, foreign tables and sequences. M0146-0161a.
+func (c *InMemory) UserRelations(dbOid uint32) []*Table {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ns := c.ns(dbOid)
+	var out []*Table
+	for _, t := range ns.tables {
+		if t.OID >= FirstUserOID {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // AllTables returns deep copies of every non-virtual user table
 // in the catalog, in OID order. Used by the M0008 logical-decoding
 // snapshot builder to freeze the schema as it stood at slot
@@ -24105,6 +24139,23 @@ func (c *InMemory) TableACLChangeXID(oid uint32) storage.TransactionID {
 	c.tableACLChangeXIDMu.Lock()
 	defer c.tableACLChangeXIDMu.Unlock()
 	return storage.TransactionID(c.tableACLChangeXID[oid])
+}
+
+// ClaimACLChange makes xid the writer of object oid's ACL and returns 0, or,
+// when running says the last writer is another transaction still in progress,
+// returns that one's XID. PG's lock here is the catalog tuple's xmax.
+// M0146-0161a.
+func (c *InMemory) ClaimACLChange(oid, xid uint32, running func(xid uint32) bool) uint32 {
+	c.tableACLChangeXIDMu.Lock()
+	defer c.tableACLChangeXIDMu.Unlock()
+	if prev := c.aclWriterXID[oid]; prev != 0 && prev != xid && running(prev) {
+		return prev
+	}
+	if c.aclWriterXID == nil {
+		c.aclWriterXID = make(map[uint32]uint32)
+	}
+	c.aclWriterXID[oid] = xid
+	return 0
 }
 
 // SetTablePendingDropXID records xid as the in-flight transaction that issued a

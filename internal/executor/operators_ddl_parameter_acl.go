@@ -84,21 +84,25 @@ func (o *ddlOp) checkParameterACLName(name string) error {
 // never creating a row (goopg previously materialized one unconditionally,
 // a divergence fixed alongside this validation). The grantor stamped on each
 // grant is the session's current effective role (o.ctx.NonSuperuserRole,
-// empty meaning the bootstrap superuser), mirroring tryRecordTableGrant's/
+// empty meaning the bootstrap superuser), mirroring aclApplyGrant's/
 // execTypeACLChange's grantor attribution — paracl shares the same
 // tableACLs/tableACLGrantor store via relaclTextLockedFor, so no separate
 // grantor map was needed here.
 // M0119-0004-ACLHEAP (parameter ACL half).
 func (o *ddlOp) execParameterACLChange(pc *parser.ParameterACLChange) error {
-	if err := checkGrantedByCurrentUser(o.ctx.ActingRole(), pc.GrantedBy); err != nil {
-		return err
-	}
 	if err := checkGrantOptionToPublic(pc.Revoke, pc.WithGrantOption, pc.Grantees); err != nil {
 		return err
 	}
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
+	}
+	if err := aclCheckGrantedBy(o.ctx, im, pc.GrantedBy); err != nil {
+		return err
+	}
+	grantees, err := aclRoleNames(o.ctx, im, pc.Grantees)
+	if err != nil {
+		return err
 	}
 	var privs []string
 	for _, p := range pc.Privileges {
@@ -113,6 +117,7 @@ func (o *ddlOp) execParameterACLChange(pc *parser.ParameterACLChange) error {
 				continue
 			}
 			oid := im.ParameterACLOID(name)
+			recordCatalogUndo(o.ctx, im.SnapshotACLEntry(oid))
 			// Seed the owner's implicit acldefault('p', …) set while paracl is
 			// still NULL so an owner-side REVOKE leaves the surviving privileges
 			// explicit (mirrors execDatabaseACLChange's REVOKE branch). Unlike
@@ -121,7 +126,7 @@ func (o *ddlOp) execParameterACLChange(pc *parser.ParameterACLChange) error {
 			if im.ParameterACLText(oid) == "" {
 				im.MaterializeOwnerACL(oid, "postgres", parameterACLAllPrivs)
 			}
-			for _, role := range pc.Grantees {
+			for _, role := range grantees {
 				for _, p := range privs {
 					im.RevokeTablePrivilege(oid, role, p)
 				}
@@ -133,7 +138,8 @@ func (o *ddlOp) execParameterACLChange(pc *parser.ParameterACLChange) error {
 				}
 			}
 			oid := im.ParameterACLOID(name)
-			for _, role := range pc.Grantees {
+			recordCatalogUndo(o.ctx, im.SnapshotACLEntry(oid))
+			for _, role := range grantees {
 				for _, p := range privs {
 					im.GrantTablePrivilegeAs(oid, role, p, pc.WithGrantOption, o.ctx.ActingRole())
 				}

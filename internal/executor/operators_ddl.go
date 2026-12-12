@@ -21212,6 +21212,18 @@ func stampCatalogRows(ctx *Context, rel storage.RelFileNode, xmax storage.Transa
 	stampCatalogRowsTuple(ctx, rel, xmax, func(ht storage.HeapTuple) bool { return match(ht.Data) })
 }
 
+// catalogTupleDeleted reports whether h has a deleter other than one that
+// rolled back: such a row version is the live one again. M0146-0161a.
+func catalogTupleDeleted(ctx *Context, h storage.HeapTupleHeader) bool {
+	return h.Xmax != storage.InvalidTransactionID && (ctx.TxnMgr == nil || !ctx.TxnMgr.IsAborted(h.Xmax))
+}
+
+// catalogTupleLive reports whether h is the version a catalog update replaces.
+func catalogTupleLive(ctx *Context, h storage.HeapTupleHeader) bool {
+	return h.Xmin != storage.InvalidTransactionID && (ctx.TxnMgr == nil || !ctx.TxnMgr.IsAborted(h.Xmin)) &&
+		!catalogTupleDeleted(ctx, h)
+}
+
 // stampCatalogRowsTuple is stampCatalogRows with the whole HeapTuple handed to
 // the predicate.
 //
@@ -21256,7 +21268,7 @@ func stampCatalogRowsTuple(ctx *Context, rel storage.RelFileNode, xmax storage.T
 				if ht.Header.Xmin == storage.InvalidTransactionID {
 					continue
 				}
-				if ht.Header.Xmax != storage.InvalidTransactionID {
+				if catalogTupleDeleted(ctx, ht.Header) {
 					continue
 				}
 				if !match(ht) {
@@ -25592,50 +25604,6 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			}
 		}
 	}
-	// A GRANT/REVOKE … ON [TABLE] <name> changes the pg_class ACL. As with the
-	// database case above, the lock IS the pg_class tuple's xmax, so a concurrent
-	// in-place pg_class update (ALTER TABLE ADD PRIMARY KEY setting relhasindex)
-	// must wait for the ACL-change transaction to commit/abort. We record the
-	// writer XID keyed by the table OID; execAlterTableAddPrimaryKey waits on it
-	// via mvcc.WaitForXID. Design 0118-0109 (intra-grant-inplace).
-	if s.TableACL != "" {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && o.ctx.TxnMgr != nil {
-			if tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: s.TableACL}, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok && tbl != nil {
-				// Record this ACL change as the pg_class tuple xmax BEFORE waiting,
-				// so a concurrent ADD PRIMARY KEY that blocks behind us observes our
-				// XID and serialises after our commit (intra-grant-inplace perm 7).
-				if err := o.ctx.MaterializeWriterXID(); err == nil {
-					im.SetTableACLChangeXID(tbl.OID, uint32(o.ctx.Tx.XID))
-				}
-				// PostgreSQL's GRANT/REVOKE acquires a LockTuple on the pg_class
-				// row and then awaits the tuple's current xmax/multixact before its
-				// heap_update. Replay that: wait on any conflicting concurrent
-				// explicit rowmark (SELECT … FROM pg_class … FOR NO KEY UPDATE /
-				// SHARE / UPDATE) held by another transaction. The wait is
-				// deadlock-aware — perm 8 forms a cycle (GRANT awaits the rowmark
-				// while ADD PRIMARY KEY blocks behind GRANT) and surfaces 40P01.
-				// Design 0118-0114 (intra-grant-inplace perms 7-8).
-				if ee := o.waitForPgClassRowMarks(tbl); ee != nil {
-					return ee
-				}
-				// SearchSysCacheLocked1() semantics: PG's GRANT/REVOKE locked the
-				// pg_class tuple, then re-reads it after the wait. If a concurrent
-				// transaction committed a DELETE of that tuple while we waited
-				// (intra-grant-inplace perm 10: drop1 = DELETE FROM pg_class,
-				// committed at c1 while revoke4 blocked behind sfu3's rowmark), the
-				// tuple is gone and the lookup fails with the internal "cache lookup
-				// failed for relation <oid>" elog. The spec's DO block EXCEPTION
-				// handler catches it and re-raises a REDACTED WARNING. Design
-				// 0118-0117 (intra-grant-inplace perm 10).
-				if _, stillThere := im.LookupTableByOID(tbl.OID); !stillThere {
-					return &ExecError{
-						Code:    "XX000",
-						Message: fmt.Sprintf("cache lookup failed for relation %d", tbl.OID),
-					}
-				}
-			}
-		}
-	}
 	// A GRANT/REVOKE … ON TYPE|DOMAIN … changes pg_type.typacl. Unlike
 	// table/schema/function ACLs (whose catalogs goopg serves virtually, so the
 	// server short-circuit records them), pg_type is heap-backed for PG18-standby
@@ -25675,6 +25643,11 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 	// executor here. M0119-0004-ACLHEAP (parameter ACL half).
 	if s.ParameterACLChange != nil {
 		if err := o.execParameterACLChange(s.ParameterACLChange); err != nil {
+			return err
+		}
+	}
+	if s.ObjectACL != nil {
+		if err := o.execObjectACLChange(s.ObjectACL); err != nil {
 			return err
 		}
 	}
@@ -26241,7 +26214,20 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				}
 				return &ExecError{Code: "42P06", Message: fmt.Sprintf("schema %q already exists", schemaName)}
 			}
+			// CreateSchemaCommand: the AUTHORIZATION role owns the schema, or
+			// else the current user. M0146-0161a.
+			owner := o.currentDDLOwnerOID()
+			if s.SchemaAuthRole != "" {
+				oids, err := aclRoleOIDs(o.ctx, im, []string{s.SchemaAuthRole})
+				if err != nil {
+					return err
+				}
+				owner = oids[0]
+			}
 			im.RegisterSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if owner != catalog.BootstrapSuperuserOID {
+				im.SetSchemaOwner(schemaName, owner, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			}
 			ApplySchemaDefaultACL(im, schemaName, o.ctx.CurrentDatabaseOid)
 			// B1.1 (doc 02c §1): persist the schema PG-style — a real
 			// pg_namespace heap INSERT + index entries (the WAL stream
@@ -26251,7 +26237,6 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			// RecordKindCreateSchema record (M0110-0003, retired).
 			if o.ctx.Pool != nil {
 				oid := im.SchemaOID(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				owner := im.SchemaOwnerOID(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 				if err := syncSchemaToCatalogHeap(o.ctx, im, schemaName, oid, owner); err != nil {
 					im.UnregisterSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 					return fmt.Errorf("create-schema catalog heap: %w", err)
@@ -27009,10 +26994,8 @@ func resolveUserTypeOID(im *catalog.InMemory, name string) (uint32, userTypeKind
 // the role actually executing the statement. actingRole is the session's
 // current effective role (o.ctx.NonSuperuserRole, "" for the bootstrap
 // superuser "postgres"); grantedBy is the parsed clause's role name ("" when
-// the clause was absent, in which case there is nothing to check). Duplicates
-// server/grant_ddl.go's identically-behaved errGrantorMustBeCurrentUser check
-// for the table-ACL path, since the executor package cannot import server (it
-// would create an import cycle). M0119-0004-ACLHEAP.
+// the clause was absent, in which case there is nothing to check).
+// M0119-0004-ACLHEAP.
 // checkGrantOptionToPublic rejects GRANT … TO PUBLIC WITH GRANT OPTION with
 // PostgreSQL's 0LP01 (merge_acl_with_grant, aclchk.c:208 — shared by every
 // object class and by ALTER DEFAULT PRIVILEGES). It runs before any ACL entry
@@ -27044,25 +27027,29 @@ func checkGrantedByCurrentUser(actingRole, grantedBy string) error {
 // ACL store and re-syncs the heap-backed pg_type.typacl. A type's only grantable
 // privilege is USAGE, and acldefault('T', owner) grants USAGE to BOTH the owner
 // and PUBLIC (structurally identical to the function EXECUTE default), so the
-// store update mirrors recordFunctionGrant / recordFunctionRevoke verbatim with
+// store update seeds both entries before applying the change to
 // USAGE. Unknown type names are a successful no-op. The grantor stamped on each
 // grant is the session's current effective role (o.ctx.NonSuperuserRole, empty
-// meaning the bootstrap superuser), mirroring tryRecordTableGrant's grantor
+// meaning the bootstrap superuser), mirroring aclApplyGrant's grantor
 // attribution for relacl/nspacl/proacl — typacl shares the same tableACLs/
 // tableACLGrantor store via relaclTextLockedFor, so no separate grantor map was
 // needed here. An explicit GRANTED BY clause naming a role other than the
 // acting one is rejected 0A000 (checkGrantedByCurrentUser), mirroring
-// grant_ddl.go's table-ACL check. M0119-0004-ACLHEAP.
+// execObjectACLChange. M0119-0004-ACLHEAP.
 func (o *ddlOp) execTypeACLChange(tc *parser.TypeACLChange) error {
-	if err := checkGrantedByCurrentUser(o.ctx.ActingRole(), tc.GrantedBy); err != nil {
-		return err
-	}
 	if err := checkGrantOptionToPublic(tc.Revoke, tc.WithGrantOption, tc.Grantees); err != nil {
 		return err
 	}
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
+	}
+	if err := aclCheckGrantedBy(o.ctx, im, tc.GrantedBy); err != nil {
+		return err
+	}
+	grantees, err := aclRoleNames(o.ctx, im, tc.Grantees)
+	if err != nil {
+		return err
 	}
 	for _, tn := range tc.TypeNames {
 		oid, kind := resolveUserTypeOID(im, tn.Name)
@@ -27099,16 +27086,20 @@ func (o *ddlOp) execTypeACLChange(tc *parser.TypeACLChange) error {
 				continue
 			}
 		}
+		if err := claimACLChange(o.ctx, im, oid); err != nil {
+			return err
+		}
+		recordCatalogUndo(o.ctx, im.SnapshotACLEntry(oid))
 		if tc.Revoke {
 			// A type's acldefault grants USAGE to owner + PUBLIC; PG materializes
 			// that array on the first GRANT/REVOKE. Seed both implicit entries
 			// while typacl is still NULL so an owner-side REVOKE leaves the
-			// surviving entry explicit (mirrors recordFunctionRevoke for proacl).
+			// surviving entry explicit.
 			if im.TypeACLText(oid) == "" {
 				im.MaterializeOwnerACL(oid, "postgres", typeACLAllPrivs)
 				im.GrantTablePrivilege(oid, "PUBLIC", "USAGE")
 			}
-			for _, role := range tc.Grantees {
+			for _, role := range grantees {
 				im.RevokeTablePrivilege(oid, role, "USAGE")
 			}
 		} else {
@@ -27121,7 +27112,7 @@ func (o *ddlOp) execTypeACLChange(tc *parser.TypeACLChange) error {
 			if im.TypeACLText(oid) == "" {
 				im.GrantTablePrivilege(oid, "PUBLIC", "USAGE")
 			}
-			for _, role := range tc.Grantees {
+			for _, role := range grantees {
 				im.GrantTablePrivilegeAs(oid, role, "USAGE", tc.WithGrantOption, o.ctx.ActingRole())
 			}
 		}
@@ -27222,21 +27213,25 @@ func columnAttNum(tbl *catalog.Table, colName string) int16 {
 // them, with attacl returning to NULL once the last column privilege is revoked.
 // Unknown table/column names are a successful no-op. The grantor stamped on
 // each grant is the session's current effective role (o.ctx.NonSuperuserRole,
-// empty meaning the bootstrap superuser), mirroring tryRecordTableGrant's
+// empty meaning the bootstrap superuser), mirroring aclApplyGrant's
 // grantor attribution for relacl/nspacl/proacl/typacl/datacl. An explicit
 // GRANTED BY clause naming a role other than the acting one is rejected 0A000
 // (checkGrantedByCurrentUser), mirroring execTypeACLChange's table/type/
 // database/parameter check. M0119-0004-ACLHEAP (attacl grantor half).
 func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
-	if err := checkGrantedByCurrentUser(o.ctx.ActingRole(), ac.GrantedBy); err != nil {
-		return err
-	}
 	if err := checkGrantOptionToPublic(ac.Revoke, ac.WithGrantOption, ac.Grantees); err != nil {
 		return err
 	}
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
+	}
+	if err := aclCheckGrantedBy(o.ctx, im, ac.GrantedBy); err != nil {
+		return err
+	}
+	grantees, err := aclRoleNames(o.ctx, im, ac.Grantees)
+	if err != nil {
+		return err
 	}
 	for _, tn := range ac.TableNames {
 		tbl, ok := im.LookupTable(tn, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
@@ -27254,8 +27249,11 @@ func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
 				if attNum == 0 {
 					continue
 				}
+				if !touched[attNum] {
+					recordCatalogUndo(o.ctx, im.SnapshotColumnACL(tbl.OID, attNum))
+				}
 				touched[attNum] = true
-				for _, role := range ac.Grantees {
+				for _, role := range grantees {
 					for _, priv := range privs {
 						if ac.Revoke {
 							im.RevokeColumnPrivilege(tbl.OID, attNum, role, priv)

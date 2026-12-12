@@ -3,7 +3,6 @@ package executor
 import (
 	"testing"
 
-	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -55,7 +54,7 @@ func TestCheckParameterACLName(t *testing.T) {
 // mirroring ParameterAclCreate's check_GUC_name_for_parameter_acl guard.
 // M0119-0004-ACLHEAP (parameter ACL half).
 func TestExecParameterACLChangeRejectsUnknownName(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	op := &ddlOp{ctx: &Context{Catalog: cat, GetSetting: sessionGetSetting()}}
 
 	pc := &parser.ParameterACLChange{
@@ -77,7 +76,7 @@ func TestExecParameterACLChangeRejectsUnknownName(t *testing.T) {
 // compiled-in GUC and a syntactically valid custom name both succeed and
 // materialize exactly one row each.
 func TestExecParameterACLChangeAcceptsKnownAndCustomNames(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	op := &ddlOp{ctx: &Context{Catalog: cat, GetSetting: sessionGetSetting()}}
 
 	pc := &parser.ParameterACLChange{
@@ -101,7 +100,7 @@ func TestExecParameterACLChangeAcceptsKnownAndCustomNames(t *testing.T) {
 // path too, minting a spurious owner-only row for a name that was never
 // granted — fixed alongside the GRANT-side name validation).
 func TestExecParameterACLChangeRevokeOnUnknownNameIsNoop(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	op := &ddlOp{ctx: &Context{Catalog: cat, GetSetting: sessionGetSetting()}}
 
 	pc := &parser.ParameterACLChange{
@@ -126,7 +125,7 @@ func TestExecParameterACLChangeRevokeOnUnknownNameIsNoop(t *testing.T) {
 // (not ParameterAclCreate) is taken and check_GUC_name_for_parameter_acl
 // never runs again.
 func TestExecParameterACLChangeSecondGrantSkipsRevalidation(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	cat.ParameterACLOID("already_materialized") // simulate a prior successful GRANT
 
 	unknownGetSetting := func(name string) (string, bool) { return "", false }

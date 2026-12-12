@@ -1,40 +1,56 @@
 package parser
 
 import (
+	"reflect"
 	"testing"
 )
 
-// TestParseGrantTableACL verifies a GRANT/REVOKE on a table records the target
-// relation name in CompatNoopStmt.TableACL (design 0118-0109,
-// intra-grant-inplace) while a GRANT on a non-table object class or ON DATABASE
-// leaves it empty.
-func TestParseGrantTableACL(t *testing.T) {
-	cases := []struct {
-		sql      string
-		wantTbl  string
-		wantDBup bool
+// TestParseGrantObjectACL: GRANT and REVOKE on the object classes ObjectACL
+// covers, and nil for the ones with a field of their own. M0146-0161a.
+func TestParseGrantObjectACL(t *testing.T) {
+	name := func(schema, n string) ObjectName { return ObjectName{Schema: schema, Name: n} }
+	int4 := []FunctionArg{{Type: ColumnType{Name: "int"}}}
+	for _, tc := range []struct {
+		sql  string
+		want *ObjectACLChange
 	}{
-		{"GRANT SELECT ON intra_grant_inplace TO PUBLIC", "intra_grant_inplace", false},
-		{"GRANT SELECT ON TABLE foo TO bar", "foo", false},
-		{"REVOKE SELECT ON public.foo FROM bar", "foo", false},
-		{"GRANT TEMP ON DATABASE postgres TO PUBLIC", "", true},
-		{"GRANT USAGE ON SCHEMA s TO bar", "", false},
-		{"GRANT USAGE ON SEQUENCE seq1 TO bar", "", false},
-	}
-	for _, tc := range cases {
+		{"GRANT SELECT, INSERT ON t, s.u TO bar, PUBLIC", &ObjectACLChange{ObjClass: "table",
+			Privileges: []string{"SELECT", "INSERT"}, Objects: []ObjectName{name("", "t"), name("s", "u")}, Grantees: []string{"bar", "public"}}},
+		{"REVOKE GRANT OPTION FOR ALL PRIVILEGES ON TABLE foo FROM GROUP bar GRANTED BY CURRENT_USER CASCADE", &ObjectACLChange{Revoke: true, GrantOptionFor: true,
+			ObjClass: "table", Privileges: []string{"ALL PRIVILEGES"}, Objects: []ObjectName{name("", "foo")}, Grantees: []string{"bar"}, GrantedBy: "current_user", Cascade: true}},
+		{`GRANT USAGE ON SEQUENCE "to" TO Bar, "Bar" WITH GRANT OPTION`, &ObjectACLChange{ObjClass: "sequence",
+			Privileges: []string{"USAGE"}, Objects: []ObjectName{name("", "to")}, Grantees: []string{"bar", "Bar"}, WithGrantOption: true}},
+		{"GRANT SELECT ON ALL TABLES IN SCHEMA a, b TO bar", &ObjectACLChange{ObjClass: "table", AllInSchema: true,
+			Privileges: []string{"SELECT"}, Objects: []ObjectName{name("", "a"), name("", "b")}, Grantees: []string{"bar"}}},
+		{"GRANT EXECUTE ON FUNCTION s.f(int), g TO bar", &ObjectACLChange{ObjClass: "function", Privileges: []string{"EXECUTE"},
+			Routines: []DropFunctionItem{{Name: name("s", "f"), Args: int4}, {Name: name("", "g")}}, Grantees: []string{"bar"}}},
+		{"GRANT USAGE ON FOREIGN DATA WRAPPER w TO bar", &ObjectACLChange{ObjClass: "foreign-data wrapper",
+			Privileges: []string{"USAGE"}, Objects: []ObjectName{name("", "w")}, Grantees: []string{"bar"}}},
+		{"GRANT SELECT(a), INSERT ON t TO bar", &ObjectACLChange{ObjClass: "table",
+			Privileges: []string{"INSERT"}, Objects: []ObjectName{name("", "t")}, Grantees: []string{"bar"}}},
+		{"GRANT SELECT(a) ON t TO bar", nil},
+		{"GRANT TEMP ON DATABASE postgres TO PUBLIC", nil},
+		{"GRANT USAGE ON LANGUAGE sql TO bar", nil},
+		{"GRANT a TO b", nil},
+	} {
 		stmts, err := Parse(tc.sql)
 		if err != nil {
 			t.Fatalf("Parse(%q) error: %v", tc.sql, err)
 		}
-		ns, ok := stmts[0].(*CompatNoopStmt)
-		if !ok {
-			t.Fatalf("%q: expected *CompatNoopStmt, got %T", tc.sql, stmts[0])
+		got := stmts[0].(*CompatNoopStmt).ObjectACL
+		if got != nil {
+			for i := range got.Objects {
+				got.Objects[i] = name(got.Objects[i].Schema, got.Objects[i].Name)
+			}
+			for i, r := range got.Routines {
+				got.Routines[i].Name = name(r.Name.Schema, r.Name.Name)
+				for j, a := range r.Args {
+					r.Args[j] = FunctionArg{Type: ColumnType{Name: a.Type.Name}}
+				}
+			}
 		}
-		if ns.TableACL != tc.wantTbl {
-			t.Errorf("%q: TableACL = %q, want %q", tc.sql, ns.TableACL, tc.wantTbl)
-		}
-		if ns.DatabaseACL != tc.wantDBup {
-			t.Errorf("%q: DatabaseACL = %v, want %v", tc.sql, ns.DatabaseACL, tc.wantDBup)
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%q:\n got %+v\nwant %+v", tc.sql, got, tc.want)
 		}
 	}
 }

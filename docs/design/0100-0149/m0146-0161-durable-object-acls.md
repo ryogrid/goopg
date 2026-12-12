@@ -55,12 +55,10 @@ content lock (`RefreshStaleBlocks`). With them the test passed 40 of 40 runs.
 
 ## Not covered
 
-- GRANT inside a transaction block or a multi-statement query still records nothing, and so do `ON ALL TABLES IN
-  SCHEMA` and `REVOKE GRANT OPTION FOR` (M0146-0161a). Nor is the caller's right to grant, or the role's existence,
-  checked.
+- GRANT inside a transaction block or a multi-statement query, and the checks on its arguments: done in M0146-0161a, which
+  also replaced the recorder described above (`m0146-0161a-transactional-grant.md`).
 - `pg_parameter_acl` has no stored rows (M0146-0161b).
 - Schema `public` has the same OID in every database and one entry in the store, so its ACL is shared by all of them.
-- An ACL left with only the owner's full default shows as NULL where PG shows the owner's entry.
 - A column privilege is stored but not honoured by SELECT (M0150-0008).
 
 ## Verification

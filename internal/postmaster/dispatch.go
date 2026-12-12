@@ -2390,6 +2390,13 @@ func (s *Server) registerCompatNoopSchema(sql string, actingRole, sessionUser st
 	}
 	s.cfg.Catalog.RegisterSchema(schemaName, catalog.NamespaceDBOid(s.currentDatabaseOidForCompat()))
 	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+		role := actingRole
+		if hdr, ok := parseCreateSchemaHeader(norm); ok && hdr.authRole != "" {
+			role = resolveSchemaAuthRole(hdr.authRole, actingRole, sessionUser)
+		}
+		if owner, ok := im.RoleOID(role); ok && owner != catalog.BootstrapSuperuserOID {
+			im.SetSchemaOwner(schemaName, owner, catalog.NamespaceDBOid(s.currentDatabaseOidForCompat()))
+		}
 		executor.ApplySchemaDefaultACL(im, schemaName, s.currentDatabaseOidForCompat())
 	}
 	// B1.1: persist via a real pg_namespace heap row (frozen-xid variant —

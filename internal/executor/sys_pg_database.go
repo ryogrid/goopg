@@ -142,7 +142,7 @@ func readPgDatabaseHeapRow(ctx *Context, cols []catalog.Column, oid uint32) (Row
 		if err != nil {
 			return nil, false, err
 		}
-		row, found, derr := decodePgDatabaseRowOnPage(slot, cols, oid)
+		row, found, derr := decodePgDatabaseRowOnPage(ctx, slot, cols, oid)
 		ctx.Pool.Unpin(slot)
 		if derr != nil {
 			return nil, false, derr
@@ -154,7 +154,7 @@ func readPgDatabaseHeapRow(ctx *Context, cols []catalog.Column, oid uint32) (Row
 	return nil, false, nil
 }
 
-func decodePgDatabaseRowOnPage(slot *storage.Slot, cols []catalog.Column, oid uint32) (Row, bool, error) {
+func decodePgDatabaseRowOnPage(ctx *Context, slot *storage.Slot, cols []catalog.Column, oid uint32) (Row, bool, error) {
 	slot.Lock()
 	defer slot.Unlock()
 	page := slot.Page()
@@ -167,7 +167,7 @@ func decodePgDatabaseRowOnPage(slot *storage.Slot, cols []catalog.Column, oid ui
 		if terr != nil {
 			continue
 		}
-		if tup.Header.Xmin == storage.InvalidTransactionID || tup.Header.Xmax != storage.InvalidTransactionID {
+		if !catalogTupleLive(ctx, tup.Header) {
 			continue // dead or deleted
 		}
 		if len(tup.Data) < 4 || binary.LittleEndian.Uint32(tup.Data[0:4]) != oid {
@@ -270,7 +270,7 @@ func updatePgDatabaseIntColumnOnPage(ctx *Context, slot *storage.Slot, cols []ca
 		if terr != nil {
 			continue
 		}
-		if tup.Header.Xmin == storage.InvalidTransactionID || tup.Header.Xmax != storage.InvalidTransactionID {
+		if !catalogTupleLive(ctx, tup.Header) {
 			continue
 		}
 		if len(tup.Data) < 4 || binary.LittleEndian.Uint32(tup.Data[0:4]) != dbOid {

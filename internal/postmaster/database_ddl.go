@@ -1687,8 +1687,8 @@ func (s *Server) actingRoleIsSuperuser(actingRole string) bool {
 // single-live-database-storage scope (see the package doc comment above).
 //
 // actingRole is the session's current effective role (connTx.NonSuperuserRole,
-// or "" for the bootstrap superuser — the same convention tryRecordTableGrant
-// uses, see grant_ddl.go): CREATE DATABASE records it as the new database's
+// or "" for the bootstrap superuser — the same convention aclApplyGrant
+// uses, see Context.ActingRole): CREATE DATABASE records it as the new database's
 // datdba, and DROP DATABASE requires it to either own the target database or
 // be a superuser (mirrors dbcommands.c dropdb()'s object_ownercheck call).
 func (s *Server) tryHandleDatabaseDDL(sql string, liveDBName string, actingRole string, resolveCurrent currentGUCResolver) (bool, string, error) {

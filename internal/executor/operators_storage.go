@@ -10795,7 +10795,7 @@ func updateHeapRowCanonicalPG(ctx *Context, rel storage.RelFileNode, cols []cata
 		if err != nil {
 			return &ExecError{Code: "XX000", Message: fmt.Sprintf("catalog update: stale TID (%d,%d): %v", oldTID.Block, oldTID.Offset, err)}
 		}
-		if ht.Header.Xmin == storage.InvalidTransactionID || ht.Header.Xmax != storage.InvalidTransactionID {
+		if !catalogTupleLive(ctx, ht.Header) {
 			return &ExecError{Code: "XX000", Message: fmt.Sprintf("catalog update: TID (%d,%d) is not the live version", oldTID.Block, oldTID.Offset)}
 		}
 		return nil

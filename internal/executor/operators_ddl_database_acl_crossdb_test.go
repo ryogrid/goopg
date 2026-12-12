@@ -24,7 +24,7 @@ import (
 // simply applied the grant to whatever database it had in hand would satisfy
 // the otherdb assertion while corrupting the connected one.
 func TestExecDatabaseACLChangeReachesNonConnectedDatabase(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	otherOid, err := cat.CreateDatabase("otherdb", catalog.BootstrapSuperuserOID)
 	if err != nil {
 		t.Fatalf("CreateDatabase: %v", err)
@@ -54,7 +54,7 @@ func TestExecDatabaseACLChangeReachesNonConnectedDatabase(t *testing.T) {
 // PG applies `GRANT … ON DATABASE a, b` to both; a loop that stopped at the
 // first resolvable name would pass the single-database test above.
 func TestExecDatabaseACLChangeAppliesToEveryNamedDatabase(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	aOid, err := cat.CreateDatabase("dba", catalog.BootstrapSuperuserOID)
 	if err != nil {
 		t.Fatalf("CreateDatabase dba: %v", err)
@@ -91,7 +91,7 @@ func TestExecDatabaseACLChangeAppliesToEveryNamedDatabase(t *testing.T) {
 // tested property rather than an implementation detail: a statement naming one
 // good and one bad database must leave the good one alone.
 func TestExecDatabaseACLChangeUnknownDatabaseErrors(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	goodOid, err := cat.CreateDatabase("dbgood", catalog.BootstrapSuperuserOID)
 	if err != nil {
 		t.Fatalf("CreateDatabase: %v", err)
@@ -128,7 +128,7 @@ func TestExecDatabaseACLChangeUnknownDatabaseErrors(t *testing.T) {
 // PG 18.3 measured: after REVOKE CONNECT the row reads
 // `{=Tc/postgres,postgres=CTc/postgres}`.
 func TestExecDatabaseACLChangeRevokeReachesNonConnectedDatabase(t *testing.T) {
-	cat := catalog.NewInMemory()
+	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	otherOid, err := cat.CreateDatabase("otherdb", catalog.BootstrapSuperuserOID)
 	if err != nil {
 		t.Fatalf("CreateDatabase: %v", err)

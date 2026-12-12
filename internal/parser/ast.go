@@ -2356,14 +2356,6 @@ type CompatNoopStmt struct {
 	// (Catalog.SetDatabaseACLChangeXID) and a concurrent database-wide VACUUM
 	// waits on it before advancing datfrozenxid in place. Design 0118-0098.
 	DatabaseACL bool
-	// TableACL holds the relation name of a GRANT/REVOKE … ON [TABLE] <name>
-	// statement (the default object class for GRANT is TABLE). Like DatabaseACL,
-	// such an ACL change takes no heavyweight lock — its lock is the pg_class
-	// tuple's xmax — so the executor records the writer XID keyed by the table
-	// OID (Catalog.SetTableACLChangeXID) and a concurrent in-place pg_class update
-	// (ALTER TABLE ADD PRIMARY KEY setting relhasindex) waits on it. Empty when the
-	// grant targets a non-table object class. Design 0118-0109 (intra-grant-inplace).
-	TableACL string
 	// TypeACL is set for a GRANT/REVOKE … ON TYPE|DOMAIN … statement. Unlike the
 	// table/schema/function object classes — whose catalogs goopg serves
 	// *virtually*, so the server records the ACL change before the executor — the
@@ -2394,7 +2386,7 @@ type CompatNoopStmt struct {
 	// <role>` role-membership statement (pg_auth_members). Unlike every other
 	// GRANT/REVOKE variant above, role membership has no `ON <object>` clause
 	// at all — that absence is the parser's discriminator for routing here
-	// instead of building DatabaseACL/TableACL/TypeACL/AttrACL. Nil for every
+	// instead of building DatabaseACL/TypeACL/AttrACL/ObjectACL. Nil for every
 	// object-privilege GRANT/REVOKE. M0119-0004-ACLHEAP.
 	RoleMembership *RoleMembershipChange
 	// ParameterACLChange is set for a GRANT/REVOKE … ON PARAMETER … statement
@@ -2406,6 +2398,10 @@ type CompatNoopStmt struct {
 	ParameterACLChange *ParameterACLChange
 	// LargeObjectACL is GRANT / REVOKE … ON LARGE OBJECT … (M0149-0001h1a).
 	LargeObjectACL *LargeObjectACLChange `dump:"omitempty"`
+	// ObjectACL is GRANT / REVOKE on every other object class whose ACL goopg
+	// keeps (M0146-0161a). With a mixed list of table and column privileges
+	// AttrACL is set as well.
+	ObjectACL *ObjectACLChange `dump:"omitempty"`
 	// Options carries an OPTIONS (name 'value', …) clause as "name=value" elements
 	// for foreign-object DDL (CREATE SERVER, and later FDW / USER MAPPING). The
 	// executor stores them in the catalog's foreign-server registry so pg_dump
@@ -2612,8 +2608,7 @@ func (s *AlterOperatorSetStmt) stmtNode() {}
 // statement so the executor can update the OID-keyed ACL store and re-sync the
 // heap-backed pg_type row. A type's acldefault('T', owner) grants USAGE to BOTH
 // the owner and PUBLIC (structurally identical to the function EXECUTE default),
-// so the executor seeds those implicit entries exactly as recordFunctionGrant
-// does for proacl before applying the grantee change. M0119-0004-ACLHEAP.
+// so the executor seeds those implicit entries exactly as for proacl before applying the grantee change. M0119-0004-ACLHEAP.
 type TypeACLChange struct {
 	Revoke          bool     // true for REVOKE, false for GRANT
 	IsDomain        bool     // ON DOMAIN (vs ON TYPE); both resolve to pg_type
@@ -2808,6 +2803,23 @@ type LargeObjectACLChange struct {
 	Privileges      []string // upper-cased; "ALL" / "ALL PRIVILEGES" unexpanded
 	Objects         []string // the OIDs as written
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved)
+	WithGrantOption bool
+	GrantedBy       string
+	Cascade         bool // REVOKE … CASCADE
+}
+
+// ObjectACLChange is GRANT / REVOKE … ON [TABLE] | SEQUENCE | SCHEMA |
+// FUNCTION | PROCEDURE | ROUTINE | FOREIGN SERVER | FOREIGN DATA WRAPPER, and
+// ON ALL … IN SCHEMA (GrantStmt with those object types). M0146-0161a.
+type ObjectACLChange struct {
+	Revoke          bool
+	GrantOptionFor  bool               // REVOKE GRANT OPTION FOR …
+	ObjClass        string             // "table", "sequence", …, "foreign-data wrapper"
+	AllInSchema     bool               // Objects are schema names
+	Privileges      []string           // upper-cased; "ALL" / "ALL PRIVILEGES" unexpanded
+	Objects         []ObjectName       // nil for routines named one by one
+	Routines        []DropFunctionItem // nil Args: no argument list was given
+	Grantees        []string           // role list after TO|FROM ("PUBLIC" preserved)
 	WithGrantOption bool
 	GrantedBy       string
 	Cascade         bool // REVOKE … CASCADE

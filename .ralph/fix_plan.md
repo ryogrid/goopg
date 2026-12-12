@@ -9165,7 +9165,7 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
     - Found and fixed on the way \(S2, data loss on a standby\): a query holding a page while replay rewrote it could flush the old copy over the replayed rows, after which replay stopped for good. This is the cause of the TestE2E\_FailoverPGtoGoopg flake ledgered on 2026\-10\-21: 6 of 30 runs failed before, 0 of 40 after.
     - Test: TestPort\_ObjectACLsAreDurable \(goopg primary, restart, goopg standby, PG 18.3 standby, two databases\).
   Movement: yes — regress dependency 26→25
-- [ ] **M0146\-0161a — WRONG RESULTS: GRANT / REVOKE inside an explicit transaction or a multi\-statement query records nothing** \(filed 2026\-11\-16 by M0149\-0001g slice 24; S2\)
+- [x] **M0146\-0161a — WRONG RESULTS: GRANT / REVOKE inside an explicit transaction or a multi\-statement query records nothing** \(filed 2026\-11\-16 by M0149\-0001g slice 24; S2\)
   Kind: impl
   Parent: M0146\-0161
   - Repro on goopg \(a8252b3f9\):
@@ -9182,6 +9182,11 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
   > \#\# ESCALATION 2026\-11\-16 \(S2\) — M0146\-0161a drops GRANT/REVOKE issued inside BEGIN … COMMIT
   > Filed under M0146\-0161 \(below item 10 by the 2026\-10\-13 carve\-out\). The privilege is silently lost and pg\_dump omits it. Owner placement requested.
   - 2026\-12\-13 \(from M0146\-0161\): what is left is the statement itself. execAutocommitACL \(postmaster/grant\_apply.go\) covers an autocommit GRANT on one named object class; executor.SyncObjectACL writes the rows and can be called from the executor as it is. Also missing there: ON ALL TABLES IN SCHEMA, REVOKE GRANT OPTION FOR, CURRENT\_USER as a grantee, the error for an unknown role or object, and the check that the caller may grant.
+  - 2026\-12\-13 \(done\): GRANT and REVOKE are parsed into a typed statement and run by the executor in every protocol path, with PG's checks, grantor choice, CASCADE and GRANT OPTION FOR, and ON ALL ... IN SCHEMA. They are undone by ROLLBACK, ROLLBACK TO and a lost connection. Design: docs/design/0100\-0149/m0146\-0161a\-transactional\-grant.md.
+    - Found and fixed on the way \(S1, data loss\): a connection lost inside a transaction block undid nothing that lives outside the heap rows, so `BEGIN; TRUNCATE t;` and a dropped connection left the table empty.
+    - Also fixed: a catalog row whose change had been rolled back was duplicated by the next change; CREATE SCHEMA recorded no owner.
+    - Test: TestPort\_GrantIsTransactional.
+  Movement: yes — regress privileges 542→525, sequence 39→35
 - [ ] **M0146-0161b — GRANT ON PARAMETER is lost on restart** \(filed 2026\-12\-13 by M0146\-0161\)
   Kind: impl
   Parent: M0146-0161
@@ -13195,7 +13200,7 @@ verify each at HEAD when the task starts.
   Parent: M0149-0001h1a48
   - 2026\-11\-18 \(landed\): timestamp and date differences, interval addition, binary COPY, index keys and index\-only
     decoding work on the carrier, not on time.Duration. The planner's date folding was fixed too: `'2200\-01\-01'::date
-    \- '1700\-01\-01'::date` gave 106751, the 292\-year limit, and now gives 182621.
+    - '1700\-01\-01'::date` gave 106751, the 292\-year limit, and now gives 182621.
     - Wrong results fixed: `'2020\-01\-31'::timestamp \+ '1 month'` gave March 2; PG's month\-end clamp is ported.
     - `date_bin` returned NULL for a literal stride or one under a day. It is now a port of timestamp\_bin.
     - Infinity is stored in timestamp and date index keys as PG stores it. An existing index holding infinity needs
@@ -19575,6 +19580,28 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   Origin: M0146-0161
   - GRANT SELECT \(x\) ON t TO r; as r, SELECT x FROM t fails with permission denied for table t. PG checks the columns when the table privilege is missing \(ExecCheckOneRelPerms\). attacl itself is stored correctly.
+- [ ] **M0150-0009 — any role can grant itself privileges on a column, a database or a parameter** \(filed 2026\-12\-13 by M0146-0161a; S2 — privilege, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0161a
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - As a plain role li: GRANT CREATE ON DATABASE postgres TO li, GRANT SET ON PARAMETER work\_mem TO li and GRANT SELECT \(a\) ON postgres\_table TO li all take effect. PG warns "no privileges were granted" for the database and refuses the other two \(42501\).
+  - First step: run execAttrACLChange, execDatabaseACLChange and execParameterACLChange \(executor\) through aclApplyGrant, as execObjectACLChange does; columns also need the relation's own grant options \(ExecGrant\_Attribute\), and the errors for an unknown table or column.
+- [ ] **M0150-0010 — ALTER ROLE ... RENAME TO loses the role's privileges until a restart** \(filed 2026\-12\-13 by M0146\-0161a\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0161a
+  - GRANT SELECT ON t TO rn; ALTER ROLE rn RENAME TO rn2; as rn2, SELECT fails and relacl still shows rn. The ACL store is keyed by role name; InMemory.RenameRole moves only the role registry. First step: re\-key tableACLs, tableACLGrantor, tableACLOrder, aclItems and the attrACLs maps there.
+- [ ] **M0150-0011 — CREATE ROLE ignores ROLE, IN ROLE and ADMIN** \(filed 2026\-12\-13 by M0146\-0161a\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0161a
+  - create role g1; create role g2 role g1; create role g3 in role g1; leaves pg\_auth\_members empty, with no error \(PG: two memberships\). One privileges regress block depends on it \(regress\_grantor2\). First step: AddRoleMems from the CREATE ROLE handler in postmaster/role\_ddl.go.
+- [ ] **M0150-0012 — GRANT on a language, tablespace, built-in function, aggregate or unknown type reports success and does nothing** \(filed 2026\-12\-13 by M0146\-0161a\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0161a
+  - lanacl, spcacl and a built\-in function's proacl stay NULL; an unknown type name gives no error. For REVOKE EXECUTE ON FUNCTION pg\_read\_file\(text\) FROM PUBLIC the user believes access is closed. First step: more classes in grantObjectClass \(parser\) and aclTargets \(executor/object\_acl.go\), and a stored ACL for rows that initdb wrote.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

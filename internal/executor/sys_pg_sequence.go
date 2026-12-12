@@ -199,7 +199,7 @@ func dropSequenceCatalogHeapRow(ctx *Context, name string, dbOid uint32) {
 	}
 	slot.Lock()
 	ht, herr := storage.PageGetHeapTuple(slot.Page(), e.tid.Offset)
-	if herr != nil || ht.Header.Xmax != storage.InvalidTransactionID {
+	if herr != nil || catalogTupleDeleted(ctx, ht.Header) {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 		seqHeapTIDs.Delete(key)

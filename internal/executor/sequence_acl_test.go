@@ -289,7 +289,7 @@ func TestLastvalRequiresSelectOrUsagePrivilege(t *testing.T) {
 // postgres/src/test/regress/sql/sequence.sql lines ~645-786 (role
 // regress_seq_user). The catalog-level plumbing (MaterializeOwnerACL under
 // the "postgres" owner-ACL sentinel + RevokeTablePrivilege) mirrors exactly
-// what grant_ddl.go's tryRecordTableRevoke now does when the REVOKE target is
+// what object_acl.go's execObjectACLChange now does when the REVOKE target is
 // the object's actual owner.
 func TestSequenceOwnerACLRevokedDeniesOwner(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
@@ -318,7 +318,7 @@ func TestSequenceOwnerACLRevokedDeniesOwner(t *testing.T) {
 	// REVOKE ALL ON SEQUENCE seq_owner_revoked_acl FROM bob: materialize the
 	// owner's full implicit default (USAGE, SELECT, UPDATE) under the
 	// "postgres" owner-ACL sentinel key, then strip every privilege — the
-	// same sequence tryRecordTableRevoke now performs for a REVOKE naming the
+	// same sequence execObjectACLChange now performs for a REVOKE naming the
 	// actual owner (rather than the literal role "postgres").
 	allSeqPrivs := []string{"USAGE", "SELECT", "UPDATE"}
 	im.MaterializeOwnerACL(tbl.OID, "postgres", allSeqPrivs)

@@ -244,6 +244,7 @@ func TestExecAttrACLChangeFindsOwnDistinctDBOidTable(t *testing.T) {
 	if err := runDDL(t, ctx, "CREATE TABLE base (id int4)"); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
+	ctx.Catalog.(*catalog.InMemory).RegisterRole("alice")
 	if err := runDDL(t, ctx, "GRANT SELECT (id) ON base TO alice"); err != nil {
 		t.Fatalf("GRANT: %v", err)
 	}

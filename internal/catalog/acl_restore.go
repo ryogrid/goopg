@@ -40,6 +40,48 @@ func aclKindLetters(kind ACLObjectKind) (order []aclPrivLetter, ownerDefault str
 	return tableACLPrivOrder, ownerTableACLString
 }
 
+// aclExactItem is one aclitem by role name. The owner is marked rather than
+// named, so the item follows ALTER ... OWNER TO. An empty grantee that is not
+// the owner is PUBLIC.
+type aclExactItem struct {
+	grantee, grantor           string
+	granteeOwner, grantorOwner bool
+	letters                    string
+}
+
+// renderExactACL is aclitem[] text. Entries that a change of owner has given
+// the same grantee and grantor are merged, as aclnewowner does.
+func renderExactACL(items []aclExactItem, owner string, order []aclPrivLetter) string {
+	type key struct{ grantee, grantor string }
+	var keys []key
+	letters := map[key]string{}
+	for _, it := range items {
+		k := key{it.grantee, it.grantor}
+		if it.granteeOwner {
+			k.grantee = owner
+		}
+		if it.grantorOwner {
+			k.grantor = owner
+		}
+		old, dup := letters[k]
+		if !dup {
+			keys = append(keys, k)
+			letters[k] = it.letters
+			continue
+		}
+		merged := parseACLLetters(old, order)
+		for p, withGrantOption := range parseACLLetters(it.letters, order) {
+			merged[p] = merged[p] || withGrantOption
+		}
+		letters[k] = renderACLLetters(merged, order)
+	}
+	out := make([]string, len(keys))
+	for i, k := range keys {
+		out[i] = aclQuoteName(k.grantee) + "=" + letters[k] + "/" + aclQuoteName(k.grantor)
+	}
+	return "{" + strings.Join(out, ",") + "}"
+}
+
 // parseACLLetters is renderACLLetters reversed; unknown letters are skipped.
 func parseACLLetters(letters string, order []aclPrivLetter) map[string]bool {
 	privs := map[string]bool{}
@@ -63,6 +105,14 @@ func (c *InMemory) noteACLRoleNameLocked(name string) string {
 	return key
 }
 
+// NoteRoleSpelling keeps the case a GRANT spelled a role in: the role registry
+// folds names. M0146-0161a.
+func (c *InMemory) NoteRoleSpelling(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.noteACLRoleNameLocked(name)
+}
+
 // RestoreObjectACL replaces oid's ACL with the non-NULL one stored in its
 // catalog row (pg_class.relacl, pg_namespace.nspacl, ...). owner is the
 // object's owner: the store keeps the owner's entry and its grants under the
@@ -70,22 +120,29 @@ func (c *InMemory) noteACLRoleNameLocked(name string) string {
 // which IsOwnerACLRevoked tells apart from one a REVOKE has touched.
 //
 // On an object that postgres does not own, an entry granted to postgres has
-// no place in the store and is skipped; a superuser does not need it.
-// M0146-0161.
+// no place in the maps and is skipped; a superuser does not need it. aclItems
+// keeps it. M0146-0161.
 func (c *InMemory) RestoreObjectACL(oid uint32, kind ACLObjectKind, owner string, entries []ACLEntry) {
 	order, ownerDefault := aclKindLetters(kind)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.forgetACLLocked(oid)
+	exact := make([]aclExactItem, len(entries))
+	for i, e := range entries {
+		exact[i] = aclExactItem{grantee: e.Grantee, grantor: e.Grantor, letters: e.Privileges,
+			granteeOwner: strings.EqualFold(e.Grantee, owner), grantorOwner: strings.EqualFold(e.Grantor, owner)}
+	}
+	c.aclItems[oid] = exact
 	byRole := map[string]map[string]bool{}
 	grantors := map[string]string{}
 	var grantOrder []string
 	ownerHeld := false
+	ownerPrivs := map[string]bool{}
 	for _, e := range entries {
 		if strings.EqualFold(e.Grantee, owner) {
 			ownerHeld = true
-			if e.Privileges != ownerDefault || len(entries) == 1 {
-				byRole[aclOwnerRole] = parseACLLetters(e.Privileges, order)
+			for p, withGrantOption := range parseACLLetters(e.Privileges, order) {
+				ownerPrivs[p] = ownerPrivs[p] || withGrantOption
 			}
 			continue
 		}
@@ -111,6 +168,9 @@ func (c *InMemory) RestoreObjectACL(oid uint32, kind ACLObjectKind, owner string
 		if !strings.EqualFold(e.Grantor, owner) {
 			grantors[role] = c.noteACLRoleNameLocked(e.Grantor)
 		}
+	}
+	if ownerHeld && (renderACLLetters(ownerPrivs, order) != ownerDefault || len(entries) == 1) {
+		byRole[aclOwnerRole] = ownerPrivs
 	}
 	if !ownerHeld {
 		c.relACLOwnerRevoked[oid] = true
@@ -151,6 +211,7 @@ func (c *InMemory) forgetACLLocked(oid uint32) {
 	delete(c.tableACLs, oid)
 	delete(c.tableACLGrantor, oid)
 	delete(c.tableACLOrder, oid)
+	delete(c.aclItems, oid)
 	delete(c.relACLEmptied, oid)
 	delete(c.relACLOwnerRevoked, oid)
 }

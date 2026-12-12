@@ -107,6 +107,10 @@ func syncSchemaToCatalogHeap(ctx *Context, im *catalog.InMemory, name string, oi
 	if err := insertPgNamespaceIndexEntries(ctx, name, oid, tid); err != nil {
 		return err
 	}
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	if old, ok := im.SchemaHeapTID(name, dbOid); ok {
+		recordCatalogUndo(ctx, func() { im.SetSchemaHeapTID(name, old, dbOid) })
+	}
 	im.SetSchemaHeapTID(name, catalog.SchemaHeapTID{Block: uint32(tid.Block), Offset: tid.Offset}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	return mirrorSchemaCatalogFiles(ctx)
 }
@@ -154,7 +158,7 @@ func deleteSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, name string)
 	}
 	slot.Lock()
 	ht, err := storage.PageGetHeapTuple(slot.Page(), tid.Offset)
-	if err != nil || ht.Header.Xmax != storage.InvalidTransactionID {
+	if err != nil || catalogTupleDeleted(ctx, ht.Header) {
 		// Stale TID — nothing live to delete; drop the cache entry.
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
