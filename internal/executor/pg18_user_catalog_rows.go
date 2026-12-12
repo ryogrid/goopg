@@ -78,6 +78,9 @@ func pgClassColumnsPG18() []catalog.Column {
 // row layout (25 columns), in PG18-canonical order since M0131-S14.1 —
 // attstattarget at #21, between attcollation and attacl. See
 // catalog.PGAttributeColumns for why that position is not cosmetic.
+// PGAttributeColumnsPG18 is exported for the initdb reload.
+func PGAttributeColumnsPG18() []catalog.Column { return pgAttributeColumnsPG18() }
+
 func pgAttributeColumnsPG18() []catalog.Column {
 	return []catalog.Column{
 		{Name: "attrelid", Type: catalog.Type{Name: "oid"}},
@@ -615,7 +618,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewIntDatum(0),                                  // relrewrite
 		NewIntDatum(frozenXID),                          // relfrozenxid (valid only for r/t/m — PGClassFrozenIDs)
 		NewIntDatum(frozenMXID),                         // relminmxid
-		userRelACLDatum(cat, tbl.OID, relkind),          // relacl: NULL (acldefault) until a GRANT, then the materialized ACL
+		userRelACLDatum(cat, tbl),          // relacl: NULL (acldefault) until a GRANT, then the materialized ACL
 		reloptionsDatum,                                 // reloptions (fillfactor/autovacuum_*/security_*/check_option, or NULL)
 		NewStringDatum(relpartbound),                    // relpartbound (FOR VALUES … for partition children)
 	}
@@ -1079,17 +1082,8 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// (operators_storage.go) renders the blob back to canonical aclitemout text on
 	// read. cat==nil (unit fixtures) leaves attacl NULL. M0119-0004-ACLHEAP.
 	attaclDatum := NullDatum
-	if im, ok := cat.(*catalog.InMemory); ok {
-		if txt := im.AttrACLText(tbl.OID, int16(col.Ordinal+1)); txt != "" {
-			if blob, err := encodeAclItemArrayText(txt, func(roleName string) uint32 {
-				if roid, ok := im.RoleOID(roleName); ok {
-					return roid
-				}
-				return 0
-			}); err == nil {
-				attaclDatum = NewBytesDatum(blob)
-			}
-		}
+	if im, ok := underlyingInMemory(cat); ok {
+		attaclDatum = aclDatum(im, im.AttrACLText(tbl.OID, int16(col.Ordinal+1)))
 	}
 	// Fast defaults (M0131-S14.2). `ALTER TABLE … ADD COLUMN … DEFAULT
 	// <const>` records the evaluated default on the column as MissingValue
@@ -2990,28 +2984,15 @@ func PGClassFrozenIDs(relkind string) (int64, int64) {
 // privilege has been granted away (PG's acldefault), otherwise the ACL goopg's
 // store materializes, as a PG-native aclitem[]. Never the empty array: an
 // explicit empty ACL denies even the owner on a PG node (M0149-0001g slice 12).
-func userRelACLDatum(cat catalog.Catalog, relOID uint32, relkind string) Datum {
-	im, ok := cat.(*catalog.InMemory)
+func userRelACLDatum(cat catalog.Catalog, tbl *catalog.Table) Datum {
+	im, ok := underlyingInMemory(cat)
 	if !ok {
 		return NullDatum
 	}
-	txt := im.RelaclText(relOID)
-	if relkind == "S" {
-		txt = im.SequenceRelaclText(relOID)
+	if tbl.IsSequence {
+		return aclDatum(im, im.SequenceRelaclText(tbl.OID, tbl.Owner))
 	}
-	if txt == "" {
-		return NullDatum
-	}
-	blob, err := encodeAclItemArrayText(txt, func(roleName string) uint32 {
-		if roid, ok := im.RoleOID(roleName); ok {
-			return roid
-		}
-		return 0
-	})
-	if err != nil {
-		return NullDatum
-	}
-	return NewBytesDatum(blob)
+	return aclDatum(im, im.RelaclText(tbl.OID, tbl.Owner))
 }
 
 // domainTypanalyze is the typanalyze DefineDomain copies from the base type

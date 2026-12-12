@@ -236,3 +236,48 @@ func TestAclItemArrayQuotedRole(t *testing.T) {
 		t.Errorf("quoted-role round-trip mismatch:\n in=%q\nout=%q", in, got)
 	}
 }
+
+// TestEncodeAclItemDropsUnknownGrantee: a grantee with no role must not be
+// written as OID 0, which is PUBLIC. M0146-0161.
+func TestEncodeAclItemDropsUnknownGrantee(t *testing.T) {
+	resolve := func(name string) uint32 {
+		if name == "postgres" {
+			return 10
+		}
+		return 0
+	}
+	for in, want := range map[string]string{
+		"{postgres=r/postgres,ghost=arw/postgres,=r/postgres}": "{postgres=r/postgres,=r/postgres}",
+		"{ghost=arw/postgres}":                                 "{}",
+	} {
+		blob, err := encodeAclItemArrayText(in, resolve)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := decodeAclItemArrayText(blob, func(uint32) string { return "postgres" })
+		if err != nil || got != want {
+			t.Errorf("%s: %s err=%v, want %s", in, got, err, want)
+		}
+	}
+}
+
+// TestACLColumnIsNull: the zero-dimensional array older clusters hold in every
+// ACL column is no ACL; the array left by a REVOKE ALL from the owner is one.
+// M0146-0161.
+func TestACLColumnIsNull(t *testing.T) {
+	legacy := make([]byte, 16)
+	binary.LittleEndian.PutUint32(legacy[0:4], 16<<2)
+	binary.LittleEndian.PutUint32(legacy[12:16], aclItemElemTypeOID)
+	for name, c := range map[string]struct {
+		d    Datum
+		want bool
+	}{
+		"NULL":           {NullDatum, true},
+		"legacy empty":   {NewBytesDatum(legacy), true},
+		"emptied by use": {NewBytesDatum(emptyACLBytes()), false},
+	} {
+		if got := ACLColumnIsNull(c.d); got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}

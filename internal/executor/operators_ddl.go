@@ -21485,6 +21485,18 @@ func syncEnumTypeToCatalogHeap(ctx *Context, et *catalog.EnumType) {
 	mirrorEnumCatalogFiles(ctx)
 }
 
+// fillTypeACL sets a pg_type row's typacl, its last column, from the ACL store,
+// so that every rewrite of the row keeps it: NULL until a GRANT or REVOKE, "{}"
+// once the owner has revoked everything. typowner is the fourth column.
+// M0146-0161.
+func fillTypeACL(ctx *Context, row Row) {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || len(row) < 5 {
+		return
+	}
+	row[len(row)-1] = aclDatum(im, im.TypeACLText(uint32(row[0].Int), im.RoleNameForOID(uint32(row[3].Int))))
+}
+
 // writeTypeHeapRowWithIndexes writes one pg_type heap row and maintains
 // pg_type_oid_index (2703) + pg_type_typname_nsp_index (2704) — B2.1a. The
 // index keys come from the built row itself (oid=col 0, typname=col 1,
@@ -21492,6 +21504,7 @@ func syncEnumTypeToCatalogHeap(ctx *Context, et *catalog.EnumType) {
 // variant (enum/array/composite/domain/range/multirange) stays in sync with
 // its index entries by construction.
 func writeTypeHeapRowWithIndexes(ctx *Context, row Row) error {
+	fillTypeACL(ctx, row)
 	typeRel := storage.RelFileNode{
 		DBOid:  tableCatalogHeapDBOid(ctx),
 		RelOid: catalog.TypeRelationId,
@@ -21528,6 +21541,7 @@ func finishTypeHeapRowWrite(ctx *Context, row Row, tid storage.ItemPointer) erro
 // TID, inserting fresh index entries at the new TID (B2.1b). Falls back to
 // a plain INSERT when no TID is cached (pre-conversion data dir).
 func updateTypeHeapRowWithIndexes(ctx *Context, row Row) error {
+	fillTypeACL(ctx, row)
 	oid := uint32(row[0].Int)
 	im, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok {
@@ -27153,25 +27167,6 @@ func (o *ddlOp) resyncTypeACLHeapRow(im *catalog.InMemory, oid uint32, kind user
 		row = buildUserPGTypeRowForComposite(ct)
 	default:
 		return nil
-	}
-	// Fill typacl (the final pg_type column) from the projected ACL text. PG
-	// keeps typacl NULL until the array is non-empty; an owner-side REVOKE ALL
-	// yields the non-NULL empty array "{}" (encoded as an empty _aclitem).
-	aclText := im.TypeACLText(oid)
-	typaclIdx := len(row) - 1
-	if aclText == "" {
-		row[typaclIdx] = NullDatum
-	} else {
-		blob, err := encodeAclItemArrayText(aclText, func(roleName string) uint32 {
-			if roid, ok := im.RoleOID(roleName); ok {
-				return roid
-			}
-			return 0
-		})
-		if err != nil {
-			return err
-		}
-		row[typaclIdx] = NewBytesDatum(blob)
 	}
 	// Stamp the stale row's xmax with this txn's writer XID, append the rebuilt
 	// row, and mirror to the postgres DB (the session reads from DBOid=5).

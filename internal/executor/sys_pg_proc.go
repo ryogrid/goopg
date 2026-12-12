@@ -372,8 +372,17 @@ func buildPGProcRow(cat catalog.Catalog, r *catalog.Routine, dbOid ...uint32) Ro
 		NullDatum,                                                          // 27 probin
 		NullDatum,                                                          // 28 prosqlbody (NULL ⇒ PG executes prosrc)
 		proconfig,                                                          // 29 proconfig
-		NullDatum,                                                          // 30 proacl (NULL ⇒ owner + PUBLIC EXECUTE default)
+		procACLDatum(cat, r),                                           // 30 proacl (NULL ⇒ owner + PUBLIC EXECUTE default)
 	}
+}
+
+// procACLDatum is pg_proc.proacl for a user routine. M0146-0161.
+func procACLDatum(cat catalog.Catalog, r *catalog.Routine) Datum {
+	im, ok := underlyingInMemory(cat)
+	if !ok {
+		return NullDatum
+	}
+	return aclDatum(im, im.ProcACLText(r.OID, im.RoleNameForOID(r.OwnerOrDefault())))
 }
 
 // pgProcArgMetaJSON serializes the Routine metadata the 30 physical columns

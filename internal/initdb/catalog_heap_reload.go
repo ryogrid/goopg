@@ -4130,12 +4130,19 @@ func (r *Runtime) RefreshCatalogAfterReplay(dbOid uint32) error {
 		// Sequences the primary created register here, with their counters
 		// from the replayed pages (M0149-0077a); known ones are left to the
 		// sequence replay hook.
-		return reloadSequencesFromHeapMode(r.StorageMgr, cat, clog, true)
+		if err := reloadSequencesFromHeapMode(r.StorageMgr, cat, clog, true); err != nil {
+			return err
+		}
+		// GRANT and REVOKE on the primary (M0146-0161).
+		return reloadObjectACLsForDB(r.StorageMgr, cat, clog, cat.DBOID(), true)
 	}
 	if err := loadUserTablesFromHeapForDBMode(r.StorageMgr, cat, clog, dbOid, dbOid, true); err != nil {
 		return err
 	}
-	return reloadUserRoutinesFromHeapForDBMode(r.StorageMgr, cat, clog, heapDB, true)
+	if err := reloadUserRoutinesFromHeapForDBMode(r.StorageMgr, cat, clog, heapDB, true); err != nil {
+		return err
+	}
+	return reloadObjectACLsForDB(r.StorageMgr, cat, clog, dbOid, true)
 }
 
 // pubGenColsFromHeap reads pg_publication.pubgencols; a row written before

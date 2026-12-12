@@ -12,11 +12,13 @@ package postmaster
 // privileges in the catalog ACL store (Catalog.GrantTablePrivilege); the
 // executor's per-command privilege checks consult it.
 //
-// Scope is deliberately narrow: only `GRANT <privs> ON [TABLE] <tables> TO
-// <roles>` is recorded. Anything we cannot confidently parse (column-level
-// grants, GRANT ON SCHEMA/DATABASE/SEQUENCE/…, role-membership GRANT, GRANT …
-// TO PUBLIC) is left to the existing permissive no-op path — the command still
-// reports success, it just records nothing. REVOKE is likewise left as a no-op.
+// The changed ACLs are also written to the objects' catalog rows
+// (grant_apply.go, M0146-0161). Tables, sequences, views, schemas, functions,
+// foreign servers and foreign-data wrappers are covered here; types, domains,
+// columns, databases, parameters and large objects go through the executor.
+// Any other form (ON ALL TABLES IN SCHEMA, REVOKE GRANT OPTION FOR) and any
+// GRANT inside a transaction block still reports success and records nothing
+// (M0146-0161a).
 
 import (
 	"errors"
@@ -107,10 +109,11 @@ var errGrantOptionToPublic = errors.New(catalog.GrantOptionToPublicMessage)
 // return is an intentional silent no-op. searchPath is the session's effective
 // search_path (searchPathSchemas(sess)), used to resolve an unqualified object
 // name — see grantTableLookup.
-func (s *Server) tryRecordTableGrant(stmt string, actingRole string, searchPath []string) error {
+func (s *Server) tryRecordTableGrant(stmt string, actingRole string, searchPath []string, changes ...*aclChange) error {
 	if s.cfg.Catalog == nil {
 		return nil
 	}
+	ch := aclChangeOf(changes)
 	lower := strings.ToLower(stmt)
 	if !strings.HasPrefix(lower, "grant ") {
 		return nil
@@ -171,21 +174,21 @@ func (s *Server) tryRecordTableGrant(stmt string, actingRole string, searchPath 
 		// GRANT … ON SCHEMA <names> TO <roles>. Schemas live in pg_namespace and
 		// share the OID-keyed ACL store with relations; record under each schema's
 		// OID so pg_dump's getNamespaces/dumpACL re-emits the GRANT from nspacl.
-		s.recordSchemaGrant(rest, rolePart, privPart, withGrantOption, grantor)
+		ch.privs(rolePart, privPart, false, withGrantOption, grantor).onSchemas(s, rest)
 		return nil
 	} else if rest, ok := cutLeadingKeyword(objPart, "function"); ok {
 		// GRANT EXECUTE ON FUNCTION <signature> TO <roles>. Functions live in
 		// pg_proc and share the OID-keyed ACL store; record under each routine's
 		// OID so pg_dump's getFuncs/dumpACL re-emits the GRANT from proacl.
-		s.recordFunctionGrant(rest, rolePart, privPart, withGrantOption, grantor)
+		ch.privs(rolePart, privPart, false, withGrantOption, grantor).onFunctions(s, rest)
 		return nil
 	} else if rest, ok := cutLeadingKeyword(objPart, "procedure"); ok {
 		// GRANT EXECUTE ON PROCEDURE … shares the routine ACL path with FUNCTION.
-		s.recordFunctionGrant(rest, rolePart, privPart, withGrantOption, grantor)
+		ch.privs(rolePart, privPart, false, withGrantOption, grantor).onFunctions(s, rest)
 		return nil
 	} else if rest, ok := cutLeadingKeyword(objPart, "routine"); ok {
 		// GRANT EXECUTE ON ROUTINE … shares the routine ACL path with FUNCTION.
-		s.recordFunctionGrant(rest, rolePart, privPart, withGrantOption, grantor)
+		ch.privs(rolePart, privPart, false, withGrantOption, grantor).onFunctions(s, rest)
 		return nil
 	} else if rest, ok := cutLeadingKeyword(objPart, "foreign"); ok {
 		if rest2, ok2 := cutLeadingKeyword(rest, "server"); ok2 {
@@ -193,7 +196,7 @@ func (s *Server) tryRecordTableGrant(stmt string, actingRole string, searchPath 
 			// in pg_foreign_server and share the OID-keyed ACL store; record under
 			// each server's OID so pg_dump's getForeignServers/dumpACL re-emits the
 			// GRANT from srvacl.
-			s.recordForeignServerGrant(rest2, rolePart, privPart, withGrantOption, grantor)
+			ch.privs(rolePart, privPart, false, withGrantOption, grantor).onForeignServers(s, rest2)
 			return nil
 		}
 		if rest2, ok2 := cutLeadingKeyword(rest, "data"); ok2 {
@@ -202,7 +205,7 @@ func (s *Server) tryRecordTableGrant(stmt string, actingRole string, searchPath 
 				// pg_foreign_data_wrapper and share the OID-keyed ACL store; record
 				// under each FDW's OID so pg_dump's getForeignDataWrappers/dumpACL
 				// re-emits the GRANT from fdwacl. DU-002 slice 428.
-				s.recordForeignDataWrapperGrant(rest3, rolePart, privPart, withGrantOption, grantor)
+				ch.privs(rolePart, privPart, false, withGrantOption, grantor).onForeignDataWrappers(s, rest3)
 				return nil
 			}
 		}
@@ -212,50 +215,7 @@ func (s *Server) tryRecordTableGrant(stmt string, actingRole string, searchPath 
 		return nil
 	}
 
-	allPrivs := allTablePrivileges
-	if isSequence {
-		allPrivs = allSequencePrivileges
-	}
-	privs := parseGrantPrivileges(privPart, allPrivs)
-	if len(privs) == 0 {
-		return nil
-	}
-	tables := splitGrantList(objPart)
-	roles := splitRoleGrantList(rolePart)
-	lookup := s.grantTableLookup(searchPath)
-	for _, t := range tables {
-		on := objectNameFromIdent(t)
-		tbl, ok := lookup.LookupTable(on)
-		if !ok {
-			continue
-		}
-		for _, role := range roles {
-			// A GRANT naming the object's actual owner (by real role name, not
-			// the internal "postgres" owner-ACL sentinel) must land under the
-			// sentinel key too — that is where RevokeTablePrivilege/
-			// HasTablePrivilege/MaterializeOwnerACL all look for the owner's
-			// entry. Without this, a REVOKE-then-selective-GRANT sequence
-			// naming the real owner (sequence.sql's regress_seq_user fixture)
-			// silently creates a dead entry under the literal owner role name
-			// that the owner-bypass check in dmlPrivilegePermittedAs never
-			// consults, leaving the (former) owner permanently denied even
-			// after a valid re-GRANT. Twin of the aclKey fix in
-			// tryRecordTableRevoke above. M0134-0069 bucket 7.
-			aclKey := role
-			if strings.EqualFold(role, effectiveRelOwner(tbl.Owner)) {
-				aclKey = aclOwnerRole
-				// merge_acl_with_grant starts from acldefault when relacl is
-				// NULL, so a GRANT to the owner keeps the owner's full default
-				// ({postgres=arwdDxtm/postgres}) rather than recording only the
-				// granted letters — the same materialization the REVOKE twin
-				// below performs.
-				s.cfg.Catalog.MaterializeOwnerACL(tbl.OID, aclOwnerRole, allPrivs)
-			}
-			for _, p := range privs {
-				s.cfg.Catalog.GrantTablePrivilegeAs(tbl.OID, aclKey, p, withGrantOption, grantor)
-			}
-		}
-	}
+	ch.privs(rolePart, privPart, false, withGrantOption, grantor).onTables(s, objPart, isSequence, s.grantTableLookup(searchPath))
 	return nil
 }
 
@@ -269,10 +229,11 @@ func (s *Server) tryRecordTableGrant(stmt string, actingRole string, searchPath 
 // slice 338. searchPath mirrors tryRecordTableGrant's (see grantTableLookup):
 // a REVOKE must resolve the same relation the matching GRANT did, or the two
 // recorders disagree about which table the ACL belongs to.
-func (s *Server) tryRecordTableRevoke(stmt string, searchPath []string) {
+func (s *Server) tryRecordTableRevoke(stmt string, searchPath []string, changes ...*aclChange) {
 	if s.cfg.Catalog == nil {
 		return
 	}
+	ch := aclChangeOf(changes)
 	lower := strings.ToLower(stmt)
 	if !strings.HasPrefix(lower, "revoke ") {
 		return
@@ -311,21 +272,21 @@ func (s *Server) tryRecordTableRevoke(stmt string, searchPath []string) {
 		// REVOKE … ON SCHEMA <names> FROM <roles>. Mirror the grant recorder's
 		// SCHEMA branch: schemas share the OID-keyed ACL store with relations, so
 		// remove the named privileges from each schema's nspacl. DU-002 slice 339.
-		s.recordSchemaRevoke(rest, rolePart, privPart)
+		ch.privs(rolePart, privPart, true, false, "").onSchemas(s, rest)
 		return
 	} else if rest, ok := cutLeadingKeyword(objPart, "function"); ok {
 		// REVOKE EXECUTE ON FUNCTION <signature> FROM <roles>. Mirror the grant
 		// recorder's FUNCTION branch: routines share the OID-keyed ACL store, so
 		// remove the named privileges from each routine's proacl. DU-002 slice 346.
-		s.recordFunctionRevoke(rest, rolePart, privPart)
+		ch.privs(rolePart, privPart, true, false, "").onFunctions(s, rest)
 		return
 	} else if rest, ok := cutLeadingKeyword(objPart, "procedure"); ok {
 		// REVOKE EXECUTE ON PROCEDURE … shares the routine ACL path with FUNCTION.
-		s.recordFunctionRevoke(rest, rolePart, privPart)
+		ch.privs(rolePart, privPart, true, false, "").onFunctions(s, rest)
 		return
 	} else if rest, ok := cutLeadingKeyword(objPart, "routine"); ok {
 		// REVOKE EXECUTE ON ROUTINE … shares the routine ACL path with FUNCTION.
-		s.recordFunctionRevoke(rest, rolePart, privPart)
+		ch.privs(rolePart, privPart, true, false, "").onFunctions(s, rest)
 		return
 	} else if rest, ok := cutLeadingKeyword(objPart, "foreign"); ok {
 		if rest2, ok2 := cutLeadingKeyword(rest, "server"); ok2 {
@@ -333,7 +294,7 @@ func (s *Server) tryRecordTableRevoke(stmt string, searchPath []string) {
 			// recorder's FOREIGN SERVER branch: servers share the OID-keyed ACL
 			// store, so remove the named privileges from each server's srvacl.
 			// DU-002 slice 427.
-			s.recordForeignServerRevoke(rest2, rolePart, privPart)
+			ch.privs(rolePart, privPart, true, false, "").onForeignServers(s, rest2)
 			return
 		}
 		if rest2, ok2 := cutLeadingKeyword(rest, "data"); ok2 {
@@ -342,7 +303,7 @@ func (s *Server) tryRecordTableRevoke(stmt string, searchPath []string) {
 				// grant recorder's FOREIGN DATA WRAPPER branch: FDWs share the
 				// OID-keyed ACL store, so remove the named privileges from each FDW's
 				// fdwacl. DU-002 slice 428.
-				s.recordForeignDataWrapperRevoke(rest3, rolePart, privPart)
+				ch.privs(rolePart, privPart, true, false, "").onForeignDataWrappers(s, rest3)
 				return
 			}
 		}
@@ -353,350 +314,19 @@ func (s *Server) tryRecordTableRevoke(stmt string, searchPath []string) {
 		return
 	}
 
-	allPrivs := allTablePrivileges
-	if isSequence {
-		allPrivs = allSequencePrivileges
-	}
-	privs := parseGrantPrivileges(privPart, allPrivs)
-	if len(privs) == 0 {
-		return
-	}
-	tables := splitGrantList(objPart)
-	roles := splitRoleGrantList(rolePart)
-	lookup := s.grantTableLookup(searchPath)
-	for _, t := range tables {
-		on := objectNameFromIdent(t)
-		tbl, ok := lookup.LookupTable(on)
-		if !ok {
-			continue
-		}
-		for _, role := range roles {
-			// An owner-side REVOKE materializes the owner's full default ACL
-			// first so the surviving privileges render explicitly; PostgreSQL
-			// leaves relacl NULL until then. allPrivs is the owner's full
-			// default set for the object class (table or sequence), so the
-			// subsequent RevokeTablePrivilege yields relacl = default −
-			// revoked. The owner's implicit privilege is a revocable aclitem
-			// like any other (postgres/src/backend/utils/adt/acl.c
-			// pg_class_aclcheck never special-cases the owner), so detect the
-			// owner not by the internal "postgres" bookkeeping sentinel but by
-			// comparing against the object's actual Owner field -- a REVOKE
-			// naming a role that literally happens to be "postgres" would
-			// otherwise be misrouted, and a REVOKE naming the real owner under
-			// any other name would otherwise be silently dropped since no
-			// explicit grant was ever recorded under that role name.
-			// M0134-0069 bucket 7. DU-002 slice 340.
-			aclKey := role
-			if strings.EqualFold(role, effectiveRelOwner(tbl.Owner)) {
-				aclKey = aclOwnerRole
-				s.cfg.Catalog.MaterializeOwnerACL(tbl.OID, aclOwnerRole, allPrivs)
-			}
-			for _, p := range privs {
-				s.cfg.Catalog.RevokeTablePrivilege(tbl.OID, aclKey, p)
-			}
-		}
-	}
+	ch.privs(rolePart, privPart, true, false, "").onTables(s, objPart, isSequence, s.grantTableLookup(searchPath))
 }
 
-// recordSchemaGrant records a `GRANT <privs> ON SCHEMA <names> TO <roles>` in
-// the catalog ACL store, keyed by each schema's pg_namespace OID. Unknown
-// schemas and an empty/unparseable privilege list are skipped, leaving the
-// statement as a successful no-op. DU-002 slice 335.
-func (s *Server) recordSchemaGrant(objPart, rolePart, privPart string, withGrantOption bool, grantor string) {
-	privs := parseGrantPrivileges(privPart, allSchemaPrivileges)
-	if len(privs) == 0 {
-		return
-	}
-	schemas := splitGrantList(objPart)
-	roles := splitRoleGrantList(rolePart)
-	for _, sc := range schemas {
-		oid := s.cfg.Catalog.SchemaOID(strings.Trim(strings.TrimSpace(sc), `"`))
-		if oid == 0 {
-			continue
-		}
-		for _, role := range roles {
-			for _, p := range privs {
-				s.cfg.Catalog.GrantTablePrivilegeAs(oid, role, p, withGrantOption, grantor)
-			}
-		}
-	}
-}
-
-// recordSchemaRevoke removes the named privileges from each schema's nspacl in
-// the catalog ACL store, mirroring recordSchemaGrant. Unknown schemas and an
-// empty/unparseable privilege list are skipped, leaving the statement as a
-// successful no-op. Keeping nspacl in sync lets pg_dump re-emit only the schema
-// privileges that actually remain after the revoke. DU-002 slice 339.
-func (s *Server) recordSchemaRevoke(objPart, rolePart, privPart string) {
-	privs := parseGrantPrivileges(privPart, allSchemaPrivileges)
-	if len(privs) == 0 {
-		return
-	}
-	schemas := splitGrantList(objPart)
-	roles := splitRoleGrantList(rolePart)
-	for _, sc := range schemas {
-		oid := s.cfg.Catalog.SchemaOID(strings.Trim(strings.TrimSpace(sc), `"`))
-		if oid == 0 {
-			continue
-		}
-		for _, role := range roles {
-			// An owner-side REVOKE (`REVOKE … FROM postgres`) materializes the
-			// owner's full default schema ACL first so the surviving privileges
-			// render explicitly; PostgreSQL leaves nspacl NULL until then.
-			// allSchemaPrivileges is the owner's full default set for a namespace
-			// (USAGE, CREATE), so a `REVOKE ALL … ON SCHEMA … FROM postgres` empties
-			// the materialized owner entry and the catalog records nspacl = {} (the
-			// type-agnostic relACLEmptied path), making pg_dump re-emit a bare
-			// `REVOKE ALL ON SCHEMA … FROM postgres;`. DU-002 slice 342.
-			if strings.EqualFold(role, aclOwnerRole) {
-				s.cfg.Catalog.MaterializeOwnerACL(oid, aclOwnerRole, allSchemaPrivileges)
-			}
-			for _, p := range privs {
-				s.cfg.Catalog.RevokeTablePrivilege(oid, role, p)
-			}
-		}
-	}
-}
-
-// recordForeignServerGrant records a `GRANT USAGE ON FOREIGN SERVER <names>
-// TO <roles>` in the catalog ACL store, keyed by each server's pg_foreign_server
-// OID. Foreign servers share the OID-keyed ACL store with relations, schemas,
-// and routines. Unlike a function/type, a foreign server's acldefault('S',
-// owner) grants USAGE to the owner ONLY (world default ACL_NO_RIGHTS), so no
-// implicit PUBLIC entry is seeded here — mirroring recordSchemaGrant, not
-// recordFunctionGrant. Unknown servers and an empty/unparseable privilege list
-// are skipped, leaving the statement a successful no-op. DU-002 slice 427.
-func (s *Server) recordForeignServerGrant(objPart, rolePart, privPart string, withGrantOption bool, grantor string) {
-	privs := parseGrantPrivileges(privPart, allForeignServerPrivileges)
-	if len(privs) == 0 {
-		return
-	}
-	servers := splitGrantList(objPart)
-	roles := splitRoleGrantList(rolePart)
-	for _, srv := range servers {
-		oid := s.cfg.Catalog.ForeignServerOID(strings.Trim(strings.TrimSpace(srv), `"`))
-		if oid == 0 {
-			continue
-		}
-		for _, role := range roles {
-			for _, p := range privs {
-				s.cfg.Catalog.GrantTablePrivilegeAs(oid, role, p, withGrantOption, grantor)
-			}
-		}
-	}
-}
-
-// recordForeignServerRevoke removes the named privileges from each foreign
-// server's srvacl in the catalog ACL store, mirroring recordForeignServerGrant.
-// Unknown servers and an empty/unparseable privilege list are skipped, leaving
-// the statement as a successful no-op. Keeping srvacl in sync lets pg_dump
-// re-emit only the server privileges that actually remain after the revoke.
-// DU-002 slice 427.
-func (s *Server) recordForeignServerRevoke(objPart, rolePart, privPart string) {
-	privs := parseGrantPrivileges(privPart, allForeignServerPrivileges)
-	if len(privs) == 0 {
-		return
-	}
-	servers := splitGrantList(objPart)
-	roles := splitRoleGrantList(rolePart)
-	for _, srv := range servers {
-		oid := s.cfg.Catalog.ForeignServerOID(strings.Trim(strings.TrimSpace(srv), `"`))
-		if oid == 0 {
-			continue
-		}
-		for _, role := range roles {
-			// An owner-side REVOKE (`REVOKE … FROM postgres`) materializes the
-			// owner's full default foreign-server ACL first so the surviving
-			// privileges render explicitly; PostgreSQL leaves srvacl NULL until
-			// then. allForeignServerPrivileges is the owner's full default set
-			// (USAGE only), mirroring recordSchemaRevoke's owner-materialization.
-			if strings.EqualFold(role, aclOwnerRole) {
-				s.cfg.Catalog.MaterializeOwnerACL(oid, aclOwnerRole, allForeignServerPrivileges)
-			}
-			for _, p := range privs {
-				s.cfg.Catalog.RevokeTablePrivilege(oid, role, p)
-			}
-		}
-	}
-}
-
-// recordForeignDataWrapperGrant records a `GRANT USAGE ON FOREIGN DATA
-// WRAPPER <names> TO <roles>` in the catalog ACL store, keyed by each FDW's
-// pg_foreign_data_wrapper OID. FDWs share the OID-keyed ACL store with
-// relations, schemas, routines, and foreign servers. Like a foreign server, an
-// FDW's acldefault('F', owner) grants USAGE to the owner ONLY (world default
-// ACL_NO_RIGHTS), so no implicit PUBLIC entry is seeded here — mirroring
-// recordForeignServerGrant. Unknown FDWs and an empty/unparseable privilege
-// list are skipped, leaving the statement a successful no-op. DU-002 slice
-// 428.
-func (s *Server) recordForeignDataWrapperGrant(objPart, rolePart, privPart string, withGrantOption bool, grantor string) {
-	privs := parseGrantPrivileges(privPart, allForeignDataWrapperPrivileges)
-	if len(privs) == 0 {
-		return
-	}
-	fdws := splitGrantList(objPart)
-	roles := splitRoleGrantList(rolePart)
-	for _, fdw := range fdws {
-		oid := s.cfg.Catalog.ForeignDataWrapperOID(strings.Trim(strings.TrimSpace(fdw), `"`))
-		if oid == 0 {
-			continue
-		}
-		for _, role := range roles {
-			for _, p := range privs {
-				s.cfg.Catalog.GrantTablePrivilegeAs(oid, role, p, withGrantOption, grantor)
-			}
-		}
-	}
-}
-
-// recordForeignDataWrapperRevoke removes the named privileges from each FDW's
-// fdwacl in the catalog ACL store, mirroring recordForeignDataWrapperGrant.
-// Unknown FDWs and an empty/unparseable privilege list are skipped, leaving
-// the statement as a successful no-op. Keeping fdwacl in sync lets pg_dump
-// re-emit only the FDW privileges that actually remain after the revoke.
-// DU-002 slice 428.
-func (s *Server) recordForeignDataWrapperRevoke(objPart, rolePart, privPart string) {
-	privs := parseGrantPrivileges(privPart, allForeignDataWrapperPrivileges)
-	if len(privs) == 0 {
-		return
-	}
-	fdws := splitGrantList(objPart)
-	roles := splitRoleGrantList(rolePart)
-	for _, fdw := range fdws {
-		oid := s.cfg.Catalog.ForeignDataWrapperOID(strings.Trim(strings.TrimSpace(fdw), `"`))
-		if oid == 0 {
-			continue
-		}
-		for _, role := range roles {
-			// An owner-side REVOKE (`REVOKE … FROM postgres`) materializes the
-			// owner's full default FDW ACL first so the surviving privileges
-			// render explicitly; PostgreSQL leaves fdwacl NULL until then.
-			// allForeignDataWrapperPrivileges is the owner's full default set
-			// (USAGE only), mirroring recordForeignServerRevoke's owner
-			// materialization.
-			if strings.EqualFold(role, aclOwnerRole) {
-				s.cfg.Catalog.MaterializeOwnerACL(oid, aclOwnerRole, allForeignDataWrapperPrivileges)
-			}
-			for _, p := range privs {
-				s.cfg.Catalog.RevokeTablePrivilege(oid, role, p)
-			}
-		}
-	}
-}
-
-// recordFunctionGrant records a `GRANT EXECUTE ON FUNCTION <signature> TO
-// <roles>` in the catalog ACL store, keyed by each routine's pg_proc OID.
-// PostgreSQL's acldefault for a function grants EXECUTE to BOTH the owner and
-// PUBLIC, so the first grant materializes proacl as
-// "{=X/postgres,postgres=X/postgres,<grantee>=X/postgres}". goopg seeds the
-// implicit PUBLIC EXECUTE entry explicitly (the owner entry is supplied by the
-// relacl renderer's owner branch via ownerFunctionACLString), so the projected
-// proacl reproduces both default entries plus the grantee and pg_dump's
-// getFuncs/buildACLCommands diffs it against acldefault('f', 10) to re-emit
-// exactly the new grant. Unknown routines, a non-EXECUTE privilege list, or an
-// empty role list are skipped, leaving the statement a successful no-op. When
-// withGrantOption is set the grantee's EXECUTE is recorded with the grant-option
-// flag so the materialized proacl renders "<grantee>=X*/postgres" and pg_dump
-// re-emits the trailing `WITH GRANT OPTION` (DU-002 slice 348). The implicit
-// owner/PUBLIC default entries are always plain (acldefault carries no grant
-// option). DU-002 slice 345.
-func (s *Server) recordFunctionGrant(objPart, rolePart, privPart string, withGrantOption bool, grantor string) {
-	privs := parseGrantPrivileges(privPart, allFunctionPrivileges)
-	hasExecute := false
-	for _, p := range privs {
-		if p == "EXECUTE" {
-			hasExecute = true
-			break
-		}
-	}
-	if !hasExecute {
-		return
-	}
-	roles := splitRoleGrantList(rolePart)
-	if len(roles) == 0 {
-		return
-	}
-	for _, sig := range splitFunctionList(objPart) {
-		oid := s.lookupFunctionOID(sig)
-		if oid == 0 {
-			continue
-		}
-		// Seed the implicit PUBLIC EXECUTE that acldefault('f', …) carries so the
-		// materialized proacl matches PostgreSQL's array (the catalog lower-cases
-		// "PUBLIC" to the reserved pseudo-role and renders it as the empty grantee).
-		s.cfg.Catalog.GrantTablePrivilege(oid, "PUBLIC", "EXECUTE")
-		for _, role := range roles {
-			s.cfg.Catalog.GrantTablePrivilegeAs(oid, role, "EXECUTE", withGrantOption, grantor)
-		}
-	}
-}
-
-// recordFunctionRevoke removes the named privileges from each routine's proacl
-// in the catalog ACL store, mirroring recordFunctionGrant. A function's implicit
-// default proacl grants EXECUTE to BOTH the owner and PUBLIC
-// (acldefault('f', proowner) = "{=X/postgres,postgres=X/postgres}"), and
-// PostgreSQL leaves proacl NULL until the first GRANT/REVOKE materializes it. A
-// REVOKE therefore materializes the owner's default entry first (the
-// type-agnostic MaterializeOwnerACL) so the surviving owner EXECUTE renders
-// explicitly; the PUBLIC half of the default is implicit and is simply omitted
-// once revoked. The common case `REVOKE EXECUTE … FROM PUBLIC` thus yields
-// proacl = "{postgres=X/postgres}", which pg_dump diffs against acldefault('f',
-// 10) to emit `REVOKE ALL ON FUNCTION … FROM PUBLIC;`. Unknown routines, a
-// non-EXECUTE privilege list, or an empty role list are skipped, leaving the
-// statement a successful no-op. DU-002 slice 346.
-func (s *Server) recordFunctionRevoke(objPart, rolePart, privPart string) {
-	privs := parseGrantPrivileges(privPart, allFunctionPrivileges)
-	hasExecute := false
-	for _, p := range privs {
-		if p == "EXECUTE" {
-			hasExecute = true
-			break
-		}
-	}
-	if !hasExecute {
-		return
-	}
-	roles := splitRoleGrantList(rolePart)
-	if len(roles) == 0 {
-		return
-	}
-	for _, sig := range splitFunctionList(objPart) {
-		oid := s.lookupFunctionOID(sig)
-		if oid == 0 {
-			continue
-		}
-		// A function's acldefault('f', owner) grants EXECUTE to BOTH the owner and
-		// PUBLIC. PostgreSQL materializes that full array on the first GRANT/REVOKE,
-		// then mutates it — so an owner-side REVOKE leaves PUBLIC's `{=X/owner}`
-		// (slice 347) and a PUBLIC-side REVOKE leaves the owner's `{postgres=X/…}`
-		// (slice 346). Seed both implicit entries here, but only while proacl is
-		// still NULL (no prior mutation): ProcACLText returns "" for NULL. Re-seeding
-		// on a second REVOKE would resurrect an already-revoked grantee (e.g.
-		// `REVOKE … FROM PUBLIC` then `… FROM postgres` must reach `{}`, not
-		// `{=X/postgres}`). The catalog lower-cases "PUBLIC" to the reserved
-		// pseudo-role and renders it as the empty grantee, matching the grant recorder.
-		if s.cfg.Catalog.ProcACLText(oid) == "" {
-			s.cfg.Catalog.MaterializeOwnerACL(oid, aclOwnerRole, allFunctionPrivileges)
-			s.cfg.Catalog.GrantTablePrivilege(oid, "PUBLIC", "EXECUTE")
-		}
-		for _, role := range roles {
-			for _, p := range privs {
-				s.cfg.Catalog.RevokeTablePrivilege(oid, role, p)
-			}
-		}
-	}
-}
-
-// lookupFunctionOID resolves a routine signature token such as
-// "public.grantfn(integer)" to its pg_proc OID, returning 0 when it does not
+// lookupFunction resolves a routine signature token such as
+// "public.grantfn(integer)" in dbOid's database, returning nil when it does not
 // resolve. It first tries an exact name+argument-type match (mirroring
 // COMMENT ON / DROP FUNCTION resolution); when the parenthesised arg-type
 // spelling differs from the stored canonical name it falls back to a unique
 // by-name match. DU-002 slice 345.
-func (s *Server) lookupFunctionOID(sig string) uint32 {
+func (s *Server) lookupFunction(sig string, dbOid uint32) *catalog.Routine {
 	rs := s.cfg.Catalog.Routines()
 	if rs == nil {
-		return 0
+		return nil
 	}
 	name := strings.TrimSpace(sig)
 	var argTypes []catalog.Type
@@ -715,13 +345,13 @@ func (s *Server) lookupFunctionOID(sig string) uint32 {
 		}
 	}
 	on := objectNameFromIdent(name)
-	if r, ok := rs.Lookup(on, argTypes); ok && r != nil {
-		return r.OID
+	if r, ok := rs.Lookup(on, argTypes, dbOid); ok && r != nil {
+		return r
 	}
-	if cands := rs.LookupByName(on); len(cands) == 1 {
-		return cands[0].OID
+	if cands := rs.LookupByName(on, dbOid); len(cands) == 1 {
+		return cands[0]
 	}
-	return 0
+	return nil
 }
 
 // parseGrantPrivileges splits a comma-separated privilege list into upper-cased

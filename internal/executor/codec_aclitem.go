@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/utils/adt/aclitem"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // codec_aclitem.go — PG-native `aclitem[]` (_aclitem, OID 1034) binary codec.
@@ -236,6 +238,7 @@ func encodeAclItemArrayText(aclText string, resolveOID func(roleName string) uin
 	}
 
 	elems := make([]byte, 0, len(items)*aclItemSize)
+	dropped := 0
 	for _, it := range items {
 		grantee, mode, grantor, err := parseAclItemText(it)
 		if err != nil {
@@ -245,7 +248,12 @@ func encodeAclItemArrayText(aclText string, resolveOID func(roleName string) uin
 		if grantee == "" {
 			granteeOID = aclPublicRoleOID
 		} else {
-			granteeOID = resolveOID(grantee)
+			if granteeOID = resolveOID(grantee); granteeOID == aclPublicRoleOID {
+				// No such role. Writing its OID as 0 would hand the
+				// privileges to PUBLIC, so the item is dropped. M0146-0161.
+				dropped++
+				continue
+			}
 		}
 		grantorOID := resolveOID(grantor)
 		var ai [aclItemSize]byte
@@ -255,13 +263,16 @@ func encodeAclItemArrayText(aclText string, resolveOID func(roleName string) uin
 		elems = append(elems, ai[:]...)
 	}
 
+	if dropped == len(items) {
+		return emptyACLBytes(), nil
+	}
 	total := arrayHeaderSize + len(elems)
 	buf := make([]byte, total)
 	binary.LittleEndian.PutUint32(buf[0:4], uint32(total)<<2) // varlena header
 	binary.LittleEndian.PutUint32(buf[4:8], 1)                // ndim
 	binary.LittleEndian.PutUint32(buf[8:12], 0)               // dataoffset (no nulls)
 	binary.LittleEndian.PutUint32(buf[12:16], aclItemElemTypeOID)
-	binary.LittleEndian.PutUint32(buf[16:20], uint32(len(items))) // dims[0]
+	binary.LittleEndian.PutUint32(buf[16:20], uint32(len(items)-dropped)) // dims[0]
 	binary.LittleEndian.PutUint32(buf[20:24], 1)                  // lbound[0]
 	copy(buf[arrayHeaderSize:], elems)
 	return buf, nil
@@ -331,6 +342,36 @@ func DecodeACLItemArray(blob []byte, resolveName func(oid uint32) string) ([]ACL
 		})
 	}
 	return items, nil
+}
+
+// aclDatum is an ACL text of the catalog's store as a heap column value: NULL
+// for "" (acldefault applies), else the _aclitem array. M0146-0161.
+func aclDatum(im *catalog.InMemory, text string) Datum {
+	if text == "" {
+		return NullDatum
+	}
+	blob, err := encodeAclItemArrayText(text, func(role string) uint32 {
+		oid, _ := im.RoleOID(role)
+		return oid
+	})
+	if err != nil {
+		return NullDatum
+	}
+	return NewBytesDatum(blob)
+}
+
+// ACLColumnIsNull reports whether an ACL column holds no ACL: NULL, or the
+// zero-dimensional array goopg stored on every row before M0149-0001g slice
+// 12. PostgreSQL never writes that form (check_acl rejects it), and an ACL
+// whose owner revoked everything is one-dimensional (emptyACLBytes). Reading
+// the old form as "everything revoked" would lock the owners of an older
+// cluster out of their tables. M0146-0161.
+func ACLColumnIsNull(d Datum) bool {
+	if d.IsNull() {
+		return true
+	}
+	b := d.BytesValue()
+	return len(b) < 8 || binary.LittleEndian.Uint32(b[4:8]) == 0
 }
 
 // EncodeAclItemArrayText is encodeAclItemArrayText for callers outside the

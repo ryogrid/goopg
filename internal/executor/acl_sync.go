@@ -1,0 +1,82 @@
+package executor
+
+import (
+	"fmt"
+
+	"github.com/goopg/goopg/internal/catalog"
+)
+
+// ACLObjectClass names the catalog that holds an object's ACL.
+type ACLObjectClass int
+
+const (
+	ACLRelation ACLObjectClass = iota
+	ACLSchema
+	ACLFunction
+	ACLForeignDataWrapper
+	ACLForeignServer
+)
+
+// ACLObject is an object whose ACL a GRANT or REVOKE changed. Name is set for
+// a schema only.
+type ACLObject struct {
+	Kind ACLObjectClass
+	OID  uint32
+	Name string
+}
+
+// SyncObjectACL rewrites obj's catalog row after its ACL changed in the
+// catalog's store (ExecGrant_common's CatalogTupleUpdate). The row builders
+// read the ACL from there. M0146-0161.
+func SyncObjectACL(ctx *Context, obj ACLObject) error {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	switch obj.Kind {
+	case ACLRelation:
+		tbl, ok := im.LookupTableByOID(obj.OID, dbOid)
+		// A system relation's row is initdb's, and a temporary one's goes
+		// away with its session.
+		if !ok || obj.OID < catalog.FirstUserOID || tbl.Temp {
+			return nil
+		}
+		return resyncTableClassHeapRowForIndexSet(ctx, tbl)
+	case ACLSchema:
+		if err := syncSchemaACL(ctx, im, obj); err != nil || obj.OID >= catalog.FirstUserOID || dbOid == catalog.DefaultDBOid {
+			return err
+		}
+		// The store is keyed by OID, and public has the same one in every
+		// database, so its ACL is cluster-wide here. The default database's
+		// row is the one read back.
+		ctx.CurrentDatabaseOid = catalog.DefaultDBOid
+		defer func() { ctx.CurrentDatabaseOid = dbOid }()
+		return syncSchemaACL(ctx, im, obj)
+	case ACLFunction:
+		if r := im.Routines().LookupByOID(obj.OID); r != nil && obj.OID >= catalog.FirstUserOID {
+			return syncRoutineToCatalogHeap(ctx, r)
+		}
+	case ACLForeignDataWrapper:
+		if fdw := im.LookupForeignDataWrapperByOID(obj.OID); fdw != nil {
+			return writeFdwCatalogRow(ctx, fdw)
+		}
+	case ACLForeignServer:
+		if srv := im.LookupForeignServerByOID(obj.OID); srv != nil {
+			return writeForeignServerCatalogRow(ctx, srv)
+		}
+	default:
+		return fmt.Errorf("SyncObjectACL: class %d", obj.Kind)
+	}
+	return nil
+}
+
+// syncSchemaACL replaces a schema's pg_namespace row, found by OID: a
+// built-in schema's row has no entry in the TID cache ALTER SCHEMA uses.
+func syncSchemaACL(ctx *Context, im *catalog.InMemory, obj ACLObject) error {
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	stampByOID(ctx, pgNamespaceRel(ctx), obj.OID)
+	return syncSchemaToCatalogHeap(ctx, im, obj.Name, obj.OID, im.SchemaOwnerOID(obj.Name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)))
+}

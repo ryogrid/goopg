@@ -471,6 +471,9 @@ type Server struct {
 	// extended dispatch paths (statement_log.go). logStmtNone (the
 	// default) makes logStatement a cheap no-op.
 	logStmtLevel logStatementLevel
+
+	// aclMu serialises autocommit GRANT / REVOKE (execAutocommitACL).
+	aclMu sync.Mutex
 }
 
 // New constructs a Server but does not start listening. Use Run to start.

@@ -70,10 +70,10 @@ func relationACLObject(im *catalog.InMemory, tbl *catalog.Table, relOID uint32) 
 	obj := aclObject{owner: owner, letters: "arwdDxtm", defaultOwner: "arwdDxtm",
 		implied: map[uint32]string{roleReadAllData: "r", roleWriteAllData: "awd", roleMaintain: "m"}}
 	if tbl.IsSequence {
-		obj.aclText, obj.letters, obj.defaultOwner = im.SequenceRelaclText(relOID), "rwU", "rwU"
+		obj.aclText, obj.letters, obj.defaultOwner = im.SequenceRelaclText(relOID, tbl.Owner), "rwU", "rwU"
 		obj.implied = map[uint32]string{roleReadAllData: "r", roleWriteAllData: "w"}
 	} else {
-		obj.aclText = im.RelaclText(relOID)
+		obj.aclText = im.RelaclText(relOID, tbl.Owner)
 	}
 	return obj
 }
@@ -334,7 +334,7 @@ func evalHasFunctionPrivilege(args []Datum, ctx *Context, pos int) (Datum, error
 	if err != nil {
 		return Datum{}, err
 	}
-	obj := aclObject{owner: owner, aclText: im.ProcACLText(procOID), letters: "X",
+	obj := aclObject{owner: owner, aclText: im.ProcACLText(procOID, im.RoleNameForOID(owner)), letters: "X",
 		defaultOwner: "X", defaultPublic: "X"}
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
 }
@@ -411,7 +411,7 @@ func evalHasTypePrivilege(args []Datum, ctx *Context, pos int) (Datum, error) {
 	if err != nil {
 		return Datum{}, err
 	}
-	obj := aclObject{owner: owner, aclText: im.TypeACLText(aclOID), letters: "U",
+	obj := aclObject{owner: owner, aclText: im.TypeACLText(aclOID, im.RoleNameForOID(owner)), letters: "U",
 		defaultOwner: "U", defaultPublic: "U"}
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
 }

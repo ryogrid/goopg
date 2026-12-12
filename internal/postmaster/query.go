@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/utils/misc"
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/errcodes"
@@ -171,31 +172,28 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	// enforced (truncate-conflict isolation spec, M0118-0008). Inside an
 	// explicit transaction we fall through to the executor's no-op path so
 	// transaction state and the protocol response are handled normally.
-	if strings.HasPrefix(upper, "GRANT ") && !isHeapACLObject && (connTx == nil || !connTx.InExplicit()) {
-		actingRole := ""
-		if connTx != nil {
-			actingRole = connTx.actingRole()
+	// A REVOKE is recorded symmetrically (DU-002 slice 338). The changed
+	// catalog rows are written too, so the privileges survive a restart
+	// (M0146-0161).
+	if tag := strings.ToUpper(firstWordLower(matchable)); (tag == "GRANT" || tag == "REVOKE") && !isHeapACLObject && (connTx == nil || !connTx.InExplicit()) {
+		readOnly := false
+		if _, v, ok := sess.Get("default_transaction_read_only"); ok {
+			readOnly = v == "on"
 		}
-		if err := s.tryRecordTableGrant(matchable, actingRole, searchPathSchemas(sess)); err != nil {
+		if err := s.execAutocommitACL(matchable, connTx, searchPathSchemas(sess), readOnly); err != nil {
 			code := errcodes.FeatureNotSupported
-			if errors.Is(err, errGrantOptionToPublic) {
+			var ee *executor.ExecError
+			switch {
+			case errors.Is(err, errGrantOptionToPublic):
 				code = errcodes.InvalidGrantOperation
+			case errors.As(err, &ee):
+				return s.writeQueryError(w, errcodes.Code(ee.Code), ee.Message)
+			case !errors.Is(err, errGrantorMustBeCurrentUser):
+				code = errcodes.InternalError
 			}
 			return s.writeQueryError(w, code, err.Error())
 		}
-		if err := w.WriteCommandComplete("GRANT"); err != nil {
-			return err
-		}
-		return w.ReadyForQuery()
-	}
-
-	// A single-statement, autocommit REVOKE is recorded symmetrically so the
-	// materialized relacl drops the revoked privileges and pg_dump re-emits only
-	// what remains (DU-002 slice 338). Like GRANT it is left to the executor's
-	// no-op path inside an explicit transaction.
-	if strings.HasPrefix(upper, "REVOKE ") && !isHeapACLObject && (connTx == nil || !connTx.InExplicit()) {
-		s.tryRecordTableRevoke(matchable, searchPathSchemas(sess))
-		if err := w.WriteCommandComplete("REVOKE"); err != nil {
+		if err := w.WriteCommandComplete(tag); err != nil {
 			return err
 		}
 		return w.ReadyForQuery()

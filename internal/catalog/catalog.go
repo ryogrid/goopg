@@ -2730,7 +2730,7 @@ type Catalog interface {
 	// or "" when proacl is still NULL (no GRANT/REVOKE recorded). The function
 	// REVOKE recorder uses the NULL result to decide whether to expand the
 	// implicit acldefault('f', …) on the first mutation. DU-002 slice 347.
-	ProcACLText(procOID uint32) string
+	ProcACLText(procOID uint32, owner ...string) string
 	// TypeACLText renders the materialized pg_type.typacl text for a type/domain
 	// OID, or "" when typacl is still NULL (no GRANT/REVOKE recorded). A type's
 	// acldefault('T', owner) grants USAGE to BOTH the owner and PUBLIC, exactly
@@ -2738,7 +2738,7 @@ type Catalog interface {
 	// ProcACLText with the USAGE privilege. Unlike proacl, pg_type is heap-backed
 	// (M0097-0022), so the GRANT path must re-sync this text into the heap row;
 	// this renderer supplies the canonical aclitem[] text. M0119-0004-ACLHEAP.
-	TypeACLText(typeOID uint32) string
+	TypeACLText(typeOID uint32, owner ...string) string
 	// ForeignServerOID returns the stable OID of the named foreign server
 	// (CREATE SERVER) under dbOid (variadic, defaults to DefaultDBOid), or 0
 	// if not found. Used by the FOREIGN SERVER GRANT recorder
@@ -8612,9 +8612,9 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 				relOwner = strconv.Itoa(int(oid))
 			}
 		}
-		relacl := c.relaclTextLocked(t.OID)
+		relacl := c.relaclTextLocked(t.OID, t.Owner)
 		if t.IsSequence {
-			relacl = c.relaclTextLockedSeq(t.OID)
+			relacl = c.relaclTextLockedSeq(t.OID, t.Owner)
 		}
 		out = append(out, []string{
 			strconv.Itoa(int(t.OID)),        // 0:  oid
@@ -17927,7 +17927,7 @@ func (c *InMemory) PGNamespaceRowsForDBOid(dbOid uint32) [][]string {
 			strconv.Itoa(int(s.oid)), // oid
 			s.name,                   // nspname
 			strconv.Itoa(int(c.SchemaOwnerOID(s.name, db))), // nspowner (ALTER SCHEMA ... OWNER TO, DU-002 slice 440 resume point (3); defaults to bootstrap superuser)
-			c.NamespaceACLText(s.oid),                       // nspacl (NULL until a schema GRANT, slice 335)
+			c.NamespaceACLText(s.oid, c.RoleNameForOID(c.SchemaOwnerOID(s.name, db))),                       // nspacl (NULL until a schema GRANT, slice 335)
 		})
 	}
 	return out
@@ -18916,11 +18916,7 @@ func (c *InMemory) HasOwnerPrivilege(relOID uint32, priv string) bool {
 func (c *InMemory) DropTableACL(relOID uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.tableACLs, relOID)
-	delete(c.tableACLGrantor, relOID)
-	delete(c.tableACLOrder, relOID)
-	delete(c.relACLEmptied, relOID)
-	delete(c.relACLOwnerRevoked, relOID)
+	c.forgetACLLocked(relOID)
 }
 
 // aclPrivLetter pairs a privilege keyword (as stored upper-cased in tableACLs)
@@ -19180,10 +19176,10 @@ const ownerForeignServerACLString = "U"
 // pg_dump's getForeignServers diffs srvacl against acldefault('S', srvowner)
 // client-side in buildACLCommands, so projecting the correct aclitem[] text is
 // sufficient for the `GRANT … ON FOREIGN SERVER …` round-trip. DU-002 slice 427.
-func (c *InMemory) ForeignServerACLText(srvOID uint32) string {
+func (c *InMemory) ForeignServerACLText(srvOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(srvOID, foreignServerACLPrivOrder, ownerForeignServerACLString, aclNoWorldDefault)
+	return c.relaclTextLockedFor(srvOID, foreignServerACLPrivOrder, ownerForeignServerACLString, aclNoWorldDefault, owner...)
 }
 
 // foreignDataWrapperACLPrivOrder lists the foreign-data-wrapper
@@ -19214,10 +19210,10 @@ const ownerForeignDataWrapperACLString = "U"
 // acldefault('F', fdwowner) client-side in buildACLCommands, so projecting
 // the correct aclitem[] text is sufficient for the `GRANT … ON FOREIGN DATA
 // WRAPPER …` round-trip. DU-002 slice 428.
-func (c *InMemory) ForeignDataWrapperACLText(fdwOID uint32) string {
+func (c *InMemory) ForeignDataWrapperACLText(fdwOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(fdwOID, foreignDataWrapperACLPrivOrder, ownerForeignDataWrapperACLString, aclNoWorldDefault)
+	return c.relaclTextLockedFor(fdwOID, foreignDataWrapperACLPrivOrder, ownerForeignDataWrapperACLString, aclNoWorldDefault, owner...)
 }
 
 // databaseACLPrivOrder lists the database (pg_database) privileges in
@@ -19298,8 +19294,8 @@ var attrACLPrivOrder = []aclPrivLetter{
 // client-side in buildACLCommands (src/bin/pg_dump/dumputils.c) — no
 // server-side aclexplode/aclitemout is involved — so projecting the correct
 // text is sufficient for the round-trip.
-func (c *InMemory) relaclTextLocked(relOID uint32) string {
-	return c.relaclTextLockedFor(relOID, tableACLPrivOrder, ownerTableACLString, aclNoWorldDefault)
+func (c *InMemory) relaclTextLocked(relOID uint32, owner ...string) string {
+	return c.relaclTextLockedFor(relOID, tableACLPrivOrder, ownerTableACLString, aclNoWorldDefault, owner...)
 }
 
 // RelaclText renders the materialized pg_class.relacl text for the table
@@ -19307,27 +19303,27 @@ func (c *InMemory) relaclTextLocked(relOID uint32) string {
 // away. Exported for callers outside the virtual pg_class row builder (which
 // calls relaclTextLocked directly while already holding c.mu), such as tests
 // that need to inspect relacl without executing a full pg_class SELECT.
-func (c *InMemory) RelaclText(relOID uint32) string {
+func (c *InMemory) RelaclText(relOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLocked(relOID)
+	return c.relaclTextLocked(relOID, owner...)
 }
 
 // SequenceRelaclText is RelaclText for a sequence (relkind 'S'), rendered with
 // the sequence privilege order and owner default (relaclTextLockedSeq). Used by
 // the pg_class heap row builder (M0149-0001g slice 12).
-func (c *InMemory) SequenceRelaclText(relOID uint32) string {
+func (c *InMemory) SequenceRelaclText(relOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedSeq(relOID)
+	return c.relaclTextLockedSeq(relOID, owner...)
 }
 
 // relaclTextLockedSeq is relaclTextLocked for a sequence (relkind 'S'): it
 // renders with the sequence privilege order (USAGE/SELECT/UPDATE) and the
 // sequence owner-default string "rwU", which is what pg_dump diffs against via
 // acldefault('s', owner). DU-002 slice 333. Caller must hold c.mu.
-func (c *InMemory) relaclTextLockedSeq(relOID uint32) string {
-	return c.relaclTextLockedFor(relOID, sequenceACLPrivOrder, ownerSequenceACLString, aclNoWorldDefault)
+func (c *InMemory) relaclTextLockedSeq(relOID uint32, owner ...string) string {
+	return c.relaclTextLockedFor(relOID, sequenceACLPrivOrder, ownerSequenceACLString, aclNoWorldDefault, owner...)
 }
 
 // NamespaceACLText renders the materialized pg_namespace.nspacl text for the
@@ -19337,10 +19333,10 @@ func (c *InMemory) relaclTextLockedSeq(relOID uint32) string {
 // and pg_dump diffs nspacl against acldefault('n', owner) client-side in
 // buildACLCommands, so projecting the correct aclitem[] text is sufficient for
 // the `GRANT … ON SCHEMA …` round-trip. DU-002 slice 335.
-func (c *InMemory) NamespaceACLText(schemaOID uint32) string {
+func (c *InMemory) NamespaceACLText(schemaOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(schemaOID, schemaACLPrivOrder, ownerSchemaACLString, aclNoWorldDefault)
+	return c.relaclTextLockedFor(schemaOID, schemaACLPrivOrder, ownerSchemaACLString, aclNoWorldDefault, owner...)
 }
 
 // ProcACLText renders the materialized pg_proc.proacl text for the routine
@@ -19354,10 +19350,10 @@ func (c *InMemory) NamespaceACLText(schemaOID uint32) string {
 // against acldefault('f', proowner) client-side in buildACLCommands, so
 // projecting the correct aclitem[] text is sufficient for the
 // `GRANT … ON FUNCTION …` round-trip. DU-002 slice 345.
-func (c *InMemory) ProcACLText(procOID uint32) string {
+func (c *InMemory) ProcACLText(procOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(procOID, functionACLPrivOrder, ownerFunctionACLString, aclHasWorldDefault)
+	return c.relaclTextLockedFor(procOID, functionACLPrivOrder, ownerFunctionACLString, aclHasWorldDefault, owner...)
 }
 
 // TypeACLText renders the materialized pg_type.typacl text for the type/domain
@@ -19373,10 +19369,10 @@ func (c *InMemory) ProcACLText(procOID uint32) string {
 // correct aclitem[] text is the renderer half of the `GRANT … ON TYPE …`
 // round-trip; the GRANT path must additionally re-sync this text into the
 // heap-backed pg_type row (M0119-0004-ACLHEAP, see design 0119-0004).
-func (c *InMemory) TypeACLText(typeOID uint32) string {
+func (c *InMemory) TypeACLText(typeOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(typeOID, typeACLPrivOrder, ownerTypeACLString, aclHasWorldDefault)
+	return c.relaclTextLockedFor(typeOID, typeACLPrivOrder, ownerTypeACLString, aclHasWorldDefault, owner...)
 }
 
 // AttrACLText renders the materialized pg_attribute.attacl text for the column
@@ -19461,8 +19457,14 @@ func (c *InMemory) AttrACLText(relOID uint32, attNum int16) string {
 // renders the materialized aclitem[] for relOID using the given privilege order
 // and owner-default privilege-letter string. Caller must hold c.mu.
 func (c *InMemory) relaclTextLockedFor(relOID uint32, privOrder []aclPrivLetter, ownerString string,
-	worldDefault aclWorldDefault) string {
+	worldDefault aclWorldDefault, ownerRole ...string) string {
 	byRole := c.tableACLs[relOID]
+	// The owner's name: the store keeps the owner's own entry and its grants
+	// under the key "postgres", whoever the owner is. M0146-0161.
+	ownerName, ownerNamed := c.aclOwnerDisplay[relOID]
+	if len(ownerRole) > 0 && ownerRole[0] != "" {
+		ownerName, ownerNamed = ownerRole[0], true
+	}
 	if len(byRole) == 0 {
 		if c.relACLEmptied[relOID] || c.relACLOwnerRevoked[relOID] {
 			// Owner revoked all of its implicit default privileges
@@ -19521,8 +19523,8 @@ func (c *InMemory) relaclTextLockedFor(relOID uint32, privOrder []aclPrivLetter,
 			ownerLetters = renderACLLetters(ownerPrivs, privOrder)
 		}
 		owner := aclOwnerRole
-		if o, ok := c.aclOwnerDisplay[relOID]; ok {
-			owner = o
+		if ownerNamed {
+			owner = aclQuoteName(ownerName)
 		}
 		items = append(items, owner+"="+ownerLetters+"/"+owner)
 	}
@@ -19598,8 +19600,8 @@ func (c *InMemory) relaclTextLockedFor(relOID uint32, privOrder []aclPrivLetter,
 		if g, ok := c.tableACLGrantor[relOID][role]; ok && g != "" {
 			grantor = g
 		}
-		if o, ok := c.aclOwnerDisplay[relOID]; ok && grantor == aclOwnerRole {
-			grantor = o
+		if ownerNamed && grantor == aclOwnerRole {
+			grantor = ownerName
 		}
 		if disp, ok := c.roleACLDisplay[grantor]; ok {
 			grantor = disp
@@ -20872,7 +20874,7 @@ func (c *InMemory) PGForeignDataWrapperRowsForDBOid(dbOid uint32) [][]string {
 			strconv.FormatUint(uint64(owner), 10),          // fdwowner
 			strconv.FormatUint(uint64(f.HandlerOID), 10),   // fdwhandler
 			strconv.FormatUint(uint64(f.ValidatorOID), 10), // fdwvalidator
-			c.ForeignDataWrapperACLText(f.OID),             // fdwacl
+			c.ForeignDataWrapperACLText(f.OID, c.RoleNameForOID(owner)), // fdwacl
 			optionsArrayLiteral(f.Options),                 // fdwoptions text[] ("{name=value,…}" or "" for NULL)
 		})
 	}
@@ -20905,7 +20907,7 @@ func (c *InMemory) PGForeignServerRowsForDBOid(dbOid uint32) [][]string {
 			strconv.FormatUint(uint64(c.ForeignDataWrapperOID(s.FdwName, s.DBOid)), 10), // srvfdw
 			s.Type,                         // srvtype ("" → NULL, TYPE clause omitted)
 			s.Version,                      // srvversion ("" → NULL, VERSION clause omitted)
-			c.ForeignServerACLText(s.OID),  // srvacl (NULL until a GRANT, DU-002 slice 427)
+			c.ForeignServerACLText(s.OID, c.RoleNameForOID(owner)), // srvacl (NULL until a GRANT, DU-002 slice 427)
 			optionsArrayLiteral(s.Options), // srvoptions text[] ("{name=value,…}" or "" for NULL)
 		})
 	}

@@ -2281,6 +2281,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_database datacl reload: %w", err)
 	}
+	if err := reloadObjectACLsFromHeap(mgr, cat, clog); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: object ACL reload: %w", err)
+	}
 
 	// M0119-0004-ACLHEAP (GRANT/REVOKE ROLE membership): replay GRANT/REVOKE
 	// ROLE WAL records into pg_auth_members. Must run AFTER

@@ -2,6 +2,7 @@ package postmaster
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -234,5 +235,40 @@ func TestTryRecordTableGrantRejectsGrantOptionToPublic(t *testing.T) {
 	}
 	if err := s.tryRecordTableGrant(`GRANT SELECT ON TABLE t TO bob WITH GRANT OPTION`, "", nil); err != nil {
 		t.Fatalf("role grantee with grant option: %v", err)
+	}
+}
+
+// TestRecordACLOwnerAndDefaults: the owner is matched by its real name on
+// every object class, an entry for postgres never lands on another role's
+// object, and a GRANT does not give PUBLIC back what a REVOKE took. M0146-0161.
+func TestRecordACLOwnerAndDefaults(t *testing.T) {
+	im := catalog.NewInMemory()
+	im.RegisterRole("d")
+	im.RegisterRole("r")
+	d, _ := im.RoleOID("d")
+	r := &catalog.Routine{Name: "f", Schema: "public", ReturnType: catalog.Type{Name: "int4"}, Language: "sql", Owner: d}
+	if _, err := im.Routines().Create(r, false); err != nil {
+		t.Fatal(err)
+	}
+	fn := im.Routines().LookupByName(objectNameFromIdent("f"))[0]
+	s := &Server{cfg: Config{Catalog: im}}
+	text := func() string { return im.ProcACLText(fn.OID, "d") }
+	for _, step := range []struct{ sql, want string }{
+		{"REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC", "{d=X/d}"},
+		{"GRANT EXECUTE ON FUNCTION f() TO r", "{d=X/d,r=X/d}"},
+		{"GRANT EXECUTE ON FUNCTION f() TO d", "{d=X/d,r=X/d}"},
+		{"REVOKE EXECUTE ON FUNCTION f() FROM postgres", "{d=X/d,r=X/d}"},
+		{"REVOKE EXECUTE ON FUNCTION f() FROM d", "{r=X/d}"},
+	} {
+		if strings.HasPrefix(step.sql, "GRANT") {
+			if err := s.tryRecordTableGrant(step.sql, "d", nil); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			s.tryRecordTableRevoke(step.sql, nil)
+		}
+		if got := text(); got != step.want {
+			t.Errorf("%s: %s, want %s", step.sql, got, step.want)
+		}
 	}
 }

@@ -46,7 +46,7 @@ func PGForeignDataWrapperColumnsPG18() []catalog.Column {
 		{Name: "fdwowner", Type: catalog.Type{Name: "oid"}},
 		{Name: "fdwhandler", Type: catalog.Type{Name: "regproc"}},
 		{Name: "fdwvalidator", Type: catalog.Type{Name: "regproc"}},
-		{Name: "fdwacl", Type: catalog.Type{Name: "aclitem", IsArray: true}},
+		{Name: "fdwacl", Type: catalog.Type{Name: "aclitem[]"}},
 		{Name: "fdwoptions", Type: catalog.Type{Name: "text", IsArray: true}},
 	}
 }
@@ -60,7 +60,7 @@ func PGForeignServerColumnsPG18() []catalog.Column {
 		{Name: "srvfdw", Type: catalog.Type{Name: "oid"}},
 		{Name: "srvtype", Type: catalog.Type{Name: "text"}},
 		{Name: "srvversion", Type: catalog.Type{Name: "text"}},
-		{Name: "srvacl", Type: catalog.Type{Name: "aclitem", IsArray: true}},
+		{Name: "srvacl", Type: catalog.Type{Name: "aclitem[]"}},
 		{Name: "srvoptions", Type: catalog.Type{Name: "text", IsArray: true}},
 	}
 }
@@ -114,13 +114,17 @@ func writeFdwCatalogRow(ctx *Context, fdw *catalog.ForeignDataWrapper) error {
 	if owner == 0 {
 		owner = 10
 	}
+	fdwACL := NullDatum
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		fdwACL = aclDatum(im, im.ForeignDataWrapperACLText(fdw.OID, im.RoleNameForOID(owner)))
+	}
 	row := Row{
 		NewIntDatum(int64(fdw.OID)),
 		NewStringDatum(fdw.Name),
 		NewIntDatum(int64(owner)),
 		NewIntDatum(int64(fdw.HandlerOID)),
 		NewIntDatum(int64(fdw.ValidatorOID)),
-		NullDatum, // fdwacl
+		fdwACL, // fdwacl (M0146-0161)
 		optionsDatum(fdw.Options),
 	}
 	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(pgFdwRelOID), PGForeignDataWrapperColumnsPG18(), row)
@@ -170,7 +174,7 @@ func writeForeignServerCatalogRow(ctx *Context, srv *catalog.ForeignServer) erro
 		NewIntDatum(int64(im.ForeignDataWrapperOID(srv.FdwName, srv.DBOid))),
 		textOrNullDatum(srv.Type),
 		textOrNullDatum(srv.Version),
-		NullDatum, // srvacl
+		aclDatum(im, im.ForeignServerACLText(srv.OID, im.RoleNameForOID(owner))), // srvacl (M0146-0161)
 		optionsDatum(srv.Options),
 	}
 	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(pgForeignServerRelOID), PGForeignServerColumnsPG18(), row)

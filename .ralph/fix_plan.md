@@ -759,6 +759,8 @@ Loop rule:
 placeholder is a comment, not a checkbox, so the plan-complete exit
 heuristic stays live.)
 
+- [ ] testport/TestPort\_RegressSuite — the must\-pass case `truncate` fails \(AI\-20261213\-002057\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/truncate' \./internal/testport/`\)\.
+  - Reproduced at 8a33bb404, 3 of 3: 7 of 543 expected lines. Two are M0149\-0135 \(LINE / errposition of nextval on a dropped sequence\). Five are newer than that task's filing \(2026\-12\-10, when the count was 2\): tp\_chk\_data\(\), a plpgsql function, returns the table name column pktb as the OID 17343 and not as truncprim; the rows themselves are right. First step: bisect from 8b0c57263 for a regclass value losing its name.
 - [x] regress/suite\-wedge — join hit the 120s per\-case timeout in the nightly regress suite \(AI\-20261212\-002211\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/join' \./internal/testport/`\)\.
   - Reproduced at HEAD 59c8b55c2: join wedged on `int4\_tbl a right join lateral generate\_series\(0, a\.f1\) g on true`\.
     - goopg accepted the left\-side reference that PG rejects, so it ran the series up to 2^31\.
@@ -9135,7 +9137,7 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
   > \#\# ESCALATION 2026\-10\-12 \(S2\) — M0146\-0160 loses data
   > Sequences, domain constraints and serial defaults in any CREATE DATABASE\'d database vanish
   > on restart\. Filed under M0146\-0156\. RESOLVED 2026\-10\-13 (OWNER DECISIONS 2026\-10\-13): NOT placed — queues below item 10 under the S7 correctness carve\-out\.
-- [ ] **M0146\-0161 — WRONG RESULTS: table GRANTs \(relacl\) are lost on restart** \(filed
+- [x] **M0146\-0161 — WRONG RESULTS: table GRANTs \(relacl\) are lost on restart** \(filed
   2026\-10\-12 by M0146\-0157; S2\)\. At HEAD `0fbe34f51`'s parent: `CREATE ROLE ro; CREATE TABLE
   sx\(v int\); GRANT SELECT ON sx TO ro` shows `relacl = \{postgres=arwdDxtm/postgres,ro=r/postgres\}`;
   after a clean restart `relacl` is empty and `SET ROLE ro; SELECT \* FROM sx` is denied\. A
@@ -9156,6 +9158,13 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
     call resyncTableClassHeapRowForIndexSet after the ACL store changes — it rebuilds
     the row through userRelACLDatum — and reload relacl into the ACL store at Open,
     as reloadDatabaseACLsFromHeap does for datacl.
+  - 2026\-12\-13 \(done\): GRANT and REVOKE are written to the catalog rows and read back at startup, for tables, sequences, views, schemas, functions, types, domains, columns, foreign servers and wrappers. Design: docs/design/0100\-0149/m0146\-0161\-durable\-object\-acls.md.
+    - Schema, function, server and wrapper rows always held a NULL ACL; a type's ACL was lost at its next ALTER. In a database made by CREATE DATABASE, GRANT recorded nothing at all.
+    - A standby follows later GRANT, REVOKE and OWNER TO, and refuses to run GRANT itself.
+    - Clusters written before M0149\-0001g slice 12 hold a zero\-dimensional array in every ACL column. It is read as NULL; the TPC\-H spot\-check caught that it locked owners out.
+    - Found and fixed on the way \(S2, data loss on a standby\): a query holding a page while replay rewrote it could flush the old copy over the replayed rows, after which replay stopped for good. This is the cause of the TestE2E\_FailoverPGtoGoopg flake ledgered on 2026\-10\-21: 6 of 30 runs failed before, 0 of 40 after.
+    - Test: TestPort\_ObjectACLsAreDurable \(goopg primary, restart, goopg standby, PG 18.3 standby, two databases\).
+  Movement: yes — regress dependency 26→25
 - [ ] **M0146\-0161a — WRONG RESULTS: GRANT / REVOKE inside an explicit transaction or a multi\-statement query records nothing** \(filed 2026\-11\-16 by M0149\-0001g slice 24; S2\)
   Kind: impl
   Parent: M0146\-0161
@@ -9172,6 +9181,11 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
     - parser change: read the goyacc playbook §12 first.
   > \#\# ESCALATION 2026\-11\-16 \(S2\) — M0146\-0161a drops GRANT/REVOKE issued inside BEGIN … COMMIT
   > Filed under M0146\-0161 \(below item 10 by the 2026\-10\-13 carve\-out\). The privilege is silently lost and pg\_dump omits it. Owner placement requested.
+  - 2026\-12\-13 \(from M0146\-0161\): what is left is the statement itself. execAutocommitACL \(postmaster/grant\_apply.go\) covers an autocommit GRANT on one named object class; executor.SyncObjectACL writes the rows and can be called from the executor as it is. Also missing there: ON ALL TABLES IN SCHEMA, REVOKE GRANT OPTION FOR, CURRENT\_USER as a grantee, the error for an unknown role or object, and the check that the caller may grant.
+- [ ] **M0146-0161b — GRANT ON PARAMETER is lost on restart** \(filed 2026\-12\-13 by M0146\-0161\)
+  Kind: impl
+  Parent: M0146-0161
+  - pg\_parameter\_acl is a virtual table in goopg with no stored rows, so its grants disappear at a restart \(PG keeps them\). First step: write the shared heap \(6243\) and its indexes 6246 and 6247 from execParameterACLChange, and add it to the reload in initdb/acl\_reload.go.
 - [x] **M0146\-0162 — WRONG RESULTS: a non\-superuser that logs in directly runs with superuser
   rights** \(filed 2026\-10\-12 by M0146\-0158; S2\)\. `CREATE ROLE lu LOGIN; CREATE TABLE privt\(a
   int\)`; connecting as `lu` \(no SET ROLE\), `SELECT count\(\*\) FROM privt` succeeds \(PG: permission
@@ -19545,6 +19559,22 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   Origin: M0149-0116
   - pg\_typeof\(subowner\) is text and pg\_get\_userbyid\(subowner\) answers "unknown \(OID=0\)", so psql's dRs shows that as the owner; most of the remaining subscription regress mismatch is this column. Same at HEAD before M0149\-0116. First step: the column types in initdb/replication\_views.go \(pubowner declared the same way; its effect was not checked\).
+- [ ] **M0150-0006 — a goopg standby does not see a view created after it started** \(filed 2026\-12\-13 by M0146\-0161\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0161
+  - CREATE VIEW on the primary, then pg\_class on the running goopg standby has no row for it; a PG 18.3 standby of the same primary has. First step: RefreshCatalogAfterReplay \(initdb/catalog\_heap\_reload.go\) loads tables, routines and sequences but never runs the pg\_rewrite pass \(loadViewsFromHeap\).
+- [ ] **M0150-0007 — "flush victim: write ... out of range \(nblocks=0\)" fails a random statement** \(filed 2026\-12\-13 by M0146\-0161; S2 — the statement is lost, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0161
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED at 8a33bb404\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - About once per run of the 59 regress cases that use GRANT, OWNER TO or a role switch, in one server: 3 of 4 runs on the unmodified build. It hit INSERT INTO a temporary table \(temp\), COPY tenk1 \(test\_setup\) and tablespace. The evicted page belongs to a relation whose file was truncated or dropped, but the error goes to whichever statement needed the buffer. Same class as the closed nightly items of 2026\-10\-31 and 2026\-11\-03, so some drop path still leaves a dirty buffer behind; temporary tables are the first suspect.
+- [ ] **M0150-0008 — a column GRANT does not allow the SELECT it grants** \(filed 2026\-12\-13 by M0146\-0161\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0161
+  - GRANT SELECT \(x\) ON t TO r; as r, SELECT x FROM t fails with permission denied for table t. PG checks the columns when the table privilege is missing \(ExecCheckOneRelPerms\). attacl itself is stored correctly.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

@@ -1397,6 +1397,8 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	// its files go (DropRelationFiles → DropRelationsAllBuffers).
 	if rt.Pool != nil {
 		sr.SetRelDropReplayHook(rt.Pool.InvalidateRelForTruncate)
+		rt.Pool.SetHotStandby(true)
+		sr.SetAppliedHook(rt.Pool.RefreshStaleBlocks)
 	}
 	sr.SetCatalogReplayHook(func(dbOid uint32) {
 		if err := rt.RefreshCatalogAfterReplay(dbOid); err != nil {

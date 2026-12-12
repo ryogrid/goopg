@@ -56,6 +56,8 @@ type StreamReplayer struct {
 	onPreparedFinish func(xid storage.TransactionID)
 	// onCatalogReplay / catalogDBs: the live catalog refresh (M0149-0010a).
 	onCatalogReplay func(dbOid uint32)
+	// onApplied runs after each record is applied (SetAppliedHook).
+	onApplied func()
 	// onStatsDropReplay: pgstat_execute_transactional_drops (M0149-0032c).
 	onStatsDropReplay func(items []transam.XactStatsItem)
 	// onRelDropReplay: DropRelationFiles' buffer drop (M0149-0032c).
@@ -251,6 +253,11 @@ func (sr *StreamReplayer) acquireStandbyLocks(ctx context.Context, rec Record) {
 	}
 }
 
+// SetAppliedHook installs a callback that runs after a record's pages are
+// written and before its effects become visible, to bring buffers that were
+// pinned meanwhile up to date. Call it before Run. M0146-0161.
+func (sr *StreamReplayer) SetAppliedHook(fn func()) { sr.onApplied = fn }
+
 func (sr *StreamReplayer) SetCatalogReplayHook(fn func(dbOid uint32)) {
 	sr.onCatalogReplay = fn
 }
@@ -420,6 +427,9 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 		applied, err := ApplyRecord(sr.mgr, rec)
 		if err != nil {
 			return fmt.Errorf("wal: stream replay record lsn[%d,%d]: %w", rec.StartLSN, rec.EndLSN, err)
+		}
+		if sr.onApplied != nil {
+			sr.onApplied()
 		}
 		// Notify the standby MVCC manager about commit/abort so that
 		// replayed tuples become visible to queries (standby hot-read

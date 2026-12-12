@@ -189,6 +189,11 @@ type Pool struct {
 	// review F1 of perf-optimize3-dash S2).
 	fpiPublishMu sync.RWMutex
 
+	// hotStandby, staleBlocks: see SetHotStandby.
+	hotStandby  atomic.Bool
+	staleMu     sync.Mutex
+	staleBlocks []BufferTag
+
 	// hintFlushBarrier (C3-S3 review MUST-FIX: async-commit durability):
 	// unlogged hint marks (LP_DEAD) depend on facts — the deleter's commit
 	// record — that pd_lsn does NOT cover (MarkDirtyHint never bumps it,
@@ -1703,7 +1708,52 @@ func (p *Pool) InvalidateBlock(tag BufferTag) {
 	if slotIdx < 0 {
 		return
 	}
-	p.invalidateSlot(&p.slots[slotIdx], slotIdx, func(t BufferTag) bool { return t == tag }, false)
+	slot := &p.slots[slotIdx]
+	p.invalidateSlot(slot, slotIdx, func(t BufferTag) bool { return t == tag }, false)
+	if p.hotStandby.Load() && stateValid(slot.state.Load()) && slot.tag == tag {
+		p.staleMu.Lock()
+		p.staleBlocks = append(p.staleBlocks, tag)
+		p.staleMu.Unlock()
+	}
+}
+
+// SetHotStandby tells the pool that WAL replay, which writes the data files
+// directly, is changing pages under the queries that read through the pool.
+//
+// PostgreSQL's replay changes the shared buffer itself, so there is one copy
+// of a page. Here a query can hold a page pinned while replay rewrites its
+// block, and InvalidateBlock has to leave a pinned slot alone. Two rules keep
+// the copies from drifting apart:
+//   - hint bits set by a query do not make the page dirty (MarkDirtyHint), so
+//     the background writer never puts an old copy over a replayed page;
+//   - a slot that was pinned gets the new content from RefreshStaleBlocks,
+//     which replay calls after each record.
+//
+// Without them the standby lost replayed rows and then stopped replaying for
+// good. M0146-0161.
+func (p *Pool) SetHotStandby(on bool) { p.hotStandby.Store(on) }
+
+// RefreshStaleBlocks rereads the blocks replay rewrote while a query had them
+// pinned, under the content lock. Only the replaying goroutine writes the
+// files of a standby, and it is the caller, so what it reads is current.
+func (p *Pool) RefreshStaleBlocks() {
+	p.staleMu.Lock()
+	tags := p.staleBlocks
+	p.staleBlocks = nil
+	p.staleMu.Unlock()
+	for _, tag := range tags {
+		s, ok := p.TryPin(tag)
+		if !ok {
+			continue // evicted meanwhile: the next pin reads the file
+		}
+		page := make(Page, BlockSize)
+		if err := p.mgr.ReadBlock(tag.Rel, tag.Block, page); err == nil {
+			s.Lock()
+			copy(s.page, page)
+			s.Unlock()
+		}
+		p.Unpin(s)
+	}
 }
 
 // ErrNoBuffer is returned when every slot is pinned and the clock
@@ -2511,7 +2561,13 @@ func (p *Pool) Unpin(s *Slot) {
 // self-invalidate the D7 LSN re-verify, and hints are not WAL-logged in
 // PG either. Torn-write exposure is a 2-bit line-pointer flag within one
 // sector — the PG-without-checksums stance.
+//
+// On a hot standby the page keeps the hint in memory only (SetHotStandby), as
+// MarkBufferDirtyHint does during recovery when hint bits need WAL.
 func (p *Pool) MarkDirtyHint(s *Slot) {
+	if p.hotStandby.Load() {
+		return
+	}
 	// Raise the pool-wide hint flush barrier to the CURRENT WAL frontier:
 	// any commit record the hint's oracle observed is already appended,
 	// so flushing up to the frontier before this page reaches disk makes

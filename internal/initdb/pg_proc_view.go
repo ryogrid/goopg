@@ -479,7 +479,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				userRoutineTypeOIDStr(cat, r.ReturnType.Name, r.ReturnTypeOID, r.DBOid),
 				strings.Join(inArgOIDs, " "),
 				fmt.Sprintf("%d", len(inArgOIDs)), // pronargs
-				cat.ProcACLText(r.OID), // proacl: materialized from the GRANT store (NULL until first GRANT). DU-002 slice 345.
+				cat.ProcACLText(r.OID, cat.RoleNameForOID(r.OwnerOrDefault())), // proacl: materialized from the GRANT store (NULL until first GRANT). DU-002 slice 345.
 				fmt.Sprintf("%d", r.OwnerOrDefault()), // proowner: ALTER FUNCTION/PROCEDURE ... OWNER TO, else bootstrap superuser. M0097-0150.
 				r.Body,
 				volatile,

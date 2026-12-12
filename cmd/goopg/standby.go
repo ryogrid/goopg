@@ -634,6 +634,9 @@ func (sc *standbyController) finalizePromotion() error {
 	if err := initdb.RemoveStandbySignal(sc.rt.DataDir); err != nil {
 		return fmt.Errorf("promote: remove standby.signal: %w", err)
 	}
+	if sc.rt.Pool != nil {
+		sc.rt.Pool.SetHotStandby(false) // replay has ended; hint bits may be written again
+	}
 	sc.rt.Standby = false
 	// exitArchiveRecovery: the files archive recovery restored into are
 	// removed once it ends.
