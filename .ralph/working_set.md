@@ -1,22 +1,12 @@
-# Working Set — loop end 2026-11-15 (census routing-20261115f IDENTICAL; M0148-0001c3a10 slice 3 LANDED 3167621c3)
+# Working Set — rewritten by the owner session 2026-12-12 (deadlock break)
 
-- Anomaly: none (prev-loop check OK).
-- Nightly triage: AI-20261115-011812-001 already filed. Nothing new.
-- S9: DUE → routing-20261115f (s9dj, BASELINE_REV=eefb34976) IDENTICAL ×3, committed 530ed7b3d.
-  - 3167621c3 touches internal/optimizer, so the next census is likely DUE (BASELINE_REV=5d57b11f4, the head consumed by routing-20261115f).
-- Task: M0148-0001c3a10 slice 3 landed as 3167621c3.
-  - addChildIndexOnlyPaths: the index-only producer on partition child rels.
-  - addOrderedAppendRelChildPath: a partitions_are_ordered Append over child rels (RANGE, no default, partition key leads the ORDER BY; bound order, reversed/Backward for DESC).
-  - Per-partition min/max and ORDER BY … LIMIT now plan PG's Append of Index Only Scan [Backward] (NOT NULL keys).
-- Files: internal/optimizer/partitionwisejoin.go; internal/executor/partitionwise_join_test.go (TestOrderedAppendRelChildPaths); design doc slice 3 + README row.
-- Findings:
-  - With a nullable ordering column, min/max adds `a IS NOT NULL`. indexOnlyLeafClauses has no equality-prefix + trailing NullTest shape, so the child IOS declines and the plain Index Scan Backward wins (PG: Index Only Scan Backward … (c = 3) AND (a IS NOT NULL)). Ledgered.
-  - inherit's parted_minmax witness has one partition and already matched; no regress line moved (Movement none).
-  - The executor fixture needs NOT NULL key columns for index paths (no NULL-keyed index entries in-process).
-- Next step: run the census if DUE, then c3a10 slice 4: indexOnlyLeafClauses accepts an equality prefix followed by a NullTest on the next index column (pathindexonly.go; mirror restrictionNullTestOnColumn handling in the plain producer). Witness: nullable `pa` max(a) where c = 3.
-- Top-residual: M0148 residues. Open: c3a10 (slice 4+: NullTest IOS, Merge Append, joins), c3a9 (slice 5 blocked-on P0-E30; patch tmp/c3a9-slice5-outer.patch), c3a8, c3a7, c3a11 (parked), c3b, g1, f3, e2, h1, i2, k1; then the M0148-0002 copy suite.
-- Skip-rationale (bypassed items 0-9; item 10 selected):
-  - Items 0-9: M0146-0014(channel; census routing-20261115f done this loop); M0146-0042(channel); M0146-0009(channel); M0146-0007(below-item-10); M0146-0010a(owner-held [!]); M0146-0035(owner-held [!]); M0140-0007(owner-held [!]); M0142-0005(owner-held [!]); M0142-0008a-3/0008c-1a/0008c-3d/0008c-4(blocked-on M0145-0003).
-  - Item 10: M-NIGHTLY open items are below-item-10 or S2 awaiting owner (P0-E9..E16, E24..E30). Then M0148 in file order → c3a10.
-- Gates run (all PASS): census s9dj IDENTICAL; units, tpch-spotcheck, sf025 99 PASS same=99, fire-set c3a10s3 fires=none ×3, acceptance PASS, 12 partition isolation tests; regress same-suite A/B identical.
-- In-flight: none. Scratch PG (5545) RUNNING. goopg probe server (5533) stopped.
+- Task: banner item 0, "S2 owner placement 2026-12-12". Start with M0146-0162.
+- The earlier BLOCKED state is over: do not repeat it. Re-read the banner.
+- What changed: detour findings moved to `## M0150`; M0149 no longer blocks
+  later milestones; stop rule waived for 0029 chain, 0069a2, 0083.
+- Triage (cb2c2ad5d): item-0 tasks were reproduced; M0150-0001/0002 also.
+  M0149-0119 = duplicate of M0146-0162.
+- Files / Key symbols / Hypothesis: none yet.
+- Next step: M0146-0162 (a direct login as a non-superuser runs as superuser).
+- Top-residual: n/a. Skip-rationale: n/a.
+- In-flight: none.

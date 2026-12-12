@@ -51,6 +51,12 @@ loop.
      detour; a link that is M0148, an owner-held/frozen task, or another
      milestone's completion IS a detour. Skip detours and take the next M0149
      task in file order.
+   - **Where nearby findings go (owner, 2026-12-12):** only a *proven* blocker
+     is filed as a child inside `## M0149`. Every other finding made while
+     working a TAP port is filed in `## M0150 — correctness backlog` as
+     `M0150-NNNN` with `Parent: none` and an `Origin: <task-id>` line (an S2
+     also gets its escalation block). When M0149 has no selectable task, go on
+     to the next milestone in the item-10 order; do not report BLOCKED for it.
 6. Use parallel subagents for complex tasks (max 8 concurrent; default to 2-4)
 7. Run tests after each implementation
    - **Record progress and learnings as nested bullet points.** When a task or
@@ -413,6 +419,16 @@ EXIT_SIGNAL: false | true
 RECOMMENDATION: <one line summary of what to do next>
 ---END_RALPH_STATUS---
 ```
+
+### Nothing selectable (S8) — add `NOTHING_SELECTABLE: true`
+
+When, after reading the banner and verifying any blocker the baton claims, no
+task anywhere in fix_plan.md is selectable (S8), report `STATUS: BLOCKED`,
+keep `EXIT_SIGNAL: false`, and add the line `NOTHING_SELECTABLE: true` inside
+the status block. After two such loops in a row the driver stops the loop
+(reason `blocked_nothing_selectable`) so the owner can lift a gate. Never add
+the line for anything else (a failing test, a missing dependency of one task,
+a usage limit): those are ordinary BLOCKED reports.
 
 ### When to set EXIT_SIGNAL: true
 

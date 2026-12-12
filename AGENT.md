@@ -654,7 +654,8 @@ remains below is filing/completion discipline, not rank.
   escalation block into the root (what was tried, what each step proved, the
   blocker, expected movement if unblocked with named queries/categories, size),
   mark the root `[!]`, select elsewhere. Only the owner reopens it.
-  Renumbering or re-filing does not reset lineage.
+  Renumbering or re-filing does not reset lineage. (Owner exception
+  2026-12-12: tasks moved from M0149 to M0150 were re-parented to `none`.)
   `scripts/ralph-lineage-guard.py` enforces this at commit. Task ids and
   `Parent:` values are read with the markdown `\-` escape stripped —
   `M0146-0005` and `M0146\-0005` are the same task (spell new entries

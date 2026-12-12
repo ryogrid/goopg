@@ -6,9 +6,12 @@ HELD (`FROZEN-PREFIXES: M0148`), not merely paused: it is not selectable, and
 the "enter M0148 when M0149 has no selectable task" / "resume when M0148
 becomes selectable" text is superseded. An M0149 task or descendant blocked
 on M0148 is parked `[!] blocked-on M0148 (held)`; if every open M0149 task is
-a detour or owner-held, the loop reports BLOCKED instead of entering M0148.
+blocked or held, the loop goes on to the next item-10 milestone (never M0148;
+owner decision 2026-12-12).
 **M0149 tasks and all their descendants inherit item-10 rank — the S7
 correctness-only carve-out does not demote them.**
+**Owner decisions 2026-12-12:** open findings that are not proven blockers
+moved to M0150 (`0150-correctness-backlog.md`); new ones are filed there.
 **Owner decisions 2026-12-10:** the S2 critical batch (`0120`, `0056d`,
 `0105`, `0009a`) is placed at banner item 0 and selected first; `0009a` is
 re-parented to `none`; `040` is split into `0072a`..`0072f` by test section;

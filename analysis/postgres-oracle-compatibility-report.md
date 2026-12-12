@@ -1,6 +1,6 @@
 # PostgreSQL Oracle Compatibility Report (M0060)
 
-Generated at: 2026-11-17T10:45:27+09:00
+Generated at: 2026-12-12T16:27:55+09:00
 
 Single authority: `docs/test-port/postgres-oracle-target-inventory.csv`.
 ## Inventory Snapshot
@@ -24,16 +24,18 @@ Single authority: `docs/test-port/postgres-oracle-target-inventory.csv`.
 | contrib-suites | 0 | 0 | 0 | 0 | 0 | 63 |
 | isolation-specs | 119 | 1 | 0 | 0 | 0 | 1 |
 | modules-suites | 0 | 0 | 0 | 1 | 0 | 46 |
-| recovery-tap | 0 | 0 | 40 | 0 | 9 | 2 |
+| recovery-tap | 0 | 1 | 3 | 0 | 44 | 3 |
 | regress-expected | 2 | 0 | 31 | 0 | 0 | 0 |
 | regress-sql | 65 | 165 | 0 | 2 | 0 | 0 |
-| subscription-tap | 0 | 0 | 33 | 0 | 7 | 0 |
+| subscription-tap | 0 | 1 | 1 | 0 | 37 | 1 |
 
 ## Deferred Blockers
 
 | id | item_path | deferred_to | rationale |
 |----|-----------|-------------|-----------|
 |  | `postgres/src/test/isolation/specs/prepared-transactions.spec` | `-` | M-NIGHTLY (AI-20260719-094219-001) demoted pass->defer (strict->runIsoSpec). SSI correctness intact -- every permutation's query results/aborts still match PG 18.3 (PrepareCheckForSerializationFailure at PREPARE TRANSACTION time; a PREPARED-but-not-committed peer treated like a committed-first one). Demoted because this uniquely long spec (1500 permutations, ~60s) is the most exposed to the runner's timing-only blocking heuristic (framework/isolation_runner.go blockDetectWait=300ms): goopg has a real intermittent ~300ms server-side 2PC-commit stall on WSL2 (WAL 16MiB segment zero-fill / 2PC state-file I/O) that hits a random PREPARE/COMMIT PREPARED step once per run (3/3 standalone on a quiet host, at a moving permutation), so a non-blocking step is mislabeled <waiting ...>/<... completed>, shifting output by two lines. Re-promote once pg_isolation_test_session_is_blocked (pg_proc OID 3378, registered-but-unimplemented) is implemented and the runner polls it to confirm genuine lock-blocking before annotating slow steps (upstream isolationtester.c behavior). |
+| R-017 | `postgres/src/test/recovery/t/017_shm.pl` | `M0149-0008` | Parked on architecture (M0149-0008): needs a backend that outlives a SIGKILLed postmaster (SysV shm attach-count interlock); per-backend OS PIDs and a C wait_pid function; see docs/design/0100-0149/0149-0008-shm.md |
+|  | `postgres/src/test/subscription/t/005_encoding.pl` | `M0149-0041a` | Deferred by owner 2026-12-12: needs non-UTF8 database encodings. Port in progress as TestPort_Subscription005Encoding (internal/testport/subscription_005_encoding_test.go; gated GOOPG_TAP_005; M0149-0041 skipped as a detour): a goopg database is always UTF8 whatever init -E names (M0149-0041a); with a goopg publisher a reconnecting apply worker fails on the slot's off-by-one position (M0149-0040f) |
 | WD-003 | `postgres/src/bin/pg_waldump/t/002_save_fullpage.pl` | `perf-optimize3-dash resume (GOOPG_WAL_CANONICAL=on + perf-optimize3/05-improvement-designs/01 C1)` | DEFERRED by perf-optimize3-dash S4 (native-only WAL default; canonical emission off): assert-skips unless GOOPG_WAL_CANONICAL=on. Ported as TestPort_PgWaldump002SaveFullpage in internal/testport/pgwaldump_savefullpage_test.go (M0119-0005). Was blocked on two issues (xl_prev 1-based on-disk LSN + HOT updates never emitting a PG-canonical FPI); both fixed. Drives --save-fullpage --relation over a CHECKPOINT+UPDATE workload and asserts the upstream filename format + page-LSN ordering. |
 | D-005l | `postgres/src/bin/scripts/t/200_connstr.pl` | `M0060-0003` | Requires CREATE DATABASE (D-005d) and LATIN1 server encoding; goopg currently UTF8-only. |
 |  | `postgres/src/test/modules/Makefile` | `M0060-0005` |  |
