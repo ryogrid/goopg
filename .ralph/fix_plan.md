@@ -5858,6 +5858,10 @@ Priority` banner at the head of this file currently says (item 10 tail as of
       `005` index/trigger arm \(5 assertions\), ported with it\.
     - Rank: below item 10 under the S7 correctness\-only carve\-out \(no plan
       instrument\; expected `Movement: regress`/`none`\)\.
+    - 2026\-12\-12 \(re\-measured at f4eed8e6d, not worked\): fixed in the default database, still broken in every other one\.
+      - In `postgres`, both functions return PG's text, and pg\_dump writes every CREATE INDEX and CREATE TRIGGER\.
+      - In a database made by CREATE DATABASE, both return the empty string, and pg\_dump drops them with no error\. Only constraint DDL survives\. This is silent loss on dump and restore of any user database\.
+      - Likely cause, not proven: the two builtins look the oid up in the default database's catalog instead of the connecting one's, as COPY did in M0122\-0015a\. Start there\. Repro: tmp/h15\.sql run in both databases\.
     Kind: bug
     Parent: M0122\-0015
   - [!] **BLOCKED — OWNER ACTION NEEDED \(2026\-09\-22, loop \#17\)**. The
