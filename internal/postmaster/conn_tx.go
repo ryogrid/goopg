@@ -143,11 +143,11 @@ type connTxState struct {
 	// until this field was added.  map[name(lowercase)]=true.  M0122-0007 4e
 	// follow-up (fifth loop).
 	PendingCreatedRangeTypes map[string]bool
-	// NonSuperuserRole is set when SET SESSION AUTHORIZATION or SET ROLE is
-	// called with a non-default role name. While non-empty, privilege checks
-	// that require superuser (e.g. LEAKPROOF function attribute) are
-	// rejected. Cleared by RESET SESSION AUTHORIZATION / RESET ROLE or the
-	// DEFAULT/postgres spellings of either.
+	// NonSuperuserRole is the effective role's name when that role is not a
+	// superuser, else empty; every privilege check keys on it. Derived from
+	// LoginUser / SessionUser / ActiveRole by Server.nonSuperuserRole at
+	// login, at each SET / RESET, and before each client message.
+	// M0146-0162.
 	NonSuperuserRole string
 	// SetRoleIsActive mirrors PostgreSQL's SetRoleIsActive (miscinit.c):
 	// true while a SET ROLE (as opposed to SET SESSION AUTHORIZATION) is in
@@ -156,6 +156,10 @@ type connTxState struct {
 	// AUTHORIZATION always clears it (PG parity: "SET SESSION AUTHORIZATION
 	// implies SET ROLE NONE"). M0134-0009.
 	SetRoleIsActive bool
+	// ActiveRole is the SET ROLE target while SetRoleIsActive. Kept apart
+	// from NonSuperuserRole, which is empty for a superuser target.
+	// M0146-0162.
+	ActiveRole string
 	// LoginUser is the authenticated login role for this connection (the
 	// StartupMessage "user" value), captured once at connection start and
 	// never mutated thereafter. RESET SESSION AUTHORIZATION / SET SESSION
@@ -185,6 +189,7 @@ type connTxState struct {
 	// reverted (M0134-0009 round-2 review, R1/R11).
 	LocalSessionUserPriorValue     *string
 	LocalSetRoleIsActivePriorValue *bool
+	LocalActiveRolePriorValue      *string
 	// txRolePrior is the (NonSuperuserRole, SessionUser, SetRoleIsActive)
 	// triple captured before the FIRST role change of any kind — SET or SET
 	// LOCAL, ROLE or SESSION AUTHORIZATION — inside the current explicit
@@ -470,6 +475,8 @@ func (c *connTxState) SnapshotLocalRoleIfNeeded(local bool) {
 	c.LocalSessionUserPriorValue = &priorSessionUser
 	priorSetRoleIsActive := c.SetRoleIsActive
 	c.LocalSetRoleIsActivePriorValue = &priorSetRoleIsActive
+	priorActiveRole := c.ActiveRole
+	c.LocalActiveRolePriorValue = &priorActiveRole
 }
 
 // roleSnapshot is the role state a transaction-level revert restores.
@@ -477,6 +484,7 @@ type roleSnapshot struct {
 	nonSuperuserRole string
 	sessionUser      string
 	setRoleIsActive  bool
+	activeRole       string
 }
 
 // snapshotTxRoleIfNeeded captures the pre-transaction role state before the
@@ -485,7 +493,7 @@ func (c *connTxState) snapshotTxRoleIfNeeded() {
 	if !c.active || c.txRolePrior != nil {
 		return
 	}
-	c.txRolePrior = &roleSnapshot{c.NonSuperuserRole, c.SessionUser, c.SetRoleIsActive}
+	c.txRolePrior = &roleSnapshot{c.NonSuperuserRole, c.SessionUser, c.SetRoleIsActive, c.ActiveRole}
 }
 
 // RestoreTxRoleForRollback reverts every role change made inside the
@@ -499,10 +507,12 @@ func (c *connTxState) RestoreTxRoleForRollback() {
 	c.NonSuperuserRole = c.txRolePrior.nonSuperuserRole
 	c.SessionUser = c.txRolePrior.sessionUser
 	c.SetRoleIsActive = c.txRolePrior.setRoleIsActive
+	c.ActiveRole = c.txRolePrior.activeRole
 	c.txRolePrior = nil
 	c.LocalRolePriorValue = nil
 	c.LocalSessionUserPriorValue = nil
 	c.LocalSetRoleIsActivePriorValue = nil
+	c.LocalActiveRolePriorValue = nil
 }
 
 // wireStatus computes the ReadyForQuery transaction-status byte for this
@@ -636,6 +646,10 @@ func (c *connTxState) End() {
 	if c.LocalSetRoleIsActivePriorValue != nil {
 		c.SetRoleIsActive = *c.LocalSetRoleIsActivePriorValue
 		c.LocalSetRoleIsActivePriorValue = nil
+	}
+	if c.LocalActiveRolePriorValue != nil {
+		c.ActiveRole = *c.LocalActiveRolePriorValue
+		c.LocalActiveRolePriorValue = nil
 	}
 	c.txRolePrior = nil // COMMIT keeps session-level role changes
 	// Discard any NOTIFYs not yet published. On COMMIT the publish happens

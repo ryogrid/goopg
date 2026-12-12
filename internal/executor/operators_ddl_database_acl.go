@@ -70,7 +70,7 @@ func normalizeDatabasePriv(priv string) []string {
 // store via relaclTextLockedFor, so no separate grantor map was needed here.
 // M0119-0004-ACLHEAP (datacl half).
 func (o *ddlOp) execDatabaseACLChange(dc *parser.DatabaseACLChange) error {
-	if err := checkGrantedByCurrentUser(o.ctx.NonSuperuserRole, dc.GrantedBy); err != nil {
+	if err := checkGrantedByCurrentUser(o.ctx.ActingRole(), dc.GrantedBy); err != nil {
 		return err
 	}
 	if err := checkGrantOptionToPublic(dc.Revoke, dc.WithGrantOption, dc.Grantees); err != nil {
@@ -145,7 +145,7 @@ func (o *ddlOp) applyDatabaseACLChange(im *catalog.InMemory, dc *parser.Database
 		}
 		for _, role := range dc.Grantees {
 			for _, p := range privs {
-				im.GrantTablePrivilegeAs(dbOid, role, p, dc.WithGrantOption, o.ctx.NonSuperuserRole)
+				im.GrantTablePrivilegeAs(dbOid, role, p, dc.WithGrantOption, o.ctx.ActingRole())
 			}
 		}
 	}

@@ -184,7 +184,10 @@ start_server_once() {
     local i
     for i in $(seq 1 120); do
         kill -0 "${WRAPPER_PID}" 2>/dev/null || return 1
-        pg_isready -h "${PG_HOST}" -p "${PG_PORT}" -q 2>/dev/null && return 0
+        if pg_isready -h "${PG_HOST}" -p "${PG_PORT}" -q 2>/dev/null; then
+            tpch_clone_restore_owner "${PG_HOST}" "${PG_PORT}"
+            return
+        fi
         sleep 1
     done
     return 1

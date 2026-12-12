@@ -2843,6 +2843,14 @@ func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole s
 	if checkRole == "" {
 		return true // effective role is the bootstrap superuser (e.g. a superuser-owned view)
 	}
+	if checkRole != ctx.NonSuperuserRole {
+		// A view owned by a superuser other than the bootstrap one.
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			if oid, found := im.RoleOID(checkRole); found && im.IsSuperuser(oid) {
+				return true
+			}
+		}
+	}
 	if priv == "SELECT" && isPublicRevokedCatalog(tbl) {
 		// initdb / system_views.sql REVOKE ALL ... FROM PUBLIC on these
 		// catalogs (pg_authid's password hashes, pg_largeobject's data,

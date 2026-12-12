@@ -313,7 +313,7 @@ func (s *Server) logPrepare(ctx *executor.Context, connTx *connTxState, tx trans
 	if ctx != nil {
 		db = ctx.CurrentDatabaseOid
 	}
-	_, end, err := s.writePrepareRecord(tx, gid, db, s.resolveActingRoleOID(connTx.NonSuperuserRole))
+	_, end, err := s.writePrepareRecord(tx, gid, db, s.resolveActingRoleOID(connTx.actingRole()))
 	if err != nil {
 		return err
 	}

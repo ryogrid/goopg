@@ -33,6 +33,7 @@ const (
 	pgClassOffOID            = 0
 	pgClassOffRelName        = 4
 	pgClassOffRelNamespace   = 68
+	pgClassOffRelOwner       = 80 // relowner (M0146-0162)
 	pgClassOffRelFileNode    = 88
 	pgClassOffRelTablespace  = 92
 	pgClassOffRelIsShared    = 117
@@ -612,6 +613,9 @@ type PGClassRow struct {
 	// RelReplIdent holds pg_class.relreplident ('d', 'f', 'n' or 'i'). Only
 	// DecodePGClassPhysicalRow populates it. M0149-0080h.
 	RelReplIdent string
+	// RelOwner is pg_class.relowner. Only DecodePGClassPhysicalRow populates
+	// it. M0146-0162.
+	RelOwner uint32
 	// RelOptions holds the pg_class.reloptions text[] external literal (e.g.
 	// "{fillfactor=70}"), or "" when absent/NULL. Neither DecodePGClassRow
 	// nor DecodePGClassPhysicalRow populate this (reloptions is a varlena
@@ -930,6 +934,7 @@ func DecodePGClassPhysicalRow(data []byte) (PGClassRow, error) {
 		RelIsShared:    relIsShared,
 		RelIsPopulated: relIsPopulated,
 		RelReplIdent:   string([]byte{data[pgClassOffRelReplIdent]}),
+		RelOwner:       binary.LittleEndian.Uint32(data[pgClassOffRelOwner : pgClassOffRelOwner+4]),
 	}
 	return r, nil
 }

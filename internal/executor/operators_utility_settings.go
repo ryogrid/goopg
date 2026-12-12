@@ -94,17 +94,23 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		if stmt.Name == "role" {
 			if o.ctx != nil && o.ctx.SetRole != nil {
 				if stmt.Default {
-					o.ctx.SetRole("", stmt.Local)
+					if err := o.ctx.SetRole("", stmt.Local); err != nil {
+						return nil, err
+					}
 				} else {
 					switch strings.ToUpper(stmt.Value) {
 					case "", "NONE":
-						o.ctx.SetRole("", stmt.Local)
+						if err := o.ctx.SetRole("", stmt.Local); err != nil {
+							return nil, err
+						}
 					default:
 						// "postgres" is NOT collapsed to "" here — it is an
 						// explicit role target, not a NONE/DEFAULT synonym
 						// (round-2 review R6/R7); ctx.SetRole's own switch
 						// distinguishes it from a genuine reset.
-						o.ctx.SetRole(stmt.Value, stmt.Local)
+						if err := o.ctx.SetRole(stmt.Value, stmt.Local); err != nil {
+							return nil, err
+						}
 					}
 				}
 			}
@@ -115,12 +121,16 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		if stmt.Name == "session_authorization" {
 			if o.ctx != nil && o.ctx.SetSessionAuthorization != nil {
 				if stmt.Default {
-					o.ctx.SetSessionAuthorization("", stmt.Local)
+					if err := o.ctx.SetSessionAuthorization("", stmt.Local); err != nil {
+						return nil, err
+					}
 				} else {
 					role := stmt.Value
 					switch strings.ToUpper(role) {
 					case "", "RESET":
-						o.ctx.SetSessionAuthorization("", stmt.Local)
+						if err := o.ctx.SetSessionAuthorization("", stmt.Local); err != nil {
+							return nil, err
+						}
 					default:
 						// "postgres" is NOT collapsed to "" here — see the
 						// SET ROLE case above (round-2 review R6):
@@ -128,7 +138,9 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 						// distinguishes an explicit "postgres" target from
 						// DEFAULT/RESET (it sets SessionUser="postgres"
 						// rather than restoring LoginUser).
-						o.ctx.SetSessionAuthorization(role, stmt.Local)
+						if err := o.ctx.SetSessionAuthorization(role, stmt.Local); err != nil {
+							return nil, err
+						}
 					}
 				}
 			}
@@ -188,14 +200,18 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		// "role" — restore superuser status (RESET ROLE). M0119-0004.
 		if stmt.Name == "role" {
 			if o.ctx != nil && o.ctx.SetRole != nil {
-				o.ctx.SetRole("", false)
+				if err := o.ctx.SetRole("", false); err != nil {
+					return nil, err
+				}
 			}
 			return nil, EOF
 		}
 		// "session_authorization" — restore superuser status.
 		if stmt.Name == "session_authorization" {
 			if o.ctx != nil && o.ctx.SetSessionAuthorization != nil {
-				o.ctx.SetSessionAuthorization("", false)
+				if err := o.ctx.SetSessionAuthorization("", false); err != nil {
+					return nil, err
+				}
 			}
 			return nil, EOF
 		}
@@ -223,10 +239,14 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 			}
 			if o.ctx != nil {
 				if o.ctx.SetSessionAuthorization != nil {
-					o.ctx.SetSessionAuthorization("", false)
+					if err := o.ctx.SetSessionAuthorization("", false); err != nil {
+						return nil, err
+					}
 				}
 				if o.ctx.SetRole != nil {
-					o.ctx.SetRole("", false)
+					if err := o.ctx.SetRole("", false); err != nil {
+						return nil, err
+					}
 				}
 				if o.ctx.ResetAllSettings != nil {
 					o.ctx.ResetAllSettings()

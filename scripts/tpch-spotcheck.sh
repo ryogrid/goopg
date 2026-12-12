@@ -282,6 +282,9 @@ if [[ "${ready}" -ne 1 ]]; then
     exit 1
 fi
 
+tpch_clone_restore_owner "${PG_HOST}" "${PG_PORT}" "${TPCH_DB}" "${TPCH_USER}" \
+    || { echo "tpch-spotcheck: FATAL — could not restore the TPC-H table owner on the clone" >&2; exit 1; }
+
 # Quick schema probe: a started cluster without the tpch schema is "no data",
 # not a regression — but also not a pass: SKIP-BLOCKED (exit 3).
 #

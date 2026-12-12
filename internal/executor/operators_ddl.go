@@ -1099,7 +1099,7 @@ func (o *ddlOp) execAlterCollation(s *parser.AlterCollationStmt) error {
 		}
 		return nil
 	case "owner":
-		ownerOID := uint32(10) // bootstrap superuser, mirrors CreateCollation's default owner
+		ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 		if !strings.EqualFold(s.NewOwner, "current_user") {
 			oid, found := im.RoleOID(s.NewOwner)
 			if !found {
@@ -1194,7 +1194,7 @@ func (o *ddlOp) execAlterConversion(s *parser.AlterConversionStmt) error {
 		}
 		return nil
 	case "owner":
-		ownerOID := uint32(10) // bootstrap superuser, mirrors CreateConversion's default owner
+		ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 		if !strings.EqualFold(s.NewOwner, "current_user") {
 			oid, found := im.RoleOID(s.NewOwner)
 			if !found {
@@ -1888,12 +1888,12 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 // honouring the "current_user" sentinel (CURRENT_USER/SESSION_USER/
 // CURRENT_ROLE) parsers emit for AlterPublicationOwnerStmt/
 // AlterSubscriptionOwnerStmt (and, elsewhere, AlterCollationStmt/
-// AlterAggregateOwnerStmt), by resolving it to the bootstrap superuser —
+// AlterAggregateOwnerStmt), by resolving it to the current role —
 // mirrors execAlterCollation/execAlterAggregateOwner's inline duplicate of
 // this same lookup. M0119-0004 (DU-002, loop #65 ledger follow-up).
 func (o *ddlOp) resolveNewOwnerOID(newOwner string, pos int) (uint32, error) {
 	if strings.EqualFold(newOwner, "current_user") {
-		return 10, nil
+		return o.currentDDLOwnerOID(), nil
 	}
 	oid, found := o.ctx.Catalog.RoleOID(newOwner)
 	if !found {
@@ -5582,8 +5582,8 @@ afterExistsCheck:
 	// bootstrap superuser leaves Owner at its zero-value sentinel
 	// (catalog.go:611-621) so every existing table's behavior is unchanged.
 	// M0134-0004 S2.
-	if o.ctx.NonSuperuserRole != "" {
-		tbl.Owner = o.ctx.NonSuperuserRole
+	if role := o.ctx.ActingRole(); role != "" {
+		tbl.Owner = role
 	}
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
@@ -7017,8 +7017,8 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	// on itself. The bootstrap superuser leaves Owner at its zero-value
 	// sentinel (catalog.go:611-621) so every existing table's behavior is
 	// unchanged. M0134-0004 S2.
-	if o.ctx.NonSuperuserRole != "" {
-		tbl.Owner = o.ctx.NonSuperuserRole
+	if role := o.ctx.ActingRole(); role != "" {
+		tbl.Owner = role
 	}
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
@@ -7188,8 +7188,8 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// denied" on itself. The bootstrap superuser leaves Owner at its
 	// zero-value sentinel (catalog.go:611-621) so every existing table's
 	// behavior is unchanged. M0134-0004 S2 round 2.
-	if o.ctx.NonSuperuserRole != "" {
-		tbl.Owner = o.ctx.NonSuperuserRole
+	if role := o.ctx.ActingRole(); role != "" {
+		tbl.Owner = role
 	}
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
@@ -8341,7 +8341,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 		if s.OrReplace && oldViewOID != 0 {
 			vt.Owner = oldViewOwner
 		} else {
-			vt.Owner = o.ctx.NonSuperuserRole
+			vt.Owner = o.ctx.ActingRole()
 		}
 		vt.ViewDef = s.RawDef
 		// A temporary view — declared TEMP, or implicitly temporary over a
@@ -10947,24 +10947,15 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			return err
 		}
-		// The parser sentinel "current_user" (also SESSION_USER / CURRENT_ROLE)
-		// means "the bootstrap superuser" in goopg — recorded as an empty owner.
-		if strings.EqualFold(s.OwnerTo, "current_user") {
-			tbl.Owner = ""
-		} else {
-			// Mirror the role-existence check every other OWNER TO site already
-			// makes (schema/sequence/view/collation/statistics — see
-			// grep for "role %q does not exist" in this file); table owner is
-			// stored as a name not an OID here, so RoleOID's bool is only used
-			// for the existence check, not to replace tbl.Owner.
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				if _, found := im.RoleOID(s.OwnerTo); !found {
-					return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("role %q does not exist", s.OwnerTo)}
-				}
-			}
-			tbl.Owner = s.OwnerTo
+		// The parser sentinel "current_user" covers SESSION_USER and
+		// CURRENT_ROLE too.
+		owner := s.OwnerTo
+		if strings.EqualFold(owner, "current_user") {
+			owner = o.ctx.ActingRole()
+		} else if _, found := o.ctx.Catalog.RoleOID(owner); !found {
+			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("role %q does not exist", owner)}
 		}
-		return nil
+		return o.changeTableOwner(tbl, owner)
 	}
 	tbl, ok := o.lookupTableWithSearch(s.Name)
 	if !ok {
@@ -18891,8 +18882,8 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 
 	// Privilege check (M0118-0008, truncate-conflict). When the session is
 	// running as a non-superuser role (SET ROLE), TRUNCATE on each explicitly
-	// named relation requires the TRUNCATE privilege (granted via GRANT, the
-	// owning superuser bypasses this). This runs BEFORE any lock is acquired so
+	// named relation requires the TRUNCATE privilege (the owner's implicit one
+	// counts, truncate_check_perms). This runs BEFORE any lock is acquired so
 	// an unprivileged TRUNCATE fails immediately instead of waiting for a
 	// conflicting lock — matching PostgreSQL's pre-lock ACL check.
 	if role := o.ctx.NonSuperuserRole; role != "" {
@@ -18901,7 +18892,7 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 			if !ok {
 				continue
 			}
-			if !o.ctx.Catalog.HasTablePrivilege(tbl.OID, role, "TRUNCATE") {
+			if !dmlPrivilegePermittedAs(o.ctx, tbl, "TRUNCATE", role) {
 				return &ExecError{
 					Code:    "42501",
 					Pos:     s.Pos(),
@@ -20383,7 +20374,7 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 	}
 	// OWNER TO: update the routine owner. M0097-0150.
 	if s.NewOwner != "" {
-		ownerOID := uint32(10) // bootstrap superuser, mirrors execAlterAggregateOwner/execAlterCollation's default owner
+		ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 		if !strings.EqualFold(s.NewOwner, "current_user") {
 			im, ok := o.ctx.Catalog.(*catalog.InMemory)
 			if !ok {
@@ -23012,8 +23003,8 @@ func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string,
 		// deny the creating role immediate, ungranted use of its own
 		// sequence — a pre-existing gap this brief's ACL enforcement
 		// exposed rather than one it introduced.
-		if o.ctx.NonSuperuserRole != "" {
-			seqTbl.Owner = o.ctx.NonSuperuserRole
+		if role := o.ctx.ActingRole(); role != "" {
+			seqTbl.Owner = role
 		}
 		// get_user_default_acl(OBJECT_SEQUENCE, ...) — ALTER DEFAULT
 		// PRIVILEGES ... ON SEQUENCES. M0149-0001h1a7.
@@ -26880,7 +26871,7 @@ func checkGrantedByCurrentUser(actingRole, grantedBy string) error {
 // acting one is rejected 0A000 (checkGrantedByCurrentUser), mirroring
 // grant_ddl.go's table-ACL check. M0119-0004-ACLHEAP.
 func (o *ddlOp) execTypeACLChange(tc *parser.TypeACLChange) error {
-	if err := checkGrantedByCurrentUser(o.ctx.NonSuperuserRole, tc.GrantedBy); err != nil {
+	if err := checkGrantedByCurrentUser(o.ctx.ActingRole(), tc.GrantedBy); err != nil {
 		return err
 	}
 	if err := checkGrantOptionToPublic(tc.Revoke, tc.WithGrantOption, tc.Grantees); err != nil {
@@ -26948,7 +26939,7 @@ func (o *ddlOp) execTypeACLChange(tc *parser.TypeACLChange) error {
 				im.GrantTablePrivilege(oid, "PUBLIC", "USAGE")
 			}
 			for _, role := range tc.Grantees {
-				im.GrantTablePrivilegeAs(oid, role, "USAGE", tc.WithGrantOption, o.ctx.NonSuperuserRole)
+				im.GrantTablePrivilegeAs(oid, role, "USAGE", tc.WithGrantOption, o.ctx.ActingRole())
 			}
 		}
 		if err := o.resyncTypeACLHeapRow(im, oid, kind); err != nil {
@@ -27073,7 +27064,7 @@ func columnAttNum(tbl *catalog.Table, colName string) int16 {
 // (checkGrantedByCurrentUser), mirroring execTypeACLChange's table/type/
 // database/parameter check. M0119-0004-ACLHEAP (attacl grantor half).
 func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
-	if err := checkGrantedByCurrentUser(o.ctx.NonSuperuserRole, ac.GrantedBy); err != nil {
+	if err := checkGrantedByCurrentUser(o.ctx.ActingRole(), ac.GrantedBy); err != nil {
 		return err
 	}
 	if err := checkGrantOptionToPublic(ac.Revoke, ac.WithGrantOption, ac.Grantees); err != nil {
@@ -27105,7 +27096,7 @@ func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
 						if ac.Revoke {
 							im.RevokeColumnPrivilege(tbl.OID, attNum, role, priv)
 						} else {
-							im.GrantColumnPrivilegeAs(tbl.OID, attNum, role, priv, ac.WithGrantOption, o.ctx.NonSuperuserRole)
+							im.GrantColumnPrivilegeAs(tbl.OID, attNum, role, priv, ac.WithGrantOption, o.ctx.ActingRole())
 						}
 					}
 				}
@@ -27713,7 +27704,7 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 		}
 		return nil
 	case "owner":
-		ownerOID := uint32(10) // bootstrap superuser, mirrors CreateStatisticsFull's default owner
+		ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 		if !strings.EqualFold(s.NewOwner, "current_user") {
 			oid, found := im.RoleOID(s.NewOwner)
 			if !found {
@@ -27821,7 +27812,7 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 		}
 		return nil
 	case "owner":
-		ownerOID := uint32(10) // bootstrap superuser, mirrors pg_namespace.nspowner's prior hardcoded default
+		ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 		if !strings.EqualFold(s.NewOwner, "current_user") {
 			oid, found := im.RoleOID(s.NewOwner)
 			if !found {
@@ -28102,7 +28093,7 @@ func (o *ddlOp) execAlterAggregateOwner(s *parser.AlterAggregateOwnerStmt) error
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE OWNER TO requires InMemory catalog"}
 	}
 	name := s.Name.Name
-	ownerOID := uint32(10) // bootstrap superuser, mirrors CreateCollation/UserAggregate's default owner
+	ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 	if !strings.EqualFold(s.NewOwner, "current_user") {
 		oid, found := im.RoleOID(s.NewOwner)
 		if !found {
@@ -29039,7 +29030,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	// previously a complete no-op regardless of whether the target type
 	// existed. M0122-0005 (m0097-0017 follow-up).
 	if s.NewOwner != "" {
-		ownerOID := uint32(10) // bootstrap superuser, mirrors execAlterCollation's default
+		ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 		if !strings.EqualFold(s.NewOwner, "current_user") {
 			oid, found := cat.RoleOID(s.NewOwner)
 			if !found {
@@ -29436,7 +29427,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		o.resyncDomainHeapAfterAlter(cat, s.NewName, dbOid)
 		return nil
 	case "owner":
-		ownerOID := uint32(10) // bootstrap superuser, mirrors execAlterSchema/execAlterType's default
+		ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
 		if !strings.EqualFold(s.NewOwner, "current_user") {
 			oid, found := cat.RoleOID(s.NewOwner)
 			if !found {
@@ -30348,6 +30339,48 @@ func (o *ddlOp) recordAddColumnUndo(tbl *catalog.Table) {
 		tbl.Columns = cols
 		tbl.NotNullConstraints = notNull
 	})
+}
+
+// changeTableOwner is ATExecChangeOwner: it sets tbl's owner ("" is the
+// bootstrap superuser) and rewrites its pg_class row, then does the same for
+// the sequences its columns own (change_owner_recurse_to_sequences). Both are
+// undone when the transaction or savepoint rolls back. M0146-0162.
+func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner string) error {
+	if strings.EqualFold(owner, "postgres") {
+		owner = ""
+	}
+	if strings.EqualFold(tbl.Owner, owner) {
+		return nil
+	}
+	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+		old := tbl.Owner
+		sess.RecordSavepointUndo(func() { tbl.Owner = old })
+	}
+	tbl.Owner = owner
+	if err := resyncTableClassHeapRowForIndexSet(o.ctx, tbl); err != nil {
+		return err
+	}
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOid) {
+		if err := resyncIndexClassHeapRow(o.ctx, idx); err != nil {
+			return err
+		}
+	}
+	if tbl.IsSequence || tbl.View != nil {
+		return nil
+	}
+	for _, col := range tbl.Columns {
+		name := FindSequenceOwnedBy(strings.ToLower(tbl.Name)+"."+strings.ToLower(col.Name), dbOid)
+		if name == "" {
+			continue
+		}
+		if seq := resolveSeqCatalogTable(o.ctx, name, dbOid); seq != nil {
+			if err := o.changeTableOwner(seq, owner); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // recordRewriteUndo makes an in-place table rewrite (DROP COLUMN, ALTER

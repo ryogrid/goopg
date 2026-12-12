@@ -90,7 +90,7 @@ func (o *ddlOp) checkParameterACLName(name string) error {
 // grantor map was needed here.
 // M0119-0004-ACLHEAP (parameter ACL half).
 func (o *ddlOp) execParameterACLChange(pc *parser.ParameterACLChange) error {
-	if err := checkGrantedByCurrentUser(o.ctx.NonSuperuserRole, pc.GrantedBy); err != nil {
+	if err := checkGrantedByCurrentUser(o.ctx.ActingRole(), pc.GrantedBy); err != nil {
 		return err
 	}
 	if err := checkGrantOptionToPublic(pc.Revoke, pc.WithGrantOption, pc.Grantees); err != nil {
@@ -135,7 +135,7 @@ func (o *ddlOp) execParameterACLChange(pc *parser.ParameterACLChange) error {
 			oid := im.ParameterACLOID(name)
 			for _, role := range pc.Grantees {
 				for _, p := range privs {
-					im.GrantTablePrivilegeAs(oid, role, p, pc.WithGrantOption, o.ctx.NonSuperuserRole)
+					im.GrantTablePrivilegeAs(oid, role, p, pc.WithGrantOption, o.ctx.ActingRole())
 				}
 			}
 		}

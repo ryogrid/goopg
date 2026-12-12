@@ -172,6 +172,7 @@ for _ in $(seq 1 180); do
     sleep 1
 done
 [[ "${ready}" -eq 1 ]] || { echo "FATAL: audit ${LABEL} server not ready"; tail -20 "${SRV_LOG}"; exit 5; }
+tpch_clone_restore_owner "${PG_HOST}" "${PG_PORT}" || { echo "FATAL: could not restore the TPC-H table owner on the clone"; exit 5; }
 
 # verify_served_binary — the server answering on PG_PORT must be the image we
 # built: postmaster.pid names a live pid listening on PG_PORT, its exe is not

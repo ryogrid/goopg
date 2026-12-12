@@ -258,9 +258,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	// SET SESSION AUTHORIZATION state that plain SELECT already honoured.
 	saveSeqState := func() {}
 	if connTx != nil {
-		ectx.SessionUser = connTx.SessionUser
-		ectx.NonSuperuserRole = connTx.NonSuperuserRole
-		ectx.SetRoleIsActive = connTx.SetRoleIsActive
+		connTx.syncRoleTo(ectx)
 		// Per-connection sequence state, as dispatch wires it for every
 		// other statement: a COPY FROM filling an omitted column with
 		// `DEFAULT nextval(...)` sets currval/lastval for the session, as in

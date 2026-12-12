@@ -173,7 +173,7 @@ func loACLUpdate(im *catalog.InMemory, items []loACLItem, mod loACLItem, add, ca
 
 // execLargeObjectACLChange runs GRANT / REVOKE … ON LARGE OBJECT.
 func (o *ddlOp) execLargeObjectACLChange(lc *parser.LargeObjectACLChange) error {
-	if err := checkGrantedByCurrentUser(o.ctx.NonSuperuserRole, lc.GrantedBy); err != nil {
+	if err := checkGrantedByCurrentUser(o.ctx.ActingRole(), lc.GrantedBy); err != nil {
 		return err
 	}
 	ctx := o.ctx

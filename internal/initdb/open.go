@@ -1942,6 +1942,22 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	if abs != "" {
 		UnlinkCatalogCache(abs, cat.DBOID())
 	}
+	// Role/auth restart persistence (B4.5, was root-0021): reload the catalog
+	// role registry from the pg_authid heap (global/1260). Roles now journal
+	// as real XLOG_HEAP_INSERT/DELETE on 1260 (redo reconstructs the page
+	// before this runs), so a generic heap scan through the buffer pool — the
+	// same crash-consistent path B4.1-B4.4 use — replaces the retired raw-file
+	// LoadRolesFromAuthidHeap + WAL-tail replayRoleDDLRecords (kinds 67/68/72).
+	//
+	// Roles come before the user tables, whose owner is stored as a role OID
+	// and kept as a name (Table.Owner). M0146-0162.
+	if err := reloadRolesFromAuthidHeap(mgr, cat, clog); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_authid reload: %w", err)
+	}
+
 	if err := loadUserTablesFromHeap(mgr, cat, clog); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
@@ -2253,19 +2269,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_rewrite reload: %w", err)
-	}
-
-	// Role/auth restart persistence (B4.5, was root-0021): reload the catalog
-	// role registry from the pg_authid heap (global/1260). Roles now journal
-	// as real XLOG_HEAP_INSERT/DELETE on 1260 (redo reconstructs the page
-	// before this runs), so a generic heap scan through the buffer pool — the
-	// same crash-consistent path B4.1-B4.4 use — replaces the retired raw-file
-	// LoadRolesFromAuthidHeap + WAL-tail replayRoleDDLRecords (kinds 67/68/72).
-	if err := reloadRolesFromAuthidHeap(mgr, cat, clog); err != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: pg_authid reload: %w", err)
 	}
 
 	// pg_database.datacl stores role OIDs while the virtual pg_database reader
@@ -4334,6 +4337,14 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 			switch tr.RelReplIdent {
 			case "d", "f", "n", "i":
 				tbl.ReplicaIdentity = tr.RelReplIdent
+			}
+		}
+		// Restore pg_class.relowner: every relation came back owned by the
+		// bootstrap superuser, so its owner lost access to it at each
+		// restart. M0146-0162.
+		if recovered.physical && tr.RelOwner != catalog.BootstrapSuperuserOID {
+			if owner, ok := cat.RoleNameAtOID(tr.RelOwner); ok {
+				tbl.Owner = owner
 			}
 		}
 		// Restore storage parameters (fillfactor, autovacuum_*, and for

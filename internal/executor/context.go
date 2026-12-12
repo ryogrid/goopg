@@ -1095,6 +1095,10 @@ type Context struct {
 	// cleared by a subsequent SET SESSION AUTHORIZATION. M0134-0009.
 	SetRoleIsActive bool
 
+	// ActiveRole is the SET ROLE target while SetRoleIsActive. It also names
+	// a superuser target, for which NonSuperuserRole is empty. M0146-0162.
+	ActiveRole string
+
 	// SessionUser is the authenticated login role for this connection (the
 	// StartupMessage "user" field), threaded in once by the postmaster
 	// (server.go, alongside the session_authorization GUC seed) so the two
@@ -1120,7 +1124,7 @@ type Context struct {
 	// statement was SET LOCAL — the server snapshots the pre-change role so a
 	// LOCAL change reverts at COMMIT/ROLLBACK (mirrors PostgreSQL's
 	// GUC_ACTION_LOCAL stack, guc.c). M0119-0004.
-	SetSessionAuthorization func(role string, local bool)
+	SetSessionAuthorization func(role string, local bool) error
 
 	// SetRole, when non-nil, updates the per-connection NonSuperuserRole when
 	// SET ROLE / RESET ROLE is executed via the parser path (multi-statement
@@ -1129,7 +1133,7 @@ type Context struct {
 	// status) plus the LOCAL flag. Wired to the same closure as
 	// SetSessionAuthorization by the server (SET ROLE and SET SESSION
 	// AUTHORIZATION both flip connTx.NonSuperuserRole identically). M0119-0004.
-	SetRole func(role string, local bool)
+	SetRole func(role string, local bool) error
 
 	// CancelBackend, when non-nil, signals the backend identified by pid to
 	// cancel its currently-executing query (the engine behind the
@@ -1261,10 +1265,24 @@ func (c *Context) EffectiveUserName() string {
 	if c.SetRoleIsActive {
 		// SET ROLE postgres: see the invariant note above — NonSuperuserRole
 		// is "" (postgres is the bootstrap superuser) but a role really is
-		// active, and it is literally "postgres".
+		// active: ActiveRole, or literally "postgres".
+		if c.ActiveRole != "" {
+			return c.ActiveRole
+		}
 		return "postgres"
 	}
 	return c.SessionUserName()
+}
+
+// ActingRole is the effective role to record as an object's owner or an
+// ACL's grantor, where "" stands for the bootstrap superuser (Table.Owner's
+// convention). Unlike NonSuperuserRole it also names any other superuser.
+// M0146-0162.
+func (c *Context) ActingRole() string {
+	if name := c.EffectiveUserName(); !strings.EqualFold(name, "postgres") {
+		return name
+	}
+	return ""
 }
 
 // subPlanStat returns the counter block for sublink e, allocating

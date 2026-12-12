@@ -314,3 +314,31 @@ tpch_private_clone_snapshot() {
     fi
     tpch_private_clone_copy "${src}" "${dst}" "${host}" "${src_port}" "${wait_timeout}"
 }
+
+# tpch_clone_restore_owner <host> <port> [db] [role] — give the clone's TPC-H
+# tables back to the role that loaded them (default tpch in db tpch).
+#
+# HammerDB creates them logged in as `tpch`. goopg used to run every direct
+# login as a superuser and recorded such tables as owned by postgres, so a
+# cluster loaded before M0146-0162 carries the wrong owner on disk. Now that
+# logins have their own privileges, `tpch` is refused its own tables there.
+# The PG 18.3 reference has tpch as the owner.
+#
+# Call it once the clone's server is up. It only touches tables owned by
+# postgres, so it is a no-op on a correctly loaded cluster and on a missing
+# schema. The shared clusters are never written: their ports are refused.
+tpch_clone_restore_owner() {
+    local host="$1" port="$2" db="${3:-tpch}" role="${4:-tpch}" su="${PG_SUPERUSER:-postgres}" sql
+    case "${port}" in
+        65432|65433|65436|65437|65438)
+            echo "tpch-private-clone: REFUSED — ${host}:${port} is a shared cluster; not changing table owners there" >&2
+            return 1 ;;
+    esac
+    sql="$(PGPASSWORD="${PG_SUPERUSER_PASS:-}" psql -X -h "${host}" -p "${port}" -U "${su}" -d "${db}" -Atc \
+        "SELECT 'ALTER TABLE public.' || relname || ' OWNER TO ${role};' FROM pg_class
+          WHERE relkind = 'r' AND pg_get_userbyid(relowner) = 'postgres'
+            AND relname IN ('region','nation','supplier','customer','part','partsupp','orders','lineitem')" 2>/dev/null)" || return 0
+    [[ -n "${sql}" ]] || return 0
+    echo "tpch-private-clone: restoring ${role} as owner of $(wc -l <<<"${sql}") TPC-H tables on the clone (${host}:${port})" >&2
+    PGPASSWORD="${PG_SUPERUSER_PASS:-}" psql -X -h "${host}" -p "${port}" -U "${su}" -d "${db}" -q -v ON_ERROR_STOP=1 -f - <<<"${sql}" >&2
+}

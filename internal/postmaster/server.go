@@ -1519,7 +1519,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// upstream's `!am_superuser` gate.
 	if db := params["database"]; db != "" && !isReplication && reg != nil {
 		if limReg, ok := s.cfg.Catalog.(databaseConnLimitRegistry); ok {
-			if limit := limReg.DatabaseConnLimit(db); limit >= 0 && !isSuperuserRoleName(user) {
+			if limit := limReg.DatabaseConnLimit(db); limit >= 0 && !s.roleIsSuperuser(user) {
 				if count := reg.CountByDatName(db); count > limit {
 					s.writeFatal(w, errcodes.TooManyConnections,
 						fmt.Sprintf("too many connections for database %q", db))
@@ -1595,7 +1595,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// per-connection, so pg_dump treated every connection — including the
 	// bootstrap "postgres" superuser — as unprivileged and silently skipped
 	// dumping ALL subscriptions (DU-002 slice 423).
-	if isSuperuserRoleName(user) {
+	if s.roleIsSuperuser(user) {
 		_ = sess.SetInternal("is_superuser", "on")
 	}
 	// in_hot_standby (GUC_REPORT): on while the server is a hot standby,
@@ -1707,12 +1707,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 // 22023 `invalid value for parameter "replication"`.
 // (review/260831-2 CP-5)
 // isSuperuserRoleName reports whether roleName is the bootstrap
-// superuser. goopg has no CREATE ROLE ... SUPERUSER attribute tracking
-// (the whole privilege model is the bootstrap "postgres" role vs.
-// everything else — see connTxState.NonSuperuserRole and its SET
-// ROLE / SET SESSION AUTHORIZATION call sites in query.go, which use
-// the same case-insensitive "POSTGRES" special case), so this mirrors
-// that convention rather than introducing a separate one.
+// superuser; roleIsSuperuser also covers the SUPERUSER attribute.
 func isSuperuserRoleName(roleName string) bool {
 	return strings.EqualFold(strings.TrimSpace(roleName), "postgres")
 }
@@ -2024,6 +2019,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// SESSION AUTHORIZATION. M0134-0009.
 	connTx.LoginUser = loginUser
 	connTx.SessionUser = loginUser
+	s.refreshSessionRole(connTx)
 	// PostgresMain reports STATE_IDLE before it reads the first command
 	// (pgstat_report_activity(STATE_IDLE, NULL)), so a walsender that has not
 	// run a replication command yet shows state idle. M0149-0078c.
@@ -2035,7 +2031,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// (pg_parameter_acl). A SECURITY DEFINER call overrides the role
 	// through SessionRegistry.PushRole. M0146-0158, M0149-0080g.
 	sess.SetPrivilegeHook(
-		func() string { return s.settingsRole(connTx) },
+		func() string { return s.nonSuperuserRole(connTx) },
 		func(role, name string) bool { return executor.ParameterSetAllowed(s.cfg.Catalog, role, name) })
 	// Stable per-connection lock-manager identity for transaction-scoped LOCK
 	// TABLE heavyweight locks (M0118-0003 lock-nowait). Minted once from the
@@ -2195,6 +2191,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		if extended.syncRequired && f.Type != libpq.MsgSync && f.Type != libpq.MsgTerminate {
 			continue
 		}
+		s.refreshSessionRole(connTx)
 		switch f.Type {
 		case libpq.MsgTerminate:
 			return

@@ -65,11 +65,10 @@ func TestShowUsageUsesTheStartingSetting(t *testing.T) {
 	}
 }
 
-// TestSettingsRole: a SET of a superuser-only parameter is checked against
-// the session user after a direct login, which leaves
-// connTx.NonSuperuserRole empty, and against the role in effect after SET
-// ROLE. A role the catalog does not know is not a superuser. M0149-0080g.
-func TestSettingsRole(t *testing.T) {
+// TestNonSuperuserRole: a SET of a superuser-only parameter is checked against
+// the session user after a direct login, and against the role in effect
+// after SET ROLE. A role the catalog does not know is not a superuser. M0149-0080g.
+func TestNonSuperuserRole(t *testing.T) {
 	im := catalog.NewInMemory()
 	im.RegisterRole("plain")
 	im.RegisterRole("boss")
@@ -87,7 +86,7 @@ func TestSettingsRole(t *testing.T) {
 		{"SET ROLE", &connTxState{SessionUser: "postgres", NonSuperuserRole: "plain", SetRoleIsActive: true}, "plain"},
 		{"SET ROLE postgres", &connTxState{SessionUser: "boss", SetRoleIsActive: true}, ""},
 	} {
-		if got := s.settingsRole(c.tx); got != c.want {
+		if got := s.nonSuperuserRole(c.tx); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}

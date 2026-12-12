@@ -391,7 +391,8 @@ func TestSetSessionAuthorizationPostgresIsNotDefault(t *testing.T) {
 	defer stop()
 
 	admin := dialAndComplete(t, addr)
-	writeQuery(t, admin, "CREATE ROLE regress_alice LOGIN")
+	// SUPERUSER: no other login may take on "postgres" (M0146-0162).
+	writeQuery(t, admin, "CREATE ROLE regress_alice LOGIN SUPERUSER")
 	readUntilReady(t, admin)
 	admin.Close()
 
@@ -425,7 +426,8 @@ func TestSetRolePostgresIsExplicitNotDefault(t *testing.T) {
 	defer stop()
 
 	admin := dialAndComplete(t, addr)
-	writeQuery(t, admin, "CREATE ROLE regress_alice LOGIN")
+	// SUPERUSER: no other login may take on "postgres" (M0146-0162).
+	writeQuery(t, admin, "CREATE ROLE regress_alice LOGIN SUPERUSER")
 	readUntilReady(t, admin)
 	admin.Close()
 
@@ -499,6 +501,9 @@ func TestSetLocalRoleRevertsSetRoleIsActiveAtCommit(t *testing.T) {
 	conn := dialAndComplete(t, addr)
 	defer conn.Close()
 
+	// alice may SET ROLE only to a role it is a member of (M0146-0162).
+	writeQuery(t, conn, "GRANT bob TO alice")
+	readUntilReady(t, conn)
 	writeQuery(t, conn, "SET SESSION AUTHORIZATION alice")
 	readUntilReady(t, conn)
 

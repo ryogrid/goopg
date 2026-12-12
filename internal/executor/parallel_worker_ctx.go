@@ -106,6 +106,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	// not the connection's login default. Round-2 review R4.
 	w.SessionUser = leader.SessionUser
 	w.SetRoleIsActive = leader.SetRoleIsActive
+	w.ActiveRole = leader.ActiveRole
 	w.AnalyzeRandSeed = leader.AnalyzeRandSeed
 
 	// Parallel settings ride along so a worker can reason about its own

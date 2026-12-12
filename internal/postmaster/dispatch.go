@@ -58,7 +58,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// DATABASE need no such pre-check because the parser has no grammar for
 	// them at all (parser.Parse always fails, hitting the bypass below).
 	if kind, _ := classifyDatabaseDDL(sql); kind == databaseDDLDrop {
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.NonSuperuserRole, resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 	}
@@ -75,7 +75,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// it, and (b) emit a WAL record so the registration survives a
 		// crash. Other commands fall through to the wire-protocol no-op
 		// tag handler.
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.NonSuperuserRole, resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 		// A multi-statement batch whose FIRST statement is CREATE/DROP ROLE
@@ -86,7 +86,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// Peel the leading role statement off, handle it, then recurse on the
 		// remainder so every statement runs. M0118-0008.
 		if first, rest, ok := splitLeadingRoleDDL(sql); ok {
-			if handled, herr := s.tryHandleRoleDDL(first, connTx.DBName, resolveCurrentGUC, connTx.NonSuperuserRole); handled {
+			if handled, herr := s.tryHandleRoleDDL(first, connTx.DBName, resolveCurrentGUC, connTx.actingRole()); handled {
 				if herr != nil {
 					return s.writeQueryError(w, roleErrorSQLState(herr), herr.Error(), roleErrorDetailFields(herr)...)
 				}
@@ -103,7 +103,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		}
 		// Role DDL (CREATE/DROP ROLE/USER) is not yet in the parser but needs
 		// actual role tracking so DROP ROLE fails on nonexistent roles.
-		if handled, herr := s.tryHandleRoleDDL(sql, connTx.DBName, resolveCurrentGUC, connTx.NonSuperuserRole); handled {
+		if handled, herr := s.tryHandleRoleDDL(sql, connTx.DBName, resolveCurrentGUC, connTx.actingRole()); handled {
 			if herr != nil {
 				return s.writeQueryError(w, roleErrorSQLState(herr), herr.Error(), roleErrorDetailFields(herr)...)
 			}
@@ -124,7 +124,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		}
 		if first, rest, tag, ok := splitLeadingCompatNoopDDL(sql); ok {
 			if tag == "CREATE SCHEMA" {
-				if werr := s.registerCompatNoopSchema(first, connTx.NonSuperuserRole, connTx.SessionUser); werr != nil {
+				if werr := s.registerCompatNoopSchema(first, connTx.actingRole(), connTx.SessionUser); werr != nil {
 					return s.writeQueryError(w, compatNoopSchemaErrorCode(werr), werr.Error())
 				}
 			}
@@ -142,7 +142,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if !isMultiStatementSQL(sql) {
 			if tag, ok := compatNoopCommandTag(sql); ok {
 				if tag == "CREATE SCHEMA" {
-					if werr := s.registerCompatNoopSchema(sql, connTx.NonSuperuserRole, connTx.SessionUser); werr != nil {
+					if werr := s.registerCompatNoopSchema(sql, connTx.actingRole(), connTx.SessionUser); werr != nil {
 						return s.writeQueryError(w, compatNoopSchemaErrorCode(werr), werr.Error())
 					}
 				}
@@ -324,69 +324,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// Wire session-authorization role tracking so LEAKPROOF privilege checks
 		// work after SET SESSION AUTHORIZATION regress_unpriv_user, and so
 		// session_user()/current_user() (M0134-0009) see the live identity.
-		ectx.NonSuperuserRole = connTx.NonSuperuserRole
-		ectx.SetRoleIsActive = connTx.SetRoleIsActive
-		ectx.SessionUser = connTx.SessionUser
-		// SET SESSION AUTHORIZATION <r> sets the session user AND clears any
-		// active SET ROLE (PG parity: guc.c:4092-4127 — SET session_authorization
-		// forcibly performs "SET ROLE NONE"/"RESET role" with the same
-		// context/source, per the SQL spec; NOT miscinit.c
-		// SetSessionAuthorization, which is documented as deliberately
-		// commutative with SetCurrentRoleId and does NOT itself clear
-		// SetRoleIsActive). role=="" means DEFAULT/RESET: restore the
-		// connect-time login user. M0134-0009.
-		ectx.SetSessionAuthorization = func(role string, local bool) {
-			connTx.SnapshotLocalRoleIfNeeded(local)
-			if role == "" {
-				role = connTx.LoginUser
-			}
-			connTx.SessionUser = role
-			connTx.SetRoleIsActive = false
-			if strings.EqualFold(role, "postgres") {
-				connTx.NonSuperuserRole = ""
-			} else {
-				connTx.NonSuperuserRole = role
-			}
-			ectx.SessionUser = connTx.SessionUser
-			ectx.SetRoleIsActive = connTx.SetRoleIsActive
-			ectx.NonSuperuserRole = connTx.NonSuperuserRole
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
-		}
-		// SET ROLE <r> sets only the effective role; session_user is
-		// untouched (miscinit.c GetSessionUserId is unaffected by SET ROLE).
-		// role=="" means NONE/DEFAULT/RESET: clear the active role.
-		// M0134-0009 (split from SetSessionAuthorization, was previously the
-		// same closure — M0119-0004).
-		ectx.SetRole = func(role string, local bool) {
-			connTx.SnapshotLocalRoleIfNeeded(local)
-			switch {
-			case role == "":
-				// A bare RESET ROLE with no SET ROLE active must be a no-op
-				// (PG parity, miscinit.c SetRoleIsActive) — it must not wipe
-				// out a SET SESSION AUTHORIZATION role override.
-				if connTx.SetRoleIsActive {
-					connTx.NonSuperuserRole = ""
-				}
-				connTx.SetRoleIsActive = false
-			case strings.EqualFold(role, "postgres"):
-				// SET ROLE postgres: explicit target, not a NONE/DEFAULT
-				// synonym (round-2 review R7). NonSuperuserRole stays "" —
-				// postgres is the bootstrap superuser, so the
-				// NonSuperuserRole=="" privilege-check convention must
-				// still see "superuser" — but SetRoleIsActive=true records
-				// that a role IS active so EffectiveUserName reports
-				// "postgres" (see its invariant comment) instead of
-				// falling back to SessionUser.
-				connTx.NonSuperuserRole = ""
-				connTx.SetRoleIsActive = true
-			default:
-				connTx.NonSuperuserRole = role
-				connTx.SetRoleIsActive = true
-			}
-			ectx.NonSuperuserRole = connTx.NonSuperuserRole
-			ectx.SetRoleIsActive = connTx.SetRoleIsActive
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
-		}
+		s.wireSetRole(sess, connTx, ectx)
 		// Wire per-connection sequence session state (currval/lastval) so
 		// values persist across statements within the same connection. M0097-0042.
 		if connTx.SeqCurrVals != nil {
@@ -476,9 +414,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// SET LOCAL ROLE / SESSION AUTHORIZATION snapshot
 			// (SnapshotLocalRoleIfNeeded). M0119-0004, M0134-0009 round 2 (R1).
 			if connTx != nil {
-				ectx.NonSuperuserRole = connTx.NonSuperuserRole
-				ectx.SessionUser = connTx.SessionUser
-				ectx.SetRoleIsActive = connTx.SetRoleIsActive
+				connTx.syncRoleTo(ectx)
 				setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
 			}
 		}

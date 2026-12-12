@@ -220,6 +220,13 @@ func keyMetaForSysBtree(indexOID uint32) (btreeIndexKeyMeta, bool) {
 		// through insertPgAttributeIndexEntries (buildIndexTupleOidNameKey).
 		pgAttributeRelidAttnamIndexOID:
 		return btreeIndexKeyMeta{tupleSize: 80, nkeyatts: 2}, true
+	// The shared pg_authid and pg_database indexes. Unregistered, CREATE ROLE
+	// and CREATE DATABASE failed for good once an index's first page filled
+	// (about 100 names). M0146-0162.
+	case pgAuthidOidIndexOID, pgDatabaseOidIndexOID:
+		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 1}, true
+	case pgAuthidRolnameIndexOID, pgDatabaseDatnameIndexOID:
+		return btreeIndexKeyMeta{tupleSize: 72, nkeyatts: 1}, true
 	default:
 		// M0149-0001g: indexes kept by the generic catalog-index maintenance
 		// (sys_catalog_index_generic.go) carry their layout in the registry.

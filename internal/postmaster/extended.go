@@ -568,7 +568,9 @@ func (s *Server) executeExtendedQuery(ctx context.Context, sess *misc.SessionReg
 		if !sess.InTransactionBlock() {
 			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
 		}
-		setSessionAuthorizationFastPath(sess, connTx, matchable, "SET LOCAL SESSION AUTHORIZATION", true)
+		if err := s.setSessionAuthorizationFastPath(sess, connTx, matchable, "SET LOCAL SESSION AUTHORIZATION", true); err != nil {
+			return nil, setRoleExtendedError(err)
+		}
 		return &extendedQueryResult{CommandTag: "SET"}, nil
 	// SET LOCAL ROLE rolename — must be checked before the generic "SET LOCAL "
 	// case below, which would otherwise mis-parse "ROLE rolename" as GUC name
@@ -584,7 +586,9 @@ func (s *Server) executeExtendedQuery(ctx context.Context, sess *misc.SessionReg
 		if !sess.InTransactionBlock() {
 			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
 		}
-		setRoleFastPath(sess, connTx, matchable, "SET LOCAL ROLE", true)
+		if err := s.setRoleFastPath(sess, connTx, matchable, "SET LOCAL ROLE", true); err != nil {
+			return nil, setRoleExtendedError(err)
+		}
 		return &extendedQueryResult{CommandTag: "SET"}, nil
 	case strings.HasPrefix(upper, "SET LOCAL "):
 		body := matchable[len("SET LOCAL "):]
@@ -616,13 +620,17 @@ func (s *Server) executeExtendedQuery(ctx context.Context, sess *misc.SessionReg
 			// See the SET LOCAL SESSION AUTHORIZATION case above. M0134-0155.
 			return s.executeExtendedQueryViaExecutor(ctx, sess, query, params, procNum, dbName, connTx)
 		}
-		setSessionAuthorizationFastPath(sess, connTx, matchable, "SET SESSION AUTHORIZATION", false)
+		if err := s.setSessionAuthorizationFastPath(sess, connTx, matchable, "SET SESSION AUTHORIZATION", false); err != nil {
+			return nil, setRoleExtendedError(err)
+		}
 		return &extendedQueryResult{CommandTag: "SET"}, nil
 	// SET ROLE rolename — track the effective role for privilege checks. Must
 	// be before the generic "SET " case so "ROLE" is not passed to sess.Set as
 	// a GUC name. M0119-0004.
 	case strings.HasPrefix(upper, "SET ROLE "), upper == "SET ROLE":
-		setRoleFastPath(sess, connTx, matchable, "SET ROLE", false)
+		if err := s.setRoleFastPath(sess, connTx, matchable, "SET ROLE", false); err != nil {
+			return nil, setRoleExtendedError(err)
+		}
 		return &extendedQueryResult{CommandTag: "SET"}, nil
 	case strings.HasPrefix(upper, "SET CONSTRAINTS "):
 		// SET CONSTRAINTS is not a GUC. The extended fast path holds only the
@@ -654,14 +662,16 @@ func (s *Server) executeExtendedQuery(ctx context.Context, sess *misc.SessionReg
 	// RESET ROLE only clears the active role, leaving session_user alone.
 	case upper == "RESET SESSION AUTHORIZATION":
 		if connTx != nil {
-			applySetSessionAuthorization(connTx, "")
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
+			if err := s.setSessionAuthorization(sess, connTx, "", false); err != nil {
+				return nil, setRoleExtendedError(err)
+			}
 		}
 		return &extendedQueryResult{CommandTag: "RESET"}, nil
 	case upper == "RESET ROLE":
 		if connTx != nil {
-			applySetRole(connTx, "")
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
+			if err := s.setRole(sess, connTx, "", false); err != nil {
+				return nil, setRoleExtendedError(err)
+			}
 		}
 		return &extendedQueryResult{CommandTag: "RESET"}, nil
 	case strings.HasPrefix(upper, "RESET "):
@@ -799,35 +809,31 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 }
 
 // setSessionAuthorizationFastPath applies a `SET [LOCAL] SESSION
-// AUTHORIZATION name` statement's role change to connTx/sess, shared by the
-// extended-query protocol's SET fast path (executeExtendedQuery). prefix is
-// the exact keyword sequence to strip ("SET SESSION AUTHORIZATION" or "SET
-// LOCAL SESSION AUTHORIZATION"); matchable is the ';'-stripped statement
-// text. Mirrors server/query.go's handleQuery SET SESSION AUTHORIZATION
-// cases. M0119-0004.
-func setSessionAuthorizationFastPath(sess *misc.SessionRegistry, connTx *connTxState, matchable, prefix string, local bool) {
+// AUTHORIZATION name` statement's role change, shared by the extended-query
+// protocol's SET fast path (executeExtendedQuery). prefix is the exact keyword
+// sequence to strip ("SET SESSION AUTHORIZATION" or "SET LOCAL SESSION
+// AUTHORIZATION"); matchable is the ';'-stripped statement text. Mirrors
+// server/query.go's handleQuery SET SESSION AUTHORIZATION cases. M0119-0004.
+func (s *Server) setSessionAuthorizationFastPath(sess *misc.SessionRegistry, connTx *connTxState, matchable, prefix string, local bool) error {
 	if connTx == nil {
-		return
+		return nil
 	}
-	role := stripSetToOrEquals(matchable[len(prefix):])
-	role = strings.Trim(role, `"'`)
-	connTx.SnapshotLocalRoleIfNeeded(local)
-	applySetSessionAuthorization(connTx, role)
-	setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
+	return s.setSessionAuthorization(sess, connTx, setRoleNameText(stripSetToOrEquals(matchable[len(prefix):])), local)
 }
 
 // setRoleFastPath is setSessionAuthorizationFastPath's SET ROLE / SET LOCAL
-// ROLE sibling: identical shape, but "NONE" (not "RESET") is SET ROLE's
-// keyword for restoring superuser status. M0119-0004.
-func setRoleFastPath(sess *misc.SessionRegistry, connTx *connTxState, matchable, prefix string, local bool) {
+// ROLE sibling. M0119-0004.
+func (s *Server) setRoleFastPath(sess *misc.SessionRegistry, connTx *connTxState, matchable, prefix string, local bool) error {
 	if connTx == nil {
-		return
+		return nil
 	}
-	role := stripSetToOrEquals(matchable[len(prefix):])
-	role = strings.Trim(role, `"'`)
-	connTx.SnapshotLocalRoleIfNeeded(local)
-	applySetRole(connTx, role)
-	setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
+	return s.setRole(sess, connTx, setRoleNameText(stripSetToOrEquals(matchable[len(prefix):])), local)
+}
+
+// setRoleExtendedError is setRoleError for the extended protocol.
+func setRoleExtendedError(err error) *extendedQueryError {
+	code, msg := setRoleError(err)
+	return &extendedQueryError{Code: code, Message: msg}
 }
 
 func normalizeSimpleQuery(query string) (trimmed string, matchable string, upper string, empty bool) {

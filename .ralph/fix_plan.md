@@ -9172,7 +9172,7 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
     - parser change: read the goyacc playbook §12 first.
   > \#\# ESCALATION 2026\-11\-16 \(S2\) — M0146\-0161a drops GRANT/REVOKE issued inside BEGIN … COMMIT
   > Filed under M0146\-0161 \(below item 10 by the 2026\-10\-13 carve\-out\). The privilege is silently lost and pg\_dump omits it. Owner placement requested.
-- [ ] **M0146\-0162 — WRONG RESULTS: a non\-superuser that logs in directly runs with superuser
+- [x] **M0146\-0162 — WRONG RESULTS: a non\-superuser that logs in directly runs with superuser
   rights** \(filed 2026\-10\-12 by M0146\-0158; S2\)\. `CREATE ROLE lu LOGIN; CREATE TABLE privt\(a
   int\)`; connecting as `lu` \(no SET ROLE\), `SELECT count\(\*\) FROM privt` succeeds \(PG: permission
   denied for table privt\), and SET of superuser\-only parameters is allowed\. `connTx\.NonSuperuserRole`
@@ -9188,6 +9188,34 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
     testport families that log in as other roles\.
   > \#\# ESCALATION 2026\-10\-12 \(S2\) — M0146\-0162 grants superuser rights to every login role
   > Filed under M0146\-0158\. RESOLVED 2026\-10\-13 (OWNER DECISIONS 2026\-10\-13): NOT placed — queues below item 10 under the S7 correctness carve\-out\. Severity\-high RBAC hole; first candidate for the next correctness batch\.
+  - 2026\-12\-12 \(done\): one file \(internal/postmaster/session\_role.go\) now derives the session's role state for all protocol paths. Design: docs/design/0100\-0149/m0146\-0162\-login\-role\-privileges.md.
+    - A login, RESET ROLE and RESET SESSION AUTHORIZATION give the role its own rights. SET ROLE and SET SESSION AUTHORIZATION check that the role exists \(22023\) and is permitted \(42501\), as check\_role and check\_session\_authorization do. A role with the SUPERUSER attribute counts as a superuser.
+    - The hole hid four defects, fixed with it: table ownership was lost at a restart; ALTER ... OWNER TO was never written to pg\_class and survived a ROLLBACK; a serial sequence did not follow its table's new owner; an owner could not TRUNCATE its own table.
+    - CREATE ROLE and CREATE DATABASE failed for good once the first page of the name index filled \(system btrees 2676, 2677, 2671, 2672 could not split\). Fixed here, because it distorted this task's regress numbers.
+    - Tests: TestDirectLoginIsNotSuperuser, TestSuperuserAttributeRole, TestPort\_LoginRolePrivileges, TestPort\_ManyRoles.
+    - HammerDB loaded the TPC\-H cluster logged in as `tpch`, so goopg had recorded its tables as owned by postgres. The TPC\-H gate scripts now restore the owner on their private clones \(tpch\_clone\_restore\_owner\). The shared cluster needs an owner action: M0146\-0162c.
+  Movement: yes — regress merge 431→427, privileges 543→541, foreign\_data 711→710 \(single\-case runs; in one 60\-case run merge 714→427, privileges 973→542\)
+- [ ] **M0146-0162a — most DDL and several commands have no ownership or privilege check** \(filed 2026\-12\-12 by M0146\-0162; S2 — privilege, reproduced\)
+  Kind: impl
+  Parent: M0146-0162
+  - > **ESCALATION 2026\-12\-12 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. These checks do not exist at all; before M0146\-0162 a direct login bypassed the existing ones too.
+  - Repro, as a plain login role `d`, with a table `secret` owned by postgres. PG refuses each one with 42501:
+    - DROP TABLE secret, and ALTER TABLE secret ADD b int \(PG: must be owner of table secret\);
+    - creating a database without the CREATEDB attribute \(PG: permission denied to create database\);
+    - COPY ... TO a server file \(PG: needs pg\_write\_server\_files\); COPY FROM a file and PROGRAM were not probed;
+    - CHECKPOINT \(PG: needs pg\_checkpoint\);
+    - ALTER FUNCTION / AGGREGATE ... OWNER TO a role the caller cannot SET ROLE to \(regress alter\_generic\).
+  - First step: port object\_ownercheck as one helper \(has\_privs\_of\_role on the owner\) and call it where each DDL resolves its target \(RangeVarCallbackOwnsRelation and friends\). Subscriptions have their own task, M0149\-0116.
+- [ ] **M0146-0162b — ALTER MATERIALIZED VIEW ... OWNER TO does nothing** \(filed 2026\-12\-12 by M0146\-0162\)
+  Kind: impl
+  Parent: M0146-0162
+  - The statement parses as a no\-op, so the owner does not change. pg\_dump emits it, so a restored materialized view belongs to the restoring role. Parser change: read the goyacc playbook §12 first, then route it to changeTableOwner.
+  - Also: SET LOCAL ROLE outside a transaction block warns but does not validate the role, where PG warns and then fails on an unknown one.
+- [!] **M0146-0162c — OWNER ACTION: give the :65433 TPC\-H tables back to `tpch` before its binary is upgraded** \(filed 2026\-12\-12 by M0146\-0162\)
+  Kind: impl
+  Parent: M0146-0162
+  - > **ESCALATION 2026\-12\-12 — OWNER\-ONLY \(reference cluster write\).** :65433 still runs its pinned older binary \(bench/tpch/runtime\_goopg/goopg\-bin\), so nothing is broken today. Started on a build with M0146\-0162, a `tpch` login is refused its own tables, because pg\_class says postgres owns them.
+  - Action, as postgres in database tpch: change the owner of the eight tables to tpch. This rewrites pg\_class rows only; no ANALYZE, no data change. The gates do the same on their clones, and their digests are unchanged. preloss\-clone\-20260915 stays untouched.
 - [ ] **M0146\-0163 — now\(\) is typed timestamp, not timestamptz** \(filed 2026\-10\-12 by
   M0146\-0126\)\. `pg\_typeof\(now\(\)\)` is `timestamp without time zone` on goopg, `timestamp with
   time zone` on PG 18\.3 \(pg\_proc prorettype 1184\); it also skews the COALESCE mismatch error text\.

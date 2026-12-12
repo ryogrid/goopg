@@ -9,7 +9,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -88,23 +87,8 @@ func formatUsage(before, now *syscall.Rusage, elapsed time.Duration) string {
 // does not know is not a superuser. Without a role catalog (embedded and
 // protocol-only servers) nothing is checked.
 func (s *Server) nonSuperuserName(role string) string {
-	im, ok := s.cfg.Catalog.(*catalog.InMemory)
-	if !ok || im == nil || role == "" || isSuperuserRoleName(role) {
-		return ""
-	}
-	if oid, found := im.RoleOID(role); found && im.IsSuperuser(oid) {
+	if s.roleCatalog() == nil || role == "" || s.roleIsSuperuser(role) {
 		return ""
 	}
 	return role
-}
-
-// settingsRole is the role a SET of a superuser-only parameter is checked
-// against: the SET ROLE / SET SESSION AUTHORIZATION role when there is one,
-// else the session user. connTx.NonSuperuserRole alone is not enough: it is
-// empty after a direct login, whoever logged in (M0149-0119).
-func (s *Server) settingsRole(connTx *connTxState) string {
-	if connTx.NonSuperuserRole != "" || connTx.SetRoleIsActive {
-		return connTx.NonSuperuserRole
-	}
-	return s.nonSuperuserName(connTx.SessionUser)
 }

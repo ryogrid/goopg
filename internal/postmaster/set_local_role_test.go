@@ -29,7 +29,7 @@ func TestSimpleProtocolSetLocalRoleAloneDoesNotError(t *testing.T) {
 	conn := dialAndComplete(t, addr)
 	defer conn.Close()
 
-	writeQuery(t, conn, "SET LOCAL ROLE some_nonsuper_role")
+	writeQuery(t, conn, "SET LOCAL ROLE alice")
 	warned := false
 	for _, f := range readUntilReady(t, conn) {
 		if f.Type == libpq.MsgErrorResponse {
@@ -67,7 +67,7 @@ func TestSimpleProtocolSetLocalRoleRevertsAtCommitAndRollback(t *testing.T) {
 	// SET LOCAL ROLE inside an explicit transaction, then COMMIT: must revert.
 	writeQuery(t, conn, "BEGIN")
 	readUntilReady(t, conn)
-	writeQuery(t, conn, "SET LOCAL ROLE some_nonsuper_role")
+	writeQuery(t, conn, "SET LOCAL ROLE alice")
 	readUntilReady(t, conn)
 	if got := queryIsSuperuser(t, conn); got != "off" {
 		t.Fatalf("in txn after SET LOCAL ROLE: is_superuser=%q, want %q", got, "off")
@@ -82,7 +82,7 @@ func TestSimpleProtocolSetLocalRoleRevertsAtCommitAndRollback(t *testing.T) {
 	// ROLLBACK: must also revert.
 	writeQuery(t, conn, "BEGIN")
 	readUntilReady(t, conn)
-	writeQuery(t, conn, "SET LOCAL SESSION AUTHORIZATION some_nonsuper_role")
+	writeQuery(t, conn, "SET LOCAL SESSION AUTHORIZATION alice")
 	readUntilReady(t, conn)
 	if got := queryIsSuperuser(t, conn); got != "off" {
 		t.Fatalf("in txn after SET LOCAL SESSION AUTHORIZATION: is_superuser=%q, want %q", got, "off")
@@ -99,7 +99,7 @@ func TestSimpleProtocolSetLocalRoleRevertsAtCommitAndRollback(t *testing.T) {
 	// LOCAL role.
 	writeQuery(t, conn, "BEGIN")
 	readUntilReady(t, conn)
-	writeQuery(t, conn, "SET LOCAL ROLE some_nonsuper_role")
+	writeQuery(t, conn, "SET LOCAL ROLE alice")
 	readUntilReady(t, conn)
 	writeQuery(t, conn, "SET LOCAL ROLE another_nonsuper_role")
 	readUntilReady(t, conn)
@@ -113,7 +113,7 @@ func TestSimpleProtocolSetLocalRoleRevertsAtCommitAndRollback(t *testing.T) {
 	// past COMMIT — only LOCAL gets transaction-scoped revert.
 	writeQuery(t, conn, "BEGIN")
 	readUntilReady(t, conn)
-	writeQuery(t, conn, "SET ROLE some_nonsuper_role")
+	writeQuery(t, conn, "SET ROLE alice")
 	readUntilReady(t, conn)
 	writeQuery(t, conn, "COMMIT")
 	readUntilReady(t, conn)

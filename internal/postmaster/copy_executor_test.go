@@ -28,6 +28,9 @@ func startCopyExecServer(t *testing.T) (addr string, cat catalog.Catalog, stop f
 		t.Fatalf("NewPool: %v", err)
 	}
 	cat = catalog.NewInMemory()
+	// Targets of the SET ROLE / SET SESSION AUTHORIZATION tests.
+	cat.RegisterRole("alice")
+	cat.RegisterRole("bob")
 	if _, err := cat.CreateTable(parser.ObjectName{Name: "items"}, []catalog.Column{
 		{Name: "id", Type: catalog.Type{Name: "int4"}, NotNull: true},
 		{Name: "label", Type: catalog.Type{Name: "text"}},

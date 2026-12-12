@@ -20,8 +20,8 @@ func TestDiscardAll(t *testing.T) {
 	ctx.Session = sess
 	resets, auth, role := 0, 0, 0
 	ctx.ResetAllSettings = func() { resets++ }
-	ctx.SetSessionAuthorization = func(string, bool) { auth++ }
-	ctx.SetRole = func(string, bool) { role++ }
+	ctx.SetSessionAuthorization = func(string, bool) error { auth++; return nil }
+	ctx.SetRole = func(string, bool) error { role++; return nil }
 	ctx.CurrSeqVals = map[string]int64{"s": 1}
 
 	if err := runTransactionStmt(t, ctx, "BEGIN"); err != nil {

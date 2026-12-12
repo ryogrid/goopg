@@ -198,6 +198,7 @@ for _ in $(seq 1 180); do
     sleep 1
 done
 [[ "${ready}" -eq 1 ]] || { echo "FATAL: arm ${ARM} server not ready"; tail -20 "${SRV_LOG}"; exit 5; }
+tpch_clone_restore_owner "${PG_HOST}" "${PG_PORT}" || { echo "FATAL: could not restore the TPC-H table owner on the clone"; exit 5; }
 
 runner_args=(-host "${PG_HOST}" -port "${PG_PORT}" -db tpch -user tpch -password tpch
              -per-query-timeout "${PER_Q}s")
