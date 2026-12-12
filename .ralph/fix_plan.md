@@ -19543,11 +19543,13 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   Origin: P0-E24
   - Repro: `create database d2`; in d2: partition by list(a), partition for ('x'), insert 'x' → `no partition of relation "lp" found for row`; the same works in `postgres`.
-- [ ] **M0150-0002 — REVOKE EXECUTE ON FUNCTION FROM PUBLIC is not enforced** (filed 2026-12-12 by owner triage)
+- [x] **M0150-0002 — REVOKE EXECUTE ON FUNCTION FROM PUBLIC is not enforced** (filed 2026-12-12 by owner triage)
   Kind: impl
   Parent: none
   Origin: M0146-0161
   - S2 (privilege). Repro: revoke execute on pf() from public; `set role u1; select pf()` still returns 1 (PG: permission denied). Triage also saw the revoked ACL lost after a restart.
+  - 2026\-12\-13 \(done\): function, procedure and set\-returning calls, and CREATE TRIGGER / OPERATOR / AGGREGATE, check EXECUTE as PG does. Test: TestPort\_FunctionExecutePrivilege. Design: docs/design/0150\-0199/m0150\-0002\-function\-execute\-privilege.md.
+  Movement: yes — regress create_procedure 28→27, create_operator 38→37, privileges 525→523
 - [ ] **M0150-0003 — a slice of array_agg(...) is unsupported** (filed 2026-12-12 by owner triage)
   Kind: impl
   Parent: none
@@ -19602,6 +19604,13 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   Origin: M0146-0161a
   - lanacl, spcacl and a built\-in function's proacl stay NULL; an unknown type name gives no error. For REVOKE EXECUTE ON FUNCTION pg\_read\_file\(text\) FROM PUBLIC the user believes access is closed. First step: more classes in grantObjectClass \(parser\) and aclTargets \(executor/object\_acl.go\), and a stored ACL for rows that initdb wrote.
+- [ ] **M0150-0013 — built-in functions that initdb revokes from PUBLIC can be called by any role** \(filed 2026\-12\-13 by M0150\-0002; S2 — privilege, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0150-0002
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - As a plain role, SELECT pg\_ls\_dir\('.'\) lists the server's data directory and SELECT pg\_stat\_reset\(\) resets the statistics. PG 18.3 refuses both \(42501\). PG has 66 built\-in functions without EXECUTE for PUBLIC \(system\_functions.sql\); goopg checks only a few by name \(lo\_import, lo\_export, pg\_reload\_conf\). The others were not probed one by one.
+  - First step: generate the list with its GRANTs to pg\_monitor, pg\_read\_server\_files and others from PG's pg\_proc.proacl, and check it where a built\-in FuncCall is dispatched, for a role that is not a superuser. GRANT on a built\-in function must then be stored \(M0150\-0012\).
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

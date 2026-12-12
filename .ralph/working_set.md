@@ -1,20 +1,17 @@
-# Working Set — loop end 2026-12-13 (M0146-0161a [x])
+# Working Set — loop end 2026-12-13 (M0150-0002 [x])
 
-- Task: M0146-0161a done (banner item 0, privilege list). Nothing half-finished.
-- Files: executor/object_acl.go, executor/acl_merge.go (new); parser
-  buildObjectACLChange; catalog/acl_restore.go aclItems; postmaster/server.go
-  rollbackOpenTxnOnTeardown. postmaster/grant_ddl.go and grant_apply.go removed.
-- Key symbols: execObjectACLChange, aclApplyGrant, claimACLChange,
-  recordCatalogUndo, catalogTupleDeleted, RestoreObjectACL.
-- Findings: an in-memory catalog change needs recordCatalogUndo, which a lost
-  connection now runs too. pg-regress-runner keeps the given case order:
-  test_setup must not be named, or other cases lose their tables.
-- Next step: M0150-0002 (REVOKE EXECUTE ... FROM PUBLIC is not enforced). ProcACLText
-  is correct; find where the executor should check EXECUTE at a function call
-  (has_privilege_objects.go already answers has_function_privilege).
-- Waiting for the owner: placement of M0146-0162a, M0150-0007 and M0150-0009
-  (S2: any role can grant itself column, database and parameter privileges);
-  owner action M0146-0162c.
+- Task: M0150-0002 done. It closes the banner's item-0 privilege list. Nothing
+  half-finished.
+- Files: executor/has_privilege_objects.go (checkRoutineExecute,
+  checkSupportFunctionExecute), plpgsql_runtime.go, operators_call.go,
+  operators_user_srf_scan.go, operators_project_set.go, operators_ddl.go.
+- Findings: the check belongs at call sites, not in executeStoredRoutine; PG
+  fires triggers and index support functions without one.
+- Next step: banner item 0, "Data loss / corruption" list, first entry P0-E15.
+  Read its entry in fix_plan.md.
+- Waiting for the owner: placement of M0146-0162a, M0150-0007, M0150-0009 and
+  M0150-0013 (S2: pg_ls_dir, pg_stat_reset open to any role); owner action
+  M0146-0162c.
 - Top-residual: n/a. Skip-rationale: n/a (item 0 selected).
-- Gates run: see the commit message of M0146-0161a.
+- Gates run: see the commit message of M0150-0002.
 - In-flight: none.

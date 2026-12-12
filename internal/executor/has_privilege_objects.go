@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // The has_*_privilege functions over relations' columns, sequences,
@@ -337,6 +338,54 @@ func evalHasFunctionPrivilege(args []Datum, ctx *Context, pos int) (Datum, error
 	obj := aclObject{owner: owner, aclText: im.ProcACLText(procOID, im.RoleNameForOID(owner)), letters: "X",
 		defaultOwner: "X", defaultPublic: "X"}
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
+}
+
+// checkRoutineExecute is object_aclcheck(ProcedureRelationId, r, GetUserId(),
+// ACL_EXECUTE), which PG runs wherever it sets up a call that came from a
+// statement (ExecInitFunc, init_sexpr, ExecuteCallStmt) and when a trigger,
+// operator or aggregate is defined on a function. name is how the message
+// names it. Firing a trigger and calling an index or hash support function
+// check nothing. M0150-0002.
+func checkRoutineExecute(ctx *Context, r *catalog.Routine, name string) error {
+	if ctx == nil || r == nil || ctx.NonSuperuserRole == "" {
+		return nil
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	owner := r.OwnerOrDefault()
+	text := im.ProcACLText(r.OID, im.RoleNameForOID(owner))
+	if text == "" {
+		return nil // acldefault: PUBLIC may execute
+	}
+	if aclAnyHeld(im, currentRoleOID(im, ctx), aclObject{owner: owner, aclText: text, letters: "X"}, []privWant{{'X', false}}) {
+		return nil
+	}
+	kind := "function"
+	if r.IsProcedure {
+		kind = "procedure"
+	}
+	return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for %s %s", kind, name)}
+}
+
+// checkSupportFunctionExecute is checkRoutineExecute for a function that a
+// definition names without an argument list: it fails when the caller may
+// execute none of the user functions of that name.
+func checkSupportFunctionExecute(ctx *Context, name parser.ObjectName) error {
+	rs := routineRegistry(ctx)
+	if rs == nil || name.Name == "" {
+		return nil
+	}
+	var denied error
+	for _, r := range rs.LookupByName(name) {
+		err := checkRoutineExecute(ctx, r, name.String())
+		if err == nil {
+			return nil
+		}
+		denied = err
+	}
+	return denied
 }
 
 // typePrivNames is convert_type_priv_string's table.

@@ -22644,6 +22644,9 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	// allocate its OID so pg_trigger.tgconstraint is non-zero and
 	// pg_get_triggerdef recognises the trigger as a constraint trigger. DU-002
 	// slice 327.
+	if err := checkRoutineExecute(o.ctx, lookupTriggerRoutine(o.ctx, &trig), s.FuncName.String()); err != nil {
+		return err
+	}
 	if s.IsConstraint {
 		trig.ConstraintOID = o.ctx.Catalog.AllocOID()
 	}
@@ -25909,6 +25912,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 					return err
 				}
 			}
+			if err := checkSupportFunctionExecute(o.ctx, s.OpFuncName); err != nil {
+				return err
+			}
 			var funcOID uint32
 			var funcRetType string
 			if rs := im.Routines(); rs != nil {
@@ -28164,6 +28170,12 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 			stypeName := aggregatePgTypeName(s.SType)
 			return &ExecError{Code: "42883", Pos: s.Pos(),
 				Message: fmt.Sprintf("function %s(%s) does not exist", ffLower, stypeName)}
+		}
+	}
+	// AggregateCreate: EXECUTE on every component function (lookup_agg_function).
+	for _, fn := range []string{s.SFunc, s.FinalFunc, s.CombineFunc, s.SerialFunc} {
+		if err := checkSupportFunctionExecute(o.ctx, parser.ObjectName{Name: fn}); err != nil {
+			return err
 		}
 	}
 	// Register in the catalog so the planner and executor can find it.

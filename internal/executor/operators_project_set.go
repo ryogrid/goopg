@@ -39,6 +39,11 @@ func (o *projectSetOp) Open(ctx *Context) error {
 	o.ctx = ctx
 	o.rows = nil
 	o.pos = 0
+	for _, c := range o.plan.UserSrfCols {
+		if err := checkRoutineExecute(ctx, c.Routine, c.Routine.Name); err != nil {
+			return err
+		}
+	}
 	if err := o.child.Open(ctx); err != nil {
 		return err
 	}

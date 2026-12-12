@@ -201,6 +201,9 @@ func (o *callOp) Open(ctx *Context) error {
 	}
 
 	r := o.routine
+	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
+		return err
+	}
 
 	// Track which parameter positions were explicitly provided by the caller.
 	// Positions not in this set may receive default values.

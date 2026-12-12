@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -453,6 +454,14 @@ func evalStoredRoutineFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Contex
 			Message: fmt.Sprintf("%s(%s) is a procedure", r.Name, strings.Join(argTypeNames, ", ")),
 			Hint:    "To call a procedure, use CALL.",
 		}
+	}
+	// PG's planner folds a strict call with a constant NULL argument away, so
+	// that one is never checked (evaluate_function).
+	if r.Strict && slices.ContainsFunc(x.Args, func(a optimizer.Expr) bool { _, isNull := a.(*optimizer.NullConst); return isNull }) {
+		return NullDatum, nil
+	}
+	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
+		return Datum{}, err
 	}
 	args = bundleVariadicArgs(r.ArgModes, args)
 	return executeStoredRoutine(r, args, ctx, x.Pos())
