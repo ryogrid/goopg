@@ -102,8 +102,8 @@ type launchedWorker struct {
 
 // remoteParamsChanged is maybe_reread_subscription's check (worker.c): a
 // change to any parameter that affects the publisher connection restarts
-// the apply worker. PG also compares password_required, which goopg does
-// not model. M0149-0080d, M0149-0080e (name).
+// the apply worker. M0149-0080d, M0149-0080e (name), M0149-0116
+// (password_required).
 func remoteParamsChanged(a, b *catalog.Subscription) bool {
 	return a.Conninfo != b.Conninfo ||
 		a.Name != b.Name ||
@@ -112,6 +112,7 @@ func remoteParamsChanged(a, b *catalog.Subscription) bool {
 		a.Streaming != b.Streaming ||
 		a.Origin != b.Origin ||
 		a.Owner != b.Owner ||
+		a.PasswordNotRequired != b.PasswordNotRequired ||
 		!slices.Equal(a.Publications, b.Publications)
 }
 

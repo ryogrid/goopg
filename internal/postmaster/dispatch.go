@@ -3606,7 +3606,7 @@ func subscriptionRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
 			subStreamText(sub.Streaming), // substream (M0149-0063b)
 			sub.TwoPhase(), // subtwophasestate (M0149-0068b)
 			boolToText(sub.DisableOnErr), // subdisableonerr (M0149-0071a)
-			"t",   // subpasswordrequired (upstream default)
+			boolToText(!sub.PasswordNotRequired), // subpasswordrequired (M0149-0116)
 			ro,    // subrunasowner
 			subOriginText(sub.Origin),    // suborigin (M0149-0062a)
 			"f",   // subfailover (upstream default)

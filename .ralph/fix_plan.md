@@ -9205,6 +9205,7 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
     - COPY ... TO a server file \(PG: needs pg\_write\_server\_files\); COPY FROM a file and PROGRAM were not probed;
     - CHECKPOINT \(PG: needs pg\_checkpoint\);
     - ALTER FUNCTION / AGGREGATE ... OWNER TO a role the caller cannot SET ROLE to \(regress alter\_generic\).
+    - ALTER PUBLICATION \(all forms\) and DROP PUBLICATION: no owner check exists, from reading the code \(found by M0149\-0116; not reproduced\).
   - First step: port object\_ownercheck as one helper \(has\_privs\_of\_role on the owner\) and call it where each DDL resolves its target \(RangeVarCallbackOwnsRelation and friends\). Subscriptions have their own task, M0149\-0116.
 - [ ] **M0146-0162b — ALTER MATERIALIZED VIEW ... OWNER TO does nothing** \(filed 2026\-12\-12 by M0146\-0162\)
   Kind: impl
@@ -19371,12 +19372,18 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED at 51aeddd6e\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - Reproduced on an unmodified build: CREATE DATABASE pub2; in pub2, CREATE PUBLICATION p FOR TABLE t. pg\_publication there lists p before a clean restart and is empty after it. A subscription to it stays READY but no longer replicates: the slot is inactive, there is no walsender, and nothing is logged. The lost publication probably causes that, but the link is not proven. With publisher and subscriber in default databases, replication resumed after a subscriber restart; a publisher restart was not tested there. First step: how the startup reload reads pg\_publication for each database.
-- [ ] **M0149-0116 — any role can alter or drop any subscription** \(filed 2026\-11\-30 by M0149\-0080e; S2 — missing permission checks, reproduced\)
+- [x] **M0149-0116 — any role can alter or drop any subscription** \(filed 2026\-11\-30 by M0149\-0080e; S2 — missing permission checks, reproduced\)
   Kind: impl
-  Movement: none — security — no plan instrument
   Parent: none
   - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - Reproduced on a live server: a LOGIN role that does not own the subscription ran SET \(binary\), SKIP, SET PUBLICATION, ENABLE, DISABLE, SET \(slot\_name = NONE\), OWNER TO itself, and DROP SUBSCRIPTION, all without an error. RENAME TO and CONNECTION are fixed \(checkSubscriptionOwner\). ADD / DROP / REFRESH PUBLICATION were not probed; from reading, they have no check either. PG: AlterSubscription and DropSubscription need object\_ownercheck; AlterSubscriptionOwner also needs the right to SET ROLE to the new owner and CREATE on the database. password\_required is not modelled. The existing checkCommentObjectOwnerOID helper is not a safe model: it skips its check when the catalog is wrapped, and ignores inherited membership. currentDDLOwnerOID returns the bootstrap superuser for a role it cannot resolve \(from reading; not reproduced\); check that as well.
+  - 2026\-12\-12 \(done\): every subscription command makes PG's checks. Design: docs/design/0100\-0149/0149\-0116\-subscription\-privileges.md.
+    - ALTER \(all forms\) and DROP need the owner's privileges; OWNER TO also needs SET ROLE to the new owner and CREATE on the database; CREATE needs pg\_create\_subscription and CREATE on the database, which it did not check either.
+    - password\_required is modelled: stored, kept across a restart, superuser\-only to turn off, and a non\-superuser's conninfo must carry a password \(2F003\).
+    - A session whose role was dropped under it created and altered objects as the bootstrap superuser. DDL from it is now refused, and its other checks see a role without privileges.
+    - Tests: subscription\_privilege\_test.go. The Subscription, dump, role and privilege testport families pass.
+    - Not covered: the check that the publisher really asked for the password \(M0150\-0004\). ALTER / DROP PUBLICATION have the same hole as this task had \(M0146\-0162a\).
+  Movement: yes — regress subscription 107→88
 - [ ] **M0149-0117 — a failed DROP SUBSCRIPTION restores the subscription without its table sync state** \(filed 2026\-11\-30 by M0149\-0080e; possible S2 — lost changes, NOT reproduced\)
   Kind: impl
   Movement: none — correctness — no plan instrument
@@ -19527,6 +19534,17 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   Origin: P0-E27
   - `select (array_agg(ten))[1:12] from ...` → unsupported expression *parser.ArraySubscriptExpr.
+- [ ] **M0150-0004 — a subscription's worker never checks that the publisher asked for the password** \(filed 2026\-12\-12 by M0149\-0116\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0116
+  - PG's libpqrcv\_connect fails with "password is required" when a non\-superuser's subscription \(password\_required = true\) connects without the server requesting a password, so the subscription cannot borrow the server's own trust. goopg checks only that the conninfo has a password.
+  - goopg's replication client supports trust authentication only, so it must first answer a password / SCRAM request. Resume at replication/logicalreceiver.go and applylauncher.go \(must\_use\_password = password\_required and the owner is not a superuser\).
+- [ ] **M0150-0005 — pg\_subscription.subowner and pg\_publication.pubowner are typed text** \(filed 2026\-12\-12 by M0149\-0116\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0116
+  - pg\_typeof\(subowner\) is text and pg\_get\_userbyid\(subowner\) answers "unknown \(OID=0\)", so psql's dRs shows that as the owner; most of the remaining subscription regress mismatch is this column. Same at HEAD before M0149\-0116. First step: the column types in initdb/replication\_views.go \(pubowner declared the same way; its effect was not checked\).
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

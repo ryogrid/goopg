@@ -85,7 +85,7 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 		NewStringDatum(stream),        // substream
 		NewStringDatum(twoPhase),      // subtwophasestate (M0149-0068b)
 		disableOnErr,                  // subdisableonerr (M0149-0071a)
-		NewBoolDatum(true),            // subpasswordrequired
+		NewBoolDatum(!sub.PasswordNotRequired), // subpasswordrequired (M0149-0116)
 		runAs,                         // subrunasowner
 		NewBoolDatum(false),           // subfailover
 		NewStringDatum(sub.Conninfo),  // subconninfo

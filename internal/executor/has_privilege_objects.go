@@ -30,10 +30,15 @@ func resolveRoleArg(d Datum, im *catalog.InMemory) (uint32, error) {
 	return oid, nil
 }
 
-// currentRoleOID is GetUserId() for the forms without a role argument.
+// currentRoleOID is GetUserId() for the forms without a role argument. A
+// session whose role was dropped under it gets InvalidOid, which holds only
+// what PUBLIC does, not the bootstrap superuser's rights. M0149-0116.
 func currentRoleOID(im *catalog.InMemory, ctx *Context) uint32 {
 	if oid, ok := im.RoleOID(ctx.EffectiveUserName()); ok {
 		return oid
+	}
+	if ctx.NonSuperuserRole != "" {
+		return 0
 	}
 	return catalog.BootstrapSuperuserOID
 }

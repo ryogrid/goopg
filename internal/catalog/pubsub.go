@@ -102,6 +102,10 @@ type Subscription struct {
 	// true)): the apply worker acts as the subscription owner instead of
 	// switching to each table's owner. M0149-0058a.
 	RunAsOwner bool
+	// PasswordNotRequired is NOT pg_subscription.subpasswordrequired (WITH
+	// (password_required = false)), so the zero value is PG's default. Only a
+	// superuser may create or change such a subscription. M0149-0116.
+	PasswordNotRequired bool
 	// DisableOnErr is pg_subscription.subdisableonerr (WITH
 	// (disable_on_error = true)): an error in the subscription's apply or
 	// table sync worker disables the subscription
@@ -754,6 +758,19 @@ func (p *PubSub) SetSubscriptionRunAsOwner(name string, on bool, dbOid ...uint32
 		return ErrSubscriptionNotFound
 	}
 	sub.RunAsOwner = on
+	return nil
+}
+
+// SetSubscriptionPasswordRequired sets pg_subscription.subpasswordrequired.
+// M0149-0116.
+func (p *PubSub) SetSubscriptionPasswordRequired(name string, on bool, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.PasswordNotRequired = !on
 	return nil
 }
 

@@ -246,6 +246,9 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 	if err := checkUtilityReadOnly(o.ctx, o.plan.Stmt, DDLCommandTag(o.plan.Stmt)); err != nil {
 		return nil, err
 	}
+	if err := o.checkCurrentRoleExists(); err != nil {
+		return nil, err
+	}
 	if err := o.checkCreationNamespace(); err != nil {
 		return nil, err
 	}
@@ -1252,6 +1255,23 @@ func (o *ddlOp) currentDDLOwnerOID() uint32 {
 	return 10
 }
 
+// checkCurrentRoleExists refuses DDL from a session whose role was dropped
+// under it. PG fails when it records the owner (shdepLockAndCheckObject, "role
+// %u was concurrently dropped"); without this currentDDLOwnerOID's fallback
+// would create the object as the bootstrap superuser's. M0149-0116.
+func (o *ddlOp) checkCurrentRoleExists() error {
+	role := o.ctx.ActingRole()
+	if role == "" {
+		return nil
+	}
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		if _, found := im.RoleOID(role); !found {
+			return &ExecError{Code: "42704", Message: fmt.Sprintf("role %q was concurrently dropped", role)}
+		}
+	}
+	return nil
+}
+
 // currentDDLOwnerName is currentDDLOwnerOID's name-string sibling, for call
 // sites that store a role NAME rather than an OID (e.g. catalog.UserMapping's
 // UmUser). Resolves to the session's effective role (o.ctx.EffectiveUserName,
@@ -1599,6 +1619,9 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 	if err != nil {
 		return err
 	}
+	if err := o.checkCreateSubscriptionPermission(opts); err != nil {
+		return err
+	}
 	subDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	// subscriptioncmds.c:623 — the duplicate-name check precedes the conninfo
 	// and publication checks, and names the subscription (goopg's registry
@@ -1618,6 +1641,11 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 	}
 	if err := checkConninfoSyntax(s.Conninfo, s.Pos()); err != nil {
 		return err
+	}
+	if opts.passwordRequired && !o.currentRoleIsSuperuser() {
+		if err := checkConninfoPassword(s.Conninfo); err != nil {
+			return err
+		}
 	}
 	if err := checkDuplicatesInPublist(s.Publications, s.Pos()); err != nil {
 		return err
@@ -1690,6 +1718,12 @@ func (o *ddlOp) execCreateSubscription(s *parser.CreateSubscriptionStmt) error {
 		// WITH (run_as_owner = true): subrunasowner. M0149-0058a.
 		if rerr := o.ctx.PubSub.SetSubscriptionRunAsOwner(s.Name, true, subDBOid); rerr == nil {
 			sub.RunAsOwner = true
+		}
+	}
+	if !opts.passwordRequired {
+		// WITH (password_required = false): subpasswordrequired. M0149-0116.
+		if perr := o.ctx.PubSub.SetSubscriptionPasswordRequired(s.Name, false, subDBOid); perr == nil {
+			sub.PasswordNotRequired = true
 		}
 	}
 	if opts.disableOnErr {
@@ -1846,6 +1880,9 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 			return nil
 		}
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription \"%s\" does not exist", s.Name)}
+	}
+	if err := o.checkSubscriptionOwner(sub); err != nil {
+		return err
 	}
 	dropOID := sub.OID
 	// DropSubscription's order: the subscription goes away, its workers stop
@@ -2403,6 +2440,16 @@ func (o *ddlOp) execAlterSubscriptionOwner(s *parser.AlterSubscriptionOwnerStmt)
 	if err != nil {
 		return err
 	}
+	sub, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid)
+	if !ok {
+		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription \"%s\" does not exist", s.Name)}
+	}
+	if subscriptionOwnerOID(sub) == ownerOID {
+		return nil
+	}
+	if err := o.checkSubscriptionOwnerChange(sub, ownerOID); err != nil {
+		return err
+	}
 	if serr := o.ctx.PubSub.SetSubscriptionOwner(s.Name, ownerOID, subDBOid); serr != nil {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: serr.Error()}
 	}
@@ -2411,6 +2458,9 @@ func (o *ddlOp) execAlterSubscriptionOwner(s *parser.AlterSubscriptionOwnerStmt)
 		if err := syncSubscriptionRow(o.ctx, sub.OID, sub); err != nil {
 			return fmt.Errorf("pg_subscription heap write: %w", err)
 		}
+	}
+	if o.ctx.OnSubscriptionChange != nil {
+		o.ctx.OnSubscriptionChange() // LogicalRepWorkersWakeupAtCommit
 	}
 	return nil
 }
@@ -2434,6 +2484,9 @@ func (o *ddlOp) execAlterSubscriptionEnable(s *parser.AlterSubscriptionEnableStm
 	if !ok {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription %q does not exist", s.Name)}
 	}
+	if err := o.checkSubscriptionAlter(sub); err != nil {
+		return err
+	}
 	// subscriptioncmds.c:1344-1348.
 	if s.Enabled && sub.SlotName == "" {
 		return &ExecError{Code: "55000", Pos: s.Pos(), Message: "cannot enable subscription that does not have a slot name"}
@@ -2454,23 +2507,105 @@ func (o *ddlOp) execAlterSubscriptionEnable(s *parser.AlterSubscriptionEnableStm
 }
 
 // checkSubscriptionOwner is object_ownercheck on a subscription: the current
-// role must be a superuser or have the privileges of its owner. RENAME TO
-// and CONNECTION use it; the other ALTER SUBSCRIPTION commands and DROP do
-// not check yet (M0149-0116). M0149-0080e.
+// role must be a superuser or have the privileges of its owner. DROP uses it
+// as it is; every ALTER goes through one of the functions below. M0149-0080e,
+// M0149-0116.
 func (o *ddlOp) checkSubscriptionOwner(sub *catalog.Subscription) error {
 	im, ok := underlyingInMemory(o.ctx.Catalog)
 	if !ok {
 		return nil // no role catalog (embedded use)
 	}
-	owner := sub.Owner
-	if owner == 0 {
-		owner = catalog.BootstrapSuperuserOID
-	}
 	// HasPrivsOfRole is true for a superuser.
-	if !im.HasPrivsOfRole(o.currentDDLOwnerOID(), owner) {
+	if !im.HasPrivsOfRole(currentRoleOID(im, o.ctx), subscriptionOwnerOID(sub)) {
 		return &ExecError{Code: "42501", Message: fmt.Sprintf("must be owner of subscription %s", sub.Name)}
 	}
 	return nil
+}
+
+// subscriptionOwnerOID is pg_subscription.subowner.
+func subscriptionOwnerOID(sub *catalog.Subscription) uint32 {
+	if sub.Owner == 0 {
+		return catalog.BootstrapSuperuserOID
+	}
+	return sub.Owner
+}
+
+// currentRoleIsSuperuser is superuser(). Without a role catalog (embedded use)
+// nothing is checked.
+func (o *ddlOp) currentRoleIsSuperuser() bool {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	return !ok || im.IsSuperuser(currentRoleOID(im, o.ctx))
+}
+
+// errPasswordNotRequired is the error for a non-superuser that creates or
+// modifies a subscription with password_required = false.
+func errPasswordNotRequired() error {
+	return &ExecError{Code: "42501", Message: "password_required=false is superuser-only",
+		Hint: "Subscriptions with the password_required option set to false may only be created or modified by the superuser."}
+}
+
+// checkSubscriptionAlter is AlterSubscription's permission check: the caller
+// must own the subscription, and only a superuser may modify one with
+// password_required = false. M0149-0116.
+func (o *ddlOp) checkSubscriptionAlter(sub *catalog.Subscription) error {
+	if err := o.checkSubscriptionOwner(sub); err != nil {
+		return err
+	}
+	if sub.PasswordNotRequired && !o.currentRoleIsSuperuser() {
+		return errPasswordNotRequired()
+	}
+	return nil
+}
+
+// checkDatabaseCreate is object_aclcheck(current database, ACL_CREATE).
+func (o *ddlOp) checkDatabaseCreate(im *catalog.InMemory, role uint32) error {
+	if !im.IsSuperuser(role) && !databasePrivHeld(im, role, o.ctx.CurrentDatabase, []privWant{{letter: 'C'}}) {
+		return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for database %s", o.ctx.CurrentDatabase)}
+	}
+	return nil
+}
+
+// rolePgCreateSubscription is ROLE_PG_CREATE_SUBSCRIPTION.
+const rolePgCreateSubscription = 6304
+
+// checkCreateSubscriptionPermission is CreateSubscription's permission check:
+// the privileges of pg_create_subscription, CREATE on the database, and a
+// superuser for password_required = false. M0149-0116.
+func (o *ddlOp) checkCreateSubscriptionPermission(opts *subOpts) error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	role := currentRoleOID(im, o.ctx)
+	if !im.HasPrivsOfRole(role, rolePgCreateSubscription) {
+		return &ExecError{Code: "42501", Message: "permission denied to create subscription",
+			Detail: "Only roles with privileges of the \"pg_create_subscription\" role may create subscriptions."}
+	}
+	if err := o.checkDatabaseCreate(im, role); err != nil {
+		return err
+	}
+	if !opts.passwordRequired && !im.IsSuperuser(role) {
+		return errPasswordNotRequired()
+	}
+	return nil
+}
+
+// checkSubscriptionOwnerChange is AlterSubscriptionOwner_internal's permission
+// check: everything ALTER needs, plus SET ROLE to the new owner and CREATE on
+// the database. M0149-0116.
+func (o *ddlOp) checkSubscriptionOwnerChange(sub *catalog.Subscription, newOwner uint32) error {
+	if err := o.checkSubscriptionAlter(sub); err != nil {
+		return err
+	}
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	role := currentRoleOID(im, o.ctx)
+	if !im.MemberCanSetRole(role, newOwner) {
+		return &ExecError{Code: "42501", Message: fmt.Sprintf("must be able to SET ROLE %q", im.RoleNameForOID(newOwner))}
+	}
+	return o.checkDatabaseCreate(im, role)
 }
 
 // checkSubscriptionRenamePermission is AlterObjectRename_internal's
@@ -2485,11 +2620,7 @@ func (o *ddlOp) checkSubscriptionRenamePermission(sub *catalog.Subscription) err
 	if !ok {
 		return nil
 	}
-	role := o.currentDDLOwnerOID()
-	if !im.IsSuperuser(role) && !databasePrivHeld(im, role, o.ctx.CurrentDatabase, []privWant{{letter: 'C'}}) {
-		return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for database %s", o.ctx.CurrentDatabase)}
-	}
-	return nil
+	return o.checkDatabaseCreate(im, currentRoleOID(im, o.ctx))
 }
 
 // execAlterSubscriptionRename handles ALTER SUBSCRIPTION name RENAME TO
@@ -2541,11 +2672,17 @@ func (o *ddlOp) execAlterSubscriptionConnection(s *parser.AlterSubscriptionConne
 	if !ok {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription %q does not exist", s.Name)}
 	}
-	if err := o.checkSubscriptionOwner(sub); err != nil {
+	if err := o.checkSubscriptionAlter(sub); err != nil {
 		return err
 	}
 	if err := checkConninfoSyntax(s.Conninfo, s.Pos()); err != nil {
 		return err
+	}
+	// walrcv_check_conninfo(conninfo, sub->passwordrequired && !sub->ownersuperuser).
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && !sub.PasswordNotRequired && !im.IsSuperuser(subscriptionOwnerOID(sub)) {
+		if err := checkConninfoPassword(s.Conninfo); err != nil {
+			return err
+		}
 	}
 	if err := o.ctx.PubSub.SetSubscriptionConninfo(s.Name, s.Conninfo, subDBOid); err != nil {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: err.Error()}
@@ -2573,8 +2710,12 @@ func (o *ddlOp) execAlterSubscriptionSkip(s *parser.AlterSubscriptionSkipStmt) e
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER SUBSCRIPTION requires PubSub registry in Context"}
 	}
 	subDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	if _, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); !ok {
+	skipSub, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid)
+	if !ok {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription %q does not exist", s.Name)}
+	}
+	if err := o.checkSubscriptionAlter(skipSub); err != nil {
+		return err
 	}
 	var lsn uint64
 	found := false
@@ -2630,12 +2771,37 @@ func (o *ddlOp) execAlterSubscriptionSet(s *parser.AlterSubscriptionSetStmt) err
 	if !ok {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription %q does not exist", s.Name)}
 	}
+	if err := o.checkSubscriptionAlter(sub); err != nil {
+		return err
+	}
 	slotName, slotSet, err := parseAlterSubscriptionSetOptions(s.Options, s.Pos())
 	if err != nil {
 		return err
 	}
+	passwordRequired := true
+	if v, ok := s.Options["password_required"]; ok {
+		// Checked before any option is written: PG's one tuple update
+		// either happens or does not. The value was validated above.
+		if passwordRequired, err = defGetSubscriptionBoolean("password_required", v, s.Pos()); err != nil {
+			return err
+		}
+		if !passwordRequired && !o.currentRoleIsSuperuser() {
+			return errPasswordNotRequired()
+		}
+	}
 	if err := o.alterSubscriptionTwoPhaseFailover(s, sub, subDBOid, slotSet); err != nil {
 		return err
+	}
+	if _, ok := s.Options["password_required"]; ok {
+		// subpasswordrequired (SUBOPT_PASSWORD_REQUIRED). M0149-0116.
+		if serr := o.ctx.PubSub.SetSubscriptionPasswordRequired(s.Name, passwordRequired, subDBOid); serr != nil {
+			return &ExecError{Code: "42704", Pos: s.Pos(), Message: serr.Error()}
+		}
+		if cur, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid); ok {
+			if herr := syncSubscriptionRow(o.ctx, cur.OID, cur); herr != nil {
+				return fmt.Errorf("pg_subscription heap write: %w", herr)
+			}
+		}
 	}
 	if v, ok := s.Options["disable_on_error"]; ok {
 		// subdisableonerr (SUBOPT_DISABLE_ON_ERR): read by the workers
@@ -2781,6 +2947,9 @@ func (o *ddlOp) execAlterSubscriptionPublications(s *parser.AlterSubscriptionPub
 	sub, ok := o.ctx.PubSub.LookupSubscription(s.Name, subDBOid)
 	if !ok {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("subscription %q does not exist", s.Name)}
+	}
+	if err := o.checkSubscriptionAlter(sub); err != nil {
+		return err
 	}
 	if s.Action == "refresh" {
 		return o.execAlterSubscriptionRefresh(s, sub, subDBOid)

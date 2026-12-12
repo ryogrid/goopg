@@ -3,6 +3,7 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 )
@@ -476,8 +477,7 @@ var conninfoURIPrefixes = []string{"postgresql://", "postgres://"}
 // The URI form is dispatched separately upstream (parse_connection_string →
 // conninfo_uri_parse) and is accepted unvalidated here — ledgered.
 //
-// The `must_use_password` half of libpqrcv_check_conninfo is NOT ported:
-// goopg does not model password_required. Also ledgered.
+// Its must_use_password half is checkConninfoPassword.
 func checkConninfoSyntax(conninfo string, pos int) error {
 	for _, p := range conninfoURIPrefixes {
 		if strings.HasPrefix(conninfo, p) {
@@ -490,6 +490,36 @@ func checkConninfoSyntax(conninfo string, pos int) error {
 			Pos:     pos,
 			Message: "invalid connection string syntax: " + err.Error(),
 		}
+	}
+	return nil
+}
+
+// checkConninfoPassword is libpqrcv_check_conninfo's must_use_password half: a
+// non-superuser's subscription must carry its own password, or the server
+// would lend it its own credentials. The other half, that the publisher really
+// asked for the password (libpqrcv_connect), is ledgered. M0149-0116.
+func checkConninfoPassword(conninfo string) error {
+	password := ""
+	isURI := false
+	for _, p := range conninfoURIPrefixes {
+		isURI = isURI || strings.HasPrefix(conninfo, p)
+	}
+	if isURI {
+		if u, err := url.Parse(conninfo); err == nil {
+			if u.User != nil {
+				password, _ = u.User.Password()
+			}
+			if q := u.Query().Get("password"); q != "" {
+				password = q
+			}
+		}
+	} else if opts, err := ParseConninfo(conninfo); err == nil {
+		password = opts["password"]
+	}
+	if password == "" {
+		// ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED.
+		return &ExecError{Code: "2F003", Message: "password is required",
+			Detail: "Non-superusers must provide a password in the connection string."}
 	}
 	return nil
 }

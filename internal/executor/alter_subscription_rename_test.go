@@ -176,8 +176,8 @@ func TestAlterSubscriptionRenamePermission(t *testing.T) {
 	if sub, _ := ctx.PubSub.LookupSubscription("s"); sub.Conninfo != "host=h" {
 		t.Errorf("a refused CONNECTION changed the conninfo to %q", sub.Conninfo)
 	}
-	allowed("sub_owner", "ALTER SUBSCRIPTION s CONNECTION 'host=h2'")
-	allowed("sub_member", "ALTER SUBSCRIPTION s CONNECTION 'host=h3'")
+	allowed("sub_owner", "ALTER SUBSCRIPTION s CONNECTION 'host=h2 password=x'")
+	allowed("sub_member", "ALTER SUBSCRIPTION s CONNECTION 'host=h3 password=x'")
 
 	dbOid, _ := im.ResolveDatabaseOid("postgres")
 	im.GrantTablePrivilege(dbOid, "sub_owner", "CREATE")

@@ -169,8 +169,14 @@ func TestCreateSubscriptionOwnerTracksEffectiveRole(t *testing.T) {
 		t.Fatal("sub_owner not registered")
 	}
 
+	// What CREATE SUBSCRIPTION asks of a non-superuser (M0149-0116).
+	im.GrantRoleMembership(rolePgCreateSubscription, roleOID, catalog.BootstrapSuperuserOID, nil, nil, nil)
+	ctx.CurrentDatabase = "postgres"
+	dbOid, _ := im.ResolveDatabaseOid("postgres")
+	im.GrantTablePrivilege(dbOid, "sub_owner", "CREATE")
+
 	ctx.NonSuperuserRole = "sub_owner"
-	sql := "CREATE SUBSCRIPTION s CONNECTION 'host=remote dbname=app' PUBLICATION p1 WITH (enabled = false)"
+	sql := "CREATE SUBSCRIPTION s CONNECTION 'host=remote dbname=app password=x' PUBLICATION p1 WITH (enabled = false)"
 	if err := runDDL(t, ctx, sql); err != nil {
 		t.Fatalf("runDDL: %v", err)
 	}
