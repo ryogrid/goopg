@@ -426,7 +426,7 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal 
 			{Name: "datoid", Type: catalog.Type{Name: "oid"}},
 			{Name: "database", Type: catalog.Type{Name: "text"}},
 			{Name: "temporary", Type: catalog.Type{Name: "bool"}}, // M0149-0038: PG types it bool
-			{Name: "active", Type: catalog.Type{Name: "text"}},
+			{Name: "active", Type: catalog.Type{Name: "bool"}}, // PG types it bool (M0149-0072f)
 			{Name: "active_pid", Type: catalog.Type{Name: "int4"}},
 			{Name: "xmin", Type: catalog.Type{Name: "text"}},
 			{Name: "catalog_xmin", Type: catalog.Type{Name: "text"}},
@@ -434,7 +434,7 @@ func registerReplicationSlotsView(cat *catalog.InMemory, slots *xlog.Slots, wal 
 			{Name: "confirmed_flush_lsn", Type: catalog.Type{Name: "text"}},
 			{Name: "wal_status", Type: catalog.Type{Name: "text"}},
 			{Name: "safe_wal_size", Type: catalog.Type{Name: "int8"}},
-			{Name: "two_phase", Type: catalog.Type{Name: "text"}},
+			{Name: "two_phase", Type: catalog.Type{Name: "bool"}}, // PG types it bool: 040 polls `two_phase AND ...` (M0149-0072f)
 			{Name: "two_phase_at", Type: catalog.Type{Name: "text"}},
 			// inactive_since (PG 17+): when the slot was last released;
 			// NULL while it is in use. M0149-0078d.

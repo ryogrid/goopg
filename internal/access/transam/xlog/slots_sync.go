@@ -1,6 +1,9 @@
 package xlog
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // Slot primitives for failover slots and the standby's slot sync worker
 // (slotsync.c). M0149-0038.
@@ -106,4 +109,20 @@ func (s *Slots) minRestartLSNLocked() uint64 {
 		}
 	}
 	return m
+}
+
+// UpdateSyncedSlotsInactiveSince is update_synced_slots_inactive_since
+// (slotsync.c), run at promotion from ShutDownSlotSync: every synced slot
+// gets the same inactive_since, now, so a promoted standby does not show its
+// synced slots as idle since their last synchronization. Whoever acquires a
+// slot later resets it. inactive_since is not persisted (ReplicationSlot, not
+// its data). M0149-0072f.
+func (s *Slots) UpdateSyncedSlotsInactiveSince(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, slot := range s.m {
+		if slot.Synced && slot.ActivePID == 0 {
+			slot.InactiveSince = now
+		}
+	}
 }

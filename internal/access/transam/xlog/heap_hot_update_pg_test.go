@@ -24,7 +24,7 @@ func TestApplyRecordReplaysPGHeapHotUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, oldBytes, false)
+	insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, oldBytes, true)
 	if err != nil {
 		t.Fatal(err)
 	}

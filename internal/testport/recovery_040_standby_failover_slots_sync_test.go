@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -12,27 +11,27 @@ import (
 // TestPort_Recovery040StandbyFailoverSlotsSync ports
 // postgres/src/test/recovery/t/040_standby_failover_slots_sync.pl
 // (M0149-0072): failover logical slots synchronized to a standby and used
-// after promotion. The owner split the port by section (0072a..0072f).
-//
-// Ported so far:
+// after promotion. The owner split the port by section (0072a..0072f):
 //   - 0072a (lines 11-107): CREATE SUBSCRIPTION ... (failover = true) sets
 //     the publisher slot's failover flag; ALTER SUBSCRIPTION ... SET
 //     (failover) toggles it; an enabled subscription refuses the change.
 //   - 0072b (lines 108-211): pg_sync_replication_slots() refuses a
 //     non-standby; pgoutput and test_decoding failover slots sync to a
 //     standby, flagged synced, with the synced slot's own inactive_since.
+//   - 0072c (lines 212-388): synced-slot drop and re-create, protections,
+//     dbname and cascading-standby refusals.
+//   - 0072d (lines 389-595): snapbuild sync, malicious search_path, slot sync
+//     worker GUC restart, confirmed_flush_lsn via the worker.
+//   - 0072e (lines 596-838): synchronized_standby_slots waits.
+//   - 0072f (lines 839-969): two_phase sync, promotion, retained synced
+//     slots, the prepared transaction and the subscriber switchover.
 //
 // Pairings: all-goopg, a PG 18.3 publisher with a goopg subscriber, a goopg
 // publisher with a PG 18.3 subscriber, and all-PG 18.3 as the port's own
 // reference. PG nodes use the test-module toolchain (test_decoding).
-//
-// Gated by GOOPG_TAP_040=1 until it passes (M0149-0072).
 func TestPort_Recovery040StandbyFailoverSlotsSync(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_040") == "" {
-		t.Skip("040 port is not passing yet (M0149-0072); set GOOPG_TAP_040=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)
@@ -163,15 +162,16 @@ func run040(t *testing.T, publisher, subscriber1 *tapnode.Node, fromBackup func(
 		"SELECT '"+inactiveSinceOnPrimary+"'::timestamptz < '"+inactiveSinceOnStandby+"'::timestamptz;"),
 		"t", "synchronized slot has got its own inactive_since")
 
-	run040SectionC(t, primary, standby1, fromBackup)
+	inactiveSinceOnPrimary = run040SectionC(t, primary, standby1, fromBackup)
 	run040SectionD(t, primary, standby1, subscriber1, publisherConnstr)
 	run040SectionE(t, primary, standby1, subscriber1, publisherConnstr, fromBackup, newSubscriber)
+	run040SectionF(t, primary, standby1, subscriber1, inactiveSinceOnPrimary)
 }
 
 // run040SectionC is 040 lines 212-388 (M0149-0072c): synced-slot drop and
 // invalidated re-create, the synced-slot protections, and the dbname and
 // cascading-standby checks of pg_sync_replication_slots().
-func run040SectionC(t *testing.T, primary, standby1 *tapnode.Node, fromBackup func(name string, root *tapnode.Node, bkp string) *tapnode.Node) {
+func run040SectionC(t *testing.T, primary, standby1 *tapnode.Node, fromBackup func(name string, root *tapnode.Node, bkp string) *tapnode.Node) (inactiveSinceOnPrimary string) {
 	is := func(got, want, name string) {
 		t.Helper()
 		if got != want {
@@ -209,7 +209,7 @@ func run040SectionC(t *testing.T, primary, standby1 *tapnode.Node, fromBackup fu
 	slotCreationTimeOnPrimary := primary.SafePSQL("postgres", "SELECT current_timestamp;")
 	primary.SafePSQL("postgres", `SELECT pg_drop_replication_slot('lsub1_slot');
 SELECT pg_create_logical_replication_slot('lsub1_slot', 'pgoutput', false, false, true);`)
-	validateSlotInactiveSince(t, primary, "lsub1_slot", slotCreationTimeOnPrimary)
+	inactiveSinceOnPrimary = validateSlotInactiveSince(t, primary, "lsub1_slot", slotCreationTimeOnPrimary)
 	waitForReplayOf(t, primary, standby1)
 
 	logOffset := standby1.LogSize()
@@ -256,6 +256,7 @@ SELECT pg_create_logical_replication_slot('lsub1_slot', 'pgoutput', false, false
 	errLike(stderr, `ERROR:  cannot synchronize replication slots from a standby server`,
 		"cannot sync slots to a cascading standby server")
 	cascading.Stop(tapnode.StopFast)
+	return inactiveSinceOnPrimary
 }
 
 // validateSlotInactiveSince is Cluster.pm's validate_slot_inactive_since:
@@ -464,4 +465,63 @@ CREATE SUBSCRIPTION regress_mysub2 CONNECTION '`+publisherConnstr+`' PUBLICATION
 		"subscriber1 gets data from primary after standby1 is removed from the synchronized_standby_slots list")
 	primary.AppendConf("synchronized_standby_slots = 'sb1_slot'")
 	primary.Reload()
+}
+
+// run040SectionF is 040 lines 839-969 (M0149-0072f): a subscription's
+// two_phase setting is synced to the standby; the standby is promoted, keeps
+// its synced slots with a fresh inactive_since, and serves the subscriber,
+// which receives the transaction prepared before the failover; the synced
+// snap_test_slot can be decoded on the new primary.
+func run040SectionF(t *testing.T, primary, standby1, subscriber1 *tapnode.Node, inactiveSinceOnPrimary string) {
+	is := func(got, want, name string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("not ok: %s: got %q, want %q", name, got, want)
+		}
+	}
+	standby1.Start()
+	primary.SafePSQL("postgres", `BEGIN;
+INSERT INTO tab_int values(0);
+PREPARE TRANSACTION 'test_twophase_slotsync';`)
+	waitForReplayOf(t, primary, standby1)
+	waitForAppCatchup(t, primary, "regress_mysub1")
+	subscriber1.SafePSQL("postgres", "ALTER SUBSCRIPTION regress_mysub1 DISABLE")
+	if !primary.PollQueryUntil("postgres",
+		"SELECT COUNT(*) FROM pg_catalog.pg_replication_slots WHERE slot_name = 'lsub1_slot' AND active='f'", "1") {
+		t.Fatalf("lsub1_slot never became inactive")
+	}
+	subscriber1.SafePSQL("postgres", `ALTER SUBSCRIPTION regress_mysub1 SET (two_phase = true);
+ALTER SUBSCRIPTION regress_mysub1 ENABLE;`)
+	waitForAppCatchup(t, primary, "regress_mysub1")
+	twoPhaseAt := primary.SafePSQL("postgres", "SELECT two_phase_at from pg_replication_slots WHERE slot_name = 'lsub1_slot';")
+	if !standby1.PollQueryUntil("postgres",
+		"SELECT two_phase AND '"+twoPhaseAt+"' = two_phase_at from pg_replication_slots WHERE slot_name = 'lsub1_slot' AND synced AND NOT temporary;", "t") {
+		const q = "SELECT two_phase, two_phase_at, restart_lsn, confirmed_flush_lsn, catalog_xmin, synced, temporary, invalidation_reason FROM pg_replication_slots WHERE slot_name = 'lsub1_slot'"
+		p, _, _ := primary.PSQLExit("postgres", q)
+		sb, _, _ := standby1.PSQLExit("postgres", q)
+		t.Errorf("not ok: two_phase setting of slot lsub1_slot synced to standby (two_phase_at %q); primary: %q; standby: %q", twoPhaseAt, p, sb)
+	}
+	is(subscriber1.SafePSQL("postgres", "SELECT count(*) = 0 FROM pg_prepared_xacts;"), "t",
+		"the prepared transaction is not replicated to the subscriber")
+
+	// Promote the standby1 to primary.
+	waitForReplayOf(t, primary, standby1)
+	promotionTimeOnPrimary := standby1.SafePSQL("postgres", "SELECT current_timestamp;")
+	standby1.Promote()
+	inactiveSinceOnNewPrimary := validateSlotInactiveSince(t, standby1, "lsub1_slot", promotionTimeOnPrimary)
+	is(standby1.SafePSQL("postgres", "SELECT '"+inactiveSinceOnNewPrimary+"'::timestamptz > '"+inactiveSinceOnPrimary+"'::timestamptz"), "t",
+		"synchronized slot has got its own inactive_since on the new primary after promotion")
+	subscriber1.SafePSQL("postgres", "ALTER SUBSCRIPTION regress_mysub1 CONNECTION '"+standby1.ConnStr()+"';")
+	is(standby1.SafePSQL("postgres",
+		"SELECT count(*) = 2 FROM pg_replication_slots WHERE slot_name IN ('lsub1_slot', 'snap_test_slot') AND synced AND NOT temporary;"),
+		"t", "synced slot retained on the new primary")
+	standby1.SafePSQL("postgres", "COMMIT PREPARED 'test_twophase_slotsync';")
+	waitForAppCatchup(t, standby1, "regress_mysub1")
+	is(subscriber1.SafePSQL("postgres", "SELECT count(*) FROM tab_int;"), "11", "prepared data replicated from the new primary")
+	standby1.SafePSQL("postgres", "INSERT INTO tab_int SELECT generate_series(11, 20);")
+	waitForAppCatchup(t, standby1, "regress_mysub1")
+	is(subscriber1.SafePSQL("postgres", "SELECT count(*) FROM tab_int;"), "21", "data replicated from the new primary")
+	is(standby1.SafePSQL("postgres",
+		"SELECT count(*) FROM pg_logical_slot_get_changes('snap_test_slot', NULL, NULL) WHERE data ~ 'message*';"),
+		"1", "data can be consumed using snap_test_slot")
 }

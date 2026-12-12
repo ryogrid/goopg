@@ -84,12 +84,35 @@ with a PG 18.3 subscriber, and all-PG 18.3 as the port's own reference. PG nodes
   - `SQLSlotAdvance`: `WaitForStandbyConfirmation(moveto)`, from `LogicalSlotAdvanceAndCheckSnapState`.
 - **Movement.** Section e passes in 4/4 pairings.
 
+## 0072f (2026-12-12): two_phase sync, promotion, switchover
+
+- **Crash replay past a later TRUNCATE.**
+  - Standby1 restarts after section e. Its crash replay from the last restartpoint crosses inserts into `tab_int`,
+    which the primary TRUNCATEd (in place, to 0 blocks) before the standby stopped.
+  - `redoHeapPageForBlock` zero-extended the relation and handed the insert an empty page. The start then failed with
+    "slot 11 out of range [1,1]".
+  - In PG, a heap insert or multi-insert without `XLOG_HEAP_INIT_PAGE` reads its page with RBM_NORMAL. A block past
+    EOF is then `BLK_NOTFOUND` and the redo is skipped (`XLogReadBufferExtended`).
+  - The new `redoInsertBlockNotFound` gates both routines that way. Heap update still extends, because goopg's
+    update emitter never sets INIT. goopg also keeps no invalid-page table. Both deviations are in the ledger.
+- **`pg_replication_slots` typing.** `two_phase` and `active` are now `bool`, as in PG. The `two_phase AND ...` poll
+  used to fail with "operator AND requires boolean operands".
+- **inactive_since at promotion.** `runPromote` calls `Slots.UpdateSyncedSlotsInactiveSince` once the receiver
+  context has ended. That context also stops the slot sync launcher, so this is PG's `ShutDownSlotSync` →
+  `update_synced_slots_inactive_since`.
+- **Already worked.** `two_phase` and `two_phase_at` reach the standby. The promoted standby keeps both synced slots,
+  serves the subscriber switched to it, and replicates the prepared transaction once it is committed there.
+  `snap_test_slot` decodes the logical message.
+- **Movement.** The whole port passes in 4/4 pairings. 040 is promoted to port/yes.
+
 ## Not yet
 
 - **Concurrent synchronization.** `pg_sync_replication_slots()` does not refuse to run while the slot sync worker is
   active. PG raises "cannot synchronize replication slots concurrently" (`SyncReplicationSlots` / `SlotSyncCtx`).
-- **Section f** (slot sync, synced-slot lifecycle, the slot sync worker, `synchronized_standby_slots`, promotion
-  and switchover) are 0072b..f.
+- **Replay deviations.** goopg's heap update emitter never sets `XLOG_HEAP_INIT_PAGE`, so update redo still
+  extends past EOF. No invalid-page table is kept. Both are in the ledger.
+- **Nearby, filed.** M0149-0140: `now()` is typed timestamp. M0149-0141: the `twophase` argument of
+  `pg_create_logical_replication_slot` is ignored.
 - **two_phase at creation.** goopg still enables two_phase on a new subscription's slot with a follow-up
   `ALTER_REPLICATION_SLOT`, where `libpqrcv_create_slot` passes `TWO_PHASE` in the same `CREATE_REPLICATION_SLOT`
   (M0149-0068b's design).

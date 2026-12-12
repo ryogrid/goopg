@@ -18153,12 +18153,13 @@ verify each at HEAD when the task starts.
     - Tests: TestApplyWorkerSkipTransaction, TestConflictKeyExistsDetailOrigins, TestAlterSubscriptionSkipAndDisableOnError, TestParseAlterSubscriptionSkip.
   - 2026\-11\-30: stability evidence added after the close: 3/3 consecutive runs on all three pairings at 1d9fec30b.
   Movement: yes — tap 029 all three pairings PASS \(un\-gated\); regress subscription 162→121
-- [ ] **M0149-0072 — port recovery/t/040_standby_failover_slots_sync.pl**
+- [x] **M0149-0072 — port recovery/t/040_standby_failover_slots_sync.pl**
   Kind: impl
   Parent: none
   - 2026-12-10 owner split: 0035a and the slot sync worker landed; the port
     is split into 0072a..0072f by test section. The parent returns for its
     close-out run once all children are `[x]`.
+  - 2026\-12\-12 \(closed\): all six sections pass in 4/4 pairings, with two runs of the full port\. 040 is promoted to port/yes and the GOOPG\_TAP\_040 gate is removed\.
   Upstream: `postgres/src/test/recovery/t/040_standby_failover_slots_sync.pl` — failover slots synced to a standby and used after promotion.
   Likely prerequisites \(verify at start\): `failover` slots + `ALTER_REPLICATION_SLOT`, slotsync worker \(`sync_replication_slots`, `synchronized_standby_slots`\), `pg_sync_replication_slots()`, subscriber switching to the promoted standby. PG side: mixed runs use the PG 18.3 test-module toolchain \(`tmp/pg183-inj/`\) built by the one-time child under M0149-0034.
 - [x] **M0149-0072a — failover slot flag on subscription create/alter; enabled-subscription restriction**
@@ -18227,11 +18228,22 @@ verify each at HEAD when the task starts.
       - `SQLSlotAdvance` \(WaitForStandbyConfirmation\(moveto\)\)\.
     - Unit test: `TestStandbySlotsHaveCaughtup`\.
   Movement: tap 040 section e: goopg\-publisher pairings FAIL → PASS \(4/4 pairings\)
-- [ ] **M0149-0072f — two_phase sync, promotion, synced-slot retention, prepared transaction and subscriber switchover**
+- [x] **M0149-0072f — two_phase sync, promotion, synced-slot retention, prepared transaction and subscriber switchover**
   Kind: impl
   Parent: M0149-0072
   Upstream: 040 lines 839-end: a subscription's two_phase setting is synced to the standby; the standby is promoted; the synced slot is retained on the new primary; the prepared transaction and the data reach the subscriber; the subscriber switches to the promoted standby.
   - Path-to-TAP: 040 promotion/switchover section ← two_phase sync, promotion and synced-slot retention, then the subscriber switchover (fixable code links; owner 2026-12-10).
+  - 2026\-12\-12 \(done\): three defects on the path, all fixed\.
+    - A restarted goopg standby could not replay its own WAL\. Crash replay from the restartpoint reached inserts into a table that was TRUNCATEd before the stop\.
+      - goopg extended the relation and failed with "PageInsertItemRawAt: slot 11 out of range \[1,1\]"\.
+      - heap insert and multi\-insert without XLOG\_HEAP\_INIT\_PAGE now treat a block past EOF as BLK\_NOTFOUND \(RBM\_NORMAL, XLogReadBufferExtended\)\.
+      - heap update keeps its extending read: goopg's update emitter never sets INIT \(ledger\)\.
+      - The xlog tests' first\-tuple seeds now carry INIT, as every real stream does\.
+    - `pg\_replication\_slots.two\_phase` and `active` were typed text\. The poll `two\_phase AND …` raised "operator AND requires boolean operands"\. Both are now bool\.
+    - Promotion did not stamp the synced slots' inactive\_since\. Fixed with update\_synced\_slots\_inactive\_since: `Slots.UpdateSyncedSlotsInactiveSince`, called by runPromote\.
+    - Unit tests: `TestReplayHeapInsertPastEOFWithoutInitIsSkipped`, `TestUpdateSyncedSlotsInactiveSince`\.
+    - Filed, nearby, not worked: M0149\-0140 \(now\(\) typed timestamp\) and M0149\-0141 \(the twophase argument of pg\_create\_logical\_replication\_slot ignored\)\.
+  Movement: tap 040 section f: goopg\-standby pairings FAIL → PASS \(4/4 pairings\); 040 promoted to port/yes
 - [ ] **M0149-0073 — port subscription/t/100_bugs.pl**
   Kind: impl
   Parent: none
@@ -19324,6 +19336,19 @@ verify each at HEAD when the task starts.
   - Seen on a fresh goopg cluster: `CREATE ROLE r1 LOGIN` twice reports CREATE ROLE both times, and so does a third from another database\. pg\_roles then shows one r1\.
   - PG 18\.3: CreateRole \(user\.c\) raises ERRCODE\_DUPLICATE\_OBJECT "role \"%s\" already exists"\.
   - Found when the 040 port wrongly created repl\_role twice: the PG pairings failed and the goopg pairings did not\. The port is fixed, so 040 no longer depends on this\.
+- [ ] **M0149-0140 — now\(\) and current\_timestamp are typed timestamp without time zone; PG types them timestamptz** \(filed 2026\-12\-12 from M0149\-0072f; nearby, not worked\)
+  Kind: impl
+  Movement: none — expression typing — no plan instrument
+  Parent: none
+  - Seen on a fresh goopg cluster: `SELECT pg\_typeof\(now\(\)\), pg\_typeof\(current\_timestamp\)` gives timestamp without time zone twice\.
+  - So `SELECT current\_timestamp` prints no UTC offset, while now\(\)::text does\.
+  - PG 18\.3: now\(\) returns timestamptz \(pg\_proc prorettype 1184\), and SQLValueFunction SVFOP\_CURRENT\_TIMESTAMP is timestamptz\.
+- [ ] **M0149-0141 — pg\_create\_logical\_replication\_slot ignores its twophase argument** \(filed 2026\-12\-12 from M0149\-0072f; nearby, not worked\)
+  Kind: impl
+  Movement: none — slot creation — no plan instrument
+  Parent: none
+  - Seen on a fresh goopg cluster: `pg\_create\_logical\_replication\_slot\('s2', 'test\_decoding', false, true, true\)` leaves two\_phase = f in pg\_replication\_slots\.
+  - PG 18\.3 \(slotfuncs.c create\_logical\_replication\_slot\) creates the slot with two\_phase on\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

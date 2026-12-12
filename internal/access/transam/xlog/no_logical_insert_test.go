@@ -23,7 +23,7 @@ func TestNoLogicalInsertIsNotDecoded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		framed, err := EncodeHeapInsertPG(rel, 0, 1, tuple, false)
+		framed, err := EncodeHeapInsertPG(rel, 0, 1, tuple, true)
 		if err != nil {
 			t.Fatal(err)
 		}

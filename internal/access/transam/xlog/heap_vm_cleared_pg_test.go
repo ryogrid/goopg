@@ -157,8 +157,8 @@ func TestHeapEncodersSetVMClearedFlags(t *testing.T) {
 		}
 		return dec.XLog.MainData[at]
 	}
-	ins, _ := EncodeHeapInsertPGVis(rel, 0, 1, tuple, false, true)
-	insPlain, _ := EncodeHeapInsertPG(rel, 0, 1, tuple, false)
+	ins, _ := EncodeHeapInsertPGVis(rel, 0, 1, tuple, true, true)
+	insPlain, _ := EncodeHeapInsertPG(rel, 0, 1, tuple, true)
 	del, _ := EncodeHeapDeletePGVis(rel, 0, 1, 71, nil, true)
 	hot, _ := EncodeHeapHotUpdatePGVis(rel, 0, 1, 2, 72, tuple, true)
 	upd, _ := EncodeHeapUpdatePGVis(rel, 0, 1, 3, 2, 73, tuple, true, true)

@@ -3535,6 +3535,11 @@ func replayDecodedXLogHeapInsert(mgr *storage.Manager, r Record, xlog *XLogDecod
 	if err != nil {
 		return err
 	}
+	if notFound, err := redoInsertBlockNotFound(mgr, block, xlog.Header.Info&xlogHeapInit != 0); err != nil {
+		return fmt.Errorf("wal: xlog heap-insert: %w", err)
+	} else if notFound {
+		return nil
+	}
 	page, skip, err := redoHeapPageForBlock(mgr, block, storage.LSN(r.EndLSN), xlog.Header.Info&xlogHeapInit != 0)
 	if err != nil {
 		return fmt.Errorf("wal: xlog heap-insert: %w", err)
@@ -3555,6 +3560,32 @@ func replayDecodedXLogHeapInsert(mgr *storage.Manager, r Record, xlog *XLogDecod
 	}
 	storage.MustHeader(page).SetLSN(storage.LSN(r.EndLSN))
 	return mgr.WriteBlock(block.Rel, block.Block, page)
+}
+
+// redoInsertBlockNotFound reports whether an insert-shaped record that does
+// not initialise its page targets a block past the end of the relation. Such
+// a record reads its page with RBM_NORMAL (heap_xlog_insert /
+// heap_xlog_multi_insert without XLOG_HEAP_INIT_PAGE → XLogReadBufferForRedo),
+// so the block is BLK_NOTFOUND and the redo does nothing
+// (XLogReadBufferExtended, xlogutils.c): the relation was truncated or dropped
+// later in the WAL, which makes the change moot. Extending instead handed the
+// insert an empty page — "slot 11 out of range [1,1]" — when a restarted
+// standby replayed, from its restartpoint, inserts into a table TRUNCATEd
+// before it stopped (recovery 040, M0149-0072f). As for the existing-page
+// skip, goopg records no invalid-page entry (ledger).
+//
+// heap update keeps the extending read: goopg's update emitter
+// (EncodeHeapUpdatePGVis) never sets XLOG_HEAP_INIT_PAGE, so a goopg
+// primary's update onto a new page would otherwise be lost (ledger).
+func redoInsertBlockNotFound(mgr *storage.Manager, block XLogBlockRef, init bool) (bool, error) {
+	if init || block.WillInit {
+		return false, nil
+	}
+	nblocks, err := mgr.NBlocks(block.Rel)
+	if err != nil {
+		return false, err
+	}
+	return block.Block >= nblocks, nil
 }
 
 // redoHeapPageForBlock acquires the heap page a PG-format redo routine is about
@@ -3727,6 +3758,11 @@ func replayDecodedXLogHeapMultiInsert(mgr *storage.Manager, r Record, xlog *XLog
 	tuples, err := decodeXLogMultiInsertTuples(block.Data, len(offsets))
 	if err != nil {
 		return err
+	}
+	if notFound, err := redoInsertBlockNotFound(mgr, block, isInit); err != nil {
+		return fmt.Errorf("wal: xlog heap-multi-insert: %w", err)
+	} else if notFound {
+		return nil
 	}
 	page, skip, err := redoHeapPageForBlock(mgr, block, storage.LSN(r.EndLSN), isInit)
 	if err != nil {

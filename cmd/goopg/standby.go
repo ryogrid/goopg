@@ -460,6 +460,12 @@ func (sc *standbyController) runPromote(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	// ShutDownSlotSync → update_synced_slots_inactive_since: the receiver
+	// context also ended the slot sync launcher; the synced slots now get the
+	// promotion time as their inactive_since. M0149-0072f.
+	if sc.rt.Slots != nil {
+		sc.rt.Slots.UpdateSyncedSlotsInactiveSince(time.Now())
+	}
 
 	if sc.rt.WAL == nil {
 		// Defensive: a runtime with no WAL writer means there's

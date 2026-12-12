@@ -24,7 +24,7 @@ func TestClassifyPGHeapInsertRoutesByXlXid(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	framed, err := EncodeHeapInsertPG(rel, 5, 1, tuple, false)
+	framed, err := EncodeHeapInsertPG(rel, 5, 1, tuple, true)
 	if err != nil {
 		t.Fatal(err)
 	}
