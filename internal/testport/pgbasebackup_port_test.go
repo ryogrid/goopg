@@ -1020,7 +1020,7 @@ func TestPort_PgReceivewal020(t *testing.T) {
 	for deadline := time.Now().Add(10 * time.Second); ; {
 		rows, err := c.Query(context.Background(),
 			"SELECT active FROM pg_replication_slots WHERE slot_name = '"+slotName+"'")
-		if err == nil && len(rows) == 1 && rows[0][0] == "f" {
+		if err == nil && len(rows) == 1 && rows[0][0] == "false" {
 			break
 		}
 		if time.Now().After(deadline) {
