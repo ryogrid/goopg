@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -12,9 +11,8 @@ import (
 
 // TestPort_Subscription100Bugs ports
 // postgres/src/test/subscription/t/100_bugs.pl to the M0149 contract: the
-// historical logical-replication regression cases, each a subtest of its
-// own (the .pl runs them in sequence on shared nodes; a subtest that fails
-// does not hide the ones after it):
+// historical logical-replication regression cases, each a subtest, run in
+// sequence on one publisher and one subscriber as the .pl does:
 //   - bug15114: index predicates calling an IMMUTABLE SQL function do not
 //     crash the publisher or the subscriber;
 //   - temp-unlogged: UPDATE on a temporary / unlogged table without a
@@ -55,23 +53,14 @@ func TestPort_Subscription100Bugs(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			runSubscription100Bugs(t, tc.name, tc.pub, tc.sub)
+			runSubscription100Bugs(t, tc.pub, tc.sub)
 		})
 	}
 }
 
-// subscription100Blocked names the sections each pairing still fails, with
-// the task that unblocks them; they are skipped unless GOOPG_TAP_100 is set.
-var subscription100Blocked = map[string]map[string]string{}
-
-func runSubscription100Bugs(t *testing.T, pairing string, newPub, newSub func(t *testing.T, name string) *tapnode.Node) {
+func runSubscription100Bugs(t *testing.T, newPub, newSub func(t *testing.T, name string) *tapnode.Node) {
 	section := func(name string, fn func(t *testing.T)) {
-		t.Run(name, func(t *testing.T) {
-			if why, ok := subscription100Blocked[name][pairing]; ok && os.Getenv("GOOPG_TAP_100") == "" {
-				t.Skip("blocked on " + why + "; set GOOPG_TAP_100=1 to run")
-			}
-			fn(t)
-		})
+		t.Run(name, fn)
 	}
 	logical := func(n *tapnode.Node) *tapnode.Node {
 		for _, l := range []string{"wal_level = logical", "max_wal_senders = 10", "max_replication_slots = 10"} {
@@ -106,14 +95,15 @@ func runSubscription100Bugs(t *testing.T, pairing string, newPub, newSub func(t 
 		}
 	}
 
-	// Each section gets nodes of its own, bound to its subtest, so one that
-	// fails does not stop the others (the .pl re-uses one publisher and one
-	// subscriber, dropping the replication state between sections).
-	pair := func(t *testing.T) (*tapnode.Node, *tapnode.Node, string) {
-		pub := logical(newPub(t, "publisher"))
-		sub := newSub(t, "subscriber")
-		dumpLogs(t, pub, sub)
-		return pub, sub, pub.ConnStr()
+	// As in the .pl, one publisher and one subscriber serve every section:
+	// each section starts and stops them, so the tables and subscriptions
+	// left behind cross a restart into the next one. (bug16643 and cascade
+	// have nodes of their own, also as in the .pl.)
+	sharedPub := logical(newPub(t, "publisher"))
+	sharedSub := newSub(t, "subscriber")
+	dumpLogs(t, sharedPub, sharedSub)
+	pair := func(*testing.T) (*tapnode.Node, *tapnode.Node, string) {
+		return sharedPub, sharedSub, sharedPub.ConnStr()
 	}
 
 	// Bug #15114
@@ -201,13 +191,12 @@ func runSubscription100Bugs(t *testing.T, pairing string, newPub, newSub func(t 
 		// when tablesync workers might still be running. So in addition to that,
 		// verify that tables are synced.
 		syncDB(t, nodeTwoways, "d2")
+		// wait_for_subscription_sync($node_twoways, 'testsub', 'd2') ends with
+		// wait_for_catchup('testsub'); the counts are then asserted once.
+		waitForSubCatchup(t, nodeTwoways, "testsub")
 		want := strconv.Itoa(rows * 2)
-		if !nodeTwoways.PollQueryUntil("d2", "SELECT count(f) = "+want+" FROM t", "t") {
-			t.Errorf("not ok: 2x%d rows in t: %s", rows, nodeTwoways.SafePSQL("d2", "SELECT count(f) FROM t"))
-		}
-		if !nodeTwoways.PollQueryUntil("d2", "SELECT count(f) = "+want+" FROM t2", "t") {
-			t.Errorf("not ok: 2x%d rows in t2: %s", rows, nodeTwoways.SafePSQL("d2", "SELECT count(f) FROM t2"))
-		}
+		is(t, nodeTwoways.SafePSQL("d2", "SELECT count(f) FROM t"), want, "2x3000 rows in t")
+		is(t, nodeTwoways.SafePSQL("d2", "SELECT count(f) FROM t2"), want, "2x3000 rows in t2")
 	})
 
 	// Verify table data is synced with cascaded replication setup. This is

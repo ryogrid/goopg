@@ -18244,7 +18244,7 @@ verify each at HEAD when the task starts.
     - Unit tests: `TestReplayHeapInsertPastEOFWithoutInitIsSkipped`, `TestUpdateSyncedSlotsInactiveSince`\.
     - Filed, nearby, not worked: M0149\-0140 \(now\(\) typed timestamp\) and M0149\-0141 \(the twophase argument of pg\_create\_logical\_replication\_slot ignored\)\.
   Movement: tap 040 section f: goopg\-standby pairings FAIL → PASS \(4/4 pairings\); 040 promoted to port/yes
-- [ ] **M0149-0073 — port subscription/t/100_bugs.pl**
+- [x] **M0149-0073 — port subscription/t/100_bugs.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/100_bugs.pl` — historical logical-replication regression cases.
@@ -18257,6 +18257,11 @@ verify each at HEAD when the task starts.
     - missing\-attrs fails goopg → PG → 0073d.
     - origin\-advance fails with a goopg subscriber → S2 M0149\-0056d.
     - The blocked sections are skipped per pairing unless GOOPG\_TAP\_100 is set \(subscription100Blocked\); each child removes its entry.
+  - 2026\-12\-12 \(closed, no engine change\): 0073a to 0073d and M0149\-0056d had unblocked every section\. The port was brought back to the \.pl before promotion:
+    - one publisher and one subscriber serve all sections, so leftover tables and subscriptions cross each restart \(the 2026\-11\-30 deviation is gone\);
+    - bug16643 waits for sync and catchup and then asserts the counts once, where it used to poll for them;
+    - the GOOPG\_TAP\_100 gate and subscription100Blocked are removed\.
+  Movement: tap 100\_bugs: failed → port/yes \(3/3 pairings, 10/10 sections each\)
 - [x] **M0149-0073a — temporary / unlogged tables under FOR ALL TABLES: no replica\-identity check, and UNLOGGED survives a restart**
   Kind: impl
   Parent: M0149-0073
