@@ -195,6 +195,9 @@ func userTypeOID(cat catalog.Catalog, base string, isArray bool, routineDB uint3
 		if rt, ok := im.LookupRangeType(base, db); ok && rt != nil {
 			return pick(rt.OID, rt.ArrayOID)
 		}
+		if rt, ok := im.LookupRangeTypeByMultirangeName(base, db); ok {
+			return pick(rt.MultirangeOID, rt.MultirangeArrayOID)
+		}
 	}
 	return 0
 }

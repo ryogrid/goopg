@@ -1630,9 +1630,10 @@ heuristic stays live.)
     - Tests: parallel\_hash\_barrier\_cancel\_test.go.
     Movement: none — correctness fix — no plan instrument
 
-- [ ] **P0\-E25 — after a server restart, columns of user\-defined types \(enum, composite, domain\) reload as `text`**
+- [x] **P0\-E25 — after a server restart, columns of user\-defined types \(enum, composite, domain\) reload as `text`**
   \(filed 2026\-11\-04 by the loop, found while probing M0148\-0001j2; S2 — wrong results and unvalidated data\)\.
   Kind: impl
+  Movement: none — correctness fix — no plan instrument \(the repro matches PG after two restarts\)
   Parent: none
   - > **ESCALATION 2026\-11\-04 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
     > continues with the banner\. Pre\-existing\.
@@ -1651,6 +1652,7 @@ heuristic stays live.)
   - Expected instrument: Movement: none — correctness fix — no plan instrument \(the repro matches PG after two
     restarts\)\.
   - 2026\-11\-18 \(M0149\-0001h1a39\): a domain column now carries the domains typmod on the live catalog; after a restart it is lost with the rest of the columns type, so this reload must also restore `DeclaredTypeName` and the base typmod \(catalog.InMemory.DomainBaseType\).
+  - Done 2026\-12\-13: types load before tables, per database, and atttypid is resolved to the enum, range or domain \(columnTypeFromCatalog\). CREATE DOMAIN records its real base type. Enum labels and domain CHECKs are stored in the session's own database. Enum values are now checked by INSERT, UPDATE, MERGE, COPY and casts \(they never were, restart or not\). Columns of composite types stay `text` until P0\-E26. Test: TestPort\_UserTypeColumnsSurviveRestart. Design: p0\-e25\-user\-type\-columns\-after\-restart.md. Found alongside: M0150\-0014 to M0150\-0020.
 - [ ] **P0\-E26 — after a server restart, every composite type is gone from the type registry: field selection
   fails, new columns of it become `text`, `DROP TYPE` says it does not exist** \(filed 2026\-11\-11 by the loop, found
   while probing M0148\-0001j4 item 2; S2 — wrong results and unvalidated data\)\.
@@ -19616,6 +19618,49 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - As a plain role, SELECT pg\_ls\_dir\('.'\) lists the server's data directory and SELECT pg\_stat\_reset\(\) resets the statistics. PG 18.3 refuses both \(42501\). PG has 66 built\-in functions without EXECUTE for PUBLIC \(system\_functions.sql\); goopg checks only a few by name \(lo\_import, lo\_export, pg\_reload\_conf\). The others were not probed one by one.
   - First step: generate the list with its GRANTs to pg\_monitor, pg\_read\_server\_files and others from PG's pg\_proc.proacl, and check it where a built\-in FuncCall is dispatched, for a role that is not a superuser. GRANT on a built\-in function must then be stored \(M0150\-0012\).
+- [ ] **M0150-0014 — values of domains and multiranges are stored without their checks** \(filed 2026\-12\-13 by P0\-E25; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E25
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create domain d1 as int check \(value>0\); create domain d2 as d1; a d2 column accepts \-1; a d1\[\] column accepts '{\-1}'; a multirange column accepts 'zz'. A plpgsql function with an enum parameter accepts any text. PG refuses all four.
+  - First step: checkDomainConstraintsForRow \(executor/operators\_fk.go\) walks Domain.BaseOID, base first, and checks array elements; typedFieldInput gets a multirange arm.
+- [ ] **M0150-0015 — ALTER TABLE ADD COLUMN with an enum default leaves the old rows NULL** \(filed 2026\-12\-13 by P0\-E25; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E25
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create table t \(i int\); insert into t values \(1\); alter table t add column q mood default 'sad'; select q from t gives NULL \(PG: sad\). A default that is not a label is accepted too, here and in CREATE TABLE \(PG: 22P02\).
+  - First step: stringConstAsType \(executor/operators\_ddl.go\) knows built\-in types only; give it enumIn. Same area as P0\-E32.
+- [ ] **M0150-0016 — an element of an enum array is compared as text** \(filed 2026\-12\-13 by P0\-E25; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E25
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create type mood as enum \('sad','happy'\); select \(array\['sad','happy'\]::mood\[\]\)\[1\] < 'happy'::mood gives f \(PG: t\). Sorting or comparing by an array element gives the wrong order.
+- [ ] **M0150-0017 — lower\(\) and upper\(\) of a user\-defined range return the whole range** \(filed 2026\-12\-13 by P0\-E25; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E25
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create type fr as range \(subtype = float8\); select lower\('\[1,2\]'::fr\) gives \[1,2\] \(PG: 1\). pg\_typeof of the result is unknown, of a domain value its base type, of an enum array text.
+- [ ] **M0150-0018 — DROP TYPE drops a range type that a multirange column still uses** \(filed 2026\-12\-13 by P0\-E25; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E25
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create type fr as range \(subtype = float8\); create table t \(e fr\_multirange\); drop type fr; succeeds and leaves the column without a type \(PG: 2BP01\). First step: also look for the multirange OID and its array in the dependent\-column walk of DROP TYPE.
+- [ ] **M0150-0019 — CREATE TABLE accepts an unknown type name and makes the column text** \(filed 2026\-12\-13 by P0\-E25; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E25
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create table u \(x nosuch\) succeeds \(PG: 42704 type "nosuch" does not exist\). A misspelled type is silently stored as text. Also, a column of a domain with a DEFAULT does not get that default \(PG: it does\).
+- [ ] **M0150-0020 — ALTER COLUMN TYPE to an enum fails with an internal error** \(filed 2026\-12\-13 by P0\-E25\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E25
+  - create table m2 \(a text\); insert into m2 values \('sad'\); alter table m2 alter column a type mood using a::mood; fails with: kind 9 cannot encode as mood. PG rewrites the table. The rewrite encodes a KindEnum datum that encodeValuePG does not accept.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

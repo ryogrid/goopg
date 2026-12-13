@@ -1987,6 +1987,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: pg_authid reload: %w", err)
 	}
 
+	if cat != nil {
+		if err := reloadUserTypesFromHeap(mgr, cat, clog, cat.DBOID(), false); err != nil {
+			_ = pool.Close()
+			_ = walWriter.Close()
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: user types: %w", err)
+		}
+	}
 	if err := loadUserTablesFromHeap(mgr, cat, clog); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
@@ -2084,6 +2092,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		if dbOid == 0 || dbOid == catalog.DefaultDBOid ||
 			dbOid == catalog.PostgresDBOid || dbOid == cat.DBOID() {
 			continue
+		}
+		if err := reloadUserTypesFromHeap(mgr, cat, clog, dbOid, false); err != nil {
+			_ = pool.Close()
+			_ = walWriter.Close()
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: user types (db %q oid %d): %w", dbName, dbOid, err)
 		}
 		if err := loadUserTablesFromHeapForDB(mgr, cat, clog, dbOid, dbOid); err != nil {
 			_ = pool.Close()
@@ -2965,14 +2979,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: pg_statistic_ext reload: %w", err)
 	}
 
-	// DU-002 restart-persistence follow-up (M0110-0001, DU-002 slice 429
-	// ledger resume point, sub-item (c)): restore CREATE/DROP TYPE ... AS
-	// RANGE objects from the WAL. Like access methods, range types are keyed
-	// by a plain name string, so order relative to schema replay does not
-	// matter.
-	// B2.1c: range types reload from the pg_range + pg_type HEAPS (generic
-	// scan, doc 02a §2) — replaced replayRangeTypeDDLRecords' bespoke WAL
-	// scan (RecordKinds 81/82/117/118, retired).
 	// B2.2a: casts reload from the pg_cast HEAP (generic scan) — replaced
 	// replayCastDDLRecords' bespoke WAL scan (kinds 38/39, retired).
 	if cat != nil {
@@ -2983,62 +2989,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			return nil, fmt.Errorf("goopg: cast heap reload: %w", err)
 		}
 	}
-	if cat != nil {
-		// B2.1d: enums reload from the pg_type + pg_enum heaps — enums
-		// previously had NO restart durability at all. Runs BEFORE the
-		// domain reload so an enum-based domain could resolve its base in
-		// a future slice.
-		if err := reloadUserEnumsFromHeap(mgr, cat, clog); err != nil {
-			_ = pool.Close()
-			_ = walWriter.Close()
-			_ = mgr.Close()
-			return nil, fmt.Errorf("goopg: enum heap reload: %w", err)
-		}
-		if err := reloadUserRangeTypesFromHeap(mgr, cat, clog, cat.DBOID(), cat.DBOID()); err != nil {
-			_ = pool.Close()
-			_ = walWriter.Close()
-			_ = mgr.Close()
-			return nil, fmt.Errorf("goopg: range type heap reload: %w", err)
-		}
-		// M0143-0002h: repeat the reload for each distinct-dbOid database's
-		// OWN pg_range/pg_type heap (base/<dbOid>/3541|1247, written by
-		// pgRangeRel's tableCatalogHeapDBOid routing), mirroring the
-		// loadSystemCatalogsIfPresentForDB loop above (open.go:1586). Runs
-		// here (after reloadDatabasesFromHeap populated cat.ListDatabases())
-		// rather than being folded into the main pass, since the main pass
-		// runs before that population on some call paths.
-		for _, dbName := range cat.ListDatabases() {
-			dbOid := cat.DatabaseOid(dbName)
-			if dbOid == 0 || dbOid == catalog.DefaultDBOid ||
-				dbOid == catalog.PostgresDBOid || dbOid == cat.DBOID() {
-				continue
-			}
-			if err := reloadUserRangeTypesFromHeap(mgr, cat, clog, dbOid, dbOid); err != nil {
-				_ = pool.Close()
-				_ = walWriter.Close()
-				_ = mgr.Close()
-				return nil, fmt.Errorf("goopg: range type heap reload (db %q oid %d): %w", dbName, dbOid, err)
-			}
-		}
-	}
-
-	// M0122-0005 restart-persistence follow-up (deferral ledger 2026-07-06
-	// row: "domains have no restart persistence at all"): restore CREATE/DROP
-	// DOMAIN objects from the WAL. Like range types, domains are keyed by a
-	// plain name string, so order relative to schema replay does not matter.
-	// B2.1b: domains reload from the pg_type + pg_constraint HEAPS (generic
-	// scan, doc 02a §2) — replaced replayDomainDDLRecords' bespoke WAL scan
-	// (RecordKinds 119/120, retired). Also seeds the TypeHeapTID cache for
-	// every user pg_type row.
-	if cat != nil {
-		if err := reloadUserDomainsFromHeap(mgr, cat, clog); err != nil {
-			_ = pool.Close()
-			_ = walWriter.Close()
-			_ = mgr.Close()
-			return nil, fmt.Errorf("goopg: domain heap reload: %w", err)
-		}
-	}
-
 	// B2.2 slice 3: operators reload from the pg_operator HEAP (generic
 	// scan, doc 02a §2) — replaced replayOperatorDDLRecords' bespoke WAL
 	// scan (kinds 83/84, retired). Still runs after schema replay (above)
@@ -4272,24 +4222,18 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 
 		cols := make([]catalog.Column, len(attrRows))
 		for i, ar := range attrRows {
-			// An array column persists its array (_typename) OID in atttypid;
-			// reverse-map it to the element type and re-flag IsArray so the
-			// reloaded catalog matches the CREATE-time shape. DU-002 slice 62.
-			typOID := ar.AttTypID
-			isArray := false
-			if base, ok := catalog.BaseOIDForArray(typOID); ok {
-				typOID = base
-				isArray = true
-			}
+			colType, declared := columnTypeFromCatalog(cat, ar.AttTypID, int64(ar.AttTypMod))
 			cols[i] = catalog.Column{
 				Name:    ar.AttName,
-				Type:    catalog.Type{Name: catalog.OIDToTypeName(typOID), Args: pgTypeArgsFromTypmod(typOID, int64(ar.AttTypMod)), IsArray: isArray},
+				Type:    colType,
 				NotNull: ar.AttNotNull,
 				Ordinal: i,
 				// B1.3b: attidentity round-trips through the heap (the
 				// retired kind-65 IdentityKind marker's replacement).
 				IdentityColumn: ar.AttIdentity != 0,
 				IdentityAlways: ar.AttIdentity == 'a',
+				// The domain, whose constraints INSERT and UPDATE check. P0-E25.
+				DeclaredTypeName: declared,
 			}
 		}
 

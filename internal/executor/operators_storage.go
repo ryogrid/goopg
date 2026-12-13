@@ -3026,6 +3026,16 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 				row[i] = coerced
 				continue
 			}
+			// An enum column (or an array of one) takes enum_in: only the
+			// type's own labels are stored. P0-E25.
+			if _, ok := enumInputType(ctx, col.Type.Name); ok {
+				coerced, cerr := typedFieldInput(ctx, col.Type, row[i].StringValue(), pos)
+				if cerr != nil {
+					return cerr
+				}
+				row[i] = coerced
+				continue
+			}
 			if _, ok := compositeCastTarget(ctx, col.Type.Name); ok {
 				target := col.Type.Name
 				if col.Type.IsArray {

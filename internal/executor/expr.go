@@ -946,42 +946,25 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				}
 			}
 		}
-		// ── Enum cast validation ─────────────────────────────────────────
-		// If the target type is a user-defined enum and the input is a
-		// non-NULL, non-array string, verify the value is a valid enum label.
-		// Guards: skip array types (target ends with []), skip array literals
-		// (value starts with {), skip NULL values. M0097-0063.
-		if ctx != nil && ctx.Catalog != nil && !v.IsNull() &&
-			!strings.HasSuffix(x.TargetType, "[]") {
-			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-				if et, isEnum := im.LookupEnum(x.TargetType); isEnum {
-					strVal := v.StringValue()
-					// Skip array literals (e.g. '{red,green,blue}'::rainbow[]).
-					if len(strVal) == 0 || strVal[0] != '{' {
-						var matchedSort float64
-						found := false
-						for _, label := range et.Values {
-							if strings.EqualFold(label.Label, strVal) {
-								matchedSort = label.SortOrder
-								found = true
-								break
-							}
-						}
-						if !found {
-							return NullDatum, &ExecError{
-								Code:    "22P02",
-								Pos:     x.Pos(),
-								Message: fmt.Sprintf("invalid input value for enum %s: %q", et.Name, strVal),
-							}
-						}
-						// Reject unsafe values added in the current uncommitted transaction.
-						if isUnsafeEnumValue(ctx, x.TargetType, strVal) {
-							return Datum{}, enumUnsafeError(strVal, et.Name, x.Pos())
-						}
-						// Return KindEnum for correct ORDER BY semantics.
-						return NewEnumDatum(matchedSort, strVal), nil
+		// A cast to an enum type, or to an array of one, runs enum_in. An array
+		// literal may come without [] in the target type. M0097-0063.
+		if !v.IsNull() {
+			elem, isArray := strings.CutSuffix(x.TargetType, "[]")
+			if et, ok := enumInputType(ctx, elem); ok {
+				label := v.StringValue()
+				if isArray || strings.HasPrefix(label, "{") {
+					out, err := arrayInElems(ctx, elem, label, x.Pos())
+					if err != nil {
+						return NullDatum, err
 					}
+					return NewStringDatum(out), nil
 				}
+				sort, err := enumIn(ctx, et, label, x.Pos())
+				if err != nil {
+					return NullDatum, err
+				}
+				// KindEnum, for correct ORDER BY semantics.
+				return NewEnumDatum(sort, label), nil
 			}
 		}
 		// Bare `char`/CHARACTER (no explicit length) is grammar-synthesized to

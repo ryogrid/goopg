@@ -56,7 +56,7 @@ func buildPGEnumRow(et *catalog.EnumType, ev catalog.EnumValue) Row {
 
 func pgEnumRel(ctx *Context) storage.RelFileNode {
 	return storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
+		DBOid:  tableCatalogHeapDBOid(ctx),
 		RelOid: pgEnumRelOID,
 		Fork:   storage.MainFork,
 	}
@@ -155,7 +155,7 @@ func writeEnumLabelRow(ctx *Context, et *catalog.EnumType, ev catalog.EnumValue)
 // deleteEnumLabelRowByOID stamps xmax on one label row (RENAME VALUE's
 // delete half; the reinsert keeps the same label OID).
 func deleteEnumLabelRowByOID(ctx *Context, labelOID uint32, xmax storage.TransactionID) {
-	stampCatalogRows(ctx, pgEnumRel(ctx), xmax, func(data []byte) bool {
+	stampOwnAndLegacyCatalogRows(ctx, pgEnumRelOID, xmax, func(data []byte) bool {
 		if len(data) < 4 {
 			return false
 		}
@@ -166,7 +166,7 @@ func deleteEnumLabelRowByOID(ctx *Context, labelOID uint32, xmax storage.Transac
 // deleteEnumLabelRowsByTypid stamps xmax on every label row of an enum
 // (DROP TYPE). Column 1 (enumtypid) sits at data offset 4.
 func deleteEnumLabelRowsByTypid(ctx *Context, enumOID uint32, xmax storage.TransactionID) {
-	stampCatalogRows(ctx, pgEnumRel(ctx), xmax, func(data []byte) bool {
+	stampOwnAndLegacyCatalogRows(ctx, pgEnumRelOID, xmax, func(data []byte) bool {
 		if len(data) < 8 {
 			return false
 		}

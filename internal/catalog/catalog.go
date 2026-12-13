@@ -2856,7 +2856,7 @@ type Catalog interface {
 	// auto-generated multirange type's name (case-insensitive) — a column can be
 	// declared directly with the multirange name (e.g. `mymultirange`), not only
 	// the range name. DU-002 slice 429 follow-up.
-	LookupRangeTypeByMultirangeName(name string) (*RangeType, bool)
+	LookupRangeTypeByMultirangeName(name string, dbOid ...uint32) (*RangeType, bool)
 	// LookupRangeTypeByOID finds a user-defined range type by its pg_type OID,
 	// used by format_type to render a range column's declared type. M0110-0001.
 	LookupRangeTypeByOID(oid uint32) (*RangeType, bool)
@@ -3819,7 +3819,13 @@ type Domain struct {
 	// domain inherits the enum's physical layout (4-byte, int-aligned, plain
 	// storage, 'E' category) rather than the text fallback. DU-002 slice 109.
 	BaseIsEnum bool
-	NotNull    bool
+	// StorageOID is the type below a chain of domains, 0 when the base is not
+	// itself a domain. StorageTypType is that type's typtype when it is a
+	// user-defined composite ('c'), range ('r') or multirange ('m'), or 'A'
+	// for an array of a user-defined type. P0-E25.
+	StorageOID     uint32
+	StorageTypType byte
+	NotNull        bool
 	Default    parser.Expr // DEFAULT expression AST, nil when no DEFAULT. DU-002 slice 92.
 	// Checks holds every CHECK constraint on the domain, each a separate
 	// pg_constraint row (contype='c'). A domain may declare several CHECKs, so
@@ -25605,12 +25611,12 @@ func (c *InMemory) lookupRangeTypeByNameLocked(lowerName string) *RangeType {
 // keyed by the range name only, so this is a linear scan — mirrors the other
 // ByOID-style lookups below, which scan the same small map. M0110-0001 DU-002
 // slice 429 follow-up.
-func (c *InMemory) LookupRangeTypeByMultirangeName(name string) (*RangeType, bool) {
+func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32) (*RangeType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	lower := strings.ToLower(name)
 	for _, rt := range c.rangeTypes {
-		if rt.MultirangeName == lower {
+		if rt.MultirangeName == lower && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {
 			return rt, true
 		}
 	}

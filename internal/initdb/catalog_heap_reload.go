@@ -8,9 +8,11 @@ package initdb
 // first user — a pure refactor with zero behavior change.
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2356,13 +2358,18 @@ func domainInValuesFromConbin(conbin string) []string {
 // heap rows keyed by contypid. Every user pg_type row's TID (domains AND
 // their array peers — also enum/range/composite rows) is seeded into the
 // TypeHeapTID cache so ALTER-driven non-HOT updates find the live version.
-func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+//
+// heapDBOid names the database to read, whose OID is also the registry key
+// (reloadUserRangeTypesFromHeap). committedOnly is a running standby's refresh.
+// The enums and range types must be loaded: a domain's base type is found by
+// its OID.
+func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, committedOnly bool) error {
 	typeCols := executor.PGTypeColumnsPG18()
 	type typeRow struct {
 		decoded executor.Row
 		tid     storage.ItemPointer
 	}
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: catalog.TypeRelationId, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: catalog.TypeRelationId, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_type",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -2373,7 +2380,7 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 			if uint32(decoded[0].Int) < catalog.FirstUserOID {
 				return nil, false, errSkipBuiltinRow
 			}
-			return typeRow{decoded: decoded, tid: tid}, false, nil
+			return typeRow{decoded: decoded, tid: tid}, committedOnly, nil
 		})
 	if err != nil {
 		return err
@@ -2388,8 +2395,7 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 		name  string
 		expr  string
 	}
-	conRel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2606, Fork: storage.MainFork}
-	conRaw, err := scanCatalogHeapRows(mgr, conRel, clog, "pg_constraint",
+	conRaw, err := scanOwnAndLegacyCatalogRows(mgr, cat, clog, heapDBOid, 2606, "pg_constraint",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
 			decoded := make(executor.Row, len(conCols))
@@ -2405,7 +2411,7 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 				typid: typid,
 				name:  decoded[1].StringValue(),
 				expr:  decoded[27].StringValue(),
-			}, false, nil
+			}, committedOnly, nil
 		})
 	if err != nil {
 		return err
@@ -2421,6 +2427,11 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 		})
 	}
 
+	// A domain is younger than its base, so in OID order the base of a domain
+	// over a domain is registered first. P0-E25.
+	slices.SortStableFunc(rows, func(a, b any) int {
+		return cmp.Compare(uint32(a.(typeRow).decoded[0].Int), uint32(b.(typeRow).decoded[0].Int))
+	})
 	for _, raw := range rows {
 		tr := raw.(typeRow)
 		d := tr.decoded
@@ -2433,7 +2444,10 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 		}
 		baseOID := uint32(d[25].Int) // typbasetype
 		baseName := "text"           // TypeNameToOID's own fallback
-		if e, ok := pgTypeCanonical(baseOID); ok {
+		modOID := baseOID            // what typtypmod is read as
+		if elem, ok := catalog.BaseOIDForArray(baseOID); ok {
+			baseName, modOID = catalog.OIDToTypeName(elem)+"[]", elem
+		} else if e, ok := pgTypeCanonical(baseOID); ok {
 			baseName = e.Name
 		}
 		dom := &catalog.Domain{
@@ -2445,16 +2459,13 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 			NamespaceOID: uint32(d[2].Int),
 			// Key under the scanned DB's OID — the OID a live session
 			// resolves for LookupDomain (see RegisterDomainDuringRecovery).
-			DBOid:    cat.DBOID(),
+			DBOid:    heapDBOid,
 			ArrayOID: uint32(d[14].Int), // typarray
 			Base: catalog.Type{
 				Name: baseName,
-				Args: pgTypeArgsFromTypmod(baseOID, d[26].Int), // typtypmod
+				Args: pgTypeArgsFromTypmod(modOID, d[26].Int), // typtypmod
 			},
 			BaseOID: baseOID,
-			// BaseIsEnum stays false: the enum registry is not yet
-			// heap-durable (B2.1d), so an enum-based domain's base is
-			// already gone post-restart — matches prior behavior.
 			NotNull: d[24].BoolValue(), // typnotnull
 			Owner:   uint32(d[3].Int),  // typowner
 			Checks:  checksByDomain[oid],
@@ -2465,6 +2476,9 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 			}
 			// A deparse/reparse gap degrades to no DEFAULT rather than
 			// failing startup (ported from replayDomainDDLRecords).
+		}
+		if baseOID >= catalog.FirstUserOID {
+			executor.SetDomainBaseOID(cat, dom, baseOID)
 		}
 		cat.RegisterDomainDuringRecovery(dom)
 	}
@@ -2490,7 +2504,7 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 // distinct-dbOid database's own pg_range/pg_type heap needs a second call
 // with its own oid on both parameters, mirroring the
 // loadSystemCatalogsIfPresentForDB per-database loop.
-func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid, nsDBOid uint32) error {
+func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid, nsDBOid uint32, committedOnly bool) error {
 	rangeCols := executor.PGRangeColumnsPG18()
 	type rangeRow struct {
 		typid, subtype, multitypid, collation, subopc uint32
@@ -2512,7 +2526,7 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 				multitypid: uint32(decoded[2].Int),
 				collation:  uint32(decoded[3].Int),
 				subopc:     uint32(decoded[4].Int),
-			}, false, nil
+			}, committedOnly, nil
 		})
 	if err != nil || len(rows) == 0 {
 		return err
@@ -2544,7 +2558,7 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 				namespace: uint32(decoded[2].Int),
 				arrayOID:  uint32(decoded[14].Int),
 				owner:     uint32(decoded[3].Int),
-			}}, false, nil
+			}}, committedOnly, nil
 		})
 	if err != nil {
 		return err
@@ -2592,7 +2606,9 @@ func reloadUserRangeTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 // no WAL record, no scanner). The enum skeleton comes from its pg_type row
 // (typtype='e', oid >= FirstUserOID); its labels come from the pg_enum heap
 // rows grouped by enumtypid, ordered by enumsortorder.
-func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+//
+// heapDBOid and committedOnly are as in reloadUserDomainsFromHeap.
+func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, committedOnly bool) error {
 	enumCols := executor.PGEnumColumnsPG18()
 	type labelRow struct {
 		oid   uint32
@@ -2600,8 +2616,7 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 		sort  float64
 		label string
 	}
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 3501, Fork: storage.MainFork}
-	labels, err := scanCatalogHeapRows(mgr, rel, clog, "pg_enum",
+	labels, err := scanOwnAndLegacyCatalogRows(mgr, cat, clog, heapDBOid, 3501, "pg_enum",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
 			decoded := make(executor.Row, len(enumCols))
@@ -2617,7 +2632,7 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 				typid: uint32(decoded[1].Int),
 				sort:  sort,
 				label: decoded[3].StringValue(),
-			}, false, nil
+			}, committedOnly, nil
 		})
 	if err != nil || len(labels) == 0 {
 		return err
@@ -2629,7 +2644,7 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 	}
 
 	typeCols := executor.PGTypeColumnsPG18()
-	typeRel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: catalog.TypeRelationId, Fork: storage.MainFork}
+	typeRel := storage.RelFileNode{DBOid: heapDBOid, RelOid: catalog.TypeRelationId, Fork: storage.MainFork}
 	typeRows, err := scanCatalogHeapRows(mgr, typeRel, clog, "pg_type",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -2641,7 +2656,7 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 			if oid < catalog.FirstUserOID || decoded[6].StringValue() != "e" {
 				return nil, false, errSkipBuiltinRow
 			}
-			return [5]any{oid, decoded[1].StringValue(), uint32(decoded[2].Int), uint32(decoded[14].Int), uint32(decoded[3].Int)}, false, nil
+			return [5]any{oid, decoded[1].StringValue(), uint32(decoded[2].Int), uint32(decoded[14].Int), uint32(decoded[3].Int)}, committedOnly, nil
 		})
 	if err != nil {
 		return err
@@ -2664,7 +2679,7 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 			ArrayOID: tr[3].(uint32),
 			Values:   values,
 			Owner:    tr[4].(uint32),
-			DBOid:    cat.DBOID(),
+			DBOid:    heapDBOid,
 			// typnamespace (pg_type col 2), captured so a reloaded enum keeps
 			// the schema it was created in. M0119-0006 (deferral ledger row
 			// 1355).
@@ -2672,6 +2687,64 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 		})
 	}
 	return nil
+}
+
+// scanOwnAndLegacyCatalogRows is scanCatalogHeapRows over one database's heap
+// of relOID and, when that is not the connecting catalog's, over that one's
+// too: enum labels and domain CHECKs of every database went there before
+// P0-E25. The caller matches rows by the OID of the type they belong to, which
+// no two databases share.
+func scanOwnAndLegacyCatalogRows(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid, relOID uint32,
+	name string, decode func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error)) ([]any, error) {
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: relOID, Fork: storage.MainFork}
+	rows, err := scanCatalogHeapRows(mgr, rel, clog, name, decode)
+	if err != nil || heapDBOid == cat.DBOID() {
+		return rows, err
+	}
+	rel.DBOid = cat.DBOID()
+	legacy, err := scanCatalogHeapRows(mgr, rel, clog, name, decode)
+	return append(rows, legacy...), err
+}
+
+// reloadUserTypesFromHeap loads the user-defined types of one database. It runs
+// before that database's tables, whose columns name their types by OID only
+// (pg_attribute.atttypid). P0-E25.
+func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, dbOid uint32, committedOnly bool) error {
+	if err := reloadUserEnumsFromHeap(mgr, cat, clog, dbOid, committedOnly); err != nil {
+		return fmt.Errorf("enum reload: %w", err)
+	}
+	if err := reloadUserRangeTypesFromHeap(mgr, cat, clog, dbOid, dbOid, committedOnly); err != nil {
+		return fmt.Errorf("range type reload: %w", err)
+	}
+	if err := reloadUserDomainsFromHeap(mgr, cat, clog, dbOid, committedOnly); err != nil {
+		return fmt.Errorf("domain reload: %w", err)
+	}
+	return nil
+}
+
+// columnTypeFromCatalog is the type CREATE TABLE gave a column, read back from
+// atttypid and atttypmod, with the name of the domain it was declared over.
+func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (catalog.Type, string) {
+	name, isArray, kind := executor.UserTypeByOID(cat, typOID)
+	if kind == 'd' {
+		dom, ok := cat.LookupDomainByOID(typOID)
+		if !ok {
+			dom, _ = cat.LookupDomainByArrayOID(typOID)
+		}
+		t := executor.DomainColumnType(cat, dom)
+		t.IsArray = isArray
+		return t, name
+	}
+	if kind != 0 {
+		return catalog.Type{Name: name, IsArray: isArray}, ""
+	}
+	// An array column persists its array (_typename) OID in atttypid;
+	// reverse-map it to the element type and re-flag IsArray so the reloaded
+	// catalog matches the CREATE-time shape. DU-002 slice 62.
+	if base, ok := catalog.BaseOIDForArray(typOID); ok {
+		typOID, isArray = base, true
+	}
+	return catalog.Type{Name: catalog.OIDToTypeName(typOID), Args: pgTypeArgsFromTypmod(typOID, typmod), IsArray: isArray}, ""
 }
 
 // reloadUserCastsFromHeap is B2.2a's cast reload — the generic heap-scan
@@ -4107,6 +4180,9 @@ func (r *Runtime) RefreshCatalogAfterReplay(dbOid uint32) error {
 		return err
 	}
 	if heapDB == storage.StorageDBOid(cat.DBOID()) {
+		if err := reloadUserTypesFromHeap(r.StorageMgr, cat, clog, cat.DBOID(), true); err != nil {
+			return err
+		}
 		if err := loadUserTablesFromHeapForDBMode(r.StorageMgr, cat, clog, cat.DBOID(), 0, true); err != nil {
 			return err
 		}
@@ -4135,6 +4211,9 @@ func (r *Runtime) RefreshCatalogAfterReplay(dbOid uint32) error {
 		}
 		// GRANT and REVOKE on the primary (M0146-0161).
 		return reloadObjectACLsForDB(r.StorageMgr, cat, clog, cat.DBOID(), true)
+	}
+	if err := reloadUserTypesFromHeap(r.StorageMgr, cat, clog, dbOid, true); err != nil {
+		return err
 	}
 	if err := loadUserTablesFromHeapForDBMode(r.StorageMgr, cat, clog, dbOid, dbOid, true); err != nil {
 		return err

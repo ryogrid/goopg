@@ -21212,6 +21212,18 @@ func stampCatalogRows(ctx *Context, rel storage.RelFileNode, xmax storage.Transa
 	stampCatalogRowsTuple(ctx, rel, xmax, func(ht storage.HeapTuple) bool { return match(ht.Data) })
 }
 
+// stampOwnAndLegacyCatalogRows is stampCatalogRows on the session database's
+// heap of relOID and, when that is another database, on the default one's:
+// enum labels and domain CHECKs went there before P0-E25. match must go by OID.
+func stampOwnAndLegacyCatalogRows(ctx *Context, relOID uint32, xmax storage.TransactionID, match func(data []byte) bool) {
+	rel := storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: relOID, Fork: storage.MainFork}
+	stampCatalogRows(ctx, rel, xmax, match)
+	if rel.DBOid != catalog.DefaultDBOid {
+		rel.DBOid = catalog.DefaultDBOid
+		stampCatalogRows(ctx, rel, xmax, match)
+	}
+}
+
 // catalogTupleDeleted reports whether h has a deleter other than one that
 // rolled back: such a row version is the live one again. M0146-0161a.
 func catalogTupleDeleted(ctx *Context, h storage.HeapTupleHeader) bool {
@@ -29531,9 +29543,10 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// record it on the domain. TypeNameToOID falls back to text for enum names,
 	// so without this the pg_type row would carry typbasetype=text and pg_dump
 	// would render `AS text` instead of `AS public.<enum>`. DU-002 slice 109.
-	if et, ok := enumForDomainBaseType(cat, s.BaseType); ok {
-		d.BaseOID = et.OID
-		d.BaseIsEnum = true
+	// So does one over another domain, a composite or a range. P0-E25.
+	baseName, baseIsArray := depTypeRef(s.BaseType)
+	if oid := userTypeOID(cat, baseName, baseIsArray, o.ctx.CurrentDatabaseOid); oid != 0 {
+		SetDomainBaseOID(cat, d, oid)
 	}
 	// Record the DEFAULT expression so buildUserPGTypeRowForDomain can emit
 	// typdefaultbin and pg_dump re-renders `DEFAULT <expr>`. DU-002 slice 92.

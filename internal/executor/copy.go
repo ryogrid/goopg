@@ -640,9 +640,14 @@ func (c *CopyFromExecutor) insertSourceRow(src Row) error {
 	// re-coercing it would risk drift. The error propagates unwrapped (PushLine
 	// returns insertSourceRow's error as-is), so reg*in's own SQLSTATE reaches
 	// the wire rather than the 22P04 the decode path wraps.
-	// numeric(p,s) columns are admitted too, for the typmod (M0146-0087).
+	// numeric(p,s) columns are admitted too, for the typmod (M0146-0087), and
+	// enum and range columns, for enum_in and range_in (P0-E25).
 	if err := coerceRowForConstraintChecks(c.cols, row, func(i int) bool {
-		return isRegIdentifierTypeName(c.cols[i].Type.Name) || isTypmodNumericColumn(c.cols[i])
+		if isRegIdentifierTypeName(c.cols[i].Type.Name) || isTypmodNumericColumn(c.cols[i]) {
+			return true
+		}
+		_, isEnum := enumInputType(c.ctx, c.cols[i].Type.Name)
+		return isEnum || rangeColumnType(c.ctx, c.cols[i].Type.Name)
 	}, c.ctx, c.plan.Pos()); err != nil {
 		return err
 	}
