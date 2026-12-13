@@ -94,8 +94,8 @@ func optionsDatum(opts []string) Datum {
 	return NewStringDatum(formatTextArray(opts))
 }
 
-func sysForeignRel(relOID uint32) storage.RelFileNode {
-	return storage.RelFileNode{DBOid: catalog.DefaultDBOid, RelOid: relOID, Fork: storage.MainFork}
+func sysForeignRel(ctx *Context, relOID uint32) storage.RelFileNode {
+	return storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: relOID, Fork: storage.MainFork}
 }
 
 // writeFdwCatalogRow journals CREATE FOREIGN DATA WRAPPER: a heap INSERT + a
@@ -109,7 +109,7 @@ func writeFdwCatalogRow(ctx *Context, fdw *catalog.ForeignDataWrapper) error {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return err
 	}
-	stampByOID(ctx, sysForeignRel(pgFdwRelOID), fdw.OID)
+	stampByOID(ctx, sysForeignRel(ctx, pgFdwRelOID), fdw.OID)
 	owner := fdw.Owner
 	if owner == 0 {
 		owner = 10
@@ -127,7 +127,7 @@ func writeFdwCatalogRow(ctx *Context, fdw *catalog.ForeignDataWrapper) error {
 		fdwACL, // fdwacl (M0146-0161)
 		optionsDatum(fdw.Options),
 	}
-	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(pgFdwRelOID), PGForeignDataWrapperColumnsPG18(), row)
+	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(ctx, pgFdwRelOID), PGForeignDataWrapperColumnsPG18(), row)
 	if err != nil {
 		return err
 	}
@@ -162,7 +162,7 @@ func writeForeignServerCatalogRow(ctx *Context, srv *catalog.ForeignServer) erro
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return err
 	}
-	stampByOID(ctx, sysForeignRel(pgForeignServerRelOID), srv.OID)
+	stampByOID(ctx, sysForeignRel(ctx, pgForeignServerRelOID), srv.OID)
 	owner := srv.Owner
 	if owner == 0 {
 		owner = 10
@@ -177,7 +177,7 @@ func writeForeignServerCatalogRow(ctx *Context, srv *catalog.ForeignServer) erro
 		aclDatum(im, im.ForeignServerACLText(srv.OID, im.RoleNameForOID(owner))), // srvacl (M0146-0161)
 		optionsDatum(srv.Options),
 	}
-	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(pgForeignServerRelOID), PGForeignServerColumnsPG18(), row)
+	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(ctx, pgForeignServerRelOID), PGForeignServerColumnsPG18(), row)
 	if err != nil {
 		return err
 	}
@@ -224,13 +224,13 @@ func writeForeignTableCatalogRow(ctx *Context, tbl *catalog.Table) error {
 	// A re-sync (ALTER FOREIGN TABLE) re-enters this funnel, so stamp any
 	// prior row for the same ftrelid before inserting the new one — the
 	// delete+insert shape the sibling writers above use.
-	stampByOID(ctx, sysForeignRel(pgForeignTableRelOID), tbl.OID)
+	stampByOID(ctx, sysForeignRel(ctx, pgForeignTableRelOID), tbl.OID)
 	row := Row{
 		NewIntDatum(int64(tbl.OID)),
 		NewIntDatum(int64(srvOID)),
 		optionsDatum(tbl.ForeignOptions),
 	}
-	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(pgForeignTableRelOID), PGForeignTableColumnsPG18(), row)
+	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(ctx, pgForeignTableRelOID), PGForeignTableColumnsPG18(), row)
 	if err != nil {
 		return err
 	}
@@ -264,14 +264,14 @@ func writeUserMappingCatalogRow(ctx *Context, um *catalog.UserMapping) error {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return err
 	}
-	stampByOID(ctx, sysForeignRel(pgUserMappingRelOID), um.OID)
+	stampByOID(ctx, sysForeignRel(ctx, pgUserMappingRelOID), um.OID)
 	row := Row{
 		NewIntDatum(int64(um.OID)),
 		NewIntDatum(int64(umuser)),
 		NewIntDatum(int64(srvOID)),
 		optionsDatum(um.Options),
 	}
-	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(pgUserMappingRelOID), PGUserMappingColumnsPG18(), row)
+	tid, err := writeHeapRowCanonical(ctx, sysForeignRel(ctx, pgUserMappingRelOID), PGUserMappingColumnsPG18(), row)
 	if err != nil {
 		return err
 	}
@@ -296,7 +296,7 @@ func deleteForeignRowByOID(ctx *Context, relOID, rowOID uint32) {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return
 	}
-	stampByOID(ctx, sysForeignRel(relOID), rowOID)
+	stampByOID(ctx, sysForeignRel(ctx, relOID), rowOID)
 	mirrorForeignCatalogFiles(ctx)
 }
 
@@ -318,7 +318,7 @@ func stampForeignTableRows(ctx *Context, relOID uint32, xmax storage.Transaction
 	if !catalogHeapSyncAvailable(ctx) {
 		return
 	}
-	stampCatalogRows(ctx, sysForeignRel(pgForeignTableRelOID), xmax, func(data []byte) bool {
+	stampCatalogRows(ctx, sysForeignRel(ctx, pgForeignTableRelOID), xmax, func(data []byte) bool {
 		return len(data) >= 4 && binary.LittleEndian.Uint32(data[0:4]) == relOID
 	})
 	mirrorForeignCatalogFiles(ctx)

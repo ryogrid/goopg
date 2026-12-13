@@ -56,8 +56,8 @@ func buildPGTSDictRow(ud *catalog.UserTSDict) Row {
 	}
 }
 
-func pgTSDictRel() storage.RelFileNode {
-	return storage.RelFileNode{DBOid: catalog.DefaultDBOid, RelOid: pgTSDictRelOID, Fork: storage.MainFork}
+func pgTSDictRel(ctx *Context) storage.RelFileNode {
+	return storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: pgTSDictRelOID, Fork: storage.MainFork}
 }
 
 // upsertTSDictCatalogRow journals one dictionary's CURRENT registry state:
@@ -76,9 +76,9 @@ func upsertTSDictCatalogRow(ctx *Context, ud *catalog.UserTSDict) error {
 	var err error
 	if old, ok := im.TSDictHeapTID(ud.OID); ok {
 		oldTID := storage.ItemPointer{Block: storage.BlockNumber(old.Block), Offset: old.Offset}
-		tid, err = updateHeapRowCanonicalPG(ctx, pgTSDictRel(), PGTSDictColumnsPG18(), oldTID, row)
+		tid, err = updateHeapRowCanonicalPG(ctx, pgTSDictRel(ctx), PGTSDictColumnsPG18(), oldTID, row)
 	} else {
-		tid, err = writeHeapRowCanonical(ctx, pgTSDictRel(), PGTSDictColumnsPG18(), row)
+		tid, err = writeHeapRowCanonical(ctx, pgTSDictRel(ctx), PGTSDictColumnsPG18(), row)
 	}
 	if err != nil {
 		return err
@@ -105,7 +105,7 @@ func deleteTSDictCatalogRow(ctx *Context, dictOID uint32) {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return
 	}
-	stampCatalogRows(ctx, pgTSDictRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgTSDictRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 4 && binary.LittleEndian.Uint32(data[0:4]) == dictOID
 	})
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {

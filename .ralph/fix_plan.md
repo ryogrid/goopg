@@ -9128,7 +9128,7 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
 - [x] **M0146\-0158 — PGC\_SUSET parameters can be SET by a non\-superuser**
   (full entry archived → `completed_milestones/completed_fix_plan_015.md`)
-- [ ] **M0146\-0160 — DATA LOSS: catalog objects other than routines in a CREATE DATABASE\'d
+- [x] **M0146\-0160 — DATA LOSS: catalog objects other than routines in a CREATE DATABASE\'d
   database are lost on restart** \(filed 2026\-10\-12 by M0146\-0156; S2\)\. After one clean
   restart in `CREATE DATABASE dx`: `CREATE SEQUENCE sq` is gone \(`relation "sq" does not exist`\),
   a domain\'s CHECK no longer applies \(`\(\-1\)::posint` succeeds\), and a serial column\'s default
@@ -9139,6 +9139,7 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
   FDWs / servers / user mappings / foreign tables, text\-search dicts/configs, access methods\.
   PG: every per\-database catalog is that database\'s heap, durable\.
   Kind: impl
+  Movement: none — correctness fix — no plan instrument \(the repro matches PG after two restarts; 24 regress cases unchanged\)
   Parent: M0146\-0156
   - Rank: below item 10 — correctness\-only, no owner placement \(S7 carve\-out, OWNER DECISIONS 2026\-10\-13\)\.
   - First step: per object kind, apply the `reloadUserRoutinesFromHeap` pattern \(default heap,
@@ -9148,6 +9149,7 @@ Movement: yes — CATEGORIES\-EXCL\-MATCH rendering 4 → 3 at both scales \(Q54
   > \#\# ESCALATION 2026\-10\-12 \(S2\) — M0146\-0160 loses data
   > Sequences, domain constraints and serial defaults in any CREATE DATABASE\'d database vanish
   > on restart\. Filed under M0146\-0156\. RESOLVED 2026\-10\-13 (OWNER DECISIONS 2026\-10\-13): NOT placed — queues below item 10 under the S7 correctness carve\-out\.
+  - Done 2026\-12\-13: sixteen kinds of object are written to and reloaded from the heaps of their own database \(they were written to postgres and moved there at a restart; sequences were not read back\). Also fixed: DROP SEQUENCE and DROP TABLE left the relation of the sequence behind; a sequence AS int became bigint; ALTER FOREIGN DATA WRAPPER was not stored. Test: TestPort\_PerDatabaseCatalogsSurviveRestart. Design: m0146\-0160\-per\-database\-catalogs.md. Found alongside: M0150\-0031 to M0150\-0036.
 - [x] **M0146\-0161 — WRONG RESULTS: table GRANTs \(relacl\) are lost on restart** \(filed
   2026\-10\-12 by M0146\-0157; S2\)\. At HEAD `0fbe34f51`'s parent: `CREATE ROLE ro; CREATE TABLE
   sx\(v int\); GRANT SELECT ON sx TO ro` shows `relacl = \{postgres=arwdDxtm/postgres,ro=r/postgres\}`;
@@ -19727,6 +19729,42 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   Origin: P0-E32
   - select attmissingval, or ::text, prints the first byte of the array \(PG: \{4\}\). The value on disk is right, a PG server reads it. First step: render anyarray columns by the element type in the array's header, where operators\_storage.go renders attacl.
+- [ ] **M0150-0031 — operators, casts, transforms and event triggers belong to the whole cluster** \(filed 2026\-12\-13 by M0146\-0160; S2 — wrong results or lost objects, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0160
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - An event trigger made in one database is listed, and looked up for firing, in all of them. An operator of the same signature in a second database replaces the function of the first, and only one of the two survives a restart. In a CREATE DATABASE database, CREATE OPERATOR finds no function and makes a shell, and CREATE EVENT TRIGGER fails with: function evf\(\) does not exist.
+  - First step: add DBOid to UserOperator, Cast, Transform and EventTrigger and to their registry keys, and pass the session's database to the routine lookup. CatalogRowDB and clusterWideObjectRel \(executor\) can then go.
+- [ ] **M0150-0032 — CREATE DATABASE ... TEMPLATE loses the template's sequences and other objects** \(filed 2026\-12\-13 by M0146\-0160; S2 — wrong results or lost objects, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0160
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create database t2 template t1, where t1 has a serial table: t2 works until a restart, then its sequences are gone and an INSERT fails with a not\-null violation. Collations, dictionaries, wrappers and publications of t1 are missing in t2 at once. PG copies the whole directory. First step: the clone in postmaster/database\_ddl.go copies tables only; after the copy run the per\-database reloads of internal/initdb on the new database's heaps. The copies have the template's OIDs, so the heap\-TID caches \(SetCollationHeapTID and others\) then need the database in their key.
+- [ ] **M0150-0033 — triggers and comments are lost at a restart** \(filed 2026\-12\-13 by M0146\-0160; S2 — wrong results or lost objects, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0160
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create trigger ... before insert: after a restart pg\_trigger is empty and the trigger does not fire, in every database. COMMENT ON SEQUENCE, TABLE and COLUMN give NULL. Nothing writes pg\_trigger or pg\_description. First step: write both in CREATE / DROP TRIGGER and COMMENT, and reload them per database \(forEachCatalogDB\).
+- [ ] **M0150-0034 — a rolled\-back DROP SEQUENCE loses the sequence until a restart** \(filed 2026\-12\-13 by M0146\-0160; S2 — wrong results or lost objects, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0160
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - begin; drop sequence sq; rollback; select nextval\('sq'\) fails with: relation "sq" does not exist. The rows on disk are right. First step: defer the drop to commit, as PendingTableDrop does for tables. Related: ALTER TABLE ... DROP COLUMN keeps the sequence the column owns \(PG drops it\).
+- [ ] **M0150-0035 — ALTER SERVER reports success and does nothing** \(filed 2026\-12\-13 by M0146\-0160\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0160
+  - alter server s options \(set host 'h2'\), options \(add ...\) and version '2' leave pg\_foreign\_server unchanged. First step: the server arm next to the foreign\-data wrapper one \(operators\_ddl.go\), then writeForeignServerCatalogRow.
+- [ ] **M0150-0036 — small catalog differences outside postgres and in sequences** \(filed 2026\-12\-13 by M0146\-0160\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0160
+  - pg\_publication\_tables, pg\_am, pg\_opfamily and pg\_opclass list the objects of every database; pg\_ts\_config\_map is empty and pg\_publication\_rel.prrelid is the OID of a postgres table outside postgres; CREATE OPERATOR CLASS writes no pg\_amop rows.
+  - CREATE SEQUENCE ignores CACHE; pg\_sequences shows int for AS int \(PG: integer\); a clean restart skips up to 32 values \(PG goes on with the next one\).
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

@@ -76,8 +76,8 @@ func PGPublicationNamespaceColumnsPG18() []catalog.Column {
 	}
 }
 
-func pgPublicationNamespaceRel() storage.RelFileNode {
-	return storage.RelFileNode{DBOid: catalog.DefaultDBOid, RelOid: pgPublicationNamespaceRelOID, Fork: storage.MainFork}
+func pgPublicationNamespaceRel(ctx *Context) storage.RelFileNode {
+	return storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: pgPublicationNamespaceRelOID, Fork: storage.MainFork}
 }
 
 // writePublicationNamespaceRows journals one pg_publication_namespace row
@@ -99,7 +99,7 @@ func writePublicationNamespaceRows(ctx *Context, pub *catalog.Publication, schem
 		}
 		pnOID := im.AllocOID()
 		row := Row{NewIntDatum(int64(pnOID)), NewIntDatum(int64(pub.OID)), NewIntDatum(int64(nsp))}
-		tid, err := writeHeapRowCanonical(ctx, pgPublicationNamespaceRel(), PGPublicationNamespaceColumnsPG18(), row)
+		tid, err := writeHeapRowCanonical(ctx, pgPublicationNamespaceRel(ctx), PGPublicationNamespaceColumnsPG18(), row)
 		if err != nil {
 			return err
 		}
@@ -142,7 +142,7 @@ func deletePublicationNamespaceRows(ctx *Context, pubOID uint32, schemas []strin
 		return
 	}
 	// pnpubid at offset 4, pnnspid at offset 8.
-	stampCatalogRows(ctx, pgPublicationNamespaceRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgPublicationNamespaceRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 12 && binary.LittleEndian.Uint32(data[4:8]) == pubOID &&
 			nsps[binary.LittleEndian.Uint32(data[8:12])]
 	})
@@ -168,12 +168,12 @@ func buildPGPublicationRow(pub *catalog.Publication) Row {
 	}
 }
 
-func pgPublicationRel() storage.RelFileNode {
-	return storage.RelFileNode{DBOid: catalog.DefaultDBOid, RelOid: pgPublicationRelOID, Fork: storage.MainFork}
+func pgPublicationRel(ctx *Context) storage.RelFileNode {
+	return storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: pgPublicationRelOID, Fork: storage.MainFork}
 }
 
-func pgPublicationRelRel() storage.RelFileNode {
-	return storage.RelFileNode{DBOid: catalog.DefaultDBOid, RelOid: pgPublicationRelRelOID, Fork: storage.MainFork}
+func pgPublicationRelRel(ctx *Context) storage.RelFileNode {
+	return storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: pgPublicationRelRelOID, Fork: storage.MainFork}
 }
 
 // upsertPublicationCatalogRow journals one publication's CURRENT base-row
@@ -194,9 +194,9 @@ func upsertPublicationCatalogRow(ctx *Context, pub *catalog.Publication) error {
 	var err error
 	if old, ok := im.PublicationHeapTID(pub.OID); ok {
 		oldTID := storage.ItemPointer{Block: storage.BlockNumber(old.Block), Offset: old.Offset}
-		tid, err = updateHeapRowCanonicalPG(ctx, pgPublicationRel(), PGPublicationColumnsPG18(), oldTID, row)
+		tid, err = updateHeapRowCanonicalPG(ctx, pgPublicationRel(ctx), PGPublicationColumnsPG18(), oldTID, row)
 	} else {
-		tid, err = writeHeapRowCanonical(ctx, pgPublicationRel(), PGPublicationColumnsPG18(), row)
+		tid, err = writeHeapRowCanonical(ctx, pgPublicationRel(ctx), PGPublicationColumnsPG18(), row)
 	}
 	if err != nil {
 		return err
@@ -259,7 +259,7 @@ func writePublicationMemberRowsFor(ctx *Context, pub *catalog.Publication, table
 			prqual,
 			prattrs,
 		}
-		tid, err := writeHeapRowCanonical(ctx, pgPublicationRelRel(), PGPublicationRelColumnsPG18(), row)
+		tid, err := writeHeapRowCanonical(ctx, pgPublicationRelRel(ctx), PGPublicationRelColumnsPG18(), row)
 		if err != nil {
 			return err
 		}
@@ -318,15 +318,15 @@ func deletePublicationCatalogRows(ctx *Context, pubOID uint32) {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return
 	}
-	stampCatalogRows(ctx, pgPublicationRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgPublicationRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 4 && binary.LittleEndian.Uint32(data[0:4]) == pubOID
 	})
 	// pg_publication_rel: prpubid is column 1 (offset 4).
-	stampCatalogRows(ctx, pgPublicationRelRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgPublicationRelRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 8 && binary.LittleEndian.Uint32(data[4:8]) == pubOID
 	})
 	// pg_publication_namespace: pnpubid is column 1 (offset 4).
-	stampCatalogRows(ctx, pgPublicationNamespaceRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgPublicationNamespaceRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 8 && binary.LittleEndian.Uint32(data[4:8]) == pubOID
 	})
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
@@ -359,7 +359,7 @@ func deletePublicationMemberRows(ctx *Context, pubOID uint32, tables []string) {
 		return
 	}
 	// pg_publication_rel: prpubid at offset 4, prrelid at offset 8.
-	stampCatalogRows(ctx, pgPublicationRelRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgPublicationRelRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 12 && binary.LittleEndian.Uint32(data[4:8]) == pubOID &&
 			rels[binary.LittleEndian.Uint32(data[8:12])]
 	})

@@ -3117,6 +3117,8 @@ type InMemory struct {
 	// synthesized for pg_dump / catalog parity. DU-002 slice 242. Keyed by
 	// compositeKey. M0122-0007 4e follow-up.
 	compositeTypes map[string]*CompositeType
+	// catalogRowDBs: object OID → database OID, see CatalogRowDB.
+	catalogRowDBs sync.Map
 	// rangeTypes holds user-defined range types created via
 	// CREATE TYPE ... AS RANGE (subtype = ..., ...), keyed by lower-case name,
 	// so pg_type (typtype='r'/'m') and pg_range heap/virtual rows can be
@@ -14481,6 +14483,14 @@ func (c *InMemory) SchemaNameForOID(oid uint32) string {
 	return ""
 }
 
+// CatalogRowDB is the database whose catalog heap holds the row of object oid,
+// recording dbOid when none is known yet. It serves the kinds of object whose
+// registry does not say (executor clusterWideObjectRel). M0146-0160.
+func (c *InMemory) CatalogRowDB(oid, dbOid uint32) uint32 {
+	v, _ := c.catalogRowDBs.LoadOrStore(oid, dbOid)
+	return v.(uint32)
+}
+
 // SchemaHeapTID is a pg_namespace heap-row locator (block, line pointer) —
 // the catalog package's storage.ItemPointer analog, kept local to avoid an
 // import cycle. B1.1 TID-carrying cache (doc 02a §3.3).
@@ -15351,7 +15361,7 @@ func (c *InMemory) SetCollationSchema(name, schema, newSchema string, dbOid ...u
 func (c *InMemory) CreateCollationDuringRecovery(uc *UserCollation, schema string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{schemaDBOid([]uint32{uc.DBOid})})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
@@ -15359,13 +15369,12 @@ func (c *InMemory) CreateCollationDuringRecovery(uc *UserCollation, schema strin
 	// B2.2 slice 4: respect a caller-set DBOid; the zero fallback is
 	// DefaultDBOid — which is ALSO what live postgres-DB sessions key on
 	// (NamespaceDBOid maps PostgresDBOid→DefaultDBOid for namespace-scoped
-	// registries), so the heap reload leaves DBOid unset. Cross-database
-	// collations remain non-dbOid-aware (pre-existing ledger row).
+	// registries).
 	if uc.DBOid == 0 {
 		uc.DBOid = DefaultDBOid
 	}
 	for i, existing := range c.userCollations {
-		if existing.OID == uc.OID {
+		if existing.OID == uc.OID && existing.DBOid == uc.DBOid {
 			c.userCollations[i] = uc
 			if uc.OID >= c.nextOID {
 				c.nextOID = uc.OID + 1
@@ -15509,7 +15518,7 @@ func (c *InMemory) DropConversion(name, schema string, dbOid ...uint32) bool {
 func (c *InMemory) CreateConversionDuringRecovery(uc *UserConversion, schema string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{schemaDBOid([]uint32{uc.DBOid})})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
@@ -15521,7 +15530,7 @@ func (c *InMemory) CreateConversionDuringRecovery(uc *UserConversion, schema str
 		uc.DBOid = DefaultDBOid
 	}
 	for i, existing := range c.userConversions {
-		if existing.OID == uc.OID {
+		if existing.OID == uc.OID && existing.DBOid == uc.DBOid {
 			c.userConversions[i] = uc
 			if uc.OID >= c.nextOID {
 				c.nextOID = uc.OID + 1
@@ -15918,7 +15927,7 @@ func (c *InMemory) PGTSDictRowsForDBOid(dbOid uint32) [][]string {
 func (c *InMemory) CreateTSDictDuringRecovery(ud *UserTSDict, schema string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{schemaDBOid([]uint32{ud.DBOid})})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
@@ -15929,7 +15938,7 @@ func (c *InMemory) CreateTSDictDuringRecovery(ud *UserTSDict, schema string) {
 		ud.DBOid = DefaultDBOid
 	}
 	for i, existing := range c.userTSDicts {
-		if existing.OID == ud.OID {
+		if existing.OID == ud.OID && existing.DBOid == ud.DBOid {
 			c.userTSDicts[i] = ud
 			if ud.OID >= c.nextOID {
 				c.nextOID = ud.OID + 1
@@ -16575,7 +16584,7 @@ func (c *InMemory) ReplaceTSConfigMappingDictDuringRecovery(name, schema string,
 func (c *InMemory) CreateTSConfigDuringRecovery(uc *UserTSConfig, schema string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{schemaDBOid([]uint32{uc.DBOid})})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
@@ -16586,7 +16595,7 @@ func (c *InMemory) CreateTSConfigDuringRecovery(uc *UserTSConfig, schema string)
 		uc.DBOid = DefaultDBOid
 	}
 	for i, existing := range c.userTSConfigs {
-		if existing.OID == uc.OID {
+		if existing.OID == uc.OID && existing.DBOid == uc.DBOid {
 			c.userTSConfigs[i] = uc
 			if uc.OID >= c.nextOID {
 				c.nextOID = uc.OID + 1
@@ -21669,7 +21678,7 @@ func (c *InMemory) RegisterUserOperatorFamilyDuringRecovery(f *UserOperatorFamil
 	if c.userOperatorFamilies == nil {
 		c.userOperatorFamilies = make(map[string]*UserOperatorFamily)
 	}
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{schemaDBOid([]uint32{f.DBOid})})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}
@@ -21903,7 +21912,7 @@ func (c *InMemory) RegisterUserOperatorClassDuringRecovery(oc *UserOperatorClass
 	if c.userOperatorClasses == nil {
 		c.userOperatorClasses = make(map[string]*UserOperatorClass)
 	}
-	nsOID := c.schemaOIDAnyLocked(schema)
+	nsOID := c.schemaOIDInLocked(schema, []uint32{schemaDBOid([]uint32{oc.DBOid})})
 	if nsOID == 0 {
 		nsOID = c.schemas["public"]
 	}

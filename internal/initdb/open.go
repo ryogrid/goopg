@@ -1910,7 +1910,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// 02a §2) — replaced replayTransformDDLRecords' bespoke WAL scan (kinds
 	// 36/37, retired). Order relative to schema replay does not matter —
 	// transforms are keyed by (type, language), not by schema OID.
-	if err := reloadUserTransformsFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadUserTransformsFromHeap(mgr, cat, clog, cat.DBOID()); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -1930,7 +1930,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// replaySchemaDDLRecords above has repopulated the schema OID map. (Text
 	// search CONFIGURATION — pg_ts_config/config_map, kinds 106-113 — stays on
 	// its bespoke records below until B3.6.)
-	if err := reloadUserTSDictsFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadUserTSDictsFromHeap(mgr, cat, clog, cat.DBOID()); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -1941,7 +1941,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// (kinds 106-113, retired). Runs after the pg_ts_dict reload above so a
 	// mapping's mapdict references a known dictionary; schema-scoped, so it
 	// also runs after replaySchemaDDLRecords.
-	if err := reloadUserTSConfigsFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadUserTSConfigsFromHeap(mgr, cat, clog, cat.DBOID()); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -1989,7 +1989,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 
 	// Collations come before the types: an attribute of a composite type names
 	// its collation by OID (P0-E26). They need the schemas only.
-	if err := reloadUserCollationsFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadUserCollationsFromHeap(mgr, cat, clog, cat.DBOID()); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -2101,6 +2101,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			dbOid == catalog.PostgresDBOid || dbOid == cat.DBOID() {
 			continue
 		}
+		// The attributes of a composite type name their collation by OID.
+		if err := reloadUserCollationsFromHeap(mgr, cat, clog, dbOid); err != nil {
+			_ = pool.Close()
+			_ = walWriter.Close()
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: collations (db %q oid %d): %w", dbName, dbOid, err)
+		}
 		if err := reloadUserTypesFromHeap(mgr, cat, clog, dbOid, false); err != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
@@ -2113,6 +2120,24 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			_ = mgr.Close()
 			return nil, fmt.Errorf("goopg: user table heap load (db %q oid %d): %w", dbName, dbOid, err)
 		}
+	}
+
+	// The kinds read above for the connecting database, before the database list
+	// existed. A configuration's mappings name its dictionaries. M0146-0160.
+	if err := forEachUserDatabase(cat, func(heapDBOid uint32) error {
+		for _, reload := range []func(*storage.Manager, *catalog.InMemory, *transam.CLog, uint32) error{
+			reloadUserTransformsFromHeap, reloadUserTSDictsFromHeap, reloadUserTSConfigsFromHeap,
+		} {
+			if err := reload(mgr, cat, clog, heapDBOid); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: per-database catalog reload: %w", err)
 	}
 
 	// M0143-0002f: register each distinct-dbOid database's OWN
@@ -2182,7 +2207,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// replaySequenceDDLRecords' bespoke WAL scan (kinds 65/66, retired) and
 	// folds in the former reloadSequenceHeapTIDs TID seeding.
 	if cat != nil {
-		if err := reloadSequencesFromHeap(mgr, cat, clog); err != nil {
+		if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadSequencesFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
 			_ = mgr.Close()
@@ -2911,7 +2936,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// B3.4: foreign-data trio reload (FDW → server → user-mapping); runs
 	// after the role reload so umuser reverses to a role name (kinds 126-129
 	// retired).
-	if err := reloadForeignDataFromHeap(mgr, cat, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadForeignDataFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -2923,7 +2948,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// replayPubSubDDLRecords' bespoke WAL scan (kinds 50-52, retired;
 	// subscription 53-55 stays bespoke for B4). Runs after the table reload
 	// above so pg_publication_rel.prrelid resolves to a qualified name.
-	if err := reloadUserPublicationsFromHeap(mgr, cat, pubsub, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error {
+			return reloadUserPublicationsFromHeap(mgr, cat, pubsub, clog, heapDBOid)
+		}); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -2964,7 +2991,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// index) — replaced replayAccessMethodDDLRecords' bespoke WAL scan
 	// (kinds 70/71, retired). Keyed by name, so order relative to schema
 	// replay does not matter.
-	if err := reloadUserAccessMethodsFromHeap(mgr, cat, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserAccessMethodsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -2990,7 +3017,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// B2.2a: casts reload from the pg_cast HEAP (generic scan) — replaced
 	// replayCastDDLRecords' bespoke WAL scan (kinds 38/39, retired).
 	if cat != nil {
-		if err := reloadUserCastsFromHeap(mgr, cat, clog); err != nil {
+		if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserCastsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
 			_ = mgr.Close()
@@ -3001,7 +3028,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// scan, doc 02a §2) — replaced replayOperatorDDLRecords' bespoke WAL
 	// scan (kinds 83/84, retired). Still runs after schema replay (above)
 	// since an operator's registry key embeds its schema name.
-	if err := reloadUserOperatorsFromHeap(mgr, cat, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserOperatorsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -3023,7 +3050,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 	// B2.2 slice 4: conversions reload from their heap, after the routines (the
 	// conproc name fallback) and after the schemas.
-	if err := reloadUserConversionsFromHeap(mgr, cat, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserConversionsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -3036,7 +3063,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// 85-92, retired). Still runs after the operator reload above (schema
 	// replay must have already run, and a class's AS-list OPERATOR entries
 	// reference user operators by OID).
-	if err := reloadOpClassFamilyFromHeap(mgr, cat, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadOpClassFamilyFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()

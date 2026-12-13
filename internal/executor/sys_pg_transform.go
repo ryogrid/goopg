@@ -49,12 +49,9 @@ func buildPGTransformRow(tf *catalog.Transform) Row {
 	}
 }
 
-func pgTransformRel() storage.RelFileNode {
-	return storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
-		RelOid: pgTransformRelOID,
-		Fork:   storage.MainFork,
-	}
+// pgTransformRel is the heap holding an object's row: see clusterWideObjectRel.
+func pgTransformRel(ctx *Context, oid uint32) storage.RelFileNode {
+	return clusterWideObjectRel(ctx, pgTransformRelOID, oid)
 }
 
 // writeTransformCatalogRow journals CREATE TRANSFORM: a pg_transform heap
@@ -72,16 +69,16 @@ func writeTransformCatalogRow(ctx *Context, tf *catalog.Transform) error {
 		return err
 	}
 	stampTransformRow(ctx, tf.OID)
-	tid, err := writeHeapRowCanonical(ctx, pgTransformRel(), PGTransformColumnsPG18(), buildPGTransformRow(tf))
+	tid, err := writeHeapRowCanonical(ctx, pgTransformRel(ctx, tf.OID), PGTransformColumnsPG18(), buildPGTransformRow(tf))
 	if err != nil {
 		return err
 	}
 	blk, off := uint32(tid.Block), tid.Offset
-	if err := insertCanonicalSysBtreeLeaf(ctx, pgTransformOidIndexOID,
+	if err := insertCanonicalSysBtreeLeafInDB(ctx, pgTransformRel(ctx, tf.OID).DBOid, pgTransformOidIndexOID,
 		buildIndexTupleOidKey(blk, off, tf.OID), cmpKeyUint32); err != nil {
 		return err
 	}
-	if err := insertCanonicalSysBtreeLeaf(ctx, pgTransformTypeLangIndexOID,
+	if err := insertCanonicalSysBtreeLeafInDB(ctx, pgTransformRel(ctx, tf.OID).DBOid, pgTransformTypeLangIndexOID,
 		buildIndexTupleOidOidKey(blk, off,
 			catalog.TypeNameToOID(tf.TypeName), catalog.LanguageNameToOID(tf.Lang)),
 		cmpKeyOidOid); err != nil {
@@ -107,7 +104,7 @@ func deleteTransformCatalogRow(ctx *Context, transformOID uint32) {
 // stampTransformRow marks every live row for transformOID deleted. The
 // caller must have materialized the writer XID.
 func stampTransformRow(ctx *Context, transformOID uint32) {
-	stampCatalogRows(ctx, pgTransformRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgTransformRel(ctx, transformOID), ctx.Tx.XID, func(data []byte) bool {
 		if len(data) < 4 {
 			return false
 		}

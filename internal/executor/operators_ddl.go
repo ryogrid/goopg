@@ -9680,6 +9680,11 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 		if o.ctx.WAL != nil {
 			dropSequenceCatalogHeapRow(o.ctx, seqName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) // B1.3: pg_sequence heap row
 		}
+		seqObj := parser.ObjectName{Name: seqName}
+		if i := lastDotIndex(seqName); i >= 0 {
+			seqObj = parser.ObjectName{Schema: seqName[:i], Name: seqName[i+1:]}
+		}
+		dropSequenceRelation(o.ctx, seqObj, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	}
 	// If this table was shadowing a permanent one, restore it. M0097-0003.
 	restoreTempShadow(o.ctx, strings.ToLower(name.Name))
@@ -21224,6 +21229,18 @@ func stampOwnAndLegacyCatalogRows(ctx *Context, relOID uint32, xmax storage.Tran
 	}
 }
 
+// clusterWideObjectRel is the heap of relOID that holds object oid's row.
+// Operators, casts, transforms and event triggers are registered for the whole
+// cluster (M0150-0031), so a session can change one that another database's
+// heap holds; the row is written where the object was created. M0146-0160.
+func clusterWideObjectRel(ctx *Context, relOID, oid uint32) storage.RelFileNode {
+	dbOid := tableCatalogHeapDBOid(ctx)
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		dbOid = im.CatalogRowDB(oid, dbOid)
+	}
+	return storage.RelFileNode{DBOid: dbOid, RelOid: relOID, Fork: storage.MainFork}
+}
+
 // catalogTupleDeleted reports whether h has a deleter other than one that
 // rolled back: such a row version is the live one again. M0146-0161a.
 func catalogTupleDeleted(ctx *Context, h storage.HeapTupleHeader) bool {
@@ -24564,8 +24581,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			if o.ctx.WAL != nil {
 				dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(name.String())), seqDBOid) // B1.3: pg_sequence heap row
 			}
-			// Remove the virtual catalog entry created for SELECT * FROM seq_name. M0097-0024.
-			_ = o.ctx.Catalog.DropTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			dropSequenceRelation(o.ctx, name, seqDBOid)
 		}
 		return nil
 	}
@@ -25754,7 +25770,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		}
 		fdw.HandlerOID, fdw.ValidatorOID = handlerOID, validatorOID
 		fdw.Options = merged
-		return nil
+		return writeFdwCatalogRow(o.ctx, fdw)
 	}
 	switch s.ObjType {
 	case "server":

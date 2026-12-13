@@ -68,12 +68,9 @@ func buildPGEventTriggerRow(et *catalog.EventTrigger) Row {
 	}
 }
 
-func pgEventTriggerRel() storage.RelFileNode {
-	return storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
-		RelOid: pgEventTriggerRelOID,
-		Fork:   storage.MainFork,
-	}
+// pgEventTriggerRel is the heap holding an object's row: see clusterWideObjectRel.
+func pgEventTriggerRel(ctx *Context, oid uint32) storage.RelFileNode {
+	return clusterWideObjectRel(ctx, pgEventTriggerRelOID, oid)
 }
 
 // upsertEventTriggerCatalogRow journals one event trigger's CURRENT registry
@@ -92,20 +89,20 @@ func upsertEventTriggerCatalogRow(ctx *Context, et *catalog.EventTrigger) error 
 	var err error
 	if old, ok := im.EventTriggerHeapTID(et.OID); ok {
 		oldTID := storage.ItemPointer{Block: storage.BlockNumber(old.Block), Offset: old.Offset}
-		tid, err = updateHeapRowCanonicalPG(ctx, pgEventTriggerRel(), PGEventTriggerColumnsPG18(), oldTID, row)
+		tid, err = updateHeapRowCanonicalPG(ctx, pgEventTriggerRel(ctx, et.OID), PGEventTriggerColumnsPG18(), oldTID, row)
 	} else {
-		tid, err = writeHeapRowCanonical(ctx, pgEventTriggerRel(), PGEventTriggerColumnsPG18(), row)
+		tid, err = writeHeapRowCanonical(ctx, pgEventTriggerRel(ctx, et.OID), PGEventTriggerColumnsPG18(), row)
 	}
 	if err != nil {
 		return err
 	}
 	im.SetEventTriggerHeapTID(et.OID, catalog.SchemaHeapTID{Block: uint32(tid.Block), Offset: tid.Offset})
 	blk, off := uint32(tid.Block), tid.Offset
-	if err := insertCanonicalSysBtreeLeaf(ctx, pgEventTriggerOidIndexOID,
+	if err := insertCanonicalSysBtreeLeafInDB(ctx, pgEventTriggerRel(ctx, et.OID).DBOid, pgEventTriggerOidIndexOID,
 		buildIndexTupleOidKey(blk, off, et.OID), cmpKeyUint32); err != nil {
 		return err
 	}
-	if err := insertCanonicalSysBtreeLeaf(ctx, pgEventTriggerEvtnameIndexOID,
+	if err := insertCanonicalSysBtreeLeafInDB(ctx, pgEventTriggerRel(ctx, et.OID).DBOid, pgEventTriggerEvtnameIndexOID,
 		buildIndexTupleNameKey(blk, off, et.Name), cmpKeyName); err != nil {
 		return err
 	}
@@ -123,7 +120,7 @@ func deleteEventTriggerCatalogRow(ctx *Context, evtOID uint32) {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return
 	}
-	stampCatalogRows(ctx, pgEventTriggerRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgEventTriggerRel(ctx, evtOID), ctx.Tx.XID, func(data []byte) bool {
 		if len(data) < 4 {
 			return false
 		}

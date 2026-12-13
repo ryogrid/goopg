@@ -2106,8 +2106,8 @@ var errSkipBuiltinRow = fmt.Errorf("catalog reload: builtin row skipped")
 //
 // Pre-B1.3b data dirs (sequences journaled only via kind-65) need re-init:
 // their counters have no physical page and the WAL scanner is gone.
-func reloadSequencesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
-	return reloadSequencesFromHeapMode(mgr, cat, clog, false)
+func reloadSequencesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
+	return reloadSequencesFromHeapMode(mgr, cat, clog, heapDBOid, false)
 }
 
 // reloadSequencesFromHeapMode is reloadSequencesFromHeap; with onlyNew it
@@ -2115,12 +2115,11 @@ func reloadSequencesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 // catalog refresh uses that: a known sequence's counter follows its replayed
 // XLOG_SEQ_LOG pages through the sequence replay hook, and a refresh must
 // not put an older page read back over it. M0149-0077c.
-func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, onlyNew bool) error {
+func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, onlyNew bool) error {
 	// OWNED BY map: seqrelid → (tableOID, attnum) from pg_depend auto rows.
 	depCols := executor.PGDependColumnsPG18()
 	type depRow struct{ objid, refobjid, refsubid uint32 }
-	depRel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2608, Fork: storage.MainFork}
-	depRaw, err := scanCatalogHeapRows(mgr, depRel, clog, "pg_depend",
+	depRaw, err := scanOwnAndLegacyCatalogRows(mgr, cat, clog, heapDBOid, 2608, "pg_depend",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
 			decoded := make(executor.Row, len(depCols))
@@ -2151,7 +2150,7 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 		decoded executor.Row
 		tid     storage.ItemPointer
 	}
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2224, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2224, Fork: storage.MainFork}
 	cols := executor.PGSequenceColumnsPG18()
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_sequence",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
@@ -2181,10 +2180,8 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 		if onlyNew && executor.LookupSequence(name, dbOid) != nil {
 			continue
 		}
-		// Counter from the physical sequence page — it lives at the
-		// USER-DATA location base/<cat.DBOID()> (the session's physical
-		// database), not the catalog-heap base/1 + mirror scheme.
-		seqFile := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: seqrelid, Fork: storage.MainFork}
+		// Counter from the physical sequence page, in its own database.
+		seqFile := storage.RelFileNode{DBOid: heapDBOid, RelOid: seqrelid, Fork: storage.MainFork}
 		last, logCnt, called, haveCounter := readSequencePageTuple(mgr, seqFile, page)
 		p := xlog.SequenceStatePayload{
 			Name:      name,
@@ -2194,7 +2191,7 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 			Min:       d[5].Int,
 			Cache:     d[6].Int,
 			Cycle:     d[7].BoolValue(),
-			DataType:  catalog.OIDToTypeName(uint32(d[1].Int)),
+			DataType:  executor.SequenceDataTypeName(uint32(d[1].Int)),
 			DBOid:     dbOid,
 		}
 		if haveCounter {
@@ -2694,6 +2691,30 @@ func reloadUserEnumsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 	return nil
 }
 
+// forEachCatalogDB calls f with the heap OID of every database that has its own
+// catalogs: the connecting one (postgres) first, then those in the database
+// list, which must be loaded. M0146-0160.
+func forEachCatalogDB(cat *catalog.InMemory, f func(heapDBOid uint32) error) error {
+	if err := f(cat.DBOID()); err != nil {
+		return err
+	}
+	return forEachUserDatabase(cat, f)
+}
+
+// forEachUserDatabase is forEachCatalogDB without the connecting database.
+func forEachUserDatabase(cat *catalog.InMemory, f func(heapDBOid uint32) error) error {
+	for _, name := range cat.ListDatabases() {
+		dbOid := cat.DatabaseOid(name)
+		if dbOid == 0 || dbOid == catalog.DefaultDBOid || dbOid == catalog.PostgresDBOid || dbOid == cat.DBOID() {
+			continue
+		}
+		if err := f(dbOid); err != nil {
+			return fmt.Errorf("database %q (oid %d): %w", name, dbOid, err)
+		}
+	}
+	return nil
+}
+
 // scanOwnAndLegacyCatalogRows is scanCatalogHeapRows over one database's heap
 // of relOID and, when that is not the connecting catalog's, over that one's
 // too: enum labels and domain CHECKs of every database went there before
@@ -2908,13 +2929,13 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 // 38/39). Fully physical: the six pg_cast columns map 1:1 onto the Cast
 // registry; source/target type names revive via pgTypeCanonical for
 // builtins and the user pg_type rows otherwise.
-func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	castCols := executor.PGCastColumnsPG18()
 	type castRow struct {
 		oid, source, target, funcOID uint32
 		context, method              string
 	}
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2605, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2605, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_cast",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -2959,6 +2980,7 @@ func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 		if src == "" || tgt == "" {
 			continue // endpoint type gone (dropped) — dead cast
 		}
+		cat.CatalogRowDB(cr.oid, catalog.NamespaceDBOid(heapDBOid))
 		cat.RegisterCastDuringRecovery(src, tgt, cr.context, cr.method, cr.oid, cr.funcOID)
 	}
 	return nil
@@ -3051,13 +3073,13 @@ func reloadUserAggregatesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 // lookups. Shell operators (oprcode=0) reload as shells, exactly as the
 // pre-crash server held them. Seeds the operator TID cache so a post-restart
 // back-patch or shell fill-in updates the row in place.
-func reloadUserOperatorsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadUserOperatorsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	opCols := executor.PGOperatorColumnsPG18()
 	type opRow struct {
 		op  catalog.UserOperator
 		tid storage.ItemPointer
 	}
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2617, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2617, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_operator",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3096,6 +3118,7 @@ func reloadUserOperatorsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 		if schema == "" {
 			schema = "public"
 		}
+		cat.CatalogRowDB(or.op.OID, catalog.NamespaceDBOid(heapDBOid))
 		cat.RegisterUserOperatorDuringRecovery(&or.op, schema)
 		cat.SetOperatorHeapTID(or.op.OID, catalog.SchemaHeapTID{Block: uint32(or.tid.Block), Offset: or.tid.Offset})
 	}
@@ -3134,13 +3157,13 @@ func reloadTypeNameForOID(cat *catalog.InMemory, oid uint32) string {
 // resolved session DB; verified empirically — registering under cat.DBOID()
 // made every post-restart lookup miss). Cross-database collations remain
 // non-dbOid-aware (pre-existing ledger row).
-func reloadUserCollationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadUserCollationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	collCols := executor.PGCollationColumnsPG18()
 	type collRow struct {
 		uc  catalog.UserCollation
 		tid storage.ItemPointer
 	}
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 3456, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3456, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_collation",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3181,6 +3204,7 @@ func reloadUserCollationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 		if schema == "" {
 			schema = "public"
 		}
+		cr.uc.DBOid = catalog.NamespaceDBOid(heapDBOid)
 		cat.CreateCollationDuringRecovery(&cr.uc, schema)
 		cat.SetCollationHeapTID(cr.uc.OID, catalog.SchemaHeapTID{Block: uint32(cr.tid.Block), Offset: cr.tid.Offset})
 	}
@@ -3193,13 +3217,13 @@ func reloadUserCollationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 // routines registry (user funcs) or the curated builtin set — "" when
 // neither resolves (the virtual view then renders from FuncOID, which is
 // the authoritative source anyway).
-func reloadUserConversionsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadUserConversionsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	convCols := executor.PGConversionColumnsPG18()
 	type convRow struct {
 		uc  catalog.UserConversion
 		tid storage.ItemPointer
 	}
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2607, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2607, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_conversion",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3246,6 +3270,7 @@ func reloadUserConversionsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, 
 		if schema == "" {
 			schema = "public"
 		}
+		cr.uc.DBOid = catalog.NamespaceDBOid(heapDBOid)
 		cat.CreateConversionDuringRecovery(&cr.uc, schema)
 		cat.SetConversionHeapTID(cr.uc.OID, catalog.SchemaHeapTID{Block: uint32(cr.tid.Block), Offset: cr.tid.Offset})
 	}
@@ -3269,26 +3294,26 @@ func reloadUserConversionsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, 
 // Registries key on DefaultDBOid for postgres-DB sessions (NamespaceDBOid),
 // so the reload leaves DBOid unset and the *DuringRecovery zero-fallback
 // supplies it — the B2.2d rule.
-func reloadOpClassFamilyFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
-	if err := reloadOpFamiliesFromHeap(mgr, cat, clog); err != nil {
+func reloadOpClassFamilyFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
+	if err := reloadOpFamiliesFromHeap(mgr, cat, clog, heapDBOid); err != nil {
 		return err
 	}
-	if err := reloadOpClassesFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadOpClassesFromHeap(mgr, cat, clog, heapDBOid); err != nil {
 		return err
 	}
-	classByMember, err := scanAmMemberClassDepends(mgr, cat, clog)
+	classByMember, err := scanAmMemberClassDepends(mgr, cat, clog, heapDBOid)
 	if err != nil {
 		return err
 	}
-	if err := reloadAmOpMembersFromHeap(mgr, cat, clog, classByMember); err != nil {
+	if err := reloadAmOpMembersFromHeap(mgr, cat, clog, heapDBOid, classByMember); err != nil {
 		return err
 	}
-	return reloadAmProcMembersFromHeap(mgr, cat, clog, classByMember)
+	return reloadAmProcMembersFromHeap(mgr, cat, clog, heapDBOid, classByMember)
 }
 
-func reloadOpFamiliesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadOpFamiliesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGOpfamilyColumnsPG18()
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2753, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2753, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_opfamily",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3316,14 +3341,15 @@ func reloadOpFamiliesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog 
 		if schema == "" {
 			schema = "public"
 		}
+		fam.DBOid = catalog.NamespaceDBOid(heapDBOid)
 		cat.RegisterUserOperatorFamilyDuringRecovery(&fam, schema)
 	}
 	return nil
 }
 
-func reloadOpClassesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadOpClassesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGOpclassColumnsPG18()
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2616, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2616, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_opclass",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3355,6 +3381,7 @@ func reloadOpClassesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 		if schema == "" {
 			schema = "public"
 		}
+		oc.DBOid = catalog.NamespaceDBOid(heapDBOid)
 		cat.RegisterUserOperatorClassDuringRecovery(&oc, schema)
 	}
 	return nil
@@ -3363,13 +3390,12 @@ func reloadOpClassesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 // scanAmMemberClassDepends returns (member classid, member oid) → owning
 // opclass OID, read from the INTERNAL pg_depend rows the member writers
 // journal (see executor.writeAmMemberClassDependRow).
-func scanAmMemberClassDepends(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) (map[[2]uint32]uint32, error) {
+func scanAmMemberClassDepends(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) (map[[2]uint32]uint32, error) {
 	cols := executor.PGDependColumnsPG18()
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2608, Fork: storage.MainFork}
 	type dep struct {
 		classID, objID, refObjID uint32
 	}
-	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_depend(opclass members)",
+	rows, err := scanOwnAndLegacyCatalogRows(mgr, cat, clog, heapDBOid, 2608, "pg_depend(opclass members)",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
 			decoded := make(executor.Row, len(cols))
@@ -3394,9 +3420,9 @@ func scanAmMemberClassDepends(mgr *storage.Manager, cat *catalog.InMemory, clog 
 	return out, nil
 }
 
-func reloadAmOpMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, classByMember map[[2]uint32]uint32) error {
+func reloadAmOpMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, classByMember map[[2]uint32]uint32) error {
 	cols := executor.PGAmopColumnsPG18()
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2602, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2602, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_amop",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3429,9 +3455,9 @@ func reloadAmOpMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 	return nil
 }
 
-func reloadAmProcMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, classByMember map[[2]uint32]uint32) error {
+func reloadAmProcMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, classByMember map[[2]uint32]uint32) error {
 	cols := executor.PGAmprocColumnsPG18()
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2603, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2603, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_amproc",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3474,12 +3500,12 @@ func reloadAmProcMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 // OIDs, and the registry's two name fields reverse from trftype/trflang
 // (the cast-reload type-name pattern; the language name comes from the same
 // four-way builtin map LanguageNameToOID renders forward).
-func reloadUserTransformsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadUserTransformsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGTransformColumnsPG18()
 	type trfRow struct {
 		oid, typeOID, langOID, fromFn, toFn uint32
 	}
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 3576, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3576, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_transform",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3508,6 +3534,7 @@ func reloadUserTransformsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 		if typeName == "" || lang == "" {
 			continue // endpoint type or language gone — dead transform
 		}
+		cat.CatalogRowDB(tr.oid, catalog.NamespaceDBOid(heapDBOid))
 		cat.RegisterTransformDuringRecovery(typeName, lang, tr.oid, tr.fromFn, tr.toFn)
 	}
 	return nil
@@ -3547,34 +3574,42 @@ func reloadUserEventTriggersFromHeapMode(mgr *storage.Manager, cat *catalog.InMe
 		et  catalog.EventTrigger
 		tid storage.ItemPointer
 	}
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 3466, Fork: storage.MainFork}
-	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_event_trigger",
-		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
-			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
-			decoded := make(executor.Row, len(cols))
-			if derr := executor.DecodeRowIntoMctxPGTuple(decoded, cols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
-				return nil, false, derr
-			}
-			if uint32(decoded[0].Int) < catalog.FirstUserOID {
-				return nil, false, errSkipBuiltinRow
-			}
-			var tags []string
-			if lit := decoded[6].StringValue(); lit != "" && lit != "{}" {
-				tags = executor.ParseTextArrayLiteral(lit)
-			}
-			return etRow{
-				et: catalog.EventTrigger{
-					OID:     uint32(decoded[0].Int),
-					Name:    decoded[1].StringValue(),
-					Event:   decoded[2].StringValue(),
-					Owner:   uint32(decoded[3].Int),
-					FuncOID: uint32(decoded[4].Int),
-					Enabled: decoded[5].StringValue(),
-					Tags:    tags,
-				},
-				tid: tid,
-			}, sync, nil
-		})
+	decode := func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
+		natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
+		decoded := make(executor.Row, len(cols))
+		if derr := executor.DecodeRowIntoMctxPGTuple(decoded, cols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
+			return nil, false, derr
+		}
+		if uint32(decoded[0].Int) < catalog.FirstUserOID {
+			return nil, false, errSkipBuiltinRow
+		}
+		var tags []string
+		if lit := decoded[6].StringValue(); lit != "" && lit != "{}" {
+			tags = executor.ParseTextArrayLiteral(lit)
+		}
+		return etRow{
+			et: catalog.EventTrigger{
+				OID:     uint32(decoded[0].Int),
+				Name:    decoded[1].StringValue(),
+				Event:   decoded[2].StringValue(),
+				Owner:   uint32(decoded[3].Int),
+				FuncOID: uint32(decoded[4].Int),
+				Enabled: decoded[5].StringValue(),
+				Tags:    tags,
+			},
+			tid: tid,
+		}, sync, nil
+	}
+	var rows []any
+	err := forEachCatalogDB(cat, func(heapDBOid uint32) error {
+		rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3466, Fork: storage.MainFork}
+		dbRows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_event_trigger", decode)
+		for _, raw := range dbRows {
+			cat.CatalogRowDB(raw.(etRow).et.OID, catalog.NamespaceDBOid(heapDBOid))
+		}
+		rows = append(rows, dbRows...)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -3605,15 +3640,16 @@ func reloadUserEventTriggersFromHeapMode(mgr *storage.Manager, cat *catalog.InMe
 // (prrelid → the qualified table name via cat.LookupTableByOID), then
 // registers each into the PubSub registry. Seeds the InMemory TID cache so a
 // post-restart ALTER PUBLICATION OWNER updates the base row in place.
-func reloadUserPublicationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, pubsub *catalog.PubSub, clog *transam.CLog) error {
-	return reloadUserPublicationsFromHeapMode(mgr, cat, pubsub, clog, false)
+func reloadUserPublicationsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, pubsub *catalog.PubSub, clog *transam.CLog, heapDBOid uint32) error {
+	return reloadUserPublicationsFromHeapMode(mgr, cat, pubsub, clog, heapDBOid, false)
 }
 
 // reloadUserPublicationsFromHeapMode is reloadUserPublicationsFromHeap; with
 // prune (a running standby's refresh after replay) it also forgets
 // publications the replayed heap no longer holds, so a DROP PUBLICATION on the
 // primary reaches the standby's walsenders. M0149-0039.
-func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, pubsub *catalog.PubSub, clog *transam.CLog, prune bool) error {
+func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, pubsub *catalog.PubSub, clog *transam.CLog, heapDBOid uint32, prune bool) error {
+	nsDBOid := catalog.NamespaceDBOid(heapDBOid)
 	// Pass 1: member rows, grouped by publication OID.
 	membersByPub := map[uint32][]string{}
 	colsByPub := map[uint32]map[string][]string{}
@@ -3624,7 +3660,7 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 		qual     string
 	}
 	prCols := executor.PGPublicationRelColumnsPG18()
-	prRel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 6106, Fork: storage.MainFork}
+	prRel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 6106, Fork: storage.MainFork}
 	prRows, err := scanCatalogHeapRows(mgr, prRel, clog, "pg_publication_rel",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3643,7 +3679,7 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 	}
 	for _, raw := range prRows {
 		pr := raw.(prMember)
-		tbl, ok := cat.LookupTableByOID(pr.rel)
+		tbl, ok := cat.LookupTableByOID(pr.rel, nsDBOid)
 		if !ok || tbl == nil {
 			continue
 		}
@@ -3677,7 +3713,7 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 	schemasByPub := map[uint32][]string{}
 	type pnMember struct{ pub, nsp uint32 }
 	pnCols := executor.PGPublicationNamespaceColumnsPG18()
-	pnRel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 6237, Fork: storage.MainFork}
+	pnRel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 6237, Fork: storage.MainFork}
 	pnRows, err := scanCatalogHeapRows(mgr, pnRel, clog, "pg_publication_namespace",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3699,7 +3735,7 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 
 	// Pass 2: base rows.
 	pubCols := executor.PGPublicationColumnsPG18()
-	pubRel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 6104, Fork: storage.MainFork}
+	pubRel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 6104, Fork: storage.MainFork}
 	type pubRow struct {
 		pub catalog.Publication
 		tid storage.ItemPointer
@@ -3743,7 +3779,6 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 	// NamespaceDBOid(ectx.CurrentDatabaseOid)). Stamping the raw cat.DBOID()
 	// here filed reloaded rows under 5 and made every publication vanish
 	// after a restart — the same mismatch f1e73ce0 fixed for pg_ts_config.
-	nsDBOid := catalog.NamespaceDBOid(cat.DBOID())
 	for _, raw := range rows {
 		pr := raw.(pubRow)
 		pr.pub.DBOid = nsDBOid
@@ -3777,17 +3812,17 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 // → role name). Options are text[] columns decoded to "{a,b}" and split via
 // ParseTextArrayLiteral. Per-database catalogs, so the reload keys under
 // DefaultDBOid (the registries' resolveDBOid default), matching live writes.
-func reloadForeignDataFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
-	if err := reloadFdwsFromHeap(mgr, cat, clog); err != nil {
+func reloadForeignDataFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
+	if err := reloadFdwsFromHeap(mgr, cat, clog, heapDBOid); err != nil {
 		return err
 	}
-	if err := reloadForeignServersFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadForeignServersFromHeap(mgr, cat, clog, heapDBOid); err != nil {
 		return err
 	}
-	if err := reloadUserMappingsFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadUserMappingsFromHeap(mgr, cat, clog, heapDBOid); err != nil {
 		return err
 	}
-	return reloadForeignTablesFromHeap(mgr, cat, clog)
+	return reloadForeignTablesFromHeap(mgr, cat, clog, heapDBOid)
 }
 
 // reloadForeignTablesFromHeap restores catalog.Table.ForeignServerName /
@@ -3801,9 +3836,9 @@ func reloadForeignDataFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 // catalog.PGForeignTableRowsForDBOid renders it from ForeignServerName rather
 // than from this heap — and it is what makes the planner's no-handler refusal
 // (foreignTableWithoutHandler) reachable after a restart.
-func reloadForeignTablesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadForeignTablesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGForeignTableColumnsPG18()
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 3118, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3118, Fork: storage.MainFork}
 	type ftRow struct {
 		server  string
 		options []string
@@ -3828,7 +3863,7 @@ func reloadForeignTablesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 	if err != nil {
 		return err
 	}
-	nsDBOid := catalog.NamespaceDBOid(cat.DBOID())
+	nsDBOid := catalog.NamespaceDBOid(heapDBOid)
 	for _, raw := range rows {
 		fr := raw.(ftRow)
 		if fr.server == "" {
@@ -3851,9 +3886,9 @@ func decodeOptions(d executor.Datum) []string {
 	return nil
 }
 
-func reloadFdwsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadFdwsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGForeignDataWrapperColumnsPG18()
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2328, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2328, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_foreign_data_wrapper",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -3878,14 +3913,15 @@ func reloadFdwsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *trans
 	}
 	for _, raw := range rows {
 		fdw := raw.(catalog.ForeignDataWrapper)
+		fdw.DBOid = catalog.NamespaceDBOid(heapDBOid)
 		cat.RegisterForeignDataWrapperDuringRecovery(&fdw)
 	}
 	return nil
 }
 
-func reloadForeignServersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadForeignServersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGForeignServerColumnsPG18()
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 1417, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 1417, Fork: storage.MainFork}
 	type srvRow struct {
 		name, fdwName, srvType, srvVersion string
 		options                            []string
@@ -3919,14 +3955,14 @@ func reloadForeignServersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 	}
 	for _, raw := range rows {
 		sr := raw.(srvRow)
-		cat.RegisterForeignServerDuringRecovery(sr.name, sr.fdwName, sr.srvType, sr.srvVersion, sr.options, sr.oid)
+		cat.RegisterForeignServerDuringRecovery(sr.name, sr.fdwName, sr.srvType, sr.srvVersion, sr.options, sr.oid, catalog.NamespaceDBOid(heapDBOid))
 	}
 	return nil
 }
 
-func reloadUserMappingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadUserMappingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGUserMappingColumnsPG18()
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 1418, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 1418, Fork: storage.MainFork}
 	type umRow struct {
 		user, server string
 		options      []string
@@ -3962,7 +3998,7 @@ func reloadUserMappingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 		if ur.server == "" {
 			continue // server gone — dead mapping
 		}
-		cat.RegisterUserMappingDuringRecovery(ur.user, ur.server, ur.options, ur.oid)
+		cat.RegisterUserMappingDuringRecovery(ur.user, ur.server, ur.options, ur.oid, catalog.NamespaceDBOid(heapDBOid))
 	}
 	return nil
 }
@@ -3974,13 +4010,13 @@ func reloadUserMappingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 // serialized text), so the reload is fully physical; only dictnamespace
 // reverses to a schema name for CreateTSDictDuringRecovery. Seeds the TID
 // cache so a post-restart ALTER updates the row in place.
-func reloadUserTSDictsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadUserTSDictsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGTSDictColumnsPG18()
 	type dictRow struct {
 		ud  catalog.UserTSDict
 		tid storage.ItemPointer
 	}
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 3600, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3600, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_ts_dict",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -4012,6 +4048,7 @@ func reloadUserTSDictsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 		if schema == "" {
 			schema = "public"
 		}
+		dr.ud.DBOid = catalog.NamespaceDBOid(heapDBOid)
 		cat.CreateTSDictDuringRecovery(&dr.ud, schema)
 		cat.SetTSDictHeapTID(dr.ud.OID, catalog.SchemaHeapTID{Block: uint32(dr.tid.Block), Offset: dr.tid.Offset})
 	}
@@ -4028,7 +4065,7 @@ func reloadUserTSDictsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 // mapping's mapdict OID is a dictionary the registry already knows (though
 // mapdict stays an OID in the mapping regardless). Seeds the base-row TID
 // cache for post-restart ALTER RENAME / SET SCHEMA.
-func reloadUserTSConfigsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadUserTSConfigsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	// Pass 1: config_map rows, grouped by mapcfg then token type.
 	type mapKey struct {
 		cfgOID  uint32
@@ -4036,7 +4073,7 @@ func reloadUserTSConfigsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 	}
 	mapRowsByCfg := map[uint32]map[int32]map[int32]uint32{} // cfgOID → tokType → seqno → dictOID
 	mapCols := executor.PGTSConfigMapColumnsPG18()
-	mapRel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 3603, Fork: storage.MainFork}
+	mapRel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3603, Fork: storage.MainFork}
 	if _, err := scanCatalogHeapRows(mgr, mapRel, clog, "pg_ts_config_map",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -4059,7 +4096,7 @@ func reloadUserTSConfigsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 
 	// Pass 2: base rows.
 	cfgCols := executor.PGTSConfigColumnsPG18()
-	cfgRel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 3602, Fork: storage.MainFork}
+	cfgRel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3602, Fork: storage.MainFork}
 	type cfgRow struct {
 		uc  catalog.UserTSConfig
 		tid storage.ItemPointer
@@ -4082,7 +4119,7 @@ func reloadUserTSConfigsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 			Owner:        uint32(d[3].Int),
 			Parser:       uint32(d[4].Int),
 			Mappings:     buildTSConfigMappings(mapRowsByCfg[uint32(d[0].Int)]),
-			DBOid:        catalog.DefaultDBOid,
+			DBOid:        catalog.NamespaceDBOid(heapDBOid),
 		},
 				tid: tid,
 			}, false, nil
@@ -4141,9 +4178,9 @@ func buildTSConfigMappings(byTok map[int32]map[int32]uint32) []catalog.TSConfigM
 // see sys_pg_am.go), skips the built-in rows (oid < FirstUserOID), and
 // re-registers each user access method. amtype and amhandler are stored
 // directly (char / pg_proc OID).
-func reloadUserAccessMethodsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+func reloadUserAccessMethodsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGAccessMethodColumnsPG18()
-	rel := storage.RelFileNode{DBOid: cat.DBOID(), RelOid: 2601, Fork: storage.MainFork}
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2601, Fork: storage.MainFork}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_am",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -4166,6 +4203,7 @@ func reloadUserAccessMethodsFromHeap(mgr *storage.Manager, cat *catalog.InMemory
 	}
 	for _, raw := range rows {
 		am := raw.(catalog.AccessMethod)
+		am.DBOid = catalog.NamespaceDBOid(heapDBOid)
 		cat.RegisterAccessMethodDuringRecovery(&am)
 	}
 	return nil
@@ -4335,49 +4373,43 @@ func (r *Runtime) RefreshCatalogAfterReplay(dbOid uint32) error {
 	if err := reloadUserSchemasFromHeapForDBMode(r.StorageMgr, cat, clog, heapDB, true); err != nil {
 		return err
 	}
+	nsDB := dbOid
 	if heapDB == storage.StorageDBOid(cat.DBOID()) {
-		if err := reloadUserTypesFromHeap(r.StorageMgr, cat, clog, cat.DBOID(), true); err != nil {
-			return err
-		}
-		if err := loadUserTablesFromHeapForDBMode(r.StorageMgr, cat, clog, cat.DBOID(), 0, true); err != nil {
-			return err
-		}
-		// Event triggers follow the replayed pg_event_trigger heap
-		// (M0149-0077h).
-		if err := reloadUserEventTriggersFromHeapMode(r.StorageMgr, cat, clog, true); err != nil {
-			return err
-		}
-		// Routines the primary created or dropped (M0149-0032a).
-		if err := reloadUserRoutinesFromHeapForDBMode(r.StorageMgr, cat, clog, cat.DBOID(), true); err != nil {
-			return err
-		}
-		// Publications the primary created or dropped, so the standby's
-		// logical walsenders see them (035 subscribes to the standby;
-		// M0149-0039).
-		if r.PubSub != nil {
-			if err := reloadUserPublicationsFromHeapMode(r.StorageMgr, cat, r.PubSub, clog, true); err != nil {
-				return err
-			}
-		}
-		// Sequences the primary created register here, with their counters
-		// from the replayed pages (M0149-0077a); known ones are left to the
-		// sequence replay hook.
-		if err := reloadSequencesFromHeapMode(r.StorageMgr, cat, clog, true); err != nil {
-			return err
-		}
-		// GRANT and REVOKE on the primary (M0146-0161).
-		return reloadObjectACLsForDB(r.StorageMgr, cat, clog, cat.DBOID(), true)
+		heapDB, nsDB = cat.DBOID(), 0
+	} else {
+		heapDB = dbOid
 	}
-	if err := reloadUserTypesFromHeap(r.StorageMgr, cat, clog, dbOid, true); err != nil {
+	if err := reloadUserTypesFromHeap(r.StorageMgr, cat, clog, heapDB, true); err != nil {
 		return err
 	}
-	if err := loadUserTablesFromHeapForDBMode(r.StorageMgr, cat, clog, dbOid, dbOid, true); err != nil {
+	if err := loadUserTablesFromHeapForDBMode(r.StorageMgr, cat, clog, heapDB, nsDB, true); err != nil {
 		return err
 	}
+	// Event triggers follow the replayed pg_event_trigger heap
+	// (M0149-0077h).
+	if err := reloadUserEventTriggersFromHeapMode(r.StorageMgr, cat, clog, true); err != nil {
+		return err
+	}
+	// Routines the primary created or dropped (M0149-0032a).
 	if err := reloadUserRoutinesFromHeapForDBMode(r.StorageMgr, cat, clog, heapDB, true); err != nil {
 		return err
 	}
-	return reloadObjectACLsForDB(r.StorageMgr, cat, clog, dbOid, true)
+	// Publications the primary created or dropped, so the standby's
+	// logical walsenders see them (035 subscribes to the standby;
+	// M0149-0039).
+	if r.PubSub != nil {
+		if err := reloadUserPublicationsFromHeapMode(r.StorageMgr, cat, r.PubSub, clog, heapDB, true); err != nil {
+			return err
+		}
+	}
+	// Sequences the primary created register here, with their counters
+	// from the replayed pages (M0149-0077a); known ones are left to the
+	// sequence replay hook.
+	if err := reloadSequencesFromHeapMode(r.StorageMgr, cat, clog, heapDB, true); err != nil {
+		return err
+	}
+	// GRANT and REVOKE on the primary (M0146-0161).
+	return reloadObjectACLsForDB(r.StorageMgr, cat, clog, heapDB, true)
 }
 
 // pubGenColsFromHeap reads pg_publication.pubgencols; a row written before

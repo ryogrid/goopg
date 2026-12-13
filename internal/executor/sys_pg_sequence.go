@@ -48,14 +48,25 @@ func PGSequenceColumnsPG18() []catalog.Column {
 
 // seqTypIDForDataType maps the sequence AS type to seqtypid.
 func seqTypIDForDataType(dataType string) int64 {
-	switch dataType {
-	case "smallint":
+	switch strings.ToLower(dataType) {
+	case "smallint", "int2":
 		return 21
-	case "integer":
+	case "integer", "int", "int4":
 		return 23
 	default: // bigint (PG default)
 		return 20
 	}
+}
+
+// SequenceDataTypeName is the name a sequence's seqtypid is shown by.
+func SequenceDataTypeName(typOID uint32) string {
+	switch typOID {
+	case 21:
+		return "smallint"
+	case 23:
+		return "integer"
+	}
+	return "bigint"
 }
 
 // buildPGSequenceRow builds one Form_pg_sequence row from the definition
@@ -222,6 +233,23 @@ func dropSequenceCatalogHeapRow(ctx *Context, name string, dbOid uint32) {
 	ctx.Pool.Unpin(slot)
 	seqHeapTIDs.Delete(key)
 	_ = mirrorProcCatalogFiles(ctx)
+}
+
+// dropSequenceRelation removes a dropped sequence's relation: its catalog entry
+// and its pg_class, pg_attribute and pg_depend rows. Without the latter a
+// restart brought the relation back, without a definition. M0146-0160.
+func dropSequenceRelation(ctx *Context, name parser.ObjectName, dbOid uint32) {
+	tbl, ok := ctx.Catalog.LookupTable(name, dbOid)
+	if !ok || !tbl.IsSequence {
+		return
+	}
+	if catalogHeapSyncAvailable(ctx) && ctx.MaterializeWriterXID() == nil {
+		for _, db := range tableCatalogDBOids(ctx) {
+			deleteCatalogRowsForOID(ctx, db, tbl.OID, ctx.Tx.XID)
+		}
+		deleteSequenceOwnedByDependRow(ctx, tbl.OID, ctx.Tx.XID)
+	}
+	_ = ctx.Catalog.DropTable(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, dbOid)
 }
 
 // SeedSequenceHeapTID is the startup reload hook (initdb): records the live
