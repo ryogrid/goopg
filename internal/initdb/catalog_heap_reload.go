@@ -2303,6 +2303,11 @@ func pgTypeArgsFromTypmod(baseOID uint32, typmod int64) []int64 {
 			return nil
 		}
 		return []int64{typmod}
+	case 1083, 1266, 1114, 1184: // time / timetz / timestamp / timestamptz: raw precision
+		if typmod < 0 {
+			return nil
+		}
+		return []int64{typmod}
 	case 1186: // interval: the packed INTERVAL_TYPMOD, stored raw. -1 (no
 		// modifier) yields nil; otherwise Args[0] is the packed value so the
 		// reloaded catalog rebuilds the column typmod the input sites read.
@@ -2710,6 +2715,18 @@ func scanOwnAndLegacyCatalogRows(mgr *storage.Manager, cat *catalog.InMemory, cl
 // before that database's tables, whose columns name their types by OID only
 // (pg_attribute.atttypid). P0-E25.
 func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, dbOid uint32, committedOnly bool) error {
+	// A domain may be over a composite type and a composite's attribute of any
+	// type, so the composites come first by name and get their attributes last.
+	composites, attrs, err := scanUserCompositeTypes(mgr, clog, dbOid, committedOnly)
+	if err != nil {
+		return fmt.Errorf("composite type reload: %w", err)
+	}
+	for _, ct := range composites {
+		if old, ok := cat.LookupCompositeTypeByOID(ct.OID); ok {
+			ct.Fields = old.Fields // until the new ones are known
+		}
+	}
+	cat.ReplaceCompositeTypes(dbOid, composites)
 	if err := reloadUserEnumsFromHeap(mgr, cat, clog, dbOid, committedOnly); err != nil {
 		return fmt.Errorf("enum reload: %w", err)
 	}
@@ -2719,8 +2736,147 @@ func reloadUserTypesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 	if err := reloadUserDomainsFromHeap(mgr, cat, clog, dbOid, committedOnly); err != nil {
 		return fmt.Errorf("domain reload: %w", err)
 	}
+	if len(composites) == 0 {
+		return nil
+	}
+	complete := make([]*catalog.CompositeType, len(composites))
+	for i, ct := range composites {
+		withFields := *ct
+		withFields.Fields = compositeFieldsFromCatalog(cat, attrs[ct.RelOID])
+		complete[i] = &withFields
+	}
+	cat.ReplaceCompositeTypes(dbOid, complete)
 	return nil
 }
+
+// compositeAttr is one pg_attribute row of a composite type's relation.
+type compositeAttr struct {
+	num       int64
+	name      string
+	typOID    uint32
+	typmod    int64
+	collation uint32
+}
+
+// scanUserCompositeTypes reads the composite types of one database: pg_class
+// rows of relkind 'c' with their pg_type and pg_attribute rows, the latter by
+// attrelid and in attnum order. A pg_type row of typtype 'c' alone does not
+// make one: every table has such a rowtype. P0-E26.
+func scanUserCompositeTypes(mgr *storage.Manager, clog *transam.CLog, dbOid uint32, committedOnly bool) ([]*catalog.CompositeType, map[uint32][]compositeAttr, error) {
+	decode := func(cols []catalog.Column, ht storage.HeapTuple) (executor.Row, error) {
+		row := make(executor.Row, len(cols))
+		natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
+		return row, executor.DecodeRowIntoMctxPGTuple(row, cols, ht.Data, ht.Bitmap, natts, nil)
+	}
+	rel := storage.RelFileNode{DBOid: dbOid, RelOid: catalog.RelationRelationId, Fork: storage.MainFork}
+	classRows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_class",
+		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
+			row, err := catalog.DecodePGClassPhysicalRow(ht.Data)
+			if err != nil || row.RelKind != "c" || row.OID < catalog.FirstUserOID {
+				return nil, false, errSkipBuiltinRow
+			}
+			return row.OID, committedOnly, nil
+		})
+	if err != nil || len(classRows) == 0 {
+		return nil, nil, err
+	}
+	attrs := make(map[uint32][]compositeAttr, len(classRows))
+	for _, r := range classRows {
+		attrs[r.(uint32)] = nil
+	}
+
+	typeCols := executor.PGTypeColumnsPG18()
+	rel.RelOid = catalog.TypeRelationId
+	typeRows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_type",
+		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
+			d, err := decode(typeCols, ht)
+			if err != nil {
+				return nil, false, err
+			}
+			relOID := uint32(d[11].Int) // typrelid
+			if _, ok := attrs[relOID]; !ok || d[6].StringValue() != "c" {
+				return nil, false, errSkipBuiltinRow
+			}
+			return &catalog.CompositeType{
+				OID:          uint32(d[0].Int),
+				Name:         d[1].StringValue(),
+				NamespaceOID: uint32(d[2].Int),
+				Owner:        uint32(d[3].Int),
+				RelOID:       relOID,
+				ArrayOID:     uint32(d[14].Int), // typarray
+			}, committedOnly, nil
+		})
+	if err != nil {
+		return nil, nil, err
+	}
+	composites := make([]*catalog.CompositeType, len(typeRows))
+	for i, r := range typeRows {
+		composites[i] = r.(*catalog.CompositeType)
+	}
+
+	attrCols := executor.PGAttributeColumnsPG18()
+	collation := slices.IndexFunc(attrCols, func(c catalog.Column) bool { return c.Name == "attcollation" })
+	rel.RelOid = catalog.AttributeRelationId
+	attrRows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_attribute",
+		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
+			fixed, err := catalog.DecodePGAttributePhysicalRow(ht.Data)
+			if err != nil || fixed.AttIsDropped {
+				return nil, false, errSkipBuiltinRow
+			}
+			if _, ok := attrs[fixed.AttRelID]; !ok {
+				return nil, false, errSkipBuiltinRow
+			}
+			d, err := decode(attrCols, ht)
+			if err != nil {
+				return nil, false, err
+			}
+			return [2]any{fixed.AttRelID, compositeAttr{num: int64(fixed.AttNum), name: fixed.AttName,
+				typOID: fixed.AttTypID, typmod: int64(fixed.AttTypMod), collation: uint32(d[collation].Int)}}, committedOnly, nil
+		})
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, r := range attrRows {
+		pair := r.([2]any)
+		relOID := pair[0].(uint32)
+		attrs[relOID] = append(attrs[relOID], pair[1].(compositeAttr))
+	}
+	for _, as := range attrs {
+		slices.SortFunc(as, func(a, b compositeAttr) int { return cmp.Compare(a.num, b.num) })
+	}
+	return composites, attrs, nil
+}
+
+// compositeFieldsFromCatalog turns a composite type's pg_attribute rows back
+// into the fields CREATE TYPE recorded, whose type is its SQL spelling.
+func compositeFieldsFromCatalog(cat *catalog.InMemory, attrs []compositeAttr) []catalog.CompositeField {
+	fields := make([]catalog.CompositeField, len(attrs))
+	for i, a := range attrs {
+		typ, declared := columnTypeFromCatalog(cat, a.typOID, a.typmod)
+		spelled := typ.Name
+		if declared != "" {
+			spelled, typ.Args = declared, nil
+		}
+		if len(typ.Args) > 0 {
+			args := make([]string, len(typ.Args))
+			for j, n := range typ.Args {
+				args[j] = strconv.FormatInt(n, 10)
+			}
+			spelled += "(" + strings.Join(args, ",") + ")"
+		}
+		if typ.IsArray {
+			spelled += "[]"
+		}
+		fields[i] = catalog.CompositeField{Name: a.name, ColType: spelled}
+		if a.collation != 0 && a.collation != defaultCollationOID {
+			fields[i].Collation = cat.ResolveIndexColumnCollationName(a.collation)
+		}
+	}
+	return fields
+}
+
+// defaultCollationOID is DEFAULT_COLLATION_OID (pg_collation.dat).
+const defaultCollationOID = 100
 
 // columnTypeFromCatalog is the type CREATE TABLE gave a column, read back from
 // atttypid and atttypmod, with the name of the domain it was declared over.

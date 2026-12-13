@@ -1653,10 +1653,11 @@ heuristic stays live.)
     restarts\)\.
   - 2026\-11\-18 \(M0149\-0001h1a39\): a domain column now carries the domains typmod on the live catalog; after a restart it is lost with the rest of the columns type, so this reload must also restore `DeclaredTypeName` and the base typmod \(catalog.InMemory.DomainBaseType\).
   - Done 2026\-12\-13: types load before tables, per database, and atttypid is resolved to the enum, range or domain \(columnTypeFromCatalog\). CREATE DOMAIN records its real base type. Enum labels and domain CHECKs are stored in the session's own database. Enum values are now checked by INSERT, UPDATE, MERGE, COPY and casts \(they never were, restart or not\). Columns of composite types stay `text` until P0\-E26. Test: TestPort\_UserTypeColumnsSurviveRestart. Design: p0\-e25\-user\-type\-columns\-after\-restart.md. Found alongside: M0150\-0014 to M0150\-0020.
-- [ ] **P0\-E26 — after a server restart, every composite type is gone from the type registry: field selection
+- [x] **P0\-E26 — after a server restart, every composite type is gone from the type registry: field selection
   fails, new columns of it become `text`, `DROP TYPE` says it does not exist** \(filed 2026\-11\-11 by the loop, found
   while probing M0148\-0001j4 item 2; S2 — wrong results and unvalidated data\)\.
   Kind: impl
+  Movement: regress — dependency 25→23 \(correctness fix; the repro matches PG after two restarts\)
   Parent: none
   - > **ESCALATION 2026\-11\-11 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
     > continues with the banner\. Pre\-existing\.
@@ -1675,6 +1676,7 @@ heuristic stays live.)
     and RelOID, before the user\-table reload. Then advance the OID counter and prove with a two\-restart test
     that covers field access, a new column, DROP TYPE and pg\_proc OIDs.
   - Expected instrument: Movement: none — correctness fix — no plan instrument.
+  - Done 2026\-12\-13: composite types reload from pg\_class, pg\_type and pg\_attribute, per database, at startup and on a running standby \(ReplaceCompositeTypes\). Also fixed: RENAME TO, OWNER TO and ALTER TABLE OF / NOT OF were not written to the catalogs; CREATE TYPE replaced an existing type silently; time and timestamp columns lost their precision in a restart. Test: TestPort\_CompositeTypesSurviveRestart. Design: p0\-e26\-composite\-types\-after\-restart.md. Found alongside: M0150\-0021 to M0150\-0027.
 - [x] **P0\-E33 — a goopg standby of a PG 18\.3 primary writes the primary's template1 WAL into its own postgres catalogs**
   \(filed 2026\-11\-15 by the loop, found while designing M0149\-0001a1 S3; S2 — corrupts a shared resource on the
   standby\)\.
@@ -19661,6 +19663,48 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   Origin: P0-E25
   - create table m2 \(a text\); insert into m2 values \('sad'\); alter table m2 alter column a type mood using a::mood; fails with: kind 9 cannot encode as mood. PG rewrites the table. The rewrite encodes a KindEnum datum that encodeValuePG does not accept.
+- [ ] **M0150-0021 — base and shell types vanish after a restart** \(filed 2026\-12\-13 by P0\-E26; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E26
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - CREATE TYPE name \(INPUT = ..., OUTPUT = ...\) writes no pg\_type row. After a restart DROP TYPE says the type does not exist, its columns are text, and a new column of it is text without an error. First step: write the pg\_type rows in execCreateType \(operators\_ddl.go\) and load typtype b rows with typelem 0 in reloadUserTypesFromHeap.
+- [ ] **M0150-0022 — a running goopg standby ignores ALTER TABLE, RENAME and DROP TABLE of a table it already knows** \(filed 2026\-12\-13 by P0\-E26; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E26
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create table old1 \(a int\) on the primary, start the standby, then alter table old1 add column b text; on the standby select \* from old1 still shows one column. A renamed table keeps only its old name and a dropped one stays selectable \(empty\). A restart of the standby repairs it. Cause: TryRegisterUserTable \(catalog.go\) does nothing for a table name it has. First step: in the replay mode of loadUserTablesFromHeapForDBMode replace a known table's definition by OID, and drop tables whose pg\_class row is gone.
+- [ ] **M0150-0023 — a type name is looked up without its database** \(filed 2026\-12\-13 by P0\-E26; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E26
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - When two databases each have a type st, pg\_type\_is\_visible, \\dT, field selection, record input and wire type OIDs take the definition of one of them at random: LookupEnum, LookupDomain, LookupCompositeType, LookupCompositeTypeFields and LookupRangeType without a database OID scan a map. Reproduced: pg\_type\_is\_visible flips between t and f on repeated calls. First step: list the callers that pass no OID and give them the session's; then remove the fallback.
+- [ ] **M0150-0024 — a composite attribute ignores its type modifier, and loses data** \(filed 2026\-12\-13 by P0\-E26; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E26
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create type cc as \(c char\(3\)\); select row\('abc'\)::cc gives \(a\) \(PG: \(abc\)\). numeric\(5,2\) keeps 1.5, timestamp\(2\) with time zone loses zone and precision. compositeKeyFields \(btree\_record\_key.go\) and compositeFieldType \(optimizer/fieldselect.go\) drop the arguments. First step: carry Args in both and apply the typmod in typedFieldInput.
+- [ ] **M0150-0025 — a column whose type is a table's row type is stored as text** \(filed 2026\-12\-13 by P0\-E26; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E26
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create table base \(k int\); create table ub \(b base\); ub.b has atttypid text. \(b\).k fails, input is not checked, and DROP TABLE base succeeds \(PG: 2BP01\). First step: resolve a table name to RowTypeOID in buildUserPGAttributeRow and back in columnTypeFromCatalog.
+- [ ] **M0150-0026 — types of the same name in two schemas overwrite each other** \(filed 2026\-12\-13 by P0\-E26; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E26
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create type s1.ty as \(a int\); create type s2.ty as \(x text, y text\); a row into a column of s1.ty then fails with Too few columns. The registries are keyed by name only, and typnamespace is always written as public for enums, domains, ranges and composites, so the schema is also lost in a restart. First step: write NamespaceOID to pg\_type, then add the schema to enumKey, domainKey, compositeKey and rangeKey.
+- [ ] **M0150-0027 — ALTER TYPE on a composite type is not undone by ROLLBACK** \(filed 2026\-12\-13 by P0\-E26; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E26
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - begin; alter type rb rename to rb2; rollback; leaves the type known as rb2 until a restart; an added or dropped attribute stays too, and a dropped type stays gone. Enum renames are undone \(PendingEnumRenames\), composites only when created. First step: keep the old CompositeType in the undo state and put it back.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

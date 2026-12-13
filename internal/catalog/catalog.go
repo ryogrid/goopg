@@ -8937,8 +8937,10 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 	// relation has no storage and no access method (relam=0, relfilenode=0).
 	// DU-002 slice 243.
 	ctKeys := make([]string, 0, len(c.compositeTypes))
-	for k := range c.compositeTypes {
-		ctKeys = append(ctKeys, k)
+	for k, ct := range c.compositeTypes {
+		if NamespaceDBOid(ct.DBOid) == NamespaceDBOid(dbOid) {
+			ctKeys = append(ctKeys, k)
+		}
 	}
 	sort.Strings(ctKeys)
 	for _, k := range ctKeys {
@@ -8949,7 +8951,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			"2200",                       // 2:  relnamespace (public)
 			strconv.Itoa(int(ct.OID)),    // 3:  reltype (the composite pg_type OID)
 			"0",                          // 4:  reloftype
-			"10",                         // 5:  relowner
+			strconv.Itoa(int(ct.OwnerOrDefault())), // 5:  relowner
 			"0",                          // 6:  relam (no access method)
 			"0",                          // 7:  relfilenode (no storage)
 			"0",                          // 8:  reltablespace
@@ -24939,6 +24941,32 @@ func (c *InMemory) RegisterCompositeTypeWithFields(name string, fields []Composi
 	}
 	ct.Fields = fields
 	return ct
+}
+
+// ReplaceCompositeTypes makes cts the composite types of database dbOid. The
+// startup reload and a running standby's catalog refresh call it with what the
+// catalogs hold, so a type renamed or dropped on the primary goes away. P0-E26.
+func (c *InMemory) ReplaceCompositeTypes(dbOid uint32, cts []*CompositeType) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, ct := range c.compositeTypes {
+		if ct.DBOid == dbOid {
+			delete(c.compositeTypes, k)
+			delete(c.compositeTypeNames, k)
+			delete(c.compositeTypeFields, k)
+		}
+	}
+	for _, ct := range cts {
+		ct.DBOid = dbOid
+		ct.Name = strings.ToLower(ct.Name)
+		k := compositeKey(dbOid, ct.Name)
+		c.compositeTypes[k] = ct
+		c.compositeTypeNames[k] = true
+		c.compositeTypeFields[k] = ct.Fields
+		c.advanceNextOIDLocked(ct.OID)
+		c.advanceNextOIDLocked(ct.ArrayOID)
+		c.advanceNextOIDLocked(ct.RelOID)
+	}
 }
 
 // AllCompositeTypes returns a snapshot of every registered composite type

@@ -13972,7 +13972,7 @@ func (o *ddlOp) execAlterTableAddOf(tbl *catalog.Table, act parser.AlterTableAct
 		}
 	}
 	tbl.OfTypeOID = ct.OID
-	return nil
+	return resyncTableClassHeapRowForIndexSet(o.ctx, tbl)
 }
 
 // execAlterTableDropOf implements `ALTER TABLE … NOT OF` (PG AT_DropOf,
@@ -13986,7 +13986,7 @@ func (o *ddlOp) execAlterTableDropOf(tbl *catalog.Table, act parser.AlterTableAc
 			Message: fmt.Sprintf("%q is not a typed table", tbl.Name)}
 	}
 	tbl.OfTypeOID = 0
-	return nil
+	return resyncTableClassHeapRowForIndexSet(o.ctx, tbl)
 }
 
 // execAlterTableSetReloptions applies an `ALTER TABLE … SET (param = value, …)`
@@ -28799,8 +28799,6 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			for i, f := range s.CompositeFields {
 				fields[i] = catalog.CompositeField{Name: f.Name, ColType: f.ColType, Collation: f.Collation}
 			}
-			ct := cat.RegisterCompositeTypeWithFields(s.Name, fields, o.ctx.CurrentDatabaseOid)
-			ct.Owner = o.currentDDLOwnerOID()
 			// Resolve the type's schema to a namespace OID so pg_type
 			// typnamespace is recorded faithfully (mirrors execCreateAggregate's
 			// schema-with-public-fallback resolution). M0119-0006 (deferral
@@ -28813,6 +28811,13 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if nsOID == 0 {
 				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			}
+			// DefineCompositeType: 42710 for a name already taken. goopg keeps
+			// one type per name, whatever its schema, and replaced the old one.
+			if old := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid); old != nil && len(old.Fields) > 0 && old.NamespaceOID == nsOID {
+				return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("type %q already exists", s.Name)}
+			}
+			ct := cat.RegisterCompositeTypeWithFields(s.Name, fields, o.ctx.CurrentDatabaseOid)
+			ct.Owner = o.currentDDLOwnerOID()
 			ct.NamespaceOID = nsOID
 			// Write pg_type heap rows (typtype='c' + its `_name` array) so the
 			// composite type is visible to pg_dump's getTypes and catalog
@@ -28993,14 +28998,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		// Stamp xmax on the existing composite heap rows (pg_type ×2, the
 		// implicit pg_class relation + its pg_attribute field rows) before the
 		// re-sync re-writes them, mirroring execDropType's composite branch.
-		if catalogHeapSyncAvailable(o.ctx) && o.ctx.MaterializeWriterXID() == nil {
-			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.OID, o.ctx.Tx.XID)
-			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.ArrayOID, o.ctx.Tx.XID)
-			deleteCatalogRowsForOID(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.RelOID, o.ctx.Tx.XID)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
-		}
+		o.deleteCompositeCatalogRows(ct)
 		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
@@ -29033,14 +29031,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		newFields := make([]catalog.CompositeField, len(ct.Fields))
 		copy(newFields, ct.Fields)
 		newFields[idx].Name = s.RenameAttrNew
-		if catalogHeapSyncAvailable(o.ctx) && o.ctx.MaterializeWriterXID() == nil {
-			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.OID, o.ctx.Tx.XID)
-			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.ArrayOID, o.ctx.Tx.XID)
-			deleteCatalogRowsForOID(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.RelOID, o.ctx.Tx.XID)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
-		}
+		o.deleteCompositeCatalogRows(ct)
 		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
@@ -29076,14 +29067,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		newFields := make([]catalog.CompositeField, 0, len(ct.Fields)-1)
 		newFields = append(newFields, ct.Fields[:idx]...)
 		newFields = append(newFields, ct.Fields[idx+1:]...)
-		if catalogHeapSyncAvailable(o.ctx) && o.ctx.MaterializeWriterXID() == nil {
-			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.OID, o.ctx.Tx.XID)
-			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.ArrayOID, o.ctx.Tx.XID)
-			deleteCatalogRowsForOID(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.RelOID, o.ctx.Tx.XID)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
-		}
+		o.deleteCompositeCatalogRows(ct)
 		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
@@ -29127,14 +29111,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		// collation no longer applies: set it from an explicit COLLATE clause if
 		// present (DU-002 slice 259), else reset to the new type's default (empty).
 		newFields[idx].Collation = s.AlterAttrCollation
-		if catalogHeapSyncAvailable(o.ctx) && o.ctx.MaterializeWriterXID() == nil {
-			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.OID, o.ctx.Tx.XID)
-			deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.ArrayOID, o.ctx.Tx.XID)
-			deleteCatalogRowsForOID(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.RelOID, o.ctx.Tx.XID)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
-			_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
-		}
+		o.deleteCompositeCatalogRows(ct)
 		ct2 := cat.RegisterCompositeTypeWithFields(s.Name, newFields, o.ctx.CurrentDatabaseOid)
 		syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 		return nil
@@ -29181,6 +29158,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			if err := cat.RenameCompositeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 			}
+			o.resyncCompositeCatalogRows(cat, s.RenameTo)
 			return nil
 		}
 		if _, ok := cat.LookupRangeType(s.Name, o.ctx.CurrentDatabaseOid); ok {
@@ -29226,6 +29204,7 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		}
 		if cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid) != nil {
 			cat.SetCompositeTypeOwner(s.Name, ownerOID, o.ctx.CurrentDatabaseOid)
+			o.resyncCompositeCatalogRows(cat, s.Name)
 			return nil
 		}
 		if _, ok := cat.LookupRangeType(s.Name, o.ctx.CurrentDatabaseOid); ok {
@@ -29386,14 +29365,7 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 // (see execAlterType's single-subcommand branches for the per-relation
 // rationale). Shared with DROP TYPE … CASCADE's attribute drop (M0148-0001j2).
 func (o *ddlOp) replaceCompositeFields(cat *catalog.InMemory, ct *catalog.CompositeType, fields []catalog.CompositeField) {
-	if catalogHeapSyncAvailable(o.ctx) && o.ctx.MaterializeWriterXID() == nil {
-		deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.OID, o.ctx.Tx.XID)
-		deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.ArrayOID, o.ctx.Tx.XID)
-		deleteCatalogRowsForOID(o.ctx, tableCatalogHeapDBOid(o.ctx), ct.RelOID, o.ctx.Tx.XID)
-		_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
-		_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
-		_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
-	}
+	o.deleteCompositeCatalogRows(ct)
 	ct2 := cat.RegisterCompositeTypeWithFields(ct.Name, fields, o.ctx.CurrentDatabaseOid)
 	syncCompositeTypeToCatalogHeap(o.ctx, ct2)
 }
@@ -29756,6 +29728,34 @@ func (o *ddlOp) resyncDomainHeapAfterAlter(cat *catalog.InMemory, name string, d
 		return
 	}
 	mirrorTypeCatalogFiles(o.ctx)
+}
+
+// deleteCompositeCatalogRows deletes a composite type's rows: pg_type (the type
+// and its array type), pg_class and pg_attribute.
+func (o *ddlOp) deleteCompositeCatalogRows(ct *catalog.CompositeType) {
+	if !catalogHeapSyncAvailable(o.ctx) || o.ctx.MaterializeWriterXID() != nil {
+		return
+	}
+	dbOid, xid := tableCatalogHeapDBOid(o.ctx), o.ctx.Tx.XID
+	deleteTypeFromCatalogHeap(o.ctx, dbOid, ct.OID, xid)
+	deleteTypeFromCatalogHeap(o.ctx, dbOid, ct.ArrayOID, xid)
+	deleteCatalogRowsForOID(o.ctx, dbOid, ct.RelOID, xid)
+	_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.TypeRelationId)
+	_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.RelationRelationId)
+	_ = mirrorCatalogRelToPostgresDB(o.ctx, catalog.AttributeRelationId)
+}
+
+// resyncCompositeCatalogRows writes a composite type's rows again after ALTER
+// TYPE ... RENAME TO or OWNER TO, which a restart lost. The type's and its
+// relation's name and owner change together (RenameTypeInternal,
+// AlterTypeOwner_oid in typecmds.c). P0-E26.
+func (o *ddlOp) resyncCompositeCatalogRows(cat *catalog.InMemory, name string) {
+	ct := cat.LookupCompositeType(name, o.ctx.CurrentDatabaseOid)
+	if ct == nil || len(ct.Fields) == 0 {
+		return // a base or shell type has no catalog rows (M0150-0021)
+	}
+	o.deleteCompositeCatalogRows(ct)
+	syncCompositeTypeToCatalogHeap(o.ctx, ct)
 }
 
 // resyncRangeHeapAfterAlter journals a successful ALTER TYPE (range

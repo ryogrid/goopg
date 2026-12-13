@@ -1987,6 +1987,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: pg_authid reload: %w", err)
 	}
 
+	// Collations come before the types: an attribute of a composite type names
+	// its collation by OID (P0-E26). They need the schemas only.
+	if err := reloadUserCollationsFromHeap(mgr, cat, clog); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_collation reload: %w", err)
+	}
 	if cat != nil {
 		if err := reloadUserTypesFromHeap(mgr, cat, clog, cat.DBOID(), false); err != nil {
 			_ = pool.Close()
@@ -3000,18 +3008,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: pg_operator reload: %w", err)
 	}
 
-	// B2.2 slice 4: collations + conversions reload from their heaps —
-	// generic scans replacing the retired replayCollationDDLRecords /
-	// replayConversionDDLRecords scanners. After the routines reload (the
-	// conversion conproc name fallback) and after schema replay (both
-	// registries re-resolve their namespace by schema name).
-	if err := reloadUserCollationsFromHeap(mgr, cat, clog); err != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: pg_collation reload: %w", err)
-	}
-
 	// M0130-S3: restore runtime CREATE EXTENSION entries from the pg_extension
 	// heap so installed extensions are visible after a restart. Per-database
 	// since M0119-0006bs (each registered database's base/<oid>/3079 is
@@ -3025,6 +3021,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_extension reload: %w", err)
 	}
+	// B2.2 slice 4: conversions reload from their heap, after the routines (the
+	// conproc name fallback) and after the schemas.
 	if err := reloadUserConversionsFromHeap(mgr, cat, clog); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
@@ -4128,6 +4126,9 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 					if len(decoded) > 3 && !decoded[3].IsNull() {
 						row.RelType = uint32(decoded[3].Int)
 					}
+					if len(decoded) > 4 && !decoded[4].IsNull() { // reloftype. P0-E26
+						row.RelOfType = uint32(decoded[4].Int)
+					}
 					// relpartbound: a partition's bound, re-parsed into
 					// PartitionBounds below. M0149-0061k.
 					for i, c := range cols {
@@ -4333,6 +4334,7 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		if tr.RelOptions != "" {
 			catalog.ApplyTableReloptions(tbl, tr.RelOptions)
 		}
+		tbl.OfTypeOID = tr.RelOfType
 		if tr.RelType >= catalog.FirstUserOID {
 			tbl.RowTypeOID = tr.RelType
 			cat.AdvanceNextOIDPast(tr.RelType)

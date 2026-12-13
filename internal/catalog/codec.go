@@ -631,6 +631,9 @@ type PGClassRow struct {
 	// RelType is pg_class.reltype (the relation's rowtype), filled by
 	// loadUserTablesFromHeap's full decode. M0149-0001h1a34.
 	RelType uint32
+	// RelOfType is pg_class.reloftype (a typed table's composite type),
+	// filled the same way.
+	RelOfType uint32
 }
 
 // PGAttributeRow is the v0 on-disk shape of one pg_attribute tuple.

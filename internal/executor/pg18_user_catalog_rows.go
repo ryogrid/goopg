@@ -794,18 +794,25 @@ func compressionNameToAttCode(name string) byte {
 	}
 }
 
+// foundInDB looks a type name up in database dbOid first, then in any: two
+// databases may each have a type of that name, and after a restart atttypid is
+// all that says which one a column has. P0-E25.
+func foundInDB(dbOid uint32, found func(dbOid ...uint32) bool) bool {
+	if dbOid != 0 && dbOid != catalog.DefaultDBOid && dbOid != catalog.PostgresDBOid {
+		return found(dbOid) || found()
+	}
+	// The default database's types are registered under either OID.
+	return found(catalog.PostgresDBOid) || found(catalog.DefaultDBOid) || found()
+}
+
 // buildUserPGAttributeRow constructs a 25-column pg_attribute row for a
 // user-defined column (attstattarget appended last as NULL).
 func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalog.Column) Row {
-	// A type name is looked up in the table's own database first: two databases
-	// may each have a type of that name, and after a restart atttypid is all
-	// that says which one the column has. P0-E25.
 	inTableDB := func(found func(dbOid ...uint32) bool) bool {
-		if tbl != nil && tbl.DBOid != 0 {
-			return found(tbl.DBOid) || found()
+		if tbl != nil {
+			return foundInDB(tbl.DBOid, found)
 		}
-		// The default database's types are registered under either OID.
-		return found(catalog.PostgresDBOid) || found(catalog.DefaultDBOid) || found()
+		return foundInDB(0, found)
 	}
 	typOID := catalog.TypeNameToOID(col.Type.Name)
 	// Disambiguate the single-byte "char" type (OID 18) from bpchar (1042):
@@ -2218,7 +2225,7 @@ func buildUserPGClassRowForComposite(cat catalog.Catalog, ct *catalog.CompositeT
 		NewIntDatum(int64(catalog.PublicNamespaceOID)), // relnamespace = public
 		NewIntDatum(int64(ct.OID)),                     // reltype = the composite pg_type OID
 		NewIntDatum(0),                                 // reloftype
-		NewIntDatum(bootstrapSuperuserOID),             // relowner
+		NewIntDatum(int64(ct.OwnerOrDefault())),        // relowner
 		NewIntDatum(0),                                 // relam (composite types have no access method)
 		NewIntDatum(0),                                 // relfilenode (no physical storage)
 		NewIntDatum(0),                                 // reltablespace
@@ -2288,10 +2295,12 @@ func buildUserPGClassRowForComposite(cat catalog.Catalog, ct *catalog.CompositeT
 // `public.<inner>`. Scalar only. DU-002 slice 249.
 func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.CompositeType, field catalog.CompositeField, attnum int) Row {
 	typOID, typmod, base, isArray := parseCompositeFieldType(field.ColType)
+	inTypeDB := func(found func(dbOid ...uint32) bool) bool { return foundInDB(ct.DBOid, found) }
 	enumOID := uint32(0)
 	enumArrayOID := uint32(0)
 	if cat != nil && typOID == catalog.OIDText {
-		if et, ok := cat.LookupEnum(base); ok {
+		var et *catalog.EnumType
+		if inTypeDB(func(db ...uint32) (ok bool) { et, ok = cat.LookupEnum(base, db...); return ok }) {
 			if isArray {
 				enumArrayOID = et.ArrayOID
 			} else {
@@ -2320,7 +2329,8 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	domainArrayOID := uint32(0)
 	domainArrayAttrs := userTypeAttrs{}
 	if cat != nil && typOID == catalog.OIDText {
-		if d, ok := cat.LookupDomain(base); ok {
+		var d *catalog.Domain
+		if inTypeDB(func(db ...uint32) (ok bool) { d, ok = cat.LookupDomain(base, db...); return ok }) {
 			if isArray {
 				domainArrayOID = d.ArrayOID
 				_, domainArrayAttrs, _ = domainStorage(d)
@@ -2345,7 +2355,8 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	nestedComposite := false
 	compositeArrayOID := uint32(0)
 	if cat != nil && typOID == catalog.OIDText {
-		if ict := cat.LookupCompositeType(base); ict != nil {
+		var ict *catalog.CompositeType
+		if inTypeDB(func(db ...uint32) bool { ict = cat.LookupCompositeType(base, db...); return ict != nil }) {
 			if isArray {
 				compositeArrayOID = ict.ArrayOID
 			} else {
@@ -2363,7 +2374,8 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 	rangeArrayOID := uint32(0)
 	rangeSubtypeName := ""
 	if cat != nil && typOID == catalog.OIDText {
-		if rt, ok := cat.LookupRangeType(base); ok {
+		var rt *catalog.RangeType
+		if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeType(base, db...); return ok }) {
 			rangeSubtypeName = rt.SubtypeName
 			if isArray {
 				rangeArrayOID = rt.ArrayOID
@@ -2371,7 +2383,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 				typOID = rt.OID
 				rangeOID = rt.OID
 			}
-		} else if rt, ok := cat.LookupRangeTypeByMultirangeName(base); ok {
+		} else if inTypeDB(func(db ...uint32) (ok bool) { rt, ok = cat.LookupRangeTypeByMultirangeName(base, db...); return ok }) {
 			rangeSubtypeName = rt.SubtypeName
 			if isArray {
 				rangeArrayOID = rt.MultirangeArrayOID
