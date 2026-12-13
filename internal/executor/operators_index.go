@@ -15,6 +15,35 @@ import (
 	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
+// hotChainContinues reports whether next is the version that the update
+// recorded in prev's xmax created. A rolled-back update leaves HEAP_HOT_UPDATED
+// and t_ctid behind, and the slot they name can be pruned and given to another
+// row (heap_hot_search_buffer's prev_xmax test). The zero prev starts a chain;
+// a frozen xmin no longer tells. P0-E15.
+func hotChainContinues(prev, next storage.HeapTupleHeader) bool {
+	if prev.Xmin == storage.InvalidTransactionID || next.Xmin < storage.FirstNormalTransactionID {
+		return true
+	}
+	if storage.IsHeapTupleLockOnly(prev.Infomask) {
+		return false
+	}
+	xmax := prev.Xmax
+	if storage.IsHeapTupleXmaxMulti(prev.Infomask) {
+		if storage.ResolveMultiUpdater == nil {
+			return true
+		}
+		updater, hasUpdater, resolved := storage.ResolveMultiUpdater(xmax)
+		if !resolved {
+			return true
+		}
+		if !hasUpdater {
+			return false
+		}
+		xmax = updater
+	}
+	return xmax == next.Xmin
+}
+
 // followHOTChain walks the HOT chain starting at startSlot on the given
 // page and returns the first visible tuple along with its actual slot.
 // Returns (HeapTuple{}, 0, false) when no visible tuple exists in the chain.
@@ -36,6 +65,7 @@ func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, 
 	// one row (docs/design/0131-0025).
 	const maxChain = storage.MaxHeapTuplesPerPage
 	cur := startSlot
+	var prev storage.HeapTupleHeader // zero after a redirect
 	for i := 0; i < maxChain; i++ {
 		// Check line-pointer flags before fetching tuple bytes.
 		item, err := storage.PageGetItemID(page, cur)
@@ -48,6 +78,7 @@ func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, 
 			if next == cur {
 				return storage.HeapTuple{}, 0, false // self-reference guard
 			}
+			prev = storage.HeapTupleHeader{}
 			cur = next
 			continue
 		}
@@ -58,6 +89,9 @@ func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, 
 		if err != nil {
 			return storage.HeapTuple{}, 0, false
 		}
+		if !hotChainContinues(prev, t.Header) {
+			return storage.HeapTuple{}, 0, false
+		}
 		if transam.TupleVisible(t.Header, snap, xid, curcid, combo, mxs) {
 			return t, cur, true
 		}
@@ -65,6 +99,7 @@ func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, 
 			// Chain end: tuple is not visible and has no successor.
 			return storage.HeapTuple{}, 0, false
 		}
+		prev = t.Header
 		next := t.Header.CTID.Offset
 		if next == cur {
 			return storage.HeapTuple{}, 0, false // self-reference guard
@@ -82,6 +117,7 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 	// Same bound as followHOTChain — see the rationale there (M0131-S32).
 	const maxChain = storage.MaxHeapTuplesPerPage
 	cur := startSlot
+	var prev storage.HeapTupleHeader // zero after a redirect
 	for i := 0; i < maxChain; i++ {
 		item, err := storage.PageGetItemID(page, cur)
 		if err != nil {
@@ -92,6 +128,7 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 			if next == cur {
 				return storage.HeapTuple{}, 0, false
 			}
+			prev = storage.HeapTupleHeader{}
 			cur = next
 			continue
 		}
@@ -102,12 +139,16 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 		if err != nil {
 			return storage.HeapTuple{}, 0, false
 		}
+		if !hotChainContinues(prev, t.Header) {
+			return storage.HeapTuple{}, 0, false
+		}
 		if transam.TupleVisible(t.Header, snap, xid, curcid, combo, mxs) {
 			return t, cur, true
 		}
 		if !t.Header.IsHotUpdated() {
 			return storage.HeapTuple{}, 0, false
 		}
+		prev = t.Header
 		next := t.Header.CTID.Offset
 		if next == cur {
 			return storage.HeapTuple{}, 0, false
@@ -133,6 +174,7 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 // dead and a raw read reports a false no-match (M0143-0010).
 func eachHeapChainMember(page storage.Page, startSlot uint16, fn func(t storage.HeapTuple, slot uint16) bool) {
 	cur := startSlot
+	var prev storage.HeapTupleHeader // zero after a redirect
 	for i := 0; i < storage.MaxHeapTuplesPerPage; i++ {
 		item, err := storage.PageGetItemID(page, cur)
 		if err != nil {
@@ -143,6 +185,7 @@ func eachHeapChainMember(page storage.Page, startSlot uint16, fn func(t storage.
 			if next == cur {
 				return
 			}
+			prev = storage.HeapTupleHeader{}
 			cur = next
 			continue
 		}
@@ -153,12 +196,16 @@ func eachHeapChainMember(page storage.Page, startSlot uint16, fn func(t storage.
 		if err != nil {
 			return
 		}
+		if !hotChainContinues(prev, t.Header) {
+			return
+		}
 		if !fn(t, cur) {
 			return
 		}
 		if !t.Header.IsHotUpdated() {
 			return
 		}
+		prev = t.Header
 		next := t.Header.CTID.Offset
 		if next == cur {
 			return
@@ -182,6 +229,7 @@ func heapChainDeadToAll(page storage.Page, startSlot uint16, oldestXmin storage.
 	// conservatively) but it silently disables kills on long chains.
 	const maxChain = storage.MaxHeapTuplesPerPage
 	cur := startSlot
+	var prev storage.HeapTupleHeader // zero after a redirect
 	for i := 0; i < maxChain; i++ {
 		item, err := storage.PageGetItemID(page, cur)
 		if err != nil {
@@ -192,6 +240,7 @@ func heapChainDeadToAll(page storage.Page, startSlot uint16, oldestXmin storage.
 			if next == cur {
 				return false
 			}
+			prev = storage.HeapTupleHeader{}
 			cur = next
 			continue
 		}
@@ -208,12 +257,16 @@ func heapChainDeadToAll(page storage.Page, startSlot uint16, oldestXmin storage.
 		if err != nil {
 			return false
 		}
+		if !hotChainContinues(prev, t.Header) {
+			return false
+		}
 		if !storage.TupleDeadToAll(t.Header, oldestXmin) {
 			return false
 		}
 		if !t.Header.IsHotUpdated() {
 			return true // chain ends here; every member was dead-to-all
 		}
+		prev = t.Header
 		next := t.Header.CTID.Offset
 		if next == cur {
 			return false

@@ -1351,7 +1351,7 @@ heuristic stays live.)
     use the same matcher\.
   - Expected instrument: the repro identical to `analysis/p0e13/pg18\-expected\.out`\.
 
-- [ ] **P0\-E15 — VACUUM resurrects a rolled\-back INSERT: the aborted row becomes visible to every scan**
+- [x] **P0\-E15 — VACUUM resurrects a rolled\-back INSERT: the aborted row becomes visible to every scan**
   \(filed 2026\-10\-28 by the loop, M0122\-0012 C47 slice 2 safety review; S2 — wrong results / data integrity\)\.
   Kind: impl
   Movement: none — correctness fix — no plan instrument \(repro counts differ from PG\)
@@ -1386,6 +1386,11 @@ heuristic stays live.)
   - Expected instrument: the repro identical to `analysis/p0e15/pg18\.out`\.
   - Blocks: M0122\-0012 C47 slice 2 \(a seq\-scan visibility skip on PD\_ALL\_VISIBLE would trust the same wrong
     all\-visible decision\)\.
+  - 2026\-12\-13 \(done\): prune, freeze and the all\-visible test ask whether the inserter committed, and the freeze cutoff is PG's. The repro equals pg18.out. Design: docs/design/0100\-0149/p0\-e15\-vacuum\-rolled\-back\-rows.md.
+    - Found and fixed on the way \(S1, data loss\): a commit did not stamp its subtransactions in pg\_xact. After a crash, with the commit record older than the last checkpoint, every row committed inside a savepoint was gone.
+    - Pruning a rolled\-back HOT update frees its slot, so HOT chain walks now check the link's XID as heap\_hot\_search\_buffer does.
+    - M0122\-0012 C47 slice 2 is no longer blocked by this task.
+    - Tests: TestPort\_VacuumDropsRolledBackRows, TestPort\_SavepointRowsSurviveCrash.
 - [ ] **P0\-E14 — SET ROLE survives ROLLBACK, and an INITIALLY DEFERRED constraint trigger fires at the statement, not at COMMIT**
   \(filed 2026\-10\-27 by the loop, M0122\-0012 C26 RegressSuite review of the `triggers` case; S2 — wrong results /
   privilege\)\.

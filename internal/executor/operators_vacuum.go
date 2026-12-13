@@ -102,17 +102,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 	}
 	var freezeBelow storage.TransactionID
 	if freezeMinAge > 0 {
-		eff := freezeMinAge
-		if freezeMaxAge > 0 && freezeMaxAge/2 < eff {
-			eff = freezeMaxAge / 2
-		}
-		fb := nextXID - storage.TransactionID(eff)
-		if oldest := o.ctx.TxnMgr.OldestXmin(); fb > oldest {
-			fb = oldest
-		}
-		if fb > 0 {
-			freezeBelow = fb
-		}
+		freezeBelow = vacuum.FreezeCutoff(nextXID, o.ctx.TxnMgr.OldestXmin(), freezeMinAge, freezeMaxAge)
 	}
 
 	// Aggressive determination is PER TABLE (depends on each relation's
@@ -288,12 +278,24 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			defer o.startVacuumProgress(tbl, prog)()
 			relOpts.Progress = prog
 			relOpts.MaxDeadItemBytes = o.maintenanceWorkMemBytes()
+			vis := vacuum.Visibility{VM: relOpts.VM, OldestXmin: relOpts.Horizon, FreezeBelow: relOpts.FreezeBelow}
+			if vis.OldestXmin == storage.InvalidTransactionID {
+				vis.OldestXmin = o.ctx.TxnMgr.OldestXmin()
+			}
 			relOpts.FlushDeadItems = func(tids []storage.ItemPointer) error {
-				o.vacuumDeadItemsPass(tbl, rel, tids, prog)
+				o.vacuumDeadItemsPass(tbl, rel, tids, prog, vis)
 				return nil
 			}
 			stats, err := vacuum.VacuumWithOptions(o.ctx.Pool, o.ctx.TxnMgr, rel, relOpts)
 			vacuumed = err == nil
+			// Index vacuum (M0047-0002): remove stale B-tree entries pointing
+			// to dead heap tuples and delete any empty leaf pages. Then, only if
+			// every index is now free of those entries, the second heap pass
+			// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel,
+			// M0145-0008v).
+			if err == nil && len(stats.DeadTIDs) > 0 && o.ctx.Pool != nil {
+				o.vacuumDeadItemsPass(tbl, rel, stats.DeadTIDs, prog, vis)
+			}
 			if err == nil {
 				// Publish reltuples / relpages to pg_class (vac_update_relstats).
 				// reltuples is the count of tuples visible to a FRESH snapshot — the
@@ -341,15 +343,6 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			} else if err == nil && freezeBelow > 0 && !guardedSkip && stats.NewFrozenXID == 0 && stats.Frozen > 0 {
 				// All tuples frozen — relfrozenxid advances to freezeBelow.
 				tbl.RelFrozenXID = freezeBelow
-			}
-
-			// Index vacuum (M0047-0002): remove stale B-tree entries pointing
-			// to dead heap tuples and delete any empty leaf pages. Then, only if
-			// every index is now free of those entries, the second heap pass
-			// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel,
-			// M0145-0008v).
-			if err == nil && len(stats.DeadTIDs) > 0 && o.ctx.Pool != nil {
-				o.vacuumDeadItemsPass(tbl, rel, stats.DeadTIDs, prog)
 			}
 		}()
 
@@ -737,7 +730,7 @@ func (o *vacuumOp) vacuumTargets(vs *parser.VacuumStmt) []storage.RelFileNode {
 // if every index is now free of those entries — the second heap pass that
 // turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel, M0145-0008v).
 // Each pass counts in pg_stat_progress_vacuum.index_vacuum_count.
-func (o *vacuumOp) vacuumDeadItemsPass(tbl *catalog.Table, rel storage.RelFileNode, tids []storage.ItemPointer, prog *vacuum.Progress) {
+func (o *vacuumOp) vacuumDeadItemsPass(tbl *catalog.Table, rel storage.RelFileNode, tids []storage.ItemPointer, prog *vacuum.Progress, vis vacuum.Visibility) {
 	if o.ctx.Pool == nil || len(tids) == 0 {
 		return
 	}
@@ -746,7 +739,7 @@ func (o *vacuumOp) vacuumDeadItemsPass(tbl *catalog.Table, rel storage.RelFileNo
 	prog.IndexVacuumCount.Add(1)
 	if ok {
 		prog.Phase.Store(vacuum.PhaseVacuumHeap)
-		if _, err := vacuum.VacuumDeadItems(o.ctx.Pool, rel, tids); err == nil {
+		if _, err := vacuum.VacuumDeadItems(o.ctx.Pool, rel, tids, vis); err == nil {
 			blocks := int64(0)
 			for i, t := range tids {
 				if i == 0 || t.Block != tids[i-1].Block {

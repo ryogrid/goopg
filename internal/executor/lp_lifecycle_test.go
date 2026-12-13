@@ -163,7 +163,7 @@ func TestAutovacuumSequenceCleansIndexesAndFreesItems(t *testing.T) {
 		release()
 		t.Fatal("VacuumRelationIndexes did not report the btree-only table clean")
 	}
-	if n, err := vacuum.VacuumDeadItems(ctx.Pool, rel, stats.DeadTIDs); err != nil || n != len(stats.DeadTIDs) {
+	if n, err := vacuum.VacuumDeadItems(ctx.Pool, rel, stats.DeadTIDs, vacuum.Visibility{}); err != nil || n != len(stats.DeadTIDs) {
 		release()
 		t.Fatalf("second pass freed %d of %d (%v)", n, len(stats.DeadTIDs), err)
 	}

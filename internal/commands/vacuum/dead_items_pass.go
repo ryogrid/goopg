@@ -19,7 +19,10 @@ import (
 // (storage.HeapLinePointerLifecycle): an older cluster may hold LP_UNUSED
 // items an index still references, and truncation there would hand one of
 // them to a new tuple. It reports how many items it set unused.
-func VacuumDeadItems(pool *storage.Pool, rel storage.RelFileNode, deadTIDs []storage.ItemPointer) (int, error) {
+//
+// The first pass cannot mark a page with LP_DEAD items all-visible, so vis
+// decides here, as lazy_vacuum_heap_page does.
+func VacuumDeadItems(pool *storage.Pool, rel storage.RelFileNode, deadTIDs []storage.ItemPointer, vis Visibility) (int, error) {
 	if !storage.HeapLinePointerLifecycle() || len(deadTIDs) == 0 {
 		return 0, nil
 	}
@@ -38,7 +41,7 @@ func VacuumDeadItems(pool *storage.Pool, rel storage.RelFileNode, deadTIDs []sto
 		for j < len(tids) && tids[j].Block == blk {
 			j++
 		}
-		n, err := vacuumDeadItemsOnPage(pool, rel, blk, tids[i:j], logCleanup)
+		n, err := vacuumDeadItemsOnPage(pool, rel, blk, tids[i:j], logCleanup, vis)
 		if err != nil {
 			return total, err
 		}
@@ -51,7 +54,7 @@ func VacuumDeadItems(pool *storage.Pool, rel storage.RelFileNode, deadTIDs []sto
 // vacuumDeadItemsOnPage runs the second pass on one block. Items that are no
 // longer LP_DEAD are skipped rather than trusted: only the ones still dead
 // are marked, and the WAL record lists exactly those.
-func vacuumDeadItemsOnPage(pool *storage.Pool, rel storage.RelFileNode, blk storage.BlockNumber, tids []storage.ItemPointer, logCleanup storage.LogHeapVacuumCleanupFunc) (int, error) {
+func vacuumDeadItemsOnPage(pool *storage.Pool, rel storage.RelFileNode, blk storage.BlockNumber, tids []storage.ItemPointer, logCleanup storage.LogHeapVacuumCleanupFunc, vis Visibility) (int, error) {
 	slot, err := pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 	if err != nil {
 		return 0, err
@@ -85,5 +88,6 @@ func vacuumDeadItemsOnPage(pool *storage.Pool, rel storage.RelFileNode, blk stor
 	} else {
 		pool.MarkDirty(slot)
 	}
+	vis.mark(pool, slot, rel, blk)
 	return n, nil
 }

@@ -343,7 +343,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 			}
 			// Track the minimum unfrozen xmin across all pages for relfrozenxid.
 			if fs.MinUnfrozenXID != 0 {
-				if stats.NewFrozenXID == 0 || fs.MinUnfrozenXID < stats.NewFrozenXID {
+				if stats.NewFrozenXID == 0 || storage.XIDPrecedes(fs.MinUnfrozenXID, stats.NewFrozenXID) {
 					stats.NewFrozenXID = fs.MinUnfrozenXID
 				}
 			}
@@ -367,20 +367,16 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		// primary's pages the same. A seq scan skips per-tuple visibility on
 		// a page with the bit.
 		if opts.VM != nil {
-			switch {
-			case opts.FreezeBelow > 0 && storage.PageAllFrozen(page, opts.FreezeBelow):
-				pageDirty = setPageAllVisible(pool, slot, page) || pageDirty
-				opts.VM.SetAllFrozen(rel, blk)
-			case storage.PageAllVisible(page, horizon):
-				pageDirty = setPageAllVisible(pool, slot, page) || pageDirty
-				opts.VM.SetAllVisible(rel, blk)
-			default:
+			vis := Visibility{VM: opts.VM, OldestXmin: horizon, FreezeBelow: opts.FreezeBelow}
+			set, dirtied := vis.mark(pool, slot, rel, blk)
+			if !set {
 				if storage.PageClearAllVisible(page) {
 					pool.MarkDirty(slot)
-					pageDirty = true
+					dirtied = true
 				}
 				opts.VM.ClearBlockNoWAL(rel, blk)
 			}
+			pageDirty = pageDirty || dirtied
 		}
 		// Cost-based throttling (vacuum.c:2472–2490): accumulate per-page
 		// cost; when over the limit, sleep a proportional slice capped at
@@ -535,6 +531,52 @@ func Analyze(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNode, 
 		out.AvgWidth = float64(totalBytes) / float64(out.Rows)
 	}
 	return out, nil
+}
+
+// Visibility is what decides a page's visibility-map bits: the pass's
+// OldestXmin and freeze cutoff. A nil VM leaves the map alone.
+type Visibility struct {
+	VM          *storage.VisibilityMap
+	OldestXmin  storage.TransactionID
+	FreezeBelow storage.TransactionID
+}
+
+// mark sets the page's all-visible or all-frozen bit if the page qualifies.
+// The caller holds the page's exclusive content lock.
+func (v Visibility) mark(pool *storage.Pool, slot *storage.Slot, rel storage.RelFileNode, blk storage.BlockNumber) (set, dirtied bool) {
+	if v.VM == nil {
+		return false, false
+	}
+	page := slot.Page()
+	switch {
+	case v.FreezeBelow > 0 && storage.PageAllFrozen(page, v.FreezeBelow):
+		dirtied = setPageAllVisible(pool, slot, page)
+		v.VM.SetAllFrozen(rel, blk)
+	case storage.PageAllVisible(page, v.OldestXmin):
+		dirtied = setPageAllVisible(pool, slot, page)
+		v.VM.SetAllVisible(rel, blk)
+	default:
+		return false, false
+	}
+	return true, dirtied
+}
+
+// FreezeCutoff is vacuum_get_cutoffs' FreezeLimit: nextXID minus
+// min(minAge, maxAge/2), never past oldestXmin. The arithmetic is modular, as
+// in PG: on a cluster younger than minAge the limit lies before the first
+// transaction and nothing qualifies. P0-E15.
+func FreezeCutoff(nextXID, oldestXmin storage.TransactionID, minAge, maxAge int64) storage.TransactionID {
+	if maxAge > 0 {
+		minAge = min(minAge, maxAge/2)
+	}
+	limit := nextXID - storage.TransactionID(minAge)
+	if limit < storage.FirstNormalTransactionID {
+		limit = storage.FirstNormalTransactionID
+	}
+	if storage.XIDPrecedes(oldestXmin, limit) {
+		limit = oldestXmin
+	}
+	return limit
 }
 
 // setPageAllVisible sets the page's PD_ALL_VISIBLE and dirties it when it was

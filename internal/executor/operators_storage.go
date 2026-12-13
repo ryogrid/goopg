@@ -11061,6 +11061,15 @@ func markHeapDeleteDirtyAndClearVM(
 	lineSlot uint16, xmax storage.TransactionID,
 	oldTuple []byte,
 ) error {
+	// heap_delete leaves no forward link in t_ctid. One may be left over from
+	// an update that rolled back, and the slot it names may hold another row
+	// by now, which an EvalPlanQual chain walk would take for the successor.
+	// P0-E15.
+	if ht, err := storage.PageGetHeapTupleNoCopy(slot.Page(), lineSlot); err == nil && !storage.IsMovedToAnotherPartition(ht.Header.CTID) {
+		if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, storage.ItemPointer{Block: blk, Offset: lineSlot}); err != nil {
+			return err
+		}
+	}
 	// Emits the native RecordKindHeapDelete WAL record so the logical
 	// decoder (classifier.go) sees the change for pgoutput/logical replication.
 	if err := markHeapDeleteDirty(ctx.Pool, slot, rel, blk, lineSlot, xmax, oldTuple); err != nil {

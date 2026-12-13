@@ -252,7 +252,8 @@ func (l *Launcher) runVacuum(log *slog.Logger, tbl *catalog.Table,
 	// The index pass autovacuum used to skip, then VACUUM's second heap pass
 	// once every index is clean (lazy_vacuum, vacuumlazy.c; M0145-0008v).
 	if len(stats.DeadTIDs) > 0 && executor.VacuumRelationIndexes(l.Pool, l.TxnMgr, l.Cat, tbl, stats.DeadTIDs) {
-		if _, err := vacuum.VacuumDeadItems(l.Pool, rel, stats.DeadTIDs); err != nil {
+		if _, err := vacuum.VacuumDeadItems(l.Pool, rel, stats.DeadTIDs,
+			vacuum.Visibility{VM: l.VM, OldestXmin: stats.OldestXmin, FreezeBelow: freezeBelow}); err != nil {
 			log.Error("autovacuum: second heap pass failed", "table", key, "error", err)
 		}
 	}
@@ -413,41 +414,14 @@ func (l *Launcher) OldestXmin() storage.TransactionID {
 	return l.TxnMgr.OldestXmin()
 }
 
-// freezeCutoff mirrors upstream FreezeLimit:
-// nextXID − min(freeze_min_age, freeze_max_age/2), clamped ≤ OldestXmin
-// ALWAYS — an age-0 FREEZE limit must clamp to OldestXmin, never nextXID
-// (vacuum.c:1203–1215). reloptionMinAge overrides the GUC min-age when set.
+// freezeCutoff is vacuum.FreezeCutoff with autovacuum's parameters.
+// reloptionMinAge overrides the GUC min-age when set.
 func freezeCutoff(nextXID, oldestXmin storage.TransactionID, p avParams, reloptionMinAge int) storage.TransactionID {
 	eff := p.freezeMinAge
 	if reloptionMinAge > 0 {
 		eff = int64(reloptionMinAge)
 	}
-	if capHalf := p.freezeMaxAge / 2; eff > capHalf {
-		eff = capHalf
-	}
-	// Compute in SIGNED space. `nextXID - eff` in uint32 wraps when the
-	// cluster is younger than freeze_min_age (the normal case for the first
-	// ~50M transactions of any cluster's life), and the `fb > oldestXmin`
-	// clamp below then silently rewrote that near-4-billion value to
-	// oldestXmin — i.e. goopg froze EVERY dead-to-all tuple on every pass,
-	// where PG freezes none. (The `fb < 0` test that was meant to catch this
-	// is dead: storage.TransactionID is uint32.)
-	//
-	// Upstream keeps the wrapped value and compares it with
-	// TransactionIdPrecedes (vacuum.c:1204-1209), whose modular ordering puts
-	// it freeze_min_age transactions in the PAST, so nothing qualifies. goopg's
-	// consumer compares plainly (`xmin < FreezeBelow`, commands/vacuum), so the
-	// same outcome is expressed as "no freezing this pass": FreezeBelow == 0
-	// disables freezing. (review/260831-2 CP-3)
-	signed := int64(nextXID) - eff
-	if signed < int64(storage.FrozenTransactionID)+1 {
-		return 0
-	}
-	fb := storage.TransactionID(signed)
-	if fb > oldestXmin {
-		fb = oldestXmin
-	}
-	return fb
+	return vacuum.FreezeCutoff(nextXID, oldestXmin, eff, p.freezeMaxAge)
 }
 
 // reloptionFreezeMinAge extracts the table's WITH (autovacuum_freeze_min_age)

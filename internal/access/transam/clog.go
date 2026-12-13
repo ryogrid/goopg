@@ -272,6 +272,32 @@ func (c *CLog) DidCommit(xid storage.TransactionID, parentOf func(storage.Transa
 	}
 }
 
+// DidAbort reports whether xid is recorded as aborted, itself or through a
+// parent transaction. It is not !DidCommit: for a running transaction both are
+// false (transam.h's warning on TransactionIdDidAbort). P0-E15.
+func (c *CLog) DidAbort(xid storage.TransactionID, subs *SubxactMap) bool {
+	for hops := 0; xid >= FirstNormalTransactionID && hops < 1<<16; hops++ {
+		if subs != nil && subs.IsAborted(xid) {
+			return true
+		}
+		switch c.GetStatus(xid) {
+		case TxnStatusAborted:
+			return true
+		case TxnStatusCommitted:
+			return false
+		}
+		parent := storage.InvalidTransactionID
+		if subs != nil {
+			parent = subs.Parent(xid)
+		}
+		if parent == xid {
+			return false
+		}
+		xid = parent
+	}
+	return false
+}
+
 // InitializeAsCommitted marks every XID in the range [1, highXID) as
 // TxnStatusCommitted, leaving entries that are already non-zero unchanged.
 // Called by Open when the clog file was absent (upgrade from a pre-clog

@@ -288,8 +288,10 @@ func (v *VisibilityMap) dropRelation(rel RelFileNode, logIt bool) {
 }
 
 // PageAllVisible checks whether every LP_NORMAL tuple on the page p has a
-// committed xmin before horizon and no valid xmax (i.e. not deleted). Used by
-// VACUUM to decide whether to set the ALL_VISIBLE bit after a page prune.
+// committed xmin before horizon and no valid xmax (i.e. not deleted), and that
+// no LP_DEAD item is left: index entries still point at those
+// (heap_page_is_all_visible, vacuumlazy.c). Used by VACUUM to decide whether
+// to set the ALL_VISIBLE bit.
 //
 // Returns false on any parse error to keep the caller's logic conservative.
 func PageAllVisible(p Page, horizon TransactionID) bool {
@@ -303,6 +305,9 @@ func PageAllVisible(p Page, horizon TransactionID) bool {
 	for idx := 0; idx < count; idx++ {
 		item, err := readItemID(p, idx)
 		if err != nil {
+			return false
+		}
+		if item.Flags == ItemIDDead {
 			return false
 		}
 		if item.Flags != ItemIDNormal {
@@ -326,7 +331,7 @@ func PageAllVisible(p Page, horizon TransactionID) bool {
 		// TransactionIdPrecedes in heap_page_is_all_visible); a plain `>=`
 		// reads every pre-wraparound xmin as newer than a post-wraparound
 		// horizon and permanently refuses the ALL_VISIBLE bit.
-		if t.Header.Xmin == InvalidTransactionID || !XIDPrecedes(t.Header.Xmin, horizon) {
+		if !xminVisibleToAll(t.Header, horizon) {
 			return false
 		}
 		// Tuple must not be deleted. An updater-bearing multixact xmax
@@ -358,6 +363,9 @@ func PageAllFrozen(p Page, freezeBelow TransactionID) bool {
 		if err != nil {
 			return false
 		}
+		if item.Flags == ItemIDDead {
+			return false
+		}
 		if item.Flags != ItemIDNormal {
 			continue
 		}
@@ -375,7 +383,7 @@ func PageAllFrozen(p Page, freezeBelow TransactionID) bool {
 			return false
 		}
 		// review/260831-2 ST-7: circular comparison, as in PageAllVisible.
-		if t.Header.Xmin == InvalidTransactionID || !XIDPrecedes(t.Header.Xmin, freezeBelow) {
+		if !xminVisibleToAll(t.Header, freezeBelow) {
 			return false
 		}
 		if t.Header.Xmax != InvalidTransactionID && !IsHeapTupleLockOnly(t.Header.Infomask) {

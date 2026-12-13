@@ -32,7 +32,7 @@ type PruneResult struct {
 // only a lock (or a multixact, whose update member goopg does not resolve
 // here), or the tuple deleted itself.
 func (r *PruneResult) advanceConflictHorizon(h HeapTupleHeader) {
-	if h.Infomask&HeapXminInvalid != 0 || h.Xmax == InvalidTransactionID {
+	if h.Infomask&HeapXminInvalid != 0 || h.Xmax == InvalidTransactionID || xminAborted(h) {
 		return
 	}
 	if isHeapXmaxLockedOnlyPG(h.Infomask) || h.Infomask&HeapXmaxIsMulti != 0 || h.Xmax == h.Xmin {
@@ -219,7 +219,13 @@ func PageCountVacuumLive(p Page, oldestXmin TransactionID) (int, error) {
 // Resolve the updater member and test that xid instead. A multi with no
 // updater (only lockers) is not a delete, and an unresolvable multi is
 // conservatively NOT dead — never claim dead what we cannot prove dead.
+//
+// A tuple whose inserter rolled back is dead at once: no snapshot ever sees
+// it. P0-E15.
 func TupleDeadToAll(hdr HeapTupleHeader, oldestXmin TransactionID) bool {
+	if xminAborted(hdr) {
+		return true
+	}
 	if hdr.Xmax == InvalidTransactionID {
 		return false
 	}

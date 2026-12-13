@@ -191,6 +191,10 @@ func TestIndexOnlyScanFallbackWithoutVM(t *testing.T) {
 // per-page visibility skip is only safe because the page bit is never left set
 // over a tuple some snapshot cannot see.
 func TestPageAllVisibleFollowsVM(t *testing.T) {
+	// VACUUM's second heap pass clears the LP_DEAD items that keep a page
+	// from being all-visible.
+	storage.SetHeapLinePointerLifecycle(true)
+	defer storage.SetHeapLinePointerLifecycle(false)
 	ctx, cleanup := newVMFixture(t)
 	defer cleanup()
 	for _, sql := range []string{

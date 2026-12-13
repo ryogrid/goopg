@@ -1447,11 +1447,21 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// injection pattern as storage.ResolveMultiUpdater (storage cannot
 	// import mvcc). XIDs below the CLOG truncation horizon are committed
 	// by contract (OldestClogXid doc).
+	xidHooksOwner.Store(clog)
 	storage.XidCommitted = func(xid storage.TransactionID) bool {
 		if oldest := clog.OldestClogXid(); oldest != 0 && storage.XIDPrecedes(xid, oldest) {
 			return true
 		}
 		return clog.DidCommit(xid, subxactMap.Parent)
+	}
+	// Only a recorded abort counts, also for a subtransaction through its
+	// parent: an unrecorded status may be a transaction still running.
+	// P0-E15.
+	storage.XidAborted = func(xid storage.TransactionID) bool {
+		if oldest := clog.OldestClogXid(); oldest != 0 && storage.XIDPrecedes(xid, oldest) {
+			return false
+		}
+		return clog.DidAbort(xid, subxactMap)
 	}
 	// commitStampMu is goopg's DELAY_CHKPT_START analog (C2-S3 review
 	// MUST-FIX; PG RecordTransactionCommit marks the record-insert →
@@ -1478,7 +1488,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// The replication origin whose changes the transaction applies.
 		var origin transam.TxnOrigin
 		var finishedSubs []storage.TransactionID
-		var abortSubs []storage.TransactionID
+		var abortSubs, commitSubs []storage.TransactionID
 		switch kind {
 		case transam.XactCommit:
 			// The relations the transaction dropped go into the commit record
@@ -1509,7 +1519,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// + XLOG_INCLUDE_ORIGIN), which pgoutput's origin = none filters
 			// on. M0149-0062a.
 			origin, _ = txnMgr.TxnOriginOfXID(xid)
-			commitSubs := txnMgr.SubxidsOf(xid, true)
+			commitSubs = txnMgr.SubxidsOf(xid, true)
 			if twoPhase {
 				commitSubs = mergeSubxids(prepEntry.Subxacts, commitSubs)
 				finishedSubs = commitSubs
@@ -1519,7 +1529,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				if twoPhase {
 					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin, xlog.XactAELocks)
 				} else {
-					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, txnMgr.SubxidsOf(xid, true), dropped, droppedStats, true, origin, xactAELockOpts(txnMgr, xid)...)
+					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, true, origin, xactAELockOpts(txnMgr, xid)...)
 				}
 				_ = catalog.WithRelCacheInitLock(func() error {
 					if err := catalog.RelcacheInitFileUnlink(abs, catalog.DefaultDBOid); err != nil {
@@ -1540,7 +1550,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			} else if twoPhase {
 				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin, xlog.XactAELocks)
 			} else {
-				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, txnMgr.SubxidsOf(xid, true), dropped, droppedStats, false, origin, xactAELockOpts(txnMgr, xid)...)
+				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, false, origin, xactAELockOpts(txnMgr, xid)...)
 			}
 		case transam.XactAbort:
 			// The relations the transaction created go into the abort record;
@@ -1658,6 +1668,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// stamp is memory-only; durability rides on checkpoint/
 			// eviction/replay (C2-S3).
 			_ = clog.SetCommittedWithLSN(xid, endLSN)
+			// TransactionIdCommitTree: the subtransactions commit with it.
+			// Left unrecorded, VACUUM could not tell that their rows
+			// committed, and after a crash a start that no longer replays the
+			// commit record's WAL counted them as aborted. P0-E15.
+			for _, sub := range commitSubs {
+				_ = clog.SetCommittedWithLSN(sub, endLSN)
+			}
 		case transam.XactAbort:
 			_ = clog.SetAborted(xid)
 			// RecordTransactionAbort → TransactionIdAbortTree: the
@@ -1814,7 +1831,19 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		if highXID >= txnMgr.NextXID() {
 			txnMgr.SetNextXID(highXID + 1)
 		}
-		if aerr := clog.MarkUnknownAsAbortedExcept(txnMgr.NextXID(), txnMgr.IsPreparedXID); aerr != nil {
+		//
+		// Before P0-E15 a commit did not stamp its subtransactions, so one
+		// whose parent committed may come back Unknown: it committed with the
+		// parent, since ROLLBACK TO stamps its own aborts.
+		keep := func(xid storage.TransactionID) bool {
+			if txnMgr.IsPreparedXID(xid) {
+				return true
+			}
+			parent := subxactMap.Parent(xid)
+			return parent != storage.InvalidTransactionID && parent != xid && !subxactMap.IsAborted(xid) &&
+				clog.DidCommit(parent, subxactMap.Parent) && clog.SetCommitted(xid) == nil
+		}
+		if aerr := clog.MarkUnknownAsAbortedExcept(txnMgr.NextXID(), keep); aerr != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
 			_ = mgr.Close()
@@ -4484,6 +4513,10 @@ func (r *Runtime) SaveFSM() error {
 	return r.FSM.FSMSaveForks(r.DataDir, nil)
 }
 
+// xidHooksOwner is the commit log behind storage.XidCommitted and
+// storage.XidAborted: that of the cluster opened last in this process.
+var xidHooksOwner atomic.Pointer[transam.CLog]
+
 // Close releases the runtime's storage handles. Safe to call
 // multiple times — subsequent calls are no-ops.
 func (r *Runtime) Close() error {
@@ -4556,6 +4589,11 @@ func (r *Runtime) Close() error {
 	if r.bgwriter != nil {
 		r.bgwriter.Stop()
 		r.bgwriter = nil
+	}
+	// The hooks are process-wide: left installed, they would judge the next
+	// cluster's transactions by this one's commit log. P0-E15.
+	if r.TxnMgr != nil && xidHooksOwner.CompareAndSwap(r.TxnMgr.CLog(), nil) {
+		storage.XidCommitted, storage.XidAborted = nil, nil
 	}
 	// Stop the background WAL writer loop before draining the pool so the
 	// loop can't issue FlushUpTo calls that race with the final WAL close.
