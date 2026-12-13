@@ -1715,9 +1715,10 @@ heuristic stays live.)
     and apply each through the GUC set path with the matching source; `SHOW` / `pg_settings.source` must report
     `database` / `user` / `database user`\.
   - Expected instrument: Movement: none — correctness fix — no plan instrument\.
-- [ ] **P0\-E32 — `ALTER TABLE … ADD COLUMN … DEFAULT <const>` loses attmissingval across a restart: old rows read NULL**
+- [x] **P0\-E32 — `ALTER TABLE … ADD COLUMN … DEFAULT <const>` loses attmissingval across a restart: old rows read NULL**
   \(filed 2026\-11\-15 by the loop, found while verifying M0149\-0001a1 S1 WAL replay; S2 — wrong results\)\.
   Kind: impl
+  Movement: none — correctness fix — no plan instrument \(the repro matches PG after two restarts\)
   Parent: none
   - > **ESCALATION 2026\-11\-15 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop
     > continues with the banner\. Pre\-existing: reproduced with the pre\-S1 binary too, after a clean or a crash
@@ -1732,6 +1733,7 @@ heuristic stays live.)
     \(the heap re\-sync, memory pg\_attribute\_alter\_needs\_heap\_resync\) and whether the startup reload reads it back
     into catalog\.Column's missing value; fix whichever side drops it, and prove with a two\-restart test\.
   - Expected instrument: Movement: none — correctness fix — no plan instrument\.
+  - Done 2026\-12\-13: the ALTER path already wrote attmissingval; loadUserTablesFromHeapForDBMode now reads it back \(MissingValueFromCatalog\), also from a PG\-written cluster. Tests: TestPort\_FastDefaultsSurviveRestart, TestPort\_FastDefaultsOfPGPrimary. Design: p0\-e32\-fast\-defaults\-after\-restart.md. Found alongside: M0150\-0015 is much wider than filed \(most kinds of default\), M0150\-0028 to M0150\-0030.
 - [ ] **P0\-E31 — INSERT into a table partitioned by an expression key fails: `no partition of relation … found for row`**
   \(filed 2026\-11\-15 by the loop, found while measuring M0148\-0001c3a10 slice 9; S2 — wrong error: PG stores
   the row\)\.
@@ -19627,13 +19629,15 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - create domain d1 as int check \(value>0\); create domain d2 as d1; a d2 column accepts \-1; a d1\[\] column accepts '{\-1}'; a multirange column accepts 'zz'. A plpgsql function with an enum parameter accepts any text. PG refuses all four.
   - First step: checkDomainConstraintsForRow \(executor/operators\_fk.go\) walks Domain.BaseOID, base first, and checks array elements; typedFieldInput gets a multirange arm.
-- [ ] **M0150-0015 — ALTER TABLE ADD COLUMN with an enum default leaves the old rows NULL** \(filed 2026\-12\-13 by P0\-E25; S2 — wrong results, reproduced\)
+- [ ] **M0150-0015 — ALTER TABLE ADD COLUMN leaves the old rows NULL for most kinds of default** \(filed 2026\-12\-13 by P0\-E25; S2 — wrong results, reproduced\)
   Kind: impl
   Parent: none
   Origin: P0-E25
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - create table t \(i int\); insert into t values \(1\); alter table t add column q mood default 'sad'; select q from t gives NULL \(PG: sad\). A default that is not a label is accepted too, here and in CREATE TABLE \(PG: 22P02\).
   - First step: stringConstAsType \(executor/operators\_ddl.go\) knows built\-in types only; give it enumIn. Same area as P0\-E32.
+  - 2026\-12\-13 \(P0\-E32\): not only enums. The old rows read NULL at once, with no restart, for a default of type date, timestamptz, interval, int\[\], jsonb, enum or domain, for any cast \('x'::varchar\), expression \(1\+1\), function \(now\(\), random\(\)\), quoted number or boolean \('42', 'true'\), 1e3 and a numeric beyond int64. The type modifier is ignored as well: numeric\(5,2\) DEFAULT 1.5 gives 1.5, and 'abc' goes into a varchar\(2\) without 22001.
+  - PG \(ATExecAddColumn, tablecmds.c\): build\_column\_default coerces the expression to the column's type; if it is not volatile it is evaluated once and stored \(StoreAttrMissingVal\); a volatile one, or a domain with constraints, rewrites the table. First step: replace constDefaultDatum \(operators\_ddl.go\) by evaluating the default as INSERT does, through coerceRowForConstraintChecks; then the rewrite for volatile defaults. The reload side is done.
 - [ ] **M0150-0016 — an element of an enum array is compared as text** \(filed 2026\-12\-13 by P0\-E25; S2 — wrong results, reproduced\)
   Kind: impl
   Parent: none
@@ -19705,6 +19709,24 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: P0-E26
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - begin; alter type rb rename to rb2; rollback; leaves the type known as rb2 until a restart; an added or dropped attribute stays too, and a dropped type stays gone. Enum renames are undone \(PendingEnumRenames\), composites only when created. First step: keep the old CompositeType in the undo state and put it back.
+- [ ] **M0150-0028 — outside the postgres database, a query on a parent table misses its inherited tables** \(filed 2026\-12\-13 by P0\-E32; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E32
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - In a database made by CREATE DATABASE: create table par \(a int\); insert into par values \(1\); create table chi \(\) inherits \(par\); insert into chi values \(2\); select \* from par; returns one row \(PG: two\). In postgres it is right. Same family as M0150\-0001 \(partitions\): look for an InheritanceChildren or child\-table lookup that uses the default database.
+- [ ] **M0150-0029 — oid::regclass IN \('name', ...\) matches nothing** \(filed 2026\-12\-13 by P0\-E32; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E32
+  - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - select count\(\*\) from pg\_class where oid::regclass in \('r1', 'pg\_class'\) gives 0 \(PG: 2\); = ANY \('\{r1,pg\_class\}'\) gives 0 and oid::regtype in \('int4', 'text'\) gives 1 \(PG: 2\); reloftype = 'ct'::regtype gives 0 for a composite type \(PG: 1\). = 'r1' alone and explicit casts work.
+  - Regression, bisected: cdb3a4fe5 \(2026\-12\-11, M0149\-0033d\) made oid::regclass keep the OID, so the unknown literals of the list are now compared as text with a number. Regress inherit went from 574 to 591 lines with it \(the inventory still says 574\). First step: coerce an IN / ANY list's unknown literals to the left side's reg\* type, as the = operator does.
+- [ ] **M0150-0030 — pg\_attribute.attmissingval is shown as \\x01** \(filed 2026\-12\-13 by P0\-E32\)
+  Kind: impl
+  Parent: none
+  Origin: P0-E32
+  - select attmissingval, or ::text, prints the first byte of the array \(PG: \{4\}\). The value on disk is right, a PG server reads it. First step: render anyarray columns by the element type in the array's header, where operators\_storage.go renders attacl.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

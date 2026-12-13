@@ -1880,6 +1880,15 @@ func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
 	return d, true
 }
 
+// MissingValueFromCatalog reads the value of a column of type t for rows older
+// than the column from its pg_attribute.attmissingval, as decoded from the heap
+// (the ArrayType without its varlena header). RelationBuildTupleDesc does this
+// for TupleConstr.missing (relcache.c). P0-E32.
+func MissingValueFromCatalog(array []byte, t catalog.Type) (Datum, bool) {
+	// The element's bytes must outlive the catalog page they came from.
+	return pgSingletonArrayElement(append(make([]byte, 4, 4+len(array)), array...), t)
+}
+
 // pgTextArrayBytes builds a PG text[] (OID 25) ArrayType blob from a slice of strings.
 // Each element is a varlena with 4-byte header (total_size << 2) followed by UTF-8 bytes.
 func pgTextArrayBytes(strs []string) []byte {

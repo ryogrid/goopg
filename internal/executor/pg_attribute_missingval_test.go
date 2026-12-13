@@ -132,3 +132,25 @@ func TestBuildUserPGAttributeRowLeavesMissingValNullWithoutFastDefault(t *testin
 			row[idxMissingVal].Format())
 	}
 }
+
+// TestMissingValueFromCatalog: the value comes back from attmissingval as the
+// heap decoder hands it over, without the varlena header, and does not alias
+// that buffer. A NULL element or a wrong shape is refused. P0-E32.
+func TestMissingValueFromCatalog(t *testing.T) {
+	typ := catalog.Type{Name: "text"}
+	blob, err := pgSingletonArrayBytes(25, typ, NewStringDatum("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := append([]byte(nil), blob[4:]...)
+	d, ok := MissingValueFromCatalog(payload, typ)
+	clear(payload)
+	if !ok || d.StringValue() != "hello" {
+		t.Errorf("got %q, %v, want hello", d.StringValue(), ok)
+	}
+	for _, bad := range [][]byte{nil, blob[4:20], make([]byte, 40)} {
+		if _, ok := MissingValueFromCatalog(bad, typ); ok {
+			t.Errorf("accepted %x", bad)
+		}
+	}
+}

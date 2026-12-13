@@ -4196,6 +4196,16 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 				if err != nil {
 					return nil, false, err
 				}
+			} else if row.AttHasMissing && !row.AttIsDropped {
+				// attmissingval lies past the fixed part. P0-E32.
+				cols := executor.PGAttributeColumnsPG18()
+				decoded := make(executor.Row, len(cols))
+				natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
+				if err := executor.DecodeRowIntoMctxPGTuple(decoded, cols, ht.Data, ht.Bitmap, natts, nil); err != nil {
+					slog.Warn("cannot read attmissingval; rows older than the column read NULL", "relation", row.AttRelID, "column", row.AttName, "err", err)
+				} else if mv := decoded[len(cols)-1]; !mv.IsNull() {
+					row.MissingVal = strings.Clone(mv.StringValue())
+				}
 			}
 			return row, committedOnly, nil
 		})
@@ -4235,6 +4245,14 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 				IdentityAlways: ar.AttIdentity == 'a',
 				// The domain, whose constraints INSERT and UPDATE check. P0-E25.
 				DeclaredTypeName: declared,
+			}
+			if ar.MissingVal != "" {
+				if mv, ok := executor.MissingValueFromCatalog([]byte(ar.MissingVal), colType); ok {
+					cols[i].MissingValue = mv
+				} else {
+					slog.Warn("attmissingval is not a one-element array of the column's type; rows older than the column read NULL",
+						"relation", tr.RelName, "column", ar.AttName, "type", colType.Name)
+				}
 			}
 		}
 
