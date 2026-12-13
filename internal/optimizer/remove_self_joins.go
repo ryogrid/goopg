@@ -328,7 +328,7 @@ func conjunctReadsOnly(c parser.Expr, qual string) bool {
 // selfJoinUniqueKeyCovered reports whether cols cover every column of an
 // immediate, non-partial unique index of tbl (relation_has_unique_index_for).
 func selfJoinUniqueKeyCovered(cat catalog.Catalog, tbl *catalog.Table, cols []string) bool {
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if idx == nil || !idx.Unique || idx.HasPredicate || idx.Deferrable || len(idx.Columns) == 0 {
 			continue
 		}

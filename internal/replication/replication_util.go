@@ -92,3 +92,77 @@ func summariseErrorResponse(payload []byte) string {
 	}
 	return "(empty error)"
 }
+
+// errorResponseFields splits an ErrorResponse payload into its fields.
+func errorResponseFields(payload []byte) map[byte]string {
+	fields := make(map[byte]string)
+	i := 0
+	for i < len(payload) {
+		field := payload[i]
+		i++
+		if field == 0 {
+			break
+		}
+		end := i
+		for end < len(payload) && payload[end] != 0 {
+			end++
+		}
+		fields[field] = string(payload[i:end])
+		i = end + 1
+	}
+	return fields
+}
+
+// pqErrorMessage is pchomp(PQerrorMessage(conn)) after the server answered
+// with an ErrorResponse: libpq's pqBuildErrorMessage3 (fe-protocol3.c) at the
+// default verbosity and context visibility. That is "SEVERITY:  message",
+// then DETAIL, HINT and QUERY lines, and CONTEXT for an error, each
+// "LABEL:  text". The position is the " at character N" form: the replication
+// commands that reach here keep no query text for a cursor display.
+func pqErrorMessage(payload []byte) string {
+	f := errorResponseFields(payload)
+	var b strings.Builder
+	if v, ok := f['S']; ok {
+		b.WriteString(v + ":  ")
+	}
+	b.WriteString(f['M'])
+	if v, ok := f['P']; ok {
+		b.WriteString(" at character " + v)
+	} else if v, ok := f['p']; ok {
+		b.WriteString(" at character " + v)
+	}
+	for _, l := range []struct {
+		code  byte
+		label string
+	}{{'D', "DETAIL"}, {'H', "HINT"}, {'q', "QUERY"}, {'W', "CONTEXT"}} {
+		if v, ok := f[l.code]; ok {
+			b.WriteString("\n" + l.label + ":  " + v)
+		}
+	}
+	return b.String()
+}
+
+// StartStreamingError is a START_REPLICATION the primary refused with an
+// ErrorResponse. PG's walreceiver raises "could not start WAL streaming: %s"
+// with the libpq error message (libpqrcv_startstreaming); with no exception
+// handler in the walreceiver that ERROR becomes FATAL, so the standby log
+// carries the primary's message, DETAIL and HINT. M0149-0078e.
+type StartStreamingError struct {
+	// Summary is the "code: message" form kept for Error().
+	Summary string
+	// PQMessage is pchomp(PQerrorMessage(conn)).
+	PQMessage string
+}
+
+func newStartStreamingError(payload []byte) *StartStreamingError {
+	return &StartStreamingError{Summary: summariseErrorResponse(payload), PQMessage: pqErrorMessage(payload)}
+}
+
+func (e *StartStreamingError) Error() string {
+	return "walreceiver: START_REPLICATION rejected: " + e.Summary
+}
+
+// LogMessage is the text of PG's FATAL report.
+func (e *StartStreamingError) LogMessage() string {
+	return "could not start WAL streaming: " + e.PQMessage
+}

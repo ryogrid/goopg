@@ -96,6 +96,13 @@ var catalogIndexDefs = map[uint32][]catIdxDef{
 	// 0 of 5 without this entry). Until that is understood 3455 carries only
 	// its bootstrap rows, so goopg-created relations are missing from it
 	// (M0149-0001g, ledger 2026-11-16).
+	// pg_class (1259): relfilenode 7, reltablespace 8 —
+	// pg_class_tblspc_relfilenode_index (3455), which PG's
+	// RelidByRelfilenumber scans when logical decoding maps a WAL record's
+	// relfilenode to its relation (M0149-0036, re-enabled).
+	1259: {
+		{3455, []catIdxKey{{8, catKeyOid}, {7, catKeyOid}}},
+	},
 	// pg_am (2601): oid 0, amname 1.
 	2601: {
 		{2652, []catIdxKey{{0, catKeyOid}}},  // pg_am_oid_index

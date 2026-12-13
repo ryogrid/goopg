@@ -322,17 +322,6 @@ func (p *parser) advance() Token {
 	return t
 }
 
-// grantObjectName resolves the relation name in a GRANT/REVOKE object list,
-// given the name token and the two tokens that follow it. A schema-qualified
-// `schema.table` (name, ".", table) yields the table component; otherwise the
-// bare name. Used to key a table ACL change to its pg_class tuple (0118-0109).
-func grantObjectName(name, after1, after2 Token) string {
-	if after1.Kind == TokenSymbol && after1.Value == "." {
-		return after2.Value
-	}
-	return name.Value
-}
-
 // grantNonTableClass reports whether word names a GRANT object class other than
 // TABLE (the default). Such grants do not change a pg_class ACL tuple, so the
 // in-place relhasindex serialization (0118-0109) does not apply.
@@ -401,8 +390,7 @@ func scanGrantTrailingClause(toks []Token, roleStart int) (roleEnd int, withGran
 
 // buildTypeACLChange parses the token run of a GRANT/REVOKE … ON TYPE|DOMAIN …
 // statement into a TypeACLChange. toks is every token after the GRANT/REVOKE
-// keyword with the trailing ';' already excluded. It mirrors the server-side
-// string recorder (grant_ddl.go) — privilege list before ON, type names between
+// keyword with the trailing ';' already excluded: privilege list before ON, type names between
 // the TYPE/DOMAIN keyword and TO|FROM, and the role list after TO|FROM, with a
 // trailing WITH GRANT OPTION / GRANTED BY / CASCADE / RESTRICT clause captured
 // via scanGrantTrailingClause. Returns nil when any of the three lists is
@@ -482,6 +470,115 @@ func buildLargeObjectACLChange(revoke bool, toks []Token) *LargeObjectACLChange 
 		return nil
 	}
 	return lc
+}
+
+// grantObjectClass reads the object class and, for ON ALL … IN SCHEMA, the
+// plural form (gram.y privilege_target) from the tokens after ON. n is how
+// many tokens it took; class is "" for a target ObjectACLChange does not cover.
+func grantObjectClass(toks []Token) (class string, allInSchema bool, n int) {
+	word := func(i int) string {
+		if i < len(toks) && toks[i].Kind != TokenQuotedIdent {
+			return strings.ToLower(toks[i].Value)
+		}
+		return ""
+	}
+	switch w := word(0); w {
+	case "table", "sequence", "schema", "function", "procedure", "routine":
+		return w, false, 1
+	case "foreign":
+		if word(1) == "server" {
+			return "foreign server", false, 2
+		}
+		if word(1) == "data" && word(2) == "wrapper" {
+			return "foreign-data wrapper", false, 3
+		}
+		return "", false, 0
+	case "all":
+		if word(2) == "in" && word(3) == "schema" {
+			switch w := word(1); w {
+			case "tables", "sequences", "functions", "procedures", "routines":
+				return strings.TrimSuffix(w, "s"), true, 4
+			}
+		}
+		return "", false, 0
+	default:
+		if grantNonTableClass(w) || w == "database" {
+			return "", false, 0
+		}
+	}
+	return "table", false, 0
+}
+
+// buildObjectACLChange parses a GRANT / REVOKE (toks: every token after the
+// keyword, no ';') on an object class grantObjectClass knows. Column
+// privileges in the list are left to buildAttrACLChange. It returns nil for
+// another class, an unparseable form, and a list of column privileges only.
+// M0146-0161a.
+func (p *parser) buildObjectACLChange(revoke bool, toks []Token) *ObjectACLChange {
+	index := func(from int, kw string) int {
+		for i := from; i < len(toks); i++ {
+			if toks[i].Kind != TokenQuotedIdent && strings.EqualFold(toks[i].Value, kw) {
+				return i
+			}
+		}
+		return -1
+	}
+	onIdx := index(0, "on")
+	if onIdx < 0 {
+		return nil
+	}
+	class, allInSchema, n := grantObjectClass(toks[onIdx+1:])
+	nameStart := onIdx + 1 + n
+	sep := "to"
+	if revoke {
+		sep = "from"
+	}
+	sepIdx := index(nameStart, sep)
+	if class == "" || sepIdx <= nameStart {
+		return nil
+	}
+	roleStart := sepIdx + 1
+	roleEnd, withGrantOption, grantedBy := scanGrantTrailingClause(toks, roleStart)
+	oc := &ObjectACLChange{Revoke: revoke, ObjClass: class, AllInSchema: allInSchema,
+		WithGrantOption: withGrantOption, GrantedBy: grantedBy, Grantees: splitTokRoles(toks[roleStart:roleEnd])}
+	privToks := toks[:onIdx]
+	if revoke && len(privToks) >= 3 && strings.EqualFold(privToks[0].Value, "grant") &&
+		strings.EqualFold(privToks[1].Value, "option") && strings.EqualFold(privToks[2].Value, "for") {
+		oc.GrantOptionFor, privToks = true, privToks[3:]
+	}
+	for _, run := range splitTokRunsParenAware(privToks) {
+		if tokIndexOf(run, 0, "(") < 0 {
+			oc.Privileges = append(oc.Privileges, splitTokPrivileges(run)...)
+		}
+	}
+	switch class {
+	case "function", "procedure", "routine":
+		if allInSchema {
+			oc.Objects = splitTokObjectNames(toks[nameStart:sepIdx])
+			break
+		}
+		// The list is DROP FUNCTION's function_with_argtypes_list.
+		stmts, err := Parse("DROP FUNCTION " + p.captureSrcSpan(toks[nameStart].Pos, toks[sepIdx]))
+		if err != nil || len(stmts) != 1 {
+			return nil
+		}
+		ds, ok := stmts[0].(*DropFunctionStmt)
+		if !ok {
+			return nil
+		}
+		oc.Routines = append([]DropFunctionItem{{Name: ds.Name, Args: ds.Args}}, ds.Extras...)
+	default:
+		oc.Objects = splitTokObjectNames(toks[nameStart:sepIdx])
+	}
+	for _, tk := range toks[roleEnd:] {
+		if strings.EqualFold(tk.Value, "cascade") {
+			oc.Cascade = true
+		}
+	}
+	if len(oc.Privileges) == 0 || len(oc.Objects)+len(oc.Routines) == 0 || len(oc.Grantees) == 0 {
+		return nil
+	}
+	return oc
 }
 
 // buildDatabaseACLChange parses the token run of a GRANT/REVOKE … ON DATABASE …
@@ -1070,6 +1167,10 @@ func objectNameFromTokens(run []Token) ObjectName {
 func splitTokRoles(toks []Token) []string {
 	var out []string
 	for _, run := range splitTokRuns(toks) {
+		// RoleSpec's obsolete GROUP keyword is ignored.
+		if len(run) > 1 && strings.EqualFold(run[0].Value, "group") {
+			run = run[1:]
+		}
 		parts := make([]string, 0, len(run))
 		for _, tk := range run {
 			parts = append(parts, strings.Trim(tk.Value, `"`))
@@ -1276,14 +1377,11 @@ identLedStatement:
 			// they don't bubble up as parse errors when the server is
 			// running multi-statement batches.
 			p.advance()
-			// Scan the remaining tokens for the ACL object class so the executor can
-			// model PG's catalog-tuple-xmax serialization between an ACL change and a
-			// concurrent in-place catalog update: `ON DATABASE` (datfrozenxid via
-			// VACUUM, design 0118-0098) or `ON [TABLE] <name>` (relhasindex via ALTER
-			// TABLE ADD PRIMARY KEY, design 0118-0109). The default GRANT object class
-			// is TABLE, so a bare `ON <ident>` is a table grant.
+			// Scan the remaining tokens for the ACL object class. For ON DATABASE the
+			// executor also models PG's catalog-tuple-xmax serialization between an
+			// ACL change and a concurrent in-place catalog update (datfrozenxid via
+			// VACUUM, design 0118-0098).
 			databaseACL := false
-			tableACL := ""
 			// typeClass becomes "type"/"domain" when the object class is ON
 			// TYPE|DOMAIN. Unlike the virtual classes, pg_type is heap-backed, so the
 			// full clause is captured (toks) and parsed into CompatNoopStmt.TypeACL
@@ -1313,9 +1411,6 @@ identLedStatement:
 					switch {
 					case strings.EqualFold(next.Value, "database"):
 						databaseACL = true
-					case strings.EqualFold(next.Value, "table"):
-						// `ON TABLE <name>` — the name follows the TABLE keyword.
-						tableACL = grantObjectName(p.peek(2), p.peek(3), p.peek(4))
 					case strings.EqualFold(next.Value, "type"):
 						// `ON TYPE <names>` — heap-backed pg_type ACL (captured below).
 						typeClass = "type"
@@ -1329,17 +1424,12 @@ identLedStatement:
 						// `ON LARGE OBJECT <oids>` — pg_largeobject_metadata.lomacl
 						// (captured below). M0149-0001h1a.
 						largeObjectACL = true
-					case grantNonTableClass(next.Value):
-						// SCHEMA/SEQUENCE/FUNCTION/… — not a per-table ACL change.
-					default:
-						// Default object class is TABLE: `ON <name>`.
-						tableACL = grantObjectName(next, p.peek(2), p.peek(3))
 					}
 				}
 				toks = append(toks, p.cur())
 				p.advance()
 			}
-			ns := &CompatNoopStmt{pos: t.Pos, Tag: strings.ToUpper(t.Value), DatabaseACL: databaseACL, TableACL: tableACL}
+			ns := &CompatNoopStmt{pos: t.Pos, Tag: strings.ToUpper(t.Value), DatabaseACL: databaseACL}
 			if typeClass != "" {
 				ns.TypeACL = buildTypeACLChange(strings.EqualFold(t.Value, "revoke"), typeClass == "domain", toks)
 			} else if databaseACL {
@@ -1360,15 +1450,11 @@ identLedStatement:
 				// directly to the in-memory ACL store. M0119-0004-ACLHEAP (parameter
 				// ACL half).
 				ns.ParameterACLChange = buildParameterACLChange(strings.EqualFold(t.Value, "revoke"), toks)
-			} else if grantHasColumnList(toks) {
+			} else if ns.ObjectACL = p.buildObjectACLChange(strings.EqualFold(t.Value, "revoke"), toks); grantHasColumnList(toks) {
 				// A column-level GRANT/REVOKE targets pg_attribute.attacl (heap-backed),
 				// not the whole-relation pg_class.relacl. Capture the parsed clause for
-				// execAttrACLChange and clear TableACL so the relacl-xmax serialization
-				// machinery (intra-grant-inplace) does not fire for a column grant.
-				if aac := buildAttrACLChange(strings.EqualFold(t.Value, "revoke"), toks); aac != nil {
-					ns.AttrACL = aac
-					ns.TableACL = ""
-				}
+				// execAttrACLChange.
+				ns.AttrACL = buildAttrACLChange(strings.EqualFold(t.Value, "revoke"), toks)
 			} else if !sawOn {
 				// No `ON <object>` clause anywhere in the statement — the
 				// role-membership form (`GRANT <role> TO <role>`/`REVOKE ...
@@ -1720,10 +1806,10 @@ func (p *parser) parseBeginModes(s *BeginStmt) (Stmt, error) {
 			s.IsolationLevel = level
 		case p.acceptIdentKeyword("read"):
 			if p.acceptIdentKeyword("only") {
-				s.ReadOnly = true
+				s.ReadOnly, s.ReadWrite = true, false
 			} else {
 				_ = p.acceptIdentKeyword("write")
-				s.ReadOnly = false
+				s.ReadOnly, s.ReadWrite = false, true
 			}
 		case p.acceptKeyword(KwNot):
 			// DEFERRABLE is an unreserved keyword token (KwDeferrable), not an

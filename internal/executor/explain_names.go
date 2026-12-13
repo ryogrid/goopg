@@ -329,7 +329,9 @@ func (nm *explainNames) scopeSources(n optimizer.Node) map[int16]int32 {
 		if x == nil {
 			return
 		}
-		if _, ok := explainRelBaseName(x); ok {
+		if so, isSO := x.(*optimizer.SetOp); isSO && so.SubpartitionMerge {
+			// See collect: names, never binds (M0148-0001c3a8c).
+		} else if _, ok := explainRelBaseName(x); ok {
 			if rtid, ok := explainNodeRTID(x); ok {
 				if src, ok := explainSingleSourceIdx(x); ok && src != 0 {
 					if _, claimed := m[src]; !claimed {
@@ -451,6 +453,12 @@ func (nm *explainNames) collect(n optimizer.Node) {
 				// identity still register — they simply contribute
 				// no translation.
 				src, _ := explainSingleSourceIdx(node)
+				if so, isSO := node.(*optimizer.SetOp); isSO && so.SubpartitionMerge {
+					// Named (apprelids) but never a column binding: its
+					// keys deparse through its first subplan
+					// (M0148-0001c3a8c).
+					src = 0
+				}
 				found = append(found, entry{rtid: rtid, src: src, base: base, node: node})
 			}
 		}

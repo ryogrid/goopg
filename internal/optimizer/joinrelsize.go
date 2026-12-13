@@ -648,7 +648,7 @@ func (s *searchCtx) keysCovering(cat catalog.Catalog, r int, cols map[string]boo
 
 	rawTuples := float64(info.baseRows)
 	if rawTuples >= 1 {
-		for _, idx := range cat.IndexesOnTable(info.table) {
+		for _, idx := range plannerIndexes(cat, info.table) {
 			if idx == nil || !idx.Unique || idx.HasPredicate || !columnsSubset(idx.Columns, cols) {
 				continue
 			}

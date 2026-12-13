@@ -1,7 +1,9 @@
 package xlog
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -502,5 +504,115 @@ func TestStreamReplayerEndOfWALOnPartialTail(t *testing.T) {
 	cancel()
 	if err := <-runErr; err != nil {
 		t.Fatalf("Run err=%v", err)
+	}
+}
+
+// TestDecodeStandbyLocksRoundTrip: XLOG_STANDBY_LOCK replay reads back the
+// xl_standby_locks EncodeStandbyLockPG writes. M0149-0031a.
+func TestDecodeStandbyLocksRoundTrip(t *testing.T) {
+	locks := []StandbyLock{{Xid: 900, DbOid: 16384, RelOid: 16390}, {Xid: 900, DbOid: 0, RelOid: 1262}}
+	raw, err := EncodeStandbyLockPG(900, locks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	le := binary.LittleEndian
+	mainData := le.AppendUint32(nil, 2)
+	for _, l := range locks {
+		mainData = le.AppendUint32(le.AppendUint32(le.AppendUint32(mainData, l.Xid), l.DbOid), l.RelOid)
+	}
+	if !bytes.Contains(raw, mainData) {
+		t.Fatalf("encoded record %x lacks xl_standby_locks %x", raw, mainData)
+	}
+	got, err := DecodeStandbyLocks(mainData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != locks[0] || got[1] != locks[1] {
+		t.Fatalf("decoded %+v, want %+v", got, locks)
+	}
+	if _, err := DecodeStandbyLocks([]byte{2, 0, 0, 0, 1}); err == nil {
+		t.Fatal("a truncated xl_standby_locks decoded")
+	}
+}
+
+// TestSnapshotConflictOf: the horizon heap_xlog_prune_freeze and
+// heap_xlog_visible hand ResolveRecoveryConflictWithSnapshot, with the
+// database of block 0's relation; a prune without XLHP_HAS_CONFLICT_HORIZON
+// or an invalid horizon is no conflict. M0149-0031a.
+func TestSnapshotConflictOf(t *testing.T) {
+	blocks := []XLogBlockRef{{ID: 0, Rel: storage.RelFileNode{DBOid: 16386, RelOid: 16387}}}
+	mk := func(info uint8, main []byte) Record {
+		return Record{XLog: &XLogDecodedRecord{Header: XLogRecord{Rmid: RmgrHeap2, Info: info}, MainData: main, Blocks: blocks}}
+	}
+	mkB := func(info uint8, main []byte) Record {
+		return Record{XLog: &XLogDecodedRecord{Header: XLogRecord{Rmid: RmgrBtree, Info: info}, MainData: main, Blocks: blocks}}
+	}
+	cases := []struct {
+		name      string
+		rec       Record
+		horizon   uint32
+		isCatalog bool
+		ok        bool
+	}{
+		{"prune on access with horizon", mk(xlogHeap2PruneOnAccess, []byte{0, xlhpHasConflictHorizon | xlhpHasRedirections, 0xf9, 0x02, 0, 0}), 761, false, true},
+		{"prune on a catalog relation", mk(xlogHeap2PruneOnAccess, []byte{0, xlhpHasConflictHorizon | xlhpIsCatalogRel, 9, 0, 0, 0}), 9, true, true},
+		{"vacuum scan with horizon", mk(xlogHeap2PruneVacuumScan, []byte{0, xlhpHasConflictHorizon, 10, 0, 0, 0}), 10, false, true},
+		{"cleanup without horizon", mk(xlogHeap2PruneVacuumClean, []byte{0, xlhpHasFreezePlans}), 0, false, false},
+		{"visible", mk(xlogHeap2Visible, []byte{7, 0, 0, 0, 1}), 7, false, true},
+		{"visible on a catalog relation", mk(xlogHeap2Visible, []byte{7, 0, 0, 0, 1 | xlogVisibilitymapXLogCatalogRel}), 7, true, true},
+		{"visible invalid horizon", mk(xlogHeap2Visible, []byte{0, 0, 0, 0, 3}), 0, false, false},
+		{"btree delete on a catalog index", mkB(xlogBtreeDelete, []byte{12, 0, 0, 0, 1, 0, 0, 0, 1}), 12, true, true},
+		{"btree vacuum is no conflict", mkB(xlogBtreeVacuum, []byte{1, 0, 0, 0}), 0, false, false},
+	}
+	for _, c := range cases {
+		h, db, isCat, ok := SnapshotConflictOf(c.rec)
+		if ok != c.ok || h != c.horizon || isCat != c.isCatalog || (ok && db != 16386) {
+			t.Errorf("%s: got (%d, %d, %v, %v), want (%d, 16386, %v, %v)", c.name, h, db, isCat, ok, c.horizon, c.isCatalog, c.ok)
+		}
+	}
+}
+
+// TestCleanupLockOf: heap_xlog_prune_freeze reads block 0 with a cleanup
+// lock only when the record carries XLHP_CLEANUP_LOCK. M0149-0031c.
+func TestCleanupLockOf(t *testing.T) {
+	rel := storage.RelFileNode{DBOid: 16386, RelOid: 16387}
+	blocks := []XLogBlockRef{{ID: 0, Rel: rel, Block: 3}}
+	mk := func(rmid Rmgr, info uint8, main []byte) Record {
+		return Record{XLog: &XLogDecodedRecord{Header: XLogRecord{Rmid: rmid, Info: info}, MainData: main, Blocks: blocks}}
+	}
+	if tag, ok := CleanupLockOf(mk(RmgrHeap2, xlogHeap2PruneVacuumClean, []byte{0, xlhpCleanupLock | xlhpHasFreezePlans})); !ok || tag.Rel != rel || tag.Block != 3 {
+		t.Fatalf("cleanup-lock prune: got %+v, %v", tag, ok)
+	}
+	if _, ok := CleanupLockOf(mk(RmgrHeap2, xlogHeap2PruneOnAccess, []byte{0, xlhpHasRedirections})); ok {
+		t.Fatal("a prune without XLHP_CLEANUP_LOCK needs no cleanup lock")
+	}
+	if _, ok := CleanupLockOf(mk(RmgrHeap2, xlogHeap2Visible, []byte{0, 0, 0, 0, 3})); ok {
+		t.Fatal("XLOG_HEAP2_VISIBLE needs no cleanup lock")
+	}
+}
+
+// TestPruneRecordCarriesItsImage: with an image the prune record keeps its
+// rmgr, info and main data (the cleanup-lock flag a standby reads) and its
+// block 0 carries the image instead of the redirect data. M0149-0031f.
+func TestPruneRecordCarriesItsImage(t *testing.T) {
+	rel := storage.RelFileNode{DBOid: 16384, RelOid: 16390}
+	page := make(storage.Page, storage.BlockSize)
+	if err := storage.InitPage(page); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := EncodeHeapVacuumCleanupPG(rel, 0, []uint16{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withImg, err := EncodeHeapVacuumCleanupPG(rel, 0, []uint16{2}, page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(withImg) <= len(plain) {
+		t.Fatalf("record with image is %d bytes, without %d: no image attached", len(withImg), len(plain))
+	}
+	rmid, info, _, _, ok := unframePGAssembled(withImg)
+	if !ok || rmid != RmgrHeap2 || info != xlogHeap2PruneVacuumClean {
+		t.Fatalf("framed record rmid/info = %d/%#x, want heap2 vacuum-cleanup", rmid, info)
 	}
 }

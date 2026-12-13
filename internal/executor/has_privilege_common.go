@@ -257,7 +257,7 @@ func evalHasSchemaPrivilege(args []Datum, ctx *Context, pos int) (Datum, error) 
 	if err != nil {
 		return Datum{}, err
 	}
-	obj := aclObject{owner: im.SchemaOwnerOID(name), aclText: im.NamespaceACLText(oid), letters: "UC",
+	obj := aclObject{owner: im.SchemaOwnerOID(name), aclText: im.NamespaceACLText(oid, im.RoleNameForOID(im.SchemaOwnerOID(name))), letters: "UC",
 		defaultOwner: "UC", implied: map[uint32]string{roleReadAllData: "U", roleWriteAllData: "U"}}
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
 }

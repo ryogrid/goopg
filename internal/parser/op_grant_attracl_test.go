@@ -7,7 +7,7 @@ import (
 // TestParseGrantAttrACL verifies that a column-level GRANT/REVOKE —
 // `GRANT <priv>(<cols>) ON [TABLE] <name> …` — is captured into
 // CompatNoopStmt.AttrACL with its per-privilege column lists, table names,
-// grantees, and grant-option flag, while clearing TableACL (a column grant
+// grantees, and grant-option flag, while leaving ObjectACL nil (a column grant
 // targets pg_attribute.attacl, not the whole-relation pg_class.relacl).
 // M0119-0004-ACLHEAP (attacl half).
 func TestParseGrantAttrACL(t *testing.T) {
@@ -107,9 +107,9 @@ func TestParseGrantAttrACL(t *testing.T) {
 		if ns.AttrACL == nil {
 			t.Fatalf("%q: AttrACL is nil, want populated", tc.sql)
 		}
-		// A column grant must clear TableACL so the relacl-xmax machinery is dormant.
-		if ns.TableACL != "" {
-			t.Errorf("%q: TableACL = %q, want empty", tc.sql, ns.TableACL)
+		// Nothing in the list is a table privilege.
+		if ns.ObjectACL != nil {
+			t.Errorf("%q: ObjectACL = %+v, want nil", tc.sql, ns.ObjectACL)
 		}
 		got := ns.AttrACL
 		if got.Revoke != tc.wantRevoke {

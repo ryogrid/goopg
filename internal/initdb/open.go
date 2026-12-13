@@ -22,9 +22,11 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/aio"
 	"github.com/goopg/goopg/internal/utils/activity"
+	"github.com/goopg/goopg/internal/utils/injection"
 )
 
 // Runtime is the bundle of long-lived handles a running goopg
@@ -383,6 +385,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		catalog.SetFixedLengthGeoTid(features[catalog.FixedLengthGeoTidFeature])
 		catalog.SetFixedLengthMoney(features[catalog.FixedLengthMoneyFeature])
 		catalog.SetFixedLengthAclItem(features[catalog.FixedLengthAclItemFeature])
+		catalog.SetExpressionIndexTupleKeys(features[catalog.ExpressionIndexTupleKeysFeature])
 	}
 	if err != nil {
 		return nil, fmt.Errorf("goopg: resolve %q: %w", opts.DataDir, err)
@@ -430,6 +433,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		checksumsEnabled = pgCtrl.DataChecksumVersion != 0
 	}
 
+	// M0149-0006b: the goopg relation-size sidecar moved from base/<db>/9410
+	// to pg_goopg_relstats/<db>/9410. Move an older cluster's files before
+	// anything opens the relation, and before replay can recreate it.
+	if abs != "" {
+		if err := storage.MigrateGoopgRelStatsSidecar(abs); err != nil {
+			return nil, fmt.Errorf("goopg: relocate relation-size sidecar: %w", err)
+		}
+	}
 	mgr := storage.NewManager(storage.ManagerConfig{
 		DataDir:          abs,
 		ChecksumsEnabled: checksumsEnabled,
@@ -528,9 +539,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 	// M0149-0007: StartupXLOG's pgstat_discard_stats / pgstat_restore_stats
 	// — a crash throws the cumulative statistics away, a clean start loads
-	// pg_stat/pgstat.stat (and removes it).
+	// pg_stat/pgstat.stat (and removes it). The choice is StartupXLOG's
+	// didCrash, under which a standby shut down in recovery did not crash
+	// (M0149-0032c).
 	if abs != "" {
-		if recov.crashRecovery {
+		if recov.didCrash {
 			executor.DiscardPgStatFile(abs)
 		} else {
 			executor.RestorePgStatFile(abs)
@@ -856,11 +869,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// `btree.VacuumIndexPages` so per-page vacuum cost is
 	// proportional to surviving items rather than 8 KiB of
 	// page bytes.
-	logBtreeVacuum := func(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16) (storage.LSN, error) {
+	logBtreeVacuum := func(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate) (storage.LSN, error) {
 		// M0130-S11.5c: emit PG's xl_btree_vacuum — main data {ndeleted,
 		// nupdated} plus the deleted offset numbers as block-0 data, or a
 		// full-page image when the rewrite is not a plain deletion.
-		payload, err := xlog.EncodeBtreeVacuumPG(rel, blk, prePage, page, deleted)
+		payload, err := xlog.EncodeBtreeVacuumPG(rel, blk, prePage, page, deleted, updates)
 		if err != nil {
 			return 0, err
 		}
@@ -937,11 +950,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 
 	// M0080-0001: heap-freeze logical record.
-	logHeapFreeze := func(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page, frozenSlots []uint16) (storage.LSN, error) {
+	logHeapFreeze := func(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page, frozenSlots []uint16, image storage.Page) (storage.LSN, error) {
 		// A7: emit a PostgreSQL xl_heap_prune (RM_HEAP2) record whose freeze
 		// plans carry the frozen tuples' headers. Recovery routes it to
 		// replayDecodedXLogHeapPrune (PageFreezeBySlots).
-		payload, err := xlog.EncodeHeapFreezePG(rel, blk, page, frozenSlots)
+		payload, err := xlog.EncodeHeapFreezePG(rel, blk, page, frozenSlots, image)
 		if err != nil {
 			return 0, err
 		}
@@ -966,11 +979,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Opportunistic page-pruning change record (M0046-0002). Carries
 	// the freed slot list so replay can deterministically reclaim the
 	// same dead slots without re-running the isDead predicate.
-	logHeapPruneOpt := func(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16) (storage.LSN, error) {
+	logHeapPruneOpt := func(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon storage.TransactionID, image storage.Page) (storage.LSN, error) {
 		// A7: emit a PostgreSQL xl_heap_prune (RM_HEAP2) record with the redirect
 		// + now-unused sub-records instead of the goopg-native body. Recovery
 		// routes it to replayDecodedXLogHeapPrune.
-		payload, err := xlog.EncodeHeapPruneOptPG(rel, blk, redirects, dead, unused)
+		payload, err := xlog.EncodeHeapPruneOptPG(rel, blk, redirects, dead, unused, uint32(horizon), image)
 		if err != nil {
 			return 0, err
 		}
@@ -984,8 +997,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// VACUUM's second-heap-pass record (M0145-0008v): the LP_DEAD items whose
 	// index entries are gone become LP_UNUSED, as a PG
 	// XLOG_HEAP2_PRUNE_VACUUM_CLEANUP record.
-	logHeapVacuumCleanup := func(rel storage.RelFileNode, blk storage.BlockNumber, unused []uint16) (storage.LSN, error) {
-		payload, err := xlog.EncodeHeapVacuumCleanupPG(rel, blk, unused)
+	logHeapVacuumCleanup := func(rel storage.RelFileNode, blk storage.BlockNumber, unused []uint16, image storage.Page) (storage.LSN, error) {
+		payload, err := xlog.EncodeHeapVacuumCleanupPG(rel, blk, unused, image)
 		if err != nil {
 			return 0, err
 		}
@@ -999,10 +1012,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Atomic HOT-update change record (M0046-0001). Encodes the
 	// old-slot xmax stamp + new tuple bytes on the same page in one
 	// record so replay can reconstruct the HOT chain atomically.
-	logHeapHotUpdate := func(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, tupleBytes []byte) (storage.LSN, error) {
+	logHeapHotUpdate := func(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, tupleBytes, oldTuple []byte) (storage.LSN, error) {
 		// A4: emit a PostgreSQL xl_heap_update (HOT opcode) record instead of the
 		// goopg-native body. Recovery routes it to replayDecodedXLogHeapUpdate.
-		payload, err := xlog.EncodeHeapHotUpdatePGVis(rel, blk, oldSlot, newSlot, xmax, tupleBytes, visibleCleared(rel, blk))
+		// oldTuple (REPLICA IDENTITY FULL at wal_level = logical) rides in main
+		// data for logical decoding.
+		payload, err := xlog.EncodeHeapHotUpdatePGOld(rel, blk, oldSlot, newSlot, xmax, tupleBytes, oldTuple, visibleCleared(rel, blk))
 		if err != nil {
 			return 0, err
 		}
@@ -1268,7 +1283,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		switch bt {
 		case "checkpointer", "autovacuum", "walwriter", "":
 			// expected callers
-		case "client_backend":
+		case "client_backend", "walsender":
+			// A walsender requests one too: BASE_BACKUP's
+			// do_pg_backup_start, and SQL CHECKPOINT on a logical
+			// (replication=database) connection (M0149-0078c).
 			// A client_backend executing SQL `CHECKPOINT` calls
 			// checkpointOp.Open() → Checkpointer.CheckpointNow() →
 			// flusher.FlushAll() — this is the legitimate Postgres-style
@@ -1429,11 +1447,21 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// injection pattern as storage.ResolveMultiUpdater (storage cannot
 	// import mvcc). XIDs below the CLOG truncation horizon are committed
 	// by contract (OldestClogXid doc).
+	xidHooksOwner.Store(clog)
 	storage.XidCommitted = func(xid storage.TransactionID) bool {
 		if oldest := clog.OldestClogXid(); oldest != 0 && storage.XIDPrecedes(xid, oldest) {
 			return true
 		}
 		return clog.DidCommit(xid, subxactMap.Parent)
+	}
+	// Only a recorded abort counts, also for a subtransaction through its
+	// parent: an unrecorded status may be a transaction still running.
+	// P0-E15.
+	storage.XidAborted = func(xid storage.TransactionID) bool {
+		if oldest := clog.OldestClogXid(); oldest != 0 && storage.XIDPrecedes(xid, oldest) {
+			return false
+		}
+		return clog.DidAbort(xid, subxactMap)
 	}
 	// commitStampMu is goopg's DELAY_CHKPT_START analog (C2-S3 review
 	// MUST-FIX; PG RecordTransactionCommit marks the record-insert →
@@ -1457,13 +1485,20 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// written.
 		stopTime := xlog.TimestampTzNow()
 		finishedPrepared := false
+		// The replication origin whose changes the transaction applies.
+		var origin transam.TxnOrigin
 		var finishedSubs []storage.TransactionID
+		var abortSubs, commitSubs []storage.TransactionID
 		switch kind {
 		case transam.XactCommit:
 			// The relations the transaction dropped go into the commit record
 			// (XACT_XINFO_HAS_RELFILELOCATORS); their files are removed once
 			// the record is written (transam pending_rel_delete.go).
 			dropped := txnMgr.PendingRelDeletes(xid)
+			// The stats entries of the objects it dropped go in too
+			// (XACT_XINFO_HAS_DROPPED_STATS, pgstat_get_transactional_drops),
+			// so a standby drops them when it replays the commit. M0149-0032b.
+			droppedStats := txnMgr.PendingStatsDrops(xid, true)
 			// The committed subtransactions go into the record
 			// (XACT_XINFO_HAS_SUBXACTS), so replay stamps them committed with
 			// their parent (TransactionIdCommitTree). Without them, catalog
@@ -1479,7 +1514,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// record names it in xl_xact_twophase (RecordTransactionCommitPrepared).
 			prepEntry, twoPhase := txnMgr.TakeTwoPhaseEntry(xid)
 			finishedPrepared = twoPhase
-			commitSubs := txnMgr.SubxidsOf(xid, true)
+			// A transaction applying a subscription's changes names its
+			// replication origin in the commit record (XACT_XINFO_HAS_ORIGIN
+			// + XLOG_INCLUDE_ORIGIN), which pgoutput's origin = none filters
+			// on. M0149-0062a.
+			origin, _ = txnMgr.TxnOriginOfXID(xid)
+			commitSubs = txnMgr.SubxidsOf(xid, true)
 			if twoPhase {
 				commitSubs = mergeSubxids(prepEntry.Subxacts, commitSubs)
 				finishedSubs = commitSubs
@@ -1487,9 +1527,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			if txnMgr.TakeRelcacheInvalPending() {
 				// A6: PG xl_xact_commit with HAS_INVALS (xid in the header).
 				if twoPhase {
-					payload, perr = xlog.EncodeXactCommitPreparedPGAt(stopTime, xid, commitSubs, dropped, true)
+					payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, true, origin, xlog.XactAELocks)
 				} else {
-					payload, perr = xlog.EncodeXactCommitPGWithRelsAt(stopTime, xid, txnMgr.SubxidsOf(xid, true), dropped, true)
+					payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, true, origin, xactAELockOpts(txnMgr, xid)...)
 				}
 				_ = catalog.WithRelCacheInitLock(func() error {
 					if err := catalog.RelcacheInitFileUnlink(abs, catalog.DefaultDBOid); err != nil {
@@ -1508,9 +1548,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 					return bootstrapRelcacheInitFiles(abs)
 				})
 			} else if twoPhase {
-				payload, perr = xlog.EncodeXactCommitPreparedPGAt(stopTime, xid, commitSubs, dropped, false)
+				payload, perr = xlog.EncodeXactCommitPreparedPGWithOriginAt(stopTime, xid, commitSubs, dropped, false, origin, xlog.XactAELocks)
 			} else {
-				payload, perr = xlog.EncodeXactCommitPGWithRelsAt(stopTime, xid, txnMgr.SubxidsOf(xid, true), dropped, false)
+				payload, perr = xlog.EncodeXactCommitPGWithOriginAt(stopTime, xid, commitSubs, dropped, droppedStats, false, origin, xactAELockOpts(txnMgr, xid)...)
 			}
 		case transam.XactAbort:
 			// The relations the transaction created go into the abort record;
@@ -1518,10 +1558,15 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// A prepared transaction finishes with ABORT PREPARED.
 			if prepEntry, ok := txnMgr.TakeTwoPhaseEntry(xid); ok {
 				finishedPrepared = true
+				// Only ROLLBACK PREPARED advances the origin. Any other abort
+				// is a failed apply, whose changes must be sent again
+				// (start_apply resets the origin first). M0149-0081b.
+				origin, _ = txnMgr.TxnOriginOfXID(xid)
 				finishedSubs = mergeSubxids(prepEntry.Subxacts, txnMgr.SubxidsOf(xid, false))
-				payload, perr = xlog.EncodeXactAbortPreparedPGAt(stopTime, xid, finishedSubs, txnMgr.PendingAbortRelDeletes(xid))
+				payload, perr = xlog.EncodeXactAbortPreparedPGWithOriginAt(stopTime, xid, finishedSubs, txnMgr.PendingAbortRelDeletes(xid), origin, xlog.XactAELocks)
 			} else {
-				payload, perr = xlog.EncodeXactAbortPGWithRelsAt(stopTime, xid, txnMgr.SubxidsOf(xid, false), txnMgr.PendingAbortRelDeletes(xid))
+				abortSubs = txnMgr.SubxidsOf(xid, false)
+				payload, perr = xlog.EncodeXactAbortPGWithStatsAt(stopTime, xid, abortSubs, txnMgr.PendingAbortRelDeletes(xid), txnMgr.PendingStatsDrops(xid, false), xactAELockOpts(txnMgr, xid)...)
 			}
 		default:
 			return fmt.Errorf("goopg: unknown xact marker %v", kind)
@@ -1590,6 +1635,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				}
 			}
 		}
+		// replorigin_session_advance(replorigin_session_origin_lsn,
+		// XactLastRecEnd). M0149-0081b.
+		if origin.ID != 0 {
+			txnMgr.AdvanceReplOrigin(origin.ID, origin.LSN, endLSN)
+		}
 		// Persist commit/abort status in clog (M0030-0007). Non-fatal: the
 		// WAL XactCommit record is the primary durability mechanism (or, for
 		// an async commit, the CLOG write barrier — see above).
@@ -1618,8 +1668,23 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			// stamp is memory-only; durability rides on checkpoint/
 			// eviction/replay (C2-S3).
 			_ = clog.SetCommittedWithLSN(xid, endLSN)
+			// TransactionIdCommitTree: the subtransactions commit with it.
+			// Left unrecorded, VACUUM could not tell that their rows
+			// committed, and after a crash a start that no longer replays the
+			// commit record's WAL counted them as aborted. P0-E15.
+			for _, sub := range commitSubs {
+				_ = clog.SetCommittedWithLSN(sub, endLSN)
+			}
 		case transam.XactAbort:
 			_ = clog.SetAborted(xid)
+			// RecordTransactionAbort → TransactionIdAbortTree: the
+			// subtransactions abort with it. Without this a reader that
+			// does not walk the subxact map (an index or bitmap heap
+			// fetch, the unique check) took a rolled-back transaction's
+			// savepoint rows as committed. M0149-0066.
+			for _, sub := range abortSubs {
+				_ = clog.SetAborted(sub)
+			}
 		}
 		// FinishPreparedTransaction: the state file goes once the
 		// COMMIT/ABORT PREPARED record is written (RemoveTwoPhaseFile).
@@ -1675,6 +1740,15 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// this window.
 	xlog.BeginRecoveryCache(filepath.Join(abs, "pg_wal"))
 	defer xlog.EndRecoveryCache()
+	// StartupReplicationOrigin: the origins' progress saved by the last
+	// checkpoint, which the commit records replayed below move on.
+	// M0149-0056d.
+	if oerr := txnMgr.StartupReplicationOrigin(abs); oerr != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: %w", oerr)
+	}
 	// C2-S3 (review MUST-FIX): IsEmpty alone no longer implies "no txn
 	// history" — post-cut, a crashed cluster that never reached its first
 	// checkpoint has an all-zero on-disk pg_xact. Any xact record in the
@@ -1757,7 +1831,19 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		if highXID >= txnMgr.NextXID() {
 			txnMgr.SetNextXID(highXID + 1)
 		}
-		if aerr := clog.MarkUnknownAsAbortedExcept(txnMgr.NextXID(), txnMgr.IsPreparedXID); aerr != nil {
+		//
+		// Before P0-E15 a commit did not stamp its subtransactions, so one
+		// whose parent committed may come back Unknown: it committed with the
+		// parent, since ROLLBACK TO stamps its own aborts.
+		keep := func(xid storage.TransactionID) bool {
+			if txnMgr.IsPreparedXID(xid) {
+				return true
+			}
+			parent := subxactMap.Parent(xid)
+			return parent != storage.InvalidTransactionID && parent != xid && !subxactMap.IsAborted(xid) &&
+				clog.DidCommit(parent, subxactMap.Parent) && clog.SetCommitted(xid) == nil
+		}
+		if aerr := clog.MarkUnknownAsAbortedExcept(txnMgr.NextXID(), keep); aerr != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
 			_ = mgr.Close()
@@ -1885,6 +1971,38 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	if abs != "" {
 		UnlinkCatalogCache(abs, cat.DBOID())
 	}
+	// Role/auth restart persistence (B4.5, was root-0021): reload the catalog
+	// role registry from the pg_authid heap (global/1260). Roles now journal
+	// as real XLOG_HEAP_INSERT/DELETE on 1260 (redo reconstructs the page
+	// before this runs), so a generic heap scan through the buffer pool — the
+	// same crash-consistent path B4.1-B4.4 use — replaces the retired raw-file
+	// LoadRolesFromAuthidHeap + WAL-tail replayRoleDDLRecords (kinds 67/68/72).
+	//
+	// Roles come before the user tables, whose owner is stored as a role OID
+	// and kept as a name (Table.Owner). M0146-0162.
+	if err := reloadRolesFromAuthidHeap(mgr, cat, clog); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_authid reload: %w", err)
+	}
+
+	// Collations come before the types: an attribute of a composite type names
+	// its collation by OID (P0-E26). They need the schemas only.
+	if err := reloadUserCollationsFromHeap(mgr, cat, clog); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_collation reload: %w", err)
+	}
+	if cat != nil {
+		if err := reloadUserTypesFromHeap(mgr, cat, clog, cat.DBOID(), false); err != nil {
+			_ = pool.Close()
+			_ = walWriter.Close()
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: user types: %w", err)
+		}
+	}
 	if err := loadUserTablesFromHeap(mgr, cat, clog); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
@@ -1982,6 +2100,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		if dbOid == 0 || dbOid == catalog.DefaultDBOid ||
 			dbOid == catalog.PostgresDBOid || dbOid == cat.DBOID() {
 			continue
+		}
+		if err := reloadUserTypesFromHeap(mgr, cat, clog, dbOid, false); err != nil {
+			_ = pool.Close()
+			_ = walWriter.Close()
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: user types (db %q oid %d): %w", dbName, dbOid, err)
 		}
 		if err := loadUserTablesFromHeapForDB(mgr, cat, clog, dbOid, dbOid); err != nil {
 			_ = pool.Close()
@@ -2096,6 +2220,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// AFTER every table-load pass, since the parent and the child may reload in
 	// either order and both must already be registered before the edge is
 	// restored. Without it a restart dropped every inheritance relationship.
+	// Partition keys first (pg_partitioned_table), so the pg_inherits pass
+	// can tell a partition edge from an inheritance edge. M0149-0061k.
+	if err := loadPartitionKeysFromHeap(mgr, cat, clog); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_partitioned_table reload: %w", err)
+	}
 	if err := loadInheritanceFromHeap(mgr, cat, clog); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
@@ -2190,19 +2322,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: pg_rewrite reload: %w", err)
 	}
 
-	// Role/auth restart persistence (B4.5, was root-0021): reload the catalog
-	// role registry from the pg_authid heap (global/1260). Roles now journal
-	// as real XLOG_HEAP_INSERT/DELETE on 1260 (redo reconstructs the page
-	// before this runs), so a generic heap scan through the buffer pool — the
-	// same crash-consistent path B4.1-B4.4 use — replaces the retired raw-file
-	// LoadRolesFromAuthidHeap + WAL-tail replayRoleDDLRecords (kinds 67/68/72).
-	if err := reloadRolesFromAuthidHeap(mgr, cat, clog); err != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: pg_authid reload: %w", err)
-	}
-
 	// pg_database.datacl stores role OIDs while the virtual pg_database reader
 	// consults the name-keyed ACL registry. Reload it only after pg_authid has
 	// restored every role, or grants to a user role would rehydrate as dangling
@@ -2212,6 +2331,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_database datacl reload: %w", err)
+	}
+	if err := reloadObjectACLsFromHeap(mgr, cat, clog); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: object ACL reload: %w", err)
 	}
 
 	// M0119-0004-ACLHEAP (GRANT/REVOKE ROLE membership): replay GRANT/REVOKE
@@ -2317,6 +2442,18 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: replication slots: %w", err)
 	}
+	// Give logical slots an older goopg wrote their database OID before
+	// anything saves them. M0149-0125.
+	unresolvedSlots, err := slotsReg.ResolveLegacyDatabases(cat.DatabaseDisplayOIDByName)
+	if err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: replication slots: %w", err)
+	}
+	for _, name := range unresolvedSlots {
+		slog.Warn("logical replication slot has no known database", "slot", name)
+	}
 	// Hold the pruning/truncation horizon back to any active logical slot's
 	// catalog_xmin. Wired here (before the CLOG/SLRU truncation horizon below
 	// also reads OldestXmin) so heap pruning, VACUUM and CLOG truncation all
@@ -2379,6 +2516,38 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		},
 		OnLoopEnd: func() {
 			activity.ClearCurrentGoroutine()
+		},
+		// INJECTION_POINT("checkpoint-before-old-wal-removal") (xlog.c
+		// CreateCheckPoint); a wait shows on the checkpointer's
+		// pg_stat_activity row. An "error" action is logged, not raised:
+		// goopg's checkpoint has no ERROR path to abort through.
+		// M0149-0079a.
+		BeforeOldWALRemoval: func() {
+			if _, err := injection.Run("checkpoint-before-old-wal-removal", injection.Reporter{
+				WaitStart: func(typ, ev string) {
+					// WaitEventInjectionPointNew: the point's name is a
+					// custom wait event.
+					activity.RegisterCustomWaitEvent(ev)
+					act.WaitEventStart(checkpointerProcNum, typ, ev)
+				},
+				WaitEnd: func() { act.WaitEventEnd(checkpointerProcNum) },
+			}); err != nil {
+				slog.Warn("checkpoint injection point", "err", err)
+			}
+		},
+		// INJECTION_POINT("restartpoint-before-slot-invalidation")
+		// (xlog.c CreateRestartPoint), reported like the point above.
+		// M0149-0038.
+		BeforeRestartpointSlotInvalidation: func() {
+			if _, err := injection.Run("restartpoint-before-slot-invalidation", injection.Reporter{
+				WaitStart: func(typ, ev string) {
+					activity.RegisterCustomWaitEvent(ev)
+					act.WaitEventStart(checkpointerProcNum, typ, ev)
+				},
+				WaitEnd: func() { act.WaitEventEnd(checkpointerProcNum) },
+			}); err != nil {
+				slog.Warn("restartpoint injection point", "err", err)
+			}
 		},
 		// M0106-0010 batched-45: refresh checkPointCopy.nextXid into
 		// pg_control at every checkpoint from the live mvcc manager.
@@ -2593,17 +2762,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, err
 	}
-	// pg_stat_subscription: one row per active subscriber worker
-	// (leader apply + per-rel tablesync). Backed by the Subscribers
-	// registry — apply / tablesync goroutines register on entry and
-	// unregister on exit. See
-	// docs/design/0008-0005-logical-replication-observability.md.
-	if err := registerStatSubscriptionView(cat, walSubscribers); err != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, err
-	}
 	// pg_stat_aio: one row per AIO engine (v0 has at most one).
 	// Backed by aio.Engine.Stats(). Emits zero rows when no
 	// engine is attached so a SELECT against the view doesn't
@@ -2638,7 +2796,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 	// pg_replication_slots: one row per persistent replication slot
 	// (physical or logical). Backed by the *wal.Slots registry.
-	if err := registerReplicationSlotsView(cat, slotsReg); err != nil {
+	if err := registerReplicationSlotsView(cat, slotsReg, walWriter); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
+	}
+	if err := registerStatReplicationSlotsView(cat, slotsReg); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -2690,6 +2854,20 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_subscription reload: %w", err)
 	}
+	// M0149-0061m: the tablesync state, from each subscription database's
+	// pg_subscription_rel heap (written by the PubSub journal hook).
+	if err := reloadSubscriptionRelsFromHeap(mgr, pubsub, clog); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_subscription_rel reload: %w", err)
+	}
+	if err := registerReplicationOriginStatusView(cat, pubsub, txnMgr); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
+	}
 	if err := registerPublicationViews(cat, pubsub); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
@@ -2697,6 +2875,16 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, err
 	}
 	if err := registerSubscriptionViews(cat, pubsub); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, err
+	}
+	// pg_stat_subscription: every subscription, with its running apply,
+	// parallel apply and table sync workers from the Subscribers
+	// registry (they register on entry and unregister on exit). See
+	// docs/design/0008-0005-logical-replication-observability.md.
+	if err := registerStatSubscriptionView(cat, pubsub, walSubscribers); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -2799,14 +2987,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: pg_statistic_ext reload: %w", err)
 	}
 
-	// DU-002 restart-persistence follow-up (M0110-0001, DU-002 slice 429
-	// ledger resume point, sub-item (c)): restore CREATE/DROP TYPE ... AS
-	// RANGE objects from the WAL. Like access methods, range types are keyed
-	// by a plain name string, so order relative to schema replay does not
-	// matter.
-	// B2.1c: range types reload from the pg_range + pg_type HEAPS (generic
-	// scan, doc 02a §2) — replaced replayRangeTypeDDLRecords' bespoke WAL
-	// scan (RecordKinds 81/82/117/118, retired).
 	// B2.2a: casts reload from the pg_cast HEAP (generic scan) — replaced
 	// replayCastDDLRecords' bespoke WAL scan (kinds 38/39, retired).
 	if cat != nil {
@@ -2817,62 +2997,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			return nil, fmt.Errorf("goopg: cast heap reload: %w", err)
 		}
 	}
-	if cat != nil {
-		// B2.1d: enums reload from the pg_type + pg_enum heaps — enums
-		// previously had NO restart durability at all. Runs BEFORE the
-		// domain reload so an enum-based domain could resolve its base in
-		// a future slice.
-		if err := reloadUserEnumsFromHeap(mgr, cat, clog); err != nil {
-			_ = pool.Close()
-			_ = walWriter.Close()
-			_ = mgr.Close()
-			return nil, fmt.Errorf("goopg: enum heap reload: %w", err)
-		}
-		if err := reloadUserRangeTypesFromHeap(mgr, cat, clog, cat.DBOID(), cat.DBOID()); err != nil {
-			_ = pool.Close()
-			_ = walWriter.Close()
-			_ = mgr.Close()
-			return nil, fmt.Errorf("goopg: range type heap reload: %w", err)
-		}
-		// M0143-0002h: repeat the reload for each distinct-dbOid database's
-		// OWN pg_range/pg_type heap (base/<dbOid>/3541|1247, written by
-		// pgRangeRel's tableCatalogHeapDBOid routing), mirroring the
-		// loadSystemCatalogsIfPresentForDB loop above (open.go:1586). Runs
-		// here (after reloadDatabasesFromHeap populated cat.ListDatabases())
-		// rather than being folded into the main pass, since the main pass
-		// runs before that population on some call paths.
-		for _, dbName := range cat.ListDatabases() {
-			dbOid := cat.DatabaseOid(dbName)
-			if dbOid == 0 || dbOid == catalog.DefaultDBOid ||
-				dbOid == catalog.PostgresDBOid || dbOid == cat.DBOID() {
-				continue
-			}
-			if err := reloadUserRangeTypesFromHeap(mgr, cat, clog, dbOid, dbOid); err != nil {
-				_ = pool.Close()
-				_ = walWriter.Close()
-				_ = mgr.Close()
-				return nil, fmt.Errorf("goopg: range type heap reload (db %q oid %d): %w", dbName, dbOid, err)
-			}
-		}
-	}
-
-	// M0122-0005 restart-persistence follow-up (deferral ledger 2026-07-06
-	// row: "domains have no restart persistence at all"): restore CREATE/DROP
-	// DOMAIN objects from the WAL. Like range types, domains are keyed by a
-	// plain name string, so order relative to schema replay does not matter.
-	// B2.1b: domains reload from the pg_type + pg_constraint HEAPS (generic
-	// scan, doc 02a §2) — replaced replayDomainDDLRecords' bespoke WAL scan
-	// (RecordKinds 119/120, retired). Also seeds the TypeHeapTID cache for
-	// every user pg_type row.
-	if cat != nil {
-		if err := reloadUserDomainsFromHeap(mgr, cat, clog); err != nil {
-			_ = pool.Close()
-			_ = walWriter.Close()
-			_ = mgr.Close()
-			return nil, fmt.Errorf("goopg: domain heap reload: %w", err)
-		}
-	}
-
 	// B2.2 slice 3: operators reload from the pg_operator HEAP (generic
 	// scan, doc 02a §2) — replaced replayOperatorDDLRecords' bespoke WAL
 	// scan (kinds 83/84, retired). Still runs after schema replay (above)
@@ -2882,18 +3006,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_operator reload: %w", err)
-	}
-
-	// B2.2 slice 4: collations + conversions reload from their heaps —
-	// generic scans replacing the retired replayCollationDDLRecords /
-	// replayConversionDDLRecords scanners. After the routines reload (the
-	// conversion conproc name fallback) and after schema replay (both
-	// registries re-resolve their namespace by schema name).
-	if err := reloadUserCollationsFromHeap(mgr, cat, clog); err != nil {
-		_ = pool.Close()
-		_ = walWriter.Close()
-		_ = mgr.Close()
-		return nil, fmt.Errorf("goopg: pg_collation reload: %w", err)
 	}
 
 	// M0130-S3: restore runtime CREATE EXTENSION entries from the pg_extension
@@ -2909,6 +3021,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_extension reload: %w", err)
 	}
+	// B2.2 slice 4: conversions reload from their heap, after the routines (the
+	// conproc name fallback) and after the schemas.
 	if err := reloadUserConversionsFromHeap(mgr, cat, clog); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
@@ -3119,7 +3233,16 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// The promotion leaves recovery mode before its end-of-recovery
 	// checkpoint.
 	cp.SetRecoveryMode(standby || recovery)
-	cp.SetTwoPhaseCheckpointFn(txnMgr.CheckPointTwoPhase)
+	// CheckPointGuts: CheckPointReplicationOrigin, then CheckPointTwoPhase.
+	// The origin file names no commit that is not flushed (XLogFlush of each
+	// origin's local_lsn). M0149-0056d.
+	cp.SetTwoPhaseCheckpointFn(func(redo uint64) error {
+		if err := txnMgr.CheckPointReplicationOrigin(abs, flushOriginCommit(walWriter)); err != nil {
+			return err
+		}
+		return txnMgr.CheckPointTwoPhase(redo)
+	})
+	cp.SetShutdownSlotsFn(slotsReg.LimitSavedLSNs)
 
 	rt := &Runtime{
 		StorageMgr:     mgr,
@@ -3725,7 +3848,7 @@ func loadSystemCatalogsIfPresent(dataDir string, cat *catalog.InMemory) error {
 // base/<dbOid>/1247|1249 files (copyBootstrapCatalogImage) — no reload
 // asymmetry to preserve there.
 func loadSystemCatalogsIfPresentForDB(dataDir string, cat *catalog.InMemory, heapDBOid, nsDBOid uint32) error {
-	base := filepath.Join(dataDir, "base", fmt.Sprint(heapDBOid))
+	base := filepath.Join(dataDir, storage.DatabaseDir(heapDBOid, storage.DatabaseTablespace(heapDBOid)))
 
 	// heapFilePresent returns true only when the file exists AND has at least
 	// one full block. The storage manager opens files with O_CREATE, so a
@@ -3967,14 +4090,23 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 	// Pass 1: collect user table rows from pg_class.
 	classRows, err := scanCatalogHeapRows(mgr, classRel, clog, "pg_class",
 		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
-			physicalRow := false
-			row, err := catalog.DecodePGClassRow(ht.Data)
+			// The PG-physical decoder first, as deleteCatalogRowsForOID
+			// does: the goopg logical decoder reads a PG-physical row
+			// whose oid has a 0x00 low byte (16384, the first user oid)
+			// as its null-flag prefix and returns garbage without an
+			// error, so a table a PG primary created vanished from a
+			// goopg standby's catalog (M0149-0028a, the pg_attribute
+			// twin is M0149-0010b).
+			physicalRow := true
+			row, err := catalog.DecodePGClassPhysicalRow(ht.Data)
 			if err != nil {
-				row, err = catalog.DecodePGClassPhysicalRow(ht.Data)
+				physicalRow = false
+				row, err = catalog.DecodePGClassRow(ht.Data)
 				if err != nil {
 					return nil, false, err
 				}
-				physicalRow = true
+			}
+			if physicalRow {
 				// DecodePGClassPhysicalRow only covers the fixed-offset
 				// prefix; reloptions (attnum 33) is a varlena column past
 				// it, so re-decode the full PG18-canonical row with the
@@ -3993,6 +4125,16 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 					// M0149-0001h1a34.
 					if len(decoded) > 3 && !decoded[3].IsNull() {
 						row.RelType = uint32(decoded[3].Int)
+					}
+					if len(decoded) > 4 && !decoded[4].IsNull() { // reloftype. P0-E26
+						row.RelOfType = uint32(decoded[4].Int)
+					}
+					// relpartbound: a partition's bound, re-parsed into
+					// PartitionBounds below. M0149-0061k.
+					for i, c := range cols {
+						if c.Name == "relpartbound" && i < len(decoded) && !decoded[i].IsNull() {
+							row.RelPartBound = decoded[i].StringValue()
+						}
 					}
 				}
 			}
@@ -4020,7 +4162,11 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		if rec.row.RelPersistence == "t" {
 			continue
 		}
-		if (rec.row.RelKind == "r" || rec.row.RelKind == "m" || rec.row.RelKind == "v" || rec.row.RelKind == "S" || rec.row.RelKind == "f") && rec.row.OID >= catalog.FirstUserOID {
+		// 'p' (partitioned table, no storage) joined the set in M0149-0061k:
+		// its row was skipped, so every partitioned table vanished across a
+		// restart and its partitions came back as standalone tables.
+		// loadPartitionsFromHeap restores the key and the partition links.
+		if (rec.row.RelKind == "r" || rec.row.RelKind == "p" || rec.row.RelKind == "m" || rec.row.RelKind == "v" || rec.row.RelKind == "S" || rec.row.RelKind == "f") && rec.row.OID >= catalog.FirstUserOID {
 			userTableRows = append(userTableRows, rec)
 		}
 	}
@@ -4077,24 +4223,18 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 
 		cols := make([]catalog.Column, len(attrRows))
 		for i, ar := range attrRows {
-			// An array column persists its array (_typename) OID in atttypid;
-			// reverse-map it to the element type and re-flag IsArray so the
-			// reloaded catalog matches the CREATE-time shape. DU-002 slice 62.
-			typOID := ar.AttTypID
-			isArray := false
-			if base, ok := catalog.BaseOIDForArray(typOID); ok {
-				typOID = base
-				isArray = true
-			}
+			colType, declared := columnTypeFromCatalog(cat, ar.AttTypID, int64(ar.AttTypMod))
 			cols[i] = catalog.Column{
 				Name:    ar.AttName,
-				Type:    catalog.Type{Name: catalog.OIDToTypeName(typOID), Args: pgTypeArgsFromTypmod(typOID, int64(ar.AttTypMod)), IsArray: isArray},
+				Type:    colType,
 				NotNull: ar.AttNotNull,
 				Ordinal: i,
 				// B1.3b: attidentity round-trips through the heap (the
 				// retired kind-65 IdentityKind marker's replacement).
 				IdentityColumn: ar.AttIdentity != 0,
 				IdentityAlways: ar.AttIdentity == 'a',
+				// The domain, whose constraints INSERT and UPDATE check. P0-E25.
+				DeclaredTypeName: declared,
 			}
 		}
 
@@ -4138,9 +4278,21 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 			// restored afterward by loadViewsFromHeap (B5 Slice C, from the
 			// pg_rewrite heap — the AST has no pg_class representation).
 			Virtual: tr.RelKind == "v" || tr.RelKind == "S",
+			// relpersistence 'u': an UNLOGGED table stays unlogged across a
+			// restart. It came back permanent, so a FOR ALL TABLES
+			// publication then published it (100_bugs.pl) and its pages
+			// were WAL-logged. M0149-0073a.
+			Unlogged: tr.RelPersistence == "u",
 		}
 		if tr.RelFileNode != 0 && tr.RelFileNode != tr.OID {
 			tbl.RelFileNodeOID = tr.RelFileNode
+		}
+		// A partition's bound (relpartbound); its parent link is restored
+		// from pg_inherits by loadPartitionsFromHeap. M0149-0061k.
+		if tr.RelPartBound != "" {
+			if pb, perr := executor.ParsePartitionBoundText(tr.RelPartBound, tr.RelName); perr == nil {
+				tbl.PartitionBounds = []catalog.PartitionBound{pb}
+			}
 		}
 		// Restore pg_class.reltablespace (M0122-0007 tablespace-restart-
 		// durability follow-up) — otherwise a CREATE/ALTER TABLE ... TABLESPACE
@@ -4157,6 +4309,24 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		if recovered.physical && tbl.IsMatView {
 			tbl.IsPopulated = tr.RelIsPopulated
 		}
+		// Restore pg_class.relreplident: it fell back to DEFAULT at every
+		// restart, so UPDATE and DELETE on a published table without a
+		// primary key were refused. Only relations that can have a replica
+		// identity (ATExecReplicaIdentity's targets). M0149-0080h.
+		if recovered.physical && (tr.RelKind == "r" || tr.RelKind == "p" || tr.RelKind == "m") {
+			switch tr.RelReplIdent {
+			case "d", "f", "n", "i":
+				tbl.ReplicaIdentity = tr.RelReplIdent
+			}
+		}
+		// Restore pg_class.relowner: every relation came back owned by the
+		// bootstrap superuser, so its owner lost access to it at each
+		// restart. M0146-0162.
+		if recovered.physical && tr.RelOwner != catalog.BootstrapSuperuserOID {
+			if owner, ok := cat.RoleNameAtOID(tr.RelOwner); ok {
+				tbl.Owner = owner
+			}
+		}
 		// Restore storage parameters (fillfactor, autovacuum_*, and for
 		// views security_barrier/security_invoker/check_option) from the
 		// heap-persisted reloptions column — otherwise they silently
@@ -4164,6 +4334,7 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		if tr.RelOptions != "" {
 			catalog.ApplyTableReloptions(tbl, tr.RelOptions)
 		}
+		tbl.OfTypeOID = tr.RelOfType
 		if tr.RelType >= catalog.FirstUserOID {
 			tbl.RowTypeOID = tr.RelType
 			cat.AdvanceNextOIDPast(tr.RelType)
@@ -4288,6 +4459,10 @@ func (r *Runtime) SaveFSM() error {
 	return r.FSM.FSMSaveForks(r.DataDir, nil)
 }
 
+// xidHooksOwner is the commit log behind storage.XidCommitted and
+// storage.XidAborted: that of the cluster opened last in this process.
+var xidHooksOwner atomic.Pointer[transam.CLog]
+
 // Close releases the runtime's storage handles. Safe to call
 // multiple times — subsequent calls are no-ops.
 func (r *Runtime) Close() error {
@@ -4360,6 +4535,11 @@ func (r *Runtime) Close() error {
 	if r.bgwriter != nil {
 		r.bgwriter.Stop()
 		r.bgwriter = nil
+	}
+	// The hooks are process-wide: left installed, they would judge the next
+	// cluster's transactions by this one's commit log. P0-E15.
+	if r.TxnMgr != nil && xidHooksOwner.CompareAndSwap(r.TxnMgr.CLog(), nil) {
+		storage.XidCommitted, storage.XidAborted = nil, nil
 	}
 	// Stop the background WAL writer loop before draining the pool so the
 	// loop can't issue FlushUpTo calls that race with the final WAL close.
@@ -4573,9 +4753,13 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		indOption        []int16
 		isUnique         bool
 		isPrimary        bool
+		isReplIdent      bool
 		nullsNotDistinct bool
 		hasPred          bool
 		predText         string
+		exprsText        string
+		isValid          bool
+		isReady          bool
 	}
 	byIndexRelid := make(map[uint32]recoveredIndex, len(indexRows))
 
@@ -4611,9 +4795,13 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 					indOption:        row.IndOption,
 					isUnique:         row.IndIsUnique,
 					isPrimary:        row.IndIsPrimary,
+					isReplIdent:      row.IndIsReplIdent,
 					nullsNotDistinct: row.IndNullsNotDistinct,
 					hasPred:          row.IndHasPred,
 					predText:         row.IndPred,
+					exprsText:        row.IndExprs,
+					isValid:          row.IndIsValid,
+					isReady:          row.IndIsReady,
 				}
 			}
 		}
@@ -4655,11 +4843,52 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		btreeMethodOID := catalog.AccessMethodOIDByName("btree")
 		colOpClasses := make([]string, 0, nKeyAtts)
 		colCollations := make([]string, 0, nKeyAtts)
-		for i, attnum := range pgIdx.indKey[:nKeyAtts] {
-			if attnum <= 0 || int(attnum) > len(tbl.Columns) {
+		// indkey 0 marks an expression key whose expression is the next
+		// entry of indexprs (as in PG's RelationGetIndexExpressions). Before
+		// M0148-0001c3a8 these were skipped, so a restart dropped an
+		// all-expression index and rebuilt (a, abs(b), c) as (a, c).
+		var exprKeys []executor.IndexExprKey
+		if pgIdx.exprsText != "" {
+			ek, err := executor.ParseIndexExprsText(pgIdx.exprsText, tbl)
+			if err != nil {
+				slog.Warn("index expressions not restored", "index", ir.name, "indexprs", pgIdx.exprsText, "err", err)
 				continue
 			}
-			col := tbl.Columns[attnum-1]
+			exprKeys = ek
+		}
+		var colExprs []*parser.Expr
+		var colExprStrings []string
+		nextExpr := 0
+		exprsBad := false
+		for i, attnum := range pgIdx.indKey[:nKeyAtts] {
+			var col catalog.Column
+			var exprKey *executor.IndexExprKey
+			if attnum == 0 {
+				if nextExpr >= len(exprKeys) {
+					exprsBad = true
+					break
+				}
+				exprKey = &exprKeys[nextExpr]
+				nextExpr++
+				col = catalog.Column{Type: catalog.Type{Name: exprKey.TypeName}}
+			} else if attnum < 0 || int(attnum) > len(tbl.Columns) {
+				continue
+			} else {
+				col = tbl.Columns[attnum-1]
+			}
+			if exprKey != nil || colExprs != nil {
+				for len(colExprs) < len(colNames) {
+					colExprs = append(colExprs, nil)
+					colExprStrings = append(colExprStrings, "")
+				}
+				if exprKey != nil {
+					colExprs = append(colExprs, exprKey.Expr)
+					colExprStrings = append(colExprStrings, exprKey.Text)
+				} else {
+					colExprs = append(colExprs, nil)
+					colExprStrings = append(colExprStrings, "")
+				}
+			}
 			colNames = append(colNames, col.Name)
 			var opt int16
 			if i < len(pgIdx.indOption) {
@@ -4686,10 +4915,22 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			// (ruleutils.c): print COLLATE only when indcollation differs from
 			// the column's collation.
 			collName := ""
-			if collOID != 0 && collOID != executor.IndexKeyColumnCollationOID(cat, tbl, col.Name) {
+			if exprKey != nil {
+				// buildUserPGIndexRow writes a nonzero indcollation for an
+				// expression key only for an explicit COLLATE.
+				collName = cat.ResolveIndexColumnCollationName(collOID)
+			} else if collOID != 0 && collOID != executor.IndexKeyColumnCollationOID(cat, tbl, col.Name) {
 				collName = cat.ResolveIndexColumnCollationName(collOID)
 			}
 			colCollations = append(colCollations, collName)
+		}
+		if exprsBad || nextExpr != len(exprKeys) {
+			slog.Warn("index expressions do not match indkey", "index", ir.name, "indexprs", pgIdx.exprsText)
+			continue
+		}
+		for len(colExprs) > 0 && len(colExprs) < len(colNames) {
+			colExprs = append(colExprs, nil)
+			colExprStrings = append(colExprStrings, "")
 		}
 		if len(colNames) == 0 {
 			continue
@@ -4718,15 +4959,31 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// ApplyIndexReloptions call just below (reads pg_class.reloptions
 		// text), not through this call.
 		cat.RegisterIndexDuringRecoveryForDB(nsDBOid, schema, ir.name, pgIdx.indRelid, colNames, pgIdx.isUnique, "btree", pgIdx.isPrimary, ir.oid, colDescending, colNullsFirst, pgIdx.hasPred, pgIdx.predText, includeColNames, colOpClasses, colCollations, 0, nil, pgIdx.nullsNotDistinct, ir.tablespace)
+		if !pgIdx.isValid || !pgIdx.isReady {
+			// indisvalid / indisready survive the restart (M0148-0001c3a8a).
+			if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+				idx.Invalid = !pgIdx.isValid
+				idx.NotReady = !pgIdx.isReady
+			}
+		}
+		if colExprs != nil {
+			if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok && idx.ColExprs == nil {
+				idx.ColExprs = colExprs
+				idx.ColExprStrings = colExprStrings
+			}
+		}
 		// Restore fillfactor/deduplicate_items/fastupdate/gin_pending_list_limit/
 		// pages_per_range/autosummarize from the heap-persisted pg_class row —
 		// without this they silently revert to defaults across every restart
 		// (M0119-0004 index-reloptions follow-up, sibling of loadUserTablesFromHeap's
 		// catalog.ApplyTableReloptions call for tables/views).
-		if ir.relOptions != "" {
-			if newIdx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+		if newIdx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+			if ir.relOptions != "" {
 				catalog.ApplyIndexReloptions(newIdx, ir.relOptions)
 			}
+			// REPLICA IDENTITY USING INDEX (pg_index.indisreplident).
+			// M0149-0080h.
+			newIdx.IsReplicaIdentity = pgIdx.isReplIdent
 		}
 	}
 	return nil
@@ -4735,7 +4992,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 // loadStatisticsFromHeap restores planner statistics for EVERY database:
 // first the shared default namespace from base/<DefaultDBOid>, then each
 // distinct-dbOid database's own base/<dbOid>/2619 +
-// base/<dbOid>/9410 pair reloads into that database's namespace — the same
+// pg_goopg_relstats/<dbOid>/9410 pair reloads into that database's namespace — the same
 // per-DB sweep (and the same skip set) as the loadUserTablesFromHeapForDB
 // loop in Open, which MUST have run first so the relids resolve. Before
 // M0125-0029 only the main pass existed, and since the writer also routes
@@ -5006,4 +5263,31 @@ func installPgStatWal(cat *catalog.InMemory, w *xlog.Writer) {
 			s.StatResetTimestamp.UTC().Format("2006-01-02 15:04:05.999999-07"),
 		}
 	}
+}
+
+// flushOriginCommit is CheckPointReplicationOrigin's XLogFlush(local_lsn).
+// A commit whose record a concurrent appender has not finished writing
+// (ErrLSNNotWritten) is waited for, as the commit path does. M0149-0056d.
+func flushOriginCommit(w *xlog.Writer) func(lsn uint64) error {
+	return func(lsn uint64) error {
+		for attempt := 0; ; attempt++ {
+			err := w.FlushUpTo(lsn)
+			if err == nil || !errors.Is(err, xlog.ErrLSNNotWritten) || attempt >= 5000 {
+				return err
+			}
+			time.Sleep(200 * time.Microsecond)
+		}
+	}
+}
+
+// xactAELockOpts is XactLogCommitRecord / XactLogAbortRecord's
+// XACT_FLAGS_ACQUIREDACCESSEXCLUSIVELOCK test: when the transaction logged an
+// AccessExclusiveLock (XLOG_STANDBY_LOCK), its commit or abort record carries
+// XACT_XINFO_HAS_AE_LOCKS so a hot standby releases the lock. COMMIT /
+// ROLLBACK PREPARED always carry it, as twophase.c does. M0149-0031a.
+func xactAELockOpts(txnMgr *transam.Manager, xid storage.TransactionID) []xlog.XactOption {
+	if txnMgr.TakeAccessExclusiveLocked(xid) {
+		return []xlog.XactOption{xlog.XactAELocks}
+	}
+	return nil
 }

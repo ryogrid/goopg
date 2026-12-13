@@ -1,6 +1,10 @@
 package initdb
 
 import (
+	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/access/transam"
+	"time"
+	"strings"
 	"fmt"
 	"testing"
 
@@ -169,12 +173,22 @@ func TestPgReplicationSlotsViewRendersBothKinds(t *testing.T) {
 	if _, err := slots.Create("phys1", xlog.SlotPhysical, 0x100); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := slots.CreateLogical("logical1", "pgoutput", "appdb", 0x500); err != nil {
+	cat := catalog.NewInMemory()
+	dbOID, ok := cat.DatabaseDisplayOIDByName("postgres")
+	if !ok || dbOID != catalog.PostgresDBOid {
+		t.Fatalf("pg_database.oid of postgres = %d, %v; want %d", dbOID, ok, catalog.PostgresDBOid)
+	}
+	// template1's namespace OID is not its pg_database.oid.
+	if oid, ok := cat.DatabaseDisplayOIDByName("template1"); ok && oid != 1 {
+		t.Errorf("pg_database.oid of template1 = %d, want 1", oid)
+	}
+	if oid, ok := cat.DatabaseDisplayOIDByName("no such database"); ok {
+		t.Errorf("an unknown database has OID %d", oid)
+	}
+	if _, err := slots.CreateLogical("logical1", "pgoutput", dbOID, 0x500); err != nil {
 		t.Fatal(err)
 	}
-
-	cat := catalog.NewInMemory()
-	if err := registerReplicationSlotsView(cat, slots); err != nil {
+	if err := registerReplicationSlotsView(cat, slots, nil); err != nil {
 		t.Fatal(err)
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: "pg_catalog", Name: "pg_replication_slots"})
@@ -204,14 +218,30 @@ func TestPgReplicationSlotsViewRendersBothKinds(t *testing.T) {
 	if logical[2] != "logical" {
 		t.Errorf("logical slot_type=%q want logical", logical[2])
 	}
-	if logical[4] != "appdb" {
-		t.Errorf("logical database=%q want appdb", logical[4])
+	if logical[3] != fmt.Sprint(dbOID) || logical[4] != "postgres" {
+		t.Errorf("logical datoid=%q database=%q want %d and postgres", logical[3], logical[4], dbOID)
 	}
 	if logical[10] != "0/500" {
 		t.Errorf("logical restart_lsn=%q want 0/500", logical[10])
 	}
 	if logical[12] != "reserved" {
 		t.Errorf("logical wal_status=%q want reserved", logical[12])
+	}
+
+	// active_pid is an int4: NULL for a free slot, else its holder's pid.
+	if got := tbl.Columns[7]; got.Name != "active_pid" || got.Type.Name != "int4" {
+		t.Errorf("column 8 = %s %s, want active_pid int4", got.Name, got.Type.Name)
+	}
+	if logical[6] != "f" || logical[7] != catalog.VirtualNull {
+		t.Errorf("free slot active=%q active_pid=%q want f and NULL", logical[6], logical[7])
+	}
+	if err := slots.Acquire("logical1", 4242); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range tbl.VirtualRows() {
+		if r[0] == "logical1" && (r[6] != "t" || r[7] != "4242") {
+			t.Errorf("held slot active=%q active_pid=%q want t and 4242", r[6], r[7])
+		}
 	}
 
 	phys := byName["phys1"]
@@ -223,6 +253,9 @@ func TestPgReplicationSlotsViewRendersBothKinds(t *testing.T) {
 	}
 	if phys[2] != "physical" {
 		t.Errorf("physical slot_type=%q want physical", phys[2])
+	}
+	if phys[3] != catalog.VirtualNull {
+		t.Errorf("physical datoid=%q want NULL", phys[3])
 	}
 	if phys[4] != "" {
 		t.Errorf("physical database=%q want empty", phys[4])
@@ -271,8 +304,8 @@ func TestPgPublicationViewRendersRows(t *testing.T) {
 	if row[4] != "t" || row[5] != "t" || row[6] != "t" {
 		t.Errorf("publish flags=%v want t/t/t", row[4:7])
 	}
-	if row[7] != "f" {
-		t.Errorf("pubtruncate=%q want f (M0008-out-of-scope)", row[7])
+	if row[7] != "t" {
+		t.Errorf("pubtruncate=%q want t (the default publish list includes truncate)", row[7])
 	}
 }
 
@@ -302,133 +335,161 @@ func TestPgSubscriptionViewRendersRows(t *testing.T) {
 	}
 	byName := map[string][]string{}
 	for _, r := range rows {
-		byName[r[2]] = r
+		byName[r[3]] = r
 	}
 	row := byName["s1"]
 	if row == nil {
 		t.Fatalf("no row for s1: %v", rows)
 	}
-	// oid, subdbid, subname, subowner, subenabled, subbinary,
+	// oid, subdbid, subskiplsn (M0149-0071b), subname, subowner, subenabled, subbinary,
 	// substream, subtwophasestate, subdisableonerr, subpasswordrequired,
 	// subrunasowner, suborigin, subfailover, subconninfo, subslotname,
 	// subsynccommit, subpublications.
-	if row[2] != "s1" {
-		t.Errorf("subname=%q want s1", row[2])
+	if row[3] != "s1" {
+		t.Errorf("subname=%q want s1", row[3])
 	}
-	if row[4] != "t" {
-		t.Errorf("subenabled=%q want t", row[4])
+	if row[5] != "t" {
+		t.Errorf("subenabled=%q want t", row[5])
 	}
-	if row[13] != "host=remote dbname=app" {
-		t.Errorf("subconninfo=%q", row[13])
+	if row[14] != "host=remote dbname=app" {
+		t.Errorf("subconninfo=%q", row[14])
 	}
-	if row[14] != "s1" {
-		t.Errorf("subslotname=%q want s1", row[14])
+	if row[15] != "s1" {
+		t.Errorf("subslotname=%q want s1", row[15])
 	}
-	if row[16] != "{p1}" {
-		t.Errorf("subpublications=%q want {p1}", row[16])
+	if row[17] != "{p1}" {
+		t.Errorf("subpublications=%q want {p1}", row[17])
+	}
+	// subsynccommit defaults to "off" (subscriptioncmds.c CreateSubscription);
+	// it was a hard-coded "local" here while the heap row said "off".
+	if row[16] != "off" {
+		t.Errorf("subsynccommit=%q want off", row[16])
 	}
 	none := byName["s2"]
 	if none == nil {
 		t.Fatalf("no row for s2: %v", rows)
 	}
-	if none[14] != "" {
-		t.Errorf("s2 subslotname=%q want \"\" (NULL: slot_name = NONE)", none[14])
+	if none[15] != "" {
+		t.Errorf("s2 subslotname=%q want \"\" (NULL: slot_name = NONE)", none[15])
 	}
-	if none[4] != "f" {
-		t.Errorf("s2 subenabled=%q want f", none[4])
+	if none[5] != "f" {
+		t.Errorf("s2 subenabled=%q want f", none[5])
 	}
 }
 
-// TestStatSubscriptionRendersRegisteredSubscribers confirms the
-// pg_stat_subscription view observes the live Subscribers registry:
-// a leader row + a tablesync row appear with the right columns
-// (subid/subname/worker_type/pid/leader_pid/relid/received_lsn/
-// last_msg_send/last_msg_receipt/latest_end_lsn/latest_end_time)
-// and disappear on Unregister.
-func TestStatSubscriptionRendersRegisteredSubscribers(t *testing.T) {
+// TestStatSubscriptionJoinsWorkers pins pg_stat_subscription as
+// pg_subscription LEFT JOIN pg_stat_get_subscription(NULL): a subscription
+// without a worker keeps a row with NULL worker columns, one with workers has
+// a row for each, and a worker of an unknown subscription has none. A worker
+// that has received nothing has a NULL LSN and times of -infinity
+// (TIMESTAMP_NOBEGIN). M0149-0081a.
+func TestStatSubscriptionJoinsWorkers(t *testing.T) {
 	cat := catalog.NewInMemory()
+	ps := catalog.NewPubSub()
 	subs := xlog.NewSubscribers()
-	if err := registerStatSubscriptionView(cat, subs); err != nil {
+	if err := registerStatSubscriptionView(cat, ps, subs); err != nil {
 		t.Fatal(err)
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: "pg_catalog", Name: "pg_stat_subscription"})
 	if !ok {
 		t.Fatal("pg_stat_subscription not registered")
 	}
+	check := func(when string, want ...[]string) {
+		t.Helper()
+		got := tbl.VirtualRows()
+		if len(got) != len(want) {
+			t.Fatalf("%s: %d rows, want %d: %q", when, len(got), len(want), got)
+		}
+		for i := range want {
+			if strings.Join(got[i], "|") != strings.Join(want[i], "|") {
+				t.Errorf("%s: row %d = %q\nwant %q", when, i, got[i], want[i])
+			}
+		}
+	}
+	const null = catalog.VirtualNull
+	check("no subscriptions")
+
+	a, err := ps.CreateSubscription("sub_a", "host=remote", []string{"p1"}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := ps.CreateSubscription("sub_b", "host=remote", []string{"p1"}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oidA, oidB := fmt.Sprint(a.OID), fmt.Sprint(b.OID)
+	idleB := []string{oidB, "sub_b", null, null, null, null, null, null, null, null, null}
+	check("no workers", []string{oidA, "sub_a", null, null, null, null, null, null, null, null, null}, idleB)
+
+	apply := subs.Register(xlog.SubscriberState{SubID: a.OID, PID: 1001})
+	parallel := subs.Register(xlog.SubscriberState{SubID: a.OID, WorkerType: xlog.SubscriberWorkerParallelApply, PID: 1002, LeaderPID: 1001})
+	sync := subs.Register(xlog.SubscriberState{SubID: a.OID, WorkerType: xlog.SubscriberWorkerTablesync, PID: 1003, RelOID: 16400})
+	subs.Register(xlog.SubscriberState{SubID: 999999, PID: 1004})
+	const never = "-infinity"
+	parallelRow := []string{oidA, "sub_a", "parallel apply", "1002", "1001", null, null, never, never, null, never}
+	syncRow := []string{oidA, "sub_a", "table synchronization", "1003", null, "16400", null, never, never, null, never}
+	check("workers started", []string{oidA, "sub_a", "apply", "1001", null, null, null, never, never, null, never}, parallelRow, syncRow, idleB)
+
+	// UpdateWorkerStats: only a keepalive moves latest_end_*.
+	sent := time.Date(2026, 1, 2, 3, 4, 5, 678901000, time.UTC)
+	apply.UpdateStats(0x100, sent, false)
+	row := tbl.VirtualRows()[0]
+	if row[6] != "0/100" || row[7] != "2026-01-02 03:04:05.678901+00" || row[8] == never || row[9] != null || row[10] != never {
+		t.Errorf("after a message: %q", row)
+	}
+	apply.UpdateStats(0x200, sent.Add(time.Second), true)
+	row = tbl.VirtualRows()[0]
+	if row[6] != "0/200" || row[9] != "0/200" || row[10] != "2026-01-02 03:04:06.678901+00" {
+		t.Errorf("after a keepalive: %q", row)
+	}
+
+	for _, w := range []*xlog.Subscriber{apply, parallel, sync} {
+		subs.Unregister(w)
+	}
+	check("workers gone", []string{oidA, "sub_a", null, null, null, null, null, null, null, null, null}, idleB)
+}
+
+// TestReplicationOriginStatusView pins pg_show_replication_origin_status: a
+// row for each origin with progress state, 0/0 (not NULL) before any
+// progress, a NULL name once the origin is gone, and no row for a
+// subscription whose worker never started. M0149-0081b.
+func TestReplicationOriginStatusView(t *testing.T) {
+	cat := catalog.NewInMemory()
+	ps := catalog.NewPubSub()
+	mgr := transam.NewManager()
+	if err := registerReplicationOriginStatusView(cat, ps, mgr); err != nil {
+		t.Fatal(err)
+	}
+	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: "pg_catalog", Name: "pg_replication_origin_status"})
+	if !ok {
+		t.Fatal("pg_replication_origin_status not registered")
+	}
+	sub, err := ps.CreateSubscription("s", "host=remote", []string{"p1"}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := tbl.VirtualRows(); len(got) != 0 {
-		t.Fatalf("empty registry must yield 0 rows, got %d", len(got))
+		t.Fatalf("no worker has started: %q", got)
 	}
-
-	leader := subs.Register(xlog.SubscriberState{
-		SubID:      42,
-		SubName:    "sub_test",
-		WorkerType: xlog.SubscriberWorkerLeader,
-		PID:        1001,
-	})
-	leader.AdvanceReceivedLSN(0x100)
-	tablesync := subs.Register(xlog.SubscriberState{
-		SubID:      42,
-		SubName:    "sub_test",
-		WorkerType: xlog.SubscriberWorkerTablesync,
-		PID:        1002,
-		LeaderPID:  1001,
-		RelOID:     16400,
-	})
-
-	rows := tbl.VirtualRows()
-	if len(rows) != 2 {
-		t.Fatalf("rows=%d want 2", len(rows))
+	id := executor.ReplOriginID(sub.OID)
+	check := func(when, want string) {
+		t.Helper()
+		rows := tbl.VirtualRows()
+		if len(rows) != 1 || strings.Join(rows[0], "|") != want {
+			t.Errorf("%s: %q, want %q", when, rows, want)
+		}
 	}
-	// Sort key is (subname, worker_type, relid, pid). Both rows
-	// share subname; "leader" < "tablesync" lexically, so leader
-	// comes first.
-	leaderRow := rows[0]
-	tsRow := rows[1]
-
-	if leaderRow[1] != "sub_test" {
-		t.Errorf("leader subname=%q want sub_test", leaderRow[1])
+	mgr.SetupReplOrigin(id)
+	check("set up", fmt.Sprintf("%d|pg_%d|0/0|0/0", id, sub.OID))
+	mgr.AdvanceReplOrigin(id, 0x1A0, 0x2B0)
+	check("advanced", fmt.Sprintf("%d|pg_%d|0/1A0|0/2B0", id, sub.OID))
+	if err := ps.DropSubscription("s"); err != nil {
+		t.Fatal(err)
 	}
-	if leaderRow[2] != "leader" {
-		t.Errorf("leader worker_type=%q want leader", leaderRow[2])
-	}
-	if leaderRow[3] != "1001" {
-		t.Errorf("leader pid=%q want 1001", leaderRow[3])
-	}
-	if leaderRow[4] != "" {
-		t.Errorf("leader leader_pid=%q want empty", leaderRow[4])
-	}
-	if leaderRow[5] != "" {
-		t.Errorf("leader relid=%q want empty", leaderRow[5])
-	}
-	if leaderRow[6] != "0/100" {
-		t.Errorf("leader received_lsn=%q want 0/100", leaderRow[6])
-	}
-	// latest_end_lsn / latest_end_time stay zero/blank until a
-	// MarkMessage with non-zero endLSN fires.
-	if leaderRow[9] != "0/0" {
-		t.Errorf("leader latest_end_lsn=%q want 0/0", leaderRow[9])
-	}
-	if leaderRow[10] != "" {
-		t.Errorf("leader latest_end_time=%q want empty (never marked)", leaderRow[10])
-	}
-
-	if tsRow[2] != "tablesync" {
-		t.Errorf("tablesync worker_type=%q want tablesync", tsRow[2])
-	}
-	if tsRow[3] != "1002" {
-		t.Errorf("tablesync pid=%q want 1002", tsRow[3])
-	}
-	if tsRow[4] != "1001" {
-		t.Errorf("tablesync leader_pid=%q want 1001", tsRow[4])
-	}
-	if tsRow[5] != "16400" {
-		t.Errorf("tablesync relid=%q want 16400", tsRow[5])
-	}
-
-	subs.Unregister(leader)
-	subs.Unregister(tablesync)
-	if rows := tbl.VirtualRows(); len(rows) != 0 {
-		t.Errorf("after unregister: rows=%d want 0", len(rows))
+	check("origin gone", fmt.Sprintf("%d|%s|0/1A0|0/2B0", id, catalog.VirtualNull))
+	mgr.DropReplOrigin(id)
+	if got := tbl.VirtualRows(); len(got) != 0 {
+		t.Errorf("after the drop: %q", got)
 	}
 }
 
@@ -482,8 +543,8 @@ func TestStatSubscriptionStatsRendersPerSubscription(t *testing.T) {
 			t.Errorf("counter col %d = %q want 0", i, row[i])
 		}
 	}
-	// stats_reset is NULL (empty string) until a cumulative-stats reset lands.
-	if row[11] != "" {
-		t.Errorf("stats_reset=%q want empty (NULL)", row[11])
+	// stats_reset is NULL until the first reset (an empty string is not NULL).
+	if row[11] != catalog.VirtualNull {
+		t.Errorf("stats_reset=%q want NULL", row[11])
 	}
 }

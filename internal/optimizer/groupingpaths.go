@@ -1303,7 +1303,7 @@ func indexOrderedAggInput(aggNode *Aggregate, child Node, cat catalog.Catalog) (
 	if !ok || seqScan.Table == nil {
 		return nil, nil, false
 	}
-	for _, idx := range cat.IndexesOnTable(seqScan.Table) {
+	for _, idx := range plannerIndexes(cat, seqScan.Table) {
 		if idx == nil || idx.DeclaredHash || idx.HasPredicate {
 			continue
 		}

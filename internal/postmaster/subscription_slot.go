@@ -26,11 +26,12 @@ import (
 //   - the publisher refuses check_publications' SELECT: XX000 "could not
 //     receive list of publications from the publisher: %s" (:455-459, the
 //     res->status != WALRCV_OK_TUPLES arm carries no errcode).
-func (s *Server) subscriptionSlotHooks() (create, drop func(subName, conninfo, slotName string) error,
+func (s *Server) subscriptionSlotHooks() (create func(subName, conninfo, slotName string, failover bool) error,
+	drop func(subOID uint32, conninfo, slotName string) error,
 	checkPubs func(subName, conninfo string, pubs []string) ([]string, error),
 	refresh func(subName, conninfo string, dbOid uint32, pubs []string, copyData bool) error) {
-	create = func(subName, conninfo, slotName string) error {
-		err := s.applyLauncher.CreatePublisherSlot(conninfo, slotName)
+	create = func(subName, conninfo, slotName string, failover bool) error {
+		err := s.applyLauncher.CreatePublisherSlot(conninfo, slotName, failover)
 		var rce *replication.RemoteCommandError
 		switch {
 		case err == nil:
@@ -43,10 +44,10 @@ func (s *Server) subscriptionSlotHooks() (create, drop func(subName, conninfo, s
 				Message: fmt.Sprintf("subscription \"%s\" could not connect to the publisher: %v", subName, errors.Unwrap(err))}
 		}
 	}
-	drop = func(subName, conninfo, slotName string) error {
+	drop = func(subOID uint32, conninfo, slotName string) error {
 		// DropSubscription stops the subscription's workers before it
 		// drops the slot; the apply worker would keep it active.
-		s.applyLauncher.StopWorker(subName)
+		s.applyLauncher.StopWorker(subOID)
 		err := s.applyLauncher.DropPublisherSlot(conninfo, slotName)
 		var rce *replication.RemoteCommandError
 		switch {
@@ -66,6 +67,19 @@ func (s *Server) subscriptionSlotHooks() (create, drop func(subName, conninfo, s
 		var rce *replication.RemoteCommandError
 		switch {
 		case err == nil:
+			// fetch_table_list runs before the slot is created
+			// (CreateSubscription, AlterSubscription_refresh): a table the
+			// publications publish with different column lists fails the
+			// command before anything is created on the publisher.
+			// M0149-0060.
+			if len(pubs) > 0 {
+				if _, ferr := s.applyLauncher.FetchPublicationTables(conninfo, pubs); ferr != nil {
+					var cle *replication.ColumnListConflictError
+					if errors.As(ferr, &cle) {
+						return nil, &executor.ExecError{Code: "0A000", Message: cle.Error()}
+					}
+				}
+			}
 			return missing, nil
 		case errors.As(err, &rce):
 			return nil, &executor.ExecError{Code: "XX000",
@@ -79,4 +93,42 @@ func (s *Server) subscriptionSlotHooks() (create, drop func(subName, conninfo, s
 		return s.RefreshSubscriptionOnPublisher(subName, conninfo, dbOid, pubs, copyData)
 	}
 	return create, drop, checkPubs, refresh
+}
+
+// checkPublicationsOrigin is the executor's CheckPublicationsOriginOnPublisher
+// hook: check_publications_origin's publisher query, with PG's error
+// ("could not receive list of replicated tables from the publisher").
+// M0149-0062a.
+func (s *Server) checkPublicationsOrigin(subName, conninfo string, pubs []string, exclude [][2]string) ([]string, error) {
+	if s.applyLauncher == nil {
+		return nil, nil
+	}
+	out, err := s.applyLauncher.CheckPublicationsOrigin(conninfo, pubs, exclude)
+	if err == nil {
+		return out, nil
+	}
+	var rce *replication.RemoteCommandError
+	if errors.As(err, &rce) {
+		return nil, &executor.ExecError{Code: "08006",
+			Message: fmt.Sprintf("could not receive list of replicated tables from the publisher: %s", rce.Error())}
+	}
+	return nil, &executor.ExecError{Code: "08006",
+		Message: fmt.Sprintf("subscription \"%s\" could not connect to the publisher: %v", subName, errors.Unwrap(err))}
+}
+
+// alterSubscriptionSlot is the executor's AlterSubscriptionSlot hook
+// (AlterSubscription → walrcv_alter_slot). M0149-0068b.
+func (s *Server) alterSubscriptionSlot(subName, conninfo, slotName string, twoPhase, failover *bool) error {
+	err := s.applyLauncher.AlterPublisherSlot(conninfo, slotName, twoPhase, failover)
+	var rce *replication.RemoteCommandError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &rce):
+		return &executor.ExecError{Code: "08P01",
+			Message: fmt.Sprintf("could not alter replication slot \"%s\": %s", slotName, rce.Error())}
+	default:
+		return &executor.ExecError{Code: "08006",
+			Message: fmt.Sprintf("subscription \"%s\" could not connect to the publisher: %v", subName, errors.Unwrap(err))}
+	}
 }

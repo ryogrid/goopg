@@ -10,6 +10,10 @@ const PgDatabaseRelationOID uint32 = 1262
 // pg_database.datconnlimit within PgDatabaseColumnsPG18.
 const PgDatabaseDatConnLimitOrdinal = 8
 
+// PgDatabaseDatTablespaceOrdinal is the 0-based column ordinal of
+// pg_database.dattablespace within PgDatabaseColumnsPG18.
+const PgDatabaseDatTablespaceOrdinal = 11
+
 // PgDatabaseDatFrozenXIDOrdinal is the 0-based column ordinal of
 // pg_database.datfrozenxid within PgDatabaseColumnsPG18.
 const PgDatabaseDatFrozenXIDOrdinal = 9

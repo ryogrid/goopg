@@ -5151,10 +5151,10 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// use pending real per-session ownership tracking — and the
 	// pg_publication view renders it instead of "". Verified against real
 	// pg_dump 18.3: it emits `CREATE PUBLICATION goopg_pub1 FOR ALL TABLES
-	// WITH (publish = 'insert, update, delete');` (goopg's
-	// DefaultPublicationOptions leaves `truncate` off — M0008-out-of-scope,
-	// so it's correctly absent from the WITH-list) plus an `ALTER PUBLICATION
-	// ... OWNER TO postgres;` follow-up, both asserted below.
+	// WITH (publish = 'insert, update, delete, truncate');` (the default
+	// publish list; goopg models pubtruncate since M0149-0047b) plus an
+	// `ALTER PUBLICATION ... OWNER TO postgres;` follow-up, both asserted
+	// below.
 	if err := runSQLSimple(t, c, "CREATE PUBLICATION goopg_pub1 FOR ALL TABLES"); err != nil {
 		t.Fatalf("create publication: %v", err)
 	}
@@ -11386,7 +11386,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// make pg_dump exit nonzero and this whole `res.ExitCode == 0` block
 		// would never even run, so the surrounding exit-0 gate is itself part
 		// of the regression guard.
-		pubStmt := "CREATE PUBLICATION goopg_pub1 FOR ALL TABLES WITH (publish = 'insert, update, delete');"
+		pubStmt := "CREATE PUBLICATION goopg_pub1 FOR ALL TABLES WITH (publish = 'insert, update, delete, truncate');"
 		if !strings.Contains(res.Stdout, pubStmt) {
 			t.Errorf("pg_dump dropped the CREATE PUBLICATION round-trip (slice-422); missing %q\n  full stdout=%q", pubStmt, res.Stdout)
 		}
@@ -11399,8 +11399,11 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// runSQLSimple call above). subenabled is unconditionally dumped as
 		// `false` by real pg_dump outside binary-upgrade mode, so `WITH (...)`
 		// never carries an `enabled = ...` clause here regardless of the
-		// subscription's actual enabled state.
-		subStmt := "CREATE SUBSCRIPTION goopg_sub1 CONNECTION 'host=localhost port=5432 dbname=goopg_remote' PUBLICATION goopg_pub1 WITH (connect = false, slot_name = 'goopg_sub1', streaming = off, synchronous_commit = local);"
+		// subscription's actual enabled state. PG 18.3's pg_dump prints
+		// `streaming = parallel` (CREATE SUBSCRIPTION's default) and no
+		// synchronous_commit clause (subsynccommit is the default "off");
+		// verified against a scratch PG 18.3 with the same statements.
+		subStmt := "CREATE SUBSCRIPTION goopg_sub1 CONNECTION 'host=localhost port=5432 dbname=goopg_remote' PUBLICATION goopg_pub1 WITH (connect = false, slot_name = 'goopg_sub1', streaming = parallel);"
 		if !strings.Contains(res.Stdout, subStmt) {
 			t.Errorf("pg_dump dropped the CREATE SUBSCRIPTION round-trip (slice-423); missing %q\n  full stdout=%q", subStmt, res.Stdout)
 		}

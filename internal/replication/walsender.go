@@ -34,7 +34,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"log/slog"
@@ -43,6 +43,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
@@ -53,6 +54,16 @@ import (
 // rather than per connection. Adding a field here means adding it to
 // postmaster's New wiring too.
 type Config struct {
+	// StandbyWalLevelInsufficient is CheckLogicalDecodingRequirements'
+	// standby test: the server is in recovery and the primary's replayed
+	// wal_level (GetActiveWalLevelOnStandby, pg_control) is below logical.
+	// nil: never. M0149-0039.
+	StandbyWalLevelInsufficient func() bool
+	// IsStandby is RecoveryInProgress(): the server is a standby. It gates
+	// the synced-slot protections (slot.c ReplicationSlotAlter /
+	// ReplicationSlotDrop). nil: never. M0149-0072c.
+	IsStandby func() bool
+
 	// Logger receives walsender lifecycle events. nil means slog.Default().
 	Logger *slog.Logger
 	// Stopping, when closed, tells physical walsenders the server is
@@ -80,6 +91,28 @@ type Config struct {
 	WALSegmentSize int64
 	SystemID       string
 	Timeline       uint32
+	// Setting reads a server GUC's current value (nil: defaults); the
+	// logical walsender sizes streaming by logical_decoding_work_mem and
+	// debug_logical_replication_streaming. M0149-0063a.
+	Setting func(name string) (string, bool)
+	// TopLevelXid maps a subtransaction xid to its top-level xid (the xid
+	// itself otherwise): the logical decoder queues a subtransaction's
+	// changes under its top-level transaction, as PG does from the WAL's
+	// XLR_BLOCK_ID_TOPLEVEL_XID. nil: commit-time merge only. M0149-0064.
+	TopLevelXid func(storage.TransactionID) storage.TransactionID
+	// OldestSafeDecodingXid is GetOldestSafeDecodingTransactionId: a new
+	// logical slot's catalog_xmin, the oldest xid whose catalog rows a
+	// decoder of it may still need. nil: the slot gets none. M0149-0036.
+	OldestSafeDecodingXid func() storage.TransactionID
+	// LogStandbySnapshot appends an XLOG_RUNNING_XACTS record
+	// (LogStandbySnapshot), after a new logical slot's restart point.
+	// M0149-0036 / M0149-0129.
+	LogStandbySnapshot func() error
+	// CheckpointRedoLSN is the last checkpoint's redo pointer (goopg's
+	// 1-based LSN, 0 = none), where CREATE_REPLICATION_SLOT ... PHYSICAL
+	// RESERVE_WAL reserves (ReplicationSlotReserveWal → GetRedoRecPtr).
+	// nil: the end of WAL. M0149-0079b.
+	CheckpointRedoLSN func() uint64
 }
 
 // WriteQueryErrorFunc writes an ErrorResponse plus a trailing ReadyForQuery on
@@ -104,24 +137,32 @@ type Handler struct {
 	// feature_not_supported while every other verb keeps working.
 	bb *backup.Handler
 	// streams counts physical walsenders currently streaming, so a shutdown
-	// can wait for them to finish sending (WaitStreams).
-	streams sync.WaitGroup
+	// can wait for them to finish sending (WaitStreams). A counter, not a
+	// sync.WaitGroup: a walsender may start streaming while a shutdown is
+	// already waiting, and WaitGroup forbids an Add from zero concurrent
+	// with Wait (the race detector reports it; AI-20261209-094030-001).
+	streams atomic.Int64
 }
 
+// ErrWalSndDone is returned once WalSndDone has sent the end of the stream
+// during a shutdown. The walsender then exits (proc_exit(0) in walsender.c
+// WalSndDone): the caller closes the connection and never reads from it
+// again, because the stream's feedback reader may still be blocked reading
+// the same connection.
+var ErrWalSndDone = errors.New("walsender: streaming done at shutdown")
+
 // WaitStreams waits up to timeout for every streaming physical walsender
-// to end its stream; it reports whether they all did.
+// to end its stream; it reports whether they all did. It polls every 10 ms,
+// as walsender.c WalSndWaitStopping does.
 func (s *Handler) WaitStreams(timeout time.Duration) bool {
-	done := make(chan struct{})
-	go func() {
-		s.streams.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return true
-	case <-time.After(timeout):
-		return false
+	deadline := time.Now().Add(timeout)
+	for s.streams.Load() > 0 {
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	return true
 }
 
 // NewHandler returns a Handler. werr must be non-nil in production; see
@@ -191,14 +232,16 @@ func (s *Handler) HandleCommand(ctx, stmtCtx context.Context, r *libpq.FrameRead
 	switch {
 	case upper == "IDENTIFY_SYSTEM":
 		return true, s.replyIdentifySystem(w, dbName, dbBound)
+	case strings.HasPrefix(upper, "ALTER_REPLICATION_SLOT "):
+		return true, s.replyAlterReplicationSlot(w, trimmed[len("ALTER_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "CREATE_REPLICATION_SLOT "):
-		return true, s.replyCreateReplicationSlot(w, trimmed[len("CREATE_REPLICATION_SLOT "):])
+		return true, s.replyCreateReplicationSlot(w, trimmed[len("CREATE_REPLICATION_SLOT "):], dbName, dbBound, txnSessionFrom(stmtCtx))
 	case strings.HasPrefix(upper, "DROP_REPLICATION_SLOT "):
 		return true, s.replyDropReplicationSlot(w, trimmed[len("DROP_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "READ_REPLICATION_SLOT "):
 		return true, s.replyReadReplicationSlot(w, trimmed[len("READ_REPLICATION_SLOT "):])
 	case strings.HasPrefix(upper, "START_REPLICATION"):
-		return true, s.replyStartReplication(ctx, r, w, trimmed, appName, dbName)
+		return true, s.replyStartReplication(ctx, r, w, trimmed, appName, dbName, dbBound, pid)
 	case strings.HasPrefix(upper, "TIMELINE_HISTORY "):
 		return true, s.replyTimelineHistory(w, trimmed[len("TIMELINE_HISTORY "):])
 	case upper == "BASE_BACKUP" || strings.HasPrefix(upper, "BASE_BACKUP "):
@@ -339,10 +382,12 @@ func (s *Handler) replyIdentifySystem(w *libpq.FrameWriter, dbName string, dbBou
 // USE_SNAPSHOT, TWO_PHASE, RESERVE_WAL) are still accepted for
 // backwards-compatibility. The parenthesised options list is the
 // PG14+ shape libpqwalreceiver uses: SNAPSHOT 'export'|'use'|'nothing',
-// TWO_PHASE [bool], RESERVE_WAL [bool], FAILOVER [bool]. All known
-// options are no-ops in v0 because goopg does not yet ship a snapshot
-// exporter; snapshot_name is always returned NULL.
-func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) error {
+// TWO_PHASE [bool], RESERVE_WAL [bool], FAILOVER [bool]. SNAPSHOT 'use'
+// gives the connection's transaction a snapshot matching the consistent
+// point (M0149-0069a1); goopg has no snapshot exporter yet, so 'export' only
+// checks its precondition and snapshot_name is always returned NULL. A
+// physical slot reserves WAL only with RESERVE_WAL (M0149-0078a).
+func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName string, dbBound bool, txn TxnSession) error {
 	if s.cfg.Slots == nil {
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"replication slots are not configured on this server")
@@ -375,15 +420,17 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) 
 
 	var slotKind xlog.SlotKind
 	var plugin string
+	var reserveWAL bool
+	var legacySnapshot string
 	switch kind {
 	case "PHYSICAL":
 		slotKind = xlog.SlotPhysical
-		// Tolerate trailing RESERVE_WAL (no-op).
 		for idx < len(tokens) {
 			if !strings.EqualFold(tokens[idx], "RESERVE_WAL") {
 				return s.writeQueryError(w, errcodes.SyntaxError,
 					fmt.Sprintf("unexpected token %q after PHYSICAL", tokens[idx]))
 			}
+			reserveWAL = true
 			idx++
 		}
 	case "LOGICAL":
@@ -394,9 +441,9 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) 
 		}
 		plugin = unquoteIdent(tokens[idx])
 		idx++
-		if !strings.EqualFold(plugin, "pgoutput") {
+		if !strings.EqualFold(plugin, "pgoutput") && plugin != "test_decoding" {
 			return s.writeQueryError(w, errcodes.FeatureNotSupported,
-				fmt.Sprintf("logical output plugin %q is not supported (pgoutput only)", plugin))
+				fmt.Sprintf("logical output plugin %q is not supported (pgoutput or test_decoding)", plugin))
 		}
 		// Legacy positional trailing keywords (pre-PG14 grammar):
 		// EXPORT_SNAPSHOT | NOEXPORT_SNAPSHOT | USE_SNAPSHOT | TWO_PHASE.
@@ -404,6 +451,14 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) 
 			opt := strings.ToUpper(tokens[idx])
 			switch opt {
 			case "EXPORT_SNAPSHOT", "NOEXPORT_SNAPSHOT", "USE_SNAPSHOT", "TWO_PHASE":
+				switch opt {
+				case "EXPORT_SNAPSHOT":
+					legacySnapshot = "export"
+				case "NOEXPORT_SNAPSHOT":
+					legacySnapshot = "nothing"
+				case "USE_SNAPSHOT":
+					legacySnapshot = "use"
+				}
 				idx++
 			default:
 				return s.writeQueryError(w, errcodes.SyntaxError,
@@ -415,10 +470,19 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) 
 			fmt.Sprintf("CREATE_REPLICATION_SLOT %s is not supported (PHYSICAL or LOGICAL pgoutput)", kind))
 	}
 
+	var slotOpts slotOptionValues
 	if hasOpts {
-		if err := parseReplicationSlotOptions(optsBlock, slotKind); err != nil {
+		var err error
+		if slotOpts, err = parseReplicationSlotOptionValues(optsBlock, slotKind); err != nil {
 			return s.writeQueryError(w, errcodes.SyntaxError, err.Error())
 		}
+		reserveWAL = reserveWAL || slotOpts.reserveWAL
+	}
+	if slotOpts.snapshot == "" {
+		slotOpts.snapshot = legacySnapshot
+	}
+	if slotOpts.snapshot == "" {
+		slotOpts.snapshot = "export"
 	}
 
 	// Slot RestartLSN is the LSN at which the consumer will resume
@@ -433,15 +497,109 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) 
 	var startLSN uint64
 	if s.cfg.WAL != nil {
 		startLSN = s.cfg.WAL.WrittenLSN() + 1
+		// A logical slot keeps PG's 0-based positions (restart_lsn /
+		// confirmed_flush_lsn = the end of the last record, which is
+		// where the next one starts) because they leave the server as
+		// such: consistent_point below, pg_replication_slots, and the
+		// subscriber's replies, which confirm 0-based positions back
+		// into the slot. NewSlotDecoder converts to the iterator's
+		// 1-based start. M0149-0040f.
+		if slotKind == xlog.SlotLogical {
+			startLSN = s.cfg.WAL.WrittenLSN()
+		} else {
+			// A physical slot reserves at the last checkpoint's redo
+			// pointer (ReplicationSlotReserveWal → GetRedoRecPtr), a PG
+			// byte LSN like every later value it takes (advance, standby
+			// feedback). No iterator starts from it. M0149-0079b.
+			var redo1 uint64
+			if s.cfg.CheckpointRedoLSN != nil {
+				redo1 = s.cfg.CheckpointRedoLSN()
+			}
+			startLSN = xlog.PhysicalSlotReserveLSN(redo1, s.cfg.WAL.WrittenLSN())
+		}
 	}
-	slot, err := s.cfg.Slots.Create(name, slotKind, startLSN)
+	var slot *xlog.Slot
+	if slotKind == xlog.SlotLogical {
+		// A logical slot records its plugin and its database's OID, which
+		// is what makes it logical in the state file. M0149-0068a,
+		// M0149-0125.
+		if !dbBound || dbName == "" {
+			// CheckLogicalDecodingRequirements (logical.c).
+			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
+				"logical decoding requires a database connection")
+		}
+		if s.standbyWalLevelInsufficient() {
+			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState, standbyWalLevelMsg)
+		}
+		dbOID, ok := uint32(0), false
+		if im, isIM := s.cfg.Catalog.(*catalog.InMemory); isIM {
+			dbOID, ok = im.DatabaseDisplayOIDByName(dbName)
+		}
+		if !ok {
+			return s.writeQueryError(w, errcodes.UndefinedDatabase,
+				fmt.Sprintf("database \"%s\" does not exist", dbName))
+		}
+		// The SNAPSHOT action's checks run once the slot name is known to be
+		// free (PG creates the slot ephemeral first, so a duplicate name is
+		// reported before them). M0149-0069a1.
+		if _, gerr := s.cfg.Slots.Get(name); gerr != nil {
+			if msg := snapshotActionError(txn, slotOpts.snapshot); msg != "" {
+				return s.writeQueryError(w, errcodes.InternalError, msg)
+			}
+			if slotOpts.snapshot == "use" && s.cfg.WAL != nil {
+				// RestoreTransactionSnapshot(SnapBuildInitialSnapshot): the
+				// transaction sees exactly the commits before the consistent
+				// point.
+				lsn, perr := txn.PinSnapshotAt(s.cfg.WAL.WrittenLSN)
+				if perr != nil {
+					return s.writeQueryError(w, errcodes.InternalError, perr.Error())
+				}
+				startLSN = lsn
+			}
+		}
+		slot, err = s.cfg.Slots.CreateLogical(name, plugin, dbOID, startLSN)
+		if err == nil && s.cfg.LogStandbySnapshot != nil {
+			_ = s.cfg.LogStandbySnapshot()
+		}
+		if err == nil && s.cfg.OldestSafeDecodingXid != nil {
+			// CreateInitDecodingContext: the slot's catalog_xmin.
+			if aerr := s.cfg.Slots.AdvanceCatalogXmin(name, uint64(s.cfg.OldestSafeDecodingXid())); aerr == nil {
+				if sl, gerr := s.cfg.Slots.Get(name); gerr == nil {
+					slot = &sl
+				}
+			}
+		}
+		executor.DropReplSlotStats(name)
+	} else {
+		// Without RESERVE_WAL the slot has no restart_lsn until the first
+		// standby reply sets it (CreateReplicationSlot, walsender.c).
+		if !reserveWAL {
+			startLSN = 0
+		}
+		slot, err = s.cfg.Slots.Create(name, slotKind, startLSN)
+	}
 	if err != nil {
 		return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+	}
+	// CREATE_REPLICATION_SLOT ... (TWO_PHASE): prepared transactions are
+	// decoded at their PREPARE from the slot's consistent point on
+	// (two_phase_at). M0149-0068a.
+	if slotKind == xlog.SlotLogical && slotOpts.twoPhase {
+		_ = s.cfg.Slots.SetTwoPhase(name, true, slot.RestartLSN)
+	}
+	// CREATE_REPLICATION_SLOT ... (FAILOVER): the slot is synchronized to
+	// standbys by their slot sync workers. M0149-0038.
+	if slotKind == xlog.SlotLogical && slotOpts.failover {
+		if err := s.cfg.Slots.SetFailover(name, true); err != nil {
+			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+		}
 	}
 	// Upstream replies with (slot_name, consistent_point, snapshot_name,
 	// output_plugin). For PHYSICAL, snapshot_name and output_plugin
 	// are NULL. For LOGICAL, snapshot_name is NULL in v0 and
-	// output_plugin echoes the requested plugin.
+	// output_plugin echoes the requested plugin. consistent_point is the
+	// slot's confirmed_flush, which a physical slot never has: PG sends 0/0
+	// with and without RESERVE_WAL. M0149-0078a.
 	if err := w.WriteRowDescription([]libpq.FieldDescription{
 		{Name: "slot_name", TypeOID: oidText, TypeSize: -1, TypeModifier: -1, Format: 0},
 		{Name: "consistent_point", TypeOID: oidText, TypeSize: -1, TypeModifier: -1, Format: 0},
@@ -451,12 +609,14 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) 
 		return err
 	}
 	var pluginCol []byte
+	var consistentPoint uint64
 	if slotKind == xlog.SlotLogical {
 		pluginCol = []byte(plugin)
+		consistentPoint = slot.RestartLSN
 	}
 	row := [][]byte{
 		[]byte(slot.Name),
-		[]byte(formatLSN(slot.RestartLSN)),
+		[]byte(formatLSN(consistentPoint)),
 		nil,
 		pluginCol,
 	}
@@ -464,6 +624,80 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args string) 
 		return err
 	}
 	if err := w.WriteCommandComplete("CREATE_REPLICATION_SLOT"); err != nil {
+		return err
+	}
+	return w.ReadyForQuery()
+}
+
+// replyAlterReplicationSlot is ALTER_REPLICATION_SLOT slot_name ( option
+// [, ...] ) (PG 17+, walsender.c AlterReplicationSlot → ReplicationSlotAlter):
+// TWO_PHASE and FAILOVER on a logical slot. A slot in use cannot be
+// altered. M0149-0068a.
+func (s *Handler) replyAlterReplicationSlot(w *libpq.FrameWriter, args string) error {
+	if s.cfg.Slots == nil {
+		return s.writeQueryError(w, errcodes.FeatureNotSupported,
+			"replication slots are not configured on this server")
+	}
+	args = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(args), ";"))
+	open := strings.Index(args, "(")
+	if open < 0 || !strings.HasSuffix(args, ")") {
+		return s.writeQueryError(w, errcodes.SyntaxError, "syntax error in ALTER_REPLICATION_SLOT")
+	}
+	name := unquoteIdent(strings.TrimSpace(args[:open]))
+	opts, err := parseReplicationSlotOptionValues(args[open+1:len(args)-1], xlog.SlotLogical)
+	if err != nil {
+		return s.writeQueryError(w, errcodes.SyntaxError, err.Error())
+	}
+	slot, err := s.cfg.Slots.Get(name)
+	if err != nil {
+		return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+	}
+	if slot.Kind != xlog.SlotLogical {
+		return s.writeQueryError(w, errcodes.FeatureNotSupported,
+			fmt.Sprintf("cannot use %s with a physical replication slot", "ALTER_REPLICATION_SLOT"))
+	}
+	if slot.Active() {
+		err := &xlog.SlotInUseError{Name: name, PID: slot.ActivePID}
+		return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+	}
+	// ReplicationSlotAlter acquires the slot with error_if_invalid: an
+	// invalidated slot cannot be altered. M0149-0039.
+	if slot.Invalidated {
+		cause := slot.InvalidationCause
+		if cause == "" {
+			cause = "wal_removed"
+		}
+		inv := &xlog.SlotInvalidatedError{Name: name, Cause: cause}
+		return s.writeQueryError(w, replicationSlotErrCode(inv), inv.Error(),
+			libpq.ErrorField{Code: 'D', Value: inv.Detail()})
+	}
+	// ReplicationSlotAlter in recovery: a synced slot cannot be altered,
+	// and failover cannot be enabled on a standby (no sync to a cascading
+	// standby). M0149-0072c.
+	if s.inRecovery() {
+		if slot.Synced {
+			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
+				fmt.Sprintf("cannot alter replication slot \"%s\"", name),
+				libpq.ErrorField{Code: 'D', Value: syncedSlotDetail})
+		}
+		if opts.failoverSet && opts.failover {
+			return s.writeQueryError(w, errcodes.FeatureNotSupported,
+				"cannot enable failover for a replication slot on the standby")
+		}
+	}
+	if opts.twoPhaseSet {
+		at := slot.ConfirmedFlushLSN
+		if err := s.cfg.Slots.SetTwoPhase(name, opts.twoPhase, at); err != nil {
+			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+		}
+	}
+	// ReplicationSlotAlter: FAILOVER. M0149-0038.
+	if opts.failoverSet {
+		if err := s.cfg.Slots.SetFailover(name, opts.failover); err != nil {
+			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
+		}
+	}
+	if err := w.WriteCommandComplete("ALTER_REPLICATION_SLOT"); err != nil {
 		return err
 	}
 	return w.ReadyForQuery()
@@ -492,6 +726,15 @@ func (s *Handler) replyDropReplicationSlot(w *libpq.FrameWriter, args string) er
 	// once that connection has wound down. goopg bounds the wait (PG's is
 	// interruptible but unbounded): this handler has no client context to
 	// notice a vanished client.
+	// ReplicationSlotDrop: a synced slot cannot be dropped in recovery.
+	// M0149-0072c.
+	if s.inRecovery() {
+		if slot, err := s.cfg.Slots.Get(name); err == nil && slot.Synced {
+			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
+				fmt.Sprintf("cannot drop replication slot \"%s\"", name),
+				libpq.ErrorField{Code: 'D', Value: syncedSlotDetail})
+		}
+	}
 	wait := len(tokens) > 1 && strings.EqualFold(tokens[1], "WAIT")
 	deadline := time.Now().Add(5 * time.Minute)
 	for {
@@ -584,7 +827,29 @@ func (s *Handler) replyReadReplicationSlot(w *libpq.FrameWriter, args string) er
 // arrive. When absent the walsender streams without slot-backed WAL
 // retention — fine for one-shot test traffic, dangerous in
 // production. Upstream behaves identically.
-func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReader, w *libpq.FrameWriter, raw string, appName, dbName string) error {
+// checkSlotDatabase is CreateDecodingContext's "replication slot %s was
+// not created in this database" check: a logical slot's DatabaseOID must
+// be the connection's database. A slot with no recorded database (an
+// older state file) passes. M0149-0035a.
+func (s *Handler) checkSlotDatabase(slotName, dbName string) error {
+	if s.cfg.Slots == nil {
+		return nil
+	}
+	sl, err := s.cfg.Slots.Get(slotName)
+	if err != nil || sl.Kind != xlog.SlotLogical || sl.DatabaseOID == 0 {
+		return nil
+	}
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	if oid, ok := im.DatabaseDisplayOIDByName(dbName); ok && oid != sl.DatabaseOID {
+		return fmt.Errorf("replication slot \"%s\" was not created in this database", slotName)
+	}
+	return nil
+}
+
+func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReader, w *libpq.FrameWriter, raw string, appName, dbName string, dbBound bool, pid int32) error {
 	if s.cfg.WAL == nil {
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"START_REPLICATION requires a configured WAL writer")
@@ -617,15 +882,36 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 			return s.writeQueryError(w, code, err.Error())
 		}
 	}
+	// StartLogicalReplication: CheckLogicalDecodingRequirements comes
+	// before the slot is acquired. M0149-0035a.
+	if args.Mode == "LOGICAL" && (!dbBound || dbName == "") {
+		return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
+			"logical decoding requires a database connection")
+	}
+	if args.Mode == "LOGICAL" && s.standbyWalLevelInsufficient() {
+		return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState, standbyWalLevelMsg)
+	}
 	if args.SlotName != "" {
 		if s.cfg.Slots == nil {
 			return s.writeQueryError(w, errcodes.FeatureNotSupported,
 				"replication slots are not configured on this server")
 		}
-		if err := s.cfg.Slots.SetActive(args.SlotName, true); err != nil {
+		if err := s.cfg.Slots.Acquire(args.SlotName, pid); err != nil {
+			var inv *xlog.SlotInvalidatedError
+			if errors.As(err, &inv) {
+				return s.writeQueryError(w, replicationSlotErrCode(err), err.Error(),
+					libpq.ErrorField{Code: 'D', Value: inv.Detail()})
+			}
 			return s.writeQueryError(w, replicationSlotErrCode(err), err.Error())
 		}
-		defer func() { _ = s.cfg.Slots.SetActive(args.SlotName, false) }()
+		defer s.cfg.Slots.Release(args.SlotName, pid)
+		// CreateDecodingContext: a logical slot decodes only in the
+		// database it was created in.
+		if args.Mode == "LOGICAL" {
+			if err := s.checkSlotDatabase(args.SlotName, dbName); err != nil {
+				return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState, err.Error())
+			}
+		}
 	}
 
 	// "If there is nothing to stream, don't even enter COPY mode": the
@@ -647,7 +933,7 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 	// pgoutput messages through `'w'` CopyData frames. See
 	// docs/design/0008-0004-apply-worker-and-tablesync.md.
 	if args.Mode == "LOGICAL" {
-		return s.runLogicalWalsender(ctx, r, w, args, appName, dbName)
+		return s.runLogicalWalsender(ctx, r, w, args, appName, dbName, pid)
 	}
 
 	walDir := s.cfg.WALDirPath
@@ -678,6 +964,7 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 	var senderHandle *xlog.Sender
 	if s.cfg.WalSenders != nil {
 		senderHandle = s.cfg.WalSenders.Register(xlog.SenderState{
+			PID:             uint32(pid),
 			SlotName:        args.SlotName,
 			ClientAddr:      walsenderClientAddr(r),
 			SentLSN:         args.StartLSN,
@@ -690,7 +977,7 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 	// the FIRST/ANY quorum. Empty appName is harmless (ForgetStandby
 	// removes the "" key, which never matches any rule entry).
 	s.streams.Add(1)
-	defer s.streams.Done()
+	defer s.streams.Add(-1)
 	// The walsender takes a SyncRep slot (WalSndCtl->walsnds) and frees it
 	// on exit, so a disconnected standby no longer counts toward
 	// synchronous_standby_names and the next one reuses the lowest slot.
@@ -981,6 +1268,13 @@ func (s *Handler) endHistoricStreaming(w *libpq.FrameWriter, hist historicTimeli
 // are also pushed into the observability registry so
 // pg_stat_replication renders write_lsn / flush_lsn / replay_lsn.
 func (s *Handler) handleStandbyCopyData(slotName string, payload []byte, senderHandle *xlog.Sender, syncRep *xlog.SyncRep, appName string) error {
+	return s.handleStandbyCopyDataCapped(slotName, payload, senderHandle, syncRep, appName, nil)
+}
+
+// handleStandbyCopyDataCapped is handleStandbyCopyData for a logical slot
+// when restartCap is non-nil: the flush feedback moves confirmed_flush_lsn,
+// and restart_lsn only as far as restartCap(flush) (Slots.AdvanceLogicalFeedback).
+func (s *Handler) handleStandbyCopyDataCapped(slotName string, payload []byte, senderHandle *xlog.Sender, syncRep *xlog.SyncRep, appName string, restartCap func(flush uint64) uint64) error {
 	parsed, kind, err := libpq.DecodeReplicationMessage(payload)
 	if err != nil {
 		return err
@@ -988,7 +1282,11 @@ func (s *Handler) handleStandbyCopyData(slotName string, payload []byte, senderH
 	if kind == libpq.ReplMsgStandbyStatus {
 		st := parsed.(*libpq.StandbyStatusUpdate)
 		if slotName != "" && s.cfg.Slots != nil {
-			_ = s.cfg.Slots.AdvanceConfirmedFlushLSN(slotName, st.FlushLSN)
+			if restartCap != nil {
+				_ = s.cfg.Slots.AdvanceLogicalFeedback(slotName, st.FlushLSN, restartCap(st.FlushLSN))
+			} else {
+				_ = s.cfg.Slots.AdvanceConfirmedFlushLSN(slotName, st.FlushLSN)
+			}
 		}
 		if senderHandle != nil {
 			senderHandle.ApplyStandbyStatus(st.WriteLSN, st.FlushLSN, st.ApplyLSN)
@@ -1056,7 +1354,10 @@ func (s *Handler) walSndDone(w *libpq.FrameWriter, senderHandle *xlog.Sender, se
 		err = w.Flush()
 	}
 	streamCancel()
-	return err
+	if err != nil {
+		return err
+	}
+	return ErrWalSndDone
 }
 
 // walsenderClientAddr returns a best-effort `host:port` string for
@@ -1299,13 +1600,44 @@ func splitReplicationSlotOptionsBlock(args string) (prefix, opts string, has boo
 //	  goopg has no snapshot exporter yet, so all three values are
 //	  no-ops and snapshot_name is returned NULL regardless.
 //	TWO_PHASE [ boolean ]   — two-phase commit decoding (no-op).
-//	RESERVE_WAL [ boolean ] — PHYSICAL only (no-op).
-//	FAILOVER [ boolean ]    — PG17+ failover slots (no-op).
+//	RESERVE_WAL [ boolean ] — PHYSICAL only: reserve WAL at creation.
+//	FAILOVER [ boolean ]    — PG17+ failover slots (M0149-0038).
 //
 // Unknown options return a syntax error so future probe rungs surface
 // loudly. RESERVE_WAL is rejected on LOGICAL slots and FAILOVER on
 // PHYSICAL — both match upstream's parse_create_replication_slot.
 func parseReplicationSlotOptions(raw string, kind xlog.SlotKind) error {
+	_, err := parseReplicationSlotOptionValues(raw, kind)
+	return err
+}
+
+// slotOptionValues are the CREATE / ALTER_REPLICATION_SLOT options goopg
+// acts on. M0149-0068a.
+type slotOptionValues struct {
+	// snapshot is the SNAPSHOT action: "export" (the default), "use" or
+	// "nothing" (parse_create_replication_slot_options).
+	snapshot              string
+	twoPhase, twoPhaseSet bool
+	failover, failoverSet bool
+	reserveWAL            bool
+}
+
+// parseSlotBool reads the value of the named boolean option; no value means
+// true (defGetBoolean).
+func parseSlotBool(name, val string) (bool, error) {
+	switch strings.ToLower(strings.Trim(val, "'")) {
+	case "", "true", "on", "1":
+		return true, nil
+	case "false", "off", "0":
+		return false, nil
+	}
+	return false, fmt.Errorf("%s requires a Boolean value", strings.ToLower(name))
+}
+
+// parseReplicationSlotOptionValues is parseReplicationSlotOptions keeping
+// the TWO_PHASE / FAILOVER / RESERVE_WAL values.
+func parseReplicationSlotOptionValues(raw string, kind xlog.SlotKind) (slotOptionValues, error) {
+	var out slotOptionValues
 	parts := splitStartReplicationOptionList(raw)
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
@@ -1325,30 +1657,44 @@ func parseReplicationSlotOptions(raw string, kind xlog.SlotKind) error {
 		switch key {
 		case "SNAPSHOT":
 			if val == "" {
-				return fmt.Errorf("CREATE_REPLICATION_SLOT: SNAPSHOT requires a value")
+				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: SNAPSHOT requires a value")
 			}
 			v := strings.ToLower(strings.Trim(val, "'"))
 			switch v {
 			case "export", "use", "nothing":
-				// no-op
+				out.snapshot = v
 			default:
-				return fmt.Errorf("CREATE_REPLICATION_SLOT: SNAPSHOT %q not recognised (export|use|nothing)", v)
+				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: SNAPSHOT %q not recognised (export|use|nothing)", v)
 			}
 		case "TWO_PHASE":
-			// boolean or no value (presence implies true) — no-op.
+			b, err := parseSlotBool(name, val)
+			if err != nil {
+				return out, err
+			}
+			out.twoPhase, out.twoPhaseSet = b, true
 		case "RESERVE_WAL":
 			if kind == xlog.SlotLogical {
-				return fmt.Errorf("CREATE_REPLICATION_SLOT: RESERVE_WAL is not valid for LOGICAL slots")
+				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: RESERVE_WAL is not valid for LOGICAL slots")
 			}
+			b, err := parseSlotBool(name, val)
+			if err != nil {
+				return out, err
+			}
+			out.reserveWAL = b
 		case "FAILOVER":
 			if kind == xlog.SlotPhysical {
-				return fmt.Errorf("CREATE_REPLICATION_SLOT: FAILOVER is not valid for PHYSICAL slots")
+				return out, fmt.Errorf("CREATE_REPLICATION_SLOT: FAILOVER is not valid for PHYSICAL slots")
 			}
+			b, err := parseSlotBool(name, val)
+			if err != nil {
+				return out, err
+			}
+			out.failover, out.failoverSet = b, true
 		default:
-			return fmt.Errorf("CREATE_REPLICATION_SLOT: unrecognised option %q", name)
+			return out, fmt.Errorf("CREATE_REPLICATION_SLOT: unrecognised option %q", name)
 		}
 	}
-	return nil
+	return out, nil
 }
 
 // currentTimeline is the timeline the server is writing WAL on — the WAL
@@ -1393,15 +1739,34 @@ func unquoteIdent(s string) string {
 // replicationSlotErrCode maps wal.ErrSlot* sentinels to upstream-
 // aligned SQLSTATEs the wire ErrorResponse should advertise.
 func replicationSlotErrCode(err error) errcodes.Code {
-	switch err {
-	case xlog.ErrSlotExists:
+	switch {
+	case errors.Is(err, xlog.ErrSlotExists):
 		return errcodes.DuplicateObject
-	case xlog.ErrSlotNotFound:
+	case errors.Is(err, xlog.ErrSlotNotFound):
 		return errcodes.UndefinedObject
-	case xlog.ErrSlotInUse:
+	case errors.Is(err, xlog.ErrSlotInUse):
 		return errcodes.ObjectInUse
-	case xlog.ErrSlotInvalidName:
+	case errors.Is(err, xlog.ErrSlotInvalidName):
 		return errcodes.InvalidParameterValue
+	case errors.Is(err, xlog.ErrSlotInvalidated):
+		return errcodes.ObjectNotInPrerequisiteState
 	}
 	return errcodes.InternalError
+}
+
+// standbyWalLevelMsg is CheckLogicalDecodingRequirements' error on a standby
+// whose primary runs below wal_level logical (logical.c).
+const standbyWalLevelMsg = `logical decoding on standby requires "wal_level" >= "logical" on the primary`
+
+// syncedSlotDetail is the errdetail slot.c and logical.c give for a synced
+// slot a user may not decode, alter or drop.
+const syncedSlotDetail = "This replication slot is being synchronized from the primary server."
+
+// inRecovery is RecoveryInProgress().
+func (s *Handler) inRecovery() bool {
+	return s.cfg.IsStandby != nil && s.cfg.IsStandby()
+}
+
+func (s *Handler) standbyWalLevelInsufficient() bool {
+	return s.cfg.StandbyWalLevelInsufficient != nil && s.cfg.StandbyWalLevelInsufficient()
 }

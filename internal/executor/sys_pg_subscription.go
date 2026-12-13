@@ -61,25 +61,38 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 	if sub.SlotName != "" {
 		slot = NewStringDatum(sub.SlotName)
 	}
+	runAs := NewBoolDatum(sub.RunAsOwner)
+	disableOnErr := NewBoolDatum(sub.DisableOnErr)
+	skipLSN := NewIntDatum(int64(sub.SkipLSN))
+	stream := logicalRepStreamOff
+	if sub.Streaming != "" {
+		stream = sub.Streaming
+	}
+	twoPhase := sub.TwoPhase()
+	syncCommit := NewStringDatum(sub.SubSyncCommit())
+	origin := "any" // LOGICALREP_ORIGIN_ANY
+	if sub.Origin != "" {
+		origin = sub.Origin
+	}
 	return Row{
 		NewIntDatum(int64(sub.OID)),   // oid
 		NewIntDatum(int64(sub.DBOid)), // subdbid
-		NewIntDatum(0),                // subskiplsn — pg_lsn 0/0 (no skip)
+		skipLSN,                       // subskiplsn (M0149-0071b)
 		NewStringDatum(sub.Name),      // subname
 		NewIntDatum(int64(owner)),     // subowner
 		NewBoolDatum(sub.Enabled),     // subenabled
-		NewBoolDatum(false),           // subbinary
-		NewStringDatum("f"),           // substream — LOGICALREP_STREAM_OFF
-		NewStringDatum("d"),           // subtwophasestate — LOGICALREP_TWOPHASE_STATE_DISABLED
-		NewBoolDatum(false),           // subdisableonerr
-		NewBoolDatum(true),            // subpasswordrequired
-		NewBoolDatum(false),           // subrunasowner
+		NewBoolDatum(sub.Binary),      // subbinary
+		NewStringDatum(stream),        // substream
+		NewStringDatum(twoPhase),      // subtwophasestate (M0149-0068b)
+		disableOnErr,                  // subdisableonerr (M0149-0071a)
+		NewBoolDatum(!sub.PasswordNotRequired), // subpasswordrequired (M0149-0116)
+		runAs,                         // subrunasowner
 		NewBoolDatum(false),           // subfailover
 		NewStringDatum(sub.Conninfo),  // subconninfo
 		slot,                          // subslotname (NULL when unset)
-		NewStringDatum("off"),         // subsynccommit
+		syncCommit,                    // subsynccommit
 		NewStringDatum(formatTextArray(sub.Publications)), // subpublications text[]
-		NewStringDatum("any"),                             // suborigin — LOGICALREP_ORIGIN_ANY
+		NewStringDatum(origin),                            // suborigin
 	}
 }
 
@@ -116,4 +129,10 @@ func stampSubscriptionRow(ctx *Context, oid uint32) {
 	stampCatalogRows(ctx, pgSubscriptionRel(), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 4 && binary.LittleEndian.Uint32(data[0:4]) == oid
 	})
+}
+
+// JournalSubscriptionRow rewrites sub's pg_subscription row from outside a
+// DDL statement (the apply launcher's UpdateTwoPhaseState). M0149-0068b.
+func JournalSubscriptionRow(ctx *Context, sub *catalog.Subscription) error {
+	return syncSubscriptionRow(ctx, sub.OID, sub)
 }

@@ -82,6 +82,7 @@ func TestRunTableSyncHappyPath(t *testing.T) {
 	rows, err := RunTableSync(TableSyncConfig{
 		PubSub:  ps,
 		SubName: "sub1",
+		SubOID:  ps.SubscriptionOID("sub1"),
 		RelOID:  16400,
 		Relname: "public.items",
 		From:    from,
@@ -116,7 +117,7 @@ func TestRunTableSyncHappyPath(t *testing.T) {
 	}
 
 	// Catalog state should be 's' now.
-	got, ok := ps.LookupSubscriptionRel("sub1", 16400)
+	got, ok := ps.LookupSubscriptionRel(ps.SubscriptionOID("sub1"), 16400)
 	if !ok {
 		t.Fatal("subscription_rel row missing")
 	}
@@ -148,6 +149,7 @@ func TestRunTableSyncMultiRowFrame(t *testing.T) {
 	rows, err := RunTableSync(TableSyncConfig{
 		PubSub:  ps,
 		SubName: "sub1",
+		SubOID:  ps.SubscriptionOID("sub1"),
 		RelOID:  1,
 		Relname: "t",
 		From:    from,
@@ -192,6 +194,7 @@ func TestRunTableSyncAdvancesIToDOnCopyOutResponse(t *testing.T) {
 	_, err := RunTableSync(TableSyncConfig{
 		PubSub:  ps,
 		SubName: "sub1",
+		SubOID:  ps.SubscriptionOID("sub1"),
 		RelOID:  7,
 		Relname: "t",
 		From:    from,
@@ -204,7 +207,7 @@ func TestRunTableSyncAdvancesIToDOnCopyOutResponse(t *testing.T) {
 	if !strings.Contains(err.Error(), "publisher exploded") {
 		t.Errorf("err=%v should surface the publisher M field", err)
 	}
-	got, ok := ps.LookupSubscriptionRel("sub1", 7)
+	got, ok := ps.LookupSubscriptionRel(ps.SubscriptionOID("sub1"), 7)
 	if !ok || got.State != catalog.SubRelStateDataCopy {
 		t.Errorf("state=%+v want d (i→d advance happened before the error)", got)
 	}
@@ -228,6 +231,7 @@ func TestRunTableSyncRowApplyErrorLeavesStateAtD(t *testing.T) {
 	_, err := RunTableSync(TableSyncConfig{
 		PubSub:  ps,
 		SubName: "sub1",
+		SubOID:  ps.SubscriptionOID("sub1"),
 		RelOID:  9,
 		Relname: "t",
 		From:    from,
@@ -237,7 +241,7 @@ func TestRunTableSyncRowApplyErrorLeavesStateAtD(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "decode failure") {
 		t.Errorf("err=%v want wrap of decode failure", err)
 	}
-	got, _ := ps.LookupSubscriptionRel("sub1", 9)
+	got, _ := ps.LookupSubscriptionRel(ps.SubscriptionOID("sub1"), 9)
 	if got.State != catalog.SubRelStateDataCopy {
 		t.Errorf("state=%q want d (apply failure should not advance to s)", got.State)
 	}
@@ -251,10 +255,10 @@ func TestRunTableSyncResumesFromExistingRow(t *testing.T) {
 	if _, err := ps.CreateSubscription("sub1", "x", nil, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("sub1", 11); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("sub1"), 11); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AdvanceSubscriptionRel("sub1", 11, catalog.SubRelStateDataCopy, 0); err != nil {
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("sub1"), 11, catalog.SubRelStateDataCopy, 0); err != nil {
 		t.Fatal(err)
 	}
 	pubBytes := pubRespond(t, []string{"42\tx"})
@@ -264,6 +268,7 @@ func TestRunTableSyncResumesFromExistingRow(t *testing.T) {
 	if _, err := RunTableSync(TableSyncConfig{
 		PubSub:  ps,
 		SubName: "sub1",
+		SubOID:  ps.SubscriptionOID("sub1"),
 		RelOID:  11,
 		Relname: "t",
 		From:    from,
@@ -272,7 +277,7 @@ func TestRunTableSyncResumesFromExistingRow(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RunTableSync: %v", err)
 	}
-	got, _ := ps.LookupSubscriptionRel("sub1", 11)
+	got, _ := ps.LookupSubscriptionRel(ps.SubscriptionOID("sub1"), 11)
 	if got.State != catalog.SubRelStateSyncDone {
 		t.Errorf("state=%q want s", got.State)
 	}
@@ -296,6 +301,7 @@ func TestRunTableSyncRejectsUnexpectedFrame(t *testing.T) {
 	_, err := RunTableSync(TableSyncConfig{
 		PubSub:  ps,
 		SubName: "sub1",
+		SubOID:  ps.SubscriptionOID("sub1"),
 		RelOID:  13,
 		Relname: "t",
 		From:    from,
@@ -305,7 +311,7 @@ func TestRunTableSyncRejectsUnexpectedFrame(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "expected CopyOutResponse") {
 		t.Errorf("err=%v want 'expected CopyOutResponse'", err)
 	}
-	got, _ := ps.LookupSubscriptionRel("sub1", 13)
+	got, _ := ps.LookupSubscriptionRel(ps.SubscriptionOID("sub1"), 13)
 	if got.State != catalog.SubRelStateInit {
 		t.Errorf("state=%q want i (no advance on shape violation)", got.State)
 	}
@@ -331,6 +337,7 @@ func TestRunTableSyncLogsLifecycle(t *testing.T) {
 	rows, err := RunTableSync(TableSyncConfig{
 		PubSub:  ps,
 		SubName: "sub_log",
+		SubOID:  ps.SubscriptionOID("sub_log"),
 		RelOID:  16400,
 		Relname: "public.t",
 		From:    from,
@@ -357,5 +364,38 @@ func TestRunTableSyncLogsLifecycle(t *testing.T) {
 		if !strings.Contains(out, w) {
 			t.Errorf("log missing fragment %q; full output:\n%s", w, out)
 		}
+	}
+}
+
+// TestRunTableSyncSurvivesRename: the subscription is renamed after the
+// copied rows are committed and before the table is marked synchronized.
+// When the state was looked up by name, that update failed and the retry
+// copied every row again. M0149-0080e.
+func TestRunTableSyncSurvivesRename(t *testing.T) {
+	ps := catalog.NewPubSub()
+	sub, err := ps.CreateSubscription("old", "x", []string{"p"}, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var subOut bytes.Buffer
+	_, err = RunTableSync(TableSyncConfig{
+		PubSub:  ps,
+		SubOID:  sub.OID,
+		SubName: "old",
+		RelOID:  16400,
+		Relname: "public.items",
+		From:    &recordingLineWriter{},
+		Reader:  libpq.NewFrameReader(bytes.NewReader(pubRespond(t, []string{"1\thello"}))),
+		Writer:  libpq.NewFrameWriter(&subOut),
+		Commit: func() error {
+			_, err := ps.RenameSubscription("old", "new")
+			return err
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunTableSync: %v", err)
+	}
+	if got, ok := ps.LookupSubscriptionRel(sub.OID, 16400); !ok || got.State != catalog.SubRelStateSyncDone {
+		t.Errorf("state after the rename = %+v (found %v), want s", got, ok)
 	}
 }

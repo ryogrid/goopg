@@ -2445,11 +2445,35 @@ func (p *parser) parseCreatePublicationTail(pos int) (Stmt, error) {
 				return nil, p.errAtCur("expected TABLES after FOR ALL")
 			}
 			stmt.AllTables = true
-		} else if p.acceptKeyword(KwTable) {
-			// pub_obj_list TABLE items: [ONLY] name [*] (gram.y
-			// PublicationObjSpec relation_expr).
+		} else if p.cur().Kind == TokenKeyword && (p.cur().Keyword == KwTable || p.cur().Keyword == KwTables) {
+			// pub_obj_list (gram.y): `TABLE [ONLY] name [*] [(cols)]` and
+			// `TABLES IN SCHEMA { name | CURRENT_SCHEMA }` items; a bare
+			// item after a comma continues the previous kind
+			// (PUBLICATIONOBJ_CONTINUATION, preprocess_pubobj_list).
+			kind := ""
 			for {
-				p.acceptIdentKeyword("only")
+				switch {
+				case p.acceptKeyword(KwTable):
+					kind = "table"
+				case p.cur().Kind == TokenKeyword && p.cur().Keyword == KwTables:
+					p.advance()
+					if err := p.expectPubTablesInSchema(); err != nil {
+						return nil, err
+					}
+					kind = "schema"
+				}
+				if kind == "schema" {
+					name, err := p.parsePubSchemaName()
+					if err != nil {
+						return nil, err
+					}
+					stmt.Schemas = append(stmt.Schemas, name)
+					if !p.acceptSymbol(",") {
+						break
+					}
+					continue
+				}
+				only := p.acceptIdentKeyword("only")
 				obj, err := p.parseObjectName()
 				if err != nil {
 					return nil, err
@@ -2457,16 +2481,24 @@ func (p *parser) parseCreatePublicationTail(pos int) (Stmt, error) {
 				if p.cur().Kind == TokenSymbol && p.cur().Value == "*" {
 					p.advance()
 				}
+				cols, err := p.parsePubColumnList()
+				if err != nil {
+					return nil, err
+				}
+				where, err := p.parsePubRowFilter()
+				if err != nil {
+					return nil, err
+				}
 				stmt.Tables = append(stmt.Tables, obj)
+				stmt.TableColumns = append(stmt.TableColumns, cols)
+				stmt.TableWhere = append(stmt.TableWhere, where)
+				stmt.TableOnly = append(stmt.TableOnly, only)
 				if !p.acceptSymbol(",") {
 					break
 				}
-				// pub_obj_list: a later item may repeat TABLE
-				// (`TABLE a, TABLE b`) or continue bare (`TABLE a, b`).
-				p.acceptKeyword(KwTable)
 			}
 		} else {
-			return nil, p.errAtCur("expected ALL TABLES or TABLE after FOR")
+			return nil, p.errAtCur("expected ALL TABLES, TABLE or TABLES IN SCHEMA after FOR")
 		}
 	}
 	if p.acceptKeyword(KwWith) {
@@ -2477,6 +2509,76 @@ func (p *parser) parseCreatePublicationTail(pos int) (Stmt, error) {
 		stmt.With = opts
 	}
 	return stmt, nil
+}
+
+// parsePubColumnList parses a publication table's optional column list,
+// gram.y's opt_column_list `( columnList )`; nil when none follows.
+func (p *parser) parsePubColumnList() ([]string, error) {
+	if !p.acceptSymbol("(") {
+		return nil, nil
+	}
+	var cols []string
+	for {
+		if p.cur().Kind != TokenIdent && p.cur().Kind != TokenKeyword && p.cur().Kind != TokenQuotedIdent {
+			return nil, p.errAtCur("expected column name in publication column list")
+		}
+		cols = append(cols, p.cur().Value)
+		p.advance()
+		if !p.acceptSymbol(",") {
+			break
+		}
+	}
+	if !p.acceptSymbol(")") {
+		return nil, p.errAtCur("expected ) after publication column list")
+	}
+	return cols, nil
+}
+
+// parsePubRowFilter parses a publication table's optional row filter,
+// gram.y's OptWhereClause `WHERE '(' a_expr ')'` — the parentheses are
+// required. It returns nil when no WHERE follows. M0149-0059c.
+func (p *parser) parsePubRowFilter() (Expr, error) {
+	if !p.acceptKeyword(KwWhere) {
+		return nil, nil
+	}
+	if !p.acceptSymbol("(") {
+		return nil, p.errAtCur("syntax error")
+	}
+	e, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	if !p.acceptSymbol(")") {
+		return nil, p.errAtCur("syntax error")
+	}
+	return e, nil
+}
+
+// expectPubTablesInSchema consumes `IN SCHEMA` after TABLES in a
+// publication object list.
+func (p *parser) expectPubTablesInSchema() error {
+	if !p.acceptKeyword(KwIn) {
+		return p.errAtCur("expected IN SCHEMA after TABLES")
+	}
+	if !p.acceptIdentKeyword("schema") {
+		return p.errAtCur("expected SCHEMA after TABLES IN")
+	}
+	return nil
+}
+
+// parsePubSchemaName parses a `TABLES IN SCHEMA` item's ColId or
+// CURRENT_SCHEMA (returned as PubCurrentSchema).
+func (p *parser) parsePubSchemaName() (string, error) {
+	t := p.cur()
+	if (t.Kind == TokenIdent || t.Kind == TokenKeyword) && strings.EqualFold(t.Value, "current_schema") {
+		p.advance()
+		return PubCurrentSchema, nil
+	}
+	if t.Kind != TokenIdent && !(t.Kind == TokenKeyword && IsColNameKeyword(t.Keyword)) {
+		return "", p.errAtCur("expected schema name after TABLES IN SCHEMA")
+	}
+	p.advance()
+	return t.Value, nil
 }
 
 // parseCreateSubscriptionTail picks up after CREATE SUBSCRIPTION.
@@ -2687,6 +2789,16 @@ func (p *parser) parsePubSubWithList(allowEmpty bool) (map[string]string, error)
 		}
 		key := p.cur().Value
 		p.advance()
+		// def_elem's bare `ColLabel` form (gram.y): an option without
+		// `= value` has a NULL argument, which defGetBoolean reads as true
+		// — `WITH (publish_via_partition_root)`. M0149-0059c.
+		if cur := p.cur(); cur.Kind == TokenSymbol && (cur.Value == "," || cur.Value == ")") {
+			out[key] = "true"
+			if !p.acceptSymbol(",") {
+				break
+			}
+			continue
+		}
 		if cur := p.cur(); !(cur.Kind == TokenOperator && cur.Value == "=") {
 			return nil, p.errAtCur("expected '=' after option name")
 		}
@@ -8828,6 +8940,21 @@ func (p *parser) parseAlter() (Stmt, error) {
 		}
 		name := p.cur().Value
 		p.advance()
+		// ALTER { PUBLICATION | SUBSCRIPTION } name RENAME TO newname.
+		// M0149-0043b, M0149-0080e.
+		if p.acceptIdentKeyword("rename") {
+			if _, err := p.expectKeyword(KwTo); err != nil {
+				return nil, err
+			}
+			tok, err := p.parseIdent()
+			if err != nil {
+				return nil, err
+			}
+			if pubSubKind == KwSubscription {
+				return &AlterSubscriptionRenameStmt{pos: t.Pos, Name: name, NewName: identText(tok)}, nil
+			}
+			return &AlterPublicationRenameStmt{pos: t.Pos, Name: name, NewName: identText(tok)}, nil
+		}
 		if p.acceptIdentKeyword("owner") {
 			if _, err := p.expectKeyword(KwTo); err != nil {
 				return nil, err
@@ -8858,6 +8985,26 @@ func (p *parser) parseAlter() (Stmt, error) {
 				return &AlterSubscriptionEnableStmt{pos: t.Pos, Name: name, Enabled: true}, nil
 			case p.acceptIdentKeyword("disable"):
 				return &AlterSubscriptionEnableStmt{pos: t.Pos, Name: name, Enabled: false}, nil
+			}
+			// ALTER SUBSCRIPTION name CONNECTION Sconst —
+			// ALTER_SUBSCRIPTION_CONNECTION. M0149-0080d.
+			if p.acceptKeyword(KwConnection) {
+				if p.cur().Kind != TokenStringLit {
+					return nil, p.errAtCur("expected string literal after CONNECTION")
+				}
+				conninfo := p.cur().Value
+				p.advance()
+				return &AlterSubscriptionConnectionStmt{pos: t.Pos, Name: name, Conninfo: conninfo}, nil
+			}
+			// ALTER SUBSCRIPTION name SKIP ( lsn = ... ) —
+			// ALTER_SUBSCRIPTION_SKIP (gram.y: SKIP definition; "skip" is
+			// an unreserved keyword, KwSkip). M0149-0071b.
+			if p.acceptKeyword(KwSkip) || p.acceptIdentKeyword("skip") {
+				opts, err := p.parsePubSubWithList(false)
+				if err != nil {
+					return nil, err
+				}
+				return &AlterSubscriptionSkipStmt{pos: t.Pos, Name: name, Options: opts}, nil
 			}
 			// ALTER SUBSCRIPTION name SET ( option = value [, ...] ) —
 			// ALTER_SUBSCRIPTION_OPTIONS — and SET PUBLICATION name_list
@@ -8894,11 +9041,29 @@ func (p *parser) parseAlter() (Stmt, error) {
 				if pubAction != "" && p.acceptKeyword(KwPublication) {
 					return p.parseAlterSubscriptionPubsTail(t.Pos, name, pubAction)
 				}
+				// ALTER SUBSCRIPTION name REFRESH PUBLICATION [WITH (...)]
+				// — ALTER_SUBSCRIPTION_REFRESH (gram.y:10864); "refresh" is
+				// unreserved and arrives as an ident. Action "refresh"
+				// carries no publication list. M0149-0044b.
+				if pubAction == "" && p.acceptIdentKeyword("refresh") {
+					if _, err := p.expectKeyword(KwPublication); err != nil {
+						return nil, err
+					}
+					stmt := &AlterSubscriptionPublicationsStmt{pos: t.Pos, Name: name, Action: "refresh"}
+					if p.acceptKeyword(KwWith) {
+						opts, err := p.parsePubSubWithList(false)
+						if err != nil {
+							return nil, err
+						}
+						stmt.Options = opts
+					}
+					return stmt, nil
+				}
 			}
 		}
-		// ALTER PUBLICATION name { ADD | SET | DROP } TABLE [ONLY] t [*] [, ...].
-		// Other ADD/SET/DROP forms (SET (option ...), TABLES IN SCHEMA) stay
-		// the compat no-op below.
+		// ALTER PUBLICATION name { ADD | SET | DROP } { TABLE [ONLY] t [*] |
+		// TABLES IN SCHEMA s } [, ...]. SET (option ...) is
+		// AlterPublicationOptionsStmt.
 		if pubSubKind == KwPublication {
 			action := ""
 			switch {
@@ -8916,28 +9081,54 @@ func (p *parser) parseAlter() (Stmt, error) {
 				}
 				return &AlterPublicationOptionsStmt{pos: t.Pos, Name: name, With: opts}, nil
 			}
-			if action != "" && p.acceptKeyword(KwTable) {
+			if action != "" && p.cur().Kind == TokenKeyword && (p.cur().Keyword == KwTable || p.cur().Keyword == KwTables) {
+				// pub_obj_list of TABLE and TABLES IN SCHEMA items; a bare
+				// item after a comma continues the previous kind
+				// (preprocess_pubobj_list). A row filter `t WHERE (...)`
+				// (M0149-0059c) and a column list `t (a, b)` (M0149-0060)
+				// are modelled.
 				stmt := &AlterPublicationTablesStmt{pos: t.Pos, Name: name, Action: action}
+				kind := ""
 				modelled := true
 				for modelled {
-					// A TABLES IN SCHEMA item, a column list `t (a, b)`
-					// or a row filter `t WHERE (...)` is a publication
-					// feature goopg does not model: the statement stays
-					// the compat no-op below, as before, rather than
-					// failing on syntax PG accepts.
-					if p.cur().Kind == TokenKeyword && Keyword(p.cur().Value) == KwTables {
-						modelled = false
-						break
-					}
-					p.acceptIdentKeyword("only")
-					obj, err := p.parseObjectName()
-					if err != nil {
-						return nil, err
-					}
-					if p.cur().Kind == TokenSymbol && p.cur().Value == "*" {
+					switch {
+					case p.acceptKeyword(KwTable):
+						kind = "table"
+					case p.cur().Kind == TokenKeyword && p.cur().Keyword == KwTables:
 						p.advance()
+						if err := p.expectPubTablesInSchema(); err != nil {
+							return nil, err
+						}
+						kind = "schema"
 					}
-					stmt.Tables = append(stmt.Tables, obj)
+					if kind == "schema" {
+						sch, err := p.parsePubSchemaName()
+						if err != nil {
+							return nil, err
+						}
+						stmt.Schemas = append(stmt.Schemas, sch)
+					} else {
+						only := p.acceptIdentKeyword("only")
+						obj, err := p.parseObjectName()
+						if err != nil {
+							return nil, err
+						}
+						if p.cur().Kind == TokenSymbol && p.cur().Value == "*" {
+							p.advance()
+						}
+						cols, err := p.parsePubColumnList()
+						if err != nil {
+							return nil, err
+						}
+						where, err := p.parsePubRowFilter()
+						if err != nil {
+							return nil, err
+						}
+						stmt.Tables = append(stmt.Tables, obj)
+						stmt.TableWhere = append(stmt.TableWhere, where)
+						stmt.TableOnly = append(stmt.TableOnly, only)
+						stmt.TableColumns = append(stmt.TableColumns, cols)
+					}
 					switch {
 					case p.cur().Kind == TokenSymbol && p.cur().Value == ",":
 						p.advance()
@@ -10948,6 +11139,19 @@ func (p *parser) parseAlterType(pos int) (Stmt, error) {
 		return nil, err
 	}
 	stmt := &AlterTypeStmt{pos: pos, Name: name.Name, Schema: name.Schema}
+
+	// ALTER TYPE name SET ( property = value [, ...] ) — AlterType's base-type
+	// property list. Only SET followed by '(' (SET SCHEMA is elsewhere).
+	if (p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet || p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "set")) &&
+		p.peek(1).Kind == TokenSymbol && p.peek(1).Value == "(" {
+		p.advance()
+		opts, err := p.parsePubSubWithList(false)
+		if err != nil {
+			return nil, err
+		}
+		stmt.SetOptions = opts
+		return stmt, nil
+	}
 
 	// Attribute subcommand list: ADD/DROP/ALTER ATTRIBUTE …, optionally
 	// comma-combined. PG's ALTER TYPE grammar only allows these three actions to

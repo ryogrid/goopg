@@ -227,7 +227,9 @@ func (c *Cluster) initDataDir() error {
 		return err
 	}
 	if res.ExitCode != 0 {
-		return fmt.Errorf("init failed: %s", strings.TrimSpace(res.Stderr))
+		// The exit status tells a kill (cgroup cap, signal) from an init
+		// error, whose stderr may hold only the auth notice.
+		return fmt.Errorf("init failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Stderr))
 	}
 	return nil
 }
@@ -292,6 +294,10 @@ func (c *Cluster) Start() error {
 		}
 		select {
 		case <-exited:
+			// The server is gone, so forget it: like pg_ctl, a later Start
+			// may try again (a test that expects a startup FATAL fixes the
+			// configuration and restarts). M0149-0039.
+			c.cmd, c.exited = nil, nil
 			return fmt.Errorf("start failed; process exited early (see %s)%s",
 				c.logPath, c.startFailureLogTail())
 		default:

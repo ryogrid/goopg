@@ -31,7 +31,10 @@ const (
 	// ArchiverIdx is the WAL archiver's slot, held while archiving is
 	// allowed (archive_mode = on outside recovery, or always). M0149-0027.
 	ArchiverIdx = 5
-	// Indices 6–15 available for future workers.
+	// WalReceiverIdx is the standby's walreceiver, held while it streams.
+	// M0149-0078f.
+	WalReceiverIdx = 6
+	// Indices 7–15 available for future workers.
 )
 
 // activitySlot is a 64-byte cache-line-aligned per-backend state block.
@@ -117,7 +120,14 @@ const (
 	bsActive      backendStateCode = 1
 	bsIdleInTxn   backendStateCode = 2
 	bsIdleAborted backendStateCode = 3
+	// bsUndefined is PG's STATE_UNDEFINED: an auxiliary process such as
+	// the walreceiver has no state, so state and state_change are NULL.
+	bsUndefined backendStateCode = 4
 )
+
+// StateUndefined is the Backend.State of a process with no
+// pg_stat_activity state (STATE_UNDEFINED, backend_status.h). M0149-0078f.
+const StateUndefined = "undefined"
 
 func (s backendStateCode) String() string {
 	switch s {
@@ -127,6 +137,8 @@ func (s backendStateCode) String() string {
 		return "idle in transaction"
 	case bsIdleAborted:
 		return "idle in transaction (aborted)"
+	case bsUndefined:
+		return ""
 	default:
 		return "idle"
 	}
@@ -140,6 +152,8 @@ func parseBackendState(s string) backendStateCode {
 		return bsIdleInTxn
 	case "idle in transaction (aborted)":
 		return bsIdleAborted
+	case StateUndefined:
+		return bsUndefined
 	default:
 		return bsIdle
 	}
@@ -481,6 +495,9 @@ func (r *ActivityRegistry) Snapshot() []Backend {
 		if qp := c.Query.Load(); qp != nil {
 			b.Query = *qp
 		}
+		if backendStateCode(c.State.Load()) == bsUndefined {
+			b.StateChange = ""
+		}
 		b.WaitEventType, b.WaitEvent = unpackWaitStrings(wInfo)
 		out = append(out, b)
 	}
@@ -729,10 +746,12 @@ var waitTypeStringCode = map[string]uint32{
 	WaitTypeIPC:       6 << 16,
 	WaitTypeLWLock:    7 << 16,
 	WaitTypeBufferPin: 8 << 16,
+
+	WaitTypeInjectionPoint: 9 << 16,
 }
 
 // waitTypeCodeString maps high-word code back to string (built from waitTypeStringCode).
-var waitTypeCodeString [9]string
+var waitTypeCodeString [10]string
 
 var waitEventStringCode = map[string]uint32{
 	// IO events
@@ -790,6 +809,7 @@ var waitEventStringCode = map[string]uint32{
 	WaitLogicalApplyMain:    54,
 	WaitLogicalLauncherMain: 55,
 	WaitBgwriterHibernate:   56,
+	WaitWalReceiverMain:     57,
 	// Timeout events
 	WaitPgSleep:              60,
 	WaitCheckpointWriteDelay: 61,
@@ -816,7 +836,13 @@ func init() {
 }
 
 func packWaitStrings(typeStr, eventStr string) uint32 {
-	return waitTypeStringCode[typeStr] | waitEventStringCode[eventStr]
+	ec, ok := waitEventStringCode[eventStr]
+	if !ok && eventStr != "" {
+		customWaitMu.RLock()
+		ec = customWaitCode[eventStr]
+		customWaitMu.RUnlock()
+	}
+	return waitTypeStringCode[typeStr] | ec
 }
 
 func unpackWaitStrings(packed uint32) (typeStr, eventStr string) {
@@ -827,8 +853,41 @@ func unpackWaitStrings(packed uint32) (typeStr, eventStr string) {
 	}
 	if int(ec) < len(waitEventCodeString) {
 		eventStr = waitEventCodeString[ec]
+	} else if ec >= customWaitBase {
+		customWaitMu.RLock()
+		eventStr = customWaitName[ec]
+		customWaitMu.RUnlock()
 	}
 	return
+}
+
+// Custom wait events (wait_event.c WaitEventCustomNew, used by
+// WaitEventInjectionPointNew): names registered at run time get codes from
+// customWaitBase up, past every built-in event code. Like PG's, a
+// registration is never released. M0149-0079a.
+const customWaitBase = 1000
+
+var (
+	customWaitMu   sync.RWMutex
+	customWaitCode = map[string]uint32{}
+	customWaitName = map[uint32]string{}
+)
+
+// RegisterCustomWaitEvent makes name usable as a wait_event string and
+// returns its code; registering an existing name returns the same code.
+func RegisterCustomWaitEvent(name string) uint32 {
+	customWaitMu.Lock()
+	defer customWaitMu.Unlock()
+	if c, ok := customWaitCode[name]; ok {
+		return c
+	}
+	c := uint32(customWaitBase + len(customWaitCode))
+	if c > 0xFFFF {
+		return 0
+	}
+	customWaitCode[name] = c
+	customWaitName[c] = name
+	return c
 }
 
 // ——— Package-level goroutine → (ActivityRegistry, procNum) map ———————————

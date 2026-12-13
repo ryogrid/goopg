@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/activity"
 )
 
@@ -76,6 +77,7 @@ const (
 	tabOffInsSinceVacuum  = 12 * 8
 	tabOffVacuumCount     = 16 * 8
 	dbOffStatReset        = 32 * 8 // PgStat_StatDBEntry.stat_reset_timestamp
+	dbOffConflicts        = 10 * 8 // PgStat_StatDBEntry.conflict_tablespace … conflict_startup_deadlock (M0149-0031a)
 )
 
 // PgStatCheckpointer is PgStat_CheckpointerStats, the checkpointer's
@@ -195,9 +197,12 @@ var dbStats = &dbStatsManager{
 // database gets an entry (pgstat_flush_pending_entries reports the database
 // too), and each flushed relation and function is attributed to it.
 func (m *dbStatsManager) noteFlush(dboid uint32, rels, funcs []uint32) {
-	if dboid == 0 {
-		return
-	}
+	// A connection to the default database carries database OID 0
+	// (catalog.NamespaceDBOid's convention). Leaving its objects
+	// unattributed wrote them to pg_stat/pgstat.stat under dboid 0, and
+	// after a restart pg_stat_have_stats('relation', <postgres oid>, …)
+	// no longer found them. M0149-0032c.
+	dboid = catalog.NamespaceDBOid(dboid)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.databases[dboid]; !ok {
@@ -236,7 +241,10 @@ func haveStats(kind string, dboid uint32, objid uint64) (bool, error) {
 		db, ok := dbStats.funcDB[uint32(objid)]
 		dbStats.mu.Unlock()
 		return !ok || db == dboid, nil
-	case "replslot", "subscription", "backend", "archiver", "bgwriter", "checkpointer", "io", "slru", "wal":
+	case "subscription":
+		_, ok := SubscriptionStatsFor(uint32(objid))
+		return ok && dboid == 0, nil
+	case "replslot", "backend", "archiver", "bgwriter", "checkpointer", "io", "slru", "wal":
 		return false, nil
 	}
 	return false, &ExecError{Code: "22023", Message: `invalid statistics kind: "` + kind + `"`}
@@ -322,9 +330,20 @@ func WritePgStatFile(dataDir string) {
 	}
 	dbStats.mu.Unlock()
 
+	// A standby's recovery-conflict counters (M0149-0031a) live in the
+	// database entry too; a database with counters has an entry.
+	confl := catalog.AllRecoveryConflictStats()
+	for dboid := range confl {
+		if _, ok := dbs[dboid]; !ok {
+			dbs[dboid] = time.Time{}
+		}
+	}
 	for dboid, reset := range dbs {
 		writeKey(pgstatKindDatabase, dboid, 0)
 		b := make([]byte, pgstatDBEntryLen)
+		for i, v := range confl[dboid] {
+			put(b, dbOffConflicts+8*i, v)
+		}
 		put(b, dbOffStatReset, timestampTz(reset))
 		w.Write(b)
 	}
@@ -355,6 +374,26 @@ func WritePgStatFile(dataDir string) {
 		w.Write(b)
 	}
 	funcStats.mu.Unlock()
+	subStats.mu.Lock()
+	for oid, st := range subStats.entries {
+		writeKey(pgstatKindSubscription, 0, uint64(oid))
+		w.Write(st.encode())
+	}
+	subStats.mu.Unlock()
+	// Replication slots are written by name ('N', kind, NameData, then
+	// PgStat_StatReplSlotEntry): to_serialized_name. M0149-0035a.
+	replSlotStats.mu.Lock()
+	for name, st := range replSlotStats.entries {
+		w.WriteByte(pgstatFileEntryName)
+		var kb [4]byte
+		le.PutUint32(kb[:], pgstatKindReplSlot)
+		w.Write(kb[:])
+		nd := make([]byte, pgstatNameDataLen)
+		copy(nd[:pgstatNameDataLen-1], name)
+		w.Write(nd)
+		w.Write(st.encode())
+	}
+	replSlotStats.mu.Unlock()
 	w.WriteByte(pgstatFileEntryEnd)
 
 	err = w.Flush()
@@ -418,11 +457,18 @@ func resetAllCumulativeStats() {
 	funcStats.mu.Lock()
 	funcStats.shared = make(map[uint32]*funcStatCounters)
 	funcStats.mu.Unlock()
+	subStats.mu.Lock()
+	subStats.entries = make(map[uint32]*SubscriptionStats)
+	subStats.mu.Unlock()
+	replSlotStats.mu.Lock()
+	replSlotStats.entries = make(map[string]*ReplSlotStats)
+	replSlotStats.mu.Unlock()
 	dbStats.mu.Lock()
 	dbStats.databases = make(map[uint32]time.Time)
 	dbStats.relDB = make(map[uint32]uint32)
 	dbStats.funcDB = make(map[uint32]uint32)
 	dbStats.mu.Unlock()
+	catalog.RestoreRecoveryConflictStats(nil)
 	restoredFixed.mu.Lock()
 	restoredFixed.checkpointer = nil
 	restoredFixed.wal = nil
@@ -484,7 +530,10 @@ func loadPgStatFile(data []byte) error {
 	}
 	rels := make(map[uint32]*relStatCounters)
 	funcs := make(map[uint32]*funcStatCounters)
+	subs := make(map[uint32]*SubscriptionStats)
+	slots := make(map[string]*ReplSlotStats)
 	dbs := make(map[uint32]time.Time)
+	confl := make(map[uint32]catalog.RecoveryConflictCounters)
 	relDB := make(map[uint32]uint32)
 	funcDB := make(map[uint32]uint32)
 	var ckpt *PgStatCheckpointer
@@ -555,6 +604,11 @@ func loadPgStatFile(data []byte) error {
 			switch kind {
 			case pgstatKindDatabase:
 				dbs[dboid] = fromTimestampTz(get(body, dbOffStatReset))
+				var cc catalog.RecoveryConflictCounters
+				for i := range cc {
+					cc[i] = get(body, dbOffConflicts+8*i)
+				}
+				confl[dboid] = cc
 			case pgstatKindRelation:
 				rels[uint32(objid)] = &relStatCounters{
 					numScans:       get(body, tabOffNumScans),
@@ -576,6 +630,8 @@ func loadPgStatFile(data []byte) error {
 					selfTime:  time.Duration(get(body, 16)) * time.Microsecond,
 				}
 				funcDB[uint32(objid)] = dboid
+			case pgstatKindSubscription:
+				subs[uint32(objid)] = decodeSubscriptionStats(body)
 			}
 		case pgstatFileEntryName:
 			// A replication slot entry: kind, NameData, then its data.
@@ -583,9 +639,15 @@ func loadPgStatFile(data []byte) error {
 			if err != nil || le.Uint32(kb) != pgstatKindReplSlot {
 				return errCorruptStatsFile
 			}
-			if _, err := take(pgstatNameDataLen + pgstatReplSlotEntryLen); err != nil {
+			body, err := take(pgstatNameDataLen + pgstatReplSlotEntryLen)
+			if err != nil {
 				return errCorruptStatsFile
 			}
+			name := body[:pgstatNameDataLen]
+			if i := indexZero(name); i >= 0 {
+				name = name[:i]
+			}
+			slots[string(name)] = decodeReplSlotStats(body[pgstatNameDataLen:])
 		case pgstatFileEntryEnd:
 			if len(r) != 0 {
 				return errCorruptStatsFile
@@ -596,11 +658,18 @@ func loadPgStatFile(data []byte) error {
 			funcStats.mu.Lock()
 			funcStats.shared = funcs
 			funcStats.mu.Unlock()
+			subStats.mu.Lock()
+			subStats.entries = subs
+			subStats.mu.Unlock()
+			replSlotStats.mu.Lock()
+			replSlotStats.entries = slots
+			replSlotStats.mu.Unlock()
 			dbStats.mu.Lock()
 			dbStats.databases = dbs
 			dbStats.relDB = relDB
 			dbStats.funcDB = funcDB
 			dbStats.mu.Unlock()
+			catalog.RestoreRecoveryConflictStats(confl)
 			restoredFixed.mu.Lock()
 			restoredFixed.checkpointer = ckpt
 			restoredFixed.wal = walc

@@ -64,7 +64,7 @@ func seedHeapTuplePG(t *testing.T, mgr *storage.Manager, rel storage.RelFileNode
 	if err != nil {
 		t.Fatal(err)
 	}
-	framed, err := EncodeHeapInsertPG(rel, blk, 1, raw, false)
+	framed, err := EncodeHeapInsertPG(rel, blk, 1, raw, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +339,7 @@ func TestApplyRecordReplaysPGHeapConfirm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	framed, err := EncodeHeapInsertPG(rel, 0, 1, raw, false)
+	framed, err := EncodeHeapInsertPG(rel, 0, 1, raw, true)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -18,6 +18,9 @@ import (
 func TestTypeUsagePrivilege(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	t.Cleanup(cleanup)
+	for _, r := range []string{"u1", "u2"} {
+		ctx.Catalog.RegisterRole(r)
+	}
 	for _, q := range []string{
 		"CREATE TYPE pt AS (a int, b text)",
 		"REVOKE USAGE ON TYPE pt FROM PUBLIC",

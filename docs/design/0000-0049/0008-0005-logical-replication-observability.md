@@ -1,5 +1,9 @@
 # 0008-0005 — Logical-replication observability (M0008)
 
+> **Updated by M0149\-0081a:** pg\_stat\_subscription now has a row for every subscription and PG's worker types, column
+> types and NULLs, and the server registers its workers. The text below describes the original view. See
+> [0149\-0081](../0100-0149/0149-0081-subscription-sync.md).
+
 Status: accepted (first slice)
 
 ## Goal

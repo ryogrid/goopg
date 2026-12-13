@@ -39,6 +39,11 @@ func (o *projectSetOp) Open(ctx *Context) error {
 	o.ctx = ctx
 	o.rows = nil
 	o.pos = 0
+	for _, c := range o.plan.UserSrfCols {
+		if err := checkRoutineExecute(ctx, c.Routine, c.Routine.Name); err != nil {
+			return err
+		}
+	}
 	if err := o.child.Open(ctx); err != nil {
 		return err
 	}
@@ -276,7 +281,9 @@ func (o *projectSetOp) openSelectSrfMode(ctx *Context) error {
 				vals   []Datum
 				srfErr error
 			)
-			if strings.EqualFold(usc.Routine.Language, "plpgsql") {
+			if strings.EqualFold(usc.Routine.Language, "internal") {
+				vals, srfErr = builtinSRFSetofValues(usc.Routine.Name, args, ctx)
+			} else if strings.EqualFold(usc.Routine.Language, "plpgsql") {
 				vals, srfErr = evalPLpgSQLFunctionSetof(usc.Routine, args, ctx, usc.FuncPos)
 			} else {
 				vals, srfErr = evalSQLFunctionSetof(usc.Routine, args, ctx, usc.FuncPos)
@@ -293,6 +300,24 @@ func (o *projectSetOp) openSelectSrfMode(ctx *Context) error {
 		// 3. Zip: emit maxLen rows, null-padding shorter series.
 		hasWrappers := len(o.plan.Wrappers) > 0
 		for step := 0; step < maxLen; step++ {
+			// ExecProjectSRF (nodeProjectSet.c) evaluates every non-SRF
+			// target entry once per OUTPUT row, so a volatile one such as a
+			// serial column's nextval() DEFAULT yields a fresh value on each
+			// row the SRF expands to (`INSERT … VALUES (DEFAULT,
+			// generate_series(1,3))` inserts ids 1..3). Row 0 reuses the
+			// evaluation above. M0149-0104.
+			if step > 0 {
+				for j, expr := range o.plan.OtherExprs {
+					if expr == nil {
+						continue
+					}
+					d, err := evalExpr(expr, childRow, ctx)
+					if err != nil {
+						return err
+					}
+					otherVals[j] = d
+				}
+			}
 			outRow := make(Row, n)
 			copy(outRow, otherVals)
 			// Eval row for nested-SRF wrappers: child row in [0:ChildWidth),

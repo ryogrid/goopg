@@ -1,0 +1,131 @@
+package postmaster
+
+import (
+	"context"
+
+	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/mmgr"
+)
+
+// cursorPortal is the open executor state of a DECLAREd cursor — PG's
+// Portal between PortalStart (DECLARE) and PortalDrop (CLOSE / end of
+// transaction). The plan stays open and each FETCH pulls only the rows it
+// needs (PortalRunFetch), so the cursor's scan state — its snapshot, its
+// position, the spill files of its tuplestores — lives as long as the cursor,
+// as in PG. Rows already pulled are kept in cursorEntry.Rows (the portal's
+// tuplestore), which is what backward FETCH and WHERE CURRENT OF read.
+// M0149-0031b.
+type cursorPortal struct {
+	op   executor.Operator
+	ectx *executor.Context
+	mctx *mmgr.Context
+	// cancel ends the context the plan was opened under.
+	cancel context.CancelFunc
+}
+
+// newCursorContext derives the cursor's executor context from the DECLARE
+// statement's. It is a copy, so the statements that follow in the same
+// transaction — which refresh their snapshot, command counter and query
+// cancellation per statement — do not change what the cursor sees: the
+// cursor keeps the DECLARE-time snapshot, as a portal keeps its own. Per-
+// statement resources the portal must own instead of the DECLARE statement
+// (spill files, sublink plans, the memory context) start fresh here and are
+// released by close.
+func newCursorContext(stmt *executor.Context, mctx *mmgr.Context) *executor.Context {
+	c := executor.NewPortalContext(stmt)
+	c.Mctx = mctx
+	return c
+}
+
+// close is PortalDrop: the plan, its sublink plans, its spill files and its
+// memory go.
+func (p *cursorPortal) close() {
+	if p == nil {
+		return
+	}
+	_ = p.op.Close()
+	p.ectx.CloseSubPlans()
+	p.ectx.ReleaseSpillFiles()
+	if p.mctx != nil {
+		p.mctx.Release()
+	}
+	if p.cancel != nil {
+		p.cancel()
+	}
+}
+
+// fillCursor pulls rows from the cursor's portal until it holds want rows
+// (want < 0: all of them), under ctx — the FETCH statement's context, so
+// cancelling the FETCH cancels the pull. The portal is closed once its plan
+// is exhausted or fails.
+//
+// Notices and warnings the pull raises go to stmt, the FETCH statement's
+// context, so they reach the client with the FETCH (nil: discarded).
+func fillCursor(ctx context.Context, stmt *executor.Context, cur *cursorEntry, want int) error {
+	p := cur.portal
+	if p == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p.ectx.Ctx = ctx
+	defer forwardPortalNotices(p.ectx, stmt)
+	for want < 0 || len(cur.Rows) < want {
+		slot, err := p.op.Next()
+		if err == executor.EOF {
+			p.close()
+			cur.portal = nil
+			return nil
+		}
+		if err != nil {
+			p.close()
+			cur.portal = nil
+			return err
+		}
+		appendCursorRow(cur, slot)
+	}
+	return nil
+}
+
+// forwardPortalNotices moves the notices a portal pull raised to the
+// statement that ran it.
+func forwardPortalNotices(portal, stmt *executor.Context) {
+	if stmt != nil {
+		stmt.Notices = append(stmt.Notices, portal.Notices...)
+		stmt.NoticesWithDetail = append(stmt.NoticesWithDetail, portal.NoticesWithDetail...)
+		stmt.Warnings = append(stmt.Warnings, portal.Warnings...)
+	}
+	portal.Notices, portal.NoticesWithDetail, portal.Warnings = nil, nil, nil
+}
+
+// appendCursorRow adds one row, and its self-tid for WHERE CURRENT OF
+// (M0134-0074), to the cursor's buffer.
+func appendCursorRow(cur *cursorEntry, slot executor.TupleSlot) {
+	if slot == nil {
+		return
+	}
+	row := slot.Row()
+	cloned := make(executor.Row, len(row))
+	copy(cloned, row)
+	cur.Rows = append(cur.Rows, cloned)
+	// A zero tid is stored when the slot does not carry one (synthesized
+	// rows) — CURRENT OF on such a row is a pre-existing gap.
+	tid := storage.ItemPointer{}
+	if block, off, ok := slot.TID(); ok {
+		tid.Block = storage.BlockNumber(block)
+		tid.Offset = off
+	}
+	cur.TIDs = append(cur.TIDs, tid)
+}
+
+// closeCursorPortals drops the portals of the given cursors.
+func closeCursorPortals(entries []*cursorEntry) {
+	for _, e := range entries {
+		if e.portal != nil {
+			e.portal.close()
+			e.portal = nil
+		}
+	}
+}

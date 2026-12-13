@@ -20,6 +20,8 @@
 package xlog
 
 import (
+	"encoding/binary"
+
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -36,6 +38,14 @@ func Classify(d *Decoder, r Record) error {
 	if d == nil {
 		return nil
 	}
+	if err := classify(d, r); err != nil {
+		return err
+	}
+	// A stream callback run from ApplyChange / ApplyAbort. M0149-0063a.
+	return d.takeStreamErr()
+}
+
+func classify(d *Decoder, r Record) error {
 	if len(r.Payload) == 0 {
 		// PG-format records (a block ref is present, so parseXLogRecordData
 		// leaves Payload nil) dispatch on the decoded XLog header. HeapInsert is
@@ -136,7 +146,7 @@ func Classify(d *Decoder, r Record) error {
 		if err != nil {
 			return err
 		}
-		return d.ApplyCommit(xid, r.EndLSN)
+		return d.ApplyCommitAt(xid, r.StartLSN, r.EndLSN)
 	case RecordKindXactAbort:
 		xid, err := DecodeXactMarker(r.Payload)
 		if err != nil {
@@ -161,27 +171,62 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		return nil
 	}
 	h := r.XLog.Header
+	if r.XLog.TopLevelXID != 0 {
+		// The first record of a subtransaction names its top-level xid
+		// (DecodeXLogRecord's XLR_BLOCK_ID_TOPLEVEL_XID →
+		// ReorderBufferAssignChild). M0149-0064.
+		d.AssignChild(storage.TransactionID(r.XLog.TopLevelXID), storage.TransactionID(h.XID))
+	}
 	if h.Rmid == RmgrXact {
 		// A6: PG xl_xact_commit / xl_xact_abort carry the xid in the header
 		// (xl_xid) and no block ref. Drive the reorder buffer by xact boundary.
 		switch h.Info & xlogXactOpMask {
 		case xlogXactCommit:
-			return d.ApplyCommit(storage.TransactionID(h.XID), r.EndLSN)
-		case xlogXactAbort:
-			d.ApplyAbort(storage.TransactionID(h.XID))
-		case xlogXactCommitPrepared, xlogXactAbortPrepared:
-			// Without two-phase decoding, a prepared transaction is decoded
-			// when it is finished (DecodeCommit / DecodeAbort with the
-			// xl_xact_twophase xid); its PREPARE record decodes nothing.
-			// M0149-0015a.
+			// The committed subtransactions' changes commit with it
+			// (DecodeCommit → ReorderBufferCommitChild). M0149-0064.
 			p, err := ParseXactRecord(h.Info, r.XLog.MainData)
 			if err != nil {
 				return err
 			}
-			if h.Info&xlogXactOpMask == xlogXactCommitPrepared {
-				return d.ApplyCommit(storage.TransactionID(p.TwophaseXid), r.EndLSN)
+			return d.ApplyCommitSubxactsAt(storage.TransactionID(h.XID), xidList(p.Subxacts), r.StartLSN, r.EndLSN, r.XLog.RecordOrigin)
+		case xlogXactAbort:
+			// xl_xid is a subtransaction for ROLLBACK TO SAVEPOINT's
+			// record; its subxacts are the children aborted with it.
+			p, err := ParseXactRecord(h.Info, r.XLog.MainData)
+			if err != nil {
+				return err
 			}
-			d.ApplyAbort(storage.TransactionID(p.TwophaseXid))
+			return d.ApplyAbortSubxactsAt(storage.TransactionID(h.XID), xidList(p.Subxacts), r.EndLSN)
+		case xlogXactPrepare:
+			// DecodePrepare: with two-phase decoding the transaction goes
+			// out here (twophase_decode.go); otherwise it decodes nothing
+			// until it is finished. M0149-0068a.
+			st, err := ParseTwoPhaseState(r.XLog.MainData)
+			if err != nil {
+				if !d.twoPhase {
+					return nil // the PREPARE decodes nothing without two-phase
+				}
+				return err
+			}
+			xid := storage.TransactionID(h.XID)
+			if st.XID != 0 {
+				xid = st.XID
+			}
+			return d.ApplyPrepareAt(xid, st.Subxacts, st.GID, r.StartLSN, r.EndLSN, st.PreparedAt)
+		case xlogXactCommitPrepared, xlogXactAbortPrepared:
+			// Without two-phase decoding, a prepared transaction is decoded
+			// when it is finished (DecodeCommit / DecodeAbort with the
+			// xl_xact_twophase xid). M0149-0015a. With it, the finish is a
+			// commit_prepared / rollback_prepared. M0149-0068a.
+			p, err := ParseXactRecord(h.Info, r.XLog.MainData)
+			if err != nil {
+				return err
+			}
+			xactTime := xactRecordTime(r.XLog.MainData)
+			if h.Info&xlogXactOpMask == xlogXactCommitPrepared {
+				return d.ApplyCommitPreparedAt(storage.TransactionID(p.TwophaseXid), xidList(p.Subxacts), r.StartLSN, r.EndLSN, xactTime)
+			}
+			return d.ApplyRollbackPreparedAt(storage.TransactionID(p.TwophaseXid), xidList(p.Subxacts), r.EndLSN, xactTime)
 		}
 		return nil
 	}
@@ -195,6 +240,15 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 	if h.Rmid != RmgrHeap {
 		return nil
 	}
+	if h.Info&xlogHeapOpMask == xlogHeapTruncate {
+		// No block reference: the relids are in the main data.
+		t, err := DecodeHeapTruncate(r.XLog.MainData)
+		if err != nil {
+			return err
+		}
+		d.applyHeapTruncate(storage.TransactionID(h.XID), r.EndLSN, t)
+		return nil
+	}
 	block, ok := xlogBlockRefByID(r.XLog, 0)
 	if !ok {
 		return nil
@@ -204,6 +258,12 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		offnum, err := decodeXLogHeapInsertMainData(r.XLog.MainData)
 		if err != nil {
 			return err
+		}
+		// DecodeInsert: an insert without XLH_INSERT_CONTAINS_NEW_TUPLE
+		// (HEAP_INSERT_NO_LOGICAL — a table rewrite) is not a change.
+		// M0149-0061l.
+		if xlogHeapInsertFlags(r.XLog.MainData)&xlhInsertContainsNewTuple == 0 {
+			return nil
 		}
 		xid := storage.TransactionID(h.XID)
 		tuple, err := decodeXLogHeapInsertTuple(block, xid, offnum)
@@ -242,7 +302,7 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 			OldTuple: oldTuple,
 		})
 	case xlogHeapHotUpdate:
-		_, oldOffnum, _, _, _, newOffnum, err := decodeXLogHeapUpdateMainData(r.XLog.MainData)
+		_, oldOffnum, _, flags, _, newOffnum, err := decodeXLogHeapUpdateMainData(r.XLog.MainData)
 		if err != nil {
 			return err
 		}
@@ -251,6 +311,17 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		if err != nil {
 			return err
 		}
+		// DecodeUpdate: XLH_UPDATE_CONTAINS_OLD (REPLICA IDENTITY FULL, or a
+		// changed key) puts the old tuple after xl_heap_update in main data.
+		// Without it — DEFAULT identity, key unchanged — OldTuple stays
+		// empty and the subscriber keys the row by the new tuple.
+		var oldTuple []byte
+		if flags&(xlhUpdateContainsOldTuple|xlhUpdateContainsOldKey) != 0 && len(r.XLog.MainData) > sizeOfXLogHeapUpdateData {
+			oldTuple, err = reconstructMarshaledTupleFromHeader(r.XLog.MainData[sizeOfXLogHeapUpdateData:])
+			if err != nil {
+				return err
+			}
+		}
 		d.ApplyChange(xid, Change{
 			Kind:     ChangeUpdate,
 			LSN:      r.EndLSN,
@@ -258,8 +329,7 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 			Block:    block.Block,
 			LineSlot: oldOffnum,
 			NewTuple: tuple,
-			// OldTuple empty — HOT update under REPLICA IDENTITY DEFAULT, matching
-			// the native RecordKindHeapHotUpdate classifier path.
+			OldTuple: oldTuple,
 		})
 	}
 	return nil
@@ -281,4 +351,25 @@ func xminFromTuple(tuple []byte) (storage.TransactionID, bool) {
 
 func uint32FromLE(b []byte) uint32 {
 	return uint32(b[0]) | uint32(b[1])<<8 | uint32(b[2])<<16 | uint32(b[3])<<24
+}
+
+// xidList converts a record's raw xid array.
+func xidList(in []uint32) []storage.TransactionID {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]storage.TransactionID, len(in))
+	for i, x := range in {
+		out[i] = storage.TransactionID(x)
+	}
+	return out
+}
+
+// xactRecordTime is an xl_xact_commit / xl_xact_abort record's xact_time,
+// its first field (TimestampTz).
+func xactRecordTime(mainData []byte) int64 {
+	if len(mainData) < 8 {
+		return 0
+	}
+	return int64(binary.LittleEndian.Uint64(mainData[:8]))
 }

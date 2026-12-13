@@ -3,6 +3,9 @@ package postmaster
 import (
 	"context"
 	"sync"
+	"sync/atomic"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // cancelEntry holds per-connection cancel state: a fixed secretKey
@@ -17,6 +20,22 @@ type cancelEntry struct {
 	// — the engine behind pg_terminate_backend(pid) for a peer backend. nil
 	// until set by the backend goroutine. M0118-0009.
 	terminate context.CancelFunc
+	// conflictReason is the hot-standby recovery conflict the startup
+	// process terminated this backend for (a catalog.RecoveryConflictReason;
+	// 0 = none) — PG's RecoveryConflictPendingReasons. M0149-0031a.
+	conflictReason atomic.Int32
+	// procNum and dbName identify the backend for recovery-conflict
+	// resolution: its proc slot (snapshot xmin) and database. Set once at
+	// connection start (setBackend). M0149-0031a.
+	procNum int32
+	dbName  string
+}
+
+// setBackend records the backend's proc slot and database.
+func (e *cancelEntry) setBackend(procNum int32, dbName string) {
+	e.mu.Lock()
+	e.procNum, e.dbName = procNum, dbName
+	e.mu.Unlock()
 }
 
 // setTerminate installs fn as the connection-termination function (the
@@ -151,4 +170,57 @@ func (r *backendCancelRegistry) cancelByPID(pid uint32) bool {
 	}
 	e.cancelNoSecret()
 	return true
+}
+
+// has reports whether a backend with pid is registered.
+func (r *backendCancelRegistry) has(pid uint32) bool {
+	r.mu.Lock()
+	_, ok := r.entries[pid]
+	r.mu.Unlock()
+	return ok
+}
+
+// signalRecoveryConflict is SendProcSignal with a PROCSIG_RECOVERY_CONFLICT_*
+// reason for a backend that must go: the reason is recorded first, then the
+// connection is terminated, so the backend's FATAL names the conflict.
+// Returns false when pid is not registered. M0149-0031a.
+func (r *backendCancelRegistry) signalRecoveryConflict(pid uint32, reason catalog.RecoveryConflictReason) bool {
+	r.mu.Lock()
+	e, ok := r.entries[pid]
+	r.mu.Unlock()
+	if !ok {
+		return false
+	}
+	e.conflictReason.CompareAndSwap(0, int32(reason))
+	e.mu.Lock()
+	fn := e.terminate
+	e.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return true
+}
+
+// backendsAt returns the pids of the backends occupying procNums whose
+// database is dbName ("" = any database).
+func (r *backendCancelRegistry) backendsAt(procNums []int32, dbName string) []uint32 {
+	if len(procNums) == 0 {
+		return nil
+	}
+	want := make(map[int32]bool, len(procNums))
+	for _, p := range procNums {
+		want[p] = true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []uint32
+	for pid, e := range r.entries {
+		e.mu.Lock()
+		match := want[e.procNum] && e.procNum != 0 && (dbName == "" || e.dbName == dbName)
+		e.mu.Unlock()
+		if match {
+			out = append(out, pid)
+		}
+	}
+	return out
 }

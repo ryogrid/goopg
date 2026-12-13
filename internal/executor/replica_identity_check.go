@@ -23,6 +23,13 @@ func checkCmdReplicaIdentity(ctx *Context, tbl *catalog.Table, isUpdate bool) er
 	if ctx.PubSub == nil || tbl == nil || len(tbl.PartitionKey) > 0 {
 		return nil
 	}
+	// RelationBuildPublicationDesc: a relation that is not publishable
+	// (is_publishable_relation — a temporary or unlogged table, a system
+	// catalog, ...) is in no publication, even FOR ALL TABLES, so it needs no
+	// replica identity (100_bugs.pl). M0149-0073a.
+	if !catalog.IsPublishableTable(tbl) {
+		return nil
+	}
 	pubs := ctx.PubSub.PublicationsForDBOid(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if len(pubs) == 0 {
 		return nil

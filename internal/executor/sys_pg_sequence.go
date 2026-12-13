@@ -199,7 +199,7 @@ func dropSequenceCatalogHeapRow(ctx *Context, name string, dbOid uint32) {
 	}
 	slot.Lock()
 	ht, herr := storage.PageGetHeapTuple(slot.Page(), e.tid.Offset)
-	if herr != nil || ht.Header.Xmax != storage.InvalidTransactionID {
+	if herr != nil || catalogTupleDeleted(ctx, ht.Header) {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 		seqHeapTIDs.Delete(key)
@@ -330,9 +330,10 @@ func writeSequenceForkAndLog(ctx *Context, name string, dbOid uint32, fork stora
 	slot.Lock()
 	copy(slot.Page(), pageBytes)
 	// The XLOG_SEQ_LOG record fully covers the change (seq_redo rebuilds the
-	// page from the logged tuple), so the dirty mark rides the record — no
-	// separate FPI needed.
-	_ = ctx.Pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
+	// page from the logged tuple; its block is REGBUF_WILL_INIT), so it never
+	// takes a full-page image and is never replaced by one: a standby must
+	// replay the record itself to refresh its sequence state.
+	_ = ctx.Pool.MarkDirtyWillInitRecord(slot, func() (storage.LSN, error) {
 		framed, ferr := xlog.EncodeSeqLogPG(rel, tupleBytes)
 		if ferr != nil {
 			return 0, ferr

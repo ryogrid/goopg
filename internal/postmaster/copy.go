@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
@@ -38,6 +39,16 @@ type copyInState struct {
 	// onDone saves the COPY's session state (sequence currval/lastval) back
 	// to the connection once the CopyIn stream ends, however it ends.
 	onDone func()
+	// onSuccess, when set, runs when the COPY succeeds, before its
+	// ReadyForQuery (log_statement_stats).
+	onSuccess func()
+}
+
+// succeeded runs onSuccess.
+func (st *copyInState) succeeded() {
+	if st.onSuccess != nil {
+		st.onSuccess()
+	}
 }
 
 // commitCopyTx commits tx through mgr, honoring the session-effective
@@ -79,6 +90,13 @@ func (s *Server) handleQueryOrCopy(ctx context.Context, r *libpq.FrameReader, w 
 	// configured. The planner does its own SQLSTATE-aligned errors
 	// (42P01, 42703, 42601, 0A000); the wire layer just forwards
 	// them.
+	// exec_simple_query logs a COPY like any other statement
+	// (log_statement), including one a logical-replication walsender's
+	// table sync runs (tablesync's copy_table).
+	stmtStart := time.Now()
+	wasLogged := s.logStatement("simple", strings.TrimSpace(q), sess, connTx)
+	defer s.logDuration(stmtStart, wasLogged, "simple", strings.TrimSpace(q), sess, connTx)
+
 	if s.cfg.hasStorage() {
 		st, err := s.dispatchCopyViaExecutor(ctx, w, matchable, connTx, sess)
 		if err != nil {
@@ -203,6 +221,10 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	}
 	ectx := executor.NewContext()
 	ectx.Ctx = ctx
+	// COPY FROM is refused on a standby (checkCopyFromReadOnly). M0149-0009a.
+	if s.cfg.IsStandby != nil {
+		ectx.IsStandby = s.cfg.IsStandby()
+	}
 	ectx.Pool = s.cfg.Pool
 	ectx.Catalog = s.cfg.Catalog
 	ectx.TxnMgr = s.cfg.TxnMgr
@@ -236,9 +258,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	// SET SESSION AUTHORIZATION state that plain SELECT already honoured.
 	saveSeqState := func() {}
 	if connTx != nil {
-		ectx.SessionUser = connTx.SessionUser
-		ectx.NonSuperuserRole = connTx.NonSuperuserRole
-		ectx.SetRoleIsActive = connTx.SetRoleIsActive
+		connTx.syncRoleTo(ectx)
 		// Per-connection sequence state, as dispatch wires it for every
 		// other statement: a COPY FROM filling an omitted column with
 		// `DEFAULT nextval(...)` sets currval/lastval for the session, as in
@@ -698,6 +718,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 					if cerr := w.WriteCommandComplete(fmt.Sprintf("COPY %d", rows)); cerr != nil {
 						return true, cerr
 					}
+					st.succeeded()
 					if cerr := w.ReadyForQuery(); cerr != nil {
 						return true, cerr
 					}
@@ -782,6 +803,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 			if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", rows)); err != nil {
 				return true, err
 			}
+			st.succeeded()
 			if err := w.ReadyForQuery(); err != nil {
 				return true, err
 			}
@@ -794,6 +816,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 		if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", st.rows)); err != nil {
 			return true, err
 		}
+		st.succeeded()
 		if err := w.ReadyForQuery(); err != nil {
 			return true, err
 		}

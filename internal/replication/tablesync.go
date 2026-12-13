@@ -44,6 +44,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -63,17 +65,43 @@ type LineWriter interface {
 
 // TableSyncConfig bundles the inputs to RunTableSync. The caller
 // owns the connection (Reader/Writer); RunTableSync neither dials
-// nor closes it. PubSub and SubName/RelOID drive the catalog state
+// nor closes it. PubSub and SubOID/RelOID drive the catalog state
 // machine; Relname is the qualified name interpolated into the
 // COPY query.
 type TableSyncConfig struct {
 	PubSub  *catalog.PubSub
-	SubName string
+	SubOID  uint32
+	SubName string // for log messages
 	RelOID  uint32
 	Relname string
-	From    LineWriter
-	Reader  *libpq.FrameReader
-	Writer  *libpq.FrameWriter
+	// Columns are the publisher's replicated column names
+	// (fetch_remote_table_info); copy_table asks for exactly those, so a
+	// subscriber table with extra local columns fills them with its own
+	// defaults. Empty copies every column. M0149-0044a.
+	Columns []string
+	// CopySelect is copy_table's COPY (SELECT cols FROM rel) form, used
+	// when a published column is generated (gencol_published).
+	CopySelect bool
+	// Quals are the publications' row filters (FetchRemoteRowFilters); the
+	// COPY keeps rows matching any of them. Ordinary marks an ordinary
+	// remote table (relkind 'r'), copied with FROM ONLY. M0149-0059a.
+	Quals    []string
+	Ordinary bool
+	// CaptureSyncLSN copies inside a REPEATABLE READ transaction and
+	// records its pg_current_wal_lsn() as the SYNCDONE LSN (M0149-0061b).
+	CaptureSyncLSN bool
+	// Binary is copy_table's binary format (the subscription's binary
+	// option): COPY ... TO STDOUT WITH (FORMAT binary), the stream pushed
+	// through the writer's PushBinaryData.
+	Binary bool
+	// Commit, when set, commits the copied rows; RunTableSync calls it
+	// before advancing the rel to 's', so a reader that sees the table
+	// synchronized also sees its data (PG's table sync commits the copy
+	// before UpdateSubscriptionRelState).
+	Commit func() error
+	From   LineWriter
+	Reader *libpq.FrameReader
+	Writer *libpq.FrameWriter
 
 	// Stat is the optional pg_stat_subscription handle for this
 	// tablesync worker. When non-nil, RunTableSync stamps every
@@ -118,7 +146,7 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 	// Idempotent seed: if the (sub, rel) row already exists, leave
 	// its state alone — a previous attempt may have advanced it to
 	// 'd' before crashing. ErrSubscriptionRelExists is fine.
-	if _, err := cfg.PubSub.AddSubscriptionRel(cfg.SubName, cfg.RelOID); err != nil &&
+	if _, err := cfg.PubSub.AddSubscriptionRel(cfg.SubOID, cfg.RelOID); err != nil &&
 		!errors.Is(err, catalog.ErrSubscriptionRelExists) {
 		return 0, fmt.Errorf("tablesync: seed subscription_rel: %w", err)
 	}
@@ -133,7 +161,53 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 	// quotes for the schema and table parts so a name with a dot
 	// inside still parses; the upstream tablesync uses the same
 	// dotted form.
+	// The sync LSN (M0149-0061b): PG's tablesync worker copies inside the
+	// snapshot of its own replication slot and records the slot's
+	// consistent point as the SYNCDONE statelsn, so the apply worker skips
+	// exactly the changes the copy holds. goopg copies in a REPEATABLE READ
+	// transaction whose first statement reads pg_current_wal_lsn(): the
+	// snapshot and the LSN are taken by the same statement.
+	var syncLSN uint64
+	if cfg.CaptureSyncLSN {
+		if _, err := queryRowsOn(cfg.Reader, cfg.Writer, "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ"); err != nil {
+			return 0, fmt.Errorf("tablesync: begin: %w", err)
+		}
+		rows, err := queryRowsOn(cfg.Reader, cfg.Writer, "SELECT pg_catalog.pg_current_wal_lsn()")
+		if err != nil {
+			return 0, fmt.Errorf("tablesync: read sync LSN: %w", err)
+		}
+		if len(rows) == 1 && len(rows[0]) == 1 && rows[0][0] != nil {
+			syncLSN, err = parseLSN(string(rows[0][0]))
+			if err != nil {
+				return 0, fmt.Errorf("tablesync: parse sync LSN %q: %w", rows[0][0], err)
+			}
+		}
+	}
 	sql := fmt.Sprintf("COPY %s TO STDOUT", cfg.Relname)
+	if len(cfg.Columns) > 0 {
+		quoted := make([]string, len(cfg.Columns))
+		for i, c := range cfg.Columns {
+			quoted[i] = quoteIdentifier(c)
+		}
+		sql = fmt.Sprintf("COPY %s (%s) TO STDOUT", cfg.Relname, strings.Join(quoted, ", "))
+		if cfg.CopySelect || len(cfg.Quals) > 0 {
+			// copy_table: COPY (SELECT cols FROM [ONLY] rel [WHERE q1 OR
+			// q2 …]) — ONLY for an ordinary table, so an inheritance
+			// child is copied on its own; the row filters are OR'ed.
+			only := ""
+			if cfg.Ordinary {
+				only = "ONLY "
+			}
+			where := ""
+			if len(cfg.Quals) > 0 {
+				where = " WHERE " + strings.Join(cfg.Quals, " OR ")
+			}
+			sql = fmt.Sprintf("COPY (SELECT %s FROM %s%s%s) TO STDOUT", strings.Join(quoted, ", "), only, cfg.Relname, where)
+		}
+	}
+	if cfg.Binary {
+		sql += " WITH (FORMAT binary)"
+	}
 	if err := cfg.Writer.WriteQuery(sql); err != nil {
 		return 0, fmt.Errorf("tablesync: write Query: %w", err)
 	}
@@ -165,8 +239,8 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 	// Move i → d now that the publisher has agreed to stream.
 	// This transition is allowed and a no-op if we're already at d
 	// (the validity map has d → d).
-	prev, _ := cfg.PubSub.LookupSubscriptionRel(cfg.SubName, cfg.RelOID)
-	if _, err := cfg.PubSub.AdvanceSubscriptionRel(cfg.SubName, cfg.RelOID,
+	prev, _ := cfg.PubSub.LookupSubscriptionRel(cfg.SubOID, cfg.RelOID)
+	if _, err := cfg.PubSub.AdvanceSubscriptionRel(cfg.SubOID, cfg.RelOID,
 		catalog.SubRelStateDataCopy, 0); err != nil {
 		return 0, fmt.Errorf("tablesync: advance to d: %w", err)
 	}
@@ -189,7 +263,17 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 			if cfg.Stat != nil {
 				cfg.Stat.MarkMessage(time.Now(), 0)
 			}
-			if err := pushCopyDataLines(cfg.From, f.Payload); err != nil {
+			if cfg.Binary {
+				bw, ok := cfg.From.(interface {
+					PushBinaryData([]byte) (bool, error)
+				})
+				if !ok {
+					return cfg.From.RowsInserted(), errors.New("tablesync: writer takes no binary COPY data")
+				}
+				if _, err := bw.PushBinaryData(f.Payload); err != nil {
+					return cfg.From.RowsInserted(), fmt.Errorf("tablesync: apply row: %w", err)
+				}
+			} else if err := pushCopyDataLines(cfg.From, f.Payload); err != nil {
 				return cfg.From.RowsInserted(), fmt.Errorf("tablesync: apply row: %w", err)
 			}
 		case libpq.MsgCopyDone:
@@ -210,8 +294,18 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 			if err := drainCopyTrailer(cfg.Reader); err != nil {
 				return cfg.From.RowsInserted(), fmt.Errorf("tablesync: drain trailer: %w", err)
 			}
-			if _, err := cfg.PubSub.AdvanceSubscriptionRel(cfg.SubName, cfg.RelOID,
-				catalog.SubRelStateSyncDone, 0); err != nil {
+			if cfg.CaptureSyncLSN {
+				if _, err := queryRowsOn(cfg.Reader, cfg.Writer, "COMMIT"); err != nil {
+					return cfg.From.RowsInserted(), fmt.Errorf("tablesync: end copy transaction: %w", err)
+				}
+			}
+			if cfg.Commit != nil {
+				if err := cfg.Commit(); err != nil {
+					return cfg.From.RowsInserted(), fmt.Errorf("tablesync: commit: %w", err)
+				}
+			}
+			if _, err := cfg.PubSub.AdvanceSubscriptionRel(cfg.SubOID, cfg.RelOID,
+				catalog.SubRelStateSyncDone, syncLSN); err != nil {
 				return cfg.From.RowsInserted(), fmt.Errorf("tablesync: advance to s: %w", err)
 			}
 			logger.Info("logical tablesync: state change",
@@ -333,4 +427,144 @@ func errFromErrorResponse(payload []byte, ctx string) error {
 		msg = "publisher returned ErrorResponse"
 	}
 	return fmt.Errorf("%s: [%s] %s", ctx, code, msg)
+}
+
+// quoteIdentifier is quote_identifier: double-quoted, embedded quotes
+// doubled.
+// FetchRemoteRowFilters is fetch_remote_table_info's row-filter half: the
+// distinct pg_get_expr(qual) of relname across the subscription's
+// publications. Several are OR'ed by the COPY; a NULL one (a publication
+// without a filter, FOR ALL TABLES or TABLES IN SCHEMA) means the whole
+// table is copied, reported as nil. M0149-0059a.
+func FetchRemoteRowFilters(rd *libpq.FrameReader, wr *libpq.FrameWriter, relname string, pubs []string) ([]string, error) {
+	if len(pubs) == 0 {
+		return nil, nil
+	}
+	names := make([]string, len(pubs))
+	for i, p := range pubs {
+		names[i] = quotePublicationLiteral(p)
+	}
+	relLit := quotePublicationLiteral(relname) + "::pg_catalog.regclass"
+	rows, err := queryRowsOn(rd, wr, "SELECT DISTINCT pg_get_expr(gpt.qual, gpt.relid)"+
+		"  FROM pg_publication p,"+
+		"  LATERAL pg_get_publication_tables(p.pubname) gpt"+
+		" WHERE gpt.relid = "+relLit+
+		"   AND p.pubname IN ( "+strings.Join(names, ", ")+" )")
+	if err != nil {
+		return nil, err
+	}
+	var quals []string
+	for _, row := range rows {
+		if len(row) == 0 || row[0] == nil {
+			return nil, nil
+		}
+		quals = append(quals, string(row[0]))
+	}
+	return quals, nil
+}
+
+func quoteIdentifier(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
+// FetchRemoteColumns is fetch_remote_table_info's column half (tablesync.c,
+// a PG 18 publisher): the publication column set comes from
+// pg_get_publication_tables' attrs over the subscription's publications
+// (NULL when every column is published), then the publisher's live columns
+// of relname in attnum order, kept when the set includes them. Generated
+// columns are no longer filtered by attgenerated — attrs already leaves out
+// the ones not published. gencolPublished reports whether a generated
+// column is among them, which makes copy_table use COPY (SELECT …) — as
+// does a remote relation that is not an ordinary table (relkind 'p').
+// pubs empty skips the column-list query. M0149-0044a, M0149-0048c.
+func FetchRemoteColumns(rd *libpq.FrameReader, wr *libpq.FrameWriter, relname string, pubs []string) (cols []string, gencolPublished bool, err error) {
+	info, err := FetchRemoteTableInfo(rd, wr, relname, pubs)
+	if err != nil {
+		return nil, false, err
+	}
+	return info.Columns, info.GencolPublished || info.RelKind != "r", nil
+}
+
+// RemoteTableInfo is fetch_remote_table_info's result: the replicated
+// columns, whether a generated column is among them, and the remote relkind.
+type RemoteTableInfo struct {
+	Columns         []string
+	GencolPublished bool
+	RelKind         string
+}
+
+// FetchRemoteTableInfo is FetchRemoteColumns with the relkind kept apart
+// (copy_table needs it for COPY (SELECT … FROM ONLY rel)). M0149-0059a.
+func FetchRemoteTableInfo(rd *libpq.FrameReader, wr *libpq.FrameWriter, relname string, pubs []string) (RemoteTableInfo, error) {
+	cols, gencolPublished, kind, err := fetchRemoteColumnsKind(rd, wr, relname, pubs)
+	return RemoteTableInfo{Columns: cols, GencolPublished: gencolPublished, RelKind: kind}, err
+}
+
+func fetchRemoteColumnsKind(rd *libpq.FrameReader, wr *libpq.FrameWriter, relname string, pubs []string) (cols []string, gencolPublished bool, relkind string, err error) {
+	relLit := quotePublicationLiteral(relname) + "::pg_catalog.regclass"
+	var included map[int]bool
+	if len(pubs) > 0 {
+		names := make([]string, len(pubs))
+		for i, p := range pubs {
+			names[i] = quotePublicationLiteral(p)
+		}
+		rows, err := queryRowsOn(rd, wr, "SELECT DISTINCT"+
+			"  (CASE WHEN (array_length(gpt.attrs, 1) = c.relnatts)"+
+			"   THEN NULL ELSE gpt.attrs END)"+
+			"  FROM pg_publication p,"+
+			"  LATERAL pg_get_publication_tables(p.pubname) gpt,"+
+			"  pg_class c"+
+			" WHERE gpt.relid = "+relLit+" AND c.oid = gpt.relid"+
+			"   AND p.pubname IN ( "+strings.Join(names, ", ")+" )")
+		if err != nil {
+			return nil, false, "", err
+		}
+		if len(rows) > 1 {
+			return nil, false, "", fmt.Errorf("cannot use different column lists for table %q in different publications", relname)
+		}
+		if len(rows) == 1 && len(rows[0]) > 0 && rows[0][0] != nil {
+			included = map[int]bool{}
+			for _, f := range strings.Fields(string(rows[0][0])) {
+				if n, perr := strconv.Atoi(f); perr == nil {
+					included[n] = true
+				}
+			}
+		}
+	}
+	rows, err := queryRowsOn(rd, wr, "SELECT a.attnum, a.attname, a.attgenerated != ''"+
+		" FROM pg_catalog.pg_attribute a"+
+		" WHERE a.attnum > 0::pg_catalog.int2 AND NOT a.attisdropped"+
+		" AND a.attrelid = "+relLit+" ORDER BY a.attnum")
+	if err != nil {
+		return nil, false, "", err
+	}
+	cols = make([]string, 0, len(rows))
+	for _, row := range rows {
+		if len(row) < 3 || row[0] == nil || row[1] == nil {
+			continue
+		}
+		if included != nil {
+			n, perr := strconv.Atoi(string(row[0]))
+			if perr != nil || !included[n] {
+				continue
+			}
+		}
+		cols = append(cols, string(row[1]))
+		if string(row[2]) == "t" {
+			gencolPublished = true
+		}
+	}
+	// fetch_remote_table_info's relkind: copy_table uses COPY rel (cols)
+	// only for an ordinary table; a partitioned one (published with
+	// publish_via_partition_root) is copied with COPY (SELECT cols FROM
+	// rel), which reads its partitions. M0149-0057b.
+	kind, err := queryRowsOn(rd, wr, "SELECT c.relkind FROM pg_catalog.pg_class c WHERE c.oid = "+relLit)
+	if err != nil {
+		return nil, false, "", err
+	}
+	relkind = "r"
+	if len(kind) == 1 && len(kind[0]) > 0 && kind[0][0] != nil {
+		relkind = string(kind[0][0])
+	}
+	return cols, gencolPublished, relkind, nil
 }

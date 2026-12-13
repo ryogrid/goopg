@@ -313,6 +313,10 @@ type Writer struct {
 	// re-poll.
 	subMu       sync.Mutex
 	subscribers map[chan<- struct{}]struct{}
+	// flushSubscribers are woken when FlushedLSN advances, not on append:
+	// readers that stop at the flush position (logical walsenders).
+	// Guarded by subMu. M0149-0080b.
+	flushSubscribers map[chan<- struct{}]struct{}
 
 	// memRing is shared with state.memRing (one allocation,
 	// two pointers). Exposed via MemRing() so the iterator
@@ -418,6 +422,11 @@ type Writer struct {
 type state struct {
 	cfg Config
 
+	// lastRemovedSeg is the newest segment number removed or recycled since
+	// startup (0 = none): XLogCtl->lastRemovedSegNo, which
+	// UpdateLastRemovedPtr sets before each file goes (xlog.c).
+	lastRemovedSeg atomic.Uint64
+
 	writePos   int64
 	writeLSN   uint64
 	flushedLSN uint64
@@ -465,6 +474,10 @@ type state struct {
 	// append to wake subscribers (RecordIterators, walsender
 	// goroutines). Non-blocking by contract.
 	onAppend func()
+
+	// onFlush, when non-nil, is invoked after flushedLSNMirror is stored, to
+	// wake the readers that stop at the flush position. Non-blocking.
+	onFlush func()
 
 	files map[uint64]*os.File
 	dirty map[uint64]bool
@@ -617,6 +630,7 @@ func NewWriter(cfg Config) (*Writer, error) {
 	w.drainedLSNAtomic.Store(st.drainedLSN)
 	st.drainedLSNMirror = &w.drainedLSNAtomic
 	st.onAppend = w.notifyAppend
+	st.onFlush = w.notifyFlush
 	w.OnWALWrite = cfg.OnWALWrite
 	w.core = newStripeWriterCore(
 		uint64(cfg.SegmentSize),
@@ -829,6 +843,15 @@ func (w *Writer) FlushedLSN() uint64 {
 	return w.flushedLSNAtomic.Load()
 }
 
+// LastRemovedSegNo is XLogGetLastRemovedSegno: the newest segment number
+// removed or recycled since startup, or 0. M0149-0078b.
+func (w *Writer) LastRemovedSegNo() uint64 {
+	if st := w.stateRef; st != nil {
+		return st.lastRemovedSeg.Load()
+	}
+	return 0
+}
+
 // DrainedLSN returns the last byte position already written into segment
 // files. Bytes between DrainedLSN and WrittenLSN may still live only in the
 // in-memory WAL buffer.
@@ -874,6 +897,37 @@ func (w *Writer) Subscribe(ch chan<- struct{}) {
 func (w *Writer) Unsubscribe(ch chan<- struct{}) {
 	w.subMu.Lock()
 	delete(w.subscribers, ch)
+	w.subMu.Unlock()
+}
+
+// subscribeFlush registers ch to be woken after every advance of
+// FlushedLSN, with Subscribe's buffering contract.
+func (w *Writer) subscribeFlush(ch chan<- struct{}) {
+	w.subMu.Lock()
+	if w.flushSubscribers == nil {
+		w.flushSubscribers = map[chan<- struct{}]struct{}{}
+	}
+	w.flushSubscribers[ch] = struct{}{}
+	w.subMu.Unlock()
+}
+
+// unsubscribeFlush is safe to call even if ch was never registered.
+func (w *Writer) unsubscribeFlush(ch chan<- struct{}) {
+	w.subMu.Lock()
+	delete(w.flushSubscribers, ch)
+	w.subMu.Unlock()
+}
+
+// notifyFlush wakes the flush subscribers (WalSndWakeupProcessRequests for
+// logical walsenders). Sends never block.
+func (w *Writer) notifyFlush() {
+	w.subMu.Lock()
+	for ch := range w.flushSubscribers {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 	w.subMu.Unlock()
 }
 
@@ -1630,8 +1684,11 @@ func scanLastSegmentEnd(walDir string, segNo uint64, tli uint32, segSize int64, 
 				return 0, 0, nil
 			}
 		}
+		// M0149-0120: follow a tail that spans several pages, as upstream's
+		// XLogFindNextRecord does; the single-page form resumed appending
+		// inside the next page's header, over durable records.
 		if hdr, derr := DecodeXLogPageHeader(data[:hsize]); derr == nil && hdr.Info&XLPFirstIsContRecord != 0 {
-			off = hsize + maxAlignXLog(int(hdr.RemLen))
+			off = skipLeadingContRecord(data, streamBase, cfgSegSize, &pv)
 			if off >= len(data) {
 				return int64(len(data)), 0, nil
 			}
@@ -2416,6 +2473,9 @@ func (s *state) walSyncStage(rq writeRqst) error {
 	if s.flushedLSNMirror != nil {
 		s.flushedLSNMirror.Store(rq.flush)
 	}
+	if s.onFlush != nil {
+		s.onFlush()
+	}
 	// M0057-0001: log each WAL flush so benchmark runs show WAL writer
 	// activity. Demoted to Debug (fix-03): at c=50 simple-update this fired
 	// ~143×/s on the commit critical path while committers waited on the
@@ -2544,6 +2604,9 @@ func (s *state) removeOldSegments(keepLSN uint64, distanceEstimateBytes, complet
 		}
 		delete(s.dirty, o.segNo)
 		oldPath := filepath.Join(s.cfg.WALDir, o.name)
+		// UpdateLastRemovedPtr: recorded before the file goes.
+		for cur := s.lastRemovedSeg.Load(); o.segNo > cur && !s.lastRemovedSeg.CompareAndSwap(cur, o.segNo); cur = s.lastRemovedSeg.Load() {
+		}
 
 		if recycled < spares {
 			for existing[nextTarget] {

@@ -379,7 +379,7 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 	// SELECT ON t FROM PUBLIC;` would otherwise fall through to parseAssign
 	// and fail with "expected ':=' or '='". Route them to the embedded-SQL
 	// path like INSERT/UPDATE/etc. (the main parser resolves them to a
-	// CompatNoopStmt.TableACL). M0118-0009 (intra-grant-inplace perm 9).
+	// CompatNoopStmt.ObjectACL). M0118-0009 (intra-grant-inplace perm 9).
 	case t.Kind == parser.TokenIdent &&
 		(strings.EqualFold(t.Value, "grant") || strings.EqualFold(t.Value, "revoke")):
 		return p.parseSQLStmt()

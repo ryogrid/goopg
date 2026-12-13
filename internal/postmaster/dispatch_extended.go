@@ -33,7 +33,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// catalog-backed DROP entirely — see dispatchSimpleQueryViaExecutor's
 	// identical pre-parse check (dispatch.go) for the full explanation.
 	if kind, _ := classifyDatabaseDDL(query); kind == databaseDDLDrop {
-		if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.NonSuperuserRole, sess); handled {
+		if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), sess); handled {
 			return res, qerr
 		}
 	}
@@ -66,10 +66,10 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 			// parser grammar (same string-prefix wire-dispatch bypass the
 			// simple-query path uses in dispatchSimpleQueryViaExecutor) — try
 			// that bypass here too before surfacing a syntax error. M0119-0004.
-			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.NonSuperuserRole, sess); handled {
+			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), sess); handled {
 				return res, qerr
 			}
-			if res, qerr, handled := s.tryCompatNoopExtended(query, connTx.NonSuperuserRole, connTx.SessionUser); handled {
+			if res, qerr, handled := s.tryCompatNoopExtended(query, connTx.actingRole(), connTx.SessionUser); handled {
 				return res, qerr
 			}
 			msg, extra := syntaxErrorMsg(err)
@@ -129,7 +129,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 			s.discardAllSessionState(connTx, nil)
 		}
 		var perr error
-		node, perr = optimizer.PlanWithSettings(stmt, sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), sessionPlannerSettings(sess))
+		node, perr = optimizer.PlanWithSettings(stmt, withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), sessionPlannerSettings(sess))
 		if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
 		}
@@ -231,6 +231,11 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// Stage 9 (D4.2): tear down SubPlan rescan handles with the
 	// statement's Context (see dispatch.go for rationale).
 	defer ectx.CloseSubPlans()
+	// A standby runs every statement read-only, whichever protocol carries
+	// it (the simple path's twin, dispatch.go). M0149-0009a.
+	if s.cfg.IsStandby != nil {
+		ectx.IsStandby = s.cfg.IsStandby()
+	}
 	// M0127-P3.3: the extended protocol's twin of the simple path's
 	// per-statement spill-file release (dispatch.go). Extended Execute is
 	// one statement, so the dispatch scope IS the statement scope here.
@@ -326,9 +331,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 			// SET LOCAL ROLE / SESSION AUTHORIZATION snapshot
 			// (SnapshotLocalRoleIfNeeded). M0119-0004, M0134-0009 round 2 (R1).
 			if connTx != nil {
-				ectx.NonSuperuserRole = connTx.NonSuperuserRole
-				ectx.SessionUser = connTx.SessionUser
-				ectx.SetRoleIsActive = connTx.SetRoleIsActive
+				connTx.syncRoleTo(ectx)
 				setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
 			}
 		}
@@ -381,60 +384,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// executor path (dispatch.go). M0119-0004: previously unwired entirely,
 	// so any such statement here was silently dropped.
 	if connTx != nil {
-		ectx.NonSuperuserRole = connTx.NonSuperuserRole
-		ectx.SetRoleIsActive = connTx.SetRoleIsActive
-		ectx.SessionUser = connTx.SessionUser
-		// Split SET SESSION AUTHORIZATION from SET ROLE exactly as
-		// dispatch.go's simple-query wiring does (M0134-0009 — this
-		// extended-protocol wiring was a third, previously-unnoticed copy of
-		// the same aliased closure).
-		ectx.SetSessionAuthorization = func(role string, local bool) {
-			connTx.SnapshotLocalRoleIfNeeded(local)
-			if role == "" {
-				role = connTx.LoginUser
-			}
-			connTx.SessionUser = role
-			connTx.SetRoleIsActive = false
-			if strings.EqualFold(role, "postgres") {
-				connTx.NonSuperuserRole = ""
-			} else {
-				connTx.NonSuperuserRole = role
-			}
-			ectx.SessionUser = connTx.SessionUser
-			ectx.SetRoleIsActive = connTx.SetRoleIsActive
-			ectx.NonSuperuserRole = connTx.NonSuperuserRole
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
-		}
-		ectx.SetRole = func(role string, local bool) {
-			connTx.SnapshotLocalRoleIfNeeded(local)
-			switch {
-			case role == "":
-				// A bare RESET ROLE with no SET ROLE active must be a no-op
-				// (PG parity, miscinit.c SetRoleIsActive) — it must not wipe
-				// out a SET SESSION AUTHORIZATION role override.
-				if connTx.SetRoleIsActive {
-					connTx.NonSuperuserRole = ""
-				}
-				connTx.SetRoleIsActive = false
-			case strings.EqualFold(role, "postgres"):
-				// SET ROLE postgres: explicit target, not a NONE/DEFAULT
-				// synonym (round-2 review R7). NonSuperuserRole stays "" —
-				// postgres is the bootstrap superuser, so the
-				// NonSuperuserRole=="" privilege-check convention must
-				// still see "superuser" — but SetRoleIsActive=true records
-				// that a role IS active so EffectiveUserName reports
-				// "postgres" (see its invariant comment) instead of
-				// falling back to SessionUser.
-				connTx.NonSuperuserRole = ""
-				connTx.SetRoleIsActive = true
-			default:
-				connTx.NonSuperuserRole = role
-				connTx.SetRoleIsActive = true
-			}
-			ectx.NonSuperuserRole = connTx.NonSuperuserRole
-			ectx.SetRoleIsActive = connTx.SetRoleIsActive
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
-		}
+		s.wireSetRole(sess, connTx, ectx)
 		// pg_notify(channel, payload) buffers into the connection's transaction
 		// so it publishes to LISTENers at commit, exactly like the NOTIFY
 		// statement. Mirrors dispatch.go's identical wiring (the simple path
@@ -459,8 +409,19 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	ectx.AsyncCommit = sessionAsyncCommit(sess)
 	if s.applyLauncher != nil {
 		ectx.OnSubscriptionChange = s.applyLauncher.Wake
+		if s.replHandler != nil && connTx != nil {
+			pid := int32(connTx.BackendPID)
+			ectx.LogicalSlotChanges = func(slot string, peek, binary bool, options []string, physDBOid, nsDBOid uint32) ([]executor.LogicalSlotChange, error) {
+				return s.replHandler.SQLSlotChanges(pid, slot, peek, binary, options, physDBOid, nsDBOid, s.slotAdvanceSegmentHook(connTx.ProcNum, func() context.Context { return ectx.Ctx }))
+			}
+			ectx.LogicalSlotAdvance = func(slot string, moveto uint64, physDBOid uint32) (uint64, error) {
+				return s.replHandler.SQLSlotAdvance(pid, slot, moveto, physDBOid)
+			}
+		}
 		ectx.CreateSubscriptionSlot, ectx.DropSubscriptionSlot, ectx.CheckPublicationsOnPublisher,
 			ectx.RefreshSubscriptionOnPublisher = s.subscriptionSlotHooks()
+		ectx.CheckPublicationsOriginOnPublisher = s.checkPublicationsOrigin
+		ectx.AlterSubscriptionSlot = s.alterSubscriptionSlot
 	}
 	// ON COMMIT DROP at COMMIT changes the catalog with no DDL statement to
 	// trip the per-statement invalidation (sibling of the simple-query wiring
@@ -691,11 +652,11 @@ func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole st
 	})
 	if handled, notice, herr := s.tryHandleDatabaseDDL(query, dbName, actingRole, resolveCurrentGUC); handled {
 		if herr != nil {
-			hint := ""
+			hint, detail := "", ""
 			if de, ok := herr.(*databaseDDLError); ok {
-				hint = de.hint
+				hint, detail = de.hint, de.detail
 			}
-			return nil, &extendedQueryError{Code: databaseDDLErrorSQLState(herr), Message: herr.Error(), Hint: hint}, true
+			return nil, &extendedQueryError{Code: databaseDDLErrorSQLState(herr), Message: herr.Error(), Hint: hint, Detail: detail}, true
 		}
 		return &extendedQueryResult{CommandTag: databaseDDLCommandTag(query), Notice: notice}, nil, true
 	}

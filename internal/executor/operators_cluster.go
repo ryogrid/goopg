@@ -33,7 +33,9 @@ func (o *clusterOp) Schema() optimizer.Schema { return nil }
 
 func (o *clusterOp) Open(ctx *Context) error {
 	o.ctx = ctx
-	return nil
+	// Allowed in a read-only transaction, refused during recovery
+	// (ClassifyUtilityCommandAsReadOnly). M0149-0009a.
+	return checkUtilityReadOnly(ctx, o.stmt, UtilityCommandTag(o.stmt))
 }
 
 func (o *clusterOp) Close() error { return nil }

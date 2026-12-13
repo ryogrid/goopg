@@ -670,6 +670,16 @@ func BuildDefaultRegistry() *Registry {
 		Flags:   FlagListInput,
 	}))
 
+	// synchronized_standby_slots (PGC_SIGHUP, GUC_LIST_INPUT, guc_tables.c):
+	// the physical slots a logical failover slot may not get ahead of
+	// (replication/standby_slots.go). M0149-0072e.
+	r.MustRegister(NewVariable(Variable{
+		Name: "synchronized_standby_slots", Type: TypeString, BootVal: "",
+		Context: ContextSigHup,
+		Scope:   ScopeServer,
+		Flags:   FlagListInput,
+	}))
+
 	// cluster_name (PGC_POSTMASTER, guc_tables.c) names the server. PG puts
 	// it in process titles; a standby's walreceiver also sends it as its
 	// fallback_application_name (libpqwalreceiver.c), so a primary sees the
@@ -787,6 +797,40 @@ func BuildDefaultRegistry() *Registry {
 		EnumOptions: []string{"sync", "worker", "io_uring"},
 		Context:     ContextPostmaster,
 		Scope:       ScopeServer,
+	}))
+	// effective_io_concurrency / maintenance_io_concurrency (guc_tables.c,
+	// RESOURCES_IO): how many simultaneous I/O requests a read stream issues,
+	// default DEFAULT_*_IO_CONCURRENCY = 16, range 0 to MAX_IO_CONCURRENCY =
+	// 1000. Declared for configuration parity — goopg's reads do not use them
+	// yet; 048_vacuum_horizon_floor sets maintenance_io_concurrency = 0
+	// before its VACUUM (M0149-0033).
+	for _, name := range []string{"effective_io_concurrency", "maintenance_io_concurrency"} {
+		r.MustRegister(NewVariable(Variable{
+			Name: name, Type: TypeInt, BootVal: "16",
+			MinVal: 0, MaxVal: 1000,
+			Context: ContextUserset,
+			Scope:   ScopeSession | ScopeTransaction,
+		}))
+	}
+	// io_max_combine_limit / io_combine_limit (guc_tables.c, GUC_UNIT_BLOCKS):
+	// the largest read or write the read stream combines, default
+	// DEFAULT_IO_COMBINE_LIMIT = 128kB / BLCKSZ = 16 blocks, range 1 to
+	// MAX_IO_COMBINE_LIMIT = PG_IOV_MAX (128 on Linux). io_combine_limit is
+	// clamped to io_max_combine_limit upstream (assign_io_combine_limit).
+	// Declared for configuration parity; goopg's reads do not combine by
+	// these yet (048_vacuum_horizon_floor sets io_combine_limit = 1;
+	// M0149-0033).
+	r.MustRegister(NewVariable(Variable{
+		Name: "io_max_combine_limit", Type: TypeInt, Unit: UnitBlocks, BootVal: "128kB",
+		MinVal: 1, MaxVal: 128,
+		Context: ContextPostmaster,
+		Scope:   ScopeServer,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "io_combine_limit", Type: TypeInt, Unit: UnitBlocks, BootVal: "128kB",
+		MinVal: 1, MaxVal: 128,
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
 	}))
 	// io_workers is the goroutine count for `io_method=worker`.
 	// Upstream's default is 3; we mirror it.
@@ -985,6 +1029,27 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextUserset,
 		Scope:   ScopeSession | ScopeTransaction,
 		Flags:   FlagExplain,
+	}))
+	// logical_decoding_work_mem (RESOURCES_MEM, PGC_USERSET, kB, default
+	// 64MB, min 64kB): the reorder buffer's memory limit, past which a
+	// walsender streams the largest in-progress transaction to a
+	// subscriber that asked for streaming (ReorderBufferCheckMemoryLimit).
+	// M0149-0063a.
+	r.MustRegister(NewVariable(Variable{
+		Name: "logical_decoding_work_mem", Type: TypeInt, Unit: UnitKB, BootVal: "64MB",
+		MinVal: 64, MaxVal: 1 << 31,
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+	}))
+	// debug_logical_replication_streaming (DEVELOPER_OPTIONS, PGC_USERSET,
+	// buffered/immediate): immediate streams each change on the publisher
+	// and makes a parallel apply leader serialize every change on the
+	// subscriber. M0149-0063a.
+	r.MustRegister(NewVariable(Variable{
+		Name: "debug_logical_replication_streaming", Type: TypeEnum, BootVal: "buffered",
+		EnumOptions: []string{"buffered", "immediate"},
+		Context:     ContextUserset,
+		Scope:       ScopeSession | ScopeTransaction,
 	}))
 	// debug_parallel_query (renamed from force_parallel_mode) — a developer
 	// GUC that forces a parallel plan for testing. goopg has no parallel
@@ -1477,6 +1542,49 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextSuset,
 		Scope:   ScopeSession | ScopeTransaction,
 	}))
+	// Hot-standby conflict GUCs (guc_tables.c, REPLICATION_STANDBY):
+	// max_standby_{streaming,archive}_delay bound how long replay waits for
+	// conflicting standby queries (-1 = forever). Registered for
+	// recovery/t/031_recovery_conflict, whose postgresql.conf sets them; the
+	// conflict resolution that reads them is M0149-0031a.
+	r.MustRegister(NewVariable(Variable{
+		Name: "max_standby_streaming_delay", Type: TypeInt, Unit: UnitMs, BootVal: "30s",
+		MinVal: -1, MaxVal: 2147483647,
+		Context: ContextSigHup,
+		Scope:   ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "max_standby_archive_delay", Type: TypeInt, Unit: UnitMs, BootVal: "30s",
+		MinVal: -1, MaxVal: 2147483647,
+		Context: ContextSigHup,
+		Scope:   ScopeSession,
+	}))
+	// log_recovery_conflict_waits (LOGGING_WHAT, PGC_SIGHUP): log a recovery
+	// conflict wait longer than deadlock_timeout. Read by the conflict
+	// resolution of M0149-0031a.
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_recovery_conflict_waits", Type: TypeBool, BootVal: "off",
+		Context: ContextSigHup,
+		Scope:   ScopeSession,
+	}))
+	// log_temp_files (LOGGING_WHAT, PGC_SUSET, kB): log temporary files at
+	// least this large when they are deleted; -1 disables. goopg does not log
+	// them yet (deferral ledger M0149-0031).
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_temp_files", Type: TypeInt, Unit: UnitKB, BootVal: "-1",
+		MinVal: -1, MaxVal: 2147483647,
+		Context: ContextSuset,
+		Scope:   ScopeSession | ScopeTransaction,
+	}))
+	// temp_tablespaces (CLIENT_CONN_STATEMENT, PGC_USERSET, list): where
+	// temporary tables and sort files go; "" = the database's default
+	// tablespace. goopg does not place temp files by it yet (deferral ledger
+	// M0149-0031).
+	r.MustRegister(NewVariable(Variable{
+		Name: "temp_tablespaces", Type: TypeString, BootVal: "",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+	}))
 	// transaction_timeout (PG 17+). pg_dump's setup_connection disables it
 	// (SET transaction_timeout = 0) alongside the other timeouts; goopg does
 	// not enforce it, but SET must succeed. Mirrors guc_tables.c.
@@ -1533,6 +1641,14 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextSuset,
 		Scope:   ScopeSession,
 	}))
+	// log_statement_stats (guc_tables.c, PGC_SUSET). check_log_stats also
+	// refuses it together with log_parser_stats, log_planner_stats or
+	// log_executor_stats, which goopg does not have. M0149-0080g.
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_statement_stats", Type: TypeBool, BootVal: "off",
+		Context: ContextSuset,
+		Scope:   ScopeSession | ScopeTransaction,
+	}))
 	// log_min_messages / log_error_verbosity (guc_tables.c, PGC_SUSET):
 	// registered with PG's option lists so a postgresql.conf or
 	// postgresql.auto.conf naming them — a pg_basebackup of a PG cluster
@@ -1568,9 +1684,9 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeServer | ScopeSession,
 		CheckFn: checkLogConnections,
 	}))
-	// log_checkpoints (PGC_SIGHUP, default on since PG 15) is accepted so a
-	// postgresql.conf that sets it loads; goopg's checkpointer logs its
-	// checkpoints regardless. M0149-0015.
+	// log_checkpoints (PGC_SIGHUP, default on since PG 15): the checkpointer's
+	// "checkpoint starting:" and "checkpoint complete:" lines, applied at
+	// start and on every reload. M0149-0015, M0149-0078i.
 	r.MustRegister(NewVariable(Variable{
 		Name: "log_checkpoints", Type: TypeBool, BootVal: "on",
 		Context: ContextSigHup,
@@ -1668,6 +1784,14 @@ func BuildDefaultRegistry() *Registry {
 	// WAL-logs every relation change at every wal_level, so it never skips
 	// WAL for a relation created in the same transaction (the minimal-level
 	// optimisation wal_skip_threshold tunes). M0149-0006.
+	// track_commit_timestamp (commit_ts.c): record each commit's time and
+	// replication origin, for the apply worker's origin_differs conflict
+	// detection. M0149-0061j.
+	r.MustRegister(NewVariable(Variable{
+		Name: "track_commit_timestamp", Type: TypeBool, BootVal: "off",
+		Context: ContextPostmaster,
+		Scope:   ScopeServer,
+	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "wal_log_hints", Type: TypeBool, BootVal: "off",
 		Context: ContextPostmaster,
@@ -1701,6 +1825,15 @@ func BuildDefaultRegistry() *Registry {
 		Name: "max_logical_replication_workers", Type: TypeInt, BootVal: "4",
 		MinVal: 0, MaxVal: 262143, // MAX_BACKENDS
 		Context: ContextPostmaster,
+		Scope:   ScopeServer,
+	}))
+	// max_parallel_apply_workers_per_subscription (PGC_SIGHUP, default 2,
+	// 0..MAX_PARALLEL_WORKER_LIMIT): parallel apply workers a streaming =
+	// parallel subscription may use. M0149-0063c.
+	r.MustRegister(NewVariable(Variable{
+		Name: "max_parallel_apply_workers_per_subscription", Type: TypeInt, BootVal: "2",
+		MinVal: 0, MaxVal: 1024,
+		Context: ContextSigHup,
 		Scope:   ScopeServer,
 	}))
 	r.MustRegister(NewVariable(Variable{
@@ -1813,6 +1946,22 @@ func BuildDefaultRegistry() *Registry {
 	// M0149-0077i.
 	r.MustRegister(NewVariable(Variable{
 		Name: "hot_standby_feedback", Type: TypeBool, BootVal: "off",
+		Context: ContextSigHup,
+		Scope:   ScopeServer,
+	}))
+	// sync_replication_slots (guc_tables.c): a standby runs the slot sync
+	// worker, which keeps the primary's failover logical slots in step
+	// locally. M0149-0038.
+	r.MustRegister(NewVariable(Variable{
+		Name: "sync_replication_slots", Type: TypeBool, BootVal: "off",
+		Context: ContextSigHup,
+		Scope:   ScopeServer,
+	}))
+	// idle_replication_slot_timeout (PG 18, guc_tables.c): seconds a slot
+	// may stay idle before a checkpoint invalidates it; 0 = off. M0149-0037.
+	r.MustRegister(NewVariable(Variable{
+		Name: "idle_replication_slot_timeout", Type: TypeInt, Unit: UnitS, BootVal: "0",
+		MinVal: 0, MaxVal: 2147483647,
 		Context: ContextSigHup,
 		Scope:   ScopeServer,
 	}))

@@ -144,6 +144,12 @@ case("C: banner prefix — sibling outside prefix -> ok", bp,
 case("C: FROZEN-PREFIXES outside the banner is ignored",
      plan(ROOT, a3) + "FROZEN-PREFIXES: M0142-0008a-3\n",
      plan(ROOT, a3) + "FROZEN-PREFIXES: M0142-0008a-3\n" + task("M0142-0008a-3-ii", " ", parent="M0142-0008"), None)
+PROSE_BANNER = ("# Fix plan\n\n## Current Priority\n1. x\n"
+                "`FROZEN-PREFIXES:` below. An M0149 task or descendant that names M0148\n\n"
+                "## M0142 — stuff\n\n")
+case("C: FROZEN-PREFIXES in banner prose is ignored",
+     PROSE_BANNER,
+     PROSE_BANNER + task("M0149-0001", "x", parent="none", movement="none"), None)
 case("C: prefix list comes from BASELINE (candidate cannot add/remove)",
      bp, bp.replace(" M0142-0008a-3 ", " ") + task("M0142-0008a-3-v", " ", parent="none"), "C")
 case("C: [!] FROZEN id is itself a prefix — new id extending it -> violation", bf,

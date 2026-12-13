@@ -64,8 +64,12 @@ func PageFreezeOldTuples(p Page, freezeBelow TransactionID) (PageFreezeStats, er
 		// `>=` reads every pre-wraparound xmin as NEWER than a post-wraparound
 		// freeze horizon, so vacuum froze nothing exactly when freezing is what
 		// prevents wraparound — and relfrozenxid tracked the wrong minimum.
-		if !XIDPrecedes(xmin, freezeBelow) {
-			// Not old enough — track for relfrozenxid computation.
+		// heap_prepare_freeze_tuple never freezes an xmin that did not commit:
+		// that would turn a rolled-back row into a live one. The prune before
+		// this pass removed the tuples known to have aborted. P0-E15.
+		infomask := binary.LittleEndian.Uint16(p[off+20 : off+22])
+		if !xminVisibleToAll(HeapTupleHeader{Xmin: xmin, Infomask: infomask}, freezeBelow) {
+			// Not freezable — track for relfrozenxid computation.
 			if stats.MinUnfrozenXID == 0 || XIDPrecedes(xmin, stats.MinUnfrozenXID) {
 				stats.MinUnfrozenXID = xmin
 			}
@@ -75,8 +79,6 @@ func PageFreezeOldTuples(p Page, freezeBelow TransactionID) (PageFreezeStats, er
 		// Read xmax (bytes 4-8) to check whether the tuple is still live.
 		xmax := TransactionID(binary.LittleEndian.Uint32(p[off+4 : off+8]))
 		if xmax != InvalidTransactionID {
-			// Read infomask (bytes 20-22) to check lock-only.
-			infomask := binary.LittleEndian.Uint16(p[off+20 : off+22])
 			if !IsHeapTupleLockOnly(infomask) {
 				// A non-lock-only xmax marks the tuple deleted/updated, so its
 				// xmin is not worth freezing — EXCEPT when xmax is an updater-

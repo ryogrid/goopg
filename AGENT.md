@@ -476,6 +476,12 @@ If Go symbol operations fail:
 - Update `.ralph/fix_plan.md` at the end of every loop: tick boxes, add
   newly-discovered follow-ups, and note any tasks that turned out to be
   larger than expected.
+- Keep task entries in ascending natural task-id order within each
+  contiguous milestone-family run; insert a new task at its sorted
+  position, never appended after a larger id. In M0149, a child whose id
+  does not extend its parent is placed immediately after that parent.
+  `make fix-plan-order-check` (also run by `make ralph-state-guard`)
+  enforces it.
 
 ## Ralph loop operations on the opencode backend (2026-10-31)
 
@@ -648,7 +654,8 @@ remains below is filing/completion discipline, not rank.
   escalation block into the root (what was tried, what each step proved, the
   blocker, expected movement if unblocked with named queries/categories, size),
   mark the root `[!]`, select elsewhere. Only the owner reopens it.
-  Renumbering or re-filing does not reset lineage.
+  Renumbering or re-filing does not reset lineage. (Owner exception
+  2026-12-12: tasks moved from M0149 to M0150 were re-parented to `none`.)
   `scripts/ralph-lineage-guard.py` enforces this at commit. Task ids and
   `Parent:` values are read with the markdown `\-` escape stripped —
   `M0146-0005` and `M0146\-0005` are the same task (spell new entries

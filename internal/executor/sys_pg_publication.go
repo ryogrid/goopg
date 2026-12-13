@@ -11,8 +11,8 @@ package executor
 // records: pg_subscription is a SHARED catalog (global/) and converts in B4.
 //
 // Column layouts: postgres/src/include/catalog/pg_publication.h,
-// pg_publication_rel.h. goopg does not model pubtruncate/pubviaroot, so both
-// bools journal as false (matching goopg's own publication semantics).
+// pg_publication_rel.h. goopg does not model pubviaroot, so it journals as
+// false (matching goopg's own publication semantics).
 
 import (
 	"encoding/binary"
@@ -30,9 +30,15 @@ const (
 	pgPublicationRelRelOID          = 6106
 	pgPublicationRelOidIndexOID     = 6112
 	pgPublicationRelPrrelidPrpubOID = 6113
+
+	// pg_publication_namespace (pg_publication_namespace.h): the FOR
+	// TABLES IN SCHEMA members. M0149-0053a.
+	pgPublicationNamespaceRelOID       = 6237
+	pgPublicationNamespaceOidIndexOID  = 6238
+	pgPublicationNamespacePnnspidPnpub = 6239
 )
 
-// PGPublicationColumnsPG18 mirrors FormData_pg_publication (9 columns).
+// PGPublicationColumnsPG18 mirrors FormData_pg_publication (10 columns).
 // Exported for the initdb reload.
 func PGPublicationColumnsPG18() []catalog.Column {
 	return []catalog.Column{
@@ -45,6 +51,7 @@ func PGPublicationColumnsPG18() []catalog.Column {
 		{Name: "pubdelete", Type: catalog.Type{Name: "bool"}},
 		{Name: "pubtruncate", Type: catalog.Type{Name: "bool"}},
 		{Name: "pubviaroot", Type: catalog.Type{Name: "bool"}},
+		{Name: "pubgencols", Type: catalog.Type{Name: "char"}},
 	}
 }
 
@@ -57,6 +64,89 @@ func PGPublicationRelColumnsPG18() []catalog.Column {
 		{Name: "prqual", Type: catalog.Type{Name: "pg_node_tree"}},
 		{Name: "prattrs", Type: catalog.Type{Name: "int2vector"}},
 	}
+}
+
+// PGPublicationNamespaceColumnsPG18 mirrors FormData_pg_publication_namespace
+// (oid, pnpubid, pnnspid).
+func PGPublicationNamespaceColumnsPG18() []catalog.Column {
+	return []catalog.Column{
+		{Name: "oid", Type: catalog.Type{Name: "oid"}},
+		{Name: "pnpubid", Type: catalog.Type{Name: "oid"}},
+		{Name: "pnnspid", Type: catalog.Type{Name: "oid"}},
+	}
+}
+
+func pgPublicationNamespaceRel() storage.RelFileNode {
+	return storage.RelFileNode{DBOid: catalog.DefaultDBOid, RelOid: pgPublicationNamespaceRelOID, Fork: storage.MainFork}
+}
+
+// writePublicationNamespaceRows journals one pg_publication_namespace row
+// per schema added to pub (publication_add_schema): oid, pnpubid, pnnspid,
+// plus both index entries.
+func writePublicationNamespaceRows(ctx *Context, pub *catalog.Publication, schemas []string) error {
+	if !catalogHeapSyncAvailable(ctx) || len(schemas) == 0 {
+		return nil
+	}
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	for _, sch := range schemas {
+		nsp := im.SchemaOID(sch, dbOid)
+		if nsp == 0 {
+			continue
+		}
+		pnOID := im.AllocOID()
+		row := Row{NewIntDatum(int64(pnOID)), NewIntDatum(int64(pub.OID)), NewIntDatum(int64(nsp))}
+		tid, err := writeHeapRowCanonical(ctx, pgPublicationNamespaceRel(), PGPublicationNamespaceColumnsPG18(), row)
+		if err != nil {
+			return err
+		}
+		blk, off := uint32(tid.Block), tid.Offset
+		if err := insertCanonicalSysBtreeLeaf(ctx, pgPublicationNamespaceOidIndexOID,
+			buildIndexTupleOidKey(blk, off, pnOID), cmpKeyUint32); err != nil {
+			return err
+		}
+		if err := insertCanonicalSysBtreeLeaf(ctx, pgPublicationNamespacePnnspidPnpub,
+			buildIndexTupleOidOidKey(blk, off, nsp, pub.OID), cmpKeyOidOid); err != nil {
+			return err
+		}
+	}
+	mirrorPublicationCatalogFiles(ctx)
+	return nil
+}
+
+// deletePublicationNamespaceRows stamps xmax on publication pubOID's
+// pg_publication_namespace rows for the given schemas (ALTER PUBLICATION
+// ... DROP / SET TABLES IN SCHEMA).
+func deletePublicationNamespaceRows(ctx *Context, pubOID uint32, schemas []string) {
+	if !catalogHeapSyncAvailable(ctx) || len(schemas) == 0 {
+		return
+	}
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return
+	}
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	nsps := map[uint32]bool{}
+	for _, sch := range schemas {
+		if oid := im.SchemaOID(sch, dbOid); oid != 0 {
+			nsps[oid] = true
+		}
+	}
+	if len(nsps) == 0 {
+		return
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return
+	}
+	// pnpubid at offset 4, pnnspid at offset 8.
+	stampCatalogRows(ctx, pgPublicationNamespaceRel(), ctx.Tx.XID, func(data []byte) bool {
+		return len(data) >= 12 && binary.LittleEndian.Uint32(data[4:8]) == pubOID &&
+			nsps[binary.LittleEndian.Uint32(data[8:12])]
+	})
+	mirrorPublicationCatalogFiles(ctx)
 }
 
 func buildPGPublicationRow(pub *catalog.Publication) Row {
@@ -72,8 +162,9 @@ func buildPGPublicationRow(pub *catalog.Publication) Row {
 		NewBoolDatum(pub.PublishInsert),
 		NewBoolDatum(pub.PublishUpdate),
 		NewBoolDatum(pub.PublishDelete),
-		NewBoolDatum(false), // pubtruncate — not modeled
-		NewBoolDatum(false), // pubviaroot — not modeled
+		NewBoolDatum(pub.PublishTruncate),
+		NewBoolDatum(pub.PublishViaRoot),
+		NewStringDatum(string(pub.GenColsType())),
 	}
 }
 
@@ -125,7 +216,8 @@ func upsertPublicationCatalogRow(ctx *Context, pub *catalog.Publication) error {
 }
 
 // writePublicationMemberRows journals one pg_publication_rel row per member
-// table (FOR TABLE publications). prqual/prattrs are NULL.
+// table (FOR TABLE publications), with its row filter (prqual) and column
+// list (prattrs) when it has them.
 func writePublicationMemberRows(ctx *Context, pub *catalog.Publication) error {
 	return writePublicationMemberRowsFor(ctx, pub, pub.Tables)
 }
@@ -147,12 +239,25 @@ func writePublicationMemberRowsFor(ctx *Context, pub *catalog.Publication, table
 			continue
 		}
 		prOID := im.AllocOID()
+		prattrs := NullDatum
+		if cols, ok := pub.Columns[qname]; ok {
+			if tbl := publicationTable(im, ctx, qname); tbl != nil {
+				prattrs = NewBytesDatum(pgInt2VectorBytes(publicationColumnAttnums(tbl, cols)))
+			}
+		}
+		// prqual: the row filter, held as its deparsed SQL text (goopg
+		// stores pg_node_tree columns as text, as relpartbound does;
+		// pg_get_expr passes it through). M0149-0059c.
+		prqual := NullDatum
+		if q, ok := pub.RowFilters[qname]; ok && q != "" {
+			prqual = NewStringDatum(q)
+		}
 		row := Row{
 			NewIntDatum(int64(prOID)),
 			NewIntDatum(int64(pub.OID)),
 			NewIntDatum(int64(relOID)),
-			NullDatum, // prqual — no row filter
-			NullDatum, // prattrs — no column list
+			prqual,
+			prattrs,
 		}
 		tid, err := writeHeapRowCanonical(ctx, pgPublicationRelRel(), PGPublicationRelColumnsPG18(), row)
 		if err != nil {
@@ -175,15 +280,24 @@ func writePublicationMemberRowsFor(ctx *Context, pub *catalog.Publication, table
 // publicationTableOID resolves a publication's stored qualified table name
 // ("schema.name") to its pg_class OID.
 func publicationTableOID(im *catalog.InMemory, ctx *Context, qname string) uint32 {
+	if tbl := publicationTable(im, ctx, qname); tbl != nil {
+		return tbl.OID
+	}
+	return 0
+}
+
+// publicationTable resolves a publication member's qualified name in the
+// connection's database (nil when it does not exist).
+func publicationTable(im *catalog.InMemory, ctx *Context, qname string) *catalog.Table {
 	schema, name := "public", qname
 	if dot := indexByteLast(qname, '.'); dot >= 0 {
 		schema, name = qname[:dot], qname[dot+1:]
 	}
 	if tbl, ok := im.LookupTable(parser.ObjectName{Schema: schema, Name: name},
 		catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); ok && tbl != nil {
-		return tbl.OID
+		return tbl
 	}
-	return 0
+	return nil
 }
 
 func indexByteLast(s string, b byte) int {
@@ -209,6 +323,10 @@ func deletePublicationCatalogRows(ctx *Context, pubOID uint32) {
 	})
 	// pg_publication_rel: prpubid is column 1 (offset 4).
 	stampCatalogRows(ctx, pgPublicationRelRel(), ctx.Tx.XID, func(data []byte) bool {
+		return len(data) >= 8 && binary.LittleEndian.Uint32(data[4:8]) == pubOID
+	})
+	// pg_publication_namespace: pnpubid is column 1 (offset 4).
+	stampCatalogRows(ctx, pgPublicationNamespaceRel(), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 8 && binary.LittleEndian.Uint32(data[4:8]) == pubOID
 	})
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
@@ -254,7 +372,24 @@ func mirrorPublicationCatalogFiles(ctx *Context) {
 	for _, oid := range []uint32{
 		pgPublicationRelOID, pgPublicationOidIndexOID, pgPublicationPubnameIndexOID,
 		pgPublicationRelRelOID, pgPublicationRelOidIndexOID, pgPublicationRelPrrelidPrpubOID,
+		pgPublicationNamespaceRelOID, pgPublicationNamespaceOidIndexOID, pgPublicationNamespacePnnspidPnpub,
 	} {
 		_ = mirrorCatalogRelToPostgresDB(ctx, oid)
 	}
+}
+
+// publicationColumnAttnums is a column list's attnums in table order
+// (prattrs).
+func publicationColumnAttnums(tbl *catalog.Table, cols []string) []int16 {
+	want := map[string]bool{}
+	for _, c := range cols {
+		want[c] = true
+	}
+	var out []int16
+	for _, c := range tbl.Columns {
+		if want[c.Name] && !c.Dropped {
+			out = append(out, int16(c.Ordinal+1))
+		}
+	}
+	return out
 }

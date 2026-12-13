@@ -50,6 +50,7 @@ func TestDatabaseDDLTypeGrantOnTypeNonDefaultDBReload(t *testing.T) {
 	}
 
 	runChainDDLDurable(t, rt1, s1, "r1", "CREATE DOMAIN acldomain AS int4")
+	rt1.Catalog.RegisterRole("alice")
 	runChainDDLDurable(t, rt1, s1, "r1", "GRANT USAGE ON TYPE acldomain TO alice")
 
 	if err := rt1.SaveCatalog(); err != nil {

@@ -156,6 +156,16 @@ if [[ ${ready} -ne 1 ]]; then
     exit 1
 fi
 
+# The clone is this lane's own (RUN_PORT); the loop-facing helper refuses the
+# shared ports. Sourced here only for this function.
+# shellcheck source=/dev/null
+source "${REPO_ROOT}/scripts/lib/tpch-private-clone.sh"
+if ! tpch_clone_restore_owner "${PG_HOST}" "${RUN_PORT}" "${TPCH_DB}" "${TPCH_USER}"; then
+    progress "S2" "tpch FAIL: could not restore the TPC-H table owner on the clone"
+    stage_status tpch "fail(startup)"
+    exit 1
+fi
+
 # --- connection-target resolution (spotcheck-script fallback) --------------------
 GATE_DB="${TPCH_DB}"; GATE_USER="${TPCH_USER}"; GATE_PASS="${TPCH_PASS}"
 probe_lineitem() {

@@ -30,6 +30,17 @@ all\-goopg, PG 18.3 primary → goopg standby, goopg primary → PG 18.3 standby
   55000 "recovery is not in progress" on a primary and "standby promotion is ongoing" once promotion has started,
   with PG's hints.
 
+## Measuring the delay \(M0149\-0013a\)
+
+The delay check compares wall\-clock times, on both sides. The standby waits until the record's xact\_time plus the
+delay has passed on its own wall clock, as PG's recoveryApplyDelay does with GetCurrentTimestamp, and upstream's
+005\_replay\_delay.pl measures with Perl's wall\-clock time\(\). The Go port first used time.Since, which reads the
+monotonic clock. Under CPU load the WSL2 host steps its wall clock forward by seconds after a stall, and the two
+clocks part. A poll trace caught the standby reaching the commit's LSN 3.38 s after the insert by wall clock, while
+time.Since read 1.16 s. Server\-side tracing showed that every delayed commit had been held the full 3 s. The port
+now takes both readings with time.Now\(\).Round\(0\), which drops the monotonic reading. Under 12 busy\-loop CPUs,
+two runs of 8 iterations x 3 pairings had 2 failures each before the change and none after.
+
 ## Not covered
 
 - Pause state does not survive a standby restart, and `recovery_target_action = pause` is not wired to it.

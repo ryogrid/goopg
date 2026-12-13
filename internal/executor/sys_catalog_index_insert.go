@@ -474,15 +474,14 @@ func insertCanonicalSysBtreeLeafInDB(ctx *Context, dbOid, indexOID uint32, index
 
 	// A PG-built index stores name keys as cstrings (name_ops opckeytype):
 	// write the new tuple in that layout and compare through NameData.
-	// M0149-0016e.
-	// pg_proc_proname_args_nsp_index stays out for now: on a node started
-	// from a PG backup, goopg's catalog does not know the functions PG
-	// created, so CREATE OR REPLACE FUNCTION would add a second pg_proc row
-	// for one of them instead of replacing it (012_subtransactions,
-	// M0149-0015f). Until that is fixed the insert keeps failing there.
+	// M0149-0016e. pg_proc_proname_args_nsp_index included: it was held out
+	// while CREATE OR REPLACE FUNCTION on a node promoted from a PG primary
+	// added a second pg_proc row for a PG-created function; routine
+	// signatures now key builtin type aliases alike, so the replace finds
+	// it (M0149-0015f, AI-20261209-094030-005).
 	var conv sysKeyConv
 	lay, ok := sysBtreeAttrLayouts(indexOID)
-	if ok && indexOID != pgProcPronameArgsNspIndexOID && layoutHasName(lay) &&
+	if ok && layoutHasName(lay) &&
 		sysBtreeUsesCstringKeys(ctx, rel, lay, rootBlk, level) {
 		if cs, ok := nameDataTupleToCstring(lay, indexTuple); ok {
 			indexTuple = cs

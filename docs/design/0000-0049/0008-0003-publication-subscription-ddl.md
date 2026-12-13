@@ -529,3 +529,19 @@ transport carries LSN 1), the eager-restart window (PG lets the stream drain; go
 kills in-command), and re-application of streamed transactions that raced the
 initial COPY (PK dedup is the current safety net; PG's sync-LSN skip-forward is not
 modelled).
+
+## Update 2026\-12\-09 — subsynccommit stored and shown \(AI\-20261209\-094030\-003\)
+
+- `catalog.Subscription.SyncCommit` holds pg\_subscription.subsynccommit: the `WITH \(synchronous\_commit = ...\)`
+  value as given, `off` when absent \(subscriptioncmds.c CreateSubscription\). ALTER SUBSCRIPTION ... SET
+  \(synchronous\_commit = ...\) updates it. The heap row writes it and the reload reads it back
+  \(`catalog_heap_reload.go`, column 15\).
+- Before, the heap row always wrote `off` while both virtual\-view row builders
+  \(`initdb/replication_views.go`, `postmaster/dispatch.go` subscriptionRowsForDBOid\) hard\-coded `local`. pg\_dump
+  therefore printed `synchronous_commit = local` for a default subscription; PG 18.3 prints no clause for `off`. Both
+  builders now read `Subscription.SubSyncCommit\(\)`.
+- Probe against a scratch PG 18.3: CREATE with `remote_apply`, a default CREATE, ALTER SET `local`, a restart, then
+  pg\_subscription and pg\_dump — identical output.
+- Not done: the apply worker does not run with the subscription's synchronous\_commit \(worker.c
+  `SetConfigOption\("synchronous_commit", MySubscription->synccommit, ...\)`\), and the value is not validated
+  against the GUC \(`set_config_option` in PGC\_S\_TEST mode\). Both are ledgered.

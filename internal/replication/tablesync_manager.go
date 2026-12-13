@@ -54,6 +54,10 @@ type ConnPair struct {
 type WriterPair struct {
 	Writer LineWriter
 	Close  func() error
+	// Abort discards the copy (the tablesync worker's error path aborts
+	// its transaction). nil: a failed copy is closed like a good one.
+	// M0149-0071a.
+	Abort func()
 }
 
 // StatPair bundles a per-rel pg_stat_subscription handle plus a
@@ -71,8 +75,17 @@ type TableSyncManagerConfig struct {
 	// tablesync rows.
 	PubSub *catalog.PubSub
 
-	// SubName picks which subscription's rels to walk.
+	// SubOID picks which subscription's rels to walk. SubName is its
+	// name, for log messages.
+	SubOID  uint32
 	SubName string
+	// Publications are the subscription's publication names, which
+	// fetch_remote_table_info's column-list query filters on.
+	Publications []string
+	// Binary is the subscription's binary option at the time of the sync.
+	Binary bool
+	// CaptureSyncLSN records each copy's sync LSN (TableSyncConfig).
+	CaptureSyncLSN bool
 
 	// ResolveRel turns a relOID into the qualified "schema.name"
 	// the publisher will see on its `COPY <name> TO STDOUT`
@@ -91,7 +104,7 @@ type TableSyncManagerConfig struct {
 	// a *executor.CopyFromExecutor opened against the local
 	// table identified by relOID. The manager guarantees Close
 	// is called before moving on.
-	OpenWriter func(ctx context.Context, relOID uint32) (*WriterPair, error)
+	OpenWriter func(ctx context.Context, relOID uint32, remoteCols []string) (*WriterPair, error)
 
 	// Logger receives structured replication-event lines and is
 	// forwarded into every per-rel RunTableSync invocation. nil
@@ -135,14 +148,14 @@ func RunTableSyncManager(ctx context.Context, cfg TableSyncManagerConfig) ([]Tab
 	if cfg.PubSub == nil {
 		return nil, errors.New("tablesync_manager: PubSub is nil")
 	}
-	if cfg.SubName == "" {
-		return nil, errors.New("tablesync_manager: SubName is empty")
+	if cfg.SubOID == 0 {
+		return nil, errors.New("tablesync_manager: SubOID is not set")
 	}
 	if cfg.ResolveRel == nil || cfg.OpenConn == nil || cfg.OpenWriter == nil {
 		return nil, errors.New("tablesync_manager: ResolveRel/OpenConn/OpenWriter are required")
 	}
 
-	rels := cfg.PubSub.SubscriptionRels(cfg.SubName)
+	rels := cfg.PubSub.SubscriptionRels(cfg.SubOID)
 	var results []TableSyncResult
 	for _, sr := range rels {
 		if sr.State == catalog.SubRelStateReady {
@@ -174,28 +187,7 @@ func syncOneRel(ctx context.Context, cfg TableSyncManagerConfig, relOID uint32, 
 	}
 	res.Relname = relname
 
-	conn, err := cfg.OpenConn(ctx, relOID)
-	if err != nil {
-		res.Err = fmt.Errorf("tablesync_manager: open conn for rel %d (%s): %w", relOID, relname, err)
-		return res
-	}
-	defer func() {
-		if conn.Close != nil {
-			_ = conn.Close()
-		}
-	}()
-
-	writer, err := cfg.OpenWriter(ctx, relOID)
-	if err != nil {
-		res.Err = fmt.Errorf("tablesync_manager: open writer for rel %d (%s): %w", relOID, relname, err)
-		return res
-	}
-	defer func() {
-		if writer.Close != nil {
-			_ = writer.Close()
-		}
-	}()
-
+	// The worker is running, and visible, before it connects.
 	var statHandle *xlog.Subscriber
 	if cfg.OpenStat != nil {
 		stat, err := cfg.OpenStat(ctx, relOID)
@@ -213,23 +205,89 @@ func syncOneRel(ctx context.Context, cfg TableSyncManagerConfig, relOID uint32, 
 		}
 	}
 
+	conn, err := cfg.OpenConn(ctx, relOID)
+	if err != nil {
+		res.Err = fmt.Errorf("tablesync_manager: open conn for rel %d (%s): %w", relOID, relname, err)
+		return res
+	}
+	defer func() {
+		if conn.Close != nil {
+			_ = conn.Close()
+		}
+	}()
+
+	// fetch_remote_table_info: the publisher's column list, which both
+	// the COPY and the local column mapping follow. M0149-0044a.
+	info, err := FetchRemoteTableInfo(conn.Reader, conn.Writer, relname, cfg.Publications)
+	if err != nil {
+		res.Err = fmt.Errorf("tablesync_manager: fetch columns of rel %d (%s): %w", relOID, relname, err)
+		return res
+	}
+	remoteCols := info.Columns
+	gencolPublished := info.GencolPublished || info.RelKind != "r"
+	// The publications' row filters (M0149-0059a).
+	quals, err := FetchRemoteRowFilters(conn.Reader, conn.Writer, relname, cfg.Publications)
+	if err != nil {
+		res.Err = fmt.Errorf("could not fetch table WHERE clause info for table %s from publisher: %w", relname, err)
+		return res
+	}
+	writer, err := cfg.OpenWriter(ctx, relOID, remoteCols)
+	if err != nil {
+		res.Err = fmt.Errorf("tablesync_manager: open writer for rel %d (%s): %w", relOID, relname, err)
+		return res
+	}
+	// The writer's Close commits the copied rows; its error is the rel's
+	// error (it used to be dropped, so a COPY that failed to insert left
+	// the rel marked synchronized and empty). M0149-0044a.
+	closed := false
+	closeWriter := func() error {
+		if closed || writer.Close == nil {
+			return nil
+		}
+		closed = true
+		return writer.Close()
+	}
+	defer func() { _ = closeWriter() }()
+
 	rows, err := RunTableSync(TableSyncConfig{
 		PubSub:  cfg.PubSub,
+		SubOID:  cfg.SubOID,
 		SubName: cfg.SubName,
 		RelOID:  relOID,
 		Relname: relname,
+		Columns: remoteCols,
 		From:    writer.Writer,
 		Reader:  conn.Reader,
 		Writer:  conn.Writer,
 		Stat:    statHandle,
 		Logger:  cfg.Logger,
+
+		CopySelect: gencolPublished,
+		Quals:      quals,
+		Ordinary:   info.RelKind == "r",
+		Binary:     cfg.Binary,
+		Commit:     closeWriter,
+
+		CaptureSyncLSN: cfg.CaptureSyncLSN,
 	})
 	res.Rows = rows
 	if err != nil {
 		res.Err = err
+		// A failed copy must not commit: the rows already written — and
+		// the one whose insert failed — die with the aborted transaction,
+		// as the tablesync worker's ERROR aborts it. Closing it used to
+		// commit, so a copy that hit a unique violation left the
+		// duplicate behind. M0149-0071a.
+		if !closed && writer.Abort != nil {
+			closed = true
+			writer.Abort()
+		}
+	}
+	if cerr := closeWriter(); cerr != nil && res.Err == nil {
+		res.Err = fmt.Errorf("tablesync_manager: finish copy of rel %d (%s): %w", relOID, relname, cerr)
 	}
 
-	if got, ok := cfg.PubSub.LookupSubscriptionRel(cfg.SubName, relOID); ok {
+	if got, ok := cfg.PubSub.LookupSubscriptionRel(cfg.SubOID, relOID); ok {
 		res.FinalState = got.State
 	}
 	return res

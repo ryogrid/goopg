@@ -53,7 +53,9 @@ func (o *vacuumOp) Schema() optimizer.Schema { return nil }
 
 func (o *vacuumOp) Open(ctx *Context) error {
 	o.ctx = ctx
-	return nil
+	// Allowed in a read-only transaction, refused during recovery
+	// (ClassifyUtilityCommandAsReadOnly). M0149-0009a.
+	return checkUtilityReadOnly(ctx, o.plan.Stmt, UtilityCommandTag(o.plan.Stmt))
 }
 
 func (o *vacuumOp) Close() error { return nil }
@@ -100,17 +102,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 	}
 	var freezeBelow storage.TransactionID
 	if freezeMinAge > 0 {
-		eff := freezeMinAge
-		if freezeMaxAge > 0 && freezeMaxAge/2 < eff {
-			eff = freezeMaxAge / 2
-		}
-		fb := nextXID - storage.TransactionID(eff)
-		if oldest := o.ctx.TxnMgr.OldestXmin(); fb > oldest {
-			fb = oldest
-		}
-		if fb > 0 {
-			freezeBelow = fb
-		}
+		freezeBelow = vacuum.FreezeCutoff(nextXID, o.ctx.TxnMgr.OldestXmin(), freezeMinAge, freezeMaxAge)
 	}
 
 	// Aggressive determination is PER TABLE (depends on each relation's
@@ -216,6 +208,9 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			continue
 		}
 		rel := o.ctx.Catalog.RelFileNode(tbl)
+		if vt.heapRel != nil {
+			rel = *vt.heapRel
+		}
 		if vs.SkipLocked {
 			if !o.ctx.tryAcquireMaintenanceLock(rel, lmMode) {
 				// Only a relation the user named explicitly produces a WARNING;
@@ -276,8 +271,31 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		vacuumed := false
 		func() {
 			defer releaseVacuum()
+			// pg_stat_progress_vacuum and the dead-item budget
+			// (maintenance_work_mem) with its mid-scan index/heap passes
+			// (lazy_vacuum). M0149-0033d.
+			prog := &vacuum.Progress{}
+			defer o.startVacuumProgress(tbl, prog)()
+			relOpts.Progress = prog
+			relOpts.MaxDeadItemBytes = o.maintenanceWorkMemBytes()
+			vis := vacuum.Visibility{VM: relOpts.VM, OldestXmin: relOpts.Horizon, FreezeBelow: relOpts.FreezeBelow}
+			if vis.OldestXmin == storage.InvalidTransactionID {
+				vis.OldestXmin = o.ctx.TxnMgr.OldestXmin()
+			}
+			relOpts.FlushDeadItems = func(tids []storage.ItemPointer) error {
+				o.vacuumDeadItemsPass(tbl, rel, tids, prog, vis)
+				return nil
+			}
 			stats, err := vacuum.VacuumWithOptions(o.ctx.Pool, o.ctx.TxnMgr, rel, relOpts)
 			vacuumed = err == nil
+			// Index vacuum (M0047-0002): remove stale B-tree entries pointing
+			// to dead heap tuples and delete any empty leaf pages. Then, only if
+			// every index is now free of those entries, the second heap pass
+			// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel,
+			// M0145-0008v).
+			if err == nil && len(stats.DeadTIDs) > 0 && o.ctx.Pool != nil {
+				o.vacuumDeadItemsPass(tbl, rel, stats.DeadTIDs, prog, vis)
+			}
 			if err == nil {
 				// Publish reltuples / relpages to pg_class (vac_update_relstats).
 				// reltuples is the count of tuples visible to a FRESH snapshot — the
@@ -325,17 +343,6 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			} else if err == nil && freezeBelow > 0 && !guardedSkip && stats.NewFrozenXID == 0 && stats.Frozen > 0 {
 				// All tuples frozen — relfrozenxid advances to freezeBelow.
 				tbl.RelFrozenXID = freezeBelow
-			}
-
-			// Index vacuum (M0047-0002): remove stale B-tree entries pointing
-			// to dead heap tuples and delete any empty leaf pages. Then, only if
-			// every index is now free of those entries, the second heap pass
-			// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel,
-			// M0145-0008v).
-			if err == nil && len(stats.DeadTIDs) > 0 && o.ctx.Pool != nil {
-				if vacuumIndexes(o.ctx, tbl, stats.DeadTIDs) {
-					_, _ = vacuum.VacuumDeadItems(o.ctx.Pool, rel, stats.DeadTIDs)
-				}
 			}
 		}()
 
@@ -414,6 +421,10 @@ func (o *vacuumOp) waitForDatabaseACLChange() {
 type vacuumTarget struct {
 	tbl      *catalog.Table
 	explicit bool
+	// heapRel, when set, is the on-disk heap of a virtual catalog
+	// (virtualCatalogHeap): Catalog.RelFileNode cannot name a shared
+	// catalog's global/ file. M0149-0039.
+	heapRel *storage.RelFileNode
 }
 
 // expandVacuumTargets resolves the VACUUM target list into the concrete heap
@@ -455,14 +466,28 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 		}
 	}
 	add = func(tbl *catalog.Table, explicit bool) {
-		if tbl == nil || tbl.Virtual {
+		if tbl == nil {
 			return
+		}
+		var heapRel *storage.RelFileNode
+		if tbl.Virtual {
+			// A virtual catalog is one in-memory table shared by every
+			// database, but its heap is per database (base/<db>/1259 for
+			// pg_class) or, for a shared catalog, global/ (global/1260 for
+			// pg_authid): vacuum that heap. M0149-0039a, M0149-0039.
+			cp := *tbl
+			cp.DBOid = nsOid
+			rel, ok := o.virtualCatalogHeap(&cp)
+			if !ok {
+				return
+			}
+			tbl, heapRel = &cp, &rel
 		}
 		if tbl.PartitionMethod != "" && im != nil {
 			expandChildren(tbl)
 			return
 		}
-		out = append(out, vacuumTarget{tbl: tbl, explicit: explicit})
+		out = append(out, vacuumTarget{tbl: tbl, explicit: explicit, heapRel: heapRel})
 	}
 	if len(vs.Targets) > 0 {
 		for i, name := range vs.Targets {
@@ -699,4 +724,94 @@ func (o *vacuumOp) vacuumTargets(vs *parser.VacuumStmt) []storage.RelFileNode {
 		out = append(out, o.ctx.Catalog.RelFileNode(t))
 	}
 	return out
+}
+
+// vacuumDeadItemsPass is lazy_vacuum: the index pass over tids, then — only
+// if every index is now free of those entries — the second heap pass that
+// turns the LP_DEAD items LP_UNUSED (lazy_vacuum_heap_rel, M0145-0008v).
+// Each pass counts in pg_stat_progress_vacuum.index_vacuum_count.
+func (o *vacuumOp) vacuumDeadItemsPass(tbl *catalog.Table, rel storage.RelFileNode, tids []storage.ItemPointer, prog *vacuum.Progress, vis vacuum.Visibility) {
+	if o.ctx.Pool == nil || len(tids) == 0 {
+		return
+	}
+	prog.Phase.Store(vacuum.PhaseVacuumIndex)
+	ok := vacuumIndexes(o.ctx, tbl, tids)
+	prog.IndexVacuumCount.Add(1)
+	if ok {
+		prog.Phase.Store(vacuum.PhaseVacuumHeap)
+		if _, err := vacuum.VacuumDeadItems(o.ctx.Pool, rel, tids, vis); err == nil {
+			blocks := int64(0)
+			for i, t := range tids {
+				if i == 0 || t.Block != tids[i-1].Block {
+					blocks++
+				}
+			}
+			prog.HeapBlksVacuumed.Add(blocks)
+		}
+	}
+}
+
+// maintenanceWorkMemBytes is maintenance_work_mem in bytes (the GUC's
+// effective value is kB); 0 when unset.
+func (o *vacuumOp) maintenanceWorkMemBytes() int64 {
+	if o.ctx.GetSetting == nil {
+		return 0
+	}
+	v, ok := o.ctx.GetSetting("maintenance_work_mem")
+	if !ok {
+		return 0
+	}
+	kb, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil || kb <= 0 {
+		return 0
+	}
+	return kb * 1024
+}
+
+// startVacuumProgress registers this backend's pg_stat_progress_vacuum row
+// for tbl (pgstat_progress_start_command(PROGRESS_COMMAND_VACUUM)) and
+// returns its end.
+func (o *vacuumOp) startVacuumProgress(tbl *catalog.Table, prog *vacuum.Progress) func() {
+	pid := o.ctx.backendPID()
+	if pid == "" {
+		return func() {}
+	}
+	datid := strconv.FormatUint(uint64(o.ctx.CurrentDatabaseOid), 10)
+	datname := o.ctx.CurrentDatabase
+	relid := strconv.FormatUint(uint64(tbl.OID), 10)
+	return catalog.StartCommandProgress("VACUUM", pid, func() []string {
+		i := func(v int64) string { return strconv.FormatInt(v, 10) }
+		return []string{
+			pid, datid, datname, relid, vacuum.PhaseName(prog.Phase.Load()),
+			i(prog.HeapBlksTotal.Load()), i(prog.HeapBlksScanned.Load()), i(prog.HeapBlksVacuumed.Load()),
+			i(prog.IndexVacuumCount.Load()), i(prog.MaxDeadTupleBytes.Load()), i(prog.DeadTupleBytes.Load()),
+			i(prog.NumDeadItemIDs.Load()), i(prog.IndexesTotal.Load()), i(prog.IndexesProcessed.Load()), "0",
+		}
+	})
+}
+
+// virtualCatalogHeap returns the on-disk heap of a virtual catalog table
+// (served from goopg's in-memory catalog) that VACUUM can clean: the
+// connection database's own heap (base/<db>/<oid>, pg_class) or, for a
+// shared catalog, global/<oid> (pg_authid), whichever exists with blocks.
+// goopg appends catalog rows to these heaps and marks them dead on DROP; PG
+// vacuums them, and at wal_level logical their prune records carry
+// isCatalogRel, which a hot standby turns into logical slot invalidations
+// (035's VACUUM pg_class / pg_authid). M0149-0039a, M0149-0039.
+func (o *vacuumOp) virtualCatalogHeap(tbl *catalog.Table) (storage.RelFileNode, bool) {
+	if tbl.OID == 0 || tbl.OID >= firstNormalObjectOID || o.ctx.Pool == nil {
+		return storage.RelFileNode{}, false
+	}
+	perDB := o.ctx.Catalog.RelFileNode(tbl)
+	shared := storage.RelFileNode{DBOid: 0, RelOid: perDB.RelOid, Fork: storage.MainFork}
+	for _, rel := range []storage.RelFileNode{perDB, shared} {
+		// Exists first: NBlocks on a missing fork would create it empty.
+		if !o.ctx.Pool.Exists(rel) {
+			continue
+		}
+		if n, err := o.ctx.Pool.NBlocks(rel); err == nil && n > 0 {
+			return rel, true
+		}
+	}
+	return storage.RelFileNode{}, false
 }

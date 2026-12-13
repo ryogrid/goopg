@@ -92,6 +92,7 @@
                                         # "Plan-parity harness")
 #maintenance_work_mem = 64MB            # min 64kB; accepted, VACUUM/CREATE
                                         # INDEX do not yet size off this GUC
+#logical_decoding_work_mem = 64MB       # min 64kB
 
 # - Background Writer -
 
@@ -104,6 +105,11 @@
 
 #max_worker_processes = 8               # 0-262143
                                         # (change requires restart)
+#effective_io_concurrency = 16		# 1-1000; 0 disables issuing multiple simultaneous IO requests
+#maintenance_io_concurrency = 16	# 1-1000; same as effective_io_concurrency
+#io_max_combine_limit = 128kB		# usually 1-128 blocks (depends on OS)
+					# (change requires restart)
+#io_combine_limit = 128kB		# usually 1-128 blocks (depends on OS)
 #io_method = worker                     # sync | worker | io_uring
                                         # (change requires restart)
 #io_workers = 3                         # 1-1024 worker goroutines for io_method=worker
@@ -204,9 +210,16 @@
                                         # (SIGHUP to apply)
 #max_slot_wal_keep_size = -1            # -1 to 2147483647 MB; -1 = no limit
                                         # (SIGHUP to apply)
+#idle_replication_slot_timeout = 0      # in seconds; 0 disables
+                                        # (SIGHUP to apply)
+#track_commit_timestamp = off           # collect timestamp of transaction commit
+                                        # (change requires restart)
 #synchronous_standby_names = ''         # standby selection grammar;
                                         # '' = async (no wait)
                                         # (SIGHUP to apply)
+#synchronized_standby_slots = ''        # streaming replication standby server slot
+                                        # names that logical walsender processes
+                                        # will wait for (SIGHUP to apply)
 #summarize_wal = off                    # toggles the WAL-summarizer worker
                                         # (SIGHUP to apply)
 #wal_summary_keep_time = 14400          # in minutes (10 days); 0 disables removal
@@ -244,7 +257,15 @@
                                         # (SIGHUP to apply)
 #hot_standby = on                       # allow read-only queries during recovery
                                         # (change requires restart)
+#max_standby_archive_delay = 30s	# max delay before canceling queries
+					# when reading WAL from archive;
+					# -1 allows indefinite delay
+#max_standby_streaming_delay = 30s	# max delay before canceling queries
+					# when reading streaming WAL;
+					# -1 allows indefinite delay
 #hot_standby_feedback = off             # send info from standby to prevent query conflicts
+                                        # (SIGHUP to apply)
+#sync_replication_slots = off           # enables slot synchronization on the physical standby from the primary
                                         # (SIGHUP to apply)
 #wal_retrieve_retry_interval = 5000     # time to wait (ms) before retrying to
                                         # retrieve WAL after a failed attempt
@@ -257,6 +278,7 @@
 #max_logical_replication_workers = 4    # 0-262143; accepted, goopg runs no
                                         # logical-replication apply workers
                                         # (change requires restart)
+#max_parallel_apply_workers_per_subscription = 2 # taken from max_logical_replication_workers
 
 
 #------------------------------------------------------------------------------
@@ -335,7 +357,12 @@
 #log_min_messages = warning             # debug5..debug1 | info | notice |
                                         # warning | error | log | fatal | panic;
                                         # accepted, goopg's log does not filter by it
+#log_recovery_conflict_waits = off	# log standby recovery conflict waits
+					# >= deadlock_timeout
 #log_statement = 'none'                 # none | ddl | mod | all
+#log_temp_files = -1			# log temporary files equal or larger
+					# than the specified size in kilobytes;
+					# -1 disables, 0 logs all temp files
 #log_min_duration_statement = -1        # -1 disables; otherwise ms threshold
 
 # - What To Log -
@@ -372,6 +399,7 @@
 #jit_tuple_deforming = on               # allow JIT compilation of tuple deforming
 #jit_provider = 'llvmjit'               # JIT provider to use
 #compute_query_id = auto                # compute query identifiers
+#log_statement_stats = off              # log resource usage of each message; off | on
 #plan_cache_mode = auto                 # plan cache mode
 #check_function_bodies = on             # validate function bodies during creation
 #extra_float_digits = 1                 # float output precision adjustment
@@ -453,6 +481,8 @@
 #session_replication_role = 'origin'   # origin | replica | local
 #default_table_access_method = 'heap'   # accepted; goopg only implements heap
 #default_tablespace = ''                # accepted; goopg has no real tablespaces
+#temp_tablespaces = ''			# a list of tablespace names, '' uses
+					# only default tablespace
 #default_toast_compression = 'pglz'     # pglz | lz4; accepted, column default not GUC-driven
 #transaction_isolation = 'read committed'   # current-transaction read-only;
                                             # SHOW only
@@ -521,6 +551,7 @@
                                         # no catalog change on it) so test
                                         # setups that SET it succeed
 #debug_parallel_query = off             # off, on, regress; no-op in goopg
+#debug_logical_replication_streaming = buffered # buffered, immediate
                                         # (no parallel executor) — accepted so
                                         # test scripts that force parallel
                                         # plans don't fail on SET

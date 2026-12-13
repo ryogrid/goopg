@@ -79,3 +79,33 @@ func indexPredicateColumns(idx *catalog.Index, tbl *catalog.Table) []string {
 	})
 	return out
 }
+
+// indexExpressionColumns lists the table columns idx's key expressions read
+// (RelationGetIndexAttrBitmap's pull_varattnos over indexprs): changing one
+// changes the stored key, so it blocks a HOT update. An expression that
+// cannot be resolved answers every column, the safe side. M0148-0001c3a8b.
+func indexExpressionColumns(idx *catalog.Index, tbl *catalog.Table) []string {
+	if idx == nil || tbl == nil {
+		return nil
+	}
+	var out []string
+	for i, name := range idx.Columns {
+		if name != "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
+			continue
+		}
+		e, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], tbl)
+		if err != nil || e == nil {
+			all := make([]string, 0, len(tbl.Columns))
+			for _, c := range tbl.Columns {
+				all = append(all, c.Name)
+			}
+			return all
+		}
+		optimizer.WalkExprTree(e, func(x optimizer.Expr) {
+			if cr, ok := x.(*optimizer.ColumnRef); ok {
+				out = append(out, cr.Name)
+			}
+		})
+	}
+	return out
+}

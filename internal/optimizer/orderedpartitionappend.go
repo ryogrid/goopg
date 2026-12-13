@@ -70,15 +70,34 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 		}
 		members = append(members, partitionMember{root: m, scan: sc})
 	}
-	parent := partitionParentOf(cat, members[0].scan.Table)
+	// The queried (root) table is every leaf's topmost partitioned ancestor.
+	// A sub-partitioned member whose partitions are ordered trivially — one
+	// leaf — is flattened into the root's ordered Append, as
+	// accumulate_append_subpath pulls an ordered child Append's subpaths up
+	// (M0148-0001c3a8c). Each leaf is ordered by its top-level partition's
+	// bound in the root. A sub-partitioned member with more than one leaf
+	// would need its own Merge Append under the Append: not taken.
+	leaves := make([]*catalog.Table, len(members))
+	for i, m := range members {
+		leaves[i] = m.scan.Table
+	}
+	parent := partitionCommonAncestor(cat, leaves)
 	if parent == nil || !strings.EqualFold(parent.PartitionMethod, "RANGE") || len(parent.PartitionKey) == 0 {
 		return
 	}
-	for _, m := range members {
-		if m.scan.Table.PartitionParentOID != members[0].scan.Table.PartitionParentOID {
-			return // a multi-level hierarchy: not taken
+	tops := make([]*catalog.Table, len(members))
+	perTop := map[uint32]int{}
+	for i, m := range members {
+		t := topPartitionOf(cat, m.scan.Table, parent.OID)
+		if t == nil {
+			return
 		}
+		tops[i] = t
+		perTop[t.OID]++
 	}
+	// A sub-partitioned member with several leaves gets a Merge Append of
+	// their ordered scans in its place (slice 2): accumulate_append_subpath
+	// keeps a child MergeAppend as one subpath of the ordered Append.
 
 	// ORDER BY keys as expressions over the SetOp's output (through a top
 	// Project, adjust_appendrel_attrs' direction).
@@ -112,9 +131,10 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 	type memberPlan struct {
 		member partitionMember
 		idx    *catalog.Index
+		top    *catalog.Table
 	}
 	plans := make([]memberPlan, 0, len(members))
-	for _, m := range members {
+	for mi, m := range members {
 		mkeys := make([]Expr, len(keys))
 		for i, k := range keys {
 			mk, ok := memberKeyExpr(m.root, k)
@@ -138,20 +158,32 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 		if idx == nil {
 			return
 		}
-		plans = append(plans, memberPlan{member: m, idx: idx})
+		plans = append(plans, memberPlan{member: m, idx: idx, top: tops[mi]})
 	}
 
-	// partitions_are_ordered: RANGE with no default partition; the members
-	// in lower-bound order.
-	bounds := make([][]int64, len(plans))
+	// partitions_are_ordered: RANGE with no default partition; the
+	// top-level partitions in lower-bound order. A sub-partitioned member's
+	// leaves stay together, in PartitionDesc order, under its Merge Append.
+	var groups [][]int
+	groupOf := map[uint32]int{}
 	for i, mp := range plans {
-		b, ok := rangeLowerBound(mp.member.scan.Table, len(parent.PartitionKey))
+		gi, seen := groupOf[mp.top.OID]
+		if !seen {
+			gi = len(groups)
+			groupOf[mp.top.OID] = gi
+			groups = append(groups, nil)
+		}
+		groups[gi] = append(groups[gi], i)
+	}
+	bounds := make([][]int64, len(groups))
+	for gi, g := range groups {
+		b, ok := rangeLowerBound(plans[g[0]].top, len(parent.PartitionKey))
 		if !ok {
 			return
 		}
-		bounds[i] = b
+		bounds[gi] = b
 	}
-	order := make([]int, len(plans))
+	order := make([]int, len(groups))
 	for i := range order {
 		order[i] = i
 	}
@@ -167,16 +199,52 @@ func addOrderedPartitionAppendPaths(ordered *RelOptInfo, input Node, sortPathkey
 	for _, mp := range plans {
 		totalPages += float64(baseRelPages(mp.member.scan.Table, minmaxRelTuples(cat, mp.member.scan.Table)))
 	}
-	newRoots := make([]Node, 0, len(plans))
+	mergeKeys := make([]SortKey, len(keys))
+	for i, k := range keys {
+		mergeKeys[i] = SortKey{Expr: k, Desc: !sortPathkeys[i].SortAsc, NullsFirst: sortPathkeys[i].NullsFirst}
+	}
+	newRoots := make([]Node, 0, len(groups))
 	var startup, total, rows float64
-	for _, oi := range order {
-		mp := plans[oi]
-		scan := orderedMemberScan(cat, cp, mp.member.scan, mp.idx, backward, totalPages)
-		pc, _ := scan.(PlanCostCarrier).PlanCostInfo()
-		startup += pc.StartupCost
-		total += pc.TotalCost
-		rows += pc.PlanRows
-		newRoots = append(newRoots, replaceMemberLeaf(mp.member.root, scan))
+	for _, gi := range order {
+		var gStartup, gTotal, gRows float64
+		var gRoots []Node
+		for _, pi := range groups[gi] {
+			mp := plans[pi]
+			scan := orderedMemberScan(cat, cp, mp.member.scan, mp.idx, backward, totalPages)
+			pc, _ := scan.(PlanCostCarrier).PlanCostInfo()
+			gStartup += pc.StartupCost
+			gTotal += pc.TotalCost
+			gRows += pc.PlanRows
+			gRoots = append(gRoots, replaceMemberLeaf(mp.member.root, scan))
+		}
+		if len(gRoots) == 1 {
+			startup += gStartup
+			total += gTotal
+			rows += gRows
+			newRoots = append(newRoots, gRoots[0])
+			continue
+		}
+		// The sub-partitioned member's Merge Append (create_merge_append_path,
+		// cost_merge_append): a left-deep chain of merge links over its
+		// leaves, in PartitionDesc order.
+		var merge Node = gRoots[0]
+		for _, r := range gRoots[1:] {
+			merge = &SetOp{pos: head.pos, Left: merge, Right: r, Op: parser.SetOpUnion, All: true, MergeKeys: mergeKeys}
+		}
+		// The merge stands for the intermediate partition's own RTE
+		// (its apprelids), so EXPLAIN names it before its leaves.
+		if top := merge.(*SetOp); head.subpartRTIDs != nil {
+			if rt, ok := head.subpartRTIDs[plans[groups[gi][0]].top.OID]; ok {
+				top.RTID = rt
+				top.AppendRelName = head.AppendRelName
+				top.SubpartitionMerge = true
+			}
+		}
+		mc := mergeAppendCost(cp, len(gRoots), gRows, gStartup, gTotal)
+		startup += mc.Startup
+		total += mc.Total
+		rows += gRows
+		newRoots = append(newRoots, merge)
 	}
 	total += cp.cpuTupleCost * appendCPUCostMultiplier * rows
 
@@ -307,7 +375,11 @@ func rebuildUnionAllChain(head *SetOp, members []Node) *SetOp {
 	// links[0] is the top; links[len-1] joins the first two members.
 	var chain Node = members[0]
 	for i := 1; i < len(members); i++ {
-		src := links[len(links)-i]
+		// The top link (links[0], which carries the appendrel's RTID and
+		// name) always tops the rebuilt chain, also when it has fewer
+		// members than the original (a sub-partitioned member's leaves
+		// merged into one, M0148-0001c3a8c).
+		src := links[len(members)-1-i]
 		cp := *src
 		cp.PlanCost = PlanCost{}
 		cp.InitPlanCharge = InitPlanCharge{}
@@ -344,10 +416,47 @@ func partitionParentOf(cat catalog.Catalog, child *catalog.Table) *catalog.Table
 	return t
 }
 
+// partitionCommonAncestor is the lowest partitioned table every leaf is a
+// partition (or sub-partition) of: the appendrel's own table, whatever its
+// level in a deeper hierarchy. nil when there is none.
+func partitionCommonAncestor(cat catalog.Catalog, leaves []*catalog.Table) *catalog.Table {
+	if len(leaves) == 0 {
+		return nil
+	}
+	for cand := partitionParentOf(cat, leaves[0]); cand != nil; cand = partitionParentOf(cat, cand) {
+		all := true
+		for _, l := range leaves[1:] {
+			if topPartitionOf(cat, l, cand.OID) == nil {
+				all = false
+				break
+			}
+		}
+		if all {
+			return cand
+		}
+	}
+	return nil
+}
+
+// topPartitionOf is leaf's ancestor (or leaf itself) that is a direct
+// partition of rootOID; nil when leaf is not under it.
+func topPartitionOf(cat catalog.Catalog, leaf *catalog.Table, rootOID uint32) *catalog.Table {
+	for t := leaf; t != nil; {
+		if t.PartitionParentOID == rootOID {
+			return t
+		}
+		if t.PartitionParentOID == 0 {
+			return nil
+		}
+		t = partitionParentOf(cat, t)
+	}
+	return nil
+}
+
 // orderedMemberIndex is a plain ascending btree index on tbl whose leading
 // columns (or expression columns) are keys, in order; nil when there is none.
 func orderedMemberIndex(cat catalog.Catalog, tbl *catalog.Table, keys []Expr) *catalog.Index {
-	for _, ix := range cat.IndexesOnTable(tbl) {
+	for _, ix := range plannerIndexes(cat, tbl) {
 		if !ix.HasStorage() || ix.HasPredicate || !isBTreeIndex(ix) || ix.DeclaredHash || len(ix.Columns) < len(keys) {
 			continue
 		}
@@ -378,10 +487,12 @@ func orderedMemberIndex(cat catalog.Catalog, tbl *catalog.Table, keys []Expr) *c
 // key columns, integer-valued; MINVALUE sorts first. false for a default or
 // list partition, or a non-integer bound.
 func rangeLowerBound(tbl *catalog.Table, n int) ([]int64, bool) {
-	if len(tbl.PartitionBounds) != 1 {
+	// A sub-partitioned partition carries its own bound beside its
+	// children's (ownPartitionBound, M0148-0001c3a8c).
+	b, ok := ownPartitionBound(tbl)
+	if !ok {
 		return nil, false
 	}
-	b := tbl.PartitionBounds[0]
 	if b.IsDefault || b.IsHash || len(b.InValues) > 0 || len(b.FromValues) < n {
 		return nil, false
 	}

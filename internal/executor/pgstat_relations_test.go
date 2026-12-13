@@ -1,6 +1,10 @@
 package executor
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/goopg/goopg/internal/catalog"
+)
 
 // TestRelStatsAccumulateFlushGet verifies the three-tier relation-stats model:
 // transactional DML counters stage per session+transaction, fold into the
@@ -310,5 +314,21 @@ func TestRelStatsDropTableClearsAutovacuumTriggers(t *testing.T) {
 	m.dropTable(oid)
 	if dead, ins, mod := m.triggerSnapshot(oid); dead != 0 || ins != 0 || mod != 0 {
 		t.Errorf("after dropTable: dead=%d ins=%d mod=%d, want all zero", dead, ins, mod)
+	}
+}
+
+// TestUserTableVacuumCountFuncReadsSharedEntry pins M0149-0033e:
+// pg_stat_*_tables.vacuum_count reads the shared table entry that
+// pgstat_report_vacuum bumps, instead of a hard-coded 0.
+func TestUserTableVacuumCountFuncReadsSharedEntry(t *testing.T) {
+	const oid = uint32(0x7ffe0033)
+	if catalog.UserTableVacuumCountFunc == nil {
+		t.Fatal("catalog.UserTableVacuumCountFunc not installed")
+	}
+	before := catalog.UserTableVacuumCountFunc(oid)
+	relStats.reportVacuum(oid, 0, 0)
+	relStats.reportVacuum(oid, 0, 0)
+	if got := catalog.UserTableVacuumCountFunc(oid); before != "0" || got != "2" {
+		t.Fatalf("vacuum_count: before=%s after two VACUUMs=%s, want 0 then 2", before, got)
 	}
 }

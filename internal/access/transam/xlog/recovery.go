@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -2825,7 +2826,16 @@ func replayDecodedXLogRecord(mgr *storage.Manager, r Record) (bool, error) {
 		}
 	case RmgrDbase:
 		switch xlog.Header.Info & XLRRmgrInfoMask {
-		case xlogDbaseCreateWalLog, xlogDbaseCreateFileCopy:
+		case xlogDbaseCreateFileCopy:
+			// dbase_redo's FILE_COPY arm: copy the source database's files
+			// into the target directory (M0149-0030c). Before this the record
+			// was read as a WAL_LOG body: only base/<db> was created, outside
+			// the target tablespace and empty.
+			if err := applyDbaseCreateFileCopy(mgr, xlog.MainData); err != nil {
+				return false, err
+			}
+			return true, nil
+		case xlogDbaseCreateWalLog:
 			// B4.6 Stage 3: recreate base/<db_id> (idempotent). A real PG
 			// standby's dbase_redo does the same; goopg's own dirs persist
 			// across restart, so this is a defensive MkdirAll for the
@@ -2840,11 +2850,11 @@ func replayDecodedXLogRecord(mgr *storage.Manager, r Record) (bool, error) {
 			}
 			return true, nil
 		case xlogDbaseDrop:
-			dbOID, err := decodeXLogDbaseDrop(xlog.MainData)
+			dbOID, spcs, err := decodeXLogDbaseDropTablespaces(xlog.MainData)
 			if err != nil {
 				return false, err
 			}
-			if err := applyDbaseDrop(mgr, dbOID); err != nil {
+			if err := applyDbaseDrop(mgr, dbOID, spcs...); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -3525,6 +3535,11 @@ func replayDecodedXLogHeapInsert(mgr *storage.Manager, r Record, xlog *XLogDecod
 	if err != nil {
 		return err
 	}
+	if notFound, err := redoInsertBlockNotFound(mgr, block, xlog.Header.Info&xlogHeapInit != 0); err != nil {
+		return fmt.Errorf("wal: xlog heap-insert: %w", err)
+	} else if notFound {
+		return nil
+	}
 	page, skip, err := redoHeapPageForBlock(mgr, block, storage.LSN(r.EndLSN), xlog.Header.Info&xlogHeapInit != 0)
 	if err != nil {
 		return fmt.Errorf("wal: xlog heap-insert: %w", err)
@@ -3545,6 +3560,32 @@ func replayDecodedXLogHeapInsert(mgr *storage.Manager, r Record, xlog *XLogDecod
 	}
 	storage.MustHeader(page).SetLSN(storage.LSN(r.EndLSN))
 	return mgr.WriteBlock(block.Rel, block.Block, page)
+}
+
+// redoInsertBlockNotFound reports whether an insert-shaped record that does
+// not initialise its page targets a block past the end of the relation. Such
+// a record reads its page with RBM_NORMAL (heap_xlog_insert /
+// heap_xlog_multi_insert without XLOG_HEAP_INIT_PAGE → XLogReadBufferForRedo),
+// so the block is BLK_NOTFOUND and the redo does nothing
+// (XLogReadBufferExtended, xlogutils.c): the relation was truncated or dropped
+// later in the WAL, which makes the change moot. Extending instead handed the
+// insert an empty page — "slot 11 out of range [1,1]" — when a restarted
+// standby replayed, from its restartpoint, inserts into a table TRUNCATEd
+// before it stopped (recovery 040, M0149-0072f). As for the existing-page
+// skip, goopg records no invalid-page entry (ledger).
+//
+// heap update keeps the extending read: goopg's update emitter
+// (EncodeHeapUpdatePGVis) never sets XLOG_HEAP_INIT_PAGE, so a goopg
+// primary's update onto a new page would otherwise be lost (ledger).
+func redoInsertBlockNotFound(mgr *storage.Manager, block XLogBlockRef, init bool) (bool, error) {
+	if init || block.WillInit {
+		return false, nil
+	}
+	nblocks, err := mgr.NBlocks(block.Rel)
+	if err != nil {
+		return false, err
+	}
+	return block.Block >= nblocks, nil
 }
 
 // redoHeapPageForBlock acquires the heap page a PG-format redo routine is about
@@ -3718,6 +3759,11 @@ func replayDecodedXLogHeapMultiInsert(mgr *storage.Manager, r Record, xlog *XLog
 	if err != nil {
 		return err
 	}
+	if notFound, err := redoInsertBlockNotFound(mgr, block, isInit); err != nil {
+		return fmt.Errorf("wal: xlog heap-multi-insert: %w", err)
+	} else if notFound {
+		return nil
+	}
 	page, skip, err := redoHeapPageForBlock(mgr, block, storage.LSN(r.EndLSN), isInit)
 	if err != nil {
 		return fmt.Errorf("wal: xlog heap-multi-insert: %w", err)
@@ -3855,6 +3901,14 @@ func restoreDecodedXLogBlockImage(mgr *storage.Manager, block XLogBlockRef, lsn 
 	copy(page, block.Image)
 	storage.MustHeader(page).SetLSN(lsn)
 	return writeBlockOrExtend(mgr, block.Rel, block.Block, page)
+}
+
+// xlogHeapInsertFlags is xl_heap_insert.flags.
+func xlogHeapInsertFlags(mainData []byte) uint8 {
+	if len(mainData) < sizeOfXLogHeapInsertData {
+		return 0
+	}
+	return mainData[2]
 }
 
 func decodeXLogHeapInsertMainData(mainData []byte) (uint16, error) {
@@ -6870,7 +6924,25 @@ func applyTblspcCreate(mgr *storage.Manager, oid uint32, location string) error 
 }
 
 // applyTblspcDrop removes the pg_tblspc/<oid> directory (idempotent). B4.1d.
+//
+// tblspc_redo: the directories go only if empty. A standby backend's temp
+// files can still be there, so on failure replay resolves the conflict with
+// the backends that may use the tablespace (ResolveRecoveryConflictWithTablespace)
+// and tries again (M0149-0031d). If something still remains, PG only LOGs it;
+// goopg then removes the rest, as it did before, so goopg-private files it may
+// leave in a tablespace do not linger.
 func applyTblspcDrop(mgr *storage.Manager, oid uint32) error {
+	if storage.DestroyTablespaceDirectoriesRedo(mgr.DataDir(), oid) {
+		return nil
+	}
+	if st := dbaseRedoState.Load(); st != nil && st.ResolveConflictWithTablespace != nil {
+		st.ResolveConflictWithTablespace(oid)
+		if storage.DestroyTablespaceDirectoriesRedo(mgr.DataDir(), oid) {
+			return nil
+		}
+	}
+	slog.Info("directories for tablespace could not be removed", "tablespace", oid,
+		"hint", "You can remove the directories manually if necessary.")
 	if err := storage.DestroyTablespaceDirectories(mgr.DataDir(), oid); err != nil {
 		return fmt.Errorf("wal: tblspc-drop replay: %w", err)
 	}
@@ -6887,13 +6959,27 @@ func decodeXLogDbaseCreateWalLog(mainData []byte) (dbOID, tsOID uint32, err erro
 }
 
 // decodeXLogDbaseDrop parses a PG xl_dbase_drop_rec main-data body {db_id Oid,
-// ntablespaces int32, tablespace_ids[] Oid}. Only db_id is needed for goopg's
-// single-tablespace replay. B4.6 Stage 3.
+// ntablespaces int32, tablespace_ids[] Oid}. B4.6 Stage 3; the tablespace
+// list since M0149-0036.
 func decodeXLogDbaseDrop(mainData []byte) (dbOID uint32, err error) {
+	dbOID, _, err = decodeXLogDbaseDropTablespaces(mainData)
+	return dbOID, err
+}
+
+// decodeXLogDbaseDropTablespaces is decodeXLogDbaseDrop with the record's
+// tablespace list, the directories dbase_redo removes.
+func decodeXLogDbaseDropTablespaces(mainData []byte) (dbOID uint32, spcs []uint32, err error) {
 	if len(mainData) < 8 {
-		return 0, fmt.Errorf("wal: xl_dbase_drop_rec main-data len %d (want >= 8)", len(mainData))
+		return 0, nil, fmt.Errorf("wal: xl_dbase_drop_rec main-data len %d (want >= 8)", len(mainData))
 	}
-	return binary.LittleEndian.Uint32(mainData[0:4]), nil
+	n := int(int32(binary.LittleEndian.Uint32(mainData[4:8])))
+	if n < 0 || len(mainData) < 8+4*n {
+		return 0, nil, fmt.Errorf("wal: xl_dbase_drop_rec with %d tablespaces in %d bytes", n, len(mainData))
+	}
+	for i := 0; i < n; i++ {
+		spcs = append(spcs, binary.LittleEndian.Uint32(mainData[8+4*i:]))
+	}
+	return binary.LittleEndian.Uint32(mainData[0:4]), spcs, nil
 }
 
 // applyDbaseCreate recreates the base/<db_id> directory (idempotent). goopg's
@@ -6910,13 +6996,31 @@ func applyDbaseCreate(mgr *storage.Manager, dbOID uint32) error {
 	return nil
 }
 
-// applyDbaseDrop removes the base/<db_id> directory (idempotent). B4.6 Stage 3.
-func applyDbaseDrop(mgr *storage.Manager, dbOID uint32) error {
-	dir := filepath.Join(mgr.DataDir(), "base", strconv.FormatUint(uint64(dbOID), 10))
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("wal: dbase-drop replay RemoveAll %q: %w", dir, err)
+// applyDbaseDrop is dbase_redo's XLOG_DBASE_DROP arm (idempotent): in hot
+// standby the database's backends are forced off first
+// (ResolveRecoveryConflictWithDatabase, M0149-0031a), then the
+// database's logical slots are dropped (ReplicationSlotsDropDBSlots) and its
+// directory in each listed tablespace is removed. An empty list removes
+// base/<db_id>. B4.6 Stage 3; slots and tablespaces since M0149-0036.
+func applyDbaseDrop(mgr *storage.Manager, dbOID uint32, spcs ...uint32) error {
+	if st := dbaseRedoState.Load(); st != nil && st.ResolveConflictWithDatabase != nil {
+		st.ResolveConflictWithDatabase(dbOID)
 	}
-	return nil
+	if st := dbaseRedoState.Load(); st != nil && st.DropDBSlots != nil {
+		st.DropDBSlots(dbOID)
+	}
+	if len(spcs) == 0 {
+		spcs = []uint32{defaultTablespaceOID}
+	}
+	for _, spc := range spcs {
+		dir := filepath.Join(mgr.DataDir(), databasePath(dbOID, spc))
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("wal: dbase-drop replay RemoveAll %q: %w", dir, err)
+		}
+	}
+	// The goopg relation-size sidecar's directory goes with the database —
+	// not with a movedb's drop of the old tablespace's copy. M0149-0006b.
+	return storage.RemoveGoopgRelStatsSidecarIfDatabaseGone(mgr.DataDir(), dbOID)
 }
 
 // clogSLRUPagesPerSegment mirrors mvcc's slruPagesPerSegment (clog.go:549) —

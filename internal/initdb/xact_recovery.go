@@ -141,6 +141,7 @@ func replayCLogFromWAL(walDir string, clog *transam.CLog, txnMgr *transam.Manage
 			// COMMIT/ABORT (and their two-phase variants, which goopg refuses
 			// in the physical pass).
 			op := r.XLog.Header.Info & xlog.XlogXactOpMask
+			replayXactOrigin(txnMgr, r, op)
 			prepared := op == xlog.XlogXactCommitPrepared || op == xlog.XlogXactAbortPrepared
 			if op != xlog.XlogXactCommit && op != xlog.XlogXactAbort && !prepared {
 				continue
@@ -339,4 +340,27 @@ func replayStartFromControl(walDir string, records []xlog.Record, startIdx int) 
 		}
 	}
 	return startIdx
+}
+
+// replayXactOrigin is the replication-origin step of xact redo: a commit or
+// abort record naming an origin (xact_redo_commit / xact_redo_abort) and a
+// prepare record (PrepareRedoAdd) move that origin to the remote position
+// they carry, with the record's end as its local position
+// (replorigin_advance, go_backward = false). It runs after
+// StartupReplicationOrigin restored the checkpoint's positions. M0149-0056d.
+func replayXactOrigin(txnMgr *transam.Manager, r xlog.Record, op uint8) {
+	id := r.XLog.RecordOrigin
+	if id == 0 {
+		return
+	}
+	switch op {
+	case xlog.XlogXactPrepare:
+		if st, err := xlog.ParseTwoPhaseState(r.XLog.MainData); err == nil {
+			txnMgr.RedoAdvanceReplOrigin(id, st.OriginLSN, r.EndLSN)
+		}
+	case xlog.XlogXactCommit, xlog.XlogXactAbort, xlog.XlogXactCommitPrepared, xlog.XlogXactAbortPrepared:
+		if parsed, err := xlog.ParseXactRecord(r.XLog.Header.Info, r.XLog.MainData); err == nil {
+			txnMgr.RedoAdvanceReplOrigin(id, parsed.OriginLSN, r.EndLSN)
+		}
+	}
 }

@@ -6,6 +6,7 @@ package analyzer
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -61,6 +62,7 @@ type AnalyzeError struct {
 	Code    string
 	Message string
 	Hint    string // optional hint; propagated to PlanError.Hint by toPlanError. M0097-0004.
+	Detail  string // optional errdetail; propagated to PlanError.Detail by toPlanError.
 }
 
 func (e *AnalyzeError) Error() string {
@@ -1581,7 +1583,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-			if !isComparable(leftTyp, rightTyp) {
+			if !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) {
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s has incompatible operand types %q and %q", x.Op, leftTyp.Name, rightTyp.Name))
 			}
 			return catalog.Type{Name: "bool"}, nil
@@ -2625,8 +2627,8 @@ func tableFuncBaseColumns(tf *parser.TableFuncRef, alias string, colAliases []st
 	}
 	switch strings.ToLower(tf.Name) {
 	case "pg_get_publication_tables":
-		names := []string{"relid", "attrs", "qual"}
-		types := []string{"oid", "text", "text"}
+		names := []string{"pubid", "relid", "attrs", "qual"}
+		types := []string{"oid", "oid", "int2vector", "pg_node_tree"}
 		for i := range names {
 			if i < len(colAliases) && colAliases[i] != "" {
 				names[i] = colAliases[i]
@@ -2712,6 +2714,24 @@ func tableFuncBaseColumns(tf *parser.TableFuncRef, alias string, colAliases []st
 		// planner's planRecordFuncScan arm. M0149-0021.
 		names := []string{"lsn", "labelfile", "spcmapfile"}
 		types := []string{"pg_lsn", "text", "text"}
+		for i := range names {
+			if i < len(colAliases) && colAliases[i] != "" {
+				names[i] = colAliases[i]
+			}
+		}
+		cols := make([]catalog.Column, len(names))
+		for i := range names {
+			cols[i] = catalog.Column{Name: names[i], Type: catalog.Type{Name: types[i]}, Ordinal: i}
+		}
+		return cols
+	case "pg_create_physical_replication_slot", "pg_create_logical_replication_slot":
+		// Both return one record of OUT parameters (slot_name name, lsn
+		// pg_lsn) (pg_proc.dat). Mirrors the planner's planRecordFuncScan arm
+		// (M0149-0060); without this a column reference such as
+		// `SELECT lsn FROM pg_create_physical_replication_slot('s', true)`
+		// failed to resolve. M0149-0078j.
+		names := []string{"slot_name", "lsn"}
+		types := []string{"name", "pg_lsn"}
 		for i := range names {
 			if i < len(colAliases) && colAliases[i] != "" {
 				names[i] = colAliases[i]
@@ -2894,9 +2914,10 @@ func compositeFuncColumns(funcName string) []catalog.Column {
 	switch strings.ToLower(funcName) {
 	case "pg_get_publication_tables":
 		return []catalog.Column{
-			{Name: "relid", Type: catalog.Type{Name: "oid"}, Ordinal: 0},
-			{Name: "attrs", Type: catalog.Type{Name: "text"}, Ordinal: 1},
-			{Name: "qual", Type: catalog.Type{Name: "text"}, Ordinal: 2},
+			{Name: "pubid", Type: catalog.Type{Name: "oid"}, Ordinal: 0},
+			{Name: "relid", Type: catalog.Type{Name: "oid"}, Ordinal: 1},
+			{Name: "attrs", Type: catalog.Type{Name: "int2vector"}, Ordinal: 2},
+			{Name: "qual", Type: catalog.Type{Name: "pg_node_tree"}, Ordinal: 3},
 		}
 	}
 	return nil
@@ -3270,6 +3291,9 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			rels = append(rels, scopeRel{table: tbl, alias: item.Base.Alias})
 		}
 		for _, j := range item.Joins {
+			if err := checkLateralJoinTypeRefs(j, rels); err != nil {
+				return nil, err
+			}
 			var rt *catalog.Table
 			if j.Right.Subquery != nil {
 				// LATERAL subquery in a JOIN: pass the accumulated left-side
@@ -3293,6 +3317,113 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 		}
 	}
 	return rels, nil
+}
+
+// checkLateralJoinTypeRefs rejects a reference from the right side of a RIGHT
+// or FULL join to the join's left side — upstream's check_lateral_ref_ok
+// (parse_relation.c). transformFromClauseItem (parse_clause.c) transforms
+// a JOIN's right input with the left namespace marked p_lateral_only, and
+// p_lateral_ok only when the join type is INNER or LEFT: SQL:2008 keeps the
+// left table in scope but makes reaching it from a RIGHT/FULL right side an
+// error rather than an invisible item.
+//
+// goopg checks the arguments of a table function on the right side — a
+// function in FROM is implicitly LATERAL. Without the check such a reference
+// reached the executor, where `int4_tbl a RIGHT JOIN LATERAL
+// generate_series(0, a.f1)` ran the series up to 2^31 and wedged the regress
+// suite's join case (AI-20261212-002211-001).
+//
+// A LATERAL sub-SELECT on the right side is not checked yet (deferral ledger,
+// 2026-12-12): its body can shadow the left names, so the check belongs in
+// sub-select column resolution.
+func checkLateralJoinTypeRefs(j parser.JoinExpr, left []scopeRel) error {
+	if j.Type != parser.JoinRight && j.Type != parser.JoinFull {
+		return nil
+	}
+	tf := j.Right.TableFunc
+	if tf == nil || len(left) == 0 {
+		return nil
+	}
+	args := append([]parser.Expr(nil), tf.Args...)
+	for _, rf := range tf.RowsFuncs {
+		args = append(args, rf.Args...)
+	}
+	var found *AnalyzeError
+	visit := func(cr *parser.ColumnRef) {
+		if found != nil {
+			return
+		}
+		for _, rel := range left {
+			if rel.table == nil {
+				continue
+			}
+			hit := false
+			if cr.Table != "" {
+				hit = scopeRelMatches(rel, cr.Table, cr.Schema)
+			} else {
+				for _, c := range rel.table.Columns {
+					if strings.EqualFold(c.Name, cr.Column) {
+						hit = true
+						break
+					}
+				}
+			}
+			if hit {
+				refname := rel.alias
+				if refname == "" {
+					refname = rel.table.Name
+				}
+				found = &AnalyzeError{Pos: cr.Pos(), Code: "42P10",
+					Message: fmt.Sprintf("invalid reference to FROM-clause entry for table %q", refname),
+					Detail:  "The combining JOIN type must be INNER or LEFT for a LATERAL reference."}
+				return
+			}
+		}
+	}
+	for _, a := range args {
+		visitColumnRefsOutsideSubqueries(reflect.ValueOf(a), visit, 0)
+		if found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+// visitColumnRefsOutsideSubqueries calls visit on every *parser.ColumnRef
+// reachable from v through exported fields, not descending into nested
+// SELECTs (their own FROM lists can shadow outer names).
+func visitColumnRefsOutsideSubqueries(v reflect.Value, visit func(*parser.ColumnRef), depth int) {
+	if depth > 64 || !v.IsValid() {
+		return
+	}
+	switch v.Kind() {
+	case reflect.Interface:
+		if !v.IsNil() {
+			visitColumnRefsOutsideSubqueries(v.Elem(), visit, depth+1)
+		}
+	case reflect.Ptr:
+		if v.IsNil() || !v.CanInterface() {
+			return
+		}
+		switch x := v.Interface().(type) {
+		case *parser.ColumnRef:
+			visit(x)
+			return
+		case *parser.SelectStmt:
+			return
+		}
+		visitColumnRefsOutsideSubqueries(v.Elem(), visit, depth+1)
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			if f := v.Field(i); f.CanInterface() {
+				visitColumnRefsOutsideSubqueries(f, visit, depth+1)
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			visitColumnRefsOutsideSubqueries(v.Index(i), visit, depth+1)
+		}
+	}
 }
 
 // applyRangeVarColumnAliases returns a shallow copy of tbl with
@@ -3694,6 +3825,26 @@ func isByteaOrUnknown(t catalog.Type) bool {
 		return true
 	}
 	return strings.ToLower(t.Name) == "bytea"
+}
+
+// xidIntEquality reports xid = int4 / xid <> int4 (xideqint4 / xidneqint4 in
+// pg_operator.dat), either operand order. PG defines no ordering operators
+// for the pair. The analyzer types an integer literal as int8, so any integer
+// width is accepted. 020_messages.pl filters
+// pg_logical_slot_get_binary_changes on `xid = 0` (M0149-0051).
+func xidIntEquality(op parser.OpCode, left, right catalog.Type) bool {
+	if op != parser.OpEq && op != parser.OpNe {
+		return false
+	}
+	isXid := func(t catalog.Type) bool { return !t.IsArray && strings.EqualFold(t.Name, "xid") }
+	isInt := func(t catalog.Type) bool {
+		switch strings.ToLower(t.Name) {
+		case "int2", "int4", "int8", "integer", "smallint", "bigint":
+			return !t.IsArray
+		}
+		return false
+	}
+	return (isXid(left) && isInt(right)) || (isInt(left) && isXid(right))
 }
 
 func isComparable(left, right catalog.Type) bool {

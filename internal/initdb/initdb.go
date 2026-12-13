@@ -210,7 +210,7 @@ func defaultGoopgFeatures() []byte {
 		storage.VMWALLoggedFeature + "\n" + clogCompleteHistoryFeature + "\n" +
 		PostgresCatalogsAtBase5Feature + "\n" + Template1AtBase1Feature + "\n" +
 		catalog.FixedLengthGeoTidFeature + "\n" + catalog.FixedLengthMoneyFeature + "\n" +
-		catalog.FixedLengthAclItemFeature + "\n")
+		catalog.FixedLengthAclItemFeature + "\n" + catalog.ExpressionIndexTupleKeysFeature + "\n")
 }
 
 // clogCompleteHistoryFeature says this binary's initdb created the cluster:
@@ -501,6 +501,60 @@ func CreatePerDatabaseScaffolding(dataDir string, dbOID uint32) error {
 	return copyBootstrapCatalogImage(dataDir, dbOID)
 }
 
+// CopyDatabaseDirectory is copydir(src, dst, false) as CREATE DATABASE …
+// STRATEGY=FILE_COPY and movedb use it: every regular file of the source
+// database directory (GetDatabasePath(srcDB, srcSpc): base/<db> or
+// pg_tblspc/<spc>/<version>/<db>) is copied into a new destination directory
+// (fsynced, written via temp + rename), subdirectories are not.
+// M0149-0030b/0030a.
+func CopyDatabaseDirectory(dataDir string, srcDB, srcSpc, dstDB, dstSpc uint32) error {
+	srcDir := filepath.Join(dataDir, storage.DatabaseDir(srcDB, srcSpc))
+	dstDir := filepath.Join(dataDir, storage.DatabaseDir(dstDB, dstSpc))
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return fmt.Errorf("could not open directory %q: %w", srcDir, err)
+	}
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return fmt.Errorf("could not create directory %q: %w", dstDir, err)
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(srcDir, e.Name()))
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dstDir, e.Name())
+		tmp := dst + ".tmp"
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			return err
+		}
+	}
+	if d, err := os.Open(dstDir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	// The relation-size sidecar is part of the database's files but lives
+	// outside its directory. M0149-0006b.
+	return storage.CopyGoopgRelStatsSidecar(dataDir, srcDB, dstDB)
+}
+
 // template0DbOid is template0's pg_database OID (initdb seeds 1=template1,
 // 4=template0, 5=postgres).
 const template0DbOid uint32 = 4
@@ -625,11 +679,12 @@ func refreshTemplate0Image(dataDir string) error {
 // matters for replay: a crash between the removal and the DROP DATABASE
 // WAL record becoming durable must not turn a replay into a hard failure.
 func RemovePerDatabaseScaffolding(dataDir string, dbOID uint32) error {
-	dbDir := filepath.Join(dataDir, "base", strconv.FormatUint(uint64(dbOID), 10))
-	if err := os.RemoveAll(dbDir); err != nil {
-		return fmt.Errorf("remove base/%d: %w", dbOID, err)
+	rel := storage.DatabaseDir(dbOID, storage.DatabaseTablespace(dbOID))
+	if err := os.RemoveAll(filepath.Join(dataDir, rel)); err != nil {
+		return fmt.Errorf("remove %s: %w", rel, err)
 	}
-	return nil
+	// The relation-size sidecar's directory goes with it. M0149-0006b.
+	return storage.RemoveGoopgRelStatsSidecar(dataDir, dbOID)
 }
 
 // setupWALDir relocates pg_wal outside the data directory, mirroring

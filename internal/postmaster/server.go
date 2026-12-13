@@ -276,6 +276,11 @@ type Config struct {
 	// docs/design/0005-0001-streaming-replication-architecture.md.
 	Slots *xlog.Slots
 
+	// WalLevel is the server's wal_level GUC. On a standby at "logical",
+	// a replayed catalog snapshot conflict also invalidates the logical
+	// slots it obsoletes (ResolveRecoveryConflictWithSnapshot). M0149-0039.
+	WalLevel string
+
 	// SyncRep is the synchronous-replication wait primitive
 	// (M0102-0005). When non-nil the commit path may call
 	// SyncRep.WaitForLSN(commitLSN, mode) after local flush, and the
@@ -288,6 +293,9 @@ type Config struct {
 	// itself so the pg_stat_replication virtual view can render a
 	// live row per active sender. nil makes registration a no-op.
 	WalSenders *xlog.Senders
+	// WalSubscribers, when set, is where the logical replication workers
+	// register for pg_stat_subscription. M0149-0081a.
+	WalSubscribers *xlog.Subscribers
 
 	// WAL exposes the WAL writer's WrittenLSN() so IDENTIFY_SYSTEM
 	// can report a current xlogpos. nil → IDENTIFY_SYSTEM reports
@@ -374,6 +382,11 @@ func (c *Config) defaults() {
 // Once Run returns, the Server cannot be restarted.
 type Server struct {
 	cfg Config
+
+	// tableSyncRetry holds each subscription's pending tablesync retry
+	// timer (tablesync_retry.go); a newer refresh replaces it.
+	tableSyncRetryMu sync.Mutex
+	tableSyncRetry   map[uint32]*time.Timer
 
 	listener net.Listener
 	ready    chan struct{} // closed once listener is bound
@@ -496,6 +509,12 @@ func New(cfg Config) *Server {
 	// M0100-0006b: wire spec-insert registry cleanup on transaction end.
 	if cfg.TxnMgr != nil {
 		cfg.TxnMgr.SetOnTxnEnd(executor.DeregisterSpecXID)
+		// track_commit_timestamp (postmaster context). M0149-0061j.
+		if cfg.Registry != nil {
+			if v, ok := cfg.Registry.Get("track_commit_timestamp"); ok {
+				cfg.TxnMgr.SetTrackCommitTimestamp(v.Display() == "on")
+			}
+		}
 	}
 	// M0100-0006b: propagate SET application_name to the activity registry
 	// so pg_locks JOIN with pg_stat_activity reflects the updated name.
@@ -540,6 +559,9 @@ func New(cfg Config) *Server {
 	// wired (PubSub + storage handles). Server.Run starts it so its
 	// lifetime matches the listener's. M0103-0002.
 	if cfg.PubSub != nil && cfg.hasStorage() {
+		// pg_subscription_rel durability (M0149-0061m): every tablesync
+		// state change is journaled to the subscription database's heap.
+		cfg.PubSub.SetSubscriptionRelHook(s.journalSubscriptionRel)
 		s.applyLauncher = replication.NewApplyLauncher(replication.ApplyLauncherConfig{
 			PubSub:  cfg.PubSub,
 			Catalog: cfg.Catalog,
@@ -547,6 +569,21 @@ func New(cfg Config) *Server {
 			TxnMgr:  cfg.TxnMgr,
 			Slots:   cfg.Slots,
 			Logger:  cfg.Logger,
+			Setting: func(name string) (string, bool) {
+				if cfg.Registry == nil {
+					return "", false
+				}
+				v, ok := cfg.Registry.Get(name)
+				if !ok {
+					return "", false
+				}
+				return v.Display(), true
+			},
+			Subscribers: cfg.WalSubscribers,
+			NextPID:     func() uint32 { return s.nextPID.Add(1) },
+			// Two-phase apply (M0149-0068b).
+			PersistSubscription: s.persistSubscriptionRow,
+			ApplyPrepared:       applyPreparedHooks{s: s},
 		})
 	}
 
@@ -557,6 +594,17 @@ func New(cfg Config) *Server {
 	// replication.WriteQueryErrorFunc.
 	s.replHandler = replication.NewHandler(
 		replication.Config{
+			// GetActiveWalLevelOnStandby: the primary's wal_level as the
+			// replayed XLOG_PARAMETER_CHANGE left it in pg_control.
+			// M0149-0039.
+			StandbyWalLevelInsufficient: func() bool {
+				if cfg.IsStandby == nil || !cfg.IsStandby() || cfg.DataDir == "" {
+					return false
+				}
+				cd, err := control.ReadControlFile(cfg.DataDir)
+				return err == nil && cd.WalLevel < 2 // WAL_LEVEL_LOGICAL
+			},
+			IsStandby:      func() bool { return cfg.IsStandby != nil && cfg.IsStandby() },
 			Logger:         cfg.Logger,
 			Catalog:        cfg.Catalog,
 			PubSub:         cfg.PubSub,
@@ -569,6 +617,36 @@ func New(cfg Config) *Server {
 			SystemID:       cfg.SystemID,
 			Timeline:       cfg.Timeline,
 			Stopping:       s.walsndStopping,
+			TopLevelXid:    topLevelXidFunc(cfg.TxnMgr),
+			LogStandbySnapshot: func() error {
+				return executor.LogStandbySnapshot(cfg.WAL, cfg.TxnMgr)
+			},
+			OldestSafeDecodingXid: func() storage.TransactionID {
+				if cfg.TxnMgr == nil {
+					return 0
+				}
+				return cfg.TxnMgr.OldestRunningXid()
+			},
+			CheckpointRedoLSN: func() uint64 {
+				if cfg.Checkpointer != nil {
+					if r := cfg.Checkpointer.CheckpointRedoLSN(); r > 0 {
+						return r
+					}
+				}
+				// Before this run's first checkpoint, GetRedoRecPtr is the
+				// redo pointer recovery started from (pg_control).
+				return control.StartupRedoLSN1(cfg.DataDir)
+			},
+			Setting: func(name string) (string, bool) {
+				if cfg.Registry == nil {
+					return "", false
+				}
+				v, ok := cfg.Registry.Get(name)
+				if !ok {
+					return "", false
+				}
+				return v.Display(), true
+			},
 		},
 		s.writeQueryError,
 		backup.NewHandler(backup.Config{
@@ -1389,16 +1467,27 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 		// state/query columns at their initial Register-time values for the
 		// backend's entire lifetime (found via the partition-drop-index-locking
 		// isolation spec: s.query always blank, s.state always "active").
+		// A replication connection is a walsender from its startup packet on
+		// (am_walsender, B_WAL_SENDER), and a physical one (replication=true)
+		// is connected to no database, so its datname is NULL; a logical one
+		// (replication=database) has its database. M0149-0078c.
+		backendType, datName := "client_backend", params["database"]
+		if isReplication {
+			backendType = "walsender"
+			if params["replication"] != "database" {
+				datName = ""
+			}
+		}
 		reg.RegisterAt(procNum, &activity.Backend{
 			PID:             pidStr,
-			DatName:         params["database"],
+			DatName:         datName,
 			UserName:        user,
 			ApplicationName: app,
 			ClientAddr:      clientAddr,
 			ClientPort:      clientPort,
 			BackendStart:    time.Now().UTC().Format(time.RFC3339Nano),
 			State:           "active",
-			BackendType:     "client_backend",
+			BackendType:     backendType,
 		})
 		// Register this goroutine so pool / AIO / spill wait-event hooks
 		// can find the correct procNum via activity.LookupCurrentGoroutine.
@@ -1430,7 +1519,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// upstream's `!am_superuser` gate.
 	if db := params["database"]; db != "" && !isReplication && reg != nil {
 		if limReg, ok := s.cfg.Catalog.(databaseConnLimitRegistry); ok {
-			if limit := limReg.DatabaseConnLimit(db); limit >= 0 && !isSuperuserRoleName(user) {
+			if limit := limReg.DatabaseConnLimit(db); limit >= 0 && !s.roleIsSuperuser(user) {
 				if count := reg.CountByDatName(db); count > limit {
 					s.writeFatal(w, errcodes.TooManyConnections,
 						fmt.Sprintf("too many connections for database %q", db))
@@ -1506,7 +1595,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// per-connection, so pg_dump treated every connection — including the
 	// bootstrap "postgres" superuser — as unprivileged and silently skipped
 	// dumping ALL subscriptions (DU-002 slice 423).
-	if isSuperuserRoleName(user) {
+	if s.roleIsSuperuser(user) {
 		_ = sess.SetInternal("is_superuser", "on")
 	}
 	// in_hot_standby (GUC_REPORT): on while the server is a hot standby,
@@ -1532,6 +1621,30 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// only echoed application_name/session_authorization/is_superuser from
 	// the startup packet and silently dropped every other key, so none of
 	// the above ever reached the backend's runtime GUC state.
+	//
+	// The login role needs SET privilege on a superuser-only parameter, and
+	// without it PG refuses the connection. The hook must be installed
+	// first, because an uninstalled one allows everything;
+	// runPostStartupLoop replaces it with one that follows SET ROLE. Other
+	// errors are still ignored, where PG's are FATAL too (ledgered).
+	// M0149-0080g.
+	sess.SetPrivilegeHook(
+		func() string { return s.nonSuperuserName(user) },
+		func(role, name string) bool { return executor.ParameterSetAllowed(s.cfg.Catalog, role, name) })
+	setStartup := func(name, val string) bool {
+		var verr *misc.ValidationError
+		if err := sess.SetStartup(name, val); errors.As(err, &verr) && verr.SQLState() == string(errcodes.InsufficientPrivilege) {
+			logger.Error("FATAL: " + verr.Msg)
+			s.writeFatal(w, errcodes.InsufficientPrivilege, verr.Msg)
+			return false
+		}
+		return true
+	}
+	for name, val := range parsePGOptions(params["options"]) {
+		if !setStartup(name, val) {
+			return
+		}
+	}
 	for name, val := range params {
 		switch name {
 		case "user", "database", "application_name", "replication", "options":
@@ -1540,10 +1653,9 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 		if strings.HasPrefix(name, "_pq_.") {
 			continue
 		}
-		_ = sess.SetStartup(name, val)
-	}
-	for name, val := range parsePGOptions(params["options"]) {
-		_ = sess.SetStartup(name, val)
+		if !setStartup(name, val) {
+			return
+		}
 	}
 
 	// Now wire the per-session ParameterStatus emitter so subsequent
@@ -1572,6 +1684,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// can tear this connection down (cancelling connCtx fires the FATAL path at the
 	// top of the serve loop). M0118-0009.
 	cancelEntry.setTerminate(cancel)
+	cancelEntry.setBackend(procNum, params["database"])
 
 	if err := s.sendStartupReply(w, sess, pid, secret); err != nil {
 		logger.Info("startup reply failed", "err", err)
@@ -1594,12 +1707,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 // 22023 `invalid value for parameter "replication"`.
 // (review/260831-2 CP-5)
 // isSuperuserRoleName reports whether roleName is the bootstrap
-// superuser. goopg has no CREATE ROLE ... SUPERUSER attribute tracking
-// (the whole privilege model is the bootstrap "postgres" role vs.
-// everything else — see connTxState.NonSuperuserRole and its SET
-// ROLE / SET SESSION AUTHORIZATION call sites in query.go, which use
-// the same case-insensitive "POSTGRES" special case), so this mirrors
-// that convention rather than introducing a separate one.
+// superuser; roleIsSuperuser also covers the SUPERUSER attribute.
 func isSuperuserRoleName(roleName string) bool {
 	return strings.EqualFold(strings.TrimSpace(roleName), "postgres")
 }
@@ -1842,6 +1950,21 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 	if connTx == nil || !connTx.InExplicit() || s.cfg.TxnMgr == nil {
 		return
 	}
+	// As on ROLLBACK, what the transaction changed outside its heap rows
+	// (TRUNCATE, created and dropped relations, ACLs) is put back first.
+	if sess := connTx.Session(); sess != nil && s.cfg.Catalog != nil {
+		ectx := executor.NewContext()
+		defer ectx.CloseSubPlans()
+		ectx.Ctx = context.Background() // the connection's is cancelled
+		ectx.Pool, ectx.Catalog, ectx.TxnMgr = s.cfg.Pool, s.cfg.Catalog, s.cfg.TxnMgr
+		ectx.WAL, ectx.VM, ectx.FSM, ectx.Tx = s.cfg.WAL, s.cfg.VM, s.cfg.FSM, connTx.Tx()
+		if s.pc != nil {
+			ectx.OnCommitDDL = s.pc.Invalidate
+		}
+		ectx.CurrentDatabaseOid = resolveConnDBOid(s.cfg.Catalog, connTx.DBName)
+		ectx.Session = sess
+		executor.ProcessRollbackUndos(ectx, sess)
+	}
 	_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
 	if s.cfg.Catalog != nil {
 		undoEnumDDLForRollback(connTx, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connTx.DBName))
@@ -1911,13 +2034,19 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// SESSION AUTHORIZATION. M0134-0009.
 	connTx.LoginUser = loginUser
 	connTx.SessionUser = loginUser
+	s.refreshSessionRole(connTx)
+	// PostgresMain reports STATE_IDLE before it reads the first command
+	// (pgstat_report_activity(STATE_IDLE, NULL)), so a walsender that has not
+	// run a replication command yet shows state idle. M0149-0078c.
+	if reg := s.cfg.Activity; reg != nil && isReplication {
+		reg.UpdateState(procNum, "idle", "")
+	}
 	// set_config_option's PGC_SUSET check: a non-superuser role may SET /
 	// RESET a superuser-only parameter only with SET on it
-	// (pg_parameter_acl). connTx.NonSuperuserRole is "" while the effective
-	// role is a superuser; a SECURITY DEFINER call overrides it through
-	// SessionRegistry.PushRole. M0146-0158.
+	// (pg_parameter_acl). A SECURITY DEFINER call overrides the role
+	// through SessionRegistry.PushRole. M0146-0158, M0149-0080g.
 	sess.SetPrivilegeHook(
-		func() string { return connTx.NonSuperuserRole },
+		func() string { return s.nonSuperuserRole(connTx) },
 		func(role, name string) bool { return executor.ParameterSetAllowed(s.cfg.Catalog, role, name) })
 	// Stable per-connection lock-manager identity for transaction-scoped LOCK
 	// TABLE heavyweight locks (M0118-0003 lock-nowait). Minted once from the
@@ -1960,6 +2089,16 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	connTx.BackendPID = pid
 	connTx.NotifySession = sess
 	defer s.notify.RemoveSession(sess)
+	// pgstat_shutdown_hook: the backend's pending statistics are flushed at
+	// exit. Registered early so it runs after the teardown defers below (the
+	// open-transaction rollback folds its staged counts first). M0149-0032e.
+	defer func() {
+		var dbOid uint32
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && im != nil {
+			dbOid = im.DatabaseOid(connTx.DBName)
+		}
+		executor.FlushSessionStats(sess.UniqueID(), dbOid)
+	}()
 	// Map this connection's transaction-scoped lock identity to its backend PID
 	// so transaction-scoped relation locks (LOCK TABLE / DDL / scan-read ACCESS
 	// SHARE) held on the executor's tableLockMgr surface in pg_locks with a PID
@@ -1994,6 +2133,11 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// forever, deadlocking every concurrent backend waiting on it via
 	// epqWait → WaitForXID (the pgbench TPC-B UPDATE-contention hang).
 	defer s.rollbackOpenTxnOnTeardown(connTx, logger)
+	// A backend's portals go before its transaction is rolled back
+	// (AtAbort_Portals at proc exit): their plans close and their temp files
+	// are unlinked, instead of being drained by the rollback. Deferred after
+	// the rollback, so it runs first. M0149-0031d.
+	defer connTx.cursorClose("")
 	prepStmts := newPreparedStatements() // per-connection prepared statements (M0096-0006)
 	var copyIn *copyInState
 	for {
@@ -2001,7 +2145,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			if s.immediateStopping.Load() {
 				s.writeQuickdie(w)
 			} else {
-				s.writeFatal(w, errcodes.AdminShutdown, "terminating connection due to administrator command")
+				s.writeTerminationFatal(w, logger, entry, dbName)
 			}
 			return
 		}
@@ -2035,7 +2179,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				if s.immediateStopping.Load() {
 					s.writeQuickdie(w)
 				} else {
-					s.writeFatal(w, errcodes.AdminShutdown, "terminating connection due to administrator command")
+					s.writeTerminationFatal(w, logger, entry, dbName)
 				}
 			}
 			return
@@ -2062,6 +2206,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 		if extended.syncRequired && f.Type != libpq.MsgSync && f.Type != libpq.MsgTerminate {
 			continue
 		}
+		s.refreshSessionRole(connTx)
 		switch f.Type {
 		case libpq.MsgTerminate:
 			return
@@ -2094,7 +2239,11 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 						reg.UpdateState(procNum, "active", q)
 					}
 				}
-				handled, err := s.replHandler.HandleCommand(ctx, queryCtx, r, w, f.Payload, appName, dbName, replDatabase, procNum, int32(pid))
+				// A database-bound walsender's SQL transaction, which
+				// CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') imports its
+				// snapshot into. M0149-0069a1.
+				replCtx := replication.WithTxnSession(queryCtx, replTxnSession{connTx: connTx, mgr: s.cfg.TxnMgr})
+				handled, err := s.replHandler.HandleCommand(ctx, replCtx, r, w, f.Payload, appName, dbName, replDatabase, procNum, int32(pid))
 				if reg := s.cfg.Activity; reg != nil && (handled || err != nil) {
 					reg.UpdateState(procNum, "idle", "")
 				}
@@ -2102,8 +2251,20 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 					entry.clearQueryCancel()
 					queryCancel()
 					if errors.Is(err, errQueryErrorSent) {
-						// Error + ReadyForQuery already sent cleanly.
+						// Error + ReadyForQuery already sent cleanly. The
+						// ERROR aborts an open transaction block, as any
+						// error does in PG (M0149-0069a1).
+						if connTx.InExplicit() {
+							connTx.Fail()
+							connTx.ReleasePinnedSnapshotOnFail(s.cfg.TxnMgr)
+						}
 						break
+					}
+					if errors.Is(err, replication.ErrWalSndDone) {
+						// WalSndDone ended the stream at shutdown; the
+						// walsender exits (proc_exit(0)). Reading on would
+						// race the stream's feedback reader for the socket.
+						return
 					}
 					logger.Info("replication command write error", "err", err)
 					return
@@ -2130,6 +2291,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			if !isReplication {
 				eofWatch = startClientEOFWatch(raw, queryCancel, logger)
 			}
+			usage := startStatementUsage(sess)
 			nextCopyIn, err := s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			eofWatch.Stop()
 			entry.clearQueryCancel()
@@ -2161,6 +2323,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				return
 			}
 			copyIn = nextCopyIn
+			if copyIn != nil {
+				// The query ends when its COPY data does.
+				copyIn.onSuccess = func() { s.showUsage(usage, "QUERY STATISTICS", sess, connTx) }
+			} else {
+				s.showUsage(usage, "QUERY STATISTICS", sess, connTx)
+			}
 		case msgFunctionCall:
 			// Fast-path function call (PostgresMain's PqMsg_FunctionCall arm;
 			// libpq PQfn, used by the lo_* client API). See fastpath.go.
@@ -2174,6 +2342,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				return
 			}
 		case libpq.MsgParse:
+			usage := startStatementUsage(sess)
 			em := s.handleParseFrame(extended, f.Payload)
 			if em != nil {
 				// M0132-S5: PostgreSQL aborts an open block from its top-level
@@ -2189,7 +2358,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			if err := w.WriteParseComplete(); err != nil {
 				return
 			}
+			s.showUsage(usage, "PARSE MESSAGE STATISTICS", sess, connTx)
 		case libpq.MsgBind:
+			usage := startStatementUsage(sess)
 			em := s.handleBindFrame(extended, f.Payload)
 			if em != nil {
 				failExplicitBlock(connTx) // M0132-S5, see MsgParse above
@@ -2202,6 +2373,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			if err := w.WriteBindComplete(); err != nil {
 				return
 			}
+			s.showUsage(usage, "BIND MESSAGE STATISTICS", sess, connTx)
 		case libpq.MsgDescribe:
 			em, err := s.handleDescribeFrame(extended, f.Payload, w, sess)
 			if err != nil {
@@ -2341,4 +2513,13 @@ func newSecretKey() (uint32, error) {
 		return 0, fmt.Errorf("generate cancel-key: %w", err)
 	}
 	return binary.BigEndian.Uint32(b[:]), nil
+}
+
+// topLevelXidFunc resolves subtransaction xids for the logical walsender's
+// decoder (nil without a transaction manager). M0149-0064.
+func topLevelXidFunc(m *transam.Manager) func(storage.TransactionID) storage.TransactionID {
+	if m == nil {
+		return nil
+	}
+	return m.TopLevelXid
 }

@@ -35,70 +35,6 @@ func setIsSuperuserGUC(sess *misc.SessionRegistry, isSuper bool) {
 	_ = sess.SetInternal("is_superuser", val)
 }
 
-// applySetSessionAuthorization implements SET/SET LOCAL/RESET SESSION
-// AUTHORIZATION on the query.go string-matching fast path — the sibling of
-// dispatch.go's ectx.SetSessionAuthorization closure (M0134-0009, both must
-// agree: a query routed through either path yields the same session_user()/
-// current_user() result). role=="" covers DEFAULT/RESET/no-argument: it
-// restores the connect-time login user. A non-empty role sets the session
-// user AND clears any active SET ROLE (PG parity: guc.c:4092-4127 — SET
-// session_authorization forcibly performs "SET ROLE NONE"/"RESET role" with
-// the same context/source, per the SQL spec; NOT miscinit.c
-// SetSessionAuthorization, which does not itself clear SetRoleIsActive).
-func applySetSessionAuthorization(connTx *connTxState, role string) {
-	connTx.snapshotTxRoleIfNeeded()
-	switch strings.ToUpper(strings.TrimSpace(role)) {
-	case "", "DEFAULT", "RESET":
-		role = connTx.LoginUser
-	}
-	connTx.SessionUser = role
-	connTx.SetRoleIsActive = false
-	if strings.EqualFold(role, "postgres") {
-		connTx.NonSuperuserRole = ""
-	} else {
-		connTx.NonSuperuserRole = role
-	}
-}
-
-// applySetRole implements SET/SET LOCAL/RESET ROLE on the query.go
-// string-matching fast path — the sibling of dispatch.go's ectx.SetRole
-// closure (M0134-0009). Unlike applySetSessionAuthorization, session_user is
-// left untouched: SET ROLE only changes the effective role
-// (current_user()/current_role), never session_user() (miscinit.c
-// GetSessionUserId is unaffected by SET ROLE).
-func applySetRole(connTx *connTxState, role string) {
-	connTx.snapshotTxRoleIfNeeded()
-	switch strings.ToUpper(strings.TrimSpace(role)) {
-	case "", "DEFAULT", "NONE":
-		// Only clear NonSuperuserRole if a SET ROLE was actually the thing
-		// that set it — a bare RESET ROLE with no SET ROLE active (e.g. only
-		// SET SESSION AUTHORIZATION ran) must be a no-op, not blindly wipe
-		// out the session-authorization role override (PG parity:
-		// miscinit.c GetCurrentRoleId's SetRoleIsActive gate).
-		if connTx.SetRoleIsActive {
-			connTx.NonSuperuserRole = ""
-		}
-		connTx.SetRoleIsActive = false
-	case "POSTGRES":
-		// SET ROLE postgres is an explicit role target, NOT a synonym for
-		// NONE/DEFAULT (round-2 review R7 — the old code conflated them,
-		// which made `SET ROLE postgres` report the session/login user
-		// instead of "postgres" for current_user()). NonSuperuserRole stays
-		// "" because "postgres" is the bootstrap superuser — the
-		// NonSuperuserRole=="" privilege-check convention (is_superuser,
-		// LEAKPROOF, …) must still read "superuser" here, per guc.c's
-		// GUC_check_errcode for the "role" variable. SetRoleIsActive=true
-		// records that a role assignment IS active, so
-		// Context.EffectiveUserName can report "postgres" instead of
-		// falling back to SessionUser (see its invariant comment).
-		connTx.NonSuperuserRole = ""
-		connTx.SetRoleIsActive = true
-	default:
-		connTx.NonSuperuserRole = role
-		connTx.SetRoleIsActive = true
-	}
-}
-
 // handleQuery implements the simple Query path. v0 recognises:
 //
 //   - SELECT 1                       → single int4 column, value "1"
@@ -164,96 +100,16 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	}
 
 	if strings.EqualFold(matchable, "SELECT 1") {
-		return s.respondSelectOne(w)
-	}
-
-	// A GRANT/REVOKE … ON TYPE|DOMAIN … changes pg_type.typacl, which is
-	// heap-backed (PG18-standby basebackup parity, M0097-0022) — unlike the
-	// table/sequence/schema/function ACLs the server records virtually below. It
-	// must run through the executor (dispatchSimpleQueryViaExecutor at the foot of
-	// this function), where an *executor.Context is in scope to re-sync the heap
-	// row; execCompatNoop updates the OID-keyed ACL store and rewrites the
-	// pg_type row. Exclude it from the server GRANT/REVOKE fast path so it falls
-	// through. M0119-0004-ACLHEAP.
-	// `GRANT/REVOKE … ON DATABASE …` changes pg_database.datacl, also heap-backed
-	// (a SHARED cluster-wide catalog), so it must run through the executor
-	// alongside TYPE/DOMAIN rather than the server's own ACL fast path below
-	// (which only records the virtually-served relation/schema/function ACLs).
-	// "database" is already excluded from that fast path's actual recording via
-	// nonTableGrantObjects (grant_ddl.go), but without this the fast path still
-	// short-circuits with an empty no-op "GRANT"/"REVOKE" completion before the
-	// executor ever sees the statement, so execDatabaseACLChange never ran for a
-	// single-statement autocommit GRANT ON DATABASE. M0119-0004-ACLHEAP (datacl
-	// half).
-	// `GRANT/REVOKE … ON PARAMETER …` changes pg_parameter_acl. It is a
-	// goopg-virtual-only catalog (no heap row to re-sync), but like role
-	// membership the server's virtual-ACL fast path below has no model for
-	// it (tryRecordTableGrant/tryRecordTableRevoke's nonTableGrantObjects
-	// already excludes "parameter" from being recorded there, but without
-	// this it would still short-circuit to an empty no-op completion before
-	// the executor ever sees the statement) — route it to the executor
-	// alongside TYPE/DOMAIN/DATABASE instead. M0119-0004-ACLHEAP (parameter
-	// ACL half).
-	isHeapACLObject := strings.Contains(upper, " ON TYPE ") || strings.Contains(upper, " ON DOMAIN ") ||
-		strings.Contains(upper, " ON DATABASE ") || strings.Contains(upper, " ON PARAMETER ") ||
-		// pg_largeobject_metadata.lomacl is heap-backed (M0149-0001h1a).
-		strings.Contains(upper, " ON LARGE OBJECT")
-	// A column-level GRANT/REVOKE — `GRANT <priv>(<cols>) ON [TABLE] <name> …` —
-	// changes pg_attribute.attacl, which is heap-backed like pg_type.typacl, so it
-	// too must run through the executor (where an *executor.Context re-syncs the heap
-	// row). Its signature is a parenthesised column list BEFORE the ON keyword (a
-	// function GRANT's parens follow ON), so a '(' earlier than " ON " marks it.
-	// M0119-0004-ACLHEAP (attacl half).
-	if onPos := strings.Index(upper, " ON "); onPos > 0 {
-		if lp := strings.IndexByte(upper, '('); lp >= 0 && lp < onPos {
-			isHeapACLObject = true
-		}
-	}
-	// GRANT/REVOKE role membership (`GRANT <role> TO <role>`) has no `ON
-	// <object>` clause at all — the discriminator vs. every privilege-GRANT
-	// variant above, which all require one. It changes pg_auth_members, which
-	// the server's virtual-ACL fast path below does not model
-	// (tryRecordTableGrant/tryRecordTableRevoke, grant_ddl.go, both bail
-	// immediately on a missing " on "), so it must run through the executor
-	// (execCompatNoop → execRoleMembershipChange) where the parser's
-	// RoleMembershipChange is available. M0119-0004-ACLHEAP.
-	if !strings.Contains(upper, " ON ") {
-		isHeapACLObject = true
-	}
-
-	// A single-statement, autocommit table-level GRANT is recorded in the
-	// catalog ACL store so SET ROLE + a privileged command (e.g. TRUNCATE) is
-	// enforced (truncate-conflict isolation spec, M0118-0008). Inside an
-	// explicit transaction we fall through to the executor's no-op path so
-	// transaction state and the protocol response are handled normally.
-	if strings.HasPrefix(upper, "GRANT ") && !isHeapACLObject && (connTx == nil || !connTx.InExplicit()) {
-		actingRole := ""
-		if connTx != nil {
-			actingRole = connTx.NonSuperuserRole
-		}
-		if err := s.tryRecordTableGrant(matchable, actingRole, searchPathSchemas(sess)); err != nil {
-			code := errcodes.FeatureNotSupported
-			if errors.Is(err, errGrantOptionToPublic) {
-				code = errcodes.InvalidGrantOperation
+		// A SELECT takes the transaction snapshot (exec_simple_query's
+		// GetTransactionSnapshot): in a REPEATABLE READ block it is the
+		// one every later statement sees, and CREATE_REPLICATION_SLOT ...
+		// (SNAPSHOT 'use') can no longer replace it. M0149-0069a1.
+		if connTx != nil && connTx.InExplicit() && s.cfg.TxnMgr != nil {
+			if _, err := s.cfg.TxnMgr.SnapshotFor(connTx.Tx()); err != nil {
+				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
-			return s.writeQueryError(w, code, err.Error())
 		}
-		if err := w.WriteCommandComplete("GRANT"); err != nil {
-			return err
-		}
-		return w.ReadyForQuery()
-	}
-
-	// A single-statement, autocommit REVOKE is recorded symmetrically so the
-	// materialized relacl drops the revoked privileges and pg_dump re-emits only
-	// what remains (DU-002 slice 338). Like GRANT it is left to the executor's
-	// no-op path inside an explicit transaction.
-	if strings.HasPrefix(upper, "REVOKE ") && !isHeapACLObject && (connTx == nil || !connTx.InExplicit()) {
-		s.tryRecordTableRevoke(matchable, searchPathSchemas(sess))
-		if err := w.WriteCommandComplete("REVOKE"); err != nil {
-			return err
-		}
-		return w.ReadyForQuery()
+		return s.respondSelectOne(w)
 	}
 
 	switch {
@@ -268,6 +124,11 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	// the parser for a single-statement simple-query message).
 	case upper == "SHOW TIME ZONE":
 		return s.handleShow(w, sess, "timezone")
+	// transaction_read_only is the transaction's XactReadOnly, which only
+	// the executor knows (a standby, the block's mode,
+	// default_transaction_read_only). M0149-0009a.
+	case isTransactionReadOnlyGUCStmt(upper) && s.cfg.hasStorage():
+		return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts)
 	case strings.HasPrefix(upper, "SHOW "):
 		name := strings.TrimSpace(matchable[len("SHOW "):])
 		if strings.EqualFold(name, "ALL") {
@@ -359,11 +220,11 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 					return err
 				}
 			} else {
-				role := strings.TrimSpace(matchable[len("SET LOCAL SESSION AUTHORIZATION"):])
-				role = strings.Trim(role, `"'`)
-				connTx.SnapshotLocalRoleIfNeeded(true)
-				applySetSessionAuthorization(connTx, role)
-				setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
+				role := setRoleNameText(matchable[len("SET LOCAL SESSION AUTHORIZATION"):])
+				if err := s.setSessionAuthorization(sess, connTx, role, true); err != nil {
+					code, msg := setRoleError(err)
+					return s.writeQueryError(w, code, msg)
+				}
 			}
 		}
 		if err := w.WriteCommandComplete("SET"); err != nil {
@@ -384,11 +245,11 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 					return err
 				}
 			} else {
-				role := stripSetToOrEquals(matchable[len("SET LOCAL ROLE"):])
-				role = strings.Trim(role, `"'`)
-				connTx.SnapshotLocalRoleIfNeeded(true)
-				applySetRole(connTx, role)
-				setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
+				role := setRoleNameText(stripSetToOrEquals(matchable[len("SET LOCAL ROLE"):]))
+				if err := s.setRole(sess, connTx, role, true); err != nil {
+					code, msg := setRoleError(err)
+					return s.writeQueryError(w, code, msg)
+				}
 			}
 		}
 		if err := w.WriteCommandComplete("SET"); err != nil {
@@ -410,10 +271,11 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 				return s.dispatchSimpleQueryViaExecutor(ctx, r, w, sess, trimmed, connTx, prepStmts)
 			}
 			// Extract the role name after "SET SESSION AUTHORIZATION ".
-			role := strings.TrimSpace(matchable[len("SET SESSION AUTHORIZATION"):])
-			role = strings.Trim(role, `"'`)
-			applySetSessionAuthorization(connTx, role)
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
+			role := setRoleNameText(matchable[len("SET SESSION AUTHORIZATION"):])
+			if err := s.setSessionAuthorization(sess, connTx, role, false); err != nil {
+				code, msg := setRoleError(err)
+				return s.writeQueryError(w, code, msg)
+			}
 		}
 		if err := w.WriteCommandComplete("SET"); err != nil {
 			return err
@@ -424,13 +286,14 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	// Like SET SESSION AUTHORIZATION, a non-superuser target populates
 	// connTx.NonSuperuserRole so the executor enforces object privileges
 	// (e.g. TRUNCATE — truncate-conflict isolation spec, M0118-0008); NONE /
-	// DEFAULT / the bootstrap superuser restore full privileges.
+	// DEFAULT go back to the session user.
 	case strings.HasPrefix(upper, "SET ROLE "), upper == "SET ROLE":
 		if connTx != nil {
-			role := stripSetToOrEquals(matchable[len("SET ROLE"):])
-			role = strings.Trim(role, `"'`)
-			applySetRole(connTx, role)
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
+			role := setRoleNameText(stripSetToOrEquals(matchable[len("SET ROLE"):]))
+			if err := s.setRole(sess, connTx, role, false); err != nil {
+				code, msg := setRoleError(err)
+				return s.writeQueryError(w, code, msg)
+			}
 		}
 		if err := w.WriteCommandComplete("SET"); err != nil {
 			return err
@@ -444,23 +307,27 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 			return err
 		}
 		return w.ReadyForQuery()
-	// RESET SESSION AUTHORIZATION — restore superuser status.
+	// RESET SESSION AUTHORIZATION — restore the login role.
 	// Must be checked before the generic "RESET " case so "SESSION AUTHORIZATION"
 	// is not used verbatim as a GUC parameter name.
 	case upper == "RESET SESSION AUTHORIZATION":
 		if connTx != nil {
-			applySetSessionAuthorization(connTx, "")
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
+			if err := s.setSessionAuthorization(sess, connTx, "", false); err != nil {
+				code, msg := setRoleError(err)
+				return s.writeQueryError(w, code, msg)
+			}
 		}
 		if err := w.WriteCommandComplete("RESET"); err != nil {
 			return err
 		}
 		return w.ReadyForQuery()
-	// RESET ROLE — restore the bootstrap superuser's full privileges.
+	// RESET ROLE — go back to the session user.
 	case upper == "RESET ROLE":
 		if connTx != nil {
-			applySetRole(connTx, "")
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
+			if err := s.setRole(sess, connTx, "", false); err != nil {
+				code, msg := setRoleError(err)
+				return s.writeQueryError(w, code, msg)
+			}
 		}
 		if err := w.WriteCommandComplete("RESET"); err != nil {
 			return err
@@ -844,4 +711,24 @@ func extractCString(buf []byte) (string, error) {
 		}
 	}
 	return "", errors.New("missing NUL terminator")
+}
+
+// isTransactionReadOnlyGUCStmt reports a SHOW or SET [SESSION | LOCAL] of
+// transaction_read_only (upper-cased statement text). M0149-0009a.
+func isTransactionReadOnlyGUCStmt(upper string) bool {
+	f := strings.Fields(strings.NewReplacer("=", " = ").Replace(upper))
+	if len(f) < 2 {
+		return false
+	}
+	switch f[0] {
+	case "SHOW":
+		return strings.Trim(f[1], `"`) == "TRANSACTION_READ_ONLY"
+	case "SET":
+		i := 1
+		if f[1] == "SESSION" || f[1] == "LOCAL" {
+			i = 2
+		}
+		return i < len(f) && strings.Trim(f[i], `"`) == "TRANSACTION_READ_ONLY"
+	}
+	return false
 }

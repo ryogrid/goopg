@@ -26,7 +26,7 @@ func TestApplyRecordReplaysPGHeapUpdateSamePage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, oldBytes, false)
+	insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, oldBytes, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestApplyRecordReplaysPGHeapUpdateCrossPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, oldBytes, false)
+	insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, oldBytes, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +192,7 @@ func TestApplyRecordReplaysPGHeapUpdateExtendsMissingNewPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, oldBytes, false)
+	insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, oldBytes, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestApplyRecordReplaysPGHeapUpdateSkipsMissingOldPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, seedBytes, false)
+	insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, seedBytes, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +381,7 @@ func TestApplyRecordReplaysPGHeapUpdatePrefixSuffixFromOld(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, oldBytes, false)
+			insertFramed, err := EncodeHeapInsertPG(rel, 0, 1, oldBytes, true)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -2,6 +2,7 @@ package testport
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,6 +57,21 @@ func TestE2E_NativeOnlyReplicationAndPromotion(t *testing.T) {
 			t.Fatalf("standby never replayed the native-only stream: lastErr=%v", qerr)
 		}
 		time.Sleep(500 * time.Millisecond)
+	}
+
+	// Before promotion the standby is read-only (M0149-0009a): a write that
+	// succeeded here would prove nothing about the promotion below.
+	if rows, qerr := rc.Standby.Query(context.Background(), "SELECT pg_is_in_recovery(), current_setting('in_hot_standby')"); qerr != nil || len(rows) != 1 || rows[0][0] != "t" {
+		t.Fatalf("standby pg_is_in_recovery: rows=%v err=%v", rows, qerr)
+	}
+	for _, tc := range []struct{ sql, want string }{
+		{"INSERT INTO promo_t VALUES (99)", "cannot execute INSERT in a read-only transaction"},
+		{"CREATE TABLE promo_z (x int)", "cannot execute CREATE TABLE in a read-only transaction"},
+		{"SELECT txid_current()", "cannot execute pg_current_xact_id() during recovery"},
+	} {
+		if err := runSQLSimple(t, rc.Standby, tc.sql); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("standby %q: err = %v, want %q", tc.sql, err, tc.want)
+		}
 	}
 
 	// Promote the standby; it must accept writes afterwards.

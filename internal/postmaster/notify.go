@@ -7,6 +7,7 @@ import (
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
 // notifyHub is the server-wide LISTEN/NOTIFY exchange (M0118-0009, async-notify).
@@ -201,6 +202,16 @@ func stmtTakesSnapshot(stmt parser.Stmt) bool {
 // LISTEN registration is a deferred refinement). NOTIFY buffers into connTx for
 // publication at commit. M0118-0009 (async-notify).
 func (s *Server) execNotifyStmt(w *libpq.FrameWriter, stmt parser.Stmt, connTx *connTxState) (bool, error) {
+	// LISTEN and NOTIFY are allowed in a read-only transaction but not during
+	// recovery (ClassifyUtilityCommandAsReadOnly); UNLISTEN is. M0149-0009a.
+	if s.cfg.IsStandby != nil && s.cfg.IsStandby() {
+		switch stmt.(type) {
+		case *parser.ListenStmt:
+			return true, s.writeQueryError(w, errcodes.ReadOnlySQLTransaction, "cannot execute LISTEN during recovery")
+		case *parser.NotifyStmt:
+			return true, s.writeQueryError(w, errcodes.ReadOnlySQLTransaction, "cannot execute NOTIFY during recovery")
+		}
+	}
 	if tag, handled := s.notifyStmtTag(stmt, connTx); handled {
 		return true, w.WriteCommandComplete(tag)
 	}

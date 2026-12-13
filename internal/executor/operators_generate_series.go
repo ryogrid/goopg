@@ -32,6 +32,19 @@ type generateSeriesOp struct {
 	// (M0092-0007).
 	row  Row
 	slot MaterializedSlot
+
+	// store is the function scan's tuplestore: ExecMakeTableFunctionResult
+	// (execSRF.c) runs a FROM-clause SRF to completion into a tuplestore
+	// bounded by work_mem before FunctionScan returns its first row, so a
+	// large series spills to a temp file that lives until the scan ends —
+	// which a suspended cursor's portal keeps alive (M0149-0031d). filled
+	// is set once the series has been stored; pos is the next row to return.
+	store  materialBuffer
+	filled bool
+	pos    int
+	// chunk backs the stored one-column rows, so filling the store does not
+	// allocate per value.
+	chunk []Datum
 }
 
 func newGenerateSeriesOp(p *optimizer.GenerateSeries) *generateSeriesOp {
@@ -45,15 +58,63 @@ func (o *generateSeriesOp) Open(ctx *Context) error {
 	// Reset iteration state so re-opening (e.g. in a lateral loop) starts fresh.
 	o.started = false
 	o.done = false
+	o.store.reset(ctx)
+	o.filled = false
+	o.pos = 0
 	return nil
 }
 
-func (o *generateSeriesOp) Close() error { return nil }
+func (o *generateSeriesOp) Close() error {
+	o.store.close()
+	o.filled = false
+	o.chunk = nil
+	return nil
+}
+
+// Next returns the series' rows from its tuplestore, filling the store with
+// the whole series on the first call (FunctionScan → ExecMakeTableFunctionResult).
+func (o *generateSeriesOp) Next() (TupleSlot, error) {
+	if !o.filled {
+		o.store.reset(o.ctx)
+		o.pos = 0
+		for {
+			slot, err := o.produce()
+			if err == EOF {
+				break
+			}
+			if err != nil {
+				o.store.close()
+				return nil, err
+			}
+			if len(o.chunk) == 0 {
+				o.chunk = make([]Datum, 1024)
+			}
+			row := Row(o.chunk[:1:1])
+			o.chunk = o.chunk[1:]
+			row[0] = slot.Row()[0]
+			if err := o.store.append(row); err != nil {
+				o.store.close()
+				return nil, err
+			}
+		}
+		o.filled = true
+	}
+	if o.pos >= o.store.count {
+		return nil, EOF
+	}
+	row, err := o.store.rowAt(o.pos)
+	if err != nil {
+		return nil, err
+	}
+	o.pos++
+	return o.emit(row[0]), nil
+}
 
 // BindLateralOuter binds the outer row's slot for correlated arguments.
 func (o *generateSeriesOp) BindLateralOuter(slot SlotView) { o.outerSlot = slot }
 
-func (o *generateSeriesOp) Next() (TupleSlot, error) {
+// produce computes the series' next value.
+func (o *generateSeriesOp) produce() (TupleSlot, error) {
 	if o.done {
 		return nil, EOF
 	}

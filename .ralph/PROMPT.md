@@ -42,12 +42,21 @@ loop.
    order and the Selection rules; reading only the baton's "Next step" does not
    satisfy this check.
 5. Implement the highest priority item per that banner using best practices
-   - **Detour guard (owner, 2026-11-23):** for M0149 work, before implementing a
-     blocker write `Path-to-TAP: <TAP test> ← <blocker> ← … ← <task>` in the
-     working_set and confirm each link is a proven requirement of the TAP test
-     passing (see the ANTI-DETOUR RULE in fix_plan.md item 10). Defects found
-     "nearby" are filed, not worked. If the chain exceeds 3 links, skip the
-     task as `detour` and take the next M0149 canonical-queue task.
+   - **Detour guard (owner, 2026-11-23; amended 2026-12-10):** for M0149
+     work, before implementing a blocker write `Path-to-TAP: <TAP test> ←
+     <blocker> ← … ← <task>` in the working_set and confirm each link is a
+     proven requirement of the TAP test passing (see the ANTI-DETOUR RULE in
+     fix_plan.md item 10). Defects found "nearby" are filed, not worked. For
+     a TAP port, a chain of fixable code defects longer than 3 links is NOT a
+     detour; a link that is M0148, an owner-held/frozen task, or another
+     milestone's completion IS a detour. Skip detours and take the next M0149
+     task in file order.
+   - **Where nearby findings go (owner, 2026-12-12):** only a *proven* blocker
+     is filed as a child inside `## M0149`. Every other finding made while
+     working a TAP port is filed in `## M0150 — correctness backlog` as
+     `M0150-NNNN` with `Parent: none` and an `Origin: <task-id>` line (an S2
+     also gets its escalation block). When M0149 has no selectable task, go on
+     to the next milestone in the item-10 order; do not report BLOCKED for it.
 6. Use parallel subagents for complex tasks (max 8 concurrent; default to 2-4)
 7. Run tests after each implementation
    - **Record progress and learnings as nested bullet points.** When a task or
@@ -78,6 +87,13 @@ loop.
   tools or offset/limit reads for follow-ups; keep notes instead of re-reading.
 - Write comprehensive tests with clear documentation
 - Update .ralph/fix_plan.md with your learnings
+- Keep `.ralph/fix_plan.md` task entries in ascending natural task-id order
+  within each contiguous milestone-family run. Insert a new task at its
+  sorted position; never append it out of order. In M0149, a child whose id
+  does not extend its parent is placed immediately after that parent.
+  `make fix-plan-order-check` must pass.
+- The S9 census is not a per-fix gate: when item 10 is selected, skip it per
+  the banner's item-10 exemption.
 - Commit working changes with descriptive messages
 - A loop that changes a non-trivial subsystem is not complete unless its design doc is created/updated and indexed
 - Guard denials are durable, not transient: a denied operation (the bash,
@@ -403,6 +419,16 @@ EXIT_SIGNAL: false | true
 RECOMMENDATION: <one line summary of what to do next>
 ---END_RALPH_STATUS---
 ```
+
+### Nothing selectable (S8) — add `NOTHING_SELECTABLE: true`
+
+When, after reading the banner and verifying any blocker the baton claims, no
+task anywhere in fix_plan.md is selectable (S8), report `STATUS: BLOCKED`,
+keep `EXIT_SIGNAL: false`, and add the line `NOTHING_SELECTABLE: true` inside
+the status block. After two such loops in a row the driver stops the loop
+(reason `blocked_nothing_selectable`) so the owner can lift a gate. Never add
+the line for anything else (a failing test, a missing dependency of one task,
+a usage limit): those are ordinary BLOCKED reports.
 
 ### When to set EXIT_SIGNAL: true
 

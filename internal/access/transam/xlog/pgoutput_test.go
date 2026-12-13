@@ -74,12 +74,7 @@ func wrapAsHeapTuple(t *testing.T, body []byte, natts int) []byte {
 // `B` message wire shape: kind(1) | final_lsn(8) | commit_time(8)
 // | xid(4) = 21 bytes.
 func TestPgOutputBeginEmitsCanonicalShape(t *testing.T) {
-	var buf bytes.Buffer
-	po := NewPgOutput(&CatalogSnapshot{}, &buf)
-	if err := po.Begin(42, 0x0123456789ABCDEF); err != nil {
-		t.Fatal(err)
-	}
-	out := buf.Bytes()
+	out := EncodeBegin(42, 0x0123456789ABCDEF)
 	if len(out) != 21 {
 		t.Fatalf("len=%d want 21", len(out))
 	}
@@ -220,19 +215,25 @@ func TestPgOutputInsertEncodesIntAndText(t *testing.T) {
 }
 
 // TestPgOutputDeleteEmitsKMarker pins the `D` message: kind(1)
-// | rel_oid(4) | 'K' | nliveatts(2)=0. v0's HeapDelete record
-// carries no pre-image; the wire shape stays well-formed via a
-// 0-attribute tuple body. The apply worker resolves the row by
-// (rel, block, slot) lookup.
+// | rel_oid(4) | 'K' | nliveatts(2) + the old key. A DELETE without an old
+// tuple is not sent (TestPgOutputSkipsEmptyTransactions).
 func TestPgOutputDeleteEmitsKMarker(t *testing.T) {
-	cols := []catalog.Column{
-		{Name: "id", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
-	}
-	snap, rel := snapshotForRel(t, "items", cols)
+	const oid = 20000
+	rel := storage.RelFileNode{RelOid: oid}
+	snap := &CatalogSnapshot{rels: map[uint32]*RelationDef{oid: {
+		Schema: "public", Name: "items", OID: oid, ReplIdent: 'd',
+		Columns: []ColumnDef{{Name: "id", Type: catalog.Type{Name: "int4"}, Typmod: -1, ReplIdent: true}},
+	}}}
 
 	var buf bytes.Buffer
 	po := NewPgOutput(snap, &buf)
-	if err := po.Change(Change{Kind: ChangeDelete, Rel: rel}); err != nil {
+	old := storage.NewHeapTuple(1, 0, []byte{7, 0, 0, 0})
+	old.Header.SetNatts(1)
+	raw, err := old.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := po.Change(Change{Kind: ChangeDelete, Rel: rel, OldTuple: raw}); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.Bytes()
@@ -248,8 +249,8 @@ func TestPgOutputDeleteEmitsKMarker(t *testing.T) {
 		t.Errorf("delete action byte=%q want K", d[5])
 	}
 	nliveatts := binary.BigEndian.Uint16(d[6:8])
-	if nliveatts != 0 {
-		t.Errorf("delete nliveatts=%d want 0 (no pre-image in v0)", nliveatts)
+	if nliveatts != 1 {
+		t.Errorf("delete nliveatts=%d want 1", nliveatts)
 	}
 }
 
@@ -612,5 +613,155 @@ func TestPgOutputRelationMessageFields(t *testing.T) {
 	}
 	if relationNamespace("pg_catalog") != "" || relationNamespace("sales") != "sales" {
 		t.Error("pg_catalog must be written empty and other namespaces by name")
+	}
+}
+
+// TestPgOutputResendsRelationAfterSchemaChange pins pgoutput's
+// relation-invalidation path (rel_sync_cache_relation_cb → schema_sent =
+// false): after ALTER TABLE ADD COLUMN on the publisher, the next change
+// re-sends the Relation message with the new column, and the change is
+// encoded with the new shape. The frozen START_REPLICATION snapshot used
+// to keep the old two-column shape, so the subscriber stored NULL in the
+// added column (006_rewrite.pl, M0149-0042b).
+func TestPgOutputResendsRelationAfterSchemaChange(t *testing.T) {
+	c := catalog.NewInMemory()
+	tbl, err := c.CreateTable(parser.ObjectName{Name: "test1"}, []catalog.Column{
+		{Name: "a", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
+		{Name: "b", Type: catalog.Type{Name: "text"}, Ordinal: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, rel := BuildCatalogSnapshot(c, nil), c.RelFileNode(tbl)
+	var buf bytes.Buffer
+	po := NewPgOutput(snap, &buf)
+	if err := po.Change(Change{Kind: ChangeInsert, Rel: rel,
+		NewTuple: wrapAsHeapTuple(t, encodeBodyV0([]any{1, "one"}, []string{"int4", "text"}), 2)}); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Bytes()[0] != 'R' {
+		t.Fatalf("first change: first byte %q, want R", buf.Bytes()[0])
+	}
+
+	if _, err := c.AddColumn(tbl, catalog.Column{Name: "c", Type: catalog.Type{Name: "int4"}}); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	if err := po.Change(Change{Kind: ChangeInsert, Rel: rel,
+		NewTuple: wrapAsHeapTuple(t, encodeBodyV0([]any{3, "three", 33}, []string{"int4", "text", "int4"}), 3)}); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.Bytes()
+	if out[0] != 'R' {
+		t.Fatalf("change after ADD COLUMN: first byte %q, want R (Relation re-sent)", out[0])
+	}
+	// R | oid(4) | nspname\0 | relname\0 | replident(1) | natts(2)
+	i := 5
+	i += bytes.IndexByte(out[i:], 0) + 1
+	i += bytes.IndexByte(out[i:], 0) + 1
+	i++
+	if natts := binary.BigEndian.Uint16(out[i:]); natts != 3 {
+		t.Fatalf("re-sent Relation natts = %d, want 3", natts)
+	}
+	if !bytes.Contains(out, []byte("33")) {
+		t.Errorf("insert after ADD COLUMN does not carry c = 33: %q", out)
+	}
+
+	// No schema change: no third Relation message.
+	buf.Reset()
+	if err := po.Change(Change{Kind: ChangeInsert, Rel: rel,
+		NewTuple: wrapAsHeapTuple(t, encodeBodyV0([]any{4, "four", 44}, []string{"int4", "text", "int4"}), 3)}); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Bytes()[0] != 'I' {
+		t.Errorf("unchanged relation: first byte %q, want I", buf.Bytes()[0])
+	}
+}
+
+// TestPgOutputSkipsCatalogRelations pins RelationIsLogicallyLogged /
+// is_publishable_relation for the decoded stream: a change to a system
+// catalog row (pg_type, written by ALTER TABLE) emits nothing, even with
+// no publication filter (FOR ALL TABLES). Encoding the pg_type row used to
+// fail and kill the walsender (M0149-0042b).
+func TestPgOutputSkipsCatalogRelations(t *testing.T) {
+	for _, def := range []*RelationDef{
+		{Schema: "pg_catalog", Name: "pg_type", OID: 1247},
+		{Schema: "information_schema", Name: "sql_features", OID: 13000},
+		{Schema: "public", Name: "low_oid", OID: 12000},
+	} {
+		if relationIsPublishable(def) {
+			t.Errorf("relationIsPublishable(%s.%s oid %d) = true, want false", def.Schema, def.Name, def.OID)
+		}
+	}
+	if !relationIsPublishable(&RelationDef{Schema: "", Name: "t", OID: catalog.FirstNormalObjectId}) {
+		t.Error("relationIsPublishable(user table at FirstNormalObjectId) = false, want true")
+	}
+
+	snap := &CatalogSnapshot{rels: map[uint32]*RelationDef{1247: {Schema: "pg_catalog", Name: "pg_type", OID: 1247,
+		Columns: []ColumnDef{{Name: "typname", Type: catalog.Type{Name: "name"}}}}}}
+	var buf bytes.Buffer
+	po := NewPgOutput(snap, &buf)
+	if err := po.Change(Change{Kind: ChangeInsert, Rel: storage.RelFileNode{RelOid: 1247}, NewTuple: []byte{0xff}}); err != nil {
+		t.Fatalf("catalog change: %v (want skipped)", err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("catalog change emitted %x, want nothing", buf.Bytes())
+	}
+}
+
+// TestPgOutputSkipsMaterializedView pins is_publishable_class for a
+// decoded matview change (bug #15044, 009_matviews.pl): REFRESH
+// MATERIALIZED VIEW rewrites the matview's heap, and with FOR ALL TABLES
+// (no filter) the goopg walsender streamed those rows, so a subscriber
+// without the relation failed every apply and stopped. The matview's
+// RelationDef is NotPublishable and its changes emit nothing (M0149-0045).
+func TestPgOutputSkipsMaterializedView(t *testing.T) {
+	c := catalog.NewInMemory()
+	tbl, err := c.CreateTable(parser.ObjectName{Name: "testmv1"}, []catalog.Column{
+		{Name: "a", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl.IsMatView = true
+	snap, rel := BuildCatalogSnapshot(c, nil), c.RelFileNode(tbl)
+	if def, ok := snap.Lookup(rel); !ok || !def.NotPublishable {
+		t.Fatalf("matview RelationDef = %+v (ok=%v), want NotPublishable", def, ok)
+	}
+	var buf bytes.Buffer
+	po := NewPgOutput(snap, &buf)
+	if err := po.Change(Change{Kind: ChangeInsert, Rel: rel,
+		NewTuple: wrapAsHeapTuple(t, encodeBodyV0([]any{1}, []string{"int4"}), 1)}); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("matview change emitted %x, want nothing", buf.Bytes())
+	}
+}
+
+// TestPgOutputTwelveByteTextIsNotToast pins the external-TOAST marker in
+// pgoutput's value decoder to the heap codec's VARATT_IS_1B_E byte (0x01).
+// It tested 0x1B, the 1-byte varlena header of every 12-byte value, so a
+// goopg publisher failed "external TOAST pointer in logical change not
+// supported" on any 12-character text or hstore value and the walsender
+// stopped (subscription/t/002_types.pl, M0149-0046h).
+func TestPgOutputTwelveByteTextIsNotToast(t *testing.T) {
+	val := `"zzz"=>"foo"` // 12 bytes
+	stored := append([]byte{byte((len(val)+1)<<1 | 1)}, val...)
+	if stored[0] != 0x1B {
+		t.Fatalf("test setup: header %#x, want 0x1b", stored[0])
+	}
+	for _, typ := range []string{"text", "hstore"} {
+		got, n, err := pgoDecodePhysicalValue(catalog.Type{Name: typ}, stored, nil)
+		if err != nil {
+			t.Fatalf("%s: decode 12-byte value: %v", typ, err)
+		}
+		if string(got) != val || n != len(stored) {
+			t.Errorf("%s: decoded %q (%d bytes), want %q (%d)", typ, got, n, val, len(stored))
+		}
+	}
+	ptr := append([]byte{0x01}, make([]byte, 12)...)
+	if _, _, err := pgoDecodePhysicalValue(catalog.Type{Name: "text"}, ptr, nil); err == nil {
+		t.Error("an external TOAST pointer (0x01) decoded without error")
 	}
 }

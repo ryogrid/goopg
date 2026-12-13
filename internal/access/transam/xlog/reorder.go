@@ -55,6 +55,10 @@ const (
 	// its transaction like a row change (REORDER_BUFFER_CHANGE_MESSAGE).
 	// MsgPrefix / MsgContent carry it; it never folds.
 	ChangeMessage
+	// ChangeTruncate is a TRUNCATE (REORDER_BUFFER_CHANGE_TRUNCATE):
+	// Relids lists the truncated relations, TruncateFlags their
+	// XLH_TRUNCATE_* bits. It never folds.
+	ChangeTruncate
 )
 
 // Change is one row-level event in flight through the reorder
@@ -72,6 +76,19 @@ type Change struct {
 	// MsgPrefix and MsgContent are a ChangeMessage's prefix and bytes.
 	MsgPrefix  string
 	MsgContent []byte
+	// Relids and TruncateFlags are a ChangeTruncate's relations and
+	// XLH_TRUNCATE_* flags.
+	Relids        []uint32
+	TruncateFlags uint8
+	// SubXID is the subtransaction that made the change when it is not the
+	// top-level transaction the change is queued under (0 otherwise):
+	// ReorderBufferChange.txn of a subtransaction assigned to its top
+	// (ReorderBufferAssignChild). A streamed change carries it as its xid
+	// (pgoutput_change: xid = change->txn->xid). M0149-0064.
+	SubXID storage.TransactionID
+	// toast holds the out-of-line values the new tuple may point to
+	// (toast_decode.go). Set when the change is replayed.
+	toast *toastSet
 }
 
 // txn is the per-xact accumulator inside the reorder buffer.
@@ -82,7 +99,18 @@ type Change struct {
 type txn struct {
 	xid      storage.TransactionID
 	beginLSN uint64
-	changes  []Change
+	// restartLSN is where decoding must restart to see this transaction's
+	// first change (ReorderBuffer.curStart at its first Append).
+	restartLSN uint64
+	changes    []Change
+	// size is the bytes its queued changes hold (ReorderBufferTXN.size);
+	// streamed marks a transaction part of which has already gone out in
+	// a stream (rbtxn_is_streamed). M0149-0063a.
+	size     int64
+	streamed bool
+	segments int
+	// toast is ReorderBufferTXN.toast_hash (toast_decode.go).
+	toast *toastSet
 }
 
 // ReorderBuffer holds in-progress transactions until commit.
@@ -91,6 +119,14 @@ type txn struct {
 // ever moves to a goroutine pool, wrap this in a mutex.
 type ReorderBuffer struct {
 	txns map[storage.TransactionID]*txn
+	// curStart is the 0-based start of the record being decoded (the end of
+	// the one before it), set by the decoder; a transaction's first Append
+	// keeps it as the point decoding must restart from to see all of that
+	// transaction again (restart_lsn). M0149-0057c.
+	curStart uint64
+	// size is the bytes held by every queued change (rb->size), which
+	// logical_decoding_work_mem bounds. M0149-0063a.
+	size int64
 }
 
 // NewReorderBuffer constructs an empty buffer.
@@ -113,10 +149,13 @@ func (rb *ReorderBuffer) Append(xid storage.TransactionID, c Change) {
 	}
 	t, ok := rb.txns[xid]
 	if !ok {
-		t = &txn{xid: xid, beginLSN: c.LSN}
+		t = &txn{xid: xid, beginLSN: c.LSN, restartLSN: rb.curStart}
 		rb.txns[xid] = t
 	}
 	t.changes = append(t.changes, c)
+	sz := changeSize(c)
+	t.size += sz
+	rb.size += sz
 }
 
 // Commit returns the changes queued under `xid` (in append order)
@@ -139,7 +178,8 @@ func (rb *ReorderBuffer) Commit(xid storage.TransactionID) ([]Change, uint64, bo
 		return nil, 0, false
 	}
 	delete(rb.txns, xid)
-	return foldChanges(t.changes), t.beginLSN, true
+	rb.size -= t.size
+	return t.replay(t.changes), t.beginLSN, true
 }
 
 // foldChanges collapses consecutive (Delete, Insert) pairs on the
@@ -156,7 +196,7 @@ func foldChanges(in []Change) []Change {
 	// input is already the answer.
 	first := -1
 	for i := 0; i+1 < len(in); i++ {
-		if in[i].Kind == ChangeDelete && in[i+1].Kind == ChangeInsert && in[i].Rel == in[i+1].Rel {
+		if in[i].Kind == ChangeDelete && in[i+1].Kind == ChangeInsert && in[i].Rel == in[i+1].Rel && in[i].SubXID == in[i+1].SubXID {
 			first = i
 			break
 		}
@@ -170,7 +210,8 @@ func foldChanges(in []Change) []Change {
 		if i+1 < len(in) &&
 			in[i].Kind == ChangeDelete &&
 			in[i+1].Kind == ChangeInsert &&
-			in[i].Rel == in[i+1].Rel {
+			in[i].Rel == in[i+1].Rel &&
+			in[i].SubXID == in[i+1].SubXID {
 			out = append(out, Change{
 				Kind:     ChangeUpdate,
 				LSN:      in[i+1].LSN,
@@ -179,6 +220,8 @@ func foldChanges(in []Change) []Change {
 				LineSlot: in[i+1].LineSlot,
 				OldTuple: in[i].OldTuple,
 				NewTuple: in[i+1].NewTuple,
+				SubXID:   in[i+1].SubXID,
+				toast:    in[i+1].toast,
 			})
 			i++ // consume the Insert too
 			continue
@@ -192,10 +235,12 @@ func foldChanges(in []Change) []Change {
 // Returns true when the xact was tracked, false when `xid` was
 // unknown.
 func (rb *ReorderBuffer) Abort(xid storage.TransactionID) bool {
-	if _, ok := rb.txns[xid]; !ok {
+	t, ok := rb.txns[xid]
+	if !ok {
 		return false
 	}
 	delete(rb.txns, xid)
+	rb.size -= t.size
 	return true
 }
 
@@ -204,6 +249,30 @@ func (rb *ReorderBuffer) Abort(xid storage.TransactionID) bool {
 // publisher.
 func (rb *ReorderBuffer) Active() int {
 	return len(rb.txns)
+}
+
+// RestartLSNOf is the restart point of in-flight transaction xid (the start
+// of its first record), and false when xid is not in flight.
+func (rb *ReorderBuffer) RestartLSNOf(xid storage.TransactionID) (uint64, bool) {
+	t, ok := rb.txns[xid]
+	if !ok {
+		return 0, false
+	}
+	return t.restartLSN, true
+}
+
+// OldestRestartLSN is the earliest restart point of an in-flight
+// transaction — the 0-based start of its first record — and false when
+// none is in flight.
+func (rb *ReorderBuffer) OldestRestartLSN() (uint64, bool) {
+	var min uint64
+	found := false
+	for _, t := range rb.txns {
+		if !found || t.restartLSN < min {
+			min, found = t.restartLSN, true
+		}
+	}
+	return min, found
 }
 
 // OldestBeginLSN returns the smallest begin LSN across all

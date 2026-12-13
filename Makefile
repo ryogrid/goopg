@@ -43,7 +43,7 @@ PSQL_USER     ?= postgres
 # Wrap shell invocations with the in-tree PostgreSQL paths.
 ENV_PREFIX = PATH="$(PG_BIN_DIR):$$PATH" LD_LIBRARY_PATH="$(PG_LIB_DIR):$$LD_LIBRARY_PATH"
 
-.PHONY: help build init start goopg-test-server stop restart psql status clean clean-data print-env install-hooks ralph-state-check ralph-state-repair ralph-state-guard ralph-metrics check-testport-inventory regen-testport bench-build bench-build-optimized pgo-profile pgbench-compare pgbench-compare-matrix pgbench-compare-report plan-snapshot-build plan-snapshot-capture plan-diff plan-gate runtimeshim-matrix race-gate parity-dashboard nightly-batch ea-ratchet ea-ratchet-repin ledger-triage
+.PHONY: help build init start goopg-test-server stop restart psql status clean clean-data print-env install-hooks ralph-state-check ralph-state-repair ralph-state-guard fix-plan-order-check ralph-metrics check-testport-inventory regen-testport bench-build bench-build-optimized pgo-profile pgbench-compare pgbench-compare-matrix pgbench-compare-report plan-snapshot-build plan-snapshot-capture plan-diff plan-gate runtimeshim-matrix race-gate parity-dashboard nightly-batch ea-ratchet ea-ratchet-repin ledger-triage
 
 help:
 	@echo "goopg lifecycle targets:"
@@ -180,6 +180,10 @@ ralph-state-check:
 ralph-state-repair:
 	go run ./cmd/validate-ralph-state -status .ralph/status.json -progress .ralph/progress.json -fix
 
+# Keep fix_plan task families in ascending natural-id order (banner task-order rule).
+fix-plan-order-check:
+	python3 scripts/ralph-fix-plan-order-guard.py --check .ralph/fix_plan.md
+
 ralph-state-guard:
 	@set -e; \
 	if go run ./cmd/validate-ralph-state -status .ralph/status.json -progress .ralph/progress.json; then \
@@ -189,6 +193,7 @@ ralph-state-guard:
 		go run ./cmd/validate-ralph-state -status .ralph/status.json -progress .ralph/progress.json -fix; \
 		go run ./cmd/validate-ralph-state -status .ralph/status.json -progress .ralph/progress.json; \
 	fi
+	@python3 scripts/ralph-fix-plan-order-guard.py --check .ralph/fix_plan.md
 
 # Validate the on-disk consolidated test-port inventory CSV (well-formedness +
 # status/pass_required vocabulary + id uniqueness + port-row func contract).

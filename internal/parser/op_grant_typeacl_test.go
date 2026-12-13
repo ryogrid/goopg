@@ -7,7 +7,7 @@ import (
 // TestParseGrantTypeACL verifies that a GRANT/REVOKE … ON TYPE|DOMAIN …
 // statement is captured into CompatNoopStmt.TypeACL with its privilege list,
 // type names, grantees, grant-option flag, and TYPE-vs-DOMAIN class, while
-// leaving TableACL empty (pg_type is not pg_class). Every other object class
+// leaving ObjectACL nil (pg_type is not pg_class). Every other object class
 // leaves TypeACL nil. M0119-0004-ACLHEAP.
 func TestParseGrantTypeACL(t *testing.T) {
 	cases := []struct {
@@ -110,8 +110,8 @@ func TestParseGrantTypeACL(t *testing.T) {
 			t.Fatalf("%q: TypeACL is nil, want populated", tc.sql)
 		}
 		// ON TYPE/DOMAIN is never a pg_class ACL change.
-		if ns.TableACL != "" {
-			t.Errorf("%q: TableACL = %q, want empty", tc.sql, ns.TableACL)
+		if ns.ObjectACL != nil {
+			t.Errorf("%q: ObjectACL = %+v, want nil", tc.sql, ns.ObjectACL)
 		}
 		got := ns.TypeACL
 		if got.Revoke != tc.wantRevoke {

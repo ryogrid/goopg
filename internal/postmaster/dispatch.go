@@ -58,7 +58,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// DATABASE need no such pre-check because the parser has no grammar for
 	// them at all (parser.Parse always fails, hitting the bypass below).
 	if kind, _ := classifyDatabaseDDL(sql); kind == databaseDDLDrop {
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.NonSuperuserRole, resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 	}
@@ -75,7 +75,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// it, and (b) emit a WAL record so the registration survives a
 		// crash. Other commands fall through to the wire-protocol no-op
 		// tag handler.
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.NonSuperuserRole, resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 		// A multi-statement batch whose FIRST statement is CREATE/DROP ROLE
@@ -86,7 +86,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// Peel the leading role statement off, handle it, then recurse on the
 		// remainder so every statement runs. M0118-0008.
 		if first, rest, ok := splitLeadingRoleDDL(sql); ok {
-			if handled, herr := s.tryHandleRoleDDL(first, connTx.DBName, resolveCurrentGUC, connTx.NonSuperuserRole); handled {
+			if handled, herr := s.tryHandleRoleDDL(first, connTx.DBName, resolveCurrentGUC, connTx.actingRole()); handled {
 				if herr != nil {
 					return s.writeQueryError(w, roleErrorSQLState(herr), herr.Error(), roleErrorDetailFields(herr)...)
 				}
@@ -103,7 +103,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		}
 		// Role DDL (CREATE/DROP ROLE/USER) is not yet in the parser but needs
 		// actual role tracking so DROP ROLE fails on nonexistent roles.
-		if handled, herr := s.tryHandleRoleDDL(sql, connTx.DBName, resolveCurrentGUC, connTx.NonSuperuserRole); handled {
+		if handled, herr := s.tryHandleRoleDDL(sql, connTx.DBName, resolveCurrentGUC, connTx.actingRole()); handled {
 			if herr != nil {
 				return s.writeQueryError(w, roleErrorSQLState(herr), herr.Error(), roleErrorDetailFields(herr)...)
 			}
@@ -124,7 +124,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		}
 		if first, rest, tag, ok := splitLeadingCompatNoopDDL(sql); ok {
 			if tag == "CREATE SCHEMA" {
-				if werr := s.registerCompatNoopSchema(first, connTx.NonSuperuserRole, connTx.SessionUser); werr != nil {
+				if werr := s.registerCompatNoopSchema(first, connTx.actingRole(), connTx.SessionUser); werr != nil {
 					return s.writeQueryError(w, compatNoopSchemaErrorCode(werr), werr.Error())
 				}
 			}
@@ -142,7 +142,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if !isMultiStatementSQL(sql) {
 			if tag, ok := compatNoopCommandTag(sql); ok {
 				if tag == "CREATE SCHEMA" {
-					if werr := s.registerCompatNoopSchema(sql, connTx.NonSuperuserRole, connTx.SessionUser); werr != nil {
+					if werr := s.registerCompatNoopSchema(sql, connTx.actingRole(), connTx.SessionUser); werr != nil {
 						return s.writeQueryError(w, compatNoopSchemaErrorCode(werr), werr.Error())
 					}
 				}
@@ -324,69 +324,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// Wire session-authorization role tracking so LEAKPROOF privilege checks
 		// work after SET SESSION AUTHORIZATION regress_unpriv_user, and so
 		// session_user()/current_user() (M0134-0009) see the live identity.
-		ectx.NonSuperuserRole = connTx.NonSuperuserRole
-		ectx.SetRoleIsActive = connTx.SetRoleIsActive
-		ectx.SessionUser = connTx.SessionUser
-		// SET SESSION AUTHORIZATION <r> sets the session user AND clears any
-		// active SET ROLE (PG parity: guc.c:4092-4127 — SET session_authorization
-		// forcibly performs "SET ROLE NONE"/"RESET role" with the same
-		// context/source, per the SQL spec; NOT miscinit.c
-		// SetSessionAuthorization, which is documented as deliberately
-		// commutative with SetCurrentRoleId and does NOT itself clear
-		// SetRoleIsActive). role=="" means DEFAULT/RESET: restore the
-		// connect-time login user. M0134-0009.
-		ectx.SetSessionAuthorization = func(role string, local bool) {
-			connTx.SnapshotLocalRoleIfNeeded(local)
-			if role == "" {
-				role = connTx.LoginUser
-			}
-			connTx.SessionUser = role
-			connTx.SetRoleIsActive = false
-			if strings.EqualFold(role, "postgres") {
-				connTx.NonSuperuserRole = ""
-			} else {
-				connTx.NonSuperuserRole = role
-			}
-			ectx.SessionUser = connTx.SessionUser
-			ectx.SetRoleIsActive = connTx.SetRoleIsActive
-			ectx.NonSuperuserRole = connTx.NonSuperuserRole
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
-		}
-		// SET ROLE <r> sets only the effective role; session_user is
-		// untouched (miscinit.c GetSessionUserId is unaffected by SET ROLE).
-		// role=="" means NONE/DEFAULT/RESET: clear the active role.
-		// M0134-0009 (split from SetSessionAuthorization, was previously the
-		// same closure — M0119-0004).
-		ectx.SetRole = func(role string, local bool) {
-			connTx.SnapshotLocalRoleIfNeeded(local)
-			switch {
-			case role == "":
-				// A bare RESET ROLE with no SET ROLE active must be a no-op
-				// (PG parity, miscinit.c SetRoleIsActive) — it must not wipe
-				// out a SET SESSION AUTHORIZATION role override.
-				if connTx.SetRoleIsActive {
-					connTx.NonSuperuserRole = ""
-				}
-				connTx.SetRoleIsActive = false
-			case strings.EqualFold(role, "postgres"):
-				// SET ROLE postgres: explicit target, not a NONE/DEFAULT
-				// synonym (round-2 review R7). NonSuperuserRole stays "" —
-				// postgres is the bootstrap superuser, so the
-				// NonSuperuserRole=="" privilege-check convention must
-				// still see "superuser" — but SetRoleIsActive=true records
-				// that a role IS active so EffectiveUserName reports
-				// "postgres" (see its invariant comment) instead of
-				// falling back to SessionUser.
-				connTx.NonSuperuserRole = ""
-				connTx.SetRoleIsActive = true
-			default:
-				connTx.NonSuperuserRole = role
-				connTx.SetRoleIsActive = true
-			}
-			ectx.NonSuperuserRole = connTx.NonSuperuserRole
-			ectx.SetRoleIsActive = connTx.SetRoleIsActive
-			setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
-		}
+		s.wireSetRole(sess, connTx, ectx)
 		// Wire per-connection sequence session state (currval/lastval) so
 		// values persist across statements within the same connection. M0097-0042.
 		if connTx.SeqCurrVals != nil {
@@ -476,9 +414,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// SET LOCAL ROLE / SESSION AUTHORIZATION snapshot
 			// (SnapshotLocalRoleIfNeeded). M0119-0004, M0134-0009 round 2 (R1).
 			if connTx != nil {
-				ectx.NonSuperuserRole = connTx.NonSuperuserRole
-				ectx.SessionUser = connTx.SessionUser
-				ectx.SetRoleIsActive = connTx.SetRoleIsActive
+				connTx.syncRoleTo(ectx)
 				setIsSuperuserGUC(sess, connTx.NonSuperuserRole == "")
 			}
 		}
@@ -491,7 +427,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if connTx != nil {
 			connDBName = connTx.DBName
 		}
-		ectx.PlanCatalog = sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName))
+		ectx.PlanCatalog = withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName)), connTx)
 	}
 	// Match advisorySessionIDFromContext's preference order: the per-connection
 	// AdvisorySessionIdentity (SessionRegistry) is the stable advisory owner, so
@@ -561,8 +497,19 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	ectx.AsyncCommit = sessionAsyncCommit(sess)
 	if s.applyLauncher != nil {
 		ectx.OnSubscriptionChange = s.applyLauncher.Wake
+		if s.replHandler != nil && connTx != nil {
+			pid := int32(connTx.BackendPID)
+			ectx.LogicalSlotChanges = func(slot string, peek, binary bool, options []string, physDBOid, nsDBOid uint32) ([]executor.LogicalSlotChange, error) {
+				return s.replHandler.SQLSlotChanges(pid, slot, peek, binary, options, physDBOid, nsDBOid, s.slotAdvanceSegmentHook(connTx.ProcNum, func() context.Context { return ectx.Ctx }))
+			}
+			ectx.LogicalSlotAdvance = func(slot string, moveto uint64, physDBOid uint32) (uint64, error) {
+				return s.replHandler.SQLSlotAdvance(pid, slot, moveto, physDBOid)
+			}
+		}
 		ectx.CreateSubscriptionSlot, ectx.DropSubscriptionSlot, ectx.CheckPublicationsOnPublisher,
 			ectx.RefreshSubscriptionOnPublisher = s.subscriptionSlotHooks()
+		ectx.CheckPublicationsOriginOnPublisher = s.checkPublicationsOrigin
+		ectx.AlterSubscriptionSlot = s.alterSubscriptionSlot
 	}
 	ectx.DataDir = s.cfg.DataDir
 	// Keep the connection-time role set + auth UserStore in sync when the
@@ -610,6 +557,22 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		fields := []libpq.ErrorField{
 			{Code: libpq.FieldSeverity, Value: "NOTICE"},
 			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
+			{Code: libpq.FieldSQLState, Value: code},
+			{Code: libpq.FieldMessage, Value: msg},
+		}
+		if detail != "" {
+			fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: detail})
+		}
+		if hint != "" {
+			fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: hint})
+		}
+		_ = w.WriteNoticeResponse(fields)
+		_ = w.Flush()
+	}
+	ectx.WarningFieldsFlush = func(code, msg, detail, hint string) {
+		fields := []libpq.ErrorField{
+			{Code: libpq.FieldSeverity, Value: "WARNING"},
+			{Code: libpq.FieldSeverityNonLocal, Value: "WARNING"},
 			{Code: libpq.FieldSQLState, Value: code},
 			{Code: libpq.FieldMessage, Value: msg},
 		}
@@ -787,7 +750,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				// Infer result column types and undeclared parameter types by planning/walking.
 				if ectx.Catalog != nil {
-					if plan, planErr := optimizer.PlanWithSettings(ps.Query, sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), sessionPlannerSettings(sess)); planErr == nil {
+					if plan, planErr := optimizer.PlanWithSettings(ps.Query, withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess)); planErr == nil {
 						schema := plan.Output()
 						if len(schema) > 0 {
 							resultTypes := make([]string, len(schema))
@@ -834,7 +797,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					// without RETURNING, DDL, …) has none, mirroring PG's
 					// fixed_result gate.
 					if len(prepDef.resultTypes) > 0 && ectx.Catalog != nil {
-						if plan, planErr := optimizer.PlanWithSettings(prepDef.stmt, sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), sessionPlannerSettings(sess)); planErr == nil {
+						if plan, planErr := optimizer.PlanWithSettings(prepDef.stmt, withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess)); planErr == nil {
 							schema := plan.Output()
 							changed := len(schema) != len(prepDef.resultTypes)
 							if !changed {
@@ -985,7 +948,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				// (design 0118-0063). A materialisation error surfaces at DECLARE
 				// (as in PG, where planning/opening happens at DECLARE).
 				if cur, found := connTx.cursorLookup(dc.Name); found {
-					if err := s.materializeCursor(ectx, cur, dc.Name); err != nil {
+					if err := s.materializeCursor(ectx, cur, dc.Name, connTx.InExplicit(), connTx.SessCtx); err != nil {
 						return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 					}
 				}
@@ -1121,7 +1084,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				precached = cached
 			} else {
 				// Cache miss: plan now so we can store it.
-				freshNode, perr := optimizer.PlanWithSettings(stmt, sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), sessionPlannerSettings(sess))
+				freshNode, perr := optimizer.PlanWithSettings(stmt, withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess))
 				if perr != nil {
 					// M0132-S5 (S1 finding (i)): a PLAN-time error must abort
 					// the block too. Every other error path reaches
@@ -2149,6 +2112,22 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 	return wrapped
 }
 
+// withTempAccessHook makes a plan catalog record, in connTx's transaction
+// block, that the statement resolved a temporary relation (relation.c
+// relation_open sets XACT_FLAGS_ACCESSEDTEMPNAMESPACE), so PREPARE
+// TRANSACTION can refuse the transaction. Outside a block there is nothing
+// to prepare and the hook does nothing. AI-20261209-094030-008.
+func withTempAccessHook(cat catalog.Catalog, connTx *connTxState) catalog.Catalog {
+	if spc, ok := cat.(*catalog.SearchPathCatalog); ok && connTx != nil {
+		spc.OnTempAccess = func() {
+			if bs := connTx.Session(); bs != nil {
+				bs.MarkAccessedTempNamespace()
+			}
+		}
+	}
+	return cat
+}
+
 // resolveConnDBOid resolves dbName to its real, physical pg_database.oid via
 // cat's databaseOidResolver, returning 0 (SearchPathCatalog.effectiveDBOid's
 // "use DefaultDBOid" sentinel) when dbName is empty or unresolvable — the
@@ -2189,6 +2168,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	// off its own namespace (M0122-0007 slice 4c). Zero (no live connection)
 	// falls back to DefaultDBOid via effectiveDBOid.
 	wrapped.DBOid = ctx.CurrentDatabaseOid
+	// A resolved temporary relation marks the transaction block's session
+	// (withTempAccessHook's executor-context twin). AI-20261209-094030-008.
+	wrapped.OnTempAccess = func() { executor.MarkSessionAccessedTempNamespace(ctx) }
 	// Carry the session temp-owner token (matches executor.sessionTempOwner) so
 	// the planner applies the RELATION_IS_OTHER_TEMP exclusion. Design 0118-0036.
 	if s, ok := ctx.AdvisorySessionIdentity.(interface{ UniqueID() uint64 }); ok && s != nil {
@@ -2408,6 +2390,13 @@ func (s *Server) registerCompatNoopSchema(sql string, actingRole, sessionUser st
 	}
 	s.cfg.Catalog.RegisterSchema(schemaName, catalog.NamespaceDBOid(s.currentDatabaseOidForCompat()))
 	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+		role := actingRole
+		if hdr, ok := parseCreateSchemaHeader(norm); ok && hdr.authRole != "" {
+			role = resolveSchemaAuthRole(hdr.authRole, actingRole, sessionUser)
+		}
+		if owner, ok := im.RoleOID(role); ok && owner != catalog.BootstrapSuperuserOID {
+			im.SetSchemaOwner(schemaName, owner, catalog.NamespaceDBOid(s.currentDatabaseOidForCompat()))
+		}
 		executor.ApplySchemaDefaultACL(im, schemaName, s.currentDatabaseOidForCompat())
 	}
 	// B1.1: persist via a real pg_namespace heap row (frozen-xid variant —
@@ -3594,9 +3583,9 @@ func publicationRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
 			boolToText(pub.PublishInsert),
 			boolToText(pub.PublishUpdate),
 			boolToText(pub.PublishDelete),
-			"f", // pubtruncate
+			boolToText(pub.PublishTruncate),
 			"f", // pubviaroot
-			"n", // pubgencols
+			string(pub.GenColsType()),
 		})
 	}
 	return out
@@ -3612,23 +3601,25 @@ func subscriptionRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
 	}
 	out := make([][]string, 0, len(subs))
 	for _, sub := range subs {
+		ro := boolToText(sub.RunAsOwner)
 		out = append(out, []string{
 			fmt.Sprintf("%d", sub.OID),
 			fmt.Sprintf("%d", catalog.PostgresDBOid), // subdbid — matches pg_database.oid
+			catalog.FormatLSN(sub.SkipLSN),           // subskiplsn (M0149-0071b)
 			sub.Name,
 			fmt.Sprintf("%d", sub.Owner), // subowner
 			boolToText(sub.Enabled),
-			"f",   // subbinary
-			"f",   // substream
-			"d",   // subtwophasestate disabled
-			"f",   // subdisableonerr
-			"t",   // subpasswordrequired (upstream default)
-			"f",   // subrunasowner (upstream default)
-			"any", // suborigin (LOGICALREP_ORIGIN_ANY upstream default)
+			boolToText(sub.Binary), // subbinary
+			subStreamText(sub.Streaming), // substream (M0149-0063b)
+			sub.TwoPhase(), // subtwophasestate (M0149-0068b)
+			boolToText(sub.DisableOnErr), // subdisableonerr (M0149-0071a)
+			boolToText(!sub.PasswordNotRequired), // subpasswordrequired (M0149-0116)
+			ro,    // subrunasowner
+			subOriginText(sub.Origin),    // suborigin (M0149-0062a)
 			"f",   // subfailover (upstream default)
 			sub.Conninfo,
 			sub.SlotName,
-			"local", // subsynccommit
+			sub.SubSyncCommit(), // subsynccommit
 			formatStringList(sub.Publications),
 		})
 	}
@@ -3803,6 +3794,16 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		// SAVEPOINT, ROLLBACK TO, and RELEASE fall through to BuildFastIterator
 		// so execSavepoint / execRollbackTo / execRelease run properly (M0097-0023).
 	}
+	// While logical slots exist, a DDL statement records the relation
+	// definitions it replaces, so a change made before it in WAL is still
+	// decoded with the old ones (PG's historic snapshot). M0149-0073c.
+	var relDefsBefore map[uint32]*xlog.RelationDef
+	relDefsDB := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	if _, isDDL := node.(*optimizer.DDL); isDDL && s.logicalSlotsExist() {
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+			relDefsBefore = xlog.CaptureRelationDefs(im, relDefsDB)
+		}
+	}
 	op, err := executor.BuildFastIterator(node)
 	if err != nil {
 		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
@@ -3926,7 +3927,27 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	if s.pc != nil && planCacheInvalidatingStmt(node) {
 		s.pc.Invalidate()
 	}
+	if relDefsBefore != nil && s.cfg.WAL != nil {
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+			xlog.RecordRelationDefChanges(im, relDefsDB, relDefsBefore, s.cfg.WAL.WrittenLSN())
+		}
+	}
 	return w.WriteCommandComplete(tag)
+}
+
+// logicalSlotsExist reports whether any logical replication slot exists,
+// the condition under which DDL records relation-definition history
+// (M0149-0073c).
+func (s *Server) logicalSlotsExist() bool {
+	if s.cfg.Slots == nil {
+		return false
+	}
+	for _, sl := range s.cfg.Slots.List() {
+		if sl.Kind == xlog.SlotLogical {
+			return true
+		}
+	}
+	return false
 }
 
 // planCacheInvalidatingStmt reports whether the executed statement can have
@@ -3949,6 +3970,12 @@ func planCacheInvalidatingStmt(node optimizer.Node) bool {
 	}
 	return false
 }
+
+// ddlTag, utilityTag and stmtCommandTag are the executor's command tags
+// (executor/command_tag.go).
+func ddlTag(stmt parser.Stmt) string                 { return executor.DDLCommandTag(stmt) }
+func utilityTag(stmt parser.Stmt) string             { return executor.UtilityCommandTag(stmt) }
+func stmtCommandTag(stmt parser.Stmt) (string, bool) { return executor.StmtCommandTag(stmt) }
 
 // commandTagFor builds the upstream-shaped CommandComplete tag for
 // the executed plan. Matches the strings libpq uses to drive
@@ -4019,243 +4046,9 @@ func transactionTag(v optimizer.TransactionVerb) string {
 	return "OK"
 }
 
-func ddlTag(stmt parser.Stmt) string {
-	switch v := stmt.(type) {
-	case *parser.CreateTableStmt:
-		// CREATE TABLE AS … WITH NO DATA (the populating form reports
-		// SELECT <n> through DDLProcessed before ddlTag is consulted).
-		if v.SelectSource != nil {
-			return "CREATE TABLE AS"
-		}
-		return "CREATE TABLE"
-	case *parser.CreateIndexStmt:
-		return "CREATE INDEX"
-	case *parser.DropTableStmt:
-		return "DROP TABLE"
-	case *parser.DropIndexStmt:
-		return "DROP INDEX"
-	case *parser.CreateViewStmt:
-		return "CREATE VIEW"
-	case *parser.DropViewStmt:
-		return "DROP VIEW"
-	case *parser.TruncateStmt:
-		return "TRUNCATE TABLE"
-	case *parser.AlterTableStmt:
-		if v.TagOverride != "" {
-			return v.TagOverride
-		}
-		return "ALTER TABLE"
-	case *parser.CreateTypeStmt:
-		return "CREATE TYPE"
-	case *parser.AlterTypeStmt:
-		return "ALTER TYPE"
-	case *parser.DropTypeStmt:
-		return "DROP TYPE"
-	case *parser.CreateDomainStmt:
-		return "CREATE DOMAIN"
-	case *parser.DropDomainStmt:
-		return "DROP DOMAIN"
-	case *parser.AlterDomainStmt:
-		return "ALTER DOMAIN"
-	case *parser.CreateExtensionStmt:
-		return "CREATE EXTENSION"
-	case *parser.CreateCollationStmt:
-		return "CREATE COLLATION"
-	case *parser.AlterCollationStmt:
-		return "ALTER COLLATION"
-	case *parser.AlterConversionStmt:
-		return "ALTER CONVERSION"
-	case *parser.AlterTSConfigStmt:
-		return "ALTER TEXT SEARCH CONFIGURATION"
-	case *parser.AlterTSDictStmt:
-		return "ALTER TEXT SEARCH DICTIONARY"
-	case *parser.CreateAggregateStmt:
-		return "CREATE AGGREGATE"
-	case *parser.AlterAggregateRenameStmt, *parser.AlterAggregateOwnerStmt:
-		return "ALTER AGGREGATE"
-	case *parser.CreateTablespaceStmt:
-		return "CREATE TABLESPACE"
-	case *parser.DropTablespaceStmt:
-		return "DROP TABLESPACE"
-	case *parser.AlterTablespaceStmt:
-		return "ALTER TABLESPACE"
-	case *parser.CreateStatisticsStmt:
-		return "CREATE STATISTICS"
-	case *parser.AlterStatisticsStmt:
-		return "ALTER STATISTICS"
-	case *parser.AlterSchemaStmt:
-		return "ALTER SCHEMA"
-	case *parser.AlterLargeObjectOwnerStmt:
-		return "ALTER LARGE OBJECT"
-	case *parser.AlterOpFamilyAddStmt, *parser.AlterOpFamilyDropStmt:
-		return "ALTER OPERATOR FAMILY"
-	case *parser.CreateOpClassStmt:
-		return "CREATE OPERATOR CLASS"
-	case *parser.AlterDefaultPrivilegesStmt:
-		return "ALTER DEFAULT PRIVILEGES"
-	}
-	// CompatNoopStmt carries its own tag. M0097-0016.
-	if ns, ok := stmt.(*parser.CompatNoopStmt); ok && ns.Tag != "" {
-		return ns.Tag
-	}
-	if _, ok := stmt.(*parser.CommentOnStmt); ok {
-		return "COMMENT"
-	}
-	if dc, ok := stmt.(*parser.DropCompatStmt); ok {
-		if tag, ok := dropCompatTags[dc.ObjType]; ok {
-			return tag
-		}
-	}
-	if tag, ok := stmtCommandTag(stmt); ok {
-		return tag
-	}
-	return "OK"
-}
 
-// dropCompatTags maps a DropCompatStmt's ObjType (see parser.DropCompatStmt)
-// to PostgreSQL's real CommandComplete tag
-// (postgres/src/include/tcop/cmdtaglist.h). DROP ROLE/USER/GROUP all parse
-// into the same DropRoleStmt node in real PG and share the CMDTAG_DROP_ROLE
-// tag regardless of the surface keyword used (utility.c CreateCommandTag),
-// so "group"/"role"/"user" all map to "DROP ROLE" here too.
-var dropCompatTags = map[string]string{
-	"database":                  "DROP DATABASE",
-	"foreign table":             "DROP FOREIGN TABLE",
-	"foreign-data wrapper":      "DROP FOREIGN DATA WRAPPER",
-	"user mapping":              "DROP USER MAPPING",
-	"aggregate":                 "DROP AGGREGATE",
-	"operator class":            "DROP OPERATOR CLASS",
-	"operator family":           "DROP OPERATOR FAMILY",
-	"operator":                  "DROP OPERATOR",
-	"text search dictionary":    "DROP TEXT SEARCH DICTIONARY",
-	"text search parser":        "DROP TEXT SEARCH PARSER",
-	"text search template":      "DROP TEXT SEARCH TEMPLATE",
-	"text search configuration": "DROP TEXT SEARCH CONFIGURATION",
-	"cast":                      "DROP CAST",
-	"transform":                 "DROP TRANSFORM",
-	"sequence":                  "DROP SEQUENCE",
-	"schema":                    "DROP SCHEMA",
-	"collation":                 "DROP COLLATION",
-	"materialized view":         "DROP MATERIALIZED VIEW",
-	"extension":                 "DROP EXTENSION",
-	"server":                    "DROP SERVER",
-	"language":                  "DROP LANGUAGE",
-	"access method":             "DROP ACCESS METHOD",
-	"event trigger":             "DROP EVENT TRIGGER",
-	"group":                     "DROP ROLE",
-	"role":                      "DROP ROLE",
-	"user":                      "DROP ROLE",
-	"conversion":                "DROP CONVERSION",
-}
 
-func utilityTag(stmt parser.Stmt) string {
-	switch stmt.(type) {
-	case *parser.VacuumStmt:
-		return "VACUUM"
-	case *parser.AnalyzeStmt:
-		return "ANALYZE"
-	case *parser.ShowStmt:
-		return "SHOW"
-	case *parser.SetStmt:
-		return "SET"
-	case *parser.SetConstraintsStmt:
-		return "SET CONSTRAINTS"
-	case *parser.ResetStmt:
-		return "RESET"
-	case *parser.AlterSystemStmt:
-		return "ALTER SYSTEM"
-	case *parser.DiscardStmt:
-		// cmdtaglist.h tags each target: DISCARD ALL / PLANS / SEQUENCES /
-		// TEMP (TEMPORARY is parsed as TEMP).
-		if v, ok := stmt.(*parser.DiscardStmt); ok && v.Mode != "" {
-			return "DISCARD " + v.Mode
-		}
-		return "DISCARD"
-	}
-	if tag, ok := stmtCommandTag(stmt); ok {
-		return tag
-	}
-	return "OK"
-}
 
-// stmtCommandTag is the CommandComplete tag of statement kinds that reach the
-// generic DDL/utility dispatch without an arm of their own in ddlTag or
-// utilityTag — before it every one of them completed with the placeholder
-// "OK", which no PostgreSQL client ever sees. Tags are
-// ./postgres/src/include/tcop/cmdtaglist.h's.
-func stmtCommandTag(stmt parser.Stmt) (string, bool) {
-	switch v := stmt.(type) {
-	case *parser.CreateFunctionStmt:
-		return "CREATE FUNCTION", true
-	case *parser.CreateProcedureStmt:
-		return "CREATE PROCEDURE", true
-	case *parser.AlterFunctionStmt:
-		switch {
-		case v.IsRoutine:
-			return "ALTER ROUTINE", true
-		case v.IsProcedure:
-			return "ALTER PROCEDURE", true
-		}
-		return "ALTER FUNCTION", true
-	case *parser.DropFunctionStmt:
-		return "DROP FUNCTION", true
-	case *parser.DropProcedureStmt:
-		return "DROP PROCEDURE", true
-	case *parser.CreateTriggerStmt:
-		return "CREATE TRIGGER", true
-	case *parser.DropTriggerStmt:
-		return "DROP TRIGGER", true
-	case *parser.CreateEventTriggerStmt:
-		return "CREATE EVENT TRIGGER", true
-	case *parser.AlterEventTriggerStmt:
-		return "ALTER EVENT TRIGGER", true
-	case *parser.CreateSequenceStmt:
-		return "CREATE SEQUENCE", true
-	case *parser.AlterSequenceStmt:
-		return "ALTER SEQUENCE", true
-	case *parser.CreateRuleStmt:
-		return "CREATE RULE", true
-	case *parser.AlterRuleRenameStmt:
-		return "ALTER RULE", true
-	case *parser.DropRuleStmt:
-		return "DROP RULE", true
-	case *parser.CreatePolicyStmt:
-		return "CREATE POLICY", true
-	case *parser.DropPolicyStmt:
-		return "DROP POLICY", true
-	case *parser.CreateMatViewStmt:
-		// WITH NO DATA; a populating one reports SELECT <n> via
-		// DDLProcessed before ddlTag is consulted.
-		return "CREATE MATERIALIZED VIEW", true
-	case *parser.RefreshMatViewStmt:
-		return "REFRESH MATERIALIZED VIEW", true
-	case *parser.CreatePublicationStmt:
-		return "CREATE PUBLICATION", true
-	case *parser.AlterPublicationOwnerStmt, *parser.AlterPublicationTablesStmt, *parser.AlterPublicationOptionsStmt:
-		return "ALTER PUBLICATION", true
-	case *parser.DropPublicationStmt:
-		return "DROP PUBLICATION", true
-	case *parser.CreateSubscriptionStmt:
-		return "CREATE SUBSCRIPTION", true
-	case *parser.AlterSubscriptionOwnerStmt, *parser.AlterSubscriptionEnableStmt, *parser.AlterSubscriptionSetStmt, *parser.AlterSubscriptionPublicationsStmt:
-		return "ALTER SUBSCRIPTION", true
-	case *parser.DropSubscriptionStmt:
-		return "DROP SUBSCRIPTION", true
-	case *parser.CreateAccessMethodStmt:
-		return "CREATE ACCESS METHOD", true
-	case *parser.AlterOperatorSetStmt:
-		return "ALTER OPERATOR", true
-	case *parser.DoStmt:
-		return "DO", true
-	case *parser.ReindexStmt:
-		return "REINDEX", true
-	case *parser.ClusterStmt:
-		return "CLUSTER", true
-	case *parser.LockTableStmt:
-		return "LOCK TABLE", true
-	}
-	return "", false
-}
 
 func rowsAffected(op executor.Operator) int64 {
 	if rc, ok := op.(executor.RowCounter); ok {
@@ -4688,10 +4481,22 @@ func typeOIDFor(t catalog.Type) uint32 {
 // result set on first access and then tracks the cursor position across FETCH
 // FORWARD / FETCH BACKWARD calls. count < 0 means ALL. forward=true for FORWARD
 // (default), false for BACKWARD. M0097-0042 cursor position tracking.
-func (s *Server) executeFetch(_ context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, cursorName string, count int64, forward bool) error {
+func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, cursorName string, count int64, forward bool) error {
 	// Materialise on first access.
 	if !cur.Materialized {
-		if err := s.materializeCursor(ectx, cur, cursorName); err != nil {
+		if err := s.materializeCursor(ectx, cur, cursorName, false, nil); err != nil {
+			return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+		}
+	}
+	// PortalRunFetch: pull from the cursor's open portal only the rows this
+	// FETCH reaches (M0149-0031b). A backward fetch reads rows already
+	// pulled; one that starts past the end (AtEnd) has drained the portal.
+	if forward && cur.portal != nil {
+		want := -1
+		if count >= 0 {
+			want = cur.Pos + int(count)
+		}
+		if err := fillCursor(ctx, ectx, cur, want); err != nil {
 			return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
 	}
@@ -4819,7 +4624,11 @@ func (s *Server) executeFetch(_ context.Context, w *libpq.FrameWriter, ectx *exe
 }
 
 // materializeCursor executes the cursor's SELECT once and buffers all rows in cur.
-func (s *Server) materializeCursor(ectx *executor.Context, cur *cursorEntry, cursorName string) error {
+//
+// With lazy (a cursor declared inside a transaction block), the plan is only
+// opened — PortalStart — and kept as the cursor's portal; FETCH pulls rows from
+// it on demand (M0149-0031b). Otherwise every row is pulled now.
+func (s *Server) materializeCursor(ectx *executor.Context, cur *cursorEntry, cursorName string, lazy bool, sessMctx *mmgr.Context) error {
 	stmts, err := parser.Parse(cur.SQL)
 	if err != nil {
 		return &executor.ExecError{Code: "26000", Message: fmt.Sprintf("cursor query parse error: %v", err)}
@@ -4841,7 +4650,12 @@ func (s *Server) materializeCursor(ectx *executor.Context, cur *cursorEntry, cur
 		return &executor.ExecError{Code: "26000", Message: fmt.Sprintf("cursor \"%s\" query not found", cursorName)}
 	}
 
-	node, planErr := optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ctxPlannerSettings(ectx))
+	// A cursor's plan is not parallel: DECLARE plans without
+	// CURSOR_OPT_PARALLEL_OK (PerformCursorOpen), since a portal can be
+	// suspended between FETCHes.
+	ps := ctxPlannerSettings(ectx)
+	ps.MaxParallelWorkersPerGather = 0
+	node, planErr := optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
 	if planErr != nil {
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}
@@ -4850,40 +4664,45 @@ func (s *Server) materializeCursor(ectx *executor.Context, cur *cursorEntry, cur
 	if buildErr != nil {
 		return buildErr
 	}
-	if openErr := op.Open(ectx); openErr != nil {
-		_ = op.Close()
+	closeCursorPortals([]*cursorEntry{cur})
+	var mctx *mmgr.Context
+	if lazy {
+		mctx = mmgr.Acquire(sessMctx, mmgr.KindStmt)
+	}
+	runCtx := ectx
+	var portal *cursorPortal
+	if lazy {
+		portal = &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
+		// The portal outlives the DECLARE message, whose query context is
+		// cancelled when it ends; an operator that keeps the context it was
+		// opened with keeps the portal's instead.
+		portal.ectx.Ctx, portal.cancel = context.WithCancel(context.Background())
+		runCtx = portal.ectx
+	}
+	if openErr := op.Open(runCtx); openErr != nil {
+		if portal != nil {
+			portal.close()
+		} else {
+			_ = op.Close()
+		}
 		return openErr
 	}
-	defer func() { _ = op.Close() }()
-
 	cur.Schema = op.Schema()
 	cur.Rows = nil
 	cur.TIDs = nil
-	for {
-		slot, nextErr := op.Next()
-		if nextErr == executor.EOF {
-			break
-		}
-		if nextErr != nil {
-			return nextErr
-		}
-		// Clone the row so it survives after the operator is closed.
-		if slot != nil {
-			row := slot.Row()
-			cloned := make(executor.Row, len(row))
-			copy(cloned, row)
-			cur.Rows = append(cur.Rows, cloned)
-			// Capture the slot's carried self-tid for WHERE CURRENT OF
-			// resolution (M0134-0074), in lockstep with Rows. A zero
-			// tid is stored when the slot does not carry one (synthesized
-			// rows) — CURRENT OF on such a row is a pre-existing gap.
-			block, off, ok := slot.TID()
-			tid := storage.ItemPointer{}
-			if ok {
-				tid.Block = storage.BlockNumber(block)
-				tid.Offset = off
+	if lazy {
+		cur.portal = portal
+	} else {
+		defer func() { _ = op.Close() }()
+		for {
+			slot, nextErr := op.Next()
+			if nextErr == executor.EOF {
+				break
 			}
-			cur.TIDs = append(cur.TIDs, tid)
+			if nextErr != nil {
+				return nextErr
+			}
+			appendCursorRow(cur, slot)
 		}
 	}
 	cur.Pos = 0
@@ -5019,10 +4838,31 @@ func executorNoticeFrames(ctx *executor.Context) [][]libpq.ErrorField {
 			{Code: libpq.FieldSQLState, Value: code},
 			{Code: libpq.FieldMessage, Value: wh.Message},
 		}
+		if wh.Detail != "" {
+			fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: wh.Detail})
+		}
 		if wh.Hint != "" {
 			fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: wh.Hint})
 		}
 		out = append(out, fields)
 	}
 	return out
+}
+
+// subStreamText is pg_subscription.substream for a registry subscription:
+// "f" when unset. M0149-0063b.
+func subStreamText(mode string) string {
+	if mode == "" {
+		return "f"
+	}
+	return mode
+}
+
+// subOriginText is pg_subscription.suborigin: "any" (LOGICALREP_ORIGIN_ANY)
+// when unset. M0149-0062a.
+func subOriginText(origin string) string {
+	if origin == "" {
+		return "any"
+	}
+	return origin
 }

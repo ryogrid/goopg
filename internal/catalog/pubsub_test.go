@@ -195,26 +195,26 @@ func TestSubscriptionRelStateMachineHappyPath(t *testing.T) {
 	if _, err := ps.CreateSubscription("s1", "x", []string{"p"}, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("s1", 16400); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s1"), 16400); err != nil {
 		t.Fatal(err)
 	}
-	got, ok := ps.LookupSubscriptionRel("s1", 16400)
+	got, ok := ps.LookupSubscriptionRel(ps.SubscriptionOID("s1"), 16400)
 	if !ok || got.State != SubRelStateInit {
 		t.Errorf("initial state=%+v want %q", got, SubRelStateInit)
 	}
 
 	// i → d
-	if _, err := ps.AdvanceSubscriptionRel("s1", 16400, SubRelStateDataCopy, 0); err != nil {
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s1"), 16400, SubRelStateDataCopy, 0); err != nil {
 		t.Fatal(err)
 	}
 	// d → s with an LSN
-	if r, err := ps.AdvanceSubscriptionRel("s1", 16400, SubRelStateSyncDone, 0xCAFE); err != nil {
+	if r, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s1"), 16400, SubRelStateSyncDone, 0xCAFE); err != nil {
 		t.Fatal(err)
 	} else if r.State != SubRelStateSyncDone || r.LSN != 0xCAFE {
 		t.Errorf("after sync done: %+v", r)
 	}
 	// s → r
-	if r, err := ps.AdvanceSubscriptionRel("s1", 16400, SubRelStateReady, 0xDEAD); err != nil {
+	if r, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s1"), 16400, SubRelStateReady, 0xDEAD); err != nil {
 		t.Fatal(err)
 	} else if r.State != SubRelStateReady || r.LSN != 0xDEAD {
 		t.Errorf("after ready: %+v", r)
@@ -230,21 +230,21 @@ func TestSubscriptionRelStateMachineRejectsBackwards(t *testing.T) {
 	if _, err := ps.CreateSubscription("s1", "x", nil, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("s1", 1); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s1"), 1); err != nil {
 		t.Fatal(err)
 	}
 	// i → r (illegal jump)
-	if _, err := ps.AdvanceSubscriptionRel("s1", 1, SubRelStateReady, 0); !errors.Is(err, ErrInvalidSubRelStateTransition) {
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s1"), 1, SubRelStateReady, 0); !errors.Is(err, ErrInvalidSubRelStateTransition) {
 		t.Errorf("i → r err=%v want ErrInvalidSubRelStateTransition", err)
 	}
 	// Walk forward to r, then try to go back.
 	for _, st := range []string{SubRelStateDataCopy, SubRelStateSyncDone, SubRelStateReady} {
-		if _, err := ps.AdvanceSubscriptionRel("s1", 1, st, 0); err != nil {
+		if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s1"), 1, st, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// r → d (reversal)
-	if _, err := ps.AdvanceSubscriptionRel("s1", 1, SubRelStateDataCopy, 0); !errors.Is(err, ErrInvalidSubRelStateTransition) {
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s1"), 1, SubRelStateDataCopy, 0); !errors.Is(err, ErrInvalidSubRelStateTransition) {
 		t.Errorf("r → d err=%v want ErrInvalidSubRelStateTransition", err)
 	}
 }
@@ -257,10 +257,10 @@ func TestSubscriptionRelInitToSyncDoneShortcut(t *testing.T) {
 	if _, err := ps.CreateSubscription("s1", "x", nil, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("s1", 1); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s1"), 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AdvanceSubscriptionRel("s1", 1, SubRelStateSyncDone, 0xBEEF); err != nil {
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s1"), 1, SubRelStateSyncDone, 0xBEEF); err != nil {
 		t.Errorf("i → s shortcut rejected: %v", err)
 	}
 }
@@ -272,13 +272,13 @@ func TestSubscriptionRelLSNMonotonic(t *testing.T) {
 	if _, err := ps.CreateSubscription("s1", "x", nil, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("s1", 1); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s1"), 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AdvanceSubscriptionRel("s1", 1, SubRelStateDataCopy, 0xCAFE); err != nil {
+	if _, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s1"), 1, SubRelStateDataCopy, 0xCAFE); err != nil {
 		t.Fatal(err)
 	}
-	r, err := ps.AdvanceSubscriptionRel("s1", 1, SubRelStateDataCopy, 0x1)
+	r, err := ps.AdvanceSubscriptionRel(ps.SubscriptionOID("s1"), 1, SubRelStateDataCopy, 0x1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -295,13 +295,13 @@ func TestSubscriptionRelDropSubscriptionClearsRels(t *testing.T) {
 	if _, err := ps.CreateSubscription("s1", "x", nil, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("s1", 1); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s1"), 1); err != nil {
 		t.Fatal(err)
 	}
 	if err := ps.DropSubscription("s1"); err != nil {
 		t.Fatal(err)
 	}
-	if rels := ps.SubscriptionRels("s1"); len(rels) != 0 {
+	if rels := ps.SubscriptionRels(ps.SubscriptionOID("s1")); len(rels) != 0 {
 		t.Errorf("after drop, rels=%v want empty", rels)
 	}
 }
@@ -313,10 +313,10 @@ func TestAddSubscriptionRelDuplicate(t *testing.T) {
 	if _, err := ps.CreateSubscription("s1", "x", nil, "", true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("s1", 1); err != nil {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s1"), 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ps.AddSubscriptionRel("s1", 1); !errors.Is(err, ErrSubscriptionRelExists) {
+	if _, err := ps.AddSubscriptionRel(ps.SubscriptionOID("s1"), 1); !errors.Is(err, ErrSubscriptionRelExists) {
 		t.Errorf("err=%v want ErrSubscriptionRelExists", err)
 	}
 }

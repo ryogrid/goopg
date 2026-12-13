@@ -128,6 +128,10 @@ var relStats = newRelationStatsManager()
 // AdvisoryLockRowsFunc). Formatted here so the catalog package stays
 // dependency-free.
 func init() {
+	catalog.IndexScanStatsFunc = func(oid uint32) int64 {
+		c, _ := relStats.get(oid)
+		return c.numScans
+	}
 	catalog.UserTableTriggerStatsFunc = func(oid uint32) (dead, mod, ins string) {
 		// The view's n_dead_tup / n_mod_since_analyze / n_ins_since_vacuum read
 		// the same flushed shared entry as the pg_stat_get_* function getters
@@ -135,6 +139,10 @@ func init() {
 		// autovacuum-trigger store.
 		c, _ := relStats.get(oid)
 		return strconv.FormatInt(c.deltaDead, 10), strconv.FormatInt(c.changedTuples, 10), strconv.FormatInt(c.insSinceVacuum, 10)
+	}
+	catalog.UserTableVacuumCountFunc = func(oid uint32) string {
+		c, _ := relStats.get(oid)
+		return strconv.FormatInt(c.vacuumCount, 10)
 	}
 }
 
@@ -612,6 +620,26 @@ func recordRelScan(ctx *Context, oid uint32, returned int64) {
 	relStats.recordScan(sessionStatsID(ctx), oid, returned)
 }
 
+// recordApplyIndexScan counts one index scan of index oid made by the
+// logical replication apply worker's row lookup (RelationFindReplTupleByIndex
+// → pgstat_count_index_scan). The apply worker has no client session, and PG
+// reports its counters at each applied commit (pgstat_report_stat in
+// apply_handle_commit_internal), so the scan goes straight to the shared
+// store that pg_stat_all_indexes.idx_scan reads. M0149-0054a.
+func recordApplyIndexScan(ctx *Context, oid uint32) {
+	if oid == 0 || !shouldTrackCounts(ctx) {
+		return
+	}
+	relStats.mu.Lock()
+	defer relStats.mu.Unlock()
+	s := relStats.shared[oid]
+	if s == nil {
+		s = &relStatCounters{}
+		relStats.shared[oid] = s
+	}
+	s.numScans++
+}
+
 // recordRelInsert / recordRelUpdate / recordRelDelete / recordRelTruncate stage
 // a DML statement's transactional counts for the current transaction, gated by
 // track_counts. In autocommit (no explicit transaction block) the statement
@@ -708,4 +736,20 @@ func ResetAnalyzeTriggers(oid uint32) { relStats.resetAnalyzeTriggers(oid) }
 // BumpTriggersForTest is a test hook matching bumpTriggers.
 func BumpTriggersForTest(oid uint32, dead, ins, mod int64) {
 	relStats.bumpTriggers(oid, dead, ins, mod)
+}
+
+// FlushSessionStats is pgstat_shutdown_hook's flush at backend exit: a
+// session's pending relation and function statistics reach the shared store
+// when its connection ends, so other sessions see them (pg_stat_user_tables,
+// pg_stat_have_stats). Before this goopg flushed pending stats only on
+// pg_stat_force_next_flush(), and a backend that disconnected without calling
+// it left the shared counters untouched (030_stats_cleanup_replica,
+// M0149-0032e). dbOid is the session's database (pgstat's dboid key).
+func FlushSessionStats(sessionID uint64, dbOid uint32) {
+	if sessionID == 0 {
+		return
+	}
+	funcs := funcStats.flush(sessionID)
+	rels := relStats.flush(sessionID)
+	dbStats.noteFlush(dbOid, rels, funcs)
 }

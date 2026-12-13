@@ -41,6 +41,10 @@ type BeginStmt struct {
 	pos            int
 	IsolationLevel string // "" = use session default
 	ReadOnly       bool   // true when START TRANSACTION READ ONLY / BEGIN READ ONLY
+	// ReadWrite is true when READ WRITE was given (and not overridden by a
+	// later READ ONLY): it overrides default_transaction_read_only, and is
+	// refused during recovery. M0149-0009a.
+	ReadWrite bool
 	// Deferrable is true when the DEFERRABLE transaction mode was supplied
 	// (and NOT cleared by a later NOT DEFERRABLE). For a SERIALIZABLE READ ONLY
 	// transaction it requests the GetSafeSnapshot deferral (predicate.c): the
@@ -53,12 +57,16 @@ func (s *BeginStmt) Pos() int  { return s.pos }
 func (s *BeginStmt) stmtNode() {}
 
 // SetTransactionStmt — `SET [LOCAL] TRANSACTION transaction_mode ...`.
-// Currently only parses ISOLATION LEVEL; other modes (READ ONLY / READ WRITE,
-// DEFERRABLE) are accepted syntactically but silently ignored.  M0096-0002.
+// ISOLATION LEVEL and READ ONLY / READ WRITE reach the AST; DEFERRABLE is
+// accepted syntactically but ignored.  M0096-0002, M0149-0009a.
 type SetTransactionStmt struct {
 	pos            int
 	IsolationLevel string // "" = not specified; set isolation level on session
 	Local          bool
+	// ReadOnly / ReadWrite: READ ONLY or READ WRITE was given (the later one
+	// wins); neither when the statement names no access mode. M0149-0009a.
+	ReadOnly  bool
+	ReadWrite bool
 }
 
 func (s *SetTransactionStmt) Pos() int  { return s.pos }
@@ -1141,6 +1149,10 @@ type UpdateAssign struct {
 	TableQualifier string   // non-empty when user wrote "table.col = expr" (illegal; rejected in semantic layer)
 	Columns        []string // multi-column form: "(c1, c2, …) = (e1, e2, …)"
 	Expr           Expr     // RHS: single expr, or *RowExpr for multi-column form
+	// Subscript is the array subscript of `col[i] = expr` (gram.y
+	// set_target's opt_indirection; transformAssignmentIndirection), nil
+	// for a plain column target. M0149-0046i.
+	Subscript Expr
 }
 
 func (a UpdateAssign) Pos() int { return a.pos }
@@ -2344,14 +2356,6 @@ type CompatNoopStmt struct {
 	// (Catalog.SetDatabaseACLChangeXID) and a concurrent database-wide VACUUM
 	// waits on it before advancing datfrozenxid in place. Design 0118-0098.
 	DatabaseACL bool
-	// TableACL holds the relation name of a GRANT/REVOKE … ON [TABLE] <name>
-	// statement (the default object class for GRANT is TABLE). Like DatabaseACL,
-	// such an ACL change takes no heavyweight lock — its lock is the pg_class
-	// tuple's xmax — so the executor records the writer XID keyed by the table
-	// OID (Catalog.SetTableACLChangeXID) and a concurrent in-place pg_class update
-	// (ALTER TABLE ADD PRIMARY KEY setting relhasindex) waits on it. Empty when the
-	// grant targets a non-table object class. Design 0118-0109 (intra-grant-inplace).
-	TableACL string
 	// TypeACL is set for a GRANT/REVOKE … ON TYPE|DOMAIN … statement. Unlike the
 	// table/schema/function object classes — whose catalogs goopg serves
 	// *virtually*, so the server records the ACL change before the executor — the
@@ -2382,7 +2386,7 @@ type CompatNoopStmt struct {
 	// <role>` role-membership statement (pg_auth_members). Unlike every other
 	// GRANT/REVOKE variant above, role membership has no `ON <object>` clause
 	// at all — that absence is the parser's discriminator for routing here
-	// instead of building DatabaseACL/TableACL/TypeACL/AttrACL. Nil for every
+	// instead of building DatabaseACL/TypeACL/AttrACL/ObjectACL. Nil for every
 	// object-privilege GRANT/REVOKE. M0119-0004-ACLHEAP.
 	RoleMembership *RoleMembershipChange
 	// ParameterACLChange is set for a GRANT/REVOKE … ON PARAMETER … statement
@@ -2394,6 +2398,10 @@ type CompatNoopStmt struct {
 	ParameterACLChange *ParameterACLChange
 	// LargeObjectACL is GRANT / REVOKE … ON LARGE OBJECT … (M0149-0001h1a).
 	LargeObjectACL *LargeObjectACLChange `dump:"omitempty"`
+	// ObjectACL is GRANT / REVOKE on every other object class whose ACL goopg
+	// keeps (M0146-0161a). With a mixed list of table and column privileges
+	// AttrACL is set as well.
+	ObjectACL *ObjectACLChange `dump:"omitempty"`
 	// Options carries an OPTIONS (name 'value', …) clause as "name=value" elements
 	// for foreign-object DDL (CREATE SERVER, and later FDW / USER MAPPING). The
 	// executor stores them in the catalog's foreign-server registry so pg_dump
@@ -2600,8 +2608,7 @@ func (s *AlterOperatorSetStmt) stmtNode() {}
 // statement so the executor can update the OID-keyed ACL store and re-sync the
 // heap-backed pg_type row. A type's acldefault('T', owner) grants USAGE to BOTH
 // the owner and PUBLIC (structurally identical to the function EXECUTE default),
-// so the executor seeds those implicit entries exactly as recordFunctionGrant
-// does for proacl before applying the grantee change. M0119-0004-ACLHEAP.
+// so the executor seeds those implicit entries exactly as for proacl before applying the grantee change. M0119-0004-ACLHEAP.
 type TypeACLChange struct {
 	Revoke          bool     // true for REVOKE, false for GRANT
 	IsDomain        bool     // ON DOMAIN (vs ON TYPE); both resolve to pg_type
@@ -2796,6 +2803,23 @@ type LargeObjectACLChange struct {
 	Privileges      []string // upper-cased; "ALL" / "ALL PRIVILEGES" unexpanded
 	Objects         []string // the OIDs as written
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved)
+	WithGrantOption bool
+	GrantedBy       string
+	Cascade         bool // REVOKE … CASCADE
+}
+
+// ObjectACLChange is GRANT / REVOKE … ON [TABLE] | SEQUENCE | SCHEMA |
+// FUNCTION | PROCEDURE | ROUTINE | FOREIGN SERVER | FOREIGN DATA WRAPPER, and
+// ON ALL … IN SCHEMA (GrantStmt with those object types). M0146-0161a.
+type ObjectACLChange struct {
+	Revoke          bool
+	GrantOptionFor  bool               // REVOKE GRANT OPTION FOR …
+	ObjClass        string             // "table", "sequence", …, "foreign-data wrapper"
+	AllInSchema     bool               // Objects are schema names
+	Privileges      []string           // upper-cased; "ALL" / "ALL PRIVILEGES" unexpanded
+	Objects         []ObjectName       // nil for routines named one by one
+	Routines        []DropFunctionItem // nil Args: no argument list was given
+	Grantees        []string           // role list after TO|FROM ("PUBLIC" preserved)
 	WithGrantOption bool
 	GrantedBy       string
 	Cascade         bool // REVOKE … CASCADE
@@ -3021,8 +3045,27 @@ type CreatePublicationStmt struct {
 	Name      string
 	AllTables bool
 	Tables    []ObjectName
-	With      map[string]string
+	// TableColumns is parallel to Tables: each table's publication column
+	// list (`FOR TABLE t (a, b)`, gram.y opt_column_list), nil when none.
+	TableColumns [][]string
+	// TableWhere is parallel to Tables: each table's row filter
+	// (`FOR TABLE t WHERE (expr)`, gram.y PublicationObjSpec's
+	// OptWhereClause), nil when none. M0149-0059c.
+	TableWhere []Expr
+	// TableOnly is parallel to Tables: true for `TABLE ONLY t`, which
+	// publishes t without its inheritance children (OpenTableList's
+	// recurse = false). M0149-0059c.
+	TableOnly []bool
+	// Schemas are the `TABLES IN SCHEMA s` items (gram.y PublicationObjSpec
+	// PUBLICATIONOBJ_TABLES_IN_SCHEMA), in order; CURRENT_SCHEMA is kept as
+	// PubCurrentSchema for the executor to resolve.
+	Schemas []string
+	With    map[string]string
 }
+
+// PubCurrentSchema stands for `TABLES IN SCHEMA CURRENT_SCHEMA`
+// (PUBLICATIONOBJ_TABLES_IN_CUR_SCHEMA) in a publication's Schemas.
+const PubCurrentSchema = "\x00current_schema"
 
 func (s *CreatePublicationStmt) Pos() int  { return s.pos }
 func (s *CreatePublicationStmt) stmtNode() {}
@@ -3073,6 +3116,17 @@ type AlterPublicationTablesStmt struct {
 	Name   string
 	Action string
 	Tables []ObjectName
+	// TableWhere is parallel to Tables: each table's row filter
+	// (`ADD | SET TABLE t WHERE (expr)`), nil when none. M0149-0059c.
+	TableWhere []Expr
+	// TableOnly is parallel to Tables: true for `TABLE ONLY t`.
+	TableOnly []bool
+	// TableColumns is parallel to Tables: each table's column list
+	// (`ADD | SET TABLE t (a, b)`), nil when none. M0149-0060.
+	TableColumns [][]string
+	// Schemas are the `TABLES IN SCHEMA s` items (PubCurrentSchema for
+	// CURRENT_SCHEMA).
+	Schemas []string
 }
 
 func (s *AlterPublicationTablesStmt) Pos() int  { return s.pos }
@@ -3103,6 +3157,18 @@ type AlterPublicationOwnerStmt struct {
 func (s *AlterPublicationOwnerStmt) Pos() int  { return s.pos }
 func (s *AlterPublicationOwnerStmt) stmtNode() {}
 
+// AlterPublicationRenameStmt — `ALTER PUBLICATION name RENAME TO newname`
+// (RenameStmt with OBJECT_PUBLICATION). Before M0149-0043b it fell through
+// to the compatibility no-op and left the publication's name unchanged.
+type AlterPublicationRenameStmt struct {
+	pos     int
+	Name    string
+	NewName string
+}
+
+func (s *AlterPublicationRenameStmt) Pos() int  { return s.pos }
+func (s *AlterPublicationRenameStmt) stmtNode() {}
+
 // AlterSubscriptionOwnerStmt — `ALTER SUBSCRIPTION name OWNER TO { new_owner |
 // CURRENT_ROLE | CURRENT_USER | SESSION_USER }`. The only ALTER SUBSCRIPTION
 // form goopg models (RENAME TO / SET / SKIP fall through to the generic
@@ -3128,6 +3194,42 @@ type AlterSubscriptionEnableStmt struct {
 func (s *AlterSubscriptionEnableStmt) Pos() int  { return s.pos }
 func (s *AlterSubscriptionEnableStmt) stmtNode() {}
 
+// AlterSubscriptionSkipStmt — `ALTER SUBSCRIPTION name SKIP ( lsn = 'X/Y' |
+// NONE )` (AlterSubscription's ALTER_SUBSCRIPTION_SKIP; gram.y
+// AlterSubscriptionStmt's SKIP definition arm). Options is the raw
+// definition list; the executor accepts only lsn. M0149-0071b.
+type AlterSubscriptionSkipStmt struct {
+	pos     int
+	Name    string
+	Options map[string]string
+}
+
+func (s *AlterSubscriptionSkipStmt) Pos() int  { return s.pos }
+func (s *AlterSubscriptionSkipStmt) stmtNode() {}
+
+// AlterSubscriptionRenameStmt — `ALTER SUBSCRIPTION name RENAME TO newname`
+// (gram.y RenameStmt, OBJECT_SUBSCRIPTION). M0149-0080e.
+type AlterSubscriptionRenameStmt struct {
+	pos     int
+	Name    string
+	NewName string
+}
+
+func (s *AlterSubscriptionRenameStmt) Pos() int  { return s.pos }
+func (s *AlterSubscriptionRenameStmt) stmtNode() {}
+
+// AlterSubscriptionConnectionStmt — `ALTER SUBSCRIPTION name CONNECTION
+// 'conninfo'` (AlterSubscription's ALTER_SUBSCRIPTION_CONNECTION).
+// M0149-0080d.
+type AlterSubscriptionConnectionStmt struct {
+	pos      int
+	Name     string
+	Conninfo string
+}
+
+func (s *AlterSubscriptionConnectionStmt) Pos() int  { return s.pos }
+func (s *AlterSubscriptionConnectionStmt) stmtNode() {}
+
 // AlterSubscriptionSetStmt — `ALTER SUBSCRIPTION name SET ( option = value
 // [, ...] )` (ALTER_SUBSCRIPTION_OPTIONS). Options is the raw WITH-style
 // key/value map; slot_name is modelled (NONE disassociates the slot), the
@@ -3148,7 +3250,9 @@ func (s *AlterSubscriptionSetStmt) stmtNode() {}
 // AlterSubscription's ALTER_SUBSCRIPTION_{SET,ADD,DROP}_PUBLICATION kinds
 // (gram.y:10873-10901, bare name_list; subscriptioncmds.c:1374-1475).
 // Action is "set", "add" or "drop"; the WITH options carry refresh and
-// copy_data (the arms' supported_opts).
+// copy_data (the arms' supported_opts). Action "refresh" is
+// ALTER_SUBSCRIPTION_REFRESH (REFRESH PUBLICATION [WITH (copy_data)]),
+// with no publication list.
 type AlterSubscriptionPublicationsStmt struct {
 	pos          int
 	Name         string
@@ -4142,6 +4246,11 @@ type AlterTypeStmt struct {
 	// multi-subcommand case (len > 1) through execAlterTypeAttrCmds. DU-002
 	// slice 260.
 	AttrCmds []AlterTypeAttrCmd
+	// SetOptions is `ALTER TYPE name SET ( property = value [, ...] )`
+	// (gram.y AlterTypeStmt / operator_def_list): the base-type properties
+	// AlterType changes — receive, send, typmod_in, typmod_out, analyze,
+	// subscript, storage. nil when not a SET statement.
+	SetOptions map[string]string
 }
 
 // AlterTypeAttrCmd is one attribute subcommand of an ALTER TYPE statement.

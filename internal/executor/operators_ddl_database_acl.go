@@ -65,20 +65,20 @@ func normalizeDatabasePriv(priv string) []string {
 //
 // The grantor stamped on each grant is the
 // session's current effective role (o.ctx.NonSuperuserRole, empty meaning the
-// bootstrap superuser), mirroring tryRecordTableGrant's/execTypeACLChange's
+// bootstrap superuser), mirroring aclApplyGrant's/execTypeACLChange's
 // grantor attribution — datacl shares the same tableACLs/tableACLGrantor
 // store via relaclTextLockedFor, so no separate grantor map was needed here.
 // M0119-0004-ACLHEAP (datacl half).
 func (o *ddlOp) execDatabaseACLChange(dc *parser.DatabaseACLChange) error {
-	if err := checkGrantedByCurrentUser(o.ctx.NonSuperuserRole, dc.GrantedBy); err != nil {
-		return err
-	}
 	if err := checkGrantOptionToPublic(dc.Revoke, dc.WithGrantOption, dc.Grantees); err != nil {
 		return err
 	}
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
+	}
+	if err := aclCheckGrantedBy(o.ctx, im, dc.GrantedBy); err != nil {
+		return err
 	}
 	// Resolve every named database FIRST, so a statement naming one good and
 	// one bad name changes nothing before it errors — upstream resolves the
@@ -98,6 +98,10 @@ func (o *ddlOp) execDatabaseACLChange(dc *parser.DatabaseACLChange) error {
 	if len(oids) == 0 {
 		return nil
 	}
+	grantees, err := aclRoleNames(o.ctx, im, dc.Grantees)
+	if err != nil {
+		return err
+	}
 	var privs []string
 	for _, p := range dc.Privileges {
 		privs = append(privs, normalizeDatabasePriv(p)...)
@@ -106,7 +110,7 @@ func (o *ddlOp) execDatabaseACLChange(dc *parser.DatabaseACLChange) error {
 		return nil
 	}
 	for _, dbOid := range oids {
-		if err := o.applyDatabaseACLChange(im, dc, dbOid, privs); err != nil {
+		if err := o.applyDatabaseACLChange(im, dc, dbOid, privs, grantees); err != nil {
 			return err
 		}
 	}
@@ -119,7 +123,11 @@ func (o *ddlOp) execDatabaseACLChange(dc *parser.DatabaseACLChange) error {
 // one — the single-database version of this code lived inline, which is how
 // "only the live database" became a property of the statement rather than of
 // the loop that drives it.
-func (o *ddlOp) applyDatabaseACLChange(im *catalog.InMemory, dc *parser.DatabaseACLChange, dbOid uint32, privs []string) error {
+func (o *ddlOp) applyDatabaseACLChange(im *catalog.InMemory, dc *parser.DatabaseACLChange, dbOid uint32, privs, grantees []string) error {
+	if err := claimACLChange(o.ctx, im, dbOid); err != nil {
+		return err
+	}
+	recordCatalogUndo(o.ctx, im.SnapshotACLEntry(dbOid))
 	if dc.Revoke {
 		// Seed both implicit acldefault('d', …) halves while datacl is still
 		// NULL so an owner-side REVOKE leaves the surviving privileges
@@ -130,7 +138,7 @@ func (o *ddlOp) applyDatabaseACLChange(im *catalog.InMemory, dc *parser.Database
 				im.GrantTablePrivilege(dbOid, "PUBLIC", p)
 			}
 		}
-		for _, role := range dc.Grantees {
+		for _, role := range grantees {
 			for _, p := range privs {
 				im.RevokeTablePrivilege(dbOid, role, p)
 			}
@@ -143,9 +151,9 @@ func (o *ddlOp) applyDatabaseACLChange(im *catalog.InMemory, dc *parser.Database
 		for _, p := range databaseACLPublicDefaultPrivs {
 			im.GrantTablePrivilege(dbOid, "PUBLIC", p)
 		}
-		for _, role := range dc.Grantees {
+		for _, role := range grantees {
 			for _, p := range privs {
-				im.GrantTablePrivilegeAs(dbOid, role, p, dc.WithGrantOption, o.ctx.NonSuperuserRole)
+				im.GrantTablePrivilegeAs(dbOid, role, p, dc.WithGrantOption, o.ctx.ActingRole())
 			}
 		}
 	}
@@ -243,7 +251,7 @@ func readLiveDatabaseRow(ctx *Context, rel storage.RelFileNode, cols []catalog.C
 		if perr != nil {
 			return nil, false, perr
 		}
-		row, found, rerr := readDatabaseRowOnPage(slot, cols, dbOid)
+		row, found, rerr := readDatabaseRowOnPage(ctx, slot, cols, dbOid)
 		ctx.Pool.Unpin(slot)
 		if rerr != nil {
 			return nil, false, rerr
@@ -259,7 +267,7 @@ func readLiveDatabaseRow(ctx *Context, rel storage.RelFileNode, cols []catalog.C
 // lock for the live tuple whose oid matches dbOid and decodes it. Companion
 // read-only half of updatePgDatabaseTupleOnPage's scan loop.
 // M0119-0004-ACLHEAP (datacl half).
-func readDatabaseRowOnPage(slot *storage.Slot, cols []catalog.Column, dbOid uint32) (Row, bool, error) {
+func readDatabaseRowOnPage(ctx *Context, slot *storage.Slot, cols []catalog.Column, dbOid uint32) (Row, bool, error) {
 	slot.RLock()
 	defer slot.RUnlock()
 	page := slot.Page()
@@ -272,7 +280,7 @@ func readDatabaseRowOnPage(slot *storage.Slot, cols []catalog.Column, dbOid uint
 		if terr != nil {
 			continue
 		}
-		if tup.Header.Xmin == storage.InvalidTransactionID || tup.Header.Xmax != storage.InvalidTransactionID {
+		if !catalogTupleLive(ctx, tup.Header) {
 			continue
 		}
 		if len(tup.Data) < 4 || pgDatabaseTupleOID(tup.Data) != dbOid {

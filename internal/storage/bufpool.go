@@ -116,6 +116,10 @@ type Pool struct {
 	// unloggedRels holds the main-fork RelFileNodes of UNLOGGED relations,
 	// whose changes are not WAL-logged (RelationNeedsWAL). M0149-0003.
 	unloggedRels sync.Map
+	// createLogged: relations whose XLOG_SMGR_CREATE LogRelationCreate
+	// already wrote; PinNew does not write it again for their block 0.
+	createLogged sync.Map
+
 	mgr   *Manager
 	arena *arena
 	slots []Slot
@@ -184,6 +188,11 @@ type Pool struct {
 	// below the new redo, closing the decide->append window (adversarial
 	// review F1 of perf-optimize3-dash S2).
 	fpiPublishMu sync.RWMutex
+
+	// hotStandby, staleBlocks: see SetHotStandby.
+	hotStandby  atomic.Bool
+	staleMu     sync.Mutex
+	staleBlocks []BufferTag
 
 	// hintFlushBarrier (C3-S3 review MUST-FIX: async-commit durability):
 	// unlogged hint marks (LP_DEAD) depend on facts — the deleter's commit
@@ -756,7 +765,20 @@ type LogHeapVacuumFunc func(rel RelFileNode, blk BlockNumber, deadSlots []uint16
 // reproduces the written page and fall back to a full-page image when it does
 // not. `prePage` may be nil and `deleted` empty; that asks for the image form
 // outright (the dedup-recovery rewrite is a consolidation, not a deletion).
-type LogBtreeVacuumFunc func(rel RelFileNode, blk BlockNumber, prePage, page Page, deleted []uint16) (LSN, error)
+//
+// M0149-0033f: `updates` are the posting lists VACUUM shrank in place (PG's
+// xl_btree_update array, nupdated); a partly-dead posting list is rewritten
+// over its surviving TIDs, never deleted.
+type LogBtreeVacuumFunc func(rel RelFileNode, blk BlockNumber, prePage, page Page, deleted []uint16, updates []BtreePostingUpdate) (LSN, error)
+
+// BtreePostingUpdate is one xl_btree_update paired with the page offset number
+// it applies to (nbtxlog.h). DeleteTIDs index the posting list's own TID array
+// (0-based), not the page. It lives here, not in nbtree, so the WAL hook type
+// can name it; nbtree.PostingUpdate is an alias.
+type BtreePostingUpdate struct {
+	Offset     uint16
+	DeleteTIDs []uint16
+}
 
 // BtreeUnlinkPageRequest is the PHASE 2 half of btree page deletion — upstream's
 // xl_btree_unlink_page (M0130-S11.5d-3b-2). It carries PAGES, not link fields:
@@ -827,12 +849,12 @@ type LogBtreeMarkPageHalfDeadFunc func(rel RelFileNode, req BtreeMarkPageHalfDea
 // LogHeapFreezeFunc emits the M0080-0001 heap-freeze redo record.
 // page is the page after the freeze: the PG record's freeze plans carry the
 // frozen tuples' header fields (M0149-0002).
-type LogHeapFreezeFunc func(rel RelFileNode, blk BlockNumber, page Page, frozenSlots []uint16) (LSN, error)
+type LogHeapFreezeFunc func(rel RelFileNode, blk BlockNumber, page Page, frozenSlots []uint16, image Page) (LSN, error)
 
 // LogHeapHotUpdateFunc emits one atomic HOT-update redo record. newSlot is the
 // line-pointer slot the new tuple version landed at (PG's xl_heap_update
 // new_offnum).
-type LogHeapHotUpdateFunc func(rel RelFileNode, blk BlockNumber, oldSlot, newSlot uint16, xmax TransactionID, tupleBytes []byte) (LSN, error)
+type LogHeapHotUpdateFunc func(rel RelFileNode, blk BlockNumber, oldSlot, newSlot uint16, xmax TransactionID, tupleBytes, oldTuple []byte) (LSN, error)
 
 // LogHeapUpdateFunc emits one atomic NON-HOT heap-update redo record (B0.2,
 // catalog ALTERs): old version at (oldBlk, oldSlot) gets xmax + forward ctid,
@@ -841,11 +863,11 @@ type LogHeapUpdateFunc func(rel RelFileNode, oldBlk BlockNumber, oldSlot uint16,
 
 // LogHeapPruneOptFunc emits one page-pruning redo record: the redirected, the
 // now-LP_DEAD and the now-unused line pointers (PruneResult's three lists).
-type LogHeapPruneOptFunc func(rel RelFileNode, blk BlockNumber, redirects [][2]uint16, dead, unused []uint16) (LSN, error)
+type LogHeapPruneOptFunc func(rel RelFileNode, blk BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon TransactionID, image Page) (LSN, error)
 
 // LogHeapVacuumCleanupFunc emits one VACUUM second-heap-pass record: the
 // LP_DEAD items set LP_UNUSED once their index entries were removed.
-type LogHeapVacuumCleanupFunc func(rel RelFileNode, blk BlockNumber, unused []uint16) (LSN, error)
+type LogHeapVacuumCleanupFunc func(rel RelFileNode, blk BlockNumber, unused []uint16, image Page) (LSN, error)
 
 // NewPool allocates a Pool of cfg.Slots fixed buffers backed by a
 // Go-heap arena.
@@ -979,6 +1001,34 @@ func (p *Pool) LogSmgrCreate(rel RelFileNode, xid TransactionID) error {
 		return nil
 	}
 	return p.logSmgrCreate(rel.Canonical(), xid)
+}
+
+// LogRelationCreate is RelationCreateStorage's log_smgrcreate for a relation
+// whose empty main-fork file was created with the relation (CREATE TABLE,
+// CREATE INDEX, a TOAST table, a SET TABLESPACE copy): XLOG_SMGR_CREATE at
+// creation, so a standby has the file even if no row ever reaches it. A
+// relation written without WAL (unlogged, temporary) is skipped, as PG skips
+// it (RelationNeedsWAL). Once logged, PinNew does not log the create again
+// for the relation's first block. M0149-0031a (recovery/t/031: a PG standby
+// of a goopg primary could not open an empty table's file).
+func (p *Pool) LogRelationCreate(rel RelFileNode, xid TransactionID) error {
+	if p == nil || p.logSmgrCreate == nil {
+		return nil
+	}
+	key := rel.Canonical()
+	key.Fork = MainFork
+	if p.relSkipsWAL(key) {
+		return nil
+	}
+	// A relation already extended (an index build writes its metapage before
+	// the caller registers the storage) had its create logged by PinNew.
+	if n, err := p.mgr.NBlocks(key); err == nil && n > 0 {
+		return nil
+	}
+	if _, loaded := p.createLogged.LoadOrStore(key, struct{}{}); loaded {
+		return nil
+	}
+	return p.logSmgrCreate(key, xid)
 }
 
 // LogChangeRecord appends a pre-encoded WAL change record.
@@ -1543,6 +1593,22 @@ func (p *Pool) InvalidateRelForTruncate(rel RelFileNode) {
 	p.invalidateRel(rel, true)
 }
 
+// DropDatabaseBuffers discards every buffer of database dbOid without
+// writing it (bufmgr.c DropDatabaseBuffers). The caller has checkpointed
+// and holds the database exclusively (movedb), so no page is dirty and a
+// pin can only be transient. M0149-0030a.
+func (p *Pool) DropDatabaseBuffers(dbOid uint32) {
+	dbOid = StorageDBOid(dbOid)
+	match := func(t BufferTag) bool { return t.Rel.DBOid == dbOid }
+	for i := range p.slots {
+		s := &p.slots[i]
+		if !match(s.tag) {
+			continue
+		}
+		p.invalidateSlot(s, int32(i), match, true)
+	}
+}
+
 func (p *Pool) invalidateRel(rel RelFileNode, waitPins bool) {
 	for i := range p.slots {
 		s := &p.slots[i]
@@ -1642,7 +1708,52 @@ func (p *Pool) InvalidateBlock(tag BufferTag) {
 	if slotIdx < 0 {
 		return
 	}
-	p.invalidateSlot(&p.slots[slotIdx], slotIdx, func(t BufferTag) bool { return t == tag }, false)
+	slot := &p.slots[slotIdx]
+	p.invalidateSlot(slot, slotIdx, func(t BufferTag) bool { return t == tag }, false)
+	if p.hotStandby.Load() && stateValid(slot.state.Load()) && slot.tag == tag {
+		p.staleMu.Lock()
+		p.staleBlocks = append(p.staleBlocks, tag)
+		p.staleMu.Unlock()
+	}
+}
+
+// SetHotStandby tells the pool that WAL replay, which writes the data files
+// directly, is changing pages under the queries that read through the pool.
+//
+// PostgreSQL's replay changes the shared buffer itself, so there is one copy
+// of a page. Here a query can hold a page pinned while replay rewrites its
+// block, and InvalidateBlock has to leave a pinned slot alone. Two rules keep
+// the copies from drifting apart:
+//   - hint bits set by a query do not make the page dirty (MarkDirtyHint), so
+//     the background writer never puts an old copy over a replayed page;
+//   - a slot that was pinned gets the new content from RefreshStaleBlocks,
+//     which replay calls after each record.
+//
+// Without them the standby lost replayed rows and then stopped replaying for
+// good. M0146-0161.
+func (p *Pool) SetHotStandby(on bool) { p.hotStandby.Store(on) }
+
+// RefreshStaleBlocks rereads the blocks replay rewrote while a query had them
+// pinned, under the content lock. Only the replaying goroutine writes the
+// files of a standby, and it is the caller, so what it reads is current.
+func (p *Pool) RefreshStaleBlocks() {
+	p.staleMu.Lock()
+	tags := p.staleBlocks
+	p.staleBlocks = nil
+	p.staleMu.Unlock()
+	for _, tag := range tags {
+		s, ok := p.TryPin(tag)
+		if !ok {
+			continue // evicted meanwhile: the next pin reads the file
+		}
+		page := make(Page, BlockSize)
+		if err := p.mgr.ReadBlock(tag.Rel, tag.Block, page); err == nil {
+			s.Lock()
+			copy(s.page, page)
+			s.Unlock()
+		}
+		p.Unpin(s)
+	}
 }
 
 // ErrNoBuffer is returned when every slot is pinned and the clock
@@ -2027,7 +2138,7 @@ func (p *Pool) pinNewXID(rel RelFileNode, createXID TransactionID) (*Slot, Block
 	p.pinMu.Lock()
 
 	// Emit SmgrCreate WAL record on first block creation.
-	if blk == 0 && p.logSmgrCreate != nil && !p.relSkipsWAL(rel) {
+	if blk == 0 && p.logSmgrCreate != nil && !p.relSkipsWAL(rel) && !p.consumeCreateLogged(rel) {
 		if emitErr := p.logSmgrCreate(rel, createXID); emitErr != nil {
 			p.logger.Error("SmgrCreate WAL emission failed", "rel", rel, "err", emitErr)
 		}
@@ -2116,7 +2227,7 @@ func (p *Pool) ExtendRelationBatchWithXID(rel RelFileNode, n int, createXID Tran
 	if err != nil {
 		return InvalidBlockNumber, err
 	}
-	if first == 0 && p.logSmgrCreate != nil && !p.relSkipsWAL(rel) {
+	if first == 0 && p.logSmgrCreate != nil && !p.relSkipsWAL(rel) && !p.consumeCreateLogged(rel) {
 		if emitErr := p.logSmgrCreate(rel, createXID); emitErr != nil {
 			p.logger.Error("SmgrCreate WAL emission failed",
 				"rel", rel, "err", emitErr)
@@ -2450,7 +2561,13 @@ func (p *Pool) Unpin(s *Slot) {
 // self-invalidate the D7 LSN re-verify, and hints are not WAL-logged in
 // PG either. Torn-write exposure is a 2-bit line-pointer flag within one
 // sector — the PG-without-checksums stance.
+//
+// On a hot standby the page keeps the hint in memory only (SetHotStandby), as
+// MarkBufferDirtyHint does during recovery when hint bits need WAL.
 func (p *Pool) MarkDirtyHint(s *Slot) {
+	if p.hotStandby.Load() {
+		return
+	}
 	// Raise the pool-wide hint flush barrier to the CURRENT WAL frontier:
 	// any commit record the hint's oracle observed is already appended,
 	// so flushing up to the frontier before this page reaches disk makes
@@ -2647,6 +2764,99 @@ func (p *Pool) MarkDirtyForceFPI(s *Slot) {
 			break
 		}
 	}
+}
+
+// MarkDirtyChangeRecordImage is MarkDirtyChangeRecord for an emitter that
+// can carry the full-page write itself: when the page needs an image (its
+// first change since the checkpoint's redo pointer) the emitter receives a
+// copy of the page and attaches it to its own record, as XLogRecordAssemble
+// does for a registered buffer that needs a backup block; otherwise it
+// receives nil. The change record is therefore always written — never
+// replaced by a separate XLOG_FPI — so a standby still sees what the record
+// is (a prune's cleanup lock and conflict horizon). M0149-0031f.
+func (p *Pool) MarkDirtyChangeRecordImage(s *Slot, emitter func(image Page) (LSN, error)) error {
+	p.fpiPublishMu.RLock()
+	err := func() error {
+		if p.relSkipsWAL(s.tag.Rel) {
+			return nil
+		}
+		var image Page
+		withImage := p.needsImage(s) && p.fullPageWrites.Load()
+		if withImage {
+			image = make(Page, BlockSize)
+			copy(image, s.page)
+		}
+		lsn, err := emitter(image)
+		if err != nil {
+			return err
+		}
+		MustHeader(s.page).SetLSN(lsn)
+		if withImage || p.needsImage(s) {
+			// The record carries the image (or, with full_page_writes off,
+			// stands in for it as the legacy path does).
+			s.nativeImageLSN.Store(uint64(lsn))
+		}
+		return nil
+	}()
+	p.fpiPublishMu.RUnlock()
+	if err != nil {
+		return err
+	}
+	for {
+		old := s.state.Load()
+		if old&slotDirtyBit != 0 {
+			break
+		}
+		newSt := old | slotDirtyBit
+		if s.state.CompareAndSwap(old, newSt) {
+			p.sharedDirtiedCount.Add(1)
+			p.traceSlotEvent(s.idx, evMarkDirtyChangeRecord, s.tag, old, newSt)
+			break
+		}
+	}
+	return nil
+}
+
+// MarkDirtyWillInitRecord is MarkDirtyChangeRecord for a record whose block
+// reference re-initialises the whole page (REGBUF_WILL_INIT, e.g.
+// XLOG_SEQ_LOG): XLogRecordAssemble never takes a full-page image for such a
+// block (REGBUF_WILL_INIT implies REGBUF_NO_IMAGE), because redo rebuilds the
+// page from the record alone. So the change record is always written — never
+// replaced by a separate XLOG_FPI, which would hide the record's meaning from
+// a standby's replay (a replayed XLOG_SEQ_LOG refreshes the standby's sequence
+// state) — and it is the page's image watermark. M-NIGHTLY
+// AI-20261211-003156-001.
+func (p *Pool) MarkDirtyWillInitRecord(s *Slot, emitter func() (LSN, error)) error {
+	p.fpiPublishMu.RLock()
+	err := func() error {
+		if p.relSkipsWAL(s.tag.Rel) {
+			return nil
+		}
+		lsn, err := emitter()
+		if err != nil {
+			return err
+		}
+		MustHeader(s.page).SetLSN(lsn)
+		s.nativeImageLSN.Store(uint64(lsn))
+		return nil
+	}()
+	p.fpiPublishMu.RUnlock()
+	if err != nil {
+		return err
+	}
+	for {
+		old := s.state.Load()
+		if old&slotDirtyBit != 0 {
+			break
+		}
+		newSt := old | slotDirtyBit
+		if s.state.CompareAndSwap(old, newSt) {
+			p.sharedDirtiedCount.Add(1)
+			p.traceSlotEvent(s.idx, evMarkDirtyChangeRecord, s.tag, old, newSt)
+			break
+		}
+	}
+	return nil
 }
 
 // MarkDirtyChangeRecord is the change-record-aware variant of MarkDirty.
@@ -3148,4 +3358,15 @@ func (p *Pool) WriteDirtyPages(maxPages int) int {
 // and bootstrap wiring).
 func (p *Pool) SetLogSmgrTruncateTo(fn func(rel RelFileNode, keep BlockNumber) error) {
 	p.logSmgrTruncateTo = fn
+}
+
+// consumeCreateLogged reports whether LogRelationCreate already wrote rel's
+// XLOG_SMGR_CREATE, and forgets it: a later re-extension from block 0 (after
+// a truncation) logs the create as before.
+func (p *Pool) consumeCreateLogged(rel RelFileNode) bool {
+	if rel.Fork != MainFork {
+		return false
+	}
+	_, ok := p.createLogged.LoadAndDelete(rel.Canonical())
+	return ok
 }

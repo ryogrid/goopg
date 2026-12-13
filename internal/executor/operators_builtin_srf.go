@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -25,6 +26,21 @@ type builtinSRFFunc func(ctx *Context, args []Datum) ([]Row, error)
 var builtinSRFFuncs = map[string]builtinSRFFunc{
 	"pg_ls_dir":    pgLsDir,
 	"pg_stat_file": pgStatFile,
+
+	"pg_logical_slot_get_binary_changes":  pgLogicalSlotGetBinaryChanges,
+	"pg_logical_slot_peek_binary_changes": pgLogicalSlotPeekBinaryChanges,
+	"pg_logical_slot_get_changes":         pgLogicalSlotGetChanges,
+	"pg_logical_slot_peek_changes":        pgLogicalSlotPeekChanges,
+}
+
+// builtinSRFNotStrict names the functions whose NULL arguments are
+// meaningful (proisstrict = false): the slot-changes functions take NULL
+// upto_lsn / upto_nchanges for "no limit".
+var builtinSRFNotStrict = map[string]bool{
+	"pg_logical_slot_get_binary_changes":  true,
+	"pg_logical_slot_peek_binary_changes": true,
+	"pg_logical_slot_get_changes":         true,
+	"pg_logical_slot_peek_changes":        true,
 }
 
 type builtinSRFScanOp struct {
@@ -57,7 +73,7 @@ func (o *builtinSRFScanOp) Open(ctx *Context) error {
 		if err != nil {
 			return err
 		}
-		if d.IsNull() {
+		if d.IsNull() && !builtinSRFNotStrict[o.plan.Func] {
 			return nil // every genfile.c function is strict
 		}
 		args[i] = d
@@ -68,6 +84,36 @@ func (o *builtinSRFScanOp) Open(ctx *Context) error {
 	}
 	o.rows = rows
 	return nil
+}
+
+// builtinSRFSetofValues runs a built-in table function called in a select
+// list (a UserSrfCol whose routine is Language "internal"): one value per
+// result row — the column itself for a SETOF scalar, the record_out text
+// for a multi-column result. A NULL argument of a strict function yields
+// no rows. M0149-0035a.
+func builtinSRFSetofValues(name string, args []Datum, ctx *Context) ([]Datum, error) {
+	fn, ok := builtinSRFFuncs[name]
+	if !ok {
+		return nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", name)}
+	}
+	for _, d := range args {
+		if d.IsNull() && !builtinSRFNotStrict[name] {
+			return nil, nil
+		}
+	}
+	rows, err := fn(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	vals := make([]Datum, len(rows))
+	for i, r := range rows {
+		if len(r) == 1 {
+			vals[i] = r[0]
+			continue
+		}
+		vals[i] = NewStringDatum(recordText(r))
+	}
+	return vals, nil
 }
 
 func (o *builtinSRFScanOp) Next() (TupleSlot, error) {
@@ -225,4 +271,60 @@ func pgStatFile(ctx *Context, args []Datum) ([]Row, error) {
 		NullDatum,
 		NewBoolDatum(fi.IsDir()),
 	}}, nil
+}
+
+func pgLogicalSlotGetBinaryChanges(ctx *Context, args []Datum) ([]Row, error) {
+	return pgLogicalSlotChanges(ctx, args, false, true)
+}
+
+func pgLogicalSlotPeekBinaryChanges(ctx *Context, args []Datum) ([]Row, error) {
+	return pgLogicalSlotChanges(ctx, args, true, true)
+}
+
+// pgLogicalSlotGetChanges / pgLogicalSlotPeekChanges are the textual
+// variants: data is text, and the slot's plugin must produce textual
+// output (test_decoding). M0149-0035a.
+func pgLogicalSlotGetChanges(ctx *Context, args []Datum) ([]Row, error) {
+	return pgLogicalSlotChanges(ctx, args, false, false)
+}
+
+func pgLogicalSlotPeekChanges(ctx *Context, args []Datum) ([]Row, error) {
+	return pgLogicalSlotChanges(ctx, args, true, false)
+}
+
+// pgLogicalSlotChanges is pg_logical_slot_get_changes_guts: (slot_name, upto_lsn, upto_nchanges, VARIADIC options).
+// The slot name is required (22004 "slot name must not be null", as
+// pg_logical_slot_get_changes_guts reports); upto_lsn / upto_nchanges are
+// accepted but only NULL (decode to the current end of WAL) is honoured.
+func pgLogicalSlotChanges(ctx *Context, args []Datum, peek, binary bool) ([]Row, error) {
+	if len(args) < 3 {
+		return nil, &ExecError{Code: "42883", Message: "function requires slot_name, upto_lsn and upto_nchanges"}
+	}
+	if args[0].IsNull() {
+		return nil, &ExecError{Code: "22004", Message: "slot name must not be null"}
+	}
+	if ctx.LogicalSlotChanges == nil {
+		return nil, &ExecError{Code: "0A000", Message: "logical decoding is not available in this context"}
+	}
+	var options []string
+	for _, a := range args[3:] {
+		if a.IsNull() {
+			return nil, &ExecError{Code: "22004", Message: "array must not contain nulls"}
+		}
+		options = append(options, a.StringValue())
+	}
+	changes, err := ctx.LogicalSlotChanges(args[0].StringValue(), peek, binary, options,
+		logicalMessageDBOid(ctx), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]Row, 0, len(changes))
+	for _, c := range changes {
+		data := NewBytesDatum(c.Data)
+		if !binary {
+			data = NewStringDatum(string(c.Data))
+		}
+		rows = append(rows, Row{NewStringDatum(formatPgLSN(c.LSN)), NewIntDatum(int64(c.XID)), data})
+	}
+	return rows, nil
 }

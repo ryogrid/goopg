@@ -24,6 +24,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/initdb"
 	"github.com/goopg/goopg/internal/postmaster"
@@ -106,6 +107,25 @@ type standbyController struct {
 	// onRecoveredPrepared hands the prepared transactions restored at
 	// promotion to the running server (Server.AddRecoveredPrepared).
 	onRecoveredPrepared atomic.Pointer[func([]initdb.RecoveredPrepared)]
+	// onDatabaseConflict is the running server's
+	// ResolveRecoveryConflictWithDatabase (M0149-0031a); nil until the
+	// server exists, when no backend can be connected yet.
+	onDatabaseConflict atomic.Pointer[func(uint32)]
+	// onSignalConflict is the running server's SignalRecoveryConflict:
+	// replay cancels a backend that blocks it (M0149-0031a).
+	onSignalConflict atomic.Pointer[func(pid uint32, reason catalog.RecoveryConflictReason) bool]
+	// onSnapshotConflict is the running server's
+	// ResolveRecoveryConflictWithSnapshot (M0149-0031a).
+	onSnapshotConflict atomic.Pointer[func(ctx context.Context, horizon, dbOid uint32, isCatalog bool, limit time.Time)]
+	// onParameterChange is the running server's
+	// InvalidateSlotsForWalLevel (M0149-0039).
+	onParameterChange atomic.Pointer[func(ctx context.Context, walLevel uint32)]
+	// onBufferPinConflict is the running server's
+	// ResolveRecoveryConflictWithBufferPin (M0149-0031c).
+	onBufferPinConflict atomic.Pointer[func(ctx context.Context, tag storage.BufferTag, limit time.Time, deadlockTimeout time.Duration)]
+	// onTablespaceConflict is the running server's
+	// ResolveRecoveryConflictWithTablespace (M0149-0031d).
+	onTablespaceConflict atomic.Pointer[func(spcOid uint32, limit time.Time)]
 
 	// lastReceived is the highest WAL position a walreceiver reported. PG's
 	// pg_last_wal_receive_lsn keeps answering WalRcv->flushedUpto after the
@@ -199,6 +219,61 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	// recovery_target_action decides what follows (PerformWalRecovery).
 	var scRef atomic.Pointer[standbyController]
 	replayer := startStandbyReplayer(rplCtx, rplDone, rt, logger, standbyRecoveryTarget(registry, logger, &scRef))
+	// M0149-0031a: XLOG_STANDBY_LOCK replay takes the primary transaction's
+	// AccessExclusiveLocks; a session holding a conflicting lock is cancelled
+	// once max_standby_streaming_delay has passed.
+	replayer.SetStandbyLockHooks(xlog.StandbyLockHooks{
+		Acquire: func(ctx context.Context, l xlog.StandbyLock) {
+			// Already processed? (StandbyAcquireAccessExclusiveLock)
+			if rt.TxnMgr != nil && rt.TxnMgr.TransactionFinished(storage.TransactionID(l.Xid)) {
+				return
+			}
+			executor.StandbyAcquireAccessExclusiveLock(ctx, l.Xid, l.DbOid, l.RelOid,
+				standbyLimitTime(registry), func(pid uint32) {
+					if sc := scRef.Load(); sc != nil {
+						if fn := sc.onSignalConflict.Load(); fn != nil {
+							(*fn)(pid, catalog.RecoveryConflictLock)
+						}
+					}
+				})
+		},
+		Release: func(xid storage.TransactionID, subxids []storage.TransactionID) {
+			subs := make([]uint32, len(subxids))
+			for i, x := range subxids {
+				subs[i] = uint32(x)
+			}
+			executor.StandbyReleaseLockTree(uint32(xid), subs)
+		},
+	})
+	// M0149-0031a: a record carrying a snapshotConflictHorizon first
+	// resolves the conflict with standby snapshots that may need the row
+	// versions it removes.
+	replayer.SetSnapshotConflictHook(func(ctx context.Context, horizon, dbOid uint32, isCatalog bool) {
+		if sc := scRef.Load(); sc != nil {
+			if fn := sc.onSnapshotConflict.Load(); fn != nil {
+				(*fn)(ctx, horizon, dbOid, isCatalog, standbyLimitTime(registry))
+			}
+		}
+	})
+	// M0149-0039: an XLOG_PARAMETER_CHANGE below wal_level logical
+	// invalidates the standby's logical slots.
+	replayer.SetParameterChangeHook(func(ctx context.Context, walLevel uint32) {
+		if sc := scRef.Load(); sc != nil {
+			if fn := sc.onParameterChange.Load(); fn != nil {
+				(*fn)(ctx, walLevel)
+			}
+		}
+	})
+	// M0149-0031c: a record whose redo takes a cleanup lock waits for the
+	// standby backends pinning the page.
+	replayer.SetCleanupLockHook(func(ctx context.Context, tag storage.BufferTag) {
+		if sc := scRef.Load(); sc != nil {
+			if fn := sc.onBufferPinConflict.Load(); fn != nil {
+				(*fn)(ctx, tag, standbyLimitTime(registry),
+					time.Duration(intGUC(registry, "deadlock_timeout", 1000))*time.Millisecond)
+			}
+		}
+	})
 	// M0149-0013: recovery_min_apply_delay (SIGHUP; re-read per commit).
 	replayer.SetApplyDelay(func() time.Duration {
 		return time.Duration(intGUC(registry, "recovery_min_apply_delay", 0)) * time.Millisecond
@@ -221,9 +296,19 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	// Without primary_conninfo, a standby with restore_command takes its
 	// WAL from the archive instead (M0149-0018b).
 	if stringGUC(registry, "primary_conninfo", "") == "" && stringGUC(registry, "restore_command", "") != "" {
-		go runArchiveFeeder(rcvCtx, rcvDone, rt, registry, logger)
+		go runArchiveThenStream(rcvCtx, rcvDone, rt, registry, logger, replayer, systemID, rcvWALDir)
 	} else {
 		startWalReceiverForStandby(rcvCtx, rcvDone, rt, registry, logger, replayer, systemID, rcvWALDir)
+	}
+	// The slot sync worker runs while the server is a hot standby; the
+	// receiver context ends at promotion (ShutDownSlotSync). M0149-0038.
+	if rt.Slots != nil {
+		syncCfg := standbySlotSyncConfig(rt, registry, logger, &scRef)
+		go replication.RunSlotSyncLauncher(rcvCtx, syncCfg)
+		// pg_sync_replication_slots() runs the same pass once (M0149-0072b).
+		executor.SyncReplicationSlotsFunc = func(ctx context.Context) error {
+			return replication.SyncReplicationSlotsOnce(ctx, syncCfg)
+		}
 	}
 
 	sc := &standbyController{
@@ -242,6 +327,34 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 	}
 	sc.consistentAt, sc.neverConsistent = recoveryConsistencyPoint(rt.DataDir)
 	scRef.Store(sc)
+	// dbase_redo's recovery_create_dbdir decides by reachedConsistency and
+	// allow_in_place_tablespaces (M0149-0030c).
+	xlog.SetDbaseRedoState(&xlog.DbaseRedoState{
+		Consistent:              sc.Consistent,
+		AllowInPlaceTablespaces: func() bool { return boolGUC(registry, "allow_in_place_tablespaces", false) },
+		DropDBSlots: func(dbOID uint32) {
+			if rt.Slots == nil {
+				return
+			}
+			for _, sl := range rt.Slots.List() {
+				if sl.Kind == xlog.SlotLogical && sl.DatabaseOID == dbOID {
+					_ = rt.Slots.Drop(sl.Name)
+				}
+			}
+		},
+		ResolveConflictWithDatabase: func(dbOID uint32) {
+			if fn := sc.onDatabaseConflict.Load(); fn != nil {
+				(*fn)(dbOID)
+			}
+			// The dropped database's statistics go with it.
+			catalog.DropRecoveryConflictStats(dbOID)
+		},
+		ResolveConflictWithTablespace: func(spcOID uint32) {
+			if fn := sc.onTablespaceConflict.Load(); fn != nil {
+				(*fn)(spcOID, standbyLimitTime(registry))
+			}
+		},
+	})
 	// Clear any stale promote signal file left by a previous run before
 	// starting the watcher. Upstream's xlogrecovery.c initialises
 	// the trigger state in StartupXLOG before the replay loop ever
@@ -346,6 +459,12 @@ func (sc *standbyController) runPromote(ctx context.Context) error {
 	case <-sc.receiverDone:
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+	// ShutDownSlotSync → update_synced_slots_inactive_since: the receiver
+	// context also ended the slot sync launcher; the synced slots now get the
+	// promotion time as their inactive_since. M0149-0072f.
+	if sc.rt.Slots != nil {
+		sc.rt.Slots.UpdateSyncedSlotsInactiveSince(time.Now())
 	}
 
 	if sc.rt.WAL == nil {
@@ -515,6 +634,9 @@ func (sc *standbyController) finalizePromotion() error {
 	if err := initdb.RemoveStandbySignal(sc.rt.DataDir); err != nil {
 		return fmt.Errorf("promote: remove standby.signal: %w", err)
 	}
+	if sc.rt.Pool != nil {
+		sc.rt.Pool.SetHotStandby(false) // replay has ended; hint bits may be written again
+	}
 	sc.rt.Standby = false
 	// exitArchiveRecovery: the files archive recovery restored into are
 	// removed once it ends.
@@ -549,6 +671,9 @@ func (sc *standbyController) finalizePromotion() error {
 	if sc.rt.TxnMgr != nil {
 		sc.restorePreparedAtPromotion()
 	}
+	// ShutdownRecoveryTransactionEnvironment: the locks replay took for
+	// primary transactions go (StandbyReleaseAllLocks). M0149-0031a.
+	executor.StandbyReleaseAllLocks()
 	// Recovery is over: pg_control leaves DB_IN_ARCHIVE_RECOVERY for
 	// DB_IN_PRODUCTION, as the end of StartupXLOG stamps it after promotion
 	// (xlog.c:6204-6211) (M0122-0013).
@@ -1422,6 +1547,7 @@ func startWalReceiverForStandby(rcvCtx context.Context, rcvDone chan struct{}, r
 	replication.StartWalReceiver(rcvCtx, rcvDone, replication.WalReceiverLauncherConfig{
 		WAL:          rt.WAL,
 		Receivers:    rt.WalReceivers,
+		Activity:     rt.Activity,
 		Registry:     registry,
 		Logger:       logger,
 		ApplyLSNFunc: standbyApplyLSNFunc(replayer),
@@ -1445,6 +1571,47 @@ func startWalReceiverForStandby(rcvCtx context.Context, rcvDone chan struct{}, r
 			}
 		},
 	})
+}
+
+// runArchiveThenStream feeds a standby without primary_conninfo from the
+// archive until a reload sets primary_conninfo (PGC_SIGHUP), then switches
+// to streaming, as WaitForWALToBecomeAvailable does: the walreceiver starts
+// at the segment holding the next record replay needs
+// (RequestXLogStreaming rounds the start down to the segment), on the
+// current timeline, and re-receives that segment over what the archive
+// supplied — past an invalid record the archive copy is not the WAL the
+// upstream has (043_no_contrecord_switch, M0149-0028). done closes once
+// both the feeder and any walreceiver have exited.
+func runArchiveThenStream(ctx context.Context, done chan struct{}, rt *initdb.Runtime, registry *misc.Registry, logger *slog.Logger, replayer *xlog.StreamReplayer, systemID uint64, rcvWALDir string) {
+	defer close(done)
+	feedCtx, feedCancel := context.WithCancel(ctx)
+	defer feedCancel()
+	feedDone := make(chan struct{})
+	go runArchiveFeeder(feedCtx, feedDone, rt, registry, logger)
+	tick := time.NewTicker(200 * time.Millisecond)
+	defer tick.Stop()
+	for stringGUC(registry, "primary_conninfo", "") == "" {
+		select {
+		case <-ctx.Done():
+			<-feedDone
+			return
+		case <-feedDone:
+			return // a FATAL restore failure
+		case <-tick.C:
+		}
+	}
+	feedCancel()
+	<-feedDone
+	if rt.WAL != nil && replayer != nil {
+		segSize := uint64(rt.WAL.SegmentSize())
+		next := replayer.ApplyLSN()
+		if err := rt.WAL.RewindTo(next - next%segSize); err != nil {
+			logger.Warn("standby mode: could not rewind WAL to the streaming start point", "err", err)
+		}
+	}
+	rcvDone := make(chan struct{})
+	startWalReceiverForStandby(ctx, rcvDone, rt, registry, logger, replayer, systemID, rcvWALDir)
+	<-rcvDone
 }
 
 // removeRecoveryFiles drops pg_wal/RECOVERYXLOG and RECOVERYHISTORY, as
@@ -1565,4 +1732,58 @@ func restoreReplayedPrepared(rt *initdb.Runtime, logger *slog.Logger, known []in
 		})
 	}
 	return out
+}
+
+// standbySlotSyncConfig is what the slot sync worker reads from this
+// standby: its flush position (GetStandbyFlushRecPtr), the redo pointer
+// (GetRedoRecPtr) and get_database_oid. M0149-0038.
+func standbySlotSyncConfig(rt *initdb.Runtime, registry *misc.Registry, logger *slog.Logger, scRef *atomic.Pointer[standbyController]) replication.SlotSyncConfig {
+	return replication.SlotSyncConfig{
+		Registry: registry,
+		Slots:    rt.Slots,
+		Logger:   logger,
+		StandbyFlushLSN: func() uint64 {
+			sc := scRef.Load()
+			if sc == nil {
+				return 0
+			}
+			receive, replay := sc.recoveryLSNs()
+			return max(receive, replay)
+		},
+		RedoLSN: func() uint64 {
+			if rt.Checkpointer != nil {
+				if r := rt.Checkpointer.CheckpointRedoLSN(); r > 0 {
+					return r - 1
+				}
+			}
+			if r := control.StartupRedoLSN1(rt.DataDir); r > 0 {
+				return r - 1
+			}
+			return 0
+		},
+		DatabaseOID: func(name string) (uint32, bool) {
+			im, ok := rt.Catalog.(*catalog.InMemory)
+			if !ok || im == nil {
+				return 0, false
+			}
+			return im.DatabaseDisplayOIDByName(name)
+		},
+		Promoting: func() bool {
+			sc := scRef.Load()
+			return sc != nil && (sc.promoting.Load() || sc.promoteTriggered.Load() || sc.promoted.Load())
+		},
+	}
+}
+
+// standbyLimitTime is GetStandbyLimitTime (standby.c): how long replay may
+// wait for a conflicting standby session before cancelling it —
+// max_standby_streaming_delay from now; the zero time (a delay of -1) waits
+// forever. PG counts from the last WAL receipt time, and uses
+// max_standby_archive_delay for WAL restored from the archive. M0149-0031a.
+func standbyLimitTime(registry *misc.Registry) time.Time {
+	d := intGUC(registry, "max_standby_streaming_delay", 30000)
+	if d < 0 {
+		return time.Time{}
+	}
+	return time.Now().Add(time.Duration(d) * time.Millisecond)
 }

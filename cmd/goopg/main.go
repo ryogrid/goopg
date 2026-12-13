@@ -28,6 +28,7 @@ import (
 
 	"github.com/goopg/goopg/internal/libpq/auth"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/initdb"
@@ -675,6 +676,17 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// truncated-away multixact gives upstream.
 		cfg.MultiXact = multixact.NewStoreAt(multixact.MultiXactId(rt.NextMultiXact))
 
+		// XLogLogicalInfoActive for the heap emitters: at wal_level logical a
+		// catalog's prune / visible records carry isCatalogRel. M0149-0039a.
+		xlog.SetWALLevelLogical(stringGUC(registry, "wal_level", "replica") == "logical")
+		if im, ok := rt.Catalog.(*catalog.InMemory); ok && im != nil {
+			// RelationIsUsedAsCatalogTable for user relations: a table with
+			// user_catalog_table, found by its heap's relfilenode. M0149-0039.
+			xlog.SetUserCatalogRelFunc(func(rel storage.RelFileNode) bool {
+				return im.IsUserCatalogTableRelfilenode(rel.RelOid)
+			})
+		}
+
 		// PostmasterMain's sanity check (postmaster.c): WAL written at
 		// wal_level=minimal cannot be summarized.
 		if boolGUC(registry, "summarize_wal", false) && stringGUC(registry, "wal_level", "replica") == "minimal" {
@@ -766,6 +778,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		cfg.WalSenders = rt.WalSenders
+		cfg.WalSubscribers = rt.WalSubscribers
 		cfg.WAL = rt.WAL
 		cfg.Activity = rt.Activity
 		cfg.PubSub = rt.PubSub
@@ -888,6 +901,11 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 				rt.Checkpointer.SetCompletionTarget(f)
 			}
 		}
+		// log_checkpoints (PGC_SIGHUP): the checkpoint starting/complete
+		// lines (LogCheckpointStart/End). M0149-0078i.
+		if v, ok := registry.Get("log_checkpoints"); ok {
+			rt.Checkpointer.SetLogCheckpoints(v.Display() == "on")
+		}
 		if v, ok := registry.Get("full_page_writes"); ok && rt.Pool != nil {
 			want := v.Display() == "on"
 			if want != rt.Pool.FullPageWrites() {
@@ -896,7 +914,18 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 				// FIRST then logs; OFF logs FIRST then flips — so a crash
 				// never leaves a logged state that disagrees with the flag
 				// for records assembled after it.
+				// UpdateFullPageWrites logs the record only when
+				// XLogStandbyInfoActive() && !RecoveryInProgress(): a server
+				// in recovery (standby.signal or recovery.signal) only flips
+				// the flag. A standby that appended it wrote its own record
+				// into the stream it was about to receive, so the walreceiver
+				// treated the primary's first bytes of that segment as already
+				// present and replay hit a spliced record (M0149-0029b,
+				// 032_relfilenode_reuse runs with full_page_writes = off).
 				payload, err := xlog.EncodeXLogFPWChangePG(want)
+				if !logFPWChange(rt.Standby, rt.DataDir, stringGUC(registry, "wal_level", "replica")) {
+					err = errSkipFPWChangeRecord
+				}
 				if err == nil {
 					appendFirst := !want // OFF: record first, then flip
 					if appendFirst {
@@ -910,6 +939,22 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 					rt.Pool.SetFullPageWrites(want)
 				}
 			}
+		}
+		// The WAL-keeping settings in force, for pg_replication_slots
+		// (wal_status, safe_wal_size) and the slot-aware WAL retention.
+		if rt.Slots != nil && rt.TxnMgr != nil {
+			// Logical slots' catalog_xmin advances to the oldest running
+			// xid once decoding has caught up (M0149-0036).
+			txnMgr := rt.TxnMgr
+			rt.Slots.SetOldestSafeXidSource(func() uint64 { return uint64(txnMgr.OldestRunningXid()) })
+		}
+		if rt.Slots != nil {
+			rt.Slots.SetKeepSettings(xlog.KeepSettings{
+				MaxWALSizeMB:         int64(intGUC(registry, "max_wal_size", 1024)),
+				WALKeepSizeMB:        int64(intGUC(registry, "wal_keep_size", 0)),
+				MaxSlotWALKeepSizeMB: int64(intGUC(registry, "max_slot_wal_keep_size", -1)),
+				IdleSlotTimeoutSec:   int64(intGUC(registry, "idle_replication_slot_timeout", 0)),
+			})
 		}
 		// The walwriter and bgwriter re-read their PGC_SIGHUP settings on a
 		// reload (M0122-0008); before this they were boot-time only.
@@ -951,6 +996,11 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			// max_wal_size, wired into rt.WAL's Config above via
 			// WALMaxSize).
 			CheckPointDistanceEstimateFn: rt.Checkpointer.CheckPointDistanceEstimate,
+		}
+		// Reloads of wal_keep_size and max_slot_wal_keep_size apply at the
+		// next checkpoint (M0149-0078b).
+		if rt.Slots != nil {
+			retainer.Settings = rt.Slots.KeepSettings
 		}
 		if v, ok := cfg.Registry.Get("checkpoint_completion_target"); ok {
 			if f, err := strconv.ParseFloat(v.Display(), 64); err == nil {
@@ -1171,6 +1221,19 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	// hot_standby (PGC_POSTMASTER): off refuses every connection while the
 	// server is a standby (canAcceptConnections, CAC_NOTHOTSTANDBY).
 	cfg.HotStandbyDisabled = !boolGUC(registry, "hot_standby", true)
+	cfg.WalLevel = stringGUC(registry, "wal_level", "replica")
+	// RestoreSlotFromDisk (slot.c) refuses slots the configuration cannot
+	// honour while loading pg_replslot, before any startup work: a logical
+	// slot under wal_level < logical or, on a standby, hot_standby = off.
+	// M0149-0039.
+	if rt != nil && rt.Slots != nil {
+		var serr *xlog.SlotStartupError
+		if err := rt.Slots.CheckStartupRequirements(stringGUC(registry, "wal_level", "replica"),
+			rt.Standby, !cfg.HotStandbyDisabled); errors.As(err, &serr) {
+			logger.Log(context.Background(), xlog.LogLevelFatal, serr.Msg, "hint", serr.Hint)
+			return 1
+		}
+	}
 	var sc *standbyController
 	if rt != nil && rt.Standby {
 		sc = startStandby(ctx, rt, registry, logger)
@@ -1230,6 +1293,18 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	if sc != nil {
 		add := srv.AddRecoveredPrepared
 		sc.onRecoveredPrepared.Store(&add)
+		resolveDB := srv.ResolveRecoveryConflictWithDatabase
+		sc.onDatabaseConflict.Store(&resolveDB)
+		signal := srv.SignalRecoveryConflict
+		sc.onSignalConflict.Store(&signal)
+		resolveSnap := srv.ResolveRecoveryConflictWithSnapshot
+		sc.onSnapshotConflict.Store(&resolveSnap)
+		walLevelInval := srv.InvalidateSlotsForWalLevel
+		sc.onParameterChange.Store(&walLevelInval)
+		resolvePin := srv.ResolveRecoveryConflictWithBufferPin
+		sc.onBufferPinConflict.Store(&resolvePin)
+		resolveTblspc := srv.ResolveRecoveryConflictWithTablespace
+		sc.onTablespaceConflict.Store(&resolveTblspc)
 	}
 	quit.setServer(srv)
 	if quit.Requested() {
@@ -1315,6 +1390,16 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	// catalogs refreshes the standby's catalog (PG's relcache invalidation),
 	// so relations the primary creates become visible while it streams.
 	sr.SetSequenceReplayHook(rt.RefreshSequenceAfterReplay)
+	// M0149-0032c: a replayed commit/abort's dropped-stats items drop the
+	// standby's stats entries (pgstat_execute_transactional_drops).
+	sr.SetStatsDropReplayHook(executor.ExecuteTransactionalStatsDrops)
+	// M0149-0032c: a replayed DROP discards the relation's buffers before
+	// its files go (DropRelationFiles → DropRelationsAllBuffers).
+	if rt.Pool != nil {
+		sr.SetRelDropReplayHook(rt.Pool.InvalidateRelForTruncate)
+		rt.Pool.SetHotStandby(true)
+		sr.SetAppliedHook(rt.Pool.RefreshStaleBlocks)
+	}
 	sr.SetCatalogReplayHook(func(dbOid uint32) {
 		if err := rt.RefreshCatalogAfterReplay(dbOid); err != nil {
 			logger.Warn("standby replay: catalog refresh failed", "db", dbOid, "err", err)
@@ -1331,6 +1416,9 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 			return
 		}
 		defer func() { _ = iter.Close() }()
+		// ReadRecord: an invalid record is where the available WAL ends
+		// for now; the standby waits for more (M0149-0028).
+		iter.SetEndOfWALAtInvalidRecord()
 		logger.Info("standby mode: starting continuous WAL replay",
 			"start_lsn", iterStartLSN)
 		if err := sr.Run(ctx, iter); err != nil {
@@ -1352,6 +1440,26 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 			"apply_lsn", sr.ApplyLSN())
 	}()
 	return sr
+}
+
+// errSkipFPWChangeRecord makes the full_page_writes startup arm flip the
+// flag without logging XLOG_FPW_CHANGE (in recovery, or wal_level minimal).
+var errSkipFPWChangeRecord = errors.New("XLOG_FPW_CHANGE not logged")
+
+// logFPWChange is UpdateFullPageWrites' condition for logging
+// XLOG_FPW_CHANGE: XLogStandbyInfoActive() (wal_level replica or logical)
+// and not RecoveryInProgress() — neither a standby (standby.signal) nor
+// archive recovery (recovery.signal). M0149-0029b.
+func logFPWChange(standby bool, dataDir, walLevel string) bool {
+	if standby || walLevelEnum(walLevel) < walLevelEnum("replica") {
+		return false
+	}
+	if dataDir != "" {
+		if _, err := os.Stat(filepath.Join(dataDir, initdb.RecoverySignalFile)); err == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // boolGUC reads a boolean GUC by name, returning fallback when the

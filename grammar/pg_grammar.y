@@ -105,6 +105,8 @@
 %type <node>	alter_view_action
 %type <node>	alter_seq_opt alter_type_action alter_domain_action opt_enum_pos attr_cmd
 %type <nodes>	attr_cmd_list
+%type <strs>	type_set_list type_set_elem
+%type <str>	type_set_arg
 %type <node>	ext_opt
 %type <expr>	opt_policy_using opt_policy_check
 %type <str>	drop_compat_kind opclass_or_family drop_arg_type op_run op_char
@@ -4032,6 +4034,14 @@ update_assign:
 			{ $$ = *NewUpdateAssignAt($<p>1, $1, "", nil, NewDefaultMarker($<p>3)) }
 	| ColId '.' ColId '=' a_expr
 			{ $$ = *NewUpdateAssignAt($<p>1, $3, $1, nil, $5) }
+	/* `col[i] = expr` — an array element target (gram.y set_target's
+	   opt_indirection subscript; transformAssignmentIndirection). M0149-0046i. */
+	| ColId '[' a_expr ']' '=' a_expr
+			{
+				ua := NewUpdateAssignAt($<p>1, $1, "", nil, $6)
+				ua.Subscript = $3
+				$$ = *ua
+			}
 	/* Multi-column form `(c1, c2) = (e1, e2)` / `= (subquery)` / `= ROW(...)`
 	   — gram.y set_clause's `'(' set_target_list ')' '=' a_expr`. The RHS is
 	   whatever the expression grammar makes of it: a RowExpr for `(1, 2)`, a

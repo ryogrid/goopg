@@ -95,8 +95,9 @@ type typeDepTarget struct {
 func depTypeRef(spelling string) (string, bool) {
 	s := strings.TrimSpace(spelling)
 	isArray := false
-	for strings.HasSuffix(s, "[]") {
-		s, isArray = strings.TrimSpace(strings.TrimSuffix(s, "[]")), true
+	// CREATE TYPE ... AS keeps the parser's spaces: "st [ ]".
+	if i := strings.IndexByte(s, '['); i >= 0 {
+		s, isArray = strings.TrimSpace(s[:i]), true
 	}
 	if i := strings.IndexByte(s, '('); i >= 0 {
 		s = strings.TrimSpace(s[:i])

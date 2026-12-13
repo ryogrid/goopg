@@ -3,9 +3,11 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Publication is one CREATE PUBLICATION's catalog row. Mirrors
@@ -33,11 +35,42 @@ type Publication struct {
 	PublishInsert bool
 	PublishUpdate bool
 	PublishDelete bool
+	// PublishTruncate is pg_publication.pubtruncate (publish = 'truncate'):
+	// pgoutput_truncate sends a TRUNCATE only for a relation one of whose
+	// publications carries it.
+	PublishTruncate bool
+	// PublishGeneratedColumns is pg_publication.pubgencols: 'n' (none, the
+	// default; also 0) or 's' (stored — STORED generated columns are
+	// published; virtual ones never are).
+	PublishGeneratedColumns byte
+	// PublishViaRoot is pg_publication.pubviaroot
+	// (publish_via_partition_root): a partition's changes are published as
+	// its partitioned ancestor's, and the table lists name the partitioned
+	// table instead of its leaves. M0149-0057d.
+	PublishViaRoot bool
 	// Tables are qualified table names ("schema.name") the
 	// publication is restricted to. Ignored when AllTables is
 	// true. Insertion order is preserved so views render rows
 	// in the order an operator added them.
 	Tables []string
+	// Columns maps a member table's qualified name to its publication
+	// column list (pg_publication_rel.prattrs) in table-column order; a
+	// table absent from the map publishes every column. The map is
+	// replaced, never mutated, so shallow copies may share it.
+	Columns map[string][]string
+	// RowFilters maps a member table's qualified name to its row filter
+	// (pg_publication_rel.prqual), held as the deparsed SQL expression
+	// pg_get_expr returns; a table absent from the map has no filter. The
+	// map is replaced, never mutated, so shallow copies may share it.
+	// M0149-0059c.
+	RowFilters map[string]string
+	// Schemas are the publication's FOR TABLES IN SCHEMA members
+	// (pg_publication_namespace.pnnspid), as schema names in the order
+	// they were added. Every table currently in one of them is published
+	// — a table created in the schema later joins, one moved out by ALTER
+	// TABLE ... SET SCHEMA leaves (GetSchemaPublicationRelations). The
+	// slice is replaced, never mutated, so shallow copies may share it.
+	Schemas []string
 	// DBOid is the real physical database oid this publication was CREATE
 	// PUBLICATION'd under (mirrors Subscription.DBOid + UserTSConfig.DBOid).
 	// Two distinct databases may each create a same-named publication without
@@ -65,6 +98,45 @@ type Subscription struct {
 	Owner        uint32
 	Publications []string
 	Enabled      bool
+	// RunAsOwner is pg_subscription.subrunasowner (WITH (run_as_owner =
+	// true)): the apply worker acts as the subscription owner instead of
+	// switching to each table's owner. M0149-0058a.
+	RunAsOwner bool
+	// PasswordNotRequired is NOT pg_subscription.subpasswordrequired (WITH
+	// (password_required = false)), so the zero value is PG's default. Only a
+	// superuser may create or change such a subscription. M0149-0116.
+	PasswordNotRequired bool
+	// DisableOnErr is pg_subscription.subdisableonerr (WITH
+	// (disable_on_error = true)): an error in the subscription's apply or
+	// table sync worker disables the subscription
+	// (DisableSubscriptionAndExit) instead of retrying it. M0149-0071a.
+	DisableOnErr bool
+	// SkipLSN is pg_subscription.subskiplsn (ALTER SUBSCRIPTION ... SKIP
+	// (lsn = ...)): the finish LSN of the remote transaction the apply
+	// worker skips; 0 is InvalidXLogRecPtr (no skip). M0149-0071b.
+	SkipLSN uint64
+	// Binary is pg_subscription.subbinary (WITH (binary = true)): table
+	// sync copies in binary format and the apply worker asks pgoutput for
+	// binary tuple columns.
+	Binary bool
+	// Origin is pg_subscription.suborigin: "none" (WITH (origin = none)
+	// — ask the publisher only for changes with no replication origin) or
+	// "" for the default "any". M0149-0062a.
+	Origin string
+	// Streaming is pg_subscription.substream: "f" (off), "t" (on) or "p"
+	// (parallel, CREATE SUBSCRIPTION's default); "" reads as "f" (a
+	// subscription restored from a heap row written before the field
+	// existed). M0149-0063b.
+	Streaming string
+	// SyncCommit is pg_subscription.subsynccommit: the WITH (synchronous_commit
+	// = ...) value as given, "off" by default (subscriptioncmds.c
+	// CreateSubscription); "" reads as "off" (a subscription restored from a
+	// heap row written before the field existed).
+	SyncCommit string
+	// TwoPhaseState is pg_subscription.subtwophasestate: "d" (disabled),
+	// "p" (pending: two_phase requested, enabled once every table is
+	// synced) or "e" (enabled). Empty reads as "d". M0149-0068b.
+	TwoPhaseState string
 	// SlotName is pg_subscription.subslotname: "" is NULL, i.e.
 	// slot_name = NONE (no publisher-side slot — DROP SUBSCRIPTION then
 	// skips ReplicationSlotDropAtPubNode). The subscription-name default
@@ -137,12 +209,26 @@ type PubSub struct {
 	mu            sync.RWMutex
 	publications  map[string]*Publication
 	subscriptions map[string]*Subscription
-	// subRels is the tablesync state-machine store. Keyed by
-	// subscription name → RelOID → SubscriptionRel. The
-	// per-subscription map keeps lookups + iteration cheap and
-	// matches the way pg_subscription_rel is queried in
-	// practice (always filtered by srsubid).
-	subRels map[string]map[uint32]*SubscriptionRel
+
+	// pubGen counts publication changes (create, drop, rename, table list,
+	// options, owner). A logical walsender re-resolves its
+	// publication_names when it moves, as pgoutput's
+	// publication_invalidation_cb does. M0149-0043b.
+	pubGen atomic.Uint64
+
+	// subRels is the tablesync state-machine store, keyed like
+	// pg_subscription_rel: subscription OID (srsubid) → RelOID →
+	// SubscriptionRel. The OID survives ALTER SUBSCRIPTION ... RENAME TO,
+	// so a running worker or table sync keeps finding its rows: the apply
+	// worker skips changes of a table it finds no row for, so losing them
+	// would lose data. M0149-0080e.
+	subRels map[uint32]map[uint32]*SubscriptionRel
+
+	// subRelHook journals pg_subscription_rel changes (M0149-0061m): it
+	// is called — outside the registry lock — after every row is added,
+	// advanced or removed (sr.RelOID == 0 with deleted: every row of the
+	// subscription). nil (tests, recovery) journals nothing.
+	subRelHook func(sub Subscription, sr SubscriptionRel, deleted bool)
 	// nextOID is local to the registry. PubSub OIDs share the
 	// same numeric space upstream uses (anything ≥ FirstUserOID),
 	// but they don't collide with user-table OIDs because the
@@ -157,7 +243,7 @@ func NewPubSub() *PubSub {
 	return &PubSub{
 		publications:  map[string]*Publication{},
 		subscriptions: map[string]*Subscription{},
-		subRels:       map[string]map[uint32]*SubscriptionRel{},
+		subRels:       map[uint32]map[uint32]*SubscriptionRel{},
 		nextOID:       FirstUserOID,
 	}
 }
@@ -183,21 +269,29 @@ func subMapKey(dbOid uint32, name string) string {
 // publishing are all on; row-filter / column-list / via-root
 // are off.
 type PublicationOptions struct {
-	AllTables     bool
-	PublishInsert bool
-	PublishUpdate bool
-	PublishDelete bool
+	AllTables       bool
+	PublishInsert   bool
+	PublishUpdate   bool
+	PublishDelete   bool
+	PublishTruncate bool
+	// PublishGeneratedColumns is publish_generated_columns: 'n' or 's'.
+	PublishGeneratedColumns byte
+	// PublishViaRoot is publish_via_partition_root (pubviaroot).
+	PublishViaRoot bool
 }
 
 // DefaultPublicationOptions returns the upstream-default option
-// set: publish=insert,update,delete (truncate is M0008-out-of-
-// scope so it stays off).
+// set: publish = 'insert, update, delete, truncate'
+// (publicationcmds.c parse_publication_options).
 func DefaultPublicationOptions() PublicationOptions {
 	return PublicationOptions{
-		AllTables:     false,
-		PublishInsert: true,
-		PublishUpdate: true,
-		PublishDelete: true,
+		AllTables:       false,
+		PublishInsert:   true,
+		PublishUpdate:   true,
+		PublishDelete:   true,
+		PublishTruncate: true,
+
+		PublishGeneratedColumns: 'n',
 	}
 }
 
@@ -223,6 +317,7 @@ func (p *PubSub) CreatePublication(name string, tables []string, opts Publicatio
 // matching pre-DU-002 single-DB behavior. M0119-0004 (DU-002 per-DB
 // publication scoping).
 func (p *PubSub) CreatePublicationAsOwner(name string, tables []string, opts PublicationOptions, owner uint32, dbOid ...uint32) (*Publication, error) {
+	defer p.pubGen.Add(1)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	oid := resolveDBOid(dbOid)
@@ -239,6 +334,11 @@ func (p *PubSub) CreatePublicationAsOwner(name string, tables []string, opts Pub
 		PublishUpdate: opts.PublishUpdate,
 		PublishDelete: opts.PublishDelete,
 		DBOid:         oid,
+
+		PublishTruncate: opts.PublishTruncate,
+
+		PublishGeneratedColumns: opts.PublishGeneratedColumns,
+		PublishViaRoot:          opts.PublishViaRoot,
 	}
 	if !opts.AllTables && len(tables) > 0 {
 		pub.Tables = append(pub.Tables, tables...)
@@ -257,6 +357,7 @@ func (p *PubSub) CreatePublicationAsOwner(name string, tables []string, opts Pub
 // dbOid is variadic (mirrors LookupPublication); omitted defaults to
 // DefaultDBOid. M0119-0004.
 func (p *PubSub) SetPublicationOwner(name string, owner uint32, dbOid ...uint32) error {
+	defer p.pubGen.Add(1)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	oid := resolveDBOid(dbOid)
@@ -273,6 +374,7 @@ func (p *PubSub) SetPublicationOwner(name string, owner uint32, dbOid ...uint32)
 // dbOid is variadic (mirrors LookupPublication); omitted defaults to
 // DefaultDBOid. M0119-0004 (DU-002 per-DB publication scoping).
 func (p *PubSub) DropPublication(name string, dbOid ...uint32) error {
+	defer p.pubGen.Add(1)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	oid := resolveDBOid(dbOid)
@@ -282,6 +384,36 @@ func (p *PubSub) DropPublication(name string, dbOid ...uint32) error {
 	}
 	delete(p.publications, key)
 	return nil
+}
+
+// PublicationGeneration reports the publication change counter.
+func (p *PubSub) PublicationGeneration() uint64 { return p.pubGen.Load() }
+
+// RenamePublication is ALTER PUBLICATION name RENAME TO newname
+// (RenamePublication via AlterObjectRename_internal): the publication keeps
+// its OID, tables and options under the new name. ErrPublicationNotFound
+// when name is missing, ErrPublicationExists when newname is taken in the
+// same database. M0149-0043b.
+func (p *PubSub) RenamePublication(name, newName string, dbOid ...uint32) (*Publication, error) {
+	defer p.pubGen.Add(1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	oid := resolveDBOid(dbOid)
+	key := pubMapKey(oid, name)
+	pub, ok := p.publications[key]
+	if !ok {
+		return nil, ErrPublicationNotFound
+	}
+	newKey := pubMapKey(oid, newName)
+	if _, taken := p.publications[newKey]; taken && newKey != key {
+		return nil, ErrPublicationExists
+	}
+	delete(p.publications, key)
+	pub.Name = newName
+	p.publications[newKey] = pub
+	cp := *pub
+	cp.Tables = append([]string(nil), pub.Tables...)
+	return &cp, nil
 }
 
 // LookupPublication returns a copy of the named publication, or
@@ -306,6 +438,7 @@ func (p *PubSub) LookupPublication(name string, dbOid ...uint32) (*Publication, 
 // (ALTER PUBLICATION ... ADD / SET / DROP TABLE; the caller computes the new
 // list). It returns the updated publication.
 func (p *PubSub) SetPublicationTables(name string, tables []string, dbOid ...uint32) (*Publication, error) {
+	defer p.pubGen.Add(1)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
@@ -313,15 +446,130 @@ func (p *PubSub) SetPublicationTables(name string, tables []string, dbOid ...uin
 		return nil, fmt.Errorf("publication %q does not exist", name)
 	}
 	pub.Tables = append([]string(nil), tables...)
+	if len(pub.Columns) > 0 {
+		kept := map[string][]string{}
+		for _, t := range pub.Tables {
+			if cols, ok := pub.Columns[t]; ok {
+				kept[t] = cols
+			}
+		}
+		pub.Columns = kept
+	}
+	if len(pub.RowFilters) > 0 {
+		kept := map[string]string{}
+		for _, t := range pub.Tables {
+			if q, ok := pub.RowFilters[t]; ok {
+				kept[t] = q
+			}
+		}
+		pub.RowFilters = kept
+	}
 	out := *pub
 	out.Tables = append([]string(nil), pub.Tables...)
 	return &out, nil
+}
+
+// SetPublicationSchemas replaces a publication's FOR TABLES IN SCHEMA
+// members (CREATE PUBLICATION ... TABLES IN SCHEMA, ALTER PUBLICATION ...
+// ADD / SET / DROP TABLES IN SCHEMA; the caller computes the new list).
+func (p *PubSub) SetPublicationSchemas(name string, schemas []string, dbOid ...uint32) (*Publication, error) {
+	defer p.pubGen.Add(1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return nil, fmt.Errorf("publication %q does not exist", name)
+	}
+	pub.Schemas = append([]string(nil), schemas...)
+	out := *pub
+	out.Tables = append([]string(nil), pub.Tables...)
+	return &out, nil
+}
+
+// SetPublicationColumnLists sets the column lists of a publication's member
+// tables (FOR TABLE t (cols)); a table not in cols keeps its list, and one
+// mapped to nil loses it (publishes every column).
+func (p *PubSub) SetPublicationColumnLists(name string, cols map[string][]string, dbOid ...uint32) error {
+	defer p.pubGen.Add(1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return fmt.Errorf("publication %q does not exist", name)
+	}
+	next := make(map[string][]string, len(pub.Columns)+len(cols))
+	for t, c := range pub.Columns {
+		next[t] = c
+	}
+	for t, c := range cols {
+		if c == nil {
+			delete(next, t) // the table loses its list (ALTER ... SET TABLE t)
+			continue
+		}
+		next[t] = append([]string(nil), c...)
+	}
+	pub.Columns = next
+	return nil
+}
+
+// PublicationRowFilter is the row filter publication pub applies to the
+// published relation schema.name (pg_get_publication_tables' qual,
+// pgoutput_row_filter_init): its pg_publication_rel prqual, except that a
+// FOR ALL TABLES publication, or one that also publishes the relation's
+// schema (FOR TABLES IN SCHEMA), applies none. ok is false when there is no
+// filter. M0149-0059c.
+func PublicationRowFilter(pub *Publication, schema, name string) (string, bool) {
+	if pub == nil || pub.AllTables || len(pub.RowFilters) == 0 {
+		return "", false
+	}
+	nsp := schema
+	if nsp == "" {
+		nsp = "public"
+	}
+	for _, sch := range pub.Schemas {
+		if strings.EqualFold(sch, nsp) {
+			return "", false
+		}
+	}
+	// Member keys are Table.QualifiedName(): bare for an unqualified table.
+	q, ok := pub.RowFilters[nsp+"."+name]
+	if !ok && nsp == "public" {
+		q, ok = pub.RowFilters[name]
+	}
+	return q, ok && q != ""
+}
+
+// SetPublicationRowFilters sets the row filters of a publication's member
+// tables: a table mapped to "" loses its filter, a table absent from
+// filters keeps the one it has. M0149-0059c.
+func (p *PubSub) SetPublicationRowFilters(name string, filters map[string]string, dbOid ...uint32) error {
+	defer p.pubGen.Add(1)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return fmt.Errorf("publication %q does not exist", name)
+	}
+	next := make(map[string]string, len(pub.RowFilters)+len(filters))
+	for t, q := range pub.RowFilters {
+		next[t] = q
+	}
+	for t, q := range filters {
+		if q == "" {
+			delete(next, t)
+			continue
+		}
+		next[t] = q
+	}
+	pub.RowFilters = next
+	return nil
 }
 
 // SetPublicationOptions replaces a publication's publish actions (ALTER
 // PUBLICATION ... SET ( ... )). AllTables is not changed. It returns the
 // updated publication.
 func (p *PubSub) SetPublicationOptions(name string, opts PublicationOptions, dbOid ...uint32) (*Publication, error) {
+	defer p.pubGen.Add(1)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
@@ -329,6 +577,9 @@ func (p *PubSub) SetPublicationOptions(name string, opts PublicationOptions, dbO
 		return nil, fmt.Errorf("publication %q does not exist", name)
 	}
 	pub.PublishInsert, pub.PublishUpdate, pub.PublishDelete = opts.PublishInsert, opts.PublishUpdate, opts.PublishDelete
+	pub.PublishTruncate = opts.PublishTruncate
+	pub.PublishGeneratedColumns = opts.PublishGeneratedColumns
+	pub.PublishViaRoot = opts.PublishViaRoot
 	out := *pub
 	out.Tables = append([]string(nil), pub.Tables...)
 	return &out, nil
@@ -363,6 +614,7 @@ func (p *PubSub) PublicationsForDBOid(dbOid uint32) []*Publication {
 // Mirrors catalog.InMemory.CreateCollationDuringRecovery. DU-002
 // restart-persistence follow-up (M0119-0004, loop #67 ledger resume point).
 func (p *PubSub) CreatePublicationDuringRecovery(pub *Publication) {
+	defer p.pubGen.Add(1)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := *pub
@@ -379,6 +631,7 @@ func (p *PubSub) CreatePublicationDuringRecovery(pub *Publication) {
 // publication was still present. DU-002 restart-persistence follow-up
 // (M0119-0004, loop #67 ledger resume point).
 func (p *PubSub) DropPublicationDuringRecovery(name string, dbOid ...uint32) {
+	defer p.pubGen.Add(1)
 	_ = p.DropPublication(name, dbOid...)
 }
 
@@ -387,6 +640,7 @@ func (p *PubSub) DropPublicationDuringRecovery(name string, dbOid ...uint32) {
 // DropPublicationDuringRecovery. DU-002 restart-persistence follow-up
 // (M0119-0004, loop #67 ledger resume point).
 func (p *PubSub) SetPublicationOwnerDuringRecovery(name string, owner uint32, dbOid ...uint32) {
+	defer p.pubGen.Add(1)
 	_ = p.SetPublicationOwner(name, owner, dbOid...)
 }
 
@@ -495,6 +749,175 @@ func (p *PubSub) SetSubscriptionEnabled(name string, enabled bool, dbOid ...uint
 	return nil
 }
 
+// SetSubscriptionRunAsOwner sets pg_subscription.subrunasowner.
+func (p *PubSub) SetSubscriptionRunAsOwner(name string, on bool, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.RunAsOwner = on
+	return nil
+}
+
+// SetSubscriptionPasswordRequired sets pg_subscription.subpasswordrequired.
+// M0149-0116.
+func (p *PubSub) SetSubscriptionPasswordRequired(name string, on bool, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.PasswordNotRequired = !on
+	return nil
+}
+
+// SetSubscriptionDisableOnErr sets pg_subscription.subdisableonerr.
+// M0149-0071a.
+func (p *PubSub) SetSubscriptionDisableOnErr(name string, on bool, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.DisableOnErr = on
+	return nil
+}
+
+// SetSubscriptionSkipLSN sets pg_subscription.subskiplsn (0 clears it).
+// M0149-0071b.
+func (p *PubSub) SetSubscriptionSkipLSN(name string, lsn uint64, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.SkipLSN = lsn
+	return nil
+}
+
+// FormatLSN renders an LSN as pg_lsn's output, %X/%X.
+func FormatLSN(lsn uint64) string {
+	return fmt.Sprintf("%X/%X", uint32(lsn>>32), uint32(lsn))
+}
+
+// SetSubscriptionStreaming sets pg_subscription.substream ("f", "t" or
+// "p"). Returns ErrSubscriptionNotFound when the subscription does not
+// exist. M0149-0063b.
+func (p *PubSub) SetSubscriptionStreaming(name, mode string, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.Streaming = mode
+	return nil
+}
+
+// SetSubscriptionSyncCommit sets pg_subscription.subsynccommit. Returns
+// ErrSubscriptionNotFound when the subscription does not exist.
+func (p *PubSub) SetSubscriptionSyncCommit(name, value string, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.SyncCommit = value
+	return nil
+}
+
+// SubSyncCommit is pg_subscription.subsynccommit for sub: its stored value,
+// or "off", CreateSubscription's default, when none is stored.
+func (s *Subscription) SubSyncCommit() string {
+	if s.SyncCommit == "" {
+		return "off"
+	}
+	return s.SyncCommit
+}
+
+// SetSubscriptionTwoPhaseState sets pg_subscription.subtwophasestate ("d",
+// "p" or "e"). Returns ErrSubscriptionNotFound when the subscription does
+// not exist. M0149-0068b.
+func (p *PubSub) SetSubscriptionTwoPhaseState(name, state string, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.TwoPhaseState = state
+	return nil
+}
+
+// TwoPhase reports subtwophasestate with "" read as "d".
+func (s *Subscription) TwoPhase() string {
+	if s.TwoPhaseState == "" {
+		return "d"
+	}
+	return s.TwoPhaseState
+}
+
+// StreamingMode is substream as the walreceiver option names it: "off",
+// "on" or "parallel".
+func (s *Subscription) StreamingMode() string {
+	switch s.Streaming {
+	case "t":
+		return "on"
+	case "p":
+		return "parallel"
+	}
+	return "off"
+}
+
+// SetSubscriptionOrigin sets pg_subscription.suborigin ("none" or "any";
+// "any" is stored as ""). Returns ErrSubscriptionNotFound when the
+// subscription does not exist. M0149-0062a.
+func (p *PubSub) SetSubscriptionOrigin(name, origin string, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	if strings.EqualFold(origin, "any") {
+		origin = ""
+	}
+	sub.Origin = strings.ToLower(origin)
+	return nil
+}
+
+// SetSubscriptionConninfo sets pg_subscription.subconninfo. Returns
+// ErrSubscriptionNotFound when the subscription does not exist. M0149-0080d.
+func (p *PubSub) SetSubscriptionConninfo(name, conninfo string, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.Conninfo = conninfo
+	return nil
+}
+
+// SetSubscriptionBinary sets pg_subscription.subbinary. Returns
+// ErrSubscriptionNotFound when the subscription does not exist.
+func (p *PubSub) SetSubscriptionBinary(name string, binary bool, dbOid ...uint32) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return ErrSubscriptionNotFound
+	}
+	sub.Binary = binary
+	return nil
+}
+
 // SetSubscriptionSlotName rewrites a subscription's slot name; "" is
 // slot_name = NONE (PG's NULL subslotname — the disassociation that lets a
 // subscription survive its publisher being unreachable forever, cf.
@@ -538,6 +961,12 @@ func (p *PubSub) SetSubscriptionPublications(name string, publications []string,
 // dbOid is variadic (mirrors LookupPublication); omitted defaults to
 // DefaultDBOid. M0119-0004 (DU-002 per-DB subscription scoping).
 func (p *PubSub) DropSubscription(name string, dbOid ...uint32) error {
+	var fire func()
+	defer func() {
+		if fire != nil {
+			fire()
+		}
+	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	oid := resolveDBOid(dbOid)
@@ -545,14 +974,13 @@ func (p *PubSub) DropSubscription(name string, dbOid ...uint32) error {
 	if _, ok := p.subscriptions[key]; !ok {
 		return ErrSubscriptionNotFound
 	}
+	if sub := p.subscriptions[key]; sub != nil {
+		if _, had := p.subRels[sub.OID]; had {
+			fire = p.subRelFire(*sub, SubscriptionRel{SubID: sub.OID}, true)
+		}
+		delete(p.subRels, sub.OID)
+	}
 	delete(p.subscriptions, key)
-	// subRels is still keyed by bare subName (not compound); the
-	// tablesync path passes a dbOid-qualified subName to the
-	// methods below but the storage key remains the name alone.
-	// For the drop case we delete by name — a same-named sub in a
-	// different DB (different compound key) won't share tablesync
-	// rows anyway. M0119-0004.
-	delete(p.subRels, name)
 	return nil
 }
 
@@ -611,20 +1039,81 @@ func (p *PubSub) SetSubscriptionOwnerDuringRecovery(name string, owner uint32, d
 	_ = p.SetSubscriptionOwner(name, owner, dbOid...)
 }
 
-// findSubByName scans the compound-keyed subscriptions map for a
-// subscription whose Name matches (case-insensitive). Returns nil,false when
-// no match is found. O(n) over the map — acceptable because the number of
-// subscriptions is typically single-digit. M0119-0004: used by subRels
-// methods that previously indexed by bare name; now that the map uses
-// compound keys (subMapKey), the old p.subscriptions[name] lookup no longer
-// works.
-func (p *PubSub) findSubByName(name string) (*Subscription, bool) {
+// findSubByOID scans the registry for the subscription with that OID. O(n),
+// acceptable because there are typically only a few. The caller holds mu.
+func (p *PubSub) findSubByOID(oid uint32) (*Subscription, bool) {
 	for _, sub := range p.subscriptions {
-		if strings.EqualFold(sub.Name, name) {
+		if sub.OID == oid {
 			return sub, true
 		}
 	}
 	return nil, false
+}
+
+// LookupSubscriptionByOID is GetSubscription(subid): a copy of the
+// subscription, whatever it is called now. Workers use it because a rename
+// can happen while they run. M0149-0080e.
+func (p *PubSub) LookupSubscriptionByOID(oid uint32) (*Subscription, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	sub, ok := p.findSubByOID(oid)
+	if !ok {
+		return nil, false
+	}
+	out := *sub
+	out.Publications = append([]string(nil), sub.Publications...)
+	return &out, true
+}
+
+// SubscriptionOID is get_subscription_oid with missing_ok: 0 when there is
+// no such subscription.
+func (p *PubSub) SubscriptionOID(name string, dbOid ...uint32) uint32 {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if sub, ok := p.subscriptions[subMapKey(resolveDBOid(dbOid), name)]; ok {
+		return sub.OID
+	}
+	return 0
+}
+
+// RenameSubscription is ALTER SUBSCRIPTION name RENAME TO newName
+// (AlterObjectRename_internal). Only the name changes: the OID, and with it
+// the pg_subscription_rel rows and the replication origin, and the slot name
+// stay. ErrSubscriptionExists when newName is taken in the database, by the
+// subscription itself included. M0149-0080e.
+func (p *PubSub) RenameSubscription(name, newName string, dbOid ...uint32) (*Subscription, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	oid := resolveDBOid(dbOid)
+	key, newKey := subMapKey(oid, name), subMapKey(oid, newName)
+	sub, ok := p.subscriptions[key]
+	if !ok {
+		return nil, ErrSubscriptionNotFound
+	}
+	if taken, ok := p.subscriptions[newKey]; ok && (taken != sub || sub.Name == newName) {
+		return nil, ErrSubscriptionExists
+	}
+	delete(p.subscriptions, key)
+	sub.Name = newName
+	p.subscriptions[newKey] = sub
+	out := *sub
+	out.Publications = append([]string(nil), sub.Publications...)
+	return &out, nil
+}
+
+// ClearSubscriptionSkipLSN resets subskiplsn of the subscription with that
+// OID (clear_subscription_skip_lsn) and returns the updated subscription.
+func (p *PubSub) ClearSubscriptionSkipLSN(oid uint32) (*Subscription, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	sub, ok := p.findSubByOID(oid)
+	if !ok {
+		return nil, false
+	}
+	sub.SkipLSN = 0
+	out := *sub
+	out.Publications = append([]string(nil), sub.Publications...)
+	return &out, true
 }
 
 // Subscriptions returns every subscription in name order. Each
@@ -708,31 +1197,38 @@ var validSubRelTransitions = map[string]map[string]struct{}{
 }
 
 // AddSubscriptionRel registers a new tablesync row for
-// (subName, relOID) in the SubRelStateInit state. Returns
+// (subOID, relOID) in the SubRelStateInit state. Returns
 // ErrSubscriptionNotFound when the subscription doesn't exist
 // and ErrSubscriptionRelExists when the rel is already tracked.
 // See docs/design/0008-0004-apply-worker-and-tablesync.md.
-func (p *PubSub) AddSubscriptionRel(subName string, relOID uint32) (*SubscriptionRel, error) {
+func (p *PubSub) AddSubscriptionRel(subOID, relOID uint32) (*SubscriptionRel, error) {
+	var fire func()
+	defer func() {
+		if fire != nil {
+			fire()
+		}
+	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	sub, ok := p.findSubByName(subName)
+	sub, ok := p.findSubByOID(subOID)
 	if !ok {
 		return nil, ErrSubscriptionNotFound
 	}
-	if rels, ok := p.subRels[subName]; ok {
+	if rels, ok := p.subRels[subOID]; ok {
 		if _, dup := rels[relOID]; dup {
 			return nil, ErrSubscriptionRelExists
 		}
 	} else {
-		p.subRels[subName] = map[uint32]*SubscriptionRel{}
+		p.subRels[subOID] = map[uint32]*SubscriptionRel{}
 	}
 	rel := &SubscriptionRel{
 		SubID:  sub.OID,
 		RelOID: relOID,
 		State:  SubRelStateInit,
 	}
-	p.subRels[subName][relOID] = rel
+	p.subRels[subOID][relOID] = rel
 	out := *rel
+	fire = p.subRelFire(*sub, out, false)
 	return &out, nil
 }
 
@@ -742,19 +1238,29 @@ func (p *PubSub) AddSubscriptionRel(subName string, relOID uint32) (*Subscriptio
 // tables and drops their per-table slots/origins; goopg's refresh
 // records the row removal only, the TRUNCATE half is ledgered).
 // Returns ErrSubscriptionRelNotFound when the row is absent.
-func (p *PubSub) DropSubscriptionRel(subName string, relOID uint32) error {
+func (p *PubSub) DropSubscriptionRel(subOID, relOID uint32) error {
+	var fire func()
+	defer func() {
+		if fire != nil {
+			fire()
+		}
+	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	rels, ok := p.subRels[subName]
+	rels, ok := p.subRels[subOID]
 	if !ok {
 		return ErrSubscriptionRelNotFound
 	}
-	if _, ok := rels[relOID]; !ok {
+	old, ok := rels[relOID]
+	if !ok {
 		return ErrSubscriptionRelNotFound
+	}
+	if sub, sok := p.findSubByOID(subOID); sok {
+		fire = p.subRelFire(*sub, *old, true)
 	}
 	delete(rels, relOID)
 	if len(rels) == 0 {
-		delete(p.subRels, subName)
+		delete(p.subRels, subOID)
 	}
 	return nil
 }
@@ -766,13 +1272,19 @@ func (p *PubSub) DropSubscriptionRel(subName string, relOID uint32) error {
 // `UpdateSubscriptionRelState`. Returns the freshly-updated row
 // (deep-copied) so the caller can observe both new fields without
 // re-Lookup.
-func (p *PubSub) AdvanceSubscriptionRel(subName string, relOID uint32, newState string, newLSN uint64) (*SubscriptionRel, error) {
+func (p *PubSub) AdvanceSubscriptionRel(subOID, relOID uint32, newState string, newLSN uint64) (*SubscriptionRel, error) {
 	if _, ok := validSubRelStates[newState]; !ok {
 		return nil, ErrInvalidSubRelState
 	}
+	var fire func()
+	defer func() {
+		if fire != nil {
+			fire()
+		}
+	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	rels, ok := p.subRels[subName]
+	rels, ok := p.subRels[subOID]
 	if !ok {
 		return nil, ErrSubscriptionRelNotFound
 	}
@@ -792,16 +1304,48 @@ func (p *PubSub) AdvanceSubscriptionRel(subName string, relOID uint32, newState 
 		rel.LSN = newLSN
 	}
 	out := *rel
+	if sub, sok := p.findSubByOID(subOID); sok {
+		fire = p.subRelFire(*sub, out, false)
+	}
 	return &out, nil
 }
 
+// SetSubscriptionRelHook installs the pg_subscription_rel journal hook.
+func (p *PubSub) SetSubscriptionRelHook(fn func(sub Subscription, sr SubscriptionRel, deleted bool)) {
+	p.mu.Lock()
+	p.subRelHook = fn
+	p.mu.Unlock()
+}
+
+// subRelFire binds the hook call for after the lock is released.
+func (p *PubSub) subRelFire(sub Subscription, sr SubscriptionRel, deleted bool) func() {
+	hook := p.subRelHook
+	if hook == nil {
+		return nil
+	}
+	return func() { hook(sub, sr, deleted) }
+}
+
+// RestoreSubscriptionRel re-registers a journaled pg_subscription_rel row
+// at startup (no hook call). M0149-0061m.
+func (p *PubSub) RestoreSubscriptionRel(sr SubscriptionRel) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	subOID := sr.SubID
+	if p.subRels[subOID] == nil {
+		p.subRels[subOID] = map[uint32]*SubscriptionRel{}
+	}
+	cp := sr
+	p.subRels[subOID][sr.RelOID] = &cp
+}
+
 // LookupSubscriptionRel returns a deep copy of one tablesync
-// row, or nil/false when the (subName, relOID) pair isn't
+// row, or nil/false when the (subOID, relOID) pair isn't
 // tracked.
-func (p *PubSub) LookupSubscriptionRel(subName string, relOID uint32) (*SubscriptionRel, bool) {
+func (p *PubSub) LookupSubscriptionRel(subOID, relOID uint32) (*SubscriptionRel, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	rels, ok := p.subRels[subName]
+	rels, ok := p.subRels[subOID]
 	if !ok {
 		return nil, false
 	}
@@ -813,14 +1357,14 @@ func (p *PubSub) LookupSubscriptionRel(subName string, relOID uint32) (*Subscrip
 	return &out, true
 }
 
-// SubscriptionRels returns every tablesync row for `subName` in
+// SubscriptionRels returns every tablesync row for `subOID` in
 // RelOID order. Each entry is a deep copy. Empty slice when the
 // subscription has no tablesync rows yet (or when it doesn't
 // exist).
-func (p *PubSub) SubscriptionRels(subName string) []*SubscriptionRel {
+func (p *PubSub) SubscriptionRels(subOID uint32) []*SubscriptionRel {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	rels, ok := p.subRels[subName]
+	rels, ok := p.subRels[subOID]
 	if !ok {
 		return nil
 	}
@@ -837,19 +1381,19 @@ func (p *PubSub) SubscriptionRels(subName string) []*SubscriptionRel {
 	return out
 }
 
-// AllSubscriptionRels returns every (subName, rel) pair across
-// every subscription, ordered by (subName, RelOID). Used by the
+// AllSubscriptionRels returns every (subscription, rel) pair across
+// every subscription, ordered by (SubID, RelOID). Used by the
 // pg_subscription_rel virtual view.
 func (p *PubSub) AllSubscriptionRels() []*SubscriptionRel {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	subNames := make([]string, 0, len(p.subRels))
+	subOIDs := make([]uint32, 0, len(p.subRels))
 	for n := range p.subRels {
-		subNames = append(subNames, n)
+		subOIDs = append(subOIDs, n)
 	}
-	sort.Strings(subNames)
+	slices.Sort(subOIDs)
 	var out []*SubscriptionRel
-	for _, n := range subNames {
+	for _, n := range subOIDs {
 		rels := p.subRels[n]
 		oids := make([]uint32, 0, len(rels))
 		for o := range rels {
@@ -862,4 +1406,12 @@ func (p *PubSub) AllSubscriptionRels() []*SubscriptionRel {
 		}
 	}
 	return out
+}
+
+// GenColsType is pubgencols as a char: 's' for stored, 'n' otherwise.
+func (p *Publication) GenColsType() byte {
+	if p.PublishGeneratedColumns == 's' {
+		return 's'
+	}
+	return 'n'
 }

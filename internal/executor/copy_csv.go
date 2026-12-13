@@ -165,6 +165,9 @@ var errCsvIncompleteRecord = errors.New("COPY CSV: record continues on the next 
 // input functions through datumsFromCopyFields, so the CSV and TEXT readers
 // cannot drift on the GUC-dependent types. M0119-0006 (48th slice).
 func DecodeCopyCsvRow(line []byte, cols []catalog.Column, f copyToFormat, timeZone string) (Row, error) {
+	if len(cols) == 0 {
+		return decodeZeroColumnCopyRow(line)
+	}
 	fields, err := parseCopyCsvFields(line, f)
 	if err != nil {
 		return nil, err
@@ -173,7 +176,7 @@ func DecodeCopyCsvRow(line []byte, cols []catalog.Column, f copyToFormat, timeZo
 	// messages (copyfromparse.c NextCopyFrom / CopyReadAttributesCSV);
 	// the TEXT reader's own message is left as it was.
 	if len(fields) > len(cols) {
-		return nil, errors.New("extra data after last expected column")
+		return nil, errCopyExtraData
 	}
 	if len(fields) < len(cols) {
 		return nil, fmt.Errorf("missing data for column %q", cols[len(fields)].Name)

@@ -6,12 +6,14 @@ package executor
 // name set. The argument list accepts either a single text[] (the VARIADIC
 // spread shape libpqrcv emits) or any number of plain text values; an empty
 // argument list returns every (publication, table) pair the PubSub registry
-// holds. The output schema is (relid oid, attrs text, qual text); attrs and
-// qual are NULL since goopg does not yet model column lists or row filters
-// on publications. M0103-0008 probe-survival.
+// holds. The output schema is PG 18's (pubid oid, relid oid, attrs
+// int2vector, qual pg_node_tree). attrs lists the published attnums
+// (publicationPublishedAttnums); qual is the row filter (PublicationRowFilter); formerly NULL since goopg did not model
+// row filters. M0103-0008 probe-survival, M0149-0048b.
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -96,11 +98,16 @@ func buildPgGetPublicationTablesRows(ctx *Context, args []Datum) ([]Row, error) 
 	}
 	pubs := ctx.PubSub.PublicationsForDBOid(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	rows := make([]Row, 0)
+	var rowTables []*catalog.Table
+	viaroot := false
 	for _, pub := range pubs {
 		if !all {
 			if _, ok := want[pub.Name]; !ok {
 				continue
 			}
+		}
+		if pub.PublishViaRoot {
+			viaroot = true
 		}
 		tables := publicationTablesForCtx(ctx, pub)
 		for _, t := range tables {
@@ -113,12 +120,52 @@ func buildPgGetPublicationTablesRows(ctx *Context, args []Datum) ([]Row, error) 
 			} else {
 				relidDatum = NewIntDatum(int64(t.OID))
 			}
+			attrs := NullDatum
+			if nums := publicationPublishedAttnums(pub, t); len(nums) > 0 {
+				// int2vector's text form (int2vectorout), as the virtual
+				// pg_index.indkey cell carries it.
+				parts := make([]string, len(nums))
+				for i, n := range nums {
+					parts[i] = strconv.Itoa(int(n))
+				}
+				attrs = NewStringDatum(strings.Join(parts, " "))
+			}
+			qual := NullDatum
+			if q, ok := catalog.PublicationRowFilter(pub, t.Schema, t.Name); ok {
+				qual = NewStringDatum(q)
+			}
 			rows = append(rows, Row{
+				NewIntDatum(int64(pub.OID)),
 				relidDatum,
-				NullDatum, // attrs (column list — not modeled)
-				NullDatum, // qual (row filter — not modeled)
+				attrs,
+				qual, // prqual (M0149-0059c)
 			})
+			rowTables = append(rowTables, t)
 		}
+	}
+	// filter_partitions (pg_publication.c): once any of the publications
+	// publishes via its partition root, a partition whose ancestor is also
+	// listed is dropped, so its rows are not synchronized twice.
+	// M0149-0059c.
+	if im, ok := ctx.Catalog.(*catalog.InMemory); ok && viaroot {
+		listed := map[uint32]bool{}
+		for _, t := range rowTables {
+			listed[t.OID] = true
+		}
+		kept := rows[:0]
+		for i, r := range rows {
+			skip := false
+			for _, anc := range catalog.PartitionAncestorOIDs(im, rowTables[i]) {
+				if listed[anc] {
+					skip = true
+					break
+				}
+			}
+			if !skip {
+				kept = append(kept, r)
+			}
+		}
+		rows = kept
 	}
 	return rows, nil
 }
@@ -173,7 +220,9 @@ func publicationTablesForCtx(ctx *Context, pub *catalog.Publication) []*catalog.
 	}
 	if pub.AllTables {
 		if in, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			out := in.AllTables()
+			// GetAllTablesPublicationRelations: the current database's
+			// publishable tables only (is_publishable_class). M0149-0041b.
+			out := catalog.AllTablesPublicationRelations(in, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), pub.PublishViaRoot)
 			sort.Slice(out, func(i, j int) bool {
 				if out[i].Schema != out[j].Schema {
 					return out[i].Schema < out[j].Schema
@@ -185,13 +234,43 @@ func publicationTablesForCtx(ctx *Context, pub *catalog.Publication) []*catalog.
 		return nil
 	}
 	out := make([]*catalog.Table, 0, len(pub.Tables))
+	seen := map[uint32]bool{}
 	for _, qname := range pub.Tables {
 		schema, name := splitQualifiedTable(qname)
-		t, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: schema, Name: name})
+		// The current database's table (its sibling branches above and
+		// below pass the database too): looked up in the default database, a
+		// FOR TABLE publication in another database listed nothing, so a
+		// subscription to it synced no table (100_bugs.pl bug #16643).
+		// M0149-0073b.
+		t, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: schema, Name: name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			continue
 		}
+		// A partitioned member is published as its leaf partitions
+		// (GetPubPartitionOptionRelations, PUBLICATION_PART_LEAF: goopg does
+		// not model publish_via_partition_root). M0149-0054b.
+		if in, ok := ctx.Catalog.(*catalog.InMemory); ok && len(t.PartitionKey) > 0 && !pub.PublishViaRoot {
+			for _, leaf := range catalog.PublicationLeafTables(in, t, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+				if !seen[leaf.OID] {
+					seen[leaf.OID] = true
+					out = append(out, leaf)
+				}
+			}
+			continue
+		}
+		seen[t.OID] = true
 		out = append(out, t)
+	}
+	// FOR TABLES IN SCHEMA members: the schemas' tables as of now
+	// (GetSchemaPublicationRelations), deduplicated against the FOR TABLE
+	// members as pg_get_publication_tables does. M0149-0053a.
+	if in, ok := ctx.Catalog.(*catalog.InMemory); ok && len(pub.Schemas) > 0 {
+		for _, t := range catalog.PublicationSchemaTablesMode(in, pub.Schemas, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), pub.PublishViaRoot) {
+			if !seen[t.OID] {
+				seen[t.OID] = true
+				out = append(out, t)
+			}
+		}
 	}
 	return out
 }
@@ -204,4 +283,28 @@ func splitQualifiedTable(qname string) (string, string) {
 		return "", qname
 	}
 	return qname[:i], qname[i+1:]
+}
+
+// publicationPublishedAttnums is pg_get_publication_tables' attrs when the
+// publication has no column list: every non-dropped column except a
+// virtual generated one, and a stored generated one only under
+// publish_generated_columns = stored (pg_publication.c). A PG 18
+// subscriber's tablesync copies exactly these columns
+// (fetch_remote_table_info).
+func publicationPublishedAttnums(pub *catalog.Publication, t *catalog.Table) []int16 {
+	if cols, ok := pub.Columns[t.QualifiedName()]; ok {
+		// A column list: exactly its columns (prattrs).
+		return publicationColumnAttnums(t, cols)
+	}
+	nums := make([]int16, 0, len(t.Columns))
+	for _, col := range t.Columns {
+		if col.Dropped {
+			continue
+		}
+		if col.GeneratedExpr != "" && (col.GeneratedVirtual || pub.GenColsType() != 's') {
+			continue
+		}
+		nums = append(nums, int16(col.Ordinal+1))
+	}
+	return nums
 }

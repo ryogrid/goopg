@@ -67,6 +67,60 @@ var VirtualSpecLockRowsFunc func() [][]string
 // built in this package; the executor owns the live counters.
 var UserTableTriggerStatsFunc func(oid uint32) (dead, mod, ins string)
 
+// AvailableExtensionsFunc is set by the executor to the extensions goopg
+// ships (its CREATE EXTENSION registry): name, default_version, comment per
+// row, the control-file fields pg_available_extensions shows. M0149-0039.
+var AvailableExtensionsFunc func() [][3]string
+
+// availableExtensionRows builds pg_available_extensions for a connection to
+// dbOid (0 = the default database): each shipped extension, sorted by name,
+// with installed_version set when that database has it installed.
+func (c *InMemory) availableExtensionRows(dbOid uint32) [][]string {
+	if AvailableExtensionsFunc == nil {
+		return nil
+	}
+	exts := AvailableExtensionsFunc()
+	sort.Slice(exts, func(i, j int) bool { return exts[i][0] < exts[j][0] })
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	db := "postgres"
+	if ns := NamespaceDBOid(dbOid); ns != DefaultDBOid {
+		for name, oid := range c.databaseOid {
+			if NamespaceDBOid(oid) == ns {
+				db = name
+				break
+			}
+		}
+	}
+	out := make([][]string, 0, len(exts))
+	for _, e := range exts {
+		installed := VirtualNull
+		if row := c.extensionForDBLocked(e[0], db); row != nil {
+			installed = row.version
+		}
+		out = append(out, []string{e[0], e[1], installed, e[2]})
+	}
+	return out
+}
+
+// UserTableVacuumCountFunc is optionally set by the executor to supply
+// pg_stat_*_tables.vacuum_count (pg_stat_get_vacuum_count): the count VACUUM
+// writes into the shared table entry at once (pgstat_report_vacuum), visible
+// to every session. M0149-0033e.
+var UserTableVacuumCountFunc func(oid uint32) string
+
+// IndexScanStatsFunc is optionally set by the executor to supply an index's
+// cumulative scan count (pg_stat_get_numscans(indexrelid), the
+// pg_stat_all_indexes.idx_scan column). nil renders 0. M0149-0054a.
+var IndexScanStatsFunc func(oid uint32) int64
+
+func indexScanCount(oid uint32) string {
+	if IndexScanStatsFunc == nil {
+		return "0"
+	}
+	return strconv.FormatInt(IndexScanStatsFunc(oid), 10)
+}
+
 // RelAllVisibleFunc is optionally set by initdb/bootstrap to report the
 // relation's VM-derived all-visible block count (pg_class.relallvisible).
 var RelAllVisibleFunc func(dbOid, relOid uint32) int32
@@ -1225,9 +1279,10 @@ type Table struct {
 	// specified (the slice-196 boolean path). When set, pg_class.reloptions
 	// gains the text[] element `user_catalog_table=true|false`, which pg_dump
 	// renders back as `WITH (user_catalog_table='true'|'false')`. The option
-	// marks a heap as a catalog table for logical-decoding tuple-visibility
-	// purposes; goopg has no logical decoding, so the value is catalog/dump-only
-	// (advisory; runtime unaffected). M0110-0001 (DU-002 slice 214).
+	// marks a heap as a catalog table for logical decoding: at wal_level
+	// logical its prune / visible records carry isCatalogRel, so a hot
+	// standby's snapshot conflicts invalidate logical slots
+	// (IsUserCatalogTableRelfilenode, M0149-0039). M0110-0001 (DU-002 slice 214).
 	UserCatalogTable    bool
 	UserCatalogTableSet bool
 
@@ -1304,6 +1359,13 @@ type Table struct {
 // matches the convention used by the executor's TOAST-relation helper
 // (internal/executor/toast.go: RelOid + 100_000_000).
 const toastRelidOffset = 100_000_000
+
+// ToastRelOID is the OID of the TOAST relation of the table stored at
+// relOID (executor.ToastRelFor).
+func ToastRelOID(relOID uint32) uint32 { return relOID + toastRelidOffset }
+
+// IsToastRelOID reports whether oid is in the TOAST relations' range.
+func IsToastRelOID(oid uint32) bool { return oid >= toastRelidOffset && oid < toastIndexOidOffset }
 
 // toastIndexOidOffset derives the synthetic OID of a TOAST relation's unique
 // btree index (pg_toast_<parentOID>_index) from its parent table's OID. PG
@@ -2370,6 +2432,15 @@ type Index struct {
 	// trees (ALTER INDEX parent ATTACH PARTITION child). Zero if not a partition
 	// index child. M0097-0023.
 	PartitionParentOID uint32
+	// Invalid is pg_index.indisvalid = false: the index may not be used for
+	// queries (get_relation_info / infer_arbiter_indexes skip it). A failed
+	// CREATE INDEX CONCURRENTLY leaves its index invalid, and a partitioned
+	// index is invalid until every partition has a valid attached index
+	// (validatePartitionedIndex). M0148-0001c3a8a.
+	Invalid bool
+	// NotReady is pg_index.indisready = false: a failed concurrent build
+	// never reached index_concurrently_build's ready flip.
+	NotReady bool
 	// Fillfactor stores the index's `WITH (fillfactor=N)` storage parameter
 	// (btree/hash/gist accept it; range 10–100). Zero means unset — no
 	// reloptions are emitted, so a plain index dumps byte-identically. The
@@ -2659,7 +2730,7 @@ type Catalog interface {
 	// or "" when proacl is still NULL (no GRANT/REVOKE recorded). The function
 	// REVOKE recorder uses the NULL result to decide whether to expand the
 	// implicit acldefault('f', …) on the first mutation. DU-002 slice 347.
-	ProcACLText(procOID uint32) string
+	ProcACLText(procOID uint32, owner ...string) string
 	// TypeACLText renders the materialized pg_type.typacl text for a type/domain
 	// OID, or "" when typacl is still NULL (no GRANT/REVOKE recorded). A type's
 	// acldefault('T', owner) grants USAGE to BOTH the owner and PUBLIC, exactly
@@ -2667,17 +2738,17 @@ type Catalog interface {
 	// ProcACLText with the USAGE privilege. Unlike proacl, pg_type is heap-backed
 	// (M0097-0022), so the GRANT path must re-sync this text into the heap row;
 	// this renderer supplies the canonical aclitem[] text. M0119-0004-ACLHEAP.
-	TypeACLText(typeOID uint32) string
+	TypeACLText(typeOID uint32, owner ...string) string
 	// ForeignServerOID returns the stable OID of the named foreign server
 	// (CREATE SERVER) under dbOid (variadic, defaults to DefaultDBOid), or 0
 	// if not found. Used by the FOREIGN SERVER GRANT recorder
-	// (internal/server/grant_ddl.go) to resolve the object named in
+	// (executor/object_acl.go) to resolve the object named in
 	// `GRANT … ON FOREIGN SERVER <name> TO …` to the OID-keyed ACL store key.
 	// DU-002 slice 427; dbOid scoping: M0122-0007 4e follow-up 36.
 	ForeignServerOID(name string, dbOid ...uint32) uint32
 	// ForeignDataWrapperOID returns the stable OID of the named FDW (CREATE
 	// FOREIGN DATA WRAPPER), or 0 if not found. Used by the FOREIGN DATA WRAPPER
-	// GRANT recorder (internal/server/grant_ddl.go) to resolve the object named
+	// GRANT recorder (executor/object_acl.go) to resolve the object named
 	// in `GRANT … ON FOREIGN DATA WRAPPER <name> TO …` to the OID-keyed ACL
 	// store key. DU-002 slice 428.
 	ForeignDataWrapperOID(name string, dbOid ...uint32) uint32
@@ -2785,7 +2856,7 @@ type Catalog interface {
 	// auto-generated multirange type's name (case-insensitive) — a column can be
 	// declared directly with the multirange name (e.g. `mymultirange`), not only
 	// the range name. DU-002 slice 429 follow-up.
-	LookupRangeTypeByMultirangeName(name string) (*RangeType, bool)
+	LookupRangeTypeByMultirangeName(name string, dbOid ...uint32) (*RangeType, bool)
 	// LookupRangeTypeByOID finds a user-defined range type by its pg_type OID,
 	// used by format_type to render a range column's declared type. M0110-0001.
 	LookupRangeTypeByOID(oid uint32) (*RangeType, bool)
@@ -3242,6 +3313,12 @@ type InMemory struct {
 	// different, nonexistent role). DU-002 slice 337.
 	roleACLDisplay map[string]string
 
+	// aclItems is the same ACL as its exact aclitem list, which the maps above
+	// cannot express (two grantors for one grantee, the order of the owner's
+	// entry). RestoreObjectACL sets it and any other writer drops it; while it
+	// is set, the ACL columns are rendered from it. M0146-0161a.
+	aclItems map[uint32][]aclExactItem
+
 	// relACLEmptied records relations whose ACL was explicitly materialized to an
 	// empty aclitem array {} — the state PostgreSQL leaves pg_class.relacl in after
 	// a `REVOKE ALL ON TABLE t FROM <owner>` (the owner's implicit default
@@ -3489,6 +3566,7 @@ type InMemory struct {
 	// PRIMARY KEY wait on it (mvcc.WaitForXID). Design 0118-0109
 	// (intra-grant-inplace).
 	tableACLChangeXID   map[uint32]uint32
+	aclWriterXID        map[uint32]uint32 // see ClaimACLChange; same mutex
 	tableACLChangeXIDMu sync.Mutex
 
 	// tablePendingDropXID maps a table OID → the XID of the in-flight transaction
@@ -3741,7 +3819,13 @@ type Domain struct {
 	// domain inherits the enum's physical layout (4-byte, int-aligned, plain
 	// storage, 'E' category) rather than the text fallback. DU-002 slice 109.
 	BaseIsEnum bool
-	NotNull    bool
+	// StorageOID is the type below a chain of domains, 0 when the base is not
+	// itself a domain. StorageTypType is that type's typtype when it is a
+	// user-defined composite ('c'), range ('r') or multirange ('m'), or 'A'
+	// for an array of a user-defined type. P0-E25.
+	StorageOID     uint32
+	StorageTypType byte
+	NotNull        bool
 	Default    parser.Expr // DEFAULT expression AST, nil when no DEFAULT. DU-002 slice 92.
 	// Checks holds every CHECK constraint on the domain, each a separate
 	// pg_constraint row (contype='c'). A domain may declare several CHECKs, so
@@ -3848,6 +3932,11 @@ type CompositeField struct {
 // and its array); the implicit relation + pg_attribute rows are a follow-up
 // (see fix_plan DU-002). DU-002 slice 242.
 type CompositeType struct {
+	// SendFunc / ReceiveFunc are a user base type's typsend / typreceive
+	// function names (ALTER TYPE … SET (send = …, receive = …)); empty when
+	// it has none, so binary I/O of the type is refused as in PG.
+	SendFunc, ReceiveFunc string
+
 	Name     string           // lower-case type name
 	OID      uint32           // pg_type.oid of the composite type
 	ArrayOID uint32           // OID of the auto-generated `_name` array type
@@ -4327,8 +4416,10 @@ const (
 
 // GoopgRelStatsRelationId is the goopg-PRIVATE sidecar heap that persists a
 // relation's ANALYZE-measured size (reltuples/relpages) per database, beside
-// that database's pg_statistic heap (base/<dbOid>/9410 next to
-// base/<dbOid>/2619). PG has no such relation: upstream stores these counts
+// that database's pg_statistic heap. Its file is
+// pg_goopg_relstats/<dbOid>/9410, outside base/<dbOid> (M0149-0006b): in
+// base/ it was a relation file with no pg_class row, which PG tools and
+// recovery/t/018's orphan check report. PG has no such relation: upstream stores these counts
 // in pg_class, which goopg renders VIRTUALLY from Table.Stats, so the counts
 // had no durable home and every restart forgot them (ledger pq-P6). The
 // M0125-0029 user directive explicitly waives PG-faithfulness for this one
@@ -4339,7 +4430,7 @@ const (
 // beside goopg's existing private use of 9400. Layout:
 // executor.GoopgRelStatsColumns; writer: executor.persistStatsToPGStatistic;
 // reader: initdb.loadStatisticsFromHeapForDB.
-const GoopgRelStatsRelationId uint32 = 9410
+const GoopgRelStatsRelationId uint32 = storage.GoopgRelStatsRelOid
 
 // FirstUserOID is the first OID handed out for user-created tables.
 // 16384 is upstream's `FirstNormalObjectId` — anything below is
@@ -4576,6 +4667,7 @@ func NewInMemory() *InMemory {
 		tableACLs:          make(map[uint32]map[string]map[string]bool),
 		tableACLGrantor:    make(map[uint32]map[string]string),
 		tableACLOrder:      make(map[uint32][]string),
+		aclItems:           make(map[uint32][]aclExactItem),
 		roleACLDisplay:     make(map[string]string),
 		relACLEmptied:      make(map[uint32]bool),
 		relACLOwnerRevoked: make(map[uint32]bool),
@@ -6119,6 +6211,18 @@ func (c *InMemory) DatabaseNameByDisplayOID(oid uint32) (string, bool) {
 	return "", false
 }
 
+// DatabaseDisplayOIDByName is the reverse: a database's pg_database.oid, the
+// OID PG stores in files such as a replication slot's state. M0149-0125.
+func (c *InMemory) DatabaseDisplayOIDByName(name string) (uint32, bool) {
+	for _, n := range c.ListDatabases() {
+		if n == name {
+			oid, err := strconv.ParseUint(c.databaseDisplayOID(n), 10, 32)
+			return uint32(oid), err == nil && oid != 0
+		}
+	}
+	return 0, false
+}
+
 func (c *InMemory) databaseDisplayOID(name string) string {
 	switch name {
 	case "template1":
@@ -6176,7 +6280,11 @@ func (c *InMemory) PGStatDatabaseRows() [][]string {
 	// every row's numbackends is already 0, so no special-case is needed.
 	out = append(out, row("0", VirtualNull))
 	for _, n := range c.ListDatabases() {
-		out = append(out, row(c.databaseDisplayOID(n), n))
+		r := row(c.databaseDisplayOID(n), n)
+		// conflicts: pg_stat_get_db_conflict_all — the hot-standby recovery
+		// conflicts counted for this database (M0149-0031a).
+		r[12] = strconv.FormatInt(recoveryConflictsOf(c.DatabaseOid(n)).all(), 10)
+		out = append(out, r)
 	}
 	return out
 }
@@ -6187,12 +6295,11 @@ func (c *InMemory) PGStatDatabaseRows() [][]string {
 // leading shared-objects (datid=0) row — the upstream view has no "SELECT 0,
 // NULL UNION ALL" prefix.
 //
-// Every confl_* counter is a faithful 0. These counters only ever increment on
-// a *standby* when a query is cancelled by a hot-standby recovery conflict
-// (see PgStat_StatDBEntry.conflict_* in pgstat_database.c, bumped only from
-// pgstat_report_recovery_conflict). goopg is a primary with no recovery-
-// conflict accumulator, so — exactly like a real PG 18.3 primary — all five
-// (six with the PG16+ logical-slot column) counters read 0. datid uses the
+// The confl_* counters only ever increment on a *standby* when a backend is
+// cancelled by a hot-standby recovery conflict (PgStat_StatDBEntry.conflict_*
+// in pgstat_database.c, bumped only from pgstat_report_recovery_conflict;
+// goopg's ReportRecoveryConflict, M0149-0031a), so on a primary — exactly
+// like a real PG 18.3 primary — they read 0. datid uses the
 // same catalog.databaseDisplayOID helper as pg_stat_database so the two views
 // join to pg_database.oid byte-for-byte. See
 // docs/design/0122-0003-pg-stat-user-tables.md.
@@ -6211,7 +6318,13 @@ func (c *InMemory) PGStatDatabaseConflictsRows() [][]string {
 	}
 	out := make([][]string, 0, 4)
 	for _, n := range c.ListDatabases() {
-		out = append(out, row(c.databaseDisplayOID(n), n))
+		r := row(c.databaseDisplayOID(n), n)
+		// The standby's recovery-conflict counters (M0149-0031a).
+		cc := recoveryConflictsOf(c.DatabaseOid(n))
+		for i, v := range []int64{cc.tablespace, cc.lock, cc.snapshot, cc.bufferpin, cc.startupDeadlock, cc.logicalslot} {
+			r[2+i] = strconv.FormatInt(v, 10)
+		}
+		out = append(out, r)
 	}
 	return out
 }
@@ -6860,6 +6973,34 @@ func (c *InMemory) RoleIsMemberOf(memberOid, roleOid uint32) bool {
 	return false
 }
 
+// MemberCanSetRole is member_can_set_role (acl.c): a superuser, the role
+// itself, or a member reaching roleOid through memberships that all carry
+// the SET option (roles_is_member_of with ROLERECURSE_SETROLE). M0149-0058a.
+func (c *InMemory) MemberCanSetRole(memberOid, roleOid uint32) bool {
+	if memberOid == roleOid || c.IsSuperuser(memberOid) {
+		return true
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	seen := map[uint32]bool{memberOid: true}
+	queue := []uint32{memberOid}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for key, m := range c.roleMembers {
+			if key.MemberOID != cur || !m.SetOption || seen[key.RoleOID] {
+				continue
+			}
+			if key.RoleOID == roleOid {
+				return true
+			}
+			seen[key.RoleOID] = true
+			queue = append(queue, key.RoleOID)
+		}
+	}
+	return false
+}
+
 // IsSuperuser reports whether oid names a role with the SUPERUSER attribute:
 // the bootstrap superuser (OID 10, always superuser — see
 // BootstrapSuperuserOID) or a registered role whose RoleAttrs.Superuser is
@@ -7420,6 +7561,41 @@ func (c *InMemory) UnloggedRelFileNodes() []storage.RelFileNode {
 		out = append(out, c.IndexRelFileNode(idx))
 	}
 	return out
+}
+
+// IsUserCatalogTableRelfilenode reports whether the user table whose heap
+// file is relfilenode has user_catalog_table=true
+// (RelationIsUsedAsCatalogTable). A table's relfilenode is its OID until a
+// rewrite (TRUNCATE, VACUUM FULL, ALTER TYPE) gives it a new one, recorded
+// as RelFileNodeOID, so a table found by OID with a different relfilenode
+// does not match, and a miss falls back to matching RelFileNodeOID. It is
+// called from the heap WAL emitters, which may run while this goroutine
+// already holds the catalog lock, so it never blocks: when the lock is busy
+// it answers false. M0149-0039.
+func (c *InMemory) IsUserCatalogTableRelfilenode(relfilenode uint32) bool {
+	if !c.mu.TryRLock() {
+		return false
+	}
+	defer c.mu.RUnlock()
+	fileOf := func(t *Table) uint32 {
+		if t.RelFileNodeOID != 0 {
+			return t.RelFileNodeOID
+		}
+		return t.OID
+	}
+	for nsOid := range c.namespaces {
+		if t, ok := c.tableByOID(relfilenode, nsOid); ok && fileOf(t) == relfilenode {
+			return t.UserCatalogTable
+		}
+	}
+	for _, n := range c.namespaces {
+		for _, t := range n.tables {
+			if t.RelFileNodeOID == relfilenode {
+				return t.UserCatalogTable
+			}
+		}
+	}
+	return false
 }
 
 func (c *InMemory) LookupTableByOIDAllDBs(oid uint32) (*Table, uint32, bool) {
@@ -8214,9 +8390,9 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 			boolStr(idx.IsExclusion),         // indisexclusion
 			boolStr(idx.IsImmediate()),       // indimmediate (M0134-0161)
 			boolStr(idx.IsClustered),         // indisclustered (DU-002 slice 320)
-			"t",                              // indisvalid
+			boolStr(!idx.Invalid),            // indisvalid (M0148-0001c3a8a)
 			"f",                              // indcheckxmin
-			"t",                              // indisready
+			boolStr(!idx.NotReady),           // indisready
 			"t",                              // indislive
 			boolStr(idx.IsReplicaIdentity),   // indisreplident (DU-002 slice 306)
 			indkey,                           // indkey
@@ -8450,9 +8626,9 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 				relOwner = strconv.Itoa(int(oid))
 			}
 		}
-		relacl := c.relaclTextLocked(t.OID)
+		relacl := c.relaclTextLocked(t.OID, t.Owner)
 		if t.IsSequence {
-			relacl = c.relaclTextLockedSeq(t.OID)
+			relacl = c.relaclTextLockedSeq(t.OID, t.Owner)
 		}
 		out = append(out, []string{
 			strconv.Itoa(int(t.OID)),        // 0:  oid
@@ -8761,8 +8937,10 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 	// relation has no storage and no access method (relam=0, relfilenode=0).
 	// DU-002 slice 243.
 	ctKeys := make([]string, 0, len(c.compositeTypes))
-	for k := range c.compositeTypes {
-		ctKeys = append(ctKeys, k)
+	for k, ct := range c.compositeTypes {
+		if NamespaceDBOid(ct.DBOid) == NamespaceDBOid(dbOid) {
+			ctKeys = append(ctKeys, k)
+		}
 	}
 	sort.Strings(ctKeys)
 	for _, k := range ctKeys {
@@ -8773,7 +8951,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			"2200",                       // 2:  relnamespace (public)
 			strconv.Itoa(int(ct.OID)),    // 3:  reltype (the composite pg_type OID)
 			"0",                          // 4:  reloftype
-			"10",                         // 5:  relowner
+			strconv.Itoa(int(ct.OwnerOrDefault())), // 5:  relowner
 			"0",                          // 6:  relam (no access method)
 			"0",                          // 7:  relfilenode (no storage)
 			"0",                          // 8:  reltablespace
@@ -8957,6 +9135,10 @@ func (c *InMemory) PGStatTablesRowsForDBOid(dbOid uint32, scope StatTableScope) 
 		if UserTableTriggerStatsFunc != nil {
 			deadTup, modSince, insSince = UserTableTriggerStatsFunc(t.OID)
 		}
+		vacuumCount := "0"
+		if UserTableVacuumCountFunc != nil {
+			vacuumCount = UserTableVacuumCountFunc(t.OID)
+		}
 		N := VirtualNull
 		out = append(out, []string{
 			strconv.Itoa(int(t.OID)), // 0:  relid
@@ -8981,7 +9163,7 @@ func (c *InMemory) PGStatTablesRowsForDBOid(dbOid uint32, scope StatTableScope) 
 			N,                        // 19: last_autovacuum
 			N,                        // 20: last_analyze
 			N,                        // 21: last_autoanalyze
-			"0",                      // 22: vacuum_count
+			vacuumCount,              // 22: vacuum_count
 			"0",                      // 23: autovacuum_count
 			"0",                      // 24: analyze_count
 			"0",                      // 25: autoanalyze_count
@@ -9124,7 +9306,7 @@ func (c *InMemory) PGStatIndexesRowsForDBOid(dbOid uint32, scope StatTableScope)
 			schema,                     // 2: schemaname (parent table schema)
 			t.Name,                     // 3: relname (parent table name)
 			idx.Name,                   // 4: indexrelname
-			"0",                        // 5: idx_scan
+			indexScanCount(idx.OID),    // 5: idx_scan
 			VirtualNull,                // 6: last_idx_scan
 			"0",                        // 7: idx_tup_read
 			"0",                        // 8: idx_tup_fetch
@@ -9584,6 +9766,7 @@ func (c *InMemory) registerSystemTables() {
 			// subdbid and pg_db_role_setting follow it). Shared with
 			// PGStatDatabaseRows so pg_stat_database.datid joins to this exactly.
 			oid := c.databaseDisplayOID(n)
+			dattablespace := strconv.FormatUint(uint64(storage.DatabaseTablespace(c.DatabaseOid(n))), 10)
 			datallowconn, datistemplate := "true", "false"
 			switch n {
 			case "template1":
@@ -9652,7 +9835,7 @@ func (c *InMemory) registerSystemTables() {
 				datistemplate,  // datistemplate: true for template0/template1
 				datFrozenStr,   // datfrozenxid: cluster-wide min(relfrozenxid), bootstrap floor 2
 				"1",            // datminmxid: FirstMultiXactId bootstrap floor
-				"1663",         // dattablespace: pg_default (goopg v0 has no per-DB tablespace override)
+				dattablespace,  // dattablespace: the database's tablespace (M0149-0030a)
 				"C",            // datcollate: fresh `initdb --locale=C` bootstrap value
 				"C",            // datctype: fresh `initdb --locale=C` bootstrap value
 				"c",            // datlocprovider: 'c' = libc (bootstrap default provider)
@@ -10151,7 +10334,9 @@ func (c *InMemory) registerSystemTables() {
 		return rows
 	}
 
-	// pg_available_extensions — 0 rows is fine.
+	// pg_available_extensions: one row per extension goopg ships (PG's
+	// pg_available_extensions() lists every control file in sharedir), with
+	// installed_version from the connection's pg_extension. M0149-0039.
 	pgAvailExt := &Table{
 		Schema: "pg_catalog", Name: "pg_available_extensions", Virtual: true,
 		Columns: []Column{
@@ -10162,7 +10347,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3391,
 	}
-	pgAvailExt.VirtualRows = func() [][]string { return nil }
+	pgAvailExt.VirtualRows = func() [][]string { return c.availableExtensionRows(0) }
+	pgAvailExt.VirtualRowsForDB = c.availableExtensionRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_available_extensions"] = pgAvailExt
 
 	// pg_available_extension_versions — 0 rows is fine.
@@ -10618,6 +10804,11 @@ func (c *InMemory) registerSystemTables() {
 			tbl.Columns = append(tbl.Columns, Column{Name: col[0], Type: Type{Name: col[1]}, Ordinal: i})
 		}
 		tbl.VirtualRows = func() [][]string { return [][]string{} }
+		// VACUUM reports live progress (M0149-0033d); the other commands
+		// are not instrumented yet.
+		if name == "pg_stat_progress_vacuum" {
+			tbl.VirtualRows = func() [][]string { return commandProgressRows("VACUUM") }
+		}
 		c.ns(DefaultDBOid).tables["pg_catalog."+name] = tbl
 	}
 	mkProgressView("pg_stat_progress_vacuum", 9103, [][2]string{
@@ -13918,6 +14109,60 @@ func (c *InMemory) RenameTable(old, new parser.ObjectName, dbOid ...uint32) erro
 	return nil
 }
 
+// ErrRelationExistsInSchema is SetTableSchema's collision error.
+var ErrRelationExistsInSchema = errors.New("relation already exists in schema")
+
+// SetTableSchema moves table tbl and its indexes to schema newSchema
+// (ALTER TABLE ... SET SCHEMA, AlterTableNamespaceInternal: the relation
+// and its indexes change relnamespace together). The catalog maps are
+// re-keyed under the new qualified names; the *Table / *Index pointers are
+// kept. A relation of the same name already in newSchema is
+// ErrRelationExistsInSchema and changes nothing. M0149-0053b.
+func (c *InMemory) SetTableSchema(tbl *Table, newSchema string, dbOid ...uint32) error {
+	if tbl == nil {
+		return fmt.Errorf("SetTableSchema: nil table")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	resolved := resolveDBOid(dbOid)
+	ns := c.ns(resolved)
+	cur, oldK, exists := lookupTableKeyLocked(ns, parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name})
+	if !exists || cur != tbl {
+		return fmt.Errorf("relation %q does not exist", key(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}))
+	}
+	newK := key(parser.ObjectName{Schema: newSchema, Name: tbl.Name})
+	if newK == oldK {
+		return nil
+	}
+	if _, _, taken := lookupTableKeyLocked(ns, parser.ObjectName{Schema: newSchema, Name: tbl.Name}); taken {
+		return ErrRelationExistsInSchema
+	}
+	type move struct {
+		idx        *Index
+		oldK, newK string
+	}
+	var moves []move
+	for k, idx := range ns.byTable[tbl.OID] {
+		nk := key(parser.ObjectName{Schema: newSchema, Name: idx.Name})
+		if other, _, taken := c.lookupIndexLocked(parser.ObjectName{Schema: newSchema, Name: idx.Name}, resolved); taken && other != idx {
+			return ErrRelationExistsInSchema
+		}
+		moves = append(moves, move{idx, k, nk})
+	}
+	tbl.Schema = newSchema
+	ns.tables[newK] = tbl
+	delete(ns.tables, oldK)
+	perTable := ns.byTable[tbl.OID]
+	for _, m := range moves {
+		m.idx.Schema = newSchema
+		delete(ns.indexes, m.oldK)
+		ns.indexes[m.newK] = m.idx
+		delete(perTable, m.oldK)
+		perTable[m.newK] = m.idx
+	}
+	return nil
+}
+
 // RegisterTable re-inserts a previously-dropped table back into the catalog.
 // Used when a TEMP TABLE shadows a permanent table and is then dropped —
 // the permanent table is restored by re-registering its saved *Table. M0097-0003.
@@ -14526,6 +14771,20 @@ func (c *InMemory) CopyUserSchemas(src, dst uint32) []string {
 	}
 	sort.Slice(names, func(i, j int) bool { return from.schemas[names[i]] < from.schemas[names[j]] })
 	return names
+}
+
+// UserSchemasInDB returns the user schemas registered in dbOid's database
+// (name -> oid; bootstrap schemas excluded). A running standby's catalog
+// refresh compares it with the replayed pg_namespace heap. M0149-0032d.
+func (c *InMemory) UserSchemasInDB(dbOid uint32) map[string]uint32 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	n := c.ns(NamespaceDBOid(dbOid))
+	out := make(map[string]uint32, len(n.schemas))
+	for name, oid := range n.schemas {
+		out[name] = oid
+	}
+	return out
 }
 
 // UnregisterSchema removes a schema from dbOid's database (DefaultDBOid when
@@ -17684,7 +17943,7 @@ func (c *InMemory) PGNamespaceRowsForDBOid(dbOid uint32) [][]string {
 			strconv.Itoa(int(s.oid)), // oid
 			s.name,                   // nspname
 			strconv.Itoa(int(c.SchemaOwnerOID(s.name, db))), // nspowner (ALTER SCHEMA ... OWNER TO, DU-002 slice 440 resume point (3); defaults to bootstrap superuser)
-			c.NamespaceACLText(s.oid),                       // nspacl (NULL until a schema GRANT, slice 335)
+			c.NamespaceACLText(s.oid, c.RoleNameForOID(c.SchemaOwnerOID(s.name, db))),                       // nspacl (NULL until a schema GRANT, slice 335)
 		})
 	}
 	return out
@@ -18274,6 +18533,7 @@ func (c *InMemory) GrantTablePrivilegeAs(relOID uint32, role, priv string, withG
 		delete(c.relACLEmptied, relOID)
 		delete(c.relACLOwnerRevoked, relOID)
 	}
+	delete(c.aclItems, relOID)
 	byRole := c.tableACLs[relOID]
 	if byRole == nil {
 		byRole = make(map[string]map[string]bool)
@@ -18345,6 +18605,7 @@ func (c *InMemory) RevokeTablePrivilege(relOID uint32, role, priv string) {
 	if privs == nil {
 		return
 	}
+	delete(c.aclItems, relOID)
 	delete(privs, priv)
 	if len(privs) == 0 {
 		delete(byRole, role)
@@ -18526,6 +18787,7 @@ func (c *InMemory) MaterializeOwnerACL(relOID uint32, owner string, ownerPrivs [
 	if _, ok := byRole[owner]; ok {
 		return // owner entry already materialized; do not clobber a prior revoke
 	}
+	delete(c.aclItems, relOID)
 	privs := make(map[string]bool, len(ownerPrivs))
 	for _, p := range ownerPrivs {
 		p = strings.ToUpper(strings.TrimSpace(p))
@@ -18628,28 +18890,52 @@ func (c *InMemory) HasTablePrivilege(relOID uint32, role, priv string) bool {
 // IsOwnerACLRevoked reports whether relOID's owner has had its implicit
 // default ACL touched by an explicit REVOKE. Mirrors the inline check used by
 // MaterializeOwnerACL and relaclTextLockedFor. M0134-0069 bucket 7.
+//
+// It is also true once the owner's aclitem has been materialized (a partial
+// REVOKE from the owner leaves it holding only the remaining privileges):
+// the owner's implicit privileges are then exactly that entry. Before, only a
+// fully emptied entry counted, so after `REVOKE SELECT, INSERT ON t FROM
+// owner` the owner still had every privilege (pg_class_aclcheck never
+// special-cases the owner) — 027_nosuperuser, M0149-0057f.
 func (c *InMemory) IsOwnerACLRevoked(relOID uint32) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relACLEmptied[relOID] || c.relACLOwnerRevoked[relOID]
+	if c.relACLEmptied[relOID] || c.relACLOwnerRevoked[relOID] {
+		return true
+	}
+	_, materialized := c.tableACLs[relOID][aclOwnerRole]
+	return materialized
 }
 
 // HasOwnerPrivilege reports whether relOID's materialized owner ACL entry
 // grants priv. Equivalent to HasTablePrivilege(relOID, aclOwnerRole, priv).
 // M0134-0069 bucket 7.
+//
+// Only the owner's own aclitem and PUBLIC count. The owner entry is kept
+// under the bookkeeping key "postgres", and HasTablePrivilege's indirect step
+// (has_privs_of_role) would let that key — the bootstrap superuser — inherit
+// every other grantee's privileges, so a role GRANTed SELECT made a revoked
+// owner hold SELECT again (027_nosuperuser, M0149-0057f). Privileges the
+// actual owner reaches through its memberships are checked by the caller
+// against the owner's real role.
 func (c *InMemory) HasOwnerPrivilege(relOID uint32, priv string) bool {
-	return c.HasTablePrivilege(relOID, aclOwnerRole, priv)
+	priv = strings.ToUpper(strings.TrimSpace(priv))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	byRole := c.tableACLs[relOID]
+	for _, grantee := range [2]string{aclOwnerRole, publicPseudoRole} {
+		if _, ok := byRole[grantee][priv]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // DropTableACL forgets all privileges recorded for relOID. M0118-0008.
 func (c *InMemory) DropTableACL(relOID uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.tableACLs, relOID)
-	delete(c.tableACLGrantor, relOID)
-	delete(c.tableACLOrder, relOID)
-	delete(c.relACLEmptied, relOID)
-	delete(c.relACLOwnerRevoked, relOID)
+	c.forgetACLLocked(relOID)
 }
 
 // aclPrivLetter pairs a privilege keyword (as stored upper-cased in tableACLs)
@@ -18909,10 +19195,10 @@ const ownerForeignServerACLString = "U"
 // pg_dump's getForeignServers diffs srvacl against acldefault('S', srvowner)
 // client-side in buildACLCommands, so projecting the correct aclitem[] text is
 // sufficient for the `GRANT … ON FOREIGN SERVER …` round-trip. DU-002 slice 427.
-func (c *InMemory) ForeignServerACLText(srvOID uint32) string {
+func (c *InMemory) ForeignServerACLText(srvOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(srvOID, foreignServerACLPrivOrder, ownerForeignServerACLString, aclNoWorldDefault)
+	return c.relaclTextLockedFor(srvOID, foreignServerACLPrivOrder, ownerForeignServerACLString, aclNoWorldDefault, owner...)
 }
 
 // foreignDataWrapperACLPrivOrder lists the foreign-data-wrapper
@@ -18943,10 +19229,10 @@ const ownerForeignDataWrapperACLString = "U"
 // acldefault('F', fdwowner) client-side in buildACLCommands, so projecting
 // the correct aclitem[] text is sufficient for the `GRANT … ON FOREIGN DATA
 // WRAPPER …` round-trip. DU-002 slice 428.
-func (c *InMemory) ForeignDataWrapperACLText(fdwOID uint32) string {
+func (c *InMemory) ForeignDataWrapperACLText(fdwOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(fdwOID, foreignDataWrapperACLPrivOrder, ownerForeignDataWrapperACLString, aclNoWorldDefault)
+	return c.relaclTextLockedFor(fdwOID, foreignDataWrapperACLPrivOrder, ownerForeignDataWrapperACLString, aclNoWorldDefault, owner...)
 }
 
 // databaseACLPrivOrder lists the database (pg_database) privileges in
@@ -19027,8 +19313,8 @@ var attrACLPrivOrder = []aclPrivLetter{
 // client-side in buildACLCommands (src/bin/pg_dump/dumputils.c) — no
 // server-side aclexplode/aclitemout is involved — so projecting the correct
 // text is sufficient for the round-trip.
-func (c *InMemory) relaclTextLocked(relOID uint32) string {
-	return c.relaclTextLockedFor(relOID, tableACLPrivOrder, ownerTableACLString, aclNoWorldDefault)
+func (c *InMemory) relaclTextLocked(relOID uint32, owner ...string) string {
+	return c.relaclTextLockedFor(relOID, tableACLPrivOrder, ownerTableACLString, aclNoWorldDefault, owner...)
 }
 
 // RelaclText renders the materialized pg_class.relacl text for the table
@@ -19036,27 +19322,27 @@ func (c *InMemory) relaclTextLocked(relOID uint32) string {
 // away. Exported for callers outside the virtual pg_class row builder (which
 // calls relaclTextLocked directly while already holding c.mu), such as tests
 // that need to inspect relacl without executing a full pg_class SELECT.
-func (c *InMemory) RelaclText(relOID uint32) string {
+func (c *InMemory) RelaclText(relOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLocked(relOID)
+	return c.relaclTextLocked(relOID, owner...)
 }
 
 // SequenceRelaclText is RelaclText for a sequence (relkind 'S'), rendered with
 // the sequence privilege order and owner default (relaclTextLockedSeq). Used by
 // the pg_class heap row builder (M0149-0001g slice 12).
-func (c *InMemory) SequenceRelaclText(relOID uint32) string {
+func (c *InMemory) SequenceRelaclText(relOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedSeq(relOID)
+	return c.relaclTextLockedSeq(relOID, owner...)
 }
 
 // relaclTextLockedSeq is relaclTextLocked for a sequence (relkind 'S'): it
 // renders with the sequence privilege order (USAGE/SELECT/UPDATE) and the
 // sequence owner-default string "rwU", which is what pg_dump diffs against via
 // acldefault('s', owner). DU-002 slice 333. Caller must hold c.mu.
-func (c *InMemory) relaclTextLockedSeq(relOID uint32) string {
-	return c.relaclTextLockedFor(relOID, sequenceACLPrivOrder, ownerSequenceACLString, aclNoWorldDefault)
+func (c *InMemory) relaclTextLockedSeq(relOID uint32, owner ...string) string {
+	return c.relaclTextLockedFor(relOID, sequenceACLPrivOrder, ownerSequenceACLString, aclNoWorldDefault, owner...)
 }
 
 // NamespaceACLText renders the materialized pg_namespace.nspacl text for the
@@ -19066,10 +19352,10 @@ func (c *InMemory) relaclTextLockedSeq(relOID uint32) string {
 // and pg_dump diffs nspacl against acldefault('n', owner) client-side in
 // buildACLCommands, so projecting the correct aclitem[] text is sufficient for
 // the `GRANT … ON SCHEMA …` round-trip. DU-002 slice 335.
-func (c *InMemory) NamespaceACLText(schemaOID uint32) string {
+func (c *InMemory) NamespaceACLText(schemaOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(schemaOID, schemaACLPrivOrder, ownerSchemaACLString, aclNoWorldDefault)
+	return c.relaclTextLockedFor(schemaOID, schemaACLPrivOrder, ownerSchemaACLString, aclNoWorldDefault, owner...)
 }
 
 // ProcACLText renders the materialized pg_proc.proacl text for the routine
@@ -19083,10 +19369,10 @@ func (c *InMemory) NamespaceACLText(schemaOID uint32) string {
 // against acldefault('f', proowner) client-side in buildACLCommands, so
 // projecting the correct aclitem[] text is sufficient for the
 // `GRANT … ON FUNCTION …` round-trip. DU-002 slice 345.
-func (c *InMemory) ProcACLText(procOID uint32) string {
+func (c *InMemory) ProcACLText(procOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(procOID, functionACLPrivOrder, ownerFunctionACLString, aclHasWorldDefault)
+	return c.relaclTextLockedFor(procOID, functionACLPrivOrder, ownerFunctionACLString, aclHasWorldDefault, owner...)
 }
 
 // TypeACLText renders the materialized pg_type.typacl text for the type/domain
@@ -19102,10 +19388,10 @@ func (c *InMemory) ProcACLText(procOID uint32) string {
 // correct aclitem[] text is the renderer half of the `GRANT … ON TYPE …`
 // round-trip; the GRANT path must additionally re-sync this text into the
 // heap-backed pg_type row (M0119-0004-ACLHEAP, see design 0119-0004).
-func (c *InMemory) TypeACLText(typeOID uint32) string {
+func (c *InMemory) TypeACLText(typeOID uint32, owner ...string) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(typeOID, typeACLPrivOrder, ownerTypeACLString, aclHasWorldDefault)
+	return c.relaclTextLockedFor(typeOID, typeACLPrivOrder, ownerTypeACLString, aclHasWorldDefault, owner...)
 }
 
 // AttrACLText renders the materialized pg_attribute.attacl text for the column
@@ -19190,8 +19476,20 @@ func (c *InMemory) AttrACLText(relOID uint32, attNum int16) string {
 // renders the materialized aclitem[] for relOID using the given privilege order
 // and owner-default privilege-letter string. Caller must hold c.mu.
 func (c *InMemory) relaclTextLockedFor(relOID uint32, privOrder []aclPrivLetter, ownerString string,
-	worldDefault aclWorldDefault) string {
+	worldDefault aclWorldDefault, ownerRole ...string) string {
 	byRole := c.tableACLs[relOID]
+	// The owner's name: the store keeps the owner's own entry and its grants
+	// under the key "postgres", whoever the owner is. M0146-0161.
+	ownerName, ownerNamed := c.aclOwnerDisplay[relOID]
+	if len(ownerRole) > 0 && ownerRole[0] != "" {
+		ownerName, ownerNamed = ownerRole[0], true
+	}
+	if items, ok := c.aclItems[relOID]; ok {
+		if !ownerNamed {
+			ownerName = aclOwnerRole
+		}
+		return renderExactACL(items, ownerName, privOrder)
+	}
 	if len(byRole) == 0 {
 		if c.relACLEmptied[relOID] || c.relACLOwnerRevoked[relOID] {
 			// Owner revoked all of its implicit default privileges
@@ -19250,8 +19548,8 @@ func (c *InMemory) relaclTextLockedFor(relOID uint32, privOrder []aclPrivLetter,
 			ownerLetters = renderACLLetters(ownerPrivs, privOrder)
 		}
 		owner := aclOwnerRole
-		if o, ok := c.aclOwnerDisplay[relOID]; ok {
-			owner = o
+		if ownerNamed {
+			owner = aclQuoteName(ownerName)
 		}
 		items = append(items, owner+"="+ownerLetters+"/"+owner)
 	}
@@ -19327,8 +19625,8 @@ func (c *InMemory) relaclTextLockedFor(relOID uint32, privOrder []aclPrivLetter,
 		if g, ok := c.tableACLGrantor[relOID][role]; ok && g != "" {
 			grantor = g
 		}
-		if o, ok := c.aclOwnerDisplay[relOID]; ok && grantor == aclOwnerRole {
-			grantor = o
+		if ownerNamed && grantor == aclOwnerRole {
+			grantor = ownerName
 		}
 		if disp, ok := c.roleACLDisplay[grantor]; ok {
 			grantor = disp
@@ -20601,7 +20899,7 @@ func (c *InMemory) PGForeignDataWrapperRowsForDBOid(dbOid uint32) [][]string {
 			strconv.FormatUint(uint64(owner), 10),          // fdwowner
 			strconv.FormatUint(uint64(f.HandlerOID), 10),   // fdwhandler
 			strconv.FormatUint(uint64(f.ValidatorOID), 10), // fdwvalidator
-			c.ForeignDataWrapperACLText(f.OID),             // fdwacl
+			c.ForeignDataWrapperACLText(f.OID, c.RoleNameForOID(owner)), // fdwacl
 			optionsArrayLiteral(f.Options),                 // fdwoptions text[] ("{name=value,…}" or "" for NULL)
 		})
 	}
@@ -20634,7 +20932,7 @@ func (c *InMemory) PGForeignServerRowsForDBOid(dbOid uint32) [][]string {
 			strconv.FormatUint(uint64(c.ForeignDataWrapperOID(s.FdwName, s.DBOid)), 10), // srvfdw
 			s.Type,                         // srvtype ("" → NULL, TYPE clause omitted)
 			s.Version,                      // srvversion ("" → NULL, VERSION clause omitted)
-			c.ForeignServerACLText(s.OID),  // srvacl (NULL until a GRANT, DU-002 slice 427)
+			c.ForeignServerACLText(s.OID, c.RoleNameForOID(owner)), // srvacl (NULL until a GRANT, DU-002 slice 427)
 			optionsArrayLiteral(s.Options), // srvoptions text[] ("{name=value,…}" or "" for NULL)
 		})
 	}
@@ -22993,6 +23291,7 @@ func (c *InMemory) DropTable(name parser.ObjectName, dbOid ...uint32) error {
 	delete(ns.tables, k)
 	delete(c.tableACLs, tbl.OID) // forget any granted privileges (M0118-0008)
 	delete(c.tableACLOrder, tbl.OID)
+	delete(c.aclItems, tbl.OID)
 	return nil
 }
 
@@ -23026,6 +23325,7 @@ func (c *InMemory) DropSessionTempObjects(owner string) int {
 		delete(c.ns(DefaultDBOid).tables, k)
 		delete(c.tableACLs, tbl.OID)
 		delete(c.tableACLOrder, tbl.OID)
+		delete(c.aclItems, tbl.OID)
 	}
 	return len(victims)
 }
@@ -23690,6 +23990,21 @@ func (c *InMemory) IndexRelFileNode(index *Index) storage.RelFileNode {
 	return storage.RelFileNode{TblOid: index.Tablespace, DBOid: dbOid, RelOid: index.OID, Fork: storage.MainFork}
 }
 
+// UserRelations returns every user relation of one database: tables, views,
+// materialized views, foreign tables and sequences. M0146-0161a.
+func (c *InMemory) UserRelations(dbOid uint32) []*Table {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	ns := c.ns(dbOid)
+	var out []*Table
+	for _, t := range ns.tables {
+		if t.OID >= FirstUserOID {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // AllTables returns deep copies of every non-virtual user table
 // in the catalog, in OID order. Used by the M0008 logical-decoding
 // snapshot builder to freeze the schema as it stood at slot
@@ -23832,6 +24147,23 @@ func (c *InMemory) TableACLChangeXID(oid uint32) storage.TransactionID {
 	c.tableACLChangeXIDMu.Lock()
 	defer c.tableACLChangeXIDMu.Unlock()
 	return storage.TransactionID(c.tableACLChangeXID[oid])
+}
+
+// ClaimACLChange makes xid the writer of object oid's ACL and returns 0, or,
+// when running says the last writer is another transaction still in progress,
+// returns that one's XID. PG's lock here is the catalog tuple's xmax.
+// M0146-0161a.
+func (c *InMemory) ClaimACLChange(oid, xid uint32, running func(xid uint32) bool) uint32 {
+	c.tableACLChangeXIDMu.Lock()
+	defer c.tableACLChangeXIDMu.Unlock()
+	if prev := c.aclWriterXID[oid]; prev != 0 && prev != xid && running(prev) {
+		return prev
+	}
+	if c.aclWriterXID == nil {
+		c.aclWriterXID = make(map[uint32]uint32)
+	}
+	c.aclWriterXID[oid] = xid
+	return 0
 }
 
 // SetTablePendingDropXID records xid as the in-flight transaction that issued a
@@ -24611,6 +24943,32 @@ func (c *InMemory) RegisterCompositeTypeWithFields(name string, fields []Composi
 	return ct
 }
 
+// ReplaceCompositeTypes makes cts the composite types of database dbOid. The
+// startup reload and a running standby's catalog refresh call it with what the
+// catalogs hold, so a type renamed or dropped on the primary goes away. P0-E26.
+func (c *InMemory) ReplaceCompositeTypes(dbOid uint32, cts []*CompositeType) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, ct := range c.compositeTypes {
+		if ct.DBOid == dbOid {
+			delete(c.compositeTypes, k)
+			delete(c.compositeTypeNames, k)
+			delete(c.compositeTypeFields, k)
+		}
+	}
+	for _, ct := range cts {
+		ct.DBOid = dbOid
+		ct.Name = strings.ToLower(ct.Name)
+		k := compositeKey(dbOid, ct.Name)
+		c.compositeTypes[k] = ct
+		c.compositeTypeNames[k] = true
+		c.compositeTypeFields[k] = ct.Fields
+		c.advanceNextOIDLocked(ct.OID)
+		c.advanceNextOIDLocked(ct.ArrayOID)
+		c.advanceNextOIDLocked(ct.RelOID)
+	}
+}
+
 // AllCompositeTypes returns a snapshot of every registered composite type
 // (every database), in no particular order. M0148-0001j2: DROP TYPE's
 // dependency walk reaches composite-type attributes through it.
@@ -25281,12 +25639,12 @@ func (c *InMemory) lookupRangeTypeByNameLocked(lowerName string) *RangeType {
 // keyed by the range name only, so this is a linear scan — mirrors the other
 // ByOID-style lookups below, which scan the same small map. M0110-0001 DU-002
 // slice 429 follow-up.
-func (c *InMemory) LookupRangeTypeByMultirangeName(name string) (*RangeType, bool) {
+func (c *InMemory) LookupRangeTypeByMultirangeName(name string, dbOid ...uint32) (*RangeType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	lower := strings.ToLower(name)
 	for _, rt := range c.rangeTypes {
-		if rt.MultirangeName == lower {
+		if rt.MultirangeName == lower && (len(dbOid) == 0 || rt.DBOid == dbOid[0]) {
 			return rt, true
 		}
 	}
@@ -26505,6 +26863,11 @@ type SearchPathCatalog struct {
 	// database instead of always DefaultDBOid. Design 0122-0018 (M0122-0007
 	// slice 4c).
 	DBOid uint32
+	// OnTempAccess, when set, is called each time LookupTable resolves a
+	// temporary relation: the transaction has operated on a temporary object
+	// (relation.c relation_open sets XACT_FLAGS_ACCESSEDTEMPNAMESPACE), so it
+	// cannot be prepared. AI-20261209-094030-008.
+	OnTempAccess func()
 }
 
 // WithSearchPath returns a SearchPathCatalog that falls back to the schemas
@@ -26642,6 +27005,14 @@ func (c *SearchPathCatalog) UnregisterSchema(name string, dbOid ...uint32) {
 // public.t (M0146-0155: a function's SET search_path depends on it). A name
 // found in no listed schema keeps the bare answer, as before.
 func (c *SearchPathCatalog) LookupTable(name parser.ObjectName, dbOid ...uint32) (*Table, bool) {
+	tbl, ok := c.lookupTable(name, dbOid...)
+	if ok && tbl != nil && tbl.Temp && c.OnTempAccess != nil {
+		c.OnTempAccess()
+	}
+	return tbl, ok
+}
+
+func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32) (*Table, bool) {
 	dbOid = c.effectiveDBOid(dbOid)
 	tbl, ok := c.Catalog.LookupTable(name, dbOid...)
 	if name.Schema != "" || c.GetSchemas == nil {

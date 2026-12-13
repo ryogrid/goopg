@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -371,39 +374,32 @@ func TestRemoveOldSegmentsWithEstimateHonoursDistanceAndMax(t *testing.T) {
 	}
 }
 
-// TestSlotsInvalidateLagging covers the per-checkpoint pruning
-// decision: only slots whose lag exceeds the bound flip; the rest
-// keep pinning WAL.
-func TestSlotsInvalidateLagging(t *testing.T) {
+// TestSlotsInvalidateWALRemoved covers InvalidateObsoleteReplicationSlots
+// with RS_INVAL_WAL_REMOVED: every valid slot whose restart_lsn is before the
+// oldest kept position is invalidated, loses its restart_lsn, and keeps
+// both through a restart. M0149-0078b.
+func TestSlotsInvalidateWALRemoved(t *testing.T) {
 	dir := t.TempDir()
 	s, err := OpenSlots(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create("near", SlotPhysical, 100); err != nil {
-		t.Fatal(err)
+	for name, at := range map[string]uint64{"near": 100, "far": 10, "kept": 200, "unreserved": 0} {
+		if _, err := s.Create(name, SlotPhysical, at); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := s.Create("far", SlotPhysical, 10); err != nil {
-		t.Fatal(err)
-	}
-	// currentLSN = 200. Bound = 50.
-	// near: lag = 200 - 100 = 100 > 50 → invalidate.
-	// far:  lag = 200 - 10  = 190 > 50 → invalidate.
-	invalidated, err := s.InvalidateLagging(200, 50)
+	invalidated, err := s.InvalidateWALRemoved(101)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !equalStringSlices(invalidated, []string{"far", "near"}) {
-		t.Fatalf("invalidated = %v, want [far near]", invalidated)
+	want := []InvalidatedSlot{{Name: "far", RestartLSN: 10}, {Name: "near", RestartLSN: 100}}
+	if !reflect.DeepEqual(invalidated, want) {
+		t.Fatalf("invalidated = %v, want %v (each with the restart_lsn it had)", invalidated, want)
 	}
-
-	// MinRestartLSN now ignores both slots → returns 0 (unbounded
-	// retention from the slot side).
-	if got := s.MinRestartLSN(); got != 0 {
-		t.Fatalf("MinRestartLSN after invalidation = %d, want 0", got)
+	if got := s.MinRestartLSN(); got != 200 {
+		t.Fatalf("MinRestartLSN after invalidation = %d, want 200 (kept)", got)
 	}
-
-	// Persistence: invalidated bit must round-trip through OpenSlots.
 	s2, err := OpenSlots(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -413,61 +409,89 @@ func TestSlotsInvalidateLagging(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !got.Invalidated {
-			t.Fatalf("slot %q not invalidated after reload", name)
+		if !got.Invalidated || got.RestartLSN != 0 {
+			t.Fatalf("slot %q after reload: invalidated %v restart_lsn %d, want true and 0", name, got.Invalidated, got.RestartLSN)
 		}
+	}
+	for _, name := range []string{"kept", "unreserved"} {
+		if got, _ := s2.Get(name); got.Invalidated {
+			t.Fatalf("slot %q invalidated", name)
+		}
+	}
+	// A slot exactly at the oldest kept position stays (restart_lsn <
+	// oldestLSN, slot.c).
+	if inv, err := s.InvalidateWALRemoved(200); err != nil || len(inv) != 0 {
+		t.Fatalf("at the boundary: %v, %v; want none", inv, err)
 	}
 }
 
-// TestSlotsInvalidateLaggingHonoursBoundary confirms the lag
-// comparison is strict: a slot whose lag exactly equals the bound is
-// preserved (matches upstream's `> max_slot_wal_keep_size` check, not
-// `>=`).
-func TestSlotsInvalidateLaggingHonoursBoundary(t *testing.T) {
-	s, err := OpenSlots(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Create("borderline", SlotPhysical, 100); err != nil {
-		t.Fatal(err)
-	}
-	// lag = 50, bound = 50 → keep.
-	invalidated, err := s.InvalidateLagging(150, 50)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(invalidated) != 0 {
-		t.Fatalf("invalidated = %v, want none (lag exactly equals bound)", invalidated)
-	}
-	// lag = 51 → flip.
-	invalidated, err = s.InvalidateLagging(151, 50)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !equalStringSlices(invalidated, []string{"borderline"}) {
-		t.Fatalf("invalidated = %v, want [borderline]", invalidated)
-	}
-}
-
-// TestSlotsInvalidateLaggingDisabled confirms the
-// max_slot_wal_keep_size = -1 sentinel really does disable
-// invalidation: a slot lagged by an absurd amount stays alive.
-func TestSlotsInvalidateLaggingDisabled(t *testing.T) {
-	s, err := OpenSlots(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Create("ancient", SlotPhysical, 1); err != nil {
-		t.Fatal(err)
-	}
-	for _, bound := range []int64{0, -1, -1024} {
-		invalidated, err := s.InvalidateLagging(1<<30, bound)
-		if err != nil {
-			t.Fatalf("bound=%d: %v", bound, err)
-		}
-		if len(invalidated) != 0 {
-			t.Fatalf("bound=%d: invalidated=%v, want none", bound, invalidated)
-		}
+// TestRetainInvalidatesByWholeSegments: the slot limit counts whole segments
+// from the slot's segment (KeepLogSeg), not bytes. A slot exactly
+// max_slot_wal_keep_size segments behind stays even when its byte lag is a
+// little more (019 assertion 9); one more segment invalidates it; and
+// wal_keep_size keeps it valid as well. No limit invalidates nothing.
+// M0149-0078b.
+func TestRetainInvalidatesByWholeSegments(t *testing.T) {
+	const segSize = retentionTestSegSize
+	for _, tc := range []struct {
+		name              string
+		segsBehind        uint64
+		limitSegs, keepMB int64
+		want              bool
+	}{
+		{"at the limit", 3, 3, 0, false},
+		{"one segment past", 4, 3, 0, true},
+		{"past the limit, kept by wal_keep_size", 4, 3, 1, false},
+		{"no limit", 4, 0, 0, false},
+		{"unlimited sentinel", 4, -1, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			walDir := filepath.Join(t.TempDir(), "pg_wal")
+			w, err := NewWriter(Config{WALDir: walDir, SegmentSize: segSize})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			appendThroughSegment(t, w, segSize, 6)
+			slots, err := OpenSlots(filepath.Dir(walDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 6 is the write position's segment; the slot starts 10 bytes
+			// into its segment, so the byte lag is over the limit.
+			at := (6-tc.segsBehind)*uint64(segSize) + 10
+			if _, err := slots.Create("s", SlotPhysical, at); err != nil {
+				t.Fatal(err)
+			}
+			if lag := w.WrittenLSN() - at; tc.name == "at the limit" && lag <= uint64(tc.limitSegs*segSize) {
+				t.Fatalf("set-up: byte lag %d is not past the limit", lag)
+			}
+			var logBuf bytes.Buffer
+			r := &SlotAwareRetainer{Writer: w, Slots: slots, MaxSlotKeepBytes: tc.limitSegs * segSize, KeepMB: tc.keepMB,
+				Logger: slog.New(slog.NewTextHandler(&logBuf, nil))}
+			if err := r.Retain(w.WrittenLSN()); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := slots.Get("s"); got.Invalidated != tc.want {
+				t.Fatalf("invalidated = %v, want %v", got.Invalidated, tc.want)
+			}
+			// ReportSlotInvalidation: LOG, the bytes behind the first kept
+			// byte (the start of segment 6-limit), and the hint. M0149-0078h.
+			logged := strings.Contains(logBuf.String(), `msg="invalidating obsolete replication slot \"s\""`)
+			if logged != tc.want {
+				t.Fatalf("invalidation logged = %v, want %v; log:\n%s", logged, tc.want, logBuf.String())
+			}
+			if tc.want {
+				oldest := uint64(6-tc.limitSegs) * uint64(segSize)
+				detail := fmt.Sprintf(`detail="The slot's restart_lsn 0/%X exceeds the limit by %d bytes."`, at, oldest-at)
+				hint := `hint="You might need to increase \"max_slot_wal_keep_size\"."`
+				for _, want := range []string{"level=INFO", detail, hint} {
+					if !strings.Contains(logBuf.String(), want) {
+						t.Fatalf("log lacks %s:\n%s", want, logBuf.String())
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -698,4 +722,25 @@ func equalStringSlices(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// TestLogSlotInvalidationText: ReportSlotInvalidation's DETAIL uses
+// LSN_FORMAT_ARGS (high and low halves, upper-case hex, no padding) and
+// ngettext's singular for one byte. M0149-0078h.
+func TestLogSlotInvalidationText(t *testing.T) {
+	for _, tc := range []struct {
+		restart, oldest uint64
+		detail          string
+	}{
+		{0x1_0000_00A0, 0x1_0000_00A1, "The slot's restart_lsn 1/A0 exceeds the limit by 1 byte."},
+		{0x3F0000, 0x500000, "The slot's restart_lsn 0/3F0000 exceeds the limit by 1114112 bytes."},
+	} {
+		var buf bytes.Buffer
+		logSlotInvalidation(slog.New(slog.NewTextHandler(&buf, nil)), InvalidatedSlot{Name: "rep1", RestartLSN: tc.restart}, tc.oldest)
+		for _, want := range []string{`msg="invalidating obsolete replication slot \"rep1\""`, `detail="` + tc.detail + `"`} {
+			if !strings.Contains(buf.String(), want) {
+				t.Errorf("log lacks %s:\n%s", want, buf.String())
+			}
+		}
+	}
 }

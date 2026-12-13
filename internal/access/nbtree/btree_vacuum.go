@@ -85,62 +85,85 @@ func (bt *BTree) VacuumIndexPages(deadTIDs []storage.ItemPointer) (int, error) {
 			firstKey = append([]byte(nil), items[0].key...)
 		}
 
-		// M0130-S11.5c: PG's xl_btree_vacuum names the doomed items by OFFSET
-		// NUMBER, which is only possible while the item list maps one-to-one
-		// onto line pointers. A posting list expands into several items here
-		// and its survivors are re-marshalled individually below, so the
-		// rewrite changes the page's item count in a way offset numbers cannot
-		// describe — in that case collect nothing and let the encoder log a
-		// full-page image. The pre-vacuum page goes to the encoder as well: it
-		// verifies that replaying these offsets reproduces the page written
-		// here (see btree.CheckVacuumDelete) rather than trusting this loop.
+		// M0149-0033f: decide per LINE POINTER, as upstream btvacuumpage does,
+		// and change the page in place with exactly the redo a standby runs
+		// (ReplayDeletePage: btree_xlog_updates + PageIndexMultiDelete):
+		//
+		//   - an item whose every heap TID is dead (or that carries LP_DEAD)
+		//     is deleted by offset number;
+		//   - a posting list with only SOME dead TIDs is shrunk in place over
+		//     its survivors (_bt_update_posting) — an xl_btree_update.
+		//
+		// The old rewrite re-marshalled a partly-dead posting list's survivors
+		// as separate tuples. They take far more room than the posting list, so
+		// a leaf could overflow halfway through the refill: PageAddItemRaw
+		// failed, the half-refilled page stayed in the buffer with no WAL record,
+		// and the error was swallowed by the caller — lost index entries on the
+		// primary and, on a PG standby, a later xl_btree_vacuum whose offsets
+		// matched nothing ("incorrect index offsets supplied").
 		lineCount, err := PGDataItemCount(slot.Page())
 		if err != nil {
 			bt.unpinW(slot)
 			return totalRemoved, err
 		}
-		byOffset := lineCount == len(items)
-		var prePage storage.Page
 		var deletedOffs []uint16
-		if byOffset {
-			prePage = make(storage.Page, storage.BlockSize)
-			copy(prePage, slot.Page())
-		}
-
-		var kept []item
-		for i, it := range items {
-			if itemDead[i] || deadSet[tidKey(it.ptr)] {
-				totalRemoved++
-				if byOffset {
-					deletedOffs = append(deletedOffs, pgPhysOffnum(slot.Page(), i))
+		var updates []PostingUpdate
+		j := 0 // cursor into items (postings arrive expanded, in order)
+		for s := uint16(1); s <= uint16(lineCount); s++ {
+			raw, rerr := pgGetItemRawAllowDeadNoCopy(slot.Page(), s)
+			if rerr != nil {
+				bt.unpinW(slot)
+				return totalRemoved, rerr
+			}
+			n := 1
+			if isPostingRaw(raw) {
+				if _, n, rerr = postingBounds(raw); rerr != nil {
+					bt.unpinW(slot)
+					return totalRemoved, rerr
 				}
-			} else {
-				kept = append(kept, it)
+			}
+			if j+n > len(items) {
+				bt.unpinW(slot)
+				return totalRemoved, fmt.Errorf("btree vacuum: block %d item %d: %d TIDs past the page's %d", cur, s, n, len(items))
+			}
+			var delTIDs []uint16
+			for k := 0; k < n; k++ {
+				if itemDead[j+k] || deadSet[tidKey(items[j+k].ptr)] {
+					delTIDs = append(delTIDs, uint16(k))
+				}
+			}
+			j += n
+			switch {
+			case len(delTIDs) == n:
+				deletedOffs = append(deletedOffs, pgDataSlot(slot.Page(), s))
+				totalRemoved += n
+			case len(delTIDs) > 0:
+				updates = append(updates, PostingUpdate{Offset: pgDataSlot(slot.Page(), s), DeleteTIDs: delTIDs})
+				totalRemoved += len(delTIDs)
 			}
 		}
 
 		next := op.Next
 
 		var justEmptied *emptyLeafInfo
-		if len(kept) < len(items) {
-			resetPageItems(slot.Page())
-			for _, it := range kept {
-				raw := bt.format().marshal(it)
-				if _, err := storage.PageAddItemRaw(slot.Page(), raw); err != nil {
-					bt.unpinW(slot)
-					return totalRemoved, err
-				}
+		if len(deletedOffs)+len(updates) > 0 {
+			prePage := make(storage.Page, storage.BlockSize)
+			copy(prePage, slot.Page())
+			if err := ReplayDeletePage(slot.Page(), deletedOffs, updates); err != nil {
+				bt.unpinW(slot)
+				return totalRemoved, err
 			}
-			if len(kept) == 0 {
+			if len(deletedOffs) == lineCount {
 				// M0055-0005-followup-two-phase-del: PHASE 1 mark.
 				// Set BOTH BTDeleted (existing flag, used by
 				// readers / callers as the "this page has been
 				// vacuumed empty" signal) AND BTHalfDead — the
-				// new two-phase marker that says "PHASE 1 has
+				// two-phase marker that says "PHASE 1 has
 				// committed to disk; PHASE 2 unlink remains".
 				// Crash-replay restores the half-dead state so
 				// a subsequent vacuum or descent picks up where
 				// we left off.
+				op = readOpaque(slot.Page())
 				op.Flags |= BTDeleted | BTHalfDead
 				writeOpaque(slot.Page(), op)
 				justEmptied = &emptyLeafInfo{
@@ -150,27 +173,15 @@ func (bt *BTree) VacuumIndexPages(deadTIDs []storage.ItemPointer) (int, error) {
 					next:     op.Next,
 				}
 			}
-			// M0079-0002: emit a logical btree-vacuum record
-			// carrying the kept-items projection + post-vacuum
-			// opaque flags instead of the prior FPI path. Falls
-			// back to FPI via `markDirtyWithPageRecord` when no
-			// hook is wired (test harnesses without a WAL
-			// writer).
-			// O-C3-5: the rewrite dropped every dead-marked item, so the
-			// garbage hint clears unconditionally (stale-set is harmless
-			// but pointless to persist through a logged rewrite).
-			if opAfter := readOpaque(slot.Page()); opAfter.HasGarbage() {
-				opAfter.Flags &^= BTHasGarbage
-				writeOpaque(slot.Page(), opAfter)
-			}
 			if logVac := bt.pool.LogBtreeVacuum(); logVac != nil {
 				// M0130-S11.5c: hand the encoder both pages plus the deleted
-				// offsets; it picks the incremental xl_btree_vacuum form when
-				// they reproduce this page and a full-page image when they do
-				// not (posting lists above, or the page that just went empty —
-				// its BTDeleted|BTHalfDead stamp is no part of any vacuum redo).
+				// offsets and posting updates; it logs the incremental
+				// xl_btree_vacuum when they reproduce this page and a
+				// full-page image when they do not (the page that just went
+				// empty — its BTDeleted|BTHalfDead stamp is no part of any
+				// vacuum redo).
 				if err := bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-					return logVac(bt.rel, cur, prePage, slot.Page(), deletedOffs)
+					return logVac(bt.rel, cur, prePage, slot.Page(), deletedOffs, updates)
 				}); err != nil {
 					bt.unpinW(slot)
 					return totalRemoved, err

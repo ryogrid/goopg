@@ -168,6 +168,21 @@ type indexProbeKeyPart struct {
 // they resolve to desc == nil and keep the blob path whole, which is the same
 // per-index dual-format property B2-c-ii asserted for the upper bound.
 func (ctx *Context) indexProbeKey(idx *catalog.Index, parts []indexProbeKeyPart) ([]byte, *ExecError) {
+	// A probe value for an ARRAY key column that is still the literal's text
+	// ('{1, 2, 3}' from `WHERE a = '{1, 2, 3}'`) is array_in'd first, as the
+	// unknown literal is coerced to the column's type in PG; the stored keys
+	// were built from canonical array text, so the raw spelling never
+	// matched and UPDATE / DELETE by an int[] key changed nothing
+	// (subscription/t/002_types.pl, M0149-0046k).
+	for i := range parts {
+		if p := parts[i]; p.col != nil && p.col.Type.IsArray && p.val.Kind == KindString {
+			if norm, err := evalCast(p.val, p.col.Type.Name+"[]", p.pos, ctx); err == nil {
+				parts[i].val = norm
+			} else if ee, ok := err.(*ExecError); ok {
+				return nil, ee
+			}
+		}
+	}
 	desc := ctx.pgIndexKeyDesc(idx)
 	if desc == nil {
 		var probe []byte
@@ -282,7 +297,20 @@ func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row R
 	if keepNull {
 		project = indexRowKeyValuesKeepNull
 	}
-	keyCols, vals, ok := project(idx, cols, row, ctx.Catalog)
+	var keyCols []*catalog.Column
+	var vals []Datum
+	var ok bool
+	if indexHasExprKey(idx) {
+		// Expression keys are evaluated over the row (FormIndexDatum);
+		// M0148-0001c3a8.
+		var err error
+		keyCols, vals, ok, err = ctx.indexRowKeyValuesWithExprs(idx, cols, row, keepNull)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		keyCols, vals, ok = project(idx, cols, row, ctx.Catalog)
+	}
 	if !ok {
 		return nil, nil
 	}
@@ -351,6 +379,36 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 	}
 	vals := make([]Datum, len(keyCols))
 	for i, col := range keyCols {
+		if i < len(idx.Columns) && idx.Columns[i] == "" {
+			// An expression key (expression_index_tuple_keys): evaluate it
+			// over the row, as FormIndexDatum does (M0148-0001c3a8).
+			var e optimizer.Expr
+			if i < len(keyExprs) {
+				e = keyExprs[i]
+			}
+			if e == nil {
+				_, e, _ = pgIndexExprKey(idx, i)
+			}
+			if e == nil {
+				return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
+					"indexBuildEntryKey: index %q: expression key %d cannot be resolved", idx.Name, i+1)}
+			}
+			v, evErr := evalExpr(e, row, ctx)
+			if evErr != nil {
+				if ee, ok := evErr.(*ExecError); ok {
+					return nil, false, ee
+				}
+				return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: evErr.Error()}
+			}
+			if v.IsNull() {
+				if !catalog.NullKeyedIndexEntries() {
+					return nil, true, nil
+				}
+				hasNullKey = true
+			}
+			vals[i] = v
+			continue
+		}
 		// The build's own column list and the descriptor's must be the same
 		// columns in the same order, or the key would describe a different
 		// index than the tree it is inserted into.
@@ -458,6 +516,20 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 	}
 	vals := make([]Datum, len(keyCols))
 	for i, ord := range oc.ArbiterColumns {
+		if ord == -1 && i < len(oc.ArbiterExprs) && oc.ArbiterExprs[i] != nil &&
+			i < len(idx.Columns) && idx.Columns[i] == "" && keyCols[i] != nil {
+			// An expression arbiter attribute of a tuple-format expression
+			// index (expression_index_tuple_keys, M0148-0001c3a8).
+			v, evErr := evalExpr(oc.ArbiterExprs[i], row, ctx)
+			if evErr != nil {
+				return nil, evErr
+			}
+			if v.IsNull() && !keepNull {
+				return nil, nil
+			}
+			vals[i] = v
+			continue
+		}
 		if ord < 0 || ord >= len(tbl.Columns) || ord >= len(row) || keyCols[i] == nil {
 			return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
 				"arbiterKey: index %q: arbiter column %d has ordinal %d on a %d-column table / %d-column row",

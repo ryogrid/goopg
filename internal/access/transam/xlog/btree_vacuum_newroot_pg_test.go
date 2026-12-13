@@ -30,7 +30,7 @@ func TestEncodeBtreeVacuumPGFPIReplay(t *testing.T) {
 
 	page := splitTestPage(0xC0)
 
-	framed, err := EncodeBtreeVacuumPG(rel, 0, nil, page, nil)
+	framed, err := EncodeBtreeVacuumPG(rel, 0, nil, page, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/utils/activity"
 )
 
 // Stats summarises the outcome of one Vacuum invocation across every
@@ -89,6 +90,15 @@ type VacuumOptions struct {
 	// relations so a concurrent session's older snapshot does not pin reclamation
 	// of temp-table rows it cannot see (horizons.spec, M0118-0009).
 	Horizon storage.TransactionID
+	// MaxDeadItemBytes is the dead-item store's budget, maintenance_work_mem
+	// (autovacuum_work_mem for autovacuum) in bytes; 0 = unlimited. When the
+	// store passes it mid-scan, FlushDeadItems runs the index and second heap
+	// passes on what was collected so far (lazy_scan_heap → lazy_vacuum) and
+	// the scan continues with an empty store. M0149-0033d.
+	MaxDeadItemBytes int64
+	FlushDeadItems   func(tids []storage.ItemPointer) error
+	// Progress, when non-nil, receives pg_stat_progress_vacuum updates.
+	Progress *Progress
 }
 
 // VacuumWithOptions is the full-featured Vacuum entry point. All optional
@@ -160,7 +170,30 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 	}
 	lastNonEmpty := storage.BlockNumber(0)
 	skipping := !opts.Aggressive
+	if p := opts.Progress; p != nil {
+		p.HeapBlksTotal.Store(int64(nBlocks))
+		p.MaxDeadTupleBytes.Store(opts.MaxDeadItemBytes)
+		p.setPhase(PhaseScanHeap)
+	}
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+		// lazy_scan_heap: when the dead-item store has outgrown its budget,
+		// vacuum the indexes and the heap for what it holds (lazy_vacuum)
+		// before reading the next block.
+		if opts.FlushDeadItems != nil && opts.MaxDeadItemBytes > 0 && len(stats.DeadTIDs) > 0 &&
+			deadItemsBytes(stats.DeadTIDs) > opts.MaxDeadItemBytes {
+			if err := opts.FlushDeadItems(stats.DeadTIDs); err != nil {
+				return stats, err
+			}
+			stats.DeadTIDs = nil
+			if p := opts.Progress; p != nil {
+				p.DeadTupleBytes.Store(0)
+				p.NumDeadItemIDs.Store(0)
+				p.setPhase(PhaseScanHeap)
+			}
+		}
+		if p := opts.Progress; p != nil {
+			p.HeapBlksScanned.Store(int64(blk))
+		}
 		// VM skip (upstream heap_vac_scan_next_block): a non-aggressive pass
 		// jumps all-visible blocks entirely — EXCEPT the final block, which
 		// upstream always scans for tail-truncation decisions
@@ -221,7 +254,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 				lastNonEmpty = blk
 				continue
 			}
-			pool.LockForCleanup(slot)
+			lockForCleanupReportingWait(pool, slot)
 		}
 
 		pageDirty := false
@@ -251,8 +284,8 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		stats.Live += liveOnPage
 		if reclaimed > 0 {
 			if logPrune != nil {
-				err = pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-					return logPrune(rel, blk, pr.Redirects, pr.Dead, pr.Unused)
+				err = pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+					return logPrune(rel, blk, pr.Redirects, pr.Dead, pr.Unused, pr.ConflictHorizon, image)
 				})
 				if err != nil {
 					slot.Unlock()
@@ -282,6 +315,10 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		for _, s := range deadItems {
 			stats.DeadTIDs = append(stats.DeadTIDs, storage.ItemPointer{Block: blk, Offset: s})
 		}
+		if p := opts.Progress; p != nil && len(deadItems) > 0 {
+			p.NumDeadItemIDs.Store(int64(len(stats.DeadTIDs)))
+			p.DeadTupleBytes.Store(deadItemsBytes(stats.DeadTIDs))
+		}
 
 		// Tuple-freeze pass (M0046-0005): rewrite old xmin → FrozenTransactionID.
 		if opts.FreezeBelow > 0 {
@@ -291,8 +328,8 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 				// when the hook is wired; falls back to MarkDirty
 				// (FPI) for test harnesses without WAL.
 				if logFrz := pool.LogHeapFreeze(); logFrz != nil {
-					if err := pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-						return logFrz(rel, blk, page, fs.FrozenSlots)
+					if err := pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+						return logFrz(rel, blk, page, fs.FrozenSlots, image)
 					}); err != nil {
 						slot.Unlock()
 						pool.Unpin(slot)
@@ -306,7 +343,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 			}
 			// Track the minimum unfrozen xmin across all pages for relfrozenxid.
 			if fs.MinUnfrozenXID != 0 {
-				if stats.NewFrozenXID == 0 || fs.MinUnfrozenXID < stats.NewFrozenXID {
+				if stats.NewFrozenXID == 0 || storage.XIDPrecedes(fs.MinUnfrozenXID, stats.NewFrozenXID) {
 					stats.NewFrozenXID = fs.MinUnfrozenXID
 				}
 			}
@@ -330,20 +367,16 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		// primary's pages the same. A seq scan skips per-tuple visibility on
 		// a page with the bit.
 		if opts.VM != nil {
-			switch {
-			case opts.FreezeBelow > 0 && storage.PageAllFrozen(page, opts.FreezeBelow):
-				pageDirty = setPageAllVisible(pool, slot, page) || pageDirty
-				opts.VM.SetAllFrozen(rel, blk)
-			case storage.PageAllVisible(page, horizon):
-				pageDirty = setPageAllVisible(pool, slot, page) || pageDirty
-				opts.VM.SetAllVisible(rel, blk)
-			default:
+			vis := Visibility{VM: opts.VM, OldestXmin: horizon, FreezeBelow: opts.FreezeBelow}
+			set, dirtied := vis.mark(pool, slot, rel, blk)
+			if !set {
 				if storage.PageClearAllVisible(page) {
 					pool.MarkDirty(slot)
-					pageDirty = true
+					dirtied = true
 				}
 				opts.VM.ClearBlockNoWAL(rel, blk)
 			}
+			pageDirty = pageDirty || dirtied
 		}
 		// Cost-based throttling (vacuum.c:2472–2490): accumulate per-page
 		// cost; when over the limit, sleep a proportional slice capped at
@@ -378,6 +411,9 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		// stats.Live / stats.Dead are accumulated in the reclamation pass above.
 	}
 
+	if p := opts.Progress; p != nil {
+		p.HeapBlksScanned.Store(int64(nBlocks))
+	}
 	// lazy_scan_heap's last FreeSpaceMapVacuumRange (vacuumlazy.c): the
 	// space recorded above becomes visible to searches from the FSM root,
 	// which RecordPageWithFreeSpace alone does not do (M0146-0216).
@@ -497,6 +533,52 @@ func Analyze(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNode, 
 	return out, nil
 }
 
+// Visibility is what decides a page's visibility-map bits: the pass's
+// OldestXmin and freeze cutoff. A nil VM leaves the map alone.
+type Visibility struct {
+	VM          *storage.VisibilityMap
+	OldestXmin  storage.TransactionID
+	FreezeBelow storage.TransactionID
+}
+
+// mark sets the page's all-visible or all-frozen bit if the page qualifies.
+// The caller holds the page's exclusive content lock.
+func (v Visibility) mark(pool *storage.Pool, slot *storage.Slot, rel storage.RelFileNode, blk storage.BlockNumber) (set, dirtied bool) {
+	if v.VM == nil {
+		return false, false
+	}
+	page := slot.Page()
+	switch {
+	case v.FreezeBelow > 0 && storage.PageAllFrozen(page, v.FreezeBelow):
+		dirtied = setPageAllVisible(pool, slot, page)
+		v.VM.SetAllFrozen(rel, blk)
+	case storage.PageAllVisible(page, v.OldestXmin):
+		dirtied = setPageAllVisible(pool, slot, page)
+		v.VM.SetAllVisible(rel, blk)
+	default:
+		return false, false
+	}
+	return true, dirtied
+}
+
+// FreezeCutoff is vacuum_get_cutoffs' FreezeLimit: nextXID minus
+// min(minAge, maxAge/2), never past oldestXmin. The arithmetic is modular, as
+// in PG: on a cluster younger than minAge the limit lies before the first
+// transaction and nothing qualifies. P0-E15.
+func FreezeCutoff(nextXID, oldestXmin storage.TransactionID, minAge, maxAge int64) storage.TransactionID {
+	if maxAge > 0 {
+		minAge = min(minAge, maxAge/2)
+	}
+	limit := nextXID - storage.TransactionID(minAge)
+	if limit < storage.FirstNormalTransactionID {
+		limit = storage.FirstNormalTransactionID
+	}
+	if storage.XIDPrecedes(oldestXmin, limit) {
+		limit = oldestXmin
+	}
+	return limit
+}
+
 // setPageAllVisible sets the page's PD_ALL_VISIBLE and dirties it when it was
 // not already set, reporting whether it did (PageSetAllVisible +
 // MarkBufferDirty in lazy_scan_prune). The caller holds the page's cleanup
@@ -508,4 +590,21 @@ func setPageAllVisible(pool *storage.Pool, slot *storage.Slot, page storage.Page
 	storage.PageSetAllVisible(page)
 	pool.MarkDirty(slot)
 	return true
+}
+
+// lockForCleanupReportingWait is LockBufferForCleanup's wait as
+// pg_stat_activity shows it: while another backend's pin keeps the cleanup
+// lock away, the vacuuming backend reports wait_event_type BufferPin /
+// wait_event BufferPin (pgstat_report_wait_start(WAIT_EVENT_BUFFER_PIN) in
+// bufmgr.c). M0149-0033c.
+func lockForCleanupReportingWait(pool *storage.Pool, slot *storage.Slot) {
+	if pool.ConditionalLockForCleanup(slot) {
+		return
+	}
+	reg, procNum, ok := activity.LookupCurrentGoroutine()
+	if ok && reg != nil {
+		reg.WaitEventStart(procNum, activity.WaitTypeBufferPin, activity.WaitBufferPin)
+		defer reg.WaitEventEnd(procNum)
+	}
+	pool.LockForCleanup(slot)
 }

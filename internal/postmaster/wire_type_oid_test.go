@@ -57,7 +57,7 @@ func (c *wireTypeCatalog) LookupRangeType(name string, db ...uint32) (*catalog.R
 	return nil, false
 }
 
-func (c *wireTypeCatalog) LookupRangeTypeByMultirangeName(name string) (*catalog.RangeType, bool) {
+func (c *wireTypeCatalog) LookupRangeTypeByMultirangeName(name string, _ ...uint32) (*catalog.RangeType, bool) {
 	if name == "mymultirange" {
 		return &catalog.RangeType{MultirangeOID: 16432, MultirangeArrayOID: 16433}, true
 	}

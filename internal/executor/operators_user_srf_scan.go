@@ -34,6 +34,9 @@ func (o *userSrfScanOp) BindLateralOuter(slot SlotView) { o.outerSlot = slot }
 func (o *userSrfScanOp) Open(ctx *Context) error {
 	o.ctx = ctx
 	r := o.plan.Routine
+	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
+		return err
+	}
 	args := make([]Datum, len(o.plan.Args))
 	for i, argExpr := range o.plan.Args {
 		d, err := evalExprSlot(argExpr, o.outerSlot, ctx)

@@ -9149,7 +9149,7 @@ func setOpCommandName(p *optimizer.SetOp) string {
 // `minmaxtest_5.f1 DESC` for the second — never a member scan's. ok=false
 // for any other SetOp or a non-column key.
 func appendRelMergeKeyParts(p *optimizer.SetOp, reg *subPlanReg, qualify bool) ([]string, bool) {
-	if p.RTID == 0 {
+	if p.RTID == 0 || p.SubpartitionMerge {
 		return nil, false
 	}
 	name := ""

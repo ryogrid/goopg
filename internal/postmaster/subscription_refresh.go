@@ -11,6 +11,7 @@ import (
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/replication"
 )
 
@@ -50,8 +51,18 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 		return &executor.ExecError{Code: "XX000",
 			Message: fmt.Sprintf("subscription %q refresh: PubSub registry unconfigured", subName)}
 	}
+	// From here on the OID identifies the subscription: another session can
+	// rename it during the copies. M0149-0080e.
+	subOID := s.cfg.PubSub.SubscriptionOID(subName, dbOid)
+	if subOID == 0 {
+		return &executor.ExecError{Code: "42704", Message: fmt.Sprintf("subscription \"%s\" does not exist", subName)}
+	}
 	pubTables, err := s.applyLauncher.FetchPublicationTables(conninfo, pubs)
 	if err != nil {
+		var cle *replication.ColumnListConflictError
+		if errors.As(err, &cle) {
+			return &executor.ExecError{Code: "0A000", Message: cle.Error()}
+		}
 		var rce *replication.RemoteCommandError
 		if errors.As(err, &rce) {
 			return &executor.ExecError{Code: "XX000",
@@ -89,12 +100,8 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 			continue // the fetch's DISTINCT can still yield one local rel twice
 		}
 		seenName[strings.ToLower(tbl.Schema+"."+tbl.Name)] = true
-		qual := tbl.Name
-		if tbl.Schema != "" {
-			qual = quoteIdent(tbl.Schema) + "." + quoteIdent(tbl.Name)
-		}
-		rels[tbl.OID] = &refreshRel{tbl: tbl, qual: qual, dbOid: dbOid}
-		if _, exists := s.cfg.PubSub.LookupSubscriptionRel(subName, tbl.OID); !exists {
+		rels[tbl.OID] = &refreshRel{tbl: tbl, qual: publisherRelName(pt.Schema, pt.Name), dbOid: dbOid}
+		if _, exists := s.cfg.PubSub.LookupSubscriptionRel(subOID, tbl.OID); !exists {
 			fetched = append(fetched, tbl.OID)
 		}
 	}
@@ -102,15 +109,15 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 	// RemoveSubscriptionRel for rows whose table left the list. PG
 	// drops every row whose rel is not in the NEW table list,
 	// TRUNCATEing the rel first (TRUNCATE half ledgered).
-	for _, sr := range s.cfg.PubSub.SubscriptionRels(subName) {
+	for _, sr := range s.cfg.PubSub.SubscriptionRels(subOID) {
 		if _, in := rels[sr.RelOID]; !in {
-			_ = s.cfg.PubSub.DropSubscriptionRel(subName, sr.RelOID)
+			_ = s.cfg.PubSub.DropSubscriptionRel(subOID, sr.RelOID)
 		}
 	}
 
 	// create_subscription_rel: seed the entering rows.
 	for _, oid := range fetched {
-		if _, err := s.cfg.PubSub.AddSubscriptionRel(subName, oid); err != nil &&
+		if _, err := s.cfg.PubSub.AddSubscriptionRel(subOID, oid); err != nil &&
 			!errors.Is(err, catalog.ErrSubscriptionRelExists) {
 			return &executor.ExecError{Code: "XX000",
 				Message: fmt.Sprintf("subscription %q refresh: seed pg_subscription_rel: %v", subName, err)}
@@ -119,11 +126,11 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 			// WITH (copy_data = false): the table is marked READY with
 			// no data copy (PG inserts 'r' directly; the registry's
 			// transition table needs the 's' waypoint on the way).
-			if _, err := s.cfg.PubSub.AdvanceSubscriptionRel(subName, oid, catalog.SubRelStateSyncDone, 0); err != nil {
+			if _, err := s.cfg.PubSub.AdvanceSubscriptionRel(subOID, oid, catalog.SubRelStateSyncDone, 0); err != nil {
 				return &executor.ExecError{Code: "XX000",
 					Message: fmt.Sprintf("subscription %q refresh: mark pg_subscription_rel ready: %v", subName, err)}
 			}
-			if _, err := s.cfg.PubSub.AdvanceSubscriptionRel(subName, oid, catalog.SubRelStateReady, 0); err != nil {
+			if _, err := s.cfg.PubSub.AdvanceSubscriptionRel(subOID, oid, catalog.SubRelStateReady, 0); err != nil {
 				return &executor.ExecError{Code: "XX000",
 					Message: fmt.Sprintf("subscription %q refresh: mark pg_subscription_rel ready: %v", subName, err)}
 			}
@@ -133,9 +140,48 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 	// Initial synchronization: one tablesync exchange per non-'r' row
 	// (upstream's tablesync workers; the command reports the workers'
 	// outcomes, so per-rel failures surface below).
+	syncErrs, failed := s.runSubscriptionTableSyncs(subOID, conninfo, pubs, rels)
+	if failed {
+		// PG's failed tablesync worker exits and the apply worker
+		// relaunches it after wal_retrieve_retry_interval, logging the
+		// ERROR each time; goopg retries from a timer. M0149-0048f.
+		s.scheduleTableSyncRetry(subOID, conninfo, pubs, rels)
+	}
+	// Worker kill: the Publications snapshot the running worker
+	// dialed with is stale (and the slot must go ACTIVE→free before
+	// the relaunched worker re-acquires it). PG kills the worker
+	// inside AlterSubscription_refresh and relaunches it from the
+	// launcher after the catalog update commits; the executor's
+	// post-write launcher kick is goopg's twin of that relaunch, so
+	// only the kill happens here (documented eager-restart
+	// deviation). The kill runs even on sync failure — rows left at
+	// 'i'/'d' are picked up by the next refresh, as PG's failed
+	// tablesync workers leave them, and a stopped worker relaunches
+	// on the launcher's poll even when the statement aborts.
+	s.applyLauncher.StopWorker(subOID)
+	if len(syncErrs) > 0 {
+		return &executor.ExecError{Code: "XX000",
+			Message: fmt.Sprintf("subscription %q refresh: table copy failed: %s", subName, strings.Join(syncErrs, "; "))}
+	}
+	return nil
+}
+
+// runSubscriptionTableSyncs runs one tablesync exchange per non-'r'
+// pg_subscription_rel row of rels (upstream's tablesync workers), logs each
+// failed rel as an ERROR, and promotes the completed ones to READY. It
+// returns the manager-level errors and whether any rel failed.
+func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs []string, rels map[uint32]*refreshRel) ([]string, bool) {
+	subName := "" // for log messages
+	if sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID); ok {
+		subName = sub.Name
+	}
 	results, mgrErr := replication.RunTableSyncManager(context.Background(), replication.TableSyncManagerConfig{
-		PubSub:  s.cfg.PubSub,
-		SubName: subName,
+		PubSub:         s.cfg.PubSub,
+		SubOID:         subOID,
+		SubName:        subName,
+		Publications:   pubs,
+		CaptureSyncLSN: true,
+		Binary:         s.subscriptionBinary(subOID),
 		ResolveRel: func(relOID uint32) (string, bool) {
 			rr, ok := rels[relOID]
 			if !ok {
@@ -150,15 +196,27 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 			}
 			return &replication.ConnPair{Reader: pc.Reader, Writer: pc.Writer, Close: pc.Close}, nil
 		},
-		OpenWriter: s.refreshOpenWriter(rels),
+		OpenWriter: s.refreshOpenWriter(subOID, rels),
+		// The table sync worker's pg_stat_subscription row. M0149-0081a.
+		OpenStat: func(_ context.Context, relOID uint32) (*replication.StatPair, error) {
+			return s.applyLauncher.OpenTableSyncStat(subOID, relOID), nil
+		},
 	})
 	var syncErrs []string
 	if mgrErr != nil {
 		syncErrs = append(syncErrs, mgrErr.Error())
 	}
+	// A failed table copy does not fail the command: PG's tablesync
+	// worker runs after the command commits and reports the failure as
+	// an ERROR in the server log (e.g. logicalrep_rel_open's "… is
+	// missing replicated columns"), leaving the rel's row at 'i' / 'd'
+	// for a retry. goopg's sync is synchronous, so it logs the same
+	// ERROR here and leaves the row for the next refresh. M0149-0044b.
 	for _, r := range results {
 		if r.Err != nil {
-			syncErrs = append(syncErrs, fmt.Sprintf("%s: %v", r.Relname, r.Err))
+			// start_table_sync's PG_CATCH. M0149-0082a.
+			executor.ReportSubscriptionError(s.cfg.PubSub, subOID, false)
+			s.cfg.Logger.Error(tableSyncErrorMessage(r.Err), "subscription", subName, "relation", r.Relname)
 		}
 	}
 	// Sync-end promotion: a rel whose COPY completed sits at 's' with
@@ -168,31 +226,42 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 	// changes. PG promotes at the restart point, so do the same here:
 	// the sweep completed, the worker restarts at the slot's resume
 	// point, and every change after it streams onto a 'r' rel.
+	// A copy that recorded its sync LSN stays SYNCDONE: the apply worker
+	// applies the rel's changes from that LSN on and promotes it to READY
+	// once the stream passes it (should_apply_changes_for_rel,
+	// process_syncing_tables_for_apply), so a change the copy already holds
+	// is not applied twice. M0149-0061b.
 	for _, r := range results {
 		if r.Err != nil || r.FinalState != catalog.SubRelStateSyncDone {
 			continue
 		}
-		if _, perr := s.cfg.PubSub.AdvanceSubscriptionRel(subName, r.RelOID, catalog.SubRelStateReady, 1); perr == nil {
+		if sr, ok := s.cfg.PubSub.LookupSubscriptionRel(subOID, r.RelOID); ok && sr.LSN != 0 {
+			continue
+		}
+		if _, perr := s.cfg.PubSub.AdvanceSubscriptionRel(subOID, r.RelOID, catalog.SubRelStateReady, 1); perr == nil {
 			continue
 		}
 	}
-	// Worker kill: the Publications snapshot the running worker
-	// dialed with is stale (and the slot must go ACTIVE→free before
-	// the relaunched worker re-acquires it). PG kills the worker
-	// inside AlterSubscription_refresh and relaunches it from the
-	// launcher after the catalog update commits; the executor's
-	// post-write launcher kick is goopg's twin of that relaunch, so
-	// only the kill happens here (documented eager-restart
-	// deviation). The kill runs even on sync failure — rows left at
-	// 'i'/'d' are picked up by the next refresh, as PG's failed
-	// tablesync workers leave them, and a stopped worker relaunches
-	// on the launcher's poll even when the statement aborts.
-	s.applyLauncher.StopWorker(subName)
-	if len(syncErrs) > 0 {
-		return &executor.ExecError{Code: "XX000",
-			Message: fmt.Sprintf("subscription %q refresh: table copy failed: %s", subName, strings.Join(syncErrs, "; "))}
+	failed := false
+	for _, r := range results {
+		if r.Err != nil {
+			failed = true
+		}
 	}
-	return nil
+	if failed {
+		// The tablesync worker's PG_CATCH (tablesync.c start_table_sync):
+		// with disable_on_error the failure disables the subscription; the
+		// retry timer then finds it disabled and stops. M0149-0071a.
+		s.applyLauncher.DisableOnError(subOID)
+	}
+	return syncErrs, failed
+}
+
+// subscriptionBinary reads the subscription's binary option now, so a
+// retried table sync follows an ALTER SUBSCRIPTION ... SET (binary = ...).
+func (s *Server) subscriptionBinary(subOID uint32) bool {
+	sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID)
+	return ok && sub.Binary
 }
 
 // refreshOpenWriter builds RunTableSyncManager's per-rel writer: a
@@ -201,13 +270,30 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 // tablesync workers commit one transaction per table) plus a
 // CopyFromExecutor bound to the local rel with every column in order
 // (the publisher's COPY stream is the full table).
-func (s *Server) refreshOpenWriter(rels map[uint32]*refreshRel) func(ctx context.Context, relOID uint32) (*replication.WriterPair, error) {
-	return func(ctx context.Context, relOID uint32) (*replication.WriterPair, error) {
+func (s *Server) refreshOpenWriter(subOID uint32, rels map[uint32]*refreshRel) func(ctx context.Context, relOID uint32, remoteCols []string) (*replication.WriterPair, error) {
+	return func(ctx context.Context, relOID uint32, remoteCols []string) (*replication.WriterPair, error) {
 		rr, ok := rels[relOID]
 		if !ok {
 			return nil, fmt.Errorf("subscription refresh: relation %d is not a fetched published table", relOID)
 		}
 		tbl := rr.tbl
+		// copy_table: COPY local_table (remote columns) FROM the
+		// publisher's stream, so the subscriber's extra columns take their
+		// defaults; a replicated column missing locally is
+		// logicalrep_report_missing_attrs' error. M0149-0044a.
+		colIdx, err := copyColumnIndex(tbl, remoteCols)
+		if err != nil {
+			return nil, err
+		}
+		if s.subscriptionBinary(subOID) {
+			cols := make([]catalog.Column, len(colIdx))
+			for i, j := range colIdx {
+				cols[i] = tbl.Columns[j]
+			}
+			if err := executor.BinaryInputUnavailable(s.cfg.Catalog, cols, rr.dbOid); err != nil {
+				return nil, err
+			}
+		}
 		tx, err := s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
 		if err != nil {
 			return nil, err
@@ -229,10 +315,10 @@ func (s *Server) refreshOpenWriter(rels map[uint32]*refreshRel) func(ctx context
 		ectx.Tx = tx
 		ectx.Snap = snap
 		ectx.CurrentDatabaseOid = rr.dbOid
-		colIdx := make([]int, len(tbl.Columns))
-		for i := range colIdx {
-			colIdx[i] = i
-		}
+		// The copy commits under the table sync's replication origin
+		// (replorigin_session_setup before copy_table), so its rows'
+		// commit timestamps carry it. M0149-0071b.
+		s.cfg.TxnMgr.SetTxnOrigin(tx, executor.TableSyncOrigin())
 		from, err := executor.NewCopyFromExecutor(ectx, &optimizer.Copy{
 			Direction:   optimizer.CopyFrom,
 			Table:       tbl,
@@ -253,6 +339,7 @@ func (s *Server) refreshOpenWriter(rels map[uint32]*refreshRel) func(ctx context
 				}
 				return ectx.CommitTransaction(tx)
 			},
+			Abort: func() { _ = s.cfg.TxnMgr.Rollback(tx) },
 		}, nil
 	}
 }
@@ -266,6 +353,112 @@ type refreshRel struct {
 }
 
 // quoteIdent mirrors quote_identifier for the publisher-side COPY name.
-func quoteIdent(s string) string {
-	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+// publisherRelName names a table in the SQL a table sync sends to the
+// publisher (copy_table's quote_qualified_identifier over the remote nspname
+// and relname). It is always schema-qualified: the connection's search_path
+// is empty, and otherwise the publisher's search_path could pick another
+// table. M0149-0080d.
+func publisherRelName(schema, name string) string {
+	return sqlkeywords.QuoteIdentifier(schema) + "." + sqlkeywords.QuoteIdentifier(name)
+}
+
+// copyColumnIndex maps the publisher's column names onto tbl's columns in
+// the publisher's order (copy_table's attnamelist). Every column when
+// remoteCols is empty. A replicated column the local table lacks is
+// logicalrep_report_missing_or_gen_attrs' 55000 error
+// (ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE). M0149-0044a.
+func copyColumnIndex(tbl *catalog.Table, remoteCols []string) ([]int, error) {
+	if len(remoteCols) == 0 {
+		idx := make([]int, len(tbl.Columns))
+		for i := range idx {
+			idx[i] = i
+		}
+		return idx, nil
+	}
+	byName := make(map[string]int, len(tbl.Columns))
+	for i, c := range tbl.Columns {
+		byName[c.Name] = i
+	}
+	idx := make([]int, 0, len(remoteCols))
+	var missing, generated []string
+	for _, rc := range remoteCols {
+		i, ok := byName[rc]
+		if !ok {
+			missing = append(missing, `"`+rc+`"`)
+			continue
+		}
+		if tbl.Columns[i].GeneratedExpr != "" {
+			generated = append(generated, rc)
+		}
+		idx = append(idx, i)
+	}
+	if len(missing) > 0 {
+		schema := tbl.Schema
+		if schema == "" {
+			schema = "public"
+		}
+		noun := "column"
+		if len(missing) > 1 {
+			noun = "columns"
+		}
+		return nil, &executor.ExecError{Code: "55000", Message: fmt.Sprintf(
+			"logical replication target relation \"%s.%s\" is missing replicated %s: %s",
+			schema, tbl.Name, noun, strings.Join(missing, ", "))}
+	}
+	// Missing columns are reported first, as PG prioritises them.
+	if err := executor.IncompatibleGeneratedColumnsError(tbl.Schema, tbl.Name, generated); err != nil {
+		return nil, err
+	}
+	return idx, nil
+}
+
+// tableSyncErrorMessage is the text a failed table sync logs: the
+// innermost ExecError's message (PG's errmsg) when the failure carries
+// one, else the error text.
+func tableSyncErrorMessage(err error) string {
+	var ee *executor.ExecError
+	if errors.As(err, &ee) {
+		return ee.Message
+	}
+	return err.Error()
+}
+
+// journalSubscriptionRel is the PubSub subscription-rel hook: it writes the
+// change to pg_subscription_rel in a transaction of its own, in the
+// subscription's database (executor.JournalSubscriptionRel). PG updates the
+// row inside the transaction that changes the state (the tablesync worker's,
+// the apply worker's); goopg's registry is not transactional, so the row is
+// journaled as soon as the state changes. M0149-0061m.
+func (s *Server) journalSubscriptionRel(sub catalog.Subscription, sr catalog.SubscriptionRel, deleted bool) {
+	if s.cfg.TxnMgr == nil || s.cfg.Pool == nil {
+		return
+	}
+	tx, err := s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
+	if err != nil {
+		return
+	}
+	snap, err := s.cfg.TxnMgr.SnapshotFor(tx)
+	if err != nil {
+		_ = s.cfg.TxnMgr.Rollback(tx)
+		return
+	}
+	ectx := executor.NewContext()
+	ectx.Pool = s.cfg.Pool
+	ectx.Catalog = s.cfg.Catalog
+	ectx.TxnMgr = s.cfg.TxnMgr
+	ectx.MultiXact = s.cfg.MultiXact
+	ectx.FSM = s.cfg.FSM
+	ectx.VM = s.cfg.VM
+	ectx.WAL = s.cfg.WAL
+	ectx.Tx = tx
+	ectx.Snap = snap
+	ectx.CurrentDatabaseOid = sub.DBOid
+	if err := executor.JournalSubscriptionRel(ectx, sr, deleted); err != nil {
+		_ = s.cfg.TxnMgr.Rollback(ectx.Tx)
+		s.cfg.Logger.Warn("pg_subscription_rel journal failed", "subscription", sub.Name, "rel_oid", sr.RelOID, "err", err)
+		return
+	}
+	if err := ectx.CommitTransaction(ectx.Tx); err != nil {
+		s.cfg.Logger.Warn("pg_subscription_rel journal commit failed", "subscription", sub.Name, "err", err)
+	}
 }

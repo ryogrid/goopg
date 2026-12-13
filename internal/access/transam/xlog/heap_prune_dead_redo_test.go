@@ -55,7 +55,7 @@ func TestReplayPGHeapPruneDeadItemsLikeRuntime(t *testing.T) {
 	if _, err := mgr.Extend(rel, base); err != nil {
 		t.Fatal(err)
 	}
-	framed, err := EncodeHeapPruneOptPG(rel, 0, result.Redirects, result.Dead, result.Unused)
+	framed, err := EncodeHeapPruneOptPG(rel, 0, result.Redirects, result.Dead, result.Unused, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

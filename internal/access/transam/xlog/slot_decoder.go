@@ -20,6 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
+	"sync/atomic"
+
+	"github.com/goopg/goopg/internal/storage"
 )
 
 // SlotDecoder runs the WAL → reorder buffer → output plugin
@@ -46,6 +50,128 @@ type SlotDecoder struct {
 	// NewSlotDecoder leaves it zero-valued so existing tests
 	// stay green.
 	Snapshot SlotSnapshot
+
+	// beforeRecord / afterRecord run around each record's Classify.
+	// The logical walsender uses them as logical decoding's
+	// ctx->write_location (the LSN its pgoutput messages carry) and
+	// reader EndRecPtr (its sentPtr). M0149-0040b.
+	beforeRecord, afterRecord func(rec Record)
+
+	// gate, when set, runs before each record is decoded and may block:
+	// the logical walsender's wait for synchronized_standby_slots
+	// (WalSndWaitForWal → NeedToWaitForStandbys). An error ends Run.
+	// M0149-0072e.
+	gate func(ctx context.Context, rec Record) error
+
+	// feedbackOnly: the slot's confirmed position moves only on the
+	// consumer's feedback, not on each decoded commit (SetFeedbackOnly).
+	feedbackOnly bool
+	// safeRestart is the latest restart point that loses no in-flight
+	// transaction (Decoder.SafeRestartLSN after the last record), read by
+	// the feedback goroutine. M0149-0057c.
+	safeRestart atomic.Uint64
+	startLSN    uint64
+	sentMu      sync.Mutex
+	sent        []sentTxn
+}
+
+// SafeRestartLSN is the latest point the slot's restart_lsn may move to:
+// decoding restarted there sees every transaction not yet committed. Zero
+// until the first record is decoded.
+func (s *SlotDecoder) SafeRestartLSN() uint64 { return s.safeRestart.Load() }
+
+// RestartCapFor is how far restart_lsn may move once the subscriber has
+// flushed through flush: no later than the first record of any transaction
+// it has not finished — one sent but committing after flush, or one still
+// being decoded. PG keeps restart_lsn at such a transaction's start
+// (candidate_restart_lsn from xl_running_xacts). M0149-0057c.
+func (s *SlotDecoder) RestartCapFor(flush uint64) uint64 {
+	cap := flush
+	if safe := s.safeRestart.Load(); safe == 0 {
+		return 0
+	} else if safe < cap {
+		cap = safe
+	}
+	s.sentMu.Lock()
+	keep := s.sent[:0]
+	for _, t := range s.sent {
+		if t.commitEnd <= flush {
+			continue
+		}
+		keep = append(keep, t)
+		if t.restart < cap {
+			cap = t.restart
+		}
+	}
+	s.sent = keep
+	s.sentMu.Unlock()
+	return cap
+}
+
+// sentTxn is one transaction handed to the plugin and not yet known to be
+// flushed by the subscriber.
+type sentTxn struct{ commitEnd, restart uint64 }
+
+func (s *SlotDecoder) noteSent(commitEnd, restart uint64) {
+	s.sentMu.Lock()
+	s.sent = append(s.sent, sentTxn{commitEnd, restart})
+	s.sentMu.Unlock()
+}
+
+// SetFeedbackOnly stops Run from advancing the slot on every decoded commit.
+// A logical walsender sets it: PG moves confirmed_flush_lsn only when the
+// subscriber reports what it has flushed (LogicalConfirmReceivedLocation),
+// so a subscriber that restarts before applying a transaction receives it
+// again; advancing on decode lost it. Skip-through-start keeps an already
+// applied transaction from being sent twice (Decoder.SetSkipThrough).
+// M0149-0057c.
+func (s *SlotDecoder) SetFeedbackOnly(on bool) {
+	s.feedbackOnly = on
+	if on {
+		s.decoder.SetSentHook(s.noteSent)
+	} else {
+		s.decoder.SetSentHook(nil)
+	}
+}
+
+// SetWriteLocationHook is Decoder.SetWriteLocationHook.
+func (s *SlotDecoder) SetWriteLocationHook(fn func(lsn uint64)) { s.decoder.SetWriteLocationHook(fn) }
+
+// SetStatsHook forwards to Decoder.SetStatsHook (pg_stat_replication_slots).
+func (s *SlotDecoder) SetStatsHook(fn func(txns, bytes int64)) { s.decoder.SetStatsHook(fn) }
+
+// SetStreaming is Decoder.SetStreaming.
+func (s *SlotDecoder) SetStreaming(limitBytes int64, immediate bool) {
+	s.decoder.SetStreaming(limitBytes, immediate)
+}
+
+// SetTwoPhase is Decoder.SetTwoPhase. M0149-0068a.
+func (s *SlotDecoder) SetTwoPhase(on bool, twoPhaseAt uint64) { s.decoder.SetTwoPhase(on, twoPhaseAt) }
+
+// SetTopLevelResolver is Decoder.SetTopLevelResolver. M0149-0064.
+func (s *SlotDecoder) SetTopLevelResolver(fn func(storage.TransactionID) storage.TransactionID) {
+	s.decoder.SetTopLevelResolver(fn)
+}
+
+// SetOriginFilter is Decoder.SetOriginFilter.
+func (s *SlotDecoder) SetOriginFilter(fn func(origin uint16) bool) { s.decoder.SetOriginFilter(fn) }
+
+// SetSkipThrough is Decoder.SetSkipThrough.
+func (s *SlotDecoder) SetSkipThrough(lsn uint64) { s.decoder.SetSkipThrough(lsn) }
+
+// SetRecordGate installs gate (see SlotDecoder.gate).
+func (s *SlotDecoder) SetRecordGate(gate func(ctx context.Context, rec Record) error) { s.gate = gate }
+
+// SetRecordHooks installs callbacks run before and after each record
+// is classified (either may be nil). Must be called before Run.
+func (s *SlotDecoder) SetRecordHooks(before, after func(rec Record)) {
+	s.beforeRecord, s.afterRecord = before, after
+}
+
+// SetFlushedPageReads is RecordIterator.SetFlushedPageReads. Must be called
+// before Run.
+func (s *SlotDecoder) SetFlushedPageReads(onRead func(n int)) {
+	s.iter.SetFlushedPageReads(onRead)
 }
 
 // SetDatabase limits decoded logical messages to the slot's database
@@ -73,7 +199,15 @@ func NewSlotDecoder(slots *Slots, slotName string, w *Writer, walDir string, seg
 		return nil, fmt.Errorf("%w: slot %q is %q, want %q",
 			ErrSlotKindMismatch, slotName, slot.Kind, SlotLogical)
 	}
-	it, err := NewRecordIterator(w, walDir, segSize, slot.RestartLSN)
+	// A logical slot's RestartLSN is a 0-based PG LSN — the end of the last
+	// record it covers, i.e. the next record's 0-based start — because a
+	// subscriber confirms 0-based positions into it (M0149-0040f). The
+	// iterator takes the record's 1-based start.
+	start := slot.RestartLSN
+	if start > 0 {
+		start++
+	}
+	it, err := NewRecordIterator(w, walDir, segSize, start)
 	if err != nil {
 		return nil, fmt.Errorf("wal: NewSlotDecoder iterator: %w", err)
 	}
@@ -82,6 +216,7 @@ func NewSlotDecoder(slots *Slots, slotName string, w *Writer, walDir string, seg
 		slots:    slots,
 		iter:     it,
 		decoder:  NewDecoder(plugin),
+		startLSN: slot.RestartLSN,
 	}, nil
 }
 
@@ -129,6 +264,7 @@ func (s *SlotDecoder) Close() error {
 // way. ctx.Cancelled / io.EOF are returned cleanly so a graceful
 // shutdown distinguishes itself from a crash.
 func (s *SlotDecoder) Run(ctx context.Context) error {
+	prevEnd := s.startLSN
 	for {
 		rec, err := s.iter.Next(ctx)
 		if err != nil {
@@ -140,25 +276,34 @@ func (s *SlotDecoder) Run(ctx context.Context) error {
 			}
 			return fmt.Errorf("wal: slot %q decoder iterator: %w", s.slotName, err)
 		}
+		if s.gate != nil {
+			if err := s.gate(ctx, rec); err != nil {
+				return err
+			}
+		}
+		if s.beforeRecord != nil {
+			s.beforeRecord(rec)
+		}
+		s.decoder.SetRecordStart(prevEnd)
 		if err := Classify(s.decoder, rec); err != nil {
 			return fmt.Errorf("wal: slot %q classify: %w", s.slotName, err)
 		}
-		// Advance the slot on commit boundaries. EndLSN is the
-		// last byte of the commit record; resuming the iterator
-		// from EndLSN+1 (== the next record's StartLSN) is the
-		// correct restart anchor. Slots.AdvanceConfirmedFlushLSN
-		// rounds up so the on-disk state file always reflects
-		// the most recent acked commit.
-		if recordIsXactCommit(rec) {
-			// ConfirmedFlushLSN is an EXCLUSIVE boundary: it is
-			// the LSN the next START_REPLICATION resumes from, so
-			// it must be the first byte AFTER the flushed commit
-			// (rec.EndLSN is inclusive of the record's last byte).
-			// Storing EndLSN itself made a slot restart read its
-			// first record header one byte early — a
-			// "padding bytes nonzero" failure of every relaunched
-			// logical stream after a commit was flushed.
-			if err := s.slots.AdvanceConfirmedFlushLSN(s.slotName, rec.EndLSN+1); err != nil {
+		prevEnd = rec.EndLSN
+		s.safeRestart.Store(s.decoder.SafeRestartLSN(rec.EndLSN))
+		if s.afterRecord != nil {
+			s.afterRecord(rec)
+		}
+		// Advance the slot on commit boundaries. In PG's 0-based terms
+		// rec.EndLSN is the commit record's EndRecPtr — where the next
+		// record starts — which is what confirmed_flush_lsn holds
+		// (a subscriber confirms the same value after applying the
+		// commit). NewSlotDecoder turns it into the iterator's 1-based
+		// start; storing EndLSN+1 here, as goopg once did, put the slot
+		// one byte past the record end, so a resume from a position a
+		// subscriber had confirmed read a misaligned header ("padding
+		// bytes nonzero"). M0149-0040f.
+		if !s.feedbackOnly && recordIsXactCommit(rec) {
+			if err := s.slots.AdvanceConfirmedFlushLSN(s.slotName, rec.EndLSN); err != nil {
 				return fmt.Errorf("wal: slot %q advance confirmed_flush_lsn: %w", s.slotName, err)
 			}
 		}

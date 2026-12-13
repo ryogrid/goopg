@@ -323,6 +323,9 @@ func NewCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 	if plan.Table == nil {
 		return nil, &ExecError{Code: "0A000", Pos: plan.Pos(), Message: "COPY FROM requires a target table"}
 	}
+	if err := checkCopyFromReadOnly(ctx, plan.Table); err != nil {
+		return nil, err
+	}
 	if err := rejectFileEndpoint(plan); err != nil {
 		return nil, err
 	}
@@ -495,6 +498,9 @@ func (c *CopyFromExecutor) PushLine(line []byte) error {
 		delim = '\t'
 	}
 	src, err := DecodeCopyTextRowDelim(line, c.listedColumns(), delim, c.format.nullStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
+	if errors.Is(err, errCopyExtraData) {
+		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: err.Error(), Context: c.copyContext()}
+	}
 	if err != nil {
 		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("COPY: %v", err), Context: c.copyContext()}
 	}
@@ -634,9 +640,14 @@ func (c *CopyFromExecutor) insertSourceRow(src Row) error {
 	// re-coercing it would risk drift. The error propagates unwrapped (PushLine
 	// returns insertSourceRow's error as-is), so reg*in's own SQLSTATE reaches
 	// the wire rather than the 22P04 the decode path wraps.
-	// numeric(p,s) columns are admitted too, for the typmod (M0146-0087).
+	// numeric(p,s) columns are admitted too, for the typmod (M0146-0087), and
+	// enum and range columns, for enum_in and range_in (P0-E25).
 	if err := coerceRowForConstraintChecks(c.cols, row, func(i int) bool {
-		return isRegIdentifierTypeName(c.cols[i].Type.Name) || isTypmodNumericColumn(c.cols[i])
+		if isRegIdentifierTypeName(c.cols[i].Type.Name) || isTypmodNumericColumn(c.cols[i]) {
+			return true
+		}
+		_, isEnum := enumInputType(c.ctx, c.cols[i].Type.Name)
+		return isEnum || rangeColumnType(c.ctx, c.cols[i].Type.Name)
 	}, c.ctx, c.plan.Pos()); err != nil {
 		return err
 	}
@@ -683,6 +694,14 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		if err := c.fillDefaults(row); err != nil {
 			return err
 		}
+		// An omitted serial or identity column takes its sequence's next
+		// value: in PG its DEFAULT is the nextval() build_column_default
+		// returns, which BeginCopyFrom puts in defexprs like any other.
+		// goopg keeps that nextval out of DefaultExpr
+		// (autoGenerateSerialValues), so COPY t (a, b) left the column NULL
+		// and failed its NOT NULL. Serial and identity columns are NOT NULL,
+		// so this sits inside the needsConstraints gate. M0149-0044a.
+		autoGenerateSerialValues(c.ctx, c.plan.Table.Name, c.cols, row, c.missing)
 	}
 
 	// BEFORE ROW INSERT triggers see the row with its defaults and may
@@ -747,6 +766,17 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		}
 		return nil
 	}
+	if c.plan.Table.PartitionMethod != "" {
+		return c.storeRoutedRow(row)
+	}
+	// Unique / primary-key check: CopyFrom's ExecInsertIndexTuples runs
+	// every row's index inserts with UNIQUE_CHECK_YES, so a COPY row whose
+	// key already exists fails with 23505 like an INSERT. Only the
+	// partition-routing path checked; the plain table took duplicate keys
+	// (a subscription's table sync copied over existing rows). M0149-0071a.
+	if err := checkUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, c.plan.Pos()); err != nil {
+		return err
+	}
 	// CIM_SINGLE: table_tuple_insert through the statement's bistate.
 	rel, bs := c.bulkState()
 	c.ctx.bulkInsert = bs
@@ -759,11 +789,80 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	// writeHeapRow only inserts the heap tuple; unique/primary-key
 	// indexes must be updated separately, otherwise index scans
 	// return zero rows for COPY-loaded data.
-	maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptr)
+	if err := maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptr); err != nil {
+		return err
+	}
 	// CIM_SINGLE twin of the flushBatch emit: heap_insert ends with
 	// pgstat_count_heap_insert(relation, 1) (heapam.c:2251), so each single-row
 	// COPY insert counts one tuple (M-NIGHTLY, 2026-10-31).
 	recordRelInsert(c.ctx, tableOIDFromCatalog(c.plan.Table), 1)
+	c.rowsIn++
+	return nil
+}
+
+// storeRoutedRow is CopyFrom's tuple routing (copyfrom.c, proute =
+// ExecSetupPartitionTupleRouting; ExecFindPartition per row): a COPY into a
+// partitioned table stores each row in the leaf partition its key selects,
+// with the leaf's NOT NULL, default-partition and unique checks naming the
+// leaf, as INSERT's routed arm does. A partitioned table has no storage of
+// its own, so writing the row to the parent's relfilenode — what this path
+// did before — reported "COPY n" and stored nothing a scan could see
+// (M0149-0059b). goopg routes row by row; PG's CIM_MULTI_CONDITIONAL keeps
+// one multi-insert buffer per leaf (copyUsesMultiInsert declines the
+// buffer for a partitioned target), which changes only page placement.
+func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
+	im, ok := c.ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return &ExecError{Code: "0A000", Pos: c.plan.Pos(),
+			Message: fmt.Sprintf("COPY into partitioned table %q requires the in-memory catalog", c.plan.Table.Name)}
+	}
+	leaf, err := routeToPartition(c.plan.Table, row, im, c.ctx)
+	if err != nil {
+		return err
+	}
+	if leaf == nil {
+		return &ExecError{Code: "23514", Pos: c.plan.Pos(),
+			Message: fmt.Sprintf("no partition of relation %q found for row", c.plan.Table.Name)}
+	}
+	if err := lockRoutingPathPartitions(c.ctx, c.plan.Table, leaf); err != nil {
+		return err
+	}
+	leafRow := remapRowForPartition(c.plan.Table.Columns, leaf.Columns, row)
+	if err := checkDefaultPartitionInsertConstraint(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {
+		return err
+	}
+	for i, col := range leaf.Columns {
+		if col.NotNull && i < len(leafRow) && leafRow[i].IsNull() {
+			return &ExecError{
+				Code:    "23502",
+				Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, leaf.Name),
+				Detail:  formatRowForDetail(c.ctx, leaf.Columns, leafRow),
+			}
+		}
+	}
+	if len(leaf.CheckConstraints) > 0 {
+		if err := checkConstraints(c.ctx, leaf, leafRow); err != nil {
+			return err
+		}
+	}
+	_ = computeGeneratedColumns(leaf.Columns, leafRow)
+	if err := checkUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {
+		return err
+	}
+	rel := c.ctx.Catalog.RelFileNode(leaf)
+	if c.bulk == nil || c.bulk.rel != rel {
+		c.bulk = newBulkInsertState(rel)
+	}
+	c.ctx.bulkInsert = c.bulk
+	ptr, err := writeHeapRowReturning(c.ctx, rel, leaf.Columns, leafRow)
+	c.ctx.bulkInsert = nil
+	if err != nil {
+		return err
+	}
+	if err := maintainUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, ptr); err != nil {
+		return err
+	}
+	recordRelInsert(c.ctx, tableOIDFromCatalog(leaf), 1)
 	c.rowsIn++
 	return nil
 }
@@ -827,7 +926,17 @@ func (c *CopyFromExecutor) flushBatch() error {
 	// COMMIT in an explicit block.
 	recordRelInsert(c.ctx, tableOIDFromCatalog(c.plan.Table), int64(len(batch)))
 	for i, row := range batch {
-		maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptrs[i])
+		// CopyMultiInsertBufferFlush: ExecInsertIndexTuples per buffered
+		// tuple, in order, after heap_multi_insert — each row's unique check
+		// sees the index entries of the rows before it (a duplicate inside
+		// one batch is caught too). The heap tuples already placed die with
+		// the aborted transaction. M0149-0071a.
+		if err := checkUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, c.plan.Pos()); err != nil {
+			return err
+		}
+		if err := maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptrs[i]); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -859,6 +968,10 @@ func (c *CopyFromExecutor) PushBinaryData(chunk []byte) (done bool, err error) {
 
 	rows, trailerFound, consumed, parseErr := ParseCopyBinaryRows(c.binaryBuf, listedCols)
 	if parseErr != nil {
+		var ee *ExecError
+		if errors.As(parseErr, &ee) {
+			return false, parseErr
+		}
 		return false, &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("COPY BINARY: %v", parseErr)}
 	}
 	c.binaryBuf = c.binaryBuf[consumed:]
@@ -967,6 +1080,9 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 	}
 	if plan.Table == nil {
 		return 0, &ExecError{Code: "0A000", Pos: plan.Pos(), Message: "COPY FROM requires a target table"}
+	}
+	if err := checkCopyFromReadOnly(ctx, plan.Table); err != nil {
+		return 0, err
 	}
 	f, err := os.Open(plan.Filename)
 	if err != nil {

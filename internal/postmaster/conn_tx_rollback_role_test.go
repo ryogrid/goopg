@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // TestConnTxStateRollbackRevertsSessionRole pins M0148-0001j3's
@@ -21,10 +22,23 @@ func TestConnTxStateRollbackRevertsSessionRole(t *testing.T) {
 		c.Begin(tx)
 	}
 	c := &connTxState{LoginUser: "postgres", SessionUser: "postgres"}
+	s, sess := &Server{}, misc.NewSessionRegistry(misc.BuildDefaultRegistry())
+	setRole := func(role string) {
+		t.Helper()
+		if err := s.setRole(sess, c, role, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setAuth := func(role string) {
+		t.Helper()
+		if err := s.setSessionAuthorization(sess, c, role, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	// BEGIN; SET ROLE r3; ROLLBACK → no role.
 	begin(c)
-	applySetRole(c, "r3")
+	setRole("r3")
 	c.RestoreTxRoleForRollback()
 	c.End()
 	if c.NonSuperuserRole != "" || c.SetRoleIsActive {
@@ -33,18 +47,18 @@ func TestConnTxStateRollbackRevertsSessionRole(t *testing.T) {
 
 	// BEGIN; SET ROLE r3; COMMIT → r3 stays.
 	begin(c)
-	applySetRole(c, "r3")
+	setRole("r3")
 	c.End()
 	if c.NonSuperuserRole != "r3" || !c.SetRoleIsActive {
 		t.Fatalf("after COMMIT: role=%q active=%v, want r3 active", c.NonSuperuserRole, c.SetRoleIsActive)
 	}
 
 	// SET ROLE r4 (outside); BEGIN; SET ROLE r3; SET LOCAL ROLE x; ROLLBACK → r4.
-	applySetRole(c, "r4")
+	setRole("r4")
 	begin(c)
-	applySetRole(c, "r3")
+	setRole("r3")
 	c.SnapshotLocalRoleIfNeeded(true)
-	applySetRole(c, "x")
+	setRole("x")
 	c.RestoreTxRoleForRollback()
 	c.End()
 	if c.NonSuperuserRole != "r4" {
@@ -52,9 +66,9 @@ func TestConnTxStateRollbackRevertsSessionRole(t *testing.T) {
 	}
 
 	// BEGIN; SET SESSION AUTHORIZATION r3; ROLLBACK → session user restored.
-	applySetRole(c, "")
+	setRole("")
 	begin(c)
-	applySetSessionAuthorization(c, "r3")
+	setAuth("r3")
 	c.RestoreTxRoleForRollback()
 	c.End()
 	if c.SessionUser != "postgres" || c.NonSuperuserRole != "" {

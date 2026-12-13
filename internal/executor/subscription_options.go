@@ -1,7 +1,9 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 )
@@ -69,7 +71,10 @@ type subOpts struct {
 	runAsOwner       bool
 	failover         bool
 	origin           string
-	specified        map[string]bool
+	// synchronousCommit is subsynccommit: the value as given, "off" by
+	// default (subscriptioncmds.c:637-639).
+	synchronousCommit string
+	specified         map[string]bool
 }
 
 // createSubscriptionSupportedOpts is upstream's `supported_opts` for
@@ -295,6 +300,8 @@ func parseSubscriptionOptions(with map[string]string, pos int) (*subOpts, error)
 			// in PGC_S_TEST mode (subscriptioncmds.c:229-231). goopg's GUC
 			// registry is not reachable from the DDL operator, so the value is
 			// accepted unvalidated here — ledgered, not silently intended.
+			// It is stored as given (opts->synchronous_commit).
+			opts.synchronousCommit = val
 		}
 	}
 
@@ -467,31 +474,65 @@ var conninfoURIPrefixes = []string{"postgresql://", "postgres://"}
 // libpqwalreceiver/libpqwalreceiver.c) — that is, PQconninfoParse plus the
 // `invalid connection string syntax: %s` wrapper, at ERRCODE_SYNTAX_ERROR.
 //
-// The keyword=value scan below is conninfo_parse (fe-connect.c:6290)
-// transcribed: names run to the first '=' or whitespace, a missing '=' is
-// fatal, values are either bare (with backslash escapes) or single-quoted, and
-// an unknown name is rejected by conninfo_storeval (:6530).
-//
 // The URI form is dispatched separately upstream (parse_connection_string →
 // conninfo_uri_parse) and is accepted unvalidated here — ledgered.
 //
-// The `must_use_password` half of libpqrcv_check_conninfo is NOT ported: it
-// depends on the superuser/permission checks that CREATE SUBSCRIPTION does not
-// yet run at all. Also ledgered.
+// Its must_use_password half is checkConninfoPassword.
 func checkConninfoSyntax(conninfo string, pos int) error {
 	for _, p := range conninfoURIPrefixes {
 		if strings.HasPrefix(conninfo, p) {
 			return nil
 		}
 	}
-	invalid := func(msg string) error {
+	if _, err := ParseConninfo(conninfo); err != nil {
 		return &ExecError{
 			Code:    "42601",
 			Pos:     pos,
-			Message: "invalid connection string syntax: " + msg,
+			Message: "invalid connection string syntax: " + err.Error(),
 		}
 	}
+	return nil
+}
 
+// checkConninfoPassword is libpqrcv_check_conninfo's must_use_password half: a
+// non-superuser's subscription must carry its own password, or the server
+// would lend it its own credentials. The other half, that the publisher really
+// asked for the password (libpqrcv_connect), is ledgered. M0149-0116.
+func checkConninfoPassword(conninfo string) error {
+	password := ""
+	isURI := false
+	for _, p := range conninfoURIPrefixes {
+		isURI = isURI || strings.HasPrefix(conninfo, p)
+	}
+	if isURI {
+		if u, err := url.Parse(conninfo); err == nil {
+			if u.User != nil {
+				password, _ = u.User.Password()
+			}
+			if q := u.Query().Get("password"); q != "" {
+				password = q
+			}
+		}
+	} else if opts, err := ParseConninfo(conninfo); err == nil {
+		password = opts["password"]
+	}
+	if password == "" {
+		// ERRCODE_S_R_E_PROHIBITED_SQL_STATEMENT_ATTEMPTED.
+		return &ExecError{Code: "2F003", Message: "password is required",
+			Detail: "Non-superusers must provide a password in the connection string."}
+	}
+	return nil
+}
+
+// ParseConninfo is conninfo_parse (fe-connect.c:6290) for the keyword=value
+// form: names run to the first '=' or whitespace, a missing '=' is fatal,
+// values are either bare or single-quoted, a backslash takes the next
+// character literally in both, an unknown name is rejected
+// (conninfo_storeval), and the last value of a repeated name wins. The
+// subscription workers read their connection settings with it, so they see
+// exactly what checkConninfoSyntax accepted.
+func ParseConninfo(conninfo string) (map[string]string, error) {
+	opts := map[string]string{}
 	s := conninfo
 	i := 0
 	for i < len(s) {
@@ -510,51 +551,46 @@ func checkConninfoSyntax(conninfo string, pos int) error {
 			i++
 		}
 		if i >= len(s) || s[i] != '=' {
-			return invalid(fmt.Sprintf("missing %q after %q in connection info string", "=", name))
+			return nil, fmt.Errorf("missing %q after %q in connection info string", "=", name)
 		}
 		i++ // consume '='
 		for i < len(s) && isConninfoSpace(s[i]) {
 			i++
 		}
 		// Parameter value: quoted or bare.
-		if i < len(s) && s[i] == '\'' {
+		quoted := i < len(s) && s[i] == '\''
+		if quoted {
 			i++
-			closed := false
-			for i < len(s) {
-				if s[i] == '\\' {
-					i++
-					if i < len(s) {
-						i++
-					}
-					continue
-				}
-				if s[i] == '\'' {
-					i++
-					closed = true
+		}
+		closed := false
+		var val []byte
+		for i < len(s) {
+			if quoted && s[i] == '\'' {
+				i++
+				closed = true
+				break
+			}
+			if !quoted && isConninfoSpace(s[i]) {
+				break
+			}
+			if s[i] == '\\' {
+				i++
+				if i >= len(s) {
 					break
 				}
-				i++
 			}
-			if !closed {
-				return invalid("unterminated quoted string in connection info string")
-			}
-		} else {
-			for i < len(s) && !isConninfoSpace(s[i]) {
-				if s[i] == '\\' {
-					i++
-					if i < len(s) {
-						i++
-					}
-					continue
-				}
-				i++
-			}
+			val = append(val, s[i])
+			i++
+		}
+		if quoted && !closed {
+			return nil, errors.New("unterminated quoted string in connection info string")
 		}
 		if !libpqConninfoKeywords[name] {
-			return invalid(fmt.Sprintf("invalid connection option %q", name))
+			return nil, fmt.Errorf("invalid connection option %q", name)
 		}
+		opts[name] = string(val)
 	}
-	return nil
+	return opts, nil
 }
 
 // isConninfoSpace mirrors the isspace() calls in conninfo_parse.

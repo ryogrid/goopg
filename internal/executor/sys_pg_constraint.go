@@ -108,28 +108,10 @@ func buildPGConstraintRowForDomainCheck(d *catalog.Domain, chk catalog.DomainChe
 	}
 }
 
-func pgConstraintRel(ctx *Context) storage.RelFileNode {
-	return storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
-		RelOid: pgConstraintRelOID,
-		Fork:   storage.MainFork,
-	}
-}
-
-// pgConstraintTableRel is pgConstraintRel's per-database twin, for rows that
-// hang off a TABLE rather than a domain.
-//
-// R126: domain CHECK rows are pinned to DefaultDBOid (pgConstraintRel above)
-// plus an explicit mirror, because a domain's own pg_type row is. A foreign
-// key belongs to a table, and a table's pg_class row routes through
-// tableCatalogHeapDBOid — "rows written to a distinct database's own catalog
-// heap live ONLY there" (tableCatalogDBOids' header). Writing an FK to
-// DefaultDBOid would leave it invisible to the per-DB reload for every table
-// outside `postgres`, which is where the TPC-H corpus lives.
-//
-// Consequence, stated because the two are easy to confuse: the FK reload pass
-// and the domain CHECK reload pass read DIFFERENT databases by design
-// (DefaultDBOid + the per-DB sweep vs cat.DBOID()).
+// pgConstraintTableRel is the session database's pg_constraint heap: the row
+// lives beside the table's or the domain's own row, where the per-database
+// reload looks for it. Until P0-E25 a domain's CHECK went to the default
+// database's heap whatever database the domain was in.
 func pgConstraintTableRel(ctx *Context) storage.RelFileNode {
 	return storage.RelFileNode{
 		DBOid:  tableCatalogHeapDBOid(ctx),
@@ -716,7 +698,7 @@ func writeForeignKeyConstraintRow(ctx *Context, fk catalog.ForeignKey, conrelid,
 // writeDomainCheckConstraintRow journals one domain CHECK as a pg_constraint
 // heap INSERT (XLOG_HEAP_INSERT).
 func writeDomainCheckConstraintRow(ctx *Context, d *catalog.Domain, chk catalog.DomainCheck) error {
-	_, err := writeHeapRowCanonical(ctx, pgConstraintRel(ctx), PGConstraintColumnsPG18(),
+	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(),
 		buildPGConstraintRowForDomainCheck(d, chk))
 	return err
 }
@@ -724,7 +706,7 @@ func writeDomainCheckConstraintRow(ctx *Context, d *catalog.Domain, chk catalog.
 // deleteConstraintRowByOID stamps xmax on the pg_constraint row whose oid
 // column matches (DROP CONSTRAINT / DROP DOMAIN / pre-update delete).
 func deleteConstraintRowByOID(ctx *Context, conOID uint32, xmax storage.TransactionID) {
-	stampCatalogRows(ctx, pgConstraintRel(ctx), xmax, func(data []byte) bool {
+	stampOwnAndLegacyCatalogRows(ctx, pgConstraintRelOID, xmax, func(data []byte) bool {
 		if len(data) < 4 {
 			return false
 		}

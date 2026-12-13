@@ -4,9 +4,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -154,7 +156,11 @@ func EncodeHeapInsertPGVis(rel storage.RelFileNode, blk storage.BlockNumber, lin
 
 	mainData := make([]byte, sizeOfXLogHeapInsertData)
 	binary.LittleEndian.PutUint16(mainData[0:2], lineSlot) // offnum
-	mainData[2] = xlhInsertContainsNewTuple                // flags
+	// XLH_INSERT_CONTAINS_NEW_TUPLE unless the insert is
+	// HEAP_INSERT_NO_LOGICAL (an in-place rewrite, no_logical_insert.go).
+	if !InsertIsNoLogical(rel, storage.TransactionID(xid)) {
+		mainData[2] = xlhInsertContainsNewTuple // flags
+	}
 	if visCleared {
 		mainData[2] |= xlogHeapInsertAllVisibleCleared
 	}
@@ -281,6 +287,23 @@ func EncodeHeapHotUpdatePG(rel storage.RelFileNode, blk storage.BlockNumber, old
 // XLH_UPDATE_OLD_ALL_VISIBLE_CLEARED for the old page, and a HOT update has
 // no other page.
 func EncodeHeapHotUpdatePGVis(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, newTuple []byte, visCleared bool) ([]byte, error) {
+	return EncodeHeapHotUpdatePGOld(rel, blk, oldSlot, newSlot, xmax, newTuple, nil, visCleared)
+}
+
+// xlhUpdateContainsOldTuple is PG's XLH_UPDATE_CONTAINS_OLD_TUPLE
+// (heapam_xlog.h): main data carries the old tuple after xl_heap_update.
+const xlhUpdateContainsOldTuple uint8 = 0x04
+
+// xlhUpdateContainsOldKey is PG's XLH_UPDATE_CONTAINS_OLD_KEY: the old
+// tuple in main data holds only the replica identity key.
+const xlhUpdateContainsOldKey uint8 = 0x08
+
+// EncodeHeapHotUpdatePGOld is EncodeHeapHotUpdatePGVis carrying the old
+// tuple for logical decoding: log_heap_update appends ExtractReplicaIdentity's
+// old tuple to main data (xl_heap_header + the tuple bytes past the fixed
+// header) and sets XLH_UPDATE_CONTAINS_OLD_TUPLE when the relation's replica
+// identity is FULL at wal_level = logical. oldTuple nil omits it.
+func EncodeHeapHotUpdatePGOld(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, newTuple, oldTuple []byte, visCleared bool) ([]byte, error) {
 	if len(newTuple) < storage.SizeOfHeapTupleHeaderData {
 		return nil, fmt.Errorf("wal: heap-hot-update new tuple %d bytes < fixed header %d", len(newTuple), storage.SizeOfHeapTupleHeaderData)
 	}
@@ -294,6 +317,10 @@ func EncodeHeapHotUpdatePGVis(rel storage.RelFileNode, blk storage.BlockNumber, 
 	}
 	// new_xmax [8:12] stays 0 (the new tuple is not deleted).
 	binary.LittleEndian.PutUint16(mainData[12:14], newSlot) // new_offnum
+	if len(oldTuple) >= storage.SizeOfHeapTupleHeaderData {
+		mainData[7] |= xlhUpdateContainsOldTuple
+		mainData = append(mainData, heapHeaderPlusData(oldTuple)...)
+	}
 
 	return framedAssemble(RmgrHeap, xlogHeapHotUpdate, uint32(xmax), mainData, []BlockRef{{
 		ID: 0, Rel: rel, Block: blk, Data: heapHeaderPlusData(newTuple),
@@ -449,8 +476,57 @@ func TimestampTzNow() int64 {
 // recovery_target_time, pg_waldump and a standby's
 // pg_last_xact_replay_timestamp() read. The un-timed encoders write 0.
 func EncodeXactCommitPGWithRelsAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, hasInvals bool) ([]byte, error) {
+	return EncodeXactCommitPGWithStatsAt(xactTime, xid, subxacts, rels, nil, hasInvals)
+}
+
+// EncodeXactCommitPGWithStatsAt is EncodeXactCommitPGWithRelsAt plus the
+// cumulative-statistics entries of the objects the transaction dropped
+// (pgstat_get_transactional_drops(true)): a non-empty stats adds
+// xinfo{HAS_DROPPED_STATS} + xl_xact_stats_items{nitems, items[]} after the
+// relfilelocators chunk and before the invals (xact.c:5948-5954). A standby
+// replaying the commit drops those entries
+// (xact_redo_commit → pgstat_execute_transactional_drops).
+func EncodeXactCommitPGWithStatsAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, stats []transam.XactStatsItem, hasInvals bool) ([]byte, error) {
+	return EncodeXactCommitPGWithOriginAt(xactTime, xid, subxacts, rels, stats, hasInvals, transam.TxnOrigin{})
+}
+
+// XactOption adjusts a commit / abort record.
+type XactOption uint8
+
+// XactAELocks sets XACT_XINFO_HAS_AE_LOCKS: the transaction took (and
+// logged, XLOG_STANDBY_LOCK) an AccessExclusiveLock, so a hot standby
+// releases the replayed locks when it replays this record
+// (StandbyReleaseLockTree; XactLogCommitRecord / XactLogAbortRecord set it
+// from XACT_FLAGS_ACQUIREDACCESSEXCLUSIVELOCK). Without it the standby keeps
+// the lock forever. M0149-0031a.
+const XactAELocks XactOption = 1
+
+// xactXinfoHasAELocks is XACT_XINFO_HAS_AE_LOCKS (xact.h).
+const xactXinfoHasAELocks = 1 << 6
+
+func xactOptsXinfo(opts []XactOption) uint32 {
+	var x uint32
+	for _, o := range opts {
+		if o == XactAELocks {
+			x |= xactXinfoHasAELocks
+		}
+	}
+	return x
+}
+
+// xactXinfoHasOrigin is XACT_XINFO_HAS_ORIGIN (xact.h).
+const xactXinfoHasOrigin = 1 << 5
+
+// EncodeXactCommitPGWithOriginAt is EncodeXactCommitPGWithStatsAt for a
+// transaction applying changes from a replication origin
+// (replorigin_session_origin != InvalidRepOriginId): XactLogCommitRecord
+// adds xinfo HAS_ORIGIN + xl_xact_origin{origin_lsn, origin_timestamp}
+// last, and the record header names the origin (XLOG_INCLUDE_ORIGIN), which
+// logical decoding filters on (DecodeCommit → FilterByOrigin). A zero
+// origin.ID writes the plain record. M0149-0062a.
+func EncodeXactCommitPGWithOriginAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, stats []transam.XactStatsItem, hasInvals bool, origin transam.TxnOrigin, opts ...XactOption) ([]byte, error) {
 	info := xlogXactCommit
-	var xinfo uint32
+	xinfo := xactOptsXinfo(opts)
 	if hasInvals {
 		xinfo |= xactXinfoHasInvals
 	}
@@ -460,6 +536,12 @@ func EncodeXactCommitPGWithRelsAt(xactTime int64, xid storage.TransactionID, sub
 	if len(rels) > 0 {
 		xinfo |= xactXinfoHasRelfilelocators
 	}
+	if len(stats) > 0 {
+		xinfo |= xactXinfoHasDroppedStats
+	}
+	if origin.ID != 0 {
+		xinfo |= xactXinfoHasOrigin
+	}
 	mainData := binary.LittleEndian.AppendUint64(nil, uint64(xactTime)) // xact_time
 	if xinfo != 0 {
 		info |= xlogXactHasInfo
@@ -467,12 +549,24 @@ func EncodeXactCommitPGWithRelsAt(xactTime int64, xid storage.TransactionID, sub
 	}
 	mainData = appendXactSubxacts(mainData, subxacts)
 	mainData = appendXactRelFileLocators(mainData, rels)
+	mainData = appendXactStatsItems(mainData, stats)
 	if hasInvals {
-		// nmsgs = 0 (goopg carries no message array). The invals chunk is last
-		// of the chunks goopg writes, matching upstream's order.
+		// nmsgs = 0 (goopg carries no message array), matching upstream's
+		// chunk order.
 		mainData = binary.LittleEndian.AppendUint32(mainData, 0)
 	}
-	return framedAssemble(RmgrXact, info, uint32(xid), mainData, nil)
+	if origin.ID == 0 {
+		return framedAssemble(RmgrXact, info, uint32(xid), mainData, nil)
+	}
+	// xl_xact_origin{origin_lsn XLogRecPtr, origin_timestamp TimestampTz}.
+	mainData = binary.LittleEndian.AppendUint64(mainData, origin.LSN)
+	mainData = binary.LittleEndian.AppendUint64(mainData, uint64(origin.Time))
+	var env [pgAssembledEnvelopeHeader]byte
+	env[0] = pgAssembledMarker
+	env[1] = byte(RmgrXact)
+	env[2] = info
+	binary.LittleEndian.PutUint32(env[3:7], uint32(xid))
+	return assembleXLogRecordOriginInto(env[:], mainData, nil, origin.ID)
 }
 
 // appendXactSubxacts appends xl_xact_subxacts{nsubxacts, subxacts[]} when
@@ -484,6 +578,23 @@ func appendXactSubxacts(mainData []byte, subxacts []storage.TransactionID) []byt
 	mainData = binary.LittleEndian.AppendUint32(mainData, uint32(int32(len(subxacts))))
 	for _, sub := range subxacts {
 		mainData = binary.LittleEndian.AppendUint32(mainData, uint32(sub))
+	}
+	return mainData
+}
+
+// appendXactStatsItems appends xl_xact_stats_items{nitems, items[]} when
+// stats is non-empty. Each xl_xact_stats_item is {kind int, dboid Oid,
+// objid_lo uint32, objid_hi uint32}.
+func appendXactStatsItems(mainData []byte, stats []transam.XactStatsItem) []byte {
+	if len(stats) == 0 {
+		return mainData
+	}
+	mainData = binary.LittleEndian.AppendUint32(mainData, uint32(int32(len(stats))))
+	for _, it := range stats {
+		mainData = binary.LittleEndian.AppendUint32(mainData, uint32(it.Kind))
+		mainData = binary.LittleEndian.AppendUint32(mainData, it.DBOid)
+		mainData = binary.LittleEndian.AppendUint32(mainData, uint32(it.ObjID))
+		mainData = binary.LittleEndian.AppendUint32(mainData, uint32(it.ObjID>>32))
 	}
 	return mainData
 }
@@ -503,7 +614,7 @@ func appendXactRelFileLocators(mainData []byte, rels []storage.RelFileNode) []by
 		case r.DBOid == 0:
 			spc = pgGlobalTableSpaceOID
 		case spc == 0:
-			spc = pgDefaultTableSpaceOID
+			spc = storage.DatabaseTablespace(r.DBOid)
 		}
 		mainData = binary.LittleEndian.AppendUint32(mainData, spc)
 		mainData = binary.LittleEndian.AppendUint32(mainData, storage.StorageDBOid(r.DBOid))
@@ -537,13 +648,24 @@ func EncodeXactAbortPGWithRels(xid storage.TransactionID, subxacts []storage.Tra
 // EncodeXactAbortPGWithRelsAt is EncodeXactAbortPGWithRels with the record's
 // xact_time (XactLogAbortRecord stores GetCurrentTransactionStopTimestamp).
 func EncodeXactAbortPGWithRelsAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode) ([]byte, error) {
+	return EncodeXactAbortPGWithStatsAt(xactTime, xid, subxacts, rels, nil)
+}
+
+// EncodeXactAbortPGWithStatsAt is EncodeXactAbortPGWithRelsAt plus the
+// stats entries of the objects the aborting transaction created
+// (pgstat_get_transactional_drops(false), XactLogAbortRecord's
+// HAS_DROPPED_STATS chunk, xact.c:6101-6107).
+func EncodeXactAbortPGWithStatsAt(xactTime int64, xid storage.TransactionID, subxacts []storage.TransactionID, rels []storage.RelFileNode, stats []transam.XactStatsItem, opts ...XactOption) ([]byte, error) {
 	info := xlogXactAbort
-	var xinfo uint32
+	xinfo := xactOptsXinfo(opts)
 	if len(subxacts) > 0 {
 		xinfo |= xactXinfoHasSubxacts
 	}
 	if len(rels) > 0 {
 		xinfo |= xactXinfoHasRelfilelocators
+	}
+	if len(stats) > 0 {
+		xinfo |= xactXinfoHasDroppedStats
 	}
 	mainData := binary.LittleEndian.AppendUint64(nil, uint64(xactTime)) // xact_time
 	if xinfo != 0 {
@@ -552,6 +674,7 @@ func EncodeXactAbortPGWithRelsAt(xactTime int64, xid storage.TransactionID, subx
 	}
 	mainData = appendXactSubxacts(mainData, subxacts)
 	mainData = appendXactRelFileLocators(mainData, rels)
+	mainData = appendXactStatsItems(mainData, stats)
 	return framedAssemble(RmgrXact, info, uint32(xid), mainData, nil)
 }
 
@@ -614,6 +737,7 @@ const (
 	// aborted the startup process at pruneheap.c:1677, taking the postmaster
 	// with it; an assert-disabled build would instead have silently applied a
 	// truncate-only prune to slots that still had storage).
+	xlhpIsCatalogRel       uint8 = 1 << 1 // XLHP_IS_CATALOG_REL (snapshot conflicts invalidate logical slots)
 	xlhpCleanupLock        uint8 = 1 << 2 // XLHP_CLEANUP_LOCK
 	xlhpHasConflictHorizon uint8 = 1 << 3 // XLHP_HAS_CONFLICT_HORIZON (snapshot horizon in main data)
 	xlhpHasFreezePlans     uint8 = 1 << 4 // XLHP_HAS_FREEZE_PLANS
@@ -622,9 +746,47 @@ const (
 	xlhpHasNowUnusedItems  uint8 = 1 << 7 // XLHP_HAS_NOW_UNUSED_ITEMS
 )
 
+// logicalWAL is XLogLogicalInfoActive(): wal_level is logical. goopg start
+// sets it from the GUC (SetWALLevelLogical). M0149-0039a.
+var logicalWAL atomic.Bool
+
+// SetWALLevelLogical records whether the server runs at wal_level logical.
+func SetWALLevelLogical(on bool) { logicalWAL.Store(on) }
+
+// catalogRelForLogical is RelationIsAccessibleInLogicalDecoding for the
+// relation a heap record touches: wal_level logical and a system catalog
+// (or a catalog's TOAST table), i.e. a relfilenode below
+// FirstNormalObjectId — goopg never rewrites a catalog, so its relfilenode is
+// its OID. Its prune and visible records then carry XLHP_IS_CATALOG_REL /
+// VISIBILITYMAP_XLOG_CATALOG_REL, which makes a standby's snapshot conflicts
+// invalidate logical slots (ResolveRecoveryConflictWithSnapshot).
+// A user table with user_catalog_table counts too (SetUserCatalogRelFunc,
+// M0149-0039). M0149-0039a.
+func catalogRelForLogical(rel storage.RelFileNode) bool {
+	if !logicalWAL.Load() || rel.RelOid == 0 {
+		return false
+	}
+	if rel.RelOid < firstNormalObjectID {
+		return true
+	}
+	// RelationIsUsedAsCatalogTable: a user table with user_catalog_table.
+	// M0149-0039.
+	if fn := userCatalogRel.Load(); fn != nil {
+		return (*fn)(rel)
+	}
+	return false
+}
+
+// userCatalogRel answers RelationIsUsedAsCatalogTable for a user relation's
+// relfilenode; goopg start installs it over the catalog (SetUserCatalogRelFunc).
+var userCatalogRel atomic.Pointer[func(storage.RelFileNode) bool]
+
+// SetUserCatalogRelFunc installs the user_catalog_table lookup the heap
+// emitters consult at wal_level logical. fn must not block. M0149-0039.
+func SetUserCatalogRelFunc(fn func(storage.RelFileNode) bool) { userCatalogRel.Store(&fn) }
+
 // sizeOfXLogHeapPruneData is PG's SizeOfHeapPrune: reason(1) + flags(1). A
-// snapshot_conflict_horizon (u4) follows when XLHP_HAS_CONFLICT_HORIZON is set;
-// goopg does not persist a horizon, so it is omitted.
+// snapshot_conflict_horizon (u4) follows when XLHP_HAS_CONFLICT_HORIZON is set.
 const sizeOfXLogHeapPruneData = 2
 
 // EncodeHeapPruneOptPG builds a PostgreSQL xl_heap_prune record for one page
@@ -637,7 +799,12 @@ const sizeOfXLogHeapPruneData = 2
 // sub-record order.
 // opcode = XLOG_HEAP2_PRUNE_ON_ACCESS; xl_xid = 0 (pruning is not transactional
 // user-data).
-func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16) ([]byte, error) {
+//
+// horizon is the prune's snapshotConflictHorizon (latest_xid_removed); when
+// valid the record sets XLHP_HAS_CONFLICT_HORIZON and carries it after the
+// flags, as log_heap_prune_and_freeze does, so a hot standby resolves
+// snapshot conflicts with it. M0149-0031a.
+func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redirects [][2]uint16, dead, unused []uint16, horizon uint32, image ...storage.Page) ([]byte, error) {
 	// XLHP_CLEANUP_LOCK unconditionally: goopg's prune redirects chain roots
 	// and reclaims slots that still have storage, which is precisely the
 	// full-prune shape upstream refuses to replay without this flag. See the
@@ -666,8 +833,17 @@ func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redi
 			blockData = binary.LittleEndian.AppendUint16(blockData, u)
 		}
 	}
+	if horizon != 0 {
+		flags |= xlhpHasConflictHorizon
+	}
+	if catalogRelForLogical(rel) {
+		flags |= xlhpIsCatalogRel
+	}
 	mainData := []byte{0, flags} // reason = 0, flags
-	return framedAssemble(RmgrHeap2, xlogHeap2PruneOnAccess, 0, mainData, []BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}})
+	if horizon != 0 {
+		mainData = binary.LittleEndian.AppendUint32(mainData, horizon)
+	}
+	return framedAssemble(RmgrHeap2, xlogHeap2PruneOnAccess, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}}, image))
 }
 
 // EncodeHeapVacuumCleanupPG builds the xl_heap_prune record VACUUM's second
@@ -677,7 +853,7 @@ func EncodeHeapPruneOptPG(rel storage.RelFileNode, blk storage.BlockNumber, redi
 // No XLHP_CLEANUP_LOCK: no tuple byte moves, so PG's redo only marks the items
 // unused and truncates the line-pointer array (heap_page_prune_execute's
 // lp_truncate_only arm). M0145-0008v.
-func EncodeHeapVacuumCleanupPG(rel storage.RelFileNode, blk storage.BlockNumber, unused []uint16) ([]byte, error) {
+func EncodeHeapVacuumCleanupPG(rel storage.RelFileNode, blk storage.BlockNumber, unused []uint16, image ...storage.Page) ([]byte, error) {
 	if len(unused) == 0 {
 		return nil, fmt.Errorf("wal: heap vacuum-cleanup record needs at least one now-unused item")
 	}
@@ -686,7 +862,10 @@ func EncodeHeapVacuumCleanupPG(rel storage.RelFileNode, blk storage.BlockNumber,
 		blockData = binary.LittleEndian.AppendUint16(blockData, u)
 	}
 	mainData := []byte{pruneReasonVacuumCleanup, xlhpHasNowUnusedItems}
-	return framedAssemble(RmgrHeap2, xlogHeap2PruneVacuumClean, 0, mainData, []BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}})
+	if catalogRelForLogical(rel) {
+		mainData[1] |= xlhpIsCatalogRel
+	}
+	return framedAssemble(RmgrHeap2, xlogHeap2PruneVacuumClean, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}}, image))
 }
 
 // pruneReasonVacuumCleanup is PG's PRUNE_VACUUM_CLEANUP (PruneReason, heapam.h),
@@ -710,7 +889,7 @@ const pruneReasonVacuumCleanup = 2
 // other fields unchanged, so PG's redo leaves those headers as goopg wrote
 // them, except xmin, which plans do not carry. goopg's own replay rewrites
 // xmin through PageFreezeBySlots. M0149-0002.
-func EncodeHeapFreezePG(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page, frozenSlots []uint16) ([]byte, error) {
+func EncodeHeapFreezePG(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page, frozenSlots []uint16, image ...storage.Page) ([]byte, error) {
 	if len(frozenSlots) == 0 {
 		return nil, fmt.Errorf("wal: heap-freeze with no frozen slots")
 	}
@@ -780,7 +959,10 @@ func EncodeHeapFreezePG(rel storage.RelFileNode, blk storage.BlockNumber, page s
 	// upstream's redo derives its buffer-lock mode and its lp_truncate_only
 	// decision from this bit alone (heapam_xlog.c:77,106).
 	mainData := []byte{0, xlhpHasFreezePlans | xlhpCleanupLock} // reason = 0, flags
-	return framedAssemble(RmgrHeap2, xlogHeap2PruneVacuumClean, 0, mainData, []BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}})
+	if catalogRelForLogical(rel) {
+		mainData[1] |= xlhpIsCatalogRel
+	}
+	return framedAssemble(RmgrHeap2, xlogHeap2PruneVacuumClean, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: blockData}}, image))
 }
 
 // sizeOfXLogBtreeSplitData is PG's SizeOfBtreeSplit: level(4) + firstrightoff(2)
@@ -985,20 +1167,33 @@ const sizeOfXLogBtreeVacuumData = 4
 // The image form is upstream-legal for the same reason block 0 of the split
 // record is: redo takes BLK_RESTORED and skips the incremental arm entirely.
 // xl_xid = 0 (index maintenance is not a logical user-data event).
-func EncodeBtreeVacuumPG(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16) ([]byte, error) {
+func EncodeBtreeVacuumPG(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate) ([]byte, error) {
 	if len(page) != storage.BlockSize {
 		return nil, fmt.Errorf("wal: btree-vacuum page must be %d bytes", storage.BlockSize)
 	}
-	incremental := len(deleted) > 0 && len(prePage) == storage.BlockSize &&
-		nbtree.CheckVacuumDelete(prePage, page, deleted) == nil
+	incremental := len(deleted)+len(updates) > 0 && len(prePage) == storage.BlockSize &&
+		nbtree.CheckVacuumDelete(prePage, page, deleted, updates...) == nil
 
 	mainData := make([]byte, sizeOfXLogBtreeVacuumData)
 	var block BlockRef
 	if incremental {
+		// Block data in _bt_delitems_vacuum's order (nbtxlog.h): deleted
+		// offsets, updated offsets, then one xl_btree_update per updated
+		// offset — the layout decodeXLogBtreeDeletePayload reads back.
 		binary.LittleEndian.PutUint16(mainData[0:2], uint16(len(deleted)))
-		blockData := make([]byte, 0, 2*len(deleted))
+		binary.LittleEndian.PutUint16(mainData[2:4], uint16(len(updates)))
+		blockData := make([]byte, 0, 2*(len(deleted)+2*len(updates)))
 		for _, off := range deleted {
 			blockData = binary.LittleEndian.AppendUint16(blockData, off)
+		}
+		for _, u := range updates {
+			blockData = binary.LittleEndian.AppendUint16(blockData, u.Offset)
+		}
+		for _, u := range updates {
+			blockData = binary.LittleEndian.AppendUint16(blockData, uint16(len(u.DeleteTIDs)))
+			for _, t := range u.DeleteTIDs {
+				blockData = binary.LittleEndian.AppendUint16(blockData, t)
+			}
 		}
 		block = BlockRef{ID: 0, Rel: rel, Block: blk, Data: blockData}
 	} else {
@@ -1361,7 +1556,7 @@ func EncodeSmgrCreatePG(rel storage.RelFileNode, xid storage.TransactionID) ([]b
 		// block-ref encoder above.
 		spc = pgGlobalTableSpaceOID
 	case spc == 0:
-		spc = pgDefaultTableSpaceOID
+		spc = storage.DatabaseTablespace(rel.DBOid)
 	}
 	mainData := make([]byte, 0, 16)
 	mainData = binary.LittleEndian.AppendUint32(mainData, spc)
@@ -1392,7 +1587,7 @@ func EncodeSmgrTruncatePG(rel storage.RelFileNode, blkno storage.BlockNumber, fl
 	case rel.DBOid == 0:
 		spc = pgGlobalTableSpaceOID
 	case spc == 0:
-		spc = pgDefaultTableSpaceOID
+		spc = storage.DatabaseTablespace(rel.DBOid)
 	}
 	mainData := make([]byte, 0, 20)
 	mainData = binary.LittleEndian.AppendUint32(mainData, uint32(blkno))
@@ -1439,6 +1634,20 @@ func EncodeDbaseCreateWalLogPG(dbOID, tsOID uint32, xid storage.TransactionID) (
 	mainData = binary.LittleEndian.AppendUint32(mainData, dbOID)
 	mainData = binary.LittleEndian.AppendUint32(mainData, tsOID)
 	return framedAssemble(RmgrDbase, xlogDbaseCreateWalLog, uint32(xid), mainData, nil)
+}
+
+// EncodeDbaseCreateFileCopyPG builds PG's RM_DBASE XLOG_DBASE_CREATE_FILE_COPY
+// record: xl_dbase_create_file_copy_rec {db_id, tablespace_id, src_db_id,
+// src_tablespace_id} (dbcommands_xlog.h), logged once per copied tablespace
+// directory by CreateDatabaseUsingFileCopy. Its redo copies the source
+// directory into the new one (applyDbaseCreateFileCopy). M0149-0030b.
+func EncodeDbaseCreateFileCopyPG(dbOID, tsOID, srcDBOID, srcTsOID uint32, xid storage.TransactionID) ([]byte, error) {
+	mainData := make([]byte, 0, 16)
+	mainData = binary.LittleEndian.AppendUint32(mainData, dbOID)
+	mainData = binary.LittleEndian.AppendUint32(mainData, tsOID)
+	mainData = binary.LittleEndian.AppendUint32(mainData, srcDBOID)
+	mainData = binary.LittleEndian.AppendUint32(mainData, srcTsOID)
+	return framedAssemble(RmgrDbase, xlogDbaseCreateFileCopy, uint32(xid), mainData, nil)
 }
 
 // EncodeDbaseDropPG builds a PostgreSQL RM_DBASE drop record (XLOG_DBASE_DROP)
@@ -1551,6 +1760,9 @@ func EncodeHeapVisiblePG(rel storage.RelFileNode, heapBlk storage.BlockNumber, s
 	mainData := make([]byte, sizeOfXLogHeapVisibleData)
 	binary.LittleEndian.PutUint32(mainData[0:4], uint32(snapshotConflictHorizon))
 	mainData[4] = flags
+	if catalogRelForLogical(heapRel) {
+		mainData[4] |= xlogVisibilitymapXLogCatalogRel
+	}
 	return framedAssemble(RmgrHeap2, xlogHeap2Visible, 0, mainData, []BlockRef{
 		{ID: 0, Rel: vmRel, Block: storage.VMBlockForHeapBlock(heapBlk)},
 		{ID: 1, Rel: heapRel, Block: heapBlk},
@@ -1630,6 +1842,51 @@ func EncodeRunningXactsPG(nextXid, oldestRunning, latestCompleted uint32, xids [
 	return framedAssemble(RmgrStandby, xlogStandbyRunningXacts, 0, mainData, nil)
 }
 
+// StandbyLock is one xl_standby_lock: the AccessExclusiveLock a transaction
+// took on a relation (standbydefs.h).
+type StandbyLock struct {
+	Xid    uint32
+	DbOid  uint32
+	RelOid uint32
+}
+
+// EncodeStandbyLockPG builds XLOG_STANDBY_LOCK (LogAccessExclusiveLocks,
+// standby.c): xl_standby_locks {int nlocks; xl_standby_lock locks[]}, each
+// {xid, dbOid, relOid}. The header names xid, the transaction that took the
+// locks (XLogInsert's GetCurrentTransactionIdIfAny). A standby replays it by
+// taking the same AccessExclusiveLocks for that transaction, which is what
+// makes a standby session holding a conflicting lock a recovery conflict.
+// M0149-0031a.
+func EncodeStandbyLockPG(xid uint32, locks []StandbyLock) ([]byte, error) {
+	le := binary.LittleEndian
+	mainData := le.AppendUint32(nil, uint32(int32(len(locks))))
+	for _, l := range locks {
+		mainData = le.AppendUint32(mainData, l.Xid)
+		mainData = le.AppendUint32(mainData, l.DbOid)
+		mainData = le.AppendUint32(mainData, l.RelOid)
+	}
+	return framedAssemble(RmgrStandby, xlogStandbyLock, xid, mainData, nil)
+}
+
+// DecodeStandbyLocks parses XLOG_STANDBY_LOCK's xl_standby_locks main data
+// (EncodeStandbyLockPG's inverse). M0149-0031a.
+func DecodeStandbyLocks(mainData []byte) ([]StandbyLock, error) {
+	le := binary.LittleEndian
+	if len(mainData) < 4 {
+		return nil, fmt.Errorf("wal: xl_standby_locks main-data len %d (want >= 4)", len(mainData))
+	}
+	n := int32(le.Uint32(mainData))
+	if n < 0 || len(mainData) < 4+12*int(n) {
+		return nil, fmt.Errorf("wal: xl_standby_locks nlocks %d does not fit main-data len %d", n, len(mainData))
+	}
+	out := make([]StandbyLock, n)
+	for i := range out {
+		b := mainData[4+12*i:]
+		out[i] = StandbyLock{Xid: le.Uint32(b), DbOid: le.Uint32(b[4:]), RelOid: le.Uint32(b[8:])}
+	}
+	return out, nil
+}
+
 // EncodeXLogNextOidPG builds the pre-assembled envelope for an XLOG_NEXTOID
 // record carrying nextOID — the encode sibling of DecodeXLogNextOid.
 //
@@ -1700,4 +1957,43 @@ func EncodeXLogFPWChangePG(fpw bool) ([]byte, error) {
 		body[0] = 1
 	}
 	return framePGAssembled(RmgrXLog, xlogXLogFPWChange, 0, body), nil
+}
+
+// sizeofSharedInvalidationMessage is sizeof(SharedInvalidationMessage).
+const sizeofSharedInvalidationMessage = 16
+
+// EncodeXactInvalidationsPG builds PG's XLOG_XACT_INVALIDATIONS record
+// (LogLogicalInvalidations, wal_level = logical): xl_xact_invals {int nmsgs;
+// SharedInvalidationMessage msgs[]} with one SharedInvalRelcacheMsg {id = -2,
+// dbId, relId} per relation, and xid in the record header. Logical decoding
+// marks the transaction as having catalog changes from it
+// (ReorderBufferXidSetCatalogChanges), so a decoder's historic snapshot sees
+// the catalog rows the transaction wrote. M0149-0036.
+func EncodeXactInvalidationsPG(xid storage.TransactionID, dbOID uint32, relOIDs []uint32) ([]byte, error) {
+	main := make([]byte, 4+sizeofSharedInvalidationMessage*len(relOIDs))
+	le := binary.LittleEndian
+	le.PutUint32(main[0:4], uint32(int32(len(relOIDs))))
+	for i, rel := range relOIDs {
+		m := main[4+i*sizeofSharedInvalidationMessage:]
+		m[0] = uint8(0xFE) // sharedInvalRelcacheID (-2) as int8
+		le.PutUint32(m[4:8], dbOID)
+		le.PutUint32(m[8:12], rel)
+	}
+	return framedAssemble(RmgrXact, xlogXactInvalidations, uint32(xid), main, nil)
+}
+
+// withFullPageImage attaches a full-page write to block 0 when image holds a
+// page: XLogRecordAssemble's needs_backup case for a REGBUF_STANDARD buffer.
+// The block's data is dropped (only REGBUF_KEEP_DATA keeps it) and the image is
+// flagged BKPIMAGE_APPLY, so redo restores it instead of running the change —
+// while the record keeps its rmgr, info and main data, which is what a
+// standby's conflict handling reads (snapshotConflictHorizon,
+// XLHP_CLEANUP_LOCK). M0149-0031f.
+func withFullPageImage(blocks []BlockRef, image []storage.Page) []BlockRef {
+	if len(image) == 0 || image[0] == nil || len(blocks) == 0 {
+		return blocks
+	}
+	blocks[0].Data = nil
+	blocks[0].Image = &FullPageImage{Page: image[0], Apply: true}
+	return blocks
 }

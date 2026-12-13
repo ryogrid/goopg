@@ -122,7 +122,7 @@ func TestAppendRelChildIndexPaths(t *testing.T) {
 	}
 	for _, c := range []struct{ q, rows string }{
 		{"select count(*), sum(a) from pa where b = 'v12'", "10|45120"},
-		{"select a, b, tableoid::regclass from pa where b = 'v12' order by a limit 3", "12|v12|pa_1;1012|v12|pa_1;2012|v12|pa_1"},
+		{"select a, b, tableoid::regclass::text from pa where b = 'v12' order by a limit 3", "12|v12|pa_1;1012|v12|pa_1;2012|v12|pa_1"},
 		{"select max(a) from pa where c = 3", "9999"},
 	} {
 		if got := strings.Join(renderRows(runSQLWith(t, ctx, c.q, ps)), ";"); got != c.rows {

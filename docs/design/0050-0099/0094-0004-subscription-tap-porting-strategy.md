@@ -25,6 +25,11 @@ A subscription test is portable in M0094 if:
 ## Ported Tests
 
 ### TestPort_Subscription001RepChanges
+
+> **Replaced by M0149\-0080 \(2026\-12\-01\):** the test of this name now uses real servers in three pairings and lives in
+> `internal/testport/subscription_001_rep_changes_test.go`. This document describes the old in\-process version. See
+> [0149\-0080](../0100-0149/0149-0080-subscription-rep-changes.md).
+
 **Upstream:** `postgres/src/test/subscription/t/001_rep_changes.pl`
 **Rationale:** The canonical logical replication smoke test. Creates a publication
 and subscription, verifies INSERT, UPDATE, and DELETE are replicated. Also tests
@@ -46,6 +51,11 @@ and subscription, verifies INSERT, UPDATE, and DELETE are replicated. Also tests
   WAL, no GUC needed.
 
 ### TestPort_Subscription004Sync
+
+> **Replaced by M0149\-0081 \(2026\-12\-01\):** the test of this name now uses real servers in three pairings and lives in
+> `internal/testport/subscription_004_sync_test.go`. This document describes the old in\-process version. See
+> [0149\-0081](../0100-0149/0149-0081-subscription-sync.md).
+
 **Upstream:** `postgres/src/test/subscription/t/004_sync.pl`
 **Rationale:** Tests initial table synchronisation: when a subscription is created
 against a non-empty table, the sync worker copies the existing rows and then
@@ -66,6 +76,11 @@ no duplicates.
   `srsubstate` correctly on completion.
 
 ### TestPort_Subscription026Stats
+
+> **Replaced by M0149\-0082 \(2026\-12\-01\):** the test of this name now uses real servers in three pairings and lives in
+> `internal/testport/subscription_026_stats_test.go`. This document describes the old in\-process version. See
+> [0149\-0082](../0100-0149/0149-0082-subscription-stats.md).
+
 **Upstream:** `postgres/src/test/subscription/t/026_stats.pl`
 **Rationale:** Tests that `pg_stat_subscription` and `pg_stat_replication` are
 populated with accurate metrics during active replication.
@@ -86,7 +101,8 @@ populated with accurate metrics during active replication.
 
 ## Port Pattern
 
-All tests live in `internal/testport/subscription_port_test.go`. The file starts with:
+All three tests first lived in `internal/testport/subscription_port_test.go`, which is gone: M0149\-0080 to \-0082
+replaced them. The file starts with:
 
 ```go
 // Package testport contains oracle TAP test ports for goopg.

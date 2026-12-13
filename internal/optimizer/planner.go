@@ -370,8 +370,8 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 
 	case *parser.CreatePublicationStmt, *parser.DropPublicationStmt,
 		*parser.CreateSubscriptionStmt, *parser.DropSubscriptionStmt,
-		*parser.AlterPublicationOwnerStmt, *parser.AlterPublicationTablesStmt, *parser.AlterPublicationOptionsStmt, *parser.AlterSubscriptionOwnerStmt,
-		*parser.AlterSubscriptionEnableStmt, *parser.AlterSubscriptionSetStmt, *parser.AlterSubscriptionPublicationsStmt:
+		*parser.AlterPublicationOwnerStmt, *parser.AlterPublicationRenameStmt, *parser.AlterPublicationTablesStmt, *parser.AlterPublicationOptionsStmt, *parser.AlterSubscriptionOwnerStmt,
+		*parser.AlterSubscriptionEnableStmt, *parser.AlterSubscriptionConnectionStmt, *parser.AlterSubscriptionRenameStmt, *parser.AlterSubscriptionSkipStmt, *parser.AlterSubscriptionSetStmt, *parser.AlterSubscriptionPublicationsStmt:
 		// M0008 logical-replication DDL flows through DDL too;
 		// the executor's DDL operator handles them by mutating
 		// the runtime's *catalog.PubSub registry. See
@@ -383,7 +383,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		return &DDL{pos: stmt.Pos(), Stmt: stmt}, nil
 
 	case *parser.BeginStmt:
-		return &Transaction{pos: s.Pos(), Verb: TxBegin, IsolationLevel: s.IsolationLevel, ReadOnly: s.ReadOnly, Deferrable: s.Deferrable}, nil
+		return &Transaction{pos: s.Pos(), Verb: TxBegin, IsolationLevel: s.IsolationLevel, ReadOnly: s.ReadOnly, ReadWrite: s.ReadWrite, Deferrable: s.Deferrable}, nil
 	case *parser.CommitStmt:
 		return &Transaction{pos: s.Pos(), Verb: TxCommit}, nil
 	case *parser.RollbackStmt:
@@ -452,7 +452,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 
 func toPlanError(err error) error {
 	if ae, ok := err.(*analyzer.AnalyzeError); ok {
-		return &PlanError{Pos: ae.Pos, Code: ae.Code, Message: ae.Message, Hint: ae.Hint}
+		return &PlanError{Pos: ae.Pos, Code: ae.Code, Message: ae.Message, Hint: ae.Hint, Detail: ae.Detail}
 	}
 	return err
 }
@@ -4572,6 +4572,10 @@ func nodeReferencesOuter(n Node) bool {
 			}
 		}
 		return false
+	case *PgPartitionTree:
+		// `FROM t, LATERAL pg_partition_tree(t.oid)`: a lateral argument, as
+		// for pg_options_to_table below. M0149-0062a.
+		return exprContainsColumnRef(x.Arg)
 	case *PgOptionsToTable:
 		// `FROM t, LATERAL pg_options_to_table(t.opts)`: the argument is a
 		// plain *ColumnRef against the left sibling, so the wrapping Join has
@@ -4580,6 +4584,14 @@ func nodeReferencesOuter(n Node) bool {
 		// row, and the query died with "column ref opts/1 on nil slot"
 		// (review/260831-2 EO2-6).
 		return exprContainsColumnRef(x.Arg)
+	case *Join:
+		// `FROM p, LATERAL f(p.x) g JOIN t ON …`: the lateral reference sits
+		// in a leaf of an explicit JOIN that is itself the comma item
+		// (check_publications_origin's query). A lateral Join's right side
+		// binds to its own left sibling, not to this scope. M0149-0062a.
+		// The general walk (outer refs anywhere, the join's own predicates
+		// included) still applies.
+		return planHasOuterRef(x) || nodeReferencesOuter(x.Left) || (!x.Lateral && nodeReferencesOuter(x.Right))
 	case *OrdinalityWrap:
 		// WITH ORDINALITY wraps the underlying SRF node; unwrap so a
 		// correlated argument is still detected under the wrapper.
@@ -5346,7 +5358,34 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				if memberAlias == "" && len(leaves) > 1 {
 					memberAlias = strings.ToLower(tbl.Name)
 				}
+				// expand_partitioned_rtentry gives an intermediate
+				// partitioned child its own RTE just before its own
+				// partitions (depth first). It is named only when a node
+				// references it — the Merge Append of a sub-partitioned
+				// member (M0148-0001c3a8c) — so its RTID is allocated here
+				// in that position and kept on the appendrel.
+				var subpartRTIDs map[uint32]int32
 				for _, leaf := range leaves {
+					if len(leaves) > 1 {
+						var chain []*catalog.Table
+						for anc := leaf; anc != nil && anc.PartitionParentOID != 0 && anc.PartitionParentOID != tbl.OID; {
+							p, ok := im.LookupTableByOID(anc.PartitionParentOID)
+							if !ok {
+								break
+							}
+							chain = append(chain, p)
+							anc = p
+						}
+						for ci := len(chain) - 1; ci >= 0; ci-- {
+							if _, done := subpartRTIDs[chain[ci].OID]; done {
+								continue
+							}
+							if subpartRTIDs == nil {
+								subpartRTIDs = map[uint32]int32{}
+							}
+							subpartRTIDs[chain[ci].OID] = scope.Alloc()
+						}
+					}
 					leafRTID := rtid
 					if !firstLeaf {
 						leafRTID = scope.Alloc()
@@ -5383,6 +5422,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 						top.AppendRelName = strings.ToLower(tbl.Name)
 					}
 					top.partScheme = newPartScheme(tbl, leaves)
+					top.subpartRTIDs = subpartRTIDs
 				}
 				if root != nil {
 					b.tableOidColIdx = len(b.table.Columns)
@@ -6665,12 +6705,40 @@ func projectSetCompositeSchema(name string) Schema {
 	switch name {
 	case "pg_get_publication_tables":
 		return Schema{
+			SchemaColumn{Name: "pubid", Type: catalog.Type{Name: "oid"}},
 			SchemaColumn{Name: "relid", Type: catalog.Type{Name: "oid"}},
-			SchemaColumn{Name: "attrs", Type: catalog.Type{Name: "text"}},
-			SchemaColumn{Name: "qual", Type: catalog.Type{Name: "text"}},
+			SchemaColumn{Name: "attrs", Type: catalog.Type{Name: "int2vector"}},
+			SchemaColumn{Name: "qual", Type: catalog.Type{Name: "pg_node_tree"}},
 		}
 	}
 	return nil
+}
+
+// builtinSRFRoutine is the synthetic routine a select-list call of a
+// built-in table function runs through (UserSrfCol, Language "internal"),
+// or nil when fc is not one or has an argument count pg_proc does not
+// accept. Its return type is the single column's type, or record.
+func builtinSRFRoutine(fc *parser.FuncCall) *catalog.Routine {
+	if fc.Name.Schema != "" && !strings.EqualFold(fc.Name.Schema, "pg_catalog") {
+		return nil
+	}
+	name := strings.ToLower(fc.Name.Name)
+	spec, ok := builtinSRFSpecs[name]
+	if !ok || len(fc.Args) < spec.minArgs || len(fc.Args) > spec.maxArgs {
+		return nil
+	}
+	if name == "pg_ls_dir" && len(fc.Args) == 2 {
+		return nil
+	}
+	cols, ok := catalog.LookupBuiltinSRFColumns(name)
+	if !ok {
+		return nil
+	}
+	ret := catalog.Type{Name: "record"}
+	if len(cols.Types) == 1 {
+		ret = catalog.Type{Name: cols.Types[0]}
+	}
+	return &catalog.Routine{Name: name, Language: "internal", ReturnsSet: true, ReturnType: ret}
 }
 
 // isNestedSRFName reports whether fname is a built-in set-returning function
@@ -6886,6 +6954,15 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 				e.flagsExpr = fc.Args[2]
 			}
 			regexpMatchesEntries = append(regexpMatchesEntries, e)
+			continue
+		}
+		// A built-in table function planned as a BuiltinSRFScan in FROM
+		// (pg_ls_dir, pg_stat_file, pg_logical_slot_*_changes) may also be
+		// called in the select list: one row per result row, the value
+		// itself for a SETOF scalar and the record for a multi-column
+		// result, as ExecMakeFunctionResultSet does. M0149-0035a.
+		if r := builtinSRFRoutine(fc); r != nil {
+			userSrfs = append(userSrfs, userSrfEntry{colIdx: i, fc: fc, routine: r})
 			continue
 		}
 		// Check if the function is a user-defined SETOF SQL function. M0097-0020.
@@ -7396,6 +7473,12 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		// OUT parameter (pg_proc.dat). M0149-0021.
 		return planRecordFuncScan(rv, sourceIdx, []string{"lsn", "labelfile", "spcmapfile"}, []string{"pg_lsn", "text", "text"})
 	}
+	if strings.EqualFold(tf.Name, "pg_create_logical_replication_slot") || strings.EqualFold(tf.Name, "pg_create_physical_replication_slot") {
+		// Both return one record of OUT parameters (slot_name, lsn)
+		// (pg_proc.dat); `SELECT * FROM pg_create_logical_replication_slot(…)`
+		// scans it once. M0149-0060.
+		return planRecordFuncScan(rv, sourceIdx, []string{"slot_name", "lsn"}, []string{"name", "pg_lsn"})
+	}
 	if strings.EqualFold(tf.Name, "pg_get_catalog_foreign_keys") {
 		return planPgGetCatalogForeignKeys(rv, sourceIdx)
 	}
@@ -7427,7 +7510,21 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 				alias = "relid"
 			}
 		}
-		ctx := &resolveContext{}
+		// The argument resolves against the lateral siblings and the outer
+		// scope chain, as pg_options_to_table's does: the copy_data origin
+		// check CREATE SUBSCRIPTION sends the publisher correlates
+		// pg_partition_ancestors(PS.srrelid) on the enclosing join
+		// (check_publications_origin). M0149-0062a.
+		ctx := &resolveContext{cat: cat, parent: planParentOf(cat), settings: DefaultPlannerSettings()}
+		if lateralCtx != nil {
+			if lateralCtx.parent == nil {
+				cp := *lateralCtx
+				cp.parent = planParentOf(cat)
+				ctx = &cp
+			} else {
+				ctx = lateralCtx
+			}
+		}
 		var arg Expr
 		if len(tf.Args) > 0 {
 			var err error
@@ -8283,7 +8380,7 @@ func planPgGetPublicationTables(rv parser.RangeVar, sourceIdx int16, lateralCtx 
 	if alias == "" {
 		alias = "pg_get_publication_tables"
 	}
-	colNames := []string{"relid", "attrs", "qual"}
+	colNames := []string{"pubid", "relid", "attrs", "qual"}
 	if len(rv.Columns) > 0 {
 		for i := range colNames {
 			if i < len(rv.Columns) {
@@ -8291,7 +8388,7 @@ func planPgGetPublicationTables(rv parser.RangeVar, sourceIdx int16, lateralCtx 
 			}
 		}
 	}
-	colTypes := []string{"oid", "text", "text"}
+	colTypes := []string{"oid", "oid", "int2vector", "pg_node_tree"}
 	schema := make(Schema, len(colNames))
 	cols := make([]catalog.Column, len(colNames))
 	for i := range colNames {
@@ -9969,7 +10066,7 @@ func uselessGroupByKeyForBinding(groupExprs []Expr, base *rangeBinding, cat cata
 	}
 	var bestKey []string
 	bestN := int(^uint(0) >> 1)
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		// Non-unique, deferrable, partial, or expression indexes cannot prove
 		// a functional dependency (initsplan.c:527-532).
 		if !idx.Unique || idx.Deferrable || idx.InitiallyDeferred || idx.HasPredicate {
@@ -12913,7 +13010,14 @@ func planIndexScanFromWhereShape(where parser.Expr, ctx *resolveContext, cat cat
 		// runtime and routes through EncodeVarchar/EncodeChar.
 		// For user-defined enum columns, wrap in CastExpr so the
 		// executor converts the string to KindEnum (sort order). M0097-0022.
-		if col2 := inMemoryCat(cat); col2 != nil {
+		if col.Type.IsArray {
+			// An array column's key literal takes the array type
+			// (array_in), as the comparison coercion does
+			// (coerceDatetimeArrayOperands): '{1, 2, 3}' must probe and
+			// recheck as {1,2,3}. M0149-0046k.
+			resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey,
+				TargetType: strings.ToLower(col.Type.Name) + "[]", SourceType: "unknown"}
+		} else if col2 := inMemoryCat(cat); col2 != nil {
 			if _, isEnum := col2.LookupEnum(col.Type.Name); isEnum {
 				resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey, TargetType: col.Type.Name}
 			}
@@ -14077,7 +14181,7 @@ func minmaxMemberIndex(cat catalog.Catalog, tbl *catalog.Table, col string) (idx
 	if idx := findBTreeIndexForColumn(cat, tbl, col, nil, nil); idx != nil {
 		return idx, false
 	}
-	for _, ix := range cat.IndexesOnTable(tbl) {
+	for _, ix := range plannerIndexes(cat, tbl) {
 		if strings.ToLower(ix.Method) != "btree" || !ix.HasPredicate ||
 			len(ix.Columns) != 1 || ix.Columns[0] != col {
 			continue
@@ -14473,7 +14577,7 @@ func minmaxPresortedIndexExists(cat catalog.Catalog, tbl *catalog.Table, col str
 		}
 	}
 	walk(where)
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if strings.ToLower(idx.Method) != "btree" || idx.HasPredicate {
 			continue
 		}
@@ -14491,7 +14595,7 @@ func minmaxPresortedIndexExists(cat catalog.Catalog, tbl *catalog.Table, col str
 
 func findBTreeIndexForColumn(cat catalog.Catalog, tbl *catalog.Table, col string, queryClause, quals Expr) *catalog.Index {
 	var composite *catalog.Index
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if strings.ToLower(idx.Method) != "btree" {
 			continue
 		}
@@ -14618,7 +14722,7 @@ func findCompositePrefixIndexForColumn(cat catalog.Catalog, tbl *catalog.Table, 
 	if !allEq {
 		return nil, nil, 0, false
 	}
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if strings.ToLower(idx.Method) != "btree" {
 			continue
 		}
@@ -15531,8 +15635,23 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, resolveTbl 
 				exprCtx.rtScope = scope
 				out.ArbiterExprs = make([]Expr, len(ords))
 				for i, o2 := range ords {
-					if o2 == -1 && i < len(oc.Target.Exprs) && oc.Target.Exprs[i] != nil {
-						resolved, rerr := resolveExpr(oc.Target.Exprs[i], exprCtx)
+					if o2 != -1 {
+						continue
+					}
+					// ords follows the arbiter index's key order, the
+					// inference target need not (`ON CONFLICT (lower(f),
+					// key)` infers an index on (key, lower(f))): evaluate
+					// the index's own key expression, as
+					// ExecCheckIndexConstraints does through FormIndexDatum.
+					// M0148-0001c3a8.
+					var src parser.Expr
+					if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
+						src = *idx.ColExprs[i]
+					} else if i < len(oc.Target.Exprs) && oc.Target.Exprs[i] != nil {
+						src = oc.Target.Exprs[i]
+					}
+					if src != nil {
+						resolved, rerr := resolveExpr(src, exprCtx)
 						if rerr != nil {
 							return nil, rerr
 						}
@@ -15614,7 +15733,7 @@ func resolveDefaultDoNothingArbiter(tbl *catalog.Table, targetAlias string, cat 
 		return nil, nil, nil, nil
 	}
 	var chosen *catalog.Index
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if !idx.Unique {
 			continue
 		}
@@ -15753,7 +15872,7 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 			plainWanted[strings.ToLower(c)] = struct{}{}
 		}
 	}
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if !idx.Unique {
 			continue
 		}
@@ -16059,6 +16178,27 @@ func applyUpdateAssign(a parser.UpdateAssign, tbl *catalog.Table, set []Expr, ct
 	expr, err := resolveExpr(a.Expr, ctx)
 	if err != nil {
 		return err
+	}
+	if a.Subscript != nil {
+		// `col[i] = expr` (transformAssignmentIndirection →
+		// array_set_element): the new column value is the old array with
+		// element i replaced, extended with NULLs when i is past the end.
+		// The executor's array_assign_subscript evaluates it per row.
+		// M0149-0046i.
+		if !col.Type.IsArray {
+			return &PlanError{Pos: a.Pos(), Code: "42804",
+				Message: fmt.Sprintf("cannot subscript type %s because it does not support subscripting", col.Type.Name)}
+		}
+		cur, cerr := resolveExpr(parser.NewColumnRef(a.Pos(), []string{a.Column}), ctx)
+		if cerr != nil {
+			return cerr
+		}
+		sub, serr := resolveExpr(a.Subscript, ctx)
+		if serr != nil {
+			return serr
+		}
+		expr = &FuncCall{pos: a.Pos(), Name: "array_assign_subscript", Args: []Expr{cur, sub, expr},
+			ReturnType: col.Type.Name + "[]"}
 	}
 	set[col.Ordinal] = expr
 	return nil
@@ -17871,6 +18011,8 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "bool"} // M0149-0001h / h1 / h1a
 		case "to_regtypemod":
 			return catalog.Type{Name: "int4"} // M0149-0001h1a13
+		case "pg_get_replica_identity_index":
+			return catalog.Type{Name: "regclass"} // M0149-0041c
 		case "regproc", "regprocedure", "regclass", "regtype", "regnamespace", "regrole", "regcollation", "regoper", "regoperator":
 			// a one-argument call named after a type is that cast
 			return catalog.Type{Name: strings.TrimPrefix(strings.ToLower(x.Name), "pg_catalog.")}
@@ -17935,6 +18077,11 @@ func exprType(e Expr) catalog.Type {
 		case "current_date", "to_date":
 			return catalog.Type{Name: "date"}
 		case "to_timestamp":
+			// to_timestamp(double precision) is float8_timestamptz (pg_proc
+			// 1158, prorettype 1184). M0149-0078d.
+			if len(x.Args) == 1 {
+				return catalog.Type{Name: "timestamptz"}
+			}
 			return catalog.Type{Name: "timestamp"}
 		case "substr", "substring":
 			// bytea_substr returns bytea; text_substring returns text. The
@@ -18012,6 +18159,15 @@ func exprType(e Expr) catalog.Type {
 		case "pg_current_wal_lsn", "pg_current_wal_insert_lsn", "pg_current_wal_flush_lsn":
 			// xlogfuncs.c; pg_proc.dat oids 2849/2852/3330: prorettype pg_lsn.
 			// M0122-0009 S7.
+			return catalog.Type{Name: "pg_lsn"}
+		case "pg_current_snapshot":
+			// xid8funcs.c; pg_proc.dat oid 5061: prorettype pg_snapshot. M0149-0039.
+			return catalog.Type{Name: "pg_snapshot"}
+		case "pg_snapshot_xmin", "pg_snapshot_xmax":
+			// pg_proc.dat oids 5062/5063: prorettype xid8. M0149-0039.
+			return catalog.Type{Name: "xid8"}
+		case "pg_log_standby_snapshot":
+			// xlogfuncs.c; pg_proc.dat oid 6305: prorettype pg_lsn. M0149-0039.
 			return catalog.Type{Name: "pg_lsn"}
 		case "pg_sequence_last_value":
 			// pg_sequence_last_value(regclass) -> int8 (pg_proc.dat oid 4032). M0149-0077.
@@ -18169,6 +18325,12 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "int8"}
 		case "bt_index_check", "bt_index_parent_check":
 			// amcheck verification functions RETURN void (slice S4 of 0110-0008).
+			return catalog.Type{Name: "void"}
+		case "pg_prewarm":
+			// contrib/pg_prewarm: the number of blocks processed.
+			return catalog.Type{Name: "int8"}
+		case "injection_points_attach", "injection_points_detach", "injection_points_wakeup":
+			// src/test/modules/injection_points: RETURNS void (M0149-0079a).
 			return catalog.Type{Name: "void"}
 		case "pg_sleep", "pg_sleep_for", "pg_sleep_until",
 			"pg_advisory_lock", "pg_advisory_lock_shared", "pg_advisory_unlock_all",
@@ -20723,7 +20885,7 @@ func tryPromoteOrderedIndexOnlyScan(proj *Project, cat catalog.Catalog) Node {
 		projCols = append(projCols, cr.Name)
 	}
 	// Find a covering, ordering-providing index.
-	for _, idx := range cat.IndexesOnTable(seqScan.Table) {
+	for _, idx := range plannerIndexes(cat, seqScan.Table) {
 		if idx == nil || idx.DeclaredHash || idx.HasPredicate {
 			continue
 		}
@@ -20938,7 +21100,7 @@ func isColumnFunctionallyDetermined(col *ColumnRef, agg *aggregateSurface) bool 
 		return false
 	}
 	// Get all indexes on the source table.
-	idxs := agg.input.cat.IndexesOnTable(srcTable)
+	idxs := plannerIndexes(agg.input.cat, srcTable)
 	// Build a map from column name → input schema index for this table.
 	colByName := map[string]int{}
 	for i, sc := range agg.input.schema {

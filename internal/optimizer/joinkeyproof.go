@@ -57,7 +57,7 @@ func uniqueKeyColumnSets(cat catalog.Catalog, tbl *catalog.Table) [][]string {
 		return nil
 	}
 	var out [][]string
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		// Without predicate implication, a partial unique index does not
 		// prove that the whole scan output is unique.
 		if idx == nil || !idx.Unique || idx.HasPredicate || len(idx.Columns) == 0 {

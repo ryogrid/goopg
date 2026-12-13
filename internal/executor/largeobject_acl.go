@@ -3,11 +3,9 @@ package executor
 import (
 	"fmt"
 	"strconv"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/utils/adt/aclitem"
 )
 
 // GRANT / REVOKE … ON LARGE OBJECT (M0149-0001h1a slice 3): a port of
@@ -36,150 +34,23 @@ const (
 	loPrivAll    = loPrivRead | loPrivUpdate
 )
 
-// loACLItem is one aclitem; grantee / grantor 0 = PUBLIC / unset.
-type loACLItem struct {
-	grantee, grantor uint32
-	public           bool
-	privs, goptions  uint64
-}
-
 // loParseACL parses lomacl text, or builds acldefault('L', owner).
-func loParseACL(im *catalog.InMemory, text string, owner uint32) ([]loACLItem, error) {
+func loParseACL(im *catalog.InMemory, text string, owner uint32) ([]aclItem, error) {
 	if text == "" {
-		return []loACLItem{{grantee: owner, grantor: owner, privs: loPrivAll}}, nil
+		return []aclItem{{grantee: owner, grantor: owner, mode: loPrivAll}}, nil
 	}
-	body := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(text), "{"), "}")
-	var out []loACLItem
-	for _, item := range splitTopLevelAclItems(body) {
-		grantee, mode, grantor, err := parseAclItemText(item)
-		if err != nil {
-			return nil, err
-		}
-		it := loACLItem{privs: mode & 0xffffffff, goptions: mode >> aclGrantOptionShift}
-		if grantee == "" {
-			it.public = true
-		} else if oid, ok := im.RoleOID(grantee); ok {
-			it.grantee = oid
-		}
-		if oid, ok := im.RoleOID(grantor); ok {
-			it.grantor = oid
-		}
-		out = append(out, it)
-	}
-	return out, nil
-}
-
-// loFormatACL renders items as aclitem[] text (aclitemout).
-func loFormatACL(im *catalog.InMemory, items []loACLItem) string {
-	parts := make([]string, 0, len(items))
-	for _, it := range items {
-		grantee := ""
-		if !it.public {
-			grantee = aclPutid(im.RoleNameForOID(it.grantee))
-		}
-		mode := it.privs | it.goptions<<aclGrantOptionShift
-		parts = append(parts, grantee+"="+aclitem.PrivLetters(mode)+"/"+aclPutid(im.RoleNameForOID(it.grantor)))
-	}
-	return "{" + strings.Join(parts, ",") + "}"
-}
-
-// loHasPrivsOf is has_privs_of_role, with PUBLIC entries applying to all.
-func loHasPrivsOf(im *catalog.InMemory, role uint32, it loACLItem) bool {
-	if it.public {
-		return true
-	}
-	return it.grantee == role || im.HasPrivsOfRole(role, it.grantee)
-}
-
-// loAclMask is aclmask over items for role: the privileges (and, shifted,
-// grant options) role holds directly or through roles it has the
-// privileges of.
-func loAclMask(im *catalog.InMemory, items []loACLItem, role, owner uint32) (privs, goptions uint64) {
-	if role == owner || im.HasPrivsOfRole(role, owner) {
-		goptions = loPrivAll
-	}
-	for _, it := range items {
-		if loHasPrivsOf(im, role, it) {
-			privs |= it.privs
-			goptions |= it.goptions
-		}
-	}
-	return privs, goptions
-}
-
-// loSelectBestGrantor is select_best_grantor for large objects.
-func loSelectBestGrantor(im *catalog.InMemory, role uint32, need uint64, items []loACLItem, owner uint32) (grantor uint32, avail uint64) {
-	if role == owner || im.IsSuperuser(role) || im.HasPrivsOfRole(role, owner) {
-		return owner, need
-	}
-	// The role itself if it holds every needed grant option; otherwise the
-	// role (direct holder first) holding the most of them.
-	_, own := loAclMask(im, items, role, owner)
-	return role, own & need
-}
-
-// loACLUpdate is aclupdate for one grantee: add or remove privs / goptions
-// on the (grantee, grantor) item. Revoking grant options that were passed
-// on recurses (CASCADE) or fails (RESTRICT).
-func loACLUpdate(im *catalog.InMemory, items []loACLItem, mod loACLItem, add, cascade bool, loname string) ([]loACLItem, error) {
-	idx := -1
-	for i, it := range items {
-		if it.public == mod.public && it.grantee == mod.grantee && it.grantor == mod.grantor {
-			idx = i
-			break
-		}
-	}
-	if add {
-		if idx < 0 {
-			return append(items, mod), nil
-		}
-		items[idx].privs |= mod.privs
-		items[idx].goptions |= mod.goptions
-		return items, nil
-	}
-	if idx < 0 {
-		return items, nil
-	}
-	oldGopts := items[idx].goptions
-	items[idx].privs &^= mod.privs
-	items[idx].goptions &^= mod.goptions
-	lost := oldGopts &^ items[idx].goptions
-	if items[idx].privs == 0 && items[idx].goptions == 0 {
-		items = append(items[:idx], items[idx+1:]...)
-	}
-	if lost == 0 || mod.public {
-		return items, nil
-	}
-	// Privileges the grantee passed on with the option it just lost.
-	for i := 0; i < len(items); i++ {
-		it := items[i]
-		if it.public || it.grantor != mod.grantee || (it.privs|it.goptions)&lost == 0 {
-			continue
-		}
-		if !cascade {
-			return nil, &ExecError{Code: "2BP01", Message: "dependent privileges exist",
-				Hint: "Use CASCADE to revoke them too."}
-		}
-		var err error
-		items, err = loACLUpdate(im, items, loACLItem{grantee: it.grantee, public: it.public, grantor: it.grantor,
-			privs: lost, goptions: lost}, false, true, loname)
-		if err != nil {
-			return nil, err
-		}
-		i = -1 // the slice changed; rescan
-	}
-	return items, nil
+	return aclParseItems(im, text)
 }
 
 // execLargeObjectACLChange runs GRANT / REVOKE … ON LARGE OBJECT.
 func (o *ddlOp) execLargeObjectACLChange(lc *parser.LargeObjectACLChange) error {
-	if err := checkGrantedByCurrentUser(o.ctx.NonSuperuserRole, lc.GrantedBy); err != nil {
-		return err
-	}
 	ctx := o.ctx
 	im, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
+	}
+	if err := aclCheckGrantedBy(ctx, im, lc.GrantedBy); err != nil {
+		return err
 	}
 	tbl, err := loMetaTable(ctx)
 	if err != nil {
@@ -207,17 +78,9 @@ func (o *ddlOp) execLargeObjectACLChange(lc *parser.LargeObjectACLChange) error 
 		objs = append(objs, loObj{uint32(v), owner, acl})
 	}
 	// 2. Grantees.
-	var grantees []loACLItem
-	for _, g := range lc.Grantees {
-		if strings.EqualFold(g, "public") {
-			grantees = append(grantees, loACLItem{public: true})
-			continue
-		}
-		oid, ok := im.RoleOID(g)
-		if !ok {
-			return &ExecError{Code: "42704", Message: fmt.Sprintf("role \"%s\" does not exist", g)}
-		}
-		grantees = append(grantees, loACLItem{grantee: oid})
+	grantees, err := aclRoleOIDs(ctx, im, lc.Grantees)
+	if err != nil {
+		return err
 	}
 	// 3. Privileges.
 	var privs uint64
@@ -234,61 +97,23 @@ func (o *ddlOp) execLargeObjectACLChange(lc *parser.LargeObjectACLChange) error 
 			return &ExecError{Code: "0LP01", Message: fmt.Sprintf("invalid privilege type %s for large object", p)}
 		}
 	}
-	if !lc.Revoke && lc.WithGrantOption {
-		for _, g := range grantees {
-			if g.public {
-				return &ExecError{Code: "0LP01", Message: "grant options can only be granted to roles"}
-			}
-		}
-	}
-	role := currentRoleOID(im, ctx)
 	for _, ob := range objs {
 		items, err := loParseACL(im, ob.acl, ob.owner)
 		if err != nil {
 			return err
 		}
-		loname := fmt.Sprintf("large object %d", ob.oid)
-		grantor, avail := loSelectBestGrantor(im, role, privs, items, ob.owner)
-		// restrict_and_check_grant.
-		if avail == 0 {
-			p, g := loAclMask(im, items, grantor, ob.owner)
-			if p == 0 && g == 0 {
-				// aclcheck_error formats "permission denied for large object
-				// %s" with ExecGrant_Largeobject's objname "large object %u",
-				// so PG really prints the phrase twice.
-				return &ExecError{Code: "42501", Message: "permission denied for large object " + loname}
-			}
+		// aclcheck_error formats "permission denied for large object %s" with
+		// ExecGrant_Largeobject's objname "large object %u", so PG really
+		// prints the phrase twice.
+		items, err = aclApplyGrant(ctx, im, items, ob.owner, loPrivAll, aclGrantSpec{
+			revoke: lc.Revoke, grantOption: lc.WithGrantOption || lc.GrantOptionFor, cascade: lc.Cascade,
+			allPrivs: allPrivs, grantees: grantees, privs: privs,
+			class: "large object", objName: fmt.Sprintf("large object %d", ob.oid),
+		})
+		if err != nil {
+			return err
 		}
-		this := privs & avail
-		if !lc.Revoke {
-			if this == 0 {
-				ctx.AddWarningWithHint("01007", fmt.Sprintf("no privileges were granted for \"%s\"", loname), "")
-			} else if !allPrivs && this != privs {
-				ctx.AddWarningWithHint("01007", fmt.Sprintf("not all privileges were granted for \"%s\"", loname), "")
-			}
-		} else {
-			if this == 0 {
-				ctx.AddWarningWithHint("01006", fmt.Sprintf("no privileges could be revoked for \"%s\"", loname), "")
-			} else if !allPrivs && this != privs {
-				ctx.AddWarningWithHint("01006", fmt.Sprintf("not all privileges could be revoked for \"%s\"", loname), "")
-			}
-		}
-		// merge_acl_with_grant.
-		for _, g := range grantees {
-			mod := g
-			mod.grantor = grantor
-			if !lc.Revoke || !lc.GrantOptionFor {
-				mod.privs = this
-			}
-			if lc.Revoke || lc.WithGrantOption {
-				mod.goptions = this
-			}
-			items, err = loACLUpdate(im, items, mod, !lc.Revoke, lc.Cascade, loname)
-			if err != nil {
-				return err
-			}
-		}
-		if err := loRewriteMetadata(ctx, tbl, ob.oid, ob.owner, loFormatACL(im, items)); err != nil {
+		if err := loRewriteMetadata(ctx, tbl, ob.oid, ob.owner, aclFormatItems(im, items)); err != nil {
 			return err
 		}
 	}
@@ -359,16 +184,15 @@ func loDefaultACLText(im *catalog.InMemory, owner uint32) (string, error) {
 			if items[i].grantor == 10 {
 				items[i].grantor = owner
 			}
-			if !items[i].public && items[i].grantee == 10 && i == 0 {
+			if items[i].grantee == 10 && i == 0 {
 				items[i].grantee = owner
 			}
 		}
 	}
-	if len(items) == 1 && !items[0].public && items[0].grantee == owner && items[0].grantor == owner &&
-		items[0].privs == loPrivAll && items[0].goptions == 0 {
+	if len(items) == 1 && items[0] == (aclItem{grantee: owner, grantor: owner, mode: loPrivAll}) {
 		return "", nil // equal to acldefault: the hardwired default (NULL)
 	}
-	return loFormatACL(im, items), nil
+	return aclFormatItems(im, items), nil
 }
 
 // execAlterLargeObjectOwner is AlterObjectOwner_internal for a large object:
@@ -424,9 +248,9 @@ func (o *ddlOp) execAlterLargeObjectOwner(s *parser.AlterLargeObjectOwnerStmt) e
 		if err != nil {
 			return err
 		}
-		var merged []loACLItem
+		var merged []aclItem
 		for _, it := range items {
-			if !it.public && it.grantee == owner {
+			if it.grantee == owner {
 				it.grantee = newOwner
 			}
 			if it.grantor == owner {
@@ -434,9 +258,8 @@ func (o *ddlOp) execAlterLargeObjectOwner(s *parser.AlterLargeObjectOwnerStmt) e
 			}
 			dup := false
 			for i := range merged {
-				if merged[i].public == it.public && merged[i].grantee == it.grantee && merged[i].grantor == it.grantor {
-					merged[i].privs |= it.privs
-					merged[i].goptions |= it.goptions
+				if merged[i].grantee == it.grantee && merged[i].grantor == it.grantor {
+					merged[i].mode |= it.mode
 					dup = true
 					break
 				}
@@ -445,7 +268,7 @@ func (o *ddlOp) execAlterLargeObjectOwner(s *parser.AlterLargeObjectOwnerStmt) e
 				merged = append(merged, it)
 			}
 		}
-		newACL = loFormatACL(im, merged)
+		newACL = aclFormatItems(im, merged)
 	}
 	return loRewriteMetadata(ctx, tbl, loid, newOwner, newACL)
 }

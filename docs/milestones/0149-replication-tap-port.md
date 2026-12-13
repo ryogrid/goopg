@@ -1,11 +1,24 @@
 # M0149 — Recovery/subscription TAP port with prerequisite implementation
 
 **Filed:** 2026-11-15 (owner decision)
-**Status:** planned — banner item 10, after the already-filed M0122 queue and
-**immediately before M0148**. M0148 is paused while M0149 has a selectable
-task; the M0148-0001c3a10 state recorded in the baton/fix_plan is resumed
-when M0148 becomes selectable again. **M0149 tasks and all their descendants inherit item-10 rank — the S7
+**Status:** active item-10 milestone — owner decision 2026-12-09. M0148 is
+HELD (`FROZEN-PREFIXES: M0148`), not merely paused: it is not selectable, and
+the "enter M0148 when M0149 has no selectable task" / "resume when M0148
+becomes selectable" text is superseded. An M0149 task or descendant blocked
+on M0148 is parked `[!] blocked-on M0148 (held)`; if every open M0149 task is
+blocked or held, the loop goes on to the next item-10 milestone (never M0148;
+owner decision 2026-12-12).
+**M0149 tasks and all their descendants inherit item-10 rank — the S7
 correctness-only carve-out does not demote them.**
+**Owner decisions 2026-12-12:** open findings that are not proven blockers
+moved to M0150 (`0150-correctness-backlog.md`); new ones are filed there.
+**Owner decisions 2026-12-10:** the S2 critical batch (`0120`, `0056d`,
+`0105`, `0009a`) is placed at banner item 0 and selected first; `0009a` is
+re-parented to `none`; `040` is split into `0072a`..`0072f` by test section;
+the `0006b` stats-sidecar waiver is lifted; a TAP port whose blockers are
+fixable code defects is selectable even when the chain is longer than 3
+links, while M0148 / owner-held / milestone-completion blockers keep it
+parked. The `frozen_prefixes()` banner-prose bug is fixed.
 **Coverage authority:** `docs/test-port/postgres-oracle-target-inventory.csv`
 (suites `recovery-tap`, `subscription-tap`)
 **Readable roll-up:** `docs/test-port/upstream-tap-coverage.md`
@@ -205,9 +218,11 @@ heterogeneous precedents: `e2e_failover_goopg_to_pg_test.go`,
 ## Task model
 
 1. **One task per upstream test.** `M0149-0001` … `M0149-0074` in
-   `.ralph/fix_plan.md`, in the canonical queue order below, each
-   `Kind: impl`, `Parent: none`; plus one re-port task per shortcut port,
+   `.ralph/fix_plan.md`, in ascending natural ID order, each `Kind: impl`,
+   `Parent: none`; plus one re-port task per shortcut port,
    `M0149-0075` … `M0149-0083` (see "Re-port of the nine shortcut ports").
+   The owner may split a large port into section children (`0072a`..`0072f`
+   for 040); the parent returns for close-out once all children are `[x]`.
 2. **Start of a task.** Read the `.pl` end to end and the PG 18.3 code it
    exercises; verify the entry's "Likely prerequisites" hint at HEAD (it is
    a filing-time hint, not a finding); run whatever of the test is already
@@ -216,11 +231,12 @@ heterogeneous precedents: `e2e_failover_goopg_to_pg_test.go`,
    is filed immediately as `M0149-00NNa`, `M0149-00NNb`, … (`Kind: impl`,
    `Parent: M0149-00NN`), naming the PG 18.3 oracle files/functions and the
    focused + TAP verification that proves it. Grandchildren
-   (`M0149-00NNa1`, …) follow the same rule. **File each child immediately
-   below its parent entry.** A test task with an open descendant is not
-   selected itself: take its first open descendant in file order
-   (depth-first). The parent is re-selected for its close-out run once all
-   descendants are `[x]`.
+   (`M0149-00NNa1`, …) follow the same rule. **File each child at its
+   ascending ID position; a child whose id does not extend its parent is
+   placed immediately after that parent.** A test task with an open
+   descendant is not selected itself: take its first open descendant in file
+   order (depth-first). The parent is re-selected for its close-out run once
+   all descendants are `[x]`.
 4. **No duplicates across milestones.** If a prerequisite is already an
    open task elsewhere, the child references it (`Prerequisite: <id>`) and
    adopts or waits on it; do not file a duplicate. Known overlaps at filing:
@@ -280,7 +296,7 @@ prerequisite children with PG 18.3 source citations, the mixed-topology
 variants, and any C3 non-mixable step with its reason. It is updated as
 children land. No Required-Design-Docs list is kept for M0149.
 
-## Canonical queue
+## Canonical queue (dependency rationale)
 
 Order is dependency-driven: single-node recovery and file formats first,
 then physical streaming, archiving/PITR, timelines, hot-standby conflicts,
@@ -291,8 +307,13 @@ archiver, timelines, `test_decoding`, `injection_points`, wire subscription
 apply) that later tiers reuse. IDs are assigned in this order and never
 renumbered. The nine re-port tasks (`M0149-0075` … `M0149-0083`, filed
 2026-11-15) are the bulleted blocks between tiers: each sits right after the
-tier whose substrate it needs. File order in `.ralph/fix_plan.md` is the
-binding queue order.
+tier whose substrate it needs in this dependency rationale. **Selection
+order (owner decision 2026-12-09):** the binding order is the file order in
+`.ralph/fix_plan.md`, which is ascending natural task ID, with one
+exception: a child whose `Parent:` id is not a prefix of its own id is
+placed immediately after that parent. The numbered tiers below explain the
+dependency rationale, not the selection order. Under the ID rule the nine
+re-port tasks sort after `M0149-0074`.
 
 **Tier 1 — single-node crash recovery and on-disk formats**
 

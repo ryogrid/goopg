@@ -64,6 +64,12 @@ func (s *Server) tryHandleRoleDDL(sql string, dbName string, resolveCurrent curr
 		acting = actingRole[0]
 	}
 	norm := normalizeCompatSQL(sql)
+	// CREATE / ALTER / DROP ROLE are not read-only commands
+	// (ClassifyUtilityCommandAsReadOnly): a standby refuses them.
+	// M0149-0009a.
+	if tag := roleDDLReadOnlyTag(norm); tag != "" && s.cfg.IsStandby != nil && s.cfg.IsStandby() {
+		return true, &roleError{code: errcodes.ReadOnlySQLTransaction, msg: "cannot execute " + tag + " in a read-only transaction"}
+	}
 	switch {
 	case strings.HasPrefix(norm, "create role "), strings.HasPrefix(norm, "create user "),
 		strings.HasPrefix(norm, "create group "):
@@ -243,19 +249,24 @@ func (s *Server) deleteAuthidHeapRow(oid uint32) error {
 // Pool/TxnMgr (or a catalog with no on-disk pg_attribute, e.g. an in-memory
 // test harness) is a no-op — the registry already holds the runtime truth.
 func (s *Server) runAuthidHeapTxn(fn func(*executor.Context) error) error {
+	return s.runCatalogHeapTxn(catalog.DefaultDBOid, fn) // resolve pg_attribute for the heap-sync guard
+}
+
+// runCatalogHeapTxn is runAuthidHeapTxn for the catalogs of database dbOid.
+func (s *Server) runCatalogHeapTxn(dbOid uint32, fn func(*executor.Context) error) error {
 	if s.cfg.Pool == nil || s.cfg.TxnMgr == nil {
 		return nil
 	}
 	ectx := executor.NewContext()
 	ectx.Pool = s.cfg.Pool
 	ectx.Catalog = s.cfg.Catalog
-	ectx.CurrentDatabaseOid = catalog.DefaultDBOid // resolve pg_attribute for the heap-sync guard
+	ectx.CurrentDatabaseOid = dbOid
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		return nil
 	}
 	tx, err := s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
 	if err != nil {
-		return fmt.Errorf("begin pg_authid sync transaction: %w", err)
+		return fmt.Errorf("begin catalog sync transaction: %w", err)
 	}
 	committed := false
 	defer func() {
@@ -265,7 +276,7 @@ func (s *Server) runAuthidHeapTxn(fn func(*executor.Context) error) error {
 	}()
 	snap, err := s.cfg.TxnMgr.SnapshotFor(tx)
 	if err != nil {
-		return fmt.Errorf("snapshot for pg_authid sync transaction: %w", err)
+		return fmt.Errorf("snapshot for catalog sync transaction: %w", err)
 	}
 	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
@@ -275,7 +286,7 @@ func (s *Server) runAuthidHeapTxn(fn func(*executor.Context) error) error {
 		return err
 	}
 	if err := s.cfg.TxnMgr.Commit(tx); err != nil {
-		return fmt.Errorf("commit pg_authid sync transaction: %w", err)
+		return fmt.Errorf("commit catalog sync transaction: %w", err)
 	}
 	committed = true
 	return nil
@@ -1395,6 +1406,19 @@ func roleErrorDetailFields(err error) []libpq.ErrorField {
 func roleErrorDetail(err error) string {
 	if re, ok := err.(*roleError); ok {
 		return re.detail
+	}
+	return ""
+}
+
+// roleDDLReadOnlyTag is the command tag of the role statement norm starts
+// with (CREATE / ALTER / DROP ROLE | USER | GROUP), or "". M0149-0009a.
+func roleDDLReadOnlyTag(norm string) string {
+	for _, verb := range []string{"create", "alter", "drop"} {
+		for _, obj := range []string{"role ", "user ", "group "} {
+			if strings.HasPrefix(norm, verb+" "+obj) {
+				return strings.ToUpper(verb) + " ROLE"
+			}
+		}
 	}
 	return ""
 }

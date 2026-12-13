@@ -409,3 +409,20 @@ func ReadControlFile(dataDir string) (*ControlFileData, error) {
 	}
 	return decodeControlFileData(buf), nil
 }
+
+// StartupRedoLSN1 is the redo pointer the server started from
+// (checkPointCopy.redo), 1-based like the checkpointer's redo LSN, or 0
+// when pg_control cannot be read. StartupXLOG seeds RedoRecPtr with it, so
+// GetRedoRecPtr returns it until this run completes its first checkpoint;
+// callers that read the checkpointer's redo pointer fall back to it then.
+// M0149-0038.
+func StartupRedoLSN1(dataDir string) uint64 {
+	if dataDir == "" {
+		return 0
+	}
+	ctl, err := ReadControlFile(dataDir)
+	if err != nil || ctl == nil || ctl.CheckPointCopyRedo == 0 {
+		return 0
+	}
+	return ctl.CheckPointCopyRedo + 1
+}

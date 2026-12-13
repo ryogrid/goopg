@@ -89,7 +89,14 @@ func (o *valuesOp) Open(ctx *Context) error {
 		// A virtual catalog PG revokes from PUBLIC (pg_authid) is checked
 		// like a heap scan of it would be.
 		if isPublicRevokedCatalog(tbl) && !dmlPrivilegePermitted(ctx, tbl, "SELECT") {
-			return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", tbl.Name)}
+			kind := "table"
+			if tbl.Name == "pg_replication_origin_status" {
+				kind = "view"
+			}
+			return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name)}
+		}
+		if err := checkVirtualViewFunction(ctx, tbl); err != nil {
+			return err
 		}
 		// pg_prepared_statements is session-specific: use the per-connection
 		// lister when available rather than the static empty VirtualRows.

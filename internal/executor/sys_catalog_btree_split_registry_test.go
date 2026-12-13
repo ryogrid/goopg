@@ -74,7 +74,9 @@ func TestEverySysBtreeInsertPathIndexHasSplitKeyMeta(t *testing.T) {
 	}
 
 	// Find every insertCanonicalSysBtreeLeaf call and check its index-OID
-	// argument (the second one) against the registry.
+	// argument (the second one) against the registry. The InDB variant takes
+	// it third; its two callers that pass a variable are the wrapper itself
+	// and the generic maintenance, whose indexes carry their own layout.
 	seen := 0
 	for _, f := range pkg.Files {
 		ast.Inspect(f, func(n ast.Node) bool {
@@ -83,13 +85,24 @@ func TestEverySysBtreeInsertPathIndexHasSplitKeyMeta(t *testing.T) {
 				return true
 			}
 			fn, ok := call.Fun.(*ast.Ident)
-			if !ok || fn.Name != "insertCanonicalSysBtreeLeaf" {
+			if !ok {
 				return true
 			}
-			if len(call.Args) < 2 {
+			arg := 1
+			switch fn.Name {
+			case "insertCanonicalSysBtreeLeaf":
+			case "insertCanonicalSysBtreeLeafInDB":
+				arg = 2
+			default:
 				return true
 			}
-			ident, ok := call.Args[1].(*ast.Ident)
+			if len(call.Args) <= arg {
+				return true
+			}
+			ident, ok := call.Args[arg].(*ast.Ident)
+			if arg == 2 && (!ok || ident.Name == "indexOID") {
+				return true
+			}
 			if !ok {
 				// A non-identifier OID argument would silently escape this
 				// guard, so fail rather than skip.

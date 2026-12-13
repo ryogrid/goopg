@@ -195,6 +195,9 @@ func userTypeOID(cat catalog.Catalog, base string, isArray bool, routineDB uint3
 		if rt, ok := im.LookupRangeType(base, db); ok && rt != nil {
 			return pick(rt.OID, rt.ArrayOID)
 		}
+		if rt, ok := im.LookupRangeTypeByMultirangeName(base, db); ok {
+			return pick(rt.MultirangeOID, rt.MultirangeArrayOID)
+		}
 	}
 	return 0
 }
@@ -372,8 +375,17 @@ func buildPGProcRow(cat catalog.Catalog, r *catalog.Routine, dbOid ...uint32) Ro
 		NullDatum,                                                          // 27 probin
 		NullDatum,                                                          // 28 prosqlbody (NULL ⇒ PG executes prosrc)
 		proconfig,                                                          // 29 proconfig
-		NullDatum,                                                          // 30 proacl (NULL ⇒ owner + PUBLIC EXECUTE default)
+		procACLDatum(cat, r),                                           // 30 proacl (NULL ⇒ owner + PUBLIC EXECUTE default)
 	}
+}
+
+// procACLDatum is pg_proc.proacl for a user routine. M0146-0161.
+func procACLDatum(cat catalog.Catalog, r *catalog.Routine) Datum {
+	im, ok := underlyingInMemory(cat)
+	if !ok {
+		return NullDatum
+	}
+	return aclDatum(im, im.ProcACLText(r.OID, im.RoleNameForOID(r.OwnerOrDefault())))
 }
 
 // pgProcArgMetaJSON serializes the Routine metadata the 30 physical columns
@@ -444,6 +456,8 @@ func syncRoutineToCatalogHeap(ctx *Context, r *catalog.Routine) error {
 	}
 	row := buildPGProcRow(ctx.Catalog, r, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if tid, ok := rs.HeapTID(r.OID); ok {
+		// After a rollback the version at tid is live again.
+		recordCatalogUndo(ctx, func() { rs.SetHeapTID(r.OID, tid) })
 		oldTID := storage.ItemPointer{Block: storage.BlockNumber(tid.Block), Offset: tid.Offset}
 		newTID, err := updateHeapRowCanonicalPG(ctx, pgProcRel(ctx), PGProcColumnsPG18(), oldTID, row)
 		if err != nil {
@@ -511,7 +525,7 @@ func deleteRoutineCatalogHeapRow(ctx *Context, oid uint32) error {
 	}
 	slot.Lock()
 	ht, err := storage.PageGetHeapTuple(slot.Page(), tid.Offset)
-	if err != nil || ht.Header.Xmax != storage.InvalidTransactionID {
+	if err != nil || catalogTupleDeleted(ctx, ht.Header) {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 		rs.DeleteHeapTID(oid)

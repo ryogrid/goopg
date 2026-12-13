@@ -309,7 +309,8 @@ func TestCheckpointerVolumeTrigger(t *testing.T) {
 // port (xlog.c:2170-2198): segments = floor(max_wal_size/segsize /
 // (1 + checkpoint_completion_target)), floored at 1. The PG-default row is
 // the one M0131-S30.4 was about: 1 GiB / 16 MiB = 64 segments, divided by
-// 1.9, is 33 — so PG checkpoints 33-1 = 32 segments (512 MiB) past redo,
+// 1.9, is 33 — so PG checkpoints when it finishes segment redoSeg+32, i.e.
+// once the written position is 33 segments (528 MiB) past the redo segment,
 // where goopg previously waited the full 1024 MiB.
 func TestCheckpointerCheckPointSegments(t *testing.T) {
 	const mib = 1024 * 1024
@@ -319,11 +320,11 @@ func TestCheckpointerCheckPointSegments(t *testing.T) {
 		segSize    int64
 		target     float64
 		wantSegs   uint64
-		wantMiBGap uint64 // (segs-1) * segSize, the actual trigger distance
+		wantMiBGap uint64 // segs * segSize, the actual trigger distance
 	}{
-		{"pg-defaults", 1024 * mib, 16 * mib, 0.9, 33, 512},
-		{"target-zero", 1024 * mib, 16 * mib, 0, 64, 63 * 16},
-		{"target-one", 1024 * mib, 16 * mib, 1.0, 32, 31 * 16},
+		{"pg-defaults", 1024 * mib, 16 * mib, 0.9, 33, 33 * 16},
+		{"target-zero", 1024 * mib, 16 * mib, 0, 64, 64 * 16},
+		{"target-one", 1024 * mib, 16 * mib, 1.0, 32, 32 * 16},
 		// CheckPointSegments = 1: upstream still checkpoints once per
 		// segment because it only tests at a segment switch, so the
 		// polled distance floors at one segment rather than zero.
@@ -349,13 +350,15 @@ func TestCheckpointerCheckPointSegments(t *testing.T) {
 
 // TestCheckpointerVolumeTriggerThreshold pins the boundary on
 // volumeTriggerFires against upstream's XLogCheckpointNeeded: it compares
-// SEGMENT NUMBERS (new_segno >= old_segno + CheckPointSegments - 1) and
+// SEGMENT NUMBERS (finished_segno >= old_segno + CheckPointSegments - 1,
+// where a position in segment N has finished segment N-1) and
 // anchors on the last checkpoint's REDO pointer, not on the checkpoint
 // record's end LSN (M0131-S30.4).
 func TestCheckpointerVolumeTriggerThreshold(t *testing.T) {
 	const seg = 4096
 	// max_wal_size = 4 segments, completion target 0 -> CheckPointSegments
-	// = 4 -> fire once 3 segments have elapsed past the anchor.
+	// = 4 -> fire once segment 3 is finished, i.e. the position is 4
+	// segments past the anchor's segment (M0149-0078k: 3 fired early).
 	cp := &Checkpointer{cfg: CheckpointerConfig{
 		MaxWALBytes:      4 * seg,
 		SegmentSize:      seg,
@@ -363,13 +366,16 @@ func TestCheckpointerVolumeTriggerThreshold(t *testing.T) {
 	}}
 
 	// No checkpoint yet: the anchor is where Run observed the writer.
-	// Two segments elapsed -> no fire; three -> fire.
+	// Segment 2 finished -> no fire; segment 3 finished -> fire.
 	cp.volumeAnchor.Store(0)
-	if cp.volumeTriggerFires(stubReporter{lsn: 3*seg - 1}) {
-		t.Error("fired after 2 elapsed segments; CheckPointSegments-1 = 3")
+	if cp.volumeTriggerFires(stubReporter{lsn: 3 * seg}) {
+		t.Error("fired with segment 2 finished; PG waits for segment 3")
 	}
-	if !cp.volumeTriggerFires(stubReporter{lsn: 3 * seg}) {
-		t.Error("did not fire after 3 elapsed segments")
+	if cp.volumeTriggerFires(stubReporter{lsn: 4*seg - 1}) {
+		t.Error("fired inside segment 3, before it was finished")
+	}
+	if !cp.volumeTriggerFires(stubReporter{lsn: 4 * seg}) {
+		t.Error("did not fire with segment 3 finished")
 	}
 
 	// A non-zero anchor shifts the window: a server restarted with the
@@ -378,19 +384,22 @@ func TestCheckpointerVolumeTriggerThreshold(t *testing.T) {
 	if cp.volumeTriggerFires(stubReporter{lsn: 100*seg + 10}) {
 		t.Error("fired immediately at the start anchor")
 	}
-	if !cp.volumeTriggerFires(stubReporter{lsn: 103 * seg}) {
-		t.Error("did not fire 3 segments past the start anchor")
+	if cp.volumeTriggerFires(stubReporter{lsn: 103 * seg}) {
+		t.Error("fired 3 segments past the start anchor; PG needs 4")
+	}
+	if !cp.volumeTriggerFires(stubReporter{lsn: 104 * seg}) {
+		t.Error("did not fire 4 segments past the start anchor")
 	}
 
 	// Once a checkpoint has run, redo (stored 1-based) is the anchor —
 	// NOT lastCheckpointLSN, which trails redo by the flush phase.
 	cp.lastCheckpointRedoLSN.Store(200*seg + 1)
 	cp.lastCheckpointLSN.Store(202 * seg) // deliberately far past redo
-	if cp.volumeTriggerFires(stubReporter{lsn: 202*seg + seg - 1}) {
-		t.Error("fired 2 segments past redo; must measure from redo, not the record LSN")
+	if cp.volumeTriggerFires(stubReporter{lsn: 203*seg + seg - 1}) {
+		t.Error("fired 3 segments past redo; must measure from redo, not the record LSN")
 	}
-	if !cp.volumeTriggerFires(stubReporter{lsn: 203 * seg}) {
-		t.Error("did not fire 3 segments past redo")
+	if !cp.volumeTriggerFires(stubReporter{lsn: 204 * seg}) {
+		t.Error("did not fire 4 segments past redo")
 	}
 }
 
@@ -427,33 +436,33 @@ func TestCheckpointerVolumeTriggerRecoveryMeasuresReplay(t *testing.T) {
 	if cp.volumeTriggerFires(received) {
 		t.Fatal("recovery: fired on received WAL while replay is in the anchor's segment")
 	}
-	replay = 13*seg - 1
+	replay = 14*seg - 1
 	if cp.volumeTriggerFires(received) {
-		t.Fatal("recovery: fired 2 replayed segments past the anchor; CheckPointSegments-1 = 3")
+		t.Fatal("recovery: fired before replay left segment 13; CheckPointSegments = 4")
 	}
-	replay = 13 * seg
+	replay = 14 * seg
 	if !cp.volumeTriggerFires(received) {
-		t.Fatal("recovery: did not fire 3 replayed segments past the anchor")
+		t.Fatal("recovery: did not fire once replay left segment 13")
 	}
 	// No newer checkpoint was adopted, so the anchor stays: the same
 	// replay segment must not request again on the next poll.
-	replay = 13*seg + 500
+	replay = 14*seg + 500
 	if cp.volumeTriggerFires(received) {
 		t.Fatal("recovery: requested twice from one replay segment")
 	}
-	replay = 14 * seg
+	replay = 15 * seg
 	if !cp.volumeTriggerFires(received) {
 		t.Fatal("recovery: did not re-request from the next replay segment")
 	}
 	// An adopted restartpoint moves the anchor (redo, 1-based).
-	cp.lastCheckpointRedoLSN.Store(14*seg + 1)
-	replay = 16 * seg
+	cp.lastCheckpointRedoLSN.Store(15*seg + 1)
+	replay = 18 * seg
 	if cp.volumeTriggerFires(received) {
-		t.Fatal("recovery: fired 2 replayed segments past the restartpoint's redo")
+		t.Fatal("recovery: fired 3 replayed segments past the restartpoint's redo")
 	}
-	replay = 17 * seg
+	replay = 19 * seg
 	if !cp.volumeTriggerFires(received) {
-		t.Fatal("recovery: did not fire 3 replayed segments past the restartpoint's redo")
+		t.Fatal("recovery: did not fire 4 replayed segments past the restartpoint's redo")
 	}
 
 	// Without a source a standby falls back to the writer's position.

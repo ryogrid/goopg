@@ -738,7 +738,7 @@ func TestSinglePartitionAppendRelMember(t *testing.T) {
 	}
 	for _, c := range []struct{ q, rows string }{
 		{q, "3|1998"},
-		{"select tableoid::regclass, a from parted_minmax where a = 3", "parted_minmax1|3"},
+		{"select tableoid::regclass::text, a from parted_minmax where a = 3", "parted_minmax1|3"},
 	} {
 		if got := strings.Join(renderRows(runSQLWith(t, ctx, c.q, ps)), ";"); got != c.rows {
 			t.Errorf("%s: rows %q, want %q", c.q, got, c.rows)

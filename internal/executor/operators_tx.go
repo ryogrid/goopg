@@ -67,6 +67,13 @@ func (o *transactionOp) execBegin() error {
 		// PostgreSQL treats nested BEGIN as a warning + no-op.
 		return nil
 	}
+	// XactReadOnly for the new block (StartTransaction plus the BEGIN's
+	// READ ONLY / READ WRITE item); READ WRITE is refused during recovery.
+	// M0149-0009a.
+	readOnly, roErr := beginReadOnlyMode(o.ctx, o.plan.ReadOnly, o.plan.ReadWrite)
+	if roErr != nil {
+		return roErr
+	}
 	level := o.ctx.Session.IsolationLevel()
 	// BEGIN ISOLATION LEVEL <level>: use the per-statement level instead of
 	// the session default and update the session so subsequent operations in
@@ -106,7 +113,7 @@ func (o *transactionOp) execBegin() error {
 		}
 	}
 	o.ctx.Session.BeginExplicitTransaction(tx, snap)
-	o.ctx.Session.SetReadOnlyTxn(o.plan.ReadOnly)
+	o.ctx.Session.SetReadOnlyTxn(readOnly)
 	o.ctx.Tx = tx
 	o.ctx.Snap = snap.Clone()
 	if o.ctx.BeginLocalTransaction != nil {
@@ -393,7 +400,9 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 		rollbackDDLCreate(ctx, entry)
 	}
 	if ctx.Pool != nil {
-		for _, entry := range sess.TakePendingTruncates() {
+		// Newest first: a later snapshot of the same relation holds the
+		// rolled-back state an earlier one restores past. M0149-0105.
+		for _, entry := range sess.TakePendingTruncatesToDepth(0) {
 			restoreTruncateUndo(ctx, entry)
 		}
 	}
@@ -657,6 +666,13 @@ func (o *transactionOp) execRollbackTo() error {
 	// savepoint. Their storage was only scheduled for removal under the
 	// now-aborted sub-XID, so it is kept (dropRelationStorage). M0097-0023.
 	newDepth := sess.SavepointDepth()
+	// TRUNCATE and the table rewrites (DROP COLUMN, ALTER COLUMN TYPE) made
+	// inside the rolled-back savepoint get their pages back. M0149-0105.
+	if o.ctx.Pool != nil {
+		for _, entry := range sess.TakePendingTruncatesToDepth(newDepth) {
+			restoreTruncateUndo(o.ctx, entry)
+		}
+	}
 	sess.RunSavepointUndosToDepth(newDepth)
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 		dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
@@ -692,9 +708,9 @@ func (o *transactionOp) execRollbackTo() error {
 	return nil
 }
 
-// setTransactionOp applies a SET [LOCAL] TRANSACTION statement.
-// Currently only ISOLATION LEVEL is acted upon; READ ONLY/WRITE and
-// DEFERRABLE are accepted by the parser but ignored here.
+// setTransactionOp applies a SET [LOCAL] TRANSACTION statement: the
+// isolation level and READ ONLY / READ WRITE (M0149-0009a); DEFERRABLE is
+// accepted by the parser but ignored here.
 type setTransactionOp struct {
 	stmt *parser.SetTransactionStmt
 	ctx  *Context
@@ -714,7 +730,17 @@ func (o *setTransactionOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
-	if o.stmt.IsolationLevel == "" || o.ctx == nil || o.ctx.Session == nil {
+	if o.ctx == nil || o.ctx.Session == nil {
+		return nil, EOF
+	}
+	// READ ONLY / READ WRITE: transaction_read_only for the current block
+	// (check_transaction_read_only). M0149-0009a.
+	if o.stmt.ReadOnly || o.stmt.ReadWrite {
+		if err := setTransactionReadOnly(o.ctx, o.stmt.ReadOnly); err != nil {
+			return nil, err
+		}
+	}
+	if o.stmt.IsolationLevel == "" {
 		return nil, EOF
 	}
 	level, err := transam.ParseIsolationLevel(o.stmt.IsolationLevel)

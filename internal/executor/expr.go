@@ -898,7 +898,15 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 			switch v.Kind {
 			case KindInt:
-				return NewStringDatum(regclassOIDToName(ctx, connDBOid, uint32(v.Int))), nil
+				// oid → regclass is a binary-coercible relabel (pg_cast
+				// 'b'): the value stays the OID, so it compares equal to
+				// 'name'::regclass (regIdentifierInput's OID datum) and
+				// renders as the relation name through regclassout on
+				// output. It used to become the name string here, so
+				// `relid::regclass = 't1'::regclass` was false
+				// (recovery/t/048, M0149-0033d).
+				_ = connDBOid
+				return NewIntDatum(v.Int), nil
 			case KindString:
 				// Delegate the whole NAME path to regIdentifierInput — the
 				// shared regclassin port (reg_identifier.go). This arm used to
@@ -938,42 +946,25 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				}
 			}
 		}
-		// ── Enum cast validation ─────────────────────────────────────────
-		// If the target type is a user-defined enum and the input is a
-		// non-NULL, non-array string, verify the value is a valid enum label.
-		// Guards: skip array types (target ends with []), skip array literals
-		// (value starts with {), skip NULL values. M0097-0063.
-		if ctx != nil && ctx.Catalog != nil && !v.IsNull() &&
-			!strings.HasSuffix(x.TargetType, "[]") {
-			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-				if et, isEnum := im.LookupEnum(x.TargetType); isEnum {
-					strVal := v.StringValue()
-					// Skip array literals (e.g. '{red,green,blue}'::rainbow[]).
-					if len(strVal) == 0 || strVal[0] != '{' {
-						var matchedSort float64
-						found := false
-						for _, label := range et.Values {
-							if strings.EqualFold(label.Label, strVal) {
-								matchedSort = label.SortOrder
-								found = true
-								break
-							}
-						}
-						if !found {
-							return NullDatum, &ExecError{
-								Code:    "22P02",
-								Pos:     x.Pos(),
-								Message: fmt.Sprintf("invalid input value for enum %s: %q", et.Name, strVal),
-							}
-						}
-						// Reject unsafe values added in the current uncommitted transaction.
-						if isUnsafeEnumValue(ctx, x.TargetType, strVal) {
-							return Datum{}, enumUnsafeError(strVal, et.Name, x.Pos())
-						}
-						// Return KindEnum for correct ORDER BY semantics.
-						return NewEnumDatum(matchedSort, strVal), nil
+		// A cast to an enum type, or to an array of one, runs enum_in. An array
+		// literal may come without [] in the target type. M0097-0063.
+		if !v.IsNull() {
+			elem, isArray := strings.CutSuffix(x.TargetType, "[]")
+			if et, ok := enumInputType(ctx, elem); ok {
+				label := v.StringValue()
+				if isArray || strings.HasPrefix(label, "{") {
+					out, err := arrayInElems(ctx, elem, label, x.Pos())
+					if err != nil {
+						return NullDatum, err
 					}
+					return NewStringDatum(out), nil
 				}
+				sort, err := enumIn(ctx, et, label, x.Pos())
+				if err != nil {
+					return NullDatum, err
+				}
+				// KindEnum, for correct ORDER BY semantics.
+				return NewEnumDatum(sort, label), nil
 			}
 		}
 		// Bare `char`/CHARACTER (no explicit length) is grammar-synthesized to
@@ -6112,6 +6103,60 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 	if d.IsNull() {
 		return NullDatum, nil
 	}
+	// Composite target (or an array of one): record_in per field, so the
+	// stored text is record_out's (M0149-0046c). A '{' value cast to the
+	// element type name is how an array-of-composite column assigns.
+	if d.Kind == KindString && isHstoreTypeName(targetType) {
+		out, err := hstoreIn(d.StringValue(), pos)
+		if err != nil {
+			return Datum{}, err
+		}
+		return NewStringDatum(out), nil
+	}
+	if d.Kind == KindString && ctx != nil {
+		elemTarget, isArrTarget := strings.CutSuffix(strings.TrimSpace(targetType), "[]")
+		// An array of ranges: range_in per element (M0149-0046d).
+		if isArrTarget && rangeColumnType(ctx, elemTarget) {
+			out, err := arrayInElems(ctx, elemTarget, d.StringValue(), pos)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewStringDatum(out), nil
+		}
+		// Any other array of a scalar type: array_in per element, so the
+		// cast's text is array_out's ('{5, NULL, 3}'::int[] is {5,NULL,3})
+		// and an array compared with a literal compares normalised arrays.
+		// Date-time element arrays keep their own arm above. M0149-0046k.
+		// reg* element arrays (name → OID resolution) and multidimensional
+		// literals (refused further down) keep their own arms.
+		if sv := strings.TrimSpace(d.StringValue()); isArrTarget && d.Kind == KindString && strings.HasPrefix(sv, "{") &&
+			!isRegType(elemTarget) && !arrayLiteralHasNestedBrace(sv[1:len(sv)-1]) {
+			if _, isDT := datetimeArrayElem(targetType); !isDT {
+				if _, isComp := compositeCastTarget(ctx, elemTarget); !isComp {
+					out, err := arrayInElems(ctx, elemTarget, d.StringValue(), pos)
+					if err != nil {
+						return Datum{}, err
+					}
+					return NewStringDatum(out), nil
+				}
+			}
+		}
+		if fields, ok := compositeCastTarget(ctx, elemTarget); ok {
+			sv := d.StringValue()
+			if isArrTarget || strings.HasPrefix(strings.TrimSpace(sv), "{") {
+				out, err := arrayInElems(ctx, elemTarget, sv, pos)
+				if err != nil {
+					return Datum{}, err
+				}
+				return NewStringDatum(out), nil
+			}
+			out, err := recordIn(ctx, elemTarget, sv, fields, pos)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewStringDatum(out), nil
+		}
+	}
 	if d.Kind == KindString && strings.HasSuffix(targetType, "]") {
 		if elem, ok := datetimeArrayElem(targetType); ok {
 			text, err := normalizeDatetimeArray(d.StringValue(), elem, pos, ctx)
@@ -7394,6 +7439,22 @@ func relationFileNodeForOID(cat *catalog.InMemory, oid uint32) (storage.RelFileN
 func relationStorageForOID(cat *catalog.InMemory, oid uint32) (storage.RelFileNode, bool) {
 	if oid == 0 { // InvalidOid has no pg_class row
 		return storage.RelFileNode{}, false
+	}
+	// A system relation's seeded pg_class row is the authority on its
+	// storage: goopg's catalog models system views and shared catalogs as
+	// ordinary tables of the current database, so they reported a
+	// base/<db>/<oid> file that does not exist — a view has no storage
+	// (RELKIND_HAS_STORAGE), and a shared catalog lives in global/
+	// (relpathbackend with GLOBALTABLESPACE_OID). M0149-0029.
+	if oid < catalog.FirstUserOID {
+		if fn, relkind, shared, ok := catalog.SeedRelationStorage(oid); ok {
+			if !catalog.RelkindHasStorage(relkind) {
+				return storage.RelFileNode{}, false
+			}
+			if shared {
+				return storage.RelFileNode{DBOid: 0, RelOid: fn}, true
+			}
+		}
 	}
 	if tbl, ok := cat.LookupTableByOID(oid); ok {
 		if !catalog.RelkindHasStorage(catalog.TableRelkind(tbl)) {
@@ -12735,6 +12796,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NewBoolDatum(a.BoolValue() || b.BoolValue()), nil
 		}
 
+	case "array_assign_subscript":
+		return evalArrayAssignSubscript(x, slot, ctx)
 	case "array_subscript":
 		// Array element access: arr[idx] (1-based). Used for SQL a[N] syntax. M0097-0003.
 		// Returns the element as its natural type (int for integer arrays, else text).
@@ -12796,11 +12859,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				return NewStringDatum(string(runes[n])), nil
 			}
-			elems := parseTextArray(sv)
-			if n < 1 || int(n) > len(elems) {
+			pelems := parseTextArrayElems(sv)
+			if n < 1 || int(n) > len(pelems) {
 				return NullDatum, nil
 			}
-			elem := elems[n-1]
+			elem := pelems[n-1].Text
+			// A NULL element subscripts to SQL NULL (array_ref /
+			// array_get_element reads the null bitmap); only the unquoted
+			// NULL token is one. M0149-0046a.
+			if !pelems[n-1].Quoted && strings.EqualFold(elem, "NULL") {
+				return NullDatum, nil
+			}
 			// The planner stamped the element type onto ReturnType (its exprType
 			// array_subscript arm). Re-type the element text through that type's
 			// own input path so the subscript yields the element type's Datum
@@ -14228,55 +14297,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !found || tbl.PartitionMethod == "" {
 			return NullDatum, nil
 		}
-		numKeys := len(tbl.PartitionKey)
-		if n := len(tbl.PartitionKeyExprs); n > numKeys {
-			numKeys = n
-		}
-		var parts []string
-		for i := 0; i < numKeys; i++ {
-			var part string
-			colName := ""
-			if i < len(tbl.PartitionKey) {
-				colName = tbl.PartitionKey[i]
-			}
-			var keyExpr parser.Expr
-			if i < len(tbl.PartitionKeyExprs) {
-				keyExpr = tbl.PartitionKeyExprs[i]
-			}
-			if keyExpr != nil {
-				part = defaultExprToSQL(keyExpr)
-				// pg_get_partkeydef_worker (ruleutils.c) wraps each EXPRESSION key
-				// in `(%s)` unless it "looks like a function call"
-				// (looks_like_function): a bare function call — and the
-				// func_expr_common_subexpr family (COALESCE/NULLIF/GREATEST/LEAST,
-				// SQL value functions, XML/JSON) — deparses without the extra parens,
-				// while everything else (operators, casts, CASE, …) is wrapped. goopg
-				// represents every one of those callable forms as *parser.FuncCall
-				// (including the niladic value functions, which defaultExprToSQL emits
-				// as bare uppercase keywords), so that single type check mirrors PG's
-				// node-tag switch. Without this wrap a binary-op key
-				// `((a + b) * c)` dumped as `RANGE (((a + b) * c))` — one paren short
-				// of real pg_dump 18.3's `RANGE ((((a + b) * c)))` (verified
-				// byte-identical). The opclass/collation suffixes below are appended
-				// AFTER the wrap, matching PG's append order (DU-002 slice 300).
-				if _, isFunc := keyExpr.(*parser.FuncCall); !isFunc {
-					part = "(" + part + ")"
-				}
-			} else {
-				part = colName
-			}
-			if i < len(tbl.PartitionKeyOpClasses) && tbl.PartitionKeyOpClasses[i] != "" {
-				part += " " + tbl.PartitionKeyOpClasses[i]
-			}
-			if i < len(tbl.PartitionKeyCollations) {
-				coll := tbl.PartitionKeyCollations[i]
-				if coll != "" && strings.ToLower(coll) != "default" && strings.ToLower(coll) != "pg_default" {
-					part += ` COLLATE "` + coll + `"`
-				}
-			}
-			parts = append(parts, part)
-		}
-		return NewStringDatum(strings.ToUpper(tbl.PartitionMethod) + " (" + strings.Join(parts, ", ") + ")"), nil
+		return NewStringDatum(PartitionKeyDef(tbl)), nil
 
 	case "pg_get_expr":
 		// pg_get_expr(tree pg_node_tree, relation oid [, pretty bool]) → text
@@ -14433,6 +14454,14 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 
 	case "pg_relation_filenode":
 		return evalPgRelationFilenode(x, slot, ctx)
+
+	case "pg_prewarm":
+		// contrib/pg_prewarm (M0149-0029).
+		return evalPgPrewarm(x, slot, ctx)
+
+	case "injection_points_attach", "injection_points_detach", "injection_points_wakeup":
+		// src/test/modules/injection_points (M0149-0079a).
+		return evalInjectionPoints(name, x, slot, ctx)
 
 	case "pg_relation_filepath":
 		return evalPgRelationFilepath(x, slot, ctx)
@@ -15552,6 +15581,23 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NewStringDatum(""), nil
 			}
 			return NewStringDatum(parts[fldnum-1]), nil
+		}
+	case "textcat":
+		// textcat(text, text) → text: the function behind `text || text`
+		// (pg_proc 1258, strict). M0148-0001c3a8b.
+		if len(x.Args) == 2 {
+			l, err := evalExprSlot(x.Args[0], slot, ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			r, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			if l.IsNull() || r.IsNull() {
+				return NullDatum, nil
+			}
+			return NewStringDatum(l.Format() + r.Format()), nil
 		}
 	case "concat":
 		// concat(any, ...) → text — NULL inputs are treated as empty string.
@@ -18059,6 +18105,11 @@ case "pg_char_to_encoding":
 		// M0146-0043: GetTopTransactionId (xact.c) — assigns the top-level
 		// transaction's xid on first use, as a read-only transaction has
 		// none yet, and returns it (never a savepoint's subxact xid).
+		// pg_current_xact_id (xid8funcs.c): PreventCommandDuringRecovery
+		// first. M0149-0009a.
+		if err := preventCommandDuringRecovery(ctx, "pg_current_xact_id()"); err != nil {
+			return Datum{}, err
+		}
 		if top := topLevelXID(ctx); top != 0 {
 			return Datum{Kind: KindInt, Int: int64(top)}, nil
 		}
@@ -18078,7 +18129,10 @@ case "pg_char_to_encoding":
 	// snapshot rendered in xmin:xmax:xip,... form. Mirrors pg_current_snapshot
 	// (xid8funcs.c), reading ctx.Snap directly rather than the procarray (v0
 	// has no separate GetActiveSnapshot() call). M0134-0080 (pg_proc OID 2944).
-	case "txid_current_snapshot":
+	// pg_current_snapshot() is the PG 13+ name of the same function
+	// (xid8funcs.c pg_current_snapshot; txid_current_snapshot is its alias).
+	// M0149-0039.
+	case "txid_current_snapshot", "pg_current_snapshot":
 		xmin := uint64(ctx.Snap.Xmin)
 		xmax := uint64(ctx.Snap.Xmax)
 		var xips []uint64
@@ -18094,7 +18148,7 @@ case "pg_char_to_encoding":
 	// txid_snapshot_xmin(pg_snapshot) / txid_snapshot_xmax(pg_snapshot) → xid8.
 	// Mirrors pg_snapshot_xmin/pg_snapshot_xmax (xid8funcs.c). M0134-0080
 	// (pg_proc OID 2945/2946).
-	case "txid_snapshot_xmin", "txid_snapshot_xmax":
+	case "txid_snapshot_xmin", "txid_snapshot_xmax", "pg_snapshot_xmin", "pg_snapshot_xmax":
 		if len(x.Args) != 1 {
 			return NullDatum, nil
 		}
@@ -18107,14 +18161,14 @@ case "pg_char_to_encoding":
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
 				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", argD.StringValue())}
 		}
-		if name == "txid_snapshot_xmin" {
+		if name == "txid_snapshot_xmin" || name == "pg_snapshot_xmin" {
 			return Datum{Kind: KindInt, Int: int64(xmin)}, nil
 		}
 		return Datum{Kind: KindInt, Int: int64(xmax)}, nil
 	// txid_visible_in_snapshot(xid8, pg_snapshot) → bool. Mirrors
 	// pg_visible_in_snapshot/is_visible_fxid (xid8funcs.c). M0134-0080
 	// (pg_proc OID 2948).
-	case "txid_visible_in_snapshot":
+	case "txid_visible_in_snapshot", "pg_visible_in_snapshot":
 		if len(x.Args) != 2 {
 			return NullDatum, nil
 		}
@@ -18225,6 +18279,8 @@ case "pg_char_to_encoding":
 	// switch record. M0149-0076.
 	case "pg_switch_wal":
 		return evalPgSwitchWAL(ctx)
+	case "pg_log_standby_snapshot":
+		return evalPgLogStandbySnapshot(ctx)
 	case "pg_create_restore_point":
 		return evalPgCreateRestorePoint(x, slot, ctx)
 	case "pg_wal_replay_pause", "pg_wal_replay_resume", "pg_get_wal_replay_pause_state":
@@ -18292,6 +18348,37 @@ case "pg_char_to_encoding":
 	// M-NIGHTLY AI-20260810-011258-003.
 	case "pg_create_physical_replication_slot":
 		return evalPgCreatePhysicalReplicationSlot(x, slot, ctx)
+	case "int2send", "int4send", "int8send":
+		// int2send / int4send / int8send (int.c, int8.c): the binary send
+		// form — the value in network byte order, as bytea. M0149-0060.
+		if len(x.Args) != 1 {
+			return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: fmt.Sprintf("function %s does not exist", name)}
+		}
+		v, err := evalExprSlot(x.Args[0], slot, ctx)
+		if err != nil || v.IsNull() {
+			return NullDatum, err
+		}
+		n := v.Int
+		if v.Kind == KindString {
+			p, perr := strconv.ParseInt(strings.TrimSpace(v.StringValue()), 10, 64)
+			if perr != nil {
+				return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type integer: %q", v.StringValue())}
+			}
+			n = p
+		}
+		width := map[string]int{"int2send": 2, "int4send": 4, "int8send": 8}[name]
+		buf := make([]byte, width)
+		for i := width - 1; i >= 0; i-- {
+			buf[i] = byte(n)
+			n >>= 8
+		}
+		return NewBytesDatum(buf), nil
+	case "pg_create_logical_replication_slot":
+		return evalPgCreateLogicalReplicationSlot(x, slot, ctx)
+	case "pg_sync_replication_slots":
+		return evalPgSyncReplicationSlots(x, ctx)
+	case "pg_copy_logical_replication_slot", "pg_copy_physical_replication_slot":
+		return evalPgCopyReplicationSlot(x, slot, ctx, name == "pg_copy_logical_replication_slot")
 	// pg_logical_emit_message(transactional, prefix, message[, flush]) —
 	// LogLogicalMessage. See expr_logicalmsg.go.
 	case "pg_logical_emit_message":
@@ -18300,6 +18387,8 @@ case "pg_char_to_encoding":
 		return evalPgDropReplicationSlot(x, slot, ctx)
 	case "pg_replication_slot_advance":
 		return evalPgReplicationSlotAdvance(x, slot, ctx)
+	case "pg_stat_reset_replication_slot":
+		return evalPgStatResetReplicationSlot(x, slot, ctx)
 	// Session-level online backups (xlogfuncs.c). See session_backup.go.
 	// M0149-0077k.
 	case "pg_backup_start":
@@ -18329,6 +18418,15 @@ case "pg_char_to_encoding":
 			return NullDatum, err
 		}
 		return toRegTypmod(v.StringValue(), ctx), nil
+	case "pg_get_replica_identity_index":
+		if len(x.Args) != 1 {
+			return NullDatum, &ExecError{Code: "42883", Pos: x.Pos(), Message: "function pg_get_replica_identity_index requires 1 argument"}
+		}
+		v, err := evalExprSlot(x.Args[0], slot, ctx)
+		if err != nil {
+			return NullDatum, err
+		}
+		return evalPgGetReplicaIdentityIndex(v, ctx), nil
 	case "to_regclass", "to_regtype", "to_regrole", "to_regcollation", "to_regproc", "to_regprocedure", "to_regnamespace", "to_regoper", "to_regoperator":
 		// to_reg*(text): the type's input function with a soft error context
 		// — NULL instead of an error, for a missing object and (PG 16+) for
@@ -18519,9 +18617,19 @@ case "pg_char_to_encoding":
 			return Datum{}, err
 		}
 		return NewStringDatum(""), nil
+	case "pg_stat_reset_subscription_stats":
+		return evalPgStatResetSubscriptionStats(x, slot, ctx)
 	case "pg_stat_reset":
 		funcStats.resetAll()
 		relStats.resetAll()
+		// pgstat_reset_counters resets the current database's entry, its
+		// conflict_* counters (pg_stat_database_conflicts) included.
+		// M0149-0039.
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			if dbOid := im.DatabaseOid(currentDatabaseName(ctx)); dbOid != 0 {
+				catalog.DropRecoveryConflictStats(dbOid)
+			}
+		}
 		return NewStringDatum(""), nil
 	// pg_stat_clear_snapshot() → void: discards the current transaction's cached
 	// statistics snapshot (used with stats_fetch_consistency = 'snapshot'/'cache')
@@ -19495,6 +19603,9 @@ func evalSubstrRegex(src, pattern string, pos int) (Datum, error) {
 // deliberately scoped to "make the loader work without rejecting
 // rows".
 func evalToTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	if len(x.Args) == 1 {
+		return evalFloat8Timestamptz(x, slot, ctx)
+	}
 	if len(x.Args) != 2 {
 		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: "to_timestamp(text, text) requires exactly 2 arguments"}
 	}
@@ -19518,6 +19629,43 @@ func evalToTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 		return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("to_timestamp: %v (format=%q value=%q)", perr, fmtArg.StringValue(), src.StringValue())}
 	}
 	return NewTimeDatum(t.UTC()), nil
+}
+
+// evalFloat8Timestamptz is to_timestamp(double precision), PG's
+// float8_timestamptz (postgres/src/backend/utils/adt/timestamp.c): Unix-epoch
+// seconds to a timestamptz, rounded to the microsecond; NaN is an error, the
+// infinities map to the infinite timestamps, and a value outside the timestamp
+// range is "timestamp out of range". recovery/t/019_replslot_limit.pl compares
+// inactive_since with to_timestamp(0). M0149-0078d.
+func evalFloat8Timestamptz(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	src, err := evalExprSlot(x.Args[0], slot, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	if src.IsNull() {
+		return NullDatum, nil
+	}
+	seconds, ok := datumToFloat64(src)
+	if !ok {
+		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type double precision: %q", src.Format())}
+	}
+	if math.IsNaN(seconds) {
+		return Datum{}, &ExecError{Code: "22008", Message: "timestamp cannot be NaN"}
+	}
+	if math.IsInf(seconds, 0) {
+		return NewTimestampInfinity(seconds > 0), nil
+	}
+	// DATETIME_MIN_JULIAN (4713-11-24 BC) .. TIMESTAMP_END_JULIAN (294277-01-01),
+	// both as Unix seconds: SECS_PER_DAY * (julian - UNIX_EPOCH_JDATE).
+	const minSecs, endSecs = 86400 * (0 - 2440588), 86400 * (109203528 - 2440588)
+	if seconds < minSecs || seconds >= endSecs {
+		return Datum{}, &ExecError{Code: "22008", Message: fmt.Sprintf("timestamp out of range: \"%s\"", strconv.FormatFloat(seconds, 'g', 6, 64))}
+	}
+	// Shift to the Postgres epoch (2000-01-01) before scaling, as PG does: the
+	// float product, and so its rounding, depends on the shifted value.
+	const pgEpochUnixSecs = (2451545 - 2440588) * 86400
+	usecs := int64(math.RoundToEven((seconds-pgEpochUnixSecs)*1e6)) + pgEpochUnixSecs*1e6
+	return NewTimestampTZDatum(time.UnixMicro(usecs).UTC()), nil
 }
 
 // pgFormatToGoLayout translates a v0 subset of upstream PG's
@@ -22578,4 +22726,60 @@ func splitTextToArray(input string, sep Datum, nullStr *string) ([]string, []boo
 		}
 	}
 	return fields, nulls
+}
+
+// PartitionKeyDef is pg_get_partkeydef_worker: the PARTITION BY clause body
+// of partitioned tbl ("RANGE (a)", "LIST ((a + 1) text_ops)", …). It is also
+// the form goopg persists the partition key in (pg_partitioned_table
+// partexprs), re-read by ParsePartitionKeyDef at startup. M0149-0061k.
+func PartitionKeyDef(tbl *catalog.Table) string {
+	numKeys := len(tbl.PartitionKey)
+	if n := len(tbl.PartitionKeyExprs); n > numKeys {
+		numKeys = n
+	}
+	var parts []string
+	for i := 0; i < numKeys; i++ {
+		var part string
+		colName := ""
+		if i < len(tbl.PartitionKey) {
+			colName = tbl.PartitionKey[i]
+		}
+		var keyExpr parser.Expr
+		if i < len(tbl.PartitionKeyExprs) {
+			keyExpr = tbl.PartitionKeyExprs[i]
+		}
+		if keyExpr != nil {
+			part = defaultExprToSQL(keyExpr)
+			// pg_get_partkeydef_worker (ruleutils.c) wraps each EXPRESSION key
+			// in `(%s)` unless it "looks like a function call"
+			// (looks_like_function): a bare function call — and the
+			// func_expr_common_subexpr family (COALESCE/NULLIF/GREATEST/LEAST,
+			// SQL value functions, XML/JSON) — deparses without the extra parens,
+			// while everything else (operators, casts, CASE, …) is wrapped. goopg
+			// represents every one of those callable forms as *parser.FuncCall
+			// (including the niladic value functions, which defaultExprToSQL emits
+			// as bare uppercase keywords), so that single type check mirrors PG's
+			// node-tag switch. Without this wrap a binary-op key
+			// `((a + b) * c)` dumped as `RANGE (((a + b) * c))` — one paren short
+			// of real pg_dump 18.3's `RANGE ((((a + b) * c)))` (verified
+			// byte-identical). The opclass/collation suffixes below are appended
+			// AFTER the wrap, matching PG's append order (DU-002 slice 300).
+			if _, isFunc := keyExpr.(*parser.FuncCall); !isFunc {
+				part = "(" + part + ")"
+			}
+		} else {
+			part = colName
+		}
+		if i < len(tbl.PartitionKeyOpClasses) && tbl.PartitionKeyOpClasses[i] != "" {
+			part += " " + tbl.PartitionKeyOpClasses[i]
+		}
+		if i < len(tbl.PartitionKeyCollations) {
+			coll := tbl.PartitionKeyCollations[i]
+			if coll != "" && strings.ToLower(coll) != "default" && strings.ToLower(coll) != "pg_default" {
+				part += ` COLLATE "` + coll + `"`
+			}
+		}
+		parts = append(parts, part)
+	}
+	return strings.ToUpper(tbl.PartitionMethod) + " (" + strings.Join(parts, ", ") + ")"
 }

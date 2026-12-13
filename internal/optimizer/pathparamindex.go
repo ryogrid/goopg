@@ -419,7 +419,7 @@ func (s *searchCtx) addParamIndexPathFor(rel *RelOptInfo, tbl *catalog.Table, ca
 	indexOnly := false
 	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && scanLeafIsBare(rel.baseLeaf) {
 		if needed := s.neededColumnsOfRel(rel, tbl); len(needed) > 0 {
-			ioCovered, indexOnly = indexCoversColumns(idx, needed)
+			ioCovered, indexOnly = indexCoversColumns(cat, idx, needed)
 		}
 	}
 	allVisFrac := 0.0
@@ -620,7 +620,7 @@ func (s *searchCtx) addParamSkipPathFor(rel *RelOptInfo, tbl *catalog.Table, cat
 	indexOnly := false
 	if s.neededColsKnown && !indexOnlyHardDisabled(cat) && scanLeafIsBare(rel.baseLeaf) {
 		if needed := s.neededColumnsOfRel(rel, tbl); len(needed) > 0 {
-			ioCovered, indexOnly = indexCoversColumns(idx, needed)
+			ioCovered, indexOnly = indexCoversColumns(cat, idx, needed)
 		}
 	}
 	allVisFrac := 0.0
@@ -721,7 +721,7 @@ type skipRunCandidate struct {
 // (M0146-0197). pickIndexSkipRun keeps the single-index ranking.
 func eligibleSkipRuns(cat catalog.Catalog, tbl *catalog.Table, innerToOuter map[string]Expr) []skipRunCandidate {
 	var out []skipRunCandidate
-	for _, idx := range cat.IndexesOnTable(tbl) {
+	for _, idx := range plannerIndexes(cat, tbl) {
 		if skip, run, ok := skipRunFor(tbl, idx, innerToOuter); ok {
 			out = append(out, skipRunCandidate{idx: idx, skip: skip, run: run})
 		}

@@ -18,6 +18,29 @@ type PruneResult struct {
 	// has removed those entries (heap_prune_record_dead, pruneheap.c;
 	// M0145-0008v).
 	Dead []uint16
+	// ConflictHorizon is pruneheap.c's latest_xid_removed: the newest
+	// committed updater / deleter xmax among the tuples this prune removed
+	// (HeapTupleHeaderAdvanceConflictHorizon). The prune record carries it
+	// (XLHP_HAS_CONFLICT_HORIZON) so a hot standby cancels the snapshots that
+	// could still see those versions; Invalid when none qualifies.
+	// M0149-0031a.
+	ConflictHorizon TransactionID
+}
+
+// advanceConflictHorizon is HeapTupleHeaderAdvanceConflictHorizon for a
+// removed tuple: its update xid, unless the inserter aborted, the xmax is
+// only a lock (or a multixact, whose update member goopg does not resolve
+// here), or the tuple deleted itself.
+func (r *PruneResult) advanceConflictHorizon(h HeapTupleHeader) {
+	if h.Infomask&HeapXminInvalid != 0 || h.Xmax == InvalidTransactionID || xminAborted(h) {
+		return
+	}
+	if isHeapXmaxLockedOnlyPG(h.Infomask) || h.Infomask&HeapXmaxIsMulti != 0 || h.Xmax == h.Xmin {
+		return
+	}
+	if r.ConflictHorizon == InvalidTransactionID || XIDPrecedes(r.ConflictHorizon, h.Xmax) {
+		r.ConflictHorizon = h.Xmax
+	}
 }
 
 // Reclaimed reports how many line pointers the prune changed.
@@ -196,7 +219,13 @@ func PageCountVacuumLive(p Page, oldestXmin TransactionID) (int, error) {
 // Resolve the updater member and test that xid instead. A multi with no
 // updater (only lockers) is not a delete, and an unresolvable multi is
 // conservatively NOT dead — never claim dead what we cannot prove dead.
+//
+// A tuple whose inserter rolled back is dead at once: no snapshot ever sees
+// it. P0-E15.
 func TupleDeadToAll(hdr HeapTupleHeader, oldestXmin TransactionID) bool {
+	if xminAborted(hdr) {
+		return true
+	}
 	if hdr.Xmax == InvalidTransactionID {
 		return false
 	}
@@ -310,6 +339,7 @@ func pagePruneCore(p Page, oldestXmin TransactionID, markUnusedNow bool) (PruneR
 			liveNormals++
 			continue
 		}
+		result.advanceConflictHorizon(t.Header)
 
 		if t.Header.IsHeapOnly() {
 			// HOT-only: not pointed to by any index → mark unused.

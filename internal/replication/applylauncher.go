@@ -14,7 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
+	"slices"
 	"sync"
 	"time"
 
@@ -45,6 +45,26 @@ type ApplyLauncherConfig struct {
 	// DefaultLaunchApplyWorker.
 	LaunchFn LaunchApplyWorkerFunc
 
+	// Setting reads a subscriber GUC (nil: defaults). M0149-0063c.
+	Setting func(name string) (string, bool)
+
+	// PersistSubscription writes a subscription's pg_subscription row (the
+	// apply worker's UpdateTwoPhaseState). nil: registry only. M0149-0068b.
+	PersistSubscription func(sub catalog.Subscription)
+	// wake is the launcher's Wake, for a worker asking to be restarted
+	// (set by NewApplyLauncher). M0149-0071b.
+	wake func()
+	// ApplyPrepared is the server's two-phase machinery for applying
+	// prepared transactions. nil: prepare fails as with
+	// max_prepared_transactions = 0. M0149-0068b.
+	ApplyPrepared executor.ApplyPreparedHooks
+
+	// Subscribers is the registry behind pg_stat_subscription, and NextPID
+	// allocates a worker's pid from the same sequence as the backends'.
+	// Workers are registered only when both are set. M0149-0081a.
+	Subscribers *xlog.Subscribers
+	NextPID     func() uint32
+
 	// User overrides the role used when the launcher dials the
 	// publisher. Empty falls back to "postgres" so the loopback /
 	// trust auth path matches existing replication setups.
@@ -66,7 +86,7 @@ type ApplyLauncher struct {
 	cfg ApplyLauncherConfig
 
 	mu      sync.Mutex
-	workers map[string]*launchedWorker // keyed by Subscription.Name
+	workers map[uint32]*launchedWorker // keyed by Subscription.OID
 
 	wake chan struct{}
 }
@@ -75,6 +95,25 @@ type launchedWorker struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
+	// sub is the subscription as the worker was started with; a change to
+	// a parameter in remoteParamsChanged restarts it.
+	sub catalog.Subscription
+}
+
+// remoteParamsChanged is maybe_reread_subscription's check (worker.c): a
+// change to any parameter that affects the publisher connection restarts
+// the apply worker. M0149-0080d, M0149-0080e (name), M0149-0116
+// (password_required).
+func remoteParamsChanged(a, b *catalog.Subscription) bool {
+	return a.Conninfo != b.Conninfo ||
+		a.Name != b.Name ||
+		a.SlotName != b.SlotName ||
+		a.Binary != b.Binary ||
+		a.Streaming != b.Streaming ||
+		a.Origin != b.Origin ||
+		a.Owner != b.Owner ||
+		a.PasswordNotRequired != b.PasswordNotRequired ||
+		!slices.Equal(a.Publications, b.Publications)
 }
 
 // NewApplyLauncher wires the launcher to the runtime's catalog +
@@ -93,11 +132,13 @@ func NewApplyLauncher(cfg ApplyLauncherConfig) *ApplyLauncher {
 	if cfg.User == "" {
 		cfg.User = "postgres"
 	}
-	return &ApplyLauncher{
+	l := &ApplyLauncher{
 		cfg:     cfg,
-		workers: map[string]*launchedWorker{},
+		workers: map[uint32]*launchedWorker{},
 		wake:    make(chan struct{}, 1),
 	}
+	l.cfg.wake = l.Wake
+	return l
 }
 
 // Wake nudges the launcher to rescan immediately. Safe to call from
@@ -109,8 +150,14 @@ func NewApplyLauncher(cfg ApplyLauncherConfig) *ApplyLauncher {
 // conninfo names (CREATE SUBSCRIPTION with connect and create_slot). The
 // connection is made the way the apply worker makes it: the conninfo's host,
 // port and application_name, and this server's own user.
-func (l *ApplyLauncher) CreatePublisherSlot(conninfo, slotName string) error {
-	return CreateRemoteLogicalSlot(context.Background(), l.publisherConfig(conninfo, slotName))
+func (l *ApplyLauncher) CreatePublisherSlot(conninfo, slotName string, failover bool) error {
+	return CreateRemoteLogicalSlot(context.Background(), l.publisherConfig(conninfo, slotName), failover)
+}
+
+// AlterPublisherSlot changes slotName's two_phase / failover on the
+// subscription's publisher (ALTER SUBSCRIPTION SET). M0149-0068b.
+func (l *ApplyLauncher) AlterPublisherSlot(conninfo, slotName string, twoPhase, failover *bool) error {
+	return AlterRemoteSlot(context.Background(), l.publisherConfig(conninfo, slotName), twoPhase, failover)
 }
 
 // DropPublisherSlot drops slotName on the subscription's publisher (DROP
@@ -135,21 +182,27 @@ func (l *ApplyLauncher) FetchPublicationTables(conninfo string, pubs []string) (
 	return FetchPublicationTables(context.Background(), l.publisherConfig(conninfo, ""), pubs)
 }
 
+// CheckPublicationsOrigin is CheckPublicationsOrigin against the
+// subscription's publisher. M0149-0062a.
+func (l *ApplyLauncher) CheckPublicationsOrigin(conninfo string, pubs []string, exclude [][2]string) ([]string, error) {
+	return CheckPublicationsOrigin(context.Background(), l.publisherConfig(conninfo, ""), pubs, exclude)
+}
+
 // OpenPublisherConn dials one authenticated publisher query connection
 // for a tablesync COPY (RunTableSyncManager's OpenConn target).
 func (l *ApplyLauncher) OpenPublisherConn(conninfo string) (*PublisherConn, error) {
 	return OpenPublisherConn(context.Background(), l.publisherConfig(conninfo, ""))
 }
 
-// StopWorker stops the apply worker of subscription name, if one runs, and
+// StopWorker stops the apply worker of the subscription with that OID, if one runs, and
 // waits for it to exit (logicalrep_worker_stop). DROP SUBSCRIPTION calls it
 // after removing the subscription, so the next reconcile does not restart
 // the worker, and before dropping the publisher's slot, which the worker
 // would otherwise keep active.
-func (l *ApplyLauncher) StopWorker(name string) {
+func (l *ApplyLauncher) StopWorker(subOID uint32) {
 	l.mu.Lock()
-	w := l.workers[name]
-	delete(l.workers, name)
+	w := l.workers[subOID]
+	delete(l.workers, subOID)
 	l.mu.Unlock()
 	if w != nil {
 		w.cancel()
@@ -159,7 +212,7 @@ func (l *ApplyLauncher) StopWorker(name string) {
 
 func (l *ApplyLauncher) publisherConfig(conninfo, slotName string) LogicalReceiverConfig {
 	addr, appName := parseSubscriptionConninfo(conninfo)
-	return LogicalReceiverConfig{PrimaryAddr: addr, User: l.cfg.User, ApplicationName: appName, SlotName: slotName}
+	return LogicalReceiverConfig{PrimaryAddr: addr, User: l.cfg.User, ApplicationName: appName, SlotName: slotName, Database: subscriptionConninfoDBName(conninfo), Options: subscriptionConninfoOptions(conninfo)}
 }
 
 func (l *ApplyLauncher) Wake() {
@@ -214,32 +267,46 @@ func (l *ApplyLauncher) Run(ctx context.Context) {
 func (l *ApplyLauncher) reconcile(ctx context.Context) {
 	subs := l.cfg.PubSub.Subscriptions()
 
-	enabled := make(map[string]catalog.Subscription, len(subs))
+	enabled := make(map[uint32]catalog.Subscription, len(subs))
 	for _, s := range subs {
 		if s == nil || !s.Enabled {
 			continue
 		}
-		enabled[s.Name] = *s
+		enabled[s.OID] = *s
 	}
 
 	var toStop []*launchedWorker
-	var toStart []catalog.Subscription
+	var toStart []*launchedWorker
 
 	l.mu.Lock()
-	for name, w := range l.workers {
-		if _, ok := enabled[name]; !ok {
+	for oid, w := range l.workers {
+		// A worker started while two_phase was pending restarts once every
+		// table is ready, so the next start enables two_phase
+		// (process_syncing_tables_for_apply: "will restart so that
+		// two_phase can be enabled"). M0149-0068b.
+		restartForTwoPhase := false
+		if sub, ok := enabled[oid]; ok && sub.TwoPhase() == "p" && allTablesyncsReady(l.cfg.PubSub, oid) {
+			restartForTwoPhase = true
+			l.cfg.Logger.Info(fmt.Sprintf("logical replication apply worker for subscription \"%s\" will restart so that two_phase can be enabled", w.sub.Name))
+		}
+		sub, ok := enabled[oid]
+		changed := ok && remoteParamsChanged(&w.sub, &sub)
+		if changed {
+			l.cfg.Logger.Info(fmt.Sprintf("logical replication worker for subscription \"%s\" will restart because of a parameter change", w.sub.Name))
+		}
+		if !ok || restartForTwoPhase || changed {
 			toStop = append(toStop, w)
-			delete(l.workers, name)
+			delete(l.workers, oid)
 		}
 	}
-	for name, sub := range enabled {
-		if _, ok := l.workers[name]; ok {
+	for oid, sub := range enabled {
+		if _, ok := l.workers[oid]; ok {
 			continue
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
-		lw := &launchedWorker{ctx: workerCtx, cancel: cancel, done: make(chan struct{})}
-		l.workers[name] = lw
-		toStart = append(toStart, sub)
+		lw := &launchedWorker{ctx: workerCtx, cancel: cancel, done: make(chan struct{}), sub: sub}
+		l.workers[oid] = lw
+		toStart = append(toStart, lw)
 	}
 	l.mu.Unlock()
 
@@ -248,34 +315,62 @@ func (l *ApplyLauncher) reconcile(ctx context.Context) {
 		<-w.done
 	}
 
-	for _, sub := range toStart {
-		l.mu.Lock()
-		lw := l.workers[sub.Name]
-		l.mu.Unlock()
-		if lw == nil {
-			// Removed by a concurrent reconcile cycle; nothing
-			// to do.
-			continue
-		}
-		go l.runWorker(lw, sub)
+	// A worker that StopWorker removed meanwhile is started too: StopWorker
+	// waits for its done channel, which only runWorker closes.
+	for _, lw := range toStart {
+		go l.runWorker(lw)
 	}
 }
 
-func (l *ApplyLauncher) runWorker(lw *launchedWorker, sub catalog.Subscription) {
+func (l *ApplyLauncher) runWorker(lw *launchedWorker) {
 	defer close(lw.done)
+	sub := lw.sub
+	if lw.ctx.Err() != nil {
+		return // stopped before it started
+	}
 	err := l.cfg.LaunchFn(lw.ctx, l.cfg, sub)
 	if err != nil && !errors.Is(err, context.Canceled) {
 		l.cfg.Logger.Warn("apply worker exited", "subscription", sub.Name, "err", err)
+		// start_apply's PG_CATCH: with disable_on_error the worker
+		// disables the subscription instead of being relaunched.
+		l.DisableOnError(sub.OID)
 	}
 	// Clear self from the workers map so the next reconcile cycle
 	// can re-launch us if the subscription is still enabled. Guard
 	// the deletion behind an identity check because a concurrent
 	// stop path may have already replaced our entry or unlinked it.
 	l.mu.Lock()
-	if cur, ok := l.workers[sub.Name]; ok && cur == lw {
-		delete(l.workers, sub.Name)
+	if cur, ok := l.workers[sub.OID]; ok && cur == lw {
+		delete(l.workers, sub.OID)
 	}
 	l.mu.Unlock()
+}
+
+// DisableOnError is DisableSubscriptionAndExit (worker.c): when the
+// subscription has disable_on_error, a failed apply or table sync worker
+// sets subenabled = false, writes the pg_subscription row, and logs
+// "subscription ... has been disabled because of an error"; the launcher
+// then leaves it alone until ALTER SUBSCRIPTION ... ENABLE. The worker's
+// own error has already been logged. It reports whether the subscription
+// was disabled. M0149-0071a.
+func (l *ApplyLauncher) DisableOnError(subOID uint32) bool {
+	ps := l.cfg.PubSub
+	if ps == nil {
+		return false
+	}
+	cur, ok := ps.LookupSubscriptionByOID(subOID)
+	if !ok || !cur.DisableOnErr || !cur.Enabled {
+		return false
+	}
+	name := cur.Name
+	if err := ps.SetSubscriptionEnabled(name, false, cur.DBOid); err != nil {
+		return false
+	}
+	if cur, ok := ps.LookupSubscriptionByOID(subOID); ok && l.cfg.PersistSubscription != nil {
+		l.cfg.PersistSubscription(*cur)
+	}
+	l.cfg.Logger.Info(fmt.Sprintf("subscription \"%s\" has been disabled because of an error", name))
+	return true
 }
 
 // stopAll cancels every running worker and waits for them to exit.
@@ -283,7 +378,7 @@ func (l *ApplyLauncher) runWorker(lw *launchedWorker, sub catalog.Subscription) 
 func (l *ApplyLauncher) stopAll() {
 	l.mu.Lock()
 	workers := l.workers
-	l.workers = map[string]*launchedWorker{}
+	l.workers = map[uint32]*launchedWorker{}
 	l.mu.Unlock()
 	for _, w := range workers {
 		w.cancel()
@@ -300,8 +395,8 @@ func (l *ApplyLauncher) ActiveSubscriptions() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	out := make([]string, 0, len(l.workers))
-	for name := range l.workers {
-		out = append(out, name)
+	for _, w := range l.workers {
+		out = append(out, w.sub.Name)
 	}
 	return out
 }
@@ -321,15 +416,31 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	appName = resolveApplyWorkerApplicationName(appName, sub.Name)
 
 	apply := executor.NewApplyWorker(applyWorkerCatalog(cfg.Catalog, sub.DBOid), cfg.Pool, cfg.TxnMgr)
-	apply.SetSubscriptionContext(cfg.PubSub, sub.Name)
+	apply.SetSubscriptionContext(cfg.PubSub, sub.OID)
 	apply.SetLogger(cfg.Logger)
+	apply.SetupReplOrigin()
+	// streaming = parallel: parallel apply workers, sized by the
+	// subscriber's GUCs. M0149-0063c.
+	apply.SetStreamingParallel(sub.StreamingMode() == "parallel")
+	apply.SetSettingFunc(cfg.Setting)
 
 	slotName := sub.SlotName
 	if slotName == "" {
 		slotName = sub.Name
 	}
+	// run_apply_worker: origin_startpos = replorigin_session_get_progress —
+	// streaming starts after the last remote transaction this subscriber
+	// applied, so a restarted worker (after an apply error or a crash) does
+	// not apply it again. An origin with no progress yet falls back to a
+	// slot of the same name on this node (a subscription to itself).
+	// M0149-0056d.
 	var startLSN uint64
-	if cfg.Slots != nil {
+	if cfg.TxnMgr != nil {
+		if remote, ok := cfg.TxnMgr.ReplOriginProgress(executor.ReplOriginID(sub.OID)); ok {
+			startLSN = remote
+		}
+	}
+	if startLSN == 0 && cfg.Slots != nil {
 		if slot, err := cfg.Slots.Get(slotName); err == nil {
 			startLSN = slot.ConfirmedFlushLSN
 		}
@@ -339,17 +450,92 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	// receiver's Run loop owns the entire connect / reconnect
 	// lifecycle so a publisher restart or transient network blip
 	// no longer terminates the apply worker (M0103-0003).
+	// two_phase pending and every table synced: start with two_phase and
+	// mark the subscription enabled for it (run_apply_worker →
+	// UpdateTwoPhaseState(ENABLED)). Later starts rely on the slot.
+	// M0149-0068b.
+	twoPhaseStart := false
+	if sub.TwoPhase() == "p" {
+		apply.PromoteSyncedRels(startLSN)
+	}
+	if sub.TwoPhase() == "p" && allTablesyncsReady(cfg.PubSub, sub.OID) {
+		twoPhaseStart = true
+		if cfg.PubSub != nil {
+			_ = cfg.PubSub.SetSubscriptionTwoPhaseState(sub.Name, "e", sub.DBOid)
+			if cur, ok := cfg.PubSub.LookupSubscription(sub.Name, sub.DBOid); ok && cfg.PersistSubscription != nil {
+				cfg.PersistSubscription(*cur)
+			}
+		}
+	}
+	apply.SetTwoPhase(twoPhaseStart || sub.TwoPhase() == "e")
+	if cfg.ApplyPrepared != nil {
+		apply.SetPreparedHooks(cfg.ApplyPrepared)
+	}
+	// clear_subscription_skip_lsn writes the row. M0149-0071b.
+	apply.SetPersistSubscription(cfg.PersistSubscription)
+	apply.SetSyncReadyHook(cfg.wake)
+
+	// Each connection is one apply worker, with its own pid. Parallel apply
+	// workers start on the receive loop's goroutine, which also runs
+	// openStat, so leaderPID needs no lock.
+	var leaderPID uint32
+	var openStat func() (*xlog.Subscriber, func())
+	if cfg.Subscribers != nil && cfg.NextPID != nil {
+		openStat = func() (*xlog.Subscriber, func()) {
+			h, done := cfg.OpenWorkerStat(sub.OID, xlog.SubscriberWorkerApply, 0, 0)
+			leaderPID = h.PID()
+			return h, done
+		}
+		apply.SetParallelWorkerHook(func() func() {
+			_, done := cfg.OpenWorkerStat(sub.OID, xlog.SubscriberWorkerParallelApply, 0, leaderPID)
+			return done
+		})
+	}
+
 	rec := NewLogicalReceiver(LogicalReceiverConfig{
+		OpenStat:        openStat,
+		OnApplyError:    func() { executor.ReportSubscriptionError(cfg.PubSub, sub.OID, true) },
 		PrimaryAddr:     addr,
+		Database:        subscriptionConninfoDBName(sub.Conninfo),
+		Options:         subscriptionConninfoOptions(sub.Conninfo),
 		User:            cfg.User,
 		ApplicationName: appName,
 		SlotName:        slotName,
 		Publications:    sub.Publications,
+		Binary:          sub.Binary,
+		Origin:          sub.Origin,
+		Streaming:       sub.StreamingMode(),
+		TwoPhase:        twoPhaseStart,
 		StartLSN:        startLSN,
 		Apply:           apply,
 	})
 	defer apply.SafeRollback()
 	return rec.Run(ctx)
+}
+
+// OpenWorkerStat registers a logical replication worker with a new pid in
+// pg_stat_subscription. It returns the worker's handle and the function that
+// removes it; the handle is nil without a registry. M0149-0081a.
+func (cfg *ApplyLauncherConfig) OpenWorkerStat(subOID uint32, typ xlog.SubscriberWorkerType, relOID, leaderPID uint32) (*xlog.Subscriber, func()) {
+	if cfg.Subscribers == nil || cfg.NextPID == nil {
+		return nil, func() {}
+	}
+	h := cfg.Subscribers.Register(xlog.SubscriberState{
+		SubID:      subOID,
+		WorkerType: typ,
+		PID:        cfg.NextPID(),
+		LeaderPID:  leaderPID,
+		RelOID:     relOID,
+	})
+	return h, func() { cfg.Subscribers.Unregister(h) }
+}
+
+// OpenTableSyncStat registers a table sync worker of the subscription. As in
+// PG, it has no leader_pid, and the copy records no message statistics.
+// M0149-0081a.
+func (l *ApplyLauncher) OpenTableSyncStat(subOID, relOID uint32) *StatPair {
+	_, done := l.cfg.OpenWorkerStat(subOID, xlog.SubscriberWorkerTablesync, relOID, 0)
+	return &StatPair{Close: func() error { done(); return nil }}
 }
 
 // applyWorkerCatalog seeds a catalog.SearchPathCatalog bound to subDBOid
@@ -384,35 +570,52 @@ func resolveApplyWorkerApplicationName(parsedAppName, subName string) string {
 	return subName
 }
 
+// subscriptionConninfoDBName is the conninfo's dbname (libpq's dbname
+// keyword, sent as the startup packet's database parameter): every
+// connection a subscription makes to its publisher — the apply worker's
+// replication connection, the table sync's, CREATE SUBSCRIPTION's
+// fetch_table_list and publication check — goes to that database. It was
+// never read, so a publisher in another database of the same node
+// (100_bugs.pl bug #16643) was looked up in the user-name database.
+// M0149-0073b.
+func subscriptionConninfoDBName(conninfo string) string {
+	opts, _ := executor.ParseConninfo(conninfo)
+	return opts["dbname"]
+}
+
+// subscriptionConninfoOptions is the conninfo's options keyword: the
+// command-line options for the publisher's walsender. M0149-0080d.
+func subscriptionConninfoOptions(conninfo string) string {
+	opts, _ := executor.ParseConninfo(conninfo)
+	return opts["options"]
+}
+
 // parseSubscriptionConninfo extracts host:port and the application_name
-// from a libpq-style key=value bag. Mirrors parsePrimaryConninfoFull
-// in cmd/goopg but is duplicated here so internal/server doesn't need
-// a cmd/-package import.
+// from a libpq keyword=value conninfo. A string libpq would reject yields
+// no address, so the worker reports it instead of dialing a guess.
 func parseSubscriptionConninfo(conninfo string) (addr, appName string) {
-	conninfo = strings.TrimSpace(conninfo)
-	if conninfo == "" {
-		return "", ""
-	}
-	host := ""
-	port := "5432"
-	for _, tok := range strings.Fields(conninfo) {
-		eq := strings.IndexByte(tok, '=')
-		if eq < 0 {
-			continue
-		}
-		k := strings.ToLower(tok[:eq])
-		v := tok[eq+1:]
-		switch k {
-		case "host":
-			host = v
-		case "port":
-			port = v
-		case "application_name":
-			appName = v
-		}
-	}
-	if host == "" {
+	opts, _ := executor.ParseConninfo(conninfo)
+	appName = opts["application_name"]
+	if opts["host"] == "" {
 		return "", appName
 	}
-	return host + ":" + port, appName
+	port := opts["port"]
+	if port == "" {
+		port = "5432"
+	}
+	return opts["host"] + ":" + port, appName
+}
+
+// allTablesyncsReady is AllTablesyncsReady: every pg_subscription_rel row of
+// the subscription is in state r. M0149-0068b.
+func allTablesyncsReady(ps *catalog.PubSub, subOID uint32) bool {
+	if ps == nil {
+		return true
+	}
+	for _, sr := range ps.SubscriptionRels(subOID) {
+		if sr.State != "r" {
+			return false
+		}
+	}
+	return true
 }

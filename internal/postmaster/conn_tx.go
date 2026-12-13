@@ -20,6 +20,7 @@ package postmaster
 // is still open at the time the second session tries the same key.
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"sync"
@@ -55,6 +56,10 @@ type cursorEntry struct {
 	// UPDATE/DELETE … WHERE CURRENT OF at dispatch time. M0134-0074.
 	TIDs []storage.ItemPointer
 	Materialized bool
+	// portal is the cursor's open plan while it still has rows to give
+	// (nil once exhausted, closed, or for a cursor materialised eagerly).
+	// FETCH pulls from it on demand (fillCursor). M0149-0031b.
+	portal *cursorPortal
 }
 
 // connTxState is the per-connection explicit-transaction holder.
@@ -72,8 +77,11 @@ type connTxState struct {
 	// of a prepared xact and the pg_prepared_xacts view are deferred.
 	// M0118-0009 (prepared-transactions).
 	preparedGid string
-	tx          transam.Transaction
-	sess        *executor.BasicSession // session state, non-nil when active
+	// isPrepared marks a prepared transaction: an empty gid ('') is a valid
+	// one, so preparedGid alone cannot say. M0149-0068a.
+	isPrepared bool
+	tx         transam.Transaction
+	sess       *executor.BasicSession // session state, non-nil when active
 	// SessCtx is the per-connection session-level mctx (M0107-0001).
 	// Wired by serveConn after creating the session context; stmt-level
 	// contexts are acquired as children in dispatchSimpleQueryViaExecutor.
@@ -135,11 +143,11 @@ type connTxState struct {
 	// until this field was added.  map[name(lowercase)]=true.  M0122-0007 4e
 	// follow-up (fifth loop).
 	PendingCreatedRangeTypes map[string]bool
-	// NonSuperuserRole is set when SET SESSION AUTHORIZATION or SET ROLE is
-	// called with a non-default role name. While non-empty, privilege checks
-	// that require superuser (e.g. LEAKPROOF function attribute) are
-	// rejected. Cleared by RESET SESSION AUTHORIZATION / RESET ROLE or the
-	// DEFAULT/postgres spellings of either.
+	// NonSuperuserRole is the effective role's name when that role is not a
+	// superuser, else empty; every privilege check keys on it. Derived from
+	// LoginUser / SessionUser / ActiveRole by Server.nonSuperuserRole at
+	// login, at each SET / RESET, and before each client message.
+	// M0146-0162.
 	NonSuperuserRole string
 	// SetRoleIsActive mirrors PostgreSQL's SetRoleIsActive (miscinit.c):
 	// true while a SET ROLE (as opposed to SET SESSION AUTHORIZATION) is in
@@ -148,6 +156,10 @@ type connTxState struct {
 	// AUTHORIZATION always clears it (PG parity: "SET SESSION AUTHORIZATION
 	// implies SET ROLE NONE"). M0134-0009.
 	SetRoleIsActive bool
+	// ActiveRole is the SET ROLE target while SetRoleIsActive. Kept apart
+	// from NonSuperuserRole, which is empty for a superuser target.
+	// M0146-0162.
+	ActiveRole string
 	// LoginUser is the authenticated login role for this connection (the
 	// StartupMessage "user" value), captured once at connection start and
 	// never mutated thereafter. RESET SESSION AUTHORIZATION / SET SESSION
@@ -177,6 +189,7 @@ type connTxState struct {
 	// reverted (M0134-0009 round-2 review, R1/R11).
 	LocalSessionUserPriorValue     *string
 	LocalSetRoleIsActivePriorValue *bool
+	LocalActiveRolePriorValue      *string
 	// txRolePrior is the (NonSuperuserRole, SessionUser, SetRoleIsActive)
 	// triple captured before the FIRST role change of any kind — SET or SET
 	// LOCAL, ROLE or SESSION AUTHORIZATION — inside the current explicit
@@ -462,6 +475,8 @@ func (c *connTxState) SnapshotLocalRoleIfNeeded(local bool) {
 	c.LocalSessionUserPriorValue = &priorSessionUser
 	priorSetRoleIsActive := c.SetRoleIsActive
 	c.LocalSetRoleIsActivePriorValue = &priorSetRoleIsActive
+	priorActiveRole := c.ActiveRole
+	c.LocalActiveRolePriorValue = &priorActiveRole
 }
 
 // roleSnapshot is the role state a transaction-level revert restores.
@@ -469,6 +484,7 @@ type roleSnapshot struct {
 	nonSuperuserRole string
 	sessionUser      string
 	setRoleIsActive  bool
+	activeRole       string
 }
 
 // snapshotTxRoleIfNeeded captures the pre-transaction role state before the
@@ -477,7 +493,7 @@ func (c *connTxState) snapshotTxRoleIfNeeded() {
 	if !c.active || c.txRolePrior != nil {
 		return
 	}
-	c.txRolePrior = &roleSnapshot{c.NonSuperuserRole, c.SessionUser, c.SetRoleIsActive}
+	c.txRolePrior = &roleSnapshot{c.NonSuperuserRole, c.SessionUser, c.SetRoleIsActive, c.ActiveRole}
 }
 
 // RestoreTxRoleForRollback reverts every role change made inside the
@@ -491,10 +507,12 @@ func (c *connTxState) RestoreTxRoleForRollback() {
 	c.NonSuperuserRole = c.txRolePrior.nonSuperuserRole
 	c.SessionUser = c.txRolePrior.sessionUser
 	c.SetRoleIsActive = c.txRolePrior.setRoleIsActive
+	c.ActiveRole = c.txRolePrior.activeRole
 	c.txRolePrior = nil
 	c.LocalRolePriorValue = nil
 	c.LocalSessionUserPriorValue = nil
 	c.LocalSetRoleIsActivePriorValue = nil
+	c.LocalActiveRolePriorValue = nil
 }
 
 // wireStatus computes the ReadyForQuery transaction-status byte for this
@@ -520,7 +538,7 @@ func (c *connTxState) wireStatus(afterError bool) libpq.TransactionStatus {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.active || c.preparedGid != "" {
+	if !c.active || c.isPrepared {
 		return libpq.TxStatusIdle
 	}
 	if c.failed || afterError {
@@ -581,6 +599,7 @@ func (c *connTxState) Session() *executor.BasicSession {
 // End clears the explicit transaction state. Should be called after
 // TxnMgr.Commit() or TxnMgr.Rollback().
 func (c *connTxState) End() {
+	c.drainCursorPortals()
 	c.mu.Lock()
 	if c.sess != nil {
 		// Release xact-scoped advisory locks under the stable per-connection
@@ -603,7 +622,7 @@ func (c *connTxState) End() {
 	}
 	c.active = false
 	c.failed = false
-	c.preparedGid = ""
+	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
 	c.PendingEnumValues = nil
 	c.PendingEnumRenames = nil
@@ -628,6 +647,10 @@ func (c *connTxState) End() {
 		c.SetRoleIsActive = *c.LocalSetRoleIsActivePriorValue
 		c.LocalSetRoleIsActivePriorValue = nil
 	}
+	if c.LocalActiveRolePriorValue != nil {
+		c.ActiveRole = *c.LocalActiveRolePriorValue
+		c.LocalActiveRolePriorValue = nil
+	}
 	c.txRolePrior = nil // COMMIT keeps session-level role changes
 	// Discard any NOTIFYs not yet published. On COMMIT the publish happens
 	// before End() is called; reaching here with a non-empty buffer means
@@ -642,8 +665,15 @@ func (c *connTxState) End() {
 // matching COMMIT/ROLLBACK PREPARED finalises it. M0118-0009.
 func (c *connTxState) MarkPrepared(gid string) {
 	c.mu.Lock()
-	c.preparedGid = gid
+	c.preparedGid, c.isPrepared = gid, true
 	c.mu.Unlock()
+}
+
+// HasPrepared reports whether the connection holds a prepared transaction.
+func (c *connTxState) HasPrepared() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.isPrepared
 }
 
 // PreparedGid returns the gid of the active prepared transaction, or "" when the
@@ -659,7 +689,7 @@ func (c *connTxState) PreparedGid() string {
 // M0118-0009.
 func (c *connTxState) ClearPrepared() {
 	c.mu.Lock()
-	c.preparedGid = ""
+	c.preparedGid, c.isPrepared = "", false
 	c.mu.Unlock()
 }
 
@@ -687,6 +717,7 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 		active:                   true,
 		failed:                   c.failed,
 		preparedGid:              gid,
+		isPrepared:               true,
 		tx:                       newTx,
 		sess:                     c.sess,
 		ProcNum:                  c.ProcNum,
@@ -706,7 +737,7 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 	// identities (left untouched above).
 	c.active = false
 	c.failed = false
-	c.preparedGid = ""
+	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
 	c.sess = nil
 	c.PendingEnumValues = nil
@@ -904,12 +935,40 @@ func (c *connTxState) cursorLookup(name string) (*cursorEntry, bool) {
 }
 
 // cursorClose removes a named cursor (or all cursors when name is "").
+// A closed cursor's portal is dropped (PortalDrop).
 func (c *connTxState) cursorClose(name string) {
+	var closed []*cursorEntry
 	c.mu.Lock()
 	if name == "" {
+		for _, e := range c.Cursors {
+			closed = append(closed, e)
+		}
 		c.Cursors = nil
 	} else if c.Cursors != nil {
+		if e, ok := c.Cursors[strings.ToLower(name)]; ok {
+			closed = append(closed, e)
+		}
 		delete(c.Cursors, strings.ToLower(name))
 	}
 	c.mu.Unlock()
+	closeCursorPortals(closed)
+}
+
+// drainCursorPortals runs every open cursor portal to completion and drops
+// it, keeping the rows in the cursor's buffer. Called at the end of the
+// transaction: goopg keeps cursors across COMMIT with the rows they would
+// have returned, where PG drops a non-holdable cursor and materialises a
+// WITH HOLD one (PersistHoldablePortal). M0149-0031b.
+func (c *connTxState) drainCursorPortals() {
+	var open []*cursorEntry
+	c.mu.Lock()
+	for _, e := range c.Cursors {
+		if e.portal != nil {
+			open = append(open, e)
+		}
+	}
+	c.mu.Unlock()
+	for _, e := range open {
+		_ = fillCursor(context.Background(), nil, e, -1)
+	}
 }

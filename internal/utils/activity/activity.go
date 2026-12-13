@@ -39,6 +39,10 @@ const (
 	WaitTypeIPC       = "IPC"
 	WaitTypeLWLock    = "LWLock"
 	WaitTypeBufferPin = "BufferPin"
+
+	// WaitTypeInjectionPoint is PG_WAIT_INJECTIONPOINT: the type of the
+	// custom wait events injection points register (RegisterCustomWaitEvent).
+	WaitTypeInjectionPoint = "InjectionPoint"
 )
 
 // Wait event name constants  (pgstat_get_wait_* display names  —
@@ -122,6 +126,9 @@ const (
 	WaitLogicalApplyMain    = "LogicalApplyMain"
 	WaitLogicalLauncherMain = "LogicalLauncherMain"
 	WaitBgwriterHibernate   = "BgwriterHibernate"
+	// WaitWalReceiverMain is the walreceiver waiting for data
+	// (WAIT_EVENT_WAL_RECEIVER_MAIN). M0149-0078f.
+	WaitWalReceiverMain = "WalReceiverMain"
 )
 
 // Timeout-type events  (PG_WAIT_TIMEOUT).

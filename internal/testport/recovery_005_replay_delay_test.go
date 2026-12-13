@@ -77,7 +77,17 @@ func runReplayDelay(t *testing.T, primary *tapnode.Node, standbyFromBackup func(
 	// current timestamp that will be used as a comparison base. Even on slow
 	// machines, this allows to have a predictable behavior when comparing the
 	// delay between data insertion moment on primary and replay time on standby.
-	primaryInsertTime := time.Now()
+	//
+	// Both sides of the comparison are wall-clock time, as upstream's time()
+	// is: the standby holds a commit until its xact_time (wall clock on the
+	// primary) plus the delay has passed on its own wall clock
+	// (xlogrecovery.c recoveryApplyDelay, GetCurrentTimestamp). Go's
+	// time.Since measures the monotonic clock instead, which falls behind
+	// the wall clock whenever the host steps it forward — a WSL2 VM stalled
+	// under load catches up by seconds — and then a correctly delayed
+	// replay reads as early (M0149-0013a). Round(0) strips the monotonic
+	// reading.
+	primaryInsertTime := time.Now().Round(0)
 	primary.SafePSQL("postgres", "INSERT INTO tab_int VALUES (generate_series(11, 20))")
 
 	// Now wait for replay to complete on standby. We're done waiting when the
@@ -87,8 +97,8 @@ func runReplayDelay(t *testing.T, primary *tapnode.Node, standbyFromBackup func(
 
 	// This test is successful if and only if the LSN has been applied with at
 	// least the configured apply delay.
-	if time.Since(primaryInsertTime) < delay*time.Second {
-		t.Errorf("not ok: standby applies WAL only after replication delay (%v)", time.Since(primaryInsertTime))
+	if elapsed := time.Now().Round(0).Sub(primaryInsertTime); elapsed < delay*time.Second {
+		t.Errorf("not ok: standby applies WAL only after replication delay (%v)", elapsed)
 	}
 
 	// Check that recovery can be paused or resumed expectedly.

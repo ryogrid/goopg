@@ -33,6 +33,7 @@ const (
 	pgClassOffOID            = 0
 	pgClassOffRelName        = 4
 	pgClassOffRelNamespace   = 68
+	pgClassOffRelOwner       = 80 // relowner (M0146-0162)
 	pgClassOffRelFileNode    = 88
 	pgClassOffRelTablespace  = 92
 	pgClassOffRelIsShared    = 117
@@ -40,6 +41,7 @@ const (
 	pgClassOffRelKind        = 119
 	pgClassOffRelNAtts       = 120
 	pgClassOffRelIsPopulated = 129 // relispopulated (02e item A)
+	pgClassOffRelReplIdent   = 130 // relreplident (M0149-0080h)
 	pgAttributeOffRelID      = 0
 	pgAttributeOffName       = 4
 	pgAttributeOffTypID      = 68
@@ -608,6 +610,12 @@ type PGClassRow struct {
 	// (byte 129 of the fixed part); the legacy DecodePGClassRow leaves it false,
 	// so callers must guard reload use on the physical path. 02e item A.
 	RelIsPopulated bool
+	// RelReplIdent holds pg_class.relreplident ('d', 'f', 'n' or 'i'). Only
+	// DecodePGClassPhysicalRow populates it. M0149-0080h.
+	RelReplIdent string
+	// RelOwner is pg_class.relowner. Only DecodePGClassPhysicalRow populates
+	// it. M0146-0162.
+	RelOwner uint32
 	// RelOptions holds the pg_class.reloptions text[] external literal (e.g.
 	// "{fillfactor=70}"), or "" when absent/NULL. Neither DecodePGClassRow
 	// nor DecodePGClassPhysicalRow populate this (reloptions is a varlena
@@ -616,9 +624,16 @@ type PGClassRow struct {
 	// (the general PG-tuple decoder) and feeds it to ApplyTableReloptions.
 	// M0119-0004.
 	RelOptions string
+	// RelPartBound is pg_class.relpartbound — a partition's bound, held
+	// as FormatPartitionBound text; "" for a non-partition. Decoded on
+	// the reload path only (M0149-0061k).
+	RelPartBound string
 	// RelType is pg_class.reltype (the relation's rowtype), filled by
 	// loadUserTablesFromHeap's full decode. M0149-0001h1a34.
 	RelType uint32
+	// RelOfType is pg_class.reloftype (a typed table's composite type),
+	// filled the same way.
+	RelOfType uint32
 }
 
 // PGAttributeRow is the v0 on-disk shape of one pg_attribute tuple.
@@ -921,6 +936,8 @@ func DecodePGClassPhysicalRow(data []byte) (PGClassRow, error) {
 		RelPersistence: relPersistence,
 		RelIsShared:    relIsShared,
 		RelIsPopulated: relIsPopulated,
+		RelReplIdent:   string([]byte{data[pgClassOffRelReplIdent]}),
+		RelOwner:       binary.LittleEndian.Uint32(data[pgClassOffRelOwner : pgClassOffRelOwner+4]),
 	}
 	return r, nil
 }
@@ -1191,6 +1208,9 @@ type PGIndexRow struct {
 	IndIsUnique         bool     // indisunique
 	IndNullsNotDistinct bool     // indnullsnotdistinct
 	IndIsPrimary        bool     // indisprimary
+	IndIsReplIdent      bool     // indisreplident (M0149-0080h)
+	IndIsValid          bool     // indisvalid (M0148-0001c3a8a)
+	IndIsReady          bool     // indisready (M0148-0001c3a8a)
 	IndCollation        []uint32 // per-key-column indcollation OIDs (M0122-0006 follow-up 3)
 	IndClass            []uint32 // per-key-column indclass (opclass) OIDs (M0122-0006 follow-up 3)
 	IndOption           []int16  // per-key ASC/DESC + NULLS FIRST/LAST bitmask (INDOPTION_DESC=0x1, INDOPTION_NULLS_FIRST=0x2)
@@ -1213,6 +1233,9 @@ const (
 	pgIndexOffIndIsUnique         = 12
 	pgIndexOffIndNullsNotDistinct = 13
 	pgIndexOffIndIsPrimary        = 14
+	pgIndexOffIndIsValid          = 18
+	pgIndexOffIndIsReady          = 20
+	pgIndexOffIndIsReplIdent      = 22
 	// indkey int2vector starts at offset 24 after the 1-byte alignment pad.
 	pgIndexOffIndKey = 24
 )
@@ -1232,6 +1255,9 @@ func DecodePGIndexPhysicalRow(data, bitmap []byte) (PGIndexRow, error) {
 	r.IndIsUnique = data[pgIndexOffIndIsUnique] != 0
 	r.IndNullsNotDistinct = data[pgIndexOffIndNullsNotDistinct] != 0
 	r.IndIsPrimary = data[pgIndexOffIndIsPrimary] != 0
+	r.IndIsReplIdent = data[pgIndexOffIndIsReplIdent] != 0
+	r.IndIsValid = data[pgIndexOffIndIsValid] != 0
+	r.IndIsReady = data[pgIndexOffIndIsReady] != 0
 
 	// Decode indkey int2vector (ArrayType varlena) at fixed offset 24.
 	// int2VectorBytes layout: vl_len_[4] + ndim[4] + dataoff[4] +

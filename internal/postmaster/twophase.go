@@ -42,6 +42,7 @@ package postmaster
 
 import (
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/goopg/goopg/internal/executor"
@@ -50,6 +51,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
@@ -142,6 +144,20 @@ func isTwoPhaseStmt(stmt parser.Stmt) bool {
 // PREPARED. It returns handled=true when stmt is one of those (err carries the
 // protocol result); handled=false leaves stmt for the normal planning path.
 func (s *Server) execTwoPhaseStmt(w *libpq.FrameWriter, ctx *executor.Context, stmt parser.Stmt, connTx *connTxState, autoCommitPtr *bool) (bool, error) {
+	// PREPARE TRANSACTION / COMMIT PREPARED / ROLLBACK PREPARED are allowed
+	// in a read-only transaction but not during recovery
+	// (ClassifyUtilityCommandAsReadOnly): a standby writes no WAL of its own.
+	// M0149-0009a.
+	if isTwoPhaseStmt(stmt) && s.cfg.IsStandby != nil && s.cfg.IsStandby() {
+		tag := "PREPARE TRANSACTION"
+		switch stmt.(type) {
+		case *parser.CommitPreparedStmt:
+			tag = "COMMIT PREPARED"
+		case *parser.RollbackPreparedStmt:
+			tag = "ROLLBACK PREPARED"
+		}
+		return true, s.writeQueryError(w, errcodes.ReadOnlySQLTransaction, "cannot execute "+tag+" during recovery")
+	}
 	switch st := stmt.(type) {
 	case *parser.PrepareTransactionStmt:
 		return true, s.execPrepareTransaction(w, ctx, st, connTx, autoCommitPtr)
@@ -172,6 +188,16 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		// ends the txn); the subsequent COMMIT/ROLLBACK PREPARED of this gid then
 		// reports "does not exist", exactly as upstream. M0118-0009.
 		return s.executeOneSimpleStmt(w, ctx, &parser.RollbackStmt{}, connTx, autoCommitPtr)
+	}
+	// PrepareTransaction (xact.c) refuses a transaction that operated on
+	// temporary objects before it checks the gid, and the error aborts the
+	// transaction: roll it back through the canonical ROLLBACK path (catalog
+	// and DDL undo included) without its command tag, then report the error.
+	// AI-20261209-094030-008.
+	if bs := connTx.Session(); bs != nil && bs.AccessedTempNamespace() {
+		_ = s.executeOneSimpleStmt(libpq.NewFrameWriter(io.Discard), ctx, &parser.RollbackStmt{}, connTx, autoCommitPtr)
+		return s.writeQueryError(w, errcodes.FeatureNotSupported,
+			"cannot PREPARE a transaction that has operated on temporary objects")
 	}
 	if s.preparedXacts.has(st.Gid) {
 		return s.writeQueryError(w, errcodes.DuplicateObject,
@@ -283,39 +309,14 @@ func (s *Server) logPrepare(ctx *executor.Context, connTx *connTxState, tx trans
 	if s.cfg.WAL == nil || s.cfg.TxnMgr == nil {
 		return nil
 	}
-	xid, err := s.cfg.TxnMgr.AssignXID(tx)
-	if err != nil {
-		return fmt.Errorf("PREPARE TRANSACTION: assign xid: %w", err)
-	}
 	var db uint32
 	if ctx != nil {
 		db = ctx.CurrentDatabaseOid
 	}
-	subxacts := s.cfg.TxnMgr.SubxidsOf(xid, true)
-	state := xlog.EncodeTwoPhaseState(xlog.TwoPhaseState{
-		XID:        xid,
-		Database:   db,
-		PreparedAt: xlog.TimestampTzNow(),
-		Owner:      s.resolveActingRoleOID(connTx.NonSuperuserRole),
-		GID:        gid,
-		Subxacts:   subxacts,
-		CommitRels: s.cfg.TxnMgr.PendingRelDeletes(xid),
-		AbortRels:  s.cfg.TxnMgr.PendingAbortRelDeletes(xid),
-	})
-	payload, err := xlog.EncodeXactPreparePG(xid, state)
+	_, end, err := s.writePrepareRecord(tx, gid, db, s.resolveActingRoleOID(connTx.actingRole()))
 	if err != nil {
 		return err
 	}
-	_, end, err := s.cfg.WAL.Append(payload)
-	if err != nil {
-		return fmt.Errorf("PREPARE TRANSACTION: write prepare record: %w", err)
-	}
-	if err := s.cfg.WAL.FlushUpTo(end); err != nil {
-		return fmt.Errorf("PREPARE TRANSACTION: flush prepare record: %w", err)
-	}
-	s.cfg.TxnMgr.RegisterPrepared(transam.PreparedXact{
-		XID: xid, Subxacts: subxacts, GID: gid, State: state, PrepareEndLSN: end,
-	})
 	// EndPrepare → SyncRepWaitForLSN(prepare_end_lsn): PREPARE TRANSACTION
 	// returns only once the synchronous standbys have the record, so a
 	// standby promoted right after can still finish it (M0149-0016).
@@ -323,6 +324,50 @@ func (s *Server) logPrepare(ctx *executor.Context, connTx *connTxState, tx trans
 		_ = ctx.SyncRep.WaitForLSN(ctx.Ctx, end, ctx.SyncCommitMode)
 	}
 	return nil
+}
+
+// writePrepareRecord is EndPrepare's record: tx gets an xid if it has none,
+// its two-phase state is written as an XLOG_XACT_PREPARE record and flushed,
+// and the manager registers it as prepared. It returns the xid and the
+// record's end.
+func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owner uint32) (storage.TransactionID, uint64, error) {
+	xid, err := s.cfg.TxnMgr.AssignXID(tx)
+	if err != nil {
+		return 0, 0, fmt.Errorf("PREPARE TRANSACTION: assign xid: %w", err)
+	}
+	subxacts := s.cfg.TxnMgr.SubxidsOf(xid, true)
+	// An apply worker's prepare names its replication origin and the remote
+	// prepare it finished (StartPrepare's origin_lsn / origin_timestamp,
+	// EndPrepare's XLOG_INCLUDE_ORIGIN), so redo moves the origin past it.
+	// M0149-0056d.
+	origin, _ := s.cfg.TxnMgr.TxnOriginOfXID(xid)
+	state := xlog.EncodeTwoPhaseState(xlog.TwoPhaseState{
+		XID:             xid,
+		Database:        db,
+		PreparedAt:      xlog.TimestampTzNow(),
+		Owner:           owner,
+		GID:             gid,
+		Subxacts:        subxacts,
+		CommitRels:      s.cfg.TxnMgr.PendingRelDeletes(xid),
+		AbortRels:       s.cfg.TxnMgr.PendingAbortRelDeletes(xid),
+		OriginLSN:       origin.LSN,
+		OriginTimestamp: origin.Time,
+	})
+	payload, err := xlog.EncodeXactPreparePGWithOrigin(xid, state, origin.ID)
+	if err != nil {
+		return 0, 0, err
+	}
+	_, end, err := s.cfg.WAL.Append(payload)
+	if err != nil {
+		return 0, 0, fmt.Errorf("PREPARE TRANSACTION: write prepare record: %w", err)
+	}
+	if err := s.cfg.WAL.FlushUpTo(end); err != nil {
+		return 0, 0, fmt.Errorf("PREPARE TRANSACTION: flush prepare record: %w", err)
+	}
+	s.cfg.TxnMgr.RegisterPrepared(transam.PreparedXact{
+		XID: xid, Subxacts: subxacts, GID: gid, State: state, PrepareEndLSN: end,
+	})
+	return xid, end, nil
 }
 
 // abortForPrepareSSIFailure rolls back the transaction whose PREPARE failed the
@@ -371,7 +416,7 @@ func (s *Server) abortForPrepareSSIFailure(w *libpq.FrameWriter, ctx *executor.C
 func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Context, gid string, connTx *connTxState, autoCommitPtr *bool, finalize parser.Stmt) error {
 	// Same-backend keep-open path (SERIALIZABLE): the originating connection still
 	// holds the prepared transaction on its slot.
-	if connTx != nil && connTx.PreparedGid() == gid {
+	if connTx != nil && connTx.HasPrepared() && connTx.PreparedGid() == gid {
 		connTx.ClearPrepared()
 		// Free the gid marker registered at PREPARE TRANSACTION time so it can
 		// be reused. The marker is nil-valued; take() only needs to run for

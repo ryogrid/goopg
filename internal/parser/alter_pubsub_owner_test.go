@@ -1,6 +1,9 @@
 package parser
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestParseAlterPublicationOwner pins the `ALTER PUBLICATION name OWNER TO
 // {role | CURRENT_USER | SESSION_USER | CURRENT_ROLE}` shape. M0119-0004
@@ -56,39 +59,6 @@ func TestParseAlterSubscriptionOwner(t *testing.T) {
 	}
 }
 
-// TestParseAlterPublicationOtherFormsStillNoop confirms an unmodelled
-// ALTER PUBLICATION/SUBSCRIPTION tail (RENAME TO, ADD TABLES IN SCHEMA, the
-// subscription forms) still parses without error as the pre-existing
-// compatibility no-op — ADD / SET / DROP TABLE and SET ( options ) are
-// modelled (TestParseAlterPublicationTables, TestParsePublicationDDLForms) —
-// rather than erroring or being misrouted into the OWNER TO path.
-func TestParseAlterPublicationOtherFormsStillNoop(t *testing.T) {
-	cases := []string{
-		"ALTER PUBLICATION mypub RENAME TO otherpub",
-		"ALTER PUBLICATION mypub ADD TABLES IN SCHEMA s",
-		"ALTER SUBSCRIPTION mysub RENAME TO othersub",
-		// SET PUBLICATION p2 left this list when the publication-list
-		// arms landed (M0122-0014, TestParseAlterSubscriptionPublications).
-		"ALTER SUBSCRIPTION mysub REFRESH PUBLICATION",
-	}
-	for _, sql := range cases {
-		t.Run(sql, func(t *testing.T) {
-			stmts, err := Parse(sql)
-			if err != nil {
-				t.Fatalf("Parse(%q): %v", sql, err)
-			}
-			// A bare *AlterTableStmt no-op stub (no Name) used to reach the
-			// executor's generic ALTER TABLE path, which tried to resolve the
-			// empty relation name and raised a spurious 42P01 instead of
-			// succeeding silently — CompatNoopStmt short-circuits before any
-			// lookup happens.
-			if _, ok := stmts[0].(*CompatNoopStmt); !ok {
-				t.Fatalf("stmt type = %T, want *CompatNoopStmt (no-op stub)", stmts[0])
-			}
-		})
-	}
-}
-
 // TestParseAlterPublicationTables: ALTER PUBLICATION name { ADD | SET | DROP }
 // TABLE [ONLY] t [*] [, ...] parses into AlterPublicationTablesStmt (gram.y
 // AlterPublicationStmt, pub_obj_list of TABLE objects). pg_dump writes
@@ -126,23 +96,16 @@ func TestParseAlterPublicationTables(t *testing.T) {
 	}
 }
 
-// TestParseAlterPublicationUnmodelledTableFormsStayNoop: a column list, a row
-// filter or a TABLES IN SCHEMA item is a publication feature goopg does not
-// model; such an ALTER PUBLICATION stays the compat no-op it was, instead of
-// a syntax error on SQL PG accepts.
-func TestParseAlterPublicationUnmodelledTableFormsStayNoop(t *testing.T) {
-	for _, sql := range []string{
-		"ALTER PUBLICATION p ADD TABLE t (a, b)",
-		"ALTER PUBLICATION p SET TABLE t WHERE (a > 1)",
-		"ALTER PUBLICATION p ADD TABLE t, TABLES IN SCHEMA s",
-	} {
-		stmts, err := Parse(sql)
-		if err != nil {
-			t.Fatalf("Parse(%q): %v", sql, err)
-		}
-		if _, ok := stmts[0].(*CompatNoopStmt); !ok {
-			t.Errorf("%q: stmt type = %T, want *CompatNoopStmt", sql, stmts[0])
-		}
+// TestParseAlterPublicationColumnList: ALTER PUBLICATION ADD / SET carry a
+// table's column list (M0149-0060); it used to be a compat no-op.
+func TestParseAlterPublicationColumnList(t *testing.T) {
+	stmts, err := Parse(`ALTER PUBLICATION p ADD TABLE t (a, "B") WHERE (a > 1), u`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := stmts[0].(*AlterPublicationTablesStmt)
+	if !ok || len(st.TableColumns) != 2 || len(st.TableColumns[0]) != 2 || st.TableColumns[0][1] != "B" || st.TableColumns[1] != nil || st.TableWhere[0] == nil {
+		t.Fatalf("got %#v", stmts[0])
 	}
 }
 
@@ -231,13 +194,12 @@ func TestParseAlterSubscriptionEscapeHatch(t *testing.T) {
 			}
 		}
 	}
-	// The unmodelled tails, and PUBLICATION's non-take of the
+	// The unmodelled tails (SKIP left this list when it landed —
+	// M0149-0071b, TestParseAlterSubscriptionSkip), and PUBLICATION's non-take of the
 	// subscription-only arms, stay CompatNoop. (SET PUBLICATION left this
-	// list when the publication-list arms landed — M0122-0014.)
+	// list when the publication-list arms landed — M0122-0014; RENAME TO
+	// with M0149-0080e, TestParseAlterSubscriptionRename.)
 	for _, sql := range []string{
-		"ALTER SUBSCRIPTION mysub REFRESH PUBLICATION",
-		"ALTER SUBSCRIPTION mysub SKIP (lsn = '0/16B3740')",
-		"ALTER SUBSCRIPTION mysub RENAME TO othersub",
 		"ALTER PUBLICATION mypub ENABLE",
 		"ALTER PUBLICATION mypub DISABLE",
 	} {
@@ -270,6 +232,9 @@ func TestParseAlterSubscriptionPublications(t *testing.T) {
 		{"ALTER SUBSCRIPTION mysub ADD PUBLICATION p3, p4 WITH (refresh = false)", "add", []string{"p3", "p4"}, "false"},
 		{"ALTER SUBSCRIPTION mysub DROP PUBLICATION p1", "drop", []string{"p1"}, ""},
 		{"ALTER SUBSCRIPTION mysub DROP PUBLICATION p1, p2 WITH (copy_data = false)", "drop", []string{"p1", "p2"}, ""},
+		// ALTER_SUBSCRIPTION_REFRESH: no publication list (M0149-0044b).
+		{"ALTER SUBSCRIPTION mysub REFRESH PUBLICATION", "refresh", nil, ""},
+		{"ALTER SUBSCRIPTION mysub REFRESH PUBLICATION WITH (copy_data = false)", "refresh", nil, ""},
 	}
 	for _, tc := range cases {
 		stmts, err := Parse(tc.sql)
@@ -294,7 +259,7 @@ func TestParseAlterSubscriptionPublications(t *testing.T) {
 		if tc.withOpt != "" && s.Options["refresh"] != tc.withOpt {
 			t.Errorf("%q: Options[refresh]=%q, want %q", tc.sql, s.Options["refresh"], tc.withOpt)
 		}
-		if tc.sql == "ALTER SUBSCRIPTION mysub DROP PUBLICATION p1, p2 WITH (copy_data = false)" && s.Options["copy_data"] != "false" {
+		if strings.HasSuffix(tc.sql, "WITH (copy_data = false)") && s.Options["copy_data"] != "false" {
 			t.Errorf("%q: Options[copy_data]=%q, want false", tc.sql, s.Options["copy_data"])
 		}
 	}
@@ -334,5 +299,48 @@ func TestParseAlterSubscriptionPublications(t *testing.T) {
 	// A missing name_list is a parse error (gram.y name_list is non-empty).
 	if _, err := Parse("ALTER SUBSCRIPTION mysub SET PUBLICATION"); err == nil {
 		t.Error("SET PUBLICATION with no list: parse succeeded, want error")
+	}
+}
+
+// TestParseAlterPublicationRename: ALTER PUBLICATION name RENAME TO newname
+// parses into AlterPublicationRenameStmt (gram.y RenameStmt, OBJECT_PUBLICATION)
+// instead of the compatibility no-op that left the name unchanged
+// (M0149-0043b).
+func TestParseAlterPublicationRename(t *testing.T) {
+	stmts, err := Parse("ALTER PUBLICATION mypub RENAME TO otherpub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ok := stmts[0].(*AlterPublicationRenameStmt)
+	if !ok || r.Name != "mypub" || r.NewName != "otherpub" {
+		t.Fatalf("stmt = %#v, want AlterPublicationRenameStmt mypub -> otherpub", stmts[0])
+	}
+}
+
+// TestParsePublicationRowFilter: gram.y's PublicationObjSpec takes an
+// OptWhereClause `WHERE ( a_expr )` after a table, on CREATE PUBLICATION and
+// on ALTER PUBLICATION ADD / SET; the parentheses are required. M0149-0059c.
+func TestParsePublicationRowFilter(t *testing.T) {
+	stmts, err := Parse("CREATE PUBLICATION p FOR TABLE t1 WHERE (a > 1 AND b <> 'x'), t2, TABLE t3 WHERE (c % 2 = 0) WITH (publish = 'insert')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, ok := stmts[0].(*CreatePublicationStmt)
+	if !ok || len(cs.Tables) != 3 || len(cs.TableWhere) != 3 {
+		t.Fatalf("CREATE: %#v", stmts[0])
+	}
+	if cs.TableWhere[0] == nil || cs.TableWhere[1] != nil || cs.TableWhere[2] == nil {
+		t.Errorf("CREATE TableWhere = %v", cs.TableWhere)
+	}
+	stmts, err = Parse("ALTER PUBLICATION p SET TABLE t1 WHERE (a > 1000), t2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	as, ok := stmts[0].(*AlterPublicationTablesStmt)
+	if !ok || as.Action != "set" || len(as.TableWhere) != 2 || as.TableWhere[0] == nil || as.TableWhere[1] != nil {
+		t.Fatalf("ALTER: %#v", stmts[0])
+	}
+	if _, err := Parse("CREATE PUBLICATION p FOR TABLE t1 WHERE a > 1"); err == nil {
+		t.Error("WHERE without parentheses parsed; gram.y requires them")
 	}
 }

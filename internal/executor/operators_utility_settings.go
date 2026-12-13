@@ -67,6 +67,18 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		if stmt.Local && o.ctx.InTransactionBlock != nil && !o.ctx.InTransactionBlock() {
 			o.ctx.AddWarningWithHint("25P01", SetLocalOutsideBlockMessage, "")
 		}
+		// transaction_read_only is the current transaction's XactReadOnly,
+		// not a stored setting (check_transaction_read_only). M0149-0009a.
+		if strings.EqualFold(stmt.Name, "transaction_read_only") {
+			ro := !stmt.Default && gucBoolOn(stmt.Value)
+			if !stmt.Default && !gucBoolOn(stmt.Value) && !isGucBoolOff(stmt.Value) {
+				return nil, &ExecError{Code: "22023", Message: fmt.Sprintf("parameter %q requires a Boolean value", "transaction_read_only")}
+			}
+			if stmt.Default {
+				ro = DefaultXactReadOnly(o.ctx)
+			}
+			return nil, setTransactionReadOnly(o.ctx, ro)
+		}
 		// GUC_NOT_WHILE_SEC_REST (guc.c set_config_option): role and
 		// session_authorization cannot change inside a security-definer
 		// function (InLocalUserIdChange). M0146-0157.
@@ -82,17 +94,23 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		if stmt.Name == "role" {
 			if o.ctx != nil && o.ctx.SetRole != nil {
 				if stmt.Default {
-					o.ctx.SetRole("", stmt.Local)
+					if err := o.ctx.SetRole("", stmt.Local); err != nil {
+						return nil, err
+					}
 				} else {
 					switch strings.ToUpper(stmt.Value) {
 					case "", "NONE":
-						o.ctx.SetRole("", stmt.Local)
+						if err := o.ctx.SetRole("", stmt.Local); err != nil {
+							return nil, err
+						}
 					default:
 						// "postgres" is NOT collapsed to "" here — it is an
 						// explicit role target, not a NONE/DEFAULT synonym
 						// (round-2 review R6/R7); ctx.SetRole's own switch
 						// distinguishes it from a genuine reset.
-						o.ctx.SetRole(stmt.Value, stmt.Local)
+						if err := o.ctx.SetRole(stmt.Value, stmt.Local); err != nil {
+							return nil, err
+						}
 					}
 				}
 			}
@@ -103,12 +121,16 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		if stmt.Name == "session_authorization" {
 			if o.ctx != nil && o.ctx.SetSessionAuthorization != nil {
 				if stmt.Default {
-					o.ctx.SetSessionAuthorization("", stmt.Local)
+					if err := o.ctx.SetSessionAuthorization("", stmt.Local); err != nil {
+						return nil, err
+					}
 				} else {
 					role := stmt.Value
 					switch strings.ToUpper(role) {
 					case "", "RESET":
-						o.ctx.SetSessionAuthorization("", stmt.Local)
+						if err := o.ctx.SetSessionAuthorization("", stmt.Local); err != nil {
+							return nil, err
+						}
 					default:
 						// "postgres" is NOT collapsed to "" here — see the
 						// SET ROLE case above (round-2 review R6):
@@ -116,7 +138,9 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 						// distinguishes an explicit "postgres" target from
 						// DEFAULT/RESET (it sets SessionUser="postgres"
 						// rather than restoring LoginUser).
-						o.ctx.SetSessionAuthorization(role, stmt.Local)
+						if err := o.ctx.SetSessionAuthorization(role, stmt.Local); err != nil {
+							return nil, err
+						}
 					}
 				}
 			}
@@ -176,14 +200,18 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		// "role" — restore superuser status (RESET ROLE). M0119-0004.
 		if stmt.Name == "role" {
 			if o.ctx != nil && o.ctx.SetRole != nil {
-				o.ctx.SetRole("", false)
+				if err := o.ctx.SetRole("", false); err != nil {
+					return nil, err
+				}
 			}
 			return nil, EOF
 		}
 		// "session_authorization" — restore superuser status.
 		if stmt.Name == "session_authorization" {
 			if o.ctx != nil && o.ctx.SetSessionAuthorization != nil {
-				o.ctx.SetSessionAuthorization("", false)
+				if err := o.ctx.SetSessionAuthorization("", false); err != nil {
+					return nil, err
+				}
 			}
 			return nil, EOF
 		}
@@ -211,10 +239,14 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 			}
 			if o.ctx != nil {
 				if o.ctx.SetSessionAuthorization != nil {
-					o.ctx.SetSessionAuthorization("", false)
+					if err := o.ctx.SetSessionAuthorization("", false); err != nil {
+						return nil, err
+					}
 				}
 				if o.ctx.SetRole != nil {
-					o.ctx.SetRole("", false)
+					if err := o.ctx.SetRole("", false); err != nil {
+						return nil, err
+					}
 				}
 				if o.ctx.ResetAllSettings != nil {
 					o.ctx.ResetAllSettings()
@@ -307,6 +339,10 @@ func (o *utilitySettingsOp) nextShow(stmt *parser.ShowStmt) (TupleSlot, error) {
 				return nil, &ExecError{Code: "0A000", Pos: stmt.Pos(), Message: "SHOW is not supported in this executor context"}
 			}
 			value, ok := getSetting(stmt.Name)
+			// transaction_read_only shows the live XactReadOnly. M0149-0009a.
+			if strings.EqualFold(stmt.Name, "transaction_read_only") {
+				value, ok = onOff(XactReadOnly(o.ctx)), true
+			}
 			if !ok {
 				return nil, &ExecError{Code: "42704", Pos: stmt.Pos(), Message: fmt.Sprintf("unrecognized configuration parameter %q", stmt.Name)}
 			}

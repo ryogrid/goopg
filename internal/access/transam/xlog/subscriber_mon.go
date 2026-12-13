@@ -25,16 +25,14 @@ import (
 	"time"
 )
 
-// SubscriberWorkerType is the upstream `worker_type` enum surfaced
-// in `pg_stat_subscription`. v0 implements two: "leader" (the
-// streaming apply worker for one subscription) and "tablesync"
-// (one worker per relation in the initial-COPY phase). Parallel-
-// apply ("parallel") is reserved for a future loop.
+// SubscriberWorkerType is pg_stat_subscription's worker_type
+// (pg_stat_get_subscription, launcher.c).
 type SubscriberWorkerType string
 
 const (
-	SubscriberWorkerLeader    SubscriberWorkerType = "leader"
-	SubscriberWorkerTablesync SubscriberWorkerType = "tablesync"
+	SubscriberWorkerApply         SubscriberWorkerType = "apply"
+	SubscriberWorkerParallelApply SubscriberWorkerType = "parallel apply"
+	SubscriberWorkerTablesync     SubscriberWorkerType = "table synchronization"
 )
 
 // SubscriberState is the public, copy-on-read view of one
@@ -54,8 +52,8 @@ type SubscriberState struct {
 	// goroutine's identity (best-effort) or a counter assigned by
 	// the registry. Tests pass 0 to leave it unset.
 	PID uint32
-	// LeaderPID is non-zero only for tablesync workers — points
-	// back at the subscription's leader apply worker.
+	// LeaderPID is non-zero only for parallel apply workers: the pid
+	// of their leader apply worker.
 	LeaderPID uint32
 	// RelOID is non-zero only for tablesync workers — names the
 	// relation being initially copied.
@@ -67,7 +65,7 @@ type SubscriberState struct {
 	ReceivedLSN uint64
 	// LastMsgSendTime / LastMsgReceiptTime are the wall-clock
 	// instants of the last keepalive / WAL-data frame the worker
-	// processed.
+	// processed. Zero until the first one (TIMESTAMP_NOBEGIN).
 	LastMsgSendTime    time.Time
 	LastMsgReceiptTime time.Time
 	// LatestEndLSN / LatestEndTime mirror upstream's
@@ -92,17 +90,12 @@ func NewSubscribers() *Subscribers {
 
 // Register installs a Subscriber into the registry and returns
 // the handle. Apply / tablesync goroutines call this on entry;
-// Unregister on exit. Defaults: WorkerType ""→"leader",
-// LastMsgReceiptTime zero → time.Now (and SendTime mirrors it).
+// Unregister on exit. An empty WorkerType means "apply". A worker
+// that has received nothing has no message times, as
+// logicalrep_worker_launch leaves them. M0149-0081a.
 func (s *Subscribers) Register(initial SubscriberState) *Subscriber {
 	if initial.WorkerType == "" {
-		initial.WorkerType = SubscriberWorkerLeader
-	}
-	if initial.LastMsgReceiptTime.IsZero() {
-		initial.LastMsgReceiptTime = time.Now()
-	}
-	if initial.LastMsgSendTime.IsZero() {
-		initial.LastMsgSendTime = initial.LastMsgReceiptTime
+		initial.WorkerType = SubscriberWorkerApply
 	}
 	sub := &Subscriber{
 		subID:      initial.SubID,
@@ -114,8 +107,12 @@ func (s *Subscribers) Register(initial SubscriberState) *Subscriber {
 	}
 	sub.receivedLSN.Store(initial.ReceivedLSN)
 	sub.latestEndLSN.Store(initial.LatestEndLSN)
-	sub.lastMsgSendUnixNano.Store(initial.LastMsgSendTime.UnixNano())
-	sub.lastMsgReceiptUnixNano.Store(initial.LastMsgReceiptTime.UnixNano())
+	if !initial.LastMsgSendTime.IsZero() {
+		sub.lastMsgSendUnixNano.Store(initial.LastMsgSendTime.UnixNano())
+	}
+	if !initial.LastMsgReceiptTime.IsZero() {
+		sub.lastMsgReceiptUnixNano.Store(initial.LastMsgReceiptTime.UnixNano())
+	}
 	if !initial.LatestEndTime.IsZero() {
 		sub.latestEndUnixNano.Store(initial.LatestEndTime.UnixNano())
 	}
@@ -181,6 +178,9 @@ type Subscriber struct {
 	latestEndUnixNano      atomic.Int64
 }
 
+// PID returns the worker's pid.
+func (sub *Subscriber) PID() uint32 { return sub.pid }
+
 // AdvanceReceivedLSN bumps the per-worker received-LSN counter.
 // Monotonic-clamped so an out-of-order call cannot rewind
 // progress.
@@ -201,6 +201,20 @@ func (sub *Subscriber) MarkMessage(now time.Time, endLSN uint64) {
 	}
 }
 
+// UpdateStats is UpdateWorkerStats (worker.c): every frame from the
+// publisher records the last received position and the frame's send time;
+// a keepalive (reply) also records them as the latest end position and
+// time. M0149-0081a.
+func (sub *Subscriber) UpdateStats(lastLSN uint64, sendTime time.Time, reply bool) {
+	sub.receivedLSN.Store(lastLSN)
+	sub.lastMsgSendUnixNano.Store(sendTime.UnixNano())
+	sub.lastMsgReceiptUnixNano.Store(time.Now().UnixNano())
+	if reply {
+		sub.latestEndLSN.Store(lastLSN)
+		sub.latestEndUnixNano.Store(sendTime.UnixNano())
+	}
+}
+
 func (sub *Subscriber) snapshot() SubscriberState {
 	state := SubscriberState{
 		SubID:              sub.subID,
@@ -210,13 +224,16 @@ func (sub *Subscriber) snapshot() SubscriberState {
 		LeaderPID:          sub.leaderPID,
 		RelOID:             sub.relOID,
 		ReceivedLSN:        sub.receivedLSN.Load(),
-		LastMsgSendTime:    time.Unix(0, sub.lastMsgSendUnixNano.Load()),
-		LastMsgReceiptTime: time.Unix(0, sub.lastMsgReceiptUnixNano.Load()),
 		LatestEndLSN:       sub.latestEndLSN.Load(),
 	}
-	// LatestEndTime stays zero (Go's zero time, not Unix epoch)
-	// until a MarkMessage with a non-zero endLSN actually fires —
-	// the view renders it as blank in that case.
+	// A time stays zero (Go's zero time, not Unix epoch) until it is
+	// first recorded; the view shows it as -infinity.
+	if ns := sub.lastMsgSendUnixNano.Load(); ns != 0 {
+		state.LastMsgSendTime = time.Unix(0, ns)
+	}
+	if ns := sub.lastMsgReceiptUnixNano.Load(); ns != 0 {
+		state.LastMsgReceiptTime = time.Unix(0, ns)
+	}
 	if ns := sub.latestEndUnixNano.Load(); ns != 0 {
 		state.LatestEndTime = time.Unix(0, ns)
 	}

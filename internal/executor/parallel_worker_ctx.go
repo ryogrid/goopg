@@ -106,6 +106,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	// not the connection's login default. Round-2 review R4.
 	w.SessionUser = leader.SessionUser
 	w.SetRoleIsActive = leader.SetRoleIsActive
+	w.ActiveRole = leader.ActiveRole
 	w.AnalyzeRandSeed = leader.AnalyzeRandSeed
 
 	// Parallel settings ride along so a worker can reason about its own
@@ -260,4 +261,26 @@ func MergeWorkerContext(leader, worker *Context) {
 		cp.Worker = worker.workerSlot
 		leader.MemoizeWorkerStats[node] = append(leader.MemoizeWorkerStats[node], cp)
 	}
+}
+
+// NewPortalContext derives the executor context a DECLAREd cursor's portal
+// runs in from the DECLARE statement's (M0149-0031b). Unlike a parallel
+// worker's, it is a full copy — the cursor runs on its connection's
+// goroutine, one statement at a time, so the connection callbacks, catalog
+// sources, snapshot, transaction and settings are all the DECLARE
+// statement's, as a PG portal keeps its own snapshot and parameters.
+//
+// Per-statement resources the portal must own rather than share with the
+// DECLARE statement start fresh: the spill-file registry (a cursor's
+// tuplestore files live until CLOSE, not until the DECLARE statement ends)
+// and the sublink plan handles (closed when the statement ends). The caller
+// sets Mctx and, per FETCH, Ctx.
+func NewPortalContext(stmt *Context) *Context {
+	p := *stmt
+	p.tempFiles = newTempFileRegistry()
+	p.SubPlanHandles = nil
+	p.Notices = nil
+	p.NoticesWithDetail = nil
+	p.Warnings = nil
+	return &p
 }

@@ -615,6 +615,10 @@ type Context struct {
 	// NoticeFieldsFlush is NoticeFlush for a NOTICE with its own SQLSTATE,
 	// DETAIL and HINT fields (AddNoticeFields).
 	NoticeFieldsFlush func(code, msg, detail, hint string)
+	// WarningFieldsFlush sends a WARNING with its own SQLSTATE, DETAIL and
+	// HINT to the client at once, as ereport(WARNING) does, so it keeps its
+	// place before a later inline NOTICE (AddWarningWithHintInline).
+	WarningFieldsFlush func(code, msg, detail, hint string)
 
 	// Warnings accumulates WARNING-severity messages emitted during statement
 	// execution (e.g. "you don't own a lock of type ExclusiveLock" from
@@ -669,6 +673,9 @@ type Context struct {
 	// disables the bound and the wait reverts to async behaviour
 	// (commit returns immediately). M0102-0005.
 	WAL *xlog.Writer
+	// loggedAELocks: relations whose AccessExclusiveLock this statement
+	// already logged as XLOG_STANDBY_LOCK (logAccessExclusiveLock).
+	loggedAELocks map[[2]uint32]bool
 
 	// ReplSlots exposes the cluster's replication-slot registry to the
 	// SQL-callable slot functions (pg_create_physical_replication_slot,
@@ -709,13 +716,31 @@ type Context struct {
 	// for its periodic poll. nil disables the wakeup (the launcher
 	// still converges via the timer). M0103-0002.
 	OnSubscriptionChange func()
+	// LogicalSlotChanges runs SQL logical decoding over a slot
+	// (pg_logical_slot_{get,peek}_binary_changes): peek leaves the slot
+	// where it is, options are the VARIADIC name/value list. physDBOid is
+	// the connection's pg_database.oid, nsDBOid its catalog namespace. Nil
+	// when the server has no walsender handler.
+	LogicalSlotChanges func(slot string, peek, binary bool, options []string, physDBOid, nsDBOid uint32) ([]LogicalSlotChange, error)
+	// LogicalSlotAdvance is pg_logical_replication_slot_advance: a
+	// fast-forward decoding pass moving a logical slot to moveto; it
+	// returns the slot's confirmed_flush afterwards. Nil outside a server
+	// with a replication handler. M0149-0035a.
+	LogicalSlotAdvance func(slot string, moveto uint64, physDBOid uint32) (uint64, error)
 	// CreateSubscriptionSlot / DropSubscriptionSlot create and drop a
 	// subscription's slot on its publisher (CreateSubscription's
 	// walrcv_create_slot, DropSubscription's ReplicationSlotDropAtPubNode).
 	// They return a ready *ExecError (PG's message and SQLSTATE) on
 	// failure. nil — tests without a server — skips the publisher side.
-	CreateSubscriptionSlot func(subName, conninfo, slotName string) error
-	DropSubscriptionSlot   func(subName, conninfo, slotName string) error
+	// failover is the subscription's failover option, the slot's FAILOVER
+	// (walrcv_create_slot). M0149-0072a.
+	CreateSubscriptionSlot func(subName, conninfo, slotName string, failover bool) error
+	DropSubscriptionSlot   func(subOID uint32, conninfo, slotName string) error
+	// AlterSubscriptionSlot changes a subscription slot's two_phase /
+	// failover on its publisher (walrcv_alter_slot → ALTER_REPLICATION_SLOT);
+	// a nil option is left as it is. nil skips the publisher side.
+	// M0149-0068b.
+	AlterSubscriptionSlot func(subName, conninfo, slotName string, twoPhase, failover *bool) error
 	// CheckPublicationsOnPublisher dials subName's publisher and reports
 	// which of pubs the publisher lacks — AlterSubscription_refresh's
 	// check_publications (subscriptioncmds.c:443, its SELECT over
@@ -724,6 +749,12 @@ type Context struct {
 	// *ExecError (PG's message and SQLSTATE) on connect/query failure. nil
 	// — tests without a server — skips the publisher side. M0122-0014.
 	CheckPublicationsOnPublisher func(subName, conninfo string, pubs []string) (missing []string, err error)
+	// CheckPublicationsOriginOnPublisher runs check_publications_origin's
+	// publisher query: which of pubs publish a table the publisher itself
+	// subscribes to, skipping the (schema, table) pairs in exclude. It
+	// returns a ready *ExecError on failure; nil skips the check.
+	// M0149-0062a.
+	CheckPublicationsOriginOnPublisher func(subName, conninfo string, pubs []string, exclude [][2]string) ([]string, error)
 	// RefreshSubscriptionOnPublisher runs AlterSubscription_refresh's
 	// data half after the publication-list write: fetch_table_list, the
 	// pg_subscription_rel row swap (drop rows of tables that left the
@@ -1064,6 +1095,10 @@ type Context struct {
 	// cleared by a subsequent SET SESSION AUTHORIZATION. M0134-0009.
 	SetRoleIsActive bool
 
+	// ActiveRole is the SET ROLE target while SetRoleIsActive. It also names
+	// a superuser target, for which NonSuperuserRole is empty. M0146-0162.
+	ActiveRole string
+
 	// SessionUser is the authenticated login role for this connection (the
 	// StartupMessage "user" field), threaded in once by the postmaster
 	// (server.go, alongside the session_authorization GUC seed) so the two
@@ -1089,7 +1124,7 @@ type Context struct {
 	// statement was SET LOCAL — the server snapshots the pre-change role so a
 	// LOCAL change reverts at COMMIT/ROLLBACK (mirrors PostgreSQL's
 	// GUC_ACTION_LOCAL stack, guc.c). M0119-0004.
-	SetSessionAuthorization func(role string, local bool)
+	SetSessionAuthorization func(role string, local bool) error
 
 	// SetRole, when non-nil, updates the per-connection NonSuperuserRole when
 	// SET ROLE / RESET ROLE is executed via the parser path (multi-statement
@@ -1098,7 +1133,7 @@ type Context struct {
 	// status) plus the LOCAL flag. Wired to the same closure as
 	// SetSessionAuthorization by the server (SET ROLE and SET SESSION
 	// AUTHORIZATION both flip connTx.NonSuperuserRole identically). M0119-0004.
-	SetRole func(role string, local bool)
+	SetRole func(role string, local bool) error
 
 	// CancelBackend, when non-nil, signals the backend identified by pid to
 	// cancel its currently-executing query (the engine behind the
@@ -1230,10 +1265,24 @@ func (c *Context) EffectiveUserName() string {
 	if c.SetRoleIsActive {
 		// SET ROLE postgres: see the invariant note above — NonSuperuserRole
 		// is "" (postgres is the bootstrap superuser) but a role really is
-		// active, and it is literally "postgres".
+		// active: ActiveRole, or literally "postgres".
+		if c.ActiveRole != "" {
+			return c.ActiveRole
+		}
 		return "postgres"
 	}
 	return c.SessionUserName()
+}
+
+// ActingRole is the effective role to record as an object's owner or an
+// ACL's grantor, where "" stands for the bootstrap superuser (Table.Owner's
+// convention). Unlike NonSuperuserRole it also names any other superuser.
+// M0146-0162.
+func (c *Context) ActingRole() string {
+	if name := c.EffectiveUserName(); !strings.EqualFold(name, "postgres") {
+		return name
+	}
+	return ""
 }
 
 // subPlanStat returns the counter block for sublink e, allocating
@@ -1431,16 +1480,31 @@ func (c *Context) AddWarning(msg string) {
 	c.Warnings = append(c.Warnings, msg)
 }
 
-// WarningWithHint is one WARNING with its own SQLSTATE and HINT.
+// WarningWithHint is one WARNING with its own SQLSTATE, HINT and
+// (optional) DETAIL.
 type WarningWithHint struct {
 	Code    string
 	Message string
 	Hint    string
+	Detail  string
 }
 
 // AddWarningWithHint queues a WARNING carrying SQLSTATE code and a HINT.
 func (c *Context) AddWarningWithHint(code, msg, hint string) {
 	c.WarningsWithHint = append(c.WarningsWithHint, WarningWithHint{Code: code, Message: msg, Hint: hint})
+}
+
+// AddWarningWithHintInline is AddWarningWithHint sent at once through
+// WarningFieldsFlush when the server wired it (buffered otherwise), for a
+// WARNING an inline NOTICE of the same statement must follow, as in
+// REINDEX TABLE CONCURRENTLY's skipped-invalid-index WARNING before its
+// no-indexes NOTICE. M0148-0001c3a8a.
+func (c *Context) AddWarningWithHintInline(code, msg, hint string) {
+	if c.WarningFieldsFlush != nil {
+		c.WarningFieldsFlush(code, msg, "", hint)
+		return
+	}
+	c.AddWarningWithHint(code, msg, hint)
 }
 
 // TakeWarningsWithHint returns and clears the hint-carrying warnings.
@@ -1671,6 +1735,9 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 // historical display-only behaviour and never leaks a lock that nothing
 // would release.
 func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, nowait bool) error {
+	if mode == lmgr.AccessExclusiveLock {
+		c.logAccessExclusiveLock(rel)
+	}
 	if c.TxnLockBackendID == 0 {
 		return nil
 	}
@@ -1827,6 +1894,11 @@ func (c *Context) acquireWriteLockTxn(rel storage.RelFileNode) error {
 // scan/write siblings: a no-op outside an explicit transaction and for system
 // catalogs. M0118-0008.
 func (c *Context) acquireDDLLockTxn(rel storage.RelFileNode, mode lmgr.Mode) error {
+	// PG takes (and logs) the lock in every transaction, autocommit too; the
+	// log does not depend on goopg's autocommit no-op below. M0149-0031a.
+	if mode == lmgr.AccessExclusiveLock {
+		c.logAccessExclusiveLock(rel)
+	}
 	if c.TxnLockBackendID == 0 || rel.RelOid < firstNormalObjectOID {
 		return nil
 	}
@@ -1869,6 +1941,9 @@ func (c *Context) acquireSequenceLockTxn(rel storage.RelFileNode) error {
 func (c *Context) acquireRelLockMaybeTransient(rel storage.RelFileNode, mode lmgr.Mode) error {
 	if rel.RelOid < firstNormalObjectOID {
 		return nil
+	}
+	if mode == lmgr.AccessExclusiveLock {
+		c.logAccessExclusiveLock(rel)
 	}
 	if c.TxnLockBackendID != 0 {
 		// Explicit transaction: held until end-of-transaction.
@@ -2162,6 +2237,12 @@ func (c *Context) MaterializeWriterXID() error {
 	if c.TxnMgr == nil {
 		return &ExecError{Code: "XX000", Message: "executor: no TxnMgr in context"}
 	}
+	// GetNewTransactionId (access/transam/varsup.c): a standby never
+	// assigns an xid — every write path is refused before reaching here, and
+	// this is the backstop. M0149-0009a.
+	if c.IsStandby {
+		return &ExecError{Code: "XX000", Message: "cannot assign TransactionIds during recovery"}
+	}
 	xid, err := c.TxnMgr.AssignXID(c.Tx)
 	if err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
@@ -2207,4 +2288,65 @@ type PreparedLiteralSettings struct {
 	DateStyle string
 	// TimezoneAbbreviations is timezone_abbreviations at PREPARE (M0149-0001h1a82).
 	TimezoneAbbreviations string
+}
+
+// LogicalSlotChange is one row of pg_logical_slot_{get,peek}_binary_changes:
+// the message's LSN, its transaction id (0 outside a transaction) and its
+// output-plugin bytes.
+type LogicalSlotChange struct {
+	LSN  uint64
+	XID  uint32
+	Data []byte
+}
+
+// logAccessExclusiveLock is LockAcquireExtended's log_lock step
+// (LogAccessExclusiveLockPrepare + LogAccessExclusiveLock, lock.c /
+// standby.c): an AccessExclusiveLock on a relation, taken outside recovery at
+// wal_level >= replica, assigns the transaction an xid and writes
+// XLOG_STANDBY_LOCK, so a hot standby replays the lock and resolves any
+// standby session holding a conflicting one (recovery/t/031's lock
+// conflict). goopg's lock bookkeeping is a no-op in autocommit, so the log
+// is taken at the request, not at the grant; each relation is logged once
+// per statement context. System catalogs are skipped, as the lock helpers
+// skip them. M0149-0031a.
+func (c *Context) logAccessExclusiveLock(rel storage.RelFileNode) {
+	if c == nil || c.WAL == nil || c.IsStandby || rel.RelOid < firstNormalObjectOID {
+		return
+	}
+	if c.GetSetting != nil {
+		if lvl, ok := c.GetSetting("wal_level"); ok && strings.EqualFold(lvl, "minimal") {
+			return
+		}
+	}
+	key := [2]uint32{rel.DBOid, rel.RelOid}
+	if c.loggedAELocks == nil {
+		c.loggedAELocks = map[[2]uint32]bool{}
+	}
+	if c.loggedAELocks[key] {
+		return
+	}
+	if c.TxnMgr == nil || c.MaterializeWriterXID() != nil {
+		return
+	}
+	xid := uint32(effectiveWriterXID(c))
+	// The lock tag's database is MyDatabaseId (SET_LOCKTAG_RELATION in
+	// LockRelationOid); some goopg callers (LOCK TABLE) build their lock
+	// RelFileNode with the catalog's default database, so the session's
+	// database is used for every non-shared relation.
+	dbOid := storage.StorageDBOid(rel.DBOid)
+	if rel.DBOid != 0 && c.CurrentDatabaseOid != 0 {
+		dbOid = storage.StorageDBOid(c.CurrentDatabaseOid)
+	}
+	payload, err := xlog.EncodeStandbyLockPG(xid, []xlog.StandbyLock{{
+		Xid: xid, DbOid: dbOid, RelOid: rel.RelOid,
+	}})
+	if err != nil {
+		return
+	}
+	if _, _, err := c.WAL.Append(payload); err == nil {
+		c.loggedAELocks[key] = true
+		// The commit / abort record must then carry
+		// XACT_XINFO_HAS_AE_LOCKS, or a standby never releases the lock.
+		c.TxnMgr.MarkAccessExclusiveLocked(c.TxnMgr.TopLevelXid(storage.TransactionID(xid)))
+	}
 }

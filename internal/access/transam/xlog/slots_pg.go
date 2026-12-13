@@ -13,8 +13,9 @@
 //	[12:16] length   uint32  (184 = sizeof ReplicationSlotPersistentData)
 //	[16:200] slotdata (ReplicationSlotPersistentData)
 //
-// goopg appends a 64-byte NameData extension at offset 200 for the database
-// name of logical slots; PG reads exactly 200 bytes and ignores the rest.
+// Older goopg builds wrote database OID 0 for logical slots and appended the
+// database's name as a 64-byte NameData at offset 200. Such files are still
+// read (Slots.ResolveLegacyDatabases) but no longer written. M0149-0125.
 package xlog
 
 import (
@@ -60,27 +61,34 @@ const (
 	slotOffFailover       = slotOffData + 178 // uint8 (bool)
 	// [slotOffData+179 : slotOffData+184] — 5 bytes trailing padding
 
-	// goopg extension: 64-byte NameData for the database name appended after
-	// the 200-byte PG struct. Physical slots omit this section entirely.
+	// The database name older goopg builds appended after the 200-byte PG
+	// struct. It is only read.
 	slotExtOffset  = slotOnDiskSize // 200
 	slotExtNameLen = 64
 	slotExtSize    = slotExtNameLen // 64
 
-	// RS_INVAL_WAL_REMOVED — the only invalidation cause goopg raises.
+	// RS_INVAL_WAL_REMOVED.
 	rsInvalWALRemoved = 1
+	// rsInvalIdleTimeout is RS_INVAL_IDLE_TIMEOUT (1 << 3). M0149-0037.
+	rsInvalIdleTimeout = 8
+	// rsInvalHorizon is RS_INVAL_HORIZON: a logical slot on a standby
+	// whose (catalog_)xmin conflicted with a replayed snapshot horizon.
+	rsInvalHorizon = 2
+	// rsInvalWalLevel is RS_INVAL_WAL_LEVEL: a standby's logical slot after
+	// the primary dropped below wal_level logical.
+	rsInvalWalLevel = 4
+
+	// ReplicationSlotPersistency (slot.h): RS_PERSISTENT, RS_EPHEMERAL,
+	// RS_TEMPORARY. M0149-0038.
+	rsPersistent = 0
+	rsTemporary  = 2
 )
 
 var pgSlotCRCTable = crc32.MakeTable(crc32.Castagnoli)
 
-// marshalSlotBinary encodes a Slot into the PG-compatible binary state file.
-// Physical slots produce exactly 200 bytes; logical slots with a Database name
-// produce 264 bytes (200 + 64-byte goopg extension).
+// marshalSlotBinary encodes a Slot as PG's 200-byte ReplicationSlotOnDisk.
 func marshalSlotBinary(slot *Slot) []byte {
-	size := slotOnDiskSize
-	if slot.Database != "" {
-		size += slotExtSize
-	}
-	buf := make([]byte, size) // zero-initialised
+	buf := make([]byte, slotOnDiskSize) // zero-initialised
 
 	// Fixed header.
 	binary.LittleEndian.PutUint32(buf[slotOffMagic:], slotMagic)
@@ -91,25 +99,41 @@ func marshalSlotBinary(slot *Slot) []byte {
 	// slotdata fields.
 	putNameData(buf[slotOffName:], slot.Name)
 	binary.LittleEndian.PutUint32(buf[slotOffDatabase:], slot.DatabaseOID)
-	// slotdata.persistency = RS_PERSISTENT = 0 (already zero)
+	// slotdata.persistency: RS_PERSISTENT = 0, RS_TEMPORARY = 2.
+	if slot.Temporary {
+		binary.LittleEndian.PutUint32(buf[slotOffPersistency:], rsTemporary)
+	}
 	binary.LittleEndian.PutUint32(buf[slotOffXmin:], uint32(slot.Xmin))
 	binary.LittleEndian.PutUint32(buf[slotOffCatalogXmin:], uint32(slot.CatalogXmin))
 	binary.LittleEndian.PutUint64(buf[slotOffRestartLSN:], slot.RestartLSN)
 	if slot.Invalidated {
-		binary.LittleEndian.PutUint32(buf[slotOffInvalidated:], rsInvalWALRemoved)
+		v := uint32(rsInvalWALRemoved)
+		switch slot.InvalidationCause {
+		case SlotInvalidationCauseIdle:
+			v = rsInvalIdleTimeout
+		case SlotInvalidationCauseHorizon:
+			v = rsInvalHorizon
+		case SlotInvalidationCauseWalLevel:
+			v = rsInvalWalLevel
+		}
+		binary.LittleEndian.PutUint32(buf[slotOffInvalidated:], v)
 	}
 	binary.LittleEndian.PutUint64(buf[slotOffConfirmedFlush:], slot.ConfirmedFlushLSN)
-	// slotdata.two_phase_at = 0, two_phase = false, synced = 0, failover = false (all zero)
+	binary.LittleEndian.PutUint64(buf[slotOffTwoPhaseAt:], slot.TwoPhaseAt)
+	if slot.TwoPhase {
+		buf[slotOffTwoPhase] = 1
+	}
+	if slot.Synced {
+		buf[slotOffSynced] = 1
+	}
+	if slot.Failover {
+		buf[slotOffFailover] = 1
+	}
 	putNameData(buf[slotOffPlugin:], slot.Plugin)
 
 	// CRC32C over the checksummed region [8:200].
 	crc := crc32.Checksum(buf[slotChecksumFrom:slotOnDiskSize], pgSlotCRCTable)
 	binary.LittleEndian.PutUint32(buf[slotOffChecksum:], crc)
-
-	// goopg extension: database name for logical slots.
-	if slot.Database != "" {
-		putNameData(buf[slotExtOffset:], slot.Database)
-	}
 
 	return buf
 }
@@ -156,16 +180,23 @@ func unmarshalSlotBinary(data []byte, dirName string) (*Slot, error) {
 	invalidatedVal := binary.LittleEndian.Uint32(data[slotOffInvalidated:])
 	confirmedFlush := binary.LittleEndian.Uint64(data[slotOffConfirmedFlush:])
 	plugin := getNameData(data[slotOffPlugin : slotOffPlugin+64])
+	twoPhaseAt := binary.LittleEndian.Uint64(data[slotOffTwoPhaseAt:])
+	twoPhase := data[slotOffTwoPhase] != 0
+	persistency := binary.LittleEndian.Uint32(data[slotOffPersistency:])
+	synced := data[slotOffSynced] != 0
+	failover := data[slotOffFailover] != 0
 
-	// Derive kind: logical slots always have a plugin name set.
+	// A slot with a database is logical (SlotIsLogical, slot.h). Older
+	// goopg builds wrote OID 0 for every slot, but a plugin only for
+	// logical ones; PG never writes a plugin for a physical slot.
 	kind := SlotPhysical
-	if plugin != "" {
+	if dbOID != 0 || plugin != "" {
 		kind = SlotLogical
 	}
 
-	// Read goopg extension (database name) if present.
+	// The database name an older goopg build appended, if it is there.
 	var dbName string
-	if len(data) >= slotOnDiskSize+slotExtSize {
+	if dbOID == 0 && len(data) >= slotOnDiskSize+slotExtSize {
 		dbName = getNameData(data[slotExtOffset : slotExtOffset+slotExtNameLen])
 	}
 
@@ -175,11 +206,17 @@ func unmarshalSlotBinary(data []byte, dirName string) (*Slot, error) {
 		RestartLSN:        restartLSN,
 		ConfirmedFlushLSN: confirmedFlush,
 		Invalidated:       invalidatedVal != 0,
+		InvalidationCause: invalidationCauseName(invalidatedVal),
 		Plugin:            plugin,
-		Database:          dbName,
+		LegacyDatabase:    dbName,
 		DatabaseOID:       dbOID,
 		CatalogXmin:       uint64(catalogXmin),
 		Xmin:              uint64(xmin),
+		TwoPhase:          twoPhase,
+		TwoPhaseAt:        twoPhaseAt,
+		Temporary:         persistency != rsPersistent,
+		Synced:            synced,
+		Failover:          failover,
 	}, nil
 }
 
@@ -202,4 +239,20 @@ func getNameData(b []byte) string {
 		}
 	}
 	return string(b)
+}
+
+// invalidationCauseName is GetSlotInvalidationCauseName for a state file's
+// ReplicationSlotInvalidationCause value.
+func invalidationCauseName(v uint32) string {
+	switch v {
+	case 0:
+		return ""
+	case rsInvalIdleTimeout:
+		return SlotInvalidationCauseIdle
+	case rsInvalHorizon:
+		return SlotInvalidationCauseHorizon
+	case rsInvalWalLevel:
+		return SlotInvalidationCauseWalLevel
+	}
+	return slotInvalidationCause
 }

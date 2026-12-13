@@ -82,7 +82,7 @@ func seedHeapTupleForRedo(t *testing.T, xmin storage.TransactionID, data string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	framed, err := EncodeHeapInsertPG(rel, 0, 1, tupleBytes, false)
+	framed, err := EncodeHeapInsertPG(rel, 0, 1, tupleBytes, true)
 	if err != nil {
 		t.Fatal(err)
 	}

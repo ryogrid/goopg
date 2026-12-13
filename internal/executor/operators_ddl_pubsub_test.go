@@ -169,8 +169,14 @@ func TestCreateSubscriptionOwnerTracksEffectiveRole(t *testing.T) {
 		t.Fatal("sub_owner not registered")
 	}
 
+	// What CREATE SUBSCRIPTION asks of a non-superuser (M0149-0116).
+	im.GrantRoleMembership(rolePgCreateSubscription, roleOID, catalog.BootstrapSuperuserOID, nil, nil, nil)
+	ctx.CurrentDatabase = "postgres"
+	dbOid, _ := im.ResolveDatabaseOid("postgres")
+	im.GrantTablePrivilege(dbOid, "sub_owner", "CREATE")
+
 	ctx.NonSuperuserRole = "sub_owner"
-	sql := "CREATE SUBSCRIPTION s CONNECTION 'host=remote dbname=app' PUBLICATION p1 WITH (enabled = false)"
+	sql := "CREATE SUBSCRIPTION s CONNECTION 'host=remote dbname=app password=x' PUBLICATION p1 WITH (enabled = false)"
 	if err := runDDL(t, ctx, sql); err != nil {
 		t.Fatalf("runDDL: %v", err)
 	}
@@ -453,9 +459,14 @@ func TestAlterSubscriptionEscapeHatch(t *testing.T) {
 		"22023", "unrecognized origin value")
 	// Accepted-not-modelled options validate and succeed; an empty list
 	// changes nothing.
-	if err := runDDL(t, ctx, "ALTER SUBSCRIPTION s SET (synchronous_commit = 'remote_apply', binary = true, two_phase = false, origin = any)"); err != nil {
+	if err := runDDL(t, ctx, "ALTER SUBSCRIPTION s SET (synchronous_commit = 'remote_apply', binary = true, two_phase = true, origin = any)"); err != nil {
 		t.Fatalf("accepted-not-modelled SET: %v", err)
 	}
+	// Disabling two_phase changes the slot on the publisher, which a
+	// subscription with slot_name = NONE has not (CheckAlterSubOption).
+	// M0149-0068b.
+	wantExecErr(t, runDDL(t, ctx, "ALTER SUBSCRIPTION s SET (two_phase = false)"),
+		"55000", "cannot set option \"two_phase\" for a subscription that does not have a slot name")
 	if err := runDDL(t, ctx, "ALTER SUBSCRIPTION s SET ()"); err != nil {
 		t.Fatalf("empty SET list: %v", err)
 	}
@@ -646,14 +657,16 @@ func TestSubscriptionPublisherSlotHooks(t *testing.T) {
 	ctx.PubSub = catalog.NewPubSub()
 	var created, dropped []string
 	var failCreate, failDrop error
-	ctx.CreateSubscriptionSlot = func(sub, conninfo, slot string) error {
+	failoverOf := map[string]bool{}
+	ctx.CreateSubscriptionSlot = func(sub, conninfo, slot string, failover bool) error {
 		if failCreate != nil {
 			return failCreate
 		}
 		created = append(created, slot)
+		failoverOf[slot] = failover
 		return nil
 	}
-	ctx.DropSubscriptionSlot = func(sub, conninfo, slot string) error {
+	ctx.DropSubscriptionSlot = func(sub uint32, conninfo, slot string) error {
 		if failDrop != nil {
 			return failDrop
 		}
@@ -675,6 +688,13 @@ func TestSubscriptionPublisherSlotHooks(t *testing.T) {
 	if fmt.Sprint(created) != "[s1]" {
 		t.Errorf("publisher slots created = %v, want only s1's", created)
 	}
+	// walrcv_create_slot carries the subscription's failover option as the
+	// slot's FAILOVER (M0149-0072a).
+	mustDDL("CREATE SUBSCRIPTION sf CONNECTION '" + conn + "' PUBLICATION p WITH (failover = true)")
+	if !failoverOf["sf"] || failoverOf["s1"] {
+		t.Errorf("slot failover flags = %v, want sf true and s1 false", failoverOf)
+	}
+	created = created[:1]
 	failCreate = &ExecError{Code: "08006", Message: `subscription "s4" could not connect to the publisher: refused`}
 	if err := runDDL(t, ctx, "CREATE SUBSCRIPTION s4 CONNECTION '"+conn+"' PUBLICATION p"); err == nil || exists("s4") {
 		t.Errorf("failed slot creation: err=%v, subscription exists=%v; want an error and no subscription", err, exists("s4"))
@@ -871,20 +891,34 @@ func TestAlterSubscriptionPublications(t *testing.T) {
 	wantPubs("s", "p1", "q1")
 	// Missing publications: singular and plural WARNING shapes
 	// (errmsg_plural, :493-501), statement lands.
+	// They are WARNINGs with ERRCODE_UNDEFINED_OBJECT (M0149-0043a; they
+	// were NOTICEs before).
+	wantWarning := func(label, msg string) {
+		t.Helper()
+		w := ctx.TakeWarningsWithHint()
+		if len(w) != 1 || w[0].Code != "42704" || w[0].Message != msg {
+			t.Fatalf("%s warnings = %+v, want one 42704 %q", label, w, msg)
+		}
+		if n := ctx.TakeNotices(); len(n) != 0 {
+			t.Fatalf("%s left notices %v", label, n)
+		}
+	}
 	hookMissing = []string{"p9"}
 	create("ALTER SUBSCRIPTION s ADD PUBLICATION p9")
-	notices := ctx.TakeNotices()
-	if len(notices) != 1 || notices[0] != `publication "p9" does not exist on the publisher` {
-		t.Fatalf("singular missing notices = %v", notices)
-	}
+	wantWarning("singular missing", `publication "p9" does not exist on the publisher`)
 	wantPubs("s", "p1", "q1", "p9")
 	hookMissing = []string{"p9", "p10"}
 	create("ALTER SUBSCRIPTION s SET PUBLICATION p9, p10")
-	notices = ctx.TakeNotices()
-	if len(notices) != 1 || notices[0] != `publications "p9", "p10" do not exist on the publisher` {
-		t.Fatalf("plural missing notices = %v", notices)
-	}
+	wantWarning("plural missing", `publications "p9", "p10" do not exist on the publisher`)
 	wantPubs("s", "p9", "p10")
+	// CREATE SUBSCRIPTION with connect = true runs the same check
+	// (subscriptioncmds.c:723) and still creates the subscription.
+	hookMissing = []string{"gone"}
+	create("CREATE SUBSCRIPTION s_create CONNECTION 'host=remote dbname=postgres' PUBLICATION p1, gone WITH (create_slot = false, enabled = false)")
+	wantWarning("create missing", `publication "gone" does not exist on the publisher`)
+	if hookName != "s_create" || len(hookPubs) != 2 {
+		t.Fatalf("CREATE check call = %q %v, want s_create [p1 gone]", hookName, hookPubs)
+	}
 	// A hook error maps to PG's message+SQLSTATE and aborts before the
 	// list write (PG updates the tuple only after the refresh succeeds).
 	hookMissing = nil
@@ -908,5 +942,139 @@ func TestAlterSubscriptionPublications(t *testing.T) {
 		"ALTER SUBSCRIPTION nosuch DROP PUBLICATION p",
 	} {
 		wantExecErr(t, runDDL(t, ctx, sql), "42704", `subscription "nosuch" does not exist`)
+	}
+}
+
+// TestAlterPublicationRename pins ALTER PUBLICATION … RENAME TO
+// (M0149-0043b): before it, the statement was a silent no-op. The
+// publication keeps its OID under the new name; a missing publication is
+// 42704 and a taken name 42710.
+func TestAlterPublicationRename(t *testing.T) {
+	ctx, _, cleanup := newStorageFixture(t)
+	defer cleanup()
+	ctx.PubSub = catalog.NewPubSub()
+	if err := runDDL(t, ctx, "CREATE PUBLICATION pa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := runDDL(t, ctx, "CREATE PUBLICATION pc"); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := ctx.PubSub.LookupPublication("pa", catalog.DefaultDBOid)
+	if err := runDDL(t, ctx, "ALTER PUBLICATION pa RENAME TO pb"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ctx.PubSub.LookupPublication("pa", catalog.DefaultDBOid); ok {
+		t.Fatal("old name still resolves after RENAME")
+	}
+	after, ok := ctx.PubSub.LookupPublication("pb", catalog.DefaultDBOid)
+	if !ok || after.OID != before.OID {
+		t.Fatalf("renamed publication = %+v, want OID %d under pb", after, before.OID)
+	}
+	wantExecErr(t, runDDL(t, ctx, "ALTER PUBLICATION nope RENAME TO x"), "42704", `publication "nope" does not exist`)
+	wantExecErr(t, runDDL(t, ctx, "ALTER PUBLICATION pb RENAME TO pc"), "42710", `publication "pc" already exists`)
+}
+
+// TestAlterSubscriptionRefresh pins ALTER_SUBSCRIPTION_REFRESH
+// (subscriptioncmds.c:1476-1512, M0149-0044b): a disabled subscription is
+// 55000, WITH takes only copy_data (42601 otherwise, refresh included),
+// an explicit transaction block is 25001, and the refresh runs over the
+// subscription's CURRENT publication list with the copy_data value —
+// without changing the list. Before M0149-0044b the statement parsed to a
+// compatibility no-op and synced nothing.
+func TestAlterSubscriptionRefresh(t *testing.T) {
+	ctx, _, cleanup := newStorageFixture(t)
+	defer cleanup()
+	ctx.PubSub = catalog.NewPubSub()
+	create := func(sql string) {
+		t.Helper()
+		if err := runDDL(t, ctx, sql); err != nil {
+			t.Fatalf("runDDL %q: %v", sql, err)
+		}
+	}
+	create("CREATE SUBSCRIPTION s CONNECTION 'host=remote dbname=app' PUBLICATION p1, p2")
+	create("CREATE SUBSCRIPTION off CONNECTION 'host=remote dbname=app' PUBLICATION p1 WITH (connect = false, enabled = false, create_slot = false, slot_name = NONE)")
+
+	type call struct {
+		sub      string
+		pubs     []string
+		copyData bool
+	}
+	var calls []call
+	ctx.RefreshSubscriptionOnPublisher = func(subName, conninfo string, dbOid uint32, pubs []string, copyData bool) error {
+		calls = append(calls, call{subName, append([]string(nil), pubs...), copyData})
+		return nil
+	}
+
+	wantExecErr(t, runDDL(t, ctx, "ALTER SUBSCRIPTION off REFRESH PUBLICATION"),
+		"55000", "ALTER SUBSCRIPTION ... REFRESH is not allowed for disabled subscriptions")
+	wantExecErr(t, runDDL(t, ctx, "ALTER SUBSCRIPTION s REFRESH PUBLICATION WITH (refresh = false)"),
+		"42601", "unrecognized subscription parameter: \"refresh\"")
+	wantExecErr(t, runDDL(t, ctx, "ALTER SUBSCRIPTION nope REFRESH PUBLICATION"),
+		"42704", "subscription \"nope\" does not exist")
+	if len(calls) != 0 {
+		t.Fatalf("refused statements reached the refresh hook: %+v", calls)
+	}
+
+	create("ALTER SUBSCRIPTION s REFRESH PUBLICATION")
+	create("ALTER SUBSCRIPTION s REFRESH PUBLICATION WITH (copy_data = false)")
+	if len(calls) != 2 {
+		t.Fatalf("refresh hook calls = %+v, want 2", calls)
+	}
+	for i, wantCopy := range []bool{true, false} {
+		c := calls[i]
+		if c.sub != "s" || len(c.pubs) != 2 || c.pubs[0] != "p1" || c.pubs[1] != "p2" || c.copyData != wantCopy {
+			t.Errorf("call %d = %+v, want s [p1 p2] copyData=%v", i, c, wantCopy)
+		}
+	}
+	if sub, _ := ctx.PubSub.LookupSubscription("s"); len(sub.Publications) != 2 {
+		t.Errorf("REFRESH changed the publication list: %v", sub.Publications)
+	}
+
+	ctx.Session = NewBasicSession()
+	if err := runTransactionStmt(t, ctx, "BEGIN"); err != nil {
+		t.Fatalf("BEGIN: %v", err)
+	}
+	wantExecErr(t, runDDL(t, ctx, "ALTER SUBSCRIPTION s REFRESH PUBLICATION"),
+		"25001", "ALTER SUBSCRIPTION ... REFRESH cannot run inside a transaction block")
+	if err := runTransactionStmt(t, ctx, "ROLLBACK"); err != nil {
+		t.Fatalf("ROLLBACK: %v", err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("refresh inside a transaction block reached the hook: %+v", calls)
+	}
+}
+
+// TestCheckCmdReplicaIdentitySkipsUnpublishable pins M0149-0073a against PG
+// 18.3's RelationBuildPublicationDesc: a temporary or unlogged table is not
+// publishable (is_publishable_relation), so even under a FOR ALL TABLES
+// publication an UPDATE / DELETE on it needs no replica identity
+// (100_bugs.pl), while a permanent table without one is still refused.
+func TestCheckCmdReplicaIdentitySkipsUnpublishable(t *testing.T) {
+	ctx, _, cleanup := newStorageFixture(t)
+	defer cleanup()
+	ctx.PubSub = catalog.NewPubSub()
+	im := ctx.Catalog.(*catalog.InMemory)
+	mk := func(name string) *catalog.Table {
+		tbl, err := im.CreateTable(parser.ObjectName{Schema: "public", Name: name}, []catalog.Column{
+			{Name: "a", Type: catalog.Type{Name: "int4"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tbl
+	}
+	perm, unlogged, temp := mk("perm"), mk("tu1"), mk("tt1")
+	unlogged.Unlogged = true
+	temp.Temp = true
+	if err := runDDL(t, ctx, "CREATE PUBLICATION pub FOR ALL TABLES"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tbl := range []*catalog.Table{unlogged, temp} {
+		if err := checkCmdReplicaIdentity(ctx, tbl, true); err != nil {
+			t.Errorf("%s (unlogged=%v temp=%v): UPDATE refused: %v", tbl.Name, tbl.Unlogged, tbl.Temp, err)
+		}
+	}
+	if err := checkCmdReplicaIdentity(ctx, perm, true); err == nil {
+		t.Error("permanent table without a replica identity under FOR ALL TABLES: UPDATE allowed")
 	}
 }

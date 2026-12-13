@@ -144,11 +144,11 @@ func keyMetaForSysBtree(indexOID uint32) (btreeIndexKeyMeta, bool) {
 	// B3.3: pg_publication (6110 oid / 6111 pubname NameData {72,1}) +
 	// pg_publication_rel (6112 oid / 6113 prrelid+prpubid {16,2}). All four
 	// ship as empty placeholders the runtime lazily roots.
-	case pgPublicationOidIndexOID, pgPublicationRelOidIndexOID:
+	case pgPublicationOidIndexOID, pgPublicationRelOidIndexOID, pgPublicationNamespaceOidIndexOID:
 		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 1}, true
 	case pgPublicationPubnameIndexOID:
 		return btreeIndexKeyMeta{tupleSize: 72, nkeyatts: 1}, true
-	case pgPublicationRelPrrelidPrpubOID:
+	case pgPublicationRelPrrelidPrpubOID, pgPublicationNamespacePnnspidPnpub:
 		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 2}, true
 	// B3.2: pg_event_trigger — both indexes ship as empty metapage-only
 	// placeholders (no builtin event triggers); the runtime lazily roots
@@ -220,6 +220,13 @@ func keyMetaForSysBtree(indexOID uint32) (btreeIndexKeyMeta, bool) {
 		// through insertPgAttributeIndexEntries (buildIndexTupleOidNameKey).
 		pgAttributeRelidAttnamIndexOID:
 		return btreeIndexKeyMeta{tupleSize: 80, nkeyatts: 2}, true
+	// The shared pg_authid and pg_database indexes. Unregistered, CREATE ROLE
+	// and CREATE DATABASE failed for good once an index's first page filled
+	// (about 100 names). M0146-0162.
+	case pgAuthidOidIndexOID, pgDatabaseOidIndexOID:
+		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 1}, true
+	case pgAuthidRolnameIndexOID, pgDatabaseDatnameIndexOID:
+		return btreeIndexKeyMeta{tupleSize: 72, nkeyatts: 1}, true
 	default:
 		// M0149-0001g: indexes kept by the generic catalog-index maintenance
 		// (sys_catalog_index_generic.go) carry their layout in the registry.

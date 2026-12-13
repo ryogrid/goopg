@@ -23,6 +23,7 @@ package xlog
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -54,8 +56,26 @@ type StreamReplayer struct {
 	onPreparedFinish func(xid storage.TransactionID)
 	// onCatalogReplay / catalogDBs: the live catalog refresh (M0149-0010a).
 	onCatalogReplay func(dbOid uint32)
+	// onApplied runs after each record is applied (SetAppliedHook).
+	onApplied func()
+	// onStatsDropReplay: pgstat_execute_transactional_drops (M0149-0032c).
+	onStatsDropReplay func(items []transam.XactStatsItem)
+	// onRelDropReplay: DropRelationFiles' buffer drop (M0149-0032c).
+	onRelDropReplay func(rel storage.RelFileNode)
 	onSeqReplay     func(rel storage.RelFileNode) // M0149-0077a
 	catalogDBs      map[uint32]struct{}
+	// standbyLocks: hot-standby AccessExclusiveLock replay (M0149-0031a).
+	standbyLocks StandbyLockHooks
+	// onSnapshotConflict: ResolveRecoveryConflictWithSnapshot (M0149-0031a).
+	// isCatalog is the record's isCatalogRel (M0149-0039).
+	onSnapshotConflict func(ctx context.Context, horizon, dbOid uint32, isCatalog bool)
+	// onParameterChange: xlog_redo's XLOG_PARAMETER_CHANGE, before the
+	// control file is updated; walLevel is the primary's new wal_level
+	// (RS_INVAL_WAL_LEVEL invalidation, M0149-0039).
+	onParameterChange func(ctx context.Context, walLevel uint32)
+	// onCleanupLock: LockBufferForCleanup's wait in hot standby
+	// (ResolveRecoveryConflictWithBufferPin, M0149-0031c).
+	onCleanupLock func(ctx context.Context, tag storage.BufferTag)
 	// Recovery pause / apply delay (stream_replayer_pause.go). M0149-0013.
 	applyDelay       atomic.Pointer[func() time.Duration]
 	pauseState       atomic.Int32
@@ -152,8 +172,122 @@ func (sr *StreamReplayer) SetSequenceReplayHook(fn func(rel storage.RelFileNode)
 	sr.onSeqReplay = fn
 }
 
+// SetStatsDropReplayHook installs fn, called with the dropped-stats items
+// (XACT_XINFO_HAS_DROPPED_STATS) of every replayed commit, abort, COMMIT
+// PREPARED or ABORT PREPARED record that carries any: xact_redo_commit /
+// xact_redo_abort → pgstat_execute_transactional_drops. Must be called
+// before Run. M0149-0032c.
+func (sr *StreamReplayer) SetStatsDropReplayHook(fn func(items []transam.XactStatsItem)) {
+	sr.onStatsDropReplay = fn
+}
+
+// SetRelDropReplayHook installs fn, called for every fork of each relation
+// a replayed commit or abort record drops (XACT_XINFO_HAS_RELFILELOCATORS)
+// before its files are removed: DropRelationFiles → smgrdounlinkall drops
+// the relation's buffers (DropRelationsAllBuffers) before unlinking, so a
+// page a hot-standby read dirtied (hint bits) is never written back to a
+// removed — or since reused — relfilenode. Must be called before Run.
+// M0149-0032c.
+func (sr *StreamReplayer) SetRelDropReplayHook(fn func(rel storage.RelFileNode)) {
+	sr.onRelDropReplay = fn
+}
+
+// StandbyLockHooks are the hot-standby lock replay callbacks (standby.c):
+// Acquire is StandbyAcquireAccessExclusiveLock for each lock of a replayed
+// XLOG_STANDBY_LOCK — it returns once the lock is held, having resolved any
+// conflict with the standby's sessions (ResolveRecoveryConflictWithLock);
+// Release is StandbyReleaseLockTree for a replayed commit or abort.
+// M0149-0031a.
+type StandbyLockHooks struct {
+	Acquire func(ctx context.Context, lock StandbyLock)
+	Release func(xid storage.TransactionID, subxids []storage.TransactionID)
+}
+
+// SetStandbyLockHooks installs the hot-standby lock replay callbacks.
+func (sr *StreamReplayer) SetStandbyLockHooks(h StandbyLockHooks) {
+	sr.standbyLocks = h
+}
+
+// SetSnapshotConflictHook installs fn, called before a record carrying a
+// snapshotConflictHorizon is applied (SnapshotConflictOf); it returns once
+// no standby backend's snapshot conflicts with the horizon any longer.
+func (sr *StreamReplayer) SetSnapshotConflictHook(fn func(ctx context.Context, horizon, dbOid uint32, isCatalog bool)) {
+	sr.onSnapshotConflict = fn
+}
+
+// SetParameterChangeHook installs fn, called with the replayed wal_level
+// before an XLOG_PARAMETER_CHANGE record is applied. M0149-0039.
+func (sr *StreamReplayer) SetParameterChangeHook(fn func(ctx context.Context, walLevel uint32)) {
+	sr.onParameterChange = fn
+}
+
+// ParameterChangeWalLevelOf returns the wal_level an XLOG_PARAMETER_CHANGE
+// record carries (xl_parameter_change.wal_level). M0149-0039.
+func ParameterChangeWalLevelOf(rec Record) (uint32, bool) {
+	x := rec.XLog
+	if x == nil || x.Header.Rmid != RmgrXLog || x.Header.Info&XLRRmgrInfoMask != xlogXLogParameterChange || len(x.MainData) < 24 {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(x.MainData[20:24]), true
+}
+
+// SetCleanupLockHook installs fn, called before a record whose redo takes a
+// cleanup lock on a page (CleanupLockOf) is applied; it returns once no
+// standby backend holds a pin on that page.
+func (sr *StreamReplayer) SetCleanupLockHook(fn func(ctx context.Context, tag storage.BufferTag)) {
+	sr.onCleanupLock = fn
+}
+
+// acquireStandbyLocks is standby_redo's XLOG_STANDBY_LOCK arm.
+func (sr *StreamReplayer) acquireStandbyLocks(ctx context.Context, rec Record) {
+	if sr.standbyLocks.Acquire == nil || rec.XLog == nil || rec.XLog.Header.Rmid != RmgrStandby ||
+		rec.XLog.Header.Info&XLRRmgrInfoMask != xlogStandbyLock {
+		return
+	}
+	locks, err := DecodeStandbyLocks(rec.XLog.MainData)
+	if err != nil {
+		return
+	}
+	for _, l := range locks {
+		sr.standbyLocks.Acquire(ctx, l)
+	}
+}
+
+// SetAppliedHook installs a callback that runs after a record's pages are
+// written and before its effects become visible, to bring buffers that were
+// pinned meanwhile up to date. Call it before Run. M0146-0161.
+func (sr *StreamReplayer) SetAppliedHook(fn func()) { sr.onApplied = fn }
+
 func (sr *StreamReplayer) SetCatalogReplayHook(fn func(dbOid uint32)) {
 	sr.onCatalogReplay = fn
+}
+
+// dropReplayedRelBuffers runs the rel-drop hook for every fork of each
+// relation an RM_XACT commit/abort record lists (the files dropXactRelFiles
+// removes), with the tablespace mapped as dropXactRelFiles maps it.
+func (sr *StreamReplayer) dropReplayedRelBuffers(rec Record) {
+	if sr.onRelDropReplay == nil || rec.XLog == nil || rec.XLog.Header.Rmid != RmgrXact {
+		return
+	}
+	switch rec.XLog.Header.Info & xlogXactOpMask {
+	case xlogXactCommit, xlogXactAbort, xlogXactCommitPrepared, xlogXactAbortPrepared:
+	default:
+		return
+	}
+	parsed, err := ParseXactRecord(rec.XLog.Header.Info, rec.XLog.MainData)
+	if err != nil {
+		return
+	}
+	for _, l := range parsed.DroppedRels {
+		rel := storage.RelFileNode{TblOid: l.SpcOid, DBOid: l.DbOid, RelOid: l.RelNumber}
+		if rel.TblOid == pgDefaultTableSpaceOID || rel.TblOid == pgGlobalTableSpaceOID {
+			rel.TblOid = 0
+		}
+		for fork := storage.ForkNumber(0); fork <= storage.InitFork; fork++ {
+			rel.Fork = fork
+			sr.onRelDropReplay(rel)
+		}
+	}
 }
 
 // noteCatalogBlocks records the databases of the system-catalog relations
@@ -163,6 +297,15 @@ func (sr *StreamReplayer) noteCatalogBlocks(rec Record) {
 		return
 	}
 	for _, b := range rec.XLog.Blocks {
+		// The shared pg_database (global/1262) refreshes the database
+		// list: key 0 (M0149-0032f).
+		if b.Rel.RelOid == 1262 && b.Rel.DBOid == 0 {
+			if sr.catalogDBs == nil {
+				sr.catalogDBs = make(map[uint32]struct{})
+			}
+			sr.catalogDBs[0] = struct{}{}
+			continue
+		}
 		if b.Rel.RelOid != 0 && b.Rel.RelOid < 16384 && b.Rel.DBOid != 0 {
 			if sr.catalogDBs == nil {
 				sr.catalogDBs = make(map[uint32]struct{})
@@ -262,9 +405,31 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 		if err := verifyOverwriteContrecord(rec); err != nil {
 			return err
 		}
+		sr.dropReplayedRelBuffers(rec)
+		sr.acquireStandbyLocks(ctx, rec)
+		if sr.onSnapshotConflict != nil {
+			if horizon, db, isCatalog, ok := SnapshotConflictOf(rec); ok {
+				sr.onSnapshotConflict(ctx, horizon, db, isCatalog)
+			}
+		}
+		// heap_xlog_prune_freeze resolves the snapshot conflict first, then
+		// reads the page with a cleanup lock.
+		if sr.onCleanupLock != nil {
+			if tag, ok := CleanupLockOf(rec); ok {
+				sr.onCleanupLock(ctx, tag)
+			}
+		}
+		if sr.onParameterChange != nil {
+			if lvl, ok := ParameterChangeWalLevelOf(rec); ok {
+				sr.onParameterChange(ctx, lvl)
+			}
+		}
 		applied, err := ApplyRecord(sr.mgr, rec)
 		if err != nil {
 			return fmt.Errorf("wal: stream replay record lsn[%d,%d]: %w", rec.StartLSN, rec.EndLSN, err)
+		}
+		if sr.onApplied != nil {
+			sr.onApplied()
 		}
 		// Notify the standby MVCC manager about commit/abort so that
 		// replayed tuples become visible to queries (standby hot-read
@@ -299,8 +464,18 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 				}
 				sr.onXactReplay(xid, committed)
 			}
+			// xact_redo_commit / xact_redo_abort: StandbyReleaseLockTree
+			// once the transaction tree is marked (M0149-0031a).
+			if sr.standbyLocks.Release != nil {
+				sr.standbyLocks.Release(xid, replayedSubxacts(rec))
+			}
 			if finishesPrepared && sr.onPreparedFinish != nil {
 				sr.onPreparedFinish(xid)
+			}
+			if sr.onStatsDropReplay != nil && rec.XLog != nil && rec.XLog.Header.Rmid == RmgrXact {
+				if parsed, err := ParseXactRecord(rec.XLog.Header.Info, rec.XLog.MainData); err == nil && len(parsed.DroppedStats) > 0 {
+					sr.onStatsDropReplay(parsed.DroppedStats)
+				}
 			}
 			if committed && sr.onCatalogReplay != nil && len(sr.catalogDBs) > 0 {
 				for db := range sr.catalogDBs {
@@ -400,4 +575,85 @@ func replayedSubxacts(rec Record) []storage.TransactionID {
 		out[i] = storage.TransactionID(x)
 	}
 	return out
+}
+
+// SnapshotConflictOf returns the snapshotConflictHorizon a redo routine hands
+// ResolveRecoveryConflictWithSnapshot before it applies rec, the database of
+// the relation it touches, and the record's isCatalogRel (a catalog or
+// user_catalog_table relation, whose conflicts also invalidate logical slots):
+// XLOG_HEAP2_PRUNE_* with XLHP_HAS_CONFLICT_HORIZON (heap_xlog_prune_freeze),
+// XLOG_HEAP2_VISIBLE (heap_xlog_visible) and XLOG_BTREE_DELETE
+// (btree_xlog_delete). ok is false for other records and for an invalid
+// horizon (no conflict). M0149-0031a; isCatalogRel and btree delete
+// M0149-0039.
+func SnapshotConflictOf(rec Record) (horizon, dbOid uint32, isCatalog, ok bool) {
+	x := rec.XLog
+	if x == nil {
+		return 0, 0, false, false
+	}
+	le := binary.LittleEndian
+	switch x.Header.Rmid {
+	case RmgrHeap2:
+		switch x.Header.Info & XLRRmgrInfoMask & xlogHeapOpMask {
+		case xlogHeap2PruneOnAccess, xlogHeap2PruneVacuumScan, xlogHeap2PruneVacuumClean:
+			if len(x.MainData) < sizeOfXLogHeapPruneData+4 || x.MainData[1]&xlhpHasConflictHorizon == 0 {
+				return 0, 0, false, false
+			}
+			horizon = le.Uint32(x.MainData[sizeOfXLogHeapPruneData:])
+			isCatalog = x.MainData[1]&xlhpIsCatalogRel != 0
+		case xlogHeap2Visible:
+			if len(x.MainData) < 4 {
+				return 0, 0, false, false
+			}
+			horizon = le.Uint32(x.MainData)
+			isCatalog = len(x.MainData) > 4 && x.MainData[4]&xlogVisibilitymapXLogCatalogRel != 0
+		default:
+			return 0, 0, false, false
+		}
+	case RmgrBtree:
+		if x.Header.Info&XLRRmgrInfoMask != xlogBtreeDelete {
+			return 0, 0, false, false
+		}
+		// xl_btree_delete: snapshotConflictHorizon(4) ndeleted(2)
+		// nupdated(2) isCatalogRel(1).
+		if len(x.MainData) < 9 {
+			return 0, 0, false, false
+		}
+		horizon = le.Uint32(x.MainData)
+		isCatalog = x.MainData[8] != 0
+	default:
+		return 0, 0, false, false
+	}
+	if horizon == 0 {
+		return 0, 0, false, false
+	}
+	b, found := xlogBlockRefByID(x, 0)
+	if !found {
+		return 0, 0, false, false
+	}
+	return horizon, b.Rel.DBOid, isCatalog, true
+}
+
+// CleanupLockOf returns the page a record's redo reads with a cleanup lock
+// (XLogReadBufferForRedoExtended with get_cleanup_lock): block 0 of an
+// XLOG_HEAP2_PRUNE_* record carrying XLHP_CLEANUP_LOCK
+// (heap_xlog_prune_freeze). M0149-0031c.
+func CleanupLockOf(rec Record) (storage.BufferTag, bool) {
+	x := rec.XLog
+	if x == nil || x.Header.Rmid != RmgrHeap2 {
+		return storage.BufferTag{}, false
+	}
+	switch x.Header.Info & XLRRmgrInfoMask & xlogHeapOpMask {
+	case xlogHeap2PruneOnAccess, xlogHeap2PruneVacuumScan, xlogHeap2PruneVacuumClean:
+	default:
+		return storage.BufferTag{}, false
+	}
+	if len(x.MainData) < sizeOfXLogHeapPruneData || x.MainData[1]&xlhpCleanupLock == 0 {
+		return storage.BufferTag{}, false
+	}
+	b, ok := xlogBlockRefByID(x, 0)
+	if !ok {
+		return storage.BufferTag{}, false
+	}
+	return storage.BufferTag{Rel: b.Rel, Block: b.Block}, true
 }

@@ -77,6 +77,10 @@ const (
 	// snapshot's Xmin, the existing SeesCommittedXID check already returns
 	// true for frozen tuples without any code change to TupleVisible.
 	FrozenTransactionID TransactionID = 2
+
+	// FirstNormalTransactionID is the first XID a transaction can have
+	// (transam.h).
+	FirstNormalTransactionID TransactionID = 3
 )
 
 // XIDPrecedes reports whether a is logically before b in modulo-2^32 XID space
@@ -342,6 +346,33 @@ var ResolveMultiUpdater func(xmax TransactionID) (updater TransactionID, hasUpda
 // HeapTupleSatisfiesVacuum checks TransactionIdDidCommit). nil (tests,
 // bootstrap) => conservatively NOT dead.
 var XidCommitted func(xid TransactionID) bool
+
+// XidAborted, when non-nil, reports whether xid is KNOWN to have aborted: a
+// running transaction and one whose fate is unrecorded answer false.
+// Installed with XidCommitted. nil => nothing is known to have aborted.
+// P0-E15.
+var XidAborted func(xid TransactionID) bool
+
+// xminAborted reports whether h's inserter rolled back, which makes the tuple
+// dead to everyone whatever the horizon (HeapTupleSatisfiesVacuumHorizon).
+func xminAborted(h HeapTupleHeader) bool {
+	return h.Xmin >= FirstNormalTransactionID && h.Infomask&HeapXminCommitted == 0 &&
+		XidAborted != nil && XidAborted(h.Xmin)
+}
+
+// xminVisibleToAll reports whether xmin committed and precedes cutoff. A
+// frozen or bootstrap xmin always qualifies. Without a server (XidCommitted
+// nil, unit tests) the horizon alone decides.
+func xminVisibleToAll(h HeapTupleHeader, cutoff TransactionID) bool {
+	if h.Xmin == InvalidTransactionID {
+		return false
+	}
+	if h.Xmin < FirstNormalTransactionID {
+		return true
+	}
+	return XIDPrecedes(h.Xmin, cutoff) &&
+		(h.Infomask&HeapXminCommitted != 0 || XidCommitted == nil || XidCommitted(h.Xmin))
+}
 
 // MovedPartitionsOffsetNumber is the special t_ctid.ip_posid value
 // PostgreSQL stamps on a tuple whose UPDATE moved the row to a
@@ -1426,6 +1457,12 @@ func PageSetHeapTupleXmax(p Page, slot uint16, xmax TransactionID) error {
 	// HEAP_XMAX_INVALID before re-stamping xmax.
 	infomask &^= HeapXmaxLockOnly | HeapXmaxLockMask | HeapXmaxInvalid | HeapXmaxIsMulti
 	binary.LittleEndian.PutUint16(p[off+20:off+22], infomask)
+	// A HOT update that rolled back leaves HEAP_HOT_UPDATED behind. Its new
+	// version's slot may have been pruned and reused since, so a deleted
+	// tuple that kept the bit would lead an index scan to an unrelated row
+	// (HeapTupleHeaderClearHotUpdated in heap_delete / heap_update). P0-E15.
+	infomask2 := binary.LittleEndian.Uint16(p[off+18 : off+20])
+	binary.LittleEndian.PutUint16(p[off+18:off+20], infomask2&^HeapHotUpdated)
 	// Advance pd_prune_xid so opportunistic pruning knows when
 	// this page first became prunable (M0046-0002).
 	pageSetPrunablePG(p, xmax)

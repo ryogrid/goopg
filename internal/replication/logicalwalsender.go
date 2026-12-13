@@ -14,8 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -26,12 +29,23 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
 
+// sortedOptionKeys returns the START_REPLICATION option names in order,
+// so plugin option errors do not depend on map iteration.
+func sortedOptionKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // runLogicalWalsender is invoked by replyStartReplication after the
 // CopyBoth handshake when the client requested `... LOGICAL`. It
 // builds a SlotDecoder over the slot, plumbs its OutputPlugin into
 // a PgOutput writing through `walsenderPgoutputAdapter`, and runs
 // until the standby disconnects or ctx is cancelled.
-func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader, w *libpq.FrameWriter, args startReplicationArgs, appName, dbName string) error {
+func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader, w *libpq.FrameWriter, args startReplicationArgs, appName, dbName string, pid int32) error {
 	if s.cfg.WAL == nil {
 		return s.writeStreamingError(w, errcodes.FeatureNotSupported,
 			"START_REPLICATION LOGICAL requires a configured WAL writer")
@@ -95,40 +109,228 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 	// Adapter wraps each pgoutput message in a `'w'` CopyData
 	// frame so it lands on the wire in the shape the subscriber's
 	// LogicalReceiver consumes.
+	// sentPtr starts at the slot's confirmed_flush_lsn
+	// (StartLogicalReplication: "sentPtr = MyReplicationSlot->data.confirmed_flush"),
+	// so a keepalive on a quiet publisher already reports where the
+	// subscriber has confirmed up to. M0149-0040b.
+	startSent := args.StartLSN
+	if s.cfg.Slots != nil {
+		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil && sl.ConfirmedFlushLSN > startSent {
+			if startSent != 0 {
+				s.logger().Info(fmt.Sprintf("%s has been already streamed, forwarding to %s",
+					formatLSN(startSent), formatLSN(sl.ConfirmedFlushLSN)))
+			}
+			startSent = sl.ConfirmedFlushLSN
+		}
+	}
 	adapter := &walsenderPgoutputAdapter{
 		w:       w,
-		nextLSN: args.StartLSN + 1,
+		sentPtr: startSent,
 	}
-	plugin := xlog.NewPgOutput(snap, adapter)
-
-	// Apply the publication-membership filter from the slot's
-	// requested publication_names option (parsed by
-	// parseStartReplicationArgs). Empty list / missing PubSub
-	// registry leaves the filter nil — emit every change in the
-	// snapshot, matching the v0 pre-filter behaviour. See
-	// docs/design/0008-0003-publication-subscription-ddl.md.
-	if pubNames := splitPublicationNames(args.Options["publication_names"]); len(pubNames) > 0 && s.cfg.PubSub != nil {
-		plugin.SetFilter(buildPublicationFilter(s.cfg.PubSub, pubNames, dbOidVar...))
-	}
-
-	// pgoutput's "messages" option (parse_output_parameters,
-	// defGetBoolean): logical decoding messages reach the subscriber only
-	// when it asked for them.
-	if v, ok := args.Options["messages"]; ok {
-		on, perr := parsePgoutputBool(v)
-		if perr != nil {
-			return s.writeStreamingError(w, errcodes.SyntaxError, perr.Error())
+	// The slot's output plugin: pgoutput, or contrib/test_decoding for
+	// pg_recvlogical (each text row one XLogData message, which
+	// pg_recvlogical writes as a line). M0149-0035a.
+	var outPlugin xlog.OutputPlugin
+	var plugin *xlog.PgOutput
+	if s.cfg.Slots != nil {
+		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil && sl.Plugin == "test_decoding" {
+			pairs := make([][2]string, 0, len(args.Options))
+			for _, k := range sortedOptionKeys(args.Options) {
+				pairs = append(pairs, [2]string{k, args.Options[k]})
+			}
+			td, terr := xlog.NewTestDecoding(snap, adapter, pairs)
+			if terr != nil {
+				return s.writeStreamingError(w, errcodes.InvalidParameterValue, terr.Error())
+			}
+			outPlugin = td
 		}
-		plugin.SetMessages(on)
+	}
+	if outPlugin == nil {
+		plugin = xlog.NewPgOutput(snap, adapter)
+		outPlugin = plugin
+	}
+	if plugin != nil {
+		plugin.SetLogger(s.cfg.Logger)
+		// WalSndUpdateProgress: a transaction that was not sent can't be
+		// acknowledged by its COMMIT, so under synchronous replication a
+		// keepalive carries its end instead of delaying the committing
+		// session. M0149-0080i.
+		plugin.SetSkippedHook(func() error {
+			if s.cfg.SyncRep == nil || !s.cfg.SyncRep.NeedsWait() || !s.syncRepRequested() {
+				return nil
+			}
+			return adapter.writeSkippedKeepalive(time.Now().UTC())
+		})
+
+		// Apply the publication-membership filter from the slot's
+		// requested publication_names option (parsed by
+		// parseStartReplicationArgs). Empty list / missing PubSub
+		// registry leaves the filter nil — emit every change in the
+		// snapshot, matching the v0 pre-filter behaviour. See
+		// docs/design/0008-0003-publication-subscription-ddl.md.
+		if pubNames := splitPublicationNames(args.Options["publication_names"]); len(pubNames) > 0 && s.cfg.PubSub != nil {
+			plugin.SetFilter(newLivePublicationFilter(s.cfg.PubSub, pubNames, dbOidVar...).withCatalog(im))
+		}
+
+		// pgoutput's "messages" option (parse_output_parameters,
+		// defGetBoolean): logical decoding messages reach the subscriber only
+		// when it asked for them.
+		if v, ok := args.Options["messages"]; ok {
+			on, perr := parsePgoutputBool(v)
+			if perr != nil {
+				return s.writeStreamingError(w, errcodes.SyntaxError, perr.Error())
+			}
+			plugin.SetMessages(on)
+		}
 	}
 
-	dec, err := xlog.NewSlotDecoderWithSnapshot(s.cfg.Slots, args.SlotName, s.cfg.WAL, walDir, segSize, plugin, xlog.SlotSnapshot{Catalog: snap})
+	dec, err := xlog.NewSlotDecoderWithSnapshot(s.cfg.Slots, args.SlotName, s.cfg.WAL, walDir, segSize, outPlugin, xlog.SlotSnapshot{Catalog: snap})
 	if err != nil {
 		return s.writeStreamingError(w, errcodes.InternalError, err.Error())
 	}
 	defer dec.Close()
+	// logical_read_xlog_page: decode only flushed WAL, read from the segment
+	// files, each read counted in pg_stat_io. M0149-0080b.
+	dec.SetFlushedPageReads(executor.CountWALSenderRead)
+	if s.cfg.TopLevelXid != nil {
+		dec.SetTopLevelResolver(s.cfg.TopLevelXid)
+	}
+	// pgoutput's "streaming" option (parse_output_parameters →
+	// defGetStreamingMode) and pgoutput_startup's proto_version checks:
+	// with it on, the decoder streams in-progress transactions past
+	// logical_decoding_work_mem (ReorderBufferCheckMemoryLimit). M0149-0063a.
+	if v, ok := args.Options["streaming"]; ok && plugin != nil {
+		on, parallel := false, false
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "on", "1":
+			on = true
+		case "false", "off", "0":
+		case "parallel":
+			on, parallel = true, true
+		default:
+			return s.writeStreamingError(w, errcodes.SyntaxError, `streaming requires a Boolean value or "parallel"`)
+		}
+		proto, _ := strconv.Atoi(strings.TrimSpace(args.Options["proto_version"]))
+		switch {
+		case on && !parallel && proto < 2:
+			return s.writeStreamingError(w, errcodes.InvalidParameterValue, fmt.Sprintf("requested proto_version=%d does not support streaming, need %d or higher", proto, 2))
+		case parallel && proto < 4:
+			return s.writeStreamingError(w, errcodes.InvalidParameterValue, fmt.Sprintf("requested proto_version=%d does not support parallel streaming, need %d or higher", proto, 4))
+		}
+		if on {
+			plugin.SetStreaming(true, parallel)
+			limitKB, immediate := int64(65536), false
+			if s.cfg.Setting != nil {
+				if mem, ok := s.cfg.Setting("logical_decoding_work_mem"); ok {
+					if n, err := strconv.ParseInt(mem, 10, 64); err == nil && n > 0 {
+						limitKB = n
+					}
+				}
+				if mode, ok := s.cfg.Setting("debug_logical_replication_streaming"); ok {
+					immediate = strings.EqualFold(mode, "immediate")
+				}
+			}
+			dec.SetStreaming(limitKB*1024, immediate)
+		}
+	}
+	// Two-phase decoding (pgoutput_startup + CreateDecodingContext): on when
+	// the slot already has two_phase, or when the "two_phase" option asks
+	// for it — a subscriber sends the option only on the start that moves
+	// it from pending to enabled, and relies on the slot afterwards. A slot
+	// without two_phase gets it now, two_phase_at = the start point.
+	// M0149-0068a.
+	twoPhaseOpt := false
+	if v, ok := args.Options["two_phase"]; ok && plugin != nil {
+		on, perr := parsePgoutputBool(v)
+		if perr != nil {
+			return s.writeStreamingError(w, errcodes.SyntaxError, perr.Error())
+		}
+		proto, _ := strconv.Atoi(strings.TrimSpace(args.Options["proto_version"]))
+		if on && proto < 3 {
+			return s.writeStreamingError(w, errcodes.InvalidParameterValue, fmt.Sprintf("requested proto_version=%d does not support two-phase commit, need %d or higher", proto, 3))
+		}
+		twoPhaseOpt = on
+	}
+	if s.cfg.Slots != nil {
+		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil && plugin != nil && (sl.TwoPhase || twoPhaseOpt) {
+			if !sl.TwoPhase {
+				_ = s.cfg.Slots.SetTwoPhase(args.SlotName, true, startSent)
+				sl, _ = s.cfg.Slots.Get(args.SlotName)
+			}
+			plugin.SetTwoPhase(true)
+			dec.SetTwoPhase(true, sl.TwoPhaseAt)
+		}
+	}
+	// pgoutput's "origin" option (parse_output_parameters): with origin =
+	// none, pgoutput_origin_filter skips every transaction that came from
+	// a replication origin, so a bidirectional pair does not loop changes
+	// back. M0149-0062a.
+	if v, ok := args.Options["origin"]; ok && plugin != nil {
+		switch {
+		case strings.EqualFold(v, "none"):
+			dec.SetOriginFilter(func(origin uint16) bool { return origin != 0 })
+		case strings.EqualFold(v, "any"):
+		default:
+			return s.writeStreamingError(w, errcodes.InvalidParameterValue, fmt.Sprintf("unrecognized origin value: \"%s\"", v))
+		}
+	}
+	if s.cfg.Slots != nil {
+		if sl, err := s.cfg.Slots.Get(args.SlotName); err == nil {
+			s.logDecodingStart(sl)
+		}
+	}
+	// Logical decoding's positions (M0149-0040b): a pgoutput message
+	// goes out at the LSN of the record being decoded — goopg decodes a
+	// transaction at its commit record, so its Begin, changes and Commit
+	// all carry that record's end (txn->end_lsn for the Commit) — and
+	// sentPtr follows the end of each record read, which keepalives
+	// report (WalSndKeepalive).
+	dec.SetRecordHooks(func(rec xlog.Record) { adapter.setWriteLocation(rec.EndLSN) },
+		func(rec xlog.Record) { adapter.advanceSent(rec.EndLSN) })
+
+	// The walsender's pg_stat_replication row (WalSndCtl->walsnds):
+	// sent_lsn follows sentPtr, write/flush/replay the subscriber's 'r'
+	// replies (ProcessStandbyReplyMessage). M0149-0040b.
+	var senderHandle *xlog.Sender
+	if s.cfg.WalSenders != nil {
+		// pg_stat_replication.pid is the walsender's backend pid
+		// (pg_stat_get_wal_senders: walsnd->pid); 024 waits for it to
+		// change after an apply-worker restart. M0149-0052a.
+		senderHandle = s.cfg.WalSenders.Register(xlog.SenderState{
+			PID:             uint32(pid),
+			SlotName:        args.SlotName,
+			ClientAddr:      walsenderClientAddr(r),
+			SentLSN:         startSent,
+			ApplicationName: appName,
+		})
+		defer s.cfg.WalSenders.Unregister(senderHandle)
+		adapter.sender = senderHandle
+	}
 	// logicalmsg_decode skips a message emitted from another database.
 	dec.SetDatabase(resolveConnDBOid(im, dbName))
+	// start_decoding_at = max(client start point, confirmed_flush_lsn):
+	// what the subscriber already has is not sent again, and the slot moves
+	// only on the subscriber's feedback (handleStandbyCopyData), so what it
+	// has not confirmed is sent again after a reconnect. M0149-0057c.
+	dec.SetFeedbackOnly(true)
+	dec.SetSkipThrough(startSent)
+	dec.SetWriteLocationHook(adapter.setWriteLocation)
+	dec.SetStatsHook(func(txns, bytes int64) { executor.ReportReplSlotDecoding(args.SlotName, txns, bytes) })
+	// WalSndWaitForWal → NeedToWaitForStandbys: a failover slot's changes
+	// are not decoded past what the physical slots in
+	// synchronized_standby_slots have received. Like RecentFlushPtr, the
+	// target is the WAL flushed when the wait began and stays fixed while
+	// waiting. M0149-0072e.
+	standbyWait := &standbySlotsWaiter{s: s}
+	dec.SetRecordGate(func(ctx context.Context, rec xlog.Record) error {
+		if len(s.synchronizedStandbySlots()) == 0 || !s.failoverSlot(args.SlotName) {
+			return nil
+		}
+		if standbyWait.caughtUp(rec.EndLSN) {
+			return nil
+		}
+		return standbyWait.wait(ctx, max(rec.EndLSN, s.cfg.WAL.WrittenLSN()))
+	})
 
 	// Receive-side goroutine: parse standby-status frames so the
 	// slot's confirmed_flush_lsn advances. The decoder's commit
@@ -146,6 +348,13 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 	defer streamCancel()
 
 	receiveDone := make(chan struct{})
+	// clientCopyDone: the subscriber ended the stream itself (CopyDone) —
+	// a table-sync worker that caught up, an apply worker restarting. The
+	// walsender then answers with its own CopyDone and CommandComplete
+	// "COPY 0" (ProcessRepliesIfAny / StartLogicalReplication), and the
+	// connection returns to command mode; walrcv_endstreaming waits for
+	// both. M0149-0042a.
+	var clientCopyDone atomic.Bool
 	go func() {
 		defer close(receiveDone)
 		for {
@@ -155,8 +364,14 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 			}
 			switch f.Type {
 			case libpq.MsgCopyData:
-				_ = s.handleStandbyCopyData(args.SlotName, f.Payload, nil, s.cfg.SyncRep, appName)
-			case libpq.MsgCopyDone, libpq.MsgTerminate:
+				_ = s.handleStandbyCopyDataCapped(args.SlotName, f.Payload, senderHandle, s.cfg.SyncRep, appName, dec.RestartCapFor)
+				adapter.noteReply(f.Payload)
+			case libpq.MsgCopyDone:
+				clientCopyDone.Store(true)
+				adapter.stopSending()
+				streamCancel()
+				return
+			case libpq.MsgTerminate:
 				streamCancel()
 				return
 			}
@@ -164,7 +379,12 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 	}()
 
 	runErr := make(chan error, 1)
-	go func() { runErr <- dec.Run(streamCtx) }()
+	runErrDone := make(chan struct{})
+	go func() {
+		err := dec.Run(streamCtx)
+		close(runErrDone)
+		runErr <- err
+	}()
 
 	// Periodic keepalive emission. Without it, PG's apply worker
 	// terminates the connection after `wal_receiver_timeout` (default
@@ -174,24 +394,45 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 	// path needs symmetric behaviour. The keepalive's walEnd advertises
 	// the adapter's last-emitted synthetic LSN so the subscriber's
 	// progress reporting matches the byte-stream LSNs it has seen.
+	//
+	// WalSndWaitForWal also sends a keepalive as soon as the subscriber's
+	// reported write and flush positions are behind sentPtr (and no ping
+	// is outstanding), so an idle subscriber learns the WAL end and
+	// confirms it without waiting for the interval. keepaliveCheck is
+	// that check's cadence. M0149-0040b.
 	const keepaliveInterval = 10 * time.Second
+	const keepaliveCheck = 200 * time.Millisecond
 	keepaliveDone := make(chan struct{})
 	go func() {
 		defer close(keepaliveDone)
-		ticker := time.NewTicker(keepaliveInterval)
+		ticker := time.NewTicker(keepaliveCheck)
 		defer ticker.Stop()
+		last := time.Now()
 		for {
 			select {
 			case <-streamCtx.Done():
 				return
 			case <-ticker.C:
-				if err := adapter.WriteKeepalive(time.Now().UTC()); err != nil {
+				now := time.Now()
+				if now.Sub(last) < keepaliveInterval && !adapter.subscriberBehind() {
+					continue
+				}
+				if err := adapter.WriteKeepalive(now.UTC()); err != nil {
 					streamCancel()
 					return
 				}
+				last = now
 			}
 		}
 	}()
+
+	// endStreaming answers the subscriber's CopyDone once the decoder and
+	// keepalive goroutines have stopped writing.
+	endStreaming := func() error {
+		<-runErrDone
+		<-keepaliveDone
+		return adapter.endStreaming()
+	}
 
 	select {
 	case <-streamCtx.Done():
@@ -200,7 +441,7 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		// parked in ReadFrame on a LIVE socket — the subscriber
 		// side stays up through a worker restart — so awaiting
 		// receiveDone here deadlocked the session forever: the
-		// slot's ACTIVE mark persisted (deferred SetActive(false)
+		// slot's ACTIVE mark persisted (deferred Slots.Release
 		// never ran), the relaunched worker lost its relaunch to
 		// 55006, and the server's clean STOP hung behind the
 		// session. The physical replyStartReplication loop never
@@ -211,6 +452,9 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		slog.Debug("logical walsender: stream ctx done",
 			"slot", args.SlotName, "ctxErr", streamCtx.Err())
 		streamCancel()
+		if clientCopyDone.Load() {
+			return endStreaming()
+		}
 		return nil
 	case <-receiveDone:
 		// The client vanished (FIN/RST surfaced as a ReadFrame
@@ -223,14 +467,26 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		// (observed forever), keeping the slot's ACTIVE mark —
 		// and an eager apply-worker restart (ALTER SUBSCRIPTION
 		// ... refresh) then lost its relaunch to
-		// 55006 "replication slot is active" until the 10 s
+		// 55006 (object_in_use) until the 10 s
 		// launcher poll. The physical replyStartReplication
 		// select already carries the symmetric arm.
 		streamCancel()
+		if clientCopyDone.Load() {
+			return endStreaming()
+		}
 		<-runErr
 		<-keepaliveDone
 		return nil
 	case err := <-runErr:
+		var cle *ColumnListConflictError
+		if errors.As(err, &cle) {
+			// pgoutput's ERROR: logged as the walsender's ERROR and sent
+			// to the subscriber as 0A000. M0149-0060.
+			slog.Error(cle.Error(), "slot", args.SlotName)
+			streamCancel()
+			<-keepaliveDone
+			return s.writeStreamingError(w, errcodes.FeatureNotSupported, cle.Error())
+		}
 		if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, xlog.ErrClosed) {
 			slog.Info("logical walsender: decoder run failed",
 				"slot", args.SlotName, "err", err)
@@ -238,6 +494,9 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		streamCancel()
 		<-keepaliveDone
 		if errors.Is(err, context.Canceled) || errors.Is(err, xlog.ErrClosed) {
+			if clientCopyDone.Load() {
+				return adapter.endStreaming()
+			}
 			return nil
 		}
 		// A real decode failure must reach the client (PG sends an
@@ -259,31 +518,94 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 // exactly one Write so each Write maps to one pgoutput message
 // — that's what makes the wire framing work.
 //
-// nextLSN tracks the byte position the next WAL-data frame's
-// startLSN reports. The actual WAL position the publisher's WAL
-// writer is at is irrelevant for logical streams; subscribers
-// only care that each pgoutput message has a strictly-increasing
-// LSN so confirmed_flush_lsn advances monotonically.
+// Each frame carries real WAL positions, as PG's do: the LSN of the
+// record being decoded, and keepalives the end of the last record read.
+// A subscriber's replies therefore name WAL positions the publisher can
+// compare with pg_current_wal_lsn() (wait_for_catchup), and they advance
+// the slot's confirmed_flush_lsn to real record boundaries. Before
+// M0149-0040b the frames were numbered by a byte counter started at
+// START_REPLICATION's position.
 type walsenderPgoutputAdapter struct {
-	w       *libpq.FrameWriter
-	mu      sync.Mutex
-	nextLSN uint64
+	w  *libpq.FrameWriter
+	mu sync.Mutex
+	// writeLoc is logical decoding's ctx->write_location: the LSN the
+	// next message goes out at (WalSndPrepareWrite sends it as both
+	// dataStart and walEnd). sentPtr is the end of the last WAL record
+	// read, which keepalives report. M0149-0040b.
+	writeLoc uint64
+	sentPtr  uint64
+	// replyWrite / replyFlush are the subscriber's last 'r' positions;
+	// pingPending is WalSndKeepalive's waiting_for_ping_response.
+	replyWrite, replyFlush uint64
+	pingPending            bool
+	sender                 *xlog.Sender
+	// doneSending is WalSndCtl's streamingDoneSending: once the
+	// subscriber's CopyDone is read, no further 'w' or 'k' frame goes
+	// out, so the walsender's CopyDone directly follows the stream the
+	// subscriber saw. M0149-0042a.
+	doneSending bool
+}
+
+// stopSending marks the stream finished: later Write and WriteKeepalive
+// calls send nothing.
+func (a *walsenderPgoutputAdapter) stopSending() {
+	a.mu.Lock()
+	a.doneSending = true
+	a.mu.Unlock()
+}
+
+// setWriteLocation sets the LSN the next pgoutput messages carry.
+func (a *walsenderPgoutputAdapter) setWriteLocation(lsn uint64) {
+	a.mu.Lock()
+	a.writeLoc = lsn
+	a.mu.Unlock()
+}
+
+// advanceSent raises sentPtr to lsn (the end of a record just read).
+func (a *walsenderPgoutputAdapter) advanceSent(lsn uint64) {
+	a.mu.Lock()
+	if lsn > a.sentPtr {
+		a.sentPtr = lsn
+	}
+	sent := a.sentPtr
+	a.mu.Unlock()
+	if a.sender != nil {
+		a.sender.SetSentLSN(sent)
+	}
+}
+
+// noteReply records a standby status update's write and flush
+// positions (ProcessStandbyReplyMessage); any reply answers a ping.
+func (a *walsenderPgoutputAdapter) noteReply(payload []byte) {
+	parsed, kind, err := libpq.DecodeReplicationMessage(payload)
+	if err != nil || kind != libpq.ReplMsgStandbyStatus {
+		return
+	}
+	st := parsed.(*libpq.StandbyStatusUpdate)
+	a.mu.Lock()
+	a.replyWrite, a.replyFlush = st.WriteLSN, st.FlushLSN
+	a.pingPending = false
+	a.mu.Unlock()
+}
+
+// subscriberBehind is WalSndWaitForWal's keepalive condition: the
+// subscriber's reported write and flush positions are both behind
+// sentPtr and no keepalive is awaiting its reply.
+func (a *walsenderPgoutputAdapter) subscriberBehind() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return !a.pingPending && a.replyWrite < a.sentPtr && a.replyFlush < a.sentPtr
 }
 
 func (a *walsenderPgoutputAdapter) Write(p []byte) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if len(p) == 0 {
-		// endLSN below is `nextLSN + len(p) - 1`, which UNDERFLOWS to ~2^64 on
-		// an empty write and would advertise a garbage walEnd the subscriber
-		// can never ack past. An empty payload carries nothing, so drop it.
-		// (review/260831-2 CP-4)
-		return 0, nil
+	if len(p) == 0 || a.doneSending {
+		// An empty payload carries nothing; drop it. (review/260831-2 CP-4)
+		// After the subscriber's CopyDone nothing more is streamed.
+		return len(p), nil
 	}
-	startLSN := a.nextLSN
-	endLSN := a.nextLSN + uint64(len(p)) - 1
-	a.nextLSN = endLSN + 1
-	frame := libpq.EncodeWALData(startLSN, endLSN, time.Now().UTC(), p)
+	frame := libpq.EncodeWALData(a.writeLoc, a.writeLoc, time.Now().UTC(), p)
 	if err := a.w.WriteCopyData(frame); err != nil {
 		return 0, fmt.Errorf("walsender pgoutput write: %w", err)
 	}
@@ -293,20 +615,40 @@ func (a *walsenderPgoutputAdapter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// endStreaming is the walsender's half of ending COPY BOTH after the
+// subscriber's CopyDone: CopyDone, CommandComplete "COPY 0"
+// (StartLogicalReplication's EndCommand), a second CommandComplete
+// "START_REPLICATION" (exec_replication_command: "dupe, but necessary per
+// libpqrcv_endstreaming", whose PQendcopy consumes the first) and
+// ReadyForQuery, so the connection takes commands again.
+func (a *walsenderPgoutputAdapter) endStreaming() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.w.WriteCopyDone(); err != nil {
+		return err
+	}
+	if err := a.w.WriteCommandComplete("COPY 0"); err != nil {
+		return err
+	}
+	if err := a.w.WriteCommandComplete("START_REPLICATION"); err != nil {
+		return err
+	}
+	return a.w.ReadyForQuery()
+}
+
 // WriteKeepalive emits a primary-keepalive (`'k'`) frame through the
 // same FrameWriter the pgoutput Write path uses, sharing the adapter's
 // mutex so the bytes never interleave with an in-flight `'w'` frame.
-// walEnd is advertised as the last-emitted synthetic LSN; subscribers
-// use it only as a status anchor (they ack against received-LSN, not
-// walEnd) so a never-advanced value is safe on a quiet publisher.
+// walEnd is sentPtr, the end of the last WAL record read
+// (WalSndKeepalive): an idle subscriber confirms up to it.
 func (a *walsenderPgoutputAdapter) WriteKeepalive(sendTime time.Time) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	walEnd := a.nextLSN
-	if walEnd > 0 {
-		walEnd--
+	if a.doneSending {
+		return nil
 	}
-	frame := libpq.EncodeKeepalive(walEnd, sendTime, false)
+	a.pingPending = true
+	frame := libpq.EncodeKeepalive(a.sentPtr, sendTime, false)
 	if err := a.w.WriteCopyData(frame); err != nil {
 		return fmt.Errorf("walsender pgoutput keepalive write: %w", err)
 	}
@@ -314,6 +656,44 @@ func (a *walsenderPgoutputAdapter) WriteKeepalive(sendTime time.Time) error {
 		return fmt.Errorf("walsender pgoutput keepalive flush: %w", err)
 	}
 	return nil
+}
+
+// writeSkippedKeepalive is WalSndUpdateProgress's WalSndKeepalive(false,
+// lsn) for a transaction that was not sent. It reports the current write
+// location, the commit record's end (sentPtr has not reached it yet), and
+// asks for no reply, so it is not a ping.
+func (a *walsenderPgoutputAdapter) writeSkippedKeepalive(sendTime time.Time) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.doneSending {
+		return nil
+	}
+	frame := libpq.EncodeKeepalive(a.writeLoc, sendTime, false)
+	if err := a.w.WriteCopyData(frame); err != nil {
+		return fmt.Errorf("walsender pgoutput keepalive write: %w", err)
+	}
+	if err := a.w.Flush(); err != nil {
+		return fmt.Errorf("walsender pgoutput keepalive flush: %w", err)
+	}
+	return nil
+}
+
+// syncRepRequested is SyncRepRequested: synchronous_commit is above local.
+// max_wal_senders > 0 holds, because a walsender is asking. It reads the
+// server's setting, not one the subscriber set for its own connection.
+func (s *Handler) syncRepRequested() bool {
+	if s.cfg.Setting == nil {
+		return true
+	}
+	v, ok := s.cfg.Setting("synchronous_commit")
+	if !ok {
+		return true
+	}
+	switch strings.ToLower(v) {
+	case "off", "false", "no", "0", "local":
+		return false
+	}
+	return true
 }
 
 // guard the unused-import warning in some build configurations.
@@ -332,13 +712,203 @@ var _ = storage.MainFork
 type publicationFilter struct {
 	allTablesAllowed allowFlags
 	byTable          map[string]allowFlags
+	// colLists is the union of the column lists the subscribed
+	// publications give a table; wholeTable marks a table one of them
+	// publishes without a list (as FOR ALL TABLES does every table).
+	colLists   map[string][]string
+	wholeTable map[string]bool
+	allTables  bool
+	// bySchema holds the FOR TABLES IN SCHEMA members (lower-cased schema
+	// name): a relation in one of them, or a partition whose ancestor is,
+	// is published whole. M0149-0053a.
+	bySchema map[string]allowFlags
+	// viaRootTables / viaRootSchemas are the members of the
+	// publish_via_partition_root publications. M0149-0057d.
+	viaRootTables  map[string]bool
+	viaRootSchemas map[string]bool
+	// viaRootAll: a FOR ALL TABLES publication publishes via the root.
+	viaRootAll bool
+	// pubs are the subscribed publications, for the per-publication row
+	// filter rules (pgoutput_row_filter_init). M0149-0059c.
+	pubs []*catalog.Publication
+	// cat / dbOid evaluate the row filters (nil cat: filters are not
+	// applied).
+	cat   catalog.Catalog
+	dbOid uint32
+}
+
+// RowFilter implements xlog.RowFilterFilter (pgoutput_row_filter_init):
+// over the subscribed publications that publish rel (the publish-as
+// relation) and a change of kind, the filters are OR'ed; one such
+// publication without a filter for rel — or one that is FOR ALL TABLES or
+// publishes rel's schema — means no filter.
+func (f *publicationFilter) RowFilter(rel *xlog.RelationDef, kind xlog.ChangeKind) (xlog.RowFilterEval, bool) {
+	if rel == nil || f.cat == nil || len(f.pubs) == 0 {
+		return nil, false
+	}
+	q := relQualifiedName(rel)
+	var quals []string
+	for _, pub := range f.pubs {
+		flags := allowFlags{insert: pub.PublishInsert, update: pub.PublishUpdate, delete: pub.PublishDelete}
+		if !flags.allowsKind(kind) || !publicationCovers(pub, rel, q) {
+			continue
+		}
+		qual, ok := catalog.PublicationRowFilter(pub, rel.Schema, rel.Name)
+		if !ok {
+			return nil, false
+		}
+		quals = append(quals, qual)
+	}
+	if len(quals) == 0 {
+		return nil, false
+	}
+	cols := make([]executor.RowFilterColumn, len(rel.Columns))
+	for i, c := range rel.Columns {
+		cols[i] = executor.RowFilterColumn{Name: c.Name, Type: c.Type}
+	}
+	cat, dbOid, relOID := f.cat, f.dbOid, rel.OID
+	return func(values []*string) (bool, error) {
+		return executor.EvalPublicationRowFilter(cat, dbOid, relOID, cols, quals, values)
+	}, true
+}
+
+// CheckColumnLists implements xlog.ColumnListChecker
+// (pgoutput_column_list_init): every subscribed publication publishing rel
+// must give it the same columns — its column list, or, without one (or as
+// FOR ALL TABLES / TABLES IN SCHEMA), every published column.
+func (f *publicationFilter) CheckColumnLists(rel *xlog.RelationDef) error {
+	if rel == nil || len(f.pubs) < 2 {
+		return nil
+	}
+	q := relQualifiedName(rel)
+	first := true
+	var want string
+	for _, pub := range f.pubs {
+		if !publicationCovers(pub, rel, q) {
+			continue
+		}
+		var cols []string
+		list, has := pub.Columns[q]
+		if !has && rel.Schema == "" {
+			list, has = pub.Columns["public."+rel.Name]
+		}
+		bySchema := false
+		for _, sch := range pub.Schemas {
+			if strings.EqualFold(sch, rel.Schema) || (rel.Schema == "" && strings.EqualFold(sch, "public")) {
+				bySchema = true
+			}
+		}
+		if has && !pub.AllTables && !bySchema {
+			cols = list
+		} else {
+			stored := pub.GenColsType() == 's'
+			for _, c := range rel.Columns {
+				if c.Generated == 0 || (c.Generated == 's' && stored) {
+					cols = append(cols, c.Name)
+				}
+			}
+		}
+		key := strings.Join(cols, "\x00")
+		if first {
+			want, first = key, false
+		} else if key != want {
+			schema := rel.Schema
+			if schema == "" {
+				schema = "public"
+			}
+			return &ColumnListConflictError{Schema: schema, Name: rel.Name}
+		}
+	}
+	return nil
+}
+
+// CheckColumnLists implements xlog.ColumnListChecker.
+func (f *livePublicationFilter) CheckColumnLists(rel *xlog.RelationDef) error {
+	return f.load().CheckColumnLists(rel)
+}
+
+// publicationCovers reports whether pub publishes rel (qualified name q):
+// FOR ALL TABLES, a FOR TABLE member — rel itself or a partition ancestor —
+// or a FOR TABLES IN SCHEMA member covering rel's or an ancestor's schema.
+func publicationCovers(pub *catalog.Publication, rel *xlog.RelationDef, q string) bool {
+	if pub.AllTables {
+		return true
+	}
+	for _, t := range pub.Tables {
+		if t == q {
+			return true
+		}
+		for _, anc := range rel.AncestorNames {
+			if t == anc {
+				return true
+			}
+		}
+	}
+	for _, sch := range pub.Schemas {
+		for _, rs := range append([]string{rel.Schema}, rel.AncestorSchemas...) {
+			if strings.EqualFold(sch, rs) || (rs == "" && strings.EqualFold(sch, "public")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PublishAsAncestor is GetTopMostAncestorInPublication over the
+// publish_via_partition_root publications: the topmost ancestor of rel that
+// is one of their members (by name, or by its schema).
+func (f *publicationFilter) PublishAsAncestor(rel *xlog.RelationDef) (uint32, bool) {
+	if rel == nil || len(rel.AncestorOIDs) == 0 {
+		return 0, false
+	}
+	if f.viaRootAll {
+		return rel.AncestorOIDs[len(rel.AncestorOIDs)-1], true
+	}
+	if len(f.viaRootTables) == 0 && len(f.viaRootSchemas) == 0 {
+		return 0, false
+	}
+	for i := len(rel.AncestorOIDs) - 1; i >= 0; i-- {
+		name := ""
+		if i < len(rel.AncestorNames) {
+			name = rel.AncestorNames[i]
+		}
+		sch := ""
+		if i < len(rel.AncestorSchemas) {
+			sch = strings.ToLower(rel.AncestorSchemas[i])
+		}
+		if f.viaRootTables[name] || f.viaRootSchemas[sch] {
+			return rel.AncestorOIDs[i], true
+		}
+	}
+	return 0, false
+}
+
+// schemaFlags is the union of the schema publications covering rel — its
+// own schema and its partition ancestors' (pgoutput get_rel_sync_entry:
+// GetSchemaPublications of the relation's namespace, then of each ancestor's).
+func (f *publicationFilter) schemaFlags(rel *xlog.RelationDef) (allowFlags, bool) {
+	if len(f.bySchema) == 0 || rel == nil {
+		return allowFlags{}, false
+	}
+	var out allowFlags
+	found := false
+	for _, sch := range append([]string{rel.Schema}, rel.AncestorSchemas...) {
+		if fl, ok := f.bySchema[strings.ToLower(sch)]; ok {
+			out = unionFlags(out, fl)
+			found = true
+		}
+	}
+	return out, found
 }
 
 // allowFlags is the bitset of publish-* flags that have been
 // observed across the union of subscribed publications. Any one
 // publication granting an action is enough.
 type allowFlags struct {
-	insert, update, delete bool
+	insert, update, delete, truncate bool
+	// gencolsStored: a publication covering the relation has
+	// publish_generated_columns = stored.
+	gencolsStored bool
 }
 
 func (f allowFlags) allowsKind(k xlog.ChangeKind) bool {
@@ -349,6 +919,8 @@ func (f allowFlags) allowsKind(k xlog.ChangeKind) bool {
 		return f.update
 	case xlog.ChangeDelete:
 		return f.delete
+	case xlog.ChangeTruncate:
+		return f.truncate
 	}
 	return false
 }
@@ -364,7 +936,56 @@ func (f *publicationFilter) Allows(rel *xlog.RelationDef, kind xlog.ChangeKind) 
 	if flags, ok := f.byTable[qname]; ok && flags.allowsKind(kind) {
 		return true
 	}
+	if flags, ok := f.schemaFlags(rel); ok && flags.allowsKind(kind) {
+		return true
+	}
+	// A partition of a published partitioned table (publish_via_partition_root
+	// = false: published as itself). M0149-0054b.
+	for _, anc := range rel.AncestorNames {
+		if flags, ok := f.byTable[anc]; ok && flags.allowsKind(kind) {
+			return true
+		}
+	}
 	return false
+}
+
+// ColumnList implements xlog.ColumnListFilter: the union of the subscribed
+// publications' column lists for rel, unless one of them publishes the
+// whole table. PG requires the lists to be identical (pgoutput_column_list_init
+// "cannot use different column lists"); goopg takes their union.
+func (f *publicationFilter) ColumnList(rel *xlog.RelationDef) ([]string, bool) {
+	if rel == nil || f.allTables {
+		return nil, false
+	}
+	q := relQualifiedName(rel)
+	cols, ok := f.colLists[q]
+	if !ok || f.wholeTable[q] {
+		return nil, false
+	}
+	// A schema publication publishes the table whole.
+	if _, bySchema := f.schemaFlags(rel); bySchema {
+		return nil, false
+	}
+	return cols, true
+}
+
+// PublishesStoredGenerated implements xlog.GenColsFilter: a publication
+// that covers rel (FOR ALL TABLES or by name) has publish_generated_columns
+// = stored. PG requires every publication of a table to agree (pgoutput's
+// "cannot use different values of publish_generated_columns"); goopg
+// takes their union.
+func (f *publicationFilter) PublishesStoredGenerated(rel *xlog.RelationDef) bool {
+	if rel == nil {
+		return false
+	}
+	if f.allTablesAllowed.gencolsStored {
+		return true
+	}
+	if f.byTable[relQualifiedName(rel)].gencolsStored {
+		return true
+	}
+	fl, _ := f.schemaFlags(rel)
+	return fl.gencolsStored
 }
 
 // walsenderCatalogDBOidVar resolves the connection's database name to the
@@ -425,6 +1046,12 @@ func resolveConnDBOid(cat catalog.Catalog, dbName string) uint32 {
 // rather than at slot start; v0 follows the lenient path so
 // startup doesn't fail when a publication has been dropped.
 func buildPublicationFilter(ps *catalog.PubSub, names []string, dbOid ...uint32) *publicationFilter {
+	return buildPublicationFilterMissing(ps, names, nil, dbOid...)
+}
+
+// buildPublicationFilterMissing is buildPublicationFilter that reports each
+// name with no publication to missing (when non-nil).
+func buildPublicationFilterMissing(ps *catalog.PubSub, names []string, missing func(name string), dbOid ...uint32) *publicationFilter {
 	out := &publicationFilter{
 		byTable: map[string]allowFlags{},
 	}
@@ -436,22 +1063,146 @@ func buildPublicationFilter(ps *catalog.PubSub, names []string, dbOid ...uint32)
 		// that database, or the empty filter silently drops every change.
 		pub, ok := ps.LookupPublication(name, dbOid...)
 		if !ok {
+			if missing != nil {
+				missing(name)
+			}
 			continue
 		}
+		out.pubs = append(out.pubs, pub)
 		flags := allowFlags{
-			insert: pub.PublishInsert,
-			update: pub.PublishUpdate,
-			delete: pub.PublishDelete,
+			insert:   pub.PublishInsert,
+			update:   pub.PublishUpdate,
+			delete:   pub.PublishDelete,
+			truncate: pub.PublishTruncate,
+
+			gencolsStored: pub.GenColsType() == 's',
 		}
 		if pub.AllTables {
 			out.allTablesAllowed = unionFlags(out.allTablesAllowed, flags)
+			out.allTables = true
+			if pub.PublishViaRoot {
+				// FOR ALL TABLES publishes every partitioned root, so a
+				// partition's change goes out as its topmost ancestor's.
+				// M0149-0061b.
+				out.viaRootAll = true
+			}
 			continue
+		}
+		if pub.PublishViaRoot {
+			for _, q := range pub.Tables {
+				if out.viaRootTables == nil {
+					out.viaRootTables = map[string]bool{}
+				}
+				out.viaRootTables[q] = true
+			}
+			for _, sch := range pub.Schemas {
+				if out.viaRootSchemas == nil {
+					out.viaRootSchemas = map[string]bool{}
+				}
+				out.viaRootSchemas[strings.ToLower(sch)] = true
+			}
+		}
+		for _, sch := range pub.Schemas {
+			if out.bySchema == nil {
+				out.bySchema = map[string]allowFlags{}
+			}
+			k := strings.ToLower(sch)
+			out.bySchema[k] = unionFlags(out.bySchema[k], flags)
 		}
 		for _, qname := range pub.Tables {
 			out.byTable[qname] = unionFlags(out.byTable[qname], flags)
+			if cols, ok := pub.Columns[qname]; ok {
+				if out.colLists == nil {
+					out.colLists = map[string][]string{}
+				}
+				out.colLists[qname] = append(out.colLists[qname], cols...)
+			} else {
+				if out.wholeTable == nil {
+					out.wholeTable = map[string]bool{}
+				}
+				out.wholeTable[qname] = true
+			}
 		}
 	}
 	return out
+}
+
+// livePublicationFilter re-resolves the stream's publication_names whenever
+// the publication registry changes (create, drop, rename, ALTER PUBLICATION
+// … ADD/SET/DROP TABLE, options): pgoutput's publication_invalidation_cb
+// marks its publications invalid and get_rel_sync_entry reloads them BY
+// NAME, so a publication renamed away stops feeding the stream and one
+// renamed into a subscribed name starts. The filter is consulted from the
+// single decoder goroutine. M0149-0043b.
+//
+// The publications are loaded lazily, on the first change consulted after
+// the filter is made or the registry changes — get_rel_sync_entry's
+// `if (!publications_valid) LoadPublications(...)` — and each requested
+// name with no publication logs LoadPublications' WARNING "skipped loading
+// publication". 024_add_drop_pub.pl waits for that warning after SET
+// PUBLICATION names a publication that does not exist yet. M0149-0052a.
+type livePublicationFilter struct {
+	ps     *catalog.PubSub
+	names  []string
+	dbOid  []uint32
+	gen    uint64
+	loaded bool
+	cur    *publicationFilter
+	// cat evaluates the publications' row filters (M0149-0059c).
+	cat catalog.Catalog
+}
+
+// withCatalog sets the catalog the row filters are evaluated against.
+func (f *livePublicationFilter) withCatalog(cat catalog.Catalog) *livePublicationFilter {
+	f.cat = cat
+	return f
+}
+
+// RowFilter implements xlog.RowFilterFilter.
+func (f *livePublicationFilter) RowFilter(rel *xlog.RelationDef, kind xlog.ChangeKind) (xlog.RowFilterEval, bool) {
+	return f.load().RowFilter(rel, kind)
+}
+
+func newLivePublicationFilter(ps *catalog.PubSub, names []string, dbOid ...uint32) *livePublicationFilter {
+	return &livePublicationFilter{ps: ps, names: names, dbOid: dbOid}
+}
+
+// load (re)builds the filter when it has not been loaded yet or the
+// registry generation moved.
+func (f *livePublicationFilter) load() *publicationFilter {
+	if g := f.ps.PublicationGeneration(); !f.loaded || g != f.gen {
+		f.gen, f.loaded = g, true
+		f.cur = buildPublicationFilterMissing(f.ps, f.names, func(name string) {
+			slog.Warn(fmt.Sprintf("skipped loading publication \"%s\"", name),
+				"detail", "The publication does not exist at this point in the WAL.",
+				"hint", "Create the publication if it does not exist.")
+		}, f.dbOid...)
+		f.cur.cat = f.cat
+		if len(f.dbOid) > 0 {
+			f.cur.dbOid = f.dbOid[0]
+		}
+	}
+	return f.cur
+}
+
+// PublishAsAncestor implements xlog.ViaRootFilter.
+func (f *livePublicationFilter) PublishAsAncestor(rel *xlog.RelationDef) (uint32, bool) {
+	return f.load().PublishAsAncestor(rel)
+}
+
+// Allows implements xlog.RelationFilter.
+func (f *livePublicationFilter) Allows(rel *xlog.RelationDef, kind xlog.ChangeKind) bool {
+	return f.load().Allows(rel, kind)
+}
+
+// ColumnList implements xlog.ColumnListFilter.
+func (f *livePublicationFilter) ColumnList(rel *xlog.RelationDef) ([]string, bool) {
+	return f.load().ColumnList(rel)
+}
+
+// PublishesStoredGenerated implements xlog.GenColsFilter.
+func (f *livePublicationFilter) PublishesStoredGenerated(rel *xlog.RelationDef) bool {
+	return f.load().PublishesStoredGenerated(rel)
 }
 
 // unionFlags ORs the publish-flag bitsets — a relation gets the
@@ -460,9 +1211,12 @@ func buildPublicationFilter(ps *catalog.PubSub, names []string, dbOid ...uint32)
 // action" rule.
 func unionFlags(a, b allowFlags) allowFlags {
 	return allowFlags{
-		insert: a.insert || b.insert,
-		update: a.update || b.update,
-		delete: a.delete || b.delete,
+		insert:   a.insert || b.insert,
+		update:   a.update || b.update,
+		delete:   a.delete || b.delete,
+		truncate: a.truncate || b.truncate,
+
+		gencolsStored: a.gencolsStored || b.gencolsStored,
 	}
 }
 

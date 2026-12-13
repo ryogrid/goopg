@@ -53,8 +53,28 @@ const (
 
 // LogicalReceiverConfig parameterises a single subscriber session.
 type LogicalReceiverConfig struct {
+	// OpenStat registers this connection's apply worker in
+	// pg_stat_subscription and returns its handle and a function that
+	// removes it. Run calls it before each connection attempt: PG's worker
+	// exits on any error and is restarted with a new pid. nil: none.
+	// M0149-0081a.
+	OpenStat func() (*xlog.Subscriber, func())
+	// OnApplyError is called once for each failure in the streaming loop,
+	// after the transaction is rolled back (start_apply's PG_CATCH). A
+	// failure to connect or to start streaming is not one, nor are the
+	// publisher's CopyDone and a worker restart. nil: none. M0149-0082a.
+	OnApplyError func()
+
 	// PrimaryAddr is `host:port` of the publisher's listener.
 	PrimaryAddr string
+
+	// Database is the publisher database (the conninfo's dbname), sent as
+	// the startup packet's database parameter; empty lets the server
+	// default it to the user name. M0149-0073b.
+	Database string
+	// Options is the conninfo's options keyword. libpqrcv_connect appends
+	// its own settings to it (handshake). M0149-0080d.
+	Options string
 
 	// User identifies the role on the publisher. Replication
 	// connections still authenticate; v0 ships trust by default.
@@ -78,6 +98,22 @@ type LogicalReceiverConfig struct {
 	// publications" — matches upstream's
 	// `publication_names`-as-empty fallback.
 	Publications []string
+	// Binary asks pgoutput for binary tuple columns (the subscription's
+	// binary option; libpqrcv_startstreaming's "binary 'true'").
+	Binary bool
+	// Origin is the subscription's origin ("none", or "" for "any"),
+	// sent as libpqrcv_startstreaming's "origin" option. M0149-0062a.
+	Origin string
+	// Streaming is the subscription's streaming mode ("off", "on",
+	// "parallel"): anything but off asks the publisher to stream large
+	// in-progress transactions, at proto_version 2 (4 for parallel), as
+	// libpqrcv_startstreaming / ApplyWorkerMain do. M0149-0063b.
+	Streaming string
+	// TwoPhase asks the publisher to decode prepared transactions at their
+	// PREPARE (libpqrcv_startstreaming's "two_phase" 'on', proto_version 3+):
+	// sent on the start that moves the subscription's two_phase from
+	// pending to enabled; afterwards the slot keeps it. M0149-0068b.
+	TwoPhase bool
 
 	// StartLSN is the resume position. 0 maps to the slot's
 	// current `confirmed_flush_lsn`.
@@ -128,6 +164,14 @@ type LogicalReceiverConfig struct {
 // worker's last successfully committed LSN so no row is replayed
 // twice.
 type LogicalReceiver struct {
+	// inStream is true between a STREAM START and its STREAM STOP: change
+	// messages then carry an xid (M0149-0063b). Touched only by the receive
+	// loop.
+	inStream bool
+	// stat is the current worker's pg_stat_subscription handle (OpenStat),
+	// nil without one. Touched only by the receive loop.
+	stat *xlog.Subscriber
+
 	cfg LogicalReceiverConfig
 
 	// applyLSN is updated atomically by the apply pipeline on
@@ -136,6 +180,17 @@ type LogicalReceiver struct {
 	// status frame to advance the publisher slot's
 	// confirmed_flush_lsn.
 	applyLSN atomic.Uint64
+	// lastReceived is LogicalRepApplyLoop's last_received: the highest
+	// position a 'w' frame (its start and the sender's walEnd) or a
+	// 'k' keepalive (walEnd) reported. inXact is set between a
+	// pgoutput Begin and its Commit — get_flush_position's
+	// have_pending_txes. sendStatus reports from both (send_feedback).
+	// lastSent* hold the positions of the last reply, so a keepalive
+	// that moved nothing does not trigger one. M0149-0040a.
+	lastReceived  atomic.Uint64
+	inXact        atomic.Bool
+	lastSentWrite atomic.Uint64
+	lastSentFlush atomic.Uint64
 
 	// mu guards the per-iteration connection state and the
 	// terminal-close flag.
@@ -245,6 +300,13 @@ func (r *LogicalReceiver) connect(ctx context.Context) error {
 		r.closeConn()
 		return err
 	}
+	// libpqrcv_connect's ALWAYS_SECURE_SEARCH_PATH_SQL: the connection also
+	// runs SQL queries, which must not resolve names through a schema
+	// another publisher user can create objects in. M0149-0080d.
+	if _, err := r.queryRows("SELECT pg_catalog.set_config('search_path', '', false);"); err != nil {
+		r.closeConn()
+		return fmt.Errorf("could not clear search path: %w", err)
+	}
 	return nil
 }
 
@@ -332,8 +394,32 @@ func runRemoteReplicationCommand(ctx context.Context, cfg LogicalReceiverConfig,
 // publisher, as CreateSubscription does through walrcv_create_slot with
 // CRS_NOEXPORT_SNAPSHOT: `CREATE_REPLICATION_SLOT "name" LOGICAL pgoutput
 // (SNAPSHOT 'nothing')`.
-func CreateRemoteLogicalSlot(ctx context.Context, cfg LogicalReceiverConfig) error {
-	return runRemoteReplicationCommand(ctx, cfg, fmt.Sprintf(`CREATE_REPLICATION_SLOT %s LOGICAL pgoutput (SNAPSHOT 'nothing')`, quoteSlotIdent(cfg.SlotName)))
+func CreateRemoteLogicalSlot(ctx context.Context, cfg LogicalReceiverConfig, failover ...bool) error {
+	// libpqrcv_create_slot: "( [TWO_PHASE, ] [FAILOVER, ] SNAPSHOT 'nothing' )"
+	// — CreateSubscription passes the subscription's failover option
+	// (walrcv_create_slot). M0149-0072a.
+	opts := ""
+	if len(failover) > 0 && failover[0] {
+		opts = "FAILOVER, "
+	}
+	return runRemoteReplicationCommand(ctx, cfg, fmt.Sprintf(`CREATE_REPLICATION_SLOT %s LOGICAL pgoutput (%sSNAPSHOT 'nothing')`, quoteSlotIdent(cfg.SlotName), opts))
+}
+
+// AlterRemoteSlot changes the subscription slot's two_phase / failover on
+// the publisher, as walrcv_alter_slot does (libpqrcv_alter_slot):
+// `ALTER_REPLICATION_SLOT "name" ( FAILOVER b, TWO_PHASE b )`. M0149-0068b.
+func AlterRemoteSlot(ctx context.Context, cfg LogicalReceiverConfig, twoPhase, failover *bool) error {
+	var opts []string
+	if failover != nil {
+		opts = append(opts, fmt.Sprintf("FAILOVER %t", *failover))
+	}
+	if twoPhase != nil {
+		opts = append(opts, fmt.Sprintf("TWO_PHASE %t", *twoPhase))
+	}
+	if len(opts) == 0 {
+		return nil
+	}
+	return runRemoteReplicationCommand(ctx, cfg, fmt.Sprintf(`ALTER_REPLICATION_SLOT %s ( %s )`, quoteSlotIdent(cfg.SlotName), strings.Join(opts, ", ")))
 }
 
 // DropRemoteSlot drops the subscription's slot on the publisher, as
@@ -405,16 +491,22 @@ func CheckRemotePublications(ctx context.Context, cfg LogicalReceiverConfig, pub
 // ErrorResponse becomes a *RemoteCommandError; transport failures are
 // ErrPublisherConnect-wrapped.
 func (r *LogicalReceiver) queryRows(cmd string) ([][][]byte, error) {
-	if err := r.w.WriteQuery(cmd); err != nil {
+	return queryRowsOn(r.r, r.w, cmd)
+}
+
+// queryRowsOn runs one simple query on an authenticated connection parked
+// at ReadyForQuery and returns its DataRows, or the publisher's error.
+func queryRowsOn(rd *libpq.FrameReader, wr *libpq.FrameWriter, cmd string) ([][][]byte, error) {
+	if err := wr.WriteQuery(cmd); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPublisherConnect, err)
 	}
-	if err := r.w.Flush(); err != nil {
+	if err := wr.Flush(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPublisherConnect, err)
 	}
 	var rows [][][]byte
 	var cmdErr *RemoteCommandError
 	for {
-		f, err := r.r.ReadFrame()
+		f, err := rd.ReadFrame()
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrPublisherConnect, err)
 		}
@@ -499,13 +591,82 @@ func FetchPublicationTables(ctx context.Context, cfg LogicalReceiverConfig, pubs
 		return nil, err
 	}
 	out := make([]PubTable, 0, len(rows))
+	seen := map[[2]string]bool{}
 	for _, row := range rows {
 		if len(row) < 2 || row[0] == nil || row[1] == nil {
 			continue
 		}
-		out = append(out, PubTable{Schema: string(row[0]), Name: string(row[1])})
+		// The DISTINCT keeps (schema, name, attrs): a table seen twice is
+		// published with two different column lists (fetch_table_list's
+		// list_member check).
+		key := [2]string{string(row[0]), string(row[1])}
+		if seen[key] {
+			return nil, &ColumnListConflictError{Schema: key[0], Name: key[1]}
+		}
+		seen[key] = true
+		out = append(out, PubTable{Schema: key[0], Name: key[1]})
 	}
 	return out, nil
+}
+
+// CheckPublicationsOrigin is check_publications_origin's publisher query
+// (subscriptioncmds.c): the publications among pubs that publish a table
+// the publisher itself subscribes to (directly, or through a partition
+// ancestor or descendant) — so copy_data with origin = none might copy
+// data that came from another origin. exclude names (schema, table) pairs
+// the subscriber already has (ALTER SUBSCRIPTION ... REFRESH's
+// subrel_local_oids). The query text is PG's, verbatim. M0149-0062a.
+func CheckPublicationsOrigin(ctx context.Context, cfg LogicalReceiverConfig, pubs []string, exclude [][2]string) ([]string, error) {
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = 10 * time.Second
+	}
+	r := NewLogicalReceiver(cfg)
+	if err := r.connect(ctx); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPublisherConnect, err)
+	}
+	defer r.closeConn()
+	var cmd strings.Builder
+	cmd.WriteString("SELECT DISTINCT P.pubname AS pubname\n" +
+		"FROM pg_publication P,\n" +
+		"     LATERAL pg_get_publication_tables(P.pubname) GPT\n" +
+		"     JOIN pg_subscription_rel PS ON (GPT.relid = PS.srrelid OR" +
+		"     GPT.relid IN (SELECT relid FROM pg_partition_ancestors(PS.srrelid) UNION" +
+		"                   SELECT relid FROM pg_partition_tree(PS.srrelid))),\n" +
+		"     pg_class C JOIN pg_namespace N ON (N.oid = C.relnamespace)\n" +
+		"WHERE C.oid = GPT.relid AND P.pubname IN (")
+	for i, p := range pubs {
+		if i > 0 {
+			cmd.WriteString(", ")
+		}
+		cmd.WriteString(quotePublicationLiteral(p))
+	}
+	cmd.WriteString(")\n")
+	for _, e := range exclude {
+		fmt.Fprintf(&cmd, "AND NOT (N.nspname = '%s' AND C.relname = '%s')\n", e[0], e[1])
+	}
+	rows, err := r.queryRows(cmd.String())
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if len(row) < 1 || row[0] == nil || seen[string(row[0])] {
+			continue
+		}
+		seen[string(row[0])] = true
+		out = append(out, string(row[0]))
+	}
+	return out, nil
+}
+
+// ColumnListConflictError is fetch_table_list's refusal of a table that the
+// subscription's publications publish with different column lists.
+// M0149-0060.
+type ColumnListConflictError struct{ Schema, Name string }
+
+func (e *ColumnListConflictError) Error() string {
+	return fmt.Sprintf("cannot use different column lists for table \"%s.%s\" in different publications", e.Schema, e.Name)
 }
 
 // PublisherConn is an authenticated publisher connection parked at
@@ -547,9 +708,16 @@ func (r *LogicalReceiver) handshake() error {
 	params := map[string]string{
 		"user":        r.cfg.User,
 		"replication": "database",
+		// libpqrcv_connect: the subscription's options first, then the
+		// settings that make the publisher's output unambiguous, which
+		// therefore win.
+		"options": r.cfg.Options + " -c datestyle=ISO -c intervalstyle=postgres -c extra_float_digits=3",
 	}
 	if r.cfg.ApplicationName != "" {
 		params["application_name"] = r.cfg.ApplicationName
+	}
+	if r.cfg.Database != "" {
+		params["database"] = r.cfg.Database
 	}
 	if err := r.w.WriteStartupMessage(params); err != nil {
 		return fmt.Errorf("logicalreceiver: write startup: %w", err)
@@ -582,7 +750,43 @@ func (r *LogicalReceiver) startStreaming() error {
 	if start == 0 {
 		start = r.cfg.StartLSN
 	}
-	cmd := buildStartLogicalReplicationCommand(r.cfg.SlotName, start, r.cfg.ProtoVersion, r.cfg.Publications)
+	proto := r.cfg.ProtoVersion
+	switch r.cfg.Streaming {
+	case "on":
+		if proto < 2 {
+			proto = 2 // LOGICALREP_PROTO_STREAM_VERSION_NUM
+		}
+	case "parallel":
+		if proto < 4 {
+			proto = 4 // LOGICALREP_PROTO_STREAM_PARALLEL_VERSION_NUM
+		}
+	}
+	if r.cfg.TwoPhase && proto < 3 {
+		proto = 3 // LOGICALREP_PROTO_TWOPHASE_VERSION_NUM
+	}
+	// A reconnect receives every partly streamed transaction again from
+	// its first segment.
+	r.inStream = false
+	if r.cfg.Apply != nil {
+		r.cfg.Apply.ResetStreams()
+	}
+	cmd := buildStartLogicalReplicationCommand(r.cfg.SlotName, start, proto, r.cfg.Publications)
+	if r.cfg.Streaming == "on" || r.cfg.Streaming == "parallel" {
+		cmd = strings.TrimSuffix(cmd, ")") + ", \"streaming\" '" + r.cfg.Streaming + "')"
+	}
+	if r.cfg.TwoPhase {
+		cmd = strings.TrimSuffix(cmd, ")") + ", \"two_phase\" 'on')"
+	}
+	if r.cfg.Binary {
+		cmd = strings.TrimSuffix(cmd, ")") + ", \"binary\" 'true')"
+	}
+	// libpqrcv_startstreaming sends origin to a server >= 16 (both a
+	// PG 18 publisher and goopg's walsender parse it). M0149-0062a.
+	origin := "any"
+	if r.cfg.Origin != "" {
+		origin = r.cfg.Origin
+	}
+	cmd = strings.TrimSuffix(cmd, ")") + ", origin '" + origin + "')"
 	if err := r.w.WriteQuery(cmd); err != nil {
 		return fmt.Errorf("logicalreceiver: write START_REPLICATION: %w", err)
 	}
@@ -629,6 +833,11 @@ func (r *LogicalReceiver) Run(ctx context.Context) error {
 		preDialed := r.conn != nil && !r.closed
 		r.mu.Unlock()
 
+		closeStat := func() {}
+		if r.cfg.OpenStat != nil {
+			r.stat, closeStat = r.cfg.OpenStat()
+		}
+
 		var iterErr error
 		if preDialed {
 			iterErr = r.streamFrames(ctx)
@@ -640,9 +849,15 @@ func (r *LogicalReceiver) Run(ctx context.Context) error {
 		// half-applied transaction. The apply worker survives.
 		r.closeConn()
 		r.cfg.Apply.SafeRollback()
+		r.stat = nil
+		closeStat()
 
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		var ae *applyLoopError
+		if errors.As(iterErr, &ae) && r.cfg.OnApplyError != nil {
+			r.cfg.OnApplyError()
 		}
 		if errors.Is(iterErr, errLogicalReceiverClosed) {
 			return nil
@@ -682,11 +897,31 @@ func (r *LogicalReceiver) runOnce(ctx context.Context) error {
 	return r.streamFrames(ctx)
 }
 
+// applyLoopError marks an error raised inside LogicalRepApplyLoop, which
+// start_apply counts. M0149-0082a.
+type applyLoopError struct{ err error }
+
+func (e *applyLoopError) Error() string { return e.err.Error() }
+func (e *applyLoopError) Unwrap() error { return e.err }
+
+// streamFrames runs the streaming loop. It returns io.EOF itself only when the
+// publisher ended the stream with CopyDone. A walsender shutdown and a
+// connection that just closed are errors, as in PG. They still match io.EOF,
+// so Run reconnects at once.
+func (r *LogicalReceiver) streamFrames(ctx context.Context) error {
+	err := r.streamLoop(ctx)
+	if err == nil || err == io.EOF || ctx.Err() != nil ||
+		errors.Is(err, errLogicalReceiverClosed) || executor.IsApplyWorkerRestart(err) {
+		return err
+	}
+	return &applyLoopError{err}
+}
+
 // streamFrames is the inner receive loop: read frames from r.r
 // until ctx is cancelled or the link breaks. Pulled out of Run so
 // the pre-dialed (DialLogicalReceiver) and reconnect-loop paths
 // share the same frame-handling logic.
-func (r *LogicalReceiver) streamFrames(ctx context.Context) error {
+func (r *LogicalReceiver) streamLoop(ctx context.Context) error {
 	// Snapshot the per-iteration reader under the mutex so the
 	// reader goroutine doesn't race with closeConn() / Close()
 	// which both nil out r.r and r.w. The reader still observes
@@ -732,19 +967,19 @@ func (r *LogicalReceiver) streamFrames(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case err := <-errCh:
-			if errors.Is(err, io.EOF) {
-				return io.EOF
-			}
-			return err
 		case f, ok := <-frames:
 			if !ok {
-				return io.EOF
+				// The reader closes frames after its error, so every frame
+				// received before the error is handled first: one of them
+				// may end the stream cleanly. M0149-0082a.
+				select {
+				case err := <-errCh:
+					return fmt.Errorf("could not receive data from WAL stream: %w", err)
+				default:
+					return ctx.Err()
+				}
 			}
 			if err := r.handleFrame(f); err != nil {
-				if errors.Is(err, io.EOF) {
-					return io.EOF
-				}
 				return err
 			}
 		case <-statusTicker.C:
@@ -761,6 +996,13 @@ func (r *LogicalReceiver) handleFrame(f libpq.Frame) error {
 		return r.handleCopyData(f.Payload)
 	case libpq.MsgCopyDone:
 		return io.EOF
+	case libpq.MsgCommandComplete:
+		// A walsender that is shutting down sends only CommandComplete
+		// (WalSndDone), which ends the copy. PG logs "data stream from
+		// publisher has ended", then walrcv_endstreaming fails, still inside
+		// the apply loop, so start_apply counts an error. Seen with a PG 18.3
+		// publisher and subscriber. M0149-0082a.
+		return fmt.Errorf("could not send end-of-streaming message to primary: no COPY in progress: %w", io.EOF)
 	case libpq.MsgErrorResponse:
 		return fmt.Errorf("logicalreceiver: server error mid-stream: %s",
 			summariseErrorResponse(f.Payload))
@@ -776,15 +1018,35 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 	switch kind {
 	case libpq.ReplMsgWALData:
 		m := parsed.(*libpq.WALDataMessage)
+		r.noteReceived(m.StartLSN)
+		r.noteReceived(m.EndLSN)
+		if r.stat != nil {
+			r.stat.UpdateStats(r.lastReceived.Load(), m.SendTime, false)
+		}
 		if len(m.WALBytes) == 0 {
 			return nil
 		}
 		// Each 'w' payload carries one pgoutput message in
 		// logical mode. Hand the bytes to the decoder, then
 		// dispatch through the apply worker.
-		decoded, err := xlog.DecodeMessage(m.WALBytes)
+		// Stream segments (protocol >= 2): inside one, change messages carry
+		// their xid after the kind byte; stream aborts carry abort_lsn /
+		// abort_time under streaming = parallel. M0149-0063b.
+		decoded, err := xlog.DecodeMessageInStream(m.WALBytes, r.inStream, r.cfg.Streaming == "parallel")
 		if err != nil {
 			return fmt.Errorf("logicalreceiver: pgoutput decode: %w", err)
+		}
+		switch decoded.Kind {
+		case 'S':
+			r.inStream = true
+		case 'E':
+			r.inStream = false
+		}
+		switch decoded.Kind {
+		case 'B':
+			r.inXact.Store(true)
+		case 'C':
+			defer r.inXact.Store(false)
 		}
 		commitLSN, err := r.cfg.Apply.ApplyMessage(decoded)
 		if err != nil {
@@ -823,19 +1085,84 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 		}
 	case libpq.ReplMsgKeepalive:
 		ka := parsed.(*libpq.KeepaliveMessage)
-		if ka.ReplyRequested {
+		r.noteReceived(ka.WALEnd)
+		if r.stat != nil {
+			r.stat.UpdateStats(r.lastReceived.Load(), ka.SendTime, true)
+		}
+		// LogicalRepApplyLoop re-reads the subscription between
+		// transactions (maybe_reread_subscription): a lost owner
+		// superuser restarts the worker even while idle. M0149-0057a.
+		if !r.inXact.Load() {
+			if err := r.cfg.Apply.CheckSubscription(); err != nil {
+				return fmt.Errorf("logicalreceiver: %w", err)
+			}
+			// process_syncing_tables(last_received) on an idle stream:
+			// a synced rel becomes READY once the stream passes its sync
+			// LSN even when no further commit arrives. M0149-0061b.
+			r.cfg.Apply.PromoteSyncedRels(ka.WALEnd)
+		}
+		// send_feedback(last_received, reply_requested, false): a
+		// requested reply is forced; otherwise one goes out only when
+		// the reported positions moved.
+		if ka.ReplyRequested || r.statusMoved() {
 			return r.sendStatus()
 		}
 	}
 	return nil
 }
 
-func (r *LogicalReceiver) sendStatus() error {
+// noteReceived raises lastReceived to lsn.
+func (r *LogicalReceiver) noteReceived(lsn uint64) {
+	for {
+		cur := r.lastReceived.Load()
+		if lsn <= cur || r.lastReceived.CompareAndSwap(cur, lsn) {
+			return
+		}
+	}
+}
+
+// feedbackPositions is send_feedback's position choice (worker.c):
+// write is the last received position; flush and apply are the last
+// applied commit while a transaction is in progress
+// (have_pending_txes), and the last received position otherwise —
+// everything received has then been applied, so an idle subscriber
+// confirms up to the publisher's keepalive walEnd. goopg applies each
+// commit before reading the next frame, so the applied commit is also
+// its flushed position. No position goes backwards.
+func (r *LogicalReceiver) feedbackPositions() (write, flush uint64) {
 	apply := r.applyLSN.Load()
-	// Report flush_lsn = applyLSN so the publisher's SyncRep wait
-	// queue (M0102-0005 primitive, wired in M0103-0005) can
-	// release waiters once the subscriber confirms apply.
-	frame := libpq.EncodeStandbyStatusUpdate(apply, apply, apply, time.Now().UTC(), false)
+	write = r.lastReceived.Load()
+	if write < apply {
+		write = apply
+	}
+	flush = apply
+	if !r.inXact.Load() {
+		flush = write
+	}
+	if w := r.lastSentWrite.Load(); write < w {
+		write = w
+	}
+	if f := r.lastSentFlush.Load(); flush < f {
+		flush = f
+	}
+	return write, flush
+}
+
+// statusMoved reports whether a reply now would carry new positions.
+func (r *LogicalReceiver) statusMoved() bool {
+	write, flush := r.feedbackPositions()
+	return write != r.lastSentWrite.Load() || flush != r.lastSentFlush.Load()
+}
+
+func (r *LogicalReceiver) sendStatus() error {
+	// 'r' carries write = last received, flush and apply = the
+	// confirmed position (send_feedback). flush_lsn drives the
+	// publisher's SyncRep wait queue (M0102-0005 / M0103-0005) and the
+	// slot's confirmed_flush_lsn. M0149-0040a.
+	write, flush := r.feedbackPositions()
+	r.lastSentWrite.Store(write)
+	r.lastSentFlush.Store(flush)
+	frame := libpq.EncodeStandbyStatusUpdate(write, flush, flush, time.Now().UTC(), false)
 	r.mu.Lock()
 	w := r.w
 	r.mu.Unlock()
@@ -927,8 +1254,10 @@ func isPermanent(err error) bool {
 	}
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "replication slot is active"):
-		// 55006: the publisher's walsender from a just-dead connection
+	case strings.Contains(msg, "START_REPLICATION rejected: 55006:"):
+		// object_in_use ("replication slot ... is active for PID ..."),
+		// matched by its SQLSTATE because the text can be translated: the
+		// publisher's walsender from a just-dead connection
 		// can still hold the slot for a moment — exactly the state an
 		// eager worker restart (ALTER SUBSCRIPTION ... refresh) meets.
 		// Transient: the loop retries with backoff and acquires the

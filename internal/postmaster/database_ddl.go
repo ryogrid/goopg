@@ -75,10 +75,12 @@ import (
 // sqlstate.SystemError via databaseDDLErrorSQLState, matching an
 // internal-error rather than a user-facing PG error condition.
 type databaseDDLError struct {
-	code  errcodes.Code
-	msg   string
-	hint  string
-	fatal bool // ereport(FATAL): the session ends after the error (M0149-0005)
+	code errcodes.Code
+	msg  string
+	hint string
+	// detail is the errdetail line, when the error has one (M0149-0035a).
+	detail string
+	fatal  bool // ereport(FATAL): the session ends after the error (M0149-0005)
 }
 
 func (e *databaseDDLError) Error() string { return e.msg }
@@ -615,6 +617,61 @@ func createDatabaseTemplateName(sql string) string {
 	return m[2]
 }
 
+// createDatabaseStrategyRe / createDatabaseTablespaceRe match the
+// `STRATEGY [=] <name>` and `TABLESPACE [=] <name>` options (gram.y's
+// createdb_opt_item) in a CREATE DATABASE statement's trailing option list,
+// like createDatabaseTemplateRe. M0149-0030b.
+var (
+	createDatabaseStrategyRe   = regexp.MustCompile(`(?i)\bstrategy\s*=?\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z_][A-Za-z0-9_$]*))`)
+	createDatabaseTablespaceRe = regexp.MustCompile(`(?i)\btablespace\s*=?\s*(?:"([^"]*)"|([A-Za-z_][A-Za-z0-9_$]*))`)
+)
+
+// createDatabaseOptionValue returns the value re captures in a CREATE
+// DATABASE statement's options (after the new database's name), and whether
+// the option is present. A bare identifier is folded to lower case.
+func createDatabaseOptionValue(sql string, re *regexp.Regexp) (string, bool) {
+	s := strings.TrimSpace(sql)
+	for strings.HasSuffix(s, ";") {
+		s = strings.TrimSpace(strings.TrimSuffix(s, ";"))
+	}
+	if !strings.HasPrefix(strings.ToLower(s), "create database ") {
+		return "", false
+	}
+	rest := s[len("create database "):]
+	_, end := extractFirstIdentifierSpan(rest)
+	m := re.FindStringSubmatch(rest[end:])
+	if m == nil {
+		return "", false
+	}
+	for i := 1; i < len(m)-1; i++ {
+		if m[i] != "" {
+			return m[i], true
+		}
+	}
+	return strings.ToLower(m[len(m)-1]), true
+}
+
+// createDatabaseFileCopy validates the STRATEGY option as createdb does
+// (dbcommands.c: "wal_log" or "file_copy", case-insensitive, WAL_LOG by
+// default) and reports whether FILE_COPY was asked for.
+func createDatabaseFileCopy(sql string) (bool, error) {
+	v, ok := createDatabaseOptionValue(sql, createDatabaseStrategyRe)
+	if !ok {
+		return false, nil
+	}
+	switch strings.ToLower(v) {
+	case "wal_log":
+		return false, nil
+	case "file_copy":
+		return true, nil
+	}
+	return false, &databaseDDLError{
+		code: errcodes.InvalidParameterValue,
+		msg:  fmt.Sprintf("invalid create database strategy %q", v),
+		hint: `Valid strategies are "wal_log" and "file_copy".`,
+	}
+}
+
 // createDatabaseEncodingRe matches the `ENCODING [=] <name>` option
 // (gram.y's createdb_opt_item ENCODING case) within a CREATE DATABASE
 // statement's trailing option list. Applied only to the substring AFTER the
@@ -695,6 +752,9 @@ func extractFirstIdentifierSpan(s string) (name string, end int) {
 // for a CREATE/DROP/ALTER(SET/RESET) DATABASE statement. Mirrors
 // upstream's tag.
 func databaseDDLCommandTag(sql string) string {
+	if _, _, ok := parseAlterDatabaseTablespace(sql); ok {
+		return "ALTER DATABASE"
+	}
 	if _, ok := parseAlterDatabaseConfig(sql); ok {
 		return "ALTER DATABASE"
 	}
@@ -912,6 +972,21 @@ func (s *Server) createDatabasePhysicalDirectory(oid uint32) error {
 	return initdb.CreatePerDatabaseScaffolding(dataDir, oid)
 }
 
+// createDatabaseByFileCopy is CreateDatabaseUsingFileCopy's copy step for the
+// default tablespace: a checkpoint first, so every dirty buffer of the template
+// is on disk, then copydir base/<srcDB> → base/<oid>. M0149-0030b.
+//
+// dstSpc places the copy (GetDatabasePath(oid, dstSpc)): a database created
+// WITH TABLESPACE lives in pg_tblspc/<spc>/<version>/<oid>. M0149-0030a.
+func (s *Server) createDatabaseByFileCopy(oid, srcDB, srcSpc, dstSpc uint32) error {
+	if s.cfg.Checkpointer != nil {
+		if err := s.cfg.Checkpointer.CheckpointNow(); err != nil {
+			return err
+		}
+	}
+	return initdb.CopyDatabaseDirectory(s.cfg.Pool.Manager().DataDir(), srcDB, srcSpc, oid, dstSpc)
+}
+
 // registerSystemCatalogsForNewDB registers pg_type/pg_attribute (M0143-0002e,
 // read side of the per-database type-catalog fix,
 // docs/design/0100-0149/m0143-0002d-per-database-type-catalog.md) into the
@@ -1018,6 +1093,36 @@ func (s *Server) walLogNewDatabaseCatalogFPIs(dbOid uint32) {
 			continue // non-relfile (pg_filenode.map, PG_VERSION) or a user table
 		}
 		s.walLogRelfileFPIs(dbOid, uint32(relOid))
+	}
+}
+
+// activeLogicalSlotsInDB counts the logical slots of database dbOid that
+// a backend holds (ReplicationSlotsCountDBSlots' nactive).
+func (s *Server) activeLogicalSlotsInDB(dbOid uint32) int {
+	if s.cfg.Slots == nil || dbOid == 0 {
+		return 0
+	}
+	n := 0
+	for _, sl := range s.cfg.Slots.List() {
+		if sl.Kind == xlog.SlotLogical && sl.DatabaseOID == dbOid && sl.Active() {
+			n++
+		}
+	}
+	return n
+}
+
+// dropLogicalSlotsInDB is ReplicationSlotsDropDBSlots: every logical slot
+// created in database dbOid is dropped with it.
+func (s *Server) dropLogicalSlotsInDB(dbOid uint32) {
+	if s.cfg.Slots == nil || dbOid == 0 {
+		return
+	}
+	for _, sl := range s.cfg.Slots.List() {
+		if sl.Kind == xlog.SlotLogical && sl.DatabaseOID == dbOid {
+			if err := s.cfg.Slots.Drop(sl.Name); err != nil && s.cfg.Logger != nil {
+				s.cfg.Logger.Warn("dropping a logical slot of a dropped database failed", "slot", sl.Name, "err", err)
+			}
+		}
 	}
 }
 
@@ -1443,9 +1548,9 @@ func (s *Server) syncCopiedTableCatalogHeap(newOid uint32, tbl *catalog.Table) e
 // real PG18 standby replays the XLOG_HEAP_INSERT; goopg's own pg_database is
 // still served from the registry VirtualRows. A nil Pool/TxnMgr (test/embedded)
 // is a no-op, matching syncCopiedTableCatalogHeap.
-func (s *Server) syncPgDatabaseHeapRow(newOid uint32, name string, owner, templateOid uint32, encodingOverride int32) error {
+func (s *Server) syncPgDatabaseHeapRow(newOid uint32, name string, owner, templateOid uint32, encodingOverride int32, tablespace uint32) error {
 	return s.runPgDatabaseHeapTxn(func(ectx *executor.Context) error {
-		return executor.SyncPgDatabaseCatalogRow(ectx, newOid, name, owner, templateOid, encodingOverride)
+		return executor.SyncPgDatabaseCatalogRow(ectx, newOid, name, owner, templateOid, encodingOverride, tablespace)
 	})
 }
 
@@ -1453,6 +1558,9 @@ func (s *Server) syncPgDatabaseHeapRow(newOid uint32, name string, owner, templa
 // (DROP DATABASE, B4.6 Stage 1) from its own short-lived transaction.
 func (s *Server) deletePgDatabaseHeapRow(oid uint32) error {
 	return s.runPgDatabaseHeapTxn(func(ectx *executor.Context) error {
+		// dropdb → pgstat_drop_database: the commit record names the
+		// database's stats entry. M0149-0032b.
+		executor.NoteDatabaseStatsDrop(ectx, oid)
 		return executor.DeletePgDatabaseCatalogRow(ectx, oid)
 	})
 }
@@ -1579,8 +1687,8 @@ func (s *Server) actingRoleIsSuperuser(actingRole string) bool {
 // single-live-database-storage scope (see the package doc comment above).
 //
 // actingRole is the session's current effective role (connTx.NonSuperuserRole,
-// or "" for the bootstrap superuser — the same convention tryRecordTableGrant
-// uses, see grant_ddl.go): CREATE DATABASE records it as the new database's
+// or "" for the bootstrap superuser — the same convention aclApplyGrant
+// uses, see Context.ActingRole): CREATE DATABASE records it as the new database's
 // datdba, and DROP DATABASE requires it to either own the target database or
 // be a superuser (mirrors dbcommands.c dropdb()'s object_ownercheck call).
 func (s *Server) tryHandleDatabaseDDL(sql string, liveDBName string, actingRole string, resolveCurrent currentGUCResolver) (bool, string, error) {
@@ -1590,8 +1698,17 @@ func (s *Server) tryHandleDatabaseDDL(sql string, liveDBName string, actingRole 
 // tryHandleDatabaseDDLWith is tryHandleDatabaseDDL with the calling
 // session's statement context and lock identity (st may be nil).
 func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBName string, actingRole string, resolveCurrent currentGUCResolver) (bool, string, error) {
+	// CREATE / ALTER / DROP DATABASE are not read-only commands
+	// (ClassifyUtilityCommandAsReadOnly): a standby refuses them.
+	// M0149-0009a.
+	if tag := databaseDDLCommandTag(sql); tag != "" && s.cfg.IsStandby != nil && s.cfg.IsStandby() {
+		return true, "", &databaseDDLError{code: errcodes.ReadOnlySQLTransaction, msg: "cannot execute " + tag + " in a read-only transaction"}
+	}
 	if err := s.refuseAlterInvalidDatabase(sql); err != nil {
 		return true, "", err
+	}
+	if db, spc, ok := parseAlterDatabaseTablespace(sql); ok {
+		return true, "", s.alterDatabaseSetTablespace(db, spc, liveDBName, actingRole)
 	}
 	if op, ok := parseAlterDatabaseConfig(sql); ok {
 		return s.applyAlterDatabaseConfig(op, liveDBName, resolveCurrent)
@@ -1638,6 +1755,52 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 				}
 			}
 		}
+		// createdb resolves the TABLESPACE option (get_tablespace_oid, 42704
+		// for an unknown name) and validates STRATEGY before it copies
+		// anything. dstSpc is dst_deftablespace: the FILE_COPY path places
+		// the database there (M0149-0030a); the WAL_LOG-style build still
+		// lays it out under pg_default (ledgered).
+		dstSpc := catalog.DefaultTablespaceOID
+		if spc, ok := createDatabaseOptionValue(sql, createDatabaseTablespaceRe); ok && !strings.EqualFold(spc, "pg_default") {
+			if lk, isLk := s.cfg.Catalog.(interface {
+				LookupTablespaceOID(string) (uint32, bool)
+			}); isLk {
+				spcOid, found := lk.LookupTablespaceOID(spc)
+				if !found {
+					return true, "", &databaseDDLError{
+						code: errcodes.UndefinedObject,
+						msg:  fmt.Sprintf("tablespace %q does not exist", spc),
+					}
+				}
+				// createdb: "pg_global cannot be used as default tablespace".
+				if spcOid == catalog.GlobalTablespaceOID {
+					return true, "", &databaseDDLError{
+						code: errcodes.InvalidParameterValue,
+						msg:  "pg_global cannot be used as default tablespace",
+					}
+				}
+				dstSpc = spcOid
+			}
+		}
+		fileCopy, err := createDatabaseFileCopy(sql)
+		if err != nil {
+			return true, "", err
+		}
+		// STRATEGY=FILE_COPY copies the template's directory as
+		// CreateDatabaseUsingFileCopy does. Taken when the template holds no
+		// user relations or schemas (srcOid == 0 from
+		// resolveCreateDatabaseTemplate): its files are then the whole
+		// database, and the catalog needs only the system-catalog
+		// registration every new database gets. A template with user objects
+		// keeps the WAL_LOG-style build (ledgered). M0149-0030b.
+		fileCopySrc := uint32(0)
+		if fileCopy && srcOid == 0 && s.cfg.Pool != nil && s.cfg.Pool.Manager().DataDir() != "" {
+			if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+				if t := im.DatabaseOid(templateName); t != 0 && len(im.UserSchemasInDB(t)) == 0 {
+					fileCopySrc = t
+				}
+			}
+		}
 		if len(tmplTables) > 0 || len(tmplSequences) > 0 || len(tmplViews) > 0 || len(tmplMatViews) > 0 {
 			// PG: dbcommands.c createdb(), CountOtherDBBackends(src_dboid)
 			// (ERRCODE_OBJECT_IN_USE) — real PostgreSQL refuses to copy a
@@ -1681,7 +1844,22 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// physical artifact must exist before the operation that commits to
 		// it). A failure here rolls back the catalog allocation exactly like
 		// a WAL-append failure does below.
-		if err := s.createDatabasePhysicalDirectory(oid); err != nil {
+		if fileCopySrc == 0 {
+			dstSpc = catalog.DefaultTablespaceOID
+		}
+		srcSpc := storage.DatabaseTablespace(fileCopySrc)
+		if fileCopySrc != 0 {
+			// MyDatabaseTableSpace of the new database: relations with
+			// reltablespace 0 resolve into dstSpc from here on (and the
+			// rollback below removes the right directory).
+			storage.SetDatabaseTablespace(oid, dstSpc)
+			if err := s.createDatabaseByFileCopy(oid, fileCopySrc, srcSpc, dstSpc); err != nil {
+				_ = cat.DropDatabase(name)
+				s.removeDatabasePhysicalDirectory(oid)
+				storage.SetDatabaseTablespace(oid, 0)
+				return true, "", err
+			}
+		} else if err := s.createDatabasePhysicalDirectory(oid); err != nil {
 			_ = cat.DropDatabase(name)
 			return true, "", err
 		}
@@ -1704,12 +1882,26 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// catalog INSERTs below, so on a standby the pristine catalog pages come
 		// first and the user rows append on top. Best-effort stream parity (the
 		// files already exist locally via the image copy above).
-		if s.cfg.WAL != nil {
+		if fileCopySrc != 0 {
+			// The copied directory is the whole database: PG logs one
+			// CREATE_FILE_COPY per tablespace and no catalog images or relmap
+			// record, then checkpoints so replay never needs the copy's WAL.
+			if s.cfg.WAL != nil {
+				if rec, encErr := xlog.EncodeDbaseCreateFileCopyPG(oid, dstSpc, fileCopySrc, srcSpc, 0); encErr == nil {
+					_, _, _ = s.cfg.WAL.Append(rec)
+				}
+			}
+			if s.cfg.Checkpointer != nil {
+				_ = s.cfg.Checkpointer.CheckpointNow()
+			}
+		} else if s.cfg.WAL != nil {
 			if rec, encErr := xlog.EncodeDbaseCreateWalLogPG(oid, catalog.DefaultTablespaceOID, 0); encErr == nil {
 				_, _, _ = s.cfg.WAL.Append(rec)
 			}
 		}
-		s.walLogNewDatabaseCatalogFPIs(oid)
+		if fileCopySrc == 0 {
+			s.walLogNewDatabaseCatalogFPIs(oid)
+		}
 		// B0.4: journal the new database's pg_filenode.map as a real
 		// XLOG_RELMAP_UPDATE record (upstream WAL_LOG createdb's
 		// RelationMapCopy analog) so the map is reconstructible from WAL —
@@ -1717,7 +1909,9 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// record. Best-effort: the FILE already exists via the image copy
 		// (FILE_COPY semantics), so a WAL-less/embedded setup loses only the
 		// stream-parity record, not the file.
-		s.walLogRelmapForNewDatabase(oid)
+		if fileCopySrc == 0 {
+			s.walLogRelmapForNewDatabase(oid)
+		}
 		// pg_namespace is per-database: the new database starts with the
 		// template's user schemas (createdb copies the template's catalogs),
 		// journalled as rows of its own pg_namespace heap the way CREATE
@@ -1804,7 +1998,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		}
 		// The template's pg_database ROW oid, not its namespace oid: they
 		// differ for template1 (catalog.PgDatabaseRowOid).
-		if err := s.syncPgDatabaseHeapRow(oid, name, owner, catalog.PgDatabaseRowOid(cloneTemplateOid), dbEncodingID); err != nil && s.cfg.Logger != nil {
+		if err := s.syncPgDatabaseHeapRow(oid, name, owner, catalog.PgDatabaseRowOid(cloneTemplateOid), dbEncodingID, storage.DatabaseTablespace(oid)); err != nil && s.cfg.Logger != nil {
 			s.cfg.Logger.Warn("pg_database heap row sync failed", "database", name, "err", err)
 		}
 		// The RM_DBASE XLOG_DBASE_CREATE_WAL_LOG record + the template0 catalog
@@ -1866,6 +2060,19 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 				msg:  "cannot drop the currently open database",
 			}
 		}
+		// dropdb: ReplicationSlotsCountDBSlots — an active logical slot of
+		// the database refuses the drop. M0149-0035a.
+		if n := s.activeLogicalSlotsInDB(cat.DatabaseOid(name)); n > 0 {
+			detail := "There is 1 active slot."
+			if n > 1 {
+				detail = fmt.Sprintf("There are %d active slots.", n)
+			}
+			return true, "", &databaseDDLError{
+				code:   errcodes.ObjectInUse,
+				msg:    fmt.Sprintf("database \"%s\" is used by an active logical replication slot", name),
+				detail: detail,
+			}
+		}
 		// PG: dropdb(), "Attempt to terminate all existing connections to
 		// the target database if the user has requested to do so"
 		// (dbcommands.c, `if (force) TerminateOtherDBBackends(db_id)`). Only
@@ -1922,10 +2129,11 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		if s.cfg.WAL != nil {
 			// B4.6 Stage 3: journal a real RM_DBASE XLOG_DBASE_DROP record
 			// (removes base/<oid> on a standby) instead of the retired goopg-
-			// private RecordKindDropDatabase(19). goopg databases live in the
-			// default tablespace, so the record carries [1663]. The pg_database
-			// heap row is stamped deleted just below.
-			rec, encErr := xlog.EncodeDbaseDropPG(droppedOid, []uint32{catalog.DefaultTablespaceOID}, 0)
+			// private RecordKindDropDatabase(19). remove_dbtablespaces lists
+			// the tablespace the database lives in (dattablespace,
+			// M0149-0030a). The pg_database heap row is stamped deleted just
+			// below.
+			rec, encErr := xlog.EncodeDbaseDropPG(droppedOid, []uint32{storage.DatabaseTablespace(droppedOid)}, 0)
 			if encErr == nil {
 				if _, _, werr := s.cfg.WAL.Append(rec); werr != nil {
 					// Re-create the catalog entry (with its original owner) so
@@ -1953,6 +2161,10 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// once nothing can roll the operation back anymore). A nil Pool/
 		// empty DataDir is a silent no-op, same as the CREATE-side helper.
 		s.removeDatabasePhysicalDirectory(droppedOid)
+		storage.SetDatabaseTablespace(droppedOid, 0)
+		// ReplicationSlotsDropDBSlots: the database's logical slots go
+		// with it. M0149-0035a.
+		s.dropLogicalSlotsInDB(droppedOid)
 		return true, "", nil
 	}
 	return false, "", nil
@@ -2020,12 +2232,19 @@ func (s *Server) handleDatabaseDDLBypass(st *ddlCallState, sql, liveDBName, acti
 		return false, nil
 	}
 	if herr != nil {
-		if de, ok := herr.(*databaseDDLError); ok && (de.fatal || de.hint != "") {
+		if de, ok := herr.(*databaseDDLError); ok && (de.fatal || de.hint != "" || de.detail != "") {
 			if de.fatal {
 				s.writeFatalHint(w, de.code, de.msg, de.hint)
 				return true, errDatabaseDDLFatal
 			}
-			return true, s.writeQueryError(w, de.code, de.msg, libpq.ErrorField{Code: libpq.FieldHint, Value: de.hint})
+			var fields []libpq.ErrorField
+			if de.detail != "" {
+				fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: de.detail})
+			}
+			if de.hint != "" {
+				fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: de.hint})
+			}
+			return true, s.writeQueryError(w, de.code, de.msg, fields...)
 		}
 		return true, s.writeQueryError(w, databaseDDLErrorSQLState(herr), herr.Error())
 	}

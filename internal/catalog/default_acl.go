@@ -1,6 +1,8 @@
 package catalog
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -302,6 +304,33 @@ func (c *InMemory) DefaultACLEntries() []DefaultACLEntry {
 	return out
 }
 
+// SnapshotColumnACL is SnapshotACLEntry for pg_attribute.attacl.
+// M0146-0161a.
+func (c *InMemory) SnapshotColumnACL(relOID uint32, attNum int16) func() {
+	key := attrACLKey{relOID: relOID, attNum: attNum}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	acls := map[string]map[string]bool{}
+	for role, privs := range c.attrACLs[key] {
+		acls[role] = maps.Clone(privs)
+	}
+	order := slices.Clone(c.attrACLOrder[key])
+	grantors := maps.Clone(c.attrACLGrantor[key])
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.attrACLs, key)
+		delete(c.attrACLOrder, key)
+		delete(c.attrACLGrantor, key)
+		if len(acls) > 0 {
+			c.attrACLs[key], c.attrACLOrder[key] = acls, order
+		}
+		if len(grantors) > 0 {
+			c.attrACLGrantor[key] = grantors
+		}
+	}
+}
+
 // SnapshotACLEntry captures every per-OID ACL map entry for aclOID (the
 // privileges, their order, grantors and the owner-revoked / emptied flags)
 // and returns a function that puts them back. ALTER DEFAULT PRIVILEGES
@@ -327,6 +356,7 @@ func (c *InMemory) SnapshotACLEntry(aclOID uint32) func() {
 			grantor[k] = v
 		}
 	}
+	items, hasItems := c.aclItems[aclOID]
 	order, hasOrder := c.tableACLOrder[aclOID]
 	order = append([]string(nil), order...)
 	emptied, hasEmptied := c.relACLEmptied[aclOID]
@@ -344,6 +374,11 @@ func (c *InMemory) SnapshotACLEntry(aclOID uint32) func() {
 			c.tableACLGrantor[aclOID] = grantor
 		} else {
 			delete(c.tableACLGrantor, aclOID)
+		}
+		if hasItems {
+			c.aclItems[aclOID] = items
+		} else {
+			delete(c.aclItems, aclOID)
 		}
 		if hasOrder {
 			c.tableACLOrder[aclOID] = order
