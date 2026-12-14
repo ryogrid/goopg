@@ -18,8 +18,8 @@
   -0040 (S2); owner action M0146-0162c. Most urgent: -0033 (triggers lost at a
   restart), -0040 (a renamed column with a CHECK breaks INSERT), -0037, -0015.
 - Nightly: both AI-20261214 items have open tasks.
-- Host: at 13:35 the user slice hit its process limit (84713) while the dyigo
-  session ran its tests; every fork failed for some minutes. A testport run with
+- Host: at 13:35 the user slice hit its process limit (about 32000 then, 84713
+  now); the claude-diygo screen session held 31682 of them, this one 1062 at most; every fork failed for some minutes. A testport run with
   0.00s failures means that, not a regression.
 - Top-residual: n/a. Skip-rationale: n/a (item 0 selected).
 - Gates run: see the commit message of M0149-0001h1a25.
