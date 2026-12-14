@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/goopg/goopg/internal/access/common/pglz"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -451,6 +452,21 @@ func BTreeTupleGetHeapTID(raw []byte) (storage.ItemPointer, bool) {
 	return PGIndexTupleTID(raw), true
 }
 
+// IndexRowSizeError reports an index row that is too large for a btree page
+// (_bt_check_third_page) or, with Form set, for an index tuple at all
+// (index_form_tuple). PG raises both with ERRCODE_PROGRAM_LIMIT_EXCEEDED.
+type IndexRowSizeError struct {
+	Size, Max int
+	Form      bool
+}
+
+func (e *IndexRowSizeError) Error() string {
+	if e.Form {
+		return fmt.Sprintf("index row requires %d bytes, maximum size is %d", e.Size, e.Max)
+	}
+	return fmt.Sprintf("index row size %d exceeds btree version 4 maximum %d", e.Size, e.Max)
+}
+
 // CheckPGBTItemSize is _bt_check_third_page's criterion
 // (postgres/src/backend/access/nbtree/nbtutils.c): an item that exceeds the
 // per-page third is rejected outright, because nbtree needs three items per
@@ -462,7 +478,7 @@ func CheckPGBTItemSize(size int, needHeapTID bool) error {
 		limit = BTMaxItemSize
 	}
 	if size > limit {
-		return fmt.Errorf("btree: index row size %d exceeds btree version 4 maximum %d", size, limit)
+		return &IndexRowSizeError{Size: size, Max: limit}
 	}
 	return nil
 }
@@ -499,10 +515,9 @@ func CheckPGBTThirdPage(leaf bool, size int) error {
 // ---------------------------------------------------------------------------
 
 // FormPGIndexTuple is index_form_tuple (postgres/src/backend/access/common/
-// indextuple.c) restricted to what an index tuple may legally contain: values
-// are already de-toasted, so the TOAST_INDEX_HACK branches (detoast_external_attr
-// and the >TOAST_INDEX_TARGET in-line compression) are NOT performed here — see
-// the deferral ledger row for M0130-S11.4.
+// indextuple.c). The caller has fetched external values already
+// (detoast_external_attr needs the heap's TOAST table); a value over
+// TOAST_INDEX_TARGET is compressed in line here. M0149-0098.
 //
 // values[i] is the datum image (see the varlena note above) and is ignored when
 // isnull[i]. tid becomes t_tid; callers building a pivot tuple overwrite it
@@ -516,6 +531,8 @@ func FormPGIndexTuple(attrs []PGIndexAttr, values [][]byte, isnull []bool, tid s
 		return nil, fmt.Errorf("btree: FormPGIndexTuple arity mismatch: %d attrs, %d values, %d isnull",
 			len(attrs), len(values), len(isnull))
 	}
+
+	values = compressPGIndexValues(attrs, values, isnull)
 
 	hasNull := false
 	for _, n := range isnull {
@@ -537,7 +554,7 @@ func FormPGIndexTuple(attrs []PGIndexAttr, values [][]byte, isnull []bool, tid s
 	}
 	size := MaxAlign(hoff + dataSize)
 	if size&IndexSizeMask != size {
-		return nil, fmt.Errorf("btree: index row requires %d bytes, maximum size is %d", size, IndexSizeMask)
+		return nil, &IndexRowSizeError{Size: size, Max: IndexSizeMask, Form: true}
 	}
 
 	out := make([]byte, size)
@@ -555,6 +572,38 @@ func FormPGIndexTuple(attrs []PGIndexAttr, values [][]byte, isnull []bool, tid s
 	}
 	binary.LittleEndian.PutUint16(out[6:8], infomask|uint16(size))
 	return out, nil
+}
+
+// toastIndexTarget is TOAST_INDEX_TARGET (heaptoast.h): MaxHeapTupleSize / 16.
+const toastIndexTarget = 8160 / 16
+
+// compressPGIndexValues is index_form_tuple's TOAST_INDEX_HACK: an
+// uncompressed varlena over the target, of a type whose storage allows it, is
+// compressed when that saves space. It returns values itself when nothing
+// changes.
+func compressPGIndexValues(attrs []PGIndexAttr, values [][]byte, isnull []bool) [][]byte {
+	out := values
+	for i, att := range attrs {
+		v := values[i]
+		if isnull[i] || att.Len != -1 || len(v) <= toastIndexTarget || !pgVarattIs4BU(v) ||
+			att.Storage != 'x' && att.Storage != 'm' {
+			continue
+		}
+		size, err := pgVarSizeAny(v)
+		if err != nil || size <= toastIndexTarget || size > len(v) {
+			continue
+		}
+		comp := pglz.Compress(v[varHdrSz:size])
+		// toast_compress_datum: only a saving of more than two bytes counts.
+		if comp == nil || len(comp)+8 >= size-2 {
+			continue
+		}
+		if &out[0] == &values[0] {
+			out = append([][]byte(nil), values...)
+		}
+		out[i] = pglz.BuildCompressedVarlena(comp, size-varHdrSz)
+	}
+	return out
 }
 
 // pgComputeDataSize is heap_compute_data_size restricted to non-expanded,

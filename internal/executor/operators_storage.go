@@ -9058,8 +9058,9 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 // maintainUniqueIndexesForInsert updates all unique/primary btree indexes
 // on tbl after a heap row has been inserted at ptr. Ensures that subsequent
 // index scans (updateViaIndex, planIndexScanFromWhere) can locate the row.
-// Non-fatal: errors are silently swallowed so a missing or empty index
-// does not prevent the INSERT from completing. M0100-0005.
+// M0100-0005. A row that cannot be filed in one of them fails the statement, as
+// in PG: an index without an entry for a visible row gives wrong results and
+// lets duplicates in. M0149-0098.
 func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) error {
 	if ctx.Catalog == nil || ctx.Pool == nil {
 		return nil
@@ -9070,52 +9071,65 @@ func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []cat
 		if !indexPredicateAdmits(ctx, idx, tbl, cols, row) {
 			continue
 		}
-		idxRel := ctx.Catalog.IndexRelFileNode(idx)
-		tree, err := openIndexBTree(ctx, idx, idxRel)
-		if err != nil {
-			continue
+		if _, err := insertIndexEntry(ctx, idx, tbl, cols, row, ptr); err != nil {
+			return err
 		}
-		key, err := ctx.indexEntryKey(idx, cols, row, ptr)
-		if keyErr := indexKeyEvaluationError(err); keyErr != nil {
-			return keyErr
-		}
-		if err != nil || key == nil {
-			// Fall back to expression-column encoding for expression-based indexes
-			// (e.g. CREATE UNIQUE INDEX ON t(lower(col))). encodeIndexKeyFromCols
-			// returns nil when idx.Columns[i]=="" (expression column); evaluate the
-			// stored ColExprs to produce the btree key so concurrent sessions can
-			// detect the in-progress insert via the arbiter scan. M0100-0005.
-			//
-			// The fallback is a BLOB-format repair, and only that: it concatenates
-			// per-column blobs, so under the tuple format it would file a key the
-			// tree cannot parse — an entry addressed by garbage rather than a
-			// missing entry. An index the descriptor resolver ACCEPTS is never an
-			// expression index anyway (buildPGIndexKeyDesc refuses those), so the
-			// only way to arrive here with a descriptor is a refusal by the tuple
-			// encoder itself, which must not be papered over.
-			// M0130-S11.4 slice 3b-2c-ii-B2-c-vii.
-			if ctx.pgIndexKeyDesc(idx) != nil {
-				continue
-			}
-			key = encodeExprIndexKey(ctx, idx, tbl, row)
-			if key == nil {
-				continue
-			}
-		}
-		_ = tree.Insert(key, ptr)
 	}
 	return nil
 }
 
+// openIndexForInsert opens idx's btree. It returns nil for an index that has
+// none: another access method, or one registered without storage (a
+// partitioned index, a GiST exclusion constraint).
+func openIndexForInsert(ctx *Context, idx *catalog.Index, ptr storage.ItemPointer) (*nbtree.BTree, error) {
+	rel := ctx.Catalog.IndexRelFileNode(idx)
+	tree, err := openIndexBTree(ctx, idx, rel)
+	if err == nil {
+		return tree, nil
+	}
+	if n, nerr := ctx.Pool.NBlocks(rel); errors.Is(err, nbtree.ErrNotABTree) || nerr == nil && n == 0 {
+		return nil, nil
+	}
+	return nil, indexRowError(err, idx, ptr, 0)
+}
+
+// insertIndexEntry files the entry of the heap row at ptr in idx and returns
+// its key. The key is nil when the row has no entry: a NULL key in an index
+// that does not store them.
+func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) ([]byte, error) {
+	tree, err := openIndexForInsert(ctx, idx, ptr)
+	if tree == nil || err != nil {
+		return nil, err
+	}
+	key, err := ctx.indexEntryKey(idx, cols, row, ptr)
+	if err != nil {
+		return nil, indexRowError(err, idx, ptr, 0)
+	}
+	if key == nil && ctx.pgIndexKeyDesc(idx) == nil {
+		// The blob projection answers nil for an expression key too
+		// (idx.Columns[i] == ""); evaluate the stored ColExprs. Only the blob
+		// format needs this: a tuple-format index evaluates its expressions in
+		// indexEntryKey. M0100-0005, M0130-S11.4 slice 3b-2c-ii-B2-c-vii.
+		if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
+			return nil, indexRowError(err, idx, ptr, 0)
+		}
+	}
+	if key == nil {
+		return nil, nil
+	}
+	return key, indexInsertError(tree.Insert(key, ptr), idx, ptr)
+}
+
 // encodeExprIndexKey encodes a btree key for an expression-based index by
 // resolving and evaluating each ColExpr in idx against the given row.
-// Returns nil if any expression column lacks a stored ColExpr, fails to
-// evaluate, or produces NULL (NULLs don't participate in unique constraints).
-// Used by maintainUniqueIndexesForInsert as a fallback when encodeIndexKeyFromCols
+// Returns nil if any expression column lacks a stored ColExpr or produces NULL
+// (NULLs don't participate in unique constraints), and the error of an
+// expression that fails to evaluate or of a value that cannot be encoded.
+// Used by insertIndexEntry as a fallback when encodeIndexKeyFromCols
 // returns nil (which happens for indexes like CREATE UNIQUE INDEX ON t(lower(col))).
-func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, row Row) []byte {
+func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, row Row) ([]byte, error) {
 	if len(idx.ColExprs) == 0 {
-		return nil
+		return nil, nil
 	}
 	var hasExpr bool
 	for i, colName := range idx.Columns {
@@ -9125,7 +9139,11 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 		}
 	}
 	if !hasExpr {
-		return nil
+		return nil, nil
+	}
+	row, err := ctx.detoastIndexRow(idx, tbl.Columns, row)
+	if err != nil {
+		return nil, err
 	}
 	var out []byte
 	for i, colName := range idx.Columns {
@@ -9141,37 +9159,37 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 				}
 			}
 			if col == nil || colOrd >= len(row) {
-				return nil
+				return nil, nil
 			}
 			v := row[colOrd]
 			if v.IsNull() {
-				return nil
+				return nil, nil
 			}
 			keyPart, err := encodeBTreeKeyForColumn(ctx, v, col, 0)
 			if err != nil {
-				return nil
+				return nil, err
 			}
 			out = append(out, keyPart...)
 		} else if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
 			// Expression column — resolve then evaluate.
 			planExpr, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], tbl)
 			if err != nil || planExpr == nil {
-				return nil
+				return nil, err
 			}
 			v, err := evalExpr(planExpr, row, ctx)
 			if err != nil || v.IsNull() {
-				return nil
+				return nil, err
 			}
 			k := encodeArbiterExprKey(ctx, v, planExpr, 0)
 			if k == nil {
-				return nil
+				return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("could not store an entry in index \"%s\": its expression has no btree encoding", idx.Name)}
 			}
 			out = append(out, k...)
 		} else {
-			return nil // expression column without stored ColExpr
+			return nil, nil // expression column without stored ColExpr
 		}
 	}
-	return out
+	return out, nil
 }
 
 // rowHasNullKeyColumn reports whether any of idx's key columns is NULL in the

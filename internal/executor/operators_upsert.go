@@ -1304,10 +1304,7 @@ func (o *upsertOp) maintainArbiter(key []byte, ptr storage.ItemPointer) error {
 	if key == nil {
 		return nil
 	}
-	if err := o.arbiterTree.Insert(key, ptr); err != nil {
-		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
-	}
-	return nil
+	return indexInsertError(o.arbiterTree.Insert(key, ptr), o.plan.OnConflict.ArbiterIndex, ptr)
 }
 
 // maintainNonArbiterIndexesCapture inserts a (key → ptr) entry into every
@@ -1331,28 +1328,13 @@ func (o *upsertOp) maintainNonArbiterIndexesCapture(tbl *catalog.Table, cols []c
 		if !indexPredicateAdmits(o.ctx, idx, tbl, cols, row) {
 			continue
 		}
-		idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-		tree, err := openIndexBTree(o.ctx, idx, idxRel)
+		key, err := insertIndexEntry(o.ctx, idx, tbl, cols, row, ptr)
 		if err != nil {
-			continue
+			return nil, err
 		}
-		key, err := o.ctx.indexEntryKey(idx, cols, row, ptr)
-		if keyErr := indexKeyEvaluationError(err); keyErr != nil {
-			return nil, keyErr
+		if key != nil {
+			captured[idx.OID] = key
 		}
-		if err != nil || key == nil {
-			// Blob-format repair only — see maintainUniqueIndexesForInsert's note
-			// on this fallback (M0130-S11.4 slice 3b-2c-ii-B2-c-vii).
-			if o.ctx.pgIndexKeyDesc(idx) != nil {
-				continue
-			}
-			key = encodeExprIndexKey(o.ctx, idx, tbl, row)
-			if key == nil {
-				continue
-			}
-		}
-		_ = tree.Insert(key, ptr)
-		captured[idx.OID] = key
 	}
 	return captured, nil
 }
@@ -1378,11 +1360,6 @@ func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols [
 		if !indexPredicateAdmits(o.ctx, idx, tbl, cols, row) {
 			continue
 		}
-		idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-		tree, err := openIndexBTree(o.ctx, idx, idxRel)
-		if err != nil {
-			continue
-		}
 		// The cache exists to avoid RE-EVALUATING a side-effectful expression
 		// index, and a blob key is TID-free, so the spec row's key is literally
 		// the updated row's key. A tuple-format key is not: it carries the heap
@@ -1391,25 +1368,21 @@ func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols [
 		// refuses those), so re-encoding it costs nothing but a projection.
 		// M0130-S11.4 slice 3b-2c-ii-B2-c-iv.
 		if cached, ok := o.specIndexKeys[idx.OID]; ok && o.ctx.pgIndexKeyDesc(idx) == nil && o.indexKeyUnchangedFromSpec(idx, cols, row) {
-			_ = tree.Insert(cached, ptr)
+			tree, err := openIndexForInsert(o.ctx, idx, ptr)
+			if err != nil {
+				return err
+			}
+			if tree == nil {
+				continue
+			}
+			if err := indexInsertError(tree.Insert(cached, ptr), idx, ptr); err != nil {
+				return err
+			}
 			continue
 		}
-		key, err := o.ctx.indexEntryKey(idx, cols, row, ptr)
-		if keyErr := indexKeyEvaluationError(err); keyErr != nil {
-			return keyErr
+		if _, err := insertIndexEntry(o.ctx, idx, tbl, cols, row, ptr); err != nil {
+			return err
 		}
-		if err != nil || key == nil {
-			// Blob-format repair only — see maintainUniqueIndexesForInsert's note
-			// on this fallback (M0130-S11.4 slice 3b-2c-ii-B2-c-vii).
-			if o.ctx.pgIndexKeyDesc(idx) != nil {
-				continue
-			}
-			key = encodeExprIndexKey(o.ctx, idx, tbl, row)
-			if key == nil {
-				continue
-			}
-		}
-		_ = tree.Insert(key, ptr)
 	}
 	return nil
 }

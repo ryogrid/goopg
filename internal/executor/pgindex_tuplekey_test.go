@@ -2,6 +2,8 @@ package executor
 
 import (
 	"bytes"
+	"errors"
+	"math/rand"
 	"strings"
 	"testing"
 
@@ -423,8 +425,37 @@ func TestPGIndexTupleKeyRejectsWhatItCannotIndex(t *testing.T) {
 	if _, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewToastPointerDatum(make([]byte, 12))}, tupleKeyHeapTID); err == nil {
 		t.Errorf("an unresolved TOAST pointer was accepted as a key datum; PostgreSQL detoasts before index_form_tuple")
 	}
-	if _, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewStringDatum(strings.Repeat("x", 4000))}, tupleKeyHeapTID); err == nil {
-		t.Errorf("an over-BTMaxItemSize key was accepted; the failure must be reported where the column is still nameable")
+	// Only what does not compress below BTMaxItemSize is refused, and only as
+	// an entry: a search value of any length is fine and sorts as itself.
+	noise := func(n int) string {
+		rnd := rand.New(rand.NewSource(1))
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte('0' + rnd.Intn(64))
+		}
+		return string(b)
+	}
+	var size *nbtree.IndexRowSizeError
+	if _, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewStringDatum(noise(4000))}, tupleKeyHeapTID); !errors.As(err, &size) {
+		t.Errorf("an incompressible 4000-byte entry: %v, want an IndexRowSizeError", err)
+	}
+	if _, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewStringDatum(strings.Repeat("x", 4000))}, tupleKeyHeapTID); err != nil {
+		t.Errorf("a compressible 4000-byte entry: %v", err)
+	}
+	long := noise(20000)
+	probe, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewStringDatum(long)}, storage.ItemPointer{})
+	if err != nil {
+		t.Fatalf("a 20000-byte search value: %v", err)
+	}
+	for _, v := range []string{"", long[:10], long[:2000], long[:10] + "~", "~", strings.Repeat("x", 4000)} {
+		entry, _, err := pgIndexTupleKey(desc, keyCols, []Datum{NewStringDatum(v)}, tupleKeyHeapTID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := nbtree.ComparePGIndexTuples(desc, entry, probe)
+		if want := strings.Compare(v, long); err != nil || got != want {
+			t.Errorf("%.12q against the long search value: %d, want %d (%v)", v, got, want, err)
+		}
 	}
 	if _, _, err := pgIndexTupleKey(desc, keyCols, nil, tupleKeyHeapTID); err == nil {
 		t.Errorf("a zero-attribute key was accepted")

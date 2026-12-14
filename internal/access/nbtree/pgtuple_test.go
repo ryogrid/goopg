@@ -3,6 +3,8 @@ package nbtree
 import (
 	"bytes"
 	"encoding/binary"
+	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/storage"
@@ -361,10 +363,27 @@ func TestFormPGIndexTupleErrors(t *testing.T) {
 	}
 	// A single value that pushes the tuple past INDEX_SIZE_MASK must be
 	// rejected by index_form_tuple's own ceiling, before any nbtree check.
-	big := varlena4B(string(make([]byte, IndexSizeMask)))
+	// Random bytes, because a compressible value is compressed first.
+	noise := make([]byte, IndexSizeMask)
+	rand.New(rand.NewSource(1)).Read(noise)
+	big := varlena4B(string(noise))
 	if _, err := FormPGIndexTuple([]PGIndexAttr{attText}, [][]byte{big},
 		[]bool{false}, storage.ItemPointer{}); err == nil {
 		t.Error("tuple larger than INDEX_SIZE_MASK accepted")
+	}
+	// The same size in one repeated byte fits, compressed, and still compares
+	// as its content.
+	long := varlena4B(strings.Repeat("x", IndexSizeMask))
+	raw, err := FormPGIndexTuple([]PGIndexAttr{attText}, [][]byte{long}, []bool{false}, storage.ItemPointer{})
+	if err != nil || len(raw) > 200 {
+		t.Fatalf("compressible value: %d bytes, %v", len(raw), err)
+	}
+	vals, _, err := DeformPGIndexTuple(raw, []PGIndexAttr{attText}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if PGCompareTextC(vals[0], long) != 0 || PGCompareTextC(vals[0], varlena4B("xx")) <= 0 || PGCompareTextC(vals[0], varlena4B("y")) >= 0 {
+		t.Error("a compressed value does not compare as its content")
 	}
 	// An external TOAST pointer is never storable in an index tuple.
 	ext := []byte{0x01, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}

@@ -377,15 +377,12 @@ func (e *btreeSkipEnum) groupBoundsFixed(idx *catalog.Index, s int, key []byte, 
 
 // formKey is pgIndexTupleKey's tail over ready attribute images: one
 // FormPGIndexTuple with the zero heap TID, stamped as a pivot of its own
-// attribute count when it names fewer than every key attribute, and checked
-// against the leaf item-size limit — with indexProbeKey's error text.
+// attribute count when it names fewer than every key attribute — with
+// indexProbeKey's error text.
 func (e *btreeSkipEnum) formKey(idx *catalog.Index, phys []nbtree.PGIndexAttr, imgs [][]byte, nulls []bool, nkey, pos int) ([]byte, error) {
 	raw, err := nbtree.FormPGIndexTuple(phys, imgs, nulls, storage.ItemPointer{})
 	if err == nil && len(phys) < nkey {
 		err = nbtree.BTreeTupleSetNAtts(raw, uint16(len(phys)), false)
-	}
-	if err == nil {
-		err = nbtree.CheckPGBTItemSize(len(raw), true)
 	}
 	if err != nil {
 		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(

@@ -19335,10 +19335,13 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Kind: impl
   Parent: none \(found while porting M0149\-0027\)
   - PG's CleanupAfterArchiveRecovery renames the last, partly\-filled segment of the old timeline to `<seg>.partial` and XLogArchiveNotify\-s it when archiving is active \(028's comment lists `000000010000000000000003.partial` in the archive\); goopg's standby and archive\-recovery promotions leave the segment under its full name with no .partial. 028 does not depend on it.
-- [ ] **M0149-0098 — an index key that fails to encode silently drops the row from the index**
+- [x] **M0149-0098 — an index key that fails to encode silently drops the row from the index**
   Kind: impl
   Parent: none
   - Nearby defect \(found by M0149\-0046c\), filed, not worked. Before the enum\-label fix, an INSERT into a table whose composite PK had an enum field succeeded, but the row was missing from the PK index: an ordered index scan returned 0 rows and uniqueness went unchecked. encodeIndexKeyFromCols returns the encode error, so a caller on the row\-insert path \(pgindex\_btree.go tuple\-format funnel or its caller\) treats the error as "no entry". PG raises the error and the INSERT fails.
+  - Done 2026-12-14: insertIndexEntry files every entry and returns its error. The case left was a text, varchar or bytea value over 2704 bytes: stored, but missing from the index. It is compressed now \(TOAST\_INDEX\_HACK\), and a row that still does not fit raises PG's 54000. 45 column types probed, none loses an entry. Test: TestPort\_LongIndexKeys, on goopg and PG 18.3. Design: 0149-0098-index-entry-errors.md.
+  - Rows an older goopg left out of an index need a REINDEX. Found alongside: M0150-0042, M0150-0043.
+  Movement: none — correctness fix — no plan instrument; regress unchanged over 57 cases
 - [ ] **M0149-0099 — a range column reloads as text after a server restart**
   Kind: impl
   Parent: none
@@ -19822,6 +19825,19 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - ALTER TABLE ... INHERIT checks a dropped column of the parent \(column b in child table must be marked NOT NULL\), and accepts a child without the parent's CHECK constraint \(PG: child table is missing constraint\).
   - CREATE GROUP g WITH ADMIN u records no membership. ALTER TABLE ... DROP COLUMN keeps the sequence the column owns \(from M0150-0034\).
   - The simple protocol sends ReadyForQuery before it undoes a failed autocommit message, so another session can see the failed message's objects for a moment; TestConnTxSessionNilWhenNotExplicit fails about 1 time in 100 for it.
+- [ ] **M0150-0042 — a long text value read through an index and then sorted is not fetched from its TOAST table** \(filed 2026-12-14 by M0149-0098; S2 — error or wrong result, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0098
+  - > **ESCALATION 2026-12-14 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create table b3\(id int, v text, k int\); create index on b3\(k\); a row with v = repeat\('x', 3000\); set enable\_seqscan = off; select length\(v\), v = repeat\('x', 3000\) from b3 where k < 10 order by k desc; fails with: function length\(unknown\) does not exist, and the comparison alone gives f \(PG: t\). min\(v\) = max\(v\) fails with: comparison not supported for kind 8. The same query over a Seq Scan is right. First step: the Bitmap Heap Scan \(and what sits above it\) hands out a Datum of kind KindToastPointer; detoast the columns the parent reads, as the Seq Scan does \(DetoastRowBound\).
+- [ ] **M0150-0043 — small index and type gaps found while testing index keys** \(filed 2026-12-14 by M0149-0098\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0098
+  - INSERT ... SELECT of an enum column fails: kind 9 cannot encode as en. The same for oidvector from a literal: expected bytes for oidvector, got kind 3.
+  - CREATE INDEX \(btree\) is refused for macaddr, macaddr8, jsonb, bit, varbit, ranges, multiranges, tsvector, tsquery, pg\_lsn, xid8, tid and oidvector.
+  - An index with an explicit operator class \(text\_pattern\_ops\) or a non-C collation, and a hash index, refuse values over 2704 bytes that PG stores; INCLUDE columns are not stored in the index at all.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
