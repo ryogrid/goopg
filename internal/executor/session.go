@@ -276,6 +276,7 @@ type BasicSession struct {
 	pendingSeqRestores  []SeqRestoreEntry          // sequence counter restores for RESTART IDENTITY rollback
 	savepointDDLDrops   []DDLDropUndoEntry         // DROP TABLE inside savepoints, for ROLLBACK TO (M0097-0023)
 	savepointUndos      []savepointUndo            // undo for ROLLBACK TO and ROLLBACK, by savepoint depth (M0149-0006)
+	cursorCloses        []savepointUndo            // see RecordCursorClose (M0146-0205)
 	pendingIndexDrops   []PendingIndexDrop         // DROP INDEX deferred to COMMIT (M0118-0008)
 	pendingPartAttaches []PendingPartitionAttach   // ATTACH PARTITION deferred to COMMIT (M0118-0008)
 	pendingInheritChng  []PendingInheritanceChange // ALTER TABLE {NO} INHERIT deferred to COMMIT (M0118-0008)
@@ -451,6 +452,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.pendingCatalogUndos = nil
 	s.savepointDDLDrops = nil
 	s.savepointUndos = nil
+	s.cursorCloses = nil
 	s.pendingIndexDrops = nil
 	s.pendingPartAttaches = nil
 	s.pendingInheritChng = nil
@@ -834,6 +836,9 @@ func (s *BasicSession) ReleaseSavepoint(name string) ([]*transam.SubTransactionS
 	for i := range s.savepointUndos {
 		s.savepointUndos[i].depth = min(s.savepointUndos[i].depth, depth)
 	}
+	for i := range s.cursorCloses {
+		s.cursorCloses[i].depth = min(s.cursorCloses[i].depth, depth)
+	}
 	for i := range s.pendingTruncates {
 		s.pendingTruncates[i].Depth = min(s.pendingTruncates[i].Depth, depth)
 	}
@@ -1023,6 +1028,28 @@ type savepointUndo struct {
 // M0149-0006.
 func (s *BasicSession) RecordSavepointUndo(fn func()) {
 	s.savepointUndos = append(s.savepointUndos, savepointUndo{depth: s.SavepointDepth(), fn: fn})
+}
+
+// RecordCursorClose queues fn, which closes a cursor declared in the current
+// (sub)transaction, for when that is rolled back. M0146-0205.
+func (s *BasicSession) RecordCursorClose(fn func()) {
+	s.cursorCloses = append(s.cursorCloses, savepointUndo{depth: s.SavepointDepth(), fn: fn})
+}
+
+// runCursorClosesToDepth closes the cursors declared at savepoint depth >=
+// depth. It comes first of all undo steps, as AtAbort_Portals and
+// AtSubAbort_Portals do: an open cursor pins a page of the relation it reads,
+// and the undo of a TRUNCATE could not discard that page.
+func (s *BasicSession) runCursorClosesToDepth(depth int) {
+	var keep []savepointUndo
+	for _, c := range s.cursorCloses {
+		if c.depth >= depth {
+			c.fn()
+		} else {
+			keep = append(keep, c)
+		}
+	}
+	s.cursorCloses = keep
 }
 
 // RunSavepointUndosToDepth runs, newest first, the undos recorded at

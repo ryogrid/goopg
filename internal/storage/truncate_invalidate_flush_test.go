@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 // TestTruncateDuringEvictionFlushDiscardsStalePage is the regression gate for
@@ -61,11 +62,28 @@ func TestTruncateDuringEvictionFlushDiscardsStalePage(t *testing.T) {
 	// Park the eviction flush, then run the TRUNCATE side (statement order:
 	// InvalidateRel first, smgr truncate second — operators_ddl
 	// truncateTableAndPartitions) while the flush is in flight.
+	// The truncating backend is another goroutine: it waits for the content
+	// lock the flush holds (M0146-0205), so the flush goes on once the
+	// invalidation has bumped the slot's generation.
+	truncated := make(chan error, 1)
 	pool.OnFlushWait = func() {
 		once.Do(func() {
-			pool.InvalidateRel(relA)
-			if err := mgr.TruncateRelation(relA); err != nil {
-				t.Errorf("TruncateRelation: %v", err)
+			gens := func() (sum uint32) {
+				for i := range pool.slots {
+					sum += stateGen(pool.slots[i].state.Load())
+				}
+				return sum
+			}
+			before := gens()
+			go func() {
+				pool.InvalidateRel(relA)
+				truncated <- mgr.TruncateRelation(relA)
+			}()
+			for deadline := time.Now().Add(10 * time.Second); gens() == before; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Error("InvalidateRel did not signal the in-flight flush")
+					return
+				}
 			}
 		})
 	}
@@ -81,6 +99,9 @@ func TestTruncateDuringEvictionFlushDiscardsStalePage(t *testing.T) {
 		t.Fatalf("PinNew(relB) gave block %d, want 0", blkB)
 	}
 	pool.Unpin(slotB)
+	if err := <-truncated; err != nil {
+		t.Fatalf("TruncateRelation: %v", err)
+	}
 
 	// The stale page must not have been written: A's file is 0 bytes.
 	st, serr := os.Stat(filepath.Join(dir, "base", "16384", "7401"))

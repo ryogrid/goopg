@@ -1571,7 +1571,7 @@ func (p *Pool) TruncateRelationTail(rel RelFileNode, keep BlockNumber) error {
 		}
 	}
 	for b := keep; b < oldN; b++ {
-		p.InvalidateBlock(BufferTag{Rel: rel, Block: b})
+		p.invalidateBlock(BufferTag{Rel: rel, Block: b}, true)
 	}
 	return p.mgr.TruncateRelationTo(rel, keep)
 }
@@ -1605,7 +1605,7 @@ func (p *Pool) DropDatabaseBuffers(dbOid uint32) {
 		if !match(s.tag) {
 			continue
 		}
-		p.invalidateSlot(s, int32(i), match, true)
+		p.invalidateSlot(s, int32(i), match, true, true)
 	}
 }
 
@@ -1615,7 +1615,7 @@ func (p *Pool) invalidateRel(rel RelFileNode, waitPins bool) {
 		if s.tag.Rel != rel {
 			continue
 		}
-		p.invalidateSlot(s, int32(i), func(t BufferTag) bool { return t.Rel == rel }, waitPins)
+		p.invalidateSlot(s, int32(i), func(t BufferTag) bool { return t.Rel == rel }, waitPins, true)
 	}
 }
 
@@ -1636,12 +1636,20 @@ var invalidateWaitLimit = 10 * time.Second
 // relation was re-extended past it, that page's eviction flush wrote a
 // block past the new end — "flush victim: write … blk 677: out of range
 // (nblocks=50)" in the 2026-11-03 nightly (AI-20261103-004134-005).
-func (p *Pool) invalidateSlot(s *Slot, idx int32, match func(BufferTag) bool, waitPins bool) {
+//
+// With waitWrite it returns only when no write of the discarded page is under way. The
+// bgwriter, the checkpointer and an evicting backend hold the slot's content
+// lock, not a pin, from their last check of the slot to the end of the write;
+// InvalidateBuffer waits for that I/O (WaitIO). Without the wait the page
+// landed after the caller had truncated and rebuilt the file: a ROLLBACK of
+// TRUNCATE + INSERT then lost the rows of a restored page. M0146-0205.
+func (p *Pool) invalidateSlot(s *Slot, idx int32, match func(BufferTag) bool, waitPins, waitWrite bool) {
 	var deadline time.Time
 	backoff := 10 * time.Microsecond
 	for {
 		st := s.state.Load()
-		if !match(s.tag) {
+		tag := s.tag
+		if !match(tag) {
 			return
 		}
 		if stateIO(st) {
@@ -1652,7 +1660,10 @@ func (p *Pool) invalidateSlot(s *Slot, idx int32, match func(BufferTag) bool, wa
 			// cleared valid+dirty, so the plain bit-clear below cannot reach
 			// the slot; bumping the generation instead makes the in-flight
 			// flush discard itself (see the claimGen check in evictVictim).
-			if p.bumpSlotGen(s, st) {
+			if p.bumpSlotGen(s, tag, st) {
+				if waitWrite {
+					s.waitForWriter()
+				}
 				return
 			}
 			continue
@@ -1680,11 +1691,20 @@ func (p *Pool) invalidateSlot(s *Slot, idx int32, match func(BufferTag) bool, wa
 		}
 		newSt := st &^ (slotValidBit | slotDirtyBit)
 		if s.state.CompareAndSwap(st, newSt) {
-			p.bmDelete(s.tag, idx)
+			p.bmDelete(tag, idx)
 			p.tombstones.Add(1)
+			if waitWrite {
+				s.waitForWriter()
+			}
 			return
 		}
 	}
+}
+
+// waitForWriter returns once whoever held the slot's content lock has let go.
+func (s *Slot) waitForWriter() {
+	s.contentMu.Lock()
+	s.contentMu.Unlock() //nolint:staticcheck // only the wait matters
 }
 
 // bumpSlotGen stamps a generation bump onto a slot observed in st, used to
@@ -1692,24 +1712,28 @@ func (p *Pool) invalidateSlot(s *Slot, idx int32, match func(BufferTag) bool, wa
 // relation was invalidated underneath them. Best-effort CAS: a concurrent
 // state change means its owner already observed something newer; callers
 // that must deliver the signal retry on false.
-func (p *Pool) bumpSlotGen(s *Slot, st uint64) bool {
+func (p *Pool) bumpSlotGen(s *Slot, tag BufferTag, st uint64) bool {
 	g := stateGen(st)
 	newSt := (st &^ slotGenMask) | (uint64((g+1)&0x7FFF) << slotGenShift)
 	ok := s.state.CompareAndSwap(st, newSt)
-	p.traceSlotEvent(s.idx, evReleaseVictimSlot, s.tag, st, newSt)
+	p.traceSlotEvent(s.idx, evReleaseVictimSlot, tag, st, newSt)
 	return ok
 }
 
 // InvalidateBlock evicts the slot bound to tag if it exists and is unpinned
-// (retrying a CAS that loses a race; an in-flight slot is told to discard).
-func (p *Pool) InvalidateBlock(tag BufferTag) {
+// (retrying a CAS that loses a race; an in-flight slot is told to discard). It
+// does not wait for a write of the block: the writer itself calls it, from
+// Manager.OnBlockWritten, while it holds the slot's content lock.
+func (p *Pool) InvalidateBlock(tag BufferTag) { p.invalidateBlock(tag, false) }
+
+func (p *Pool) invalidateBlock(tag BufferTag, waitWrite bool) {
 	tag.Rel = tag.Rel.Canonical()
 	slotIdx, _ := p.bm.Lookup(tag)
 	if slotIdx < 0 {
 		return
 	}
 	slot := &p.slots[slotIdx]
-	p.invalidateSlot(slot, slotIdx, func(t BufferTag) bool { return t == tag }, false)
+	p.invalidateSlot(slot, slotIdx, func(t BufferTag) bool { return t == tag }, false, waitWrite)
 	if p.hotStandby.Load() && stateValid(slot.state.Load()) && slot.tag == tag {
 		p.staleMu.Lock()
 		p.staleBlocks = append(p.staleBlocks, tag)

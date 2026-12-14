@@ -19,6 +19,10 @@ import (
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
+// errCopyInRead marks a read failure, or the client's Terminate, while an
+// inline COPY FROM STDIN waited for data.
+var errCopyInRead = errors.New("COPY FROM STDIN")
+
 // copyInState carries the per-connection state for an in-flight
 // COPY FROM STDIN. Either fromExec is non-nil (executor-backed path,
 // when Server has Catalog/Pool/TxnMgr configured) and lineBuf gathers
@@ -79,7 +83,11 @@ func (s *Server) handleQueryOrCopy(ctx context.Context, r *libpq.FrameReader, w 
 	// rejects them with "expected exactly one COPY statement". The
 	// dispatcher runs each COPY inline via runInlineCopy. M0097-0024.
 	multiStatement := strings.ContainsRune(matchable, ';')
-	if empty || !strings.HasPrefix(upper, "COPY ") || multiStatement {
+	// Inside a transaction block the COPY belongs to the block's transaction,
+	// and it is refused in an aborted one. The dispatcher does both; the path
+	// below runs a transaction of its own. M0146-0205.
+	inBlock := s.cfg.hasStorage() && connTx != nil && connTx.InExplicit()
+	if empty || !strings.HasPrefix(upper, "COPY ") || multiStatement || inBlock {
 		if err := s.handleQuery(ctx, r, w, sess, payload, connTx, prepStmts); err != nil {
 			return nil, err
 		}
@@ -128,10 +136,8 @@ func (s *Server) handleQueryOrCopy(ctx context.Context, r *libpq.FrameReader, w 
 
 // dispatchCopyViaExecutor parses + plans the COPY statement and
 // either streams rows out (CopyTo) or arms the connection's CopyIn
-// frame consumer (CopyFrom). connTx is the connection's explicit
-// transaction state (may be nil); its ProcNum is forwarded to the
-// COPY-internal transaction so it does not collide with the
-// connection's own ProcArray slot.
+// frame consumer (CopyFrom), in a transaction of its own. connTx is the
+// connection's transaction state (may be nil), with no block open.
 func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWriter, sql string, connTx *connTxState, sess *misc.SessionRegistry) (*copyInState, error) {
 	stmts, err := parser.Parse(sql)
 	if err != nil {
@@ -187,20 +193,12 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		return nil, nil
 	}
 
-	// M0132-S7: out of block, COPY's own auto-commit transaction lives on the
-	// connection's OWN ProcArray slot (connTx.ProcNum) — the connection holds
-	// it exclusively, and out of block nothing else uses it, so this matches
-	// the simple path's discipline. In a block, COPY still runs its own
-	// auto-commit transaction regardless of the open block (a pre-existing
-	// divergence, ledger'd), so it needs a slot that is NOT the block's own
-	// slot; use the manager's auto-assign path (CAS scan for an inTxn==0 slot)
-	// rather than the historical `(procNum + halfSize) % ConnSlotCount`
-	// offset, which deterministically landed on a DIFFERENT connection's slot
-	// and produced `mvcc: unknown transaction` aborts. The connTx==nil path
-	// (no connection state) previously degenerated to slot 0 and now
-	// auto-assigns too.
+	// The COPY's own auto-commit transaction lives on the connection's OWN
+	// ProcArray slot (connTx.ProcNum), which nothing else uses outside a
+	// transaction block; a COPY inside one never gets here (handleQueryOrCopy).
+	// Without connection state the manager picks a slot. M0132-S7, M0146-0205.
 	var tx transam.Transaction
-	if connTx != nil && !connTx.InExplicit() {
+	if connTx != nil {
 		tx, err = s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted, connTx.ProcNum)
 	} else {
 		tx, err = s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
@@ -564,8 +562,11 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 	var lineBuf []byte
 	for {
 		f, err := r.ReadFrame()
+		if errors.Is(err, libpq.ErrFrameTooLarge) {
+			return s.writeQueryError(w, errcodes.ProtocolViolation, err.Error())
+		}
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errCopyInRead, err)
 		}
 		switch f.Type {
 		case libpq.MsgCopyData:
@@ -619,7 +620,7 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 		case libpq.MsgFlush:
 			// No-op: nothing buffered to push out mid-COPY.
 		case libpq.MsgTerminate:
-			return io.EOF
+			return fmt.Errorf("%w: %w", errCopyInRead, io.EOF)
 		default:
 			return s.writeQueryError(w, errcodes.ProtocolViolation,
 				fmt.Sprintf("unexpected message %q in COPY FROM STDIN", f.Type))

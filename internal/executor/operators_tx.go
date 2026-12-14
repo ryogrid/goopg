@@ -396,6 +396,7 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 // production-server Context (which has Pool set).  Must be called BEFORE
 // TxnMgr.Rollback so catalog.DropTable/DropIndex can still find entries.
 func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
+	sess.runCursorClosesToDepth(0)
 	for _, entry := range sess.TakePendingDDLCreates() {
 		rollbackDDLCreate(ctx, entry)
 	}
@@ -666,6 +667,7 @@ func (o *transactionOp) execRollbackTo() error {
 	// savepoint. Their storage was only scheduled for removal under the
 	// now-aborted sub-XID, so it is kept (dropRelationStorage). M0097-0023.
 	newDepth := sess.SavepointDepth()
+	sess.runCursorClosesToDepth(newDepth)
 	// TRUNCATE and the table rewrites (DROP COLUMN, ALTER COLUMN TYPE) made
 	// inside the rolled-back savepoint get their pages back. M0149-0105.
 	if o.ctx.Pool != nil {

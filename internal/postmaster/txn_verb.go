@@ -118,6 +118,12 @@ func (s *Server) endExplicitBlock(ctx *executor.Context, connTx *connTxState, un
 		// AtEOXact_GUC(false): role changes made inside the aborted
 		// transaction revert (M0148-0001j3).
 		connTx.RestoreTxRoleForRollback()
+		executor.AbortRelStats(ctx)
+	} else {
+		// AtEOXact_PgStat_Relations: the block's insert / update / delete
+		// counts become the backend's. Without it they waited for the next
+		// autocommit write, and were then folded as committed. M0146-0205.
+		executor.CommitRelStats(ctx)
 	}
 	connTx.End()
 	if ctx.EndLocalTransaction != nil {

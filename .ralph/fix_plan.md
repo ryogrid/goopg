@@ -759,7 +759,10 @@ Loop rule:
 placeholder is a comment, not a checkbox, so the plan-complete exit
 heuristic stays live.)
 
-- [ ] testport/TestPort\_RegressSuite — the must\-pass case `truncate` fails \(AI\-20261213\-002057\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/truncate' \./internal/testport/`\)\.
+- [ ] testport/TestE2E\_LogicalMessageReachesPgRecvlogical — the test itself is flaky \(AI\-20261214\-013440\-001; repro: `go test \-v \-count=3 \-run '^TestE2E\_LogicalMessageReachesPgRecvlogical$' \./internal/testport/`\)\.
+  - Reproduced 1 of 3 at fefc9f308. The stream is right: BEGIN, message, COMMIT. The test looks for a byte C between the BEGIN and the message, and the commit timestamp inside BEGIN sometimes holds 0x43.
+  - Fix: BEGIN is 21 bytes and pg\_recvlogical adds a newline, so check that the byte 22 before the message header is B, instead of searching.
+- [ ] testport/TestPort\_RegressSuite — the must\-pass case `truncate` fails \(AI\-20261213\-002057\-001, again AI\-20261214\-013440\-002; repro: `go test \-v \-run 'TestPort\_RegressSuite/truncate' \./internal/testport/`\)\.
   - Reproduced at 8a33bb404, 3 of 3: 7 of 543 expected lines. Two are M0149\-0135 \(LINE / errposition of nextval on a dropped sequence\). Five are newer than that task's filing \(2026\-12\-10, when the count was 2\): tp\_chk\_data\(\), a plpgsql function, returns the table name column pktb as the OID 17343 and not as truncprim; the rows themselves are right. First step: bisect from 8b0c57263 for a regclass value losing its name.
 - [x] regress/suite\-wedge — join hit the 120s per\-case timeout in the nightly regress suite \(AI\-20261212\-002211\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/join' \./internal/testport/`\)\.
   - Reproduced at HEAD 59c8b55c2: join wedged on `int4\_tbl a right join lateral generate\_series\(0, a\.f1\) g on true`\.
@@ -9708,13 +9711,14 @@ Movement: none — plans byte-identical on TPC-H and SF0.25 (inert on today's co
     - Found on the way and filed: M0146\-0205 \(COPY in an explicit block survives ROLLBACK, S2\) and M0146\-0206
       \(VACUUM truncation leaves the VM untruncated and relallvisible above relpages\)\.
   Movement: none — premise stale: SF1 Q68's record is the M0146\-0019 corpus\-VACUUM residual \(an unvacuumed bulk\-extension tail on household\_demographics\); no planner change\.
-- [ ] **M0146-0205 — WRONG RESULTS: COPY FROM inside an explicit transaction block survives ROLLBACK** \(filed
+- [x] **M0146-0205 — WRONG RESULTS: COPY FROM inside an explicit transaction block survives ROLLBACK** \(filed
   2026\-10\-16 by M0146\-0204; S2\)\. On a fresh goopg server at `7010eab30`, `CREATE TABLE c5\(\.\.\.\); BEGIN; \\copy c5 FROM
   file \(4000 rows\); ROLLBACK; SELECT count\(\*\) FROM c5` returns 4000\. An inline `COPY c5 FROM STDIN` of 1 row in a second
   block also survives, giving 4001\. `INSERT` in the same kind of block rolls back correctly\. PG 18\.3 returns 0 both times
   \(scratch PG on 5545\)\. Ledgered on 2026\-08\-13 under M0132\-S7 \("COPY ignores explicit blocks both protocols"\),
   with resume point `dispatchCopyViaExecutor`, but never filed\.
   Kind: impl
+  Movement: regress — portals 183→181, transactions 208→207 \(correctness fix; the repro matches PG\)
   Parent: M0146-0204
   - Rank: below item 10 — correctness\-only, no plan instrument \(S7 carve\-out\)\. Owner placement
     2026\-10\-16: below item 10 CONFIRMED — filed, does not displace parity work\.
@@ -9725,6 +9729,9 @@ Movement: none — plans byte-identical on TPC-H and SF0.25 (inert on today's co
   > \#\# ESCALATION 2026\-10\-16 \(S2\) — M0146\-0205: COPY inside BEGIN … ROLLBACK keeps its rows
   > Wrong results and loss of atomicity: a client that rolls back a failed load keeps its partial rows\. Filed under
   > M0146\-0204\. Owner: place it, or confirm below item 10\.
+  - Done 2026\-12\-14: a COPY inside a block goes through the statement dispatcher \(handleQueryOrCopy → runInlineCopy\), which already ran it in the block's transaction when it shared its message with other statements. ROLLBACK, savepoints, errors, read\-only and aborted blocks match PG. Test: TestPort\_CopyInTransactionBlock, on goopg and PG 18.3. Design: m0146\-0205\-copy\-in\-transaction.md.
+  - Also fixed, older and worse \(data loss\): a rolled\-back TRUNCATE + INSERT or COPY lost one page of committed rows in about 1 of 200 to 400 tries. InvalidateRel returned while the bgwriter or checkpointer was still writing the discarded page, which then landed on the restored file; and a cursor of the aborted block kept its page pinned. The row counts of a block now reach the statistics at COMMIT. Tests: TestInvalidateRelWaitsForWriter, TestPort\_RolledBackTruncateRestoresRows.
+  - Found alongside: M0150\-0037, M0150\-0038.
 - [x] **M0146-0206 — VACUUM tail truncation leaves the visibility map untruncated, so relallvisible exceeds relpages; a tail emptied by DELETE is not truncated** \(filed 2026\-10\-16 by M0146\-0204\)\.
   DONE 2026\-10\-16 \(owner, a181f6bfd\): `VisibilityMap\.TruncateRel` beside `opts\.FSM\.TruncateRel`,
   `VMTruncateForkForHeap` as the smgr\_redo `SMGR\_TRUNCATE\_VM` arm \(visibilitymap\_prepare\_truncate —
@@ -19590,6 +19597,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0146-0161
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED at 8a33bb404\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - About once per run of the 59 regress cases that use GRANT, OWNER TO or a role switch, in one server: 3 of 4 runs on the unmodified build. It hit INSERT INTO a temporary table \(temp\), COPY tenk1 \(test\_setup\) and tablespace. The evicted page belongs to a relation whose file was truncated or dropped, but the error goes to whichever statement needed the buffer. Same class as the closed nightly items of 2026\-10\-31 and 2026\-11\-03, so some drop path still leaves a dirty buffer behind; temporary tables are the first suspect.
+  - 2026\-12\-14 \(M0146\-0205\): a likely cause is fixed. InvalidateRel did not wait for a bgwriter or checkpointer write of the discarded page, so the write could come after the file was truncated or removed. Still open: InvalidateRel skips a buffer that is pinned at that moment \(rel\_drop\_storage.go, rollbackDDLCreate\); DROP and the rollback of CREATE hold the relation exclusively and could use InvalidateRelForTruncate. Next step: rerun the 59 cases four times.
 - [ ] **M0150-0008 — a column GRANT does not allow the SELECT it grants** \(filed 2026\-12\-13 by M0146\-0161\)
   Kind: impl
   Parent: none
@@ -19765,6 +19773,20 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0146-0160
   - pg\_publication\_tables, pg\_am, pg\_opfamily and pg\_opclass list the objects of every database; pg\_ts\_config\_map is empty and pg\_publication\_rel.prrelid is the OID of a postgres table outside postgres; CREATE OPERATOR CLASS writes no pg\_amop rows.
   - CREATE SEQUENCE ignores CACHE; pg\_sequences shows int for AS int \(PG: integer\); a clean restart skips up to 32 values \(PG goes on with the next one\).
+- [ ] **M0150-0037 — COPY never checks foreign keys** \(filed 2026\-12\-14 by M0146\-0205; S2 — invalid data, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0205
+  - > **ESCALATION 2026\-12\-14 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create table p \(id int primary key\); create table ch \(id int references p\); copy ch from stdin with a value that p does not have: stored \(PG: 23503\). With a DEFERRABLE INITIALLY DEFERRED key the COMMIT succeeds too. The table then holds rows that violate its constraint.
+  - First step: keep the rows of a table with foreign keys, as afterRows does for triggers, and call checkFKInsert for each in CopyFromExecutor.endStatement \(executor/copy.go\): PG runs the checks after the last row, so a self\-reference may point forward. The routed leaf and the subscription's table sync use the same path; the sync must not check \(session\_replication\_role = replica\).
+- [ ] **M0150-0038 — COPY gaps: extended protocol, cancel, FREEZE, error context** \(filed 2026\-12\-14 by M0146\-0205\)
+  Kind: impl
+  Parent: none
+  Origin: M0146-0205
+  - Parse / Bind / Execute of a COPY is refused: COPY is only supported in the simple query protocol \(PG runs it\). pg\_cancel\_backend returns t but a COPY FROM STDIN that waits for data goes on. COPY ... \(FREEZE\) on a table not created or truncated in the subtransaction is accepted \(PG: 55000\).
+  - Every background write throws its own page out of the buffer pool: Manager.OnBlockWritten \(initdb/open.go\) calls InvalidateBlock, which is meant for WAL replay. Found here, costs cache hits only.
+  - A COPY error has no DETAIL and no CONTEXT \(COPY c, line 2\), and a bad value gives goopg's own text instead of invalid input syntax for type integer.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

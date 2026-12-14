@@ -2140,6 +2140,19 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	defer connTx.cursorClose("")
 	prepStmts := newPreparedStatements() // per-connection prepared statements (M0096-0006)
 	var copyIn *copyInState
+	// reportTermination tells the client why a read was cut short, when a
+	// shutdown or pg_terminate_backend did it.
+	reportTermination := func() {
+		if ctx.Err() == nil {
+			return
+		}
+		_ = raw.SetWriteDeadline(time.Now().Add(time.Second))
+		if s.immediateStopping.Load() {
+			s.writeQuickdie(w)
+		} else {
+			s.writeTerminationFatal(w, logger, entry, dbName)
+		}
+	}
 	for {
 		if ctx.Err() != nil {
 			if s.immediateStopping.Load() {
@@ -2174,14 +2187,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// why it is going away before the socket closes — quickdie's
 			// notice for an immediate stop, die()'s FATAL 57P01 for a fast
 			// one — as PG's idle backend does on SIGQUIT / SIGTERM.
-			if ctx.Err() != nil {
-				_ = raw.SetWriteDeadline(time.Now().Add(time.Second))
-				if s.immediateStopping.Load() {
-					s.writeQuickdie(w)
-				} else {
-					s.writeTerminationFatal(w, logger, entry, dbName)
-				}
-			}
+			reportTermination()
 			return
 		}
 		if copyIn != nil {
@@ -2312,6 +2318,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 					// Error + ReadyForQuery already sent cleanly; keep connection.
 					// The client received the error and will send the next Query.
 					break
+				}
+				if errors.Is(err, errCopyInRead) {
+					// The connection went away while a COPY FROM STDIN waited
+					// for data, like a read error above.
+					reportTermination()
+					return
 				}
 				logger.Info("query write error", "err", err)
 				// A statement an immediate stop cut short without reaching

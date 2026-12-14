@@ -19466,21 +19466,21 @@ func extractNextvalSeqNameFromExpr(expr parser.Expr) string {
 
 // snapshotRelPages reads all pages of rel into a relPageSnapshot before truncation.
 // Reads each page through the pool (so dirty in-memory pages are captured).
-// Returns an empty snapshot if the relation has no pages.
-func snapshotRelPages(ctx *Context, rel storage.RelFileNode) relPageSnapshot {
+// Returns an empty snapshot if the relation has no pages. An unreadable page is
+// an error: without it a ROLLBACK could not bring the relation back.
+func snapshotRelPages(ctx *Context, rel storage.RelFileNode) (relPageSnapshot, error) {
 	if ctx.Pool == nil {
-		return relPageSnapshot{Rel: rel}
+		return relPageSnapshot{Rel: rel}, nil
 	}
 	nBlocks, err := ctx.Pool.Manager().NBlocks(rel)
 	if err != nil || nBlocks == 0 {
-		return relPageSnapshot{Rel: rel}
+		return relPageSnapshot{Rel: rel}, nil
 	}
 	pages := make([][]byte, nBlocks)
 	for i := storage.BlockNumber(0); i < nBlocks; i++ {
 		s, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: i})
 		if perr != nil {
-			pages[i] = nil
-			continue
+			return relPageSnapshot{}, fmt.Errorf("could not read block %d to undo the truncation later: %w", i, perr)
 		}
 		s.RLock()
 		cp := make([]byte, storage.BlockSize)
@@ -19489,7 +19489,24 @@ func snapshotRelPages(ctx *Context, rel storage.RelFileNode) relPageSnapshot {
 		ctx.Pool.Unpin(s)
 		pages[i] = cp
 	}
-	return relPageSnapshot{Rel: rel, Pages: pages}
+	return relPageSnapshot{Rel: rel, Pages: pages}, nil
+}
+
+// truncateUndoFor is the before-image of a heap and its indexes.
+func truncateUndoFor(ctx *Context, rel storage.RelFileNode, idxs []*catalog.Index) (TruncateUndoEntry, error) {
+	heap, err := snapshotRelPages(ctx, rel)
+	if err != nil {
+		return TruncateUndoEntry{}, err
+	}
+	entry := TruncateUndoEntry{Heap: heap}
+	for _, idx := range idxs {
+		snap, err := snapshotRelPages(ctx, ctx.Catalog.IndexRelFileNode(idx))
+		if err != nil {
+			return TruncateUndoEntry{}, err
+		}
+		entry.Indexes = append(entry.Indexes, snap)
+	}
+	return entry, nil
 }
 
 // restoreTruncateUndo re-creates the physical files for one TruncateUndoEntry.
@@ -19501,8 +19518,12 @@ func restoreTruncateUndo(ctx *Context, entry TruncateUndoEntry) {
 		if len(snap.Pages) == 0 {
 			return
 		}
-		// Discard any pool-buffered pages for this rel (they belong to the rolled-back tx).
-		ctx.Pool.InvalidateRel(snap.Rel)
+		// Discard any pool-buffered pages for this rel (they belong to the
+		// rolled-back tx). The truncating transaction still holds the relation
+		// exclusively, so a pinned one is only a transient pin of the bgwriter,
+		// the checkpointer or autovacuum: skipping it left the rolled-back page
+		// in the pool over the restored one, and its rows were lost. M0146-0205.
+		ctx.Pool.InvalidateRelForTruncate(snap.Rel)
 		// Re-truncate to zero so we start fresh (handles case where new pages were added).
 		_ = mgr.TruncateRelation(snap.Rel)
 		// Re-extend with the saved pages. TRUNCATE logged an
@@ -19511,9 +19532,6 @@ func restoreTruncateUndo(ctx *Context, entry TruncateUndoEntry) {
 		// relation and never bring the rolled-back rows back. M0149-0002.
 		logImage := ctx.Pool.LogPageImage()
 		for blk, pg := range snap.Pages {
-			if pg == nil {
-				continue
-			}
 			if logImage != nil {
 				if lsn, err := logImage(snap.Rel, storage.BlockNumber(blk), storage.Page(pg)); err == nil && lsn != 0 {
 					storage.PageHeader{Page: storage.Page(pg)}.SetLSN(lsn)
@@ -19522,7 +19540,7 @@ func restoreTruncateUndo(ctx *Context, entry TruncateUndoEntry) {
 			_, _ = mgr.Extend(snap.Rel, pg)
 		}
 		// Invalidate again so the pool re-reads from disk on next access.
-		ctx.Pool.InvalidateRel(snap.Rel)
+		ctx.Pool.InvalidateRelForTruncate(snap.Rel)
 	}
 
 	restoreRel(entry.Heap)
@@ -19594,12 +19612,9 @@ func (o *ddlOp) truncateTableAndPartitions(tbl *catalog.Table, pos int, only boo
 	// records this for undo if a LATER statement in the same batch aborts —
 	// root-0024 residual (1), TRUNCATE half, M0110-0001.
 	if sess, isBas := o.ctx.Session.(*BasicSession); isBas && sess.TracksDDLUndo() {
-		entry := TruncateUndoEntry{
-			Heap: snapshotRelPages(o.ctx, rel),
-		}
-		for _, idx := range idxs {
-			idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-			entry.Indexes = append(entry.Indexes, snapshotRelPages(o.ctx, idxRel))
+		entry, err := truncateUndoFor(o.ctx, rel, idxs)
+		if err != nil {
+			return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 		}
 		sess.RecordTruncate(entry)
 	}
@@ -30455,7 +30470,9 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 	}
 	// Before anything changes: ROLLBACK / ROLLBACK TO restore the pages, the
 	// column list and the dropped indexes. M0149-0105.
-	o.recordRewriteUndo(tbl, rel, oldCols, droppedIdxs)
+	if err := o.recordRewriteUndo(tbl, rel, oldCols, droppedIdxs); err != nil {
+		return err
+	}
 
 	// Phase 2: update the catalog — remove the dropped column and update ordinals.
 	tbl.Columns = append(tbl.Columns[:dropIdx], tbl.Columns[dropIdx+1:]...)
@@ -30600,16 +30617,16 @@ func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner string) error {
 // ROLLBACK TO a savepoint taken earlier) and an undo that puts back oldCols
 // and the indexes the rewrite drops. rel zero records only the column undo
 // (a rewrite with no rows to move). M0149-0105.
-func (o *ddlOp) recordRewriteUndo(tbl *catalog.Table, rel storage.RelFileNode, oldCols []catalog.Column, droppedIdxs []*catalog.Index) {
+func (o *ddlOp) recordRewriteUndo(tbl *catalog.Table, rel storage.RelFileNode, oldCols []catalog.Column, droppedIdxs []*catalog.Index) error {
 	sess, ok := o.ctx.Session.(*BasicSession)
 	if !ok || !sess.TracksDDLUndo() {
-		return
+		return nil
 	}
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	if o.ctx.Pool != nil && rel != (storage.RelFileNode{}) {
-		entry := TruncateUndoEntry{Heap: snapshotRelPages(o.ctx, rel)}
-		for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOid) {
-			entry.Indexes = append(entry.Indexes, snapshotRelPages(o.ctx, o.ctx.Catalog.IndexRelFileNode(idx)))
+		entry, err := truncateUndoFor(o.ctx, rel, o.ctx.Catalog.IndexesOnTable(tbl, dbOid))
+		if err != nil {
+			return &ExecError{Code: "XX000", Message: err.Error()}
 		}
 		sess.RecordTruncate(entry)
 	}
@@ -30623,6 +30640,7 @@ func (o *ddlOp) recordRewriteUndo(tbl *catalog.Table, rel storage.RelFileNode, o
 			}
 		}
 	})
+	return nil
 }
 
 // canAssignCast is the static assignment-coercibility gate for ALTER TYPE
@@ -30801,7 +30819,9 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 
 	// If the table is empty, just update the catalog — nothing to rewrite.
 	if nBlocks == 0 {
-		o.recordRewriteUndo(tbl, storage.RelFileNode{}, tbl.Columns, nil)
+		if err := o.recordRewriteUndo(tbl, storage.RelFileNode{}, tbl.Columns, nil); err != nil {
+			return err
+		}
 		tbl.Columns[colIdx].Type = newCatalogType
 		tbl.Columns[colIdx].DeclaredTypeName = newDeclaredType
 		return nil
@@ -30926,7 +30946,9 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 
 	// Before anything changes: ROLLBACK / ROLLBACK TO restore the pages and
 	// the column type. M0149-0105.
-	o.recordRewriteUndo(tbl, rel, oldCols, nil)
+	if err := o.recordRewriteUndo(tbl, rel, oldCols, nil); err != nil {
+		return err
+	}
 
 	// Phase 2: update the catalog column type.
 	tbl.Columns[colIdx].Type = newCatalogType

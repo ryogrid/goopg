@@ -913,14 +913,23 @@ func (ps *preparedStatements) DeleteAll() {
 	ps.mu.Unlock()
 }
 
-// cursorDeclare stores a named cursor's SELECT SQL text.
+// cursorDeclare stores a named cursor's SELECT SQL text. A cursor declared in a
+// transaction block goes when the (sub)transaction is rolled back.
 func (c *connTxState) cursorDeclare(name, sql string) {
+	entry := &cursorEntry{SQL: sql}
 	c.mu.Lock()
 	if c.Cursors == nil {
 		c.Cursors = make(map[string]*cursorEntry)
 	}
-	c.Cursors[strings.ToLower(name)] = &cursorEntry{SQL: sql}
+	c.Cursors[strings.ToLower(name)] = entry
 	c.mu.Unlock()
+	if sess := c.Session(); sess != nil {
+		sess.RecordCursorClose(func() {
+			if cur, ok := c.cursorLookup(name); ok && cur == entry {
+				c.cursorClose(name)
+			}
+		})
+	}
 }
 
 // cursorLookup returns the cursor entry for a named cursor.
