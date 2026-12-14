@@ -2943,6 +2943,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: foreign-data reload: %w", err)
 	}
 
+	// Row-level security policies, onto the tables loaded above. M0149-0122.
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadPoliciesFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_policy reload: %w", err)
+	}
+
 	// B3.3: publications reload from the pg_publication + pg_publication_rel
 	// HEAPS (generic scan, doc 02a §2) — replaced the publication half of
 	// replayPubSubDDLRecords' bespoke WAL scan (kinds 50-52, retired;
@@ -4368,6 +4376,11 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 				tbl.ReplicaIdentity = tr.RelReplIdent
 			}
 		}
+		// Restore the row security flags; the apply worker refuses tables by
+		// them (applyworker_privilege.go). M0149-0122.
+		if recovered.physical && (tr.RelKind == "r" || tr.RelKind == "p") {
+			tbl.RowSecurity, tbl.ForceRowSecurity = tr.RelRowSecurity, tr.RelForceRowSecurity
+		}
 		// Restore pg_class.relowner: every relation came back owned by the
 		// bootstrap superuser, so its owner lost access to it at each
 		// restart. M0146-0162.
@@ -4803,6 +4816,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		isUnique         bool
 		isPrimary        bool
 		isReplIdent      bool
+		isClustered      bool
 		nullsNotDistinct bool
 		hasPred          bool
 		predText         string
@@ -4845,6 +4859,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 					isUnique:         row.IndIsUnique,
 					isPrimary:        row.IndIsPrimary,
 					isReplIdent:      row.IndIsReplIdent,
+					isClustered:      row.IndIsClustered,
 					nullsNotDistinct: row.IndNullsNotDistinct,
 					hasPred:          row.IndHasPred,
 					predText:         row.IndPred,
@@ -5033,6 +5048,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			// REPLICA IDENTITY USING INDEX (pg_index.indisreplident).
 			// M0149-0080h.
 			newIdx.IsReplicaIdentity = pgIdx.isReplIdent
+			newIdx.IsClustered = pgIdx.isClustered // M0149-0122
 		}
 	}
 	return nil

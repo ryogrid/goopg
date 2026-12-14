@@ -40,6 +40,7 @@ const (
 	pgClassOffRelPersistence = 118
 	pgClassOffRelKind        = 119
 	pgClassOffRelNAtts       = 120
+	pgClassOffRelRowSecurity = 127 // relrowsecurity, then relforcerowsecurity (M0149-0122)
 	pgClassOffRelIsPopulated = 129 // relispopulated (02e item A)
 	pgClassOffRelReplIdent   = 130 // relreplident (M0149-0080h)
 	pgAttributeOffRelID      = 0
@@ -615,6 +616,11 @@ type PGClassRow struct {
 	// RelReplIdent holds pg_class.relreplident ('d', 'f', 'n' or 'i'). Only
 	// DecodePGClassPhysicalRow populates it. M0149-0080h.
 	RelReplIdent string
+	// RelRowSecurity and RelForceRowSecurity are pg_class.relrowsecurity and
+	// relforcerowsecurity. Only DecodePGClassPhysicalRow populates them.
+	// M0149-0122.
+	RelRowSecurity      bool
+	RelForceRowSecurity bool
 	// RelOwner is pg_class.relowner. Only DecodePGClassPhysicalRow populates
 	// it. M0146-0162.
 	RelOwner uint32
@@ -947,6 +953,10 @@ func DecodePGClassPhysicalRow(data []byte) (PGClassRow, error) {
 		RelIsShared:    relIsShared,
 		RelIsPopulated: relIsPopulated,
 		RelReplIdent:   string([]byte{data[pgClassOffRelReplIdent]}),
+
+		RelRowSecurity:      data[pgClassOffRelRowSecurity] != 0,
+		RelForceRowSecurity: data[pgClassOffRelRowSecurity+1] != 0,
+
 		RelOwner:       binary.LittleEndian.Uint32(data[pgClassOffRelOwner : pgClassOffRelOwner+4]),
 	}
 	return r, nil
@@ -1226,6 +1236,7 @@ type PGIndexRow struct {
 	IndNullsNotDistinct bool     // indnullsnotdistinct
 	IndIsPrimary        bool     // indisprimary
 	IndIsReplIdent      bool     // indisreplident (M0149-0080h)
+	IndIsClustered      bool     // indisclustered (M0149-0122)
 	IndIsValid          bool     // indisvalid (M0148-0001c3a8a)
 	IndIsReady          bool     // indisready (M0148-0001c3a8a)
 	IndCollation        []uint32 // per-key-column indcollation OIDs (M0122-0006 follow-up 3)
@@ -1250,6 +1261,7 @@ const (
 	pgIndexOffIndIsUnique         = 12
 	pgIndexOffIndNullsNotDistinct = 13
 	pgIndexOffIndIsPrimary        = 14
+	pgIndexOffIndIsClustered      = 17
 	pgIndexOffIndIsValid          = 18
 	pgIndexOffIndIsReady          = 20
 	pgIndexOffIndIsReplIdent      = 22
@@ -1273,6 +1285,7 @@ func DecodePGIndexPhysicalRow(data, bitmap []byte) (PGIndexRow, error) {
 	r.IndNullsNotDistinct = data[pgIndexOffIndNullsNotDistinct] != 0
 	r.IndIsPrimary = data[pgIndexOffIndIsPrimary] != 0
 	r.IndIsReplIdent = data[pgIndexOffIndIsReplIdent] != 0
+	r.IndIsClustered = data[pgIndexOffIndIsClustered] != 0
 	r.IndIsValid = data[pgIndexOffIndIsValid] != 0
 	r.IndIsReady = data[pgIndexOffIndIsReady] != 0
 

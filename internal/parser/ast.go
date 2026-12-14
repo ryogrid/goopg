@@ -465,6 +465,10 @@ type CreatePolicyStmt struct {
 	Roles      []string // TO role list; empty or contains "public" ⇒ PUBLIC
 	Using      Expr     // USING (expr); nil if absent
 	WithCheck  Expr     // WITH CHECK (expr); nil if absent
+
+	// UsingSQL and WithCheckSQL are the expressions as written. They are what
+	// the catalog keeps when the expression cannot be deparsed. M0149-0122.
+	UsingSQL, WithCheckSQL string
 }
 
 func (s *CreatePolicyStmt) Pos() int  { return s.pos }

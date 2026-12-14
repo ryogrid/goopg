@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21537,6 +21538,8 @@ func deleteCatalogRowsForOID(ctx *Context, dbOid uint32, relOID uint32, xmax sto
 	// reason — a DROP FOREIGN TABLE or an ALTER re-sync must not leave a stale
 	// ftrelid row behind.
 	stampForeignTableRows(ctx, relOID, xmax)
+	// M0149-0122: and its row-level security policies.
+	stampPolicyRowsOfTable(ctx, dbOid, relOID, xmax)
 }
 
 // syncEnumTypeToCatalogHeap writes a single pg_type row for an enum type into
@@ -22253,6 +22256,15 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 		}
 	}
 
+	// M0149-0122: the table's policies, as pg_policy rows.
+	if ctx.Pool != nil {
+		for i := range tbl.Policies {
+			if err := writePolicyRow(ctx, tbl, &tbl.Policies[i]); err != nil {
+				return fmt.Errorf("pg_policy %q: %w", tbl.Policies[i].Name, err)
+			}
+		}
+	}
+
 	// B5 Slice C: a view / materialized view's defining SELECT now journals as a
 	// real pg_rewrite _RETURN rule heap row (base/<dbOid>/2618, ev_action = the
 	// query as SQL text) instead of the retired RecordKindCreateMatView(102) /
@@ -22851,8 +22863,21 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 		Roles:      roles,
 		Using:      s.Using,
 		WithCheck:  s.WithCheck,
+
+		UsingSQL:     s.UsingSQL,
+		WithCheckSQL: s.WithCheckSQL,
 	}
-	tbl.Policies = append(tbl.Policies, pol)
+	// A new slice: a rollback puts the old one back.
+	tbl.Policies = append(slices.Clone(tbl.Policies), pol)
+	if !catalogHeapSyncAvailable(o.ctx) {
+		return nil
+	}
+	if err := o.ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	if err := writePolicyRow(o.ctx, tbl, &pol); err != nil {
+		return fmt.Errorf("pg_policy %q: %w", pol.Name, err)
+	}
 	return nil
 }
 
@@ -22867,17 +22892,8 @@ func (o *ddlOp) execDropPolicy(s *parser.DropPolicyStmt) error {
 		}
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
 	}
-	filtered := tbl.Policies[:0]
-	found := false
-	for _, p := range tbl.Policies {
-		if p.Name == s.Name {
-			found = true
-			continue
-		}
-		filtered = append(filtered, p)
-	}
-	tbl.Policies = filtered
-	if !found {
+	i := slices.IndexFunc(tbl.Policies, func(p catalog.PolicyInfo) bool { return p.Name == s.Name })
+	if i < 0 {
 		if s.IfExists {
 			o.ctx.AddNotice(fmt.Sprintf("policy %q for relation %q does not exist, skipping", s.Name, s.Table.Name))
 			return nil
@@ -22885,7 +22901,10 @@ func (o *ddlOp) execDropPolicy(s *parser.DropPolicyStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("policy %q for table %q does not exist", s.Name, s.Table.Name)}
 	}
-	return nil
+	polOID := tbl.Policies[i].OID
+	// A new slice: a rollback puts the old one back.
+	tbl.Policies = slices.Delete(slices.Clone(tbl.Policies), i, i+1)
+	return stampPolicyRow(o.ctx, polOID)
 }
 
 // execCreateRule records an unconditional DO-NOTHING query-rewrite rule on its

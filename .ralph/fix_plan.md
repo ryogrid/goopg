@@ -19478,13 +19478,21 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Movement: none — correctness — no plan instrument
   Parent: none
   - Reproduced: after BEGIN; ALTER TABLE u REPLICA IDENTITY FULL; ROLLBACK, pg\_class shows f instead of i, and the indisreplident flag is cleared. The rows on disk are right, so a restart restores the old values. Same area as M0149-0105.
-- [ ] **M0149-0122 — CLUSTER and row-security state are lost at a restart** \(filed 2026-12-01 by M0149-0080h; possible S2 — the apply worker RLS check reads the lost flag\)
+- [x] **M0149-0122 — CLUSTER and row-security state are lost at a restart** \(filed 2026-12-01 by M0149-0080h; possible S2 — the apply worker RLS check reads the lost flag\)
   Kind: impl
   Movement: none — durability — no plan instrument
   Parent: none
   - > **ESCALATION 2026-12-01 — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - Reproduced: after a clean restart pg\_index.indisclustered is false, relrowsecurity and relforcerowsecurity are false, and pg\_policy has no rows. The apply worker refuses a table with row security only while the flag is set \(applyworker\_privilege.go:115\), so that refusal is probably lost too \(not tested\). Policies are never enforced on scans anyway \(M0134-0163a\). Grants: M0146-0161.
   - Also reproduced: in a database other than the default one, CLUSTER plain USING ix\_plain fails with: index "ix\_plain" for table "plain" does not exist.
+  - 2026-12-15 \(done\): all three survive a restart. Design: docs/design/0100-0149/0149-0122-row-security-and-cluster-durability.md.
+    - The flags were on disk but not read back. Policies were never written; they are now pg\_policy rows with both indexes.
+    - A PG 18.3 standby parses a table's policies whenever it opens the table, so the expression is always stored as a node tree: PG's own form where goopg can write it, else one that lets no row through and carries the SQL text.
+    - Confirmed and fixed: after a restart the apply worker wrote into a table whose row security it must respect.
+    - Also fixed: CLUSTER ... USING outside the default database; pg\_policy and pg\_dump printed a Go value for a policy with an IN list.
+    - Tests: TestPort\_RowSecurityAndClusterSurviveRestart, TestPort\_ApplyWorkerRefusesRowSecurityAfterRestart, TestTableQualRoundTrip.
+    - The regress counts of rowsecurity, cluster, alter\_table and rules were stale; the same numbers are measured on the commit before this one, so they are no movement of this task.
+    - Filed: M0150-0047.
 - [ ] **M0149-0124 — two subscriptions writing to one table store a duplicate primary key** \(filed 2026-12-01 by M0149-0081a; S2 — data corruption, reproduced\)
   Kind: impl
   Movement: none — correctness — no plan instrument
@@ -19877,6 +19885,14 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Reproduced next to PG 18.3: after ALTER TABLE t RENAME TO t9, ALTER TABLE v SET SCHEMA s2 and ALTER SCHEMA s RENAME TO s9, pg\_publication\_tables lists none of them as members any more; PG lists all three under the new names. An INSERT into the renamed table is silently not sent by pgoutput \(pg\_logical\_slot\_get\_binary\_changes: PG 1 insert, goopg 0\). After a restart it is sent again; the change made before it stays lost for the subscriber. After a later DROP TABLE of another member, PG still counts 2 pg\_publication\_rel rows, goopg 0.
   - Renaming a column in a column list or a row filter probably has the same fault: Columns and RowFilters hold names and text. Not tested.
   - First step: key catalog.Publication members by table and schema OID, as pg\_publication\_rel.prrelid does, and render names when they are read.
+- [ ] **M0150-0047 — a rolled-back DDL statement makes catalog rows vanish on a PG standby** \(filed 2026-12-15 by M0149-0122; S2 — tables disappear, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0122
+  - > **ESCALATION 2026-12-15 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced: on a goopg primary with a PG 18.3 standby, BEGIN; ALTER TABLE f ENABLE ROW LEVEL SECURITY; ROLLBACK. The primary is right. On the standby the pg\_class row of f is gone, so the table does not exist there. A rolled\-back CLUSTER and DROP POLICY lost their rows in the same way.
+  - Cause: stampCatalogRowsTuple \(executor/operators\_ddl.go\) sets HEAP\_XMAX\_COMMITTED together with xmax, before the transaction commits, and the page goes to the WAL as a full image. PG trusts hint bits. It is left out only for a subtransaction, for exactly this reason. The same data directory started with PG should show it too \(not tested\).
+  - First step: never set the hint there. The comment says goopg's own scans need it, because a conservative snapshot may keep the old row visible after the commit; find that case first and fix it in the visibility check.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

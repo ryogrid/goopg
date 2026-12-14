@@ -1897,6 +1897,26 @@ type PolicyInfo struct {
 	// ` USING ((expr))` / ` WITH CHECK ((expr))` byte-identically to real pg_dump.
 	Using     parser.Expr
 	WithCheck parser.Expr
+	// UsingSQL and WithCheckSQL are the expressions as written. M0149-0122.
+	UsingSQL, WithCheckSQL string
+}
+
+// PolicyExprSQL is the text pg_get_expr shows for a policy expression: the
+// deparsed form when it parses back to itself, else the text as written.
+// formatExprForAttrdef does not cover every expression (IN lists, subqueries);
+// it printed a Go value for the others. M0149-0122.
+func PolicyExprSQL(e parser.Expr, src string) string {
+	if e == nil {
+		return ""
+	}
+	sql := formatExprForAttrdef(e)
+	if src == "" {
+		return sql
+	}
+	if back, err := parser.ParseExpr(sql); err != nil || formatExprForAttrdef(back) != sql {
+		return "(" + src + ")"
+	}
+	return sql
 }
 
 // RuleInfo describes one unconditional DO-NOTHING query-rewrite rule created
@@ -17530,10 +17550,10 @@ func (c *InMemory) PGPolicyRowsForDBOid(dbOid uint32) [][]string {
 			// omits the clause).
 			var polqual, polwithcheck string
 			if pol.Using != nil {
-				polqual = formatExprForAttrdef(pol.Using)
+				polqual = PolicyExprSQL(pol.Using, pol.UsingSQL)
 			}
 			if pol.WithCheck != nil {
-				polwithcheck = formatExprForAttrdef(pol.WithCheck)
+				polwithcheck = PolicyExprSQL(pol.WithCheck, pol.WithCheckSQL)
 			}
 			cmd := pol.Command
 			if cmd == 0 {

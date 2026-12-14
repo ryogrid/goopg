@@ -3500,6 +3500,7 @@ create_policy_stmt:
 				}
 				st.Roles = $8
 				st.Using, st.WithCheck = $9, $10
+				st.UsingSQL, st.WithCheckSQL = yylex.(*lexerState).takePolicySQL()
 				$$ = st
 			}
 
@@ -3525,11 +3526,11 @@ policy_role_list:
 
 opt_policy_using:
 		/* empty */                 { $$ = (Expr)(nil) }
-	| USING '(' a_expr ')'          { $$ = $3 }
+	| USING '(' a_expr ')'          { yylex.(*lexerState).notePolicySQL(0, $<p>2+1, $<p>4); $$ = $3 }
 
 opt_policy_check:
 		/* empty */                 { $$ = (Expr)(nil) }
-	| WITH CHECK '(' a_expr ')'     { $$ = $4 }
+	| WITH CHECK '(' a_expr ')'     { yylex.(*lexerState).notePolicySQL(1, $<p>3+1, $<p>5); $$ = $4 }
 
 /* ============================================================================
    P5.10 — ALTER SEQUENCE / TYPE / DOMAIN.

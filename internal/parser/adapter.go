@@ -67,6 +67,9 @@ type lexerState struct {
 	// slot because the INTO clause is parsed BEFORE the FROM list, so an outer
 	// select's target is already recorded when an inner subquery reduces.
 	intoFor map[*SelectStmt]*intoTarget
+	// policySQL is the source text of a CREATE POLICY's USING and WITH CHECK
+	// expressions. M0149-0122.
+	policySQL [2]string
 	prevPos  int    // absolute Pos of the token before that (mid-rule pos capture)
 
 	// base_yylex one-token pushback (base_yylex.go)
@@ -129,6 +132,21 @@ func (l *lexerState) spanTextUpTo(end int) string {
 		return ""
 	}
 	return strings.TrimSpace(l.src[l.spanStart:end])
+}
+
+// notePolicySQL keeps src[start:end], a policy expression without its
+// parentheses, for takePolicySQL.
+func (l *lexerState) notePolicySQL(i, start, end int) {
+	if start >= 0 && start <= end && end <= len(l.src) {
+		l.policySQL[i] = strings.TrimSpace(l.src[start:end])
+	}
+}
+
+// takePolicySQL returns the USING and WITH CHECK texts and forgets them.
+func (l *lexerState) takePolicySQL() (using, check string) {
+	using, check = l.policySQL[0], l.policySQL[1]
+	l.policySQL = [2]string{}
+	return using, check
 }
 
 // lexResult is one mapped terminal plus its semantic values and position.

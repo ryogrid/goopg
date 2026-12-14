@@ -3646,6 +3646,69 @@ func reloadUserEventTriggersFromHeapMode(mgr *storage.Manager, cat *catalog.InMe
 	return nil
 }
 
+// reloadPoliciesFromHeap puts the pg_policy rows back on their tables. A
+// policy whose expression cannot be read is an error: dropping it silently
+// would lose an access rule. M0149-0122.
+func reloadPoliciesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
+	cols := executor.PGPolicyColumnsPG18()
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3256, Fork: storage.MainFork}
+	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_policy",
+		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
+			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
+			d := make(executor.Row, len(cols))
+			if derr := executor.DecodeRowIntoMctxPGTuple(d, cols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
+				return nil, false, derr
+			}
+			return d, false, nil
+		})
+	if err != nil {
+		return err
+	}
+	for _, raw := range rows {
+		d := raw.(executor.Row)
+		tbl, ok := cat.LookupTableByOID(uint32(d[2].Int), catalog.NamespaceDBOid(heapDBOid))
+		if !ok || tbl == nil {
+			continue
+		}
+		pol := catalog.PolicyInfo{
+			OID:        uint32(d[0].Int),
+			Name:       d[1].StringValue(),
+			Command:    '*',
+			Permissive: d[4].BoolValue(),
+		}
+		if cmd := d[3].StringValue(); cmd != "" {
+			pol.Command = cmd[0]
+		}
+		for _, r := range executor.ParseTextArrayLiteral(d[5].StringValue()) {
+			oid, perr := strconv.ParseUint(r, 10, 32)
+			if perr != nil {
+				return fmt.Errorf("policy %q: polroles %q: %w", pol.Name, d[5].StringValue(), perr)
+			}
+			pol.Roles = append(pol.Roles, uint32(oid))
+		}
+		colnames := make([]string, len(tbl.Columns))
+		for _, c := range tbl.Columns {
+			if c.Ordinal < len(colnames) {
+				colnames[c.Ordinal] = c.Name
+			}
+		}
+		for _, q := range []struct {
+			col int
+			e   *parser.Expr
+			src *string
+		}{{6, &pol.Using, &pol.UsingSQL}, {7, &pol.WithCheck, &pol.WithCheckSQL}} {
+			if d[q.col].IsNull() {
+				continue
+			}
+			if *q.e, *q.src, err = nodes.DecodeTableQual(d[q.col].StringValue(), colnames); err != nil {
+				return fmt.Errorf("policy %q on table %q: %w", pol.Name, tbl.Name, err)
+			}
+		}
+		tbl.Policies = append(tbl.Policies, pol)
+	}
+	return nil
+}
+
 // reloadUserPublicationsFromHeap is B3.3's publication reload — the generic
 // heap-scan replacement for the pg_publication half of the retired
 // replayPubSubDDLRecords scanner (kinds 50-52; subscription kinds 53-55 stay

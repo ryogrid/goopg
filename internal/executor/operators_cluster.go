@@ -56,9 +56,10 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 	// Try schema-qualified first (e.g. "public.test1"), then bare name
 	// (e.g. "test1") for user tables created without an explicit schema.
 	if o.ctx != nil && o.ctx.Catalog != nil {
-		tbl, ok := o.ctx.Catalog.LookupTable(*o.stmt.Target)
+		dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+		tbl, ok := o.ctx.Catalog.LookupTable(*o.stmt.Target, dbOid)
 		if !ok && o.stmt.Target.Schema != "" {
-			tbl, ok = o.ctx.Catalog.LookupTable(parser.ObjectName{Name: o.stmt.Target.Name})
+			tbl, ok = o.ctx.Catalog.LookupTable(parser.ObjectName{Name: o.stmt.Target.Name}, dbOid)
 		}
 		if !ok {
 			return nil, &ExecError{
