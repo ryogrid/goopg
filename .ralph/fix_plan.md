@@ -19400,13 +19400,17 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Movement: none — concurrency correctness — no plan instrument
   Parent: none
   - Found by reading the code; not reproduced. logicalrep\_rel\_open takes RowExclusiveLock and holds it to the end of the transaction. goopg's apply worker takes none, and DROP COLUMN edits tbl.Columns in place \(operators\_ddl.go:29787, 29846\). DDL between openRel / columnMapValid and the write could still cause a panic or a wrong\-column write. First step: reproduce with \-race. If it is confirmed, this is S2 and needs an escalation.
-- [ ] **M0149-0111 — the physical walsender sends WAL the primary has not flushed, and counts memory copies as WAL reads** \(filed 2026\-11\-30 by M0149\-0080b; possible S2 — standby divergence; nearby, not worked\)
+- [x] **M0149-0111 — the physical walsender sends WAL the primary has not flushed, and counts memory copies as WAL reads** \(filed 2026\-11\-30 by M0149\-0080b; possible S2 — standby divergence; nearby, not worked\)
   Kind: impl
   Movement: none — replication durability — no plan instrument
   Parent: none
   - > **ESCALATION 2026\-11\-30 \(possible S2, NOT reproduced\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - Found by reading the code. RecordIterator.NextRaw is bounded by WrittenLSN; PG's XLogSendPhysical stops at GetFlushRecPtr \(GetStandbyFlushRecPtr when cascading\). After a primary crash, a standby could hold WAL the primary lost, and then diverge. First step: reproduce it.
   - CountWALSenderRead \(walsender.go:863, M0149\-0077d\) counts every chunk as a read, including chunks served from the ring. PG tries WALReadFromBuffers first and counts only what WALRead reads from the file. So 001\_stream\_rep's pg\_stat\_io poll passes on counts that may not be file reads. Re\-check that poll when this is fixed. The SQL decoding functions \(sql\_slot\_changes.go:93\) also stop at WrittenLSN instead of the flush position, and they do not count their reads.
+  - Done 2026-12-14, reproduced first: after a SIGKILL of a primary with synchronous\_commit = off the standby had 8 rows the primary had lost, the two diverged, and a PG 18.3 standby ended with PANIC: failed to add tuple. The walsender now stops at the flush position \(RecordIterator.SetFlushedReads\); so do IDENTIFY\_SYSTEM, the SQL decoding functions and the synchronous-commit wait, and START\_REPLICATION past it is refused. Test: TestPort\_StandbyNeverAheadOfPrimaryCrash. Design: 0149-0111-walsender-flushed-wal.md.
+  - Also fixed, data corruption, reproduced: nextval and setval logged without a transaction ID, so nothing flushed them, and after a crash a sequence handed out the same values again. Test: TestPort\_NextvalSurvivesCrash.
+  - pg\_stat\_io counts segment-file reads only. The 001 ports' poll passed on memory copies before; the port now turns goopg's extra WAL buffer off \(goopg.wal\_sender\_memory\_buffer = 0\).
+  - Seen, not from this change: TestTemplateCloneEquivalence \(internal/testutil/cluster\) fails on HEAD too: the clone differs at pg\_stat/pgstat.stat.
 - [ ] **M0149-0113 — a goopg publisher crashed once: slice bounds out of range \[44:39\]** \(filed 2026\-11\-30 by M0149\-0080d; S2 — server crash, cause unknown\)
   Kind: impl
   Movement: none — crash fix — no plan instrument
@@ -19849,6 +19853,11 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - ALTER TABLE ... ADD COLUMN b int GENERATED ALWAYS AS \(a + 1\) STORED makes an ordinary column: attgenerated is empty, old and new rows read NULL \(PG fills both\). execAlterTableAddColumn does not copy the Generated fields.
   - ALTER COLUMN ... DROP EXPRESSION and SET EXPRESSION AS \(...\) succeed and change nothing \(goopg\_ext.y accepts them as no-ops\).
   - GENERATED ALWAYS AS \("Mixed Name" - 1\): the stored text is Mixed Name - 1, so the column is NULL and pg\_dump writes invalid SQL. joinGeneratedExprTokens \(parser/ddl.go\) does not quote TokenQuotedIdent.
+- [ ] **M0150-0045 — TestTemplateCloneEquivalence fails: the cloned data directory differs at pg\_stat/pgstat.stat** \(filed 2026-12-14 by M0149-0111\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0111
+  - go test ./internal/testutil/cluster fails on 838ec28b7: clone differs from direct init at pg\_stat/pgstat.stat. The package is not part of the units gate. First step: find what in the file differs between two inits \(a timestamp, most likely\) and leave it out of the comparison, as the test does for other such fields.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

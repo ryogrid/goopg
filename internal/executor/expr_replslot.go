@@ -228,6 +228,13 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 	if ctx.WAL != nil && ctx.TxnMgr != nil {
 		_ = LogStandbySnapshot(ctx.WAL, ctx.TxnMgr)
 	}
+	// DecodingContextFindStartpoint has read the WAL up to the slot's start,
+	// so it is flushed. M0149-0111.
+	if ctx.WAL != nil {
+		if err := ctx.WAL.FlushUpTo(ctx.WAL.WrittenLSN()); err != nil {
+			return Datum{}, err
+		}
+	}
 	// CreateInitDecodingContext: catalog_xmin =
 	// GetOldestSafeDecodingTransactionId. M0149-0036.
 	if ctx.TxnMgr != nil {

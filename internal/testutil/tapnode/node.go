@@ -185,6 +185,21 @@ func (n *Node) Stop(mode StopMode) {
 	n.running = false
 }
 
+// Crash ends the server with SIGKILL, so WAL it has not written yet is lost.
+// Stop(StopImmediate) is not enough for that on goopg, which writes its WAL
+// buffers out first. On PG it is Stop(StopImmediate).
+func (n *Node) Crash() {
+	n.t.Helper()
+	if n.g == nil {
+		n.Stop(StopImmediate)
+		return
+	}
+	if err := n.g.Kill(); err != nil {
+		n.t.Fatalf("tapnode %s (%s): crash: %v", n.name, n.flavor, err)
+	}
+	n.running = false
+}
+
 // SafePSQL is Cluster.pm's safe_psql(dbname, sql): it runs sql through the
 // PG 18.3 psql with ON_ERROR_STOP, fails the test on any error, and returns
 // the unaligned, tuples-only output with the trailing newline removed.

@@ -329,7 +329,7 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 		if standbyWait.caughtUp(rec.EndLSN) {
 			return nil
 		}
-		return standbyWait.wait(ctx, max(rec.EndLSN, s.cfg.WAL.WrittenLSN()))
+		return standbyWait.wait(ctx, max(rec.EndLSN, s.cfg.WAL.FlushedLSN()))
 	})
 
 	// Receive-side goroutine: parse standby-status frames so the

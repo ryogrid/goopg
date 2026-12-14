@@ -187,7 +187,7 @@ func (s *Handler) runSQLDecoding(dec *xlog.Decoder, col *sqlChangeCollector, slo
 	s.logDecodingStart(slot)
 	// Decode up to the end of WAL as of the call (GetFlushRecPtr in
 	// pg_logical_slot_get_changes_guts).
-	end := s.cfg.WAL.WrittenLSN()
+	end := s.endOfWALForDecoding()
 	// pg_logical_slot_get_changes_guts → WaitForStandbyConfirmation(end of
 	// WAL): a failover slot waits for synchronized_standby_slots first.
 	// M0149-0072e.
@@ -390,7 +390,7 @@ func (s *Handler) SQLSlotAdvance(pid int32, slotName string, moveto uint64, phys
 		return 0, err
 	}
 	defer it.Close()
-	end := min(moveto, s.cfg.WAL.WrittenLSN())
+	end := min(moveto, s.endOfWALForDecoding())
 	it.SetReadLimit(func() uint64 { return end })
 	prev := slot.RestartLSN
 	for it.ConsumedThrough() < end {
@@ -420,4 +420,15 @@ func (s *Handler) SQLSlotAdvance(pid int32, slotName string, moveto uint64, phys
 		return 0, err
 	}
 	return after.ConfirmedFlushLSN, nil
+}
+
+// endOfWALForDecoding is where the SQL decoding functions stop: the flush
+// position (GetFlushRecPtr), so a change they return cannot be lost by a
+// crash. In recovery the WAL written here came from the primary, which had
+// flushed it.
+func (s *Handler) endOfWALForDecoding() uint64 {
+	if s.inRecovery() {
+		return s.cfg.WAL.WrittenLSN()
+	}
+	return s.cfg.WAL.FlushedLSN()
 }

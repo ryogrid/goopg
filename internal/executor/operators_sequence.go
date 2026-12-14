@@ -513,6 +513,7 @@ func writeSequenceCounter(ctx *Context, name string, rewriteInit bool) (p xlog.S
 	s.logHorizon = s.loggedHorizonLocked(cur, called)
 	s.hasLogged = true
 	s.mu.Unlock()
+	assignXIDForSequenceWAL(ctx, name, p.DBOid)
 	// B1.3b: the COUNTER journals as XLOG_SEQ_LOG — a rewrite of the
 	// sequence relation's single physical page (replacing the retired
 	// RecordKindSequenceState). Best-effort like the walLog* helpers.
@@ -551,6 +552,17 @@ func SnapshotSequenceState(name string, dbOid uint32) (xlog.SequenceStatePayload
 	return s.payloadLocked(s.current.Load(), s.called.Load()), true
 }
 
+// assignXIDForSequenceWAL gives the transaction an xid before it logs a
+// sequence change, as nextval_internal, do_setval and AlterSequence do
+// (sequence.c): its commit then flushes the WAL and waits for the synchronous
+// standbys. Without one a crash could hand out the same value twice. A context
+// with no transaction manager (an undo) has nothing to commit. M0149-0111.
+func assignXIDForSequenceWAL(ctx *Context, name string, dbOid uint32) {
+	if ctx.TxnMgr != nil && !sequenceIsUnlogged(ctx, name, dbOid) {
+		_ = ctx.MaterializeWriterXID()
+	}
+}
+
 // maybePreLogNextval WAL-logs the sequence state with the counter advanced
 // SEQ_LOG_VALS (32) values ahead of the just-fetched v, when v has crossed the
 // previously logged horizon. Mirrors upstream sequence.c: replaying the
@@ -583,6 +595,7 @@ func (s *seqState) maybePreLogNextval(ctx *Context, v int64) {
 	s.logHorizon = horizon
 	s.hasLogged = true
 	s.mu.Unlock()
+	assignXIDForSequenceWAL(ctx, p.Name, p.DBOid)
 	// B1.3b: the pre-log horizon rides XLOG_SEQ_LOG (crash restarts at the
 	// horizon, skipping ≤ SEQ_LOG_VALS values — PG-identical).
 	WriteSequencePageAndLog(ctx, p.Name, p.DBOid, p.Current, 0, p.Called)

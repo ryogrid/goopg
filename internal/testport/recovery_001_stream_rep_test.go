@@ -102,6 +102,12 @@ func runStreamRep(t *testing.T, nodePrimary *tapnode.Node, standbyFromBackup fun
 		return rc
 	}
 
+	if nodePrimary.Flavor() == tapnode.Goopg {
+		// goopg keeps recent WAL in a buffer for its walsenders, beyond
+		// wal_buffers; PG has none, so there they read the segment files,
+		// which the pg_stat_io poll below waits for. M0149-0111.
+		nodePrimary.AppendConf("goopg.wal_sender_memory_buffer = 0")
+	}
 	nodePrimary.Start()
 	backupName := "my_backup"
 	bkp := nodePrimary.Backup(backupName)

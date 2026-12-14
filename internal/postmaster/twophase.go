@@ -440,7 +440,7 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 		// waits for the synchronous standbys like any commit (M0149-0016).
 		if ctx != nil && ctx.SyncRep != nil && ctx.WAL != nil &&
 			ctx.SyncCommitMode != xlog.SyncRepOff && ctx.SyncRep.NeedsWait() {
-			_ = ctx.SyncRep.WaitForLSN(ctx.Ctx, ctx.WAL.WrittenLSN(), ctx.SyncCommitMode)
+			_ = ctx.SyncRep.WaitForLSN(ctx.Ctx, ctx.WAL.FlushedLSN(), ctx.SyncCommitMode)
 		}
 		if isCommit {
 			return w.WriteCommandComplete("COMMIT PREPARED")
