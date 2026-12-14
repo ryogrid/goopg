@@ -22086,7 +22086,7 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	// pg_attrdef rows via deleteCatalogRowsForOID before a re-sync (ALTER), so
 	// this is a fresh write. A real PG standby replays the heap inserts.
 	for _, col := range tbl.Columns {
-		if col.Dropped || col.DefaultExpr == nil {
+		if col.Dropped {
 			continue
 		}
 		adbin := canonicalAttrdefText(col)

@@ -356,6 +356,16 @@ func loadColumnDefaultsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 			return err
 		}
 	}
+	// AttrDefaultFetch's "pg_attrdef record(s) missing" warning: clusters
+	// written before M0149-0100 have no row for a generated column.
+	for _, tbl := range cat.AllTables() {
+		for _, col := range tbl.Columns {
+			if col.GeneratedAlways && col.GeneratedExpr == "" {
+				slog.Warn("generation expression of a column is missing from pg_attrdef; new rows get NULL until the column is created again",
+					"relation", tbl.QualifiedName(), "column", col.Name)
+			}
+		}
+	}
 	return nil
 }
 
@@ -363,7 +373,9 @@ func loadColumnDefaultsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 // live pg_attrdef row's adbin onto the owning table's column (matched by
 // adrelid → table OID, adnum → 1-based ordinal). A missing/empty heap is a
 // no-op. A deparse/reparse gap for one column degrades to the pre-record state
-// (NULL default) rather than failing startup, matching the old replay.
+// (NULL default) rather than failing startup, matching the old replay. The row
+// of a generated column (attgenerated, set by loadUserTablesFromHeap) holds its
+// generation expression.
 func loadColumnDefaultsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	type adRow struct {
 		adrelid uint32
@@ -397,15 +409,17 @@ func loadColumnDefaultsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory
 		if !ok || tbl == nil {
 			continue // table dropped since the row was written
 		}
-		expr, perr := rebuildAttrdefExpr(ad.adbin)
-		if perr != nil {
-			continue
-		}
 		for i := range tbl.Columns {
-			if tbl.Columns[i].Ordinal+1 == int(ad.adnum) {
-				tbl.Columns[i].DefaultExpr = expr
-				break
+			col := &tbl.Columns[i]
+			if col.Ordinal+1 != int(ad.adnum) {
+				continue
 			}
+			if col.GeneratedAlways {
+				col.GeneratedExpr = ad.adbin
+			} else if expr, perr := rebuildAttrdefExpr(ad.adbin); perr == nil {
+				col.DefaultExpr = expr
+			}
+			break
 		}
 	}
 	return nil

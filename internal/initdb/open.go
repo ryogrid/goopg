@@ -4270,6 +4270,10 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 				// retired kind-65 IdentityKind marker's replacement).
 				IdentityColumn: ar.AttIdentity != 0,
 				IdentityAlways: ar.AttIdentity == 'a',
+				// The expression follows from pg_attrdef
+				// (loadColumnDefaultsFromHeap). M0149-0100.
+				GeneratedAlways:  ar.AttGenerated != 0,
+				GeneratedVirtual: ar.AttGenerated == 'v',
 				// The domain, whose constraints INSERT and UPDATE check. P0-E25.
 				DeclaredTypeName: declared,
 			}

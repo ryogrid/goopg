@@ -19346,7 +19346,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Kind: impl
   Parent: none
   - Nearby defect \(found by M0149\-0046e\), filed, not worked. pg\_attribute.atttypid for an int4range / tstzrange column is text \(25\), because catalog.TypeNameToOID falls back to text for range names. The catalog reload rebuilds the column as text, so after a restart range\_in canonicalisation, range operators' typing and range\_out styling no longer apply. PG stores the range type OIDs \(3904 int4range, 3910 tstzrange, …\).
-- [ ] **M0149-0100 — generated columns stop being generated after a server restart** \(filed 2026\-11\-26 by M0149\-0048b; S2 — wrong results\)
+- [x] **M0149-0100 — generated columns stop being generated after a server restart** \(filed 2026\-11\-26 by M0149\-0048b; S2 — wrong results\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
   Parent: none
@@ -19354,6 +19354,8 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     > continues with the banner\.
   - Repro \(fresh `goopg init`\): `CREATE TABLE tab1 \(a int PRIMARY KEY, b int GENERATED ALWAYS AS \(a \* 2\) STORED, c int GENERATED ALWAYS AS \(a \* 3\) VIRTUAL\)`; restart the server; `INSERT INTO tab1 \(a\) VALUES \(5\); SELECT \* FROM tab1` → `5||` \(PG: `5|10|15`\). After the restart `pg_attrdef` has no row for tab1, and the in\-memory catalog.Column has an empty GeneratedExpr, so pg\_get\_publication\_tables and pgoutput also treat b and c as ordinary columns. pg\_attribute \(a heap read\) still shows attgenerated s / v.
   - First step: find where the restart reload rebuilds catalog.Column \(internal/initdb catalog\_heap\_reload.go / open.go\) and restore GeneratedExpr / GeneratedVirtual from pg\_attrdef \+ attgenerated, then check the write side persists the pg\_attrdef row for a generated column.
+  - Done 2026-12-14: syncTableToCatalogHeap writes a pg\_attrdef row for a generated column too, and the reload restores GeneratedAlways, GeneratedVirtual and GeneratedExpr. Test: TestPort\_GeneratedColumnsSurviveRestart, on goopg and PG 18.3. Design: 0149-0100-generated-columns-restart.md.
+  - A cluster written by an older goopg has lost the expressions; the server warns about each such column at startup. Found alongside: M0150-0044.
 - [ ] **M0149-0101 — equality under a nondeterministic ICU collation compares bytes** \(filed 2026\-11\-26 by M0149\-0049a; wrong results\)
   Kind: impl
   Parent: none
@@ -19838,6 +19840,15 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - INSERT ... SELECT of an enum column fails: kind 9 cannot encode as en. The same for oidvector from a literal: expected bytes for oidvector, got kind 3.
   - CREATE INDEX \(btree\) is refused for macaddr, macaddr8, jsonb, bit, varbit, ranges, multiranges, tsvector, tsquery, pg\_lsn, xid8, tid and oidvector.
   - An index with an explicit operator class \(text\_pattern\_ops\) or a non-C collation, and a hash index, refuse values over 2704 bytes that PG stores; INCLUDE columns are not stored in the index at all.
+- [ ] **M0150-0044 — most generation expressions store NULL, and ALTER TABLE ignores generated columns** \(filed 2026-12-14 by M0149-0100; S2 — wrong results, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0100
+  - > **ESCALATION 2026-12-14 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Without any restart, these generation expressions store NULL with no error: upper\(t\), length\(t\), n * 1.5 \(stores 2.5 for 2.5\), CASE, extract\(year from d\), a > 1 AND t IS NOT NULL. computeGeneratedColumns uses its own small evaluator \(evalGenExpr, executor/operators\_generated.go\), gives NULL for what it does not know and drops its errors. First step: resolve the expression over the table as ResolveIndexPredicate does for index expressions, evaluate it with evalExpr, and return the error \(ExecComputeStoredGenerated\).
+  - ALTER TABLE ... ADD COLUMN b int GENERATED ALWAYS AS \(a + 1\) STORED makes an ordinary column: attgenerated is empty, old and new rows read NULL \(PG fills both\). execAlterTableAddColumn does not copy the Generated fields.
+  - ALTER COLUMN ... DROP EXPRESSION and SET EXPRESSION AS \(...\) succeed and change nothing \(goopg\_ext.y accepts them as no-ops\).
+  - GENERATED ALWAYS AS \("Mixed Name" - 1\): the stored text is Mixed Name - 1, so the column is NULL and pg\_dump writes invalid SQL. joinGeneratedExprTokens \(parser/ddl.go\) does not quote TokenQuotedIdent.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
