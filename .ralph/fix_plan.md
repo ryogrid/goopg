@@ -19447,12 +19447,17 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     - Tests: subscription\_privilege\_test.go. The Subscription, dump, role and privilege testport families pass.
     - Not covered: the check that the publisher really asked for the password \(M0150\-0004\). ALTER / DROP PUBLICATION have the same hole as this task had \(M0146\-0162a\).
   Movement: yes — regress subscription 107→88
-- [ ] **M0149-0117 — a failed DROP SUBSCRIPTION restores the subscription without its table sync state** \(filed 2026\-11\-30 by M0149\-0080e; possible S2 — lost changes, NOT reproduced\)
+- [x] **M0149-0117 — a failed DROP SUBSCRIPTION restores the subscription without its table sync state** \(filed 2026\-11\-30 by M0149\-0080e; possible S2 — lost changes, NOT reproduced\)
   Kind: impl
   Movement: none — correctness — no plan instrument
   Parent: none
   - > **ESCALATION 2026\-11\-30 \(possible S2, from reading the code\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - execDropSubscription drops the registry entry and its pg\_subscription\_rel rows before it drops the publisher slot. When the slot drop fails, CreateSubscriptionDuringRecovery restores only the entry. The worker would then find no row for any table and skip every change while still confirming it. PG rolls the whole command back. First step: reproduce it with an unreachable publisher.
+  - 2026-12-15 \(done\): reproduced, and worse than filed: after a failed or rolled\-back DROP and a restart of the subscriber, every later change was silently lost. Design: docs/design/0100-0149/0149-0117-failed-drop-subscription.md.
+    - Cause: the pg\_subscription\_rel rows were deleted through a hook that commits by itself. They now go in the DROP's own transaction, and the publisher's slots are dropped last, as in PG.
+    - The launcher is woken only when the subscription and its table states are both back.
+    - ALTER SUBSCRIPTION ... SET PUBLICATION / REFRESH: the sync slots of tables that leave are dropped before their rows go, so a failure there keeps the rows \(no test of its own\).
+    - Test: TestPort\_FailedDropSubscriptionKeepsReplicating, with a PG 18.3 subscriber as the oracle.
 - [ ] **M0149-0118 — old tuples are logged without flattening their out-of-line values** \(filed 2026\-11\-30 by M0149\-0080f; replication stops with an error; nearby, not worked\)
   Kind: impl
   Movement: none — logical decoding — no plan instrument

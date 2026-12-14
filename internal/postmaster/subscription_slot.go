@@ -45,9 +45,8 @@ func (s *Server) subscriptionSlotHooks() (create func(subName, conninfo, slotNam
 		}
 	}
 	drop = func(subOID uint32, conninfo, slotName string, syncRels []uint32) ([]string, error) {
-		// DropSubscription stops the subscription's workers before it
-		// drops the slot; the apply worker would keep it active.
-		s.applyLauncher.StopWorker(subOID)
+		// DROP SUBSCRIPTION has stopped the apply worker, which would keep
+		// the slot active.
 		// The slots of unfinished table syncs come first. Without a main
 		// slot an unreachable publisher is no error: the user cleans up.
 		var dropped []string

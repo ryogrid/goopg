@@ -502,6 +502,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			ectx.RefreshSubscriptionOnPublisher = s.subscriptionSlotHooks()
 		ectx.CheckPublicationsOriginOnPublisher = s.checkPublicationsOrigin
 		ectx.AlterSubscriptionSlot = s.alterSubscriptionSlot
+		ectx.StopSubscriptionWorker = s.applyLauncher.StopWorker
 	}
 	ectx.DataDir = s.cfg.DataDir
 	// Keep the connection-time role set + auth UserStore in sync when the

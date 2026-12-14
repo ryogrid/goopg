@@ -717,6 +717,9 @@ type Context struct {
 	// failover is the subscription's failover option, the slot's FAILOVER
 	// (walrcv_create_slot). M0149-0072a.
 	CreateSubscriptionSlot func(subName, conninfo, slotName string, failover bool) error
+	// StopSubscriptionWorker stops a subscription's apply worker and waits for
+	// it to exit (logicalrep_worker_stop). nil without a server. M0149-0117.
+	StopSubscriptionWorker func(subOID uint32)
 	// DropSubscriptionSlot also drops the slots of the table syncs of
 	// syncRels, the tables not synchronized yet, and returns the names of
 	// all slots it dropped. slotName is empty for slot_name = NONE.

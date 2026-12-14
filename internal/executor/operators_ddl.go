@@ -1892,20 +1892,37 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 		return err
 	}
 	dropOID := sub.OID
-	// DropSubscription's order: the subscription goes away, its workers stop
-	// (the hook stops the apply worker, which the registry removal keeps
-	// from being restarted), then the slot is dropped on the publisher
-	// (ReplicationSlotDropAtPubNode, missing_ok = false). A failure rolls
-	// PG's whole DROP back; goopg restores the registry entry. A slot left
-	// behind would pin WAL on the publisher forever.
 	var syncRels []uint32
 	for _, sr := range o.ctx.PubSub.SubscriptionRels(dropOID) {
 		if sr.State != catalog.SubRelStateReady && sr.State != catalog.SubRelStateSyncDone {
 			syncRels = append(syncRels, sr.RelOID)
 		}
 	}
+	// When the DROP is rolled back the undo journal puts the subscription and
+	// its table states back together; the worker is started after that (undos
+	// run in reverse order). Started with the subscription but without the
+	// table states it would skip every change and confirm it. M0149-0117.
+	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() && o.ctx.OnSubscriptionChange != nil {
+		sess.RecordSavepointUndo(o.ctx.OnSubscriptionChange)
+	}
+	// DropSubscription's order: the subscription goes away, its workers stop
+	// (the launcher does not start one for a subscription it does not find),
+	// the catalog rows go, and the slots on the publisher are dropped last,
+	// because that cannot be rolled back. A slot left behind would pin WAL on
+	// the publisher forever, so a failure there fails the DROP
+	// (ReplicationSlotDropAtPubNode, missing_ok = false).
 	if err := o.ctx.PubSub.DropSubscription(s.Name, subDBOid); err != nil {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: err.Error()}
+	}
+	if o.ctx.StopSubscriptionWorker != nil {
+		o.ctx.StopSubscriptionWorker(dropOID)
+	}
+	if err := syncSubscriptionRow(o.ctx, dropOID, nil); err != nil {
+		return fmt.Errorf("pg_subscription heap delete: %w", err)
+	}
+	// RemoveSubscriptionRel.
+	if err := JournalSubscriptionRel(o.ctx, catalog.SubscriptionRel{SubID: dropOID}, true); err != nil {
+		return fmt.Errorf("pg_subscription_rel heap delete: %w", err)
 	}
 	if (sub.SlotName != "" || len(syncRels) > 0) && o.ctx.DropSubscriptionSlot != nil {
 		dropped, err := o.ctx.DropSubscriptionSlot(sub.OID, sub.Conninfo, sub.SlotName, syncRels)
@@ -1913,16 +1930,8 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 			o.ctx.AddNotice(fmt.Sprintf("dropped replication slot \"%s\" on publisher", slot))
 		}
 		if err != nil {
-			o.ctx.PubSub.CreateSubscriptionDuringRecovery(sub)
-			if o.ctx.OnSubscriptionChange != nil {
-				o.ctx.OnSubscriptionChange()
-			}
 			return err
 		}
-	}
-	// B4.4: xmax-stamp the pg_subscription heap row (replaces kind 54).
-	if err := syncSubscriptionRow(o.ctx, dropOID, nil); err != nil {
-		return fmt.Errorf("pg_subscription heap delete: %w", err)
 	}
 	// replorigin_drop_by_name("pg_<subid>"). A failed DROP keeps the
 	// origin's progress. M0149-0081b.

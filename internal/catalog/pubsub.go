@@ -1019,24 +1019,19 @@ func (p *PubSub) SetSubscriptionPublications(name string, publications []string,
 // re-CREATE under the same name doesn't inherit stale state.
 // dbOid is variadic (mirrors LookupPublication); omitted defaults to
 // DefaultDBOid. M0119-0004 (DU-002 per-DB subscription scoping).
+// The caller removes the pg_subscription and pg_subscription_rel rows in its
+// own transaction, so a DROP that fails or is rolled back keeps them; the
+// subscription-rel hook, which writes in a transaction of its own, is not
+// called. M0149-0117.
 func (p *PubSub) DropSubscription(name string, dbOid ...uint32) error {
-	var fire func()
-	defer func() {
-		if fire != nil {
-			fire()
-		}
-	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	key := subMapKey(oid, name)
-	if _, ok := p.subscriptions[key]; !ok {
+	key := subMapKey(resolveDBOid(dbOid), name)
+	sub, ok := p.subscriptions[key]
+	if !ok {
 		return ErrSubscriptionNotFound
 	}
-	if sub := p.subscriptions[key]; sub != nil {
-		if _, had := p.subRels[sub.OID]; had {
-			fire = p.subRelFire(*sub, SubscriptionRel{SubID: sub.OID}, true)
-		}
+	if sub != nil {
 		delete(p.subRels, sub.OID)
 	}
 	delete(p.subscriptions, key)

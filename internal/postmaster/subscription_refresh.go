@@ -113,11 +113,15 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 
 	// RemoveSubscriptionRel for rows whose table left the list. PG
 	// drops every row whose rel is not in the NEW table list,
-	// TRUNCATEing the rel first (TRUNCATE half ledgered).
+	// TRUNCATEing the rel first (TRUNCATE half ledgered). PG removes the rows
+	// first and a failed slot drop rolls that back; here the rows go at once,
+	// so the slots come first: a failure keeps the old publication list, and
+	// the apply worker skips the changes of a table without a row. M0149-0117.
+	var removedRels []uint32
 	var removedSyncSlots []string
 	for _, sr := range s.cfg.PubSub.SubscriptionRels(subOID) {
 		if _, in := rels[sr.RelOID]; !in {
-			_ = s.cfg.PubSub.DropSubscriptionRel(subOID, sr.RelOID)
+			removedRels = append(removedRels, sr.RelOID)
 			if sr.State != catalog.SubRelStateReady && sr.State != catalog.SubRelStateSyncDone {
 				removedSyncSlots = append(removedSyncSlots, s.tableSyncSlotName(subOID, sr.RelOID))
 			}
@@ -127,6 +131,9 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 		if _, err := s.applyLauncher.DropPublisherSyncSlots(conninfo, removedSyncSlots); err != nil {
 			return &executor.ExecError{Code: "08006", Message: err.Error()}
 		}
+	}
+	for _, relOID := range removedRels {
+		_ = s.cfg.PubSub.DropSubscriptionRel(subOID, relOID)
 	}
 
 	// create_subscription_rel: seed the entering rows.
