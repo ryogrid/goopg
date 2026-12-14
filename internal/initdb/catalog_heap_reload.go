@@ -3668,10 +3668,18 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 	membersByPub := map[uint32][]string{}
 	colsByPub := map[uint32]map[string][]string{}
 	qualsByPub := map[uint32]map[string]string{}
+	tableOIDs := map[uint32]map[string]uint32{}
+	schemaOIDs := map[uint32]map[string]uint32{}
+	note := func(m map[uint32]map[string]uint32, pub uint32, name string, oid uint32) {
+		if m[pub] == nil {
+			m[pub] = map[string]uint32{}
+		}
+		m[pub][name] = oid
+	}
 	type prMember struct {
-		pub, rel uint32
-		attnums  []int16
-		qual     string
+		oid, pub, rel uint32
+		attnums       []int16
+		qual          string
 	}
 	prCols := executor.PGPublicationRelColumnsPG18()
 	prRel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 6106, Fork: storage.MainFork}
@@ -3686,7 +3694,7 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 			if !decoded[3].IsNull() {
 				qual = decoded[3].StringValue()
 			}
-			return prMember{pub: uint32(decoded[1].Int), rel: uint32(decoded[2].Int), attnums: int2VectorDatumAttnums(decoded[4]), qual: qual}, false, nil
+			return prMember{oid: uint32(decoded[0].Int), pub: uint32(decoded[1].Int), rel: uint32(decoded[2].Int), attnums: int2VectorDatumAttnums(decoded[4]), qual: qual}, false, nil
 		})
 	if err != nil {
 		return err
@@ -3698,6 +3706,7 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 			continue
 		}
 		membersByPub[pr.pub] = append(membersByPub[pr.pub], tbl.QualifiedName())
+		note(tableOIDs, pr.pub, tbl.QualifiedName(), pr.oid)
 		if pr.qual != "" {
 			// prqual: the row filter's deparsed text (M0149-0059c).
 			if qualsByPub[pr.pub] == nil {
@@ -3725,7 +3734,7 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 	// Pass 1b: FOR TABLES IN SCHEMA members (pg_publication_namespace,
 	// pnnspid → the schema name). M0149-0053a.
 	schemasByPub := map[uint32][]string{}
-	type pnMember struct{ pub, nsp uint32 }
+	type pnMember struct{ oid, pub, nsp uint32 }
 	pnCols := executor.PGPublicationNamespaceColumnsPG18()
 	pnRel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 6237, Fork: storage.MainFork}
 	pnRows, err := scanCatalogHeapRows(mgr, pnRel, clog, "pg_publication_namespace",
@@ -3735,7 +3744,7 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 			if derr := executor.DecodeRowIntoMctxPGTuple(decoded, pnCols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
 				return nil, false, derr
 			}
-			return pnMember{pub: uint32(decoded[1].Int), nsp: uint32(decoded[2].Int)}, false, nil
+			return pnMember{oid: uint32(decoded[0].Int), pub: uint32(decoded[1].Int), nsp: uint32(decoded[2].Int)}, false, nil
 		})
 	if err != nil {
 		return err
@@ -3744,6 +3753,7 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 		pn := raw.(pnMember)
 		if name := cat.SchemaNameForOID(pn.nsp); name != "" {
 			schemasByPub[pn.pub] = append(schemasByPub[pn.pub], name)
+			note(schemaOIDs, pn.pub, name, pn.oid)
 		}
 	}
 
@@ -3800,6 +3810,8 @@ func reloadUserPublicationsFromHeapMode(mgr *storage.Manager, cat *catalog.InMem
 		pr.pub.Columns = colsByPub[pr.pub.OID]
 		pr.pub.RowFilters = qualsByPub[pr.pub.OID]
 		pr.pub.Schemas = schemasByPub[pr.pub.OID]
+		pr.pub.TableRowOIDs = tableOIDs[pr.pub.OID]
+		pr.pub.SchemaRowOIDs = schemaOIDs[pr.pub.OID]
 		pubsub.CreatePublicationDuringRecovery(&pr.pub)
 		cat.SetPublicationHeapTID(pr.pub.OID, catalog.SchemaHeapTID{Block: uint32(pr.tid.Block), Offset: pr.tid.Offset})
 	}

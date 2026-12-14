@@ -13,7 +13,6 @@ package executor
 
 import (
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -97,50 +96,55 @@ func buildPgGetPublicationTablesRows(ctx *Context, args []Datum) ([]Row, error) 
 		return nil, nil
 	}
 	pubs := ctx.PubSub.PublicationsForDBOid(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	var wanted []*catalog.Publication
+	for _, pub := range pubs {
+		if _, ok := want[pub.Name]; all || ok {
+			wanted = append(wanted, pub)
+		}
+	}
 	rows := make([]Row, 0)
-	var rowTables []*catalog.Table
+	for _, r := range publishedRelations(ctx, wanted) {
+		pub, t := r.pub, r.table
+		// M0103-0008 rung 16: emit relid as a KindInt numeric OID so it
+		// hash-joins against pg_class.oid (which TypedVirtualCell converts
+		// from the virtual-row string to KindInt). NULL for t.OID==0.
+		relidDatum := NullDatum
+		if t.OID != 0 {
+			relidDatum = NewIntDatum(int64(t.OID))
+		}
+		attrs := NullDatum
+		if nums := publicationPublishedAttnums(pub, t); len(nums) > 0 {
+			// As the virtual pg_index.indkey cell carries it.
+			attrs = NewStringDatum(attnumsText(nums))
+		}
+		qual := NullDatum
+		if q, ok := catalog.PublicationRowFilter(pub, t.Schema, t.Name); ok {
+			qual = NewStringDatum(q)
+		}
+		rows = append(rows, Row{
+			NewIntDatum(int64(pub.OID)),
+			relidDatum,
+			attrs,
+			qual, // prqual (M0149-0059c)
+		})
+	}
+	return rows, nil
+}
+
+// publishedRel is one (publication, table) pair of pg_get_publication_tables.
+type publishedRel struct {
+	pub   *catalog.Publication
+	table *catalog.Table
+}
+
+// publishedRelations lists the tables pubs publish, in publication order.
+func publishedRelations(ctx *Context, pubs []*catalog.Publication) []publishedRel {
+	var rels []publishedRel
 	viaroot := false
 	for _, pub := range pubs {
-		if !all {
-			if _, ok := want[pub.Name]; !ok {
-				continue
-			}
-		}
-		if pub.PublishViaRoot {
-			viaroot = true
-		}
-		tables := publicationTablesForCtx(ctx, pub)
-		for _, t := range tables {
-			// M0103-0008 rung 16: emit relid as a KindInt numeric OID so it
-			// hash-joins against pg_class.oid (which TypedVirtualCell converts
-			// from the virtual-row string to KindInt). NULL for t.OID==0.
-			var relidDatum Datum
-			if t.OID == 0 {
-				relidDatum = NullDatum
-			} else {
-				relidDatum = NewIntDatum(int64(t.OID))
-			}
-			attrs := NullDatum
-			if nums := publicationPublishedAttnums(pub, t); len(nums) > 0 {
-				// int2vector's text form (int2vectorout), as the virtual
-				// pg_index.indkey cell carries it.
-				parts := make([]string, len(nums))
-				for i, n := range nums {
-					parts[i] = strconv.Itoa(int(n))
-				}
-				attrs = NewStringDatum(strings.Join(parts, " "))
-			}
-			qual := NullDatum
-			if q, ok := catalog.PublicationRowFilter(pub, t.Schema, t.Name); ok {
-				qual = NewStringDatum(q)
-			}
-			rows = append(rows, Row{
-				NewIntDatum(int64(pub.OID)),
-				relidDatum,
-				attrs,
-				qual, // prqual (M0149-0059c)
-			})
-			rowTables = append(rowTables, t)
+		viaroot = viaroot || pub.PublishViaRoot
+		for _, t := range publicationTablesForCtx(ctx, pub) {
+			rels = append(rels, publishedRel{pub, t})
 		}
 	}
 	// filter_partitions (pg_publication.c): once any of the publications
@@ -149,13 +153,13 @@ func buildPgGetPublicationTablesRows(ctx *Context, args []Datum) ([]Row, error) 
 	// M0149-0059c.
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok && viaroot {
 		listed := map[uint32]bool{}
-		for _, t := range rowTables {
-			listed[t.OID] = true
+		for _, r := range rels {
+			listed[r.table.OID] = true
 		}
-		kept := rows[:0]
-		for i, r := range rows {
+		kept := rels[:0]
+		for _, r := range rels {
 			skip := false
-			for _, anc := range catalog.PartitionAncestorOIDs(im, rowTables[i]) {
+			for _, anc := range catalog.PartitionAncestorOIDs(im, r.table) {
 				if listed[anc] {
 					skip = true
 					break
@@ -165,9 +169,9 @@ func buildPgGetPublicationTablesRows(ctx *Context, args []Datum) ([]Row, error) 
 				kept = append(kept, r)
 			}
 		}
-		rows = kept
+		rels = kept
 	}
-	return rows, nil
+	return rels
 }
 
 // resolvePublicationFilterFromDatums flattens every argument Datum into a

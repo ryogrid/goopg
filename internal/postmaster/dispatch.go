@@ -3571,7 +3571,7 @@ func publicationRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
 			boolToText(pub.PublishUpdate),
 			boolToText(pub.PublishDelete),
 			boolToText(pub.PublishTruncate),
-			"f", // pubviaroot
+			boolToText(pub.PublishViaRoot),
 			string(pub.GenColsType()),
 		})
 	}

@@ -3,6 +3,7 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -71,6 +72,12 @@ type Publication struct {
 	// TABLE ... SET SCHEMA leaves (GetSchemaPublicationRelations). The
 	// slice is replaced, never mutated, so shallow copies may share it.
 	Schemas []string
+	// TableRowOIDs and SchemaRowOIDs are the pg_publication_rel and
+	// pg_publication_namespace row OIDs of the members, by table and schema
+	// name; pg_dump tells the rows apart by them. The maps are replaced,
+	// never mutated. M0149-0115.
+	TableRowOIDs  map[string]uint32
+	SchemaRowOIDs map[string]uint32
 	// DBOid is the real physical database oid this publication was CREATE
 	// PUBLICATION'd under (mirrors Subscription.DBOid + UserTSConfig.DBOid).
 	// Two distinct databases may each create a same-named publication without
@@ -590,6 +597,31 @@ func (p *PubSub) SetPublicationRowFilters(name string, filters map[string]string
 	}
 	pub.RowFilters = next
 	return nil
+}
+
+// AddPublicationMemberRowOIDs records the catalog row OIDs of members that
+// were just added: the tables' pg_publication_rel rows and the schemas'
+// pg_publication_namespace rows. M0149-0115.
+func (p *PubSub) AddPublicationMemberRowOIDs(name string, tables, schemas map[string]uint32, dbOid ...uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return
+	}
+	merge := func(old, added map[string]uint32) map[string]uint32 {
+		if len(added) == 0 {
+			return old
+		}
+		next := maps.Clone(old)
+		if next == nil {
+			next = map[string]uint32{}
+		}
+		maps.Copy(next, added)
+		return next
+	}
+	pub.TableRowOIDs = merge(pub.TableRowOIDs, tables)
+	pub.SchemaRowOIDs = merge(pub.SchemaRowOIDs, schemas)
 }
 
 // SetPublicationOptions replaces a publication's publish actions (ALTER

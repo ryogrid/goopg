@@ -15,12 +15,10 @@ package initdb
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
@@ -543,9 +541,7 @@ func slotInactiveSince(sl xlog.Slot) string {
 // registerPublicationViews installs `pg_catalog.pg_publication`,
 // `pg_catalog.pg_publication_rel`, and `pg_catalog.pg_publication_tables`
 // backed by the *catalog.PubSub registry. Column shapes mirror
-// upstream PG 18.x. Columns goopg doesn't yet track
-// (`pubowner`, `pubviaroot`, `prqual`, `prattrs`) emit empty
-// strings / `f`. See
+// upstream PG 18.x. See
 // docs/design/0008-0003-publication-subscription-ddl.md.
 func registerPublicationViews(cat *catalog.InMemory, ps *catalog.PubSub) error {
 	pgPub := &catalog.Table{
@@ -612,42 +608,8 @@ func registerPublicationViews(cat *catalog.InMemory, ps *catalog.PubSub) error {
 		},
 		Virtual: true,
 	}
-	pgPubRel.VirtualRows = func() [][]string {
-		if ps == nil {
-			return nil
-		}
-		out := make([][]string, 0)
-		for _, pub := range ps.Publications() {
-			if pub.AllTables {
-				continue
-			}
-			for _, qname := range pub.Tables {
-				relOID := lookupRelOID(cat, qname)
-				// prattrs is NULL without a column list; with one, the
-				// listed columns' attnums in table order (int2vector
-				// text). prqual is the row filter's text, NULL without
-				// one (M0149-0059c). They were
-				// "", which psql's \dRp+ (describe.c) reads as present
-				// and prints as `"public.t" () WHERE`.
-				prattrs := catalog.VirtualNull
-				if cols, ok := pub.Columns[qname]; ok {
-					prattrs = publicationAttnumsText(cat, qname, cols)
-				}
-				prqual := catalog.VirtualNull
-				if q, ok := pub.RowFilters[qname]; ok && q != "" {
-					prqual = q
-				}
-				out = append(out, []string{
-					"", // oid of the pg_publication_rel row itself
-					fmt.Sprintf("%d", pub.OID),
-					relOID,
-					prqual,
-					prattrs,
-				})
-			}
-		}
-		return out
-	}
+	pgPubRel.VirtualRows = publicationViewRows(cat, ps, "pg_publication_rel")
+
 	if err := cat.RegisterVirtualTable(pgPubRel); err != nil {
 		return err
 	}
@@ -659,51 +621,13 @@ func registerPublicationViews(cat *catalog.InMemory, ps *catalog.PubSub) error {
 			{Name: "pubname", Type: catalog.Type{Name: "text"}},
 			{Name: "schemaname", Type: catalog.Type{Name: "text"}},
 			{Name: "tablename", Type: catalog.Type{Name: "text"}},
-			{Name: "attnames", Type: catalog.Type{Name: "text"}},
+			{Name: "attnames", Type: catalog.Type{Name: "name", IsArray: true}},
 			{Name: "rowfilter", Type: catalog.Type{Name: "text"}},
 		},
 		Virtual: true,
 	}
-	pgPubTables.VirtualRows = func() [][]string {
-		if ps == nil {
-			return nil
-		}
-		out := make([][]string, 0)
-		for _, pub := range ps.Publications() {
-			if pub.AllTables {
-				// Only publishable tables (is_publishable_class), of the
-				// publication's own database. M0149-0041b.
-				for _, t := range catalog.AllTablesPublicationRelations(cat, pub.DBOid, pub.PublishViaRoot) {
-					out = append(out, pubTableRow(pub.Name, t.Schema, t.Name))
-				}
-				continue
-			}
-			listed := map[string]bool{}
-			for _, qname := range pub.Tables {
-				schema, name := splitQualifiedName(qname)
-				// A partitioned member lists as its leaf partitions
-				// (pg_get_publication_tables, viaroot = false).
-				if t, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: name}, pub.DBOid); ok && len(t.PartitionKey) > 0 && !pub.PublishViaRoot {
-					for _, leaf := range catalog.PublicationLeafTables(cat, t, pub.DBOid) {
-						if !listed[leaf.Schema+"."+leaf.Name] {
-							listed[leaf.Schema+"."+leaf.Name] = true
-							out = append(out, pubTableRowFiltered(pub, leaf.Schema, leaf.Name))
-						}
-					}
-					continue
-				}
-				listed[schema+"."+name] = true
-				out = append(out, pubTableRowFiltered(pub, schema, name))
-			}
-			// FOR TABLES IN SCHEMA members (pg_get_publication_tables).
-			for _, t := range catalog.PublicationSchemaTablesMode(cat, pub.Schemas, pub.DBOid, pub.PublishViaRoot) {
-				if !listed[t.Schema+"."+t.Name] {
-					out = append(out, pubTableRow(pub.Name, t.Schema, t.Name))
-				}
-			}
-		}
-		return out
-	}
+	pgPubTables.VirtualRows = publicationViewRows(cat, ps, "pg_publication_tables")
+
 	return cat.RegisterVirtualTable(pgPubTables)
 }
 
@@ -868,86 +792,22 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 		},
 		Virtual: true,
 	}
-	pgPubNS.VirtualRows = func() [][]string {
-		if ps == nil {
-			return nil
-		}
-		var out [][]string
-		for _, pub := range ps.Publications() {
-			for _, sch := range pub.Schemas {
-				nsp := cat.SchemaOID(sch, pub.DBOid)
-				if nsp == 0 {
-					continue
-				}
-				out = append(out, []string{"", fmt.Sprintf("%d", pub.OID), fmt.Sprintf("%d", nsp)})
-			}
-		}
-		return out
-	}
+	pgPubNS.VirtualRows = publicationViewRows(cat, ps, "pg_publication_namespace")
+
 	return cat.RegisterVirtualTable(pgPubNS)
 }
 
-// lookupRelOID resolves a qualified table name ("schema.name" or
-// just "name") to its OID via the catalog's LookupTable. Empty
-// when the table isn't registered — keeps `pg_publication_rel`
-// well-formed even for stale publication entries.
-// publicationAttnumsText renders a column list as prattrs' int2vector text:
-// the listed columns' attnums (Ordinal + 1) in table order.
-func publicationAttnumsText(cat *catalog.InMemory, qname string, cols []string) string {
-	schema, name := splitQualifiedName(qname)
-	t, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: name})
-	if !ok {
-		return catalog.VirtualNull
-	}
-	want := map[string]bool{}
-	for _, c := range cols {
-		want[c] = true
-	}
-	var parts []string
-	for _, c := range t.Columns {
-		if want[c.Name] && !c.Dropped {
-			parts = append(parts, fmt.Sprintf("%d", c.Ordinal+1))
+// publicationViewRows is a publication view's row-set in the default
+// database. A connection's scan lists its own database's publications instead
+// (executor.PublicationViewRows). M0149-0115.
+func publicationViewRows(cat *catalog.InMemory, ps *catalog.PubSub, name string) func() [][]string {
+	return func() [][]string {
+		if ps == nil {
+			return nil
 		}
+		rows, _ := executor.PublicationViewRows(cat, ps, catalog.DefaultDBOid, name)
+		return rows
 	}
-	return strings.Join(parts, " ")
-}
-
-func lookupRelOID(cat *catalog.InMemory, qname string) string {
-	schema, name := splitQualifiedName(qname)
-	t, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: name})
-	if !ok {
-		return ""
-	}
-	return fmt.Sprintf("%d", t.OID)
-}
-
-// splitQualifiedName splits "schema.name" into ("schema", "name");
-// a single bare name returns ("", name).
-func splitQualifiedName(qname string) (string, string) {
-	for i := 0; i < len(qname); i++ {
-		if qname[i] == '.' {
-			return qname[:i], qname[i+1:]
-		}
-	}
-	return "", qname
-}
-
-func pubTableRow(pubname, schema, table string) []string {
-	if schema == "" {
-		schema = "public"
-	}
-	return []string{pubname, schema, table, "", ""}
-}
-
-// pubTableRowFiltered is pubTableRow with the view's rowfilter column
-// (pg_get_expr(gpt.qual, gpt.relid)): the publication's row filter for the
-// table, empty without one. M0149-0059c.
-func pubTableRowFiltered(pub *catalog.Publication, schema, table string) []string {
-	row := pubTableRow(pub.Name, schema, table)
-	if q, ok := catalog.PublicationRowFilter(pub, row[1], table); ok {
-		row[4] = q
-	}
-	return row
 }
 
 func formatStringList(xs []string) string {

@@ -1,28 +1,29 @@
-# Working Set — loop end 2026-12-15 (M0149-0111 [x])
+# Working Set — loop end 2026-12-15 (M0149-0115 [x])
 
-- Task: M0149-0111 done (banner item 0, data loss list). Nothing half-finished.
-- Files: access/transam/xlog/iterator.go; replication/{walsender,
-  logicalwalsender,sql_slot_changes}.go; executor/{operators_sequence,
-  expr_replslot,operators_tx}.go; postmaster/twophase.go;
-  testutil/tapnode/node.go (Crash).
-- Key symbols: RecordIterator.SetFlushedReads, endOfWALForDecoding,
-  assignXIDForSequenceWAL, Node.Crash.
-- Findings: reproduced: a standby applied commits the primary lost in a crash
-  and diverged. The flush limit also showed that nextval / setval never flushed
-  their WAL: after a crash a sequence repeated values.
-- Rule for tests: only flushed WAL is sent or decoded, so a test that appends
-  WAL itself must call FlushUpTo. Node.Crash is SIGKILL; StopImmediate on goopg
-  still writes the WAL buffers out.
-- Next step: banner item 0, M0149-0115 (a publication created outside the
-  default database is gone after a restart). M0146-0160 made publications
-  per-database, so first check whether it still reproduces.
+- Task: M0149-0115 done (banner item 0, data loss list). Nothing half-finished.
+- Files: catalog/pubsub.go; executor/{publication_views (new), operators,
+  operators_pg_get_publication_tables, sys_pg_publication}.go;
+  initdb/{replication_views,catalog_heap_reload}.go; postmaster/dispatch.go;
+  testport/publication_restart_other_db_test.go.
+- Key symbols: PublicationViewRows, publishedRelations,
+  AddPublicationMemberRowOIDs.
+- Findings: the reported loss was already fixed by M0146-0160. The new test
+  (PG 18.3 publisher as the oracle) found that the three publication member
+  views mixed all databases and had no row OIDs, so pg_dump failed or lost
+  members. Both fixed.
+- Filed: M0150-0046 (S2: a renamed table is silently not published until a
+  restart). M0150-0001 covers RANGE and HASH too: no INSERT through a
+  partitioned table works in a created database.
+- Next step: banner item 0, M0149-0117 (a failed DROP SUBSCRIPTION restores the
+  subscription without its table sync state). First reproduce it with an
+  unreachable publisher.
 - Waiting for the owner: placement of M0146-0162a, M0150-0007, -0009, -0013,
   -0014 to -0019, -0021 to -0026, -0028, -0029, -0031 to -0033, -0037, -0039,
-  -0040, -0042, -0044 (S2); owner action M0146-0162c. Most urgent: -0033, -0044,
-  -0042, -0040, -0037, -0015.
-- Nightly: both AI-20261214 items have open tasks; a new batch may have run.
-- Host: the dyigo session keeps the load at 40 to 50 at times; race-gate then
-  exceeds internal/executor's 15 min limit.
+  -0040, -0042, -0044, -0046 (S2); owner action M0146-0162c. Most urgent:
+  -0033, -0044, -0042, -0040, -0037, -0015, -0046.
+- Nightly: AI-20261215-011341-001 (regress truncate) has an open task.
+- Host: the nightly batch runs about 01:15 to 04:00; the acceptance arm and the
+  sf025 sweep refuse to run during it. Do the docs meanwhile.
 - Top-residual: n/a. Skip-rationale: n/a (item 0 selected).
-- Gates run: see the commit message of M0149-0111.
+- Gates run: see the commit message of M0149-0115.
 - In-flight: none.

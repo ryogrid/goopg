@@ -310,6 +310,10 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// the pg_ts_config branch above. M0119-0004 (DU-002 per-DB
 			// publication scoping).
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgPublicationRows())
+		} else if rows, ok := publicationViewRows(ctx, tbl.Name); ok {
+			// pg_publication_rel / _namespace / _tables, per database too.
+			// M0149-0115.
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
 		} else if tbl.Name == "pg_subscription" && ctx != nil && ctx.PgSubscriptionRows != nil {
 			// pg_subscription must list the connecting database's own CREATE
 			// SUBSCRIPTION'd subscriptions, not always DefaultDBOid's —

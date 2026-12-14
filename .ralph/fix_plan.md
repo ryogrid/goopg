@@ -762,7 +762,7 @@ heuristic stays live.)
 - [ ] testport/TestE2E\_LogicalMessageReachesPgRecvlogical — the test itself is flaky \(AI\-20261214\-013440\-001; repro: `go test \-v \-count=3 \-run '^TestE2E\_LogicalMessageReachesPgRecvlogical$' \./internal/testport/`\)\.
   - Reproduced 1 of 3 at fefc9f308. The stream is right: BEGIN, message, COMMIT. The test looks for a byte C between the BEGIN and the message, and the commit timestamp inside BEGIN sometimes holds 0x43.
   - Fix: BEGIN is 21 bytes and pg\_recvlogical adds a newline, so check that the byte 22 before the message header is B, instead of searching.
-- [ ] testport/TestPort\_RegressSuite — the must\-pass case `truncate` fails \(AI\-20261213\-002057\-001, again AI\-20261214\-013440\-002; repro: `go test \-v \-run 'TestPort\_RegressSuite/truncate' \./internal/testport/`\)\.
+- [ ] testport/TestPort\_RegressSuite — the must\-pass case `truncate` fails \(AI\-20261213\-002057\-001, again AI\-20261214\-013440\-002, AI\-20261215\-011341\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/truncate' \./internal/testport/`\)\.
   - Reproduced at 8a33bb404, 3 of 3: 7 of 543 expected lines. Two are M0149\-0135 \(LINE / errposition of nextval on a dropped sequence\). Five are newer than that task's filing \(2026\-12\-10, when the count was 2\): tp\_chk\_data\(\), a plpgsql function, returns the table name column pktb as the OID 17343 and not as truncprim; the rows themselves are right. First step: bisect from 8b0c57263 for a regclass value losing its name.
 - [x] regress/suite\-wedge — join hit the 120s per\-case timeout in the nightly regress suite \(AI\-20261212\-002211\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/join' \./internal/testport/`\)\.
   - Reproduced at HEAD 59c8b55c2: join wedged on `int4\_tbl a right join lateral generate\_series\(0, a\.f1\) g on true`\.
@@ -19425,12 +19425,16 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Movement: none — GUC parity — no plan instrument
   Parent: none
   - `autovacuum\_naptime = 1s` in postgresql.conf stops the server from starting: "variable does not accept unit". PG declares it GUC\_UNIT\_S, but defaults.go:1277 sets no Unit; check its neighbours too. `SHOW data\_directory` fails with "unrecognized configuration parameter".
-- [ ] **M0149-0115 — a publication created outside the default database is gone after a restart** \(filed 2026\-11\-30 by M0149\-0080e; S2 — lost catalog object, reproduced\)
+- [x] **M0149-0115 — a publication created outside the default database is gone after a restart** \(filed 2026\-11\-30 by M0149\-0080e; S2 — lost catalog object, reproduced\)
   Kind: impl
-  Movement: none — durability — no plan instrument
   Parent: none
   - > **ESCALATION 2026\-11\-30 \(S2, REPRODUCED at 51aeddd6e\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - Reproduced on an unmodified build: CREATE DATABASE pub2; in pub2, CREATE PUBLICATION p FOR TABLE t. pg\_publication there lists p before a clean restart and is empty after it. A subscription to it stays READY but no longer replicates: the slot is inactive, there is no walsender, and nothing is logged. The lost publication probably causes that, but the link is not proven. With publisher and subscriber in default databases, replication resumed after a subscriber restart; a publisher restart was not tested there. First step: how the startup reload reads pg\_publication for each database.
+  - 2026-12-15 \(done\): the loss itself was fixed by M0146-0160. A new test proves it for every form of publication, over a publisher restart, a subscriber restart and a publisher crash, with the rows still replicating. Design: docs/design/0100-0149/0149-0115-publications-in-created-databases.md.
+    - Fixed on the way: pg\_publication\_rel, pg\_publication\_namespace and pg\_publication\_tables listed every database's publications and looked their tables up in the default database; their rows had no OID, so pg\_dump aborted on a publication with two members; pubviaroot always read f; attnames was empty.
+    - Test: TestPort\_PublicationInCreatedDatabaseSurvivesRestart \(PG 18.3 publisher as the oracle\).
+    - Filed: M0150-0046 \(a renamed table drops out of its publication\). M0150-0001 covers every kind of partitioning, not only LIST.
+  Movement: yes — regress publication 385→383
 - [x] **M0149-0116 — any role can alter or drop any subscription** \(filed 2026\-11\-30 by M0149\-0080e; S2 — missing permission checks, reproduced\)
   Kind: impl
   Parent: none
@@ -19583,6 +19587,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   Origin: P0-E24
   - Repro: `create database d2`; in d2: partition by list(a), partition for ('x'), insert 'x' → `no partition of relation "lp" found for row`; the same works in `postgres`.
+  - 2026-12-15 \(M0149-0115\): RANGE and HASH fail in the same way, so no INSERT through a partitioned table works in a created database.
 - [x] **M0150-0002 — REVOKE EXECUTE ON FUNCTION FROM PUBLIC is not enforced** (filed 2026-12-12 by owner triage)
   Kind: impl
   Parent: none
@@ -19795,6 +19800,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Kind: impl
   Parent: none
   Origin: M0146-0160
+  - 2026-12-15: the publication catalogs are fixed by M0149-0115. pg\_subscription\_rel still lists every database's rows \(from reading the code\).
   - pg\_publication\_tables, pg\_am, pg\_opfamily and pg\_opclass list the objects of every database; pg\_ts\_config\_map is empty and pg\_publication\_rel.prrelid is the OID of a postgres table outside postgres; CREATE OPERATOR CLASS writes no pg\_amop rows.
   - CREATE SEQUENCE ignores CACHE; pg\_sequences shows int for AS int \(PG: integer\); a clean restart skips up to 32 values \(PG goes on with the next one\).
 - [ ] **M0150-0037 — COPY never checks foreign keys** \(filed 2026\-12\-14 by M0146\-0205; S2 — invalid data, reproduced\)
@@ -19858,6 +19864,14 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   Origin: M0149-0111
   - go test ./internal/testutil/cluster fails on 838ec28b7: clone differs from direct init at pg\_stat/pgstat.stat. The package is not part of the units gate. First step: find what in the file differs between two inits \(a timestamp, most likely\) and leave it out of the comparison, as the test does for other such fields.
+- [ ] **M0150-0046 — a renamed table or schema drops out of its publication until a restart** \(filed 2026-12-15 by M0149-0115; S2 — changes are not replicated, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0115
+  - > **ESCALATION 2026-12-15 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - Reproduced next to PG 18.3: after ALTER TABLE t RENAME TO t9, ALTER TABLE v SET SCHEMA s2 and ALTER SCHEMA s RENAME TO s9, pg\_publication\_tables lists none of them as members any more; PG lists all three under the new names. An INSERT into the renamed table is silently not sent by pgoutput \(pg\_logical\_slot\_get\_binary\_changes: PG 1 insert, goopg 0\). After a restart it is sent again; the change made before it stays lost for the subscriber. After a later DROP TABLE of another member, PG still counts 2 pg\_publication\_rel rows, goopg 0.
+  - Renaming a column in a column list or a row filter probably has the same fault: Columns and RowFilters hold names and text. Not tested.
+  - First step: key catalog.Publication members by table and schema OID, as pg\_publication\_rel.prrelid does, and render names when they are read.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

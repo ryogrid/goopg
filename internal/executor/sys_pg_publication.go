@@ -92,12 +92,14 @@ func writePublicationNamespaceRows(ctx *Context, pub *catalog.Publication, schem
 		return nil
 	}
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	rowOIDs := map[string]uint32{}
 	for _, sch := range schemas {
 		nsp := im.SchemaOID(sch, dbOid)
 		if nsp == 0 {
 			continue
 		}
 		pnOID := im.AllocOID()
+		rowOIDs[sch] = pnOID
 		row := Row{NewIntDatum(int64(pnOID)), NewIntDatum(int64(pub.OID)), NewIntDatum(int64(nsp))}
 		tid, err := writeHeapRowCanonical(ctx, pgPublicationNamespaceRel(ctx), PGPublicationNamespaceColumnsPG18(), row)
 		if err != nil {
@@ -112,6 +114,9 @@ func writePublicationNamespaceRows(ctx *Context, pub *catalog.Publication, schem
 			buildIndexTupleOidOidKey(blk, off, nsp, pub.OID), cmpKeyOidOid); err != nil {
 			return err
 		}
+	}
+	if ctx.PubSub != nil {
+		ctx.PubSub.AddPublicationMemberRowOIDs(pub.Name, nil, rowOIDs, dbOid)
 	}
 	mirrorPublicationCatalogFiles(ctx)
 	return nil
@@ -233,12 +238,14 @@ func writePublicationMemberRowsFor(ctx *Context, pub *catalog.Publication, table
 	if !ok {
 		return nil
 	}
+	rowOIDs := map[string]uint32{}
 	for _, qname := range tables {
 		relOID := publicationTableOID(im, ctx, qname)
 		if relOID == 0 {
 			continue
 		}
 		prOID := im.AllocOID()
+		rowOIDs[qname] = prOID
 		prattrs := NullDatum
 		if cols, ok := pub.Columns[qname]; ok {
 			if tbl := publicationTable(im, ctx, qname); tbl != nil {
@@ -272,6 +279,9 @@ func writePublicationMemberRowsFor(ctx *Context, pub *catalog.Publication, table
 			buildIndexTupleOidOidKey(blk, off, relOID, pub.OID), cmpKeyOidOid); err != nil {
 			return err
 		}
+	}
+	if ctx.PubSub != nil {
+		ctx.PubSub.AddPublicationMemberRowOIDs(pub.Name, rowOIDs, nil, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	}
 	mirrorPublicationCatalogFiles(ctx)
 	return nil
