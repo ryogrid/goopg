@@ -1966,9 +1966,6 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 		executor.ProcessRollbackUndos(ectx, sess)
 	}
 	_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
-	if s.cfg.Catalog != nil {
-		undoEnumDDLForRollback(connTx, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connTx.DBName))
-	}
 	connTx.End()
 	if logger != nil {
 		logger.Info("rolled back open transaction on connection teardown")

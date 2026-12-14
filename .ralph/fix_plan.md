@@ -18429,8 +18429,9 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
       PG\_ABS\_BUILDDIR\); opr\_sanity 733→717. A/B against HEAD over 15
       cases: no other movement \(alter\_generic ±2, a known flaky case\).
     Movement: regress largeobject 35→0, opr\_sanity 733→717
-- [ ] **M0149-0001h1a25 — ROLLBACK does not undo CREATE FUNCTION: the routine stays in pg\_proc and callable** \(filed 2026-11-18 by M0149-0001h1a24; S2 — a rolled-back DDL persists\)
+- [x] **M0149-0001h1a25 — ROLLBACK does not undo CREATE FUNCTION: the routine stays in pg\_proc and callable** \(filed 2026-11-18 by M0149-0001h1a24; S2 — a rolled-back DDL persists\)
   Kind: impl
+  Movement: regress — transactions 207→186, opr\_sanity 101→95
   Parent: M0149-0001h1a
   - **ESCALATION 2026-11-18 \(S2\).** `BEGIN; CREATE FUNCTION f\(\) ...;
     ROLLBACK;` leaves f in pg\_proc on HEAD and on this build \(probed on
@@ -18444,6 +18445,9 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - 2026-11-18 \(h1a29\): CREATE SCHEMA inside a rolled-back transaction
     also persists — the same class; scope the fix to transactional DDL in
     general.
+  - Done 2026-12-14, for DDL in general: a session's DDL runs on a catalog handle whose lock journals every registry change \(catalog/undo\_journal.go\), undone by ROLLBACK, ROLLBACK TO, a failed statement and a failed COMMIT. 139 statements probed: 73 survived a ROLLBACK before, 4 now \(roles and database settings, M0150-0039\). Also closes M0150-0027 and M0150-0034. Design: 0149-0001h1a25-transactional-ddl-undo.md.
+  - Also fixed, older \(wrong results\): ROLLBACK TO kept, and COMMIT then stored, the rows of a savepoint released inside the rolled-back one. Dropped text search mappings no longer come back after a restart. Tests: TestPort\_RolledBackDDLLeavesNoTrace, TestPort\_RollbackToUndoesReleasedSavepoints, TestPort\_FailedCommitUndoesDDL, TestPort\_FailedDDLStatementLeavesNoTrace.
+  - Found alongside: M0150-0039, M0150-0040, M0150-0041.
 - [x] **M0149-0001h1a27 — INSERT ... VALUES \(generate\_series\(1,5\)\) inserts ONE row \(PG: five\)** \(filed 2026-11-18 by M0149-0001h1a26; S2 — silent data loss\)
   Kind: impl
   Parent: M0149-0001h1a
@@ -19713,12 +19717,14 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: P0-E26
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - create type s1.ty as \(a int\); create type s2.ty as \(x text, y text\); a row into a column of s1.ty then fails with Too few columns. The registries are keyed by name only, and typnamespace is always written as public for enums, domains, ranges and composites, so the schema is also lost in a restart. First step: write NamespaceOID to pg\_type, then add the schema to enumKey, domainKey, compositeKey and rangeKey.
-- [ ] **M0150-0027 — ALTER TYPE on a composite type is not undone by ROLLBACK** \(filed 2026\-12\-13 by P0\-E26; S2 — wrong results, reproduced\)
+- [x] **M0150-0027 — ALTER TYPE on a composite type is not undone by ROLLBACK** \(filed 2026\-12\-13 by P0\-E26; S2 — wrong results, reproduced\)
   Kind: impl
+  Movement: none — correctness fix, landed with M0149-0001h1a25
   Parent: none
   Origin: P0-E26
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - begin; alter type rb rename to rb2; rollback; leaves the type known as rb2 until a restart; an added or dropped attribute stays too, and a dropped type stays gone. Enum renames are undone \(PendingEnumRenames\), composites only when created. First step: keep the old CompositeType in the undo state and put it back.
+  - Done 2026-12-14 by M0149-0001h1a25 \(catalog/undo\_journal.go\): DROP, RENAME and the attribute changes of a composite type are undone. Test: TestPort\_RolledBackDDLLeavesNoTrace.
 - [ ] **M0150-0028 — outside the postgres database, a query on a parent table misses its inherited tables** \(filed 2026\-12\-13 by P0\-E32; S2 — wrong results, reproduced\)
   Kind: impl
   Parent: none
@@ -19756,12 +19762,14 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0146-0160
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - create trigger ... before insert: after a restart pg\_trigger is empty and the trigger does not fire, in every database. COMMENT ON SEQUENCE, TABLE and COLUMN give NULL. Nothing writes pg\_trigger or pg\_description. First step: write both in CREATE / DROP TRIGGER and COMMENT, and reload them per database \(forEachCatalogDB\).
-- [ ] **M0150-0034 — a rolled\-back DROP SEQUENCE loses the sequence until a restart** \(filed 2026\-12\-13 by M0146\-0160; S2 — wrong results or lost objects, reproduced\)
+- [x] **M0150-0034 — a rolled\-back DROP SEQUENCE loses the sequence until a restart** \(filed 2026\-12\-13 by M0146\-0160; S2 — wrong results or lost objects, reproduced\)
   Kind: impl
+  Movement: none — correctness fix, landed with M0149-0001h1a25
   Parent: none
   Origin: M0146-0160
   - > **ESCALATION 2026\-12\-13 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - begin; drop sequence sq; rollback; select nextval\('sq'\) fails with: relation "sq" does not exist. The rows on disk are right. First step: defer the drop to commit, as PendingTableDrop does for tables. Related: ALTER TABLE ... DROP COLUMN keeps the sequence the column owns \(PG drops it\).
+  - Done 2026-12-14 by M0149-0001h1a25 \(catalog/undo\_journal.go\): DROP, RENAME and ALTER SEQUENCE are undone. The related DROP COLUMN gap moved to M0150-0041. Test: TestPort\_RolledBackDDLLeavesNoTrace.
 - [ ] **M0150-0035 — ALTER SERVER reports success and does nothing** \(filed 2026\-12\-13 by M0146\-0160\)
   Kind: impl
   Parent: none
@@ -19787,6 +19795,26 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Parse / Bind / Execute of a COPY is refused: COPY is only supported in the simple query protocol \(PG runs it\). pg\_cancel\_backend returns t but a COPY FROM STDIN that waits for data goes on. COPY ... \(FREEZE\) on a table not created or truncated in the subtransaction is accepted \(PG: 55000\).
   - Every background write throws its own page out of the buffer pool: Manager.OnBlockWritten \(initdb/open.go\) calls InvalidateBlock, which is meant for WAL replay. Found here, costs cache hits only.
   - A COPY error has no DETAIL and no CONTEXT \(COPY c, line 2\), and a bad value gives goopg's own text instead of invalid input syntax for type integer.
+- [ ] **M0150-0039 — role DDL and ALTER ROLE / DATABASE ... SET are not transactional** \(filed 2026-12-14 by M0149-0001h1a25; S2 — a rolled-back change persists, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0001h1a25
+  - > **ESCALATION 2026-12-14 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - begin; create role txr; rollback; leaves the role, also after a restart; the same for ALTER ROLE, RENAME, DROP ROLE and ALTER DATABASE ... SET. postmaster/role\_ddl.go and database\_ddl.go commit the pg\_authid / pg\_db\_role\_setting row in a transaction of their own \(runCatalogHeapTxn\). First step: write the row with the block's transaction, and run the statement on a WithUndo handle \(recordCatalogChanges\).
+- [ ] **M0150-0040 — after renaming a column that has a CHECK constraint every INSERT fails** \(filed 2026-12-14 by M0149-0001h1a25; S2 — table unusable, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0001h1a25
+  - > **ESCALATION 2026-12-14 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - create table rc\(a int check \(a > 0\)\); alter table rc rename a to b; insert into rc values \(1\); fails with: could not evaluate check constraint, column a does not exist \(PG inserts the row\). First step: rewrite the column's name in CheckConstraints / NamedChecks in the RENAME COLUMN arm, or bind checks by attribute number as PG's conbin does.
+- [ ] **M0150-0041 — small DDL gaps found while testing rollback** \(filed 2026-12-14 by M0149-0001h1a25\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0001h1a25
+  - begin; drop index i; create index i on t \(b\); fails: relation i already exists \(the drop waits for COMMIT; tables have CreateTableReplacingPendingDrop\).
+  - ALTER TABLE ... INHERIT checks a dropped column of the parent \(column b in child table must be marked NOT NULL\), and accepts a child without the parent's CHECK constraint \(PG: child table is missing constraint\).
+  - CREATE GROUP g WITH ADMIN u records no membership. ALTER TABLE ... DROP COLUMN keeps the sequence the column owns \(from M0150-0034\).
+  - The simple protocol sends ReadyForQuery before it undoes a failed autocommit message, so another session can see the failed message's objects for a moment; TestConnTxSessionNilWhenNotExplicit fails about 1 time in 100 for it.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

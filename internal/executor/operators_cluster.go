@@ -88,6 +88,7 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 			// clustering index and clear the flag on every other index
 			// (mark_index_clustered, cluster.c). The `ALTER TABLE <t> CLUSTER ON
 			// <idx>` clause records the same selection (slice 321). DU-002 slice 320.
+			defer recordCatalogChanges(o.ctx, true)()
 			if err := markTableClusterIndex(o.ctx, tbl, o.stmt.IndexName, o.stmt.Pos()); err != nil {
 				return nil, err
 			}

@@ -357,6 +357,12 @@ func SetSequenceOwnedBy(name, owner string, dbOid ...uint32) {
 // ownedBy field starts with "tableName." (case-insensitive). Called by DROP
 // TABLE to cascade-drop owned sequences.
 func DropSequencesOwnedByTable(tableName string, dbOid ...uint32) []string {
+	return dropSequencesOwnedByTable(nil, tableName, dbOid...)
+}
+
+// dropSequencesOwnedByTable is DropSequencesOwnedByTable calling before with
+// each sequence's name ahead of its removal.
+func dropSequencesOwnedByTable(before func(name string), tableName string, dbOid ...uint32) []string {
 	oid := resolveSeqDBOid(dbOid)
 	prefix := strings.ToLower(tableName) + "."
 	oidPrefix := fmt.Sprintf("%d:", oid)
@@ -370,8 +376,12 @@ func DropSequencesOwnedByTable(tableName string, dbOid ...uint32) []string {
 		owned := s.ownedBy
 		s.mu.Unlock()
 		if strings.HasPrefix(owned, prefix) {
+			name := strings.TrimPrefix(k.(string), oidPrefix)
+			if before != nil {
+				before(name)
+			}
 			seqRegistry.Delete(k)
-			dropped = append(dropped, strings.TrimPrefix(k.(string), oidPrefix))
+			dropped = append(dropped, name)
 		}
 		return true
 	})
@@ -474,21 +484,32 @@ func walLogSequenceStateInPlace(ctx *Context, name string) {
 }
 
 func walLogSequenceState(ctx *Context, name string, rewriteInit bool) {
+	if p, ok := writeSequenceCounter(ctx, name, rewriteInit); ok {
+		// B1.3 (doc 02c §3): the DEFINITION journals as a real pg_sequence heap
+		// row (INSERT/UPDATE via the fingerprint-gated upsert; counter-only
+		// snapshots skip).
+		syncSequenceDefinitionToCatalogHeap(ctx, name, p)
+	}
+}
+
+// writeSequenceCounter writes the sequence's live counter to its page. ok is
+// false when there is nothing to write.
+func writeSequenceCounter(ctx *Context, name string, rewriteInit bool) (p xlog.SequenceStatePayload, ok bool) {
 	if ctx == nil || ctx.WAL == nil {
-		return
+		return p, false
 	}
 	s := LookupSequence(name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if s == nil {
-		return
+		return p, false
 	}
 	s.mu.Lock()
 	if s.temporary {
 		s.mu.Unlock()
-		return
+		return p, false
 	}
 	cur := s.current.Load()
 	called := s.called.Load()
-	p := s.payloadLocked(cur, called)
+	p = s.payloadLocked(cur, called)
 	s.logHorizon = s.loggedHorizonLocked(cur, called)
 	s.hasLogged = true
 	s.mu.Unlock()
@@ -502,10 +523,7 @@ func walLogSequenceState(ctx *Context, name string, rewriteInit bool) {
 	if rewriteInit && sequenceIsUnlogged(ctx, name, p.DBOid) {
 		writeSequenceInitFork(ctx, name, p.DBOid, p.Current, p.Called)
 	}
-	// B1.3 (doc 02c §3): the DEFINITION journals as a real pg_sequence heap
-	// row (INSERT/UPDATE via the fingerprint-gated upsert; counter-only
-	// snapshots skip).
-	syncSequenceDefinitionToCatalogHeap(ctx, name, p)
+	return p, true
 }
 
 // SnapshotSequenceState returns the sequence's exact live definitional state

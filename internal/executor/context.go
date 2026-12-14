@@ -645,28 +645,10 @@ type Context struct {
 	// the current explicit transaction.  They must not be used until COMMIT.
 	// map[enumTypeName][label]=true.  Nil when not in an explicit transaction.
 	PendingEnumValues map[string]map[string]bool
-	// PendingEnumRenames tracks ALTER TYPE … RENAME TO operations within the
-	// current explicit transaction.  On ROLLBACK, reversed in reverse order.
-	// M0097-0022.
-	PendingEnumRenames []EnumRenameEntry
 	// PendingCreatedEnums tracks enum types created via CREATE TYPE … AS ENUM
-	// within the current explicit transaction.  On ROLLBACK, created types are
-	// dropped from the catalog.  map[enumTypeName(lowercase)]=true.  M0097-0022.
+	// within the current explicit transaction, whose later ADD VALUE labels are
+	// usable at once.  map[enumTypeName(lowercase)]=true.  M0097-0022.
 	PendingCreatedEnums map[string]bool
-	// PendingCreatedComposites tracks composite types created via
-	// CREATE TYPE … AS (...) within the current explicit transaction.  On
-	// ROLLBACK, created types are dropped from the catalog so they do not
-	// outlive the aborted transaction (the enum analogue is
-	// PendingCreatedEnums).  map[compositeTypeName(lowercase)]=true.
-	// DU-002 slice 244.
-	PendingCreatedComposites map[string]bool
-	// PendingCreatedRangeTypes tracks range types created via CREATE TYPE …
-	// AS RANGE within the current explicit transaction.  On ROLLBACK,
-	// created types are dropped from the catalog so they do not outlive the
-	// aborted transaction (mirrors PendingCreatedComposites; range types had
-	// no undo tracking at all until this field was added).
-	// map[rangeTypeName(lowercase)]=true.  M0122-0007 4e follow-up.
-	PendingCreatedRangeTypes map[string]bool
 
 	// WAL exposes the cluster's WAL writer so execCommit can read the
 	// WrittenLSN after a local flush to bound the SyncRep wait. nil
@@ -2253,10 +2235,6 @@ func (c *Context) MaterializeWriterXID() error {
 	}
 	return nil
 }
-
-// EnumRenameEntry records one ALTER TYPE … RENAME TO operation for transactional rollback.
-// OldName and NewName are lowercase. M0097-0022.
-type EnumRenameEntry struct{ OldName, NewName string }
 
 // sessionUniqueIDer is satisfied by *config.SessionRegistry (and test doubles).
 // It exposes the stable per-connection identity without the executor importing

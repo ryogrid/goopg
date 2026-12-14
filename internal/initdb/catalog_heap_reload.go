@@ -4067,31 +4067,32 @@ func reloadUserTSDictsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 // cache for post-restart ALTER RENAME / SET SCHEMA.
 func reloadUserTSConfigsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	// Pass 1: config_map rows, grouped by mapcfg then token type.
-	type mapKey struct {
-		cfgOID  uint32
-		tokType int32
-	}
 	mapRowsByCfg := map[uint32]map[int32]map[int32]uint32{} // cfgOID → tokType → seqno → dictOID
 	mapCols := executor.PGTSConfigMapColumnsPG18()
 	mapRel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3603, Fork: storage.MainFork}
-	if _, err := scanCatalogHeapRows(mgr, mapRel, clog, "pg_ts_config_map",
+	mapRows, err := scanCatalogHeapRows(mgr, mapRel, clog, "pg_ts_config_map",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
 			d := make(executor.Row, len(mapCols))
 			if derr := executor.DecodeRowIntoMctxPGTuple(d, mapCols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
 				return nil, false, derr
 			}
-			k := mapKey{cfgOID: uint32(d[0].Int), tokType: int32(d[1].Int)}
-			if mapRowsByCfg[k.cfgOID] == nil {
-				mapRowsByCfg[k.cfgOID] = map[int32]map[int32]uint32{}
-			}
-			if mapRowsByCfg[k.cfgOID][k.tokType] == nil {
-				mapRowsByCfg[k.cfgOID][k.tokType] = map[int32]uint32{}
-			}
-			mapRowsByCfg[k.cfgOID][k.tokType][int32(d[2].Int)] = uint32(d[3].Int)
-			return struct{}{}, false, nil
-		}); err != nil {
+			return d, false, nil
+		})
+	if err != nil {
 		return err
+	}
+	// Only the live rows: the scan decodes a row before it checks it.
+	for _, raw := range mapRows {
+		d := raw.(executor.Row)
+		cfgOID, tokType := uint32(d[0].Int), int32(d[1].Int)
+		if mapRowsByCfg[cfgOID] == nil {
+			mapRowsByCfg[cfgOID] = map[int32]map[int32]uint32{}
+		}
+		if mapRowsByCfg[cfgOID][tokType] == nil {
+			mapRowsByCfg[cfgOID][tokType] = map[int32]uint32{}
+		}
+		mapRowsByCfg[cfgOID][tokType][int32(d[2].Int)] = uint32(d[3].Int)
 	}
 
 	// Pass 2: base rows.

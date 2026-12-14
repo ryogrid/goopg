@@ -70,6 +70,10 @@ type SubTransactionState struct {
 	// Parent points to the enclosing SubTransactionState, or nil when
 	// this entry is a direct child of the top-level transaction.
 	Parent *SubTransactionState
+
+	// ChildXids are the XIDs of the subtransactions released into this one
+	// (xact.c AtSubCommit_childXids). Aborting it aborts them.
+	ChildXids []storage.TransactionID
 }
 
 // SubxactStack manages the ordered list of subtransaction states for
@@ -157,6 +161,16 @@ func (s *SubxactStack) Find(name string) (int, *SubTransactionState) {
 	return -1, nil
 }
 
+// Xids returns the XIDs whose changes are the subtransaction's: its
+// committed children's, then its own.
+func (e *SubTransactionState) Xids() []storage.TransactionID {
+	xids := append([]storage.TransactionID(nil), e.ChildXids...)
+	if e.SubXid != storage.InvalidTransactionID {
+		xids = append(xids, e.SubXid)
+	}
+	return xids
+}
+
 // Release marks the named savepoint and all savepoints above it
 // (inner) as committed and removes them from the stack.
 //
@@ -175,6 +189,10 @@ func (s *SubxactStack) Release(name string) ([]*SubTransactionState, error) {
 	copy(released, s.entries[idx:])
 	for _, e := range released {
 		e.Status = SubXactCommitted
+		if idx > 0 {
+			parent := s.entries[idx-1]
+			parent.ChildXids = append(parent.ChildXids, e.Xids()...)
+		}
 	}
 	s.entries = s.entries[:idx]
 	return released, nil

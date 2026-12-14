@@ -284,10 +284,7 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 	// to the now-freed connection.
 	if ctx != nil {
 		ctx.PendingEnumValues = nil
-		ctx.PendingEnumRenames = nil
 		ctx.PendingCreatedEnums = nil
-		ctx.PendingCreatedComposites = nil
-		ctx.PendingCreatedRangeTypes = nil
 	}
 	// Leave *autoCommitPtr = false: the originating transaction now lives on its
 	// dedicated slot (owned by the registry), so the dispatch end must NOT commit
@@ -376,11 +373,13 @@ func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owne
 // is fully torn down (no prepared marker is set) so a subsequent COMMIT/ROLLBACK
 // PREPARED of this gid reports "does not exist", exactly as upstream. M0118-0009.
 func (s *Server) abortForPrepareSSIFailure(w *libpq.FrameWriter, ctx *executor.Context, connTx *connTxState, explicitTx transam.Transaction, ssiErr error) error {
+	if sess := connTx.Session(); sess != nil {
+		executor.ProcessRollbackUndos(ctx, sess)
+	}
 	_ = s.cfg.TxnMgr.Rollback(explicitTx)
 	// M0118-0009 (`stats`, rung 7): discard the failed transaction's staged
 	// relation-stat counters via abort math (this path bypasses execRollback).
 	executor.AbortRelStats(ctx)
-	undoEnumDDLForRollback(connTx, s.cfg.Catalog, ctx.CurrentDatabaseOid)
 	connTx.End()
 	if ctx != nil && ctx.EndLocalTransaction != nil {
 		// abortForPrepareSSIFailure always rolls the transaction back (see
@@ -389,10 +388,7 @@ func (s *Server) abortForPrepareSSIFailure(w *libpq.FrameWriter, ctx *executor.C
 	}
 	if ctx != nil {
 		ctx.PendingEnumValues = nil
-		ctx.PendingEnumRenames = nil
 		ctx.PendingCreatedEnums = nil
-		ctx.PendingCreatedComposites = nil
-		ctx.PendingCreatedRangeTypes = nil
 	}
 	var ssiFields []libpq.ErrorField
 	if sfe, ok := ssiErr.(*transam.SerializationFailureError); ok {
@@ -480,10 +476,7 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 		ctx.Snap = snap
 	}
 	ctx.PendingEnumValues = px.PendingEnumValues
-	ctx.PendingEnumRenames = px.PendingEnumRenames
 	ctx.PendingCreatedEnums = px.PendingCreatedEnums
-	ctx.PendingCreatedComposites = px.PendingCreatedComposites
-	ctx.PendingCreatedRangeTypes = px.PendingCreatedRangeTypes
 	ctx.TxnLockBackendID = px.LockBackendID
 	// The parked holder owns its own session/lock lifecycle via px.End() inside
 	// the canonical finalise path; the originating connection's SET LOCAL scope

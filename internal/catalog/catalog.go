@@ -2933,8 +2933,26 @@ func newTableNamespace() *tableNamespace {
 	}
 }
 
+// InMemory is a handle on the catalog: the shared state and the lock the
+// handle takes to read or change it. WithUndo makes a handle whose lock also
+// records how to reverse each change.
 type InMemory struct {
-	mu sync.RWMutex
+	*inMemoryState
+	mu catalogLock
+
+	// touched holds objects a WithUndo handle's user changes in place, as
+	// they were before (Track, TrackRelations).
+	touched *objectTracker
+}
+
+// newInMemory returns the plain handle on st.
+func newInMemory(st *inMemoryState) *InMemory {
+	return &InMemory{inMemoryState: st, mu: catalogLock{rw: &st.rw}}
+}
+
+// inMemoryState is the catalog every handle shares.
+type inMemoryState struct {
+	rw sync.RWMutex // taken through InMemory.mu
 	// relSizer, when installed, returns a relation's LIVE size in blocks —
 	// the O(1) in-memory counter read that answers PostgreSQL's
 	// RelationGetNumberOfBlocks(), not a statistics lookup and not a scan.
@@ -4611,7 +4629,7 @@ func accessMethodKey(dbOid uint32, name string) string {
 // virtual views.
 
 func NewInMemory() *InMemory {
-	c := &InMemory{
+	c := newInMemory(&inMemoryState{
 		namespaces:             map[uint32]*tableNamespace{DefaultDBOid: newTableNamespace()},
 		nextOID:                FirstUserOID,
 		dbOid:                  DefaultDBOid,
@@ -4686,7 +4704,7 @@ func NewInMemory() *InMemory {
 		statisticsObjs:     make(map[string]*StatisticsObject),
 		extensions:         make(map[string]*extensionRow),
 		tablespaces:        make(map[string]*tablespaceRow),
-	}
+	})
 	// One OID counter for routines, relations and types (GetNewObjectId).
 	// M0148-0001j4.
 	c.routines.shareOIDCounter(c.AllocOID, c.AdvanceNextOIDPast)
@@ -5095,6 +5113,7 @@ func (c *InMemory) SetComment(classoid, objoid uint32, objsubid int32, descripti
 		c.comments = make(map[commentKey]string)
 	}
 	k := commentKey{ClassOID: classoid, ObjOID: objoid, ObjSubID: objsubid}
+	noteEntry(&c.mu, &c.comments, k)
 	if description == "" {
 		delete(c.comments, k)
 	} else {
@@ -5495,6 +5514,12 @@ func (c *InMemory) tablesByChildOIDs(oids []uint32, dbOid uint32) []*Table {
 // InheritanceChildren returns the direct inheritance children of parentOID.
 // Returns nil if the table has no inheritance children. M0096-0009.
 func (c *InMemory) InheritanceChildren(parentOID uint32, dbOid ...uint32) []*Table {
+	ts := c.inheritanceChildrenUntracked(parentOID, dbOid...)
+	c.touch(ts...)
+	return ts
+}
+
+func (c *InMemory) inheritanceChildrenUntracked(parentOID uint32, dbOid ...uint32) []*Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	children := c.inheritanceChildren[parentOID]
@@ -5507,6 +5532,12 @@ func (c *InMemory) InheritanceChildren(parentOID uint32, dbOid ...uint32) []*Tab
 // PartitionChildren returns the OIDs of partition children for a partitioned table.
 // Returns nil if the table has no partitions registered.  M0096-0007.
 func (c *InMemory) PartitionChildren(parentOID uint32, dbOid ...uint32) []*Table {
+	ts := c.partitionChildrenUntracked(parentOID, dbOid...)
+	c.touch(ts...)
+	return ts
+}
+
+func (c *InMemory) partitionChildrenUntracked(parentOID uint32, dbOid ...uint32) []*Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	children := c.partitionChildren[parentOID]
@@ -5758,6 +5789,14 @@ func (c *InMemory) IndexPartitionChildren(parentOID uint32) []*Index {
 // LookupIndexByOID returns the index with the given OID, or false if not found.
 // M0097-0023.
 func (c *InMemory) LookupIndexByOID(oid uint32, dbOid ...uint32) (*Index, bool) {
+	idx, ok := c.lookupIndexByOIDUntracked(oid, dbOid...)
+	if ok {
+		c.touchIndex(idx)
+	}
+	return idx, ok
+}
+
+func (c *InMemory) lookupIndexByOIDUntracked(oid uint32, dbOid ...uint32) (*Index, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, idx := range c.ns(resolveDBOid(dbOid)).indexes {
@@ -7499,6 +7538,12 @@ func (c *InMemory) tableByOID(oid uint32, dbOid uint32) (*Table, bool) {
 // table's own schema would resolve the common case deterministically.
 // Follow-up, not this round.
 func (c *InMemory) LookupTableByNameAnySchema(name string, dbOid uint32) *Table {
+	t := c.lookupTableByNameAnySchemaUntracked(name, dbOid)
+	c.touch(t)
+	return t
+}
+
+func (c *InMemory) lookupTableByNameAnySchemaUntracked(name string, dbOid uint32) *Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var found *Table
@@ -7521,6 +7566,14 @@ func (c *InMemory) LookupTableByNameAnySchema(name string, dbOid uint32) *Table 
 // Used by the executor to render `oid::regclass` for the `tableoid`
 // system column (M0100-0005y) and similar OID-back-to-name lookups.
 func (c *InMemory) LookupTableByOID(oid uint32, dbOid ...uint32) (*Table, bool) {
+	t, ok := c.lookupTableByOIDUntracked(oid, dbOid...)
+	if ok {
+		c.touch(t)
+	}
+	return t, ok
+}
+
+func (c *InMemory) lookupTableByOIDUntracked(oid uint32, dbOid ...uint32) (*Table, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.tableByOID(oid, resolveDBOid(dbOid))
@@ -7601,6 +7654,14 @@ func (c *InMemory) IsUserCatalogTableRelfilenode(relfilenode uint32) bool {
 }
 
 func (c *InMemory) LookupTableByOIDAllDBs(oid uint32) (*Table, uint32, bool) {
+	t, db, ok := c.lookupTableByOIDAllDBsUntracked(oid)
+	if ok {
+		c.touch(t)
+	}
+	return t, db, ok
+}
+
+func (c *InMemory) lookupTableByOIDAllDBsUntracked(oid uint32) (*Table, uint32, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if t, ok := c.tableByOID(oid, DefaultDBOid); ok {
@@ -7739,7 +7800,12 @@ func (c *InMemory) ListDatabases() []string {
 // step 2: catalog-side bookkeeping for CREATE FUNCTION / DROP
 // FUNCTION; the analyzer / executor wiring lands in subsequent
 // slices. Pointer is stable for the catalog's lifetime.
-func (c *InMemory) Routines() *Routines { return c.routines }
+func (c *InMemory) Routines() *Routines {
+	if c.mu.record != nil {
+		return c.routines.withUndo(c.mu.record)
+	}
+	return c.routines
+}
 
 // registerSystemTables installs the minimal pg_catalog v0 needs:
 // pg_class with one row per user table. The OID column is emitted
@@ -13805,6 +13871,14 @@ func lookupTableKeyLocked(ns *tableNamespace, name parser.ObjectName) (*Table, s
 // explicit schema qualifier — mirrors upstream's implicit
 // `pg_catalog` entry on the search_path.
 func (c *InMemory) LookupTable(name parser.ObjectName, dbOid ...uint32) (*Table, bool) {
+	t, ok := c.lookupTableUntracked(name, dbOid...)
+	if ok {
+		c.touch(t)
+	}
+	return t, ok
+}
+
+func (c *InMemory) lookupTableUntracked(name parser.ObjectName, dbOid ...uint32) (*Table, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	resolved := resolveDBOid(dbOid)
@@ -13892,6 +13966,14 @@ func (c *InMemory) LookupColumn(table *Table, name string) (*Column, bool) {
 // unresolved. Unqualified lookups fall back to an unqualified search
 // so schema-qualified references find indexes stored without a schema.
 func (c *InMemory) LookupIndex(name parser.ObjectName, dbOid ...uint32) (*Index, bool) {
+	idx, ok := c.lookupIndexUntracked(name, dbOid...)
+	if ok {
+		c.touchIndex(idx)
+	}
+	return idx, ok
+}
+
+func (c *InMemory) lookupIndexUntracked(name parser.ObjectName, dbOid ...uint32) (*Index, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	idx, _, ok := c.lookupIndexLocked(name, resolveDBOid(dbOid))
@@ -13955,6 +14037,7 @@ func (c *InMemory) CreateTable(name parser.ObjectName, cols []Column, dbOid ...u
 	}
 	c.nextOID++
 	c.reserveRowTypeLocked(t)
+	c.noteTable(ns, k)
 	ns.tables[k] = t
 	return t, nil
 }
@@ -13988,6 +14071,7 @@ func (c *InMemory) CreateSequenceRelation(name parser.ObjectName, cols []Column,
 		DBOid:   resolveDBOid(dbOid),
 	}
 	c.nextOID++
+	c.noteTable(ns, k)
 	ns.tables[k] = t
 	return t, nil
 }
@@ -14023,6 +14107,7 @@ func (c *InMemory) CreateTableReplacingPendingDrop(name parser.ObjectName, cols 
 	}
 	c.nextOID++
 	c.reserveRowTypeLocked(t)
+	c.noteTable(ns, k)
 	ns.tables[k] = t
 	return t, nil
 }
@@ -14052,6 +14137,7 @@ func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []stri
 		DBOid:   resolveDBOid(dbOid),
 	}
 	c.nextOID++
+	c.noteIndex(ns, k, table.OID)
 	ns.indexes[k] = idx
 	if ns.byTable[table.OID] == nil {
 		ns.byTable[table.OID] = map[string]*Index{}
@@ -14077,6 +14163,7 @@ func (c *InMemory) AddColumn(table *Table, col Column, dbOid ...uint32) (*Column
 			return nil, fmt.Errorf("column %q already exists", col.Name)
 		}
 	}
+	c.noteTable(c.ns(resolveDBOid(dbOid)), k)
 	col.Ordinal = len(t.Columns)
 	t.Columns = append(t.Columns, col)
 	return &t.Columns[len(t.Columns)-1], nil
@@ -14104,6 +14191,8 @@ func (c *InMemory) RenameTable(old, new parser.ObjectName, dbOid ...uint32) erro
 		return fmt.Errorf("relation %q already exists", new.Name)
 	}
 	// Re-key the table entry under the new name, preserving the pointer.
+	c.noteTable(ns, oldK)
+	c.noteTable(ns, newK)
 	tbl.Schema = new.Schema
 	tbl.Name = new.Name
 	ns.tables[newK] = tbl
@@ -14151,6 +14240,12 @@ func (c *InMemory) SetTableSchema(tbl *Table, newSchema string, dbOid ...uint32)
 		}
 		moves = append(moves, move{idx, k, nk})
 	}
+	c.noteTable(ns, oldK)
+	c.noteTable(ns, newK)
+	for _, m := range moves {
+		c.noteIndex(ns, m.oldK, tbl.OID)
+		c.noteIndex(ns, m.newK, tbl.OID)
+	}
 	tbl.Schema = newSchema
 	ns.tables[newK] = tbl
 	delete(ns.tables, oldK)
@@ -14175,7 +14270,9 @@ func (c *InMemory) RegisterTable(tbl *Table, dbOid ...uint32) {
 	if tbl.Schema != "" {
 		k = strings.ToLower(tbl.Schema) + "." + k
 	}
-	c.getOrCreateNS(resolveDBOid(dbOid)).tables[k] = tbl
+	ns := c.getOrCreateNS(resolveDBOid(dbOid))
+	c.noteTable(ns, k)
+	ns.tables[k] = tbl
 }
 
 // RestoreIndex re-inserts a previously-dropped index back into the catalog.
@@ -14186,6 +14283,7 @@ func (c *InMemory) RestoreIndex(idx *Index, dbOid ...uint32) {
 	defer c.mu.Unlock()
 	k := key(parser.ObjectName{Schema: idx.Schema, Name: idx.Name})
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
+	c.noteIndex(ns, k, idx.Table.OID)
 	ns.indexes[k] = idx
 	if ns.byTable[idx.Table.OID] == nil {
 		ns.byTable[idx.Table.OID] = map[string]*Index{}
@@ -14210,6 +14308,10 @@ func (c *InMemory) RenameIndex(old, new parser.ObjectName, dbOid ...uint32) erro
 	newK := key(parser.ObjectName{Schema: idx.Schema, Name: new.Name})
 	if _, _, collides := c.lookupIndexLocked(parser.ObjectName{Schema: idx.Schema, Name: new.Name}, resolved); collides {
 		return fmt.Errorf("relation %q already exists", newK)
+	}
+	if idx.Table != nil {
+		c.noteIndex(ns, oldK, idx.Table.OID)
+		c.noteIndex(ns, newK, idx.Table.OID)
 	}
 	idx.Name = new.Name
 	ns.indexes[newK] = idx
@@ -14265,6 +14367,7 @@ func (c *InMemory) CreateView(name parser.ObjectName, cols []Column, aliases []s
 	defer c.mu.Unlock()
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
+	c.noteTable(ns, k)
 	if existing, ok := ns.tables[k]; ok {
 		if !orReplace {
 			return nil, fmt.Errorf("relation %q already exists", k)
@@ -14357,6 +14460,7 @@ func (c *InMemory) DropView(name parser.ObjectName, ifExists bool, dbOid ...uint
 	if t.View == nil {
 		return fmt.Errorf("%q is not a view", k)
 	}
+	c.noteTable(ns, k)
 	delete(ns.tables, k)
 	return nil
 }
@@ -14525,6 +14629,7 @@ func (c *InMemory) SetTypeHeapTID(oid uint32, tid SchemaHeapTID) {
 	if c.typeHeapTIDs == nil {
 		c.typeHeapTIDs = make(map[uint32]SchemaHeapTID)
 	}
+	noteEntry(&c.mu, &c.typeHeapTIDs, oid)
 	c.typeHeapTIDs[oid] = tid
 }
 
@@ -14532,6 +14637,7 @@ func (c *InMemory) SetTypeHeapTID(oid uint32, tid SchemaHeapTID) {
 func (c *InMemory) DeleteTypeHeapTID(oid uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	noteEntry(&c.mu, &c.typeHeapTIDs, oid)
 	delete(c.typeHeapTIDs, oid)
 }
 
@@ -14926,8 +15032,10 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 		if !strings.EqualFold(tbl.Schema, old) {
 			continue
 		}
-		tbl.Schema = new
 		newK := key(parser.ObjectName{Schema: new, Name: tbl.Name})
+		c.noteTable(n, k)
+		c.noteTable(n, newK)
+		tbl.Schema = new
 		if newK != k {
 			delete(n.tables, k)
 			n.tables[newK] = tbl
@@ -14940,8 +15048,10 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 		if !strings.EqualFold(idx.Schema, old) {
 			continue
 		}
-		idx.Schema = new
 		newK := key(parser.ObjectName{Schema: new, Name: idx.Name})
+		c.noteIndex(n, k, idx.Table.OID)
+		c.noteIndex(n, newK, idx.Table.OID)
+		idx.Schema = new
 		if newK != k {
 			delete(n.indexes, k)
 			n.indexes[newK] = idx
@@ -23264,6 +23374,7 @@ func (c *InMemory) DropTable(name parser.ObjectName, dbOid ...uint32) error {
 	}
 	if idxs, ok := ns.byTable[tbl.OID]; ok {
 		for idxKey := range idxs {
+			c.noteIndex(ns, idxKey, tbl.OID)
 			delete(ns.indexes, idxKey)
 		}
 		delete(ns.byTable, tbl.OID)
@@ -23297,6 +23408,7 @@ func (c *InMemory) DropTable(name parser.ObjectName, dbOid ...uint32) error {
 			}
 		}
 	}
+	c.noteTable(ns, k)
 	delete(ns.tables, k)
 	delete(c.tableACLs, tbl.OID) // forget any granted privileges (M0118-0008)
 	delete(c.tableACLOrder, tbl.OID)
@@ -23373,6 +23485,7 @@ func (c *InMemory) DropIndex(name parser.ObjectName, dbOid ...uint32) error {
 	if !ok {
 		return fmt.Errorf("index %q does not exist", key(name))
 	}
+	c.noteIndex(ns, k, idx.Table.OID)
 	delete(ns.indexes, k)
 	if idxs, ok := ns.byTable[idx.Table.OID]; ok {
 		delete(idxs, k)
@@ -23385,6 +23498,12 @@ func (c *InMemory) DropIndex(name parser.ObjectName, dbOid ...uint32) error {
 
 // IndexesOnTable returns indexes whose base relation is table.
 func (c *InMemory) IndexesOnTable(table *Table, dbOid ...uint32) []*Index {
+	idxs := c.indexesOnTableUntracked(table, dbOid...)
+	c.touchIndex(idxs...)
+	return idxs
+}
+
+func (c *InMemory) indexesOnTableUntracked(table *Table, dbOid ...uint32) []*Index {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if table == nil {
@@ -23856,10 +23975,12 @@ func (c *InMemory) dropIndexByName(tbl *Table, constraintName string) bool {
 	if _, exists := inner[constraintName]; !exists {
 		return false
 	}
+	c.noteIndex(c.ns(dbOid), constraintName, tbl.OID)
 	delete(inner, constraintName)
 	// Also remove from the flat indexes map.
 	for k, idx := range c.ns(dbOid).indexes {
 		if idx.Table != nil && idx.Table.OID == tbl.OID && idx.Name == constraintName {
+			c.noteIndex(c.ns(dbOid), k, tbl.OID)
 			delete(c.ns(dbOid).indexes, k)
 			break
 		}
@@ -26188,6 +26309,12 @@ func (c *InMemory) SetDomainNotNull(name string, notNull bool, dbOid ...uint32) 
 // column whose declared type name matches typeName (case-insensitive). Used by
 // execDropDomain to detect dependent objects before dropping. M0097-0023.
 func (c *InMemory) TablesWithColumnOfType(typeName string) []*Table {
+	ts := c.tablesWithColumnOfTypeUntracked(typeName)
+	c.touch(ts...)
+	return ts
+}
+
+func (c *InMemory) tablesWithColumnOfTypeUntracked(typeName string) []*Table {
 	lk := strings.ToLower(typeName)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -26633,10 +26760,12 @@ func (c *InMemory) DropDomain(name string, ifExists bool, cascade bool, dbOid ..
 				if strings.EqualFold(tbl.Name, tblName) {
 					dropped = append(dropped, tblName)
 					tblOID := tbl.OID
+					c.noteTable(c.ns(oid), tableKey)
 					delete(c.ns(oid).tables, tableKey)
 					// Remove indexes on this table.
 					for idxOID, idx := range c.ns(oid).indexes {
 						if idx.Table != nil && idx.Table.OID == tblOID {
+							c.noteIndex(c.ns(oid), idxOID, tblOID)
 							delete(c.ns(oid).indexes, idxOID)
 						}
 					}

@@ -241,6 +241,13 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
+	if !commitsMidway(o.plan.Stmt) {
+		defer recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))()
+	}
+	return o.execute()
+}
+
+func (o *ddlOp) execute() (TupleSlot, error) {
 	// standard_ProcessUtility's read-only gate: catalog changes are refused
 	// in a read-only transaction and on a standby. M0149-0009a.
 	if err := checkUtilityReadOnly(o.ctx, o.plan.Stmt, DDLCommandTag(o.plan.Stmt)); err != nil {
@@ -5956,6 +5963,7 @@ afterExistsCheck:
 		if c.IdentityMax != nil {
 			seqMax = *c.IdentityMax
 		}
+		saveSequences(o.ctx, false, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), seqName)
 		RegisterSequence(seqName, seqStart, seqIncrement, seqMin, seqMax, c.IdentityCycle, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		if c.IdentityCache != nil {
 			SetSequenceCache(seqName, *c.IdentityCache, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
@@ -9676,7 +9684,9 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	// ALTER SEQUENCE ... OWNED BY table.col, or SERIAL column defaults).
 	// B1.3b: kind-66 retired — the pg_sequence/pg_class heap deletes below
 	// ARE the journal for every implicit sequence the table owned.
-	for _, seqName := range DropSequencesOwnedByTable(tbl.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+	for _, seqName := range dropSequencesOwnedByTable(func(name string) {
+		saveSequences(o.ctx, false, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), name)
+	}, tbl.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 		if o.ctx.WAL != nil {
 			dropSequenceCatalogHeapRow(o.ctx, seqName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) // B1.3: pg_sequence heap row
 		}
@@ -11050,6 +11060,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			oldFull := qualName(oldSchema, oldBare)
 			newFull := qualName(s.SetSchema, oldBare)
 			dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+			saveSequences(o.ctx, false, dbOid, oldFull, oldBare, newFull)
 			if RenameSequence(oldFull, newFull, dbOid) || RenameSequence(oldBare, newFull, dbOid) {
 				if o.ctx.WAL != nil {
 					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldFull)), dbOid) // B1.3: pg_sequence heap row
@@ -11268,6 +11279,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				oldName := s.Name.Name
 				newName := act.NewName
 				dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+				saveSequences(o.ctx, false, dbOid, oldName, "public."+oldName, newName)
 				if RenameSequence(oldName, newName, dbOid) || RenameSequence("public."+oldName, newName, dbOid) {
 					// Restart persistence: retire the old name and log the
 					// renamed sequence's state under the new one.
@@ -12339,6 +12351,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				oldFull := qualName(tbl.Schema, oldBare)
 				newFull := qualName(tbl.Schema, newName)
 				seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+				saveSequences(o.ctx, false, seqDBOid, oldFull, oldBare, newFull)
 				if !RenameSequence(oldFull, newFull, seqDBOid) {
 					RenameSequence(oldBare, newFull, seqDBOid)
 				}
@@ -20511,6 +20524,7 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 		argListStr := routineArgListStr(argTypes)
 		return &ExecError{Code: "42883", Pos: s.Pos(), Message: fmt.Sprintf("%s %s%s does not exist", kind, s.Name.Name, argListStr)}
 	}
+	defer o.recordRoutineChanges(rs, routines)()
 	// Check that each matched routine is of the right kind (skip for ALTER ROUTINE).
 	if !s.IsRoutine {
 		for _, r := range routines {
@@ -23182,6 +23196,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 		}
 	}
 	cycle := s.Cycle
+	saveSequences(o.ctx, false, seqDBOid, name)
 	RegisterSequence(name, start, increment, minV, maxV, cycle, seqDBOid)
 	if s.Cache != nil {
 		SetSequenceCache(name, *s.Cache, seqDBOid)
@@ -23538,6 +23553,11 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 		}
 	}
 
+	// Every option but OWNED BY gives the sequence new storage
+	// (init_params' need_seq_rewrite).
+	rewrites := s.Increment != nil || minV != nil || maxV != nil || s.StartWith != nil || s.RestartWith != nil ||
+		s.Cache != nil || s.Restart || s.Cycle || s.NoCycle || s.DataType != ""
+	saveSequences(o.ctx, rewrites, seqDBOid, name)
 	if err := UpdateSequenceParams(name, s.Increment, minV, maxV, s.StartWith, s.RestartWith,
 		s.Cache, s.Restart, s.Cycle, s.NoCycle, seqDBOid); err != nil {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
@@ -24580,6 +24600,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					}
 				}
 			}
+			saveSequences(o.ctx, false, seqDBOid, name.String())
 			if !DropSequence(name.String(), seqDBOid) {
 				if s.IfExists {
 					o.ctx.AddNotice(fmt.Sprintf("sequence %q does not exist, skipping", name.String()))
@@ -25536,6 +25557,7 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 			Message: fmt.Sprintf("operator attribute %q cannot be changed if it has already been set", attr)}
 	}
 
+	catalog.Track(im, op)
 	if s.RestrictSet {
 		if s.Restrict.Name == "" {
 			op.RestrictOID = 0
@@ -25575,6 +25597,7 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 		op.CommutatorOID = otherOID
 		if !selfLink {
 			if other := im.LookupUserOperatorByOID(otherOID); other != nil && other.CommutatorOID == 0 {
+				catalog.Track(im, other)
 				other.CommutatorOID = op.OID
 			}
 		}
@@ -25592,6 +25615,7 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 		}
 		op.NegatorOID = otherOID
 		if other := im.LookupUserOperatorByOID(otherOID); other != nil && other.NegatorOID == 0 {
+			catalog.Track(im, other)
 			other.NegatorOID = op.OID
 		}
 	}
@@ -25783,6 +25807,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				return verr
 			}
 		}
+		catalog.Track(im, fdw)
 		fdw.HandlerOID, fdw.ValidatorOID = handlerOID, validatorOID
 		fdw.Options = merged
 		return writeFdwCatalogRow(o.ctx, fdw)
@@ -26068,11 +26093,13 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			// link on both sides.
 			if hasCommutator && !selfCommutator {
 				if other := im.LookupUserOperatorByOID(commutatorOID); other != nil && other.CommutatorOID == 0 {
+					catalog.Track(im, other)
 					other.CommutatorOID = op.OID
 				}
 			}
 			if hasNegator {
 				if other := im.LookupUserOperatorByOID(negatorOID); other != nil && other.NegatorOID == 0 {
+					catalog.Track(im, other)
 					other.NegatorOID = op.OID
 				}
 			}
@@ -27997,6 +28024,7 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 			oldFull := s.Name + "." + tbl.Name
 			newFull := s.NewName + "." + tbl.Name
 			seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+			saveSequences(o.ctx, false, seqDBOid, oldFull, tbl.Name, newFull)
 			if RenameSequence(oldFull, newFull, seqDBOid) || RenameSequence(tbl.Name, newFull, seqDBOid) {
 				if o.ctx.WAL != nil {
 					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldFull)), seqDBOid)  // B1.3: pg_sequence heap row
@@ -28796,15 +28824,6 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			}
 			rt.NamespaceOID = nsOID
 			syncRangeTypeToCatalogHeap(o.ctx, rt)
-			// Track range type creation so ROLLBACK can drop it (mirrors the
-			// composite-type branch above; range types previously had no
-			// undo tracking at all). M0122-0007 4e follow-up.
-			if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-				if o.ctx.PendingCreatedRangeTypes == nil {
-					o.ctx.PendingCreatedRangeTypes = make(map[string]bool)
-				}
-				o.ctx.PendingCreatedRangeTypes[strings.ToLower(s.Name)] = true
-			}
 			// B2.1c: no bespoke WAL record — the pg_type + pg_range heap
 			// inserts (syncRangeTypeToCatalogHeap above) ARE the journal
 			// (kind 81 retired); reload = reloadUserRangeTypesFromHeap.
@@ -28854,19 +28873,6 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			// composite type is visible to pg_dump's getTypes and catalog
 			// queries. DU-002 slice 242.
 			syncCompositeTypeToCatalogHeap(o.ctx, ct)
-			// Track composite type creation so ROLLBACK can drop it (mirrors the
-			// enum branch below).  The heap rows written above carry the aborting
-			// transaction's XID, so they become MVCC-invisible after rollback;
-			// the in-memory catalog registration is the part ROLLBACK must undo.
-			// DU-002 slice 244. TracksDDLUndo() (not InExplicitTransaction()) so a
-			// message-scoped autocommit batch also tracks this for a later
-			// statement's abort — root-0024 residual, M0110-0001.
-			if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
-				if o.ctx.PendingCreatedComposites == nil {
-					o.ctx.PendingCreatedComposites = make(map[string]bool)
-				}
-				o.ctx.PendingCreatedComposites[strings.ToLower(s.Name)] = true
-			}
 		} else {
 			// Bare shell form (`CREATE TYPE name;`, HasOptions==false): PG's
 			// DefineType (typecmds.c ~236-266) always errors 42710 "already
@@ -28931,7 +28937,7 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 	// Write a pg_type heap row so `SELECT 1 FROM pg_type WHERE oid = enumtypid`
 	// returns a match for the new type. M0097-0022.
 	syncEnumTypeToCatalogHeap(o.ctx, et)
-	// Track enum type creation so ROLLBACK can drop it.  M0097-0022. TracksDDLUndo()
+	// An enum created in this transaction may use the labels it adds. M0097-0022. TracksDDLUndo()
 	// so a message-scoped autocommit batch also tracks this (root-0024 residual,
 	// M0110-0001).
 	if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
@@ -28955,6 +28961,7 @@ func (o *ddlOp) execAlterTypeSetOptions(cat *catalog.InMemory, s *parser.AlterTy
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("type \"%s\" does not exist", s.Name)}
 	}
+	catalog.Track(cat, ct)
 	for name, value := range s.SetOptions {
 		switch strings.ToLower(name) {
 		case "receive":
@@ -29209,11 +29216,8 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 		if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
 			oldK := strings.ToLower(s.Name)
 			newK := strings.ToLower(s.RenameTo)
-			o.ctx.PendingEnumRenames = append(o.ctx.PendingEnumRenames, EnumRenameEntry{OldName: oldK, NewName: newK})
 			// Update PendingCreatedEnums to track the current name so that
-			// isUnsafeEnumValue and rollback undo both use the right key.
-			// undoEnumDDLFromContext applies inverse renames to PendingCreatedEnums
-			// during rollback so the final drop uses the (then-restored) old name.
+			// isUnsafeEnumValue uses the right key.
 			if o.ctx.PendingCreatedEnums[oldK] {
 				delete(o.ctx.PendingCreatedEnums, oldK)
 				o.ctx.PendingCreatedEnums[newK] = true

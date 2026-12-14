@@ -207,12 +207,20 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	}
 	commit := false
 	var advisoryReleaseTarget any
+	var ectx *executor.Context
 	defer func() {
 		// Only a transaction this Execute began is finalised here; a block's
 		// transaction outlives the Execute and is finalised by its COMMIT /
 		// ROLLBACK (or by connection teardown).
 		sess.EndImplicitTransaction(commit)
 		if ownTx && !commit {
+			// What the failed statement had done to the in-memory catalog, as on
+			// the simple path (dispatch.go). M0149-0001h1a25.
+			if ectx != nil {
+				if bs, ok := ectx.Session.(*executor.BasicSession); ok && !bs.InExplicitTransaction() {
+					executor.ProcessRollbackUndos(ectx, bs)
+				}
+			}
 			_ = s.cfg.TxnMgr.Rollback(tx)
 			executor.ReleaseAdvisoryTransactionLocks(advisoryReleaseTarget)
 		}
@@ -227,7 +235,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 		return nil, perr
 	}
 
-	ectx := executor.NewContext()
+	ectx = executor.NewContext()
 	// Stage 9 (D4.2): tear down SubPlan rescan handles with the
 	// statement's Context (see dispatch.go for rationale).
 	defer ectx.CloseSubPlans()
@@ -350,10 +358,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 		}
 		ectx.TempTableShadows = connTx.TempTableShadows
 		ectx.PendingEnumValues = connTx.PendingEnumValues
-		ectx.PendingEnumRenames = connTx.PendingEnumRenames
 		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
-		ectx.PendingCreatedComposites = connTx.PendingCreatedComposites
-		ectx.PendingCreatedRangeTypes = connTx.PendingCreatedRangeTypes
 		// Transaction-scoped lock identity: a LOCK TABLE (or a maintenance
 		// lock) taken by an in-block statement must be held for the block,
 		// not for the statement. dispatch.go keeps the same invariant.

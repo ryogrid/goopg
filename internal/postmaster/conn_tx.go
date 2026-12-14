@@ -127,22 +127,9 @@ type connTxState struct {
 	// inside the current explicit transaction.  They are "unsafe" until COMMIT.
 	// map[enumTypeName][label]=true.  Cleared on COMMIT/ROLLBACK (End()).
 	PendingEnumValues map[string]map[string]bool
-	// PendingEnumRenames tracks ALTER TYPE … RENAME TO within the current tx.
-	// On ROLLBACK, reversed in reverse order.  Cleared on COMMIT/ROLLBACK. M0097-0022.
-	PendingEnumRenames []executor.EnumRenameEntry
 	// PendingCreatedEnums tracks CREATE TYPE … AS ENUM within the current tx.
-	// On ROLLBACK, created types are dropped.  map[name(lowercase)]=true.  M0097-0022.
+	// map[name(lowercase)]=true.  M0097-0022.
 	PendingCreatedEnums map[string]bool
-	// PendingCreatedComposites tracks CREATE TYPE … AS (...) within the current
-	// tx.  On ROLLBACK, created composite types are dropped.
-	// map[name(lowercase)]=true.  DU-002 slice 244.
-	PendingCreatedComposites map[string]bool
-	// PendingCreatedRangeTypes tracks CREATE TYPE … AS RANGE within the
-	// current tx.  On ROLLBACK, created range types are dropped.  Mirrors
-	// PendingCreatedComposites — range types had no undo tracking at all
-	// until this field was added.  map[name(lowercase)]=true.  M0122-0007 4e
-	// follow-up (fifth loop).
-	PendingCreatedRangeTypes map[string]bool
 	// NonSuperuserRole is the effective role's name when that role is not a
 	// superuser, else empty; every privilege check keys on it. Derived from
 	// LoginUser / SessionUser / ActiveRole by Server.nonSuperuserRole at
@@ -625,10 +612,7 @@ func (c *connTxState) End() {
 	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
 	c.PendingEnumValues = nil
-	c.PendingEnumRenames = nil
 	c.PendingCreatedEnums = nil
-	c.PendingCreatedComposites = nil
-	c.PendingCreatedRangeTypes = nil
 	// Restore a pending SET LOCAL ROLE / SET LOCAL SESSION AUTHORIZATION to
 	// its pre-transaction value on both COMMIT and ROLLBACK — see
 	// SnapshotLocalRoleIfNeeded. Mirrors PendingEnumValues et al.: cleared
@@ -727,10 +711,7 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 		BackendPID:               c.BackendPID,
 		NotifySession:            c.NotifySession,
 		PendingEnumValues:        c.PendingEnumValues,
-		PendingEnumRenames:       c.PendingEnumRenames,
 		PendingCreatedEnums:      c.PendingCreatedEnums,
-		PendingCreatedComposites: c.PendingCreatedComposites,
-		PendingCreatedRangeTypes: c.PendingCreatedRangeTypes,
 		pendingNotify:            c.pendingNotify,
 	}
 	// Reset the live connection to free/auto-commit, keeping the per-connection
@@ -741,10 +722,7 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 	c.tx = transam.Transaction{}
 	c.sess = nil
 	c.PendingEnumValues = nil
-	c.PendingEnumRenames = nil
 	c.PendingCreatedEnums = nil
-	c.PendingCreatedComposites = nil
-	c.PendingCreatedRangeTypes = nil
 	c.pendingNotify = nil
 	return p
 }

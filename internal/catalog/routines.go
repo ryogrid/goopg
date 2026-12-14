@@ -231,6 +231,7 @@ func signatureTypeName(name string) string {
 // rowcounts.
 type Routines struct {
 	*routineStore
+	mu catalogLock // see InMemory.mu
 
 	// db is the database this handle resolves calls that pass no dbOid
 	// against (0 = DefaultDBOid). pg_proc is per-database in PostgreSQL, so
@@ -243,7 +244,7 @@ type Routines struct {
 
 // routineStore is the registry state every database's handle shares.
 type routineStore struct {
-	mu      sync.RWMutex
+	rw      sync.RWMutex        // taken through Routines.mu
 	byKey   map[string]*Routine // schema.name(argtypes) → routine
 	byName  map[string][]string // schema.name → list of overload keys
 	nextOID uint32
@@ -277,7 +278,9 @@ func (rs *Routines) InDB(dbOid uint32) *Routines {
 	if rs == nil {
 		return nil
 	}
-	return &Routines{routineStore: rs.routineStore, db: NamespaceDBOid(dbOid)}
+	h := &Routines{routineStore: rs.routineStore, db: NamespaceDBOid(dbOid)}
+	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record}
+	return h
 }
 
 // dbFor resolves the database a call addresses: an explicit dbOid wins, then
@@ -342,11 +345,12 @@ const FirstRoutineOID uint32 = 1 << 17
 
 // NewRoutines returns an empty registry.
 func NewRoutines() *Routines {
-	return &Routines{routineStore: &routineStore{
+	st := &routineStore{
 		byKey:   make(map[string]*Routine),
 		byName:  make(map[string][]string),
 		nextOID: FirstRoutineOID,
-	}}
+	}
+	return &Routines{routineStore: st, mu: catalogLock{rw: &st.rw}}
 }
 
 // shareOIDCounter makes the registry draw routine OIDs from alloc and report

@@ -204,9 +204,16 @@ var (
 // PubSub is the in-memory registry for publications and
 // subscriptions. Single-process; mutations and reads are
 // serialised by an internal RWMutex. Construct one per goopg
-// runtime via NewPubSub.
+// runtime via NewPubSub. A handle from WithUndo records how to reverse its
+// changes, as InMemory.WithUndo.
 type PubSub struct {
-	mu            sync.RWMutex
+	*pubSubState
+	mu catalogLock
+}
+
+// pubSubState is the registry every handle shares.
+type pubSubState struct {
+	rw            sync.RWMutex // taken through PubSub.mu
 	publications  map[string]*Publication
 	subscriptions map[string]*Subscription
 
@@ -240,12 +247,32 @@ type PubSub struct {
 
 // NewPubSub constructs an empty registry.
 func NewPubSub() *PubSub {
-	return &PubSub{
+	st := &pubSubState{
 		publications:  map[string]*Publication{},
 		subscriptions: map[string]*Subscription{},
 		subRels:       map[uint32]map[uint32]*SubscriptionRel{},
 		nextOID:       FirstUserOID,
 	}
+	return &PubSub{pubSubState: st, mu: catalogLock{rw: &st.rw}}
+}
+
+// WithUndo returns a handle on the same registry whose changes are handed to
+// record as undo functions.
+func (p *PubSub) WithUndo(record func(undo func())) *PubSub {
+	v := &PubSub{pubSubState: p.pubSubState}
+	v.mu = catalogLock{
+		rw: &p.rw,
+		captures: func() []undoCapture {
+			return []undoCapture{captureObjects(&v.publications), captureObjects(&v.subscriptions), captureValues(&v.subRels)}
+		},
+		record: func(undo func()) {
+			record(func() {
+				undo()
+				v.pubGen.Add(1)
+			})
+		},
+	}
+	return v
 }
 
 // pubMapKey returns the compound map key for a (dbOid, name) pair.

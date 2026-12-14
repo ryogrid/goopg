@@ -276,6 +276,7 @@ type BasicSession struct {
 	pendingSeqRestores  []SeqRestoreEntry          // sequence counter restores for RESTART IDENTITY rollback
 	savepointDDLDrops   []DDLDropUndoEntry         // DROP TABLE inside savepoints, for ROLLBACK TO (M0097-0023)
 	savepointUndos      []savepointUndo            // undo for ROLLBACK TO and ROLLBACK, by savepoint depth (M0149-0006)
+	undoing             bool                       // RunSavepointUndosToDepth is running
 	cursorCloses        []savepointUndo            // see RecordCursorClose (M0146-0205)
 	pendingIndexDrops   []PendingIndexDrop         // DROP INDEX deferred to COMMIT (M0118-0008)
 	pendingPartAttaches []PendingPartitionAttach   // ATTACH PARTITION deferred to COMMIT (M0118-0008)
@@ -299,7 +300,6 @@ type BasicSession struct {
 	pendingAlterIndex   []AlterIndexUndoEntry      // ALTER TABLE ADD CONSTRAINT ... USING INDEX field mutations pending rollback (P0-E5/M0143-0008)
 	pendingNotNullAlter []NotNullUndoEntry         // PRIMARY KEY NOT-NULL synthesis pending rollback (P0-E5/M0143-0008)
 	pendingRelStats     []RelStatsUndoEntry        // pg_class reltuples/relpages UPDATEs pending rollback (M0146-0064)
-	pendingCatalogUndos []func()                // in-memory catalog changes to reverse on ROLLBACK, newest last (M0149-0001h1a)
 	pendingDropConstAlt []DropConstraintUndoEntry  // ALTER TABLE DROP CONSTRAINT (CHECK/FK/NOT NULL) field mutations pending rollback (M0143-0008b)
 }
 
@@ -449,7 +449,6 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.pendingTruncates = nil
 	s.pendingSeqRestores = nil
 	s.pendingRelStats = nil // committed (or already restored by ROLLBACK)
-	s.pendingCatalogUndos = nil
 	s.savepointDDLDrops = nil
 	s.savepointUndos = nil
 	s.cursorCloses = nil
@@ -928,20 +927,6 @@ func (s *BasicSession) RecordRelStatsUndo(e RelStatsUndoEntry) {
 	s.pendingRelStats = append(s.pendingRelStats, e)
 }
 
-// RecordCatalogUndo queues fn to run if the transaction rolls back: an
-// in-memory catalog change with no heap row of its own (a pg_default_acl
-// entry) whose PG counterpart would vanish with the aborted transaction.
-func (s *BasicSession) RecordCatalogUndo(fn func()) {
-	s.pendingCatalogUndos = append(s.pendingCatalogUndos, fn)
-}
-
-// TakePendingCatalogUndos drains the queued catalog undos.
-func (s *BasicSession) TakePendingCatalogUndos() []func() {
-	p := s.pendingCatalogUndos
-	s.pendingCatalogUndos = nil
-	return p
-}
-
 // TakePendingRelStatsUndos drains and returns the pending relation-stats undo
 // list (M0146-0064).
 func (s *BasicSession) TakePendingRelStatsUndos() []RelStatsUndoEntry {
@@ -1027,7 +1012,23 @@ type savepointUndo struct {
 // it, as a released subtransaction's changes belong to its parent.
 // M0149-0006.
 func (s *BasicSession) RecordSavepointUndo(fn func()) {
+	if s.undoing {
+		return // an undo changing the catalog through a recording handle
+	}
 	s.savepointUndos = append(s.savepointUndos, savepointUndo{depth: s.SavepointDepth(), fn: fn})
+}
+
+// AdoptCatalogUndos moves prior's undos to s at the current depth: the
+// statements of a message before its BEGIN belong to the block it opens
+// (xact.c BeginTransactionBlock, TBLOCK_IMPLICIT_INPROGRESS).
+func (s *BasicSession) AdoptCatalogUndos(prior *BasicSession) {
+	if prior == s {
+		return
+	}
+	for _, u := range prior.savepointUndos {
+		s.RecordSavepointUndo(u.fn)
+	}
+	prior.savepointUndos = nil
 }
 
 // RecordCursorClose queues fn, which closes a cursor declared in the current
@@ -1054,8 +1055,8 @@ func (s *BasicSession) runCursorClosesToDepth(depth int) {
 
 // RunSavepointUndosToDepth runs, newest first, the undos recorded at
 // savepoint depth >= depth (ROLLBACK TO), or all of them for depth 0
-// (ROLLBACK), and forgets them.
-func (s *BasicSession) RunSavepointUndosToDepth(depth int) {
+// (ROLLBACK), and forgets them. It reports whether there were any.
+func (s *BasicSession) RunSavepointUndosToDepth(depth int) bool {
 	var keep []savepointUndo
 	var run []savepointUndo
 	for _, u := range s.savepointUndos {
@@ -1066,9 +1067,12 @@ func (s *BasicSession) RunSavepointUndosToDepth(depth int) {
 		}
 	}
 	s.savepointUndos = keep
+	s.undoing = true
+	defer func() { s.undoing = false }()
 	for i := len(run) - 1; i >= 0; i-- {
 		run[i].fn()
 	}
+	return len(run) > 0
 }
 
 // RecordDDLDrop records a DROP TABLE performed inside an active savepoint

@@ -222,11 +222,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				if bs, ok := ectx.Session.(*executor.BasicSession); ok {
 					executor.ProcessRollbackUndos(ectx, bs)
 				}
-				// Undo any CREATE TYPE .../ALTER TYPE ... enum/composite DDL this
-				// batch's throwaway session tracked (TracksDDLUndo(), above) — the
-				// same bug class ProcessRollbackUndos fixes for CREATE TABLE/INDEX.
-				// root-0024 residual, M0110-0001.
-				executor.UndoEnumDDLOnAbort(ectx)
 			}
 			_ = s.cfg.TxnMgr.Rollback(tx)
 			executor.ReleaseAdvisoryTransactionLocks(advisoryReleaseTarget)
@@ -317,10 +312,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// across statements in the same connection. M0097-0003.
 		ectx.TempTableShadows = connTx.TempTableShadows
 		ectx.PendingEnumValues = connTx.PendingEnumValues
-		ectx.PendingEnumRenames = connTx.PendingEnumRenames
 		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
-		ectx.PendingCreatedComposites = connTx.PendingCreatedComposites
-		ectx.PendingCreatedRangeTypes = connTx.PendingCreatedRangeTypes
 		// Wire session-authorization role tracking so LEAKPROOF privilege checks
 		// work after SET SESSION AUTHORIZATION regress_unpriv_user, and so
 		// session_user()/current_user() (M0134-0009) see the live identity.
@@ -1253,10 +1245,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// still-open follow-up (see the design doc).
 		if connTx != nil && connTx.InExplicit() {
 			connTx.PendingEnumValues = ectx.PendingEnumValues
-			connTx.PendingEnumRenames = ectx.PendingEnumRenames
 			connTx.PendingCreatedEnums = ectx.PendingCreatedEnums
-			connTx.PendingCreatedComposites = ectx.PendingCreatedComposites
-			connTx.PendingCreatedRangeTypes = ectx.PendingCreatedRangeTypes
 		}
 		// Keep the savepoint-aware NOTIFY buffer in sync with the just-executed
 		// savepoint command so a later ROLLBACK TO SAVEPOINT discards the
@@ -3228,8 +3217,6 @@ func coerceExecParam(d executor.Datum, targetType string) executor.Datum {
 //
 // connTx, if non-nil, tracks the per-connection explicit transaction
 // state so BEGIN/COMMIT/ROLLBACK can open/close real TxnMgr transactions.
-// undoEnumDDLForRollback reverses enum DDL (ADD VALUE, RENAME TO, CREATE TYPE AS ENUM)
-// recorded in connTx.  Must be called before connTx.End() on ROLLBACK paths.  M0097-0022.
 // extensionLister is implemented by catalogs that can scope pg_extension rows
 // to a single database (catalog.InMemory). M0110-0003 (AC-002 gap #7c).
 type extensionLister interface {
@@ -3649,51 +3636,6 @@ func formatStringList(xs []string) string {
 		out += x
 	}
 	return out + "}"
-}
-
-func undoEnumDDLForRollback(connTx *connTxState, cat catalog.Catalog, dbOid uint32) {
-	if connTx == nil {
-		return
-	}
-	inm, ok := cat.(*catalog.InMemory)
-	if !ok {
-		return
-	}
-	// Step 1: Remove enum values added via ALTER TYPE … ADD VALUE in this tx.
-	// Do before undo-renames so type names are still at current (renamed) values.
-	for typeName, labels := range connTx.PendingEnumValues {
-		for label := range labels {
-			inm.RemoveEnumValue(typeName, label, dbOid)
-		}
-	}
-	// Step 2: Undo renames in reverse order; track name changes in created-set.
-	created := make(map[string]bool, len(connTx.PendingCreatedEnums))
-	for k, v := range connTx.PendingCreatedEnums {
-		created[k] = v
-	}
-	for i := len(connTx.PendingEnumRenames) - 1; i >= 0; i-- {
-		r := connTx.PendingEnumRenames[i]
-		_ = inm.RenameEnum(r.NewName, r.OldName, dbOid)
-		if created[r.NewName] {
-			delete(created, r.NewName)
-			created[r.OldName] = true
-		}
-	}
-	// Step 3: Drop types created in this transaction (now at original names).
-	for name := range created {
-		_ = inm.DropEnum(name, false, dbOid)
-	}
-	// Step 4: Drop composite types created via CREATE TYPE … AS (...) in this
-	// transaction.  Mirrors undoEnumDDLFromContext step 4.  DU-002 slice 244.
-	for name := range connTx.PendingCreatedComposites {
-		_ = inm.DropCompositeType(name, dbOid)
-	}
-	// Step 5: Drop range types created via CREATE TYPE … AS RANGE in this
-	// transaction.  Mirrors undoEnumDDLFromContext step 5.  M0122-0007 4e
-	// follow-up (fifth loop).
-	for name := range connTx.PendingCreatedRangeTypes {
-		_ = inm.DropRangeType(name, dbOid)
-	}
 }
 
 // autoCommitPtr, if non-nil, is set to false when a BEGIN starts an

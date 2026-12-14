@@ -135,29 +135,20 @@ func (o *transactionOp) execCommit() error {
 		if len(checks) > 0 && o.ctx.Pool != nil {
 			if err := runAllDeferredFKChecks(o.ctx, checks); err != nil {
 				// Rollback the transaction on constraint violation.
-				_ = o.ctx.TxnMgr.Rollback(tx)
-				o.ctx.Session.EndExplicitTransaction()
-				undoEnumDDLFromContext(o.ctx)
-				o.clearCtxTransaction()
+				o.abortCommit(tx)
 				return err
 			}
 		}
 		// Deferred UNIQUE/PK constraint checks (DEFERRABLE INITIALLY DEFERRED, or
 		// made deferred by SET CONSTRAINTS … DEFERRED). 0119-0004 (deferred-unique).
 		if err := RunDeferredUniqueChecks(o.ctx, sess); err != nil {
-			_ = o.ctx.TxnMgr.Rollback(tx)
-			o.ctx.Session.EndExplicitTransaction()
-			undoEnumDDLFromContext(o.ctx)
-			o.clearCtxTransaction()
+			o.abortCommit(tx)
 			return err
 		}
 		// Deferred EXCLUDE constraint checks (DEFERRABLE INITIALLY DEFERRED, or
 		// made deferred by SET CONSTRAINTS … DEFERRED). 0119-0004 (deferred-exclusion).
 		if err := RunDeferredExclusionChecks(o.ctx, sess); err != nil {
-			_ = o.ctx.TxnMgr.Rollback(tx)
-			o.ctx.Session.EndExplicitTransaction()
-			undoEnumDDLFromContext(o.ctx)
-			o.clearCtxTransaction()
+			o.abortCommit(tx)
 			return err
 		}
 	}
@@ -178,11 +169,7 @@ func (o *transactionOp) execCommit() error {
 			// live to find them). Without this the tables persist with a stale
 			// ON COMMIT registration and a later commit fires the same FK
 			// error again (temp.sql's temptest3/temptest4 case). M0134-0072.
-			ProcessRollbackUndos(o.ctx, sess)
-			_ = o.ctx.TxnMgr.Rollback(tx)
-			o.ctx.Session.EndExplicitTransaction()
-			undoEnumDDLFromContext(o.ctx)
-			o.clearCtxTransaction()
+			o.abortCommit(tx)
 			return err
 		}
 	}
@@ -191,10 +178,7 @@ func (o *transactionOp) execCommit() error {
 	// SQLSTATE 40001 and rolled back here without burning a commit record.
 	// Helper returns nil for RC/RR and write-less SERIALIZABLE xacts.
 	if ssiErr := ssiPreCommitCheck(o.ctx, tx); ssiErr != nil {
-		_ = o.ctx.TxnMgr.Rollback(tx)
-		o.ctx.Session.EndExplicitTransaction()
-		undoEnumDDLFromContext(o.ctx)
-		o.clearCtxTransaction()
+		o.abortCommit(tx)
 		if ee, ok := ssiErr.(*ExecError); ok && ee.Pos == 0 {
 			ee.Pos = o.plan.Pos()
 		}
@@ -257,6 +241,17 @@ func (o *transactionOp) execCommit() error {
 	return nil
 }
 
+// abortCommit ends a transaction whose COMMIT failed. As AbortTransaction, it
+// reverses everything a ROLLBACK would, while the XID is still live.
+func (o *transactionOp) abortCommit(tx transam.Transaction) {
+	if sess, ok := o.ctx.Session.(*BasicSession); ok {
+		ProcessRollbackUndos(o.ctx, sess)
+	}
+	_ = o.ctx.TxnMgr.Rollback(tx)
+	o.ctx.Session.EndExplicitTransaction()
+	o.clearCtxTransaction()
+}
+
 func (o *transactionOp) execRollback() error {
 	tx, _, ok := o.ctx.Session.CurrentTransaction()
 	if !ok {
@@ -308,7 +303,6 @@ func (o *transactionOp) execRollback() error {
 		o.ctx.EndLocalTransaction(false)
 	}
 	globalRelLockMgr.ReleaseSession(o.ctx.Session)
-	undoEnumDDLFromContext(o.ctx)
 	o.clearCtxTransaction()
 	return nil
 }
@@ -409,6 +403,7 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 	}
 	for _, sr := range sess.TakePendingSeqRestores() {
 		SetSequenceCurrentValue(sr.Name, sr.OldCurr, sr.OldCalled, sr.DBOid)
+		writeSequenceCounter(ctx, sr.Name, true)
 	}
 	// Restore catalog entries for any DROP TABLEs that happened inside savepoints.
 	// On full ROLLBACK these are all being undone (the top-level transaction aborts).
@@ -482,13 +477,10 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 	// leaves the inheritance state untouched (and clears the catalog pending-change
 	// marks that bypass the plan cache). M0118-0008 (alter-table-4).
 	DiscardPendingInheritanceChanges(ctx, sess)
-	// Changes whose undo is keyed by savepoint depth (SET TABLESPACE), all of
-	// them. M0149-0006.
-	sess.RunSavepointUndosToDepth(0)
-	// In-memory catalog changes (pg_default_acl entries), newest first.
-	undos := sess.TakePendingCatalogUndos()
-	for i := len(undos) - 1; i >= 0; i-- {
-		undos[i]()
+	// The catalog changes and whatever else is keyed by savepoint depth, all
+	// of them. M0149-0006.
+	if sess.RunSavepointUndosToDepth(0) && ctx.OnCommitDDL != nil {
+		ctx.OnCommitDDL() // plans cached under the rolled-back catalog
 	}
 }
 
@@ -502,73 +494,7 @@ func (o *transactionOp) clearCtxTransaction() {
 	// write-back in dispatch.go does not restore stale pending labels
 	// and incorrectly block usage of committed enum values.
 	o.ctx.PendingEnumValues = nil
-	o.ctx.PendingEnumRenames = nil
 	o.ctx.PendingCreatedEnums = nil
-	o.ctx.PendingCreatedComposites = nil
-	o.ctx.PendingCreatedRangeTypes = nil
-}
-
-// UndoEnumDDLOnAbort reverses enum/composite-type DDL (CREATE TYPE ... AS
-// ENUM/composite, ALTER TYPE ... ADD VALUE/RENAME TO) recorded in ctx.Pending*
-// for an aborting message-scoped autocommit batch. Exported so dispatch.go's
-// implicit-batch abort defer can call it alongside ProcessRollbackUndos, the
-// same way execRollback calls the unexported undoEnumDDLFromContext directly
-// (same package). root-0024 residual, M0110-0001.
-func UndoEnumDDLOnAbort(ctx *Context) {
-	undoEnumDDLFromContext(ctx)
-}
-
-// undoEnumDDLFromContext reverses enum DDL (ADD VALUE, RENAME TO, CREATE TYPE AS ENUM)
-// recorded in ctx.  Must be called before clearCtxTransaction() on ROLLBACK.  M0097-0022.
-func undoEnumDDLFromContext(ctx *Context) {
-	inm, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return
-	}
-	// Step 1: Remove any enum values added via ALTER TYPE … ADD VALUE in this tx.
-	// Do this before undoing renames so type names are still at current (renamed) values.
-	for typeName, labels := range ctx.PendingEnumValues {
-		for label := range labels {
-			inm.RemoveEnumValue(typeName, label, ctx.CurrentDatabaseOid)
-		}
-	}
-	// Step 2: Undo renames in reverse order.  Also reverse their effect on the
-	// created-set so that after all renames are undone, 'created' holds current
-	// (post-undo) names — the keys to pass to DropEnum.
-	created := make(map[string]bool, len(ctx.PendingCreatedEnums))
-	for k, v := range ctx.PendingCreatedEnums {
-		created[k] = v
-	}
-	for i := len(ctx.PendingEnumRenames) - 1; i >= 0; i-- {
-		r := ctx.PendingEnumRenames[i]
-		_ = inm.RenameEnum(r.NewName, r.OldName, ctx.CurrentDatabaseOid)
-		if created[r.NewName] {
-			delete(created, r.NewName)
-			created[r.OldName] = true
-		}
-	}
-	// Step 3: Drop types created in this transaction (now at original names).
-	for name := range created {
-		_ = inm.DropEnum(name, false, ctx.CurrentDatabaseOid)
-	}
-	// Step 4: Drop composite types created via CREATE TYPE … AS (...) in this
-	// transaction.  Their pg_type/pg_attribute heap rows carry the aborting
-	// XID (MVCC-invisible post-rollback) and the virtual pg_class builder
-	// iterates the in-memory registry, so removing the registration below is
-	// what makes the aborted composite disappear.  DU-002 slice 244.
-	for name := range ctx.PendingCreatedComposites {
-		_ = inm.DropCompositeType(name, ctx.CurrentDatabaseOid)
-	}
-	// Step 5: Drop range types created via CREATE TYPE … AS RANGE in this
-	// transaction. Their pg_type heap row (typtype='r', plus the
-	// auto-generated multirange typtype='m') carries the aborting XID
-	// (MVCC-invisible post-rollback); removing the in-memory registration is
-	// what makes the aborted range type disappear from LookupRangeType and
-	// the virtual pg_class builder. Range types had no rollback-undo
-	// tracking at all until this step was added. M0122-0007 4e follow-up.
-	for name := range ctx.PendingCreatedRangeTypes {
-		_ = inm.DropRangeType(name, ctx.CurrentDatabaseOid)
-	}
 }
 
 // execSavepoint allocates a sub-transaction XID and pushes the savepoint
@@ -659,8 +585,9 @@ func (o *transactionOp) execRollbackTo() error {
 		return &ExecError{Code: "3B001", Pos: o.plan.Pos(), Message: err.Error()}
 	}
 	for _, entry := range aborted {
-		if entry.SubXid != 0 {
-			o.ctx.TxnMgr.MarkSubxactAborted(entry.SubXid)
+		// With the subtransactions released into it (TransactionIdAbortTree).
+		for _, xid := range entry.Xids() {
+			o.ctx.TxnMgr.MarkSubxactAborted(xid)
 		}
 	}
 	// Restore catalog entries for DROP TABLEs performed inside the rolled-back
@@ -675,11 +602,15 @@ func (o *transactionOp) execRollbackTo() error {
 			restoreTruncateUndo(o.ctx, entry)
 		}
 	}
-	sess.RunSavepointUndosToDepth(newDepth)
+	if sess.RunSavepointUndosToDepth(newDepth) && o.ctx.OnCommitDDL != nil {
+		o.ctx.OnCommitDDL() // plans cached under the rolled-back catalog
+	}
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 		dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 		for _, drop := range sess.RollbackDDLDropsToDepth(newDepth) {
-			im.RegisterTable(drop.Table, dbOid)
+			if drop.Table != nil { // nil for an index-only entry, as in ProcessRollbackUndos
+				im.RegisterTable(drop.Table, dbOid)
+			}
 			for _, idx := range drop.Indexes {
 				im.RestoreIndex(idx, dbOid)
 			}

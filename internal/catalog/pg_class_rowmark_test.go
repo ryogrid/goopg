@@ -6,7 +6,7 @@ import "testing"
 // the intra-grant-inplace rowmark wait (design 0118-0113): record holders,
 // surface them for the in-place updater's conflict wait, and clear on txn end.
 func TestPgClassRowMarks(t *testing.T) {
-	c := &InMemory{}
+	c := newInMemory(&inMemoryState{})
 
 	const relA, relB = uint32(16400), uint32(16500)
 
