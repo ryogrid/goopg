@@ -87,6 +87,7 @@ type ApplyLauncher struct {
 
 	mu      sync.Mutex
 	workers map[uint32]*launchedWorker // keyed by Subscription.OID
+	held    map[uint32]int             // HoldWorker calls not yet released, same key
 
 	wake chan struct{}
 }
@@ -188,10 +189,38 @@ func (l *ApplyLauncher) CheckPublicationsOrigin(conninfo string, pubs []string, 
 	return CheckPublicationsOrigin(context.Background(), l.publisherConfig(conninfo, ""), pubs, exclude)
 }
 
-// OpenPublisherConn dials one authenticated publisher query connection
-// for a tablesync COPY (RunTableSyncManager's OpenConn target).
-func (l *ApplyLauncher) OpenPublisherConn(conninfo string) (*PublisherConn, error) {
-	return OpenPublisherConn(context.Background(), l.publisherConfig(conninfo, ""))
+// OpenPublisherConn dials one authenticated publisher connection for a
+// tablesync COPY (RunTableSyncManager's OpenConn target). appName is the
+// application_name unless the conninfo sets one: the table sync worker's is
+// its slot name, which tells it from the apply worker.
+func (l *ApplyLauncher) OpenPublisherConn(conninfo, appName string) (*PublisherConn, error) {
+	cfg := l.publisherConfig(conninfo, "")
+	if cfg.ApplicationName == "" {
+		cfg.ApplicationName = appName
+	}
+	return OpenPublisherConn(context.Background(), cfg)
+}
+
+// DropPublisherSyncSlots drops the table sync slots a subscription may have
+// left on its publisher and returns the names of those that existed. A slot
+// that does not exist is no error (DropSubscription, AlterSubscription_refresh).
+func (l *ApplyLauncher) DropPublisherSyncSlots(conninfo string, slots []string) ([]string, error) {
+	conn, err := l.OpenPublisherConn(conninfo, "")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = conn.Close() }()
+	var dropped []string
+	for _, slot := range slots {
+		ok, err := dropSlotAtPubNode(conn.Reader, conn.Writer, slot, true)
+		if err != nil {
+			return dropped, err
+		}
+		if ok {
+			dropped = append(dropped, slot)
+		}
+	}
+	return dropped, nil
 }
 
 // StopWorker stops the apply worker of the subscription with that OID, if one runs, and
@@ -208,6 +237,33 @@ func (l *ApplyLauncher) StopWorker(subOID uint32) {
 		w.cancel()
 		<-w.done
 	}
+}
+
+// HoldWorker stops the subscription's apply worker and keeps the launcher
+// from starting one until release is called; the next reconcile after that
+// starts it again. A table sync runs under it: the
+// apply worker skips the changes of a table that is being copied, and once it
+// has confirmed past the copy's sync LSN the publisher does not send them
+// again. PG lets the worker run and has the table sync worker stream the
+// changes in between from its own slot (SUBREL_STATE_CATCHUP). M0149-0069a2.
+func (l *ApplyLauncher) HoldWorker(subOID uint32) (release func()) {
+	if l == nil {
+		return func() {}
+	}
+	l.mu.Lock()
+	if l.held == nil {
+		l.held = map[uint32]int{}
+	}
+	l.held[subOID]++
+	l.mu.Unlock()
+	l.StopWorker(subOID)
+	return sync.OnceFunc(func() {
+		l.mu.Lock()
+		if l.held[subOID]--; l.held[subOID] == 0 {
+			delete(l.held, subOID)
+		}
+		l.mu.Unlock()
+	})
 }
 
 func (l *ApplyLauncher) publisherConfig(conninfo, slotName string) LogicalReceiverConfig {
@@ -300,7 +356,7 @@ func (l *ApplyLauncher) reconcile(ctx context.Context) {
 		}
 	}
 	for oid, sub := range enabled {
-		if _, ok := l.workers[oid]; ok {
+		if _, ok := l.workers[oid]; ok || l.held[oid] > 0 {
 			continue
 		}
 		workerCtx, cancel := context.WithCancel(ctx)

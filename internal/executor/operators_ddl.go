@@ -1898,18 +1898,27 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 	// (ReplicationSlotDropAtPubNode, missing_ok = false). A failure rolls
 	// PG's whole DROP back; goopg restores the registry entry. A slot left
 	// behind would pin WAL on the publisher forever.
+	var syncRels []uint32
+	for _, sr := range o.ctx.PubSub.SubscriptionRels(dropOID) {
+		if sr.State != catalog.SubRelStateReady && sr.State != catalog.SubRelStateSyncDone {
+			syncRels = append(syncRels, sr.RelOID)
+		}
+	}
 	if err := o.ctx.PubSub.DropSubscription(s.Name, subDBOid); err != nil {
 		return &ExecError{Code: "42704", Pos: s.Pos(), Message: err.Error()}
 	}
-	if sub.SlotName != "" && o.ctx.DropSubscriptionSlot != nil {
-		if err := o.ctx.DropSubscriptionSlot(sub.OID, sub.Conninfo, sub.SlotName); err != nil {
+	if (sub.SlotName != "" || len(syncRels) > 0) && o.ctx.DropSubscriptionSlot != nil {
+		dropped, err := o.ctx.DropSubscriptionSlot(sub.OID, sub.Conninfo, sub.SlotName, syncRels)
+		for _, slot := range dropped {
+			o.ctx.AddNotice(fmt.Sprintf("dropped replication slot \"%s\" on publisher", slot))
+		}
+		if err != nil {
 			o.ctx.PubSub.CreateSubscriptionDuringRecovery(sub)
 			if o.ctx.OnSubscriptionChange != nil {
 				o.ctx.OnSubscriptionChange()
 			}
 			return err
 		}
-		o.ctx.AddNotice(fmt.Sprintf("dropped replication slot \"%s\" on publisher", sub.SlotName))
 	}
 	// B4.4: xmax-stamp the pg_subscription heap row (replaces kind 54).
 	if err := syncSubscriptionRow(o.ctx, dropOID, nil); err != nil {

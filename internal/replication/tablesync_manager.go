@@ -84,8 +84,9 @@ type TableSyncManagerConfig struct {
 	Publications []string
 	// Binary is the subscription's binary option at the time of the sync.
 	Binary bool
-	// CaptureSyncLSN records each copy's sync LSN (TableSyncConfig).
-	CaptureSyncLSN bool
+	// SyncSlotName names a rel's sync slot (TableSyncConfig.SyncSlot); nil
+	// syncs without slots.
+	SyncSlotName func(relOID uint32) string
 
 	// ResolveRel turns a relOID into the qualified "schema.name"
 	// the publisher will see on its `COPY <name> TO STDOUT`
@@ -249,6 +250,10 @@ func syncOneRel(ctx context.Context, cfg TableSyncManagerConfig, relOID uint32, 
 	}
 	defer func() { _ = closeWriter() }()
 
+	syncSlot := ""
+	if cfg.SyncSlotName != nil {
+		syncSlot = cfg.SyncSlotName(relOID)
+	}
 	rows, err := RunTableSync(TableSyncConfig{
 		PubSub:  cfg.PubSub,
 		SubOID:  cfg.SubOID,
@@ -268,7 +273,7 @@ func syncOneRel(ctx context.Context, cfg TableSyncManagerConfig, relOID uint32, 
 		Binary:     cfg.Binary,
 		Commit:     closeWriter,
 
-		CaptureSyncLSN: cfg.CaptureSyncLSN,
+		SyncSlot: syncSlot,
 	})
 	res.Rows = rows
 	if err != nil {

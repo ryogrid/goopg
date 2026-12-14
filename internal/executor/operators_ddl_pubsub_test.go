@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"slices"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -666,12 +667,13 @@ func TestSubscriptionPublisherSlotHooks(t *testing.T) {
 		failoverOf[slot] = failover
 		return nil
 	}
-	ctx.DropSubscriptionSlot = func(sub uint32, conninfo, slot string) error {
+	var syncRels []uint32
+	ctx.DropSubscriptionSlot = func(sub uint32, conninfo, slot string, rels []uint32) ([]string, error) {
 		if failDrop != nil {
-			return failDrop
+			return nil, failDrop
 		}
-		dropped = append(dropped, slot)
-		return nil
+		dropped, syncRels = append(dropped, slot), rels
+		return []string{slot}, nil
 	}
 	const conn = "host=127.0.0.1 port=1 dbname=postgres"
 	mustDDL := func(q string) {
@@ -704,7 +706,22 @@ func TestSubscriptionPublisherSlotHooks(t *testing.T) {
 		t.Errorf("failed slot drop: err=%v, subscription exists=%v; want an error and the subscription kept", err, exists("s1"))
 	}
 	failDrop = nil
+	// Only the tables not synchronized yet can have a table sync slot left.
+	// A failed DROP loses the rows (M0149-0117), so they are made here.
+	s1 := ctx.PubSub.SubscriptionOID("s1")
+	for rel, state := range map[uint32]string{20001: "i", 20002: "d", 20003: "s"} {
+		if _, err := ctx.PubSub.AddSubscriptionRel(s1, rel); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ctx.PubSub.AdvanceSubscriptionRel(s1, rel, state, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
 	mustDDL("DROP SUBSCRIPTION s1")
+	slices.Sort(syncRels)
+	if fmt.Sprint(syncRels) != "[20001 20002]" {
+		t.Errorf("DROP passed unsynchronized tables %v, want [20001 20002]", syncRels)
+	}
 	if exists("s1") || fmt.Sprint(dropped) != "[s1]" {
 		t.Errorf("after DROP: exists=%v dropped=%v, want gone and [s1]", exists("s1"), dropped)
 	}

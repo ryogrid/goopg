@@ -62,6 +62,11 @@ func (s *Server) scheduleTableSyncRetry(subOID uint32, conninfo string, pubs []s
 		if sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID); ok {
 			conninfo = sub.Conninfo
 		}
+		release := s.applyLauncher.HoldWorker(subOID)
+		defer func() {
+			release()
+			s.applyLauncher.Wake()
+		}()
 		if _, failed := s.runSubscriptionTableSyncs(subOID, conninfo, pubs, pending); failed {
 			s.scheduleTableSyncRetry(subOID, conninfo, pubs, pending)
 		}

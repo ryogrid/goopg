@@ -717,7 +717,10 @@ type Context struct {
 	// failover is the subscription's failover option, the slot's FAILOVER
 	// (walrcv_create_slot). M0149-0072a.
 	CreateSubscriptionSlot func(subName, conninfo, slotName string, failover bool) error
-	DropSubscriptionSlot   func(subOID uint32, conninfo, slotName string) error
+	// DropSubscriptionSlot also drops the slots of the table syncs of
+	// syncRels, the tables not synchronized yet, and returns the names of
+	// all slots it dropped. slotName is empty for slot_name = NONE.
+	DropSubscriptionSlot func(subOID uint32, conninfo, slotName string, syncRels []uint32) (dropped []string, err error)
 	// AlterSubscriptionSlot changes a subscription slot's two_phase /
 	// failover on its publisher (walrcv_alter_slot → ALTER_REPLICATION_SLOT);
 	// a nil option is left as it is. nil skips the publisher side.

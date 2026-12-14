@@ -1,26 +1,28 @@
-# Working Set — loop end 2026-12-14 (M0149-0001h1a25 [x])
+# Working Set — loop end 2026-12-14 (M0149-0069a2 [x])
 
-- Task: M0149-0001h1a25 done (banner item 0, data loss list), for DDL in
-  general. Also closes M0150-0027 and M0150-0034. Nothing half-finished.
-- Files: catalog/{undo_journal,catalog,routines,pubsub}.go;
-  executor/{ddl_catalog_undo,operators_ddl,operators_tx,operators_sequence,
-  session}.go; postmaster/{txn_verb,dispatch_extended}.go; transam/subxact.go;
-  initdb/catalog_heap_reload.go (pg_ts_config_map).
-- Key symbols: InMemory.WithUndo, catalogLock, recordCatalogChanges,
-  TrackRelations, Track, saveSequences, abortExplicitBlock, ChildXids.
-- Rule for new code: a new registry map needs a line in captureRegistries (a
-  test fails otherwise); a statement that changes an object in place needs
-  Track or altersRelationsInPlace.
-- Next step: banner item 0, M0149-0069a2 (022 pg18-B-goopg-A-C insert_exists
-  loop). It failed once in this loop's testport run (1 of 2), so it reproduces.
+- Task: M0149-0069a2 done (banner item 0, data loss list); with it M0149-0069a
+  and M0149-0069 (022 stable 3 of 3, inventory port/yes). Nothing half-finished.
+- Files: replication/{tablesync,tablesync_manager,applylauncher}.go;
+  postmaster/{subscription_refresh,subscription_slot,tablesync_retry}.go;
+  executor/{operators_ddl,context}.go (DropSubscriptionSlot hook).
+- Key symbols: TableSyncConfig.SyncSlot, createSyncSlot, dropSlotAtPubNode,
+  ApplyLauncher.HoldWorker, DropPublisherSyncSlots, tableSyncSlotName.
+- Findings: a correct sync LSN was not enough. The apply worker ran during a
+  copy and confirmed the skipped changes, so rows were lost. It is now held
+  during copies; PG's catch-up from the sync slot is ledgered.
+- Next step: banner item 0, M0149-0098 (an index key that fails to encode
+  silently drops the row from the index). Read its entry first.
+- Later in the same list: M0149-0117 touches execDropSubscription, which now
+  also collects the unfinished tables (syncRels) before the registry drop.
 - Waiting for the owner: placement of M0146-0162a, M0150-0007, -0009, -0013,
   -0014 to -0019, -0021 to -0026, -0028, -0029, -0031 to -0033, -0037, -0039,
   -0040 (S2); owner action M0146-0162c. Most urgent: -0033 (triggers lost at a
   restart), -0040 (a renamed column with a CHECK breaks INSERT), -0037, -0015.
 - Nightly: both AI-20261214 items have open tasks.
-- Host: at 13:35 the user slice hit its process limit (about 32000 then, 84713
-  now); the claude-diygo screen session held 31682 of them, this one 1062 at most; every fork failed for some minutes. A testport run with
-  0.00s failures means that, not a regression.
+- Anomaly: the prev-loop check flags claude_output_2026-12-14_16-32-53 (1 KB, a
+  session stopped as it started); nothing was in flight.
+- Host: the dyigo session keeps the load at 40 to 50 at times. race-gate then
+  exceeds internal/executor's 15 min limit (892 s measured, no race).
 - Top-residual: n/a. Skip-rationale: n/a (item 0 selected).
-- Gates run: see the commit message of M0149-0001h1a25.
+- Gates run: see the commit message of M0149-0069a2.
 - In-flight: none.

@@ -106,12 +106,26 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 		}
 	}
 
+	// The apply worker stays stopped until the copies are done, see
+	// HoldWorker. M0149-0069a2.
+	release := s.applyLauncher.HoldWorker(subOID)
+	defer release()
+
 	// RemoveSubscriptionRel for rows whose table left the list. PG
 	// drops every row whose rel is not in the NEW table list,
 	// TRUNCATEing the rel first (TRUNCATE half ledgered).
+	var removedSyncSlots []string
 	for _, sr := range s.cfg.PubSub.SubscriptionRels(subOID) {
 		if _, in := rels[sr.RelOID]; !in {
 			_ = s.cfg.PubSub.DropSubscriptionRel(subOID, sr.RelOID)
+			if sr.State != catalog.SubRelStateReady && sr.State != catalog.SubRelStateSyncDone {
+				removedSyncSlots = append(removedSyncSlots, s.tableSyncSlotName(subOID, sr.RelOID))
+			}
+		}
+	}
+	if len(removedSyncSlots) > 0 {
+		if _, err := s.applyLauncher.DropPublisherSyncSlots(conninfo, removedSyncSlots); err != nil {
+			return &executor.ExecError{Code: "08006", Message: err.Error()}
 		}
 	}
 
@@ -147,18 +161,10 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 		// ERROR each time; goopg retries from a timer. M0149-0048f.
 		s.scheduleTableSyncRetry(subOID, conninfo, pubs, rels)
 	}
-	// Worker kill: the Publications snapshot the running worker
-	// dialed with is stale (and the slot must go ACTIVE→free before
-	// the relaunched worker re-acquires it). PG kills the worker
-	// inside AlterSubscription_refresh and relaunches it from the
-	// launcher after the catalog update commits; the executor's
-	// post-write launcher kick is goopg's twin of that relaunch, so
-	// only the kill happens here (documented eager-restart
-	// deviation). The kill runs even on sync failure — rows left at
-	// 'i'/'d' are picked up by the next refresh, as PG's failed
-	// tablesync workers leave them, and a stopped worker relaunches
-	// on the launcher's poll even when the statement aborts.
-	s.applyLauncher.StopWorker(subOID)
+	// The worker stopped above is also the one that dialed with the old
+	// publication list. The executor's post-write launcher kick starts the
+	// new one (PG: relaunch after the catalog update commits); when the
+	// statement aborts, the launcher's poll does.
 	if len(syncErrs) > 0 {
 		return &executor.ExecError{Code: "XX000",
 			Message: fmt.Sprintf("subscription %q refresh: table copy failed: %s", subName, strings.Join(syncErrs, "; "))}
@@ -180,7 +186,7 @@ func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs 
 		SubOID:         subOID,
 		SubName:        subName,
 		Publications:   pubs,
-		CaptureSyncLSN: true,
+		SyncSlotName:   func(relOID uint32) string { return s.tableSyncSlotName(subOID, relOID) },
 		Binary:         s.subscriptionBinary(subOID),
 		ResolveRel: func(relOID uint32) (string, bool) {
 			rr, ok := rels[relOID]
@@ -190,7 +196,7 @@ func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs 
 			return rr.qual, true
 		},
 		OpenConn: func(ctx context.Context, relOID uint32) (*replication.ConnPair, error) {
-			pc, err := s.applyLauncher.OpenPublisherConn(conninfo)
+			pc, err := s.applyLauncher.OpenPublisherConn(conninfo, s.tableSyncSlotName(subOID, relOID))
 			if err != nil {
 				return nil, err
 			}
@@ -243,10 +249,17 @@ func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs 
 		}
 	}
 	failed := false
+	var orphans []string
 	for _, r := range results {
 		if r.Err != nil {
 			failed = true
+			orphans = append(orphans, s.tableSyncSlotName(subOID, r.RelOID))
 		}
+	}
+	// A failed copy leaves its slot for the next attempt to drop. A DROP
+	// SUBSCRIPTION that ran meanwhile may have come before the slot.
+	if _, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID); !ok && len(orphans) > 0 {
+		_, _ = s.applyLauncher.DropPublisherSyncSlots(conninfo, orphans)
 	}
 	if failed {
 		// The tablesync worker's PG_CATCH (tablesync.c start_table_sync):
@@ -255,6 +268,12 @@ func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs 
 		s.applyLauncher.DisableOnError(subOID)
 	}
 	return syncErrs, failed
+}
+
+// tableSyncSlotName is ReplicationSlotNameForTablesync. The system identifier
+// keeps subscriptions of different clusters apart on the publisher.
+func (s *Server) tableSyncSlotName(subOID, relOID uint32) string {
+	return fmt.Sprintf("pg_%d_sync_%d_%s", subOID, relOID, s.cfg.SystemID)
 }
 
 // subscriptionBinary reads the subscription's binary option now, so a

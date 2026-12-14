@@ -27,7 +27,7 @@ import (
 //     receive list of publications from the publisher: %s" (:455-459, the
 //     res->status != WALRCV_OK_TUPLES arm carries no errcode).
 func (s *Server) subscriptionSlotHooks() (create func(subName, conninfo, slotName string, failover bool) error,
-	drop func(subOID uint32, conninfo, slotName string) error,
+	drop func(subOID uint32, conninfo, slotName string, syncRels []uint32) ([]string, error),
 	checkPubs func(subName, conninfo string, pubs []string) ([]string, error),
 	refresh func(subName, conninfo string, dbOid uint32, pubs []string, copyData bool) error) {
 	create = func(subName, conninfo, slotName string, failover bool) error {
@@ -44,22 +44,43 @@ func (s *Server) subscriptionSlotHooks() (create func(subName, conninfo, slotNam
 				Message: fmt.Sprintf("subscription \"%s\" could not connect to the publisher: %v", subName, errors.Unwrap(err))}
 		}
 	}
-	drop = func(subOID uint32, conninfo, slotName string) error {
+	drop = func(subOID uint32, conninfo, slotName string, syncRels []uint32) ([]string, error) {
 		// DropSubscription stops the subscription's workers before it
 		// drops the slot; the apply worker would keep it active.
 		s.applyLauncher.StopWorker(subOID)
+		// The slots of unfinished table syncs come first. Without a main
+		// slot an unreachable publisher is no error: the user cleans up.
+		var dropped []string
+		if len(syncRels) > 0 {
+			slots := make([]string, len(syncRels))
+			for i, rel := range syncRels {
+				slots[i] = s.tableSyncSlotName(subOID, rel)
+			}
+			var err error
+			dropped, err = s.applyLauncher.DropPublisherSyncSlots(conninfo, slots)
+			var rce *replication.RemoteCommandError
+			switch {
+			case errors.As(err, &rce):
+				return dropped, &executor.ExecError{Code: "08006", Message: err.Error()}
+			case err != nil && slotName == "":
+				return dropped, nil
+			case err != nil:
+				return dropped, dropSlotConnectError(slotName, err)
+			}
+		}
+		if slotName == "" {
+			return dropped, nil
+		}
 		err := s.applyLauncher.DropPublisherSlot(conninfo, slotName)
 		var rce *replication.RemoteCommandError
 		switch {
 		case err == nil:
-			return nil
+			return append(dropped, slotName), nil
 		case errors.As(err, &rce):
-			return &executor.ExecError{Code: "08006",
+			return dropped, &executor.ExecError{Code: "08006",
 				Message: fmt.Sprintf("could not drop replication slot \"%s\" on publisher: %s", slotName, rce.Error())}
 		default:
-			return &executor.ExecError{Code: "08006",
-				Message: fmt.Sprintf("could not connect to publisher when attempting to drop replication slot \"%s\": %v", slotName, errors.Unwrap(err)),
-				Hint:    "Use ALTER SUBSCRIPTION ... DISABLE to disable the subscription, and then use ALTER SUBSCRIPTION ... SET (slot_name = NONE) to disassociate it from the slot."}
+			return dropped, dropSlotConnectError(slotName, err)
 		}
 	}
 	checkPubs = func(subName, conninfo string, pubs []string) ([]string, error) {
@@ -93,6 +114,13 @@ func (s *Server) subscriptionSlotHooks() (create func(subName, conninfo, slotNam
 		return s.RefreshSubscriptionOnPublisher(subName, conninfo, dbOid, pubs, copyData)
 	}
 	return create, drop, checkPubs, refresh
+}
+
+// dropSlotConnectError is ReportSlotConnectionError.
+func dropSlotConnectError(slotName string, err error) error {
+	return &executor.ExecError{Code: "08006",
+		Message: fmt.Sprintf("could not connect to publisher when attempting to drop replication slot \"%s\": %v", slotName, errors.Unwrap(err)),
+		Hint:    "Use ALTER SUBSCRIPTION ... DISABLE to disable the subscription, and then use ALTER SUBSCRIPTION ... SET (slot_name = NONE) to disassociate it from the slot."}
 }
 
 // checkPublicationsOrigin is the executor's CheckPublicationsOriginOnPublisher

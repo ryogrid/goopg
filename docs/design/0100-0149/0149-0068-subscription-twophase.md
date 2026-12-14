@@ -269,3 +269,29 @@ publisher, which always sends `SNAPSHOT 'use'`.
 - **Movement: none.** No TAP assertion moved, because 022 already passed
   when run alone. The 0069a lineage has now had two `none` results in a row,
   so it is parked for the owner (banner stop rule), with 0069a2 not started.
+
+### 0069a2, done 2026-12-14
+
+The goopg table sync now follows `LogicalRepSyncTableStart` (tablesync.c):
+
+1. Set the table's state to `d`. If it was `d` already, an earlier attempt failed, so its slot is dropped first (missing is fine).
+2. `BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ`, then
+   `CREATE_REPLICATION_SLOT "pg_<suboid>_sync_<relid>_<sysid>" LOGICAL pgoutput (SNAPSHOT 'use')`. The slot's consistent point is the sync LSN.
+3. `COPY`, `COMMIT`, commit the rows locally, set the state to `s` with the sync LSN, drop the slot.
+
+`DROP SUBSCRIPTION` and `ALTER SUBSCRIPTION ... REFRESH PUBLICATION` drop the slots of tables that are not synchronized yet, also with
+`slot_name = NONE`. The connection's application_name is the slot name.
+
+**An exact sync LSN was not enough: rows were lost (S2, reproduced).** The apply worker could run during a copy. It skips the changes of a
+table in state `d`, but confirms their LSN, so the publisher never sends the changes between the sync LSN and that position again. With a steady
+stream of inserts a PG publisher had 1,511,797 rows and the goopg subscriber 1,506,102 in one table and 1,508,802 in the other, and it stayed so.
+
+PG closes that gap with a catch-up phase: the table sync worker streams from its own slot up to the apply worker's position, which waits for it
+(`SUBREL_STATE_CATCHUP`). goopg runs no apply worker while tables are copied (`ApplyLauncher.HoldWorker`, for the statement's copies and for
+retries). The subscription's slot then stands before every sync LSN taken under the hold, and the worker started afterwards applies each change at or
+after the table's sync LSN. The result is the same; the difference is that other tables wait while one is copied, and a table whose copy
+always fails interrupts them every `wal_retrieve_retry_interval`.
+
+Tests: `TestRunTableSyncUsesSyncSlotSnapshot`, `TestRunTableSyncSlotFailureLeavesStateD`, `TestApplyLauncherHoldWorker`,
+`TestPort_TableSyncWithConcurrentWrites` (PG 18.3 and goopg publishers, asynchronous commits; the code before this change loses 1 to 4 percent of
+the rows). 022 passed 3 of 3 runs in a row in all pairings and is now a required test.

@@ -16264,7 +16264,7 @@ verify each at HEAD when the task starts.
   - 2026\-11\-29 \(done\): Subscription.TwoPhaseState \(d / p / e; heap row, reload, both builders\); CREATE two\_phase → p \(copy\_data = false \+ tables → slot TWO\_PHASE \+ e\); ALTER SET two\_phase / failover per CheckAlterSubOption \+ AlterSubscriptionSlot hook \(ALTER\_REPLICATION\_SLOT\); launcher starts with two\_phase \(receiver option, proto ≥ 3\) when p \+ all tables ready and persists e \(PersistSubscription\), restarts a worker started too early; apply b / P / K / r \(applyworker\_twophase.go\) via ApplyPreparedHooks \(postmaster apply\_twophase.go: writePrepareRecord \+ DetachToDedicatedSlot, parked as a recovered prepared xact\); DecodeMessage b / P / K / r; pg\_replication\_origin virtual table. Test TestApplyWorkerTwoPhase.
   - The PG\-publisher → goopg\-subscriber pairing runs to the crash sections, then needs replication\-origin progress \(M0149\-0056d, S2\): after both nodes crash the PG publisher resends from its lazily saved slot position and the subscriber re\-applies \(insert\_exists\). That pairing is skipped unless GOOPG\_TAP\_021 is set.
   Movement: yes — tap 021 all-goopg FAIL → PASS; goopg-publisher-pg18-subscriber stays PASS; pg18-publisher-goopg-subscriber reaches the crash sections \(blocked on M0149-0056d\); 021 no longer gated as a whole
-- [ ] **M0149-0069 — port subscription/t/022_twophase_cascade.pl**
+- [x] **M0149-0069 — port subscription/t/022_twophase_cascade.pl**
   Kind: impl
   Parent: none
   Upstream: `postgres/src/test/subscription/t/022_twophase_cascade.pl` — cascaded 2PC replication A→B→C.
@@ -16272,7 +16272,9 @@ verify each at HEAD when the task starts.
   - Path\-to\-TAP: 022 ← stream\_prepare on publisher \(ReorderBufferPrepare of a streamed txn\) and subscriber \(apply\_handle\_stream\_prepare\) \(1 link\). The non\-streaming half passed with no change; the streamed half stopped at "unsupported pgoutput kind 'p'".
   - 2026\-11\-29 \(done\): xlog sendPrepared sends a final segment \+ `p` for a streamed prepared txn \(StreamPreparePlugin, PgOutput.StreamPrepare\); DecodeMessage reads `p` and ORIGIN `O`; apply worker applyStreamPrepare \(leader spool replay → applyPrepare; parallel worker `p` arm, worker inherits prepared hooks \+ two\_phase\); `O` accepted. Tests TestDecoderStreamPrepare, TestPgOutputTwoPhaseMessages stream\_prepare row, TestApplyWorkerStreamPrepare. Ledger row 2026\-11\-29 M0149\-0069 \(publisher never sends `O`; `O` outside a txn not an error\). Design doc 0149\-0068 §M0149\-0069.
   - 2026\-11\-30 \(REOPENED\): closed on single passing runs, without the milestone's required 3 consecutive stable runs. Measured at 1d9fec30b with `-count=3`: pg18\-B\-goopg\-A\-C failed 1 of 3; the other two cascades passed 3/3. The inventory row is back to `failed`. Returns for its close\-out run after 0069a.
-- [ ] **M0149-0069a — table sync copies in its own slot's snapshot, so the sync LSN is exact** \(S2 — duplicate apply, possible data loss\)
+  - 2026-12-14 \(closed\): the close-out runs passed, 3 in a row in all three pairings. Inventory 022 → port/yes.
+  Movement: yes — tap 022 failed → port
+- [x] **M0149-0069a — table sync copies in its own slot's snapshot, so the sync LSN is exact** \(S2 — duplicate apply, possible data loss\)
   Kind: impl
   Parent: M0149-0069
   - **Un-held 2026-12-12 (owner):** stop rule waived; next step is 0069a2.
@@ -16293,6 +16295,8 @@ verify each at HEAD when the task starts.
   - 2026-12-04 \(selected\): cause PROVEN on PG 18.3 \(tmp/synclsn-probe.sh\): after a commit with synchronous\_commit = off, a new REPEATABLE READ snapshot sees the row while pg\_current\_wal\_lsn\(\) \(GetXLogWriteRecPtr\) is still before the commit record \(20 of 20 tries\). goopg's sync LSN is that write pointer, so the apply worker replays a transaction the copy already holds: insert\_exists. 022 pg18-B-goopg-A-C passed 4 of 4 when run alone \(the failures come in loaded full runs\).
   - No single LSN read is exact: the write pointer gives duplicates; pg\_current\_wal\_insert\_lsn\(\) gives a loss window for a commit that is in WAL but not yet out of the proc array. PG's protocol is exact: BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ, then CREATE\_REPLICATION\_SLOT ... LOGICAL pgoutput \(SNAPSHOT 'use'\), whose consistent point is the sync LSN \(tablesync.c LogicalRepSyncTableStart\). The goopg walsender ignores SNAPSHOT \(walsender.go replyCreateReplicationSlot\), so the subscriber change alone would break goopg publishers. Split into 0069a1 \(publisher\) then 0069a2 \(subscriber\); design: docs/design/0100-0149/0149-0068-subscription-twophase.md §M0149-0069a.
   - **Owner triage 2026-12-12 (HEAD cb2c2ad5d):** reproduced (insert_exists, subscriber stuck); placed at item 0 as 0069a2.
+  - 2026-12-14: both halves done \(0069a1, 0069a2\).
+  Movement: yes — tap 022 unstable → PASS \(with 0069a2\)
 - [x] **M0149-0069a1 — a goopg walsender's CREATE\_REPLICATION\_SLOT ... \(SNAPSHOT 'use'\) gives the transaction the slot's snapshot**
   Kind: impl
   Parent: M0149-0069a
@@ -16301,11 +16305,14 @@ verify each at HEAD when the task starts.
   - Design: a commit fence in transam.Manager \(counters bumped before the commit WAL insert and after the xid leaves the proc array\). Under the fence, with no commit in flight, capture the snapshot and the WAL insert position P, retry if a commit started meanwhile; P is the consistent point and the snapshot becomes the transaction's first snapshot. The handler needs the session's transaction: pass a hook from server.go into HandleCommand. Check that WrittenLSN covers P before using it, since goopg WAL insertion is striped.
   - 2026-12-03 \(done\): replication/txn\_session.go checks the SNAPSHOT preconditions with walsender.c's order and texts \('use': transaction block, REPEATABLE READ, read-only, before any query, not in a subtransaction; 'export', the default: not in a block\), after the duplicate-name check. server.go passes the session \(postmaster/repl\_txn\_session.go\), and an ERROR from any replication command now aborts an open block. transam.Manager.PinSnapshotAtCommitFence: counters around every transaction end \(before the xact-marker hook, after the proc-array clear\); with none in flight it captures the snapshot and WAL.WrittenLSN\(\), retries if an end started, and pins the snapshot; the position is the slot's start and consistent point. A pending pin pauses ending transactions for at most 100 ms \(a plain retry starved under steady commits; an exclusive lock could deadlock a synchronous commit waiting on a local apply worker\). Also fixed: the SELECT 1 fast path took no transaction snapshot; the duplicate-slot error now names the slot. Tests TestPinSnapshotAtCommitFence, TestSnapshotActionError; tmp/snapuse-probe.sh 13 of 14 steps identical to PG 18.3 \(the SAVEPOINT step differs: M0149-0130, filed\). Ports 022 \(all three pairings\), 001, 004, 013, 024, 028, 030 pass. Design doc 0149-0068 §0069a1.
   Movement: none — tap 022 unchanged: it already passed when run alone, and its loaded-run failures need 0069a2; this half has no TAP assertion of its own
-- [ ] **M0149-0069a2 — the table sync copies in its own slot's snapshot**
+- [x] **M0149-0069a2 — the table sync copies in its own slot's snapshot**
   Kind: impl
   Parent: M0149-0069a
   - Path-to-TAP: 022 pg18-B-goopg-A-C \(stable\) ← the sync LSN matches the copy's snapshot \(1 link\).
   - Replace the SELECT pg\_current\_wal\_lsn\(\) in RunTableSync \(tablesync.go\) with CREATE\_REPLICATION\_SLOT "pg\_<suboid>\_sync\_<relid>\_<sysid>" LOGICAL pgoutput \(SNAPSHOT 'use'\) inside the REPEATABLE READ transaction, record consistent\_point as the sync LSN, and drop the slot when the sync ends \(PG: ReplicationSlotDropAtPubNode\). Needs 0069a1 first.
+  - Done 2026-12-14: the table sync creates pg\_\<suboid\>\_sync\_\<relid\>\_\<sysid\> with SNAPSHOT 'use' in the copy's transaction, records its consistent point and drops it at the end; DROP SUBSCRIPTION and REFRESH clean up the slots of unfinished tables.
+  - Also fixed, in the same gap \(data loss, reproduced\): the apply worker ran during a copy, skipped the table's changes and confirmed them, so they never came. With inserts running, 5695 and 2995 of 1.5 million rows were missing for good. No apply worker runs during a copy now \(ApplyLauncher.HoldWorker\). PG catches up from the sync slot instead; ledgered. Tests: TestPort\_TableSyncWithConcurrentWrites, with PG 18.3 and goopg publishers; HEAD fails it. Design: 0149-0068-subscription-twophase.md.
+  Movement: yes — tap 022 unstable → PASS, 3 of 3 runs in a row in all pairings; promoted to port
 - [x] **M0149-0070 — port subscription/t/023_twophase_stream.pl**
   Kind: impl
   Parent: none
