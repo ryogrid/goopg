@@ -19456,7 +19456,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - First step: instrument execAlterColumnType's Phase 1 row collection \(internal/executor/operators\_ddl.go\) — it likely reads the heap with a layout or visibility rule that drops the post\-rewrite UPDATE's new version.
   - **Owner triage 2026-12-12 (HEAD cb2c2ad5d):** the filed statements return PG output, before and after a restart; fixing commit not identified.
   Movement: none — closed by owner triage, no code change
-- [ ] **M0149-0103 — ROLLBACK TO a savepoint keeps the rows of a child savepoint released inside it** \(filed 2026\-11\-29 by M0149\-0064; S2 — wrong results\)
+- [x] **M0149-0103 — ROLLBACK TO a savepoint keeps the rows of a child savepoint released inside it** \(filed 2026\-11\-29 by M0149\-0064; S2 — wrong results\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
   Parent: none
@@ -19465,6 +19465,9 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Repro \(fresh `goopg init`\): `CREATE TABLE t \(a int PRIMARY KEY\); BEGIN; INSERT INTO t VALUES \(1\); SAVEPOINT s1; INSERT INTO t VALUES \(2\); SAVEPOINT s2; INSERT INTO t VALUES \(3\); RELEASE s2; ROLLBACK TO s1; INSERT INTO t VALUES \(4\); COMMIT; SELECT array\_agg\(a ORDER BY a\) FROM t` → `\{1,3,4\}` \(PG 18.3: `\{1,4\}`, checked on a scratch PG\). The released s2's row survives the rollback of its parent s1.
   - A streaming goopg subscriber already shows PG's `\{1,4\}` for the same transaction \(it discards everything from s1's first change\), so publisher and subscriber diverge.
   - First step: execRollbackTo \(internal/executor/operators\_tx.go\) marks only the savepoint stack's live levels aborted; a RELEASEd child's subxid is no longer on the stack — mark every subxid whose parent chain reaches a rolled\-back level aborted \(PG: RELEASE merges the child into its parent, xact.c CommitSubTransaction → its xid becomes a child of the parent; AbortSubTransaction aborts the children\).
+  - 2026\-12\-16 \(done, already fixed\): bisected to 794414ffc \(M0149\-0001h1a25, 2026\-12\-14, "ROLLBACK reverses every kind of DDL"\) — its parent returns `\{1,3,4\}`, it returns PG's `\{1,4\}`\. At HEAD the filed repro and its nested, UPDATE, DELETE and RELEASE\-then\-commit variants match PG 18\.3, read back from a new session\. This loop adds the focused port test\.
+    - Test: TestPort\_RollbackToDiscardsReleasedChild \(PG 18\.3 arm\)\.
+    - Movement: none \(test\-only\)\.
 - [ ] **M0149-0106 — a COPY FROM error loses its DETAIL / CONTEXT on the wire** \(filed 2026\-11\-30 by M0149\-0071a; nearby, not worked\)
   Kind: impl
   Movement: none — client-visible error fields — no plan instrument
