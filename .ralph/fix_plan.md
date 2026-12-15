@@ -19508,13 +19508,15 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     - The apply worker reports a duplicate found while inserting the entry as insert\_exists / update\_exists.
     - Tests: TestPort\_UniqueUnderConcurrency, TestPort\_UniqueOneSession, TestPort\_TwoSubscriptionsOneTable, each with a PG 18.3 arm. Isolation suite passes, insert\-conflict\-specconflict included.
     - Filed: M0150-0048, M0150-0049.
-- [ ] **M0149-0127 — SQL decoding loses the changes of a transaction that is open when it runs** \(filed 2026-12-01 by M0149-0083a; S2 — logical decoding loses data, reproduced\)
+- [x] **M0149-0127 — SQL decoding loses the changes of a transaction that is open when it runs** \(filed 2026-12-01 by M0149-0083a; S2 — logical decoding loses data, reproduced\)
   Kind: impl
   Movement: none — logical decoding — no plan instrument
   Parent: none
   - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
   - Reproduced on 41da664ac and with M0149-0083a \(tmp/decstart-probe.sh\): a transaction inserts a row and stays open, another one commits, and pg\_logical\_slot\_get\_binary\_changes returns the second one's row. Once the first commits, the next call returns nothing. PG 18.3 returns its row. Other readers of the same slot would lose it too, because the slot itself has moved.
   - Cause, from reading the code: SQLSlotChanges ends with AdvanceConfirmedFlushLSN, which moves restart\_lsn as well as confirmed\_flush to the end of what it read, past the open transaction's first record. PG \(LogicalConfirmReceivedLocation\) moves restart\_lsn only as far as a running-transactions snapshot allows. First step: use AdvanceLogicalFeedback with the decoder's SafeRestartLSN, as the walsender's feedback path does, and add a test with an open transaction.
+  - 2026-12-15 \(done\): reproduced as described and fixed as proposed: the SQL decoding functions advance the slot with AdvanceLogicalFeedback and the decoder's SafeRestartLSN, as the walsender does. Design: docs/design/0100-0149/0149-0127-sql-decoding-restart-lsn.md.
+    - Test: TestPort\_SQLDecodingKeepsOpenTransaction, with a PG 18.3 arm.
 - [ ] **M0149-0128 — a renamed database gets its old name back after a restart** \(filed 2026-12-01 by M0149-0125; S2 — lost catalog change, reproduced\)
   Kind: impl
   Movement: none — durability — no plan instrument

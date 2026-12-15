@@ -196,6 +196,7 @@ func (s *Handler) runSQLDecoding(dec *xlog.Decoder, col *sqlChangeCollector, slo
 	}
 	it.SetReadLimit(func() uint64 { return end })
 	var lastEnd uint64
+	prev := slot.RestartLSN
 	for it.ConsumedThrough() < end {
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		rec, nerr := it.Next(ctx)
@@ -210,10 +211,14 @@ func (s *Handler) runSQLDecoding(dec *xlog.Decoder, col *sqlChangeCollector, slo
 			return nil, nerr
 		}
 		col.recordEnd = rec.EndLSN
+		// The record's start, so the decoder knows where each open
+		// transaction began (SafeRestartLSN).
+		dec.SetRecordStart(prev)
 		if err := xlog.Classify(dec, rec); err != nil {
 			return nil, err
 		}
 		lastEnd = rec.EndLSN
+		prev = rec.EndLSN
 	}
 	if !peek && lastEnd > 0 {
 		if beforeSave != nil && lastEnd > slot.RestartLSN && segSize > 0 &&
@@ -222,7 +227,12 @@ func (s *Handler) runSQLDecoding(dec *xlog.Decoder, col *sqlChangeCollector, slo
 				return nil, err
 			}
 		}
-		if err := s.cfg.Slots.AdvanceConfirmedFlushLSN(slotName, lastEnd); err != nil {
+		// LogicalConfirmReceivedLocation: confirmed_flush_lsn moves to the end
+		// of what was read, restart_lsn only to the first record of the
+		// oldest transaction still open there. Moving it past that record
+		// lost the transaction for every later reader of the slot: decoding
+		// restarts at restart_lsn and never saw its beginning. M0149-0127.
+		if err := s.cfg.Slots.AdvanceLogicalFeedback(slotName, lastEnd, dec.SafeRestartLSN(lastEnd)); err != nil {
 			return nil, err
 		}
 	}
