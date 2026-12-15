@@ -1345,7 +1345,7 @@ heuristic stays live.)
     - Movement: regress window 1026→1021 \(against a HEAD binary; 27 cases, no other change\)\.
     - Test: TestPort\_NumericZeroDividendScale \(PG 18\.3 arm; every check fails on HEAD\)\. TestNumericDivInt64FastZeroNumerator now expects PG's scale 16\.
 
-- [ ] **P0\-E13 — LIKE's `\_` matches one BYTE, not one character, under UTF\-8**
+- [x] **P0\-E13 — LIKE's `\_` matches one BYTE, not one character, under UTF\-8**
   \(filed 2026\-10\-27 by the loop, M0122\-0012 C17 read of matchSQLLike; S2 — wrong results\)\.
   Kind: impl
   Movement: none — correctness fix — no plan instrument \(repro values differ from PG\)
@@ -1362,6 +1362,10 @@ heuristic stays live.)
     restarts on rune boundaries; ILIKE's strings\.ToLower path stays\. Check the evalFast/vectorised LIKE siblings
     use the same matcher\.
   - Expected instrument: the repro identical to `analysis/p0e13/pg18\-expected\.out`\.
+  - 2026\-12\-15 \(done\): matchSQLLikeWalk advances by a UTF\-8 character \(likeCharLen\) for `\_` and for each `%` retry; bytea LIKE takes the byte walk \(matchSQLLikeBytes\)\. Repro gives PG's t f t t\. Design: docs/design/0100\-0149/p0\-e13\-like\-underscore\-one\-character\.md\.
+    - Movement: none on regress \(19 cases against a HEAD binary\); TPC\-H arm values identical, sf025 PASS\.
+    - Test: TestPort\_LikeUnderscoreMatchesOneCharacter \(PG 18\.3 arm initialised UTF8; fails on HEAD\)\.
+    - Learned: tapnode PG nodes default to SQL\_ASCII, where PG's LIKE is bytewise; pass `--encoding=UTF8` for encoding\-dependent oracles\.
 
 - [x] **P0\-E15 — VACUUM resurrects a rolled\-back INSERT: the aborted row becomes visible to every scan**
   \(filed 2026\-10\-28 by the loop, M0122\-0012 C47 slice 2 safety review; S2 — wrong results / data integrity\)\.

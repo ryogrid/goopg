@@ -34,7 +34,7 @@ func TestMatchLikeSegmentsEqualsWalk(t *testing.T) {
 			if !ok {
 				t.Fatalf("pattern %q declined the fast path", p)
 			}
-			if want := matchSQLLikeWalk(s, p); got != want {
+			if want := matchSQLLikeWalk(s, p, false); got != want {
 				t.Fatalf("%q LIKE %q: segments %v, walk %v", s, p, got, want)
 			}
 		}
@@ -51,7 +51,7 @@ func TestMatchLikeSegmentsEqualsWalk(t *testing.T) {
 			p[j] = letters[rng.Intn(len(letters))]
 		}
 		got, _ := matchLikeSegments(string(s), string(p))
-		if want := matchSQLLikeWalk(string(s), string(p)); got != want {
+		if want := matchSQLLikeWalk(string(s), string(p), false); got != want {
 			t.Fatalf("%q LIKE %q: segments %v, walk %v", s, p, got, want)
 		}
 	}

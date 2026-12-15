@@ -2000,9 +2000,13 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 			return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: fmt.Sprintf("operator %s requires string operands (got left.Kind=%d right.Kind=%d)", op, left.Kind, right.Kind)}
 		}
 		var matched bool
-		if op == parser.OpILike || op == parser.OpNotILike {
+		switch {
+		case left.Kind == KindBytes:
+			// bytea LIKE matches bytes, not characters (bytealike).
+			matched = matchSQLLikeBytes(ls, rs)
+		case op == parser.OpILike || op == parser.OpNotILike:
 			matched = matchSQLLike(strings.ToLower(ls), strings.ToLower(rs))
-		} else {
+		default:
 			matched = matchSQLLike(ls, rs)
 		}
 		if op == parser.OpNotLike || op == parser.OpNotILike {
@@ -3565,11 +3569,31 @@ func matchSQLLike(s, pat string) bool {
 	if m, ok := matchLikeSegments(s, pat); ok {
 		return m
 	}
-	return matchSQLLikeWalk(s, pat)
+	return matchSQLLikeWalk(s, pat, false)
 }
 
-// matchSQLLikeWalk is the general backtracking LIKE walk.
-func matchSQLLikeWalk(s, pat string) bool {
+// matchSQLLikeBytes is bytealike / byteanlike: '_' is one byte
+// (SB_MatchText), whatever the bytes are. P0-E13.
+func matchSQLLikeBytes(s, pat string) bool {
+	if m, ok := matchLikeSegments(s, pat); ok {
+		return m
+	}
+	return matchSQLLikeWalk(s, pat, true)
+}
+
+// likeCharLen is pg_mblen for UTF-8 at s[i]: the length of the character
+// starting there, 1 for an invalid byte. In byte mode (bytea) it is 1.
+func likeCharLen(s string, i int, bytes bool) int {
+	if bytes || s[i] < utf8.RuneSelf {
+		return 1
+	}
+	_, n := utf8.DecodeRuneInString(s[i:])
+	return n
+}
+
+// matchSQLLikeWalk is the general backtracking LIKE walk (MatchText): '_' and
+// the '%' retry advance by a character, or by a byte when bytes is set.
+func matchSQLLikeWalk(s, pat string, bytes bool) bool {
 	si, pi := 0, 0
 	starS, starP := -1, -1
 	for si < len(s) {
@@ -3589,8 +3613,10 @@ func matchSQLLikeWalk(s, pat string) bool {
 				pi++
 				continue
 			case '_':
+				// One character, not one byte: MatchText advances the text
+				// by NextChar (pg_mblen) under UTF-8. P0-E13.
 				pi++
-				si++
+				si += likeCharLen(s, si, bytes)
 				continue
 			default:
 				if c == s[si] {
@@ -3601,8 +3627,10 @@ func matchSQLLikeWalk(s, pat string) bool {
 			}
 		}
 		if starP >= 0 {
+			// The '%' retry moves on by a whole character too, so a later
+			// '_' starts on a character boundary (MatchText's NextChar).
 			pi = starP + 1
-			starS++
+			starS += likeCharLen(s, starS, bytes)
 			si = starS
 			continue
 		}
