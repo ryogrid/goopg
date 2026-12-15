@@ -45,23 +45,6 @@ type lexerState struct {
 	endMark  int    // optional explicit span end (>=0); set by with_data_kw
 	genSpanEnd int  // span end for a generated-column expression: the ')' position
 
-	// lastIntervalNode / lastIntervalRaw remember the most recent
-	// `INTERVAL SCONST` reduction so `AT TIME ZONE INTERVAL '...'` can recover
-	// the literal's RAW body. Legacy deliberately degrades that zone to a plain
-	// StringConst (select.go:2442: "the standard interval parser only handles
-	// day/month/year units, so INTERVAL '00:00' / '-10:00' fall through here as
-	// strings"), and the body is not recoverable from the IntervalLit node.
-	// A single slot is enough, and is exact: the check is POINTER identity
-	// against the zone expression, so `AT TIME ZONE 'UTC' + interval '1 day'`
-	// — whose zone is a BinaryOp, not the interval node — correctly does not
-	// match.
-	lastIntervalNode Expr
-	lastIntervalRaw  string
-	// lastIntervalLitPos is the SCONST's own offset: the degraded zone is a
-	// StringConst anchored at the LITERAL, while the IntervalLit it replaces
-	// is anchored at the INTERVAL keyword.
-	lastIntervalLitPos int
-
 	// intoFor maps a simple_select's SelectStmt to the `SELECT ... INTO name`
 	// target recorded for it. Keyed by POINTER rather than kept in a single
 	// slot because the INTO clause is parsed BEFORE the FROM list, so an outer

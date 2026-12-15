@@ -2389,7 +2389,7 @@ func (p *parser) parseExprPrec(min int) (Expr, error) {
 		// Desugar to FuncCall to avoid introducing new plan nodes:
 		//   f1 AT LOCAL                    → FuncCall{Name:"timezone", Args:[f1]}
 		//   f1 AT TIME ZONE 'UTC+10'       → FuncCall{Name:"timezone", Args:['UTC+10', f1]}
-		//   f1 AT TIME ZONE INTERVAL '-10' → FuncCall{Name:"timezone", Args:[StringConst("-10:00"), f1]}
+		//   f1 AT TIME ZONE INTERVAL '-10' → FuncCall{Name:"timezone", Args:[interval '-10', f1]}
 		// Arg order matches timetz_at_local(timetz), timetz_zone(text,timetz),
 		// timetz_izone(interval,timetz) — PG convention puts zone first.
 		if t := p.cur(); t.Kind == TokenIdent && strings.EqualFold(t.Value, "at") {
@@ -2404,23 +2404,9 @@ func (p *parser) parseExprPrec(min int) (Expr, error) {
 				if !p.acceptIdentKeyword("zone") {
 					return nil, p.errAtCur("expected ZONE after AT TIME")
 				}
-				// Special-case: INTERVAL 'HH:MM' as a sub-day timezone offset.
-				// The standard interval parser only handles day/month/year units, so
-				// INTERVAL '00:00' / INTERVAL '-10:00' fall through here as strings.
-				var zone Expr
-				if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "interval") {
-					if p.peek(1).Kind == TokenStringLit {
-						p.advance()           // INTERVAL
-						strTok := p.advance() // string literal
-						zone = &StringConst{pos: strTok.Pos, Value: strTok.Value}
-					}
-				}
-				if zone == nil {
-					var err error
-					zone, err = p.parseExprPrec(precCompare + 1)
-					if err != nil {
-						return nil, err
-					}
+				zone, err := p.parseExprPrec(precCompare + 1)
+				if err != nil {
+					return nil, err
 				}
 				left = &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: "timezone"}, Args: []Expr{zone, left}}
 				continue

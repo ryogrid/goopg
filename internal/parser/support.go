@@ -1728,18 +1728,14 @@ func specialFormCall(pos int, name string, args []Expr) *FuncCall {
 	return fc
 }
 
-// tzZone reproduces legacy's AT TIME ZONE special case: a zone written as
-// `INTERVAL '<body>'` degrades to a plain StringConst of that body rather than
-// staying an interval literal (internal/parser/select.go:2442). The check is
-// pointer identity against the most recent INTERVAL SCONST reduction, so a
-// zone that merely CONTAINS an interval — `AT TIME ZONE 'UTC' + interval '1
-// day'`, whose zone is a BinaryOp — is left alone.
-func tzZone(l yyLexer, zone Expr) Expr {
-	ls, ok := l.(*lexerState)
-	if !ok || ls.lastIntervalNode == nil || ls.lastIntervalNode != zone {
-		return zone
-	}
-	return NewStringConst(ls.lastIntervalLitPos, ls.lastIntervalRaw)
+// tzZone is the zone operand of AT TIME ZONE, unchanged. It used to degrade a
+// zone written as `INTERVAL '<body>'` to a plain StringConst of that body, from
+// a time when the interval parser could not read sub-day bodies. The interval
+// parser reads them now, and the degraded string took the opposite sign: a
+// string zone is a POSIX spec, where '-03:00' means three hours EAST, while
+// INTERVAL '-03:00' means three hours west (timestamp_izone, M0149-0001h1a75).
+func tzZone(_ yyLexer, zone Expr) Expr {
+	return zone
 }
 
 // ctasSrc carries CREATE TABLE ... AS's source, which is either a query or a

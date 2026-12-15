@@ -3806,29 +3806,75 @@ func evalDateAdd(x *optimizer.FuncCall, subtract bool, slot SlotView, ctx *Conte
 	zone := timeZoneFromCtx(ctx)
 	if len(x.Args) > 2 {
 		var err error
-		if zone, err = lookupTimeZoneName(args[2].StringValue()); err != nil {
+		if zone, err = lookupTimeZoneName(ctx, args[2].StringValue()); err != nil {
 			return Datum{}, err
 		}
 	}
 	return addTimeIntervalInZone(args[0], args[1], subtract, x.Pos(), zone)
 }
 
-// lookupTimeZoneName is lookup_timezone: an abbreviation, which becomes a POSIX
-// fixed-offset zone, or a time zone name or POSIX specification.
-func lookupTimeZoneName(name string) (string, error) {
-	if offset, ok := tzAbbrevOffsets[strings.ToUpper(name)]; ok {
-		west := -offset
-		sign := "+"
-		if west < 0 {
-			sign, west = "-", -west
+// lookupTimeZoneName is lookup_timezone (DecodeTimezoneNameToTz): an
+// abbreviation from the session's timezone_abbreviations set — a fixed one
+// becomes a POSIX fixed-offset zone, a dynamic one the zone it stands for — or
+// else a time zone name or POSIX specification.
+func lookupTimeZoneName(ctx *Context, name string) (string, error) {
+	zone, _, err := decodeTimezoneName(ctx, name)
+	return zone, err
+}
+
+// decodeTimezoneName is DecodeTimezoneName. It returns lookupTimeZoneName's
+// zone and, for a dynamic abbreviation, the abbreviation, whose own meaning at
+// the time in question the callers use (DetermineTimeZoneAbbrevOffset).
+func decodeTimezoneName(ctx *Context, name string) (zone, dynAbbrev string, err error) {
+	if offset, dynZone, ok := datetime.ZoneAbbrev(abbrevSetFromCtx(ctx), name); ok {
+		if dynZone == "" {
+			return fixedOffsetZone(offset), "", nil
 		}
-		return fmt.Sprintf("<%s>%s%d:%02d:%02d", "tz", sign, west/3600, west%3600/60, west%60), nil
+		if canonical, ok := misc.CanonicalZoneName(dynZone); ok {
+			return canonical, name, nil
+		}
 	}
 	canonical, ok := misc.CanonicalZoneName(name)
 	if !ok {
-		return "", &ExecError{Code: "22023", Message: fmt.Sprintf("time zone %q not recognized", name)}
+		return "", "", &ExecError{Code: "22023", Message: fmt.Sprintf("time zone %q not recognized", name)}
 	}
-	return canonical, nil
+	return canonical, "", nil
+}
+
+// zoneWallClock is the wall clock of instant in zone, as timestamptz_zone
+// computes it: a dynamic abbreviation uses its meaning at that instant
+// (DetermineTimeZoneAbbrevOffsetTS).
+func zoneWallClock(instant time.Time, zone, dynAbbrev string) time.Time {
+	if dynAbbrev != "" {
+		if east, ok := datetime.AbbrevOffsetAt(dynAbbrev, misc.ZoneLocation(zone), instant.Unix()); ok {
+			return instant.UTC().Add(time.Duration(east) * time.Second)
+		}
+	}
+	return misc.TimestampTZToTimestamp(instant, zone)
+}
+
+// zoneInstant is the instant a wall clock in zone stands for, as timestamp_zone
+// and parse_sane_timezone compute it: a dynamic abbreviation uses its meaning at
+// the instant the zone itself gives (DetermineTimeZoneAbbrevOffset).
+func zoneInstant(wall time.Time, zone, dynAbbrev string) time.Time {
+	probe := misc.TimestampToTimestampTZ(wall, zone)
+	if dynAbbrev != "" {
+		if east, ok := datetime.AbbrevOffsetAt(dynAbbrev, misc.ZoneLocation(zone), probe.Unix()); ok {
+			return wall.UTC().Add(-time.Duration(east) * time.Second)
+		}
+	}
+	return probe
+}
+
+// fixedOffsetZone is pg_tzset_offset: a POSIX zone with a fixed offset, given in
+// seconds east of UTC.
+func fixedOffsetZone(east int) string {
+	west := -east
+	sign := "+"
+	if west < 0 {
+		sign, west = "-", -west
+	}
+	return fmt.Sprintf("<%s>%s%d:%02d:%02d", "tz", sign, west/3600, west%3600/60, west%60)
 }
 
 // dateOutOfRangeForTimestamp is date2timestamp's error for a date no timestamp
@@ -6719,6 +6765,10 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewDateInfinity(d.IsTimestampPosInf()), nil
 			}
 			t := d.TimeValue().UTC()
+			if d.IsTimestampTZ() {
+				// timestamptz_date: the day in the session zone. M0149-0001h1a75.
+				t = misc.TimestampTZToTimestamp(d.TimeValue(), timeZoneFromCtx(ctx))
+			}
 			return NewDateDatum(time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)), nil
 		}
 		return d, nil
@@ -8604,31 +8654,81 @@ func evalDateTrunc(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 	if err != nil || src.IsNull() {
 		return NullDatum, nil
 	}
+	// timestamptz_trunc / timestamptz_trunc_zone (timestamp.c) work on the wall
+	// clock in the session zone or the zone given; a date or an untyped literal
+	// resolves to timestamptz. Only a plain timestamp is truncated as stored.
+	// M0149-0001h1a75.
+	if src.Kind == KindString {
+		if src, err = evalCast(src, "timestamptz", x.Pos(), ctx); err != nil {
+			return Datum{}, err
+		}
+	}
 	if src.Kind != KindTime {
-		if src.Kind == KindString {
-			if parsed, perr := parseCopyTimestamp(src.StringValue()); perr == nil {
-				src = NewTimeDatum(parsed)
-			}
-		}
-		if src.Kind != KindTime {
-			return NullDatum, nil
-		}
+		return NullDatum, nil
 	}
 	if src.IsDate() && isFarDateCarrier(src.Int) {
 		return Datum{}, dateOutOfRangeForTimestamp()
 	}
-	t := src.TimeValue().UTC()
-	switch strings.ToLower(strings.TrimSpace(fieldArg.StringValue())) {
+	withZone := src.IsTimestampTZ() || src.IsDate() || len(x.Args) > 2
+	typeName := "timestamp without time zone"
+	if withZone {
+		typeName = "timestamp with time zone"
+	}
+	// timestamptz_trunc_zone looks the zone up before the unit.
+	zone := timeZoneFromCtx(ctx)
+	if len(x.Args) > 2 {
+		zoneArg, zerr := evalExprSlot(x.Args[2], slot, ctx)
+		if zerr != nil {
+			return Datum{}, zerr
+		}
+		if zoneArg.IsNull() {
+			return NullDatum, nil
+		}
+		if zone, err = lookupTimeZoneName(ctx, zoneArg.StringValue()); err != nil {
+			return Datum{}, err
+		}
+	}
+	unit, err := decodeTruncUnit(fieldArg.StringValue(), typeName)
+	if err != nil {
+		return Datum{}, err
+	}
+	if src.IsTimestampNotFinite() {
+		return newTimestampDatumFromPGMicros(src.Int, withZone), nil
+	}
+	if !withZone {
+		t, _ := truncTimestampWall(unit, src.TimeValue().UTC())
+		return NewTimeDatum(t), nil
+	}
+	instant := src.TimeValue()
+	if src.IsDate() {
+		instant = misc.TimestampToTimestampTZ(instant, timeZoneFromCtx(ctx))
+	}
+	wall := misc.TimestampTZToTimestamp(instant, zone)
+	t, redotz := truncTimestampWall(unit, wall)
+	if redotz {
+		// A day or larger unit takes the zone's offset at the new wall clock.
+		return zonedTimestampResult(timeToCarrier(misc.TimestampToTimestampTZ(t, zone)), true)
+	}
+	// A smaller unit keeps the offset the value had.
+	return zonedTimestampResult(timeToCarrier(t.Add(instant.Sub(wall))), true)
+}
+
+// truncTimestampWall truncates a wall clock to unit, as timestamp_trunc's field
+// switch does. redotz reports a unit of a day or more, after which
+// timestamptz_trunc looks the zone offset up again.
+func truncTimestampWall(unit string, t time.Time) (time.Time, bool) {
+	redotz := true
+	switch unit {
 	case "microseconds":
-		t = t.Truncate(time.Microsecond)
+		t, redotz = t.Truncate(time.Microsecond), false
 	case "milliseconds":
-		t = t.Truncate(time.Millisecond)
+		t, redotz = t.Truncate(time.Millisecond), false
 	case "second":
-		t = t.Truncate(time.Second)
+		t, redotz = t.Truncate(time.Second), false
 	case "minute":
-		t = t.Truncate(time.Minute)
+		t, redotz = t.Truncate(time.Minute), false
 	case "hour":
-		t = t.Truncate(time.Hour)
+		t, redotz = t.Truncate(time.Hour), false
 	case "day":
 		t = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
 	case "week":
@@ -8672,7 +8772,7 @@ func evalDateTrunc(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 		}
 		t = time.Date(y, 1, 1, 0, 0, 0, 0, t.Location())
 	}
-	return NewTimeDatum(t), nil
+	return t, redotz
 }
 
 // evalAge implements age(ts) and age(ts2, ts1) → interval. M0097-0004.
@@ -9282,17 +9382,82 @@ func evalMakeTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 	if len(x.Args) < 6 {
 		return NullDatum, nil
 	}
-	args := make([]int64, 6)
-	for i := 0; i < 6; i++ {
+	args := make([]Datum, len(x.Args))
+	for i := range x.Args {
 		d, err := evalExprSlot(x.Args[i], slot, ctx)
-		if err != nil || d.IsNull() {
+		if err != nil {
+			return Datum{}, err
+		}
+		if d.IsNull() {
 			return NullDatum, nil
 		}
-		args[i] = d.Int
+		args[i] = d
 	}
-	t := time.Date(int(args[0]), time.Month(args[1]), int(args[2]),
-		int(args[3]), int(args[4]), int(args[5]), 0, time.UTC)
-	return NewTimeDatum(t), nil
+	sec, _ := datumToFloat64(args[5])
+	wall, err := makeTimestampWall(int(args[0].Int), int(args[1].Int), int(args[2].Int),
+		int(args[3].Int), int(args[4].Int), sec)
+	if err != nil {
+		return Datum{}, err
+	}
+	if !strings.EqualFold(x.Name, "make_timestamptz") {
+		return NewTimeDatum(wall), nil
+	}
+	// make_timestamptz reads the fields as a wall clock in the session zone, or
+	// in the zone given (make_timestamptz_at_timezone, parse_sane_timezone).
+	zone := timeZoneFromCtx(ctx)
+	if len(args) > 6 {
+		name := args[6].StringValue()
+		if name != "" && name[0] >= '0' && name[0] <= '9' {
+			return Datum{}, &ExecError{Code: "22023",
+				Message: fmt.Sprintf("invalid input syntax for type numeric time zone: %q", name),
+				Hint:    `Numeric time zones must have "-" or "+" as first character.`}
+		}
+		west, derr := datetime.DecodeTimezone(name)
+		switch {
+		case derr == nil:
+			return zonedTimestampResult(timeToCarrier(wall)+int64(west)*timeCarrierUnitsPerSecond, true)
+		case errors.Is(derr, datetime.ErrTZDispOverflow):
+			return Datum{}, &ExecError{Code: "22023",
+				Message: fmt.Sprintf("numeric time zone %q out of range", name)}
+		case !errors.Is(derr, datetime.ErrBadFormat):
+			return Datum{}, &ExecError{Code: "22023",
+				Message: fmt.Sprintf("time zone %q not recognized", name)}
+		}
+		var dynAbbrev string
+		if zone, dynAbbrev, err = decodeTimezoneName(ctx, name); err != nil {
+			return Datum{}, err
+		}
+		return zonedTimestampResult(timeToCarrier(zoneInstant(wall, zone, dynAbbrev)), true)
+	}
+	return zonedTimestampResult(timeToCarrier(misc.TimestampToTimestampTZ(wall, zone)), true)
+}
+
+// makeTimestampWall is make_timestamp_internal (timestamp.c): the fields checked
+// as ValidateDate and float_time_overflows do, as a UTC-tagged wall clock. A
+// negative year is BC.
+func makeTimestampWall(year, month, day, hour, min int, sec float64) (time.Time, error) {
+	astro := year
+	if year < 0 {
+		astro = year + 1
+	}
+	if year == 0 || month < 1 || month > 12 || day < 1 ||
+		day > time.Date(astro, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day() {
+		return time.Time{}, &ExecError{Code: "22008",
+			Message: fmt.Sprintf("date field value out of range: %d-%02d-%02d", year, month, day)}
+	}
+	if hour < 0 || hour > 24 || min < 0 || min >= 60 || sec < 0 || sec > 60 ||
+		(hour == 24 && (min > 0 || sec > 0)) {
+		return time.Time{}, &ExecError{Code: "22008",
+			Message: fmt.Sprintf("time field value out of range: %d:%02d:%s", hour, min, pgFormatG02(sec))}
+	}
+	micros := int64(math.RoundToEven(sec * 1e6))
+	return time.Date(astro, time.Month(month), day, hour, min, 0, 0, time.UTC).
+		Add(time.Duration(micros) * time.Microsecond), nil
+}
+
+// pgFormatG02 is C's "%02g".
+func pgFormatG02(v float64) string {
+	return fmt.Sprintf("%02s", strconv.FormatFloat(v, 'g', 6, 64))
 }
 
 // evalMakeTime implements make_time(h, min, sec) → time. M0097-0004.
@@ -12153,59 +12318,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "date_trunc":
 		return evalDateTrunc(x, slot, ctx)
 	case "timezone":
-		// Implements AT LOCAL (1-arg) and AT TIME ZONE (2-arg). M0097-0004.
-		// One-arg:  timezone(timetz)       → convert to session local time (UTC for goopg).
-		// Two-arg:  timezone(zone, timetz) → convert timetz to the given timezone.
-		if len(x.Args) == 0 {
-			return NullDatum, nil
-		}
-		var src Datum
-		var zoneStr string
-		if len(x.Args) == 1 {
-			// AT LOCAL: session timezone is UTC.
-			zoneStr = "UTC"
-			var err error
-			src, err = evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return Datum{}, err
-			}
-		} else {
-			// AT TIME ZONE: zone is first arg, value is second arg.
-			zoneArg, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return Datum{}, err
-			}
-			if zoneArg.IsNull() {
-				return NullDatum, nil
-			}
-			zoneStr = zoneArg.StringValue()
-			src, err = evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return Datum{}, err
-			}
-		}
-		if src.IsNull() {
-			return NullDatum, nil
-		}
-		if src.Kind != KindTime {
-			// Unsupported input type: pass through.
-			return src, nil
-		}
-		newOffsetSecs, err := parseTimezoneOffsetString(zoneStr)
-		if err != nil {
-			return Datum{}, &ExecError{Code: "22023", Pos: x.Pos(),
-				Message: fmt.Sprintf("time zone %q not recognized", zoneStr)}
-		}
-		oldOffsetSecs := src.TimeTZOffsetSecs()
-		// The stored clock is LOCAL time: go through UTC to the new offset and
-		// wrap into [0, 24h).
-		micros := pgTimeMicros(src.TimeValue()) + int64(newOffsetSecs-oldOffsetSecs)*1_000_000
-		micros = ((micros % usecsPerDay) + usecsPerDay) % usecsPerDay
-		result := src
-		result.Int = timeToCarrier(pgTimeFromMicros(micros))
-		result.Scale = int16(newOffsetSecs / 60)
-		result.Hi = uint64(int64(newOffsetSecs))
-		return result, nil
+		// AT LOCAL / AT TIME ZONE (M0097-0004, M0149-0001h1a75).
+		return evalTimezoneFunc(x, slot, ctx)
 	case "pg_get_viewdef":
 		// pg_get_viewdef(view [, …]) → text: the view's defining SELECT.
 		// goopg stores the raw view body (catalog.Table.ViewDef) captured at

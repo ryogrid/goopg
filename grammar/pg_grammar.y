@@ -2933,7 +2933,6 @@ c_expr:
 			}
 	| INTERVAL SCONST
 			{
-				l := yylex.(*lexerState)
 				/* $<p>1 — the INTERVAL keyword, where select.go's
 				   tryTypedLiteral anchors the node. The error, though, points
 				   at the LITERAL ($<p>2), which is the token legacy's
@@ -2944,8 +2943,6 @@ c_expr:
 					   at the string, as makeStringConstCast leaves it to do. */
 					e = NewCastExpr($<p>2, NewStringConst($<p>2, $2), ObjectName{Name: "interval"}, nil)
 				}
-				// Remember the raw body for AT TIME ZONE — see lastIntervalNode.
-				l.lastIntervalNode, l.lastIntervalRaw, l.lastIntervalLitPos = e, $2, $<p>2
 				$$ = e
 			}
 	/* GROUPING(a, b) — the SQL-standard pseudo-function, which legacy gives

@@ -18593,7 +18593,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - `create table a(x timestamp[]); insert ...; create index on a(x)` raises `column "x" is not a timestamp at runtime`;
     `date[]` raises the matching error. PG builds both with array\_ops.
   - Resume: the scalar arms of the key encoder in operators\_ddl.go are reached for array columns; compare btree\_array\_key.go.
-- [ ] **M0149-0001h1a75 — WRONG RESULTS: time zone arguments on timestamps are mishandled** (filed 2026-11-19 by M0149-0001h1a61; S2)
+- [x] **M0149-0001h1a75 — WRONG RESULTS: time zone arguments on timestamps are mishandled** (filed 2026-11-19 by M0149-0001h1a61; S2)
   Kind: impl
   Parent: M0149-0001h1a
   - `'2020-07-01 00:00+00'::timestamptz at time zone 'Asia/Tokyo'` returns `1970-01-01 09:00:00`; PG returns
@@ -18613,6 +18613,8 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     zone arguments of date\_trunc and evalMakeTimestamp.
   > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a75: `AT TIME ZONE` on a timestamp returns a 1970 date
   > The result differs from PG 18.3 for every timestamp input. Found while comparing zone names in h1a61.
+  - 2026\-12\-15 \(done\): timezone\(\) now picks timestamptz\_zone, timestamp\_zone, timetz\_zone or the interval forms by input type; date\_trunc, make\_timestamptz and timestamptz::date use the zone given or the session zone; the planner types the now\(\) family as timestamptz; AT TIME ZONE INTERVAL keeps its interval \(the parser used to make it a string, which reversed its sign\). Regress mismatches against a HEAD binary: timestamptz 316→173, timestamp 183→164, date 52→32, interval 584→570, no new diff line. Design: docs/design/0100-0149/0149-0001h1a75-time-zone-arguments.md.
+    - Test: TestPort\_AtTimeZoneOnTimestamps \(PG 18.3 arm\). Nearby: M0150-0050, M0150-0051.
 - [ ] **M0149-0001h1a78e — WRONG RESULTS: subscripts of a multidimensional array** (filed 2026-11-22 by M0149-0001h1a78b; S2)
   Kind: impl
   Parent: M0149-0001h1a
@@ -19917,6 +19919,18 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - > **ESCALATION 2026-12-15 \(possible S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - In TestPort\_UniqueUnderConcurrency's former "update from" case \(8 sessions, each statement updating its own row to a key another session also writes\), 1 of 8 runs ended with 851 of 1000 keys: 851 statements updated a row, 5928 failed with a duplicate key, and 1221 reported success without updating their row. Every statement touched only its own row. Not reproduced at a8359fbc0, which raised no errors because it stored the duplicates.
   - Suspicion, not shown: a dead version left by a failed update is pruned while the scan holds the row's TID, and the EPQ path in updateWithFrom skips the row \(operators\_storage.go, "row deleted or chain exhausted"\). First step: count skips there under the same workload.
+- [ ] **M0150-0050 — localtimestamp\(p\) and localtime\(p\) ignore the precision** \(filed 2026-12-15 by M0149-0001h1a75; wrong results, reproduced; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0001h1a75
+  - `select localtimestamp(0)` returns `2026-12-15 02:59:52.653312`; PG 18.3 returns `2026-12-15 02:59:53` \(rounded to the precision, as `now()::timestamp(0)` already is in goopg\).
+  - First step: the localtimestamp arm of the planner/executor; apply the typmod rounding that the timestamp\(p\) cast uses.
+- [ ] **M0150-0051 — date\_trunc\(unknown, unknown\) is accepted; PG reports the function as not unique** \(filed 2026-12-15 by M0149-0001h1a75; accepts invalid input; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0001h1a75
+  - `SELECT date_trunc('day', '2020-07-01 12:00+00')` returns a timestamptz; PG 18.3 raises 42725 `function date_trunc(unknown, unknown) is not unique` with a hint.
+  - First step: the function resolution for builtins with several datetime overloads; an untyped second argument must stay ambiguous between timestamp, timestamptz and interval.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

@@ -18063,10 +18063,19 @@ func exprType(e Expr) catalog.Type {
 			if len(x.Args) == 1 {
 				return catalog.Type{Name: "float4"}
 			}
+		case "date":
+			// date(timestamptz | timestamp | date) → date (pg_proc 1178/2029).
+			// M0149-0001h1a75.
+			if len(x.Args) == 1 {
+				return catalog.Type{Name: "date"}
+			}
 		case "count":
 			return catalog.Type{Name: "int8"}
 		case "current_timestamp", "now", "transaction_timestamp", "statement_timestamp":
-			return catalog.Type{Name: "timestamp"}
+			// pg_proc: all four return timestamptz. Typing them timestamp sent
+			// the instant as a UTC wall clock and made AT TIME ZONE rotate the
+			// wrong way. M0149-0001h1a75.
+			return catalog.Type{Name: "timestamptz"}
 		case "scale", "min_scale":
 			return catalog.Type{Name: "int4"}
 		case "trim_scale":
@@ -18187,6 +18196,23 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "int8"}
 		case "date_part":
 			return catalog.Type{Name: "int8"}
+		case "date_trunc":
+			// pg_proc: date_trunc(text, timestamp) → timestamp, (text, interval)
+			// → interval, and (text, timestamptz [, text]) → timestamptz, which a
+			// date or an untyped literal resolves to. M0149-0001h1a75.
+			if len(x.Args) == 2 {
+				switch strings.ToLower(exprType(x.Args[1]).Name) {
+				case "timestamp", "timestamp without time zone":
+					return catalog.Type{Name: "timestamp"}
+				case "interval":
+					return catalog.Type{Name: "interval"}
+				}
+			}
+			return catalog.Type{Name: "timestamptz"}
+		case "make_timestamp":
+			return catalog.Type{Name: "timestamp"}
+		case "make_timestamptz":
+			return catalog.Type{Name: "timestamptz"}
 		case "mod":
 			// M0146-0044: pg_proc's mod overloads — int2, int4, int8 and
 			// numeric — resolved as func_select_candidate does: a numeric
@@ -18296,12 +18322,14 @@ func exprType(e Expr) catalog.Type {
 			if len(x.Args) > 0 {
 				inputArg := x.Args[len(x.Args)-1]
 				t := exprType(inputArg)
+				// A time resolves to the timetz form; a date or an untyped
+				// literal to the timestamptz one, PG's preferred type.
 				switch strings.ToLower(t.Name) {
-				case "timetz":
+				case "timetz", "time with time zone", "time", "time without time zone":
 					return catalog.Type{Name: "timetz"}
-				case "timestamptz":
+				case "timestamptz", "timestamp with time zone", "date", "unknown", "text":
 					return catalog.Type{Name: "timestamp"}
-				case "timestamp":
+				case "timestamp", "timestamp without time zone":
 					return catalog.Type{Name: "timestamptz"}
 				}
 			}

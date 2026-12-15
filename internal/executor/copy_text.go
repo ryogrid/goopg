@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -975,9 +976,11 @@ func parseTimestampSpecialLiteral(s string, now time.Time, tz bool, zone ...stri
 	}
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "infinity", "+infinity":
-		return NewTimestampInfinity(true), true
+		// Tagged like any other timestamptz, so a function given one knows
+		// its type (date_trunc's unit errors name it). M0149-0001h1a75.
+		return newTimestampDatumFromPGMicros(math.MaxInt64, tz), true
 	case "-infinity":
-		return NewTimestampInfinity(false), true
+		return newTimestampDatumFromPGMicros(math.MinInt64, tz), true
 	case "now":
 		if tz {
 			return NewTimestampTZDatum(now), true
