@@ -2897,7 +2897,7 @@ Priority` banner at the head of this file currently says (item 10 tail as of
     \(`ProcessRollbackUndos`\), including the cascaded objects \(views, partitions, inheritance children\)\.
   - Expected instrument: a testport case per repro; regress `alter\_table` / `inherit` rollback cases\.
 
-- [ ] **A CREATE TABLE inside a rolled\-back savepoint survives** \(found 2026\-10\-14 during M0122\-0009 S6c\)\.
+- [x] **A CREATE TABLE inside a rolled\-back savepoint survives** \(found 2026\-10\-14 during M0122\-0009 S6c\)\.
   Kind: bug
   Placement: below item 10 \(owner decision 2026\-10\-16, S7 carve\-out\) — filed, does not displace parity work\.
     Formerly "S2 defect awaiting owner placement" \(wrong results: an object exists that the transaction never
@@ -2911,6 +2911,8 @@ Priority` banner at the head of this file currently says (item 10 tail as of
     `execRollbackTo`, and then remove a create entry\'s storage at commit when its subtransaction aborted
     \(`endPendingRelDeletes` currently forgets it\)\.
   - Expected instrument: a testport case of the repro; regress `transactions` savepoint DDL cases\.
+  - 2026\-12\-16 \(done, no engine change\): already fixed by M0149\-0001h1a25 \(2026\-12\-14\), whose catalog undo journal reverses DDL at ROLLBACK TO\. The repro and six variants \(nested savepoints with RELEASE, index and view inside the savepoint, recreating the name, a restart\) match PG 18\.3\.
+    - Test: TestPort\_RollbackToRemovesCreatedTable \(PG 18\.3 arm, 42P01 inside the transaction, state before and after a restart\)\.
 
 - [x] **`pg\_relation\_filepath\(\)` does not exist** \(found 2026\-10\-14 during M0122\-0009 S6b\)\.
   Kind: bug
