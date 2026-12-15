@@ -773,6 +773,12 @@ func buildIntervalLit(pos int, body string) Expr {
 	// ParseIntervalBody made `interval '1 day'` a PreComputed literal, so every
 	// routed statement using the single-unit spelling — which is exactly what
 	// the TPC-H query templates use — carried a different node than legacy.
+	// A body that overflows (`'2147483648 months'`) is left to interval_in
+	// at run time — the cast the grammar builds for a nil result — so the
+	// error quotes the whole literal as PG's does (M0149-0001h1a79a).
+	if _, _, _, st := ParseIntervalBodyStatus(body, "second"); st == IntervalFieldOverflow || st == IntervalOutOfRange {
+		return nil
+	}
 	if val, unit, ok := SplitEmbeddedInterval(body); ok {
 		return NewIntervalLitEmbedded(pos, val, unit)
 	}

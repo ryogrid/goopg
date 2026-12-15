@@ -3329,6 +3329,9 @@ func (p *parser) tryTypedLiteral() (Expr, bool) {
 		// `interval '90 day'`, `interval '1 year'`,
 		// `interval '3 month'`). Parse the string body so
 		// downstream IntervalLit handling stays unchanged.
+		if _, _, _, st := ParseIntervalBodyStatus(next.Value, "second"); st == IntervalFieldOverflow || st == IntervalOutOfRange {
+			return nil, false // interval_in raises it at run time (M0149-0001h1a79a)
+		}
 		if v, u, ok := splitEmbeddedInterval(next.Value); ok {
 			p.advance() // INTERVAL
 			p.advance() // string literal

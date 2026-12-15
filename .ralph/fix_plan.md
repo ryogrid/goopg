@@ -18689,7 +18689,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     - Movement: regress arrays 748→747, domain 385→384 against a HEAD binary \(inventory updated; domain's stored 404 was stale\); 7 other cases unchanged \(plpgsql 1222→1218 is its known flake\); fire set 99/99, no plan changed\.
     - Test: TestPort\_MultidimensionalArraySubscripts \(PG 18\.3 arm; fails on HEAD\)\.
     - Still differs: a 2\-D value cannot be stored in an array column \(M0150\-0072\); multidimensional slices and array\_dims/array\_ndims/array\_length on a 2\-D array \(M0150\-0073\); `\(\(a\)\[2\]\)\[1\]` over an int\[\] returns NULL where PG raises "cannot subscript type integer" \(ledger\)\.
-- [ ] **M0149-0001h1a79a — WRONG RESULTS: interval input overflow wraps instead of raising** (filed 2026-11-23 by M0149-0001h1a79; S2)
+- [x] **M0149-0001h1a79a — WRONG RESULTS: interval input overflow wraps instead of raising** (filed 2026-11-23 by M0149-0001h1a79; S2)
   Kind: impl
   Parent: M0149-0001h1a
   - `select interval '2147483647 years 1 decade'` returns `9 years`; PG raises 22008 `interval field value out of range`.
@@ -18701,6 +18701,10 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   > \#\# ESCALATION 2026\-11\-23 \(S2\) — M0149\-0001h1a79a: interval input overflow returns wrong values
   > An out\-of\-range interval literal silently wraps to a different interval instead of raising 22008. Found in the
   > interval.sql regress diff while working on h1a79. It is not caused by that change: HEAD has the same lines.
+  - 2026\-12\-16 \(done\): interval input accumulates into a pg\_itm\_in \(itmAccum: years/months/days int32, micros int64\) through ports of the overflow\-checked Adjust\* helpers, in both the free\-form and the ISO 8601 decoder; a field overflow \(including strtoi64 ERANGE, the year\-month field's month range, and AGO's INT\_MIN negation\) is 22015 "interval field value out of range: …", and a years\*12\+months total outside int32 is 22008 "interval out of range" \(itmin2interval\)\. ParseIntervalBodyStatus \+ IntervalInputError carry the class to every executor error site \(cast, codec, array element, btree key, qualified literal\); the parser leaves an overflowing literal body to interval\_in so the message quotes it\. justify\_days gained interval\_justify\_days' month overflow check and the justify functions pass infinite intervals through\. Design: docs/design/0100\-0149/m0149\-0001h1a79a\-interval\-input\-overflow\.md\.
+    - Movement: regress interval 570→259 \(inventory updated\); 10 other date/time cases unchanged against a HEAD binary\.
+    - Test: TestPort\_IntervalInputOverflow \(PG 18\.3 arm; 22 checks fail on HEAD\); TestIntervalCastFromStringInvalidSyntax now expects 22015 for `1\-12`, `1\-13`, `1\-\-2` \(PG 18\.3 measured\)\.
+    - Still differs: make\_interval does not exist \(M0150\-0074\)\.
 - [ ] **M0149-0001h1a81b — WRONG RESULTS: pg\_get\_viewdef returns the rule's node tree after a restart** (filed 2026-11-23 by M0149-0001h1a81a; S2)
   Kind: impl
   Parent: M0149-0001h1a
@@ -20136,6 +20140,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - First step: fold a slice chain like the subscript chain \(PG: one slice in the list makes every subscript a slice\) and build the result with parseMDArrayText; read dims/lbounds from it in the metadata functions\.
   > \#\# ESCALATION 2026\-12\-16 \(S2\) — M0150\-0073: multidimensional slices and array metadata return wrong values
   > A 2\-D slice returns the wrong sub\-array and array\_dims/array\_ndims misreport the shape\. Found while fixing h1a78e; HEAD has the same output\.
+- [ ] **M0150-0074 — make\_interval does not exist** \(filed 2026\-12\-16 by M0149\-0001h1a79a; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a79a
+  - `select make\_interval\(1, 2\)`, `make\_interval\(days => 3\)` and `make\_interval\(\)` raise `function make\_interval does not exist` on goopg; PG 18\.3 builds the interval \(make\_interval\(years, months, weeks, days, hours, mins, secs\), all defaulted, timestamp\.c make\_interval\) and raises 22008 on overflow \(interval\.sql's overflow block calls it four times\)\.
+  - First step: register the builtin with its seven defaulted parameters and implement it with the itmAccum overflow checks \(internal/parser/interval\_accum\.go\) plus make\_interval's own int64/float8 secs handling\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

@@ -6983,8 +6983,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		if d.Kind == KindString {
 			months, days, micros, ok := parseIntervalCastString(d.StringValue())
 			if !ok {
-				return Datum{}, &ExecError{Code: "22007", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type interval: %q", d.StringValue())}
+				return Datum{}, intervalInputExecError(d.StringValue(), "second", pos)
 			}
 			return NewIntervalDatumFull(months, days, micros), nil
 		}
@@ -9977,13 +9976,22 @@ func evalJustify(name string, x *optimizer.FuncCall, slot SlotView, ctx *Context
 	if err != nil || d.IsNull() || d.Kind != KindInterval {
 		return d, err
 	}
+	// "do nothing for infinite intervals" (interval_justify_*).
+	if d.IsIntervalNotFinite() {
+		return d, nil
+	}
 	months, days, micros := d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()
 	switch name {
 	case "justify_hours":
 		months, days, micros, err = justifyIntervalHours(months, days, micros)
 	case "justify_days":
 		// justify_days leaves the time field untouched; only rebalance
-		// whole 30-day chunks of days into months.
+		// whole 30-day chunks of days into months. The month addition is
+		// pg_add_s32_overflow-checked in interval_justify_days
+		// (M0149-0001h1a79a).
+		if t := int64(months) + int64(days/30); t > math.MaxInt32 || t < math.MinInt32 {
+			return Datum{}, errIntervalRange
+		}
 		months, days = justifyIntervalDays(months, days)
 	default: // justify_interval
 		months, days, micros, err = justifyIntervalFull(months, days, micros)
@@ -10197,6 +10205,16 @@ func parseIntervalCastString(s string) (months, days int32, micros int64, ok boo
 	return parser.ParseIntervalBody(s)
 }
 
+// intervalInputExecError is interval_in's error for a body the decoder
+// rejected: 22007 invalid input syntax, 22015 "interval field value out of
+// range" (DTERR_FIELD_OVERFLOW) or 22008 "interval out of range"
+// (itmin2interval). M0149-0001h1a79a.
+func intervalInputExecError(body, defaultUnit string, pos int) *ExecError {
+	_, _, _, st := parser.ParseIntervalBodyStatus(body, defaultUnit)
+	code, msg := parser.IntervalInputError(st, body)
+	return &ExecError{Code: code, Pos: pos, Message: msg}
+}
+
 // evalIntervalLit parses the integer body of an `interval 'N' unit`
 // literal. The parser already normalised plurals so Unit is one
 // of day / month / year.
@@ -10232,6 +10250,9 @@ func evalIntervalLit(x *optimizer.IntervalLit) (Datum, error) {
 	if val, fval, magOK := parser.ParseIntervalMagnitude(x.Value); magOK {
 		var ok bool
 		months, days, micros, ok = parser.IntervalUnitToParts(val, fval, x.Unit)
+		if !ok && parser.IntervalUnitKnown(x.Unit) {
+			return Datum{}, intervalInputExecError(x.Value, x.Unit, x.Pos()) // overflow
+		}
 		if !ok {
 			return Datum{}, &ExecError{Code: "0A000", Pos: x.Pos(), Message: fmt.Sprintf("interval unit %q is not supported in v0", x.Unit)}
 		}
@@ -10244,9 +10265,12 @@ func evalIntervalLit(x *optimizer.IntervalLit) (Datum, error) {
 		// field (datetime.c). AdjustIntervalForTypmod's range truncation is then
 		// applied below exactly as for the bare-magnitude case.
 		// unimplemented_feat #5(d-iv) complex-body-under-range.
-		var ok bool
-		months, days, micros, ok = parser.ParseIntervalBodyWithDefault(x.Value, x.Unit)
-		if !ok {
+		var st parser.IntervalStatus
+		months, days, micros, st = parser.ParseIntervalBodyStatus(x.Value, x.Unit)
+		if st == parser.IntervalFieldOverflow || st == parser.IntervalOutOfRange {
+			return Datum{}, intervalInputExecError(x.Value, x.Unit, x.Pos())
+		}
+		if st != parser.IntervalOK {
 			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid interval count %q", x.Value)}
 		}
 	} else {
@@ -10307,14 +10331,12 @@ func applyIntervalCastTypmod(v Datum, typmod int64, pos int) (Datum, error) {
 			var ok bool
 			months, days, micros, ok = parser.IntervalUnitToParts(val, fval, unit)
 			if !ok {
-				return Datum{}, &ExecError{Code: "22007", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type interval: %q", s)}
+				return Datum{}, intervalInputExecError(s, unit, pos)
 			}
 		} else if mo, d, mu, ok := parser.ParseIntervalBodyWithDefault(s, unit); ok {
 			months, days, micros = mo, d, mu
 		} else {
-			return Datum{}, &ExecError{Code: "22007", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type interval: %q", s)}
+			return Datum{}, intervalInputExecError(s, unit, pos)
 		}
 	default:
 		return Datum{}, &ExecError{Code: "22P02", Pos: pos, Message: "cannot cast to interval"}

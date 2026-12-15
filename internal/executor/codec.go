@@ -2753,8 +2753,7 @@ func pgIntervalFieldsFromDatum(d Datum) (months, days int32, micros int64, err e
 	case KindString:
 		months, days, micros, ok := parser.ParseIntervalBody(d.StringValue())
 		if !ok {
-			return 0, 0, 0, &ExecError{Code: "22007",
-				Message: fmt.Sprintf("invalid input syntax for type interval: %q", d.StringValue())}
+			return 0, 0, 0, intervalInputExecError(d.StringValue(), "second", 0)
 		}
 		return months, days, micros, nil
 	default:

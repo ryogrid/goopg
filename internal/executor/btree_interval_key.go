@@ -112,8 +112,7 @@ func encodeIntervalBTreeKey(v Datum, colName string, pos int) ([]byte, *ExecErro
 	months, days, micros, ok := intervalKeyParts(v)
 	if !ok {
 		if v.Kind == KindString {
-			return nil, &ExecError{Code: "22007", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type interval: %q", v.StringValue())}
+			return nil, intervalInputExecError(v.StringValue(), "second", pos)
 		}
 		return nil, &ExecError{Code: "42804", Pos: pos,
 			Message: fmt.Sprintf("column %q is not interval at runtime", colName)}

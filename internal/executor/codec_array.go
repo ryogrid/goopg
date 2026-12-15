@@ -330,8 +330,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 		// array literal, so interval_in's tokenizer is the only entry point.
 		months, days, micros, ok := parser.ParseIntervalBody(strings.TrimSpace(e))
 		if !ok {
-			return nil, &ExecError{Code: "22007",
-				Message: fmt.Sprintf("invalid input syntax for type interval: %q", e)}
+			return nil, intervalInputExecError(strings.TrimSpace(e), "second", 0)
 		}
 		var b [16]byte
 		binary.LittleEndian.PutUint64(b[0:8], uint64(micros))
