@@ -18627,7 +18627,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     value too long.
   - `format_type(oid, typtypmod)` of a domain prints `dn`; PG prints `dn(262149)`.
   - Resume: exprType for casts to domains needs the catalog; operators\_fk.go's domain check runs before encoding.
-- [ ] **M0149-0001h1a49 — WRONG RESULTS: `AT TIME ZONE '+05'` on timetz uses the opposite sign** (filed 2026-11-18 by M0149-0001h1a48; S2)
+- [x] **M0149-0001h1a49 — WRONG RESULTS: `AT TIME ZONE '+05'` on timetz uses the opposite sign** (filed 2026-11-18 by M0149-0001h1a48; S2)
   Kind: impl
   Parent: M0149-0001h1a
   - `select '10:00+01'::timetz at time zone '+05'` returns `14:00:00+05`; PG 18.3 returns `04:00:00\-05`, because a
@@ -18635,6 +18635,9 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Resume: parseTimezoneOffsetString's callers in the timezone\(\) arm of expr.go; compare the timestamptz path.
   > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a49: `AT TIME ZONE` with a numeric zone string gives a different time
   > The result differs from PG 18.3. Found while checking the timetz arithmetic in h1a48a.
+  - 2026\-12\-16 \(done, already fixed\): M0149\-0001h1a75 \(b50ee9e91, timetzAtZone and the POSIX zone sign in lookupTimeZoneName\) fixed it; at HEAD every repro matches PG 18\.3 \(`'\+05'` → 04:00:00\-05, `'\+05:30'`, `'UTC\+3'`, `timezone\('\+05', …\)`, timestamp/timestamptz/time forms\)\. This loop adds the focused port test\.
+    - Test: TestPort\_TimetzAtNumericZoneIsPOSIX \(PG 18\.3 arm\); run in a worktree at b50ee9e91^ it fails with the filed `14:00:00\+05`\.
+    - Movement: none \(test\-only\)\.
 - [ ] **M0149-0001h1a50 — hash partitioning on date, timestamp and other non\-int4, non\-text keys does not use PG's hash** (filed 2026-11-18 by M0149-0001h1a48b)
   Kind: impl
   Parent: M0149-0001h1a
