@@ -14379,7 +14379,7 @@ yydefault:
 		yyDollar = yyS[yypt-4 : yypt+1]
 //line ../../tmp/goopg_grammar.y:2859
 		{
-			yyVAL.expr = NewArraySubscriptExpr(yyDollar[2].p, yyDollar[1].expr, false, yyDollar[3].expr, nil)
+			yyVAL.expr = subscriptAfter(yylex, NewArraySubscriptExpr(yyDollar[2].p, yyDollar[1].expr, false, yyDollar[3].expr, nil), yyDollar[2].p)
 		}
 	case 494:
 		yyDollar = yyS[yypt-6 : yypt+1]

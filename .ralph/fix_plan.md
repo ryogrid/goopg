@@ -18674,7 +18674,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   > The result differs from PG 18.3 for every timestamp input. Found while comparing zone names in h1a61.
   - 2026\-12\-15 \(done\): timezone\(\) now picks timestamptz\_zone, timestamp\_zone, timetz\_zone or the interval forms by input type; date\_trunc, make\_timestamptz and timestamptz::date use the zone given or the session zone; the planner types the now\(\) family as timestamptz; AT TIME ZONE INTERVAL keeps its interval \(the parser used to make it a string, which reversed its sign\). Regress mismatches against a HEAD binary: timestamptz 316→173, timestamp 183→164, date 52→32, interval 584→570, no new diff line. Design: docs/design/0100-0149/0149-0001h1a75-time-zone-arguments.md.
     - Test: TestPort\_AtTimeZoneOnTimestamps \(PG 18.3 arm\). Nearby: M0150-0050, M0150-0051.
-- [ ] **M0149-0001h1a78e — WRONG RESULTS: subscripts of a multidimensional array** (filed 2026-11-22 by M0149-0001h1a78b; S2)
+- [x] **M0149-0001h1a78e — WRONG RESULTS: subscripts of a multidimensional array** (filed 2026-11-22 by M0149-0001h1a78b; S2)
   Kind: impl
   Parent: M0149-0001h1a
   - `select ('{{1,2},{3,4}}'::int[])[2][1]` returns `}`; PG returns 3. `(array[array[1,2],array[3,4]])[2]` returns `2}`;
@@ -18685,6 +18685,10 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   > \#\# ESCALATION 2026\-11\-22 \(S2\) — M0149\-0001h1a78e: multidimensional array subscripts return wrong values
   > Any `a[i][j]` over a 2\-D array returns a fragment of the array text instead of the element. Found while fixing
   > h1a78b; this is not new, because array literals fail the same way on HEAD.
+  - 2026\-12\-16 \(done\): the planner folds a chain of plain subscripts `a\[i\]\[j\]…` into one array\_subscript call carrying every subscript \(PG's SubscriptingRef\), and the executor fetches through parseMDArrayText — nested braces, `\[lo:hi\]=` bounds, quoting, NULL — returning NULL when the subscript count differs from the dimensionality or a subscript is out of range \(array\_get\_element\)\. The parser marks `\(a\[i\]\)\[j\]` \(BaseParenthesized, from the `\)` before `\[`\) so a parenthesized base stays a separate subscript, as domain\.sql's arrays of domain arrays need\. EXPLAIN prints every subscript\. Design: docs/design/0100\-0149/m0149\-0001h1a78e\-multidim\-subscripts\.md\.
+    - Movement: regress arrays 748→747, domain 385→384 against a HEAD binary \(inventory updated; domain's stored 404 was stale\); 7 other cases unchanged \(plpgsql 1222→1218 is its known flake\); fire set 99/99, no plan changed\.
+    - Test: TestPort\_MultidimensionalArraySubscripts \(PG 18\.3 arm; fails on HEAD\)\.
+    - Still differs: a 2\-D value cannot be stored in an array column \(M0150\-0072\); multidimensional slices and array\_dims/array\_ndims/array\_length on a 2\-D array \(M0150\-0073\); `\(\(a\)\[2\]\)\[1\]` over an int\[\] returns NULL where PG raises "cannot subscript type integer" \(ledger\)\.
 - [ ] **M0149-0001h1a79a — WRONG RESULTS: interval input overflow wraps instead of raising** (filed 2026-11-23 by M0149-0001h1a79; S2)
   Kind: impl
   Parent: M0149-0001h1a
@@ -20118,6 +20122,20 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - `create table c2 as select \* from src` with src columns `timestamp\(2\)`, `timestamptz\(1\)`, `interval hour` gives `timestamp without time zone`, `timestamp with time zone`, `interval` on goopg; PG 18\.3 keeps `timestamp\(2\) without time zone`, `timestamp\(1\) with time zone`, `interval hour`\. `'1 h'::interval minute` as a CTAS column is `interval` too \(PG `interval minute`\)\.
   - The planner's output SchemaColumn for those columns carries no Args, so execCreateTableAs \(which now copies Args\) has none to copy; an interval cast's typmod packs its range differently from a column's \(parser castType\.ivCol\), so ctasColumnTypmod drops interval Args on purpose\.
   - First step: carry the scan column's Args into the planner output schema for time types, and translate an interval cast typmod into the column packing\.
+- [ ] **M0150-0072 — a two\-dimensional array cannot be stored in an array column** \(filed 2026\-12\-16 by M0149\-0001h1a78e; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a78e
+  - `create table t\(a int\[\]\); insert into t values \('\{\{1,2\},\{3,4\}\}'\)` fails with `invalid input syntax for type integer: "\{1"` on goopg; PG 18\.3 stores it\. The array codec \(encodeArrayValuePGCtx\) writes ndim=1 and splits only the top level\.
+  - First step: encode through parseMDArrayText \(internal/executor/array\_multidim\.go\): ndim, dims and lbounds in the header, elements row\-major; the decoder must rebuild the nested text\.
+- [ ] **M0150-0073 — multidimensional slices and array\_dims / array\_ndims / array\_length are wrong on a 2\-D array** \(filed 2026\-12\-16 by M0149\-0001h1a78e; S2 — wrong results; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a78e
+  - `select \('\{\{1,2\},\{3,4\}\}'::int\[\]\)\[1:2\]\[1:1\]` returns `\{\{1,2\}\}`; PG 18\.3 returns `\{\{1\},\{3\}\}`\. `array\_dims\('\{\{1,2\},\{3,4\}\}'::int\[\]\)` is `\[1:4\]` \(PG `\[1:2\]\[1:2\]`\), array\_ndims 1 \(PG 2\), array\_length\(…, 2\) NULL \(PG 2\)\.
+  - First step: fold a slice chain like the subscript chain \(PG: one slice in the list makes every subscript a slice\) and build the result with parseMDArrayText; read dims/lbounds from it in the metadata functions\.
+  > \#\# ESCALATION 2026\-12\-16 \(S2\) — M0150\-0073: multidimensional slices and array metadata return wrong values
+  > A 2\-D slice returns the wrong sub\-array and array\_dims/array\_ndims misreport the shape\. Found while fixing h1a78e; HEAD has the same output\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

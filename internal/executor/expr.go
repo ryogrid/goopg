@@ -12976,20 +12976,48 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "array_subscript":
 		// Array element access: arr[idx] (1-based). Used for SQL a[N] syntax. M0097-0003.
 		// Returns the element as its natural type (int for integer arrays, else text).
-		if len(x.Args) == 2 {
+		if len(x.Args) >= 2 {
 			arr, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
 				return NullDatum, err
 			}
-			idxDatum, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return NullDatum, err
+			// a[i][j]...: the planner folds a subscript chain into one call
+			// carrying every subscript, as PG's SubscriptingRef does.
+			// M0149-0001h1a78e.
+			subs := make([]int64, len(x.Args)-1)
+			anyNull := false
+			for k, ae := range x.Args[1:] {
+				d, err := evalExprSlot(ae, slot, ctx)
+				if err != nil {
+					return NullDatum, err
+				}
+				if d.IsNull() {
+					anyNull = true
+				}
+				subs[k] = d.Int
 			}
-			if arr.IsNull() || idxDatum.IsNull() {
+			if arr.IsNull() || anyNull {
 				return NullDatum, nil
 			}
-			n := idxDatum.Int
+			n := subs[0]
 			sv := arr.StringValue()
+			if len(subs) > 1 || arrayTextIsMultiDim(sv) {
+				md, ok := parseMDArrayText(sv, ',')
+				if !ok {
+					return NullDatum, nil
+				}
+				pe, ok := md.element(subs)
+				if !ok || (!pe.Quoted && strings.EqualFold(pe.Text, "NULL")) {
+					return NullDatum, nil
+				}
+				if d, ok := arraySubscriptElemDatumCtx(x.ReturnType, pe.Text, ctx); ok {
+					return d, nil
+				}
+				if iv, err2 := strconv.ParseInt(pe.Text, 10, 64); err2 == nil {
+					return NewIntDatum(iv), nil
+				}
+				return NewStringDatum(pe.Text), nil
+			}
 			if len(sv) >= 2 && sv[0] == '(' {
 				// Geometric point "(x,y)": PostgreSQL subscripts a point
 				// 0-based, returning the i-th coordinate as float8

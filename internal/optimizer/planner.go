@@ -20213,11 +20213,37 @@ func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		idx, err := resolveExpr(x.Index, ctx)
-		if err != nil {
-			return nil, err
+		// a[i][j]...: one SubscriptingRef carries every subscript of the
+		// chain (transformIndirection), and array_get_element answers NULL
+		// when their count differs from the array's dimensionality. Fold
+		// a chain of plain subscripts into one call; a slice anywhere in
+		// it keeps the nested form. M0149-0001h1a78e.
+		idxExprs := []parser.Expr{x.Index}
+		baseExpr := x.Base
+		for cur := x; !cur.BaseParenthesized; {
+			inner, ok := baseExpr.(*parser.ArraySubscriptExpr)
+			if !ok || inner.IsSlice {
+				break
+			}
+			cur = inner
+			idxExprs = append([]parser.Expr{inner.Index}, idxExprs...)
+			baseExpr = inner.Base
 		}
-		sub := &FuncCall{pos: x.Pos(), Name: "array_subscript", Args: []Expr{base, idx}}
+		if baseExpr != x.Base {
+			base, err = resolveExpr(baseExpr, ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		args := []Expr{base}
+		for _, ie := range idxExprs {
+			idx, err := resolveExpr(ie, ctx)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, idx)
+		}
+		sub := &FuncCall{pos: x.Pos(), Name: "array_subscript", Args: args}
 		// Stamp the element type the exprType arm already computes. The executor
 		// cannot call exprType (planner-internal) and was inferring the element's
 		// Datum kind from the element TEXT alone, so every element whose kind is

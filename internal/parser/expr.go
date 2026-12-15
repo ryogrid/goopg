@@ -801,6 +801,11 @@ type ArraySubscriptExpr struct {
 	Index   Expr
 	IsSlice bool
 	Upper   Expr
+	// BaseParenthesized marks `(a[i])[j]`: the base was written in
+	// parentheses, so the two subscripts are separate SubscriptingRefs in
+	// PG (each subscripting the previous result), not one `a[i][j]`.
+	// M0149-0001h1a78e.
+	BaseParenthesized bool
 }
 
 func (e *ArraySubscriptExpr) Pos() int { return e.pos }

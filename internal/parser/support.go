@@ -4193,6 +4193,31 @@ func applyOfElements(ct *CreateTableStmt, v any) {
 }
 
 
+// subscriptAfter marks a subscript whose base is a parenthesized expression
+// — the token just before its `[` is `)` — so `(a[1])[2]` stays two
+// separate subscripts while `a[1][2]` folds into one multi-index fetch
+// downstream (PG: one SubscriptingRef per indirection list). Only a
+// subscript base matters: a parenthesized scalar subscripted once is a
+// single subscript either way. M0149-0001h1a78e.
+func subscriptAfter(l yyLexer, e *ArraySubscriptExpr, bracketPos int) *ArraySubscriptExpr {
+	if _, ok := e.Base.(*ArraySubscriptExpr); !ok {
+		return e
+	}
+	st, ok := l.(*lexerState)
+	if !ok {
+		return e
+	}
+	for i, t := range st.toks {
+		if t.Pos == bracketPos {
+			if i > 0 && st.toks[i-1].Kind == TokenSymbol && st.toks[i-1].Value == ")" {
+				e.BaseParenthesized = true
+			}
+			break
+		}
+	}
+	return e
+}
+
 // isQuotedIdentAt reports whether the token at byte position pos was written
 // as a quoted identifier. A quoted type name is a USER type: `"float"` must
 // not take the float4/float8 normalisation and `"char"` must not take the

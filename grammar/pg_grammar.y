@@ -2680,7 +2680,7 @@ a_expr:
 	   base[l:u], base[:u], base[l:], base[:] (M0097 array slice parity). */
 	| a_expr '[' a_expr ']'
 			{
-				$$ = NewArraySubscriptExpr($<p>2, $1, false, $3, nil)
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, false, $3, nil), $<p>2)
 			}
 	| a_expr '[' a_expr ':' a_expr ']'
 			{

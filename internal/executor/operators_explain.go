@@ -5716,7 +5716,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			}
 			return "ARRAY[" + strings.Join(parts, ", ") + "]"
 		}
-		if x.Name == "array_subscript" && len(x.Args) == 2 {
+		if x.Name == "array_subscript" && len(x.Args) >= 2 {
 			// A SubscriptingRef: the container is parenthesised unless it is
 			// a plain column reference (ruleutils printSubscripts).
 			// M0149-0001h1a78d.
@@ -5724,7 +5724,10 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if _, isVar := x.Args[0].(*optimizer.ColumnRef); !isVar {
 				base = "(" + base + ")"
 			}
-			return base + "[" + formatExprQual(x.Args[1], reg, qualify) + "]"
+			for _, a := range x.Args[1:] {
+				base += "[" + formatExprQual(a, reg, qualify) + "]"
+			}
+			return base
 		}
 		if x.SQLName != "" {
 			// An overload resolved to its variant (bit_length(bit) →
