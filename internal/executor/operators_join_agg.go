@@ -6229,10 +6229,12 @@ func concatRows(a, b Row) Row {
 	return out
 }
 
+// nullRow is the padding an outer join emits for its missing side. Its NULLs
+// carry the null-extension mark (nullExtendedDatum, P0-E28).
 func nullRow(n int) Row {
 	out := make(Row, n)
 	for i := range out {
-		out[i] = NullDatum
+		out[i] = nullExtendedDatum
 	}
 	return out
 }

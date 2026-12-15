@@ -1819,7 +1819,7 @@ heuristic stays live.)
     join's nullable side — it looks like a column\-position mix\-up between t1 and t2 above the left join
     \(the WHERE clause over the FULL JOIN is not strict for t1, so reduce\_outer\_joins keeps both joins\)\.
 
-- [ ] **P0\-E28 — a whole\-row reference to the NULL\-extended side of an outer join is a row of NULLs, not NULL**
+- [x] **P0\-E28 — a whole\-row reference to the NULL\-extended side of an outer join is a row of NULLs, not NULL**
   \(filed 2026\-11\-15 by the loop, found while probing M0148\-0001c3a9 slice 5; S2 — wrong results\)\.
   Kind: impl
   Parent: none
@@ -1837,6 +1837,9 @@ heuristic stays live.)
   - Suggested first step: find where goopg builds the whole\-row value \(row constructor over the scan's
     columns, evaluated above the join\) and make a NULL\-extended side yield NULL — evaluate it at the scan
     and let the join null\-extend the datum, as PG does\.
+  - 2026\-12\-15 \(done\): outer\-join padding \(nullRow\) carries a null\-extension mark \(flagNullExtended\); a whole\-row RowExpr whose fields are all marked is NULL, a real all\-NULL row stays \(,\)\. A bare derived\-table alias now keeps its body's columns through narrowing \(expandWholeRowColumnNames\)\. Design: docs/design/0100\-0149/p0\-e28\-outer\-join\-whole\-row\-null\.md\.
+    - Movement: regress partition\_join 1879→1871 \(against a HEAD binary; 14 cases, no other change\); fire set 99/99, no plan changed\.
+    - Test: TestPort\_OuterJoinWholeRowIsNull \(PG 18\.3 arm, each join method; fails on HEAD\)\. Nearby: M0150\-0059, M0150\-0060, M0150\-0061\.
 
 - [x] **P0\-E27 — an aggregate over an ORDER BY subquery is split into parallel partial aggregates, losing the order:
   `array_agg` returns elements out of order** \(filed 2026\-11\-14 by the loop, found while chasing a regress
@@ -19998,6 +20001,24 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: P0\-E27
   - Before P0\-E27, `select string\_agg\(ten::text, ','\) from \(select ten from tk order by unique1 desc\) ss` under forced parallel settings planned a Parallel Index Scan Backward and failed with that error; PG 18\.3 runs Parallel Index Scan Backward \(btree supports it\)\. P0\-E27 removes this shape; other plans may still choose it\.
   - First step: find where the planner admits a backward index scan as a partial path \(drivingScan / plainIndexScanIsPartialCapable\) and either refuse it or implement the backward leaf\-block claim in the executor's parallel index scan\.
+- [ ] **M0150-0059 — row\_to\_json does not exist** \(filed 2026\-12\-15 by P0\-E28; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E28
+  - `select row\_to\_json\(wb\) from wb` fails with `function row\_to\_json does not exist`; PG 18\.3 returns `\{"a":1,"b":"z"\}` \(and NULL for a NULL row\)\.
+  - First step: implement row\_to\_json\(record \[, bool\]\) beside to\_json over the RowExpr / composite value, with PG's field names and JSON value rendering \(json\.c composite\_to\_json\)\.
+- [ ] **M0150-0060 — rel\.ctid of a joined relation reads NULL above the join** \(filed 2026\-12\-15 by P0\-E28; wrong results; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E28
+  - `select wa\.a, wb\.ctid from wa left join wb on wa\.a = wb\.a` returns NULL ctid for the matched row too; PG 18\.3 returns `\(0,1\)`\. The ctid is a slot side channel that a join does not carry\.
+  - First step: resolve rel\.ctid above a join as a real column the scan emits \(as PG's system attribute Var\), not the slot's ctid\.
+- [ ] **M0150-0061 — ORDER BY on a composite value sorts it as text** \(filed 2026\-12\-15 by P0\-E28; wrong results \(order\); nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E28
+  - `order by wb` puts `\(,\)` before `\(1,z\)`; PG compares records field by field \(record\_cmp\) and orders a NULL field after a non\-NULL one, giving `\(1,z\)` first\.
+  - First step: carry composite values as fields rather than their text for comparison \(or parse the record text back per field\) in compareDatum / the sort key path\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

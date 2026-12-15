@@ -124,8 +124,10 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 		return
 	}
 	pulledNames := map[string][]string{}
+	pulledBodies := map[string]*parser.SelectStmt{}
 	for _, r := range ctx.pulledDerived {
 		pulledNames[strings.ToLower(r.alias)] = r.names
+		pulledBodies[strings.ToLower(r.alias)] = r.body
 	}
 	lookup := func(rv parser.RangeVar) *catalog.Table {
 		if rv.Subquery != nil || rv.TableFunc != nil || rv.Name == "" {
@@ -181,6 +183,33 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 				continue
 			}
 			if visible[strings.ToLower(qual)] {
+				continue
+			}
+			// P0-E28: a derived table named bare (a whole-row reference)
+			// reads every column its body selects; over-keep every column of
+			// the body's own FROM tables (the safe direction), whether the
+			// body was pulled up or not.
+			body := pulledBodies[strings.ToLower(qual)]
+			if body == nil {
+				body = rv.Subquery
+			}
+			if rv.Subquery != nil && body != nil {
+				for _, brv := range body.From {
+					bt := lookup(brv)
+					if bt == nil {
+						continue
+					}
+					bqual := brv.Alias
+					if bqual == "" {
+						bqual = brv.Name
+					}
+					for _, set := range sets {
+						for _, c := range bt.Columns {
+							set[c.Name] = true
+							set[neededQualKey(bqual, c.Name)] = true
+						}
+					}
+				}
 				continue
 			}
 			tbl := lookup(rv)

@@ -22016,10 +22016,17 @@ func evalRowExpr(x *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, erro
 	}
 	parts := make([]string, len(x.Elems))
 	allNull := true
+	// P0-E28: a whole-row reference whose fields are all an outer join's
+	// null-extension NULLs is the null-extended row: NULL, as PG's whole-row
+	// Var is (varnullingrels). A real row whose fields are NULL keeps "(,)".
+	allNullExtended := x.NotNullElem >= 0 && len(x.Elems) > 0
 	for i, elem := range x.Elems {
 		d, err := evalExprSlot(elem, slot, ctx)
 		if err != nil {
 			return Datum{}, err
+		}
+		if !d.IsNullExtended() {
+			allNullExtended = false
 		}
 		if d.IsNull() {
 			parts[i] = ""
@@ -22027,6 +22034,9 @@ func evalRowExpr(x *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, erro
 		}
 		allNull = false
 		parts[i] = recordFieldText(d)
+	}
+	if allNullExtended {
+		return NullDatum, nil
 	}
 	// When all elements are NULL AND the row has zero elements, return NullDatum.
 	// For non-empty rows, even if all elements are NULL, return "()" to match

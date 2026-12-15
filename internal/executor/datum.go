@@ -84,7 +84,21 @@ const (
 	// (bit 1 was flagDate until M0127-P5.9-u; it is now Datum.TimeSub, a
 	// structural field rather than a decoration on Flags. Do not reuse the bit
 	// without reading the TimeSubtype comment below.)
+
+	// flagNullExtended marks a NULL that an outer join produced by null-
+	// extending a side (nullRow). It is still KindNull — IsNull is true and
+	// nothing else reads the bit — but a whole-row reference whose fields are
+	// all such NULLs is the null-extended row itself, which PG's whole-row Var
+	// makes NULL, while a real row whose fields happen to be NULL stays a
+	// composite of NULLs. P0-E28.
+	flagNullExtended uint8 = 1 << 2
 )
+
+// nullExtendedDatum is the NULL an outer join pads a missing side with.
+var nullExtendedDatum = Datum{Kind: KindNull, Flags: flagNullExtended}
+
+// IsNullExtended reports a NULL produced by an outer join's null extension.
+func (d Datum) IsNullExtended() bool { return d.Kind == KindNull && d.Flags&flagNullExtended != 0 }
 
 // TimeSubtype names which SQL type a KindTime Datum actually is.
 //
