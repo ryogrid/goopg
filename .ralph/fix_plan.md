@@ -1300,7 +1300,7 @@ heuristic stays live.)
     - Movement: regress numeric 871→864, window 1058→1026 \(against a HEAD binary; no other of 39 cases moved\)\.
     - Test: TestPort\_NumericSpecialValuesScan \(PG 18\.3 arm; fails with the decode fix switched off\)\. Nearby: M0150\-0052, M0150\-0053\.
 
-- [ ] **P0\-E10 — an integer operand IN a list of unknown literals compares as text**
+- [x] **P0\-E10 — an integer operand IN a list of unknown literals compares as text**
   \(filed 2026\-10\-22 by the loop, M0122\-0012 slice 43 investigation; S2 — wrong results\)\.
   Kind: impl
   Movement: none — correctness fix — no plan instrument \(repro counts 0/3/0 → PG's 2/1/731\)
@@ -1317,6 +1317,9 @@ heuristic stays live.)
     not\-equal\), then check evalInHashProbe and the row\-IN paths for the same arm; admit KindInt to
     inListConst\.coercedItems once both paths agree\.
   - Expected instrument: the repro identical to `analysis/p0e10/pg18\.out`; TPC\-H/TPC\-DS values unchanged\.
+  - 2026\-12\-15 \(done\): compareEq's integer↔string text arms removed \(the pair now uses compareDatum\); tryParseStringAs reads integers with parseIntegerInput \(int8in syntax\); inListConst\.coercedItems serves KindInt\. Repro identical to PG for the VALUES queries\. Design: docs/design/0100\-0149/p0\-e10\-integer\-in\-unknown\-literals\.md\.
+    - Movement: none on regress \(38 cases against a HEAD binary\); TPC\-H arm values identical, sf025 PASS\.
+    - Test: TestPort\_IntegerInUnknownLiterals \(PG 18\.3 arm; all 9 checks fail on HEAD\)\. Nearby: M0150\-0054\.
 
 - [ ] **P0\-E11 — numeric division of a zero dividend prints the wrong display scale**
   \(filed 2026\-10\-23 by the loop, M0122\-0012 slice 74 output comparison; S2 — wrong results\)\.
@@ -19947,6 +19950,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - > **ESCALATION 2026\-12\-15 \(possible S2, not reproduced\) — OWNER PLACEMENT NEEDED\.** Filed, not selected\.
   - P0\-E9 made seqScanOp raise on a decode error\. operators\_fk\.go \(two DecodeHeapTupleRow sites\) and applyworker\_lookup\.go still `continue` past such a tuple, so a referencing row the decoder cannot read is invisible to an FK check, and a row is invisible to the apply worker\. No such tuple is known to exist after P0\-E9\.
   - First step: raise the same XX001 error there \(scanDecodeError\) and run the FK and subscription TAP tests\.
+- [ ] **M0150-0054 — an IN list item that is not a valid integer is accepted instead of raising** \(filed 2026\-12\-15 by P0\-E10; accepts invalid input; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E10
+  - `int_col IN \('1\.0'\)` and `IN \('abc'\)` return no row; PG 18\.3 raises 22P02 `invalid input syntax for type integer` at the literal\. `int_col IN \(SELECT '08'\)` returns no row; PG raises 42883 `operator does not exist: integer = text`\.
+  - First step: coerce an IN list's unknown literals to the operand's type once, at plan time or first evaluation \(inListConst\), and raise the input error there, as transformAExprIn does\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

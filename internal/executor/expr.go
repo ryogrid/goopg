@@ -4543,7 +4543,10 @@ func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 func tryParseStringAs(target DatumKind, s string) Datum {
 	switch target {
 	case KindInt:
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		// int8in's syntax (pg_strtoint64): surrounding spaces, a sign, leading
+		// zeros, '_' separators and 0x/0o/0b prefixes, as the literal's
+		// coercion to the integer side would accept. P0-E10.
+		if n, err := parseIntegerInput(s, "bigint", 64); err == nil {
 			return Datum{Kind: KindInt, Int: n}
 		}
 	case KindNumeric:
@@ -11829,10 +11832,6 @@ func compareEq(a, b Datum) (Datum, error) {
 		return NewBoolDatum(a.StringValue() == b.StringValue()), nil
 	case a.Kind == KindTime && b.Kind == KindTime:
 		return NewBoolDatum(a.TimeValue().Equal(b.TimeValue())), nil
-	case a.Kind == KindInt && bIsString:
-		return NewBoolDatum(fmt.Sprintf("%d", a.Int) == b.StringValue()), nil
-	case aIsString && b.Kind == KindInt:
-		return NewBoolDatum(a.StringValue() == fmt.Sprintf("%d", b.Int)), nil
 	// KindEnum vs string: compare by label (used in = ANY with array literals).
 	// M0097-enum-any.
 	case a.Kind == KindEnum && bIsString:
