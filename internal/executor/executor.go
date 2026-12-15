@@ -329,7 +329,8 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		// M0145-0008u: for an aggregate that provably keeps nothing of
 		// the row it reads (aggregateBorrowsScanRows), a seq scan child
 		// hands up its own reused row instead of a per-tuple clone.
-		if aggregateBorrowsScanRows(p) {
+		borrowsScan := aggregateBorrowsScanRows(p)
+		if borrowsScan {
 			markScanBorrowChain(child)
 		}
 		if aggregateBorrowsGatherRows(p) {
@@ -338,7 +339,9 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if aggregateIgnoresInputOrder(p) {
 			markDistinctUnordered(child)
 		}
-		return maybeInstrument(p, newAggregateOp(p, child), scope), nil
+		aggOp := newAggregateOp(p, child)
+		aggOp.retainOwned = borrowsScan
+		return maybeInstrument(p, aggOp, scope), nil
 	case *optimizer.WindowAgg:
 		child, err := buildNode(p.Child, deformBoundFull, scope)
 		if err != nil {

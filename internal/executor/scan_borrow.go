@@ -137,6 +137,7 @@ func markScanBorrowChain(op Operator) {
 			o.borrowRows = true
 			return
 		case *projectOp:
+			o.copyComputed = true
 			op = o.child
 		case *joinOp:
 			if o.plan != nil && o.plan.Algo == optimizer.JoinAlgoNestedLoop {

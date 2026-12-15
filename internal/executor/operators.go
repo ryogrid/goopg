@@ -377,6 +377,15 @@ type projectOp struct {
 	// ExprAdapter nodes, which call evalExprSlot exactly as before.
 	fast    exprTreeSlab
 	fastIdx []int32
+
+	// copyComputed is set when the project sits in a scan-borrow chain
+	// (markScanBorrowChain): its input row is the scan's reused row, and a
+	// computed target over an arena-backed cell (substr, left, split_part, …)
+	// can point into the scan's page arena with ArenaID 0, so a consumer that
+	// keeps the row (Sort, Gather, hash build, aggregate) could not detach it
+	// with MaterializeArena. Such a target's string or bytes value is copied.
+	// P0-E12.
+	copyComputed bool
 }
 
 // projectColRefs maps each projection target that is a bare ColumnRef to its
@@ -470,6 +479,9 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		v, err := evalFastExpr(o.fast, o.fastIdx[i], inSlot, o.ctx)
 		if err != nil {
 			return nil, err
+		}
+		if o.copyComputed {
+			v = ownComputedValue(v)
 		}
 		o.out[i] = v
 	}
@@ -2092,4 +2104,18 @@ func (h *sortHeap) Pop() any {
 	x := h.sources[n-1]
 	h.sources = h.sources[:n-1]
 	return x
+}
+
+// ownComputedValue gives a computed value its own bytes. A value computed from
+// an arena-backed cell can share that cell's bytes while carrying ArenaID 0
+// (NewStringDatum over a slice of StringValue), so MaterializeArena would keep
+// the alias; an arena-backed value is detached as usual. P0-E12.
+func ownComputedValue(d Datum) Datum {
+	if d.ArenaID != 0 {
+		return d.MaterializeArena()
+	}
+	if (d.Kind == KindString || d.Kind == KindBytes) && len(d.Buf) > 0 {
+		d.Buf = append([]byte(nil), d.Buf...)
+	}
+	return d
 }

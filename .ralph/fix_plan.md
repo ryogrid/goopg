@@ -1432,7 +1432,7 @@ heuristic stays live.)
     deferred FK/unique checks already use at COMMIT\.
   - Expected instrument: both repros identical to their `\*\.pg\.out`; the `triggers` regress case stops flapping\.
 
-- [ ] **P0\-E12 — a computed text value over a borrowed scan aliases the scan's page arena: a hash aggregate's stored group keys are overwritten**
+- [x] **P0\-E12 — a computed text value over a borrowed scan aliases the scan's page arena: a hash aggregate's stored group keys are overwritten**
   \(filed 2026\-10\-24 by the loop, M0122\-0012 slice 92 follow\-up probe; S2 — wrong results\)\.
   Kind: impl
   Movement: none — correctness fix — no plan instrument \(the repro's values differ from the generator's\)
@@ -1459,6 +1459,10 @@ heuristic stays live.)
     through projectOp, slice 92's coopBorrowScan already refuses computed targets\)\.
   - Expected instrument: the repro identical to `analysis/p0e12/expected\.out`, serial and parallel; a regression
     test with a substr group key over a multi\-page text scan; TPC\-H/TPC\-DS values unchanged\.
+  - 2026\-12\-15 \(done\): markScanBorrowChain marks every Project it passes so the Project copies computed string/bytes targets \(ownComputedValue\); a borrowing aggregate keeps values through aggregateOp\.retain, which copies them too\. Repro identical to expected\.out serial and parallel\. Design: docs/design/0100\-0149/p0\-e12\-computed\-values\-over\-borrowed\-scan\.md\.
+    - Found on the way: a merge join on substr\(t, 2, 6\) returned 147 429 992 rows \(PG 60 000\) at HEAD, the same aliasing through Sort; fixed by the same change\.
+    - Movement: none on regress \(22 cases against a HEAD binary\); TPC\-H arm values identical, sf025 PASS\.
+    - Test: TestPort\_ComputedKeyOverBorrowedScan \(PG 18\.3 arm; serial, serial without hash nodes, parallel; fails on HEAD\)\.
 
 - [ ] **P0\-E16 — a row comparison against a multi\-column subquery errors instead of comparing**
   \(filed 2026\-10\-29 by the loop, M0122\-0021 residual 2 probe; S2 — a valid query fails where PG returns rows\)\.
