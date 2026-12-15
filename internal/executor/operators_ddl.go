@@ -7927,7 +7927,7 @@ func validateDefaultPartition(childName string, parent *catalog.Table, ctx *Cont
 	var live map[string]bool
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 		live = make(map[string]bool)
-		for _, c := range im.PartitionChildren(parent.OID) {
+		for _, c := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
 			live[c.Name] = true
 		}
 	}
@@ -9023,7 +9023,7 @@ func (o *ddlOp) execDropTable(s *parser.DropTableStmt) error {
 			// CREATE TABLE with the same name. M0097-0028.
 			var dropPartitionDescendants func(parent *catalog.Table) error
 			dropPartitionDescendants = func(parent *catalog.Table) error {
-				for _, child := range im.PartitionChildren(parent.OID) {
+				for _, child := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
 					if err := dropPartitionDescendants(child); err != nil {
 						return err
 					}
@@ -9055,7 +9055,7 @@ func (o *ddlOp) execDropTable(s *parser.DropTableStmt) error {
 				var collectInheritanceTree func(parent *catalog.Table) []*catalog.Table
 				collectInheritanceTree = func(parent *catalog.Table) []*catalog.Table {
 					var result []*catalog.Table
-					for _, child := range im.InheritanceChildren(parent.OID) {
+					for _, child := range im.InheritanceChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
 						childName := parser.ObjectName{Schema: child.Schema, Name: child.Name}
 						if cascadeDropped[childName.String()] || visitedOIDs[child.OID] {
 							continue
@@ -9610,8 +9610,8 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table, allow
 			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 &&
 				tbl.PartitionParentOID == 0 &&
 				tbl.DetachPendingEpoch == 0 &&
-				len(im.PartitionChildren(tbl.OID)) == 0 &&
-				len(im.InheritanceChildren(tbl.OID)) == 0 &&
+				len(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) == 0 &&
+				len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) == 0 &&
 				!o.dropHasTempShadow(name) {
 				bsess.AddPendingTableDrop(PendingTableDrop{
 					Name:           name,
@@ -10124,7 +10124,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// ATTACH PARTITION validates it once every partition has a valid
 	// attached index (validatePartitionedIndex). M0148-0001c3a8a.
 	if tbl.PartitionMethod != "" && s.OnOnly {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(im.PartitionChildren(tbl.OID)) > 0 {
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0 {
 			if pidx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
 				pidx.Invalid = true
 				if catalogHeapSyncAvailable(o.ctx) {
@@ -10250,7 +10250,7 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 		DeduplicateItems: s.DeduplicateItems,
 	}
 	invalidateParent := false
-	for _, childTbl := range im.PartitionChildren(parentTbl.OID) {
+	for _, childTbl := range im.PartitionChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid)) {
 		// DefineIndex: a partition that already has a matching index not yet
 		// attached to any parent gets that index attached instead of a new
 		// one — even an invalid one, which then invalidates the parent
@@ -10820,7 +10820,7 @@ func (o *ddlOp) lockPartitionSubtreeAccessExcl(im *catalog.InMemory, tbl *catalo
 	if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
 		return err
 	}
-	for _, child := range im.PartitionChildren(tbl.OID) {
+	for _, child := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 		if err := o.lockPartitionSubtreeAccessExcl(im, child, visited); err != nil {
 			return err
 		}
@@ -10868,7 +10868,7 @@ func (o *ddlOp) lockDefaultPartitionForAttach(parent *catalog.Table) error {
 	if !ok {
 		return nil
 	}
-	for _, child := range im.PartitionChildren(parent.OID) {
+	for _, child := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
 		for _, pb := range child.PartitionBounds {
 			if pb.IsDefault {
 				return o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(child), lmgr.AccessExclusiveLock)
@@ -12169,7 +12169,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// detach), reject naming that child. M0118-0008
 				// (detach-partition-concurrently-3, permutation s2detach2 after a
 				// cancelled s2detach).
-				for _, sib := range im.PartitionChildren(tbl.OID) {
+				for _, sib := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 					if sib.DetachPendingEpoch != 0 {
 						parentSchema := tbl.Schema
 						if parentSchema == "" {
@@ -12556,7 +12556,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 
 			// Check inheritance children for name conflict.
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				children := im.InheritanceChildren(tbl.OID)
+				children := im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))
 				for _, child := range children {
 					for _, col := range child.Columns {
 						if strings.EqualFold(col.Name, newColName) {
@@ -12718,7 +12718,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// Cascade to partition children: rename the inherited copy in
 				// each child, mirroring the drop cascade at :9873-9883.
 				if imRC, okRC := o.ctx.Catalog.(*catalog.InMemory); okRC {
-					for _, childTbl := range imRC.PartitionChildren(tbl.OID) {
+					for _, childTbl := range imRC.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 						for j := range childTbl.NamedChecks {
 							if strings.EqualFold(childTbl.NamedChecks[j].Name, oldName) {
 								childTbl.NamedChecks[j].Name = newName
@@ -12774,7 +12774,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// Cascade to partition children: rename the inherited copy in
 				// each child, mirroring the CHECK cascade above.
 				if imNN, okNN := o.ctx.Catalog.(*catalog.InMemory); okNN {
-					for _, childTbl := range imNN.PartitionChildren(tbl.OID) {
+					for _, childTbl := range imNN.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 						for j := range childTbl.NotNullConstraints {
 							if strings.EqualFold(childTbl.NotNullConstraints[j].Name, oldName) {
 								childTbl.NotNullConstraints[j].Name = newName
@@ -12875,7 +12875,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						Detail:  fmt.Sprintf("%q is an ancestor of %q", tbl.Name, parentTbl.Name)}
 				}
 				// Duplicate parent.
-				for _, existing := range im.InheritanceChildren(parentTbl.OID) {
+				for _, existing := range im.InheritanceChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid)) {
 					if existing.OID == tbl.OID {
 						return &ExecError{Code: "42710", Pos: act.Pos(),
 							Message: fmt.Sprintf("relation %q would be inherited from more than once", parentTbl.Name)}
@@ -14418,7 +14418,7 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, col catalog.Column, act p
 		// find_inheritance_children, which lists both): the partitions
 		// of a partitioned table did not get the new column, and rows
 		// routed into them lost it. M0149-0061g.
-		children := append(im.PartitionChildren(tbl.OID), im.InheritanceChildren(tbl.OID)...)
+		children := append(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))...)
 		seen := map[uint32]bool{}
 		for _, child := range children {
 			if child == nil || seen[child.OID] {
@@ -15044,8 +15044,8 @@ func (o *ddlOp) verifyNotNullPKCompatibleChildren(tbl *catalog.Table, colName st
 	if !ok {
 		return nil
 	}
-	children := append([]*catalog.Table(nil), im.InheritanceChildren(tbl.OID)...)
-	for _, pc := range im.PartitionChildren(tbl.OID) {
+	children := append([]*catalog.Table(nil), im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))...)
+	for _, pc := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 		dup := false
 		for _, c := range children {
 			if c.OID == pc.OID {
@@ -15431,8 +15431,8 @@ func (o *ddlOp) cascadeNotNullToChildrenAt(im *catalog.InMemory, tbl *catalog.Ta
 	if depth >= maxNotNullCascadeDepth {
 		return nil
 	}
-	children := append([]*catalog.Table(nil), im.InheritanceChildren(tbl.OID)...)
-	for _, pc := range im.PartitionChildren(tbl.OID) {
+	children := append([]*catalog.Table(nil), im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))...)
+	for _, pc := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 		dup := false
 		for _, c := range children {
 			if c.OID == pc.OID {
@@ -15582,8 +15582,8 @@ func (o *ddlOp) syncConstraintCatalogRow(tbl *catalog.Table) error {
 // mirrors the identical dedup already inlined in cascadeNotNullToChildrenAt
 // (the ADD-direction twin).
 func collectInheritanceAndPartitionChildren(im *catalog.InMemory, tbl *catalog.Table) []*catalog.Table {
-	children := append([]*catalog.Table(nil), im.InheritanceChildren(tbl.OID)...)
-	for _, pc := range im.PartitionChildren(tbl.OID) {
+	children := append([]*catalog.Table(nil), im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))...)
+	for _, pc := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 		dup := false
 		for _, c := range children {
 			if c.OID == pc.OID {
@@ -16366,7 +16366,7 @@ func (o *ddlOp) execAlterConstraintInheritability(tbl *catalog.Table, i int, act
 	if !isIM {
 		return nil
 	}
-	for _, childTbl := range im.InheritanceChildren(tbl.OID) {
+	for _, childTbl := range im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 		found := false
 		for j := range childTbl.NotNullConstraints {
 			if !strings.EqualFold(childTbl.NotNullConstraints[j].ColName, colName) {
@@ -18457,7 +18457,7 @@ func (o *ddlOp) hasInheritanceChildren(tbl *catalog.Table) bool {
 	if !ok {
 		return false
 	}
-	return len(im.InheritanceChildren(tbl.OID)) > 0 || len(im.PartitionChildren(tbl.OID)) > 0
+	return len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0 || len(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0
 }
 
 // markAttachedColumnsInherited marks every non-dropped CHILD column that has a
@@ -19214,8 +19214,8 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 				for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
 					// Exclude other-session temp inheritance children from CASCADE
 					// expansion (RELATION_IS_OTHER_TEMP). Design 0118-0036.
-					children := append(im.PartitionChildren(entry.tbl.OID),
-						catalog.AccessibleInheritanceChildren(im.InheritanceChildren(entry.tbl.OID), sessionTempOwner(o.ctx))...)
+					children := append(im.PartitionChildren(entry.tbl.OID, catalog.NamespaceDBOid(entry.tbl.DBOid)),
+						catalog.AccessibleInheritanceChildren(im.InheritanceChildren(entry.tbl.OID, catalog.NamespaceDBOid(entry.tbl.DBOid)), sessionTempOwner(o.ctx))...)
 					for _, child := range children {
 						if _, inSet := tableSet[child.OID]; inSet {
 							continue
@@ -19460,8 +19460,8 @@ func (o *ddlOp) dropOnCommitTable(name parser.ObjectName, tbl *catalog.Table) er
 	dropDescendants = func(parent *catalog.Table) error {
 		// Partition children always; inheritance children via DROP CASCADE.
 		var children []*catalog.Table
-		children = append(children, im.PartitionChildren(parent.OID)...)
-		children = append(children, catalog.AccessibleInheritanceChildren(im.InheritanceChildren(parent.OID), sessionTempOwner(o.ctx))...)
+		children = append(children, im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid))...)
+		children = append(children, catalog.AccessibleInheritanceChildren(im.InheritanceChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)), sessionTempOwner(o.ctx))...)
 		for _, child := range children {
 			if visited[child.OID] {
 				continue
@@ -19616,7 +19616,7 @@ func (o *ddlOp) truncateTableAndPartitions(tbl *catalog.Table, pos int, only boo
 	// Recurse into partition/inheritance children unless ONLY was specified.
 	if !only {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			for _, child := range im.PartitionChildren(tbl.OID) {
+			for _, child := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 				// A partition pending detach (incomplete DETACH … CONCURRENTLY) is
 				// no longer logically part of the parent: TRUNCATE on the parent
 				// must not touch it. Mirrors PG's find_all_inheritors omitting
@@ -19632,7 +19632,7 @@ func (o *ddlOp) truncateTableAndPartitions(tbl *catalog.Table, pos int, only boo
 			// Drop other-session temp inheritance children (RELATION_IS_OTHER_TEMP):
 			// TRUNCATE inh_parent must not touch another backend's temp child.
 			// Design 0118-0036 (M0118-0008 inherit-temp).
-			for _, child := range catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID), sessionTempOwner(o.ctx)) {
+			for _, child := range catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx)) {
 				if err := o.truncateTableAndPartitions(child, pos, false, logged); err != nil {
 					return err
 				}
@@ -31161,7 +31161,7 @@ func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode str
 		// Lock inheritance children transitively (PostgreSQL also acquires
 		// locks on all children when a parent table is locked).
 		if im, ok := cat.(*catalog.InMemory); ok {
-			for _, child := range im.InheritanceChildren(tbl.OID) {
+			for _, child := range im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
 				if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, child, cat, visited); err != nil {
 					return err
 				}
@@ -31871,7 +31871,7 @@ func resyncPartitionLinkCtx(ctx *Context, childTbl *catalog.Table) error {
 // of. M0148-0001c3a8a.
 func (o *ddlOp) validatePartitionedIndex(im *catalog.InMemory, idx *catalog.Index) error {
 	for idx != nil && idx.Invalid && idx.Table != nil {
-		parts := im.PartitionChildren(idx.Table.OID)
+		parts := im.PartitionChildren(idx.Table.OID, catalog.NamespaceDBOid(idx.Table.DBOid))
 		valid := 0
 		for _, child := range im.IndexPartitionChildren(idx.OID) {
 			if child != nil && !child.Invalid {

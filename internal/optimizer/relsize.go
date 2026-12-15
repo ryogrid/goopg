@@ -490,7 +490,7 @@ func estimateTableRowsFallback(cat catalog.Catalog, tbl *catalog.Table) int64 {
 		relpages = int64(tbl.Stats.Pages)
 		analyzed = tbl.Stats.Analyzed
 	}
-	hasSubclass := len(tbl.PartitionKey) > 0 || len(im.InheritanceChildren(tbl.OID)) > 0
+	hasSubclass := len(tbl.PartitionKey) > 0 || len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0
 	_, rows := estimateRelSize(relSizeInputs{
 		curpages:  blocks,
 		relpages:  relpages,

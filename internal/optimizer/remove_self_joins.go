@@ -149,7 +149,7 @@ func selfJoinPlainTable(it *selfJoinItem, cat catalog.Catalog) bool {
 		return false
 	}
 	if im := inMemoryCat(cat); im != nil {
-		if len(catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID), currentTempOwner(cat))) > 0 {
+		if len(catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), currentTempOwner(cat))) > 0 {
 			return false
 		}
 	}

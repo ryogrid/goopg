@@ -162,7 +162,7 @@ func enforceFKOnDelete(ctx *Context, parentTbl *catalog.Table, parentRow Row) er
 	// case. (When the DELETE targets a leaf directly, parentTbl already IS the
 	// leaf and routing is a no-op.) fk-partitioned-2.
 	leafTbl := parentTbl
-	if len(im.PartitionChildren(parentTbl.OID)) > 0 {
+	if len(im.PartitionChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid))) > 0 {
 		if leaf, rerr := routeToPartition(parentTbl, parentRow, im, ctx); rerr == nil && leaf != nil {
 			leafTbl = leaf
 		}
@@ -333,7 +333,7 @@ func fkDeleteAncestorPass(ctx *Context, im *catalog.InMemory, leafTbl *catalog.T
 		// 1-based ordinal of `child` among `parent`'s partition children — the
 		// dedup suffix PostgreSQL appends to the cloned per-partition constraint.
 		suffix := 0
-		for i, c := range im.PartitionChildren(parent.OID) {
+		for i, c := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
 			if c != nil && c.OID == child.OID {
 				suffix = i + 1
 				break
@@ -854,8 +854,8 @@ func fkCascadeDelete(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignKe
 	// Collect all relation tables to scan (parent + partition/inheritance children).
 	tables := []*catalog.Table{childTbl}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		tables = append(tables, im.PartitionChildren(childTbl.OID)...)
-		tables = append(tables, im.InheritanceChildren(childTbl.OID)...)
+		tables = append(tables, im.PartitionChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
+		tables = append(tables, im.InheritanceChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
 	}
 
 	type victim struct {
@@ -1050,8 +1050,8 @@ func allDescendants(im *catalog.InMemory, tbl *catalog.Table, snapEpoch uint64) 
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		kids := append([]*catalog.Table(nil), im.InheritanceChildren(cur.OID)...)
-		kids = append(kids, im.PartitionChildren(cur.OID)...)
+		kids := append([]*catalog.Table(nil), im.InheritanceChildren(cur.OID, catalog.NamespaceDBOid(cur.DBOid))...)
+		kids = append(kids, im.PartitionChildren(cur.OID, catalog.NamespaceDBOid(cur.DBOid))...)
 		for _, k := range kids {
 			if k != nil && k.DetachPendingEpoch != 0 && snapEpoch >= k.DetachPendingEpoch {
 				continue // detach-pending and invisible to this snapshot — skip subtree
@@ -1120,7 +1120,7 @@ func detachPartitionFKRefCheck(ctx *Context, parentTbl, childTbl *catalog.Table)
 	// 1-based ordinal of the detaching child among the parent's partition
 	// children (PG appends this as the cloned-constraint dedup suffix).
 	suffix := 0
-	for i, c := range im.PartitionChildren(parentTbl.OID) {
+	for i, c := range im.PartitionChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid)) {
 		if c != nil && c.OID == childTbl.OID {
 			suffix = i + 1
 			break
@@ -1743,8 +1743,8 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) (storage.TransactionID, bool) {
 	tables := []*catalog.Table{childTbl}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		tables = append(tables, im.InheritanceChildren(childTbl.OID)...)
-		tables = append(tables, im.PartitionChildren(childTbl.OID)...)
+		tables = append(tables, im.InheritanceChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
+		tables = append(tables, im.PartitionChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
 	}
 	for _, t := range tables {
 		rel := ctx.Catalog.RelFileNode(t)

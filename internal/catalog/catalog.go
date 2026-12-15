@@ -5859,12 +5859,12 @@ func (c *InMemory) LookupIndexByOIDAllDBs(oid uint32) (*Index, uint32, bool) {
 // FindPartitionForValue finds the partition child that matches a given key value
 // string for a LIST-partitioned table. Returns nil if no partition matches.
 // M0096-0007.
-func (c *InMemory) FindPartitionForValue(parentOID uint32, keyValue string) *Table {
+func (c *InMemory) FindPartitionForValue(parentOID uint32, keyValue string, dbOid ...uint32) *Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var defaultPart *Table
 	for _, childOID := range c.partitionChildren[parentOID] {
-		for _, t := range c.ns(DefaultDBOid).tables {
+		for _, t := range c.ns(NamespaceDBOid(resolveDBOid(dbOid))).tables {
 			if t.OID != childOID {
 				continue
 			}
@@ -5886,12 +5886,12 @@ func (c *InMemory) FindPartitionForValue(parentOID uint32, keyValue string) *Tab
 
 // FindRangePartitionForValue finds the RANGE partition child that contains keyValue.
 // M0096-0007.
-func (c *InMemory) FindRangePartitionForValue(parentOID uint32, keyValue int64) *Table {
+func (c *InMemory) FindRangePartitionForValue(parentOID uint32, keyValue int64, dbOid ...uint32) *Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var defaultPart *Table
 	for _, childOID := range c.partitionChildren[parentOID] {
-		for _, t := range c.ns(DefaultDBOid).tables {
+		for _, t := range c.ns(NamespaceDBOid(resolveDBOid(dbOid))).tables {
 			if t.OID != childOID {
 				continue
 			}
@@ -5924,12 +5924,12 @@ func (c *InMemory) FindRangePartitionForValue(parentOID uint32, keyValue int64) 
 // partition-key column). Tuple comparison is lexicographic:
 // (k1,k2,...) >= (f1,f2,...) AND (k1,k2,...) < (t1,t2,...).
 // "MINVALUE" and "MAXVALUE" are special sentinels (-∞ and +∞).
-func (c *InMemory) FindRangePartitionForDatums(parentOID uint32, keyStrs []string) *Table {
+func (c *InMemory) FindRangePartitionForDatums(parentOID uint32, keyStrs []string, dbOid ...uint32) *Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var defaultPart *Table
 	for _, childOID := range c.partitionChildren[parentOID] {
-		for _, t := range c.ns(DefaultDBOid).tables {
+		for _, t := range c.ns(NamespaceDBOid(resolveDBOid(dbOid))).tables {
 			if t.OID != childOID {
 				continue
 			}
@@ -6045,7 +6045,7 @@ func compareKeyToRangeBound(keyStr, boundStr string, unbounded, isMax bool) int 
 
 // FindHashPartitionForValue finds the HASH partition child that owns the given
 // key value's hash bucket. Uses a simple FNV-inspired hash. M0097-0015.
-func (c *InMemory) FindHashPartitionForValue(parentOID uint32, keyValue string) *Table {
+func (c *InMemory) FindHashPartitionForValue(parentOID uint32, keyValue string, dbOid ...uint32) *Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	// Compute a simple hash of the key value.
@@ -6056,7 +6056,7 @@ func (c *InMemory) FindHashPartitionForValue(parentOID uint32, keyValue string) 
 	}
 	var defaultPart *Table
 	for _, childOID := range c.partitionChildren[parentOID] {
-		for _, t := range c.ns(DefaultDBOid).tables {
+		for _, t := range c.ns(NamespaceDBOid(resolveDBOid(dbOid))).tables {
 			if t.OID != childOID {
 				continue
 			}
@@ -6079,12 +6079,12 @@ func (c *InMemory) FindHashPartitionForValue(parentOID uint32, keyValue string) 
 // FindHashPartitionByHash returns the partition whose modulus/remainder matches
 // the given pre-computed hash value. Used when a user-defined operator class
 // provides the hash function. M0097-0022.
-func (c *InMemory) FindHashPartitionByHash(parentOID uint32, h uint64) *Table {
+func (c *InMemory) FindHashPartitionByHash(parentOID uint32, h uint64, dbOid ...uint32) *Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var defaultPart *Table
 	for _, childOID := range c.partitionChildren[parentOID] {
-		for _, t := range c.ns(DefaultDBOid).tables {
+		for _, t := range c.ns(NamespaceDBOid(resolveDBOid(dbOid))).tables {
 			if t.OID != childOID {
 				continue
 			}

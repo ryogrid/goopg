@@ -19696,12 +19696,16 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none
   - Seen on a fresh goopg cluster: `pg\_create\_logical\_replication\_slot\('s2', 'test\_decoding', false, true, true\)` leaves two\_phase = f in pg\_replication\_slots\.
   - PG 18\.3 \(slotfuncs.c create\_logical\_replication\_slot\) creates the slot with two\_phase on\.
-- [ ] **M0150-0001 — INSERT into a LIST-partitioned table fails in a database made by CREATE DATABASE** (filed 2026-12-12 by owner triage)
+- [x] **M0150-0001 — INSERT into a LIST-partitioned table fails in a database made by CREATE DATABASE** (filed 2026-12-12 by owner triage)
   Kind: impl
   Parent: none
   Origin: P0-E24
   - Repro: `create database d2`; in d2: partition by list(a), partition for ('x'), insert 'x' → `no partition of relation "lp" found for row`; the same works in `postgres`.
   - 2026-12-15 \(M0149-0115\): RANGE and HASH fail in the same way, so no INSERT through a partitioned table works in a created database.
+  - 2026\-12\-16 \(done\): partition and inheritance children were looked up in the default database only \(the routing lookups scanned c\.ns\(DefaultDBOid\); PartitionChildren/InheritanceChildren default to it when no database is passed\)\. The five routing lookups take the parent's database; every PartitionChildren/InheritanceChildren call on a table passes catalog\.NamespaceDBOid\(table\.DBOid\) \(planner leaf and inheritance expansion, DML leaf collection, FK, ANALYZE, DDL\); the inheritance child scan's vanished\-check looks in the child's database\. Design: docs/design/0150\-0199/m0150\-0001\-partitions\-created\-db\.md\.
+    - Movement: none on regress \(it runs in the default database; 11 partition/inheritance cases unchanged against a HEAD binary\); fire set 99/99, no plan changed\.
+    - Test: TestPort\_PartitionsInCreatedDatabase \(PG 18\.3 arm, in a created database; fails on HEAD\)\.
+    - Still differs: `x::regclass` output prints the OID for any table in a created database \(M0150\-0079\); bare\-OID child lookups remain \(ledger\)\.
 - [x] **M0150-0002 — REVOKE EXECUTE ON FUNCTION FROM PUBLIC is not enforced** (filed 2026-12-12 by owner triage)
   Kind: impl
   Parent: none
@@ -20189,6 +20193,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149\-0099
   - On an int4range column holding `\[1,5\)`, `select upper\(a\)` returns `\[1,5\)` on goopg; PG 18\.3 returns `5` \(range\_upper\)\. On a daterange\[\] column, `pg\_typeof\(h\)` is `daterange` on goopg, `daterange\[\]` on PG\. Both before and after a restart\.
   - First step: the upper/lower builtin arms for a range operand \(internal/executor\), and pg\_typeof's IsArray handling for a range element\.
+- [ ] **M0150-0079 — regclass output prints the OID for a table in a created database** \(filed 2026\-12\-16 by M0150\-0001; wrong output; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0150\-0001
+  - In a database made by CREATE DATABASE, `select 'chi'::regclass` and `tableoid::regclass` print the bare OID \(16449\) on goopg; PG 18\.3 prints the relation name\. Input works \(`'lp\_d'::regclass::oid` resolves\); only regclassout misses the table\.
+  - First step: regclass output's OID→name lookup — it searches the default database's tables; pass the session database \(catalog\.NamespaceDBOid\(ctx\.CurrentDatabaseOid\)\)\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

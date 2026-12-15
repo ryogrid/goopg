@@ -5502,7 +5502,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	// grandchildren (e.g. stud_emp → emp → person) are included too.
 	// FROM ONLY tablename skips all children (M0097-0099).
 	if im := inMemoryCat(cat); im != nil && !rv.Only {
-		allDesc := collectInheritanceDescendants(im, tbl.OID, currentTempOwner(cat))
+		allDesc := collectInheritanceDescendants(im, tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
 
 		if len(allDesc) > 0 {
 			// The Append is the parent RTE (apprelids) and every member —
@@ -5807,12 +5807,12 @@ func inMemoryCat(cat catalog.Catalog) *catalog.InMemory {
 
 // stud_emp inherits from both emp and student which both inherit from person).
 // M0097-0046.
-func collectInheritanceDescendants(im *catalog.InMemory, parentOID uint32, sessionTempOwner string) []*catalog.Table {
+func collectInheritanceDescendants(im *catalog.InMemory, parentOID uint32, dbOid uint32, sessionTempOwner string) []*catalog.Table {
 	var result []*catalog.Table
 	seen := make(map[uint32]bool)
 	// Drop temporary children owned by other sessions at every BFS level
 	// (RELATION_IS_OTHER_TEMP). Design 0118-0036 (M0118-0008 inherit-temp).
-	queue := catalog.AccessibleInheritanceChildren(im.InheritanceChildren(parentOID), sessionTempOwner)
+	queue := catalog.AccessibleInheritanceChildren(im.InheritanceChildren(parentOID, dbOid), sessionTempOwner) // M0150-0001
 	for len(queue) > 0 {
 		child := queue[0]
 		queue = queue[1:]
@@ -5821,7 +5821,7 @@ func collectInheritanceDescendants(im *catalog.InMemory, parentOID uint32, sessi
 		}
 		seen[child.OID] = true
 		result = append(result, child)
-		queue = append(queue, catalog.AccessibleInheritanceChildren(im.InheritanceChildren(child.OID), sessionTempOwner)...)
+		queue = append(queue, catalog.AccessibleInheritanceChildren(im.InheritanceChildren(child.OID, catalog.NamespaceDBOid(child.DBOid)), sessionTempOwner)...)
 	}
 	return result
 }
@@ -6012,7 +6012,7 @@ func collectAllPartitionLeaves(im *catalog.InMemory, root *catalog.Table, detach
 		// before detachEpoch at every level, so a concurrently-detached
 		// intermediate node (and all its leaves) vanishes from the scan for
 		// snapshots after the detach. Design 0118-0059 (M0118-0008).
-		kids := catalog.VisiblePartitionChildren(im.PartitionChildren(oid), detachEpoch)
+		kids := catalog.VisiblePartitionChildren(im.PartitionChildren(oid, catalog.NamespaceDBOid(root.DBOid)), detachEpoch) // M0150-0001: the root's database
 		if parent != nil {
 			kids = partitionDescOrder(parent, kids)
 		}
@@ -13050,7 +13050,7 @@ func planIndexScanFromWhereShape(where parser.Expr, ctx *resolveContext, cat cat
 	}
 	if enforceInheritanceFanout {
 		if im := inMemoryCat(cat); im != nil {
-			if len(catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID), currentTempOwner(cat))) > 0 {
+			if len(catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), currentTempOwner(cat))) > 0 {
 				return nil, false, nil
 			}
 		}
@@ -13391,7 +13391,7 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	// (rte->inh = false) stays the plain single-relation shape.
 	var members []*catalog.Table
 	if im := inMemoryCat(cat); im != nil && !rv.Only && !searchOnly {
-		members = collectInheritanceDescendants(im, tbl.OID, currentTempOwner(cat))
+		members = collectInheritanceDescendants(im, tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
 	}
 	refname := rv.Alias
 	if refname == "" {

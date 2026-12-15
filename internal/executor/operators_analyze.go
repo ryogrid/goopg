@@ -213,7 +213,7 @@ func catalogPartitionChildren(ctx *Context, parent *catalog.Table) []*catalog.Ta
 	base := ctx.Catalog
 	for {
 		if c, ok := base.(*catalog.InMemory); ok {
-			return c.PartitionChildren(parent.OID)
+			return c.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid))
 		}
 		if u, ok := base.(unwrapper); ok {
 			base = u.Unwrap()

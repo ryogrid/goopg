@@ -277,7 +277,7 @@ func (o *mergeOp) next() (TupleSlot, error) {
 	scanTables := []*catalog.Table{tbl}
 	if len(tbl.PartitionKey) > 0 {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			children := im.PartitionChildren(tbl.OID)
+			children := im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))
 			if len(children) > 0 {
 				scanTables = children // replace parent with children
 			}

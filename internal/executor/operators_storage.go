@@ -1828,7 +1828,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// dropped table still errors elsewhere.
 	if o.skipIfVanished && o.tbl != nil {
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if _, exists := im.LookupTableByOID(o.tbl.OID); !exists {
+			if _, exists := im.LookupTableByOID(o.tbl.OID, catalog.NamespaceDBOid(o.tbl.DBOid)); !exists { // M0150-0001: the child's own database
 				o.nBlocks = 0
 				o.curBlock = 0
 				return nil
@@ -1841,7 +1841,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 			// type no longer matches the parent's (e.g. a concurrent
 			// `ALTER COLUMN a TYPE float`) raises ERRCODE_INVALID_COLUMN_DEFINITION.
 			if o.inheritParentOID != 0 {
-				if parent, ok2 := im.LookupTableByOID(o.inheritParentOID); ok2 {
+				if parent, ok2 := im.LookupTableByOID(o.inheritParentOID, catalog.NamespaceDBOid(o.tbl.DBOid)); ok2 {
 					if err := validateInheritedColumnTypes(im, parent, o.tbl); err != nil {
 						if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 							ee.Pos = o.pos
@@ -3760,10 +3760,10 @@ func evalPartitionKeyExpr(expr parser.Expr, cols []catalog.Column, row Row) (Dat
 // lock-acquired as heaps), filtered by the statement's own snapshot epoch via
 // catalog.VisiblePartitionChildren (design 0118-0059), with a visited-set
 // cycle guard. M0134-0005aq.
-func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpoch uint64) []*catalog.Table {
+func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpoch uint64, dbOid ...uint32) []*catalog.Table {
 	var leaves []*catalog.Table
 	seen := make(map[uint32]bool)
-	queue := catalog.VisiblePartitionChildren(im.PartitionChildren(parentOID), detachEpoch)
+	queue := catalog.VisiblePartitionChildren(im.PartitionChildren(parentOID, dbOid...), detachEpoch) // M0150-0001
 	for len(queue) > 0 {
 		child := queue[0]
 		queue = queue[1:]
@@ -3773,7 +3773,7 @@ func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpo
 		seen[child.OID] = true
 		if len(child.PartitionKey) > 0 {
 			// Intermediate partitioned node: recurse into its children.
-			queue = append(queue, catalog.VisiblePartitionChildren(im.PartitionChildren(child.OID), detachEpoch)...)
+			queue = append(queue, catalog.VisiblePartitionChildren(im.PartitionChildren(child.OID, catalog.NamespaceDBOid(child.DBOid)), detachEpoch)...)
 		} else {
 			// Leaf partition: include in the scan.
 			leaves = append(leaves, child)
@@ -3817,14 +3817,14 @@ func routeToPartitionDepth(parent *catalog.Table, row Row, im *catalog.InMemory,
 	switch parent.PartitionMethod {
 	case "LIST":
 		keyStr := partitionKeyDatumToListStr(keyDatum)
-		child = im.FindPartitionForValue(parent.OID, keyStr)
+		child = im.FindPartitionForValue(parent.OID, keyStr, parent.DBOid)
 		// Also try short boolean format if no match with long format.
 		if child == nil && keyDatum.Kind == KindBool {
 			short := "f"
 			if keyDatum.Int != 0 {
 				short = "t"
 			}
-			child = im.FindPartitionForValue(parent.OID, short)
+			child = im.FindPartitionForValue(parent.OID, short, parent.DBOid)
 		}
 	case "RANGE":
 		// Build a string-formatted key tuple covering all partition key columns.
@@ -3855,7 +3855,7 @@ func routeToPartitionDepth(parent *catalog.Table, row Row, im *catalog.InMemory,
 				}
 			}
 		}
-		child = im.FindRangePartitionForDatums(parent.OID, keyStrs)
+		child = im.FindRangePartitionForDatums(parent.OID, keyStrs, parent.DBOid)
 	case "HASH":
 		// Fold the hash of ALL partition-key columns (not just column 0) via
 		// the shared satisfies_hash_partition() algorithm, then match against
@@ -3866,7 +3866,7 @@ func routeToPartitionDepth(parent *catalog.Table, row Row, im *catalog.InMemory,
 		if herr != nil {
 			return nil, herr
 		}
-		child = im.FindHashPartitionByHash(parent.OID, rowHash)
+		child = im.FindHashPartitionByHash(parent.OID, rowHash, parent.DBOid)
 	}
 	// Snapshot-relative partition visibility: a child marked detach-pending by an
 	// in-progress ALTER TABLE … DETACH PARTITION … CONCURRENTLY is invisible to
@@ -4018,13 +4018,13 @@ func routePartitionKeyToImmediateChild(parent *catalog.Table, leafCols []catalog
 			}
 			keyStrs = append(keyStrs, partitionKeyDatumToRangeStr(d))
 		}
-		return im.FindRangePartitionForDatums(parent.OID, keyStrs)
+		return im.FindRangePartitionForDatums(parent.OID, keyStrs, parent.DBOid)
 	case "LIST":
 		d, ok := resolve(parent.PartitionKey[0])
 		if !ok {
 			return nil
 		}
-		return im.FindPartitionForValue(parent.OID, partitionKeyDatumToListStr(d))
+		return im.FindPartitionForValue(parent.OID, partitionKeyDatumToListStr(d), parent.DBOid)
 	}
 	return nil
 }
@@ -6274,7 +6274,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 	// PG's expand_inherited_rtentry, which is gated on the identical
 	// rte->inh flag for both inheritance and partitioning. M0134-0005ao.
 	if imU, ok := o.ctx.Catalog.(*catalog.InMemory); ok && !o.plan.Only {
-		leaves := collectDMLPartitionLeaves(imU, tbl.OID, o.ctx.Snap.PartitionDetachEpoch)
+		leaves := collectDMLPartitionLeaves(imU, tbl.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(tbl.DBOid))
 		updateScanTables = append(updateScanTables, leaves...)
 		// A partition whose columns are in a different order from the
 		// parent's (ATTACH of a table created separately) takes the
@@ -6294,7 +6294,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 		}
 		// Drop other-session temp inheritance children (RELATION_IS_OTHER_TEMP).
 		// Design 0118-0036 (M0118-0008 inherit-temp).
-		inheritChildren := catalog.AccessibleInheritanceChildren(imU.InheritanceChildren(tbl.OID), sessionTempOwner(o.ctx))
+		inheritChildren := catalog.AccessibleInheritanceChildren(imU.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx))
 		updateScanTables = append(updateScanTables, inheritChildren...)
 		if len(inheritChildren) > 0 {
 			if inheritChildOIDs == nil {
@@ -7427,7 +7427,7 @@ func (o *deleteOp) next() (TupleSlot, error) {
 	// DELETE FROM ONLY skips inheritance/partition children entirely — see
 	// updateOp.Next's identical gate. M0134-0005ao.
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && !o.plan.Only {
-		delLeaves := collectDMLPartitionLeaves(im, tbl.OID, o.ctx.Snap.PartitionDetachEpoch)
+		delLeaves := collectDMLPartitionLeaves(im, tbl.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(tbl.DBOid))
 		scanTables = append(scanTables, delLeaves...)
 		// A partition laid out in a different column order takes the
 		// inheritance child's remap, as in updateOp.Next (M0149-0061).
@@ -7441,7 +7441,7 @@ func (o *deleteOp) next() (TupleSlot, error) {
 		}
 		// Drop other-session temp inheritance children (RELATION_IS_OTHER_TEMP).
 		// Design 0118-0036 (M0118-0008 inherit-temp).
-		delInheritChildren := catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID), sessionTempOwner(o.ctx))
+		delInheritChildren := catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx))
 		scanTables = append(scanTables, delInheritChildren...)
 		if len(delInheritChildren) > 0 {
 			if delInheritChildOIDs == nil {
@@ -7893,7 +7893,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		// Partition children: same column ordinals as parent, possibly overridden
 		// GeneratedExpr. Recurses through sub-partitioned intermediate nodes to
 		// leaf partitions. M0134-0005aq.
-		for _, pc := range collectDMLPartitionLeaves(imFrom, o.plan.Table.OID, o.ctx.Snap.PartitionDetachEpoch) {
+		for _, pc := range collectDMLPartitionLeaves(imFrom, o.plan.Table.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(o.plan.Table.DBOid)) {
 			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(pc), lmgr.RowExclusiveLock); err != nil {
 				return nil, err
 			}
@@ -7905,7 +7905,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		}
 		// Inheritance children: require column remapping. Drop other-session
 		// temp children (RELATION_IS_OTHER_TEMP). Design 0118-0036.
-		for _, ic := range catalog.AccessibleInheritanceChildren(imFrom.InheritanceChildren(o.plan.Table.OID), sessionTempOwner(o.ctx)) {
+		for _, ic := range catalog.AccessibleInheritanceChildren(imFrom.InheritanceChildren(o.plan.Table.OID, catalog.NamespaceDBOid(o.plan.Table.DBOid)), sessionTempOwner(o.ctx)) {
 			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(ic), lmgr.RowExclusiveLock); err != nil {
 				return nil, err
 			}
@@ -8440,7 +8440,7 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 		// Mirrors updateOp.updateWithFrom's partition loop and deleteOp.Next's
 		// partition-leaf collection. Recurses through sub-partitioned
 		// intermediate nodes to leaf partitions. M0134-0005ap, M0134-0005aq.
-		for _, pc := range collectDMLPartitionLeaves(imDel, tbl.OID, o.ctx.Snap.PartitionDetachEpoch) {
+		for _, pc := range collectDMLPartitionLeaves(imDel, tbl.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(tbl.DBOid)) {
 			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(pc), lmgr.RowExclusiveLock); err != nil {
 				return nil, err
 			}
@@ -8450,7 +8450,7 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 			})
 		}
 		// Drop other-session temp inheritance children. Design 0118-0036.
-		for _, ic := range catalog.AccessibleInheritanceChildren(imDel.InheritanceChildren(tbl.OID), sessionTempOwner(o.ctx)) {
+		for _, ic := range catalog.AccessibleInheritanceChildren(imDel.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx)) {
 			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(ic), lmgr.RowExclusiveLock); err != nil {
 				return nil, err
 			}
