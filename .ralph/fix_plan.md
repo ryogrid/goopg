@@ -1321,7 +1321,7 @@ heuristic stays live.)
     - Movement: none on regress \(38 cases against a HEAD binary\); TPC\-H arm values identical, sf025 PASS\.
     - Test: TestPort\_IntegerInUnknownLiterals \(PG 18\.3 arm; all 9 checks fail on HEAD\)\. Nearby: M0150\-0054\.
 
-- [ ] **P0\-E11 — numeric division of a zero dividend prints the wrong display scale**
+- [x] **P0\-E11 — numeric division of a zero dividend prints the wrong display scale**
   \(filed 2026\-10\-23 by the loop, M0122\-0012 slice 74 output comparison; S2 — wrong results\)\.
   Kind: impl
   Movement: none — correctness fix — no plan instrument \(repro text differs from PG on every column\)
@@ -1341,6 +1341,9 @@ heuristic stays live.)
     first\.
   - Expected instrument: the repro identical to `analysis/p0e11/pg18\.out`; Q12/Q20/Q98 outputs identical to
     :65438 tpcds025\.
+  - 2026\-12\-15 \(done\): the three zero\-numerator arms \(numericDivInt64Fast, numericDivBig, numericDivScaleInt64\) return zero at numericDivScale\(0, divisor\); numeric division and modulo by zero carry no position\. Repro identical to pg18\.out\. Design: docs/design/0100\-0149/p0\-e11\-numeric\-zero\-dividend\-scale\.md\.
+    - Movement: regress window 1026→1021 \(against a HEAD binary; 27 cases, no other change\)\.
+    - Test: TestPort\_NumericZeroDividendScale \(PG 18\.3 arm; every check fails on HEAD\)\. TestNumericDivInt64FastZeroNumerator now expects PG's scale 16\.
 
 - [ ] **P0\-E13 — LIKE's `\_` matches one BYTE, not one character, under UTF\-8**
   \(filed 2026\-10\-27 by the loop, M0122\-0012 C17 read of matchSQLLike; S2 — wrong results\)\.
