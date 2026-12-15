@@ -131,6 +131,12 @@ func (o *transactionOp) execCommit() error {
 	// Run deferred FK constraint checks (DEFERRABLE INITIALLY DEFERRED).
 	// M0096-0011: check before committing so a violation aborts the transaction.
 	if sess, isBas := o.ctx.Session.(*BasicSession); isBas {
+		// Deferred constraint triggers fire first (AfterTriggerFireDeferred);
+		// one that raises aborts the COMMIT. P0-E14.
+		if err := RunDeferredTriggerEvents(o.ctx, sess); err != nil {
+			o.abortCommit(tx)
+			return err
+		}
 		checks := sess.TakeDeferredFKChecks()
 		if len(checks) > 0 && o.ctx.Pool != nil {
 			if err := runAllDeferredFKChecks(o.ctx, checks); err != nil {
@@ -734,6 +740,9 @@ func (o *setConstraintsOp) Next() (TupleSlot, error) {
 	// IMMEDIATE: run any pending deferred FK + UNIQUE checks the change makes
 	// immediate right away, so a violation raises at this statement (PG semantics).
 	if !o.stmt.Deferred {
+		if err := fireDeferredTriggerEvents(o.ctx, sess.TakeDeferredTriggerEventsMatching(o.stmt.All, o.stmt.Names)); err != nil {
+			return nil, err
+		}
 		checks := sess.TakeDeferredFKChecksMatching(o.stmt.All, o.stmt.Names)
 		if err := runAllDeferredFKChecks(o.ctx, checks); err != nil {
 			return nil, err

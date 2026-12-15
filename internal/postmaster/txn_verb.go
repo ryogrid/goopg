@@ -395,7 +395,12 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				// snapshot and roll the transaction back on a violation — FK with
 				// 23503, UNIQUE with 23505. The ExecError's own Code drives the
 				// SQLSTATE below, so a single rollback block serves both.
-				deferErr := executor.RunDeferredFKChecks(ctx, sess)
+				// Deferred constraint triggers fire first
+				// (AfterTriggerFireDeferred). P0-E14.
+				deferErr := executor.RunDeferredTriggerEvents(ctx, sess)
+				if deferErr == nil {
+					deferErr = executor.RunDeferredFKChecks(ctx, sess)
+				}
 				if deferErr == nil {
 					deferErr = executor.RunDeferredUniqueChecks(ctx, sess)
 				}

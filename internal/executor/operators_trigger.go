@@ -63,6 +63,12 @@ func fireTriggersCols(ctx *Context, tbl *catalog.Table, timing, event string, ol
 		} else if !pass {
 			continue
 		}
+		// A deferred constraint trigger is queued for COMMIT, after its WHEN
+		// condition passed (AfterTriggerSaveEvent). P0-E14.
+		if timingLow == "after" && triggerDeferredToCommit(ctx, trig) {
+			queueDeferredTriggerEvent(ctx, tbl, trig, eventLow, oldRow, newRow)
+			continue
+		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
 			continue // trigger function not found — skip

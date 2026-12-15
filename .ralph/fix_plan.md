@@ -1407,7 +1407,7 @@ heuristic stays live.)
     - Pruning a rolled\-back HOT update frees its slot, so HOT chain walks now check the link's XID as heap\_hot\_search\_buffer does.
     - M0122\-0012 C47 slice 2 is no longer blocked by this task.
     - Tests: TestPort\_VacuumDropsRolledBackRows, TestPort\_SavepointRowsSurviveCrash.
-- [ ] **P0\-E14 — SET ROLE survives ROLLBACK, and an INITIALLY DEFERRED constraint trigger fires at the statement, not at COMMIT**
+- [x] **P0\-E14 — SET ROLE survives ROLLBACK, and an INITIALLY DEFERRED constraint trigger fires at the statement, not at COMMIT**
   \(filed 2026\-10\-27 by the loop, M0122\-0012 C26 RegressSuite review of the `triggers` case; S2 — wrong results /
   privilege\)\.
   Kind: impl
@@ -1435,6 +1435,9 @@ heuristic stays live.)
     commit\); then route `IsConstraint` triggers marked initially\-deferred into the deferred\-check queue that the
     deferred FK/unique checks already use at COMMIT\.
   - Expected instrument: both repros identical to their `\*\.pg\.out`; the `triggers` regress case stops flapping\.
+  - 2026\-12\-15 \(done\): the SET ROLE symptom no longer reproduced at 852c50c1e \(repro\-role identical to PG\)\. A deferred constraint trigger's row event is now queued on the session \(deferred\_trigger\.go\) and fired at COMMIT on both paths or by SET CONSTRAINTS … IMMEDIATE, and dropped on abort\. Both repros identical to PG\. Design: docs/design/0100\-0149/p0\-e14\-deferred\-constraint\-triggers\.md\.
+    - Movement: regress triggers 783→781 \(against a HEAD binary, stable over two runs\)\.
+    - Test: TestPort\_DeferredConstraintTriggerFiresAtCommit \(PG 18\.3 arm; fails on HEAD\)\. Nearby: M0150\-0055, M0150\-0056, M0150\-0057\.
 
 - [x] **P0\-E12 — a computed text value over a borrowed scan aliases the scan's page arena: a hash aggregate's stored group keys are overwritten**
   \(filed 2026\-10\-24 by the loop, M0122\-0012 slice 92 follow\-up probe; S2 — wrong results\)\.
@@ -19967,6 +19970,24 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: P0\-E10
   - `int_col IN \('1\.0'\)` and `IN \('abc'\)` return no row; PG 18\.3 raises 22P02 `invalid input syntax for type integer` at the literal\. `int_col IN \(SELECT '08'\)` returns no row; PG raises 42883 `operator does not exist: integer = text`\.
   - First step: coerce an IN list's unknown literals to the operand's type once, at plan time or first evaluation \(inListConst\), and raise the input error there, as transformAExprIn does\.
+- [ ] **M0150-0055 — AFTER ROW triggers fire at each row, not at the end of the statement** \(filed 2026\-12\-15 by P0\-E14; wrong results \(trigger order and visibility\); nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E14
+  - PG queues every AFTER ROW trigger event and fires the queue at the end of the statement \(AfterTriggerEndQuery, trigger\.c\), and deferred ones after the command tag at the implicit COMMIT\. goopg runs each AFTER ROW trigger as the row is written: with triggers dct/ict, `INSERT … VALUES \(1\), \(2\)` notifies dct 1, ict 1, dct 2, ict 2 where PG gives ict 1, ict 2, then dct 1, dct 2 after the tag; an AFTER trigger also sees a table its own statement has only partly written\.
+  - First step: an after\-trigger event queue per statement in fireTriggersCols \(the deferred queue of P0\-E14 is its COMMIT tier\), fired from the statement end in dispatch\.go / dispatch\_extended\.go\.
+- [ ] **M0150-0056 — reading old\.col in an INSERT trigger raises "column not found in trigger old record"** \(filed 2026\-12\-15 by P0\-E14; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E14
+  - `coalesce\(new\.id, old\.id\)` in a trigger fired for INSERT errors in goopg; in PG 18\.3 OLD is NULL there and `old\.id` is NULL \(likewise NEW in a DELETE trigger\)\.
+  - First step: the plpgsql trigger record lookup \(plpgsql\_runtime\.go\): a field of an unassigned OLD/NEW record yields NULL\.
+- [ ] **M0150-0057 — an error raised in a trigger function has no CONTEXT line** \(filed 2026\-12\-15 by P0\-E14; error reporting; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E14
+  - PG reports `CONTEXT:  PL/pgSQL function dtf\(\) line 2 at RAISE` after a RAISE EXCEPTION in a trigger; goopg sends no CONTEXT field for it\.
+  - First step: carry the plpgsql error context out of executePLpgSQLTriggerBody as for plain function calls\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

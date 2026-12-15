@@ -289,6 +289,7 @@ type BasicSession struct {
 	txnReadOnly         bool                       // true while inside a READ ONLY transaction (M0097-0024)
 	deferredFKChecks    []DeferredFKCheck          // INITIALLY DEFERRED FK checks (M0096-0011)
 	deferredUniqChecks  []DeferredUniqueCheck      // INITIALLY DEFERRED UNIQUE/PK checks (0119-0004)
+	deferredTrigEvents  []DeferredTriggerEvent     // deferred constraint trigger events (P0-E14)
 	deferredExclChecks  []DeferredExclusionCheck   // INITIALLY DEFERRED EXCLUDE checks (0119-0004)
 	constraintsAllMode  int8                       // SET CONSTRAINTS ALL: 0 unset, 1 DEFERRED, 2 IMMEDIATE (0119-0004)
 	constraintDeferral  map[string]bool            // SET CONSTRAINTS <name>: per-constraint override (0119-0004)
@@ -463,6 +464,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.deferredFKChecks = nil
 	s.deferredUniqChecks = nil
 	s.deferredExclChecks = nil
+	s.deferredTrigEvents = nil
 	// SET CONSTRAINTS settings last only for the current transaction (PG
 	// AfterTriggerEndXact resets the deferral state at every txn boundary). 0119-0004.
 	s.constraintsAllMode = 0
