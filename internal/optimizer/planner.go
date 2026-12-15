@@ -17446,7 +17446,10 @@ func encodeTypmod(typeName string, typmods []int64) int64 {
 		if len(typmods) >= 2 {
 			return (typmods[0] << 16) | typmods[1]
 		} else if len(typmods) == 1 {
-			return typmods[0]
+			// numeric(p) is scale 0 (numerictypmodin): pack (p<<16)|0, the
+			// layout every reader decodes. A bare p read back as the
+			// scale, so 1.5::numeric(3) printed 1.500 (M0149-0001l).
+			return typmods[0] << 16
 		}
 	default:
 		if len(typmods) > 0 {

@@ -19137,7 +19137,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     - Gates: units, fire\-set \(fires=none\), testport, spotcheck, sf025 99,
       acceptance.
     Movement: none — estimate / interop fix \(regress A/B unchanged; TPC fire\-set fires=none\)
-- [ ] **M0149-0001l — WRONG RESULTS: an explicit cast to numeric\(p\) without a scale applies p as the scale and skips the overflow check** \(filed 2026-11-17 by M0149-0001h1a1; S2\)
+- [x] **M0149-0001l — WRONG RESULTS: an explicit cast to numeric\(p\) without a scale applies p as the scale and skips the overflow check** \(filed 2026-11-17 by M0149-0001h1a1; S2\)
   Kind: impl
   Parent: none
   - Repro on goopg:
@@ -19155,6 +19155,10 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     Rule \#2\).
   > \#\# ESCALATION 2026\-11\-17 \(S2\) — M0149\-0001l: `x::numeric(p)` returns wrong values \(precision used as scale, no overflow check\)
   > Wrong results for any query casting to a precision\-only numeric typmod. Found while probing bit casts. Owner placement requested \(below item 10 per the S7 carve\-out unless placed\).
+  - 2026\-12\-16 \(done\): the planner's encodeTypmod packed numeric\(p\) as a bare p, which every reader decodes as the scale; it now packs \(p<<16\)\|0 \(numerictypmodin\)\. The cast's typmod step now calls applyNumericTypmod — the column path's apply\_typmod port — instead of rounding only, so a cast raises 22003 "numeric field overflow" for too many integer digits, and applyNumericTypmod rejects an infinity \("cannot hold an infinite value"\) on both paths\. Design: docs/design/0100\-0149/m0149\-0001l\-numeric\-precision\-cast\.md\.
+    - Movement: regress numeric 864→857 \(inventory updated\); 9 other numeric/int/aggregate cases unchanged against a HEAD binary; fire set 99/99, no plan changed\.
+    - Test: TestPort\_NumericPrecisionOnlyCast \(PG 18\.3 arm; 11 checks fail on HEAD\)\.
+    - Still differs: a negative scale `numeric\(3,\-1\)` is a syntax error \(M0150\-0077\); `numeric\(3\)\[\]` in a cast is M0150\-0066\.
 - [ ] **M0149-0002a — TRUNCATE's new relfilenode and PG's freeze bits** (filed 2026-11-23 by M0149-0002)
   Kind: impl
   Parent: none
@@ -20166,6 +20170,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149\-0001h1a84
   - `merge into mt using \(values \(1\),\(2\)\) s\(k\) on mt\.k = s\.k when matched then update set v = 9 when not matched then insert values \(s\.k, 0\) returning merge\_action\(\), mt\.ctid` returns NULL ctids on goopg; PG 18\.3 returns `\(0,2\)` and `\(0,3\)`\.
   - First step: mergeOp\.collectReturningRow — evaluate over returningSlot \(operators\_storage\.go\) with the TID of the tuple each action wrote \(the INSERT ptr, the UPDATE helper's newPtr, the DELETE target's location\)\.
+- [ ] **M0150-0077 — a negative numeric scale is a syntax error** \(filed 2026\-12\-16 by M0149\-0001l; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001l
+  - `select 1\.5::numeric\(3,\-1\), 15::numeric\(3,\-1\)` raises `syntax error at or near "\-"` on goopg; PG 18\.3 \(negative scale since PG 15\) returns `0 \| 20`, and `create table t\(a numeric\(3,\-1\)\)` declares it\.
+  - First step: let the typmod list take a signed integer \(gram.y opt\_type\_modifiers is an expr\_list\), then pack the scale in numeric's 11\-bit signed field \(make\_numeric\_typmod\) in encodeTypmod and its readers\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

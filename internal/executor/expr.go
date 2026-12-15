@@ -1130,14 +1130,23 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				}
 			}
 		}
-		// Apply numeric(P,S) typmod: round to S decimal places.
-		// Typmod is encoded as (P<<16)|S by the planner's encodeTypmod.
+		// Apply the numeric(P,S) typmod as numeric()/apply_typmod does:
+		// round to S and raise 22003 when the result needs more than P-S
+		// integer digits or is infinite. Typmod is encoded as (P<<16)|S by
+		// the planner's encodeTypmod. M0149-0001l: this used to round only,
+		// with no precision check.
 		if x.Typmod > 0 {
 			switch strings.ToLower(x.TargetType) {
 			case "numeric", "decimal":
-				scale := int16(x.Typmod & 0xFFFF)
-				if scale >= 0 && scale <= 38 {
-					result = roundNumericToScale(result, scale)
+				prec, scale := int(x.Typmod>>16), int(int16(x.Typmod&0xFFFF))
+				if prec > 0 {
+					r, terr := applyNumericTypmod(result, prec, scale)
+					if terr != nil {
+						return Datum{}, terr
+					}
+					result = r
+				} else if scale >= 0 && scale <= 38 {
+					result = roundNumericToScale(result, int16(scale))
 				}
 			}
 		}
