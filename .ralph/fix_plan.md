@@ -18720,7 +18720,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     - Movement: none on regress \(the runner never restarts; the change fires only on a node\-tree ViewDef\)\.
     - Test: TestPort\_ViewdefSurvivesRestart \(PG 18\.3 arm \+ restart; fails on HEAD\)\.
     - Still differs: views outside the deparser subset \(`select \*`, string literals, an int literal against numeric\) print captured text, before and after a restart \(M0134\-0169a, M0148\-0001g1\); pg\_views and information\_schema\.views do not exist \(M0150\-0075\)\.
-- [ ] **M0149-0001h1a84 — WRONG RESULTS: RETURNING ctid is NULL and RETURNING xmin is rejected** (filed 2026-11-19 by M0149-0001h1a71; S2)
+- [x] **M0149-0001h1a84 — WRONG RESULTS: RETURNING ctid is NULL and RETURNING xmin is rejected** (filed 2026-11-19 by M0149-0001h1a71; S2)
   Kind: impl
   Parent: M0149-0001h1a
   - `insert into t values (1) returning ctid` returns NULL; PG returns `(0,1)`. The same in PL/pgSQL `RETURNING ctid INTO`.
@@ -18730,6 +18730,10 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Resume: the RETURNING projection of Insert/Update/Delete in internal/executor; system columns of the new tuple.
   > \#\# ESCALATION 2026\-11\-19 \(S2\) — M0149\-0001h1a84: RETURNING ctid returns NULL
   > The result differs from PG 18.3 for every INSERT. Found while testing typed literals in h1a71.
+  - 2026\-12\-16 \(done\): RETURNING now evaluates over a slot carrying the written tuple's TID \(returningSlot\): the new tuple for INSERT, UPDATE \(non\-HOT via writeHeapRowReturning, HOT via tryApplyHOTUpdateOut's new line pointer, cross\-partition\) and INSERT … ON CONFLICT \(both branches\), the deleted tuple for DELETE\. PL/pgSQL `RETURNING ctid INTO` and a data\-modifying CTE read it too\. Design: docs/design/0100\-0149/m0149\-0001h1a84\-returning\-ctid\.md\.
+    - Movement: regress brin TIMEOUT→finishes \(56/560, the inventory's figure\) against a HEAD binary; 8 other cases unchanged\.
+    - Test: TestPort\_ReturningCtid \(PG 18\.3 arm; 15 checks fail on HEAD\)\.
+    - Still differs: `RETURNING xmin` is M0146\-0239 \(xmin/xmax/cmin/cmax do not resolve anywhere\); MERGE … RETURNING ctid is NULL \(M0150\-0076\)\.
 - [ ] **M0149-0001h1a85b — casts to information_schema domains and the `int[][]` column name** (filed 2026-11-23 by M0149-0001h1a85a)
   Kind: impl
   Parent: M0149-0001h1a
@@ -20156,6 +20160,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149\-0001h1a81b
   - `select \* from pg\_catalog\.pg\_views` and `select \* from information\_schema\.views` raise 42P01 on goopg; PG 18\.3 lists every view with its pg\_get\_viewdef definition \(system\_views\.sql\)\. Noted earlier as ledgered in M0149's pg\_rules work, without a task\.
   - First step: add pg\_views as a system view over pg\_class relkind 'v' with pg\_get\_viewdef\(c\.oid\), and information\_schema\.views per information\_schema\.sql\.
+- [ ] **M0150-0076 — MERGE … RETURNING ctid is NULL** \(filed 2026\-12\-16 by M0149\-0001h1a84; wrong results; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a84
+  - `merge into mt using \(values \(1\),\(2\)\) s\(k\) on mt\.k = s\.k when matched then update set v = 9 when not matched then insert values \(s\.k, 0\) returning merge\_action\(\), mt\.ctid` returns NULL ctids on goopg; PG 18\.3 returns `\(0,2\)` and `\(0,3\)`\.
+  - First step: mergeOp\.collectReturningRow — evaluate over returningSlot \(operators\_storage\.go\) with the TID of the tuple each action wrote \(the INSERT ptr, the UPDATE helper's newPtr, the DELETE target's location\)\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

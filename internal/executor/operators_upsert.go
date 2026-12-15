@@ -105,6 +105,10 @@ type upsertOp struct {
 	// indexed column changed. Both are reset per source row. M0100-0006b.
 	specIndexKeys    map[uint32][]byte
 	specInsertedLeaf Row
+	// retTID is the TID RETURNING's `ctid` reads: the tuple this row's
+	// insert or ON CONFLICT DO UPDATE just wrote. M0149-0001h1a84.
+	retTID    storage.ItemPointer
+	hasRetTID bool
 }
 
 // RowsAffected satisfies executor.RowCounter — for UPSERT, the
@@ -131,9 +135,11 @@ func (o *upsertOp) appendUpsertRetRow(row Row) {
 	if len(o.plan.Returning) == 0 {
 		return
 	}
+	slot := returningSlot(row, o.retTID, o.hasRetTID)
+	o.hasRetTID = false
 	retRow := make(Row, len(o.plan.Returning))
 	for i, expr := range o.plan.Returning {
-		v, _ := evalExpr(expr, row, o.ctx)
+		v, _ := evalExprSlot(expr, slot, o.ctx)
 		retRow[i] = v
 	}
 	o.retRows = append(o.retRows, retRow)
@@ -1171,6 +1177,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	if err != nil {
 		return none, nil, err
 	}
+	o.retTID, o.hasRetTID = ptr, true
 	o.trackWrittenPtr(ptr)
 	// Insert the arbiter btree entry using the pre-computed Phase B key so the
 	// expression is not re-evaluated (avoiding extra NOTICEs for plain INSERT).
@@ -1351,6 +1358,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	if err != nil {
 		return err
 	}
+	o.retTID, o.hasRetTID = newPtr, true
 	// Link the old tuple to the new version via t_ctid so a concurrent locker
 	// (e.g. FOR KEY SHARE on a key-UPDATE conflict) that waits on the old
 	// tuple's xmax can follow the ctid chain to the live successor instead of

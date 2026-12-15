@@ -2710,6 +2710,11 @@ type insertOp struct {
 	// after all inserts are applied (M0100-0005).
 	retRows []Row
 	retIdx  int
+	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
+	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
+	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
+	retTID    storage.ItemPointer
+	hasRetTID bool
 }
 
 // RowsAffected satisfies executor.RowCounter.
@@ -2726,6 +2731,17 @@ func (o *insertOp) Schema() optimizer.Schema {
 	return nil
 }
 
+// returningSlot is the slot RETURNING expressions evaluate over: the row,
+// plus the tuple's TID for `ctid` when the caller knows it — PG's RETURNING
+// projects from the slot the table AM filled, whose tts_tid is the new
+// (INSERT/UPDATE) or deleted (DELETE) tuple. M0149-0001h1a84.
+func returningSlot(row Row, tid storage.ItemPointer, hasTID bool) SlotView {
+	if !hasTID {
+		return rowSlotView(row)
+	}
+	return &MaterializedSlot{row: row, ctidBlock: uint32(tid.Block), ctidOff: tid.Offset, hasCTID: true}
+}
+
 // appendInsertRetRow evaluates the plan's RETURNING expressions against
 // the just-inserted row (parent column order) and appends the result to
 // o.retRows. No-op when RETURNING is absent. M0100-0005.
@@ -2733,9 +2749,11 @@ func (o *insertOp) appendInsertRetRow(row Row) {
 	if len(o.plan.Returning) == 0 {
 		return
 	}
+	slot := returningSlot(row, o.retTID, o.hasRetTID)
+	o.hasRetTID = false
 	retRow := make(Row, len(o.plan.Returning))
 	for i, expr := range o.plan.Returning {
-		v, _ := evalExpr(expr, row, o.ctx)
+		v, _ := evalExprSlot(expr, slot, o.ctx)
 		retRow[i] = v
 	}
 	o.retRows = append(o.retRows, retRow)
@@ -3416,6 +3434,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			if werr != nil {
 				return nil, werr
 			}
+			o.retTID, o.hasRetTID = ptr, true
 			// M0104-0007 / M0118-0001: SSI write-path hook on the newly
 			// inserted tuple's (block, slot). Conflict-in installs an rw-edge
 			// against any SERIALIZABLE reader that holds a covering predicate
@@ -3467,6 +3486,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		if werr != nil {
 			return nil, werr
 		}
+		o.retTID, o.hasRetTID = ptr, true
 		// M0104-0007 / M0118-0001: SSI write-path hook for the non-partitioned
 		// insert path; aborts in place (40001) on a committed-pivot structure.
 		if serr := ssiRecordTupleInsert(o.ctx, targetRel, ptr.Block); serr != nil {
@@ -4940,6 +4960,21 @@ func tryApplyHOTUpdate(
 	oldSlot uint16,
 	newRow Row,
 ) (bool, error) {
+	return tryApplyHOTUpdateOut(ctx, rel, cols, blk, oldSlot, newRow, nil)
+}
+
+// tryApplyHOTUpdateOut is tryApplyHOTUpdate reporting the new tuple's line
+// pointer in *outSlot (when non-nil) — the TID RETURNING's `ctid` reads for
+// a HOT update (same block). M0149-0001h1a84.
+func tryApplyHOTUpdateOut(
+	ctx *Context,
+	rel storage.RelFileNode,
+	cols []catalog.Column,
+	blk storage.BlockNumber,
+	oldSlot uint16,
+	newRow Row,
+	outSlot *uint16,
+) (bool, error) {
 	// M0093: materialise the transaction's XID BEFORE the
 	// isConcurrentlyUpdated race check (line 646). Calling it
 	// after would feed XID=0 into the check, letting a foreign
@@ -5087,6 +5122,9 @@ func tryApplyHOTUpdate(
 		}
 		return false, addErr
 	}
+	if outSlot != nil {
+		*outSlot = newSlot
+	}
 
 	// Stamp the old tuple's xmax + HOT chain link. If the old tuple already
 	// carries a pre-existing non-conflicting foreign locker (a lock-only xmax,
@@ -5204,6 +5242,11 @@ type updateOp struct {
 	// after all updates are applied (M0100-0005).
 	retRows []Row
 	retIdx  int
+	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
+	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
+	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
+	retTID    storage.ItemPointer
+	hasRetTID bool
 }
 
 // RowsAffected satisfies executor.RowCounter.
@@ -5300,9 +5343,11 @@ func (o *updateOp) appendUpdateRetRowWithFrom(newRow Row, fromPortion Row) {
 		evalRow = append(evalRow, newRow...)
 		evalRow = append(evalRow, fromPortion...)
 	}
+	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
+	o.hasRetTID = false
 	retRow := make(Row, len(o.plan.Returning))
 	for i, expr := range o.plan.Returning {
-		v, _ := evalExpr(expr, evalRow, o.ctx)
+		v, _ := evalExprSlot(expr, slot, o.ctx)
 		retRow[i] = v
 	}
 	o.retRows = append(o.retRows, retRow)
@@ -5724,9 +5769,13 @@ func (o *updateOp) updateViaIndex(rel storage.RelFileNode, cols []catalog.Column
 		used := false
 		if hotEligible {
 			var err error
-			used, err = tryApplyHOTUpdate(o.ctx, rel, cols, pu.blk, pu.slot, pu.newRow)
+			var hotSlot uint16
+			used, err = tryApplyHOTUpdateOut(o.ctx, rel, cols, pu.blk, pu.slot, pu.newRow, &hotSlot)
 			if err != nil {
 				return nil, err
+			}
+			if used {
+				o.retTID, o.hasRetTID = storage.ItemPointer{Block: pu.blk, Offset: hotSlot}, true
 			}
 		}
 		epqSkip := false
@@ -6075,6 +6124,7 @@ func (o *updateOp) updateViaIndex(rel storage.RelFileNode, cols []catalog.Column
 				if werr != nil {
 					return nil, werr
 				}
+				o.retTID, o.hasRetTID = newPtr, true
 				// Maintain unique/PK btree entries for the new row version.
 				if destPartIdx != nil {
 					if err := maintainUniqueIndexesForInsert(o.ctx, destPartIdx, targetWriteCols, pu.newRow, newPtr); err != nil {
@@ -6729,9 +6779,13 @@ func (o *updateOp) next() (TupleSlot, error) {
 		used := false
 		if hotEligibleSeq && puRel == rel {
 			var err error
-			used, err = tryApplyHOTUpdate(o.ctx, rel, cols, pu.blk, pu.slot, pu.newRow)
+			var hotSlot uint16
+			used, err = tryApplyHOTUpdateOut(o.ctx, rel, cols, pu.blk, pu.slot, pu.newRow, &hotSlot)
 			if err != nil {
 				return nil, err
+			}
+			if used {
+				o.retTID, o.hasRetTID = storage.ItemPointer{Block: pu.blk, Offset: hotSlot}, true
 			}
 		}
 		epqSkipSeq := false
@@ -7038,6 +7092,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 				if werr != nil {
 					return nil, werr
 				}
+				o.retTID, o.hasRetTID = newPtr, true
 				if destPart != nil {
 					if err := maintainUniqueIndexesForInsert(o.ctx, destPart, targetWriteCols, pu.newRow, newPtr); err != nil {
 						return nil, err
@@ -7115,6 +7170,11 @@ type deleteOp struct {
 	idxScan      *optimizer.IndexScan
 	retRows      []Row
 	retIdx       int
+	// retTID is the TID RETURNING's `ctid` reads: the tuple just written
+	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
+	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
+	retTID    storage.ItemPointer
+	hasRetTID bool
 }
 
 // RowsAffected satisfies executor.RowCounter.
@@ -7245,9 +7305,11 @@ func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) {
 		evalRow = append(evalRow, oldRow...)
 		evalRow = append(evalRow, usingPortion...)
 	}
+	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
+	o.hasRetTID = false
 	retRow := make(Row, len(o.plan.Returning))
 	for i, expr := range o.plan.Returning {
-		v, _ := evalExpr(expr, evalRow, o.ctx)
+		v, _ := evalExprSlot(expr, slot, o.ctx)
 		retRow[i] = v
 	}
 	o.retRows = append(o.retRows, retRow)
@@ -7719,6 +7781,7 @@ func (o *deleteOp) next() (TupleSlot, error) {
 				}
 			}
 			// Use parent-aligned retRow for RETURNING when available (inheritance children). M0097-0078.
+			o.retTID, o.hasRetTID = storage.ItemPointer{Block: v.blk, Offset: v.slot}, true
 			if v.retRow != nil {
 				o.appendDeleteRetRow(v.retRow)
 			} else {
@@ -8079,9 +8142,13 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		}
 		if hotEligible && puSrcRel == rel && puRel == rel {
 			var err error
-			used, err = tryApplyHOTUpdate(o.ctx, rel, tgtCols, pu.blk, pu.slot, pu.newRow)
+			var hotSlot uint16
+			used, err = tryApplyHOTUpdateOut(o.ctx, rel, tgtCols, pu.blk, pu.slot, pu.newRow, &hotSlot)
 			if err != nil {
 				return nil, err
+			}
+			if used {
+				o.retTID, o.hasRetTID = storage.ItemPointer{Block: pu.blk, Offset: hotSlot}, true
 			}
 		}
 		if !used {
@@ -8272,6 +8339,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 			if werr != nil {
 				return nil, werr
 			}
+			o.retTID, o.hasRetTID = newPtr, true
 			if isCrossPartMove {
 				if cerr := stampOldCtid(o.ctx, puSrcRel, pu.blk, pu.slot, newPtr); cerr != nil {
 					return nil, cerr
@@ -8660,6 +8728,7 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 		if v.retOldRow != nil {
 			delRetRow = v.retOldRow
 		}
+		o.retTID, o.hasRetTID = storage.ItemPointer{Block: v.blk, Offset: v.slot}, true
 		o.appendDeleteRetRowWithUsing(delRetRow, v.usingPortion)
 		o.rowsAffected++
 	}
