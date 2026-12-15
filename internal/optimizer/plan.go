@@ -408,6 +408,11 @@ type SubqueryExpr struct {
 	ParamInitPlan bool
 	// OuterRowPad: see ExistsExpr.OuterRowPad (M0146-0130).
 	OuterRowPad int
+	// RowCompare marks the right operand of `(a, b) OP (SELECT x, y …)`,
+	// PG's ROWCOMPARE_SUBLINK (transformAExprOp, parse_expr.c): its one
+	// row is compared column by column with the row constructor on the
+	// left, so it yields a row, never a scalar value (P0-E16).
+	RowCompare bool
 }
 
 // ArraySubqueryExpr represents ARRAY(SELECT ...) — collects all rows of the

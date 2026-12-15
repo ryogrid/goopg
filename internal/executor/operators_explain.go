@@ -5640,6 +5640,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			}
 			return "(" + strings.Join(parts, " "+x.Op.String()+" ") + ")"
 		}
+		if s, ok := formatRowCompareSublink(x, reg, qualify); ok {
+			return s
+		}
 		if s, ok := formatLikeOpExpr(x, reg, qualify); ok {
 			return s
 		}

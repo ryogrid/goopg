@@ -914,7 +914,10 @@ func addPartialSeqScanPath(rel *RelOptInfo, cp costParams, relPages int64, relTu
 // worker launch (prepareWorkerInitPlans) evaluates exactly the sublinks
 // this predicate admits, so the two sides cannot disagree.
 func InitPlanEvaluatedByLeader(sq *SubqueryExpr) bool {
-	if sq == nil || sq.Plan == nil || !sq.IsNonCorrelated || sq.ParamInitPlan ||
+	// A ROWCOMPARE sublink yields a row, which the leader's initplan
+	// hand-off (one Datum per sublink) cannot carry; it stays
+	// parallel-restricted (P0-E16).
+	if sq == nil || sq.Plan == nil || !sq.IsNonCorrelated || sq.ParamInitPlan || sq.RowCompare ||
 		len(sq.ParParam) > 0 || len(sq.Args) > 0 || planHasOuterRef(sq.Plan) {
 		return false
 	}

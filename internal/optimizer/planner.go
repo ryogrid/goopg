@@ -11229,6 +11229,12 @@ func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, erro
 		if err != nil {
 			return nil, err
 		}
+		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
+			return nil, err
+		} else if ok {
+			// No operand coercion: the row is compared element by element.
+			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
+		}
 		if fc, ok := bitStringOpCall(x.Pos(), x.Op, l, r); ok {
 			return fc, nil
 		}
@@ -11460,6 +11466,12 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		r, err := resolveExprAfterWindow(x.Right, win)
 		if err != nil {
 			return nil, err
+		}
+		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
+			return nil, err
+		} else if ok {
+			// No operand coercion: the row is compared element by element.
+			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
 		}
 		if fc, ok := bitStringOpCall(x.Pos(), x.Op, l, r); ok {
 			return fc, nil
@@ -19862,6 +19874,12 @@ func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		r, err := resolveExpr(x.Right, ctx)
 		if err != nil {
 			return nil, err
+		}
+		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
+			return nil, err
+		} else if ok {
+			// No operand coercion: the row is compared element by element.
+			return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: l, Right: r}, nil
 		}
 		// For comparisons involving a `name` type, coerce the non-name side
 		// to "name" so the executor truncates it to 63 chars (NAMEDATALEN-1),

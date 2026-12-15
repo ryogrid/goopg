@@ -1475,7 +1475,7 @@ heuristic stays live.)
     - Movement: none on regress \(22 cases against a HEAD binary\); TPC\-H arm values identical, sf025 PASS\.
     - Test: TestPort\_ComputedKeyOverBorrowedScan \(PG 18\.3 arm; serial, serial without hash nodes, parallel; fails on HEAD\)\.
 
-- [ ] **P0\-E16 — a row comparison against a multi\-column subquery errors instead of comparing**
+- [x] **P0\-E16 — a row comparison against a multi\-column subquery errors instead of comparing**
   \(filed 2026\-10\-29 by the loop, M0122\-0021 residual 2 probe; S2 — a valid query fails where PG returns rows\)\.
   Kind: impl
   Parent: none
@@ -1491,6 +1491,10 @@ heuristic stays live.)
     `scalar subquery returned` site, internal/executor/expr\.go evalSubquery\) and route it to
     evalRowFuncCallVsSubqueryExpr; then fix the `ROW\(\)` form's parameter binding\.
   - Expected instrument: Movement: none — correctness fix — no plan instrument \(PG's rows for the three repros\)\.
+  - 2026\-12\-16 \(done\): the planner marks `\(a, b\) OP \(SELECT x, y …\)` as PG's ROWCOMPARE sublink \(SubqueryExpr\.RowCompare, width checked: "subquery has too many/few columns"\) before operand coercion; the executor reads its one row with evalSubquery's PARAM\_EXEC binding and cache and compares element\-wise for all six operators; EXPLAIN prints the per\-element test over `\(SubPlan N\)\.colI`\. Design: docs/design/0100\-0149/p0\-e16\-row\-compare\-sublink\.md\.
+    - Movement: regress subselect 839→824 \(after test\_setup and create\_index\); 10 other cases unchanged against a HEAD build; TPC\-H arm values identical, sf025 PASS, fire set 99/99 no change\.
+    - Test: TestPort\_RowCompareSublink \(PG 18\.3 arm; fails on HEAD\)\.
+    - Filed: M0150\-0080 \(a row constructor in HAVING is rejected\)\.
 
 - [x] **P0\-E17 — recovery\.signal promotion wrote over WAL restored from the archive**
   \(found and fixed 2026\-10\-29 by the loop inside M0122\-0013, whose ledgered residual it was; S2 — data loss\)\.
@@ -20199,6 +20203,13 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0150\-0001
   - In a database made by CREATE DATABASE, `select 'chi'::regclass` and `tableoid::regclass` print the bare OID \(16449\) on goopg; PG 18\.3 prints the relation name\. Input works \(`'lp\_d'::regclass::oid` resolves\); only regclassout misses the table\.
   - First step: regclass output's OID→name lookup — it searches the default database's tables; pass the session database \(catalog\.NamespaceDBOid\(ctx\.CurrentDatabaseOid\)\)\.
+
+- [ ] **M0150-0080 — a row constructor in HAVING is rejected** \(filed 2026\-12\-16 by P0\-E16; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E16
+  - `SELECT pad FROM mo GROUP BY pad HAVING \(pad, 1\) = \(2, 1\)` fails with `unsupported expression \*parser\.RowExpr` \(the same with `count\(\*\)` in the row, or a sub\-SELECT on the right\); PG 18\.3 returns the group\.
+  - First step: resolveExprAfterAggregate \(internal/optimizer/planner\.go\) has no RowExpr arm; resolve each element through it, as resolveExpr's RowExpr arm does\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

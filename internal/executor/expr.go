@@ -1176,6 +1176,12 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				return evalRowToRowComparison(x.Op, lElems, rElems, slot, ctx)
 			}
 		}
+		// (a, b) OP (SELECT x, y …): PG's ROWCOMPARE_SUBLINK. P0-E16.
+		if sq, ok := x.Right.(*optimizer.SubqueryExpr); ok && sq.RowCompare {
+			if lElems, ok := rowCtorElems(x.Left); ok {
+				return evalRowCompareSublink(x.Op, lElems, sq, slot, ctx)
+			}
+		}
 		// Special case: row-constructor comparison with multi-column scalar subquery.
 		// ROW(a, b) = (SELECT x, y FROM ...) → element-wise comparison.
 		// ROW(a,b) is planned as FuncCall{Name:"row",...} not RowExpr. M0097-0020.
