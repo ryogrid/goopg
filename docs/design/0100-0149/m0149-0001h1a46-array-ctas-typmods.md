@@ -1,6 +1,6 @@
 # Array element typmods and CREATE TABLE AS column typmods (M0149-0001h1a46)
 
-Status: done 2026-12-16.
+Status: done 2026-12-16 (task closed in fix_plan by the follow-up commit).
 
 ## Problem
 

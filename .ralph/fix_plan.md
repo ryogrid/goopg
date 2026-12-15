@@ -18602,7 +18602,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - `select x, pg_typeof(x), y, pg_typeof(y) from polyf(11, array[1, 2], 42, 34.5)`, where polyf has polymorphic
     OUT parameters, sometimes fails. Four isolated runs of polymorphism on HEAD gave 683, 683, 683 and 677.
   - Resume: reproduce in a loop and look for map iteration in the resolution of a function's OUT columns.
-- [ ] **M0149-0001h1a46 — WRONG RESULTS: array elements and CREATE TABLE AS columns ignore their typmod** (filed 2026-11-18 by M0149-0001h1a39; S2)
+- [x] **M0149-0001h1a46 — WRONG RESULTS: array elements and CREATE TABLE AS columns ignore their typmod** (filed 2026-11-18 by M0149-0001h1a39; S2)
   Kind: impl
   Parent: M0149-0001h1a
   - `create table t(a varchar(5)[]); insert into t values ('{123456}')` succeeds; PG raises value too long. A
@@ -18612,6 +18612,10 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Resume: encodeArrayValuePGCtx for element typmods; execCreateTableAs for the column Args.
   > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a46: declared lengths are not enforced for arrays and CREATE TABLE AS
   > Over\-long values are stored. Found while testing domain typmods.
+  - 2026\-12\-16 \(done\): the array codec applies the column's element typmod to every element \(applyArrayElemTypmod: varchar\(n\)/char\(n\) length check and padding, numeric\(p,s\) rounding and overflow\), so INSERT, UPDATE, COPY and a domain\-array column all reject or round as PG's array\_in does; the per\-column coercion stage re\-renders a one\-dimensional array literal first \(coerceArrayTextTypmod\) so the RETURNING row shows the stored elements\. CREATE TABLE AS keeps each column's typmod and array flag \(ctasColumnTypmod\); a char\(n\) column no longer turns into the one\-byte "char"\. Design: docs/design/0100\-0149/m0149\-0001h1a46\-array\-ctas\-typmods\.md\.
+    - Movement: regress arrays 749→748 \(inventory updated\); 20 cases against a HEAD binary, no other change\.
+    - Test: TestPort\_ArrayElementAndCTASTypmods \(PG 18\.3 arm; 13 checks fail on HEAD\)\.
+    - Still differs: CREATE TABLE AS loses timestamp\(p\) / timestamptz\(p\) precision and interval range qualifiers \(M0150\-0071\); a cast to `varchar\(5\)\[\]` is a syntax error \(M0150\-0066\); the domain\-array error has no LINE position and the COPY element error no CONTEXT line \(ledger\)\.
 - [ ] **M0149-0001h1a47 — remaining domain differences from PG 18.3** (filed 2026-11-18 by M0149-0001h1a39)
   Kind: impl
   Parent: M0149-0001h1a
@@ -20079,6 +20083,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - `pg\_typeof\('\{a,b\}'::char\[\]\)` and `cast\('\{a\}' as char\[\]\)` are `"char"\[\]` on goopg; PG 18\.3 says `character\[\]`\. `'\{a\}'::bpchar\[\]` types as `text`\. `'\{ab,c\}'::char\(2\)\[\]` is a goopg syntax error at `\]`; PG returns `\{ab,"c "\}`\. Same on HEAD\.
   - The parser now gives `char\[\]` its implicit length \(typmod 1\) like the scalar form; the planner's cast arm keeps TargetType `char\[\]`, which typeOIDFor maps to OID 1002\. Renaming it `bpchar\[\]` does not work: nothing downstream knows that name\.
   - First step: give the cast path the column path's representation \(element name \+ IsArray \+ typmod\) so `char` with a typmod maps to bpchar\[\] \(1014\), and let cast\_target take `\( ICONST \) opt\_array\_tail`\.
+  - 2026\-12\-16 \(M0149\-0001h1a46\): `array\['1234'\]::varchar\(5\)\[\]` is the same syntax error — any typmod followed by `\[\]` in a cast\.
 - [ ] **M0150-0067 — format\_type\(bpchar, \-1\) prints character** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong output; nearby, not worked\)
   Kind: impl
   Parent: none
@@ -20103,6 +20108,13 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149\-0001h1a43
   - `explain \(verbose, costs off\) select ts \+ interval '1 s', ts \+ '2 s'::interval from t` prints `Output: \(ts \+ ''::interval\), \(ts \+ '2 s'\)` on goopg; PG 18\.3 prints `\(ts \+ '00:00:01'::interval\), \(ts \+ '00:00:02'::interval\)` — the Const's interval\_out text with its type\.
   - First step: the EXPLAIN deparser's IntervalLit and TypedStringLit\(interval\) arms: render interval\_out of the value and the `::interval` suffix\.
+- [ ] **M0150-0071 — CREATE TABLE AS loses timestamp precision and interval range qualifiers** \(filed 2026\-12\-16 by M0149\-0001h1a46; wrong type; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a46
+  - `create table c2 as select \* from src` with src columns `timestamp\(2\)`, `timestamptz\(1\)`, `interval hour` gives `timestamp without time zone`, `timestamp with time zone`, `interval` on goopg; PG 18\.3 keeps `timestamp\(2\) without time zone`, `timestamp\(1\) with time zone`, `interval hour`\. `'1 h'::interval minute` as a CTAS column is `interval` too \(PG `interval minute`\)\.
+  - The planner's output SchemaColumn for those columns carries no Args, so execCreateTableAs \(which now copies Args\) has none to copy; an interval cast's typmod packs its range differently from a column's \(parser castType\.ivCol\), so ctasColumnTypmod drops interval Args on purpose\.
+  - First step: carry the scan column's Args into the planner output schema for time types, and translate an interval cast typmod into the column packing\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
