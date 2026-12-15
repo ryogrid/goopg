@@ -12457,6 +12457,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NewStringDatum(txt), nil
 		}
 		def := view.ViewDef
+		if viewDefIsNodeTree(def) {
+			// A restored canonical rule the deparser could not print: never
+			// hand back the node tree as if it were the query text
+			// (M0149-0001h1a81b).
+			return NullDatum, nil
+		}
 		// A `CREATE VIEW v (c1, c2, …) AS …` explicit column list renames the
 		// view's output columns. PG's pg_get_viewdef bakes those names into the
 		// SELECT as `expr AS cN`; goopg captures the body verbatim (no deparser),

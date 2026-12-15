@@ -18705,7 +18705,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     - Movement: regress interval 570→259 \(inventory updated\); 10 other date/time cases unchanged against a HEAD binary\.
     - Test: TestPort\_IntervalInputOverflow \(PG 18\.3 arm; 22 checks fail on HEAD\); TestIntervalCastFromStringInvalidSyntax now expects 22015 for `1\-12`, `1\-13`, `1\-\-2` \(PG 18\.3 measured\)\.
     - Still differs: make\_interval does not exist \(M0150\-0074\)\.
-- [ ] **M0149-0001h1a81b — WRONG RESULTS: pg\_get\_viewdef returns the rule's node tree after a restart** (filed 2026-11-23 by M0149-0001h1a81a; S2)
+- [x] **M0149-0001h1a81b — WRONG RESULTS: pg\_get\_viewdef returns the rule's node tree after a restart** (filed 2026-11-23 by M0149-0001h1a81a; S2)
   Kind: impl
   Parent: M0149-0001h1a
   - Steps: `create view v as select t + 1 as m from tz3`, restart the server, then `select pg_get_viewdef('v')`. It returns
@@ -18716,6 +18716,10 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   > \#\# ESCALATION 2026\-11\-23 \(S2\) — M0149\-0001h1a81b: pg\_get\_viewdef returns a node tree after restart
   > Every view's definition is unreadable through pg\_get\_viewdef \(and pg\_dump\) after a server restart. Found while
   > checking that h1a81a's literal binding persists. HEAD behaves the same.
+  - 2026\-12\-16 \(done\): after a restart ViewDef holds pg\_rewrite\.ev\_action, and for a canonical rule that is the node tree; the reload already rebuilds view\.View from it \(nodes\.RebuildViewQuery\)\. The view deparser now takes a node\-tree ViewDef's SELECT from that rebuilt AST \(viewDefSelect\), and pg\_get\_viewdef never returns a node tree as text\. Output before and after a restart is identical\. Design: docs/design/0100\-0149/m0149\-0001h1a81b\-viewdef\-after\-restart\.md\.
+    - Movement: none on regress \(the runner never restarts; the change fires only on a node\-tree ViewDef\)\.
+    - Test: TestPort\_ViewdefSurvivesRestart \(PG 18\.3 arm \+ restart; fails on HEAD\)\.
+    - Still differs: views outside the deparser subset \(`select \*`, string literals, an int literal against numeric\) print captured text, before and after a restart \(M0134\-0169a, M0148\-0001g1\); pg\_views and information\_schema\.views do not exist \(M0150\-0075\)\.
 - [ ] **M0149-0001h1a84 — WRONG RESULTS: RETURNING ctid is NULL and RETURNING xmin is rejected** (filed 2026-11-19 by M0149-0001h1a71; S2)
   Kind: impl
   Parent: M0149-0001h1a
@@ -20146,6 +20150,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149\-0001h1a79a
   - `select make\_interval\(1, 2\)`, `make\_interval\(days => 3\)` and `make\_interval\(\)` raise `function make\_interval does not exist` on goopg; PG 18\.3 builds the interval \(make\_interval\(years, months, weeks, days, hours, mins, secs\), all defaulted, timestamp\.c make\_interval\) and raises 22008 on overflow \(interval\.sql's overflow block calls it four times\)\.
   - First step: register the builtin with its seven defaulted parameters and implement it with the itmAccum overflow checks \(internal/parser/interval\_accum\.go\) plus make\_interval's own int64/float8 secs handling\.
+- [ ] **M0150-0075 — pg\_views and information\_schema\.views do not exist** \(filed 2026\-12\-16 by M0149\-0001h1a81b; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a81b
+  - `select \* from pg\_catalog\.pg\_views` and `select \* from information\_schema\.views` raise 42P01 on goopg; PG 18\.3 lists every view with its pg\_get\_viewdef definition \(system\_views\.sql\)\. Noted earlier as ledgered in M0149's pg\_rules work, without a task\.
+  - First step: add pg\_views as a system view over pg\_class relkind 'v' with pg\_get\_viewdef\(c\.oid\), and information\_schema\.views per information\_schema\.sql\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

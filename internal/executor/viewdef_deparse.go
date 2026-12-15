@@ -64,11 +64,7 @@ func deparseViewDef(view *catalog.Table, cat *catalog.InMemory, visible func(sch
 	if view == nil || view.ViewDef == "" || cat == nil {
 		return "", false
 	}
-	stmts, err := parser.Parse(view.ViewDef)
-	if err != nil || len(stmts) != 1 {
-		return "", false
-	}
-	sel, ok := stmts[0].(*parser.SelectStmt)
+	sel, ok := viewDefSelect(view)
 	if !ok {
 		return "", false
 	}
@@ -83,6 +79,27 @@ func deparseViewDef(view *catalog.Table, cat *catalog.InMemory, visible func(sch
 	}
 	return string(d.buf) + ";", true
 }
+
+// viewDefSelect is the view's defining SELECT. ViewDef is the captured SQL
+// text until a restart; the catalog reload then stores pg_rewrite.ev_action
+// there, which for a canonical rule is the node tree `({QUERY ...})` and not
+// SQL. The reload also rebuilds view.View from that tree
+// (nodes.RebuildViewQuery), so a node-tree ViewDef deparses from the rebuilt
+// AST instead of being parsed. M0149-0001h1a81b.
+func viewDefSelect(view *catalog.Table) (*parser.SelectStmt, bool) {
+	if viewDefIsNodeTree(view.ViewDef) {
+		return view.View, view.View != nil
+	}
+	stmts, err := parser.Parse(view.ViewDef)
+	if err != nil || len(stmts) != 1 {
+		return nil, false
+	}
+	sel, ok := stmts[0].(*parser.SelectStmt)
+	return sel, ok
+}
+
+// viewDefIsNodeTree reports a ViewDef holding a canonical rule action.
+func viewDefIsNodeTree(def string) bool { return strings.HasPrefix(def, "({") }
 
 func (d *viewDeparser) fail() { d.ok = false }
 
