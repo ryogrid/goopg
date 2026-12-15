@@ -1801,7 +1801,7 @@ heuristic stays live.)
   - Suggested first step: the M0146\-0224 pushed\-down qual path \(joinrel.pricedPushedDown / s.pushedDown\) and
     the createPlan layout of the outer join that carries it; compare with the same query minus the WHERE clause\.
 
-- [ ] **P0\-E29 — `(A LEFT JOIN B) FULL JOIN C … WHERE coalesce(a, 0) …` returns B columns that do not exist in B**
+- [x] **P0\-E29 — `(A LEFT JOIN B) FULL JOIN C … WHERE coalesce(a, 0) …` returns B columns that do not exist in B**
   \(filed 2026\-11\-15 by the loop, found while probing M0148\-0001c3a9 slice 5; S2 — wrong results\)\.
   Kind: impl
   Parent: none
@@ -1818,6 +1818,9 @@ heuristic stays live.)
   - Suggested first step: EXPLAIN \(VERBOSE\) the query and check the FULL JOIN's output mapping of the nested left
     join's nullable side — it looks like a column\-position mix\-up between t1 and t2 above the left join
     \(the WHERE clause over the FULL JOIN is not strict for t1, so reduce\_outer\_joins keeps both joins\)\.
+  - 2026\-12\-15 \(done\): the cause was not the FULL JOIN but every parenthesized join followed by another join: groupedJoinSourceBindings matched inner columns by SourceTableIdx, which a derived leaf publishes as 0, so every inner table mapped at offset 0 and t2\.a read t1\.a\. positionalGroupedJoinOffsets now maps them by FROM order\. Design: docs/design/0100\-0149/p0\-e29\-parenthesized\-join\-columns\.md\.
+    - Movement: regress partition\_join 1871→1779, join 2769→2726 \(against a HEAD binary; 13 cases, no other change\); fire set 99/99, no plan changed\.
+    - Test: TestPort\_ParenthesizedJoinColumns \(PG 18\.3 arm; fails on HEAD\)\. Nearby: M0150\-0062, M0150\-0063\.
 
 - [x] **P0\-E28 — a whole\-row reference to the NULL\-extended side of an outer join is a row of NULLs, not NULL**
   \(filed 2026\-11\-15 by the loop, found while probing M0148\-0001c3a9 slice 5; S2 — wrong results\)\.
@@ -20019,6 +20022,20 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: P0\-E28
   - `order by wb` puts `\(,\)` before `\(1,z\)`; PG compares records field by field \(record\_cmp\) and orders a NULL field after a non\-NULL one, giving `\(1,z\)` first\.
   - First step: carry composite values as fields rather than their text for comparison \(or parse the record text back per field\) in compareDatum / the sort key path\.
+- [ ] **M0150-0062 — a USING or NATURAL join inside parentheses returns the wrong table's values** \(filed 2026\-12\-15 by P0\-E29; S2 — wrong results, reproduced; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E29
+  - > **ESCALATION 2026\-12\-15 \(S2, wrong results, reproduced\) — OWNER PLACEMENT NEEDED\.** Filed, not selected\.
+  - `select t1\.a, t2\.b, t3\.b from \(q1 t1 natural left join q2 t2\) left join q3 t3 on t3\.c = t1\.c` prints t1\.b in t2\.b; `\(q1 t1 join q2 t2 using \(c\)\) full join q3 t3 using \(c\)` returns other rows than PG\. Pre\-existing \(same output at a8b6daf17\)\.
+  - Cause: the parenthesized join becomes a synthetic `SELECT \*` subquery whose output merges the USING columns and drops the right side's copy, so t2\.c is not in it and the other columns shift; P0\-E29's positional map declines USING/NATURAL\.
+  - First step: map USING/NATURAL output the way `SELECT \*` builds it \(merged columns first, then each side's rest\), or keep the parenthesized join as a join item instead of a subquery \(PG's JoinExpr\)\.
+- [ ] **M0150-0063 — nested or right\-side parenthesized joins are rejected** \(filed 2026\-12\-15 by P0\-E29; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E29
+  - `\(\(q1 t1 left join q2 t2 on …\) left join q3 t3 on …\)` fails with `column "a" does not exist`; `q3 t3 right join \(q1 t1 left join q2 t2 on …\) on …` fails with `missing FROM\-clause entry for table "t1"`\. PG 18\.3 runs both\. Also `\(…\) as j\(a\) … j\.c` is accepted where PG raises `column reference "c" is ambiguous`\.
+  - First step: let groupedJoinSourceBindings recurse into a grouped join that is itself parenthesized, and expose the inner bindings when the group is the right side of a join \(planFromItem only does it for the Base\)\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

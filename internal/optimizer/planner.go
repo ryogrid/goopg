@@ -5054,7 +5054,42 @@ func groupedJoinSourceBindings(rv parser.RangeVar, cat catalog.Catalog, out Sche
 		}
 		bindings = append(bindings, b)
 	}
+	positionalGroupedJoinOffsets(bindings, item, out)
 	return bindings, true
+}
+
+// positionalGroupedJoinOffsets maps the columns of a parenthesized join's
+// tables by position when the synthetic subquery's output carries no source
+// tags. A derived leaf publishes its columns at SourceTableIdx 0 (M0146-0029),
+// so the SourceTableIdx match in groupedJoinSourceBindings finds nothing, and
+// every binding then fell back to offset 0: in `(t1 LEFT JOIN t2) JOIN t3`,
+// t2.a read t1.a. Without USING / NATURAL, `SELECT *` over the join emits each
+// table's columns in FROM order, so table k starts at the sum of the earlier
+// tables' widths. Applied only when no binding got any offset and the widths
+// add up to the output exactly. P0-E29.
+func positionalGroupedJoinOffsets(bindings []rangeBinding, item parser.FromExpr, out Schema) {
+	for _, j := range item.Joins {
+		if len(j.Using) > 0 || j.Natural {
+			return
+		}
+	}
+	total := 0
+	for _, b := range bindings {
+		if len(b.columnOffsets) > 0 {
+			return
+		}
+		total += len(b.table.Columns)
+	}
+	if total != len(out) {
+		return
+	}
+	at := 0
+	for i := range bindings {
+		for _, c := range bindings[i].table.Columns {
+			bindings[i].columnOffsets[strings.ToLower(c.Name)] = at
+			at++
+		}
+	}
 }
 
 func bindingColumnOffset(b rangeBinding, i int, name string) int {
