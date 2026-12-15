@@ -6360,6 +6360,44 @@ func planValuesSubquery(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16
 // under the session's settings, never the hard-wired defaults.
 // Never parent.settings / lateralCtx.settings — see
 // planSelectWithParent's wrong-scope note.
+// subqueryHasNoPartialPaths reports a FROM subquery whose final rel PG gives
+// no partial paths: one with ORDER BY, or with a LIMIT or OFFSET that
+// limit_needed counts. P0-E27.
+func subqueryHasNoPartialPaths(sel *parser.SelectStmt) bool {
+	if sel == nil {
+		return false
+	}
+	return len(sel.OrderBy) > 0 || parserLimitNeeded(sel.Limit, sel.Offset)
+}
+
+// parserLimitNeeded is limitNeeded on the parser's LIMIT / OFFSET: LIMIT
+// NULL (LIMIT ALL) and OFFSET 0 / NULL, through casts, plan no Limit.
+func parserLimitNeeded(lim, off parser.Expr) bool {
+	unwrap := func(e parser.Expr) parser.Expr {
+		for {
+			c, ok := e.(*parser.CastExpr)
+			if !ok {
+				return e
+			}
+			e = c.Operand
+		}
+	}
+	if lim != nil {
+		if _, isNull := unwrap(lim).(*parser.NullConst); !isNull {
+			return true
+		}
+	}
+	if off != nil {
+		v := unwrap(off)
+		if _, isNull := v.(*parser.NullConst); !isNull {
+			if c, isInt := v.(*parser.IntegerConst); !isInt || c.Value != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
 	// M0146-0015i: PG limits sibling FROM-item visibility to explicitly
 	// LATERAL items (and implicitly-lateral table functions); a non-LATERAL
@@ -6568,9 +6606,17 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 		// appendrel's binding.
 		recordAppendRelBinding(inner, sourceIdx, schema)
 	}
+	// P0-E27: a subquery with ORDER BY / LIMIT / OFFSET exposes no partial
+	// paths; its top node walls off every parallel split above it.
+	if !appendrelSubquery && subqueryHasNoPartialPaths(rv.Subquery) {
+		markPartialWall(inner)
+	}
 	if !appendrelSubquery && derivedSubqueryNeedsScan(rv.Subquery, inner) {
 		inner = &SubqueryScan{pos: rv.Pos(), Alias: rv.Alias, Child: inner, schema: schema, src: sourceIdx,
 			resjunk: selectHasResjunk(rv.Subquery)}
+		if partialWallAt(inner.(*SubqueryScan).Child) {
+			markPartialWall(inner)
+		}
 	} else if p, ok := inner.(*Project); ok {
 		// M0146-0029: the columns of a derived leaf "stay at 0" (above) —
 		// but an UNLABELLED leaf publishes its root's own schema, whose

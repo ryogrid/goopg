@@ -32,6 +32,39 @@ type InitPlanCharge struct {
 	// SS_attach_initplans hangs the level's initPlans there, where EXPLAIN
 	// prints them, not on the node whose expression reads them.
 	queryLevelTop bool
+	// partialWall marks the top node of a FROM subquery with ORDER BY,
+	// LIMIT or OFFSET. PG gives such a subquery's final rel no partial paths
+	// (grouping_planner copies partial paths into final_rel only from a
+	// current_rel that create_ordered_paths and the limit step leave without
+	// any, planner.c), so no parallel section above the subquery may
+	// partition its input: its order — which an enclosing array_agg or
+	// string_agg reads — or its LIMIT would be lost. drivingScan stops here.
+	// It sits on the subquery's own top node, which survives the trivial
+	// SubqueryScan strip. P0-E27.
+	partialWall bool
+}
+
+// isPartialWall reports the P0-E27 mark.
+func (c *InitPlanCharge) isPartialWall() bool { return c.partialWall }
+
+// setPartialWall sets the P0-E27 mark.
+func (c *InitPlanCharge) setPartialWall() { c.partialWall = true }
+
+// partialWallAt reports whether n is the top of a subquery that no parallel
+// section above may partition (InitPlanCharge.partialWall).
+func partialWallAt(n Node) bool {
+	w, ok := n.(interface{ isPartialWall() bool })
+	return ok && w.isPartialWall()
+}
+
+// markPartialWall sets the mark on n when its type carries one; it reports
+// whether it could.
+func markPartialWall(n Node) bool {
+	w, ok := n.(interface{ setPartialWall() })
+	if ok {
+		w.setPartialWall()
+	}
+	return ok
 }
 
 // InitPlanChargeCost is the cost of the initPlans this node runs.

@@ -1838,7 +1838,7 @@ heuristic stays live.)
     columns, evaluated above the join\) and make a NULL\-extended side yield NULL — evaluate it at the scan
     and let the join null\-extend the datum, as PG does\.
 
-- [ ] **P0\-E27 — an aggregate over an ORDER BY subquery is split into parallel partial aggregates, losing the order:
+- [x] **P0\-E27 — an aggregate over an ORDER BY subquery is split into parallel partial aggregates, losing the order:
   `array_agg` returns elements out of order** \(filed 2026\-11\-14 by the loop, found while chasing a regress
   arrays flake during M0148\-0001c3a12; S2 — wrong results\)\.
   Kind: impl
@@ -1862,6 +1862,10 @@ heuristic stays live.)
     the Gather Merge \+ Sort path. Then test with the repro and the regress arrays queries under forced parallelism.
   - Expected instrument: Movement: none — correctness fix — no plan instrument.
 
+  - 2026\-12\-15 \(done\): a FROM subquery with ORDER BY / LIMIT / OFFSET marks its top node a partial wall \(InitPlanCharge\.partialWall, set in planSubqueryRangeVar\); drivingScan stops there, so neither the upper\-rel split nor the post\-pass splits above it\. Repro plans and digests identical to PG\. Design: docs/design/0100\-0149/p0\-e27\-ordered\-subquery\-no\-partial\-paths\.md\.
+    - Movement: none — fire set 99/99 PLAN\-PARITY match, no plan changed; regress unchanged over 13 cases\.
+    - Test: TestPort\_OrderedSubqueryAggregateKeepsOrder \(PG 18\.3 arm; fails on HEAD\)\. Nearby: M0150\-0058\.
+    - Learned: the trivial SubqueryScan strip runs before the parallel post\-pass, so a flag on the SubqueryScan is lost; mark the subquery's own top node\.
 
 - [x] **`DROP TABLE IF EXISTS` of a missing relation routes through the TRUNCATE executor and creates 0\-byte relfilenode files** \(filed 2026\-10\-31 by the loop diagnosing AI\-20261031\-002109\-005\)
   Kind: impl
@@ -19988,6 +19992,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: P0\-E14
   - PG reports `CONTEXT:  PL/pgSQL function dtf\(\) line 2 at RAISE` after a RAISE EXCEPTION in a trigger; goopg sends no CONTEXT field for it\.
   - First step: carry the plpgsql error context out of executePLpgSQLTriggerBody as for plain function calls\.
+- [ ] **M0150-0058 — a parallel backward index scan errors: "backward index scan with a ScalarArrayOp, skip or parallel probe is not supported"** \(filed 2026\-12\-15 by P0\-E27; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E27
+  - Before P0\-E27, `select string\_agg\(ten::text, ','\) from \(select ten from tk order by unique1 desc\) ss` under forced parallel settings planned a Parallel Index Scan Backward and failed with that error; PG 18\.3 runs Parallel Index Scan Backward \(btree supports it\)\. P0\-E27 removes this shape; other plans may still choose it\.
+  - First step: find where the planner admits a backward index scan as a partial path \(drivingScan / plainIndexScanIsPartialCapable\) and either refuse it or implement the backward leaf\-block claim in the executor's parallel index scan\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
