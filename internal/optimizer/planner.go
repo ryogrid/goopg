@@ -4683,6 +4683,15 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 	leftBindings := []rangeBinding{leftBinding}
 	if item.Base.GroupedJoinUnaliased {
 		if grouped, ok := groupedJoinSourceBindings(item.Base, cat, leftNode.Output()); ok {
+			// The group's tables take source indexes of their own, starting
+			// at the leaf's, and later FROM items start after them: numbered
+			// 1..n they collided with the next item (t3 shared t2's index,
+			// and EXPLAIN printed t3's columns as t2's). P0-E30.
+			base := leftBinding.sourceIdx
+			for i := range grouped {
+				grouped[i].sourceIdx = base + int16(i)
+			}
+			*nextSourceIdx += int16(len(grouped) - 1)
 			leftBindings = grouped
 		}
 	}
@@ -5093,8 +5102,11 @@ func positionalGroupedJoinOffsets(bindings []rangeBinding, item parser.FromExpr,
 }
 
 func bindingColumnOffset(b rangeBinding, i int, name string) int {
+	// columnOffsets are positions within the parenthesized join's own
+	// output; the binding's offset places that output in the enclosing row,
+	// which is non-zero when the group is not the first FROM item. P0-E30.
 	if idx, ok := b.columnOffsets[strings.ToLower(name)]; ok {
-		return idx
+		return b.offset + idx
 	}
 	return b.offset + i
 }
@@ -20545,7 +20557,7 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 		types := make([]catalog.Type, len(b.table.Columns))
 		notNull := 0
 		for i, c := range b.table.Columns {
-			idx := b.offset + i
+			idx := bindingColumnOffset(b, i, c.Name)
 			if level == 0 {
 				elems[i] = &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}
 			} else {

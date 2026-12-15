@@ -1779,7 +1779,7 @@ heuristic stays live.)
     analyzer/planner expression for the key, bound to the parent's columns\), the same evaluator CHECK
     constraints use; keep evalPartitionKeyExpr only as a fallback\.
 
-- [ ] **P0\-E30 — `(A JOIN B) LEFT JOIN C … WHERE <qual on A>` returns A's columns in B's place**
+- [x] **P0\-E30 — `(A JOIN B) LEFT JOIN C … WHERE <qual on A>` returns A's columns in B's place**
   \(filed 2026\-11\-15 by the loop, found while probing M0148\-0001c3a9 slice 5; S2 — wrong results\)\.
   Kind: impl
   Parent: none
@@ -1800,6 +1800,10 @@ heuristic stays live.)
   - PG pushes `t1.b = 0` to t1's scan \(a restriction on the non\-nullable side is a base restriction\)\.
   - Suggested first step: the M0146\-0224 pushed\-down qual path \(joinrel.pricedPushedDown / s.pushedDown\) and
     the createPlan layout of the outer join that carries it; compare with the same query minus the WHERE clause\.
+  - 2026\-12\-16 \(done\): the filed values were already fixed by P0\-E29's positional map\. Two more defects of the same family: the group's tables were numbered 1\.\.n, so t3 shared t2's source index \(EXPLAIN printed t3's columns as t2's\); and mapped column positions ignored the group's own offset, so a group after another FROM item read the wrong cells\. Both fixed in planFromItem / bindingColumnOffset / resolveWholeRowAt\. Design: docs/design/0100\-0149/p0\-e30\-parenthesized\-join\-offsets\.md\.
+    - Movement: regress partition\_join 1779→1775 \(against a HEAD binary; 11 cases, no other change\); fire set 99/99, no plan changed\.
+    - Test: TestPort\_ParenthesizedJoinAfterOtherItems \(PG 18\.3 arm; fails on HEAD\)\.
+    - Still differs: the WHERE qual on t1 stays on the outer join instead of t1's scan \(plan only; ledger\)\.
 
 - [x] **P0\-E29 — `(A LEFT JOIN B) FULL JOIN C … WHERE coalesce(a, 0) …` returns B columns that do not exist in B**
   \(filed 2026\-11\-15 by the loop, found while probing M0148\-0001c3a9 slice 5; S2 — wrong results\)\.
