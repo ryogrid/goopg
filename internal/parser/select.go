@@ -2588,7 +2588,9 @@ func (p *parser) parseAnyTail(left Expr, pos int) (Expr, error) {
 // otherwise discards whether the type-name token was quoted, an explicit
 // (possibly synthesized) typmod is the only signal later stages have to
 // tell the two apart — so a bare, typmod-less `char` gets length 1
-// synthesized here, exactly as the column-type path already does.
+// synthesized here, exactly as the column-type path already does. A
+// schema-qualified name counts as quoted: only the bare keyword is bpchar
+// (M0149-0001h1a37).
 func synthesizeBareCharTypmod(quoted bool, name string, typmods []int64) []int64 {
 	if !quoted && len(typmods) == 0 && strings.EqualFold(name, "char") {
 		return []int64{1}
@@ -2651,7 +2653,7 @@ func (p *parser) parseCastTail(operand Expr) (Expr, error) {
 		}
 		p.advance()
 	}
-	typmods = synthesizeBareCharTypmod(firstTok.Kind == TokenQuotedIdent, name.Name, typmods)
+	typmods = synthesizeBareCharTypmod(firstTok.Kind == TokenQuotedIdent || name.Schema != "", name.Name, typmods)
 	if firstTok.Kind != TokenQuotedIdent && name.Schema == "" {
 		tn, tm, ferr := normalizeFloatTypeName(name.Name, typmods, firstTok.Pos)
 		if ferr != nil {
@@ -2769,7 +2771,7 @@ func (p *parser) parseCastFuncExpr(pos int) (Expr, error) {
 	if !p.acceptSymbol(")") {
 		return nil, p.errAtCur("expected ')' to close CAST()")
 	}
-	typmods = synthesizeBareCharTypmod(firstTok.Kind == TokenQuotedIdent, name.Name, typmods)
+	typmods = synthesizeBareCharTypmod(firstTok.Kind == TokenQuotedIdent || name.Schema != "", name.Name, typmods)
 	if firstTok.Kind != TokenQuotedIdent && name.Schema == "" {
 		tn, tm, ferr := normalizeFloatTypeName(name.Name, typmods, firstTok.Pos)
 		if ferr != nil {

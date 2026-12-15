@@ -47,7 +47,9 @@ func figureColnameInternal(e Expr) (string, int) {
 			// keyword CHAR is SystemTypeName("bpchar"). The grammar folds
 			// both into Name "char" and tells them apart only by the bare
 			// keyword's implicit length-1 typmod (typmodsFor).
-			if x.Type.Schema == "" && x.Type.Name == "char" && len(x.Typmods) == 0 {
+			// A qualified name is never the keyword (M0149-0001h1a37), and the
+			// label ignores an array tail (systemTypeColname).
+			if elem, _ := trimArrayTail(x.Type.Name); elem == "char" && (x.Type.Schema != "" || len(x.Typmods) == 0) {
 				return "char", 1
 			}
 			return systemTypeColname(x.Type), 1

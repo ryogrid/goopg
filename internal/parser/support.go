@@ -719,10 +719,38 @@ func (c castType) withArrays(n int) castType {
 // carries the bpchar length-1 typmod (ddl.go M0134-0070 note); everything
 // else passes the grammar's typmods through untouched.
 func typmodsFor(name string, given []int64, _ int) []int64 {
-	if name == "char" && len(given) == 0 {
+	// The array form `char[]` and the CHARACTER spelling are character(1) too:
+	// colTypeOf stamps both after splitting the array tail off, and a cast
+	// must agree (M0149-0001h1a37).
+	if elem, _ := trimArrayTail(name); (elem == "char" || elem == "character") && len(given) == 0 {
 		return []int64{1}
 	}
 	return given
+}
+
+// rejectOneByteCharTypmod raises PG's typenameTypeMod error for a type
+// modifier on the one-byte "char" type: the quoted name `"char"` or any
+// pg_catalog-qualified `char`, which name pg_type "char" (typmodin 0), not the
+// CHAR keyword's bpchar. goopg folds both into Name "char" and tells them
+// apart downstream only by a typmod, so a typmod here would silently turn the
+// column or cast into bpchar(n). PG reports TypeNameToString's spelling at the
+// type name (parse_type.c typenameTypeMod, ERRCODE_SYNTAX_ERROR).
+// M0149-0001h1a37.
+func rejectOneByteCharTypmod(l yyLexer, quoted bool, schema, name string, args []int64, pos int) {
+	if len(args) == 0 || (!quoted && schema == "") {
+		return
+	}
+	if schema != "" && !strings.EqualFold(schema, "pg_catalog") {
+		return
+	}
+	if elem, _ := trimArrayTail(name); elem != "char" {
+		return
+	}
+	shown := name
+	if schema != "" {
+		shown = schema + "." + name
+	}
+	raiseErr(l, &SyntaxError{Pos: pos, Message: fmt.Sprintf("type modifier is not allowed for type %q", shown), Raw: true})
 }
 
 // tzJoin appends the tz suffix for cast targets: "time"+"tz" -> "timetz",
@@ -2743,8 +2771,9 @@ func colTypeOf(l yyLexer, tw *typeWithArgs, pos int) ColumnType {
 		// qualifier means a user type that merely happens to be called float.
 		name, args = floatNormalized(l, name, args)
 	}
+	rejectOneByteCharTypmod(l, tw.quoted, tw.ct.schema, name, args, pos)
 	elem, isArray := trimArrayTail(name)
-	if !tw.quoted && len(args) == 0 &&
+	if !tw.quoted && tw.ct.schema == "" && len(args) == 0 &&
 		(strings.EqualFold(elem, "char") || strings.EqualFold(elem, "character")) {
 		// gram.y CharacterWithoutLength -> bpchar with typmod 1. ddl.go:5195
 		// stamps it AFTER the array tail is split off, so `character[]` gets
@@ -4208,7 +4237,11 @@ func castTo(l yyLexer, operand Expr, ct castType, extra []int64, pos, castPos in
 	if ct.schema == "" && !quoted {
 		name, args = floatNormalized(l, name, args)
 	}
-	if !quoted {
+	rejectOneByteCharTypmod(l, quoted, ct.schema, name, args, pos)
+	if !quoted && ct.schema == "" {
+		// Only the CHAR keyword is bpchar (gram.y CharacterWithoutLength);
+		// a qualified name — pg_catalog.char, pg_catalog."char" — is a
+		// GenericType lookup of pg_type "char" (M0149-0001h1a37).
 		args = typmodsFor(name, args, len(args))
 	}
 	ce := NewCastExpr(castPos, operand, ObjectName{Schema: ct.schema, Name: name}, args)

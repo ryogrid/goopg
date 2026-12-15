@@ -764,6 +764,10 @@ heuristic stays live.)
   - Fix: BEGIN is 21 bytes and pg\_recvlogical adds a newline, so check that the byte 22 before the message header is B, instead of searching.
 - [ ] testport/TestPort\_RegressSuite — the must\-pass case `truncate` fails \(AI\-20261213\-002057\-001, again AI\-20261214\-013440\-002, AI\-20261215\-011341\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/truncate' \./internal/testport/`\)\.
   - Reproduced at 8a33bb404, 3 of 3: 7 of 543 expected lines. Two are M0149\-0135 \(LINE / errposition of nextval on a dropped sequence\). Five are newer than that task's filing \(2026\-12\-10, when the count was 2\): tp\_chk\_data\(\), a plpgsql function, returns the table name column pktb as the OID 17343 and not as truncprim; the rows themselves are right. First step: bisect from 8b0c57263 for a regclass value losing its name.
+- [ ] race/cmd/goopg — TestStandbyControllerPromoteSignalTriggersPromote: standbyController\.promoted still false 1\.5 s after the promote signal file was dropped \(AI\-20261216\-005754\-001; repro: `go test \-race \-timeout 45m \./cmd/goopg/`\)\.
+  - Nightly 20261216 at c8b5c86b4 \(a test\-only commit\); evidence ci/logs/20261216\-005754/race/go\-test\.log, standby\_test\.go:172\. A 1\.5 s bound under \-race; first check whether it passes at HEAD on an idle host before suspecting the controller\.
+- [ ] testport/TestPort\_PgoutputInteropPGToGoopgPgbenchKillSyncRemoteApply — workload too anemic to test DoD: killCommitted=10, want ≥ 20 \(AI\-20261216\-005754\-003; repro: `go test \-v \-run '^TestPort\_PgoutputInteropPGToGoopgPgbenchKillSyncRemoteApply$' \./internal/testport/`\)\.
+  - Nightly 20261216 at c8b5c86b4; evidence ci/logs/20261216\-005754/testport/go\-test\.log, pgoutput\_interop\_test\.go:3157\. The pgbench workload committed only 10 transactions before the kill; its sibling KillAsync failed in the same run \(M0149\-0041d\)\.
 - [x] regress/suite\-wedge — join hit the 120s per\-case timeout in the nightly regress suite \(AI\-20261212\-002211\-001; repro: `go test \-v \-run 'TestPort\_RegressSuite/join' \./internal/testport/`\)\.
   - Reproduced at HEAD 59c8b55c2: join wedged on `int4\_tbl a right join lateral generate\_series\(0, a\.f1\) g on true`\.
     - goopg accepted the left\-side reference that PG rejects, so it ran the series up to 2^31\.
@@ -18525,7 +18529,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Resume: re\-write the rowtype rows in the rename / set\-schema / owner
     paths \(deleteRelationRowtypeFromCatalogHeap \+ the two builders\); the
     planner's whole\-row Var type.
-- [ ] **M0149-0001h1a37 — WRONG TYPE: schema\-qualified `pg_catalog."char"` resolves to character\(1\), not the one\-byte `"char"`** \(filed 2026-11-18 by M0149-0001h1a35; S2\)
+- [x] **M0149-0001h1a37 — WRONG TYPE: schema\-qualified `pg_catalog."char"` resolves to character\(1\), not the one\-byte `"char"`** \(filed 2026-11-18 by M0149-0001h1a35; S2\)
   Kind: impl
   Parent: M0149-0001h1a
   - Repro on goopg vs PG 18.3:
@@ -18548,6 +18552,10 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     `"char"` tests cover the qualified form.
   > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a37: `pg_catalog."char"` is treated as character\(1\)
   > Wrong type and wrong values for casts and for columns declared with the qualified name. Found while verifying h1a35's column\-label fix against PG 18.3. Owner placement requested \(below item 10 per the S7 carve\-out unless placed\).
+  - 2026\-12\-16 \(done\): only the unqualified, unquoted CHAR / CHARACTER keyword gets the implicit length 1 — castTo, colTypeOf and select\.go's two legacy callers now skip it for a qualified name, so `pg\_catalog\."char"` and `pg\_catalog\.char` cast and declare the one\-byte `"char"`\. A typmod on the one\-byte type raises PG's 42601 "type modifier is not allowed for type …" \(rejectOneByteCharTypmod\)\. Cast siblings aligned with the column path: a bare `character` cast and `char\[\]` take the implicit length; the parser and planner column labels ignore an array tail\. Design: docs/design/0100\-0149/m0149\-0001h1a37\-qualified\-char\.md\.
+    - Movement: none on regress \(13 cases against a HEAD binary, all unchanged; no pinned case uses the qualified spelling\); fire set 99/99, no plan changed\.
+    - Test: TestPort\_QualifiedCharIsTheOneByteType \(PG 18\.3 arm; fails on HEAD\), TestQualifiedCharIsTheOneByteType, TestFigureIndexColname row\.
+    - Still differs: array casts of the CHAR keyword type as `"char"\[\]` \(M0150\-0066\); format\_type\(bpchar, \-1\) \(M0150\-0067\)\.
 - [ ] **M0149-0001h1a40 — RowDescription sends table OID 0 and column 0 for every field** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
@@ -19238,6 +19246,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Parent: none \(nearby, seen while gating M0149\-0040d/0041b; not on any TAP path\)
   - In `go test -p 1 -run 'TestPort_PgoutputInterop|TestPort_Subscription|TestPubSubCluster'` it failed on 3 of 4 runs since 2026\-11\-26 \("async DoD lower bound: count\(\*\)=407 < 489 … too many rows lost"\) and passes every time alone \(6 s\). The PG publisher and goopg subscriber paths it uses were not changed by those loops. Check whether a preceding test's leftover server or slot load shortens the window \(timing\-based kill\), or whether asyncLossBound is too tight.
   - 2026\-11\-26: now also fails standalone, 5/5 runs, on HEAD 514c91732 and on the M0149\-0048c tree alike \(count 258\-393 vs bound \~500\); it passed inside the replication set at 49a081800 earlier the same day.
+  - 2026\-12\-16: nightly AI\-20261216\-005754\-002 at c8b5c86b4 — count\(\*\)=6 < 607 \(killCommitted=656, asyncLossBound=50\); tracked here, not re\-filed in M\-NIGHTLY\.
 - [ ] **M0149-0050d — a goopg publisher writes binary pgoutput tuples when asked**
   Kind: impl
   Parent: none
@@ -20059,6 +20068,31 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0146\-0238
   - regress join: `select p\.\*, linked from parent p left join \(select c\.\*, true as linked from child c\) as ss on \(p\.k = ss\.k\)` \(Hash Right Join\) returns the unmatched rows 2 and 3 in either order across runs of the same binary; PG scans its hash table in bucket order, so the order is stable\. The plan also prints `Hash Cond: \(c\.k = c\.k\)`\.
   - First step: find the map iteration in the hash join's unmatched\-row scan and walk the buckets in a fixed order\.
+- [ ] **M0150-0066 — array casts of the CHAR keyword type as "char"\[\], and `char\(n\)\[\]` is a syntax error in a cast** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong type; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a37
+  - `pg\_typeof\('\{a,b\}'::char\[\]\)` and `cast\('\{a\}' as char\[\]\)` are `"char"\[\]` on goopg; PG 18\.3 says `character\[\]`\. `'\{a\}'::bpchar\[\]` types as `text`\. `'\{ab,c\}'::char\(2\)\[\]` is a goopg syntax error at `\]`; PG returns `\{ab,"c "\}`\. Same on HEAD\.
+  - The parser now gives `char\[\]` its implicit length \(typmod 1\) like the scalar form; the planner's cast arm keeps TargetType `char\[\]`, which typeOIDFor maps to OID 1002\. Renaming it `bpchar\[\]` does not work: nothing downstream knows that name\.
+  - First step: give the cast path the column path's representation \(element name \+ IsArray \+ typmod\) so `char` with a typmod maps to bpchar\[\] \(1014\), and let cast\_target take `\( ICONST \) opt\_array\_tail`\.
+- [ ] **M0150-0067 — format\_type\(bpchar, \-1\) prints character** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong output; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a37
+  - `select format\_type\('bpchar'::regtype, \-1\)` and a `pg\_catalog\.bpchar` column's format\_type are `character` on goopg; PG 18\.3 prints `bpchar` \(format\_type\.c: BPCHAROID with typemod < 0 and typemod\_given prints "bpchar"; a NULL typmod prints "character"\)\.
+  - First step: the bpchar arm of goopg's format\_type: distinguish an explicit \-1 from a NULL typmod\.
+- [ ] **M0150-0068 — pg\_typeof of a SQL function parameter is unknown** \(filed 2026\-12\-16 by M0149\-0001h1a37; wrong results; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a37
+  - `create function f3\(x int\) returns text language sql as 'select pg\_typeof\(x\)::text'; select f3\(1\)` returns `unknown` \(also with `$1`, and for a `"char"` parameter\); PG 18\.3 returns `integer`\. proargtypes is right\.
+  - First step: the SQL\-function body's parameter binding — the parameter reaches pg\_typeof as an untyped literal \(see the plpgsql text\-substitution note\) instead of a typed Param\.
+- [ ] **M0150-0069 — CREATE TABLE accepts an unknown column type and stores text** \(filed 2026\-12\-16 by M0149\-0001h1a37; invalid statement accepted; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a37
+  - `create table nx\(a public\.nosuch\)` and `create table nx2\(a nosuch\)` succeed on goopg with column type `text`; PG 18\.3 raises 42704 `type "public\.nosuch" does not exist` at the type name\.
+  - First step: resolve the column type in CREATE TABLE's executor path with the same lookup `typenameType` does, and raise 42704 when it is missing\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
