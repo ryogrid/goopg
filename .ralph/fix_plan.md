@@ -11220,7 +11220,7 @@ Movement: yes — TPC\-DS SF0\.25 match 89→90, SF1 76→77 \(Q39\)
     - Note: the first fire\-set baseline failed SF0\.25 Q64's EXPLAIN on the capture's 120 s timeout\. Q64 plans in
       40\-235 s on every binary, pre\-0233 included \(ledger\)\.
   Movement: none — instrument artefact: the shipped corpora have relpages = actual pages, so no plan instrument can see the scaling; a stale\-statistics workload now matches PG line for line
-- [ ] **M0146\-0238 — WRONG RESULTS: `ctid` reads NULL in every join and binds to non\-relation range entries** \(filed
+- [x] **M0146\-0238 — WRONG RESULTS: `ctid` reads NULL in every join and binds to non\-relation range entries** \(filed
   2026\-10\-20 by M0146\-0236; S2 escalation, owner to place\)\.
   Kind: impl
   Parent: M0146-0236
@@ -11235,6 +11235,10 @@ Movement: yes — TPC\-DS SF0\.25 match 89→90, SF1 76→77 \(Q39\)
     Resume: give CTIDExpr \(or a system\-column Var\) its source binding, have the scan emit it as a column, and
     resolve only against RTE\_RELATION bindings\.
   - Gate: correctness\-only under the S7 carve\-out; no plan instrument\.
+  - 2026\-12\-16 \(done\): when a SELECT reads `ctid` and is more than one relation scanned directly \(a join, a window stage, or a WHERE sublink a pull\-up may turn into a join\), each base\-table scan the reference can name is wrapped in a Project that appends the row's ctid as a trailing column \(wrapWithCtid, `rangeBinding.ctidColIdx`\), and the reference resolves to that column; a lone relation keeps the side channel\. Only a relation binds ctid \(planner bindingHasCtid, analyzer scopeRelHasCtid\), so subqueries, views, CTEs and functions raise 42703 and LATERAL is no longer ambiguous\. Also covers M0150\-0060\. Design: docs/design/0100\-0149/m0146\-0238\-ctid\-in\-joins\.md\.
+    - Movement: regress tidscan 63→50, tidrangescan 71→58, merge 421→418 \(against a HEAD binary, 29 cases; join 2574→2575 is a nondeterministic hash\-join row order, reproduced on both binaries\); fire set 99/99, no plan changed\.
+    - Test: TestPort\_CtidAboveJoinsAndWindows \(PG 18\.3 arm; fails on HEAD\)\.
+    - Still differs: partitioned/inheritance relations in a join, `UPDATE … FROM` / `DELETE … USING` reading the other relation's ctid, a correlated `(SELECT t\.ctid)` over a single scan, and virtual catalogs still read NULL \(M0150\-0064\); EXPLAIN VERBOSE prints the column unqualified \(ledger\)\.
 - [ ] **M0146\-0239 — `xmin`, `xmax`, `cmin` and `cmax` system columns do not resolve** \(filed 2026\-10\-20 by
   M0146\-0236\)\.
   Kind: impl
@@ -20016,12 +20020,13 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: P0\-E28
   - `select row\_to\_json\(wb\) from wb` fails with `function row\_to\_json does not exist`; PG 18\.3 returns `\{"a":1,"b":"z"\}` \(and NULL for a NULL row\)\.
   - First step: implement row\_to\_json\(record \[, bool\]\) beside to\_json over the RowExpr / composite value, with PG's field names and JSON value rendering \(json\.c composite\_to\_json\)\.
-- [ ] **M0150-0060 — rel\.ctid of a joined relation reads NULL above the join** \(filed 2026\-12\-15 by P0\-E28; wrong results; nearby, not worked\)
+- [x] **M0150-0060 — rel\.ctid of a joined relation reads NULL above the join** \(filed 2026\-12\-15 by P0\-E28; wrong results; nearby, not worked\)
   Kind: impl
   Parent: none
   Origin: P0\-E28
   - `select wa\.a, wb\.ctid from wa left join wb on wa\.a = wb\.a` returns NULL ctid for the matched row too; PG 18\.3 returns `\(0,1\)`\. The ctid is a slot side channel that a join does not carry\.
   - First step: resolve rel\.ctid above a join as a real column the scan emits \(as PG's system attribute Var\), not the slot's ctid\.
+  - 2026\-12\-16 \(done\): covered by M0146\-0238 — the joined relation's scan carries its ctid as a column; TestPort\_CtidAboveJoinsAndWindows checks `y\.ctid` above a LEFT JOIN\.
 - [ ] **M0150-0061 — ORDER BY on a composite value sorts it as text** \(filed 2026\-12\-15 by P0\-E28; wrong results \(order\); nearby, not worked\)
   Kind: impl
   Parent: none
@@ -20042,6 +20047,18 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: P0\-E29
   - `\(\(q1 t1 left join q2 t2 on …\) left join q3 t3 on …\)` fails with `column "a" does not exist`; `q3 t3 right join \(q1 t1 left join q2 t2 on …\) on …` fails with `missing FROM\-clause entry for table "t1"`\. PG 18\.3 runs both\. Also `\(…\) as j\(a\) … j\.c` is accepted where PG raises `column reference "c" is ambiguous`\.
   - First step: let groupedJoinSourceBindings recurse into a grouped join that is itself parenthesized, and expose the inner bindings when the group is the right side of a join \(planFromItem only does it for the Base\)\.
+- [ ] **M0150-0064 — ctid still reads NULL for partitioned relations in a join, DML FROM/USING relations, a correlated subquery over one scan, and virtual catalogs** \(filed 2026\-12\-16 by M0146\-0238; wrong results; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0146\-0238
+  - `select p\.ctid from p join a using \(id\)` with p partitioned; `update c set z = 1 from a where a\.id = c\.id and a\.ctid = '\(0,2\)'` \(UPDATE 0; PG UPDATE 1\) and the DELETE … USING twin; `select \(select t\.ctid\) from a t`; `select pg\_class\.ctid is not null from pg\_class join pg\_namespace …` \(f; PG t\)\. PG 18\.3 returns each row's TID\. Same on HEAD\.
+  - First step: append the ctid column per leaf under the partition/inheritance Append \(as wrapWithTableoid does\), and route the DML FROM planner and a sublink's outer reference through statementCtidNeed\.
+- [ ] **M0150-0065 — a hash join emits its unmatched outer rows in a nondeterministic order** \(filed 2026\-12\-16 by M0146\-0238; nondeterministic output; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0146\-0238
+  - regress join: `select p\.\*, linked from parent p left join \(select c\.\*, true as linked from child c\) as ss on \(p\.k = ss\.k\)` \(Hash Right Join\) returns the unmatched rows 2 and 3 in either order across runs of the same binary; PG scans its hash table in bucket order, so the order is stable\. The plan also prints `Hash Cond: \(c\.k = c\.k\)`\.
+  - First step: find the map iteration in the hash join's unmatched\-row scan and walk the buckets in a fixed order\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

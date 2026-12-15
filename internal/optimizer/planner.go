@@ -778,6 +778,10 @@ type rangeBinding struct {
 	// collapsed to (M0148-0001c3a5 (a)): `tableoid` is that leaf's OID,
 	// not the parent's. Zero otherwise.
 	singleLeafOID uint32
+	// ctidColIdx, when > 0, is the relative offset of the scan's trailing
+	// `ctid` column (wrapWithCtid, M0146-0238); zero means the reference
+	// reads the scan's TID side channel.
+	ctidColIdx int
 	// appendrel marks a binding whose subquery passed the
 	// is_simple_union_all port (jointreeappendrel.go): a non-LATERAL
 	// FROM-clause `(... UNION ALL ...) alias` on the jointree pipeline.
@@ -4131,6 +4135,11 @@ type rtableScope struct {
 	// own; either way its relations follow the parent level's in the flat
 	// range table, which renumberRTIDsFlatRtableOrder reproduces.
 	pulledViewRoots map[Node]bool
+	// ctid is the ctid-column decision of the statement whose FROM clause
+	// is being planned (statementCtidNeed, M0146-0238); ctidPulled marks a
+	// sublink body planned for splicing into its parent's join.
+	ctid       *ctidNeed
+	ctidPulled bool
 }
 
 // recordAppendMemberOrigWhere notes member m's WHERE before a push.
@@ -4206,6 +4215,12 @@ func rtableScopeFrom(ctx *resolveContext) *rtableScope {
 
 func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *resolveContext, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
+	if scope != nil {
+		saved := scope.ctid
+		scope.ctid = statementCtidNeed(s, scope.ctidPulled)
+		scope.ctidPulled = false
+		defer func() { scope.ctid = saved }()
+	}
 	if len(s.FromExprs) == 0 {
 		return planFromRangeVars(s.From, cat, ps, scope)
 	}
@@ -5540,8 +5555,18 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			return root, b, nil
 		}
 	}
-	return &SeqScan{pos: rv.Pos(), Table: tbl, Alias: rv.Alias, schema: ctx.schema, TableSample: tsSpec, RTID: rtid,
-		EstRelRows: stage1RelSizeRows(cat, tbl), SmallDim: smallDimensionTag(cat, tbl), UniqueKeys: uniqueKeyColumnSets(cat, tbl)}, b, nil
+	scan := &SeqScan{pos: rv.Pos(), Table: tbl, Alias: rv.Alias, schema: ctx.schema, TableSample: tsSpec, RTID: rtid,
+		EstRelRows: stage1RelSizeRows(cat, tbl), SmallDim: smallDimensionTag(cat, tbl), UniqueKeys: uniqueKeyColumnSets(cat, tbl)}
+	ref := rv.Alias
+	if ref == "" {
+		ref = tbl.Name
+	}
+	if scope != nil && scope.ctid.wants(ref) && bindingHasCtid(b) {
+		// M0146-0238: the scan carries its ctid as a column (ctidcolumn.go).
+		b.ctidColIdx = len(b.table.Columns)
+		return wrapWithCtid(scan, sourceIdx, rv.Pos()), b, nil
+	}
+	return scan, b, nil
 }
 
 // resolveTableSample lifts the parser's RangeTableSample into a
@@ -20416,9 +20441,11 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 		if strings.EqualFold(x.Column, "tableoid") {
 			return resolveTableoidForBinding(b, level, x.Pos()), true, nil
 		}
-		// `<rel>.ctid` system-column resolution. M0097-0038.
-		if strings.EqualFold(x.Column, "ctid") {
-			return &CTIDExpr{pos: x.Pos()}, true, nil
+		// `<rel>.ctid` system-column resolution. M0097-0038; only a
+		// relation has one, read from its ctid column when the scan
+		// carries it (M0146-0238).
+		if strings.EqualFold(x.Column, "ctid") && bindingHasCtid(b) {
+			return resolveCtidForBinding(b, level, x.Pos()), true, nil
 		}
 		// The qualifier matched a binding at this level but the
 		// column didn't — that's a hard error (no point walking
@@ -20505,7 +20532,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 	if found == nil && strings.EqualFold(x.Column, "ctid") {
 		var matchB *rangeBinding
 		for i := range ctx.bindings {
-			if ctx.bindings[i].qualifiedOnly || ctx.bindings[i].pulledHidden {
+			if ctx.bindings[i].qualifiedOnly || ctx.bindings[i].pulledHidden || !bindingHasCtid(ctx.bindings[i]) {
 				continue
 			}
 			if matchB != nil {
@@ -20514,7 +20541,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			matchB = &ctx.bindings[i]
 		}
 		if matchB != nil {
-			return &CTIDExpr{pos: x.Pos()}, true, nil
+			return resolveCtidForBinding(*matchB, level, x.Pos()), true, nil
 		}
 	}
 	if found != nil {

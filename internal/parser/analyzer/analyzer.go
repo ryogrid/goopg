@@ -121,6 +121,14 @@ type scope struct {
 	ctes map[string]*catalog.Table
 }
 
+// scopeRelHasCtid reports a range entry that names a relation, the only one
+// with a ctid (PG's scanNSItemForColumn looks system columns up only for
+// RTE_RELATION): a FROM subquery, CTE, view or function has none. M0146-0238;
+// the planner's twin is bindingHasCtid.
+func scopeRelHasCtid(r scopeRel) bool {
+	return r.table != nil && r.table.OID != 0 && r.table.View == nil
+}
+
 type scopeRel struct {
 	table *catalog.Table
 	alias string
@@ -2350,7 +2358,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 			// `<rel>.ctid` system-column resolution — NOT allowed for the
 			// `excluded` pseudo-table (qualifiedOnly) since EXCLUDED is not
 			// a stored tuple and has no system columns. M0097-0038.
-			if strings.EqualFold(x.Column, "ctid") && !matched.qualifiedOnly {
+			if strings.EqualFold(x.Column, "ctid") && !matched.qualifiedOnly && scopeRelHasCtid(matched) {
 				return catalog.Type{Name: "tid"}, true, nil
 			}
 			// DML CTE tables have no columns registered; the planner
@@ -2431,7 +2439,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		if strings.EqualFold(x.Column, "ctid") {
 			var match *scopeRel
 			for i := range ctx.rels {
-				if ctx.rels[i].qualifiedOnly {
+				if ctx.rels[i].qualifiedOnly || !scopeRelHasCtid(ctx.rels[i]) {
 					continue
 				}
 				if match != nil {
