@@ -451,6 +451,11 @@ func ArrayOIDForBase(baseOID uint32) uint32 {
 	case OIDChar:
 		return OIDArrayChar
 	}
+	for arr, elem := range builtinRangeArrayOIDs {
+		if elem == baseOID {
+			return arr // M0149-0099
+		}
+	}
 	return 0
 }
 
@@ -586,6 +591,9 @@ func BaseOIDForArray(oid uint32) (uint32, bool) {
 		return OIDAclitem, true
 	case OIDArrayChar:
 		return OIDChar, true
+	}
+	if elem, ok := builtinRangeArrayOIDs[oid]; ok {
+		return elem, true // M0149-0099
 	}
 	return 0, false
 }
@@ -1983,6 +1991,9 @@ func TypeNameToOID(typName string) uint32 {
 		// `foo[]`) keep the OIDText(25) fallback — no OID is fabricated.
 		return 2287
 	default:
+		if o, ok := rangeTypeOID(strings.ToLower(typName)); ok {
+			return o // M0149-0099
+		}
 		return OIDText // safe fallback
 	}
 }
@@ -2125,6 +2136,9 @@ func OIDToTypeName(oid uint32) string {
 	case OIDAclitem:
 		return "aclitem"
 	default:
+		if n, ok := builtinRangeTypeNames[oid]; ok {
+			return n // M0149-0099
+		}
 		return "text"
 	}
 }

@@ -19424,10 +19424,14 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Done 2026-12-14: insertIndexEntry files every entry and returns its error. The case left was a text, varchar or bytea value over 2704 bytes: stored, but missing from the index. It is compressed now \(TOAST\_INDEX\_HACK\), and a row that still does not fit raises PG's 54000. 45 column types probed, none loses an entry. Test: TestPort\_LongIndexKeys, on goopg and PG 18.3. Design: 0149-0098-index-entry-errors.md.
   - Rows an older goopg left out of an index need a REINDEX. Found alongside: M0150-0042, M0150-0043.
   Movement: none — correctness fix — no plan instrument; regress unchanged over 57 cases
-- [ ] **M0149-0099 — a range column reloads as text after a server restart**
+- [x] **M0149-0099 — a range column reloads as text after a server restart**
   Kind: impl
   Parent: none
   - Nearby defect \(found by M0149\-0046e\), filed, not worked. pg\_attribute.atttypid for an int4range / tstzrange column is text \(25\), because catalog.TypeNameToOID falls back to text for range names. The catalog reload rebuilds the column as text, so after a restart range\_in canonicalisation, range operators' typing and range\_out styling no longer apply. PG stores the range type OIDs \(3904 int4range, 3910 tstzrange, …\).
+  - 2026\-12\-16 \(done\): TypeNameToOID, OIDToTypeName, ArrayOIDForBase and BaseOIDForArray know the built\-in range, multirange and range\-array OIDs \(internal/catalog/range\_types\.go\), so pg\_attribute stores 3904/3910/4451/3913… and the reload rebuilds the columns as ranges; the attribute row's attlen/attalign/attstorage/attcollation follow pg\_type \('d' over an 8\-byte subtype, matching the codec's doubleAlignedVarlena; no collation\)\. Design: docs/design/0100\-0149/m0149\-0099\-range\-column\-oids\.md\.
+    - Movement: regress rangetypes 444→437 \(inventory updated\); type\_sanity unchanged at the inventory's measure \(its order\-dependent attalign check now passes\); 9 others unchanged against a HEAD binary\.
+    - Test: TestPort\_RangeColumnsSurviveRestart \(PG 18\.3 arm with restart; fails on HEAD\)\.
+    - Still differs: upper\(\)/lower\(\) of a range and pg\_typeof of a range\-array column \(M0150\-0078\)\.
 - [x] **M0149-0100 — generated columns stop being generated after a server restart** \(filed 2026\-11\-26 by M0149\-0048b; S2 — wrong results\)
   Kind: impl
   Movement: none — correctness fix — no plan instrument
@@ -20176,6 +20180,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149\-0001l
   - `select 1\.5::numeric\(3,\-1\), 15::numeric\(3,\-1\)` raises `syntax error at or near "\-"` on goopg; PG 18\.3 \(negative scale since PG 15\) returns `0 \| 20`, and `create table t\(a numeric\(3,\-1\)\)` declares it\.
   - First step: let the typmod list take a signed integer \(gram.y opt\_type\_modifiers is an expr\_list\), then pack the scale in numeric's 11\-bit signed field \(make\_numeric\_typmod\) in encodeTypmod and its readers\.
+- [ ] **M0150-0078 — upper\(\) of a range returns the range, and pg\_typeof of a range\-array column drops the \[\]** \(filed 2026\-12\-16 by M0149\-0099; wrong results; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0099
+  - On an int4range column holding `\[1,5\)`, `select upper\(a\)` returns `\[1,5\)` on goopg; PG 18\.3 returns `5` \(range\_upper\)\. On a daterange\[\] column, `pg\_typeof\(h\)` is `daterange` on goopg, `daterange\[\]` on PG\. Both before and after a restart\.
+  - First step: the upper/lower builtin arms for a range operand \(internal/executor\), and pg\_typeof's IsArray handling for a range element\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

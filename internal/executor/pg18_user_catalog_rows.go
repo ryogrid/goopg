@@ -136,6 +136,11 @@ type userTypeAttrs struct {
 // wrong type — preferable to a 4-byte by-val descriptor that would dereference
 // inline bytes as a pointer.
 func userTypeAttrsForOID(oid uint32) userTypeAttrs {
+	// Built-in ranges, multiranges and their arrays: varlena, extended,
+	// non-collatable, aligned to the subtype (pg_type.dat). M0149-0099.
+	if align, ok := catalog.BuiltinRangeTypeAlign(oid); ok {
+		return userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: align, TypStorage: 'x'}
+	}
 	switch oid {
 	case catalog.OIDBool: // 16
 		return userTypeAttrs{TypLen: 1, TypByVal: true, TypAlign: 'c', TypStorage: 'p'}
