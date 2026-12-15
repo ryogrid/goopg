@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -78,6 +77,11 @@ func uniqueCheckDeferToCommit(ctx *Context, idx *catalog.Index) bool {
 	if !ok {
 		return idx.InitiallyDeferred
 	}
+	// Outside a transaction block the statement's end is the COMMIT: nothing
+	// runs the queued checks after it. M0149-0124.
+	if !sess.InExplicitTransaction() {
+		return false
+	}
 	// M0134-0005g: SET CONSTRAINTS <name> DEFERRED keys BasicSession's
 	// name-keyed map by the name the user typed, which for a partitioned
 	// table's PK/UNIQUE constraint is the PARENT index's name — goopg's
@@ -122,7 +126,7 @@ func queueDeferredUniqueCheck(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 		return
 	}
 	sess.AddDeferredUniqueCheck(DeferredUniqueCheck{
-		TableName:     tbl.Name,
+		TableOID:      tbl.OID,
 		IndexName:     idx.Name,
 		Key:           append([]byte(nil), key...),
 		Detail:        buildUniqueConstraintDetail(ctx, idx, cols, row),
@@ -162,7 +166,7 @@ func queueDeferredNNDUniqueCheck(ctx *Context, tbl *catalog.Table, idx *catalog.
 		})
 	}
 	sess.AddDeferredUniqueCheck(DeferredUniqueCheck{
-		TableName:     tbl.Name,
+		TableOID:      tbl.OID,
 		IndexName:     idx.Name,
 		NNDKeyCols:    nnd,
 		Detail:        nndDetail(ctx, idx, cols, row),
@@ -232,7 +236,7 @@ func runAllDeferredUniqueChecks(ctx *Context, checks []DeferredUniqueCheck) erro
 		defer func() { ctx.Snap = savedSnap }()
 	}
 	for _, c := range checks {
-		tbl, ok := im.LookupTable(parser.ObjectName{Name: c.TableName})
+		tbl, ok := im.LookupTableByOID(c.TableOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			continue
 		}
@@ -243,12 +247,12 @@ func runAllDeferredUniqueChecks(ctx *Context, checks []DeferredUniqueCheck) erro
 		if c.NNDKeyCols != nil {
 			// NULLS NOT DISTINCT candidate with NULL key column(s): no btree key,
 			// so re-scan the heap for its NULL pattern. 0119-0004-deferred-unique-nnd.
-			if err := recheckDeferredNNDUniqueKey(ctx, tbl, idx, c.NNDKeyCols, c.Detail); err != nil {
+			if err := waitForKeyHolders(ctx, 0, func() error { return recheckDeferredNNDUniqueKey(ctx, tbl, idx, c.NNDKeyCols, c.Detail) }); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := recheckDeferredUniqueKey(ctx, tbl, idx, c.Key, c.Detail); err != nil {
+		if err := waitForKeyHolders(ctx, 0, func() error { return recheckDeferredUniqueKey(ctx, tbl, idx, c.Key, c.Detail) }); err != nil {
 			return err
 		}
 	}
@@ -408,9 +412,10 @@ func recheckDeferredUniqueKey(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 		if _, dup := seen[tailPtr]; dup {
 			return true, nil
 		}
-		if isLiveForUniqueCheck(ctx, tuple.Header.Xmin, tuple.Header.Xmax) {
+		if tupleHoldsUniqueKey(ctx, tuple.Header) {
 			seen[tailPtr] = struct{}{}
 			live++
+			noteKeyHolder(ctx, tuple.Header)
 		}
 		return true, nil
 	})

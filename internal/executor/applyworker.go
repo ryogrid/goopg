@@ -588,7 +588,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// fresh-session visibility gap surfaced in
 	// `TestPubSubClusterSmokePGToGoopgFreshSessionVisibility`.
 	if err := maintainUniqueIndexesForInsert(ctx, tgt, tgt.Columns, row, ptr); err != nil {
-		return err
+		return w.applyLateConflict(ctx, rel, tgt, "insert_exists", row, &applyIndexError{err, ptr})
 	}
 	if err := queueAfterRowTriggers(trigCtx, tgt, "insert", nil, row, nil); err != nil {
 		return fmt.Errorf("applyworker: AFTER INSERT trigger on %q: %w", tgt.Name, err)
@@ -792,6 +792,11 @@ func (w *ApplyWorker) applyUpdate(m *xlog.DecodedMessage) error {
 	if found != nil {
 		skip = &found.ptr
 	}
+	if found != nil {
+		if err := applyWaitForUniqueUpdaters(ctx, r.local, found.row, newRow); err != nil {
+			return err
+		}
+	}
 	conflicts, err := applyFindConflicts(ctx, rel, r.local, r.local.Columns, newRow, skip)
 	if err != nil {
 		return err
@@ -800,7 +805,7 @@ func (w *ApplyWorker) applyUpdate(m *xlog.DecodedMessage) error {
 		return w.applyConflictError(ctx, r.local, r.local.Columns, "update_exists", conflicts, newRow)
 	}
 	if err := applyUpdateFound(ctx, rel, r.local, r.local.Columns, found, newRow); err != nil {
-		return err
+		return w.applyLateConflict(ctx, rel, r.local, "update_exists", newRow, err)
 	}
 	if found != nil && tableHasTrigger(r.local, "after", "update", true) {
 		if err := queueAfterRowTriggers(trigCtx, r.local, "update", found.row, newRow, updCols); err != nil {
@@ -935,7 +940,7 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	}
 	if tbl != nil {
 		if err := maintainUniqueIndexesForInsert(ctx, tbl, cols, newRow, ptr); err != nil {
-			return err
+			return &applyIndexError{err, ptr}
 		}
 	}
 	// simple_table_tuple_update is a heap_update: the old version's t_ctid

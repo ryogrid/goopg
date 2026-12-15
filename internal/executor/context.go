@@ -397,6 +397,15 @@ type Context struct {
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
 
+	// uniqueProbes are the passed unique checks of the row whose first datum
+	// is uniqueProbeRow, until its index entries are inserted
+	// (unique_insert.go). M0149-0124.
+	uniqueProbes   []uniqueProbe
+	uniqueProbeRow *Datum
+	// uniqueHolder is an open transaction that decides a conflict the last
+	// check found (noteKeyHolder).
+	uniqueHolder storage.TransactionID
+
 	// heapFillfactorCache memoises the `fillfactor` reloption per relation
 	// OID for this session — goopg's stand-in for the rd_options PG reads off
 	// an already-open Relation. Populated lazily by (*Context).heapFillfactor

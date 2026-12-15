@@ -15668,6 +15668,7 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, resolveTbl 
 		out.ArbiterIndex = idx
 		out.ArbiterColumns = ords
 		out.ArbiterExprs = exprs
+		out.AllArbiters = true
 	}
 
 	if out.Action != OnConflictActionUpdate {

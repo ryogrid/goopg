@@ -3247,6 +3247,10 @@ type OnConflictPlan struct {
 	// shape (no-target — executor must check every unique index).
 	ArbiterIndex *catalog.Index
 
+	// AllArbiters is ON CONFLICT DO NOTHING without a target: a conflict on any
+	// unique index skips the row, not only one on ArbiterIndex. M0149-0124.
+	AllArbiters bool
+
 	// ArbiterColumns are the column ordinals on Table.Columns that
 	// match ArbiterIndex.Columns in catalog order. Same length as
 	// ArbiterIndex.Columns when ArbiterIndex != nil; nil otherwise.

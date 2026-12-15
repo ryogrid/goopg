@@ -8240,6 +8240,13 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 			}
 			// For cross-partition move: also need to handle stampOldCtid from srcRel to new location.
 			isCrossPartMove := puSrcRel != puRel
+			// Unique constraints, after the old version is stamped deleted, as the
+			// other UPDATE paths check them. M0149-0124.
+			if !isCrossPartMove {
+				if uerr := checkUniqueIndexesForUpdate(o.ctx, o.plan.Table, puCols, pu.oldRow, pu.newRow, false, o.plan.Pos()); uerr != nil {
+					return nil, uerr
+				}
+			}
 			newPtr, werr := writeHeapRowReturning(o.ctx, puRel, puCols, pu.newRow)
 			if werr != nil {
 				return nil, werr
@@ -9114,10 +9121,16 @@ func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols
 			return nil, indexRowError(err, idx, ptr, 0)
 		}
 	}
+	p := takeUniqueProbe(ctx, row, idx)
 	if key == nil {
-		return nil, nil
+		if p == nil {
+			return nil, nil
+		}
+		// A NULLS NOT DISTINCT row without an entry: the others find it in the
+		// heap, where it already is.
+		return nil, insertUnique(p.stripe, p, func() error { return nil })
 	}
-	return key, indexInsertError(tree.Insert(key, ptr), idx, ptr)
+	return key, indexInsertError(insertUniqueEntry(ctx, idx, cols, p, tree, key, ptr), idx, ptr)
 }
 
 // encodeExprIndexKey encodes a btree key for an expression-based index by
@@ -9410,7 +9423,7 @@ func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNod
 			if terr != nil {
 				continue
 			}
-			if !isLiveForUniqueCheck(ctx, tup.Header.Xmin, tup.Header.Xmax) {
+			if !tupleHoldsUniqueKey(ctx, tup.Header) {
 				continue
 			}
 			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
@@ -9442,6 +9455,7 @@ func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNod
 				}
 			}
 			if match {
+				noteKeyHolder(ctx, tup.Header)
 				if matches == 0 {
 					first = storage.ItemPointer{Block: b, Offset: slotIdx}
 				}
@@ -9479,12 +9493,19 @@ func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNod
 // would create a duplicate" diagnostic emitted at INSERT time, while
 // avoiding the full XID-wait dance (deferred to a later milestone).
 func checkUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int) error {
+	return checkUniqueIndexesForInsertExcept(ctx, tbl, cols, row, pos, 0)
+}
+
+// checkUniqueIndexesForInsertExcept skips the index exceptOID: ON CONFLICT's
+// arbiter, which upsertOp checks itself.
+func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int, exceptOID uint32) error {
 	if ctx.Catalog == nil || ctx.Pool == nil {
 		return nil
 	}
+	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if !idx.Unique && !idx.Primary {
+		if !idx.Unique && !idx.Primary || exceptOID != 0 && idx.OID == exceptOID {
 			continue
 		}
 		// A row outside a partial unique index's predicate is not in the
@@ -9492,50 +9513,8 @@ func checkUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []catalo
 		if !indexPredicateAdmits(ctx, idx, tbl, cols, row) {
 			continue
 		}
-		idxRel := ctx.Catalog.IndexRelFileNode(idx)
-		tree, err := openIndexBTree(ctx, idx, idxRel)
-		if err != nil {
-			continue
-		}
-		key, err := ctx.indexRowProbeKey(idx, cols, row)
-		if err != nil || key == nil {
-			// NULLS NOT DISTINCT: a candidate row with NULL key column(s) has no
-			// btree key (encodeIndexKeyFromCols returns nil) and is never stored
-			// in the index, yet under NND such NULLs collide with an existing
-			// NULL-keyed row. Fall back to a heap scan to detect that collision.
-			// Gated on idx.NullsNotDistinct + an actual NULL key column so every
-			// non-NND index and every non-NULL reason for a nil key (expression
-			// column, arity mismatch) keeps the existing skip. Design 0119-0004.
-			if err == nil && idx.NullsNotDistinct && rowHasNullKeyColumn(idx, cols, row) {
-				// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED):
-				// queue the NULL-pattern recheck for COMMIT instead of raising now,
-				// so a transient NULL duplicate is tolerated mid-transaction.
-				// 0119-0004-deferred-unique-nnd.
-				if uniqueCheckDeferred(ctx, idx) {
-					queueDeferredNNDUniqueCheck(ctx, tbl, idx, cols, row)
-					continue
-				}
-				if _, found := checkNullsNotDistinctViaHeapScan(ctx, tbl, idx, cols, row, rel); found {
-					return &ExecError{
-						Code:    "23505",
-						Pos:     pos,
-						Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
-						Detail:  nndDetail(ctx, idx, cols, row),
-					}
-				}
-			}
-			continue
-		}
-		// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED): queue the
-		// uniqueness re-probe for COMMIT instead of raising now. A transient
-		// duplicate is allowed mid-transaction. 0119-0004.
-		if uniqueCheckDeferred(ctx, idx) {
-			queueDeferredUniqueCheck(ctx, tbl, idx, cols, row, key)
-			continue
-		}
-		detail := func() string { return buildUniqueConstraintDetail(ctx, idx, cols, row) }
-		if raiseErr := uniqueCheckWithWait(ctx, rel, tree, key, idx.Name, detail, pos); raiseErr != nil {
-			return raiseErr
+		if err := checkUniqueIndex(ctx, tbl, idx, cols, row, rel, pos); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -9602,6 +9581,7 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 	if ctx.Catalog == nil || ctx.Pool == nil {
 		return nil
 	}
+	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if !idx.Unique && !idx.Primary {
@@ -9618,49 +9598,84 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 			// Key columns unchanged — cannot collide with itself. Skip the probe.
 			continue
 		}
-		idxRel := ctx.Catalog.IndexRelFileNode(idx)
-		tree, err := openIndexBTree(ctx, idx, idxRel)
-		if err != nil {
-			continue
-		}
-		key, err := ctx.indexRowProbeKey(idx, cols, newRow)
-		if err != nil || key == nil {
-			// NULLS NOT DISTINCT: new version has NULL key column(s). The old
-			// version was already stamped xmax = effectiveWriterXID before this
-			// check (operators_storage.go old-tuple stamp sites), so
-			// isLiveForUniqueCheck classifies it as dead and the heap scan skips
-			// it — a no-key-change NULL→NULL UPDATE never self-conflicts.
-			// Design 0119-0004.
-			if err == nil && idx.NullsNotDistinct && rowHasNullKeyColumn(idx, cols, newRow) {
-				// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED):
-				// queue the NULL-pattern recheck for COMMIT instead of raising now.
-				// 0119-0004-deferred-unique-nnd.
-				if uniqueCheckDeferred(ctx, idx) {
-					queueDeferredNNDUniqueCheck(ctx, tbl, idx, cols, newRow)
-					continue
-				}
-				if _, found := checkNullsNotDistinctViaHeapScan(ctx, tbl, idx, cols, newRow, rel); found {
-					return &ExecError{
-						Code:    "23505",
-						Pos:     pos,
-						Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
-						Detail:  nndDetail(ctx, idx, cols, newRow),
-					}
-				}
-			}
-			continue
-		}
-		// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED): queue the
-		// uniqueness re-probe for COMMIT instead of raising now. 0119-0004.
-		if uniqueCheckDeferred(ctx, idx) {
-			queueDeferredUniqueCheck(ctx, tbl, idx, cols, newRow, key)
-			continue
-		}
-		detail := func() string { return buildUniqueConstraintDetail(ctx, idx, cols, newRow) }
-		if raiseErr := uniqueCheckWithWait(ctx, rel, tree, key, idx.Name, detail, pos); raiseErr != nil {
-			return raiseErr
+		// The old version is already stamped deleted by this transaction, so the
+		// check sees it as dead and never reports it as a duplicate of the new
+		// one.
+		if err := checkUniqueIndex(ctx, tbl, idx, cols, newRow, rel, pos); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+// checkUniqueIndex checks row's key in the unique index idx, or queues the
+// check of a deferrable constraint. The passed check is kept for the insert of
+// the entry (unique_insert.go).
+func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int) error {
+	tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
+	if err != nil {
+		return nil
+	}
+	key, err := ctx.indexRowProbeKey(idx, cols, row)
+	if err != nil {
+		return nil
+	}
+	if key == nil {
+		// A row with a NULL key column has no probe key: NULLs do not collide.
+		// Under NULLS NOT DISTINCT they do, and a heap scan finds the other row.
+		// Design 0119-0004.
+		if !idx.NullsNotDistinct || !rowHasNullKeyColumn(idx, cols, row) {
+			return nil
+		}
+		// DEFERRABLE: the check runs at the end of the statement or at COMMIT.
+		// 0119-0004-deferred-unique-nnd.
+		if uniqueCheckDeferred(ctx, idx) {
+			queueDeferredNNDUniqueCheck(ctx, tbl, idx, cols, row)
+			return nil
+		}
+		keyCols, ok := resolveNNDKeyColsFromRow(tbl, idx, cols, row)
+		if !ok {
+			return nil
+		}
+		// rows is how many live rows hold the key; the repeated check runs
+		// after the row itself was written.
+		check := func(rows int) error {
+			if n, _ := scanNNDLiveMatches(ctx, tbl, rel, keyCols, rows); n < rows {
+				return nil
+			}
+			return &ExecError{
+				Code:    "23505",
+				Pos:     pos,
+				Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
+				Detail:  nndDetail(ctx, idx, cols, row),
+			}
+		}
+		p := beginUniqueProbe(ctx, idx, cols, nil)
+		if err := waitForKeyHolders(ctx, pos, func() error { return check(1) }); err != nil {
+			return err
+		}
+		p.check = func() error { return waitForKeyHolders(ctx, pos, func() error { return check(2) }) }
+		p.free = func() bool { return check(2) == nil }
+		keepUniqueProbe(ctx, row, p)
+		return nil
+	}
+	// DEFERRABLE: a duplicate is allowed until the end of the statement or
+	// COMMIT. 0119-0004.
+	if uniqueCheckDeferred(ctx, idx) {
+		queueDeferredUniqueCheck(ctx, tbl, idx, cols, row, key)
+		return nil
+	}
+	detail := func() string { return buildUniqueConstraintDetail(ctx, idx, cols, row) }
+	p := beginUniqueProbe(ctx, idx, cols, key)
+	p.check = func() error { return uniqueCheckWithWait(ctx, rel, tree, key, idx.Name, detail, pos) }
+	if err := p.check(); err != nil {
+		return err
+	}
+	p.free = func() bool {
+		holder, live, _ := scanUniqueKey(ctx, rel, tree, key)
+		return holder == storage.InvalidTransactionID && !live
+	}
+	keepUniqueProbe(ctx, row, p)
 	return nil
 }
 
@@ -9696,9 +9711,14 @@ func checkExclusionConstraintsForInsert(ctx *Context, tbl *catalog.Table, cols [
 				continue
 			}
 			detail := buildExclusionConstraintDetail(ctx, idx, cols, row)
-			if raiseErr := exclusionCheckOnce(ctx, rel, tree, key, idx.Name, detail, pos); raiseErr != nil {
+			p := beginUniqueProbe(ctx, idx, cols, key)
+			once := func() error { return exclusionCheckOnce(ctx, rel, tree, key, idx.Name, detail, pos) }
+			p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
+			if raiseErr := p.check(); raiseErr != nil {
 				return raiseErr
 			}
+			p.free = func() bool { return once() == nil }
+			keepUniqueProbe(ctx, row, p)
 		case "&&":
 			// GiST overlap exclusion: seqscan heap and check box overlap.
 			if raiseErr := checkGistOverlapExclusion(ctx, tbl, idx, cols, row, rel, pos); raiseErr != nil {
@@ -9775,7 +9795,7 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 			if terr != nil {
 				continue
 			}
-			if !isLiveForUniqueCheck(ctx, tup.Header.Xmin, tup.Header.Xmax) {
+			if !tupleHoldsUniqueKey(ctx, tup.Header) {
 				continue
 			}
 			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
@@ -9828,8 +9848,9 @@ func exclusionCheckOnce(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTre
 		// uniqueCheckWithWait).
 		stop := false
 		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, _ uint16) bool {
-			if isLiveForUniqueCheck(ctx, tuple.Header.Xmin, tuple.Header.Xmax) {
+			if tupleHoldsUniqueKey(ctx, tuple.Header) {
 				liveConflict = true
+				noteKeyHolder(ctx, tuple.Header)
 				stop = true
 				return false
 			}
@@ -9873,6 +9894,49 @@ func buildExclusionConstraintDetail(ctx *Context, idx *catalog.Index, cols []cat
 		key, strings.Join(colNames, ", "), strings.Join(colVals, ", "))
 }
 
+// scanUniqueKey looks for the first row holding key: one that another open
+// transaction inserted (its xid is returned), or a live one.
+func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (inflightXmin storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer) {
+	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
+		if perr != nil {
+			return true, nil
+		}
+		slot.RLock()
+		// The index entry references the update-chain ROOT: after a
+		// committed HOT update that member is dead while the live row
+		// sits deeper in the same-page chain. Reading only the root let
+		// a duplicate INSERT bypass UNIQUE entirely (M0143-0010), so
+		// each member is checked in chain order.
+		stop := false
+		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, mslot uint16) bool {
+			xmin := tuple.Header.Xmin
+			// In-flight other-xact insert: must wait. A sub-XID of our own
+			// transaction tree must never enter this branch (the row is live and
+			// the caller raises 23505 instead), or the wait blocks forever on
+			// goopg's own subtransaction. M0134-0077.
+			if ctx.TxnMgr != nil && xmin != storage.InvalidTransactionID &&
+				!xidIsSelf(ctx, xmin) &&
+				ctx.TxnMgr.IsXIDActive(xmin) {
+				inflightXmin = xmin
+				stop = true
+				return false
+			}
+			if tupleHoldsUniqueKey(ctx, tuple.Header) {
+				liveConflict = true
+				conflictPtr = storage.ItemPointer{Block: ptr.Block, Offset: mslot}
+				stop = true
+				return false
+			}
+			return true // dead member — try the HOT successor
+		})
+		slot.RUnlock()
+		ctx.Pool.Unpin(slot)
+		return !stop, nil
+	})
+	return inflightXmin, liveConflict, conflictPtr
+}
+
 // uniqueCheckWithWait probes a unique btree for a conflicting live tuple.
 // If the conflict row was inserted by another in-flight xact (xmin is active
 // and not ours), it waits for that xact to commit or abort then re-checks:
@@ -9888,68 +9952,33 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 	var inflightXmin storage.TransactionID
 	var liveConflict bool
 	var conflictPtr storage.ItemPointer
-
-	scanOnce := func() {
-		inflightXmin = storage.InvalidTransactionID
-		liveConflict = false
-		conflictPtr = storage.ItemPointer{}
-		_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
-			slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
-			if perr != nil {
-				return true, nil
-			}
-			slot.RLock()
-			// The index entry references the update-chain ROOT: after a
-			// committed HOT update that member is dead while the live row
-			// sits deeper in the same-page chain. Reading only the root let
-			// a duplicate INSERT bypass UNIQUE entirely (M0143-0010), so
-			// each member is checked in chain order.
-			stop := false
-			eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, mslot uint16) bool {
-				xmin := tuple.Header.Xmin
-				// In-flight other-xact insert: must wait. A sub-XID of our own
-				// transaction tree must never enter this branch (the row is live and
-				// the caller raises 23505 instead), or the wait blocks forever on
-				// goopg's own subtransaction. M0134-0077.
-				if ctx.TxnMgr != nil && xmin != storage.InvalidTransactionID &&
-					!xidIsSelf(ctx, xmin) &&
-					ctx.TxnMgr.IsXIDActive(xmin) {
-					inflightXmin = xmin
-					stop = true
-					return false
-				}
-				if isLiveForUniqueCheck(ctx, xmin, tuple.Header.Xmax) {
-					liveConflict = true
-					conflictPtr = storage.ItemPointer{Block: ptr.Block, Offset: mslot}
-					stop = true
-					return false
-				}
-				return true // dead member — try the HOT successor
-			})
-			slot.RUnlock()
-			ctx.Pool.Unpin(slot)
-			return !stop, nil
-		})
-	}
+	scanOnce := func() { inflightXmin, liveConflict, conflictPtr = scanUniqueKey(ctx, rel, tree, key) }
 
 	scanOnce()
 	if inflightXmin != storage.InvalidTransactionID {
 		// _bt_check_unique → XactLockTableWait: the wait joins the
 		// wait-for graph, and a cycle is PG's "deadlock detected" (40P01)
 		// instead of a wait that never ends. M0149-0063c.
-		if ctx.Tx.XID != storage.InvalidTransactionID {
-			if registerWFGAndCheckCycle(ctx.Tx.XID, inflightXmin) {
-				return &ExecError{Code: "40P01", Pos: pos, Message: "deadlock detected"}
+		//
+		// The scan after the wait can find another open holder of the key; it
+		// is waited for too, as _bt_check_unique retries. Taking it for a
+		// committed duplicate failed every one of several transactions that
+		// wrote the key at once, so none of them stored it. M0149-0124.
+		for inflightXmin != storage.InvalidTransactionID {
+			if ctx.Tx.XID != storage.InvalidTransactionID {
+				if registerWFGAndCheckCycle(ctx.Tx.XID, inflightXmin) {
+					return &ExecError{Code: "40P01", Pos: pos, Message: "deadlock detected"}
+				}
 			}
-			defer deregisterWFG(ctx.Tx.XID)
-		}
-		// Block until the other transaction commits or rolls back.
-		_ = ctx.TxnMgr.WaitForXID(ctx.Ctx, inflightXmin)
-		// Re-scan to check whether the row survived.
-		scanOnce()
-		// If another in-flight xact is holding the slot, treat as live.
-		if inflightXmin != storage.InvalidTransactionID {
-			liveConflict = true
+			// Block until the other transaction commits or rolls back.
+			werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, inflightXmin)
+			if ctx.Tx.XID != storage.InvalidTransactionID {
+				deregisterWFG(ctx.Tx.XID)
+			}
+			if werr != nil {
+				return werr
+			}
+			scanOnce()
 		}
 		if liveConflict {
 			if ctx.Tx.Isolation == transam.IsolationSerializable {
@@ -10126,6 +10155,21 @@ func xidIsSelf(ctx *Context, xid storage.TransactionID) bool {
 // should be considered a live duplicate for INSERT-time uniqueness
 // enforcement. Mirrors the conservative reading described on
 // `checkUniqueIndexesForInsert`.
+// tupleHoldsUniqueKey is isLiveForUniqueCheck for a tuple header. A row lock is
+// no deletion, and a multixact's deleter is its updater: taking t_xmax as the
+// deleter let a duplicate in beside a row that had only been locked (SELECT ...
+// FOR UPDATE, a foreign key check). M0149-0124.
+func tupleHoldsUniqueKey(ctx *Context, h storage.HeapTupleHeader) bool {
+	xmax := h.Xmax
+	switch {
+	case storage.IsHeapTupleLockOnly(h.Infomask):
+		xmax = storage.InvalidTransactionID
+	case storage.IsHeapTupleXmaxMulti(h.Infomask):
+		xmax = multixactUpdaterXID(ctx.MultiXact, xmax)
+	}
+	return isLiveForUniqueCheck(ctx, h.Xmin, xmax)
+}
+
 // isLiveForUniqueCheck decides whether a tuple with the given xmin/xmax
 // should be considered a live duplicate for INSERT-time uniqueness
 // enforcement. Mirrors the conservative reading described on
@@ -10211,6 +10255,11 @@ func isLiveForUniqueCheck(ctx *Context, xmin, xmax storage.TransactionID) bool {
 			return true
 		}
 		if ctx.Snap.HasAborted(xmax) {
+			return true
+		}
+		// Rolled back after the snapshot was taken, or before the last start.
+		// M0149-0124.
+		if ctx.TxnMgr.ClassifyXID(xmax) == transam.XidVisAborted {
 			return true
 		}
 	}

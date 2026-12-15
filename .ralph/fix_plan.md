@@ -19493,13 +19493,21 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     - Tests: TestPort\_RowSecurityAndClusterSurviveRestart, TestPort\_ApplyWorkerRefusesRowSecurityAfterRestart, TestTableQualRoundTrip.
     - The regress counts of rowsecurity, cluster, alter\_table and rules were stale; the same numbers are measured on the commit before this one, so they are no movement of this task.
     - Filed: M0150-0047.
-- [ ] **M0149-0124 — two subscriptions writing to one table store a duplicate primary key** \(filed 2026-12-01 by M0149-0081a; S2 — data corruption, reproduced\)
+- [x] **M0149-0124 — two subscriptions writing to one table store a duplicate primary key** \(filed 2026-12-01 by M0149-0081a; S2 — data corruption, reproduced\)
   Kind: impl
   Movement: none — correctness — no plan instrument
   Parent: none
   - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
   - Reproduced \(tmp/dup-probe.sh, all-goopg\): two subscriptions to one publication, both writing to t\(a int primary key\). One INSERT on the publisher leaves 2 rows with a = 1 on the subscriber, also when index scans are off, and no insert\_exists is logged. 3 of 3 runs at ab14ce029 and 3 of 3 with M0149-0081a, so 0081a did not cause it. PG 18.3: the second worker stops with insert\_exists.
   - The cause is not known. Check whether the two apply workers' concurrent inserts both pass the unique check \(applyWaitForUniqueInserters, applyFindConflicts and the index insert itself\). Only concurrent apply workers were tested: also test an apply worker against an ordinary INSERT, and whether the duplicate survives a restart. A link to M0149-0069a is not shown.
+  - 2026-12-15 \(done\): the cause was not the apply worker: any two sessions could store one key twice. The unique check ran before the heap write and the index entry was inserted after it, with nothing between. 8 sessions inserting the same 3000 keys stored 4129 rows \(PG 18.3: 3000\); INSERT, COPY, MERGE, ON CONFLICT DO UPDATE, expression and NULLS NOT DISTINCT indexes and exclusion constraints all let duplicates in. Design: docs/design/0100-0149/0149-0124-unique-insert-atomicity.md.
+    - Fix: every unique entry is inserted under its key's stripe lock; a check whose stripe counter moved since it searched is repeated first. About 1% more instructions per insert.
+    - ON CONFLICT: the arbiter entry is inserted under the lock and the index searched again only when the counter moved. A withdrawn speculative row is dead to everybody; waiting for its inserter had made two sessions wait for each other forever. DO UPDATE no longer updates a row another transaction changed since it was read.
+    - Also fixed, one session each: INSERT of a key whose row was only locked \(SELECT ... FOR UPDATE\); a key whose deleter rolled back after the snapshot; ON CONFLICT \(a\) with a duplicate in another unique index; UPDATE ... FROM; DEFERRABLE INITIALLY DEFERRED in autocommit; deferred checks outside the default schema or database.
+    - A unique check now keeps waiting while another open transaction holds the key, instead of taking it for a committed duplicate; deferred and NULLS NOT DISTINCT rechecks wait too. Several sessions writing one key had all failed.
+    - The apply worker reports a duplicate found while inserting the entry as insert\_exists / update\_exists.
+    - Tests: TestPort\_UniqueUnderConcurrency, TestPort\_UniqueOneSession, TestPort\_TwoSubscriptionsOneTable, each with a PG 18.3 arm. Isolation suite passes, insert\-conflict\-specconflict included.
+    - Filed: M0150-0048, M0150-0049.
 - [ ] **M0149-0127 — SQL decoding loses the changes of a transaction that is open when it runs** \(filed 2026-12-01 by M0149-0083a; S2 — logical decoding loses data, reproduced\)
   Kind: impl
   Movement: none — logical decoding — no plan instrument
@@ -19893,6 +19901,18 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Reproduced: on a goopg primary with a PG 18.3 standby, BEGIN; ALTER TABLE f ENABLE ROW LEVEL SECURITY; ROLLBACK. The primary is right. On the standby the pg\_class row of f is gone, so the table does not exist there. A rolled\-back CLUSTER and DROP POLICY lost their rows in the same way.
   - Cause: stampCatalogRowsTuple \(executor/operators\_ddl.go\) sets HEAP\_XMAX\_COMMITTED together with xmax, before the transaction commits, and the page goes to the WAL as a full image. PG trusts hint bits. It is left out only for a subtransaction, for exactly this reason. The same data directory started with PG should show it too \(not tested\).
   - First step: never set the hint there. The comment says goopg's own scans need it, because a conservative snapshot may keep the old row visible after the commit; find that case first and fix it in the visibility check.
+- [ ] **M0150-0048 — an aborted simple\-query batch is undone after ReadyForQuery** \(filed 2026-12-15 by M0149-0124\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0124
+  - TestConnTxSessionNilWhenNotExplicit and TestSimpleQueryBatchAbortUndoesEarlierCreateType \(internal/postmaster\) fail in about 1 of 70 runs, at a8359fbc0 too \(6 of 400 runs there, 7 of 400 with M0149-0124\). They read the catalog right after ReadyForQuery and still see the CREATE of the aborted batch, so the undo apparently runs after the reply. First step: find where dispatch.go runs ProcessRollbackUndos relative to the ReadyForQuery frame.
+- [ ] **M0150-0049 — UPDATE ... FROM sometimes updates no row while other sessions' updates fail** \(filed 2026-12-15 by M0149-0124; possible S2 — a lost update, reproduced\)
+  Kind: impl
+  Parent: none
+  Origin: M0149-0124
+  - > **ESCALATION 2026-12-15 \(possible S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected.
+  - In TestPort\_UniqueUnderConcurrency's former "update from" case \(8 sessions, each statement updating its own row to a key another session also writes\), 1 of 8 runs ended with 851 of 1000 keys: 851 statements updated a row, 5928 failed with a duplicate key, and 1221 reported success without updating their row. Every statement touched only its own row. Not reproduced at a8359fbc0, which raised no errors because it stored the duplicates.
+  - Suspicion, not shown: a dead version left by a failed update is pruned while the scan holds the row's TID, and the EPQ path in updateWithFrom skips the row \(operators\_storage.go, "row deleted or chain exhausted"\). First step: count skips there under the same workload.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

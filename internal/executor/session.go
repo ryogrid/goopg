@@ -598,7 +598,7 @@ func (s *BasicSession) ConstraintsOverrideActive() bool {
 // transaction's final row state is visible; Detail is the pre-rendered "Key
 // (...)=(...) already exists." text for the 23505 raised at COMMIT. 0119-0004.
 type DeferredUniqueCheck struct {
-	TableName string
+	TableOID  uint32
 	IndexName string // == the UNIQUE/PK constraint name (SET CONSTRAINTS match key)
 	Key       []byte
 	// NNDKeyCols, when non-nil, marks a NULLS NOT DISTINCT check whose candidate

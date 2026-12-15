@@ -16518,7 +16518,7 @@ func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row
 				continue
 			}
 			// Abort-aware liveness — see collectBTreeEntries. M0134-0005c.
-			if !isLiveForUniqueCheck(o.ctx, tuple.Header.Xmin, tuple.Header.Xmax) {
+			if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
 				continue
 			}
 			if leafRow == nil || len(leafRow) != len(leafTbl.Columns) {
@@ -16713,7 +16713,7 @@ func (o *ddlOp) validateFKConstraintExistingRowsRel(fkOwnerTbl, leafTbl *catalog
 				continue
 			}
 			// Abort-aware liveness — see collectBTreeEntries. M0134-0005c.
-			if !isLiveForUniqueCheck(o.ctx, tuple.Header.Xmin, tuple.Header.Xmax) {
+			if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
 				continue
 			}
 			if scanRow == nil || len(scanRow) != len(leafTbl.Columns) {
@@ -17390,7 +17390,7 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			// heapam_visibility.c:1205 HeapTupleSatisfiesVacuumHorizon,
 			// consumed by heapam_handler.c:1415 heapam_index_build_range_scan.
 			// M0134-0005c.
-			if !isLiveForUniqueCheck(o.ctx, tuple.Header.Xmin, tuple.Header.Xmax) {
+			if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
 				continue
 			}
 			// Counted before any predicate or decode skip: PG's reltuples is

@@ -89,6 +89,12 @@ type upsertOp struct {
 	// raise SQLSTATE 21000 "ON CONFLICT DO UPDATE command cannot affect
 	// row a second time".  M0097-0028.
 	writtenPtrs map[storage.ItemPointer]struct{}
+	// arbiterProbe is the arbiter check the current row passed, until its entry
+	// is inserted (unique_insert.go); writeTbl is the table the row goes to.
+	// M0149-0124.
+	arbiterProbe uniqueProbe
+	updateProbe  *uniqueProbe // the updated row's passed arbiter check
+	writeTbl     *catalog.Table
 	// specIndexKeys caches the non-arbiter index keys computed during the
 	// speculative applyInsert for the current source row, keyed by index OID.
 	// specInsertedLeaf is the leaf-ordered row those keys were computed from.
@@ -337,7 +343,15 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		// probeArbiterWaiting calls encodeArbiterKey with o.plan.Table (parent)
 		// columns and reads inserted[parent_col_ord]. Always pass parent-order
 		// inserted for key encoding; conflictRow is decoded in leaf order (cols).
-		arbiterKey, conflictPtr, conflictRow, conflicted, err := o.probeArbiterWaiting(rel, cols, inserted)
+		o.writeTbl = writeTbl
+		var (
+			arbiterKey  []byte
+			conflictPtr storage.ItemPointer
+			conflictRow Row
+			conflicted  bool
+		)
+	probe:
+		arbiterKey, conflictPtr, conflictRow, conflicted, err = o.probeArbiterWaiting(rel, cols, inserted)
 		if err != nil {
 			return nil, err
 		}
@@ -363,28 +377,33 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			}
 		}
 		if !conflicted {
-			specPtr, err := o.applyInsert(rel, writeTbl, cols, insertedForLeaf, inserted)
-			if err != nil {
-				return nil, err
-			}
-			// Post-insert speculative conflict check (Phase B re-probe).
-			// Detects commits from concurrent sessions that happened during
-			// Phase B's blocking window (advisory lock 2 in specconflict tests).
-			specConflictPtr, specConflictRow, specConflicted, serr := o.probeSpeculativeConflict(rel, cols, arbiterKey, o.ctx.Tx.XID)
+			specPtr, conflict, ierr := o.applyInsert(rel, writeTbl, cols, insertedForLeaf, inserted)
 			// Release the speculative token regardless of conflict outcome. M0100-0006b.
 			globalSpecReg.SettleSpec(o.ctx.Tx.XID)
-			if serr != nil {
-				return nil, serr
+			if ierr != nil {
+				return nil, ierr
 			}
-			if specConflicted {
-				// Cancel our speculatively-inserted row and fall through to the
-				// DO UPDATE / DO NOTHING conflict-handling path below.
-				if cerr := o.cancelSpeculativeRow(rel, specPtr); cerr != nil {
-					return nil, cerr
+			if conflict != nil {
+				// Another session inserted the key since the probe. Cancel our
+				// row, if it was written, and handle the conflict below.
+				if specPtr.Offset != 0 {
+					if cerr := o.cancelSpeculativeRow(rel, specPtr); cerr != nil {
+						return nil, cerr
+					}
+				}
+				if conflict.otherIndex {
+					continue // bare DO NOTHING: skip the row
+				}
+				if o.plan.OnConflict.Action == optimizer.OnConflictActionNothing {
+					if _, _, open := o.findInProgressConflictKey(rel, arbiterKey); open {
+						// The other transaction may still roll back, and then the
+						// row is inserted: the probe waits for it.
+						goto probe
+					}
 				}
 				conflicted = true
-				conflictPtr = specConflictPtr
-				conflictRow = specConflictRow
+				conflictPtr = conflict.ptr
+				conflictRow = conflict.row
 			} else {
 				if len(writeTbl.Triggers) > 0 {
 					if err := queueAfterRowTriggers(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil); err != nil {
@@ -443,6 +462,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			if partLeaf != nil {
 				evalConflictRow = remapRowForPartition(partLeaf.Columns, parentCols, conflictRow)
 			}
+			// rowChanged: another transaction updated or deleted the conflicting
+			// row after it was read.
+			rowChanged := false
 			for {
 				updated, skip, err := o.evalUpdate(evalConflictRow, inserted)
 				if err != nil {
@@ -452,7 +474,8 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					continue nextSourceRow
 				}
 				inProgressXID, isInFlightInsert, hasInProgress := o.findInProgressConflictKey(rel, arbiterKey)
-				if hasInProgress {
+				if hasInProgress || rowChanged {
+					rowChanged = false
 					// The conflicting tuple is still owned by another live xact. Re-run
 					// the arbiter expression once more, then wait and re-probe with the
 					// already-computed key so completion stays blocked until the other
@@ -480,7 +503,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 							}
 						}
 					}
-					if o.ctx.TxnMgr != nil {
+					if o.ctx.TxnMgr != nil && hasInProgress {
 						globalSpecReg.RegisterXIDWait(o.ctx.backendPID(), o.ctx.Tx.XID, inProgressXID)
 						werr := o.ctx.TxnMgr.WaitForXID(qctx, inProgressXID)
 						globalSpecReg.DeregisterXIDWait(o.ctx.Tx.XID)
@@ -502,27 +525,25 @@ func (o *upsertOp) next() (TupleSlot, error) {
 							o.ctx.Snap = snap.Clone()
 						}
 					}
+					o.beginArbiterProbe(arbiterKey)
 					conflictPtr, conflictRow, conflicted, err = o.probeArbiterByKey(rel, cols, arbiterKey)
 					if err != nil {
 						return nil, err
 					}
 					if !conflicted {
-						retryPtr, aerr := o.applyInsert(rel, writeTbl, cols, insertedForLeaf, inserted)
+						retryPtr, conflict, aerr := o.applyInsert(rel, writeTbl, cols, insertedForLeaf, inserted)
+						globalSpecReg.SettleSpec(o.ctx.Tx.XID)
 						if aerr != nil {
 							return nil, aerr
 						}
-						// Post-insert speculative probe on the retry path.
-						specPtr2, specRow2, specConflicted2, serr2 := o.probeSpeculativeConflict(rel, cols, arbiterKey, o.ctx.Tx.XID)
-						globalSpecReg.SettleSpec(o.ctx.Tx.XID)
-						if serr2 != nil {
-							return nil, serr2
-						}
-						if specConflicted2 {
-							if cerr := o.cancelSpeculativeRow(rel, retryPtr); cerr != nil {
-								return nil, cerr
+						if conflict != nil {
+							if retryPtr.Offset != 0 {
+								if cerr := o.cancelSpeculativeRow(rel, retryPtr); cerr != nil {
+									return nil, cerr
+								}
 							}
-							conflictPtr = specPtr2
-							conflictRow = specRow2
+							conflictPtr = conflict.ptr
+							conflictRow = conflict.row
 							conflicted = true
 							evalConflictRow = conflictRow
 							if partLeaf != nil {
@@ -588,7 +609,15 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					}
 				}
 				if err := o.applyUpdate(rel, writeTbl, cols, conflictPtr, conflictRow, updatedForLeaf, updated); err != nil {
-					return nil, err
+					if !errors.Is(err, errConflictRowChanged) {
+						return nil, err
+					}
+					if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
+						return nil, &ExecError{Code: "40001", Pos: o.plan.Pos(),
+							Message: "could not serialize access due to concurrent update"}
+					}
+					rowChanged = true
+					continue
 				}
 				if len(writeTbl.Triggers) > 0 {
 					if err := queueAfterRowTriggers(o.ctx, writeTbl, "update", conflictRow, updatedForLeaf, o.updateColumns()); err != nil {
@@ -665,16 +694,51 @@ func (o *upsertOp) routeAndOpenLeaf(inserted Row) (*catalog.Table, *nbtree.BTree
 // (isolation partition-key-update-2/3; M0148-0001c3a10 slice 6). 0 when there
 // is no arbiter, or the leaf has no matching index (nothing was written).
 func (o *upsertOp) arbiterIndexOIDOn(tbl *catalog.Table) uint32 {
-	if o.plan.OnConflict == nil || o.plan.OnConflict.ArbiterIndex == nil {
-		return 0
-	}
-	if tbl == nil || o.plan.Table == nil || tbl.OID == o.plan.Table.OID {
-		return o.plan.OnConflict.ArbiterIndex.OID
-	}
-	if leafIdx := o.resolveLeafArbiter(tbl); leafIdx != nil {
-		return leafIdx.OID
+	if idx := o.arbiterIndexOn(tbl); idx != nil {
+		return idx.OID
 	}
 	return 0
+}
+
+func (o *upsertOp) arbiterIndexOn(tbl *catalog.Table) *catalog.Index {
+	if o.plan.OnConflict == nil || o.plan.OnConflict.ArbiterIndex == nil {
+		return nil
+	}
+	if tbl == nil || o.plan.Table == nil || tbl.OID == o.plan.Table.OID {
+		return o.plan.OnConflict.ArbiterIndex
+	}
+	return o.resolveLeafArbiter(tbl)
+}
+
+// upsertConflict is a conflict found while the row was being inserted: the row
+// holding the arbiter key, or (otherIndex) a key of another unique index under a
+// bare DO NOTHING.
+type upsertConflict struct {
+	ptr        storage.ItemPointer
+	row        Row
+	otherIndex bool
+}
+
+// errConflictRowChanged: the row to update was updated or deleted by another
+// transaction since it was read.
+var errConflictRowChanged = errors.New("conflicting row changed")
+
+// insertArbiterEntry files the row's entry in the arbiter index under the
+// key's stripe lock and reports whether another entry for the key may have been
+// inserted since the probe. Only then can the row conflict, and the caller
+// searches the index again once the row's other entries are in, as PG checks
+// a speculative insertion after ExecInsertIndexTuples.
+func (o *upsertOp) insertArbiterEntry(entryKey []byte, ptr storage.ItemPointer) (raced bool, err error) {
+	st := o.arbiterProbe.stripe
+	if st == nil {
+		return true, o.insertArbiterKey(entryKey, ptr)
+	}
+	st.mu.Lock()
+	raced = st.gen.Load() != o.arbiterProbe.gen
+	err = o.insertArbiterKey(entryKey, ptr)
+	st.gen.Add(1)
+	st.mu.Unlock()
+	return raced, err
 }
 
 // resolveLeafArbiter finds the leaf-partition index whose column list
@@ -777,7 +841,7 @@ func (o *upsertOp) probeArbiterByKey(rel storage.RelFileNode, cols []catalog.Col
 		// and lets the INSERT proceed — partition-key-update-3.spec
 		// permutations 1/5.  TupleVisible would still report the dead
 		// row as visible under RR's frozen snapshot.
-		if !isLiveForUniqueCheck(o.ctx, tuple.Header.Xmin, tuple.Header.Xmax) {
+		if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
 			// HOT chain follow: if this dead tuple has a HeapHotUpdated flag,
 			// the CTID chain on the same page leads to the live successor.
 			// Re-pin the page and follow the chain so a concurrent HOT update
@@ -793,7 +857,7 @@ func (o *upsertOp) probeArbiterByKey(rel storage.RelFileNode, cols []catalog.Col
 					liveTuple, liveSlot, liveFound := followHOTChain(hotBuf.Page(), tuple.Header.CTID.Offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore())
 					hotBuf.RUnlock()
 					o.ctx.Pool.Unpin(hotBuf)
-					if liveFound && isLiveForUniqueCheck(o.ctx, liveTuple.Header.Xmin, liveTuple.Header.Xmax) {
+					if liveFound && tupleHoldsUniqueKey(o.ctx, liveTuple.Header) {
 						row, rerr := DecodeHeapTupleRow(cols, liveTuple, nil)
 						if rerr == nil {
 							foundPtr = storage.ItemPointer{Block: ptr.Block, Offset: liveSlot}
@@ -889,7 +953,18 @@ func (o *upsertOp) probeArbiterWaiting(rel storage.RelFileNode, cols []catalog.C
 			qctx = context.Background()
 		}
 		if o.ctx.TxnMgr != nil {
-			if werr := o.ctx.TxnMgr.WaitForXID(qctx, inProgressXID); werr != nil {
+			// The wait joins the wait-for graph, so a cycle is a deadlock error
+			// rather than a hang.
+			if o.ctx.Tx.XID != storage.InvalidTransactionID {
+				if registerWFGAndCheckCycle(o.ctx.Tx.XID, inProgressXID) {
+					return nil, storage.ItemPointer{}, nil, false, &ExecError{Code: "40P01", Pos: o.plan.Pos(), Message: "deadlock detected"}
+				}
+			}
+			werr := o.ctx.TxnMgr.WaitForXID(qctx, inProgressXID)
+			if o.ctx.Tx.XID != storage.InvalidTransactionID {
+				deregisterWFG(o.ctx.Tx.XID)
+			}
+			if werr != nil {
 				// Context cancelled (e.g. IsolationRunner drain timeout).
 				return nil, storage.ItemPointer{}, nil, false, nil
 			}
@@ -934,8 +1009,17 @@ func (o *upsertOp) findInProgressConflict(rel storage.RelFileNode, inserted Row)
 	if err != nil || key == nil {
 		return 0, false, false, nil
 	}
+	o.beginArbiterProbe(key)
 	xid, isInsert, ok := o.findInProgressConflictKey(rel, key)
 	return xid, isInsert, ok, key
+}
+
+// beginArbiterProbe notes the counter of the arbiter key's stripe before the
+// arbiter index is searched.
+func (o *upsertOp) beginArbiterProbe(key []byte) {
+	if idx := o.arbiterIndexOn(o.writeTbl); idx != nil && key != nil {
+		o.arbiterProbe = beginUniqueProbe(o.ctx, idx, o.writeTbl.Columns, key)
+	}
 }
 
 func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte) (xid storage.TransactionID, isInFlightInsert bool, found bool) {
@@ -965,7 +1049,12 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 			// manager active-set (not the snapshot InProgress list) so we also
 			// catch XIDs that were materialised after this session's snapshot
 			// was taken (M0100-0002).
-			if xmin != storage.InvalidTransactionID && xmin != selfXID && o.ctx.TxnMgr != nil && o.ctx.TxnMgr.IsXIDActive(xmin) {
+			// A speculative row its inserter withdrew (xmax = xmin,
+			// cancelSpeculativeRow) is dead to everybody: PG makes it
+			// invisible (heap_abort_speculative). Waiting for its open inserter
+			// made two sessions that had both withdrawn wait for each other.
+			// M0149-0124.
+			if xmin != storage.InvalidTransactionID && xmin != selfXID && xmax != xmin && o.ctx.TxnMgr != nil && o.ctx.TxnMgr.IsXIDActive(xmin) {
 				foundXID = xmin
 				case1 = true
 				stop = true
@@ -1041,16 +1130,18 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 // insert-conflict-specconflict.spec). The resulting key is used for the
 // arbiter btree entry so the expression is not re-evaluated during
 // maintainUniqueIndexesForInsert.
-func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, insertedLeaf Row, insertedParent Row) (storage.ItemPointer, error) {
+func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, insertedLeaf Row, insertedParent Row) (storage.ItemPointer, *upsertConflict, error) {
+	none := storage.ItemPointer{}
 	// Phase B first call: evaluate arbiter expression BEFORE writing the heap row.
 	// In PG, _bt_check_unique re-evaluates the index expression when building the
 	// speculative btree key. Side-effectful expressions (blurt_and_lock_*) block
 	// here until the controller releases the Phase-B advisory lock.
 	var phaseBKey []byte
+	raced := false
 	if o.plan.OnConflict != nil && o.plan.OnConflict.ArbiterIndex != nil {
 		key, err := o.ctx.arbiterProbeKey(o.plan.OnConflict, o.plan.Table, insertedParent, o.plan.Pos())
 		if err != nil {
-			return storage.ItemPointer{}, err
+			return none, nil, err
 		}
 		phaseBKey = key
 	}
@@ -1058,11 +1149,27 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// inserted row, mirroring insertOp.Next (M0122-0005 follow-up — the
 	// INSERT arm of ON CONFLICT previously enforced none of these).
 	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf); cerr != nil {
-		return storage.ItemPointer{}, cerr
+		return none, nil, cerr
+	}
+	// The other unique indexes: a duplicate there is an error, or skips the row
+	// when the statement names no conflict target (ExecCheckIndexConstraints).
+	// M0149-0124.
+	bare := o.plan.OnConflict != nil && o.plan.OnConflict.AllArbiters
+	except := o.arbiterIndexOIDOn(tbl)
+	if phaseBKey == nil {
+		// Nothing was probed: a NULL key, which conflicts only under NULLS NOT
+		// DISTINCT.
+		except = 0
+	}
+	if uerr := checkUniqueIndexesForInsertExcept(o.ctx, tbl, cols, insertedLeaf, o.plan.Pos(), except); uerr != nil {
+		if bare && isUniqueViolation(uerr) {
+			return none, &upsertConflict{otherIndex: true}, nil
+		}
+		return none, nil, uerr
 	}
 	ptr, err := writeHeapRowReturning(o.ctx, rel, cols, insertedLeaf)
 	if err != nil {
-		return storage.ItemPointer{}, err
+		return none, nil, err
 	}
 	o.trackWrittenPtr(ptr)
 	// Insert the arbiter btree entry using the pre-computed Phase B key so the
@@ -1081,11 +1188,13 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 		if o.ctx.pgIndexKeyDesc(o.plan.OnConflict.ArbiterIndex) != nil {
 			k, err := o.ctx.arbiterEntryKey(o.plan.OnConflict, o.plan.Table, insertedParent, ptr, o.plan.Pos())
 			if err != nil {
-				return storage.ItemPointer{}, err
+				return none, nil, err
 			}
 			entryKey = k
 		}
-		_ = o.maintainArbiter(entryKey, ptr)
+		if raced, err = o.insertArbiterEntry(entryKey, ptr); err != nil {
+			return none, nil, err
+		}
 		// Register the speculative insertion token now that the unique index
 		// entry is visible. SettleSpec is called by the caller after
 		// probeSpeculativeConflict returns. M0100-0006b.
@@ -1100,21 +1209,39 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 		// row in every index (the maintenance below skips the arbiter).
 		k, err := o.ctx.arbiterEntryKey(o.plan.OnConflict, o.plan.Table, insertedParent, ptr, o.plan.Pos())
 		if err != nil {
-			return storage.ItemPointer{}, err
+			return none, nil, err
 		}
-		_ = o.maintainArbiter(k, ptr)
+		o.updateProbe = takeUniqueProbe(o.ctx, insertedLeaf, o.arbiterIndexOn(tbl))
+		err = o.maintainArbiter(k, ptr)
+		o.updateProbe = nil
+		if err != nil {
+			return none, nil, err
+		}
 	}
 	// Maintain all non-arbiter indexes. The arbiter was already handled above;
 	// skipping it here prevents double-insertion and expression re-evaluation.
 	// Capture each index's key so the DO UPDATE retry can reuse it without
 	// re-evaluating a side-effectful expression index. M0100-0006b.
 	specKeys, err := o.maintainNonArbiterIndexesCapture(tbl, cols, insertedLeaf, ptr, o.arbiterIndexOIDOn(tbl))
+	if bare && isUniqueViolation(err) {
+		return ptr, &upsertConflict{otherIndex: true}, nil
+	}
 	if err != nil {
-		return storage.ItemPointer{}, err
+		return none, nil, err
+	}
+	if raced {
+		cptr, crow, found, err := o.probeSpeculativeConflict(rel, cols, phaseBKey, o.ctx.Tx.XID)
+		if err != nil {
+			return none, nil, err
+		}
+		if found {
+			o.specIndexKeys, o.specInsertedLeaf = specKeys, insertedLeaf
+			return ptr, &upsertConflict{ptr: cptr, row: crow}, nil
+		}
 	}
 	o.specIndexKeys = specKeys
 	o.specInsertedLeaf = insertedLeaf
-	return ptr, nil
+	return ptr, nil, nil
 }
 
 // trackWrittenPtr records an ItemPointer written in the current statement so
@@ -1176,6 +1303,13 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// column (StatusUpdate vs StatusNoKeyUpdate).
 	var upErr error
 	if oldHdrTup, herr := storage.PageGetHeapTuple(pinned.Page(), oldPtr.Offset); herr == nil {
+		// heap_lock_tuple's TM_Updated / TM_Deleted: stamping the old version a
+		// second time would leave two live versions of the row. M0149-0124.
+		if o.updatedByOther(oldHdrTup.Header) {
+			pinned.Unlock()
+			o.ctx.Pool.Unpin(pinned)
+			return errConflictRowChanged
+		}
 		upErr = stampUpdaterXmaxNonHOT(o.ctx, pinned.Page(), oldPtr.Offset, oldHdrTup.Header, o.onConflictUpdateTouchesKeyColumn())
 	} else {
 		upErr = storage.PageSetHeapTupleXmax(pinned.Page(), oldPtr.Offset, effectiveWriterXID(o.ctx))
@@ -1236,7 +1370,14 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 		if err != nil {
 			return err
 		}
-		_ = o.maintainArbiter(key, newPtr)
+		if idx := o.arbiterIndexOn(tbl); idx != nil {
+			o.updateProbe = takeUniqueProbe(o.ctx, updatedLeaf, idx)
+		}
+		err = o.maintainArbiter(key, newPtr)
+		o.updateProbe = nil
+		if err != nil {
+			return err
+		}
 		if err := o.maintainNonArbiterIndexesForUpdate(tbl, cols, updatedLeaf, newPtr, o.arbiterIndexOIDOn(tbl)); err != nil {
 			return err
 		}
@@ -1248,6 +1389,22 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 		}
 	}
 	return nil
+}
+
+// updatedByOther reports that another transaction updated or deleted the tuple
+// and has not rolled back.
+func (o *upsertOp) updatedByOther(h storage.HeapTupleHeader) bool {
+	if o.ctx.TxnMgr == nil || storage.IsHeapTupleLockOnly(h.Infomask) {
+		return false
+	}
+	xmax := h.Xmax
+	if storage.IsHeapTupleXmaxMulti(h.Infomask) {
+		xmax = multixactUpdaterXID(o.ctx.MultiXact, xmax)
+	}
+	if xmax == storage.InvalidTransactionID || xidIsSelf(o.ctx, xmax) {
+		return false
+	}
+	return o.ctx.TxnMgr.IsXIDActive(xmax) || !isLiveForUniqueCheck(o.ctx, h.Xmin, xmax)
 }
 
 // onConflictUpdateTouchesKeyColumn reports whether the ON CONFLICT DO UPDATE
@@ -1302,6 +1459,19 @@ func (o *upsertOp) maintainArbiter(key []byte, ptr storage.ItemPointer) error {
 		return nil
 	}
 	if key == nil {
+		return nil
+	}
+	idx := o.arbiterIndexOn(o.writeTbl)
+	if idx == nil {
+		return o.insertArbiterKey(key, ptr)
+	}
+	// The new version of an updated row carries a changed arbiter key only after
+	// checkUniqueIndexesForUpdate passed it, which left a probe for it.
+	return insertUnique(uniqueStripeOf(o.ctx, idx, o.writeTbl.Columns, key), o.updateProbe, func() error { return o.insertArbiterKey(key, ptr) })
+}
+
+func (o *upsertOp) insertArbiterKey(key []byte, ptr storage.ItemPointer) error {
+	if o.arbiterTree == nil || key == nil {
 		return nil
 	}
 	return indexInsertError(o.arbiterTree.Insert(key, ptr), o.plan.OnConflict.ArbiterIndex, ptr)
@@ -1375,7 +1545,7 @@ func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols [
 			if tree == nil {
 				continue
 			}
-			if err := indexInsertError(tree.Insert(cached, ptr), idx, ptr); err != nil {
+			if err := indexInsertError(insertUniqueEntry(o.ctx, idx, cols, nil, tree, cached, ptr), idx, ptr); err != nil {
 				return err
 			}
 			continue
@@ -1523,7 +1693,7 @@ func (o *upsertOp) probeSpeculativeConflict(rel storage.RelFileNode, cols []cata
 			if selfXID != storage.InvalidTransactionID && tuple.Header.Xmin == selfXID {
 				return true
 			}
-			if !isLiveForUniqueCheck(o.ctx, tuple.Header.Xmin, tuple.Header.Xmax) {
+			if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
 				return true // dead member — try the HOT successor
 			}
 			row, derr := DecodeHeapTupleRow(cols, tuple, nil)
