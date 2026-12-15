@@ -18582,7 +18582,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - `select trim('a')` and `select trim(ch) from t` fail with `syntax error at or near ")"`; `trim(both from 'a')`
     works. PG accepts both \(gram.y func\_expr\_common\_subexpr, trim\_list\) and maps the first to btrim.
   - Read docs/design/not\_ralph/06\-goyacc\-parser\-playbook.md before changing the grammar.
-- [ ] **M0149-0001h1a43 — WRONG RESULTS: timestamp plus or minus an interval: a cast operand is rejected and the result prints `.000000`** (filed 2026-11-18 by M0149-0001h1a38; S2)
+- [x] **M0149-0001h1a43 — WRONG RESULTS: timestamp plus or minus an interval: a cast operand is rejected and the result prints `.000000`** (filed 2026-11-18 by M0149-0001h1a38; S2)
   Kind: impl
   Parent: M0149-0001h1a
   - On a timestamp column: `ts + '1 s'::interval` and `ts - '1 s'::interval` fail with `operator + requires numeric
@@ -18592,6 +18592,10 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - `date\_trunc('hour', ts)` also prints `.000000`, so the formatter problem is wider than interval arithmetic: the result column's type is not timestamp there.
   > \#\# ESCALATION 2026\-11\-18 \(S2\) — M0149\-0001h1a43: timestamp arithmetic prints a different value text
   > Valid queries fail, and a result row differs from PG's output.
+  - 2026\-12\-16 \(done\): the `.000000` output was already gone at HEAD \(both `ts \+ interval '1 s'` and `date\_trunc` print PG's text\)\. The rejection was the analyzer: it typed every cast except to date as `unknown`, so `ts \+ '1 s'::interval` failed the numeric\-operand check\. A cast to interval is now typed interval, and an interval operand that no arm accepts raises PG's 42883 "operator does not exist: interval \+ integer" with its HINT instead of 42804\. Design: docs/design/0100\-0149/m0149\-0001h1a43\-interval\-cast\-operand\.md\.
+    - Movement: none on regress \(16 interval/timestamp cases against a HEAD binary, all unchanged\)\.
+    - Test: TestPort\_TimestampPlusIntervalCast \(PG 18\.3 arm; fails on HEAD\)\.
+    - Still differs: casts to other types stay `unknown` in the analyzer, so `'1 day'::interval \+ 'abc'::text` and `ts \+ 1` keep goopg's own error text \(ledger\); EXPLAIN prints an interval literal as `''::interval` \(M0150\-0070\)\.
 - [ ] **M0149-0001h1a44 — regress polymorphism and plpgsql vary between runs on one build: `column "x" does not exist`** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
@@ -20093,6 +20097,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149\-0001h1a37
   - `create table nx\(a public\.nosuch\)` and `create table nx2\(a nosuch\)` succeed on goopg with column type `text`; PG 18\.3 raises 42704 `type "public\.nosuch" does not exist` at the type name\.
   - First step: resolve the column type in CREATE TABLE's executor path with the same lookup `typenameType` does, and raise 42704 when it is missing\.
+- [ ] **M0150-0070 — EXPLAIN prints an interval literal as `''::interval` and drops the cast of `'2 s'::interval`** \(filed 2026\-12\-16 by M0149\-0001h1a43; wrong output; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a43
+  - `explain \(verbose, costs off\) select ts \+ interval '1 s', ts \+ '2 s'::interval from t` prints `Output: \(ts \+ ''::interval\), \(ts \+ '2 s'\)` on goopg; PG 18\.3 prints `\(ts \+ '00:00:01'::interval\), \(ts \+ '00:00:02'::interval\)` — the Const's interval\_out text with its type\.
+  - First step: the EXPLAIN deparser's IntervalLit and TypedStringLit\(interval\) arms: render interval\_out of the value and the `::interval` suffix\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

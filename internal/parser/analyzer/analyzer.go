@@ -6,6 +6,7 @@ package analyzer
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 
@@ -1547,6 +1548,13 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if strings.EqualFold(x.Type.Name, "date") && (x.Type.Schema == "" || strings.EqualFold(x.Type.Schema, "pg_catalog")) {
 			return catalog.Type{Name: "date"}, nil
 		}
+		// M0149-0001h1a37 sibling, M0149-0001h1a43: a cast to interval IS an
+		// interval, so `ts + '1 s'::interval` takes the timestamp ± interval
+		// arm instead of failing the numeric-operand check as
+		// `timestamp + unknown` (PG: timestamp_pl_interval).
+		if strings.EqualFold(x.Type.Name, "interval") && (x.Type.Schema == "" || strings.EqualFold(x.Type.Schema, "pg_catalog")) {
+			return catalog.Type{Name: "interval"}, nil
+		}
 		return catalog.Type{Name: "unknown"}, nil
 	case *parser.UnaryOp:
 		opTyp, err := analyzeExpr(x.Operand, ctx)
@@ -1708,6 +1716,16 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				return t, nil
 			}
 			if !isNumericLike(leftTyp) || !isNumericLike(rightTyp) {
+				// An interval operand no arm above accepted (interval + int,
+				// interval - timestamp): PG finds no operator for the pair
+				// (42883, oper_select_candidate), M0149-0001h1a43.
+				if (strings.EqualFold(leftTyp.Name, "interval") || strings.EqualFold(rightTyp.Name, "interval")) &&
+					!isUnknownType(leftTyp) && !isUnknownType(rightTyp) && !leftTyp.IsArray && !rightTyp.IsArray {
+					ae := analyzeError(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
+						operandTypeDisplayName(x.Left, leftTyp), x.Op, operandTypeDisplayName(x.Right, rightTyp)))
+					ae.Hint = "No operator matches the given name and argument types. You might need to add explicit type casts."
+					return catalog.Type{}, ae
+				}
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires numeric operands", x.Op))
 			}
 			// Return the wider type per the coercion lattice
@@ -4416,6 +4434,16 @@ func castFamily(name string) string {
 }
 
 // pgTypeDisplayName is format_type's spelling for the modelled types.
+// operandTypeDisplayName is an operand's type as PG's operator errors print
+// it. An integer literal that fits in int4 is integer (make_const), though the
+// analyzer types every integer literal int8.
+func operandTypeDisplayName(e parser.Expr, t catalog.Type) string {
+	if c, ok := e.(*parser.IntegerConst); ok && c.Value >= math.MinInt32 && c.Value <= math.MaxInt32 {
+		return "integer"
+	}
+	return pgTypeDisplayName(t.Name)
+}
+
 func pgTypeDisplayName(name string) string {
 	switch strings.ToLower(name) {
 	case "int2", "smallint":
