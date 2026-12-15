@@ -3059,6 +3059,18 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			}
 		}
 		if col.Type.IsArray {
+			// The element typmod (varchar(n)[], numeric(p,s)[], char(n)[])
+			// is part of the stored value the RETURNING row shows.
+			// M0149-0001h1a46.
+			if row[i].Kind == KindString {
+				coerced, ok, cerr := coerceArrayTextTypmod(col.Type, row[i].StringValue())
+				if cerr != nil {
+					return cerr
+				}
+				if ok {
+					row[i] = NewStringDatum(coerced)
+				}
+			}
 			continue
 		}
 		if row[i].Kind == KindBytes && isTextLikeColumnType(col.Type.Name) {

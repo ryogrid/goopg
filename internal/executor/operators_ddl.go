@@ -7131,6 +7131,16 @@ func mergeNotNullEntries(colName string, entries []nnEntry) (name string, noInhe
 // execCreateTableAs implements `CREATE TABLE name AS SELECT …`.
 // It plans and executes the SELECT, derives column definitions from the result
 // schema, creates the table, and inserts all rows from the SELECT.  M0096-0008.
+// ctasColumnTypmod is the typmod a CREATE TABLE AS column takes from its
+// expression's type. An interval's cast typmod packs its range differently
+// from a column's (parser castType.ivCol), so it is not carried over.
+func ctasColumnTypmod(t catalog.Type) []int64 {
+	if len(t.Args) == 0 || strings.EqualFold(t.Name, "interval") {
+		return nil
+	}
+	return append([]int64(nil), t.Args...)
+}
+
 func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	// ON COMMIT is only valid on temporary tables (DefineRelation guard,
 	// tablecmds.c:799-803). execCreateTable normally runs this before
@@ -7182,8 +7192,13 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		if i < len(s.ColumnAliases) {
 			colName = s.ColumnAliases[i]
 		}
+		// The column keeps the expression's typmod (createas.c builds each
+		// ColumnDef from exprType + exprTypmod): `'abc'::varchar(5)` makes a
+		// varchar(5) column, and a bare-keyword char(n) — Name "char" with
+		// its length — must not lose the length that tells it from the
+		// one-byte "char". M0149-0001h1a46.
 		cols[i] = catalog.Column{
-			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName)},
+			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName), Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray},
 		}
 	}
 	// M0134-0002 C8: PG validates CTAS column names — both the SELECT's output
