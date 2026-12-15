@@ -19517,12 +19517,14 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Cause, from reading the code: SQLSlotChanges ends with AdvanceConfirmedFlushLSN, which moves restart\_lsn as well as confirmed\_flush to the end of what it read, past the open transaction's first record. PG \(LogicalConfirmReceivedLocation\) moves restart\_lsn only as far as a running-transactions snapshot allows. First step: use AdvanceLogicalFeedback with the decoder's SafeRestartLSN, as the walsender's feedback path does, and add a test with an open transaction.
   - 2026-12-15 \(done\): reproduced as described and fixed as proposed: the SQL decoding functions advance the slot with AdvanceLogicalFeedback and the decoder's SafeRestartLSN, as the walsender does. Design: docs/design/0100-0149/0149-0127-sql-decoding-restart-lsn.md.
     - Test: TestPort\_SQLDecodingKeepsOpenTransaction, with a PG 18.3 arm.
-- [ ] **M0149-0128 — a renamed database gets its old name back after a restart** \(filed 2026-12-01 by M0149-0125; S2 — lost catalog change, reproduced\)
+- [x] **M0149-0128 — a renamed database gets its old name back after a restart** \(filed 2026-12-01 by M0149-0125; S2 — lost catalog change, reproduced\)
   Kind: impl
   Movement: none — durability — no plan instrument
   Parent: none
   - > **ESCALATION 2026-12-01 \(S2, REPRODUCED\) — OWNER PLACEMENT NEEDED.** Filed, not selected. Not on the 038 path.
   - Reproduced \(tmp/slotdb-probe.sh\): after ALTER DATABASE app RENAME TO app2 and a clean restart, pg\_database says app again \(PG 18.3: app2\). M0149-0125 does not touch database names, but no A/B was run. First step: check whether the rename \(M0134-0117\) updates the pg\_database heap row that reloadDatabasesFromHeap reads.
+  - 2026-12-15 \(done\): confirmed: the rename changed only the in\-memory registry, never the pg\_database row startup reads. The row now gets a new version with the new name and its index entries. A PG 18.3 standby had kept the old name too. Design: docs/design/0100-0149/0149-0128-database-rename-durability.md.
+    - Test: TestPort\_RenamedDatabaseSurvivesRestart \(fails with the fix switched off\).
 - [ ] **M0149-0129 — creating a logical slot logs no running-xacts record, so PG 18.3 decodes nothing from it** \(filed 2026-12-01 by M0149-0125; C2, reproduced; nearby, not worked\)
   Kind: impl
   Movement: none — logical decoding — no plan instrument

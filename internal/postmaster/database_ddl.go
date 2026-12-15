@@ -538,10 +538,8 @@ func databaseRenameFromAlter(norm string) (name, newName string, ok bool) {
 // the currently-open-database check. Not modelled here (see the deferral
 // ledger): the superuser/CREATEDB-and-owner privilege check PG runs before
 // the rename (like every other database-DDL privilege check in this
-// handler, accept-and-ignore today), and re-syncing the shared pg_database
-// heap row's datname column (sys_pg_database.go) — goopg's own `SELECT *
-// FROM pg_database` is served from the registry via VirtualRows, so this
-// only affects a real-PG standby streaming goopg's WAL. M0134-0117.
+// handler, accept-and-ignore today). The shared pg_database heap row gets the
+// new name too (M0149-0128). M0134-0117.
 func (s *Server) renameDatabase(name, newName, liveDBName string) error {
 	im, isInMem := s.cfg.Catalog.(*catalog.InMemory)
 	if !isInMem || im == nil {
@@ -555,6 +553,15 @@ func (s *Server) renameDatabase(name, newName, liveDBName string) error {
 	}
 	if im.HasDatabase(newName) {
 		return &databaseDDLError{code: errcodes.DuplicateObject, msg: fmt.Sprintf("database %q already exists", newName)}
+	}
+	// The pg_database row first: startup reads the name back from it.
+	// M0149-0128.
+	if oid := im.DatabaseOid(name); oid != 0 {
+		if err := s.runPgDatabaseHeapTxn(func(ectx *executor.Context) error {
+			return executor.RenamePgDatabaseCatalogRow(ectx, catalog.PgDatabaseRowOid(oid), newName)
+		}); err != nil {
+			return err
+		}
 	}
 	if !im.RenameDatabase(name, newName) {
 		return &databaseDDLError{code: errcodes.UndefinedObject, msg: fmt.Sprintf("database %q does not exist", name)}
