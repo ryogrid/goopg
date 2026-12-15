@@ -1471,6 +1471,17 @@ func evalUnary(op parser.OpCode, d Datum, pos int) (Datum, error) {
 		case KindInterval:
 			// Unary interval negation (interval_um). (unimplemented_feat #5(d-iv))
 			return negateInterval(d, pos)
+		case KindString:
+			// numeric_uminus of NaN / ±Infinity (P0-E9).
+			switch numericSpecialOf(d) {
+			case numNaN:
+				return d, nil
+			case numPInf:
+				return NewStringDatum("-Infinity"), nil
+			case numNInf:
+				return NewStringDatum("Infinity"), nil
+			}
+			return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: "operator unary - requires integer or numeric"}
 		default:
 			return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: "operator unary - requires integer or numeric"}
 		}
@@ -1819,6 +1830,10 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 		// scale-aligning helpers.  Also try to parse string
 		// operands as numeric (columns loaded via INSERT may be
 		// stored as strings before the type system enforces types).
+		// NaN and ±Infinity first: parseNumeric cannot read them (P0-E9).
+		if res, ok, err := numericSpecialArith(op, left, right); ok {
+			return res, err
+		}
 		if left.Kind == KindString {
 			if m, s, err := parseNumeric(left.StringValue()); err == nil {
 				left = newNumeric(m, int(s))
@@ -1848,6 +1863,9 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 	case parser.OpMul, parser.OpDiv, parser.OpMod:
 		// String operands can be parsed as numeric (same as in OpAdd/OpSub above).
 		// Handles cases like random()*0 where random() returns a string-formatted float. M0097-0042.
+		if res, ok, err := numericSpecialArith(op, left, right); ok {
+			return res, err
+		}
 		if left.Kind == KindString {
 			if m, s, err := parseNumeric(left.StringValue()); err == nil {
 				left = newNumeric(m, int(s))
@@ -3813,6 +3831,23 @@ func evalDateAdd(x *optimizer.FuncCall, subtract bool, slot SlotView, ctx *Conte
 	return addTimeIntervalInZone(args[0], args[1], subtract, x.Pos(), zone)
 }
 
+// numericSpecialDatum is the Datum of a numeric NaN or ±Infinity: the string
+// with numeric_out's spelling, which applyAgg, comparison and output already
+// recognise. ok is false for any other text. The numeric cast and the heap
+// decode share it, so a stored special reads back as the value that was
+// written (P0-E9).
+func numericSpecialDatum(s string) (Datum, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "nan":
+		return NewStringDatum("NaN"), true
+	case "inf", "infinity", "+inf", "+infinity":
+		return NewStringDatum("Infinity"), true
+	case "-inf", "-infinity":
+		return NewStringDatum("-Infinity"), true
+	}
+	return Datum{}, false
+}
+
 // lookupTimeZoneName is lookup_timezone (DecodeTimezoneNameToTz): an
 // abbreviation from the session's timezone_abbreviations set — a fixed one
 // becomes a POSIX fixed-offset zone, a dynamic one the zone it stands for — or
@@ -4748,6 +4783,13 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 	// handles these implicitly; goopg v0 mirrors that behaviour
 	// for the common pairs that appear in TPC-H.
 	a, b = promoteCrossKind(a, b)
+
+	// A numeric NaN or ±Infinity (a string Datum) against a number orders as
+	// cmp_numerics does: -Infinity < every finite value < Infinity < NaN. The
+	// text fallback below put -Infinity above -3. P0-E9.
+	if c, ok := compareNumericSpecial(a, b); ok {
+		return c, nil
+	}
 
 	// NUMERIC ↔ INT: promote int to numeric so the comparison is
 	// scale-aware. NUMERIC ↔ NUMERIC: align scales then compare
@@ -6956,16 +6998,8 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		case KindString:
 			s := strings.TrimSpace(d.StringValue())
 			// NaN and Infinity (including abbreviated forms) are valid numeric special values.
-			// Normalize to canonical capitalization so applyAgg's switch can match them.
-			if strings.EqualFold(s, "nan") {
-				return NewStringDatum("NaN"), nil
-			}
-			if strings.EqualFold(s, "inf") || strings.EqualFold(s, "infinity") ||
-				strings.EqualFold(s, "+inf") || strings.EqualFold(s, "+infinity") {
-				return NewStringDatum("Infinity"), nil
-			}
-			if strings.EqualFold(s, "-inf") || strings.EqualFold(s, "-infinity") {
-				return NewStringDatum("-Infinity"), nil
+			if special, ok := numericSpecialDatum(s); ok {
+				return special, nil
 			}
 			mantissa, scale, err := parseNumeric(s)
 			if err != nil {
@@ -16238,6 +16272,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					n = -n
 				}
 				return Datum{Kind: KindInt, Int: n}, nil
+			}
+			// numeric_abs of -Infinity is Infinity; NaN and Infinity stay (P0-E9).
+			if numericSpecialOf(v) == numNInf {
+				return NewStringDatum("Infinity"), nil
 			}
 			// Numeric abs
 			if v.Kind == KindNumeric || v.Kind == KindString {

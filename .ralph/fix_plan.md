@@ -1276,7 +1276,7 @@ heuristic stays live.)
       tpcds\-fireset PASS with no fires \(plans byte\-identical on both corpora\)\.
     - Left: viewPlanDepth is a process\-wide atomic view\-nesting guard \(ledger 2026\-10\-19\)\.
 
-- [ ] **P0\-E9 — a seq scan silently drops every row whose `numeric` column holds NaN or ±Infinity**
+- [x] **P0\-E9 — a seq scan silently drops every row whose `numeric` column holds NaN or ±Infinity**
   \(filed 2026\-10\-21 by the loop, M0122\-0012 slice 22 investigation; S2 — wrong results\)\.
   Kind: impl
   Movement: none — correctness fix — no plan instrument \(repro rows 3 → 6, PG 18\.3 returns 6\)
@@ -1296,6 +1296,9 @@ heuristic stays live.)
     instead\. Then check numeric comparison, sort, hash keys \(datumToInt64Key must reject a special\) and
     aggregates against PG\.
   - Expected instrument: the repro identical to `analysis/p0e9/pg18\.out`; TPC\-H/TPC\-DS values unchanged\.
+  - 2026\-12\-15 \(done\): the heap decode now returns the NaN/Infinity string Datum the numeric cast makes \(numericSpecialDatum\); seqScanOp raises XX001 instead of skipping an undecodable tuple; arithmetic, comparison, unary minus and abs follow numeric\.c for the specials\. Repro identical to pg18\.out\. Design: docs/design/0100\-0149/p0\-e9\-numeric\-nan\-infinity\-rows\.md\.
+    - Movement: regress numeric 871→864, window 1058→1026 \(against a HEAD binary; no other of 39 cases moved\)\.
+    - Test: TestPort\_NumericSpecialValuesScan \(PG 18\.3 arm; fails with the decode fix switched off\)\. Nearby: M0150\-0052, M0150\-0053\.
 
 - [ ] **P0\-E10 — an integer operand IN a list of unknown literals compares as text**
   \(filed 2026\-10\-22 by the loop, M0122\-0012 slice 43 investigation; S2 — wrong results\)\.
@@ -19931,6 +19934,19 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149-0001h1a75
   - `SELECT date_trunc('day', '2020-07-01 12:00+00')` returns a timestamptz; PG 18.3 raises 42725 `function date_trunc(unknown, unknown) is not unique` with a hint.
   - First step: the function resolution for builtins with several datetime overloads; an untyped second argument must stay ambiguous between timestamp, timestamptz and interval.
+- [ ] **M0150-0052 — numeric functions and window RANGE frames mishandle NaN and ±Infinity** \(filed 2026\-12\-15 by P0\-E9; wrong results, reproduced in regress; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E9
+  - Since P0\-E9 the rows holding specials reach these paths: `gcd\('Infinity', 42\)` returns 42 \(PG: NaN\), and window frames `RANGE BETWEEN 'inf' PRECEDING AND 'inf' FOLLOWING` over a numeric/float column give other first\_value/last\_value rows than PG \(regress numeric and window diffs\)\.
+  - First step: list every numeric function in the numeric regress diff that receives a special \(gcd, lcm, trunc, round, width\_bucket, …\) and port numeric\.c's NUMERIC\_IS\_SPECIAL branch for each; then in\_range\_numeric\_numeric for the window offsets\.
+- [ ] **M0150-0053 — FK checks and the apply worker skip a tuple they cannot decode** \(filed 2026\-12\-15 by P0\-E9; possible S2 — an FK check could pass on a row it never read; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E9
+  - > **ESCALATION 2026\-12\-15 \(possible S2, not reproduced\) — OWNER PLACEMENT NEEDED\.** Filed, not selected\.
+  - P0\-E9 made seqScanOp raise on a decode error\. operators\_fk\.go \(two DecodeHeapTupleRow sites\) and applyworker\_lookup\.go still `continue` past such a tuple, so a referencing row the decoder cannot read is invisible to an FK check, and a row is invisible to the apply worker\. No such tuple is known to exist after P0\-E9\.
+  - First step: raise the same XX001 error there \(scanDecodeError\) and run the FK and subscription TAP tests\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

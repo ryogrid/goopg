@@ -2081,6 +2081,12 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		if err != nil {
 			return Datum{}, 0, err
 		}
+		// NaN and ±Infinity (NUMERIC_SPECIAL, or a legacy text spelling) are the
+		// string Datums the numeric cast produces for them; parseNumeric
+		// cannot read them, and the scan used to drop the row. P0-E9.
+		if special, ok := numericSpecialDatum(text); ok {
+			return special, n, nil
+		}
 		if v, scale, ok := parseNumericFastInt(text); ok {
 			return Datum{Kind: KindNumeric, Int: v, Scale: scale}, n, nil
 		}

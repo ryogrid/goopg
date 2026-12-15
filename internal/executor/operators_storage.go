@@ -2037,6 +2037,15 @@ func (o *seqScanOp) Close() error {
 // count.
 func (o *seqScanOp) setFilterRemoveCounter(p *int64) { o.filterRemoved = p }
 
+// scanDecodeError is the error a seq scan raises for a tuple it cannot decode.
+// The scan used to skip such a tuple, so a value the decoder could not read
+// (numeric NaN, P0-E9) vanished from every result while count(*), which
+// decodes nothing, still counted it. PostgreSQL reads every visible tuple or
+// fails.
+func scanDecodeError(err error) error {
+	return &ExecError{Code: "XX001", Message: fmt.Sprintf("could not decode tuple: %v", err)}
+}
+
 func (o *seqScanOp) Next() (TupleSlot, error) {
 	rel := o.rel
 	o.deferPending = false
@@ -2317,7 +2326,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 					if o.pinned != nil {
 						o.pinned.RUnlock()
 					}
-					continue
+					return nil, scanDecodeError(derr)
 				}
 				// A toasted value in the prefix would be judged un-detoasted,
 				// which could differ from what filterOp sees. Rare (the
@@ -2367,7 +2376,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 					if o.pinned != nil {
 						o.pinned.RUnlock()
 					}
-					continue
+					return nil, scanDecodeError(derr)
 				}
 				// EX1-01: stamp the undeformed tail when the debug flag is
 				// armed; any consumer read past survivorBound then panics
@@ -2390,7 +2399,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 					if o.pinned != nil {
 						o.pinned.RUnlock()
 					}
-					continue
+					return nil, scanDecodeError(derr)
 				}
 				if scanNeedsDetoast(hasExternal, o.scanRow, from) {
 					if o.probeDeferInfo != nil {
@@ -2400,7 +2409,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 						if o.pinned != nil {
 							o.pinned.RUnlock()
 						}
-						continue
+						return nil, scanDecodeError(derr)
 					}
 				} else {
 					for i := from; i < survivorBound; i++ {
@@ -2419,14 +2428,14 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 					if o.pinned != nil {
 						o.pinned.RUnlock()
 					}
-					continue
+					return nil, scanDecodeError(derr)
 				}
 				poisonDeformTail(o.scanRow, survivorBound)
 			} else if err := o.decodeScanRow(tuple.Data, tuple.Bitmap, storedNatts); err != nil {
 				if o.pinned != nil {
 					o.pinned.RUnlock()
 				}
-				continue
+				return nil, scanDecodeError(err)
 			}
 			row := o.scanRow
 	// take2: the invariant P4-01b broke — this operator's row must be as wide
