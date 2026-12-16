@@ -18061,7 +18061,18 @@ func exprType(e Expr) catalog.Type {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
-		case parser.OpAnd, parser.OpOr, parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe, parser.OpLike, parser.OpNotLike:
+		case parser.OpAnd, parser.OpOr, parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe, parser.OpLike, parser.OpNotLike,
+			parser.OpILike, parser.OpNotILike, parser.OpRegexMatch, parser.OpRegexIMatch, parser.OpRegexNoMatch, parser.OpRegexINoMatch,
+			parser.OpContains, parser.OpContainedBy, parser.OpOverLeft, parser.OpOverRight, parser.OpAdjacent:
+			// Pattern, containment and position operators are boolean for
+			// every operand type (pg_operator oprresult = bool).
+			return catalog.Type{Name: "bool"}
+		case parser.OpOverlap:
+			// && is boolean overlap except tsquery && tsquery, which builds a
+			// tsquery (tsquery_and).
+			if strings.EqualFold(exprType(x.Left).Name, "tsquery") {
+				return catalog.Type{Name: "tsquery"}
+			}
 			return catalog.Type{Name: "bool"}
 		case parser.OpBitAnd, parser.OpBitOr, parser.OpBitXor:
 			// Bitwise ops return the promoted integer type of both operands.
@@ -18107,6 +18118,13 @@ func exprType(e Expr) catalog.Type {
 		return catalog.Type{Name: "unknown"}
 	case *ExtractExpr:
 		return catalog.Type{Name: "int8"}
+	case *InExpr, *ExistsExpr, *IsNullExpr, *IsBoolExpr, *IsDistinctFromExpr:
+		// IN / ANY / ALL, EXISTS, IS [NOT] NULL, IS [NOT] TRUE/FALSE/UNKNOWN
+		// and IS [NOT] DISTINCT FROM are boolean predicates (ScalarArrayOpExpr,
+		// SubLink, NullTest, BooleanTest, DistinctExpr all have type bool in
+		// nodeFuncs.c exprType). Without these arms the column was advertised
+		// as text. ExprResultType has the same arm.
+		return catalog.Type{Name: "bool"}
 	case *FuncCall:
 		// Aggregates carry their own Type field (set by
 		// buildAggregateCall) on the AggregateCall path, but free
@@ -18143,6 +18161,10 @@ func exprType(e Expr) catalog.Type {
 			"has_column_privilege", "has_any_column_privilege", "has_sequence_privilege",
 			"has_function_privilege", "has_type_privilege", "has_largeobject_privilege":
 			return catalog.Type{Name: "bool"} // M0149-0001h / h1 / h1a
+		case "is_normalized":
+			return catalog.Type{Name: "bool"} // IS [NOT] NORMALIZED (varlena.c unicode_is_normalized)
+		case "normalize":
+			return catalog.Type{Name: "text"}
 		case "to_regtypemod":
 			return catalog.Type{Name: "int4"} // M0149-0001h1a13
 		case "pg_get_replica_identity_index":

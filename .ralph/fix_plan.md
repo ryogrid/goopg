@@ -2950,7 +2950,7 @@ Priority` banner at the head of this file currently says (item 10 tail as of
     - Gates: units, internal/postmaster, TestPort\_RegressSuite, tpch\-spotcheck, sf025\.
   Movement: none — catalog/executor correctness — no plan instrument \(dbsize builtins only\)
 
-- [ ] **Boolean predicate columns are advertised as `text`** \(found 2026\-10\-14 during M0122\-0009 S7\)\.
+- [x] **Boolean predicate columns are advertised as `text`** \(found 2026\-10\-14 during M0122\-0009 S7\)\.
   Kind: bug
   Placement: below item 10 \(owner decision 2026\-10\-16, S7 carve\-out\) — filed, does not displace parity work\.
     Formerly "S2 defect awaiting owner placement" \(wrong result type on the wire: a typed client decodes `t` as a
@@ -2965,6 +2965,10 @@ Priority` banner at the head of this file currently says (item 10 tail as of
   - First step: add the arms \(bool for every predicate node\), then sweep the remaining predicate shapes with
     `\\gdesc` against PG\.
   - Expected instrument: regress cases whose psql alignment depends on the column type; a wire\-type test\.
+  - 2026\-12\-16 \(done\): exprType returns bool for InExpr, ExistsExpr, IsNullExpr, IsBoolExpr, IsDistinctFromExpr, ILIKE, the regex matches, `@>` `<@` `&<` `&>` `\-\|\-` and `&&` \(tsquery && tsquery stays tsquery\), and for is\_normalized\. Design: docs/design/0100\-0149/m0122\-0009\-bool\-predicate\-column\-types\.md\.
+    - Movement: none — 18 regress cases unchanged against a HEAD build \(psql aligns boolean like text\); fire set no plan change; TPC\-H arm values identical, sf025 PASS\.
+    - Test: TestPort\_PredicateColumnsAreBoolean \(PG 18\.3 arm; fails on HEAD\)\.
+    - Filed: M0150\-0084 \(jsonb `?`, `^@` unsupported\), M0150\-0085 \(IS JSON syntax error\)\.
 
 - [ ] **GUC range errors use goopg's own wording** \(measured 2026\-09\-24\):
   `SET geqo\_effort = 11` reports `value 11 out of range [1, 10]`; PG
@@ -20242,6 +20246,20 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: P0\-E31
   - `select a from plt1\_e where ltrim\(c, 'A'\) = '0002'` scans both partitions on goopg; PG 18\.3 scans only plt1\_e\_p2 \(partprune\.c match\_clause\_to\_partition\_key matches an expression key by equal\(\)\)\. Results are correct\.
   - First step: the planner's partition pruning — match a qual operand against the resolved key expression, not only a key column\.
+
+- [ ] **M0150-0084 — jsonb `?` and text `^@` are rejected as unsupported operators** \(filed 2026\-12\-16; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: Boolean predicate columns task \(M0122\-0009 lineage\)
+  - `select e ? 'k' from t` \(e jsonb\) and `select b ^@ 'a' from t` \(b text\) fail with `unsupported operator "?"` / `"^@"`; PG 18\.3 evaluates both \(jsonb\_exists, starts\_with\)\. `?\|` and `?&` likely share the gap\.
+  - First step: the parser/planner operator table — map `?`, `?\|`, `?&` to jsonb\_exists / jsonb\_exists\_any / jsonb\_exists\_all and `^@` to starts\_with\.
+
+- [ ] **M0150-0085 — `IS \[NOT\] JSON` is a syntax error** \(filed 2026\-12\-16; valid statement rejected; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: Boolean predicate columns task \(M0122\-0009 lineage\)
+  - `select b IS NOT JSON from t` → `syntax error at or near "JSON"`; PG 18\.3 supports `IS \[NOT\] JSON \[VALUE \| ARRAY \| OBJECT \| SCALAR\] \[WITH \| WITHOUT UNIQUE KEYS\]` \(gram\.y json\_predicate, JsonIsPredicate\)\.
+  - First step: grammar rule plus a JsonIsPredicate evaluator; read the goyacc playbook §12 first\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
