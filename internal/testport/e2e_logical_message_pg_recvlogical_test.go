@@ -128,10 +128,14 @@ func TestE2E_LogicalMessageReachesPgRecvlogical(t *testing.T) {
 	if !bytes.Contains(data, []byte("public\x00lm_t\x00")) {
 		t.Errorf("Relation message does not name namespace public:\n% x", data)
 	}
-	// The transactional message sits inside a BEGIN ... COMMIT; the
-	// non-transactional one does not.
-	lastB := bytes.LastIndexByte(data[:inXact], 'B')
-	if lastB < 0 || bytes.IndexByte(data[lastB:inXact], 'C') >= 0 {
-		t.Errorf("transactional message is not inside a BEGIN/COMMIT:\n% x", data)
+	// The transactional message is its transaction's first change, so the
+	// record before it is that transaction's BEGIN: 'B' lsn(8) ts(8) xid(4)
+	// = 21 bytes, then the newline pg_recvlogical writes after each record
+	// (-F 1 output). The check is positional: searching back for a 'B' and
+	// then for a 'C' byte failed whenever BEGIN's commit timestamp held 0x43
+	// (AI-20261214-013440-001).
+	const beginLen = 21
+	if hdr, begin := inXact-10, inXact-10-1-beginLen; begin < 0 || data[begin] != 'B' || data[hdr-1] != '\n' {
+		t.Errorf("transactional message does not directly follow its transaction's BEGIN:\n% x", data)
 	}
 }
