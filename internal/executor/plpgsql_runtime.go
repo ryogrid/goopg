@@ -946,7 +946,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			// Several output parameters make the result a record of the final
 			// row's columns (M0146-0165).
 			if routineOutParamCount(r) > 1 {
-				out = NewStringDatum(recordText(row))
+				out = NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row)))
 			}
 			if _, nextErr2 := op.Next(); nextErr2 != EOF {
 				if nextErr2 != nil {
@@ -1192,7 +1192,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 			// Several output parameters (OUT, INOUT or RETURNS TABLE columns):
 			// each row is a record of them (M0146-0165).
 			if nOut > 1 {
-				out = append(out, NewStringDatum(recordText(row)))
+				out = append(out, NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row))))
 				continue
 			}
 			coerced, err := coerceDatumToType(row[0], retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
@@ -1279,7 +1279,7 @@ func routineOutParamCount(r *catalog.Routine) int {
 // end of its body: the single output variable's value, or a record of all of
 // them in declaration order (pl_exec.c: the out-parameter row is the
 // function's result). An unnamed output is NULL.
-func plpgsqlOutParamResult(r *catalog.Routine, frame *plpgsqlFrame) Datum {
+func plpgsqlOutParamResult(ctx *Context, r *catalog.Routine, frame *plpgsqlFrame) Datum {
 	var vals []Datum
 	for i, mode := range r.ArgModes {
 		if mode != "o" && mode != "b" {
@@ -1296,7 +1296,7 @@ func plpgsqlOutParamResult(r *catalog.Routine, frame *plpgsqlFrame) Datum {
 	if len(vals) == 1 {
 		return vals[0]
 	}
-	return NewStringDatum(recordText(vals))
+	return NewStringDatum(recordText(regFieldsAsNames(ctx, routineOutTypeNames(r), vals)))
 }
 
 func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos int) ([]Datum, error) {
@@ -1713,7 +1713,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	// A function with output parameters returns them on reaching the end of its
 	// body; there is no "control reached end" error (M0146-0165).
 	if hasOut {
-		return plpgsqlOutParamResult(r, frame), nil
+		return plpgsqlOutParamResult(ctx, r, frame), nil
 	}
 	// VOID functions may fall off the end without an explicit RETURN. M0097-0025.
 	if strings.EqualFold(r.ReturnType.Name, "void") {
@@ -2112,7 +2112,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			// With output parameters a bare RETURN returns them (M0146-0165).
 			if !r.IsProcedure && routineHasOutParams(r) {
-				return plpgsqlOutParamResult(r, frame), flowReturn, nil
+				return plpgsqlOutParamResult(ctx, r, frame), flowReturn, nil
 			}
 			if !strings.EqualFold(r.ReturnType.Name, "void") {
 				return Datum{}, flowNone, &ExecError{
@@ -2165,7 +2165,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			// Used by RETURNS TABLE functions. M0097-0028. Non-string outputs
 			// render through their output function (M0146-0165).
 			if routineHasOutParams(r) {
-				frame.returnNextRows = append(frame.returnNextRows, plpgsqlOutParamResult(r, frame))
+				frame.returnNextRows = append(frame.returnNextRows, plpgsqlOutParamResult(ctx, r, frame))
 			}
 			return Datum{}, flowNone, nil
 		}
@@ -2226,6 +2226,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			} else if len(row) > 1 {
 				// Pack multi-column row as PostgreSQL composite text (v1,v2,...).
 				// Use datumForCompositeText for correct integer/bool/etc. formatting.
+				row = regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row)
 				var buf strings.Builder
 				buf.WriteByte('(')
 				for i, d := range row {
