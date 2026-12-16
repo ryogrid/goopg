@@ -1729,7 +1729,7 @@ heuristic stays live.)
     applies only to the migrating cluster's own pre\-S3 WAL\)\. Still open until the verification above runs\.
   - **Owner triage 2026-12-12 (HEAD cb2c2ad5d):** fixed (900c5bbe9): template1 writes replay into template1.
   Movement: none — closed by owner triage, no code change
-- [ ] **M0122\-0008a — apply `pg_db_role_setting` at session start: `ALTER DATABASE / ROLE … SET` never reaches a new connection**
+- [x] **M0122\-0008a — apply `pg_db_role_setting` at session start: `ALTER DATABASE / ROLE … SET` never reaches a new connection**
   \(filed 2026\-11\-15 by the loop, found while verifying M0149\-0001a1 S2; below\-item\-10 fallback, not S2: no wrong
   query result, a missing session\-setup step\)\.
   Kind: impl
@@ -1746,6 +1746,10 @@ heuristic stays live.)
     and apply each through the GUC set path with the matching source; `SHOW` / `pg_settings.source` must report
     `database` / `user` / `database user`\.
   - Expected instrument: Movement: none — correctness fix — no plan instrument\.
+  - 2026\-12\-16 \(done\): applyDbRoleSettings \(internal/postmaster/db\_role\_settings\.go\) applies \(0,0\), \(db,0\), \(0,role\), \(db,role\) through SetStartup before the startup packet's options and before the SET\-privilege hook\. Storage fixes found on the way: settings keyed by the named database's own oid \(any database, 3D000 for a missing one\), every database's row rendered, rows dropped with DROP DATABASE, ALTER ROLE ALL IN DATABASE routed to the database store \(one PG row\), the \(0,0\) row reloaded as a role row\. Design: docs/design/0100\-0149/m0122\-0008a\-db\-role\-settings\-session\-start\.md\.
+    - Movement: none — regress database, foreign\_data, lock, guc unchanged against a HEAD build \(they open no session after their ALTERs\)\.
+    - Test: TestPort\_DbRoleSettingsAppliedAtSessionStart \(PG 18\.3 arm, two restarts; fails on HEAD\)\.
+    - Not done: pg\_settings\.source \(M0149\-0085, static pg\_settings\); the WARNING for an invalid stored entry\.
 - [x] **P0\-E32 — `ALTER TABLE … ADD COLUMN … DEFAULT <const>` loses attmissingval across a restart: old rows read NULL**
   \(filed 2026\-11\-15 by the loop, found while verifying M0149\-0001a1 S1 WAL replay; S2 — wrong results\)\.
   Kind: impl

@@ -2119,6 +2119,8 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 			return true, "", lerr
 		}
 		defer releaseTblspc()
+		// Its pg_db_role_setting rows go with it (dropdb's DropSetting).
+		settingOid, hasSettingOid := s.settingDatabaseOid(name)
 		if err := cat.DropDatabase(name); err != nil {
 			if errors.Is(err, catalog.ErrDatabaseNotFound) {
 				// Unreachable in practice (HasDatabase above already
@@ -2132,6 +2134,11 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 				}
 			}
 			return true, "", err
+		}
+		if hasSettingOid {
+			if err := s.dropDatabaseSettings(settingOid); err != nil {
+				return true, "", err
+			}
 		}
 		if s.cfg.WAL != nil {
 			// B4.6 Stage 3: journal a real RM_DBASE XLOG_DBASE_DROP record
@@ -2358,15 +2365,13 @@ func (s *Server) applyAlterDatabaseConfig(op alterDatabaseConfigOp, liveDBName s
 	if !ok {
 		return false, "", nil
 	}
-	if !strings.EqualFold(strings.Trim(op.dbName, `"`), liveDBName) {
-		// Not the connection's own database: real multi-database storage
-		// isolation does not exist in goopg v0 (mirrors CREATE DATABASE's
-		// package-doc scope note and execDatabaseACLChange's identical
-		// datacl restriction), so there is no registry to write into for
-		// any other name. Silent success matches PG's own behaviour for a
-		// database the caller has CONNECT/ownership rights on (goopg has
-		// no cross-database permission model to reject this differently).
-		return true, "", nil
+	// The setting is stored under the named database's own pg_database oid,
+	// whichever database the session is connected to (AlterDatabaseSet,
+	// commands/dbcommands.c). M0122-0008a.
+	dbOid, found := s.settingDatabaseOid(op.dbName)
+	if !found {
+		return true, "", &databaseDDLError{code: errcodes.UndefinedDatabase,
+			msg: fmt.Sprintf("database %q does not exist", strings.Trim(op.dbName, `"`))}
 	}
 	if op.fromCurrent {
 		// Resolve the live session's CURRENT effective value now (mirrors
@@ -2403,7 +2408,6 @@ func (s *Server) applyAlterDatabaseConfig(op alterDatabaseConfigOp, liveDBName s
 		}
 		op.configName = name
 	}
-	dbOid := catalog.PostgresDBOid
 	switch {
 	case op.resetAll:
 		cat.ResetAllDatabaseConfig(dbOid)

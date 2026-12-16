@@ -6621,10 +6621,23 @@ type roleSettingKey struct {
 	DBOid   uint32
 }
 
+// isDatabaseSettingKey reports whether (roleOid, dbOid) names a database's
+// own pg_db_role_setting row: ALTER ROLE ALL IN DATABASE d SET writes the
+// same (d, 0) row as ALTER DATABASE d SET (AlterSetting,
+// catalog/pg_db_role_setting.c), so the role-config methods keep it in the
+// database store — one row, one store, one heap tuple. M0122-0008a.
+func isDatabaseSettingKey(roleOid, dbOid uint32) bool {
+	return roleOid == 0 && dbOid != 0
+}
+
 // SetRoleConfig upserts an `ALTER ROLE ... [IN DATABASE ...] SET name =
 // value` override, mirroring SetDatabaseConfig's in-place-replace-or-append
 // semantics. M0119-0004-ACLHEAP (ALTER ROLE ... SET follow-up).
 func (c *InMemory) SetRoleConfig(roleOid, dbOid uint32, name, value string) {
+	if isDatabaseSettingKey(roleOid, dbOid) {
+		c.SetDatabaseConfig(dbOid, name, value)
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := roleSettingKey{RoleOID: roleOid, DBOid: dbOid}
@@ -6645,6 +6658,10 @@ func (c *InMemory) SetRoleConfig(roleOid, dbOid uint32, name, value string) {
 // pg_db_role_setting stops emitting a phantom row with a blank setconfig
 // array.
 func (c *InMemory) ResetRoleConfig(roleOid, dbOid uint32, name string) {
+	if isDatabaseSettingKey(roleOid, dbOid) {
+		c.ResetDatabaseConfig(dbOid, name)
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	key := roleSettingKey{RoleOID: roleOid, DBOid: dbOid}
@@ -6665,6 +6682,10 @@ func (c *InMemory) ResetRoleConfig(roleOid, dbOid uint32, name string) {
 // ResetAllRoleConfig clears every override for (roleOid, dbOid) (`ALTER
 // ROLE ... [IN DATABASE ...] RESET ALL`).
 func (c *InMemory) ResetAllRoleConfig(roleOid, dbOid uint32) {
+	if isDatabaseSettingKey(roleOid, dbOid) {
+		c.ResetAllDatabaseConfig(dbOid)
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.roleSettings, roleSettingKey{RoleOID: roleOid, DBOid: dbOid})
@@ -6673,6 +6694,9 @@ func (c *InMemory) ResetAllRoleConfig(roleOid, dbOid uint32) {
 // RoleConfigEntries returns a copy of (roleOid, dbOid)'s setconfig entries
 // ("name=value" strings, insertion order), or nil when none are set.
 func (c *InMemory) RoleConfigEntries(roleOid, dbOid uint32) []string {
+	if isDatabaseSettingKey(roleOid, dbOid) {
+		return c.DatabaseConfigEntries(dbOid)
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	entries := c.roleSettings[roleSettingKey{RoleOID: roleOid, DBOid: dbOid}]
@@ -13059,13 +13083,20 @@ func (c *InMemory) registerSystemTables() {
 	}
 	pgDbRoleSetting.VirtualRows = func() [][]string {
 		var out [][]string
-		dbOid := PostgresDBOid
-		if entries := c.DatabaseConfigEntries(dbOid); len(entries) > 0 {
-			out = append(out, []string{
-				strconv.FormatUint(uint64(dbOid), 10),
-				"0",
-				optionsArrayLiteral(entries),
-			})
+		// One setrole=0 row per database with ALTER DATABASE settings,
+		// keyed by the oid pg_database displays (M0122-0008a).
+		for _, name := range c.ListDatabases() {
+			dbOid, ok := c.DatabaseDisplayOIDByName(name)
+			if !ok {
+				continue
+			}
+			if entries := c.DatabaseConfigEntries(dbOid); len(entries) > 0 {
+				out = append(out, []string{
+					strconv.FormatUint(uint64(dbOid), 10),
+					"0",
+					optionsArrayLiteral(entries),
+				})
+			}
 		}
 		// setrole != 0 rows: `ALTER ROLE ... [IN DATABASE ...] SET ...`
 		// (M0119-0004-ACLHEAP, ALTER ROLE ... SET follow-up). DBOid is 0 for

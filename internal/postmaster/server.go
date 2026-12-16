@@ -1628,6 +1628,9 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// runPostStartupLoop replaces it with one that follows SET ROLE. Other
 	// errors are still ignored, where PG's are FATAL too (ledgered).
 	// M0149-0080g.
+	// ALTER DATABASE / ROLE ... SET values (pg_db_role_setting) are the
+	// session's starting values below the startup packet's. M0122-0008a.
+	s.applyDbRoleSettings(sess, params["database"], user)
 	sess.SetPrivilegeHook(
 		func() string { return s.nonSuperuserName(user) },
 		func(role, name string) bool { return executor.ParameterSetAllowed(s.cfg.Catalog, role, name) })

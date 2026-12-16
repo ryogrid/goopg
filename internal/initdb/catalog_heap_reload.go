@@ -1774,6 +1774,10 @@ func reloadDbRoleSettingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 	if err != nil {
 		return err
 	}
+	// A database created by CREATE DATABASE can own oid 16384 itself; its
+	// rows are then its own, not the legacy postgres placeholder's
+	// (databases reload before this, open.go). M0122-0008a.
+	_, legacyOwned := cat.DatabaseNameByDisplayOID(catalog.FirstUserOID)
 	for _, r := range rows {
 		c := r.(cfgRow)
 		for _, entry := range c.entries {
@@ -1783,7 +1787,7 @@ func reloadDbRoleSettingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 			}
 			name, value := entry[:eq], entry[eq+1:]
 			setDatabase := c.setDatabase
-			if setDatabase == catalog.FirstUserOID {
+			if setDatabase == catalog.FirstUserOID && !legacyOwned {
 				// Before M0149-0001a1 S2 the postgres database's settings were
 				// keyed by the legacy 16384 display placeholder (ALTER DATABASE /
 				// ALTER ROLE ... IN DATABASE only ever wrote the live postgres
@@ -1791,7 +1795,11 @@ func reloadDbRoleSettingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 				// key deletes the legacy heap row (SyncDbRoleSettingRow).
 				setDatabase = catalog.PostgresDBOid
 			}
-			if c.setRole == 0 {
+			// The (0, 0) row is ALTER ROLE ALL SET: a cluster-wide role
+			// setting, which the registry keeps as role 0 / database 0
+			// (role_ddl.go). Only a database row (setdatabase != 0,
+			// setrole = 0) is ALTER DATABASE's. M0122-0008a.
+			if c.setRole == 0 && setDatabase != 0 {
 				cat.SetDatabaseConfig(setDatabase, name, value)
 			} else {
 				cat.SetRoleConfig(c.setRole, setDatabase, name, value)

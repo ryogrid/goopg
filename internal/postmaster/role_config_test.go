@@ -233,11 +233,21 @@ func TestTryHandleRoleDDLAlterRoleConfig(t *testing.T) {
 		t.Errorf("RoleConfigEntries(foo, PostgresDBOid) = %v, want [search_path=public]", got)
 	}
 
-	// IN DATABASE naming a DIFFERENT database than the live connection is a
-	// silent no-op (v0 single-live-database scope, mirrors
-	// applyAlterDatabaseConfig's identical restriction).
+	// IN DATABASE naming another database records the row under that
+	// database's own oid, as PG does; a missing database is an error.
+	// M0122-0008a.
+	if handled, err := s.tryHandleRoleDDL("ALTER ROLE foo IN DATABASE nosuchdb SET work_mem = '1MB'", "postgres", nil); !handled || err == nil {
+		t.Fatalf("ALTER ROLE foo IN DATABASE nosuchdb SET: handled=%v err=%v, want an error", handled, err)
+	}
+	if _, cerr := im.CreateDatabase("otherdb", catalog.BootstrapSuperuserOID); cerr != nil {
+		t.Fatalf("CreateDatabase(otherdb): %v", cerr)
+	}
 	if handled, err := s.tryHandleRoleDDL("ALTER ROLE foo IN DATABASE otherdb SET work_mem = '1MB'", "postgres", nil); !handled || err != nil {
 		t.Fatalf("ALTER ROLE foo IN DATABASE otherdb SET: handled=%v err=%v", handled, err)
+	}
+	otherOid, _ := im.DatabaseDisplayOIDByName("otherdb")
+	if got := im.RoleConfigEntries(roleOid, otherOid); len(got) != 1 || got[0] != "work_mem=1MB" {
+		t.Errorf("RoleConfigEntries(foo, otherdb) = %v, want [work_mem=1MB]", got)
 	}
 	if got := im.RoleConfigEntries(roleOid, 0); len(got) != 1 || got[0] != "work_mem=64MB" {
 		t.Errorf("cluster-wide entry mutated by an other-database ALTER ROLE: %v", got)

@@ -962,10 +962,14 @@ func (s *Server) applyAlterRoleConfig(op alterRoleConfigOp, liveDBName string, r
 	}
 	var dbOid uint32
 	if op.hasDatabase {
-		if !strings.EqualFold(strings.Trim(op.dbName, `"`), liveDBName) {
-			return true, nil
+		// IN DATABASE names any database; the row is keyed by its own
+		// pg_database oid (AlterRoleSet, commands/user.c). M0122-0008a.
+		oid, found := s.settingDatabaseOid(op.dbName)
+		if !found {
+			return true, &roleError{code: errcodes.UndefinedDatabase,
+				msg: fmt.Sprintf("database %q does not exist", strings.Trim(op.dbName, `"`))}
 		}
-		dbOid = catalog.PostgresDBOid
+		dbOid = oid
 	}
 	if op.fromCurrent {
 		// Resolve the live session's CURRENT effective value now — see

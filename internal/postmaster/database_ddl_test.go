@@ -268,13 +268,24 @@ func TestTryHandleDatabaseDDLAlterDatabaseConfigFromCurrent(t *testing.T) {
 		t.Fatalf("ALTER DATABASE postgres SET work_mem FROM CURRENT (nil resolver): handled=%v err=%v", handled, err)
 	}
 
-	// A database other than the connection's own live database is a silent
-	// no-op — the resolver must never be consulted (a nil resolver here must
-	// NOT error), mirroring applyAlterDatabaseConfig's identical restriction
-	// for the literal-value forms.
+	// Any existing database can be altered from any connection, as in PG
+	// (AlterDatabaseSet); a database that does not exist is 3D000, raised
+	// before FROM CURRENT is resolved. M0122-0008a.
 	handled, _, err = s.tryHandleDatabaseDDL("ALTER DATABASE otherdb SET work_mem FROM CURRENT", "postgres", "", nil)
+	if !handled || err == nil || err.Error() != `database "otherdb" does not exist` {
+		t.Fatalf("ALTER DATABASE otherdb (missing) SET work_mem FROM CURRENT: handled=%v err=%v", handled, err)
+	}
+	im = s.cfg.Catalog.(*catalog.InMemory)
+	if _, cerr := im.CreateDatabase("otherdb", catalog.BootstrapSuperuserOID); cerr != nil {
+		t.Fatalf("CreateDatabase(otherdb): %v", cerr)
+	}
+	handled, _, err = s.tryHandleDatabaseDDL("ALTER DATABASE otherdb SET work_mem FROM CURRENT", "postgres", "", resolver)
 	if !handled || err != nil {
 		t.Fatalf("ALTER DATABASE otherdb SET work_mem FROM CURRENT: handled=%v err=%v", handled, err)
+	}
+	otherOid, _ := im.DatabaseDisplayOIDByName("otherdb")
+	if got := im.DatabaseConfigEntries(otherOid); len(got) != 1 {
+		t.Errorf("DatabaseConfigEntries(otherdb) = %v, want one entry", got)
 	}
 }
 
