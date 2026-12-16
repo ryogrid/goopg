@@ -650,6 +650,9 @@ type PGClassRow struct {
 	// RelOfType is pg_class.reloftype (a typed table's composite type),
 	// filled the same way.
 	RelOfType uint32
+	// RelToastRelid is reltoastrelid (attnum 14): the table's TOAST
+	// relation. Read from the full PG18 decode. M0149-0029c.
+	RelToastRelid uint32
 }
 
 // PGAttributeRow is the v0 on-disk shape of one pg_attribute tuple.

@@ -1351,6 +1351,47 @@ type Table struct {
 	// goopg has no TOAST, so these are catalog/dump-only (advisory). M0110-0001
 	// (DU-002 slice 224).
 	ToastReloptions []string
+
+	// PGToastRelOID / PGToastRelFileNode are the TOAST relation the table's
+	// own pg_class row names (reltoastrelid, and that relation's
+	// relfilenode), when it is not goopg's synthetic one: a table created by
+	// a PG 18.3 primary and replayed onto a goopg standby has a real TOAST
+	// relation with PG's OID and file, which goopg must read instead of
+	// parent OID + toastRelidOffset. Zero means the synthetic identity.
+	// M0149-0029c slice 1.
+	PGToastRelOID      uint32
+	PGToastRelFileNode uint32
+}
+
+// ToastOID is the OID of t's TOAST relation: the one its pg_class row names,
+// or the synthetic parent OID + toastRelidOffset. M0149-0029c.
+func (t *Table) ToastOID() uint32 {
+	if t.PGToastRelOID != 0 {
+		return t.PGToastRelOID
+	}
+	return ToastRelOID(t.OID)
+}
+
+// ToastFileOID is the relfilenode of t's TOAST relation. M0149-0029c.
+func (t *Table) ToastFileOID() uint32 {
+	if t.PGToastRelFileNode != 0 {
+		return t.PGToastRelFileNode
+	}
+	return t.ToastOID()
+}
+
+// toastOverrideParentLocked finds the table in dbOid whose pg_class row names
+// oid as its real TOAST relation (Table.PGToastRelOID). The caller holds c.mu.
+func (c *InMemory) toastOverrideParentLocked(oid, dbOid uint32) (*Table, bool) {
+	if oid == 0 {
+		return nil, false
+	}
+	for _, t := range c.ns(dbOid).tables {
+		if t.PGToastRelOID == oid && tableHasToastRelation(t) {
+			return t, true
+		}
+	}
+	return nil, false
 }
 
 // toastRelidOffset derives a synthetic TOAST relation OID from its parent
@@ -1558,6 +1599,13 @@ func tableHasToastRelation(t *Table) bool {
 // (oid::regclass cast direction, previously hardcoded to DefaultDBOid).
 func (c *InMemory) ToastRelName(oid uint32, dbOid ...uint32) (string, bool) {
 	resolved := resolveDBOid(dbOid)
+	c.mu.RLock()
+	if t, ok := c.toastOverrideParentLocked(oid, resolved); ok {
+		name := "pg_toast." + c.toastDisplayNameLocked(oid, "pg_toast_"+strconv.Itoa(int(t.OID)))
+		c.mu.RUnlock()
+		return name, true
+	}
+	c.mu.RUnlock()
 	// The TOAST index range [200M, 300M) sits above the TOAST relation range
 	// [100M, 200M); check it first. The index name is pg_toast_<parentOID>_index.
 	if oid >= toastIndexOidOffset {
@@ -1668,6 +1716,12 @@ func (c *InMemory) LookupToastRel(schema, name string) (oid uint32, isIndex bool
 // OID falls outside the synthetic TOAST ranges or the parent no longer owns an
 // auto-exposed TOAST relation. M0118-0008 TOAST-exposure slice 5 (design 0118-0088).
 func (c *InMemory) ToastParentTable(toastOID uint32) (*Table, bool) {
+	c.mu.RLock()
+	if t, ok := c.toastOverrideParentLocked(toastOID, DefaultDBOid); ok {
+		c.mu.RUnlock()
+		return t, true
+	}
+	c.mu.RUnlock()
 	var parentOID uint32
 	switch {
 	case toastOID >= toastIndexOidOffset:
@@ -1705,6 +1759,9 @@ func (c *InMemory) ToastRelFileNode(parentRel storage.RelFileNode) (storage.RelF
 	}
 	toast := parentRel
 	toast.RelOid = parentRel.RelOid + toastRelidOffset
+	if t.PGToastRelOID != 0 {
+		toast.RelOid = t.ToastFileOID()
+	}
 	return toast, true
 }
 
@@ -1719,6 +1776,14 @@ func (c *InMemory) ToastRelFileNode(parentRel storage.RelFileNode) (storage.RelF
 // calculate_relation_size (dbsize.c:326) sizes. M0134-0070 (design
 // m0134-0070-toast-pg-relation-size.md).
 func (c *InMemory) ToastRelFileNodeByOID(toastRelOID uint32) (storage.RelFileNode, bool) {
+	c.mu.RLock()
+	t, over := c.toastOverrideParentLocked(toastRelOID, DefaultDBOid)
+	c.mu.RUnlock()
+	if over {
+		rel := c.RelFileNode(t)
+		rel.RelOid = t.ToastFileOID()
+		return rel, true
+	}
 	if toastRelOID < toastRelidOffset || toastRelOID >= toastIndexOidOffset {
 		return storage.RelFileNode{}, false
 	}
@@ -8525,7 +8590,7 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 	// SAME gate as the pg_class TOAST-row emission so the two never diverge.
 	// M0118-0008 TOAST-exposure slice 3.
 	for _, t := range c.toastBearingTables(dbOid) {
-		toastRelOID := int(t.OID) + toastRelidOffset
+		toastRelOID := int(t.ToastOID())
 		toastIdxOID := int(t.OID) + toastIndexOidOffset
 		out = append(out, []string{
 			fmt.Sprintf("%d", toastIdxOID), // indexrelid
@@ -8680,7 +8745,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		hasToastRel := tableHasToastRelation(t)
 		reltoastrelid := "0"
 		if hasToastRel {
-			reltoastrelid = strconv.Itoa(int(t.OID) + toastRelidOffset)
+			reltoastrelid = strconv.Itoa(int(t.ToastOID()))
 		}
 		// relpages / reltuples: PG's pg_class tuple for a relation that has
 		// never been vacuumed/analyzed — and for a TRUNCATEd one, whose
@@ -8793,7 +8858,8 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// the pg_toast namespace (OID 99), mirroring PG. DU-002 slice 224 +
 		// M0118-0008 TOAST-exposure slice 1 (0118-0084).
 		if hasToastRel {
-			toastOID := int(t.OID) + toastRelidOffset
+			toastOID := int(t.ToastOID())
+			toastFile := strconv.Itoa(int(t.ToastFileOID()))
 			// reloptions is NULL unless the table set explicit toast.* params.
 			toastReloptions := ""
 			if len(t.ToastReloptions) > 0 {
@@ -8808,7 +8874,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 				"0",                    // 4:  reloftype
 				"10",                   // 5:  relowner
 				"2",                    // 6:  relam (heap: RELKIND_TOASTVALUE has a table AM)
-				strconv.Itoa(toastOID), // 7:  relfilenode
+				toastFile,              // 7:  relfilenode
 				"0",                    // 8:  reltablespace
 				"0",                    // 9:  relpages
 				"0",                    // 10: reltuples

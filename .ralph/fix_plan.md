@@ -14991,12 +14991,17 @@ verify each at HEAD when the task starts.
   - internal/access/transam/xlog/xlog\_record.go:242 "invalid record header: padding bytes nonzero \(0x20 0xff\)" stops replay of a PG 18.3 primary's WAL \(032 pg18 pairing, at 0/3000048 right after CREATE DATABASE\). PG never initialises the 2 bytes after xl\_rmid \(XLogRecordAssemble builds the header in hdr\_scratch\) and ValidXLogRecordHeader does not check them. Check reader.go:148/211 notes before relaxing \(the check guards goopg's own frame detection\).
   - 2026\-11\-25 \(premise corrected, not fixed\): PG zeroes the padding — InitXLogInsert allocates hdr\_scratch with MemoryContextAllocZero \(xloginsert.c:1390\) — so a PG record's bytes 18..19 are 0 and goopg's check is not the bug. Relaxing the check only changed the error at the same LSN to "incorrect resource manager data checksum in record at 0/3000048". The standby's bytes there are wrong. Sequence: the standby starts with written\_lsn 0/3000048 \(the backup's partial segment 3\); the walreceiver asks for 0/3000000; the first frame \(960 bytes from 0/3000000\) logs "WALData start mismatch" and is trimmed by 0x48 \(walreceiver.go:740, which looks right\); replay then fails at the first record the stream supplied. Next: compare the standby's pg\_wal/000000010000000000000003 bytes 0..0x3C0 with the primary's \(and the backup's copy\) to see which side is wrong — the backup's partial segment content, the trimmed append, or the iterator's read across the local/streamed boundary. Repro: GOOPG\_TAP\_032=1 go test \-count=1 \-run 'TestPort\_Recovery032RelfilenodeReuse/pg18\-primary' ./internal/testport/ \(stops right after the first CREATE DATABASE\).
   - 2026\-11\-25 \(done\): byte\-compared segment 3 on primary, standby and backup. At 0/3000028 the goopg standby held a 25\-byte record of its own — rmid XLOG, xl\_info 0x80 = XLOG\_FPW\_CHANGE, xl\_prev = the backup's SWITCH — instead of the primary's 0xA3\-byte record. 032 runs with full\_page\_writes = off. goopg's startup appended XLOG\_FPW\_CHANGE whenever the GUC differed from the pool's flag, even on a standby. Its write point moved to 0/3000048, the walreceiver trimmed the primary's first 0x48 bytes of the segment as already present, and replay hit a spliced record — reported first as "padding bytes nonzero", then as a CRC mismatch. PG's UpdateFullPageWrites logs the record only when XLogStandbyInfoActive\(\) && \!RecoveryInProgress\(\). Fixed via logFPWChange in cmd/goopg/main.go \(not on a standby, not under recovery.signal, not at wal\_level minimal\), with unit test TestLogFPWChangeOnlyOutsideRecovery. 032's PG\-primary pairing now replays and reaches cause\_eviction; it next fails on M0149\-0029c.
-- [ ] **M0149-0029c — pg\_prewarm over every pg\_class row with a filenode fails on a goopg standby of a PG primary: "fork \"main\" does not exist for this relation"** — blocked-on owner: architecture \(TOAST relation identity\)
+- [x] **M0149-0029c — pg\_prewarm over every pg\_class row with a filenode fails on a goopg standby of a PG primary: "fork \"main\" does not exist for this relation"** — blocked-on owner: architecture \(TOAST relation identity\)
   Kind: impl
   Parent: M0149-0029
   - **Un-held 2026-12-12 (owner):** replacing the synthetic TOAST relation is approved.
   - 032 cause\_eviction on the standby \(pg18\-primary\-goopg\-standby\): some pg\_class row whose pg\_relation\_filenode is nonzero has no main\-fork file where relationStorageForOID says. Likely a PG\-origin relation whose relfilenode differs from its OID \(goopg's catalog maps by OID\), or a mapped catalog \(relfilenode 0 → pg\_filenode.map\). List the rows as in the M0149\-0029 \(C\) probe \(pg\_relation\_filepath vs files on disk\).
   - 2026\-11\-25 \(root cause\): on the goopg standby of a PG 18.3 primary the only pg\_class row with a nonzero filenode and no file is `100016398|pg_toast_16398|t|100016398|base/5/100016398`. That is goopg's synthetic TOAST relation \(parent OID \+ toastRelidOffset 100M, catalog.ToastRelFileNode\) for replace\_sb, which the PG primary created with a real TOAST relation of its own OID/relfilenode. PG's TOAST tuples are replayed into PG's relfilenode, which goopg's catalog never maps. So detoasting PG\-origin values on a goopg standby \(or after a PG cold start\) reads the wrong \(absent\) file in general, not only in 032's pg\_prewarm. A faithful fix gives goopg's Table a real TOAST relation identity \(reltoastrelid/relfilenode from the pg\_class row, a TOAST\-relation pg\_class entry, the toast index\) instead of the parent\+100M scheme. That is an architecture decision across catalog, storage and detoasting.
+  - Path\-to\-TAP: 032 pg18\-primary\-goopg\-standby ← cause\_eviction `pg\_prewarm` over every pg\_class row with a filenode ← synthetic TOAST row with no file ← 0029c\.
+  - 2026\-12\-16 \(done, slice 1\): Table\.PGToastRelOID / PGToastRelFileNode come from the row's reltoastrelid and that relkind 't' row \(heap reload, startup and replay refresh\); Table\.ToastOID / ToastFileOID feed the pg\_class / pg\_index builders and the TOAST lookups; executor\.ToastRelFor honours RegisterToastRelOverride\. Design: docs/design/0100\-0149/0149\-0029\-relfilenode\-reuse\.md §0029c\.
+    - Movement: tap 032 pg18\-primary\-goopg\-standby now passes cause\_eviction and reaches verify\(\) \(it failed before any assertion\); the standby's row counts are wrong next \(M0149\-0029f\)\.
+    - Test: TestToastRelationUsesPGClassIdentity\.
+    - Remaining TOAST\-identity work: M0150\-0088\.
 - [ ] **M0149-0029d — an all\-goopg standby from a goopg base backup stops at startup: "incorrect resource manager data checksum in record at 0/10000A0"** \(filed 2026\-12\-16 by M0149\-0029a\)
   Kind: impl
   Parent: M0149-0029
@@ -15011,6 +15016,13 @@ verify each at HEAD when the task starts.
   - goopg's CREATE EXTENSION pg\_prewarm registers the function in goopg's catalog only; the PG standby replays goopg's WAL and finds no pg\_proc / pg\_extension rows for it \(PG's CREATE EXTENSION runs the extension script, whose CREATE FUNCTION rows replicate\)\.
   - First step: make CREATE EXTENSION pg\_prewarm write the extension's pg\_proc and pg\_extension heap rows \(LANGUAGE C, probin `$libdir/pg\_prewarm`\) so a PG standby resolves the function\.
 
+
+- [ ] **M0149-0029f — on a goopg standby of a PG primary, replayed UPDATEs leave old row versions visible: 7926 rows where PG has 4000** \(filed 2026\-12\-16 by M0149\-0029c; S2 class — wrong results on a standby\)
+  Kind: impl
+  Parent: M0149-0029
+  - Path\-to\-TAP: 032 pg18\-primary\-goopg\-standby verify\(1\) on the standby ← `SELECT datab, count\(\*\) FROM large GROUP BY 1` returns `1\|7926`, want `1\|4000` ← 0029f\.
+  - After `UPDATE large SET datab = 1` on the PG primary, the goopg standby counts 3926 extra visible rows: the replayed heap UPDATEs add the new versions while the old ones stay visible \(xmax / HOT\-chain or visibility of PG\-origin tuples\)\. Later the standby stops replaying \(stuck at 0/41DCEF0 while the primary is at 0/437A750\)\.
+  - First step: on that pairing, compare the standby's heap pages of large with the primary's after the first UPDATE \(t\_xmax, infomask, ctid chains\), then check the replay of XLOG\_HEAP\_UPDATE / HOT\_UPDATE for PG\-origin records\.
 - [x] **M0149-0030 — port recovery/t/033_replay_tsp_drops.pl**
   Kind: impl
   Parent: none
@@ -20299,6 +20311,13 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149\-0029a
   - `create database y oid = 50000` gives pg\_database\.oid 16393; PG 18\.3 uses 50000 \(createdb's dboid option, with the 'OID %u is already in use' check\)\. 032 drops and recreates conflict\_db with OID = 50001 to reuse relfilenodes, so its intent depends on this\.
   - First step: honour the OID option in the CREATE DATABASE path \(database\_ddl\.go\), with PG's checks \(below FirstNormalObjectId → error, already used → error\)\.
+
+- [ ] **M0150-0088 — TOAST relation identity: goopg's own tables, the TOAST index and logical decoding still use the synthetic parent \+ 100M scheme** \(filed 2026\-12\-16 by M0149\-0029c; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0029c
+  - Slice 1 \(M0149\-0029c\) adopts a real TOAST relation only when a table's pg\_class row names one \(PG\-origin tables on a goopg standby\)\. PG gives every table a TOAST relation with its own OID and relfilenode \(create\_toast\_table, toasting\.c\) and a toast index\.
+  - Left: CREATE TABLE allocating a real TOAST OID / relfilenode and toast index \(pg\_class / pg\_index heap rows\); the TOAST index identity for PG\-origin tables; logical decoding's IsToastRelOID range test \(xlog/toast\_decode\.go, stream\.go, test\_decoding\.go\) for PG\-origin TOAST changes; clearing executor\.RegisterToastRelOverride on DROP / rewrite\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

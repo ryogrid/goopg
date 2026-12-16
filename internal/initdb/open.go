@@ -4170,6 +4170,9 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 						if c.Name == "relpartbound" && i < len(decoded) && !decoded[i].IsNull() {
 							row.RelPartBound = decoded[i].StringValue()
 						}
+						if c.Name == "reltoastrelid" && i < len(decoded) && !decoded[i].IsNull() {
+							row.RelToastRelid = uint32(decoded[i].Int)
+						}
 					}
 				}
 			}
@@ -4181,6 +4184,7 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 	if err != nil {
 		return fmt.Errorf("loadUserTablesFromHeap: %w", err)
 	}
+	toastFileNodes := map[uint32]uint32{}
 	var userTableRows []recoveredPGClassRow
 	for _, r := range classRows {
 		rec := r.(recoveredPGClassRow)
@@ -4201,6 +4205,11 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		// its row was skipped, so every partitioned table vanished across a
 		// restart and its partitions came back as standalone tables.
 		// loadPartitionsFromHeap restores the key and the partition links.
+		// TOAST relations (relkind 't'): their relfilenodes, for the
+		// tables whose pg_class row names a real one. M0149-0029c.
+		if rec.row.RelKind == "t" {
+			toastFileNodes[rec.row.OID] = rec.row.RelFileNode
+		}
 		if (rec.row.RelKind == "r" || rec.row.RelKind == "p" || rec.row.RelKind == "m" || rec.row.RelKind == "v" || rec.row.RelKind == "S" || rec.row.RelKind == "f") && rec.row.OID >= catalog.FirstUserOID {
 			userTableRows = append(userTableRows, rec)
 		}
@@ -4396,6 +4405,13 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		if tr.RelOptions != "" {
 			catalog.ApplyTableReloptions(tbl, tr.RelOptions)
 		}
+		// A real TOAST relation named by the row (a PG-origin table on a
+		// goopg standby) replaces the synthetic parent+offset identity, so
+		// detoasting and pg_class read PG's TOAST file. M0149-0029c.
+		if tr.RelToastRelid != 0 && tr.RelToastRelid != catalog.ToastRelOID(tr.OID) {
+			tbl.PGToastRelOID = tr.RelToastRelid
+			tbl.PGToastRelFileNode = toastFileNodes[tr.RelToastRelid]
+		}
 		tbl.OfTypeOID = tr.RelOfType
 		if tr.RelType >= catalog.FirstUserOID {
 			tbl.RowTypeOID = tr.RelType
@@ -4410,13 +4426,24 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 			if err := cat.TryRegisterUserTable(tbl, nsDBOid); err != nil {
 				return fmt.Errorf("loadUserTablesFromHeap: register %q (db %d): %w", tr.RelName, nsDBOid, err)
 			}
+			registerPGToastOverride(cat, tbl)
 			continue
 		}
 		if err := cat.TryRegisterUserTable(tbl); err != nil {
 			return fmt.Errorf("loadUserTablesFromHeap: register %q: %w", tr.RelName, err)
 		}
+		registerPGToastOverride(cat, tbl)
 	}
 	return nil
+}
+
+// registerPGToastOverride points the executor's TOAST storage for tbl at the
+// real TOAST relation its pg_class row names, when it has one. M0149-0029c.
+func registerPGToastOverride(cat *catalog.InMemory, tbl *catalog.Table) {
+	if tbl.PGToastRelOID == 0 {
+		return
+	}
+	executor.RegisterToastRelOverride(cat.RelFileNode(tbl), tbl.ToastFileOID())
 }
 
 func detectCatalogDBOID(dataDir string) uint32 {

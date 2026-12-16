@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -178,8 +179,31 @@ var toastCols = []catalog.Column{
 	{Name: "chunk_data", Type: catalog.Type{Name: "bytea"}, Ordinal: 2},
 }
 
+// toastRelOverrides maps a main relation (database, relfilenode) to the
+// relfilenode of a real TOAST relation its pg_class row names — a PG-origin
+// table replayed onto a goopg standby. Set by the catalog reload
+// (RegisterToastRelOverride); everything else uses the synthetic offset.
+// M0149-0029c slice 1.
+var toastRelOverrides sync.Map // toastOverrideKey -> uint32
+
+type toastOverrideKey struct{ db, rel uint32 }
+
+// RegisterToastRelOverride records that the TOAST data of mainRel lives in the
+// relation file toastFileOID of the same database (0 clears the override).
+func RegisterToastRelOverride(mainRel storage.RelFileNode, toastFileOID uint32) {
+	k := toastOverrideKey{mainRel.DBOid, mainRel.RelOid}
+	if toastFileOID == 0 {
+		toastRelOverrides.Delete(k)
+		return
+	}
+	toastRelOverrides.Store(k, toastFileOID)
+}
+
 // ToastRelFor returns the RelFileNode of the TOAST table for mainRel.
 func ToastRelFor(mainRel storage.RelFileNode) storage.RelFileNode {
+	if v, ok := toastRelOverrides.Load(toastOverrideKey{mainRel.DBOid, mainRel.RelOid}); ok {
+		return storage.RelFileNode{TblOid: mainRel.TblOid, DBOid: mainRel.DBOid, RelOid: v.(uint32), Fork: storage.MainFork}
+	}
 	return storage.RelFileNode{
 		DBOid:  mainRel.DBOid,
 		RelOid: mainRel.RelOid + toastRelOIDOffset,

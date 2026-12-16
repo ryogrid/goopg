@@ -1,7 +1,7 @@
 # M0149\-0029 — Port recovery/t/032\_relfilenode\_reuse.pl
 
-Status: in progress \(selectable again under the owner's 2026\-12\-10 TAP\-unblocking rule\). 0029a and 0029b
-are done \(2026\-12\-16 / 2026\-11\-25\); 0029c, 0029d and 0029e are open. TestPort\_Recovery032RelfilenodeReuse is
+Status: in progress \(selectable again under the owner's 2026\-12\-10 TAP\-unblocking rule\). 0029a, 0029b and
+0029c are done \(0029c slice 1, 2026\-12\-16\); 0029d, 0029e and 0029f are open. TestPort\_Recovery032RelfilenodeReuse is
 written and gated \(`GOOPG_TAP_032`\).
 
 ## Path\-to\-TAP
@@ -74,3 +74,40 @@ keeping relation OIDs.
 - Not done:
   - TOAST relations, the visibility and free\-space maps, and the template's pg\_statistic rows are not copied.
   - The copy is not one WAL\_LOG / FILE\_COPY strategy record stream.
+
+## M0149\-0029c — a table's TOAST relation comes from its pg\_class row
+
+On a goopg standby of a PG 18.3 primary, a table the primary created has a real TOAST relation, with PG's own
+OID and relfilenode. Its `pg_class` row names it in `reltoastrelid`, and PG's TOAST tuples replay into that file.
+goopg exposed and used a synthetic TOAST relation \(parent OID \+ 100M\) instead. That synthetic relation's file
+never exists, so 032's `pg_prewarm` over every relation with a filenode failed with "fork main does not exist",
+and detoasting a PG\-origin value read the wrong file.
+
+Slice 1 \(the owner approved replacing the synthetic relation on 2026\-12\-12\):
+
+- **Catalog fields.** `catalog.Table` gains `PGToastRelOID` / `PGToastRelFileNode`.
+  - The heap reload \(`loadUserTablesFromHeapForDBMode`\) sets them from the row's `reltoastrelid` \(now
+    decoded into `PGClassRow.RelToastRelid`\) and the relfilenode of that `relkind 't'` row.
+  - It does so only when the named relation is not the synthetic one.
+  - The same loader runs at startup and after replay \(`RefreshCatalogAfterReplay`\), so a standby picks the
+    identity up as the primary's DDL arrives.
+- **Accessors.** `Table.ToastOID` / `Table.ToastFileOID` return the recorded identity, or the synthetic one when
+  none is recorded. Their consumers:
+  - the pg\_class builder \(`reltoastrelid`, the TOAST row's OID and relfilenode\);
+  - the pg\_index builder;
+  - `ToastRelName`, `ToastParentTable`, `ToastRelFileNode` and `ToastRelFileNodeByOID`, which find the parent
+    through the recorded OID first.
+  - pg\_relation\_filepath / pg\_prewarm reach the right file through these.
+- **Executor.** `ToastRelFor` consults a registry \(`RegisterToastRelOverride`, keyed by database and main
+  relfilenode\) that the loader fills. TOAST chunks of such a table are read from PG's file.
+- **Verification.**
+  - `TestToastRelationUsesPGClassIdentity` covers the catalog rows, the lookups and `ToastRelFor`, plus a table
+    that keeps the synthetic identity.
+  - 032's PG\-primary/goopg\-standby pairing now passes cause\_eviction and reaches `verify()`.
+  - Its next failure is filed as M0149\-0029f: after replaying the primary's UPDATE, the standby counts 7926 rows
+    where PG has 4000, and replay later stalls.
+- **Remaining** \(ledger, M0150\-0088\):
+  - goopg's own tables still use the synthetic identity;
+  - the TOAST index keeps a synthetic OID;
+  - logical decoding still recognises TOAST changes by the synthetic OID range;
+  - the override registry is not cleared on DROP.
