@@ -22502,6 +22502,13 @@ func resyncIndexHeapRow(ctx *Context, idx *catalog.Index) error {
 	return nil
 }
 
+// SyncIndexToCatalogHeap is syncIndexToCatalogHeap for callers outside the
+// executor: CREATE DATABASE ... TEMPLATE writes the pg_class / pg_index rows
+// of each index it copies into the new database (M0149-0029a).
+func SyncIndexToCatalogHeap(ctx *Context, idx *catalog.Index) error {
+	return syncIndexToCatalogHeap(ctx, idx)
+}
+
 // syncIndexToCatalogHeap writes a pg_class row and a pg_index row for idx.
 // Called by createBTreeIndex after the full index build succeeds. The row
 // layouts match PG18 canonical format so the index is visible to an attaching

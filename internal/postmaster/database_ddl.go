@@ -872,13 +872,10 @@ func (s *Server) resolveCreateDatabaseTemplate(templateName string) (srcOid uint
 	if oid == catalog.DefaultDBOid {
 		return 0, nil, nil, nil, nil, nil
 	}
-	// Any index anywhere in the template rules out the whole database for
-	// this bounded slice — goopg has no per-database sys-btree catalog
-	// bootstrap yet (M0122-0007 4e follow-up 39's own deferral) and this loop
-	// does not implement index-file cloning, so even a template whose TABLES
-	// are otherwise all plain heap tables cannot be copied if any of them
-	// carries an index.
-	unsupported := len(tmpl.AllIndexes(oid)) > 0
+	// Indexes on plain user tables are copied with their tables
+	// (copyTemplateTables, M0149-0029a). An index on anything else — a
+	// materialized view or a typed table — still rules the template out.
+	unsupported := false
 	var userTables []*catalog.Table
 	var matViewTables []*catalog.Table
 	for _, t := range tmpl.AllTables(oid) {
@@ -931,11 +928,24 @@ func (s *Server) resolveCreateDatabaseTemplate(templateName string) (srcOid uint
 	// text, no relation file and no per-database sys-btree bootstrap needed
 	// (same reasoning as sequences). No unsupported check here.
 	viewTables := tmpl.AllViews(oid)
+	plain := make(map[uint32]bool, len(userTables))
+	for _, t := range userTables {
+		plain[t.OID] = true
+	}
+	for _, idx := range tmpl.AllIndexes(oid) {
+		if idx.Table == nil || catalog.IsSystemRelation(idx.Table.OID) {
+			continue
+		}
+		if !plain[idx.Table.OID] {
+			unsupported = true
+		}
+	}
 	if unsupported {
 		return 0, nil, nil, nil, nil, &databaseDDLError{
 			code: errcodes.FeatureNotSupported,
 			msg: fmt.Sprintf("CREATE DATABASE ... TEMPLATE %q: copying a template database "+
-				"containing indexes, typed tables, or temporary sequences is not yet "+
+				"containing typed tables, indexes on materialized views, or temporary "+
+				"sequences is not yet "+
 				"supported", templateName),
 		}
 	}
@@ -1187,30 +1197,30 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 		// matches every other soft-typed-interface fallback in this file.
 		return nil
 	}
+	indexesByTable := map[uint32][]*catalog.Index{}
+	for _, idx := range im.AllIndexes(srcOid) {
+		if idx.Table != nil {
+			indexesByTable[idx.Table.OID] = append(indexesByTable[idx.Table.OID], idx)
+		}
+	}
 	for _, srcTbl := range tables {
-		// Deep-copy the column slice: CreateTable copies it again internally,
-		// but this local copy ensures the clone never shares backing-array
-		// storage with the template's own Table.Columns, even transiently.
-		cols := append([]catalog.Column(nil), srcTbl.Columns...)
 		// B4.6 Stage 2: PRESERVE the template's relation OID in the copy (real
 		// PG semantics — CREATE DATABASE copies relations keeping their OIDs;
 		// only the database OID is new). The new table shares srcTbl.OID but
 		// lives in newOid's namespace (base/<newOid>/<srcOID>), so the same
 		// relOid now legitimately appears in two databases — the catalog
 		// namespace layer and the (dbOid,relOid)-keyed storage isolate them.
-		newTbl := &catalog.Table{
-			Schema:  srcTbl.Schema,
-			Name:    srcTbl.Name,
-			Columns: cols,
-			OID:     srcTbl.OID,
-			DBOid:   newOid,
-		}
+		// The whole pg_class / pg_attribute / pg_constraint picture is
+		// copied, as PG copies the template's catalogs verbatim: owner,
+		// NOT NULL and CHECK constraints, relfilenode, reloptions
+		// (M0149-0029a; before, only the name and columns were carried).
+		newTbl := cloneTemplateTable(srcTbl, newOid)
 		if err := im.TryRegisterUserTable(newTbl, newOid); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("cloning table %q: %w", srcTbl.Name, err)
 		}
-		oldRel := storage.RelFileNode{DBOid: srcOid, RelOid: srcTbl.OID, Fork: storage.MainFork}
-		newRel := storage.RelFileNode{DBOid: newOid, RelOid: newTbl.OID, Fork: storage.MainFork}
+		oldRel := storage.RelFileNode{TblOid: srcTbl.Tablespace, DBOid: srcOid, RelOid: tableFileOID(srcTbl), Fork: storage.MainFork}
+		newRel := storage.RelFileNode{TblOid: newTbl.Tablespace, DBOid: newOid, RelOid: tableFileOID(newTbl), Fork: storage.MainFork}
 		if err := s.copyTemplateRelationFile(oldRel, newRel); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for table %q: %w", srcTbl.Name, err)
@@ -1219,8 +1229,80 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("syncing catalog heap for table %q: %w", srcTbl.Name, err)
 		}
+		// The table's indexes come with it, file and catalog rows alike:
+		// PG's CREATE DATABASE copies every relation file of the template
+		// (CreateDatabaseUsingWalLog / CreateDatabaseUsingFileCopy,
+		// dbcommands.c), indexes included. M0149-0029a.
+		for _, srcIdx := range indexesByTable[srcTbl.OID] {
+			newIdx := cloneTemplateIndex(srcIdx, newTbl, newOid)
+			if err := im.RegisterClonedIndex(newIdx, newOid); err != nil {
+				s.rollbackTemplateCopy(newOid)
+				return fmt.Errorf("cloning index %q: %w", srcIdx.Name, err)
+			}
+			oldIdxRel := storage.RelFileNode{TblOid: srcIdx.Tablespace, DBOid: srcOid, RelOid: srcIdx.OID, Fork: storage.MainFork}
+			newIdxRel := storage.RelFileNode{TblOid: newIdx.Tablespace, DBOid: newOid, RelOid: newIdx.OID, Fork: storage.MainFork}
+			if err := s.copyTemplateRelationFile(oldIdxRel, newIdxRel); err != nil {
+				s.rollbackTemplateCopy(newOid)
+				return fmt.Errorf("copying relation file for index %q: %w", srcIdx.Name, err)
+			}
+			if err := s.runCopiedCatalogHeapTxn(newOid, func(ectx *executor.Context) error {
+				return executor.SyncIndexToCatalogHeap(ectx, newIdx)
+			}); err != nil {
+				s.rollbackTemplateCopy(newOid)
+				return fmt.Errorf("syncing catalog heap for index %q: %w", srcIdx.Name, err)
+			}
+		}
 	}
 	return nil
+}
+
+// tableFileOID is the relation-file OID of a table: its relfilenode when a
+// rewrite gave it one, else its OID.
+func tableFileOID(t *catalog.Table) uint32 {
+	if t.RelFileNodeOID != 0 {
+		return t.RelFileNodeOID
+	}
+	return t.OID
+}
+
+// cloneTemplateTable copies a template table into database newOid: every
+// field, with the slices copied so the clone shares no backing array with
+// the template, and the planner statistics dropped (the new database has
+// its own pg_statistic, empty until ANALYZE — PG copies pg_statistic too,
+// ledgered).
+func cloneTemplateTable(src *catalog.Table, newOid uint32) *catalog.Table {
+	t := *src
+	t.DBOid = newOid
+	t.Stats = nil
+	t.Columns = append([]catalog.Column(nil), src.Columns...)
+	t.CheckConstraints = append([]string(nil), src.CheckConstraints...)
+	t.NamedChecks = append([]catalog.NamedCheckConstraint(nil), src.NamedChecks...)
+	t.NotNullConstraints = append([]catalog.NamedNotNullConstraint(nil), src.NotNullConstraints...)
+	t.ForeignKeys = append([]catalog.ForeignKey(nil), src.ForeignKeys...)
+	t.Triggers = append([]catalog.Trigger(nil), src.Triggers...)
+	t.Policies = append([]catalog.PolicyInfo(nil), src.Policies...)
+	t.Rules = append([]catalog.RuleInfo(nil), src.Rules...)
+	t.ForeignOptions = append([]string(nil), src.ForeignOptions...)
+	t.ToastReloptions = append([]string(nil), src.ToastReloptions...)
+	t.InheritsParentOIDs = append([]uint32(nil), src.InheritsParentOIDs...)
+	return &t
+}
+
+// cloneTemplateIndex copies a template index onto newTbl in database newOid,
+// keeping its OID.
+func cloneTemplateIndex(src *catalog.Index, newTbl *catalog.Table, newOid uint32) *catalog.Index {
+	i := *src
+	i.Table = newTbl
+	i.DBOid = newOid
+	i.Columns = append([]string(nil), src.Columns...)
+	i.IncludeColumns = append([]string(nil), src.IncludeColumns...)
+	i.ColDescending = append([]bool(nil), src.ColDescending...)
+	i.ColNullsFirst = append([]bool(nil), src.ColNullsFirst...)
+	i.ColOpClasses = append([]string(nil), src.ColOpClasses...)
+	i.ColCollations = append([]string(nil), src.ColCollations...)
+	i.ColExprs = append([]*parser.Expr(nil), src.ColExprs...)
+	i.ColExprStrings = append([]string(nil), src.ColExprStrings...)
+	return &i
 }
 
 
@@ -1502,6 +1584,15 @@ func copyRelationFileFsync(src, dst string) (err error) {
 // session/planner state" pattern for heap-writing background work that also
 // has no client transaction to ride.
 func (s *Server) syncCopiedTableCatalogHeap(newOid uint32, tbl *catalog.Table) error {
+	return s.runCopiedCatalogHeapTxn(newOid, func(ectx *executor.Context) error {
+		return executor.SyncTableToCatalogHeap(ectx, tbl)
+	})
+}
+
+// runCopiedCatalogHeapTxn runs fn in a short internal transaction whose
+// context writes newOid's own catalog heap (CREATE DATABASE runs outside any
+// user session's transaction).
+func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Context) error) error {
 	if s.cfg.Pool == nil || s.cfg.TxnMgr == nil {
 		// No cluster filesystem / transaction manager (some test/embedded
 		// paths) — nothing to persist, matching createDatabasePhysicalDirectory's
@@ -1537,7 +1628,7 @@ func (s *Server) syncCopiedTableCatalogHeap(newOid uint32, tbl *catalog.Table) e
 	ectx.Tx = tx
 	ectx.Snap = snap
 	ectx.WAL = s.cfg.WAL
-	if err := executor.SyncTableToCatalogHeap(ectx, tbl); err != nil {
+	if err := fn(ectx); err != nil {
 		return err
 	}
 	if err := s.cfg.TxnMgr.Commit(tx); err != nil {

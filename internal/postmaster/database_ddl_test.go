@@ -769,13 +769,12 @@ func TestTryHandleDatabaseDDLCreatePlainTableTemplateCopies(t *testing.T) {
 	}
 }
 
-// TestTryHandleDatabaseDDLCreateTemplateWithIndexErrors pins the still-
-// rejected shape: a template containing an INDEX cannot be copied by this
-// bounded slice (no index-file cloning implemented yet) even though its
-// table alone would otherwise qualify — must fail LOUDLY with a typed
-// FeatureNotSupported error, not silently produce an empty or a
-// partially-copied database.
-func TestTryHandleDatabaseDDLCreateTemplateWithIndexErrors(t *testing.T) {
+// TestTryHandleDatabaseDDLCreateTemplateWithIndexCopies pins that a template
+// whose table carries an index is copied with the index: the copy registers
+// an index of the same OID and name on the copied table in the new database
+// (PG copies every relation of the template). M0149-0029a; before, this
+// shape was refused with FeatureNotSupported.
+func TestTryHandleDatabaseDDLCreateTemplateWithIndexCopies(t *testing.T) {
 	s := newTestRoleServer()
 	im := s.cfg.Catalog.(*catalog.InMemory)
 
@@ -788,19 +787,29 @@ func TestTryHandleDatabaseDDLCreateTemplateWithIndexErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTable under idxsrc: %v", err)
 	}
-	if _, err := im.CreateIndex(parser.ObjectName{Name: "t_id_idx"}, tbl, []string{"id"}, false, "btree", false, srcOid); err != nil {
+	srcIdx, err := im.CreateIndex(parser.ObjectName{Name: "t_id_idx"}, tbl, []string{"id"}, true, "btree", false, srcOid)
+	if err != nil {
 		t.Fatalf("CreateIndex under idxsrc: %v", err)
 	}
 
-	handled, _, err := s.tryHandleDatabaseDDL("CREATE DATABASE foo TEMPLATE idxsrc", "postgres", "", nil)
-	if !handled || err == nil {
-		t.Fatalf("CREATE DATABASE foo TEMPLATE idxsrc: handled=%v err=%v, want a typed error", handled, err)
+	if handled, _, err := s.tryHandleDatabaseDDL("CREATE DATABASE foo TEMPLATE idxsrc", "postgres", "", nil); !handled || err != nil {
+		t.Fatalf("CREATE DATABASE foo TEMPLATE idxsrc: handled=%v err=%v", handled, err)
 	}
-	if got := databaseDDLErrorSQLState(err); got != errcodes.FeatureNotSupported {
-		t.Errorf("SQLSTATE = %q, want %q", got, errcodes.FeatureNotSupported)
+	newOid := im.DatabaseOid("foo")
+	var got *catalog.Index
+	for _, idx := range im.AllIndexes(newOid) {
+		if idx.Name == "t_id_idx" {
+			got = idx
+		}
 	}
-	if im.HasDatabase("foo") {
-		t.Error("CREATE DATABASE foo TEMPLATE idxsrc: database was registered despite the error")
+	if got == nil {
+		t.Fatal("copied database has no index t_id_idx")
+	}
+	if got.OID != srcIdx.OID || !got.Unique || got.DBOid != newOid {
+		t.Errorf("copied index = {OID %d unique %v db %d}, want {OID %d unique true db %d}", got.OID, got.Unique, got.DBOid, srcIdx.OID, newOid)
+	}
+	if got.Table == nil || got.Table.DBOid != newOid || got.Table == tbl {
+		t.Errorf("copied index is not attached to the copied table (table %+v)", got.Table)
 	}
 }
 

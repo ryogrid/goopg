@@ -14976,10 +14976,15 @@ verify each at HEAD when the task starts.
   Likely prerequisites \(verify at start\): buffer invalidation on DB/relation drop replay, `CREATE DATABASE` both strategies, tablespaces, `background_psql`. Overlap: SET TABLESPACE copying files without WAL is the M0122-0009b finding \(deferral ledger 2026-10-13; no fix\_plan entry at filing — reference it if filed, else file it here\).
   - Path\-to\-TAP: 032 ← \(A\) PG nodes need pg\_prewarm \(local\_install has no contrib\) ← \(B\) goopg CREATE EXTENSION pg\_prewarm \+ pg\_prewarm\(\) ← \(C\) pg\_relation\_filenode/filepath faithful for views and shared catalogs \(the eviction query prewarms every relation with a filenode\) ← \(D\) M0149\-0029a ← \(E\) M0149\-0029b.
   - 2026\-11\-25 \(skipped as detour, chain of 5 links > 3\): A–C landed. scripts/build\-pg183\-toolchain.sh builds tmp/pg183\-inj \(PG 18.3 \+ pg\_prewarm, test\_decoding, injection\_points; the toolchain child prescribed under M0149\-0034\); tapnode.NewPGModules / InitFromBackupPGModules / ModulesBinDir. goopg pg\_prewarm\(regclass, mode, fork, first, last\) \(pg\_prewarm.c semantics and messages; extension pg\_prewarm 1.2\). relationStorageForOID consults the seeded pg\_class row for system OIDs: views have no storage \(pg\_relation\_filenode NULL\), shared catalogs live in global/ — alter\_table 672→652. TestPort\_Recovery032RelfilenodeReuse written, gated GOOPG\_TAP\_032. Resume when 0029a and 0029b are fixed.
-- [ ] **M0149-0029a — CREATE DATABASE … TEMPLATE refuses a template holding indexes**
+- [x] **M0149-0029a — CREATE DATABASE … TEMPLATE refuses a template holding indexes**
   Kind: impl
   Parent: M0149-0029
   - internal/postmaster/database\_ddl.go: "copying a template database containing indexes, typed tables, or temporary sequences is not yet supported" \(0A000\). 032's conflict\_db\_template has `large(id serial primary key, …)`. PG copies the template's files \(CREATEDB\_WAL\_LOG default, or FILE\_COPY\), indexes included.
+  - Path\-to\-TAP: 032 ← `CREATE DATABASE conflict\_db TEMPLATE conflict\_db\_template` \(template table `large` has a serial primary key\) ← 0029a\.
+  - 2026\-12\-16 \(done\): copyTemplateTables clones the whole table entry \(owner, NOT NULL / CHECK, relfilenode, reloptions\) and each of its indexes under the same OID \(InMemory\.RegisterClonedIndex\), copies the index file \(FPI\-logged\) and writes its pg\_class / pg\_index rows to the new database's heap \(executor\.SyncIndexToCatalogHeap\)\. Only an index on a matview or typed table still refuses the template\. Design: docs/design/0100\-0149/0149\-0029\-relfilenode\-reuse\.md §0029a\.
+    - Movement: none on tap 032 assertions \(every pairing still fails before its first verify\(\)\); all three pairings now pass the template copy\. Stop\-rule waiver applies \(0029a → 0029c → close\-out\)\.
+    - Test: TestPort\_CreateDatabaseTemplateWithIndexes \(PG 18\.3 arm, restart; fails on HEAD\)\.
+    - Filed: M0149\-0029d, M0149\-0029e \(next 032 blockers\), M0150\-0086 \(S2\), M0150\-0087\.
 - [x] **M0149-0029b — a goopg standby rejects PG XLogRecords whose header padding bytes are nonzero** \(real cause: the standby logged its own XLOG\_FPW\_CHANGE\)
   Kind: impl
   Parent: M0149-0029
@@ -14992,6 +14997,20 @@ verify each at HEAD when the task starts.
   - **Un-held 2026-12-12 (owner):** replacing the synthetic TOAST relation is approved.
   - 032 cause\_eviction on the standby \(pg18\-primary\-goopg\-standby\): some pg\_class row whose pg\_relation\_filenode is nonzero has no main\-fork file where relationStorageForOID says. Likely a PG\-origin relation whose relfilenode differs from its OID \(goopg's catalog maps by OID\), or a mapped catalog \(relfilenode 0 → pg\_filenode.map\). List the rows as in the M0149\-0029 \(C\) probe \(pg\_relation\_filepath vs files on disk\).
   - 2026\-11\-25 \(root cause\): on the goopg standby of a PG 18.3 primary the only pg\_class row with a nonzero filenode and no file is `100016398|pg_toast_16398|t|100016398|base/5/100016398`. That is goopg's synthetic TOAST relation \(parent OID \+ toastRelidOffset 100M, catalog.ToastRelFileNode\) for replace\_sb, which the PG primary created with a real TOAST relation of its own OID/relfilenode. PG's TOAST tuples are replayed into PG's relfilenode, which goopg's catalog never maps. So detoasting PG\-origin values on a goopg standby \(or after a PG cold start\) reads the wrong \(absent\) file in general, not only in 032's pg\_prewarm. A faithful fix gives goopg's Table a real TOAST relation identity \(reltoastrelid/relfilenode from the pg\_class row, a TOAST\-relation pg\_class entry, the toast index\) instead of the parent\+100M scheme. That is an architecture decision across catalog, storage and detoasting.
+- [ ] **M0149-0029d — an all\-goopg standby from a goopg base backup stops at startup: "incorrect resource manager data checksum in record at 0/10000A0"** \(filed 2026\-12\-16 by M0149\-0029a\)
+  Kind: impl
+  Parent: M0149-0029
+  - Path\-to\-TAP: 032 all\-goopg ← standby start times out right after `nodePrimary\.Backup` ← 0029d\.
+  - The standby's written\_lsn is 0/10000A0 \(160 bytes into segment 1\); the walreceiver asks for 0/1000000, trims the first frame \("WALData start mismatch"\), and replay fails the CRC of the record at 0/10000A0\. Same shape as 0029b \(a record the standby wrote itself before streaming\), now on a goopg primary; 032 runs with full\_page\_writes = off\.
+  - First step: byte\-compare segment 1 on primary, backup and standby around 0/1000000\.\.0/10000C0 \(repro: GOOPG\_TAP\_032=1 go test \-count=1 \-run 'TestPort\_Recovery032RelfilenodeReuse/all\-goopg' \./internal/testport/\)\.
+
+- [ ] **M0149-0029e — on a PG 18\.3 standby of a goopg primary, `pg\_prewarm\(oid\)` does not exist** \(filed 2026\-12\-16 by M0149\-0029a\)
+  Kind: impl
+  Parent: M0149-0029
+  - Path\-to\-TAP: 032 goopg\-primary\-pg18\-standby ← cause\_eviction on the standby: `function pg\_prewarm\(oid\) does not exist` ← 0029e\.
+  - goopg's CREATE EXTENSION pg\_prewarm registers the function in goopg's catalog only; the PG standby replays goopg's WAL and finds no pg\_proc / pg\_extension rows for it \(PG's CREATE EXTENSION runs the extension script, whose CREATE FUNCTION rows replicate\)\.
+  - First step: make CREATE EXTENSION pg\_prewarm write the extension's pg\_proc and pg\_extension heap rows \(LANGUAGE C, probin `$libdir/pg\_prewarm`\) so a PG standby resolves the function\.
+
 - [x] **M0149-0030 — port recovery/t/033_replay_tsp_drops.pl**
   Kind: impl
   Parent: none
@@ -20265,6 +20284,21 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: Boolean predicate columns task \(M0122\-0009 lineage\)
   - `select b IS NOT JSON from t` → `syntax error at or near "JSON"`; PG 18\.3 supports `IS \[NOT\] JSON \[VALUE \| ARRAY \| OBJECT \| SCALAR\] \[WITH \| WITHOUT UNIQUE KEYS\]` \(gram\.y json\_predicate, JsonIsPredicate\)\.
   - First step: grammar rule plus a JsonIsPredicate evaluator; read the goyacc playbook §12 first\.
+
+- [ ] **M0150-0086 — after a restart, an index on a serial column finds no rows and accepts duplicate keys** \(filed 2026\-12\-16 by M0149\-0029a; S2 — wrong results and a broken unique constraint\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0029a
+  - > **ESCALATION 2026\-12\-16 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop continues with the banner\.
+  - Repro at HEAD 7dc712620 \(also in the `postgres` database, 1000 rows\): `create table s4\(id serial primary key, v text\); insert into s4\(v\) select g::text from generate\_series\(1,1000\) g;` restart; `set enable\_seqscan = off; select v from s4 where id = 7` → 0 rows \(before the restart: 7\), and inserting an existing id succeeds\. The same table with `id int primary key` is fine across the restart\.
+  - First step: compare the index's OID / relfilenode before and after the restart against the sequence's OID — the serial's sequence and its pkey are created together, and the reload likely binds the index to the wrong file\.
+
+- [ ] **M0150-0087 — CREATE DATABASE … OID = n ignores the requested OID** \(filed 2026\-12\-16 by M0149\-0029a; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0029a
+  - `create database y oid = 50000` gives pg\_database\.oid 16393; PG 18\.3 uses 50000 \(createdb's dboid option, with the 'OID %u is already in use' check\)\. 032 drops and recreates conflict\_db with OID = 50001 to reuse relfilenodes, so its intent depends on this\.
+  - First step: honour the OID option in the CREATE DATABASE path \(database\_ddl\.go\), with PG's checks \(below FirstNormalObjectId → error, already used → error\)\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

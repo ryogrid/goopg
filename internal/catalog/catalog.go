@@ -27286,3 +27286,33 @@ func PGLargeObjectColumns() []Column {
 		{Name: "data", Type: Type{Name: "bytea"}, Ordinal: 2, NotNull: true},
 	}
 }
+
+// RegisterClonedIndex installs idx, a copy of a template database's index,
+// into dbOid's namespace under its existing OID. CREATE DATABASE copies the
+// template's relations keeping their OIDs (only the database OID is new), so
+// unlike CreateIndex this allocates no OID; idx.Table must already be the
+// table registered in dbOid. A name already present there is an error.
+// M0149-0029a.
+func (c *InMemory) RegisterClonedIndex(idx *Index, dbOid uint32) error {
+	if idx == nil || idx.Table == nil {
+		return fmt.Errorf("RegisterClonedIndex: nil index or table")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ns := c.getOrCreateNS(dbOid)
+	k := key(parser.ObjectName{Schema: idx.Schema, Name: idx.Name})
+	if _, exists := ns.indexes[k]; exists {
+		return fmt.Errorf("relation %q already exists", k)
+	}
+	idx.DBOid = dbOid
+	c.noteIndex(ns, k, idx.Table.OID)
+	ns.indexes[k] = idx
+	if ns.byTable[idx.Table.OID] == nil {
+		ns.byTable[idx.Table.OID] = map[string]*Index{}
+	}
+	ns.byTable[idx.Table.OID][k] = idx
+	if idx.OID >= c.nextOID {
+		c.nextOID = idx.OID + 1
+	}
+	return nil
+}

@@ -1,7 +1,8 @@
 # M0149\-0029 — Port recovery/t/032\_relfilenode\_reuse.pl
 
-Status: skipped as a detour \(5 links on the TAP path, over the guard's 3\). Three links landed;
-TestPort\_Recovery032RelfilenodeReuse is written and gated \(`GOOPG_TAP_032`\).
+Status: in progress \(selectable again under the owner's 2026\-12\-10 TAP\-unblocking rule\). 0029a and 0029b
+are done \(2026\-12\-16 / 2026\-11\-25\); 0029c, 0029d and 0029e are open. TestPort\_Recovery032RelfilenodeReuse is
+written and gated \(`GOOPG_TAP_032`\).
 
 ## Path\-to\-TAP
 
@@ -42,3 +43,34 @@ primary's first 0x48 bytes of the segment as already present, splicing the prima
 `logFPWChange` now applies UpdateFullPageWrites' condition: log only with wal\_level replica or logical, and only
 outside recovery \(neither standby.signal nor recovery.signal\). 032's PG\-primary pairing now replays; it next fails on
 M0149\-0029c \(pg\_prewarm finds a pg\_class row with no main\-fork file on the standby\).
+
+## M0149\-0029a — CREATE DATABASE … TEMPLATE copies indexes
+
+032 copies `conflict_db_template`, whose `large` table has a serial primary key. goopg refused any template
+holding an index \(0A000\), and its table copy carried only the name and the columns. PG copies every relation
+file and catalog row of the template \(CreateDatabaseUsingWalLog / CreateDatabaseUsingFileCopy, dbcommands.c\),
+keeping relation OIDs.
+
+- `copyTemplateTables` \(internal/postmaster/database\_ddl.go\):
+  - `cloneTemplateTable` copies the whole catalog.Table: owner, NOT NULL and CHECK constraints, relfilenode,
+    reloptions, triggers, policies and rules. Slices are copied, and the statistics are dropped.
+  - The relation file is copied by relfilenode.
+  - Each index of the table is then cloned with `cloneTemplateIndex`, keeping its OID.
+  - The clone is registered in the new database with `InMemory.RegisterClonedIndex`.
+  - Its main\-fork file is copied and WAL\-logged as FPIs, like the table's.
+  - Its pg\_class / pg\_index rows go to the new database's catalog heap through
+    `executor.SyncIndexToCatalogHeap`, in the same short internal transaction the table rows use
+    \(`runCopiedCatalogHeapTxn`\). So the index survives a restart.
+- `resolveCreateDatabaseTemplate` refuses only an index on something other than a plain user table: a
+  materialized view or a typed table.
+- Test: `TestPort_CreateDatabaseTemplateWithIndexes` \(PG 18.3 arm; fails on HEAD\). It covers index scans,
+  primary\-key / unique / NOT NULL / CHECK enforcement, and pg\_index / pg\_constraint, before and after a restart.
+- 032 after this: all three pairings pass the template copy and fail later. Each later failure is filed as its
+  own task:
+  - all\-goopg: the standby fails to start, with "incorrect resource manager data checksum in record at
+    0/10000A0" right after the base backup \(M0149\-0029d\).
+  - goopg primary / PG standby: `pg_prewarm(oid)` does not exist on the PG standby \(M0149\-0029e\).
+  - PG primary / goopg standby: M0149\-0029c.
+- Not done:
+  - TOAST relations, the visibility and free\-space maps, and the template's pg\_statistic rows are not copied.
+  - The copy is not one WAL\_LOG / FILE\_COPY strategy record stream.
