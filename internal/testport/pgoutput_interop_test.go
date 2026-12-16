@@ -3143,16 +3143,23 @@ func TestPort_PgoutputInteropPGToGoopgPgbenchKillSyncRemoteApply(t *testing.T) {
 
 	// Sustain the workload so several dozen commits accumulate.
 	// Throughput is RTT-bound (each INSERT pays at minimum one
-	// replay-confirmation poll); 2 s wall time comfortably delivers
-	// >20 commits in CI.
+	// replay-confirmation poll). Hold at least 2 s, then keep the
+	// workload running until it reaches the commit floor: a fixed 2 s
+	// delivered only 10 commits on a loaded nightly host
+	// (AI-20261216-005754-003), which tested the host's speed, not the
+	// DoD. The cap keeps a stalled apply worker a failure.
 	const workloadHoldMs = 2000
+	const minWorkloadCommits int64 = 20
 	time.Sleep(workloadHoldMs * time.Millisecond)
+	floorDeadline := time.Now().Add(60 * time.Second)
+	for committed.Load() < minWorkloadCommits && time.Now().Before(floorDeadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
 
 	workCancel()
 	wg.Wait()
 	killCommitted := committed.Load()
 
-	const minWorkloadCommits int64 = 20
 	if killCommitted < minWorkloadCommits {
 		t.Fatalf("workload too anemic to test DoD: killCommitted=%d, want ≥ %d", killCommitted, minWorkloadCommits)
 	}
