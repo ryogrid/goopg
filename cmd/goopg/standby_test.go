@@ -157,11 +157,16 @@ func TestStandbyControllerPromoteSignalTriggersPromote(t *testing.T) {
 		t.Fatalf("write promote signal file: %v", err)
 	}
 
-	// Watcher polls at 250ms; allow ~1.5s for detect + Promote. We
-	// observe completion via the atomic `promoted` flag set inside
-	// Promote — race-safe vs. reading `rt.Standby` directly while
-	// the watcher goroutine is still finalising.
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	// Watcher polls at 250ms, and Promote includes the end-of-recovery
+	// checkpoint, whose fsyncs alone took ~2s on a loaded nightly host
+	// under -race (AI-20261216-005754-001). The loop exits as soon as the
+	// flag flips, so the bound only matters on failure; 30s matches the
+	// generous poll timeouts PG's TAP tests use. We observe completion via
+	// the atomic `promoted` flag set inside Promote — race-safe vs. reading
+	// `rt.Standby` directly while the watcher goroutine is still
+	// finalising.
+	const promoteWait = 30 * time.Second
+	deadline := time.Now().Add(promoteWait)
 	for time.Now().Before(deadline) {
 		if sc.promoted.Load() {
 			break
@@ -169,7 +174,7 @@ func TestStandbyControllerPromoteSignalTriggersPromote(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !sc.promoted.Load() {
-		t.Fatal("standbyController.promoted still false 1.5s after promote signal file dropped")
+		t.Fatalf("standbyController.promoted still false %v after promote signal file dropped", promoteWait)
 	}
 	// Wait for the watcher goroutine to actually exit so the
 	// finalizePromotion store on rt.Standby happens-before our read.
