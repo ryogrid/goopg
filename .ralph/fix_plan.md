@@ -1765,7 +1765,7 @@ heuristic stays live.)
     into catalog\.Column's missing value; fix whichever side drops it, and prove with a two\-restart test\.
   - Expected instrument: Movement: none — correctness fix — no plan instrument\.
   - Done 2026\-12\-13: the ALTER path already wrote attmissingval; loadUserTablesFromHeapForDBMode now reads it back \(MissingValueFromCatalog\), also from a PG\-written cluster. Tests: TestPort\_FastDefaultsSurviveRestart, TestPort\_FastDefaultsOfPGPrimary. Design: p0\-e32\-fast\-defaults\-after\-restart.md. Found alongside: M0150\-0015 is much wider than filed \(most kinds of default\), M0150\-0028 to M0150\-0030.
-- [ ] **P0\-E31 — INSERT into a table partitioned by an expression key fails: `no partition of relation … found for row`**
+- [x] **P0\-E31 — INSERT into a table partitioned by an expression key fails: `no partition of relation … found for row`**
   \(filed 2026\-11\-15 by the loop, found while measuring M0148\-0001c3a10 slice 9; S2 — wrong error: PG stores
   the row\)\.
   Kind: impl
@@ -1786,6 +1786,10 @@ heuristic stays live.)
   - Suggested first step: evaluate PartitionKeyExprs through the executor's real expression evaluator \(the
     analyzer/planner expression for the key, bound to the parent's columns\), the same evaluator CHECK
     constraints use; keep evalPartitionKeyExpr only as a fallback\.
+  - 2026\-12\-16 \(done\): partitionKeyExprValue resolves each key expression against the partitioned table \(optimizer\.ResolveIndexPredicate, as for an expression index key\), evaluates it with evalExpr and caches it per statement \(Context\.partKeyExprs\); evalPartitionKeyExpr stays as the fallback\. Design: docs/design/0100\-0149/p0\-e31\-partition\-expression\-key\-routing\.md\.
+    - Movement: regress insert 240→226, partition\_join 1775→1762; partition\_prune, partition\_aggregate, hash\_part, create\_table, partition\_info unchanged against a HEAD build; TPC\-H arm values identical, sf025 PASS\.
+    - Test: TestPort\_PartitionExpressionKeyRouting \(PG 18\.3 arm; fails on HEAD\)\.
+    - Filed: M0150\-0081 \(S2, hash partition seed\), M0150\-0082 \(failing\-row DETAIL\), M0150\-0083 \(no pruning on expression keys\)\.
 
 - [x] **P0\-E30 — `(A JOIN B) LEFT JOIN C … WHERE <qual on A>` returns A's columns in B's place**
   \(filed 2026\-11\-15 by the loop, found while probing M0148\-0001c3a9 slice 5; S2 — wrong results\)\.
@@ -20210,6 +20214,30 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: P0\-E16
   - `SELECT pad FROM mo GROUP BY pad HAVING \(pad, 1\) = \(2, 1\)` fails with `unsupported expression \*parser\.RowExpr` \(the same with `count\(\*\)` in the row, or a sub\-SELECT on the right\); PG 18\.3 returns the group\.
   - First step: resolveExprAfterAggregate \(internal/optimizer/planner\.go\) has no RowExpr arm; resolve each element through it, as resolveExpr's RowExpr arm does\.
+
+- [ ] **M0150-0081 — hash partitioning routes every key differently from PG: the partition hash seeds the wrong state word** \(filed 2026\-12\-16 by P0\-E31; S2 — rows land in a different partition than PG, satisfies\_hash\_partition answers differ\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E31
+  - > **ESCALATION 2026\-12\-16 \(S2, wrong results\) — OWNER PLACEMENT NEEDED\.** Filed, not selected: the loop continues with the banner\.
+  - Repro: `create table hq \(a int\) partition by hash \(a\)` with modulus 2: PG puts 1 and 2 in remainder 0 and 3 in remainder 1; goopg the reverse\. Text keys differ too \(`'X'` → PG remainder 1, goopg 0\)\. `satisfies\_hash\_partition\('hp'::regclass, 2, 0, 'X'::text\)` is f on PG\.
+  - Cause: internal/executor/hash\_partition\.go — pgHashUint32Extended adds `seed >> 32` to `c` where PG's hash\_bytes\_uint32\_extended \(common/hashfn\.c\) adds it to `a`; pgHashBytesExtended does the same and also omits the seeding `mix\(a, b, c\)`\.
+  - Care: rows already stored in hash partitions were placed by the old hash; fixing it moves where new rows go and what pruning expects\. Decide how existing clusters are handled \(rewrite, or a cluster feature flag\) before changing the function\.
+  - First step: a unit test pinning hash\_bytes\_extended / hash\_bytes\_uint32\_extended outputs against the libpgcommon C harness, then fix both functions\.
+
+- [ ] **M0150-0082 — "no partition of relation … found for row" lacks the failing\-row DETAIL** \(filed 2026\-12\-16 by P0\-E31; wrong error text; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E31
+  - PG 18\.3 adds `DETAIL: Partition key of the failing row contains \(a\) = \(5\)\.` \(execPartition\.c ExecFindPartition, ExecBuildSlotPartitionKeyDescription\); goopg prints no DETAIL, for column and expression keys alike\.
+  - First step: the three error sites \(operators\_storage\.go insert routing, operators\_upsert\.go, copy\.go\) — add the DETAIL from the key values routeToPartitionDepth computed and pg\_get\_partkeydef's column text\.
+
+- [ ] **M0150-0083 — the planner does not prune partitions on an expression partition key** \(filed 2026\-12\-16 by P0\-E31; plan gap; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: P0\-E31
+  - `select a from plt1\_e where ltrim\(c, 'A'\) = '0002'` scans both partitions on goopg; PG 18\.3 scans only plt1\_e\_p2 \(partprune\.c match\_clause\_to\_partition\_key matches an expression key by equal\(\)\)\. Results are correct\.
+  - First step: the planner's partition pruning — match a qual operand against the resolved key expression, not only a key column\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

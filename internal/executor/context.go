@@ -17,6 +17,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
@@ -197,6 +198,10 @@ type Context struct {
 	// even when no btree index exists. Keys are datumKey(inner_col_value);
 	// values are the projected result datum.
 	CorrSubqHashMaps map[*optimizer.SubqueryExpr]map[string]Datum
+	// partKeyExprs caches each partition key expression resolved against
+	// its partitioned table, so tuple routing resolves it once per
+	// statement, not once per row (P0-E31).
+	partKeyExprs map[parser.Expr]optimizer.Expr
 
 	// SubPlanHandles keeps each sublink's inner operator tree built
 	// (and, where safe, open) across outer rows — the Stage-9 (D4.2)

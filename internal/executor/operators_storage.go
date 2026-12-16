@@ -3650,6 +3650,37 @@ func routeToPartition(parent *catalog.Table, row Row, im *catalog.InMemory, ctx 
 	return routeToPartitionDepth(parent, row, im, ctx, 0)
 }
 
+// partitionKeyExprValue computes a partition key expression's value for row,
+// as FormPartitionKeyDatum (execPartition.c) does with ExecPrepareExprList:
+// the expression is resolved against the partitioned table's columns, the
+// way an expression index key is (optimizer.ResolveIndexPredicate), and run
+// through the executor's evaluator, so any immutable function or operator
+// works. The resolved expression is cached on the statement's Context. A key
+// the resolver cannot bind falls back to evalPartitionKeyExpr. P0-E31.
+func partitionKeyExprValue(ctx *Context, parent *catalog.Table, key parser.Expr, row Row) (Datum, error) {
+	var e optimizer.Expr
+	if ctx != nil {
+		e = ctx.partKeyExprs[key]
+	}
+	if e == nil {
+		resolved, err := optimizer.ResolveIndexPredicate(key, parent)
+		if err != nil || resolved == nil {
+			return evalPartitionKeyExpr(key, parent.Columns, row)
+		}
+		e = resolved
+		if ctx != nil {
+			if ctx.partKeyExprs == nil {
+				ctx.partKeyExprs = make(map[parser.Expr]optimizer.Expr)
+			}
+			ctx.partKeyExprs[key] = e
+		}
+	}
+	if ctx == nil {
+		ctx = &Context{}
+	}
+	return evalExpr(e, row, ctx)
+}
+
 // evalPartitionKeyExpr evaluates a partition key expression (e.g. NOT a, abs(b),
 // (a+b)/2) against the given row. Used when the partition key is an expression
 // rather than a plain column reference. M0097-0023.
@@ -3793,7 +3824,7 @@ func routeToPartitionDepth(parent *catalog.Table, row Row, im *catalog.InMemory,
 	// either by reading the named column or evaluating the key expression. M0097-0023.
 	resolvePartitionKeyDatum := func(i int) (Datum, error) {
 		if i < len(parent.PartitionKeyExprs) && parent.PartitionKeyExprs[i] != nil {
-			return evalPartitionKeyExpr(parent.PartitionKeyExprs[i], parent.Columns, row)
+			return partitionKeyExprValue(ctx, parent, parent.PartitionKeyExprs[i], row)
 		}
 		keyColName := parent.PartitionKey[i]
 		for j, col := range parent.Columns {
