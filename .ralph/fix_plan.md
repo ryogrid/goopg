@@ -15002,12 +15002,18 @@ verify each at HEAD when the task starts.
     - Movement: tap 032 pg18\-primary\-goopg\-standby now passes cause\_eviction and reaches verify\(\) \(it failed before any assertion\); the standby's row counts are wrong next \(M0149\-0029f\)\.
     - Test: TestToastRelationUsesPGClassIdentity\.
     - Remaining TOAST\-identity work: M0150\-0088\.
-- [ ] **M0149-0029d — an all\-goopg standby from a goopg base backup stops at startup: "incorrect resource manager data checksum in record at 0/10000A0"** \(filed 2026\-12\-16 by M0149\-0029a\)
+- [x] **M0149-0029d — an all\-goopg standby from a goopg base backup stops at startup: "incorrect resource manager data checksum in record at 0/10000A0"** \(filed 2026\-12\-16 by M0149\-0029a\)
   Kind: impl
   Parent: M0149-0029
   - Path\-to\-TAP: 032 all\-goopg ← standby start times out right after `nodePrimary\.Backup` ← 0029d\.
   - The standby's written\_lsn is 0/10000A0 \(160 bytes into segment 1\); the walreceiver asks for 0/1000000, trims the first frame \("WALData start mismatch"\), and replay fails the CRC of the record at 0/10000A0\. Same shape as 0029b \(a record the standby wrote itself before streaming\), now on a goopg primary; 032 runs with full\_page\_writes = off\.
   - First step: byte\-compare segment 1 on primary, backup and standby around 0/1000000\.\.0/10000C0 \(repro: GOOPG\_TAP\_032=1 go test \-count=1 \-run 'TestPort\_Recovery032RelfilenodeReuse/all\-goopg' \./internal/testport/\)\.
+  - 2026\-12\-19 \(done\): the record at 0/10000A0 is the goopg primary's own XLOG\_FPW\_CHANGE \(full\_page\_writes = off at startup\), and it was 25 bytes — `EncodeXLogFPWChangePG` framed the bare bool as an already\-assembled body\. PG's UpdateFullPageWrites registers it as main data \(XLR\_BLOCK\_ID\_DATA\_SHORT \+ length 1 \+ byte, 27 bytes\)\. pg\_waldump rejected the primary's own segment there; the standby took it as end of local WAL and then failed the streamed copy\.
+    - Fix: internal/access/transam/xlog/pg\_assembled\_emit\.go assembles the bool through `framedAssemble`\.
+    - Tests: TestEncodeXLogFPWChangePGLayout \(new\), TestPGWaldumpParsesEmittedWAL now decodes both FPW\_CHANGE states — both fail on the old encoder\.
+    - Design: docs/design/0100\-0149/0149\-0029\-relfilenode\-reuse\.md §0029d\.
+    - TestPort\_Recovery032RelfilenodeReuse/all\-goopg passes \(2/2\); pg18\-primary\-goopg\-standby fails at 0029f, goopg\-primary\-pg18\-standby at 0029e\.
+  Movement: yes — tap 032 all\-goopg 0→pass \(standby start timeout → every verify\(\) and clean shutdown pass\)
 
 - [ ] **M0149-0029e — on a PG 18\.3 standby of a goopg primary, `pg\_prewarm\(oid\)` does not exist** \(filed 2026\-12\-16 by M0149\-0029a\)
   Kind: impl

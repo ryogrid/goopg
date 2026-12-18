@@ -21,10 +21,10 @@ import (
 // a goopg standby, and a goopg primary with a PG 18.3 standby; the PG nodes
 // run from the PG 18.3 test-module toolchain, which has pg_prewarm.
 //
-// Gated by GOOPG_TAP_032=1 until it passes (M0149-0029): a goopg primary
-// cannot yet CREATE DATABASE from a template holding indexes (M0149-0029a),
-// and a goopg standby rejects PG records whose header padding is nonzero
-// (M0149-0029b).
+// Gated by GOOPG_TAP_032=1 until it passes (M0149-0029). The all-goopg
+// pairing passes; a PG 18.3 standby of a goopg primary has no pg_prewarm(oid)
+// (M0149-0029e), and a goopg standby of a PG primary leaves replayed UPDATEs'
+// old row versions visible (M0149-0029f).
 func TestPort_Recovery032RelfilenodeReuse(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")

@@ -1,7 +1,8 @@
 # M0149\-0029 — Port recovery/t/032\_relfilenode\_reuse.pl
 
 Status: in progress \(selectable again under the owner's 2026\-12\-10 TAP\-unblocking rule\). 0029a, 0029b and
-0029c are done \(0029c slice 1, 2026\-12\-16\); 0029d, 0029e and 0029f are open. TestPort\_Recovery032RelfilenodeReuse is
+0029c are done \(0029c slice 1, 2026\-12\-16\), and 0029d is done \(2026\-12\-19; the all\-goopg pairing passes\);
+0029e and 0029f are open. TestPort\_Recovery032RelfilenodeReuse is
 written and gated \(`GOOPG_TAP_032`\).
 
 ## Path\-to\-TAP
@@ -43,6 +44,23 @@ primary's first 0x48 bytes of the segment as already present, splicing the prima
 `logFPWChange` now applies UpdateFullPageWrites' condition: log only with wal\_level replica or logical, and only
 outside recovery \(neither standby.signal nor recovery.signal\). 032's PG\-primary pairing now replays; it next fails on
 M0149\-0029c \(pg\_prewarm finds a pg\_class row with no main\-fork file on the standby\).
+
+## M0149\-0029d — XLOG\_FPW\_CHANGE carries its bool as main data
+
+A standby restored from a base backup of a goopg primary with full\_page\_writes = off stopped at startup:
+"incorrect resource manager data checksum in record at 0/10000A0". The record at 0/10000A0 was the primary's own
+XLOG\_FPW\_CHANGE, written at startup because the GUC differed from the initdb checkpoint's `fpw true`. It was 25
+bytes: `EncodeXLogFPWChangePG` handed the bare bool to `framePGAssembled`, which expects an already\-assembled body.
+PG's UpdateFullPageWrites \(xlog.c\) registers the bool with `XLogRegisterData`, so the record is the 24\-byte header \+
+XLR\_BLOCK\_ID\_DATA\_SHORT \+ length 1 \+ the byte = 27 bytes. pg\_waldump rejected the primary's own segment at that
+record, and goopg's standby treated it as the end of local WAL, then failed the same bytes again when streamed.
+The 25 bytes noted under 0029b were this same defect.
+
+- Fix: the encoder assembles the bool as main data through `framedAssemble`. The other `framePGAssembled` callers
+  already pass assembled bodies \(XLOG\_SWITCH has none, as in PG\).
+- Verification: `TestEncodeXLogFPWChangePGLayout` pins the 27\-byte layout; `TestPGWaldumpParsesEmittedWAL` now has
+  pg\_waldump decode both FPW\_CHANGE states. Both fail on the old encoder. 032 all\-goopg passes \(2 of 2 runs\); the
+  other two pairings fail at 0029e and 0029f as before.
 
 ## M0149\-0029a — CREATE DATABASE … TEMPLATE copies indexes
 
