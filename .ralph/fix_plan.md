@@ -17249,7 +17249,7 @@ verify each at HEAD when the task starts.
   - A/B for the regress case, same runner, one case at a time: the previous commit \(c335ad106\) measures 118 and this one 107. The 11 lines that now match are exactly the output of the reset function. The stats case is unchanged \(234\).
   - The loop that did this work was cut off after its gates. The next loop found the staged code unchanged \(code\_tree f9d89af9, the same as all three required stamps\), ran the ports and the A/B, recorded the count and committed.
   Movement: yes — tap 026\_stats assertions 19/39→39/39 \(all three pairings 13/13\); regress subscription 118→107
-- [ ] **M0149-0083 — re-port recovery/t/038_save_logical_slots_shutdown.pl to the M0149 contract**
+- [x] **M0149-0083 — re-port recovery/t/038_save_logical_slots_shutdown.pl to the M0149 contract**
   Kind: impl
   Parent: none
   - **Un-held 2026-12-12 (owner):** stop rule waived for the close-out.
@@ -17261,6 +17261,10 @@ verify each at HEAD when the task starts.
   - 2026-12-01 \(started\): audit confirmed; the shortcut starts a server but makes its slot offline through the Go API, never compares the two positions, and has no subscriber. TestPort\_Recovery038SaveLogicalSlotsWire \(gated GOOPG\_TAP\_038\) makes both upstream assertions, in order, in three pairings, on durable nodes, and reads the control file with PG's pg\_controldata. First run 4/6: PG→goopg 2/2, all-goopg and goopg→PG 1/2 each. Both stop at the same wait \(0083a\). Assertion 2 has not run with a goopg publisher, so whether the slot is flushed at the right position is not known. The shortcut func and its row stay until this closes \(re-port rules 2 and 3\). Design doc 0149-0083.
   - The slot state file check that this task asks for found two goopg defects that no 038 assertion covers: M0149-0125 \(file format\) and M0149-0126 \(S2\). Both are filed, not worked. OWNER DECISION NEEDED: can 0083 close while 0125 is open? C2 names this file. \(2026-12-01: answered by the rules, see 0125: no, so 0125 became a child of 0083.\)
   Movement: none — baseline 4/6; no product change
+  - 2026\-12\-19 \(close\-out, done\): the faithful port is renamed TestPort\_Recovery038SaveLogicalSlots and the GOOPG\_TAP\_038 gate removed; the shortcut of that name \(internal/testport/recovery\_port\_test\.go, offline slot through the Go API\) is deleted\.
+    - Compared with the \.pl step by step: same configuration \(allows\_streaming logical, checkpoint\_timeout 1h, autovacuum off\), tables, advance\_wal\(1\), insert, publication, subscription, sync wait, `is\(5\)`, log offset, restart, wait\_for\_log of the streaming line, compare\_confirmed\_flush against pg\_controldata — both assertions, in order\.
+    - 3 runs in a row: 2/2 in each pairing \(all\-goopg, pg18\-publisher\-goopg\-subscriber, goopg\-publisher\-pg18\-subscriber\)\. Row R\-038's rationale names the test and its pairings; regen\-testport \+ check\-testport\-inventory\.
+  Movement: none — close\-out: tap 038\_save\_logical\_slots\_shutdown stays 6/6, reached by 0083a; the shortcut is replaced
 - [x] **M0149-0125 — the state file of a logical slot is not in PG's format** \(filed 2026-12-01 by M0149-0083; breaks contract C2, reproduced; nearby, not worked\)
   Kind: impl
   Parent: M0149-0083
