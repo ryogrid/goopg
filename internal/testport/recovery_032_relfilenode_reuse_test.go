@@ -21,9 +21,8 @@ import (
 // a goopg standby, and a goopg primary with a PG 18.3 standby; the PG nodes
 // run from the PG 18.3 test-module toolchain, which has pg_prewarm.
 //
-// Gated by GOOPG_TAP_032=1 until it passes (M0149-0029). The all-goopg and
-// goopg-primary/PG-standby pairings pass; a goopg standby of a PG primary
-// stops replay on a btree insert after the tablespace moves (M0149-0029h).
+// Gated by GOOPG_TAP_032=1 until the M0149-0029 close-out run: all three
+// pairings pass since M0149-0029h.
 func TestPort_Recovery032RelfilenodeReuse(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")

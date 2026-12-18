@@ -15064,12 +15064,17 @@ verify each at HEAD when the task starts.
     - Tests: TestTupleVisibleXminFrozenHint \(both visibility twins\), TestSetRelFileNodeDuringRecovery\. Probe: standby count after VACUUM FULL 0 → 4000\.
     - Not a blocker, filed: M0150\-0089 \(PG\-origin index unknown to the standby catalog\), M0150\-0090 \(standby pg\_class\.relfilenode ignores the override\)\. Next 032 failure: M0149\-0029h\.
   Movement: yes — tap 032 pg18\-primary\-goopg\-standby verify\(3\) not ok → ok; it next times out at line 180 \(0029h\)
-- [ ] **M0149-0029h — a goopg standby of a PG primary stops replay on a btree insert after `ALTER DATABASE ... SET TABLESPACE`: "not enough free space in page" at offnum 99** \(filed 2026\-12\-19 by M0149\-0029g\)
+- [x] **M0149-0029h — a goopg standby of a PG primary stops replay on a btree insert after `ALTER DATABASE ... SET TABLESPACE`: "not enough free space in page" at offnum 99** \(filed 2026\-12\-19 by M0149\-0029g\)
   Kind: impl
   Parent: M0149-0029
   - Path\-to\-TAP: 032 pg18\-primary\-goopg\-standby line 180 "timed out waiting for standby to replay" \(standby stuck at 0/41DCEE8\) ← standby replay: stopped on error "xlog btree\-insert apply: btree: replay of insert at offnum 99: storage: not enough free space in page" ← 0029h\.
   - Reached after the VACUUM FULL step now passes; the failing record follows the first `ALTER DATABASE conflict\_db SET TABLESPACE test\_tablespace` / back to pg\_default \(FILE\_COPY create \+ drop of the old copy\)\.
   - First step: extend tmp/m0149\-0029d/probe\_f\.sh with 032's tablespace moves and find the record's relfilenode/block; compare the standby's page with the primary's \(a stale page from the old tablespace copy, or a FILE\_COPY of unflushed buffers\)\.
+  - 2026\-12\-19 \(done\): not the tablespace moves\. The failing INSERT\_LEAF \(0/4102938, conflict\_db's large\_pkey blk 13\) follows the UPDATE after VACUUM FULL: five DEDUP records, then a bottom\-up XLOG\_BTREE\_DELETE with ndeleted 0 / nupdated 179\. The standby's page held 208 items \(~4968 bytes\) but pd\_upper was 864 instead of ~3208: ReplayPostingUpdates rewrote each shrunken posting list through PageReplaceItemRaw, whose in\-place branch shortens the line pointer and leaves the freed bytes as a hole\.
+    - Fix: storage\.PageIndexTupleOverwrite, a port of bufpage\.c's PageIndexTupleOverwrite \(moves the tuples below the item by the MAXALIGNed size difference, raises pd\_upper, adjusts their line pointers, sets LP\_NORMAL\); btree\_xlog\_updates' path \(nbtree\.ReplayPostingUpdates\) now uses it\.
+    - Tests: TestPageIndexTupleOverwriteCompacts; TestApplyRecordReplaysPGBtreeDeleteCollapsesPostingToPlainTuple now asserts a compact page \(fails on the old path with a 16\-byte hole\)\. Probe tmp/m0149\-0029d/probe\_h\.sh: replay no longer stops, standby 5\|4000\.
+    - TestPort\_Recovery032RelfilenodeReuse passes in all three pairings \(all\-goopg, pg18\-primary\-goopg\-standby, goopg\-primary\-pg18\-standby\)\. Remaining: the M0149\-0029 close\-out \(ungate, inventory promotion\)\.
+  Movement: yes — tap 032 pg18\-primary\-goopg\-standby fail→pass \(032 3/3 pairings pass\)
 - [x] **M0149-0030 — port recovery/t/033_replay_tsp_drops.pl**
   Kind: impl
   Parent: none

@@ -2,7 +2,8 @@
 
 Status: in progress \(selectable again under the owner's 2026\-12\-10 TAP\-unblocking rule\). 0029a, 0029b and
 0029c are done \(0029c slice 1, 2026\-12\-16\), and 0029d and 0029e are done \(2026\-12\-19; the all\-goopg and
-goopg\-primary/PG\-standby pairings pass\); 0029f and 0029g are done \(2026\-12\-19\); 0029h is open. TestPort\_Recovery032RelfilenodeReuse is
+goopg\-primary/PG\-standby pairings pass\); 0029f, 0029g and 0029h are done \(2026\-12\-19\): all three pairings pass,
+and only the close\-out \(ungate, inventory promotion\) remains. TestPort\_Recovery032RelfilenodeReuse is
 written and gated \(`GOOPG_TAP_032`\).
 
 ## Path\-to\-TAP
@@ -87,6 +88,22 @@ Two defects stood between them.
   row\); `TestMarkDirtyForceFPIIgnoresFullPageWrites`. 032 goopg\-primary\-pg18\-standby passes.
 - Not done \(ledger\): the autoprewarm functions of the 1.1→1.2 script, member rows from a table instead of the
   script, pg\_depend index entries, and btree insert records instead of page images.
+
+## M0149\-0029h — posting\-list updates are overwritten in place, PageIndexTupleOverwrite
+
+After 032's UPDATE following VACUUM FULL, the PG primary deduplicated the unique index's leaf \(five XLOG\_BTREE\_DEDUP
+records\) and then ran a bottom\-up deletion that shrank 179 posting lists \(XLOG\_BTREE\_DELETE, ndeleted 0, nupdated
+179\). The goopg standby then failed the next INSERT\_LEAF: "not enough free space in page". Its page held ~4968 bytes
+of items with pd\_upper at 864: `ReplayPostingUpdates` wrote each shrunken posting list through `PageReplaceItemRaw`,
+whose in\-place branch shortens the line pointer and leaves the freed bytes as a hole.
+
+PG's `btree_xlog_updates` uses `PageIndexTupleOverwrite` \(bufpage.c\): when the MAXALIGNed size changes, the tuple data
+stored below the item moves by the difference, pd\_upper follows, and the affected line pointers are adjusted, so the
+data area stays compact. `storage.PageIndexTupleOverwrite` ports it, including its corruption checks and the
+LP\_NORMAL reset, and `ReplayPostingUpdates` calls it.
+
+- Tests: `TestPageIndexTupleOverwriteCompacts`; the nupdated\-only redo test now asserts a compact page.
+- TestPort\_Recovery032RelfilenodeReuse passes in all three pairings.
 
 ## M0149\-0029g — a standby follows VACUUM FULL: new relfilenode, frozen tuples visible
 
