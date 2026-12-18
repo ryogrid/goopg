@@ -357,9 +357,13 @@ func TupleVisibleSubxactPtr(h *storage.HeapTupleHeader, snap *Snapshot, currentX
 	}
 
 	// M0115-0001: FrozenTransactionID fast path (same as TupleVisible).
-	if h.Xmin != storage.FrozenTransactionID {
+	// A frozen tuple (HEAP_XMIN_FROZEN: both hint bits, xmin kept — what
+	// PG's VACUUM FULL / VACUUM FREEZE write) is visible like a
+	// FrozenTransactionID one; only the INVALID bit alone means the
+	// inserter aborted (HeapTupleHeaderXminInvalid). M0149-0029g.
+	if h.Xmin != storage.FrozenTransactionID && !storage.HeapXminIsFrozen(h.Infomask) {
 		// M0115-0002: hint-bit read for xmin.
-		if h.Infomask&storage.HeapXminInvalid != 0 {
+		if storage.HeapXminIsInvalid(h.Infomask) {
 			return false
 		}
 		if h.Infomask&storage.HeapXminCommitted == 0 {

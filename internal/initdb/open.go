@@ -4417,6 +4417,24 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 			tbl.RowTypeOID = tr.RelType
 			cat.AdvanceNextOIDPast(tr.RelType)
 		}
+		// A running standby's refresh: a table it already knows keeps its
+		// entry (registration is idempotent), but a replayed relfilenode
+		// change — VACUUM FULL, CLUSTER or TRUNCATE on the primary swapped
+		// its files — must reach it, or the standby keeps reading the old,
+		// removed file. M0149-0029g.
+		if committedOnly && recovered.physical && tr.RelFileNode != 0 {
+			var known *catalog.Table
+			toastFile := toastFileNodes[tr.RelToastRelid]
+			if nsDBOid != 0 {
+				known = cat.SetRelFileNodeDuringRecovery(tr.OID, tr.RelFileNode, tr.RelToastRelid, toastFile, nsDBOid)
+			} else {
+				known = cat.SetRelFileNodeDuringRecovery(tr.OID, tr.RelFileNode, tr.RelToastRelid, toastFile)
+			}
+			if known != nil {
+				registerPGToastOverride(cat, known)
+				continue
+			}
+		}
 		if nsDBOid != 0 {
 			// Distinct-dbOid database (follow-up 39): register into the
 			// database's own namespace and stamp DBOid so the table's data

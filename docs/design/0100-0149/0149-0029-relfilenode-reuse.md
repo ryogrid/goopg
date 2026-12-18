@@ -2,7 +2,7 @@
 
 Status: in progress \(selectable again under the owner's 2026\-12\-10 TAP\-unblocking rule\). 0029a, 0029b and
 0029c are done \(0029c slice 1, 2026\-12\-16\), and 0029d and 0029e are done \(2026\-12\-19; the all\-goopg and
-goopg\-primary/PG\-standby pairings pass\); 0029f is done \(2026\-12\-19\); 0029g is open. TestPort\_Recovery032RelfilenodeReuse is
+goopg\-primary/PG\-standby pairings pass\); 0029f and 0029g are done \(2026\-12\-19\); 0029h is open. TestPort\_Recovery032RelfilenodeReuse is
 written and gated \(`GOOPG_TAP_032`\).
 
 ## Path\-to\-TAP
@@ -87,6 +87,26 @@ Two defects stood between them.
   row\); `TestMarkDirtyForceFPIIgnoresFullPageWrites`. 032 goopg\-primary\-pg18\-standby passes.
 - Not done \(ledger\): the autoprewarm functions of the 1.1→1.2 script, member rows from a table instead of the
   script, pg\_depend index entries, and btree insert records instead of page images.
+
+## M0149\-0029g — a standby follows VACUUM FULL: new relfilenode, frozen tuples visible
+
+After `VACUUM FULL large` on the PG primary, the goopg standby read the table as empty. Two defects:
+
+- **Relfilenode not refreshed.** The live catalog refresh \(`RefreshCatalogAfterReplay` →
+  `loadUserTablesFromHeapForDBMode` in replay mode\) registered new tables but left a known table's entry untouched
+  \(`TryRegisterUserTable` is idempotent\), so the relfilenode that `swap_relation_files` wrote never reached it and
+  the standby kept reading the removed file. In replay mode a known table now takes the row's relfilenode and TOAST
+  identity through `catalog.SetRelFileNodeDuringRecovery` \(the relcache invalidation of the swap\); a relfilenode
+  equal to the OID clears the override.
+- **Frozen tuples read as aborted.** PG's rewrite \(and VACUUM FREEZE\) freezes in place: xmin is kept and both xmin
+  hint bits are set, `HEAP_XMIN_FROZEN`. goopg tested the INVALID bit alone and hid the tuple. `TupleVisible` and
+  `TupleVisibleSubxact` now follow `HeapTupleHeaderXminFrozen` \(visible to every snapshot\) and
+  `HeapTupleHeaderXminInvalid` \(INVALID without COMMITTED\); the prune conflict horizon and `xminVisibleToAll` use
+  the same `storage.HeapXminIsFrozen` / `HeapXminIsInvalid` helpers.
+- Tests: `TestTupleVisibleXminFrozenHint`, `TestSetRelFileNodeDuringRecovery`. 032's PG\-primary pairing passes
+  `verify(3)` and next stops replay on a btree insert after the tablespace moves \(M0149\-0029h\).
+- Filed nearby: the standby does not register the primary's indexes \(M0150\-0089\); its pg\_class.relfilenode cell
+  ignores the override \(M0150\-0090\).
 
 ## M0149\-0029f — XLOG\_DBASE\_DROP replay releases the database's buffers and files
 

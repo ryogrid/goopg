@@ -128,6 +128,11 @@ func XIDPrecedes(a, b TransactionID) bool {
 const (
 	HeapXminCommitted uint16 = 0x0100 // xmin is a committed transaction (cached hint)
 	HeapXminInvalid   uint16 = 0x0200 // xmin is invalid / rolled-back (cached hint)
+	// HeapXminFrozen is HEAP_XMIN_FROZEN (htup_details.h): both xmin hint
+	// bits set means the tuple is frozen — visible to every snapshot whatever
+	// xmin says (PG 9.4+ freezes in place, keeping xmin). It is NOT "xmin
+	// invalid": HeapXminIsInvalid tests the INVALID bit alone. M0149-0029g.
+	HeapXminFrozen = HeapXminCommitted | HeapXminInvalid
 	HeapXmaxInvalid   uint16 = 0x0800
 	HeapXmaxCommitted uint16 = 0x0400
 	// HeapXmaxIsMulti indicates xmax is a MultiXactId (a *set* of
@@ -353,6 +358,13 @@ var XidCommitted func(xid TransactionID) bool
 // P0-E15.
 var XidAborted func(xid TransactionID) bool
 
+// HeapXminIsFrozen is HeapTupleHeaderXminFrozen: both xmin hint bits set.
+func HeapXminIsFrozen(infomask uint16) bool { return infomask&HeapXminFrozen == HeapXminFrozen }
+
+// HeapXminIsInvalid is HeapTupleHeaderXminInvalid: the INVALID hint without
+// COMMITTED (with it, the pair means frozen).
+func HeapXminIsInvalid(infomask uint16) bool { return infomask&HeapXminFrozen == HeapXminInvalid }
+
 // xminAborted reports whether h's inserter rolled back, which makes the tuple
 // dead to everyone whatever the horizon (HeapTupleSatisfiesVacuumHorizon).
 func xminAborted(h HeapTupleHeader) bool {
@@ -367,7 +379,7 @@ func xminVisibleToAll(h HeapTupleHeader, cutoff TransactionID) bool {
 	if h.Xmin == InvalidTransactionID {
 		return false
 	}
-	if h.Xmin < FirstNormalTransactionID {
+	if h.Xmin < FirstNormalTransactionID || HeapXminIsFrozen(h.Infomask) {
 		return true
 	}
 	return XIDPrecedes(h.Xmin, cutoff) &&

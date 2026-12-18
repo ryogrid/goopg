@@ -23,7 +23,7 @@ import (
 //
 // Gated by GOOPG_TAP_032=1 until it passes (M0149-0029). The all-goopg and
 // goopg-primary/PG-standby pairings pass; a goopg standby of a PG primary
-// keeps a table's old relfilenode after VACUUM FULL (M0149-0029g).
+// stops replay on a btree insert after the tablespace moves (M0149-0029h).
 func TestPort_Recovery032RelfilenodeReuse(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")

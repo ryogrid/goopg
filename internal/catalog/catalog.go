@@ -13775,6 +13775,30 @@ func (c *InMemory) TryRegisterUserTable(tbl *Table, dbOid ...uint32) error {
 	return nil
 }
 
+// SetRelFileNodeDuringRecovery applies a replayed pg_class relfilenode to a
+// table the catalog already holds: the relcache invalidation a PG standby
+// gets when the primary's VACUUM FULL / CLUSTER / TRUNCATE swaps the
+// relation's files (swap_relation_files). The swap also gives the table a new
+// TOAST relation file, so a real (non-synthetic) TOAST identity is replaced
+// as well. It returns the table, or nil when the catalog does not hold it; a
+// relfilenode equal to the OID clears the override. M0149-0029g.
+func (c *InMemory) SetRelFileNodeDuringRecovery(oid, fileNode, toastRelid, toastFileNode uint32, dbOid ...uint32) *Table {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t, ok := c.tableByOID(oid, resolveDBOid(dbOid))
+	if !ok || oid < FirstUserOID {
+		return nil
+	}
+	if fileNode == oid {
+		fileNode = 0
+	}
+	t.RelFileNodeOID = fileNode
+	if toastRelid != 0 && toastRelid != ToastRelOID(oid) {
+		t.PGToastRelOID, t.PGToastRelFileNode = toastRelid, toastFileNode
+	}
+	return t
+}
+
 // RegisterRealTable installs a heap-backed system catalog table.
 // Used at startup to register pg_type and pg_attribute after their
 // relfiles are confirmed present on disk. The table must have

@@ -15052,12 +15052,24 @@ verify each at HEAD when the task starts.
     - Design: docs/design/0100\-0149/0149\-0029\-relfilenode\-reuse\.md §0029f\.
     - Next 032 failure filed as M0149\-0029g \(VACUUM FULL on the PG primary\)\.
   Movement: yes — tap 032 pg18\-primary\-goopg\-standby: verify\(1\) and verify\(2\) now pass; it fails next at verify\(3\) \(0029g\)
-- [ ] **M0149-0029g — after `VACUUM FULL` on a PG primary, a goopg standby keeps the table's old relfilenode and reads it empty** \(filed 2026\-12\-19 by M0149\-0029f; S2 class — wrong results on a standby\)
+- [x] **M0149-0029g — after `VACUUM FULL` on a PG primary, a goopg standby keeps the table's old relfilenode and reads it empty** \(filed 2026\-12\-19 by M0149\-0029f; S2 class — wrong results on a standby\)
   Kind: impl
   Parent: M0149-0029
   - Path\-to\-TAP: 032 pg18\-primary\-goopg\-standby verify\(3\) `restored contents as expected` got "" ← standby replay stops at 0/41DCF38 "xlog btree\-insert apply: btree: replay of insert at offnum 99: storage: not enough free space in page" ← 0029g\.
   - Manual repro \(tmp/m0149\-0029d/probe\_f\.sh, PG primary :5535 → goopg standby :5536\): after `VACUUM FULL large; UPDATE large SET datab = 3` the primary's pg\_relation\_filenode\('large'\) is 16403 \(index 16408\); the goopg standby's pg\_class still says relfilenode 16385, `count\(\*\)` returns 0, and `large\_pkey` is not in its catalog at all \(already missing after the template copy?\)\.
   - First step: check the standby's catalog refresh for a replayed pg\_class UPDATE of relfilenode \(VACUUM FULL / CLUSTER swap\_relation\_files\) and why the template\-copied index is unknown; then whether the btree insert failure is the same stale mapping \(the standby inserting into a page of a different relfilenode\)\.
+  - 2026\-12\-19 \(done\): two defects, reproduced without a template copy \(tmp/m0149\-0029d/probe\_g\.sh\)\.
+    - The live catalog refresh left a known table's entry untouched, so a replayed relfilenode change never reached it: loadUserTablesFromHeapForDBMode \(replay mode\) now applies the row's relfilenode and TOAST identity through catalog\.SetRelFileNodeDuringRecovery \(swap\_relation\_files' relcache invalidation\)\.
+    - Even with the right file the standby counted 0: PG's VACUUM FULL rewrite freezes tuples in place \(xmin kept, HEAP\_XMIN\_FROZEN = COMMITTED\|INVALID\), and goopg read the INVALID bit alone as "inserter aborted"\. TupleVisible / TupleVisibleSubxact now treat both bits as frozen and only INVALID\-without\-COMMITTED as invalid \(HeapTupleHeaderXminFrozen / XminInvalid\); the prune conflict horizon and xminVisibleToAll use the same helpers\. Any PG\-frozen tuple \(VACUUM FREEZE, pg\_upgrade\) was invisible on goopg before\.
+    - Tests: TestTupleVisibleXminFrozenHint \(both visibility twins\), TestSetRelFileNodeDuringRecovery\. Probe: standby count after VACUUM FULL 0 → 4000\.
+    - Not a blocker, filed: M0150\-0089 \(PG\-origin index unknown to the standby catalog\), M0150\-0090 \(standby pg\_class\.relfilenode ignores the override\)\. Next 032 failure: M0149\-0029h\.
+  Movement: yes — tap 032 pg18\-primary\-goopg\-standby verify\(3\) not ok → ok; it next times out at line 180 \(0029h\)
+- [ ] **M0149-0029h — a goopg standby of a PG primary stops replay on a btree insert after `ALTER DATABASE ... SET TABLESPACE`: "not enough free space in page" at offnum 99** \(filed 2026\-12\-19 by M0149\-0029g\)
+  Kind: impl
+  Parent: M0149-0029
+  - Path\-to\-TAP: 032 pg18\-primary\-goopg\-standby line 180 "timed out waiting for standby to replay" \(standby stuck at 0/41DCEE8\) ← standby replay: stopped on error "xlog btree\-insert apply: btree: replay of insert at offnum 99: storage: not enough free space in page" ← 0029h\.
+  - Reached after the VACUUM FULL step now passes; the failing record follows the first `ALTER DATABASE conflict\_db SET TABLESPACE test\_tablespace` / back to pg\_default \(FILE\_COPY create \+ drop of the old copy\)\.
+  - First step: extend tmp/m0149\-0029d/probe\_f\.sh with 032's tablespace moves and find the record's relfilenode/block; compare the standby's page with the primary's \(a stale page from the old tablespace copy, or a FILE\_COPY of unflushed buffers\)\.
 - [x] **M0149-0030 — port recovery/t/033_replay_tsp_drops.pl**
   Kind: impl
   Parent: none
@@ -20353,6 +20365,19 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149\-0029c
   - Slice 1 \(M0149\-0029c\) adopts a real TOAST relation only when a table's pg\_class row names one \(PG\-origin tables on a goopg standby\)\. PG gives every table a TOAST relation with its own OID and relfilenode \(create\_toast\_table, toasting\.c\) and a toast index\.
   - Left: CREATE TABLE allocating a real TOAST OID / relfilenode and toast index \(pg\_class / pg\_index heap rows\); the TOAST index identity for PG\-origin tables; logical decoding's IsToastRelOID range test \(xlog/toast\_decode\.go, stream\.go, test\_decoding\.go\) for PG\-origin TOAST changes; clearing executor\.RegisterToastRelOverride on DROP / rewrite\.
+
+- [ ] **M0150-0089 — a goopg standby of a PG primary does not register the primary's indexes in its catalog** \(filed 2026\-12\-19 by M0149\-0029g; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0029g
+  - On a goopg standby of a PG 18\.3 primary, `CREATE TABLE large\(id serial primary key, …\)` makes `large` visible but `large\_pkey` never appears in the standby's pg\_class \(pg\_relation\_filenode\('large\_pkey'\) → relation does not exist\)\. RefreshCatalogAfterReplay reloads tables, types, routines, sequences, publications — no indexes \(loadUserIndexesFromHeap runs only at startup\)\. Queries still answer by sequential scan; index scans, `\\d`, and index\-dependent features on the standby do not see the index\.
+  - Resume: internal/initdb/catalog\_heap\_reload\.go RefreshCatalogAfterReplay — add a replay\-mode index reload \(pg\_index \+ pg\_class relkind 'i'\) with relfilenode refresh as for tables\.
+- [ ] **M0150-0090 — a goopg standby's pg\_class\.relfilenode shows the OID after the primary rewrote the table** \(filed 2026\-12\-19 by M0149\-0029g; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0029g
+  - After VACUUM FULL on the PG primary, the standby's pg\_relation\_filenode\('large'\) is the new 16394 but `SELECT relfilenode FROM pg\_class` still says 16385 \(the OID\)\. The pg\_class cell ignores Table\.RelFileNodeOID for this table\.
+  - Resume: the pg\_class view builder's relfilenode column — use the same identity as catalog\.InMemory\.RelFileNode\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
