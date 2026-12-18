@@ -2360,7 +2360,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
 - [x] **M0095-0003**.
   - Closed 2026-12-12 (owner tidy-up): empty placeholder.
   Movement: none — placeholder
-- [ ] **M0095-0004 — re-check the stub client-tool TAP ports and re-port the ones that are stubs** (owner 2026-12-12)
+- [x] **M0095-0004 — re-check the stub client-tool TAP ports and re-port the ones that are stubs** (owner 2026-12-12)
   Kind: recon
   Parent: none
   - Review finding: these `port` rows may not exercise the upstream test:
@@ -2370,6 +2370,136 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - First step: compare each `TestPort_*` with its `.pl`; file one `Kind: impl`
     child per test that needs a faithful re-port. Inventory rows stay `port`
     while a re-port is open (the M0149 shortcut-row precedent).
+  - 2026\-12\-19 \(done, recon\): every listed port was compared with its \.pl \(three read\-only audits, spot\-checked by hand for pgbench 002 and reindexdb 090\)\. None is faithful: 030 is partial \(\~7/20, ends in t\.Skip\); the other 17 are stubs that run the tool once or twice and check the exit code\. One `Kind: impl` re\-port child per test is filed below \(M0095\-0004a…r\)\.
+    - Shared gap: no port reads the server log, so no `issues\_sql\_like` assertion is reproduced \(scripts 020/090/091/101/102/011\); a faithful port needs statement logging and a log reader in the cluster helper\.
+    - pgbench 002's premise is wrong: upstream starts no server and checks option and script parsing\.
+  Movement: none — recon: 18 re\-port children filed
+- [ ] **M0095-0004a — faithful re-port of pg\_basebackup/t/030\_pg\_recvlogical.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_PgRecvlogical030 \(internal/testport/pgbasebackup\_port\_test.go\)\. Audit: PARTIAL — ~7 of ~20 assertions \(help/version/options and the no-argument failures, run without a server\); ends in an unconditional t.Skip\.
+  - Missing upstream sections: --create-slot with restart\_lsn checked; --start --endpos decoding to a file; --drop-slot; --create-slot --two-phase with a PREPARE TRANSACTION replay and the --enable-two-phase failure; drop without dbname; --create-slot --enable-failover\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004b — faithful re-port of pg\_basebackup/t/040\_pg\_createsubscriber.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_PgCreatesubscriber040 \(internal/testport/pgbasebackup\_port\_test.go\)\. Audit: STUB — ~6 of ~50 \(help/version/options, 3 mandatory-option failures\); no server; ends in t.Skip\.
+  - Missing upstream sections: count-mismatch failures; primary/standby/cascade setup; not-in-recovery, standby-running and GUC precondition failures; failover slot sync; --dry-run, --all, --clean, --enable-two-phase; the real conversion, data checks and system-identifier change\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004c — faithful re-port of psql/t/001\_basic.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Psql001Basic \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 2 of ~65 \(psql -Atqc 'SELECT 1'\)\.
+  - Missing upstream sections: --help variants and replication-command failure; \\timing; ENCODING; LISTEN/NOTIFY; server-crash message; \\errverbose \(FETCH\_COUNT, \\gdesc\); mixed -c/-f with ON\_ERROR\_STOP and \\copy failures; \\copy DEFAULT; \\watch variants; \\g \|program; COPY in pipelines and \\syncpipeline\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004d — faithful re-port of psql/t/010\_tab\_completion.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Psql010TabCompletionAdapted \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 0 of ~80 check\_completion cases \(runs \\h SELECT and checks the exit code\)\.
+  - Missing upstream sections: all pty/readline completion: keywords, tables, columns, case folding, quoted identifiers, filenames, backslash commands, schema-qualified names\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004e — faithful re-port of psql/t/020\_cancel.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Psql020CancelAdapted \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 0 of 2 \(kills an idle psql, then SELECT 1 through the Go client\)\.
+  - Missing upstream sections: SIGINT to psql during pg\_sleep, polling pg\_stat\_activity, the 'canceling statement due to user request' error\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004f — faithful re-port of pg\_ctl/t/001\_start\_stop.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_PgCtl001StartStop \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — ~1 of ~17 \(uses the Go cluster helper, not the pg\_ctl command line\)\.
+  - Missing upstream sections: help/version/options; start on a nonexistent pgdata; pg\_ctl initdb; 'server started' output; double start/stop failures; -l logfile; 0700/0600 modes and --allow-group-access 0750/0640; pg\_ctl restart\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004g — faithful re-port of pg\_ctl/t/003\_promote.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_PgCtl003PromoteAdapted \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 0 of ~9 \(init, start, CHECKPOINT\)\.
+  - Missing upstream sections: the 3 pg\_ctl promote failures; backup + streaming standby; pg\_is\_in\_recovery; promote without wait + poll; a second standby with promote --wait\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004h — faithful re-port of pg\_ctl/t/004\_logrotate.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_PgCtl004LogrotateAdapted \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 0 of ~12-15 \(truncates the log, reloads, waits for 'checkpoint'\)\.
+  - Missing upstream sections: logging\_collector with stderr/csvlog/jsonlog; current\_logfiles; pg\_current\_logfile\(fmt\); pg\_ctl logrotate and the error in the rotated file\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004i — faithful re-port of pgbench/t/001\_pgbench\_with\_server.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Pgbench001WithServer \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 1 of several hundred \(one pgbench -S -t 2, exit 0\)\.
+  - Missing upstream sections: -i variants, partitions, foreign keys; builtin scripts with stats checks; custom scripts \(\\set functions, \\gset/\\aset, \\if, pipeline, \\sleep\); prepared/extended protocol; serialization/deadlock retries; log/aggregation files; the error table; -T/--rate/latency limit\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004j — faithful re-port of pgbench/t/002\_pgbench\_no\_server.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Pgbench002NoServer \(internal/testport/tap\_port\_test.go\)\. Audit: STUB with a wrong premise — upstream starts no server and checks option/script parsing; the port runs initdb and expects pgbench to fail to connect; 0 of ~60\.
+  - Missing upstream sections: ~28 option errors, help, version, builtin list, ~20 script parse errors — all pure client-binary cases\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004k — faithful re-port of initdb/t/001\_initdb.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Initdb001 \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — ~1 of ~42 \(c.Init\(\) and 7 paths exist\)\.
+  - Missing upstream sections: help/version/options; --sync-only on a missing dir; relative waldir; bad username; checksums on by default in pg\_controldata; --no-sync-data-files; existing-datadir failure; umask and -g modes; locale providers libc/icu/builtin; -c/--set merge; --no-data-checksums with pg\_checksums\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004l — faithful re-port of pg\_checksums/t/002\_actions.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_PgChecksums002Actions \(internal/testport/client\_tools\_port\_test.go\)\. Audit: STUB — 2 of 40+ \(--filenode with --enable/--disable on an empty dir\); a comment defers the rest to 'requires global/pg\_control', which may be stale\.
+  - Missing upstream sections: controldata checksum state; skipped dummy/temp files; enable/disable and their repeats; --check; postgres -C offline; corruption detection in default and custom tablespaces; --filenode check; running-server failure; junk files\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004m — faithful re-port of scripts/t/020\_createdb.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Scripts020Createdb \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — 2 of ~40 \(two createdb calls, exit 0; no server-log check\)\.
+  - Missing upstream sections: issues\_sql\_like checks; ICU and builtin locale providers; already-exists and invalid-provider failures; template LOCALE; shared dependencies copied from the template; quoting injection on --encoding/--lc-\*; --strategy values\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004n — faithful re-port of scripts/t/090\_reindexdb.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Scripts090Reindexdb \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — 1 of ~36 \(reindexdb postgres, exit 0\)\.
+  - Missing upstream sections: relfilenode checks after REINDEX DATABASE/SYSTEM/CONCURRENTLY; --table/--index/--schema/--system/--verbose; --tablespace on tables, toast tables and toast indexes; --concurrently forms; connection strings; --jobs cases; option conflicts\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004o — faithful re-port of scripts/t/091\_reindexdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Scripts091ReindexdbAll \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — ~1 of 7 \(reindexdb --all, exit 0\)\.
+  - Missing upstream sections: setup in postgres and template1; log checks for --all with --system/--schema/--index/--table; invalid database \(datconnlimit -2\) skipped; --dbname of the invalid database fails with its FATAL\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004p — faithful re-port of scripts/t/101\_vacuumdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Scripts101VacuumdbAll \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — ~1 of 3 \(exit 0\)\.
+  - Missing upstream sections: log check that VACUUM ran in 2+ databases; invalid-database skip; FATAL on --dbname of the invalid database\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004q — faithful re-port of scripts/t/102\_vacuumdb\_stages.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Scripts102VacuumdbStages \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — 0 of 2 \(vacuumdb --analyze-in-stages postgres, exit 0, no log regex\)\.
+  - Missing upstream sections: log check of the 3-stage SET default\_statistics\_target / vacuum\_cost\_delay sequence; --analyze-in-stages --all\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [ ] **M0095-0004r — faithful re-port of scripts/t/011\_clusterdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+  Kind: impl
+  Parent: M0095-0004
+  - Current port: TestPort\_Scripts011ClusterdbAll \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — ~1 of 4 \(clusterdb --all, exit 0\)\.
+  - Missing upstream sections: log check that CLUSTER ran in 2+ databases; invalid-database skip; FATAL on --dbname of the invalid database; CLUSTER test1 USING test1x in postgres and template1 with --all --table test1\.
+  - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
+  - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
 - [ ] **M0095-0005 — port pg_verifybackup/t/001–010** (owner 2026-12-12)
   Kind: recon
   Parent: none
