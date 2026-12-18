@@ -77,6 +77,16 @@ type Config struct {
 	// "127.0.0.1:5432" if empty.
 	Address string
 
+	// UnixSocketDirs, UnixSocketPermissions and UnixSocketGroup are
+	// unix_socket_directories / _permissions / _group: one client socket
+	// .s.PGSQL.<port> (and its .lock) per directory. NoTCP is
+	// listen_addresses = '' — sockets only. Empty dirs mean no sockets
+	// (embedded and unit-test servers). M0095-0004b2.
+	UnixSocketDirs        []string
+	UnixSocketPermissions os.FileMode
+	UnixSocketGroup       string
+	NoTCP                 bool
+
 	// ServerVersion is the value reported in the `server_version`
 	// ParameterStatus message. Tracked in
 	// docs/design/0001-architecture-overview.md §5.
@@ -381,6 +391,9 @@ func (c *Config) defaults() {
 //
 // Once Run returns, the Server cannot be restarted.
 type Server struct {
+	// unixSocketDirs lists the directories whose client socket was
+	// created; the first is postmaster.pid's socket-directory line.
+	unixSocketDirs []string
 	cfg Config
 
 	// tableSyncRetry holds each subscription's pending tablesync retry
@@ -726,12 +739,12 @@ func (s *Server) allRoles() []string {
 // a non-recoverable Accept error occurs. It returns nil on a clean shutdown
 // (ctx cancelled), or the underlying error otherwise.
 func (s *Server) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.cfg.Address)
+	ln, err := s.openListeners()
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", s.cfg.Address, err)
+		return err
 	}
 	s.listener = ln
-	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
 		s.addr.Store(tcpAddr)
 	}
 	// M0127-P3.3: sweep spill files a previous crash left in
@@ -873,6 +886,9 @@ func (s *Server) startControlPlane(runCtx context.Context, runCancel context.Can
 		StartedAt:  time.Now(),
 		ListenAddr: ln.Addr().String(),
 		SocketPath: socketPath,
+	}
+	if len(s.unixSocketDirs) > 0 {
+		clog.SocketDir = s.unixSocketDirs[0]
 	}
 	if err := control.WritePIDFile(dir, clog); err != nil {
 		return fmt.Errorf("write pidfile: %w", err)
@@ -1135,6 +1151,76 @@ func (s *Server) stopControlPlane() {
 	if s.cfg.DataDir != "" {
 		_ = control.RemovePIDFile(s.cfg.DataDir)
 	}
+}
+
+// openListeners is the listener half of PostmasterMain: the TCP socket
+// (unless listen_addresses is empty) and one Unix-domain socket per
+// unix_socket_directories entry. A directory that fails is logged and
+// skipped, as PG does ("could not create Unix-domain socket in directory");
+// with no socket at all the start fails ("no socket created for
+// listening"). With a single TCP listener the listener is returned as is.
+func (s *Server) openListeners() (net.Listener, error) {
+	var tcp net.Listener
+	if !s.cfg.NoTCP {
+		ln, err := net.Listen("tcp", s.cfg.Address)
+		if err != nil {
+			return nil, fmt.Errorf("listen %s: %w", s.cfg.Address, err)
+		}
+		tcp = ln
+	}
+	if len(s.cfg.UnixSocketDirs) == 0 {
+		if tcp == nil {
+			return nil, errors.New("no socket created for listening")
+		}
+		return tcp, nil
+	}
+	port := 5432
+	if _, p, err := net.SplitHostPort(s.cfg.Address); err == nil {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 {
+			port = n
+		}
+	}
+	if tcp != nil {
+		if a, ok := tcp.Addr().(*net.TCPAddr); ok {
+			port = a.Port
+		}
+	}
+	perm := s.cfg.UnixSocketPermissions
+	if perm == 0 {
+		perm = 0o777
+	}
+	lns := []net.Listener{}
+	if tcp != nil {
+		lns = append(lns, tcp)
+	}
+	started := time.Now()
+	for _, dir := range s.cfg.UnixSocketDirs {
+		u, err := openUnixSocket(dir, port, perm, s.cfg.UnixSocketGroup, s.cfg.DataDir, started)
+		if err != nil {
+			var lockErr *lockFileExistsError
+			if errors.As(err, &lockErr) {
+				for _, l := range lns {
+					_ = l.Close()
+				}
+				return nil, err
+			}
+			s.cfg.Logger.Warn("could not create Unix-domain socket in directory \""+dir+"\"", "err", err)
+			continue
+		}
+		if len(s.unixSocketDirs) == 0 {
+			s.unixSocketDirs = append(s.unixSocketDirs, dir)
+		}
+		lns = append(lns, u)
+		s.cfg.Logger.Info("listening on Unix socket \"" + unixSocketName(dir, port) + "\"")
+	}
+	if len(lns) == 0 {
+		return nil, errors.New("no socket created for listening")
+	}
+	var addr net.Addr = &net.TCPAddr{Port: port}
+	if tcp != nil {
+		addr = tcp.Addr()
+	}
+	return newMultiListener(addr, lns...), nil
 }
 
 func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) error {

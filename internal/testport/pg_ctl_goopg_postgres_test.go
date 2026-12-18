@@ -19,7 +19,9 @@ import (
 // arrangement pg_createsubscriber and the pg_ctl TAP tests need. pg_ctl -w
 // reads postmaster.pid's PG layout (status "ready" on line 8), restart
 // replays postmaster.opts, and an immediate stop leaves the cluster "in
-// production" as PG's does.
+// production" as PG's does. Last, it starts sockets-only with
+// pg_createsubscriber's options and connects through the Unix socket
+// (M0095-0004b2).
 func TestPgCtlDrivesGoopgAsPostgres(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds goopg and runs a server")
@@ -133,5 +135,37 @@ func TestPgCtlDrivesGoopgAsPostgres(t *testing.T) {
 	}
 	if s := state(); s != "in production" {
 		t.Fatalf("cluster state after immediate stop = %q, want in production", s)
+	}
+
+	// Sockets only, as pg_createsubscriber's start_standby_server starts its
+	// target (M0095-0004b2): no TCP listener, one Unix-domain socket in the
+	// given directory, postmaster.pid naming that directory on line 5.
+	sockDir, err := os.MkdirTemp("", "gpgctl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	opts := "-c listen_addresses='' -c unix_socket_permissions=0700 -c unix_socket_directories='" + sockDir + "'"
+	if out, code := run("pg_ctl", "-D", data, "-l", logf, "-w", "-t", "120", "-o", "-p "+port, "-o", opts, "start"); code != 0 {
+		t.Fatalf("pg_ctl start (sockets only): %d\n%s", code, out)
+	}
+	if out, code := run("psql", "-h", sockDir, "-p", port, "-U", "postgres", "-d", "postgres", "-XAtc", "SELECT 41 + 1"); code != 0 || strings.TrimSpace(out) != "42" {
+		t.Fatalf("psql over the Unix socket: %d %q", code, out)
+	}
+	if _, code := run("psql", "-h", "127.0.0.1", "-p", port, "-U", "postgres", "-d", "postgres", "-XAtc", "SELECT 1"); code == 0 {
+		t.Fatal("TCP connection accepted with listen_addresses = ''")
+	}
+	pid, _ := os.ReadFile(filepath.Join(data, "postmaster.pid"))
+	if lines := strings.Split(string(pid), "\n"); len(lines) < 6 || lines[4] != sockDir || lines[5] != "" {
+		t.Fatalf("postmaster.pid socket/listen lines = %q", lines)
+	}
+	if fi, err := os.Stat(filepath.Join(sockDir, ".s.PGSQL."+port)); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("socket file: %v %v", fi, err)
+	}
+	if out, code := run("pg_ctl", "-D", data, "-w", "-t", "60", "stop"); code != 0 {
+		t.Fatalf("pg_ctl stop (sockets only): %d\n%s", code, out)
+	}
+	if entries, _ := os.ReadDir(sockDir); len(entries) != 0 {
+		t.Fatalf("socket directory not cleaned at stop: %v", entries)
 	}
 }

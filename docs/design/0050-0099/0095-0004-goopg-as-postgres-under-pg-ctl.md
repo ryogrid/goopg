@@ -1,4 +1,4 @@
-# 0095\-0004b1 — goopg as the `postgres` executable under PostgreSQL's pg\_ctl
+# 0095\-0004b1/b2 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
 
 Status: done \(2026\-12\-19\)\.
 
@@ -41,7 +41,29 @@ that\. A faithful port of `pg_basebackup/t/040_pg_createsubscriber.pl` \(M0095\-
 
 ## Not done \(ledger\)
 
-- Unix\-domain sockets: `listen_addresses=''` is refused \(M0095\-0004b2\); line 5 is empty\.
 - One TCP address only: a listen\_addresses list uses its first entry\.
 - No "stopping" status at shutdown; the shared\-memory key line is zeros \(goopg has no SysV segment\)\.
 - `--single`, `--boot`, `--describe-config` and the debug/planner switches are not implemented or are ignored\.
+
+## 0004b2 — Unix\-domain client sockets \(done 2026\-12\-19\)
+
+`pg_createsubscriber` starts its target with `-c listen_addresses='' -c unix_socket_permissions=0700 -c
+unix_socket_directories='<dir>'` and connects only through the socket, so goopg now serves clients on Unix\-domain
+sockets as pqcomm\.c's `StreamServerPort` does for AF\_UNIX \(`internal/postmaster/unix_sockets.go`\)\.
+
+- `unix_socket_directories` \(boot value `/tmp`, DEFAULT\_PGSOCKET\_DIR\), `unix_socket_permissions` \(0777, octal\) and
+  `unix_socket_group` are registered GUCs\. For each directory the server writes `<dir>/.s.PGSQL.<port>.lock`
+  \(`CreateSocketLockFile`: pid, data directory, start time, port, directory; a live owner is refused with "lock file
+  … already exists", a stale one replaced\), binds `<dir>/.s.PGSQL.<port>`, and applies the group and permissions\.
+  A directory that fails is logged and skipped; with no socket at all the start fails\. A path longer than sun\_path
+  is refused with PG's message\. Close removes the socket and the lock\.
+- `listen_addresses = ''` opens no TCP listener\. The listeners are merged into one \(`multiListener`\) for the accept
+  loop and the control plane\.
+- postmaster\.pid line 5 names the first socket directory; line 6 is empty with no TCP listener, as in PG\.
+- Connections arriving on a socket match `local` pg\_hba lines \(`connTypeFor`\)\.
+- Verification: `TestUnixSocketLockAndListen`; `TestPgCtlDrivesGoopgAsPostgres` now ends with a sockets\-only start
+  using pg\_createsubscriber's options, a psql query through the socket, a refused TCP connection and cleanup at
+  stop\.
+- Not done \(ledger\): `unix_socket_permissions` is a string GUC \(PG: integer with an octal show hook\); abstract\-namespace
+  sockets \(`@dir`\) are not supported; the socket lock file is not re\-touched periodically \(PG's
+  `TouchSocketLockFiles`\)\.

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -54,8 +53,8 @@ func TestPostgresPersonality(t *testing.T) {
 		t.Fatalf("listen from argv = %q, want 0.0.0.0:6003", addr)
 	}
 	o3, _ := parsePostgresArgs([]string{"-D", dir, "-c", "listen_addresses="})
-	if _, err := postgresListenAddr(o3); err == nil || !strings.Contains(err.Error(), "Unix-domain") {
-		t.Fatalf("empty listen_addresses: err = %v, want the Unix-domain refusal", err)
+	if addr, err := postgresListenAddr(o3); err != nil || addr != "127.0.0.1:6002" {
+		t.Fatalf("empty listen_addresses: %q, %v; want the port carried for a sockets-only start", addr, err)
 	}
 	out.Reset()
 	if rc := runAsPostgres([]string{"-D", dir, "-C", "port"}, &out, &errOut); rc != 0 || out.String() != "6002\n" {

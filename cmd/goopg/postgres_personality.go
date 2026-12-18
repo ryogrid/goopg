@@ -157,7 +157,7 @@ func postgresSetting(o postgresOptions, name string) (string, bool) {
 // postgresListenAddr maps port and listen_addresses onto goopg's single TCP
 // listener. "localhost" is the loopback address; "*" every IPv4 address; a
 // list uses its first entry (goopg binds one address). An empty list means
-// Unix-domain sockets only, which goopg does not serve yet (M0095-0004b2).
+// Unix-domain sockets only: the address then carries just the port.
 func postgresListenAddr(o postgresOptions) (string, error) {
 	port, _ := postgresSetting(o, "port")
 	if port == "" {
@@ -170,7 +170,9 @@ func postgresListenAddr(o postgresOptions) (string, error) {
 	host := strings.TrimSpace(strings.Split(strings.Trim(listen, "'"), ",")[0])
 	switch host {
 	case "":
-		return "", fmt.Errorf("listen_addresses is empty: goopg cannot serve Unix-domain sockets yet")
+		// Sockets only: goopg start reads listen_addresses = '' and opens
+		// no TCP listener; the address only carries the port.
+		host = "127.0.0.1"
 	case "localhost":
 		host = "127.0.0.1"
 	case "*":

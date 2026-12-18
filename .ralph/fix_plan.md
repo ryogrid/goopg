@@ -2401,11 +2401,15 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Found on the way: a symlinked pg\_ctl resolves itself \(find\_my\_exec\) and starts PG's own postgres from local\_install/bin; the tool directory needs real copies of pg\_ctl and friends\.
     - Tests: TestPgCtlDrivesGoopgAsPostgres \(real pg\_ctl start/status/restart/stop fast and immediate\), TestPostgresPersonality, TestPIDFileIsPGLayout\. Design: docs/design/0050\-0099/0095\-0004\-goopg\-as\-postgres\-under\-pg\-ctl\.md\. Ledger row for the unported options\.
   Movement: none — prerequisite for tap 040 \(and pg\_ctl 001/003/004\); no assertion counted yet
-- [ ] **M0095-0004b2 — client connections over Unix\-domain sockets \(unix\_socket\_directories\)** \(filed 2026\-12\-19 by M0095\-0004b\)
+- [x] **M0095-0004b2 — client connections over Unix\-domain sockets \(unix\_socket\_directories\)** \(filed 2026\-12\-19 by M0095\-0004b\)
   Kind: impl
   Parent: M0095-0004b
   - Proof: on non\-Windows, start\_standby\_server adds `-c listen_addresses='' -c unix_socket_permissions=0700 -c unix_socket_directories='<socket_dir>'` and every later connection to the subscriber goes through that socket\. goopg has no unix\_socket\_directories support \(no reference in cmd/ or internal/\), so the converted subscriber is unreachable\.
   - Scope: PG's StreamServerPort for AF\_UNIX — `.s.PGSQL.<port>` plus its `.lock` file in each directory, unix\_socket\_permissions/group, listen\_addresses '' meaning sockets only, pg\_hba `local` lines\.
+  - 2026\-12\-19 \(done\): internal/postmaster/unix\_sockets\.go ports StreamServerPort's AF\_UNIX path: per unix\_socket\_directories entry a `.s.PGSQL.<port>.lock` \(CreateSocketLockFile; live owner refused, stale replaced\) and the socket with unix\_socket\_permissions/group; listen\_addresses '' opens no TCP listener; the listeners merge into one for the accept loop; postmaster\.pid line 5 names the socket directory\. The three GUCs are registered \(boot values /tmp, 0777, ''\)\.
+    - Every goopg server with a data directory now also listens on /tmp/\.s\.PGSQL\.\<port\>, as PG does\.
+    - Tests: TestUnixSocketLockAndListen; TestPgCtlDrivesGoopgAsPostgres ends with a sockets\-only pg\_ctl start using pg\_createsubscriber's options\. Design: 0095\-0004 doc §0004b2\. Ledger row\.
+  Movement: none — prerequisite for tap 040; no assertion counted yet
 - [ ] **M0095-0004c — faithful re-port of psql/t/001\_basic.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004

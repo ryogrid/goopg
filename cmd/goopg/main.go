@@ -485,6 +485,24 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		}
 		cfg.Registry = registry
 	}
+	// Client sockets: listen_addresses = '' turns TCP off, and every
+	// unix_socket_directories entry gets a .s.PGSQL.<port> socket, as
+	// PostmasterMain's StreamServerPort calls do. M0095-0004b2.
+	if *dataDir != "" {
+		cfg.UnixSocketDirs = postmaster.SplitSocketDirectories(stringGUC(registry, "unix_socket_directories", "/tmp"))
+		perm, err := postmaster.ParseUnixSocketPermissions(stringGUC(registry, "unix_socket_permissions", "0777"))
+		if err != nil {
+			fmt.Fprintf(stderr, "goopg start: FATAL: %v\n", err)
+			return 1
+		}
+		cfg.UnixSocketPermissions = perm
+		cfg.UnixSocketGroup = stringGUC(registry, "unix_socket_group", "")
+		// stringGUC folds an empty value into the fallback; an explicitly
+		// empty listen_addresses is exactly the case that matters here.
+		if v, ok := registry.Get("listen_addresses"); ok {
+			cfg.NoTCP = strings.Trim(strings.TrimSpace(v.Display()), "'") == ""
+		}
+	}
 	// CreateDataDirLockFile (PostmasterMain): postmaster.pid is created
 	// before the data directory is touched — before crash or archive
 	// recovery — so a second server on a directory a live one owns stops

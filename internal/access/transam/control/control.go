@@ -97,6 +97,9 @@ type PIDFile struct {
 	StartedAt  time.Time
 	ListenAddr string
 	SocketPath string
+	// SocketDir is the first Unix-domain client socket directory
+	// (LOCK_FILE_LINE_SOCKET_DIR), empty when there is none.
+	SocketDir string
 	// Status is the LOCK_FILE_LINE_PM_STATUS value: "starting", "ready",
 	// "standby" or "stopping"; empty is written as "starting".
 	Status string
@@ -130,7 +133,7 @@ func (p PIDFile) Marshal() []byte {
 	fmt.Fprintf(&b, "%s\n", p.DataDir)
 	fmt.Fprintf(&b, "%d\n", p.StartedAt.Unix())
 	fmt.Fprintf(&b, "%s\n", port)
-	fmt.Fprintf(&b, "%s\n", "")
+	fmt.Fprintf(&b, "%s\n", p.SocketDir)
 	fmt.Fprintf(&b, "%s\n", host)
 	fmt.Fprintf(&b, "%9d %9d\n", 0, 0)
 	fmt.Fprintf(&b, "%-8s\n", status)
@@ -169,6 +172,7 @@ func ParsePIDFile(dir string) (PIDFile, error) {
 			StartedAt:  time.Unix(started, 0),
 			ListenAddr: lines[8],
 			SocketPath: lines[9],
+			SocketDir:  lines[4],
 			Status:     strings.TrimSpace(lines[7]),
 		}, nil
 	}

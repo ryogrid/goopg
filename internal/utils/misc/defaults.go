@@ -347,6 +347,25 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeServer,
 		Flags:   FlagListInput,
 	}))
+	// Unix-domain client sockets (pqcomm.c StreamServerPort for AF_UNIX).
+	// DEFAULT_PGSOCKET_DIR is /tmp; permissions show in octal as PG's
+	// show_unix_socket_permissions does. M0095-0004b2.
+	r.MustRegister(NewVariable(Variable{
+		Name: "unix_socket_directories", Type: TypeString, BootVal: "/tmp",
+		Context: ContextPostmaster,
+		Scope:   ScopeServer,
+		Flags:   FlagListInput,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "unix_socket_permissions", Type: TypeString, BootVal: "0777",
+		Context: ContextPostmaster,
+		Scope:   ScopeServer,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "unix_socket_group", Type: TypeString, BootVal: "",
+		Context: ContextPostmaster,
+		Scope:   ScopeServer,
+	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "port", Type: TypeInt, BootVal: "5432",
 		MinVal: 1, MaxVal: 65535,
