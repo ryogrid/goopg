@@ -2,7 +2,7 @@
 
 Status: in progress \(selectable again under the owner's 2026\-12\-10 TAP\-unblocking rule\). 0029a, 0029b and
 0029c are done \(0029c slice 1, 2026\-12\-16\), and 0029d and 0029e are done \(2026\-12\-19; the all\-goopg and
-goopg\-primary/PG\-standby pairings pass\); 0029f is open. TestPort\_Recovery032RelfilenodeReuse is
+goopg\-primary/PG\-standby pairings pass\); 0029f is done \(2026\-12\-19\); 0029g is open. TestPort\_Recovery032RelfilenodeReuse is
 written and gated \(`GOOPG_TAP_032`\).
 
 ## Path\-to\-TAP
@@ -87,6 +87,28 @@ Two defects stood between them.
   row\); `TestMarkDirtyForceFPIIgnoresFullPageWrites`. 032 goopg\-primary\-pg18\-standby passes.
 - Not done \(ledger\): the autoprewarm functions of the 1.1→1.2 script, member rows from a table instead of the
   script, pg\_depend index entries, and btree insert records instead of page images.
+
+## M0149\-0029f — XLOG\_DBASE\_DROP replay releases the database's buffers and files
+
+On a goopg standby of a PG 18.3 primary, 032's first verify counted 7926 rows where PG had 4000. The UPDATE replay
+was correct; the wrong count appeared only after `DROP DATABASE conflict_db` and its re\-creation from the template
+under the same OID, which reuses every relfilenode. goopg's drop replay removed the directory and did nothing else. An
+open relation file handle kept the removed file alive and cached its length, so the new database's relation was read
+through the dropped one's file \(the 4000 updated rows in the tail blocks, plus the fresh copy's\). A standby restart
+gave 4000.
+
+`dbase_redo`'s drop arm, in order: conflict resolution, slot drop, `DropDatabaseBuffers`, `ForgetDatabaseSyncRequests`,
+`PROCSIGNAL_BARRIER_SMGRRELEASE` \(close every smgr fd\), then rmtree. goopg's `applyDbaseDrop` now does the buffer drop
+\(`DbaseRedoState.DropDatabaseBuffers` → `Pool.DropDatabaseBuffers`\) and the fd release
+\(`storage.Manager.CloseDatabaseRelations`, shared by every goopg backend\) before removing the directories. The
+FILE\_COPY create arm flushes the source database's dirty buffers first, as `dbase_redo` does with
+`FlushDatabaseBuffers` \(new `Pool.FlushDatabaseBuffers`\); 032 moves the database between tablespaces later.
+
+- Test: `TestApplyDbaseDropReleasesDatabaseFilesAndBuffers` \(drop, re\-create a shorter file under the same OID, read
+  it back\); it fails without the fd release.
+- 032's PG\-primary pairing passes its first two verifies and fails next after `VACUUM FULL` \(M0149\-0029g: the standby
+  keeps the old relfilenode\).
+- Not ported: `ForgetDatabaseSyncRequests` \(goopg has no deferred fsync request queue to clean\).
 
 ## M0149\-0029a — CREATE DATABASE … TEMPLATE copies indexes
 

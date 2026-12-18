@@ -354,6 +354,17 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 				(*fn)(spcOID, standbyLimitTime(registry))
 			}
 		},
+		DropDatabaseBuffers: func(dbOID uint32) {
+			if rt.Pool != nil {
+				rt.Pool.DropDatabaseBuffers(dbOID)
+			}
+		},
+		FlushDatabaseBuffers: func(dbOID uint32) error {
+			if rt.Pool == nil {
+				return nil
+			}
+			return rt.Pool.FlushDatabaseBuffers(dbOID)
+		},
 	})
 	// Clear any stale promote signal file left by a previous run before
 	// starting the watcher. Upstream's xlogrecovery.c initialises

@@ -7009,6 +7009,18 @@ func applyDbaseDrop(mgr *storage.Manager, dbOID uint32, spcs ...uint32) error {
 	if st := dbaseRedoState.Load(); st != nil && st.DropDBSlots != nil {
 		st.DropDBSlots(dbOID)
 	}
+	// Drop pages for this database that are in the shared buffer cache
+	// (dbase_redo), before the files go.
+	if st := dbaseRedoState.Load(); st != nil && st.DropDatabaseBuffers != nil {
+		st.DropDatabaseBuffers(dbOID)
+	}
+	// Close all smgr fds (PROCSIGNAL_BARRIER_SMGRRELEASE): an open handle
+	// keeps the removed file alive and caches its length, so a database
+	// re-created under the same OID was read through the dropped one's
+	// files (032_relfilenode_reuse, M0149-0029f).
+	if err := mgr.CloseDatabaseRelations(dbOID); err != nil {
+		slog.Warn("dbase drop replay: closing relation files", "db", dbOID, "err", err)
+	}
 	if len(spcs) == 0 {
 		spcs = []uint32{defaultTablespaceOID}
 	}

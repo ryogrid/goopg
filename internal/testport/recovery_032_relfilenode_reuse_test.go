@@ -23,7 +23,7 @@ import (
 //
 // Gated by GOOPG_TAP_032=1 until it passes (M0149-0029). The all-goopg and
 // goopg-primary/PG-standby pairings pass; a goopg standby of a PG primary
-// leaves replayed UPDATEs' old row versions visible (M0149-0029f).
+// keeps a table's old relfilenode after VACUUM FULL (M0149-0029g).
 func TestPort_Recovery032RelfilenodeReuse(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")

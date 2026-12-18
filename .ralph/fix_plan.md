@@ -15040,12 +15040,24 @@ verify each at HEAD when the task starts.
   Movement: yes — tap 032 goopg\-primary\-pg18\-standby fail→pass \(all\-goopg still passes; pg18\-primary pairing fails at 0029f\)
 
 
-- [ ] **M0149-0029f — on a goopg standby of a PG primary, replayed UPDATEs leave old row versions visible: 7926 rows where PG has 4000** \(filed 2026\-12\-16 by M0149\-0029c; S2 class — wrong results on a standby\)
+- [x] **M0149-0029f — on a goopg standby of a PG primary, replayed UPDATEs leave old row versions visible: 7926 rows where PG has 4000** \(filed 2026\-12\-16 by M0149\-0029c; S2 class — wrong results on a standby\)
   Kind: impl
   Parent: M0149-0029
   - Path\-to\-TAP: 032 pg18\-primary\-goopg\-standby verify\(1\) on the standby ← `SELECT datab, count\(\*\) FROM large GROUP BY 1` returns `1\|7926`, want `1\|4000` ← 0029f\.
   - After `UPDATE large SET datab = 1` on the PG primary, the goopg standby counts 3926 extra visible rows: the replayed heap UPDATEs add the new versions while the old ones stay visible \(xmax / HOT\-chain or visibility of PG\-origin tuples\)\. Later the standby stops replaying \(stuck at 0/41DCEF0 while the primary is at 0/437A750\)\.
   - First step: on that pairing, compare the standby's heap pages of large with the primary's after the first UPDATE \(t\_xmax, infomask, ctid chains\), then check the replay of XLOG\_HEAP\_UPDATE / HOT\_UPDATE for PG\-origin records\.
+  - 2026\-12\-19 \(done\): not an UPDATE\-replay defect\. The count is wrong only after `DROP DATABASE conflict\_db` and its re\-creation under the same OID \(relfilenodes reused\); the UPDATE alone, and a restart of the standby, give 4000\. XLOG\_DBASE\_DROP replay removed the directory but left the database's buffers and open relation files: an open handle kept the removed file alive with its cached length, so the re\-created database was read through the dropped one's \(updated\) file\.
+    - Fix, as dbase\_redo: applyDbaseDrop calls DbaseRedoState\.DropDatabaseBuffers \(DropDatabaseBuffers\) and storage\.Manager\.CloseDatabaseRelations \(PROCSIGNAL\_BARRIER\_SMGRRELEASE\) before the rmtree; FILE\_COPY replay calls DbaseRedoState\.FlushDatabaseBuffers on the source first \(new Pool\.FlushDatabaseBuffers\)\. cmd/goopg/standby\.go installs both hooks\.
+    - Test: TestApplyDbaseDropReleasesDatabaseFilesAndBuffers \(fails without the file close\)\. Manual repro tmp/m0149\-0029d/probe\_f\.sh: standby 7926 → 4000\.
+    - Design: docs/design/0100\-0149/0149\-0029\-relfilenode\-reuse\.md §0029f\.
+    - Next 032 failure filed as M0149\-0029g \(VACUUM FULL on the PG primary\)\.
+  Movement: yes — tap 032 pg18\-primary\-goopg\-standby: verify\(1\) and verify\(2\) now pass; it fails next at verify\(3\) \(0029g\)
+- [ ] **M0149-0029g — after `VACUUM FULL` on a PG primary, a goopg standby keeps the table's old relfilenode and reads it empty** \(filed 2026\-12\-19 by M0149\-0029f; S2 class — wrong results on a standby\)
+  Kind: impl
+  Parent: M0149-0029
+  - Path\-to\-TAP: 032 pg18\-primary\-goopg\-standby verify\(3\) `restored contents as expected` got "" ← standby replay stops at 0/41DCF38 "xlog btree\-insert apply: btree: replay of insert at offnum 99: storage: not enough free space in page" ← 0029g\.
+  - Manual repro \(tmp/m0149\-0029d/probe\_f\.sh, PG primary :5535 → goopg standby :5536\): after `VACUUM FULL large; UPDATE large SET datab = 3` the primary's pg\_relation\_filenode\('large'\) is 16403 \(index 16408\); the goopg standby's pg\_class still says relfilenode 16385, `count\(\*\)` returns 0, and `large\_pkey` is not in its catalog at all \(already missing after the template copy?\)\.
+  - First step: check the standby's catalog refresh for a replayed pg\_class UPDATE of relfilenode \(VACUUM FULL / CLUSTER swap\_relation\_files\) and why the template\-copied index is unknown; then whether the btree insert failure is the same stale mapping \(the standby inserting into a page of a different relfilenode\)\.
 - [x] **M0149-0030 — port recovery/t/033_replay_tsp_drops.pl**
   Kind: impl
   Parent: none

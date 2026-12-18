@@ -3054,6 +3054,20 @@ func (p *Pool) FlushAll() error {
 // slots so the next access re-resolves rel's (possibly changed) tag.
 func (p *Pool) FlushRel(rel RelFileNode) error {
 	rel = rel.Canonical()
+	return p.flushMatching(func(t BufferTag) bool { return t.Rel == rel })
+}
+
+// FlushDatabaseBuffers is bufmgr.c's FlushDatabaseBuffers: write every dirty
+// buffer of the database. dbase_redo calls it on the source database before
+// replaying XLOG_DBASE_CREATE_FILE_COPY, so the file copy sees the pages the
+// standby has already replayed. M0149-0029f.
+func (p *Pool) FlushDatabaseBuffers(dbOid uint32) error {
+	dbOid = StorageDBOid(dbOid)
+	return p.flushMatching(func(t BufferTag) bool { return t.Rel.DBOid == dbOid })
+}
+
+// flushMatching writes every valid dirty slot whose tag matches, in batches.
+func (p *Pool) flushMatching(match func(BufferTag) bool) error {
 	type pending struct {
 		idx int
 		tag BufferTag
@@ -3061,7 +3075,7 @@ func (p *Pool) FlushRel(rel RelFileNode) error {
 	var todo []pending
 	for i := range p.slots {
 		st := p.slots[i].state.Load()
-		if stateValid(st) && stateDirty(st) && p.slots[i].tag.Rel == rel {
+		if stateValid(st) && stateDirty(st) && match(p.slots[i].tag) {
 			todo = append(todo, pending{i, p.slots[i].tag})
 		}
 	}
