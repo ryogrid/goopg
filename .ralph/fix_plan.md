@@ -2283,10 +2283,12 @@ heuristic stays live.)
   - join is one of the four known nondeterministic regress cases \(regress\_plpgsql\_case\_is\_nondeterministic\). Check first whether the cluster was starved \(the nightly ran beside this loop's 035 / 019 TAP runs\) before suspecting a planner hang.
   - 2026\-12\-12 \(fixed in f25ef36ab\): a missing check, not a starved cluster: goopg ran `generate\_series\(0, a\.f1\)` across a RIGHT JOIN that PG rejects\. The fix notes are in the duplicate entry "regress/suite\-wedge" at the top of this section, filed because a search for this one missed its escaped hyphens\.
   Movement: yes — regress join 2686→2626
-- [ ] testport/TestPort\_PgoutputInteropPGToGoopgBpcharPadding — `SELECT filler IS NULL` on the goopg subscriber returns `true`, test wants `t` \(AI\-20261219\-022431\-001; repro: `go test \-v \-run '^TestPort\_PgoutputInteropPGToGoopgBpcharPadding$' \./internal/testport/`\)
+- [x] testport/TestPort\_PgoutputInteropPGToGoopgBpcharPadding — `SELECT filler IS NULL` on the goopg subscriber returns `true`, test wants `t` \(AI\-20261219\-022431\-001; repro: `go test \-v \-run '^TestPort\_PgoutputInteropPGToGoopgBpcharPadding$' \./internal/testport/`\)
   Kind: test
   Parent: none
   - Reproduced at 1ded18141, 3 of 3 \(pgoutput\_interop\_test\.go:2892\)\. Diagnosis, not yet fixed: since 64b39a5a0 an `IS NULL` column is advertised as boolean \(OID 16\), as in PG\. The goopg peer's QueryScalar reads through lib/pq \(cluster\.Query\), which decodes OID 16 into a Go bool, so `sql\.NullString` holds `true`; against PG 18\.3 the same harness would print `true` too\. The test's `want t` assumed the old text\-typed column\. Next step: check the other QueryScalar boolean expectations in pgoutput\_interop\_test\.go and expect `true` \(or cast the probe to text\)\.
+  - 2026\-12\-19 \(done\): no other boolean QueryScalar expectation in pgoutput\_interop\_test\.go; the assertion now expects `true`, with a comment naming lib/pq\. 2 of 2 runs pass; no engine change\.
+  Movement: none — test\-only \(stale expectation after 64b39a5a0\)
 - [x] testport/TestPort\_Recovery001StreamRepFull — pg18\-primary\-goopg\-standbys: "Timed out while waiting for the walsender to update its IO statistics" \(AI\-20261219\-022431\-002; repro: `go test \-v \-run '^TestPort\_Recovery001StreamRepFull$' \./internal/testport/`\)
   Kind: test
   Parent: none

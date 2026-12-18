@@ -2886,10 +2886,12 @@ func TestPort_PgoutputInteropPGToGoopgBpcharPadding(t *testing.T) {
 			t.Fatalf("subscriber length(filler) where id=%d = %s, want %s", c.id, got, c.wantLen)
 		}
 	}
-	// NULL preservation: filler IS NULL at id=4.
+	// NULL preservation: filler IS NULL at id=4. The column is boolean (as
+	// in PG), and QueryScalar reads through lib/pq, which scans a boolean as
+	// "true" — psql would print "t" (AI-20261219-022431-001).
 	if got := psc.Subscriber.QueryScalar(t,
-		"SELECT filler IS NULL FROM public.bpchar_log WHERE id = 4"); got != "t" {
-		t.Fatalf("subscriber filler IS NULL where id=4 = %s, want t", got)
+		"SELECT filler IS NULL FROM public.bpchar_log WHERE id = 4"); got != "true" {
+		t.Fatalf("subscriber filler IS NULL where id=4 = %s, want true", got)
 	}
 	// char(1) NOT NULL roundtrip: code = 'A' where id=1.
 	if got := psc.Subscriber.QueryScalar(t,
