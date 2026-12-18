@@ -919,6 +919,32 @@ func (s *Server) startControlPlane(runCtx context.Context, runCancel context.Can
 		}
 		return "ready"
 	}
+	// Keep postmaster.pid's status line current, as PostgreSQL's
+	// AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, …) does on every PM
+	// state change: pg_ctl start -w waits for "ready" (or "standby") in the
+	// file, not on the control socket. M0095-0004b1.
+	go func(pf control.PIDFile, status func() string) {
+		last := ""
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			if st := status(); st != last {
+				// Never recreate a pidfile shutdown already removed.
+				if _, err := os.Stat(filepath.Join(dir, control.PIDFileName)); err != nil {
+					return
+				}
+				pf.Status = st
+				if err := control.WritePIDFile(dir, pf); err == nil {
+					last = st
+				}
+			}
+			select {
+			case <-runCtx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}(clog, cl.PMStatus)
 	cl.OnReload = func() error {
 		s.cfg.Logger.Info("control: reload requested")
 		s.reloadConfig()

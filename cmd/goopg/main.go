@@ -79,6 +79,11 @@ var subcommands = []subcommand{
 }
 
 func main() {
+	// Invoked as `postgres` (pg_ctl execs the postgres beside it): answer as
+	// PostgreSQL's postmaster. M0095-0004b1.
+	if invokedAsPostgres(os.Args[0]) {
+		os.Exit(runAsPostgres(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 

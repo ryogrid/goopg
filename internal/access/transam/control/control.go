@@ -97,17 +97,43 @@ type PIDFile struct {
 	StartedAt  time.Time
 	ListenAddr string
 	SocketPath string
+	// Status is the LOCK_FILE_LINE_PM_STATUS value: "starting", "ready",
+	// "standby" or "stopping"; empty is written as "starting".
+	Status string
 }
 
-// Marshal renders the pidfile in goopg's text-line format. v0 keeps
-// it simple on purpose; future loops can extend it without needing
-// a new file because every line after the first four is treated as
-// optional by Parse.
+// Marshal renders postmaster.pid in PostgreSQL's layout (miscinit.c
+// CreateLockFile + AddToDataDirLockFile, pidfile.h LOCK_FILE_LINE_*), so
+// pg_ctl, pg_createsubscriber and Cluster.pm read it as they read PG's:
+//
+//  1. postmaster PID          5. first Unix-socket directory ("" — none)
+//  2. data directory          6. first listen address
+//  3. start time (epoch s)    7. shared-memory key and id
+//  4. port                    8. status, padded to 8 ("ready   ")
+//
+// goopg's own fields follow: 9 the TCP listen address (host:port) and 10
+// the control socket path, which `goopg stop|reload|…` dial. PG's readers
+// index the first eight lines only. Before M0095-0004b1 the file held five
+// goopg-only lines (millisecond start time, host:port, socket path), so
+// pg_ctl -w never saw a ready server.
 func (p PIDFile) Marshal() []byte {
+	host, port := "", ""
+	if h, pt, err := net.SplitHostPort(p.ListenAddr); err == nil {
+		host, port = h, pt
+	}
+	status := p.Status
+	if status == "" {
+		status = "starting"
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d\n", p.PID)
 	fmt.Fprintf(&b, "%s\n", p.DataDir)
-	fmt.Fprintf(&b, "%d\n", p.StartedAt.UnixMilli())
+	fmt.Fprintf(&b, "%d\n", p.StartedAt.Unix())
+	fmt.Fprintf(&b, "%s\n", port)
+	fmt.Fprintf(&b, "%s\n", "")
+	fmt.Fprintf(&b, "%s\n", host)
+	fmt.Fprintf(&b, "%9d %9d\n", 0, 0)
+	fmt.Fprintf(&b, "%-8s\n", status)
 	fmt.Fprintf(&b, "%s\n", p.ListenAddr)
 	fmt.Fprintf(&b, "%s\n", p.SocketPath)
 	return []byte(b.String())
@@ -115,7 +141,9 @@ func (p PIDFile) Marshal() []byte {
 
 // ParsePIDFile reads <dir>/postmaster.pid into a PIDFile. Missing
 // file returns os.ErrNotExist so callers can distinguish "no
-// running server" from "corrupt pidfile".
+// running server" from "corrupt pidfile". It reads the PG layout Marshal
+// writes and the five-line one older goopg builds wrote (millisecond
+// start time, host:port, control socket).
 func ParsePIDFile(dir string) (PIDFile, error) {
 	path := filepath.Join(dir, PIDFileName)
 	data, err := os.ReadFile(path)
@@ -130,14 +158,24 @@ func ParsePIDFile(dir string) (PIDFile, error) {
 	if err != nil {
 		return PIDFile{}, fmt.Errorf("%s: bad pid line %q: %w", path, lines[0], err)
 	}
-	startedMs, err := strconv.ParseInt(lines[2], 10, 64)
+	started, err := strconv.ParseInt(lines[2], 10, 64)
 	if err != nil {
 		return PIDFile{}, fmt.Errorf("%s: bad start-time line %q: %w", path, lines[2], err)
+	}
+	if len(lines) >= 10 {
+		return PIDFile{
+			PID:        pid,
+			DataDir:    lines[1],
+			StartedAt:  time.Unix(started, 0),
+			ListenAddr: lines[8],
+			SocketPath: lines[9],
+			Status:     strings.TrimSpace(lines[7]),
+		}, nil
 	}
 	return PIDFile{
 		PID:        pid,
 		DataDir:    lines[1],
-		StartedAt:  time.UnixMilli(startedMs),
+		StartedAt:  time.UnixMilli(started),
 		ListenAddr: lines[3],
 		SocketPath: lines[4],
 	}, nil

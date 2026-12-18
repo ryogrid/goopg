@@ -2391,6 +2391,21 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - Missing upstream sections: count-mismatch failures; primary/standby/cascade setup; not-in-recovery, standby-running and GUC precondition failures; failover slot sync; --dry-run, --all, --clean, --enable-two-phase; the real conversion, data checks and system-identifier change\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - 2026\-12\-19 \(started\): two blockers are proven by pg\_createsubscriber\.c itself, before any transcription can reach the conversion steps; filed as children below\.
+- [x] **M0095-0004b1 — goopg runs as the `postgres` executable under real pg\_ctl** \(filed 2026\-12\-19 by M0095\-0004b\)
+  Kind: impl
+  Parent: M0095-0004b
+  - Proof: pg\_createsubscriber's start\_standby\_server runs `"<bindir>/pg_ctl" start -D <subscriber> -s -o "-c sync_replication_slots=off" -o "-p <port>" …`; pg\_ctl execs the `postgres` beside it after find\_other\_exec checks `postgres -V` = "postgres \(PostgreSQL\) 18\.3"\. With goopg as the subscriber, that `postgres` must be goopg\. pg\_ctl 001/003/004 \(M0095\-0004f/g/h\) need the same\.
+  - Scope: goopg dispatches on argv\[0\] == postgres: `-V`/`--version`, `-D`, `-c name=value`, `--name=value`, `-p`, `-h`, `-k`, `-C name`; listen address from those or postgresql\.conf \(port, listen\_addresses\); PG's shutdown signals \(SIGTERM smart, SIGINT fast, SIGQUIT immediate\) and postmaster\.pid "ready" status so `pg_ctl -w` start/stop work\. A test bin directory links PG's client tools with `postgres` → goopg\.
+  - 2026\-12\-19 \(done\): invoked as `postgres`, goopg answers `-V`, `-C name` and the postmaster options it can honour \(cmd/goopg/postgres\_personality\.go\) and writes postmaster\.opts; postmaster\.pid is now PG's LOCK\_FILE\_LINE layout \(pid, datadir, start s, port, socket dir, listen address, shmem key, status padded to 8\) followed by goopg's host:port and control socket, and the server rewrites the status line on every PMStatus change\.
+    - Found on the way: a symlinked pg\_ctl resolves itself \(find\_my\_exec\) and starts PG's own postgres from local\_install/bin; the tool directory needs real copies of pg\_ctl and friends\.
+    - Tests: TestPgCtlDrivesGoopgAsPostgres \(real pg\_ctl start/status/restart/stop fast and immediate\), TestPostgresPersonality, TestPIDFileIsPGLayout\. Design: docs/design/0050\-0099/0095\-0004\-goopg\-as\-postgres\-under\-pg\-ctl\.md\. Ledger row for the unported options\.
+  Movement: none — prerequisite for tap 040 \(and pg\_ctl 001/003/004\); no assertion counted yet
+- [ ] **M0095-0004b2 — client connections over Unix\-domain sockets \(unix\_socket\_directories\)** \(filed 2026\-12\-19 by M0095\-0004b\)
+  Kind: impl
+  Parent: M0095-0004b
+  - Proof: on non\-Windows, start\_standby\_server adds `-c listen_addresses='' -c unix_socket_permissions=0700 -c unix_socket_directories='<socket_dir>'` and every later connection to the subscriber goes through that socket\. goopg has no unix\_socket\_directories support \(no reference in cmd/ or internal/\), so the converted subscriber is unreachable\.
+  - Scope: PG's StreamServerPort for AF\_UNIX — `.s.PGSQL.<port>` plus its `.lock` file in each directory, unix\_socket\_permissions/group, listen\_addresses '' meaning sockets only, pg\_hba `local` lines\.
 - [ ] **M0095-0004c — faithful re-port of psql/t/001\_basic.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
