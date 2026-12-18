@@ -2374,13 +2374,16 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Shared gap: no port reads the server log, so no `issues\_sql\_like` assertion is reproduced \(scripts 020/090/091/101/102/011\); a faithful port needs statement logging and a log reader in the cluster helper\.
     - pgbench 002's premise is wrong: upstream starts no server and checks option and script parsing\.
   Movement: none — recon: 18 re\-port children filed
-- [ ] **M0095-0004a — faithful re-port of pg\_basebackup/t/030\_pg\_recvlogical.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004a — faithful re-port of pg\_basebackup/t/030\_pg\_recvlogical.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_PgRecvlogical030 \(internal/testport/pgbasebackup\_port\_test.go\)\. Audit: PARTIAL — ~7 of ~20 assertions \(help/version/options and the no-argument failures, run without a server\); ends in an unconditional t.Skip\.
   - Missing upstream sections: --create-slot with restart\_lsn checked; --start --endpos decoding to a file; --drop-slot; --create-slot --two-phase with a PREPARE TRANSACTION replay and the --enable-two-phase failure; drop without dbname; --create-slot --enable-failover\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - 2026\-12\-19 \(done\): internal/testport/pgrecvlogical\_030\_test\.go transcribes the \.pl step by step against a running goopg node \(allows\_streaming \+ has\_archiving \+ the \.pl's conf, PGHOST/PGPORT exported as the TAP framework does\) and counts its 24 assertions \(9 from the program\_\* helpers, 15 in the body\)\. The partial port of the same name in pgbasebackup\_port\_test\.go is deleted\.
+    - 24/24 on 3 runs in a row; no engine change was needed\. Row BB\-030 names the new test\.
+  Movement: yes — tap 030\_pg\_recvlogical \~7/24 → 24/24
 - [ ] **M0095-0004b — faithful re-port of pg\_basebackup/t/040\_pg\_createsubscriber.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
