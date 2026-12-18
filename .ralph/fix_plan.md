@@ -15026,12 +15026,18 @@ verify each at HEAD when the task starts.
     - TestPort\_Recovery032RelfilenodeReuse/all\-goopg passes \(2/2\); pg18\-primary\-goopg\-standby fails at 0029f, goopg\-primary\-pg18\-standby at 0029e\.
   Movement: yes — tap 032 all\-goopg 0→pass \(standby start timeout → every verify\(\) and clean shutdown pass\)
 
-- [ ] **M0149-0029e — on a PG 18\.3 standby of a goopg primary, `pg\_prewarm\(oid\)` does not exist** \(filed 2026\-12\-16 by M0149\-0029a\)
+- [x] **M0149-0029e — on a PG 18\.3 standby of a goopg primary, `pg\_prewarm\(oid\)` does not exist** \(filed 2026\-12\-16 by M0149\-0029a\)
   Kind: impl
   Parent: M0149-0029
   - Path\-to\-TAP: 032 goopg\-primary\-pg18\-standby ← cause\_eviction on the standby: `function pg\_prewarm\(oid\) does not exist` ← 0029e\.
   - goopg's CREATE EXTENSION pg\_prewarm registers the function in goopg's catalog only; the PG standby replays goopg's WAL and finds no pg\_proc / pg\_extension rows for it \(PG's CREATE EXTENSION runs the extension script, whose CREATE FUNCTION rows replicate\)\.
   - First step: make CREATE EXTENSION pg\_prewarm write the extension's pg\_proc and pg\_extension heap rows \(LANGUAGE C, probin `$libdir/pg\_prewarm`\) so a PG standby resolves the function\.
+  - 2026\-12\-19 \(done\): two defects\.
+    - No pg\_proc row: writeExtensionMemberProcs \(internal/executor/sys\_pg\_extension\_members\.go\) writes the script's C function in PG's layout \(probin `$libdir/pg\_prewarm`, proargdefaults a pg\_node\_tree List via nodes\.OutList\), both pg\_proc index entries and the pg\_depend `e` row; DROP EXTENSION stamps them; the routine reload skips C rows with a probin\.
+    - With full\_page\_writes = off the index entries were in no WAL record: Pool\.MarkDirtyForceFPI, the only record of catalog btree edits, skipped its image when the GUC was off\. It now always logs, as PG's REGBUF\_FORCE\_IMAGE does\.
+    - Tests: TestPort\_ExtensionCFunctionPGProcRow \(restarts \+ cold\-started PG 18\.3 resolves pg\_prewarm\(oid\)\), TestMarkDirtyForceFPIIgnoresFullPageWrites\. Ledger row for the autoprewarm functions, pg\_depend indexes and btree insert records\.
+    - Design: docs/design/0100\-0149/0149\-0029\-relfilenode\-reuse\.md §0029e\.
+  Movement: yes — tap 032 goopg\-primary\-pg18\-standby fail→pass \(all\-goopg still passes; pg18\-primary pairing fails at 0029f\)
 
 
 - [ ] **M0149-0029f — on a goopg standby of a PG primary, replayed UPDATEs leave old row versions visible: 7926 rows where PG has 4000** \(filed 2026\-12\-16 by M0149\-0029c; S2 class — wrong results on a standby\)

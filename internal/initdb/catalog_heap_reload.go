@@ -1963,6 +1963,13 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 			body := decoded[25].StringValue() // prosrc
 			r, derr := executor.DecodePGProcArgMeta(meta, body)
 			if derr != nil {
+				// A C function with a probin is an extension script's
+				// function (CREATE EXTENSION writes them in PG's layout,
+				// M0149-0029e); goopg implements those natively and
+				// resolves them without a Routine.
+				if !decoded[26].IsNull() && uint32(decoded[4].Int) == 13 {
+					return nil, false, errSkipBuiltinRow
+				}
 				if !replay {
 					return nil, false, derr
 				}

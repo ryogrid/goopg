@@ -506,6 +506,11 @@ func (o *ddlOp) execCreateExtension(s *parser.CreateExtensionStmt) error {
 		if err := writeExtensionCatalogRow(o.ctx, extOID, nsOID, s.Name, version); err != nil {
 			return fmt.Errorf("pg_extension journal: %w", err)
 		}
+		// The script's C functions become pg_proc rows a PG standby can
+		// resolve (M0149-0029e).
+		if err := writeExtensionMemberProcs(o.ctx, im, strings.ToLower(s.Name), extOID, nsOID); err != nil {
+			return err
+		}
 	}
 	return nil
 	}
@@ -25086,6 +25091,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				_, scopeDB, _ := im.DropExtension(name, o.ctx.CurrentDatabase)
 				if catalogHeapSyncAvailable(o.ctx) {
 					deleteExtensionCatalogRow(o.ctx, extOID, extensionScopeHeapDBOid(im, scopeDB))
+					deleteExtensionMemberProcs(o.ctx, strings.ToLower(name), extOID, extensionScopeHeapDBOid(im, scopeDB))
 				}
 				return nil
 			}

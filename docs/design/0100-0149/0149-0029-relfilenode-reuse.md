@@ -1,8 +1,8 @@
 # M0149\-0029 — Port recovery/t/032\_relfilenode\_reuse.pl
 
 Status: in progress \(selectable again under the owner's 2026\-12\-10 TAP\-unblocking rule\). 0029a, 0029b and
-0029c are done \(0029c slice 1, 2026\-12\-16\), and 0029d is done \(2026\-12\-19; the all\-goopg pairing passes\);
-0029e and 0029f are open. TestPort\_Recovery032RelfilenodeReuse is
+0029c are done \(0029c slice 1, 2026\-12\-16\), and 0029d and 0029e are done \(2026\-12\-19; the all\-goopg and
+goopg\-primary/PG\-standby pairings pass\); 0029f is open. TestPort\_Recovery032RelfilenodeReuse is
 written and gated \(`GOOPG_TAP_032`\).
 
 ## Path\-to\-TAP
@@ -61,6 +61,32 @@ The 25 bytes noted under 0029b were this same defect.
 - Verification: `TestEncodeXLogFPWChangePGLayout` pins the 27\-byte layout; `TestPGWaldumpParsesEmittedWAL` now has
   pg\_waldump decode both FPW\_CHANGE states. Both fail on the old encoder. 032 all\-goopg passes \(2 of 2 runs\); the
   other two pairings fail at 0029e and 0029f as before.
+
+## M0149\-0029e — CREATE EXTENSION writes the script's C functions to pg\_proc
+
+A PG 18.3 standby of a goopg primary failed 032's cause\_eviction with "function pg\_prewarm\(oid\) does not exist".
+Two defects stood between them.
+
+- **No pg\_proc row.** goopg implements pg\_prewarm natively and only journaled the pg\_extension row. PG's
+  CREATE EXTENSION runs the script, whose `CREATE FUNCTION ... LANGUAGE C` makes a pg\_proc row and a pg\_depend
+  `e` row \(recordDependencyOnCurrentExtension\). `writeExtensionMemberProcs`
+  \(internal/executor/sys\_pg\_extension\_members.go\) now writes that row in PG's layout: prolang c,
+  probin `$libdir/pg_prewarm`, prosrc the C symbol, proparallel `s` \(the 1.0→1.1 script\), argument names, and
+  `proargdefaults` as a real pg\_node\_tree List \(`nodes.OutList` of the coerced Consts: `'buffer'::text`,
+  `'main'::text`, two NULL int8\). Both pg\_proc index entries and the pg\_depend row are written too.
+  `deleteExtensionMemberProcs` stamps the rows on DROP EXTENSION \(matched by probin and the `e` rows'
+  refobjid\). goopg's own routine reload expects its JSON in `proargdefaults`, so it now skips C\-language rows
+  that have a probin.
+- **The index entries never reached the WAL.** With full\_page\_writes = off \(032's setting\) the standby still
+  failed. goopg logs catalog btree edits only as forced page images \(`Pool.MarkDirtyForceFPI`\), and that method
+  skipped the image when full\_page\_writes was off, so the pg\_proc index inserts were in no WAL record at all.
+  PG's REGBUF\_FORCE\_IMAGE / log\_newpage take the image whatever `doPageWrites` is \(XLogRecordAssemble\), and
+  so does `MarkDirtyForceFPI` now.
+- Verification: `TestPort_ExtensionCFunctionPGProcRow` \(CREATE / DROP / CREATE across goopg restarts, then a
+  cold\-started PG 18.3 on the data directory resolves `pg_prewarm(1259::oid)`, shows the defaults and one pg\_depend
+  row\); `TestMarkDirtyForceFPIIgnoresFullPageWrites`. 032 goopg\-primary\-pg18\-standby passes.
+- Not done \(ledger\): the autoprewarm functions of the 1.1→1.2 script, member rows from a table instead of the
+  script, pg\_depend index entries, and btree insert records instead of page images.
 
 ## M0149\-0029a — CREATE DATABASE … TEMPLATE copies indexes
 

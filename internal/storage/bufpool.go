@@ -2746,8 +2746,16 @@ func (p *Pool) MarkDirtyCoveredByRecordLocked(s *Slot, lsn LSN) {
 }
 
 // MarkDirtyForceFPI emits a fresh full-page image, overriding any stale FPI.
+//
+// The image is the WAL record of the change (the catalog btree and catalog
+// heap writers log their page edits this way), so it is written whatever
+// full_page_writes says: PG's REGBUF_FORCE_IMAGE / log_newpage take the image
+// even when doPageWrites is false (XLogRecordAssemble, xloginsert.c). Gating
+// it on full_page_writes left those edits out of the WAL entirely, and a PG
+// standby of a full_page_writes=off goopg primary never saw the pg_proc index
+// entries of a CREATE EXTENSION (M0149-0029e).
 func (p *Pool) MarkDirtyForceFPI(s *Slot) {
-	if p.logFPI == nil || !p.fullPageWrites.Load() {
+	if p.logFPI == nil {
 		for {
 			old := s.state.Load()
 			if old&slotDirtyBit != 0 {
