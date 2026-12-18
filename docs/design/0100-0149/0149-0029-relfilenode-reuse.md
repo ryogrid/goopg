@@ -1,10 +1,7 @@
 # M0149\-0029 — Port recovery/t/032\_relfilenode\_reuse.pl
 
-Status: in progress \(selectable again under the owner's 2026\-12\-10 TAP\-unblocking rule\). 0029a, 0029b and
-0029c are done \(0029c slice 1, 2026\-12\-16\), and 0029d and 0029e are done \(2026\-12\-19; the all\-goopg and
-goopg\-primary/PG\-standby pairings pass\); 0029f, 0029g and 0029h are done \(2026\-12\-19\): all three pairings pass,
-and only the close\-out \(ungate, inventory promotion\) remains. TestPort\_Recovery032RelfilenodeReuse is
-written and gated \(`GOOPG_TAP_032`\).
+Status: done \(2026\-12\-19\)\. All children 0029a…0029h landed; TestPort\_Recovery032RelfilenodeReuse passes in all three
+pairings, is ungated and is promoted to port/pass\_required in the inventory.
 
 ## Path\-to\-TAP
 
