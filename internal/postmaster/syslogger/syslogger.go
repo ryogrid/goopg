@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -50,6 +51,13 @@ type Collector struct {
 	// stderrName is last_sys_file_name: log_directory/name, as written to
 	// current_logfiles.
 	stderrName string
+	// csv and json are the csvlog and jsonlog files, open when
+	// log_destination lists them (last_csv_file_name, last_json_file_name).
+	mu       sync.Mutex
+	csv      *os.File
+	csvName  string
+	json     *os.File
+	jsonName string
 }
 
 // RemoveMetainfo is PostmasterMain's unlink of a stale current_logfiles,
@@ -89,10 +97,40 @@ func Start(dataDir string, opts Options, now time.Time) (*Collector, error) {
 		}
 	}
 	c.file, c.stderrName = f, name
+	// open_csvlogfile / open_jsonlogfile: the same name with .csv / .json.
+	if c.has("csvlog") {
+		c.csvName = FileName(opts.Directory, opts.Filename, now.In(opts.Location), ".csv")
+		if c.csv, err = c.open(c.csvName); err != nil {
+			return nil, err
+		}
+	}
+	if c.has("jsonlog") {
+		c.jsonName = FileName(opts.Directory, opts.Filename, now.In(opts.Location), ".json")
+		if c.json, err = c.open(c.jsonName); err != nil {
+			return nil, err
+		}
+	}
 	if err := c.updateMetainfo(); err != nil {
 		return c, err
 	}
 	return c, nil
+}
+
+// WriteRecord writes r to the csvlog and jsonlog files that are open
+// (write_csvlog / write_jsonlog). A nil collector does nothing.
+func (c *Collector) WriteRecord(r Record) {
+	if c == nil || (c.csv == nil && c.json == nil) {
+		return
+	}
+	line := nextLine(r.PID)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.csv != nil {
+		_, _ = c.csv.WriteString(FormatCSV(r, line))
+	}
+	if c.json != nil {
+		_, _ = c.json.WriteString(FormatJSON(r, line))
+	}
 }
 
 // StderrFile is the stderr log file currently in use, relative to the data
@@ -138,6 +176,12 @@ func (c *Collector) updateMetainfo() error {
 	var b strings.Builder
 	if c.has("stderr") && c.stderrName != "" {
 		fmt.Fprintf(&b, "stderr %s\n", c.stderrName)
+	}
+	if c.has("csvlog") && c.csvName != "" {
+		fmt.Fprintf(&b, "csvlog %s\n", c.csvName)
+	}
+	if c.has("jsonlog") && c.jsonName != "" {
+		fmt.Fprintf(&b, "jsonlog %s\n", c.jsonName)
 	}
 	if b.Len() == 0 {
 		return RemoveMetainfo(c.dataDir)

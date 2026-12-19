@@ -999,6 +999,10 @@ type LogContext struct {
 	User     string
 	AppName  string
 	Query    string // the statement being run, or the last one when idle
+	// BackendStart is the backend's start (unix nanos; 0 when unknown), for
+	// csvlog/jsonlog session_start and session_id.
+	BackendStart int64
+	BackendType  string
 }
 
 // LogContext returns procNum's LogContext. ok is false for a free slot.
@@ -1010,7 +1014,8 @@ func (r *ActivityRegistry) LogContext(procNum int32) (lc LogContext, ok bool) {
 	if c == nil {
 		return lc, false
 	}
-	lc = LogContext{PID: c.PID, Database: c.DatName, User: c.UserName}
+	lc = LogContext{PID: c.PID, Database: c.DatName, User: c.UserName,
+		BackendStart: c.BackendStart, BackendType: c.BackendType}
 	if p := c.ApplicationName.Load(); p != nil {
 		lc.AppName = *p
 	}

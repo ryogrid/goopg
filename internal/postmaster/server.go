@@ -66,6 +66,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/postmaster/syslogger"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
@@ -102,6 +103,11 @@ type Config struct {
 	// the logging collector redirects. nil, as in embedded and unit-test
 	// servers, turns them off. M0095-0004h2.
 	ServerLog io.Writer
+
+	// LogRecords receives the same messages as structured records for the
+	// csvlog and jsonlog destinations (the logging collector). nil means no
+	// such destination. M0095-0004h3.
+	LogRecords interface{ WriteRecord(syslogger.Record) }
 
 	// LogStatement controls per-statement query logging, mirroring
 	// PostgreSQL's log_statement GUC: "none" (default), "ddl", "mod",

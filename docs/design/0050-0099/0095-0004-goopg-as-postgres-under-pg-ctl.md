@@ -314,3 +314,17 @@ sends to the server\.
 - Residual \(ledgered\): the thresholds and log\_line\_prefix come from the server's settings, not the
   session's; only statement ERRORs are logged \(no WARNING/LOG/FATAL through this path\); there are no CONTEXT or
   QUERY lines\.
+
+## 0004h3 — csvlog and jsonlog destinations \(done 2026\-12\-19\)
+
+- When log\_destination lists csvlog or jsonlog, syslogger\.Start also opens the same log\_filename with \.csv and
+  \.json in place of \.log \(logfile\_getname's suffix rule\)\. current\_logfiles gets their lines in PG's order:
+  stderr, csvlog, jsonlog\.
+- logStatementError builds a syslogger\.Record next to the stderr text and hands it to Config\.LogRecords, which
+  is the collector\. FormatCSV is write\_csvlog's 26 fields, with appendCSVLiteral quoting and empty fields for
+  NULLs\. FormatJSON is write\_jsonlog's keys in order, leaving out absent ones\. Each pid counts its own line
+  numbers\. session\_id is "%x\.%x" of the backend start and pid, and backend\_type is GetBackendTypeDesc text\.
+- Result: pg\_ctl 004 0/14 → 8/14\. The remaining six are pg\_current\_logfile \(h4\)\.
+- Residual \(ledgered\): remote host, ps display, vxid, txid, CONTEXT, internal query, cursor position, location,
+  leader pid and query id are left empty or 0\. Only statement ERRORs produce records\. The records bypass
+  log\_destination's stderr choice \(the stderr text is always written\)\.

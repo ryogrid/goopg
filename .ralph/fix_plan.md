@@ -2598,7 +2598,9 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004h
   - Proof: pg\_ctl 004 waits for "division by zero" and then "syntax error" in the stderr log; goopg's server log has no line for either failure \(probe 2026\-12\-19\)\.
   - Scope: errfinish's server\-log path \(elog\.c send\_message\_to\_server\_log\): an error at or above log\_min\_messages is logged as "<log\_line\_prefix>ERROR:  <msg>", followed by "STATEMENT:  <query>" per log\_min\_error\_statement \(register that GUC, default error\)\. log\_error\_verbosity adds DETAIL, HINT and so on\.
-- [ ] **M0095-0004h3 — csvlog and jsonlog destinations** \(filed 2026\-12\-19 by M0095\-0004h\)
+- [x] **M0095-0004h3 — csvlog and jsonlog destinations** \(filed 2026\-12\-19 by M0095\-0004h; done 2026\-12\-19\)
+  Movement: yes — tap pg\_ctl 004 0/14 → 8/14 \(GOOPG\_TAP\_PGCTL004\); the 6 failures are all pg\_current\_logfile \(h4\); TestFormatRecords
+  - Finding: `pg_ctl logrotate` does not rotate, but the \.pl only waits for current\_logfiles to change \(it never asserts it\), so the run spends 180 s in that wait and then checks the old files\. h5 is still the faithful behaviour and removes that wait\.
   Kind: impl
   Parent: M0095-0004h
   - Proof: pg\_ctl 004 expects csvlog and jsonlog lines in current\_logfiles and both errors in each file\.

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/goopg/goopg/internal/postmaster/syslogger"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
@@ -53,23 +54,25 @@ func (s *Server) serverLogLevelOutput(name, level string) bool {
 // its pg_stat_activity slot (MyProcPort and debug_query_string in PG). The
 // thresholds are read from the server's settings, not the session's.
 func (s *Server) logStatementError(code errcodes.Code, msg, detail, hint string) {
-	if s.cfg.ServerLog == nil || !s.serverLogLevelOutput("log_min_messages", "error") {
+	if (s.cfg.ServerLog == nil && s.cfg.LogRecords == nil) || !s.serverLogLevelOutput("log_min_messages", "error") {
 		return
 	}
 	var lc activity.LogContext
 	if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok && reg != nil {
 		lc, _ = reg.LogContext(procNum)
 	}
+	now := time.Now()
+	f := logLineFields{Time: now, User: lc.User, Database: lc.Database, AppName: lc.AppName}
+	if pid, err := strconv.ParseUint(lc.PID, 10, 32); err == nil {
+		f.PID = uint32(pid)
+	}
 	prefix := ""
 	if s.cfg.Registry != nil {
 		if v, ok := s.cfg.Registry.Get("log_line_prefix"); ok && v.Value != "" {
-			f := logLineFields{Time: time.Now(), User: lc.User, Database: lc.Database, AppName: lc.AppName}
-			if pid, err := strconv.ParseUint(lc.PID, 10, 32); err == nil {
-				f.PID = uint32(pid)
-			}
 			prefix = formatLogLinePrefix(v.Value, f)
 		}
 	}
+	printStmt := lc.Query != "" && s.serverLogLevelOutput("log_min_error_statement", "error")
 	verbosity := "default"
 	if s.cfg.Registry != nil {
 		if v, ok := s.cfg.Registry.Get("log_error_verbosity"); ok {
@@ -96,12 +99,45 @@ func (s *Server) logStatementError(code errcodes.Code, msg, detail, hint string)
 	if !terse && hint != "" {
 		line("HINT", hint)
 	}
-	if lc.Query != "" && s.serverLogLevelOutput("log_min_error_statement", "error") {
+	if printStmt {
 		line("STATEMENT", lc.Query)
 	}
-	serverLogMu.Lock()
-	_, _ = s.cfg.ServerLog.Write([]byte(b.String()))
-	serverLogMu.Unlock()
+	if s.cfg.ServerLog != nil {
+		serverLogMu.Lock()
+		_, _ = s.cfg.ServerLog.Write([]byte(b.String()))
+		serverLogMu.Unlock()
+	}
+	if s.cfg.LogRecords != nil {
+		rec := syslogger.Record{
+			Time:        formatLogLinePrefix("%m", f),
+			User:        lc.User,
+			Database:    lc.Database,
+			PID:         int(f.PID),
+			Severity:    "ERROR",
+			SQLState:    string(code),
+			Message:     msg,
+			Detail:      detail,
+			Hint:        hint,
+			AppName:     lc.AppName,
+			BackendType: lc.BackendType,
+		}
+		// get_backend_type_for_log prints GetBackendTypeDesc ("client
+		// backend"); the activity slot keeps the underscored form.
+		rec.BackendType = strings.ReplaceAll(rec.BackendType, "_", " ")
+		if rec.BackendType == "" {
+			rec.BackendType = "client backend"
+		}
+		if printStmt {
+			rec.Statement = lc.Query
+		}
+		if lc.BackendStart != 0 {
+			start := time.Unix(0, lc.BackendStart)
+			// get_formatted_start_time: "%Y-%m-%d %H:%M:%S %Z".
+			rec.SessionStart = start.In(now.Location()).Format("2006-01-02 15:04:05 MST")
+			rec.SessionID = strconv.FormatInt(start.Unix(), 16) + "." + strconv.FormatUint(uint64(f.PID), 16)
+		}
+		s.cfg.LogRecords.WriteRecord(rec)
+	}
 }
 
 // noteDebugQuery records q as the backend's current statement before it is

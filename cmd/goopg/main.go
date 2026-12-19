@@ -563,10 +563,13 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		if boolGUC(registry, "logging_collector", false) {
 			opts := syslogOptions(registry)
 			fmt.Fprintf(stderr, "LOG:  redirecting log output to logging collector process\nHINT:  Future log output will appear in directory %q.\n", opts.Directory)
-			if _, err := syslogger.Start(*dataDir, opts, time.Now()); err != nil {
+			collector, err := syslogger.Start(*dataDir, opts, time.Now())
+			if err != nil {
 				fmt.Fprintf(stderr, "goopg start: FATAL: %v\n", err)
 				return 1
 			}
+			// csvlog/jsonlog records go to the collector (M0095-0004h3).
+			cfg.LogRecords = collector
 		}
 	}
 	var rt *initdb.Runtime

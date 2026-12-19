@@ -57,3 +57,22 @@ func TestMetainfo(t *testing.T) {
 		t.Errorf("current_logfiles should be gone: %v", err)
 	}
 }
+
+// TestFormatRecords checks write_csvlog's 26 fields (with "" quoting and
+// empty NULLs) and write_jsonlog's key order (absent keys left out).
+func TestFormatRecords(t *testing.T) {
+	r := Record{Time: "2026-01-02 03:04:05.006 UTC", User: "u", Database: "d", PID: 7,
+		SessionStart: "2026-01-02 03:04:00 UTC", SessionID: "1.7", Severity: "ERROR",
+		SQLState: "42601", Message: `syntax error at or near "fee"`, Statement: "fee fi",
+		AppName: "psql", BackendType: "client backend"}
+	csv := FormatCSV(r, 3)
+	want := `2026-01-02 03:04:05.006 UTC,"u","d",7,,1.7,3,,2026-01-02 03:04:00 UTC,,0,ERROR,42601,"syntax error at or near ""fee""",,,,,,"fee fi",,,"psql","client backend",,0` + "\n"
+	if csv != want {
+		t.Errorf("csv\n got %q\nwant %q", csv, want)
+	}
+	js := FormatJSON(r, 3)
+	wantJS := `{"timestamp":"2026-01-02 03:04:05.006 UTC","user":"u","dbname":"d","pid":7,"session_id":"1.7","line_num":3,"session_start":"2026-01-02 03:04:00 UTC","txid":0,"error_severity":"ERROR","state_code":"42601","message":"syntax error at or near \"fee\"","statement":"fee fi","application_name":"psql","backend_type":"client backend","query_id":0}` + "\n"
+	if js != wantJS {
+		t.Errorf("json\n got %s\nwant %s", js, wantJS)
+	}
+}
