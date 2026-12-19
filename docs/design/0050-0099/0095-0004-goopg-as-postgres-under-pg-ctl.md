@@ -1,4 +1,4 @@
-# 0095\-0004b1–b6, c1–c4, d1 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
+# 0095\-0004b1–b6, c1–c4, d1–d2 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
 
 Status: done \(2026\-12\-19\)\.
 
@@ -200,7 +200,7 @@ COPY IN, ends with FATAL "terminating connection because protocol synchronizatio
 Close\-out of 0004c: `TestPort_Psql001Basic` \(internal/testport/psql\_001\_basic\_test\.go\) replaced the stub of the same
 name and runs ungated; the P\-008 inventory row names it\.
 
-## 0004d — psql 010\_tab\_completion \(in progress\)
+## 0004d — psql 010\_tab\_completion \(children done\)
 
 `TestPort_Psql010TabCompletionWire` \(gated `GOOPG_TAP_P010`, linux\) drives an interactive psql built with readline on a
 pseudo\-terminal opened through /dev/ptmx, as BackgroundPsql's interactive mode does \(stdin/stdout on the pty, stderr on
@@ -210,4 +210,9 @@ sends to the server\.
 - 0004d1 \(done\): psql's timezone completion runs `SELECT quote_literal(name) FROM pg_catalog.pg_timezone_names() …`;
   goopg refused the SRF in FROM\. `pg_timezone_names()` is now a builtin SRF \(planner\_builtin\_srf\.go,
   builtin\_srf\_columns\.go, operators\_builtin\_srf\.go\) with the view's rows \(misc\.TimezoneNames\)\. 74/89\.
-- Next \(0004d2\): PL/pgSQL's custom GUCs and `DO … LANGUAGE` after the body\.
+- 0004d2 \(done\): psql completes `set plpg<TAB>` from pg\_settings after a DO block loads PL/pgSQL\. The five
+  pl\_handler\.c \_PG\_init parameters — plpgsql\.variable\_conflict \(enum, superuser\), print\_strict\_params,
+  check\_asserts \(bool\), extra\_warnings / extra\_errors \(list, with plpgsql\_extra\_checks\_check\_hook's errors\) — are
+  registered from boot \(PL/pgSQL is built in\), GUC\_NOT\_IN\_SAMPLE, and pg\_settings shows them under Customized
+  Options with their descriptions\. The DO grammar takes LANGUAGE before or after the code \(gram\.y dostmt\_opt\_list\)\.
+  89/89\.

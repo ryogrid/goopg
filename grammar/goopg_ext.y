@@ -2963,9 +2963,15 @@ seq_owner:
 		qualified_name       { $$ = seqOwnerName($1) }
 
 do_stmt:
-	/* Legacy accepts ONLY `DO <dollar-quoted body>` — no LANGUAGE clause on
-	   either side ("expected dollar-quoted string for DO body"). */
-		DO SCONST            { $$ = NewDoStmt($<p>1, "plpgsql", $2) }
+	/* gram.y DoStmt: DO dostmt_opt_list, the code (Sconst) and an optional
+	   LANGUAGE in either order — psql 010_tab_completion loads PL/pgSQL with
+	   `DO $$begin end$$ LANGUAGE plpgsql`. The valid orders are spelled out;
+	   ExecuteDoStmt's runtime errors for a repeated item ("conflicting or
+	   redundant options") or a missing body ("no inline code specified") are
+	   syntax errors here. M0095-0004d2. */
+		DO SCONST                        { $$ = NewDoStmt($<p>1, "plpgsql", $2) }
+	| DO SCONST LANGUAGE fn_lang_name    { $$ = NewDoStmt($<p>1, $4, $2) }
+	| DO LANGUAGE fn_lang_name SCONST    { $$ = NewDoStmt($<p>1, $3, $4) }
 
 /* ============================================================================
    P5.6 — CREATE / DROP TRIGGER, COMMENT ON, ALTER FUNCTION / PROCEDURE /

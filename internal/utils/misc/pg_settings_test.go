@@ -42,7 +42,7 @@ func TestPGSettingsBootValuesMatchPostgres(t *testing.T) {
 		}
 		m, ok := pgSettingsMeta[strings.ToLower(r[0])]
 		if !ok {
-			if !strings.HasPrefix(r[0], "goopg.") {
+			if !strings.HasPrefix(r[0], "goopg.") && !strings.HasPrefix(r[0], "plpgsql.") {
 				t.Errorf("%s: row without PostgreSQL metadata", r[0])
 			}
 			continue
@@ -159,5 +159,32 @@ func TestPGSettingsOwnerHeldBoot(t *testing.T) {
 	by = pgSettingsByName(sess.PGSettingsRows(testNull))
 	if r := by["enable_partitionwise_join"]; r[1] != "on" || r[8] != "session" {
 		t.Fatalf("after SET %v", r)
+	}
+}
+
+// TestPLpgSQLSettings: PL/pgSQL's parameters (pl_handler.c _PG_init) are set
+// and shown like PG's, with their pg_settings rows — psql completes
+// `set plpg<TAB>` from pg_settings (010_tab_completion). M0095-0004d2.
+func TestPLpgSQLSettings(t *testing.T) {
+	sess := NewSessionRegistry(BuildDefaultRegistry())
+	by := pgSettingsByName(sess.PGSettingsRows(testNull))
+	r := by["plpgsql.variable_conflict"]
+	if r == nil || r[1] != "error" || r[3] != "Customized Options" || r[6] != "superuser" || r[7] != "enum" ||
+		r[11] != "{error,use_variable,use_column}" ||
+		r[4] != "Sets handling of conflicts between PL/pgSQL variable names and table column names." {
+		t.Fatalf("plpgsql.variable_conflict row %v", r)
+	}
+	if r := by["plpgsql.check_asserts"]; r == nil || r[1] != "on" || r[6] != "user" {
+		t.Fatalf("plpgsql.check_asserts row %v", r)
+	}
+	if err := sess.Set("plpgsql.extra_warnings", "shadowed_variables, too_many_rows", false); err != nil {
+		t.Fatal(err)
+	}
+	err := sess.Set("plpgsql.extra_errors", "all, too_many_rows", false)
+	if ve, ok := err.(*ValidationError); !ok || ve.Detail != `Key word "all" cannot be combined with other key words.` {
+		t.Fatalf("extra_errors 'all, too_many_rows': %v", err)
+	}
+	if err := sess.Set("plpgsql.extra_errors", "bogus", false); err == nil || !strings.Contains(err.(*ValidationError).Detail, `Unrecognized key word: "bogus".`) {
+		t.Fatalf("extra_errors 'bogus': %v", err)
 	}
 }

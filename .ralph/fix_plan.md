@@ -2519,6 +2519,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
   - 2026\-12\-19 \(transcription, in progress\): internal/testport/psql\_010\_tab\_completion\_test\.go \(TestPort\_Psql010TabCompletionWire, gated GOOPG\_TAP\_P010, linux\) drives an interactive psql \(readline\) on a pseudo\-terminal opened through /dev/ptmx, as BackgroundPsql's interactive mode does \(stdin/stdout on the pty, stderr on a pipe, the ready banner, query\_until\), and counts the \.pl's 89 assertions\. First run: 45/89 — the run stops at the timezone step \(a query\_until timeout ends it, as in the \.pl\)\.
     - Probe with the timezone steps skipped locally: 72 pass, the plpgsql GUC steps time out; with both groups skipped every other assertion passes \(84/84\)\. Open children M0095\-0004d1, d2\.
+  - 2026\-12\-19 \(after d1, d2\): TestPort\_Psql010TabCompletionWire 89/89\. Remaining: the close\-out — the faithful function replaces the stub TestPort\_Psql010TabCompletionAdapted \(tap\_port\_test\.go\), runs ungated \(linux build tag stays\), the inventory row names it, `make regen-testport`\.
 - [x] **M0095-0004d1 — pg\_timezone\_names\(\) as a set\-returning function in FROM** \(filed 2026\-12\-19 by M0095\-0004d\)
   Kind: impl
   Parent: M0095-0004d
@@ -2527,11 +2528,14 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - 2026\-12\-19 \(done\): pg\_timezone\_names is a builtin SRF \(optimizer/planner\_builtin\_srf\.go spec, catalog/builtin\_srf\_columns\.go columns name/abbrev/utc\_offset/is\_dst, executor/operators\_builtin\_srf\.go pgTimezoneNames over misc\.TimezoneNames — the view's rows\)\.
     - Test: TestPgTimezoneNamesSRF\.
   Movement: yes — tap 010 45/89 → 74/89 \(stops at d2\)
-- [ ] **M0095-0004d2 — PL/pgSQL's custom GUCs and DO … LANGUAGE after the body** \(filed 2026\-12\-19 by M0095\-0004d\)
+- [x] **M0095-0004d2 — PL/pgSQL's custom GUCs and DO … LANGUAGE after the body** \(filed 2026\-12\-19 by M0095\-0004d\)
   Kind: impl
   Parent: M0095-0004d
   - Proof: after `DO $$begin end$$ LANGUAGE plpgsql;` loads PL/pgSQL, `set plpg<TAB>` → `plpgsql.`, `var<TAB><TAB>` → `variable_conflict TO`, ` USE_C<TAB>` → `use_column` \(010 assertions ~72\-74\): psql's Query\_for\_list\_of\_set\_vars reads pg\_settings \(context user/superuser\)\. goopg: `SHOW plpgsql.variable_conflict` is "unrecognized configuration parameter", pg\_settings has no plpgsql\.\* row, and `DO $$…$$ LANGUAGE plpgsql` \(LANGUAGE after the body, gram\.y dostmt\_opt\_list\) is a syntax error\.
   - Scope: plpgsql's \_PG\_init DefineCustom\*Variable set — plpgsql\.variable\_conflict \(enum error/use\_variable/use\_column, PGC\_SUSET\), plpgsql\.print\_strict\_params, plpgsql\.check\_asserts \(bool, USERSET\), plpgsql\.extra\_warnings / extra\_errors \(string, USERSET\) — registered when PL/pgSQL is first used in a session \(or at boot, ledgered\), shown in pg\_settings \(category Customized Options\); the DO grammar with LANGUAGE after the code \(read the goyacc playbook first\)\.
+  - 2026\-12\-19 \(done\): internal/utils/misc/defaults\.go registers the five plpgsql\.\* parameters from boot \(FlagNotInSample; extra\_\* FlagListInput \+ plpgsqlExtraChecksCheck\); pg\_settings\.go gives them their short\_desc under Customized Options; grammar/goopg\_ext\.y do\_stmt takes LANGUAGE before or after the code \(goldens: the two DO LANGUAGE rows now parse\)\.
+    - Tests: TestPLpgSQLSettings; registry/sample/pg\_settings tests allow the plpgsql\. namespace; parser goldens regenerated unfiltered\. Regress guc 80, plpgsql 1220, psql 232 unchanged; sysviews passes \(psql must be measured alone — a preceding plpgsql case leaves tables in its \\d listing\)\.
+  Movement: yes — tap 010 74/89 → 89/89
 - [ ] **M0095-0004e — faithful re-port of psql/t/020\_cancel.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004

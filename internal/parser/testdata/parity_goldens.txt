@@ -804,8 +804,8 @@ DISCARD SEQUENCES	DiscardStmt{Mode="SEQUENCES"}
 DISCARD TEMP	DiscardStmt{Mode="TEMP"}
 DISCARD TEMPORARY	DiscardStmt{Mode="TEMP"}
 DO $$ BEGIN END $$	DoStmt{Language="plpgsql",Body=" BEGIN END "}
-DO $$ x $$ LANGUAGE plpgsql	!syntax error at or near "LANGUAGE" (byte 11)
-DO LANGUAGE plpgsql $$ BEGIN END $$	!syntax error at or near "LANGUAGE" (byte 3)
+DO $$ BEGIN END $$ LANGUAGE plpgsql	DoStmt{Language="plpgsql",Body=" BEGIN END "}
+DO LANGUAGE plpgsql $$ BEGIN END $$	DoStmt{Language="plpgsql",Body=" BEGIN END "}
 DROP ACCESS METHOD am	DropCompatStmt{ObjType="access method",IfExists=false,Names=[ObjectName{Schema="",Name="am"}],Behavior=0,ArgTypes=∅,UsingMethod="",CastTypes=∅,TransformType="",TransformLang=""}
 DROP AGGREGATE IF EXISTS a(int, text) CASCADE	DropCompatStmt{ObjType="aggregate",IfExists=true,Names=[ObjectName{Schema="",Name="a"}],Behavior=1,ArgTypes=["int"],UsingMethod="",CastTypes=∅,TransformType="",TransformLang=""}
 DROP AGGREGATE a(*)	DropCompatStmt{ObjType="aggregate",IfExists=false,Names=[ObjectName{Schema="",Name="a"}],Behavior=0,ArgTypes=["*"],UsingMethod="",CastTypes=∅,TransformType="",TransformLang=""}

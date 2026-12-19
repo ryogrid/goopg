@@ -338,13 +338,25 @@ func pgSettingsRows(reg *Registry, eff func(*Variable) (value, source, reset str
 	return rows
 }
 
+// customSettingShortDescs are the short_desc texts of the custom variables
+// goopg defines the way an extension would (DefineCustom*Variable's
+// short_desc). M0095-0004d2.
+var customSettingShortDescs = map[string]string{
+	"plpgsql.variable_conflict":   "Sets handling of conflicts between PL/pgSQL variable names and table column names.",
+	"plpgsql.print_strict_params": "Print information about parameters in the DETAIL part of the error messages generated on INTO ... STRICT failures.",
+	"plpgsql.check_asserts":       "Perform checks given in ASSERT statements.",
+	"plpgsql.extra_warnings":      "List of programming constructs that should produce a warning.",
+	"plpgsql.extra_errors":        "List of programming constructs that should produce an error.",
+}
+
 // goopgSettingMeta describes a goopg-only variable (goopg.*) the way
 // PostgreSQL describes an extension's DefineCustom*Variable: category
 // "Customized Options", goopg's own context, type and bounds.
 func goopgSettingMeta(v *Variable) pgSettingMeta {
 	m := pgSettingMeta{
-		Name:     v.Name,
-		Category: "Customized Options",
+		Name:      v.Name,
+		Category:  "Customized Options",
+		ShortDesc: customSettingShortDescs[strings.ToLower(v.Name)],
 		Context:  gucContextNames[v.Context],
 		VarType:  gucTypeNames[v.Type],
 		Has:      pgMetaBoot,

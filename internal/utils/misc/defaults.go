@@ -1110,6 +1110,41 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeSession | ScopeTransaction,
 	}))
 
+	// PL/pgSQL's parameters (pl_handler.c _PG_init DefineCustom*Variable).
+	// PL/pgSQL is built into goopg, so they exist from boot, as with a
+	// shared_preload_libraries load; PG defines them when the library first
+	// loads in a session (deferral ledger). psql completes them from
+	// pg_settings (010_tab_completion). M0095-0004d2.
+	r.MustRegister(NewVariable(Variable{
+		Name: "plpgsql.variable_conflict", Type: TypeEnum, BootVal: "error",
+		EnumOptions: []string{"error", "use_variable", "use_column"},
+		Context:     ContextSuset,
+		Scope:       ScopeSession | ScopeTransaction,
+		Flags:       FlagNotInSample,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "plpgsql.print_strict_params", Type: TypeBool, BootVal: "off",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+		Flags:   FlagNotInSample,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "plpgsql.check_asserts", Type: TypeBool, BootVal: "on",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+		Flags:   FlagNotInSample,
+	}))
+	for _, name := range []string{"plpgsql.extra_warnings", "plpgsql.extra_errors"} {
+		name := name
+		r.MustRegister(NewVariable(Variable{
+			Name: name, Type: TypeString, BootVal: "none",
+			Context: ContextUserset,
+			Scope:   ScopeSession | ScopeTransaction,
+			Flags:   FlagListInput | FlagNotInSample,
+			CheckFn: func(v string) error { return plpgsqlExtraChecksCheck(name, v) },
+		}))
+	}
+
 	// vacuum_cost_delay — sleep duration between vacuum cost cycles. Default 0
 	// (disabled). Unit is ms; values < 1ms display in µs (e.g. "900us").
 	// M0097-0031: stub so guc.sql SET/SHOW round-trips work.
@@ -2171,6 +2206,31 @@ func checkLogConnections(v string) error {
 		case "receipt", "authentication", "authorization", "setup_durations", "all":
 		default:
 			return fmt.Errorf("invalid value for parameter \"log_connections\": \"%s\"", v)
+		}
+	}
+	return nil
+}
+
+// plpgsqlExtraChecksCheck is pl_handler.c plpgsql_extra_checks_check_hook:
+// "none" or "all" alone, else a list of shadowed_variables, too_many_rows and
+// strict_multi_assignment (case-insensitive, comma-separated).
+func plpgsqlExtraChecksCheck(name, value string) error {
+	items := strings.Split(value, ",")
+	for i := range items {
+		items[i] = strings.TrimSpace(items[i])
+	}
+	if len(items) == 1 && (strings.EqualFold(items[0], "none") || strings.EqualFold(items[0], "all")) {
+		return nil
+	}
+	for _, it := range items {
+		switch strings.ToLower(it) {
+		case "shadowed_variables", "too_many_rows", "strict_multi_assignment":
+		case "none", "all":
+			return &ValidationError{Msg: fmt.Sprintf("invalid value for parameter %q: %q", name, value),
+				Detail: fmt.Sprintf("Key word \"%s\" cannot be combined with other key words.", it)}
+		default:
+			return &ValidationError{Msg: fmt.Sprintf("invalid value for parameter %q: %q", name, value),
+				Detail: fmt.Sprintf("Unrecognized key word: \"%s\".", it)}
 		}
 	}
 	return nil
