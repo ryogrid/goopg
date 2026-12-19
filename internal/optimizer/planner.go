@@ -18357,6 +18357,12 @@ func exprType(e Expr) catalog.Type {
 			// xlogfuncs.c; pg_proc.dat oids 2849/2852/3330: prorettype pg_lsn.
 			// M0122-0009 S7.
 			return catalog.Type{Name: "pg_lsn"}
+		case "pg_replication_origin_progress":
+			// origin.c; pg_proc.dat oid 6013: prorettype pg_lsn. M0095-0004b6.
+			return catalog.Type{Name: "pg_lsn"}
+		case "pg_replication_origin_oid":
+			// origin.c; pg_proc.dat oid 6005: prorettype oid. M0095-0004b6.
+			return catalog.Type{Name: "oid"}
 		case "pg_current_snapshot":
 			// xid8funcs.c; pg_proc.dat oid 5061: prorettype pg_snapshot. M0149-0039.
 			return catalog.Type{Name: "pg_snapshot"}

@@ -83,6 +83,35 @@ func (m *Manager) RedoAdvanceReplOrigin(id uint16, remote, local uint64) {
 	st.LocalLSN = max(st.LocalLSN, local)
 }
 
+// SetReplOriginRemote is replorigin_advance(node, remote_commit,
+// InvalidXLogRecPtr, go_backward, ...) as pg_replication_origin_advance calls
+// it: the origin takes a free entry when it has none, and its remote_lsn is
+// set — backwards too when goBackward — leaving local_lsn alone. It reports
+// false when no entry is free (max entries in use).
+func (m *Manager) SetReplOriginRemote(id uint16, remote uint64, goBackward bool, maxEntries int) bool {
+	if id == 0 {
+		return false
+	}
+	s := &m.replOrigins
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.states == nil {
+		s.states = map[uint16]*ReplOriginState{}
+	}
+	st, ok := s.states[id]
+	if !ok {
+		if maxEntries >= 0 && len(s.states) >= maxEntries {
+			return false
+		}
+		st = &ReplOriginState{ID: id}
+		s.states[id] = st
+	}
+	if goBackward || remote > st.RemoteLSN {
+		st.RemoteLSN = remote
+	}
+	return true
+}
+
 // ReplOriginProgress is replorigin_get_progress(id, flush = false): the
 // origin's remote_lsn, and whether it has an entry.
 func (m *Manager) ReplOriginProgress(id uint16) (uint64, bool) {

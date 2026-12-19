@@ -18637,6 +18637,14 @@ case "pg_char_to_encoding":
 		return evalPgDropReplicationSlot(x, slot, ctx)
 	case "pg_replication_slot_advance":
 		return evalPgReplicationSlotAdvance(x, slot, ctx)
+	// Replication-origin SQL functions (origin.c). See expr_replorigin.go.
+	// M0095-0004b6.
+	case "pg_replication_origin_advance":
+		return evalPgReplicationOriginAdvance(x, slot, ctx)
+	case "pg_replication_origin_oid":
+		return evalPgReplicationOriginOid(x, slot, ctx)
+	case "pg_replication_origin_progress":
+		return evalPgReplicationOriginProgress(x, slot, ctx)
 	case "pg_stat_reset_replication_slot":
 		return evalPgStatResetReplicationSlot(x, slot, ctx)
 	// Session-level online backups (xlogfuncs.c). See session_backup.go.

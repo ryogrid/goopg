@@ -2399,6 +2399,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - 2026\-12\-19 \(after M0095\-0004b3\): 39/44, all 44 reached\. Assertion 36 \(the real conversion run\) fails at `CREATE PUBLICATION "pub1" FOR ALL TABLES` — a syntax error in goopg; 37, 38, 41 and 44 follow from it\. Open child M0095\-0004b4\.
   - 2026\-12\-19 \(after M0095\-0004b4\): 38/44; the publications are created; CREATE SUBSCRIPTION's subdbid is the wrong database, so pg\_createsubscriber cannot find the subscription it made\. Open child M0095\-0004b5\.
   - 2026\-12\-19 \(after M0095\-0004b5\): 38/44; the subscription is found; set\_replication\_progress fails — pg\_replication\_origin\_advance does not exist\. Open child M0095\-0004b6\.
+  - 2026\-12\-19 \(after M0095\-0004b6\): TestPort\_PgCreatesubscriber040Wire 44/44 \(gated GOOPG\_TAP\_040\), two consecutive runs\. Remaining for this task: the close\-out — the faithful function replaces the stub TestPort\_PgCreatesubscriber040 \(pgbasebackup\_port\_test\.go\), runs ungated, the BB\-040 inventory row's rationale names it, `make regen-testport`\.
 - [x] **M0095-0004b1 — goopg runs as the `postgres` executable under real pg\_ctl** \(filed 2026\-12\-19 by M0095\-0004b\)
   Kind: impl
   Parent: M0095-0004b
@@ -2447,12 +2448,16 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Tests: TestPgSubscriptionSubdbidIsCreatingDatabase \(initdb\), TestSubscriptionRowsSubdbid \(postmaster\)\.
     - The conversion run now finds its subscription and stops at the next step; filed M0095\-0004b6\.
   Movement: none — tap 040 stays 38/44; assertion 36 now fails one step later \(replication progress\)
-- [ ] **M0095-0004b6 — the replication\-origin SQL functions** \(filed 2026\-12\-19 by M0095\-0004b5\)
+- [x] **M0095-0004b6 — the replication\-origin SQL functions** \(filed 2026\-12\-19 by M0095\-0004b5\)
   Kind: impl
   Parent: M0095-0004b
   - Proof: pg\_createsubscriber's set\_replication\_progress runs `SELECT pg_catalog.pg_replication_origin_advance('pg_<suboid>', '<lsn>')` for the subscription's origin; goopg answers "function pg\_catalog\.pg\_replication\_origin\_advance does not exist" \(TestPort\_PgCreatesubscriber040Wire assertion 36; 37, 41\-44 follow\)\.
   - Probe \(2026\-12\-19\): pg\_replication\_origin\_create and \_advance do not exist in any database; pg\_replication\_origin\_status exists and is empty\. Only pg\_proc data rows name the functions\.
   - Scope: PG's origin\.c SQL interface — pg\_replication\_origin\_create/drop/oid/advance/progress and the session\_\*/xact\_\* functions over a ReplicationState array \(max\_active\_replication\_origins\), pg\_replication\_origin rows, pg\_replication\_origin\_status from that state; CREATE SUBSCRIPTION creates origin `pg_<suboid>` \(replorigin\_create in CreateSubscription\) and DROP SUBSCRIPTION drops it; the apply worker reads its start position from the origin\. First check what goopg's apply worker already keeps \(internal/executor/applyworker\.go\) so the state is not duplicated\.
+  - 2026\-12\-19 \(done, bounded\): goopg already keeps origin progress in transam's replication\-state store \(checkpoint file, redo\), one origin pg\_\<subid\> per subscription \(ReplOriginID\), and the apply launcher starts streaming from it\. internal/executor/expr\_replorigin\.go adds pg\_replication\_origin\_advance \(replorigin\_advance with go\_backward: remote\_lsn set, backwards too; free entry taken; 53400 when max\_active\_replication\_origins entries are in use\), pg\_replication\_origin\_progress \(NULL without progress\) and pg\_replication\_origin\_oid \(NULL for an unknown name\), with replorigin\_check\_prerequisites' errors; transam SetReplOriginRemote\.
+    - Tests: TestReplicationOriginFunctions \(executor\), TestSetReplOriginRemote \(transam\)\.
+    - Not done \(ledger\): pg\_replication\_origin\_create/drop and the session\_\*/xact\_\* functions \(need a real pg\_replication\_origin catalog, not the per\-subscription derivation\); the advance writes no XLOG\_REPLORIGIN\_SET record \(lost if the server crashes before the next checkpoint\)\.
+  Movement: yes — tap 040 38/44 → 44/44 \(two consecutive runs\)
 
 - [ ] **M0095-0004c — faithful re-port of psql/t/001\_basic.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
