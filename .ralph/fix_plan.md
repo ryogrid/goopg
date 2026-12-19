@@ -2471,11 +2471,15 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - 2026\-12\-19 \(transcription, in progress\): internal/testport/psql\_001\_basic\_test\.go \(TestPort\_Psql001BasicWire, gated GOOPG\_TAP\_P001\) transcribes the \.pl with its 126 assertions against a goopg node \(--locale=C --encoding=UTF8, wal\_level logical\); $node->psql is Cluster\.pm's psql\(\) \(--no-psqlrc --no-align --tuples-only --quiet, SQL on stdin, ON\_ERROR\_STOP, one newline chomped\)\. First run: 110/126, 118 reached — the run stops at the wait\_for\_log after the first COPY\-in\-pipeline step\.
     - Passing already: program\_\* checks, --help=commands/variables, \\copyright/\\help, START\_REPLICATION in a replication=database session, \\timing, ENCODING, LISTEN/NOTIFY, the server\-crash message, \\errverbose after normal and FETCH\_COUNT queries, every -c/-f/--single-transaction case, \\watch and WATCH\_INTERVAL, \\g piped into a program\.
     - Open children M0095\-0004c1\.\.c4 below \(one per proven blocker\)\.
-- [ ] **M0095-0004c1 — Parse of a statement with an unknown column reports the error** \(filed 2026\-12\-19 by M0095\-0004c\)
+- [x] **M0095-0004c1 — Parse of a statement with an unknown column reports the error** \(filed 2026\-12\-19 by M0095\-0004c\)
   Kind: impl
   Parent: M0095-0004c
   - Proof: `SELECT error\gdesc` then `\errverbose` \(001\_basic assertion 51\): psql's \\gdesc sends Parse \+ Describe; PG's Parse runs parse analysis and fails with 42703 column "error" does not exist, so psql prints the error and \\errverbose repeats it with SQLSTATE and LOCATION\. goopg answers the Describe with NoData \("The command has no result, or the result has no columns\."\) and no error\.
   - Resume: the extended\-protocol Parse path \(internal/postmaster dispatch\_extended / prepared statement creation\) must analyse the query and return the analyzer's error, as exec\_parse\_message → parse\_analyze\_varparams does\.
+  - 2026\-12\-19 \(done\): internal/postmaster/extended\.go analyzeAtParse — a query that parses as one SELECT/INSERT/UPDATE/DELETE/MERGE is planned at Parse and a class\-42 planning failure \(undefined column/table/function, …\) becomes the Parse's ErrorResponse with its position; the statement is not stored\. Not cached at Parse \(Execute's withTempAccessHook must still see temp access\)\.
+    - Tests: TestParseReportsAnalysisErrors \(postmaster\); pgbench \-M prepared unchanged; sample ports \(subscription 001, isolation drop\-index\-concurrently\-1, pg\_createsubscriber 040, pg\_recvlogical 030\) pass\.
+    - Not done \(ledger\): syntax errors and utility statements still fail at Execute; the multi\-command and parameter\-type checks of exec\_parse\_message\.
+  Movement: yes — tap psql 001\_basic 110/126 → 111/126 \(assertion 51\)
 - [ ] **M0095-0004c2 — COPY FROM … \(DEFAULT 'string'\)** \(filed 2026\-12\-19 by M0095\-0004c\)
   Kind: impl
   Parent: M0095-0004c

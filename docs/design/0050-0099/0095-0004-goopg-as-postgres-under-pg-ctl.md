@@ -1,4 +1,4 @@
-# 0095\-0004b1–b6 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
+# 0095\-0004b1–b6, c1 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
 
 Status: done \(2026\-12\-19\)\.
 
@@ -133,3 +133,18 @@ pg\_createsubscriber's `check_subscriber` and `check_publisher` read their limit
   `GUC_SUPERUSER_ONLY` rows are not hidden from roles without pg\_read\_all\_settings; pending\_restart is always `f`;
   `UPDATE pg_settings` \(the view's set\_config rule\) is not supported; database/role settings show `client` where
   PostgreSQL shows `database`/`user`\.
+
+## 0004c1 — Parse reports analysis errors \(done 2026\-12\-19\)
+
+psql's `\gdesc` prepares the query \(Parse \+ Describe\)\. PostgreSQL's exec\_parse\_message runs parse analysis, so
+`SELECT error` fails at Parse with 42703 and the column's position, and `\errverbose` repeats it\. goopg stored the text
+at Parse and its Describe swallowed planner errors \(NoData\), so nothing failed until Execute\.
+
+- `analyzeAtParse` \(internal/postmaster/extended\.go\): for a query that parses as one SELECT, INSERT, UPDATE, DELETE or
+  MERGE, Parse plans it \(goopg's analysis lives in the planner\) and returns a failure whose SQLSTATE is in class 42 as
+  the Parse's ErrorResponse; the statement is not stored\. A statement already in the plan cache is not planned again\.
+- The plan is not cached at Parse: Execute plans through `withTempAccessHook`, which records temp\-namespace access for
+  PREPARE TRANSACTION, and a cached plan would skip it\.
+- Left to Execute, as before: syntax errors \(goopg's string\-prefix fast paths take some statements the parser does not\),
+  utility statements, and planning failures outside class 42\.
+- Tests: `TestParseReportsAnalysisErrors`; pgbench `-M prepared` unchanged \(301 vs 283 tps on the same host\)\.

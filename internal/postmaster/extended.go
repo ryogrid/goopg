@@ -3,6 +3,7 @@ package postmaster
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -112,7 +113,7 @@ func (s *Server) writeExtendedMessageError(w *libpq.FrameWriter, em *extendedMes
 	return w.WriteErrorResponse(fields)
 }
 
-func (s *Server) handleParseFrame(state *extendedState, payload []byte) *extendedMessageError {
+func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *misc.SessionRegistry) *extendedMessageError {
 	pr := payloadReader{buf: payload}
 	name, err := pr.readCString()
 	if err != nil {
@@ -135,11 +136,73 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte) *extende
 		return protoViolation("invalid Parse message: trailing bytes", "postmaster.handleParseFrame")
 	}
 
+	// exec_parse_message runs parse analysis, so a statement that names an
+	// unknown column, table or function fails at Parse — before any Describe
+	// or Execute — and is not stored (an unnamed one replaces nothing).
+	// M0095-0004c1.
+	if em := s.analyzeAtParse(query, sess, state.DBName); em != nil {
+		return em
+	}
 	stmt := &preparedStatement{Name: name, Query: query, ParamCount: inferParamCount(query)}
 	state.statements[name] = stmt
 	if name == "" {
 		delete(state.portals, "")
 	}
+	return nil
+}
+
+// analyzeAtParse is the part of exec_parse_message's parse_analyze that goopg
+// can run before Bind: for a query that parses as one SELECT, INSERT, UPDATE,
+// DELETE or MERGE, it plans the statement (goopg's analysis happens in the
+// planner) and returns a planning failure whose SQLSTATE is in class 42
+// (syntax error or access rule violation: undefined column, table, function,
+// ambiguous reference, …) as PostgreSQL's Parse would. A statement already in
+// the plan cache has been analysed and is not planned again. Anything else —
+// statements the parser does not take (the string-prefix fast paths handle
+// some of them), utility statements, other planning failures — is left to
+// Execute, as before.
+func (s *Server) analyzeAtParse(query string, sess *misc.SessionRegistry, dbName string) *extendedMessageError {
+	if !s.cfg.hasStorage() {
+		return nil
+	}
+	if _, _, _, empty := normalizeSimpleQuery(query); empty {
+		return nil
+	}
+	connDBOid := resolveConnDBOid(s.cfg.Catalog, dbName)
+	cacheFP := sessionPlannerFingerprint(sess)
+	cacheable := s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog)
+	if cacheable {
+		if _, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
+			return nil
+		}
+	}
+	stmts, err := parser.Parse(query)
+	if err != nil || len(stmts) != 1 {
+		return nil
+	}
+	switch stmts[0].(type) {
+	case *parser.SelectStmt, *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt, *parser.MergeStmt:
+	default:
+		return nil
+	}
+	if _, perr := optimizer.PlanWithSettings(stmts[0], sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), sessionPlannerSettings(sess)); perr != nil {
+		var pe *optimizer.PlanError
+		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") {
+			return nil
+		}
+		qe := newPlannerExtendedQueryError(perr)
+		return &extendedMessageError{
+			Code:     qe.Code,
+			Message:  qe.Message,
+			Detail:   qe.Detail,
+			Hint:     qe.Hint,
+			Position: qe.Position,
+			Routine:  "postmaster.handleParseFrame",
+		}
+	}
+	// The plan is not cached here: Execute plans through withTempAccessHook,
+	// which records temp-namespace access for PREPARE TRANSACTION's check, and
+	// a plan cached at Parse would let Execute skip that.
 	return nil
 }
 
