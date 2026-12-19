@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -119,26 +118,6 @@ func TestPort_Pgbench002NoServer(t *testing.T) {
 	}
 	if res.ExitCode == 0 {
 		t.Fatalf("pgbench expected failure without server; stdout=%q stderr=%q", res.Stdout, res.Stderr)
-	}
-}
-
-func TestPort_Psql001Basic(t *testing.T) {
-	// upstream: postgres/src/bin/psql/t/001_basic.pl
-	if _, err := exec.LookPath("psql"); err != nil {
-		t.Skip("psql not installed")
-	}
-	c := newCluster(t, "psql001")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	res, err := c.PSQL("-Atqc", "SELECT 1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("psql exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-	if strings.TrimSpace(res.Stdout) != "1" {
-		t.Fatalf("stdout=%q want 1", res.Stdout)
 	}
 }
 

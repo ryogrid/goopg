@@ -196,3 +196,6 @@ COPY IN, ends with FATAL "terminating connection because protocol synchronizatio
   ERROR 08P01 "unexpected message type 0x%02X during COPY from stdin", then FATAL "terminating connection because
   protocol synchronization was lost" \(logged at FATAL\), and the connection closes\.
 - Tests: `TestExtendedProtocolCopy`\. psql 001\_basic reaches all 126 assertions and passes them\.
+
+Close\-out of 0004c: `TestPort_Psql001Basic` \(internal/testport/psql\_001\_basic\_test\.go\) replaced the stub of the same
+name and runs ungated; the P\-008 inventory row names it\.

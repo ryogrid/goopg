@@ -2461,7 +2461,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Not done \(ledger\): pg\_replication\_origin\_create/drop and the session\_\*/xact\_\* functions \(need a real pg\_replication\_origin catalog, not the per\-subscription derivation\); the advance writes no XLOG\_REPLORIGIN\_SET record \(lost if the server crashes before the next checkpoint\)\.
   Movement: yes — tap 040 38/44 → 44/44 \(two consecutive runs\)
 
-- [ ] **M0095-0004c — faithful re-port of psql/t/001\_basic.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004c — faithful re-port of psql/t/001\_basic.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Psql001Basic \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 2 of ~65 \(psql -Atqc 'SELECT 1'\)\.
@@ -2472,6 +2472,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Passing already: program\_\* checks, --help=commands/variables, \\copyright/\\help, START\_REPLICATION in a replication=database session, \\timing, ENCODING, LISTEN/NOTIFY, the server\-crash message, \\errverbose after normal and FETCH\_COUNT queries, every -c/-f/--single-transaction case, \\watch and WATCH\_INTERVAL, \\g piped into a program\.
     - Open children M0095\-0004c1\.\.c4 below \(one per proven blocker\)\.
   - 2026\-12\-19 \(after c1\-c4\): TestPort\_Psql001BasicWire 126/126\. Remaining for this task: the close\-out — the faithful function replaces the stub TestPort\_Psql001Basic \(tap\_port\_test\.go\), runs ungated, the inventory row's rationale names it, `make regen-testport`\.
+  - 2026\-12\-19 \(done\): the faithful port is now TestPort\_Psql001Basic \(internal/testport/psql\_001\_basic\_test\.go\), ungated; the stub in tap\_port\_test\.go is deleted; the P\-008 row names the new function and its coverage; regen\-testport run\. Two ungated runs: 126/126 each \(about 4 s\)\.
+  Movement: yes — tap psql 001\_basic stub \(2 of ~65\) → faithful 126/126, pass\-required
 - [x] **M0095-0004c1 — Parse of a statement with an unknown column reports the error** \(filed 2026\-12\-19 by M0095\-0004c\)
   Kind: impl
   Parent: M0095-0004c

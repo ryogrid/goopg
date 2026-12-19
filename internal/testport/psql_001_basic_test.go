@@ -24,7 +24,7 @@ import (
 // the \g pipe output: 126.
 const psql001BasicAssertions = 9 + 6 + 18*3 + 14*2 + 3 + 4 + 3 + 14 + 5
 
-// TestPort_Psql001BasicWire is the M0095-0004c re-port of
+// TestPort_Psql001Basic is the M0095-0004c re-port of
 // postgres/src/bin/psql/t/001_basic.pl: the real psql against a running goopg
 // node initialised as the .pl initialises it (--locale=C --encoding=UTF8,
 // wal_level logical, 4 slots, 4 WAL senders). Every upstream assertion is
@@ -33,14 +33,10 @@ const psql001BasicAssertions = 9 + 6 + 18*3 + 14*2 + 3 + 4 + 3 + 14 + 5
 // --tuples-only --quiet, the SQL on stdin, ON_ERROR_STOP=1 unless the call
 // says otherwise, one trailing newline chomped from stdout and stderr.
 //
-// TestPort_Psql001Basic stays the must-pass function until this one passes
-// and replaces it (re-port rule). Set GOOPG_TAP_P001=1 to run it.
-func TestPort_Psql001BasicWire(t *testing.T) {
+// It replaced a port of the same name that only ran `psql -Atqc 'SELECT 1'`.
+func TestPort_Psql001Basic(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping client-tool TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_P001") == "" {
-		t.Skip("M0095-0004c re-port in progress; set GOOPG_TAP_P001=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)
