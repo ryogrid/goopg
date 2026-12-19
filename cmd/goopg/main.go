@@ -570,6 +570,21 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			}
 			// csvlog/jsonlog records go to the collector (M0095-0004h3).
 			cfg.LogRecords = collector
+			// pg_ctl logrotate: the logrotate file plus SIGUSR1 to the
+			// postmaster (process_pmsignal → CheckLogrotateSignal → the
+			// syslogger's logfile_rotate). M0095-0004h5.
+			rotateCh := make(chan os.Signal, 1)
+			signal.Notify(rotateCh, syscall.SIGUSR1)
+			defer signal.Stop(rotateCh)
+			go func() {
+				for range rotateCh {
+					if syslogger.CheckLogrotateSignal(*dataDir) {
+						if err := collector.Rotate(time.Now()); err != nil {
+							logger.Warn("log rotation failed", "err", err)
+						}
+					}
+				}
+			}()
 		}
 	}
 	var rt *initdb.Runtime

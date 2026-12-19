@@ -76,3 +76,19 @@ func TestFormatRecords(t *testing.T) {
 		t.Errorf("json\n got %s\nwant %s", js, wantJS)
 	}
 }
+
+func TestCheckLogrotateSignal(t *testing.T) {
+	dir := t.TempDir()
+	if CheckLogrotateSignal(dir) {
+		t.Fatal("no logrotate file: want false")
+	}
+	if err := os.WriteFile(filepath.Join(dir, LogrotateSignalFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !CheckLogrotateSignal(dir) {
+		t.Fatal("logrotate file present: want true")
+	}
+	if _, err := os.Stat(filepath.Join(dir, LogrotateSignalFile)); !os.IsNotExist(err) {
+		t.Fatalf("the logrotate file must be removed: %v", err)
+	}
+}

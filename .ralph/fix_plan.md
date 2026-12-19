@@ -2611,7 +2611,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004h
   - Proof: pg\_ctl 004 checks SELECT pg\_current\_logfile\('stderr'/'csvlog'/'jsonlog'\) against current\_logfiles six times\.
   - Scope: misc\.c pg\_current\_logfile: read current\_logfiles, return the path for the requested format, or the first line's path with no argument; NULL when the collector is off; "log format \"%s\" is not supported" for any other format\.
-- [ ] **M0095-0004h5 — pg\_ctl logrotate: rotate the collector's files** \(filed 2026\-12\-19 by M0095\-0004h\)
+- [x] **M0095-0004h5 — pg\_ctl logrotate: rotate the collector's files** \(filed 2026\-12\-19 by M0095\-0004h; done 2026\-12\-19\)
+  Movement: yes — pg\_ctl logrotate now switches all three files and rewrites current\_logfiles, so tap pg\_ctl 004 stays 14/14 but runs in 5 s instead of 185 s, with the post\-rotation checks against the new files; TestCheckLogrotateSignal
   Kind: impl
   Parent: M0095-0004h
   - Proof: pg\_ctl 004 runs `pg_ctl logrotate` \(it writes $PGDATA/logrotate and sends SIGUSR1\) and waits for current\_logfiles to change; goopg handles no SIGUSR1\.

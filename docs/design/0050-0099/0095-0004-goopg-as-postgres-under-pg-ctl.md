@@ -339,3 +339,19 @@ sends to the server\.
 - Result: pg\_ctl 004 14/14\. The run still waits 180 s for a rotation that h5 has to provide\.
 - Residual \(ledgered\): PG revokes EXECUTE on pg\_current\_logfile from PUBLIC \(system\_functions\.sql\); goopg
   does not\.
+
+## 0004h5 — pg\_ctl logrotate \(done 2026\-12\-19\)
+
+- pg\_ctl logrotate writes $PGDATA/logrotate and sends the postmaster SIGUSR1\. With the collector running,
+  `goopg start` handles SIGUSR1\. syslogger\.CheckLogrotateSignal removes the file and reports whether it was
+  there \(postmaster\.c CheckLogrotateSignal\); if it was, Collector\.Rotate runs logfile\_rotate for a requested
+  rotation\.
+- Rotate reopens each open destination at strftime\(log\_filename\) for the current time, dup2s the new stderr
+  file onto fds 1 and 2, closes the old files, and rewrites current\_logfiles\. A rotation within the same second
+  reopens the same name in append mode\. log\_truncate\_on\_rotation is for time\-based rotation only, so it does not
+  apply\.
+- Result: pg\_ctl 004 14/14 in 5 s, against the rotated files\.
+- Residual \(ledgered\): no time\- or size\-based rotation \(log\_rotation\_age/size timers, and the
+  log\_truncate\_on\_rotation that goes with them\); no pg\_rotate\_logfile\(\); without the collector the
+  logrotate file is not removed\. SIGUSR1's other postmaster signals are not routed here; promote stays
+  file\-polled\.

@@ -293,3 +293,67 @@ func Strftime(pattern string, t time.Time) string {
 	}
 	return b.String()
 }
+
+// LogrotateSignalFile is LOGROTATE_SIGNAL_FILE: pg_ctl logrotate creates it
+// in the data directory before it sends the postmaster SIGUSR1.
+const LogrotateSignalFile = "logrotate"
+
+// CheckLogrotateSignal is postmaster.c CheckLogrotateSignal: it reports
+// whether the logrotate file exists, and removes it.
+func CheckLogrotateSignal(dataDir string) bool {
+	path := filepath.Join(dataDir, LogrotateSignalFile)
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	_ = os.Remove(path)
+	return true
+}
+
+// Rotate is logfile_rotate for a requested rotation (pg_ctl logrotate,
+// rotation_requested). Each open destination switches to
+// strftime(log_filename) at now, with the stderr file dup2'ed onto fds 1 and
+// 2 again. current_logfiles is then rewritten. A rotation that lands on the
+// same file name reopens that file in append mode; log_truncate_on_rotation
+// applies only to time-based rotation, so it is not used here.
+func (c *Collector) Rotate(now time.Time) error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := now.In(c.opts.Location)
+	name := FileName(c.opts.Directory, c.opts.Filename, t, "")
+	f, err := c.open(name)
+	if err != nil {
+		return err
+	}
+	for _, fd := range []int{1, 2} {
+		if err := syscall.Dup2(int(f.Fd()), fd); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("could not redirect stderr: %w", err)
+		}
+	}
+	if c.file != nil {
+		_ = c.file.Close()
+	}
+	c.file, c.stderrName = f, name
+	if c.csv != nil {
+		c.csvName = FileName(c.opts.Directory, c.opts.Filename, t, ".csv")
+		nf, err := c.open(c.csvName)
+		if err != nil {
+			return err
+		}
+		_ = c.csv.Close()
+		c.csv = nf
+	}
+	if c.json != nil {
+		c.jsonName = FileName(c.opts.Directory, c.opts.Filename, t, ".json")
+		nf, err := c.open(c.jsonName)
+		if err != nil {
+			return err
+		}
+		_ = c.json.Close()
+		c.json = nf
+	}
+	return c.updateMetainfo()
+}
