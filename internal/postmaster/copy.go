@@ -13,6 +13,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
@@ -46,7 +47,67 @@ type copyInState struct {
 	// onSuccess, when set, runs when the COPY succeeds, before its
 	// ReadyForQuery (log_statement_stats).
 	onSuccess func()
+	// extended marks a COPY FROM STDIN started by an extended-protocol
+	// Execute: its end writes no ReadyForQuery (the client's Sync does),
+	// and a failure sets failed so the message loop skips to that Sync.
+	// M0095-0004c4.
+	extended bool
+	failed   bool
 }
+
+// copyExt is the extended-protocol mode of a COPY started by Execute (nil
+// for a simple Query): no ReadyForQuery after the COPY ends, and failed
+// records that an ErrorResponse went out. M0095-0004c4.
+type copyExt struct {
+	failed bool
+}
+
+// readyForQuery writes the simple protocol's ReadyForQuery; an extended
+// COPY leaves it to the client's Sync.
+func (e *copyExt) readyForQuery(w *libpq.FrameWriter) error {
+	if e != nil {
+		return nil
+	}
+	return w.ReadyForQuery()
+}
+
+// copyQueryError is writeQueryError for a COPY in either protocol: the
+// extended one writes the ErrorResponse alone and marks the failure.
+func (s *Server) copyQueryError(w *libpq.FrameWriter, e *copyExt, code errcodes.Code, msg string, extra ...libpq.ErrorField) error {
+	if e == nil {
+		return s.writeQueryError(w, code, msg, extra...)
+	}
+	e.failed = true
+	fields := []libpq.ErrorField{
+		{Code: libpq.FieldSeverity, Value: "ERROR"},
+		{Code: libpq.FieldSeverityNonLocal, Value: "ERROR"},
+		{Code: libpq.FieldSQLState, Value: string(code)},
+		{Code: libpq.FieldMessage, Value: msg},
+		{Code: libpq.FieldRoutine, Value: "postmaster.handleExecuteFrame"},
+	}
+	return w.WriteErrorResponse(append(fields, extra...))
+}
+
+// readyForQuery / readyForQueryAfterError end a COPY FROM STDIN: a simple
+// Query's ends with ReadyForQuery, an extended Execute's does not.
+func (st *copyInState) readyForQuery(w *libpq.FrameWriter) error {
+	if st.extended {
+		return nil
+	}
+	return w.ReadyForQuery()
+}
+
+func (st *copyInState) readyForQueryAfterError(w *libpq.FrameWriter) error {
+	if st.extended {
+		st.failed = true
+		return nil
+	}
+	return w.ReadyForQueryAfterError()
+}
+
+// errCopyProtocolSyncLost ends the connection: a message other than
+// CopyData/CopyDone/CopyFail/Flush/Sync arrived during COPY FROM STDIN.
+var errCopyProtocolSyncLost = errors.New("protocol synchronization was lost during COPY FROM STDIN")
 
 // succeeded runs onSuccess.
 func (st *copyInState) succeeded() {
@@ -138,7 +199,11 @@ func (s *Server) handleQueryOrCopy(ctx context.Context, r *libpq.FrameReader, w 
 // either streams rows out (CopyTo) or arms the connection's CopyIn
 // frame consumer (CopyFrom), in a transaction of its own. connTx is the
 // connection's transaction state (may be nil), with no block open.
-func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWriter, sql string, connTx *connTxState, sess *misc.SessionRegistry) (*copyInState, error) {
+func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWriter, sql string, connTx *connTxState, sess *misc.SessionRegistry, ext ...*copyExt) (*copyInState, error) {
+	var e *copyExt
+	if len(ext) > 0 {
+		e = ext[0]
+	}
 	stmts, err := parser.Parse(sql)
 	if err != nil {
 		// Render parser syntax errors the same way the main simple-query
@@ -148,13 +213,13 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		// (byte 27)` and no caret. M0097-0024.
 		msg, extra := syntaxErrorMsg(err)
 		code := syntaxErrorCode(err)
-		if err := s.writeQueryError(w, code, msg, extra...); err != nil {
+		if err := s.copyQueryError(w, e, code, msg, extra...); err != nil {
 			return nil, err
 		}
 		return nil, nil
 	}
 	if len(stmts) != 1 {
-		if err := s.writeQueryError(w, errcodes.SyntaxError, "expected exactly one COPY statement"); err != nil {
+		if err := s.copyQueryError(w, e, errcodes.SyntaxError, "expected exactly one COPY statement"); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -176,7 +241,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		code, msg := planErrorFields(err)
 		// Carry any planner hint (e.g. "Try the COPY (SELECT ...) TO
 		// variant." for a COPY-from-view rejection) onto the wire.
-		if err := s.writeQueryError(w, code, msg, planErrorHintFields(err)...); err != nil {
+		if err := s.copyQueryError(w, e, code, msg, planErrorHintFields(err)...); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -187,7 +252,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		// with "COPY "; if the planner returned something else, the
 		// SQL was a non-COPY statement that happened to start with
 		// the COPY keyword (none exist today, but future-proofed).
-		if err := s.writeQueryError(w, errcodes.FeatureNotSupported, "expected COPY statement"); err != nil {
+		if err := s.copyQueryError(w, e, errcodes.FeatureNotSupported, "expected COPY statement"); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -204,7 +269,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		tx, err = s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
 	}
 	if err != nil {
-		if err := s.writeQueryError(w, errcodes.SystemError, err.Error()); err != nil {
+		if err := s.copyQueryError(w, e, errcodes.SystemError, err.Error()); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -212,7 +277,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	snap, err := s.cfg.TxnMgr.SnapshotFor(tx)
 	if err != nil {
 		_ = s.cfg.TxnMgr.Rollback(tx)
-		if err := s.writeQueryError(w, errcodes.SystemError, err.Error()); err != nil {
+		if err := s.copyQueryError(w, e, errcodes.SystemError, err.Error()); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -350,13 +415,13 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			count, err := executor.RunCopyToFile(ectx, plan)
 			if err != nil {
 				_ = s.cfg.TxnMgr.Rollback(tx)
-				if wErr := s.writeQueryError(w, execErrCode(err), execErrMsg(err)); wErr != nil {
+				if wErr := s.copyQueryError(w, e, execErrCode(err), execErrMsg(err)); wErr != nil {
 					return nil, wErr
 				}
 				return nil, nil
 			}
 			if cErr := ectx.CommitTransaction(tx); cErr != nil {
-				if wErr := s.writeQueryError(w, errcodes.SystemError, cErr.Error()); wErr != nil {
+				if wErr := s.copyQueryError(w, e, errcodes.SystemError, cErr.Error()); wErr != nil {
 					return nil, wErr
 				}
 				return nil, nil
@@ -364,12 +429,12 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", count)); err != nil {
 				return nil, err
 			}
-			if err := w.ReadyForQuery(); err != nil {
+			if err := e.readyForQuery(w); err != nil {
 				return nil, err
 			}
 			return nil, nil
 		}
-		count, errorSent, err := s.runCopyToStream(w, ectx, plan)
+		count, errorSent, err := s.runCopyToStream(w, ectx, plan, e)
 		if err != nil {
 			_ = s.cfg.TxnMgr.Rollback(tx)
 			return nil, err
@@ -382,7 +447,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		// Commit BEFORE CommandComplete so COPY (DML … RETURNING)
 		// writes are durable/visible by the time the client proceeds.
 		if cErr := ectx.CommitTransaction(tx); cErr != nil {
-			if wErr := s.writeQueryError(w, errcodes.SystemError, cErr.Error()); wErr != nil {
+			if wErr := s.copyQueryError(w, e, errcodes.SystemError, cErr.Error()); wErr != nil {
 				return nil, wErr
 			}
 			return nil, nil
@@ -390,7 +455,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", count)); err != nil {
 			return nil, err
 		}
-		if err := w.ReadyForQuery(); err != nil {
+		if err := e.readyForQuery(w); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -400,7 +465,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			count, err := executor.RunCopyFromFile(ectx, plan)
 			if err != nil {
 				_ = s.cfg.TxnMgr.Rollback(tx)
-				if wErr := s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...); wErr != nil {
+				if wErr := s.copyQueryError(w, e, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...); wErr != nil {
 					return nil, wErr
 				}
 				return nil, nil
@@ -409,7 +474,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", count)); err != nil {
 				return nil, err
 			}
-			if err := w.ReadyForQuery(); err != nil {
+			if err := e.readyForQuery(w); err != nil {
 				return nil, err
 			}
 			return nil, nil
@@ -417,7 +482,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		from, err := executor.NewCopyFromExecutor(ectx, plan)
 		if err != nil {
 			_ = s.cfg.TxnMgr.Rollback(tx)
-			if err := s.writeQueryError(w, execErrCode(err), execErrMsg(err)); err != nil {
+			if err := s.copyQueryError(w, e, execErrCode(err), execErrMsg(err)); err != nil {
 				return nil, err
 			}
 			return nil, nil
@@ -432,6 +497,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		}
 		streaming = true
 		return &copyInState{
+			extended: e != nil,
 			fromExec:    from,
 			tx:          tx,
 			mgr:         s.cfg.TxnMgr,
@@ -440,7 +506,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		}, nil
 	}
 	_ = s.cfg.TxnMgr.Rollback(tx)
-	if err := s.writeQueryError(w, errcodes.FeatureNotSupported, "unknown COPY direction"); err != nil {
+	if err := s.copyQueryError(w, e, errcodes.FeatureNotSupported, "unknown COPY direction"); err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -497,7 +563,7 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 			}
 			return w.WriteCommandComplete(fmt.Sprintf("COPY %d", count))
 		}
-		count, errorSent, err := s.runCopyToStream(w, ectx, plan)
+		count, errorSent, err := s.runCopyToStream(w, ectx, plan, nil)
 		if err != nil {
 			// runCopyToStream already wrote ErrorResponse + RFQ on a
 			// mid-stream executor error; propagate the sentinel so the
@@ -641,7 +707,7 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 // On a mid-stream executor error this writes the wire ErrorResponse +
 // ReadyForQuery itself and returns errorSent=true so the caller rolls
 // back and emits nothing further.
-func (s *Server) runCopyToStream(w *libpq.FrameWriter, ctx *executor.Context, plan *optimizer.Copy) (count int64, errorSent bool, err error) {
+func (s *Server) runCopyToStream(w *libpq.FrameWriter, ctx *executor.Context, plan *optimizer.Copy, e *copyExt) (count int64, errorSent bool, err error) {
 	// Peek at the options to decide the wire format code before opening
 	// the operator — WriteCopyOutResponse must precede any CopyData frames.
 	binary := executor.IsBinaryFormat(plan.Options)
@@ -656,7 +722,7 @@ func (s *Server) runCopyToStream(w *libpq.FrameWriter, ctx *executor.Context, pl
 		return w.WriteCopyData(line)
 	})
 	if execErr != nil {
-		if wErr := s.writeQueryError(w, execErrCode(execErr), execErrMsg(execErr)); wErr != nil {
+		if wErr := s.copyQueryError(w, e, execErrCode(execErr), execErrMsg(execErr)); wErr != nil {
 			return count, true, wErr
 		}
 		return count, true, nil
@@ -720,7 +786,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 						return true, cerr
 					}
 					st.succeeded()
-					if cerr := w.ReadyForQuery(); cerr != nil {
+					if cerr := st.readyForQuery(w); cerr != nil {
 						return true, cerr
 					}
 					return true, nil
@@ -743,7 +809,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 				}); werr != nil {
 					return true, werr
 				}
-				if werr := w.ReadyForQueryAfterError(); werr != nil {
+				if werr := st.readyForQueryAfterError(w); werr != nil {
 					return true, werr
 				}
 				return true, nil
@@ -770,7 +836,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 					}); werr != nil {
 						return true, werr
 					}
-					if werr := w.ReadyForQueryAfterError(); werr != nil {
+					if werr := st.readyForQueryAfterError(w); werr != nil {
 						return true, werr
 					}
 					return true, nil
@@ -792,7 +858,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 				}); werr != nil {
 					return true, werr
 				}
-				if werr := w.ReadyForQueryAfterError(); werr != nil {
+				if werr := st.readyForQueryAfterError(w); werr != nil {
 					return true, werr
 				}
 				return true, nil
@@ -805,7 +871,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 				return true, err
 			}
 			st.succeeded()
-			if err := w.ReadyForQuery(); err != nil {
+			if err := st.readyForQuery(w); err != nil {
 				return true, err
 			}
 			return true, nil
@@ -818,7 +884,7 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 			return true, err
 		}
 		st.succeeded()
-		if err := w.ReadyForQuery(); err != nil {
+		if err := st.readyForQuery(w); err != nil {
 			return true, err
 		}
 		return true, nil
@@ -839,11 +905,14 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 		}); err != nil {
 			return true, err
 		}
-		if err := w.ReadyForQueryAfterError(); err != nil {
+		if err := st.readyForQueryAfterError(w); err != nil {
 			return true, err
 		}
 		return true, nil
-	case libpq.MsgFlush:
+	case libpq.MsgFlush, libpq.MsgSync:
+		// CopyGetData ignores Flush and Sync "for the convenience of client
+		// libraries (such as libpq) that may send those without noticing
+		// that the command they just sent was COPY". M0095-0004c4.
 		return false, nil
 	case libpq.MsgTerminate:
 		if st.fromExec != nil && st.mgr != nil {
@@ -851,22 +920,29 @@ func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libp
 		}
 		return true, nil
 	default:
+		// CopyGetData raises "unexpected message type" after reading the
+		// type byte, inside a message read, so error recovery turns it into
+		// FATAL "terminating connection because protocol synchronization was
+		// lost" and the backend exits (postgres.c PostgresMain,
+		// pq_is_reading_msg). Both protocols. M0095-0004c4.
 		if st.fromExec != nil && st.mgr != nil {
 			_ = st.mgr.Rollback(st.tx)
 		}
+		msg := fmt.Sprintf("unexpected message type 0x%02X during COPY from stdin", byte(f.Type))
+		s.cfg.Logger.Error(msg)
 		if err := w.WriteErrorResponse([]libpq.ErrorField{
 			{Code: libpq.FieldSeverity, Value: "ERROR"},
 			{Code: libpq.FieldSeverityNonLocal, Value: "ERROR"},
 			{Code: libpq.FieldSQLState, Value: string(errcodes.ProtocolViolation)},
-			{Code: libpq.FieldMessage, Value: fmt.Sprintf("unexpected message %q in COPY FROM STDIN", f.Type)},
+			{Code: libpq.FieldMessage, Value: msg},
 			{Code: libpq.FieldRoutine, Value: "postmaster.handleCopyInFrame"},
 		}); err != nil {
 			return true, err
 		}
-		if err := w.ReadyForQueryAfterError(); err != nil {
-			return true, err
-		}
-		return true, nil
+		const fatal = "terminating connection because protocol synchronization was lost"
+		s.cfg.Logger.Log(context.Background(), xlog.LogLevelFatal, fatal)
+		s.writeFatal(w, errcodes.ProtocolViolation, fatal)
+		return true, errCopyProtocolSyncLost
 	}
 }
 

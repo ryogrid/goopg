@@ -19,7 +19,11 @@ type extendedState struct {
 	statements   map[string]*preparedStatement
 	portals      map[string]*portalState
 	syncRequired bool
-	ProcNum      int32  // backend's ProcArray slot; forwarded to Begin calls
+	// pendingCopyIn is a COPY FROM STDIN an Execute just started; the
+	// message loop takes it over and feeds it the CopyData that follows.
+	// M0095-0004c4.
+	pendingCopyIn *copyInState
+	ProcNum       int32 // backend's ProcArray slot; forwarded to Begin calls
 	DBName       string // connection's database; scopes pg_extension (M0110-0003 gap #7c)
 }
 
@@ -406,6 +410,29 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 			Message: fmt.Sprintf("portal %q does not exist", portalName),
 			Routine: "postmaster.handleExecuteFrame",
 		}, nil
+	}
+
+	// COPY from an extended Execute (exec_execute_message → PortalRun →
+	// DoCopy): COPY TO STDOUT streams CopyOutResponse/CopyData/CopyDone and
+	// its CommandComplete; COPY FROM STDIN answers CopyInResponse and the
+	// message loop then reads the client's CopyData. Neither writes
+	// ReadyForQuery — the client's Sync does. psql refuses COPY in a
+	// pipeline once it sees the copy response (psql 001_basic). M0095-0004c4.
+	if portal.Result == nil && s.cfg.hasStorage() {
+		if _, _, upper, empty := normalizeSimpleQuery(portal.Statement.Query); !empty && strings.HasPrefix(upper, "COPY ") {
+			ext := &copyExt{}
+			st, cerr := s.dispatchCopyViaExecutor(ctx, w, portal.Statement.Query, connTx, sess, ext)
+			if cerr != nil && !errors.Is(cerr, errQueryErrorSent) {
+				return nil, cerr
+			}
+			if ext.failed {
+				failExplicitBlock(connTx)
+				state.syncRequired = true
+				return nil, nil
+			}
+			state.pendingCopyIn = st
+			return nil, nil
+		}
 	}
 
 	// exec_execute_message. An empty query returns before ResetUsage there,

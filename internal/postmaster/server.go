@@ -2310,6 +2310,11 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			if err != nil {
 				return
 			}
+			if done && copyIn.extended && copyIn.failed {
+				// An extended COPY that failed skips to the client's Sync.
+				failExplicitBlock(connTx)
+				extended.syncRequired = true
+			}
 			if done {
 				if copyIn.onDone != nil {
 					copyIn.onDone()
@@ -2527,6 +2532,11 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			queryCancel()
 			if err != nil {
 				return
+			}
+			if extended.pendingCopyIn != nil {
+				// An Execute of COPY FROM STDIN: CopyData follows. M0095-0004c4.
+				copyIn = extended.pendingCopyIn
+				extended.pendingCopyIn = nil
 			}
 			if em != nil {
 				if err := s.writeExtendedMessageError(w, em); err != nil {

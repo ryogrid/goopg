@@ -1,4 +1,4 @@
-# 0095\-0004b1–b6, c1–c3 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
+# 0095\-0004b1–b6, c1–c4 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
 
 Status: done \(2026\-12\-19\)\.
 
@@ -180,3 +180,19 @@ Three defects stood between psql 001\_basic's `select now()-backend_start … fr
   timestamptz, LOCALTIMESTAMP timestamp, CURRENT\_TIME timetz and LOCALTIME time, as in pg\_proc\.
 - Tests: `TestNowIsTimestamptz`, timestamptz rows of `TestTypedVirtualCell`\. Regress date/time and statistics cases
   unchanged\.
+
+## 0004c4 — COPY under the extended protocol \(done 2026\-12\-19\)
+
+goopg refused COPY from an extended\-protocol Execute \("COPY is only supported in the simple query protocol"\)\. PG runs it
+\(exec\_execute\_message → DoCopy\); psql in pipeline mode then sees the copy response, prints "COPY in a pipeline is not
+supported, aborting connection" and drops the connection, and the backend, reading the next pipelined message while in
+COPY IN, ends with FATAL "terminating connection because protocol synchronization was lost"\.
+
+- `handleExecuteFrame` sends a COPY portal through the simple path's executor COPY dispatch in extended mode
+  \(`copyExt`\): COPY TO STDOUT streams CopyOutResponse/CopyData/CopyDone and its CommandComplete; COPY FROM STDIN answers
+  CopyInResponse and hands the message loop a copy\-in state \(`extendedState.pendingCopyIn`\)\. Neither writes
+  ReadyForQuery; an error skips to the client's Sync\.
+- COPY IN \(both protocols\) now follows copyfromparse\.c CopyGetData: Flush and Sync are ignored; any other message is
+  ERROR 08P01 "unexpected message type 0x%02X during COPY from stdin", then FATAL "terminating connection because
+  protocol synchronization was lost" \(logged at FATAL\), and the connection closes\.
+- Tests: `TestExtendedProtocolCopy`\. psql 001\_basic reaches all 126 assertions and passes them\.

@@ -2471,6 +2471,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - 2026\-12\-19 \(transcription, in progress\): internal/testport/psql\_001\_basic\_test\.go \(TestPort\_Psql001BasicWire, gated GOOPG\_TAP\_P001\) transcribes the \.pl with its 126 assertions against a goopg node \(--locale=C --encoding=UTF8, wal\_level logical\); $node->psql is Cluster\.pm's psql\(\) \(--no-psqlrc --no-align --tuples-only --quiet, SQL on stdin, ON\_ERROR\_STOP, one newline chomped\)\. First run: 110/126, 118 reached — the run stops at the wait\_for\_log after the first COPY\-in\-pipeline step\.
     - Passing already: program\_\* checks, --help=commands/variables, \\copyright/\\help, START\_REPLICATION in a replication=database session, \\timing, ENCODING, LISTEN/NOTIFY, the server\-crash message, \\errverbose after normal and FETCH\_COUNT queries, every -c/-f/--single-transaction case, \\watch and WATCH\_INTERVAL, \\g piped into a program\.
     - Open children M0095\-0004c1\.\.c4 below \(one per proven blocker\)\.
+  - 2026\-12\-19 \(after c1\-c4\): TestPort\_Psql001BasicWire 126/126\. Remaining for this task: the close\-out — the faithful function replaces the stub TestPort\_Psql001Basic \(tap\_port\_test\.go\), runs ungated, the inventory row's rationale names it, `make regen-testport`\.
 - [x] **M0095-0004c1 — Parse of a statement with an unknown column reports the error** \(filed 2026\-12\-19 by M0095\-0004c\)
   Kind: impl
   Parent: M0095-0004c
@@ -2499,11 +2500,14 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Tests: TestNowIsTimestamptz, TestTypedVirtualCell timestamptz rows\. Regress horology/timestamptz/timestamp/date/interval/stats/misc\_functions/expressions unchanged; sysviews passes\.
     - Found: pass\-required time and timetz fail at HEAD before this change \(filed M0150\-0095\); other statistics views still keep timestamps as text \(filed M0150\-0096\)\.
   Movement: yes — tap psql 001\_basic 114/126 → 116/126
-- [ ] **M0095-0004c4 — COPY under the extended protocol \(pipeline\)** \(filed 2026\-12\-19 by M0095\-0004c\)
+- [x] **M0095-0004c4 — COPY under the extended protocol \(pipeline\)** \(filed 2026\-12\-19 by M0095\-0004c\)
   Kind: impl
   Parent: M0095-0004c
   - Proof: `\startpipeline` / `COPY psql_pipeline FROM STDIN;` / `\syncpipeline` / `\endpipeline` \(assertions 117\-118\): PG executes COPY from an extended\-protocol Execute and answers CopyInResponse; psql then aborts the connection \("COPY in a pipeline is not supported, aborting connection"\), exits non\-zero, and the server logs `FATAL: terminating connection because protocol synchronization was lost` \(the .pl's wait\_for\_log, which goopg never writes, so the run stops\)\. goopg rejects it: `ERROR: COPY is only supported in the simple query protocol`\.
   - Resume: COPY FROM STDIN / TO STDOUT from an extended Execute \(postgres\.c exec\_execute\_message → CopyIn/CopyOut\), and the copy\-in state's reaction to a non\-copy message \(Sync/Parse while in COPY IN: "protocol synchronization was lost" FATAL\)\.
+  - 2026\-12\-19 \(done\): handleExecuteFrame routes a COPY portal through dispatchCopyViaExecutor in extended mode \(copyExt: no ReadyForQuery, errors skip to Sync\); COPY FROM STDIN hands the loop a copy\-in state \(extendedState\.pendingCopyIn\), COPY TO STDOUT streams and completes\. COPY IN in both protocols follows CopyGetData: Flush/Sync ignored, any other message → ERROR "unexpected message type 0x%02X during COPY from stdin" \+ FATAL "terminating connection because protocol synchronization was lost" \(logged\) and close\.
+    - Tests: TestExtendedProtocolCopy \(postmaster\); sample ports and regress copy/copy2/copyselect unchanged \(copydml pre\-existing, M0150\-0094\)\.
+  Movement: yes — tap psql 001\_basic 116/126 → 126/126 \(all reached\)
 - [ ] **M0095-0004d — faithful re-port of psql/t/010\_tab\_completion.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
