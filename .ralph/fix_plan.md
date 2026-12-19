@@ -2510,7 +2510,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - 2026\-12\-19 \(done\): handleExecuteFrame routes a COPY portal through dispatchCopyViaExecutor in extended mode \(copyExt: no ReadyForQuery, errors skip to Sync\); COPY FROM STDIN hands the loop a copy\-in state \(extendedState\.pendingCopyIn\), COPY TO STDOUT streams and completes\. COPY IN in both protocols follows CopyGetData: Flush/Sync ignored, any other message → ERROR "unexpected message type 0x%02X during COPY from stdin" \+ FATAL "terminating connection because protocol synchronization was lost" \(logged\) and close\.
     - Tests: TestExtendedProtocolCopy \(postmaster\); sample ports and regress copy/copy2/copyselect unchanged \(copydml pre\-existing, M0150\-0094\)\.
   Movement: yes — tap psql 001\_basic 116/126 → 126/126 \(all reached\)
-- [ ] **M0095-0004d — faithful re-port of psql/t/010\_tab\_completion.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004d — faithful re-port of psql/t/010\_tab\_completion.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Psql010TabCompletionAdapted \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 0 of ~80 check\_completion cases \(runs \\h SELECT and checks the exit code\)\.
@@ -2520,6 +2520,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - 2026\-12\-19 \(transcription, in progress\): internal/testport/psql\_010\_tab\_completion\_test\.go \(TestPort\_Psql010TabCompletionWire, gated GOOPG\_TAP\_P010, linux\) drives an interactive psql \(readline\) on a pseudo\-terminal opened through /dev/ptmx, as BackgroundPsql's interactive mode does \(stdin/stdout on the pty, stderr on a pipe, the ready banner, query\_until\), and counts the \.pl's 89 assertions\. First run: 45/89 — the run stops at the timezone step \(a query\_until timeout ends it, as in the \.pl\)\.
     - Probe with the timezone steps skipped locally: 72 pass, the plpgsql GUC steps time out; with both groups skipped every other assertion passes \(84/84\)\. Open children M0095\-0004d1, d2\.
   - 2026\-12\-19 \(after d1, d2\): TestPort\_Psql010TabCompletionWire 89/89\. Remaining: the close\-out — the faithful function replaces the stub TestPort\_Psql010TabCompletionAdapted \(tap\_port\_test\.go\), runs ungated \(linux build tag stays\), the inventory row names it, `make regen-testport`\.
+  - 2026\-12\-19 \(done\): the faithful port is TestPort\_Psql010TabCompletion \(internal/testport/psql\_010\_tab\_completion\_test\.go, linux build tag\), ungated; the stub TestPort\_Psql010TabCompletionAdapted is deleted; the P\-009 row names the new function and its coverage; regen\-testport run\. Two ungated runs: 89/89 each \(about 3 s\)\.
+  Movement: yes — tap psql 010\_tab\_completion stub \(0 of ~80\) → faithful 89/89, pass\-required
 - [x] **M0095-0004d1 — pg\_timezone\_names\(\) as a set\-returning function in FROM** \(filed 2026\-12\-19 by M0095\-0004d\)
   Kind: impl
   Parent: M0095-0004d

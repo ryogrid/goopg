@@ -200,9 +200,9 @@ COPY IN, ends with FATAL "terminating connection because protocol synchronizatio
 Close\-out of 0004c: `TestPort_Psql001Basic` \(internal/testport/psql\_001\_basic\_test\.go\) replaced the stub of the same
 name and runs ungated; the P\-008 inventory row names it\.
 
-## 0004d — psql 010\_tab\_completion \(children done\)
+## 0004d — psql 010\_tab\_completion \(done 2026\-12\-19\)
 
-`TestPort_Psql010TabCompletionWire` \(gated `GOOPG_TAP_P010`, linux\) drives an interactive psql built with readline on a
+`TestPort_Psql010TabCompletion` \(linux; ungated since the close\-out, it replaced the stub\) drives an interactive psql built with readline on a
 pseudo\-terminal opened through /dev/ptmx, as BackgroundPsql's interactive mode does \(stdin/stdout on the pty, stderr on
 a pipe, the ready banner, query\_until\), and counts the \.pl's 89 assertions\. Completion depends on catalog queries psql
 sends to the server\.

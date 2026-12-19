@@ -144,7 +144,7 @@ func (p *ptyPsql) queryUntil(until *regexp.Regexp, send string) string {
 	return ret
 }
 
-// TestPort_Psql010TabCompletionWire is the M0095-0004d re-port of
+// TestPort_Psql010TabCompletion is the M0095-0004d re-port of
 // postgres/src/bin/psql/t/010_tab_completion.pl: an interactive psql (built
 // with readline) on a pseudo-terminal against a goopg node, typing partial
 // input with TABs and matching readline's completion, which psql's
@@ -152,14 +152,10 @@ func (p *ptyPsql) queryUntil(until *regexp.Regexp, send string) string {
 // Every check_completion / clear_query / clear_line is an assertion, counted
 // ("tap 010: a/n"); a query_until timeout ends the run, as in the .pl.
 //
-// TestPort_Psql010TabCompletionAdapted stays the must-pass function until
-// this one passes and replaces it. Set GOOPG_TAP_P010=1 to run it.
-func TestPort_Psql010TabCompletionWire(t *testing.T) {
+// It replaced TestPort_Psql010TabCompletionAdapted, which only ran `\h SELECT`.
+func TestPort_Psql010TabCompletion(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping client-tool TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_P010") == "" {
-		t.Skip("M0095-0004d re-port in progress; set GOOPG_TAP_P010=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

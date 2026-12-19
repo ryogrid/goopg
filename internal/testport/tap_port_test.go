@@ -121,24 +121,6 @@ func TestPort_Pgbench002NoServer(t *testing.T) {
 	}
 }
 
-func TestPort_Psql010TabCompletionAdapted(t *testing.T) {
-	// upstream: postgres/src/bin/psql/t/010_tab_completion.pl
-	// Tab-completion needs an interactive tty; ported as psql meta-command smoke.
-	if _, err := exec.LookPath("psql"); err != nil {
-		t.Skip("psql not installed")
-	}
-	c := newCluster(t, "psql010")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	res, err := c.PSQL("-Atqc", "\\h SELECT")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("psql help exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
 func TestPort_Psql020CancelAdapted(t *testing.T) {
 	// upstream: postgres/src/bin/psql/t/020_cancel.pl
 	// Ported as client-side interrupt smoke: kill an active psql process and
