@@ -1270,6 +1270,9 @@ show_stmt:
 		SHOW ALL       { $$ = NewShowStmt(0, true, "") }
 	| SHOW set_guc_name { $$ = NewShowStmt(0, false, $2) }
 	| SHOW TIME ZONE   { $$ = NewShowStmt(0, false, "timezone") }
+	/* SHOW TRANSACTION ISOLATION LEVEL — gram.y VariableShowStmt's spelling of
+	   SHOW transaction_isolation. M0095-0004i12. */
+	| SHOW TRANSACTION ISOLATION LEVEL { $$ = NewShowStmt(0, false, "transaction_isolation") }
 
 reset_stmt:
 		RESET ALL      { $$ = NewResetStmt(0, true, "") }

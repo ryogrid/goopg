@@ -559,3 +559,21 @@ sends to the server\.
 - Result: prove of 001\_pgbench\_with\_server\.pl completes, 466/469 \(the rest is i12\)\.
 - Remaining: cycles that mix advisory waits with table, row or transaction lock waits are not seen, because
   those wait in the lmgr lock manager \(ledger\)\.
+
+## 0004i12 — default\_transaction\_isolation \(done 2026\-12\-20\)
+
+- xact\.c StartTransaction sets XactIsoLevel = DefaultXactIsoLevel for every transaction\. goopg began every
+  transaction at READ COMMITTED, so pgbench 001's REPEATABLE READ retry case \(set through PGOPTIONS\) never saw
+  the 40001 it retries on\.
+- sessionDefaultIsolation reads the session's default\_transaction\_isolation; the simple and extended dispatch,
+  COPY, a procedure's COMMIT chain and the post\-block re\-arm all begin at it\. BEGIN ISOLATION LEVEL still replaces
+  the transaction when its level differs\.
+- Snapshot timing: a transaction\-snapshot transaction takes its snapshot at its first statement that needs one,
+  never at BEGIN, SET or SHOW \(pquery\.c PlannedStmtRequiresSnapshot\)\. statementSnapshot returns an unpinned
+  fresh snapshot for such a statement while the RR/SSI snapshot is not yet pinned
+  \(transam\.Manager\.HasTransactionSnapshot\), and pins otherwise\. stmtRequiresSnapshot is that function's
+  exclusion list\.
+- transaction\_isolation is bound to the running transaction \(guc\_tables\.c\): SHOW and current\_setting read it
+  through liveXactSetting, and the simple\-query SHOW fast path routes it to the executor like
+  transaction\_read\_only\. SHOW TRANSACTION ISOLATION LEVEL is gram\.y's alias\.
+- Result: prove of 001\_pgbench\_with\_server\.pl passes 469/469; regress transactions 184→180\.

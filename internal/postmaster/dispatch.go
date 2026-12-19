@@ -186,7 +186,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if connTx != nil {
 			pn = connTx.ProcNum
 		}
-		tx, err = s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted, pn)
+		tx, err = s.cfg.TxnMgr.Begin(sessionDefaultIsolation(sess), pn)
 		if err != nil {
 			return s.writeQueryError(w, errcodes.SystemError, err.Error())
 		}
@@ -242,7 +242,13 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// transaction-scoped TxnLockBackendID.
 		executor.ReleaseTupleLocks(backendID)
 	}()
-	snap, err := s.cfg.TxnMgr.SnapshotFor(tx)
+	// The message's starting snapshot. An RR/SSI transaction pins its
+	// snapshot at its first statement that requires one
+	// (PlannedStmtRequiresSnapshot), not at a BEGIN / SET / SHOW: a BEGIN
+	// under default_transaction_isolation = repeatable read must not freeze
+	// the snapshot. Later statements pin through the stmtTakesSnapshot branch
+	// below. M0095-0004i12.
+	snap, err := s.statementSnapshot(tx, len(stmts) > 0 && stmtRequiresSnapshot(stmts[0]))
 	if err != nil {
 		return s.writeQueryError(w, errcodes.SystemError, err.Error())
 	}
@@ -614,7 +620,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				return cerr
 			}
 			executor.ReleaseAdvisoryTransactionLocks(advisoryReleaseTarget)
-			newTx, berr := s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted, chainPN)
+			newTx, berr := s.cfg.TxnMgr.Begin(sessionDefaultIsolation(sess), chainPN)
 			if berr != nil {
 				return berr
 			}
@@ -1202,7 +1208,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			if connTx != nil {
 				chainPN = connTx.ProcNum
 			}
-			newTx, berr := s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted, chainPN)
+			newTx, berr := s.cfg.TxnMgr.Begin(sessionDefaultIsolation(sess), chainPN)
 			if berr != nil {
 				return s.writeQueryError(w, errcodes.SystemError, berr.Error())
 			}

@@ -727,7 +727,9 @@ func extractCString(buf []byte) (string, error) {
 }
 
 // isTransactionReadOnlyGUCStmt reports a SHOW or SET [SESSION | LOCAL] of
-// transaction_read_only (upper-cased statement text). M0149-0009a.
+// transaction_read_only, or a SHOW of transaction_isolation (upper-cased
+// statement text): both read live transaction state only the executor has.
+// M0149-0009a, M0095-0004i12.
 func isTransactionReadOnlyGUCStmt(upper string) bool {
 	f := strings.Fields(strings.NewReplacer("=", " = ").Replace(upper))
 	if len(f) < 2 {
@@ -735,7 +737,16 @@ func isTransactionReadOnlyGUCStmt(upper string) bool {
 	}
 	switch f[0] {
 	case "SHOW":
-		return strings.Trim(f[1], `"`) == "TRANSACTION_READ_ONLY"
+		// transaction_isolation is the live XactIsoLevel too, also spelled
+		// SHOW TRANSACTION ISOLATION LEVEL (gram.y VariableShowStmt).
+		// M0095-0004i12.
+		switch strings.Trim(f[1], `"`) {
+		case "TRANSACTION_READ_ONLY", "TRANSACTION_ISOLATION":
+			return true
+		case "TRANSACTION":
+			return len(f) >= 4 && f[2] == "ISOLATION" && f[3] == "LEVEL"
+		}
+		return false
 	case "SET":
 		i := 1
 		if f[1] == "SESSION" || f[1] == "LOCAL" {

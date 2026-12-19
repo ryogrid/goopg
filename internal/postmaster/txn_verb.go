@@ -10,6 +10,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/errcodes"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // M0132-S2: the BEGIN/COMMIT/ROLLBACK state machine, extracted verbatim from
@@ -551,4 +552,40 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 	// machine: the caller falls through to BuildFastIterator so
 	// execSavepoint / execRollbackTo / execRelease run properly (M0097-0023).
 	return txnVerbOutcome{}
+}
+
+// sessionDefaultIsolation is the isolation level a new transaction starts at:
+// xact.c StartTransaction sets XactIsoLevel = DefaultXactIsoLevel, the
+// session's default_transaction_isolation, for every transaction -- autocommit
+// statements, explicit blocks before any BEGIN ISOLATION LEVEL, and the
+// transactions a procedure's COMMIT starts. READ UNCOMMITTED runs as READ
+// COMMITTED, as in PG. M0095-0004i12.
+func sessionDefaultIsolation(sess *misc.SessionRegistry) transam.IsolationLevel {
+	if sess == nil {
+		return transam.IsolationReadCommitted
+	}
+	_, eff, ok := sess.Get("default_transaction_isolation")
+	if !ok {
+		return transam.IsolationReadCommitted
+	}
+	lvl, err := transam.ParseIsolationLevel(eff)
+	if err != nil {
+		return transam.IsolationReadCommitted
+	}
+	return lvl
+}
+
+// statementSnapshot returns the snapshot a statement (or simple-query
+// message) starts with. READ COMMITTED takes a fresh one; a REPEATABLE READ /
+// SERIALIZABLE transaction returns its pinned snapshot, pinning it now when
+// the statement takes a snapshot (takesSnapshot). An RR/SSI transaction with
+// no pinned snapshot yet, running a statement that takes none (BEGIN, SET,
+// SHOW), gets an unpinned fresh snapshot, so the transaction snapshot is
+// taken at its first real statement as in PG (GetTransactionSnapshot), not
+// at BEGIN. M0095-0004i12.
+func (s *Server) statementSnapshot(tx transam.Transaction, takesSnapshot bool) (transam.Snapshot, error) {
+	if !takesSnapshot && tx.Isolation != transam.IsolationReadCommitted && !s.cfg.TxnMgr.HasTransactionSnapshot(tx) {
+		return s.cfg.TxnMgr.FreshSnapshot(), nil
+	}
+	return s.cfg.TxnMgr.SnapshotFor(tx)
 }

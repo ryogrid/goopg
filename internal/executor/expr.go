@@ -12380,6 +12380,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					missingOK = missingArg.BoolValue()
 				}
 			}
+			// Transaction-bound GUCs read the live transaction state, as
+			// SHOW does. M0095-0004i12.
+			if v, live := liveXactSetting(ctx, nameArg.StringValue()); live {
+				return NewStringDatum(v), nil
+			}
 			if ctx != nil {
 				getSetting := ctx.GetSettingDisplay
 				if getSetting == nil {

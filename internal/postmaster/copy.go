@@ -264,9 +264,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	// Without connection state the manager picks a slot. M0132-S7, M0146-0205.
 	var tx transam.Transaction
 	if connTx != nil {
-		tx, err = s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted, connTx.ProcNum)
+		tx, err = s.cfg.TxnMgr.Begin(sessionDefaultIsolation(sess), connTx.ProcNum)
 	} else {
-		tx, err = s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
+		tx, err = s.cfg.TxnMgr.Begin(sessionDefaultIsolation(sess))
 	}
 	if err != nil {
 		if err := s.copyQueryError(w, e, errcodes.SystemError, err.Error()); err != nil {

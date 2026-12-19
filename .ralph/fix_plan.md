@@ -2741,7 +2741,12 @@ assert s.count(old)==1
   Parent: M0095-0004i
   - Proof: pgbench 001 \"deadlock with retrying\" makes two clients wait on each other's advisory locks \(0 and 2\); PG raises 40P01 \"deadlock detected\" in one after deadlock\_timeout and pgbench retries it\. goopg waits forever: two psql sessions crossing pg\_advisory\_lock\(1\)/\(2\) were both still blocked after 8 s \(probe 2026\-12\-19\), and prove times out\.
   - Scope: deadlock\.c DeadLockCheck over advisory\-lock waits \(and their interaction with goopg's other lock waits\): after deadlock\_timeout a waiter checks the wait\-for graph and fails with 40P01 and PG's DETAIL lines\.
-- [ ] **M0095-0004i12 — transactions start at default\_transaction\_isolation** \(filed 2026\-12\-19 by M0095\-0004i10\)
+- [x] **M0095-0004i12 — transactions start at default\_transaction\_isolation** \(filed 2026\-12\-19 by M0095\-0004i10; done 2026\-12\-20\)
+  Movement: yes — tap pgbench 001 466/469 → 469/469 \(prove PASS\); regress transactions 184→180; TestSessionDefaultIsolation, TestStmtRequiresSnapshot, TestLiveXactSettingIsolation
+  - Done: every server\-begun transaction \(simple, extended, COPY, procedure COMMIT chain, post\-block re\-arm\) starts at the session's default\_transaction\_isolation \(sessionDefaultIsolation\)\.
+  - Done: an RR/SSI transaction pins its snapshot at its first statement that requires one \(stmtRequiresSnapshot = PlannedStmtRequiresSnapshot\), not at BEGIN / SET / SHOW \(statementSnapshot, transam HasTransactionSnapshot\); probed on both protocols\.
+  - Done: SHOW / current\_setting\('transaction\_isolation'\) report the running transaction's level \(liveXactSetting\), and SHOW TRANSACTION ISOLATION LEVEL parses\.
+  - Checked: isolation suite 73/73 PASS; regress insert\_conflict, portals, prepared\_xacts, triggers, vacuum unchanged \(A/B\)\.
   Kind: impl
   Parent: M0095-0004i
   - Proof: pgbench 001 \"concurrent update with retrying\" \(tap 457\-459\) runs at default\_transaction\_isolation = repeatable read from PGOPTIONS\. goopg: `SET default_transaction_isolation = 'repeatable read'; BEGIN; SHOW transaction_isolation` reads `read committed`, so the second UPDATE succeeds instead of failing with 40001 \(probe 2026\-12\-19; the GUC appears only in the registry files\)\. With an explicit BEGIN ISOLATION LEVEL REPEATABLE READ the 40001 is already raised\.

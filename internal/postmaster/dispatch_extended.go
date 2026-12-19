@@ -54,6 +54,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	cacheFP := sessionPlannerFingerprint(sess)
 	var node optimizer.Node
 	cacheHit := false
+	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
+	// A cache hit is always a planned query or DML. M0095-0004i12.
+	takesSnapshot := true
 	if s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
 		if cached, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
 			node = cached
@@ -111,6 +114,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 			return nil, &extendedQueryError{Code: errcodes.SyntaxError, Message: "extended query may contain only one statement"}
 		}
 		stmt := stmts[0]
+		takesSnapshot = stmtRequiresSnapshot(stmt)
 		// LISTEN / NOTIFY / UNLISTEN are handled at the server layer (the planner
 		// has no node for them). The simple path intercepts them before planning
 		// (dispatch.go:2671); the extended path must too, or they fail at
@@ -194,7 +198,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 		// clobbers whatever is there, producing `mvcc: unknown transaction`
 		// aborts (doc 09 §5 I3). M0132-S7.
 		var err error
-		tx, err = s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted, procNum)
+		tx, err = s.cfg.TxnMgr.Begin(sessionDefaultIsolation(sess), procNum)
 		if err != nil {
 			return nil, &extendedQueryError{Code: errcodes.SystemError, Message: err.Error()}
 		}
@@ -226,7 +230,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 			executor.ReleaseAdvisoryTransactionLocks(advisoryReleaseTarget)
 		}
 	}()
-	snap, err := s.cfg.TxnMgr.SnapshotFor(tx)
+	// An RR/SSI transaction pins its snapshot at its first snapshot-taking
+	// statement, not at BEGIN (see dispatch.go). M0095-0004i12.
+	snap, err := s.statementSnapshot(tx, takesSnapshot)
 	if err != nil {
 		return nil, &extendedQueryError{Code: errcodes.SystemError, Message: err.Error()}
 	}
