@@ -2489,11 +2489,16 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Tests: TestCopyFromDefaultOption \(executor\), DEFAULT rows in the optimizer's COPY option table\.
     - Found nearby \(filed M0150\-0094\): pass\-required copydml fails 3/116 already at c77a8f4c9 — COPY \(DML … RETURNING\) TO STDOUT emits its row after the AFTER\-trigger NOTICE\.
   Movement: yes — tap psql 001\_basic 111/126 → 114/126; regress copy 49→46, copy2 225→193
-- [ ] **M0095-0004c3 — now\(\) - pg\_stat\_activity\.backend\_start** \(filed 2026\-12\-19 by M0095\-0004c\)
+- [x] **M0095-0004c3 — now\(\) - pg\_stat\_activity\.backend\_start** \(filed 2026\-12\-19 by M0095\-0004c\)
   Kind: impl
   Parent: M0095-0004c
   - Proof: the `\watch m=2` step's `select now()-backend_start AS howlong from pg_stat_activity where pid = pg_backend_pid()` \(assertions 83\-84\) fails with `operator - requires numeric operands`; `pg_typeof(backend_start)` fails the same way\. PG: backend\_start is timestamptz and timestamptz \- timestamptz is interval\.
   - Resume: find whether pg\_stat\_activity declares backend\_start with the wrong type or the operator resolution misses timestamptz \- timestamptz for a virtual\-view column\.
+  - 2026\-12\-19 \(done\): three links — \(1\) pg\_stat\_activity's four timestamps were text with RFC 3339 values; now timestamptz rendered in timestamptz\_in form \(initdb/pg\_stat\_activity\_view\.go activityTimestamptz\); \(2\) a timestamptz virtual cell was a string constant — TypedVirtualCell now casts it to timestamptz, so arithmetic works and the session TimeZone applies; \(3\) the analyzer typed now\(\) unknown, so `now() - tscol` failed even for a plain table column — now\(\)/CURRENT\_TIMESTAMP/transaction\_/statement\_/clock\_timestamp\(\) are timestamptz, LOCALTIMESTAMP timestamp, CURRENT\_TIME timetz, LOCALTIME time\.
+    - Transcription fix on the way: Perl's final `$` without /m also matches before a trailing newline \(perlRegexp\); assertion 84 needed it\.
+    - Tests: TestNowIsTimestamptz, TestTypedVirtualCell timestamptz rows\. Regress horology/timestamptz/timestamp/date/interval/stats/misc\_functions/expressions unchanged; sysviews passes\.
+    - Found: pass\-required time and timetz fail at HEAD before this change \(filed M0150\-0095\); other statistics views still keep timestamps as text \(filed M0150\-0096\)\.
+  Movement: yes — tap psql 001\_basic 114/126 → 116/126
 - [ ] **M0095-0004c4 — COPY under the extended protocol \(pipeline\)** \(filed 2026\-12\-19 by M0095\-0004c\)
   Kind: impl
   Parent: M0095-0004c
@@ -20649,6 +20654,18 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0095\-0004c2
   - The pass\-required regress case copydml now fails 3/116 \(measured on HEAD and at c77a8f4c9, so older than this session's commits\): for `copy (insert … returning id) to stdout` with BEFORE and AFTER row triggers, PG prints BEFORE NOTICE, the row, then AFTER NOTICE — the COPY TO DestReceiver sends each row as the RETURNING produces it, and the AFTER ROW trigger fires at the end of the statement\. goopg sends the data row after the AFTER NOTICE \(same for UPDATE and DELETE\)\.
   - Resume: the COPY \(query\) TO STDOUT path — rows are buffered until the DML finishes; stream each row \(CopyData\) before the AFTER\-trigger queue runs, or queue the notices in order\. Bisect the regression first \(the inventory still says pass\)\.
+- [ ] **M0150-0095 — pass\-required regress time and timetz fail** \(filed 2026\-12\-19 by M0095\-0004c3; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004c3
+  - Measured on HEAD 4c02b2f0a and with the c3 change: time 2/207, timetz 12/298 \(inventory says pass\)\. The diffs: the LINE/caret context of the `INSERT … VALUES ('15:36:39 America/New_York')` error is missing and an EXTRACT\(DAY/FORTNIGHT/TIMEZONE FROM TIME …\) error carries one PG does not; timetz's view over `AT LOCAL` / `AT TIME ZONE` deparses as written instead of PG's ruleutils form\.
+  - Resume: bisect first \(the rows were passing\); then the error position of time/timetz input errors and ruleutils' AT LOCAL / AT TIME ZONE deparse\.
+- [ ] **M0150-0096 — statistics views that still carry timestamps as text** \(filed 2026\-12\-19 by M0095\-0004c3; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004c3
+  - pg\_stat\_replication\.backend\_start and the text\-typed timestamp column of the view at initdb/replication\_views\.go:172 \(latest\_end\_time\) are timestamptz in PG; goopg declares text\. pg\_stat\_activity\.xact\_start is NULL for the backend running the query inside an implicit transaction, where PG shows the transaction start\.
+  - Resume: declare timestamptz and render with the same helper as activityTimestamptz \(initdb/pg\_stat\_activity\_view\.go\); set the activity registry's xact start for implicit transactions\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

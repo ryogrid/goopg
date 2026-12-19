@@ -1,9 +1,26 @@
 package initdb
 
 import (
+	"time"
+
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/catalog"
 )
+
+// activityTimestamptz renders a registry timestamp (RFC 3339, UTC) as a
+// timestamptz cell — backend_start, xact_start, query_start and state_change
+// are timestamptz in pg_stat_activity (pg_stat_get_activity), so `now() -
+// backend_start` is an interval. An unset one is SQL NULL. M0095-0004c3.
+func activityTimestamptz(v string) string {
+	if v == "" {
+		return catalog.VirtualNull
+	}
+	t, err := time.Parse(time.RFC3339Nano, v)
+	if err != nil {
+		return catalog.VirtualNull
+	}
+	return t.UTC().Format("2006-01-02 15:04:05.999999-07")
+}
 
 // numericPIDOrNull returns pid unchanged when it is a non-empty decimal
 // integer (regular client backends use monotonic numeric pids), or
@@ -62,10 +79,10 @@ func registerPgStatActivityView(cat *catalog.InMemory, reg *activity.Registry) e
 			{Name: "client_addr", Type: catalog.Type{Name: "text"}},
 			{Name: "client_hostname", Type: catalog.Type{Name: "text"}},
 			{Name: "client_port", Type: catalog.Type{Name: "text"}},
-			{Name: "backend_start", Type: catalog.Type{Name: "text"}},
-			{Name: "xact_start", Type: catalog.Type{Name: "text"}},
-			{Name: "query_start", Type: catalog.Type{Name: "text"}},
-			{Name: "state_change", Type: catalog.Type{Name: "text"}},
+			{Name: "backend_start", Type: catalog.Type{Name: "timestamptz"}},
+			{Name: "xact_start", Type: catalog.Type{Name: "timestamptz"}},
+			{Name: "query_start", Type: catalog.Type{Name: "timestamptz"}},
+			{Name: "state_change", Type: catalog.Type{Name: "timestamptz"}},
 			{Name: "wait_event_type", Type: catalog.Type{Name: "text"}},
 			{Name: "wait_event", Type: catalog.Type{Name: "text"}},
 			{Name: "state", Type: catalog.Type{Name: "text"}},
@@ -93,10 +110,10 @@ func registerPgStatActivityView(cat *catalog.InMemory, reg *activity.Registry) e
 				nullIfEmpty(b.ClientAddr),
 				"", // client_hostname: always NULL
 				nullIfEmpty(b.ClientPort),
-				b.BackendStart,
-				nullIfEmpty(b.XactStart),
-				nullIfEmpty(b.QueryStart),
-				nullIfEmpty(b.StateChange),
+				activityTimestamptz(b.BackendStart),
+				activityTimestamptz(b.XactStart),
+				activityTimestamptz(b.QueryStart),
+				activityTimestamptz(b.StateChange),
 				nullIfEmpty(b.WaitEventType),
 				nullIfEmpty(b.WaitEvent),
 				nullIfEmpty(b.State),

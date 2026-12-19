@@ -6171,6 +6171,17 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 			return &NullConst{pos: pos}
 		}
 		return &StringConst{pos: pos, Value: value}
+	case "timestamptz", "timestamp with time zone":
+		// A timestamptz catalog/statistics column (pg_stat_activity.backend_start,
+		// stats_reset, …) is a timestamptz value, not text: `now() -
+		// backend_start` is an interval and the output follows the session's
+		// TimeZone. The cell is timestamptz_in's input text, so the value is
+		// that text cast to timestamptz. An empty cell is SQL NULL.
+		// M0095-0004c3.
+		if value == "" {
+			return &NullConst{pos: pos}
+		}
+		return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: value}, TargetType: "timestamptz", SourceType: "text"}
 	case "pg_node_tree":
 		// Decompiled-expression catalog columns (relpartbound, pg_attrdef.adbin,
 		// pg_constraint.conbin, pg_index.indexprs/indpred, …). PostgreSQL stores

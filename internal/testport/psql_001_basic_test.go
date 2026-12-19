@@ -68,11 +68,11 @@ func TestPort_Psql001BasicWire(t *testing.T) {
 	}
 	like := func(got, re, name string) {
 		t.Helper()
-		ok(regexp.MustCompile(re).MatchString(got), name, fmt.Sprintf("%q !~ /%s/", got, re))
+		ok(perlRegexp(re).MatchString(got), name, fmt.Sprintf("%q !~ /%s/", got, re))
 	}
 	unlike := func(got, re, name string) {
 		t.Helper()
-		ok(!regexp.MustCompile(re).MatchString(got), name, fmt.Sprintf("%q =~ /%s/", got, re))
+		ok(!perlRegexp(re).MatchString(got), name, fmt.Sprintf("%q =~ /%s/", got, re))
 	}
 
 	var env []string
@@ -355,4 +355,14 @@ func TestPort_Psql001BasicWire(t *testing.T) {
 
 	psqlFailsLike("\\restrict test\n\\! should_fail",
 		`backslash commands are restricted; only \\unrestrict is allowed`, "meta-command in restrict mode fails", "")
+}
+
+// perlRegexp compiles a .pl pattern with Perl's meaning of a final `$`:
+// without /m, `$` also matches before a newline that ends the string
+// (`qr/^123$/` matches "123\n"), where Go's `$` matches only at the end.
+func perlRegexp(re string) *regexp.Regexp {
+	if !strings.HasPrefix(re, "(?m)") && strings.HasSuffix(re, "$") && !strings.HasSuffix(re, `\$`) {
+		re = strings.TrimSuffix(re, "$") + `\n?\z`
+	}
+	return regexp.MustCompile(re)
 }

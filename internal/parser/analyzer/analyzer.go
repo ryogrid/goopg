@@ -1864,6 +1864,30 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				return catalog.Type{Name: "date"}, nil
 			}
 			return catalog.Type{Name: "unknown"}, nil
+		case "now", "transaction_timestamp", "statement_timestamp", "clock_timestamp", "current_timestamp":
+			// pg_proc: these return timestamptz (CURRENT_TIMESTAMP [(n)] is the
+			// SQLValueFunction of the same type). Typed `unknown`, `now() -
+			// tscol` fell into the numeric-operand check (psql 001_basic's
+			// `now() - backend_start`). M0095-0004c3.
+			if len(x.Args) <= 1 && (x.Name.Schema == "" || strings.EqualFold(x.Name.Schema, "pg_catalog")) {
+				return catalog.Type{Name: "timestamptz"}, nil
+			}
+			return catalog.Type{Name: "unknown"}, nil
+		case "localtimestamp":
+			if len(x.Args) <= 1 && x.Name.Schema == "" {
+				return catalog.Type{Name: "timestamp"}, nil
+			}
+			return catalog.Type{Name: "unknown"}, nil
+		case "current_time":
+			if len(x.Args) <= 1 && x.Name.Schema == "" {
+				return catalog.Type{Name: "timetz"}, nil
+			}
+			return catalog.Type{Name: "unknown"}, nil
+		case "localtime":
+			if len(x.Args) <= 1 && x.Name.Schema == "" {
+				return catalog.Type{Name: "time"}, nil
+			}
+			return catalog.Type{Name: "unknown"}, nil
 		default:
 			return catalog.Type{Name: "unknown"}, nil
 		}

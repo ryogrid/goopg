@@ -1,4 +1,4 @@
-# 0095\-0004b1–b6, c1–c2 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
+# 0095\-0004b1–b6, c1–c3 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
 
 Status: done \(2026\-12\-19\)\.
 
@@ -164,3 +164,19 @@ PostgreSQL 16 added the DEFAULT option: a COPY FROM field equal to the marker ta
   with PG's detail\.
 - Tests: `TestCopyFromDefaultOption`, the DEFAULT rows of `TestValidateCopyOptions`\. Regress: copy 49→46, copy2
   225→193 mismatch lines\.
+
+## 0004c3 — now\(\) \- pg\_stat\_activity\.backend\_start \(done 2026\-12\-19\)
+
+Three defects stood between psql 001\_basic's `select now()-backend_start … from pg_stat_activity` and an interval:
+
+- pg\_stat\_activity declared backend\_start, xact\_start, query\_start and state\_change as text holding RFC 3339 strings;
+  they are timestamptz \(pg\_stat\_get\_activity\)\. The view now declares timestamptz and renders the registry's value in
+  timestamptz\_in's form \(`activityTimestamptz`\), NULL when unset\.
+- A virtual\-table cell of a timestamptz column was a string constant, so it neither did arithmetic nor followed the
+  session TimeZone\. `TypedVirtualCell` now makes it its text cast to timestamptz \(every virtual view's timestamptz
+  columns gain this — stats\_reset, the subscription statistics\)\.
+- The analyzer typed now\(\) as unknown, so `now() - tscol` failed the numeric\-operand check even for a plain table
+  column\. now\(\), CURRENT\_TIMESTAMP, transaction\_timestamp\(\), statement\_timestamp\(\) and clock\_timestamp\(\) are
+  timestamptz, LOCALTIMESTAMP timestamp, CURRENT\_TIME timetz and LOCALTIME time, as in pg\_proc\.
+- Tests: `TestNowIsTimestamptz`, timestamptz rows of `TestTypedVirtualCell`\. Regress date/time and statistics cases
+  unchanged\.
