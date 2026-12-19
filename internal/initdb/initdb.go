@@ -47,7 +47,17 @@ import (
 // pg_control convention: a random uint64 generated at initdb time that
 // uniquely identifies the cluster. M0101-0001. Since M0131-S2 this is a
 // SECONDARY copy — pg_control's system_identifier is authoritative.
-const systemIdentifierFile = "global/system_identifier"
+//
+// It lives at the top of the data directory, not under global/: PG's
+// pg_checksums (and basebackup's checksum verification) treat every file
+// under global/, base/ and the tablespaces as relation pages except a fixed
+// list, so a goopg-private file there fails `pg_checksums --enable` with
+// "could not read block 0". M0095-0004l1.
+const systemIdentifierFile = "goopg_system_identifier"
+
+// legacySystemIdentifierFile is where clusters created before M0095-0004l1
+// keep the flat file; it is still read when the new one is absent.
+const legacySystemIdentifierFile = "global/system_identifier"
 
 // LoadOrCreateSystemID resolves the cluster system identifier, with
 // pg_control as the authoritative source. Resolution order (M0131-S2,
@@ -57,7 +67,7 @@ const systemIdentifierFile = "global/system_identifier"
 //     This is what upstream assigns once at BootStrapXLOG
 //     (postgres/src/backend/access/transam/xlog.c:5099-5101) and the only
 //     copy PG itself keeps.
-//  2. the goopg-private global/system_identifier flat file — fallback when
+//  2. the goopg-private goopg_system_identifier (formerly global/system_identifier) flat file — fallback when
 //     pg_control is absent or fails its CRC check (a fresh `goopg init`
 //     still in progress, or a cluster from an older goopg).
 //  3. a freshly generated random uint64 — a genuinely new cluster.
@@ -83,7 +93,7 @@ func LoadOrCreateSystemID(dataDir string) (uint64, error) {
 	if cd, ctrlErr := control.ReadControlFile(dataDir); ctrlErr == nil && cd != nil && cd.SystemIdentifier != 0 {
 		if flatErr != nil || flatID != cd.SystemIdentifier {
 			if flatErr == nil {
-				log.Printf("goopg: WARNING: global/system_identifier (%d) disagrees with pg_control (%d); pg_control wins",
+				log.Printf("goopg: WARNING: goopg_system_identifier (%d) disagrees with pg_control (%d); pg_control wins",
 					flatID, cd.SystemIdentifier)
 			}
 			if err := writeSystemIDFile(path, cd.SystemIdentifier); err != nil {
@@ -113,10 +123,13 @@ func LoadOrCreateSystemID(dataDir string) (uint64, error) {
 	return id, nil
 }
 
-// readSystemIDFile reads the goopg-private global/system_identifier flat
+// readSystemIDFile reads the goopg-private goopg_system_identifier (formerly global/system_identifier) flat
 // file. Returns a wrapped os.ErrNotExist when the file is absent.
 func readSystemIDFile(dataDir string) (uint64, error) {
 	data, err := os.ReadFile(filepath.Join(dataDir, systemIdentifierFile))
+	if errors.Is(err, os.ErrNotExist) {
+		data, err = os.ReadFile(filepath.Join(dataDir, legacySystemIdentifierFile))
+	}
 	if err != nil {
 		return 0, fmt.Errorf("goopg: read system_identifier: %w", err)
 	}
@@ -201,10 +214,27 @@ func SampleFiles() []FileSpec {
 
 // goopgFeaturesFile is the goopg-private per-cluster capability marker: one
 // capability name per line, written by the initdb that created the cluster.
-// PostgreSQL ignores unknown files under global/. A cluster created before a
-// capability existed has no line for it, and open leaves the capability off
-// (catalog.NullKeyedIndexEntries is the first one).
-const goopgFeaturesFile = "global/pg_goopg_features"
+// A cluster created before a capability existed has no line for it, and open
+// leaves the capability off (catalog.NullKeyedIndexEntries is the first one).
+// It sits at the top of the data directory: under global/ PG's pg_checksums
+// reads it as a relation file and fails. M0095-0004l1.
+const goopgFeaturesFile = "goopg_features"
+
+// legacyGoopgFeaturesFile is the marker's location in clusters created before
+// M0095-0004l1. readGoopgFeatures falls back to it, so an older cluster keeps
+// its capabilities; addGoopgFeature then writes the merged set to the new
+// path.
+const legacyGoopgFeaturesFile = "global/pg_goopg_features"
+
+// goopgFeaturesRaw returns the marker file's contents, from the new location
+// or else the legacy one.
+func goopgFeaturesRaw(dataDir string) ([]byte, error) {
+	raw, err := os.ReadFile(filepath.Join(dataDir, goopgFeaturesFile))
+	if os.IsNotExist(err) {
+		raw, err = os.ReadFile(filepath.Join(dataDir, legacyGoopgFeaturesFile))
+	}
+	return raw, err
+}
 
 func defaultGoopgFeatures() []byte {
 	return []byte(catalog.NullKeyedIndexEntriesFeature + "\n" + storage.HeapLinePointerLifecycleFeature + "\n" +
@@ -229,7 +259,7 @@ const clogCompleteHistoryFeature = "clog-complete-history"
 // or none when the file is absent (a cluster older than the marker).
 func readGoopgFeatures(dataDir string) map[string]bool {
 	out := map[string]bool{}
-	raw, err := os.ReadFile(filepath.Join(dataDir, goopgFeaturesFile))
+	raw, err := goopgFeaturesRaw(dataDir)
 	if err != nil {
 		return out
 	}
@@ -251,7 +281,7 @@ func addGoopgFeature(dataDir, name string) error {
 		return nil
 	}
 	path := filepath.Join(dataDir, goopgFeaturesFile)
-	raw, err := os.ReadFile(path)
+	raw, err := goopgFeaturesRaw(dataDir)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}

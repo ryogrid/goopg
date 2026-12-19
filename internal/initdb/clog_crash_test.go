@@ -114,7 +114,7 @@ func TestCommittedTableSurvivesCrashRestart(t *testing.T) {
 // it stamped every xid below NextXID Committed and the crashed CREATE TABLE
 // came back. PostgreSQL treats every xid below nextXid that never committed
 // as aborted. A cluster this binary initialised says so in
-// global/pg_goopg_features, and Open runs the crash-recovery sweep instead.
+// goopg_features (formerly global/pg_goopg_features), and Open runs the crash-recovery sweep instead.
 func TestCrashBeforeFirstCommitTableNotVisible(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	if err := Init(Options{DataDir: dir}); err != nil {

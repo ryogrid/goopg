@@ -282,7 +282,7 @@ func TestStandbyApplyLSNFuncUsesReplayer(t *testing.T) {
 // TestStandbyControllerPromoteWritesTimelineHistory exercises the
 // M0102-0003 promote path: after a successful promote, the data dir
 // must contain `pg_wal/00000002.history` (one entry referencing the
-// previous TLI=1) and `global/timeline_id` must hold the bumped
+// previous TLI=1) and `goopg_timeline_id` must hold the bumped
 // value (2). A heterogeneous PG standby reattaching after this point
 // resolves the timeline boundary by fetching the .history via
 // TIMELINE_HISTORY 2.
@@ -322,7 +322,7 @@ func TestStandbyControllerPromoteWritesTimelineHistory(t *testing.T) {
 		t.Errorf("history file content does not start with TLI=1 line: %q", body)
 	}
 
-	tliBytes, err := os.ReadFile(filepath.Join(dataDir, "global", "timeline_id"))
+	tliBytes, err := os.ReadFile(filepath.Join(dataDir, "goopg_timeline_id"))
 	if err != nil {
 		t.Fatalf("read timeline_id: %v", err)
 	}
@@ -376,7 +376,7 @@ func TestStandbyControllerPromoteSkipsKnownTimelines(t *testing.T) {
 	if !bytes.HasPrefix(body, []byte("1\t")) {
 		t.Errorf("timeline 4 history = %q, want it to fork from timeline 1", body)
 	}
-	tliBytes, err := os.ReadFile(filepath.Join(dataDir, "global", "timeline_id"))
+	tliBytes, err := os.ReadFile(filepath.Join(dataDir, "goopg_timeline_id"))
 	if err != nil {
 		t.Fatal(err)
 	}

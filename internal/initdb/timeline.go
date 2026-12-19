@@ -28,8 +28,15 @@ import (
 )
 
 // timelineIDFile is the on-disk path (relative to DataDir) where the
-// current TLI is stored (secondary copy; pg_control is authoritative).
-const timelineIDFile = "global/timeline_id"
+// current TLI is stored (secondary copy; pg_control is authoritative). It
+// sits at the top of the data directory: under global/ PG's pg_checksums
+// reads every non-listed file as relation pages and fails ("could not read
+// block 0 in file .../global/timeline_id"). M0095-0004l1.
+const timelineIDFile = "goopg_timeline_id"
+
+// legacyTimelineIDFile is the flat file's location in clusters created
+// before M0095-0004l1; it is read when the new one is absent.
+const legacyTimelineIDFile = "global/timeline_id"
 
 // BootstrapTimeLineID is the TLI of a freshly-initialised cluster.
 const BootstrapTimeLineID uint32 = 1
@@ -71,8 +78,10 @@ func LoadOrCreateTimelineID(dataDir string) (uint32, error) {
 // readTimelineIDFile reads the global/timeline_id flat file. Returns
 // (0, os.ErrNotExist) when the file is absent.
 func readTimelineIDFile(dataDir string) (uint32, error) {
-	path := filepath.Join(dataDir, timelineIDFile)
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Join(dataDir, timelineIDFile))
+	if os.IsNotExist(err) {
+		data, err = os.ReadFile(filepath.Join(dataDir, legacyTimelineIDFile))
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -83,7 +92,7 @@ func readTimelineIDFile(dataDir string) (uint32, error) {
 }
 
 // WriteTimelineID atomically persists tli to
-// `<dataDir>/global/timeline_id` via write-tmp + rename. The parent
+// `<dataDir>/goopg_timeline_id` via write-tmp + rename. The parent
 // directory must exist (initdb creates `global/` during cluster
 // bootstrap; subsequent callers from Open / Promote can rely on it).
 func WriteTimelineID(dataDir string, tli uint32) error {

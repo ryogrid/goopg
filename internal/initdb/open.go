@@ -377,7 +377,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 	abs, err := filepath.Abs(opts.DataDir)
 	if err == nil {
-		// Cluster capabilities (global/pg_goopg_features): set before any
+		// Cluster capabilities (goopg_features (formerly global/pg_goopg_features)): set before any
 		// index is read or written.
 		features := readGoopgFeatures(abs)
 		catalog.SetNullKeyedIndexEntries(features[catalog.NullKeyedIndexEntriesFeature])
@@ -2524,7 +2524,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// forks (FlushCLOGFn below). It stays empty, and a save writes nothing,
 	// until the forks are loaded after replay.
 	// vmLogging is set once the map's WAL hook is installed; vmCapability
-	// once global/pg_goopg_features says the map is WAL-logged. The
+	// once goopg_features (formerly global/pg_goopg_features) says the map is WAL-logged. The
 	// capability is recorded by the first checkpoint that saves the forks
 	// with logging on: from then the forks on disk are checksummed and
 	// current as of a redo pointer, which a crash start needs before it may

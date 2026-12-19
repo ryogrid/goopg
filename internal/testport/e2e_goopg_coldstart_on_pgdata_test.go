@@ -306,16 +306,16 @@ func assertPGWALSegmentNamesAlreadyNormal(t *testing.T, dataDir string) {
 }
 
 // readGoopgSystemIDFile reads the 8-byte little-endian
-// global/system_identifier flat file goopg writes from the resolved cluster
+// goopg_system_identifier flat file goopg writes from the resolved cluster
 // identity (internal/initdb/initdb.go, LoadOrCreateSystemID).
 func readGoopgSystemIDFile(t *testing.T, dataDir string) uint64 {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(dataDir, "global", "system_identifier"))
+	data, err := os.ReadFile(filepath.Join(dataDir, "goopg_system_identifier"))
 	if err != nil {
-		t.Fatalf("read global/system_identifier: %v", err)
+		t.Fatalf("read goopg_system_identifier: %v", err)
 	}
 	if len(data) != 8 {
-		t.Fatalf("global/system_identifier: length %d, want 8", len(data))
+		t.Fatalf("goopg_system_identifier: length %d, want 8", len(data))
 	}
 	return binary.LittleEndian.Uint64(data)
 }

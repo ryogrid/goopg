@@ -623,3 +623,16 @@ sends to the server\.
   environment scrub \(LANGUAGE and the PG\* variables removed\), for the remaining ports\.
 - with\_icu follows the build under test: goopg is a no\-ICU build, so the 44\-assertion branch runs; the ICU
   branch is M0150\-0105\.
+
+## 0004l1 — no goopg\-private files under global/ \(done 2026\-12\-20\)
+
+- PG's pg\_checksums \(and basebackup's checksum verification\) reads every regular file under global/,
+  base/<db>/ and the tablespaces as relation pages, except pg\_control, pg\_filenode\.map, pg\_internal\.init\*
+  and PG\_VERSION\. goopg kept three private flat files in global/ — system\_identifier, pg\_goopg\_features and
+  timeline\_id — so pg\_checksums failed with \"could not read block 0\" on any goopg cluster\.
+- They now live at the top of the data directory as goopg\_system\_identifier, goopg\_features and
+  goopg\_timeline\_id\. Reads fall back to the old global/ paths, so a cluster created by an older goopg keeps its
+  identity, capabilities and timeline; writes go to the new paths only, and the old files are left in place\.
+- TestInitLeavesOnlyRelationFilesForPgChecksums pins the layout: after init, global/ and base/<db>/ hold only
+  relation files and pg\_checksums' skip list\.
+- Result: prove of pg\_checksums/t/002\_actions\.pl 37/66 → 65/66; the last is l2 \(data\_checksums from pg\_control\)\.

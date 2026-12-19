@@ -8,7 +8,7 @@ import "sync/atomic"
 // used to skip NULL-keyed rows, so an index built before the capability
 // existed lacks those entries, and nothing durable records which indexes
 // have them. The unit is therefore the cluster: initdb of a NULL-storing
-// binary writes the marker file global/pg_goopg_features naming the
+// binary writes the marker file goopg_features (formerly global/pg_goopg_features) naming the
 // capability, and open sets this flag from it. Older clusters (no marker)
 // keep the flag off: writers keep skipping and the planner keeps refusing
 // scans that would need the entries. Design:

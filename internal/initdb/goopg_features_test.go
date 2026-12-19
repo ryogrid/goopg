@@ -10,7 +10,7 @@ import (
 )
 
 // TestGoopgFeaturesMarker: initdb writes the cluster capability marker
-// (global/pg_goopg_features) naming null_keyed_index_entries and
+// (goopg_features (formerly global/pg_goopg_features)) naming null_keyed_index_entries and
 // heap_lp_lifecycle (M0145-0008v), and a cluster without the file — one
 // created before the capabilities existed — reads as having none, so open
 // leaves both off.

@@ -184,7 +184,7 @@ func reRandomizeSysID(dataDir string) error {
 		return fmt.Errorf("re-identify: generate sysid: %w", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(dataDir, "global", "system_identifier"), buf[:], 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "goopg_system_identifier"), buf[:], 0o600); err != nil {
 		return fmt.Errorf("re-identify: system_identifier: %w", err)
 	}
 
