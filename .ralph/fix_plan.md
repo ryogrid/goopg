@@ -2693,7 +2693,9 @@ assert s.count(old)==1
   Kind: impl
   Parent: M0095-0004i5
   Movement: yes — regress create\_index 617→613, transactions 186→184 \(inventory re\-measured\); tap pgbench 001 pipeline assertions 0/4 → 4/4 \(probe: SET LOCAL 2nd no warning, REINDEX CONCURRENTLY / VACUUM 2nd fail, LOCK 2nd succeeds; the first\-command cases unchanged\); TestSessionPipelining, TestPreventInTransactionBlock
-- [ ] **M0095-0004i6 — executing a prepared statement that no longer exists** \(filed 2026\-12\-19 by M0095\-0004i\)
+- [x] **M0095-0004i6 — executing a prepared statement that no longer exists** \(filed 2026\-12\-19 by M0095\-0004i; done 2026\-12\-19\)
+  Movement: yes — tap pgbench 001 "sql syntax error" stderr assertion 0/1 → 1/1 \(probe: "ERROR:  syntax error at or near \";\"" at Parse, then "prepared statement \"P\_0\" does not exist"\); TestParseReportsSyntaxErrors
+  - Cause: goopg's Parse ignored a parser failure, so the statement was stored and failed later at Execute\. Parse now reports the syntax error for statements that begin like a query or DML\.
   Kind: impl
   Parent: M0095-0004i
   - Proof: "pgbench script error: sql syntax error" expects stderr /prepared statement .\* does not exist/; goopg reports a different message \(1 assertion\)\.

@@ -205,7 +205,33 @@ func (s *Server) analyzeAtParse(query string, sess *misc.SessionRegistry, dbName
 		}
 	}
 	stmts, err := parser.Parse(query)
-	if err != nil || len(stmts) != 1 {
+	if err != nil {
+		// exec_parse_message's raw_parser: a syntax error fails the Parse, and
+		// the statement is not stored, so a later Bind/Execute of it reports
+		// "prepared statement ... does not exist". Only for statements that
+		// begin like a query or DML: goopg handles some other statements
+		// (CREATE/DROP DATABASE and ROLE, compatibility no-ops) by string
+		// match before its grammar, and those must still reach Execute.
+		// M0095-0004i6.
+		switch leadingKeyword(query) {
+		case "SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "VALUES", "TABLE", "MERGE":
+			msg, extra := syntaxErrorMsg(err)
+			em := &extendedMessageError{Code: syntaxErrorCode(err), Message: msg, Routine: "postmaster.handleParseFrame"}
+			for _, f := range extra {
+				switch f.Code {
+				case libpq.FieldPosition:
+					if p, _ := strconv.Atoi(f.Value); p > 0 {
+						em.Position = p
+					}
+				case libpq.FieldHint:
+					em.Hint = f.Value
+				}
+			}
+			return em
+		}
+		return nil
+	}
+	if len(stmts) != 1 {
 		return nil
 	}
 	switch stmts[0].(type) {

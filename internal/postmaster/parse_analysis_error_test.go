@@ -48,3 +48,34 @@ func TestParseReportsAnalysisErrors(t *testing.T) {
 		t.Fatalf("good statement: tag %q err %q", tag, e)
 	}
 }
+
+// TestParseReportsSyntaxErrors: exec_parse_message's raw_parser fails a Parse
+// whose query does not parse, so the statement is never stored and a later
+// Bind reports 26000 "prepared statement ... does not exist" (pgbench 001
+// "sql syntax error"). M0095-0004i6.
+func TestParseReportsSyntaxErrors(t *testing.T) {
+	addr, _, stop := startCopyExecServer(t)
+	defer stop()
+	conn := dialAndCompleteDB(t, addr, "postgres")
+	defer conn.Close()
+
+	writeFrontendFrame(t, conn, libpq.MsgParse, parsePayload("P_0", "SELECT 1 + ;", nil))
+	writeFrontendFrame(t, conn, libpq.MsgSync, nil)
+	var errPayload string
+	for _, f := range readUntilReady(t, conn) {
+		if f.Type == libpq.MsgParseComplete {
+			t.Fatalf("ParseComplete for a statement that does not parse")
+		}
+		if f.Type == libpq.MsgErrorResponse {
+			errPayload = string(f.Payload)
+		}
+	}
+	if !strings.Contains(errPayload, "C42601") || !strings.Contains(errPayload, "syntax error") {
+		t.Fatalf("ErrorResponse %q, want a 42601 syntax error", errPayload)
+	}
+	writeFrontendFrame(t, conn, libpq.MsgBind, bindPayload("", "P_0", nil, nil, nil))
+	writeFrontendFrame(t, conn, libpq.MsgSync, nil)
+	if _, e := commandCompleteTag(t, readUntilReady(t, conn)); !strings.Contains(e, "26000") || !strings.Contains(e, `prepared statement "P_0" does not exist`) {
+		t.Fatalf("Bind to the failed statement: %q", e)
+	}
+}

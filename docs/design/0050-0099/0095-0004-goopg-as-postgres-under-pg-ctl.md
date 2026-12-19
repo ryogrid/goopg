@@ -480,3 +480,14 @@ sends to the server\.
   before, even inside BEGIN\.
 - Result: regress create\_index 617→613 and transactions 186→184; pgbench 001's four pipeline assertions pass\.
 - Remaining: the statements still commit one by one \(i5b\)\.
+
+## 0004i6 — Parse reports syntax errors \(done 2026\-12\-19\)
+
+- exec\_parse\_message runs raw\_parser, so a query that does not parse fails at Parse, and the statement is
+  never stored\. pgbench \-M prepared therefore reports the syntax error and then 'prepared statement "P\_0" does not
+  exist' for its Bind\. goopg's analyzeAtParse ignored a parser failure, stored the statement, and failed only at
+  Execute\.
+- analyzeAtParse now returns the syntax error \(syntaxErrorMsg / syntaxErrorCode, with position and hint, as
+  Execute does\) when the query begins like a query or DML \(SELECT, INSERT, UPDATE, DELETE, WITH, VALUES, TABLE,
+  MERGE\)\. Statements goopg handles by string match before its grammar \(CREATE/DROP DATABASE and ROLE,
+  compatibility no\-ops\) still go on to Execute\.
