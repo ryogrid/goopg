@@ -2240,6 +2240,10 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// (defers run LIFO) so the xact-scoped release there is a harmless no-op.
 	// M0118-0003.
 	defer executor.ReleaseAllAdvisoryLocks(sess)
+	// pg_locks reports advisory holders and waiters with this backend's pid
+	// (pg_lock_status). M0095-0004i9.
+	executor.RegisterAdvisorySessionPID(sess, pid)
+	defer executor.UnregisterAdvisorySessionPID(sess)
 	// On connection teardown, drop this session's temporary objects (temp tables,
 	// their implicit composite rowtypes, the non-temp routines that depend on
 	// those rowtypes, and finally the temp namespace itself). PostgreSQL performs

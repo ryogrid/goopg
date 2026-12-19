@@ -523,3 +523,15 @@ sends to the server\.
 - Result: regress plpgsql 1223→1202 \(unreserved\_test and a `(43,foo)` composite case\); the pgbench DO blocks run\.
 - Remaining: text substitution still differs from PG's ColumnRef hook in other positions \(see the ledger\); the
   retry case waits on pg\_locks advisory waiters \(i9\)\.
+
+## 0004i9 — advisory lock waiters in pg\_locks \(done 2026\-12\-19\)
+
+- pgbench 001's retry scripts loop on pg\_locks until the other client waits on an advisory lock \(granted = f\)\.
+  goopg's advisory rows listed only holders, with pid 0, so the loop never ended\.
+- advisoryManager\.PgLockRows now emits, as pg\_lock\_status does from each LOCK's holders and waitProcs, one
+  granted row per holder and one granted = f row per waiter\. A waiter records its requested mode and key form\.
+- pid: the server registers each connection's advisory identity \(the session registry advisory locks are keyed
+  on\) with its backend pid \(RegisterAdvisorySessionPID\), so the rows join pg\_stat\_activity; unregistered
+  identities \(unit tests\) still report 0\.
+- Result: the serialization retry case runs to completion; its remaining assertions need i10 \(PGOPTIONS escapes\),
+  and the deadlock case needs advisory deadlock detection \(i11\)\.

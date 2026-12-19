@@ -44,8 +44,10 @@ func int4ToKey(classid, objid int32) advisoryKey {
 
 // advisoryWaiter is one goroutine blocked waiting for a specific key.
 type advisoryWaiter struct {
-	sess  uintptr
-	ready chan struct{} // closed by release() to wake this waiter
+	sess   uintptr
+	ready  chan struct{} // closed by release() to wake this waiter
+	shared bool          // requested mode, for the waiter's pg_locks row
+	twoArg bool          // key form, for the waiter's pg_locks objsubid
 }
 
 type advisoryHold struct {
@@ -218,7 +220,7 @@ func (m *advisoryManager) acquire(ctx context.Context, key advisoryKey, sess uin
 	}
 
 	// Lock is held by another session — register a waiter and block.
-	w := &advisoryWaiter{sess: sess, ready: make(chan struct{})}
+	w := &advisoryWaiter{sess: sess, ready: make(chan struct{}), shared: shared, twoArg: twoArg}
 	m.waiters[key] = append(m.waiters[key], w)
 	m.mu.Unlock()
 
@@ -396,41 +398,92 @@ func (m *advisoryManager) PgLockRows() [][]string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if len(m.held) == 0 {
+	if len(m.held) == 0 && len(m.waiters) == 0 {
 		return nil
 	}
 	rows := make([][]string, 0, len(m.held))
-	for key, hold := range m.held {
+	// One row per holder and one per waiter (granted = f), as
+	// pg_lock_status reports both the granted holders and the waitProcs of
+	// each LOCK. Rows carry the session's backend pid so pg_locks joins
+	// pg_stat_activity. M0095-0004i9.
+	row := func(key advisoryKey, twoArg, shared bool, sess uintptr, granted string) []string {
 		classid := fmt.Sprintf("%d", key.hi)
 		objid := fmt.Sprintf("%d", key.lo)
 		subid := "1"
-		if hold.twoArg {
+		if twoArg {
 			subid = "2"
 		}
 		mode := "ExclusiveLock"
-		if hold.shared {
+		if shared {
 			mode = "ShareLock"
 		}
-		rows = append(rows, []string{
-			"advisory", // locktype
+		return []string{
+			"advisory",                               // locktype
 			fmt.Sprintf("%d", catalog.PostgresDBOid), // database (postgres, M0149-0001a1 S2)
-			"",         // relation
-			"",         // page
-			"",         // tuple
-			"",         // virtualxid
-			"",         // transactionid
-			classid,    // classid
-			objid,      // objid
-			subid,      // objsubid
-			"",         // virtualtransaction
-			"0",        // pid
-			mode,       // mode
-			"t",        // granted
-			"f",        // fastpath
-			"",         // waitstart
-		})
+			"",                                       // relation
+			"",                                       // page
+			"",                                       // tuple
+			"",                                       // virtualxid
+			"",                                       // transactionid
+			classid,                                  // classid
+			objid,                                    // objid
+			subid,                                    // objsubid
+			"",                                       // virtualtransaction
+			advisorySessionPID(sess),                 // pid
+			mode,                                     // mode
+			granted,                                  // granted
+			"f",                                      // fastpath
+			"",                                       // waitstart
+		}
+	}
+	for key, hold := range m.held {
+		rows = append(rows, row(key, hold.twoArg, hold.shared, hold.owner, "t"))
+	}
+	for key, list := range m.waiters {
+		for _, w := range list {
+			rows = append(rows, row(key, w.twoArg, w.shared, w.sess, "f"))
+		}
 	}
 	return rows
+}
+
+// advisorySessionPIDs maps a connection's advisory identity (the pointer
+// advisorySessionIDFromContext returns) to its backend pid string.
+var (
+	advisorySessionPIDMu sync.RWMutex
+	advisorySessionPIDs  = map[uintptr]string{}
+)
+
+// RegisterAdvisorySessionPID records the backend pid of the connection whose
+// advisory identity is identity, so its advisory locks show that pid in
+// pg_locks. Called once per connection; UnregisterAdvisorySessionPID drops it.
+func RegisterAdvisorySessionPID(identity any, pid uint32) {
+	if id := advisoryPointerID(identity); id != 0 {
+		advisorySessionPIDMu.Lock()
+		advisorySessionPIDs[id] = fmt.Sprintf("%d", pid)
+		advisorySessionPIDMu.Unlock()
+	}
+}
+
+// UnregisterAdvisorySessionPID drops the mapping at connection teardown.
+func UnregisterAdvisorySessionPID(identity any) {
+	if id := advisoryPointerID(identity); id != 0 {
+		advisorySessionPIDMu.Lock()
+		delete(advisorySessionPIDs, id)
+		advisorySessionPIDMu.Unlock()
+	}
+}
+
+// advisorySessionPID returns the registered pid, or "0" for an identity with
+// no connection (unit tests, internal sessions).
+func advisorySessionPID(sess uintptr) string {
+	advisorySessionPIDMu.RLock()
+	pid, ok := advisorySessionPIDs[sess]
+	advisorySessionPIDMu.RUnlock()
+	if !ok {
+		return "0"
+	}
+	return pid
 }
 
 // init registers the advisory lock row provider with the catalog package so

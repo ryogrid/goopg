@@ -2717,11 +2717,24 @@ assert s.count(old)==1
   Parent: M0095-0004i
   - Proof: the \.pl's serialization and deadlock retry scripts \(10 assertions\) run a DO block declaring `exists boolean;`; goopg: "invalid PL/pgSQL DO body: plpgsql: syntax error … expected variable name in DECLARE section"\. PG accepts it: pl\_gram\.y decl\_varname takes any identifier or unreserved PL/pgSQL keyword, and EXISTS is not a PL/pgSQL keyword at all\.
   - Scope: the PL/pgSQL declaration parser accepts identifiers that are SQL keywords \(and PL/pgSQL unreserved keywords\) as variable names, and statements using them \(`exists := …`, `INTO STRICT exists`, `IF NOT exists`\) resolve to the variable\. Then re\-run the two retry cases: the serialization failure and deadlock retries may show further gaps\.
-- [ ] **M0095-0004i9 — pg\_locks lists waiting advisory locks \(granted = false\) and the holder's pid** \(filed 2026\-12\-19 by M0095\-0004i8\)
+- [x] **M0095-0004i9 — pg\_locks lists waiting advisory locks \(granted = false\) and the holder's pid** \(filed 2026\-12\-19 by M0095\-0004i8; done 2026\-12\-19\)
+  Movement: yes — tap pgbench 001 \"concurrent update with retrying\" status \+ processed assertions 0/2 → 2/2 \(the case no longer hangs; prove reaches 459\); TestAdvisoryPgLockRowsListWaiters
+  - Done: PgLockRows emits one granted row per holder and one granted = f row per waiter \(requested mode, key form\); RegisterAdvisorySessionPID maps each connection's advisory identity to its backend pid, so rows join pg\_stat\_activity\.
+  - Found: the case's remaining 3 assertions need REPEATABLE READ from PGOPTIONS \(i10\); the deadlock case after it hangs \(i11\)\.
   Kind: impl
   Parent: M0095-0004i
   - Proof: pgbench 001 \"concurrent update with retrying\" \(and the deadlock case after it\): the first client's DO block loops on `SELECT COUNT(*) … FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint = 1::bigint) AND NOT granted` until the second client waits on pg\_advisory\_lock\(1\)\. goopg lists only the granted row \(with pid 0\), so the loop never ends and prove times out after 454 assertions \(probe 2026\-12\-19: the waiter shows wait\_event Lock/advisory in pg\_stat\_activity, but pg\_locks has no granted = f row\)\.
   - Scope: lockfuncs\.c pg\_lock\_status: one row per holder and per waiter of an advisory lock, with pid, mode and granted from the lock manager's wait queue\. Then re\-run the serialization and deadlock retry cases, which may show further gaps \(\"could not serialize access due to concurrent update\" on the retried UPDATE, deadlock detection\)\.
+- [ ] **M0095-0004i10 — startup options: backslash\-escaped spaces in `-c name=value` \(pg\_split\_opts\)** \(filed 2026\-12\-19 by M0095\-0004i9\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: pgbench 001 sets PGOPTIONS to `-c default_transaction_isolation=repeatable\ read` before \"concurrent update with retrying\" \(3 assertions: retried 1, retries 1, the 40001 stderr\)\. goopg splits on the space and keeps the backslash: SHOW default\_transaction\_isolation reads `read committed`, and `-c application_name=a\ b` gives `a\` \(probe 2026\-12\-19\)\. The plain REPEATABLE READ conflict itself already raises 40001\.
+  - Scope: internal/postmaster/server\.go startup\-options splitter = postmaster\.c pg\_split\_opts: split on unescaped whitespace, a backslash takes the next character literally\.
+- [ ] **M0095-0004i11 — deadlock detection for advisory locks** \(filed 2026\-12\-19 by M0095\-0004i9\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: pgbench 001 \"deadlock with retrying\" makes two clients wait on each other's advisory locks \(0 and 2\); PG raises 40P01 \"deadlock detected\" in one after deadlock\_timeout and pgbench retries it\. goopg waits forever: two psql sessions crossing pg\_advisory\_lock\(1\)/\(2\) were both still blocked after 8 s \(probe 2026\-12\-19\), and prove times out\.
+  - Scope: deadlock\.c DeadLockCheck over advisory\-lock waits \(and their interaction with goopg's other lock waits\): after deadlock\_timeout a waiter checks the wait\-for graph and fails with 40P01 and PG's DETAIL lines\.
 - [ ] **M0095-0004j — faithful re-port of pgbench/t/002\_pgbench\_no\_server.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
@@ -20886,6 +20899,12 @@ completion path.
   Origin: M0095\-0004i7
   - Proof: regress tablespace runs `CREATE TABLE testschema.dflt (a int PRIMARY KEY USING INDEX TABLESPACE pg_default) PARTITION BY LIST (a)`; goopg: syntax error at or near \"USING\"\. i7 covered only ALTER TABLE ADD PRIMARY KEY / UNIQUE\.
   - Scope: gram\.y ColConstraintElem and ConstraintElem OptConsTableSpace for PRIMARY KEY, UNIQUE and EXCLUDE in CREATE TABLE, plus EXCLUDE in ALTER TABLE ADD CONSTRAINT; on a partitioned table the tablespace is inherited by the partitions' indexes \(DefineIndex\)\.
+- [ ] **M0150-0102 — shared advisory locks: concurrent pg\_advisory\_lock\_shared holders** \(filed 2026\-12\-19 by M0095\-0004i9; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004i9
+  - Proof: internal/executor/advisory\.go acquire makes any session wait while another session holds the key, whatever the modes; PG's ShareLock advisory locks \(pg\_advisory\_lock\_shared, pg\_advisory\_xact\_lock\_shared, pg\_try\_advisory\_lock\_shared\) are held by many sessions at once and conflict only with ExclusiveLock\. The hold also records one owner, so pg\_locks cannot list several shared holders\. Found by code reading\.
+  - Scope: hold per \(key, session, mode\) with lock\.c conflict rules for ShareLock/ExclusiveLock, wake order, and one pg\_locks row per holder\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
