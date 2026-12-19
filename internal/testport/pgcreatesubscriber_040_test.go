@@ -21,7 +21,7 @@ import (
 // then 19 around the dry runs and the conversion.
 const pgCreatesubscriber040Assertions = 44
 
-// TestPort_PgCreatesubscriber040Wire is the M0095-0004b re-port of
+// TestPort_PgCreatesubscriber040 is the M0095-0004b re-port of
 // postgres/src/bin/pg_basebackup/t/040_pg_createsubscriber.pl: a goopg
 // primary, physical standbys made from its base backups, and the real
 // pg_createsubscriber converting a goopg standby into a logical subscriber.
@@ -32,15 +32,9 @@ const pgCreatesubscriber040Assertions = 44
 // socket directory, Cluster.pm's $node->host. Every upstream assertion is
 // made in order and counted ("tap 040: a/n"); a failed one does not stop the
 // run, a timeout does.
-//
-// TestPort_PgCreatesubscriber040 stays the must-pass function until this
-// one passes and replaces it (re-port rule). Set GOOPG_TAP_040=1 to run it.
-func TestPort_PgCreatesubscriber040Wire(t *testing.T) {
+func TestPort_PgCreatesubscriber040(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping client-tool TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_040") == "" {
-		t.Skip("M0095-0004b re-port in progress; set GOOPG_TAP_040=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

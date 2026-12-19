@@ -2384,7 +2384,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - 2026\-12\-19 \(done\): internal/testport/pgrecvlogical\_030\_test\.go transcribes the \.pl step by step against a running goopg node \(allows\_streaming \+ has\_archiving \+ the \.pl's conf, PGHOST/PGPORT exported as the TAP framework does\) and counts its 24 assertions \(9 from the program\_\* helpers, 15 in the body\)\. The partial port of the same name in pgbasebackup\_port\_test\.go is deleted\.
     - 24/24 on 3 runs in a row; no engine change was needed\. Row BB\-030 names the new test\.
   Movement: yes — tap 030\_pg\_recvlogical \~7/24 → 24/24
-- [ ] **M0095-0004b — faithful re-port of pg\_basebackup/t/040\_pg\_createsubscriber.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004b — faithful re-port of pg\_basebackup/t/040\_pg\_createsubscriber.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_PgCreatesubscriber040 \(internal/testport/pgbasebackup\_port\_test.go\)\. Audit: STUB — ~6 of ~50 \(help/version/options, 3 mandatory-option failures\); no server; ends in t.Skip\.
@@ -2400,6 +2400,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - 2026\-12\-19 \(after M0095\-0004b4\): 38/44; the publications are created; CREATE SUBSCRIPTION's subdbid is the wrong database, so pg\_createsubscriber cannot find the subscription it made\. Open child M0095\-0004b5\.
   - 2026\-12\-19 \(after M0095\-0004b5\): 38/44; the subscription is found; set\_replication\_progress fails — pg\_replication\_origin\_advance does not exist\. Open child M0095\-0004b6\.
   - 2026\-12\-19 \(after M0095\-0004b6\): TestPort\_PgCreatesubscriber040Wire 44/44 \(gated GOOPG\_TAP\_040\), two consecutive runs\. Remaining for this task: the close\-out — the faithful function replaces the stub TestPort\_PgCreatesubscriber040 \(pgbasebackup\_port\_test\.go\), runs ungated, the BB\-040 inventory row's rationale names it, `make regen-testport`\.
+  - 2026\-12\-19 \(done\): the faithful port is now TestPort\_PgCreatesubscriber040 \(internal/testport/pgcreatesubscriber\_040\_test\.go\), ungated; the stub in pgbasebackup\_port\_test\.go is deleted; the BB\-040 row's rationale names the new function and its coverage; regen\-testport run\. Two ungated runs: 44/44 each \(about 63 s\)\.
+  Movement: yes — tap 040 stub \(~6 of ~50, ended in t\.Skip\) → faithful 44/44, pass\-required
 - [x] **M0095-0004b1 — goopg runs as the `postgres` executable under real pg\_ctl** \(filed 2026\-12\-19 by M0095\-0004b\)
   Kind: impl
   Parent: M0095-0004b

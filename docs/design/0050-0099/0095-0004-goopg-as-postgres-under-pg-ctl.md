@@ -68,9 +68,9 @@ sockets as pqcomm\.c's `StreamServerPort` does for AF\_UNIX \(`internal/postmast
   sockets \(`@dir`\) are not supported; the socket lock file is not re\-touched periodically \(PG's
   `TouchSocketLockFiles`\)\.
 
-## 0004b — transcribing 040\_pg\_createsubscriber \(in progress\)
+## 0004b — transcribing 040\_pg\_createsubscriber \(done 2026\-12\-19\)
 
-`TestPort_PgCreatesubscriber040Wire` \(gated `GOOPG_TAP_040`\) runs the real `pg_createsubscriber` from a tool directory
+`TestPort_PgCreatesubscriber040` \(ungated since the close\-out; it replaced the stub\) runs the real `pg_createsubscriber` from a tool directory
 that holds copies of `pg_createsubscriber`, `pg_ctl`, `pg_resetwal` and `createdb` and a `postgres` that is goopg; each
 node gets its own short Unix\-socket directory \(Cluster.pm's `$node->host`\)\. It counts the .pl's 44 assertions\.
 
@@ -100,8 +100,8 @@ remote\_lsn is set, backwards too\), `pg_replication_origin_progress` and `pg_re
 prerequisite checks\. Not done \(ledger\): create/drop and the session/xact functions, and the XLOG\_REPLORIGIN\_SET
 record\.
 
-With 0004b6 the transcription passes 44/44\. What is left for 0004b is the close\-out \(the faithful function replaces the
-stub and runs ungated\)\.
+With 0004b6 the transcription passes 44/44\. Close\-out: the faithful function took the stub's name, runs ungated, and
+the BB\-040 inventory row names it\.
 
 ## 0004b3 — pg\_settings from the GUC registry \(done 2026\-12\-19\)
 
