@@ -47,6 +47,11 @@ type SessionRegistry struct {
 	// (exec_simple_query's use_implicit_block). SET LOCAL there is no
 	// out-of-block use and draws no warning.
 	implicitBlock bool
+	// pipelining is xact.c XACT_FLAGS_PIPELINING: an extended-protocol
+	// Execute has completed and no Sync has followed yet, so the next
+	// statement runs in the pipeline's implicit transaction block.
+	// M0095-0004i5a.
+	pipelining bool
 
 	// txPrior is the undo journal for plain SET while inTx: for each
 	// session-layer key mutated since BeginTransaction, the value that key
@@ -555,7 +560,16 @@ func (s *SessionRegistry) EndImplicitTransaction(committed bool) {
 // i.e. whether IsTransactionBlock() would hold. SET LOCAL outside one draws
 // WarnNoTransactionBlock's 25P01 warning.
 func (s *SessionRegistry) InTransactionBlock() bool {
-	return s != nil && (s.inTx || s.implicitBlock)
+	return s != nil && (s.inTx || s.implicitBlock || s.pipelining)
+}
+
+// SetPipelining sets or clears the pipeline flag (see pipelining): set when an
+// extended-protocol Execute of a non-transaction-control statement completes,
+// cleared at Sync. M0095-0004i5a.
+func (s *SessionRegistry) SetPipelining(on bool) {
+	if s != nil {
+		s.pipelining = on
+	}
 }
 
 // EndTransaction discards the local layer and, on an aborted transaction

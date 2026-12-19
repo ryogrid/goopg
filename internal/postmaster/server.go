@@ -2571,6 +2571,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 		case libpq.MsgSync:
 			extended.syncRequired = false
+			// finish_xact_command at Sync ends the pipeline's implicit block.
+			// M0095-0004i5a.
+			sess.SetPipelining(false)
 			// Deliver queued LISTEN/NOTIFY notifications at this command
 			// boundary, before ReadyForQuery — mirroring the simple path's
 			// deliverNotifications before its ReadyForQuery (dispatch.go:1113).

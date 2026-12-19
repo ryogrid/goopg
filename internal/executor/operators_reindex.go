@@ -41,6 +41,22 @@ func (o *reindexOp) Schema() optimizer.Schema { return nil }
 
 func (o *reindexOp) Open(ctx *Context) error {
 	o.ctx = ctx
+	// ExecReindex: REINDEX CONCURRENTLY and the multi-table forms (DATABASE,
+	// SCHEMA, SYSTEM) run their own transactions, so PreventInTransactionBlock.
+	// M0095-0004i5a.
+	stmtType := ""
+	switch strings.ToUpper(o.stmt.ObjectType) {
+	case "DATABASE", "SCHEMA", "SYSTEM":
+		stmtType = "REINDEX " + strings.ToUpper(o.stmt.ObjectType)
+	}
+	if o.stmt.Concurrently {
+		stmtType = "REINDEX CONCURRENTLY"
+	}
+	if stmtType != "" {
+		if err := preventInTransactionBlock(ctx, stmtType); err != nil {
+			return err
+		}
+	}
 	// Allowed in a read-only transaction, refused during recovery
 	// (ClassifyUtilityCommandAsReadOnly). M0149-0009a.
 	return checkUtilityReadOnly(ctx, o.stmt, UtilityCommandTag(o.stmt))

@@ -31097,7 +31097,14 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 	// PL/pgSQL body, a DO block) the statement is not top-level and is allowed —
 	// goopg's isTopLevel is RoutineDepth == 0. A nil Session is an embedded
 	// context with no transaction-block notion, so it is left alone.
-	if o.ctx.RoutineDepth == 0 && o.ctx.Session != nil && !o.ctx.Session.InExplicitTransaction() {
+	// RequireTransactionBlock's IsTransactionBlock() also holds in an
+	// implicit block: a multi-statement simple query, or the second and later
+	// statements of an extended-protocol pipeline. M0095-0004i5a.
+	inBlock := o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction()
+	if o.ctx.InTransactionBlock != nil && o.ctx.InTransactionBlock() {
+		inBlock = true
+	}
+	if o.ctx.RoutineDepth == 0 && o.ctx.Session != nil && !inBlock {
 		return &ExecError{Code: "25P01", Pos: s.Pos(),
 			Message: "LOCK TABLE can only be used in transaction blocks"}
 	}

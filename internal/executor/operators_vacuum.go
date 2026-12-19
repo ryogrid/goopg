@@ -53,6 +53,13 @@ func (o *vacuumOp) Schema() optimizer.Schema { return nil }
 
 func (o *vacuumOp) Open(ctx *Context) error {
 	o.ctx = ctx
+	// vacuum(): the VACUUM command (not ANALYZE alone) calls
+	// PreventInTransactionBlock. M0095-0004i5a.
+	if _, ok := o.plan.Stmt.(*parser.VacuumStmt); ok {
+		if err := preventInTransactionBlock(ctx, "VACUUM"); err != nil {
+			return err
+		}
+	}
 	// Allowed in a read-only transaction, refused during recovery
 	// (ClassifyUtilityCommandAsReadOnly). M0149-0009a.
 	return checkUtilityReadOnly(ctx, o.plan.Stmt, UtilityCommandTag(o.plan.Stmt))

@@ -463,3 +463,20 @@ sends to the server\.
   Execute\.
 - Residual \(ledgered\): parse analysis does not yet type parameters from other contexts \(comparisons, INSERT
   targets, function arguments\); ParameterDescription still reports unspecified \(0\) types\.
+
+## 0004i5a — pipeline implicit block and PreventInTransactionBlock \(done 2026\-12\-19\)
+
+- PG's exec\_execute\_message leaves XACT\_FLAGS\_PIPELINING set when a non\-transaction\-control statement completes,
+  and start\_xact\_command then opens an implicit transaction block for what follows before Sync\. The first
+  statement of a pipeline is not in a block \(SET LOCAL warns, VACUUM runs, LOCK fails\); the later ones are \(no
+  warning, VACUUM and REINDEX CONCURRENTLY fail, LOCK runs\)\.
+- SessionRegistry has a pipelining flag that InTransactionBlock includes\. handleExecuteFrame sets it after a
+  completed non\-transaction\-control statement, and Sync clears it\. Every IsTransactionBlock consumer sees the
+  pipeline's block that way: the SET LOCAL checks, ctx\.InTransactionBlock, and LOCK \(which now also honours an
+  implicit block\)\.
+- executor\.preventInTransactionBlock is xact\.c PreventInTransactionBlock: 25001 "%s cannot run inside a
+  transaction block" in an explicit or implicit block, and "%s cannot be executed from a function" in a routine\.
+  The VACUUM command and REINDEX CONCURRENTLY / DATABASE / SCHEMA / SYSTEM now call it; goopg had no such check
+  before, even inside BEGIN\.
+- Result: regress create\_index 617→613 and transactions 186→184; pgbench 001's four pipeline assertions pass\.
+- Remaining: the statements still commit one by one \(i5b\)\.
