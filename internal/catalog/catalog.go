@@ -8629,6 +8629,13 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 			VirtualNull,                    // indcoloptions (NULL)
 		})
 	}
+	// The system catalogs' own indexes (OID < FirstNormalObjectId), as a PG
+	// 18.3 initdb has them: every database carries the same catalog indexes,
+	// and the shared catalogs' indexes appear in each. Their pg_class rows
+	// are seedPgClassRows. M0095-0004n2a.
+	for _, r := range seedPgIndexRows {
+		out = append(out, append(append([]string(nil), r...), VirtualNull)) // + indcoloptions (NULL)
+	}
 	return out
 }
 

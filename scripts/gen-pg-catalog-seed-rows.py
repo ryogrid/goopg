@@ -41,14 +41,25 @@ TABLES = [
                                      "relhastriggers", "relhassubclass", "relrowsecurity", "relforcerowsecurity",
                                      "relispopulated", "relreplident", "relispartition", "relrewrite",
                                      "relfrozenxid", "relminmxid", "relacl", "reloptions", "relpartbound"]),
+    # M0095-0004n2a: every system index's pg_index row, in the column order of
+    # PGIndexRowsForDBOid (bool 't'/'f', int2vector / oidvector as their
+    # space-separated text, NULL indexprs / indpred as VirtualNull).
+    ("seedPgIndexRows", "pg_index", ["indexrelid", "indrelid", "indnatts", "indnkeyatts", "indisunique",
+                                     "indnullsnotdistinct", "indisprimary", "indisexclusion", "indimmediate",
+                                     "indisclustered", "indisvalid", "indcheckxmin", "indisready", "indislive",
+                                     "indisreplident", "indkey", "indcollation", "indclass", "indoption",
+                                     "indexprs", "indpred"]),
 ]
 # Key column per table (pg_range has no oid); default "oid".
-KEY = {"pg_range": "rngtypid"}
+KEY = {"pg_range": "rngtypid", "pg_index": "indexrelid"}
 SPECIAL = {"opcdefault": "case when opcdefault then 't' else 'f' end", "amproc": "amproc::oid::int8::text",
            "conproc": "conproc::oid::int8::text", "condefault": "case when condefault then 't' else 'f' end",
            "rngcanonical": "rngcanonical::oid::int8::text", "rngsubdiff": "rngsubdiff::oid::int8::text"}
 for _b in ("relhasindex", "relisshared", "relhasrules", "relhastriggers", "relhassubclass", "relrowsecurity",
            "relforcerowsecurity", "relispopulated", "relispartition"):
+    SPECIAL[_b] = "case when %s then 't' else 'f' end" % _b
+for _b in ("indisunique", "indnullsnotdistinct", "indisprimary", "indisexclusion", "indimmediate",
+           "indisclustered", "indisvalid", "indcheckxmin", "indisready", "indislive", "indisreplident"):
     SPECIAL[_b] = "case when %s then 't' else 'f' end" % _b
 for _n in ("relacl", "reloptions", "relpartbound"):
     SPECIAL[_n] = "coalesce(%s::text, '')" % _n

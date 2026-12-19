@@ -754,3 +754,16 @@ sends to the server\.
   64/64 reached, 50 pass; the remaining blockers are filed as 0004n2–n5\.
 - Catalog TOAST tables \(the seeded pg\_toast\_NNNN rows of system catalogs\) still do not resolve by name \(deferral
   ledger\)\.
+
+## 0004n2a — catalog indexes in pg\_index; regclass for system relations \(done 2026\-12\-20\)
+
+- scripts/t/090\_reindexdb\.pl snapshots pg\_constraint\_oid\_index and pg\_constraint's TOAST index through pg\_class
+  joined with pg\_index and prints them with ::regclass; reindexdb \-\-jobs resolves
+  `'information_schema.sql_features'::regclass`\. goopg's pg\_index listed only user indexes, and regclass could
+  neither print nor read the names of catalog indexes, catalog TOAST relations or information\_schema relations
+  \(none of them are in the table / index maps\)\.
+- The seed generator \(scripts/gen\-pg\-catalog\-seed\-rows\.py\) now also captures seedPgIndexRows, the 163 pg\_index
+  rows of a PG 18\.3 initdb, which PGIndexRowsForDBOid appends to every database's view\.
+- internal/catalog/system\_rel\_names\.go indexes seedPgClassRows by OID and by schema\.name; regclassout,
+  regclassin \(an unqualified name looks in pg\_catalog\) and pg\_table\_is\_visible fall back to it\.
+- Relfilenode / OID changes on REINDEX remain open as 0004n2\.

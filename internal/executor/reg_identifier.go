@@ -312,6 +312,19 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 				}
 			}
 		}
+		// A system catalog's index or TOAST relation, or an
+		// information_schema relation, from the seeded pg_class rows; an
+		// unqualified name is looked up in pg_catalog, which is always
+		// searched. M0095-0004n2a.
+		{
+			sc := schema
+			if sc == "" {
+				sc = "pg_catalog"
+			}
+			if oid, found := catalog.SystemRelOIDByName(sc, rel); found {
+				return NewIntDatum(int64(oid)), nil
+			}
+		}
 		// A TOAST relation or its index (pg_toast.pg_toast_<parent>[_index]):
 		// goopg keeps them as synthetic OIDs outside the table / index maps,
 		// so regclassout renders them (ToastRelName) and regclassin must
@@ -768,6 +781,12 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			if name, found := im.ToastRelName(oid, dbOid...); found {
 				return name
 			}
+		}
+		// A system catalog's index or TOAST relation, or an
+		// information_schema relation: not in the table / index maps, so
+		// render it from the seeded pg_class rows. M0095-0004n2a.
+		if schema, name, found := catalog.SystemRelNameByOID(oid); found {
+			return regOutQualified(schema, name, qualify(schema))
 		}
 	case "regproc":
 		if name, ok := catalog.RegprocName(oid); ok {

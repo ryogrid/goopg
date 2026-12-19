@@ -2879,6 +2879,12 @@ assert s.count(old)==1
   Parent: M0095-0004n
   - Proof: \.pl tests 12, 15, 30: the relfilenode snapshot query over pg\_class / pg\_index finds no pg\_constraint rows \(pg\_constraint\_oid\_index and pg\_constraint's toast index are not joinable\), and after REINDEX DATABASE test1x and test1's toast index keep their relfilenode; expected \"relfilenode has changed\" \(and \"OID has changed\" for CONCURRENTLY\) \(prove 2026\-12\-20\)\.
   - Scope: reindex\_index / ReindexMultipleTables \(indexcmds\.c\): RelationSetNewRelfilenumber per rebuilt index; REINDEX CONCURRENTLY swaps in new index OIDs; catalog index and toast rows visible through pg\_class \+ pg\_index joins\.
+- [x] **M0095-0004n2a — catalog indexes and TOAST relations in pg\_index and regclass** \(filed 2026\-12\-20 by M0095\-0004n2; done 2026\-12\-20\)
+  Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) 50/64 → 52/64 \(54, 58 pass; 12/15/30 now show the pg\_constraint rows and fail only on relfilenodes\); TestSystemRelNamesAndCatalogPgIndexRows
+  Kind: impl
+  Parent: M0095-0004n2
+  - Proof: the \.pl's relfilenode snapshot joins pg\_class with pg\_index for pg\_constraint\_oid\_index and pg\_constraint's TOAST index; goopg's pg\_index had no catalog rows, and 2667::regclass rendered as \"2667\" \(probe 2026\-12\-20\)\.
+  - Done: scripts/gen\-pg\-catalog\-seed\-rows\.py emits seedPgIndexRows \(the 163 catalog pg\_index rows of a PG 18\.3 initdb\), appended by PGIndexRowsForDBOid; SystemRelNameByOID / SystemRelOIDByName \(internal/catalog/system\_rel\_names\.go\) over seedPgClassRows back regclassout, regclassin \(unqualified names in pg\_catalog\) and pg\_table\_is\_visible for catalog indexes, catalog TOAST relations and information\_schema relations\.
 - [ ] **M0095-0004n3 — REINDEX SYSTEM CONCURRENTLY is refused** \(filed 2026\-12\-20 by M0095\-0004n\)
   Kind: impl
   Parent: M0095-0004n
@@ -2889,7 +2895,8 @@ assert s.count(old)==1
   Parent: M0095-0004n
   - Proof: \.pl tests 42–49: `reindexdb \-\-tablespace … \-\-table/\-\-index pg\_toast\.…` \(and \-\-concurrently\) must exit 1 with `cannot move system relation`; goopg exits 0 \(prove 2026\-12\-20\)\.
   - Scope: indexcmds\.c ReindexTable / reindex\_index: IsSystemRelation with a tablespace change → 0A000 \"cannot move system relation \\\"%s\\\"\"\.
-- [ ] **M0095-0004n5 — reindexdb \-\-jobs: 'information\_schema\.sql\_features'::regclass fails** \(filed 2026\-12\-20 by M0095\-0004n\)
+- [x] **M0095-0004n5 — reindexdb \-\-jobs: 'information\_schema\.sql\_features'::regclass fails** \(filed 2026\-12\-20 by M0095\-0004n; done 2026\-12\-20\)
+  Movement: yes — tap scripts 090 tests 54, 58 pass \(closed by M0095\-0004n2a's regclassin fallback for information\_schema relations; the table list itself was right: reindexdb \-\-jobs resolves each table it will process\)
   Kind: impl
   Parent: M0095-0004n
   - Proof: \.pl tests 54, 58: `reindexdb \-\-jobs 2 \-\-index …` and `\-\-jobs 2 \-\-concurrently \-\-dbname postgres` fail with `relation \"information_schema\.sql\_features\" does not exist` from reindexdb's per\-table lookup `c\.oid = 'information\_schema\.sql\_features'::regclass` \(prove 2026\-12\-20\)\. Check first whether the table list reindexdb built is right \(sql\_features for an \-\-index list looks wrong\)\.
