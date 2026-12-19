@@ -13099,10 +13099,10 @@ func (c *InMemory) registerSystemTables() {
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_shseclabel"] = pgShseclabel
 
 	// pg_shdepend (SharedDependRelationId 1214, pg_shdepend.h) — dependencies
-	// of objects on shared objects (owners and ACL grantees that are roles,
-	// tablespaces). goopg records none (shdepend.c has no counterpart yet), so
-	// the table is empty, as on a freshly initialised PostgreSQL cluster.
-	// M0149-0001f.
+	// of objects on shared objects (owners and policy roles). The rows are
+	// derived from the live catalog by PGShdependRows (shdepend_rows.go);
+	// a fresh cluster has none, as on a freshly initialised PostgreSQL
+	// cluster. M0149-0001f, M0095-0004m3.
 	pgShdepend := &Table{
 		Schema: "pg_catalog", Name: "pg_shdepend", Virtual: true,
 		Columns: []Column{
@@ -13116,7 +13116,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 1214,
 	}
-	pgShdepend.VirtualRows = func() [][]string { return nil }
+	pgShdepend.VirtualRows = c.PGShdependRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_shdepend"] = pgShdepend
 
 

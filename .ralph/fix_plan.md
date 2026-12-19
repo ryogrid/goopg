@@ -2823,7 +2823,9 @@ assert s.count(old)==1
   Parent: M0095-0004m
   - Proof: \.pl tests 14, 15, 20–23, 25 \(prove of the upstream \.pl against goopg 2026\-12\-20\): `--locale-provider icu` must fail \(no ICU\), `builtin` needs a locale, builtin locale vs encoding, builtin with ICU\_LOCALE / ICU\_RULES, builtin not matching the template, and `--locale-provider xyz` must fail; goopg accepts them\.
   - Scope: dbcommands\.c createdb's locale\-provider checks with PG's messages\.
-- [ ] **M0095-0004m3 — CREATE DATABASE from a template copies the template's shared dependencies** \(filed 2026\-12\-20 by M0095\-0004m\)
+- [x] **M0095-0004m3 — CREATE DATABASE from a template copies the template's shared dependencies** \(filed 2026\-12\-20 by M0095\-0004m; done 2026\-12\-20\)
+  Movement: yes — tap scripts 020 \(prove of the upstream \.pl\) 47/52 → 48/52 \(test 28 passes; 34, 37 are m4 and 44, 48 are m5\); TestPGShdependRows
+  - Done: the pg\_shdepend view is rendered from the live catalog \(internal/catalog/shdepend\_rows\.go PGShdependRows\): 'o' rows for relations and schemas whose owner is not pinned, 'r' rows per non\-PUBLIC policy role, dbid per database\. A template's copied catalog carries the owners and policy roles, so the new database shows them as copyTemplateDependencies would; DROP OWNED and restarts are reflected with no separate journal \(probe\)\.
   - 2026\-12\-20: goopg's pg\_shdepend is a virtual table with no rows \(catalog\.go\), and owner / policy dependencies are only journaled as write\-only heap rows \(tablespace owners\)\. Needs: an in\-memory pg\_shdepend registry behind the view, reloaded from the heap at start; 'o' rows on ALTER TABLE OWNER and 'r' rows on CREATE POLICY \(removed on DROP / DROP OWNED\); and createdb's copyTemplateDependencies\. pg\_describe\_object was split out as m3a \(done\)\.
   Kind: impl
   Parent: M0095-0004m

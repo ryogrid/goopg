@@ -688,3 +688,20 @@ sends to the server\.
   getRelationDescription and the regclass rendering, schema\-qualified off the search\_path; \"column … of …\" for
   objsubid > 0\), roles, policies \(\"policy … on table …\"\), schemas and databases\. Any other class, or a
   missing object, returns NULL, as missing\_ok does\.
+
+## 0004m3 — pg\_shdepend rows derived from the catalog \(done 2026\-12\-20\)
+
+- scripts/t/020\_createdb\.pl test 28 reads pg\_shdepend in a database created from a template and expects the
+  template's owner and policy dependencies there\. goopg's view returned no rows\.
+- PostgreSQL keeps pg\_shdepend as a shared heap maintained by recordDependencyOnOwner, changeDependencyOnOwner,
+  CreatePolicy and copyTemplateDependencies \(catalog/pg\_shdepend\.c\)\. goopg already stores the same facts on the
+  catalog objects \(Table\.Owner, PolicyInfo\.Roles, the per\-database schema owners\), and a database created from a
+  template gets them with its copied catalog\. So the view is now rendered from that state
+  \(internal/catalog/shdepend\_rows\.go PGShdependRows\), as goopg already does for pg\_class, instead of keeping a
+  second copy in sync\.
+- Rows: 'o' for relations \(classid 1259\) and schemas \(2615\) whose owner is not pinned; 'r' for each policy role
+  \(3256\) other than PUBLIC and pinned roles; dbid is the database oid; objsubid 0; refclassid pg\_authid\. A role
+  below FirstUnpinnedObjectId \(the bootstrap superuser, the pg\_\* roles\) gets no row, as shdepAddDependency
+  skips pinned roles\.
+- The tablespace owner rows still go only to the pg\_shdepend heap for a PG standby \(sys\_pg\_shdepend\.go\); other
+  dependent classes and ACL 'a' rows are not rendered \(deferral ledger\)\.
