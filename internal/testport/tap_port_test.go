@@ -41,23 +41,6 @@ func TestPort_PgCtl002Status(t *testing.T) {
 	}
 }
 
-func TestPort_Pgbench001WithServer(t *testing.T) {
-	// upstream: postgres/src/bin/pgbench/t/001_pgbench_with_server.pl
-	if _, err := exec.LookPath("pgbench"); err != nil {
-		t.Skip("pgbench not installed")
-	}
-	c := newCluster(t, "pgbench001")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	res, err := c.PGbench("-S", "-t", "2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("pgbench exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
 func TestPort_Pgbench002NoServer(t *testing.T) {
 	// upstream: postgres/src/bin/pgbench/t/002_pgbench_no_server.pl
 	if _, err := exec.LookPath("pgbench"); err != nil {

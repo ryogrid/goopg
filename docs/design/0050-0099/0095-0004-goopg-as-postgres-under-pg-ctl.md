@@ -577,3 +577,18 @@ sends to the server\.
   through liveXactSetting, and the simple\-query SHOW fast path routes it to the executor like
   transaction\_read\_only\. SHOW TRANSACTION ISOLATION LEVEL is gram\.y's alias\.
 - Result: prove of 001\_pgbench\_with\_server\.pl passes 469/469; regress transactions 184→180\.
+
+## 0004i — pgbench 001 faithful port \(done 2026\-12\-20\)
+
+- With i1–i12 the upstream 001\_pgbench\_with\_server\.pl passes 469/469 under prove against goopg\. The port is a
+  Go transcription, TestPort\_Pgbench001WithServer, under the stub's name\.
+- pgbench\_001\_harness\_test\.go mirrors what the \.pl takes from PostgreSQL::Test::Cluster, ::Utils and Test::More:
+  pgbench\(\) \(opts split on whitespace, script files under the node's basedir with the @weight suffix dropped,
+  then command\_checks\_all: one status assertion and one like per stdout / stderr pattern\), safe\_psql / psql,
+  append\_conf / reload, slurp\_file of the server log, check\_data\_state, check\_pgbench\_logs, and counted
+  ok / is / like / unlike with todo\_start / todo\_end\.
+- Patterns are kept in Perl syntax\. perlLike adds the three Perl semantics RE2 lacks and the \.pl relies on:
+  \$ also matching before a final newline, a pattern that is only a negative lookahead matching every string, and
+  a \\1 backreference to the first group \(the serialization case's stderr check uses its own exact matcher\)\.
+- The \.pl's sections are pgbench001Part1\-6, each naming its line range; the driver checks that exactly 469
+  assertions are reached\. The 3 inside the PROC\_IN\_VACUUM TODO block report but never fail, as in Test::More\.

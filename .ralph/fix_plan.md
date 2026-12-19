@@ -2618,7 +2618,10 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004h
   - Proof: pg\_ctl 004 runs `pg_ctl logrotate` \(it writes $PGDATA/logrotate and sends SIGUSR1\) and waits for current\_logfiles to change; goopg handles no SIGUSR1\.
   - Scope: the postmaster's SIGUSR1 → CheckLogrotateSignal → the syslogger's rotation \(logfile\_rotate with a new strftime name\), which rewrites current\_logfiles; also pg\_rotate\_logfile\(\) and size/age\-based rotation\.
-- [ ] **M0095-0004i — faithful re-port of pgbench/t/001\_pgbench\_with\_server.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004i — faithful re-port of pgbench/t/001\_pgbench\_with\_server.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-20\)
+  Movement: yes — tap pgbench 001 1/1 \(stub: one pgbench \-S\) → 469/469 \(faithful port: 466 passed \+ 3 TODO passed, all 469 reached; two ungated runs\)
+  - Done: TestPort\_Pgbench001WithServer \(internal/testport/pgbench\_001\_with\_server\_test\.go\) replaces the stub under its name, ungated\. The \.pl is transcribed in order as pgbench001Part1\-6 over pgbench\_001\_harness\_test\.go, a Go mirror of Cluster\.pm pgbench / command\_checks\_all and Test::More ok/is/like/unlike with TODO blocks; Perl regex semantics RE2 lacks \(\$ before a final newline, a lone negative lookahead, the \\1 backreference\) are handled and pinned by TestPgb001PerlLike\. Inventory row P\-006 names the faithful func\.
+  - Form decided: Go transcription \(the default\); the prove\-based option stays open for j–r and needs M0150\-0098\.
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Pgbench001WithServer \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 1 of several hundred \(one pgbench -S -t 2, exit 0\)\.
