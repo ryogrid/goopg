@@ -154,7 +154,17 @@ func postgresSetting(o postgresOptions, name string) (string, bool) {
 			}
 		}
 	}
-	if v, ok := misc.BuildDefaultRegistry().Get(name); ok {
+	// The runtime-computed parameters (data_checksums, wal_segment_size, …)
+	// come from the cluster: PostmasterMain reads the control file before it
+	// answers -C (xlog.c ReadControlFile sets them), so `postgres -C
+	// data_checksums` on an offline cluster reports what pg_checksums last
+	// wrote into pg_control. The same setter the server uses at startup
+	// fills them in here. M0095-0004l2.
+	reg := misc.BuildDefaultRegistry()
+	if o.dataDir != "" {
+		recordClusterStateGUCs(reg, o.dataDir)
+	}
+	if v, ok := reg.Get(name); ok {
 		return v.Display(), true
 	}
 	return "", false

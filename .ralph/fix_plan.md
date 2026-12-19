@@ -2793,7 +2793,9 @@ assert s.count(old)==1
   Parent: M0095-0004l
   - Proof: pg\_checksums scans every regular file under global/, base/<db>/ and the tablespaces as relation pages except pg\_checksums\.c skip\[\]; goopg kept global/system\_identifier, global/pg\_goopg\_features and global/timeline\_id there, so `pg_checksums --enable` failed \"could not read block 0 in file …/global/system\_identifier\" and every later \-\-check stopped on global/timeline\_id \(28 assertions\)\.
   - Done: the three flat files moved to the top of the data directory \(goopg\_system\_identifier, goopg\_features, goopg\_timeline\_id\); reads fall back to the legacy global/ paths, so older clusters keep their identity, capabilities and TLI; writes go to the new paths only\.
-- [ ] **M0095-0004l2 — postgres \-C data\_checksums reads pg\_control on an offline cluster** \(filed 2026\-12\-20 by M0095\-0004l\)
+- [x] **M0095-0004l2 — postgres \-C data\_checksums reads pg\_control on an offline cluster** \(filed 2026\-12\-20 by M0095\-0004l; done 2026\-12\-20\)
+  Movement: yes — tap pg\_checksums 002 \(prove of the upstream \.pl\) 65/66 → 66/66; TestPostgresShowDataChecksumsFromControlFile
+  - Done: postgresSetting's default fallback now applies recordClusterStateGUCs \(the startup setter: data\_checksums and wal\_segment\_size from pg\_control\) before answering \-C\.
   Kind: impl
   Parent: M0095-0004l
   - Proof: \.pl test 23 \"data\_checksums=on is reported on an offline cluster\": after `pg_checksums --enable`, `pg_ctl start -o '-C data_checksums'` must print `on`; goopg prints `off`\. In PG data\_checksums is a PGC\_INTERNAL GUC set from ControlFile\->data\_checksum\_version when the control file is read \(xlog\.c ReadControlFile → SetLocalDataChecksumVersion / \"data\_checksums\" assign\), before \-C is answered\.

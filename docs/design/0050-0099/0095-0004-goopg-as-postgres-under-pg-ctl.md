@@ -636,3 +636,12 @@ sends to the server\.
 - TestInitLeavesOnlyRelationFilesForPgChecksums pins the layout: after init, global/ and base/<db>/ hold only
   relation files and pg\_checksums' skip list\.
 - Result: prove of pg\_checksums/t/002\_actions\.pl 37/66 → 65/66; the last is l2 \(data\_checksums from pg\_control\)\.
+
+## 0004l2 — postgres \-C reads the runtime\-computed values from pg\_control \(done 2026\-12\-20\)
+
+- PostmasterMain reads the control file before it answers \-C, so `postgres -C data_checksums` on an offline
+  cluster reports pg\_control's data\_checksum\_version \(which pg\_checksums \-\-enable/\-\-disable rewrite\)\. goopg's
+  \-C fell back to the GUC registry's boot value\.
+- postgresSetting now builds the default registry, applies recordClusterStateGUCs \(the same setter the server
+  runs at startup: data\_checksums and wal\_segment\_size from pg\_control\), and answers from it\.
+- Result: prove of pg\_checksums/t/002\_actions\.pl 66/66\.
