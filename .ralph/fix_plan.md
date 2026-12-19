@@ -2392,6 +2392,10 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
   - 2026\-12\-19 \(started\): two blockers are proven by pg\_createsubscriber\.c itself, before any transcription can reach the conversion steps; filed as children below\.
+  - 2026\-12\-19 \(transcription, in progress\): internal/testport/pgcreatesubscriber\_040\_test\.go \(TestPort\_PgCreatesubscriber040Wire, gated GOOPG\_TAP\_040\) transcribes the \.pl with its 44 assertions, a tool directory of real pg\_createsubscriber/pg\_ctl/pg\_resetwal/createdb copies plus `postgres` → goopg, and one short socket directory per node\. Baseline 19/44; now 27/44 \(28 reached\)\.
+    - Fixed on the way \(each a proven step of this transcription\): CREATE DATABASE's quoted\-name scanner ignored `""` \(scan\.l xddouble\), so createdb of db1 \(a name holding `"`\) made a truncated database — extractFirstIdentifierSpan now unescapes it; PG 18's max\_active\_replication\_origins was unknown, so a postgresql\.conf setting it stopped the start — registered \(10, PGC\_POSTMASTER\); pg\_control\_system\(\) was not implemented — it now returns pg\_control\_version, catalog\_version\_no, system\_identifier and the last\-modified time from the control file\.
+    - Test harness: a server pg\_ctl starts from inside pg\_createsubscriber inherits its pipes; the runner sets cmd\.WaitDelay so the test does not wait on them\.
+    - Next failure \(open child M0095\-0004b3\): check\_subscriber's `SELECT setting FROM pg_settings WHERE name IN (…)` returns no rows; pg\_createsubscriber then reads row 0 of an empty result, crashes before its exit cleanup, and leaves the server it started running\.
 - [x] **M0095-0004b1 — goopg runs as the `postgres` executable under real pg\_ctl** \(filed 2026\-12\-19 by M0095\-0004b\)
   Kind: impl
   Parent: M0095-0004b
@@ -2410,6 +2414,13 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Every goopg server with a data directory now also listens on /tmp/\.s\.PGSQL\.\<port\>, as PG does\.
     - Tests: TestUnixSocketLockAndListen; TestPgCtlDrivesGoopgAsPostgres ends with a sockets\-only pg\_ctl start using pg\_createsubscriber's options\. Design: 0095\-0004 doc §0004b2\. Ledger row\.
   Movement: none — prerequisite for tap 040; no assertion counted yet
+- [ ] **M0095-0004b3 — pg\_settings lists every GUC, from the server's registry** \(filed 2026\-12\-19 by M0095\-0004b\)
+  Kind: impl
+  Parent: M0095-0004b
+  - Proof: pg\_createsubscriber's check\_subscriber runs `SELECT setting FROM pg_catalog.pg_settings WHERE name IN ('max_logical_replication_workers', 'max_active_replication_origins', 'max_worker_processes', 'primary_slot_name') ORDER BY name` and reads rows 0\.\.3; goopg returns none and the tool crashes \(TestPort\_PgCreatesubscriber040Wire assertion 28\)\. check\_publisher reads pg\_settings the same way\.
+  - goopg's pg\_settings is a hand\-written list of 62 rows in internal/catalog/catalog\.go \(VirtualRows\), not the GUC registry; its setting column does not follow SET or postgresql\.conf\.
+  - Scope: build the rows as pg\_show\_all\_settings \(guc\_funcs\.c GetConfigOptionValues\) does — every registered variable, the session's effective value, unit, category, short/extra desc, context, vartype, source, min/max, enumvals, boot/reset value, sourcefile/line, pending\_restart — keeping the curated descriptions as data\. Needs a session\-aware virtual\-row hook \(executor Context\.AllSettings exists\)\.
+
 - [ ] **M0095-0004c — faithful re-port of psql/t/001\_basic.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
@@ -20542,6 +20553,13 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0149\-0029g
   - After VACUUM FULL on the PG primary, the standby's pg\_relation\_filenode\('large'\) is the new 16394 but `SELECT relfilenode FROM pg\_class` still says 16385 \(the OID\)\. The pg\_class cell ignores Table\.RelFileNodeOID for this table\.
   - Resume: the pg\_class view builder's relfilenode column — use the same identity as catalog\.InMemory\.RelFileNode\.
+
+- [ ] **M0150-0091 — CREATE DATABASE keeps the case of an unquoted name** \(filed 2026\-12\-19 by M0095\-0004b; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004b
+  - `CREATE DATABASE FooBar` creates `FooBar`; PG folds an unquoted identifier to lower case \(downcase\_identifier\) and creates `foobar`\. The postmaster's string\-prefix CREATE/DROP DATABASE path \(internal/postmaster/database\_ddl\.go extractFirstIdentifierSpan\) returns bare names as written\.
+  - Resume: fold unquoted names in extractFirstIdentifierSpan \(and check every caller: DROP, ALTER … RENAME, TEMPLATE, OWNER\)\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

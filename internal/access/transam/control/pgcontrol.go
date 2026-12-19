@@ -72,6 +72,10 @@ type ControlFileData struct {
 	// preserves the original bytes and a caller that leaves this field zero
 	// cannot clobber the cluster identity. M0131-S2.
 	SystemIdentifier uint64
+	// offset 8: pg_control_version (PG_CONTROL_VERSION) and offset 12:
+	// catalog_version_no, read for pg_control_system(). Decode-only.
+	PGControlVersion uint32
+	CatalogVersion   uint32
 	// offset 16: DBState enum (uint32)
 	State uint32
 	// offset 24: pg_time_t / int64 — seconds since Unix epoch
@@ -182,6 +186,8 @@ func decodeControlFileData(buf []byte) *ControlFileData {
 	le := binary.LittleEndian
 	return &ControlFileData{
 		SystemIdentifier:             le.Uint64(buf[0:]),
+		PGControlVersion:             le.Uint32(buf[8:]),
+		CatalogVersion:               le.Uint32(buf[12:]),
 		State:                        le.Uint32(buf[16:]),
 		Time:                         int64(le.Uint64(buf[24:])),
 		CheckPoint:                   le.Uint64(buf[32:]),

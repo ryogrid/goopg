@@ -7584,6 +7584,9 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 	if strings.EqualFold(tf.Name, "pg_control_checkpoint") {
 		return planPgControlCheckpoint(rv, sourceIdx)
 	}
+	if strings.EqualFold(tf.Name, "pg_control_system") {
+		return planPgControlRecord(rv, sourceIdx, "pg_control_system", PgControlSystemColumns, PgControlSystemTypes)
+	}
 	if strings.EqualFold(tf.Name, "pg_backup_stop") {
 		// pg_backup_stop([wait_for_archive]) is not SETOF: it returns one
 		// record of OUT parameters (lsn, labelfile, spcmapfile), and in FROM
@@ -8581,6 +8584,35 @@ var PgControlCheckpointColumns = []string{"checkpoint_lsn", "redo_lsn", "redo_wa
 // PgControlCheckpointTypes are the types of PgControlCheckpointColumns.
 var PgControlCheckpointTypes = []string{"pg_lsn", "pg_lsn", "text", "int4", "int4", "bool", "text", "oid",
 	"xid", "xid", "xid", "oid", "xid", "xid", "oid", "xid", "xid", "timestamptz"}
+
+// PgControlSystemColumns / PgControlSystemTypes are pg_control_system()'s
+// OUT columns (pg_proc.dat). M0095-0004b5.
+var PgControlSystemColumns = []string{"pg_control_version", "catalog_version_no", "system_identifier", "pg_control_last_modified"}
+var PgControlSystemTypes = []string{"int4", "int4", "int8", "timestamptz"}
+
+// planPgControlRecord routes a zero-argument pg_control_*() record function
+// into the shared SRF node, one column per OUT parameter. M0095-0004b5.
+func planPgControlRecord(rv parser.RangeVar, sourceIdx int16, fn string, names, types []string) (Node, rangeBinding, error) {
+	alias := rv.Alias
+	if alias == "" {
+		alias = fn
+	}
+	colNames := append([]string(nil), names...)
+	for i := range colNames {
+		if i < len(rv.Columns) {
+			colNames[i] = rv.Columns[i]
+		}
+	}
+	schema := make(Schema, len(colNames))
+	cols := make([]catalog.Column, len(colNames))
+	for i := range colNames {
+		schema[i] = SchemaColumn{Name: colNames[i], Type: catalog.Type{Name: types[i]}, SourceTableIdx: sourceIdx}
+		cols[i] = catalog.Column{Name: colNames[i], Type: catalog.Type{Name: types[i]}, Ordinal: i}
+	}
+	tbl := &catalog.Table{Name: alias, Columns: cols}
+	node := &PgAvailableWalSummaries{pos: rv.TableFunc.Pos(), Func: fn, schema: schema}
+	return node, rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}, nil
+}
 
 // planPgControlCheckpoint routes pg_control_checkpoint() into the shared
 // zero-argument SRF node (PgAvailableWalSummaries with Func set). M0149-0076.

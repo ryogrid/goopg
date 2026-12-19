@@ -58,11 +58,22 @@ func TestExtractFirstIdentifier(t *testing.T) {
 		"tpch,more":        "tpch",
 		"":                 "",
 		"   ":              "",
+		// scan.l xddouble: "" inside a quoted identifier is one quote;
+		// backslashes are ordinary (M0095-0004b3).
+		`"a""b"`:              `a"b`,
+		`"e"""`:               `e"`,
+		`"c\""d" TEMPLATE x`:  `c\"d`,
+		"\"f\x01g\"":           "f\x01g",
 	}
 	for in, want := range cases {
 		if got := extractFirstIdentifier(in); got != want {
 			t.Errorf("extractFirstIdentifier(%q) = %q, want %q", in, got, want)
 		}
+	}
+	// The span ends after the closing quote, so option parsing starts at
+	// the right place.
+	if _, end := extractFirstIdentifierSpan(` "a""b" ENCODING x`); end != 7 {
+		t.Errorf("span end = %d, want 7", end)
 	}
 }
 

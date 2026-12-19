@@ -2768,6 +2768,22 @@ func tableFuncBaseColumns(tf *parser.TableFuncRef, alias string, colAliases []st
 			cols[i] = catalog.Column{Name: names[i], Type: catalog.Type{Name: types[i]}, Ordinal: i}
 		}
 		return cols
+	case "pg_control_system":
+		// pg_control_system() → pg_control_version, catalog_version_no,
+		// system_identifier, pg_control_last_modified. Mirrors
+		// planPgControlRecord. M0095-0004b5.
+		names := []string{"pg_control_version", "catalog_version_no", "system_identifier", "pg_control_last_modified"}
+		types := []string{"int4", "int4", "int8", "timestamptz"}
+		for i := range names {
+			if i < len(colAliases) && colAliases[i] != "" {
+				names[i] = colAliases[i]
+			}
+		}
+		cols := make([]catalog.Column, len(names))
+		for i := range names {
+			cols[i] = catalog.Column{Name: names[i], Type: catalog.Type{Name: types[i]}, Ordinal: i}
+		}
+		return cols
 	case "pg_control_checkpoint":
 		// pg_control_checkpoint() → pg_controldata's checkpoint fields
 		// (misc/pg_controldata.c). Mirrors planPgControlCheckpoint. M0149-0076.

@@ -738,11 +738,25 @@ func extractFirstIdentifierSpan(s string) (name string, end int) {
 		return "", len(s)
 	}
 	if trimmed[0] == '"' {
-		close := strings.IndexByte(trimmed[1:], '"')
-		if close < 0 {
-			return "", len(s)
+		// scan.l's <xd> state: inside a quoted identifier "" is one
+		// literal quote (xddouble) and every other byte, backslashes and
+		// control characters included, is taken as is. Stopping at the
+		// first quote truncated "a""b" to a, so createdb of a name holding
+		// a quote made a different database (M0095-0004b3).
+		var b strings.Builder
+		for i := 1; i < len(trimmed); i++ {
+			if trimmed[i] != '"' {
+				b.WriteByte(trimmed[i])
+				continue
+			}
+			if i+1 < len(trimmed) && trimmed[i+1] == '"' {
+				b.WriteByte('"')
+				i++
+				continue
+			}
+			return b.String(), skipped + i + 1
 		}
-		return trimmed[1 : 1+close], skipped + 1 + close + 1
+		return "", len(s)
 	}
 	e := 0
 	for e < len(trimmed) {

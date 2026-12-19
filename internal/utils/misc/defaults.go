@@ -1846,6 +1846,16 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextPostmaster,
 		Scope:   ScopeServer,
 	}))
+	// max_active_replication_origins (PG 18, PGC_POSTMASTER, guc_tables.c:
+	// 10, 0, MAX_BACKENDS): the replication origins a subscriber may track.
+	// pg_createsubscriber reads it from the target server, and a
+	// postgresql.conf setting it must not stop the start. M0095-0004b4.
+	r.MustRegister(NewVariable(Variable{
+		Name: "max_active_replication_origins", Type: TypeInt, BootVal: "10",
+		MinVal: 0, MaxVal: 262143, // MAX_BACKENDS
+		Context: ContextPostmaster,
+		Scope:   ScopeServer,
+	}))
 	// max_parallel_apply_workers_per_subscription (PGC_SIGHUP, default 2,
 	// 0..MAX_PARALLEL_WORKER_LIMIT): parallel apply workers a streaming =
 	// parallel subscription may use. M0149-0063c.

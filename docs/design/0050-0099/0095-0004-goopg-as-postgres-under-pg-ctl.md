@@ -67,3 +67,22 @@ sockets as pqcomm\.c's `StreamServerPort` does for AF\_UNIX \(`internal/postmast
 - Not done \(ledger\): `unix_socket_permissions` is a string GUC \(PG: integer with an octal show hook\); abstract\-namespace
   sockets \(`@dir`\) are not supported; the socket lock file is not re\-touched periodically \(PG's
   `TouchSocketLockFiles`\)\.
+
+## 0004b — transcribing 040\_pg\_createsubscriber \(in progress\)
+
+`TestPort_PgCreatesubscriber040Wire` \(gated `GOOPG_TAP_040`\) runs the real `pg_createsubscriber` from a tool directory
+that holds copies of `pg_createsubscriber`, `pg_ctl`, `pg_resetwal` and `createdb` and a `postgres` that is goopg; each
+node gets its own short Unix\-socket directory \(Cluster.pm's `$node->host`\)\. It counts the .pl's 44 assertions\.
+
+Fixed while transcribing \(each one a step the script cannot pass without\):
+
+- CREATE DATABASE's quoted\-name scanner \(`extractFirstIdentifierSpan`\) stopped at the first `"`, so `""` \(scan\.l
+  xddouble\) truncated the name; createdb of a name holding a quote created a different database\.
+- `max_active_replication_origins` \(PG 18, default 10\) is registered, so a postgresql\.conf that sets it starts\.
+- `pg_control_system()` returns `pg_control_version`, `catalog_version_no`, `system_identifier` and
+  `pg_control_last_modified` from the control file \(`pgControlSystemRow`, `planPgControlRecord`\)\.
+- Harness: a server pg\_ctl starts from inside the tool inherits the tool's stdout/stderr, so the runner sets
+  `cmd.WaitDelay`\.
+
+Open \(M0095\-0004b3\): `pg_settings` is a static 62\-row list, not the GUC registry; `check_subscriber` finds none of the
+settings it reads and the tool crashes before its exit cleanup, leaving the server it started running\.
