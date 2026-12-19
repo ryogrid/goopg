@@ -25,13 +25,19 @@ import (
 // pgBackendVersion is PG_BACKEND_VERSIONSTR: what `postgres -V` prints and
 // pg_ctl / pg_createsubscriber compare against their own version.
 func pgBackendVersion() string {
+	return "postgres (PostgreSQL) " + pgServerVersion()
+}
+
+// pgServerVersion is PG_VERSION, the server_version goopg reports; every
+// tool's -V prints it after "<tool> (PostgreSQL) ".
+func pgServerVersion() string {
 	v := "18.3"
 	if r := misc.BuildDefaultRegistry(); r != nil {
 		if sv, ok := r.Get("server_version"); ok {
 			v = sv.Display()
 		}
 	}
-	return "postgres (PostgreSQL) " + v
+	return v
 }
 
 // invokedAsPostgres reports whether argv[0] names the postgres executable.

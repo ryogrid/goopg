@@ -2556,7 +2556,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
   - 2026\-12\-19 \(transcription, in progress\): internal/testport/pgctl\_001\_start\_stop\_test\.go \(TestPort\_PgCtl001StartStopWire, gated GOOPG\_TAP\_PGCTL001\) runs the real pg\_ctl \(and pg\_regress \-\-config\-auth\) from a tool directory where `postgres` and `initdb` are goopg, and counts the \.pl's 25 assertions\. First run: 11/25, stops at `pg_ctl initdb`\.
     - Manual probe past that point \(data dir from goopg init\): start \("done … server started"\), second start fails, stop, second stop fails, restart with \-\-log and the 0700/0600 modes all behave; only the group\-access step diverges\. Open children M0095\-0004f1, f2\.
-- [ ] **M0095-0004f1 — goopg runs as `initdb`** \(filed 2026\-12\-19 by M0095\-0004f\)
+- [x] **M0095-0004f1 — goopg runs as `initdb`** \(filed 2026\-12\-19 by M0095\-0004f; done 2026\-12\-19\)
+  Movement: yes — tap pg\_ctl 001\_start\_stop 11/25 → 24/25 \(GOOPG\_TAP\_PGCTL001\); TestInitdbPersonality
   Kind: impl
   Parent: M0095-0004f
   - Proof: `pg_ctl initdb --pgdata dir --options --no-sync` \(pg\_ctl 001 assertion 11\) runs the `initdb` beside pg\_ctl after find\_other\_exec checks `initdb -V` = "initdb \(PostgreSQL\) 18\.3"; goopg answers `unknown command "-V"`\. pg\_ctl 004 and other client\-tool ports call initdb the same way\.

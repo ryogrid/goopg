@@ -216,3 +216,20 @@ sends to the server\.
   registered from boot \(PL/pgSQL is built in\), GUC\_NOT\_IN\_SAMPLE, and pg\_settings shows them under Customized
   Options with their descriptions\. The DO grammar takes LANGUAGE before or after the code \(gram\.y dostmt\_opt\_list\)\.
   89/89\.
+
+## 0004f1 — goopg runs as initdb \(done 2026\-12\-19\)
+
+- Why: `pg_ctl initdb` \(pg\_ctl 001 assertion 11, and every client\-tool TAP test that builds a cluster through
+  pg\_ctl\) runs the `initdb` found beside pg\_ctl, after find\_other\_exec checks that `initdb -V` prints
+  "initdb \(PostgreSQL\) 18\.3"\. goopg answered `unknown command "-V"`\.
+- Design: `cmd/goopg/initdb_personality.go`\. When argv\[0\]'s base name is `initdb`, main dispatches to
+  runAsInitdb, as it does for `postgres`\. `-V`/`--version` prints initdb's version line \(pgServerVersion is
+  shared with the postgres personality\); `-?`/`--help` prints usage\. translateInitdbArgs maps initdb's command
+  line onto `goopg init`: `-D dir`, `-Ddir`, `--pgdata[=]dir`, a positional DATADIR, and PGDATA as the
+  fallback\. It knows which initdb options take a value, so their values are not mistaken for DATADIR\. With no
+  data directory it prints initdb\.c's "initdb: error: no data directory specified" plus the hint and exits 1\.
+- Result: pg\_ctl 001\_start\_stop went from 11/25 to 24/25\. The one remaining failure, check\_mode\_recursive
+  0750/0640, is 0004f2\.
+- Residual \(ledgered\): the other initdb options \(\-E, \-\-locale\*, \-U, \-A, \-g, \-\-no\-sync, …\) go to goopg
+  init unchanged, and goopg init does not honour them the way initdb does\. The progress and "Success\." text
+  is goopg init's, not initdb's\.
