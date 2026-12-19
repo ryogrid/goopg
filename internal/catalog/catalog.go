@@ -3203,6 +3203,9 @@ type inMemoryState struct {
 
 	// enumTypes holds user-defined enum types. M0097-0017.
 	enumTypes map[string]*EnumType
+	// tempEnumCount is the number of temp enums in enumTypes (M0095-0004i1);
+	// LookupEnum skips its per-backend scan while it is zero.
+	tempEnumCount int
 	// domains holds user-defined domain types. M0097-0017.
 	domains map[string]*Domain
 	// compositeTypeNames tracks names of composite/range/base types created via
@@ -3884,6 +3887,11 @@ type EnumType struct {
 	// a same-named enum without colliding. Mirrors Domain.DBOid. M0122-0007
 	// 4e follow-up.
 	DBOid uint32
+	// TempOwner is the owning session ("s<id>") of an enum created in pg_temp,
+	// and TempBackend the backend id that created it (-1 when unknown). Both
+	// are zero values for a permanent enum. See temp_enum.go. M0095-0004i1.
+	TempOwner   string
+	TempBackend int32
 	// NamespaceOID is the pg_type typnamespace (schema OID) this enum was
 	// created in, mirroring UserCollation.NamespaceOID. M0119-0006 (deferral
 	// ledger row 1355).
@@ -23334,6 +23342,8 @@ func (c *InMemory) DropSessionTempObjects(owner string) int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// The session's temp enums go with its temp namespace. M0095-0004i1.
+	c.dropSessionTempEnumsLocked(owner)
 	var victims []string
 	for k, t := range c.ns(DefaultDBOid).tables {
 		if t != nil && t.Temp && t.TempOwner == owner {
@@ -24544,6 +24554,11 @@ func (c *InMemory) LookupEnum(name string, dbOid ...uint32) (*EnumType, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(dbOid) > 0 {
+		// pg_temp leads the type search path: the caller's own temp enum
+		// first. M0095-0004i1.
+		if tk := c.callerTempEnumKeyLocked(dbOid[0], k); tk != "" {
+			return c.enumTypes[tk], true
+		}
 		et, ok := c.enumTypes[enumKey(dbOid[0], k)]
 		return et, ok
 	}
@@ -24565,7 +24580,7 @@ func (c *InMemory) LookupEnum(name string, dbOid ...uint32) (*EnumType, bool) {
 // M0122-0007 4e follow-up.
 func (c *InMemory) lookupEnumByNameLocked(lowerName string) *EnumType {
 	for _, et := range c.enumTypes {
-		if et.Name == lowerName {
+		if et.Name == lowerName && (et.TempOwner == "" || visibleTempEnum(et)) {
 			return et
 		}
 	}
@@ -24917,6 +24932,13 @@ func (c *InMemory) DropEnum(name string, cascade bool, dbOid ...uint32) error {
 	k := enumKey(resolveDBOid(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// The caller's own temp enum is found first, as LookupEnum does.
+	// M0095-0004i1.
+	if tk := c.callerTempEnumKeyLocked(resolveDBOid(dbOid), strings.ToLower(name)); tk != "" {
+		delete(c.enumTypes, tk)
+		c.tempEnumCount--
+		return nil
+	}
 	if _, ok := c.enumTypes[k]; !ok {
 		return fmt.Errorf("type %q does not exist", name)
 	}

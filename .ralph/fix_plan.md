@@ -2629,7 +2629,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - i1 concurrent OID generation; i2 \+ i3 make `pgbench -i` \(scale 1, partitions, \-\-init\-steps\) fail, so the builtin tpcb\-like/simple\-update/select\-only runs and the server\-side filler checks fail behind them \(no pgbench\_branches, "empty range given to random"\); i4 parameter logging; i5 pipeline implicit transaction; i6 the deleted\-prepared\-statement message\.
     - Throttling, logs and the serialization/deadlock retry runs \(status 2\) still need a re\-run after i2/i3 to tell cascade from defect\.
     - Option for the port itself: a TestPort that runs the upstream \.pl through prove would be exact by construction, and the same harness fits j–r\. It needs M0150\-0098 and perl IPC::Run on the test host\. The decision is open; the default stays a Go transcription\.
-- [ ] **M0095-0004i1 — types created in pg\_temp are session\-local** \(filed 2026\-12\-19 by M0095\-0004i\)
+- [x] **M0095-0004i1 — types created in pg\_temp are session\-local** \(filed 2026\-12\-19 by M0095\-0004i; done 2026\-12\-19\)
+  Movement: yes — tap pgbench 001 concurrent\-OID assertions 0/3 → 3/3; the \.pl's "concurrent OID generation" run \(5 clients, CREATE TYPE pg\_temp\.e AS ENUM \(1000 labels\); DROP TYPE pg\_temp\.e\) now exits 0 with processed 125/125 and empty stderr, its 3 assertions; TestTempEnumPerSession\. Scope: enums only; temp domains and composite types stay shared \(ledgered\)
   Kind: impl
   Parent: M0095-0004i
   - Proof: 001\_pgbench\_with\_server\.pl "concurrent OID generation" runs `CREATE TYPE pg_temp.e AS ENUM (…1000 labels); DROP TYPE pg_temp.e;` from 5 clients; goopg fails 4 of them with `type "e" already exists` \(3 assertions\)\.
@@ -20805,6 +20806,12 @@ completion path.
   Origin: M0095\-0004i
   - PostgreSQL::Test::Cluster's init writes `restart_after_crash = off` and `log_replication_commands = on` into every node's postgresql\.conf, and goopg refuses to start \("unknown parameter"\)\. No upstream TAP \.pl can therefore run against goopg as\-is \(found while running 001\_pgbench\_with\_server\.pl through prove\)\.
   - Resume: register both with guc\_tables\.c contexts and defaults \(restart\_after\_crash bool on, SIGHUP; log\_replication\_commands bool off, SUSET\), plus sample\-file entries; log\_replication\_commands then logs walsender commands \("received replication command: …"\)\.
+- [ ] **M0150-0099 — pass\-required regress enum fails: extra LINE/cursor lines on two errors** \(filed 2026\-12\-19 by M0095\-0004i1; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004i1
+  - enum\.sql \(inventory: pass, pass\_required\) now diffs with 0 expected\-side mismatches but 4 extra "LINE 1: … ^" cursor blocks: on "value for domain rgb violates check constraint" \(`SELECT 'purple'::rgb`, `'purple'::rainbow::rgb`\) and on "unsafe use of new value" \(`enum_last(null::bogus)`, `enum_range(null::bogus)`\)\. PG reports these errors without a position\. It already failed at 32fbf5e05, before this session's work, and at HEAD; it is not from M0095\-0004i1\.
+  - Resume: find where those two errors get a Position \(the domain check in the cast path, enum\_last/enum\_range's unsafe\-value check\) and drop it, as PG's errors carry no errposition there\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

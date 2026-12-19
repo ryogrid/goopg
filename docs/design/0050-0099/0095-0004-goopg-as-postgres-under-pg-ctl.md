@@ -362,3 +362,20 @@ sends to the server\.
   truncate/reload/checkpoint stub and runs ungated: 14/14 in about 4 s\. It needed the five children above: the
   logging collector \(h1\), ERROR/STATEMENT server\-log lines \(h2\), csvlog/jsonlog \(h3\), pg\_current\_logfile
   \(h4\) and pg\_ctl logrotate \(h5\)\.
+
+## 0004i1 — session\-local pg\_temp enum types \(done 2026\-12\-19\)
+
+- Why: pgbench 001's "concurrent OID generation" runs `CREATE TYPE pg_temp.e AS ENUM (…); DROP TYPE pg_temp.e;` from
+  five clients\. goopg kept one enum per name per database, ignoring the schema, so four clients failed with "type
+  \\"e\\" already exists"\.
+- Design \(internal/catalog/temp\_enum\.go\): an enum created in pg\_temp is registered under a key that includes its
+  owning session \("s<id>"\)\. It records the creating backend's id \(the gls label every connection carries\) and the
+  session's pg\_temp\_N namespace OID\. LookupEnum and DropEnum check the calling backend's temp enum before the
+  permanent one, because pg\_temp leads the type search path\. The name\-only fallback scan skips other backends'
+  temp enums\. DropSessionTempObjects \(backend exit\) removes the session's temp enums\.
+- DROP TYPE pg\_temp\.x only ever drops the session's temp enum; it no longer falls through to a permanent enum of
+  the same name\.
+- Temp enums get no pg\_type/pg\_enum heap rows, so a restart cannot bring them back as permanent types\.
+- Residual \(ledgered\): pg\_type/pg\_enum queries do not show temp enums; a `'x'::pg_temp.e` cast does not resolve;
+  temp domains and composite types are still shared by name; without a backend id \(gls unavailable\) every temp
+  enum is visible to every caller\.

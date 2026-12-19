@@ -28982,6 +28982,26 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		}
 		return nil
 	}
+	// CREATE TYPE pg_temp.name AS ENUM: the type lives in the session's own
+	// temporary namespace, so other sessions may create the same name
+	// (namespace.c QualifiedNameGetCreationNamespace). It gets no pg_type /
+	// pg_enum heap rows: the session's catalog entry is dropped at backend
+	// exit and must not come back as a permanent type after a restart.
+	// M0095-0004i1.
+	if owner := sessionTempOwner(o.ctx); owner != "" && isTempSchemaName(s.Schema) {
+		et, err := cat.RegisterTempEnum(s.Name, s.EnumValues, owner, cat.EnsureTempNamespace(owner), o.ctx.CurrentDatabaseOid)
+		if err != nil {
+			return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
+		}
+		et.Owner = o.currentDDLOwnerOID()
+		if o.ctx.Session != nil && o.ctx.Session.TracksDDLUndo() {
+			if o.ctx.PendingCreatedEnums == nil {
+				o.ctx.PendingCreatedEnums = make(map[string]bool)
+			}
+			o.ctx.PendingCreatedEnums[strings.ToLower(s.Name)] = true
+		}
+		return nil
+	}
 	et, err := cat.RegisterEnum(s.Name, s.EnumValues, o.ctx.CurrentDatabaseOid)
 	if err != nil {
 		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
@@ -29497,7 +29517,11 @@ func (o *ddlOp) execDropType(s *parser.DropTypeStmt) error {
 		// type (dependency.c findDependentObjects): 2BP01 under RESTRICT,
 		// reported and dropped first under CASCADE.
 		var depOID, depArrayOID uint32
-		if et, ok := cat.LookupEnum(n, o.ctx.CurrentDatabaseOid); ok {
+		// A pg_temp-qualified name means the session's temp enum only; it
+		// never falls through to a permanent enum of the same name.
+		// M0095-0004i1.
+		enumOK := !isTempSchemaName(name.Schema) || cat.HasCallerTempEnum(n, o.ctx.CurrentDatabaseOid)
+		if et, ok := cat.LookupEnum(n, o.ctx.CurrentDatabaseOid); ok && enumOK {
 			depOID, depArrayOID = et.OID, et.ArrayOID
 		} else if ct := cat.LookupCompositeType(n, o.ctx.CurrentDatabaseOid); ct != nil {
 			depOID, depArrayOID = ct.OID, ct.ArrayOID
@@ -29514,7 +29538,7 @@ func (o *ddlOp) execDropType(s *parser.DropTypeStmt) error {
 		// MaterializeWriterXID ensures a real non-zero XID is used; DROP TYPE
 		// does not call writeHeapRowReturningPG so the XID would otherwise
 		// remain InvalidTransactionID (0), which is a no-op stamp. M0097-0022.
-		if et, ok := cat.LookupEnum(n, o.ctx.CurrentDatabaseOid); ok && catalogHeapSyncAvailable(o.ctx) {
+		if et, ok := cat.LookupEnum(n, o.ctx.CurrentDatabaseOid); ok && enumOK && et.TempOwner == "" && catalogHeapSyncAvailable(o.ctx) {
 			if o.ctx.MaterializeWriterXID() == nil {
 				deleteTypeFromCatalogHeap(o.ctx, tableCatalogHeapDBOid(o.ctx), et.OID, o.ctx.Tx.XID)
 				// Also stamp the auto-generated array type row (`_name`). DU-002 slice 89.
@@ -29527,9 +29551,10 @@ func (o *ddlOp) execDropType(s *parser.DropTypeStmt) error {
 				mirrorEnumCatalogFiles(o.ctx)
 			}
 		}
-		enumErr := cat.DropEnum(n, s.Cascade, o.ctx.CurrentDatabaseOid)
-		if enumErr == nil {
-			continue // successfully dropped as enum
+		if enumOK {
+			if enumErr := cat.DropEnum(n, s.Cascade, o.ctx.CurrentDatabaseOid); enumErr == nil {
+				continue // successfully dropped as enum
+			}
 		}
 		// Stamp the composite type's pg_type rows (the type + its `_name` array)
 		// before the in-memory delete, so the OID is still resolvable. DU-002
