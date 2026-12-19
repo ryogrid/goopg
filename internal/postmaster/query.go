@@ -66,6 +66,7 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	// executor — mirroring PostgreSQL's exec_simple_query, which logs before
 	// parse. No-op when logging is disabled. root-0023.
 	stmtStart := time.Now()
+	s.noteDebugQuery(q)
 	wasLogged := s.logStatement("simple", trimmed, sess, connTx)
 	// `log_min_duration_statement` (check_log_duration, postgres.c): timed
 	// across every return path below via defer, since handleQuery's
@@ -688,6 +689,16 @@ func (s *Server) writeQueryError(w *libpq.FrameWriter, code errcodes.Code, msg s
 		{Code: libpq.FieldRoutine, Value: "postmaster.handleQuery"},
 	}
 	fields = append(fields, extra...)
+	var detail, hint string
+	for _, f := range extra {
+		switch f.Code {
+		case libpq.FieldDetail:
+			detail = f.Value
+		case libpq.FieldHint:
+			hint = f.Value
+		}
+	}
+	s.logStatementError(code, msg, detail, hint)
 	if err := w.WriteErrorResponse(fields); err != nil {
 		return err
 	}

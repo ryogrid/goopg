@@ -1750,6 +1750,16 @@ func BuildDefaultRegistry() *Registry {
 		Context:     ContextSuset,
 		Scope:       ScopeSession | ScopeTransaction,
 	}))
+	// log_min_error_statement (guc_tables.c, PGC_SUSET, default error):
+	// a failed statement at or above this level is logged with its
+	// STATEMENT line. M0095-0004h2.
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_min_error_statement", Type: TypeEnum, BootVal: "error",
+		EnumOptions: []string{"debug5", "debug4", "debug3", "debug2", "debug1", "info", "notice", "warning", "error", "log", "fatal", "panic"},
+		EnumHidden:  map[string]string{"debug": "debug2"},
+		Context:     ContextSuset,
+		Scope:       ScopeSession | ScopeTransaction,
+	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "log_error_verbosity", Type: TypeEnum, BootVal: "default",
 		EnumOptions: []string{"terse", "default", "verbose"},

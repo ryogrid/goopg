@@ -96,6 +96,13 @@ type Config struct {
 	// slog.Default().
 	Logger *slog.Logger
 
+	// ServerLog receives PostgreSQL-format server-log messages (elog.c
+	// send_message_to_server_log), such as a failed statement's ERROR and
+	// STATEMENT lines. goopg start sets it to the process's stderr, which
+	// the logging collector redirects. nil, as in embedded and unit-test
+	// servers, turns them off. M0095-0004h2.
+	ServerLog io.Writer
+
 	// LogStatement controls per-statement query logging, mirroring
 	// PostgreSQL's log_statement GUC: "none" (default), "ddl", "mod",
 	// or "all". Every received statement whose kind matches the level is

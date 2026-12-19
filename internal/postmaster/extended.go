@@ -114,6 +114,7 @@ func (s *Server) writeExtendedMessageError(w *libpq.FrameWriter, em *extendedMes
 	if em.Hint != "" {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: em.Hint})
 	}
+	s.logStatementError(em.Code, em.Message, em.Detail, em.Hint)
 	return w.WriteErrorResponse(fields)
 }
 
@@ -127,6 +128,7 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 	if err != nil {
 		return protoViolation("invalid Parse message: "+err.Error(), "postmaster.handleParseFrame")
 	}
+	s.noteDebugQuery(query)
 	nTypeOIDs, err := pr.readUint16()
 	if err != nil {
 		return protoViolation("invalid Parse message: "+err.Error(), "postmaster.handleParseFrame")

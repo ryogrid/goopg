@@ -292,3 +292,25 @@ sends to the server\.
   and stderr at the file captures the same output that PG's syslogger pipe collects\.
 - Residual \(ledgered\): no rotation yet \(h5\), stderr only \(h3\), and the records are goopg's slog text rather than
   PG's elog stderr format\. The collector does not forward the syslog destination\.
+
+## 0004h2 — server log: ERROR and STATEMENT lines \(done 2026\-12\-19\)
+
+- Why: pg\_ctl 004 waits for "division by zero" and "syntax error" in the collector's file\. goopg wrote no
+  server\-log line for a failed statement\.
+- Design: Server\.logStatementError \(internal/postmaster/server\_log\.go\) is elog\.c send\_message\_to\_server\_log
+  for a statement's ERROR in stderr format\. It writes "<log\_line\_prefix>ERROR:  msg", then DETAIL and HINT
+  \(dropped when log\_error\_verbosity is terse; verbose puts the SQLSTATE before the message\), then
+  "STATEMENT:  query" when log\_min\_error\_statement allows it\. The thresholds follow is\_log\_level\_output over
+  server\_message\_level\_options \(log\_min\_messages, and the newly registered log\_min\_error\_statement, default
+  error\)\.
+- The two central error writers call it: writeQueryError \(simple protocol\) and writeExtendedMessageError\.
+  The output goes to Config\.ServerLog, which `goopg start` sets to stderr, the collector's file when
+  logging\_collector is on\. It is nil in embedded and test servers\.
+- The backend's pid, user, database, application name and query come from its pg\_stat\_activity slot
+  \(ActivityRegistry\.LogContext\), found through the goroutine's registration\. noteDebugQuery records the query
+  text before parsing, as exec\_simple\_query and exec\_parse\_message set debug\_query\_string\. A parse error
+  therefore has a STATEMENT line, and pg\_stat\_activity\.query shows the failed text\. The backend state is
+  unchanged\.
+- Residual \(ledgered\): the thresholds and log\_line\_prefix come from the server's settings, not the
+  session's; only statement ERRORs are logged \(no WARNING/LOG/FATAL through this path\); there are no CONTEXT or
+  QUERY lines\.

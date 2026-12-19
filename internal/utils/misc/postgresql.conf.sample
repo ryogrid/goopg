@@ -370,6 +370,9 @@
 #log_temp_files = -1			# log temporary files equal or larger
 					# than the specified size in kilobytes;
 					# -1 disables, 0 logs all temp files
+#log_min_error_statement = error        # values in order of decreasing detail:
+                                        # debug5 ... debug1, info, notice,
+                                        # warning, error, log, fatal, panic
 #log_min_duration_statement = -1        # -1 disables; otherwise ms threshold
 
 # - Where to Log -

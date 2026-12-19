@@ -990,3 +990,32 @@ func lookupCurrentGoroutineLegacy() (*ActivityRegistry, int32, bool) {
 	}
 	return entry.reg, entry.procNum, true
 }
+
+// LogContext is what elog reads from MyProcPort and debug_query_string for
+// one backend: the fields of its log_line_prefix and its STATEMENT line.
+type LogContext struct {
+	PID      string
+	Database string
+	User     string
+	AppName  string
+	Query    string // the statement being run, or the last one when idle
+}
+
+// LogContext returns procNum's LogContext. ok is false for a free slot.
+func (r *ActivityRegistry) LogContext(procNum int32) (lc LogContext, ok bool) {
+	if procNum < 0 || int(procNum) >= len(r.slots) {
+		return lc, false
+	}
+	c := r.slots[procNum].cold.Load()
+	if c == nil {
+		return lc, false
+	}
+	lc = LogContext{PID: c.PID, Database: c.DatName, User: c.UserName}
+	if p := c.ApplicationName.Load(); p != nil {
+		lc.AppName = *p
+	}
+	if q := c.Query.Load(); q != nil {
+		lc.Query = *q
+	}
+	return lc, true
+}

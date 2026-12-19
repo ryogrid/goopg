@@ -2592,7 +2592,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004h
   - Proof: pg\_ctl 004 appends logging\_collector = on, log\_destination = 'stderr, csvlog, jsonlog' and log\_rotation\_age = 0, and goopg refuses to start \(unknown parameter\)\. The test then reads $PGDATA/current\_logfiles and expects "stderr log/postgresql\-\*\.log" first\.
   - Scope: register the syslogger GUCs with PG's contexts and defaults \(guc\_tables\.c: logging\_collector, log\_destination with check\_log\_destination, log\_directory 'log', log\_filename 'postgresql\-%Y\-%m\-%d\_%H%M%S\.log', log\_rotation\_age 1d, log\_rotation\_size 10MB, log\_truncate\_on\_rotation\)\. With logging\_collector on, the server's stderr goes to log\_directory/strftime\(log\_filename\) at log\_file\_mode, and current\_logfiles is written as update\_metainfo\_datafile does \(syslogger\.c\)\.
-- [ ] **M0095-0004h2 — server log: ERROR and STATEMENT lines for failed statements** \(filed 2026\-12\-19 by M0095\-0004h\)
+- [x] **M0095-0004h2 — server log: ERROR and STATEMENT lines for failed statements** \(filed 2026\-12\-19 by M0095\-0004h; done 2026\-12\-19\)
+  Movement: yes — SELECT 1/0 and `fee fi fo fum` now leave "<prefix>ERROR:  …" and "<prefix>STATEMENT:  …" lines in the server log \(manual probe, simple and extended protocol\); TestLogStatementError\. tap 004 waits for h3
   Kind: impl
   Parent: M0095-0004h
   - Proof: pg\_ctl 004 waits for "division by zero" and then "syntax error" in the stderr log; goopg's server log has no line for either failure \(probe 2026\-12\-19\)\.
@@ -20739,6 +20740,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0095\-0004c3
   - pg\_stat\_replication\.backend\_start and the text\-typed timestamp column of the view at initdb/replication\_views\.go:172 \(latest\_end\_time\) are timestamptz in PG; goopg declares text\. pg\_stat\_activity\.xact\_start is NULL for the backend running the query inside an implicit transaction, where PG shows the transaction start\.
   - Resume: declare timestamptz and render with the same helper as activityTimestamptz \(initdb/pg\_stat\_activity\_view\.go\); set the activity registry's xact start for implicit transactions\.
+- [ ] **M0150-0097 — a statement goopg cannot parse reports goopg's own text, not PG's syntax error** \(filed 2026\-12\-19 by M0095\-0004h2; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004h2
+  - `fee fi fo fum` returns `syntax error at or near "unsupported statement (got fee)"`, where PG says `syntax error at or near "fee"` with the token's position\. The goopg text reaches clients and, since h2, the server log\.
+  - Resume: find where internal/postmaster or the parser builds "unsupported statement \(got …\)" and report gram\.y's error with the offending token and its cursor position, as scanner\_yyerror does\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

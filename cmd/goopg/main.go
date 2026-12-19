@@ -417,6 +417,9 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	cfg := postmaster.Config{
 		Address: *addr,
 		Logger:  logger,
+		// The ERROR/STATEMENT server-log lines go to stderr, which the
+		// logging collector redirects to its file (M0095-0004h2).
+		ServerLog: stderr,
 		// GOOPG_LOG_STATEMENT enables per-statement query logging
 		// (none|ddl|mod|all), mirroring PostgreSQL's log_statement. Off by
 		// default; used by the WordPress-on-goopg verification flow to
