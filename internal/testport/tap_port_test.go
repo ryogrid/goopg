@@ -41,18 +41,6 @@ func TestPort_PgCtl002Status(t *testing.T) {
 	}
 }
 
-func TestPort_PgCtl003PromoteAdapted(t *testing.T) {
-	// upstream: postgres/src/bin/pg_ctl/t/003_promote.pl
-	// goopg v0 has no replication/promote mode; we port this as a control-plane
-	// checkpoint smoke covering an online sync operation.
-	c := newCluster(t, "pgctl003")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	if err := c.Checkpoint(); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestPort_PgCtl004LogrotateAdapted(t *testing.T) {
 	// upstream: postgres/src/bin/pg_ctl/t/004_logrotate.pl
 	// goopg v0 uses a single append log file; ported as truncate+reload+append.

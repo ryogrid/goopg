@@ -263,3 +263,12 @@ sends to the server\.
   stub and runs ungated: 25/25\. It uses the real pg\_ctl with goopg as `postgres` \(0004b1\) and `initdb`
   \(0004f1\)\. It covers the group\-access modes \(0004f2\) and a server that survives losing its inherited stdout
   \(SIGPIPE ignored, 0004f2\)\.
+
+## 0004g — pg\_ctl 003\_promote faithful port \(done 2026\-12\-19\)
+
+- TestPort\_PgCtl003Promote \(internal/testport/pgctl\_003\_promote\_test\.go\) replaces the CHECKPOINT stub
+  TestPort\_PgCtl003PromoteAdapted: 12/12 on the first run, with no engine change\. The real pg\_ctl promote
+  reports its three failures against goopg as against PostgreSQL: the missing directory, the missing PID file,
+  and "not in standby mode", which pg\_ctl reads from pg\_control's state on a primary\. On a streaming standby,
+  `--no-wait` promote \(the promote signal file plus SIGUSR1\) is followed by polling, and the default promote
+  waits until pg\_control reports DB\_IN\_PRODUCTION\.

@@ -2569,7 +2569,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004f
   - Proof: after `chmod_recursive(data, 0750, 0640)` and `pg_ctl start`, check\_mode\_recursive\(data, 0750, 0640\) \(pg\_ctl 001 assertion 24\) fails — goopg creates postmaster\.pid and pg\_internal\.init \(global and per database\) 0600\. PG: checkDataDir → SetDataDirectoryCreatePerm\(st\_mode\) sets pg\_dir\_create\_mode/pg\_file\_create\_mode 0750/0640 and umask\(pg\_mode\_mask\) when the data directory allows group read \(common/file\_perm\.c\); data\_directory\_mode shows it\.
   - Scope: read the data directory's mode at startup and create every server file/directory with the group\-aware modes \(goopg init's \-\-allow\-group\-access too\); data\_directory\_mode reports it\.
-- [ ] **M0095-0004g — faithful re-port of pg\_ctl/t/003\_promote.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004g — faithful re-port of pg\_ctl/t/003\_promote.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-19\)
+  Movement: yes — tap pg\_ctl 003\_promote: the faithful TestPort\_PgCtl003Promote \(12/12 on the first run, ungated, two passing runs\) replaces the 0\-of\-9 stub TestPort\_PgCtl003PromoteAdapted; inventory row P\-004 names it\. No engine blocker: real pg\_ctl promote, \-\-no\-wait and the default wait already drive goopg standbys
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_PgCtl003PromoteAdapted \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 0 of ~9 \(init, start, CHECKPOINT\)\.
