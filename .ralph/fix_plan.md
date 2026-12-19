@@ -2584,6 +2584,33 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - Missing upstream sections: logging\_collector with stderr/csvlog/jsonlog; current\_logfiles; pg\_current\_logfile\(fmt\); pg\_ctl logrotate and the error in the rotated file\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - 2026\-12\-19 \(transcription, in progress\): internal/testport/pgctl\_004\_logrotate\_test\.go \(TestPort\_PgCtl004LogrotateWire, gated GOOPG\_TAP\_PGCTL004\) counts the \.pl's 14 assertions\. First run: 0/14, because the node does not start \(`unknown parameter "logging_collector"`\)\.
+    - Probe: goopg writes no server\-log line for a failed statement \(SELECT 1/0, a syntax error\), registers none of logging\_collector / log\_destination / log\_directory / log\_filename / log\_rotation\_\* / log\_truncate\_on\_rotation / log\_min\_error\_statement, and handles no SIGUSR1\. Open children M0095\-0004h1 … h5, depth\-first\.
+- [ ] **M0095-0004h1 — logging collector: the syslogger GUCs, the stderr log file and current\_logfiles** \(filed 2026\-12\-19 by M0095\-0004h\)
+  Kind: impl
+  Parent: M0095-0004h
+  - Proof: pg\_ctl 004 appends logging\_collector = on, log\_destination = 'stderr, csvlog, jsonlog' and log\_rotation\_age = 0, and goopg refuses to start \(unknown parameter\)\. The test then reads $PGDATA/current\_logfiles and expects "stderr log/postgresql\-\*\.log" first\.
+  - Scope: register the syslogger GUCs with PG's contexts and defaults \(guc\_tables\.c: logging\_collector, log\_destination with check\_log\_destination, log\_directory 'log', log\_filename 'postgresql\-%Y\-%m\-%d\_%H%M%S\.log', log\_rotation\_age 1d, log\_rotation\_size 10MB, log\_truncate\_on\_rotation\)\. With logging\_collector on, the server's stderr goes to log\_directory/strftime\(log\_filename\) at log\_file\_mode, and current\_logfiles is written as update\_metainfo\_datafile does \(syslogger\.c\)\.
+- [ ] **M0095-0004h2 — server log: ERROR and STATEMENT lines for failed statements** \(filed 2026\-12\-19 by M0095\-0004h\)
+  Kind: impl
+  Parent: M0095-0004h
+  - Proof: pg\_ctl 004 waits for "division by zero" and then "syntax error" in the stderr log; goopg's server log has no line for either failure \(probe 2026\-12\-19\)\.
+  - Scope: errfinish's server\-log path \(elog\.c send\_message\_to\_server\_log\): an error at or above log\_min\_messages is logged as "<log\_line\_prefix>ERROR:  <msg>", followed by "STATEMENT:  <query>" per log\_min\_error\_statement \(register that GUC, default error\)\. log\_error\_verbosity adds DETAIL, HINT and so on\.
+- [ ] **M0095-0004h3 — csvlog and jsonlog destinations** \(filed 2026\-12\-19 by M0095\-0004h\)
+  Kind: impl
+  Parent: M0095-0004h
+  - Proof: pg\_ctl 004 expects csvlog and jsonlog lines in current\_logfiles and both errors in each file\.
+  - Scope: csvlog\.c write\_csvlog and jsonlog\.c write\_jsonlog record formats, the \.csv / \.json file names derived from log\_filename, and both destinations in current\_logfiles\.
+- [ ] **M0095-0004h4 — pg\_current\_logfile\(\[text\]\)** \(filed 2026\-12\-19 by M0095\-0004h\)
+  Kind: impl
+  Parent: M0095-0004h
+  - Proof: pg\_ctl 004 checks SELECT pg\_current\_logfile\('stderr'/'csvlog'/'jsonlog'\) against current\_logfiles six times\.
+  - Scope: misc\.c pg\_current\_logfile: read current\_logfiles, return the path for the requested format, or the first line's path with no argument; NULL when the collector is off; "log format \"%s\" is not supported" for any other format\.
+- [ ] **M0095-0004h5 — pg\_ctl logrotate: rotate the collector's files** \(filed 2026\-12\-19 by M0095\-0004h\)
+  Kind: impl
+  Parent: M0095-0004h
+  - Proof: pg\_ctl 004 runs `pg_ctl logrotate` \(it writes $PGDATA/logrotate and sends SIGUSR1\) and waits for current\_logfiles to change; goopg handles no SIGUSR1\.
+  - Scope: the postmaster's SIGUSR1 → CheckLogrotateSignal → the syslogger's rotation \(logfile\_rotate with a new strftime name\), which rewrites current\_logfiles; also pg\_rotate\_logfile\(\) and size/age\-based rotation\.
 - [ ] **M0095-0004i — faithful re-port of pgbench/t/001\_pgbench\_with\_server.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
