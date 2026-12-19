@@ -147,6 +147,14 @@ func (s *Server) logStatement(proto string, sql string, sess *misc.SessionRegist
 	if lvl != logStmtAll && !lvl.shouldLog(leadingKeyword(sql)) {
 		return false
 	}
+	if s.cfg.ServerLog != nil || s.cfg.LogRecords != nil {
+		// exec_simple_query / exec_execute_message's ereport(LOG,
+		// errmsg("statement: %s"), errhidestmt(true)) goes through elog's
+		// server log: a "<prefix>LOG:  statement: …" line with the query
+		// text verbatim (no quoting), as PG's stderr log has it. M0095-0004m5.
+		s.logServerLogLine("statement: "+strings.TrimSpace(sql), s.logLinePrefix(sess, connTx))
+		return true
+	}
 	attrs := s.prefixAttr(sess, connTx)
 	attrs = append(attrs, "proto", proto)
 	if connTx != nil && connTx.InExplicit() {

@@ -717,3 +717,17 @@ sends to the server\.
   ICU hint; check\_encoding\_locale\_matches compares a utf8 codeset with the database encoding; and from a template
   other than template0 both must equal the template's \(\"C\", as every goopg pg\_database row says\)\.
 - The datcollate / datctype of the new database are still rendered as \"C\" \(deferral ledger\)\.
+
+## 0004m5 — log\_statement lines in elog's stderr format \(done 2026\-12\-20\)
+
+- scripts/t/020\_createdb\.pl tests 44 and 48 \(issues\_sql\_like\) match `statement: CREATE DATABASE foobar6s STRATEGY
+  "WAL_LOG" TEMPLATE foobar2` in the server log\. goopg wrote the statement through its structured logger as
+  `msg="statement: …"`, which escapes the double quotes, so the match failed\.
+- logStatement \(internal/postmaster/statement\_log\.go\) now writes `<log_line_prefix>LOG:  statement: <query>` to the
+  PG\-format server log \(Config\.ServerLog, stderr in every real server\) through logServerLogLine
+  \(server\_log\.go\), and a LOG record for csvlog / jsonlog, as exec\_simple\_query's ereport\(LOG\) does\. The structured
+  line remains only for servers built without a server log \(unit tests\)\. tapnode's log reader passes PG\-format lines
+  through unchanged\.
+- With this the upstream \.pl passes 52/52 against goopg\.
+- The duration lines \(logDuration\) and the other LOG\-level reports still go through the structured logger
+  \(deferral ledger\)\.

@@ -3,6 +3,7 @@ package postmaster
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -350,5 +351,33 @@ func TestServerLogLinePrefix(t *testing.T) {
 	}
 	if _, ok := (*records)[0].attrs["prefix"]; ok {
 		t.Errorf("empty log_line_prefix: unexpectedly attached a prefix attr: %+v", (*records)[0])
+	}
+}
+
+// TestLogStatementWritesPGServerLog pins the log_statement line in elog's
+// stderr format when the server has a PG-format server log (every real
+// server: cmd/goopg wires stderr): "<prefix>LOG:  statement: <query>" with
+// the query verbatim — scripts/t/020_createdb.pl tests 44/48 match
+// `statement: CREATE DATABASE foobar6s STRATEGY "WAL_LOG" TEMPLATE foobar2`,
+// which a quoted structured msg="…" field breaks. M0095-0004m5.
+func TestLogStatementWritesPGServerLog(t *testing.T) {
+	logger, records := newCapturingLogger()
+	reg := misc.BuildDefaultRegistry()
+	var buf strings.Builder
+	s := &Server{cfg: Config{Logger: logger, Registry: reg, ServerLog: &buf}, logStmtLevel: logStmtAll}
+	if err := reg.Set("log_line_prefix", "[%p] ", misc.SourceConfigFile); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	sess := misc.NewSessionRegistry(reg)
+	connTx := &connTxState{DBName: "postgres", BackendPID: 42}
+	if !s.logStatement("simple", `CREATE DATABASE foobar6s STRATEGY "WAL_LOG" TEMPLATE foobar2;`+"\n", sess, connTx) {
+		t.Fatal("logStatement reported nothing logged")
+	}
+	want := "[42] LOG:  statement: CREATE DATABASE foobar6s STRATEGY \"WAL_LOG\" TEMPLATE foobar2;\n"
+	if buf.String() != want {
+		t.Errorf("server log = %q, want %q", buf.String(), want)
+	}
+	if len(*records) != 0 {
+		t.Errorf("structured logger also got %d records", len(*records))
 	}
 }

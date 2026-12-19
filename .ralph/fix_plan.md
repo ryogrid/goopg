@@ -2844,7 +2844,9 @@ assert s.count(old)==1
   Parent: M0095-0004m
   - Proof: \.pl tests 34, 37: `createdb --lc-collate \"foo'; SELECT '1\"` must fail with `invalid LC_COLLATE locale name` \(or the template\-incompatibility error\); goopg's message differs \(prove of the upstream \.pl against goopg 2026\-12\-20\)\.
   - Scope: dbcommands\.c check\_encoding\_locale\_matches / check\_locale for LC\_COLLATE and LC\_CTYPE\.
-- [ ] **M0095-0004m5 — log\_statement lines are written unescaped, as PG's stderr log** \(filed 2026\-12\-20 by M0095\-0004m\)
+- [x] **M0095-0004m5 — log\_statement lines are written unescaped, as PG's stderr log** \(filed 2026\-12\-20 by M0095\-0004m; done 2026\-12\-20\)
+  Movement: yes — tap scripts 020 \(prove of the upstream \.pl\) 50/52 → 52/52 \(all pass\); TestLogStatementWritesPGServerLog
+  - Done: logStatement writes `<prefix>LOG:  statement: <query>` to the PG\-format server log \(and a csvlog/jsonlog LOG record\) via logServerLogLine; the structured slog line remains only when no server log is configured\. TestPort\_Subscription014Binary still passes\.
   Kind: impl
   Parent: M0095-0004m
   - Proof: \.pl tests 44, 48 \(issues\_sql\_like\) expect `statement: CREATE DATABASE foobar6s STRATEGY \"WAL_LOG\" TEMPLATE foobar2` in the server log; goopg writes the statement inside a structured `msg=\"statement: …\"` field with `\"` escaped as `\\\"` \(prove of the upstream \.pl against goopg 2026\-12\-20\)\.

@@ -135,6 +135,43 @@ func (s *Server) logStatementError(code errcodes.Code, msg, detail, hint, errCtx
 	}
 }
 
+// logServerLogLine writes one LOG-level message to the server log in elog's
+// stderr format ("<log_line_prefix>LOG:  <message>") and, when csvlog or
+// jsonlog is collecting, as a LOG record. prefix is the expanded
+// log_line_prefix. The message is written as is: elog quotes nothing.
+// LOG is always at or above log_min_messages' useful range (is_log_level_output
+// puts LOG above ERROR), so no threshold applies here. M0095-0004m5.
+func (s *Server) logServerLogLine(msg, prefix string) {
+	if s.cfg.ServerLog != nil {
+		serverLogMu.Lock()
+		_, _ = s.cfg.ServerLog.Write([]byte(prefix + "LOG:  " + msg + "\n"))
+		serverLogMu.Unlock()
+	}
+	if s.cfg.LogRecords != nil {
+		lc, f, _ := s.serverLogPrefix()
+		rec := syslogger.Record{
+			Time:        formatLogLinePrefix("%m", f),
+			User:        lc.User,
+			Database:    lc.Database,
+			PID:         int(f.PID),
+			Severity:    "LOG",
+			SQLState:    "00000",
+			Message:     msg,
+			AppName:     lc.AppName,
+			BackendType: strings.ReplaceAll(lc.BackendType, "_", " "),
+		}
+		if rec.BackendType == "" {
+			rec.BackendType = "client backend"
+		}
+		if lc.BackendStart != 0 {
+			start := time.Unix(0, lc.BackendStart)
+			rec.SessionStart = start.In(f.Time.Location()).Format("2006-01-02 15:04:05 MST")
+			rec.SessionID = strconv.FormatInt(start.Unix(), 16) + "." + strconv.FormatUint(uint64(f.PID), 16)
+		}
+		s.cfg.LogRecords.WriteRecord(rec)
+	}
+}
+
 // noteDebugQuery records q as the backend's current statement before it is
 // parsed, as exec_simple_query and exec_parse_message set
 // debug_query_string and report the query text first. A parse or analysis
