@@ -2629,6 +2629,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - i1 concurrent OID generation; i2 \+ i3 make `pgbench -i` \(scale 1, partitions, \-\-init\-steps\) fail, so the builtin tpcb\-like/simple\-update/select\-only runs and the server\-side filler checks fail behind them \(no pgbench\_branches, "empty range given to random"\); i4 parameter logging; i5 pipeline implicit transaction; i6 the deleted\-prepared\-statement message\.
     - Throttling, logs and the serialization/deadlock retry runs \(status 2\) still need a re\-run after i2/i3 to tell cascade from defect\.
     - Option for the port itself: a TestPort that runs the upstream \.pl through prove would be exact by construction, and the same harness fits j–r\. It needs M0150\-0098 and perl IPC::Run on the test host\. The decision is open; the default stays a Go transcription\.
+  - 2026\-12\-19 \(prove re\-run after i1–i6\): 455/469 \(was 412\)\. The 14 left are two blockers, filed as i7 \(4 assertions\) and i8 \(10 assertions\)\.
 - [x] **M0095-0004i1 — types created in pg\_temp are session\-local** \(filed 2026\-12\-19 by M0095\-0004i; done 2026\-12\-19\)
   Movement: yes — tap pgbench 001 concurrent\-OID assertions 0/3 → 3/3; the \.pl's "concurrent OID generation" run \(5 clients, CREATE TYPE pg\_temp\.e AS ENUM \(1000 labels\); DROP TYPE pg\_temp\.e\) now exits 0 with processed 125/125 and empty stderr, its 3 assertions; TestTempEnumPerSession\. Scope: enums only; temp domains and composite types stay shared \(ledgered\)
   Kind: impl
@@ -2700,6 +2701,16 @@ assert s.count(old)==1
   Parent: M0095-0004i
   - Proof: "pgbench script error: sql syntax error" expects stderr /prepared statement .\* does not exist/; goopg reports a different message \(1 assertion\)\.
   - Scope: find what goopg returns when a Bind names a statement that is not prepared, and return PG's 26000 `prepared statement "%s" does not exist` \(postgres\.c exec\_bind\_message / FetchPreparedStatement\)\.
+- [ ] **M0095-0004i7 — constraint index tablespace: PRIMARY KEY / UNIQUE … USING INDEX TABLESPACE name** \(filed 2026\-12\-19 by M0095\-0004i\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: `pgbench -i --index-tablespace=… ` \(the \.pl's "pgbench scale 1 initialization", 4 assertions\) runs `alter table pgbench_branches add primary key (bid) using index tablespace "regress_pgbench_tap_1_ts"`; goopg: syntax error at or near "using"\. The column form \(`a int primary key using index tablespace pg_default`\) fails the same way \(probe 2026\-12\-19\)\.
+  - Scope: gram\.y OptConsTableSpace \(`USING INDEX TABLESPACE name`\) after the key column list / column constraint for PRIMARY KEY, UNIQUE and EXCLUDE, in CREATE TABLE and ALTER TABLE ADD CONSTRAINT; the constraint's index is created in that tablespace \(pg\_class\.reltablespace, 0 for the database default\)\. Read the parser playbook \(§12\) first; regenerate goldens\.
+- [ ] **M0095-0004i8 — PL/pgSQL variables named with unreserved keywords \(DECLARE exists boolean\)** \(filed 2026\-12\-19 by M0095\-0004i\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: the \.pl's serialization and deadlock retry scripts \(10 assertions\) run a DO block declaring `exists boolean;`; goopg: "invalid PL/pgSQL DO body: plpgsql: syntax error … expected variable name in DECLARE section"\. PG accepts it: pl\_gram\.y decl\_varname takes any identifier or unreserved PL/pgSQL keyword, and EXISTS is not a PL/pgSQL keyword at all\.
+  - Scope: the PL/pgSQL declaration parser accepts identifiers that are SQL keywords \(and PL/pgSQL unreserved keywords\) as variable names, and statements using them \(`exists := …`, `INTO STRICT exists`, `IF NOT exists`\) resolve to the variable\. Then re\-run the two retry cases: the serialization failure and deadlock retries may show further gaps\.
 - [ ] **M0095-0004j — faithful re-port of pgbench/t/002\_pgbench\_no\_server.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
