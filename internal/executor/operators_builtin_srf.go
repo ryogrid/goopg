@@ -19,6 +19,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 type builtinSRFFunc func(ctx *Context, args []Datum) ([]Row, error)
@@ -31,6 +32,25 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 	"pg_logical_slot_peek_binary_changes": pgLogicalSlotPeekBinaryChanges,
 	"pg_logical_slot_get_changes":         pgLogicalSlotGetChanges,
 	"pg_logical_slot_peek_changes":        pgLogicalSlotPeekChanges,
+
+	"pg_timezone_names": pgTimezoneNames,
+}
+
+// pgTimezoneNames is datetime.c pg_timezone_names(): every zone of the tz
+// database with its abbreviation, UTC offset and DST flag at the current
+// time — the rows the pg_timezone_names view shows. M0095-0004d1.
+func pgTimezoneNames(_ *Context, _ []Datum) ([]Row, error) {
+	zones := misc.TimezoneNames(time.Now())
+	rows := make([]Row, 0, len(zones))
+	for _, z := range zones {
+		rows = append(rows, Row{
+			NewStringDatum(z.Name),
+			NewStringDatum(z.Abbrev),
+			NewIntervalDatumFull(0, 0, int64(z.Offset)*1_000_000),
+			NewBoolDatum(z.IsDST),
+		})
+	}
+	return rows, nil
 }
 
 // builtinSRFNotStrict names the functions whose NULL arguments are

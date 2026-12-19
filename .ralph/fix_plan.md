@@ -2519,11 +2519,14 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
   - 2026\-12\-19 \(transcription, in progress\): internal/testport/psql\_010\_tab\_completion\_test\.go \(TestPort\_Psql010TabCompletionWire, gated GOOPG\_TAP\_P010, linux\) drives an interactive psql \(readline\) on a pseudo\-terminal opened through /dev/ptmx, as BackgroundPsql's interactive mode does \(stdin/stdout on the pty, stderr on a pipe, the ready banner, query\_until\), and counts the \.pl's 89 assertions\. First run: 45/89 — the run stops at the timezone step \(a query\_until timeout ends it, as in the \.pl\)\.
     - Probe with the timezone steps skipped locally: 72 pass, the plpgsql GUC steps time out; with both groups skipped every other assertion passes \(84/84\)\. Open children M0095\-0004d1, d2\.
-- [ ] **M0095-0004d1 — pg\_timezone\_names\(\) as a set\-returning function in FROM** \(filed 2026\-12\-19 by M0095\-0004d\)
+- [x] **M0095-0004d1 — pg\_timezone\_names\(\) as a set\-returning function in FROM** \(filed 2026\-12\-19 by M0095\-0004d\)
   Kind: impl
   Parent: M0095-0004d
   - Proof: `SET timezone TO am<TAB>` / `new_<TAB>` \(010 assertions 46\-47\): tab\-complete\.c's Query\_for\_list\_of\_timezone\_names\_quoted\_\* runs `SELECT pg_catalog.quote_literal(name) AS name FROM pg_catalog.pg_timezone_names() WHERE …`; goopg answers `table-valued function "pg_timezone_names" not supported`, readline completes nothing and the step times out\.
   - Scope: pg\_timezone\_names\(\) \(OUT name, abbrev, utc\_offset, is\_dst — datetime\.c pg\_timezone\_names\) as an SRF in FROM, sharing the rows the pg\_timezone\_names view already has \(catalog TimezoneNameRow\)\.
+  - 2026\-12\-19 \(done\): pg\_timezone\_names is a builtin SRF \(optimizer/planner\_builtin\_srf\.go spec, catalog/builtin\_srf\_columns\.go columns name/abbrev/utc\_offset/is\_dst, executor/operators\_builtin\_srf\.go pgTimezoneNames over misc\.TimezoneNames — the view's rows\)\.
+    - Test: TestPgTimezoneNamesSRF\.
+  Movement: yes — tap 010 45/89 → 74/89 \(stops at d2\)
 - [ ] **M0095-0004d2 — PL/pgSQL's custom GUCs and DO … LANGUAGE after the body** \(filed 2026\-12\-19 by M0095\-0004d\)
   Kind: impl
   Parent: M0095-0004d
