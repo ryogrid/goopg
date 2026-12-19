@@ -95,6 +95,39 @@ func DecodeCopyTextRowDelim(line []byte, cols []catalog.Column, delim byte, null
 	return datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
 }
 
+// decodeCopyTextRowDefaults is DecodeCopyTextRowDelim with COPY FROM's
+// DEFAULT marker def; it also reports which fields matched it.
+func decodeCopyTextRowDefaults(line []byte, cols []catalog.Column, delim byte, nullStr, def string, timeZone string, dateOrder ...string) (Row, []bool, error) {
+	if len(cols) == 0 {
+		row, err := decodeZeroColumnCopyRow(trimCopyLineCR(line))
+		return row, nil, err
+	}
+	fields, err := splitCopyTextFieldsDefault(line, delim, nullStr, &def)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(fields) != len(cols) {
+		return nil, nil, fmt.Errorf("COPY: row has %d fields, expected %d", len(fields), len(cols))
+	}
+	row, err := datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
+	return row, copyDefaultMask(fields), err
+}
+
+// copyDefaultMask reports which fields matched the DEFAULT marker; nil when
+// none did.
+func copyDefaultMask(fields []copyField) []bool {
+	var mask []bool
+	for i, f := range fields {
+		if f.isDefault {
+			if mask == nil {
+				mask = make([]bool, len(fields))
+			}
+			mask[i] = true
+		}
+	}
+	return mask
+}
+
 // errCopyExtraData is PG's error for input past the last expected column.
 var errCopyExtraData = errors.New("extra data after last expected column")
 
@@ -119,7 +152,8 @@ func decodeZeroColumnCopyRow(line []byte) (Row, error) {
 func datumsFromCopyFields(fields []copyField, cols []catalog.Column, timeZone string, dateOrder ...string) (Row, error) {
 	row := make(Row, len(cols))
 	for i, raw := range fields {
-		if raw.isNull {
+		if raw.isNull || raw.isDefault {
+			// A DEFAULT-marked field is filled by the caller.
 			row[i] = NullDatum
 			continue
 		}
@@ -135,6 +169,10 @@ func datumsFromCopyFields(fields []copyField, cols []catalog.Column, timeZone st
 type copyField struct {
 	bytes  []byte
 	isNull bool
+	// isDefault marks a field equal to COPY FROM's DEFAULT marker: it takes
+	// the column's default and no input function runs (copyfromparse.c
+	// NextCopyFrom, cstate->defaults[m]).
+	isDefault bool
 }
 
 // splitCopyTextFields splits one COPY-text row on the delimiter (tab by
@@ -144,6 +182,13 @@ type copyField struct {
 // distinct from the literal two-byte string "\N", which would have
 // to be written `\\N` on the wire.
 func splitCopyTextFields(line []byte, delim byte, nullStr string) ([]copyField, error) {
+	return splitCopyTextFieldsDefault(line, delim, nullStr, nil)
+}
+
+// splitCopyTextFieldsDefault is splitCopyTextFields with COPY FROM's DEFAULT
+// marker: a raw field (before backslash processing, as
+// CopyReadAttributesText compares it) equal to *def is marked isDefault.
+func splitCopyTextFieldsDefault(line []byte, delim byte, nullStr string, def *string) ([]copyField, error) {
 	// Phase 1: split on unescaped tabs. Backslash escapes are NOT
 	// processed here — we first find tab boundaries, then unescape
 	// each field in phase 2. This prevents a trailing `\` in a
@@ -163,6 +208,10 @@ func splitCopyTextFields(line []byte, delim byte, nullStr string) ([]copyField, 
 	for _, raw := range rawFields {
 		if bytes.Equal(raw, nullBytes) {
 			out = append(out, copyField{isNull: true})
+			continue
+		}
+		if def != nil && string(raw) == *def {
+			out = append(out, copyField{isDefault: true})
 			continue
 		}
 		cf, err := unescapeCopyTextField(raw)

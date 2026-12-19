@@ -2480,11 +2480,15 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Tests: TestParseReportsAnalysisErrors \(postmaster\); pgbench \-M prepared unchanged; sample ports \(subscription 001, isolation drop\-index\-concurrently\-1, pg\_createsubscriber 040, pg\_recvlogical 030\) pass\.
     - Not done \(ledger\): syntax errors and utility statements still fail at Execute; the multi\-command and parameter\-type checks of exec\_parse\_message\.
   Movement: yes — tap psql 001\_basic 110/126 → 111/126 \(assertion 51\)
-- [ ] **M0095-0004c2 — COPY FROM … \(DEFAULT 'string'\)** \(filed 2026\-12\-19 by M0095\-0004c\)
+- [x] **M0095-0004c2 — COPY FROM … \(DEFAULT 'string'\)** \(filed 2026\-12\-19 by M0095\-0004c\)
   Kind: impl
   Parent: M0095-0004c
   - Proof: `\copy copy_default from file with (format 'csv', default 'placeholder')` \(assertions 66\-68\) fails with `option "default" not recognized`\. PG 16\+ copyfrom\.c: a field equal to the DEFAULT string takes the column's default expression \(ProcessCopyOptions "default", CopyFromTextLikeOneRow defaults\[\]\)\.
   - Resume: goopg's COPY option parser and the text/csv field loop; PG's checks \(not with binary, not in COPY TO, must differ from NULL/delimiter/quote\)\.
+  - 2026\-12\-19 \(done\): internal/optimizer/copy\.go validates DEFAULT in ProcessCopyOptions order \(duplicate, BINARY, newline/CR, COPY TO, delimiter, CSV quote, equal to NULL\); copy\_text\.go / copy\_csv\.go mark a raw field equal to the marker \(TEXT before backslash processing, CSV with its quotes so a quoted marker is data; NULL wins\); copy\.go fillMarkedDefaults evaluates the listed column's DEFAULT per row and coerces it, 22P04 "unexpected default marker in COPY data" for a column without one\.
+    - Tests: TestCopyFromDefaultOption \(executor\), DEFAULT rows in the optimizer's COPY option table\.
+    - Found nearby \(filed M0150\-0094\): pass\-required copydml fails 3/116 already at c77a8f4c9 — COPY \(DML … RETURNING\) TO STDOUT emits its row after the AFTER\-trigger NOTICE\.
+  Movement: yes — tap psql 001\_basic 111/126 → 114/126; regress copy 49→46, copy2 225→193
 - [ ] **M0095-0004c3 — now\(\) - pg\_stat\_activity\.backend\_start** \(filed 2026\-12\-19 by M0095\-0004c\)
   Kind: impl
   Parent: M0095-0004c
@@ -20639,6 +20643,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0095\-0004b5
   - pg\_subscription is a shared catalog \(relisshared, global/6100\): PG shows every database's subscriptions, each with its subdbid\. goopg's per\-connection rows \(internal/postmaster/dispatch\.go subscriptionRowsForDBOid, M0119\-0004 per\-DB scoping\) list only the connecting database's; the initdb fallback view already lists all\.
   - Resume: build the per\-connection rows from PubSub\.Subscriptions\(\) \(all databases\); keep the per\-database lookups that need scoping \(LookupSubscription by name\) as they are; check pg\_dump's subscription query and the subscription TAP ports\.
+- [ ] **M0150-0094 — copydml: COPY \(DML … RETURNING\) TO STDOUT row arrives after the AFTER trigger's NOTICE** \(filed 2026\-12\-19 by M0095\-0004c2; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004c2
+  - The pass\-required regress case copydml now fails 3/116 \(measured on HEAD and at c77a8f4c9, so older than this session's commits\): for `copy (insert … returning id) to stdout` with BEFORE and AFTER row triggers, PG prints BEFORE NOTICE, the row, then AFTER NOTICE — the COPY TO DestReceiver sends each row as the RETURNING produces it, and the AFTER ROW trigger fires at the end of the statement\. goopg sends the data row after the AFTER NOTICE \(same for UPDATE and DELETE\)\.
+  - Resume: the COPY \(query\) TO STDOUT path — rows are buffered until the DML finishes; stream each row \(CopyData\) before the AFTER\-trigger queue runs, or queue the notices in order\. Bisect the regression first \(the inventory still says pass\)\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

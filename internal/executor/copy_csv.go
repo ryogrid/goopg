@@ -20,6 +20,10 @@ type copyToFormat struct {
 	quote   byte
 	escape  byte
 	nullStr string
+	// hasDefault / defaultStr are COPY FROM's DEFAULT 'string' (PG 16+): an
+	// unquoted raw field equal to it takes the column's default.
+	hasDefault bool
+	defaultStr string
 	// forceQuote selects the columns (by name) that are always quoted in
 	// CSV output. forceQuoteAll is the `FORCE QUOTE *` form.
 	forceQuote    map[string]bool
@@ -65,6 +69,8 @@ func copyToFormatFromOptions(opts []parser.CopyOption) copyToFormat {
 			}
 		case "null":
 			f.nullStr = o.Value
+		case "default":
+			f.hasDefault, f.defaultStr = true, o.Value
 		case "force_quote":
 			if o.Star {
 				f.forceQuoteAll = true
@@ -165,23 +171,32 @@ var errCsvIncompleteRecord = errors.New("COPY CSV: record continues on the next 
 // input functions through datumsFromCopyFields, so the CSV and TEXT readers
 // cannot drift on the GUC-dependent types. M0119-0006 (48th slice).
 func DecodeCopyCsvRow(line []byte, cols []catalog.Column, f copyToFormat, timeZone string) (Row, error) {
+	row, _, err := decodeCopyCsvRowDefaults(line, cols, f, timeZone)
+	return row, err
+}
+
+// decodeCopyCsvRowDefaults is DecodeCopyCsvRow that also reports which fields
+// matched the DEFAULT marker (nil when none did).
+func decodeCopyCsvRowDefaults(line []byte, cols []catalog.Column, f copyToFormat, timeZone string) (Row, []bool, error) {
 	if len(cols) == 0 {
-		return decodeZeroColumnCopyRow(line)
+		row, err := decodeZeroColumnCopyRow(line)
+		return row, nil, err
 	}
 	fields, err := parseCopyCsvFields(line, f)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Upstream reports the two field-count mismatches with distinct
 	// messages (copyfromparse.c NextCopyFrom / CopyReadAttributesCSV);
 	// the TEXT reader's own message is left as it was.
 	if len(fields) > len(cols) {
-		return nil, errCopyExtraData
+		return nil, nil, errCopyExtraData
 	}
 	if len(fields) < len(cols) {
-		return nil, fmt.Errorf("missing data for column %q", cols[len(fields)].Name)
+		return nil, nil, fmt.Errorf("missing data for column %q", cols[len(fields)].Name)
 	}
-	return datumsFromCopyFields(fields, cols, timeZone)
+	row, err := datumsFromCopyFields(fields, cols, timeZone)
+	return row, copyDefaultMask(fields), err
 }
 
 // parseCopyCsvFields splits one CSV record into fields, mirroring
@@ -204,6 +219,7 @@ func parseCopyCsvFields(line []byte, f copyToFormat) ([]copyField, error) {
 		var field []byte
 		sawQuote := false
 		foundDelim := false
+		rawStart := pos
 		for pos < len(line) {
 			c := line[pos]
 			pos++
@@ -240,8 +256,16 @@ func parseCopyCsvFields(line []byte, f copyToFormat) ([]copyField, error) {
 				return nil, errCsvIncompleteRecord
 			}
 		}
+		rawEnd := pos
+		if foundDelim {
+			rawEnd--
+		}
 		if !sawQuote && string(field) == f.nullStr {
 			out = append(out, copyField{isNull: true})
+		} else if f.hasDefault && string(line[rawStart:rawEnd]) == f.defaultStr {
+			// CopyReadAttributesCSV compares the RAW field (quotes included)
+			// with the default marker, so only an unquoted one matches.
+			out = append(out, copyField{isDefault: true})
 		} else {
 			if field == nil {
 				field = []byte{}

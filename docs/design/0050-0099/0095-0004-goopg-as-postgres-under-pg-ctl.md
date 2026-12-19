@@ -1,4 +1,4 @@
-# 0095\-0004b1–b6, c1 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
+# 0095\-0004b1–b6, c1–c2 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
 
 Status: done \(2026\-12\-19\)\.
 
@@ -148,3 +148,19 @@ at Parse and its Describe swallowed planner errors \(NoData\), so nothing failed
 - Left to Execute, as before: syntax errors \(goopg's string\-prefix fast paths take some statements the parser does not\),
   utility statements, and planning failures outside class 42\.
 - Tests: `TestParseReportsAnalysisErrors`; pgbench `-M prepared` unchanged \(301 vs 283 tps on the same host\)\.
+
+## 0004c2 — COPY FROM … \(DEFAULT 'string'\) \(done 2026\-12\-19\)
+
+PostgreSQL 16 added the DEFAULT option: a COPY FROM field equal to the marker takes the column's default\.
+
+- Validation \(internal/optimizer/copy\.go, copy\.c ProcessCopyOptions order\): conflicting duplicate; not in BINARY mode;
+  no newline or carriage return; not with COPY TO; the marker may not contain the delimiter, nor in CSV the quote
+  character, and may not equal the NULL string \(each against the effective TEXT/CSV defaults when not given\)\.
+- Matching \(copy\_text\.go, copy\_csv\.go\): the RAW field is compared — before backslash processing in TEXT, with its
+  quotes in CSV, so a quoted marker is data — and a NULL match wins, as in CopyReadAttributes\*\. A marked field
+  skips the input function\.
+- Filling \(copy\.go fillMarkedDefaults\): the listed column's DEFAULT is resolved once and evaluated per row, then
+  coerced like the omitted\-column defaults; a column without one is 22P04 "unexpected default marker in COPY data"
+  with PG's detail\.
+- Tests: `TestCopyFromDefaultOption`, the DEFAULT rows of `TestValidateCopyOptions`\. Regress: copy 49→46, copy2
+  225→193 mismatch lines\.

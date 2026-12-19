@@ -227,6 +227,9 @@ type CopyFromExecutor struct {
 	// BeginCopyFrom prepares defexprs — so a volatile default such as
 	// random() or clock_timestamp() gets a fresh value per row (M0146-0054).
 	defaults []optimizer.Expr
+	// markedDefaults caches the resolved DEFAULT of each listed column a
+	// DEFAULT marker has filled (COPY FROM ... DEFAULT 'string').
+	markedDefaults map[int]optimizer.Expr
 	// Trigger state (M0146-0055). PG's CopyFrom fires BEFORE STATEMENT
 	// before the first row, BEFORE ROW per row (ExecBRInsertTriggers,
 	// which may suppress the row), queues AFTER ROW events and fires them,
@@ -497,14 +500,21 @@ func (c *CopyFromExecutor) PushLine(line []byte) error {
 	if delim == 0 {
 		delim = '\t'
 	}
-	src, err := DecodeCopyTextRowDelim(line, c.listedColumns(), delim, c.format.nullStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
+	var src Row
+	var defMask []bool
+	var err error
+	if c.format.hasDefault {
+		src, defMask, err = decodeCopyTextRowDefaults(line, c.listedColumns(), delim, c.format.nullStr, c.format.defaultStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
+	} else {
+		src, err = DecodeCopyTextRowDelim(line, c.listedColumns(), delim, c.format.nullStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
+	}
 	if errors.Is(err, errCopyExtraData) {
 		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: err.Error(), Context: c.copyContext()}
 	}
 	if err != nil {
 		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("COPY: %v", err), Context: c.copyContext()}
 	}
-	return c.insertSourceRow(src)
+	return c.insertSourceRow(src, defMask)
 }
 
 // copyContext renders PG's CONTEXT line for a COPY FROM error —
@@ -531,7 +541,7 @@ func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
 		c.csvPartial = append(c.csvPartial, line...)
 		line = c.csvPartial
 	}
-	src, err := DecodeCopyCsvRow(trimCopyLineCR(line), c.listedColumns(), c.format, timeZoneFromCtx(c.ctx))
+	src, defMask, err := decodeCopyCsvRowDefaults(trimCopyLineCR(line), c.listedColumns(), c.format, timeZoneFromCtx(c.ctx))
 	if errors.Is(err, errCsvIncompleteRecord) {
 		if len(c.csvPartial) == 0 {
 			c.csvPartial = append(c.csvPartial, line...)
@@ -543,7 +553,7 @@ func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
 		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("%v", err)}
 	}
 	c.lineLen = len(trimCopyLineCR(line))
-	return c.insertSourceRow(src)
+	return c.insertSourceRow(src, defMask)
 }
 
 // Finish reports an end-of-stream condition the per-line path cannot see.
@@ -629,8 +639,13 @@ func (c *CopyFromExecutor) listedColumns() []catalog.Column {
 // insertSourceRow scatters a decoded input row into the table's full
 // column slice (unlisted columns stay NULL) and writes it through the
 // heap-write path.
-func (c *CopyFromExecutor) insertSourceRow(src Row) error {
+func (c *CopyFromExecutor) insertSourceRow(src Row, defMask []bool) error {
 	row := c.scatterSourceRow(src)
+	if defMask != nil {
+		if err := c.fillMarkedDefaults(row, defMask); err != nil {
+			return err
+		}
+	}
 	// M0119-0006 (68th slice): route reg* columns through the SAME
 	// coerceRowForConstraintChecks the INSERT path uses, so a name field
 	// resolves like regclassin/regrolein ("-" → OID 0, pure-digit → numeric OID,
@@ -1135,6 +1150,55 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 		return fe.rowsIn, err
 	}
 	return fe.rowsIn, nil
+}
+
+// fillMarkedDefaults is NextCopyFrom's cstate->defaults[m] arm: every listed
+// column whose field matched the DEFAULT marker takes its default expression
+// (built for every column when the option is given, copyfrom.c
+// BeginCopyFrom); a column without one is "unexpected default marker in COPY
+// data". M0095-0004c2.
+func (c *CopyFromExecutor) fillMarkedDefaults(row Row, defMask []bool) error {
+	var filled []bool
+	for srcIdx, marked := range defMask {
+		if !marked || srcIdx >= len(c.plan.ColumnIndex) {
+			continue
+		}
+		tgt := c.plan.ColumnIndex[srcIdx]
+		col := c.cols[tgt]
+		if col.DefaultExpr == nil || col.GeneratedAlways {
+			return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: "unexpected default marker in COPY data",
+				Detail: fmt.Sprintf("Column %q has no default value.", col.Name), Context: c.copyContext()}
+		}
+		if c.markedDefaults == nil {
+			c.markedDefaults = map[int]optimizer.Expr{}
+		}
+		e, ok := c.markedDefaults[tgt]
+		if !ok {
+			var cat catalog.Catalog
+			if c.ctx != nil {
+				cat = c.ctx.Catalog
+			}
+			pe, err := optimizer.ResolveColumnDefault(col.DefaultExpr, cat)
+			if err != nil {
+				return err
+			}
+			e = pe
+			c.markedDefaults[tgt] = e
+		}
+		v, err := evalExprSlot(e, nil, c.ctx)
+		if err != nil {
+			return err
+		}
+		row[tgt] = v.MaterializeArena()
+		if filled == nil {
+			filled = make([]bool, len(row))
+		}
+		filled[tgt] = true
+	}
+	if filled == nil {
+		return nil
+	}
+	return coerceRowForConstraintChecks(c.cols, row, func(i int) bool { return filled[i] }, c.ctx, c.plan.Pos())
 }
 
 // fillDefaults evaluates each omitted column's DEFAULT for one row through
