@@ -2517,6 +2517,18 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - Missing upstream sections: all pty/readline completion: keywords, tables, columns, case folding, quoted identifiers, filenames, backslash commands, schema-qualified names\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - 2026\-12\-19 \(transcription, in progress\): internal/testport/psql\_010\_tab\_completion\_test\.go \(TestPort\_Psql010TabCompletionWire, gated GOOPG\_TAP\_P010, linux\) drives an interactive psql \(readline\) on a pseudo\-terminal opened through /dev/ptmx, as BackgroundPsql's interactive mode does \(stdin/stdout on the pty, stderr on a pipe, the ready banner, query\_until\), and counts the \.pl's 89 assertions\. First run: 45/89 — the run stops at the timezone step \(a query\_until timeout ends it, as in the \.pl\)\.
+    - Probe with the timezone steps skipped locally: 72 pass, the plpgsql GUC steps time out; with both groups skipped every other assertion passes \(84/84\)\. Open children M0095\-0004d1, d2\.
+- [ ] **M0095-0004d1 — pg\_timezone\_names\(\) as a set\-returning function in FROM** \(filed 2026\-12\-19 by M0095\-0004d\)
+  Kind: impl
+  Parent: M0095-0004d
+  - Proof: `SET timezone TO am<TAB>` / `new_<TAB>` \(010 assertions 46\-47\): tab\-complete\.c's Query\_for\_list\_of\_timezone\_names\_quoted\_\* runs `SELECT pg_catalog.quote_literal(name) AS name FROM pg_catalog.pg_timezone_names() WHERE …`; goopg answers `table-valued function "pg_timezone_names" not supported`, readline completes nothing and the step times out\.
+  - Scope: pg\_timezone\_names\(\) \(OUT name, abbrev, utc\_offset, is\_dst — datetime\.c pg\_timezone\_names\) as an SRF in FROM, sharing the rows the pg\_timezone\_names view already has \(catalog TimezoneNameRow\)\.
+- [ ] **M0095-0004d2 — PL/pgSQL's custom GUCs and DO … LANGUAGE after the body** \(filed 2026\-12\-19 by M0095\-0004d\)
+  Kind: impl
+  Parent: M0095-0004d
+  - Proof: after `DO $$begin end$$ LANGUAGE plpgsql;` loads PL/pgSQL, `set plpg<TAB>` → `plpgsql.`, `var<TAB><TAB>` → `variable_conflict TO`, ` USE_C<TAB>` → `use_column` \(010 assertions ~72\-74\): psql's Query\_for\_list\_of\_set\_vars reads pg\_settings \(context user/superuser\)\. goopg: `SHOW plpgsql.variable_conflict` is "unrecognized configuration parameter", pg\_settings has no plpgsql\.\* row, and `DO $$…$$ LANGUAGE plpgsql` \(LANGUAGE after the body, gram\.y dostmt\_opt\_list\) is a syntax error\.
+  - Scope: plpgsql's \_PG\_init DefineCustom\*Variable set — plpgsql\.variable\_conflict \(enum error/use\_variable/use\_column, PGC\_SUSET\), plpgsql\.print\_strict\_params, plpgsql\.check\_asserts \(bool, USERSET\), plpgsql\.extra\_warnings / extra\_errors \(string, USERSET\) — registered when PL/pgSQL is first used in a session \(or at boot, ledgered\), shown in pg\_settings \(category Customized Options\); the DO grammar with LANGUAGE after the code \(read the goyacc playbook first\)\.
 - [ ] **M0095-0004e — faithful re-port of psql/t/020\_cancel.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
