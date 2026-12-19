@@ -1710,6 +1710,39 @@ func BuildDefaultRegistry() *Registry {
 	// (ProcessConfigFileInternal treats an unknown name as fatal there, so
 	// the failure itself is PG-faithful; the gap was the missing names).
 	// goopg's server log does not filter or format by them yet.
+	// The logging collector's parameters (guc_tables.c LOGGING_WHERE;
+	// syslogger.c consumes them). M0095-0004h1.
+	r.MustRegister(NewVariable(Variable{
+		Name: "logging_collector", Type: TypeBool, BootVal: "off",
+		Context: ContextPostmaster, Scope: ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_destination", Type: TypeString, BootVal: "stderr",
+		Context: ContextSigHup, Scope: ScopeSession,
+		CheckFn: checkLogDestination,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_directory", Type: TypeString, BootVal: "log",
+		Context: ContextSigHup, Scope: ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_filename", Type: TypeString, BootVal: "postgresql-%Y-%m-%d_%H%M%S.log",
+		Context: ContextSigHup, Scope: ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_rotation_age", Type: TypeInt, Unit: UnitMin, BootVal: "1d",
+		MinVal: 0, MaxVal: 2147483647 / 60,
+		Context: ContextSigHup, Scope: ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_rotation_size", Type: TypeInt, Unit: UnitKB, BootVal: "10MB",
+		MinVal: 0, MaxVal: 2147483647,
+		Context: ContextSigHup, Scope: ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_truncate_on_rotation", Type: TypeBool, BootVal: "off",
+		Context: ContextSigHup, Scope: ScopeSession,
+	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "log_min_messages", Type: TypeEnum, BootVal: "warning",
 		EnumOptions: []string{"debug5", "debug4", "debug3", "debug2", "debug1", "info", "notice", "warning", "error", "log", "fatal", "panic"},
@@ -2181,6 +2214,27 @@ func checkSSL(value string) error {
 // checkLogConnections is check_log_connections (tcop/backend_startup.c): a
 // comma list of receipt, authentication, authorization, setup_durations and
 // all, or one of the pre-18 boolean spellings on its own.
+// checkLogDestination is elog.c check_log_destination: a comma-separated
+// list of stderr, csvlog, jsonlog and syslog (eventlog is Windows-only).
+// Case does not matter.
+func checkLogDestination(v string) error {
+	bad := func(detail string) error {
+		return &ValidationError{Msg: fmt.Sprintf("invalid value for parameter %q: %q", "log_destination", v), Detail: detail}
+	}
+	items, ok := SplitIdentifierList(v)
+	if !ok {
+		return bad("List syntax is invalid.")
+	}
+	for _, it := range items {
+		switch strings.ToLower(it) {
+		case "stderr", "csvlog", "jsonlog", "syslog":
+		default:
+			return bad(fmt.Sprintf("Unrecognized key word: \"%s\".", it))
+		}
+	}
+	return nil
+}
+
 func checkLogConnections(v string) error {
 	var items []string
 	for _, it := range strings.Split(v, ",") {

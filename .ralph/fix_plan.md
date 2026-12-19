@@ -2586,7 +2586,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
   - 2026\-12\-19 \(transcription, in progress\): internal/testport/pgctl\_004\_logrotate\_test\.go \(TestPort\_PgCtl004LogrotateWire, gated GOOPG\_TAP\_PGCTL004\) counts the \.pl's 14 assertions\. First run: 0/14, because the node does not start \(`unknown parameter "logging_collector"`\)\.
     - Probe: goopg writes no server\-log line for a failed statement \(SELECT 1/0, a syntax error\), registers none of logging\_collector / log\_destination / log\_directory / log\_filename / log\_rotation\_\* / log\_truncate\_on\_rotation / log\_min\_error\_statement, and handles no SIGUSR1\. Open children M0095\-0004h1 … h5, depth\-first\.
-- [ ] **M0095-0004h1 — logging collector: the syslogger GUCs, the stderr log file and current\_logfiles** \(filed 2026\-12\-19 by M0095\-0004h\)
+- [x] **M0095-0004h1 — logging collector: the syslogger GUCs, the stderr log file and current\_logfiles** \(filed 2026\-12\-19 by M0095\-0004h; done 2026\-12\-19\)
+  Movement: yes — with pg\_ctl 004's configuration a goopg node now starts and writes log/postgresql\-\*\.log and current\_logfiles \(manual probe\); tap 004 stays 0/14 until h2/h3, because its first assertion needs all three destinations; TestStrftimeLogFilename, TestMetainfo, TestSplitIdentifierList, TestCheckLogDestination
   Kind: impl
   Parent: M0095-0004h
   - Proof: pg\_ctl 004 appends logging\_collector = on, log\_destination = 'stderr, csvlog, jsonlog' and log\_rotation\_age = 0, and goopg refuses to start \(unknown parameter\)\. The test then reads $PGDATA/current\_logfiles and expects "stderr log/postgresql\-\*\.log" first\.

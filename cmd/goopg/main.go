@@ -36,6 +36,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/postmaster"
 	"github.com/goopg/goopg/internal/postmaster/autovacuum"
+	"github.com/goopg/goopg/internal/postmaster/syslogger"
 	"github.com/goopg/goopg/internal/postmaster/walsummarizer"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/storage"
@@ -547,6 +548,22 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			// The lock file's on_proc_exit unlink; the server's own teardown
 			// removes it first on a normal run.
 			defer func() { _ = control.RemoveDataDirLockFile(*dataDir) }()
+		}
+	}
+	// PostmasterMain: remove a stale current_logfiles, then SysLogger_Start.
+	// With logging_collector on, the server's stdout and stderr go to the
+	// collector's log file from here on. M0095-0004h1.
+	if *dataDir != "" {
+		if err := syslogger.RemoveMetainfo(*dataDir); err != nil {
+			logger.Warn(err.Error())
+		}
+		if boolGUC(registry, "logging_collector", false) {
+			opts := syslogOptions(registry)
+			fmt.Fprintf(stderr, "LOG:  redirecting log output to logging collector process\nHINT:  Future log output will appear in directory %q.\n", opts.Directory)
+			if _, err := syslogger.Start(*dataDir, opts, time.Now()); err != nil {
+				fmt.Fprintf(stderr, "goopg start: FATAL: %v\n", err)
+				return 1
+			}
 		}
 	}
 	var rt *initdb.Runtime
@@ -1510,6 +1527,28 @@ func logFPWChange(standby bool, dataDir, walLevel string) bool {
 // boolGUC reads a boolean GUC by name, returning fallback when the
 // registry is nil, the variable isn't registered, or the value
 // can't be parsed.
+// syslogOptions reads the logging collector's GUCs: log_destination,
+// log_directory, log_filename, log_file_mode and log_timezone.
+func syslogOptions(registry *misc.Registry) syslogger.Options {
+	opts := syslogger.Options{
+		Enabled:   true,
+		Directory: stringGUC(registry, "log_directory", "log"),
+		Filename:  stringGUC(registry, "log_filename", "postgresql-%Y-%m-%d_%H%M%S.log"),
+		FileMode:  0o600,
+		Location:  time.UTC,
+	}
+	if items, ok := misc.SplitIdentifierList(stringGUC(registry, "log_destination", "stderr")); ok {
+		opts.Destinations = items
+	}
+	if m, err := strconv.ParseUint(stringGUC(registry, "log_file_mode", "0600"), 0, 32); err == nil {
+		opts.FileMode = os.FileMode(m) & 0o777
+	}
+	if loc, err := time.LoadLocation(stringGUC(registry, "log_timezone", "GMT")); err == nil {
+		opts.Location = loc
+	}
+	return opts
+}
+
 func boolGUC(registry *misc.Registry, name string, fallback bool) bool {
 	if registry == nil {
 		return fallback

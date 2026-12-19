@@ -272,3 +272,23 @@ sends to the server\.
   and "not in standby mode", which pg\_ctl reads from pg\_control's state on a primary\. On a streaming standby,
   `--no-wait` promote \(the promote signal file plus SIGUSR1\) is followed by polling, and the default promote
   waits until pg\_control reports DB\_IN\_PRODUCTION\.
+
+## 0004h1 — logging collector: GUCs, the stderr log file, current\_logfiles \(done 2026\-12\-19\)
+
+- Why: pg\_ctl 004\_logrotate appends logging\_collector = on and log\_destination = 'stderr, csvlog, jsonlog', and
+  goopg refused to start \(unknown parameter\)\. The test then reads $PGDATA/current\_logfiles\.
+- GUCs registered with guc\_tables\.c contexts and defaults: logging\_collector \(postmaster\), log\_destination
+  \(check\_log\_destination over SplitIdentifierString: stderr/csvlog/jsonlog/syslog, "Unrecognized key word"\),
+  log\_directory, log\_filename, log\_rotation\_age \(1d, min\), log\_rotation\_size \(10MB, kB\) and
+  log\_truncate\_on\_rotation\. They are also in the sample file\. misc\.SplitIdentifierList is varlena\.c
+  SplitIdentifierString\.
+- The collector: the new package internal/postmaster/syslogger\. `goopg start` removes a stale current\_logfiles
+  after creating postmaster\.pid, as PostmasterMain does\. With logging\_collector on, it prints PG's "redirecting log
+  output to logging collector process" and HINT, then calls Start, which is SysLogger\_Start\. Start creates
+  log\_directory, opens log\_directory/strftime\(log\_filename\) in log\_timezone \(logfile\_getname, pg\_strftime\)
+  for append at log\_file\_mode \| S\_IWUSR, and dup2s it onto fds 1 and 2\. It then writes current\_logfiles through a
+  \.tmp file and rename, as update\_metainfo\_datafile does\.
+- Why a dup2 instead of a process: goopg's backends are goroutines of one process, so pointing the process's stdout
+  and stderr at the file captures the same output that PG's syslogger pipe collects\.
+- Residual \(ledgered\): no rotation yet \(h5\), stderr only \(h3\), and the records are goopg's slog text rather than
+  PG's elog stderr format\. The collector does not forward the syslog destination\.

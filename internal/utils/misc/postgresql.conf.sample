@@ -372,6 +372,21 @@
 					# -1 disables, 0 logs all temp files
 #log_min_duration_statement = -1        # -1 disables; otherwise ms threshold
 
+# - Where to Log -
+
+#log_destination = 'stderr'             # stderr, csvlog, jsonlog, syslog;
+                                        # goopg's collector writes stderr only
+#logging_collector = off                # capture the server's stderr into
+                                        # log files (change requires restart)
+
+# These are only used if logging_collector is on:
+#log_directory = 'log'                  # absolute or relative to PGDATA
+#log_filename = 'postgresql-%Y-%m-%d_%H%M%S.log'  # strftime() escapes
+#log_file_mode = 0600                   # creation mode for log files
+#log_rotation_age = 1d                  # accepted; goopg does not rotate yet
+#log_rotation_size = 10MB               # accepted; goopg does not rotate yet
+#log_truncate_on_rotation = off         # accepted; goopg does not rotate yet
+
 # - What To Log -
 
 #log_error_verbosity = default          # terse | default | verbose; accepted,
@@ -386,8 +401,6 @@
 #log_line_prefix = '%m [%p] '           # supported escapes: %m %p %u %d %a %x %%
 #log_timezone = 'GMT'                   # accepted; goopg log timestamps are
                                         # not zone-formatted
-#log_file_mode = 0600                   # 0000-0777 octal; accepted, goopg
-                                        # does not write log files itself
 
 # - Process Title / I/O Timing -
 
