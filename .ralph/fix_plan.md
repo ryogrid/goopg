@@ -2538,13 +2538,15 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - 2026\-12\-19 \(done\): internal/utils/misc/defaults\.go registers the five plpgsql\.\* parameters from boot \(FlagNotInSample; extra\_\* FlagListInput \+ plpgsqlExtraChecksCheck\); pg\_settings\.go gives them their short\_desc under Customized Options; grammar/goopg\_ext\.y do\_stmt takes LANGUAGE before or after the code \(goldens: the two DO LANGUAGE rows now parse\)\.
     - Tests: TestPLpgSQLSettings; registry/sample/pg\_settings tests allow the plpgsql\. namespace; parser goldens regenerated unfiltered\. Regress guc 80, plpgsql 1220, psql 232 unchanged; sysviews passes \(psql must be measured alone — a preceding plpgsql case leaves tables in its \\d listing\)\.
   Movement: yes — tap 010 74/89 → 89/89
-- [ ] **M0095-0004e — faithful re-port of psql/t/020\_cancel.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004e — faithful re-port of psql/t/020\_cancel.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Psql020CancelAdapted \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 0 of 2 \(kills an idle psql, then SELECT 1 through the Go client\)\.
   - Missing upstream sections: SIGINT to psql during pg\_sleep, polling pg\_stat\_activity, the 'canceling statement due to user request' error\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - 2026\-12\-19 \(done\): internal/testport/psql\_020\_cancel\_test\.go TestPort\_Psql020Cancel \(non\-Windows, as the \.pl\) — psql runs `select pg_sleep(180)` from stdin with ON\_ERROR\_STOP, the test polls pg\_stat\_activity for it, sends psql SIGINT; psql's CancelRequest fails the statement with "canceling statement due to user request"\. Both assertions pass with no engine change; the stub TestPort\_Psql020CancelAdapted is deleted and the P\-010 row names the new function\. Two runs: 2/2 each \(about 2 s\)\.
+  Movement: yes — tap psql 020\_cancel stub \(0 of 2\) → faithful 2/2, pass\-required
 - [ ] **M0095-0004f — faithful re-port of pg\_ctl/t/001\_start\_stop.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004

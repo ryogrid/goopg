@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -118,34 +117,6 @@ func TestPort_Pgbench002NoServer(t *testing.T) {
 	}
 	if res.ExitCode == 0 {
 		t.Fatalf("pgbench expected failure without server; stdout=%q stderr=%q", res.Stdout, res.Stderr)
-	}
-}
-
-func TestPort_Psql020CancelAdapted(t *testing.T) {
-	// upstream: postgres/src/bin/psql/t/020_cancel.pl
-	// Ported as client-side interrupt smoke: kill an active psql process and
-	// verify the server remains responsive.
-	if _, err := exec.LookPath("psql"); err != nil {
-		t.Skip("psql not installed")
-	}
-	c := newCluster(t, "psql020")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	bg, err := c.StartPSQL(nil, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(200 * time.Millisecond)
-	_ = bg.Stop()
-	_ = bg.Wait()
-
-	rows, err := c.Query(context.Background(), "SELECT 1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0] != "1" {
-		t.Fatalf("server not responsive after client cancel; rows=%v", rows)
 	}
 }
 
