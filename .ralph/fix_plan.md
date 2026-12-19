@@ -2682,21 +2682,17 @@ open(p,'w').write(s)
 p='docs/design/README.md'; s=open(p).read()
 old='0004i3: array\_position / array\_positions |'
 assert s.count(old)==1
-- [ ] **M0095-0004i5 — extended\-protocol pipeline: one implicit transaction block until Sync** \(filed 2026\-12\-19 by M0095\-0004i\)
+- [x] **M0095-0004i5 — extended\-protocol pipeline: one implicit transaction block until Sync** \(filed 2026\-12\-19 by M0095\-0004i; done 2026\-12\-19 with i5a\)
+  Movement: yes — tap pgbench 001 pipeline assertions 0/4 → 4/4 \(i5a\)\. The shared\-transaction fidelity gap is not a proven blocker of the \.pl, so it moved to M0150\-0100 \(re\-filed 2026\-12\-19 under the nearby\-findings rule\)\.
   Kind: impl
   Parent: M0095-0004i
   - Proof: the \.pl's pipeline block expects no "SET LOCAL can only be used in transaction blocks" warning for the second command of a pipeline, an error for REINDEX CONCURRENTLY and for VACUUM inside a pipeline's implicit transaction block, and LOCK TABLE to succeed there \(4 assertions\)\. goopg commits each Execute on its own \(memory: extended protocol is auto\-commit\-per\-statement\)\.
   - Scope: postgres\.c start\_xact\_command / finish\_xact\_command for extended messages: statements between Syncs share one implicit transaction, IsInTransactionBlock / PreventInTransactionBlock see it, and the first statement's SET LOCAL still warns\.
-  - 2026\-12\-19 \(split\): the block semantics \(i5a\) are done\. The pipeline's statements still commit one by one, so atomicity until Sync is i5b\.
+  - 2026\-12\-19 \(split\): the block semantics \(i5a\) are done\. The pipeline's statements still commit one by one; atomicity until Sync is filed as M0150\-0100\.
 - [x] **M0095-0004i5a — pipelining: the second and later statements run in an implicit transaction block** \(filed 2026\-12\-19 by M0095\-0004i5; done 2026\-12\-19\)
   Kind: impl
   Parent: M0095-0004i5
   Movement: yes — regress create\_index 617→613, transactions 186→184 \(inventory re\-measured\); tap pgbench 001 pipeline assertions 0/4 → 4/4 \(probe: SET LOCAL 2nd no warning, REINDEX CONCURRENTLY / VACUUM 2nd fail, LOCK 2nd succeeds; the first\-command cases unchanged\); TestSessionPipelining, TestPreventInTransactionBlock
-- [ ] **M0095-0004i5b — pipelining: one transaction from the first Execute to Sync** \(filed 2026\-12\-19 by M0095\-0004i5\)
-  Kind: impl
-  Parent: M0095-0004i5
-  - Proof: PG keeps every statement of a pipeline in one transaction until Sync \(exec\_execute\_message's CommandCounterIncrement path, finish\_xact\_command at Sync\): an error in a later statement rolls back the earlier ones, SET LOCAL lasts to Sync, and the transaction's snapshot/xid are shared\. goopg still commits each Execute \(dispatch\_extended\.go ownTx\)\. pgbench 001's pipeline assertions pass without it \(i5a\), so this is the fidelity half of the same blocker\.
-  - Scope: keep the Execute's transaction open in connTx while pipelining and commit or roll back at Sync \(or at the error that skips to Sync\), with the advisory\-lock release, NOTIFY publish and GUC EndImplicitTransaction moved to that point\.
 - [ ] **M0095-0004i6 — executing a prepared statement that no longer exists** \(filed 2026\-12\-19 by M0095\-0004i\)
   Kind: impl
   Parent: M0095-0004i
@@ -20854,6 +20850,12 @@ completion path.
   Origin: M0095\-0004i1
   - enum\.sql \(inventory: pass, pass\_required\) now diffs with 0 expected\-side mismatches but 4 extra "LINE 1: … ^" cursor blocks: on "value for domain rgb violates check constraint" \(`SELECT 'purple'::rgb`, `'purple'::rainbow::rgb`\) and on "unsafe use of new value" \(`enum_last(null::bogus)`, `enum_range(null::bogus)`\)\. PG reports these errors without a position\. It already failed at 32fbf5e05, before this session's work, and at HEAD; it is not from M0095\-0004i1\.
   - Resume: find where those two errors get a Position \(the domain check in the cast path, enum\_last/enum\_range's unsafe\-value check\) and drop it, as PG's errors carry no errposition there\.
+- [ ] **M0150-0100 — extended\-protocol pipelining: one transaction from the first Execute to Sync** \(filed 2026\-12\-19 by M0095\-0004i5a; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004i5a
+  - Proof: PG keeps every statement of a pipeline in one transaction until Sync \(exec\_execute\_message's CommandCounterIncrement path, finish\_xact\_command at Sync\): an error in a later statement rolls back the earlier ones, SET LOCAL lasts to Sync, and the transaction's snapshot/xid are shared\. goopg still commits each Execute \(dispatch\_extended\.go ownTx\)\. pgbench 001's pipeline assertions pass without it \(i5a\), so this is the fidelity half of the same blocker\.
+  - Scope: keep the Execute's transaction open in connTx while pipelining and commit or roll back at Sync \(or at the error that skips to Sync\), with the advisory\-lock release, NOTIFY publish and GUC EndImplicitTransaction moved to that point\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
