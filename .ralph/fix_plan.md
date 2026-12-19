@@ -2770,6 +2770,13 @@ assert s.count(old)==1
   - Missing upstream sections: help/version/options; --sync-only on a missing dir; relative waldir; bad username; checksums on by default in pg\_controldata; --no-sync-data-files; existing-datadir failure; umask and -g modes; locale providers libc/icu/builtin; -c/--set merge; --no-data-checksums with pg\_checksums\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [x] **M0095-0004k1 — initdb \-\-set rejects an unknown parameter or a bad value** \(filed 2026\-12\-20 by M0095\-0004k; done 2026\-12\-20\)
+  Movement: yes — tap initdb 001 \(prove of the upstream \.pl with with\_icu=no\) 43/44 → 44/44; TestInitRejectsInvalidSet
+  Kind: impl
+  Parent: M0095-0004k
+  - Proof: \"fails for invalid \-\-set option\" runs `initdb --no-sync --set foo=bar`; PG's bootstrap backend reads the generated postgresql\.conf and fails \(\"unrecognized configuration parameter \"foo\" in file … line N\", FATAL \"configuration file … contains errors\"\); goopg init succeeded\.
+  - Done: initdb\.Init checks the generated postgresql\.conf with ParseConfigFile \+ the default GUC registry \(checkBootstrapConf\) before writing any catalog; dotted custom names stay placeholders\.
+  - Note: the \.pl reads \$ENV\{with\_icu\} \(set by the build system\); the local PG 18\.3 has no ICU, so prove ran with with\_icu=no \(44 assertions\)\.
 - [ ] **M0095-0004l — faithful re-port of pg\_checksums/t/002\_actions.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004

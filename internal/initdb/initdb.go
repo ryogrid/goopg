@@ -1120,6 +1120,13 @@ func Init(opts Options) error {
 	if err := seedPostgresqlConf(abs, opts.TextSearchConfig, passwordEncryption, opts.AllowGroupAccess, locale.localeGUCSettings(), opts.ExtraGUC); err != nil {
 		return fmt.Errorf("goopg init: seed postgresql.conf: %w", err)
 	}
+	// The bootstrap backend initdb runs next reads this postgresql.conf, so a
+	// --set naming an unknown parameter, or a value the parameter rejects,
+	// fails initdb there ("configuration file ... contains errors"). Check it
+	// the same way here, before any catalog is written. M0095-0004k1.
+	if err := checkBootstrapConf(filepath.Join(abs, "postgresql.conf")); err != nil {
+		return err
+	}
 	if err := bootstrapSystemCatalogs(abs); err != nil {
 		return fmt.Errorf("goopg init: system catalogs: %w", err)
 	}
@@ -7328,4 +7335,35 @@ func prettyWALSize(segSizeMB, segments int) string {
 		return fmt.Sprintf("%dGB", sz/1024)
 	}
 	return fmt.Sprintf("%dMB", sz)
+}
+
+// checkBootstrapConf reads the generated postgresql.conf as the bootstrap
+// backend's ProcessConfigFile does (guc-file.l): every entry must name a
+// known parameter -- a dotted custom name is a placeholder and passes -- with
+// a value the parameter accepts. Each bad entry is reported as PG's LOG line,
+// then the FATAL that ends the bootstrap run. M0095-0004k1.
+func checkBootstrapConf(path string) error {
+	entries, err := misc.ParseConfigFile(path)
+	if err != nil {
+		return fmt.Errorf("goopg init: FATAL:  configuration file %q contains errors: %w", path, err)
+	}
+	reg := misc.BuildDefaultRegistry()
+	var lines []string
+	for _, e := range entries {
+		if _, ok := reg.Get(e.Name); !ok {
+			if strings.Contains(e.Name, ".") {
+				continue
+			}
+			lines = append(lines, fmt.Sprintf("LOG:  unrecognized configuration parameter %q in file %q line %d", e.Name, path, e.SourceLine))
+			continue
+		}
+		if err := reg.ApplyConfigEntries([]misc.ConfigEntry{e}); err != nil {
+			lines = append(lines, fmt.Sprintf("LOG:  %v", err))
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	lines = append(lines, fmt.Sprintf("FATAL:  configuration file %q contains errors", path))
+	return errors.New("goopg init: " + strings.Join(lines, "\n"))
 }

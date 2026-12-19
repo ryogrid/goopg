@@ -601,3 +601,12 @@ sends to the server\.
 - TestPort\_Pgbench002NoServer reuses the pgbench\_001 harness with a nil node \(commandEnv then sets no
   PGHOST/PGPORT/PGUSER, as PostgreSQL::Test::Utils does\)\. The \.pl's pgbench\_scripts sub differs from
   Cluster\.pm's: it unlinks an existing file and passes the cleaned file name, and the port keeps that\.
+
+## 0004k1 — initdb checks the generated postgresql\.conf \(done 2026\-12\-20\)
+
+- initdb's bootstrap backend reads the postgresql\.conf initdb just wrote, so `--set foo=bar` \(unknown name\) or
+  a value the parameter rejects fails initdb\. goopg has no bootstrap backend; initdb\.Init now does that read
+  itself \(checkBootstrapConf: ParseConfigFile, then each entry against the default GUC registry\) before any
+  catalog is written\. A dotted custom name is a placeholder and passes, as upstream\.
+- Result: prove of initdb/t/001\_initdb\.pl passes 44/44 \(with\_icu=no\)\.
+- Remaining: on failure goopg leaves the data directory; PG removes what it created unless \-\-no\-clean \(ledger\)\.

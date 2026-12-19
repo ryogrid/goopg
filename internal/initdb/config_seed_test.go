@@ -116,21 +116,22 @@ func TestInitExtraGUCRewritesTemplateLine(t *testing.T) {
 }
 
 // TestInitExtraGUCAppendsUnknown verifies a --set for a GUC absent from the
-// template appends a new line (initdb.c relies on the bootstrap server to
-// reject an invalid name; goopg simply records it).
+// template appends a new line. The name is a dotted custom placeholder: an
+// unknown plain name fails init, as the bootstrap backend's read of the file
+// does upstream (TestInitRejectsInvalidSet, M0095-0004k1).
 func TestInitExtraGUCAppendsUnknown(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "data")
 	err := Init(Options{
 		DataDir:  dir,
 		NoSync:   true,
-		ExtraGUC: []GUCSetting{{Name: "goopg_made_up_guc", Value: "hello world"}},
+		ExtraGUC: []GUCSetting{{Name: "goopg_test.made_up_guc", Value: "hello world"}},
 	})
 	if err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	got := confLine(t, dir, "goopg_made_up_guc")
+	got := confLine(t, dir, "goopg_test.made_up_guc")
 	// "hello world" contains a space, so it must be quoted.
-	want := "goopg_made_up_guc = 'hello world'"
+	want := "goopg_test.made_up_guc = 'hello world'"
 	if got != want {
 		t.Errorf("appended line = %q, want %q", got, want)
 	}
