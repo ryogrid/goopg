@@ -2635,7 +2635,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004i
   - Proof: 001\_pgbench\_with\_server\.pl "concurrent OID generation" runs `CREATE TYPE pg_temp.e AS ENUM (…1000 labels); DROP TYPE pg_temp.e;` from 5 clients; goopg fails 4 of them with `type "e" already exists` \(3 assertions\)\.
   - Scope: pg\_temp in a type name resolves to the session's own temporary namespace \(namespace\.c LookupCreationNamespace / RangeVarAdjustRelationPersistence for types\), so each session's pg\_temp\.e is a separate type, dropped at session end\.
-- [ ] **M0095-0004i2 — CREATE UNLOGGED TABLE … PARTITION OF** \(filed 2026\-12\-19 by M0095\-0004i\)
+- [x] **M0095-0004i2 — CREATE UNLOGGED TABLE … PARTITION OF** \(filed 2026\-12\-19 by M0095\-0004i; done 2026\-12\-19\)
+  Movement: yes — tap pgbench 001 `pgbench -i --unlogged-tables --partitions=2` exit 1 → 0 \(probe: creates the unlogged partitions and primary keys\); TestUnloggedLeafPartition; regress create\_table 119/1117 and alter\_table unchanged \(616 = 616 on the same schedule vs HEAD\)
   Kind: impl
   Parent: M0095-0004i
   - Proof: `pgbench -i --unlogged-tables --partitions=2 …` creates `create unlogged table pgbench_accounts_1 partition of pgbench_accounts …`; goopg raises "partitioned tables cannot be unlogged" \(internal/executor/operators\_ddl\.go, partition\-of path\)\. PG refuses only an unlogged partitioned table \(tablecmds\.c DefineRelation, relkind RELKIND\_PARTITIONED\_TABLE\); a leaf partition may be unlogged\.

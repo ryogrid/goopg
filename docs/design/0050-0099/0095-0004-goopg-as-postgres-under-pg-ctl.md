@@ -379,3 +379,11 @@ sends to the server\.
 - Residual \(ledgered\): pg\_type/pg\_enum queries do not show temp enums; a `'x'::pg_temp.e` cast does not resolve;
   temp domains and composite types are still shared by name; without a backend id \(gls unavailable\) every temp
   enum is visible to every caller\.
+
+## 0004i2 — UNLOGGED leaf partitions \(done 2026\-12\-19\)
+
+- validatePartitionChild refused every `CREATE UNLOGGED TABLE … PARTITION OF` with "partitioned tables cannot be
+  unlogged"\. PG's DefineRelation refuses only an unlogged partitioned table \(relkind RELKIND\_PARTITIONED\_TABLE\)\.
+  A leaf partition may be unlogged, and pgbench \-i \-\-unlogged\-tables \-\-partitions creates its accounts partitions
+  that way\. The check now applies only when the partition is itself partitioned \(PARTITION BY\); the leaf takes
+  relpersistence u through execCreateTable's existing unlogged path, including its init fork\.

@@ -7796,8 +7796,12 @@ func validatePartitionChild(s *parser.CreateTableStmt, parent *catalog.Table, ct
 			Message: fmt.Sprintf("cannot create a temporary relation as partition of permanent relation %q", poc.Parent.String())}
 	}
 
-	// 3. Unlogged child not allowed.
-	if s.Unlogged {
+	// 3. An UNLOGGED partition is fine as a leaf: DefineRelation refuses
+	// only an unlogged partitioned table (relkind
+	// RELKIND_PARTITIONED_TABLE), which execCreateTable checks for
+	// UNLOGGED ... PARTITION BY. pgbench -i --unlogged-tables --partitions
+	// creates its accounts partitions this way. M0095-0004i2.
+	if s.Unlogged && s.PartitionBy != nil {
 		return &ExecError{Code: "0A000", Pos: pos,
 			Message: "partitioned tables cannot be unlogged"}
 	}
