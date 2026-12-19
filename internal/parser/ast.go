@@ -486,6 +486,17 @@ type DropPolicyStmt struct {
 func (s *DropPolicyStmt) Pos() int  { return s.pos }
 func (s *DropPolicyStmt) stmtNode() {}
 
+// DropOwnedStmt — `DROP OWNED BY role [, …] [CASCADE | RESTRICT]` (gram.y
+// DropOwnedStmt). Roles are lower-cased role names. M0095-0004m1.
+type DropOwnedStmt struct {
+	pos      int
+	Roles    []string
+	Behavior DropBehavior
+}
+
+func (s *DropOwnedStmt) Pos() int  { return s.pos }
+func (s *DropOwnedStmt) stmtNode() {}
+
 // ClusterStmt — `CLUSTER [VERBOSE] [tablename [USING indexname]]`.
 // M0095-0008: no-op executor stub.  When a table name is provided the
 // executor verifies the table exists; without a table it always succeeds.

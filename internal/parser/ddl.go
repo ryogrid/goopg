@@ -6635,6 +6635,33 @@ func (p *parser) parseDrop() (Stmt, error) {
 			TransformLang: lang.Value,
 		}, nil
 	}
+	// DROP OWNED BY role [, …] [CASCADE | RESTRICT] (gram.y DropOwnedStmt).
+	// M0095-0004m1.
+	if strings.EqualFold(p.cur().Value, "owned") && (p.cur().Kind == TokenIdent || p.cur().Kind == TokenKeyword) {
+		p.advance()
+		if _, err := p.expectKeyword(KwBy); err != nil {
+			return nil, err
+		}
+		var roles []string
+		for {
+			tok := p.cur()
+			if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
+				return nil, p.errAtCur("expected role name")
+			}
+			p.advance()
+			roles = append(roles, strings.ToLower(tok.Value))
+			if !p.acceptSymbol(",") {
+				break
+			}
+		}
+		behavior := DropDefault
+		switch {
+		case p.acceptKeyword(KwCascade):
+			behavior = DropCascade
+		case p.acceptKeyword(KwRestrict):
+		}
+		return &DropOwnedStmt{pos: t.Pos, Roles: roles, Behavior: behavior}, nil
+	}
 	// Handle ident-based DROP targets as compatibility stubs. M0097-0008.
 	for _, objType := range []string{
 		"sequence", "schema",

@@ -2809,6 +2809,33 @@ assert s.count(old)==1
   - Missing upstream sections: issues\_sql\_like checks; ICU and builtin locale providers; already-exists and invalid-provider failures; template LOCALE; shared dependencies copied from the template; quoting injection on --encoding/--lc-\*; --strategy values\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [x] **M0095-0004m1 — DROP OWNED BY role** \(filed 2026\-12\-20 by M0095\-0004m; done 2026\-12\-20\)
+  Movement: yes — tap scripts 020 \(prove of the upstream \.pl\) 38 passed, died after 50/52 → 40/52 with all 52 reached \(the other 12 are m2–m5\); TestDropOwned
+  - Done: DropOwnedStmt \(hand parser ddl\.go\) and execDropOwned: roles must exist, the bootstrap superuser is refused, the roles' tables in the current database are dropped in one DROP TABLE with the statement's behaviour, and the roles are removed from the remaining tables' policies \(a policy left with no role is dropped\)\. Persists across restart \(probe\)\.
+  Kind: impl
+  Parent: M0095-0004m
+  - Proof: \.pl 353 runs `DROP OWNED BY role_foobar` in foobar2; goopg: syntax error \(\"expected TABLE, INDEX, … after DROP \(got owned\)\"\), and the \.pl dies after 50 of its 52 assertions \(prove of the upstream \.pl against goopg 2026\-12\-20\)\.
+  - Scope: gram\.y DropOwnedStmt \(DROP OWNED BY role\_list opt\_drop\_behavior\) and pg\_shdepend\.c shdepDropOwned: in the current database drop the objects the roles own, revoke their privileges, and remove them from policies \(dropping a policy left with no role\)\.
+- [ ] **M0095-0004m2 — CREATE DATABASE locale\-provider validation \(builtin, icu, invalid provider\)** \(filed 2026\-12\-20 by M0095\-0004m\)
+  Kind: impl
+  Parent: M0095-0004m
+  - Proof: \.pl tests 14, 15, 20–23, 25 \(prove of the upstream \.pl against goopg 2026\-12\-20\): `--locale-provider icu` must fail \(no ICU\), `builtin` needs a locale, builtin locale vs encoding, builtin with ICU\_LOCALE / ICU\_RULES, builtin not matching the template, and `--locale-provider xyz` must fail; goopg accepts them\.
+  - Scope: dbcommands\.c createdb's locale\-provider checks with PG's messages\.
+- [ ] **M0095-0004m3 — CREATE DATABASE from a template copies the template's shared dependencies** \(filed 2026\-12\-20 by M0095\-0004m\)
+  Kind: impl
+  Parent: M0095-0004m
+  - Proof: \.pl test 28: after `createdb --template foobar2 foobar3`, pg\_shdepend for foobar3 must list the policy and table owned by role\_foobar; goopg returns no rows \(prove of the upstream \.pl against goopg 2026\-12\-20\)\.
+  - Scope: dbcommands\.c createdb → copyTemplateDependencies \(pg\_shdepend\.c\): copy the template database's pg\_shdepend rows with dbid = the new database\.
+- [ ] **M0095-0004m4 — CREATE DATABASE validates LC\_COLLATE / LC\_CTYPE names** \(filed 2026\-12\-20 by M0095\-0004m\)
+  Kind: impl
+  Parent: M0095-0004m
+  - Proof: \.pl tests 34, 37: `createdb --lc-collate \"foo'; SELECT '1\"` must fail with `invalid LC_COLLATE locale name` \(or the template\-incompatibility error\); goopg's message differs \(prove of the upstream \.pl against goopg 2026\-12\-20\)\.
+  - Scope: dbcommands\.c check\_encoding\_locale\_matches / check\_locale for LC\_COLLATE and LC\_CTYPE\.
+- [ ] **M0095-0004m5 — log\_statement lines are written unescaped, as PG's stderr log** \(filed 2026\-12\-20 by M0095\-0004m\)
+  Kind: impl
+  Parent: M0095-0004m
+  - Proof: \.pl tests 44, 48 \(issues\_sql\_like\) expect `statement: CREATE DATABASE foobar6s STRATEGY \"WAL_LOG\" TEMPLATE foobar2` in the server log; goopg writes the statement inside a structured `msg=\"statement: …\"` field with `\"` escaped as `\\\"` \(prove of the upstream \.pl against goopg 2026\-12\-20\)\.
+  - Scope: the log\_statement emitter: write PG's `LOG:  statement: …` line through the PG\-format server log \(Config\.ServerLog, as M0095\-0004h2 did for ERROR/STATEMENT\) instead of the structured logger\.
 - [ ] **M0095-0004n — faithful re-port of scripts/t/090\_reindexdb.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
@@ -20969,6 +20996,12 @@ completion path.
   Origin: M0095\-0004k
   - Proof: prove of initdb/t/001\_initdb\.pl with with\_icu=yes \(the PG 18\.3 oracle is built with ICU\): 48/57\. goopg answers `ICU is not supported in this build` for `--locale-provider icu --icu-locale en`, and its ICU validation messages say `goopg init:` where PG says `initdb: error:` \(tests 26–38\)\.
   - Scope: decide whether goopg provides ICU collations \(pg\_locale\_icu\.c, initdb's ICU checks, CREATE COLLATION \.\.\. provider icu\); until then goopg is a no\-ICU build and the TAP ports run with with\_icu=no\.
+- [ ] **M0150-0106 — regrole\[\] \(and other reg\* arrays\) print OIDs instead of names** \(filed 2026\-12\-20 by M0095\-0004m1; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004m1
+  - Proof: `select '{16387}'::oid[]::regrole[], polroles::regrole[] from pg_policy` prints `{16387}`; PG prints `{r2}`\. A single `16387::oid::regrole` prints `r2`, so only the array element output path misses the reg\* output function\. Found while probing DROP OWNED\.
+  - Scope: array\_out over regrole/regclass/regproc/regtype/… elements must call the element type's output function \(regroleout etc\.\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

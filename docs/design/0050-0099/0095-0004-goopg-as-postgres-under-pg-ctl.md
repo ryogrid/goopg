@@ -655,3 +655,15 @@ sends to the server\.
   would find PG's postgres instead of goopg\.
 - tap\_utils\_harness\_test\.go gained Utils\.pm command\_checks\_all and append\_to\_file, with test names that
   print patterns as Perl prints a qr//\.
+
+## 0004m1 — DROP OWNED BY \(done 2026\-12\-20\)
+
+- scripts/t/020\_createdb\.pl runs `DROP OWNED BY role_foobar`; goopg had no DropOwnedStmt, the \.pl died after
+  50 of its 52 assertions\.
+- DropOwnedStmt is parsed in the hand DDL parser beside DROP ROLE\. execDropOwned is a bounded port of
+  pg\_shdepend\.c shdepDropOwned for the current database: every role must exist; the bootstrap superuser is
+  refused \(\"required by the database system\"\); the roles' tables are dropped together in one DROP TABLE with
+  the statement's CASCADE/RESTRICT, as performMultipleDeletions treats them as one set; and the roles are
+  removed from the policies of the remaining tables, a policy left with no role being dropped
+  \(RemoveRoleFromObjectPolicy\)\.
+- Remaining \(ledger\): other owned object kinds, privilege revocation, and shared objects\.

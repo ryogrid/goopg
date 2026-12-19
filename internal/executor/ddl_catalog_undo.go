@@ -46,7 +46,7 @@ func altersRelationsInPlace(stmt parser.Stmt) bool {
 	switch stmt.(type) {
 	case *parser.AlterTableStmt,
 		*parser.CreateTriggerStmt, *parser.DropTriggerStmt,
-		*parser.CreatePolicyStmt, *parser.DropPolicyStmt,
+		*parser.CreatePolicyStmt, *parser.DropPolicyStmt, *parser.DropOwnedStmt,
 		*parser.CreateRuleStmt, *parser.DropRuleStmt, *parser.AlterRuleRenameStmt,
 		*parser.AlterTypeStmt, *parser.AlterDomainStmt, *parser.DropCompatStmt,
 		*parser.AlterSchemaStmt, *parser.RefreshMatViewStmt:

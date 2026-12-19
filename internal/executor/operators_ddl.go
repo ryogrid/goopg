@@ -335,6 +335,8 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execCreatePolicy(s)
 	case *parser.DropPolicyStmt:
 		return nil, o.execDropPolicy(s)
+	case *parser.DropOwnedStmt:
+		return nil, o.execDropOwned(s)
 	case *parser.CreateRuleStmt:
 		return nil, o.execCreateRule(s)
 	case *parser.DropRuleStmt:

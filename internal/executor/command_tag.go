@@ -182,6 +182,8 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 		return "CREATE POLICY", true
 	case *parser.DropPolicyStmt:
 		return "DROP POLICY", true
+	case *parser.DropOwnedStmt:
+		return "DROP OWNED", true
 	case *parser.CreateMatViewStmt:
 		// WITH NO DATA; a populating one reports SELECT <n> via
 		// DDLProcessed before ddlTag is consulted.
