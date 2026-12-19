@@ -743,3 +743,14 @@ sends to the server\.
   rows, m4 LC\_COLLATE / LC\_CTYPE checks, m5 log\_statement lines in elog format\.
 - tapnode's goopg node does not write Cluster\.pm init's postgresql\.conf additions, so the port appends
   log\_line\_prefix and log\_statement itself\.
+
+## 0004n1 — regclassin resolves pg\_toast names \(done 2026\-12\-20\)
+
+- scripts/t/090\_reindexdb\.pl setup prints `reltoastrelid::regclass` and feeds the name back as
+  `'pg_toast.pg_toast_N'::regclass`\. goopg keeps TOAST relations and their indexes as synthetic OIDs \(parent \+ 100M /
+  \+ 200M\) outside the table and index maps: regclassout rendered them \(ToastRelName\) but regclassin failed 42P01\.
+- regIdentifierInput's regclass arm now resolves a pg\_toast\-qualified name through LookupToastRel before the miss,
+  scoped to the connection's database \(LookupToastRel gained the dbOid argument\)\. The \.pl then runs to its end:
+  64/64 reached, 50 pass; the remaining blockers are filed as 0004n2–n5\.
+- Catalog TOAST tables \(the seeded pg\_toast\_NNNN rows of system catalogs\) still do not resolve by name \(deferral
+  ledger\)\.

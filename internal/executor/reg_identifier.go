@@ -312,6 +312,15 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 				}
 			}
 		}
+		// A TOAST relation or its index (pg_toast.pg_toast_<parent>[_index]):
+		// goopg keeps them as synthetic OIDs outside the table / index maps,
+		// so regclassout renders them (ToastRelName) and regclassin must
+		// resolve the same names back. M0095-0004n1.
+		if im, ok := ctx.Catalog.(*catalog.InMemory); ok && schema != "" {
+			if oid, _, found := im.LookupToastRel(schema, rel, connDBOid); found {
+				return NewIntDatum(int64(oid)), nil
+			}
+		}
 		// Miss message uses the STRIPPED parsed name — regclassin's
 		// `relation "%s" does not exist` takes NameListToString(names), so a
 		// quoted miss renders `relation "No Such Table"` not the raw quotes.

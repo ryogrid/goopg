@@ -2868,6 +2868,32 @@ assert s.count(old)==1
   - Missing upstream sections: relfilenode checks after REINDEX DATABASE/SYSTEM/CONCURRENTLY; --table/--index/--schema/--system/--verbose; --tablespace on tables, toast tables and toast indexes; --concurrently forms; connection strings; --jobs cases; option conflicts\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+- [x] **M0095-0004n1 — regclassin resolves pg\_toast relation and index names** \(filed 2026\-12\-20 by M0095\-0004n; done 2026\-12\-20\)
+  Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) died at setup after 9 → 64/64 reached, 50 pass \(the other 14 are n2–n5\); TestRegclassInputResolvesToastNames
+  Kind: impl
+  Parent: M0095-0004n
+  - Proof: \.pl setup runs `SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 'pg_toast.pg_toast_N'::regclass` with the name reltoastrelid::regclass printed; goopg: relation \"pg\_toast\.pg\_toast\_N\" does not exist, and the \.pl dies after 9 assertions \(prove 2026\-12\-20\)\.
+  - Done: regIdentifierInput's regclass arm resolves pg\_toast\.pg\_toast\_\<parent\>\[\_index\] \(and ALTER … RENAME overrides\) through catalog LookupToastRel, now scoped to the connection's database\.
+- [ ] **M0095-0004n2 — REINDEX DATABASE / SYSTEM / CONCURRENTLY give rebuilt indexes new relfilenodes \(and OIDs\), catalog indexes and toast indexes included** \(filed 2026\-12\-20 by M0095\-0004n\)
+  Kind: impl
+  Parent: M0095-0004n
+  - Proof: \.pl tests 12, 15, 30: the relfilenode snapshot query over pg\_class / pg\_index finds no pg\_constraint rows \(pg\_constraint\_oid\_index and pg\_constraint's toast index are not joinable\), and after REINDEX DATABASE test1x and test1's toast index keep their relfilenode; expected \"relfilenode has changed\" \(and \"OID has changed\" for CONCURRENTLY\) \(prove 2026\-12\-20\)\.
+  - Scope: reindex\_index / ReindexMultipleTables \(indexcmds\.c\): RelationSetNewRelfilenumber per rebuilt index; REINDEX CONCURRENTLY swaps in new index OIDs; catalog index and toast rows visible through pg\_class \+ pg\_index joins\.
+- [ ] **M0095-0004n3 — REINDEX SYSTEM CONCURRENTLY is refused** \(filed 2026\-12\-20 by M0095\-0004n\)
+  Kind: impl
+  Parent: M0095-0004n
+  - Proof: \.pl test 37: `reindexdb \-\-concurrently \-\-system` must fail; goopg succeeds \(prove 2026\-12\-20\)\.
+  - Scope: ExecReindex / gram\.y: \"cannot reindex system catalogs concurrently\" \(0A000\)\.
+- [ ] **M0095-0004n4 — REINDEX of a TOAST table or index with TABLESPACE fails \"cannot move system relation\"** \(filed 2026\-12\-20 by M0095\-0004n\)
+  Kind: impl
+  Parent: M0095-0004n
+  - Proof: \.pl tests 42–49: `reindexdb \-\-tablespace … \-\-table/\-\-index pg\_toast\.…` \(and \-\-concurrently\) must exit 1 with `cannot move system relation`; goopg exits 0 \(prove 2026\-12\-20\)\.
+  - Scope: indexcmds\.c ReindexTable / reindex\_index: IsSystemRelation with a tablespace change → 0A000 \"cannot move system relation \\\"%s\\\"\"\.
+- [ ] **M0095-0004n5 — reindexdb \-\-jobs: 'information\_schema\.sql\_features'::regclass fails** \(filed 2026\-12\-20 by M0095\-0004n\)
+  Kind: impl
+  Parent: M0095-0004n
+  - Proof: \.pl tests 54, 58: `reindexdb \-\-jobs 2 \-\-index …` and `\-\-jobs 2 \-\-concurrently \-\-dbname postgres` fail with `relation \"information_schema\.sql\_features\" does not exist` from reindexdb's per\-table lookup `c\.oid = 'information\_schema\.sql\_features'::regclass` \(prove 2026\-12\-20\)\. Check first whether the table list reindexdb built is right \(sql\_features for an \-\-index list looks wrong\)\.
+  - Scope: regclassin for information\_schema relations, and reindexdb's get\_parallel\_tables\_list query results\.
 - [ ] **M0095-0004o — faithful re-port of scripts/t/091\_reindexdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004

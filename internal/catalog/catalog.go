@@ -1659,10 +1659,14 @@ func (c *InMemory) RenameToastRel(oid uint32, newName string) {
 // to a live TOAST object whose parent table still owns an auto-exposed TOAST
 // relation; (0, false, false) otherwise. Used by the executor's ALTER TABLE/INDEX
 // … RENAME and REINDEX routing. M0118-0008 TOAST-exposure slice 4 (design 0118-0087).
-func (c *InMemory) LookupToastRel(schema, name string) (oid uint32, isIndex bool, ok bool) {
+//
+// dbOid (default DefaultDBOid) is the connection's database: the parent table
+// is looked up in that database's namespace (regclassin, M0095-0004n1).
+func (c *InMemory) LookupToastRel(schema, name string, dbOid ...uint32) (oid uint32, isIndex bool, ok bool) {
 	if !strings.EqualFold(schema, "pg_toast") {
 		return 0, false, false
 	}
+	db := resolveDBOid(dbOid)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	// 1) An override name (e.g. reind_con_toast / reind_con_toast_idx).
@@ -1677,7 +1681,7 @@ func (c *InMemory) LookupToastRel(schema, name string) (oid uint32, isIndex bool
 		} else {
 			parentOID = ov - toastRelidOffset
 		}
-		if t, found := c.tableByOID(parentOID, DefaultDBOid); found && tableHasToastRelation(t) {
+		if t, found := c.tableByOID(parentOID, db); found && tableHasToastRelation(t) {
 			return ov, idx, true
 		}
 	}
@@ -1697,7 +1701,7 @@ func (c *InMemory) LookupToastRel(schema, name string) (oid uint32, isIndex bool
 		return 0, false, false
 	}
 	parentOID := uint32(pOID)
-	t, found := c.tableByOID(parentOID, DefaultDBOid)
+	t, found := c.tableByOID(parentOID, db)
 	if !found || !tableHasToastRelation(t) {
 		return 0, false, false
 	}
