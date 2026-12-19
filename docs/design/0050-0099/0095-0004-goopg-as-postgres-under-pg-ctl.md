@@ -256,3 +256,10 @@ sends to the server\.
 - Residual \(ledgered\): checkDataDir's FATALs \(invalid permissions, wrong ownership, not a directory\) are not
   raised\. `goopg init -g` still relaxes the finished tree instead of creating at the group modes\. Base\-backup
   tar members carry a fixed 0600 rather than the file's mode\.
+
+## 0004f — pg\_ctl 001\_start\_stop faithful port \(done 2026\-12\-19\)
+
+- TestPort\_PgCtl001StartStop \(internal/testport/pgctl\_001\_start\_stop\_test\.go\) replaces the cluster\-helper
+  stub and runs ungated: 25/25\. It uses the real pg\_ctl with goopg as `postgres` \(0004b1\) and `initdb`
+  \(0004f1\)\. It covers the group\-access modes \(0004f2\) and a server that survives losing its inherited stdout
+  \(SIGPIPE ignored, 0004f2\)\.

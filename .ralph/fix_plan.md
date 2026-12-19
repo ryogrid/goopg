@@ -2547,7 +2547,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
   - 2026\-12\-19 \(done\): internal/testport/psql\_020\_cancel\_test\.go TestPort\_Psql020Cancel \(non\-Windows, as the \.pl\) — psql runs `select pg_sleep(180)` from stdin with ON\_ERROR\_STOP, the test polls pg\_stat\_activity for it, sends psql SIGINT; psql's CancelRequest fails the statement with "canceling statement due to user request"\. Both assertions pass with no engine change; the stub TestPort\_Psql020CancelAdapted is deleted and the P\-010 row names the new function\. Two runs: 2/2 each \(about 2 s\)\.
   Movement: yes — tap psql 020\_cancel stub \(0 of 2\) → faithful 2/2, pass\-required
-- [ ] **M0095-0004f — faithful re-port of pg\_ctl/t/001\_start\_stop.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004f — faithful re-port of pg\_ctl/t/001\_start\_stop.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-19\)
+  Movement: yes — tap pg\_ctl 001\_start\_stop: the faithful TestPort\_PgCtl001StartStop \(25/25, ungated, two passing runs\) replaces the 1\-of\-17 stub; inventory row P\-002 names it
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_PgCtl001StartStop \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — ~1 of ~17 \(uses the Go cluster helper, not the pg\_ctl command line\)\.

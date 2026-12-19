@@ -23,18 +23,6 @@ func TestPort_Initdb001(t *testing.T) {
 	}
 }
 
-func TestPort_PgCtl001StartStop(t *testing.T) {
-	// upstream: postgres/src/bin/pg_ctl/t/001_start_stop.pl
-	c := newCluster(t, "pgctl001")
-	mustInitStart(t, c)
-	if err := c.Stop(cluster.ShutdownFast); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.WaitForStatus(3, 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestPort_PgCtl002Status(t *testing.T) {
 	// upstream: postgres/src/bin/pg_ctl/t/002_status.pl
 	c := newCluster(t, "pgctl002")
