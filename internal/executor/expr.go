@@ -18732,6 +18732,30 @@ case "pg_char_to_encoding":
 	// as `pg_get_userbyid(10)` (BOOTSTRAP_SUPERUSERID) to resolve
 	// pg_parameter_acl's implicit owner. M0119-0004-ACLHEAP (parameter ACL
 	// half).
+	// pg_describe_object(classid, objid, objsubid) → text, NULL for an
+	// object it cannot describe (objectaddress.c getObjectDescription with
+	// missing_ok). M0095-0004m3a.
+	case "pg_describe_object":
+		if len(x.Args) != 3 {
+			return NullDatum, &ExecError{Code: "42883", Pos: x.Pos(),
+				Message: "pg_describe_object(oid, oid, integer) requires exactly 3 arguments"}
+		}
+		var vals [3]Datum
+		for i := range vals {
+			v, err := evalExprSlot(x.Args[i], slot, ctx)
+			if err != nil {
+				return NullDatum, err
+			}
+			if v.IsNull() {
+				return NullDatum, nil
+			}
+			vals[i] = v
+		}
+		desc, ok := describeObject(ctx, uint32(vals[0].Int), uint32(vals[1].Int), int32(vals[2].Int))
+		if !ok {
+			return NullDatum, nil
+		}
+		return NewStringDatum(desc), nil
 	case "pg_get_userbyid":
 		if len(x.Args) != 1 {
 			return NullDatum, &ExecError{Code: "42883", Pos: x.Pos(),

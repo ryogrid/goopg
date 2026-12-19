@@ -679,3 +679,12 @@ sends to the server\.
   PostgreSQL does; and a template other than template0 must have the same provider\.
 - Every goopg database is libc with no datlocale, so that is the template provider\. The new database's provider
   and locale are not stored yet \(ledger\)\.
+
+## 0004m3a — pg\_describe\_object \(done 2026\-12\-20\)
+
+- scripts/t/020\_createdb\.pl describes pg\_shdepend rows with pg\_describe\_object; pg\_proc listed it but goopg
+  had no implementation\.
+- describeObject ports objectaddress\.c getObjectDescription for relations \(the relkind word of
+  getRelationDescription and the regclass rendering, schema\-qualified off the search\_path; \"column … of …\" for
+  objsubid > 0\), roles, policies \(\"policy … on table …\"\), schemas and databases\. Any other class, or a
+  missing object, returns NULL, as missing\_ok does\.

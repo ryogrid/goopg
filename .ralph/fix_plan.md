@@ -2824,10 +2824,17 @@ assert s.count(old)==1
   - Proof: \.pl tests 14, 15, 20–23, 25 \(prove of the upstream \.pl against goopg 2026\-12\-20\): `--locale-provider icu` must fail \(no ICU\), `builtin` needs a locale, builtin locale vs encoding, builtin with ICU\_LOCALE / ICU\_RULES, builtin not matching the template, and `--locale-provider xyz` must fail; goopg accepts them\.
   - Scope: dbcommands\.c createdb's locale\-provider checks with PG's messages\.
 - [ ] **M0095-0004m3 — CREATE DATABASE from a template copies the template's shared dependencies** \(filed 2026\-12\-20 by M0095\-0004m\)
+  - 2026\-12\-20: goopg's pg\_shdepend is a virtual table with no rows \(catalog\.go\), and owner / policy dependencies are only journaled as write\-only heap rows \(tablespace owners\)\. Needs: an in\-memory pg\_shdepend registry behind the view, reloaded from the heap at start; 'o' rows on ALTER TABLE OWNER and 'r' rows on CREATE POLICY \(removed on DROP / DROP OWNED\); and createdb's copyTemplateDependencies\. pg\_describe\_object was split out as m3a \(done\)\.
   Kind: impl
   Parent: M0095-0004m
   - Proof: \.pl test 28: after `createdb --template foobar2 foobar3`, pg\_shdepend for foobar3 must list the policy and table owned by role\_foobar; goopg returns no rows \(prove of the upstream \.pl against goopg 2026\-12\-20\)\.
   - Scope: dbcommands\.c createdb → copyTemplateDependencies \(pg\_shdepend\.c\): copy the template database's pg\_shdepend rows with dbid = the new database\.
+- [x] **M0095-0004m3a — pg\_describe\_object** \(filed 2026\-12\-20 by M0095\-0004m3; done 2026\-12\-20\)
+  Movement: none — tap scripts 020 stays 47/52: test 28 also needs m3's pg\_shdepend rows; TestPgDescribeObject
+  Kind: impl
+  Parent: M0095-0004m
+  - Proof: \.pl test 28 renders pg\_shdepend rows with `pg_describe_object(classid, objid, objsubid)`; goopg: \"function pg\_describe\_object does not exist\" \(probe 2026\-12\-20\), although pg\_proc lists it\.
+  - Done: describeObject \(internal/executor/describe\_object\.go\) = objectaddress\.c getObjectDescription for relations \(getRelationDescription's kind word, regclass\-style qualification, \"column … of …\"\), roles, policies, schemas and databases; NULL for anything else or a missing object\.
 - [ ] **M0095-0004m4 — CREATE DATABASE validates LC\_COLLATE / LC\_CTYPE names** \(filed 2026\-12\-20 by M0095\-0004m\)
   Kind: impl
   Parent: M0095-0004m

@@ -1,0 +1,108 @@
+package executor
+
+import (
+	"fmt"
+
+	"github.com/goopg/goopg/internal/catalog"
+)
+
+// pg_class OIDs of the catalogs pg_describe_object knows (the *RelationId
+// macros of the catalog headers).
+const (
+	describeClassRelation  = 1259 // pg_class
+	describeClassAuthID    = 1260 // pg_authid
+	describeClassNamespace = 2615 // pg_namespace
+	describeClassDatabase  = 1262 // pg_database
+	describeClassPolicy    = 3256 // pg_policy
+)
+
+// describeObject is objectaddress.c getObjectDescription for the object
+// classes goopg can name: relations (with getRelationDescription's kind word,
+// and "column … of …" for a column), roles, policies, schemas and databases.
+// ok is false for any other class and for a missing object — pg_describe_object
+// then returns NULL, as PG does for an object that does not exist (missing_ok).
+// M0095-0004m3a.
+func describeObject(ctx *Context, classID, objID uint32, objSubID int32) (string, bool) {
+	if ctx == nil || ctx.Catalog == nil {
+		return "", false
+	}
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return "", false
+	}
+	switch classID {
+	case describeClassRelation:
+		rel, ok := describeRelation(ctx, im, objID)
+		if !ok {
+			return "", false
+		}
+		if objSubID != 0 {
+			t, found := im.LookupTableByOID(objID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+			if !found {
+				return "", false
+			}
+			for _, c := range t.Columns {
+				if int32(c.Ordinal)+1 == objSubID {
+					return fmt.Sprintf("column %s of %s", c.Name, rel), true
+				}
+			}
+			return "", false
+		}
+		return rel, true
+	case describeClassAuthID:
+		name := im.RoleNameForOID(objID)
+		if name == "" {
+			return "", false
+		}
+		return "role " + name, true
+	case describeClassPolicy:
+		for _, t := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+			for _, p := range t.Policies {
+				if p.OID == objID {
+					rel, ok := describeRelation(ctx, im, t.OID)
+					if !ok {
+						return "", false
+					}
+					return fmt.Sprintf("policy %s on %s", p.Name, rel), true
+				}
+			}
+		}
+		return "", false
+	case describeClassNamespace:
+		name := im.SchemaNameForOID(objID)
+		if name == "" {
+			return "", false
+		}
+		return "schema " + name, true
+	case describeClassDatabase:
+		name, ok := im.DatabaseNameByDisplayOID(objID)
+		if !ok {
+			return "", false
+		}
+		return "database " + name, true
+	}
+	return "", false
+}
+
+// describeRelation is objectaddress.c getRelationDescription: the relkind's
+// word and the relation's name, schema-qualified when the schema is not on the
+// search_path (the regclass rendering).
+func describeRelation(ctx *Context, im *catalog.InMemory, oid uint32) (string, bool) {
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	if t, ok := im.LookupTableByOID(oid, dbOid); ok {
+		kind := "table"
+		switch {
+		case t.IsSequence:
+			kind = "sequence"
+		case t.IsMatView:
+			kind = "materialized view"
+		case t.View != nil:
+			kind = "view"
+		}
+		return kind + " " + regclassOIDToName(ctx, dbOid, oid), true
+	}
+	if _, ok := im.LookupIndexByOID(oid, dbOid); ok {
+		return "index " + regclassOIDToName(ctx, dbOid, oid), true
+	}
+	return "", false
+}
