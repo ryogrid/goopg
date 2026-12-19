@@ -2647,7 +2647,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004i
   - Proof: pgbench's partition probe \(pgbench\.c:5450\) runs `pg_catalog.array_position(pg_catalog.current_schemas(true), n.nspname)`; goopg answers "function pg\_catalog\.array\_position does not exist" for every form \(probe 2026\-12\-19\)\.
   - Scope: arrayfuncs\.c array\_position, array\_position\_start and array\_positions over anycompatiblearray / anycompatible: NULL\-safe comparison with IS NOT DISTINCT FROM semantics, a 1\-based result in the array's lower\-bound coordinates, and the multidimensional\-array error\.
-- [ ] **M0095-0004i4 — log\_parameter\_max\_length\(\_on\_error\) and the CONTEXT lines with bind parameters** \(filed 2026\-12\-19 by M0095\-0004i\)
+- [x] **M0095-0004i4 — log\_parameter\_max\_length\(\_on\_error\) and the CONTEXT lines with bind parameters** \(filed 2026\-12\-19 by M0095\-0004i; done 2026\-12\-19 with children i4a–i4d\)
+  Movement: yes — tap pgbench 001 server\-parameter\-logging assertions 0/7 → 7/7 \(probes per child\)
   Kind: impl
   Parent: M0095-0004i
   - Proof: the \.pl's server\-parameter\-logging block sets log\_parameter\_max\_length and log\_parameter\_max\_length\_on\_error \(goopg: "unrecognized configuration parameter" on reload\) and expects lines such as "CONTEXT:  unnamed portal with parameters: $1 = '1', $2 = NULL" and "CONTEXT:  unnamed portal parameter $2 = '1a'" in the server log \(6 assertions\)\.
@@ -2670,7 +2671,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004i4
   - Proof: with log\_min\_duration\_statement = 0 the \.pl expects "DETAIL:  Parameters: $1 = '\{ invalid ', $2 = …" in the server log, in full at log\_parameter\_max\_length = \-1 and clipped \("'\{ inval\.\.\.', $2 = '''Valame\.\.\.'"\) at 7 \(2 assertions\)\.
   - Scope: postgres\.c exec\_execute\_message's check\_log\_statement / check\_log\_duration: "LOG:  duration: %s ms  execute %s: %s" with errdetail\_params \(BuildParamLogString at log\_parameter\_max\_length\), written to the server log in elog format through the h2 emitter instead of slog\.
-- [ ] **M0095-0004i4d — Bind converts parameters with typinput \(bind\_param\_error\_callback\)** \(filed 2026\-12\-19 by M0095\-0004i4\)
+- [x] **M0095-0004i4d — Bind converts parameters with typinput \(bind\_param\_error\_callback\)** \(filed 2026\-12\-19 by M0095\-0004i4; done 2026\-12\-19\)
+  Movement: yes — tap pgbench 001 bind\-typinput assertion 0/1 → 1/1 \(probe: "ERROR:  invalid input syntax for type smallint: \"1a\"" with "CONTEXT:  unnamed portal parameter $2 = '1a'" at Bind\); TestBindParamTypes
   Kind: impl
   Parent: M0095-0004i4
   - Proof: `select :value1::smallint, :value2::smallint` with '1a' expects "ERROR:  invalid input syntax for type smallint: \"1a\"" at Bind with "CONTEXT:  unnamed portal parameter $2 = '1a'"\. goopg keeps Bind parameters as raw text and fails later at Execute, with the portal\-with\-parameters context instead\.

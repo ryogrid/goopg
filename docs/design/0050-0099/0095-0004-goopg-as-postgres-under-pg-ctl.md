@@ -447,3 +447,19 @@ sends to the server\.
 - Residual \(ledgered\): log\_duration and log\_statement are not routed through this path; the old slog duration
   record is still written too; an Execute that suspends on a row limit is not distinguished \("execute fetch
   from"\)\.
+
+## 0004i4d — Bind\-time parameter input \(done 2026\-12\-19\)
+
+- PG's exec\_bind\_message runs each text\-format parameter through its type's input function, so a bad value fails
+  at Bind with bind\_param\_error\_callback's CONTEXT "unnamed portal parameter $2 = '1a'" \(or `portal "p"
+  parameter …`\)\. The value is quoted and clipped by log\_parameter\_max\_length\_on\_error\. goopg kept Bind values as
+  raw text and failed later, at Execute\.
+- At Parse, goopg records each parameter's type \(bindParamTypes, internal/postmaster/bind\_param\_types\.go\): a
+  declared Parse OID, else the first explicit `$N::type` cast in the statement \(found by walking the parse tree\)\.
+  At Bind, executor\.ValidateBindParamInput runs that type's input conversion \(evalCast from text\)\. A failure
+  returns the input error with that context; the executor still converts again at Execute\.
+- Only built\-in types that need neither the catalog nor a session setting are checked: integers, numeric, floats,
+  bool, uuid, oid, json, jsonb\. Date/time input depends on DateStyle, TimeZone and IntervalStyle, so it stays at
+  Execute\.
+- Residual \(ledgered\): parse analysis does not yet type parameters from other contexts \(comparisons, INSERT
+  targets, function arguments\); ParameterDescription still reports unspecified \(0\) types\.

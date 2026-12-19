@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -32,6 +33,9 @@ type preparedStatement struct {
 	Name       string
 	Query      string
 	ParamCount int
+	// ParamTypes is the input type Bind runs per parameter number
+	// (bindParamTypes). M0095-0004i4d.
+	ParamTypes map[int]string
 }
 
 type portalState struct {
@@ -142,10 +146,13 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 	if err != nil {
 		return protoViolation("invalid Parse message: "+err.Error(), "postmaster.handleParseFrame")
 	}
+	declaredOIDs := make([]uint32, 0, nTypeOIDs)
 	for i := 0; i < int(nTypeOIDs); i++ {
-		if _, err := pr.readUint32(); err != nil {
+		oid, err := pr.readUint32()
+		if err != nil {
 			return protoViolation("invalid Parse message: "+err.Error(), "postmaster.handleParseFrame")
 		}
+		declaredOIDs = append(declaredOIDs, oid)
 	}
 	if !pr.done() {
 		return protoViolation("invalid Parse message: trailing bytes", "postmaster.handleParseFrame")
@@ -164,7 +171,7 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 			s.logExtendedDuration(start, "parse", name, "", query, nil, false, sess)
 		}
 	}()
-	stmt := &preparedStatement{Name: name, Query: query, ParamCount: inferParamCount(query)}
+	stmt := &preparedStatement{Name: name, Query: query, ParamCount: inferParamCount(query), ParamTypes: bindParamTypes(query, declaredOIDs)}
 	state.statements[name] = stmt
 	if name == "" {
 		delete(state.portals, "")
@@ -303,6 +310,19 @@ func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *mis
 			return protoViolation("invalid Bind message: "+err.Error(), "postmaster.handleBindFrame")
 		}
 		params = append(params, boundParam{Text: string(b)})
+		// exec_bind_message's OidInputFunctionCall: a value its type's input
+		// function rejects fails here, at Bind, with
+		// bind_param_error_callback's context. M0095-0004i4d.
+		if t := stmt.ParamTypes[i+1]; t != "" {
+			if verr := executor.ValidateBindParamInput(string(b), t); verr != nil {
+				em := &extendedMessageError{Code: errcodes.InvalidTextRepresentation, Message: verr.Error(), Routine: "postmaster.handleBindFrame"}
+				if ee, ok := verr.(*executor.ExecError); ok {
+					em.Code, em.Message, em.Detail, em.Hint = errcodes.Code(ee.Code), ee.Message, ee.Detail, ee.Hint
+				}
+				em.Context = bindParamContext(portalName, i+1, string(b), sessionIntGUC(sess, "log_parameter_max_length_on_error", 0))
+				return em
+			}
+		}
 	}
 
 	nResultFormats, err := pr.readUint16()
