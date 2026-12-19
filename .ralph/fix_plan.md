@@ -2605,7 +2605,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004h
   - Proof: pg\_ctl 004 expects csvlog and jsonlog lines in current\_logfiles and both errors in each file\.
   - Scope: csvlog\.c write\_csvlog and jsonlog\.c write\_jsonlog record formats, the \.csv / \.json file names derived from log\_filename, and both destinations in current\_logfiles\.
-- [ ] **M0095-0004h4 — pg\_current\_logfile\(\[text\]\)** \(filed 2026\-12\-19 by M0095\-0004h\)
+- [x] **M0095-0004h4 — pg\_current\_logfile\(\[text\]\)** \(filed 2026\-12\-19 by M0095\-0004h; done 2026\-12\-19\)
+  Movement: yes — tap pg\_ctl 004 8/14 → 14/14 \(GOOPG\_TAP\_PGCTL004\); TestPgCurrentLogfile\. The run still spends 180 s waiting for a rotation that does not happen \(h5\), so the parent stays open
   Kind: impl
   Parent: M0095-0004h
   - Proof: pg\_ctl 004 checks SELECT pg\_current\_logfile\('stderr'/'csvlog'/'jsonlog'\) against current\_logfiles six times\.

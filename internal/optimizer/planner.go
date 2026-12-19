@@ -18389,6 +18389,10 @@ func exprType(e Expr) catalog.Type {
 		case "pg_walfile_name":
 			// pg_walfile_name(pg_lsn) -> text (pg_proc.dat oid 2851). M0149-0017.
 			return catalog.Type{Name: "text"}
+		case "pg_current_logfile":
+			// pg_current_logfile([text]) -> text (pg_proc.dat oids 3800/3801).
+			// M0095-0004h4.
+			return catalog.Type{Name: "text"}
 		case "pg_wal_lsn_diff":
 			// pg_wal_lsn_diff(pg_lsn, pg_lsn) -> numeric (pg_proc.dat oid 3165). M0149-0019a.
 			return catalog.Type{Name: "numeric"}

@@ -328,3 +328,14 @@ sends to the server\.
 - Residual \(ledgered\): remote host, ps display, vxid, txid, CONTEXT, internal query, cursor position, location,
   leader pid and query id are left empty or 0\. Only statement ERRORs produce records\. The records bypass
   log\_destination's stderr choice \(the stderr text is always written\)\.
+
+## 0004h4 — pg\_current\_logfile\(\[text\]\) \(done 2026\-12\-19\)
+
+- evalPgCurrentLogfile \(internal/executor/expr\_current\_logfile\.go\) is misc\.c pg\_current\_logfile\. It reads
+  ctx\.DataDir/current\_logfiles and returns the path on the first line, or on the line for the requested format\.
+  It returns NULL when the file is missing \(no collector\) or has no such line\. Any format other than stderr,
+  csvlog or jsonlog raises 22023 "log format \.\.\. is not supported" with PG's hint\. The planner types it text
+  \(pg\_proc oids 3800/3801\)\.
+- Result: pg\_ctl 004 14/14\. The run still waits 180 s for a rotation that h5 has to provide\.
+- Residual \(ledgered\): PG revokes EXECUTE on pg\_current\_logfile from PUBLIC \(system\_functions\.sql\); goopg
+  does not\.

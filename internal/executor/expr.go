@@ -18639,6 +18639,10 @@ case "pg_char_to_encoding":
 		return evalPgReplicationSlotAdvance(x, slot, ctx)
 	// Replication-origin SQL functions (origin.c). See expr_replorigin.go.
 	// M0095-0004b6.
+	// pg_current_logfile([text]) (misc.c). See expr_current_logfile.go.
+	// M0095-0004h4.
+	case "pg_current_logfile":
+		return evalPgCurrentLogfile(x, slot, ctx)
 	case "pg_replication_origin_advance":
 		return evalPgReplicationOriginAdvance(x, slot, ctx)
 	case "pg_replication_origin_oid":
