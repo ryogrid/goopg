@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/libpq/auth"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
@@ -393,6 +394,12 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	// `goopg stop` once milestone 7 builds it.
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	// PostmasterMain: pqsignal(SIGPIPE, SIG_IGN). A server started by
+	// pg_ctl without -l inherits pg_ctl's stdout and stderr. If the reader
+	// goes away, a later log write must fail with EPIPE. Without this, Go
+	// kills the process on a broken-pipe write to fd 1 or 2, and
+	// postmaster.pid is left behind. M0095-0004f2.
+	signal.Ignore(syscall.SIGPIPE)
 	// SIGHUP is caught from here on, as the postmaster's handler is
 	// installed before the startup process runs: until the server's own
 	// reload handler is live, a SIGHUP (pg_ctl reload finds the pid in the
@@ -514,6 +521,16 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	// here. A directory that does not exist is left to initdb.Open's error.
 	if *dataDir != "" {
 		if st, err := os.Stat(*dataDir); err == nil && st.IsDir() {
+			// checkDataDir (miscinit.c): a group-readable (0750) data
+			// directory widens the create modes to 0750/0640
+			// (SetDataDirectoryCreatePerm), installs pg_mode_mask as the
+			// umask, and data_directory_mode reports pg_dir_create_mode.
+			// M0095-0004f2.
+			fileperm.SetDataDirectoryCreatePerm(st.Mode())
+			syscall.Umask(int(fileperm.ModeMask()))
+			if registry != nil {
+				_ = registry.Set("data_directory_mode", strconv.Itoa(int(fileperm.Dir())), misc.SourceDefault)
+			}
 			lockErr := control.CreateDataDirLockFile(*dataDir, control.PIDFile{
 				PID:       os.Getpid(),
 				DataDir:   *dataDir,

@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -687,7 +688,7 @@ func bootstrapPgOpclassOidIndex(dataDir string, tids map[uint32]heapTID) error {
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2687, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2687, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_opclass_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -746,7 +747,7 @@ func bootstrapPgDatabaseOidIndex(dataDir string) error {
 	file = append(file, meta...)
 	file = append(file, leaf...)
 
-	return os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2672, 10)), file, 0o600)
+	return os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2672, 10)), file, fileperm.File())
 }
 
 
@@ -809,7 +810,7 @@ func bootstrapPgDatabaseDatnameIndex(dataDir string) error {
 	file = append(file, meta...)
 	file = append(file, leaf...)
 
-	return os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2671, 10)), file, 0o600)
+	return os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2671, 10)), file, fileperm.File())
 }
 
 
@@ -850,7 +851,7 @@ func bootstrapPgTypeOidIndex(dataDir string, tids map[uint32]heapTID) error {
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2703, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2703, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_type_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -895,7 +896,7 @@ func bootstrapPgProcOidIndex(dataDir string, tids []heapTID) error {
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2690, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2690, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_proc_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -951,7 +952,7 @@ func bootstrapPgClassOidIndex(dataDir string, tids map[uint32]heapTID) error {
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2662, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2662, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_class_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -1063,7 +1064,7 @@ func bootstrapPgTypeTypnameNspIndex(dataDir string, tids map[uint32]heapTID) err
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, "2704"), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "2704"), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_type_typname_nsp_index in %s: %w", dir, err)
 		}
 	}
@@ -1133,7 +1134,7 @@ func bootstrapPgClassRelnameNspIndex(dataDir string, tids map[uint32]heapTID) er
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2663, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2663, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_class_relname_nsp_index in %s: %w", dir, err)
 		}
 	}
@@ -1263,7 +1264,7 @@ func bootstrapToastChunkIndex(dataDir string, toastIdx uint32, chunks []toastChu
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(uint64(toastIdx), 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(uint64(toastIdx), 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write toast index %d in %s: %w", toastIdx, dir, err)
 		}
 	}
@@ -1333,7 +1334,7 @@ func bootstrapPgAttributeRelidAttnamIndex(dataDir string, tids map[pgAttrTIDKey]
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2658, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2658, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_attribute_relid_attnam_index in %s: %w", dir, err)
 		}
 	}
@@ -1388,7 +1389,7 @@ func bootstrapPgAttributeRelidAttnumIndex(dataDir string, tids map[pgAttrTIDKey]
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2659, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2659, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_attribute_relid_attnum_index in %s: %w", dir, err)
 		}
 	}
@@ -1447,7 +1448,7 @@ func bootstrapPgIndexIndexrelidIndex(dataDir string, tids map[uint32]heapTID) er
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2679, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2679, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_index_indexrelid_index in %s: %w", dir, err)
 		}
 	}
@@ -1522,7 +1523,7 @@ func bootstrapPgIndexIndrelidIndex(dataDir string, tids map[uint32]heapTID) erro
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2678, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2678, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_index_indrelid_index in %s: %w", dir, err)
 		}
 	}
@@ -1660,7 +1661,7 @@ func bootstrapPgAmprocFamProcIndex(dataDir string, tids []heapTID) error {
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2655, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2655, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_amproc_fam_proc_index in %s: %w", dir, err)
 		}
 	}
@@ -1837,7 +1838,7 @@ func bootstrapPgRewriteOidIndex(dataDir string, tids map[uint32]heapTID) error {
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2692, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2692, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_rewrite_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -1905,7 +1906,7 @@ func bootstrapPgRewriteRelRulenameIndex(dataDir string, tids map[uint32]heapTID)
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2693, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2693, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_rewrite_rel_rulename_index in %s: %w", dir, err)
 		}
 	}
@@ -1943,7 +1944,7 @@ func bootstrapPgAuthidIndexes(dataDir string, entries []pgAuthidEntry) error {
 	oidFile := make([]byte, 0, 2*storage.BlockSize)
 	oidFile = append(oidFile, oidMeta...)
 	oidFile = append(oidFile, oidLeaf...)
-	if err := os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2677, 10)), oidFile, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2677, 10)), oidFile, fileperm.File()); err != nil {
 		return fmt.Errorf("write pg_authid_oid_index: %w", err)
 	}
 
@@ -1964,7 +1965,7 @@ func bootstrapPgAuthidIndexes(dataDir string, entries []pgAuthidEntry) error {
 	nameFile := make([]byte, 0, 2*storage.BlockSize)
 	nameFile = append(nameFile, nameMeta...)
 	nameFile = append(nameFile, nameLeaf...)
-	if err := os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2676, 10)), nameFile, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2676, 10)), nameFile, fileperm.File()); err != nil {
 		return fmt.Errorf("write pg_authid_rolname_index: %w", err)
 	}
 	return nil
@@ -2032,7 +2033,7 @@ func bootstrapPgOperatorOidIndex(dataDir string, tids map[uint32]heapTID) error 
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2688, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2688, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_operator_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -2098,7 +2099,7 @@ func bootstrapPgOperatorOprnameIndex(dataDir string, tids map[uint32]heapTID) er
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2689, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2689, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_operator_oprname_l_r_n_index in %s: %w", dir, err)
 		}
 	}
@@ -2161,7 +2162,7 @@ func bootstrapPgOpfamilyOidIndex(dataDir string, tids map[uint32]heapTID) error 
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2755, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2755, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_opfamily_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -2223,7 +2224,7 @@ func bootstrapPgOpfamilyAmNameNspIndex(dataDir string, tids map[uint32]heapTID) 
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2754, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2754, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_opfamily_am_name_nsp_index in %s: %w", dir, err)
 		}
 	}
@@ -2301,7 +2302,7 @@ func bootstrapPgOpclassAmNameNspIndex(dataDir string, tids map[uint32]heapTID) e
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2686, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2686, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_opclass_am_name_nsp_index in %s: %w", dir, err)
 		}
 	}
@@ -2377,7 +2378,7 @@ func bootstrapPgAmopFamStratIndex(dataDir string, tids []heapTID) error {
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2653, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2653, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_amop_fam_strat_index in %s: %w", dir, err)
 		}
 	}
@@ -2472,7 +2473,7 @@ func bootstrapPgAmopOprFamIndex(dataDir string, tids []heapTID) error {
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2654, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2654, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_amop_opr_fam_index in %s: %w", dir, err)
 		}
 	}
@@ -2523,7 +2524,7 @@ func bootstrapPgCastOidIndex(dataDir string, tids map[uint32]heapTID) error {
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2660, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2660, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_cast_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -2574,7 +2575,7 @@ func bootstrapPgCastSourceTargetIndex(dataDir string, tids map[uint32]heapTID) e
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2661, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2661, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_cast_source_target_index in %s: %w", dir, err)
 		}
 	}
@@ -2634,7 +2635,7 @@ func bootstrapPgCollationOidIndex(dataDir string, tids map[uint32]heapTID) error
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(3085, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(3085, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_collation_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -2690,7 +2691,7 @@ func bootstrapPgCollationNameEncNspIndex(dataDir string, tids map[uint32]heapTID
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(3164, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(3164, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_collation_name_enc_nsp_index in %s: %w", dir, err)
 		}
 	}
@@ -2748,7 +2749,7 @@ func bootstrapPgConversionOidIndex(dataDir string, tids map[uint32]heapTID) erro
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2670, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2670, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_conversion_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -2799,7 +2800,7 @@ func bootstrapPgConversionNameNspIndex(dataDir string, tids map[uint32]heapTID) 
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2669, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2669, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_conversion_name_nsp_index in %s: %w", dir, err)
 		}
 	}
@@ -2860,7 +2861,7 @@ func bootstrapPgConversionDefaultIndex(dataDir string, tids map[uint32]heapTID) 
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2668, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2668, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_conversion_default_index in %s: %w", dir, err)
 		}
 	}
@@ -2894,7 +2895,7 @@ func bootstrapPgAggregateFnoidIndex(dataDir string, tids map[uint32]heapTID) err
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2650, 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(2650, 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_aggregate_fnoid_index in %s: %w", dir, err)
 		}
 	}
@@ -2926,7 +2927,7 @@ func bootstrapPgRangeRngtypidIndex(dataDir string, tids map[uint32]heapTID) erro
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, "3542"), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "3542"), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_range_rngtypid_index in %s: %w", dir, err)
 		}
 	}
@@ -2967,7 +2968,7 @@ func bootstrapPgRangeRngmultitypidIndex(dataDir string, tids map[uint32]heapTID)
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, "2228"), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "2228"), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_range_rngmultitypid_index in %s: %w", dir, err)
 		}
 	}
@@ -3001,7 +3002,7 @@ func bootstrapPgLanguageOidIndex(dataDir string, tids map[uint32]heapTID) error 
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, "2682"), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "2682"), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_language_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -3040,7 +3041,7 @@ func bootstrapPgLanguageNameIndex(dataDir string, tids map[uint32]heapTID) error
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, "2681"), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "2681"), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_language_name_index in %s: %w", dir, err)
 		}
 	}
@@ -3058,7 +3059,7 @@ func bootstrapPgLanguageNameIndex(dataDir string, tids map[uint32]heapTID) error
 // writeLocalIndexFile writes one local catalog index image to base/{1,5}.
 func writeLocalIndexFile(dataDir string, oid uint32, file []byte) error {
 	for _, dir := range []string{filepath.Join(dataDir, "base", "1"), filepath.Join(dataDir, "base", "5")} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(uint64(oid), 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(uint64(oid), 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write index %d in %s: %w", oid, dir, err)
 		}
 	}

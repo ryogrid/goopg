@@ -2562,7 +2562,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004f
   - Proof: `pg_ctl initdb --pgdata dir --options --no-sync` \(pg\_ctl 001 assertion 11\) runs the `initdb` beside pg\_ctl after find\_other\_exec checks `initdb -V` = "initdb \(PostgreSQL\) 18\.3"; goopg answers `unknown command "-V"`\. pg\_ctl 004 and other client\-tool ports call initdb the same way\.
   - Scope: an argv\[0\] `initdb` personality \(as cmd/goopg/postgres\_personality\.go does for postgres\): \-V/\-\-version, \-D/\-\-pgdata \(and PGDATA\), \-\-no\-sync, \-g/\-\-allow\-group\-access, \-E/\-\-encoding, \-\-locale\*, \-U/\-\-username, \-A/\-\-auth\* mapped onto goopg init; initdb's exit codes and its "Success\. You can now start the database server" output\.
-- [ ] **M0095-0004f2 — data directory group access: new files follow the directory's mode** \(filed 2026\-12\-19 by M0095\-0004f\)
+- [x] **M0095-0004f2 — data directory group access: new files follow the directory's mode** \(filed 2026\-12\-19 by M0095\-0004f; done 2026\-12\-19\)
+  Movement: yes — tap pg\_ctl 001\_start\_stop 24/25 → 25/25 and exit ok \(GOOPG\_TAP\_PGCTL001\); also fixed: the server ignores SIGPIPE \(the final system\_or\_bail stop\)
   Kind: impl
   Parent: M0095-0004f
   - Proof: after `chmod_recursive(data, 0750, 0640)` and `pg_ctl start`, check\_mode\_recursive\(data, 0750, 0640\) \(pg\_ctl 001 assertion 24\) fails — goopg creates postmaster\.pid and pg\_internal\.init \(global and per database\) 0600\. PG: checkDataDir → SetDataDirectoryCreatePerm\(st\_mode\) sets pg\_dir\_create\_mode/pg\_file\_create\_mode 0750/0640 and umask\(pg\_mode\_mask\) when the data directory allows group read \(common/file\_perm\.c\); data\_directory\_mode shows it\.

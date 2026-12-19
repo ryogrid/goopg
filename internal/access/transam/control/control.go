@@ -32,6 +32,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // PIDFileName is the filename goopg writes its pid metadata to,
@@ -189,12 +191,12 @@ func ParsePIDFile(dir string) (PIDFile, error) {
 // existing one. Atomicity matters because `goopg status` may race
 // with startup.
 func WritePIDFile(dir string, p PIDFile) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, fileperm.Dir()); err != nil {
 		return fmt.Errorf("control: mkdir %q: %w", dir, err)
 	}
 	path := filepath.Join(dir, PIDFileName)
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, p.Marshal(), 0o600); err != nil {
+	if err := os.WriteFile(tmp, p.Marshal(), fileperm.File()); err != nil {
 		return fmt.Errorf("control: write pidfile tempfile: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -236,7 +238,7 @@ func CreateDataDirLockFile(dir string, p PIDFile) error {
 	myParent := os.Getppid()
 	myGrandparent, _ := strconv.Atoi(os.Getenv("PG_GRANDPARENT_PID"))
 	for ntries := 0; ; ntries++ {
-		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, fileperm.File())
 		if err == nil {
 			if _, werr := f.Write(p.Marshal()); werr != nil {
 				_ = f.Close()
@@ -412,7 +414,7 @@ type Listener struct {
 // Existing socket files are unlinked first; this is safe because a
 // stale socket from a crashed previous run is the common case.
 func NewListener(path string) (*Listener, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
 		return nil, fmt.Errorf("control: mkdir for socket: %w", err)
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {

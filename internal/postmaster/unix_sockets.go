@@ -20,6 +20,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // unixSocketPathMax is sizeof(sun_path) - 1 on Linux (UNIXSOCK_PATH_BUFLEN).
@@ -52,7 +54,7 @@ func (u *unixSocket) Close() error {
 func createSocketLockFile(lockPath, dataDir, dir string, port int, started time.Time) error {
 	content := fmt.Sprintf("%d\n%s\n%d\n%d\n%s\n", os.Getpid(), dataDir, started.Unix(), port, dir)
 	for try := 0; ; try++ {
-		f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, fileperm.File())
 		if err == nil {
 			_, werr := f.WriteString(content)
 			cerr := f.Close()

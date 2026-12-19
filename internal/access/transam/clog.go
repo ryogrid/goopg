@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -632,12 +633,12 @@ const (
 // without trying to extend a missing first page. Idempotent. M0106-0010
 // batched-44.
 func (c *CLog) EnablePGSLRUMirror(dir string) error {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(dir, fileperm.Dir()); err != nil {
 		return fmt.Errorf("clog slru: mkdir %q: %w", dir, err)
 	}
 	seg0 := filepath.Join(dir, "0000")
 	if _, err := os.Stat(seg0); errors.Is(err, os.ErrNotExist) {
-		if err := os.WriteFile(seg0, make([]byte, storage.BlockSize), 0600); err != nil {
+		if err := os.WriteFile(seg0, make([]byte, storage.BlockSize), fileperm.File()); err != nil {
 			return fmt.Errorf("clog slru: write zero page %q: %w", seg0, err)
 		}
 	} else if err != nil {
@@ -759,7 +760,7 @@ func (c *CLog) mirrorToSLRUUnlocked(xid storage.TransactionID, status TxnStatus)
 
 	name := fmt.Sprintf("%04X", segNo)
 	segPath := filepath.Join(dir, name)
-	f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, 0600)
+	f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("clog slru: open %q: %w", segPath, err)
 	}

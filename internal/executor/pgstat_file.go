@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/activity"
 )
 
@@ -273,11 +274,11 @@ func WritePgStatFile(dataDir string) {
 	}
 	tmp := filepath.Join(dataDir, pgstatStatTmpFile)
 	final := filepath.Join(dataDir, pgstatStatFile)
-	if err := os.MkdirAll(filepath.Dir(tmp), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(tmp), fileperm.Dir()); err != nil {
 		slog.Warn("could not create statistics directory", "err", err)
 		return
 	}
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		slog.Warn(`could not open temporary statistics file "`+tmp+`"`, "err", err)
 		return
@@ -691,7 +692,7 @@ func loadPgStatFile(data []byte) error {
 // each supplied by chunk(kind, len), and no entries.
 func writeStatsFileRaw(dataDir string, chunk func(kind uint32, n int) []byte) error {
 	path := filepath.Join(dataDir, pgstatStatFile)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
 		return err
 	}
 	le := binary.LittleEndian
@@ -703,5 +704,5 @@ func writeStatsFileRaw(dataDir string, chunk func(kind uint32, n int) []byte) er
 		buf = append(buf, chunk(fk.kind, fk.len)...)
 	}
 	buf = append(buf, pgstatFileEntryEnd)
-	return os.WriteFile(path, buf, 0o600)
+	return os.WriteFile(path, buf, fileperm.File())
 }

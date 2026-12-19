@@ -18,6 +18,7 @@ import (
 	"strconv"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -101,7 +102,7 @@ func bootstrapPgTablespaceTuples(dataDir string) ([]pgTablespaceEntry, error) {
 	}
 
 	path := filepath.Join(dataDir, "global", "1213")
-	if err := os.WriteFile(path, page, 0o600); err != nil {
+	if err := os.WriteFile(path, page, fileperm.File()); err != nil {
 		return nil, fmt.Errorf("write pg_tablespace heap: %w", err)
 	}
 	return entries, nil
@@ -129,7 +130,7 @@ func bootstrapPgTablespaceOidIndex(dataDir string, entries []pgTablespaceEntry) 
 	}
 	meta := pgBuildBtreeMetapageWithRoot(1, 0)
 	file := append(meta, leaf...)
-	return os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2697, 10)), file, 0o600)
+	return os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2697, 10)), file, fileperm.File())
 }
 
 // bootstrapPgTablespaceSpcnameIndex overwrites the empty btree placeholder at
@@ -154,5 +155,5 @@ func bootstrapPgTablespaceSpcnameIndex(dataDir string, entries []pgTablespaceEnt
 	}
 	meta := pgBuildBtreeMetapageWithRoot(1, 0)
 	file := append(meta, leaf...)
-	return os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2698, 10)), file, 0o600)
+	return os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(2698, 10)), file, fileperm.File())
 }

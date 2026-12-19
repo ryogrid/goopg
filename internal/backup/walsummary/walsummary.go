@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/common/blkreftable"
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // Dir is the summaries directory relative to the data directory
@@ -252,7 +253,7 @@ func Write(dataDir string, f File, table *blkreftable.Table) error {
 	dir := filepath.Join(dataDir, Dir)
 	tempPath := filepath.Join(dir, tempName)
 	finalPath := f.Path(dataDir)
-	fh, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	fh, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("could not create file %q: %w", tempPath, err)
 	}

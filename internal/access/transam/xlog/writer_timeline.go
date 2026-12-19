@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // SwitchTimeline ends recovery on the writer's timeline and continues WAL on
@@ -171,7 +173,7 @@ func copySegmentPrefix(from, to string, upto, segSize int64) error {
 	}
 	defer src.Close()
 	tmp := to + ".tmp"
-	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("create %s: %w", tmp, err)
 	}

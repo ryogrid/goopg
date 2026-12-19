@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -140,12 +141,12 @@ func replayDecodedXLogRelmapUpdate(dataDir string, mainData []byte) error {
 	} else {
 		dir = filepath.Join(dataDir, "base", strconv.FormatUint(uint64(storage.StorageDBOid(dbid)), 10))
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, fileperm.Dir()); err != nil {
 		return err
 	}
 	dst := filepath.Join(dir, "pg_filenode.map")
 	tmp := dst + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fileperm.File())
 	if err != nil {
 		return err
 	}

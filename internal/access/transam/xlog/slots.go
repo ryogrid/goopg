@@ -28,6 +28,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // SlotKind narrows what a slot is for. Physical slots support
@@ -245,7 +247,7 @@ func (e *namedSlotError) Unwrap() error { return e.base }
 // at mode 0700 (matches upstream's `pg_replslot/` permissions).
 func OpenSlots(dataDir string) (*Slots, error) {
 	root := filepath.Join(dataDir, "pg_replslot")
-	if err := os.MkdirAll(root, 0o700); err != nil {
+	if err := os.MkdirAll(root, fileperm.Dir()); err != nil {
 		return nil, fmt.Errorf("slots: mkdir %s: %w", root, err)
 	}
 	s := &Slots{dir: root, m: make(map[string]*Slot)}
@@ -1089,7 +1091,7 @@ func (s *Slots) LimitSavedLSNs(lsn uint64) {
 // tempfile + rename. Caller must hold s.mu.
 func (s *Slots) writeSlotLocked(slot *Slot) error {
 	slotDir := filepath.Join(s.dir, slot.Name)
-	if err := os.MkdirAll(slotDir, 0o700); err != nil {
+	if err := os.MkdirAll(slotDir, fileperm.Dir()); err != nil {
 		return fmt.Errorf("slots: mkdir %s: %w", slotDir, err)
 	}
 	saved := *slot
@@ -1103,6 +1105,12 @@ func (s *Slots) writeSlotLocked(slot *Slot) error {
 		return fmt.Errorf("slots: tempfile: %w", err)
 	}
 	tmpName := tmp.Name()
+	// CreateTemp makes the file 0600; give it pg_file_create_mode.
+	if err := tmp.Chmod(fileperm.File()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("slots: tempfile: %w", err)
+	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)

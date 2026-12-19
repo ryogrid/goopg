@@ -233,3 +233,26 @@ sends to the server\.
 - Residual \(ledgered\): the other initdb options \(\-E, \-\-locale\*, \-U, \-A, \-g, \-\-no\-sync, …\) go to goopg
   init unchanged, and goopg init does not honour them the way initdb does\. The progress and "Success\." text
   is goopg init's, not initdb's\.
+
+## 0004f2 — data directory group access \(done 2026\-12\-19\)
+
+- Why: pg\_ctl 001 runs chmod\_recursive\(data, 0750, 0640\), then `pg_ctl start`, then check\_mode\_recursive\(data,
+  0750, 0640\)\. goopg created postmaster\.pid and every pg\_internal\.init at 0600\.
+- Design: the new leaf package `internal/common/fileperm` is src/common/file\_perm\.c\. It holds
+  SetDataDirectoryCreatePerm, GetDataDirectoryCreatePerm, File\(\) \(pg\_file\_create\_mode\), Dir\(\)
+  \(pg\_dir\_create\_mode\) and ModeMask\(\) \(pg\_mode\_mask\)\. `goopg start` does checkDataDir's part before it
+  creates postmaster\.pid: SetDataDirectoryCreatePerm\(the data directory's st\_mode\), umask\(pg\_mode\_mask\), and
+  data\_directory\_mode = pg\_dir\_create\_mode\. The umask is set only in the server binary; in\-process test
+  servers keep the test process's umask and the owner modes\.
+- Server\-side creators under internal/ now pass fileperm\.File\(\) / fileperm\.Dir\(\) instead of literal 0o600 /
+  0o700\. That covers the os\.OpenFile / os\.WriteFile / os\.Mkdir\[All\] calls and the CreateTemp\-then\-rename
+  writers \(FSM, VM, slot state, initdb's atomic writer\, which now chmod to File\(\)\)\. The tablespace location is
+  chmodded to Dir\(\), as create\_tablespace\_directories does\.
+- Also: the server ignores SIGPIPE \(PostmasterMain pqsignal\(SIGPIPE, SIG\_IGN\)\)\. A server started by
+  `pg_ctl restart` without \-l inherits pg\_ctl's stdout and stderr\. Once that reader closed, the shutdown log
+  write killed the Go process, which left postmaster\.pid behind, and the test's final `pg_ctl stop` reported
+  "server does not shut down"\.
+- Result: pg\_ctl 001\_start\_stop 25/25, with the final system\_or\_bail stop passing\.
+- Residual \(ledgered\): checkDataDir's FATALs \(invalid permissions, wrong ownership, not a directory\) are not
+  raised\. `goopg init -g` still relaxes the finished tree instead of creating at the group modes\. Base\-backup
+  tar members carry a fixed 0600 rather than the file's mode\.

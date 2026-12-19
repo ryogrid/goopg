@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/parser/analyzer"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/activity"
@@ -787,7 +788,7 @@ func (o *ddlOp) relocateRelationPhysicalFile(oldRel, newRel storage.RelFileNode)
 
 	oldPath := filepath.Join(dataDir, mgr.RelPath(oldRel))
 	newPath := filepath.Join(dataDir, mgr.RelPath(newRel))
-	if err := os.MkdirAll(filepath.Dir(newPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(newPath), fileperm.Dir()); err != nil {
 		return fmt.Errorf("mkdir %s: %w", filepath.Dir(newPath), err)
 	}
 	if err := copyFileFsync(oldPath, newPath); err != nil {
@@ -919,7 +920,7 @@ func copyFileFsync(src, dst string) (err error) {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	out, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, fileperm.File())
 	if err != nil {
 		return err
 	}

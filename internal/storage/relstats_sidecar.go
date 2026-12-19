@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // The goopg relation-size sidecar (catalog.GoopgRelStatsRelationId) is a
@@ -60,7 +62,7 @@ func CopyGoopgRelStatsSidecar(dataDir string, srcDB, dstDB uint32) error {
 	if err := os.RemoveAll(dst); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dst, 0o700); err != nil {
+	if err := os.MkdirAll(dst, fileperm.Dir()); err != nil {
 		return err
 	}
 	for _, e := range entries {
@@ -147,7 +149,7 @@ func MigrateGoopgRelStatsSidecar(dataDir string) error {
 		_, statErr := os.Stat(filepath.Join(dst, stem))
 		keepNew := statErr == nil
 		if !keepNew {
-			if err := os.MkdirAll(dst, 0o700); err != nil {
+			if err := os.MkdirAll(dst, fileperm.Dir()); err != nil {
 				return fmt.Errorf("could not create directory %q: %w", dst, err)
 			}
 		}
@@ -170,7 +172,7 @@ func MigrateGoopgRelStatsSidecar(dataDir string) error {
 }
 
 func writeFileSync(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fileperm.File())
 	if err != nil {
 		return err
 	}

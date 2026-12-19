@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // AutoConfFileName is PG_AUTOCONF_FILENAME: the file ALTER SYSTEM rewrites,
@@ -123,7 +125,7 @@ func writeAutoConfFile(path string, entries []ConfigEntry) error {
 		b.WriteString("'\n")
 	}
 	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_RDWR|os.O_TRUNC, fileperm.File())
 	if err != nil {
 		return &AlterSystemError{Code: "58030", Msg: fmt.Sprintf("could not open file %q: %v", AutoConfFileName+".tmp", err)}
 	}

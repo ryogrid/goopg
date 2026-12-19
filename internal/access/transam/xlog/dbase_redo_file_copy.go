@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
@@ -111,7 +112,7 @@ func recoveryCreateDBDir(dataDir, rel string, onlyTblspc bool) error {
 	} else {
 		slog.Debug("creating missing directory: " + rel)
 	}
-	if err := os.MkdirAll(path, 0o700); err != nil {
+	if err := os.MkdirAll(path, fileperm.Dir()); err != nil {
 		return &RecoveryFatalError{Msg: fmt.Sprintf("could not create missing directory \"%s\": %v", rel, err)}
 	}
 	return nil
@@ -171,7 +172,7 @@ func applyDbaseCreateFileCopyAt(dataDir string, mainData []byte) error {
 // copyDatabaseDir is copydir(src, dst, false): create dst and copy every
 // regular file of src into it.
 func copyDatabaseDir(src, dst string) error {
-	if err := os.MkdirAll(dst, 0o700); err != nil {
+	if err := os.MkdirAll(dst, fileperm.Dir()); err != nil {
 		return fmt.Errorf("wal: dbase-create replay: could not create directory %q: %w", dst, err)
 	}
 	ents, err := os.ReadDir(src)
@@ -195,7 +196,7 @@ func copyRegularFile(from, to string) error {
 		return fmt.Errorf("wal: dbase-create replay: %w", err)
 	}
 	defer in.Close()
-	out, err := os.OpenFile(to, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	out, err := os.OpenFile(to, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("wal: dbase-create replay: %w", err)
 	}

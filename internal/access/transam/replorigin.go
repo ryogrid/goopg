@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // Replication origin progress (origin.c replication_states): how far each
@@ -176,7 +178,7 @@ const replicationStateOnDiskSize = 16
 func (m *Manager) CheckPointReplicationOrigin(dataDir string, flush func(lsn uint64) error) error {
 	path := filepath.Join(dataDir, ReplOriginCheckpointFile)
 	tmp := path + ".tmp"
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
 		return err
 	}
 	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
@@ -195,7 +197,7 @@ func (m *Manager) CheckPointReplicationOrigin(dataDir string, flush func(lsn uin
 		buf = append(buf, disk[:]...)
 	}
 	buf = binary.LittleEndian.AppendUint32(buf, crc32.Checksum(buf, crc32.MakeTable(crc32.Castagnoli)))
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("could not create file %q: %w", tmp, err)
 	}

@@ -20,6 +20,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // StandbySignalFile is the filename inside the data directory whose
@@ -70,7 +72,7 @@ func IsStandby(dataDir string) (bool, error) {
 // auto-spawn path.
 func CreateStandbySignal(dataDir string) error {
 	path := filepath.Join(dataDir, StandbySignalFile)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fileperm.File())
 	if err != nil {
 		return err
 	}

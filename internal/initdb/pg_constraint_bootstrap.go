@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/executor"
 )
 
@@ -226,7 +227,7 @@ func writeConstraintIndexFile(dataDir string, oid uint32, file []byte) error {
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(uint64(oid), 10)), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, strconv.FormatUint(uint64(oid), 10)), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_constraint index %d in %s: %w", oid, dir, err)
 		}
 	}

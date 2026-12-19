@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 const (
@@ -107,7 +108,7 @@ func WriteBootstrapWAL(dataDir string, sysID uint64, now time.Time) error {
 
 	// Write the segment file: first page filled, then zero-extend to
 	// wal_segment_size via Truncate (sparse on supporting filesystems).
-	f, err := os.OpenFile(segPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(segPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("wal bootstrap: create %q: %w", segPath, err)
 	}

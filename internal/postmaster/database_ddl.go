@@ -56,6 +56,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/initdb"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -1543,7 +1544,7 @@ func (s *Server) copyTemplateRelationFile(oldRel, newRel storage.RelFileNode) er
 	}
 	oldPath := filepath.Join(dataDir, mgr.RelPath(oldRel))
 	newPath := filepath.Join(dataDir, mgr.RelPath(newRel))
-	if err := os.MkdirAll(filepath.Dir(newPath), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(newPath), fileperm.Dir()); err != nil {
 		return fmt.Errorf("mkdir %s: %w", filepath.Dir(newPath), err)
 	}
 	if err := copyRelationFileFsync(oldPath, newPath); err != nil {
@@ -1571,7 +1572,7 @@ func copyRelationFileFsync(src, dst string) (err error) {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	out, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, fileperm.File())
 	if err != nil {
 		return err
 	}

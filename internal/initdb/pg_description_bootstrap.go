@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/executor"
 )
 
@@ -88,7 +89,7 @@ func writeDescriptionIndex(dataDir string, dirs []string, file string, rows []pg
 		return fmt.Errorf("index %s: %w", file, err)
 	}
 	for _, d := range dirs {
-		if err := os.WriteFile(filepath.Join(dataDir, d, file), img, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dataDir, d, file), img, fileperm.File()); err != nil {
 			return err
 		}
 	}

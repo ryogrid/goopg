@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -45,7 +46,7 @@ func migratePostgresCatalogsToBase5(dataDir string) error {
 		}
 		return fmt.Errorf("migrate base/1 → base/5: %w", err)
 	}
-	if err := os.MkdirAll(dst, 0o700); err != nil {
+	if err := os.MkdirAll(dst, fileperm.Dir()); err != nil {
 		return fmt.Errorf("migrate base/1 → base/5: %w", err)
 	}
 	copied := false
@@ -126,7 +127,7 @@ func copyFileSync(src, dst string) error {
 	}
 	defer in.Close()
 	tmp := dst + ".s1tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		return err
 	}

@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 
 	"github.com/goopg/goopg/internal/access/transam/control"
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // timelineIDFile is the on-disk path (relative to DataDir) where the
@@ -90,10 +91,10 @@ func WriteTimelineID(dataDir string, tli uint32) error {
 	tmp := path + ".tmp"
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], tli)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
 		return fmt.Errorf("goopg: mkdir for timeline_id: %w", err)
 	}
-	if err := os.WriteFile(tmp, buf[:], 0o600); err != nil {
+	if err := os.WriteFile(tmp, buf[:], fileperm.File()); err != nil {
 		return fmt.Errorf("goopg: write timeline_id: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {

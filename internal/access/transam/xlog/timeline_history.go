@@ -31,6 +31,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // TimelineHistoryEntry is one line of a `.history` file.
@@ -157,12 +159,12 @@ func FindNewestTimeline(walDir string, start uint32) uint32 {
 // `<walDir>/<tli>.history` — writeTimeLineHistoryFile, which the
 // walreceiver uses for a history file streamed from the primary.
 func WriteHistoryContent(walDir string, tli uint32, content []byte) error {
-	if err := os.MkdirAll(walDir, 0o700); err != nil {
+	if err := os.MkdirAll(walDir, fileperm.Dir()); err != nil {
 		return fmt.Errorf("wal: mkdir %s: %w", walDir, err)
 	}
 	path := filepath.Join(walDir, TimelineHistoryFileName(tli))
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, content, 0o600); err != nil {
+	if err := os.WriteFile(tmp, content, fileperm.File()); err != nil {
 		return fmt.Errorf("wal: write timeline history %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {

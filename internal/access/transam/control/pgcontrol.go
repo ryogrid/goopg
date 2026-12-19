@@ -18,6 +18,8 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 const (
@@ -371,7 +373,7 @@ func writeControlFileDurably(path string, buf []byte) error {
 	if len(buf) != pgControlFileSize {
 		return fmt.Errorf("control: refusing to write %d-byte pg_control image (want %d)", len(buf), pgControlFileSize)
 	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("control: open pg_control for update: %w", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -764,7 +765,7 @@ func (m *Manager) relFileForTruncate(rel RelFileNode) (*relFile, bool, error) {
 		return f, true, nil
 	}
 	path := m.relPath(rel)
-	osFile, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	osFile, err := os.OpenFile(path, os.O_RDWR, fileperm.File())
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, false, nil
@@ -801,11 +802,11 @@ func (m *Manager) relFile(rel RelFileNode) (*relFile, error) {
 		return f, nil
 	}
 	path := m.relPath(rel)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
 		return nil, fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
 	}
 	flags := os.O_RDWR | os.O_CREATE
-	osFile, err := os.OpenFile(path, flags, 0o600)
+	osFile, err := os.OpenFile(path, flags, fileperm.File())
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}

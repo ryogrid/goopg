@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -197,14 +198,14 @@ func (m *Manager) CheckPointTwoPhase(redo uint64) error {
 // writeTwoPhaseFile is RecreateTwoPhaseFile: the state followed by its
 // CRC-32C.
 func writeTwoPhaseFile(dir string, xid storage.TransactionID, state []byte) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, fileperm.Dir()); err != nil {
 		return err
 	}
 	buf := make([]byte, 0, len(state)+4)
 	buf = append(buf, state...)
 	buf = binary.LittleEndian.AppendUint32(buf, crc32.Checksum(state, crc32.MakeTable(crc32.Castagnoli)))
 	path := filepath.Join(dir, TwoPhaseFileName(xid))
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("could not recreate file %q: %w", path, err)
 	}

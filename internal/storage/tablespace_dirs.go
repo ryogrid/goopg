@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -35,7 +36,7 @@ func CreateTablespaceDirectories(dataDir string, oid uint32, location string, in
 	inPlace := location == ""
 	if inPlace {
 		// In-place: pg_tblspc/<oid> is the tablespace directory itself.
-		if err := os.MkdirAll(linkloc, 0o700); err != nil {
+		if err := os.MkdirAll(linkloc, fileperm.Dir()); err != nil {
 			return fmt.Errorf("could not create directory %q: %w", linkloc, err)
 		}
 		location = linkloc
@@ -44,7 +45,7 @@ func CreateTablespaceDirectories(dataDir string, oid uint32, location string, in
 
 	// Attempt to coerce target directory to safe permissions. If this
 	// fails, it doesn't exist or has the wrong owner.
-	if err := os.Chmod(location, 0o700); err != nil {
+	if err := os.Chmod(location, fileperm.Dir()); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			e := &TablespaceDirError{Code: "58P01", Message: fmt.Sprintf("directory %q does not exist", location)}
 			if inRecovery {
@@ -64,7 +65,7 @@ func CreateTablespaceDirectories(dataDir string, oid uint32, location string, in
 		if !st.IsDir() {
 			return &TablespaceDirError{Code: "58030", Message: fmt.Sprintf("%q exists but is not a directory", versionDir)}
 		}
-	} else if err := os.Mkdir(versionDir, 0o700); err != nil {
+	} else if err := os.Mkdir(versionDir, fileperm.Dir()); err != nil {
 		return &TablespaceDirError{Code: "58030", Message: fmt.Sprintf("could not create directory %q: %v", versionDir, err)}
 	}
 
@@ -81,7 +82,7 @@ func CreateTablespaceDirectories(dataDir string, oid uint32, location string, in
 			}
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(linkloc), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(linkloc), fileperm.Dir()); err != nil {
 		return fmt.Errorf("could not create directory %q: %w", filepath.Dir(linkloc), err)
 	}
 	if err := os.Symlink(location, linkloc); err != nil {

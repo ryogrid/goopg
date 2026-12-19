@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -54,7 +55,7 @@ type SubtransSLRU struct {
 // The directory is created if missing. Segment files are created lazily on the
 // first SetParent call, mirroring clog.go's lazy segment creation.
 func OpenSubtransSLRU(dir string) (*SubtransSLRU, error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(dir, fileperm.Dir()); err != nil {
 		return nil, fmt.Errorf("subtrans slru: mkdir %q: %w", dir, err)
 	}
 	return &SubtransSLRU{dir: dir}, nil
@@ -110,7 +111,7 @@ func (s *SubtransSLRU) SetParent(xid, parent storage.TransactionID) error {
 	defer s.mu.Unlock()
 
 	segPath := filepath.Join(s.dir, fmt.Sprintf("%04X", segNo))
-	f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, 0600)
+	f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("subtrans slru: open %q: %w", segPath, err)
 	}
@@ -152,7 +153,7 @@ func (s *SubtransSLRU) ExtendForXID(newestXact storage.TransactionID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	segPath := filepath.Join(s.dir, fmt.Sprintf("%04X", segNo))
-	f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, 0600)
+	f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("subtrans slru: open %q: %w", segPath, err)
 	}

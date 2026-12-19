@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -316,7 +317,7 @@ func bootstrapPgProcPronameArgsNspIndex(dataDir string, tids []heapTID) error {
 		filepath.Join(dataDir, "base", "5"),
 		filepath.Join(dataDir, "global"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, "2691"), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "2691"), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_proc_proname_args_nsp_index in %s: %w", dir, err)
 		}
 	}

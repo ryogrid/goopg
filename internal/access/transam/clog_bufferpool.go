@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -279,7 +280,7 @@ func (p *clogBufferPool) pinPageLocked(pageNo int64) (int, error) {
 // instead.
 func (p *clogBufferPool) writePageToDisk(pageNo int64, data []byte) error {
 	segPath, off := p.segPathForPage(pageNo)
-	f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, 0600)
+	f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("clog bufpool: open %q: %w", segPath, err)
 	}
@@ -450,7 +451,7 @@ func (p *clogBufferPool) flushDirty() error {
 	}
 	for segNo, idxs := range bySeg {
 		segPath := filepath.Join(p.dir, fmt.Sprintf("%04X", segNo))
-		f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, 0600)
+		f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, fileperm.File())
 		if err != nil {
 			return fmt.Errorf("clog bufpool: open %q: %w", segPath, err)
 		}

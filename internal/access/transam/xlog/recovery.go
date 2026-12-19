@@ -15,6 +15,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/access/transam/control"
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -6990,7 +6991,7 @@ func decodeXLogDbaseDropTablespaces(mainData []byte) (dbOID uint32, spcs []uint3
 // B4.6 Stage 3.
 func applyDbaseCreate(mgr *storage.Manager, dbOID uint32) error {
 	dir := filepath.Join(mgr.DataDir(), "base", strconv.FormatUint(uint64(dbOID), 10))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, fileperm.Dir()); err != nil {
 		return fmt.Errorf("wal: dbase-create replay MkdirAll %q: %w", dir, err)
 	}
 	return nil
@@ -7061,10 +7062,10 @@ func replayDecodedXLogClogZeroPage(mgr *storage.Manager, xlog *XLogDecodedRecord
 	segPath := filepath.Join(segDir, fmt.Sprintf("%04X", segNo))
 	off := pageInSeg * int64(storage.BlockSize)
 
-	if err := os.MkdirAll(segDir, 0o700); err != nil {
+	if err := os.MkdirAll(segDir, fileperm.Dir()); err != nil {
 		return fmt.Errorf("wal: clog-zeropage replay mkdir %q: %w", segDir, err)
 	}
-	f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(segPath, os.O_RDWR|os.O_CREATE, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("wal: clog-zeropage replay open %q: %w", segPath, err)
 	}

@@ -28,6 +28,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 const (
@@ -61,7 +63,7 @@ func TablespaceDir(dataDir string, spcOid uint32, versionDir string) string {
 // EnsureTablespaceDir creates TablespaceDir and returns its path.
 func EnsureTablespaceDir(dataDir string, spcOid uint32, versionDir string) (string, error) {
 	dir := TablespaceDir(dataDir, spcOid, versionDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, fileperm.Dir()); err != nil {
 		return "", fmt.Errorf("pgtemp: create %s: %w", dir, err)
 	}
 	return dir, nil
@@ -74,7 +76,7 @@ const defaultTablespaceOid = 1663 // DEFAULTTABLESPACE_OID
 // cluster that never spills should not carry an empty directory from initdb.
 func EnsureDir(dataDir string) (string, error) {
 	dir := Dir(dataDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, fileperm.Dir()); err != nil {
 		return "", fmt.Errorf("pgtemp: create %s: %w", dir, err)
 	}
 	return dir, nil
