@@ -387,3 +387,17 @@ sends to the server\.
   A leaf partition may be unlogged, and pgbench \-i \-\-unlogged\-tables \-\-partitions creates its accounts partitions
   that way\. The check now applies only when the partition is itself partitioned \(PARTITION BY\); the leaf takes
   relpersistence u through execCreateTable's existing unlogged path, including its init fork\.
+
+## 0004i3 — array\_position / array\_positions \(done 2026\-12\-19\)
+
+- pgbench's partition probe \(pgbench\.c\) calls `pg_catalog.array_position(pg_catalog.current_schemas(true),
+  n.nspname)` before every benchmark run; goopg had no implementation\.
+- evalArrayPosition / evalArrayPositions \(internal/executor/expr\_array\_position\.go\) are arrayfuncs\.c
+  array\_position\_common\. Subscripts follow the array's lower bound \(an explicit "\[lb:ub\]=" prefix\)\. NULL
+  matches NULL, but a quoted "NULL" element is a string\. The optional start subscript skips earlier elements,
+  and a NULL start is 22004 "initial position must not be null"\. A multidimensional array raises 0A000\.
+  array\_positions returns an int4\[\] of every match, '\{\}' when there is none\. The planner types them int4 and
+  int4\[\]\.
+- Result: regress arrays 747 → 680 mismatch lines; all 21 array\_position queries match\.
+- Residual \(ledgered\): elements are compared as text, or numerically for integer/numeric targets, rather than
+  through the element type's equality operator\.

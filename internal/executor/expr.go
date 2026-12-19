@@ -17163,6 +17163,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return evalArrayConcat(a1, a2, concatArrayCat, ctx)
 		}
 
+	// array_position(anyarray, anyelement [, int]) / array_positions
+	// (arrayfuncs.c). See expr_array_position.go. M0095-0004i3.
+	case "array_position":
+		return evalArrayPosition(x, slot, ctx)
+	case "array_positions":
+		return evalArrayPositions(x, slot, ctx)
 	case "array_remove":
 		// array_remove(anyarray, anyelement) → anyarray — removes every element
 		// equal to the second argument from a 1-D array. pg_dump's getTables strips

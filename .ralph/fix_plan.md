@@ -2641,7 +2641,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004i
   - Proof: `pgbench -i --unlogged-tables --partitions=2 …` creates `create unlogged table pgbench_accounts_1 partition of pgbench_accounts …`; goopg raises "partitioned tables cannot be unlogged" \(internal/executor/operators\_ddl\.go, partition\-of path\)\. PG refuses only an unlogged partitioned table \(tablecmds\.c DefineRelation, relkind RELKIND\_PARTITIONED\_TABLE\); a leaf partition may be unlogged\.
   - Scope: allow UNLOGGED on a leaf partition \(relpersistence u, with an init fork\); keep the error for PARTITION BY and for a partition that is itself partitioned\.
-- [ ] **M0095-0004i3 — array\_position / array\_positions** \(filed 2026\-12\-19 by M0095\-0004i\)
+- [x] **M0095-0004i3 — array\_position / array\_positions** \(filed 2026\-12\-19 by M0095\-0004i; done 2026\-12\-19\)
+  Movement: yes — regress arrays 747→680 \(all 21 array\_position queries now match\); pgbench against a partitioned pgbench\_accounts runs \(probe: processed 20/20\); TestArrayPosition
   Kind: impl
   Parent: M0095-0004i
   - Proof: pgbench's partition probe \(pgbench\.c:5450\) runs `pg_catalog.array_position(pg_catalog.current_schemas(true), n.nspname)`; goopg answers "function pg\_catalog\.array\_position does not exist" for every form \(probe 2026\-12\-19\)\.

@@ -18389,6 +18389,14 @@ func exprType(e Expr) catalog.Type {
 		case "pg_walfile_name":
 			// pg_walfile_name(pg_lsn) -> text (pg_proc.dat oid 2851). M0149-0017.
 			return catalog.Type{Name: "text"}
+		case "array_position":
+			// array_position(anycompatiblearray, anycompatible [, int4]) -> int4
+			// (pg_proc.dat oids 3277/3278). M0095-0004i3.
+			return catalog.Type{Name: "int4"}
+		case "array_positions":
+			// array_positions(anycompatiblearray, anycompatible) -> int4[]
+			// (pg_proc.dat oid 3279). M0095-0004i3.
+			return catalog.Type{Name: "int4[]"}
 		case "pg_current_logfile":
 			// pg_current_logfile([text]) -> text (pg_proc.dat oids 3800/3801).
 			// M0095-0004h4.
