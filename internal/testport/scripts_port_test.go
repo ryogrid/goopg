@@ -131,46 +131,6 @@ func TestPort_Scripts011ClusterdbAll(t *testing.T) {
 	}
 }
 
-// TestPort_Scripts020Createdb ports postgres/src/bin/scripts/t/020_createdb.pl.
-//
-// Upstream tests (representative subset):
-//   - SQL CREATE DATABASE foobar1 runs
-//   - create with encoding / locale / template options
-//   - ICU locale provider (conditional on build config)
-//   - WAL strategies (FILE_COPY / WAL_LOG)
-//   - shared dependencies checks
-//
-// Skip: goopg parser does not support CREATE DATABASE. Add
-// CREATE DATABASE to the parser and a stub executor entry before enabling.
-func TestPort_Scripts020Createdb(t *testing.T) {
-	if _, err := exec.LookPath("createdb"); err != nil {
-		t.Skip("createdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_createdb020")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	// Basic CREATE DATABASE.
-	res, err := c.RunClientTool("createdb", "foobar1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("createdb foobar1 failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-
-	// Create with LATIN1 encoding and C locale.
-	res, err = c.RunClientTool("createdb",
-		"--locale=C", "--encoding=LATIN1", "--template=template0", "foobar2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("createdb with encoding failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
 // TestPort_Scripts040Createuser ports postgres/src/bin/scripts/t/040_createuser.pl.
 //
 // Upstream tests (representative subset):

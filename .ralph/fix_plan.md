@@ -2809,7 +2809,10 @@ assert s.count(old)==1
   Parent: M0095-0004l
   - Proof: \.pl test 23 \"data\_checksums=on is reported on an offline cluster\": after `pg_checksums --enable`, `pg_ctl start -o '-C data_checksums'` must print `on`; goopg prints `off`\. In PG data\_checksums is a PGC\_INTERNAL GUC set from ControlFile\->data\_checksum\_version when the control file is read \(xlog\.c ReadControlFile → SetLocalDataChecksumVersion / \"data\_checksums\" assign\), before \-C is answered\.
   - Scope: make goopg's data\_checksums GUC follow pg\_control \(at \-C time and at startup\), and check the server's own checksum behaviour on a cluster whose pages pg\_checksums enabled\.
-- [ ] **M0095-0004m — faithful re-port of scripts/t/020\_createdb.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004m — faithful re-port of scripts/t/020\_createdb.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-20\)
+  Movement: yes — tap scripts 020 faithful port 52/52 \(stub 2 → 52 assertions\); TestPort\_Scripts020Createdb
+  - Done: TestPort\_Scripts020Createdb \(internal/testport/scripts\_020\_createdb\_test\.go\) transcribes the \.pl in order over the pgb001 Cluster\.pm / Utils mirror, counting 52 assertions \(with\_icu=no\); the stub is removed from scripts\_port\_test\.go and inventory row D\-005d names the func\. 2 of 2 runs 52/52\.
+  - The port appends Cluster\.pm init's log\_line\_prefix and log\_statement = all itself: tapnode's goopg node does not write Cluster\.pm's init settings \(deferral ledger\)\.
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Scripts020Createdb \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — 2 of ~40 \(two createdb calls, exit 0; no server-log check\)\.

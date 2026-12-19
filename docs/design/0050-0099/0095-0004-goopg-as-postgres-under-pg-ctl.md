@@ -731,3 +731,15 @@ sends to the server\.
 - With this the upstream \.pl passes 52/52 against goopg\.
 - The duration lines \(logDuration\) and the other LOG\-level reports still go through the structured logger
   \(deferral ledger\)\.
+
+## 0004m — scripts 020\_createdb faithful port \(done 2026\-12\-20\)
+
+- TestPort\_Scripts020Createdb \(internal/testport/scripts\_020\_createdb\_test\.go\) replaces the two\-call stub and
+  transcribes scripts/t/020\_createdb\.pl in order: help/version/options checks, issues\_sql\_like \(ok of the exit
+  code, then like over the server log written since the command started, via tapnode LogSize / LogFrom\), the
+  builtin\-provider and invalid\-option cases, the shared\-dependency check through pg\_shdepend and
+  pg\_describe\_object, quote handling, strategies, and DROP OWNED; 52 assertions with with\_icu=no\.
+- Children that made it pass: m1 DROP OWNED, m2 locale\-provider checks, m3a pg\_describe\_object, m3 pg\_shdepend
+  rows, m4 LC\_COLLATE / LC\_CTYPE checks, m5 log\_statement lines in elog format\.
+- tapnode's goopg node does not write Cluster\.pm init's postgresql\.conf additions, so the port appends
+  log\_line\_prefix and log\_statement itself\.
