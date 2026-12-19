@@ -355,3 +355,10 @@ sends to the server\.
   log\_truncate\_on\_rotation that goes with them\); no pg\_rotate\_logfile\(\); without the collector the
   logrotate file is not removed\. SIGUSR1's other postmaster signals are not routed here; promote stays
   file\-polled\.
+
+## 0004h — pg\_ctl 004\_logrotate faithful port \(done 2026\-12\-19\)
+
+- TestPort\_PgCtl004Logrotate \(internal/testport/pgctl\_004\_logrotate\_test\.go\) replaces the
+  truncate/reload/checkpoint stub and runs ungated: 14/14 in about 4 s\. It needed the five children above: the
+  logging collector \(h1\), ERROR/STATEMENT server\-log lines \(h2\), csvlog/jsonlog \(h3\), pg\_current\_logfile
+  \(h4\) and pg\_ctl logrotate \(h5\)\.

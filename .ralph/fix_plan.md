@@ -2577,7 +2577,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - Missing upstream sections: the 3 pg\_ctl promote failures; backup + streaming standby; pg\_is\_in\_recovery; promote without wait + poll; a second standby with promote --wait\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
-- [ ] **M0095-0004h — faithful re-port of pg\_ctl/t/004\_logrotate.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004h — faithful re-port of pg\_ctl/t/004\_logrotate.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-19\)
+  Movement: yes — tap pg\_ctl 004\_logrotate: the faithful TestPort\_PgCtl004Logrotate \(14/14, ungated, two passing runs, 4 s\) replaces the stub TestPort\_PgCtl004LogrotateAdapted; inventory row P\-005 names it\. Children h1–h5: logging collector, ERROR/STATEMENT server log, csvlog/jsonlog, pg\_current\_logfile, pg\_ctl logrotate
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_PgCtl004LogrotateAdapted \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — 0 of ~12-15 \(truncates the log, reloads, waits for 'checkpoint'\)\.

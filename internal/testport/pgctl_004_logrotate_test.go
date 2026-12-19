@@ -18,7 +18,7 @@ import (
 // stderr, csvlog and jsonlog, before and after the rotation.
 const pgCtl004Assertions = 14
 
-// TestPort_PgCtl004LogrotateWire is the M0095-0004h re-port of
+// TestPort_PgCtl004Logrotate is the faithful M0095-0004h port of
 // postgres/src/bin/pg_ctl/t/004_logrotate.pl. The steps:
 // - a goopg node runs with logging_collector = on and
 //   log_destination = 'stderr, csvlog, jsonlog'.
@@ -27,15 +27,9 @@ const pgCtl004Assertions = 14
 // - `pg_ctl logrotate` switches to new files, and a syntax error must reach
 //   each of those.
 // Every assertion is made in order and counted ("tap pg_ctl 004: a/n").
-//
-// TestPort_PgCtl004LogrotateAdapted stays the must-pass function until this
-// one passes and replaces it. Set GOOPG_TAP_PGCTL004=1 to run it.
-func TestPort_PgCtl004LogrotateWire(t *testing.T) {
+func TestPort_PgCtl004Logrotate(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping client-tool TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_PGCTL004") == "" {
-		t.Skip("M0095-0004h re-port in progress; set GOOPG_TAP_PGCTL004=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

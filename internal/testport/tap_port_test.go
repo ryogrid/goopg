@@ -41,26 +41,6 @@ func TestPort_PgCtl002Status(t *testing.T) {
 	}
 }
 
-func TestPort_PgCtl004LogrotateAdapted(t *testing.T) {
-	// upstream: postgres/src/bin/pg_ctl/t/004_logrotate.pl
-	// goopg v0 uses a single append log file; ported as truncate+reload+append.
-	c := newCluster(t, "pgctl004")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-	if err := c.TruncateLog(); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Reload(); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Checkpoint(); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.WaitForLogContains("checkpoint", 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestPort_Pgbench001WithServer(t *testing.T) {
 	// upstream: postgres/src/bin/pgbench/t/001_pgbench_with_server.pl
 	if _, err := exec.LookPath("pgbench"); err != nil {
