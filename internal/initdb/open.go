@@ -4785,6 +4785,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		nsp        uint32
 		relOptions string
 		tablespace uint32
+		filenode   uint32 // pg_class.relfilenode (M0095-0004n2b)
 	}
 	var indexRows []indexClassRow
 
@@ -4831,7 +4832,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 						relOptions = decoded[reloptionsOrdinal].StringValue()
 					}
 				}
-				indexRows = append(indexRows, indexClassRow{oid: row.OID, name: row.RelName, nsp: row.RelNamespace, relOptions: relOptions, tablespace: row.RelTablespace})
+				indexRows = append(indexRows, indexClassRow{oid: row.OID, name: row.RelName, nsp: row.RelNamespace, relOptions: relOptions, tablespace: row.RelTablespace, filenode: row.RelFileNode})
 			}
 		}
 	}
@@ -5087,6 +5088,14 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// (M0119-0004 index-reloptions follow-up, sibling of loadUserTablesFromHeap's
 		// catalog.ApplyTableReloptions call for tables/views).
 		if newIdx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+			// A REINDEX gave the index a file named other than its OID.
+			// M0095-0004n2b.
+			if ir.filenode != 0 && ir.filenode != ir.oid {
+				newIdx.RelFileNodeOID = ir.filenode
+				// The number came from the OID counter
+				// (GetNewRelFileNumber): no later OID may name that file.
+				cat.AdvanceNextOIDPast(ir.filenode)
+			}
 			if ir.relOptions != "" {
 				catalog.ApplyIndexReloptions(newIdx, ir.relOptions)
 			}

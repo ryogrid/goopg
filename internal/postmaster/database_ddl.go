@@ -1254,8 +1254,8 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 				s.rollbackTemplateCopy(newOid)
 				return fmt.Errorf("cloning index %q: %w", srcIdx.Name, err)
 			}
-			oldIdxRel := storage.RelFileNode{TblOid: srcIdx.Tablespace, DBOid: srcOid, RelOid: srcIdx.OID, Fork: storage.MainFork}
-			newIdxRel := storage.RelFileNode{TblOid: newIdx.Tablespace, DBOid: newOid, RelOid: newIdx.OID, Fork: storage.MainFork}
+			oldIdxRel := storage.RelFileNode{TblOid: srcIdx.Tablespace, DBOid: srcOid, RelOid: srcIdx.FileOID(), Fork: storage.MainFork}
+			newIdxRel := storage.RelFileNode{TblOid: newIdx.Tablespace, DBOid: newOid, RelOid: newIdx.FileOID(), Fork: storage.MainFork}
 			if err := s.copyTemplateRelationFile(oldIdxRel, newIdxRel); err != nil {
 				s.rollbackTemplateCopy(newOid)
 				return fmt.Errorf("copying relation file for index %q: %w", srcIdx.Name, err)

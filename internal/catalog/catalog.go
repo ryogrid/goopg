@@ -164,7 +164,7 @@ func IndexRealPages(idx *Index) (int64, bool) {
 	if idx.DBOid != 0 {
 		dbOid = idx.DBOid
 	}
-	return RelNBlocksFunc(storage.RelFileNode{TblOid: idx.Tablespace, DBOid: dbOid, RelOid: idx.OID, Fork: storage.MainFork})
+	return RelNBlocksFunc(storage.RelFileNode{TblOid: idx.Tablespace, DBOid: dbOid, RelOid: idx.FileOID(), Fork: storage.MainFork})
 }
 
 // IndexTreeHeightFunc reads a btree index's search-tree height from its
@@ -214,7 +214,7 @@ func indexRealPagesInDB(idx *Index, dbOid uint32) (int64, bool) {
 	if idx.DBOid != 0 && idx.DBOid != DefaultDBOid {
 		dbOid = idx.DBOid
 	}
-	return RelNBlocksFunc(storage.RelFileNode{TblOid: idx.Tablespace, DBOid: dbOid, RelOid: idx.OID, Fork: storage.MainFork})
+	return RelNBlocksFunc(storage.RelFileNode{TblOid: idx.Tablespace, DBOid: dbOid, RelOid: idx.FileOID(), Fork: storage.MainFork})
 }
 
 // TableRealPagesIn is TableRealPages resolved through cat, as IndexRealPagesIn
@@ -2450,6 +2450,11 @@ type Index struct {
 	// resets to 0 after a restart (ledger row, M0122-0007). No physical
 	// relocation of the index's on-disk file happens either.
 	Tablespace uint32
+	// RelFileNodeOID is the index's relfilenode when it differs from its OID:
+	// REINDEX builds the index into a new file (RelationSetNewRelfilenumber,
+	// reindex_index) and pg_class.relfilenode names it. Zero means the file
+	// is named by the OID. Use FileOID. M0095-0004n2b.
+	RelFileNodeOID uint32
 	// DBOid mirrors Table.DBOid: the real physical database oid this index's
 	// namespace was created under, read by IndexRelFileNode instead of the
 	// single process-wide InMemory.dbOid (M0122-0007 4d-ii-part-2b item 2).
@@ -9078,7 +9083,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// relfilenode: the index OID, or "0" for a partitioned index
 		// (relkind 'I'), which has no storage of its own. Hoisted for the
 		// same column-width reason as idxTablespace. M0134-0164.
-		idxFilenode := RelfilenodeForRelkind(idxRelkind, idx.OID)
+		idxFilenode := RelfilenodeForRelkind(idxRelkind, idx.FileOID())
 		// relowner: an index is owned by its table's owner (index_create).
 		idxOwner := "10"
 		if idx.Table != nil && idx.Table.Owner != "" {
@@ -24036,6 +24041,15 @@ func (c *InMemory) RelFileNode(table *Table) storage.RelFileNode {
 // IndexRelFileNode returns the storage manager identity for an index.
 // TblOid comes from index.Tablespace, mirroring RelFileNode above. DBOid
 // prefers index.DBOid, same fallback convention as RelFileNode.
+// FileOID is the relfilenode naming idx's storage: RelFileNodeOID once a
+// REINDEX gave it a new file, its OID otherwise. M0095-0004n2b.
+func (idx *Index) FileOID() uint32 {
+	if idx.RelFileNodeOID != 0 {
+		return idx.RelFileNodeOID
+	}
+	return idx.OID
+}
+
 func (c *InMemory) IndexRelFileNode(index *Index) storage.RelFileNode {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -24043,7 +24057,7 @@ func (c *InMemory) IndexRelFileNode(index *Index) storage.RelFileNode {
 	if index.DBOid != 0 && index.DBOid != DefaultDBOid {
 		dbOid = index.DBOid
 	}
-	return storage.RelFileNode{TblOid: index.Tablespace, DBOid: dbOid, RelOid: index.OID, Fork: storage.MainFork}
+	return storage.RelFileNode{TblOid: index.Tablespace, DBOid: dbOid, RelOid: index.FileOID(), Fork: storage.MainFork}
 }
 
 // UserRelations returns every user relation of one database: tables, views,

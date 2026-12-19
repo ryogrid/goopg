@@ -2885,6 +2885,27 @@ assert s.count(old)==1
   Parent: M0095-0004n2
   - Proof: the \.pl's relfilenode snapshot joins pg\_class with pg\_index for pg\_constraint\_oid\_index and pg\_constraint's TOAST index; goopg's pg\_index had no catalog rows, and 2667::regclass rendered as \"2667\" \(probe 2026\-12\-20\)\.
   - Done: scripts/gen\-pg\-catalog\-seed\-rows\.py emits seedPgIndexRows \(the 163 catalog pg\_index rows of a PG 18\.3 initdb\), appended by PGIndexRowsForDBOid; SystemRelNameByOID / SystemRelOIDByName \(internal/catalog/system\_rel\_names\.go\) over seedPgClassRows back regclassout, regclassin \(unqualified names in pg\_catalog\) and pg\_table\_is\_visible for catalog indexes, catalog TOAST relations and information\_schema relations\.
+- [x] **M0095-0004n2b — REINDEX gives a rebuilt user index a new relfilenode** \(filed 2026\-12\-20 by M0095\-0004n2; done 2026\-12\-20\)
+  Movement: yes — regress create\_index 613→608; tap scripts 090 stays 52/64 \(test1x now \"relfilenode has changed\"; tests 12/15/30 still wait on n2c–n2e\); TestReindex\* \(rebuiltIndexRel asserts the file moved\)
+  Kind: impl
+  Parent: M0095-0004n2
+  - Proof: \.pl test 12 expects test1x \"relfilenode has changed\" after REINDEX DATABASE; goopg rebuilt the index in place under the same file, and REINDEX DATABASE did nothing \(no DATABASE case in reindexOp\) \(probe 2026\-12\-20\)\.
+  - Done: catalog\.Index\.RelFileNodeOID / FileOID honoured by IndexRelFileNode, IndexRealPages, the pg\_class virtual and heap rows, the template copy and the restart reload \(which also advances the OID counter past it\); rebuildIndex builds into a fresh relfilenode from the OID counter, schedules the new file's removal at abort and the old one's at commit \(createdRelationStorage / dropRelationStorage\), and records a session undo; reindexDatabase rebuilds every user table of the current database \(catalogs skipped, as PG 16\+\), refusing another database's name \(0A000\)\. Probed: REINDEX TABLE / DATABASE rotate the file, ROLLBACK keeps the old one, the relfilenode survives restart, index scans still work\.
+- [ ] **M0095-0004n2c — REINDEX of a table rebuilds its TOAST index under a new relfilenode** \(filed 2026\-12\-20 by M0095\-0004n2\)
+  Kind: impl
+  Parent: M0095-0004n2
+  - Proof: \.pl test 12 expects `test1|pg_toast.pg_toast_<oid>_index|OID is unchanged|relfilenode has changed` after REINDEX DATABASE; goopg's synthetic TOAST index keeps relfilenode = its synthetic OID \(prove 2026\-12\-20\)\.
+  - Scope: reindex\_relation REINDEX\_REL\_PROCESS\_TOAST: rebuild the TOAST index \(goopg's toast storage, file 100M\+oid seen on disk\) into a new relfilenode, rendered by the pg\_class / pg\_index toast rows\.
+- [ ] **M0095-0004n2d — REINDEX CONCURRENTLY gives rebuilt indexes new OIDs and relfilenodes** \(filed 2026\-12\-20 by M0095\-0004n2\)
+  Kind: impl
+  Parent: M0095-0004n2
+  - Proof: \.pl test 30 expects `OID has changed|relfilenode has changed` for test1x and test1's TOAST index after REINDEX DATABASE CONCURRENTLY \(prove 2026\-12\-20\)\.
+  - Scope: ReindexRelationConcurrently: index\_concurrently\_create\_copy makes a new index \(new OID, new file\), index\_concurrently\_swap swaps names, the old index is dropped; goopg's rebuildIndexConcurrently swaps a shadow file under the same OID\.
+- [ ] **M0095-0004n2e — REINDEX SYSTEM gives catalog indexes new relfilenodes** \(filed 2026\-12\-20 by M0095\-0004n2\)
+  Kind: impl
+  Parent: M0095-0004n2
+  - Proof: \.pl test 15 expects pg\_constraint\_oid\_index and pg\_constraint's TOAST index \"relfilenode has changed\" and test1's unchanged after REINDEX SYSTEM; goopg's REINDEX SYSTEM does nothing and catalog relfilenodes are static seed rows \(prove 2026\-12\-20\)\.
+  - Scope: ReindexMultipleTables REINDEX\_OBJECT\_SYSTEM: rebuild each catalog's indexes \(goopg's on\-disk catalog index files from initdb\) into new relfilenodes \(non\-mapped catalogs; mapped ones go through the relmapper\), reflected in pg\_class\.
 - [ ] **M0095-0004n3 — REINDEX SYSTEM CONCURRENTLY is refused** \(filed 2026\-12\-20 by M0095\-0004n\)
   Kind: impl
   Parent: M0095-0004n
@@ -21060,6 +21081,12 @@ completion path.
   Origin: M0095\-0004m1
   - Proof: `select '{16387}'::oid[]::regrole[], polroles::regrole[] from pg_policy` prints `{16387}`; PG prints `{r2}`\. A single `16387::oid::regrole` prints `r2`, so only the array element output path misses the reg\* output function\. Found while probing DROP OWNED\.
   - Scope: array\_out over regrole/regclass/regproc/regtype/… elements must call the element type's output function \(regroleout etc\.\)\.
+- [ ] **M0150-0107 — REINDEX DATABASE / REINDEX SYSTEM without a name is a syntax error** \(filed 2026\-12\-20 by M0095\-0004n2b; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004n2b
+  - Proof: `REINDEX DATABASE;` fails `syntax error at end of input`; PG 15\+ gram\.y ReindexStmt accepts `REINDEX opt_reindex_option_list {SYSTEM_P|DATABASE} opt_concurrently opt_single_name` with the name optional \(the current database\)\. reindexdb always sends the name, so scripts 090 is not blocked\.
+  - Scope: grammar ReindexStmt optional name for DATABASE / SYSTEM; the executor already treats an empty name as the current database \(reindexDatabase\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

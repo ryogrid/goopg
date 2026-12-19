@@ -767,3 +767,19 @@ sends to the server\.
 - internal/catalog/system\_rel\_names\.go indexes seedPgClassRows by OID and by schema\.name; regclassout,
   regclassin \(an unqualified name looks in pg\_catalog\) and pg\_table\_is\_visible fall back to it\.
 - Relfilenode / OID changes on REINDEX remain open as 0004n2\.
+
+## 0004n2b — REINDEX builds into a new relfilenode \(done 2026\-12\-20\)
+
+- PG's reindex\_index calls RelationSetNewRelfilenumber: the rebuilt index gets a new file, numbered from the OID
+  counter \(GetNewRelFileNumber\); the new file is removed if the transaction aborts and the old one once it commits;
+  pg\_class\.relfilenode names the new one\. goopg rebuilt the index in place under the file named by its OID, and
+  REINDEX DATABASE had no case at all\.
+- catalog\.Index gained RelFileNodeOID \(zero = named by the OID\) and FileOID\(\); every index locator goes through it:
+  IndexRelFileNode, IndexRealPages, the pg\_class virtual and heap rows \(catalogRelfilenodeForIndex\), the
+  CREATE DATABASE template copy \(which keeps the template's relfilenode, as PG's file copy does\) and the restart
+  reload from pg\_class \(which advances the OID counter past the number\)\.
+- reindexOp\.rebuildIndex allocates the new number, builds into it with the existing bulk build, schedules the new
+  file's removal at abort \(createdRelationStorage\) and the old file's at commit \(dropRelationStorage\), records a
+  session undo of the field, and rewrites the pg\_class heap row\. reindexDatabase rebuilds every user table of the
+  current database in OID order \(system catalogs skipped since PG 16; other sessions' temp tables skipped\)\.
+- Still open: the TOAST index \(0004n2c\), CONCURRENTLY's new OIDs \(0004n2d\), REINDEX SYSTEM \(0004n2e\)\.

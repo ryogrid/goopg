@@ -70,7 +70,15 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 	}
 	o.done = true
 
-	if o.stmt.Name == "" || o.ctx == nil || o.ctx.Catalog == nil {
+	if o.ctx == nil || o.ctx.Catalog == nil {
+		return nil, EOF
+	}
+	// REINDEX DATABASE (its name is optional since PG 15) rebuilds the
+	// indexes of every user table of the current database. M0095-0004n2b.
+	if strings.EqualFold(o.stmt.ObjectType, "DATABASE") {
+		return nil, o.reindexDatabase()
+	}
+	if o.stmt.Name == "" {
 		return nil, EOF
 	}
 
@@ -277,11 +285,54 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 		return err
 	}
 	defer release()
+	// reindex_index → RelationSetNewRelfilenumber: the index is built into a
+	// new file under a fresh relfilenode (GetNewRelFileNumber draws from the
+	// OID counter); the new file goes if the transaction aborts, the old one
+	// once it commits, and pg_class.relfilenode names the new one.
+	// M0095-0004n2b.
+	newRel := idxRel
+	newRel.RelOid = o.ctx.Catalog.AllocOID()
+	scheduled := createdRelationStorage(o.ctx, newRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	if err := dop.bulkBuildBTreeFull(idx, idxRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
+	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
+		if !scheduled {
+			_ = removeRelationStorage(o.ctx.Pool, o.ctx.FSM, o.ctx.VM, newRel, false)
+		}
+		return err
+	}
+	if err := o.setIndexRelfilenode(idx, idxRel, newRel, scheduled); err != nil {
 		return err
 	}
 	return o.markRebuiltIndexValid(idx)
+}
+
+// setIndexRelfilenode points idx at the file newRel REINDEX just built and
+// retires its old file oldRel at commit (RelationDropStorage), recording
+// pg_class.relfilenode. A ROLLBACK puts the old file back in place: the
+// session's undo restores the field, and the pending deletes remove the new
+// file instead of the old one. M0095-0004n2b.
+func (o *reindexOp) setIndexRelfilenode(idx *catalog.Index, oldRel, newRel storage.RelFileNode, newScheduled bool) error {
+	prev := idx.RelFileNodeOID
+	idx.RelFileNodeOID = newRel.RelOid
+	if idx.RelFileNodeOID == idx.OID {
+		idx.RelFileNodeOID = 0
+	}
+	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+		pool, fsm, vm := o.ctx.Pool, o.ctx.FSM, o.ctx.VM
+		sess.RecordSavepointUndo(func() {
+			idx.RelFileNodeOID = prev
+			if !newScheduled {
+				_ = removeRelationStorage(pool, fsm, vm, newRel, false)
+			}
+		})
+	}
+	if err := dropRelationStorage(o.ctx, oldRel, false); err != nil {
+		return err
+	}
+	if catalogHeapSyncAvailable(o.ctx) {
+		return resyncIndexClassHeapRow(o.ctx, idx)
+	}
+	return nil
 }
 
 // markRebuiltIndexValid is reindex_index's flag repair: an index rebuilt in
@@ -718,4 +769,53 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 		return buildErr
 	}
 	return err
+}
+
+// reindexDatabase is ReindexMultipleTables for REINDEX DATABASE: every
+// table and materialized view of the current database, in OID order, each
+// reindexed as REINDEX TABLE would (its TOAST relation's index included in
+// PG). Since PG 16 the system catalogs are left out (REINDEX SYSTEM covers
+// them), as are other sessions' temporary tables (RELATION_IS_OTHER_TEMP);
+// a relation dropped meanwhile is skipped. M0095-0004n2b.
+func (o *reindexOp) reindexDatabase() error {
+	if o.stmt.Name != "" && !strings.EqualFold(o.stmt.Name, o.ctx.CurrentDatabase) {
+		return &ExecError{Code: "0A000", Pos: o.stmt.Pos(), Message: "can only reindex the currently open database"}
+	}
+	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	nsOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	owner := sessionTempOwner(o.ctx)
+	type named struct {
+		name parser.ObjectName
+		oid  uint32
+	}
+	var rels []named
+	for _, tbl := range im.UserTableHandles(nsOid) {
+		if tbl == nil || tbl.Virtual || tbl.IsSequence || tbl.OID < catalog.FirstUserOID {
+			continue
+		}
+		if tbl.Temp && tbl.TempOwner != "" && tbl.TempOwner != owner {
+			continue
+		}
+		rels = append(rels, named{parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, tbl.OID})
+	}
+	sort.Slice(rels, func(i, j int) bool { return rels[i].oid < rels[j].oid })
+	for _, r := range rels {
+		tbl, ok := o.ctx.Catalog.LookupTable(r.name, nsOid)
+		if !ok || tbl.OID != r.oid {
+			continue
+		}
+		var err error
+		if o.stmt.Concurrently {
+			err = o.rebuildTableIndexesConcurrently(tbl, o.stmt.Pos())
+		} else {
+			err = o.rebuildTableIndexes(tbl, o.stmt.Pos())
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

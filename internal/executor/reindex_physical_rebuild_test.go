@@ -55,7 +55,7 @@ func TestReindexIndexPhysicallyRebuilds(t *testing.T) {
 		t.Fatalf("REINDEX INDEX: %v", err)
 	}
 
-	bt, err := nbtree.Open(ctx.Pool, idxRel)
+	bt, err := nbtree.Open(ctx.Pool, rebuiltIndexRel(t, ctx, idxRel))
 	if err != nil {
 		t.Fatalf("nbtree.Open after REINDEX: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestReindexTablePhysicallyRebuildsAllIndexes(t *testing.T) {
 		t.Fatalf("REINDEX TABLE: %v", err)
 	}
 
-	bt, err := nbtree.Open(ctx.Pool, aRel)
+	bt, err := nbtree.Open(ctx.Pool, rebuiltIndexRel(t, ctx, aRel))
 	if err != nil {
 		t.Fatalf("nbtree.Open(t_a_idx) after REINDEX TABLE: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestReindexSchemaPhysicallyRebuildsAllTables(t *testing.T) {
 	}
 
 	for name, rel := range map[string]storage.RelFileNode{"t1_idx": rel1, "t2_idx": rel2} {
-		bt, err := nbtree.Open(ctx.Pool, rel)
+		bt, err := nbtree.Open(ctx.Pool, rebuiltIndexRel(t, ctx, rel))
 		if err != nil {
 			t.Fatalf("nbtree.Open(%s) after REINDEX SCHEMA: %v", name, err)
 		}

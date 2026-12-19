@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -50,6 +51,7 @@ func corruptIndexForReindex(t *testing.T, ctx *Context, idxName string, dbOid ui
 // entries — proof REINDEX physically repopulated it from the heap.
 func assertIndexRebuilt(t *testing.T, ctx *Context, idxRel storage.RelFileNode, want int) {
 	t.Helper()
+	idxRel = rebuiltIndexRel(t, ctx, idxRel)
 	bt, err := nbtree.Open(ctx.Pool, idxRel)
 	if err != nil {
 		t.Fatalf("nbtree.Open after REINDEX: %v", err)
@@ -137,4 +139,29 @@ func TestReindexSchemaResolvesConnectionDBOid(t *testing.T) {
 		t.Fatalf("REINDEX SCHEMA in the connection's own database: %v", err)
 	}
 	assertIndexRebuilt(t, ctx, idxRel, 4)
+}
+
+// rebuiltIndexRel maps an index's locator from before a REINDEX to its file
+// after it: REINDEX builds the index into a new relfilenode
+// (RelationSetNewRelfilenumber), so the old locator names a removed file.
+// The index is found by its OID, which the old locator carries (an index's
+// first file is named by its OID). It fails the test if the relfilenode did
+// not change. M0095-0004n2b.
+func rebuiltIndexRel(t *testing.T, ctx *Context, old storage.RelFileNode) storage.RelFileNode {
+	t.Helper()
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		t.Fatalf("rebuiltIndexRel: catalog is %T", ctx.Catalog)
+	}
+	for _, db := range []uint32{old.DBOid, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), catalog.DefaultDBOid} {
+		if idx, found := im.LookupIndexByOID(old.RelOid, db); found {
+			cur := ctx.Catalog.IndexRelFileNode(idx)
+			if cur == old {
+				t.Fatalf("REINDEX kept relfilenode %d for index %s", old.RelOid, idx.Name)
+			}
+			return cur
+		}
+	}
+	t.Fatalf("rebuiltIndexRel: no index with OID %d", old.RelOid)
+	return old
 }

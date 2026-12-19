@@ -3039,9 +3039,9 @@ func tableOwnerOID(cat catalog.Catalog, tbl *catalog.Table) int64 {
 }
 
 // catalogRelfilenodeForIndex is relfilenode for an index's pg_class row: 0
-// for a partitioned index (no storage), the index OID otherwise.
+// for a partitioned index (no storage), its file (FileOID) otherwise.
 func catalogRelfilenodeForIndex(idx *catalog.Index) uint32 {
-	n, _ := strconv.ParseUint(catalog.RelfilenodeForRelkind(catalog.IndexRelkind(idx), idx.OID), 10, 32)
+	n, _ := strconv.ParseUint(catalog.RelfilenodeForRelkind(catalog.IndexRelkind(idx), idx.FileOID()), 10, 32)
 	return uint32(n)
 }
 
