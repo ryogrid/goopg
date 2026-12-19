@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -315,6 +316,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 			}
 			return out
 		}
+		// pg_settings: the session's rows (show_all_settings). M0095-0004b3.
+		ectx.SettingsRows = func() [][]string { return sess.PGSettingsRows(catalog.VirtualNull) }
 		ectx.ExplainSettings = func() []executor.SettingValue {
 			all := sess.ExplainVariables()
 			out := make([]executor.SettingValue, 0, len(all))

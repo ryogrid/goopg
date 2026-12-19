@@ -102,6 +102,10 @@ func (o *valuesOp) Open(ctx *Context) error {
 		// lister when available rather than the static empty VirtualRows.
 		if tbl.Name == "pg_prepared_statements" && ctx != nil && ctx.PrepStmtsRows != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PrepStmtsRows())
+		} else if tbl.Name == "pg_settings" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.SettingsRows != nil {
+			// pg_settings shows the session's values (SET, startup options),
+			// as show_all_settings does. M0095-0004b3.
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.SettingsRows())
 		} else if tbl.VirtualRowsForDB != nil && ctx != nil {
 			// A per-database virtual catalog (pg_proc): the connection's
 			// database's rows. M0122-0015d.

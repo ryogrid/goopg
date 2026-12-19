@@ -1,4 +1,4 @@
-# 0095\-0004b1/b2 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
+# 0095\-0004b1/b2/b3 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
 
 Status: done \(2026\-12\-19\)\.
 
@@ -84,5 +84,36 @@ Fixed while transcribing \(each one a step the script cannot pass without\):
 - Harness: a server pg\_ctl starts from inside the tool inherits the tool's stdout/stderr, so the runner sets
   `cmd.WaitDelay`\.
 
-Open \(M0095\-0004b3\): `pg_settings` is a static 62\-row list, not the GUC registry; `check_subscriber` finds none of the
-settings it reads and the tool crashes before its exit cleanup, leaving the server it started running\.
+Next blocker \(M0095\-0004b4\): `CREATE PUBLICATION "pub1" FOR ALL TABLES` is a syntax error in goopg — the publication
+name may not be a quoted identifier\. With 0004b3 the script reaches all 44 assertions and passes 39\.
+
+## 0004b3 — pg\_settings from the GUC registry \(done 2026\-12\-19\)
+
+`pg_settings` was a hand\-written list of 62 rows whose `setting` never followed SET or postgresql\.conf\.
+pg\_createsubscriber's `check_subscriber` and `check_publisher` read their limits from it and crash on an empty result\.
+
+- PostgreSQL builds the view with `show_all_settings` / `GetConfigOptionValues` \(guc\_funcs\.c\): one row per variable not
+  marked `GUC_NO_SHOW_ALL`, in `guc_name_compare` order \(case\-insensitive: `data_sync_retry` before `DateStyle`\)\.
+- The static columns — unit, category, short\_desc, extra\_desc, context, vartype, min\_val, max\_val, enumvals,
+  boot\_val — are guc\_tables\.c data\. `scripts/gen-pg-settings-meta.py` captures them from a throwaway initdb of the
+  oracle build into `internal/utils/misc/pg_settings_meta_gen.go` \(401 rows\)\. A PostgreSQL variable with no captured
+  row is one PostgreSQL hides, so goopg hides it too\.
+- The live columns come from goopg's registry: `SessionRegistry.PGSettingsRows` gives the session's effective value,
+  the source \(`session` for SET, `client` for a startup\-packet value, the registry's source otherwise\) and the RESET
+  value\. Numbers are shown in PostgreSQL's unit for the variable: goopg keeps `shared_buffers` in kB where PostgreSQL
+  counts 8 kB blocks, and `wal_segment_size` as `16MB` where PostgreSQL shows bytes\. The octal\-mode variables keep their
+  octal `setting` and show boot/reset\_val in decimal, as PostgreSQL does\.
+- Where goopg accepts a different enum option set from the oracle build \(lz4, io\_uring\), goopg's list is shown\.
+- Wiring: executor `Context.SettingsRows`, set on both the simple and the extended protocol path; the catalog's
+  session\-less fallback uses `misc.DefaultPGSettingsRows` \(boot values\)\.
+- Owner\-held boot divergences: `enable_partitionwise_join` / `_aggregate` boot `on` in goopg and `off` in PostgreSQL
+  \(M0122\-0008 audit, owner decision\)\. The old rows showed `off`, which the pass\-required sysviews case depends on, so
+  while a session has not SET them their row shows PostgreSQL's value\.
+- Tests: `TestPGSettingsBootValuesMatchPostgres` checks every row's boot\_val/setting/reset\_val against PostgreSQL's
+  boot\_val \(the known default divergences listed\); `TestPGSettingsSessionValues`; `TestPGSettingsHidesNoShowAll`;
+  `TestPGSettingsOwnerHeldBoot`\.
+- Regress: misc\_functions 183→179, psql 238→232 mismatch lines; sysviews still passes\.
+- Not done \(ledger\): sourcefile/sourceline are NULL \(goopg does not record a setting's file and line\);
+  `GUC_SUPERUSER_ONLY` rows are not hidden from roles without pg\_read\_all\_settings; pending\_restart is always `f`;
+  `UPDATE pg_settings` \(the view's set\_config rule\) is not supported; database/role settings show `client` where
+  PostgreSQL shows `database`/`user`\.

@@ -10370,10 +10370,7 @@ func (c *InMemory) registerSystemTables() {
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_tables"] = pgTables
 
-	// pg_settings — isolation specs use
-	// `SELECT setting FROM pg_settings WHERE name = 'default_transaction_isolation'`
-	// to detect the effective isolation level. Returns GUC-style rows.
-	// M0096-0006: minimal stub returning only the entries isolation specs query.
+	// pg_settings — the system view over pg_show_all_settings().
 	pgSettings := &Table{
 		Schema: "pg_catalog",
 		Name:   "pg_settings",
@@ -10399,17 +10396,11 @@ func (c *InMemory) registerSystemTables() {
 		OID:     1259200, // synthetic
 		Virtual: true,
 	}
+	// Without a session (no executor Context.SettingsRows) pg_settings
+	// shows every registered variable at its boot value, built as
+	// show_all_settings does (misc.DefaultPGSettingsRows). M0095-0004b3.
 	pgSettings.VirtualRows = func() [][]string {
-		// Minimal rows for isolation-spec chkiso step.
-		return [][]string{
-			{"default_transaction_isolation", "read committed", "", "Client Connection Defaults / Statement Behavior",
-				"Sets the transaction isolation level of each new transaction.", "",
-				"user", "enum", "default", "", "", "{\"serializable\",\"repeatable read\",\"read committed\",\"read uncommitted\"}",
-				"read committed", "read committed", "", "", "f"},
-			{"enable_seqscan", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of sequential-scan plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-		}
+		return misc.DefaultPGSettingsRows(VirtualNull)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_settings"] = pgSettings
 
@@ -13220,233 +13211,6 @@ func (c *InMemory) registerSystemTables() {
 		return c.PGSequenceRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_sequence"] = pgSequence
-
-	// Update pg_settings to include more enable_* settings so sysviews.sql
-	// `select name, setting from pg_settings where name like 'enable%'` is non-empty.
-	pgSettings.VirtualRows = func() [][]string {
-		rows := [][]string{
-			{"default_transaction_isolation", "read committed", "", "Client Connection Defaults / Statement Behavior",
-				"Sets the transaction isolation level of each new transaction.", "",
-				"user", "enum", "default", "", "", "{\"serializable\",\"repeatable read\",\"read committed\",\"read uncommitted\"}",
-				"read committed", "read committed", "", "", "f"},
-			{"enable_seqscan", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of sequential-scan plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_indexscan", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of index-scan plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_indexonlyscan", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of index-only-scan plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_bitmapscan", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of bitmap-scan plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_hashjoin", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of hash join plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_mergejoin", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of merge join plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_nestloop", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of nested-loop join plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_sort", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of explicit sort steps.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_hashagg", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of hashed aggregation plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_material", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of materialization.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_partition_pruning", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables plan-time and run-time partition pruning.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_partitionwise_join", "off", "", "Query Tuning / Planner Method Configuration",
-				"Enables partitionwise join.", "",
-				"user", "bool", "default", "", "", "", "off", "off", "", "", "f"},
-			{"enable_partitionwise_aggregate", "off", "", "Query Tuning / Planner Method Configuration",
-				"Enables partitionwise aggregation and grouping.", "",
-				"user", "bool", "default", "", "", "", "off", "off", "", "", "f"},
-			{"enable_parallel_hash", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of parallel hash plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_parallel_append", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of parallel append plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_gathermerge", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of gather merge plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_incremental_sort", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of incremental sort steps.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_async_append", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of async append plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_memoize", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of memoization.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_presorted_aggregate", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of presorted aggregate plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_distinct_reordering", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables reordering of DISTINCT pathkeys.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_group_by_reordering", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables reordering of GROUP BY keys.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_self_join_elimination", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables removal of unique self-joins.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"enable_tidscan", "on", "", "Query Tuning / Planner Method Configuration",
-				"Enables the planner's use of TID scan plans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			// Additional planner GUCs needed for regress tests. M0097-0069.
-			{"from_collapse_limit", "8", "", "Query Tuning / Planner Cost Constants",
-				"Sets the FROM-list size beyond which subqueries are not collapsed.", "",
-				"user", "integer", "default", "1", "2147483647", "", "8", "8", "", "", "f"},
-			{"join_collapse_limit", "8", "", "Query Tuning / Planner Cost Constants",
-				"Sets the FROM-list size beyond which JOIN constructs are not flattened.", "",
-				"user", "integer", "default", "1", "2147483647", "", "8", "8", "", "", "f"},
-			{"hash_mem_multiplier", "2.0", "", "Query Tuning / Planner Cost Constants",
-				"Multiple of work_mem to use for hash tables.", "",
-				"user", "real", "default", "1", "1000", "", "2", "2", "", "", "f"},
-			{"parallel_leader_participation", "on", "", "Query Tuning / Planner Method Configuration",
-				"Controls whether Gather and Gather Merge also run subplans.", "",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			// GEQO family (QUERY_TUNING_GEQO) + other planner-tuning GUCs
-			// (QUERY_TUNING_OTHER). Registered in internal/config/defaults.go so
-			// SET/SHOW succeed; surfaced here so pg_settings-reading tooling (ORMs,
-			// monitoring, `SELECT * FROM pg_settings WHERE name = 'geqo_threshold'`)
-			// finds them too. goopg's rule/cost planner ignores every one — pure
-			// stubs — but the catalog view must still report them. Names, defaults,
-			// bounds, category, short_desc, and extra_desc are byte-for-byte from
-			// postgres/src/backend/utils/misc/guc_tables.c. M0122-0007 follow-up.
-			{"geqo", "on", "", "Query Tuning / Genetic Query Optimizer",
-				"Enables genetic query optimization.", "This algorithm attempts to do planning without exhaustive searching.",
-				"user", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"geqo_threshold", "12", "", "Query Tuning / Genetic Query Optimizer",
-				"Sets the threshold of FROM items beyond which GEQO is used.", "",
-				"user", "integer", "default", "2", "2147483647", "", "12", "12", "", "", "f"},
-			{"geqo_effort", "5", "", "Query Tuning / Genetic Query Optimizer",
-				"GEQO: effort is used to set the default for other GEQO parameters.", "",
-				"user", "integer", "default", "1", "10", "", "5", "5", "", "", "f"},
-			{"geqo_pool_size", "0", "", "Query Tuning / Genetic Query Optimizer",
-				"GEQO: number of individuals in the population.", "0 means use a suitable default value.",
-				"user", "integer", "default", "0", "2147483647", "", "0", "0", "", "", "f"},
-			{"geqo_generations", "0", "", "Query Tuning / Genetic Query Optimizer",
-				"GEQO: number of iterations of the algorithm.", "0 means use a suitable default value.",
-				"user", "integer", "default", "0", "2147483647", "", "0", "0", "", "", "f"},
-			{"geqo_selection_bias", "2", "", "Query Tuning / Genetic Query Optimizer",
-				"GEQO: selective pressure within the population.", "",
-				"user", "real", "default", "1.5", "2", "", "2", "2", "", "", "f"},
-			{"geqo_seed", "0", "", "Query Tuning / Genetic Query Optimizer",
-				"GEQO: seed for random path selection.", "",
-				"user", "real", "default", "0", "1", "", "0", "0", "", "", "f"},
-			{"constraint_exclusion", "partition", "", "Query Tuning / Other Planner Options",
-				"Enables the planner to use constraints to optimize queries.",
-				"Table scans will be skipped if their constraints guarantee that no rows match the query.",
-				"user", "enum", "default", "", "", "{partition,on,off}", "partition", "partition", "", "", "f"},
-			{"cursor_tuple_fraction", "0.1", "", "Query Tuning / Other Planner Options",
-				"Sets the planner's estimate of the fraction of a cursor's rows that will be retrieved.", "",
-				"user", "real", "default", "0", "1", "", "0.1", "0.1", "", "", "f"},
-			{"recursive_worktable_factor", "10", "", "Query Tuning / Other Planner Options",
-				"Sets the planner's estimate of the average size of a recursive query's working table.", "",
-				"user", "real", "default", "0.001", "1000000", "", "10", "10", "", "", "f"},
-			// Object-creation default GUCs (CLIENT_CONN_STATEMENT). Registered in
-			// internal/config/defaults.go so SET/SHOW succeed (pg_dump/pg_restore
-			// emit `SET default_tablespace`/`default_table_access_method` before
-			// every CREATE TABLE); surfaced here so pg_settings-reading tooling
-			// finds them too. goopg only implements the heap access method, has no
-			// real tablespaces, and uses its own built-in TOAST default — pure
-			// stubs. Names, defaults, category, short_desc, and enumvals are
-			// byte-for-byte from guc_tables.c; the toast enum matches the reference
-			// PG 18.3 build's --with-lz4. M0122-0007 follow-up.
-			{"default_table_access_method", "heap", "", "Client Connection Defaults / Statement Behavior",
-				"Sets the default table access method for new tables.", "",
-				"user", "string", "default", "", "", "", "heap", "heap", "", "", "f"},
-			{"default_tablespace", "", "", "Client Connection Defaults / Statement Behavior",
-				"Sets the default tablespace to create tables and indexes in.",
-				"An empty string means use the database's default tablespace.",
-				"user", "string", "default", "", "", "", "", "", "", "", "f"},
-			{"default_toast_compression", "pglz", "", "Client Connection Defaults / Statement Behavior",
-				"Sets the default compression method for compressible values.", "",
-				"user", "enum", "default", "", "", "{pglz,lz4}", "pglz", "pglz", "", "", "f"},
-			// CONN_AUTH_SSL family + ssl_library, as a build without USE_SSL
-			// reports them (registered in internal/utils/misc/defaults.go
-			// registerSSLGUCs). Text captured from the PG 18.3 oracle's pg_settings;
-			// ssl_renegotiation_limit is GUC_NO_SHOW_ALL and not listed there.
-			// M0122-0008.
-			{"ssl", "off", "", "Connections and Authentication / SSL",
-				"Enables SSL connections.", "",
-				"sighup", "bool", "default", "", "", "", "off", "off", "", "", "f"},
-			{"ssl_ca_file", "", "", "Connections and Authentication / SSL",
-				"Location of the SSL certificate authority file.", "",
-				"sighup", "string", "default", "", "", "", "", "", "", "", "f"},
-			{"ssl_cert_file", "server.crt", "", "Connections and Authentication / SSL",
-				"Location of the SSL server certificate file.", "",
-				"sighup", "string", "default", "", "", "", "server.crt", "server.crt", "", "", "f"},
-			{"ssl_ciphers", "none", "", "Connections and Authentication / SSL",
-				"Sets the list of allowed TLSv1.2 (and lower) ciphers.", "",
-				"sighup", "string", "default", "", "", "", "none", "none", "", "", "f"},
-			{"ssl_crl_dir", "", "", "Connections and Authentication / SSL",
-				"Location of the SSL certificate revocation list directory.", "",
-				"sighup", "string", "default", "", "", "", "", "", "", "", "f"},
-			{"ssl_crl_file", "", "", "Connections and Authentication / SSL",
-				"Location of the SSL certificate revocation list file.", "",
-				"sighup", "string", "default", "", "", "", "", "", "", "", "f"},
-			{"ssl_dh_params_file", "", "", "Connections and Authentication / SSL",
-				"Location of the SSL DH parameters file.", "An empty string means use compiled-in default parameters.",
-				"sighup", "string", "default", "", "", "", "", "", "", "", "f"},
-			{"ssl_groups", "none", "", "Connections and Authentication / SSL",
-				"Sets the group(s) to use for Diffie-Hellman key exchange.", "Multiple groups can be specified using a colon-separated list.",
-				"sighup", "string", "default", "", "", "", "none", "none", "", "", "f"},
-			{"ssl_key_file", "server.key", "", "Connections and Authentication / SSL",
-				"Location of the SSL server private key file.", "",
-				"sighup", "string", "default", "", "", "", "server.key", "server.key", "", "", "f"},
-			{"ssl_library", "", "", "Preset Options",
-				"Shows the name of the SSL library.", "",
-				"internal", "string", "default", "", "", "", "", "", "", "", "f"},
-			{"ssl_max_protocol_version", "", "", "Connections and Authentication / SSL",
-				"Sets the maximum SSL/TLS protocol version to use.", "",
-				"sighup", "enum", "default", "", "", "{\"\",TLSv1,TLSv1.1,TLSv1.2,TLSv1.3}", "", "", "", "", "f"},
-			{"ssl_min_protocol_version", "TLSv1.2", "", "Connections and Authentication / SSL",
-				"Sets the minimum SSL/TLS protocol version to use.", "",
-				"sighup", "enum", "default", "", "", "{TLSv1,TLSv1.1,TLSv1.2,TLSv1.3}", "TLSv1.2", "TLSv1.2", "", "", "f"},
-			{"ssl_passphrase_command", "", "", "Connections and Authentication / SSL",
-				"Command to obtain passphrases for SSL.", "An empty string means use the built-in prompting mechanism.",
-				"sighup", "string", "default", "", "", "", "", "", "", "", "f"},
-			{"ssl_passphrase_command_supports_reload", "off", "", "Connections and Authentication / SSL",
-				"Controls whether \"ssl_passphrase_command\" is called during server reload.", "",
-				"sighup", "bool", "default", "", "", "", "off", "off", "", "", "f"},
-			{"ssl_prefer_server_ciphers", "on", "", "Connections and Authentication / SSL",
-				"Give priority to server ciphersuite order.", "",
-				"sighup", "bool", "default", "", "", "", "on", "on", "", "", "f"},
-			{"ssl_tls13_ciphers", "", "", "Connections and Authentication / SSL",
-				"Sets the list of allowed TLSv1.3 cipher suites.", "An empty string means use the default cipher suites.",
-				"sighup", "string", "default", "", "", "", "", "", "", "", "f"},
-		}
-		// Preset options (guc_tables.c PGC_INTERNAL): compile-time constants
-		// of the build, so their rows are fixed. Values as PG 18.3 reports
-		// them with goopg's 8 kB blocks and 16 MB WAL segments. M0149-0076.
-		rows = append(rows,
-			[]string{"block_size", "8192", "", "Preset Options", "Shows the size of a disk block.", "",
-				"internal", "integer", "default", "8192", "8192", "", "8192", "8192", "", "", "f"},
-			[]string{"segment_size", "131072", "8kB", "Preset Options", "Shows the number of pages per disk file.", "",
-				"internal", "integer", "default", "131072", "131072", "", "131072", "131072", "", "", "f"},
-			[]string{"wal_block_size", "8192", "", "Preset Options", "Shows the block size in the write ahead log.", "",
-				"internal", "integer", "default", "8192", "8192", "", "8192", "8192", "", "", "f"},
-			[]string{"wal_segment_size", "16777216", "B", "Preset Options", "Shows the size of write ahead log segments.", "",
-				"internal", "integer", "default", "1048576", "1073741824", "", "16777216", "16777216", "", "", "f"},
-		)
-		// PostgreSQL's pg_settings view is backed by the alphabetically
-		// sorted GUC table, so callers that query it without ORDER BY (e.g.
-		// sysviews.sql's `... where name like 'enable%'`) still receive rows
-		// ordered by name. Sort here to match that contract regardless of the
-		// hand-coded literal order above.
-		sort.Slice(rows, func(i, j int) bool { return rows[i][0] < rows[j][0] })
-		return rows
-	}
 
 	// information_schema virtual tables (M0097-0022).
 	c.registerInformationSchemaTables()

@@ -2396,6 +2396,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Fixed on the way \(each a proven step of this transcription\): CREATE DATABASE's quoted\-name scanner ignored `""` \(scan\.l xddouble\), so createdb of db1 \(a name holding `"`\) made a truncated database — extractFirstIdentifierSpan now unescapes it; PG 18's max\_active\_replication\_origins was unknown, so a postgresql\.conf setting it stopped the start — registered \(10, PGC\_POSTMASTER\); pg\_control\_system\(\) was not implemented — it now returns pg\_control\_version, catalog\_version\_no, system\_identifier and the last\-modified time from the control file\.
     - Test harness: a server pg\_ctl starts from inside pg\_createsubscriber inherits its pipes; the runner sets cmd\.WaitDelay so the test does not wait on them\.
     - Next failure \(open child M0095\-0004b3\): check\_subscriber's `SELECT setting FROM pg_settings WHERE name IN (…)` returns no rows; pg\_createsubscriber then reads row 0 of an empty result, crashes before its exit cleanup, and leaves the server it started running\.
+  - 2026\-12\-19 \(after M0095\-0004b3\): 39/44, all 44 reached\. Assertion 36 \(the real conversion run\) fails at `CREATE PUBLICATION "pub1" FOR ALL TABLES` — a syntax error in goopg; 37, 38, 41 and 44 follow from it\. Open child M0095\-0004b4\.
 - [x] **M0095-0004b1 — goopg runs as the `postgres` executable under real pg\_ctl** \(filed 2026\-12\-19 by M0095\-0004b\)
   Kind: impl
   Parent: M0095-0004b
@@ -2414,12 +2415,22 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Every goopg server with a data directory now also listens on /tmp/\.s\.PGSQL\.\<port\>, as PG does\.
     - Tests: TestUnixSocketLockAndListen; TestPgCtlDrivesGoopgAsPostgres ends with a sockets\-only pg\_ctl start using pg\_createsubscriber's options\. Design: 0095\-0004 doc §0004b2\. Ledger row\.
   Movement: none — prerequisite for tap 040; no assertion counted yet
-- [ ] **M0095-0004b3 — pg\_settings lists every GUC, from the server's registry** \(filed 2026\-12\-19 by M0095\-0004b\)
+- [x] **M0095-0004b3 — pg\_settings lists every GUC, from the server's registry** \(filed 2026\-12\-19 by M0095\-0004b\)
   Kind: impl
   Parent: M0095-0004b
   - Proof: pg\_createsubscriber's check\_subscriber runs `SELECT setting FROM pg_catalog.pg_settings WHERE name IN ('max_logical_replication_workers', 'max_active_replication_origins', 'max_worker_processes', 'primary_slot_name') ORDER BY name` and reads rows 0\.\.3; goopg returns none and the tool crashes \(TestPort\_PgCreatesubscriber040Wire assertion 28\)\. check\_publisher reads pg\_settings the same way\.
   - goopg's pg\_settings is a hand\-written list of 62 rows in internal/catalog/catalog\.go \(VirtualRows\), not the GUC registry; its setting column does not follow SET or postgresql\.conf\.
   - Scope: build the rows as pg\_show\_all\_settings \(guc\_funcs\.c GetConfigOptionValues\) does — every registered variable, the session's effective value, unit, category, short/extra desc, context, vartype, source, min/max, enumvals, boot/reset value, sourcefile/line, pending\_restart — keeping the curated descriptions as data\. Needs a session\-aware virtual\-row hook \(executor Context\.AllSettings exists\)\.
+  - 2026\-12\-19 \(done\): internal/utils/misc/pg\_settings\.go builds the rows as show\_all\_settings does — every registered variable PostgreSQL does not hide, case\-insensitive name order, the session's value/source/reset value, numbers in PostgreSQL's unit \(shared\_buffers in 8 kB blocks, wal\_segment\_size in bytes\), octal\-mode boot/reset in decimal\. The guc\_tables\.c columns \(unit, category, descriptions, context, vartype, bounds, enumvals, boot\_val\) are captured from a throwaway oracle initdb by scripts/gen\-pg\-settings\-meta\.py into pg\_settings\_meta\_gen\.go\. Executor Context\.SettingsRows carries the session's rows \(simple and extended paths\); the catalog fallback shows boot values\.
+    - Owner\-held: enable\_partitionwise\_join/\_aggregate boot on in goopg, off in PG \(M0122\-0008 audit\); their row shows PG's off until a SET, as the old hand\-written rows did \(sysviews depends on it\)\. Ledger row\.
+    - Tests: TestPGSettingsBootValuesMatchPostgres \(every row's boot\_val/setting/reset\_val vs PG's boot\_val\), TestPGSettingsSessionValues, TestPGSettingsHidesNoShowAll, TestPGSettingsOwnerHeldBoot; catalog's sort check now case\-insensitive \(PG lists data\_sync\_retry before DateStyle\)\. Design: 0095\-0004 doc §0004b3\.
+    - Not done \(ledger\): sourcefile/sourceline NULL, GUC\_SUPERUSER\_ONLY rows not hidden, pending\_restart always f, UPDATE pg\_settings unsupported\.
+  Movement: yes — tap 040 27/44 → 39/44 \(all 44 reached\); regress misc\_functions 183→179, psql 238→232
+- [ ] **M0095-0004b4 — CREATE PUBLICATION accepts a quoted publication name** \(filed 2026\-12\-19 by M0095\-0004b3\)
+  Kind: impl
+  Parent: M0095-0004b
+  - Proof: pg\_createsubscriber's create\_publication runs `CREATE PUBLICATION "pub1" FOR ALL TABLES` \(it quotes every name with PQescapeIdentifier\); goopg answers `syntax error at or near "expected publication name after CREATE PUBLICATION (got pub1)"` and the conversion run \(TestPort\_PgCreatesubscriber040Wire assertion 36\) stops; 37, 38, 41 and 44 depend on it\.
+  - Scope: PG's grammar takes a ColId \(quoted or not\) for the publication name in CREATE/ALTER/DROP PUBLICATION; find goopg's hand parser that emits that message and accept a quoted identifier there and in its siblings \(ALTER/DROP PUBLICATION, CREATE SUBSCRIPTION … PUBLICATION list\)\. Read the goyacc playbook first if the change lands in grammar/\.
 
 - [ ] **M0095-0004c — faithful re-port of psql/t/001\_basic.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
@@ -20560,6 +20571,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0095\-0004b
   - `CREATE DATABASE FooBar` creates `FooBar`; PG folds an unquoted identifier to lower case \(downcase\_identifier\) and creates `foobar`\. The postmaster's string\-prefix CREATE/DROP DATABASE path \(internal/postmaster/database\_ddl\.go extractFirstIdentifierSpan\) returns bare names as written\.
   - Resume: fold unquoted names in extractFirstIdentifierSpan \(and check every caller: DROP, ALTER … RENAME, TEMPLATE, OWNER\)\.
+- [ ] **M0150-0092 — a startup\-packet application\_name is a SET, not the session's starting value** \(filed 2026\-12\-19 by M0095\-0004b3; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004b3
+  - internal/postmaster/server\.go applies the startup packet's application\_name with `sess.Set`, so pg\_settings shows source `session` where PG shows `client`, and `RESET application_name` restores the boot value '' where PG restores the connection's value \(reset\_val, PGC\_S\_CLIENT\)\. Every other startup key already goes through SetStartup\.
+  - Resume: use SetStartup for application\_name \(it must stay before the ParameterStatus hook\); check RESET and the pg\_stat\_activity application\_name hook\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 

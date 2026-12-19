@@ -534,6 +534,11 @@ type Context struct {
 	// upstream's behaviour with zero modified GUCs).
 	ExplainSettings func() []SettingValue
 
+	// SettingsRows returns this session's pg_settings rows (17 columns,
+	// misc.SessionRegistry.PGSettingsRows); nil falls back to the catalog's
+	// boot-value rows. M0095-0004b3.
+	SettingsRows func() [][]string
+
 	// GetSettingDisplay and AllSettingsDisplay are the client-visible-display
 	// counterparts of GetSetting/AllSettings — unit-flagged GUCs come back
 	// formatted like real PG's SHOW/current_setting() (e.g. "77MB" rather
