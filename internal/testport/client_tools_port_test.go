@@ -95,60 +95,6 @@ func TestPort_PgChecksums001Basic(t *testing.T) {
 	}
 }
 
-// TestPort_PgChecksums002Actions ports postgres/src/bin/pg_checksums/t/002_actions.pl.
-//
-// Upstream tests: cluster init, checksum enable/disable/check, corruption cases.
-//
-// Adapted sub-cases (pass in v0):
-//   - --filenode cannot be combined with --disable: option conflict detected before data-dir access.
-//   - --filenode cannot be combined with --enable:  same.
-//
-// Deferred (requires global/pg_control which goopg v0 does not write):
-//   - checksum enable / disable / check on a data directory.
-//   - corruption detection on live page files.
-// Remove the deferred comment once goopg writes global/pg_control during init.
-func TestPort_PgChecksums002Actions(t *testing.T) {
-	// upstream: postgres/src/bin/pg_checksums/t/002_actions.pl
-	bin := clientToolBin(t, "pg_checksums")
-	if bin == "" {
-		t.Skip("pg_checksums not in PATH or postgres/local_install/bin")
-	}
-
-	// pg_checksums rejects --filenode when action is --disable (option parsed before
-	// the data directory is opened, so an empty tmpDir is sufficient).
-	tmpDir := t.TempDir()
-	res := runTool(t, bin, "--disable", "--filenode", "1234", "--pgdata", tmpDir)
-	if res.ExitCode == 0 {
-		t.Fatalf("--filenode with --disable should exit non-0; stdout=%q stderr=%q",
-			res.Stdout, res.Stderr)
-	}
-
-	// pg_checksums rejects --filenode when action is --enable.
-	res = runTool(t, bin, "--enable", "--filenode", "1234", "--pgdata", tmpDir)
-	if res.ExitCode == 0 {
-		t.Fatalf("--filenode with --enable should exit non-0; stdout=%q stderr=%q",
-			res.Stdout, res.Stderr)
-	}
-}
-
-// TestPort_PgControldata001 ports postgres/src/bin/pg_controldata/t/001_pg_controldata.pl.
-//
-// Upstream tests:
-//   - program_help_ok / program_version_ok / program_options_handling_ok
-//   - pg_controldata without arguments fails
-//   - pg_controldata with nonexistent directory fails
-//   - pg_controldata <datadir> produces output containing "checkpoint"
-//   - CRC-corruption sub-case (writes zeroed pg_control, checks warnings)
-//
-// Adapted:
-//   - CLI validation sub-cases pass unchanged.
-//   - Data-directory sub-case: goopg now writes a PG-compatible global/pg_control
-//     during initdb (M0095-0001), so the test asserts pg_controldata exits 0 and
-//     prints upstream-shape output (contains "checkpoint" label).
-//   - CRC-corruption sub-case: still deferred — pg_controldata only warns on a
-//     bad CRC and still exits 0, so a positive-output corruption check would
-//     duplicate the success path. Promote once goopg's pg_control reflects
-//     live checkpoint state and the corruption check has a meaningful signal.
 func TestPort_PgControldata001(t *testing.T) {
 	// upstream: postgres/src/bin/pg_controldata/t/001_pg_controldata.pl
 	bin := clientToolBin(t, "pg_controldata")

@@ -2780,7 +2780,9 @@ assert s.count(old)==1
   - Proof: \"fails for invalid \-\-set option\" runs `initdb --no-sync --set foo=bar`; PG's bootstrap backend reads the generated postgresql\.conf and fails \(\"unrecognized configuration parameter \"foo\" in file … line N\", FATAL \"configuration file … contains errors\"\); goopg init succeeded\.
   - Done: initdb\.Init checks the generated postgresql\.conf with ParseConfigFile \+ the default GUC registry \(checkBootstrapConf\) before writing any catalog; dotted custom names stay placeholders\.
   - Note: the \.pl reads \$ENV\{with\_icu\} \(set by the build system\); the local PG 18\.3 has no ICU, so prove ran with with\_icu=no \(44 assertions\)\.
-- [ ] **M0095-0004l — faithful re-port of pg\_checksums/t/002\_actions.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004l — faithful re-port of pg\_checksums/t/002\_actions.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-20\)
+  Movement: yes — tap pg\_checksums 002 2/66 \(stub: \-\-filenode option checks on an empty dir\) → 66/66 \(faithful port, two ungated runs; prove of the upstream \.pl 66/66 after l1, l2\)
+  - Done: TestPort\_PgChecksums002Actions \(internal/testport/pg\_checksums\_002\_actions\_test\.go\) replaces the stub: a tapnode goopg node, goopg as postgres/initdb plus a PG 18\.3 pg\_ctl copy first on PATH \(pg\_ctl resolves its own symlink before looking for postgres\), the \.pl's subs and Cluster\.pm's corrupt\_page\_checksum as closures; tap\_utils\_harness\_test\.go gained command\_checks\_all, append\_to\_file and Perl qr// naming\. Inventory row C\-002 names the faithful func\.
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_PgChecksums002Actions \(internal/testport/client\_tools\_port\_test.go\)\. Audit: STUB — 2 of 40+ \(--filenode with --enable/--disable on an empty dir\); a comment defers the rest to 'requires global/pg\_control', which may be stale\.

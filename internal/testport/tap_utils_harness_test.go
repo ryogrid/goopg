@@ -97,6 +97,14 @@ func (p *pgb001) utilsLookPath(name string, env []string) string {
 // exited 0.
 func (p *pgb001) utilsRun(cmdArgs []string) (stdout, stderr string, result bool) {
 	p.t.Helper()
+	stdout, stderr, code := p.utilsRunCode(cmdArgs)
+	return stdout, stderr, code == 0
+}
+
+// utilsRunCode is utilsRun returning the child's exit status instead of
+// run's result: -1 when a signal ended it (exec.ExitError.ExitCode).
+func (p *pgb001) utilsRunCode(cmdArgs []string) (stdout, stderr string, code int) {
+	p.t.Helper()
 	env := p.utilsEnv()
 	bin := p.utilsLookPath(cmdArgs[0], env)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -118,12 +126,12 @@ func (p *pgb001) utilsRun(cmdArgs []string) (stdout, stderr string, result bool)
 		if stderr != "" {
 			p.t.Logf("%s", stderr)
 		}
-		return stdout, stderr, false
+		return stdout, stderr, ee.ExitCode()
 	}
 	if stderr != "" {
 		p.t.Logf("%s", stderr)
 	}
-	return stdout, stderr, true
+	return stdout, stderr, 0
 }
 
 // runLog is Utils.pm run_log(@cmd): note the command, run it (output not
@@ -311,4 +319,57 @@ func (p *pgb001) checkPgConfig(regexp string) int {
 		p.t.Fatalf("read pg_config.h: %v", err)
 	}
 	return match
+}
+
+// utilsCommandChecksAll is Utils.pm command_checks_all(cmd, expected_ret,
+// out, err, test_name) over the Utils environment (Cluster.pm's
+// command_checks_all is the same under the node's environment): a child
+// ended by a signal dies; then ok(status), one like() per stdout pattern and
+// one per stderr pattern, in order. Test names show each pattern as Perl
+// stringifies a qr// ("(?^:...)").
+func (p *pgb001) utilsCommandChecksAll(cmdArgs []string, expectedRet int, out, errs []string, name string) {
+	p.t.Helper()
+	p.t.Logf("# Running: %s", strings.Join(cmdArgs, " "))
+	stdout, stderr, ret := p.utilsRunCode(cmdArgs)
+	if ret < 0 {
+		p.t.Fatalf("command exited with signal: %s", strings.Join(cmdArgs, " "))
+	}
+	p.assert(ret == expectedRet, fmt.Sprintf("%s status (got %d vs expected %d)", name, ret, expectedRet), stderr)
+	for _, re := range out {
+		p.like(stdout, re, fmt.Sprintf("%s stdout /%s/", name, perlQRString(re)))
+	}
+	for _, re := range errs {
+		p.like(stderr, re, fmt.Sprintf("%s stderr /%s/", name, perlQRString(re)))
+	}
+}
+
+// perlQRString is how Perl stringifies qr/pattern/flags: "(?^flags:pattern)".
+// Flags are written in the Go pattern as a leading inline group, e.g. (?m).
+func perlQRString(pattern string) string {
+	flags := ""
+	if strings.HasPrefix(pattern, "(?") {
+		if end := strings.IndexByte(pattern, ')'); end > 2 {
+			f := pattern[2:end]
+			if strings.Trim(f, "imsx") == "" {
+				flags, pattern = f, pattern[end+1:]
+			}
+		}
+	}
+	return "(?^" + flags + ":" + pattern + ")"
+}
+
+// appendToFile is Utils.pm append_to_file(filename, str): open for append
+// (created 0666 & ~umask), write, close; an open failure croaks.
+func (p *pgb001) appendToFile(filename, str string) {
+	p.t.Helper()
+	f, err := os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o666)
+	if err != nil {
+		p.t.Fatalf("could not write %q: %v", filename, err)
+	}
+	if _, err := f.WriteString(str); err != nil {
+		p.t.Fatalf("write %q: %v", filename, err)
+	}
+	if err := f.Close(); err != nil {
+		p.t.Fatalf("close %q: %v", filename, err)
+	}
 }

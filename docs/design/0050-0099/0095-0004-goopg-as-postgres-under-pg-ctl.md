@@ -645,3 +645,13 @@ sends to the server\.
 - postgresSetting now builds the default registry, applies recordClusterStateGUCs \(the same setter the server
   runs at startup: data\_checksums and wal\_segment\_size from pg\_control\), and answers from it\.
 - Result: prove of pg\_checksums/t/002\_actions\.pl 66/66\.
+
+## 0004l — pg\_checksums 002 faithful port \(done 2026\-12\-20\)
+
+- With l1 \(private files out of global/\) and l2 \(\-C from pg\_control\) the upstream 002\_actions\.pl passes
+  66/66; TestPort\_PgChecksums002Actions transcribes it over a tapnode goopg node\.
+- The bin directory first on PATH holds goopg as postgres and initdb and a copy of PG 18\.3's pg\_ctl: pg\_ctl
+  resolves its own path through symlinks before looking for postgres next to itself, so a symlinked pg\_ctl
+  would find PG's postgres instead of goopg\.
+- tap\_utils\_harness\_test\.go gained Utils\.pm command\_checks\_all and append\_to\_file, with test names that
+  print patterns as Perl prints a qr//\.
