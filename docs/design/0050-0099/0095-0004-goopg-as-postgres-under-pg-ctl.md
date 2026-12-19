@@ -1,4 +1,4 @@
-# 0095\-0004b1/b2/b3/b4 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
+# 0095\-0004b1–b5 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
 
 Status: done \(2026\-12\-19\)\.
 
@@ -88,8 +88,12 @@ M0095\-0004b4 \(done\): publication and subscription names were bare identifiers
 `CREATE PUBLICATION "pub1"` \(pg\_createsubscriber quotes every name\) was a syntax error\. `parsePubSubName` now takes
 gram\.y's ColId in CREATE PUBLICATION, CREATE/ALTER SUBSCRIPTION and their publication lists\.
 
-Next blocker \(M0095\-0004b5\): CREATE SUBSCRIPTION records subdbid 5 \(postgres\) whatever database it runs in, so
-pg\_createsubscriber's lookup of the subscription it just created, joined to pg\_database by datname, finds no row\.
+M0095\-0004b5 \(done\): CREATE SUBSCRIPTION stored the session's database, but both pg\_subscription renderers printed
+subdbid 5, so pg\_createsubscriber's lookup of its subscription \(joined to pg\_database by datname\) found nothing\.
+`Subscription.DatabaseOID()` now feeds subdbid in the per\-connection rows, the initdb fallback view and the heap row\.
+
+Next blocker \(M0095\-0004b6\): the replication\-origin SQL functions \(origin\.c\) are not implemented;
+`pg_replication_origin_advance` is the one pg\_createsubscriber calls to start the subscription at the right LSN\.
 
 ## 0004b3 — pg\_settings from the GUC registry \(done 2026\-12\-19\)
 

@@ -726,6 +726,17 @@ func (p *PubSub) Publications() []*Publication {
 // superuser. slotName is stored as given — "" is slot_name = NONE; see
 // CreateSubscriptionAsOwner. Callers that know the connection's
 // currently-effective role should use CreateSubscriptionAsOwner instead.
+// DatabaseOID is pg_subscription.subdbid: the pg_database.oid of the database
+// the subscription was created in (CreateSubscription's MyDatabaseId). The
+// postgres database's namespace oid (DefaultDBOid) is its pg_database oid,
+// and a subscription with no recorded database belongs to postgres.
+func (s *Subscription) DatabaseOID() uint32 {
+	if s.DBOid == 0 {
+		return PostgresDBOid
+	}
+	return s.DBOid
+}
+
 func (p *PubSub) CreateSubscription(name, conninfo string, publications []string, slotName string, enabled bool) (*Subscription, error) {
 	return p.CreateSubscriptionAsOwner(name, conninfo, publications, slotName, enabled, 10)
 }

@@ -3594,7 +3594,9 @@ func subscriptionRowsForDBOid(ps *catalog.PubSub, dbOid uint32) [][]string {
 		ro := boolToText(sub.RunAsOwner)
 		out = append(out, []string{
 			fmt.Sprintf("%d", sub.OID),
-			fmt.Sprintf("%d", catalog.PostgresDBOid), // subdbid — matches pg_database.oid
+			// subdbid is the database the subscription was created in
+			// (MyDatabaseId), as pg_database.oid shows it. M0095-0004b5.
+			fmt.Sprintf("%d", sub.DatabaseOID()),
 			catalog.FormatLSN(sub.SkipLSN),           // subskiplsn (M0149-0071b)
 			sub.Name,
 			fmt.Sprintf("%d", sub.Owner), // subowner

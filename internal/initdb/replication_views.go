@@ -683,12 +683,12 @@ func registerSubscriptionViews(cat *catalog.InMemory, ps *catalog.PubSub) error 
 			ro := boolText(sub.RunAsOwner)
 			out = append(out, []string{
 				fmt.Sprintf("%d", sub.OID),
-				// subdbid must match pg_database.oid for the live database so
-				// pg_dump's `s.subdbid = (SELECT oid FROM pg_database WHERE
-				// datname = current_database())` filter actually matches a row.
-				// The live database is "postgres", whose pg_database.oid is
-				// catalog.PostgresDBOid (5) as in PG (M0149-0001a1 S2).
-				fmt.Sprintf("%d", catalog.PostgresDBOid), // subdbid
+				// subdbid is pg_database.oid of the database the subscription
+				// was created in, so pg_dump's `s.subdbid = (SELECT oid FROM
+				// pg_database WHERE datname = current_database())` and
+				// pg_createsubscriber's join on pg_database match it.
+				// M0095-0004b5.
+				fmt.Sprintf("%d", sub.DatabaseOID()), // subdbid
 				catalog.FormatLSN(sub.SkipLSN),           // subskiplsn (M0149-0071b)
 				sub.Name,
 				fmt.Sprintf("%d", sub.Owner), // subowner

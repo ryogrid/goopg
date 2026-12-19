@@ -2398,6 +2398,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Next failure \(open child M0095\-0004b3\): check\_subscriber's `SELECT setting FROM pg_settings WHERE name IN (…)` returns no rows; pg\_createsubscriber then reads row 0 of an empty result, crashes before its exit cleanup, and leaves the server it started running\.
   - 2026\-12\-19 \(after M0095\-0004b3\): 39/44, all 44 reached\. Assertion 36 \(the real conversion run\) fails at `CREATE PUBLICATION "pub1" FOR ALL TABLES` — a syntax error in goopg; 37, 38, 41 and 44 follow from it\. Open child M0095\-0004b4\.
   - 2026\-12\-19 \(after M0095\-0004b4\): 38/44; the publications are created; CREATE SUBSCRIPTION's subdbid is the wrong database, so pg\_createsubscriber cannot find the subscription it made\. Open child M0095\-0004b5\.
+  - 2026\-12\-19 \(after M0095\-0004b5\): 38/44; the subscription is found; set\_replication\_progress fails — pg\_replication\_origin\_advance does not exist\. Open child M0095\-0004b6\.
 - [x] **M0095-0004b1 — goopg runs as the `postgres` executable under real pg\_ctl** \(filed 2026\-12\-19 by M0095\-0004b\)
   Kind: impl
   Parent: M0095-0004b
@@ -2436,12 +2437,22 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Test: TestParsePubSubQuotedNames\.
     - The conversion run now creates both publications and reaches CREATE SUBSCRIPTION; next failure filed as M0095\-0004b5\.
   Movement: none — tap 040 39/44 → 38/44 \(the run gets one step further; 38 now passes, 42/43 now check data the unfinished conversion did not deliver\)
-- [ ] **M0095-0004b5 — CREATE SUBSCRIPTION records the session's database in subdbid** \(filed 2026\-12\-19 by M0095\-0004b4\)
+- [x] **M0095-0004b5 — CREATE SUBSCRIPTION records the session's database in subdbid** \(filed 2026\-12\-19 by M0095\-0004b4\)
   Kind: impl
   Parent: M0095-0004b
   - Proof: pg\_createsubscriber's create\_subscription then runs `SELECT s.oid FROM pg_catalog.pg_subscription s INNER JOIN pg_catalog.pg_database d ON (s.subdbid = d.oid) WHERE s.subname = … AND d.datname = …` and fails "could not obtain subscription OID: got 0 rows, expected 1 row" \(TestPort\_PgCreatesubscriber040Wire assertion 36; 37, 41\-44 follow\)\.
   - Repro \(goopg, 2026\-12\-19\): in database `we"ird\ db` \(pg\_database oid 16385\), CREATE SUBSCRIPTION … WITH \(create\_slot = false, enabled = false, …\) succeeds but pg\_subscription shows subdbid = 5 \(postgres\)\. PG stores MyDatabaseId \(subscriptioncmds\.c CreateSubscription\)\.
   - Resume: internal/executor/operators\_ddl\.go execCreateSubscription \(which dbOid reaches PubSub\.CreateSubscriptionAsOwner\) and sys\_pg\_subscription\.go \(subdbid = sub\.DBOid\) against catalog databaseDisplayOID — the internal namespace oid vs the SQL\-visible pg\_database\.oid; check the pg\_subscription heap row and the apply worker's database too\.
+  - 2026\-12\-19 \(done\): execCreateSubscription already stored the session's database \(Subscription\.DBOid\); both pg\_subscription renderers — the per\-connection rows \(postmaster subscriptionRowsForDBOid\) and the initdb fallback view \(registerSubscriptionViews\) — printed a hard\-coded 5\. They and the heap row writer \(sys\_pg\_subscription\.go\) now use Subscription\.DatabaseOID\(\), the pg\_database\.oid of the creating database \(5 for postgres\)\.
+    - Tests: TestPgSubscriptionSubdbidIsCreatingDatabase \(initdb\), TestSubscriptionRowsSubdbid \(postmaster\)\.
+    - The conversion run now finds its subscription and stops at the next step; filed M0095\-0004b6\.
+  Movement: none — tap 040 stays 38/44; assertion 36 now fails one step later \(replication progress\)
+- [ ] **M0095-0004b6 — the replication\-origin SQL functions** \(filed 2026\-12\-19 by M0095\-0004b5\)
+  Kind: impl
+  Parent: M0095-0004b
+  - Proof: pg\_createsubscriber's set\_replication\_progress runs `SELECT pg_catalog.pg_replication_origin_advance('pg_<suboid>', '<lsn>')` for the subscription's origin; goopg answers "function pg\_catalog\.pg\_replication\_origin\_advance does not exist" \(TestPort\_PgCreatesubscriber040Wire assertion 36; 37, 41\-44 follow\)\.
+  - Probe \(2026\-12\-19\): pg\_replication\_origin\_create and \_advance do not exist in any database; pg\_replication\_origin\_status exists and is empty\. Only pg\_proc data rows name the functions\.
+  - Scope: PG's origin\.c SQL interface — pg\_replication\_origin\_create/drop/oid/advance/progress and the session\_\*/xact\_\* functions over a ReplicationState array \(max\_active\_replication\_origins\), pg\_replication\_origin rows, pg\_replication\_origin\_status from that state; CREATE SUBSCRIPTION creates origin `pg_<suboid>` \(replorigin\_create in CreateSubscription\) and DROP SUBSCRIPTION drops it; the apply worker reads its start position from the origin\. First check what goopg's apply worker already keeps \(internal/executor/applyworker\.go\) so the state is not duplicated\.
 
 - [ ] **M0095-0004c — faithful re-port of psql/t/001\_basic.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
@@ -20588,6 +20599,12 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   Origin: M0095\-0004b3
   - internal/postmaster/server\.go applies the startup packet's application\_name with `sess.Set`, so pg\_settings shows source `session` where PG shows `client`, and `RESET application_name` restores the boot value '' where PG restores the connection's value \(reset\_val, PGC\_S\_CLIENT\)\. Every other startup key already goes through SetStartup\.
   - Resume: use SetStartup for application\_name \(it must stay before the ParameterStatus hook\); check RESET and the pg\_stat\_activity application\_name hook\.
+- [ ] **M0150-0093 — pg\_subscription lists only the current database's subscriptions** \(filed 2026\-12\-19 by M0095\-0004b5; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004b5
+  - pg\_subscription is a shared catalog \(relisshared, global/6100\): PG shows every database's subscriptions, each with its subdbid\. goopg's per\-connection rows \(internal/postmaster/dispatch\.go subscriptionRowsForDBOid, M0119\-0004 per\-DB scoping\) list only the connecting database's; the initdb fallback view already lists all\.
+  - Resume: build the per\-connection rows from PubSub\.Subscriptions\(\) \(all databases\); keep the per\-database lookups that need scoping \(LookupSubscription by name\) as they are; check pg\_dump's subscription query and the subscription TAP ports\.
 
 ## M0148 — pg_regress coverage closure with prerequisite implementation (filed 2026-10-29, owner decision)
 
