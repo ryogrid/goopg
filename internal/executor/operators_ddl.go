@@ -14675,7 +14675,14 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 		name = tbl.Name + "_pkey"
 	}
 	idxName := parser.ObjectName{Schema: tbl.Schema, Name: name}
-	if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, true, false, nil, nil); err != nil {
+	// OptConsTableSpace: USING INDEX TABLESPACE name. M0095-0004i7.
+	consTSOID, tsErr := resolveTablespaceClause(o.ctx, act.Pos(), act.IndexTablespace)
+	if tsErr != nil {
+		return tsErr
+	}
+	// Stamped through btreeIndexProps so the CREATE INDEX WAL record carries
+	// it (a post-build assignment reverts to 0 across a restart).
+	if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, true, false, nil, nil, &btreeIndexProps{Tablespace: consTSOID}); err != nil {
 		return err
 	}
 	// M0134-0002 C3 slice 2: PG's ATRewriteTable verify scan
@@ -15304,7 +15311,13 @@ func (o *ddlOp) execAlterTableAddUnique(tbl *catalog.Table, act parser.AlterTabl
 		name = o.autoIndexNameWithIncludes(tbl, act.Columns, act.IncludeColumns, "key")
 	}
 	idxName := parser.ObjectName{Schema: tbl.Schema, Name: name}
-	if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, false, act.NullsNotDistinct, nil, nil); err != nil {
+	// OptConsTableSpace: USING INDEX TABLESPACE name. M0095-0004i7.
+	consTSOID, tsErr := resolveTablespaceClause(o.ctx, act.Pos(), act.IndexTablespace)
+	if tsErr != nil {
+		return tsErr
+	}
+	// Stamped before the build for restart durability, as in ADD PRIMARY KEY.
+	if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, false, act.NullsNotDistinct, nil, nil, &btreeIndexProps{Tablespace: consTSOID}); err != nil {
 		return err
 	}
 	if idx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {

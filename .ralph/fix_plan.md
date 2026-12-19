@@ -2701,7 +2701,9 @@ assert s.count(old)==1
   Parent: M0095-0004i
   - Proof: "pgbench script error: sql syntax error" expects stderr /prepared statement .\* does not exist/; goopg reports a different message \(1 assertion\)\.
   - Scope: find what goopg returns when a Bind names a statement that is not prepared, and return PG's 26000 `prepared statement "%s" does not exist` \(postgres\.c exec\_bind\_message / FetchPreparedStatement\)\.
-- [ ] **M0095-0004i7 — constraint index tablespace: PRIMARY KEY / UNIQUE … USING INDEX TABLESPACE name** \(filed 2026\-12\-19 by M0095\-0004i\)
+- [x] **M0095-0004i7 — constraint index tablespace: PRIMARY KEY / UNIQUE … USING INDEX TABLESPACE name** \(filed 2026\-12\-19 by M0095\-0004i; done 2026\-12\-19\)
+  Movement: yes — regress tablespace 164→108 \(same one\-case list, HEAD vs new\); probe `pgbench -i -s 1 --index-tablespace=ts1` completes and pgbench\_branches\_pkey reports ts1 before restart, after a graceful restart and after a SIGKILL restart; TestConstraintIndexTablespace, TestConstraintUsingIndexTablespace, TestConstraintIndexTablespaceSurvivesRestart
+  - Done: ALTER TABLE ADD \[CONSTRAINT n\] PRIMARY KEY / UNIQUE \(cols\) \[INCLUDE \(…\)\] USING INDEX TABLESPACE name; the index's tablespace is resolved before the build \(42704 for an unknown name\)\. The CREATE TABLE forms and EXCLUDE are M0150\-0101\.
   Kind: impl
   Parent: M0095-0004i
   - Proof: `pgbench -i --index-tablespace=… ` \(the \.pl's "pgbench scale 1 initialization", 4 assertions\) runs `alter table pgbench_branches add primary key (bid) using index tablespace "regress_pgbench_tap_1_ts"`; goopg: syntax error at or near "using"\. The column form \(`a int primary key using index tablespace pg_default`\) fails the same way \(probe 2026\-12\-19\)\.
@@ -20869,6 +20871,12 @@ completion path.
   Origin: M0095\-0004i5a
   - Proof: PG keeps every statement of a pipeline in one transaction until Sync \(exec\_execute\_message's CommandCounterIncrement path, finish\_xact\_command at Sync\): an error in a later statement rolls back the earlier ones, SET LOCAL lasts to Sync, and the transaction's snapshot/xid are shared\. goopg still commits each Execute \(dispatch\_extended\.go ownTx\)\. pgbench 001's pipeline assertions pass without it \(i5a\), so this is the fidelity half of the same blocker\.
   - Scope: keep the Execute's transaction open in connTx while pipelining and commit or roll back at Sync \(or at the error that skips to Sync\), with the advisory\-lock release, NOTIFY publish and GUC EndImplicitTransaction moved to that point\.
+- [ ] **M0150-0101 — CREATE TABLE constraint index tablespace \(column and table PRIMARY KEY / UNIQUE, EXCLUDE … USING INDEX TABLESPACE\)** \(filed 2026\-12\-19 by M0095\-0004i7; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004i7
+  - Proof: regress tablespace runs `CREATE TABLE testschema.dflt (a int PRIMARY KEY USING INDEX TABLESPACE pg_default) PARTITION BY LIST (a)`; goopg: syntax error at or near \"USING\"\. i7 covered only ALTER TABLE ADD PRIMARY KEY / UNIQUE\.
+  - Scope: gram\.y ColConstraintElem and ConstraintElem OptConsTableSpace for PRIMARY KEY, UNIQUE and EXCLUDE in CREATE TABLE, plus EXCLUDE in ALTER TABLE ADD CONSTRAINT; on a partitioned table the tablespace is inherited by the partitions' indexes \(DefineIndex\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

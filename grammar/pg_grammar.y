@@ -61,6 +61,7 @@
 %type <node>	cte_item
 %type <stmt>	cte_dml_body
 %type <str>	opt_materialized
+%type <str>	opt_cons_tablespace
 %type <withc>	with_clause
 %type <node>	opt_with_clause
 %type <b>	set_quantifier opt_if_exists_drop opt_restart opt_if_not_exists opt_unique opt_drop_if_exists
@@ -809,6 +810,12 @@ constr_attr:
 	| NOT DEFERRABLE        { $$ = "not_deferrable" }
 	| INITIALLY DEFERRED    { $$ = "initially_deferred" }
 	| INITIALLY IMMEDIATE   { $$ = "initially_immediate" }
+
+/* gram.y OptConsTableSpace: the tablespace of a PRIMARY KEY / UNIQUE
+   constraint's index. M0095-0004i7. */
+opt_cons_tablespace:
+		/* empty */                    { $$ = "" }
+	| USING INDEX TABLESPACE ColId     { $$ = $4 }
 
 opt_include:
 		/* empty */                   { $$ = nil }

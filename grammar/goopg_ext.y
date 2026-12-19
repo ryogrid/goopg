@@ -1841,11 +1841,11 @@ alter_table_action:
 /* One table constraint as ALTER TABLE ADD takes it. Every alternative ends in
    at_constr_tail, the FLAT trailing-word list (see atConstrTail). */
 at_constraint:
-		PRIMARY KEY pk_cols opt_include at_constr_tail
+		PRIMARY KEY pk_cols opt_include opt_cons_tablespace at_constr_tail
 			{
 				a := NewATActionAt(AlterTableAddPrimaryKey, $<p>1)
-				a.Columns, a.IncludeColumns = $3, $4
-				$$ = applyATTail(a, mustATTail($5))
+				a.Columns, a.IncludeColumns, a.IndexTablespace = $3, $4, $5
+				$$ = applyATTail(a, mustATTail($6))
 			}
 	| PRIMARY KEY USING INDEX ColId at_constr_tail
 			{
@@ -1853,11 +1853,11 @@ at_constraint:
 				a.UsingIndexName = $5
 				$$ = applyATTail(a, mustATTail($6))
 			}
-	| UNIQUE uq_cols opt_include at_constr_tail
+	| UNIQUE uq_cols opt_include opt_cons_tablespace at_constr_tail
 			{
 				a := NewATActionAt(AlterTableAddUnique, $<p>1)
-				a.Columns, a.IncludeColumns = $2, $3
-				$$ = applyATTail(a, mustATTail($4))
+				a.Columns, a.IncludeColumns, a.IndexTablespace = $2, $3, $4
+				$$ = applyATTail(a, mustATTail($5))
 			}
 	| UNIQUE USING INDEX ColId at_constr_tail
 			{

@@ -3815,6 +3815,10 @@ type AlterTableAction struct {
 	// constraint's backing index. tablecmds.c:ATExecAddIndexConstraint.
 	// M0134-0005x.
 	UsingIndexName string
+	// IndexTablespace is gram.y OptConsTableSpace, `USING INDEX TABLESPACE
+	// name` after an ADD PRIMARY KEY / UNIQUE column list: the tablespace of
+	// the constraint's index ("" = the database default). M0095-0004i7.
+	IndexTablespace string
 }
 
 func (a AlterTableAction) Pos() int { return a.pos }

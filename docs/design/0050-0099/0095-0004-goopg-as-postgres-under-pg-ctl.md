@@ -491,3 +491,17 @@ sends to the server\.
   Execute does\) when the query begins like a query or DML \(SELECT, INSERT, UPDATE, DELETE, WITH, VALUES, TABLE,
   MERGE\)\. Statements goopg handles by string match before its grammar \(CREATE/DROP DATABASE and ROLE,
   compatibility no\-ops\) still go on to Execute\.
+
+## 0004i7 — constraint index tablespace \(done 2026\-12\-19\)
+
+- pgbench \-i \-\-index\-tablespace runs `alter table … add primary key (…) using index tablespace \"ts\"`\. gram\.y's
+  OptConsTableSpace was missing, so goopg reported a syntax error at \"using\"\.
+- grammar: `opt_cons_tablespace` \(empty, or USING INDEX TABLESPACE ColId\) after the column list and INCLUDE of the
+  ALTER TABLE ADD PRIMARY KEY and UNIQUE constraints; the name lands in AlterTableAction\.IndexTablespace\.
+- executor: execAlterTableAddPrimaryKey / execAlterTableAddUnique resolve it with resolveTablespaceClause before
+  building the index \(42704 for an unknown tablespace, nothing built\) and pass the OID to createBTreeIndex in
+  btreeIndexProps\.Tablespace, as CREATE INDEX … TABLESPACE does, so the CREATE INDEX WAL record carries it\. Setting
+  catalog\.Index\.Tablespace after the build looked right until a restart, then read 0 \(probe and
+  TestConstraintIndexTablespaceSurvivesRestart\)\.
+- Result: regress tablespace 164→108; the four pgbench initialization assertions no longer stop at the ALTER\.
+- Remaining: the CREATE TABLE forms and EXCLUDE \(M0150\-0101\)\.
