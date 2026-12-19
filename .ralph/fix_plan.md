@@ -2554,6 +2554,18 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - Missing upstream sections: help/version/options; start on a nonexistent pgdata; pg\_ctl initdb; 'server started' output; double start/stop failures; -l logfile; 0700/0600 modes and --allow-group-access 0750/0640; pg\_ctl restart\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - 2026\-12\-19 \(transcription, in progress\): internal/testport/pgctl\_001\_start\_stop\_test\.go \(TestPort\_PgCtl001StartStopWire, gated GOOPG\_TAP\_PGCTL001\) runs the real pg\_ctl \(and pg\_regress \-\-config\-auth\) from a tool directory where `postgres` and `initdb` are goopg, and counts the \.pl's 25 assertions\. First run: 11/25, stops at `pg_ctl initdb`\.
+    - Manual probe past that point \(data dir from goopg init\): start \("done … server started"\), second start fails, stop, second stop fails, restart with \-\-log and the 0700/0600 modes all behave; only the group\-access step diverges\. Open children M0095\-0004f1, f2\.
+- [ ] **M0095-0004f1 — goopg runs as `initdb`** \(filed 2026\-12\-19 by M0095\-0004f\)
+  Kind: impl
+  Parent: M0095-0004f
+  - Proof: `pg_ctl initdb --pgdata dir --options --no-sync` \(pg\_ctl 001 assertion 11\) runs the `initdb` beside pg\_ctl after find\_other\_exec checks `initdb -V` = "initdb \(PostgreSQL\) 18\.3"; goopg answers `unknown command "-V"`\. pg\_ctl 004 and other client\-tool ports call initdb the same way\.
+  - Scope: an argv\[0\] `initdb` personality \(as cmd/goopg/postgres\_personality\.go does for postgres\): \-V/\-\-version, \-D/\-\-pgdata \(and PGDATA\), \-\-no\-sync, \-g/\-\-allow\-group\-access, \-E/\-\-encoding, \-\-locale\*, \-U/\-\-username, \-A/\-\-auth\* mapped onto goopg init; initdb's exit codes and its "Success\. You can now start the database server" output\.
+- [ ] **M0095-0004f2 — data directory group access: new files follow the directory's mode** \(filed 2026\-12\-19 by M0095\-0004f\)
+  Kind: impl
+  Parent: M0095-0004f
+  - Proof: after `chmod_recursive(data, 0750, 0640)` and `pg_ctl start`, check\_mode\_recursive\(data, 0750, 0640\) \(pg\_ctl 001 assertion 24\) fails — goopg creates postmaster\.pid and pg\_internal\.init \(global and per database\) 0600\. PG: checkDataDir → SetDataDirectoryCreatePerm\(st\_mode\) sets pg\_dir\_create\_mode/pg\_file\_create\_mode 0750/0640 and umask\(pg\_mode\_mask\) when the data directory allows group read \(common/file\_perm\.c\); data\_directory\_mode shows it\.
+  - Scope: read the data directory's mode at startup and create every server file/directory with the group\-aware modes \(goopg init's \-\-allow\-group\-access too\); data\_directory\_mode reports it\.
 - [ ] **M0095-0004g — faithful re-port of pg\_ctl/t/003\_promote.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
