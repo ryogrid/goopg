@@ -2468,6 +2468,29 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - Missing upstream sections: --help variants and replication-command failure; \\timing; ENCODING; LISTEN/NOTIFY; server-crash message; \\errverbose \(FETCH\_COUNT, \\gdesc\); mixed -c/-f with ON\_ERROR\_STOP and \\copy failures; \\copy DEFAULT; \\watch variants; \\g \|program; COPY in pipelines and \\syncpipeline\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - 2026\-12\-19 \(transcription, in progress\): internal/testport/psql\_001\_basic\_test\.go \(TestPort\_Psql001BasicWire, gated GOOPG\_TAP\_P001\) transcribes the \.pl with its 126 assertions against a goopg node \(--locale=C --encoding=UTF8, wal\_level logical\); $node->psql is Cluster\.pm's psql\(\) \(--no-psqlrc --no-align --tuples-only --quiet, SQL on stdin, ON\_ERROR\_STOP, one newline chomped\)\. First run: 110/126, 118 reached — the run stops at the wait\_for\_log after the first COPY\-in\-pipeline step\.
+    - Passing already: program\_\* checks, --help=commands/variables, \\copyright/\\help, START\_REPLICATION in a replication=database session, \\timing, ENCODING, LISTEN/NOTIFY, the server\-crash message, \\errverbose after normal and FETCH\_COUNT queries, every -c/-f/--single-transaction case, \\watch and WATCH\_INTERVAL, \\g piped into a program\.
+    - Open children M0095\-0004c1\.\.c4 below \(one per proven blocker\)\.
+- [ ] **M0095-0004c1 — Parse of a statement with an unknown column reports the error** \(filed 2026\-12\-19 by M0095\-0004c\)
+  Kind: impl
+  Parent: M0095-0004c
+  - Proof: `SELECT error\gdesc` then `\errverbose` \(001\_basic assertion 51\): psql's \\gdesc sends Parse \+ Describe; PG's Parse runs parse analysis and fails with 42703 column "error" does not exist, so psql prints the error and \\errverbose repeats it with SQLSTATE and LOCATION\. goopg answers the Describe with NoData \("The command has no result, or the result has no columns\."\) and no error\.
+  - Resume: the extended\-protocol Parse path \(internal/postmaster dispatch\_extended / prepared statement creation\) must analyse the query and return the analyzer's error, as exec\_parse\_message → parse\_analyze\_varparams does\.
+- [ ] **M0095-0004c2 — COPY FROM … \(DEFAULT 'string'\)** \(filed 2026\-12\-19 by M0095\-0004c\)
+  Kind: impl
+  Parent: M0095-0004c
+  - Proof: `\copy copy_default from file with (format 'csv', default 'placeholder')` \(assertions 66\-68\) fails with `option "default" not recognized`\. PG 16\+ copyfrom\.c: a field equal to the DEFAULT string takes the column's default expression \(ProcessCopyOptions "default", CopyFromTextLikeOneRow defaults\[\]\)\.
+  - Resume: goopg's COPY option parser and the text/csv field loop; PG's checks \(not with binary, not in COPY TO, must differ from NULL/delimiter/quote\)\.
+- [ ] **M0095-0004c3 — now\(\) - pg\_stat\_activity\.backend\_start** \(filed 2026\-12\-19 by M0095\-0004c\)
+  Kind: impl
+  Parent: M0095-0004c
+  - Proof: the `\watch m=2` step's `select now()-backend_start AS howlong from pg_stat_activity where pid = pg_backend_pid()` \(assertions 83\-84\) fails with `operator - requires numeric operands`; `pg_typeof(backend_start)` fails the same way\. PG: backend\_start is timestamptz and timestamptz \- timestamptz is interval\.
+  - Resume: find whether pg\_stat\_activity declares backend\_start with the wrong type or the operator resolution misses timestamptz \- timestamptz for a virtual\-view column\.
+- [ ] **M0095-0004c4 — COPY under the extended protocol \(pipeline\)** \(filed 2026\-12\-19 by M0095\-0004c\)
+  Kind: impl
+  Parent: M0095-0004c
+  - Proof: `\startpipeline` / `COPY psql_pipeline FROM STDIN;` / `\syncpipeline` / `\endpipeline` \(assertions 117\-118\): PG executes COPY from an extended\-protocol Execute and answers CopyInResponse; psql then aborts the connection \("COPY in a pipeline is not supported, aborting connection"\), exits non\-zero, and the server logs `FATAL: terminating connection because protocol synchronization was lost` \(the .pl's wait\_for\_log, which goopg never writes, so the run stops\)\. goopg rejects it: `ERROR: COPY is only supported in the simple query protocol`\.
+  - Resume: COPY FROM STDIN / TO STDOUT from an extended Execute \(postgres\.c exec\_execute\_message → CopyIn/CopyOut\), and the copy\-in state's reaction to a non\-copy message \(Sync/Parse while in COPY IN: "protocol synchronization was lost" FATAL\)\.
 - [ ] **M0095-0004d — faithful re-port of psql/t/010\_tab\_completion.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
