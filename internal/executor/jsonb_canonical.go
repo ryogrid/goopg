@@ -88,10 +88,10 @@ func validateJSONText(s string) error {
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.UseNumber()
 	if _, err := parseJSONBValue(dec); err != nil {
-		return invalidJSONBError()
+		return jsonInputError(s, false)
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return invalidJSONBError()
+		return jsonInputError(s, false)
 	}
 	return nil
 }
@@ -105,12 +105,12 @@ func canonicalizeJSONB(s string) (string, error) {
 
 	v, err := parseJSONBValue(dec)
 	if err != nil {
-		return "", invalidJSONBError()
+		return "", jsonInputError(s, true)
 	}
 	// The whole string must be exactly one value: anything but a trailing EOF
 	// (the decoder skips whitespace) is trailing garbage.
 	if _, err := dec.Token(); err != io.EOF {
-		return "", invalidJSONBError()
+		return "", jsonInputError(s, true)
 	}
 
 	var b strings.Builder

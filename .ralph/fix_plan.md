@@ -2658,7 +2658,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Kind: impl
   Parent: M0095-0004i4
   Movement: yes — tap pgbench 001 portal\-CONTEXT assertions 0/2 → 2/2 \(probe: pgbench \-M prepared division by zero shows "CONTEXT:  unnamed portal with parameters: $1 = '1', $2 = NULL" on stderr and in the server log\); TestPortalParamsContext
-- [ ] **M0095-0004i4b — the JSON parser's error CONTEXT \("JSON data, line 1: \{ invalid\.\.\."\)** \(filed 2026\-12\-19 by M0095\-0004i4\)
+- [x] **M0095-0004i4b — the JSON parser's error CONTEXT \("JSON data, line 1: \{ invalid\.\.\."\)** \(filed 2026\-12\-19 by M0095\-0004i4; done 2026\-12\-19\)
+  Movement: yes — regress json 1185→1133, jsonb 2473→2421, json\_encoding 71→59 \(inventory re\-measured\); pgbench 001 JSON\-context assertions 0/2 → 2/2 \(probe: DETAIL Token "invalid" is invalid, CONTEXT JSON data line 1 then the portal line\); TestJSONInputError
   Kind: impl
   Parent: M0095-0004i4
   - Proof: two of the \.pl's assertions expect "CONTEXT:  JSON data, line 1: \{ invalid\.\.\." followed by the portal\-parameter line for `'{ invalid '::jsonb`\.

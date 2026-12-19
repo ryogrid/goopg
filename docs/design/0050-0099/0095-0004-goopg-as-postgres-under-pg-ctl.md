@@ -416,3 +416,20 @@ sends to the server\.
   \(later lines tab\-indented, as append\_with\_tabs does\)\.
 - Remaining i4 children: the JSON parser's context \(i4b\), DETAIL Parameters on statement/duration logging \(i4c\),
   and Bind\-time typinput with the per\-parameter context \(i4d\)\.
+
+## 0004i4b — JSON input errors: jsonapi\.c DETAIL and CONTEXT \(done 2026\-12\-19\)
+
+- goopg validated json/jsonb input with encoding/json and reported only "invalid input syntax for type json"\.
+  internal/executor/json\_lex\.go ports the non\-incremental lexer and recursive\-descent parser of
+  src/common/jsonapi\.c \(json\_lex, json\_lex\_string, json\_lex\_number, parse\_object/array/scalar,
+  report\_parse\_error\)\. It runs only after encoding/json rejects the input\.
+- jsonInputError then builds json\_errsave\_error's error: 22P02, or 22P05 for \\u0000 under jsonb's
+  need\_escapes\. DETAIL is json\_errdetail's text \(Token "…" is invalid, Expected … but found "…", The input string
+  ended unexpectedly, escape and surrogate messages\)\. CONTEXT is report\_json\_context: line N from the start of
+  the line up to the offending token, at most 50 bytes, with "\.\.\." prefix and suffix\.
+- validateJSONText \(json, need\_escapes off\) and canonicalizeJSONB \(jsonb, on\) use it\. The Execute path
+  appends the portal\-parameter context after it, so pgbench sees PG's two\-line CONTEXT\.
+- Result: regress json 1185→1133, jsonb 2473→2421, json\_encoding 71→59\.
+- Residual \(ledgered\): json operators that de\-escape strings \(\-\>\>, json\_out paths\) do not raise the surrogate
+  errors; there is no stack\-depth error for deep nesting \(max\_stack\_depth\); a runtime cast of a column value
+  still reports an error position\.
