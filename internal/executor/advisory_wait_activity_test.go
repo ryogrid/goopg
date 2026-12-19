@@ -49,7 +49,7 @@ func TestAdvisoryWaitReportsLockAdvisory(t *testing.T) {
 		globalAdvisoryMgr.release(key, holder)
 	}()
 
-	if err := globalAdvisoryMgr.acquire(context.Background(), key, uintptr(0xBBBB), false, false, false); err != nil {
+	if err := globalAdvisoryMgr.acquire(context.Background(), key, uintptr(0xBBBB), false, false, false, 0); err != nil {
 		t.Fatalf("acquire returned %v, want nil", err)
 	}
 	globalAdvisoryMgr.release(key, uintptr(0xBBBB))

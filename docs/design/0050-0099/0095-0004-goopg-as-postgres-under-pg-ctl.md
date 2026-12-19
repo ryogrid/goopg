@@ -545,3 +545,17 @@ sends to the server\.
   name=value` \(attached or two words\) and `--name=value`, with ParseLongOption's '\-' → '\_' in the name\.
 - Remaining: the other postgres switches \(\-B, \-d, \-e, \-F, …\) are still ignored; and the case still needs
   default\_transaction\_isolation to take effect \(i12\)\.
+
+## 0004i11 — advisory lock deadlock detection \(done 2026\-12\-19\)
+
+- pgbench 001 \"deadlock with retrying\" crosses two clients' advisory locks; PG fails one with 40P01 after
+  deadlock\_timeout and pgbench retries it\. goopg's advisory manager waited forever\.
+- advisoryManager\.waitingOn maps each blocked session to the key \(and mode\) it waits for\. acquire arms a
+  deadlock\_timeout timer; when it fires, deadlockCycleLocked follows waiter → holder of the awaited key → the key
+  that holder waits for, … \(deadlock\.c DeadLockCheck restricted to advisory locks\)\. A chain back to the waiter is
+  a deadlock: the waiter leaves the queue and fails with 40P01, one DETAIL line per edge in DeadLockReport's form
+  \(`Process N waits for ExclusiveLock on advisory lock [db,classid,objid,objsubid]; blocked by process M.`\) and
+  HINT `See server log for query details.` As in ProcSleep the check runs once per wait\.
+- Result: prove of 001\_pgbench\_with\_server\.pl completes, 466/469 \(the rest is i12\)\.
+- Remaining: cycles that mix advisory waits with table, row or transaction lock waits are not seen, because
+  those wait in the lmgr lock manager \(ledger\)\.

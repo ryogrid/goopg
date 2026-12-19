@@ -18,7 +18,9 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/activity"
@@ -69,6 +71,17 @@ type advisoryManager struct {
 	held      map[advisoryKey]advisoryHold       // key → hold counts for one owner
 	waiters   map[advisoryKey][]*advisoryWaiter  // key → pending waiters
 	bySession map[uintptr]*advisorySessionHolds  // session → held keys by scope
+	// waitingOn records the key each blocked session waits for (a backend
+	// waits on at most one lock), the wait-for edges the deadlock check
+	// follows. M0095-0004i11.
+	waitingOn map[uintptr]advisoryWait
+}
+
+// advisoryWait is one wait-for edge's lock: the key and requested mode.
+type advisoryWait struct {
+	key    advisoryKey
+	shared bool
+	twoArg bool
 }
 
 // globalAdvisoryMgr is the single advisory lock manager for this process.
@@ -76,6 +89,7 @@ var globalAdvisoryMgr = &advisoryManager{
 	held:      make(map[advisoryKey]advisoryHold),
 	waiters:   make(map[advisoryKey][]*advisoryWaiter),
 	bySession: make(map[uintptr]*advisorySessionHolds),
+	waitingOn: make(map[uintptr]advisoryWait),
 }
 
 func (m *advisoryManager) sessionStateLocked(sess uintptr) *advisorySessionHolds {
@@ -201,8 +215,11 @@ func (m *advisoryManager) releaseAllXactLocked(sess uintptr) {
 }
 
 // acquire blocks until the lock is available for sess or ctx is cancelled.
-// Returns ctx.Err() if cancelled, nil on success.
-func (m *advisoryManager) acquire(ctx context.Context, key advisoryKey, sess uintptr, xactScoped, shared, twoArg bool) error {
+// Returns ctx.Err() if cancelled, nil on success. After waiting
+// deadlockTimeout (<= 0: never) it runs the deadlock check once, as
+// ProcSleep's CheckDeadLock does, and returns the 40P01 error if this wait
+// closes a cycle.
+func (m *advisoryManager) acquire(ctx context.Context, key advisoryKey, sess uintptr, xactScoped, shared, twoArg bool, deadlockTimeout time.Duration) error {
 	m.mu.Lock()
 
 	holder, held := m.held[key]
@@ -222,7 +239,18 @@ func (m *advisoryManager) acquire(ctx context.Context, key advisoryKey, sess uin
 	// Lock is held by another session — register a waiter and block.
 	w := &advisoryWaiter{sess: sess, ready: make(chan struct{}), shared: shared, twoArg: twoArg}
 	m.waiters[key] = append(m.waiters[key], w)
+	if m.waitingOn == nil {
+		m.waitingOn = make(map[uintptr]advisoryWait)
+	}
+	m.waitingOn[sess] = advisoryWait{key: key, shared: shared, twoArg: twoArg}
 	m.mu.Unlock()
+
+	var deadlockTimer <-chan time.Time
+	if deadlockTimeout > 0 {
+		t := time.NewTimer(deadlockTimeout)
+		defer t.Stop()
+		deadlockTimer = t.C
+	}
 
 	// Parked on the ready channel = blocked on an advisory hold; upstream
 	// reports Lock:advisory (ProcSleep). Probe only this park — the retry
@@ -233,33 +261,105 @@ func (m *advisoryManager) acquire(ctx context.Context, key advisoryKey, sess uin
 		reg.WaitEventStart(procNum, activity.WaitTypeLock, activity.WaitAdvisoryLock)
 	}
 
-	select {
-	case <-w.ready:
-		// Lock was released; retry acquiring (there may be multiple waiters).
-		if hasActivity {
-			reg.WaitEventEnd(procNum)
-		}
-		if ctx.Err() != nil {
+	for {
+		select {
+		case <-w.ready:
+			// Lock was released; retry acquiring (there may be multiple waiters).
+			if hasActivity {
+				reg.WaitEventEnd(procNum)
+			}
+			m.mu.Lock()
+			delete(m.waitingOn, sess)
+			m.mu.Unlock()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return m.acquire(ctx, key, sess, xactScoped, shared, twoArg, deadlockTimeout)
+
+		case <-deadlockTimer:
+			// deadlock_timeout elapsed: check once whether this wait closes a
+			// cycle (CheckDeadLock). If not, keep waiting without re-checking.
+			deadlockTimer = nil
+			m.mu.Lock()
+			detail, deadlocked := m.deadlockCycleLocked(sess)
+			if deadlocked {
+				m.removeWaiterLocked(key, w)
+				delete(m.waitingOn, sess)
+			}
+			m.mu.Unlock()
+			if deadlocked {
+				if hasActivity {
+					reg.WaitEventEnd(procNum)
+				}
+				return &ExecError{Code: "40P01", Message: "deadlock detected",
+					Detail: detail, Hint: "See server log for query details."}
+			}
+
+		case <-ctx.Done():
+			if hasActivity {
+				reg.WaitEventEnd(procNum)
+			}
+			// Cancelled before we got the lock — remove our waiter entry.
+			m.mu.Lock()
+			m.removeWaiterLocked(key, w)
+			delete(m.waitingOn, sess)
+			m.mu.Unlock()
 			return ctx.Err()
 		}
-		return m.acquire(ctx, key, sess, xactScoped, shared, twoArg)
-
-	case <-ctx.Done():
-		if hasActivity {
-			reg.WaitEventEnd(procNum)
-		}
-		// Cancelled before we got the lock — remove our waiter entry.
-		m.mu.Lock()
-		list := m.waiters[key]
-		for i, ww := range list {
-			if ww == w {
-				m.waiters[key] = append(list[:i], list[i+1:]...)
-				break
-			}
-		}
-		m.mu.Unlock()
-		return ctx.Err()
 	}
+}
+
+func (m *advisoryManager) removeWaiterLocked(key advisoryKey, w *advisoryWaiter) {
+	list := m.waiters[key]
+	for i, ww := range list {
+		if ww == w {
+			m.waiters[key] = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(m.waiters[key]) == 0 {
+		delete(m.waiters, key)
+	}
+}
+
+// deadlockCycleLocked follows the wait-for edges from sess -- the holder of
+// the lock sess waits for, then the lock that holder waits for, and so on --
+// and reports whether the chain returns to sess (deadlock.c DeadLockCheck,
+// restricted to advisory locks). On a deadlock it returns DeadLockReport's
+// DETAIL: one "Process %d waits for %s on %s; blocked by process %d." line
+// per edge, starting at sess.
+func (m *advisoryManager) deadlockCycleLocked(sess uintptr) (string, bool) {
+	var lines []string
+	cur := sess
+	seen := map[uintptr]bool{}
+	for !seen[cur] {
+		seen[cur] = true
+		wait, ok := m.waitingOn[cur]
+		if !ok {
+			return "", false
+		}
+		hold, held := m.held[wait.key]
+		if !held || hold.owner == 0 || hold.owner == cur {
+			return "", false
+		}
+		subid := 1
+		if wait.twoArg {
+			subid = 2
+		}
+		mode := "ExclusiveLock"
+		if wait.shared {
+			mode = "ShareLock"
+		}
+		lines = append(lines, fmt.Sprintf("Process %s waits for %s on advisory lock [%d,%d,%d,%d]; blocked by process %s.",
+			advisorySessionPID(cur), mode, catalog.PostgresDBOid, wait.key.hi, wait.key.lo, subid, advisorySessionPID(hold.owner)))
+		if hold.owner == sess {
+			return strings.Join(lines, "\n"), true
+		}
+		cur = hold.owner
+	}
+	// A cycle that does not include sess: someone else's deadlock, which
+	// that waiter's own check reports.
+	return "", false
 }
 
 // tryAcquire is a non-blocking attempt to acquire the lock.

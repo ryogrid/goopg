@@ -24,12 +24,12 @@ func TestAdvisoryPgLockRowsListWaiters(t *testing.T) {
 	hs, ws := advisoryPointerID(holder), advisoryPointerID(waiter)
 
 	key := bigintToKey(1)
-	if err := m.acquire(context.Background(), key, hs, false, false, false); err != nil {
+	if err := m.acquire(context.Background(), key, hs, false, false, false, 0); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- m.acquire(ctx, key, ws, false, true, false) }()
+	go func() { done <- m.acquire(ctx, key, ws, false, true, false, 0) }()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		m.mu.Lock()

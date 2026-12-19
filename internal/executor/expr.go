@@ -19461,7 +19461,12 @@ func evalAdvisoryLock(x *optimizer.FuncCall, slot SlotView, ctx *Context, tryOnl
 	if qctx == nil {
 		qctx = context.Background()
 	}
-	if err := globalAdvisoryMgr.acquire(qctx, key, sess, xactScoped, shared, twoArg); err != nil {
+	if err := globalAdvisoryMgr.acquire(qctx, key, sess, xactScoped, shared, twoArg, ctx.deadlockTimeout()); err != nil {
+		// deadlock_timeout found a cycle: 40P01, as ProcSleep reports it.
+		// M0095-0004i11.
+		if ee, ok := err.(*ExecError); ok {
+			return Datum{}, ee
+		}
 		// Context cancelled (step timed out or runner aborted).
 		return NullDatum, nil
 	}

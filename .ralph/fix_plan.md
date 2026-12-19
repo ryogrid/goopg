@@ -2733,7 +2733,10 @@ assert s.count(old)==1
   Parent: M0095-0004i
   - Proof: pgbench 001 sets PGOPTIONS to `-c default_transaction_isolation=repeatable\ read` before \"concurrent update with retrying\" \(3 assertions: retried 1, retries 1, the 40001 stderr\)\. goopg splits on the space and keeps the backslash: SHOW default\_transaction\_isolation reads `read committed`, and `-c application_name=a\ b` gives `a\` \(probe 2026\-12\-19\)\. The plain REPEATABLE READ conflict itself already raises 40001\.
   - Scope: internal/postmaster/server\.go startup\-options splitter = postmaster\.c pg\_split\_opts: split on unescaped whitespace, a backslash takes the next character literally\.
-- [ ] **M0095-0004i11 — deadlock detection for advisory locks** \(filed 2026\-12\-19 by M0095\-0004i9\)
+- [x] **M0095-0004i11 — deadlock detection for advisory locks** \(filed 2026\-12\-19 by M0095\-0004i9; done 2026\-12\-19\)
+  Movement: yes — tap pgbench 001 456/459 \(prove killed by timeout in the deadlock case\) → 466/469 \(prove completes; only 457\-459 fail, i12\); TestAdvisoryDeadlockDetected
+  - Done: advisoryManager records each waiting session's key \(waitingOn\); after deadlock\_timeout a waiter follows waiter → holder → that holder's wait, and if the chain returns to it, leaves the queue and fails with 40P01, DeadLockReport's DETAIL lines and HINT\.
+  - Checked: the isolation specs that use advisory locks and run in the suite still pass \(temp\-schema\-cleanup, insert\-conflict\-do\-nothing, nowait\-4, tuplelock\-update, plpgsql\-toast, multiple\-cic, lock\-committed\-keyupdate, lock\-committed\-update\)\.
   Kind: impl
   Parent: M0095-0004i
   - Proof: pgbench 001 \"deadlock with retrying\" makes two clients wait on each other's advisory locks \(0 and 2\); PG raises 40P01 \"deadlock detected\" in one after deadlock\_timeout and pgbench retries it\. goopg waits forever: two psql sessions crossing pg\_advisory\_lock\(1\)/\(2\) were both still blocked after 8 s \(probe 2026\-12\-19\), and prove times out\.
@@ -20913,6 +20916,12 @@ completion path.
   Origin: M0095\-0004i9
   - Proof: internal/executor/advisory\.go acquire makes any session wait while another session holds the key, whatever the modes; PG's ShareLock advisory locks \(pg\_advisory\_lock\_shared, pg\_advisory\_xact\_lock\_shared, pg\_try\_advisory\_lock\_shared\) are held by many sessions at once and conflict only with ExclusiveLock\. The hold also records one owner, so pg\_locks cannot list several shared holders\. Found by code reading\.
   - Scope: hold per \(key, session, mode\) with lock\.c conflict rules for ShareLock/ExclusiveLock, wake order, and one pg\_locks row per holder\.
+- [ ] **M0150-0103 — a cancelled or timed\-out advisory lock wait returns NULL instead of raising** \(filed 2026\-12\-19 by M0095\-0004i11; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004i11
+  - Proof: internal/executor/expr\.go evalAdvisoryLock turns a context error from the blocking acquire into a NULL result \(\"step timed out or runner aborted\"\)\. PG's ProcSleep raises 57014 \(\"canceling statement due to user request\" / \"… due to statement timeout\" / \"… due to lock timeout\"\), so `SELECT pg_advisory_lock(1)` under statement\_timeout or lock\_timeout, or a pg\_cancel\_backend, must error, not return a row\. Found by code reading\.
+  - Scope: map the context error with lockWaitCancelError \(and honour lock\_timeout in the advisory wait\); check the isolation runner's step cancellation still works\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
