@@ -2503,7 +2503,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			s.showUsage(usage, "PARSE MESSAGE STATISTICS", sess, connTx)
 		case libpq.MsgBind:
 			usage := startStatementUsage(sess)
-			em := s.handleBindFrame(extended, f.Payload)
+			em := s.handleBindFrame(extended, f.Payload, sess)
 			if em != nil {
 				failExplicitBlock(connTx) // M0132-S5, see MsgParse above
 				if err := s.writeExtendedMessageError(w, em); err != nil {

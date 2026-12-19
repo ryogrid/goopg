@@ -433,3 +433,17 @@ sends to the server\.
 - Residual \(ledgered\): json operators that de\-escape strings \(\-\>\>, json\_out paths\) do not raise the surrogate
   errors; there is no stack\-depth error for deep nesting \(max\_stack\_depth\); a runtime cast of a column value
   still reports an error position\.
+
+## 0004i4c — extended\-protocol duration lines with DETAIL Parameters \(done 2026\-12\-19\)
+
+- PG's exec\_parse\_message, exec\_bind\_message and exec\_execute\_message each call check\_log\_duration\. With
+  log\_min\_duration\_statement met, they log "duration: %\.3f ms  parse|bind|execute <stmt>\[/portal\]: query"\. Bind and
+  Execute add errdetail\_params' "DETAIL:  Parameters: $1 = '…', …", built with log\_parameter\_max\_length, and none
+  at 0\. goopg logged only an slog "duration" record per Execute\.
+- Server\.logExtendedDuration \(server\_log\.go\) writes those lines in elog stderr format to Config\.ServerLog\. The
+  handlers time themselves and log on success: handleParseFrame \(no parameters\), handleBindFrame \(now takes the
+  session\) and handleExecuteFrame\. buildParamLogString is shared with the portal\-parameter CONTEXT\.
+- serverLogPrefix factors out the log\_line\_prefix expansion that logStatementError used\.
+- Residual \(ledgered\): log\_duration and log\_statement are not routed through this path; the old slog duration
+  record is still written too; an Execute that suspends on a row limit is not distinguished \("execute fetch
+  from"\)\.

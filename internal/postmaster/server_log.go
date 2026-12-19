@@ -1,6 +1,7 @@
 package postmaster
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,21 +61,8 @@ func (s *Server) logStatementError(code errcodes.Code, msg, detail, hint, errCtx
 	if (s.cfg.ServerLog == nil && s.cfg.LogRecords == nil) || !s.serverLogLevelOutput("log_min_messages", "error") {
 		return
 	}
-	var lc activity.LogContext
-	if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok && reg != nil {
-		lc, _ = reg.LogContext(procNum)
-	}
-	now := time.Now()
-	f := logLineFields{Time: now, User: lc.User, Database: lc.Database, AppName: lc.AppName}
-	if pid, err := strconv.ParseUint(lc.PID, 10, 32); err == nil {
-		f.PID = uint32(pid)
-	}
-	prefix := ""
-	if s.cfg.Registry != nil {
-		if v, ok := s.cfg.Registry.Get("log_line_prefix"); ok && v.Value != "" {
-			prefix = formatLogLinePrefix(v.Value, f)
-		}
-	}
+	lc, f, prefix := s.serverLogPrefix()
+	now := f.Time
 	printStmt := lc.Query != "" && s.serverLogLevelOutput("log_min_error_statement", "error")
 	verbosity := "default"
 	if s.cfg.Registry != nil {
@@ -172,6 +160,15 @@ func portalParamsContext(portalName string, params []boundParam, maxLen int) str
 	if maxLen == 0 || len(params) == 0 {
 		return ""
 	}
+	if portalName != "" {
+		return "portal \"" + portalName + "\" with parameters: " + buildParamLogString(params, maxLen)
+	}
+	return "unnamed portal with parameters: " + buildParamLogString(params, maxLen)
+}
+
+// buildParamLogString is params.c BuildParamLogString over goopg's text bind
+// values: "$1 = 'v', $2 = NULL", each value quoted and clipped to maxLen bytes.
+func buildParamLogString(params []boundParam, maxLen int) string {
 	var b strings.Builder
 	for i, p := range params {
 		if i > 0 {
@@ -184,10 +181,7 @@ func portalParamsContext(portalName string, params []boundParam, maxLen int) str
 		}
 		b.WriteString(quotedParamValue(p.Text, maxLen))
 	}
-	if portalName != "" {
-		return "portal \"" + portalName + "\" with parameters: " + b.String()
-	}
-	return "unnamed portal with parameters: " + b.String()
+	return b.String()
 }
 
 // quotedParamValue is appendStringInfoStringQuoted: the value in single
@@ -226,4 +220,69 @@ func sessionIntGUC(sess *misc.SessionRegistry, name string, def int) int {
 		return def
 	}
 	return n
+}
+
+// serverLogPrefix returns the calling backend's LogContext, its
+// log_line_prefix fields at the current time, and the expanded prefix.
+func (s *Server) serverLogPrefix() (activity.LogContext, logLineFields, string) {
+	var lc activity.LogContext
+	if reg, procNum, ok := activity.LookupCurrentGoroutine(); ok && reg != nil {
+		lc, _ = reg.LogContext(procNum)
+	}
+	f := logLineFields{Time: time.Now(), User: lc.User, Database: lc.Database, AppName: lc.AppName}
+	if pid, err := strconv.ParseUint(lc.PID, 10, 32); err == nil {
+		f.PID = uint32(pid)
+	}
+	prefix := ""
+	if s.cfg.Registry != nil {
+		if v, ok := s.cfg.Registry.Get("log_line_prefix"); ok && v.Value != "" {
+			prefix = formatLogLinePrefix(v.Value, f)
+		}
+	}
+	return lc, f, prefix
+}
+
+// logExtendedDuration is check_log_duration's statement line for one
+// extended-protocol message (postgres.c exec_parse_message /
+// exec_bind_message / exec_execute_message), written in elog's stderr
+// format when the message took at least log_min_duration_statement:
+//
+//	<prefix>LOG:  duration: 0.123 ms  bind <unnamed>: select $1
+//	<prefix>DETAIL:  Parameters: $1 = '42'
+//
+// phase is "parse", "bind" or "execute"; the statement name is "<unnamed>"
+// when empty and the portal name follows a "/" when set. Bind and Execute
+// add errdetail_params' DETAIL line, built with log_parameter_max_length (0
+// leaves it out). M0095-0004i4c.
+func (s *Server) logExtendedDuration(start time.Time, phase, stmtName, portalName, query string, params []boundParam, withParams bool, sess *misc.SessionRegistry) {
+	if s.cfg.ServerLog == nil {
+		return
+	}
+	threshold := sessionLogMinDurationStatement(sess)
+	if threshold < 0 {
+		return
+	}
+	elapsedMs := float64(time.Since(start)) / float64(time.Millisecond)
+	if !exceedsLogMinDuration(elapsedMs, threshold) {
+		return
+	}
+	_, _, prefix := s.serverLogPrefix()
+	name := stmtName
+	if name == "" {
+		name = "<unnamed>"
+	}
+	slash := ""
+	if portalName != "" {
+		slash = "/"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%sLOG:  duration: %.3f ms  %s %s%s%s: %s\n", prefix, elapsedMs, phase, name, slash, portalName, query)
+	if withParams && len(params) > 0 {
+		if maxLen := sessionIntGUC(sess, "log_parameter_max_length", -1); maxLen != 0 {
+			fmt.Fprintf(&b, "%sDETAIL:  Parameters: %s\n", prefix, buildParamLogString(params, maxLen))
+		}
+	}
+	serverLogMu.Lock()
+	_, _ = s.cfg.ServerLog.Write([]byte(b.String()))
+	serverLogMu.Unlock()
 }

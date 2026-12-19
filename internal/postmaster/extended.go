@@ -1,6 +1,7 @@
 package postmaster
 
 import (
+	"time"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -125,7 +126,8 @@ func (s *Server) writeExtendedMessageError(w *libpq.FrameWriter, em *extendedMes
 	return w.WriteErrorResponse(fields)
 }
 
-func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *misc.SessionRegistry) *extendedMessageError {
+func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *misc.SessionRegistry) (em *extendedMessageError) {
+	start := time.Now()
 	pr := payloadReader{buf: payload}
 	name, err := pr.readCString()
 	if err != nil {
@@ -156,6 +158,12 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 	if em := s.analyzeAtParse(query, sess, state.DBName); em != nil {
 		return em
 	}
+	// exec_parse_message's check_log_duration line. M0095-0004i4c.
+	defer func() {
+		if em == nil {
+			s.logExtendedDuration(start, "parse", name, "", query, nil, false, sess)
+		}
+	}()
 	stmt := &preparedStatement{Name: name, Query: query, ParamCount: inferParamCount(query)}
 	state.statements[name] = stmt
 	if name == "" {
@@ -219,7 +227,8 @@ func (s *Server) analyzeAtParse(query string, sess *misc.SessionRegistry, dbName
 	return nil
 }
 
-func (s *Server) handleBindFrame(state *extendedState, payload []byte) *extendedMessageError {
+func (s *Server) handleBindFrame(state *extendedState, payload []byte, sess *misc.SessionRegistry) *extendedMessageError {
+	start := time.Now()
 	pr := payloadReader{buf: payload}
 	portalName, err := pr.readCString()
 	if err != nil {
@@ -329,6 +338,9 @@ func (s *Server) handleBindFrame(state *extendedState, payload []byte) *extended
 		Statement: stmt,
 		Params:    params,
 	}
+	// exec_bind_message's check_log_duration line with errdetail_params.
+	// M0095-0004i4c.
+	s.logExtendedDuration(start, "bind", statementName, portalName, stmt.Query, params, true, sess)
 	return nil
 }
 
@@ -399,6 +411,7 @@ func (s *Server) handleDescribeFrame(state *extendedState, payload []byte, w *li
 }
 
 func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, payload []byte, w *libpq.FrameWriter, sess *misc.SessionRegistry, connTx *connTxState) (em *extendedMessageError, werr error) {
+	start := time.Now()
 	pr := payloadReader{buf: payload}
 	portalName, err := pr.readCString()
 	if err != nil {
@@ -413,6 +426,15 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 	}
 
 	portal, ok := state.portals[portalName]
+	if ok {
+		// exec_execute_message's check_log_duration line with
+		// errdetail_params, for a statement that completed. M0095-0004i4c.
+		defer func() {
+			if em == nil && werr == nil && portal.Statement != nil {
+				s.logExtendedDuration(start, "execute", portal.Statement.Name, portalName, portal.Statement.Query, portal.Params, true, sess)
+			}
+		}()
+	}
 	if !ok {
 		return &extendedMessageError{
 			Code:    errcodes.InvalidCursorName,

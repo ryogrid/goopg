@@ -2664,7 +2664,8 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004i4
   - Proof: two of the \.pl's assertions expect "CONTEXT:  JSON data, line 1: \{ invalid\.\.\." followed by the portal\-parameter line for `'{ invalid '::jsonb`\.
   - Scope: jsonfuncs\.c / jsonapi report\_json\_context: the errcontext with the line number and the input up to the error token, truncated to 30 bytes with "\.\.\." as PG does; set ExecError\.Context on json/jsonb input errors\.
-- [ ] **M0095-0004i4c — statement/duration logging with "DETAIL:  Parameters: …"** \(filed 2026\-12\-19 by M0095\-0004i4\)
+- [x] **M0095-0004i4c — statement/duration logging with "DETAIL:  Parameters: …"** \(filed 2026\-12\-19 by M0095\-0004i4; done 2026\-12\-19\)
+  Movement: yes — tap pgbench 001 parameter\-report assertions 0/2 → 2/2 \(probe: "DETAIL:  Parameters: $1 = '\{ invalid ', $2 = '''Valame Dios\!'' …'''" in full, and "'\{ inval\.\.\.', $2 = '''Valame\.\.\.'" at 7\); TestLogExtendedDuration
   Kind: impl
   Parent: M0095-0004i4
   - Proof: with log\_min\_duration\_statement = 0 the \.pl expects "DETAIL:  Parameters: $1 = '\{ invalid ', $2 = …" in the server log, in full at log\_parameter\_max\_length = \-1 and clipped \("'\{ inval\.\.\.', $2 = '''Valame\.\.\.'"\) at 7 \(2 assertions\)\.
