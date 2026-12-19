@@ -535,3 +535,13 @@ sends to the server\.
   identities \(unit tests\) still report 0\.
 - Result: the serialization retry case runs to completion; its remaining assertions need i10 \(PGOPTIONS escapes\),
   and the deadlock case needs advisory deadlock detection \(i11\)\.
+
+## 0004i10 — startup options split as pg\_split\_opts \(done 2026\-12\-19\)
+
+- pgbench 001 sets PGOPTIONS to `-c default_transaction_isolation=repeatable\ read`\. postinit\.c pg\_split\_opts
+  splits the startup \"options\" string on unescaped whitespace, and a backslash adds the next character literally\.
+  goopg split on every space and kept the backslash, so the value became `repeatable\` and was dropped\.
+- parsePGOptions now uses splitPGOpts, then reads the GUC switches as process\_postgres\_switches does: `-c
+  name=value` \(attached or two words\) and `--name=value`, with ParseLongOption's '\-' → '\_' in the name\.
+- Remaining: the other postgres switches \(\-B, \-d, \-e, \-F, …\) are still ignored; and the case still needs
+  default\_transaction\_isolation to take effect \(i12\)\.

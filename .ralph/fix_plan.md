@@ -2725,7 +2725,10 @@ assert s.count(old)==1
   Parent: M0095-0004i
   - Proof: pgbench 001 \"concurrent update with retrying\" \(and the deadlock case after it\): the first client's DO block loops on `SELECT COUNT(*) … FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint = 1::bigint) AND NOT granted` until the second client waits on pg\_advisory\_lock\(1\)\. goopg lists only the granted row \(with pid 0\), so the loop never ends and prove times out after 454 assertions \(probe 2026\-12\-19: the waiter shows wait\_event Lock/advisory in pg\_stat\_activity, but pg\_locks has no granted = f row\)\.
   - Scope: lockfuncs\.c pg\_lock\_status: one row per holder and per waiter of an advisory lock, with pid, mode and granted from the lock manager's wait queue\. Then re\-run the serialization and deadlock retry cases, which may show further gaps \(\"could not serialize access due to concurrent update\" on the retried UPDATE, deadlock detection\)\.
-- [ ] **M0095-0004i10 — startup options: backslash\-escaped spaces in `-c name=value` \(pg\_split\_opts\)** \(filed 2026\-12\-19 by M0095\-0004i9\)
+- [x] **M0095-0004i10 — startup options: backslash\-escaped spaces in `-c name=value` \(pg\_split\_opts\)** \(filed 2026\-12\-19 by M0095\-0004i9; done 2026\-12\-19\)
+  Movement: none — tap pgbench 001 457\-459 still fail \(blocked on i12\); probe: PGOPTIONS `-c default_transaction_isolation=repeatable\ read` now gives SHOW default\_transaction\_isolation = repeatable read \(was read committed\), `-c application_name=a\ b` gives `a b`, `--work-mem=3MB` gives 3MB; TestParsePGOptionsSplitOpts
+  - Done: parsePGOptions splits with splitPGOpts \(pg\_split\_opts: unescaped whitespace separates, a backslash adds the next character\) and reads `-c name=value` and `--name=value` with ParseLongOption's '\-' → '\_'\.
+  - Found: tap 457\-459 still fail — BEGIN ignores default\_transaction\_isolation entirely, even after SET \(i12\)\.
   Kind: impl
   Parent: M0095-0004i
   - Proof: pgbench 001 sets PGOPTIONS to `-c default_transaction_isolation=repeatable\ read` before \"concurrent update with retrying\" \(3 assertions: retried 1, retries 1, the 40001 stderr\)\. goopg splits on the space and keeps the backslash: SHOW default\_transaction\_isolation reads `read committed`, and `-c application_name=a\ b` gives `a\` \(probe 2026\-12\-19\)\. The plain REPEATABLE READ conflict itself already raises 40001\.
@@ -2735,6 +2738,11 @@ assert s.count(old)==1
   Parent: M0095-0004i
   - Proof: pgbench 001 \"deadlock with retrying\" makes two clients wait on each other's advisory locks \(0 and 2\); PG raises 40P01 \"deadlock detected\" in one after deadlock\_timeout and pgbench retries it\. goopg waits forever: two psql sessions crossing pg\_advisory\_lock\(1\)/\(2\) were both still blocked after 8 s \(probe 2026\-12\-19\), and prove times out\.
   - Scope: deadlock\.c DeadLockCheck over advisory\-lock waits \(and their interaction with goopg's other lock waits\): after deadlock\_timeout a waiter checks the wait\-for graph and fails with 40P01 and PG's DETAIL lines\.
+- [ ] **M0095-0004i12 — transactions start at default\_transaction\_isolation** \(filed 2026\-12\-19 by M0095\-0004i10\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: pgbench 001 \"concurrent update with retrying\" \(tap 457\-459\) runs at default\_transaction\_isolation = repeatable read from PGOPTIONS\. goopg: `SET default_transaction_isolation = 'repeatable read'; BEGIN; SHOW transaction_isolation` reads `read committed`, so the second UPDATE succeeds instead of failing with 40001 \(probe 2026\-12\-19; the GUC appears only in the registry files\)\. With an explicit BEGIN ISOLATION LEVEL REPEATABLE READ the 40001 is already raised\.
+  - Scope: xact\.c StartTransaction sets XactIsoLevel = DefaultXactIsoLevel \(and XactReadOnly / XactDeferrable from their defaults\) for every transaction, explicit or implicit; BEGIN / SET TRANSACTION override it\. Check both the simple and extended protocol paths\.
 - [ ] **M0095-0004j — faithful re-port of pgbench/t/002\_pgbench\_no\_server.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004

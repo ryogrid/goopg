@@ -1841,34 +1841,78 @@ func isSuperuserRoleName(roleName string) bool {
 }
 
 // parsePGOptions parses a PGOPTIONS-style command-line options string (the
-// startup packet's "options" key) into GUC name=value pairs, covering the
-// `-c name=value` form (attached, `-cname=value`, or split across two
-// whitespace-separated tokens) that PGOPTIONS/libpq's `options=` connstring
-// parameter and every real client actually emit. Unlike PostgreSQL's own
-// pg_split_opts (postmaster.c), this does not support shell-style quoting —
-// no goopg caller needs it, since values containing spaces would require
-// quoting the whole PGOPTIONS string anyway.
+// startup packet's "options" key) into GUC name=value pairs. The string is
+// split as postinit.c pg_split_opts does (whitespace separates options, a
+// backslash makes the next character literal, so `-c x=a\ b` sets "a b"),
+// then the GUC switches are read as process_postgres_switches does: `-c
+// name=value` (attached or as two words) and `--name=value`, with ParseLongOption
+// turning '-' into '_' in the name. M0095-0004i10.
 func parsePGOptions(opts string) map[string]string {
 	result := map[string]string{}
-	fields := strings.Fields(opts)
+	fields := splitPGOpts(opts)
+	set := func(arg string) {
+		eq := strings.IndexByte(arg, '=')
+		if eq <= 0 {
+			return
+		}
+		result[strings.ReplaceAll(arg[:eq], "-", "_")] = arg[eq+1:]
+	}
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
-		if !strings.HasPrefix(f, "-c") {
-			continue
-		}
-		rest := f[len("-c"):]
-		if rest == "" {
-			if i+1 >= len(fields) {
-				continue
+		switch {
+		case strings.HasPrefix(f, "--"):
+			set(f[len("--"):])
+		case strings.HasPrefix(f, "-c"):
+			rest := f[len("-c"):]
+			if rest == "" {
+				if i+1 >= len(fields) {
+					continue
+				}
+				i++
+				rest = fields[i]
 			}
-			i++
-			rest = fields[i]
-		}
-		if eq := strings.IndexByte(rest, '='); eq > 0 {
-			result[rest[:eq]] = rest[eq+1:]
+			set(rest)
 		}
 	}
 	return result
+}
+
+// splitPGOpts is postinit.c pg_split_opts: options are separated by unescaped
+// whitespace, and a backslash adds the following character literally.
+func splitPGOpts(opts string) []string {
+	var out []string
+	var b strings.Builder
+	i := 0
+	for i < len(opts) {
+		for i < len(opts) && isPGOptSpace(opts[i]) {
+			i++
+		}
+		if i >= len(opts) {
+			break
+		}
+		b.Reset()
+		escaped := false
+		for i < len(opts) {
+			c := opts[i]
+			if isPGOptSpace(c) && !escaped {
+				break
+			}
+			if !escaped && c == '\\' {
+				escaped = true
+			} else {
+				escaped = false
+				b.WriteByte(c)
+			}
+			i++
+		}
+		out = append(out, b.String())
+	}
+	return out
+}
+
+// isPGOptSpace is C isspace for the bytes pg_split_opts sees.
+func isPGOptSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
 }
 
 func isReplicationStartupParam(v string) (isRepl bool, ok bool) {
