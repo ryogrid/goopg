@@ -2625,6 +2625,40 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   - Missing upstream sections: -i variants, partitions, foreign keys; builtin scripts with stats checks; custom scripts \(\\set functions, \\gset/\\aset, \\if, pipeline, \\sleep\); prepared/extended protocol; serialization/deadlock retries; log/aggregation files; the error table; -T/--rate/latency limit\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - 2026\-12\-19 \(diagnostic\): the upstream \.pl itself was run with `prove` against goopg, with a tool directory first on PATH \(the pg\_ctl copy, plus `postgres`/`initdb` as goopg\) and the two Cluster\.pm settings goopg lacks temporarily registered \(M0150\-0098\)\. Result: 412/469 \(PG 18\.3 itself: 469/469\)\. The Go transcription will drive the same pgbench commands, so the 57 failures are proven blockers\. They group as children i1–i6, plus a cascade:
+    - i1 concurrent OID generation; i2 \+ i3 make `pgbench -i` \(scale 1, partitions, \-\-init\-steps\) fail, so the builtin tpcb\-like/simple\-update/select\-only runs and the server\-side filler checks fail behind them \(no pgbench\_branches, "empty range given to random"\); i4 parameter logging; i5 pipeline implicit transaction; i6 the deleted\-prepared\-statement message\.
+    - Throttling, logs and the serialization/deadlock retry runs \(status 2\) still need a re\-run after i2/i3 to tell cascade from defect\.
+    - Option for the port itself: a TestPort that runs the upstream \.pl through prove would be exact by construction, and the same harness fits j–r\. It needs M0150\-0098 and perl IPC::Run on the test host\. The decision is open; the default stays a Go transcription\.
+- [ ] **M0095-0004i1 — types created in pg\_temp are session\-local** \(filed 2026\-12\-19 by M0095\-0004i\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: 001\_pgbench\_with\_server\.pl "concurrent OID generation" runs `CREATE TYPE pg_temp.e AS ENUM (…1000 labels); DROP TYPE pg_temp.e;` from 5 clients; goopg fails 4 of them with `type "e" already exists` \(3 assertions\)\.
+  - Scope: pg\_temp in a type name resolves to the session's own temporary namespace \(namespace\.c LookupCreationNamespace / RangeVarAdjustRelationPersistence for types\), so each session's pg\_temp\.e is a separate type, dropped at session end\.
+- [ ] **M0095-0004i2 — CREATE UNLOGGED TABLE … PARTITION OF** \(filed 2026\-12\-19 by M0095\-0004i\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: `pgbench -i --unlogged-tables --partitions=2 …` creates `create unlogged table pgbench_accounts_1 partition of pgbench_accounts …`; goopg raises "partitioned tables cannot be unlogged" \(internal/executor/operators\_ddl\.go, partition\-of path\)\. PG refuses only an unlogged partitioned table \(tablecmds\.c DefineRelation, relkind RELKIND\_PARTITIONED\_TABLE\); a leaf partition may be unlogged\.
+  - Scope: allow UNLOGGED on a leaf partition \(relpersistence u, with an init fork\); keep the error for PARTITION BY and for a partition that is itself partitioned\.
+- [ ] **M0095-0004i3 — array\_position / array\_positions** \(filed 2026\-12\-19 by M0095\-0004i\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: pgbench's partition probe \(pgbench\.c:5450\) runs `pg_catalog.array_position(pg_catalog.current_schemas(true), n.nspname)`; goopg answers "function pg\_catalog\.array\_position does not exist" for every form \(probe 2026\-12\-19\)\.
+  - Scope: arrayfuncs\.c array\_position, array\_position\_start and array\_positions over anycompatiblearray / anycompatible: NULL\-safe comparison with IS NOT DISTINCT FROM semantics, a 1\-based result in the array's lower\-bound coordinates, and the multidimensional\-array error\.
+- [ ] **M0095-0004i4 — log\_parameter\_max\_length\(\_on\_error\) and the CONTEXT lines with bind parameters** \(filed 2026\-12\-19 by M0095\-0004i\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: the \.pl's server\-parameter\-logging block sets log\_parameter\_max\_length and log\_parameter\_max\_length\_on\_error \(goopg: "unrecognized configuration parameter" on reload\) and expects lines such as "CONTEXT:  unnamed portal with parameters: $1 = '1', $2 = NULL" and "CONTEXT:  unnamed portal parameter $2 = '1a'" in the server log \(6 assertions\)\.
+  - Scope: register both GUCs; BuildParamLogString's truncation; the portal\-parameter CONTEXT on ERROR \(on\_error\) and on statement logging; the bind\-time "unnamed portal parameter $n = …" context for a typinput failure\. Builds on M0095\-0004h2's server log\.
+- [ ] **M0095-0004i5 — extended\-protocol pipeline: one implicit transaction block until Sync** \(filed 2026\-12\-19 by M0095\-0004i\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: the \.pl's pipeline block expects no "SET LOCAL can only be used in transaction blocks" warning for the second command of a pipeline, an error for REINDEX CONCURRENTLY and for VACUUM inside a pipeline's implicit transaction block, and LOCK TABLE to succeed there \(4 assertions\)\. goopg commits each Execute on its own \(memory: extended protocol is auto\-commit\-per\-statement\)\.
+  - Scope: postgres\.c start\_xact\_command / finish\_xact\_command for extended messages: statements between Syncs share one implicit transaction, IsInTransactionBlock / PreventInTransactionBlock see it, and the first statement's SET LOCAL still warns\.
+- [ ] **M0095-0004i6 — executing a prepared statement that no longer exists** \(filed 2026\-12\-19 by M0095\-0004i\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: "pgbench script error: sql syntax error" expects stderr /prepared statement .\* does not exist/; goopg reports a different message \(1 assertion\)\.
+  - Scope: find what goopg returns when a Bind names a statement that is not prepared, and return PG's 26000 `prepared statement "%s" does not exist` \(postgres\.c exec\_bind\_message / FetchPreparedStatement\)\.
 - [ ] **M0095-0004j — faithful re-port of pgbench/t/002\_pgbench\_no\_server.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
@@ -20765,6 +20799,12 @@ filed and implemented as that suite task's child. Ledger-only parking is not a
 completion path.
 
   - 2026\-11\-25 \(blocked\): 027's "regression tests pass" assertion runs pg\_regress parallel\_schedule against the primary, so it needs M0148 regress parity, per this entry. It also loads pg\_stat\_statements through shared\_preload\_libraries \(compute\_query\_id = regress, pg\_stat\_statements.max\) and checks its contents. The replication part — the standby replays everything the regress workload writes, and pg\_dumpall / pg\_dump \-\-schema pg\_catalog of primary and standby are identical — is filed as M0149\-0074a.
+- [ ] **M0150-0098 — restart\_after\_crash and log\_replication\_commands are unknown parameters** \(filed 2026\-12\-19 by M0095\-0004i; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004i
+  - PostgreSQL::Test::Cluster's init writes `restart_after_crash = off` and `log_replication_commands = on` into every node's postgresql\.conf, and goopg refuses to start \("unknown parameter"\)\. No upstream TAP \.pl can therefore run against goopg as\-is \(found while running 001\_pgbench\_with\_server\.pl through prove\)\.
+  - Resume: register both with guc\_tables\.c contexts and defaults \(restart\_after\_crash bool on, SIGHUP; log\_replication\_commands bool off, SUSET\), plus sample\-file entries; log\_replication\_commands then logs walsender commands \("received replication command: …"\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
