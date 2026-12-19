@@ -610,3 +610,16 @@ sends to the server\.
   catalog is written\. A dotted custom name is a placeholder and passes, as upstream\.
 - Result: prove of initdb/t/001\_initdb\.pl passes 44/44 \(with\_icu=no\)\.
 - Remaining: on failure goopg leaves the data directory; PG removes what it created unless \-\-no\-clean \(ledger\)\.
+
+## 0004k — initdb 001 faithful port \(done 2026\-12\-20\)
+
+- TestPort\_Initdb001 builds goopg into a temp bin directory with `initdb` and `postgres` symlinks and puts it
+  first on PATH, ahead of the PG 18\.3 tools, so the \.pl's `initdb` runs goopg's initdb personality while
+  pg\_controldata and pg\_checksums are PostgreSQL's\. Commands are looked up on the child's PATH and get the
+  full path as argv\[0\], as IPC::Run does\.
+- tap\_utils\_harness\_test\.go mirrors the PostgreSQL::Test::Utils helpers \(command\_ok, command\_fails,
+  command\_fails\_like, command\_like, program\_help\_ok, program\_version\_ok, program\_options\_handling\_ok,
+  check\_mode\_recursive, check\_pg\_config\) with the same assertion counts and names, and Utils\.pm's
+  environment scrub \(LANGUAGE and the PG\* variables removed\), for the remaining ports\.
+- with\_icu follows the build under test: goopg is a no\-ICU build, so the 44\-assertion branch runs; the ICU
+  branch is M0150\-0105\.

@@ -2763,7 +2763,10 @@ assert s.count(old)==1
   - Missing upstream sections: ~28 option errors, help, version, builtin list, ~20 script parse errors — all pure client-binary cases\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
-- [ ] **M0095-0004k — faithful re-port of initdb/t/001\_initdb.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004k — faithful re-port of initdb/t/001\_initdb.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-20\)
+  Movement: yes — tap initdb 001 1/1 \(stub: c\.Init\(\) and 7 paths\) → 44/44 \(faithful port, two ungated runs; prove of the upstream \.pl 44/44\)
+  - Done: TestPort\_Initdb001 \(internal/testport/initdb\_001\_test\.go\) replaces the stub: goopg built into a temp bin dir with initdb/postgres symlinks, first on PATH ahead of the PG 18\.3 tools; tap\_utils\_harness\_test\.go mirrors the PostgreSQL::Test::Utils helpers \(command\_ok/fails/fails\_like/like, program\_\*\_ok, check\_mode\_recursive, check\_pg\_config\) with Utils\.pm's environment scrub, for reuse by l–r\.
+  - with\_icu: the build system sets it from the build under test; goopg has no ICU \(\"ICU is not supported in this build\"\), so the port runs the with\_icu=no branch \(44\); with\_icu=yes selects the 57\-assertion ICU branch, which fails 9 today \(M0150\-0105\)\.
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Initdb001 \(internal/testport/tap\_port\_test.go\)\. Audit: STUB — ~1 of ~42 \(c.Init\(\) and 7 paths exist\)\.
@@ -20939,6 +20942,18 @@ completion path.
   Origin: M0095\-0004i11
   - Proof: internal/executor/expr\.go evalAdvisoryLock turns a context error from the blocking acquire into a NULL result \(\"step timed out or runner aborted\"\)\. PG's ProcSleep raises 57014 \(\"canceling statement due to user request\" / \"… due to statement timeout\" / \"… due to lock timeout\"\), so `SELECT pg_advisory_lock(1)` under statement\_timeout or lock\_timeout, or a pg\_cancel\_backend, must error, not return a row\. Found by code reading\.
   - Scope: map the context error with lockWaitCancelError \(and honour lock\_timeout in the advisory wait\); check the isolation runner's step cancellation still works\.
+- [ ] **M0150-0104 — initdb: an unrecognized option is reported as \"no data directory specified\"** \(filed 2026\-12\-20 by M0095\-0004k; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004k
+  - Proof: `initdb --not-a-valid-option`: PG prints `initdb: unrecognized option '--not-a-valid-option'` and the hint `Try \"initdb --help\" for more information.`; goopg's initdb personality prints `initdb: error: no data directory specified` with the PGDATA hint\. initdb 001's program\_options\_handling\_ok only checks that stderr is non\-empty, so the port passes\.
+  - Scope: cmd/goopg/initdb\_personality\.go: reject an option initdb's getopt\_long table does not know before the data\-directory check, with getopt's message and initdb's hint\.
+- [ ] **M0150-0105 — ICU locale provider \(goopg behaves as a \-\-without\-icu build\)** \(filed 2026\-12\-20 by M0095\-0004k; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004k
+  - Proof: prove of initdb/t/001\_initdb\.pl with with\_icu=yes \(the PG 18\.3 oracle is built with ICU\): 48/57\. goopg answers `ICU is not supported in this build` for `--locale-provider icu --icu-locale en`, and its ICU validation messages say `goopg init:` where PG says `initdb: error:` \(tests 26–38\)\.
+  - Scope: decide whether goopg provides ICU collations \(pg\_locale\_icu\.c, initdb's ICU checks, CREATE COLLATION \.\.\. provider icu\); until then goopg is a no\-ICU build and the TAP ports run with with\_icu=no\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

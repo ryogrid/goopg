@@ -9,19 +9,6 @@ import (
 	"github.com/goopg/goopg/internal/testutil/cluster"
 )
 
-func TestPort_Initdb001(t *testing.T) {
-	// upstream: postgres/src/bin/initdb/t/001_initdb.pl
-	c := newCluster(t, "initdb001")
-	if err := c.Init(); err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range []string{"PG_VERSION", "postgresql.conf", "pg_hba.conf", "base", "global", "pg_wal", "pg_xact"} {
-		if _, err := os.Stat(filepath.Join(c.DataDir(), p)); err != nil {
-			t.Fatalf("missing %s: %v", p, err)
-		}
-	}
-}
-
 func TestPort_PgCtl002Status(t *testing.T) {
 	// upstream: postgres/src/bin/pg_ctl/t/002_status.pl
 	c := newCluster(t, "pgctl002")
