@@ -85,8 +85,9 @@ func TestPort_PgWaldump001BasicServerTier(t *testing.T) {
 	}
 
 	// Reduced heap/btree workload (see the design doc). The upstream .pl sends
-	// the whole workload as ONE psql -c batch, with the abort block in the
-	// middle. goopg's simple-query dispatch uses one transaction per Query
+	// the whole workload as ONE safe_psql script, with the abort block in the
+	// middle. (The split below predates sending it on stdin, where each
+	// statement is already its own message; it is kept as harmless.) goopg's simple-query dispatch uses one transaction per Query
 	// message (not per statement), so a single `…; START TRANSACTION; INSERT;
 	// ROLLBACK; …` message would roll the pre-BEGIN statements back with the
 	// block — deviating from PG's per-statement autocommit. We split into three
@@ -113,10 +114,15 @@ VACUUM;
 CHECKPOINT;
 UPDATE t1 SET b = 'updated' WHERE a = 2;
 `
+	// safe_psql feeds the SQL on psql's stdin (with ON_ERROR_STOP), so each
+	// statement is its own Query message; a `-c` batch is one implicit
+	// transaction block, where VACUUM is refused (PreventInTransactionBlock)
+	// by PG and goopg alike.
 	for _, batch := range []string{workloadPre, workloadAbort, workloadPost} {
 		res, err := util.RunCommand(util.CommandSpec{
 			Name:    psqlBin,
-			Args:    []string{"-h", host, "-p", port, "-U", "postgres", "-d", "postgres", "-c", batch},
+			Args:    []string{"-X", "-v", "ON_ERROR_STOP=1", "-h", host, "-p", port, "-U", "postgres", "-d", "postgres"},
+			Stdin:   batch,
 			Env:     psqlEnv,
 			Timeout: 30e9,
 		})

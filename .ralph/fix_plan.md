@@ -2295,6 +2295,13 @@ heuristic stays live.)
   - 2026\-12\-19 \(stale — load\-induced\): passes standalone at 1ded18141 \(155 s\)\. The nightly's testport stage \(02:25–04:35\) overlapped this loop's units gate and three TAP 032 runs; the timeout is a PG walsender's pg\_stat\_io wait on the PG\-primary pairing\. The earlier 001 nightly item \(20261211\) was a different subtest and assertion\.
   Movement: none — test\-only \(load\-induced nightly flake\)
 
+- [x] testport/TestPort\_PgWaldump001BasicServerTier — workload fails \"VACUUM cannot run inside a transaction block\" \(AI\-20261220\-013150\-001; repro: `go test \-v \-run '^TestPort\_PgWaldump001BasicServerTier$' \./internal/testport/`\)
+  Kind: test
+  Parent: none
+  - Filed 2026\-12\-20\. The port sends each workload batch with `psql \-c`, one multi\-statement Query message; since M0095\-0004i5a goopg applies PreventInTransactionBlock to VACUUM in that implicit block, as PG does\. Upstream 001\_basic\.pl uses safe\_psql, which feeds the SQL on psql's stdin so each statement is its own message\.
+  - 2026\-12\-20 \(done\): the workload now goes on psql's stdin with ON\_ERROR\_STOP=1, as safe\_psql does; 2 of 2 runs pass\. No engine change: PG refuses the `\-c` form too\.
+  Movement: none — test\-only \(port used `psql \-c` where upstream uses safe\_psql\)
+
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
 
