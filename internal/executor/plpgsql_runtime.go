@@ -4372,6 +4372,11 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 	// Pass 2: substitute bare variable names (skip string/quoted literals, skip qualified names).
 	var out strings.Builder
 	i = 0
+	// Every caller passes a whole statement, whose first word is its command
+	// keyword (`COMMENT ON ...`, `SELECT ...`), never a ColumnRef -- so it is
+	// never a variable reference even when a variable shares the name
+	// (plpgsql.sql unreserved_test declares `comment int`). M0095-0004i8.
+	firstWord := true
 	for i < len(s1) {
 		switch {
 		case s1[i] == '\'':
@@ -4409,6 +4414,18 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 			// Skip if preceded by '.' (qualified name) or followed by '.' or '['.
 			preceded := i > 0 && s1[i-1] == '.'
 			followed := j < len(s1) && (s1[j] == '.' || s1[j] == '[')
+			// A word followed by '(' is a function call or a keyword construct
+			// (`EXISTS (SELECT ...)`), never a ColumnRef, so PL/pgSQL's
+			// plpgsql_pre_column_ref hook never sees it and no variable is
+			// substituted -- even when a variable has the same name.
+			// M0095-0004i8.
+			if k := skipSQLSpace(s1, j); k < len(s1) && s1[k] == '(' {
+				followed = true
+			}
+			if firstWord {
+				firstWord = false
+				followed = true
+			}
 			varName := s1[i:j]
 			// Qualified record-field reference: `r.field` where `r` is a
 			// record/composite PL/pgSQL variable. Substitute the whole
@@ -4625,4 +4642,13 @@ func updateCompositeField(current Datum, fieldIdx, nFields int, newVal Datum) Da
 		parts[fieldIdx] = newVal.Format()
 	}
 	return NewStringDatum("(" + strings.Join(parts, ",") + ")")
+}
+
+// skipSQLSpace returns the index of the first non-whitespace byte of s at or
+// after i.
+func skipSQLSpace(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\f') {
+		i++
+	}
+	return i
 }

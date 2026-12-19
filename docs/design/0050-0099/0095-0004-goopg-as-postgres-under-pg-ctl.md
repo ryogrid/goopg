@@ -505,3 +505,21 @@ sends to the server\.
   TestConstraintIndexTablespaceSurvivesRestart\)\.
 - Result: regress tablespace 164→108; the four pgbench initialization assertions no longer stop at the ALTER\.
 - Remaining: the CREATE TABLE forms and EXCLUDE \(M0150\-0101\)\.
+
+## 0004i8 — keyword\-named PL/pgSQL variables \(done 2026\-12\-19\)
+
+- pgbench 001's retry scripts declare `exists boolean` and use it next to the EXISTS sublink:
+  `SELECT EXISTS (SELECT * FROM t) INTO STRICT exists; IF NOT exists THEN …`\.
+- Declarations: pl\_gram\.y decl\_varname accepts any word that pl\_reserved\_kwlist\.h does not reserve\. goopg's SQL
+  lexer marks SQL keywords as keyword tokens and leaves some PL/pgSQL\-reserved words \(STRICT, LOOP\) as identifiers,
+  so isPLVarNameToken checks the word against the reserved list for both kinds; a quoted name is always accepted\.
+- Statements: a keyword\-named variable followed by `=`, `:=` or `[` is an assignment and is checked before the
+  statement keywords, as pl\_scanner\.c does for unreserved keywords \(`return := return + 1`\)\. SELECT INTO and
+  EXECUTE INTO targets accept the same names\.
+- Substitution: goopg puts variable values into SQL text before parsing it; PG only resolves variables at
+  ColumnRef positions\. substitutePlpgsqlFrameVarsInSQL now leaves two non\-ColumnRef positions alone: a word
+  followed by `(` \(a function call, or a construct such as EXISTS \(…\)\) and the statement's first word \(its command
+  keyword, e\.g\. COMMENT ON\)\. Before this, `count(*)` with a variable named count, and `lower(lower)`, broke too\.
+- Result: regress plpgsql 1223→1202 \(unreserved\_test and a `(43,foo)` composite case\); the pgbench DO blocks run\.
+- Remaining: text substitution still differs from PG's ColumnRef hook in other positions \(see the ledger\); the
+  retry case waits on pg\_locks advisory waiters \(i9\)\.

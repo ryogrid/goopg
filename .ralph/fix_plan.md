@@ -2708,11 +2708,20 @@ assert s.count(old)==1
   Parent: M0095-0004i
   - Proof: `pgbench -i --index-tablespace=… ` \(the \.pl's "pgbench scale 1 initialization", 4 assertions\) runs `alter table pgbench_branches add primary key (bid) using index tablespace "regress_pgbench_tap_1_ts"`; goopg: syntax error at or near "using"\. The column form \(`a int primary key using index tablespace pg_default`\) fails the same way \(probe 2026\-12\-19\)\.
   - Scope: gram\.y OptConsTableSpace \(`USING INDEX TABLESPACE name`\) after the key column list / column constraint for PRIMARY KEY, UNIQUE and EXCLUDE, in CREATE TABLE and ALTER TABLE ADD CONSTRAINT; the constraint's index is created in that tablespace \(pg\_class\.reltablespace, 0 for the database default\)\. Read the parser playbook \(§12\) first; regenerate goldens\.
-- [ ] **M0095-0004i8 — PL/pgSQL variables named with unreserved keywords \(DECLARE exists boolean\)** \(filed 2026\-12\-19 by M0095\-0004i\)
+- [x] **M0095-0004i8 — PL/pgSQL variables named with unreserved keywords \(DECLARE exists boolean\)** \(filed 2026\-12\-19 by M0095\-0004i; done 2026\-12\-19\)
+  Movement: yes — regress plpgsql 1223→1202 \(HEAD vs new on the same one\-case list; the inventory re\-run read 1220→1214, plpgsql flaps\); tap pgbench 001 now passes 454 consecutive assertions through the init and incomplete\-block cases, and the retry scripts' DO blocks run; TestKeywordNamedVariables, TestPlpgsqlKeywordNamedVariable
+  - Done: decl\_varname takes any word outside pl\_reserved\_kwlist\.h \(quoted names always\); a keyword\-named variable followed by `=`, `:=` or `[` at statement start is an assignment \(pl\_scanner\.c lookahead\), also for RETURN; INTO / EXECUTE INTO targets accept such names\.
+  - Done: variable substitution skips a word followed by `(` \(function call or construct such as EXISTS \(…\), never a ColumnRef\) and the statement's first word \(COMMENT ON …\)\.
+  - Found: the serialization retry case then hangs — its DO block polls pg\_locks for the second client's ungranted advisory lock, which goopg never lists \(i9\)\.
   Kind: impl
   Parent: M0095-0004i
   - Proof: the \.pl's serialization and deadlock retry scripts \(10 assertions\) run a DO block declaring `exists boolean;`; goopg: "invalid PL/pgSQL DO body: plpgsql: syntax error … expected variable name in DECLARE section"\. PG accepts it: pl\_gram\.y decl\_varname takes any identifier or unreserved PL/pgSQL keyword, and EXISTS is not a PL/pgSQL keyword at all\.
   - Scope: the PL/pgSQL declaration parser accepts identifiers that are SQL keywords \(and PL/pgSQL unreserved keywords\) as variable names, and statements using them \(`exists := …`, `INTO STRICT exists`, `IF NOT exists`\) resolve to the variable\. Then re\-run the two retry cases: the serialization failure and deadlock retries may show further gaps\.
+- [ ] **M0095-0004i9 — pg\_locks lists waiting advisory locks \(granted = false\) and the holder's pid** \(filed 2026\-12\-19 by M0095\-0004i8\)
+  Kind: impl
+  Parent: M0095-0004i
+  - Proof: pgbench 001 \"concurrent update with retrying\" \(and the deadlock case after it\): the first client's DO block loops on `SELECT COUNT(*) … FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint = 1::bigint) AND NOT granted` until the second client waits on pg\_advisory\_lock\(1\)\. goopg lists only the granted row \(with pid 0\), so the loop never ends and prove times out after 454 assertions \(probe 2026\-12\-19: the waiter shows wait\_event Lock/advisory in pg\_stat\_activity, but pg\_locks has no granted = f row\)\.
+  - Scope: lockfuncs\.c pg\_lock\_status: one row per holder and per waiter of an advisory lock, with pid, mode and granted from the lock manager's wait queue\. Then re\-run the serialization and deadlock retry cases, which may show further gaps \(\"could not serialize access due to concurrent update\" on the retried UPDATE, deadlock detection\)\.
 - [ ] **M0095-0004j — faithful re-port of pgbench/t/002\_pgbench\_no\_server.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
