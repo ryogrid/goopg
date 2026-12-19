@@ -705,3 +705,15 @@ sends to the server\.
   skips pinned roles\.
 - The tablespace owner rows still go only to the pg\_shdepend heap for a PG standby \(sys\_pg\_shdepend\.go\); other
   dependent classes and ACL 'a' rows are not rendered \(deferral ledger\)\.
+
+## 0004m4 — CREATE DATABASE checks LC\_COLLATE / LC\_CTYPE \(done 2026\-12\-20\)
+
+- scripts/t/020\_createdb\.pl tests 34 and 37 pass a quoted injection attempt as \-\-lc\-collate / \-\-lc\-ctype and
+  expect createdb's \"invalid LC\_COLLATE locale name\" \(or the template\-incompatibility error\)\. goopg accepted any
+  name and only failed later with \"database already exists\"\.
+- checkCreateDatabaseLocale \(internal/postmaster/createdb\_locale\.go\) now follows dbcommands\.c createdb after the
+  strategy check: LOCALE sets both settings, LC\_COLLATE / LC\_CTYPE override it, an unset one is the template's;
+  each must pass check\_locale \(misc\.LocaleAvailable, the glibc setlocale answer\) or fails 42809 with the builtin /
+  ICU hint; check\_encoding\_locale\_matches compares a utf8 codeset with the database encoding; and from a template
+  other than template0 both must equal the template's \(\"C\", as every goopg pg\_database row says\)\.
+- The datcollate / datctype of the new database are still rendered as \"C\" \(deferral ledger\)\.

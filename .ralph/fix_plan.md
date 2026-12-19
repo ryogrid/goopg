@@ -2837,7 +2837,9 @@ assert s.count(old)==1
   Parent: M0095-0004m
   - Proof: \.pl test 28 renders pg\_shdepend rows with `pg_describe_object(classid, objid, objsubid)`; goopg: \"function pg\_describe\_object does not exist\" \(probe 2026\-12\-20\), although pg\_proc lists it\.
   - Done: describeObject \(internal/executor/describe\_object\.go\) = objectaddress\.c getObjectDescription for relations \(getRelationDescription's kind word, regclass\-style qualification, \"column … of …\"\), roles, policies, schemas and databases; NULL for anything else or a missing object\.
-- [ ] **M0095-0004m4 — CREATE DATABASE validates LC\_COLLATE / LC\_CTYPE names** \(filed 2026\-12\-20 by M0095\-0004m\)
+- [x] **M0095-0004m4 — CREATE DATABASE validates LC\_COLLATE / LC\_CTYPE names** \(filed 2026\-12\-20 by M0095\-0004m; done 2026\-12\-20\)
+  Movement: yes — tap scripts 020 \(prove of the upstream \.pl\) 48/52 → 50/52 \(tests 34, 37 pass; 44, 48 are m5\); TestCreateDatabaseLCNames
+  - Done: checkCreateDatabaseLocale runs createdb's check\_locale on LC\_COLLATE / LC\_CTYPE \(LOCALE sets both, the options override\) with the builtin / ICU hints, check\_encoding\_locale\_matches for a utf8 codeset, and the template collation / ctype compatibility against \"C\"\. A builtin LOCALE that is no libc locale \(PG\_UNICODE\_FAST\) now fails at LC\_COLLATE first, as in PG\.
   Kind: impl
   Parent: M0095-0004m
   - Proof: \.pl tests 34, 37: `createdb --lc-collate \"foo'; SELECT '1\"` must fail with `invalid LC_COLLATE locale name` \(or the template\-incompatibility error\); goopg's message differs \(prove of the upstream \.pl against goopg 2026\-12\-20\)\.

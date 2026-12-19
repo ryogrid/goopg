@@ -7,6 +7,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/errcodes"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // CREATE DATABASE locale options (gram.y createdb_opt_item, dbcommands.c
@@ -20,6 +21,8 @@ var (
 	createDatabaseBuiltinLocaleRe  = regexp.MustCompile(`(?i)\bbuiltin_locale\s*=?\s*(?:"([^"]*)"|'((?:[^']|'')*)'|([A-Za-z_][A-Za-z0-9_$.]*))`)
 	createDatabaseICULocaleRe      = regexp.MustCompile(`(?i)\bicu_locale\s*=?\s*(?:"([^"]*)"|'((?:[^']|'')*)'|([A-Za-z_][A-Za-z0-9_$.]*))`)
 	createDatabaseICURulesRe       = regexp.MustCompile(`(?i)\bicu_rules\s*=?\s*(?:"([^"]*)"|'((?:[^']|'')*)'|([A-Za-z_][A-Za-z0-9_$.]*))`)
+	createDatabaseLCCollateRe      = regexp.MustCompile(`(?i)\blc_collate\s*=?\s*(?:"([^"]*)"|'((?:[^']|'')*)'|([A-Za-z_][A-Za-z0-9_$.]*))`)
+	createDatabaseLCCtypeRe        = regexp.MustCompile(`(?i)\blc_ctype\s*=?\s*(?:"([^"]*)"|'((?:[^']|'')*)'|([A-Za-z_][A-Za-z0-9_$.]*))`)
 )
 
 // createDatabaseOptionRaw is createDatabaseOptionValue without the lower-case
@@ -109,6 +112,9 @@ var icuUnsupportedEncodings = map[string]bool{
 // resolved database encoding name. M0095-0004m2.
 func checkCreateDatabaseLocale(sql, templateName string, provider byte, encoding string) error {
 	const srcProvider = byte('c')
+	// Every goopg database's pg_database row carries datcollate = datctype =
+	// "C" (catalog.go pg_database rows), so that is the template's setting.
+	const srcCollate, srcCtype = "C", "C"
 	dblocale, haveLocale := createDatabaseOptionRaw(sql, createDatabaseLocaleRe)
 	_, haveBuiltin := createDatabaseOptionRaw(sql, createDatabaseBuiltinLocaleRe)
 	if v, ok := createDatabaseOptionRaw(sql, createDatabaseBuiltinLocaleRe); ok {
@@ -123,6 +129,29 @@ func checkCreateDatabaseLocale(sql, templateName string, provider byte, encoding
 		provider = srcProvider
 	}
 	// The template's libc database has no datlocale to inherit.
+
+	// LC_COLLATE / LC_CTYPE: LOCALE sets both, the explicit options override
+	// it, and an unset one is the template's. M0095-0004m4.
+	dbcollate, dbctype := srcCollate, srcCtype
+	if v, ok := createDatabaseOptionRaw(sql, createDatabaseLocaleRe); ok {
+		dbcollate, dbctype = v, v
+	}
+	if v, ok := createDatabaseOptionRaw(sql, createDatabaseLCCollateRe); ok {
+		dbcollate = v
+	}
+	if v, ok := createDatabaseOptionRaw(sql, createDatabaseLCCtypeRe); ok {
+		dbctype = v
+	}
+	var err error
+	if dbcollate, err = checkCreateDatabaseLCName("LC_COLLATE", dbcollate, provider); err != nil {
+		return err
+	}
+	if dbctype, err = checkCreateDatabaseLCName("LC_CTYPE", dbctype, provider); err != nil {
+		return err
+	}
+	if err := checkEncodingLocaleMatches(encoding, dbcollate, dbctype); err != nil {
+		return err
+	}
 
 	if provider != 'b' && haveBuiltin {
 		return &databaseDDLError{code: errcodes.InvalidObjectDefinition,
@@ -159,6 +188,18 @@ func checkCreateDatabaseLocale(sql, templateName string, provider byte, encoding
 		// icu_language_tag in a build without ICU.
 		return &databaseDDLError{code: errcodes.FeatureNotSupported,
 			msg: "ICU is not supported in this build"}
+	}
+	if templateName != "template0" && dbcollate != srcCollate {
+		return &databaseDDLError{code: errcodes.InvalidParameterValue,
+			msg: fmt.Sprintf("new collation (%s) is incompatible with the collation of the template database (%s)",
+				dbcollate, srcCollate),
+			hint: "Use the same collation as in the template database, or use template0 as template."}
+	}
+	if templateName != "template0" && dbctype != srcCtype {
+		return &databaseDDLError{code: errcodes.InvalidParameterValue,
+			msg: fmt.Sprintf("new LC_CTYPE (%s) is incompatible with the LC_CTYPE of the template database (%s)",
+				dbctype, srcCtype),
+			hint: "Use the same LC_CTYPE as in the template database, or use template0 as template."}
 	}
 	if templateName != "template0" && provider != srcProvider {
 		return &databaseDDLError{code: errcodes.InvalidParameterValue,
@@ -204,4 +245,63 @@ func databaseEncodingName(cat any, templateName string, encID int32) string {
 		}
 	}
 	return "UTF8"
+}
+
+// checkCreateDatabaseLCName is createdb's check_locale(LC_COLLATE|LC_CTYPE)
+// step: the name must be one setlocale accepts (misc.LocaleAvailable), else
+// 42809 "invalid <category> locale name", hinting at BUILTIN_LOCALE /
+// ICU_LOCALE for those providers. It returns setlocale's canonical spelling:
+// glibc reports "POSIX" as "C". M0095-0004m4.
+func checkCreateDatabaseLCName(category, name string, provider byte) (string, error) {
+	if !misc.LocaleAvailable(name) {
+		e := &databaseDDLError{code: errcodes.WrongObjectType,
+			msg: fmt.Sprintf("invalid %s locale name: %q", category, name)}
+		switch provider {
+		case 'b':
+			e.hint = "If the locale name is specific to the builtin provider, use BUILTIN_LOCALE."
+		case 'i':
+			e.hint = "If the locale name is specific to the ICU provider, use ICU_LOCALE."
+		}
+		return "", e
+	}
+	if name == "POSIX" {
+		return "C", nil
+	}
+	return name, nil
+}
+
+// localeEncoding is pg_get_encoding_from_locale for the codesets goopg can
+// name from a locale string: "" for C / POSIX (SQL_ASCII, always compatible)
+// and for a codeset it does not map; UTF8 for a utf8 codeset.
+func localeEncoding(locale string) string {
+	i := strings.IndexByte(locale, '.')
+	if i < 0 {
+		return ""
+	}
+	cs := locale[i+1:]
+	if j := strings.IndexByte(cs, '@'); j >= 0 {
+		cs = cs[:j]
+	}
+	cs = strings.ToLower(strings.NewReplacer("-", "", "_", "").Replace(cs))
+	if cs == "utf8" {
+		return "UTF8"
+	}
+	return ""
+}
+
+// checkEncodingLocaleMatches is dbcommands.c check_encoding_locale_matches:
+// a locale whose codeset implies an encoding must match the database's,
+// unless the database is SQL_ASCII (createdb runs as a superuser here).
+// LC_CTYPE is checked first, as PG does. M0095-0004m4.
+func checkEncodingLocaleMatches(encoding, collate, ctype string) error {
+	for _, c := range []struct{ setting, locale string }{{"LC_CTYPE", ctype}, {"LC_COLLATE", collate}} {
+		le := localeEncoding(c.locale)
+		if le == "" || strings.EqualFold(le, encoding) || strings.EqualFold(encoding, "SQL_ASCII") {
+			continue
+		}
+		return &databaseDDLError{code: errcodes.InvalidParameterValue,
+			msg:    fmt.Sprintf("encoding %q does not match locale %q", encoding, c.locale),
+			detail: fmt.Sprintf("The chosen %s setting requires encoding %q.", c.setting, le)}
+	}
+	return nil
 }
