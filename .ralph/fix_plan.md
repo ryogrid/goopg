@@ -2397,6 +2397,7 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Test harness: a server pg\_ctl starts from inside pg\_createsubscriber inherits its pipes; the runner sets cmd\.WaitDelay so the test does not wait on them\.
     - Next failure \(open child M0095\-0004b3\): check\_subscriber's `SELECT setting FROM pg_settings WHERE name IN (…)` returns no rows; pg\_createsubscriber then reads row 0 of an empty result, crashes before its exit cleanup, and leaves the server it started running\.
   - 2026\-12\-19 \(after M0095\-0004b3\): 39/44, all 44 reached\. Assertion 36 \(the real conversion run\) fails at `CREATE PUBLICATION "pub1" FOR ALL TABLES` — a syntax error in goopg; 37, 38, 41 and 44 follow from it\. Open child M0095\-0004b4\.
+  - 2026\-12\-19 \(after M0095\-0004b4\): 38/44; the publications are created; CREATE SUBSCRIPTION's subdbid is the wrong database, so pg\_createsubscriber cannot find the subscription it made\. Open child M0095\-0004b5\.
 - [x] **M0095-0004b1 — goopg runs as the `postgres` executable under real pg\_ctl** \(filed 2026\-12\-19 by M0095\-0004b\)
   Kind: impl
   Parent: M0095-0004b
@@ -2426,11 +2427,21 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Tests: TestPGSettingsBootValuesMatchPostgres \(every row's boot\_val/setting/reset\_val vs PG's boot\_val\), TestPGSettingsSessionValues, TestPGSettingsHidesNoShowAll, TestPGSettingsOwnerHeldBoot; catalog's sort check now case\-insensitive \(PG lists data\_sync\_retry before DateStyle\)\. Design: 0095\-0004 doc §0004b3\.
     - Not done \(ledger\): sourcefile/sourceline NULL, GUC\_SUPERUSER\_ONLY rows not hidden, pending\_restart always f, UPDATE pg\_settings unsupported\.
   Movement: yes — tap 040 27/44 → 39/44 \(all 44 reached\); regress misc\_functions 183→179, psql 238→232
-- [ ] **M0095-0004b4 — CREATE PUBLICATION accepts a quoted publication name** \(filed 2026\-12\-19 by M0095\-0004b3\)
+- [x] **M0095-0004b4 — CREATE PUBLICATION accepts a quoted publication name** \(filed 2026\-12\-19 by M0095\-0004b3\)
   Kind: impl
   Parent: M0095-0004b
   - Proof: pg\_createsubscriber's create\_publication runs `CREATE PUBLICATION "pub1" FOR ALL TABLES` \(it quotes every name with PQescapeIdentifier\); goopg answers `syntax error at or near "expected publication name after CREATE PUBLICATION (got pub1)"` and the conversion run \(TestPort\_PgCreatesubscriber040Wire assertion 36\) stops; 37, 38, 41 and 44 depend on it\.
   - Scope: PG's grammar takes a ColId \(quoted or not\) for the publication name in CREATE/ALTER/DROP PUBLICATION; find goopg's hand parser that emits that message and accept a quoted identifier there and in its siblings \(ALTER/DROP PUBLICATION, CREATE SUBSCRIPTION … PUBLICATION list\)\. Read the goyacc playbook first if the change lands in grammar/\.
+  - 2026\-12\-19 \(done\): internal/parser/ddl\.go parsePubSubName takes gram\.y's ColId \(identifier, quoted identifier with its case kept, non\-reserved keyword\) for the name in CREATE PUBLICATION, CREATE SUBSCRIPTION, its PUBLICATION list, ALTER SUBSCRIPTION … SET/ADD/DROP PUBLICATION and ALTER PUBLICATION/SUBSCRIPTION name; TABLES IN SCHEMA also takes a quoted schema\. DROP PUBLICATION was already the goyacc ColId rule\. No grammar/ change\.
+    - Test: TestParsePubSubQuotedNames\.
+    - The conversion run now creates both publications and reaches CREATE SUBSCRIPTION; next failure filed as M0095\-0004b5\.
+  Movement: none — tap 040 39/44 → 38/44 \(the run gets one step further; 38 now passes, 42/43 now check data the unfinished conversion did not deliver\)
+- [ ] **M0095-0004b5 — CREATE SUBSCRIPTION records the session's database in subdbid** \(filed 2026\-12\-19 by M0095\-0004b4\)
+  Kind: impl
+  Parent: M0095-0004b
+  - Proof: pg\_createsubscriber's create\_subscription then runs `SELECT s.oid FROM pg_catalog.pg_subscription s INNER JOIN pg_catalog.pg_database d ON (s.subdbid = d.oid) WHERE s.subname = … AND d.datname = …` and fails "could not obtain subscription OID: got 0 rows, expected 1 row" \(TestPort\_PgCreatesubscriber040Wire assertion 36; 37, 41\-44 follow\)\.
+  - Repro \(goopg, 2026\-12\-19\): in database `we"ird\ db` \(pg\_database oid 16385\), CREATE SUBSCRIPTION … WITH \(create\_slot = false, enabled = false, …\) succeeds but pg\_subscription shows subdbid = 5 \(postgres\)\. PG stores MyDatabaseId \(subscriptioncmds\.c CreateSubscription\)\.
+  - Resume: internal/executor/operators\_ddl\.go execCreateSubscription \(which dbOid reaches PubSub\.CreateSubscriptionAsOwner\) and sys\_pg\_subscription\.go \(subdbid = sub\.DBOid\) against catalog databaseDisplayOID — the internal namespace oid vs the SQL\-visible pg\_database\.oid; check the pg\_subscription heap row and the apply worker's database too\.
 
 - [ ] **M0095-0004c — faithful re-port of psql/t/001\_basic.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl

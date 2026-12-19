@@ -1,4 +1,4 @@
-# 0095\-0004b1/b2/b3 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
+# 0095\-0004b1/b2/b3/b4 — goopg as the `postgres` executable under pg\_ctl, and Unix\-domain sockets
 
 Status: done \(2026\-12\-19\)\.
 
@@ -84,8 +84,12 @@ Fixed while transcribing \(each one a step the script cannot pass without\):
 - Harness: a server pg\_ctl starts from inside the tool inherits the tool's stdout/stderr, so the runner sets
   `cmd.WaitDelay`\.
 
-Next blocker \(M0095\-0004b4\): `CREATE PUBLICATION "pub1" FOR ALL TABLES` is a syntax error in goopg — the publication
-name may not be a quoted identifier\. With 0004b3 the script reaches all 44 assertions and passes 39\.
+M0095\-0004b4 \(done\): publication and subscription names were bare identifiers only in the hand parser, so
+`CREATE PUBLICATION "pub1"` \(pg\_createsubscriber quotes every name\) was a syntax error\. `parsePubSubName` now takes
+gram\.y's ColId in CREATE PUBLICATION, CREATE/ALTER SUBSCRIPTION and their publication lists\.
+
+Next blocker \(M0095\-0004b5\): CREATE SUBSCRIPTION records subdbid 5 \(postgres\) whatever database it runs in, so
+pg\_createsubscriber's lookup of the subscription it just created, joined to pg\_database by datname, finds no row\.
 
 ## 0004b3 — pg\_settings from the GUC registry \(done 2026\-12\-19\)
 

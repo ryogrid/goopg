@@ -2434,11 +2434,11 @@ func (p *parser) parseCreateForeignTableTail(pos int) (Stmt, error) {
 // See docs/design/0008-0003-publication-subscription-ddl.md.
 func (p *parser) parseCreatePublicationTail(pos int) (Stmt, error) {
 	stmt := &CreatePublicationStmt{pos: pos}
-	if p.cur().Kind != TokenIdent {
-		return nil, p.errAtCur("expected publication name after CREATE PUBLICATION")
+	name, err := p.parsePubSubName("expected publication name after CREATE PUBLICATION")
+	if err != nil {
+		return nil, err
 	}
-	stmt.Name = p.cur().Value
-	p.advance()
+	stmt.Name = name
 	if p.acceptKeyword(KwFor) {
 		if p.acceptKeyword(KwAll) {
 			if !p.acceptKeyword(KwTables) {
@@ -2566,6 +2566,22 @@ func (p *parser) expectPubTablesInSchema() error {
 	return nil
 }
 
+// parsePubSubName parses a publication or subscription name — gram.y's
+// `name: ColId` in CREATE/ALTER PUBLICATION, CREATE/ALTER SUBSCRIPTION and
+// their PUBLICATION name_list: an identifier, a quoted identifier (case and
+// spelling kept; pg_createsubscriber quotes every name it sends) or a
+// non-reserved keyword. msg is the error for anything else.
+func (p *parser) parsePubSubName(msg string) (string, error) {
+	t := p.cur()
+	switch {
+	case t.Kind == TokenIdent, t.Kind == TokenQuotedIdent,
+		t.Kind == TokenKeyword && IsColNameKeyword(t.Keyword):
+		p.advance()
+		return identText(t), nil
+	}
+	return "", p.errAtCur(msg)
+}
+
 // parsePubSchemaName parses a `TABLES IN SCHEMA` item's ColId or
 // CURRENT_SCHEMA (returned as PubCurrentSchema).
 func (p *parser) parsePubSchemaName() (string, error) {
@@ -2574,7 +2590,7 @@ func (p *parser) parsePubSchemaName() (string, error) {
 		p.advance()
 		return PubCurrentSchema, nil
 	}
-	if t.Kind != TokenIdent && !(t.Kind == TokenKeyword && IsColNameKeyword(t.Keyword)) {
+	if t.Kind != TokenIdent && t.Kind != TokenQuotedIdent && !(t.Kind == TokenKeyword && IsColNameKeyword(t.Keyword)) {
 		return "", p.errAtCur("expected schema name after TABLES IN SCHEMA")
 	}
 	p.advance()
@@ -2587,11 +2603,11 @@ func (p *parser) parsePubSchemaName() (string, error) {
 //	[WITH (option = value [, ...])]`.
 func (p *parser) parseCreateSubscriptionTail(pos int) (Stmt, error) {
 	stmt := &CreateSubscriptionStmt{pos: pos}
-	if p.cur().Kind != TokenIdent {
-		return nil, p.errAtCur("expected subscription name after CREATE SUBSCRIPTION")
+	name, err := p.parsePubSubName("expected subscription name after CREATE SUBSCRIPTION")
+	if err != nil {
+		return nil, err
 	}
-	stmt.Name = p.cur().Value
-	p.advance()
+	stmt.Name = name
 	if _, err := p.expectKeyword(KwConnection); err != nil {
 		return nil, err
 	}
@@ -2603,17 +2619,17 @@ func (p *parser) parseCreateSubscriptionTail(pos int) (Stmt, error) {
 	if _, err := p.expectKeyword(KwPublication); err != nil {
 		return nil, err
 	}
-	if p.cur().Kind != TokenIdent {
-		return nil, p.errAtCur("expected publication name after PUBLICATION")
+	pub, err := p.parsePubSubName("expected publication name after PUBLICATION")
+	if err != nil {
+		return nil, err
 	}
-	stmt.Publications = append(stmt.Publications, p.cur().Value)
-	p.advance()
+	stmt.Publications = append(stmt.Publications, pub)
 	for p.acceptSymbol(",") {
-		if p.cur().Kind != TokenIdent {
-			return nil, p.errAtCur("expected publication name after ','")
+		pub, err := p.parsePubSubName("expected publication name after ','")
+		if err != nil {
+			return nil, err
 		}
-		stmt.Publications = append(stmt.Publications, p.cur().Value)
-		p.advance()
+		stmt.Publications = append(stmt.Publications, pub)
 	}
 	if p.acceptKeyword(KwWith) {
 		opts, err := p.parsePubSubWithList(false)
@@ -2632,11 +2648,11 @@ func (p *parser) parseCreateSubscriptionTail(pos int) (Stmt, error) {
 func (p *parser) parseAlterSubscriptionPubsTail(pos int, name, action string) (Stmt, error) {
 	stmt := &AlterSubscriptionPublicationsStmt{pos: pos, Name: name, Action: action}
 	for {
-		if p.cur().Kind != TokenIdent {
-			return nil, p.errAtCur("expected publication name")
+		pub, err := p.parsePubSubName("expected publication name")
+		if err != nil {
+			return nil, err
 		}
-		stmt.Publications = append(stmt.Publications, p.cur().Value)
-		p.advance()
+		stmt.Publications = append(stmt.Publications, pub)
 		if !p.acceptSymbol(",") {
 			break
 		}
@@ -8935,11 +8951,10 @@ func (p *parser) parseAlter() (Stmt, error) {
 		if !p.acceptKeyword(pubSubKind) {
 			continue
 		}
-		if p.cur().Kind != TokenIdent {
-			return nil, p.errAtCur("expected " + string(pubSubKind) + " name")
+		name, err := p.parsePubSubName("expected " + string(pubSubKind) + " name")
+		if err != nil {
+			return nil, err
 		}
-		name := p.cur().Value
-		p.advance()
 		// ALTER { PUBLICATION | SUBSCRIPTION } name RENAME TO newname.
 		// M0149-0043b, M0149-0080e.
 		if p.acceptIdentKeyword("rename") {
