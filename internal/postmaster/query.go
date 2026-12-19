@@ -689,16 +689,18 @@ func (s *Server) writeQueryError(w *libpq.FrameWriter, code errcodes.Code, msg s
 		{Code: libpq.FieldRoutine, Value: "postmaster.handleQuery"},
 	}
 	fields = append(fields, extra...)
-	var detail, hint string
+	var detail, hint, errCtx string
 	for _, f := range extra {
 		switch f.Code {
 		case libpq.FieldDetail:
 			detail = f.Value
 		case libpq.FieldHint:
 			hint = f.Value
+		case libpq.FieldWhere:
+			errCtx = f.Value
 		}
 	}
-	s.logStatementError(code, msg, detail, hint)
+	s.logStatementError(code, msg, detail, hint, errCtx)
 	if err := w.WriteErrorResponse(fields); err != nil {
 		return err
 	}

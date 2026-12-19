@@ -2652,6 +2652,32 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
   Parent: M0095-0004i
   - Proof: the \.pl's server\-parameter\-logging block sets log\_parameter\_max\_length and log\_parameter\_max\_length\_on\_error \(goopg: "unrecognized configuration parameter" on reload\) and expects lines such as "CONTEXT:  unnamed portal with parameters: $1 = '1', $2 = NULL" and "CONTEXT:  unnamed portal parameter $2 = '1a'" in the server log \(6 assertions\)\.
   - Scope: register both GUCs; BuildParamLogString's truncation; the portal\-parameter CONTEXT on ERROR \(on\_error\) and on statement logging; the bind\-time "unnamed portal parameter $n = …" context for a typinput failure\. Builds on M0095\-0004h2's server log\.
+
+  - 2026\-12\-19 \(split\): the block needs four separate mechanisms, filed as i4a–i4d\. The two GUCs plus the Execute\-time portal CONTEXT \(i4a\) are done\.
+- [x] **M0095-0004i4a — log\_parameter\_max\_length\(\_on\_error\) GUCs and the Execute\-time "unnamed portal with parameters" CONTEXT** \(filed 2026\-12\-19 by M0095\-0004i4; done 2026\-12\-19\)
+  Kind: impl
+  Parent: M0095-0004i4
+  Movement: yes — tap pgbench 001 portal\-CONTEXT assertions 0/2 → 2/2 \(probe: pgbench \-M prepared division by zero shows "CONTEXT:  unnamed portal with parameters: $1 = '1', $2 = NULL" on stderr and in the server log\); TestPortalParamsContext
+- [ ] **M0095-0004i4b — the JSON parser's error CONTEXT \("JSON data, line 1: \{ invalid\.\.\."\)** \(filed 2026\-12\-19 by M0095\-0004i4\)
+  Kind: impl
+  Parent: M0095-0004i4
+  - Proof: two of the \.pl's assertions expect "CONTEXT:  JSON data, line 1: \{ invalid\.\.\." followed by the portal\-parameter line for `'{ invalid '::jsonb`\.
+  - Scope: jsonfuncs\.c / jsonapi report\_json\_context: the errcontext with the line number and the input up to the error token, truncated to 30 bytes with "\.\.\." as PG does; set ExecError\.Context on json/jsonb input errors\.
+- [ ] **M0095-0004i4c — statement/duration logging with "DETAIL:  Parameters: …"** \(filed 2026\-12\-19 by M0095\-0004i4\)
+  Kind: impl
+  Parent: M0095-0004i4
+  - Proof: with log\_min\_duration\_statement = 0 the \.pl expects "DETAIL:  Parameters: $1 = '\{ invalid ', $2 = …" in the server log, in full at log\_parameter\_max\_length = \-1 and clipped \("'\{ inval\.\.\.', $2 = '''Valame\.\.\.'"\) at 7 \(2 assertions\)\.
+  - Scope: postgres\.c exec\_execute\_message's check\_log\_statement / check\_log\_duration: "LOG:  duration: %s ms  execute %s: %s" with errdetail\_params \(BuildParamLogString at log\_parameter\_max\_length\), written to the server log in elog format through the h2 emitter instead of slog\.
+- [ ] **M0095-0004i4d — Bind converts parameters with typinput \(bind\_param\_error\_callback\)** \(filed 2026\-12\-19 by M0095\-0004i4\)
+  Kind: impl
+  Parent: M0095-0004i4
+  - Proof: `select :value1::smallint, :value2::smallint` with '1a' expects "ERROR:  invalid input syntax for type smallint: \"1a\"" at Bind with "CONTEXT:  unnamed portal parameter $2 = '1a'"\. goopg keeps Bind parameters as raw text and fails later at Execute, with the portal\-with\-parameters context instead\.
+  - Scope: infer parameter types at Parse \(the executor already has inferParamTypesFromStmt\), send them in ParameterDescription, run each type's input function at Bind, and attach the per\-parameter context \(value quoted and clipped by log\_parameter\_max\_length\_on\_error\)\.'''
+s=s[:j]+add+s[j:]
+open(p,'w').write(s)
+p='docs/design/README.md'; s=open(p).read()
+old='0004i3: array\_position / array\_positions |'
+assert s.count(old)==1
 - [ ] **M0095-0004i5 — extended\-protocol pipeline: one implicit transaction block until Sync** \(filed 2026\-12\-19 by M0095\-0004i\)
   Kind: impl
   Parent: M0095-0004i

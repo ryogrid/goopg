@@ -1750,6 +1750,19 @@ func BuildDefaultRegistry() *Registry {
 		Context:     ContextSuset,
 		Scope:       ScopeSession | ScopeTransaction,
 	}))
+	// log_parameter_max_length / log_parameter_max_length_on_error
+	// (guc_tables.c, GUC_UNIT_BYTE, -1 = log in full): how much of each bind
+	// parameter statement logging and error CONTEXT show. M0095-0004i4a.
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_parameter_max_length", Type: TypeInt, Unit: UnitBytes, BootVal: "-1",
+		MinVal: -1, MaxVal: 2147483647 / 2,
+		Context: ContextSuset, Scope: ScopeSession | ScopeTransaction,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_parameter_max_length_on_error", Type: TypeInt, Unit: UnitBytes, BootVal: "0",
+		MinVal: -1, MaxVal: 2147483647 / 2,
+		Context: ContextUserset, Scope: ScopeSession | ScopeTransaction,
+	}))
 	// log_min_error_statement (guc_tables.c, PGC_SUSET, default error):
 	// a failed statement at or above this level is logged with its
 	// STATEMENT line. M0095-0004h2.

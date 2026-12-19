@@ -1127,7 +1127,9 @@ func newExtendedQueryError(err error) *extendedQueryError {
 			Code:     execErrCode(err),
 			Message:  execErrMsg(err),
 			Detail:   ee.Detail,
+			Hint:     ee.Hint,
 			Position: pos,
+			Context:  ee.Context,
 		}
 	}
 	return &extendedQueryError{Code: execErrCode(err), Message: execErrMsg(err)}

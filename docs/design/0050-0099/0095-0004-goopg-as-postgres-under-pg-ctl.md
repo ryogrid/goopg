@@ -401,3 +401,18 @@ sends to the server\.
 - Result: regress arrays 747 → 680 mismatch lines; all 21 array\_position queries match\.
 - Residual \(ledgered\): elements are compared as text, or numerically for integer/numeric targets, rather than
   through the element type's equality operator\.
+
+## 0004i4a — log\_parameter\_max\_length GUCs and the portal\-parameter CONTEXT \(done 2026\-12\-19\)
+
+- log\_parameter\_max\_length \(SUSET, default \-1\) and log\_parameter\_max\_length\_on\_error \(USERSET, default 0\)
+  are registered with guc\_tables\.c ranges and byte units\.
+- An Execute error on a portal with bind parameters gets params\.c ParamsErrorCallback's outermost CONTEXT line,
+  "unnamed portal with parameters: $1 = '…', $2 = NULL" or `portal "p" with parameters: …`, when the session's
+  log\_parameter\_max\_length\_on\_error is not 0\. portalParamsContext builds it like BuildParamLogString, and
+  quotedParamValue is appendStringInfoStringQuoted: quotes doubled, value clipped to N bytes at a character
+  boundary with "\.\.\."\.
+- extendedQueryError / extendedMessageError now carry Context: the executor's ExecError\.Context, plus Hint, which
+  newExtendedQueryError used to drop\. It is sent as the W field and logged by logStatementError as a CONTEXT line
+  \(later lines tab\-indented, as append\_with\_tabs does\)\.
+- Remaining i4 children: the JSON parser's context \(i4b\), DETAIL Parameters on statement/duration logging \(i4c\),
+  and Bind\-time typinput with the per\-parameter context \(i4d\)\.

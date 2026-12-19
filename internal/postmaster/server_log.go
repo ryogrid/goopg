@@ -5,10 +5,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/postmaster/syslogger"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/errcodes"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // serverLogMu serialises server-log writes so one message's lines stay
@@ -48,12 +50,13 @@ func (s *Server) serverLogLevelOutput(name, level string) bool {
 //	<log_line_prefix>ERROR:  <message>     (verbose: "ERROR:  <sqlstate>: <message>")
 //	<log_line_prefix>DETAIL:  <detail>     (unless log_error_verbosity = terse)
 //	<log_line_prefix>HINT:  <hint>         (unless terse)
+//	<log_line_prefix>CONTEXT:  <context>   (unless terse)
 //	<log_line_prefix>STATEMENT:  <query>   (log_min_error_statement <= error)
 //
 // The backend's pid, user, database, application name and query come from
 // its pg_stat_activity slot (MyProcPort and debug_query_string in PG). The
 // thresholds are read from the server's settings, not the session's.
-func (s *Server) logStatementError(code errcodes.Code, msg, detail, hint string) {
+func (s *Server) logStatementError(code errcodes.Code, msg, detail, hint, errCtx string) {
 	if (s.cfg.ServerLog == nil && s.cfg.LogRecords == nil) || !s.serverLogLevelOutput("log_min_messages", "error") {
 		return
 	}
@@ -98,6 +101,10 @@ func (s *Server) logStatementError(code errcodes.Code, msg, detail, hint string)
 	}
 	if !terse && hint != "" {
 		line("HINT", hint)
+	}
+	if !terse && errCtx != "" {
+		// append_with_tabs: each further context line is indented by a tab.
+		line("CONTEXT", strings.ReplaceAll(errCtx, "\n", "\n\t"))
 	}
 	if printStmt {
 		line("STATEMENT", lc.Query)
@@ -155,4 +162,68 @@ func (s *Server) noteDebugQuery(q string) {
 		q = q[:1024] // the dispatch path's track_activity_query_size cut
 	}
 	reg.UpdateState(procNum, "", q)
+}
+
+// portalParamsContext is params.c ParamsErrorCallback's text for a portal's
+// bind parameters, built as BuildParamLogString does with maxLen
+// (log_parameter_max_length_on_error): "" when maxLen is 0 or there are no
+// parameters. M0095-0004i4a.
+func portalParamsContext(portalName string, params []boundParam, maxLen int) string {
+	if maxLen == 0 || len(params) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, p := range params {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString("$" + strconv.Itoa(i+1) + " = ")
+		if p.IsNull {
+			b.WriteString("NULL")
+			continue
+		}
+		b.WriteString(quotedParamValue(p.Text, maxLen))
+	}
+	if portalName != "" {
+		return "portal \"" + portalName + "\" with parameters: " + b.String()
+	}
+	return "unnamed portal with parameters: " + b.String()
+}
+
+// quotedParamValue is appendStringInfoStringQuoted: the value in single
+// quotes with each quote doubled, clipped to maxLen bytes at a character
+// boundary (pg_mbcliplen) with "..." before the closing quote when clipped.
+// A negative maxLen keeps the whole value.
+func quotedParamValue(v string, maxLen int) string {
+	ellipsis := false
+	if maxLen >= 0 && maxLen < len(v) {
+		cut := maxLen
+		for cut > 0 && !utf8.RuneStart(v[cut]) {
+			cut--
+		}
+		v = v[:cut]
+		ellipsis = true
+	}
+	v = "'" + strings.ReplaceAll(v, "'", "''")
+	if ellipsis {
+		return v + "...'"
+	}
+	return v + "'"
+}
+
+// sessionIntGUC reads an integer setting from the session, falling back to
+// def when it is unset or not an integer.
+func sessionIntGUC(sess *misc.SessionRegistry, name string, def int) int {
+	if sess == nil {
+		return def
+	}
+	_, eff, ok := sess.Get(name)
+	if !ok {
+		return def
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(eff))
+	if err != nil {
+		return def
+	}
+	return n
 }

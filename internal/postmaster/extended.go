@@ -53,6 +53,9 @@ type extendedMessageError struct {
 	Hint     string // errhint text; "" = omit FieldHint
 	Routine  string
 	Position int // 1-based byte offset; 0 = omit FieldPosition
+	// Context is the CONTEXT (W) field: error-context lines, innermost
+	// first, one per line. M0095-0004i4a.
+	Context string
 }
 
 type extendedQueryResult struct {
@@ -79,6 +82,7 @@ type extendedQueryError struct {
 	Detail   string // errdetail text; "" = omit FieldDetail
 	Hint     string // errhint text; "" = omit FieldHint
 	Position int    // 1-based byte offset; 0 = omit FieldPosition
+	Context  string // CONTEXT (W) field text; "" = omit. M0095-0004i4a.
 }
 
 func newExtendedState() *extendedState {
@@ -114,7 +118,10 @@ func (s *Server) writeExtendedMessageError(w *libpq.FrameWriter, em *extendedMes
 	if em.Hint != "" {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: em.Hint})
 	}
-	s.logStatementError(em.Code, em.Message, em.Detail, em.Hint)
+	if em.Context != "" {
+		fields = append(fields, libpq.ErrorField{Code: libpq.FieldWhere, Value: em.Context})
+	}
+	s.logStatementError(em.Code, em.Message, em.Detail, em.Hint, em.Context)
 	return w.WriteErrorResponse(fields)
 }
 
@@ -455,7 +462,18 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 			// path report 'E' is unavailable here. Marking the block failed is
 			// what makes both the status byte and the 25P02 gate work.
 			failExplicitBlock(connTx)
-			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: qerr.Position, Routine: "postmaster.handleExecuteFrame"}, nil
+			// ParamsErrorCallback (params.c): an error while executing a
+			// portal that has bind parameters adds "unnamed portal with
+			// parameters: $1 = '…', …" as the outermost CONTEXT line when
+			// log_parameter_max_length_on_error is not 0. M0095-0004i4a.
+			ctxText := qerr.Context
+			if pc := portalParamsContext(portal.Name, portal.Params, sessionIntGUC(sess, "log_parameter_max_length_on_error", 0)); pc != "" {
+				if ctxText != "" {
+					ctxText += "\n"
+				}
+				ctxText += pc
+			}
+			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: qerr.Position, Context: ctxText, Routine: "postmaster.handleExecuteFrame"}, nil
 		}
 		for _, fields := range res.NoticeFrames {
 			if err := w.WriteNoticeResponse(fields); err != nil {

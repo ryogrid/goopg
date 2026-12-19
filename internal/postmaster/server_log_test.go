@@ -23,25 +23,25 @@ func TestLogStatementError(t *testing.T) {
 		}
 	}
 	set("log_line_prefix", "P ")
-	s.logStatementError(errcodes.DivisionByZero, "division by zero", "d", "h")
+	s.logStatementError(errcodes.DivisionByZero, "division by zero", "d", "h", "")
 	if want := "P ERROR:  division by zero\nP DETAIL:  d\nP HINT:  h\n"; buf.String() != want {
 		t.Errorf("default verbosity: %q, want %q", buf.String(), want)
 	}
 	buf.Reset()
 	set("log_error_verbosity", "terse")
-	s.logStatementError(errcodes.DivisionByZero, "division by zero", "d", "h")
+	s.logStatementError(errcodes.DivisionByZero, "division by zero", "d", "h", "")
 	if want := "P ERROR:  division by zero\n"; buf.String() != want {
 		t.Errorf("terse: %q, want %q", buf.String(), want)
 	}
 	buf.Reset()
 	set("log_error_verbosity", "verbose")
-	s.logStatementError(errcodes.DivisionByZero, "division by zero", "", "")
+	s.logStatementError(errcodes.DivisionByZero, "division by zero", "", "", "")
 	if want := "P ERROR:  22012: division by zero\n"; buf.String() != want {
 		t.Errorf("verbose: %q, want %q", buf.String(), want)
 	}
 	buf.Reset()
 	set("log_min_messages", "fatal")
-	s.logStatementError(errcodes.DivisionByZero, "division by zero", "", "")
+	s.logStatementError(errcodes.DivisionByZero, "division by zero", "", "", "")
 	if buf.Len() != 0 {
 		t.Errorf("log_min_messages = fatal must drop an ERROR: %q", buf.String())
 	}
