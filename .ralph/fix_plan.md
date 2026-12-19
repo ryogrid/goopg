@@ -2816,7 +2816,9 @@ assert s.count(old)==1
   Parent: M0095-0004m
   - Proof: \.pl 353 runs `DROP OWNED BY role_foobar` in foobar2; goopg: syntax error \(\"expected TABLE, INDEX, … after DROP \(got owned\)\"\), and the \.pl dies after 50 of its 52 assertions \(prove of the upstream \.pl against goopg 2026\-12\-20\)\.
   - Scope: gram\.y DropOwnedStmt \(DROP OWNED BY role\_list opt\_drop\_behavior\) and pg\_shdepend\.c shdepDropOwned: in the current database drop the objects the roles own, revoke their privileges, and remove them from policies \(dropping a policy left with no role\)\.
-- [ ] **M0095-0004m2 — CREATE DATABASE locale\-provider validation \(builtin, icu, invalid provider\)** \(filed 2026\-12\-20 by M0095\-0004m\)
+- [x] **M0095-0004m2 — CREATE DATABASE locale\-provider validation \(builtin, icu, invalid provider\)** \(filed 2026\-12\-20 by M0095\-0004m; done 2026\-12\-20\)
+  Movement: yes — tap scripts 020 \(prove of the upstream \.pl\) 40/52 → 47/52; TestCreateDatabaseLocaleChecks
+  - Done: internal/postmaster/createdb\_locale\.go: LOCALE\_PROVIDER parsed before the template lookup \(42P17 unrecognized\), then createdb's provider checks after STRATEGY — BUILTIN\_LOCALE / ICU\_LOCALE / ICU\_RULES only with their provider, builtin needs a locale that builtin\_validate\_locale accepts for the encoding, icu fails as a \-\-without\-icu build, and a provider not matching a non\-template0 template is refused with createdb's hint\.
   Kind: impl
   Parent: M0095-0004m
   - Proof: \.pl tests 14, 15, 20–23, 25 \(prove of the upstream \.pl against goopg 2026\-12\-20\): `--locale-provider icu` must fail \(no ICU\), `builtin` needs a locale, builtin locale vs encoding, builtin with ICU\_LOCALE / ICU\_RULES, builtin not matching the template, and `--locale-provider xyz` must fail; goopg accepts them\.

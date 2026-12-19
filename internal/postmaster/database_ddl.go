@@ -1850,6 +1850,12 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 	switch kind {
 	case databaseDDLCreate:
 		templateName := createDatabaseTemplateName(sql)
+		// createdb parses LOCALE_PROVIDER with the other options, before it
+		// looks the template up. M0095-0004m2.
+		locProvider, err := createDatabaseLocaleProvider(sql)
+		if err != nil {
+			return true, "", err
+		}
 		srcOid, tmplTables, tmplSequences, tmplViews, tmplMatViews, err := s.resolveCreateDatabaseTemplate(templateName)
 		if err != nil {
 			return true, "", err
@@ -1897,6 +1903,11 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		}
 		fileCopy, err := createDatabaseFileCopy(sql)
 		if err != nil {
+			return true, "", err
+		}
+		// The provider-specific locale checks follow the strategy check in
+		// createdb. M0095-0004m2.
+		if err := checkCreateDatabaseLocale(sql, templateName, locProvider, databaseEncodingName(s.cfg.Catalog, templateName, dbEncodingID)); err != nil {
 			return true, "", err
 		}
 		// STRATEGY=FILE_COPY copies the template's directory as

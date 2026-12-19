@@ -667,3 +667,15 @@ sends to the server\.
   removed from the policies of the remaining tables, a policy left with no role being dropped
   \(RemoveRoleFromObjectPolicy\)\.
 - Remaining \(ledger\): other owned object kinds, privilege revocation, and shared objects\.
+
+## 0004m2 — CREATE DATABASE locale\-provider checks \(done 2026\-12\-20\)
+
+- goopg's CREATE DATABASE \(a string\-intercepted path in internal/postmaster/database\_ddl\.go\) ignored
+  LOCALE\_PROVIDER, BUILTIN\_LOCALE, ICU\_LOCALE and ICU\_RULES, so createdb calls that PG refuses succeeded\.
+- createdb\_locale\.go ports dbcommands\.c createdb's order: LOCALE\_PROVIDER is parsed with the options \(42P17
+  \"unrecognized locale provider\"\); after STRATEGY the provider defaults to the template's and the locale to
+  LOCALE, then BUILTIN\_LOCALE, then ICU\_LOCALE; the provider\-specific options need their provider; builtin
+  needs a locale that builtin\_validate\_locale accepts for the encoding; icu fails as a \-\-without\-icu
+  PostgreSQL does; and a template other than template0 must have the same provider\.
+- Every goopg database is libc with no datlocale, so that is the template provider\. The new database's provider
+  and locale are not stored yet \(ledger\)\.
