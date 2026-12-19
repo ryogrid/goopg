@@ -91,14 +91,19 @@ func (p *pgb001) todoEnd()             { p.todo = "" }
 func (p *pgb001) setEnv(k, v string) { p.env[k] = v }
 func (p *pgb001) unsetEnv(k string)  { delete(p.env, k) }
 
-// commandEnv is Cluster.pm _get_env(): the caller's environment plus the
+// commandEnv is Cluster.pm _get_env() (or, with no node, Utils' own
+// environment): the caller's environment plus the
 // node's PGHOST / PGPORT, with PostgreSQL::Test::Utils' PGDATABASE=postgres
 // and C messages.
 func (p *pgb001) commandEnv() []string {
 	env := append(os.Environ(), "LC_ALL=C", "LANG=C", "LC_MESSAGES=C", "PGPASSWORD=",
-		"PGHOST="+p.node.Host(), "PGPORT="+p.node.Port(), "PGUSER="+p.node.User(),
 		"PGDATABASE=postgres",
 		"LD_LIBRARY_PATH="+filepath.Join(p.repo, "postgres", "local_install", "lib"))
+	// A test with no node (002_pgbench_no_server.pl uses only
+	// PostgreSQL::Test::Utils) runs the client with the caller's environment.
+	if p.node != nil {
+		env = append(env, "PGHOST="+p.node.Host(), "PGPORT="+p.node.Port(), "PGUSER="+p.node.User())
+	}
 	keys := make([]string, 0, len(p.env))
 	for k := range p.env {
 		keys = append(keys, k)

@@ -592,3 +592,12 @@ sends to the server\.
   a \\1 backreference to the first group \(the serialization case's stderr check uses its own exact matcher\)\.
 - The \.pl's sections are pgbench001Part1\-6, each naming its line range; the driver checks that exactly 469
   assertions are reached\. The 3 inside the PROC\_IN\_VACUUM TODO block report but never fail, as in Test::More\.
+
+## 0004j — pgbench 002 faithful port \(done 2026\-12\-20\)
+
+- 002\_pgbench\_no\_server\.pl starts no server: it checks pgbench's option and script parsing \(208 assertions\)\.
+  The old stub ran initdb and expected a connection failure\. prove of the upstream file passes 208/208 with the
+  local PG 18\.3 pgbench, so there was no engine blocker\.
+- TestPort\_Pgbench002NoServer reuses the pgbench\_001 harness with a nil node \(commandEnv then sets no
+  PGHOST/PGPORT/PGUSER, as PostgreSQL::Test::Utils does\)\. The \.pl's pgbench\_scripts sub differs from
+  Cluster\.pm's: it unlinks an existing file and passes the cleaned file name, and the port keeps that\.

@@ -2754,7 +2754,9 @@ assert s.count(old)==1
   Parent: M0095-0004i
   - Proof: pgbench 001 \"concurrent update with retrying\" \(tap 457\-459\) runs at default\_transaction\_isolation = repeatable read from PGOPTIONS\. goopg: `SET default_transaction_isolation = 'repeatable read'; BEGIN; SHOW transaction_isolation` reads `read committed`, so the second UPDATE succeeds instead of failing with 40001 \(probe 2026\-12\-19; the GUC appears only in the registry files\)\. With an explicit BEGIN ISOLATION LEVEL REPEATABLE READ the 40001 is already raised\.
   - Scope: xact\.c StartTransaction sets XactIsoLevel = DefaultXactIsoLevel \(and XactReadOnly / XactDeferrable from their defaults\) for every transaction, explicit or implicit; BEGIN / SET TRANSACTION override it\. Check both the simple and extended protocol paths\.
-- [ ] **M0095-0004j — faithful re-port of pgbench/t/002\_pgbench\_no\_server.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004j — faithful re-port of pgbench/t/002\_pgbench\_no\_server.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-20\)
+  Movement: yes — tap pgbench 002 0/1 \(stub with a wrong premise: initdb plus a connection failure\) → 208/208 \(faithful port, two ungated runs\); prove of the upstream \.pl: 208/208, no engine blocker
+  - Done: TestPort\_Pgbench002NoServer \(internal/testport/pgbench\_002\_no\_server\_test\.go\) replaces the stub under its name: no server, the \.pl's pgbench / pgbench\_scripts subs as closures over the pgbench\_001 harness \(now usable with no node\), perlSplitWS for split\(/\\s\+/\)\. Inventory row P\-007 names the faithful func\.
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Pgbench002NoServer \(internal/testport/tap\_port\_test.go\)\. Audit: STUB with a wrong premise — upstream starts no server and checks option/script parsing; the port runs initdb and expects pgbench to fail to connect; 0 of ~60\.

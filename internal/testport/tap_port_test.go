@@ -2,7 +2,6 @@ package testport
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -38,24 +37,6 @@ func TestPort_PgCtl002Status(t *testing.T) {
 	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
 	if err := c.WaitForStatus(0, 10*time.Second); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestPort_Pgbench002NoServer(t *testing.T) {
-	// upstream: postgres/src/bin/pgbench/t/002_pgbench_no_server.pl
-	if _, err := exec.LookPath("pgbench"); err != nil {
-		t.Skip("pgbench not installed")
-	}
-	c := newCluster(t, "pgbench002")
-	if err := c.Init(); err != nil {
-		t.Fatal(err)
-	}
-	res, err := c.PGbench("-S", "-t", "1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode == 0 {
-		t.Fatalf("pgbench expected failure without server; stdout=%q stderr=%q", res.Stdout, res.Stderr)
 	}
 }
 
