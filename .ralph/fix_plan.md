@@ -2896,6 +2896,7 @@ assert s.count(old)==1
   Parent: M0095-0004n2
   - Proof: \.pl test 12 expects `test1|pg_toast.pg_toast_<oid>_index|OID is unchanged|relfilenode has changed` after REINDEX DATABASE; goopg's synthetic TOAST index keeps relfilenode = its synthetic OID \(prove 2026\-12\-20\)\.
   - Scope: reindex\_relation REINDEX\_REL\_PROCESS\_TOAST: rebuild the TOAST index \(goopg's toast storage, file 100M\+oid seen on disk\) into a new relfilenode, rendered by the pg\_class / pg\_index toast rows\.
+  - Done: catalog\.Table\.ToastIndexFileNode \(zero = the synthetic OID\) rendered as the TOAST index's pg\_class\.relfilenode; reindexOp\.rotateToastIndexRelfilenode draws a new number from the OID counter with a session undo, from rebuildTableIndexes \(TABLE / SCHEMA / DATABASE\) and a plain REINDEX of a pg\_toast relation or index\. Probed: ROLLBACK restores the old number\. No TOAST index file exists to rebuild and the number is not persisted across restart \(ledger 2026\-12\-21\)\.
 - [ ] **M0095-0004n2d — REINDEX CONCURRENTLY gives rebuilt indexes new OIDs and relfilenodes** \(filed 2026\-12\-20 by M0095\-0004n2\)
   Kind: impl
   Parent: M0095-0004n2
@@ -2983,6 +2984,67 @@ prev-link fixes.
   Parent: none
   - Scope (owner 2026-12-12): `src/bin/pg_dump/t/002_pg_dump.pl`. First step:
     run it against goopg and file one `Kind: impl` child per failing area.
+  - Round 1 \(2026\-12\-21\): prove of the upstream \.pl dies in setup at `pg_stat_reset\(\)`\. A scratch copy \(tmp/b8/prove\-pgdump002, setup run without ON\_ERROR\_STOP, its cross\-database `public` DDL removed\) reaches 40 assertions, 36 pass; it then dies at test 39 \(binary\_upgrade pg\_dump cannot parse the `public` schema ACL\), so the dump\-and\-compare phase is not yet mapped\. Children a–l below are the round\-1 areas; `pg_tablespace_location\(\)` is already M0134\-0176b\. Next round: rerun after a and l, map the dump phase\.
+- [ ] **M0110-0001a — schema `public` is shared by every database: DROP / ALTER OWNER / COMMENT ON SCHEMA public in one database applies to all** \(filed 2026\-12\-21 by M0110\-0001; S2 — corrupts a shared resource; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: \.pl setup runs `DROP SCHEMA public` in database regress\_pg\_dump\_test and `ALTER SCHEMA public OWNER TO …` in regress\_public\_owner; afterwards `postgres` has no `public` namespace row \(`CREATE TABLE public\.x` fails 3F000, existing tables keep relnamespace 2200\) and pg\_dump fails "schema with OID 2200 does not exist" \(probe 2026\-12\-21: CREATE DATABASE d1; in d1 DROP SCHEMA public; in postgres and d2 `public` is gone\)\.
+  - Scope: each database owns its own pg\_namespace rows \(PG copies them from the template at CREATE DATABASE\); namespace DDL must act on the connection's database only\.
+- [ ] **M0110-0001b — pg\_stat\_reset\(\) does not exist** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: \.pl setup line `SELECT pg_stat_reset\(\)` fails 42883 and, under ON\_ERROR\_STOP, the \.pl dies before its first assertion\.
+  - Scope: pgstatfuncs\.c pg\_stat\_reset: reset the current database's statistics counters \(superuser / pg\_stat\_reset grant\)\.
+- [ ] **M0110-0001c — CREATE LANGUAGE … HANDLER is not parsed** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `CREATE LANGUAGE pltestlang HANDLER dump_test.pltestlang_call_handler` fails with a syntax error \("expected TABLE, INDEX, … after CREATE \(got language\)"\)\.
+  - Scope: gram\.y CreatePLangStmt / proclang\.c CreateProceduralLanguage: a pg\_language row with handler, inline and validator\.
+- [ ] **M0110-0001d — ALTER TABLE … SET ACCESS METHOD to a non\-heap table AM fails** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `ALTER TABLE dump_test.regress_pg_dump_table_am_parent SET ACCESS METHOD regress_table_am` \(an AM created with CREATE ACCESS METHOD … TYPE TABLE HANDLER heap\_tableam\_handler\) fails "access method … is not supported"\.
+  - Scope: tablecmds\.c ATExecSetAccessMethodNoStorage / ATPrepSetAccessMethod: a heap\-handler table AM is a heap; partitioned tables only record relam\.
+- [ ] **M0110-0001e — CREATE DOMAIN does not accept a named NOT NULL constraint** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `CREATE DOMAIN dump_test.us_postal_code AS TEXT COLLATE "C" DEFAULT '10014' CONSTRAINT nn NOT NULL CHECK\(…\)` fails with a syntax error at NOT; the following COMMENT ON CONSTRAINT nn ON DOMAIN and the domain's users fail with it\.
+  - Scope: gram\.y DomainConstraintElem `CONSTRAINT name NOT NULL`: a named contype 'n' pg\_constraint row on the domain\.
+- [ ] **M0110-0001f — COMMENT ON COLUMN of a composite type fails "relation does not exist"** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `CREATE TYPE dump_test.composite AS \(f1 int, f2 dump_test.int42\)` then `COMMENT ON COLUMN dump_test.composite.f1 IS …` fails 42P01 \(check first whether the CREATE TYPE itself was skipped because f2's type is missing — see g\)\.
+  - Scope: comment\.c CommentObject OBJECT\_COLUMN on a composite type's pg\_class \(relkind c\) row\.
+- [ ] **M0110-0001g — COMMENT ON TYPE for range, shell and base types: "type does not exist"** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: after `CREATE TYPE dump_test.textrange AS RANGE …`, `CREATE TYPE dump_test.undefined` \(shell\) and `CREATE TYPE dump_test.int42 \(input = …, output = …\)`, which raise no error, COMMENT ON TYPE of each fails 42704\.
+  - Scope: find out whether those CREATE TYPE forms create a resolvable type at all \(typtype r / p / b\) and resolve them in COMMENT ON TYPE \(objectaddress\.c\)\.
+- [ ] **M0110-0001h — a trigger on a partitioned table is not cloned to partitions created later** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `CREATE TRIGGER test_trigger AFTER INSERT ON dump_test.measurement …` then `CREATE TABLE … measurement_y2006m3 PARTITION OF dump_test.measurement …; ALTER TABLE … measurement_y2006m3 DISABLE TRIGGER test_trigger` fails 'trigger "test\_trigger" for table … does not exist' \(also ENABLE REPLICA / ENABLE ALWAYS\)\.
+  - Scope: tablecmds\.c DefineRelation → CloneRowTriggersToPartition for every row trigger of the parent\.
+- [ ] **M0110-0001i — RANGE partition routing fails for date and timestamp keys** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `CREATE TABLE d \(k date\) PARTITION BY RANGE \(k\); CREATE TABLE d1 PARTITION OF d FOR VALUES FROM \('2006\-02\-01'\) TO \('2006\-03\-01'\); INSERT INTO d VALUES \('2006\-02\-12'\)` fails "no partition of relation … found for row"; the same with timestamp; int and text keys route \(probe 2026\-12\-21\)\. The \.pl's `INSERT INTO dump_test.measurement` fails this way\.
+  - Scope: partbounds\.c / execPartition\.c get\_partition\_for\_tuple: bounds coerced to the key type and compared with its btree support function\.
+- [ ] **M0110-0001j — btree indexes on range types; UNIQUE / PRIMARY KEY \(… WITHOUT OVERLAPS\)** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `CREATE TABLE dump_test.test_table_tuq \(col1 int4range, col2 tstzrange, CONSTRAINT … UNIQUE \(col1, col2 WITHOUT OVERLAPS\)\)` fails "btree v0 only supports int4 / numeric keys, got int4range"; the PRIMARY KEY form fails with a syntax error at WITHOUT\.
+  - Scope: gram\.y ConstraintElem WITHOUT OVERLAPS \(a GiST\-backed temporal constraint, conexclop\); btree range\_ops for plain range\-key indexes\.
+- [ ] **M0110-0001k — pg\_catalog\.pg\_user\_mapping is not a relation** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `pg_dump --schema pg_catalog` fails: LOCK TABLE … pg\_catalog\.pg\_user\_mapping … "relation does not exist" \(test 21\)\.
+  - Scope: expose the pg\_user\_mapping catalog \(OID 1418\) as a lockable, selectable relation like the other catalogs\.
+- [ ] **M0110-0001l — the `public` schema ACL after ALTER SCHEMA OWNER: owner entry lost and aclitem\[\] element not quoted** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: after `ALTER SCHEMA public OWNER TO "regress_quoted  \"" role"`, nspacl prints `{=U/"regress_quoted  \"" role"}`: the owner's =UC entry is missing \(aclnewowner\) and the element containing quotes and spaces is not array\-quoted, so pg\_dump fails "could not parse ACL list" \(test 39\) and the \.pl dies\.
+  - Scope: acl\.c aclnewowner in AlterSchemaOwner\_internal; array\_out quoting \(and aclitemout's putid quoting\) for aclitem elements\.
 - [!] **M0110-0002 — pg_waldump TAP**.
   - Held 2026-12-12: the only unported script (002_save_fullpage) is deferred
     with canonical WAL off.
