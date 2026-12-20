@@ -3017,11 +3017,13 @@ assert s.count(old)==1
   Parent: M0095-0005
   - Proof: test 1 `pg_basebackup --no-sync --checkpoint fast --target server:<dir> --wal-method fetch` fails client\-side with "unexpected payload data" and the \.pl dies \(prove 1/1 reached, 0 pass, 2026\-12\-21\)\.
   - Scope: BASE\_BACKUP \( TARGET 'server', TARGET\_DETAIL … \) \(basebackup\_server\.c bbsink\_server\): the server writes the archives to the directory and sends no CopyData payload, only the progress / result messages\. Then the compression variants \(gzip on the server\)\.
-- [ ] **M0095-0005i — faithful port of pg\_verifybackup/t/009\_extract\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+- [x] **M0095-0005i — faithful port of pg\_verifybackup/t/009\_extract\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
+  Movement: yes — tap pg\_verifybackup 009 not\-tried → port 10/10 \(6 skipped as on the oracle build\); TestPort\_PgVerifybackup009Extract
   Kind: impl
   Parent: M0095-0005
   - Proof: prove of the upstream \.pl against goopg passes \(10, 6 lz4/zstd skips\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+  - Done: TestPort\_PgVerifybackup009Extract \(internal/testport/pg\_verifybackup\_009\_extract\_test\.go\): plain backups with no compression and server\-gzip:5 verified; lz4 / zstd / parallel zstd skipped through check\_pg\_config \(the oracle build has HAVE\_LIBZ only\); inventory row VB\-009 is port / yes\.
 - [ ] **M0095-0005j — faithful port of pg\_verifybackup/t/010\_client\_untar\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
   Kind: impl
   Parent: M0095-0005
