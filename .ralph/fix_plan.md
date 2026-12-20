@@ -2998,11 +2998,13 @@ assert s.count(old)==1
   - Proof: prove of the upstream \.pl against goopg passes \(60\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
   - Done: TestPort\_PgVerifybackup005BadManifest \(internal/testport/pg\_verifybackup\_005\_bad\_manifest\_test\.go\): the thirty malformed manifests verbatim, no node; inventory row VB\-005 is port / yes\.
-- [ ] **M0095-0005f — faithful port of pg\_verifybackup/t/006\_encoding\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+- [x] **M0095-0005f — faithful port of pg\_verifybackup/t/006\_encoding\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
+  Movement: yes — tap pg\_verifybackup 006 not\-tried → port 5/5; TestPort\_PgVerifybackup006Encoding
   Kind: impl
   Parent: M0095-0005
   - Proof: prove of the upstream \.pl against goopg passes \(5\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+  - Done: TestPort\_PgVerifybackup006Encoding \(internal/testport/pg\_verifybackup\_006\_encoding\_test\.go\): \-\-manifest\-force\-encode backup verified with \-\-skip\-checksums; inventory row VB\-006 is port / yes\.
 - [ ] **M0095-0005g — faithful port of pg\_verifybackup/t/007\_wal\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
   Kind: impl
   Parent: M0095-0005
