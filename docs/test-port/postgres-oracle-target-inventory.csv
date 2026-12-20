@@ -525,7 +525,7 @@ RW-004,client-tools-tap,tap,postgres/src/bin/pg_resetwal/t/002_corrupted.pl,port
 ,client-tools-tap,tap,postgres/src/bin/pg_upgrade/t/004_subscription.pl,not-tried,no,-,,,
 ,client-tools-tap,tap,postgres/src/bin/pg_upgrade/t/005_char_signedness.pl,not-tried,no,-,,,
 ,client-tools-tap,tap,postgres/src/bin/pg_upgrade/t/006_transfer_modes.pl,not-tried,no,-,,,
-,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/001_basic.pl,not-tried,no,-,,,
+VB-001,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/001_basic.pl,port,yes,-,Faithful port TestPort_PgVerifybackup001Basic in internal/testport/pg_verifybackup_001_basic_test.go: the .pl transcribed in order with no node; 17/17 assertions (M0095-0005a).,,
 ,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/002_algorithm.pl,not-tried,no,-,,,
 ,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/003_corruption.pl,not-tried,no,-,,,
 ,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/004_options.pl,not-tried,no,-,,,

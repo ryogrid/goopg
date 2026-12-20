@@ -2965,11 +2965,13 @@ assert s.count(old)==1
   - First step: run each upstream script's steps against goopg, file one
     `Kind: impl` child per script with its blockers.
   - Recon 2026\-12\-21: prove of each upstream script against goopg \(with\_lz4=no, with\_zstd=no: the PG 18\.3 oracle build has neither, so the lz4/zstd cases skip there too\)\. 001, 002, 004, 005, 006, 007, 009, 010 pass in full; 003 and 008 die at their first backup\. Children a–j below, one per script\.
-- [ ] **M0095-0005a — faithful port of pg\_verifybackup/t/001\_basic\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+- [x] **M0095-0005a — faithful port of pg\_verifybackup/t/001\_basic\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
+  Movement: yes — tap pg\_verifybackup 001 not\-tried → port 17/17; TestPort\_PgVerifybackup001Basic
   Kind: impl
   Parent: M0095-0005
   - Proof: prove of the upstream \.pl against goopg passes \(17\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+  - Done: TestPort\_PgVerifybackup001Basic \(internal/testport/pg\_verifybackup\_001\_basic\_test\.go\) over the pgb001 Utils mirror with no node; inventory row VB\-001 is port / yes\.
 - [ ] **M0095-0005b — faithful port of pg\_verifybackup/t/002\_algorithm\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
   Kind: impl
   Parent: M0095-0005
