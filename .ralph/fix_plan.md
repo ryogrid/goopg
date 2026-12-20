@@ -2964,6 +2964,57 @@ assert s.count(old)==1
   Parent: none
   - First step: run each upstream script's steps against goopg, file one
     `Kind: impl` child per script with its blockers.
+  - Recon 2026\-12\-21: prove of each upstream script against goopg \(with\_lz4=no, with\_zstd=no: the PG 18\.3 oracle build has neither, so the lz4/zstd cases skip there too\)\. 001, 002, 004, 005, 006, 007, 009, 010 pass in full; 003 and 008 die at their first backup\. Children a–j below, one per script\.
+- [ ] **M0095-0005a — faithful port of pg\_verifybackup/t/001\_basic\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+  Kind: impl
+  Parent: M0095-0005
+  - Proof: prove of the upstream \.pl against goopg passes \(17\) with no engine change \(2026\-12\-21\)\.
+  - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+- [ ] **M0095-0005b — faithful port of pg\_verifybackup/t/002\_algorithm\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+  Kind: impl
+  Parent: M0095-0005
+  - Proof: prove of the upstream \.pl against goopg passes \(38\) with no engine change \(2026\-12\-21\)\.
+  - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+- [ ] **M0095-0005c — pg\_verifybackup/t/003\_corruption\.pl: pg\_basebackup with a tablespace fails: BASE\_BACKUP reports "tar: read …/pg\_tblspc/16388: is a directory"** \(filed 2026\-12\-21 by M0095\-0005\)
+  Kind: impl
+  Parent: M0095-0005
+  - Proof: test 1 `pg_basebackup --tablespace-mapping …` of a primary with a tablespace fails, the backup directory is removed, and the \.pl dies at its extra\_file step \(prove 2/2 reached, 0 pass, 2026\-12\-21\)\.
+  - Scope: PG keeps pg\_tblspc/<oid> as a symlink to the LOCATION directory \(tablespace\.c create\_tablespace\_directories\) and basebackup\.c sends each tablespace as its own archive; goopg has a directory there and its BASE\_BACKUP tar walker reads it as a file\. Then transcribe the corruption scenarios\.
+- [ ] **M0095-0005d — faithful port of pg\_verifybackup/t/004\_options\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+  Kind: impl
+  Parent: M0095-0005
+  - Proof: prove of the upstream \.pl against goopg passes \(32\) with no engine change \(2026\-12\-21\)\.
+  - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+- [ ] **M0095-0005e — faithful port of pg\_verifybackup/t/005\_bad\_manifest\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+  Kind: impl
+  Parent: M0095-0005
+  - Proof: prove of the upstream \.pl against goopg passes \(60\) with no engine change \(2026\-12\-21\)\.
+  - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+- [ ] **M0095-0005f — faithful port of pg\_verifybackup/t/006\_encoding\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+  Kind: impl
+  Parent: M0095-0005
+  - Proof: prove of the upstream \.pl against goopg passes \(5\) with no engine change \(2026\-12\-21\)\.
+  - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+- [ ] **M0095-0005g — faithful port of pg\_verifybackup/t/007\_wal\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+  Kind: impl
+  Parent: M0095-0005
+  - Proof: prove of the upstream \.pl against goopg passes \(9\) with no engine change \(2026\-12\-21\)\.
+  - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+- [ ] **M0095-0005h — pg\_verifybackup/t/008\_untar\.pl: pg\_basebackup \-\-target server: fails "unexpected payload data"** \(filed 2026\-12\-21 by M0095\-0005\)
+  Kind: impl
+  Parent: M0095-0005
+  - Proof: test 1 `pg_basebackup --no-sync --checkpoint fast --target server:<dir> --wal-method fetch` fails client\-side with "unexpected payload data" and the \.pl dies \(prove 1/1 reached, 0 pass, 2026\-12\-21\)\.
+  - Scope: BASE\_BACKUP \( TARGET 'server', TARGET\_DETAIL … \) \(basebackup\_server\.c bbsink\_server\): the server writes the archives to the directory and sends no CopyData payload, only the progress / result messages\. Then the compression variants \(gzip on the server\)\.
+- [ ] **M0095-0005i — faithful port of pg\_verifybackup/t/009\_extract\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+  Kind: impl
+  Parent: M0095-0005
+  - Proof: prove of the upstream \.pl against goopg passes \(10, 6 lz4/zstd skips\) with no engine change \(2026\-12\-21\)\.
+  - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+- [ ] **M0095-0005j — faithful port of pg\_verifybackup/t/010\_client\_untar\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+  Kind: impl
+  Parent: M0095-0005
+  - Proof: prove of the upstream \.pl against goopg passes \(21, 15 lz4/zstd skips\) with no engine change \(2026\-12\-21\)\.
+  - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
 - [ ] **M0095-0006 — port pg_archivecleanup/t/010_pg_archivecleanup.pl** (owner 2026-12-12)
   Kind: impl
   Parent: none
