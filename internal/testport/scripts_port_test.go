@@ -106,31 +106,6 @@ func TestPort_Scripts010Clusterdb(t *testing.T) {
 	}
 }
 
-// TestPort_Scripts011ClusterdbAll ports postgres/src/bin/scripts/t/011_clusterdb_all.pl.
-//
-// Upstream tests:
-//   - cluster --all
-//   - invalid DB handling
-//
-// Skip: requires CLUSTER SQL support (same as 010) and multi-database awareness.
-func TestPort_Scripts011ClusterdbAll(t *testing.T) {
-	if _, err := exec.LookPath("clusterdb"); err != nil {
-		t.Skip("clusterdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_clusterdb011")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	res, err := c.RunClientTool("clusterdb", "--all")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("clusterdb --all failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
 // TestPort_Scripts040Createuser ports postgres/src/bin/scripts/t/040_createuser.pl.
 //
 // Upstream tests (representative subset):

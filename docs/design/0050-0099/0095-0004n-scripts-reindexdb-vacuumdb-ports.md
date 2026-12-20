@@ -66,3 +66,10 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
   the three SET / ANALYZE stages for one database and, with \-\-all, each stage across every database before the next\.
 - TestPort\_Scripts102VacuumdbStages replaces the stub\. Go's RE2 has no /x mode, so the \.pl's qr//sx patterns are
   written out without their layout whitespace \(same tokens, same order\)\.
+
+## 0004r — scripts/t/011\_clusterdb\_all\.pl faithful port \(done 2026\-12\-21\)
+
+- prove of the upstream \.pl against goopg passes 7/7 with no engine change: clusterdb \-\-all \(and \-\-all \-\-table\)
+  reaches every database including template1, skips the invalid one, and \-\-dbname of it fails with its FATAL\.
+- TestPort\_Scripts011ClusterdbAll replaces the stub\. It sets PGDATABASE=postgres as Cluster\.pm's INIT does after
+  Utils\.pm scrubs it; clusterdb \-\-all connects there first to list the databases\.

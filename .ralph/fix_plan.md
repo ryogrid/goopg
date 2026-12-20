@@ -2949,13 +2949,15 @@ assert s.count(old)==1
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
   - Done: TestPort\_Scripts102VacuumdbStages \(internal/testport/scripts\_102\_vacuumdb\_stages\_test\.go\) transcribes the \.pl in order over the pgb001 Cluster\.pm / Utils mirror, the qr//sx patterns rewritten without /x for RE2; no engine blocker \(prove 4/4 on 2026\-12\-21\)\. The stub is removed and inventory row D\-005b names the new function\.
-- [ ] **M0095-0004r — faithful re-port of scripts/t/011\_clusterdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004r — faithful re-port of scripts/t/011\_clusterdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-21\)
+  Movement: yes — tap scripts 011 faithful port 7/7 \(stub 1 → 7 assertions\); prove of the upstream \.pl 7/7
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Scripts011ClusterdbAll \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — ~1 of 4 \(clusterdb --all, exit 0\)\.
   - Missing upstream sections: log check that CLUSTER ran in 2+ databases; invalid-database skip; FATAL on --dbname of the invalid database; CLUSTER test1 USING test1x in postgres and template1 with --all --table test1\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - Done: TestPort\_Scripts011ClusterdbAll \(internal/testport/scripts\_011\_clusterdb\_all\_test\.go\) transcribes the \.pl in order over the pgb001 Cluster\.pm / Utils mirror, with Cluster\.pm's PGDATABASE=postgres that clusterdb \-\-all relies on; no engine blocker \(prove 7/7 on 2026\-12\-21\)\. The stub is removed and inventory row D\-005k names the new function\.
 - [ ] **M0095-0005 — port pg_verifybackup/t/001–010** (owner 2026-12-12)
   Kind: recon
   Parent: none
