@@ -2940,13 +2940,15 @@ assert s.count(old)==1
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
   - Done: TestPort\_Scripts101VacuumdbAll \(internal/testport/scripts\_101\_vacuumdb\_all\_test\.go\) transcribes the \.pl in order over the pgb001 Cluster\.pm / Utils mirror; no engine blocker \(prove 5/5 on 2026\-12\-21\)\. The stub is removed and inventory row D\-005c names the new function\.
-- [ ] **M0095-0004q — faithful re-port of scripts/t/102\_vacuumdb\_stages.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004q — faithful re-port of scripts/t/102\_vacuumdb\_stages.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-21\)
+  Movement: yes — tap scripts 102 faithful port 4/4 \(stub 0 → 4 assertions\); prove of the upstream \.pl 4/4
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Scripts102VacuumdbStages \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — 0 of 2 \(vacuumdb --analyze-in-stages postgres, exit 0, no log regex\)\.
   - Missing upstream sections: log check of the 3-stage SET default\_statistics\_target / vacuum\_cost\_delay sequence; --analyze-in-stages --all\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - Done: TestPort\_Scripts102VacuumdbStages \(internal/testport/scripts\_102\_vacuumdb\_stages\_test\.go\) transcribes the \.pl in order over the pgb001 Cluster\.pm / Utils mirror, the qr//sx patterns rewritten without /x for RE2; no engine blocker \(prove 4/4 on 2026\-12\-21\)\. The stub is removed and inventory row D\-005b names the new function\.
 - [ ] **M0095-0004r — faithful re-port of scripts/t/011\_clusterdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004

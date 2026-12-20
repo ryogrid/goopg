@@ -555,7 +555,7 @@ D-005h,client-tools-tap,tap,postgres/src/bin/scripts/t/090_reindexdb.pl,port,yes
 D-005i,client-tools-tap,tap,postgres/src/bin/scripts/t/091_reindexdb_all.pl,port,yes,-,Faithful port TestPort_Scripts091ReindexdbAll in internal/testport/scripts_091_reindexdb_all_test.go: the .pl transcribed in order; 13/13 assertions (M0095-0004o).,,
 D-005a,client-tools-tap,tap,postgres/src/bin/scripts/t/100_vacuumdb.pl,port,yes,-,Ported as TestPort_Scripts100Vacuumdb in internal/testport/scripts_port_test.go; VACUUM paren syntax + pg_namespace + OPERATOR()/ANY()/LATERAL support (M0095-0004).,,
 D-005c,client-tools-tap,tap,postgres/src/bin/scripts/t/101_vacuumdb_all.pl,port,yes,-,Faithful port TestPort_Scripts101VacuumdbAll in internal/testport/scripts_101_vacuumdb_all_test.go: the .pl transcribed in order; 5/5 assertions (M0095-0004p).,,
-D-005b,client-tools-tap,tap,postgres/src/bin/scripts/t/102_vacuumdb_stages.pl,port,yes,-,Ported as TestPort_Scripts102VacuumdbStages in internal/testport/scripts_port_test.go; --analyze-in-stages uses ANALYZE paren syntax (M0095-0004).,,
+D-005b,client-tools-tap,tap,postgres/src/bin/scripts/t/102_vacuumdb_stages.pl,port,yes,-,Faithful port TestPort_Scripts102VacuumdbStages in internal/testport/scripts_102_vacuumdb_stages_test.go: the .pl transcribed in order; 4/4 assertions (M0095-0004q).,,
 D-005l,client-tools-tap,tap,postgres/src/bin/scripts/t/200_connstr.pl,defer,no,M0060-0003,Requires CREATE DATABASE (D-005d) and LATIN1 server encoding; goopg currently UTF8-only.,,
 ,modules-suites,mixed,postgres/src/test/modules/Makefile,defer,no,M0060-0005,,,
 ,modules-suites,mixed,postgres/src/test/modules/README,defer,no,M0060-0005,,,

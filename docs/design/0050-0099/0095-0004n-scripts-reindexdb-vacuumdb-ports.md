@@ -59,3 +59,10 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
   database, skips the invalid one \(datconnlimit \-2\), and \-\-dbname of it fails with its FATAL\.
 - TestPort\_Scripts101VacuumdbAll replaces the stub: the \.pl transcribed in order over the pgb001 Cluster\.pm /
   Utils mirror, issues\_sql\_like reading the server log since the command\.
+
+## 0004q — scripts/t/102\_vacuumdb\_stages\.pl faithful port \(done 2026\-12\-21\)
+
+- prove of the upstream \.pl against goopg passes 4/4 with no engine change: vacuumdb \-\-analyze\-in\-stages issues
+  the three SET / ANALYZE stages for one database and, with \-\-all, each stage across every database before the next\.
+- TestPort\_Scripts102VacuumdbStages replaces the stub\. Go's RE2 has no /x mode, so the \.pl's qr//sx patterns are
+  written out without their layout whitespace \(same tokens, same order\)\.

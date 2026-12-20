@@ -377,33 +377,6 @@ func TestPort_Scripts100Vacuumdb(t *testing.T) {
 	}
 }
 
-// TestPort_Scripts102VacuumdbStages ports postgres/src/bin/scripts/t/102_vacuumdb_stages.pl.
-//
-// Upstream tests:
-//   - vacuumdb --analyze-in-stages (runs ANALYZE in three stages with
-//     progressively increasing statistics targets, then a final normal ANALYZE)
-//   - uses SET default_statistics_target = N between stages
-//
-// Skip: same VACUUM parenthesized syntax blocker as 100. The --analyze-in-stages
-// path also depends on pg_catalog.pg_class query support. Enable after 100.
-func TestPort_Scripts102VacuumdbStages(t *testing.T) {
-	if _, err := exec.LookPath("vacuumdb"); err != nil {
-		t.Skip("vacuumdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_vacuumdb102")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	res, err := c.RunClientTool("vacuumdb", "--analyze-in-stages", "postgres")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("vacuumdb --analyze-in-stages failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
 // TestPort_Scripts200Connstr ports postgres/src/bin/scripts/t/200_connstr.pl.
 //
 // Upstream tests:
