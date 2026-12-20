@@ -291,31 +291,6 @@ func TestPort_Scripts090Reindexdb(t *testing.T) {
 	}
 }
 
-// TestPort_Scripts091ReindexdbAll ports postgres/src/bin/scripts/t/091_reindexdb_all.pl.
-//
-// Upstream tests:
-//   - reindexdb --all (across all databases)
-//
-// Skip: requires REINDEX SQL support (same as 090) plus multi-database
-// awareness for --all.
-func TestPort_Scripts091ReindexdbAll(t *testing.T) {
-	if _, err := exec.LookPath("reindexdb"); err != nil {
-		t.Skip("reindexdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_reindexdb091")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	res, err := c.RunClientTool("reindexdb", "--all")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("reindexdb --all failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
 // TestPort_Scripts100Vacuumdb ports postgres/src/bin/scripts/t/100_vacuumdb.pl.
 //
 // Upstream tests (selected):

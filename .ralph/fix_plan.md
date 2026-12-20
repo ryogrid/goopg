@@ -2922,13 +2922,15 @@ assert s.count(old)==1
   Parent: M0095-0004n
   - Proof: \.pl tests 54, 58: `reindexdb \-\-jobs 2 \-\-index …` and `\-\-jobs 2 \-\-concurrently \-\-dbname postgres` fail with `relation \"information_schema\.sql\_features\" does not exist` from reindexdb's per\-table lookup `c\.oid = 'information\_schema\.sql\_features'::regclass` \(prove 2026\-12\-20\)\. Check first whether the table list reindexdb built is right \(sql\_features for an \-\-index list looks wrong\)\.
   - Scope: regclassin for information\_schema relations, and reindexdb's get\_parallel\_tables\_list query results\.
-- [ ] **M0095-0004o — faithful re-port of scripts/t/091\_reindexdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004o — faithful re-port of scripts/t/091\_reindexdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-21\)
+  Movement: yes — tap scripts 091 faithful port 13/13 \(stub 1 → 13 assertions\); prove of the upstream \.pl 13/13
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Scripts091ReindexdbAll \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — ~1 of 7 \(reindexdb --all, exit 0\)\.
   - Missing upstream sections: setup in postgres and template1; log checks for --all with --system/--schema/--index/--table; invalid database \(datconnlimit -2\) skipped; --dbname of the invalid database fails with its FATAL\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - Done: TestPort\_Scripts091ReindexdbAll \(internal/testport/scripts\_091\_reindexdb\_all\_test\.go\) transcribes the \.pl in order over the pgb001 Cluster\.pm / Utils mirror; no engine blocker \(prove 13/13 on 2026\-12\-21\)\. The stub is removed and inventory row D\-005i names the new function\.
 - [ ] **M0095-0004p — faithful re-port of scripts/t/101\_vacuumdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004

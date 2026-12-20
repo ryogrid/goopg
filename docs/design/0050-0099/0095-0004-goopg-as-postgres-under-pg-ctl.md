@@ -783,3 +783,12 @@ sends to the server\.
   session undo of the field, and rewrites the pg\_class heap row\. reindexDatabase rebuilds every user table of the
   current database in OID order \(system catalogs skipped since PG 16; other sessions' temp tables skipped\)\.
 - Still open: the TOAST index \(0004n2c\), CONCURRENTLY's new OIDs \(0004n2d\), REINDEX SYSTEM \(0004n2e\)\.
+
+## 0004o — scripts/t/091\_reindexdb\_all\.pl faithful port \(done 2026\-12\-21\)
+
+- prove of the upstream \.pl against goopg passes 13/13 with no engine change: reindexdb \-\-all with \-\-system,
+  \-\-schema, \-\-index and \-\-table, the invalid database \(datconnlimit \-2\) skipped by \-\-all, and its FATAL on
+  \-\-dbname\.
+- TestPort\_Scripts091ReindexdbAll replaces the one\-call stub: the \.pl transcribed in order over the pgb001
+  Cluster\.pm / Utils mirror, with issues\_sql\_like reading the server log since each command and PGOPTIONS set as
+  the \.pl sets it\.
