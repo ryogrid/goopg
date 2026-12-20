@@ -3024,11 +3024,13 @@ assert s.count(old)==1
   - Proof: prove of the upstream \.pl against goopg passes \(10, 6 lz4/zstd skips\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
   - Done: TestPort\_PgVerifybackup009Extract \(internal/testport/pg\_verifybackup\_009\_extract\_test\.go\): plain backups with no compression and server\-gzip:5 verified; lz4 / zstd / parallel zstd skipped through check\_pg\_config \(the oracle build has HAVE\_LIBZ only\); inventory row VB\-009 is port / yes\.
-- [ ] **M0095-0005j — faithful port of pg\_verifybackup/t/010\_client\_untar\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+- [x] **M0095-0005j — faithful port of pg\_verifybackup/t/010\_client\_untar\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
+  Movement: yes — tap pg\_verifybackup 010 not\-tried → port 21/21 \(15 skipped as on the oracle build\); TestPort\_PgVerifybackup010ClientUntar
   Kind: impl
   Parent: M0095-0005
   - Proof: prove of the upstream \.pl against goopg passes \(21, 15 lz4/zstd skips\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+  - Done: TestPort\_PgVerifybackup010ClientUntar \(internal/testport/pg\_verifybackup\_010\_client\_untar\_test\.go\): tar backups \(with a ~640kB junk file in the data directory\) with no compression and client\-gzip:5 produce the expected archive set and verify; the lz4 / zstd configurations skip through check\_pg\_config; inventory row VB\-010 is port / yes\.
 - [ ] **M0095-0006 — port pg_archivecleanup/t/010_pg_archivecleanup.pl** (owner 2026-12-12)
   Kind: impl
   Parent: none
