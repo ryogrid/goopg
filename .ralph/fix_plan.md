@@ -3031,9 +3031,11 @@ assert s.count(old)==1
   - Proof: prove of the upstream \.pl against goopg passes \(21, 15 lz4/zstd skips\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
   - Done: TestPort\_PgVerifybackup010ClientUntar \(internal/testport/pg\_verifybackup\_010\_client\_untar\_test\.go\): tar backups \(with a ~640kB junk file in the data directory\) with no compression and client\-gzip:5 produce the expected archive set and verify; the lz4 / zstd configurations skip through check\_pg\_config; inventory row VB\-010 is port / yes\.
-- [ ] **M0095-0006 — port pg_archivecleanup/t/010_pg_archivecleanup.pl** (owner 2026-12-12)
+- [x] **M0095-0006 — port pg_archivecleanup/t/010_pg_archivecleanup.pl** (owner 2026-12-12; done 2026-12-21)
+  Movement: yes — tap pg\_archivecleanup 010 not\-tried → port 51/51; TestPort\_PgArchivecleanup010
   Kind: impl
   Parent: none
+  - Done: prove of the upstream \.pl passed 51/51 as\-is \(it drives PG 18\.3's pg\_archivecleanup with no server\); TestPort\_PgArchivecleanup010 \(internal/testport/pg\_archivecleanup\_010\_test\.go\) transcribes it in order over the pgb001 Utils mirror; inventory row PAC\-010 is port / yes\.
 
 ## M0110 — Additional TAP Test Porting (beyond M0094/M0095) (filed 2026-05-22)
 
