@@ -744,51 +744,7 @@ sends to the server\.
 - tapnode's goopg node does not write Cluster\.pm init's postgresql\.conf additions, so the port appends
   log\_line\_prefix and log\_statement itself\.
 
-## 0004n1 — regclassin resolves pg\_toast names \(done 2026\-12\-20\)
+## Continued
 
-- scripts/t/090\_reindexdb\.pl setup prints `reltoastrelid::regclass` and feeds the name back as
-  `'pg_toast.pg_toast_N'::regclass`\. goopg keeps TOAST relations and their indexes as synthetic OIDs \(parent \+ 100M /
-  \+ 200M\) outside the table and index maps: regclassout rendered them \(ToastRelName\) but regclassin failed 42P01\.
-- regIdentifierInput's regclass arm now resolves a pg\_toast\-qualified name through LookupToastRel before the miss,
-  scoped to the connection's database \(LookupToastRel gained the dbOid argument\)\. The \.pl then runs to its end:
-  64/64 reached, 50 pass; the remaining blockers are filed as 0004n2–n5\.
-- Catalog TOAST tables \(the seeded pg\_toast\_NNNN rows of system catalogs\) still do not resolve by name \(deferral
-  ledger\)\.
-
-## 0004n2a — catalog indexes in pg\_index; regclass for system relations \(done 2026\-12\-20\)
-
-- scripts/t/090\_reindexdb\.pl snapshots pg\_constraint\_oid\_index and pg\_constraint's TOAST index through pg\_class
-  joined with pg\_index and prints them with ::regclass; reindexdb \-\-jobs resolves
-  `'information_schema.sql_features'::regclass`\. goopg's pg\_index listed only user indexes, and regclass could
-  neither print nor read the names of catalog indexes, catalog TOAST relations or information\_schema relations
-  \(none of them are in the table / index maps\)\.
-- The seed generator \(scripts/gen\-pg\-catalog\-seed\-rows\.py\) now also captures seedPgIndexRows, the 163 pg\_index
-  rows of a PG 18\.3 initdb, which PGIndexRowsForDBOid appends to every database's view\.
-- internal/catalog/system\_rel\_names\.go indexes seedPgClassRows by OID and by schema\.name; regclassout,
-  regclassin \(an unqualified name looks in pg\_catalog\) and pg\_table\_is\_visible fall back to it\.
-- Relfilenode / OID changes on REINDEX remain open as 0004n2\.
-
-## 0004n2b — REINDEX builds into a new relfilenode \(done 2026\-12\-20\)
-
-- PG's reindex\_index calls RelationSetNewRelfilenumber: the rebuilt index gets a new file, numbered from the OID
-  counter \(GetNewRelFileNumber\); the new file is removed if the transaction aborts and the old one once it commits;
-  pg\_class\.relfilenode names the new one\. goopg rebuilt the index in place under the file named by its OID, and
-  REINDEX DATABASE had no case at all\.
-- catalog\.Index gained RelFileNodeOID \(zero = named by the OID\) and FileOID\(\); every index locator goes through it:
-  IndexRelFileNode, IndexRealPages, the pg\_class virtual and heap rows \(catalogRelfilenodeForIndex\), the
-  CREATE DATABASE template copy \(which keeps the template's relfilenode, as PG's file copy does\) and the restart
-  reload from pg\_class \(which advances the OID counter past the number\)\.
-- reindexOp\.rebuildIndex allocates the new number, builds into it with the existing bulk build, schedules the new
-  file's removal at abort \(createdRelationStorage\) and the old file's at commit \(dropRelationStorage\), records a
-  session undo of the field, and rewrites the pg\_class heap row\. reindexDatabase rebuilds every user table of the
-  current database in OID order \(system catalogs skipped since PG 16; other sessions' temp tables skipped\)\.
-- Still open: the TOAST index \(0004n2c\), CONCURRENTLY's new OIDs \(0004n2d\), REINDEX SYSTEM \(0004n2e\)\.
-
-## 0004o — scripts/t/091\_reindexdb\_all\.pl faithful port \(done 2026\-12\-21\)
-
-- prove of the upstream \.pl against goopg passes 13/13 with no engine change: reindexdb \-\-all with \-\-system,
-  \-\-schema, \-\-index and \-\-table, the invalid database \(datconnlimit \-2\) skipped by \-\-all, and its FATAL on
-  \-\-dbname\.
-- TestPort\_Scripts091ReindexdbAll replaces the one\-call stub: the \.pl transcribed in order over the pgb001
-  Cluster\.pm / Utils mirror, with issues\_sql\_like reading the server log since each command and PGOPTIONS set as
-  the \.pl sets it\.
+- 0004n onward \(scripts/t/090, 091, 101 ports and their engine children\) continues in
+  [0095\-0004n — reindexdb / vacuumdb script ports](0095-0004n-scripts-reindexdb-vacuumdb-ports.md)\.

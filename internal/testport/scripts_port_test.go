@@ -377,31 +377,6 @@ func TestPort_Scripts100Vacuumdb(t *testing.T) {
 	}
 }
 
-// TestPort_Scripts101VacuumdbAll ports postgres/src/bin/scripts/t/101_vacuumdb_all.pl.
-//
-// Upstream tests:
-//   - vacuumdb --all (vacuums all databases)
-//
-// Skip: requires both VACUUM parenthesized syntax (see 100) and multi-database
-// support (pg_database iteration) for --all.
-func TestPort_Scripts101VacuumdbAll(t *testing.T) {
-	if _, err := exec.LookPath("vacuumdb"); err != nil {
-		t.Skip("vacuumdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_vacuumdb101")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	res, err := c.RunClientTool("vacuumdb", "--all")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("vacuumdb --all failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
 // TestPort_Scripts102VacuumdbStages ports postgres/src/bin/scripts/t/102_vacuumdb_stages.pl.
 //
 // Upstream tests:

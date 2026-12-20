@@ -2931,13 +2931,15 @@ assert s.count(old)==1
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
   - Done: TestPort\_Scripts091ReindexdbAll \(internal/testport/scripts\_091\_reindexdb\_all\_test\.go\) transcribes the \.pl in order over the pgb001 Cluster\.pm / Utils mirror; no engine blocker \(prove 13/13 on 2026\-12\-21\)\. The stub is removed and inventory row D\-005i names the new function\.
-- [ ] **M0095-0004p — faithful re-port of scripts/t/101\_vacuumdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004p — faithful re-port of scripts/t/101\_vacuumdb\_all.pl** \(filed 2026\-12\-19 by M0095\-0004; done 2026\-12\-21\)
+  Movement: yes — tap scripts 101 faithful port 5/5 \(stub 1 → 5 assertions\); prove of the upstream \.pl 5/5
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Scripts101VacuumdbAll \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — ~1 of 3 \(exit 0\)\.
   - Missing upstream sections: log check that VACUUM ran in 2+ databases; invalid-database skip; FATAL on --dbname of the invalid database\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - Done: TestPort\_Scripts101VacuumdbAll \(internal/testport/scripts\_101\_vacuumdb\_all\_test\.go\) transcribes the \.pl in order over the pgb001 Cluster\.pm / Utils mirror; no engine blocker \(prove 5/5 on 2026\-12\-21\)\. The stub is removed and inventory row D\-005c names the new function\.
 - [ ] **M0095-0004q — faithful re-port of scripts/t/102\_vacuumdb\_stages.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
