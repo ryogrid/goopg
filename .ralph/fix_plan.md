@@ -2991,11 +2991,13 @@ assert s.count(old)==1
   - Proof: prove of the upstream \.pl against goopg passes \(32\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
   - Done: TestPort\_PgVerifybackup004Options \(internal/testport/pg\_verifybackup\_004\_options\_test\.go\): \-\-quiet, \-\-format, \-\-progress, \-\-skip\-checksums, \-\-ignore and \-\-exit\-on\-error against a corrupted backup; inventory row VB\-004 is port / yes\.
-- [ ] **M0095-0005e — faithful port of pg\_verifybackup/t/005\_bad\_manifest\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+- [x] **M0095-0005e — faithful port of pg\_verifybackup/t/005\_bad\_manifest\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
+  Movement: yes — tap pg\_verifybackup 005 not\-tried → port 60/60; TestPort\_PgVerifybackup005BadManifest
   Kind: impl
   Parent: M0095-0005
   - Proof: prove of the upstream \.pl against goopg passes \(60\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+  - Done: TestPort\_PgVerifybackup005BadManifest \(internal/testport/pg\_verifybackup\_005\_bad\_manifest\_test\.go\): the thirty malformed manifests verbatim, no node; inventory row VB\-005 is port / yes\.
 - [ ] **M0095-0005f — faithful port of pg\_verifybackup/t/006\_encoding\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
   Kind: impl
   Parent: M0095-0005

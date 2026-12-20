@@ -529,7 +529,7 @@ VB-001,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/001_basic.pl,port
 VB-002,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/002_algorithm.pl,port,yes,-,Faithful port TestPort_PgVerifybackup002Algorithm in internal/testport/pg_verifybackup_002_algorithm_test.go: the .pl transcribed in order over a goopg node with Cluster.pm's allows_streaming settings; 38/38 assertions (M0095-0005b).,,
 ,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/003_corruption.pl,not-tried,no,-,,,
 VB-004,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/004_options.pl,port,yes,-,Faithful port TestPort_PgVerifybackup004Options in internal/testport/pg_verifybackup_004_options_test.go: the .pl transcribed in order over a goopg node with Cluster.pm's allows_streaming settings; 32/32 assertions (M0095-0005d).,,
-,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/005_bad_manifest.pl,not-tried,no,-,,,
+VB-005,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/005_bad_manifest.pl,port,yes,-,Faithful port TestPort_PgVerifybackup005BadManifest in internal/testport/pg_verifybackup_005_bad_manifest_test.go: the .pl transcribed in order with no node; 60/60 assertions (M0095-0005e).,,
 ,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/006_encoding.pl,not-tried,no,-,,,
 ,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/007_wal.pl,not-tried,no,-,,,
 ,client-tools-tap,tap,postgres/src/bin/pg_verifybackup/t/008_untar.pl,not-tried,no,-,,,
