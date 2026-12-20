@@ -2984,11 +2984,13 @@ assert s.count(old)==1
   Parent: M0095-0005
   - Proof: test 1 `pg_basebackup --tablespace-mapping …` of a primary with a tablespace fails, the backup directory is removed, and the \.pl dies at its extra\_file step \(prove 2/2 reached, 0 pass, 2026\-12\-21\)\.
   - Scope: PG keeps pg\_tblspc/<oid> as a symlink to the LOCATION directory \(tablespace\.c create\_tablespace\_directories\) and basebackup\.c sends each tablespace as its own archive; goopg has a directory there and its BASE\_BACKUP tar walker reads it as a file\. Then transcribe the corruption scenarios\.
-- [ ] **M0095-0005d — faithful port of pg\_verifybackup/t/004\_options\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+- [x] **M0095-0005d — faithful port of pg\_verifybackup/t/004\_options\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
+  Movement: yes — tap pg\_verifybackup 004 not\-tried → port 32/32; TestPort\_PgVerifybackup004Options
   Kind: impl
   Parent: M0095-0005
   - Proof: prove of the upstream \.pl against goopg passes \(32\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+  - Done: TestPort\_PgVerifybackup004Options \(internal/testport/pg\_verifybackup\_004\_options\_test\.go\): \-\-quiet, \-\-format, \-\-progress, \-\-skip\-checksums, \-\-ignore and \-\-exit\-on\-error against a corrupted backup; inventory row VB\-004 is port / yes\.
 - [ ] **M0095-0005e — faithful port of pg\_verifybackup/t/005\_bad\_manifest\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
   Kind: impl
   Parent: M0095-0005
