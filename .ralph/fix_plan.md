@@ -3005,11 +3005,13 @@ assert s.count(old)==1
   - Proof: prove of the upstream \.pl against goopg passes \(5\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
   - Done: TestPort\_PgVerifybackup006Encoding \(internal/testport/pg\_verifybackup\_006\_encoding\_test\.go\): \-\-manifest\-force\-encode backup verified with \-\-skip\-checksums; inventory row VB\-006 is port / yes\.
-- [ ] **M0095-0005g — faithful port of pg\_verifybackup/t/007\_wal\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+- [x] **M0095-0005g — faithful port of pg\_verifybackup/t/007\_wal\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
+  Movement: yes — tap pg\_verifybackup 007 not\-tried → port 9/9; TestPort\_PgVerifybackup007Wal
   Kind: impl
   Parent: M0095-0005
   - Proof: prove of the upstream \.pl against goopg passes \(9\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+  - Done: TestPort\_PgVerifybackup007Wal \(internal/testport/pg\_verifybackup\_007\_wal\_test\.go\): missing and relocated pg\_wal, corrupt WAL segment, then a self\-promotion to timeline 2 and a verified backup there; inventory row VB\-007 is port / yes\.
 - [ ] **M0095-0005h — pg\_verifybackup/t/008\_untar\.pl: pg\_basebackup \-\-target server: fails "unexpected payload data"** \(filed 2026\-12\-21 by M0095\-0005\)
   Kind: impl
   Parent: M0095-0005
