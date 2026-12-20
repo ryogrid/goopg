@@ -2972,11 +2972,13 @@ assert s.count(old)==1
   - Proof: prove of the upstream \.pl against goopg passes \(17\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
   - Done: TestPort\_PgVerifybackup001Basic \(internal/testport/pg\_verifybackup\_001\_basic\_test\.go\) over the pgb001 Utils mirror with no node; inventory row VB\-001 is port / yes\.
-- [ ] **M0095-0005b — faithful port of pg\_verifybackup/t/002\_algorithm\.pl** \(filed 2026\-12\-21 by M0095\-0005\)
+- [x] **M0095-0005b — faithful port of pg\_verifybackup/t/002\_algorithm\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
+  Movement: yes — tap pg\_verifybackup 002 not\-tried → port 38/38; TestPort\_PgVerifybackup002Algorithm
   Kind: impl
   Parent: M0095-0005
   - Proof: prove of the upstream \.pl against goopg passes \(38\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
+  - Done: TestPort\_PgVerifybackup002Algorithm \(internal/testport/pg\_verifybackup\_002\_algorithm\_test\.go\): plain and tar backups with each manifest checksum algorithm, verified by pg\_verifybackup; inventory row VB\-002 is port / yes\.
 - [ ] **M0095-0005c — pg\_verifybackup/t/003\_corruption\.pl: pg\_basebackup with a tablespace fails: BASE\_BACKUP reports "tar: read …/pg\_tblspc/16388: is a directory"** \(filed 2026\-12\-21 by M0095\-0005\)
   Kind: impl
   Parent: M0095-0005
