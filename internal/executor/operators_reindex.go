@@ -243,8 +243,16 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 				return nil, err
 			}
 		}
+	case "SYSTEM":
+		// ReindexMultipleTables REINDEX_OBJECT_SYSTEM: every system catalog of
+		// the current database. M0095-0004n2e2. CONCURRENTLY is refused
+		// upstream (M0095-0004n3).
+		if !o.stmt.Concurrently {
+			if err := o.reindexSystemCatalogs(); err != nil {
+				return nil, err
+			}
+		}
 	}
-	// Physical reindex is a no-op in v0.
 	return nil, EOF
 }
 

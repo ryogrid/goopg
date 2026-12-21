@@ -2958,11 +2958,13 @@ assert s.count(old)==1
   Parent: M0095-0004n2e
   - Proof: \.pl test 15 expects pg\_constraint\_oid\_index `relfilenode has changed` after REINDEX SYSTEM; every goopg writer addressed a catalog index file by its OID, so no relfilenode could move \(code read 2026\-12\-21\)\.
   - Done: catalog\.InMemory\.catalogFileNodes \(CatalogRelFileNode / SetCatalogRelFileNode, keyed by catalog heap db, 0 = shared, base/5 shares base/1's entry\); insertCanonicalSysBtreeLeafInDB and mirrorCatalogRelToPostgresDB route through catalogRelFileOID; PGClassRowsForDBOid renders it; initdb\.ReloadCatalogRelFileNodes rebuilds it from the pg\_class heaps at startup\. Fresh cluster \+ restart: no entries, catalog writes unchanged\. Design: 0095\-0004n \(0004n2e1\)\.
-- [ ] **M0095-0004n2e2 — REINDEX SYSTEM / TABLE / INDEX of a non\-mapped catalog rebuilds its indexes into new relfilenodes** \(filed 2026\-12\-21 by M0095\-0004n2e\)
+- [x] **M0095-0004n2e2 — REINDEX SYSTEM / TABLE / INDEX of a non\-mapped catalog rebuilds its indexes into new relfilenodes** \(filed 2026\-12\-21 by M0095\-0004n2e\)
   Kind: impl
   Parent: M0095-0004n2e
   - Proof: \.pl test 15 expects `pg_constraint|pg_constraint_oid_index|OID is unchanged|relfilenode has changed` after REINDEX SYSTEM; goopg's REINDEX SYSTEM does nothing \(prove 2026\-12\-20\)\.
   - Scope: reindex\_index for a catalog index: allocate a new relfilenode, build a metapage\-only file and insert every live heap row's key \(catalogIndexDefs / buildCatalogIndexTuple; cstring name keys as sysBtreeUsesCstringKeys decides\), persist through the relation's pg\_class heap row \(an UPDATE of relfilenode — draft helper setCatalogRelfilenode kept at tmp/m0110a/sys\_catalog\_relfilenode\.go\.txt\), drop the old file at commit, mirror base/1 → base/5\. REINDEX SYSTEM processes every non\-mapped catalog; mapped ones need the relmapper \(ledger\)\.
+  - Done 2026\-12\-21: reindexOp\.reindexSystemCatalogs / reindexCatalogIndex / fillCatalogIndex \(reindex\_catalog\.go\) \+ setCatalogRelfilenode \(sys\_catalog\_relfilenode\.go\) for the catalogs of catalogRebuildColumns \(pg\_constraint, pg\_inherits, pg\_statistic\(\_ext\), pg\_publication\_rel, pg\_policy, pg\_am, pg\_amop, pg\_amproc, pg\_depend\)\. Found: DefaultDBOid == PostgresDBOid == 5 \(base/1 is template1\), so no base/1→base/5 step is needed\. REINDEX TABLE/INDEX of a catalog and mapped/shared catalogs: ledger\. Design: 0095\-0004n \(0004n2e2\)\.
+  Movement: none on the tap count — tap scripts 090 stays 54/64, test 15's pg\_constraint\_oid\_index line now matches PG \(only the catalog TOAST index line differs: n2e3\); TestReindexSystemRebuildsCatalogIndexes
 - [ ] **M0095-0004n2e3 — REINDEX SYSTEM gives a catalog's TOAST index a new relfilenode** \(filed 2026\-12\-21 by M0095\-0004n2e\)
   Kind: impl
   Parent: M0095-0004n2e

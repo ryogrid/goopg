@@ -186,3 +186,33 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
     heap rows \(catalogIndexDefs\) into a new file, for REINDEX SYSTEM / TABLE / INDEX of a catalog\.
   - n2e3: the catalog TOAST index\.
   - Mapped catalogs need a relmapper write path \(ledger\)\.
+
+## 0004n2e2 — REINDEX SYSTEM rebuilds non\-mapped catalog indexes into new relfilenodes \(done 2026\-12\-21\)
+
+- **Code:** reindexOp\.reindexSystemCatalogs \(internal/executor/reindex\_catalog\.go\) runs for REINDEX SYSTEM\. For
+  every index catalogIndexDefs gives of the catalogs in catalogRebuildColumns, reindexCatalogIndex does the
+  following:
+  - Creates a new relfilenode with the old file's metapage shape \(allequalimage kept, no root\), scheduled for
+    removal on abort\.
+  - Calls setCatalogRelfilenode \(sys\_catalog\_relfilenode\.go\): a heap UPDATE of the relation's own pg\_class row,
+    with entries in both pg\_class indexes, the in\-memory map, an undo and a relcache invalidation\.
+  - Inserts every live heap row's key through insertCanonicalSysBtreeLeafInDB, now routed to the new file\.
+  - Drops the old file at commit\.
+  - The catalogs covered are pg\_constraint, pg\_inherits, pg\_statistic, pg\_statistic\_ext, pg\_publication\_rel,
+    pg\_policy, pg\_am, pg\_amop, pg\_amproc and pg\_depend\.
+- **Correction to 0004n2e1:** catalog\.DefaultDBOid and PostgresDBOid are both 5\. base/1 is template1, which goopg
+  does not write at runtime, and the "base/1 → base/5 mirror" copies 5 onto 5\. REINDEX SYSTEM in postgres
+  therefore leaves template1's catalog files alone, as in PG\.
+- **Result:**
+  - The pg\_constraint\_oid\_index line of 090 test 15 now matches PG\. The test still fails on the catalog TOAST
+    index line \(0004n2e3\), so prove stays at 54/64\.
+  - Probed: the new file holds exactly the live heap rows' keys, sorted; the old file is gone after commit; the
+    relfilenode survives a restart, and later catalog writes land in the new file\.
+  - TestReindexSystemRebuildsCatalogIndexes \(internal/testport\)\.
+- **Remaining \(ledger\):**
+  - Mapped catalogs: pg\_class, pg\_attribute, pg\_type and pg\_proc go through the relmapper, as do the shared
+    catalogs\.
+  - Catalogs with explicit inserters outside catalogIndexDefs, such as pg\_namespace and pg\_attrdef, are not
+    rebuilt\.
+  - REINDEX TABLE / INDEX of a catalog relation is not wired\.
+  - The rebuilt tree keeps goopg's name\-key layout for name keys \(sysBtreeUsesCstringKeys\)\.
