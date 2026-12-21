@@ -10,7 +10,6 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
-	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
@@ -87,14 +86,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 				case libpq.FieldHint:
 					qerr.Hint = f.Value
 				}
-			}
-			// M0134-0155: a PARSE-time error inside an explicit transaction
-			// aborts the block (25P02 for subsequent statements) — same
-			// postgres.c semantics as the simple-query path's parse-error
-			// gate and this file's M0132-S5 execution-error gates.
-			if connTx != nil && connTx.InExplicit() {
-				connTx.Fail()
-				connTx.ReleasePinnedSnapshotOnFail(s.cfg.TxnMgr)
 			}
 			return nil, qerr
 		}
@@ -184,9 +175,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// statement self-sees the block's earlier writes) instead of beginning and
 	// committing one of its own. Mirrors dispatch.go's identical branch.
 	inBlock := connTx != nil && connTx.InExplicit()
-	var tx transam.Transaction
+	own := &ownXact{s: s, connTx: connTx, sess: sess, slot: []int32{procNum}}
 	if inBlock {
-		tx = connTx.Tx()
+		own.tx = connTx.Tx()
 	} else {
 		// Out of block: this Execute owns its transaction, which lives on the
 		// connection's OWN ProcArray slot — exactly as the simple path does
@@ -197,42 +188,29 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 		// on a DIFFERENT connection's slot, where `Begin` unconditionally
 		// clobbers whatever is there, producing `mvcc: unknown transaction`
 		// aborts (doc 09 §5 I3). M0132-S7.
-		var err error
-		tx, err = s.cfg.TxnMgr.Begin(sessionDefaultIsolation(sess), procNum)
-		if err != nil {
+		if err := own.begin(); err != nil {
 			return nil, &extendedQueryError{Code: errcodes.SystemError, Message: err.Error()}
 		}
 	}
-	ownTx := !inBlock
-	if ownTx {
+	if own.open {
 		// The GUC side of this Execute's own transaction (see dispatch.go):
 		// set_config(..., true) values end with it, an abort undoes its plain
 		// SETs. An Execute is never an implicit block.
 		sess.BeginImplicitTransaction(false)
 	}
-	commit := false
-	var advisoryReleaseTarget any
-	var ectx *executor.Context
 	defer func() {
 		// Only a transaction this Execute began is finalised here; a block's
 		// transaction outlives the Execute and is finalised by its COMMIT /
 		// ROLLBACK (or by connection teardown).
-		sess.EndImplicitTransaction(commit)
-		if ownTx && !commit {
-			// What the failed statement had done to the in-memory catalog, as on
-			// the simple path (dispatch.go). M0149-0001h1a25.
-			if ectx != nil {
-				if bs, ok := ectx.Session.(*executor.BasicSession); ok && !bs.InExplicitTransaction() {
-					executor.ProcessRollbackUndos(ectx, bs)
-				}
-			}
-			_ = s.cfg.TxnMgr.Rollback(tx)
-			executor.ReleaseAdvisoryTransactionLocks(advisoryReleaseTarget)
+		if own.open {
+			own.abortUnlessReported()
+			return
 		}
+		sess.EndImplicitTransaction(true)
 	}()
 	// An RR/SSI transaction pins its snapshot at its first snapshot-taking
 	// statement, not at BEGIN (see dispatch.go). M0095-0004i12.
-	snap, err := s.statementSnapshot(tx, takesSnapshot)
+	snap, err := s.statementSnapshot(own.tx, takesSnapshot)
 	if err != nil {
 		return nil, &extendedQueryError{Code: errcodes.SystemError, Message: err.Error()}
 	}
@@ -242,7 +220,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 		return nil, perr
 	}
 
-	ectx = executor.NewContext()
+	ectx := executor.NewContext()
+	own.ectx = ectx
 	// Stage 9 (D4.2): tear down SubPlan rescan handles with the
 	// statement's Context (see dispatch.go for rationale).
 	defer ectx.CloseSubPlans()
@@ -261,7 +240,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	s.wireExtensionRows(ectx, dbName) // per-database pg_extension (M0110-0003 gap #7c)
 	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.MultiXact = s.cfg.MultiXact
-	ectx.Tx = tx
+	ectx.Tx = own.tx
 	// The connection's ProcArray slot. The simple path sets this from
 	// connTx.ProcNum (dispatch.go); the extended path must too, or
 	// applyTransactionVerb's `BEGIN ISOLATION LEVEL <level>` re-begin
@@ -412,9 +391,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// xact-scoped advisory locks release under it at txn end (not the
 	// BasicSession, which is nil before the first BEGIN). M0118-0003.
 	if ectx.AdvisorySessionIdentity != nil {
-		advisoryReleaseTarget = ectx.AdvisorySessionIdentity
+		own.advisoryOwner = ectx.AdvisorySessionIdentity
 	} else if ectx.Session != nil {
-		advisoryReleaseTarget = ectx.Session
+		own.advisoryOwner = ectx.Session
 	}
 	ectx.PubSub = s.cfg.PubSub
 	ectx.WAL = s.cfg.WAL
@@ -471,18 +450,18 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// DROP TABLE / DROP FUNCTION appliers, enum-DDL undo, the NOTIFY publish)
 	// rather than a hand-written re-derivation of it.
 	if isTxVerb {
-		// autoCommit means the same thing it does on the simple path: "this
+		// own.open means the same thing it does on the simple path: "this
 		// dispatch still owns the transaction". applyTransactionVerb clears it
 		// when BEGIN promotes the transaction into the block, which is exactly
 		// the signal that the deferred rollback above must not fire.
-		autoCommit := ownTx
-		if out := s.applyTransactionVerb(ectx, connTx, txNode, &autoCommit); out.Handled {
-			if !autoCommit {
-				commit = true
-			}
+		if out := s.applyTransactionVerb(ectx, connTx, txNode, &own.open); out.Handled {
 			s.writeBackConnTxState(ectx, connTx)
 			if out.Err != nil {
 				return nil, extendedQueryErrorFromVerb(out.Err)
+			}
+			// Still open after a COMMIT or ROLLBACK outside a block.
+			if err := own.commit(); err != nil {
+				return nil, newExtendedQueryError(err)
 			}
 			return &extendedQueryResult{CommandTag: out.Tag, WarnFields: verbWarnFields(out)}, nil
 		}
@@ -588,39 +567,20 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// is one statement regardless of whether it owns its transaction or joins
 	// an explicit block, so this must run for BOTH cases — PG's constraint
 	// trigger queue fires at end of the SQL statement, not end of transaction.
-	// A violation here surfaces as this Execute's own error; ownTx leaves
-	// commit=false so the deferred rollback above fires, and an in-block
+	// A violation here surfaces as this Execute's own error: its own
+	// transaction is still open and is aborted, and an in-block
 	// violation is reported to the caller, which marks the block failed
 	// exactly like any other in-block statement error (handleExecuteFrame →
 	// failExplicitBlock). b4-s1-stmt-end-unique.
-	if bs, ok := ectx.Session.(*executor.BasicSession); ok {
-		if drainErr := executor.RunStmtEndDeferredUniqueChecks(ectx, bs); drainErr != nil {
-			qerr := &extendedQueryError{Code: errcodes.UniqueViolation, Message: drainErr.Error()}
-			if ee, eok := drainErr.(*executor.ExecError); eok {
-				if ee.Code != "" {
-					qerr.Code = errcodes.Code(ee.Code)
-				}
-				qerr.Message = ee.Message
-				qerr.Detail = ee.Detail
-			}
-			return nil, qerr
-		}
+	if err := own.endStatement(); err != nil {
+		return nil, newExtendedQueryError(err)
 	}
 	// M0132-S3: only an Execute that began its own transaction commits one.
 	// In a block the work stays uncommitted until the client's COMMIT, and the
 	// transaction-scoped advisory locks stay held for the block.
-	if ownTx {
-		if err := ectx.CommitTransaction(tx); err != nil {
-			return nil, &extendedQueryError{Code: errcodes.SystemError, Message: err.Error()}
-		}
-		executor.ReleaseAdvisoryTransactionLocks(advisoryReleaseTarget)
-		// NOTIFY becomes visible to listeners at the notifying transaction's
-		// commit; publish any buffer accumulated by this autocommit Execute
-		// (e.g. by a `SELECT pg_notify(…)`). Mirrors dispatch.go:1108. M0132-S12.
-		s.publishPendingNotify(connTx)
+	if err := own.commit(); err != nil {
+		return nil, newExtendedQueryError(err)
 	}
-	commit = true
-	sess.EndImplicitTransaction(true)
 	s.writeBackConnTxState(ectx, connTx)
 
 	res.CommandTag = commandTagFor(node, op, rowCount)

@@ -65,7 +65,10 @@ All rows of a4 §2.3, §2.4 and §2.6 are converted. Existing defects in the way
 
 **Mechanism for ordering on the wire.** `writeQueryError` writes ErrorResponse and ReadyForQuery together from about 95 call sites, and tags are
 written at many more. Rather than editing them, the per-connection frame writer gets (a) a *pending CommandComplete* slot that the commit
-step flushes or drops, and (b) a hook that runs before ReadyForQuery, in which abort cleanup and its warnings happen. Three COPY paths that ignore commit errors must report them.
+step flushes or drops, and (b) a hook that runs right after each ErrorResponse, in which abort cleanup and its warnings happen. That is
+where `PostgresMain` aborts (`EmitErrorReport`, then `AbortCurrentTransaction`), so warnings arrive between ErrorResponse and ReadyForQuery on the
+simple protocol, and before the skip to Sync on the extended one, which writes no ReadyForQuery with the error. Transactions the server opens
+itself (simple message, Execute, COPY) share one type, `ownXact` (`internal/postmaster/xact.go`), whose abort that hook runs. Three COPY paths that ignore commit errors must report them.
 
 A notice variant with CONTEXT is added, and the extended protocol gets inline
 notices, because `pgfdw_report_error(WARNING)` uses both.

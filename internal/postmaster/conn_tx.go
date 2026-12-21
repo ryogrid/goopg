@@ -226,6 +226,12 @@ type connTxState struct {
 	// across ALL active levels, the way async.c collapses duplicate
 	// same-transaction notifications. M0118-0009.
 	pendingNotify []notifyLevel
+	// ownXact is the open transaction of a client outside a transaction block
+	// (nil inside one and between statements).
+	ownXact *ownXact
+	// abortsOnError is set once the connection's writer aborts the current
+	// transaction after each ErrorResponse (installXactHooks).
+	abortsOnError bool
 }
 
 // notifyLevel holds one (sub)transaction level's buffered notifications.

@@ -2119,7 +2119,11 @@ func (s *Server) sendStartupReply(w *libpq.FrameWriter, sess *misc.SessionRegist
 // transaction is active (auto-commit statements finish their own per-statement
 // transaction inline).
 func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Logger) {
-	if connTx == nil || !connTx.InExplicit() || s.cfg.TxnMgr == nil {
+	if connTx == nil || s.cfg.TxnMgr == nil {
+		return
+	}
+	connTx.abortOwnXact() // a COPY FROM STDIN the client abandoned
+	if !connTx.InExplicit() {
 		return
 	}
 	// As on ROLLBACK, what the transaction changed outside its heap rows
@@ -2231,7 +2235,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// whether the failed block still needs a ROLLBACK, and a permanent 'I' made
 	// it skip that ROLLBACK and abort on the next BEGIN with 25P02
 	// (AI-20260810-011258-006). See connTxState.wireStatus.
-	w.TxStatusFn = connTx.wireStatus
+	s.installXactHooks(w, connTx)
 	// Honor client_min_messages for every NOTICE/WARNING this connection
 	// emits. The GUC is read through the session registry on each message
 	// rather than snapshotted, so a mid-session `SET client_min_messages`
@@ -2435,13 +2439,8 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 					entry.clearQueryCancel()
 					queryCancel()
 					if errors.Is(err, errQueryErrorSent) {
-						// Error + ReadyForQuery already sent cleanly. The
-						// ERROR aborts an open transaction block, as any
-						// error does in PG (M0149-0069a1).
-						if connTx.InExplicit() {
-							connTx.Fail()
-							connTx.ReleasePinnedSnapshotOnFail(s.cfg.TxnMgr)
-						}
+						// Error + ReadyForQuery already sent cleanly, which
+						// aborted an open transaction block (M0149-0069a1).
 						break
 					}
 					if errors.Is(err, replication.ErrWalSndDone) {

@@ -1,7 +1,10 @@
 package postmaster
 
 import (
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // preCommit is the part of CommitTransaction (xact.c) that may still fail and
@@ -49,4 +52,175 @@ func runDeferredConstraints(ctx *executor.Context, sess *executor.BasicSession) 
 		}
 	}
 	return nil
+}
+
+// ownXact is a transaction the server opened for a client that is not in a
+// transaction block: the one a simple-query message, an extended-protocol
+// Execute or a COPY runs in. It is committed by commit, or aborted by abort
+// once the statement's ErrorResponse has gone out (connTxState.abortOwnXact).
+type ownXact struct {
+	s      *Server
+	connTx *connTxState // may be nil (tests without connection state)
+	sess   *misc.SessionRegistry
+	slot   []int32 // the connection's ProcArray slot; none lets the manager pick
+	tx     transam.Transaction
+	// open is cleared when the transaction ends or when a BEGIN turns it into
+	// the connection's transaction block; dispatch passes &open around as its
+	// auto-commit flag.
+	open bool
+	// ectx is the statement's context, set as soon as it exists.
+	ectx *executor.Context
+	// advisoryOwner holds the transaction's advisory locks.
+	advisoryOwner any
+	// releaseLocks drops the locks of the statement; may be nil.
+	releaseLocks func()
+}
+
+// begin starts the transaction (StartTransaction) at the session's default
+// isolation level.
+func (x *ownXact) begin() error {
+	tx, err := x.s.cfg.TxnMgr.Begin(sessionDefaultIsolation(x.sess), x.slot...)
+	if err != nil {
+		return err
+	}
+	x.tx, x.open = tx, true
+	if x.connTx != nil {
+		x.connTx.setOwnXact(x)
+	}
+	return nil
+}
+
+// beginNext starts the transaction that follows a COMMIT or ROLLBACK inside a
+// message or a procedure and points the statement's context at it.
+func (x *ownXact) beginNext() error {
+	if err := x.begin(); err != nil {
+		return err
+	}
+	snap, err := x.s.cfg.TxnMgr.SnapshotFor(x.tx)
+	if err != nil {
+		return err // the caller reports it, which aborts x
+	}
+	x.ectx.Tx, x.ectx.Snap = x.tx, snap
+	return nil
+}
+
+// endStatement runs the checks that are due at the end of a statement
+// (AfterTriggerEndQuery): DEFERRABLE unique constraints that are not deferred.
+func (x *ownXact) endStatement() error {
+	if bs, ok := x.ectx.Session.(*executor.BasicSession); ok {
+		return executor.RunStmtEndDeferredUniqueChecks(x.ectx, bs)
+	}
+	return nil
+}
+
+// commit is CommitTransaction; it does nothing when x belongs to a transaction
+// block. On error the transaction is still open and the caller must report the
+// error, which aborts it.
+func (x *ownXact) commit() error {
+	if !x.open {
+		return nil
+	}
+	if err := x.s.preCommit(x.ectx, x.connTx, false); err != nil {
+		return err
+	}
+	if err := x.ectx.CommitTransaction(x.tx); err != nil {
+		return err
+	}
+	x.finish()
+	x.s.publishPendingNotify(x.connTx)
+	x.sess.EndImplicitTransaction(true)
+	return nil
+}
+
+// abort is AbortTransaction. It does nothing when x already ended or belongs
+// to a transaction block.
+func (x *ownXact) abort() {
+	if !x.open {
+		return
+	}
+	x.connTx.dropPortals()
+	if x.ectx != nil {
+		// What the failed statements had done outside their heap rows, such as
+		// the in-memory registration of a relation created earlier in the same
+		// message, is put back while the XID is still live.
+		if bs, ok := x.ectx.Session.(*executor.BasicSession); ok && !bs.InExplicitTransaction() {
+			executor.ProcessRollbackUndos(x.ectx, bs)
+		}
+	}
+	_ = x.s.cfg.TxnMgr.Rollback(x.tx)
+	x.finish()
+	if x.connTx != nil {
+		x.connTx.takePendingNotify() // AtAbort_Notify
+	}
+	x.sess.EndImplicitTransaction(false)
+}
+
+// chain is SPI_commit / SPI_rollback: it ends the transaction and starts the
+// next one for the procedure to go on in. Settings made with SET LOCAL and the
+// undo records of the statement's session end with the transaction.
+func (x *ownXact) chain(rollback bool) error {
+	if rollback {
+		x.abort()
+	} else if err := x.commit(); err != nil {
+		return err
+	}
+	if bs, ok := x.ectx.Session.(*executor.BasicSession); ok {
+		bs.EndExplicitTransaction()
+	}
+	x.sess.BeginImplicitTransaction(false)
+	return x.beginNext()
+}
+
+// finish is what commit and abort share once the transaction's fate is known.
+func (x *ownXact) finish() {
+	x.open = false
+	if x.connTx != nil {
+		x.connTx.setOwnXact(nil)
+	}
+	executor.ReleaseAdvisoryTransactionLocks(x.advisoryOwner)
+	if x.releaseLocks != nil {
+		x.releaseLocks()
+	}
+}
+
+// abortUnlessReported is abort for a function that returns its error instead
+// of writing it. When the connection's writer aborts after each ErrorResponse
+// that is left to happen, so that the client sees the error before anything the
+// abort has to say.
+func (x *ownXact) abortUnlessReported() {
+	if x.connTx == nil || !x.connTx.abortsOnError {
+		x.abort()
+	}
+}
+
+// setOwnXact records the transaction abortOwnXact has to end.
+func (c *connTxState) setOwnXact(x *ownXact) {
+	c.mu.Lock()
+	c.ownXact = x
+	c.mu.Unlock()
+}
+
+// abortOwnXact aborts the open transaction of a client outside a block, if any.
+func (c *connTxState) abortOwnXact() {
+	c.mu.Lock()
+	x := c.ownXact
+	c.mu.Unlock()
+	if x != nil {
+		x.abort()
+	}
+}
+
+// installXactHooks connects a connection's frame writer to its transaction
+// state: the status byte of ReadyForQuery, and AbortCurrentTransaction, which
+// PostgresMain runs after sending an ErrorResponse and before anything else.
+func (s *Server) installXactHooks(w *libpq.FrameWriter, connTx *connTxState) {
+	connTx.abortsOnError = true
+	w.TxStatusFn = connTx.wireStatus
+	w.OnErrorSent = func() {
+		connTx.abortOwnXact()
+		if connTx.InExplicit() && !connTx.IsFailed() {
+			connTx.Fail()
+			connTx.ReleasePinnedSnapshotOnFail(s.cfg.TxnMgr)
+		}
+	}
 }
