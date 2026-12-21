@@ -1031,13 +1031,6 @@ type Context struct {
 	// to close over CurrentDatabaseOid. M0122-0007 4e follow-up 36.
 	PgForeignServerRows func() [][]string
 
-	// PgUserMappingsRows mirrors PgForeignServerRows above for the
-	// pg_user_mappings catalog table: it lists CurrentDatabaseOid's own
-	// CREATE USER MAPPING'd mappings rather than always DefaultDBOid's
-	// (catalog.InMemory's PGUserMappingsRowsForDBOid). Wired by the server
-	// to close over CurrentDatabaseOid. M0122-0007 4e follow-up 37.
-	PgUserMappingsRows func() [][]string
-
 	// PgCollationRows mirrors PgForeignServerRows above for the pg_collation
 	// catalog table: it lists CurrentDatabaseOid's own CREATE COLLATION'd
 	// collations (plus the shared BKI-pinned builtins) rather than always

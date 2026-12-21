@@ -970,7 +970,7 @@ func TestPgUserMappingsRowsScopedToConnectionDBOid(t *testing.T) {
 		t.Fatalf("user mapping OIDs: default=%d other=%d, want distinct non-zero OIDs", defaultOID, otherOID)
 	}
 
-	defaultRows := im.PGUserMappingsRowsForDBOid(catalog.DefaultDBOid)
+	defaultRows := im.PGUserMappingsRowsForDBOid(catalog.DefaultDBOid, nil)
 	if !pgForeignTableRowsContainFtrelid(defaultRows, defaultOID) {
 		t.Fatal("DefaultDBOid's pg_user_mappings rows are missing its own mapping")
 	}
@@ -978,7 +978,7 @@ func TestPgUserMappingsRowsScopedToConnectionDBOid(t *testing.T) {
 		t.Fatal("DefaultDBOid's pg_user_mappings rows include otherDBOid's mapping")
 	}
 
-	otherRows := im.PGUserMappingsRowsForDBOid(otherDBOid)
+	otherRows := im.PGUserMappingsRowsForDBOid(otherDBOid, nil)
 	if !pgForeignTableRowsContainFtrelid(otherRows, otherOID) {
 		t.Fatal("otherDBOid's pg_user_mappings rows are missing its own mapping")
 	}

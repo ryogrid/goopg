@@ -13164,9 +13164,24 @@ func (c *InMemory) registerSystemTables() {
 	// with no options it emits the bare `CREATE USER MAPPING FOR <usename> SERVER
 	// <srv>;`. DU-002 slice 377 (options: slice 379).
 	pgUserMappings.VirtualRows = func() [][]string {
-		return c.PGUserMappingsRowsForDBOid(DefaultDBOid)
+		// The executor builds the rows with the options the current role may
+		// see; whatever reads them here knows no role.
+		return c.PGUserMappingsRowsForDBOid(DefaultDBOid, nil)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_user_mappings"] = pgUserMappings
+
+	pgUserMapping := &Table{
+		Schema: "pg_catalog", Name: "pg_user_mapping", Virtual: true,
+		Columns: []Column{
+			{Name: "oid", Type: Type{Name: "oid"}, Ordinal: 0},
+			{Name: "umuser", Type: Type{Name: "oid"}, Ordinal: 1},
+			{Name: "umserver", Type: Type{Name: "oid"}, Ordinal: 2},
+			{Name: "umoptions", Type: Type{Name: "text[]"}, Ordinal: 3},
+		},
+	}
+	pgUserMapping.VirtualRows = func() [][]string { return c.PGUserMappingRowsForDBOid(DefaultDBOid) }
+	pgUserMapping.VirtualRowsForDB = c.PGUserMappingRowsForDBOid
+	c.ns(DefaultDBOid).tables["pg_catalog.pg_user_mapping"] = pgUserMapping
 
 	// pg_default_acl — default-ACL catalog (OID 826). After getForeignServers,
 	// pg_dump's getUserMappings short-circuits (no foreign servers → no catalog
@@ -21654,38 +21669,62 @@ func (c *InMemory) UnregisterUserMappingDuringRecovery(user, server string, dbOi
 	delete(c.userMappings, userMappingKey(resolveDBOid(dbOid), user, server))
 }
 
-// PGUserMappingsRowsForDBOid builds the pg_user_mappings catalog row-set for
-// dbOid's own registered user mappings (mirrors PGForeignServerRowsForDBOid's
-// per-connection dbOid scoping). registerSystemTables's VirtualRows closure
-// calls this with DefaultDBOid so every existing caller (server dispatch
-// without a per-connection PgUserMappingsRows wire-up, every test) sees
-// byte-identical behavior; a per-connection dbOid is wired in via
-// executor.Context.PgUserMappingsRows (internal/server/dispatch.go's
-// wireExtensionRows). M0122-0007 4e follow-up 37.
-func (c *InMemory) PGUserMappingsRowsForDBOid(dbOid uint32) [][]string {
+// PGUserMappingsRowsForDBOid builds the pg_user_mappings rows of dbOid's
+// database. The mapping options hold remote passwords, so umoptions is NULL
+// except where showOptions says the current role may see it; a caller that
+// knows no role passes nil and gets none.
+func (c *InMemory) PGUserMappingsRowsForDBOid(dbOid uint32, showOptions func(umuser uint32, srv *ForeignServer) bool) [][]string {
 	mappings := c.ListUserMappings(dbOid)
-	if len(mappings) == 0 {
-		return nil
-	}
 	out := make([][]string, 0, len(mappings))
 	for _, m := range mappings {
-		usename := m.UmUser
-		umuser := uint32(0) // ACL_ID_PUBLIC
-		if usename == "" || strings.EqualFold(usename, "public") {
-			usename = "public"
-		} else if oid, ok := c.RoleOID(m.UmUser); ok {
-			umuser = oid
+		srv, ok := c.LookupForeignServer(m.SrvName, dbOid)
+		if !ok {
+			continue // the view joins pg_foreign_server
+		}
+		usename, umuser := "public", c.userMappingUserOID(m)
+		if umuser != 0 {
+			usename = m.UmUser
+		}
+		options := ""
+		if showOptions != nil && showOptions(umuser, srv) {
+			options = optionsArrayLiteral(m.Options)
 		}
 		out = append(out, []string{
-			strconv.FormatUint(uint64(m.OID), 10),                                // umid
-			strconv.FormatUint(uint64(c.ForeignServerOID(m.SrvName, dbOid)), 10), // srvid
-			m.SrvName,                              // srvname
-			strconv.FormatUint(uint64(umuser), 10), // umuser
-			usename,                                // usename
-			optionsArrayLiteral(m.Options),         // umoptions text[] ("{name=value,…}" or "" for NULL)
+			strconv.FormatUint(uint64(m.OID), 10),   // umid
+			strconv.FormatUint(uint64(srv.OID), 10), // srvid
+			m.SrvName,                               // srvname
+			strconv.FormatUint(uint64(umuser), 10),  // umuser
+			usename,                                 // usename
+			options,                                 // umoptions text[]; "" is NULL
 		})
 	}
 	return out
+}
+
+// PGUserMappingRowsForDBOid builds the rows of pg_user_mapping itself, which
+// only superusers may read (isPublicRevokedCatalog).
+func (c *InMemory) PGUserMappingRowsForDBOid(dbOid uint32) [][]string {
+	dbOid = NamespaceDBOid(dbOid)
+	mappings := c.ListUserMappings(dbOid)
+	out := make([][]string, 0, len(mappings))
+	for _, m := range mappings {
+		out = append(out, []string{
+			strconv.FormatUint(uint64(m.OID), 10),
+			strconv.FormatUint(uint64(c.userMappingUserOID(m)), 10),
+			strconv.FormatUint(uint64(c.ForeignServerOID(m.SrvName, dbOid)), 10),
+			optionsArrayLiteral(m.Options),
+		})
+	}
+	return out
+}
+
+// userMappingUserOID is pg_user_mapping.umuser: 0 for PUBLIC.
+func (c *InMemory) userMappingUserOID(m *UserMapping) uint32 {
+	if m.UmUser == "" || strings.EqualFold(m.UmUser, "public") {
+		return 0
+	}
+	oid, _ := c.RoleOID(m.UmUser)
+	return oid
 }
 
 // Cast is a user-defined cast (CREATE CAST (source AS target) …). goopg does not
