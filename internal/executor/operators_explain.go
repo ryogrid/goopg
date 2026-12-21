@@ -6390,6 +6390,20 @@ func formatCrossIntLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, quali
 // from t (otherCast; "" for none).
 func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text string, ok bool) {
 	name := strings.ToLower(t.Name)
+	if c, isStr := lit.(*optimizer.StringConst); isStr && !c.IsUntyped() && !c.BitString {
+		// A text constant is not coerced: the operator is text's, and a bpchar
+		// or varchar operand is cast to it.
+		switch name {
+		case "char", "character", "bpchar":
+			if name == "bpchar" || len(t.Args) > 0 {
+				return "text", quoteLiteral(c.Value) + "::text", true
+			}
+			return "", "", false
+		case "text", "varchar", "character varying":
+		default:
+			return "", "", false
+		}
+	}
 	switch name {
 	case "int", "integer", "int4", "smallint", "int2", "bigint", "int8":
 		switch c := lit.(type) {

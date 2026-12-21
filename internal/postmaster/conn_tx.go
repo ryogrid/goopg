@@ -728,9 +728,12 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 }
 
 type preparedStatementDef struct {
-	stmt        parser.Stmt
-	sql         string   // original PREPARE … AS … text for pg_prepared_statements
-	paramTypes  []string // declared parameter types from PREPARE (…); nil = no declaration
+	stmt       parser.Stmt
+	sql        string   // original PREPARE … AS … text for pg_prepared_statements
+	paramTypes []string // declared parameter types from PREPARE (…); nil = no declaration
+	// declared is PREPARE's own type list for the planner. paramTypes cannot
+	// serve: SetParamTypes replaces it with inferred names, without array marks.
+	declared    []catalog.Type
 	resultTypes []string // inferred output column types; nil = unknown
 	// resultNames holds the output column names captured at PREPARE time,
 	// parallel to resultTypes. Used by EXECUTE to detect a result-type change
@@ -776,7 +779,7 @@ func (ps *preparedStatements) Store(name string, stmt parser.Stmt, sql string, p
 	if _, exists := ps.stmts[name]; exists {
 		return false
 	}
-	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes}
+	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes)}
 	return true
 }
 

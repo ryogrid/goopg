@@ -14,8 +14,11 @@ means the same thing on the remote server depends on exactly those properties.
 
 `foldQualConstants` runs before the join search and drops types: `'ab' || ' '` becomes a bare `StringConst`, indistinguishable from an unknown literal, and
 goopg itself already compares it wrongly with a `bpchar` column. `ParamRef` has no type either; the declared types stay in the postmaster, so every `c = $1` would remain local.
-Therefore, before the resolver is written: `StringConst`, `NullConst` and `ParamRef` get a resolved type (type OID, typmod, *unknown* as an explicit value), set by the folder, by casts and by
-the PREPARE/Parse paths; parameter types join `planCacheKey`. A folded constant without a type is not shippable.
+Therefore, before the resolver is written, `StringConst`, `NullConst` and `ParamRef` get a `Type`: a `catalog.Type`, as every other typed node of the
+optimizer has. Its name is `unknown` for a query literal, a bare NULL and an undeclared parameter; the folder records the type of what it folds to
+(`text` for `'ab' || ' '`), and an **empty** name says that nobody recorded a type, which is not shippable. Declared parameter types reach the planner through
+`SearchPathCatalog.ParamTypes` (PREPARE's list, the Parse message's OIDs) and are part of the plan-cache key (`extendedPlanFingerprint`).
+`InExpr` also keeps how it was written (`Quantified`, `SplicedArray`, `SplicedCasts`), because `x IN (a, b)` and `x = ANY (ARRAY[a, b])` type their items differently.
 
 ## 2. Resolved IR
 

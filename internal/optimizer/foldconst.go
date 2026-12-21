@@ -82,10 +82,13 @@ func FoldConstants(e Expr) Expr {
 		for i, item := range x.List {
 			folded[i] = FoldConstants(item)
 		}
+		if !x.Quantified && x.AnyOp == 0 && !x.NotEqualAny {
+			untypeInListTexts(folded)
+		}
 		// Subquery rides alongside Plan: this arm REBUILDS the node, so a
 		// field it forgets is a field the rest of the planner never sees
 		// (M0142-0008a-3i-route-a — the retention test caught exactly this).
-		return &InExpr{pos: x.pos, Operand: FoldConstants(x.Operand), Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, Plan: x.Plan, Subquery: x.Subquery, List: folded, IsNonCorrelated: x.IsNonCorrelated, ParParam: x.ParParam, Args: x.Args, UnknownEqFalse: x.UnknownEqFalse}
+		return &InExpr{pos: x.pos, Operand: FoldConstants(x.Operand), Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, Plan: x.Plan, Subquery: x.Subquery, List: folded, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts, IsNonCorrelated: x.IsNonCorrelated, ParParam: x.ParParam, Args: x.Args, UnknownEqFalse: x.UnknownEqFalse}
 
 	case *FuncCall:
 		foldedArgs := make([]Expr, len(x.Args))
@@ -97,7 +100,7 @@ func FoldConstants(e Expr) Expr {
 		// it silently re-types the node as unknown downstream. M0119-0006.
 		// ArgWidth is likewise a plan-time overload-width stamp (to_hex's
 		// int4/int8 dispatch) that a clone must preserve. M0134-0070.
-		folded := &FuncCall{pos: x.pos, Name: x.Name, Args: foldedArgs, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, ArgWidth: x.ArgWidth}
+		folded := &FuncCall{pos: x.pos, Name: x.Name, Args: foldedArgs, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, SQLName: x.SQLName, ArgWidth: x.ArgWidth}
 		if out := simplifyConditionalCall(folded); out != nil {
 			return out
 		}
@@ -109,6 +112,31 @@ func FoldConstants(e Expr) Expr {
 	// ── Non-foldable: return unchanged ─────────────────────────────────
 	default:
 		return e
+	}
+}
+
+// untypeInListTexts gives the text constants of an IN list the common type the
+// list is compared in. transformAExprIn brings the operand and two or more
+// items without Vars to one type, which for a character operand is the
+// operand's own (select_common_type), so `bpchar_col IN ('a'||' ', 'b'||' ')`
+// compares as bpchar like the literals would. An item left alone is compared
+// by itself and keeps text.
+func untypeInListTexts(items []Expr) {
+	n := 0
+	for _, it := range items {
+		if !exprContainsColumnRef(it) {
+			n++
+		}
+	}
+	if n < 2 {
+		return
+	}
+	for i, it := range items {
+		if sc, ok := it.(*StringConst); ok && !sc.IsUntyped() && !sc.BitString {
+			c := *sc
+			c.Type = unknownType()
+			items[i] = &c
+		}
 	}
 }
 
@@ -638,11 +666,10 @@ func tryFoldBinaryOp(pos int, op parser.OpCode, l, r Expr) Expr {
 		return nil
 	}
 	// If either side is NULL and it's not AND/OR, the result is NULL.
-	if _, ok := l.(*NullConst); ok {
-		return &NullConst{pos: pos}
-	}
-	if _, ok := r.(*NullConst); ok {
-		return &NullConst{pos: pos}
+	_, lNull := l.(*NullConst)
+	_, rNull := r.(*NullConst)
+	if lNull || rNull {
+		return &NullConst{pos: pos, Type: foldedNullType(&BinaryOp{pos: pos, Op: op, Left: l, Right: r})}
 	}
 
 	// Both sides must be literals to fold.
@@ -672,7 +699,7 @@ func tryFoldBinaryOp(pos int, op parser.OpCode, l, r Expr) Expr {
 // tryFoldUnaryOp attempts to evaluate a unary operation on a literal.
 func tryFoldUnaryOp(pos int, op parser.OpCode, operand Expr) Expr {
 	if _, ok := operand.(*NullConst); ok {
-		return &NullConst{pos: pos}
+		return &NullConst{pos: pos, Type: foldedNullType(&UnaryOp{pos: pos, Op: op, Operand: operand})}
 	}
 	switch op {
 	case parser.OpNot:
@@ -728,6 +755,20 @@ func isNullConstExpr(e Expr) bool {
 		}
 		e = cast.Operand
 	}
+}
+
+// isTextOrUnknownConst reports whether e is a string or NULL constant whose
+// recorded type is text or unknown.
+func isTextOrUnknownConst(e Expr) bool {
+	var t catalog.Type
+	if sc, ok := e.(*StringConst); ok {
+		t = sc.Type
+	} else if nc, ok := e.(*NullConst); ok {
+		t = nc.Type
+	} else {
+		return false
+	}
+	return !t.IsArray && (t.Name == "text" || t.Name == UnknownTypeName)
 }
 
 // foldCaseExpr folds a CASE expression.
@@ -810,9 +851,30 @@ func foldCaseExpr(x *CaseExpr) Expr {
 		if elseExpr != nil {
 			return elseExpr
 		}
-		return &NullConst{pos: x.pos}
+		return &NullConst{pos: x.pos, Type: foldedNullType(x)}
 	}
 	return &CaseExpr{pos: x.pos, Operand: operand, Whens: newWhens, Else: elseExpr}
+}
+
+// foldedNullType is the type of the NULL that e folds to
+// (makeNullConst(result_type) in evaluate_function), zero when e's own type is
+// not known for certain.
+func foldedNullType(e Expr) catalog.Type {
+	if b, ok := e.(*BinaryOp); ok {
+		switch b.Op {
+		case parser.OpConcat:
+			if isTextOrUnknownConst(b.Left) && isTextOrUnknownConst(b.Right) {
+				// unknown || unknown and text || unknown are both textcat.
+				return catalog.Type{Name: "text"}
+			}
+		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+			return catalog.Type{Name: "bool"}
+		}
+	}
+	if t, ok := ExprResultType(e); ok {
+		return t
+	}
+	return catalog.Type{}
 }
 
 // literalValue holds the Go-native value of a planner literal expression.
@@ -850,7 +912,9 @@ func evalLiteralBinary(pos int, op parser.OpCode, l, r literalValue) (Expr, erro
 		return evalArith(pos, op, l, r)
 	case parser.OpConcat:
 		if l.kind == "str" && r.kind == "str" {
-			return &StringConst{pos: pos, Value: l.strV + r.strV}, nil
+			// textcat's result is text, not unknown: beside a bpchar column it
+			// must keep its trailing blanks.
+			return &StringConst{pos: pos, Value: l.strV + r.strV, Type: catalog.Type{Name: "text"}}, nil
 		}
 		return nil, fmt.Errorf("|| requires string operands")
 	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpGt, parser.OpLe, parser.OpGe:
@@ -1260,7 +1324,7 @@ func simplifyConditionalCall(x *FuncCall) Expr {
 		if len(kept) == 0 || len(kept) == len(x.Args) {
 			return nil
 		}
-		return &FuncCall{pos: x.pos, Name: x.Name, Args: kept, ReturnType: x.ReturnType, Operator: x.Operator, ArgWidth: x.ArgWidth}
+		return &FuncCall{pos: x.pos, Name: x.Name, Args: kept, ReturnType: x.ReturnType, Operator: x.Operator, SQLName: x.SQLName, ArgWidth: x.ArgWidth}
 	case "nullif":
 		if len(x.Args) != 2 {
 			return nil

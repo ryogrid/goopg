@@ -1916,11 +1916,11 @@ func quantifiedAny(l yyLexer, pos int, left Expr, op OpCode, sub *SelectStmt, li
 	case OpNe:
 		anyOp, notEq = OpUnknown, true
 	}
-	list, spliced := unwrapAnyArray(l, list, listPos)
+	list, spliced, casts := unwrapAnyArray(l, list, listPos)
 	ie := NewInExpr(pos, left, false, anyOp, false, sub, list)
 	ie.NotEqualAny = notEq
 	ie.Quantified = true
-	ie.SplicedArray = spliced
+	ie.SplicedArray, ie.SplicedCasts = spliced, casts
 	return ie
 }
 
@@ -1931,9 +1931,9 @@ func quantifiedAny(l yyLexer, pos int, left Expr, op OpCode, sub *SelectStmt, li
 // quantifiedAny does, and InExpr.SplicedArray records that so the
 // M0122-0015f array-operand check exempts it.
 func quantifiedAll(l yyLexer, pos int, left Expr, op OpCode, list []Expr, listPos int) Expr {
-	spliced, wasSplice := unwrapAnyArray(l, list, listPos)
+	spliced, wasSplice, casts := unwrapAnyArray(l, list, listPos)
 	ie := NewInExpr(pos, left, false, op, true, nil, spliced)
-	ie.SplicedArray = wasSplice
+	ie.SplicedArray, ie.SplicedCasts = wasSplice, casts
 	return ie
 }
 
@@ -1957,26 +1957,33 @@ func quantifiedAll(l yyLexer, pos int, left Expr, op OpCode, list []Expr, listPo
 // The second result reports whether the splice happened. A spliced list is
 // scalar-element by construction yet is PG's legal `op ANY (ARRAY[...])`
 // (make_scalar_array_op takes the ARRAY syntax), so the caller records it on
-// InExpr.SplicedArray to exempt it from the M0122-0015f non-array rejection.
-func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool) {
+// InExpr.SplicedArray to exempt it from the M0122-0015f non-array rejection. The
+// third result names the discarded casts, outermost first (InExpr.SplicedCasts).
+func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool, []string) {
 	if len(list) != 1 {
-		return list, false
+		return list, false, nil
 	}
 	if ls, ok := l.(*lexerState); ok && !ls.directArrayAt(listPos) {
-		return list, false
+		return list, false, nil
 	}
 	e := list[0]
+	var casts []string
 	for {
 		c, ok := e.(*CastExpr)
 		if !ok {
 			break
 		}
+		name := strings.ToLower(c.Type.String())
+		if len(c.Typmods) > 0 {
+			name += "(typmod)" // names no type: the exact cast is not kept
+		}
+		casts = append(casts, name)
 		e = c.Operand
 	}
 	if ac, ok := e.(*ArrayConstructorExpr); ok && len(ac.Elements) > 0 {
-		return ac.Elements, true
+		return ac.Elements, true, casts
 	}
-	return list, false
+	return list, false, nil
 }
 
 // copyColConstraints moves the constraint carrier's per-column fields onto a

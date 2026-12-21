@@ -27670,8 +27670,10 @@ type SearchPathCatalog struct {
 	// to drop other-session temp inheritance children during expansion
 	// (RELATION_IS_OTHER_TEMP). Design 0118-0036 (M0118-0008 inherit-temp).
 	TempOwnerToken string
-	// ParamTypes are the declared types of $1..$n when the statement is a SQL
-	// function body (see ParamDeclaredType); nil otherwise.
+	// ParamTypes are the declared types of $1..$n: a SQL function body's
+	// arguments, PREPARE's type list or the Parse message's type OIDs (see
+	// ParamDeclaredType). An entry without a name is an undeclared parameter;
+	// nil when the statement has no declared types.
 	ParamTypes []Type
 	// SnapshotPartitionDetachEpoch is the querying statement's snapshot
 	// partition-detach epoch (mvcc.Snapshot.PartitionDetachEpoch). The planner
@@ -27735,8 +27737,8 @@ func (c *SearchPathCatalog) CurrentTempOwner() string { return c.TempOwnerToken 
 // statement planned inside a SQL-language function body: PG's
 // sql_fn_parser_setup hands the parser each argument's declared type, so a
 // Param is typed from the start and `($1).f` resolves against the argument's
-// composite type (transformIndirection / ParseFuncOrColumn). ParamTypes is
-// nil for every other statement. M0148-0001j4 item (3).
+// composite type (transformIndirection / ParseFuncOrColumn). PREPARE and the
+// Parse message give a statement its types the same way. M0148-0001j4 item (3).
 func (c *SearchPathCatalog) ParamDeclaredType(n int) (Type, bool) {
 	if n < 1 || n > len(c.ParamTypes) {
 		return Type{}, false

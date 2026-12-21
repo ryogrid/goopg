@@ -706,6 +706,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// `rewroteExplainExecute` disables the plan cache for this
 		// statement so a later re-PREPARE of the same name (which
 		// does not invalidate the cache) cannot serve the stale plan.
+		restorePlanCatalog := ectx.PlanCatalog
 		disablePlanCache := false
 		if es, ok := stmt.(*parser.ExplainStmt); ok {
 			if ex, exok := es.Inner.(*parser.ExecuteStmt); exok {
@@ -720,6 +721,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					return s.writeQueryError(w, errcodes.SystemError, fmt.Sprintf("prepared statement %q has no body", ex.Name))
 				}
 				es.Inner = prepDef.stmt
+				ectx.PlanCatalog = withParamTypes(ectx.PlanCatalog, prepDef.declared)
 				disablePlanCache = true
 				// fall through to executeOneSimpleStmt below
 			}
@@ -751,7 +753,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				// Infer result column types and undeclared parameter types by planning/walking.
 				if ectx.Catalog != nil {
-					if plan, planErr := optimizer.PlanWithSettings(ps.Query, withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess)); planErr == nil {
+					if plan, planErr := optimizer.PlanWithSettings(ps.Query, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), declaredParamTypes(declared)), sessionPlannerSettings(sess)); planErr == nil {
 						schema := plan.Output()
 						if len(schema) > 0 {
 							resultTypes := make([]string, len(schema))
@@ -798,7 +800,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					// without RETURNING, DDL, …) has none, mirroring PG's
 					// fixed_result gate.
 					if len(prepDef.resultTypes) > 0 && ectx.Catalog != nil {
-						if plan, planErr := optimizer.PlanWithSettings(prepDef.stmt, withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess)); planErr == nil {
+						if plan, planErr := optimizer.PlanWithSettings(prepDef.stmt, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), prepDef.declared), sessionPlannerSettings(sess)); planErr == nil {
 							schema := plan.Output()
 							changed := len(schema) != len(prepDef.resultTypes)
 							if !changed {
@@ -864,6 +866,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					stmt = prepDef.stmt
 					ectx.Params = params
 					ectx.PreparedLiterals = prepDef.literals
+					ectx.PlanCatalog = withParamTypes(ectx.PlanCatalog, prepDef.declared)
 					disablePlanCache = true
 				} else {
 					return s.writeQueryError(w, "26000", fmt.Sprintf("prepared statement %q does not exist", es.Name))
@@ -920,6 +923,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					params[idx] = coerced
 				}
 				ectx.Params = params
+				ectx.PlanCatalog = withParamTypes(ectx.PlanCatalog, prepDef.declared)
 				disablePlanCache = true
 				cs.SelectSource = selStmt
 				cs.ExecuteSource = nil
@@ -1136,6 +1140,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		}
 		ectx.Ctx = savedCtx
 		ectx.Params = restoreParams
+		ectx.PlanCatalog = restorePlanCatalog
 		ectx.PreparedLiterals = restoreLiterals
 		if err != nil {
 			if errors.Is(err, errQueryErrorSent) {
@@ -2166,6 +2171,7 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	// off its own namespace (M0122-0007 slice 4c). Zero (no live connection)
 	// falls back to DefaultDBOid via effectiveDBOid.
 	wrapped.DBOid = ctx.CurrentDatabaseOid
+	wrapped.ParamTypes = paramTypesOf(ctx.PlanCatalog) // EXECUTE's declared types
 	// A resolved temporary relation marks the transaction block's session
 	// (withTempAccessHook's executor-context twin). AI-20261209-094030-008.
 	wrapped.OnTempAccess = func() { executor.MarkSessionAccessedTempNamespace(ctx) }
