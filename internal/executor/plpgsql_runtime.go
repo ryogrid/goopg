@@ -1743,6 +1743,16 @@ const (
 	flowReturnTriggerNull
 )
 
+// returns reports whether the flow leaves the function (PLPGSQL_RC_RETURN), as
+// opposed to a loop.
+func (f controlFlow) returns() bool {
+	switch f {
+	case flowReturn, flowReturnTriggerOld, flowReturnTriggerNew, flowReturnTriggerNull:
+		return true
+	}
+	return false
+}
+
 func executePLpgSQLStmtList(stmts []plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFrame, ctx *Context) (Datum, controlFlow, error) {
 	for _, stmt := range stmts {
 		res, flow, err := executePLpgSQLStmt(stmt, r, frame, ctx)
@@ -1911,7 +1921,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow == flowReturn {
+			if flow.returns() {
 				return res, flow, nil
 			}
 			if flow == flowExit {
@@ -1935,7 +1945,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow == flowReturn {
+			if flow.returns() {
 				return res, flow, nil
 			}
 			if flow == flowExit {
@@ -2009,7 +2019,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				if err != nil {
 					return Datum{}, flowNone, err
 				}
-				if flow == flowReturn {
+				if flow.returns() {
 					return res, flow, nil
 				}
 				if flow == flowExit {
@@ -2026,7 +2036,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				if err != nil {
 					return Datum{}, flowNone, err
 				}
-				if flow == flowReturn {
+				if flow.returns() {
 					return res, flow, nil
 				}
 				if flow == flowExit {
@@ -2619,7 +2629,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow == flowReturn || flow == flowReturnTriggerOld || flow == flowReturnTriggerNew || flow == flowReturnTriggerNull {
+			if flow.returns() {
 				return v, flow, nil
 			}
 			if flow == flowExit {
@@ -2650,11 +2660,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			_ = frame.add(strings.ToLower(d.Name), typ, val)
 		}
-		_, flow, err := executePLpgSQLStmtList(s.Statements, r, frame, ctx)
-		if err != nil {
-			return Datum{}, flowNone, err
-		}
-		return Datum{}, flow, nil
+		return executePLpgSQLStmtList(s.Statements, r, frame, ctx)
 
 	case *plpgsql.GetDiagStmt:
 		// GET [CURRENT | STACKED] DIAGNOSTICS (pl_exec.c exec_stmt_getdiag).
