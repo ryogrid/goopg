@@ -276,6 +276,7 @@ func TestReindexIndexConcurrentlyPhysicallyRebuilds(t *testing.T) {
 		t.Fatalf("t_idx not found after CREATE INDEX")
 	}
 	idxRel := ctx.Catalog.IndexRelFileNode(idx)
+	oldOID := idx.OID
 
 	if err := ctx.Pool.Manager().TruncateRelation(idxRel); err != nil {
 		t.Fatalf("TruncateRelation: %v", err)
@@ -295,6 +296,11 @@ func TestReindexIndexConcurrentlyPhysicallyRebuilds(t *testing.T) {
 	newRel := ctx.Catalog.IndexRelFileNode(idx)
 	if newRel == idxRel {
 		t.Fatalf("index RelFileNode unchanged after REINDEX CONCURRENTLY: %v", idxRel)
+	}
+	// ...and a new OID equal to it, as index_concurrently_create_copy's new
+	// index has (090_reindexdb test 30: "OID has changed"). M0095-0004n2d2.
+	if idx.OID == oldOID || idx.OID != newRel.RelOid {
+		t.Fatalf("REINDEX CONCURRENTLY OID: old %d, now %d, relfilenode %d; want a new OID equal to the relfilenode", oldOID, idx.OID, newRel.RelOid)
 	}
 
 	bt, err := nbtree.Open(ctx.Pool, newRel)

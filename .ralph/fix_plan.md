@@ -2931,11 +2931,13 @@ assert s.count(old)==1
   Parent: M0095-0004n2d
   - Proof: \.pl test 30 expected `relfilenode has changed` for test1x and test1's TOAST index; goopg renamed the shadow build over the live file \(swapRelationPhysicalFile\), so the relfilenode stayed\.
   - Done: buildIndexShadow schedules the copy's abort removal; adoptShadow hands it over through setIndexRelfilenode \(pg\_class resync, old file dropped at commit, session undo\); the table path rotates the TOAST index relfilenode; swapRelationPhysicalFile deleted\. Isolation reindex\-concurrently, \-toast, reindex\-schema PASS\. Design: 0095\-0004n \(0004n2d1\)\.
-- [ ] **M0095-0004n2d2 — REINDEX CONCURRENTLY gives a rebuilt user index a new OID** \(filed 2026\-12\-21 by M0095\-0004n2d\)
+- [x] **M0095-0004n2d2 — REINDEX CONCURRENTLY gives a rebuilt user index a new OID** \(filed 2026\-12\-21 by M0095\-0004n2d\)
   Kind: impl
   Parent: M0095-0004n2d
   - Proof: \.pl test 30 expects `test1|test1x|OID has changed|relfilenode has changed`; after n2d1 goopg prints `OID is unchanged|relfilenode has changed` \(prove 2026\-12\-21\)\.
   - Scope: index\.c index\_concurrently\_create\_copy / index\_concurrently\_swap / index\_concurrently\_set\_dead: the copy is a new index \(new OID\) that takes the old one's name, constraints \(conindid\), dependencies, comments, statistics and partition inheritance, and the old index is dropped\. In goopg: re\-key catalog\.Index\.OID and every store keyed by it \(pg\_class / pg\_index / pg\_attribute heap rows, constraints, comments, relstats\)\.
+  - Done 2026\-12\-21: adoptShadow deletes the old index's pg\_class / pg\_attribute / pg\_index / UNIQUE\-EXCLUDE pg\_constraint heap rows, catalog\.InMemory\.ReassignIndexOID makes the copy's file number the OID \(moving index and constraint comments and partition links, with undo\), and syncIndexToCatalogHeap writes the new rows\. Probed across a restart \(PK, UNIQUE constraint, partition leaf\)\. Found nearby: M0150\-0109 \(partitioned index lost at restart\)\. Design: 0095\-0004n \(0004n2d2\)\.
+  Movement: none on the tap count — tap scripts 090 stays 53/64, test 30's test1x line now matches PG \(only the TOAST\-index OID differs: n2d3\); regress create\_index 607, indexing 196 unchanged; TestReassignIndexOIDMovesOIDKeyedStores, TestReindexIndexConcurrentlyPhysicallyRebuilds asserts the new OID
 - [ ] **M0095-0004n2d3 — REINDEX CONCURRENTLY gives the TOAST index a new OID** \(filed 2026\-12\-21 by M0095\-0004n2d\)
   Kind: impl
   Parent: M0095-0004n2d
@@ -21279,6 +21281,12 @@ completion path.
   Origin: M0110\-0001a
   - Proof: in d1 `CREATE SCHEMA s1`, then `CREATE DATABASE d1c2 TEMPLATE d1`: d1c2 has no s1 \(probe 2026\-12\-21\); resolveCreateDatabaseTemplate returns srcOid 0 for a template without user tables, so CopyUserSchemas reads the default namespace\. A template's dropped / renamed public \(tableNamespace\.hiddenBootstrap\) is not carried over either, and the new database's pg\_namespace heap is seeded with the bootstrap rows rather than copied\.
   - Scope: dbcommands\.c createdb copies the template's catalogs: copy t's user schemas and its pg\_namespace state \(including a dropped public, deleted from the new heap\) whatever t holds\.
+- [ ] **M0150-0109 — an index on a partitioned table is gone after a restart** \(filed 2026\-12\-21 by M0095\-0004n2d2; S2 — lost objects; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004n2d2
+  - Proof: `CREATE TABLE pt\(a int\) PARTITION BY RANGE\(a\); CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM \(0\) TO \(100\); CREATE INDEX pt\_a ON pt\(a\)`, then goopg stop/start: `'pt\_a'::regclass` fails 42P01 and pg\_inherits has no pt1\_a\_idx → pt\_a edge; the leaf index pt1\_a\_idx survives \(probe 2026\-12\-21, no REINDEX involved\)\.
+  - Scope: the partitioned index \(relkind 'I', no storage\) needs its pg\_class / pg\_index rows written and reloaded, and the index inheritance edge its pg\_inherits row \(StoreSingleInheritance from index\_create / AttachPartitionEnsureIndexes\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

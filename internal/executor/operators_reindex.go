@@ -17,6 +17,7 @@ package executor
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sort"
 	"strings"
@@ -476,18 +477,83 @@ func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error 
 	return o.adoptShadow(idx, idxRel, shadow)
 }
 
-// adoptShadow makes the file REINDEX CONCURRENTLY built idx's relfilenode:
-// pg_class.relfilenode names it, the old file goes at commit, and an abort
-// removes the new one instead (the same transactional hand-over plain
-// REINDEX uses, setIndexRelfilenode). PG's index_concurrently_build writes
-// the copy under its own new relfilenode the same way; it used to be renamed
-// over the live file with no WAL and no catalog change, so the relfilenode
-// never moved (090_reindexdb test 30). M0095-0004n2d1.
+// adoptShadow makes the copy REINDEX CONCURRENTLY built the index, as PG's
+// ReindexRelationConcurrently does: index_concurrently_create_copy makes a
+// new index whose OID is also its relfilenode, index_concurrently_build
+// fills it, and index_concurrently_swap gives it the old index's name,
+// constraint and comments before the old index is dropped. Here the copy's
+// file number becomes idx's OID and relfilenode (ReassignIndexOID moves the
+// OID-keyed stores), the old index's catalog rows are deleted and the new
+// ones written, the old file goes at commit and an abort removes the copy
+// instead. 090_reindexdb test 30: "OID has changed|relfilenode has changed".
+// M0095-0004n2d1 (relfilenode), M0095-0004n2d2 (OID).
 func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, shadow indexShadow) error {
-	if err := o.setIndexRelfilenode(idx, idxRel, shadow.rel, shadow.scheduled); err != nil {
+	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		if err := o.setIndexRelfilenode(idx, idxRel, shadow.rel, shadow.scheduled); err != nil {
+			return err
+		}
+		return o.markRebuiltIndexValid(idx)
+	}
+	oldOID := idx.OID
+	if catalogHeapSyncAvailable(o.ctx) {
+		if err := o.ctx.MaterializeWriterXID(); err != nil {
+			return err
+		}
+		xmax := o.ctx.Tx.XID
+		for _, dbOid := range tableCatalogDBOids(o.ctx) {
+			deleteCatalogRowsForOID(o.ctx, dbOid, oldOID, xmax)
+			stampIndexRowsForIndexOID(o.ctx, dbOid, oldOID, xmax)
+			stampConstraintRowsForOID(o.ctx, dbOid, oldOID, xmax)
+		}
+	}
+	prevFile := idx.RelFileNodeOID
+	undoOID := im.ReassignIndexOID(idx, shadow.rel.RelOid)
+	idx.RelFileNodeOID = 0
+	delete(o.ctx.pgKeyDescCache, oldOID)
+	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+		pool, fsm, vm, rel, scheduled := o.ctx.Pool, o.ctx.FSM, o.ctx.VM, shadow.rel, shadow.scheduled
+		sess.RecordSavepointUndo(func() {
+			undoOID()
+			idx.RelFileNodeOID = prevFile
+			if !scheduled {
+				_ = removeRelationStorage(pool, fsm, vm, rel, false)
+			}
+		})
+	}
+	if err := dropRelationStorage(o.ctx, idxRel, false); err != nil {
 		return err
 	}
+	if catalogHeapSyncAvailable(o.ctx) {
+		if err := syncIndexToCatalogHeap(o.ctx, idx); err != nil {
+			return err
+		}
+	}
+	if o.ctx.TxnMgr != nil {
+		o.ctx.TxnMgr.SetRelcacheInvalPending()
+	}
 	return o.markRebuiltIndexValid(idx)
+}
+
+// stampIndexRowsForIndexOID deletes the pg_index heap row of index oid in
+// dbOid's catalog heap (DROP INDEX leaves it to the pg_class row; the OID
+// swap of adoptShadow cannot, since the new row is written right after).
+func stampIndexRowsForIndexOID(ctx *Context, dbOid, oid uint32, xmax storage.TransactionID) {
+	rel := storage.RelFileNode{DBOid: dbOid, RelOid: catalog.IndexRelationId, Fork: storage.MainFork}
+	stampCatalogRows(ctx, rel, xmax, func(data []byte) bool {
+		row, err := catalog.DecodePGIndexPhysicalRow(data, nil)
+		return err == nil && row.IndexRelid == oid
+	})
+}
+
+// stampConstraintRowsForOID deletes the pg_constraint heap row whose oid is
+// oid: goopg gives a UNIQUE / EXCLUDE constraint its index's OID, so a new
+// index OID means a new constraint row (written by the table resync).
+func stampConstraintRowsForOID(ctx *Context, dbOid, oid uint32, xmax storage.TransactionID) {
+	rel := storage.RelFileNode{DBOid: dbOid, RelOid: pgConstraintRelOID, Fork: storage.MainFork}
+	stampCatalogRowsTuple(ctx, rel, xmax, func(ht storage.HeapTuple) bool {
+		return len(ht.Data) >= 4 && binary.LittleEndian.Uint32(ht.Data[:4]) == oid
+	})
 }
 
 // discardShadow removes a shadow build that will not be adopted (a sibling's

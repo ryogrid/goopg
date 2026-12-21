@@ -113,3 +113,28 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
   - The new OID for the TOAST index is 0004n2d3\.
   - PG's second wait and validation phase \(index\_concurrently\_set\_dead / validate\_index\), which catches writes
     made during the build, is still missing, as before \(design 0122\-0007\)\.
+
+## 0004n2d2 — REINDEX CONCURRENTLY gives the rebuilt user index a new OID \(done 2026\-12\-21\)
+
+- **PG:** index\_concurrently\_create\_copy makes a new index; its OID is also its relfilenode\.
+  index\_concurrently\_swap then gives it the old index's name, the constraint it backs \(conindid\), the comments,
+  dependencies and statistics, and the old index is dropped\.
+- **goopg:** adoptShadow now does the same for the copy:
+  - It deletes the old index's catalog heap rows: pg\_class, pg\_attribute, pg\_index, and the UNIQUE / EXCLUDE
+    pg\_constraint row, whose oid is the index's in goopg\.
+  - catalog\.InMemory\.ReassignIndexOID makes the copy's file number the index's OID\. It moves the comments on
+    the index and on its constraint, and the index\-partition links\.
+  - syncIndexToCatalogHeap writes the new rows, including the table resync that rewrites the constraint row\.
+  - A session undo restores the OID, and the relcache invalidation is flagged\.
+- **Result:** test 30's test1x line now matches PG \(`OID has changed|relfilenode has changed`\); prove stays
+  53/64 until the TOAST index OID \(0004n2d3\)\. Probed live, across a restart:
+  - a primary key, a UNIQUE constraint and a partition leaf index each get a new OID;
+  - conindid follows, uniqueness is still enforced, and the partition link follows;
+  - the old pg\_index and pg\_constraint rows are gone, and bt\_index\_check is clean\.
+- **Remaining:**
+  - Comments are not durable at a restart, with or without REINDEX \(M0150\-0033\)\.
+  - A partitioned parent index is lost at a restart \(M0150\-0109, found here\)\.
+  - Cumulative statistics \(pg\_stat\_user\_indexes counters\) are not carried to the new OID, where PG copies
+    them \(pgstat\_copy\_relation\_stats\)\.
+  - The constraint's OID changes with the index's, where PG keeps the constraint OID and updates conindid:
+    goopg derives the constraint OID from the index\.

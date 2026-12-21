@@ -5899,6 +5899,57 @@ func (c *InMemory) RegisterIndexPartitionChild(parentOID, childOID uint32) {
 
 // IndexPartitionChildren returns the direct partition-child indexes of parentOID.
 // Returns nil if none are registered. M0097-0023.
+// ReassignIndexOID gives idx the OID newOID, as REINDEX CONCURRENTLY's
+// index_concurrently_swap leaves the rebuilt copy (a new index, new OID)
+// under the old one's name (catalog/index.c). The stores keyed by the index
+// OID move with it: the comments on the index (pg_class) and on the
+// constraint it backs (goopg gives a UNIQUE / EXCLUDE constraint its index's
+// OID), and the index-partition links. The returned func undoes the change.
+// The caller rewrites the catalog heap rows. M0095-0004n2d2.
+func (c *InMemory) ReassignIndexOID(idx *Index, newOID uint32) (undo func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	oldOID := idx.OID
+	c.reassignIndexOIDLocked(idx, oldOID, newOID)
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.reassignIndexOIDLocked(idx, newOID, oldOID)
+	}
+}
+
+func (c *InMemory) reassignIndexOIDLocked(idx *Index, from, to uint32) {
+	idx.OID = to
+	if c.comments != nil {
+		for k, v := range c.comments {
+			if k.ObjOID != from || (k.ClassOID != RelationRelationId && k.ClassOID != 2606) {
+				continue
+			}
+			delete(c.comments, k)
+			k.ObjOID = to
+			c.comments[k] = v
+		}
+	}
+	if kids, ok := c.indexPartitionChildren[from]; ok {
+		delete(c.indexPartitionChildren, from)
+		c.indexPartitionChildren[to] = kids
+	}
+	for parent, kids := range c.indexPartitionChildren {
+		for i, k := range kids {
+			if k == from {
+				c.indexPartitionChildren[parent][i] = to
+			}
+		}
+	}
+	for _, n := range c.namespaces {
+		for _, other := range n.indexes {
+			if other.PartitionParentOID == from {
+				other.PartitionParentOID = to
+			}
+		}
+	}
+}
+
 func (c *InMemory) IndexPartitionChildren(parentOID uint32) []*Index {
 	c.mu.RLock()
 	children := c.indexPartitionChildren[parentOID]
