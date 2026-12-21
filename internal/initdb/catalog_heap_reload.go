@@ -4044,7 +4044,7 @@ func reloadForeignDataFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 // Restoring the field is what restores the pg_foreign_table VIEW as well —
 // catalog.PGForeignTableRowsForDBOid renders it from ForeignServerName rather
 // than from this heap — and it is what makes the planner's no-handler refusal
-// (foreignTableWithoutHandler) reachable after a restart.
+// (optimizer.RequireForeignRoutine) reachable after a restart.
 func reloadForeignTablesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGForeignTableColumnsPG18()
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3118, Fork: storage.MainFork}
@@ -4063,7 +4063,9 @@ func reloadForeignTablesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if uint32(d[0].Int) < catalog.FirstUserOID {
 				return nil, false, errSkipBuiltinRow
 			}
-			server := ""
+			// A server that cannot be found must not turn the table into a
+			// plain one: any name that no server has makes every use fail.
+			server := fmt.Sprintf("%d", uint32(d[1].Int))
 			if srv := cat.LookupForeignServerByOID(uint32(d[1].Int)); srv != nil {
 				server = srv.Name
 			}
@@ -4075,9 +4077,6 @@ func reloadForeignTablesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 	nsDBOid := catalog.NamespaceDBOid(heapDBOid)
 	for _, raw := range rows {
 		fr := raw.(ftRow)
-		if fr.server == "" {
-			continue // server gone — the table is no longer usable as foreign
-		}
 		tbl, ok := cat.LookupTableByOID(fr.relid, nsDBOid)
 		if !ok || tbl == nil {
 			continue

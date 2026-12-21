@@ -67,6 +67,9 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Target.Name),
 			}
 		}
+		if err := checkMaintainsTable(tbl); err != nil {
+			return nil, err
+		}
 		// CLUSTER takes an AccessExclusiveLock on the table (cluster.c
 		// cluster_rel → LockRelationOid(AccessExclusiveLock)). That conflicts with
 		// every other lock mode, so CLUSTER blocks behind a concurrent

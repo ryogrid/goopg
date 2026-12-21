@@ -133,6 +133,21 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 		}
 	}
 
+	if tbl.ForeignServerName != "" {
+		if s.Direction == parser.CopyTo {
+			return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy from foreign table \"%s\"", tbl.Name),
+				Hint: "Try the COPY (SELECT ...) TO variant."}
+		}
+		for _, o := range s.Options {
+			if strings.EqualFold(o.Name, "freeze") && (o.Bool || copyOptionBoolValue(o.Value)) {
+				return nil, &PlanError{Code: "0A000", Message: "cannot perform COPY FREEZE on a foreign table"}
+			}
+		}
+		if err := RequireForeignRoutine(cat, tbl); err != nil {
+			return nil, err
+		}
+	}
+
 	// Resolve the column list. An empty list means "all declared
 	// columns in declared order" — same as INSERT.
 	var colIndex []int

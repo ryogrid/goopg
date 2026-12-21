@@ -215,6 +215,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 				}
 			}
 		}
+		if err := checkMaintainsTable(tbl); err != nil {
+			return nil, err
+		}
 		// REINDEX TABLE CONCURRENTLY waits for every transaction that holds a
 		// lock on the table to finish before it can swap in the rebuilt
 		// index(es), without itself blocking concurrent reads or writes for

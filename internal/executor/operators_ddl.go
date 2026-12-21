@@ -1465,6 +1465,10 @@ func (o *ddlOp) execCreatePublication(s *parser.CreatePublicationStmt) error {
 		}
 		only := i < len(s.TableOnly) && s.TableOnly[i]
 		for _, m := range o.publicationMemberTables(tbl, only) {
+			if m.ForeignServerName != "" {
+				return &ExecError{Code: "22023", Message: fmt.Sprintf("cannot add relation \"%s\" to publication", m.Name),
+					Detail: relkindNotSupportedDetail(m)}
+			}
 			if seenMember[m.QualifiedName()] {
 				continue
 			}
@@ -2156,6 +2160,10 @@ func (o *ddlOp) execAlterPublicationTables(s *parser.AlterPublicationTablesStmt)
 			colNames = s.TableColumns[i]
 		}
 		for _, m := range o.publicationMemberTables(tbl, only) {
+			if m.ForeignServerName != "" {
+				return &ExecError{Code: "22023", Message: fmt.Sprintf("cannot add relation \"%s\" to publication", m.Name),
+					Detail: relkindNotSupportedDetail(m)}
+			}
 			if q := m.QualifiedName(); !seen[q] {
 				seen[q] = true
 				var cols []string
@@ -3784,6 +3792,19 @@ func restoreTempShadow(ctx *Context, key string) {
 // SELECT INTO), which is why the shadow is threaded through the ddlOp
 // receiver rather than a parameter. M0134-0023.
 func (o *ddlOp) createTableHonoringPendingDrop(name parser.ObjectName, cols []catalog.Column, dbOid uint32) (*catalog.Table, error) {
+	tbl, err := o.registerTableHonoringPendingDrop(name, cols, dbOid)
+	if err != nil {
+		return nil, err
+	}
+	if terr := o.touchHeapMainForkFile(tbl); terr != nil {
+		return nil, terr
+	}
+	return tbl, nil
+}
+
+// registerTableHonoringPendingDrop is createTableHonoringPendingDrop without
+// the heap file, for a relation kind that has no storage.
+func (o *ddlOp) registerTableHonoringPendingDrop(name parser.ObjectName, cols []catalog.Column, dbOid uint32) (*catalog.Table, error) {
 	var tbl *catalog.Table
 	var err error
 	if o.pendingDropShadow != nil {
@@ -3797,9 +3818,6 @@ func (o *ddlOp) createTableHonoringPendingDrop(name parser.ObjectName, cols []ca
 	}
 	if err != nil {
 		return nil, err
-	}
-	if terr := o.touchHeapMainForkFile(tbl); terr != nil {
-		return nil, terr
 	}
 	return tbl, nil
 }
@@ -3914,6 +3932,15 @@ func (o *ddlOp) createToastStorage(tbl *catalog.Table) bool {
 	return true
 }
 
+// createdTableStorage creates the TOAST file of a new table and schedules both
+// files for removal if the transaction aborts. A foreign table has neither.
+func (o *ddlOp) createdTableStorage(tbl *catalog.Table) bool {
+	if tbl.ForeignServerName != "" {
+		return true
+	}
+	return o.createToastStorage(tbl) && createdRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl), true)
+}
+
 // placeTableInTablespace sets tbl's tablespace. The main-fork file was
 // created (touchHeapMainForkFile) before the TABLESPACE clause was applied,
 // under base/; PG's heap_create creates it in the relation's own tablespace.
@@ -3946,20 +3973,21 @@ func (o *ddlOp) touchHeapMainForkFile(tbl *catalog.Table) error {
 }
 
 func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
-	// CreateForeignTable / the per-column attfdwoptions: the server's
-	// wrapper validates the table options (ForeignTableRelationId) and each
-	// column's options (AttributeRelationId). M0122-0015g.
 	if s.ForeignServer != "" {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			v := fdwValidatorForServer(im, s.ForeignServer, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if verr := validateFDWOptions(v, s.ForeignOptions, fdwOptionsCatalogForeignTbl); verr != nil {
-				return verr
+		if err := o.checkForeignTableDef(s); err != nil {
+			return err
+		}
+	}
+	for _, c := range s.Columns {
+		if c.RefTable.Name != "" {
+			if err := checkForeignReferenced(o.ctx, c.RefTable); err != nil {
+				return err
 			}
-			for _, c := range s.Columns {
-				if verr := validateFDWOptions(v, c.FDWOptions, fdwOptionsCatalogAttribute); verr != nil {
-					return verr
-				}
-			}
+		}
+	}
+	for _, fk := range s.TableForeignKeys {
+		if err := checkForeignReferenced(o.ctx, fk.RefTable); err != nil {
+			return err
 		}
 	}
 	// Temporary tables may only be created in the temp schema (pg_temp),
@@ -5685,21 +5713,6 @@ afterExistsCheck:
 			}
 		}
 	}
-	// CREATE FOREIGN TABLE ... SERVER srv — the named server must already
-	// exist (mirrors real PG's DefineRelation → GetForeignServerByName, which
-	// raises 42704 before the relation is even created). Checked here, before
-	// CreateTable, so a bad SERVER name never leaves a half-created relation
-	// behind. DU-002 slice 417.
-	if s.ForeignServer != "" {
-		im, ok := o.ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "foreign tables are not supported on this catalog"}
-		}
-		if im.ForeignServerOID(s.ForeignServer, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) == 0 {
-			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("server %q does not exist", s.ForeignServer)}
-		}
-	}
 	tablespaceOID, err := resolveTablespaceClause(o.ctx, s.Pos(), s.Tablespace)
 	if err != nil {
 		return err
@@ -5734,7 +5747,11 @@ afterExistsCheck:
 			return err
 		}
 	}
-	tbl, err := o.createTableHonoringPendingDrop(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	createTable := o.createTableHonoringPendingDrop
+	if s.ForeignServer != "" {
+		createTable = o.registerTableHonoringPendingDrop
+	}
+	tbl, err := createTable(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
 	}
@@ -6059,7 +6076,7 @@ afterExistsCheck:
 	// entry is already live and must be cleaned up on ROLLBACK.
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
 		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false, ShadowedTable: o.pendingDropShadow,
-			StorageScheduled: o.createToastStorage(tbl) && createdRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl), true)})
+			StorageScheduled: o.createdTableStorage(tbl)})
 	}
 	createUndoRecorded = true
 	if catalogHeapSyncAvailable(o.ctx) {
@@ -7148,9 +7165,14 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		return nil
 	}
 	// Plan the SELECT to derive the schema.
-	selectNode, err := optimizer.Plan(s.SelectSource, o.planCatalog())
+	// WITH NO DATA only analyzes the query (ExecCreateTableAs).
+	planCat := o.planCatalog()
+	if s.WithNoData {
+		planCat = optimizer.WithSchemaOnly(planCat)
+	}
+	selectNode, err := optimizer.Plan(s.SelectSource, planCat)
 	if err != nil {
-		return &ExecError{Code: "42601", Pos: s.Pos(), Message: err.Error()}
+		return ctasError(err, "42601", s.Pos())
 	}
 	outSchema := selectNode.Output()
 	// Validate column alias count: aliases must not exceed column count. M0097-0020.
@@ -7254,7 +7276,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	}
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
 		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false, ShadowedTable: o.pendingDropShadow,
-			StorageScheduled: o.createToastStorage(tbl) && createdRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl), true)})
+			StorageScheduled: o.createdTableStorage(tbl)})
 		// Register ON COMMIT {DELETE ROWS|DROP} for the commit-time pass.
 		// Mirrors DefineRelation → register_on_commit_action (tablecmds.c:19261).
 		// The 42P16 guard at the top of this function already rejected a
@@ -7281,7 +7303,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	}
 	if err := op.Open(o.ctx); err != nil {
 		_ = op.Close()
-		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
+		return ctasError(err, "XX000", s.Pos())
 	}
 	defer op.Close()
 	rel := o.ctx.Catalog.RelFileNode(tbl)
@@ -7291,11 +7313,11 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 			break
 		}
 		if err != nil {
-			return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
+			return ctasError(err, "XX000", s.Pos())
 		}
 		row := slotRow(slot)
 		if err := writeHeapRow(o.ctx, rel, tbl.Columns, row); err != nil {
-			return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
+			return ctasError(err, "XX000", s.Pos())
 		}
 		o.processed++
 	}
@@ -7305,6 +7327,16 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 // execCreatePartitionChild handles CREATE TABLE child PARTITION OF parent FOR VALUES ….
 // It creates the child table, copies columns from the parent, and registers
 // the child in the partition-children registry.  M0096-0007.
+// ctasError passes an error of the query on as it is; anything else gets code.
+func ctasError(err error, code string, pos int) error {
+	err = planErrorAsExec(err)
+	var ee *ExecError
+	if errors.As(err, &ee) {
+		return ee
+	}
+	return &ExecError{Code: code, Pos: pos, Message: err.Error()}
+}
+
 func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	poc := s.PartitionOf
 	// Detect duplicate column names in the PARTITION OF column override list.
@@ -7327,6 +7359,11 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// Validate the partition.
 	if err := validatePartitionChild(s, parent, o.ctx); err != nil {
 		return err
+	}
+	if s.ForeignServer != "" {
+		if err := o.foreignPartitionIndexError(parent, ""); err != nil {
+			return err
+		}
 	}
 	// Storage parameters (WITH clause) on a partition child. PG allows them on a
 	// leaf partition (it is a concrete heap), but rejects them when the child is
@@ -7385,7 +7422,11 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// Eagerly create the on-disk main-fork file (mirrors PG's smgrcreate at
 	// CREATE TABLE time) so a partition child that never receives a write
 	// still has a backing file for verify_heapam / pg_amcheck. M0119-0006.
-	if terr := o.touchHeapMainForkFile(tbl); terr != nil {
+	if s.ForeignServer != "" {
+		tbl.ForeignServerName = s.ForeignServer
+		tbl.ForeignOptions = s.ForeignOptions
+		amOID = 0 // a foreign table has no table AM (RELKIND_HAS_TABLE_AM)
+	} else if terr := o.touchHeapMainForkFile(tbl); terr != nil {
 		return terr
 	}
 	// Stamp the creating role as owner (PG: tablecmds.c DefineRelation ->
@@ -7510,7 +7551,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// Record for rollback.
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
 		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
-			StorageScheduled: o.createToastStorage(tbl) && createdRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl), true)})
+			StorageScheduled: o.createdTableStorage(tbl)})
 	}
 	if catalogHeapSyncAvailable(o.ctx) {
 		if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
@@ -7528,7 +7569,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// (`<child>_pkey` for PRIMARY, `<child>_<col>_key` for UNIQUE) so
 	// adjacency between catalog/btree state and pg_class is predictable.
 	for _, parentIdx := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
-		if parentIdx.Method != "btree" || (!parentIdx.Primary && !parentIdx.Unique) {
+		if s.ForeignServer != "" || parentIdx.Method != "btree" || (!parentIdx.Primary && !parentIdx.Unique) {
 			continue
 		}
 		childIdxName := parser.ObjectName{Schema: s.Name.Schema, Name: partitionCloneIndexName(tbl.Name, parentIdx)}
@@ -7580,7 +7621,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// names + "_idx". Expression columns get "expr" as their name part so that
 	// two expression indexes on the same child get "_expr_idx" / "_expr_idx1".
 	for _, parentIdx := range o.ctx.Catalog.IndexesOnTable(parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if parentIdx.Method != "btree" || parentIdx.Primary || parentIdx.Unique {
+		if s.ForeignServer != "" || parentIdx.Method != "btree" || parentIdx.Primary || parentIdx.Unique {
 			continue
 		}
 		// Expression columns take FigureIndexColname's name, the parent
@@ -8401,7 +8442,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	// v0-planner "feature not supported" (0A000) errors are ignored so the
 	// planner's incompleteness does not reject views upstream would accept;
 	// those still fail at reference time. M0097-0003 (functional_deps).
-	if _, err := optimizer.Plan(s.Query, o.planCatalog()); err != nil {
+	if _, err := optimizer.Plan(s.Query, optimizer.WithSchemaOnly(o.planCatalog())); err != nil {
 		// Surface the validation failure as an *ExecError so the wire
 		// layer renders a clean "ERROR:  <message>" line. Returning the
 		// raw *planner.PlanError would let its Error() string —
@@ -8472,7 +8513,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			_ = im.DropView(s.Name, true, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) // remove old def so plan can't cycle back to it
 		}
 	}
-	if viewPlan, planErr := optimizer.Plan(s.Query, o.planCatalog()); planErr == nil {
+	if viewPlan, planErr := optimizer.Plan(s.Query, optimizer.WithSchemaOnly(o.planCatalog())); planErr == nil {
 		planSchema = viewPlan.Output()
 	}
 	// Ignore plan errors during view creation (including circular-view 42P10).
@@ -9878,6 +9919,19 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	if !ok {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.String())}
 	}
+	switch catalog.TableRelkind(tbl) {
+	case "f", "v", "S":
+		return wrongRelkind(tbl, "cannot create index on relation \"%s\"")
+	}
+	if s.Unique && !s.OnOnly && tbl.PartitionMethod != "" {
+		for _, part := range relationTree(o.ctx, tbl) {
+			if part.ForeignServerName != "" {
+				return &ExecError{Code: "42809",
+					Message: fmt.Sprintf("cannot create unique index on partitioned table \"%s\"", tbl.Name),
+					Detail:  fmt.Sprintf("Table \"%s\" contains partitions that are foreign tables.", tbl.Name)}
+			}
+		}
+	}
 	// Resolve the access method, then verify it can handle the requested
 	// features — DefineIndex's own "look up the access method, verify it can
 	// handle the requested features" block (postgres/src/backend/commands/
@@ -10251,6 +10305,9 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 	}
 	invalidateParent := false
 	for _, childTbl := range im.PartitionChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid)) {
+		if childTbl.ForeignServerName != "" {
+			continue // DefineIndex skips foreign partitions
+		}
 		// DefineIndex: a partition that already has a matching index not yet
 		// attached to any parent gets that index attached instead of a new
 		// one — even an invalid one, which then invalidates the parent
@@ -11033,6 +11090,10 @@ func alterActionName(kind parser.AlterTableActionKind) string {
 		return "OF"
 	case parser.AlterTableDropOf:
 		return "NOT OF"
+	case parser.AlterTableSetReloptions:
+		return "SET"
+	case parser.AlterTableResetReloptions:
+		return "RESET"
 	default:
 		return "ALTER COLUMN"
 	}
@@ -11387,6 +11448,29 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 		}
 	}
+	if tbl.ForeignServerName != "" {
+		for _, act := range s.Actions {
+			if !foreignAllowedAlterAction(act.Kind) {
+				return &ExecError{Code: "42809",
+					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
+					Detail:  relkindNotSupportedDetail(tbl)}
+			}
+			kind := ""
+			switch act.Kind {
+			case parser.AlterTableAddPrimaryKey:
+				kind = "primary key"
+			case parser.AlterTableAddUnique:
+				kind = "unique"
+			case parser.AlterTableAddExclude:
+				kind = "exclusion"
+			case parser.AlterTableAddForeignKey:
+				kind = "foreign key"
+			default:
+				continue
+			}
+			return foreignTableConstraint(kind, act.Pos())
+		}
+	}
 	for _, act := range s.Actions {
 		switch act.Kind {
 		case parser.AlterTableAddColumn:
@@ -11433,6 +11517,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			refTbl, ok := o.ctx.Catalog.LookupTable(act.RefTable, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if !ok {
 				return &ExecError{Code: "42P01", Pos: act.Pos(), Message: fmt.Sprintf("relation %q does not exist", act.RefTable.String())}
+			}
+			if err := checkForeignReferenced(o.ctx, act.RefTable); err != nil {
+				return err
 			}
 			// 42710 duplicate-name guard: an explicit CONSTRAINT name must not
 			// collide with a constraint of any kind already on the table (FK +
@@ -11838,6 +11925,14 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						Detail:  fmt.Sprintf("%q is already a child of %q.", tbl.Name, childTbl.Name)}
 				}
 			}
+			if childTbl.ForeignServerName != "" {
+				if err := o.foreignPartitionIndexError(tbl, childTbl.Name); err != nil {
+					return err
+				}
+				if len(tbl.ForeignKeys) > 0 {
+					return &ExecError{Code: "42809", Message: "foreign key constraints are not supported on foreign tables"}
+				}
+			}
 			// Lock the parent's existing DEFAULT partition AccessExclusive for the
 			// attaching transaction — PG ATExecAttachPartition locks it first
 			// because the new partition narrows the default's constraint, so a
@@ -12023,7 +12118,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// miss live duplicates. Only create when the child doesn't already
 			// have a matching index. M0097-0028.
 			for _, parentIdx := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
-				if parentIdx.Method != "btree" {
+				if parentIdx.Method != "btree" || childTbl.ForeignServerName != "" {
 					continue
 				}
 				// AttachPartitionEnsureIndexes (tablecmds.c): a child index
@@ -14321,8 +14416,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 		}
 	}
 	if col.NotNull && !hasAddColMissingValue {
-		rel := o.ctx.Catalog.RelFileNode(tbl)
-		n, err := o.ctx.Pool.NBlocks(rel)
+		n, err := o.heapBlocks(tbl)
 		if err != nil {
 			return &ExecError{Code: "XX000", Pos: act.Pos(), Message: err.Error()}
 		}
@@ -16544,7 +16638,7 @@ func (o *ddlOp) forEachLiveRow(tbl *catalog.Table, fn func(row Row, relName stri
 // behavior exactly.
 func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row Row, relName string) error) error {
 	rel := o.ctx.Catalog.RelFileNode(leafTbl)
-	nBlocks, err := o.ctx.Pool.NBlocks(rel)
+	nBlocks, err := o.heapBlocks(leafTbl)
 	if err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
@@ -16741,7 +16835,7 @@ func (o *ddlOp) validateFKConstraintExistingRows(fkOwnerTbl *catalog.Table, fk c
 // constraint-name synthesis when fk.Name is unset.
 func (o *ddlOp) validateFKConstraintExistingRowsRel(fkOwnerTbl, leafTbl *catalog.Table, fk catalog.ForeignKey) error {
 	rel := o.ctx.Catalog.RelFileNode(leafTbl)
-	nBlocks, err := o.ctx.Pool.NBlocks(rel)
+	nBlocks, err := o.heapBlocks(leafTbl)
 	if err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
@@ -19161,6 +19255,12 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 					Message: fmt.Sprintf("permission denied for table %s", tbl.Name),
 				}
 			}
+		}
+	}
+
+	for _, entry := range tableSet {
+		if err := checkForeignTruncate(o.ctx, entry.tbl, entry.only); err != nil {
+			return err
 		}
 	}
 
@@ -22781,6 +22881,9 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 		}
 		return err
 	}
+	if err := checkForeignTrigger(tbl, catalog.TriggerTiming(s.Timing), s.IsConstraint, s.OldTransitionTable != "" || s.NewTransitionTable != ""); err != nil {
+		return err
+	}
 	trig := catalog.Trigger{
 		Name:               s.Name,
 		OID:                o.ctx.Catalog.AllocOID(),
@@ -22880,6 +22983,11 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 	tbl, ok := o.lookupTableWithSearch(s.Table)
 	if !ok {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
+	}
+	switch catalog.TableRelkind(tbl) {
+	case "r", "p":
+	default:
+		return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a table", tbl.Name)}
 	}
 	// A duplicate policy name on the same table is an error (PG: 42710).
 	for _, p := range tbl.Policies {
@@ -22987,6 +23095,11 @@ func (o *ddlOp) execCreateRule(s *parser.CreateRuleStmt) error {
 	tbl, ok := o.lookupTableWithSearch(s.Table)
 	if !ok {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
+	}
+	switch catalog.TableRelkind(tbl) {
+	case "r", "p", "v", "m":
+	default:
+		return wrongRelkind(tbl, "relation \"%s\" cannot have rules")
 	}
 	// A duplicate rule name on the same table is an error (PG: 42710).
 	for _, r := range tbl.Rules {
@@ -23784,7 +23897,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		selectPlan, err = optimizer.Plan(s.Query, o.planCatalog())
 	}
 	if err != nil {
-		return err
+		return planErrorAsExec(err)
 	}
 	schema := selectPlan.Output()
 	if schema == nil {
@@ -23824,7 +23937,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	tbl.ViewDef = s.RawDef
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
 		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
-			StorageScheduled: o.createToastStorage(tbl) && createdRelationStorage(o.ctx, o.ctx.Catalog.RelFileNode(tbl), true)})
+			StorageScheduled: o.createdTableStorage(tbl)})
 	}
 	if catalogHeapSyncAvailable(o.ctx) {
 		if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
@@ -23974,7 +24087,7 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	}
 	selectPlan, err := optimizer.Plan(tbl.View, o.planCatalog())
 	if err != nil {
-		return err
+		return planErrorAsExec(err)
 	}
 	// Truncate existing data (stamp xmax on all rows).
 	rel := o.ctx.Catalog.RelFileNode(tbl)
@@ -30639,12 +30752,15 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 	copy(oldCols, tbl.Columns)
 
 	// If no storage pool is available, just update the catalog (test/unit path).
-	if o.ctx.Pool == nil {
+	if o.ctx.Pool == nil || tbl.ForeignServerName != "" {
+		if err := o.recordRewriteUndo(tbl, storage.RelFileNode{}, oldCols, nil); err != nil {
+			return err
+		}
 		tbl.Columns = append(tbl.Columns[:dropIdx], tbl.Columns[dropIdx+1:]...)
 		for i := range tbl.Columns {
 			tbl.Columns[i].Ordinal = i
 		}
-		return nil
+		return o.syncConstraintCatalogRow(tbl)
 	}
 
 	rel := o.ctx.Catalog.RelFileNode(tbl)
@@ -31069,7 +31185,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	}
 
 	rel := o.ctx.Catalog.RelFileNode(tbl)
-	nBlocks, err := o.ctx.Pool.NBlocks(rel)
+	nBlocks, err := o.heapBlocks(tbl)
 	if err != nil {
 		return &ExecError{Code: "XX000", Pos: act.Pos(), Message: err.Error()}
 	}
@@ -31299,6 +31415,11 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 				Pos:     s.Pos(),
 				Message: fmt.Sprintf("relation \"%s\" does not exist", rel.Name),
 			}
+		}
+		switch catalog.TableRelkind(tbl) {
+		case "r", "p", "v":
+		default:
+			return wrongRelkind(tbl, "cannot lock relation \"%s\"")
 		}
 		// Parse the requested mode into the lock manager's vocabulary; the
 		// parser already emits the canonical internal spelling

@@ -11,7 +11,7 @@ Current state: [appendix a2](appendix/a2-current-foreign-ddl.md).
 ## 1. Grammar
 
 The skip-to-semicolon parsers in `internal/parser/ddl.go:478-605` are replaced
-by grammar rules in `internal/parser/grammar/` that follow `gram.y`, producing real
+by grammar rules in `grammar/*.y` (worktree root; `make gen-parser`) that follow `gram.y`, producing real
 statement nodes instead of `CompatNoopStmt`:
 
 `CreateFdwStmt`, `AlterFdwStmt`, `CreateForeignServerStmt`,

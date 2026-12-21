@@ -1248,6 +1248,9 @@ type ColumnDef struct {
 	Type    ColumnType
 	NotNull bool
 	Primary bool // inline `PRIMARY KEY` constraint
+	// KeyConstraintPos is the position of the inline PRIMARY KEY, UNIQUE or
+	// REFERENCES constraint, for errors about it.
+	KeyConstraintPos int `dump:"omitempty"`
 	Unique  bool // inline `UNIQUE` constraint
 	// UniqueNullsNotDistinct is true when an inline column UNIQUE was declared
 	// `UNIQUE NULLS NOT DISTINCT` (PostgreSQL 15+). It is threaded into

@@ -247,6 +247,15 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			}
 			continue
 		}
+		if tbl.ForeignServerName != "" {
+			o.ctx.AddWarning(fmt.Sprintf("skipping \"%s\" --- cannot vacuum non-tables or special system tables", tbl.Name))
+			continue
+		}
+		if vs.Analyze {
+			if err := checkForeignAnalyze(o.ctx, tbl); err != nil {
+				return nil, err
+			}
+		}
 		// A TEMPORARY relation is private to its owning backend, so reclamation
 		// uses the session-local horizon (PG's GlobalVisTempRels) — a concurrent
 		// session's older snapshot must NOT pin temp-row reclamation it can never
@@ -383,6 +392,9 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 	// (no ANALYZE) does no such scan and never blocks. M0118-0008.
 	if vs.Analyze {
 		for _, parent := range parents {
+			if err := checkForeignAnalyze(o.ctx, parent); err != nil {
+				return nil, err
+			}
 			analyzeInheritanceWait(o.ctx, parent)
 		}
 		rollupPartitionedParentStats(o.ctx, parents)
@@ -542,7 +554,7 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 	// relstats / relfrozenxid writes landed on throwaway copies. M0143-0011.
 	if im != nil {
 		for _, tbl := range im.UserTableHandles(nsOid) {
-			if !tbl.Virtual {
+			if !tbl.Virtual && tbl.ForeignServerName == "" {
 				out = append(out, vacuumTarget{tbl: tbl, explicit: false})
 			}
 		}
@@ -714,7 +726,7 @@ func (o *vacuumOp) vacuumTableTargets(vs *parser.VacuumStmt) []*catalog.Table {
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 		var out []*catalog.Table
 		for _, tbl := range im.UserTableHandles(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-			if !tbl.Virtual {
+			if !tbl.Virtual && tbl.ForeignServerName == "" {
 				out = append(out, tbl)
 			}
 		}

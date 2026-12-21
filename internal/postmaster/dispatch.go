@@ -2107,6 +2107,9 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 	wrapped.DisableIndexScan = sessOff("enable_indexscan")
 	wrapped.DisableBitmapScan = sessOff("enable_bitmapscan")
 	wrapped.DisableIndexOnlyScan = sessOff("enable_indexonlyscan")
+	if _, eff, ok := sess.Get("restrict_nonsystem_relation_kind"); ok {
+		wrapped.RestrictForeignTable = misc.RestrictsRelationKind(eff, "foreign-table")
+	}
 	return wrapped
 }
 
@@ -2196,6 +2199,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	wrapped.DisableIndexScan = ctxOff("enable_indexscan")
 	wrapped.DisableBitmapScan = ctxOff("enable_bitmapscan")
 	wrapped.DisableIndexOnlyScan = ctxOff("enable_indexonlyscan")
+	if v, ok := getSetting("restrict_nonsystem_relation_kind"); ok {
+		wrapped.RestrictForeignTable = misc.RestrictsRelationKind(v, "foreign-table")
+	}
 	return wrapped
 }
 

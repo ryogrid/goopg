@@ -1652,7 +1652,7 @@ func TableHasToastRelation(t *Table) bool {
 }
 
 func tableHasToastRelation(t *Table) bool {
-	if len(t.ToastReloptions) > 0 {
+	if len(t.ToastReloptions) > 0 && t.ForeignServerName == "" {
 		return true
 	}
 	if IsSystemRelation(t.OID) {
@@ -1661,7 +1661,7 @@ func tableHasToastRelation(t *Table) bool {
 	// relkind must be ordinary table ('r') or materialized view ('m'): exclude
 	// sequences ('S'), plain views ('v') and partitioned parents ('p'), matching
 	// the relkind computation in the virtual builder.
-	if t.IsSequence || (t.View != nil && !t.IsMatView) ||
+	if t.IsSequence || (t.View != nil && !t.IsMatView) || t.ForeignServerName != "" ||
 		(t.PartitionMethod != "" && t.PartitionParentOID == 0) {
 		return false
 	}
@@ -27727,6 +27727,9 @@ type SearchPathCatalog struct {
 	// false in the default (toggle-untouched) case so legacy plans are unchanged.
 	// Design 0118-0103 (M0118-0009 horizons enabler).
 	DisableSeqScan bool
+	// RestrictForeignTable says restrict_nonsystem_relation_kind lists
+	// foreign-table: the session may not use foreign tables.
+	RestrictForeignTable bool
 	// DisableIndexScan / DisableBitmapScan / DisableIndexOnlyScan mirror the
 	// querying session's `enable_indexscan` / `enable_bitmapscan` /
 	// `enable_indexonlyscan` GUCs, exactly as DisableSeqScan mirrors
@@ -27789,6 +27792,10 @@ func (c *SearchPathCatalog) ParamDeclaredType(n int) (Type, bool) {
 // (dropping the Sort). The planner discovers it via a seqScanToggleCarrier
 // interface walk over the catalog wrapper chain. Design 0118-0103 (horizons).
 func (c *SearchPathCatalog) SeqScanDisabled() bool { return c.DisableSeqScan }
+
+// ForeignTableRestricted reports RestrictForeignTable to the planner, which
+// finds it by the same carrier walk.
+func (c *SearchPathCatalog) ForeignTableRestricted() bool { return c.RestrictForeignTable }
 
 // IndexScanDisabled / BitmapScanDisabled / IndexOnlyScanDisabled report the
 // querying session's enable_indexscan / enable_bitmapscan / enable_indexonlyscan

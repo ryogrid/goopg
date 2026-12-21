@@ -312,7 +312,7 @@ func TestUserMappingRegistry(t *testing.T) {
 		"goopg_srv",                             // srvname
 		strconv.FormatUint(uint64(roleOID), 10), // umuser → role OID
 		"um_role",                               // usename
-		"{user=remote,password=secret}",         // umoptions text[]
+		"",                                      // umoptions: hidden without a role that may see them
 	}
 	if len(rows[0]) != len(want) {
 		t.Fatalf("mapping row width %d, want %d", len(rows[0]), len(want))

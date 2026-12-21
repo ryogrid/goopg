@@ -534,6 +534,9 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 	if o.plan.Table != nil && !dmlPrivilegePermittedAs(ctx, o.plan.Table, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
+	if err := refuseForeignHeap(ctx, o.plan.Table); err != nil {
+		return err
+	}
 	o.ctx = ctx
 	// Resolve enum columns ONCE here, not per row in Next(). See
 	// resolveEnumColumns (enumcols.go) for the measurement that motivated it.
