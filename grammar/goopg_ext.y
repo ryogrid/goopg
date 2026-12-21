@@ -2915,6 +2915,7 @@ create_domain_stmt:
 					nm += "[]"
 				}
 				st := NewCreateDomainStmt($<p>1, objectNameFromQn($3), nm, ct.Args)
+				st.typePos = $<p>5
 				applyDomainConstraints(st, $6)
 				$$ = st
 			}
@@ -2937,8 +2938,8 @@ domain_constraint:
 	   elements include NOT NULL / NULL (M0110-0001e). */
 	| CONSTRAINT ColId NOT NULL_P { $$ = domainNull(true, $2, $<p>1) }
 	| CONSTRAINT ColId NULL_P     { $$ = domainNull(false, "", $<p>1) }
-	/* COLLATE on a domain is parsed and discarded by legacy. */
-	| COLLATE qualified_name      { $$ = domainNoop() }
+	/* COLLATE: DefineDomain's collClause (M0110-0001e1). */
+	| COLLATE qualified_name      { $$ = domainCollate(objectNameFromQn($2)) }
 
 create_sequence_stmt:
 		CREATE opt_create_modifier SEQUENCE opt_if_not_exists qualified_name seq_opts

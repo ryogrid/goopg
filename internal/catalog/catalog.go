@@ -4100,7 +4100,11 @@ type Domain struct {
 	// generated `<domain>_not_null`. Set exactly when NotNull is. M0110-0001e.
 	NotNullName string
 	NotNullOID  uint32
-	Default    parser.Expr // DEFAULT expression AST, nil when no DEFAULT. DU-002 slice 92.
+	// Collation is pg_type.typcollation from `CREATE DOMAIN … COLLATE c`
+	// (DefineDomain domaincoll); 0 means the base type's collation.
+	// M0110-0001e1.
+	Collation uint32
+	Default   parser.Expr // DEFAULT expression AST, nil when no DEFAULT. DU-002 slice 92.
 	// Checks holds every CHECK constraint on the domain, each a separate
 	// pg_constraint row (contype='c'). A domain may declare several CHECKs, so
 	// this replaced the former single CheckExpr/CheckName/CheckInValues fields.

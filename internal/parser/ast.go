@@ -4341,7 +4341,15 @@ type CreateDomainStmt struct {
 	// NullClauseError is DefineDomain's conflicting / redundant NULL-ness
 	// clause error, raised by the executor (nil when the clauses agree).
 	NullClauseError *DomainNullError
+	// Collation is the COLLATE clause (nil when absent: the domain takes the
+	// base type's collation). M0110-0001e1.
+	Collation *ObjectName
+
+	typePos int // byte offset of the base type name (DefineDomain's errposition)
 }
+
+// TypePos is the base type name's byte offset. M0110-0001e1.
+func (s *CreateDomainStmt) TypePos() int { return s.typePos }
 
 // DomainNullError is a CREATE DOMAIN NULL / NOT NULL clause conflict:
 // SQLSTATE, message and the offending clause's byte offset. M0110-0001e.

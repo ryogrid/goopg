@@ -2595,6 +2595,9 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 			Owner:   uint32(d[3].Int),  // typowner
 			Checks:  checksByDomain[oid],
 		}
+		// typcollation: equal to the base's unless COLLATE gave one, and
+		// domainCollation renders either the same. M0110-0001e1.
+		dom.Collation = uint32(d[28].Int)
 		if nn, ok := notNullByDomain[oid]; ok && dom.NotNull {
 			dom.NotNullName, dom.NotNullOID = nn.name, nn.oid
 		}

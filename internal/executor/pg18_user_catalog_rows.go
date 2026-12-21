@@ -2541,6 +2541,16 @@ func pgTypeCategoryForOID(oid uint32) byte {
 // typnotnull reflects the declared NOT NULL; typdefaultbin carries the rendered
 // DEFAULT expression (pg_get_expr is a pass-through in goopg) so dumpDomain
 // re-emits `DEFAULT <expr>` — NULL when the domain has no default. DU-002 slice 92.
+// domainCollation is the domain's typcollation (and its array type's): its
+// COLLATE clause's collation, else the base type's (DefineDomain domaincoll).
+// M0110-0001e1.
+func domainCollation(d *catalog.Domain, attrs userTypeAttrs) uint32 {
+	if d.Collation != 0 {
+		return d.Collation
+	}
+	return attrs.TypCollation
+}
+
 func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 	baseOID := d.BaseOID
 	if baseOID == 0 {
@@ -2582,7 +2592,7 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 		NewIntDatum(int64(baseOID)),                    // typbasetype
 		NewIntDatum(typmod),                            // typtypmod (base typmod)
 		NewIntDatum(0),                                 // typndims
-		NewIntDatum(int64(attrs.TypCollation)),         // typcollation (inherit base)
+		NewIntDatum(int64(domainCollation(d, attrs))),  // typcollation (COLLATE clause, else the base's)
 		typdefaultbin,                                  // typdefaultbin (rendered DEFAULT expr, NULL if none)
 		NullDatum,                                      // typdefault (NULL; pg_dump prefers typdefaultbin)
 		NullDatum,                                      // typacl (NULL)
@@ -2628,7 +2638,7 @@ func buildUserPGTypeRowForDomainArray(d *catalog.Domain) Row {
 		NewIntDatum(0),                                 // typbasetype
 		NewIntDatum(-1),                                // typtypmod
 		NewIntDatum(0),                                 // typndims
-		NewIntDatum(int64(attrs.TypCollation)),         // typcollation (inherit base)
+		NewIntDatum(int64(domainCollation(d, attrs))),  // typcollation (COLLATE clause, else the base's)
 		NullDatum,                                      // typdefaultbin (NULL)
 		NullDatum,                                      // typdefault (NULL)
 		NullDatum,                                      // typacl (NULL)

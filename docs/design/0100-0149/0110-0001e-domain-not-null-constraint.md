@@ -77,3 +77,29 @@ generated default.
   was already true before this change.
 - Comments do not survive a restart (M0150-0033).
 - `CAST(NULL AS d)` is not refused (M0150-0113).
+
+## M0110-0001e1 — the domain's COLLATE
+
+DefineDomain sets `domaincoll` from the COLLATE clause (`get_collation_oid`),
+or else from the base type's `typcollation`. If the domain has a collation but
+the base is not collatable, it raises 42804 "collations are not supported by
+type %s" at the type name. Before this change, both of goopg's parsers
+dropped the clause.
+
+- **Statement.** `CreateDomainStmt.Collation` holds the clause.
+  `TypePos()` gives the base type's offset.
+- **Resolution** (`resolveDomainCollation`):
+  - a qualified name is looked up in that schema; the seeded collations live
+    in `pg_catalog`;
+  - a bare name is looked up as a built-in first, then as a user collation;
+  - a miss is 42704 with no position.
+- **Catalog and rendering.** `catalog.Domain.Collation` is rendered as the
+  typcollation of the domain and of its array type (`domainCollation`). PG
+  gives the array type the domain's collation too.
+- **Persistence.** The reload copies `pg_type.typcollation` back.
+- **pg_dump** prints `COLLATE pg_catalog."C"` because the domain's collation
+  differs from the base's.
+
+Not done: expressions over a domain value do not yet take the domain's
+collation as their implicit collation. goopg derives a column's collation
+from its declared COLLATE or its base type.

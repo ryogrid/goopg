@@ -3298,6 +3298,11 @@ func domainNull(notNull bool, name string, pos int) domainNullClause {
 	return domainNullClause{notNull: notNull, name: name, pos: pos}
 }
 
+// domainCollate is CREATE DOMAIN's COLLATE clause (M0110-0001e1).
+func domainCollate(n ObjectName) domainOp {
+	return func(d *CreateDomainStmt) { d.Collation = &n }
+}
+
 func domainDefault(e Expr) domainOp {
 	return func(d *CreateDomainStmt) { d.Default = e }
 }

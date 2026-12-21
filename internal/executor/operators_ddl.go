@@ -29694,6 +29694,22 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if oid := userTypeOID(cat, baseName, baseIsArray, o.ctx.CurrentDatabaseOid); oid != 0 {
 		SetDomainBaseOID(cat, d, oid)
 	}
+	// COLLATE (DefineDomain domaincoll): get_collation_oid, then refuse a
+	// collation on an uncollatable base type. M0110-0001e1.
+	if s.Collation != nil {
+		collOID, cerr := resolveDomainCollation(o.ctx, 0, *s.Collation)
+		if cerr == nil {
+			if _, attrs, _ := domainStorage(d); attrs.TypCollation == 0 {
+				cerr = &ExecError{Code: "42804", Pos: s.TypePos(),
+					Message: fmt.Sprintf("collations are not supported by type %s", formatDomainBaseType(d))}
+			}
+		}
+		if cerr != nil {
+			_, _ = cat.DropDomain(d.Name, true, false, o.ctx.CurrentDatabaseOid)
+			return cerr
+		}
+		d.Collation = collOID
+	}
 	// Record the DEFAULT expression so buildUserPGTypeRowForDomain can emit
 	// typdefaultbin and pg_dump re-renders `DEFAULT <expr>`. DU-002 slice 92.
 	d.Default = s.Default
@@ -32045,4 +32061,40 @@ func (o *ddlOp) syncDomainNotNullRow(cat *catalog.InMemory, name string, oldOID,
 	}
 	_ = writeDomainNotNullConstraintRow(o.ctx, d)
 	mirrorConstraintCatalogFiles(o.ctx)
+}
+
+// resolveDomainCollation is get_collation_oid(collname, missing_ok=false) for
+// a CREATE DOMAIN COLLATE clause: a qualified name in that schema (the seeded
+// collations live in pg_catalog), a bare one built-in first, then
+// user-created; a miss is 42704. M0110-0001e1.
+func resolveDomainCollation(ctx *Context, pos int, n parser.ObjectName) (uint32, error) {
+	im, _ := ctx.Catalog.(*catalog.InMemory)
+	var oid uint32
+	if n.Schema != "" {
+		if im != nil {
+			if uc := im.FindCollation(n.Name, n.Schema, ctx.CurrentDatabaseOid); uc != nil {
+				oid = uc.OID
+			}
+		}
+		if oid == 0 && strings.EqualFold(n.Schema, "pg_catalog") {
+			oid, _ = catalog.BuiltinCollationOIDByName(n.Name)
+		}
+	} else if im != nil {
+		oid = im.CollationOIDByName(n.Name)
+	}
+	if oid == 0 {
+		return 0, &ExecError{Code: "42704", Pos: pos,
+			Message: fmt.Sprintf("collation %q for encoding %q does not exist", n.String(), "UTF8")}
+	}
+	return oid, nil
+}
+
+// formatDomainBaseType is format_type_be(basetypeoid) for the
+// uncollatable-base error. M0110-0001e1.
+func formatDomainBaseType(d *catalog.Domain) string {
+	base := d.BaseOID
+	if base == 0 {
+		base = catalog.TypeNameToOID(d.Base.Name)
+	}
+	return formatTypeOID(int64(base), -1)
 }

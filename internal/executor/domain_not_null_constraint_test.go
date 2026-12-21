@@ -69,3 +69,41 @@ func TestDomainNotNullConstraint(t *testing.T) {
 		}
 	}
 }
+
+// TestDomainCollate pins M0110-0001e1: CREATE DOMAIN … COLLATE c records c as
+// the domain's typcollation (DefineDomain domaincoll; both parsers dropped the
+// clause), a qualified pg_catalog name resolves, an uncollatable base is
+// 42804 and an unknown collation 42704 — neither leaves a domain behind.
+func TestDomainCollate(t *testing.T) {
+	ctx, cleanup := newFSMFixture(t)
+	defer cleanup()
+	im := ctx.Catalog.(*catalog.InMemory)
+	for _, c := range []struct {
+		sql, name string
+		want      uint32
+	}{
+		{`CREATE DOMAIN dc AS text COLLATE "C" NOT NULL`, "dc", 950},
+		{`CREATE DOMAIN dp AS varchar(10) COLLATE pg_catalog."POSIX"`, "dp", 951},
+		{`CREATE DOMAIN dn AS text`, "dn", 0},
+	} {
+		if err := runDDL(t, ctx, c.sql); err != nil {
+			t.Fatalf("%s: %v", c.sql, err)
+		}
+		d, ok := im.LookupDomain(c.name, ctx.CurrentDatabaseOid)
+		if !ok || d.Collation != c.want {
+			t.Fatalf("%s: collation = %v, want %d", c.sql, d, c.want)
+		}
+	}
+	for _, c := range []struct{ sql, name, code string }{
+		{`CREATE DOMAIN dbad AS int COLLATE "C"`, "dbad", "42804"},
+		{`CREATE DOMAIN dbad2 AS text COLLATE nosuch`, "dbad2", "42704"},
+	} {
+		err := runDDL(t, ctx, c.sql)
+		if ee, ok := err.(*ExecError); !ok || ee.Code != c.code {
+			t.Fatalf("%s: got %v, want %s", c.sql, err, c.code)
+		}
+		if _, ok := im.LookupDomain(c.name, ctx.CurrentDatabaseOid); ok {
+			t.Fatalf("%s left domain %s registered", c.sql, c.name)
+		}
+	}
+}
