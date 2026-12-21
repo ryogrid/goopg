@@ -3135,11 +3135,13 @@ prev-link fixes.
   - Done 2026\-12\-21: bootstrap schemas stay in the shared set; each database's tableNamespace\.hiddenBootstrap records a DROP or RENAME of one there \(the renamed name carries the bootstrap OID and owner as the database's own\); a re\-created public is a new schema with a new OID and an ordinary owner; schemaHeapTIDByScan finds a bootstrap row's heap TID by OID so DROP deletes it and ALTER updates it \(was: no delete, a duplicate OID\-2200 insert\); reloadBootstrapSchemaRows re\-applies drop / rename / owner at restart\. Probed live: DROP in d1, OWNER in d2, RENAME in d3, DROP\+CREATE in d4 each stay in their database across a restart, pg\_dump of postgres succeeds\. Design: docs/design/0100\-0149/0110\-0001a\-per\-database\-bootstrap\-schemas\.md\.
   Movement: regress privileges 523→519; create\_schema 15, dependency 23, namespace 48 unchanged; TestBootstrapSchemaDDLIsPerDatabase, TestBootstrapSchemaRecoveryReload
   - Follow\-up 2026\-12\-21 \(with M0095\-0004n2e1\): the catalog undo journal \(WithUndo captureRegistries\) now captures tableNamespace\.hiddenBootstrap per database; before, a ROLLBACK of `DROP SCHEMA public` could leave public hidden in that database\. Probed: BEGIN; DROP SCHEMA public; ROLLBACK keeps public\.
-- [ ] **M0110-0001a1 — COMMENT ON a bootstrap object \(e\.g\. SCHEMA public\) in one database shows in every database** \(filed 2026\-12\-21 by M0110\-0001a\)
+- [x] **M0110-0001a1 — COMMENT ON a bootstrap object \(e\.g\. SCHEMA public\) in one database shows in every database** \(filed 2026\-12\-21 by M0110\-0001a\)
   Kind: impl
   Parent: M0110-0001a
   - Proof: the comment store `c\.comments` \(pg\_description VirtualRows, GetComment\) is keyed by \(classoid, objoid, objsubid\) with no database; objects below FirstUserOID have the same OID in every database, so `COMMENT ON SCHEMA public IS 'x'` in d2 appears in postgres too\. 002\_pg\_dump comments on public in one database\.
   - Scope: pg\_description is per\-database in PG; key non\-shared comments by database \(SetComment / GetComment / AllComments and the 31 executor call sites\), and the pg\_description heap reload per database\.
+  - Done 2026\-12\-21: commentKey\.DBOid \(namespace oid; 0 shared classes; commentEveryDB for initdb descriptions\); SetComment/GetComment take the connection's database \(commentDBOid at 35 executor sites\); COMMENT … IS NULL on an initdb description leaves an empty override in that database; CommentsForDB / pg\_description VirtualRowsForDB per database\. No pg\_description heap exists to reload \(comments are not persisted: M0150\-0033\)\. Design: 0110\-0001a \(0001a1\)\.
+  Movement: regress create\_table\_like 40→39, create\_view 1148→1140; TestCommentsArePerDatabase
 - [ ] **M0110-0001b — pg\_stat\_reset\(\) does not exist** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001

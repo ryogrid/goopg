@@ -3867,9 +3867,28 @@ type tablespaceRow struct {
 
 // commentKey is the composite key for pg_description.
 type commentKey struct {
+	// DBOid is the database whose pg_description holds the row (its
+	// namespace oid); 0 for the shared catalog pg_shdescription, and
+	// commentEveryDB for initdb's descriptions, which every database's
+	// pg_description starts with. M0110-0001a1.
+	DBOid    uint32
 	ClassOID uint32
 	ObjOID   uint32
 	ObjSubID int32
+}
+
+// commentEveryDB keys an initdb description present in every database until
+// one database changes or drops it (COMMENT ... IS NULL leaves an empty
+// override in that database). M0110-0001a1.
+const commentEveryDB = ^uint32(0)
+
+// commentDBKey is the commentKey.DBOid of a comment on an object of classoid
+// made in database dbOid. M0110-0001a1.
+func commentDBKey(classoid uint32, dbOid []uint32) uint32 {
+	if IsSharedCommentClass(classoid) {
+		return 0
+	}
+	return NamespaceDBOid(resolveDBOid(dbOid))
 }
 
 // StatisticsObject tracks one CREATE STATISTICS object. M0097-0023.
@@ -5313,18 +5332,33 @@ func (c *InMemory) BuildStatisticsObjDefColumns(obj *StatisticsObject) string {
 // (e.g. 2606 for pg_constraint, 1259 for pg_class, 3381 for pg_statistic_ext).
 // objoid is the OID of the object; objsubid is 0 for whole-object comments,
 // or the attnum for column comments.
-func (c *InMemory) SetComment(classoid, objoid uint32, objsubid int32, description string) {
+//
+// dbOid is the connection's database (DefaultDBOid when omitted):
+// pg_description is per-database, so a comment made in one database is not
+// seen from another, even on an object such as schema public whose OID every
+// database shares. Comments on databases, roles and tablespaces are shared
+// (pg_shdescription). M0110-0001a1.
+func (c *InMemory) SetComment(classoid, objoid uint32, objsubid int32, description string, dbOid ...uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.comments == nil {
 		c.comments = make(map[commentKey]string)
 	}
-	k := commentKey{ClassOID: classoid, ObjOID: objoid, ObjSubID: objsubid}
+	db := commentDBKey(classoid, dbOid)
+	k := commentKey{DBOid: db, ClassOID: classoid, ObjOID: objoid, ObjSubID: objsubid}
 	noteEntry(&c.mu, &c.comments, k)
-	if description == "" {
-		delete(c.comments, k)
-	} else {
+	seed := k
+	seed.DBOid = commentEveryDB
+	_, hasSeed := c.comments[seed]
+	switch {
+	case description != "":
 		c.comments[k] = description
+	case hasSeed && db != 0:
+		// Dropping an initdb description in this database only: an empty
+		// override hides it here and leaves the other databases' alone.
+		c.comments[k] = ""
+	default:
+		delete(c.comments, k)
 	}
 }
 
@@ -5363,7 +5397,7 @@ type InitdbDescription struct {
 func defaultInitdbComments() map[commentKey]string {
 	m := make(map[commentKey]string, len(PGInitdbDescriptions)+len(PGInitdbShdescriptions))
 	for _, r := range PGInitdbDescriptions {
-		m[commentKey{ClassOID: r.ClassOID, ObjOID: r.ObjOID, ObjSubID: r.ObjSubID}] = r.Description
+		m[commentKey{DBOid: commentEveryDB, ClassOID: r.ClassOID, ObjOID: r.ObjOID, ObjSubID: r.ObjSubID}] = r.Description
 	}
 	for _, r := range PGInitdbShdescriptions {
 		m[commentKey{ClassOID: r.ClassOID, ObjOID: r.ObjOID}] = r.Description
@@ -5382,19 +5416,70 @@ func (c *InMemory) SystemCatalogOID(name string) (uint32, bool) {
 	return 0, false
 }
 
-func (c *InMemory) GetComment(classoid, objoid uint32, objsubid int32) (string, bool) {
+func (c *InMemory) GetComment(classoid, objoid uint32, objsubid int32, dbOid ...uint32) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	v, ok := c.comments[commentKey{ClassOID: classoid, ObjOID: objoid, ObjSubID: objsubid}]
+	k := commentKey{DBOid: commentDBKey(classoid, dbOid), ClassOID: classoid, ObjOID: objoid, ObjSubID: objsubid}
+	if v, ok := c.comments[k]; ok {
+		return v, v != ""
+	}
+	if k.DBOid == 0 {
+		return "", false
+	}
+	k.DBOid = commentEveryDB
+	v, ok := c.comments[k]
 	return v, ok
 }
 
-// AllComments returns all stored comments as a slice of CommentRow.
+// AllComments returns the comments pg_description and pg_shdescription show
+// to a connection to the default database (CommentsForDB). M0110-0001a1.
 func (c *InMemory) AllComments() []CommentRow {
+	return c.CommentsForDB(DefaultDBOid)
+}
+
+// pgDescriptionRows is pg_description as a connection to dbOid sees it: the
+// non-shared comments of CommentsForDB (the shared ones are
+// pg_shdescription's, M0149-0001f). M0110-0001a1.
+func (c *InMemory) pgDescriptionRows(dbOid uint32) [][]string {
+	rows := c.CommentsForDB(dbOid)
+	out := make([][]string, 0, len(rows))
+	for _, r := range rows {
+		if IsSharedCommentClass(r.ClassOID) {
+			continue
+		}
+		out = append(out, []string{
+			fmt.Sprintf("%d", r.ObjOID),
+			fmt.Sprintf("%d", r.ClassOID),
+			fmt.Sprintf("%d", r.ObjSubID),
+			r.Description,
+		})
+	}
+	return out
+}
+
+// CommentsForDB returns the comments a connection to dbOid sees: the shared
+// ones, that database's own, and the initdb descriptions it has not
+// changed or dropped. M0110-0001a1.
+func (c *InMemory) CommentsForDB(dbOid uint32) []CommentRow {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	db := NamespaceDBOid(dbOid)
 	out := make([]CommentRow, 0, len(c.comments))
 	for k, desc := range c.comments {
+		switch k.DBOid {
+		case 0, db:
+		case commentEveryDB:
+			own := k
+			own.DBOid = db
+			if _, overridden := c.comments[own]; overridden {
+				continue
+			}
+		default:
+			continue
+		}
+		if desc == "" {
+			continue
+		}
 		out = append(out, CommentRow{
 			ObjOID:      k.ObjOID,
 			ClassOID:    k.ClassOID,
@@ -11620,21 +11705,11 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2609,
 	}
+	pgDescription.VirtualRowsForDB = func(dbOid uint32) [][]string {
+		return c.pgDescriptionRows(dbOid)
+	}
 	pgDescription.VirtualRows = func() [][]string {
-		rows := c.AllComments()
-		out := make([][]string, 0, len(rows))
-		for _, r := range rows {
-			if IsSharedCommentClass(r.ClassOID) {
-				continue // pg_shdescription's (M0149-0001f)
-			}
-			out = append(out, []string{
-				fmt.Sprintf("%d", r.ObjOID),
-				fmt.Sprintf("%d", r.ClassOID),
-				fmt.Sprintf("%d", r.ObjSubID),
-				r.Description,
-			})
-		}
-		return out
+		return c.pgDescriptionRows(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_description"] = pgDescription
 

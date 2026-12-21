@@ -71,3 +71,24 @@ restart reload also skipped every row with an OID below `FirstUserOID`.
 - **Unscoped name lookup.** `SchemaNameForOID(2200)` has no database
   argument and still returns `public` in a database that renamed it.
 - **ACL display.** `aclOwnerDisplay` for `public` is process-wide.
+
+## 0001a1 — comments are per\-database \(done 2026\-12\-21\)
+
+- **PG:** pg\_description is a per\-database catalog\. A COMMENT ON an object whose OID every database shares, such
+  as schema public or a builtin function, changes that database's row only\. pg\_shdescription, which holds
+  comments on databases, roles and tablespaces, is shared\.
+- **goopg before:** the comment store keyed comments by \(classoid, objoid, objsubid\) only\.
+- **Now:**
+  - commentKey carries DBOid: the namespace oid, 0 for the shared classes, and commentEveryDB for initdb's
+    descriptions\.
+  - SetComment and GetComment take the connection's database \(commentDBOid at all 35 executor call sites\)\.
+  - COMMENT … IS NULL on an initdb description in one database stores an empty override there, so the other
+    databases keep it\.
+  - CommentsForDB merges shared, own and un\-overridden initdb rows\.
+  - pg\_description renders them through VirtualRowsForDB, and AllComments is the default database's view\.
+- **Result:** probed with d1 and d2, where public's comment and a table comment stay in their database\. Regress
+  create\_table\_like 40 → 39, create\_view 1148 → 1140\. TestCommentsArePerDatabase\.
+- **Remaining \(ledger\):**
+  - CREATE DATABASE does not copy the template's own comments\.
+  - Comments are not persisted at all \(M0150\-0033\)\.
+  - COMMENT ON DATABASE / ROLE / TABLESPACE still has no writer \(ledgered earlier\)\.

@@ -14613,7 +14613,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				classoid = oid
 			}
-			if desc, found := im.GetComment(classoid, objOID, 0); found {
+			if desc, found := im.GetComment(classoid, objOID, 0, commentDBOid(ctx)); found {
 				return NewStringDatum(desc), nil
 			}
 		}
@@ -14651,7 +14651,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// arg returns NULL without touching the catalog.
 			if im, ok := ctx.Catalog.(*catalog.InMemory); ok && objOID != 0 && attnumDatum.Kind == KindInt {
 				// classoid 1259 = pg_class; objsubid = the column attnum.
-				if desc, found := im.GetComment(1259, objOID, int32(attnumDatum.Int)); found {
+				if desc, found := im.GetComment(1259, objOID, int32(attnumDatum.Int), commentDBOid(ctx)); found {
 					return NewStringDatum(desc), nil
 				}
 			}
@@ -14696,7 +14696,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				classoid = 1213
 			}
 			if im, ok := ctx.Catalog.(*catalog.InMemory); ok && objOID != 0 && classoid != 0 {
-				if desc, found := im.GetComment(classoid, objOID, 0); found {
+				if desc, found := im.GetComment(classoid, objOID, 0, commentDBOid(ctx)); found {
 					return NewStringDatum(desc), nil
 				}
 			}

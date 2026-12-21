@@ -178,10 +178,10 @@ func TestExecCommentOnFindsOwnDistinctDBOidTable(t *testing.T) {
 	if !ok {
 		t.Fatal("LookupTable(otherDBOid) did not find the table")
 	}
-	if desc, ok := im.GetComment(oidPgClass, tbl.OID, 0); !ok || desc != "a table comment" {
+	if desc, ok := im.GetComment(oidPgClass, tbl.OID, 0, otherDBOid); !ok || desc != "a table comment" {
 		t.Fatalf("COMMENT ON TABLE: GetComment(pg_class, %d, 0)=(%q,%v), want (%q,true)", tbl.OID, desc, ok, "a table comment")
 	}
-	if desc, ok := im.GetComment(oidPgClass, tbl.OID, 1); !ok || desc != "a column comment" {
+	if desc, ok := im.GetComment(oidPgClass, tbl.OID, 1, otherDBOid); !ok || desc != "a column comment" {
 		t.Fatalf("COMMENT ON COLUMN: GetComment(pg_class, %d, 1)=(%q,%v), want (%q,true)", tbl.OID, desc, ok, "a column comment")
 	}
 	idxName := parser.ObjectName{Schema: "public", Name: "base_id_idx"}
@@ -189,7 +189,7 @@ func TestExecCommentOnFindsOwnDistinctDBOidTable(t *testing.T) {
 	if !ok {
 		t.Fatal("LookupIndex(otherDBOid) did not find the index")
 	}
-	if desc, ok := im.GetComment(oidPgClass, idx.OID, 0); !ok || desc != "an index comment" {
+	if desc, ok := im.GetComment(oidPgClass, idx.OID, 0, otherDBOid); !ok || desc != "an index comment" {
 		t.Fatalf("COMMENT ON INDEX: GetComment(pg_class, %d, 0)=(%q,%v), want (%q,true)", idx.OID, desc, ok, "an index comment")
 	}
 }

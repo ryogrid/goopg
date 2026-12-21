@@ -63,3 +63,9 @@ func setCatalogRelfilenode(ctx *Context, relOID, fileNode uint32) error {
 	}
 	return nil
 }
+
+// commentDBOid is the database a COMMENT ON (or a comment lookup) of the
+// connection acts in: pg_description is per-database. M0110-0001a1.
+func commentDBOid(ctx *Context) uint32 {
+	return catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+}
