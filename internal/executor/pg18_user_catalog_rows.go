@@ -440,6 +440,14 @@ func IndexKeyColumnCollationOID(cat catalog.Catalog, tbl *catalog.Table, colName
 		typOID = catalog.OIDChar
 	}
 	base := userTypeAttrsForOID(typOID).TypCollation
+	// A column of a domain takes the domain's typcollation (its COLLATE
+	// clause), as buildUserPGAttributeRow's attcollation does. M0110-0001e1.
+	if im, ok := cat.(*catalog.InMemory); ok && col.DeclaredTypeName != "" && base != 0 {
+		var d *catalog.Domain
+		if foundInDB(tbl.DBOid, func(db ...uint32) (ok bool) { d, ok = im.LookupDomain(col.DeclaredTypeName, db...); return ok }) && d.Collation != 0 {
+			base = d.Collation
+		}
+	}
 	// A per-column COLLATE shadows the type default, but only on a collatable
 	// type — the same guard buildUserPGAttributeRow applies to attcollation,
 	// which is the field this must agree with.
@@ -895,9 +903,11 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// this slice. DU-002 slice 90.
 	domainBaseOID := uint32(0)
 	domainArrayOID := uint32(0)
+	var colDomain *catalog.Domain // the column's domain (M0110-0001e1 typcollation)
 	if cat != nil && col.DeclaredTypeName != "" {
 		var d *catalog.Domain
 		if inTableDB(func(db ...uint32) (ok bool) { d, ok = cat.LookupDomain(col.DeclaredTypeName, db...); return ok }) {
+			colDomain = d
 			if col.Type.IsArray {
 				// A `d[]` column resolves to the domain's auto-generated array
 				// type OID; the array element layout still follows the base type
@@ -991,10 +1001,14 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		// base's layout, and an array's alignment equals its element's). DU-002
 		// slice 251.
 		base := userTypeAttrsForOID(domainBaseOID)
-		attrs = userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: base.TypAlign, TypStorage: 'x', TypCollation: base.TypCollation}
+		attrs = userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: base.TypAlign, TypStorage: 'x', TypCollation: domainCollation(colDomain, base)}
 	case domainBaseOID != 0:
 		// A domain inherits its base type's physical layout. DU-002 slice 90.
 		attrs = userTypeAttrsForOID(domainBaseOID)
+		// A column of a domain takes the domain's typcollation, which a
+		// COLLATE clause may set (DefineDomain domaincoll; heap.c copies
+		// typcollation into attcollation). M0110-0001e1.
+		attrs.TypCollation = domainCollation(colDomain, attrs)
 	case compositeOID != 0:
 		// A composite type is a varlena, double-aligned, extended-storage,
 		// non-collatable value (mirrors buildUserPGTypeRowForComposite). The
@@ -2341,6 +2355,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 			if isArray {
 				domainArrayOID = d.ArrayOID
 				_, domainArrayAttrs, _ = domainStorage(d)
+				domainArrayAttrs.TypCollation = domainCollation(d, domainArrayAttrs) // M0110-0001e1
 			} else {
 				domain = d
 				typOID = d.OID
@@ -2458,6 +2473,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 		// A domain inherits its base type's physical layout, resolved exactly as
 		// buildUserPGTypeRowForDomain does. DU-002 slice 248.
 		_, attrs, _ = domainStorage(domain)
+		attrs.TypCollation = domainCollation(domain, attrs) // M0110-0001e1
 	case nestedComposite:
 		// A composite type is a pass-by-ref varlena: typlen=-1, not by-value,
 		// double-aligned (like RECORD), extended storage. Mirrors
@@ -2566,7 +2582,7 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 	return Row{
 		NewIntDatum(int64(d.OID)),                      // oid
 		NewStringDatum(d.Name),                         // typname (name type)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace = public
+		NewIntDatum(int64(d.EffectiveTypeNamespace())), // typnamespace (the domain's schema, M0110-0001e2)
 		NewIntDatum(int64(d.OwnerOrDefault())),         // typowner
 		NewIntDatum(int64(attrs.TypLen)),               // typlen (inherit base)
 		NewBoolDatum(attrs.TypByVal),                   // typbyval (inherit base)
@@ -2612,7 +2628,7 @@ func buildUserPGTypeRowForDomainArray(d *catalog.Domain) Row {
 	return Row{
 		NewIntDatum(int64(d.ArrayOID)),                 // oid
 		NewStringDatum("_" + d.Name),                   // typname (array type name)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace = public
+		NewIntDatum(int64(d.EffectiveTypeNamespace())), // typnamespace (the domain's schema, M0110-0001e2)
 		NewIntDatum(int64(d.OwnerOrDefault())),         // typowner
 		NewIntDatum(-1),                                // typlen (varlena array)
 		NewBoolDatum(false),                            // typbyval

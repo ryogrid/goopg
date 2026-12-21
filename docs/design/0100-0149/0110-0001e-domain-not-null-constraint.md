@@ -103,3 +103,29 @@ dropped the clause.
 Not done: expressions over a domain value do not yet take the domain's
 collation as their implicit collation. goopg derives a column's collation
 from its declared COLLATE or its base type.
+
+## M0110-0001e2 — the domain's schema
+
+execCreateDomain already resolved and stored `Domain.NamespaceOID`, and the
+reload already read it back. The problem was on the rendering side: every row
+builder hard-coded public.
+
+- `Domain.EffectiveTypeNamespace()` returns `NamespaceOID`, or public when it
+  is unset. It is used for:
+  - the domain's typnamespace and its array row's typnamespace;
+  - the connamespace of its CHECK and not-null constraint rows, in both the
+    virtual view and the heap row.
+- A missing schema now raises 3F000 (`LookupCreationNamespace`). Before, the
+  domain silently fell back to public.
+
+**Fix to e1.** PG copies a domain's typcollation into attcollation (heap.c).
+goopg's attcollation kept the base type's collation, so pg_dump printed
+`COLLATE pg_catalog."default"` on every column of a COLLATE domain. Three
+places now use `domainCollation`, and they must stay in step:
+- `buildUserPGAttributeRow`, for scalar and array columns;
+- the composite-field builder;
+- `IndexKeyColumnCollationOID`, which must agree with attcollation.
+
+**Not done (e2a).** The registry key is (database, name), so two schemas
+cannot each hold a domain of the same name. The enum, composite and range
+registries share that keying.

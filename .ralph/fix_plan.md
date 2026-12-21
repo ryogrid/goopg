@@ -3178,11 +3178,18 @@ prev-link fixes.
   - Scope: typecmds\.c DefineDomain domaincoll: record the collation OID on catalog\.Domain, render it as typcollation in buildUserPGTypeRowForDomain, restore it at reload; a COLLATE on a non\-collatable base is 42804 "collations are not supported by type %s"\.
   - Done 2026\-12\-21: domain\_constraint `COLLATE qualified\_name` → CreateDomainStmt\.Collation; execCreateDomain resolves it as get\_collation\_oid \(qualified: FindCollation in that schema, pg\_catalog seeded; bare: built\-in then user; miss 42704\) and refuses an uncollatable base with 42804 "collations are not supported by type %s" at the type name; catalog\.Domain\.Collation rendered as typcollation of the domain and its array \(domainCollation\), restored from pg\_type\.typcollation at reload\. pg\_dump now writes `AS text COLLATE pg\_catalog\."C" CONSTRAINT nn NOT NULL DEFAULT '10014'::text`, identical after a restart\. Design: 0110\-0001e \(COLLATE section\)\.
   Movement: regress collate 152→149 mismatch \(HEAD worktree baseline\), domain unchanged 379; TestDomainCollate
-- [ ] **M0110-0001e2 — a schema\-qualified CREATE DOMAIN lands in public: pg\_type\.typnamespace is hard\-coded** \(filed 2026\-12\-21 by M0110\-0001e; 002\_pg\_dump round 1\)
+- [x] **M0110-0001e2 — a schema\-qualified CREATE DOMAIN lands in public: pg\_type\.typnamespace is hard\-coded** \(filed 2026\-12\-21 by M0110\-0001e; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: `CREATE DOMAIN dump\_test\.dd AS int`; `SELECT typnamespace::regnamespace FROM pg\_type WHERE typname = 'dd'` is public, and pg\_dump writes `CREATE DOMAIN public\.us\_postal\_code`; 002 expects `dump\_test\.us\_postal\_code`\.
   - Scope: buildUserPGTypeRowForDomain / buildUserPGTypeRowForDomainArray write catalog\.PublicNamespaceOID; use Domain\.NamespaceOID \(already resolved by execCreateDomain and reloaded\), and make the domain registry \(domainKey\) and name resolution schema\-aware so two schemas may hold a same\-named domain\.
+  - Done 2026\-12\-21: Domain\.EffectiveTypeNamespace \(NamespaceOID, public when unset\) is the typnamespace of the domain and its array row and the connamespace of its CHECK and not\-null rows \(view and heap\); the reload already read typnamespace back; CREATE DOMAIN in a missing schema is 3F000 \(was: silently public\)\. Also fixed an e1 regression found here: a column of a COLLATE domain took the base's collation as attcollation, so pg\_dump added `COLLATE pg\_catalog\."default"`; attcollation and IndexKeyColumnCollationOID now take the domain's \(scalar, array and composite\-field siblings\)\. pg\_dump writes `CREATE DOMAIN dump\_test\.us\_postal\_code AS text COLLATE pg\_catalog\."C" CONSTRAINT nn NOT NULL DEFAULT '10014'::text`, identical after a restart\. The registry keying \(two schemas, one name\) is e2a\.
+  Movement: none on a regress count \(domain 379, collate 149, create\_index 606 unchanged\); TestDomainSchemaAndColumnCollation
+- [ ] **M0110-0001e2a — domains are keyed by name per database, not per schema: two schemas cannot each hold a domain of the same name** \(filed 2026\-12\-21 by M0110\-0001e2\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `CREATE SCHEMA a; CREATE SCHEMA b; CREATE DOMAIN a\.d AS int; CREATE DOMAIN b\.d AS text` fails "type "d" already exists" \(the registry key has no schema\)\.
+  - Scope: catalog domainKey\(dbOid, name\) → include the namespace OID; LookupDomain's 31 callers resolve a qualified name in its schema and a bare one through search\_path \(TypenameGetTypid\); the enum / composite / range registries share the same name\-only keying and should move together\.
 - [ ] **M0110-0001e3 — a domain CHECK deparses without the operand casts and parentheses PG prints** \(filed 2026\-12\-21 by M0110\-0001e; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001

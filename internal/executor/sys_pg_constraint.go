@@ -79,7 +79,7 @@ func buildPGConstraintRowForDomainCheck(d *catalog.Domain, chk catalog.DomainChe
 	return Row{
 		NewIntDatum(int64(chk.OID)),                    // 1  oid
 		NewStringDatum(chk.Name),                       // 2  conname
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // 3  connamespace
+		NewIntDatum(int64(d.EffectiveTypeNamespace())), // 3  connamespace (the domain's, M0110-0001e2)
 		NewStringDatum("c"),                            // 4  contype
 		NewBoolDatum(false),                            // 5  condeferrable
 		NewBoolDatum(false),                            // 6  condeferred

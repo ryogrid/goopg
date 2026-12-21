@@ -29659,6 +29659,12 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if !ok {
 		return nil
 	}
+	// A named schema must exist (DefineDomain → QualifiedNameGetCreationNamespace
+	// → LookupCreationNamespace, 3F000); it used to fall back to public.
+	// M0110-0001e2.
+	if s.Schema != "" && o.ctx.Catalog.SchemaOID(s.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) == 0 {
+		return &ExecError{Code: "3F000", Message: fmt.Sprintf("schema %q does not exist", s.Schema)}
+	}
 	baseType := catalog.Type{Name: s.BaseType, Args: s.BaseTypeArgs}
 	d, err := cat.RegisterDomain(s.Name, baseType, s.NotNull, o.ctx.CurrentDatabaseOid)
 	if err != nil {

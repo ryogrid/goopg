@@ -4129,6 +4129,20 @@ type Domain struct {
 	NamespaceOID uint32
 }
 
+// EffectiveTypeNamespace is the domain's typnamespace: the schema CREATE DOMAIN
+// named (NamespaceOID), public when unset (a domain registered before the
+// field existed). Its constraints share it as connamespace. M0110-0001e2.
+func (d *Domain) EffectiveTypeNamespace() uint32 {
+	if d.NamespaceOID != 0 {
+		return d.NamespaceOID
+	}
+	return PublicNamespaceOID
+}
+
+func (d *Domain) namespaceText() string {
+	return strconv.FormatUint(uint64(d.EffectiveTypeNamespace()), 10)
+}
+
 // OwnerOrDefault returns d.Owner, falling back to the bootstrap superuser OID
 // (10) for domains that never had OWNER TO applied. Mirrors
 // EnumType.OwnerOrDefault / RangeType.OwnerOrDefault.
@@ -8637,7 +8651,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 			row := make([]string, 26)
 			row[0] = fmt.Sprintf("%d", ck.OID) // oid
 			row[1] = ck.Name                   // conname
-			row[2] = "2200"                    // connamespace (public)
+			row[2] = d.namespaceText()         // connamespace (the domain's, M0110-0001e2)
 			row[3] = "c"                       // contype = check
 			row[4] = "f"                       // condeferrable
 			row[5] = "f"                       // condeferred
@@ -8669,7 +8683,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 		row := make([]string, 26)
 		row[0] = fmt.Sprintf("%d", d.NotNullOID)
 		row[1] = d.NotNullName
-		row[2] = "2200"
+		row[2] = d.namespaceText()
 		row[3] = "n"
 		row[4], row[5], row[6] = "f", "f", "t"
 		row[7] = "0"

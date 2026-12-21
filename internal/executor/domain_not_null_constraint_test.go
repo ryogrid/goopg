@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // TestDomainNotNullConstraint pins M0110-0001e: PG 17+ records a domain's
@@ -105,5 +106,52 @@ func TestDomainCollate(t *testing.T) {
 		if _, ok := im.LookupDomain(c.name, ctx.CurrentDatabaseOid); ok {
 			t.Fatalf("%s left domain %s registered", c.sql, c.name)
 		}
+	}
+}
+
+// TestDomainSchemaAndColumnCollation pins M0110-0001e2: a schema-qualified
+// CREATE DOMAIN renders its schema as typnamespace (domain and array rows) and
+// as connamespace of its constraint rows — it was hard-coded public — and an
+// unknown schema is 3F000 instead of a silent fallback to public. It also pins
+// the e1 follow-up: a column of a COLLATE domain takes the domain's collation
+// as its index-key collation (and attcollation), so pg_dump does not add
+// `COLLATE pg_catalog."default"` to the column.
+func TestDomainSchemaAndColumnCollation(t *testing.T) {
+	ctx, cleanup := newFSMFixture(t)
+	defer cleanup()
+	im := ctx.Catalog.(*catalog.InMemory)
+	for _, sql := range []string{
+		`CREATE SCHEMA dts`,
+		`CREATE DOMAIN dts.dzip AS text COLLATE "C" CONSTRAINT nn NOT NULL CHECK (VALUE <> '')`,
+		`CREATE TABLE dts.tz (a dts.dzip)`,
+	} {
+		if err := runDDL(t, ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	nsOID := ctx.Catalog.SchemaOID("dts", catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	d, ok := im.LookupDomain("dzip", ctx.CurrentDatabaseOid)
+	if !ok || nsOID == 0 {
+		t.Fatalf("domain or schema missing (ns %d)", nsOID)
+	}
+	if got := buildUserPGTypeRowForDomain(d)[2].Int; uint32(got) != nsOID {
+		t.Fatalf("domain typnamespace = %d, want %d", got, nsOID)
+	}
+	if got := buildUserPGTypeRowForDomainArray(d)[2].Int; uint32(got) != nsOID {
+		t.Fatalf("array typnamespace = %d, want %d", got, nsOID)
+	}
+	if got := buildPGConstraintRowForDomainNotNull(d)[2].Int; uint32(got) != nsOID {
+		t.Fatalf("not-null connamespace = %d, want %d", got, nsOID)
+	}
+	tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: "dts", Name: "tz"})
+	if !ok {
+		t.Fatal("table dts.tz missing")
+	}
+	if got := IndexKeyColumnCollationOID(ctx.Catalog, tbl, "a"); got != 950 {
+		t.Fatalf("column collation of a COLLATE \"C\" domain = %d, want 950", got)
+	}
+	err := runDDL(t, ctx, `CREATE DOMAIN nosuch.dx AS int`)
+	if ee, ok := err.(*ExecError); !ok || ee.Code != "3F000" {
+		t.Fatalf("unknown schema: got %v, want 3F000", err)
 	}
 }
