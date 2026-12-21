@@ -2311,10 +2311,12 @@ heuristic stays live.)
   - Filed 2026\-12\-20\. The port sends each workload batch with `psql \-c`, one multi\-statement Query message; since M0095\-0004i5a goopg applies PreventInTransactionBlock to VACUUM in that implicit block, as PG does\. Upstream 001\_basic\.pl uses safe\_psql, which feeds the SQL on psql's stdin so each statement is its own message\.
   - 2026\-12\-20 \(done\): the workload now goes on psql's stdin with ON\_ERROR\_STOP=1, as safe\_psql does; 2 of 2 runs pass\. No engine change: PG refuses the `\-c` form too\.
   Movement: none — test\-only \(port used `psql \-c` where upstream uses safe\_psql\)
-- [ ] testport/TestPort\_PgAmcheck002Nonesuch — bt\_index\_check reports "high key invariant violated for index \"pg\_class\_oid\_index\"" in database postgres \(AI\-20261221\-001705\-001; repro: `go test \-v \-run '^TestPort\_PgAmcheck002Nonesuch$' \./internal/testport/`\)
+- [x] testport/TestPort\_PgAmcheck002Nonesuch — bt\_index\_check reports "high key invariant violated for index \"pg\_class\_oid\_index\"" in database postgres \(AI\-20261221\-001705\-001; repro: `go test \-v \-run '^TestPort\_PgAmcheck002Nonesuch$' \./internal/testport/`\)
   Kind: impl
   Parent: none
   - Filed 2026\-12\-21 from nightly 20261221\-001705 \(sha ef03a8cb8\)\. Four sub\-cases that run pg\_amcheck against `postgres` exit 2 with the same index error\. Suspect: since M0095\-0004n2a pg\_index lists the 163 seeded catalog indexes, so pg\_amcheck now selects pg\_class\_oid\_index and bt\_index\_check reads its file; check whether that file's high keys are wrong or the check reads a non\-btree / stale image\. Evidence: ci/logs/20261221\-001705/testport/go\-test\.log line 22463\.
+  - Done 2026\-12\-21: cause confirmed — the six nailed catalog index stubs \(2662, 2663, 2678, 2679, 2672, 2397; catalog\.go M0134\-0062\) have no key columns, so bt\_index\_check used the blob key format and compared little\-endian oid keys bytewise; the pages themselves are correctly ordered \(dumped\)\. The shared 2672/2397 were also looked up under base/ not global/\. nailedIndexKeyShape checks them under PG's declared oid key columns and reads shared ones from global/; every catalog btree index of a fresh cluster now checks clean\. Design: 0110\-0003b\.
+  Movement: tap TestPort\_PgAmcheck002Nonesuch FAIL→PASS \(all 8 pg\_amcheck ports PASS\); TestNailedIndexKeyShapeOrdersOidKeys
 - [ ] **pgbench/nightly\-reopen\-20261221 — `flush victim: write …/base/5/16385 blk 2023: out of range \(nblocks=0\)` at s=50 c=100; S2 data\-loss class** \(AI\-20261221\-001705\-002; repro: `REPO\_ROOT=$PWD RUN\_DIR=$\(mktemp \-d\) bash ci/batch/stages/stage\-pgbench\.sh`\)
   Kind: impl
   Parent: none

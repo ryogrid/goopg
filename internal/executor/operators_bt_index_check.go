@@ -118,6 +118,12 @@ func evalBtIndexCheck(x *optimizer.FuncCall, slot SlotView, ctx *Context, parent
 	}
 
 	rel := ctx.Catalog.IndexRelFileNode(idx)
+	// A nailed catalog index stub carries no key columns; check its file
+	// under the key shape PG declares for it. M-NIGHTLY AI-20261221-001705-001.
+	keyIdx, shared := nailedIndexKeyShape(idx)
+	if shared {
+		rel = storage.RelFileNode{RelOid: idx.OID, Fork: storage.MainFork}
+	}
 	// Mirror upstream bt_index_check_callback's smgrexists(MAIN_FORKNUM) guard
 	// (verify_nbtree.c:318): an index whose main relation fork is missing (e.g.
 	// the backing file was removed on disk, the pg_amcheck file-removal
@@ -146,7 +152,7 @@ func evalBtIndexCheck(x *optimizer.FuncCall, slot SlotView, ctx *Context, parent
 		return page, nil
 	}
 
-	cmpKeys := btIndexOpClassComparator(idx, im, ctx, x.Pos())
+	cmpKeys := btIndexOpClassComparator(keyIdx, im, ctx, x.Pos())
 	// The index's on-page key format is a per-index catalog property, resolved
 	// from the same catalog entry as the opclass comparator above (M0130-S11.4
 	// slice 3b-2c-ii-B2-b).
@@ -160,7 +166,7 @@ func evalBtIndexCheck(x *optimizer.FuncCall, slot SlotView, ctx *Context, parent
 	// types without a comparator — keep the blob one. BOTH formats are
 	// reachable in practice, which is what makes the rootdescend gate below a
 	// real branch rather than a formality.
-	keyFmt := nbtree.IndexFormatFor(ctx.pgIndexKeyDesc(idx))
+	keyFmt := nbtree.IndexFormatFor(ctx.pgIndexKeyDesc(keyIdx))
 	reports, err := btIndexVerify(src, nblocks, idx.Name, parentCheck, cmpKeys, keyFmt)
 	if err == nil && len(reports) == 0 {
 		// checkunique runs only on a structurally sound index: upstream reaches
@@ -852,4 +858,50 @@ func btIndexReportDetail(reports []amcheck.BtreeReport) string {
 		}
 	}
 	return b.String()
+}
+
+// nailedIndexKeyShape returns the index bt_index_check reads idx's keys as.
+// The nailed catalog index stubs (catalog.go, M0134-0062) are registered
+// with no table and no key columns, so their pages fell back to the blob key
+// format and were compared bytewise: a little-endian oid key then sorts
+// wrongly and a healthy index reported "high key invariant violated" or
+// "item order invariant violated" (pg_amcheck over every catalog index since
+// M0095-0004n2a listed them in pg_index). For those the result is a copy
+// carrying the key columns PG declares (pg_class.h, pg_index.h,
+// pg_database.h, pg_shdescription.h DECLARE_*_INDEX), on a table holding just
+// those columns; the stub itself stays table-less, which is what keeps
+// REINDEX of it a no-op. shared reports an index of a shared catalog, whose
+// file lives under global/. Any other index is returned unchanged.
+//
+// pg_class_relname_nsp_index (2663) is not reshaped: PG stores its name key
+// as a cstring image (name_ops' storage type), which goopg's name key
+// descriptor does not decode; its bytewise order agrees with name order.
+func nailedIndexKeyShape(idx *catalog.Index) (keyIdx *catalog.Index, shared bool) {
+	if idx == nil || idx.Table != nil || len(idx.Columns) != 0 {
+		return idx, false
+	}
+	var cols []string
+	var tblOID uint32
+	switch idx.OID {
+	case 2662: // pg_class_oid_index (oid)
+		cols, tblOID = []string{"oid"}, 1259
+	case 2678: // pg_index_indrelid_index (indrelid)
+		cols, tblOID = []string{"indrelid"}, 2610
+	case 2679: // pg_index_indexrelid_index (indexrelid)
+		cols, tblOID = []string{"indexrelid"}, 2610
+	case 2672: // pg_database_oid_index (oid), shared
+		cols, tblOID, shared = []string{"oid"}, 1262, true
+	case 2397: // pg_shdescription_o_c_index (objoid, classoid), shared
+		cols, tblOID, shared = []string{"objoid", "classoid"}, 2396, true
+	default:
+		return idx, false
+	}
+	tbl := &catalog.Table{Schema: "pg_catalog", OID: tblOID}
+	for i, c := range cols {
+		tbl.Columns = append(tbl.Columns, catalog.Column{Name: c, Type: catalog.Type{Name: "oid"}, Ordinal: i})
+	}
+	shaped := *idx
+	shaped.Columns = cols
+	shaped.Table = tbl
+	return &shaped, shared
 }
