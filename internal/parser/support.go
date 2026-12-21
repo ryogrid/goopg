@@ -1160,6 +1160,8 @@ type ctTail struct {
 	inherits  []ObjectName
 	partition *PartitionByClause
 	asSelect  *SelectStmt
+
+	accessMethod string // USING am (table_access_method_clause), M0110-0001d
 }
 
 // splitKV splits a "key=value" WITH-pair string (first '=' only).
@@ -2252,6 +2254,9 @@ func mergeCtTail(dst, src *ctTail) *ctTail {
 	}
 	if src.onCommit != "" {
 		dst.onCommit = src.onCommit
+	}
+	if src.accessMethod != "" {
+		dst.accessMethod = src.accessMethod
 	}
 	return dst
 }

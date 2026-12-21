@@ -3157,11 +3157,13 @@ prev-link fixes.
   - Scope: gram\.y CreatePLangStmt / proclang\.c CreateProceduralLanguage: a pg\_language row with handler, inline and validator\.
   - Done 2026\-12\-21: grammar create\_language\_stmt \(CREATE \[OR REPLACE\] \[TRUSTED\] \[PROCEDURAL\] LANGUAGE name \[HANDLER h \[INLINE i\] \[VALIDATOR v \| NO VALIDATOR\]\]\), routed past the legacy parser \(dispatch\.go routedCreatePairs\); execCreateLanguage: no HANDLER → CREATE EXTENSION \(IF NOT EXISTS for OR REPLACE\), else superuser, handler/inline/validator resolved as LookupFuncName, 42710 on a duplicate; catalog userLanguages \(per database, undo\-journaled\) rendered by the pg\_language view\. pg\_dump now emits `CREATE PROCEDURAL LANGUAGE pltestlang HANDLER dump_test.pltestlang_call_handler;` and `ALTER PROCEDURAL LANGUAGE pltestlang OWNER TO …`\. Found nearby: M0110\-0001m \(C function AS 'obj','sym'\)\. Design: 0110\-0001b \(CREATE LANGUAGE section\)\.
   Movement: none on a tap count \(002\_pg\_dump does not run yet\) — its CREATE LANGUAGE pltestlang setup and two dump regexps now match on a probe; TestCreateLanguageWithHandler
-- [ ] **M0110-0001d — ALTER TABLE … SET ACCESS METHOD to a non\-heap table AM fails** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+- [x] **M0110-0001d — ALTER TABLE … SET ACCESS METHOD to a non\-heap table AM fails** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: `ALTER TABLE dump_test.regress_pg_dump_table_am_parent SET ACCESS METHOD regress_table_am` \(an AM created with CREATE ACCESS METHOD … TYPE TABLE HANDLER heap\_tableam\_handler\) fails "access method … is not supported"\.
   - Scope: tablecmds\.c ATExecSetAccessMethodNoStorage / ATPrepSetAccessMethod: a heap\-handler table AM is a heap; partitioned tables only record relam\.
+  - Done 2026\-12\-21: catalog\.Table\.AccessMethodOID \(explicit pg\_class\.relam, catalog\.TableRelam renders it in both pg\_class builders, restored from the physical pg\_class row's relam at restart\); CREATE TABLE … USING am captured by both parsers \(ctTail\.accessMethod / CreateTableStmt\.AccessMethod\) and resolved as get\_table\_am\_oid \(42704 missing, 42809 not TABLE; a user AM is accepted only with HANDLER heap\_tableam\_handler — it is the heap AM — else 0A000\); DefineRelation's choice: USING, else a partition takes its parent's relam, else default\_table\_access\_method \(a partitioned table stays InvalidOid\); ALTER TABLE … SET ACCESS METHOD \{name \| DEFAULT\} records relam \(ATPrepSetAccessMethod; 42601 on two subcommands\)\. pg\_dump now emits `ALTER TABLE dump\_test\.regress\_pg\_dump\_table\_am\_parent SET ACCESS METHOD regress\_table\_am;` and `SET default\_table\_access\_method = regress\_table\_am;` before child\_1; same dump after a restart\. Found nearby: M0150\-0112 \(pg\_get\_partkeydef empty in a created database\)\. Design: 0110\-0001d\.
+  Movement: regress create\_am 150→90 mismatch \(HEAD worktree baseline; inventory row 145→90\), psql 232→231; TestTableAccessMethodRelam
 - [ ] **M0110-0001e — CREATE DOMAIN does not accept a named NOT NULL constraint** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
@@ -21345,6 +21347,13 @@ completion path.
   - > **ESCALATION 2026\-12\-21 \(S2, privilege\) — OWNER PLACEMENT NEEDED.** Filed, not selected\.
   - Proof: `REVOKE EXECUTE ON FUNCTION pg_stat_reset_shared\(text\) FROM PUBLIC` \(or any built\-in\) returns REVOKE; aclRoutine \(executor/object\_acl\.go\) returns nil for a built\-in "whose ACLs goopg does not keep" and aclTargets skips it, so pg\_proc\.proacl and execution permission never change; only a few PUBLIC\-revoked built\-ins are enforced \(checkRevokedFunctionExecute\)\.
   - Scope: keep ACLs for built\-in functions in the ACL store seeded from initdb's proacl, render them in the pg\_proc view, enforce EXECUTE from them, persist through the pg\_proc heap row and reload \(acl\_reload\.go skips oid < FirstUserOID\)\.
+- [ ] **M0150-0112 — in a created database, pg\_get\_partkeydef returns '' so pg\_dump writes `PARTITION BY ;`** \(filed 2026\-12\-21 by M0110\-0001d; S2 — unrestorable dump; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0110\-0001d
+  - > **ESCALATION 2026\-12\-21 \(S2, wrong dump output\) — OWNER PLACEMENT NEEDED.** Filed, not selected\.
+  - Proof: `CREATE DATABASE r4`; in r4 `CREATE TABLE pp \(id int\) PARTITION BY LIST \(id\)` then `SELECT pg\_get\_partkeydef\('pp'::regclass\)` is '' \(postgres: `LIST \(id\)`\), `\\d pp` shows no Partition key, and pg\_dump of r4 emits `PARTITION BY ;` — the restore fails\. Routing still works \(an unmatched INSERT raises 23514\)\.
+  - Scope: pg\_get\_partkeydef \(and the \\d partition\-key query\) resolves the relation without the connection's database; thread NamespaceDBOid like the pg\_class builders\. Related: M0150\-0079 \(regclass output prints the OID there\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

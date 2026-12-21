@@ -5701,6 +5701,14 @@ afterExistsCheck:
 	if err != nil {
 		return err
 	}
+	// relam (DefineRelation's accessMethodId). M0110-0001d.
+	amOID, err := createTableAccessMethod(o.ctx, s.Pos(), s.AccessMethod, s.PartitionBy != nil && s.ForeignServer == "", nil)
+	if err != nil {
+		return err
+	}
+	if s.ForeignServer != "" {
+		amOID = 0 // a foreign table has no table AM (RELKIND_HAS_TABLE_AM)
+	}
 	// CHECK expressions may reference no system column except tableoid
 	// (parse_relation.c:707-713, scanNSItemForColumn,
 	// EXPR_KIND_CHECK_CONSTRAINT). Validated before CreateTable, like the
@@ -5755,6 +5763,7 @@ afterExistsCheck:
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
 	}
+	tbl.AccessMethodOID = amOID
 	if s.ForeignServer != "" {
 		tbl.ForeignServerName = s.ForeignServer
 		tbl.ForeignOptions = s.ForeignOptions
@@ -7190,6 +7199,11 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if err != nil {
 		return err
 	}
+	// relam (DefineRelation's accessMethodId). M0110-0001d.
+	amOID, err := createTableAccessMethod(o.ctx, s.Pos(), s.AccessMethod, false, nil)
+	if err != nil {
+		return err
+	}
 	tbl, err := o.createTableHonoringPendingDrop(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
@@ -7206,6 +7220,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
 	}
+	tbl.AccessMethodOID = amOID
 	// The INTO clause's relpersistence (createas.c create_ctas_internal →
 	// DefineRelation): TEMP makes a session-local relation in the backend's
 	// pg_temp namespace, UNLOGGED an unlogged one — set exactly as
@@ -7355,6 +7370,11 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	if err != nil {
 		return err
 	}
+	// relam (DefineRelation's accessMethodId). M0110-0001d.
+	amOID, err := createTableAccessMethod(o.ctx, s.Pos(), s.AccessMethod, s.PartitionBy != nil, parent)
+	if err != nil {
+		return err
+	}
 	tbl, err := o.ctx.Catalog.CreateTable(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
@@ -7377,6 +7397,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
 	}
+	tbl.AccessMethodOID = amOID
 	// If the table was created without an explicit schema qualifier, record the
 	// resolved writable schema so TablesInSchema() can find it for DROP CASCADE.
 	// M0097-0022.
@@ -13283,17 +13304,42 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				o.relocateRelationPhysicalFileCleanupOld(oldRel)
 			}
 		case parser.AlterTableSetAccessMethod:
-			// SET ACCESS METHOD name — change the table's access method
-			// (pg_class.relam). goopg only supports `heap`; any other access
-			// method is rejected with ERRCODE_FEATURE_NOT_SUPPORTED.
-			// DU-002: pg_dump emits `ALTER TABLE ... SET ACCESS METHOD heap`
-			// for partitioned tables whose relam differs from the default.
-			if !strings.EqualFold(act.AccessMethodName, "heap") {
-				return &ExecError{Code: "0A000", Pos: s.Pos(),
-					Message: fmt.Sprintf("access method %q is not supported", act.AccessMethodName)}
+			// SET ACCESS METHOD { name | DEFAULT } — ATPrepSetAccessMethod.
+			// A partitioned table only records relam
+			// (ATExecSetAccessMethodNoStorage); a storage relation is
+			// rewritten into the new AM in PG, but every table AM goopg
+			// accepts is heap (resolveTableAccessMethod), so the rewrite
+			// would copy the same tuples into the same format — only relam
+			// changes. M0110-0001d (was: anything but heap → 0A000).
+			nSetAM := 0
+			for _, a := range s.Actions {
+				if a.Kind == parser.AlterTableSetAccessMethod {
+					nSetAM++
+				}
 			}
-			// Setting access method to heap is a no-op — goopg's default
-			// and only supported AM. No catalog update needed.
+			if nSetAM > 1 {
+				return &ExecError{Code: "42601",
+					Message: "cannot have multiple SET ACCESS METHOD subcommands"}
+			}
+			relkind := catalog.TableRelkind(tbl)
+			amOID, amErr := setAccessMethodTarget(o.ctx, act.Pos(), act.AccessMethodName, relkind == "p")
+			if amErr != nil {
+				return amErr
+			}
+			if catalog.TableRelam(tbl, relkind) != amOID {
+				tbl.AccessMethodOID = amOID
+				if catalogHeapSyncAvailable(o.ctx) {
+					if err := o.ctx.MaterializeWriterXID(); err == nil {
+						xmax := o.ctx.Tx.XID
+						for _, dbOid := range tableCatalogDBOids(o.ctx) {
+							deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
+						}
+					}
+					if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
+						return fmt.Errorf("DDL catalog sync: %w", syncErr)
+					}
+				}
+			}
 		case parser.AlterTableAlterColumnSet:
 			// SET (opt=value, …) — record the per-column attribute options on the
 			// catalog column AND rewrite the pg_attribute heap row so pg_dump

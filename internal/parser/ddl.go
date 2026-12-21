@@ -3859,9 +3859,11 @@ func (p *parser) parseCreateTableTail(pos int, unlogged bool) (Stmt, error) {
 		// clause, round-tripping the child like an access-method-less leaf.
 		// M0110-0001 (DU-002 slice 193).
 		if p.acceptKeyword(KwUsing) || p.acceptIdentKeyword("using") {
-			if _, err := p.parseIdent(); err != nil {
+			amTok, err := p.parseIdent()
+			if err != nil {
 				return nil, err
 			}
+			stmt.AccessMethod = identText(amTok) // M0110-0001d
 		}
 		// Optional WITH (storage params) on a partition child, e.g.
 		// `CREATE TABLE leaf PARTITION OF parent FOR VALUES IN (1) WITH (fillfactor=70)`.
@@ -4173,9 +4175,11 @@ func (p *parser) parseCreateTableTail(pos int, unlogged bool) (Stmt, error) {
 	// still need real storage-layer dispatch, which this slice does not add.
 	// M0134-0155.
 	if p.acceptKeyword(KwUsing) || p.acceptIdentKeyword("using") {
-		if _, err := p.parseIdent(); err != nil {
+		amTok, err := p.parseIdent()
+		if err != nil {
 			return nil, err
 		}
+		stmt.AccessMethod = identText(amTok) // M0110-0001d
 	}
 	if p.acceptKeyword(KwWith) {
 		opts, err := p.parseWithOptions()
@@ -10548,6 +10552,10 @@ func (p *parser) parseAlterTableAction() (AlterTableAction, error) {
 		p.advance() // SET
 		p.advance() // ACCESS
 		p.advance() // METHOD
+		if p.acceptKeyword(KwDefault) {
+			// set_access_method_name: DEFAULT (M0110-0001d).
+			return AlterTableAction{pos: pos, Kind: AlterTableSetAccessMethod}, nil
+		}
 		amTok, err := p.parseIdent()
 		if err != nil {
 			return AlterTableAction{}, err

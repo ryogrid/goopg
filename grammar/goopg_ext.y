@@ -206,6 +206,7 @@ create_table_stmt:
 				tail := $9
 				ct.Tablespace = $10
 				ct.OnCommit = tail.onCommit
+				ct.AccessMethod = tail.accessMethod
 				_ = tail
 				applyCtWith(ct, tail.withKv)
 				ct.Inherits = tail.inherits
@@ -231,6 +232,7 @@ create_table_stmt:
 				tail := $6
 				ct.Tablespace = $7
 				ct.OnCommit = tail.onCommit
+				ct.AccessMethod = tail.accessMethod
 				applyCtWith(ct, tail.withKv)
 				ct.Inherits = tail.inherits
 				ct.PartitionBy = tail.partition
@@ -848,7 +850,7 @@ ct_tail_item:
 	| WITHOUT OIDS
 			{ $$ = &ctTail{} }
 	| USING ColId
-			{ $$ = &ctTail{} } /* access method: parsed and dropped, as legacy */
+			{ i := &ctTail{}; i.accessMethod = $2; $$ = i } /* table_access_method_clause (M0110-0001d) */
 	| ON COMMIT DELETE_P ROWS
 			{ i := &ctTail{}; i.onCommit = "delete rows"; $$ = i }
 	| ON COMMIT DROP
@@ -1762,6 +1764,12 @@ alter_table_action:
 				a := NewATActionAt(AlterTableSetAccessMethod, $<p>1)
 				a.AccessMethodName = $4
 				$$ = a
+			}
+	/* gram.y set_access_method_name: DEFAULT — an empty AccessMethodName
+	   (M0110-0001d; ATPrepSetAccessMethod resolves it). */
+	| SET ACCESS METHOD DEFAULT
+			{
+				$$ = NewATActionAt(AlterTableSetAccessMethod, $<p>1)
 			}
 	| SET TABLESPACE ColId
 			{

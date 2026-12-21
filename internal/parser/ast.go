@@ -1514,6 +1514,10 @@ type CreateTableStmt struct {
 	// PartitionOf is non-nil for `CREATE TABLE child PARTITION OF parent FOR VALUES …`.
 	// M0096-0007.
 	PartitionOf *PartitionOfClause
+	// AccessMethod is the `USING am` table_access_method_clause ("" when
+	// absent: the executor then applies the partitioned parent's relam or
+	// default_table_access_method, as DefineRelation does). M0110-0001d.
+	AccessMethod string
 	// Inherits lists the parent table names from `INHERITS (parent, …)`.
 	// M0096-0009 will use these; for now the field is populated so the
 	// syntax is accepted and the executor can create the child table.

@@ -491,13 +491,9 @@ func collationNameToOID(name string) uint32 {
 // installs the heap AM routine itself) and views have no storage at all.
 func relamFor(relkind string) int64 {
 	// RELKIND_HAS_TABLE_AM: only tables, TOAST tables and matviews carry
-	// the heap AM. M0149-0001h1a16.
-	switch relkind {
-	case "r", "t", "m":
-		return pgHeapAccessMethodOID
-	default:
-		return 0
-	}
+	// the heap AM. M0149-0001h1a16. The per-table form (an explicit AM) is
+	// catalog.TableRelam, M0110-0001d.
+	return int64(catalog.TableRelam(nil, relkind))
 }
 
 // buildUserPGClassRow constructs a 34-column PG18-canonical pg_class row for
@@ -598,7 +594,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewIntDatum(int64(tbl.RowTypeOID)),              // reltype (the relation's rowtype; 0 for a sequence, M0149-0001h1a34)
 		NewIntDatum(int64(tbl.OfTypeOID)),               // reloftype (typed table `OF type`; 0 otherwise, DU-002 slice 374)
 		NewIntDatum(tableOwnerOID(cat, tbl)),            // relowner (M0149-0001h1a26)
-		NewIntDatum(relamFor(relkind)),                  // relam (0 for sequences/views — relcache.c:1841 asserts it)
+		NewIntDatum(int64(catalog.TableRelam(tbl, relkind))), // relam (explicit table AM, M0110-0001d; 0 for sequences/views — relcache.c:1841 asserts it)
 		NewIntDatum(relfilenode),                        // relfilenode
 		NewIntDatum(int64(tbl.Tablespace)),              // reltablespace (0 = default; explicit CREATE TABLE ... TABLESPACE otherwise, M0122-0007)
 		NewIntDatum(0),                                  // relpages

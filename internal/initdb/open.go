@@ -4374,6 +4374,17 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		// had a non-default tablespace and a legacy-format row predating this
 		// field.
 		tbl.Tablespace = tr.RelTablespace
+		// Restore an explicit table access method (pg_class.relam): a
+		// partitioned table's relam is only ever set explicitly, and a
+		// storage relation's is explicit when it is not heap. M0110-0001d.
+		switch tr.RelKind {
+		case "p":
+			tbl.AccessMethodOID = tr.RelAm
+		case "r", "m":
+			if tr.RelAm != catalog.HeapTableAMOID {
+				tbl.AccessMethodOID = tr.RelAm
+			}
+		}
 		// Restore matview populated state from pg_class.relispopulated (02e item
 		// A). Only the physical decoder reads byte 129; the legacy path leaves it
 		// Go-zero false, so guard on `physical` to never demote a matview. For a

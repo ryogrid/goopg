@@ -34,6 +34,7 @@ const (
 	pgClassOffRelName        = 4
 	pgClassOffRelNamespace   = 68
 	pgClassOffRelOwner       = 80 // relowner (M0146-0162)
+	pgClassOffRelAm          = 84 // relam (M0110-0001d)
 	pgClassOffRelFileNode    = 88
 	pgClassOffRelTablespace  = 92
 	pgClassOffRelIsShared    = 117
@@ -632,6 +633,9 @@ type PGClassRow struct {
 	// RelOwner is pg_class.relowner. Only DecodePGClassPhysicalRow populates
 	// it. M0146-0162.
 	RelOwner uint32
+	// RelAm is pg_class.relam (physical decoder only; 0 from the legacy
+	// path). M0110-0001d restores an explicit table AM from it.
+	RelAm uint32
 	// RelOptions holds the pg_class.reloptions text[] external literal (e.g.
 	// "{fillfactor=70}"), or "" when absent/NULL. Neither DecodePGClassRow
 	// nor DecodePGClassPhysicalRow populate this (reloptions is a varlena
@@ -968,7 +972,8 @@ func DecodePGClassPhysicalRow(data []byte) (PGClassRow, error) {
 		RelRowSecurity:      data[pgClassOffRelRowSecurity] != 0,
 		RelForceRowSecurity: data[pgClassOffRelRowSecurity+1] != 0,
 
-		RelOwner:       binary.LittleEndian.Uint32(data[pgClassOffRelOwner : pgClassOffRelOwner+4]),
+		RelOwner: binary.LittleEndian.Uint32(data[pgClassOffRelOwner : pgClassOffRelOwner+4]),
+		RelAm:    binary.LittleEndian.Uint32(data[pgClassOffRelAm : pgClassOffRelAm+4]),
 	}
 	return r, nil
 }

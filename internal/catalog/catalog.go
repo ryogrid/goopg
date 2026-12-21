@@ -930,6 +930,17 @@ type Table struct {
 	// M0122-0007.
 	Tablespace uint32
 
+	// AccessMethodOID is an explicit pg_class.relam: the table access method
+	// named by `CREATE TABLE ... USING am`, `ALTER TABLE ... SET ACCESS
+	// METHOD am`, inherited from a partitioned parent, or resolved from
+	// default_table_access_method. 0 means "the default": heap (2) for the
+	// storage kinds r/t/m, InvalidOid for a partitioned table (DefineRelation
+	// / ATExecSetAccessMethodNoStorage record relam there without storage).
+	// goopg stores every table AM as heap; only an AM whose handler is
+	// heap_tableam_handler is accepted, so the storage format never differs.
+	// Use TableRelam to resolve the rendered value. M0110-0001d.
+	AccessMethodOID uint32
+
 	// ReplicaIdentity is the single-char pg_class.relreplident code set by
 	// `ALTER TABLE ... REPLICA IDENTITY {DEFAULT|FULL|NOTHING|USING INDEX idx}`:
 	// 'd' (DEFAULT, the implicit value), 'f' (FULL), 'n' (NOTHING), 'i' (USING
@@ -9108,11 +9119,9 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// RELKIND_HAS_TABLE_AM (pg_class.h): only r / t / m carry the heap
 		// AM; views, sequences, composite types, foreign and partitioned
 		// tables (no explicit ACCESS METHOD) are InvalidOid. M0149-0001h1a16.
-		relam := "0"
-		switch relkind {
-		case "r", "t", "m":
-			relam = "2"
-		}
+		// An explicit table AM (USING / SET ACCESS METHOD) is honoured via
+		// TableRelam. M0110-0001d.
+		relam := strconv.FormatUint(uint64(TableRelam(t, relkind)), 10)
 		populated := "t"
 		if t.IsMatView && !t.IsPopulated {
 			populated = "f"
@@ -22901,6 +22910,29 @@ func AccessMethodOIDByName(name string) uint32 {
 		return 4000
 	case "brin":
 		return 3580
+	}
+	return 0
+}
+
+// HeapTableAMOID is pg_am's heap row (HEAP_TABLE_AM_OID).
+const HeapTableAMOID = 2
+
+// TableRelam resolves pg_class.relam for a table-like relation of the given
+// relkind: an explicit AccessMethodOID wins for the table-AM kinds (r/t/m)
+// and for a partitioned table; otherwise RELKIND_HAS_TABLE_AM kinds carry
+// heap and every other kind (views, sequences, composite and foreign types,
+// a partitioned table without an access method) is InvalidOid. M0110-0001d.
+func TableRelam(t *Table, relkind string) uint32 {
+	switch relkind {
+	case "r", "t", "m":
+		if t != nil && t.AccessMethodOID != 0 {
+			return t.AccessMethodOID
+		}
+		return HeapTableAMOID
+	case "p":
+		if t != nil {
+			return t.AccessMethodOID
+		}
 	}
 	return 0
 }
