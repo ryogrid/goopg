@@ -148,6 +148,19 @@ sf025_prune_logs() {
             rm -f -- "${victim}"
         fi
     done < <(ls -1t "${TPCDS_RUNTIME_DIR}"/goopg.sf025-*.log 2>/dev/null | tail -n +$((keep + 1)))
+    # Same retention for the plan channel's per-capture trace extracts
+    # (plans-<ts>.flow.log and the retired knob arm's plansknob-<ts>.flow.log,
+    # ~200 MB each, up to 30 GB): they are read once by
+    # flow-convergence.py at capture time and their summary is appended to
+    # flow-convergence.tsv, so only recent ones are worth keeping. Never pruned
+    # before 2026-12-21: 1712 of them reached 284 GB, filled the disk to 100%,
+    # and the loop parked. The small plans-<ts>.txt captures (plan baselines,
+    # ~0.5 MB each) are NOT touched.
+    while IFS= read -r victim; do
+        if [[ -n "${victim}" ]]; then
+            rm -f -- "${victim}"
+        fi
+    done < <(ls -1t "${SF025_RESULTS_DIR}"/plans*-*.flow.log 2>/dev/null | tail -n +$((keep + 1)))
     return 0
 }
 

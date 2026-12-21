@@ -270,6 +270,16 @@ it to hold the lineage.)
      M0149-0103 → M0150-0001.
    - Valid statements rejected or mistyped: P0-E16 → P0-E31 → M0122-0008a →
      "Boolean predicate columns are advertised as `text`".
+   **S2 owner placement 2026-12-21 — once the 2026-12-12 batches are
+   drained, select next:** `M0110-0001a` (schema `public` shared by every
+   database — DDL on it in one database corrupts all; per-database
+   pg_namespace rows). Same override terms as the 2026-12-12 placement.
+   Before starting it, land the staged `M0095-0004n2c` (its gates only
+   waited on the `:65433` HOLD, released 2026-12-21) by explicit pathspec
+   only — `internal/catalog/catalog.go internal/executor/operators_reindex.go
+   internal/executor/reindex_toast_index_test.go` plus its own doc files —
+   never a bare `git commit`: the index also holds foreign `ci/logs/*` and
+   `scripts/s9-census-due.sh`.
 1. **Regressions found by P0-E7: DISCHARGED** (drained; archive 013).
 2. **M0144 Phase-A instruments: DISCHARGED** (milestone complete;
    archive `completed_fix_plan_014.md`; children 0003a/0003b closed by
