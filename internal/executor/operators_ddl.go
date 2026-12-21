@@ -317,6 +317,8 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execAlterEventTrigger(s)
 	case *parser.CreateAccessMethodStmt:
 		return nil, o.execCreateAccessMethod(s)
+	case *parser.CreateLanguageStmt:
+		return nil, o.execCreateLanguage(s)
 	case *parser.AlterDefaultPrivilegesStmt:
 		return nil, o.execAlterDefaultPrivileges(s)
 	case *parser.CreateFunctionStmt:

@@ -204,6 +204,8 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 		return "DROP SUBSCRIPTION", true
 	case *parser.CreateAccessMethodStmt:
 		return "CREATE ACCESS METHOD", true
+	case *parser.CreateLanguageStmt:
+		return "CREATE LANGUAGE", true
 	case *parser.AlterOperatorSetStmt:
 		return "ALTER OPERATOR", true
 	case *parser.DoStmt:

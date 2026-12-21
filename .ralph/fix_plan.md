@@ -3150,11 +3150,13 @@ prev-link fixes.
   - Correction 2026\-12\-21: the Proof was mis\-transcribed — `SELECT pg_stat_reset\(\)` works; the \.pl's failing statement is `ALTER FUNCTION pg_stat_reset OWNER TO regress_dump_test_role` \(42883: execAlterFunction looked only at user routines\)\.
   - Done 2026\-12\-21: alterBuiltinFunctionOwner \(LookupFuncWithArgs over pg\_catalog; 42725 for an overloaded bare name\) records a per\-database owner override \(catalog builtinProcOwners, undo\-journaled\) that the pg\_proc view renders as proowner\. Found nearby, filed: M0150\-0111 \(S2: GRANT/REVOKE on a built\-in function is a silent no\-op\)\. Design: 0110\-0001b\.
   Movement: none on a tap count \(002\_pg\_dump does not run yet\) — the \.pl's ALTER FUNCTION pg\_stat\_reset OWNER TO now succeeds; TestAlterBuiltinFunctionOwner
-- [ ] **M0110-0001c — CREATE LANGUAGE … HANDLER is not parsed** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+- [x] **M0110-0001c — CREATE LANGUAGE … HANDLER is not parsed** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: `CREATE LANGUAGE pltestlang HANDLER dump_test.pltestlang_call_handler` fails with a syntax error \("expected TABLE, INDEX, … after CREATE \(got language\)"\)\.
   - Scope: gram\.y CreatePLangStmt / proclang\.c CreateProceduralLanguage: a pg\_language row with handler, inline and validator\.
+  - Done 2026\-12\-21: grammar create\_language\_stmt \(CREATE \[OR REPLACE\] \[TRUSTED\] \[PROCEDURAL\] LANGUAGE name \[HANDLER h \[INLINE i\] \[VALIDATOR v \| NO VALIDATOR\]\]\), routed past the legacy parser \(dispatch\.go routedCreatePairs\); execCreateLanguage: no HANDLER → CREATE EXTENSION \(IF NOT EXISTS for OR REPLACE\), else superuser, handler/inline/validator resolved as LookupFuncName, 42710 on a duplicate; catalog userLanguages \(per database, undo\-journaled\) rendered by the pg\_language view\. pg\_dump now emits `CREATE PROCEDURAL LANGUAGE pltestlang HANDLER dump_test.pltestlang_call_handler;` and `ALTER PROCEDURAL LANGUAGE pltestlang OWNER TO …`\. Found nearby: M0110\-0001m \(C function AS 'obj','sym'\)\. Design: 0110\-0001b \(CREATE LANGUAGE section\)\.
+  Movement: none on a tap count \(002\_pg\_dump does not run yet\) — its CREATE LANGUAGE pltestlang setup and two dump regexps now match on a probe; TestCreateLanguageWithHandler
 - [ ] **M0110-0001d — ALTER TABLE … SET ACCESS METHOD to a non\-heap table AM fails** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
@@ -3200,6 +3202,11 @@ prev-link fixes.
   Parent: M0110-0001
   - Proof: after `ALTER SCHEMA public OWNER TO "regress_quoted  \"" role"`, nspacl prints `{=U/"regress_quoted  \"" role"}`: the owner's =UC entry is missing \(aclnewowner\) and the element containing quotes and spaces is not array\-quoted, so pg\_dump fails "could not parse ACL list" \(test 39\) and the \.pl dies\.
   - Scope: acl\.c aclnewowner in AlterSchemaOwner\_internal; array\_out quoting \(and aclitemout's putid quoting\) for aclitem elements\.
+- [ ] **M0110-0001m — a LANGUAGE C function's `AS 'obj', 'symbol'` loses the symbol: prosrc holds the object file, probin is empty** \(filed 2026\-12\-21 by M0110\-0001c; 002\_pg\_dump\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: after `CREATE FUNCTION dump_test.pltestlang_call_handler\(\) RETURNS LANGUAGE_HANDLER AS '$libdir/plpgsql', 'plpgsql_call_handler' LANGUAGE C`, pg\_proc has prosrc='$libdir/plpgsql', probin='' and pg\_dump writes `AS $_$$libdir/plpgsql$_$`; 002\_pg\_dump expects `AS '$libdir/plpgsql', 'plpgsql_call_handler'` \(PG: probin = obj file, prosrc = link symbol\) \(probe 2026\-12\-21\)\.
+  - Scope: grammar fn\_body\_list keeps both strings \(goopg\_ext\.y drops the second\); CREATE FUNCTION stores probin/prosrc as interpret\_AS\_clause does; the pg\_proc rows and pg\_dump's dumpFunc read them\.
 - [!] **M0110-0002 — pg_waldump TAP**.
   - Held 2026-12-12: the only unported script (002_save_fullpage) is deferred
     with canonical WAL off.

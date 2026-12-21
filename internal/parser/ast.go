@@ -3324,6 +3324,23 @@ type CreateAccessMethodStmt struct {
 	HandlerName ObjectName
 }
 
+// CreateLanguageStmt — CREATE [OR REPLACE] [TRUSTED] [PROCEDURAL] LANGUAGE
+// name [HANDLER handler [INLINE inline] [VALIDATOR validator | NO
+// VALIDATOR]] (gram.y CreatePLangStmt). A bare CREATE LANGUAGE name (no
+// HANDLER) is PG's extension-backed form. M0110-0001c.
+type CreateLanguageStmt struct {
+	pos       int
+	Replace   bool
+	Trusted   bool
+	Name      string
+	Handler   *ObjectName // nil: no HANDLER clause
+	Inline    *ObjectName
+	Validator *ObjectName
+}
+
+func (s *CreateLanguageStmt) Pos() int  { return s.pos }
+func (s *CreateLanguageStmt) stmtNode() {}
+
 func (s *CreateAccessMethodStmt) Pos() int  { return s.pos }
 func (s *CreateAccessMethodStmt) stmtNode() {}
 

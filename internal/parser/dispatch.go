@@ -378,7 +378,8 @@ var routedCreatePairs = map[string]map[string]bool{
 		"trigger": true, "constraint": true, // P5.6 ("constraint" = CREATE CONSTRAINT TRIGGER)
 		"extension": true, "policy": true, // P5.9
 		"event": true, // P7.2 — CREATE EVENT TRIGGER
-		"access": true}, // P7.2 — CREATE ACCESS METHOD
+		"access": true, // P7.2 — CREATE ACCESS METHOD
+		"language": true}, // M0110-0001c — CREATE [TRUSTED] [PROCEDURAL] LANGUAGE (legacy rejected it)
 	"alter": {"table": true,
 		"function": true, "procedure": true, "routine": true, // P5.6
 		"schema": true, // P5.9
@@ -430,6 +431,9 @@ func secondKeywordRouted(frag []Token, key string) bool {
 			}
 			if w == "unique" && key == "create" {
 				continue // CREATE UNIQUE INDEX: opt_unique on create_index_stmt
+			}
+			if (w == "trusted" || w == "procedural") && key == "create" {
+				continue // CREATE [TRUSTED] [PROCEDURAL] LANGUAGE (M0110-0001c)
 			}
 			if skip[w] {
 				continue

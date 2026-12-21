@@ -3297,6 +3297,12 @@ type inMemoryState struct {
 	// M0110-0001b.
 	builtinProcOwners map[BuiltinProcKey]uint32
 
+	// userLanguages are the procedural languages CREATE LANGUAGE … HANDLER
+	// made (pg_language rows past initdb's), in creation order. pg_language
+	// is per-database: each carries its database's namespace oid.
+	// M0110-0001c.
+	userLanguages []*UserLanguage
+
 	// pendingPartitionDetachCount counts partition children currently marked
 	// "detach pending" (DetachPendingEpoch != 0) by an in-progress
 	// ALTER TABLE … DETACH PARTITION … CONCURRENTLY. Maintained by
@@ -6055,6 +6061,83 @@ func VisiblePartitionChildren(children []*Table, snapshotEpoch uint64) []*Table 
 			continue
 		}
 		out = append(out, c)
+	}
+	return out
+}
+
+// UserLanguage is one pg_language row CREATE LANGUAGE … HANDLER made
+// (proclang.c CreateProceduralLanguage). M0110-0001c.
+type UserLanguage struct {
+	DBOid     uint32 // namespace oid of the database whose pg_language holds it
+	OID       uint32
+	Name      string
+	Owner     uint32
+	Trusted   bool
+	Handler   uint32 // lanplcallfoid
+	Inline    uint32 // laninline (0 = none)
+	Validator uint32 // lanvalidator (0 = none)
+}
+
+// LookupUserLanguage returns database dbOid's user language name.
+// M0110-0001c.
+func (c *InMemory) LookupUserLanguage(dbOid uint32, name string) (*UserLanguage, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	db := NamespaceDBOid(dbOid)
+	for _, l := range c.userLanguages {
+		if l.DBOid == db && l.Name == name {
+			return l, true
+		}
+	}
+	return nil, false
+}
+
+// PutUserLanguage records a new language, or replaces the one of the same
+// name in its database (CREATE OR REPLACE LANGUAGE keeps the OID and owner,
+// as CreateProceduralLanguage's heap_modify_tuple does). A new language
+// gets an OID from the counter. Recorded through the undo journal.
+// M0110-0001c.
+func (c *InMemory) PutUserLanguage(l *UserLanguage) *UserLanguage {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l.DBOid = NamespaceDBOid(l.DBOid)
+	for i, old := range c.userLanguages {
+		if old.DBOid == l.DBOid && old.Name == l.Name {
+			l.OID, l.Owner = old.OID, old.Owner
+			c.userLanguages[i] = l
+			return l
+		}
+	}
+	l.OID = c.allocOIDLocked()
+	c.userLanguages = append(c.userLanguages, l)
+	return l
+}
+
+// PGLanguageRowsForTest returns database dbOid's user pg_language rows (the
+// view's tail); tests read it instead of the virtual table. M0110-0001c.
+func (c *InMemory) PGLanguageRowsForTest(dbOid uint32) [][]string { return c.pgLanguageUserRows(dbOid) }
+
+// pgLanguageUserRows renders database dbOid's user languages as pg_language
+// rows (lanispl = t: they are procedural languages pg_dump's getProcLangs
+// selects; lanacl NULL = default privileges). M0110-0001c.
+func (c *InMemory) pgLanguageUserRows(dbOid uint32) [][]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	db := NamespaceDBOid(dbOid)
+	var out [][]string
+	for _, l := range c.userLanguages {
+		if l.DBOid != db {
+			continue
+		}
+		trusted := "f"
+		if l.Trusted {
+			trusted = "t"
+		}
+		out = append(out, []string{
+			strconv.FormatUint(uint64(l.OID), 10), l.Name, strconv.FormatUint(uint64(l.Owner), 10),
+			"t", trusted, strconv.FormatUint(uint64(l.Handler), 10),
+			strconv.FormatUint(uint64(l.Inline), 10), strconv.FormatUint(uint64(l.Validator), 10), "",
+		})
 	}
 	return out
 }
@@ -12411,7 +12494,7 @@ func (c *InMemory) registerSystemTables() {
 	// `LANGUAGE plpgsql` functions round-trip through pg_dump; it is trusted and,
 	// per the comment above, kept lanispl=f / handler-OIDs=0 (dumpFunc only reads
 	// lanname). DU-002 slice 163.
-	pgLanguage.VirtualRows = func() [][]string {
+	builtinLanguageRows := func() [][]string {
 		return [][]string{
 			// PG 18.3 initdb's rows, as goopg's bootstrap pg_language heap
 			// carries them (M0149-0001g slice 29): validators 2246/2247/2248,
@@ -12421,6 +12504,14 @@ func (c *InMemory) registerSystemTables() {
 			{"14", "sql", "10", "f", "t", "0", "0", "2248", ""},
 			{"13627", "plpgsql", "10", "t", "t", "13624", "13625", "13626", ""},
 		}
+	}
+	// CREATE LANGUAGE … HANDLER adds rows of the connection's database.
+	// M0110-0001c.
+	pgLanguage.VirtualRowsForDB = func(dbOid uint32) [][]string {
+		return append(builtinLanguageRows(), c.pgLanguageUserRows(dbOid)...)
+	}
+	pgLanguage.VirtualRows = func() [][]string {
+		return pgLanguage.VirtualRowsForDB(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_language"] = pgLanguage
 

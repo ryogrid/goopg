@@ -365,6 +365,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		*parser.AlterOpFamilyDropStmt,
 		*parser.CreateEventTriggerStmt, *parser.AlterEventTriggerStmt,
 		*parser.CreateAccessMethodStmt,
+		*parser.CreateLanguageStmt,
 		*parser.AlterDefaultPrivilegesStmt:
 		return &DDL{pos: stmt.Pos(), Stmt: stmt}, nil
 

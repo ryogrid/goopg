@@ -37,3 +37,30 @@ per\-database.
   treats every built\-in as owned by the bootstrap superuser\.
 - **GRANT / REVOKE:** on a built\-in function these are silent no\-ops; goopg keeps no ACL for built\-ins\. Filed
   as the S2 M0150\-0111\.
+
+## 0001c — CREATE LANGUAGE … HANDLER \(done 2026\-12\-21\)
+
+- **PG:** gram\.y CreatePLangStmt, then proclang\.c CreateProceduralLanguage\.
+  - With no HANDLER, the grammar turns the statement into CREATE EXTENSION name, with IF NOT EXISTS for OR
+    REPLACE\.
+  - With one, a superuser creates a pg\_language row\. The call handler is looked up with no arguments and must
+    return language\_handler; the inline handler takes \(internal\); the validator takes \(oid\)\.
+  - A duplicate name fails 42710 unless OR REPLACE\.
+- **goopg:**
+  - The legacy hand parser rejected the statement\. It is now routed to the grammar \(dispatch\.go
+    routedCreatePairs\["create"\]\["language"\], with TRUSTED and PROCEDURAL skipped by secondKeywordRouted\), whose
+    create\_language\_stmt builds CreateLanguageStmt\.
+  - execCreateLanguage \(executor/create\_language\.go\) implements the rules above\. languageSupportFunc tries
+    user functions, then pg\_catalog built\-ins, then the plpgsql extension's three support functions
+    \(13624–13626\)\.
+  - catalog\.InMemory\.userLanguages holds the per\-database pg\_language rows \(captured by the undo journal\)\.
+    The pg\_language view appends them through VirtualRowsForDB, with lanispl = t\.
+- **Result:** pg\_dump emits `CREATE PROCEDURAL LANGUAGE pltestlang HANDLER dump_test.pltestlang_call_handler;`
+  and `ALTER PROCEDURAL LANGUAGE pltestlang OWNER TO …`, which are 002\_pg\_dump's two regexps for it\.
+  TestCreateLanguageWithHandler\.
+- **Not done \(ledger\):**
+  - Languages are not persisted\.
+  - DROP / ALTER LANGUAGE do not act on these rows\.
+  - A built\-in handler's return type is not checked\.
+  - `::regproc` does not resolve plpgsql's support functions\.
+  - The C function `AS 'obj', 'symbol'` loses the symbol \(M0110\-0001m\)\.

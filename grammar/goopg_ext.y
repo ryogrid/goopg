@@ -3440,6 +3440,43 @@ create_access_method_stmt:
 		CREATE ACCESS METHOD ColId TYPE_P am_type HANDLER qualified_name
 			{ $$ = NewCreateAccessMethodStmt($<p>1, $4, $6, objectNameFromQn($8)) }
 
+/* CREATE LANGUAGE — gram.y CreatePLangStmt:
+   CREATE [OR REPLACE] [TRUSTED] [PROCEDURAL] LANGUAGE name
+     [HANDLER handler_name [INLINE handler_name] [VALIDATOR handler_name | NO VALIDATOR]].
+   M0110-0001c. */
+create_language_stmt:
+		CREATE opt_or_replace opt_trusted opt_procedural LANGUAGE ColId
+			{ $$ = NewCreateLanguageStmt($<p>1, $2, $3, $6, nil, nil, nil) }
+	| CREATE opt_or_replace opt_trusted opt_procedural LANGUAGE ColId HANDLER qualified_name opt_inline_handler opt_plang_validator
+			{
+				var inl, val *ObjectName
+				if $9 != nil {
+					inl = $9.(*ObjectName)
+				}
+				if $10 != nil {
+					val = $10.(*ObjectName)
+				}
+				$$ = NewCreateLanguageStmt($<p>1, $2, $3, $6, plangHandlerRef($8), inl, val)
+			}
+
+opt_trusted:
+		/* empty */   { $$ = false }
+	| TRUSTED         { $$ = true }
+
+opt_procedural:
+		/* empty */   { $$ = false }
+	| PROCEDURAL      { $$ = true }
+
+opt_inline_handler:
+		/* empty */                  { $$ = nil }
+	| INLINE_P qualified_name        { $$ = plangHandlerRef($2) }
+
+/* NO VALIDATOR and an absent clause both mean lanvalidator = 0. */
+opt_plang_validator:
+		/* empty */                  { $$ = nil }
+	| VALIDATOR qualified_name       { $$ = plangHandlerRef($2) }
+	| NO VALIDATOR                   { $$ = nil }
+
 am_type:
 		INDEX     { $$ = "i" }
 	| TABLE       { $$ = "t" }

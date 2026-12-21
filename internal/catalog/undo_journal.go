@@ -111,7 +111,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.compositeTypeNames), captureValues(&s.compositeTypeFields), captureObjects(&s.compositeTypes),
 		captureValues(&s.constraintViewDeps), captureValues(&s.opClassHashFuncs), captureValues(&s.opClassSchemas),
 		captureObjects(&s.userAggregates),
-		captureList(&s.userCollations), captureList(&s.userConversions),
+		captureList(&s.userCollations), captureList(&s.userConversions), captureList(&s.userLanguages),
 		captureList(&s.userTSDicts), captureList(&s.userTSConfigs),
 		captureList(&s.amOpMembers), captureList(&s.amProcMembers),
 		captureValues(&s.schemas),

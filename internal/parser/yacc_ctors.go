@@ -1073,3 +1073,15 @@ func NewRangeTableSample(pos int, method string, args []Expr, repeatable Expr) *
 func NewAlterLargeObjectOwnerStmt(pos int, oid int64, newOwner string) *AlterLargeObjectOwnerStmt {
 	return &AlterLargeObjectOwnerStmt{pos: pos, OID: oid, NewOwner: newOwner}
 }
+
+// NewCreateLanguageStmt builds a CreateLanguageStmt. M0110-0001c.
+func NewCreateLanguageStmt(pos int, replace, trusted bool, name string, handler, inline, validator *ObjectName) *CreateLanguageStmt {
+	return &CreateLanguageStmt{pos: pos, Replace: replace, Trusted: trusted, Name: name,
+		Handler: handler, Inline: inline, Validator: validator}
+}
+
+// plangHandlerRef is the grammar's carrier for an optional handler name.
+func plangHandlerRef(qn qname) *ObjectName {
+	n := objectNameFromQn(qn)
+	return &n
+}
