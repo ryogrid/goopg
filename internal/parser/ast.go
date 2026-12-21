@@ -3022,6 +3022,8 @@ func (s *AlterSchemaStmt) stmtNode() {}
 type AlterDomainStmt struct {
 	pos  int
 	Name string
+	// Schema is the qualifying schema of Name ("" when bare). M0110-0001e2a.
+	Schema string
 	// Action selects the form: "rename" | "owner" | "renameconstraint" |
 	// "addconstraint" | "dropconstraint" | "setdefault" | "dropdefault".
 	Action            string

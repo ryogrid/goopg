@@ -4362,6 +4362,9 @@ afterExistsCheck:
 			if err := checkTypeUsage(o.ctx, c.Type.Name); err != nil {
 				return err
 			}
+			if err := checkQualifiedDomainRef(o.ctx, c.Type.Schema, c.Type.Name); err != nil {
+				return err
+			}
 			resolvedType, declaredTypeName := resolveDomainColumnType(o.ctx, catalog.Type{Name: strings.ToLower(c.Type.Name), Args: c.Type.Args})
 			typeName, columnArgs := resolvedType.Name, resolvedType.Args
 			serialTyp := strings.ToLower(c.Type.Name)
@@ -14340,6 +14343,9 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 			return &ExecError{Code: "42710", Pos: 0,
 				Message: fmt.Sprintf("constraint %q for relation %q already exists", col.NotNullConstraintName, tbl.Name)}
 		}
+	}
+	if err := checkQualifiedDomainRef(o.ctx, col.Type.Schema, col.Type.Name); err != nil {
+		return err
 	}
 	newColType, newColDeclared := resolveDomainColumnType(o.ctx, colTypeForDefault)
 	newCol := catalog.Column{
@@ -29666,7 +29672,18 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 		return &ExecError{Code: "3F000", Message: fmt.Sprintf("schema %q does not exist", s.Schema)}
 	}
 	baseType := catalog.Type{Name: s.BaseType, Args: s.BaseTypeArgs}
-	d, err := cat.RegisterDomain(s.Name, baseType, s.NotNull, o.ctx.CurrentDatabaseOid)
+	// Resolve the domain's schema to a namespace OID first: the registry is
+	// keyed per schema (M0110-0001e2a), and pg_type typnamespace records it
+	// (M0119-0006, deferral ledger row 1355).
+	schema := s.Schema
+	if schema == "" {
+		schema = "public"
+	}
+	nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	if nsOID == 0 {
+		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	}
+	d, err := cat.RegisterDomainInNamespace(s.Name, baseType, s.NotNull, nsOID, o.ctx.CurrentDatabaseOid)
 	if err != nil {
 		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 	}
@@ -29678,19 +29695,6 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if s.NotNull {
 		cat.AddDomainNotNull(d, s.NotNullName)
 	}
-	// Resolve the domain's schema to a namespace OID so pg_type typnamespace
-	// is recorded faithfully (mirrors execCreateAggregate's
-	// schema-with-public-fallback resolution). M0119-0006 (deferral ledger
-	// row 1355).
-	schema := s.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	if nsOID == 0 {
-		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	}
-	d.NamespaceOID = nsOID
 	// Resolve a user-defined enum base type's dynamically-allocated OID and
 	// record it on the domain. TypeNameToOID falls back to text for enum names,
 	// so without this the pg_type row would carry typbasetype=text and pg_dump
@@ -29711,7 +29715,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 			}
 		}
 		if cerr != nil {
-			_, _ = cat.DropDomain(d.Name, true, false, o.ctx.CurrentDatabaseOid)
+			_, _ = cat.DropDomain(cat.DomainQualifiedName(d), true, false, o.ctx.CurrentDatabaseOid)
 			return cerr
 		}
 		d.Collation = collOID
@@ -29777,12 +29781,19 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		return nil
 	}
 	dbOid := o.ctx.CurrentDatabaseOid
+	// The catalog resolves `schema.name` in that schema only (M0110-0001e2a);
+	// messages keep the bare name, as PG's do.
+	name, qualify := s.Name, func(n string) string { return n }
+	if s.Schema != "" {
+		name = s.Schema + "." + s.Name
+		qualify = func(n string) string { return s.Schema + "." + n }
+	}
 	switch s.Action {
 	case "rename":
-		if err := cat.RenameDomain(s.Name, s.NewName, dbOid); err != nil {
+		if err := cat.RenameDomain(name, s.NewName, dbOid); err != nil {
 			return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 		}
-		o.resyncDomainHeapAfterAlter(cat, s.NewName, dbOid)
+		o.resyncDomainHeapAfterAlter(cat, qualify(s.NewName), dbOid)
 		return nil
 	case "owner":
 		ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
@@ -29793,13 +29804,13 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 			}
 			ownerOID = oid
 		}
-		if !cat.SetDomainOwner(s.Name, ownerOID, dbOid) {
+		if !cat.SetDomainOwner(name, ownerOID, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
-		o.resyncDomainHeapAfterAlter(cat, s.Name, dbOid)
+		o.resyncDomainHeapAfterAlter(cat, name, dbOid)
 		return nil
 	case "renameconstraint":
-		if err := cat.RenameDomainConstraint(s.Name, s.ConstraintName, s.NewConstraintName, dbOid); err != nil {
+		if err := cat.RenameDomainConstraint(name, s.ConstraintName, s.NewConstraintName, dbOid); err != nil {
 			code := "42704" // ERRCODE_UNDEFINED_OBJECT — missing domain/constraint, matches real PG
 			if strings.Contains(err.Error(), "already exists") {
 				code = "42710" // ERRCODE_DUPLICATE_OBJECT, matches real PG
@@ -29808,10 +29819,10 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		}
 		// B2.1b: re-journal the renamed constraint row (delete + insert —
 		// the OID is stable, only conname changed).
-		o.resyncDomainConstraintRow(cat, s.Name, s.NewConstraintName, dbOid)
+		o.resyncDomainConstraintRow(cat, name, s.NewConstraintName, dbOid)
 		return nil
 	case "addconstraint":
-		d, found := cat.LookupDomain(s.Name, dbOid)
+		d, found := cat.LookupDomain(name, dbOid)
 		if !found {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
@@ -29833,7 +29844,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		if tableName, columnName, found := cat.FindColumnUsingDomainTransitively(s.Name, dbOid); found {
 			return &ExecError{Code: "0A000", Pos: s.Pos(), Message: fmt.Sprintf("cannot alter type %q because column \"%s.%s\" uses it", s.Name, tableName, columnName)}
 		}
-		if err := cat.AddDomainConstraint(s.Name, s.ConstraintName, expr, s.CheckInValues, dbOid); err != nil {
+		if err := cat.AddDomainConstraint(name, s.ConstraintName, expr, s.CheckInValues, dbOid); err != nil {
 			code := "42704" // ERRCODE_UNDEFINED_OBJECT — missing domain, matches real PG's typenameTypeId
 			if strings.Contains(err.Error(), "already exists") {
 				code = "42710" // ERRCODE_DUPLICATE_OBJECT, matches real PG's domainAddCheckConstraint
@@ -29841,7 +29852,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 			return &ExecError{Code: code, Pos: s.Pos(), Message: err.Error()}
 		}
 		// B2.1b: journal the new constraint as a pg_constraint heap INSERT.
-		if dd, ok := cat.LookupDomain(s.Name, dbOid); ok && catalogHeapSyncAvailable(o.ctx) && len(dd.Checks) > 0 {
+		if dd, ok := cat.LookupDomain(name, dbOid); ok && catalogHeapSyncAvailable(o.ctx) && len(dd.Checks) > 0 {
 			chk := dd.Checks[len(dd.Checks)-1]
 			if s.ConstraintName != "" {
 				for _, c := range dd.Checks {
@@ -29860,7 +29871,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		// Capture the constraint's OID before the registry drop (B2.1b).
 		var dropConOID uint32
 		droppedNotNull := false
-		if dd, ok := cat.LookupDomain(s.Name, dbOid); ok {
+		if dd, ok := cat.LookupDomain(name, dbOid); ok {
 			for _, c := range dd.Checks {
 				if c.Name == s.ConstraintName {
 					dropConOID = c.OID
@@ -29872,7 +29883,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 				droppedNotNull = true
 			}
 		}
-		if err := cat.DropDomainConstraint(s.Name, s.ConstraintName, s.IfExists, dbOid); err != nil {
+		if err := cat.DropDomainConstraint(name, s.ConstraintName, s.IfExists, dbOid); err != nil {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: err.Error()} // ERRCODE_UNDEFINED_OBJECT, matches real PG
 		}
 		if dropConOID != 0 && catalogHeapSyncAvailable(o.ctx) && o.ctx.MaterializeWriterXID() == nil {
@@ -29881,40 +29892,40 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		}
 		if droppedNotNull {
 			// typnotnull lives on the pg_type row. M0110-0001e.
-			o.resyncDomainHeapAfterAlter(cat, s.Name, dbOid)
+			o.resyncDomainHeapAfterAlter(cat, name, dbOid)
 		}
 		return nil
 	case "setdefault":
-		if !cat.SetDomainDefault(s.Name, s.DefaultExpr, dbOid) {
+		if !cat.SetDomainDefault(name, s.DefaultExpr, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
-		o.resyncDomainHeapAfterAlter(cat, s.Name, dbOid)
+		o.resyncDomainHeapAfterAlter(cat, name, dbOid)
 		return nil
 	case "dropdefault":
-		if !cat.SetDomainDefault(s.Name, nil, dbOid) {
+		if !cat.SetDomainDefault(name, nil, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
-		o.resyncDomainHeapAfterAlter(cat, s.Name, dbOid)
+		o.resyncDomainHeapAfterAlter(cat, name, dbOid)
 		return nil
 	case "setnotnull":
 		// SET NOT NULL — unlike real PG's AlterDomainNotNull, this does not
 		// scan existing table columns of this domain type for already-present
 		// NULL values (validateDomainNotNullConstraint's cross-table walk);
 		// see SetDomainNotNull's doc comment. M0122-0005 domain follow-up.
-		oldNN := o.domainNotNullOID(cat, s.Name, dbOid)
-		if !cat.SetDomainNotNull(s.Name, true, dbOid) {
+		oldNN := o.domainNotNullOID(cat, name, dbOid)
+		if !cat.SetDomainNotNull(name, true, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
-		o.resyncDomainHeapAfterAlter(cat, s.Name, dbOid)
-		o.syncDomainNotNullRow(cat, s.Name, oldNN, dbOid)
+		o.resyncDomainHeapAfterAlter(cat, name, dbOid)
+		o.syncDomainNotNullRow(cat, name, oldNN, dbOid)
 		return nil
 	case "dropnotnull":
-		oldNN := o.domainNotNullOID(cat, s.Name, dbOid)
-		if !cat.SetDomainNotNull(s.Name, false, dbOid) {
+		oldNN := o.domainNotNullOID(cat, name, dbOid)
+		if !cat.SetDomainNotNull(name, false, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
-		o.resyncDomainHeapAfterAlter(cat, s.Name, dbOid)
-		o.syncDomainNotNullRow(cat, s.Name, oldNN, dbOid)
+		o.resyncDomainHeapAfterAlter(cat, name, dbOid)
+		o.syncDomainNotNullRow(cat, name, oldNN, dbOid)
 		return nil
 	}
 	return nil
@@ -30392,7 +30403,7 @@ func (o *ddlOp) execDropDomain(s *parser.DropDomainStmt) error {
 		// finds them (findDependentObjects): columns of the domain (the
 		// COLUMN is dropped under CASCADE, not its table), composite
 		// attributes, domains over it, functions. RESTRICT is 2BP01.
-		if d, ok := cat.LookupDomain(name.Name, o.ctx.CurrentDatabaseOid); ok {
+		if d, ok := cat.LookupDomain(qualifiedTypeName(name), o.ctx.CurrentDatabaseOid); ok {
 			if err := o.dropTypeDependents(strings.ToLower(name.Name), d.OID, d.ArrayOID, s.Cascade, s.Pos()); err != nil {
 				return err
 			}
@@ -30959,6 +30970,9 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		return err
 	}
 	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...)}
+	if err := checkQualifiedDomainRef(o.ctx, act.NewType.Schema, act.NewType.Name); err != nil {
+		return err
+	}
 	newCatalogType, newDeclaredType := resolveDomainColumnType(o.ctx, declaredCatalogType)
 
 	// Resolve the USING expression against the OLD column schema BEFORE any
@@ -32103,4 +32117,40 @@ func formatDomainBaseType(d *catalog.Domain) string {
 		base = catalog.TypeNameToOID(d.Base.Name)
 	}
 	return formatTypeOID(int64(base), -1)
+}
+
+// qualifiedTypeName is `schema.name` for a schema-qualified name, else the
+// bare name — the form catalog.LookupDomain resolves per schema.
+// M0110-0001e2a.
+func qualifiedTypeName(n parser.ObjectName) string {
+	if n.Schema != "" {
+		return n.Schema + "." + n.Name
+	}
+	return n.Name
+}
+
+// checkQualifiedDomainRef refuses a schema-qualified column type that names
+// a domain the bare name would not resolve to. A column records its domain
+// by bare name (Column.DeclaredTypeName), so once two schemas hold a domain
+// of the same name (M0110-0001e2a) a `b.d` column would silently bind
+// whichever `d` the bare name resolves to; until columns record the domain
+// itself (M0110-0001e2b) that case is 0A000 rather than a wrong type.
+func checkQualifiedDomainRef(ctx *Context, schema, name string) error {
+	if schema == "" {
+		return nil
+	}
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	want, ok := im.LookupDomain(schema+"."+name, ctx.CurrentDatabaseOid)
+	if !ok {
+		return nil
+	}
+	if got, ok := im.LookupDomain(name, ctx.CurrentDatabaseOid); ok && got != want {
+		return &ExecError{Code: "0A000", Message: fmt.Sprintf(
+			"a column of domain %s.%s is not supported while another schema holds a domain named %q",
+			schema, strings.ToLower(name), strings.ToLower(name))}
+	}
+	return nil
 }

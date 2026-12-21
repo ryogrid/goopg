@@ -3719,6 +3719,7 @@ alter_domain_stmt:
 		ALTER DOMAIN_P qualified_name alter_domain_action
 			{
 				st := $4.(alterDomainOp)(qnLastPart($3))
+				st.Schema = objectNameFromQn($3).Schema
 				$$ = alterDomainAt($<p>1, st)
 			}
 

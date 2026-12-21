@@ -129,3 +129,34 @@ places now use `domainCollation`, and they must stay in step:
 **Not done (e2a).** The registry key is (database, name), so two schemas
 cannot each hold a domain of the same name. The enum, composite and range
 registries share that keying.
+
+## M0110-0001e2a — domains keyed per schema
+
+pg_type has a unique key on (typname, typnamespace), so two schemas may each
+hold a domain `d`. goopg keyed domains on (database, name).
+
+- **Registry key.** `domainKey(db, ns, name)` adds the namespace; 0 is read
+  as public.
+- **Resolution.** `domainEntryLocked` is the single resolver, and every
+  catalog domain method goes through it: LookupDomain, DropDomain,
+  RenameDomain, the Set\* methods, constraint add/drop/rename, and
+  recovery.
+  - A qualified `schema.name` resolves in that schema only.
+  - A bare name takes the single match, else public, else the lowest OID.
+    This stands in for TypenameGetTypid's search_path walk under the
+    default `"$user", public`.
+  - The no-database fallback (`lookupDomainByNameLocked`) uses the same
+    preference, so its answer is deterministic.
+- **Creation.** CREATE DOMAIN resolves the schema first, then calls
+  `RegisterDomainInNamespace`, which checks for duplicates per schema.
+- **Operations on a named domain.**
+  - `AlterDomainStmt.Schema` carries the qualifier into execAlterDomain.
+  - DROP DOMAIN and `dropDomainObject` pass `schema.name`
+    (`DomainQualifiedName`).
+  - DropDomain's dependency scan matches the resolved domain's bare name.
+- **Columns.** A column records its domain by bare name
+  (`Column.DeclaredTypeName`), and many dependency scans compare that string.
+  A qualified column type that names a domain the bare name would not
+  resolve to is therefore refused with 0A000 (`checkQualifiedDomainRef`), so
+  it is never silently bound to the other domain. Recording the domain on
+  the column is M0110-0001e2b.

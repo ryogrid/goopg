@@ -4041,6 +4041,7 @@ func alterDomainAt(pos int, st *AlterDomainStmt) Stmt {
 	out.ConstraintName, out.NewConstraintName = st.ConstraintName, st.NewConstraintName
 	out.CheckExpr, out.CheckInValues = st.CheckExpr, st.CheckInValues
 	out.IfExists, out.DefaultExpr = st.IfExists, st.DefaultExpr
+	out.Schema = st.Schema
 	return out
 }
 

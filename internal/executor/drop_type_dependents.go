@@ -550,5 +550,5 @@ func (o *ddlOp) dropDomainObject(cat *catalog.InMemory, d *catalog.Domain) {
 		mirrorTypeCatalogFiles(o.ctx)
 		mirrorConstraintCatalogFiles(o.ctx)
 	}
-	_, _ = cat.DropDomain(d.Name, true, false, o.ctx.CurrentDatabaseOid)
+	_, _ = cat.DropDomain(cat.DomainQualifiedName(d), true, false, o.ctx.CurrentDatabaseOid)
 }

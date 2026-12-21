@@ -4139,6 +4139,17 @@ func (d *Domain) EffectiveTypeNamespace() uint32 {
 	return PublicNamespaceOID
 }
 
+// DomainQualifiedName is `schema.name` for d — the registry key a
+// schema-qualified LookupDomain / DropDomain / AlterDomain resolves exactly,
+// so an operation on one domain never lands on a same-named domain in
+// another schema. M0110-0001e2a.
+func (c *InMemory) DomainQualifiedName(d *Domain) string {
+	if sch := c.SchemaNameForOID(d.EffectiveTypeNamespace()); sch != "" {
+		return sch + "." + d.Name
+	}
+	return d.Name
+}
+
 func (d *Domain) namespaceText() string {
 	return strconv.FormatUint(uint64(d.EffectiveTypeNamespace()), 10)
 }
@@ -4859,9 +4870,50 @@ func resolveDBOid(dbOid []uint32) uint32 {
 
 // domainKey builds the c.domains registry key, folding dbOid into the
 // case-insensitive name so two distinct databases may each register a
-// same-named domain without colliding. M0122-0007 4e follow-up.
-func domainKey(dbOid uint32, name string) string {
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + strings.ToLower(name)
+// same-named domain without colliding. M0122-0007 4e follow-up. The
+// namespace is part of the key too, so two schemas may each hold a domain of
+// the same name (pg_type's unique (typname, typnamespace)); 0 is read as
+// public. M0110-0001e2a.
+func domainKey(dbOid, nsOID uint32, name string) string {
+	if nsOID == 0 {
+		nsOID = PublicNamespaceOID
+	}
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + strconv.FormatUint(uint64(nsOID), 10) + "\x00" + strings.ToLower(name)
+}
+
+// domainEntryLocked resolves a domain name in dbOid to its registry key and
+// entry. A qualified `schema.name` names that schema's domain only; a bare
+// name takes the single domain of that name, else the one in public, else
+// the lowest OID — goopg's stand-in for TypenameGetTypid's search_path walk
+// under the default `"$user", public` (M0110-0001e2a). Caller holds c.mu.
+func (c *InMemory) domainEntryLocked(dbOid uint32, name string) (string, *Domain) {
+	lname := strings.ToLower(name)
+	if i := strings.LastIndexByte(lname, '.'); i > 0 {
+		nsOID, ok := c.schemaOIDLocked(lname[:i], []uint32{dbOid})
+		if !ok {
+			return "", nil
+		}
+		k := domainKey(dbOid, nsOID, lname[i+1:])
+		return k, c.domains[k]
+	}
+	var best *Domain
+	for _, d := range c.domains {
+		if d.DBOid != dbOid || d.Name != lname {
+			continue
+		}
+		switch {
+		case best == nil:
+			best = d
+		case d.EffectiveTypeNamespace() == PublicNamespaceOID && best.EffectiveTypeNamespace() != PublicNamespaceOID:
+			best = d
+		case (d.EffectiveTypeNamespace() == PublicNamespaceOID) == (best.EffectiveTypeNamespace() == PublicNamespaceOID) && d.OID < best.OID:
+			best = d
+		}
+	}
+	if best == nil {
+		return "", nil
+	}
+	return domainKey(dbOid, best.NamespaceOID, best.Name), best
 }
 
 // enumKey builds the c.enumTypes registry key, folding dbOid into the
@@ -26516,11 +26568,18 @@ func (c *InMemory) DropCompositeType(name string, dbOid ...uint32) error {
 // RegisterDomain creates a new domain type. Returns an error if name already
 // exists. M0097-0017.
 func (c *InMemory) RegisterDomain(name string, base Type, notNull bool, dbOid ...uint32) (*Domain, error) {
+	return c.RegisterDomainInNamespace(name, base, notNull, 0, dbOid...)
+}
+
+// RegisterDomainInNamespace is RegisterDomain in schema nsOID (0 = public):
+// the duplicate check is per (database, schema, name), as pg_type's unique
+// index is. M0110-0001e2a.
+func (c *InMemory) RegisterDomainInNamespace(name string, base Type, notNull bool, nsOID uint32, dbOid ...uint32) (*Domain, error) {
 	k := strings.ToLower(name)
 	oid := resolveDBOid(dbOid)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.domains[domainKey(oid, k)]; exists {
+	if _, exists := c.domains[domainKey(oid, nsOID, k)]; exists {
 		return nil, fmt.Errorf("type %q already exists", name)
 	}
 	// PostgreSQL allocates two OIDs per domain: the domain type itself, then its
@@ -26535,8 +26594,9 @@ func (c *InMemory) RegisterDomain(name string, base Type, notNull bool, dbOid ..
 		NotNull:  notNull,
 		DBOid:    oid,
 	}
+	d.NamespaceOID = nsOID
 	c.nextOID += 2
-	c.domains[domainKey(oid, k)] = d
+	c.domains[domainKey(oid, nsOID, k)] = d
 	return d, nil
 }
 
@@ -26562,7 +26622,7 @@ func (c *InMemory) RegisterDomainDuringRecovery(d *Domain) {
 	if out.DBOid == 0 {
 		out.DBOid = DefaultDBOid
 	}
-	c.domains[domainKey(out.DBOid, d.Name)] = &out
+	c.domains[domainKey(out.DBOid, out.NamespaceOID, d.Name)] = &out
 	c.advanceNextOIDLocked(d.OID)
 	c.advanceNextOIDLocked(d.ArrayOID)
 	for _, chk := range d.Checks {
@@ -26579,7 +26639,9 @@ func (c *InMemory) RegisterDomainDuringRecovery(d *Domain) {
 func (c *InMemory) DropDomainDuringRecovery(name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.domains, domainKey(DefaultDBOid, name))
+	if k, _ := c.domainEntryLocked(DefaultDBOid, name); k != "" {
+		delete(c.domains, k)
+	}
 }
 
 // AddDomainCheck appends a CHECK constraint to a domain and allocates its
@@ -26629,10 +26691,10 @@ func (c *InMemory) addDomainCheckLocked(d *Domain, name, expr string, inValues [
 // with this domain) is not performed — see deferral ledger. M0122-0005 domain
 // follow-up (ADD CONSTRAINT).
 func (c *InMemory) AddDomainConstraint(domainName, name, expr string, inValues []string, dbOid ...uint32) error {
-	k := domainKey(resolveDBOid(dbOid), domainName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	d, ok := c.domains[k]
+	_, d := c.domainEntryLocked(resolveDBOid(dbOid), domainName)
+	ok := d != nil
 	if !ok {
 		return fmt.Errorf("type %q does not exist", domainName)
 	}
@@ -26651,10 +26713,10 @@ func (c *InMemory) AddDomainConstraint(domainName, name, expr string, inValues [
 // channel to emit real PG's "skipping" notice through instead). M0122-0005
 // domain follow-up (DROP CONSTRAINT).
 func (c *InMemory) DropDomainConstraint(domainName, constrName string, ifExists bool, dbOid ...uint32) error {
-	k := domainKey(resolveDBOid(dbOid), domainName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	d, ok := c.domains[k]
+	_, d := c.domainEntryLocked(resolveDBOid(dbOid), domainName)
+	ok := d != nil
 	if !ok {
 		return fmt.Errorf("type %q does not exist", domainName)
 	}
@@ -26692,8 +26754,8 @@ func (c *InMemory) LookupDomain(name string, dbOid ...uint32) (*Domain, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if len(dbOid) > 0 {
-		d, ok := c.domains[domainKey(dbOid[0], name)]
-		return d, ok
+		_, d := c.domainEntryLocked(dbOid[0], name)
+		return d, d != nil
 	}
 	// No dbOid supplied: preserve the legacy global-name lookup for read call
 	// sites not yet threaded through a connection's dbOid (see the deferral
@@ -26753,14 +26815,13 @@ func (c *InMemory) LookupDomainByArrayOID(oid uint32) (*Domain, bool) {
 // follow-up).
 func (c *InMemory) RenameDomain(oldName, newName string, dbOid ...uint32) error {
 	oid := resolveDBOid(dbOid)
-	ok := domainKey(oid, oldName)
-	nk := domainKey(oid, newName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	d, found := c.domains[ok]
-	if !found {
+	ok, d := c.domainEntryLocked(oid, oldName)
+	if d == nil {
 		return fmt.Errorf("type %q does not exist", oldName)
 	}
+	nk := domainKey(oid, d.NamespaceOID, newName) // RENAME stays in the schema
 	if _, exists := c.domains[nk]; exists {
 		return fmt.Errorf("type %q already exists", newName)
 	}
@@ -26778,10 +26839,10 @@ func (c *InMemory) RenameDomain(oldName, newName string, dbOid ...uint32) error 
 // domain %s already exists" when newName collides with another CHECK already
 // on the same domain. M0122-0005 domain follow-up (RENAME CONSTRAINT).
 func (c *InMemory) RenameDomainConstraint(domainName, oldName, newName string, dbOid ...uint32) error {
-	k := domainKey(resolveDBOid(dbOid), domainName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	d, ok := c.domains[k]
+	_, d := c.domainEntryLocked(resolveDBOid(dbOid), domainName)
+	ok := d != nil
 	if !ok {
 		return fmt.Errorf("constraint %q for domain %s does not exist", oldName, domainName)
 	}
@@ -26819,10 +26880,10 @@ func (c *InMemory) RenameDomainConstraint(domainName, oldName, newName string, d
 // SetRangeTypeOwner/SetCompositeTypeOwner/SetEnumOwner. M0122-0005 (domain
 // follow-up).
 func (c *InMemory) SetDomainOwner(name string, ownerOID uint32, dbOid ...uint32) bool {
-	k := domainKey(resolveDBOid(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	d, ok := c.domains[k]
+	_, d := c.domainEntryLocked(resolveDBOid(dbOid), name)
+	ok := d != nil
 	if !ok {
 		return false
 	}
@@ -26836,10 +26897,10 @@ func (c *InMemory) SetDomainOwner(name string, ownerOID uint32, dbOid ...uint32)
 // if no such domain is registered. M0122-0005 domain follow-up (SET/DROP
 // DEFAULT).
 func (c *InMemory) SetDomainDefault(name string, expr parser.Expr, dbOid ...uint32) bool {
-	k := domainKey(resolveDBOid(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	d, ok := c.domains[k]
+	_, d := c.domainEntryLocked(resolveDBOid(dbOid), name)
+	ok := d != nil
 	if !ok {
 		return false
 	}
@@ -26859,10 +26920,10 @@ func (c *InMemory) SetDomainDefault(name string, expr parser.Expr, dbOid ...uint
 // SET NOT NULL on a domain without one adds the generated-name not-null
 // constraint; DROP NOT NULL removes it (AlterDomainNotNull). M0110-0001e.
 func (c *InMemory) SetDomainNotNull(name string, notNull bool, dbOid ...uint32) bool {
-	k := domainKey(resolveDBOid(dbOid), name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	d, ok := c.domains[k]
+	_, d := c.domainEntryLocked(resolveDBOid(dbOid), name)
+	ok := d != nil
 	if !ok {
 		return false
 	}
@@ -27321,15 +27382,16 @@ func formatExprForAttrdef(e parser.Expr) string {
 func (c *InMemory) DropDomain(name string, ifExists bool, cascade bool, dbOid ...uint32) ([]string, error) {
 	oid := resolveDBOid(dbOid)
 	nameKey := strings.ToLower(name)
-	regKey := domainKey(oid, name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.domains[regKey]; !ok {
+	regKey, regDom := c.domainEntryLocked(oid, name)
+	if regKey == "" {
 		if ifExists {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("type %q does not exist", name)
 	}
+	nameKey = regDom.Name // the dependency scan matches the bare type name (M0110-0001e2a)
 	// Find tables that use this domain as a column type.
 	var dependentTables []string
 	for _, tbl := range c.ns(oid).tables {
@@ -27464,8 +27526,8 @@ func (c *InMemory) typeUsesDomainLocked(typeName, domainKeyLower string, dbOid u
 		}
 	}
 	// Domain-of-domain: recurse into the base type name.
-	d, ok := c.domains[domainKey(dbOid, base)]
-	if !ok {
+	_, d := c.domainEntryLocked(dbOid, base)
+	if d == nil {
 		d = c.lookupDomainByNameLocked(base)
 	}
 	if d != nil {
@@ -27536,13 +27598,28 @@ func (c *InMemory) resolveColumnTypeLocked(typeName string) string {
 // matches lowerName (already lowercased), ignoring dbOid. Used by read paths
 // that have no dbOid context available (see LookupDomain/ResolveColumnType's
 // doc comments). Caller holds c.mu (read or write). M0122-0007 4e follow-up.
+//
+// A qualified `schema.name` resolves in the default database; a bare name
+// prefers the default database, then public, then the lowest OID, so the
+// answer is deterministic once two schemas hold the same name. M0110-0001e2a.
 func (c *InMemory) lookupDomainByNameLocked(lowerName string) *Domain {
+	if strings.IndexByte(lowerName, '.') > 0 {
+		_, d := c.domainEntryLocked(DefaultDBOid, lowerName)
+		return d
+	}
+	if _, d := c.domainEntryLocked(DefaultDBOid, lowerName); d != nil {
+		return d
+	}
+	var best *Domain
 	for _, d := range c.domains {
-		if d.Name == lowerName {
-			return d
+		if d.Name != lowerName {
+			continue
+		}
+		if best == nil || d.OID < best.OID {
+			best = d
 		}
 	}
-	return nil
+	return best
 }
 
 // SearchPathCatalog wraps a Catalog and applies a dynamically-fetched

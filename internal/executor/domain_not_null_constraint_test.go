@@ -155,3 +155,50 @@ func TestDomainSchemaAndColumnCollation(t *testing.T) {
 		t.Fatalf("unknown schema: got %v, want 3F000", err)
 	}
 }
+
+// TestDomainPerSchemaRegistry pins M0110-0001e2a: the domain registry is
+// keyed per schema (pg_type's unique (typname, typnamespace)), so two schemas
+// each hold a domain `d`; a duplicate inside one schema is still 42710; a
+// schema-qualified ALTER / DROP acts on that schema's domain only; and a
+// column of the domain the bare name would not resolve to is refused rather
+// than silently bound to the other one (until M0110-0001e2b).
+func TestDomainPerSchemaRegistry(t *testing.T) {
+	ctx, cleanup := newFSMFixture(t)
+	defer cleanup()
+	im := ctx.Catalog.(*catalog.InMemory)
+	for _, sql := range []string{
+		`CREATE SCHEMA sa`, `CREATE SCHEMA sb`,
+		`CREATE DOMAIN sa.d AS int`,
+		`CREATE DOMAIN sb.d AS text`,
+		`ALTER DOMAIN sb.d SET NOT NULL`,
+	} {
+		if err := runDDL(t, ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	a, okA := im.LookupDomain("sa.d", ctx.CurrentDatabaseOid)
+	b, okB := im.LookupDomain("sb.d", ctx.CurrentDatabaseOid)
+	if !okA || !okB || a == b {
+		t.Fatalf("per-schema lookup: sa.d=%v sb.d=%v", a, b)
+	}
+	if a.NotNull || !b.NotNull {
+		t.Fatalf("ALTER DOMAIN sb.d SET NOT NULL hit the wrong domain: sa.d NotNull=%v sb.d NotNull=%v", a.NotNull, b.NotNull)
+	}
+	err := runDDL(t, ctx, `CREATE DOMAIN sb.d AS int`)
+	if ee, ok := err.(*ExecError); !ok || ee.Code != "42710" {
+		t.Fatalf("duplicate in one schema: got %v, want 42710", err)
+	}
+	err = runDDL(t, ctx, `CREATE TABLE tsb (x sb.d)`)
+	if ee, ok := err.(*ExecError); !ok || ee.Code != "0A000" {
+		t.Fatalf("column of the shadowed sb.d: got %v, want 0A000", err)
+	}
+	if err := runDDL(t, ctx, `DROP DOMAIN sb.d`); err != nil {
+		t.Fatalf("DROP DOMAIN sb.d: %v", err)
+	}
+	if _, ok := im.LookupDomain("sa.d", ctx.CurrentDatabaseOid); !ok {
+		t.Fatal("DROP DOMAIN sb.d removed sa.d")
+	}
+	if _, ok := im.LookupDomain("sb.d", ctx.CurrentDatabaseOid); ok {
+		t.Fatal("sb.d survived its DROP")
+	}
+}
