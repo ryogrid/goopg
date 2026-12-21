@@ -3291,6 +3291,12 @@ type inMemoryState struct {
 	// relation's pg_class heap row and reloaded at startup. M0095-0004n2e1.
 	catalogFileNodes map[uint32]map[uint32]uint32
 
+	// builtinProcOwners holds ALTER FUNCTION … OWNER TO on a built-in
+	// function, per database (pg_proc is per-database): the role that now
+	// owns it. Absent means the bootstrap superuser initdb gave it.
+	// M0110-0001b.
+	builtinProcOwners map[BuiltinProcKey]uint32
+
 	// pendingPartitionDetachCount counts partition children currently marked
 	// "detach pending" (DetachPendingEpoch != 0) by an in-progress
 	// ALTER TABLE … DETACH PARTITION … CONCURRENTLY. Maintained by
@@ -4871,6 +4877,7 @@ func NewInMemory() *InMemory {
 		indexPartitionChildren: make(map[uint32][]uint32),
 		toastRenames:           make(map[uint32]string),
 		catalogFileNodes:       make(map[uint32]map[uint32]uint32),
+		builtinProcOwners:      make(map[BuiltinProcKey]uint32),
 		inheritanceChildren:    make(map[uint32][]uint32),
 		enumTypes:              make(map[string]*EnumType),
 		domains:                make(map[string]*Domain),
@@ -6048,6 +6055,49 @@ func VisiblePartitionChildren(children []*Table, snapshotEpoch uint64) []*Table 
 			continue
 		}
 		out = append(out, c)
+	}
+	return out
+}
+
+// BuiltinProcKey identifies a built-in function's pg_proc row in one
+// database (namespace oid). M0110-0001b.
+type BuiltinProcKey struct {
+	DB  uint32
+	OID uint32
+}
+
+// SetBuiltinProcOwner records ALTER FUNCTION … OWNER TO on the built-in
+// function procOID in database dbOid: AlterFunctionOwner_oid changes that
+// database's pg_proc.proowner (alter.c AlterObjectOwner_internal). The
+// bootstrap superuser (10) is initdb's owner and clears the entry.
+// M0110-0001b.
+func (c *InMemory) SetBuiltinProcOwner(dbOid, procOID, ownerOID uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := BuiltinProcKey{DB: NamespaceDBOid(dbOid), OID: procOID}
+	noteEntry(&c.mu, &c.builtinProcOwners, k)
+	if ownerOID == 10 {
+		delete(c.builtinProcOwners, k)
+		return
+	}
+	c.builtinProcOwners[k] = ownerOID
+}
+
+// BuiltinProcOwners returns database dbOid's owner overrides of built-in
+// functions (procOID -> owner role OID). M0110-0001b.
+func (c *InMemory) BuiltinProcOwners(dbOid uint32) map[uint32]uint32 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	db := NamespaceDBOid(dbOid)
+	var out map[uint32]uint32
+	for k, v := range c.builtinProcOwners {
+		if k.DB != db {
+			continue
+		}
+		if out == nil {
+			out = make(map[uint32]uint32)
+		}
+		out[k.OID] = v
 	}
 	return out
 }

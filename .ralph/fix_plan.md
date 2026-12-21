@@ -3142,11 +3142,14 @@ prev-link fixes.
   - Scope: pg\_description is per\-database in PG; key non\-shared comments by database \(SetComment / GetComment / AllComments and the 31 executor call sites\), and the pg\_description heap reload per database\.
   - Done 2026\-12\-21: commentKey\.DBOid \(namespace oid; 0 shared classes; commentEveryDB for initdb descriptions\); SetComment/GetComment take the connection's database \(commentDBOid at 35 executor sites\); COMMENT … IS NULL on an initdb description leaves an empty override in that database; CommentsForDB / pg\_description VirtualRowsForDB per database\. No pg\_description heap exists to reload \(comments are not persisted: M0150\-0033\)\. Design: 0110\-0001a \(0001a1\)\.
   Movement: regress create\_table\_like 40→39, create\_view 1148→1140; TestCommentsArePerDatabase
-- [ ] **M0110-0001b — pg\_stat\_reset\(\) does not exist** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+- [x] **M0110-0001b — pg\_stat\_reset\(\) does not exist** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: \.pl setup line `SELECT pg_stat_reset\(\)` fails 42883 and, under ON\_ERROR\_STOP, the \.pl dies before its first assertion\.
   - Scope: pgstatfuncs\.c pg\_stat\_reset: reset the current database's statistics counters \(superuser / pg\_stat\_reset grant\)\.
+  - Correction 2026\-12\-21: the Proof was mis\-transcribed — `SELECT pg_stat_reset\(\)` works; the \.pl's failing statement is `ALTER FUNCTION pg_stat_reset OWNER TO regress_dump_test_role` \(42883: execAlterFunction looked only at user routines\)\.
+  - Done 2026\-12\-21: alterBuiltinFunctionOwner \(LookupFuncWithArgs over pg\_catalog; 42725 for an overloaded bare name\) records a per\-database owner override \(catalog builtinProcOwners, undo\-journaled\) that the pg\_proc view renders as proowner\. Found nearby, filed: M0150\-0111 \(S2: GRANT/REVOKE on a built\-in function is a silent no\-op\)\. Design: 0110\-0001b\.
+  Movement: none on a tap count \(002\_pg\_dump does not run yet\) — the \.pl's ALTER FUNCTION pg\_stat\_reset OWNER TO now succeeds; TestAlterBuiltinFunctionOwner
 - [ ] **M0110-0001c — CREATE LANGUAGE … HANDLER is not parsed** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
@@ -21328,6 +21331,13 @@ completion path.
   Origin: M0095\-0004n3
   - Proof: `REINDEX \(VERBOSE\) TABLE rv` works, `REINDEX \(CONCURRENTLY\) TABLE rv` and `REINDEX \(VERBOSE, CONCURRENTLY\) TABLE rv` fail 42601 at CONCURRENTLY \(probe 2026\-12\-21\); regress create\_index lines 1047, 1297, 1298 use the form\.
   - Scope: gram\.y ReindexStmt `opt_utility_option_list` → utility\_option\_list with CONCURRENTLY / TABLESPACE / VERBOSE as generic options \(indexcmds\.c ExecReindex parses them\), mapped onto ReindexStmt\.Concurrently / Tablespace\.
+- [ ] **M0150-0111 — GRANT / REVOKE on a built\-in function reports success and changes nothing** \(filed 2026\-12\-21 by M0110\-0001b; S2 — privilege; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0110\-0001b
+  - > **ESCALATION 2026\-12\-21 \(S2, privilege\) — OWNER PLACEMENT NEEDED.** Filed, not selected\.
+  - Proof: `REVOKE EXECUTE ON FUNCTION pg_stat_reset_shared\(text\) FROM PUBLIC` \(or any built\-in\) returns REVOKE; aclRoutine \(executor/object\_acl\.go\) returns nil for a built\-in "whose ACLs goopg does not keep" and aclTargets skips it, so pg\_proc\.proacl and execution permission never change; only a few PUBLIC\-revoked built\-ins are enforced \(checkRevokedFunctionExecute\)\.
+  - Scope: keep ACLs for built\-in functions in the ACL store seeded from initdb's proacl, render them in the pg\_proc view, enforce EXECUTE from them, persist through the pg\_proc heap row and reload \(acl\_reload\.go skips oid < FirstUserOID\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

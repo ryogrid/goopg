@@ -139,6 +139,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 var undoJournalExempt = map[string]string{
 	"namespaces":         "tables and indexes are noted per entry; the schema maps are captured per database",
 	"comments":           "noted per entry (SetComment)",
+	"builtinProcOwners":  "noted per entry (SetBuiltinProcOwner)",
 	"catalogFileNodes":   "SetCatalogRelFileNode returns its own undo",
 	"typeHeapTIDs":       "noted per entry (SetTypeHeapTID)",
 	"pendingAttachXID":   "transaction-status marks of the deferred ATTACH PARTITION",

@@ -20537,6 +20537,14 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 			routines = []*catalog.Routine{r}
 		}
 	}
+	if len(routines) == 0 && s.NewOwner != "" && !s.IsProcedure {
+		// A built-in function is not in the routine registry; ALTER
+		// FUNCTION … OWNER TO still applies to it (AlterObjectOwner_internal
+		// on its pg_proc row). M0110-0001b.
+		if handled, err := o.alterBuiltinFunctionOwner(s, argTypes); handled {
+			return err
+		}
+	}
 	if len(routines) == 0 {
 		kind := "function"
 		if s.IsProcedure {
