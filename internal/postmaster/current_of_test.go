@@ -45,9 +45,8 @@ func TestCurrentOfResolveNotPositioned(t *testing.T) {
 
 	t.Run("before_first_row", func(t *testing.T) {
 		connTx := &connTxState{}
-		connTx.cursorDeclare("c", "SELECT 1")
+		connTx.cursorDeclare("c", "SELECT 1", false)
 		cur, _ := connTx.cursorLookup("c")
-		cur.Materialized = true
 		// Pos == 0: a freshly declared cursor, never fetched.
 		cur.Pos = 0
 
@@ -56,9 +55,8 @@ func TestCurrentOfResolveNotPositioned(t *testing.T) {
 
 	t.Run("past_last_row", func(t *testing.T) {
 		connTx := &connTxState{}
-		connTx.cursorDeclare("c", "SELECT 1")
+		connTx.cursorDeclare("c", "SELECT 1", false)
 		cur, _ := connTx.cursorLookup("c")
-		cur.Materialized = true
 		cur.Rows = []executor.Row{{}}
 		cur.TIDs = []storage.ItemPointer{{Block: 0, Offset: 1}}
 		cur.Pos = 1
@@ -89,9 +87,8 @@ func assertNotPositioned(t *testing.T, s *Server, connTx *connTxState) {
 func TestCurrentOfResolvePositioned(t *testing.T) {
 	s := &Server{}
 	connTx := &connTxState{}
-	connTx.cursorDeclare("c", "SELECT 1")
+	connTx.cursorDeclare("c", "SELECT 1", false)
 	cur, _ := connTx.cursorLookup("c")
-	cur.Materialized = true
 	cur.Rows = []executor.Row{{}}
 	cur.TIDs = []storage.ItemPointer{{Block: 0, Offset: 5}}
 	cur.Pos = 1 // positioned on Rows[0] = TIDs[0]
@@ -124,9 +121,8 @@ func TestCurrentOfResolvePositioned(t *testing.T) {
 func TestCurrentOfResolveExplainWrapped(t *testing.T) {
 	s := &Server{}
 	connTx := &connTxState{}
-	connTx.cursorDeclare("c", "SELECT 1")
+	connTx.cursorDeclare("c", "SELECT 1", false)
 	cur, _ := connTx.cursorLookup("c")
-	cur.Materialized = true
 	cur.Rows = []executor.Row{{}}
 	cur.TIDs = []storage.ItemPointer{{Block: 0, Offset: 5}}
 	cur.Pos = 1

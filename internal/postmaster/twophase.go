@@ -42,7 +42,6 @@ package postmaster
 
 import (
 	"fmt"
-	"io"
 	"sync"
 
 	"github.com/goopg/goopg/internal/executor"
@@ -189,17 +188,22 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		// reports "does not exist", exactly as upstream. M0118-0009.
 		return s.executeOneSimpleStmt(w, ctx, &parser.RollbackStmt{}, connTx, autoCommitPtr)
 	}
-	// PrepareTransaction (xact.c) refuses a transaction that operated on
-	// temporary objects before it checks the gid, and the error aborts the
-	// transaction: roll it back through the canonical ROLLBACK path (catalog
-	// and DDL undo included) without its command tag, then report the error.
-	// AI-20261209-094030-008.
+	// PrepareTransaction fires the deferred triggers and closes the cursors
+	// first; COMMIT PREPARED does neither. Any error in it aborts the
+	// transaction, so later the gid does not exist.
+	if err := s.preCommit(ctx, connTx, true); err != nil {
+		s.abortExplicitBlock(ctx, connTx)
+		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+	}
+	// It refuses a transaction that operated on temporary objects before it
+	// checks the gid. AI-20261209-094030-008.
 	if bs := connTx.Session(); bs != nil && bs.AccessedTempNamespace() {
-		_ = s.executeOneSimpleStmt(libpq.NewFrameWriter(io.Discard), ctx, &parser.RollbackStmt{}, connTx, autoCommitPtr)
+		s.abortExplicitBlock(ctx, connTx)
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"cannot PREPARE a transaction that has operated on temporary objects")
 	}
 	if s.preparedXacts.has(st.Gid) {
+		s.abortExplicitBlock(ctx, connTx)
 		return s.writeQueryError(w, errcodes.DuplicateObject,
 			"transaction identifier \""+st.Gid+"\" is already in use")
 	}
@@ -218,6 +222,7 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 			}
 		}
 		if err := s.logPrepare(ctx, connTx, explicitTx, st.Gid); err != nil {
+			s.abortExplicitBlock(ctx, connTx)
 			return s.writeQueryError(w, errcodes.InternalError, err.Error())
 		}
 		// Keep the transaction open on its slot; record the gid. The connection
@@ -241,6 +246,7 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		return w.WriteCommandComplete("PREPARE TRANSACTION")
 	}
 	if err := s.logPrepare(ctx, connTx, explicitTx, st.Gid); err != nil {
+		s.abortExplicitBlock(ctx, connTx)
 		return s.writeQueryError(w, errcodes.InternalError, err.Error())
 	}
 	// READ COMMITTED / REPEATABLE READ: detach the transaction to a dedicated

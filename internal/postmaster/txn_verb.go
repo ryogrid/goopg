@@ -93,6 +93,11 @@ func setLocalOutsideBlockNotice() []libpq.ErrorField {
 	}
 }
 
+// newTxnVerbError renders an executor error with every field it carries.
+func newTxnVerbError(err error) *txnVerbError {
+	return &txnVerbError{Code: execErrCode(err), Msg: execErrMsg(err), Fields: execErrDetailFields(err)}
+}
+
 // endExplicitBlock performs the teardown every terminal path of the arm
 // shares: optionally undo enum DDL, release the per-connection explicit state,
 // fire the EndLocalTransaction hook and clear the pending type-DDL queues. The
@@ -128,6 +133,7 @@ func (s *Server) endExplicitBlock(ctx *executor.Context, connTx *connTxState, ab
 // (ProcessRollbackUndos), then the transaction and the block end. A COMMIT that
 // fails aborts the same way (AbortTransaction).
 func (s *Server) abortExplicitBlock(ctx *executor.Context, connTx *connTxState) {
+	connTx.dropPortals()
 	if sess := connTx.Session(); sess != nil {
 		executor.ProcessRollbackUndos(ctx, sess)
 	}
@@ -211,6 +217,8 @@ func extendedQueryErrorFromVerb(ve *txnVerbError) *extendedQueryError {
 			if p, err := strconv.Atoi(f.Value); err == nil && p > 0 {
 				qerr.Position = p
 			}
+		case libpq.FieldWhere:
+			qerr.Context = f.Value
 		}
 	}
 	return qerr
@@ -379,55 +387,11 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				return txnVerbOutcome{Handled: true, Tag: "ROLLBACK"}
 			}
 			explicitTx := connTx.Tx()
-			// Run FK constraint checks deferred to COMMIT (DEFERRABLE
-			// INITIALLY DEFERRED, or made deferred by SET CONSTRAINTS …
-			// DEFERRED). The simple-query dispatch bypasses
-			// transactionOp.execCommit, so the checks queued on the session
-			// during INSERT/UPDATE/DELETE must be run here BEFORE
-			// TxnMgr.Commit; a violation aborts the transaction with 23503,
-			// exactly as PG raises a deferred constraint violation at COMMIT.
-			// RunDeferredFKChecks runs them under a fresh "latest" snapshot
-			// (mvcc.Manager.FreshSnapshot) so a concurrently-committed parent
-			// row satisfies the check even under REPEATABLE READ — matching
-			// PG's deferred-RI snapshot semantics (fk-snapshot). 0119-0004.
-			if sess := connTx.Session(); sess != nil {
-				// Deferred FK checks first, then deferred UNIQUE/PK checks
-				// (0119-0004 deferred-unique). Both run under a fresh "latest"
-				// snapshot and roll the transaction back on a violation — FK with
-				// 23503, UNIQUE with 23505. The ExecError's own Code drives the
-				// SQLSTATE below, so a single rollback block serves both.
-				// Deferred constraint triggers fire first
-				// (AfterTriggerFireDeferred). P0-E14.
-				deferErr := executor.RunDeferredTriggerEvents(ctx, sess)
-				if deferErr == nil {
-					deferErr = executor.RunDeferredFKChecks(ctx, sess)
-				}
-				if deferErr == nil {
-					deferErr = executor.RunDeferredUniqueChecks(ctx, sess)
-				}
-				if deferErr == nil {
-					// Deferred EXCLUDE constraint checks (23P01). 0119-0004
-					// (deferred-exclusion). Same fresh-snapshot + rollback block.
-					deferErr = executor.RunDeferredExclusionChecks(ctx, sess)
-				}
-				if deferErr != nil {
-					s.abortExplicitBlock(ctx, connTx)
-					code := errcodes.ForeignKeyViolation
-					var fields []libpq.ErrorField
-					if ee, ok := deferErr.(*executor.ExecError); ok {
-						if ee.Code != "" {
-							code = errcodes.Code(ee.Code)
-						}
-						if ee.Detail != "" {
-							fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: ee.Detail})
-						}
-						if ee.Pos > 0 {
-							fields = append(fields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(ee.Pos + 1)})
-						}
-						return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: ee.Message, Fields: fields}}
-					}
-					return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: deferErr.Error()}}
-				}
+			// Deferred constraints and open cursors; a failure aborts the
+			// transaction exactly as PG reports it at COMMIT.
+			if err := s.preCommit(ctx, connTx, false); err != nil {
+				s.abortExplicitBlock(ctx, connTx)
+				return txnVerbOutcome{Handled: true, Err: newTxnVerbError(err)}
 			}
 			// M0134-0072: ON COMMIT {DELETE ROWS|DROP} pass for temp tables
 			// (the simple-query dispatch bypasses transactionOp.execCommit, so
@@ -448,21 +412,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 					// registration and a LATER commit fires the same FK error
 					// again (temp.sql's temptest3/temptest4 case). M0134-0072.
 					s.abortExplicitBlock(ctx, connTx)
-					code := errcodes.FeatureNotSupported
-					var ocFields []libpq.ErrorField
-					if ee, ok := ocErr.(*executor.ExecError); ok {
-						if ee.Code != "" {
-							code = errcodes.Code(ee.Code)
-						}
-						if ee.Detail != "" {
-							ocFields = append(ocFields, libpq.ErrorField{Code: libpq.FieldDetail, Value: ee.Detail})
-						}
-						if ee.Pos > 0 {
-							ocFields = append(ocFields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(ee.Pos + 1)})
-						}
-						return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: ee.Message, Fields: ocFields}}
-					}
-					return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: ocErr.Error()}}
+					return txnVerbOutcome{Handled: true, Err: newTxnVerbError(ocErr)}
 				}
 			}
 			// M0104-0008: SSI pre-commit dangerous-structure check.
@@ -518,7 +468,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 					executor.ProcessRollbackUndos(ctx, sess)
 				}
 				s.endExplicitBlock(ctx, connTx, true)
-				return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: errcodes.SystemError, Msg: err.Error()}}
+				return txnVerbOutcome{Handled: true, Err: newTxnVerbError(err)}
 			}
 			// Publish NOTIFYs buffered by this explicit transaction now that it
 			// has committed — BEFORE connTx.End() discards the buffer. Delivery

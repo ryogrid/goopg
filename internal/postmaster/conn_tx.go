@@ -20,7 +20,6 @@ package postmaster
 // is still open at the time the second session tries the same key.
 
 import (
-	"context"
 	"sort"
 	"strings"
 	"sync"
@@ -38,13 +37,12 @@ import (
 )
 
 // cursorEntry holds the state of an open SQL cursor. M0097-0042.
-// The cursor is materialised lazily: on the first FETCH the server
-// executes the stored SELECT, buffers all rows, and sets Materialized.
-// Subsequent FETCHes advance/retreat Pos without re-running the query.
+// DECLARE opens the plan (openCursor); each FETCH pulls the rows it
+// needs into Rows and advances/retreats Pos.
 // Pos is the *next* row index for a forward fetch; ranges [0, len(Rows)].
 type cursorEntry struct {
 	SQL          string         // raw SQL containing the DECLARE … FOR <select>
-	Rows         []executor.Row // all result rows, nil until Materialized
+	Rows         []executor.Row // rows pulled so far
 	Schema       optimizer.Schema // output schema from the first execution
 	Pos          int            // current position: 0 = before first row, len(Rows) = past last
 	// AtEnd distinguishes "positioned past the last row" from "at the last
@@ -55,11 +53,16 @@ type cursorEntry struct {
 	// lockstep with Rows: TIDs[i] is the ctid of Rows[i]. Used to resolve
 	// UPDATE/DELETE … WHERE CURRENT OF at dispatch time. M0134-0074.
 	TIDs []storage.ItemPointer
-	Materialized bool
 	// portal is the cursor's open plan while it still has rows to give
 	// (nil once exhausted, closed, or for a cursor materialised eagerly).
 	// FETCH pulls from it on demand (fillCursor). M0149-0031b.
 	portal *cursorPortal
+	// hold is WITH HOLD (CURSOR_OPT_HOLD).
+	hold bool
+	// held marks a cursor its creating transaction has committed (portal
+	// createSubid == InvalidSubTransactionId): it holds all its rows and no
+	// later transaction end touches it.
+	held bool
 }
 
 // connTxState is the per-connection explicit-transaction holder.
@@ -586,7 +589,7 @@ func (c *connTxState) Session() *executor.BasicSession {
 // End clears the explicit transaction state. Should be called after
 // TxnMgr.Commit() or TxnMgr.Rollback().
 func (c *connTxState) End() {
-	c.drainCursorPortals()
+	c.dropPortals() // none left after a commit (preCommitPortals)
 	c.mu.Lock()
 	if c.sess != nil {
 		// Release xact-scoped advisory locks under the stable per-connection
@@ -892,9 +895,10 @@ func (ps *preparedStatements) DeleteAll() {
 }
 
 // cursorDeclare stores a named cursor's SELECT SQL text. A cursor declared in a
-// transaction block goes when the (sub)transaction is rolled back.
-func (c *connTxState) cursorDeclare(name, sql string) {
-	entry := &cursorEntry{SQL: sql}
+// transaction block goes when the (sub)transaction is rolled back; one without
+// hold also goes when the transaction commits.
+func (c *connTxState) cursorDeclare(name, sql string, hold bool) {
+	entry := &cursorEntry{SQL: sql, hold: hold}
 	c.mu.Lock()
 	if c.Cursors == nil {
 		c.Cursors = make(map[string]*cursorEntry)
@@ -941,21 +945,55 @@ func (c *connTxState) cursorClose(name string) {
 	closeCursorPortals(closed)
 }
 
-// drainCursorPortals runs every open cursor portal to completion and drops
-// it, keeping the rows in the cursor's buffer. Called at the end of the
-// transaction: goopg keeps cursors across COMMIT with the rows they would
-// have returned, where PG drops a non-holdable cursor and materialises a
-// WITH HOLD one (PersistHoldablePortal). M0149-0031b.
-func (c *connTxState) drainCursorPortals() {
-	var open []*cursorEntry
+// preCommitPortals is PreCommit_Portals: the transaction's WITH HOLD cursors are
+// run to completion and keep their rows (HoldPortal), its other cursors are
+// closed, and cursors held over from earlier transactions are left alone. It
+// runs before the commit, under the committing statement's context, because
+// pulling rows can fail and runs user code. changed reports whether any cursor
+// was dealt with, in which case deferred triggers may have been queued.
+func (c *connTxState) preCommitPortals(stmt *executor.Context, isPrepare bool) (changed bool, err error) {
+	var hold, drop []*cursorEntry
 	c.mu.Lock()
-	for _, e := range c.Cursors {
-		if e.portal != nil {
-			open = append(open, e)
+	for name, e := range c.Cursors {
+		switch {
+		case e.held:
+		case e.hold:
+			hold = append(hold, e)
+		default:
+			drop = append(drop, e)
+			delete(c.Cursors, name)
 		}
 	}
 	c.mu.Unlock()
-	for _, e := range open {
-		_ = fillCursor(context.Background(), nil, e, -1)
+	closeCursorPortals(drop)
+	if isPrepare && len(hold) > 0 {
+		return true, &executor.ExecError{Code: "0A000",
+			Message: "cannot PREPARE a transaction that has created a cursor WITH HOLD"}
 	}
+	for _, e := range hold {
+		if err := fillCursor(stmt.Ctx, stmt, e, -1); err != nil {
+			return true, err
+		}
+		e.held = true
+	}
+	return len(hold)+len(drop) > 0, nil
+}
+
+// dropPortals is AtAbort_Portals and AtCleanup_Portals: the transaction's
+// cursors go without being read, since what they refer to may have gone with
+// the transaction. Held cursors stay.
+func (c *connTxState) dropPortals() {
+	if c == nil {
+		return
+	}
+	var drop []*cursorEntry
+	c.mu.Lock()
+	for name, e := range c.Cursors {
+		if !e.held {
+			drop = append(drop, e)
+			delete(c.Cursors, name)
+		}
+	}
+	c.mu.Unlock()
+	closeCursorPortals(drop)
 }
