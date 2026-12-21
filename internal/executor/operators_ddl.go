@@ -4362,10 +4362,7 @@ afterExistsCheck:
 			if err := checkTypeUsage(o.ctx, c.Type.Name); err != nil {
 				return err
 			}
-			if err := checkQualifiedDomainRef(o.ctx, c.Type.Schema, c.Type.Name); err != nil {
-				return err
-			}
-			resolvedType, declaredTypeName := resolveDomainColumnType(o.ctx, catalog.Type{Name: strings.ToLower(c.Type.Name), Args: c.Type.Args})
+			resolvedType, declaredTypeName := resolveDomainColumnType(o.ctx, catalog.Type{Name: strings.ToLower(c.Type.Name), Args: c.Type.Args}, c.Type.Schema)
 			typeName, columnArgs := resolvedType.Name, resolvedType.Args
 			serialTyp := strings.ToLower(c.Type.Name)
 			isSerialCol := serialTyp == "serial" || serialTyp == "serial4" ||
@@ -14344,10 +14341,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 				Message: fmt.Sprintf("constraint %q for relation %q already exists", col.NotNullConstraintName, tbl.Name)}
 		}
 	}
-	if err := checkQualifiedDomainRef(o.ctx, col.Type.Schema, col.Type.Name); err != nil {
-		return err
-	}
-	newColType, newColDeclared := resolveDomainColumnType(o.ctx, colTypeForDefault)
+	newColType, newColDeclared := resolveDomainColumnType(o.ctx, colTypeForDefault, col.Type.Schema)
 	newCol := catalog.Column{
 		Name:             col.Name,
 		Type:             newColType,
@@ -25528,12 +25522,29 @@ func (o *ddlOp) isUserTypeName(name string) bool {
 // t. A domain column is stored as its base type and obeys the domain's typmod
 // (domain_in, coerce_to_domain), with the domain's name kept as the second result
 // for pg_attribute.atttypid. Any other type is returned unchanged.
-func resolveDomainColumnType(ctx *Context, t catalog.Type) (catalog.Type, string) {
+func resolveDomainColumnType(ctx *Context, t catalog.Type, schema ...string) (catalog.Type, string) {
 	im, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return t, ""
 	}
 	name := strings.ToLower(t.Name)
+	// A domain column records its domain as catalog.DomainReference (bare in
+	// public, else `schema.name`), so every later DeclaredTypeName lookup
+	// finds this domain and not a same-named one elsewhere (M0110-0001e2b).
+	ref := name
+	if len(schema) > 0 && schema[0] != "" {
+		ref = strings.ToLower(schema[0]) + "." + name
+	}
+	if d, ok := im.LookupDomain(ref, ctx.CurrentDatabaseOid); ok {
+		declared := im.DomainReference(d)
+		if base, isDomain := im.DomainBaseType(declared, d.DBOid); isDomain {
+			t.Name = strings.ToLower(base.Name)
+			if len(t.Args) == 0 {
+				t.Args = append([]int64(nil), base.Args...)
+			}
+		}
+		return t, declared
+	}
 	resolved := im.ResolveColumnType(name)
 	if resolved == name {
 		return t, ""
@@ -29841,7 +29852,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		// exact error/SQLSTATE (tablecmds.c:7039-7044,
 		// ERRCODE_FEATURE_NOT_SUPPORTED = 0A000) for a stored relation
 		// column. M0134-0067 Bucket 3.
-		if tableName, columnName, found := cat.FindColumnUsingDomainTransitively(s.Name, dbOid); found {
+		if tableName, columnName, found := cat.FindColumnUsingDomainTransitively(name, dbOid); found {
 			return &ExecError{Code: "0A000", Pos: s.Pos(), Message: fmt.Sprintf("cannot alter type %q because column \"%s.%s\" uses it", s.Name, tableName, columnName)}
 		}
 		if err := cat.AddDomainConstraint(name, s.ConstraintName, expr, s.CheckInValues, dbOid); err != nil {
@@ -30970,10 +30981,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		return err
 	}
 	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...)}
-	if err := checkQualifiedDomainRef(o.ctx, act.NewType.Schema, act.NewType.Name); err != nil {
-		return err
-	}
-	newCatalogType, newDeclaredType := resolveDomainColumnType(o.ctx, declaredCatalogType)
+	newCatalogType, newDeclaredType := resolveDomainColumnType(o.ctx, declaredCatalogType, act.NewType.Schema)
 
 	// Resolve the USING expression against the OLD column schema BEFORE any
 	// mutation, so ColumnRefs still resolve to old-column positions (PG
@@ -32127,30 +32135,4 @@ func qualifiedTypeName(n parser.ObjectName) string {
 		return n.Schema + "." + n.Name
 	}
 	return n.Name
-}
-
-// checkQualifiedDomainRef refuses a schema-qualified column type that names
-// a domain the bare name would not resolve to. A column records its domain
-// by bare name (Column.DeclaredTypeName), so once two schemas hold a domain
-// of the same name (M0110-0001e2a) a `b.d` column would silently bind
-// whichever `d` the bare name resolves to; until columns record the domain
-// itself (M0110-0001e2b) that case is 0A000 rather than a wrong type.
-func checkQualifiedDomainRef(ctx *Context, schema, name string) error {
-	if schema == "" {
-		return nil
-	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	want, ok := im.LookupDomain(schema+"."+name, ctx.CurrentDatabaseOid)
-	if !ok {
-		return nil
-	}
-	if got, ok := im.LookupDomain(name, ctx.CurrentDatabaseOid); ok && got != want {
-		return &ExecError{Code: "0A000", Message: fmt.Sprintf(
-			"a column of domain %s.%s is not supported while another schema holds a domain named %q",
-			schema, strings.ToLower(name), strings.ToLower(name))}
-	}
-	return nil
 }

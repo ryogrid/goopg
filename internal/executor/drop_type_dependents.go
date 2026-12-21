@@ -118,6 +118,23 @@ func columnTypeRef(col catalog.Column) (string, bool) {
 	return name, arr || col.Type.IsArray
 }
 
+// columnDomain is the domain a column was declared over, resolved from its
+// DeclaredTypeName (bare, or `schema.name` when the bare name would resolve
+// to another schema's domain), or nil. M0110-0001e2b.
+func columnDomain(im *catalog.InMemory, dbOid uint32, col catalog.Column) *catalog.Domain {
+	if im == nil || col.DeclaredTypeName == "" {
+		return nil
+	}
+	ref := strings.TrimSpace(col.DeclaredTypeName)
+	if i := strings.IndexAny(ref, "[("); i >= 0 {
+		ref = strings.TrimSpace(ref[:i])
+	}
+	if d, ok := im.LookupDomain(strings.ToLower(strings.ReplaceAll(ref, `"`, "")), dbOid); ok {
+		return d
+	}
+	return nil
+}
+
 // relationDependencyDesc is getRelationDescription's kind word.
 func relationDependencyDesc(tbl *catalog.Table) string {
 	switch {
@@ -156,7 +173,7 @@ func typeDependentObjects(cat catalog.Catalog, dbOid uint32, typeName string, oi
 	sort.Slice(comps, func(i, j int) bool { return comps[i].OID < comps[j].OID })
 	var domains []*catalog.Domain
 	for _, d := range im.AllDomains() {
-		if ld, ok := im.LookupDomain(d.Name, dbOid); ok && ld == d {
+		if ld, ok := im.LookupDomain(im.DomainQualifiedName(d), dbOid); ok && ld == d {
 			domains = append(domains, d)
 		}
 	}
@@ -293,7 +310,14 @@ func typeDependentObjects(cat catalog.Catalog, dbOid uint32, typeName string, oi
 						continue
 					}
 					name, isArr := columnTypeRef(col)
-					if name != lname || isArr != wantArray {
+					// A column of a domain depends on that domain by OID
+					// (atttypid): with same-named domains in two schemas a
+					// name match would hit both. M0110-0001e2b.
+					if dom := columnDomain(im, dbOid, col); dom != nil && base.tOID != 0 {
+						if dom.OID != base.tOID || isArr != wantArray {
+							continue
+						}
+					} else if name != lname || isArr != wantArray {
 						continue
 					}
 					tb, cname, sub := tbl, col.Name, ci+1

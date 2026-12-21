@@ -3039,6 +3039,11 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 		}
 		t := executor.DomainColumnType(cat, dom)
 		t.IsArray = isArray
+		if dom != nil {
+			// `schema.name` when a same-named domain elsewhere would take
+			// the bare name (M0110-0001e2b).
+			name = cat.DomainReference(dom)
+		}
 		return t, name
 	}
 	if kind != 0 {

@@ -160,3 +160,32 @@ hold a domain `d`. goopg keyed domains on (database, name).
   resolve to is therefore refused with 0A000 (`checkQualifiedDomainRef`), so
   it is never silently bound to the other domain. Recording the domain on
   the column is M0110-0001e2b.
+
+## M0110-0001e2b — a column records its domain
+
+A column stores `catalog.DomainReference(d)` as its `DeclaredTypeName`:
+
+- the bare name for a domain in public, because a bare name always resolves
+  to public first;
+- `schema.name` for any other domain.
+
+The stored reference therefore keeps naming the same domain even after a
+same-named domain is created in another schema. The e2a 0A000 guard is gone.
+
+- **Writing the reference.** `resolveDomainColumnType` resolves a
+  schema-qualified column type in its schema. It serves CREATE TABLE, ADD
+  COLUMN and ALTER COLUMN TYPE.
+- **Restart.** `columnTypeFromCatalog` rebuilds the same reference from
+  atttypid.
+- **Dependency scans** compare identity, not spelling:
+  - `drop_type_dependents` matches by domain OID (`columnDomain`), and lists
+    domains by their qualified names;
+  - `typeUsesDomainLocked` and `DropDomain` compare resolved registry
+    entries.
+- **Default database.** The domain registry normalises database 0 to the
+  default database, both when registering and when resolving.
+
+**Not done (e2c).** A bare type name still ignores search_path: it takes the
+single match, else public, else the lowest OID. PG raises 42704 for a domain
+outside search_path. Error texts print the bare type name, where PG's
+getObjectDescription qualifies a type that is not visible.

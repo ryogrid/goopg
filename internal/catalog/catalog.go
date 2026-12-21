@@ -4150,6 +4150,17 @@ func (c *InMemory) DomainQualifiedName(d *Domain) string {
 	return d.Name
 }
 
+// DomainReference is how a column records d (Column.DeclaredTypeName): the
+// bare name for a domain in public — a bare name always resolves to public
+// first — else `schema.name`, so the reference keeps naming d even after a
+// same-named domain appears in another schema. M0110-0001e2b.
+func (c *InMemory) DomainReference(d *Domain) string {
+	if d.EffectiveTypeNamespace() == PublicNamespaceOID {
+		return d.Name
+	}
+	return c.DomainQualifiedName(d)
+}
+
 func (d *Domain) namespaceText() string {
 	return strconv.FormatUint(uint64(d.EffectiveTypeNamespace()), 10)
 }
@@ -4887,6 +4898,9 @@ func domainKey(dbOid, nsOID uint32, name string) string {
 // the lowest OID — goopg's stand-in for TypenameGetTypid's search_path walk
 // under the default `"$user", public` (M0110-0001e2a). Caller holds c.mu.
 func (c *InMemory) domainEntryLocked(dbOid uint32, name string) (string, *Domain) {
+	if dbOid == 0 {
+		dbOid = DefaultDBOid // as RegisterDomainInNamespace / recovery key it
+	}
 	lname := strings.ToLower(name)
 	if i := strings.LastIndexByte(lname, '.'); i > 0 {
 		nsOID, ok := c.schemaOIDLocked(lname[:i], []uint32{dbOid})
@@ -26577,6 +26591,9 @@ func (c *InMemory) RegisterDomain(name string, base Type, notNull bool, dbOid ..
 func (c *InMemory) RegisterDomainInNamespace(name string, base Type, notNull bool, nsOID uint32, dbOid ...uint32) (*Domain, error) {
 	k := strings.ToLower(name)
 	oid := resolveDBOid(dbOid)
+	if oid == 0 {
+		oid = DefaultDBOid // one key for the default database (M0110-0001e2b)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.domains[domainKey(oid, nsOID, k)]; exists {
@@ -27402,7 +27419,15 @@ func (c *InMemory) DropDomain(name string, ifExists bool, cascade bool, dbOid ..
 			if col.Dropped {
 				continue
 			}
-			if strings.ToLower(col.Type.Name) == nameKey || strings.ToLower(col.DeclaredTypeName) == nameKey {
+			// A domain column matches by identity: its DeclaredTypeName may
+			// be `schema.name`, and a bare one may name another schema's
+			// domain of the same name. M0110-0001e2b.
+			declHit := false
+			if col.DeclaredTypeName != "" {
+				_, cd := c.domainEntryLocked(oid, strings.TrimSuffix(strings.ToLower(col.DeclaredTypeName), "[]"))
+				declHit = cd == regDom
+			}
+			if (col.DeclaredTypeName == "" && strings.ToLower(col.Type.Name) == nameKey) || declHit {
 				dependentTables = append(dependentTables, tbl.Name)
 				break
 			}
@@ -27513,6 +27538,16 @@ func (c *InMemory) typeUsesDomainLocked(typeName, domainKeyLower string, dbOid u
 	// BaseType, e.g. "ddtest1[]" — see internal/parser/ddl.go's
 	// parseCreateDomain), so strip it before every registry lookup below.
 	base := strings.TrimSuffix(k, "[]")
+	for strings.HasSuffix(base, "[]") {
+		base = strings.TrimSuffix(base, "[]")
+	}
+	// Same domain under another spelling (bare vs `schema.name`): compare
+	// the resolved registry entries, not the strings. M0110-0001e2b.
+	if _, kd := c.domainEntryLocked(dbOid, base); kd != nil {
+		if _, td := c.domainEntryLocked(dbOid, domainKeyLower); td == kd {
+			return true
+		}
+	}
 	// Composite type: recurse into every field's declared type.
 	ct, ok := c.compositeTypes[compositeKey(dbOid, base)]
 	if !ok {

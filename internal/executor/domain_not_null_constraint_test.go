@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -188,12 +189,26 @@ func TestDomainPerSchemaRegistry(t *testing.T) {
 	if ee, ok := err.(*ExecError); !ok || ee.Code != "42710" {
 		t.Fatalf("duplicate in one schema: got %v, want 42710", err)
 	}
-	err = runDDL(t, ctx, `CREATE TABLE tsb (x sb.d)`)
-	if ee, ok := err.(*ExecError); !ok || ee.Code != "0A000" {
-		t.Fatalf("column of the shadowed sb.d: got %v, want 0A000", err)
+	// M0110-0001e2b: a column of the non-preferred sb.d records `sb.d` and
+	// binds that domain; its dependency is on sb.d only.
+	for _, sql := range []string{`CREATE TABLE tsb (x sb.d)`, `CREATE TABLE tsa (y sa.d)`} {
+		if err := runDDL(t, ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
 	}
-	if err := runDDL(t, ctx, `DROP DOMAIN sb.d`); err != nil {
-		t.Fatalf("DROP DOMAIN sb.d: %v", err)
+	tsb, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "tsb"})
+	if tsb == nil || tsb.Columns[0].DeclaredTypeName != "sb.d" || tsb.Columns[0].Type.Name != "text" {
+		t.Fatalf("tsb.x = %+v, want DeclaredTypeName sb.d over text", tsb.Columns[0])
+	}
+	err = runDDL(t, ctx, `DROP DOMAIN sb.d`)
+	if ee, ok := err.(*ExecError); !ok || ee.Code != "2BP01" || !strings.Contains(ee.Detail, "tsb") || strings.Contains(ee.Detail, "tsa") {
+		t.Fatalf("DROP DOMAIN sb.d with a dependent column: got %v, want 2BP01 naming tsb only", err)
+	}
+	if err := runDDL(t, ctx, `DROP DOMAIN sb.d CASCADE`); err != nil {
+		t.Fatalf("DROP DOMAIN sb.d CASCADE: %v", err)
+	}
+	if tsa, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "tsa"}); tsa == nil || len(tsa.Columns) == 0 || tsa.Columns[0].Dropped {
+		t.Fatal("DROP DOMAIN sb.d CASCADE dropped the column of sa.d")
 	}
 	if _, ok := im.LookupDomain("sa.d", ctx.CurrentDatabaseOid); !ok {
 		t.Fatal("DROP DOMAIN sb.d removed sa.d")
