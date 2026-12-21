@@ -74,6 +74,13 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 	if o.ctx == nil || o.ctx.Catalog == nil {
 		return nil, EOF
 	}
+	// ExecReindex resolves the TABLESPACE option before any object: an
+	// unknown name is 42704, and the database's own default tablespace means
+	// no move (tablespaceOid = InvalidOid). M0095-0004n4.
+	moveTo, err := o.reindexTablespace()
+	if err != nil {
+		return nil, err
+	}
 	// REINDEX DATABASE (its name is optional since PG 15) rebuilds the
 	// indexes of every user table of the current database. M0095-0004n2b.
 	if strings.EqualFold(o.stmt.ObjectType, "DATABASE") {
@@ -106,6 +113,24 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 			return nil, &ExecError{
 				Code:    "42P01",
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
+			}
+		}
+		// A TOAST relation is a system relation and cannot be moved to
+		// another tablespace (reindex_index, ReindexRelationConcurrently;
+		// even with allow_system_table_mods). The plain forms name the TOAST
+		// index, the CONCURRENTLY forms its TOAST table. M0095-0004n4.
+		if moveTo != 0 {
+			if parent, pok := im.ToastParentTable(toastOID); pok {
+				relOID := parent.ToastIndexOID()
+				if o.stmt.Concurrently {
+					relOID = parent.ToastOID()
+				}
+				relName, _ := im.ToastRelName(relOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+				if dot := indexOfDot(relName); dot >= 0 {
+					relName = relName[dot+1:]
+				}
+				return nil, &ExecError{Code: "0A000",
+					Message: fmt.Sprintf("cannot move system relation \"%s\"", relName)}
 			}
 		}
 		if o.stmt.Concurrently {
@@ -976,4 +1001,21 @@ func (o *reindexOp) reindexDatabase() error {
 		}
 	}
 	return nil
+}
+
+// reindexTablespace resolves REINDEX's TABLESPACE option as ExecReindex does
+// (indexcmds.c): an unknown tablespace is 42704, and the database's own
+// default tablespace means no move (0). M0095-0004n4.
+func (o *reindexOp) reindexTablespace() (uint32, error) {
+	if o.stmt.Tablespace == "" {
+		return 0, nil
+	}
+	oid, found := o.ctx.Catalog.LookupTablespaceOID(o.stmt.Tablespace)
+	if !found {
+		return 0, &ExecError{Code: "42704", Message: fmt.Sprintf("tablespace %q does not exist", o.stmt.Tablespace)}
+	}
+	if oid == catalog.DefaultTablespaceOID {
+		return 0, nil
+	}
+	return oid, nil
 }

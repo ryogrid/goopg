@@ -2981,11 +2981,13 @@ assert s.count(old)==1
   - Scope: ExecReindex / gram\.y: \"cannot reindex system catalogs concurrently\" \(0A000\)\.
   - Done 2026\-12\-21: the reindexOp SYSTEM case raises 0A000 "cannot reindex system catalogs concurrently" before any work, as ReindexMultipleTables does \(the transaction\-block check still comes first, as in ExecReindex\)\. Found nearby, filed: M0150\-0110 \(REINDEX option list rejects CONCURRENTLY\)\.
   Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) 55/64 → 56/64 \(test 37 passes\); regress create\_index 607→606
-- [ ] **M0095-0004n4 — REINDEX of a TOAST table or index with TABLESPACE fails \"cannot move system relation\"** \(filed 2026\-12\-20 by M0095\-0004n\)
+- [x] **M0095-0004n4 — REINDEX of a TOAST table or index with TABLESPACE fails \"cannot move system relation\"** \(filed 2026\-12\-20 by M0095\-0004n\)
   Kind: impl
   Parent: M0095-0004n
   - Proof: \.pl tests 42–49: `reindexdb \-\-tablespace … \-\-table/\-\-index pg\_toast\.…` \(and \-\-concurrently\) must exit 1 with `cannot move system relation`; goopg exits 0 \(prove 2026\-12\-20\)\.
   - Scope: indexcmds\.c ReindexTable / reindex\_index: IsSystemRelation with a tablespace change → 0A000 \"cannot move system relation \\\"%s\\\"\"\.
+  - Done 2026\-12\-21: the grammar now carries REINDEX's TABLESPACE option \(reindexOpts → ReindexStmt\.Tablespace; goldens: the 9 ReindexStmt lines gain the field\); reindexOp\.reindexTablespace resolves it as ExecReindex \(42704 unknown, database default = no move\); the pg\_toast branch raises 0A000 "cannot move system relation" naming the TOAST index \(plain\) or TOAST table \(CONCURRENTLY\)\. Design: 0095\-0004n \(0004n4\)\.
+  Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) 56/64 → 64/64; regress tablespace 108→106; TestReindexToastWithTablespaceIsRefused
 - [x] **M0095-0004n5 — reindexdb \-\-jobs: 'information\_schema\.sql\_features'::regclass fails** \(filed 2026\-12\-20 by M0095\-0004n; done 2026\-12\-20\)
   Movement: yes — tap scripts 090 tests 54, 58 pass \(closed by M0095\-0004n2a's regclassin fallback for information\_schema relations; the table list itself was right: reindexdb \-\-jobs resolves each table it will process\)
   Kind: impl

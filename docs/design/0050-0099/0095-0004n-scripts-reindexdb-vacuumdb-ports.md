@@ -243,3 +243,27 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
 - **Result:** prove of 090\_reindexdb\.pl 55/64 → 56/64 \(test 37 passes; 42–49 are 0004n4\); regress create\_index
   607 → 606\.
 - **Found nearby:** the REINDEX option\-list form `REINDEX \(CONCURRENTLY\) …` is a syntax error \(M0150\-0110\)\.
+
+## 0004n4 — REINDEX \(TABLESPACE x\) of a TOAST relation is refused \(done 2026\-12\-21\)
+
+- **PG:** ExecReindex resolves the TABLESPACE option first\. An unknown name fails 42704, and the database's own
+  default tablespace means no move\. A system relation, which includes TOAST tables and indexes, cannot be moved,
+  even with allow\_system\_table\_mods: 0A000 "cannot move system relation \\"%s\\""\. reindex\_index names the
+  index; ReindexRelationConcurrently names the heap relation\.
+- **goopg before:** the grammar parsed `TABLESPACE ColId` and dropped it\.
+- **Now:**
+  - The grammar carries the option list as reindexOpts and sets ReindexStmt\.Tablespace\. The parity\_goldens diff
+    is exactly the 9 ReindexStmt lines, each gaining the field\.
+  - reindexOp\.reindexTablespace resolves the option\.
+  - The pg\_toast branch refuses a move, naming the TOAST index for the plain forms and the TOAST table for
+    CONCURRENTLY\.
+- **Result:**
+  - prove of 090\_reindexdb\.pl 56/64 → 64/64; every M0095\-0004n child is done\.
+  - regress tablespace 108 → 106\.
+  - TestReindexToastWithTablespaceIsRefused\.
+- **Remaining \(ledger\):**
+  - REINDEX \(TABLESPACE x\) of a user table or index does not move the rebuilt index to x\. PG builds it there
+    \(reindex\_index → RelationSetNewRelfilenumber in the new tablespace\)\.
+  - The CREATE permission check on the tablespace is not done\.
+  - Catalog relations other than pg\_toast ones are not refused, because REINDEX TABLE / INDEX of a catalog is
+    not routed here \(0004n2e2 ledger\)\.

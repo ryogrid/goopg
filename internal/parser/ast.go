@@ -170,6 +170,8 @@ type ReindexStmt struct {
 	// Object type: one of "INDEX", "TABLE", "DATABASE", "SCHEMA", "SYSTEM".
 	ObjectType string
 	Name       string // qualified relation / database / schema name
+	// Tablespace is the TABLESPACE option ("" = none). M0095-0004n4.
+	Tablespace string
 }
 
 func (s *ReindexStmt) Pos() int  { return s.pos }

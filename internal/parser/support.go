@@ -4404,3 +4404,23 @@ func mergeWhenAt(v any, pos int) *MergeWhenClause {
 	}
 	return c
 }
+
+// reindexOpts carries REINDEX's parenthesised option list (VERBOSE,
+// TABLESPACE name) through the grammar. M0095-0004n4.
+type reindexOpts struct {
+	verbose    bool
+	tablespace string
+}
+
+// mergeReindexOpts folds one more option into the list; a later TABLESPACE
+// replaces an earlier one, as ExecReindex's option loop does.
+func mergeReindexOpts(a, b *reindexOpts) *reindexOpts {
+	out := *a
+	if b.verbose {
+		out.verbose = true
+	}
+	if b.tablespace != "" {
+		out.tablespace = b.tablespace
+	}
+	return &out
+}

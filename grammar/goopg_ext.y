@@ -2608,19 +2608,27 @@ vacuum_target:
    accepted. IF EXISTS is parsed and discarded, as in legacy. */
 reindex_stmt:
 		REINDEX opt_reindex_opts opt_concurrently reindex_kind opt_concurrently opt_if_exists_drop qualified_name
-			{ $$ = NewReindexStmt($<p>1, $2, $3 || $5, $4, qnText($7)) }
+			{
+				o := $2.(*reindexOpts)
+				r := NewReindexStmt($<p>1, o.verbose, $3 || $5, $4, qnText($7))
+				r.Tablespace = o.tablespace
+				$$ = r
+			}
 
+/* REINDEX ( VERBOSE | TABLESPACE name , ... ): ExecReindex's option list.
+   TABLESPACE used to be parsed and dropped; it is carried now so a move of a
+   system relation can be refused (M0095-0004n4). */
 opt_reindex_opts:
-		/* empty */                    { $$ = false }
+		/* empty */                    { $$ = &reindexOpts{} }
 	| '(' reindex_opt_list ')'         { $$ = $2 }
 
 reindex_opt_list:
 		reindex_opt                        { $$ = $1 }
-	| reindex_opt_list ',' reindex_opt     { $$ = $1 || $3 }
+	| reindex_opt_list ',' reindex_opt     { $$ = mergeReindexOpts($1.(*reindexOpts), $3.(*reindexOpts)) }
 
 reindex_opt:
-		VERBOSE            { $$ = true }
-	| TABLESPACE ColId     { $$ = false }
+		VERBOSE            { $$ = &reindexOpts{verbose: true} }
+	| TABLESPACE ColId     { $$ = &reindexOpts{tablespace: $2} }
 
 reindex_kind:
 		INDEX       { $$ = "INDEX" }

@@ -132,7 +132,8 @@
 %type <strs>	opt_prep_types prep_type_list lock_mode_words
 %type <str>	cursor_ref reindex_kind opt_cluster_using lock_mode_word opt_lock_mode
 %type <i64>	fetch_count
-%type <b>	opt_reindex_opts reindex_opt_list reindex_opt opt_verbose_kw opt_nowait
+%type <node>	opt_reindex_opts reindex_opt_list reindex_opt
+%type <b>	opt_verbose_kw opt_nowait
 %type <lrels>	lock_rel_list
 %type <lrel>	lock_rel
 %type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg fn_drop_item opt_call_named_args call_named_arg_list call_named_arg

@@ -966,15 +966,15 @@ REFRESH MATERIALIZED VIEW mv	RefreshMatViewStmt{Name=ObjectName{Schema="",Name="
 REFRESH MATERIALIZED VIEW mv WITH DATA	RefreshMatViewStmt{Name=ObjectName{Schema="",Name="mv"},Concurrently=false,WithNoData=false}
 REFRESH MATERIALIZED VIEW mv WITH NO DATA	RefreshMatViewStmt{Name=ObjectName{Schema="",Name="mv"},Concurrently=false,WithNoData=true}
 REFRESH MATERIALIZED VIEW s.mv	RefreshMatViewStmt{Name=ObjectName{Schema="s",Name="mv"},Concurrently=false,WithNoData=false}
-REINDEX (VERBOSE) TABLE t	ReindexStmt{Verbose=true,Concurrently=false,ObjectType="TABLE",Name="t"}
-REINDEX CONCURRENTLY INDEX i	ReindexStmt{Verbose=false,Concurrently=true,ObjectType="INDEX",Name="i"}
-REINDEX DATABASE d	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="DATABASE",Name="d"}
-REINDEX INDEX CONCURRENTLY i	ReindexStmt{Verbose=false,Concurrently=true,ObjectType="INDEX",Name="i"}
-REINDEX INDEX i	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="INDEX",Name="i"}
-REINDEX SCHEMA s	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="SCHEMA",Name="s"}
-REINDEX SYSTEM d	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="SYSTEM",Name="d"}
-REINDEX TABLE IF EXISTS t	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="TABLE",Name="t"}
-REINDEX TABLE t	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="TABLE",Name="t"}
+REINDEX (VERBOSE) TABLE t	ReindexStmt{Verbose=true,Concurrently=false,ObjectType="TABLE",Name="t",Tablespace=""}
+REINDEX CONCURRENTLY INDEX i	ReindexStmt{Verbose=false,Concurrently=true,ObjectType="INDEX",Name="i",Tablespace=""}
+REINDEX DATABASE d	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="DATABASE",Name="d",Tablespace=""}
+REINDEX INDEX CONCURRENTLY i	ReindexStmt{Verbose=false,Concurrently=true,ObjectType="INDEX",Name="i",Tablespace=""}
+REINDEX INDEX i	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="INDEX",Name="i",Tablespace=""}
+REINDEX SCHEMA s	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="SCHEMA",Name="s",Tablespace=""}
+REINDEX SYSTEM d	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="SYSTEM",Name="d",Tablespace=""}
+REINDEX TABLE IF EXISTS t	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="TABLE",Name="t",Tablespace=""}
+REINDEX TABLE t	ReindexStmt{Verbose=false,Concurrently=false,ObjectType="TABLE",Name="t",Tablespace=""}
 RELEASE SAVEPOINT s1	ReleaseSavepointStmt{Name="s1"}
 RELEASE s1	ReleaseSavepointStmt{Name="s1"}
 RESET ALL	ResetStmt{All=true,Name=""}
