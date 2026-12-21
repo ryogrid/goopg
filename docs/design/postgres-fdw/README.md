@@ -11,17 +11,18 @@ A Go port of `postgres/contrib/postgres_fdw` compiled into the goopg binary,
 together with as much of PostgreSQL's foreign-data-wrapper framework
 (`postgres/src/backend/foreign/`, `postgres/src/include/foreign/fdwapi.h`,
 `nodeForeignscan.c`, the FDW branches of `nodeModifyTable.c`) as the port
-needs. Seen from SQL it is an ordinary extension: the user names the library in
-`postgresql.conf`, runs `CREATE EXTENSION postgres_fdw`, and then creates
-servers, user mappings and foreign tables exactly as on PostgreSQL 18.3.
+needs. Seen from SQL, `postgres_fdw` is an ordinary extension: the user runs
+`CREATE EXTENSION postgres_fdw` and then creates servers, user mappings and
+foreign tables exactly as on PostgreSQL 18.3, with no configuration needed
+beforehand. The framework itself is core functionality, as upstream.
 
 ## Requirements (owner, 2026-12-22)
 
 | # | Requirement | Where it is met |
 |---|---|---|
-| R1 | Port `fdw` and `postgres_fdw` in Go, built into the server | 01, 05, 06 |
-| R2 | Both look like ordinary extensions to views and extension functions; dummy values are fine | 01 |
-| R3 | Enabled by naming them in `postgresql.conf`; file paths may be dummies | 01 |
+| R1 | Port the FDW framework and `postgres_fdw` in Go, built into the server | 01, 05, 06 |
+| R2 | `postgres_fdw` looks like an ordinary extension to views and extension functions, with dummy values where needed. The framework is core and *not* an extension (owner, clarified 2026-12-22) | 01 |
+| R3 | Settings in `postgresql.conf` work as upstream; whatever upstream does not require is not required here either, in particular no preload entry and no dummy values (owner, clarified 2026-12-22). A file path, where given, may be a dummy | 01 |
 | R4 | The framework only has to be complete enough to run `postgres_fdw` | 05 §1 |
 | R5 | Internals may differ from PostgreSQL if the outside behaviour is right | 05, 06 |
 | R6 | `postgres_fdw` must interoperate with a real PostgreSQL server | 03, 04, 09 |
@@ -50,8 +51,8 @@ names are the stable reference. `CONTRIB` below means
 ## Architecture in one picture
 
 ```
- postgresql.conf: shared_preload_libraries = 'postgres_fdw'
-        │ (01) module registry: library name → Go Module{Init, C symbols}
+ module registry (01): library name → Go Module{Init, C symbols}
+        │ loaded into a session on first use (or preloaded)
         ▼
  CREATE EXTENSION ─► pg_extension, 5 pg_proc rows, 1 FDW row, pg_depend 'e'
         │
@@ -96,8 +97,6 @@ cmd/goopg`; the plan-side and exec-side interfaces are separate because
 
 | Area | PostgreSQL | goopg | Reason |
 |---|---|---|---|
-| Availability | extension usable whenever its files are installed | usable when the library is named in `postgresql.conf` | R3; "named" plays the role of "installed" |
-| `fdw` extension | does not exist; the framework is core | listed as an extension with no members | R2 |
 | EvalPlanQual recheck of a foreign join | re-runs the outer path / recheck quals | not re-run; the local join subtree EXPLAIN prints under a `Foreign Scan` that is locked or updated non-directly is missing too, and the `eval_plan_qual` spec cannot pass | goopg has no plan re-execution for EPQ |
 | Partitionwise aggregate over foreign partitions | supported | not produced | goopg has no partitionwise aggregate at all |
 | GSSAPI connections | supported | refused with a clear error | the oracle build has no GSS either |

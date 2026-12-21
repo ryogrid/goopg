@@ -1,7 +1,9 @@
-# TODO-PFDW — built-in `fdw` / `postgres_fdw`
+# TODO-PFDW — built-in FDW framework and `postgres_fdw`
 
 Design: [`docs/design/postgres-fdw/`](docs/design/postgres-fdw/README.md).
 The design is followed in principle; a deviation is written into the design document in the same commit.
+
+Owner clarification 2026-12-22: the FDW framework is core, not an extension; `postgres_fdw` works without any setting upstream does not need.
 
 Marks: `[ ]` open, `[~]` in progress, `[x]` done (with commit), `[!]` blocked (with reason).
 Commits use `git commit -n` except at the phase gates (`Gn`), which run the full gates of design 09 §4.
@@ -28,14 +30,14 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 ## P2 — Extension surface (design 01)
 
 - [x] P2-1 `scripts/pgfdw-oracle.sh`: private PostgreSQL + original `postgres_fdw`
-- [ ] P2-2 Preload GUCs, module registry, availability gate, dotted names in config files, `LOAD`, `pg_get_loaded_modules()`
+- [ ] P2-2 Preload GUCs, module registry, per-session loading, dotted names in config files, `LOAD`, `pg_get_loaded_modules()`
 - [ ] P2-3 `MarkGUCPrefixReserved` equivalent and module-defined GUCs
 - [ ] P2-4 Extension registry replaces `knownExtensions`; `pg_available_extension*`, `pg_extension_update_paths`
 - [ ] P2-5 Extension membership (`pg_depend` 'e'): registry, undo, reload, view, DROP protection
 - [ ] P2-6 `CREATE EXTENSION` runs scripts; checks and messages of `extension.c`
 - [ ] P2-7 `ALTER EXTENSION` (UPDATE, SET SCHEMA, ADD/DROP); `DROP EXTENSION` (list, RESTRICT/CASCADE)
 - [ ] P2-8 Go-backed LANGUAGE C functions (scalar, SRF, OUT, defaults), `probin`/`prosrc`, reload
-- [ ] P2-9 `postgres_fdw` and `fdw` registered; `\dx`, `\dx+`, `pg_dump` equal to the oracle
+- [ ] P2-9 `postgres_fdw` registered, available without any configuration (the framework is core, no `fdw` extension); `\dx`, `\dx+`, `pg_dump` equal to the oracle
 - [ ] G2 Phase gate
 
 ## P3 — Wire client (design 03) — done, `internal/libpq/client`, commits 1c0586a12..e009c732d

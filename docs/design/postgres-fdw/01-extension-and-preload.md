@@ -27,35 +27,36 @@ type Extension struct {           // stands in for control file + scripts
     Versions  []string            // installable versions
     Updates   []UpdatePath        // {From, To, Script}
     Install   map[string]string   // version → script text (nil: legacy Go members)
-    Gated     bool                // available only when Library is configured
 }
 ```
 
 A module name is looked up by the *base name* of the configured path with an
 optional `.so` suffix removed, so `postgres_fdw`, `$libdir/postgres_fdw` and
-`/any/dummy/path/postgres_fdw.so` are all the same module (R3).
+`/any/dummy/path/postgres_fdw.so` are all the same module: there is no file, so a
+path is accepted but never needed (R3).
 
 The four existing entries of `knownExtensions`
-(`internal/executor/operators_ddl.go:426`) move into this registry with
-`Gated: false`; their behaviour does not change.
+(`internal/executor/operators_ddl.go:426`) move into this registry;
+their behaviour does not change.
 
-### Two gated extensions
+### The `postgres_fdw` extension
 
-| | `postgres_fdw` | `fdw` |
-|---|---|---|
-| default version | `1.2` | `1.0` |
-| versions | `1.0`, `1.1`, `1.2` | `1.0` |
-| comment | `foreign-data wrapper for remote PostgreSQL servers` | `foreign-data wrapper framework (built in)` |
-| relocatable / superuser / trusted | true / true / false | true / true / false |
-| members | from the upstream scripts | none |
+| Property | Value (from `postgres_fdw.control` and the scripts) |
+|---|---|
+| default version / versions | `1.2` / `1.0`, `1.1`, `1.2` |
+| comment | `foreign-data wrapper for remote PostgreSQL servers` |
+| relocatable / superuser / trusted | true / true / false |
+| members | from the upstream scripts |
 
-`fdw` has no PostgreSQL counterpart; it exists only because R2 asks for it.
-`postgres_fdw` does **not** require it: `CREATE EXTENSION postgres_fdw` alone
-must work as it does upstream (R7). `fdw` is also a registered module, with an
-empty `Init` and no symbols, so `shared_preload_libraries = 'fdw, postgres_fdw'` is
-valid. Each extension is gated by its own name.
+It is always available, as on a PostgreSQL installation that has contrib: it is
+listed in `pg_available_extensions`, and `CREATE EXTENSION postgres_fdw` works
+with an untouched `postgresql.conf` (R3).
 
-## 2. Preload GUCs and the availability gate
+The FDW *framework* is core functionality, exactly as in PostgreSQL. It is not
+an extension or a module, has no entry in any extension view, and nothing named `fdw`
+can be created or preloaded (R2).
+
+## 2. Preload GUCs and library loading
 
 Register, with boot value, context and flags from `guc_tables.c`:
 `shared_preload_libraries` (POSTMASTER), `session_preload_libraries` (SUSET),
@@ -65,33 +66,24 @@ Register, with boot value, context and flags from `guc_tables.c`:
 
 - List syntax follows `SplitDirectoriesString`; a syntax error is LOG 42601
   and the list is ignored, as in `load_libraries`.
+- All of them are optional. PostgreSQL does not need `postgres_fdw` in any preload
+  list; naming it there is allowed and only loads it earlier.
 - At server start each `shared_preload_libraries` entry is resolved. An unknown
   library is fatal: `could not access file "x": No such file or directory`
   (58P01, `dfmgr.c`).
 - `session_preload_libraries` / `local_preload_libraries` are processed at
   session start; an unknown library fails that connection. `local_` entries
-  get the `$libdir/plugins/` prefix, which the base-name rule ignores; an entry
+  get the `$libdir/plugins/` prefix. `postgres_fdw` is not installed there upstream, so
+  naming it in `local_preload_libraries` fails as it does on PostgreSQL. An entry
   with a slash outside that directory fails with `access to library "a/b" is not allowed`.
 - `LOAD 'x'` gets a grammar rule and the same resolver.
 
-**Gate.** The *configured set* is the union of the three lists as given by the
-configuration files or the command line (not per-role or per-session settings,
-which would make a catalog object work in one session and not in the next).
-It is computed at start and recomputed on reload for the two reloadable lists.
-A gated extension outside the set behaves exactly as if its files were not
-installed:
-
-- absent from `pg_available_extensions` and `pg_available_extension_versions`;
-- `CREATE EXTENSION postgres_fdw` → 0A000 `extension "postgres_fdw" is not
-  available`, HINT `The
-  extension must first be installed on the system where PostgreSQL is running.`
-- if it was created earlier and the line was then removed, the catalog rows
-  stay and any call into the library raises 58P01 `could not access file
-  "postgres_fdw": No such file or directory` (`load_external_function` strips
-  `$libdir/`, `dfmgr.c:111`; `LOAD '$libdir/x'` keeps it).
-
-So with the default configuration nothing new is visible and vanilla
-compatibility is unchanged.
+**Loading is per session**, as a library is loaded into one backend: a session
+has a set of loaded modules, initially those of `shared_preload_libraries` (plus
+its session preloads). A module is added on first use: a call of one of its C
+functions (which includes the handler on first access to a foreign table and the validator),
+`CREATE FUNCTION ... LANGUAGE C` naming it (`fmgr_c_validator`, hence also `CREATE EXTENSION`), or `LOAD`.
+Being loaded is visible only through `pg_get_loaded_modules()` and the custom GUC of §3.
 
 `pg_get_loaded_modules()` lists loaded modules (`module_name`, `version`,
 `file_name` = `postgres_fdw.so`), using `PG_MODULE_MAGIC_EXT` values.
@@ -102,16 +94,17 @@ compatibility is unchanged.
 (string, USERSET, no default, short description from `option.c`) and calls
 `MarkGUCPrefixReserved("postgres_fdw")`.
 
-- `misc.Registry` has no lock, and a reload already runs while sessions read it,
-  so no map entry may be added after start. The GUCs of *all* built-in modules are
-  therefore registered at server start and carry a `Hidden` flag (atomic) until
-  their module is configured; while hidden they behave as unknown names. The
-  prefix is reserved under the same condition. Reload only flips the flag.
+- `misc.Registry` has no lock and is read by all sessions, so no map entry may be
+  added after start. The GUCs of all built-in modules are registered at server start,
+  tagged with their module. A session that has not loaded the module sees the name as PostgreSQL does before
+  `_PG_init`: unset it is unrecognised, set it is an unchecked placeholder. Loading the module turns a placeholder's value into the
+  variable's value and makes the prefix reserved for that session.
 - Dotted names in `postgresql.conf` are dropped today
   (`internal/utils/misc/guc.go:695`). Module registration has to come before
   `ApplyConfigEntries`, so that `postgresql.conf`, then `postgresql.auto.conf`, then
   `-c` options (fatal today for a dotted name) apply in the usual order. The preload list is read from the merged
-  result afterwards. Dotted names of no known module stay placeholders.
+  result afterwards. Dotted names of no known module stay placeholders. So
+  `postgres_fdw.application_name` in `postgresql.conf` works without a preload entry, as upstream.
 - `MarkGUCPrefixReserved`: new `Registry.ReservePrefix`. Unknown names under
   the prefix raise 42602 `invalid configuration parameter name "..."` with
   DETAIL `"postgres_fdw" is a reserved prefix.` (`guc.c:1143`) at the five sites
@@ -188,8 +181,7 @@ type CFunction struct {
 
 Resolution at call time: library base name → module → symbol. Outcomes:
 
-- module registered and configured, symbol known → call it;
-- registered but not configured → 58P01 as in §2;
+- module registered, symbol known → load the module into the session if needed and call it;
 - symbol missing in a registered module → 42883 `could not find function "s" in
   file "<expanded path>/postgres_fdw.so"` (a dummy `pkglibdir` path);
 - library not known to goopg at all → today's stub behaviour is kept, because
