@@ -2894,11 +2894,12 @@ assert s.count(old)==1
   Parent: M0095-0004n
   - Proof: \.pl setup runs `SELECT indexrelid::regclass FROM pg_index WHERE indrelid = 'pg_toast.pg_toast_N'::regclass` with the name reltoastrelid::regclass printed; goopg: relation \"pg\_toast\.pg\_toast\_N\" does not exist, and the \.pl dies after 9 assertions \(prove 2026\-12\-20\)\.
   - Done: regIdentifierInput's regclass arm resolves pg\_toast\.pg\_toast\_\<parent\>\[\_index\] \(and ALTER … RENAME overrides\) through catalog LookupToastRel, now scoped to the connection's database\.
-- [ ] **M0095-0004n2 — REINDEX DATABASE / SYSTEM / CONCURRENTLY give rebuilt indexes new relfilenodes \(and OIDs\), catalog indexes and toast indexes included** \(filed 2026\-12\-20 by M0095\-0004n\)
+- [x] **M0095-0004n2 — REINDEX DATABASE / SYSTEM / CONCURRENTLY give rebuilt indexes new relfilenodes \(and OIDs\), catalog indexes and toast indexes included** \(filed 2026\-12\-20 by M0095\-0004n\)
   Kind: impl
   Parent: M0095-0004n
   - Proof: \.pl tests 12, 15, 30: the relfilenode snapshot query over pg\_class / pg\_index finds no pg\_constraint rows \(pg\_constraint\_oid\_index and pg\_constraint's toast index are not joinable\), and after REINDEX DATABASE test1x and test1's toast index keep their relfilenode; expected \"relfilenode has changed\" \(and \"OID has changed\" for CONCURRENTLY\) \(prove 2026\-12\-20\)\.
   - Scope: reindex\_index / ReindexMultipleTables \(indexcmds\.c\): RelationSetNewRelfilenumber per rebuilt index; REINDEX CONCURRENTLY swaps in new index OIDs; catalog index and toast rows visible through pg\_class \+ pg\_index joins\.
+  - Closed 2026\-12\-21: children n2a–n2e done; \.pl tests 12, 15 and 30 pass \(prove 56/64 with n3\)\.
 - [x] **M0095-0004n2a — catalog indexes and TOAST relations in pg\_index and regclass** \(filed 2026\-12\-20 by M0095\-0004n2; done 2026\-12\-20\)
   Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) 50/64 → 52/64 \(54, 58 pass; 12/15/30 now show the pg\_constraint rows and fail only on relfilenodes\); TestSystemRelNamesAndCatalogPgIndexRows
   Kind: impl
@@ -2973,11 +2974,13 @@ assert s.count(old)==1
   - Scope: the catalog TOAST indexes are seed pg\_class rows \(pg\_toast\_2606\_index\); rebuild them through the n2e1/n2e2 path \(their files exist from initdb\)\.
   - Done 2026\-12\-21: catalog\.SystemToastIndex \(seed reltoastrelid \+ pg\_toast\_<oid>\_index\); reindexSystemCatalogs rebuilds each covered catalog's TOAST index with keys \(chunk\_id, chunk\_seq\) through reindexCatalogIndex \(column list now a parameter\)\. Closes M0095\-0004n2e\. Design: 0095\-0004n \(0004n2e3\)\.
   Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) 54/64 → 55/64 \(test 15 passes\); TestReindexSystemRebuildsCatalogIndexes checks pg\_toast\_2606\_index
-- [ ] **M0095-0004n3 — REINDEX SYSTEM CONCURRENTLY is refused** \(filed 2026\-12\-20 by M0095\-0004n\)
+- [x] **M0095-0004n3 — REINDEX SYSTEM CONCURRENTLY is refused** \(filed 2026\-12\-20 by M0095\-0004n\)
   Kind: impl
   Parent: M0095-0004n
   - Proof: \.pl test 37: `reindexdb \-\-concurrently \-\-system` must fail; goopg succeeds \(prove 2026\-12\-20\)\.
   - Scope: ExecReindex / gram\.y: \"cannot reindex system catalogs concurrently\" \(0A000\)\.
+  - Done 2026\-12\-21: the reindexOp SYSTEM case raises 0A000 "cannot reindex system catalogs concurrently" before any work, as ReindexMultipleTables does \(the transaction\-block check still comes first, as in ExecReindex\)\. Found nearby, filed: M0150\-0110 \(REINDEX option list rejects CONCURRENTLY\)\.
+  Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) 55/64 → 56/64 \(test 37 passes\); regress create\_index 607→606
 - [ ] **M0095-0004n4 — REINDEX of a TOAST table or index with TABLESPACE fails \"cannot move system relation\"** \(filed 2026\-12\-20 by M0095\-0004n\)
   Kind: impl
   Parent: M0095-0004n
@@ -21313,6 +21316,12 @@ completion path.
   Origin: M0095\-0004n2d2
   - Proof: `CREATE TABLE pt\(a int\) PARTITION BY RANGE\(a\); CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM \(0\) TO \(100\); CREATE INDEX pt\_a ON pt\(a\)`, then goopg stop/start: `'pt\_a'::regclass` fails 42P01 and pg\_inherits has no pt1\_a\_idx → pt\_a edge; the leaf index pt1\_a\_idx survives \(probe 2026\-12\-21, no REINDEX involved\)\.
   - Scope: the partitioned index \(relkind 'I', no storage\) needs its pg\_class / pg\_index rows written and reloaded, and the index inheritance edge its pg\_inherits row \(StoreSingleInheritance from index\_create / AttachPartitionEnsureIndexes\)\.
+- [ ] **M0150-0110 — REINDEX option list rejects CONCURRENTLY: `REINDEX \(CONCURRENTLY\) TABLE t` is a syntax error** \(filed 2026\-12\-21 by M0095\-0004n3; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0004n3
+  - Proof: `REINDEX \(VERBOSE\) TABLE rv` works, `REINDEX \(CONCURRENTLY\) TABLE rv` and `REINDEX \(VERBOSE, CONCURRENTLY\) TABLE rv` fail 42601 at CONCURRENTLY \(probe 2026\-12\-21\); regress create\_index lines 1047, 1297, 1298 use the form\.
+  - Scope: gram\.y ReindexStmt `opt_utility_option_list` → utility\_option\_list with CONCURRENTLY / TABLESPACE / VERBOSE as generic options \(indexcmds\.c ExecReindex parses them\), mapped onto ReindexStmt\.Concurrently / Tablespace\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

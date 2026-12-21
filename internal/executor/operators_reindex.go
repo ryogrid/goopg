@@ -245,12 +245,13 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		}
 	case "SYSTEM":
 		// ReindexMultipleTables REINDEX_OBJECT_SYSTEM: every system catalog of
-		// the current database. M0095-0004n2e2. CONCURRENTLY is refused
-		// upstream (M0095-0004n3).
-		if !o.stmt.Concurrently {
-			if err := o.reindexSystemCatalogs(); err != nil {
-				return nil, err
-			}
+		// the current database. M0095-0004n2e2. CONCURRENTLY is refused first,
+		// as ReindexMultipleTables does (indexcmds.c). M0095-0004n3.
+		if o.stmt.Concurrently {
+			return nil, &ExecError{Code: "0A000", Message: "cannot reindex system catalogs concurrently"}
+		}
+		if err := o.reindexSystemCatalogs(); err != nil {
+			return nil, err
 		}
 	}
 	return nil, EOF

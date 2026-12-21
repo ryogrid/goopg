@@ -232,3 +232,14 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
   of pg\_toast\_2606\_index survives a restart\. TestReindexSystemRebuildsCatalogIndexes checks both indexes\.
 - **Remaining:** catalogs outside catalogRebuildColumns, such as pg\_rewrite's pg\_toast\_2618\_index, keep their
   files; this is in the 0004n2e2 ledger row\.
+
+## 0004n3 — REINDEX SYSTEM CONCURRENTLY is refused \(done 2026\-12\-21\)
+
+- **PG:** ReindexMultipleTables raises 0A000 "cannot reindex system catalogs concurrently" for REINDEX\_OBJECT\_SYSTEM
+  with REINDEXOPT\_CONCURRENTLY, before any database\-name check \(indexcmds\.c\)\. ExecReindex's
+  PreventInTransactionBlock runs earlier\.
+- **goopg:** the reindexOp SYSTEM case raises the same error\. It used to skip silently, so `reindexdb
+  \-\-concurrently \-\-system` exited 0\.
+- **Result:** prove of 090\_reindexdb\.pl 55/64 → 56/64 \(test 37 passes; 42–49 are 0004n4\); regress create\_index
+  607 → 606\.
+- **Found nearby:** the REINDEX option\-list form `REINDEX \(CONCURRENTLY\) …` is a syntax error \(M0150\-0110\)\.
