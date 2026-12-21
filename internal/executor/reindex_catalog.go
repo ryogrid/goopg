@@ -40,8 +40,17 @@ func (o *reindexOp) reindexSystemCatalogs() error {
 	}
 	sort.Slice(cats, func(i, j int) bool { return cats[i] < cats[j] })
 	for _, c := range cats {
+		cols := catalogRebuildColumns[c]()
 		for _, d := range catalogIndexDefs[c] {
-			if err := o.reindexCatalogIndex(c, d); err != nil {
+			if err := o.reindexCatalogIndex(c, d, cols); err != nil {
+				return err
+			}
+		}
+		// reindex_relation's REINDEX_REL_PROCESS_TOAST: the catalog's TOAST
+		// table index (chunk_id, chunk_seq) is rebuilt with it. M0095-0004n2e3.
+		if toastOID, idxOID, ok := catalog.SystemToastIndex(c); ok {
+			d := catIdxDef{oid: idxOID, keys: []catIdxKey{{0, catKeyOid}, {1, catKeyInt4}}}
+			if err := o.reindexCatalogIndex(toastOID, d, toastRelationColumns()); err != nil {
 				return err
 			}
 		}
@@ -49,12 +58,22 @@ func (o *reindexOp) reindexSystemCatalogs() error {
 	return nil
 }
 
+// toastRelationColumns is a TOAST table's row: chunk_id oid, chunk_seq int4,
+// chunk_data bytea (toasting.c create_toast_table). M0095-0004n2e3.
+func toastRelationColumns() []catalog.Column {
+	return []catalog.Column{
+		{Name: "chunk_id", Type: catalog.Type{Name: "oid"}, Ordinal: 0},
+		{Name: "chunk_seq", Type: catalog.Type{Name: "int4"}, Ordinal: 1},
+		{Name: "chunk_data", Type: catalog.Type{Name: "bytea"}, Ordinal: 2},
+	}
+}
+
 // reindexCatalogIndex rebuilds the catalog index d of catalog catOID into a
 // new relfilenode: a fresh btree (metapage, then the leaf root the first
 // insert allocates) gets the key of every live heap row, the relation's
 // pg_class row names the new file (setCatalogRelfilenode), and the old file
 // goes at commit — an abort removes the new one instead. M0095-0004n2e2.
-func (o *reindexOp) reindexCatalogIndex(catOID uint32, d catIdxDef) error {
+func (o *reindexOp) reindexCatalogIndex(catOID uint32, d catIdxDef, cols []catalog.Column) error {
 	ctx := o.ctx
 	if ctx.Pool == nil || !catalogHeapSyncAvailable(ctx) {
 		return nil
@@ -107,7 +126,7 @@ func (o *reindexOp) reindexCatalogIndex(catOID uint32, d catIdxDef) error {
 	if err := setCatalogRelfilenode(ctx, d.oid, newRel.RelOid); err != nil {
 		return err
 	}
-	if err := o.fillCatalogIndex(catOID, d, heapDB); err != nil {
+	if err := o.fillCatalogIndex(catOID, d, heapDB, cols); err != nil {
 		return err
 	}
 	if err := dropRelationStorage(ctx, oldRel, false); err != nil {
@@ -119,10 +138,9 @@ func (o *reindexOp) reindexCatalogIndex(catOID uint32, d catIdxDef) error {
 // fillCatalogIndex inserts the key of every live row of catalog catOID's
 // heap into index d, as index_build does for a catalog index (the heap scan
 // sees every committed row). M0095-0004n2e2.
-func (o *reindexOp) fillCatalogIndex(catOID uint32, d catIdxDef, heapDB uint32) error {
+func (o *reindexOp) fillCatalogIndex(catOID uint32, d catIdxDef, heapDB uint32, cols []catalog.Column) error {
 	ctx := o.ctx
 	heapRel := storage.RelFileNode{DBOid: heapDB, RelOid: catOID, Fork: storage.MainFork}
-	cols := catalogRebuildColumns[catOID]()
 	nBlocks, err := ctx.Pool.NBlocks(heapRel)
 	if err != nil {
 		return err

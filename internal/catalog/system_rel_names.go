@@ -66,3 +66,25 @@ func SystemRelOIDByName(schema, name string) (uint32, bool) {
 	oid, ok := systemRelByName[schema+"."+name]
 	return oid, ok
 }
+
+// SystemToastIndex returns the TOAST relation and TOAST index of the system
+// relation relOID from the seeded pg_class rows (reltoastrelid, and the
+// index pg_toast.pg_toast_<relOID>_index initdb creates on it). ok is false
+// for a system relation without a TOAST table. M0095-0004n2e3.
+func SystemToastIndex(relOID uint32) (toastOID, indexOID uint32, ok bool) {
+	for _, r := range seedPgClassRows {
+		if len(r) <= 13 || r[0] != strconv.FormatUint(uint64(relOID), 10) {
+			continue
+		}
+		t, err := strconv.ParseUint(r[13], 10, 32)
+		if err != nil || t == 0 {
+			return 0, 0, false
+		}
+		idx, found := SystemRelOIDByName("pg_toast", "pg_toast_"+r[0]+"_index")
+		if !found {
+			return 0, 0, false
+		}
+		return uint32(t), idx, true
+	}
+	return 0, 0, false
+}

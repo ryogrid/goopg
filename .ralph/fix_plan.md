@@ -2946,12 +2946,13 @@ assert s.count(old)==1
   - Scope: a per\-table TOAST index OID override \(like ToastIndexFileNode\) honoured by the pg\_class / pg\_index TOAST rows, regclassin / regclassout and LookupToastRel\.
   - Done 2026\-12\-21: catalog\.Table\.ToastIndexOIDOverride \(ToastIndexOID\(\) returns it\), honoured by the pg\_class / pg\_index TOAST rows, ToastRelName, LookupToastRel, ToastParentTable; InMemory\.ReassignToastIndexOID \(new OID = relfilenode, rename moves, undo\); reindexOp\.replaceToastIndex from the CONCURRENTLY table forms and pg\_toast targets\. Closes M0095\-0004n2d \(test 30 passes\)\. Design: 0095\-0004n \(0004n2d3\)\.
   Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) 53/64 → 54/64 \(test 30 passes\); regress create\_index 607 / indexing 196 unchanged; TestReindexGivesToastIndexNewRelfilenode now asserts the CONCURRENTLY OID swap
-- [ ] **M0095-0004n2e — REINDEX SYSTEM gives catalog indexes new relfilenodes** \(filed 2026\-12\-20 by M0095\-0004n2\)
+- [x] **M0095-0004n2e — REINDEX SYSTEM gives catalog indexes new relfilenodes** \(filed 2026\-12\-20 by M0095\-0004n2\)
   Kind: impl
   Parent: M0095-0004n2
   - Proof: \.pl test 15 expects pg\_constraint\_oid\_index and pg\_constraint's TOAST index \"relfilenode has changed\" and test1's unchanged after REINDEX SYSTEM; goopg's REINDEX SYSTEM does nothing and catalog relfilenodes are static seed rows \(prove 2026\-12\-20\)\.
   - Scope: ReindexMultipleTables REINDEX\_OBJECT\_SYSTEM: rebuild each catalog's indexes \(goopg's on\-disk catalog index files from initdb\) into new relfilenodes \(non\-mapped catalogs; mapped ones go through the relmapper\), reflected in pg\_class\.
   - Split 2026\-12\-21 into n2e1 \(relfilenode indirection for catalog relations\), n2e2 \(REINDEX rebuild of non\-mapped catalog indexes\), n2e3 \(the catalog TOAST index\); closes when \.pl test 15 passes\.
+  - Closed 2026\-12\-21 with n2e3: \.pl test 15 passes \(prove 55/64\)\.
 - [x] **M0095-0004n2e1 — catalog relations can live under a new relfilenode \(per\-database map, writer and mirror routing, pg\_class rendering, restart reload\)** \(filed and done 2026\-12\-21 by M0095\-0004n2e\)
   Movement: none on the tap count — infrastructure for n2e2 \(prove 090 stays 54/64\); TestCatalogRelFileNodeMap
   Kind: impl
@@ -2965,11 +2966,13 @@ assert s.count(old)==1
   - Scope: reindex\_index for a catalog index: allocate a new relfilenode, build a metapage\-only file and insert every live heap row's key \(catalogIndexDefs / buildCatalogIndexTuple; cstring name keys as sysBtreeUsesCstringKeys decides\), persist through the relation's pg\_class heap row \(an UPDATE of relfilenode — draft helper setCatalogRelfilenode kept at tmp/m0110a/sys\_catalog\_relfilenode\.go\.txt\), drop the old file at commit, mirror base/1 → base/5\. REINDEX SYSTEM processes every non\-mapped catalog; mapped ones need the relmapper \(ledger\)\.
   - Done 2026\-12\-21: reindexOp\.reindexSystemCatalogs / reindexCatalogIndex / fillCatalogIndex \(reindex\_catalog\.go\) \+ setCatalogRelfilenode \(sys\_catalog\_relfilenode\.go\) for the catalogs of catalogRebuildColumns \(pg\_constraint, pg\_inherits, pg\_statistic\(\_ext\), pg\_publication\_rel, pg\_policy, pg\_am, pg\_amop, pg\_amproc, pg\_depend\)\. Found: DefaultDBOid == PostgresDBOid == 5 \(base/1 is template1\), so no base/1→base/5 step is needed\. REINDEX TABLE/INDEX of a catalog and mapped/shared catalogs: ledger\. Design: 0095\-0004n \(0004n2e2\)\.
   Movement: none on the tap count — tap scripts 090 stays 54/64, test 15's pg\_constraint\_oid\_index line now matches PG \(only the catalog TOAST index line differs: n2e3\); TestReindexSystemRebuildsCatalogIndexes
-- [ ] **M0095-0004n2e3 — REINDEX SYSTEM gives a catalog's TOAST index a new relfilenode** \(filed 2026\-12\-21 by M0095\-0004n2e\)
+- [x] **M0095-0004n2e3 — REINDEX SYSTEM gives a catalog's TOAST index a new relfilenode** \(filed 2026\-12\-21 by M0095\-0004n2e\)
   Kind: impl
   Parent: M0095-0004n2e
   - Proof: \.pl test 15 expects `pg_constraint|pg_toast.pg_toast_<oid>_index|OID is unchanged|relfilenode has changed` after REINDEX SYSTEM \(prove 2026\-12\-20\)\.
   - Scope: the catalog TOAST indexes are seed pg\_class rows \(pg\_toast\_2606\_index\); rebuild them through the n2e1/n2e2 path \(their files exist from initdb\)\.
+  - Done 2026\-12\-21: catalog\.SystemToastIndex \(seed reltoastrelid \+ pg\_toast\_<oid>\_index\); reindexSystemCatalogs rebuilds each covered catalog's TOAST index with keys \(chunk\_id, chunk\_seq\) through reindexCatalogIndex \(column list now a parameter\)\. Closes M0095\-0004n2e\. Design: 0095\-0004n \(0004n2e3\)\.
+  Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) 54/64 → 55/64 \(test 15 passes\); TestReindexSystemRebuildsCatalogIndexes checks pg\_toast\_2606\_index
 - [ ] **M0095-0004n3 — REINDEX SYSTEM CONCURRENTLY is refused** \(filed 2026\-12\-20 by M0095\-0004n\)
   Kind: impl
   Parent: M0095-0004n

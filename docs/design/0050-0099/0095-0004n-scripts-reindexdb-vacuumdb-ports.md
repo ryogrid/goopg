@@ -216,3 +216,19 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
     rebuilt\.
   - REINDEX TABLE / INDEX of a catalog relation is not wired\.
   - The rebuilt tree keeps goopg's name\-key layout for name keys \(sysBtreeUsesCstringKeys\)\.
+
+## 0004n2e3 — REINDEX SYSTEM rebuilds each catalog's TOAST index \(done 2026\-12\-21\)
+
+- **PG:** reindex\_relation with REINDEX\_REL\_PROCESS\_TOAST rebuilds a catalog's TOAST table index together with
+  the catalog's own indexes\. 090 test 15 expects `pg_constraint|pg_toast.pg_toast_<oid>_index|…|relfilenode has
+  changed`\.
+- **goopg:** catalog\.SystemToastIndex resolves a system relation's TOAST table and index from the seeded pg\_class
+  rows \(reltoastrelid, then pg\_toast\.pg\_toast\_<oid>\_index\)\. After a catalog's indexes, reindexSystemCatalogs
+  rebuilds that TOAST index through the same reindexCatalogIndex:
+  - keys \(chunk\_id oid, chunk\_seq int4\);
+  - rows decoded with toastRelationColumns;
+  - reindexCatalogIndex and fillCatalogIndex now take the column list\.
+- **Result:** prove of 090\_reindexdb\.pl 54/64 → 55/64 \(test 15 passes; M0095\-0004n2e closes\)\. The new relfilenode
+  of pg\_toast\_2606\_index survives a restart\. TestReindexSystemRebuildsCatalogIndexes checks both indexes\.
+- **Remaining:** catalogs outside catalogRebuildColumns, such as pg\_rewrite's pg\_toast\_2618\_index, keep their
+  files; this is in the 0004n2e2 ledger row\.
