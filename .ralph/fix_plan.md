@@ -2881,13 +2881,15 @@ assert s.count(old)==1
   Parent: M0095-0004m
   - Proof: \.pl tests 44, 48 \(issues\_sql\_like\) expect `statement: CREATE DATABASE foobar6s STRATEGY \"WAL_LOG\" TEMPLATE foobar2` in the server log; goopg writes the statement inside a structured `msg=\"statement: …\"` field with `\"` escaped as `\\\"` \(prove of the upstream \.pl against goopg 2026\-12\-20\)\.
   - Scope: the log\_statement emitter: write PG's `LOG:  statement: …` line through the PG\-format server log \(Config\.ServerLog, as M0095\-0004h2 did for ERROR/STATEMENT\) instead of the structured logger\.
-- [ ] **M0095-0004n — faithful re-port of scripts/t/090\_reindexdb.pl** \(filed 2026\-12\-19 by M0095\-0004\)
+- [x] **M0095-0004n — faithful re-port of scripts/t/090\_reindexdb.pl** \(filed 2026\-12\-19 by M0095\-0004\)
   Kind: impl
   Parent: M0095-0004
   - Current port: TestPort\_Scripts090Reindexdb \(internal/testport/scripts\_port\_test.go\)\. Audit: STUB — 1 of ~36 \(reindexdb postgres, exit 0\)\.
   - Missing upstream sections: relfilenode checks after REINDEX DATABASE/SYSTEM/CONCURRENTLY; --table/--index/--schema/--system/--verbose; --tablespace on tables, toast tables and toast indexes; --concurrently forms; connection strings; --jobs cases; option conflicts\.
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
+  - Done 2026\-12\-21: faithful port TestPort\_Scripts090Reindexdb \(internal/testport/scripts\_090\_reindexdb\_test\.go\) makes all 64 assertions in \.pl order and passes 64/64; the stub in scripts\_port\_test\.go is removed; inventory row rationale names the faithful func \(status stays port\)\. Engine children n1–n5 done\.
+  Movement: yes — tap scripts 090 faithful port stub 1 → 64/64 assertions
 - [x] **M0095-0004n1 — regclassin resolves pg\_toast relation and index names** \(filed 2026\-12\-20 by M0095\-0004n; done 2026\-12\-20\)
   Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) died at setup after 9 → 64/64 reached, 50 pass \(the other 14 are n2–n5\); TestRegclassInputResolvesToastNames
   Kind: impl

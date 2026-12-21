@@ -237,35 +237,6 @@ func TestPort_Scripts070Dropuser(t *testing.T) {
 	}
 }
 
-// TestPort_Scripts090Reindexdb ports postgres/src/bin/scripts/t/090_reindexdb.pl.
-//
-// Upstream tests (representative):
-//   - REINDEX DATABASE postgres
-//   - REINDEX with TABLESPACE
-//   - REINDEX CONCURRENTLY
-//   - relfilenode tracking (verifies actual work was done)
-//
-// Skip: goopg parser does not support the REINDEX statement. Add REINDEX to
-// parser+executor (at minimum a no-op stub for DATABASE / TABLE forms) before
-// enabling. Full relfilenode tracking requires storage-layer support.
-func TestPort_Scripts090Reindexdb(t *testing.T) {
-	if _, err := exec.LookPath("reindexdb"); err != nil {
-		t.Skip("reindexdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_reindexdb090")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	res, err := c.RunClientTool("reindexdb", "postgres")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("reindexdb postgres failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
 // TestPort_Scripts100Vacuumdb ports postgres/src/bin/scripts/t/100_vacuumdb.pl.
 //
 // Upstream tests (selected):

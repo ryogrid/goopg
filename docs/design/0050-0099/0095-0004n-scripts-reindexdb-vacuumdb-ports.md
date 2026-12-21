@@ -267,3 +267,13 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
   - The CREATE permission check on the tablespace is not done\.
   - Catalog relations other than pg\_toast ones are not refused, because REINDEX TABLE / INDEX of a catalog is
     not routed here \(0004n2e2 ledger\)\.
+
+## 0004n — scripts/t/090\_reindexdb\.pl faithful port \(done 2026\-12\-21\)
+
+- TestPort\_Scripts090Reindexdb \(internal/testport/scripts\_090\_reindexdb\_test\.go\) replaces the stub that only
+  ran `reindexdb postgres`\. It transcribes the \.pl in order over the Cluster\.pm / Test::More mirror and makes
+  all 64 assertions: the relfilenode / OID comparisons, the TOAST tablespace refusals, connection strings,
+  \-\-jobs and object combinations\. It passes 64/64\.
+- The engine work it needed was 0004n1 \(regclass for pg\_toast names\), 0004n2a–e \(catalog indexes in pg\_index;
+  new relfilenodes and OIDs for REINDEX, CONCURRENTLY and SYSTEM\), 0004n3 \(SYSTEM CONCURRENTLY refused\), 0004n4
+  \(TOAST TABLESPACE refused\) and 0004n5\.
