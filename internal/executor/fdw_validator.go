@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -57,12 +58,26 @@ func builtinFDWValidatorOID(name parser.ObjectName) (uint32, bool) {
 }
 
 // callFDWValidator has a wrapper's validator check the options destined for
-// catalogOID.
+// catalogOID (OidFunctionCall2 in transformGenericOptions). The value it
+// returns is ignored: a validator complains by raising an error. A LANGUAGE c
+// validator goes through the same call as any other C function.
 func callFDWValidator(ctx *Context, validatorOID uint32, options []string, catalogOID uint32) error {
-	if validatorOID == postgresqlFDWValidatorOID {
+	switch validatorOID {
+	case 0:
+		return nil
+	case postgresqlFDWValidatorOID:
 		return postgresqlFDWValidator(options, catalogOID)
 	}
-	return nil
+	var r *catalog.Routine
+	if rs := routineRegistry(ctx); rs != nil {
+		r = rs.LookupByOID(validatorOID)
+	}
+	if r == nil {
+		return &ExecError{Code: "XX000", Message: fmt.Sprintf("cache lookup failed for function %d", validatorOID)}
+	}
+	// No options are an empty array, so a validator need not be non-strict.
+	_, err := executeStoredRoutine(r, []Datum{NewStringDatum(formatTextArray(options)), NewIntDatum(int64(catalogOID))}, ctx, 0)
+	return err
 }
 
 // postgresqlFDWValidator is postgresql_fdw_validator (foreign.c).
