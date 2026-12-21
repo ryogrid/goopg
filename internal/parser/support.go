@@ -3285,8 +3285,17 @@ func rawTypeSpan(l yyLexer, from int) string {
 // domainOp is one CREATE DOMAIN constraint clause, applied in written order.
 type domainOp func(*CreateDomainStmt)
 
-func domainNotNull(v bool) domainOp {
-	return func(d *CreateDomainStmt) { d.NotNull = v }
+// domainNullClause is one [CONSTRAINT name] NOT NULL / NULL element of a
+// CREATE DOMAIN, applied in order by applyDomainConstraints so DefineDomain's
+// nullDefined checks see them in written order (M0110-0001e).
+type domainNullClause struct {
+	notNull bool
+	name    string
+	pos     int
+}
+
+func domainNull(notNull bool, name string, pos int) domainNullClause {
+	return domainNullClause{notNull: notNull, name: name, pos: pos}
 }
 
 func domainDefault(e Expr) domainOp {
@@ -3413,9 +3422,30 @@ func domainCheckInValues(st *lexerState, openParen int) ([]string, bool) {
 
 func applyDomainConstraints(st *CreateDomainStmt, v any) {
 	ops, _ := v.([]any)
+	nullDefined := false
 	for _, o := range ops {
-		if f, ok := o.(domainOp); ok {
+		switch f := o.(type) {
+		case domainOp:
 			f(st)
+		case domainNullClause:
+			// typecmds.c DefineDomain CONSTR_NOTNULL / CONSTR_NULL: a second
+			// NULL-ness clause is "conflicting" when it flips the setting and
+			// "redundant" for a repeated NOT NULL. M0110-0001e.
+			if nullDefined && st.NullClauseError == nil {
+				switch {
+				case f.notNull && !st.NotNull, !f.notNull && st.NotNull:
+					st.NullClauseError = &DomainNullError{Code: "42601", Message: "conflicting NULL/NOT NULL constraints", Pos: f.pos}
+				case f.notNull:
+					st.NullClauseError = &DomainNullError{Code: "42P17", Message: "redundant NOT NULL constraint definition", Pos: f.pos}
+				}
+			}
+			nullDefined = true
+			st.NotNull = f.notNull
+			if f.notNull {
+				st.NotNullName = f.name
+			} else {
+				st.NotNullName = ""
+			}
 		}
 	}
 }

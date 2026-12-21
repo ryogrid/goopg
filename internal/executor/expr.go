@@ -14412,6 +14412,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// cannot reproduce, so it keeps the legacy raw double-paren wrap.
 			// DU-002 slice 96 (single comparison) / slice 363 (compound + function).
 			for _, d := range im.AllDomains() {
+				// A domain's not-null constraint deparses as `NOT NULL`
+				// (ruleutils.c pg_get_constraintdef_worker, CONSTRAINT_NOTNULL
+				// with no conrelid). M0110-0001e.
+				if d.NotNullOID != 0 && d.NotNullOID == targetOID {
+					return NewStringDatum("NOT NULL"), nil
+				}
 				for _, ck := range d.Checks {
 					if ck.OID == 0 || ck.OID != targetOID {
 						continue

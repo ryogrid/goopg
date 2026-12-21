@@ -2928,11 +2928,15 @@ domain_constraints:
 	| domain_constraints domain_constraint    { $$ = append($1, $2) }
 
 domain_constraint:
-		NOT NULL_P                { $$ = domainNotNull(true) }
-	| NULL_P                      { $$ = domainNotNull(false) }
+		NOT NULL_P                { $$ = domainNull(true, "", $<p>1) }
+	| NULL_P                      { $$ = domainNull(false, "", $<p>1) }
 	| DEFAULT a_expr              { $$ = domainDefault($2) }
 	| check_body                  { $$ = domainCheck(yylex, "", $<p>1) }
 	| CONSTRAINT ColId check_body { $$ = domainCheck(yylex, $2, $<p>3) }
+	/* gram.y DomainConstraint: CONSTRAINT name DomainConstraintElem, whose
+	   elements include NOT NULL / NULL (M0110-0001e). */
+	| CONSTRAINT ColId NOT NULL_P { $$ = domainNull(true, $2, $<p>1) }
+	| CONSTRAINT ColId NULL_P     { $$ = domainNull(false, "", $<p>1) }
 	/* COLLATE on a domain is parsed and discarded by legacy. */
 	| COLLATE qualified_name      { $$ = domainNoop() }
 

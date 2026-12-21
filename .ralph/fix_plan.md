@@ -3164,11 +3164,28 @@ prev-link fixes.
   - Scope: tablecmds\.c ATExecSetAccessMethodNoStorage / ATPrepSetAccessMethod: a heap\-handler table AM is a heap; partitioned tables only record relam\.
   - Done 2026\-12\-21: catalog\.Table\.AccessMethodOID \(explicit pg\_class\.relam, catalog\.TableRelam renders it in both pg\_class builders, restored from the physical pg\_class row's relam at restart\); CREATE TABLE … USING am captured by both parsers \(ctTail\.accessMethod / CreateTableStmt\.AccessMethod\) and resolved as get\_table\_am\_oid \(42704 missing, 42809 not TABLE; a user AM is accepted only with HANDLER heap\_tableam\_handler — it is the heap AM — else 0A000\); DefineRelation's choice: USING, else a partition takes its parent's relam, else default\_table\_access\_method \(a partitioned table stays InvalidOid\); ALTER TABLE … SET ACCESS METHOD \{name \| DEFAULT\} records relam \(ATPrepSetAccessMethod; 42601 on two subcommands\)\. pg\_dump now emits `ALTER TABLE dump\_test\.regress\_pg\_dump\_table\_am\_parent SET ACCESS METHOD regress\_table\_am;` and `SET default\_table\_access\_method = regress\_table\_am;` before child\_1; same dump after a restart\. Found nearby: M0150\-0112 \(pg\_get\_partkeydef empty in a created database\)\. Design: 0110\-0001d\.
   Movement: regress create\_am 150→90 mismatch \(HEAD worktree baseline; inventory row 145→90\), psql 232→231; TestTableAccessMethodRelam
-- [ ] **M0110-0001e — CREATE DOMAIN does not accept a named NOT NULL constraint** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
+- [x] **M0110-0001e — CREATE DOMAIN does not accept a named NOT NULL constraint** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: `CREATE DOMAIN dump_test.us_postal_code AS TEXT COLLATE "C" DEFAULT '10014' CONSTRAINT nn NOT NULL CHECK\(…\)` fails with a syntax error at NOT; the following COMMENT ON CONSTRAINT nn ON DOMAIN and the domain's users fail with it\.
   - Scope: gram\.y DomainConstraintElem `CONSTRAINT name NOT NULL`: a named contype 'n' pg\_constraint row on the domain\.
+  - Done 2026\-12\-21: a domain's NOT NULL is a pg\_constraint row \(contype 'n', domainAddNotNullConstraint\): Domain\.NotNullName / NotNullOID, named by `CONSTRAINT name NOT NULL` \(new grammar arm\) or `<domain>\_not\_null`; rendered in the pg\_constraint view, written to and reloaded from the pg\_constraint heap; pg\_get\_constraintdef gives `NOT NULL`; ALTER DOMAIN SET / DROP NOT NULL add / remove it, DROP CONSTRAINT and RENAME CONSTRAINT act on it, DROP DOMAIN deletes its row, COMMENT ON CONSTRAINT … ON DOMAIN finds it; DefineDomain's "conflicting NULL/NOT NULL constraints" \(42601\) and "redundant NOT NULL constraint definition" \(42P17\) at the clause position\. pg\_dump emits `CONSTRAINT nn NOT NULL` and `COMMENT ON CONSTRAINT nn ON DOMAIN …`; state survives a restart\. The rest of 002's us\_postal\_code regexp is filed as e1 \(COLLATE\), e2 \(schema\), e3 \(CHECK deparse\)\. Found nearby: M0150\-0113\. Design: 0110\-0001e\.
+  Movement: regress domain 384→379 mismatch \(HEAD worktree baseline\); TestDomainNotNullConstraint
+- [ ] **M0110-0001e1 — CREATE DOMAIN … COLLATE is discarded: pg\_type\.typcollation stays the base type's** \(filed 2026\-12\-21 by M0110\-0001e; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `CREATE DOMAIN dump\_test\.us\_postal\_code AS TEXT COLLATE "C" …` — pg\_dump writes `AS text CONSTRAINT nn …`; 002 expects `AS text COLLATE pg\_catalog\."C" CONSTRAINT nn NOT NULL …` \(dumpDomain prints COLLATE when typcollation differs from the base's\)\. Both parsers drop the clause \(domain\_constraint `COLLATE qualified\_name` → domainNoop\)\.
+  - Scope: typecmds\.c DefineDomain domaincoll: record the collation OID on catalog\.Domain, render it as typcollation in buildUserPGTypeRowForDomain, restore it at reload; a COLLATE on a non\-collatable base is 42804 "collations are not supported by type %s"\.
+- [ ] **M0110-0001e2 — a schema\-qualified CREATE DOMAIN lands in public: pg\_type\.typnamespace is hard\-coded** \(filed 2026\-12\-21 by M0110\-0001e; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `CREATE DOMAIN dump\_test\.dd AS int`; `SELECT typnamespace::regnamespace FROM pg\_type WHERE typname = 'dd'` is public, and pg\_dump writes `CREATE DOMAIN public\.us\_postal\_code`; 002 expects `dump\_test\.us\_postal\_code`\.
+  - Scope: buildUserPGTypeRowForDomain / buildUserPGTypeRowForDomainArray write catalog\.PublicNamespaceOID; use Domain\.NamespaceOID \(already resolved by execCreateDomain and reloaded\), and make the domain registry \(domainKey\) and name resolution schema\-aware so two schemas may hold a same\-named domain\.
+- [ ] **M0110-0001e3 — a domain CHECK deparses without the operand casts and parentheses PG prints** \(filed 2026\-12\-21 by M0110\-0001e; 002\_pg\_dump round 1\)
+  Kind: impl
+  Parent: M0110-0001
+  - Proof: `CHECK\(VALUE ~ '^\\d\{5\}$' OR VALUE ~ '^\\d\{5\}\-\\d\{4\}$'\)` dumps `CHECK \(\(VALUE ~ '^\\d\{5\}$' or VALUE ~ '^\\d\{5\}\-\\d\{4\}$'\)\)`; PG and 002 expect `CHECK \(\(\(VALUE ~ '^\\d\{5\}$'::text\) OR \(VALUE ~ '^\\d\{5\}\-\\d\{4\}$'::text\)\)\)`\.
+  - Scope: renderDomainCheckPredicate \(executor/expr\.go\): parse the stored predicate and deparse it like a table CHECK \(get\_rule\_expr: upper\-case boolean operators, parenthesise each operand, cast untyped literals to the operand type\)\.
 - [ ] **M0110-0001f — COMMENT ON COLUMN of a composite type fails "relation does not exist"** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
@@ -21354,6 +21371,12 @@ completion path.
   - > **ESCALATION 2026\-12\-21 \(S2, wrong dump output\) — OWNER PLACEMENT NEEDED.** Filed, not selected\.
   - Proof: `CREATE DATABASE r4`; in r4 `CREATE TABLE pp \(id int\) PARTITION BY LIST \(id\)` then `SELECT pg\_get\_partkeydef\('pp'::regclass\)` is '' \(postgres: `LIST \(id\)`\), `\\d pp` shows no Partition key, and pg\_dump of r4 emits `PARTITION BY ;` — the restore fails\. Routing still works \(an unmatched INSERT raises 23514\)\.
   - Scope: pg\_get\_partkeydef \(and the \\d partition\-key query\) resolves the relation without the connection's database; thread NamespaceDBOid like the pg\_class builders\. Related: M0150\-0079 \(regclass output prints the OID there\)\.
+- [ ] **M0150-0113 — a cast of NULL to a NOT NULL domain returns NULL instead of raising** \(filed 2026\-12\-21 by M0110\-0001e; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0110\-0001e
+  - Proof: `CREATE DOMAIN d1 AS text NOT NULL; SELECT NULL::d1` \(or `CAST\(NULL AS d1\)`\) returns one NULL row; PG raises 23502 "domain d1 does not allow null values" \(domain\_check\_input\)\. INSERT of NULL into a d1 column is rejected correctly\.
+  - Scope: the cast\-to\-domain path \(executor/expr\.go domain check on casts\) skips the not\-null test for a NULL input; apply it as domain\_check\_input does\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

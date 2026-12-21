@@ -2508,10 +2508,11 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 	// domain picks up its CHECKs in one pass.
 	conCols := executor.PGConstraintColumnsPG18()
 	type conRow struct {
-		oid   uint32
-		typid uint32
-		name  string
-		expr  string
+		oid     uint32
+		typid   uint32
+		name    string
+		expr    string
+		contype string
 	}
 	conRaw, err := scanOwnAndLegacyCatalogRows(mgr, cat, clog, heapDBOid, 2606, "pg_constraint",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
@@ -2525,18 +2526,24 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 				return nil, false, errSkipBuiltinRow
 			}
 			return conRow{
-				oid:   uint32(decoded[0].Int),
-				typid: typid,
-				name:  decoded[1].StringValue(),
-				expr:  decoded[27].StringValue(),
+				oid:     uint32(decoded[0].Int),
+				typid:   typid,
+				name:    decoded[1].StringValue(),
+				expr:    decoded[27].StringValue(),
+				contype: decoded[3].StringValue(),
 			}, committedOnly, nil
 		})
 	if err != nil {
 		return err
 	}
 	checksByDomain := make(map[uint32][]catalog.DomainCheck)
+	notNullByDomain := make(map[uint32]conRow) // contype 'n', M0110-0001e
 	for _, raw := range conRaw {
 		c := raw.(conRow)
+		if c.contype == "n" {
+			notNullByDomain[c.typid] = c
+			continue
+		}
 		checksByDomain[c.typid] = append(checksByDomain[c.typid], catalog.DomainCheck{
 			Name:     c.name,
 			Expr:     c.expr,
@@ -2587,6 +2594,9 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 			NotNull: d[24].BoolValue(), // typnotnull
 			Owner:   uint32(d[3].Int),  // typowner
 			Checks:  checksByDomain[oid],
+		}
+		if nn, ok := notNullByDomain[oid]; ok && dom.NotNull {
+			dom.NotNullName, dom.NotNullOID = nn.name, nn.oid
 		}
 		if bin := d[29].StringValue(); bin != "" { // typdefaultbin
 			if expr, perr := parser.ParseExpr(bin); perr == nil {

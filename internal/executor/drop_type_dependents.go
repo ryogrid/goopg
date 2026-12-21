@@ -544,6 +544,9 @@ func (o *ddlOp) dropDomainObject(cat *catalog.InMemory, d *catalog.Domain) {
 		for _, chk := range d.Checks {
 			deleteConstraintRowByOID(o.ctx, chk.OID, o.ctx.Tx.XID)
 		}
+		if d.NotNullOID != 0 {
+			deleteConstraintRowByOID(o.ctx, d.NotNullOID, o.ctx.Tx.XID) // M0110-0001e
+		}
 		mirrorTypeCatalogFiles(o.ctx)
 		mirrorConstraintCatalogFiles(o.ctx)
 	}

@@ -391,9 +391,6 @@ const (
 	// support lands) user tables list this as their relowner.
 	bootstrapSuperuserOID int64 = 10
 
-	// pgHeapAccessMethodOID is pg_am.oid for the heap table AM.
-	pgHeapAccessMethodOID int64 = 2
-
 	// pgBTreeAccessMethodOID is pg_am.oid for the btree index AM.
 	pgBTreeAccessMethodOID int64 = 403
 

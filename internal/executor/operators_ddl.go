@@ -27823,6 +27823,9 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 				break
 			}
 		}
+		if constrOID == 0 && dom.NotNullOID != 0 && strings.EqualFold(dom.NotNullName, s.SubName) {
+			constrOID = dom.NotNullOID // the not-null constraint, M0110-0001e
+		}
 		if constrOID == 0 {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("constraint %q for domain %s does not exist", s.SubName, dom.Name)}
@@ -29649,6 +29652,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if err := checkTypeUsage(o.ctx, s.BaseType); err != nil {
 		return err
 	}
+	if e := s.NullClauseError; e != nil { // M0110-0001e
+		return &ExecError{Code: e.Code, Pos: e.Pos, Message: e.Message}
+	}
 	cat, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
@@ -29661,6 +29667,11 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// "Creator becomes owner" convention, mirroring execCreateType's range
 	// branch. M0122-0005 (domain follow-up).
 	d.Owner = o.currentDDLOwnerOID()
+	// NOT NULL is a pg_constraint row (contype 'n') named by CONSTRAINT or
+	// `<domain>_not_null` (domainAddNotNullConstraint). M0110-0001e.
+	if s.NotNull {
+		cat.AddDomainNotNull(d, s.NotNullName)
+	}
 	// Resolve the domain's schema to a namespace OID so pg_type typnamespace
 	// is recorded faithfully (mirrors execCreateAggregate's
 	// schema-with-public-fallback resolution). M0119-0006 (deferral ledger
@@ -29720,6 +29731,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 			if writeDomainCheckConstraintRow(o.ctx, d, chk) == nil {
 				wrote = true
 			}
+		}
+		if d.NotNullOID != 0 && writeDomainNotNullConstraintRow(o.ctx, d) == nil {
+			wrote = true
 		}
 		if wrote {
 			mirrorConstraintCatalogFiles(o.ctx)
@@ -29823,12 +29837,17 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 	case "dropconstraint":
 		// Capture the constraint's OID before the registry drop (B2.1b).
 		var dropConOID uint32
+		droppedNotNull := false
 		if dd, ok := cat.LookupDomain(s.Name, dbOid); ok {
 			for _, c := range dd.Checks {
 				if c.Name == s.ConstraintName {
 					dropConOID = c.OID
 					break
 				}
+			}
+			if dropConOID == 0 && dd.NotNullOID != 0 && dd.NotNullName == s.ConstraintName {
+				dropConOID = dd.NotNullOID // M0110-0001e
+				droppedNotNull = true
 			}
 		}
 		if err := cat.DropDomainConstraint(s.Name, s.ConstraintName, s.IfExists, dbOid); err != nil {
@@ -29837,6 +29856,10 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		if dropConOID != 0 && catalogHeapSyncAvailable(o.ctx) && o.ctx.MaterializeWriterXID() == nil {
 			deleteConstraintRowByOID(o.ctx, dropConOID, o.ctx.Tx.XID)
 			mirrorConstraintCatalogFiles(o.ctx)
+		}
+		if droppedNotNull {
+			// typnotnull lives on the pg_type row. M0110-0001e.
+			o.resyncDomainHeapAfterAlter(cat, s.Name, dbOid)
 		}
 		return nil
 	case "setdefault":
@@ -29856,16 +29879,20 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		// scan existing table columns of this domain type for already-present
 		// NULL values (validateDomainNotNullConstraint's cross-table walk);
 		// see SetDomainNotNull's doc comment. M0122-0005 domain follow-up.
+		oldNN := o.domainNotNullOID(cat, s.Name, dbOid)
 		if !cat.SetDomainNotNull(s.Name, true, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
 		o.resyncDomainHeapAfterAlter(cat, s.Name, dbOid)
+		o.syncDomainNotNullRow(cat, s.Name, oldNN, dbOid)
 		return nil
 	case "dropnotnull":
+		oldNN := o.domainNotNullOID(cat, s.Name, dbOid)
 		if !cat.SetDomainNotNull(s.Name, false, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
 		o.resyncDomainHeapAfterAlter(cat, s.Name, dbOid)
+		o.syncDomainNotNullRow(cat, s.Name, oldNN, dbOid)
 		return nil
 	}
 	return nil
@@ -29979,6 +30006,16 @@ func (o *ddlOp) resyncDomainConstraintRow(cat *catalog.InMemory, domainName, con
 	}
 	d, ok := cat.LookupDomain(domainName, dbOid)
 	if !ok {
+		return
+	}
+	if d.NotNullOID != 0 && d.NotNullName == constraintName { // M0110-0001e
+		if o.ctx.MaterializeWriterXID() != nil {
+			return
+		}
+		deleteConstraintRowByOID(o.ctx, d.NotNullOID, o.ctx.Tx.XID)
+		if writeDomainNotNullConstraintRow(o.ctx, d) == nil {
+			mirrorConstraintCatalogFiles(o.ctx)
+		}
 		return
 	}
 	for _, chk := range d.Checks {
@@ -31980,4 +32017,32 @@ func (o *ddlOp) validatePartitionedIndex(im *catalog.InMemory, idx *catalog.Inde
 		idx = parent
 	}
 	return nil
+}
+
+// domainNotNullOID is the domain's current not-null constraint OID (0 when
+// none or no such domain). M0110-0001e.
+func (o *ddlOp) domainNotNullOID(cat *catalog.InMemory, name string, dbOid uint32) uint32 {
+	if d, ok := cat.LookupDomain(name, dbOid); ok {
+		return d.NotNullOID
+	}
+	return 0
+}
+
+// syncDomainNotNullRow journals an ALTER DOMAIN SET/DROP NOT NULL on the
+// domain's not-null pg_constraint row: the old row (oldOID) is deleted when
+// the constraint went away, a new one is written when it appeared.
+// M0110-0001e.
+func (o *ddlOp) syncDomainNotNullRow(cat *catalog.InMemory, name string, oldOID, dbOid uint32) {
+	d, ok := cat.LookupDomain(name, dbOid)
+	if !ok || d.NotNullOID == oldOID || !catalogHeapSyncAvailable(o.ctx) {
+		return
+	}
+	if o.ctx.MaterializeWriterXID() != nil {
+		return
+	}
+	if oldOID != 0 {
+		deleteConstraintRowByOID(o.ctx, oldOID, o.ctx.Tx.XID)
+	}
+	_ = writeDomainNotNullConstraintRow(o.ctx, d)
+	mirrorConstraintCatalogFiles(o.ctx)
 }

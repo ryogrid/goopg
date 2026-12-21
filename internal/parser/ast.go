@@ -4334,6 +4334,21 @@ type CreateDomainStmt struct {
 	// former single CheckExpr/CheckName/CheckInValues fields. DU-002 slice 385
 	// (multi-CHECK; single-CHECK was slices 96/97).
 	Checks []DomainCheckClause
+
+	// NotNullName is the explicit `CONSTRAINT name NOT NULL` name ("" for a
+	// bare NOT NULL: the executor generates `<domain>_not_null`). M0110-0001e.
+	NotNullName string
+	// NullClauseError is DefineDomain's conflicting / redundant NULL-ness
+	// clause error, raised by the executor (nil when the clauses agree).
+	NullClauseError *DomainNullError
+}
+
+// DomainNullError is a CREATE DOMAIN NULL / NOT NULL clause conflict:
+// SQLSTATE, message and the offending clause's byte offset. M0110-0001e.
+type DomainNullError struct {
+	Code    string
+	Message string
+	Pos     int
 }
 
 func (s *CreateDomainStmt) Pos() int  { return s.pos }

@@ -4094,6 +4094,12 @@ type Domain struct {
 	StorageOID     uint32
 	StorageTypType byte
 	NotNull        bool
+	// NotNullName / NotNullOID are the domain's not-null constraint — PG 17+
+	// records `NOT NULL` on a domain as a pg_constraint row (contype 'n',
+	// domainAddNotNullConstraint) named `CONSTRAINT name NOT NULL` or the
+	// generated `<domain>_not_null`. Set exactly when NotNull is. M0110-0001e.
+	NotNullName string
+	NotNullOID  uint32
 	Default    parser.Expr // DEFAULT expression AST, nil when no DEFAULT. DU-002 slice 92.
 	// Checks holds every CHECK constraint on the domain, each a separate
 	// pg_constraint row (contype='c'). A domain may declare several CHECKs, so
@@ -8648,6 +8654,27 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 			row[25] = "t"                      // conenforced: always true in v0
 			out = append(out, row)
 		}
+	}
+	// A domain's not-null constraint (contype 'n', contypid = domain, no
+	// conbin) — pg_dump 17+ getDomainConstraints reads contype IN ('c','n').
+	// M0110-0001e.
+	for _, d := range c.domains {
+		if d.NotNullOID == 0 {
+			continue
+		}
+		row := make([]string, 26)
+		row[0] = fmt.Sprintf("%d", d.NotNullOID)
+		row[1] = d.NotNullName
+		row[2] = "2200"
+		row[3] = "n"
+		row[4], row[5], row[6] = "f", "f", "t"
+		row[7] = "0"
+		row[8] = fmt.Sprintf("%d", d.OID)
+		row[9], row[10], row[11] = "0", "0", "0"
+		row[12], row[13], row[14] = " ", " ", " "
+		row[15], row[16], row[17], row[18] = "t", "0", "f", "f"
+		row[25] = "t"
+		out = append(out, row)
 	}
 	// Emit UNIQUE, PRIMARY KEY, and EXCLUDE constraints from constraint-backed indexes.
 	for _, idx := range c.ns(dbOid).indexes {
@@ -26619,6 +26646,12 @@ func (c *InMemory) DropDomainConstraint(domainName, constrName string, ifExists 
 			return nil
 		}
 	}
+	// The not-null constraint drops like any other (AlterDomainDropConstraint
+	// clears typnotnull for a contype 'n' row). M0110-0001e.
+	if d.NotNullOID != 0 && d.NotNullName == constrName {
+		d.NotNull, d.NotNullName, d.NotNullOID = false, "", 0
+		return nil
+	}
 	if ifExists {
 		return nil
 	}
@@ -26741,7 +26774,8 @@ func (c *InMemory) RenameDomainConstraint(domainName, oldName, newName string, d
 			break
 		}
 	}
-	if idx == -1 {
+	isNotNull := idx == -1 && d.NotNullOID != 0 && d.NotNullName == oldName // M0110-0001e
+	if idx == -1 && !isNotNull {
 		return fmt.Errorf("constraint %q for domain %s does not exist", oldName, d.Name)
 	}
 	if oldName != newName {
@@ -26750,6 +26784,13 @@ func (c *InMemory) RenameDomainConstraint(domainName, oldName, newName string, d
 				return fmt.Errorf("constraint %q for domain %s already exists", newName, d.Name)
 			}
 		}
+		if d.NotNullOID != 0 && d.NotNullName == newName {
+			return fmt.Errorf("constraint %q for domain %s already exists", newName, d.Name)
+		}
+	}
+	if isNotNull {
+		d.NotNullName = newName
+		return nil
 	}
 	d.Checks[idx].Name = newName
 	return nil
@@ -26796,6 +26837,9 @@ func (c *InMemory) SetDomainDefault(name string, expr parser.Expr, dbOid ...uint
 // Constraint's cross-table walk) — the same simplification goopg's
 // ALTER TABLE ... SET NOT NULL already makes for plain columns. M0122-0005
 // domain follow-up (SET/DROP NOT NULL).
+//
+// SET NOT NULL on a domain without one adds the generated-name not-null
+// constraint; DROP NOT NULL removes it (AlterDomainNotNull). M0110-0001e.
 func (c *InMemory) SetDomainNotNull(name string, notNull bool, dbOid ...uint32) bool {
 	k := domainKey(resolveDBOid(dbOid), name)
 	c.mu.Lock()
@@ -26805,7 +26849,40 @@ func (c *InMemory) SetDomainNotNull(name string, notNull bool, dbOid ...uint32) 
 		return false
 	}
 	d.NotNull = notNull
+	if notNull && d.NotNullOID == 0 {
+		c.addDomainNotNullLocked(d, "")
+	} else if !notNull {
+		d.NotNullName, d.NotNullOID = "", 0
+	}
 	return true
+}
+
+// AddDomainNotNull records the domain's not-null constraint
+// (domainAddNotNullConstraint): name is the explicit `CONSTRAINT name NOT
+// NULL` name, or "" for ChooseConstraintName's `<domain>_not_null` (with a
+// numeric suffix when one of the domain's CHECKs already holds it). Sets
+// NotNull. M0110-0001e.
+func (c *InMemory) AddDomainNotNull(d *Domain, name string) {
+	if d == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.addDomainNotNullLocked(d, name)
+}
+
+func (c *InMemory) addDomainNotNullLocked(d *Domain, name string) {
+	if name == "" {
+		base := d.Name + "_not_null"
+		name = base
+		for n := 1; c.domainCheckNameTaken(d, name); n++ {
+			name = fmt.Sprintf("%s%d", base, n)
+		}
+	}
+	d.NotNull = true
+	d.NotNullName = name
+	d.NotNullOID = c.nextOID
+	c.nextOID++
 }
 
 // TablesWithColumnOfType returns all non-virtual tables that have at least one
