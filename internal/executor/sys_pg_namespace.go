@@ -9,6 +9,7 @@ package executor
 // (catalog.SchemaHeapTID, doc 02a §3.3/§6).
 
 import (
+	"encoding/binary"
 	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -122,6 +123,9 @@ func syncSchemaToCatalogHeap(ctx *Context, im *catalog.InMemory, name string, oi
 // with newName/owner and the TID cache re-keyed.
 func updateSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, oldName, newName string, oid, owner uint32) error {
 	tid, ok := im.SchemaHeapTID(oldName, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if !ok && oid < catalog.FirstUserOID {
+		tid, ok = schemaHeapTIDByScan(ctx, oid)
+	}
 	if !ok {
 		// Pre-conversion data dir (no heap row known): fall back to a fresh
 		// INSERT so the heap converges on the new state.
@@ -145,6 +149,11 @@ func updateSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, oldName, new
 // dir) is a no-op — there is no row to delete.
 func deleteSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, name string) error {
 	tid, ok := im.SchemaHeapTID(name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if !ok {
+		if oid := im.SchemaOID(name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); oid != 0 && oid < catalog.FirstUserOID {
+			tid, ok = schemaHeapTIDByScan(ctx, oid)
+		}
+	}
 	if !ok {
 		return nil
 	}
@@ -185,4 +194,51 @@ func deleteSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, name string)
 	}
 	im.DeleteSchemaHeapTID(name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	return mirrorSchemaCatalogFiles(ctx)
+}
+// schemaHeapTIDByScan finds the live row of namespace oid in the connection's
+// pg_namespace heap. The bootstrap rows (pg_catalog, pg_toast, public,
+// information_schema) reach a database with its template's catalog, so no
+// CREATE SCHEMA ever recorded their TIDs; without this, DROP SCHEMA public
+// deleted nothing (the schema came back at restart) and ALTER SCHEMA public
+// inserted a second row for OID 2200 instead of updating the first.
+// M0110-0001a.
+func schemaHeapTIDByScan(ctx *Context, oid uint32) (catalog.SchemaHeapTID, bool) {
+	if ctx.Pool == nil {
+		return catalog.SchemaHeapTID{}, false
+	}
+	rel := pgNamespaceRel(ctx)
+	nBlocks, err := ctx.Pool.NBlocks(rel)
+	if err != nil {
+		return catalog.SchemaHeapTID{}, false
+	}
+	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
+		if err != nil {
+			continue
+		}
+		slot.Lock()
+		page := slot.Page()
+		count, err := storage.PageLinePointerCount(page)
+		found := uint16(0)
+		if err == nil {
+			for lineNo := uint16(1); lineNo <= uint16(count); lineNo++ {
+				ht, err := storage.PageGetHeapTuple(page, lineNo)
+				if err != nil || !catalogTupleLive(ctx, ht.Header) || len(ht.Data) < 4 {
+					continue
+				}
+				// oid is pg_namespace's first attribute: a fixed int4 at
+				// the start of the data area.
+				if binary.LittleEndian.Uint32(ht.Data[:4]) == oid {
+					found = lineNo
+					break
+				}
+			}
+		}
+		slot.Unlock()
+		ctx.Pool.Unpin(slot)
+		if found != 0 {
+			return catalog.SchemaHeapTID{Block: uint32(blk), Offset: found}, true
+		}
+	}
+	return catalog.SchemaHeapTID{}, false
 }

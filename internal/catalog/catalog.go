@@ -3033,16 +3033,24 @@ type tableNamespace struct {
 	schemas        map[string]uint32
 	schemaOwners   map[string]uint32
 	schemaHeapTIDs map[string]SchemaHeapTID
+	// hiddenBootstrap holds the bootstrap schema names (InMemory.schemas)
+	// this database no longer has under that name: DROP SCHEMA public, or
+	// ALTER SCHEMA public RENAME (the new name is then in schemas with the
+	// bootstrap OID). PostgreSQL copies the bootstrap pg_namespace rows into
+	// every database, so these changes are local to one database; the
+	// shared set itself is never edited. M0110-0001a.
+	hiddenBootstrap map[string]bool
 }
 
 func newTableNamespace() *tableNamespace {
 	return &tableNamespace{
-		tables:         make(map[string]*Table),
-		indexes:        make(map[string]*Index),
-		byTable:        make(map[uint32]map[string]*Index),
-		schemas:        make(map[string]uint32),
-		schemaOwners:   make(map[string]uint32),
-		schemaHeapTIDs: make(map[string]SchemaHeapTID),
+		tables:          make(map[string]*Table),
+		indexes:         make(map[string]*Index),
+		byTable:         make(map[uint32]map[string]*Index),
+		schemas:         make(map[string]uint32),
+		schemaOwners:    make(map[string]uint32),
+		schemaHeapTIDs:  make(map[string]SchemaHeapTID),
+		hiddenBootstrap: make(map[string]bool),
 	}
 }
 
@@ -6254,6 +6262,7 @@ func (c *InMemory) DropDatabase(name string) error {
 			n.schemas = make(map[string]uint32)
 			n.schemaOwners = make(map[string]uint32)
 			n.schemaHeapTIDs = make(map[string]SchemaHeapTID)
+			n.hiddenBootstrap = make(map[string]bool)
 		}
 		// Its routines too (pg_proc is per-database): LookupByOID and List
 		// span every database, so a dropped database's functions would
@@ -14441,18 +14450,33 @@ func (c *InMemory) SchemaOID(name string, dbOid ...uint32) uint32 {
 // dbOid, of every database (the default database first, then the others in
 // oid order, so the answer is deterministic). Must be called with c.mu held.
 func (c *InMemory) schemaOIDLocked(lc string, dbOid []uint32) (uint32, bool) {
+	if len(dbOid) > 0 {
+		db := NamespaceDBOid(dbOid[0])
+		if oid, ok := c.bootstrapSchemaLocked(lc, db); ok {
+			return oid, true
+		}
+		oid, ok := c.ns(db).schemas[lc]
+		return oid, ok
+	}
 	if oid, ok := c.schemas[lc]; ok {
 		return oid, true
-	}
-	if len(dbOid) > 0 {
-		oid, ok := c.ns(NamespaceDBOid(dbOid[0])).schemas[lc]
-		return oid, ok
 	}
 	n, ok := c.schemaDatabaseLocked(lc)
 	if !ok {
 		return 0, false
 	}
 	return c.ns(n).schemas[lc], true
+}
+
+// bootstrapSchemaLocked resolves lc among the bootstrap schemas database db
+// (a namespace oid) still has under that name — one dropped or renamed there
+// is not (M0110-0001a). Must be called with c.mu held.
+func (c *InMemory) bootstrapSchemaLocked(lc string, db uint32) (uint32, bool) {
+	oid, ok := c.schemas[lc]
+	if !ok || c.ns(db).hiddenBootstrap[lc] {
+		return 0, false
+	}
+	return oid, true
 }
 
 // schemaDatabaseLocked returns the namespace oid of the database holding the
@@ -14800,10 +14824,13 @@ func (c *InMemory) RegisterSchema(name string, dbOid ...uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	lc := strings.ToLower(name)
-	if _, ok := c.schemas[lc]; ok {
+	db := schemaDBOid(dbOid)
+	if _, ok := c.bootstrapSchemaLocked(lc, db); ok {
 		return
 	}
-	n := c.getOrCreateNS(schemaDBOid(dbOid))
+	// A bootstrap name dropped in this database (CREATE SCHEMA public after
+	// DROP SCHEMA public) is a new schema with a new OID, as in PostgreSQL.
+	n := c.getOrCreateNS(db)
 	if _, ok := n.schemas[lc]; !ok {
 		// allocOIDLocked (use, then advance): the old pre-increment left
 		// nextOID naming the schema's own OID, so the next object — e.g. the
@@ -14854,7 +14881,7 @@ func (c *InMemory) UserSchemasInDB(dbOid uint32) map[string]uint32 {
 
 // UnregisterSchema removes a schema from dbOid's database (DefaultDBOid when
 // omitted). Called from DROP SCHEMA. A bootstrap schema (DROP SCHEMA public)
-// is removed from the shared set, as before — see the M0119-0006 ledger row.
+// is hidden in that database only; the other databases keep it (M0110-0001a).
 func (c *InMemory) UnregisterSchema(name string, dbOid ...uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -14868,7 +14895,39 @@ func (c *InMemory) unregisterSchemaLocked(lc string, db uint32) {
 		delete(n.schemaOwners, lc)
 		return
 	}
-	delete(c.schemas, lc)
+	if _, ok := c.schemas[lc]; ok {
+		n = c.getOrCreateNS(db)
+		n.hiddenBootstrap[lc] = true
+		delete(n.schemaOwners, lc)
+	}
+}
+
+// HideBootstrapSchemaDuringRecovery records that dbOid's database no longer
+// has the bootstrap schema name (its pg_namespace heap lacks the row): the
+// restart reload of a DROP SCHEMA public. M0110-0001a.
+func (c *InMemory) HideBootstrapSchemaDuringRecovery(name string, dbOid uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lc := strings.ToLower(name)
+	if _, ok := c.schemas[lc]; !ok {
+		return
+	}
+	n := c.getOrCreateNS(NamespaceDBOid(dbOid))
+	n.hiddenBootstrap[lc] = true
+	delete(n.schemaOwners, lc)
+}
+
+// BootstrapSchemas returns the bootstrap schemas every database starts with
+// (lowercase name -> OID). The restart reload compares a database's
+// pg_namespace heap with it. M0110-0001a.
+func (c *InMemory) BootstrapSchemas() map[string]uint32 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(map[string]uint32, len(c.schemas))
+	for name, oid := range c.schemas {
+		out[name] = oid
+	}
+	return out
 }
 
 // SchemaOwnerOID returns the owning role OID recorded for the given schema
@@ -14885,7 +14944,12 @@ func (c *InMemory) SchemaOwnerOID(name string, dbOid ...uint32) uint32 {
 		return oid
 	}
 	if lc == "public" {
-		return pgDatabaseOwnerRoleOID // pg_namespace.dat: public is owned by pg_database_owner
+		// pg_namespace.dat: the bootstrap public is owned by
+		// pg_database_owner; a public re-created after DROP SCHEMA public is
+		// an ordinary schema (M0110-0001a).
+		if oid, ok := c.schemaOIDLocked(lc, dbOid); !ok || oid == publicSchemaOID {
+			return pgDatabaseOwnerRoleOID
+		}
 	}
 	return 10
 }
@@ -14962,12 +15026,22 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 	if oid, ok := n.schemas[lcOld]; ok {
 		delete(n.schemas, lcOld)
 		n.schemas[lcNew] = oid
-	} else if oid, ok := c.schemas[lcOld]; ok {
-		// A bootstrap schema (ALTER SCHEMA public RENAME) is renamed in the
-		// shared set — see the M0119-0006 ledger row.
-		delete(c.schemas, lcOld)
-		c.schemas[lcNew] = oid
+	} else if oid, ok := c.bootstrapSchemaLocked(lcOld, db); ok {
+		// A bootstrap schema (ALTER SCHEMA public RENAME) is renamed in this
+		// database only: the old name is hidden here and the new one carries
+		// the bootstrap OID as this database's own (M0110-0001a).
 		n = c.getOrCreateNS(db)
+		n.hiddenBootstrap[lcOld] = true
+		n.schemas[lcNew] = oid
+		if _, ok := n.schemaOwners[lcOld]; !ok {
+			// The bootstrap owner default is keyed by the old name
+			// (SchemaOwnerOID); the row keeps its owner under the new one.
+			owner := uint32(10)
+			if lcOld == "public" {
+				owner = pgDatabaseOwnerRoleOID
+			}
+			n.schemaOwners[lcNew] = owner
+		}
 	} else {
 		return nil, fmt.Errorf("schema %q does not exist", old)
 	}
@@ -15049,10 +15123,17 @@ func (c *InMemory) RegisterSchemaDuringRecovery(name string, oid uint32, dbOid .
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	lc := strings.ToLower(name)
-	if _, ok := c.schemas[lc]; ok {
-		c.schemas[lc] = oid
+	n := c.getOrCreateNS(schemaDBOid(dbOid))
+	if boot, ok := c.schemas[lc]; ok && boot == oid {
+		delete(n.hiddenBootstrap, lc)
 	} else {
-		c.getOrCreateNS(schemaDBOid(dbOid)).schemas[lc] = oid
+		// A re-created bootstrap name (DROP then CREATE SCHEMA public) is this
+		// database's own schema; the shared bootstrap entry stays untouched
+		// for the other databases (M0110-0001a).
+		if ok {
+			n.hiddenBootstrap[lc] = true
+		}
+		n.schemas[lc] = oid
 	}
 	if oid >= c.nextOID {
 		c.nextOID = oid + 1
@@ -17961,12 +18042,16 @@ func (c *InMemory) allSchemasLocked(dbOid uint32) []struct {
 	name string
 	oid  uint32
 } {
-	user := c.ns(NamespaceDBOid(dbOid)).schemas
+	dbNS := c.ns(NamespaceDBOid(dbOid))
+	user := dbNS.schemas
 	out := make([]struct {
 		name string
 		oid  uint32
 	}, 0, len(c.schemas)+len(user)+len(c.tempNamespaces))
 	for name, oid := range c.schemas {
+		if dbNS.hiddenBootstrap[name] {
+			continue // dropped or renamed in this database (M0110-0001a)
+		}
 		out = append(out, struct {
 			name string
 			oid  uint32

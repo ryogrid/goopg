@@ -2311,6 +2311,14 @@ heuristic stays live.)
   - Filed 2026\-12\-20\. The port sends each workload batch with `psql \-c`, one multi\-statement Query message; since M0095\-0004i5a goopg applies PreventInTransactionBlock to VACUUM in that implicit block, as PG does\. Upstream 001\_basic\.pl uses safe\_psql, which feeds the SQL on psql's stdin so each statement is its own message\.
   - 2026\-12\-20 \(done\): the workload now goes on psql's stdin with ON\_ERROR\_STOP=1, as safe\_psql does; 2 of 2 runs pass\. No engine change: PG refuses the `\-c` form too\.
   Movement: none — test\-only \(port used `psql \-c` where upstream uses safe\_psql\)
+- [ ] testport/TestPort\_PgAmcheck002Nonesuch — bt\_index\_check reports "high key invariant violated for index \"pg\_class\_oid\_index\"" in database postgres \(AI\-20261221\-001705\-001; repro: `go test \-v \-run '^TestPort\_PgAmcheck002Nonesuch$' \./internal/testport/`\)
+  Kind: impl
+  Parent: none
+  - Filed 2026\-12\-21 from nightly 20261221\-001705 \(sha ef03a8cb8\)\. Four sub\-cases that run pg\_amcheck against `postgres` exit 2 with the same index error\. Suspect: since M0095\-0004n2a pg\_index lists the 163 seeded catalog indexes, so pg\_amcheck now selects pg\_class\_oid\_index and bt\_index\_check reads its file; check whether that file's high keys are wrong or the check reads a non\-btree / stale image\. Evidence: ci/logs/20261221\-001705/testport/go\-test\.log line 22463\.
+- [ ] **pgbench/nightly\-reopen\-20261221 — `flush victim: write …/base/5/16385 blk 2023: out of range \(nblocks=0\)` at s=50 c=100; S2 data\-loss class** \(AI\-20261221\-001705\-002; repro: `REPO\_ROOT=$PWD RUN\_DIR=$\(mktemp \-d\) bash ci/batch/stages/stage\-pgbench\.sh`\)
+  Kind: impl
+  Parent: none
+  - Filed 2026\-12\-21 from nightly 20261221\-001705 \(sha ef03a8cb8\)\. Same signature as the closed AI\-20261031\-002109\-005 and AI\-20261103\-004134\-005 rows \(a dirty buffer evicted for a relation whose file reports 0 blocks\); relation 16385 is pgbench\_accounts\. S2 escalation in \.ralph/working\_set\.md\. Evidence: ci/logs/20261221\-001705/pgbench/pgbench\.log\.
 
 _(P0 incident tasks, nightly-run logs and completed manually-discovered
 tasks archived → `completed_milestones/completed_fix_plan_013.md`.)_
@@ -3066,11 +3074,18 @@ prev-link fixes.
   - Scope (owner 2026-12-12): `src/bin/pg_dump/t/002_pg_dump.pl`. First step:
     run it against goopg and file one `Kind: impl` child per failing area.
   - Round 1 \(2026\-12\-21\): prove of the upstream \.pl dies in setup at `pg_stat_reset\(\)`\. A scratch copy \(tmp/b8/prove\-pgdump002, setup run without ON\_ERROR\_STOP, its cross\-database `public` DDL removed\) reaches 40 assertions, 36 pass; it then dies at test 39 \(binary\_upgrade pg\_dump cannot parse the `public` schema ACL\), so the dump\-and\-compare phase is not yet mapped\. Children a–l below are the round\-1 areas; `pg_tablespace_location\(\)` is already M0134\-0176b\. Next round: rerun after a and l, map the dump phase\.
-- [ ] **M0110-0001a — schema `public` is shared by every database: DROP / ALTER OWNER / COMMENT ON SCHEMA public in one database applies to all** \(filed 2026\-12\-21 by M0110\-0001; S2 — corrupts a shared resource; 002\_pg\_dump round 1\)
+- [x] **M0110-0001a — schema `public` is shared by every database: DROP / ALTER OWNER / COMMENT ON SCHEMA public in one database applies to all** \(filed 2026\-12\-21 by M0110\-0001; S2 — corrupts a shared resource; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
   - Proof: \.pl setup runs `DROP SCHEMA public` in database regress\_pg\_dump\_test and `ALTER SCHEMA public OWNER TO …` in regress\_public\_owner; afterwards `postgres` has no `public` namespace row \(`CREATE TABLE public\.x` fails 3F000, existing tables keep relnamespace 2200\) and pg\_dump fails "schema with OID 2200 does not exist" \(probe 2026\-12\-21: CREATE DATABASE d1; in d1 DROP SCHEMA public; in postgres and d2 `public` is gone\)\.
   - Scope: each database owns its own pg\_namespace rows \(PG copies them from the template at CREATE DATABASE\); namespace DDL must act on the connection's database only\.
+  - Done 2026\-12\-21: bootstrap schemas stay in the shared set; each database's tableNamespace\.hiddenBootstrap records a DROP or RENAME of one there \(the renamed name carries the bootstrap OID and owner as the database's own\); a re\-created public is a new schema with a new OID and an ordinary owner; schemaHeapTIDByScan finds a bootstrap row's heap TID by OID so DROP deletes it and ALTER updates it \(was: no delete, a duplicate OID\-2200 insert\); reloadBootstrapSchemaRows re\-applies drop / rename / owner at restart\. Probed live: DROP in d1, OWNER in d2, RENAME in d3, DROP\+CREATE in d4 each stay in their database across a restart, pg\_dump of postgres succeeds\. Design: docs/design/0100\-0149/0110\-0001a\-per\-database\-bootstrap\-schemas\.md\.
+  Movement: regress privileges 523→519; create\_schema 15, dependency 23, namespace 48 unchanged; TestBootstrapSchemaDDLIsPerDatabase, TestBootstrapSchemaRecoveryReload
+- [ ] **M0110-0001a1 — COMMENT ON a bootstrap object \(e\.g\. SCHEMA public\) in one database shows in every database** \(filed 2026\-12\-21 by M0110\-0001a\)
+  Kind: impl
+  Parent: M0110-0001a
+  - Proof: the comment store `c\.comments` \(pg\_description VirtualRows, GetComment\) is keyed by \(classoid, objoid, objsubid\) with no database; objects below FirstUserOID have the same OID in every database, so `COMMENT ON SCHEMA public IS 'x'` in d2 appears in postgres too\. 002\_pg\_dump comments on public in one database\.
+  - Scope: pg\_description is per\-database in PG; key non\-shared comments by database \(SetComment / GetComment / AllComments and the 31 executor call sites\), and the pg\_description heap reload per database\.
 - [ ] **M0110-0001b — pg\_stat\_reset\(\) does not exist** \(filed 2026\-12\-21 by M0110\-0001; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
@@ -21238,6 +21253,12 @@ completion path.
   Origin: M0095\-0004n2b
   - Proof: `REINDEX DATABASE;` fails `syntax error at end of input`; PG 15\+ gram\.y ReindexStmt accepts `REINDEX opt_reindex_option_list {SYSTEM_P|DATABASE} opt_concurrently opt_single_name` with the name optional \(the current database\)\. reindexdb always sends the name, so scripts 090 is not blocked\.
   - Scope: grammar ReindexStmt optional name for DATABASE / SYSTEM; the executor already treats an empty name as the current database \(reindexDatabase\)\.
+- [ ] **M0150-0108 — CREATE DATABASE … TEMPLATE t copies the default database's user schemas, not t's, when t has no tables** \(filed 2026\-12\-21 by M0110\-0001a; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0110\-0001a
+  - Proof: in d1 `CREATE SCHEMA s1`, then `CREATE DATABASE d1c2 TEMPLATE d1`: d1c2 has no s1 \(probe 2026\-12\-21\); resolveCreateDatabaseTemplate returns srcOid 0 for a template without user tables, so CopyUserSchemas reads the default namespace\. A template's dropped / renamed public \(tableNamespace\.hiddenBootstrap\) is not carried over either, and the new database's pg\_namespace heap is seeded with the bootstrap rows rather than copied\.
+  - Scope: dbcommands\.c createdb copies the template's catalogs: copy t's user schemas and its pg\_namespace state \(including a dropped public, deleted from the new heap\) whatever t holds\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

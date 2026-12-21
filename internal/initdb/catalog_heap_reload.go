@@ -301,9 +301,15 @@ func reloadUserSchemasFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMem
 	}
 	nsDB := catalog.NamespaceDBOid(heapDBOid)
 	live := map[string]bool{}
+	bootRows := map[uint32]bootstrapNsRow{}
 	for _, r := range rows {
 		ns := r.(nsRow)
-		if ns.oid < catalog.FirstUserOID || ns.name == "" {
+		if ns.name == "" {
+			continue
+		}
+		if ns.oid < catalog.FirstUserOID {
+			bootRows[ns.oid] = bootstrapNsRow{name: ns.name, owner: ns.owner,
+				tid: catalog.SchemaHeapTID{Block: uint32(ns.tid.Block), Offset: ns.tid.Offset}}
 			continue
 		}
 		live[strings.ToLower(ns.name)] = true
@@ -313,6 +319,7 @@ func reloadUserSchemasFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMem
 		}
 		cat.SetSchemaHeapTID(ns.name, catalog.SchemaHeapTID{Block: uint32(ns.tid.Block), Offset: ns.tid.Offset}, nsDB)
 	}
+	reloadBootstrapSchemaRows(cat, bootRows, nsDB)
 	if replay {
 		for name, oid := range cat.UserSchemasInDB(nsDB) {
 			if oid >= catalog.FirstUserOID && !live[name] {
@@ -321,6 +328,44 @@ func reloadUserSchemasFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMem
 		}
 	}
 	return nil
+}
+
+// bootstrapNsRow is one bootstrap pg_namespace heap row (OID below
+// FirstUserOID) as reloadBootstrapSchemaRows needs it.
+type bootstrapNsRow struct {
+	name  string
+	owner uint32
+	tid   catalog.SchemaHeapTID
+}
+
+// reloadBootstrapSchemaRows applies one database's bootstrap pg_namespace
+// rows (pg_catalog, pg_toast, public, information_schema — every database
+// gets them from its template) to that database's schema set: a row that is
+// gone was dropped there (DROP SCHEMA public), a row under another name was
+// renamed there, and a surviving row carries the database's own owner
+// (ALTER SCHEMA public OWNER TO). The shared bootstrap set is never changed
+// — pg_namespace is per-database in PostgreSQL. A heap without the
+// pg_catalog row never held the bootstrap rows (a data directory older than
+// the initdb seed), so it decides nothing. M0110-0001a.
+func reloadBootstrapSchemaRows(cat *catalog.InMemory, bootRows map[uint32]bootstrapNsRow, nsDB uint32) {
+	if _, ok := bootRows[catalog.PGCatalogNamespaceOID]; !ok {
+		return
+	}
+	for name, oid := range cat.BootstrapSchemas() {
+		row, ok := bootRows[oid]
+		if !ok {
+			cat.HideBootstrapSchemaDuringRecovery(name, nsDB)
+			continue
+		}
+		if !strings.EqualFold(row.name, name) {
+			cat.HideBootstrapSchemaDuringRecovery(name, nsDB)
+		}
+		cat.RegisterSchemaDuringRecovery(row.name, oid, nsDB)
+		if row.owner != 0 {
+			cat.SetSchemaOwnerDuringRecovery(row.name, row.owner, nsDB)
+		}
+		cat.SetSchemaHeapTID(row.name, row.tid, nsDB)
+	}
 }
 
 // loadColumnDefaultsFromHeap is B5 Slice B's pg_attrdef reload — the generic
