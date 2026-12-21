@@ -314,3 +314,146 @@ func TestXactCallbacksDisconnect(t *testing.T) {
 	}
 }
 
+
+// xactSubSteps follow the subtransaction part of xact.c: CommitSubTransaction
+// and AbortSubTransaction as driven by CommitTransactionCommand and
+// AbortCurrentTransaction. Level N is the (N-1)th open savepoint's.
+var xactSubSteps = []xactStep{
+	// RELEASE commits from the innermost level out.
+	{"BEGIN", ""},
+	{"SAVEPOINT a", ""},
+	{"SAVEPOINT b", ""},
+	{"SAVEPOINT c", ""},
+	{"RELEASE b", "PRE_COMMIT_SUB(4) PRE_COMMIT_SUB(3)"},
+	{"RELEASE a", "PRE_COMMIT_SUB(2)"},
+	{"COMMIT", ok},
+	// COMMIT commits the open levels first.
+	{"BEGIN", ""},
+	{"SAVEPOINT a", ""},
+	{"SAVEPOINT b", ""},
+	{"INSERT INTO t VALUES (1)", ""},
+	{"COMMIT", "PRE_COMMIT_SUB(3) PRE_COMMIT_SUB(2) " + ok},
+	// ROLLBACK aborts them.
+	{"BEGIN", ""},
+	{"SAVEPOINT a", ""},
+	{"SAVEPOINT b", ""},
+	{"ROLLBACK", "ABORT_SUB(3) ABORT_SUB(2) ABORT"},
+	// ROLLBACK TO aborts down to the named level and starts it again.
+	{"BEGIN", ""},
+	{"SAVEPOINT a", ""},
+	{"SAVEPOINT b", ""},
+	{"SAVEPOINT c", ""},
+	{"ROLLBACK TO b", "ABORT_SUB(4) ABORT_SUB(3)"},
+	{"ROLLBACK TO b", "ABORT_SUB(3)"},
+	{"RELEASE b", "PRE_COMMIT_SUB(3)"},
+	{"COMMIT", "PRE_COMMIT_SUB(2) " + ok},
+	// An error aborts only the innermost level, once.
+	{"BEGIN", ""},
+	{"SAVEPOINT a", ""},
+	{"SAVEPOINT b", ""},
+	{"SELECT 1/(a-1) FROM t", "ABORT_SUB(3)"},
+	{"SELECT count(*) FROM t", ""},
+	{"ROLLBACK TO b", ""},
+	{"SELECT 1/(a-1) FROM t", "ABORT_SUB(3)"},
+	{"ROLLBACK TO a", "ABORT_SUB(2)"},
+	{"INSERT INTO t VALUES (2)", ""},
+	{"COMMIT", "PRE_COMMIT_SUB(2) " + ok},
+	// Ending the block from the failed state.
+	{"BEGIN", ""},
+	{"SAVEPOINT a", ""},
+	{"SAVEPOINT b", ""},
+	{"SELECT 1/(a-1) FROM t", "ABORT_SUB(3)"},
+	{"ROLLBACK", "ABORT_SUB(2) ABORT"},
+	{"BEGIN", ""},
+	{"SAVEPOINT a", ""},
+	{"SELECT 1/(a-1) FROM t", "ABORT_SUB(2)"},
+	{"COMMIT", "ABORT"},
+	// The named savepoint does not exist: an ordinary error at the current level.
+	{"BEGIN", ""},
+	{"SAVEPOINT a", ""},
+	{"RELEASE nosuch", "ABORT_SUB(2)"},
+	{"ROLLBACK TO nosuch", ""},
+	{"ROLLBACK TO a", ""},
+	{"RELEASE a", "PRE_COMMIT_SUB(2)"},
+	{"ROLLBACK TO a", "ABORT"},
+	{"ROLLBACK", ""},
+	// A deferred constraint fails after the levels have committed.
+	{"BEGIN", ""},
+	{"SAVEPOINT a", ""},
+	{"INSERT INTO d VALUES (1), (1)", ""},
+	{"COMMIT", "PRE_COMMIT_SUB(2) ABORT"},
+	// Outside a block.
+	{"SAVEPOINT a", "ABORT"},
+}
+
+func TestXactCallbacksSavepoints(t *testing.T) {
+	addr, rec := startXactServer(t)
+	conn := dialAndComplete(t, addr)
+	defer conn.Close()
+	xactSetup(t, conn)
+	mustRun(t, conn, "INSERT INTO t VALUES (1)")
+	t.Run("simple", func(t *testing.T) {
+		send := func(sql string) { simpleTrace(t, conn, sql) }
+		runXactSteps(t, rec, send, xactSubSteps)
+		runXactSteps(t, rec, send, []xactStep{
+			{"BEGIN", ""},
+			{"SAVEPOINT a", ""},
+			{"PREPARE TRANSACTION 'g'", "PRE_COMMIT_SUB(2) PRE_PREPARE PREPARE"},
+			{"ROLLBACK PREPARED 'g'", ok},
+		})
+	})
+	t.Run("extended", func(t *testing.T) {
+		r := libpq.NewFrameReader(conn)
+		_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
+		n := 0
+		runXactSteps(t, rec, func(sql string) {
+			n++
+			extendedStmt(t, conn, r, fmt.Sprintf("s%d", n), sql)
+		}, xactSubSteps)
+	})
+}
+
+// TestXactCallbacksSubError: a PRE_COMMIT_SUB callback that fails aborts its
+// level and then, with the error, the level the RELEASE would have returned to.
+func TestXactCallbacksSubError(t *testing.T) {
+	addr, rec := startXactServer(t)
+	conn := dialAndComplete(t, addr)
+	defer conn.Close()
+	xactSetup(t, conn)
+	send := func(sql string) { simpleTrace(t, conn, sql) }
+	rec.fail = map[string]bool{"PRE_COMMIT_SUB(3)": true}
+	runXactSteps(t, rec, send, []xactStep{
+		{"BEGIN", ""},
+		{"INSERT INTO t VALUES (1)", ""},
+		{"SAVEPOINT a", ""},
+		{"SAVEPOINT b", ""},
+		{"SAVEPOINT c", ""},
+		{"RELEASE b", "PRE_COMMIT_SUB(4) PRE_COMMIT_SUB(3) ABORT_SUB(3) ABORT_SUB(2)"},
+		{"ROLLBACK TO b", ""}, // gone
+		{"ROLLBACK TO a", ""},
+		{"INSERT INTO t VALUES (2)", ""},
+		{"SAVEPOINT b", ""},
+		{"INSERT INTO t VALUES (3)", ""},
+		{"COMMIT", "PRE_COMMIT_SUB(3) ABORT_SUB(3) ABORT_SUB(2) ABORT"},
+	})
+	rec.fail = nil
+	wantTrace(t, conn, "SELECT count(*) FROM t", "T / D 0 / C SELECT 1 / Z I")
+
+	// The warning of an aborted level comes after the error.
+	rec.warn = true
+	mustRun(t, conn, "BEGIN", "SAVEPOINT a")
+	wantTrace(t, conn, "SELECT nosuch", `E 42703 column "nosuch" does not exist / N WARNING cleanup at ABORT_SUB(2) / Z E`)
+	mustRun(t, conn, "ROLLBACK")
+}
+
+// TestSavepointReleaseKeepsParentsUndo: a released savepoint's DROP TABLE
+// belongs to the parent, so a later savepoint's rollback leaves it alone.
+func TestSavepointReleaseKeepsParentsUndo(t *testing.T) {
+	addr, _, stop := startCopyExecServer(t)
+	defer stop()
+	conn := dialAndComplete(t, addr)
+	defer conn.Close()
+	mustRun(t, conn, "CREATE TABLE gone(a int)", "BEGIN", "SAVEPOINT a", "DROP TABLE gone", "RELEASE a",
+		"SAVEPOINT b", "ROLLBACK TO b", "COMMIT")
+	wantTrace(t, conn, "SELECT * FROM gone", `E 42P01 relation "gone" does not exist / Z I`)
+}

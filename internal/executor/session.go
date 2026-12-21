@@ -822,17 +822,23 @@ func (s *BasicSession) PushSavepoint(name string, snap transam.Snapshot, subXid 
 	s.currentSubXid = subXid
 }
 
-// ReleaseSavepoint marks the named savepoint and all savepoints above it
-// as committed and removes them from the stack. Returns released entries.
-func (s *BasicSession) ReleaseSavepoint(name string) ([]*transam.SubTransactionState, error) {
-	released, err := s.subxactStack.Release(name)
-	if err != nil {
-		return nil, err
+// FindSavepoint returns the stack index of the innermost savepoint called
+// name, or an error as from ReleaseSavepoint.
+func (s *BasicSession) FindSavepoint(name string) (int, error) {
+	idx, _ := s.subxactStack.Find(name)
+	if idx < 0 {
+		return 0, fmt.Errorf("savepoint %q does not exist", name)
 	}
-	// A released subtransaction's changes belong to its parent: their undos
-	// move to the parent's level, so only a rollback of an enclosing
-	// savepoint (or ROLLBACK) runs them — not a ROLLBACK TO a later sibling
-	// savepoint at the same depth. M0149-0105.
+	return idx, nil
+}
+
+// releaseSubxactsFrom marks the subtransactions from stack index idx up as
+// committed and removes them from the stack. What is recorded by savepoint
+// depth moves to the parent's: a released subtransaction's changes belong to
+// it, so only a rollback of an enclosing savepoint (or ROLLBACK) undoes them —
+// not that of a later sibling savepoint at the same depth. M0149-0105.
+func (s *BasicSession) releaseSubxactsFrom(idx int) {
+	s.subxactStack.ReleaseFrom(idx)
 	depth := s.SavepointDepth()
 	for i := range s.savepointUndos {
 		s.savepointUndos[i].depth = min(s.savepointUndos[i].depth, depth)
@@ -843,27 +849,33 @@ func (s *BasicSession) ReleaseSavepoint(name string) ([]*transam.SubTransactionS
 	for i := range s.pendingTruncates {
 		s.pendingTruncates[i].Depth = min(s.pendingTruncates[i].Depth, depth)
 	}
-	top := s.subxactStack.Top()
-	if top != nil {
-		s.currentSubXid = top.SubXid
-	} else {
-		s.currentSubXid = 0
+	for i := range s.savepointDDLDrops {
+		s.savepointDDLDrops[i].SavepointDepth = min(s.savepointDDLDrops[i].SavepointDepth, depth)
 	}
-	return released, nil
+	for i := range s.pendingIndexDrops {
+		s.pendingIndexDrops[i].SavepointDepth = min(s.pendingIndexDrops[i].SavepointDepth, depth)
+	}
+	for i := range s.pendingPartAttaches {
+		s.pendingPartAttaches[i].SavepointDepth = min(s.pendingPartAttaches[i].SavepointDepth, depth)
+	}
+	for i := range s.pendingInheritChng {
+		s.pendingInheritChng[i].SavepointDepth = min(s.pendingInheritChng[i].SavepointDepth, depth)
+	}
+	for i := range s.pendingTableDrops {
+		s.pendingTableDrops[i].SavepointDepth = min(s.pendingTableDrops[i].SavepointDepth, depth)
+	}
+	for i := range s.deferRoutineDrops {
+		s.deferRoutineDrops[i].SavepointDepth = min(s.deferRoutineDrops[i].SavepointDepth, depth)
+	}
+	s.resetCurrentSubXid()
 }
 
-// RollbackToSavepoint aborts the named savepoint and all savepoints above
-// it, then pushes a fresh entry for the same name with the given snapshot
-// and new sub-XID. Returns the aborted entries.
-func (s *BasicSession) RollbackToSavepoint(name string, newSnap transam.Snapshot, newSubXid storage.TransactionID) ([]*transam.SubTransactionState, *transam.SubTransactionState, error) {
-	aborted, fresh, err := s.subxactStack.RollbackTo(name, newSnap)
-	if err != nil {
-		return nil, nil, err
+// resetCurrentSubXid makes the innermost open subtransaction the writer.
+func (s *BasicSession) resetCurrentSubXid() {
+	s.currentSubXid = 0
+	if top := s.subxactStack.Top(); top != nil {
+		s.currentSubXid = top.SubXid
 	}
-	fresh.SubXid = newSubXid
-	s.currentSubXid = newSubXid
-	s.txFailed = false
-	return aborted, fresh, nil
 }
 
 // IsTransactionFailed reports whether the transaction has an unresolved
@@ -1054,6 +1066,9 @@ func (s *BasicSession) runCursorClosesToDepth(depth int) {
 	}
 	s.cursorCloses = keep
 }
+
+// CloseCursorsOfLevel closes the cursors created at nest level level or deeper.
+func (s *BasicSession) CloseCursorsOfLevel(level int) { s.runCursorClosesToDepth(level - 1) }
 
 // RunSavepointUndosToDepth runs, newest first, the undos recorded at
 // savepoint depth >= depth (ROLLBACK TO), or all of them for depth 0

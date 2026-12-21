@@ -185,6 +185,11 @@ func (s *SubxactStack) Release(name string) ([]*SubTransactionState, error) {
 	if idx < 0 {
 		return nil, fmt.Errorf("savepoint %q does not exist", name)
 	}
+	return s.ReleaseFrom(idx), nil
+}
+
+// ReleaseFrom is Release for the entry at index idx and those above it.
+func (s *SubxactStack) ReleaseFrom(idx int) []*SubTransactionState {
 	released := make([]*SubTransactionState, len(s.entries)-idx)
 	copy(released, s.entries[idx:])
 	for _, e := range released {
@@ -195,7 +200,7 @@ func (s *SubxactStack) Release(name string) ([]*SubTransactionState, error) {
 		}
 	}
 	s.entries = s.entries[:idx]
-	return released, nil
+	return released
 }
 
 // RollbackTo aborts the named savepoint and all above it, then pushes
@@ -213,15 +218,22 @@ func (s *SubxactStack) RollbackTo(name string, newSnap Snapshot) ([]*SubTransact
 	if idx < 0 {
 		return nil, nil, fmt.Errorf("savepoint %q does not exist", name)
 	}
+	aborted := s.AbortFrom(idx)
+	// Push a fresh entry so the savepoint name remains usable.
+	fresh := s.Push(name, newSnap)
+	return aborted, fresh, nil
+}
+
+// AbortFrom marks the entry at index idx and those above it as aborted and
+// removes them from the stack. It returns them, outermost first.
+func (s *SubxactStack) AbortFrom(idx int) []*SubTransactionState {
 	aborted := make([]*SubTransactionState, len(s.entries)-idx)
 	copy(aborted, s.entries[idx:])
 	for _, e := range aborted {
 		e.Status = SubXactAborted
 	}
 	s.entries = s.entries[:idx]
-	// Push a fresh entry so the savepoint name remains usable.
-	fresh := s.Push(name, newSnap)
-	return aborted, fresh, nil
+	return aborted
 }
 
 // AbortAll marks every entry on the stack as aborted. Called when the

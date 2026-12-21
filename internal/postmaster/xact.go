@@ -8,7 +8,8 @@ import (
 )
 
 // preCommit is the part of CommitTransaction (xact.c) that may still fail and
-// run user code, ahead of the ON COMMIT actions and the commit record: deferred
+// run user code, ahead of the ON COMMIT actions and the commit record: the
+// commit of the open subtransactions (CommitTransactionCommand), deferred
 // constraint triggers and checks, the open cursors, and then the PRE_COMMIT
 // callbacks. Firing triggers can open cursors and materialising a cursor can
 // queue triggers, so the two repeat until neither has work left. isPrepare is PREPARE TRANSACTION. An error must
@@ -16,6 +17,11 @@ import (
 func (s *Server) preCommit(ctx *executor.Context, connTx *connTxState, isPrepare bool) error {
 	if connTx == nil {
 		return nil
+	}
+	if sess := connTx.Session(); sess != nil {
+		if err := executor.CommitSubxacts(ctx, sess, 0); err != nil {
+			return err
+		}
 	}
 	for {
 		if sess := connTx.Session(); sess != nil {
@@ -263,6 +269,8 @@ func (c *connTxState) abortCurrentLevel(mgr *transam.Manager) {
 	}
 	if level == 1 {
 		c.dropPortals()
+	} else {
+		c.Session().CloseCursorsOfLevel(level) // AtSubAbort_Portals
 	}
 	c.Fail()
 	c.ReleasePinnedSnapshotOnFail(mgr)

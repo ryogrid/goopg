@@ -2131,6 +2131,9 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 	}
 	// As on ROLLBACK, what the transaction changed outside its heap rows
 	// (TRUNCATE, created and dropped relations, ACLs) is put back first.
+	if sess := connTx.Session(); sess != nil {
+		connTx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
+	}
 	if sess := connTx.Session(); sess != nil && s.cfg.Catalog != nil {
 		ectx := executor.NewContext()
 		defer ectx.CloseSubPlans()

@@ -135,6 +135,7 @@ func (s *Server) endExplicitBlock(ctx *executor.Context, connTx *connTxState, ab
 func (s *Server) abortExplicitBlock(ctx *executor.Context, connTx *connTxState) {
 	connTx.dropPortals()
 	if sess := connTx.Session(); sess != nil {
+		connTx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
 		executor.ProcessRollbackUndos(ctx, sess)
 	}
 	_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
