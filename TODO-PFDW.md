@@ -38,15 +38,15 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [ ] P2-9 `postgres_fdw` and `fdw` registered; `\dx`, `\dx+`, `pg_dump` equal to the oracle
 - [ ] G2 Phase gate
 
-## P3 — Wire client (design 03)
+## P3 — Wire client (design 03) — done, `internal/libpq/client`, commits 1c0586a12..e009c732d
 
-- [ ] P3-1 Option table, conninfo merge, environment, service, passfile
-- [ ] P3-2 Connect: TCP, Unix socket, host lists, `target_session_attrs`, timeouts
-- [ ] P3-3 Authentication: cleartext, MD5, SCRAM, SCRAM-PLUS, `require_auth`, key pass-through
-- [ ] P3-4 TLS modes
-- [ ] P3-5 Simple and extended queries, prepared statements, notices, error fields
-- [ ] P3-6 Cancel, transaction status, peer-closed detection
-- [ ] P3-7 Live tests against PostgreSQL 18.3
+- [x] P3-1 Option table, conninfo merge, environment, service, passfile
+- [x] P3-2 Connect: TCP, Unix socket, host lists, `target_session_attrs`, timeouts
+- [x] P3-3 Authentication: cleartext, MD5, SCRAM, SCRAM-PLUS, `require_auth`, key pass-through
+- [x] P3-4 TLS modes
+- [x] P3-5 Simple and extended queries, prepared statements, notices, error fields
+- [x] P3-6 Cancel, transaction status, peer-closed detection
+- [x] P3-7 Live tests against PostgreSQL 18.3
 
 ## P4 — Transaction hooks (design 04 §1)
 
@@ -134,4 +134,4 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 See the deviation table in the design README. Additional items found during implementation are listed here.
 
-- `sslpassword` for encrypted PKCS#8 client keys is not supported (Go standard library).
+- Server certificates that Go's `crypto/x509` rejects (for example SHA-1 signatures) fail verification although OpenSSL may accept them.
