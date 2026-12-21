@@ -281,15 +281,16 @@ func TestMultixactFirstActiveMemberHelper(t *testing.T) {
 	}
 	xmax := storage.TransactionID(multi)
 
+	isXID1 := func(xid storage.TransactionID) bool { return xid == xid1 }
 	// With self == xid1, the first active non-self holder is xid2.
-	if got := multixactFirstActiveMember(store, ctx.TxnMgr, xid1, xmax); got != xid2 {
+	if got := multixactFirstActiveMember(store, ctx.TxnMgr, isXID1, xmax); got != xid2 {
 		t.Errorf("first active member (self=xid1) = %d, want %d", got, xid2)
 	}
 	// nil store / nil manager are defensive -> invalid.
-	if got := multixactFirstActiveMember(nil, ctx.TxnMgr, xid1, xmax); got != storage.InvalidTransactionID {
+	if got := multixactFirstActiveMember(nil, ctx.TxnMgr, isXID1, xmax); got != storage.InvalidTransactionID {
 		t.Errorf("nil store = %d, want invalid", got)
 	}
-	if got := multixactFirstActiveMember(store, nil, xid1, xmax); got != storage.InvalidTransactionID {
+	if got := multixactFirstActiveMember(store, nil, isXID1, xmax); got != storage.InvalidTransactionID {
 		t.Errorf("nil manager = %d, want invalid", got)
 	}
 
@@ -297,7 +298,7 @@ func TestMultixactFirstActiveMemberHelper(t *testing.T) {
 	if err := ctx.TxnMgr.Commit(t2); err != nil {
 		t.Fatalf("commit t2: %v", err)
 	}
-	if got := multixactFirstActiveMember(store, ctx.TxnMgr, xid1, xmax); got != storage.InvalidTransactionID {
+	if got := multixactFirstActiveMember(store, ctx.TxnMgr, isXID1, xmax); got != storage.InvalidTransactionID {
 		t.Errorf("after t2 settled = %d, want invalid", got)
 	}
 	_ = ctx.TxnMgr.Rollback(t1)

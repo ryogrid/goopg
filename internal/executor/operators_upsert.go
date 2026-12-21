@@ -860,7 +860,7 @@ func (o *upsertOp) probeArbiterByKey(rel storage.RelFileNode, cols []catalog.Col
 					// The arbiter probe asks whether a row is LIVE for a
 					// uniqueness conflict, and a pre-image a DML CTE of this
 					// statement deleted is not (M0125-0053).
-					liveTuple, liveSlot, liveFound := followHOTChain(hotBuf.Page(), tuple.Header.CTID.Offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore())
+					liveTuple, liveSlot, liveFound := followHOTChain(hotBuf.Page(), tuple.Header.CTID.Offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.subxactResolver())
 					hotBuf.RUnlock()
 					o.ctx.Pool.Unpin(hotBuf)
 					if liveFound && tupleHoldsUniqueKey(o.ctx, liveTuple.Header) {
@@ -1032,7 +1032,8 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 	if o.arbiterTree == nil || o.ctx == nil || key == nil {
 		return 0, false, false
 	}
-	selfXID := o.ctx.Tx.XID
+	// The rows of this transaction's subtransactions are its own.
+	own := o.ctx.isOwnXID
 	var (
 		foundXID storage.TransactionID
 		case1    bool
@@ -1060,7 +1061,7 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 			// invisible (heap_abort_speculative). Waiting for its open inserter
 			// made two sessions that had both withdrawn wait for each other.
 			// M0149-0124.
-			if xmin != storage.InvalidTransactionID && xmin != selfXID && xmax != xmin && o.ctx.TxnMgr != nil && o.ctx.TxnMgr.IsXIDActive(xmin) {
+			if xmin != storage.InvalidTransactionID && !own(xmin) && xmax != xmin && o.ctx.TxnMgr != nil && o.ctx.TxnMgr.IsXIDActive(xmin) {
 				foundXID = xmin
 				case1 = true
 				stop = true
@@ -1075,13 +1076,13 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 			// For an updater-bearing multixact (IS_MULTI set, LOCK_ONLY clear)
 			// t_xmax is a MultiXactId — wait on its updater member, never on the
 			// raw MultiXactId.
-			if xmax != storage.InvalidTransactionID && xmax != selfXID && !storage.IsHeapTupleLockOnly(tuple.Header.Infomask) {
+			if xmax != storage.InvalidTransactionID && !own(xmax) && !storage.IsHeapTupleLockOnly(tuple.Header.Infomask) {
 				effXmax := xmax
 				if storage.IsHeapTupleXmaxMulti(tuple.Header.Infomask) {
 					effXmax = multixactUpdaterXID(o.ctx.MultiXact, xmax)
 				}
-				xminSettled := xmin == selfXID || (o.ctx.Snap.SeesCommittedXID(xmin))
-				if effXmax != storage.InvalidTransactionID && effXmax != selfXID &&
+				xminSettled := own(xmin) || (o.ctx.Snap.SeesCommittedXID(xmin))
+				if effXmax != storage.InvalidTransactionID && !own(effXmax) &&
 					xminSettled && o.ctx.TxnMgr != nil && o.ctx.TxnMgr.IsXIDActive(effXmax) {
 					foundXID = effXmax
 					case1 = false
@@ -1099,12 +1100,12 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 			// multixact t_xmax is a MultiXactId of lock holders — wait on one
 			// live holder (the re-probe loop drains the rest), never on the
 			// MultiXactId itself.
-			if xmax != storage.InvalidTransactionID && xmax != selfXID && storage.IsHeapTupleLockOnly(tuple.Header.Infomask) {
-				xminSettled := xmin == selfXID || o.ctx.Snap.SeesCommittedXID(xmin)
+			if xmax != storage.InvalidTransactionID && !own(xmax) && storage.IsHeapTupleLockOnly(tuple.Header.Infomask) {
+				xminSettled := own(xmin) || o.ctx.Snap.SeesCommittedXID(xmin)
 				if xminSettled && o.ctx.TxnMgr != nil {
 					waitXID := xmax
 					if storage.IsHeapTupleXmaxMulti(tuple.Header.Infomask) {
-						waitXID = multixactFirstActiveMember(o.ctx.MultiXact, o.ctx.TxnMgr, selfXID, xmax)
+						waitXID = multixactFirstActiveMember(o.ctx.MultiXact, o.ctx.TxnMgr, own, xmax)
 					}
 					if waitXID != storage.InvalidTransactionID && o.ctx.TxnMgr.IsXIDActive(waitXID) {
 						foundXID = waitXID

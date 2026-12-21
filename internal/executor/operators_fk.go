@@ -389,7 +389,7 @@ func fkDeleteAncestorPass(ctx *Context, im *catalog.InMemory, leafTbl *catalog.T
 			// clone is skipped and the ROOT pfk names the violation).
 			// fk-partitioned-1 concurrent Class B.
 			if axid, ok := im.PendingAttachXID(ref.Child.OID); ok &&
-				axid != uint32(ctx.Tx.XID) && ctx.TxnMgr != nil &&
+				!ctx.isOwnXID(storage.TransactionID(axid)) && ctx.TxnMgr != nil &&
 				ctx.TxnMgr.IsXIDActive(storage.TransactionID(axid)) {
 				qctx := ctx.Ctx
 				if qctx == nil {
@@ -924,12 +924,12 @@ func fkCascadeDelete(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignKe
 			return err
 		}
 		s.Lock()
-		if err := storage.PageSetHeapTupleXmax(s.Page(), v.slot, ctx.Tx.XID); err != nil {
+		if err := storage.PageSetHeapTupleXmax(s.Page(), v.slot, effectiveWriterXID(ctx)); err != nil {
 			s.Unlock()
 			ctx.Pool.Unpin(s)
 			continue // slot may have been reused; skip
 		}
-		markHeapDeleteDirtyAndClearVM(ctx, s, rel, v.blk, v.slot, ctx.Tx.XID, nil)
+		markHeapDeleteDirtyAndClearVM(ctx, s, rel, v.blk, v.slot, effectiveWriterXID(ctx), nil)
 		s.Unlock()
 		ctx.Pool.Unpin(s)
 	}
@@ -1005,12 +1005,12 @@ func fkSetNull(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignKey, val
 			return err
 		}
 		s.Lock()
-		if err := storage.PageSetHeapTupleXmax(s.Page(), pu.slot, ctx.Tx.XID); err != nil {
+		if err := storage.PageSetHeapTupleXmax(s.Page(), pu.slot, effectiveWriterXID(ctx)); err != nil {
 			s.Unlock()
 			ctx.Pool.Unpin(s)
 			continue
 		}
-		markHeapDeleteDirtyAndClearVM(ctx, s, rel, pu.blk, pu.slot, ctx.Tx.XID, nil)
+		markHeapDeleteDirtyAndClearVM(ctx, s, rel, pu.blk, pu.slot, effectiveWriterXID(ctx), nil)
 		s.Unlock()
 		ctx.Pool.Unpin(s)
 		if err := writeHeapRow(ctx, rel, cols, pu.newRow); err != nil {
@@ -1462,7 +1462,7 @@ func fkPendingOutcome(ctx *Context, tuple storage.HeapTuple, rel storage.RelFile
 			storage.ItemPointer{Block: blk, Offset: slotIdx})
 	}
 	if effXmax == storage.InvalidTransactionID || isLockOnly || !keyChanging ||
-		effXmax == ctx.Tx.XID || ctx.TxnMgr == nil || !ctx.TxnMgr.IsXIDActive(effXmax) {
+		ctx.isOwnXID(effXmax) || ctx.TxnMgr == nil || !ctx.TxnMgr.IsXIDActive(effXmax) {
 		// Clean match: no in-flight key-changing modification — FK is
 		// satisfied (FOR KEY SHARE is compatible with the in-flight
 		// no-key update / pure lock, if any).
@@ -1778,7 +1778,7 @@ func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []s
 					continue
 				}
 				xmin := tuple.Header.Xmin
-				if xmin == storage.InvalidTransactionID || xmin == ctx.Tx.XID {
+				if xmin == storage.InvalidTransactionID || ctx.isOwnXID(xmin) {
 					continue
 				}
 				if !ctx.Snap.HasInProgress(xmin) {

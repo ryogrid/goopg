@@ -333,8 +333,7 @@ func btIndexCheckUnique(x *optimizer.FuncCall, slot SlotView, ctx *Context, idx 
 			// which verify_heapam reports; it is not a live duplicate.
 			return false
 		}
-		return transam.TupleVisible(tup.Header, ctx.Snap, ctx.Tx.XID, ctx.CmdID,
-			ctx.comboStore(), ctx.MultiXact)
+		return ctx.tupleVisible(&tup.Header)
 	}
 	return amcheck.VerifyBtreeUnique(src, idx.Name, keyFmt, cmpKeys, visible)
 }

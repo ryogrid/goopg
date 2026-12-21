@@ -285,6 +285,7 @@ type BasicSession struct {
 	deferRoutineDrops   []DeferredRoutineDrop      // DROP FUNCTION deferred to COMMIT (M0118-0009 stats)
 	subxactStack        transam.SubxactStack          // savepoint stack (M0050-0004)
 	currentSubXid       storage.TransactionID      // 0 = use top-level tx.XID
+	usedSubxids         bool                       // the transaction has assigned a subtransaction id
 	txFailed            bool                       // in_failed_sql_transaction (25P02)
 	txnReadOnly         bool                       // true while inside a READ ONLY transaction (M0097-0024)
 	deferredFKChecks    []DeferredFKCheck          // INITIALLY DEFERRED FK checks (M0096-0011)
@@ -460,6 +461,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.deferRoutineDrops = nil
 	s.subxactStack = transam.SubxactStack{}
 	s.currentSubXid = 0
+	s.usedSubxids = false
 	s.txFailed = false
 	s.deferredFKChecks = nil
 	s.deferredUniqChecks = nil
@@ -820,6 +822,7 @@ func (s *BasicSession) PushSavepoint(name string, snap transam.Snapshot, subXid 
 	entry := s.subxactStack.Push(name, snap)
 	entry.SubXid = subXid
 	s.currentSubXid = subXid
+	s.usedSubxids = true
 }
 
 // FindSavepoint returns the stack index of the innermost savepoint called

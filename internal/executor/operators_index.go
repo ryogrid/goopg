@@ -55,7 +55,7 @@ func hotChainContinues(prev, next storage.HeapTupleHeader) bool {
 // ItemIDRedirect line pointers (created by opportunistic pruning when a chain
 // root is freed) are followed transparently — the redirect leads to the live
 // chain tip, skipping the freed slots.
-func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, xid storage.TransactionID, mxs *multixact.Store, curcid storage.CommandId, combo *transam.ComboCIDStore) (storage.HeapTuple, uint16, bool) {
+func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, xid storage.TransactionID, mxs *multixact.Store, curcid storage.CommandId, combo *transam.ComboCIDStore, subx transam.SubxactResolver) (storage.HeapTuple, uint16, bool) {
 	// A chain visits distinct slots of ONE page, so MaxHeapTuplesPerPage is
 	// both the tightest correct cycle guard and the only bound PG's
 	// heap_hot_search_buffer implies (it loops until at_chain_end). The
@@ -92,7 +92,7 @@ func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, 
 		if !hotChainContinues(prev, t.Header) {
 			return storage.HeapTuple{}, 0, false
 		}
-		if transam.TupleVisible(t.Header, snap, xid, curcid, combo, mxs) {
+		if heapTupleVisible(&t.Header, &snap, xid, subx, curcid, combo, mxs) {
 			return t, cur, true
 		}
 		if !t.Header.IsHotUpdated() {
@@ -113,7 +113,7 @@ func followHOTChain(page storage.Page, startSlot uint16, snap transam.Snapshot, 
 // PageGetHeapTupleNoCopy variant. Caller MUST hold the page's
 // content RLock for the lifetime of the returned tuple — the
 // returned tuple.Data aliases the page bytes (M0092-0006).
-func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snapshot, xid storage.TransactionID, mxs *multixact.Store, curcid storage.CommandId, combo *transam.ComboCIDStore) (storage.HeapTuple, uint16, bool) {
+func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snapshot, xid storage.TransactionID, mxs *multixact.Store, curcid storage.CommandId, combo *transam.ComboCIDStore, subx transam.SubxactResolver) (storage.HeapTuple, uint16, bool) {
 	// Same bound as followHOTChain — see the rationale there (M0131-S32).
 	const maxChain = storage.MaxHeapTuplesPerPage
 	cur := startSlot
@@ -142,7 +142,7 @@ func followHOTChainNoCopy(page storage.Page, startSlot uint16, snap transam.Snap
 		if !hotChainContinues(prev, t.Header) {
 			return storage.HeapTuple{}, 0, false
 		}
-		if transam.TupleVisible(t.Header, snap, xid, curcid, combo, mxs) {
+		if heapTupleVisible(&t.Header, &snap, xid, subx, curcid, combo, mxs) {
 			return t, cur, true
 		}
 		if !t.Header.IsHotUpdated() {
@@ -1502,7 +1502,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 		// rows, ~µs for wide rows) — bounded write-starvation,
 		// acceptable per the M0091-0002 audit.
 		slot.RLock()
-		tuple, actualSlot, found := followHOTChainNoCopy(slot.Page(), ptr.Offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore())
+		tuple, actualSlot, found := followHOTChainNoCopy(slot.Page(), ptr.Offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.subxactResolver())
 		if !found {
 			// C3-S2 kill-list oracle: invisible-to-me is upgraded to
 			// dead-to-ALL only when every HOT-chain member proves dead

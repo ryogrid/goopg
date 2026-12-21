@@ -1060,7 +1060,7 @@ func (o *bitmapHeapScanOp) fetchOneTupleLocked(block storage.BlockNumber, offset
 	}
 
 	// Follow HOT chain + MVCC visibility.
-	tuple, liveSlot, found := followHOTChainNoCopy(o.pageBuf, offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore())
+	tuple, liveSlot, found := followHOTChainNoCopy(o.pageBuf, offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.subxactResolver())
 	if !found {
 		// Present but invisible (a concurrent insert, or deleted at our
 		// snapshot): remember its inserter for the SSI phantom conflict-out.

@@ -23725,7 +23725,7 @@ func truncateRelation(ctx *Context, rel storage.RelFileNode) error {
 			if !transam.TupleVisibleSubxact(tuple.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
 				continue
 			}
-			if serr := storage.PageSetHeapTupleXmax(page, slot, ctx.Tx.XID); serr != nil {
+			if serr := storage.PageSetHeapTupleXmax(page, slot, effectiveWriterXID(ctx)); serr != nil {
 				continue
 			}
 			// Dirty the page and WAL-log the delete, as heap_delete does.
@@ -23735,7 +23735,7 @@ func truncateRelation(ctx *Context, rel storage.RelFileNode) error {
 			// rows (M0146-0089). The VM clear inside keeps an index-only
 			// scan over the refreshed matview from taking these pages as
 			// all-visible (M0146-0063b).
-			if derr := markHeapDeleteDirtyAndClearVM(ctx, s, rel, blk, slot, ctx.Tx.XID, nil); derr != nil {
+			if derr := markHeapDeleteDirtyAndClearVM(ctx, s, rel, blk, slot, effectiveWriterXID(ctx), nil); derr != nil {
 				s.Unlock()
 				ctx.Pool.Unpin(s)
 				return derr

@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/common/pglz"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
@@ -383,7 +382,7 @@ func toastStore(ctx *Context, toastRel storage.RelFileNode, data []byte, compres
 		if err != nil {
 			return nil, err
 		}
-		tuple := storage.NewHeapTuple(ctx.Tx.XID, storage.InvalidTransactionID, body)
+		tuple := storage.NewHeapTuple(effectiveWriterXID(ctx), storage.InvalidTransactionID, body)
 		tuple.Header.SetNatts(len(toastCols))
 		tuple.Header.Infomask |= storage.HeapXmaxInvalid
 			// M0129-S8.3c: stamp the inserting command id (cmin).
@@ -552,7 +551,7 @@ func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([
 			if err != nil {
 				continue
 			}
-			if !transam.TupleVisible(t.Header, ctx.Snap, ctx.Tx.XID, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
+			if !ctx.tupleVisible(&t.Header) {
 				continue
 			}
 			row, err := DecodeHeapTupleRow(toastCols, t, nil)
