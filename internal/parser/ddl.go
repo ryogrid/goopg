@@ -475,135 +475,6 @@ func (p *parser) parseCreate() (Stmt, error) {
 			}
 		}
 		return stmt, nil
-	// CREATE SERVER name ... FOREIGN DATA WRAPPER fdwname [OPTIONS (...)] — register as compat object. M0097-0071.
-	case p.acceptIdentKeyword("server"):
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		// Look for FOREIGN DATA WRAPPER fdwname to record the FDW association, and
-		// an OPTIONS (...) clause so the server's options round-trip through pg_dump
-		// (pg_foreign_server.srvoptions → dumpForeignServer). DU-002 slice 378.
-		var fdwName ObjectName
-		var options []string
-		var serverType, serverVersion string
-		for {
-			tok := p.cur()
-			if tok.Kind == TokenEOF || (tok.Kind == TokenSymbol && tok.Value == ";") {
-				break
-			}
-			// Detect "FOREIGN DATA WRAPPER fdwname".
-			if tok.Kind == TokenKeyword && tok.Keyword == KwForeign {
-				p.advance()
-				if p.acceptIdentKeyword("data") && p.acceptIdentKeyword("wrapper") {
-					fdwName, _ = p.parseObjectName()
-					continue
-				}
-				continue
-			}
-			// Detect "TYPE 'servertype'" / "VERSION 'serverversion'" — each takes a
-			// string literal and round-trips through pg_foreign_server.srvtype /
-			// srvversion (dumpForeignServer re-emits the TYPE/VERSION clauses).
-			// DU-002 slice 381.
-			if (tok.Kind == TokenIdent || tok.Kind == TokenKeyword) && strings.EqualFold(tok.Value, "type") {
-				p.advance()
-				if v := p.cur(); v.Kind == TokenStringLit {
-					serverType = v.Value
-					p.advance()
-				}
-				continue
-			}
-			if (tok.Kind == TokenIdent || tok.Kind == TokenKeyword) && strings.EqualFold(tok.Value, "version") {
-				p.advance()
-				if v := p.cur(); v.Kind == TokenStringLit {
-					serverVersion = v.Value
-					p.advance()
-				}
-				continue
-			}
-			// Detect "OPTIONS ( name 'value', … )".
-			if tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "options") {
-				options = p.scanFDWOptionsList()
-				continue
-			}
-			p.advance()
-		}
-		ns := &CompatNoopStmt{pos: t.Pos, Tag: "CREATE SERVER", ObjType: "server", ObjName: name}
-		if fdwName.Name != "" {
-			ns.TableName = fdwName // reuse TableName field to store FDW association
-		}
-		ns.Options = options
-		ns.ServerType = serverType
-		ns.ServerVersion = serverVersion
-		return ns, nil
-	// CREATE USER MAPPING FOR <user> SERVER <server> [OPTIONS (...)] — register so
-	// it round-trips through pg_dump (pg_user_mappings view → dumpUserMappings).
-	// Only the MAPPING form is parsed here; plain CREATE USER/ROLE is handled at
-	// the server layer (role DDL), so when "mapping" does not follow we return a
-	// parse error and the statement falls through to that path. DU-002 slice 377.
-	case p.acceptIdentKeyword("user"):
-		if !p.acceptIdentKeyword("mapping") {
-			return nil, p.errAtCur("expected MAPPING after CREATE USER")
-		}
-		userName, srvName, umOptions := p.scanUserMappingForServer()
-		ns := &CompatNoopStmt{pos: t.Pos, Tag: "CREATE USER MAPPING", ObjType: "user mapping", ObjName: ObjectName{Name: userName}}
-		ns.TableName = ObjectName{Name: srvName} // reuse TableName for the server association
-		ns.Options = umOptions
-		return ns, nil
-	// CREATE FOREIGN TABLE / CREATE FOREIGN DATA WRAPPER. M0097-0071.
-	// FOREIGN is a reserved keyword so acceptKeyword is required (not acceptIdentKeyword).
-	case p.acceptKeyword(KwForeign):
-		if p.acceptKeyword(KwTable) {
-			// CREATE FOREIGN TABLE name (cols) SERVER server [OPTIONS (...)]
-			return p.parseCreateForeignTableTail(t.Pos)
-		}
-		if p.acceptIdentKeyword("data") {
-			_ = p.acceptIdentKeyword("wrapper")
-			// CREATE FOREIGN DATA WRAPPER name [HANDLER f | NO HANDLER]
-			// [VALIDATOR f | NO VALIDATOR] [OPTIONS (...)] — register as compat
-			// object. The OPTIONS clause (always last) round-trips through pg_dump
-			// (pg_foreign_data_wrapper.fdwoptions → dumpForeignDataWrapper). The
-			// HANDLER/VALIDATOR func names are captured (FDWHandlerFunc/
-			// FDWValidatorFunc) so the executor can resolve them to real pg_proc
-			// OIDs (DU-002 M0119-0004, closing the "func references are skipped"
-			// gap slice 380 left open).
-			name, err := p.parseObjectName()
-			if err != nil {
-				return nil, err
-			}
-			var options []string
-			var handlerFunc, validatorFunc *ObjectName
-			for {
-				tok := p.cur()
-				if tok.Kind == TokenEOF || (tok.Kind == TokenSymbol && tok.Value == ";") {
-					break
-				}
-				// Detect "OPTIONS ( name 'value', … )".
-				if tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "options") {
-					options = p.scanFDWOptionsList()
-					continue
-				}
-				if kind, fn, consumed, err := p.scanFDWFuncClause(); consumed {
-					if err != nil {
-						return nil, err
-					}
-					if kind == "handler" {
-						handlerFunc = fn
-					} else {
-						validatorFunc = fn
-					}
-					continue
-				}
-				p.advance()
-			}
-			ns := &CompatNoopStmt{pos: t.Pos, Tag: "CREATE FOREIGN DATA WRAPPER", ObjType: "foreign-data wrapper", ObjName: name}
-			ns.Options = options
-			ns.FDWHandlerFunc = handlerFunc
-			ns.FDWValidatorFunc = validatorFunc
-			return ns, nil
-		}
-		// Other CREATE FOREIGN ... → skip.
-		return p.parseSkipToSemicolon(t.Pos)
 	// CREATE STATISTICS [IF NOT EXISTS] name [(types)] ON ... FROM table. M0097-0023.
 	case p.acceptIdentKeyword("statistics"):
 		return p.parseCreateStatisticsTail(t.Pos)
@@ -746,183 +617,6 @@ func (p *parser) captureCreateSchemaSubElementSchema() (schema string, hasTarget
 		}
 	}
 	return "", false
-}
-
-// scanUserMappingForServer loosely scans the tail of a
-//
-//	[CREATE|DROP] USER MAPPING [IF ...] FOR <user> SERVER <server> [OPTIONS (...)]
-//
-// statement, returning the mapped user name (the token after FOR), the server
-// name (the token after SERVER), and the OPTIONS list as "name=value" elements,
-// then skipping to the statement terminator. The user may be a role name,
-// PUBLIC, or CURRENT_USER/CURRENT_ROLE/SESSION_USER/USER; goopg keeps only enough
-// to round-trip the mapping (including its OPTIONS) through pg_dump, so the
-// precise user-spec kind is intentionally not modelled. DU-002 slice 377 (OPTIONS:
-// slice 379).
-func (p *parser) scanUserMappingForServer() (user, server string, options []string) {
-	for {
-		tok := p.cur()
-		if tok.Kind == TokenEOF || (tok.Kind == TokenSymbol && tok.Value == ";") {
-			break
-		}
-		if tok.Kind == TokenKeyword && tok.Keyword == KwFor {
-			p.advance()
-			if ut := p.cur(); ut.Kind == TokenIdent || ut.Kind == TokenKeyword {
-				user = ut.Value
-				p.advance()
-			}
-			continue
-		}
-		if tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "server") {
-			p.advance()
-			if st := p.cur(); st.Kind == TokenIdent || st.Kind == TokenKeyword {
-				server = st.Value
-				p.advance()
-			}
-			continue
-		}
-		// OPTIONS ( name 'value', … ) → umoptions text[] elements so the mapping's
-		// options round-trip through pg_dump (pg_user_mappings.umoptions →
-		// dumpUserMappings). Reuses the shared CREATE-form OPTIONS scanner.
-		if tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "options") {
-			options = p.scanFDWOptionsList()
-			continue
-		}
-		p.advance()
-	}
-	return user, server, options
-}
-
-// scanFDWFuncClause recognises one `HANDLER handler_name | NO HANDLER` or
-// `VALIDATOR handler_name | NO VALIDATOR` clause of a CREATE/ALTER FOREIGN
-// DATA WRAPPER statement (gram.y's fdw_option), assuming the cursor is
-// positioned on the leading token. handler_name is a plain (possibly
-// schema-qualified) function name with no parenthesized arg list — PostgreSQL
-// resolves it via a fixed signature (LookupFuncName), mirrored by
-// resolveFDWHandlerFunc/resolveFDWValidatorFunc in the executor. Returns
-// consumed=false (and advances nothing) when the cursor is on neither form,
-// so the caller's generic skip-loop handles it. kind is "handler" or
-// "validator"; fn is nil for the `NO ...` form. DU-002 (M0119-0004).
-func (p *parser) scanFDWFuncClause() (kind string, fn *ObjectName, consumed bool, err error) {
-	tok := p.cur()
-	isHandler := tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "handler")
-	isValidator := tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "validator")
-	if isHandler || isValidator {
-		p.advance()
-		name, perr := p.parseObjectName()
-		if perr != nil {
-			return "", nil, true, perr
-		}
-		if isHandler {
-			return "handler", &name, true, nil
-		}
-		return "validator", &name, true, nil
-	}
-	if tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "no") {
-		next := p.peek(1)
-		nextIsHandler := next.Kind == TokenIdent && strings.EqualFold(next.Value, "handler")
-		nextIsValidator := next.Kind == TokenIdent && strings.EqualFold(next.Value, "validator")
-		if nextIsHandler || nextIsValidator {
-			p.advance() // NO
-			p.advance() // HANDLER|VALIDATOR
-			if nextIsHandler {
-				return "handler", nil, true, nil
-			}
-			return "validator", nil, true, nil
-		}
-	}
-	return "", nil, false, nil
-}
-
-// scanFDWOptionsList consumes an `OPTIONS ( name 'value' [, …] )` clause,
-// assuming the cursor is positioned ON the OPTIONS keyword. Each option is
-// returned as a "name=value" string — the on-disk srvoptions/fdwoptions text[]
-// element form that pg_dump's pg_options_to_table SRF expands. The CREATE form
-// has no ADD/SET/DROP action verbs (those belong to ALTER), so every entry is a
-// bare `name 'value'` pair. A malformed clause (no opening paren / missing
-// value) is tolerated: the helper returns what it has parsed and leaves the
-// cursor for the caller's outer skip loop. DU-002 slice 378.
-func (p *parser) scanFDWOptionsList() []string {
-	p.advance() // consume OPTIONS
-	if c := p.cur(); c.Kind != TokenSymbol || c.Value != "(" {
-		return nil
-	}
-	p.advance() // consume '('
-	var opts []string
-	for {
-		c := p.cur()
-		if c.Kind == TokenEOF || (c.Kind == TokenSymbol && c.Value == ")") {
-			break
-		}
-		if c.Kind == TokenSymbol && c.Value == "," {
-			p.advance()
-			continue
-		}
-		// Option name: an identifier or (rarely) a keyword used as a name.
-		name := c.Value
-		p.advance()
-		// Option value: a string literal.
-		if v := p.cur(); v.Kind == TokenStringLit {
-			opts = append(opts, name+"="+v.Value)
-			p.advance()
-		}
-	}
-	if c := p.cur(); c.Kind == TokenSymbol && c.Value == ")" {
-		p.advance()
-	}
-	return opts
-}
-
-// scanAlterFDWOptionsList parses the verb-tagged option list of
-//
-//	OPTIONS ( [ADD|SET|DROP] name ['value'], … )
-//
-// used by `ALTER FOREIGN TABLE ... ALTER COLUMN col OPTIONS (...)` (PG's
-// alter_generic_option_elem, gram.y). Unlike scanFDWOptionsList (the flat
-// CREATE-time form), each entry here carries an explicit verb; a bare
-// `name 'value'` (no ADD/SET/DROP prefix) defaults to Add, matching PG's
-// DEFELEM_UNSPEC-treated-as-ADD rule. DROP takes no value. Assumes the
-// cursor sits on the OPTIONS token. DU-002 slice 419.
-func (p *parser) scanAlterFDWOptionsList() []FDWOptionChange {
-	p.advance() // consume OPTIONS
-	if c := p.cur(); c.Kind != TokenSymbol || c.Value != "(" {
-		return nil
-	}
-	p.advance() // consume '('
-	var changes []FDWOptionChange
-	for {
-		c := p.cur()
-		if c.Kind == TokenEOF || (c.Kind == TokenSymbol && c.Value == ")") {
-			break
-		}
-		if c.Kind == TokenSymbol && c.Value == "," {
-			p.advance()
-			continue
-		}
-		verb := FDWOptionAdd
-		switch {
-		case p.acceptKeyword(KwAdd):
-			verb = FDWOptionAdd
-		case p.acceptKeyword(KwSet):
-			verb = FDWOptionSet
-		case p.acceptKeyword(KwDrop):
-			verb = FDWOptionDrop
-		}
-		name := p.cur().Value
-		p.advance()
-		value := ""
-		if verb != FDWOptionDrop {
-			if v := p.cur(); v.Kind == TokenStringLit {
-				value = v.Value
-				p.advance()
-			}
-		}
-		changes = append(changes, FDWOptionChange{Verb: verb, Name: name, Value: value})
-	}
-	if c := p.cur(); c.Kind == TokenSymbol && c.Value == ")" {
-		p.advance()
-	}
-	return changes
 }
 
 // parseCreateExtensionTail parses the tail of
@@ -2378,50 +2072,6 @@ func (p *parser) parseCreateConversionTail(pos int, isDefault bool) (Stmt, error
 		ns.ConvToEncoding = toEnc.Value
 		ns.ConvFuncName = funcName
 		ns.ConvDefault = isDefault
-	}
-	return stmt, nil
-}
-
-// parseCreateForeignTableTail parses the tail of CREATE FOREIGN TABLE after the TABLE keyword.
-// Grammar: name [(colDefs)] SERVER servername [OPTIONS (...)]
-// Returns a CreateTableStmt with ForeignServer/ForeignOptions populated so
-// pg_dump's getTables (relkind='f') + pg_foreign_table (ftserver/ftoptions)
-// round-trip the `SERVER ... OPTIONS (...)` clause. DU-002 slice 417 — the
-// column-level `OPTIONS (...)` clause (parseColumnDef) is captured onto
-// ColumnDef.FDWOptions (DU-002 slice 418). Foreign tables are treated as
-// regular tables for storage purposes in goopg v0.
-func (p *parser) parseCreateForeignTableTail(pos int) (Stmt, error) {
-	// Reuse the regular CREATE TABLE parser for name + column list.
-	stmt, err := p.parseCreateTableTail(pos, false)
-	if err != nil {
-		return nil, err
-	}
-	ts, _ := stmt.(*CreateTableStmt)
-	// Consume the SERVER name and optional OPTIONS (...) that follow the
-	// column list.
-	if p.acceptIdentKeyword("server") {
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		if ts != nil {
-			ts.ForeignServer = name.String()
-		}
-	}
-	if tok := p.cur(); tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "options") {
-		opts := p.scanFDWOptionsList()
-		if ts != nil {
-			ts.ForeignOptions = opts
-		}
-	}
-	// Skip anything else up to ';' or EOF (defensive; the grammar has no
-	// further clauses here).
-	for {
-		tok := p.cur()
-		if tok.Kind == TokenEOF || (tok.Kind == TokenSymbol && tok.Value == ";") {
-			break
-		}
-		p.advance()
 	}
 	return stmt, nil
 }
@@ -4999,13 +4649,6 @@ func (p *parser) parseColumnConstraintList(col *ColumnDef) error {
 			default:
 				return p.errAtCur("expected plain, external, extended, or main after STORAGE")
 			}
-		// OPTIONS ( name 'value', … ) — per-column FOREIGN TABLE options
-		// (`c1 int OPTIONS (column_name 'col1')`). Captured onto
-		// catalog.Column.FDWOptions so pg_attribute.attfdwoptions round-trips
-		// through pg_dump (`ALTER FOREIGN TABLE ... ALTER COLUMN ... OPTIONS`).
-		// DU-002 slice 418.
-		case p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "options"):
-			col.FDWOptions = p.scanFDWOptionsList()
 		// GENERATED [ALWAYS|BY DEFAULT] AS IDENTITY or GENERATED ALWAYS AS (expr) STORED (M0096-0008)
 		case p.acceptIdentKeyword("generated"):
 			isAlways := p.acceptIdentKeyword("always")
@@ -6294,45 +5937,6 @@ func (p *parser) parseDrop() (Stmt, error) {
 		}
 		return &DropCompatStmt{pos: t.Pos, ObjType: "database", IfExists: ifExists,
 			Names: names, Behavior: behavior}, nil
-	}
-	// DROP FOREIGN TABLE [IF EXISTS] name [, ...] [CASCADE|RESTRICT] — accepted as no-op.
-	// DROP FOREIGN DATA WRAPPER [IF EXISTS] name [, ...] — accepted as no-op.
-	// PG emits schema-not-found notice for schema-qualified names with non-existent schemas.
-	if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwForeign {
-		p.advance()
-		objType := "foreign table"
-		if p.acceptKeyword(KwTable) {
-			// DROP FOREIGN TABLE — consume TABLE, use "foreign table" type.
-		} else if p.acceptIdentKeyword("data") {
-			// DROP FOREIGN DATA WRAPPER
-			_ = p.acceptIdentKeyword("wrapper")
-			objType = "foreign-data wrapper"
-		}
-		ifExists, names, behavior, err := p.parseDropTail()
-		if err != nil {
-			return nil, err
-		}
-		return &DropCompatStmt{pos: t.Pos, ObjType: objType, IfExists: ifExists,
-			Names: names, Behavior: behavior}, nil
-	}
-	// DROP USER MAPPING [IF EXISTS] FOR <user> SERVER <server> — must be caught
-	// before the generic "user" compat-stub (which would treat MAPPING as a role
-	// name). Records the (user, server) pair so the executor unregisters it.
-	// DU-002 slice 377.
-	if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "user") &&
-		(p.peek(1).Kind == TokenIdent && strings.EqualFold(p.peek(1).Value, "mapping")) {
-		p.advance() // user
-		p.advance() // mapping
-		ifExists := false
-		if p.acceptKeyword(KwIf) {
-			if _, err := p.expectKeyword(KwExists); err != nil {
-				return nil, err
-			}
-			ifExists = true
-		}
-		userName, srvName, _ := p.scanUserMappingForServer() // DROP ignores OPTIONS
-		return &DropCompatStmt{pos: t.Pos, ObjType: "user mapping", IfExists: ifExists,
-			Names: []ObjectName{{Name: userName}, {Name: srvName}}}, nil
 	}
 	// DROP AGGREGATE [IF EXISTS] name ( argtype_list ) [CASCADE|RESTRICT]
 	// PG requires the parenthesised argument-type list; without it the grammar
@@ -9491,107 +9095,18 @@ func (p *parser) parseAlter() (Stmt, error) {
 			return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER " + strings.ToUpper(objIdent)}, nil
 		}
 	}
-	// ALTER FOREIGN DATA WRAPPER name [HANDLER h|NO HANDLER] [VALIDATOR h|NO
-	// VALIDATOR] [OPTIONS ([ADD|SET|DROP] name ['value'], …)] — a structurally
-	// distinct statement from ALTER [FOREIGN] TABLE (no TABLE keyword, no
-	// relation actions), so it must be recognised BEFORE the FOREIGN-TABLE
-	// check below consumes FOREIGN expecting TABLE to follow. Mirrors CREATE
-	// FOREIGN DATA WRAPPER's parsing (captures HANDLER/VALIDATOR func names —
-	// DU-002 M0119-0004, closing the "goopg tracks no funcs" gap slice 380 left
-	// open) but captures the OPTIONS clause as a verb-tagged change list
-	// (ADD/SET/DROP), not a flat replace, since ALTER merges onto the existing
-	// fdwoptions (transformGenericOptions, gram.y AlterFdwStmt) rather than
-	// recreating it. DU-002 slice 421.
-	if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwForeign &&
-		p.peek(1).Kind == TokenIdent && strings.EqualFold(p.peek(1).Value, "data") {
-		p.advance() // consume FOREIGN
-		p.advance() // consume DATA
-		_ = p.acceptIdentKeyword("wrapper")
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		var changes []FDWOptionChange
-		var handlerFunc, validatorFunc *ObjectName
-		var handlerGiven, validatorGiven bool
-		for {
-			tok := p.cur()
-			if tok.Kind == TokenEOF || (tok.Kind == TokenSymbol && tok.Value == ";") {
-				break
-			}
-			if tok.Kind == TokenIdent && strings.EqualFold(tok.Value, "options") {
-				changes = p.scanAlterFDWOptionsList()
-				continue
-			}
-			if kind, fn, consumed, err := p.scanFDWFuncClause(); consumed {
-				if err != nil {
-					return nil, err
-				}
-				if kind == "handler" {
-					handlerFunc, handlerGiven = fn, true
-				} else {
-					validatorFunc, validatorGiven = fn, true
-				}
-				continue
-			}
-			p.advance()
-		}
-		return &CompatNoopStmt{
-			pos: t.Pos, Tag: "ALTER FOREIGN DATA WRAPPER", ObjType: "foreign-data wrapper", ObjName: name,
-			FDWOptionChanges: changes,
-			FDWHandlerFunc:   handlerFunc, FDWHandlerGiven: handlerGiven,
-			FDWValidatorFunc: validatorFunc, FDWValidatorGiven: validatorGiven,
-		}, nil
-	}
-	// ALTER SERVER name [OWNER TO role | RENAME TO name | OPTIONS (...)
-	// | VERSION 'ver'] — compat no-op for pg_dump round-trip. The server
-	// was already registered by CREATE SERVER; ALTER only needs to be
-	// accepted without error. DU-002 slice 376 follow-up (M0119-0004).
-	if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "server") {
-		p.advance() // consume SERVER
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		// Consume trailing clauses up to the terminator.
-		for p.cur().Kind != TokenEOF && !(p.cur().Kind == TokenSymbol && p.cur().Value == ";") {
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				depth := 1
-				p.advance()
-				for depth > 0 && p.cur().Kind != TokenEOF {
-					if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-						depth++
-					} else if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-						depth--
-					}
-					if depth > 0 {
-						p.advance()
-					}
-				}
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-					p.advance()
-				}
-				continue
-			}
-			p.advance()
-		}
-		return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER SERVER", ObjType: "server", ObjName: name}, nil
-	}
-	// ALTER FOREIGN TABLE ... shares the plain ALTER TABLE grammar below (IF
-	// EXISTS, ONLY, name, comma-separated actions) — FOREIGN is simply
-	// consumed here so the rest of this function (including the ALTER
-	// COLUMN ... OPTIONS (...) case, DU-002 slice 419) applies unchanged.
-	// Only consumed when TABLE follows: ALTER FOREIGN DATA WRAPPER is handled
-	// above and never reaches here.
-	if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwForeign &&
-		p.peek(1).Kind == TokenKeyword && p.peek(1).Keyword == KwTable {
-		p.advance() // consume FOREIGN
+	// ALTER FOREIGN TABLE with an action the grammar does not cover.
+	foreign := p.cur().Kind == TokenKeyword && p.cur().Keyword == KwForeign &&
+		p.peek(1).Kind == TokenKeyword && p.peek(1).Keyword == KwTable
+	if foreign {
+		p.advance()
 	}
 	// ALTER TABLE [IF EXISTS] [ONLY] name …
 	if _, err := p.expectKeyword(KwTable); err != nil {
 		return nil, err
 	}
-	stmt := &AlterTableStmt{pos: t.Pos}
+	stmt := newAlterTable(foreign, ObjectName{})
+	stmt.pos = t.Pos
 	if p.acceptKeyword(KwIf) {
 		if _, err := p.expectKeyword(KwExists); err != nil {
 			return nil, err
@@ -9851,20 +9366,6 @@ func (p *parser) parseAlter() (Stmt, error) {
 		stmt.EnableDisableTrigger = isTrigger
 		return stmt, nil
 	}
-	// OPTIONS ( [ADD|SET|DROP] name ['value'], … ) — ALTER FOREIGN TABLE's
-	// table-level generic option list (AT_GenericOptions in real PG), the
-	// counterpart of the ALTER COLUMN ... OPTIONS (...) case below but without
-	// an ALTER COLUMN prefix. Sets pg_foreign_table.ftoptions. The executor
-	// rejects this on a non-foreign table. DU-002 slice 420, closes the
-	// loop #56 deferral-ledger resume point.
-	if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "options") {
-		changes := p.scanAlterFDWOptionsList()
-		stmt.Actions = append(stmt.Actions, AlterTableAction{
-			Kind:             AlterTableSetForeignOptions,
-			FDWOptionChanges: changes,
-		})
-		return stmt, nil
-	}
 	// DROP CONSTRAINT name [RESTRICT|CASCADE] — real action (M0097-0036).
 	// DROP sub-commands (DROP COLUMN, DROP CONSTRAINT) are handled by
 	// parseAlterTableAction() to support comma-separated multi-action ALTER TABLE
@@ -10041,18 +9542,6 @@ func (p *parser) parseAlterColumnAction() (AlterTableAction, error) {
 		colName = p.cur().Value
 		colPos = p.cur().Pos
 		p.advance()
-	}
-	// OPTIONS ( [ADD|SET|DROP] name ['value'], … ) — ALTER FOREIGN TABLE's
-	// per-column generic option list (AT_AlterColumnGenericOptions in real
-	// PG). The executor rejects this on a non-foreign table. DU-002 slice
-	// 419, closes the loop #55 deferral-ledger resume point.
-	if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "options") {
-		changes := p.scanAlterFDWOptionsList()
-		return AlterTableAction{
-			Kind:             AlterTableAlterColumnOptions,
-			ColumnName:       colName,
-			FDWOptionChanges: changes,
-		}, nil
 	}
 	// Check for SET (options) or SET STORAGE pattern.
 	if p.acceptIdentKeyword("set") || p.acceptKeyword(KwSet) {

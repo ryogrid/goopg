@@ -4,13 +4,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
 // postgresqlFDWValidatorOID is pg_proc's postgresql_fdw_validator(text[],
 // oid), the one validator PostgreSQL ships (foreign.c). It is not a user
-// routine, so resolveFDWValidatorFunc falls back to it by name.
+// routine, so lookupFDWValidator knows it by name.
 const postgresqlFDWValidatorOID = 2316
 
 // The catalog whose options a validator is checking — the second argument
@@ -57,15 +56,17 @@ func builtinFDWValidatorOID(name parser.ObjectName) (uint32, bool) {
 	return 0, false
 }
 
-// validateFDWOptions runs a wrapper's validator over the options destined for
-// catalogOID, as transformGenericOptions does after merging an OPTIONS clause.
-// Only the built-in postgresql_fdw_validator is evaluated; a user-defined
-// validator function is recorded but not invoked (see the M0122-0015g ledger
-// row). options are "name=value" elements.
-func validateFDWOptions(validatorOID uint32, options []string, catalogOID uint32) *ExecError {
-	if validatorOID != postgresqlFDWValidatorOID {
-		return nil
+// callFDWValidator has a wrapper's validator check the options destined for
+// catalogOID.
+func callFDWValidator(ctx *Context, validatorOID uint32, options []string, catalogOID uint32) error {
+	if validatorOID == postgresqlFDWValidatorOID {
+		return postgresqlFDWValidator(options, catalogOID)
 	}
+	return nil
+}
+
+// postgresqlFDWValidator is postgresql_fdw_validator (foreign.c).
+func postgresqlFDWValidator(options []string, catalogOID uint32) error {
 	for _, o := range options {
 		name := o
 		if i := strings.IndexByte(o, '='); i >= 0 {
@@ -148,18 +149,4 @@ func levenshtein(a, b string) int {
 		prev, cur = cur, prev
 	}
 	return prev[len(rb)]
-}
-
-// fdwValidatorForServer returns the validator of the wrapper the named server
-// uses, in dbOid's database (0 when the server or wrapper is unknown).
-func fdwValidatorForServer(im *catalog.InMemory, server string, dbOid uint32) uint32 {
-	srv, ok := im.LookupForeignServer(server, dbOid)
-	if !ok || srv == nil {
-		return 0
-	}
-	fdw, ok := im.LookupForeignDataWrapper(srv.FdwName, srv.DBOid)
-	if !ok || fdw == nil {
-		return 0
-	}
-	return fdw.ValidatorOID
 }

@@ -2269,6 +2269,8 @@ func publicSchemaVisible(getSetting func(name string) (string, bool)) bool {
 func compatNoopCommandTag(sql string) (string, bool) {
 	norm := normalizeCompatSQL(sql)
 	switch {
+	case isUserMappingDDL(norm):
+		return "", false
 	case strings.HasPrefix(norm, "create user "), strings.HasPrefix(norm, "create role "):
 		return "CREATE ROLE", true
 	case strings.HasPrefix(norm, "create schema "), norm == "create schema":

@@ -926,6 +926,8 @@ type colSpec struct {
 	checkNotEnforced bool
 	storage          string
 	nnOccur          []colNotNullOccurrence
+	fdwOptions       []FDWOptionChange
+	keyPos           int
 }
 
 // tableElem is one element of a CREATE TABLE parens list: a column spec or a
@@ -993,6 +995,11 @@ type colConstraints struct {
 	// single notNull flag cannot: `CONSTRAINT foo NOT NULL CONSTRAINT bar NOT
 	// NULL` is a 42601 upstream and was silently collapsing to one.
 	nnOccur []colNotNullOccurrence
+	// fdwOptions is OPTIONS (...); sawQual notes that a ColQualList element was
+	// read, after which OPTIONS is a syntax error.
+	fdwOptions []FDWOptionChange
+	sawQual    bool
+	keyPos     int // of the first PRIMARY KEY, UNIQUE or REFERENCES
 	// lastCon / sawEnforced mirror parse_utilcmd.c transformConstraintAttrs'
 	// lastprimarycon and saw_enforced: an ENFORCED attribute binds to the
 	// constraint element it FOLLOWS, is legal only on CHECK and FOREIGN KEY,
@@ -1043,6 +1050,7 @@ type colConstraint struct {
 	seq  *identityOpts   // identity_*: the `(START WITH n ...)` option list
 	name string          // `CONSTRAINT name` prefix; legacy keeps it only for NOT NULL / UNIQUE / CHECK
 	notEnforced bool     // check: trailing NOT ENFORCED
+	fdwOptions []FDWOptionChange
 }
 
 // identityOpts carries an identity column's sequence options — legacy's

@@ -18,191 +18,12 @@
 create_table_stmt:
 		CREATE opt_create_modifier TABLE opt_if_not_exists qualified_name '(' opt_table_element_list ')' ct_tail_list opt_tablespace
 			{
-				elems := $7.([]*tableElem)
-				var cols []ColumnDef
-				var pk []string
-				var uqs [][]string
-				var uqIncludes [][]string
-				var uqNullsNotDistinct, uqDeferrable, uqInitiallyDeferred []bool
-				var named []TableConstraintDef
-				var exclusions []TableConstraintDef
-				var likes []ObjectName
-				var bodyOrder []string
-				var namedChecks []PartitionCheckConstraint
-				var fks []TableForeignKeyDef
-				var pkIncl []string
-				var pkDeferrable, pkInitiallyDeferred bool
-				var checks []string
-				var checkNoInherit, checkNotEnforced []bool
-				var nnNames, nnCols []string
-				hasNoInheritCheck := false
-				var nnNoInherit []bool
-				for _, e := range elems {
-					switch {
-					case e.col != nil:
-						c := e.col
-						cd := NewColumnDefAt(c.namePos, c.typePos, c.name, NewColumnType(c.schema, c.typ, c.args, c.isArray))
-						cd.NotNull = c.notNull || c.primary
-						cd.NotNullExplicit = c.notNull
-						cd.Primary = c.primary
-						cd.Unique = c.unique
-						cd.UniqueNullsNotDistinct = c.nullsNotDistinct
-						cd.GeneratedAlways = c.genAlways
-						cd.GeneratedExpr = c.genExpr
-						cd.GeneratedVirtual = c.genVirtual
-						cd.IdentityColumn = c.identity
-						cd.IdentityAlways = c.identityAlways
-						applyIdentityOpts(cd, c.identitySeq)
-						copyColConstraints(cd, c.collation, c.compression, c.nnName, c.uqName, c.checkName, c.nnNoInherit, c.checkNoInherit, c.checkNotEnforced, c.storage)
-						applyNotNullOccurrences(yylex, cd, c.nnOccur)
-						// The attrs attach to whichever constraint the column
-						// actually declared (legacy threads pointers to the
-						// specific flag pair).
-						if c.unique {
-							cd.UniqueDeferrable = c.deferrable
-							cd.UniqueInitiallyDeferred = c.initiallyDeferred
-						}
-						if c.primary {
-							cd.PrimaryDeferrable = c.deferrable
-							cd.PrimaryInitiallyDeferred = c.initiallyDeferred
-						}
-						if c.fkInfo != nil {
-							cd.FKDeferrable = c.deferrable
-							cd.FKInitiallyDeferred = c.initiallyDeferred
-						}
-						cd.DefaultExpr = c.defExpr
-						if c.checkText != "" {
-							cd.CheckExpr = c.checkText
-						}
-						if c.fkInfo != nil {
-							cd.RefTable = c.fkInfo.refTable
-							cd.RefColumns = c.fkInfo.refCols
-							cd.OnDelete = c.fkInfo.onDel
-							cd.OnUpdate = c.fkInfo.onUp
-							cd.OnDeleteSetCols = c.fkInfo.delSetCols
-							cd.FKMatchFull = c.fkInfo.matchFull
-							cd.FKNotValid, cd.FKNotEnforced = c.fkNotValid, c.fkNotEnforced
-						}
-						cols = append(cols, *cd)
-						bodyOrder = append(bodyOrder, c.name)
-						if c.primary {
-							// Legacy records a column-level PRIMARY KEY in the
-							// statement's PrimaryKey list as well as on the
-							// ColumnDef; downstream DDL reads the list.
-							pk = append(pk, c.name)
-						}
-					default:
-						pk = append(pk, e.pk...)
-						if len(e.pk) > 0 {
-							pkIncl = e.pkIncl
-							if a := e.pkAttrs; a != nil {
-								pkDeferrable, pkInitiallyDeferred = a.deferrable, a.initiallyDeferred
-							}
-						}
-						for _, u := range e.uq {
-							// TableUniques has four PARALLEL slices; legacy
-							// appends to all five per anonymous UNIQUE
-							// (internal/parser/ddl.go:3958-4016), and canonDump
-							// distinguishes ∅ from [false].
-							uqs = append(uqs, u)
-							uqIncludes = append(uqIncludes, e.uqIncl)
-							uqNullsNotDistinct = append(uqNullsNotDistinct, e.uqNND)
-							def, initDef := false, false
-							if a := e.uqAttrs; a != nil {
-								def, initDef = a.deferrable, a.initiallyDeferred
-							}
-							uqDeferrable = append(uqDeferrable, def)
-							uqInitiallyDeferred = append(uqInitiallyDeferred, initDef)
-						}
-						if e.fkDef != nil {
-							fks = append(fks, *e.fkDef)
-						}
-						if e.namedPk != nil {
-							named = append(named, *e.namedPk)
-						}
-						if e.namedUq != nil {
-							named = append(named, *e.namedUq)
-						}
-						if e.exclusion != nil {
-							exclusions = append(exclusions, *e.exclusion)
-						}
-						if e.notNull != nil {
-							nnNames = append(nnNames, e.notNull.name)
-							nnCols = append(nnCols, e.notNull.col)
-							nnNoInherit = append(nnNoInherit, e.notNull.noInherit)
-							// Legacy ALSO emits a ColumnDef with an EMPTY type
-							// for the standalone item — but ONLY when the
-							// column has no definition of its own in the same
-							// list, where the NOT NULL is just an attribute of
-							// an existing column instead.
-							if !elemsDefineColumn(elems, e.notNull.col) {
-							ncd := NewColumnDef(e.notNull.col, NewColumnType("", "", nil, false))
-							// NotNullExplicit stays FALSE: legacy sets it only
-							// for a NOT NULL written on the column itself.
-							ncd.NotNull = true
-							ncd.NotNullNoInherit = e.notNull.noInherit
-							ncd.NotNullConstraintName = e.notNull.name
-							cols = append(cols, *ncd)
-							bodyOrder = append(bodyOrder, e.notNull.col)
-							}
-						}
-						if e.like != nil {
-							likes = append(likes, *e.like)
-							// Legacy interleaves a "@@LIKE:<dotted name>"
-							// marker into BodyOrder at the element's position,
-							// so BodyOrder has to be built in the loop rather
-							// than from the column list afterwards.
-							mk := e.like.Name
-							if e.like.Schema != "" {
-								mk = e.like.Schema + "." + mk
-							}
-							bodyOrder = append(bodyOrder, "@@LIKE:"+mk+e.likeOpts)
-						}
-						if e.check != "" {
-							if e.checkName != "" {
-								// CONSTRAINT c CHECK (...) -> TableNamedChecks,
-								// and legacy does NOT touch the anonymous
-								// parallel slices for it (ddl.go:4191-4238).
-								namedChecks = append(namedChecks, PartitionCheckConstraint{Name: e.checkName, Expr: e.check, NoInherit: e.checkNoInh, NotEnforced: e.checkNotEnf})
-							} else {
-								checks = append(checks, e.check)
-								checkNoInherit = append(checkNoInherit, e.checkNoInh)
-								checkNotEnforced = append(checkNotEnforced, e.checkNotEnf)
-							}
-							if e.checkNoInh {
-								hasNoInheritCheck = true
-							}
-						}
-					}
-				}
-				tbl := objectNameFromQn($5)
- 	ct := NewCreateTableStmt(0, tbl, cols, pk)
-				ct.BodyOrder = bodyOrder
+				ct := createTableFromElems(yylex, objectNameFromQn($5), $7.([]*tableElem))
 				if pfx := $2.(*createPrefix); pfx != nil {
 					ct.Temporary = pfx.temporary
 					ct.Unlogged = pfx.unlogged
 				}
 				ct.IfNotExists = $4
-				ct.TableUniques = uqs
-				ct.TableUniqueIncludes = uqIncludes
-				ct.TableUniqueNullsNotDistinct = uqNullsNotDistinct
-				ct.TableUniqueDeferrable = uqDeferrable
-				ct.TableUniqueInitiallyDeferred = uqInitiallyDeferred
-				ct.NamedConstraints = named
-				ct.TableExclusions = exclusions
-				ct.LikeTables = likes
-				ct.TableNamedChecks = namedChecks
-				ct.TableForeignKeys = fks
-				ct.PrimaryKeyInclude = pkIncl
-				ct.PrimaryKeyDeferrable = pkDeferrable
-				ct.PrimaryKeyInitiallyDeferred = pkInitiallyDeferred
-				ct.TableNotNullNames = nnNames
-				ct.TableNotNullCols = nnCols
-				ct.TableNotNullNoInherit = nnNoInherit
-				ct.TableChecks = checks
-				ct.TableHasNoInheritCheck = hasNoInheritCheck
-				ct.TableCheckNoInherit = checkNoInherit
-				ct.TableCheckNotEnforced = checkNotEnforced
 				tail := $9
 				ct.Tablespace = $10
 				ct.OnCommit = tail.onCommit
@@ -374,6 +195,7 @@ table_element:
 				cs.nnNoInherit, cs.checkNoInherit = cc.nnNoInherit, cc.checkNoInherit
 				cs.checkNotEnforced, cs.storage = cc.checkNotEnforced, cc.storage
 				cs.nnOccur = cc.nnOccur
+				cs.fdwOptions, cs.keyPos = cc.fdwOptions, cc.keyPos
 				$$ = &tableElem{col: cs}
 			}
 	| PRIMARY KEY pk_cols opt_include opt_constr_attrs
@@ -1311,10 +1133,10 @@ alter_system_stmt:
    RENAME TO. Multi-action lists, DROP DEFAULT/NOT NULL, SET forms and
    partition actions arrive in later slices. */
 alter_table_stmt:
-		ALTER TABLE opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star alter_action_list
+		ALTER alter_table_kind opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star alter_action_list
 			{
 				acts := $7.([]AlterTableAction)
-				st := NewAlterTableStmt(0, objectNameFromQn($5))
+				st := newAlterTable($2, objectNameFromQn($5))
 				st.IfExists = $3
 				st.Only = $4
 				st.Actions = acts
@@ -1323,9 +1145,9 @@ alter_table_stmt:
 	/* ENABLE / DISABLE [ALWAYS|REPLICA] TRIGGER {name | ALL | USER}
 	   (gram.y alter_table_cmd AT_EnableTrig* / AT_DisableTrig*).
 	   trigger_toggle is {fire mode, target kind, trigger name}. M0146-0082. */
-	| ALTER TABLE opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star trigger_toggle
+	| ALTER alter_table_kind opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star trigger_toggle
 			{
-				st := NewAlterTableStmt(0, objectNameFromQn($5))
+				st := newAlterTable($2, objectNameFromQn($5))
 				st.IfExists = $3
 				st.Only = $4
 				st.EnableDisableTrigger = true
@@ -1333,39 +1155,39 @@ alter_table_stmt:
 				st.TriggerFireMode, st.TriggerTargetKind, st.TriggerName = tt[0], tt[1], tt[2]
 				$$ = st
 			}
-	| ALTER TABLE opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star OWNER TO ColId
+	| ALTER alter_table_kind opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star OWNER TO ColId
 			{
-				st := NewAlterTableStmt(0, objectNameFromQn($5))
+				st := newAlterTable($2, objectNameFromQn($5))
 				st.IfExists = $3
 				st.Only = $4
 				st.OwnerTo = $9
 				$$ = st
 			}
-	| ALTER TABLE opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star SET SCHEMA ColId
+	| ALTER alter_table_kind opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star SET SCHEMA ColId
 			{
-				st := NewAlterTableStmt(0, objectNameFromQn($5))
+				st := newAlterTable($2, objectNameFromQn($5))
 				st.IfExists = $3
 				st.Only = $4
 				st.SetSchema = $9
 				$$ = st
 			}
-	| ALTER TABLE opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star SET LOGGED
+	| ALTER alter_table_kind opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star SET LOGGED
 			{
-				st := NewAlterTableStmt(0, objectNameFromQn($5))
+				st := newAlterTable($2, objectNameFromQn($5))
 				st.IfExists = $3
 				st.SetLogged = "logged"
 				$$ = st
 			}
-	| ALTER TABLE opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star SET UNLOGGED
+	| ALTER alter_table_kind opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star SET UNLOGGED
 			{
-				st := NewAlterTableStmt(0, objectNameFromQn($5))
+				st := newAlterTable($2, objectNameFromQn($5))
 				st.IfExists = $3
 				st.SetLogged = "unlogged"
 				$$ = st
 			}
-	| ALTER TABLE opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star SET '(' str_pair_list ')'
+	| ALTER alter_table_kind opt_if_exists_drop opt_ONLY_kw qualified_name opt_inh_star SET '(' str_pair_list ')'
 			{
-				st := NewAlterTableStmt(0, objectNameFromQn($5))
+				st := newAlterTable($2, objectNameFromQn($5))
 				st.IfExists = $3
 				a := NewATActionAt(AlterTableSetReloptions, $<p>7)
 				m := map[string]string{}
@@ -1379,6 +1201,11 @@ alter_table_stmt:
 				st.Actions = []AlterTableAction{*a}
 				$$ = st
 			}
+
+/* AlterTableStmt.objtype: OBJECT_TABLE or OBJECT_FOREIGN_TABLE. */
+alter_table_kind:
+		TABLE             { $$ = false }
+	| FOREIGN TABLE     { $$ = true }
 
 alter_action_list:
 		alter_table_action
@@ -1425,6 +1252,7 @@ alter_table_action:
 				cd.IdentityColumn, cd.IdentityAlways = cc.identity, cc.identityAlways
 				applyIdentityOpts(cd, cc.identitySeq)
 				copyColConstraints(cd, cc.collation, cc.compression, cc.nnName, cc.uqName, cc.checkName, cc.nnNoInherit, cc.checkNoInherit, cc.checkNotEnforced, cc.storage)
+				cd.FDWOptions, cd.KeyConstraintPos = cc.fdwOptions, cc.keyPos
 				applyNotNullOccurrences(yylex, cd, cc.nnOccur)
 				a := NewATActionAt(AlterTableAddColumn, $<p>2)
 				a.Column = *cd
@@ -1461,6 +1289,7 @@ alter_table_action:
 				cd.IdentityColumn, cd.IdentityAlways = cc.identity, cc.identityAlways
 				applyIdentityOpts(cd, cc.identitySeq)
 				copyColConstraints(cd, cc.collation, cc.compression, cc.nnName, cc.uqName, cc.checkName, cc.nnNoInherit, cc.checkNoInherit, cc.checkNotEnforced, cc.storage)
+				cd.FDWOptions, cd.KeyConstraintPos = cc.fdwOptions, cc.keyPos
 				applyNotNullOccurrences(yylex, cd, cc.nnOccur)
 				a := NewATActionAt(AlterTableAddColumn, $<p>2)
 				a.Column = *cd
@@ -1497,6 +1326,7 @@ alter_table_action:
 				cd.IdentityColumn, cd.IdentityAlways = cc.identity, cc.identityAlways
 				applyIdentityOpts(cd, cc.identitySeq)
 				copyColConstraints(cd, cc.collation, cc.compression, cc.nnName, cc.uqName, cc.checkName, cc.nnNoInherit, cc.checkNoInherit, cc.checkNotEnforced, cc.storage)
+				cd.FDWOptions, cd.KeyConstraintPos = cc.fdwOptions, cc.keyPos
 				applyNotNullOccurrences(yylex, cd, cc.nnOccur)
 				a := NewATActionAt(AlterTableAddColumn, $<p>2)
 				a.IfExists = true
@@ -1534,6 +1364,7 @@ alter_table_action:
 				cd.IdentityColumn, cd.IdentityAlways = cc.identity, cc.identityAlways
 				applyIdentityOpts(cd, cc.identitySeq)
 				copyColConstraints(cd, cc.collation, cc.compression, cc.nnName, cc.uqName, cc.checkName, cc.nnNoInherit, cc.checkNoInherit, cc.checkNotEnforced, cc.storage)
+				cd.FDWOptions, cd.KeyConstraintPos = cc.fdwOptions, cc.keyPos
 				applyNotNullOccurrences(yylex, cd, cc.nnOccur)
 				a := NewATActionAt(AlterTableAddColumn, $<p>2)
 				a.IfExists = true
@@ -1628,6 +1459,19 @@ alter_table_action:
 				a := NewATActionAt(AlterTableRenameColumn, $<p>3)
 				a.OldColumnName = $3
 				a.NewName = $5
+				$$ = a
+			}
+	/* AT_AlterColumnGenericOptions and AT_GenericOptions. */
+	| ALTER opt_COLUMN ColId alter_generic_options
+			{
+				a := NewATActionAt(AlterTableAlterColumnOptions, $<p>3)
+				a.ColumnName, a.FDWOptionChanges = $3, $4
+				$$ = a
+			}
+	| alter_generic_options
+			{
+				a := NewATActionAt(AlterTableSetForeignOptions, $<p>1)
+				a.FDWOptionChanges = $1
 				$$ = a
 			}
 	| VALIDATE CONSTRAINT ColId
@@ -3988,3 +3832,146 @@ alter_matview_stmt:
 				st.SetSchema = $7
 				$$ = st
 			}
+
+/* ============================================================================
+   Foreign data (gram.y CreateFdwStmt .. AlterUserMappingStmt).
+   ========================================================================= */
+
+foreign_stmt:
+		CREATE FOREIGN DATA_P WRAPPER ColId opt_fdw_options create_generic_options
+			{ $$ = &CreateFdwStmt{pos: $<p>1, Name: $5, FuncOptions: $6, Options: $7} }
+	| ALTER FOREIGN DATA_P WRAPPER ColId opt_fdw_options alter_generic_options
+			{ $$ = &AlterFdwStmt{pos: $<p>1, Name: $5, FuncOptions: $6, Options: $7} }
+	| ALTER FOREIGN DATA_P WRAPPER ColId fdw_options
+			{ $$ = &AlterFdwStmt{pos: $<p>1, Name: $5, FuncOptions: $6} }
+	| ALTER FOREIGN DATA_P WRAPPER ColId RENAME TO ColId
+			{ $$ = &AlterFdwStmt{pos: $<p>1, Name: $5, RenameTo: $8} }
+	| ALTER FOREIGN DATA_P WRAPPER ColId OWNER TO role_spec
+			{ r := $8; $$ = &AlterFdwStmt{pos: $<p>1, Name: $5, OwnerTo: &r} }
+
+	| CREATE SERVER ColId opt_server_type opt_server_version FOREIGN DATA_P WRAPPER ColId create_generic_options
+			{ $$ = &CreateForeignServerStmt{pos: $<p>1, Name: $3, Type: $4, Version: $5, FdwName: $9, Options: $10} }
+	| CREATE SERVER IF_P NOT EXISTS ColId opt_server_type opt_server_version FOREIGN DATA_P WRAPPER ColId create_generic_options
+			{ $$ = &CreateForeignServerStmt{pos: $<p>1, IfNotExists: true, Name: $6, Type: $7, Version: $8, FdwName: $12, Options: $13} }
+	| ALTER SERVER ColId server_version alter_generic_options
+			{ $$ = &AlterForeignServerStmt{pos: $<p>1, Name: $3, HasVersion: true, Version: $4, Options: $5} }
+	| ALTER SERVER ColId server_version
+			{ $$ = &AlterForeignServerStmt{pos: $<p>1, Name: $3, HasVersion: true, Version: $4} }
+	| ALTER SERVER ColId alter_generic_options
+			{ $$ = &AlterForeignServerStmt{pos: $<p>1, Name: $3, Options: $4} }
+	| ALTER SERVER ColId RENAME TO ColId
+			{ $$ = &AlterForeignServerStmt{pos: $<p>1, Name: $3, RenameTo: $6} }
+	| ALTER SERVER ColId OWNER TO role_spec
+			{ r := $6; $$ = &AlterForeignServerStmt{pos: $<p>1, Name: $3, OwnerTo: &r} }
+
+	| CREATE USER MAPPING FOR auth_ident SERVER ColId create_generic_options
+			{ $$ = &CreateUserMappingStmt{pos: $<p>1, User: $5, Server: $7, Options: $8} }
+	| CREATE USER MAPPING IF_P NOT EXISTS FOR auth_ident SERVER ColId create_generic_options
+			{ $$ = &CreateUserMappingStmt{pos: $<p>1, IfNotExists: true, User: $8, Server: $10, Options: $11} }
+	| ALTER USER MAPPING FOR auth_ident SERVER ColId alter_generic_options
+			{ $$ = &AlterUserMappingStmt{pos: $<p>1, User: $5, Server: $7, Options: $8} }
+	| DROP USER MAPPING FOR auth_ident SERVER ColId
+			{ $$ = &DropUserMappingStmt{pos: $<p>1, User: $5, Server: $7} }
+	| DROP USER MAPPING IF_P EXISTS FOR auth_ident SERVER ColId
+			{ $$ = &DropUserMappingStmt{pos: $<p>1, IfExists: true, User: $7, Server: $9} }
+
+	/* CreateForeignTableStmt is a CreateStmt plus server and options: here a
+	   CreateTableStmt whose ForeignServer is set. */
+	| CREATE FOREIGN TABLE opt_if_not_exists qualified_name '(' opt_table_element_list ')' opt_ft_inherit SERVER ColId create_generic_options
+			{
+				ct := createTableFromElems(yylex, objectNameFromQn($5), $7.([]*tableElem))
+				ct.pos, ct.IfNotExists, ct.Inherits = $<p>1, $4, $9
+				ct.ForeignServer, ct.ForeignOptions = $11, $12
+				$$ = ct
+			}
+	| CREATE FOREIGN TABLE opt_if_not_exists qualified_name ft_partition_of SERVER ColId create_generic_options
+			{
+				ct := NewCreateTableStmt($<p>1, objectNameFromQn($5), nil, nil)
+				ct.IfNotExists = $4
+				ct.PartitionOf = partitionOfFromTail($6)
+				ct.ForeignServer, ct.ForeignOptions = $8, $9
+				$$ = ct
+			}
+
+	| IMPORT_P FOREIGN SCHEMA ColId import_qualification FROM SERVER ColId INTO ColId create_generic_options
+			{
+				q := $5.(*importQual)
+				$$ = &ImportForeignSchemaStmt{pos: $<p>1, RemoteSchema: $4, ListType: q.listType, Tables: q.tables,
+					Server: $8, LocalSchema: $10, Options: $11}
+			}
+
+ft_partition_of:
+		PARTITION OF qualified_name part_bound_spec2
+			{ $$ = partitionOfTail(objectNameFromQn($3), $4.(*partBound), nil) }
+	| PARTITION OF qualified_name '(' partof_elem_list ')' part_bound_spec2
+			{ $$ = partitionOfTail(objectNameFromQn($3), $7.(*partBound), $5.([]*partOfElem)) }
+
+opt_ft_inherit:
+		/* empty */                    { $$ = nil }
+	| INHERITS '(' drop_name_list ')'   { $$ = $3 }
+
+import_qualification:
+		/* empty */                                { $$ = &importQual{} }
+	| LIMIT TO '(' drop_name_list ')'             { $$ = &importQual{listType: ImportLimitTo, tables: $4} }
+	| EXCEPT '(' drop_name_list ')'               { $$ = &importQual{listType: ImportExcept, tables: $3} }
+
+opt_fdw_options:
+		/* empty */      { $$ = nil }
+	| fdw_options        { $$ = $1 }
+
+fdw_options:
+		fdw_option                { $$ = []FDWFuncOption{$1} }
+	| fdw_options fdw_option    { $$ = append($1, $2) }
+
+fdw_option:
+		HANDLER qualified_name      { n := objectNameFromQn($2); $$ = FDWFuncOption{Name: "handler", Func: &n, Pos: $<p>1} }
+	| NO HANDLER                    { $$ = FDWFuncOption{Name: "handler", Pos: $<p>1} }
+	| VALIDATOR qualified_name      { n := objectNameFromQn($2); $$ = FDWFuncOption{Name: "validator", Func: &n, Pos: $<p>1} }
+	| NO VALIDATOR                  { $$ = FDWFuncOption{Name: "validator", Pos: $<p>1} }
+
+opt_server_type:
+		/* empty */         { $$ = nil }
+	| TYPE_P SCONST         { s := $2; $$ = &s }
+
+server_version:
+		VERSION_P SCONST      { s := $2; $$ = &s }
+	| VERSION_P NULL_P        { $$ = nil }
+
+opt_server_version:
+		/* empty */         { $$ = nil }
+	| server_version        { $$ = $1 }
+
+create_generic_options:
+		/* empty */                          { $$ = nil }
+	| OPTIONS '(' generic_option_list ')'    { $$ = $3 }
+
+generic_option_list:
+		generic_option_elem                             { $$ = []FDWOptionChange{$1} }
+	| generic_option_list ',' generic_option_elem     { $$ = append($1, $3) }
+
+alter_generic_options:
+		OPTIONS '(' alter_generic_option_list ')'     { $$ = $3 }
+
+alter_generic_option_list:
+		alter_generic_option_elem                                 { $$ = []FDWOptionChange{$1} }
+	| alter_generic_option_list ',' alter_generic_option_elem   { $$ = append($1, $3) }
+
+alter_generic_option_elem:
+		generic_option_elem           { $$ = $1 }
+	| SET generic_option_elem         { $$ = $2; $$.Verb = FDWOptionSet }
+	| ADD_P generic_option_elem       { $$ = $2 }
+	| DROP as_col_label               { $$ = FDWOptionChange{Verb: FDWOptionDrop, Name: $2} }
+
+generic_option_elem:
+		as_col_label SCONST           { $$ = FDWOptionChange{Verb: FDWOptionAdd, Name: $1, Value: $2} }
+
+/* gram.y RoleSpec: `public` in any spelling is PUBLIC, `none` is refused. */
+role_spec:
+		ColLabel          { $$ = roleSpecFromName(yylex, $1, $<p>1) }
+	| CURRENT_ROLE      { $$ = RoleSpec{Kind: RoleSpecCurrentRole} }
+	| CURRENT_USER      { $$ = RoleSpec{Kind: RoleSpecCurrentUser} }
+	| SESSION_USER      { $$ = RoleSpec{Kind: RoleSpecSessionUser} }
+
+auth_ident:
+		role_spec         { $$ = $1 }
+	| USER              { $$ = RoleSpec{Kind: RoleSpecCurrentUser} }

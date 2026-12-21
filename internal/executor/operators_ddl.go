@@ -385,6 +385,9 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execAlterTablespace(s)
 	case *parser.CompatNoopStmt:
 		return nil, o.execCompatNoop(s)
+	case *parser.CreateFdwStmt, *parser.AlterFdwStmt, *parser.CreateForeignServerStmt, *parser.AlterForeignServerStmt,
+		*parser.CreateUserMappingStmt, *parser.AlterUserMappingStmt, *parser.DropUserMappingStmt, *parser.ImportForeignSchemaStmt:
+		return nil, o.execForeignDDL(s)
 	case *parser.CommentOnStmt:
 		return nil, o.execCommentOn(s)
 	case *parser.CreateStatisticsStmt:
@@ -1309,27 +1312,6 @@ func (o *ddlOp) checkCommentObjectOwner(ownerName, kind, name string) error {
 			Message: fmt.Sprintf("must be owner of %s %s", kind, name)}
 	}
 	return nil
-}
-
-// resolveUserMappingRoleName resolves a CREATE/DROP USER MAPPING FOR <user>
-// role-spec to the name that should be stored/looked-up in the
-// catalog.UserMapping registry. CURRENT_USER / SESSION_USER / CURRENT_ROLE /
-// bare USER all resolve to the connecting role's actual name at statement
-// time — mirrors real PostgreSQL's get_rolespec_oid (acl.c), which resolves
-// these RoleSpec kinds via GetUserId()/GetSessionUserId() rather than storing
-// them symbolically. The parser (scanUserMappingForServer) does not perform
-// this resolution itself — it has no connection-state access — so it passes
-// the raw keyword text through unchanged; goopg does not distinguish SET ROLE
-// from SET SESSION AUTHORIZATION for this purpose, matching the single
-// "current_user" sentinel convention every OWNER TO site in this file already
-// uses, so all four spellings resolve identically. Any other value (a plain
-// role name, or "public"/"") passes through unchanged.
-func (o *ddlOp) resolveUserMappingRoleName(user string) string {
-	switch strings.ToLower(user) {
-	case "current_user", "session_user", "current_role", "user":
-		return o.currentDDLOwnerName()
-	}
-	return user
 }
 
 // execCreatePublication / execDropPublication / execCreateSubscription
@@ -3423,56 +3405,6 @@ func resolveAccessMethodHandlerFunc(rs *catalog.Routines, funcName parser.Object
 	return 0, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s(internal) does not exist", funcName.String())}
 }
 
-// resolveFDWHandlerFunc mirrors foreigncmds.c's lookup_fdw_handler_func: a
-// `HANDLER f` clause on CREATE/ALTER FOREIGN DATA WRAPPER must name a niladic
-// routine ("handlers have no arguments", LookupFuncName(name, 0, NULL,
-// false)) whose return type is fdw_handler. Only user-defined (CREATE
-// FUNCTION) routines are resolved — goopg has no builtin FDW handler
-// functions (postgres_fdw/file_fdw are contrib extensions goopg does not
-// implement), so a real handler name like postgres_fdw_handler will not
-// resolve; deferred, not needed for the dump-fidelity round-trip this closes.
-func resolveFDWHandlerFunc(rs *catalog.Routines, funcName parser.ObjectName) (uint32, error) {
-	for _, r := range rs.LookupByName(funcName) {
-		if len(r.ArgTypes) != 0 {
-			continue
-		}
-		if !strings.EqualFold(r.ReturnType.Name, "fdw_handler") {
-			return 0, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s must return type fdw_handler", funcName.String())}
-		}
-		return r.OID, nil
-	}
-	return 0, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s() does not exist", funcName.String())}
-}
-
-// resolveFDWValidatorFunc mirrors lookup_fdw_validator_func: a `VALIDATOR f`
-// clause must name a routine taking exactly (text[], oid)
-// (LookupFuncName(name, 2, {TEXTARRAYOID, OIDOID}, false)); the validator's
-// return type is never checked (its result is ignored).
-func resolveFDWValidatorFunc(rs *catalog.Routines, funcName parser.ObjectName) (uint32, error) {
-	for _, r := range rs.LookupByName(funcName) {
-		if len(r.ArgTypes) != 2 {
-			continue
-		}
-		// execCreateFunction stores an array arg's "[]" suffix folded into
-		// Name (e.g. "text[]"), NOT via the column-Type IsArray flag —
-		// mirrors that argTypes[i].Name construction (operators_ddl.go
-		// execCreateFunction), not catalog.Column's convention.
-		if !strings.EqualFold(r.ArgTypes[0].Name, "text[]") {
-			continue
-		}
-		if !strings.EqualFold(r.ArgTypes[1].Name, "oid") {
-			continue
-		}
-		return r.OID, nil
-	}
-	// The built-in postgresql_fdw_validator (pg_catalog) — not a user routine.
-	// M0122-0015g.
-	if oid, ok := builtinFDWValidatorOID(funcName); ok {
-		return oid, nil
-	}
-	return 0, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s(text[], oid) does not exist", funcName.String())}
-}
-
 // resolveEventTriggerFunc looks up a niladic (0-argument) function by name,
 // mirroring CreateEventTrigger's `LookupFuncName(stmt->funcname, 0, NULL,
 // false)` — a user-defined routine is tried first (LookupByName already
@@ -4418,7 +4350,7 @@ afterExistsCheck:
 				IdentityCycle:     c.IdentityCycle,
 				Compression:       c.Compression,
 				Collation:         c.Collation,
-				FDWOptions:        c.FDWOptions,
+				FDWOptions:        newOptions(c.FDWOptions),
 				Storage:           c.Storage,
 			}
 			// A declared STORAGE mode must be compatible with the column type's
@@ -4663,7 +4595,7 @@ afterExistsCheck:
 				DefaultExpr:      c.DefaultExpr,
 				Compression:      c.Compression,
 				Collation:        c.Collation,
-				FDWOptions:       c.FDWOptions,
+				FDWOptions:       newOptions(c.FDWOptions),
 				Storage:          c.Storage,
 			})
 		}
@@ -5786,7 +5718,7 @@ afterExistsCheck:
 	tbl.AccessMethodOID = amOID
 	if s.ForeignServer != "" {
 		tbl.ForeignServerName = s.ForeignServer
-		tbl.ForeignOptions = s.ForeignOptions
+		tbl.ForeignOptions = newOptions(s.ForeignOptions)
 	}
 	tbl.Unlogged = s.Unlogged
 	if err := o.createHeapInitFork(tbl); err != nil {
@@ -7424,7 +7356,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// still has a backing file for verify_heapam / pg_amcheck. M0119-0006.
 	if s.ForeignServer != "" {
 		tbl.ForeignServerName = s.ForeignServer
-		tbl.ForeignOptions = s.ForeignOptions
+		tbl.ForeignOptions = newOptions(s.ForeignOptions)
 		amOID = 0 // a foreign table has no table AM (RELKIND_HAS_TABLE_AM)
 	} else if terr := o.touchHeapMainForkFile(tbl); terr != nil {
 		return terr
@@ -11100,11 +11032,19 @@ func alterActionName(kind parser.AlterTableActionKind) string {
 }
 
 func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
+	// RangeVarCallbackForAlterRelation: ALTER FOREIGN TABLE takes nothing else,
+	// while ALTER TABLE takes foreign tables too.
+	if s.Foreign {
+		if tbl, ok := o.lookupTableWithSearch(s.Name); ok && tbl.ForeignServerName == "" {
+			return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a foreign table", tbl.Name)}
+		}
+	}
 	// Handle SET LOGGED / SET UNLOGGED.
 	if s.SetLogged != "" {
 		tbl, ok := o.lookupTableWithSearch(s.Name)
 		if !ok {
 			if s.IfExists {
+				o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" does not exist, skipping", s.Name.Name))
 				return nil
 			}
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Name.String())}
@@ -11117,6 +11057,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		tbl, ok := o.lookupTableWithSearch(s.Name)
 		if !ok {
 			if s.IfExists {
+				o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" does not exist, skipping", s.Name.Name))
 				return nil
 			}
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Name.String())}
@@ -11194,6 +11135,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		tbl, ok := o.lookupTableWithSearch(s.Name)
 		if !ok {
 			if s.IfExists {
+				o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" does not exist, skipping", s.Name.Name))
 				return nil
 			}
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Name.String())}
@@ -11217,6 +11159,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		tbl, ok := o.lookupTableWithSearch(s.Name)
 		if !ok {
 			if s.IfExists {
+				o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" does not exist, skipping", s.Name.Name))
 				return nil
 			}
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Name.String())}
@@ -11365,6 +11308,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			return nil
 		}
 		if s.IfExists {
+			o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" does not exist, skipping", s.Name.Name))
 			return nil
 		}
 		// Fallback: implicit sequences (from SERIAL columns) have no catalog entry.
@@ -13540,15 +13484,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			found := false
 			for i := range tbl.Columns {
 				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
-					merged, mergeErr := applyFDWOptionChanges(tbl.Columns[i].FDWOptions, act.FDWOptionChanges)
-					if mergeErr != nil {
-						return &ExecError{Code: mergeErr.code, Pos: s.Pos(), Message: mergeErr.message}
-					}
-					if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-						v := fdwValidatorForServer(im, tbl.ForeignServerName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-						if verr := validateFDWOptions(v, merged, fdwOptionsCatalogAttribute); verr != nil {
-							return verr
-						}
+					merged, err := o.alterForeignOptions(tbl, fdwOptionsCatalogAttribute, tbl.Columns[i].FDWOptions, act.FDWOptionChanges)
+					if err != nil {
+						return err
 					}
 					tbl.Columns[i].FDWOptions = merged
 					found = true
@@ -13581,17 +13519,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				return &ExecError{Code: "42809", Pos: s.Pos(),
 					Message: fmt.Sprintf("%q is not a foreign table", tbl.Name)}
 			}
-			merged, mergeErr := applyFDWOptionChanges(tbl.ForeignOptions, act.FDWOptionChanges)
-			if mergeErr != nil {
-				return &ExecError{Code: mergeErr.code, Pos: s.Pos(), Message: mergeErr.message}
-			}
-			// AlterTableCmd's ATExecGenericOptions: the server's wrapper
-			// validates the merged table options. M0122-0015g.
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				v := fdwValidatorForServer(im, tbl.ForeignServerName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				if verr := validateFDWOptions(v, merged, fdwOptionsCatalogForeignTbl); verr != nil {
-					return verr
-				}
+			merged, err := o.alterForeignOptions(tbl, fdwOptionsCatalogForeignTbl, tbl.ForeignOptions, act.FDWOptionChanges)
+			if err != nil {
+				return err
 			}
 			tbl.ForeignOptions = merged
 		case parser.AlterTableSetDefault:
@@ -22050,57 +21980,6 @@ func namespaceOIDForSchema(cat catalog.Catalog, schema string, dbOid ...uint32) 
 	return catalog.PGCatalogNamespaceOID
 }
 
-// fdwOptionMergeError carries the SQLSTATE for a failed ADD/SET/DROP merge in
-// applyFDWOptionChanges, so the caller can wrap it in an *ExecError with the
-// statement's position.
-type fdwOptionMergeError struct {
-	code    string
-	message string
-}
-
-func (e *fdwOptionMergeError) Error() string { return e.message }
-
-// applyFDWOptionChanges merges a verb-tagged ALTER FOREIGN TABLE ... ALTER
-// COLUMN ... OPTIONS (...) change list onto an existing "name=value"
-// pg_attribute.attfdwoptions option slice, mirroring PostgreSQL's
-// transformGenericOptions (commands/foreigncmds.c): ADD (and the bare/
-// unspecified form, already normalized to Add by the parser) errors 42710
-// duplicate_object if the option already exists; SET and DROP each error
-// 42704 undefined_object if it does not. DU-002 slice 419.
-func applyFDWOptionChanges(existing []string, changes []parser.FDWOptionChange) ([]string, *fdwOptionMergeError) {
-	result := append([]string(nil), existing...)
-	indexOf := func(name string) int {
-		prefix := name + "="
-		for i, kv := range result {
-			if kv == name || strings.HasPrefix(kv, prefix) {
-				return i
-			}
-		}
-		return -1
-	}
-	for _, ch := range changes {
-		idx := indexOf(ch.Name)
-		switch ch.Verb {
-		case parser.FDWOptionDrop:
-			if idx < 0 {
-				return nil, &fdwOptionMergeError{code: "42704", message: fmt.Sprintf("option %q not found", ch.Name)}
-			}
-			result = append(result[:idx], result[idx+1:]...)
-		case parser.FDWOptionSet:
-			if idx < 0 {
-				return nil, &fdwOptionMergeError{code: "42704", message: fmt.Sprintf("option %q not found", ch.Name)}
-			}
-			result[idx] = ch.Name + "=" + ch.Value
-		default: // parser.FDWOptionAdd
-			if idx >= 0 {
-				return nil, &fdwOptionMergeError{code: "42710", message: fmt.Sprintf("option %q provided more than once", ch.Name)}
-			}
-			result = append(result, ch.Name+"="+ch.Value)
-		}
-	}
-	return result, nil
-}
-
 // SyncTableToCatalogHeap exports syncTableToCatalogHeap for callers outside
 // this package — specifically internal/server's CREATE DATABASE ... TEMPLATE
 // relation-copy path (database_ddl.go's copyTemplateTables), which persists a
@@ -25292,29 +25171,6 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					return nil
 				}
 			}
-		case "user mapping":
-			// DROP USER MAPPING FOR <user> SERVER <server>: Names = [user, server].
-			// Remove the dump-visible registry entry (DU-002 slice 377).
-			// CURRENT_USER/SESSION_USER/CURRENT_ROLE/USER resolve to the
-			// connecting role's actual name (M0122-0007 4e follow-up 38),
-			// matching the resolution CREATE USER MAPPING now performs so a
-			// mapping created FOR CURRENT_USER can also be dropped that way.
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(s.Names) >= 2 {
-				user, server := o.resolveUserMappingRoleName(s.Names[0].String()), s.Names[1].String()
-				dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-				// B3.4: capture the OID before the registry drop, then stamp
-				// xmax on the pg_user_mapping heap row (kind 129 retired).
-				var umOID uint32
-				if um, ok := im.LookupUserMapping(user, server, dbOid); ok && um != nil {
-					umOID = um.OID
-				}
-				if im.DropUserMapping(user, server, dbOid) {
-					if umOID != 0 {
-						deleteForeignRowByOID(o.ctx, pgUserMappingRelOID, umOID)
-					}
-					return nil
-				}
-			}
 		case "foreign-data wrapper":
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 				fdwName := s.Names[0].String()
@@ -26012,200 +25868,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 	if !ok {
 		return nil
 	}
-	// ALTER FOREIGN DATA WRAPPER name OPTIONS (...) — merges onto the existing
-	// fdw's pg_foreign_data_wrapper.fdwoptions via the same verb-tagged
-	// ADD/SET/DROP mechanism as ALTER FOREIGN TABLE ... OPTIONS (...)
-	// (applyFDWOptionChanges), rather than the flat replace
-	// RegisterForeignDataWrapper performs for CREATE. Unlike CREATE, the
-	// target FDW must already exist. DU-002 slice 421.
-	if s.Tag == "ALTER FOREIGN DATA WRAPPER" && s.ObjType == "foreign-data wrapper" {
-		fdwName := s.ObjName.String()
-		// AlterForeignDataWrapper: superuser only, checked before the lookup
-		// (foreigncmds.c) — the same SUPERUSER-attribute test CREATE uses.
-		// M0122-0015g.
-		if role := o.ctx.NonSuperuserRole; role != "" {
-			if oid, ok := im.RoleOID(role); !ok || !im.IsSuperuser(oid) {
-				return &ExecError{Code: "42501", Pos: s.Pos(), Message: fmt.Sprintf("permission denied to alter foreign-data wrapper %q", fdwName), Hint: "Must be superuser to alter a foreign-data wrapper."}
-			}
-		}
-		fdw, found := im.LookupForeignDataWrapper(fdwName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if !found {
-			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("foreign-data wrapper %q does not exist", fdwName)}
-		}
-		// HANDLER/VALIDATOR are resolved (and any 42883/42809 error raised)
-		// before the OPTIONS merge, mirroring foreigncmds.c's
-		// AlterForeignDataWrapper (parse_func_options runs before the
-		// def_list_append_merge OPTIONS pass). *Given false means the clause
-		// was absent — leave the existing OID unchanged; Given true with a nil
-		// Func means `NO HANDLER`/`NO VALIDATOR` — clear it.
-		handlerOID, validatorOID := fdw.HandlerOID, fdw.ValidatorOID
-		if s.FDWHandlerGiven {
-			if s.FDWHandlerFunc == nil {
-				handlerOID = 0
-			} else if oid, rerr := resolveFDWHandlerFunc(im.Routines(), *s.FDWHandlerFunc); rerr != nil {
-				return rerr
-			} else {
-				handlerOID = oid
-			}
-		}
-		if s.FDWValidatorGiven {
-			if s.FDWValidatorFunc == nil {
-				validatorOID = 0
-			} else if oid, rerr := resolveFDWValidatorFunc(im.Routines(), *s.FDWValidatorFunc); rerr != nil {
-				return rerr
-			} else {
-				validatorOID = oid
-				// AlterForeignDataWrapper: existing options of the wrapper
-				// and its dependents may not satisfy the new validator.
-				o.ctx.AddWarning("changing the foreign-data wrapper validator can cause the options for dependent objects to become invalid")
-			}
-		}
-		merged, mergeErr := applyFDWOptionChanges(fdw.Options, s.FDWOptionChanges)
-		if mergeErr != nil {
-			return &ExecError{Code: mergeErr.code, Pos: s.Pos(), Message: mergeErr.message}
-		}
-		// AlterForeignDataWrapper runs the (possibly new) validator over the
-		// merged options when an OPTIONS clause is given, before anything is
-		// stored. M0122-0015g.
-		if len(s.FDWOptionChanges) > 0 {
-			if verr := validateFDWOptions(validatorOID, merged, fdwOptionsCatalogWrapper); verr != nil {
-				return verr
-			}
-		}
-		catalog.Track(im, fdw)
-		fdw.HandlerOID, fdw.ValidatorOID = handlerOID, validatorOID
-		fdw.Options = merged
-		return writeFdwCatalogRow(o.ctx, fdw)
-	}
 	switch s.ObjType {
-	case "server":
-		// CreateForeignServer (foreigncmds.c) resolves the wrapper with
-		// GetForeignDataWrapperByName, which raises 42704 when it does not
-		// exist — in the connection's database, since pg_foreign_data_wrapper
-		// is per-database. goopg used to register the server against any name.
-		// M0122-0015e.
-		if s.TableName.Name != "" {
-			fdw, found := im.LookupForeignDataWrapper(s.TableName.String(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !found {
-				return &ExecError{Code: "42704", Message: fmt.Sprintf("foreign-data wrapper %q does not exist", s.TableName.String())}
-			}
-			// transformGenericOptions(ForeignServerRelationId, ...,
-			// fdw->fdwvalidator). M0122-0015g.
-			if verr := validateFDWOptions(fdw.ValidatorOID, s.Options, fdwOptionsCatalogServer); verr != nil {
-				return verr
-			}
-		}
-		// Register server so DROP SERVER can succeed.
-		im.RegisterCompatObject(s.ObjType, s.ObjName.String())
-		// If the server references a FDW, store the association for DROP FDW CASCADE.
-		if s.TableName.Name != "" {
-			im.RegisterCompatObject("fdw-server", s.TableName.String()+":"+s.ObjName.String())
-		}
-		// Also record it in the dedicated foreign-server registry so it
-		// round-trips through pg_dump (pg_foreign_server virtual view →
-		// dumpForeignServer). The registry mints a stable OID and resolves the
-		// referenced FDW name to its srvfdw OID at render time. Keyed by the
-		// connection's own dbOid (M0122-0007 4e follow-up 36) so a same-named
-		// CREATE SERVER in a distinct database no longer collides.
-		// DU-002 slice 376.
-		dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-		srv := im.RegisterForeignServer(s.ObjName.String(), s.TableName.String(), s.ServerType, s.ServerVersion, s.Options, dbOid)
-		// B3.4 (doc 02d §2): the server journals as a real pg_foreign_server
-		// heap row + 113/549 entries (kind 126 retired); writeForeignServer
-		// CatalogRow also ensures the referenced FDW's own row exists so
-		// srvfdw resolves on a standby / reload.
-		if err := writeForeignServerCatalogRow(o.ctx, srv); err != nil {
-			return fmt.Errorf("pg_foreign_server journal: %w", err)
-		}
-	case "foreign-data wrapper":
-		// Register FDW so DROP FOREIGN DATA WRAPPER can succeed AND so it
-		// round-trips through pg_dump (pg_foreign_data_wrapper virtual view →
-		// dumpForeignDataWrapper). The dedicated registry mints a stable OID so
-		// repeated VirtualRows calls return the same identity. Options threads
-		// the OPTIONS (...) clause so fdwoptions round-trips
-		// (pg_foreign_data_wrapper.fdwoptions → dumpForeignDataWrapper).
-		// DU-002 slice 375 (options: slice 380). HandlerOID/ValidatorOID are
-		// resolved before registering (mirrors CreateForeignDataWrapper's
-		// parse_func_options running before the catalog insert) so a bad
-		// HANDLER/VALIDATOR name raises 42883/42809 without creating the FDW.
-		//
-		// Ordering mirrors PG's CreateForeignDataWrapper
-		// (postgres/src/backend/commands/foreigncmds.c ~586-603): superuser
-		// check first, then the already-exists check, both ahead of the
-		// handler/validator resolution below. Unlike the LEAKPROOF/event-
-		// trigger sibling checks (which treat any non-"postgres"
-		// NonSuperuserRole as non-superuser — a known convention gap, see
-		// the M0134-0124 deferral-ledger row), this one consults the
-		// role's actual SUPERUSER attribute via catalog.IsSuperuser so a
-		// `SET SESSION AUTHORIZATION <role-created-with-SUPERUSER>` session
-		// (e.g. foreign_data.sql's regress_foreign_data_user) is correctly
-		// treated as a superuser. M0134-0124.
-		if role := o.ctx.NonSuperuserRole; role != "" {
-			oid, ok := im.RoleOID(role)
-			if !ok || !im.IsSuperuser(oid) {
-				return &ExecError{Code: "42501", Pos: s.Pos(), Message: fmt.Sprintf("permission denied to create foreign-data wrapper %q", s.ObjName.String()), Hint: "Must be superuser to create a foreign-data wrapper."}
-			}
-		}
-		if _, found := im.LookupForeignDataWrapper(s.ObjName.String(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); found {
-			return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("foreign-data wrapper %q already exists", s.ObjName.String())}
-		}
-		var handlerOID, validatorOID uint32
-		if s.FDWHandlerFunc != nil {
-			oid, rerr := resolveFDWHandlerFunc(im.Routines(), *s.FDWHandlerFunc)
-			if rerr != nil {
-				return rerr
-			}
-			handlerOID = oid
-		}
-		if s.FDWValidatorFunc != nil {
-			oid, rerr := resolveFDWValidatorFunc(im.Routines(), *s.FDWValidatorFunc)
-			if rerr != nil {
-				return rerr
-			}
-			validatorOID = oid
-		}
-		// CreateForeignDataWrapper: transformGenericOptions over the wrapper's
-		// own options with its validator. M0122-0015g.
-		if verr := validateFDWOptions(validatorOID, s.Options, fdwOptionsCatalogWrapper); verr != nil {
-			return verr
-		}
-		fdw := im.RegisterForeignDataWrapper(s.ObjName.String(), s.Options, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		fdw.HandlerOID = handlerOID
-		fdw.ValidatorOID = validatorOID
-		// B3.4: the FDW gains restart durability here (it had none before) —
-		// a real pg_foreign_data_wrapper heap row + 112/548 entries.
-		if err := writeFdwCatalogRow(o.ctx, fdw); err != nil {
-			return fmt.Errorf("pg_foreign_data_wrapper journal: %w", err)
-		}
-	case "user mapping":
-		// Register the user mapping (CREATE USER MAPPING FOR <user> SERVER <srv>)
-		// so it round-trips through pg_dump (pg_user_mappings virtual view →
-		// dumpUserMappings). ObjName carries the mapped user; TableName carries the
-		// server association. Without this, creating any foreign server makes
-		// pg_dump query the (previously missing) pg_user_mappings view and abort.
-		// Options threads the OPTIONS (...) clause so umoptions round-trips
-		// (pg_user_mappings.umoptions → dumpUserMappings). DU-002 slice 377
-		// (options: slice 379). Keyed by the connection's own dbOid
-		// (M0122-0007 4e follow-up 37) so a same-named (user, server) pair in
-		// a distinct database no longer collides. CURRENT_USER/SESSION_USER/
-		// CURRENT_ROLE/USER resolve to the connecting role's actual name
-		// (M0122-0007 4e follow-up 38) instead of round-tripping the literal
-		// keyword text.
-		umDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-		// CreateUserMapping validates the options with the server's wrapper's
-		// validator (UserMappingRelationId). M0122-0015g.
-		if verr := validateFDWOptions(fdwValidatorForServer(im, s.TableName.String(), umDBOid), s.Options, fdwOptionsCatalogUserMapping); verr != nil {
-			return verr
-		}
-		umUser := o.resolveUserMappingRoleName(s.ObjName.String())
-		um := im.RegisterUserMapping(umUser, s.TableName.String(), s.Options, umDBOid)
-		// B3.4: the mapping journals as a real pg_user_mapping heap row +
-		// 174/175 entries (kind 128 retired), umuser/umserver resolved to
-		// role/server OIDs.
-		if err := writeUserMappingCatalogRow(o.ctx, um); err != nil {
-			return fmt.Errorf("pg_user_mapping journal: %w", err)
-		}
 	case "operator":
 		// Build the compat key as opName(leftCanon,rightCanon) to match DROP OPERATOR lookup.
 		leftArg, rightArg := "", ""

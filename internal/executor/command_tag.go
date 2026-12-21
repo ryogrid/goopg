@@ -18,6 +18,9 @@ func DDLCommandTag(stmt parser.Stmt) string {
 		if v.SelectSource != nil {
 			return "CREATE TABLE AS"
 		}
+		if v.ForeignServer != "" {
+			return "CREATE FOREIGN TABLE"
+		}
 		return "CREATE TABLE"
 	case *parser.CreateIndexStmt:
 		return "CREATE INDEX"
@@ -216,6 +219,22 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 		return "CLUSTER", true
 	case *parser.LockTableStmt:
 		return "LOCK TABLE", true
+	case *parser.CreateFdwStmt:
+		return "CREATE FOREIGN DATA WRAPPER", true
+	case *parser.AlterFdwStmt:
+		return "ALTER FOREIGN DATA WRAPPER", true
+	case *parser.CreateForeignServerStmt:
+		return "CREATE SERVER", true
+	case *parser.AlterForeignServerStmt:
+		return "ALTER SERVER", true
+	case *parser.CreateUserMappingStmt:
+		return "CREATE USER MAPPING", true
+	case *parser.AlterUserMappingStmt:
+		return "ALTER USER MAPPING", true
+	case *parser.DropUserMappingStmt:
+		return "DROP USER MAPPING", true
+	case *parser.ImportForeignSchemaStmt:
+		return "IMPORT FOREIGN SCHEMA", true
 	}
 	return "", false
 }

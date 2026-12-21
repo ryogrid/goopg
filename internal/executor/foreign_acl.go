@@ -15,6 +15,12 @@ func foreignServerACLObject(im *catalog.InMemory, srv *catalog.ForeignServer) ac
 		letters: "U", defaultOwner: "U"}
 }
 
+func fdwACLObject(im *catalog.InMemory, f *catalog.ForeignDataWrapper) aclObject {
+	owner := aclOwnerOrBootstrap(f.Owner)
+	return aclObject{owner: owner, aclText: im.ForeignDataWrapperACLText(f.OID, im.RoleNameForOID(owner)),
+		letters: "U", defaultOwner: "U"}
+}
+
 // userMappingsViewRows is the pg_user_mappings view (system_views.sql) for the
 // current role. A mapping's options are shown to the mapped role if it also
 // has the server owner's privileges or USAGE on the server, a PUBLIC mapping's

@@ -240,30 +240,55 @@ func checkForeignTableConstraints(s *parser.CreateTableStmt) error {
 	return nil
 }
 
-// checkForeignTableDef is the part of CREATE FOREIGN TABLE that comes before
-// the relation exists: constraints, the server, and the options.
+// checkForeignTableDef is the part of CREATE FOREIGN TABLE that goopg does
+// before the relation exists: constraints, column options, and the checks of
+// CreateForeignTable.
 func (o *ddlOp) checkForeignTableDef(s *parser.CreateTableStmt) error {
 	if err := checkForeignTableConstraints(s); err != nil {
 		return err
 	}
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "foreign tables are not supported on this catalog"}
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
 	}
-	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	if _, ok := im.LookupForeignServer(s.ForeignServer, dbOid); !ok {
-		return &ExecError{Code: "42704", Message: fmt.Sprintf("server \"%s\" does not exist", s.ForeignServer)}
+	srv, err := d.server(s.ForeignServer)
+	if err != nil {
+		return err
 	}
-	v := fdwValidatorForServer(im, s.ForeignServer, dbOid)
-	if err := validateFDWOptions(v, s.ForeignOptions, fdwOptionsCatalogForeignTbl); err != nil {
+	fdw, err := serverWrapper(d.im, srv)
+	if err != nil {
 		return err
 	}
 	for _, c := range s.Columns {
-		if err := validateFDWOptions(v, c.FDWOptions, fdwOptionsCatalogAttribute); err != nil {
-			return err
+		if len(c.FDWOptions) > 0 {
+			if _, err := transformGenericOptions(o.ctx, fdwOptionsCatalogAttribute, nil, c.FDWOptions, fdw.ValidatorOID); err != nil {
+				return err
+			}
 		}
 	}
-	return nil
+	if err := d.checkServerUsage(d.role, srv); err != nil {
+		return err
+	}
+	_, err = transformGenericOptions(o.ctx, fdwOptionsCatalogForeignTbl, nil, s.ForeignOptions, fdw.ValidatorOID)
+	return err
+}
+
+// alterForeignOptions is transformGenericOptions for the options of a foreign
+// table or one of its columns.
+func (o *ddlOp) alterForeignOptions(tbl *catalog.Table, catalogOID uint32, old []string, changes []parser.FDWOptionChange) ([]string, error) {
+	d, err := o.foreignDDL()
+	if err != nil {
+		return nil, err
+	}
+	srv, err := d.server(tbl.ForeignServerName)
+	if err != nil {
+		return nil, err
+	}
+	fdw, err := serverWrapper(d.im, srv)
+	if err != nil {
+		return nil, err
+	}
+	return transformGenericOptions(o.ctx, catalogOID, old, changes, fdw.ValidatorOID)
 }
 
 // checkForeignAnalyze refuses ANALYZE of a foreign table, or of a table with a

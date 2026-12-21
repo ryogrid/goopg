@@ -16,9 +16,12 @@ statement nodes instead of `CompatNoopStmt`:
 
 `CreateFdwStmt`, `AlterFdwStmt`, `CreateForeignServerStmt`,
 `AlterForeignServerStmt`, `CreateUserMappingStmt`, `AlterUserMappingStmt`,
-`DropUserMappingStmt`, `CreateForeignTableStmt` (a `CreateStmt` plus server and
-options, including `PARTITION OF`), `ImportForeignSchemaStmt`; `AlterTableStmt`
-gains the object kind so `ALTER FOREIGN TABLE` can be checked and tagged.
+`DropUserMappingStmt`, `ImportForeignSchemaStmt` (`internal/parser/foreign.go`).
+`CREATE FOREIGN TABLE` stays a `CreateTableStmt` with `ForeignServer` set, since
+it shares every column and constraint rule with `CREATE TABLE`, including
+`PARTITION OF`. `RENAME TO` and `OWNER TO` are fields of the two `Alter`
+statements, as goopg has no generic `RenameStmt` / `AlterOwnerStmt`.
+`AlterTableStmt` gains `Foreign`, so `ALTER FOREIGN TABLE` can be checked and tagged.
 Options are a list of `{action, name, value}`; "no value" and "empty value" stay
 distinguishable.
 
@@ -35,10 +38,10 @@ distinguishable.
 | `ImportForeignSchema` | see 08 |
 | owner changes, `RenameObject` | `ALTER SERVER/FDW ... OWNER TO / RENAME TO` |
 
-**Validator dispatch.** `validateFDWOptions(ctx, routine, options, catalogOID)`
+**Validator dispatch.** `callFDWValidator(ctx, validatorOID, options, catalogOID)`
 calls the function identified by `fdwvalidator`: the built-in 2316, a Go C
-symbol (01 §5), or a user SQL/plpgsql function. `resolveFDWHandlerFunc` and
-`resolveFDWValidatorFunc` must search the current database, not only the default.
+symbol (01 §5), or a user SQL/plpgsql function. `lookupFDWHandler` and
+`lookupFDWValidator` search the current database, along the search path.
 
 ## 3. Links between objects
 
@@ -50,8 +53,9 @@ OIDs is not needed for this project.
 Accessors to add (`foreign.c` names): `GetForeignServerByID`,
 `GetUserMapping(user, server)` **with the PUBLIC fallback** and its error (42704
 `user mapping not found for user "u", server "s"`), `GetForeignTable`,
-`GetForeignColumnOptions`. They return copies taken under the read lock: the
-current lookups hand out pointers that are modified in place.
+`GetForeignColumnOptions`. Registry entries (`internal/catalog/foreign.go`) are
+immutable: a change stores a new entry, so what a lookup returned is a snapshot.
+A mapping refers to its user by role OID (0 for PUBLIC), so a role can be renamed.
 
 ## 4. Dependencies
 

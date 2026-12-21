@@ -938,6 +938,7 @@ func TestPgUserMappingsRowsScopedToConnectionDBOid(t *testing.T) {
 	ctx, cleanup := newVMFixture(t)
 	defer cleanup()
 
+	ctx.Catalog.(*catalog.InMemory).RegisterRole("um_user")
 	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
 	mustCreateFDW(t, ctx, "goopg_fdw")
 	if err := runDDL(t, ctx, "CREATE SERVER um_srv FOREIGN DATA WRAPPER goopg_fdw"); err != nil {

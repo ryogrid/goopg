@@ -4122,7 +4122,7 @@ func reloadFdwsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *trans
 	for _, raw := range rows {
 		fdw := raw.(catalog.ForeignDataWrapper)
 		fdw.DBOid = catalog.NamespaceDBOid(heapDBOid)
-		cat.RegisterForeignDataWrapperDuringRecovery(&fdw)
+		cat.RegisterForeignDataWrapperDuringRecovery(fdw)
 	}
 	return nil
 }
@@ -4130,11 +4130,6 @@ func reloadFdwsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *trans
 func reloadForeignServersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGForeignServerColumnsPG18()
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 1417, Fork: storage.MainFork}
-	type srvRow struct {
-		name, fdwName, srvType, srvVersion string
-		options                            []string
-		oid                                uint32
-	}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_foreign_server",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -4149,21 +4144,29 @@ func reloadForeignServersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 			if fdw := cat.LookupForeignDataWrapperByOID(uint32(d[3].Int)); fdw != nil {
 				fdwName = fdw.Name
 			}
-			return srvRow{
-				name:       d[1].StringValue(),
-				fdwName:    fdwName,
-				srvType:    d[4].StringValue(),
-				srvVersion: d[5].StringValue(),
-				options:    decodeOptions(d[7]),
-				oid:        uint32(d[0].Int),
+			text := func(v executor.Datum) *string {
+				if v.Kind == executor.KindNull {
+					return nil
+				}
+				s := v.StringValue()
+				return &s
+			}
+			return catalog.ForeignServer{
+				OID:     uint32(d[0].Int),
+				Name:    d[1].StringValue(),
+				Owner:   uint32(d[2].Int),
+				FdwName: fdwName,
+				Type:    text(d[4]),
+				Version: text(d[5]),
+				Options: decodeOptions(d[7]),
+				DBOid:   catalog.NamespaceDBOid(heapDBOid),
 			}, false, nil
 		})
 	if err != nil {
 		return err
 	}
 	for _, raw := range rows {
-		sr := raw.(srvRow)
-		cat.RegisterForeignServerDuringRecovery(sr.name, sr.fdwName, sr.srvType, sr.srvVersion, sr.options, sr.oid, catalog.NamespaceDBOid(heapDBOid))
+		cat.RegisterForeignServerDuringRecovery(raw.(catalog.ForeignServer))
 	}
 	return nil
 }
@@ -4171,11 +4174,6 @@ func reloadForeignServersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 func reloadUserMappingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	cols := executor.PGUserMappingColumnsPG18()
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 1418, Fork: storage.MainFork}
-	type umRow struct {
-		user, server string
-		options      []string
-		oid          uint32
-	}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_user_mapping",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -4186,27 +4184,27 @@ func reloadUserMappingsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 			if uint32(d[0].Int) < catalog.FirstUserOID {
 				return nil, false, errSkipBuiltinRow
 			}
-			user := "public"
-			if umuser := uint32(d[1].Int); umuser != 0 {
-				if name := cat.RoleNameForOID(umuser); name != "" {
-					user = name
-				}
-			}
 			server := ""
 			if srv := cat.LookupForeignServerByOID(uint32(d[2].Int)); srv != nil {
 				server = srv.Name
 			}
-			return umRow{user: user, server: server, options: decodeOptions(d[3]), oid: uint32(d[0].Int)}, false, nil
+			return catalog.UserMapping{
+				OID:     uint32(d[0].Int),
+				UserOID: uint32(d[1].Int),
+				SrvName: server,
+				Options: decodeOptions(d[3]),
+				DBOid:   catalog.NamespaceDBOid(heapDBOid),
+			}, false, nil
 		})
 	if err != nil {
 		return err
 	}
 	for _, raw := range rows {
-		ur := raw.(umRow)
-		if ur.server == "" {
+		um := raw.(catalog.UserMapping)
+		if um.SrvName == "" {
 			continue // server gone — dead mapping
 		}
-		cat.RegisterUserMappingDuringRecovery(ur.user, ur.server, ur.options, ur.oid, catalog.NamespaceDBOid(heapDBOid))
+		cat.RegisterUserMappingDuringRecovery(um)
 	}
 	return nil
 }
