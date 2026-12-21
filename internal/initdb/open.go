@@ -1435,9 +1435,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: restore pg_subtrans: %w", err)
 	}
-	if opts.FsyncDisabled {
-		subxactMap.SetFsyncDisabled(true)
-	}
 	txnMgr.SetSubxactMap(subxactMap)
 	// C3-S3 blocker fix B: storage.TupleDeadToAll (prune / VACUUM / the
 	// index kill oracle) must only treat a deleter as dead-making when it
