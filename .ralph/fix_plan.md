@@ -2919,12 +2919,13 @@ assert s.count(old)==1
   - Proof: \.pl test 12 expects `test1|pg_toast.pg_toast_<oid>_index|OID is unchanged|relfilenode has changed` after REINDEX DATABASE; goopg's synthetic TOAST index keeps relfilenode = its synthetic OID \(prove 2026\-12\-20\)\.
   - Scope: reindex\_relation REINDEX\_REL\_PROCESS\_TOAST: rebuild the TOAST index \(goopg's toast storage, file 100M\+oid seen on disk\) into a new relfilenode, rendered by the pg\_class / pg\_index toast rows\.
   - Done: catalog\.Table\.ToastIndexFileNode \(zero = the synthetic OID\) rendered as the TOAST index's pg\_class\.relfilenode; reindexOp\.rotateToastIndexRelfilenode draws a new number from the OID counter with a session undo, from rebuildTableIndexes \(TABLE / SCHEMA / DATABASE\) and a plain REINDEX of a pg\_toast relation or index\. Probed: ROLLBACK restores the old number\. No TOAST index file exists to rebuild and the number is not persisted across restart \(ledger 2026\-12\-21\)\.
-- [ ] **M0095-0004n2d — REINDEX CONCURRENTLY gives rebuilt indexes new OIDs and relfilenodes** \(filed 2026\-12\-20 by M0095\-0004n2\)
+- [x] **M0095-0004n2d — REINDEX CONCURRENTLY gives rebuilt indexes new OIDs and relfilenodes** \(filed 2026\-12\-20 by M0095\-0004n2\)
   Kind: impl
   Parent: M0095-0004n2
   - Proof: \.pl test 30 expects `OID has changed|relfilenode has changed` for test1x and test1's TOAST index after REINDEX DATABASE CONCURRENTLY \(prove 2026\-12\-20\)\.
   - Scope: ReindexRelationConcurrently: index\_concurrently\_create\_copy makes a new index \(new OID, new file\), index\_concurrently\_swap swaps names, the old index is dropped; goopg's rebuildIndexConcurrently swaps a shadow file under the same OID\.
   - Split 2026\-12\-21 into n2d1 \(relfilenode\), n2d2 \(user index OID\), n2d3 \(TOAST index OID\); this task closes when all three are done and test 30 passes\.
+  - Closed 2026\-12\-21 with n2d3: n2d1–n2d3 done, \.pl test 30 passes \(prove 54/64\)\.
 - [x] **M0095-0004n2d1 — REINDEX CONCURRENTLY rebuilds each index into a new relfilenode** \(filed and done 2026\-12\-21 by M0095\-0004n2d\)
   Movement: none on the tap count — tap scripts 090 stays 53/64, but test 30's relfilenode columns now match PG \(only the OID columns differ\); TestReindexIndexConcurrentlyPhysicallyRebuilds / TestReindexTableConcurrentlyPhysicallyRebuildsAllIndexes now assert the new relfilenode
   Kind: impl
@@ -2938,11 +2939,13 @@ assert s.count(old)==1
   - Scope: index\.c index\_concurrently\_create\_copy / index\_concurrently\_swap / index\_concurrently\_set\_dead: the copy is a new index \(new OID\) that takes the old one's name, constraints \(conindid\), dependencies, comments, statistics and partition inheritance, and the old index is dropped\. In goopg: re\-key catalog\.Index\.OID and every store keyed by it \(pg\_class / pg\_index / pg\_attribute heap rows, constraints, comments, relstats\)\.
   - Done 2026\-12\-21: adoptShadow deletes the old index's pg\_class / pg\_attribute / pg\_index / UNIQUE\-EXCLUDE pg\_constraint heap rows, catalog\.InMemory\.ReassignIndexOID makes the copy's file number the OID \(moving index and constraint comments and partition links, with undo\), and syncIndexToCatalogHeap writes the new rows\. Probed across a restart \(PK, UNIQUE constraint, partition leaf\)\. Found nearby: M0150\-0109 \(partitioned index lost at restart\)\. Design: 0095\-0004n \(0004n2d2\)\.
   Movement: none on the tap count — tap scripts 090 stays 53/64, test 30's test1x line now matches PG \(only the TOAST\-index OID differs: n2d3\); regress create\_index 607, indexing 196 unchanged; TestReassignIndexOIDMovesOIDKeyedStores, TestReindexIndexConcurrentlyPhysicallyRebuilds asserts the new OID
-- [ ] **M0095-0004n2d3 — REINDEX CONCURRENTLY gives the TOAST index a new OID** \(filed 2026\-12\-21 by M0095\-0004n2d\)
+- [x] **M0095-0004n2d3 — REINDEX CONCURRENTLY gives the TOAST index a new OID** \(filed 2026\-12\-21 by M0095\-0004n2d\)
   Kind: impl
   Parent: M0095-0004n2d
   - Proof: \.pl test 30 expects `test1|pg_toast.pg_toast_<oid>_index|OID has changed|relfilenode has changed`; goopg's TOAST index OID is synthetic \(parent \+ 200M\) and never changes \(prove 2026\-12\-21\)\.
   - Scope: a per\-table TOAST index OID override \(like ToastIndexFileNode\) honoured by the pg\_class / pg\_index TOAST rows, regclassin / regclassout and LookupToastRel\.
+  - Done 2026\-12\-21: catalog\.Table\.ToastIndexOIDOverride \(ToastIndexOID\(\) returns it\), honoured by the pg\_class / pg\_index TOAST rows, ToastRelName, LookupToastRel, ToastParentTable; InMemory\.ReassignToastIndexOID \(new OID = relfilenode, rename moves, undo\); reindexOp\.replaceToastIndex from the CONCURRENTLY table forms and pg\_toast targets\. Closes M0095\-0004n2d \(test 30 passes\)\. Design: 0095\-0004n \(0004n2d3\)\.
+  Movement: yes — tap scripts 090 \(prove of the upstream \.pl\) 53/64 → 54/64 \(test 30 passes\); regress create\_index 607 / indexing 196 unchanged; TestReindexGivesToastIndexNewRelfilenode now asserts the CONCURRENTLY OID swap
 - [ ] **M0095-0004n2e — REINDEX SYSTEM gives catalog indexes new relfilenodes** \(filed 2026\-12\-20 by M0095\-0004n2\)
   Kind: impl
   Parent: M0095-0004n2

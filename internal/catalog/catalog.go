@@ -1369,10 +1369,21 @@ type Table struct {
 	// file of its own (chunks are found by a TOAST-heap scan), so this is the
 	// catalog identity only. M0095-0004n2c.
 	ToastIndexFileNode uint32
+	// ToastIndexOIDOverride is the OID of the TOAST relation's index once
+	// REINDEX CONCURRENTLY has replaced it with a new one
+	// (index_concurrently_create_copy gives the copy a new OID, equal to its
+	// relfilenode). Zero means the synthetic parent OID + toastIndexOidOffset.
+	// Catalog identity only, like ToastIndexFileNode. M0095-0004n2d3.
+	ToastIndexOIDOverride uint32
 }
 
 // ToastIndexOID is the OID of t's TOAST index (pg_toast_<oid>_index).
-func (t *Table) ToastIndexOID() uint32 { return t.OID + toastIndexOidOffset }
+func (t *Table) ToastIndexOID() uint32 {
+	if t.ToastIndexOIDOverride != 0 {
+		return t.ToastIndexOIDOverride
+	}
+	return t.OID + toastIndexOidOffset
+}
 
 // ToastIndexFileOID is the relfilenode of t's TOAST index. M0095-0004n2c.
 func (t *Table) ToastIndexFileOID() uint32 {
@@ -1401,6 +1412,48 @@ func (t *Table) ToastFileOID() uint32 {
 
 // toastOverrideParentLocked finds the table in dbOid whose pg_class row names
 // oid as its real TOAST relation (Table.PGToastRelOID). The caller holds c.mu.
+// toastIndexOverrideParentLocked returns the table whose TOAST index carries
+// the OID oid after REINDEX CONCURRENTLY (ToastIndexOIDOverride). The caller
+// must hold c.mu. M0095-0004n2d3.
+func (c *InMemory) toastIndexOverrideParentLocked(oid, dbOid uint32) (*Table, bool) {
+	if oid == 0 {
+		return nil, false
+	}
+	for _, t := range c.ns(dbOid).tables {
+		if t.ToastIndexOIDOverride == oid && tableHasToastRelation(t) {
+			return t, true
+		}
+	}
+	return nil, false
+}
+
+// ReassignToastIndexOID gives t's TOAST index the OID newOID, which is also
+// its relfilenode: REINDEX CONCURRENTLY replaces the index with a new one
+// (index_concurrently_create_copy / index_concurrently_swap). A name given by
+// ALTER INDEX … RENAME moves with it. The returned func undoes the change.
+// M0095-0004n2d3.
+func (c *InMemory) ReassignToastIndexOID(t *Table, newOID uint32) (undo func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	oldOID := t.ToastIndexOID()
+	prevOverride, prevFile := t.ToastIndexOIDOverride, t.ToastIndexFileNode
+	name, renamed := c.toastRenames[oldOID]
+	if renamed {
+		delete(c.toastRenames, oldOID)
+		c.toastRenames[newOID] = name
+	}
+	t.ToastIndexOIDOverride, t.ToastIndexFileNode = newOID, 0
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if renamed {
+			delete(c.toastRenames, newOID)
+			c.toastRenames[oldOID] = name
+		}
+		t.ToastIndexOIDOverride, t.ToastIndexFileNode = prevOverride, prevFile
+	}
+}
+
 func (c *InMemory) toastOverrideParentLocked(oid, dbOid uint32) (*Table, bool) {
 	if oid == 0 {
 		return nil, false
@@ -1624,6 +1677,11 @@ func (c *InMemory) ToastRelName(oid uint32, dbOid ...uint32) (string, bool) {
 		c.mu.RUnlock()
 		return name, true
 	}
+	if t, ok := c.toastIndexOverrideParentLocked(oid, resolved); ok {
+		name := "pg_toast." + c.toastDisplayNameLocked(oid, "pg_toast_"+strconv.Itoa(int(t.OID))+"_index")
+		c.mu.RUnlock()
+		return name, true
+	}
 	c.mu.RUnlock()
 	// The TOAST index range [200M, 300M) sits above the TOAST relation range
 	// [100M, 200M); check it first. The index name is pg_toast_<parentOID>_index.
@@ -1632,7 +1690,7 @@ func (c *InMemory) ToastRelName(oid uint32, dbOid ...uint32) (string, bool) {
 		c.mu.RLock()
 		defer c.mu.RUnlock()
 		t, ok := c.tableByOID(parentOID, resolved)
-		if !ok || !tableHasToastRelation(t) {
+		if !ok || !tableHasToastRelation(t) || t.ToastIndexOIDOverride != 0 {
 			return "", false
 		}
 		return "pg_toast." + c.toastDisplayNameLocked(oid, "pg_toast_"+strconv.Itoa(int(parentOID))+"_index"), true
@@ -1693,6 +1751,9 @@ func (c *InMemory) LookupToastRel(schema, name string, dbOid ...uint32) (oid uin
 		if nm != name {
 			continue
 		}
+		if _, found := c.toastIndexOverrideParentLocked(ov, db); found {
+			return ov, true, true
+		}
 		var parentOID uint32
 		idx := ov >= toastIndexOidOffset
 		if idx {
@@ -1725,7 +1786,7 @@ func (c *InMemory) LookupToastRel(schema, name string, dbOid ...uint32) (oid uin
 		return 0, false, false
 	}
 	if isIdx {
-		return parentOID + toastIndexOidOffset, true, true
+		return t.ToastIndexOID(), true, true
 	}
 	return parentOID + toastRelidOffset, false, true
 }
@@ -1744,6 +1805,10 @@ func (c *InMemory) ToastParentTable(toastOID uint32) (*Table, bool) {
 		c.mu.RUnlock()
 		return t, true
 	}
+	if t, ok := c.toastIndexOverrideParentLocked(toastOID, DefaultDBOid); ok {
+		c.mu.RUnlock()
+		return t, true
+	}
 	c.mu.RUnlock()
 	var parentOID uint32
 	switch {
@@ -1759,6 +1824,9 @@ func (c *InMemory) ToastParentTable(toastOID uint32) (*Table, bool) {
 	t, ok := c.tableByOID(parentOID, DefaultDBOid)
 	if !ok || !tableHasToastRelation(t) {
 		return nil, false
+	}
+	if toastOID >= toastIndexOidOffset && t.ToastIndexOIDOverride != 0 {
+		return nil, false // the synthetic OID was replaced by REINDEX CONCURRENTLY
 	}
 	return t, true
 }
@@ -8687,7 +8755,7 @@ func (c *InMemory) PGIndexRowsForDBOid(dbOid uint32) [][]string {
 	// M0118-0008 TOAST-exposure slice 3.
 	for _, t := range c.toastBearingTables(dbOid) {
 		toastRelOID := int(t.ToastOID())
-		toastIdxOID := int(t.OID) + toastIndexOidOffset
+		toastIdxOID := int(t.ToastIndexOID())
 		out = append(out, []string{
 			fmt.Sprintf("%d", toastIdxOID), // indexrelid
 			fmt.Sprintf("%d", toastRelOID), // indrelid
@@ -9013,7 +9081,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			// pg_index virtual builder. Isolation specs locate it via
 			// `indexrelid::regclass` from pg_index. M0118-0008 TOAST-exposure
 			// slice 3.
-			toastIdxOID := int(t.OID) + toastIndexOidOffset
+			toastIdxOID := int(t.ToastIndexOID())
 			toastIdxFile := strconv.Itoa(int(t.ToastIndexFileOID()))
 			out = append(out, []string{
 				strconv.Itoa(toastIdxOID), // 0:  oid

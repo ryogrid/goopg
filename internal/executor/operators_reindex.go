@@ -133,10 +133,13 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		}
 		// REINDEX TABLE of a TOAST relation rebuilds its index, as does
 		// REINDEX INDEX of that index: the index gets a new relfilenode
-		// (reindex_index → RelationSetNewRelfilenumber). CONCURRENTLY is
-		// M0095-0004n2d. M0095-0004n2c.
-		if !o.stmt.Concurrently {
-			if parent, pok := im.ToastParentTable(toastOID); pok {
+		// (reindex_index → RelationSetNewRelfilenumber), and under
+		// CONCURRENTLY is replaced by a new index with a new OID too.
+		// M0095-0004n2c, M0095-0004n2d3.
+		if parent, pok := im.ToastParentTable(toastOID); pok {
+			if o.stmt.Concurrently {
+				o.replaceToastIndex(parent)
+			} else {
 				o.rotateToastIndexRelfilenode(parent)
 			}
 		}
@@ -625,11 +628,29 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 	}
 	// ReindexRelationConcurrently rebuilds the TOAST table's index with the
 	// table's own (it adds the toast relation's indexes to the list).
-	// M0095-0004n2d1.
+	// M0095-0004n2d1, M0095-0004n2d3.
 	if !tbl.Temp {
-		o.rotateToastIndexRelfilenode(tbl)
+		o.replaceToastIndex(tbl)
 	}
 	return nil
+}
+
+// replaceToastIndex is REINDEX CONCURRENTLY of tbl's TOAST index: PG builds a
+// new index (index_concurrently_create_copy: a new OID, which is also its
+// relfilenode) and swaps it in under the old name, so pg_toast_<oid>_index
+// gets a new OID and relfilenode. goopg's TOAST index has no file, so only
+// the catalog identity moves; a ROLLBACK restores it through the session's
+// undo. Not persisted across a restart, like rotateToastIndexRelfilenode.
+// M0095-0004n2d3.
+func (o *reindexOp) replaceToastIndex(tbl *catalog.Table) {
+	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	if !ok || tbl == nil || !catalog.TableHasToastRelation(tbl) {
+		return
+	}
+	undo := im.ReassignToastIndexOID(tbl, o.ctx.Catalog.AllocOID())
+	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+		sess.RecordSavepointUndo(undo)
+	}
 }
 
 // buildIndexShadow physically builds idx's would-be-rebuilt btree contents

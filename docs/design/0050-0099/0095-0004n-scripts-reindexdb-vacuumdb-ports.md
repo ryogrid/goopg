@@ -138,3 +138,20 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
     them \(pgstat\_copy\_relation\_stats\)\.
   - The constraint's OID changes with the index's, where PG keeps the constraint OID and updates conindid:
     goopg derives the constraint OID from the index\.
+
+## 0004n2d3 — REINDEX CONCURRENTLY gives the TOAST index a new OID \(done 2026\-12\-21\)
+
+- goopg's TOAST index identity is synthetic \(parent \+ 200M\)\. catalog\.Table gained ToastIndexOIDOverride, which
+  ToastIndexOID\(\) returns when set\. The following honour it:
+  - the pg\_class and pg\_index TOAST rows;
+  - ToastRelName \(regclassout\) and LookupToastRel \(regclassin and REINDEX routing\);
+  - ToastParentTable, through toastIndexOverrideParentLocked\.
+- Once the OID is overridden, the replaced synthetic OID no longer names the index\.
+- InMemory\.ReassignToastIndexOID sets a new OID, which is also the relfilenode \(ToastIndexFileNode reset\)\. It
+  moves an ALTER INDEX … RENAME name with it and returns an undo\. reindexOp\.replaceToastIndex calls it from
+  REINDEX TABLE/SCHEMA/DATABASE CONCURRENTLY and from REINDEX \(TABLE\|INDEX\) CONCURRENTLY of a pg\_toast object\.
+- **Result:** prove of 090\_reindexdb\.pl 53/64 → 54/64 \(test 30 passes\)\. Isolation reindex\-concurrently\-toast,
+  which reindexes renamed TOAST objects, still passes\.
+- **Remaining \(ledger\):** like ToastIndexFileNode, the override is not persisted across a restart, because the
+  synthetic TOAST rows have no pg\_class heap row\. A real TOAST relation and index is the long\-term fix
+  \(M0150\-0088\)\.
