@@ -321,6 +321,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	saveSeqState := func() {}
 	if connTx != nil {
 		connTx.syncRoleTo(ectx)
+		ectx.XactCallbacks = connTx.XactCallbacks
 		// Per-connection sequence state, as dispatch wires it for every
 		// other statement: a COPY FROM filling an omitted column with
 		// `DEFAULT nextval(...)` sets currval/lastval for the session, as in

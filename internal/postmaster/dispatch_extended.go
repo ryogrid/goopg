@@ -248,6 +248,14 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// of the connection's own slot — so two concurrent SERIALIZABLE blocks
 	// opened over this protocol would collide there. M0132-S6.
 	ectx.ProcNum = procNum
+	if connTx != nil {
+		ectx.XactCallbacks = connTx.XactCallbacks
+	}
+	// A CALL or DO outside a block and a pipeline may end the transaction, as on
+	// the simple path.
+	if own.open && !sess.InTransactionBlock() {
+		ectx.PLpgSQLCommitChain = own.chain
+	}
 	ectx.Snap = snap
 	ectx.Params = datums
 	ectx.Checkpointer = s.cfg.Checkpointer

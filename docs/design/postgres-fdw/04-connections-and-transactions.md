@@ -19,11 +19,17 @@ func (x *XactCallbacks) Register(xact func(XactEvent) error, sub func(SubXactEve
 func (x *XactCallbacks) PreCommit() error
 func (x *XactCallbacks) PrePrepare() error
 func (x *XactCallbacks) Commit()
-func (x *XactCallbacks) Abort()              // idempotent within a transaction
+func (x *XactCallbacks) Prepare()
+func (x *XactCallbacks) Abort()              // Commit, Prepare, Abort: the first one counts
 func (x *XactCallbacks) PreCommitSub(level int) error
-func (x *XactCallbacks) AbortSub(level int)  // idempotent per level
+func (x *XactCallbacks) AbortCurrent(level int)  // an error at level: aborts that level only, once
+func (x *XactCallbacks) AbortSubs(from, to int)  // levels leaving the stack, skipping one already aborted
 func (x *XactCallbacks) Begin()              // re-arms the guards
+x.Warning(code, msg, detail, hint, context)  // WARNING sent at once; abort has no statement to queue it on
 ```
+
+The code is `internal/executor/xact_callbacks.go`; the postmaster raises the top-level events in `internal/postmaster/xact.go` and
+`txn_verb.go`.
 
 With nothing registered every call is a nil check, so sessions that never use
 a foreign table pay nothing measurable.
@@ -38,7 +44,7 @@ a foreign table pay nothing measurable.
   live level, innermost first, then ABORT. `ROLLBACK TO` fires ABORT_SUB down to and including the named level.
 - COMMIT of a block with open savepoints fires PRE_COMMIT_SUB for each level,
   innermost first, then PRE_COMMIT.
-- `COMMIT PREPARED` / `ROLLBACK PREPARED` fire nothing.
+- `COMMIT PREPARED` / `ROLLBACK PREPARED` fire nothing for the prepared transaction, only the events of the command's own.
 
 - **Open portals are dealt with before PRE_COMMIT** (`PreCommit_Portals`, `xact.c:2257-2280`): holdable cursors are
   materialised, others closed, repeating together with deferred triggers while either queues more work. On abort they are dropped without being read. Today

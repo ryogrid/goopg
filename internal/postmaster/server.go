@@ -409,6 +409,9 @@ type Server struct {
 	unixSocketDirs []string
 	cfg Config
 
+	// onSession, when set by a test, sees each session's state at its start.
+	onSession func(*connTxState)
+
 	// tableSyncRetry holds each subscription's pending tablesync retry
 	// timer (tablesync_retry.go); a newer refresh replaces it.
 	tableSyncRetryMu sync.Mutex
@@ -2122,7 +2125,7 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 	if connTx == nil || s.cfg.TxnMgr == nil {
 		return
 	}
-	connTx.abortOwnXact() // a COPY FROM STDIN the client abandoned
+	connTx.runAbortXact() // a COPY FROM STDIN the client abandoned
 	if !connTx.InExplicit() {
 		return
 	}
@@ -2142,6 +2145,7 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 		executor.ProcessRollbackUndos(ectx, sess)
 	}
 	_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
+	connTx.XactCallbacks.Abort()
 	connTx.End()
 	if logger != nil {
 		logger.Info("rolled back open transaction on connection teardown")

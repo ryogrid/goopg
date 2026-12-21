@@ -138,6 +138,7 @@ func (s *Server) abortExplicitBlock(ctx *executor.Context, connTx *connTxState) 
 		executor.ProcessRollbackUndos(ctx, sess)
 	}
 	_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
+	connTx.XactCallbacks.Abort()
 	s.endExplicitBlock(ctx, connTx, true)
 }
 
@@ -184,8 +185,10 @@ func allowedInAbortedBlock(upper string) bool {
 // PostgreSQL aborts the block from its top-level error handler (postgres.c),
 // so ANY error inside a block aborts it — parse and plan errors included, not
 // only executor errors. M0132-S5.
+//
+// Where the connection's writer aborts after an ErrorResponse, that does it.
 func failExplicitBlock(connTx *connTxState) {
-	if connTx != nil && connTx.InExplicit() {
+	if connTx != nil && connTx.InExplicit() && !connTx.abortsOnError {
 		connTx.Fail()
 	}
 }
@@ -274,8 +277,6 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				}
 				return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: msg}}
 			}
-			// Promote the current auto-commit transaction to explicit.
-			*autoCommitPtr = false
 			// M0104-0008: honour `BEGIN ISOLATION LEVEL <level>`. The
 			// auto-commit tx allocated at dispatch entry was created at
 			// the session default (typically READ COMMITTED); when the
@@ -292,6 +293,8 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 					// Roll back the placeholder auto-commit tx so it does
 					// not consume an XID / leak SSI bookkeeping.
 					_ = s.cfg.TxnMgr.Rollback(ctx.Tx)
+					connTx.XactCallbacks.Abort()
+					connTx.XactCallbacks.Begin()
 					newTx, berr := s.cfg.TxnMgr.Begin(parsedLvl, ctx.ProcNum)
 					if berr != nil {
 						return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: errcodes.SystemError, Msg: berr.Error()}}
@@ -338,6 +341,9 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				// case). M0134-0072.
 				priorOnCommit = bs.OnCommitActions()
 			}
+			// Promote the current auto-commit transaction to explicit.
+			*autoCommitPtr = false
+			connTx.setAbortXact(nil)
 			connTx.Begin(ctx.Tx)
 			// connTx.Begin lazily creates the BasicSession; when BEGIN is the
 			// first statement of a multi-statement simple-query message the
@@ -390,7 +396,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 			// Deferred constraints and open cursors; a failure aborts the
 			// transaction exactly as PG reports it at COMMIT.
 			if err := s.preCommit(ctx, connTx, false); err != nil {
-				s.abortExplicitBlock(ctx, connTx)
+				s.abortFailedCommit(ctx, connTx)
 				return txnVerbOutcome{Handled: true, Err: newTxnVerbError(err)}
 			}
 			// M0134-0072: ON COMMIT {DELETE ROWS|DROP} pass for temp tables
@@ -411,7 +417,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 					// Without this, the tables persist with a stale ON COMMIT
 					// registration and a LATER commit fires the same FK error
 					// again (temp.sql's temptest3/temptest4 case). M0134-0072.
-					s.abortExplicitBlock(ctx, connTx)
+					s.abortFailedCommit(ctx, connTx)
 					return txnVerbOutcome{Handled: true, Err: newTxnVerbError(ocErr)}
 				}
 			}
@@ -426,7 +432,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 			if explicitTx.Isolation == transam.IsolationSerializable && explicitTx.Handle != 0 {
 				if ssiErr := s.cfg.TxnMgr.PreCommitCheckForSerializationFailure(explicitTx.Handle); ssiErr != nil {
 					// SSI failure: rollback.
-					s.abortExplicitBlock(ctx, connTx)
+					s.abortFailedCommit(ctx, connTx)
 					// Primary message is the bare upstream errmsg; the reason
 					// code rides in DETAIL (predicate.c parity). isolationtester
 					// and psql print only the errmsg line.
@@ -464,12 +470,10 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				executor.ApplyDeferredRoutineDrops(ctx, sess)
 			}
 			if err := ctx.CommitTransaction(explicitTx); err != nil {
-				if sess := connTx.Session(); sess != nil {
-					executor.ProcessRollbackUndos(ctx, sess)
-				}
-				s.endExplicitBlock(ctx, connTx, true)
+				s.abortFailedCommit(ctx, connTx)
 				return txnVerbOutcome{Handled: true, Err: newTxnVerbError(err)}
 			}
+			connTx.XactCallbacks.Commit()
 			// Publish NOTIFYs buffered by this explicit transaction now that it
 			// has committed — BEFORE connTx.End() discards the buffer. Delivery
 			// to this session happens at the trailing ReadyForQuery via

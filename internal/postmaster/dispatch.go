@@ -458,6 +458,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	}
 	if connTx != nil {
 		ectx.ProcNum = connTx.ProcNum
+		ectx.XactCallbacks = connTx.XactCallbacks
 	}
 	ectx.WAL = s.cfg.WAL
 	ectx.SyncRep = s.cfg.SyncRep
@@ -1123,14 +1124,14 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// autocommit transaction for each statement that follows an ended block, so
 		// re-arm here: begin a fresh RC transaction and re-mark the message as
 		// auto-committing, exactly like the PLpgSQLCommitChain closure above.
-		if !own.open && connTx != nil && !connTx.InExplicit() {
+		if !own.open && i < len(stmts)-1 && connTx != nil && !connTx.InExplicit() {
 			next := executor.NewAutocommitUndoSession()
 			next.SetOnCommitActions(connTx.OnCommitActions)
 			if bs, ok := ectx.Session.(*executor.BasicSession); ok {
 				next.SetOnCommitActions(bs.OnCommitActions())
 			}
 			ectx.Session = next
-			if err := own.beginNext(); err != nil {
+			if err := own.beginNext(ectx); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
 		}

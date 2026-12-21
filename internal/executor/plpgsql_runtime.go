@@ -830,6 +830,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
@@ -1006,6 +1007,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
@@ -1108,6 +1110,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
@@ -1323,6 +1326,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
@@ -1640,6 +1644,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	routineCommandCounterIncrement(child, r)
 	// Reset notices so TakeNotices propagates only new ones from this call,
@@ -2068,10 +2073,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// PG rejects with SQLSTATE 2D000 (invalid transaction termination).
 		// M0118-0008 (plpgsql-toast).
 		if ctx.PLpgSQLCommitChain == nil {
-			return Datum{}, flowNone, &ExecError{Code: "2D000", Pos: s.Pos(),
-				Message: "invalid transaction termination"}
+			return Datum{}, flowNone, &ExecError{Code: "2D000", Message: "invalid transaction termination"}
 		}
-		if err := ctx.PLpgSQLCommitChain(s.Rollback); err != nil {
+		if err := ctx.PLpgSQLCommitChain(ctx, s.Rollback); err != nil {
 			return Datum{}, flowNone, err
 		}
 		return Datum{}, flowNone, nil
@@ -2272,7 +2276,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			dynSQL = strings.ReplaceAll(dynSQL, placeholder, plpgsqlFormatDynArg(argDatum))
 		}
 
-		// 3. Execute the dynamic SQL and optionally capture INTO var.
+		// 3. Execute the dynamic SQL and optionally capture INTO var. A CALL in
+		// it is atomic (exec_stmt_dynexecute does not set allow_nonatomic).
+		chain := ctx.PLpgSQLCommitChain
+		ctx.PLpgSQLCommitChain = nil
+		defer func() { ctx.PLpgSQLCommitChain = chain }()
 		stmts, perr := parser.Parse(dynSQL)
 		if perr != nil || len(stmts) == 0 {
 			if s.IntoVar == "" {
@@ -3688,6 +3696,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 		routineCommandCounterIncrement(child, r)
 		child.TriggerDepth = ctx.TriggerDepth + 1
 		// Clear inherited notices so the child accumulates only its own;

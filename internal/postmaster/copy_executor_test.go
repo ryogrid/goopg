@@ -21,6 +21,13 @@ import (
 // for both COPY FROM and COPY TO.
 func startCopyExecServer(t *testing.T) (addr string, cat catalog.Catalog, stop func()) {
 	t.Helper()
+	return startCopyExecServerWith(t, func(*Server) {})
+}
+
+// startCopyExecServerWith is startCopyExecServer with a chance to change the
+// server before it runs.
+func startCopyExecServerWith(t *testing.T, setup func(*Server)) (addr string, cat catalog.Catalog, stop func()) {
+	t.Helper()
 	dir := t.TempDir()
 	mgr := storage.NewManager(storage.ManagerConfig{DataDir: dir})
 	pool, err := storage.NewPool(mgr, storage.PoolConfig{Slots: 16})
@@ -48,6 +55,7 @@ func startCopyExecServer(t *testing.T) (addr string, cat catalog.Catalog, stop f
 		Pool:             pool,
 		TxnMgr:           mvccMgr,
 	})
+	setup(srv)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Run(ctx) }()

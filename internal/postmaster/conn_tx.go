@@ -226,9 +226,15 @@ type connTxState struct {
 	// across ALL active levels, the way async.c collapses duplicate
 	// same-transaction notifications. M0118-0009.
 	pendingNotify []notifyLevel
-	// ownXact is the open transaction of a client outside a transaction block
-	// (nil inside one and between statements).
-	ownXact *ownXact
+	// abortXact ends the transaction an error is about to be reported for: the
+	// open one of a client outside a transaction block, or a block whose COMMIT
+	// or PREPARE failed. Nil otherwise: an error inside a block only marks it
+	// failed.
+	abortXact func()
+	// XactCallbacks is the session's RegisterXactCallback list. Nil on the
+	// parked state of a prepared transaction, which no longer belongs to a
+	// session: COMMIT PREPARED raises nothing for it.
+	XactCallbacks *executor.XactCallbacks
 	// abortsOnError is set once the connection's writer aborts the current
 	// transaction after each ErrorResponse (installXactHooks).
 	abortsOnError bool

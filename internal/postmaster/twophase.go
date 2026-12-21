@@ -49,6 +49,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
@@ -161,9 +162,9 @@ func (s *Server) execTwoPhaseStmt(w *libpq.FrameWriter, ctx *executor.Context, s
 	case *parser.PrepareTransactionStmt:
 		return true, s.execPrepareTransaction(w, ctx, st, connTx, autoCommitPtr)
 	case *parser.CommitPreparedStmt:
-		return true, s.execFinalizePrepared(w, ctx, st.Gid, connTx, autoCommitPtr, &parser.CommitStmt{})
+		return true, s.execFinalizePrepared(w, ctx, st.Gid, connTx, autoCommitPtr, true)
 	case *parser.RollbackPreparedStmt:
-		return true, s.execFinalizePrepared(w, ctx, st.Gid, connTx, autoCommitPtr, &parser.RollbackStmt{})
+		return true, s.execFinalizePrepared(w, ctx, st.Gid, connTx, autoCommitPtr, false)
 	default:
 		return false, nil
 	}
@@ -192,18 +193,18 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 	// first; COMMIT PREPARED does neither. Any error in it aborts the
 	// transaction, so later the gid does not exist.
 	if err := s.preCommit(ctx, connTx, true); err != nil {
-		s.abortExplicitBlock(ctx, connTx)
+		s.abortFailedCommit(ctx, connTx)
 		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 	}
 	// It refuses a transaction that operated on temporary objects before it
 	// checks the gid. AI-20261209-094030-008.
 	if bs := connTx.Session(); bs != nil && bs.AccessedTempNamespace() {
-		s.abortExplicitBlock(ctx, connTx)
+		s.abortFailedCommit(ctx, connTx)
 		return s.writeQueryError(w, errcodes.FeatureNotSupported,
 			"cannot PREPARE a transaction that has operated on temporary objects")
 	}
 	if s.preparedXacts.has(st.Gid) {
-		s.abortExplicitBlock(ctx, connTx)
+		s.abortFailedCommit(ctx, connTx)
 		return s.writeQueryError(w, errcodes.DuplicateObject,
 			"transaction identifier \""+st.Gid+"\" is already in use")
 	}
@@ -218,11 +219,11 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		// later committer cannot doom it. M0118-0009.
 		if explicitTx.Handle != 0 {
 			if ssiErr := s.cfg.TxnMgr.PrepareCheckForSerializationFailure(explicitTx.Handle); ssiErr != nil {
-				return s.abortForPrepareSSIFailure(w, ctx, connTx, explicitTx, ssiErr)
+				return s.abortForPrepareSSIFailure(w, ctx, connTx, ssiErr)
 			}
 		}
 		if err := s.logPrepare(ctx, connTx, explicitTx, st.Gid); err != nil {
-			s.abortExplicitBlock(ctx, connTx)
+			s.abortFailedCommit(ctx, connTx)
 			return s.writeQueryError(w, errcodes.InternalError, err.Error())
 		}
 		// Keep the transaction open on its slot; record the gid. The connection
@@ -233,6 +234,7 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		// wired. SERIALIZABLE specs never run further work on this connection
 		// before finalising, so keeping the slot is safe.
 		connTx.MarkPrepared(st.Gid)
+		connTx.XactCallbacks.Prepare()
 		// Register a nil-valued marker in the shared registry so a later
 		// PREPARE TRANSACTION of the same gid — from any backend, on either
 		// path — sees it as in-use. The real transaction state stays on
@@ -246,7 +248,7 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		return w.WriteCommandComplete("PREPARE TRANSACTION")
 	}
 	if err := s.logPrepare(ctx, connTx, explicitTx, st.Gid); err != nil {
-		s.abortExplicitBlock(ctx, connTx)
+		s.abortFailedCommit(ctx, connTx)
 		return s.writeQueryError(w, errcodes.InternalError, err.Error())
 	}
 	// READ COMMITTED / REPEATABLE READ: detach the transaction to a dedicated
@@ -259,6 +261,7 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		// keep-open behaviour so the PREPARE still succeeds for a same-backend
 		// finalisation.
 		connTx.MarkPrepared(st.Gid)
+		connTx.XactCallbacks.Prepare()
 		if autoCommitPtr != nil {
 			*autoCommitPtr = false
 		}
@@ -268,6 +271,7 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 		sess.RelocateTransaction(newTx)
 	}
 	px := connTx.DetachPrepared(st.Gid, newTx)
+	connTx.XactCallbacks.Prepare()
 	// The prepared transaction is the dummy PGPROC of PostgreSQL's
 	// MarkAsPreparing / PostPrepare_Locks: the locks it holds belong to it,
 	// not to the backend that prepared it. It keeps the lock identity they
@@ -378,24 +382,8 @@ func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owne
 // COMMIT-time SSI rollback in the simple-query dispatch path. The transaction
 // is fully torn down (no prepared marker is set) so a subsequent COMMIT/ROLLBACK
 // PREPARED of this gid reports "does not exist", exactly as upstream. M0118-0009.
-func (s *Server) abortForPrepareSSIFailure(w *libpq.FrameWriter, ctx *executor.Context, connTx *connTxState, explicitTx transam.Transaction, ssiErr error) error {
-	if sess := connTx.Session(); sess != nil {
-		executor.ProcessRollbackUndos(ctx, sess)
-	}
-	_ = s.cfg.TxnMgr.Rollback(explicitTx)
-	// M0118-0009 (`stats`, rung 7): discard the failed transaction's staged
-	// relation-stat counters via abort math (this path bypasses execRollback).
-	executor.AbortRelStats(ctx)
-	connTx.End()
-	if ctx != nil && ctx.EndLocalTransaction != nil {
-		// abortForPrepareSSIFailure always rolls the transaction back (see
-		// the Rollback call above) — never committed. 0134-0001 P6/S15.
-		ctx.EndLocalTransaction(false)
-	}
-	if ctx != nil {
-		ctx.PendingEnumValues = nil
-		ctx.PendingCreatedEnums = nil
-	}
+func (s *Server) abortForPrepareSSIFailure(w *libpq.FrameWriter, ctx *executor.Context, connTx *connTxState, ssiErr error) error {
+	s.abortFailedCommit(ctx, connTx)
 	var ssiFields []libpq.ErrorField
 	if sfe, ok := ssiErr.(*transam.SerializationFailureError); ok {
 		if d := sfe.Detail(); d != "" {
@@ -411,11 +399,11 @@ func (s *Server) abortForPrepareSSIFailure(w *libpq.FrameWriter, ctx *executor.C
 
 // execFinalizePrepared implements COMMIT PREPARED / ROLLBACK PREPARED. It
 // validates the gid against the connection's prepared transaction, drops the
-// prepared marker, then runs the supplied finalise statement (COMMIT or
-// ROLLBACK) through the canonical executeOneSimpleStmt path so SSI checks,
+// prepared marker, then runs COMMIT or ROLLBACK (isCommit) through the
+// canonical applyTransactionVerb path so SSI checks,
 // deferred catalog operations and NOTIFY publication all behave identically to
 // a normal COMMIT/ROLLBACK. M0118-0009.
-func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Context, gid string, connTx *connTxState, autoCommitPtr *bool, finalize parser.Stmt) error {
+func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Context, gid string, connTx *connTxState, autoCommitPtr *bool, isCommit bool) error {
 	// Same-backend keep-open path (SERIALIZABLE): the originating connection still
 	// holds the prepared transaction on its slot.
 	if connTx != nil && connTx.HasPrepared() && connTx.PreparedGid() == gid {
@@ -424,14 +412,13 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 		// be reused. The marker is nil-valued; take() only needs to run for
 		// its side effect here. M0134-0057.
 		s.preparedXacts.take(gid)
-		return s.executeOneSimpleStmt(w, ctx, finalize, connTx, autoCommitPtr)
+		return s.finishPrepared(w, ctx, connTx, autoCommitPtr, isCommit)
 	}
 	// A prepared transaction a restart restored has no session: finishing it
 	// is FinishPreparedTransaction's record + clog work alone, through the
 	// manager's commit/abort of its dedicated slot (the xact-marker hook
 	// writes COMMIT/ABORT PREPARED and drops the state file).
 	if rp, ok := s.preparedXacts.takeRecovered(gid); ok {
-		_, isCommit := finalize.(*parser.CommitStmt)
 		var ferr error
 		if isCommit {
 			ferr = s.cfg.TxnMgr.Commit(rp.Tx)
@@ -473,10 +460,16 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 	// commit/abort math (pgstat_twophase_post{commit,abort}). ctx still carries the
 	// finalising connection's session identity (only ctx.Session is retargeted
 	// below), so the counts attach to the backend that flushes them next.
-	_, isCommit := finalize.(*parser.CommitStmt)
 	executor.FinalizePreparedRelStats(ctx, gid, isCommit)
-	sess := px.Session()
-	ctx.Session = sess
+	// The issuing connection's statement goes on in its own transaction.
+	saved := *ctx
+	defer func() {
+		ctx.Session, ctx.Tx, ctx.Snap = saved.Session, saved.Tx, saved.Snap
+		ctx.PendingEnumValues, ctx.PendingCreatedEnums = saved.PendingEnumValues, saved.PendingCreatedEnums
+		ctx.TxnLockBackendID = saved.TxnLockBackendID
+		ctx.BeginLocalTransaction, ctx.EndLocalTransaction = saved.BeginLocalTransaction, saved.EndLocalTransaction
+	}()
+	ctx.Session = px.Session()
 	ctx.Tx = px.Tx()
 	if snap, serr := s.cfg.TxnMgr.SnapshotFor(px.Tx()); serr == nil {
 		ctx.Snap = snap
@@ -493,5 +486,21 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 	// as the active transaction. A throwaway auto-commit flag keeps the finalise
 	// from disturbing the issuing connection's own statement bookkeeping.
 	var throwaway bool
-	return s.executeOneSimpleStmt(w, ctx, finalize, px, &throwaway)
+	return s.finishPrepared(w, ctx, px, &throwaway, isCommit)
+}
+
+// finishPrepared ends the prepared transaction held by px.
+func (s *Server) finishPrepared(w *libpq.FrameWriter, ctx *executor.Context, px *connTxState, autoCommitPtr *bool, isCommit bool) error {
+	verb, tag := optimizer.TxRollback, "ROLLBACK PREPARED"
+	if isCommit {
+		verb, tag = optimizer.TxCommit, "COMMIT PREPARED"
+	}
+	out := s.applyTransactionVerb(ctx, px, &optimizer.Transaction{Verb: verb}, autoCommitPtr)
+	if out.Err != nil {
+		return s.writeQueryError(w, out.Err.Code, out.Err.Msg, out.Err.Fields...)
+	}
+	for _, fields := range executorNoticeFrames(ctx) {
+		_ = w.WriteNoticeResponse(fields)
+	}
+	return w.WriteCommandComplete(tag)
 }

@@ -9,9 +9,9 @@ import (
 
 // preCommit is the part of CommitTransaction (xact.c) that may still fail and
 // run user code, ahead of the ON COMMIT actions and the commit record: deferred
-// constraint triggers and checks, and the open cursors. Firing triggers can
-// open cursors and materialising a cursor can queue triggers, so the two repeat
-// until neither has work left. isPrepare is PREPARE TRANSACTION. An error must
+// constraint triggers and checks, the open cursors, and then the PRE_COMMIT
+// callbacks. Firing triggers can open cursors and materialising a cursor can
+// queue triggers, so the two repeat until neither has work left. isPrepare is PREPARE TRANSACTION. An error must
 // abort the transaction.
 func (s *Server) preCommit(ctx *executor.Context, connTx *connTxState, isPrepare bool) error {
 	if connTx == nil {
@@ -28,9 +28,13 @@ func (s *Server) preCommit(ctx *executor.Context, connTx *connTxState, isPrepare
 			return err
 		}
 		if !changed {
-			return nil
+			break
 		}
 	}
+	if isPrepare {
+		return connTx.XactCallbacks.PrePrepare()
+	}
+	return connTx.XactCallbacks.PreCommit()
 }
 
 // runDeferredConstraints is AfterTriggerFireDeferred for an explicit block:
@@ -57,7 +61,7 @@ func runDeferredConstraints(ctx *executor.Context, sess *executor.BasicSession) 
 // ownXact is a transaction the server opened for a client that is not in a
 // transaction block: the one a simple-query message, an extended-protocol
 // Execute or a COPY runs in. It is committed by commit, or aborted by abort
-// once the statement's ErrorResponse has gone out (connTxState.abortOwnXact).
+// once the statement's ErrorResponse has gone out (connTxState.runAbortXact).
 type ownXact struct {
 	s      *Server
 	connTx *connTxState // may be nil (tests without connection state)
@@ -85,14 +89,16 @@ func (x *ownXact) begin() error {
 	}
 	x.tx, x.open = tx, true
 	if x.connTx != nil {
-		x.connTx.setOwnXact(x)
+		x.connTx.setAbortXact(x.abort)
+		x.connTx.XactCallbacks.Begin()
 	}
 	return nil
 }
 
 // beginNext starts the transaction that follows a COMMIT or ROLLBACK inside a
-// message or a procedure and points the statement's context at it.
-func (x *ownXact) beginNext() error {
+// message or a procedure and points the statement's context and ctx, the one of
+// the running routine, at it.
+func (x *ownXact) beginNext(ctx *executor.Context) error {
 	if err := x.begin(); err != nil {
 		return err
 	}
@@ -101,6 +107,7 @@ func (x *ownXact) beginNext() error {
 		return err // the caller reports it, which aborts x
 	}
 	x.ectx.Tx, x.ectx.Snap = x.tx, snap
+	ctx.Tx, ctx.Snap = x.tx, snap
 	return nil
 }
 
@@ -126,7 +133,7 @@ func (x *ownXact) commit() error {
 	if err := x.ectx.CommitTransaction(x.tx); err != nil {
 		return err
 	}
-	x.finish()
+	x.finish((*executor.XactCallbacks).Commit)
 	x.s.publishPendingNotify(x.connTx)
 	x.sess.EndImplicitTransaction(true)
 	return nil
@@ -148,7 +155,7 @@ func (x *ownXact) abort() {
 		}
 	}
 	_ = x.s.cfg.TxnMgr.Rollback(x.tx)
-	x.finish()
+	x.finish((*executor.XactCallbacks).Abort)
 	if x.connTx != nil {
 		x.connTx.takePendingNotify() // AtAbort_Notify
 	}
@@ -158,7 +165,7 @@ func (x *ownXact) abort() {
 // chain is SPI_commit / SPI_rollback: it ends the transaction and starts the
 // next one for the procedure to go on in. Settings made with SET LOCAL and the
 // undo records of the statement's session end with the transaction.
-func (x *ownXact) chain(rollback bool) error {
+func (x *ownXact) chain(ctx *executor.Context, rollback bool) error {
 	if rollback {
 		x.abort()
 	} else if err := x.commit(); err != nil {
@@ -168,14 +175,16 @@ func (x *ownXact) chain(rollback bool) error {
 		bs.EndExplicitTransaction()
 	}
 	x.sess.BeginImplicitTransaction(false)
-	return x.beginNext()
+	return x.beginNext(ctx)
 }
 
 // finish is what commit and abort share once the transaction's fate is known.
-func (x *ownXact) finish() {
+// As in xact.c the callbacks (callback) run before the locks are released.
+func (x *ownXact) finish(callback func(*executor.XactCallbacks)) {
 	x.open = false
 	if x.connTx != nil {
-		x.connTx.setOwnXact(nil)
+		x.connTx.setAbortXact(nil)
+		callback(x.connTx.XactCallbacks)
 	}
 	executor.ReleaseAdvisoryTransactionLocks(x.advisoryOwner)
 	if x.releaseLocks != nil {
@@ -193,21 +202,33 @@ func (x *ownXact) abortUnlessReported() {
 	}
 }
 
-// setOwnXact records the transaction abortOwnXact has to end.
-func (c *connTxState) setOwnXact(x *ownXact) {
+// setAbortXact sets what runAbortXact does.
+func (c *connTxState) setAbortXact(fn func()) {
 	c.mu.Lock()
-	c.ownXact = x
+	c.abortXact = fn
 	c.mu.Unlock()
 }
 
-// abortOwnXact aborts the open transaction of a client outside a block, if any.
-func (c *connTxState) abortOwnXact() {
+// runAbortXact runs abortXact, once.
+func (c *connTxState) runAbortXact() {
 	c.mu.Lock()
-	x := c.ownXact
+	fn := c.abortXact
+	c.abortXact = nil
 	c.mu.Unlock()
-	if x != nil {
-		x.abort()
+	if fn != nil {
+		fn()
 	}
+}
+
+// abortFailedCommit aborts the block whose COMMIT or PREPARE TRANSACTION raised
+// an error. The caller reports the error; where the connection's writer aborts
+// after an ErrorResponse, the abort waits for that.
+func (s *Server) abortFailedCommit(ctx *executor.Context, connTx *connTxState) {
+	if connTx.abortsOnError {
+		connTx.setAbortXact(func() { s.abortExplicitBlock(ctx, connTx) })
+		return
+	}
+	s.abortExplicitBlock(ctx, connTx)
 }
 
 // installXactHooks connects a connection's frame writer to its transaction
@@ -215,12 +236,55 @@ func (c *connTxState) abortOwnXact() {
 // PostgresMain runs after sending an ErrorResponse and before anything else.
 func (s *Server) installXactHooks(w *libpq.FrameWriter, connTx *connTxState) {
 	connTx.abortsOnError = true
+	connTx.XactCallbacks = &executor.XactCallbacks{
+		Warning: func(code, msg, detail, hint, where string) {
+			_ = w.WriteNoticeResponse(noticeFields("WARNING", code, msg, detail, hint, where))
+		},
+	}
 	w.TxStatusFn = connTx.wireStatus
 	w.OnErrorSent = func() {
-		connTx.abortOwnXact()
+		connTx.runAbortXact()
 		if connTx.InExplicit() && !connTx.IsFailed() {
-			connTx.Fail()
-			connTx.ReleasePinnedSnapshotOnFail(s.cfg.TxnMgr)
+			connTx.abortCurrentLevel(s.cfg.TxnMgr)
 		}
 	}
+	if s.onSession != nil {
+		s.onSession(connTx)
+	}
+}
+
+// abortCurrentLevel is AbortCurrentTransaction for an error inside a
+// transaction block: the innermost level aborts, and the block stays open and
+// failed until the client ends it.
+func (c *connTxState) abortCurrentLevel(mgr *transam.Manager) {
+	level := 1
+	if sess := c.Session(); sess != nil {
+		level = sess.NestLevel()
+	}
+	if level == 1 {
+		c.dropPortals()
+	}
+	c.Fail()
+	c.ReleasePinnedSnapshotOnFail(mgr)
+	c.XactCallbacks.AbortCurrent(level)
+}
+
+// noticeFields builds a NoticeResponse; empty optional fields are left out.
+func noticeFields(severity, code, msg, detail, hint, where string) []libpq.ErrorField {
+	fields := []libpq.ErrorField{
+		{Code: libpq.FieldSeverity, Value: severity},
+		{Code: libpq.FieldSeverityNonLocal, Value: severity},
+		{Code: libpq.FieldSQLState, Value: code},
+		{Code: libpq.FieldMessage, Value: msg},
+	}
+	for _, f := range []libpq.ErrorField{
+		{Code: libpq.FieldDetail, Value: detail},
+		{Code: libpq.FieldHint, Value: hint},
+		{Code: libpq.FieldWhere, Value: where},
+	} {
+		if f.Value != "" {
+			fields = append(fields, f)
+		}
+	}
+	return fields
 }
