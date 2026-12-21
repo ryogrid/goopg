@@ -130,7 +130,15 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 				}
 			}
 		}
-		// Physical reindex of the synthetic TOAST object is a no-op in v0.
+		// REINDEX TABLE of a TOAST relation rebuilds its index, as does
+		// REINDEX INDEX of that index: the index gets a new relfilenode
+		// (reindex_index → RelationSetNewRelfilenumber). CONCURRENTLY is
+		// M0095-0004n2d. M0095-0004n2c.
+		if !o.stmt.Concurrently {
+			if parent, pok := im.ToastParentTable(toastOID); pok {
+				o.rotateToastIndexRelfilenode(parent)
+			}
+		}
 		return nil, EOF
 	}
 
@@ -392,7 +400,28 @@ func (o *reindexOp) rebuildTableIndexes(tbl *catalog.Table, pos int) error {
 			return err
 		}
 	}
+	// reindex_relation's REINDEX_REL_PROCESS_TOAST: the TOAST table's index
+	// is rebuilt with the table's own. M0095-0004n2c.
+	o.rotateToastIndexRelfilenode(tbl)
 	return nil
+}
+
+// rotateToastIndexRelfilenode gives tbl's TOAST index a new relfilenode, as
+// reindex_index → RelationSetNewRelfilenumber does when REINDEX rebuilds it
+// (GetNewRelFileNumber draws from the OID counter). A ROLLBACK restores the
+// old one through the session's undo. goopg's TOAST index has no file of its
+// own (chunks are found by a TOAST-heap scan), so there is nothing to build
+// and only pg_class.relfilenode moves; the number is not persisted across a
+// restart (the synthetic TOAST rows have no pg_class heap row). M0095-0004n2c.
+func (o *reindexOp) rotateToastIndexRelfilenode(tbl *catalog.Table) {
+	if tbl == nil || !catalog.TableHasToastRelation(tbl) {
+		return
+	}
+	prev := tbl.ToastIndexFileNode
+	tbl.ToastIndexFileNode = o.ctx.Catalog.AllocOID()
+	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+		sess.RecordSavepointUndo(func() { tbl.ToastIndexFileNode = prev })
+	}
 }
 
 // rebuildIndexConcurrently is REINDEX INDEX CONCURRENTLY's physical rebuild:

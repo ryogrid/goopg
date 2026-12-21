@@ -73,3 +73,18 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
   reaches every database including template1, skips the invalid one, and \-\-dbname of it fails with its FATAL\.
 - TestPort\_Scripts011ClusterdbAll replaces the stub\. It sets PGDATABASE=postgres as Cluster\.pm's INIT does after
   Utils\.pm scrubs it; clusterdb \-\-all connects there first to list the databases\.
+
+## 0004n2c — the TOAST index gets a new relfilenode \(implemented 2026\-12\-21; commit pending the :65433 HOLD\)
+
+- reindex\_relation with REINDEX\_REL\_PROCESS\_TOAST rebuilds the TOAST table's index with the table's own, and
+  reindex\_index gives it a new relfilenode \(RelationSetNewRelfilenumber\)\. scripts/t/090\_reindexdb\.pl test 12
+  expects `test1|pg_toast.pg_toast_<oid>_index|OID is unchanged|relfilenode has changed` after REINDEX DATABASE\.
+- goopg's TOAST index is synthetic: its OID is parent \+ 200M and it has no file \(chunks are found by a TOAST\-heap
+  scan\)\. catalog\.Table gained ToastIndexFileNode \(zero = the synthetic OID\) and ToastIndexOID\(\) /
+  ToastIndexFileOID\(\); the pg\_class TOAST\-index row renders ToastIndexFileOID\(\) as relfilenode\.
+- reindexOp\.rotateToastIndexRelfilenode draws a new number from the OID counter and records a session undo, so a
+  ROLLBACK restores the old one\. It runs at the end of rebuildTableIndexes \(REINDEX TABLE / SCHEMA / DATABASE\) and
+  for a plain REINDEX TABLE or INDEX of a pg\_toast object\. CONCURRENTLY is 0004n2d\.
+- Result: prove of 090\_reindexdb\.pl 52/64 → 53/64 \(test 12 passes\)\.
+- Remaining \(ledger\): no real TOAST index file to rebuild; the number is not persisted across a restart, since
+  the synthetic TOAST rows have no pg\_class heap row\.

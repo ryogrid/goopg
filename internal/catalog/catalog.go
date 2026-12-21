@@ -1361,6 +1361,25 @@ type Table struct {
 	// M0149-0029c slice 1.
 	PGToastRelOID      uint32
 	PGToastRelFileNode uint32
+
+	// ToastIndexFileNode is the relfilenode of the TOAST relation's index
+	// (pg_toast_<oid>_index) once REINDEX has given it a new one
+	// (reindex_relation REINDEX_REL_PROCESS_TOAST → RelationSetNewRelfilenumber).
+	// Zero means the index's own synthetic OID. goopg's TOAST index has no
+	// file of its own (chunks are found by a TOAST-heap scan), so this is the
+	// catalog identity only. M0095-0004n2c.
+	ToastIndexFileNode uint32
+}
+
+// ToastIndexOID is the OID of t's TOAST index (pg_toast_<oid>_index).
+func (t *Table) ToastIndexOID() uint32 { return t.OID + toastIndexOidOffset }
+
+// ToastIndexFileOID is the relfilenode of t's TOAST index. M0095-0004n2c.
+func (t *Table) ToastIndexFileOID() uint32 {
+	if t.ToastIndexFileNode != 0 {
+		return t.ToastIndexFileNode
+	}
+	return t.ToastIndexOID()
 }
 
 // ToastOID is the OID of t's TOAST relation: the one its pg_class row names,
@@ -8935,6 +8954,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			// `indexrelid::regclass` from pg_index. M0118-0008 TOAST-exposure
 			// slice 3.
 			toastIdxOID := int(t.OID) + toastIndexOidOffset
+			toastIdxFile := strconv.Itoa(int(t.ToastIndexFileOID()))
 			out = append(out, []string{
 				strconv.Itoa(toastIdxOID), // 0:  oid
 				// relname honours an ALTER INDEX … RENAME override (slice 4).
@@ -8944,7 +8964,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 				"0",                       // 4:  reloftype
 				"10",                      // 5:  relowner
 				"403",                     // 6:  relam (btree)
-				strconv.Itoa(toastIdxOID), // 7:  relfilenode
+				toastIdxFile,              // 7:  relfilenode (M0095-0004n2c)
 				"0",                       // 8:  reltablespace
 				"0",                       // 9:  relpages
 				"-1",                      // 10: reltuples (-1 = unknown for indexes)

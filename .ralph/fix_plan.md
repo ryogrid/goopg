@@ -2901,7 +2901,9 @@ assert s.count(old)==1
   Parent: M0095-0004n2
   - Proof: \.pl test 12 expects test1x \"relfilenode has changed\" after REINDEX DATABASE; goopg rebuilt the index in place under the same file, and REINDEX DATABASE did nothing \(no DATABASE case in reindexOp\) \(probe 2026\-12\-20\)\.
   - Done: catalog\.Index\.RelFileNodeOID / FileOID honoured by IndexRelFileNode, IndexRealPages, the pg\_class virtual and heap rows, the template copy and the restart reload \(which also advances the OID counter past it\); rebuildIndex builds into a fresh relfilenode from the OID counter, schedules the new file's removal at abort and the old one's at commit \(createdRelationStorage / dropRelationStorage\), and records a session undo; reindexDatabase rebuilds every user table of the current database \(catalogs skipped, as PG 16\+\), refusing another database's name \(0A000\)\. Probed: REINDEX TABLE / DATABASE rotate the file, ROLLBACK keeps the old one, the relfilenode survives restart, index scans still work\.
-- [ ] **M0095-0004n2c — REINDEX of a table rebuilds its TOAST index under a new relfilenode** \(filed 2026\-12\-20 by M0095\-0004n2\)
+- [x] **M0095-0004n2c — REINDEX of a table rebuilds its TOAST index under a new relfilenode** \(filed 2026\-12\-20 by M0095\-0004n2\)
+  - Done 2026\-12\-21: landed after the `:65433` HOLD release; gates units, regress, tpch\-spotcheck \(Q12=2, Q13=35\), tpch\-acceptance\-arm 24/24 MATCH vs bench/tpch/baseline\-digests\.txt, tpcds\-sf025 sweep PASS\.
+  Movement \(on commit\): yes — tap scripts 090 \(prove of the upstream \.pl\) 52/64 → 53/64 \(test 12 passes\); regress create\_index 608→607; TestReindexGivesToastIndexNewRelfilenode
   Kind: impl
   Parent: M0095-0004n2
   - Proof: \.pl test 12 expects `test1|pg_toast.pg_toast_<oid>_index|OID is unchanged|relfilenode has changed` after REINDEX DATABASE; goopg's synthetic TOAST index keeps relfilenode = its synthetic OID \(prove 2026\-12\-20\)\.
