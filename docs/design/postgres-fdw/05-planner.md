@@ -1,0 +1,135 @@
+# 05 — Planner integration
+
+- Status: accepted
+- Date: 2026-12-22
+
+Oracle: `CONTRIB/postgres_fdw.c`, `postgres/src/include/foreign/fdwapi.h`,
+`postgres/doc/src/sgml/fdwhandler.sgml`, `allpaths.c`, `joinpath.c`, `planner.c`, `createplan.c`.
+Current state: [appendix a3](appendix/a3-current-planner-executor.md).
+
+## 1. Interface
+
+`internal/optimizer/fdwapi.go`:
+
+```go
+type FdwPlanRoutine interface {
+    GetForeignRelSize(*FdwRelContext, *RelOptInfo) error
+    GetForeignPaths(*FdwRelContext, *RelOptInfo) error
+    GetForeignJoinPaths(*FdwJoinContext) error
+    GetForeignUpperPaths(*FdwUpperContext) error
+    GetForeignPlan(*FdwPlanContext, *Path) (*ForeignScan, error)
+    IsForeignRelUpdatable(FdwEnv, *catalog.Table) int
+    PlanForeignModify(FdwEnv, *ForeignModify) error
+    PlanDirectModify(FdwEnv, *ForeignModify) (*ForeignScan, bool, error)
+}
+```
+
+`FdwEnv` gives access to what the planner lacks today: catalog option accessors, the checking user, GUCs, and
+`RemoteExplain(sql)` for `use_remote_estimate` (which needs the session's connection). Only callbacks used by
+`postgres_fdw` exist (R4).
+
+It travels with the catalog wrapper / `planState`, not in `PlannerSettings`: about 20 executor sites (PL/pgSQL, CTAS,
+matviews, CALL, FK checks) call `optimizer.Plan(stmt, cat)` with default settings, and `PlannerSettings` is compared
+with `==`. It has two modes:
+
+- *full* — remote access allowed; requires a started transaction and live callbacks;
+- *schema-only* — for Parse, Describe and view validation: no FDW callback that could connect is run, no handler
+  is required, and the result is used for its row type only. The plan that Execute runs is made in full mode.
+
+`ForeignScan`, `ForeignModify` and `PathForeign` are new; `RelOptInfo` and `Path` gain
+`Foreign` fields that play the role of `fdw_private`, `serverid`, `userid`, `fdwroutine`.
+
+## 2. Leaves
+
+At the `SeqScan` construction sites of `planScanRangeVar` (plain, inheritance parent and child,
+partition leaves) a foreign table produces a `ForeignScan` leaf. Every one of the 64 type switches on `*SeqScan` is
+reviewed; the list in a3 §2.1 must handle the node explicitly. A guard test enumerates
+plan-node switches so that a missing arm fails a test rather than producing a bad estimate.
+
+A foreign scan is never parallel-safe (upstream sets no `IsForeignScanParallelSafe`), including inside goroutine-built hash tables: connections are not shareable.
+
+`scanIdentityOf` must recognise the leaf, otherwise single-table queries skip path generation.
+
+**Finalize pass.** The FDW callbacks normally run inside the join search, but the search declines FULL, LATERAL, nested-outer and
+over-limit chains and then returns the tree as it was; leaves wrapped for `ctid`/`tableoid` and the `FromScans` of `UPDATE ... FROM` and MERGE
+sources never enter it. After planning, a pass walks every finished plan, DML included, and for each foreign leaf that has not been planned
+absorbs its leaf filter and runs RelSize, Paths and Plan with the cheapest path. Executing an unplanned `ForeignScan` is an internal error. The
+FULL collapse of §4 runs after this pass, so its inputs always have relation info.
+
+`ctid` is column N+1 of the `ForeignScan` layout (N = number of table columns), present only when requested; the wrapping `Project` above the
+leaf used for local tables is not used.
+
+## 3. Base relations
+
+`GetForeignRelSize` runs in `buildInitialRels`; `GetForeignPaths` next to `addBaseRelIndexPaths`.
+
+- Clauses are simplified before classification, as upstream deparses after `eval_const_expressions`: immutable calls folded (`upper('foo')` → `'FOO'`), equivalence-derived
+  constants included (`f1.id=f2.id AND f1.id=7` ships `id = 7` to both). See 07 §2.
+- Restriction clauses are the conjuncts of the leaf-local `Filter`; `classifyConditions` splits them
+  into remote and local (07). Remote ones are removed from the local filter; EXPLAIN shows the rest as `Filter:`.
+- Fetched attributes: output columns ∪ columns of local quals ∪ join/parameter clauses, plus `ctid` when needed.
+- Sizes: with local statistics as for ordinary tables, but never from the heap fork; `reltuples < 0` uses the 10-page rule.
+  With `use_remote_estimate` the rows, width and costs come from remote `EXPLAIN`.
+- Costs: port of `estimate_path_cost_size` (:3111) with constants 100.0 / 0.2 / 1.2.
+- Paths: unsorted, plus `add_paths_with_pathkeys_for_rel` for query pathkeys and, with remote estimates, for useful merge orders.
+  Sort keys must have shippable, foreign-collation-safe expressions and *shippable* operator families — built-in or in a listed extension (`is_foreign_pathkey`).
+- Parameterised paths only with `use_remote_estimate`, as upstream. They are executed by the existing
+  `Join{NestedLoop, Lateral}` contract, since `nliInner` accepts index scans only.
+
+Rows and layout: base and join `ForeignScan`s return goopg's **full-width binding layout** with
+unfetched columns NULL. Nothing above a pushed join has to be rewritten.
+A column the FDW did not fetch must never be referenced above it; a debug assertion in tests checks this.
+
+A row of NULLs and a null-extended side of a pushed outer join are different for whole-row references. The remote query carries upstream's
+`CASE WHEN (rN.*)::text IS NOT NULL THEN ROW(...) END` (`deparse.c:2706`, `:2747`) and the scan sets a per-relation null-extended flag from it. `tableoid` is the local OID and
+is never shipped; other system columns read as 0 / their upstream dummies; only `ctid` is fetched.
+
+## 4. Joins
+
+`GetForeignJoinPaths` is called at the end of `makeJoinRel` and for partitionwise children, once per joinrel.
+`foreign_join_ok` (:5804) is ported in full: clause classification into join and other
+clauses, INNER/LEFT/RIGHT/FULL/SEMI, sub-select wrapping via `make_*rel_subquery`, `hidden_subquery_rels`, PlaceHolderVar
+restrictions (goopg analogue: non-column expressions evaluated below an outer join).
+
+goopg's search declines chains with FULL joins, outer joins nested in a nullable side, LATERAL, or more than 16 relations.
+For the first two a **syntactic pass** runs after planning: bottom-up over `Join` nodes whose two inputs are pushable foreign relations
+of the same server, it builds the joinrel info from the node's own type and clauses and calls the same `foreign_join_ok` and costing;
+the cheaper alternative is kept. LATERAL is not pushed (upstream does not push it either).
+
+Core's precondition (`set_foreign_rel_properties`, `relnode.c:588-619`) is same server OID and same effective `checkAsUser` — the *user*, not the mapping: two users
+sharing a PUBLIC mapping are not joined remotely. If the match relied on "no checkAsUser = current user", the plan depends on the role (§7).
+
+The EPQ-only outer path of upstream is not built (see README, deviations). Locking is handled remotely (§6).
+
+## 5. Upper relations
+
+Port of `postgresGetForeignUpperPaths` for the stages `GROUP_AGG`, `ORDERED`, `FINAL`. goopg plans these stages on finished nodes,
+so the hook receives the input's `RelOptInfo` through `searchedRelOf(node)`.
+
+- GROUP_AGG: `foreign_grouping_ok` (:6513); no local conditions below; HAVING split into remote and local; grouping sets are refused.
+  The `ForeignScan` output schema equals `Aggregate.Output()`. Replacing the node needs more than a new return type: the HAVING `Filter` is built
+  before the election and holds the `*Aggregate` pointer, later name resolution can append passthrough columns to it, and
+  `electOrderedGrouping` overwrites it. So: freeze the schema after `prefetchFuncDepPassthroughs`, elect, then re-point the HAVING filter (or drop it when shipped),
+  skip `electOrderedGrouping` for a foreign result, and keep the detached `*Aggregate` as the resolution surface only.
+- ORDERED: `add_foreign_ordered_paths` (:6902).
+- FINAL: `add_foreign_final_paths` (:7040). Applies to a SELECT with LIMIT/OFFSET **or row marks**, never with set-returning functions in the target list. LIMIT/OFFSET must be shippable; never with `WITH TIES`; not when a local condition remains.
+  goopg has no FINAL upperrel; the step is applied where the `Limit` node would be built, with upstream's cost formula.
+
+DISTINCT, window functions and set operations are not pushed by upstream 18 and stay local; the sort a DISTINCT needs is pushed.
+
+## 6. Row locks
+
+Foreign relations are excluded from the local lock set. As in `deparseLockingClause` (:1479), the remote query gets
+`FOR UPDATE`/`FOR SHARE` when the relation is the target of UPDATE/DELETE or has a row mark: KEY SHARE and SHARE → `FOR SHARE`, NO KEY UPDATE and UPDATE → `FOR UPDATE`; NOWAIT and SKIP LOCKED are not transmitted; in pushed joins `OF rN`.
+If one foreign path covers the whole query it replaces the `LockRows` node (FINAL above); otherwise the node remains and passes foreign rows through.
+
+## 7. Plan caching
+
+DDL on servers, mappings, wrappers or foreign-table options invalidates cached plans through `OnCommitDDL`.
+The plan cache is shared between sessions and its key has no role. Plans that contain a pushed foreign join or used remote estimates are therefore not cached (upstream marks role dependence with `PlannedStmt.dependsOnRole`).
+Other plans with foreign scans may be; `FdwPrivate` is immutable after planning.
+
+## 8. Acceptance
+
+For each supported construct `EXPLAIN (VERBOSE, COSTS OFF)` equals the oracle's on the same tables and statistics, including `Remote SQL`, except the EPQ subtrees named in the README.
+TPC-H / TPC-DS plans do not change: queries without foreign tables take no new branch other than a nil check.
