@@ -2924,6 +2924,23 @@ assert s.count(old)==1
   Parent: M0095-0004n2
   - Proof: \.pl test 30 expects `OID has changed|relfilenode has changed` for test1x and test1's TOAST index after REINDEX DATABASE CONCURRENTLY \(prove 2026\-12\-20\)\.
   - Scope: ReindexRelationConcurrently: index\_concurrently\_create\_copy makes a new index \(new OID, new file\), index\_concurrently\_swap swaps names, the old index is dropped; goopg's rebuildIndexConcurrently swaps a shadow file under the same OID\.
+  - Split 2026\-12\-21 into n2d1 \(relfilenode\), n2d2 \(user index OID\), n2d3 \(TOAST index OID\); this task closes when all three are done and test 30 passes\.
+- [x] **M0095-0004n2d1 — REINDEX CONCURRENTLY rebuilds each index into a new relfilenode** \(filed and done 2026\-12\-21 by M0095\-0004n2d\)
+  Movement: none on the tap count — tap scripts 090 stays 53/64, but test 30's relfilenode columns now match PG \(only the OID columns differ\); TestReindexIndexConcurrentlyPhysicallyRebuilds / TestReindexTableConcurrentlyPhysicallyRebuildsAllIndexes now assert the new relfilenode
+  Kind: impl
+  Parent: M0095-0004n2d
+  - Proof: \.pl test 30 expected `relfilenode has changed` for test1x and test1's TOAST index; goopg renamed the shadow build over the live file \(swapRelationPhysicalFile\), so the relfilenode stayed\.
+  - Done: buildIndexShadow schedules the copy's abort removal; adoptShadow hands it over through setIndexRelfilenode \(pg\_class resync, old file dropped at commit, session undo\); the table path rotates the TOAST index relfilenode; swapRelationPhysicalFile deleted\. Isolation reindex\-concurrently, \-toast, reindex\-schema PASS\. Design: 0095\-0004n \(0004n2d1\)\.
+- [ ] **M0095-0004n2d2 — REINDEX CONCURRENTLY gives a rebuilt user index a new OID** \(filed 2026\-12\-21 by M0095\-0004n2d\)
+  Kind: impl
+  Parent: M0095-0004n2d
+  - Proof: \.pl test 30 expects `test1|test1x|OID has changed|relfilenode has changed`; after n2d1 goopg prints `OID is unchanged|relfilenode has changed` \(prove 2026\-12\-21\)\.
+  - Scope: index\.c index\_concurrently\_create\_copy / index\_concurrently\_swap / index\_concurrently\_set\_dead: the copy is a new index \(new OID\) that takes the old one's name, constraints \(conindid\), dependencies, comments, statistics and partition inheritance, and the old index is dropped\. In goopg: re\-key catalog\.Index\.OID and every store keyed by it \(pg\_class / pg\_index / pg\_attribute heap rows, constraints, comments, relstats\)\.
+- [ ] **M0095-0004n2d3 — REINDEX CONCURRENTLY gives the TOAST index a new OID** \(filed 2026\-12\-21 by M0095\-0004n2d\)
+  Kind: impl
+  Parent: M0095-0004n2d
+  - Proof: \.pl test 30 expects `test1|pg_toast.pg_toast_<oid>_index|OID has changed|relfilenode has changed`; goopg's TOAST index OID is synthetic \(parent \+ 200M\) and never changes \(prove 2026\-12\-21\)\.
+  - Scope: a per\-table TOAST index OID override \(like ToastIndexFileNode\) honoured by the pg\_class / pg\_index TOAST rows, regclassin / regclassout and LookupToastRel\.
 - [ ] **M0095-0004n2e — REINDEX SYSTEM gives catalog indexes new relfilenodes** \(filed 2026\-12\-20 by M0095\-0004n2\)
   Kind: impl
   Parent: M0095-0004n2
@@ -3759,6 +3776,7 @@ Priority` banner at the head of this file currently says (item 10 tail as of
     Escalated in the baton as a wrong\-results\-on\-standby defect \(S2\)\.
   - First step: reproduce with a physical standby or a base backup \+ replay across a REINDEX CONCURRENTLY, then
     move to PG\'s new\-relfilenode \+ catalog\-swap shape, or WAL\-log the swapped file \(log\_newpage\_range\-style\)\.
+  - 2026\-12\-21 \(M0095\-0004n2d1\): the os\.Rename swap is gone — the copy now becomes the index's new relfilenode through the transactional REINDEX path, so a standby or PITR restore no longer mixes old\-file pages with new\-layout records on the same relfilenode\. Still to verify before closing: that the copy's bulk build is WAL\-logged \(log\_newpage of every page, as index\_concurrently\_build\) and that the pg\_class relfilenode change replays on a goopg standby\.
 - [ ] **M0122\-0009b — ALTER TABLE/INDEX … SET TABLESPACE copies the file with no WAL** \(filed 2026\-10\-13 by the
   M0122\-0009 summarizer design review\)\. `relocateRelationPhysicalFile` \(`operators\_ddl\.go` \~:609\) copies and
   fsyncs the main fork under the SAME relfilenode, in the new tablespace\.

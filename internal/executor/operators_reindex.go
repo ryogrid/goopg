@@ -435,13 +435,13 @@ func (o *reindexOp) rotateToastIndexRelfilenode(tbl *catalog.Table) {
 // the shadow build's heap scan never observes an in-flight uncommitted
 // writer as live (isLiveForUniqueCheck, operators_storage.go), which used to
 // raise a spurious 23505 unique-violation when goopg built before waiting.
-// After the build, atomically swap the shadow file in under a brief ACCESS
-// EXCLUSIVE hold on the index (acquireReindexLocks — the same locking plain
-// REINDEX INDEX holds for its *entire* rebuild, here held only for the swap
-// itself, which is the whole point of CONCURRENTLY not blocking for the
-// build). idx's OID/RelFileNode never changes; only its on-disk bytes do, so
-// the swap needs no catalog mutation or WAL record — see
-// swapRelationPhysicalFile's doc comment (operators_ddl.go).
+// After the build, the copy becomes idx's relfilenode (adoptShadow) under a
+// brief ACCESS EXCLUSIVE hold on the index (acquireReindexLocks — the same
+// locking plain REINDEX INDEX holds for its *entire* rebuild, here held only
+// for the hand-over, which is the whole point of CONCURRENTLY not blocking
+// for the build). pg_class.relfilenode moves to the copy, the old file goes
+// at commit and the copy at abort (M0095-0004n2d1). idx keeps its OID; PG's
+// index_concurrently_swap gives the rebuilt index a new one (M0095-0004n2d2).
 //
 // Known remaining gap (unchanged by this slice, still deferred): PG closes
 // the window between "wait returns" and "build scan completes" with a
@@ -459,25 +459,45 @@ func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error 
 	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
 		return err
 	}
-	shadowRel, built, err := o.buildIndexShadow(idx, pos)
+	shadow, err := o.buildIndexShadow(idx, pos)
 	if err != nil {
 		return o.leaveFailedConcurrentCopy(idx, pos, err)
 	}
-	if !built {
+	if !shadow.built {
 		return nil
 	}
 	idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	release, err := o.acquireReindexLocks(idxRel, tblRel)
 	if err != nil {
-		o.removeShadowFile(shadowRel)
+		o.discardShadow(shadow)
 		return err
 	}
 	defer release()
-	dop := &ddlOp{ctx: o.ctx}
-	if err := dop.swapRelationPhysicalFile(idxRel, shadowRel); err != nil {
-		return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
+	return o.adoptShadow(idx, idxRel, shadow)
+}
+
+// adoptShadow makes the file REINDEX CONCURRENTLY built idx's relfilenode:
+// pg_class.relfilenode names it, the old file goes at commit, and an abort
+// removes the new one instead (the same transactional hand-over plain
+// REINDEX uses, setIndexRelfilenode). PG's index_concurrently_build writes
+// the copy under its own new relfilenode the same way; it used to be renamed
+// over the live file with no WAL and no catalog change, so the relfilenode
+// never moved (090_reindexdb test 30). M0095-0004n2d1.
+func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, shadow indexShadow) error {
+	if err := o.setIndexRelfilenode(idx, idxRel, shadow.rel, shadow.scheduled); err != nil {
+		return err
 	}
 	return o.markRebuiltIndexValid(idx)
+}
+
+// discardShadow removes a shadow build that will not be adopted (a sibling's
+// build failed, or the swap lock wait errored). A shadow whose removal is
+// already scheduled for abort is removed now all the same: the statement is
+// failing, and nothing names the file.
+func (o *reindexOp) discardShadow(shadow indexShadow) {
+	if shadow.built {
+		o.removeShadowFile(shadow.rel)
+	}
 }
 
 // rebuildTableIndexesConcurrently is REINDEX TABLE/SCHEMA CONCURRENTLY's
@@ -508,22 +528,21 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
 		return err
 	}
-	shadows := make(map[uint32]storage.RelFileNode, len(idxs))
+	shadows := make(map[uint32]indexShadow, len(idxs))
 	for _, idx := range idxs {
-		shadowRel, built, err := o.buildIndexShadow(idx, pos)
+		shadow, err := o.buildIndexShadow(idx, pos)
 		if err != nil {
-			for _, sr := range shadows {
-				o.removeShadowFile(sr)
+			for _, sh := range shadows {
+				o.discardShadow(sh)
 			}
 			return o.leaveFailedConcurrentCopy(idx, pos, err)
 		}
-		if built {
-			shadows[idx.OID] = shadowRel
+		if shadow.built {
+			shadows[idx.OID] = shadow
 		}
 	}
-	dop := &ddlOp{ctx: o.ctx}
 	for _, idx := range idxs {
-		shadowRel, ok := shadows[idx.OID]
+		shadow, ok := shadows[idx.OID]
 		if !ok {
 			continue
 		}
@@ -532,14 +551,17 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 		if err != nil {
 			return err
 		}
-		swapErr := dop.swapRelationPhysicalFile(idxRel, shadowRel)
+		adoptErr := o.adoptShadow(idx, idxRel, shadow)
 		release()
-		if swapErr != nil {
-			return &ExecError{Code: "XX000", Pos: pos, Message: swapErr.Error()}
+		if adoptErr != nil {
+			return adoptErr
 		}
-		if err := o.markRebuiltIndexValid(idx); err != nil {
-			return err
-		}
+	}
+	// ReindexRelationConcurrently rebuilds the TOAST table's index with the
+	// table's own (it adds the toast relation's indexes to the list).
+	// M0095-0004n2d1.
+	if !tbl.Temp {
+		o.rotateToastIndexRelfilenode(tbl)
 	}
 	return nil
 }
@@ -553,11 +575,11 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 // throughout. Returns built=false for non-btree access methods (gist/spgist/
 // gin/brin are catalog-only in goopg — nothing to rebuild), matching
 // rebuildIndex's existing no-op for those. The returned file is fully built
-// and durably flushed before return; swapRelationPhysicalFile's atomic
-// rename is the only remaining step.
-func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (storage.RelFileNode, bool, error) {
+// and durably flushed before return, and its removal at abort is scheduled
+// (createdRelationStorage); adoptShadow makes it the index's relfilenode.
+func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (indexShadow, error) {
 	if idx == nil || idx.Method != "btree" || idx.Table == nil {
-		return storage.RelFileNode{}, false, nil
+		return indexShadow{}, nil
 	}
 	tbl := idx.Table
 	cols := make([]*catalog.Column, len(idx.Columns))
@@ -571,7 +593,7 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (storage.RelFi
 		}
 		col, ok := o.ctx.Catalog.LookupColumn(tbl, name)
 		if !ok {
-			return storage.RelFileNode{}, false, &ExecError{Code: "42703", Pos: pos, Message: fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name)}
+			return indexShadow{}, &ExecError{Code: "42703", Pos: pos, Message: fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name)}
 		}
 		cols[i] = col
 	}
@@ -581,19 +603,30 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (storage.RelFi
 	}
 	shadowRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	shadowRel.RelOid = o.ctx.Catalog.AllocOID()
+	// RelationCreateStorage's pending delete: an abort removes the copy.
+	scheduled := createdRelationStorage(o.ctx, shadowRel, false)
 	dop := &ddlOp{ctx: o.ctx}
 	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
 	if buildErr != nil {
 		o.removeShadowFile(shadowRel)
-		return storage.RelFileNode{}, false, buildErr
+		return indexShadow{}, buildErr
 	}
 	if o.ctx.Pool != nil {
 		if err := o.ctx.Pool.FlushRel(shadowRel); err != nil {
 			o.removeShadowFile(shadowRel)
-			return storage.RelFileNode{}, false, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
+			return indexShadow{}, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 		}
 	}
-	return shadowRel, true, nil
+	return indexShadow{rel: shadowRel, built: true, scheduled: scheduled}, nil
+}
+
+// indexShadow is one REINDEX CONCURRENTLY copy: the file it was built into,
+// whether one was built at all (non-btree indexes have no file), and whether
+// its removal at abort is scheduled (createdRelationStorage).
+type indexShadow struct {
+	rel       storage.RelFileNode
+	built     bool
+	scheduled bool
 }
 
 // removeShadowFile best-effort removes a shadow file built by

@@ -74,7 +74,7 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
 - TestPort\_Scripts011ClusterdbAll replaces the stub\. It sets PGDATABASE=postgres as Cluster\.pm's INIT does after
   Utils\.pm scrubs it; clusterdb \-\-all connects there first to list the databases\.
 
-## 0004n2c — the TOAST index gets a new relfilenode \(implemented 2026\-12\-21; commit pending the :65433 HOLD\)
+## 0004n2c — the TOAST index gets a new relfilenode \(done 2026\-12\-21\)
 
 - reindex\_relation with REINDEX\_REL\_PROCESS\_TOAST rebuilds the TOAST table's index with the table's own, and
   reindex\_index gives it a new relfilenode \(RelationSetNewRelfilenumber\)\. scripts/t/090\_reindexdb\.pl test 12
@@ -88,3 +88,28 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
 - Result: prove of 090\_reindexdb\.pl 52/64 → 53/64 \(test 12 passes\)\.
 - Remaining \(ledger\): no real TOAST index file to rebuild; the number is not persisted across a restart, since
   the synthetic TOAST rows have no pg\_class heap row\.
+
+## 0004n2d1 — REINDEX CONCURRENTLY rebuilds into a new relfilenode \(done 2026\-12\-21\)
+
+- **PG:** index\_concurrently\_build writes the copy of each index under a new relfilenode, WAL\-logged as an
+  ordinary index build\. index\_concurrently\_swap then gives the copy the old name, and the old index is dropped\.
+  scripts/t/090\_reindexdb\.pl test 30 expects both `OID has changed` and `relfilenode has changed` for test1x and
+  for test1's TOAST index after REINDEX DATABASE CONCURRENTLY\.
+- **goopg before:** buildIndexShadow built the copy into a fresh file, then swapRelationPhysicalFile `os\.Rename`d
+  it over the live file\. The relfilenode never moved, no WAL recorded the swap \(the M0122\-0009a defect\), and
+  nothing removed the copy on abort\.
+- **Now:**
+  - buildIndexShadow schedules the copy's removal at abort \(createdRelationStorage\)\.
+  - adoptShadow hands the copy over as the index's relfilenode through the same transactional path plain REINDEX
+    uses \(setIndexRelfilenode: pg\_class row resynced, old file dropped at commit, session undo\)\.
+  - rebuildTableIndexesConcurrently also rotates the TOAST index's relfilenode \(rotateToastIndexRelfilenode\)\.
+  - swapRelationPhysicalFile is deleted\.
+- **Result:** test 30 now matches PG on every relfilenode column, but still differs on OIDs; prove stays at 53/64\.
+  Probed live: after REINDEX TABLE / INDEX CONCURRENTLY the old files are gone, index scans and inserts work, the
+  relfilenode survives a restart, and bt\_index\_check with heapallindexed is clean\. The isolation specs
+  reindex\-concurrently, reindex\-concurrently\-toast and reindex\-schema pass\.
+- **Remaining:**
+  - The new OID for a user index \(index\_concurrently\_swap\) is 0004n2d2\.
+  - The new OID for the TOAST index is 0004n2d3\.
+  - PG's second wait and validation phase \(index\_concurrently\_set\_dead / validate\_index\), which catches writes
+    made during the build, is still missing, as before \(design 0122\-0007\)\.
