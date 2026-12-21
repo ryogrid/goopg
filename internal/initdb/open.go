@@ -2070,6 +2070,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: per-database pg_namespace reload: %w", err)
 	}
+	// System relations REINDEX moved to a new relfilenode (M0095-0004n2e1).
+	if err := ReloadCatalogRelFileNodes(mgr, cat, clog); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: catalog relfilenode reload: %w", err)
+	}
 
 	// M0122-0007 4e follow-up 39: load each distinct-dbOid database's user
 	// tables from its OWN per-database pg_class/pg_attribute heap

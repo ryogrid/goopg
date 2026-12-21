@@ -155,3 +155,34 @@ Status: in progress \(0004n open\)\. Split 2026\-12\-21 from
 - **Remaining \(ledger\):** like ToastIndexFileNode, the override is not persisted across a restart, because the
   synthetic TOAST rows have no pg\_class heap row\. A real TOAST relation and index is the long\-term fix
   \(M0150\-0088\)\.
+
+## 0004n2e1 — catalog relations can live under a new relfilenode \(done 2026\-12\-21\)
+
+- **PG:** REINDEX SYSTEM, or REINDEX of a catalog index, rebuilds the index into a new relfilenode
+  \(reindex\_index → RelationSetNewRelfilenumber\)\.
+  - For a non\-mapped catalog relation, the new number is written to the relation's own pg\_class row\.
+  - Mapped catalogs \(relfilenode 0: pg\_class, pg\_attribute, pg\_proc, pg\_type, the shared catalogs\) record it in
+    pg\_filenode\.map instead\.
+  - scripts/t/090\_reindexdb\.pl test 15 checks pg\_constraint\_oid\_index \(non\-mapped\)\.
+- **goopg before:** every writer of a catalog index addressed the file by the index's OID: the canonical leaf
+  insert, the base/1 → base/5 mirror and the page splits behind them\. The pg\_class rows of system relations were
+  static seed rows\.
+- **n2e1 adds the indirection:**
+  - catalog\.InMemory\.catalogFileNodes maps \(catalog heap database, relation OID\) to a relfilenode\. The keys are:
+    - 0 for the shared catalogs;
+    - the default namespace for both base/1 and its base/5 mirror\.
+  - CatalogRelFileNode / SetCatalogRelFileNode read and set the map; the setter returns an undo\.
+  - insertCanonicalSysBtreeLeafInDB and mirrorCatalogRelToPostgresDB resolve the file through
+    catalogRelFileOID\.
+  - PGClassRowsForDBOid renders the mapped relfilenode for that database\.
+  - At startup, initdb\.ReloadCatalogRelFileNodes rebuilds the map from each database's pg\_class heap: a system
+    row whose relfilenode is neither 0 nor its OID\.
+- **Verification:**
+  - A fresh cluster and its restart produce no entries\.
+  - Catalog writes \(CREATE TABLE with constraints\) still work in postgres and in a CREATE DATABASE'd database\.
+  - TestCatalogRelFileNodeMap\.
+- **Next:**
+  - n2e2: setCatalogRelfilenode \(the pg\_class heap UPDATE\) and the rebuild of a non\-mapped catalog index from its
+    heap rows \(catalogIndexDefs\) into a new file, for REINDEX SYSTEM / TABLE / INDEX of a catalog\.
+  - n2e3: the catalog TOAST index\.
+  - Mapped catalogs need a relmapper write path \(ledger\)\.

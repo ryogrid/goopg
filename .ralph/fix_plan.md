@@ -2951,6 +2951,23 @@ assert s.count(old)==1
   Parent: M0095-0004n2
   - Proof: \.pl test 15 expects pg\_constraint\_oid\_index and pg\_constraint's TOAST index \"relfilenode has changed\" and test1's unchanged after REINDEX SYSTEM; goopg's REINDEX SYSTEM does nothing and catalog relfilenodes are static seed rows \(prove 2026\-12\-20\)\.
   - Scope: ReindexMultipleTables REINDEX\_OBJECT\_SYSTEM: rebuild each catalog's indexes \(goopg's on\-disk catalog index files from initdb\) into new relfilenodes \(non\-mapped catalogs; mapped ones go through the relmapper\), reflected in pg\_class\.
+  - Split 2026\-12\-21 into n2e1 \(relfilenode indirection for catalog relations\), n2e2 \(REINDEX rebuild of non\-mapped catalog indexes\), n2e3 \(the catalog TOAST index\); closes when \.pl test 15 passes\.
+- [x] **M0095-0004n2e1 — catalog relations can live under a new relfilenode \(per\-database map, writer and mirror routing, pg\_class rendering, restart reload\)** \(filed and done 2026\-12\-21 by M0095\-0004n2e\)
+  Movement: none on the tap count — infrastructure for n2e2 \(prove 090 stays 54/64\); TestCatalogRelFileNodeMap
+  Kind: impl
+  Parent: M0095-0004n2e
+  - Proof: \.pl test 15 expects pg\_constraint\_oid\_index `relfilenode has changed` after REINDEX SYSTEM; every goopg writer addressed a catalog index file by its OID, so no relfilenode could move \(code read 2026\-12\-21\)\.
+  - Done: catalog\.InMemory\.catalogFileNodes \(CatalogRelFileNode / SetCatalogRelFileNode, keyed by catalog heap db, 0 = shared, base/5 shares base/1's entry\); insertCanonicalSysBtreeLeafInDB and mirrorCatalogRelToPostgresDB route through catalogRelFileOID; PGClassRowsForDBOid renders it; initdb\.ReloadCatalogRelFileNodes rebuilds it from the pg\_class heaps at startup\. Fresh cluster \+ restart: no entries, catalog writes unchanged\. Design: 0095\-0004n \(0004n2e1\)\.
+- [ ] **M0095-0004n2e2 — REINDEX SYSTEM / TABLE / INDEX of a non\-mapped catalog rebuilds its indexes into new relfilenodes** \(filed 2026\-12\-21 by M0095\-0004n2e\)
+  Kind: impl
+  Parent: M0095-0004n2e
+  - Proof: \.pl test 15 expects `pg_constraint|pg_constraint_oid_index|OID is unchanged|relfilenode has changed` after REINDEX SYSTEM; goopg's REINDEX SYSTEM does nothing \(prove 2026\-12\-20\)\.
+  - Scope: reindex\_index for a catalog index: allocate a new relfilenode, build a metapage\-only file and insert every live heap row's key \(catalogIndexDefs / buildCatalogIndexTuple; cstring name keys as sysBtreeUsesCstringKeys decides\), persist through the relation's pg\_class heap row \(an UPDATE of relfilenode — draft helper setCatalogRelfilenode kept at tmp/m0110a/sys\_catalog\_relfilenode\.go\.txt\), drop the old file at commit, mirror base/1 → base/5\. REINDEX SYSTEM processes every non\-mapped catalog; mapped ones need the relmapper \(ledger\)\.
+- [ ] **M0095-0004n2e3 — REINDEX SYSTEM gives a catalog's TOAST index a new relfilenode** \(filed 2026\-12\-21 by M0095\-0004n2e\)
+  Kind: impl
+  Parent: M0095-0004n2e
+  - Proof: \.pl test 15 expects `pg_constraint|pg_toast.pg_toast_<oid>_index|OID is unchanged|relfilenode has changed` after REINDEX SYSTEM \(prove 2026\-12\-20\)\.
+  - Scope: the catalog TOAST indexes are seed pg\_class rows \(pg\_toast\_2606\_index\); rebuild them through the n2e1/n2e2 path \(their files exist from initdb\)\.
 - [ ] **M0095-0004n3 — REINDEX SYSTEM CONCURRENTLY is refused** \(filed 2026\-12\-20 by M0095\-0004n\)
   Kind: impl
   Parent: M0095-0004n
@@ -3105,6 +3122,7 @@ prev-link fixes.
   - Scope: each database owns its own pg\_namespace rows \(PG copies them from the template at CREATE DATABASE\); namespace DDL must act on the connection's database only\.
   - Done 2026\-12\-21: bootstrap schemas stay in the shared set; each database's tableNamespace\.hiddenBootstrap records a DROP or RENAME of one there \(the renamed name carries the bootstrap OID and owner as the database's own\); a re\-created public is a new schema with a new OID and an ordinary owner; schemaHeapTIDByScan finds a bootstrap row's heap TID by OID so DROP deletes it and ALTER updates it \(was: no delete, a duplicate OID\-2200 insert\); reloadBootstrapSchemaRows re\-applies drop / rename / owner at restart\. Probed live: DROP in d1, OWNER in d2, RENAME in d3, DROP\+CREATE in d4 each stay in their database across a restart, pg\_dump of postgres succeeds\. Design: docs/design/0100\-0149/0110\-0001a\-per\-database\-bootstrap\-schemas\.md\.
   Movement: regress privileges 523→519; create\_schema 15, dependency 23, namespace 48 unchanged; TestBootstrapSchemaDDLIsPerDatabase, TestBootstrapSchemaRecoveryReload
+  - Follow\-up 2026\-12\-21 \(with M0095\-0004n2e1\): the catalog undo journal \(WithUndo captureRegistries\) now captures tableNamespace\.hiddenBootstrap per database; before, a ROLLBACK of `DROP SCHEMA public` could leave public hidden in that database\. Probed: BEGIN; DROP SCHEMA public; ROLLBACK keeps public\.
 - [ ] **M0110-0001a1 — COMMENT ON a bootstrap object \(e\.g\. SCHEMA public\) in one database shows in every database** \(filed 2026\-12\-21 by M0110\-0001a\)
   Kind: impl
   Parent: M0110-0001a

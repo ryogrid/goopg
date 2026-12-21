@@ -3282,6 +3282,15 @@ type inMemoryState struct {
 	// (design 0118-0087).
 	toastRenames map[uint32]string
 
+	// catalogFileNodes records, per database (namespace oid), the
+	// relfilenode of a system relation that REINDEX gave a new one
+	// (relOID -> relfilenode). A system relation absent from it is stored
+	// under its own OID, as initdb leaves a non-mapped catalog
+	// (pg_class.relfilenode = oid). Mapped catalogs (relfilenode 0, resolved
+	// through pg_filenode.map) are not recorded here. Persisted in the
+	// relation's pg_class heap row and reloaded at startup. M0095-0004n2e1.
+	catalogFileNodes map[uint32]map[uint32]uint32
+
 	// pendingPartitionDetachCount counts partition children currently marked
 	// "detach pending" (DetachPendingEpoch != 0) by an in-progress
 	// ALTER TABLE … DETACH PARTITION … CONCURRENTLY. Maintained by
@@ -4842,6 +4851,7 @@ func NewInMemory() *InMemory {
 		partitionChildren:      make(map[uint32][]uint32),
 		indexPartitionChildren: make(map[uint32][]uint32),
 		toastRenames:           make(map[uint32]string),
+		catalogFileNodes:       make(map[uint32]map[uint32]uint32),
 		inheritanceChildren:    make(map[uint32][]uint32),
 		enumTypes:              make(map[string]*EnumType),
 		domains:                make(map[string]*Domain),
@@ -5955,6 +5965,61 @@ func VisiblePartitionChildren(children []*Table, snapshotEpoch uint64) []*Table 
 		out = append(out, c)
 	}
 	return out
+}
+
+// CatalogRelFileNode returns the relfilenode of the system relation relOID
+// in the catalog heap database dbOid (0 = shared): the one REINDEX gave it,
+// or relOID itself. M0095-0004n2e1.
+func (c *InMemory) CatalogRelFileNode(dbOid, relOID uint32) uint32 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.catalogRelFileNodeLocked(catalogFileNodeKey(dbOid), relOID)
+}
+
+// catalogFileNodeKey is the catalogFileNodes key of a catalog heap's
+// database: 0 for the shared catalogs (global/), and the postgres database's
+// files (base/5, mirrored from base/1) share the default namespace's entry.
+func catalogFileNodeKey(dbOid uint32) uint32 {
+	if dbOid == PostgresDBOid {
+		return DefaultDBOid
+	}
+	return dbOid
+}
+
+func (c *InMemory) catalogRelFileNodeLocked(db, relOID uint32) uint32 {
+	if fn, ok := c.catalogFileNodes[db][relOID]; ok {
+		return fn
+	}
+	return relOID
+}
+
+// SetCatalogRelFileNode records fileNode as the relfilenode of the system
+// relation relOID in database dbOid (fileNode == relOID clears the entry)
+// and returns a func restoring the previous value. M0095-0004n2e1.
+func (c *InMemory) SetCatalogRelFileNode(dbOid, relOID, fileNode uint32) (undo func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	db := catalogFileNodeKey(dbOid)
+	prev := c.catalogRelFileNodeLocked(db, relOID)
+	c.setCatalogRelFileNodeLocked(db, relOID, fileNode)
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.setCatalogRelFileNodeLocked(db, relOID, prev)
+	}
+}
+
+func (c *InMemory) setCatalogRelFileNodeLocked(db, relOID, fileNode uint32) {
+	if fileNode == relOID || fileNode == 0 {
+		delete(c.catalogFileNodes[db], relOID)
+		return
+	}
+	m := c.catalogFileNodes[db]
+	if m == nil {
+		m = make(map[uint32]uint32)
+		c.catalogFileNodes[db] = m
+	}
+	m[relOID] = fileNode
 }
 
 // RegisterIndexPartitionChild registers childOID as a partition child of
@@ -9396,6 +9461,20 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 	for _, r := range seedPgClassRows {
 		if !have[r[0]] {
 			out = append(out, append([]string(nil), r...))
+		}
+	}
+	// A system relation REINDEX moved to a new file (M0095-0004n2e1).
+	if fns := c.catalogFileNodes[catalogFileNodeKey(NamespaceDBOid(dbOid))]; len(fns) > 0 {
+		for i, r := range out {
+			oid, err := strconv.ParseUint(r[0], 10, 32)
+			if err != nil || uint32(oid) >= FirstUserOID {
+				continue
+			}
+			if fn, ok := fns[uint32(oid)]; ok {
+				row := append([]string(nil), r...)
+				row[7] = strconv.FormatUint(uint64(fn), 10)
+				out[i] = row
+			}
 		}
 	}
 	return out

@@ -203,13 +203,21 @@ func deleteSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, name string)
 // inserted a second row for OID 2200 instead of updating the first.
 // M0110-0001a.
 func schemaHeapTIDByScan(ctx *Context, oid uint32) (catalog.SchemaHeapTID, bool) {
+	tid, _, ok := catalogRowByOID(ctx, pgNamespaceRel(ctx), oid)
+	return catalog.SchemaHeapTID{Block: uint32(tid.Block), Offset: tid.Offset}, ok
+}
+
+// catalogRowByOID finds the live row whose first attribute (a catalog's oid
+// column: a fixed int4 at the start of the data area) is oid in the catalog
+// heap rel, returning its TID and a copy of the tuple. M0110-0001a,
+// M0095-0004n2e1.
+func catalogRowByOID(ctx *Context, rel storage.RelFileNode, oid uint32) (storage.ItemPointer, storage.HeapTuple, bool) {
 	if ctx.Pool == nil {
-		return catalog.SchemaHeapTID{}, false
+		return storage.ItemPointer{}, storage.HeapTuple{}, false
 	}
-	rel := pgNamespaceRel(ctx)
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
-		return catalog.SchemaHeapTID{}, false
+		return storage.ItemPointer{}, storage.HeapTuple{}, false
 	}
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
 		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
@@ -219,26 +227,28 @@ func schemaHeapTIDByScan(ctx *Context, oid uint32) (catalog.SchemaHeapTID, bool)
 		slot.Lock()
 		page := slot.Page()
 		count, err := storage.PageLinePointerCount(page)
-		found := uint16(0)
+		var found storage.HeapTuple
+		foundAt := uint16(0)
 		if err == nil {
 			for lineNo := uint16(1); lineNo <= uint16(count); lineNo++ {
 				ht, err := storage.PageGetHeapTuple(page, lineNo)
 				if err != nil || !catalogTupleLive(ctx, ht.Header) || len(ht.Data) < 4 {
 					continue
 				}
-				// oid is pg_namespace's first attribute: a fixed int4 at
-				// the start of the data area.
 				if binary.LittleEndian.Uint32(ht.Data[:4]) == oid {
-					found = lineNo
+					found = ht
+					found.Data = append([]byte(nil), ht.Data...)
+					found.Bitmap = append([]byte(nil), ht.Bitmap...)
+					foundAt = lineNo
 					break
 				}
 			}
 		}
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
-		if found != 0 {
-			return catalog.SchemaHeapTID{Block: uint32(blk), Offset: found}, true
+		if foundAt != 0 {
+			return storage.ItemPointer{Block: blk, Offset: foundAt}, found, true
 		}
 	}
-	return catalog.SchemaHeapTID{}, false
+	return storage.ItemPointer{}, storage.HeapTuple{}, false
 }

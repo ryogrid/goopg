@@ -128,7 +128,8 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureObjects(&s.extensions), captureObjects(&s.tablespaces),
 	}
 	for _, ns := range s.namespaces {
-		caps = append(caps, captureValues(&ns.schemas), captureValues(&ns.schemaOwners), captureValues(&ns.schemaHeapTIDs))
+		caps = append(caps, captureValues(&ns.schemas), captureValues(&ns.schemaOwners), captureValues(&ns.schemaHeapTIDs),
+			captureValues(&ns.hiddenBootstrap))
 	}
 	return caps
 }
@@ -138,6 +139,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 var undoJournalExempt = map[string]string{
 	"namespaces":         "tables and indexes are noted per entry; the schema maps are captured per database",
 	"comments":           "noted per entry (SetComment)",
+	"catalogFileNodes":   "SetCatalogRelFileNode returns its own undo",
 	"typeHeapTIDs":       "noted per entry (SetTypeHeapTID)",
 	"pendingAttachXID":   "transaction-status marks of the deferred ATTACH PARTITION",
 	"predefinedRoles":    "constant",

@@ -33,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -436,7 +437,7 @@ func insertCanonicalSysBtreeLeaf(ctx *Context, indexOID uint32, indexTuple []byt
 func insertCanonicalSysBtreeLeafInDB(ctx *Context, dbOid, indexOID uint32, indexTuple []byte, cmp keyCompareFn) error {
 	rel := storage.RelFileNode{
 		DBOid:  dbOid,
-		RelOid: indexOID,
+		RelOid: catalogRelFileOID(ctx, dbOid, indexOID),
 		Fork:   storage.MainFork,
 	}
 	// Skip when the index file has not been initialised (e.g. catalog
@@ -691,4 +692,14 @@ func insertPgAttrdefAdrelidAdnumIndexEntry(ctx *Context, adrelid uint32, adnum i
 func insertPgAttrdefOidIndexEntry(ctx *Context, oid uint32, tid storage.ItemPointer) error {
 	tup := buildIndexTupleOidKey(uint32(tid.Block), tid.Offset, oid)
 	return insertCanonicalSysBtreeLeaf(ctx, pgAttrdefOidIndexOID, tup, cmpKeyUint32)
+}
+
+// catalogRelFileOID is the file a catalog relation's pages live in, in the
+// catalog heap database dbOid (0 = shared): its own OID unless REINDEX gave
+// it a new relfilenode (catalog.InMemory.CatalogRelFileNode). M0095-0004n2e1.
+func catalogRelFileOID(ctx *Context, dbOid, relOID uint32) uint32 {
+	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
+		return im.CatalogRelFileNode(dbOid, relOID)
+	}
+	return relOID
 }

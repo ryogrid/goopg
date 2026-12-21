@@ -330,6 +330,48 @@ func reloadUserSchemasFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMem
 	return nil
 }
 
+// ReloadCatalogRelFileNodes restores, for the default database and every
+// user database, the relfilenodes REINDEX gave system relations: a live
+// pg_class heap row of a system relation (oid below FirstUserOID) whose
+// relfilenode is neither 0 (a mapped catalog) nor its own oid names the
+// file the relation now lives in (catalog.InMemory.SetCatalogRelFileNode).
+// M0095-0004n2e1.
+func ReloadCatalogRelFileNodes(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
+	if cat == nil {
+		return nil
+	}
+	dbs := []uint32{catalog.DefaultDBOid}
+	for _, dbName := range cat.ListDatabases() {
+		dbOid := cat.DatabaseOid(dbName)
+		if dbOid == 0 || dbOid == catalog.DefaultDBOid || dbOid == catalog.PostgresDBOid {
+			continue
+		}
+		dbs = append(dbs, dbOid)
+	}
+	for _, db := range dbs {
+		rel := storage.RelFileNode{DBOid: db, RelOid: catalog.RelationRelationId, Fork: storage.MainFork}
+		rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_class relfilenode",
+			func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
+				r, derr := catalog.DecodePGClassPhysicalRow(ht.Data)
+				if derr != nil {
+					return nil, false, nil
+				}
+				return r, false, nil
+			})
+		if err != nil {
+			return err
+		}
+		for _, x := range rows {
+			r, ok := x.(catalog.PGClassRow)
+			if !ok || r.OID == 0 || r.OID >= catalog.FirstUserOID || r.RelFileNode == 0 || r.RelFileNode == r.OID {
+				continue
+			}
+			cat.SetCatalogRelFileNode(db, r.OID, r.RelFileNode)
+		}
+	}
+	return nil
+}
+
 // bootstrapNsRow is one bootstrap pg_namespace heap row (OID below
 // FirstUserOID) as reloadBootstrapSchemaRows needs it.
 type bootstrapNsRow struct {
