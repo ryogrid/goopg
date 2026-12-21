@@ -4362,7 +4362,10 @@ afterExistsCheck:
 			if err := checkTypeUsage(o.ctx, c.Type.Name); err != nil {
 				return err
 			}
-			resolvedType, declaredTypeName := resolveDomainColumnType(o.ctx, catalog.Type{Name: strings.ToLower(c.Type.Name), Args: c.Type.Args}, c.Type.Schema)
+			resolvedType, declaredTypeName, rerr := resolveDomainColumnType(o.ctx, catalog.Type{Name: strings.ToLower(c.Type.Name), Args: c.Type.Args}, c.Type.Schema, c.Type.Pos())
+			if rerr != nil {
+				return rerr
+			}
 			typeName, columnArgs := resolvedType.Name, resolvedType.Args
 			serialTyp := strings.ToLower(c.Type.Name)
 			isSerialCol := serialTyp == "serial" || serialTyp == "serial4" ||
@@ -14341,7 +14344,10 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 				Message: fmt.Sprintf("constraint %q for relation %q already exists", col.NotNullConstraintName, tbl.Name)}
 		}
 	}
-	newColType, newColDeclared := resolveDomainColumnType(o.ctx, colTypeForDefault, col.Type.Schema)
+	newColType, newColDeclared, rerr := resolveDomainColumnType(o.ctx, colTypeForDefault, col.Type.Schema, col.Type.Pos())
+	if rerr != nil {
+		return rerr
+	}
 	newCol := catalog.Column{
 		Name:             col.Name,
 		Type:             newColType,
@@ -25522,20 +25528,41 @@ func (o *ddlOp) isUserTypeName(name string) bool {
 // t. A domain column is stored as its base type and obeys the domain's typmod
 // (domain_in, coerce_to_domain), with the domain's name kept as the second result
 // for pg_attribute.atttypid. Any other type is returned unchanged.
-func resolveDomainColumnType(ctx *Context, t catalog.Type, schema ...string) (catalog.Type, string) {
+func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos int) (catalog.Type, string, error) {
 	im, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok {
-		return t, ""
+		return t, "", nil
 	}
 	name := strings.ToLower(t.Name)
 	// A domain column records its domain as catalog.DomainReference (bare in
 	// public, else `schema.name`), so every later DeclaredTypeName lookup
 	// finds this domain and not a same-named one elsewhere (M0110-0001e2b).
-	ref := name
-	if len(schema) > 0 && schema[0] != "" {
-		ref = strings.ToLower(schema[0]) + "." + name
+	// A bare name resolves along search_path (TypenameGetTypid: pg_catalog
+	// first, then the path) — a domain only outside the path is 42704, not
+	// a match (M0110-0001e2c).
+	var d *catalog.Domain
+	if schema != "" {
+		d, _ = im.LookupDomain(strings.ToLower(schema)+"."+name, ctx.CurrentDatabaseOid)
+	} else if _, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists {
+		for _, sch := range append([]string{"pg_catalog"}, searchPathSchemas(ctx)...) {
+			if cand, ok := im.LookupDomain(strings.ToLower(sch)+"."+name, ctx.CurrentDatabaseOid); ok {
+				d = cand
+				break
+			}
+		}
+		if d == nil && !isBuiltinTypeName(name) {
+			return t, "", &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %q does not exist", name)}
+		}
 	}
-	if d, ok := im.LookupDomain(ref, ctx.CurrentDatabaseOid); ok {
+	if schema != "" && d == nil && !strings.EqualFold(schema, "pg_catalog") {
+		// A qualified name that is not a domain there must not fall through
+		// to the global by-name resolution below and bind another schema's
+		// domain (TypenameGetTypid → LookupExplicitNamespace). M0110-0001e2c.
+		if _, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists {
+			return t, "", &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %q does not exist", strings.ToLower(schema)+"."+name)}
+		}
+	}
+	if d != nil {
 		declared := im.DomainReference(d)
 		if base, isDomain := im.DomainBaseType(declared, d.DBOid); isDomain {
 			t.Name = strings.ToLower(base.Name)
@@ -25543,17 +25570,23 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema ...string) (ca
 				t.Args = append([]int64(nil), base.Args...)
 			}
 		}
-		return t, declared
+		return t, declared, nil
+	}
+	if schema == "" {
+		if _, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists {
+			// Shadowed by a built-in type of the same name: not a domain.
+			return t, "", nil
+		}
 	}
 	resolved := im.ResolveColumnType(name)
 	if resolved == name {
-		return t, ""
+		return t, "", nil
 	}
 	t.Name = resolved
 	if base, isDomain := im.DomainBaseType(name, ctx.CurrentDatabaseOid); isDomain && len(t.Args) == 0 {
 		t.Args = append([]int64(nil), base.Args...)
 	}
-	return t, name
+	return t, name, nil
 }
 
 // castDomainBase returns the base type name of the domain named name, or ""
@@ -29686,9 +29719,17 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// Resolve the domain's schema to a namespace OID first: the registry is
 	// keyed per schema (M0110-0001e2a), and pg_type typnamespace records it
 	// (M0119-0006, deferral ledger row 1355).
+	// An unqualified domain is created in the creation namespace — the first
+	// existing schema on search_path (QualifiedNameGetCreationNamespace);
+	// none is 3F000. It used to go to public whatever the path, which a bare
+	// lookup along search_path then could not find. M0110-0001e2c.
 	schema := s.Schema
 	if schema == "" {
-		schema = "public"
+		path := searchPathSchemas(o.ctx)
+		if len(path) == 0 {
+			return &ExecError{Code: "3F000", Message: "no schema has been selected to create in"}
+		}
+		schema = path[0]
 	}
 	nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if nsOID == 0 {
@@ -30981,7 +31022,10 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		return err
 	}
 	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...)}
-	newCatalogType, newDeclaredType := resolveDomainColumnType(o.ctx, declaredCatalogType, act.NewType.Schema)
+	newCatalogType, newDeclaredType, rerr := resolveDomainColumnType(o.ctx, declaredCatalogType, act.NewType.Schema, act.NewType.Pos())
+	if rerr != nil {
+		return rerr
+	}
 
 	// Resolve the USING expression against the OLD column schema BEFORE any
 	// mutation, so ColumnRefs still resolve to old-column positions (PG
@@ -32135,4 +32179,15 @@ func qualifiedTypeName(n parser.ObjectName) string {
 		return n.Schema + "." + n.Name
 	}
 	return n.Name
+}
+
+// isBuiltinTypeName reports whether name spells a pg_catalog type (its
+// format_type name or an internal alias TypeNameToOID knows) — such a name
+// resolves to the built-in before any same-named user domain off the
+// search_path. M0110-0001e2c.
+func isBuiltinTypeName(name string) bool {
+	if _, ok := catalog.BuiltinTypeOIDByFormatName(name); ok {
+		return true
+	}
+	return name == "text" || catalog.TypeNameToOID(name) != catalog.OIDText
 }

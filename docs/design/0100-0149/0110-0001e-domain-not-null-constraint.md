@@ -189,3 +189,30 @@ same-named domain is created in another schema. The e2a 0A000 guard is gone.
 single match, else public, else the lowest OID. PG raises 42704 for a domain
 outside search_path. Error texts print the bare type name, where PG's
 getObjectDescription qualifies a type that is not visible.
+
+## M0110-0001e2c — bare domain names follow search_path (column DDL)
+
+PG resolves a bare type name with TypenameGetTypid: pg_catalog first (it is
+implicit), then the schemas on search_path. `resolveDomainColumnType` now
+does the same; it serves CREATE TABLE, ADD COLUMN and ALTER COLUMN TYPE.
+
+- **Bare name.** The first schema on the path that holds a domain of that
+  name wins (`searchPathSchemas`).
+- **Domain only off the path.** That is 42704 `type "d" does not exist`, at
+  the type's position. The exception is a name that spells a built-in type
+  (`isBuiltinTypeName`), which still resolves to the built-in.
+- **Qualified name with no domain in its schema.** That is also 42704. It no
+  longer falls through to the global by-name resolution (`ResolveColumnType`),
+  which would bind another schema's domain.
+- **CREATE DOMAIN without a schema** now goes to the creation namespace: the
+  first existing schema on search_path, or 3F000 "no schema has been selected
+  to create in". It used to go to public whatever the path. An intermediate
+  build without this fix took regress collate from 149 to 163 lines:
+  `SET search_path = collate_tests` then `CREATE DOMAIN testdomain_p`, and the
+  domain was no longer findable.
+
+**Not done (e2d).**
+- Casts, function signatures and `CREATE DOMAIN … AS d` still resolve bare
+  names by the single / public / lowest-OID rule.
+- The enum, composite and range registries still create unqualified types in
+  public.

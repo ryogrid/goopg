@@ -217,3 +217,48 @@ func TestDomainPerSchemaRegistry(t *testing.T) {
 		t.Fatal("sb.d survived its DROP")
 	}
 }
+
+// TestDomainBareNameFollowsSearchPath pins M0110-0001e2c: a bare column type
+// resolves along search_path (TypenameGetTypid): a domain only in a schema
+// off the path is 42704 at the type's position, the first schema on the path
+// that holds the name wins, and a qualified name that is not a domain in its
+// schema does not fall through to another schema's domain.
+func TestDomainBareNameFollowsSearchPath(t *testing.T) {
+	ctx, cleanup := newFSMFixture(t)
+	defer cleanup()
+	searchPath := `"$user", public`
+	ctx.GetSetting = func(name string) (string, bool) {
+		if name == "search_path" {
+			return searchPath, true
+		}
+		return "", false
+	}
+	for _, sql := range []string{
+		`CREATE SCHEMA sp1`, `CREATE SCHEMA sp2`,
+		`CREATE DOMAIN sp1.dd AS int`,
+		`CREATE DOMAIN sp2.dd AS text`,
+	} {
+		if err := runDDL(t, ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	err := runDDL(t, ctx, `CREATE TABLE toff (x dd)`)
+	if ee, ok := err.(*ExecError); !ok || ee.Code != "42704" || ee.Pos == 0 {
+		t.Fatalf("domain off search_path: got %v, want 42704 with a position", err)
+	}
+	searchPath = "sp2, sp1, public"
+	if err := runDDL(t, ctx, `CREATE TABLE ton (x dd)`); err != nil {
+		t.Fatalf("domain on search_path: %v", err)
+	}
+	ton, _ := ctx.Catalog.LookupTable(parser.ObjectName{Schema: "sp2", Name: "ton"}) // created in the first schema on the path
+	if ton == nil || ton.Columns[0].DeclaredTypeName != "sp2.dd" || ton.Columns[0].Type.Name != "text" {
+		t.Fatalf("ton.x = %+v, want sp2.dd over text (first on the path)", ton.Columns[0])
+	}
+	if err := runDDL(t, ctx, `CREATE TABLE tint (x int)`); err != nil {
+		t.Fatalf("built-in type: %v", err)
+	}
+	err = runDDL(t, ctx, `CREATE TABLE tq (x public.dd)`)
+	if ee, ok := err.(*ExecError); !ok || ee.Code != "42704" {
+		t.Fatalf("qualified name that is no domain there: got %v, want 42704", err)
+	}
+}
