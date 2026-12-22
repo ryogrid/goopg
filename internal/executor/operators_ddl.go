@@ -24157,6 +24157,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					dropDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 					for _, r := range rs.List() {
 						if r.DBOid == dropDBOid && strings.EqualFold(r.Schema, schemaName) {
+							if err := o.dropRoutineWrappers(r, s.Behavior); err != nil {
+								return err
+							}
 							// Build canonical arg list for NOTICE.
 							argStr := r.Name + "(" + buildFunctionArgsList(r) + ")"
 							droppedRoutines = append(droppedRoutines, argStr)
@@ -24171,6 +24174,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 						}
 					}
 					sort.Strings(droppedRoutines)
+					// Dropping a wrapper's function may have dropped some.
+					tables = o.ctx.Catalog.TablesInSchema(schemaName)
 				}
 				// Collect views in the schema.
 				var droppedViews []string

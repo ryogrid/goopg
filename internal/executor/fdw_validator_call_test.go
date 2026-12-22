@@ -1,6 +1,9 @@
 package executor
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestUserDefinedFDWValidator: a wrapper's plpgsql validator sees the merged
 // options and the catalog they are for, at every place that stores options.
@@ -32,11 +35,46 @@ func TestUserDefinedFDWValidator(t *testing.T) {
 		{"", `ALTER FOREIGN TABLE ft ALTER a OPTIONS (bad '1')`, `HV00D: bad=1 in 1249 of 1`},
 
 		// The new validator checks the options that are there already.
-		{"", `CREATE FUNCTION none(text[], oid) RETURNS void LANGUAGE sql AS 'SELECT 1 / (1 - cardinality($1))'`, ``},
+		{"", `CREATE FUNCTION none(text[], oid) RETURNS int LANGUAGE sql AS 'SELECT 1 / (1 - cardinality($1))'`, ``},
 		{"", `ALTER FOREIGN DATA WRAPPER w VALIDATOR none OPTIONS (SET ok '2')`, `22012: division by zero`},
 		{"", `ALTER FOREIGN DATA WRAPPER w VALIDATOR none`, ``},
 	})
+	// A NULL result is an error (OidFunctionCall2). A void one is NULL in
+	// LANGUAGE sql, not in plpgsql.
+	runForeignScript(t, ctx, []foreignStep{
+		{"", `CREATE FUNCTION vp(text[], oid) RETURNS void LANGUAGE plpgsql AS 'BEGIN END'`, ``},
+		{"", `CREATE FOREIGN DATA WRAPPER wp VALIDATOR vp`, ``},
+		{"", `CREATE FUNCTION vs(text[], oid) RETURNS void LANGUAGE sql AS 'SELECT'`, ``},
+		{"", `CREATE FUNCTION vn(text[], oid) RETURNS int LANGUAGE sql AS 'SELECT NULL::int'`, ``},
+	})
+	for _, name := range []string{"vs", "vn"} {
+		err := runDDL(t, ctx, "CREATE FOREIGN DATA WRAPPER wn VALIDATOR "+name)
+		if !execErrIs(err, "XX000") || !strings.HasSuffix(err.(*ExecError).Message, " returned NULL") {
+			t.Errorf("validator %s: %v", name, err)
+		}
+	}
 	if w, _ := im.LookupForeignDataWrapper("w"); w.Options[0] != "ok=1" {
 		t.Errorf("options after failed ALTERs: %q", w.Options)
+	}
+}
+
+// TestDropSchemaWithValidator: DROP SCHEMA CASCADE takes the wrappers whose
+// functions are in the schema, and what depends on them, with it.
+func TestDropSchemaWithValidator(t *testing.T) {
+	ctx, im := foreignFixture(t)
+	runForeignScript(t, ctx, []foreignStep{
+		{"", `CREATE SCHEMA hs`, ``},
+		{"", `CREATE FUNCTION hs.v(text[], oid) RETURNS int LANGUAGE sql AS 'SELECT 1'`, ``},
+		{"", `CREATE FOREIGN DATA WRAPPER w VALIDATOR hs.v`, ``},
+		{"", `CREATE SERVER s FOREIGN DATA WRAPPER w`, ``},
+		{"", `CREATE FOREIGN TABLE ft (a int) SERVER s`, ``},
+		{"", `CREATE FOREIGN TABLE hs.ft (a int) SERVER s`, ``},
+		{"", `DROP SCHEMA hs CASCADE`, ``},
+	})
+	if _, ok := im.LookupForeignDataWrapper("w"); ok {
+		t.Error("the wrapper is left")
+	}
+	if fts := im.ListForeignTables("s"); len(fts) != 0 {
+		t.Errorf("foreign tables are left: %v", fts)
 	}
 }

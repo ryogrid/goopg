@@ -76,8 +76,15 @@ func callFDWValidator(ctx *Context, validatorOID uint32, options []string, catal
 		return &ExecError{Code: "XX000", Message: fmt.Sprintf("cache lookup failed for function %d", validatorOID)}
 	}
 	// No options are an empty array, so a validator need not be non-strict.
-	_, err := executeStoredRoutine(r, []Datum{NewStringDatum(formatTextArray(options)), NewIntDatum(int64(catalogOID))}, ctx, 0)
-	return err
+	res, err := executeStoredRoutine(r, []Datum{NewStringDatum(formatTextArray(options)), NewIntDatum(int64(catalogOID))}, ctx, 0)
+	if err != nil {
+		return err
+	}
+	// OidFunctionCall2: void is NULL in LANGUAGE sql only.
+	if void := strings.EqualFold(r.ReturnType.Name, "void"); void && strings.EqualFold(r.Language, "sql") || !void && res.IsNull() {
+		return &ExecError{Code: "XX000", Message: fmt.Sprintf("function %d returned NULL", validatorOID)}
+	}
+	return nil
 }
 
 // postgresqlFDWValidator is postgresql_fdw_validator (foreign.c).
