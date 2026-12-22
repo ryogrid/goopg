@@ -560,7 +560,7 @@ func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
 // Today that is only a CSV record still inside a quoted field, which
 // upstream raises as `unterminated CSV quoted field`.
 func (c *CopyFromExecutor) Finish() error {
-	if err := c.checkInterrupts(); err != nil {
+	if err := checkInterrupts(c.ctx); err != nil {
 		return err
 	}
 	if len(c.csvPartial) > 0 {
@@ -612,16 +612,6 @@ func (c *CopyFromExecutor) endStatement() error {
 	return nil
 }
 
-// checkInterrupts is the CHECK_FOR_INTERRUPTS of CopyFrom's row loop.
-func (c *CopyFromExecutor) checkInterrupts() error {
-	if c.ctx.Ctx != nil {
-		if err := c.ctx.Ctx.Err(); err != nil {
-			return statementCanceled(err)
-		}
-	}
-	return nil
-}
-
 // InCsvQuotedField reports whether the reader is mid-record inside a
 // quoted CSV field. The wire layer consults it before honouring the
 // deprecated `\.` end-of-data marker: inside quotes that line is DATA,
@@ -653,7 +643,7 @@ func (c *CopyFromExecutor) listedColumns() []catalog.Column {
 // column slice (unlisted columns stay NULL) and writes it through the
 // heap-write path.
 func (c *CopyFromExecutor) insertSourceRow(src Row, defMask []bool) error {
-	if err := c.checkInterrupts(); err != nil {
+	if err := checkInterrupts(c.ctx); err != nil {
 		return err
 	}
 	row := c.scatterSourceRow(src)

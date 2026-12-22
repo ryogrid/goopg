@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -1754,7 +1755,15 @@ func (f controlFlow) returns() bool {
 }
 
 func executePLpgSQLStmtList(stmts []plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFrame, ctx *Context) (Datum, controlFlow, error) {
+	// exec_stmts: CHECK_FOR_INTERRUPTS for an empty list too, so that every
+	// loop can be cancelled.
+	if len(stmts) == 0 {
+		return Datum{}, flowNone, checkInterrupts(ctx)
+	}
 	for _, stmt := range stmts {
+		if err := checkInterrupts(ctx); err != nil {
+			return Datum{}, flowNone, err
+		}
 		res, flow, err := executePLpgSQLStmt(stmt, r, frame, ctx)
 		if err != nil || flow != flowNone {
 			return res, flow, err
@@ -2745,6 +2754,10 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// Try each handler.
 		for _, h := range s.Handlers {
 			if exceptionHandlerMatches(h.Conditions, sqlstate, condName) {
+				if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
+					// The handler has consumed the cancel or timeout.
+					ctx.Ctx = context.WithoutCancel(ctx.Ctx)
+				}
 				// Bind the special diagnostic variables SQLERRM / SQLSTATE so the
 				// handler body can reference them (e.g. RAISE WARNING 'got: %',
 				// regexp_replace(sqlerrm, …)). Mirrors PostgreSQL's exception block.
