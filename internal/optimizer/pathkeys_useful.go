@@ -1,8 +1,11 @@
 package optimizer
 
 import (
+	"fmt"
 	"slices"
 	"unsafe"
+
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // truncate_useless_pathkeys for join rels (M0146-0005n).
@@ -281,6 +284,14 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 	// two-member class, keyed after the dense class ids.
 	classes := make(map[int][]member)
 	next := s.clauses.nclasses
+	// The columns of a class that different outer joins set to null are not
+	// equal above those joins (PG: they are different members, by
+	// varnullingrels), so each such group has its own id in classMembers.
+	type nulledClass struct {
+		id     int
+		nulled string
+	}
+	nulledIDs := map[nulledClass]int{}
 	for _, ri := range s.clauses.all {
 		// M0146-0207: a SubPlan key is never a mergeclause.
 		if ri == nil || !ri.isEquijoin || ri.subplanKey || ri.leftKey == nil || ri.rightKey == nil {
@@ -292,8 +303,16 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 			next++
 		} else {
 			if relsSubset(ri.leftRelids, joinrelids) && relsSubset(ri.rightRelids, joinrelids) {
-				u.classMembers = append(u.classMembers,
-					u.newClassMember(ri.leftKey, ri.leftRelids, id), u.newClassMember(ri.rightKey, ri.rightRelids, id))
+				if nulled, ok := s.nullableSidesOf(ri.leftRelids | ri.rightRelids); ok {
+					k := nulledClass{id, nulled}
+					n, seen := nulledIDs[k]
+					if !seen {
+						n = len(nulledIDs)
+						nulledIDs[k] = n
+					}
+					u.classMembers = append(u.classMembers,
+						u.newClassMember(ri.leftKey, ri.leftRelids, n), u.newClassMember(ri.rightKey, ri.rightRelids, n))
+				}
 			}
 		}
 		classes[id] = append(classes[id], member{ri.leftKey, ri.leftRelids}, member{ri.rightKey, ri.rightRelids})
@@ -320,6 +339,32 @@ func (s *searchCtx) buildPathkeyUsefulness(joinrelids RelSet) *pathkeyUsefulness
 		}
 	}
 	return u
+}
+
+// nullableSidesOf names the outer joins that have all of relids on a nullable
+// side. ok is false when one has only a part of them there: a clause over
+// relids is then that join's own, and does not hold for null-extended rows.
+func (s *searchCtx) nullableSidesOf(relids RelSet) (sides string, ok bool) {
+	for i, sj := range s.joinInfoList {
+		if sj == nil || sj.Jointype != parser.JoinLeft && sj.Jointype != parser.JoinFull ||
+			relsOverlap(sj.SynLefthand, sj.SynRighthand) { // performed inside one item
+			continue
+		}
+		hands := []RelSet{sj.SynRighthand}
+		if sj.Jointype == parser.JoinFull {
+			hands = append(hands, sj.SynLefthand)
+		}
+		for h, hand := range hands {
+			if !relsOverlap(relids, hand) {
+				continue
+			}
+			if !relsSubset(relids, hand) {
+				return "", false
+			}
+			sides += fmt.Sprintf("%d.%d ", i, h)
+		}
+	}
+	return sides, true
 }
 
 // truncateUselessPathkeys is truncate_useless_pathkeys over the merging,

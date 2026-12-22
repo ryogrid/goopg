@@ -1,0 +1,1225 @@
+# setup
+CREATE FOREIGN TABLE t1 (id int NOT NULL, a int, b text, v numeric) SERVER s1
+CREATE FOREIGN TABLE t2 (id int NOT NULL, a int, c text, w int) SERVER s1
+CREATE FOREIGN TABLE t3 (id int NOT NULL, a int, d varchar(8)) SERVER s1
+CREATE FOREIGN TABLE o1 (id int NOT NULL, a int, b text) SERVER s2 OPTIONS (table_name 't1')
+CREATE FOREIGN TABLE bad (id int, n int) SERVER s1
+CREATE FOREIGN TABLE nulls (x int, y int) SERVER s1
+CREATE TABLE loc (a int, b text)
+INSERT INTO loc VALUES (1, 'one'), (2, 'two'), (NULL, NULL)
+CREATE FUNCTION odd(i int) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT i % 2 = 1'
+# grouping
+\plan SELECT count(*) FROM t1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT count(*) FROM public.t1
+SELECT count(*) FROM t1
+  = 12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT count(*), count(a), sum(a), avg(v), min(b), max(id), stddev(a), bool_and(a > 0) FROM t1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT count(*), count(a), sum(a), avg(v), min(b), max(id), stddev(a), bool_and((a > 0)) FROM public.t1
+SELECT count(*), count(a), sum(a), avg(v), min(b), max(id), stddev(a), bool_and(a > 0) FROM t1
+  = 12|10|15|3.25000000000000000000|b0|12|1.0801234497346434|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*), count(a), sum(a), avg(v), min(b), max(id), stddev(a), bool_and((a > 0)) FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, count(*) FROM t1 GROUP BY a
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT a, count(*) FROM public.t1 GROUP BY 1
+SELECT a, count(*) FROM t1 GROUP BY a
+  = 2|3
+  = 0|2
+  = NULL|2
+  = 1|3
+  = 3|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, count(*) FROM public.t1 GROUP BY 1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, count(*) + 1, sum(id) * 2 FROM t1 GROUP BY a ORDER BY a
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT a, (count(*) + 1), (sum(id) * 2) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST
+SELECT a, count(*) + 1, sum(id) * 2 FROM t1 GROUP BY a ORDER BY a
+  = 0|3|30
+  = 1|4|36
+  = 2|4|42
+  = 3|3|22
+  = NULL|3|26
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, (count(*) + 1), (sum(id) * 2) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a % 2, sum(id) FROM t1 GROUP BY a % 2 ORDER BY a % 2 NULLS FIRST
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT (a % 2), sum(id) FROM public.t1 GROUP BY 1 ORDER BY (a % 2) ASC NULLS FIRST
+SELECT a % 2, sum(id) FROM t1 GROUP BY a % 2 ORDER BY a % 2 NULLS FIRST
+  = NULL|13
+  = 0|36
+  = 1|29
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT (a % 2), sum(id) FROM public.t1 GROUP BY 1 ORDER BY (a % 2) ASC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT count(*) FROM t1 GROUP BY a ORDER BY a DESC
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT count(*), a FROM public.t1 GROUP BY 2 ORDER BY a DESC NULLS FIRST
+SELECT count(*) FROM t1 GROUP BY a ORDER BY a DESC
+  = 2
+  = 2
+  = 3
+  = 3
+  = 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*), a FROM public.t1 GROUP BY 2 ORDER BY a DESC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, a, count(*) FROM t1 GROUP BY 1, 2 ORDER BY 1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT a, a, count(*) FROM public.t1 GROUP BY 1, 2 ORDER BY a ASC NULLS LAST
+SELECT a, a, count(*) FROM t1 GROUP BY 1, 2 ORDER BY 1
+  = 0|0|2
+  = 1|1|3
+  = 2|2|3
+  = 3|3|2
+  = NULL|NULL|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, a, count(*) FROM public.t1 GROUP BY 1, 2 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT 'x', 5, a FROM t1 GROUP BY a ORDER BY a
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT 'x'::text, 5, a FROM public.t1 GROUP BY 3 ORDER BY a ASC NULLS LAST
+SELECT 'x', 5, a FROM t1 GROUP BY a ORDER BY a
+  = x|5|0
+  = x|5|1
+  = x|5|2
+  = x|5|3
+  = x|5|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT 'x'::text, 5, a FROM public.t1 GROUP BY 3 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT sum(id) FROM t1 WHERE a > 100
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT sum(id) FROM public.t1 WHERE ((a > 100))
+SELECT sum(id) FROM t1 WHERE a > 100
+  = NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT sum(id) FROM public.t1 WHERE ((a > 100))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, sum(id) FROM t1 WHERE a > 100 GROUP BY a
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT a, sum(id) FROM public.t1 WHERE ((a > 100)) GROUP BY 1
+SELECT a, sum(id) FROM t1 WHERE a > 100 GROUP BY a
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, sum(id) FROM public.t1 WHERE ((a > 100)) GROUP BY 1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# HAVING
+\plan SELECT a, count(*) FROM t1 GROUP BY a HAVING count(*) > 2 AND a < 3 ORDER BY 2 DESC, 1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT a, count(*) FROM public.t1 WHERE ((a < 3)) GROUP BY 1 HAVING ((count(*) > 2)) ORDER BY count(*) DESC NULLS FIRST, a ASC NULLS LAST
+SELECT a, count(*) FROM t1 GROUP BY a HAVING count(*) > 2 AND a < 3 ORDER BY 2 DESC, 1
+  = 1|3
+  = 2|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, count(*) FROM public.t1 WHERE ((a < 3)) GROUP BY 1 HAVING ((count(*) > 2)) ORDER BY count(*) DESC NULLS FIRST, a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, count(*) FROM t1 GROUP BY a HAVING odd(count(*)::int) ORDER BY a
+  = Sort
+  =   Sort Key: t1.a
+  =   ->  Foreign Scan
+  =         Relations: Aggregate on (public.t1)
+  =         Remote SQL: SELECT a, count(*) FROM public.t1 GROUP BY 1 HAVING (((count(*)::integer % 2) = 1))
+SELECT a, count(*) FROM t1 GROUP BY a HAVING odd(count(*)::int) ORDER BY a
+  = 1|3
+  = 2|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, count(*) FROM public.t1 GROUP BY 1 HAVING (((count(*)::integer % 2) = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a FROM t1 GROUP BY a HAVING odd(sum(id)::int) AND count(*) > 1 ORDER BY a
+  = Sort
+  =   Sort Key: t1.a
+  =   ->  Foreign Scan
+  =         Relations: Aggregate on (public.t1)
+  =         Remote SQL: SELECT a FROM public.t1 GROUP BY 1 HAVING (((sum(id)::integer % 2) = 1)) AND ((count(*) > 1))
+SELECT a FROM t1 GROUP BY a HAVING odd(sum(id)::int) AND count(*) > 1 ORDER BY a
+  = 0
+  = 2
+  = 3
+  = NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.t1 GROUP BY 1 HAVING (((sum(id)::integer % 2) = 1)) AND ((count(*) > 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT count(*) FROM t1 HAVING count(*) > 5
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT count(*) FROM public.t1 HAVING ((count(*) > 5))
+SELECT count(*) FROM t1 HAVING count(*) > 5
+  = 12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM public.t1 HAVING ((count(*) > 5))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a FROM t1 GROUP BY a HAVING sum(id) > (SELECT min(a) FROM loc) ORDER BY a
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT a FROM public.t1 GROUP BY 1 HAVING ((sum(id) > $1::integer)) ORDER BY a ASC NULLS LAST
+  =   InitPlan 1
+  =     ->  Aggregate
+  =           ->  Seq Scan on public.loc
+SELECT a FROM t1 GROUP BY a HAVING sum(id) > (SELECT min(a) FROM loc) ORDER BY a
+  = 0
+  = 1
+  = 2
+  = 3
+  = NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.t1 GROUP BY 1 HAVING ((sum(id) > $1::integer)) ORDER BY a ASC NULLS LAST [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a, max(id) IS NULL, a IS NULL, a IS DISTINCT FROM 1, (max(id) > 9) IS TRUE FROM t1 GROUP BY a HAVING max(id) IS NOT NULL ORDER BY a
+  = 0|f|f|t|t
+  = 1|f|f|f|t
+  = 2|f|f|t|t
+  = 3|f|f|t|f
+  = NULL|f|t|t|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, (max(id) IS NULL), (a IS NULL), (a IS DISTINCT FROM 1), max(id) FROM public.t1 GROUP BY 1 HAVING ((max(id) IS NOT NULL)) ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT b, a IS NULL, max(a) IS NULL FROM loc GROUP BY b, a HAVING max(a) IS NOT NULL OR b IS NULL ORDER BY b
+  = one|f|f
+  = two|f|f
+  = NULL|t|t
+\plan SELECT exists(SELECT 1 FROM loc), sum(a) FROM t1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT sum(a) FROM public.t1
+  =   InitPlan 1
+  =     ->  Seq Scan on public.loc
+SELECT exists(SELECT 1 FROM loc), sum(a) FROM t1
+  = t|15
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT sum(a) FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a, count(*) FROM t1 GROUP BY a HAVING NOT exists(SELECT 1 FROM loc WHERE a > 100) AND count(*) > 1 ORDER BY a
+  = 0|2
+  = 1|3
+  = 2|3
+  = 3|2
+  = NULL|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, count(*) FROM public.t1 WHERE ((NOT $1::boolean)) GROUP BY 1 HAVING ((count(*) > 1)) ORDER BY a ASC NULLS LAST [$1 = 'f']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, exists(SELECT 1 FROM loc WHERE a = 100) FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY 1 LIMIT 2
+  = 2|f
+  = 4|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r1.id ASC NULLS LAST LIMIT 2::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# conditions that hold for the missing row of an outer join
+SELECT x.id, y.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id + 100 WHERE coalesce(y.id, 3) = 3 ORDER BY 1 LIMIT 3
+  = 1|NULL
+  = 2|NULL
+  = 3|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r2.id FROM (public.t1 r1 LEFT JOIN public.t2 r2 ON (((r1.id = (r2.id + 100))))) ORDER BY r1.id ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, y.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id + 100 WHERE CASE WHEN y.id IS NULL THEN 1 END = 1 ORDER BY 1 LIMIT 3
+  = 1|NULL
+  = 2|NULL
+  = 3|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r2.id FROM (public.t1 r1 LEFT JOIN public.t2 r2 ON (((r1.id = (r2.id + 100))))) WHERE (((CASE WHEN (r2.id IS NULL) THEN 1 ELSE NULL::integer END) = 1)) ORDER BY r1.id ASC NULLS LAST LIMIT 3::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT l.a, y.id, z.id FROM loc l LEFT JOIN t2 y ON l.a = y.id + 100 LEFT JOIN t3 z ON coalesce(y.id, 3) = z.id WHERE l.a = 1
+  = 1|NULL|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c2 CURSOR FOR SELECT id FROM public.t2 WHERE (((id + 100) = 1))
+  s1: FETCH 100 FROM c2
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t3
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+# aggregates with DISTINCT, ORDER BY and FILTER
+\plan SELECT count(DISTINCT a), sum(DISTINCT a) FROM t1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT count(DISTINCT a), sum(DISTINCT a) FROM public.t1
+SELECT count(DISTINCT a), sum(DISTINCT a) FROM t1
+  = 4|6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(DISTINCT a), sum(DISTINCT a) FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT array_agg(a ORDER BY id DESC) FROM t1 WHERE id < 6
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT array_agg(a ORDER BY id DESC NULLS FIRST) FROM public.t1 WHERE ((id < 6))
+SELECT array_agg(a ORDER BY id DESC) FROM t1 WHERE id < 6
+  = {0,NULL,3,2,1}
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT array_agg(a ORDER BY id DESC NULLS FIRST) FROM public.t1 WHERE ((id < 6))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT string_agg(b, ',' ORDER BY b DESC, id) FROM t1 WHERE id < 6
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT string_agg(b, ','::text ORDER BY b DESC NULLS FIRST, id ASC NULLS LAST) FROM public.t1 WHERE ((id < 6))
+SELECT string_agg(b, ',' ORDER BY b DESC, id) FROM t1 WHERE id < 6
+  = b2,b2,b1,b1,b0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT string_agg(b, ','::text ORDER BY b DESC NULLS FIRST, id ASC NULLS LAST) FROM public.t1 WHERE ((id < 6))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT array_agg(DISTINCT a ORDER BY a DESC NULLS LAST) FROM t1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT array_agg(DISTINCT a ORDER BY a DESC NULLS LAST) FROM public.t1
+SELECT array_agg(DISTINCT a ORDER BY a DESC NULLS LAST) FROM t1
+  = {3,2,1,0,NULL}
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT array_agg(DISTINCT a ORDER BY a DESC NULLS LAST) FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT count(*) FILTER (WHERE a > 1), sum(id) FILTER (WHERE b <> 'b1') FROM t1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT count(*) FILTER (WHERE (a > 1)), sum(id) FILTER (WHERE (b <> 'b1')) FROM public.t1
+SELECT count(*) FILTER (WHERE a > 1), sum(id) FILTER (WHERE b <> 'b1') FROM t1
+  = 5|56
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FILTER (WHERE (a > 1)), sum(id) FILTER (WHERE (b <> 'b1')) FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id), mode() WITHIN GROUP (ORDER BY a) FROM t1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT percentile_cont(0.5::double precision) WITHIN GROUP (ORDER BY (id) ASC NULLS LAST), mode() WITHIN GROUP (ORDER BY a ASC NULLS LAST) FROM public.t1
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id), mode() WITHIN GROUP (ORDER BY a) FROM t1
+  = 6.5|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT percentile_cont(0.5::double precision) WITHIN GROUP (ORDER BY (id) ASC NULLS LAST), mode() WITHIN GROUP (ORDER BY a ASC NULLS LAST) FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, percentile_disc(a / 10.0) WITHIN GROUP (ORDER BY id) FROM t1 WHERE a > 0 GROUP BY a ORDER BY a
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT a, percentile_disc((a / 10.0)) WITHIN GROUP (ORDER BY id ASC NULLS LAST) FROM public.t1 WHERE ((a > 0)) GROUP BY 1 ORDER BY a ASC NULLS LAST
+SELECT a, percentile_disc(a / 10.0) WITHIN GROUP (ORDER BY id) FROM t1 WHERE a > 0 GROUP BY a ORDER BY a
+  = 1|1
+  = 2|2
+  = 3|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, percentile_disc((a / 10.0)) WITHIN GROUP (ORDER BY id ASC NULLS LAST) FROM public.t1 WHERE ((a > 0)) GROUP BY 1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# what goopg has to compute
+\plan SELECT a, sum(id) * random() >= 0 FROM t1 GROUP BY a ORDER BY a
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT a, sum(id) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST
+SELECT a, sum(id) * random() >= 0 FROM t1 GROUP BY a ORDER BY a
+  = 0|t
+  = 1|t
+  = 2|t
+  = 3|t
+  = NULL|t
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, sum(id) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT odd(count(*)::int) FROM t1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT ((count(*)::integer % 2) = 1) FROM public.t1
+SELECT odd(count(*)::int) FROM t1
+  = f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT ((count(*)::integer % 2) = 1) FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT sum(odd(id)::int) FROM t1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT sum(((id % 2) = 1)::integer) FROM public.t1
+SELECT sum(odd(id)::int) FROM t1
+  = 6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT sum(((id % 2) = 1)::integer) FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT count(*) FROM t1 WHERE odd(id)
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT count(*) FROM public.t1 WHERE (((id % 2) = 1))
+SELECT count(*) FROM t1 WHERE odd(id)
+  = 6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM public.t1 WHERE (((id % 2) = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT odd(a), count(*) FROM t1 GROUP BY odd(a) ORDER BY 1
+  = Sort
+  =   Sort Key: (((t1.a % 2) = 1))
+  =   ->  Foreign Scan
+  =         Relations: Aggregate on (public.t1)
+  =         Remote SQL: SELECT ((a % 2) = 1), count(*) FROM public.t1 GROUP BY 1
+SELECT odd(a), count(*) FROM t1 GROUP BY odd(a) ORDER BY 1
+  = f|5
+  = t|5
+  = NULL|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT ((a % 2) = 1), count(*) FROM public.t1 GROUP BY 1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT max(b COLLATE "C") FROM t1
+  = Aggregate
+  =   ->  Foreign Scan on public.t1
+  =         Remote SQL: SELECT b FROM public.t1
+SELECT max(b COLLATE "C") FROM t1
+  = b2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT b COLLATE "C", count(*) FROM t1 WHERE id < 4 GROUP BY 1 ORDER BY 1
+  = Sort
+  =   Sort Key: ((t1.b)::text) COLLATE "C"
+  =   ->  HashAggregate
+  =         Group Key: (t1.b)::text
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT b FROM public.t1 WHERE ((id < 4))
+SELECT b COLLATE "C", count(*) FROM t1 WHERE id < 4 GROUP BY 1 ORDER BY 1
+  = b0|1
+  = b1|1
+  = b2|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.t1 WHERE ((id < 4))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, count(*) FROM t1 GROUP BY GROUPING SETS ((a), ()) ORDER BY a
+  = Sort
+  =   Sort Key: t1.a
+  =   ->  GroupAggregate
+  =         Group Key: t1.a
+  =         Group Key: ()
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+SELECT a, count(*) FROM t1 GROUP BY GROUPING SETS ((a), ()) ORDER BY a
+  = 0|2
+  = 1|3
+  = 2|3
+  = 3|2
+  = NULL|2
+  = NULL|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, count(*), grouping(a) FROM t1 GROUP BY ROLLUP (a) ORDER BY a
+  = Sort
+  =   Sort Key: t1.a
+  =   ->  GroupAggregate
+  =         Group Key: t1.a
+  =         Group Key: ()
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+SELECT a, count(*), grouping(a) FROM t1 GROUP BY ROLLUP (a) ORDER BY a
+  = 0|2|0
+  = 1|3|0
+  = 2|3|0
+  = 3|2|0
+  = NULL|2|0
+  = NULL|12|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, sum(count(*)) OVER (ORDER BY a) FROM t1 GROUP BY a ORDER BY a
+  = WindowAgg
+  =   Window: w1 AS (ORDER BY t1.a)
+  =   ->  Sort
+  =         Sort Key: t1.a
+  =         ->  Foreign Scan
+  =               Relations: Aggregate on (public.t1)
+  =               Remote SQL: SELECT a, count(*) FROM public.t1 GROUP BY 1
+SELECT a, sum(count(*)) OVER (ORDER BY a) FROM t1 GROUP BY a ORDER BY a
+  = 0|2
+  = 1|5
+  = 2|8
+  = 3|10
+  = NULL|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, count(*) FROM public.t1 GROUP BY 1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT DISTINCT count(*) FROM t1 GROUP BY a ORDER BY 1
+  = Unique
+  =   ->  Sort
+  =         Sort Key: (count(*))
+  =         ->  Foreign Scan
+  =               Relations: Aggregate on (public.t1)
+  =               Remote SQL: SELECT count(*), a FROM public.t1 GROUP BY 2
+SELECT DISTINCT count(*) FROM t1 GROUP BY a ORDER BY 1
+  = 2
+  = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*), a FROM public.t1 GROUP BY 2
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT DISTINCT a FROM t1 ORDER BY a LIMIT 2
+  = Limit
+  =   ->  Unique
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+SELECT DISTINCT a FROM t1 ORDER BY a LIMIT 2
+  = 0
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, generate_series(1, 2) FROM t1 GROUP BY a ORDER BY a, 2 LIMIT 3
+  = Limit
+  =   ->  Incremental Sort
+  =         Sort Key: t1.a, (generate_series(1, 2))
+  =         Presorted Key: t1.a
+  =         ->  ProjectSet
+  =               ->  Group
+  =                     Group Key: t1.a
+  =                     ->  Foreign Scan on public.t1
+  =                           Remote SQL: SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+SELECT a, generate_series(1, 2) FROM t1 GROUP BY a ORDER BY a, 2 LIMIT 3
+  = 0|1
+  = 0|2
+  = 1|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# joins
+\plan SELECT x.a, count(*), sum(y.w) FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.a ORDER BY x.a
+  = Sort
+  =   Sort Key: x.a
+  =   ->  HashAggregate
+  =         Group Key: x.a
+  =         ->  Merge Join
+  =               Merge Cond: (x.id = y.id)
+  =               ->  Sort
+  =                     Sort Key: x.id
+  =                     ->  Foreign Scan on public.t1 x
+  =                           Remote SQL: SELECT id, a FROM public.t1
+  =               ->  Sort
+  =                     Sort Key: y.id
+  =                     ->  Foreign Scan on public.t2 y
+  =                           Remote SQL: SELECT id, w FROM public.t2
+SELECT x.a, count(*), sum(y.w) FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.a ORDER BY x.a
+  = 0|1|5
+  = 1|1|3
+  = 2|2|7
+  = 3|1|4
+  = NULL|1|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, a FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, w FROM public.t2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c2
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT x.a, count(y.id) FROM t1 x LEFT JOIN t2 y ON x.id = y.id AND y.a > 1 GROUP BY x.a ORDER BY 2, 1
+  = Sort
+  =   Sort Key: (count(y.id)), x.a
+  =   ->  HashAggregate
+  =         Group Key: x.a
+  =         ->  Merge Right Join
+  =               Merge Cond: (y.id = x.id)
+  =               ->  Sort
+  =                     Sort Key: y.id
+  =                     ->  Foreign Scan on public.t2 y
+  =                           Remote SQL: SELECT id FROM public.t2 WHERE ((a > 1))
+  =               ->  Sort
+  =                     Sort Key: x.id
+  =                     ->  Foreign Scan on public.t1 x
+  =                           Remote SQL: SELECT id, a FROM public.t1
+SELECT x.a, count(y.id) FROM t1 x LEFT JOIN t2 y ON x.id = y.id AND y.a > 1 GROUP BY x.a ORDER BY 2, 1
+  = 0|0
+  = 1|0
+  = 3|0
+  = 2|1
+  = NULL|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t2 WHERE ((a > 1))
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id, a FROM public.t1
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c2
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT count(x.id), count(y.id) FROM t1 x FULL JOIN t2 y ON x.id = y.a
+  = Aggregate
+  =   ->  Merge Full Join
+  =         Merge Cond: (y.a = x.id)
+  =         ->  Sort
+  =               Sort Key: y.a
+  =               ->  Foreign Scan on public.t2 y
+  =                     Remote SQL: SELECT id, a FROM public.t2
+  =         ->  Sort
+  =               Sort Key: x.id
+  =               ->  Foreign Scan on public.t1 x
+  =                     Remote SQL: SELECT id FROM public.t1
+SELECT count(x.id), count(y.id) FROM t1 x FULL JOIN t2 y ON x.id = y.a
+  = 14|8
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, a FROM public.t2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id FROM public.t1
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c2
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT count(*) FROM t1 x, t2 y
+  = Foreign Scan
+  =   Relations: Aggregate on ((public.t1 x) INNER JOIN (public.t2 y))
+  =   Remote SQL: SELECT count(*) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (TRUE))
+SELECT count(*) FROM t1 x, t2 y
+  = 96
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (TRUE))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT count(*) FROM t1 x WHERE EXISTS (SELECT 1 FROM t2 y WHERE y.a = x.id)
+  = Aggregate
+  =   ->  Hash Join
+  =         Inner Unique: true
+  =         Hash Cond: (x.id = y.a)
+  =         ->  Foreign Scan on public.t1 x
+  =               Remote SQL: SELECT id FROM public.t1
+  =         ->  Hash
+  =               ->  HashAggregate
+  =                     Group Key: y.a
+  =                     ->  Foreign Scan on public.t2 y
+  =                           Remote SQL: SELECT a FROM public.t2
+SELECT count(*) FROM t1 x WHERE EXISTS (SELECT 1 FROM t2 y WHERE y.a = x.id)
+  = 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT a FROM public.t2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+\plan SELECT count(*) FROM t1 x JOIN loc l ON x.id = l.a
+  = Aggregate
+  =   ->  Merge Join
+  =         Merge Cond: (l.a = x.id)
+  =         ->  Sort
+  =               Sort Key: l.a
+  =               ->  Seq Scan on public.loc l
+  =         ->  Sort
+  =               Sort Key: x.id
+  =               ->  Foreign Scan on public.t1 x
+  =                     Remote SQL: SELECT id FROM public.t1
+SELECT count(*) FROM t1 x JOIN loc l ON x.id = l.a
+  = 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT y.d, count(*) FROM t1 x JOIN t3 y ON x.id = y.id WHERE x.a = 1 GROUP BY y.d ORDER BY y.d
+  = GroupAggregate
+  =   Group Key: y.d
+  =   ->  Sort
+  =         Sort Key: y.d
+  =         ->  Foreign Scan
+  =               Relations: (public.t1 x) INNER JOIN (public.t3 y)
+  =               Remote SQL: SELECT r2.d FROM (public.t1 r1 INNER JOIN public.t3 r2 ON (((r1.id = r2.id)) AND ((r1.a = 1))))
+SELECT y.d, count(*) FROM t1 x JOIN t3 y ON x.id = y.id WHERE x.a = 1 GROUP BY y.d ORDER BY y.d
+  = d1|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r2.d FROM (public.t1 r1 INNER JOIN public.t3 r2 ON (((r1.id = r2.id)) AND ((r1.a = 1))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT s.a, max(s.n) FROM (SELECT a, id + 1 AS n FROM t1) s GROUP BY s.a ORDER BY 1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT a, max((id + 1)) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST
+SELECT s.a, max(s.n) FROM (SELECT a, id + 1 AS n FROM t1) s GROUP BY s.a ORDER BY 1
+  = 0|11
+  = 1|12
+  = 2|13
+  = 3|9
+  = NULL|10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, max((id + 1)) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT count(*) FROM (SELECT a FROM t1 ORDER BY id LIMIT 3) s
+  = Aggregate
+  =   ->  Foreign Scan on public.t1
+  =         Remote SQL: SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT 3::bigint
+SELECT count(*) FROM (SELECT a FROM t1 ORDER BY id LIMIT 3) s
+  = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT 3::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT max(n) FROM (SELECT a, count(*) AS n FROM t1 GROUP BY a) s
+  = Aggregate
+  =   ->  Foreign Scan
+  =         Relations: Aggregate on (public.t1)
+  =         Remote SQL: SELECT a, count(*) FROM public.t1 GROUP BY 1
+SELECT max(n) FROM (SELECT a, count(*) AS n FROM t1 GROUP BY a) s
+  = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, count(*) FROM public.t1 GROUP BY 1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT l.a, (SELECT count(*) + l.a FROM t1 WHERE t1.a = l.a) FROM loc l ORDER BY l.a
+  = Sort
+  =   Sort Key: l.a
+  =   ->  Seq Scan on public.loc l
+  =         SubPlan 1
+  =           ->  Foreign Scan
+  =                 Relations: Aggregate on (public.t1)
+  =                 Remote SQL: SELECT (count(*) + $1::integer) FROM public.t1 WHERE ((a = $1::integer))
+SELECT l.a, (SELECT count(*) + l.a FROM t1 WHERE t1.a = l.a) FROM loc l ORDER BY l.a
+  = 1|4
+  = 2|5
+  = NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT (count(*) + $1::integer) FROM public.t1 WHERE ((a = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT (count(*) + $1::integer) FROM public.t1 WHERE ((a = $1::integer)) [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT (count(*) + $1::integer) FROM public.t1 WHERE ((a = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT l.a, (SELECT max(x.id) FROM t1 x WHERE x.a < l.a HAVING count(*) > l.a) FROM loc l ORDER BY l.a
+  = Sort
+  =   Sort Key: l.a
+  =   ->  Seq Scan on public.loc l
+  =         SubPlan 1
+  =           ->  Foreign Scan
+  =                 Relations: Aggregate on (public.t1 x)
+  =                 Remote SQL: SELECT max(id) FROM public.t1 WHERE ((a < $1::integer)) HAVING ((count(*) > $1::integer))
+SELECT l.a, (SELECT max(x.id) FROM t1 x WHERE x.a < l.a HAVING count(*) > l.a) FROM loc l ORDER BY l.a
+  = 1|10
+  = 2|11
+  = NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT max(id) FROM public.t1 WHERE ((a < $1::integer)) HAVING ((count(*) > $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT max(id) FROM public.t1 WHERE ((a < $1::integer)) HAVING ((count(*) > $1::integer)) [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT max(id) FROM public.t1 WHERE ((a < $1::integer)) HAVING ((count(*) > $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT count(x), count(y.*) FROM t1 x LEFT JOIN t2 y ON x.id = y.a
+  = Aggregate
+  =   ->  Hash Right Join
+  =         Hash Cond: (y.a = x.id)
+  =         ->  Foreign Scan on public.t2 y
+  =               Remote SQL: SELECT id, a, c, w FROM public.t2
+  =         ->  Hash
+  =               ->  Foreign Scan on public.t1 x
+  =                     Remote SQL: SELECT id, a, b, v FROM public.t1
+SELECT count(x), count(y.*) FROM t1 x LEFT JOIN t2 y ON x.id = y.a
+  = 14|4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c2 CURSOR FOR SELECT id, a, b, v FROM public.t1
+  s1: FETCH 100 FROM c2
+  s1: DECLARE c1 CURSOR FOR SELECT id, a, c, w FROM public.t2
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+# LIMIT
+\plan SELECT id FROM t1 ORDER BY id LIMIT 3
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT 3::bigint
+SELECT id FROM t1 ORDER BY id LIMIT 3
+  = 1
+  = 2
+  = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT 3::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id FROM t1 ORDER BY id DESC LIMIT 3 OFFSET 2
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id FROM public.t1 ORDER BY id DESC NULLS FIRST LIMIT 3::bigint OFFSET 2::bigint
+SELECT id FROM t1 ORDER BY id DESC LIMIT 3 OFFSET 2
+  = 10
+  = 9
+  = 8
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 ORDER BY id DESC NULLS FIRST LIMIT 3::bigint OFFSET 2::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id FROM t1 ORDER BY id OFFSET 7
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST OFFSET 7::bigint
+SELECT id FROM t1 ORDER BY id OFFSET 7
+  = 8
+  = 9
+  = 10
+  = 11
+  = 12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST OFFSET 7::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id FROM t1 WHERE odd(id) ORDER BY id LIMIT 3
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id FROM public.t1 WHERE (((id % 2) = 1)) ORDER BY id ASC NULLS LAST LIMIT 3::bigint
+SELECT id FROM t1 WHERE odd(id) ORDER BY id LIMIT 3
+  = 1
+  = 3
+  = 5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 WHERE (((id % 2) = 1)) ORDER BY id ASC NULLS LAST LIMIT 3::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id FROM t1 ORDER BY odd(id), id LIMIT 3
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id FROM public.t1 ORDER BY ((id % 2) = 1) ASC NULLS LAST, id ASC NULLS LAST LIMIT 3::bigint
+SELECT id FROM t1 ORDER BY odd(id), id LIMIT 3
+  = 2
+  = 4
+  = 6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 ORDER BY ((id % 2) = 1) ASC NULLS LAST, id ASC NULLS LAST LIMIT 3::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT x.id, y.c FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY x.id LIMIT 3
+  = Foreign Scan
+  =   Relations: (public.t1 x) INNER JOIN (public.t2 y)
+  =   Remote SQL: SELECT r1.id, r2.c FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r1.id ASC NULLS LAST LIMIT 3::bigint
+SELECT x.id, y.c FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY x.id LIMIT 3
+  = 2|c1
+  = 4|c0
+  = 6|c1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r2.c FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r1.id ASC NULLS LAST LIMIT 3::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, count(*) FROM t1 GROUP BY a ORDER BY count(*) DESC, a LIMIT 2 OFFSET 1
+  = Foreign Scan
+  =   Relations: Aggregate on (public.t1)
+  =   Remote SQL: SELECT a, count(*) FROM public.t1 GROUP BY 1 ORDER BY count(*) DESC NULLS FIRST, a ASC NULLS LAST LIMIT 2::bigint OFFSET 1::bigint
+SELECT a, count(*) FROM t1 GROUP BY a ORDER BY count(*) DESC, a LIMIT 2 OFFSET 1
+  = 2|3
+  = 0|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, count(*) FROM public.t1 GROUP BY 1 ORDER BY count(*) DESC NULLS FIRST, a ASC NULLS LAST LIMIT 2::bigint OFFSET 1::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a, count(*) FROM t1 GROUP BY a HAVING odd(count(*)::int) ORDER BY a LIMIT 2
+  = Limit
+  =   ->  Sort
+  =         Sort Key: t1.a
+  =         ->  Foreign Scan
+  =               Relations: Aggregate on (public.t1)
+  =               Remote SQL: SELECT a, count(*) FROM public.t1 GROUP BY 1 HAVING (((count(*)::integer % 2) = 1))
+SELECT a, count(*) FROM t1 GROUP BY a HAVING odd(count(*)::int) ORDER BY a LIMIT 2
+  = 1|3
+  = 2|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, count(*) FROM public.t1 GROUP BY 1 HAVING (((count(*)::integer % 2) = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT a FROM t1 ORDER BY a FETCH FIRST 2 ROWS WITH TIES
+  = Limit
+  =   ->  Foreign Scan on public.t1
+  =         Remote SQL: SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+SELECT a FROM t1 ORDER BY a FETCH FIRST 2 ROWS WITH TIES
+  = 0
+  = 0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id FROM t1 ORDER BY id LIMIT (SELECT min(a) + 1 FROM loc)
+  = Limit
+  =   InitPlan 1
+  =     ->  Aggregate
+  =           ->  Seq Scan on public.loc
+  =   ->  Foreign Scan on public.t1
+  =         Remote SQL: SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST
+SELECT id FROM t1 ORDER BY id LIMIT (SELECT min(a) + 1 FROM loc)
+  = 1
+  = 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id FROM t1 ORDER BY id LIMIT NULL OFFSET 8
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT NULL::bigint OFFSET 8::bigint
+SELECT id FROM t1 ORDER BY id LIMIT NULL OFFSET 8
+  = 9
+  = 10
+  = 11
+  = 12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT NULL::bigint OFFSET 8::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id, b FROM t1 ORDER BY id LIMIT 2 FOR UPDATE
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id, a, b, v FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT 2::bigint FOR UPDATE
+SELECT id, b FROM t1 ORDER BY id LIMIT 2 FOR UPDATE
+  = 1|b1
+  = 2|b2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, a, b, v FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT 2::bigint FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id, b FROM t1 WHERE a > 0 ORDER BY id FOR SHARE
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id, a, b, v FROM public.t1 WHERE ((a > 0)) ORDER BY id ASC NULLS LAST FOR SHARE
+SELECT id, b FROM t1 WHERE a > 0 ORDER BY id FOR SHARE
+  = 1|b1
+  = 2|b2
+  = 3|b0
+  = 6|b0
+  = 7|b1
+  = 8|b2
+  = 11|b2
+  = 12|b0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, a, b, v FROM public.t1 WHERE ((a > 0)) ORDER BY id ASC NULLS LAST FOR SHARE
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY x.id LIMIT 2 FOR UPDATE OF x
+  = Foreign Scan
+  =   Relations: (public.t1 x) INNER JOIN (public.t2 y)
+  =   Remote SQL: SELECT r1.id, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r1.id ASC NULLS LAST LIMIT 2::bigint FOR UPDATE OF r1
+SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY x.id LIMIT 2 FOR UPDATE OF x
+  = 2
+  = 4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r1.id ASC NULLS LAST LIMIT 2::bigint FOR UPDATE OF r1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT l.a, s.id FROM loc l, LATERAL (SELECT id FROM t1 WHERE t1.a = l.a ORDER BY id LIMIT 1) s ORDER BY l.a
+  = Sort
+  =   Sort Key: l.a
+  =   ->  Nested Loop
+  =         ->  Seq Scan on public.loc l
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT id FROM public.t1 WHERE ((a = $1::integer)) ORDER BY id ASC NULLS LAST LIMIT 1::bigint
+SELECT l.a, s.id FROM loc l, LATERAL (SELECT id FROM t1 WHERE t1.a = l.a ORDER BY id LIMIT 1) s ORDER BY l.a
+  = 1|1
+  = 2|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 WHERE ((a = $1::integer)) ORDER BY id ASC NULLS LAST LIMIT 1::bigint [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 WHERE ((a = $1::integer)) ORDER BY id ASC NULLS LAST LIMIT 1::bigint [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 WHERE ((a = $1::integer)) ORDER BY id ASC NULLS LAST LIMIT 1::bigint [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id FROM t1 ORDER BY id LIMIT -1
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT (-1)::bigint
+SELECT id FROM t1 ORDER BY id LIMIT -1
+  ERROR 2201W LIMIT must not be negative
+      CONTEXT remote SQL command: SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT (-1)::bigint
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT (-1)::bigint
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+\plan SELECT id FROM t1 ORDER BY id LIMIT 0
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT 0::bigint
+SELECT id FROM t1 ORDER BY id LIMIT 0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST LIMIT 0::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# errors come from the server
+SELECT sum(1 / (id - id)) FROM t1
+  ERROR 22012 division by zero
+      CONTEXT remote SQL command: SELECT sum((1 / (id - id))) FROM public.t1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT sum((1 / (id - id))) FROM public.t1
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+SELECT a, 1 / (count(*) - count(*)) FROM t1 GROUP BY a
+  ERROR 22012 division by zero
+      CONTEXT remote SQL command: SELECT a, (1 / (count(*) - count(*))) FROM public.t1 GROUP BY 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, (1 / (count(*) - count(*))) FROM public.t1 GROUP BY 1
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+# a value that the column's type cannot have
+SELECT max(n) FROM bad
+  ERROR 22P02 invalid input syntax for type integer: "oops"
+      CONTEXT column "n" of foreign table "bad"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT n FROM public.bad WHERE ((n IS NOT NULL)) ORDER BY n DESC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+SELECT n, count(*) FROM bad GROUP BY n
+  ERROR 22P02 invalid input syntax for type integer: "oops"
+      CONTEXT column "n" of foreign table "bad"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT n, count(*) FROM public.bad GROUP BY 1
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+# parameters
+\ext SELECT a, count(*) FROM t1 WHERE id > $1::int GROUP BY a HAVING count(*) >= $1::int ORDER BY a LIMIT $2::int | 1 | 2
+  = 0|2
+  = 1|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, count(*) FROM public.t1 WHERE ((id > 1)) GROUP BY 1 HAVING ((count(*) >= 1)) ORDER BY a ASC NULLS LAST LIMIT 2::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+PREPARE p(int, int) AS SELECT a, count(*) + $1 FROM t1 WHERE id > $1 GROUP BY a ORDER BY a LIMIT $2
+EXECUTE p(1, 2)
+  = 0|3
+  = 1|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.t1 WHERE ((id > 1)) ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+EXECUTE p(3, 1)
+  = 0|5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.t1 WHERE ((id > 3)) ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SET plan_cache_mode = force_generic_plan
+EXECUTE p(1, 2)
+  = 0|3
+  = 1|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, (count(*) + $1::integer) FROM public.t1 WHERE ((id > $1::integer)) GROUP BY 1 ORDER BY a ASC NULLS LAST [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+RESET plan_cache_mode
+# a view of another owner, and another server
+SELECT count(*) FROM t1 x JOIN o1 y ON x.id = y.id
+  = 12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1
+  s1: FETCH 100 FROM c1
+  s2: DECLARE c2 CURSOR FOR SELECT id FROM public.t1
+  s2: FETCH 100 FROM c2
+  s2: CLOSE c2
+  s1: CLOSE c1
+  s2: COMMIT TRANSACTION
+  s1: COMMIT TRANSACTION
+# cheaper here
+ALTER SERVER s1 OPTIONS (ADD fdw_startup_cost '1')
+\plan SELECT count(*) FROM t1 x, t2 y
+  = Foreign Scan
+  =   Relations: Aggregate on ((public.t1 x) INNER JOIN (public.t2 y))
+  =   Remote SQL: SELECT count(*) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (TRUE))
+SELECT count(*) FROM t1 x, t2 y
+  = 96
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (TRUE))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id, count(*) FROM t1 GROUP BY id ORDER BY id LIMIT 2
+  = Limit
+  =   ->  GroupAggregate
+  =         Group Key: t1.id
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST
+SELECT id, count(*) FROM t1 GROUP BY id ORDER BY id LIMIT 2
+  = 1|1
+  = 2|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 ORDER BY id ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# remote estimates
+ALTER SERVER s1 OPTIONS (ADD use_remote_estimate 'true')
+\plan SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2
+  = Limit
+  =   ->  Foreign Scan
+  =         Relations: Aggregate on (public.t1)
+  =         Remote SQL: SELECT a, count(*) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT a FROM public.t1
+  s1: EXPLAIN SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+  s1: EXPLAIN SELECT a, count(*) FROM public.t1 GROUP BY 1
+  s1: EXPLAIN SELECT a, count(*) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST
+  s1: EXPLAIN SELECT a, count(*) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST LIMIT 2::bigint
+  s1: COMMIT TRANSACTION
+SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2
+  = 0|2
+  = 1|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT a FROM public.t1
+  s1: EXPLAIN SELECT a FROM public.t1 ORDER BY a ASC NULLS LAST
+  s1: EXPLAIN SELECT a, count(*) FROM public.t1 GROUP BY 1
+  s1: EXPLAIN SELECT a, count(*) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST
+  s1: EXPLAIN SELECT a, count(*) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST LIMIT 2::bigint
+  s1: DECLARE c1 CURSOR FOR SELECT a, count(*) FROM public.t1 GROUP BY 1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT x.a, sum(y.w) FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.a HAVING sum(y.w) > 0 ORDER BY 2
+  = Foreign Scan
+  =   Relations: Aggregate on ((public.t1 x) INNER JOIN (public.t2 y))
+  =   Remote SQL: SELECT r1.a, sum(r2.w) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) GROUP BY 1 HAVING ((sum(r2.w) > 0)) ORDER BY sum(r2.w) ASC NULLS LAST
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, a FROM public.t1
+  s1: EXPLAIN SELECT id, w FROM public.t2
+  s1: EXPLAIN SELECT id, a FROM public.t1 ORDER BY a ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a FROM public.t1 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer)))
+  s1: EXPLAIN SELECT id, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
+  s1: EXPLAIN SELECT r1.a, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  s1: EXPLAIN SELECT r1.a, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r1.a ASC NULLS LAST
+  s1: EXPLAIN SELECT r1.a, sum(r2.w) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) GROUP BY 1 HAVING ((sum(r2.w) > 0))
+  s1: EXPLAIN SELECT r1.a, sum(r2.w) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) GROUP BY 1 HAVING ((sum(r2.w) > 0)) ORDER BY sum(r2.w) ASC NULLS LAST
+  s1: COMMIT TRANSACTION
+SELECT x.a, sum(y.w) FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.a HAVING sum(y.w) > 0 ORDER BY 2
+  = NULL|2
+  = 1|3
+  = 3|4
+  = 0|5
+  = 2|7
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, a FROM public.t1
+  s1: EXPLAIN SELECT id, w FROM public.t2
+  s1: EXPLAIN SELECT id, a FROM public.t1 ORDER BY a ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a FROM public.t1 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer)))
+  s1: EXPLAIN SELECT id, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
+  s1: EXPLAIN SELECT r1.a, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  s1: EXPLAIN SELECT r1.a, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r1.a ASC NULLS LAST
+  s1: EXPLAIN SELECT r1.a, sum(r2.w) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) GROUP BY 1 HAVING ((sum(r2.w) > 0))
+  s1: EXPLAIN SELECT r1.a, sum(r2.w) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) GROUP BY 1 HAVING ((sum(r2.w) > 0)) ORDER BY sum(r2.w) ASC NULLS LAST
+  s1: DECLARE c1 CURSOR FOR SELECT r1.a, sum(r2.w) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) GROUP BY 1 HAVING ((sum(r2.w) > 0)) ORDER BY sum(r2.w) ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT id, b FROM t1 LIMIT 2
+  = Foreign Scan on public.t1
+  =   Remote SQL: SELECT id, b FROM public.t1 LIMIT 2::bigint
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, b FROM public.t1
+  s1: COMMIT TRANSACTION
+SELECT id FROM t1 WHERE id = 4 LIMIT 2
+  = 4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id FROM public.t1 WHERE ((id = 4))
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t1 WHERE ((id = 4))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION

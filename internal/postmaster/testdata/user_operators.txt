@@ -1,0 +1,412 @@
+# expressions
+create function myeq(int,int) returns bool language plpgsql immutable as 'begin return $1 = $2; end'
+create function fcat(text,text) returns text language sql immutable strict as 'select $1 || $2'
+create function neg3(int) returns int language sql immutable as 'select -3*$1'
+create function isum(int,int) returns int language sql as 'select $1+$2'
+create operator === (function=int4eq, leftarg=int, rightarg=int)
+create operator ==== (function=myeq, leftarg=int, rightarg=int)
+create operator !!- (function=neg3, rightarg=int)
+create operator +++ (function=isum, leftarg=int, rightarg=int)
+  ERROR 42601 syntax error at or near "+"
+create operator *+ (function=fcat, leftarg=text, rightarg=text)
+  ERROR 42601 syntax error at or near "+"
+create operator *<> (function=fcat, leftarg=text, rightarg=text)
+create schema s
+create operator s.=== (function=fcat, leftarg=text, rightarg=text)
+create operator @#@ (function=int4um, rightarg=int)
+create operator @#% (function=numeric_add, leftarg=numeric, rightarg=numeric)
+create operator |<| (function=int4lt, leftarg=int, rightarg=int, restrict=scalarltsel)
+create type mood as enum ('a','b')
+create type comp as (x int, y int)
+create function mm(mood, int) returns text language sql as 'select $1::text || $2'
+create function ccmp(comp,comp) returns text language sql as $$select 'comp'$$
+create operator + (function=mm, leftarg=mood, rightarg=int)
+create operator @> (function=ccmp, leftarg=comp, rightarg=comp)
+select 1 === 2, 1 === 1, 1 ==== 1, 2 ==== 1, null === 1
+  = f|t|t|f|NULL
+select !!- 4, !!-4, 1 +++ 2 +++ 3, 'a' *+ 'b', 'a' *<> 'b'
+  ERROR 22P02 invalid input syntax for type double precision: "b"
+select 1 + 2 === 3, 2 * 3 === 6 and true, not 1 === 1, 1 === 1 = true
+  = t|t|f|t
+select 1 === 2::bigint
+  ERROR 42883 operator does not exist: integer === bigint
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 === 'x'
+  ERROR 22P02 invalid input syntax for type integer: "x"
+select 1 === '1'
+  = t
+select 'a' === 'b'
+  ERROR 22P02 invalid input syntax for type integer: "a"
+select 'a' operator(s.===) 'b', 3 operator(public.===) 4, 3 operator(pg_catalog.+) 4
+  = ab|f|7
+select 1 operator(s.===) 2
+  ERROR 42883 operator does not exist: integer s.=== integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 operator(nosuch.===) 2
+  ERROR 3F000 schema "nosuch" does not exist
+select 1 ===== 2
+  ERROR 42883 operator does not exist: integer ===== integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+select @#@ 5, 1.5 @#% 2, 1::smallint @#% 2.25
+  = -5|3.5|3.25
+select !!- 'a'::text
+  ERROR 42883 operator does not exist: !!- text
+      HINT No operator matches the given name and argument type. You might need to add an explicit type cast.
+select 'a'::mood + 1, 1 + 1, '2020-01-01'::date + 1
+  = a1|2|2020-01-02
+select 'a'::mood + 'b'::mood
+  ERROR 42883 operator does not exist: mood + mood
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+select row(1,2)::comp @> row(1,3)::comp, array[1,2] @> array[1]
+  = comp|t
+select 2 === any(array[1,2]), 2 === all(array[1,2]), 2 ==== any('{1,2}'), 2 ==== any(array[1,null]), null ==== any(array[]::int[]), 5 === any(null)
+  = t|f|t|NULL|f|NULL
+select 1 +++ any(array[1])
+  ERROR 42601 syntax error at or near "any"
+select 1 === any(3)
+  ERROR 42809 op ANY/ALL (array) requires array on right side
+create table t (a int, b int, m mood, c text)
+insert into t select i, i%3, 'a', 'c'||i from generate_series(1,10) i
+analyze t
+select a from t where a === b order by 1
+  = 1
+  = 2
+select a from t where a === any(array[2,4]) order by 1
+  = 2
+  = 4
+select count(*), a === b from t group by a === b order by 2
+  = 8|f
+  = 2|t
+select b === 1, sum(a)::int +++ 1 from t group by b order by 1, 2
+  = f|16
+  = f|19
+  = t|23
+select a, (row_number() over (order by a))::int === 2 from t limit 2
+  = 1|f
+  = 2|t
+select (sum(a) over ())::int +++ 1 from t limit 1
+  = 56
+select x.a, y.a from t x join t y on x.a ==== y.b order by 1,2
+  = 1|1
+  = 1|4
+  = 1|7
+  = 1|10
+  = 2|2
+  = 2|5
+  = 2|8
+select 1 from t where a +++ b
+  ERROR 42804 argument of WHERE must be type boolean, not type integer
+explain (costs off, verbose) select a === b from t where a === 1 and b ==== a
+  = Seq Scan on public.t
+  =   Output: (a === b)
+  =   Filter: ((t.a === 1) AND (t.b ==== t.a))
+set search_path = 'pg_catalog'
+explain (costs off) select * from public.t where a operator(public.===) 1
+  = Seq Scan on t
+  =   Filter: (a OPERATOR(public.===) 1)
+reset search_path
+prepare p(int) as select a from t where a === $1
+execute p(3)
+  = 3
+prepare p2 as select a from t where a === $1
+execute p2(3)
+  = 3
+select parameter_types from pg_prepared_statements where name='p2'
+  = {integer}
+create operator @@@ (leftarg=int, rightarg=int, function=int4eq, commutator=@@@@)
+  ERROR 42601 syntax error at or near "=@@@@"
+select 1 @@@@ 2
+  ERROR 42883 operator does not exist: integer @@@@ integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+select count(*) from t
+  = 10
+select t.* from t limit 1
+  = 1|1|a|c1
+select 2*-1, 2*+1, 3*@ -2
+  ERROR 42883 operator does not exist: integer *@ integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+do $$ begin if 1 === 1 then raise notice 'yes'; end if; end $$
+update t set c = c *+ 'z' where a === 1 returning c
+  ERROR 22P02 invalid input syntax for type double precision: "z"
+select a from t order by b +++ a desc limit 3
+  = 10
+  = 8
+  = 9
+# CREATE, DROP and ALTER OPERATOR
+create schema os
+create function os.f(int, int) returns bool language sql immutable as 'select $1 = $2'
+create function g(anyelement, anyelement) returns bool language sql immutable as 'select $1 = $2'
+create function g2(int[], int) returns bool language sql immutable as 'select $2 = any($1)'
+create type q."Mixed" as (a int)
+  ERROR 3F000 schema "q" does not exist
+create type "Mixed" as (a int)
+create function mx("Mixed", "Mixed") returns bool language sql immutable as 'select ($1).a = ($2).a'
+create operator ~=~ (function = os.f, leftarg = int, rightarg = int, commutator = ~=~, negator = ~!=~, restrict = eqsel, join = eqjoinsel, hashes, merges)
+create operator ~=~ (function = os.f, leftarg = int, rightarg = int4)
+  ERROR 42723 operator ~=~ already exists
+create operator ~~=~~ (function = g, leftarg = anyelement, rightarg = anyelement)
+create operator @=@ (function = g2, leftarg = int[], rightarg = int)
+create operator @=@ (function = mx, leftarg = "Mixed", rightarg = "Mixed")
+create operator @=@ (function = nosuch, leftarg = int, rightarg = int)
+  ERROR 42883 function nosuch(integer, integer) does not exist
+create operator @=@ (function = os.f, leftarg = text, rightarg = int)
+  ERROR 42883 function os.f(text, integer) does not exist
+create operator @=@ (function = os.f, leftarg = nosuch, rightarg = int)
+  ERROR 42704 type "nosuch" does not exist
+create operator @=@ (leftarg = int, rightarg = int)
+  ERROR 42P13 operator function must be specified
+create operator @=@ (function = os.f)
+  ERROR 42P13 operator argument types must be specified
+create operator @=@ (function = os.f, leftarg = int)
+  ERROR 42P13 operator right argument type must be specified
+      DETAIL Postfix operators are not supported.
+create operator nos.@=@ (function = os.f, leftarg = int, rightarg = int)
+  ERROR 3F000 schema "nos" does not exist
+create operator @=@ (function = int4pl, leftarg = int, rightarg = int, restrict = eqsel)
+  ERROR 42P13 only boolean operators can have restriction selectivity
+create operator @=@ (function = int4eq, leftarg = int, rightarg = int, restrict = nosuch)
+  ERROR 42883 function nosuch(internal, oid, internal, integer) does not exist
+create operator @=@ (function = int4eq, leftarg = int, rightarg = int, join = eqsel)
+  ERROR 42883 function eqsel(internal, oid, internal, smallint, internal) does not exist
+create operator @=@ (function = int4eq, leftarg = int, rightarg = int, restrict = int4pl)
+  ERROR 42883 function int4pl(internal, oid, internal, integer) does not exist
+set search_path = os, public
+create operator #=# (function = f, leftarg = int, rightarg = int)
+reset search_path
+select oprname, oprnamespace::regnamespace, oprleft::regtype, oprright::regtype, oprcode, oprrest, oprjoin, oprcanhash, oprcanmerge, oprkind, oprcom::regoperator from pg_operator where oid > 16000 and oprcode <> 0 order by 1,3
+  = #=#|os|integer|integer|os.f|-|-|f|f|b|0
+  = @=@|public|integer[]|integer|g2|-|-|f|f|b|0
+  = @=@|public|"Mixed"|"Mixed"|mx|-|-|f|f|b|0
+  = ~=~|public|integer|integer|os.f|eqsel|eqjoinsel|t|t|b|~=~(integer,integer)
+  = ~~=~~|public|anyelement|anyelement|g|-|-|f|f|b|0
+select array[1,2] @=@ 2, row(1)::"Mixed" @=@ row(1)::"Mixed", 3 ~~=~~ 3, 'x'::text ~~=~~ 'y'
+  = t|t|t|f
+select 1 #=# 2
+  ERROR 42883 operator does not exist: integer #=# integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+select 1 operator(os.#=#) 2
+  = f
+set search_path = os, public
+select 1 #=# 2
+  = f
+reset search_path
+drop operator #=# (int, int)
+  ERROR 42883 operator does not exist: integer #=# integer
+drop operator if exists #=# (int, int)
+drop operator os.#=# (int, int)
+drop operator if exists @=@ (int[], integer)
+select count(*) from pg_operator where oprname = '@=@'
+  = 1
+drop operator ~~=~~ (anyelement, anyelement)
+alter operator ~=~ (int, int) set (restrict = none)
+alter operator @@@@ (int, int) set (restrict = none)
+  ERROR 42883 operator does not exist: integer @@@@ integer
+create operator @- (function = int4mi, leftarg = int, rightarg = int)
+select 3 @- 1, 3 @- -1
+  = 2|4
+create operator =- (function = int4mi, leftarg = int, rightarg = int)
+  ERROR 42601 syntax error at or near "-"
+create operator => (function = int4mi, leftarg = int, rightarg = int)
+  ERROR 42601 syntax error at or near "=>"
+create operator <> (function = int4mi, leftarg = int, rightarg = text)
+  ERROR 42883 function int4mi(integer, text) does not exist
+create operator != (function = int4eq, leftarg = int, rightarg = int)
+select 1 != 1, 1 <> 1, 1 operator(public.!=) 1, 1 operator(public.<>) 1
+  = f|f|t|t
+drop operator public.<> (int, int)
+create function pl(text, int) returns text language sql immutable as 'select $1 || $2::text'
+create operator + (function = pl, leftarg = text, rightarg = int)
+select 'a'::text + 1, 'a' + 1
+  ERROR 22P02 invalid input syntax for type integer: "a"
+select 1 + 1 + 1
+  = 3
+select '5' + 1
+  = 6
+create operator @# (function = int4um, rightarg = int)
+select @# 5, -@# 5, @# -5, @# 2 * 3, @# 2 ^ 2
+  ERROR 42883 operator does not exist: -@# integer
+      HINT No operator matches the given name and argument type. You might need to add an explicit type cast.
+select 2 + @# 3
+  = -1
+select sum(1) ~=~ 1
+  ERROR 42883 operator does not exist: bigint ~=~ integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+# stored expressions
+create schema ops
+create function eqq(int,int) returns bool language sql immutable as 'select $1 = $2'
+create function addx(int,int) returns int language sql immutable as 'select $1 * 100 + $2'
+create function neg3(int) returns int language sql immutable as 'select -3 * $1'
+create function textplus(text,int) returns text language sql immutable as 'select $1 || ''+'' || $2::text'
+create operator === (leftarg=int, rightarg=int, function=eqq, commutator = ===)
+create operator ops.|+| (leftarg=int, rightarg=int, function=addx)
+create operator |-| (rightarg=int, function=neg3)
+create operator + (leftarg=text, rightarg=int, function=textplus)
+create table t(a int, b int, c text)
+insert into t values (1,1,'x'),(2,3,'y')
+create view v1 as select a, b from t where a === b
+create view v2 as select a operator(ops.|+|) b as s, |-| a as n from t
+create view v3 as select c + a as cp, a + b as ab from t where a === b or b === a + 2
+create view v4 as select a === b as e, |-| a as n from t
+create view v5 as select a from t where a === any (array[1,2])
+create view tight as select a from t where a===b and |-|3<b
+select * from tight
+  = 1
+select pg_get_viewdef('tight'::regclass)
+  =  SELECT a
+     FROM t
+    WHERE ((a === b) AND ((|-| 3) < b));
+select * from v1
+  = 1|1
+select * from v2 order by 1
+  = 101|-3
+  = 203|-6
+select * from v3
+  = x+1|2
+select * from v4 order by 2
+  = f|-6
+  = t|-3
+select * from v5 order by 1
+  = 1
+  = 2
+select pg_get_viewdef('v1'::regclass)
+  =  SELECT a,
+      b
+     FROM t
+    WHERE (a === b);
+select pg_get_viewdef('v2'::regclass)
+  =  SELECT (a OPERATOR(ops.|+|) b) AS s,
+      (|-| a) AS n
+     FROM t;
+select pg_get_viewdef('v3'::regclass)
+  =  SELECT (c + a) AS cp,
+      (a + b) AS ab
+     FROM t
+    WHERE ((a === b) OR (b === (a + 2)));
+select pg_get_viewdef('v4'::regclass)
+  =  SELECT (a === b) AS e,
+      (|-| a) AS n
+     FROM t;
+create materialized view mv as select a === b as e from t
+refresh materialized view mv
+select * from mv order by 1
+  = f
+  = t
+create table ck(a int default |-| 5, b int check (b === 3), constraint two check (a === b or a < 0))
+insert into ck(b) values (3)
+insert into ck values (7,4)
+  ERROR 23514 new row for relation "ck" violates check constraint "ck_b_check"
+      DETAIL Failing row contains (7, 4).
+insert into ck values (7,3)
+  ERROR 23514 new row for relation "ck" violates check constraint "two"
+      DETAIL Failing row contains (7, 3).
+select * from ck
+  = -15|3
+select conname, pg_get_constraintdef(oid) from pg_constraint where conrelid='ck'::regclass order by 1
+  = ck_b_check|CHECK ((b === 3))
+  = two|CHECK (((a === b) OR (a < 0)))
+select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'ck'::regclass
+  = (|-| 5)
+alter table ck add constraint three check (b === a)
+  ERROR 23514 check constraint "three" of relation "ck" is violated by some row
+alter table ck add constraint four check (b === 3)
+alter table ck alter a set default |-| 1
+insert into ck(b) values (3)
+select * from ck
+  = -15|3
+  = -3|3
+create table bad(a int check (a |+| 1))
+  ERROR 42883 operator does not exist: integer |+| integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+create table bad(a int check (a operator(ops.|+|) 1))
+  ERROR 42804 argument of CHECK must be type boolean, not type integer
+create table bad(a int check (a =?= 1))
+  ERROR 42883 operator does not exist: integer =?= integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+create view bad as select a |+| b from t
+  ERROR 42883 operator does not exist: integer |+| integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+create domain dm as int check (value === 5 or value > 10)
+select 5::dm
+  = 5
+select 6::dm
+  ERROR 23514 value for domain dm violates check constraint "dm_check"
+create table dt(d dm)
+insert into dt values (5)
+insert into dt values (6)
+  ERROR 23514 value for domain dm violates check constraint "dm_check"
+select pg_get_constraintdef(oid) from pg_constraint where conname='dm_check'
+  = CHECK (((VALUE === 5) OR (VALUE > 10)))
+create function tf() returns trigger language plpgsql as $$begin raise notice 'fired %', new.a; return new; end$$
+create trigger tr before update on t for each row when (old.a === new.a) execute function tf()
+update t set b = b
+update t set a = a + 10
+select pg_get_triggerdef(oid) from pg_trigger where tgrelid='t'::regclass
+  = CREATE TRIGGER tr BEFORE UPDATE ON public.t FOR EACH ROW WHEN ((old.a === new.a)) EXECUTE FUNCTION tf()
+create policy p on t using (a === b)
+select pg_get_expr(polqual, polrelid) from pg_policy
+  = (a === b)
+set search_path = ''
+select * from public.v1
+select * from public.v3 order by 1
+insert into public.ck(b) values (3)
+insert into public.ck(a,b) values (1, 9)
+  ERROR 23514 new row for relation "ck" violates check constraint "ck_b_check"
+      DETAIL Failing row contains (1, 9).
+select pg_get_viewdef('public.v1'::regclass)
+  =  SELECT a,
+      b
+     FROM public.t
+    WHERE (a OPERATOR(public.===) b);
+select pg_get_viewdef('public.v3'::regclass)
+  =  SELECT (c OPERATOR(public.+) a) AS cp,
+      (a + b) AS ab
+     FROM public.t
+    WHERE ((a OPERATOR(public.===) b) OR (b OPERATOR(public.===) (a + 2)));
+select pg_get_constraintdef(oid) from pg_constraint where conrelid='public.ck'::regclass order by conname
+  = CHECK ((b OPERATOR(public.===) 3))
+  = CHECK ((b OPERATOR(public.===) 3))
+  = CHECK (((a OPERATOR(public.===) b) OR (a < 0)))
+select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'public.ck'::regclass
+  = (OPERATOR(public.|-|) 1)
+select pg_get_triggerdef(oid) from pg_trigger where tgrelid='public.t'::regclass
+  = CREATE TRIGGER tr BEFORE UPDATE ON public.t FOR EACH ROW WHEN ((old.a OPERATOR(public.===) new.a)) EXECUTE FUNCTION public.tf()
+select pg_get_constraintdef(oid) from pg_constraint where conname='dm_check'
+  = CHECK (((VALUE OPERATOR(public.===) 5) OR (VALUE > 10)))
+insert into public.dt values (6)
+  ERROR 23514 value for domain public.dm violates check constraint "dm_check"
+reset search_path
+select a from t order by a using <
+  = 11
+  = 12
+select a from t order by a using >
+  = 12
+  = 11
+select a from t order by a using ===
+  ERROR 42809 operator === is not a valid ordering operator
+      HINT Ordering operators must be "<" or ">" members of btree operator families.
+select a from t order by a using operator(pg_catalog.>)
+  = 12
+  = 11
+select a from t order by a using operator(ops.|+|)
+  ERROR 42809 operator |+| is not a valid ordering operator
+      HINT Ordering operators must be "<" or ">" members of btree operator families.
+select a from t order by a using =
+  ERROR 42809 operator = is not a valid ordering operator
+      HINT Ordering operators must be "<" or ">" members of btree operator families.
+select a from t order by a using =?=
+  ERROR 42883 operator does not exist: integer =?= integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+select a from t order by c using ===
+  ERROR 42883 operator does not exist: text === text
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+create function ilt(int,int) returns bool language sql immutable as 'select $1 > $2'
+create operator <<<< (leftarg=int,rightarg=int,function=ilt)
+select a from t order by a using <<<<
+  ERROR 42809 operator <<<< is not a valid ordering operator
+      HINT Ordering operators must be "<" or ">" members of btree operator families.
+create table g(a int, b bool generated always as (a === 1) stored)
+insert into g values (1)
+select * from g
+  = 1|t
+create index gi on t ((a === b))
+create index gp on t(a) where a === b

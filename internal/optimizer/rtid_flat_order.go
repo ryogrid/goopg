@@ -81,6 +81,7 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 			if id := nodeRTID(n); id != 0 {
 				own = append(own, id)
 			}
+			own = append(own, foreignJoinRTIDs(n)...)
 			// A partitionwise join's Append stands for its two parent
 			// appendrels (apprelids): their RTEs stay in the range table
 			// although no plan node carries them (M0148-0001c3a9).
@@ -201,7 +202,16 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 	}
 	next := int32(len(order) + 1)
 	parentsDone := map[*SetOp]bool{}
+	foreignDone := map[*ForeignScan]bool{}
 	forEachPlanNodeDeep(root, func(n Node) {
+		if fs, ok := n.(*ForeignScan); ok {
+			for _, r := range fs.Rels {
+				if nw, ok := remap[r.RTID]; ok && !foreignDone[r] {
+					r.RTID = nw
+				}
+				foreignDone[r] = true
+			}
+		}
 		if so, ok := n.(*SetOp); ok {
 			for _, par := range so.PartitionwiseParents {
 				if par == nil || par.RTID == 0 || parentsDone[par] {

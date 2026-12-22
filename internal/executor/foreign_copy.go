@@ -19,7 +19,7 @@ func beginForeignCopy(ctx *Context, plan *optimizer.Copy) (*foreignCopy, error) 
 	if plan.Table.ForeignServerName == "" {
 		return nil, nil
 	}
-	t, err := optimizer.NewForeignInsertTarget(ctxPlanCatalog(ctx), plan.Table, nil, false)
+	t, err := optimizer.NewForeignInsertTarget(ctxPlanCatalog(ctx), plan.Table, optimizer.ForeignInsertOptions{})
 	if err != nil {
 		return nil, planErrorAsExec(err)
 	}
@@ -85,4 +85,65 @@ func (c *CopyFromExecutor) copyError(err error) error {
 		return WithErrorContext(err, c.copyContext())
 	}
 	return err
+}
+
+// foreignCopyRoute is for a partitioned target with foreign partitions.
+type foreignCopyRoute struct {
+	*foreignRouter
+	after      *afterTriggerQuery // the triggers wait for the end of the COPY
+	held, size int                // rows and bytes since the last flush
+}
+
+func (c *CopyFromExecutor) beginForeignRoute() {
+	if c.ctx == nil || c.plan.Table.PartitionMethod == "" {
+		return
+	}
+	if r := newForeignRouter(c.ctx, c.plan.Table, "insert", nil, nil); r != nil {
+		r.context, r.hold, r.single = c.copyError, true, r.captures || !copyMayBatch(c.ctx, c.plan.Table, c.cols, c.missing)
+		c.route = &foreignCopyRoute{foreignRouter: r, after: &afterTriggerQuery{}}
+	}
+}
+
+// queued runs f with the queue of the COPY as that of the statement.
+func (r *foreignCopyRoute) queued(f func() error) error {
+	saved := r.ctx.afterTrigQuery
+	r.ctx.afterTrigQuery = r.after
+	defer func() { r.ctx.afterTrigQuery = saved }()
+	return f()
+}
+
+// store reports whether row belongs to a foreign partition, and takes it then.
+func (r *foreignCopyRoute) store(row Row, length int, localTrigger bool) (bool, error) {
+	leaf, err := r.foreignLeafFor(row)
+	if err != nil {
+		return false, err
+	}
+	err = r.queued(func() error {
+		switch {
+		case leaf != nil:
+			if r.held, r.size = r.held+1, r.size+length; r.held > copyMaxBufferedTuples || r.size > copyMaxBufferedBytes {
+				r.held, r.size = 1, length
+				if err := r.flush(); err != nil {
+					return err
+				}
+			}
+			return r.insert(leaf, row, nil)
+		case localTrigger:
+			return r.flush()
+		}
+		return nil
+	})
+	return leaf != nil, err
+}
+
+func (r *foreignCopyRoute) finish() (int64, error) {
+	var n int64
+	err := r.queued(func() error {
+		var err error
+		if n, err = r.foreignRouter.finish(); err != nil {
+			return err
+		}
+		return fireAfterTriggerQuery(r.ctx, r.after)
+	})
+	return n, err
 }

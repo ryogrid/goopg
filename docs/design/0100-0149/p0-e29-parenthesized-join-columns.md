@@ -55,5 +55,16 @@ The synthetic-subquery representation still mishandles these forms (filed):
   - an aliased group with a column list accepts an ambiguous reference that PG
     rejects.
 
+Update 2026-12-22 (postgres_fdw with goopg as the remote server writes every
+join in parentheses): M0150-0063's first item is solved. `NewFromExpr` puts a
+group that is the base of a join into the chain, since parentheses there mean
+nothing, and `groupedJoinBindings` names the tables of a group on the right
+side of a join, in UPDATE's FROM and in DELETE's USING, nested ones too; it
+replaces `positionalGroupedJoinOffsets`. A right-side group is still planned as
+a subquery: conditions are not pushed into it and its joins are not reordered
+with the outer ones. A right-side group with USING or NATURAL inside
+(M0150-0062) remains open. Tests: `TestPort_OuterJoinScope`,
+`TestPort_PostgresFdwRemote`.
+
 PG keeps a JoinExpr in the jointree instead of a subquery; porting that
 representation is the full fix. Recorded in the deferral ledger.

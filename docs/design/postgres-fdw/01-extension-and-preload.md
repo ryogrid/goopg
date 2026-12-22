@@ -216,6 +216,12 @@ which cannot be displayed (0A000 `cannot display a value of type fdw_handler`).
 views, `pg_depend` rows and `pg_dump` of a database holding the extension equal the
 oracle's output (OIDs normalised); state survives restart and ROLLBACK.
 
-`CREATE DATABASE ... TEMPLATE` copies tables, sequences and views in memory but not
-routines, wrappers, servers or extensions (`database_ddl.go:816`). Cloning those is its own task (P13),
-not part of this acceptance.
+### `CREATE DATABASE ... TEMPLATE`
+
+The new database gets the template's routines, operators, wrappers, servers, user mappings, foreign tables and extensions with their members, owners, privileges and comments
+(`catalog/template_copy.go`, `postmaster/database_template_objects.go`). PostgreSQL copies the catalog files and so keeps the OIDs; goopg looks these objects up by OID without naming the database,
+so the copies get new OIDs and references among them are mapped. Rows are written in two steps: foreign-data objects before the tables, since a foreign table's row names its server, and the rest
+after them, since functions may use row types and views get a new OID.
+
+Refused with 0A000: a function or operator over a user-defined type, and an extension with a member of a kind that is not copied. Types, casts, aggregates, operator classes and
+collations of the template are not copied, as before. From the database `postgres` only the schemas are copied; `template1` and every other database work as templates.

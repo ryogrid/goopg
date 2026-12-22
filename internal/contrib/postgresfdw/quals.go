@@ -107,7 +107,7 @@ func (p *relPrivate) mergeClause(n rexpr.Node) *rexpr.OpExpr {
 func (p *relPrivate) hasVar(n rexpr.Node) bool {
 	found := false
 	rexpr.Walk(n, func(c rexpr.Node) bool {
-		if v, ok := c.(*rexpr.Var); ok && v.RTIndex == p.rel.RTIndex {
+		if v, ok := c.(*rexpr.Var); ok && p.rel.scanRel().member(v.RTIndex) {
 			found = true
 		}
 		return !found

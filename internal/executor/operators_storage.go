@@ -426,7 +426,8 @@ func epqXmaxSettled(ctx *Context, xmax storage.TransactionID) (aborted, committe
 	if ctx.TxnMgr == nil {
 		return false, false
 	}
-	if ctx.TxnMgr.HasAbortedXID(xmax) {
+	// A subtransaction may be rolled back in a transaction that commits.
+	if ctx.TxnMgr.HasAbortedXID(xmax) || ctx.TxnMgr.IsAborted(xmax) {
 		return true, false
 	}
 	if ctx.TxnMgr.IsXIDActive(xmax) {
@@ -2717,6 +2718,7 @@ type insertOp struct {
 	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
 	retTID    storage.ItemPointer
 	hasRetTID bool
+	foreignParts
 }
 
 // RowsAffected satisfies executor.RowCounter.
@@ -2754,7 +2756,7 @@ func (o *insertOp) appendInsertRetRow(row Row) {
 	slot := returningSlot(row, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
 	retRow := make(Row, len(o.plan.Returning))
-	for i, expr := range o.plan.Returning {
+	for i, expr := range o.returningOf(o.plan.Table, o.plan.Returning) {
 		v, _ := evalExprSlot(expr, slot, o.ctx)
 		retRow[i] = v
 	}
@@ -2988,6 +2990,14 @@ func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role string) string {
 		return role
 	}
 	return ctx.NonSuperuserRole
+}
+
+// storedForeign takes a row that was routed to foreign table leaf.
+func (o *insertOp) storedForeign(leaf *catalog.Table) func(Row, Datum) error {
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) {
+		o.retTID, o.hasRetTID = tid, has
+		o.appendInsertRetRow(row)
+	})
 }
 
 func (o *insertOp) Open(ctx *Context) error {
@@ -3271,6 +3281,12 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			insertMissing[tgtIdx] = false
 		}
 	}
+	if isPartitioned {
+		o.route = newForeignRouter(o.ctx, o.plan.Table, "insert", o.plan.Returning, o.plan.ViewCheckQual)
+		if o.route != nil {
+			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
+		}
+	}
 	for {
 		srcSlot, err := o.child.Next()
 		if err == EOF {
@@ -3327,6 +3343,26 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			return nil, err
 		}
 
+		if o.route != nil {
+			// Triggers and checks are those of the partition, and a foreign
+			// one has only the former.
+			leaf, err := o.route.foreignLeafFor(row)
+			if err != nil {
+				return nil, err
+			}
+			if leaf != nil {
+				if err := o.route.insert(leaf, row, o.storedForeign(leaf)); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if len(o.plan.Table.Triggers) > 0 {
+				if err := o.route.flush(); err != nil {
+					return nil, err
+				}
+			}
+		}
+
 		// BEFORE INSERT triggers (M0096-0012).
 		if len(o.plan.Table.Triggers) > 0 {
 			newRow, ok, err := fireTriggers(o.ctx, o.plan.Table, "before", "insert", nil, row)
@@ -3337,6 +3373,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				continue // trigger returned NULL — skip this row
 			}
 			row = newRow
+			if err := o.route.localStays(row); err != nil {
+				return nil, err
+			}
 		}
 
 		// Compute generated columns (GENERATED ALWAYS AS … STORED). Must run
@@ -3504,6 +3543,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			if err := maintainUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, ptr); err != nil {
 				return nil, err
 			}
+			o.retFrom = partTable
 			o.appendInsertRetRow(row)
 			o.rowsAffected++
 			continue
@@ -3563,6 +3603,13 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		o.appendInsertRetRow(row)
 		o.rowsAffected++
 	}
+	if o.route != nil {
+		n, err := o.route.finish()
+		if err != nil {
+			return nil, err
+		}
+		o.rowsAffected += n
+	}
 	if len(o.plan.Table.Triggers) > 0 {
 		if err := queueAfterStatementTriggers(o.ctx, o.plan.Table, "insert", nil); err != nil {
 			return nil, err
@@ -3584,6 +3631,10 @@ func (o *insertOp) Next() (TupleSlot, error) {
 func formatRowForDetail(ctx *Context, cols []catalog.Column, row Row) string {
 	parts := make([]string, len(cols))
 	for i := range cols {
+		if cols[i].GeneratedVirtual {
+			parts[i] = "virtual"
+			continue
+		}
 		if i >= len(row) || row[i].IsNull() {
 			parts[i] = "null"
 			continue
@@ -3687,11 +3738,17 @@ func partitionColOrderMatches(parentCols, childCols []catalog.Column) bool {
 // based on the parent's partition key. Returns nil if no partition matches.
 // M0096-0007.
 func routeToPartition(parent *catalog.Table, row Row, im *catalog.InMemory, ctx *Context) (*catalog.Table, error) {
-	leaf, err := routeToPartitionDepth(parent, row, im, ctx, 0)
+	leaf, err := routeToAnyPartition(parent, row, im, ctx)
 	if err != nil || leaf == nil || leaf.ForeignServerName == "" {
 		return leaf, err
 	}
 	return nil, refuseForeignTarget(ctx, optimizer.ForeignInsertRefused, leaf)
+}
+
+// routeToAnyPartition is routeToPartition for callers that can insert into
+// foreign partitions.
+func routeToAnyPartition(parent *catalog.Table, row Row, im *catalog.InMemory, ctx *Context) (*catalog.Table, error) {
+	return routeToPartitionDepth(parent, row, im, ctx, 0)
 }
 
 // partitionKeyExprValue computes a partition key expression's value for row,
@@ -5322,6 +5379,7 @@ type updateOp struct {
 	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
 	retTID    storage.ItemPointer
 	hasRetTID bool
+	foreignParts
 }
 
 // RowsAffected satisfies executor.RowCounter.
@@ -5421,11 +5479,19 @@ func (o *updateOp) appendUpdateRetRowWithFrom(newRow Row, fromPortion Row) {
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
 	retRow := make(Row, len(o.plan.Returning))
-	for i, expr := range o.plan.Returning {
+	for i, expr := range o.returningOf(o.plan.Table, o.plan.Returning) {
 		v, _ := evalExprSlot(expr, slot, o.ctx)
 		retRow[i] = v
 	}
 	o.retRows = append(o.retRows, retRow)
+}
+
+// storedForeign takes a row that was moved to foreign table leaf.
+func (o *updateOp) storedForeign(leaf *catalog.Table, fromPortion Row) func(Row, Datum) error {
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) {
+		o.retTID, o.hasRetTID = tid, has
+		o.appendUpdateRetRowWithFrom(row, fromPortion)
+	})
 }
 
 func (o *updateOp) Open(ctx *Context) error {
@@ -5439,8 +5505,10 @@ func (o *updateOp) Open(ctx *Context) error {
 	if !dmlPrivilegePermitted(ctx, o.plan.Table, "UPDATE") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
-	if err := refuseForeignTarget(ctx, optimizer.ForeignUpdateRefused, o.plan.Table); err != nil {
-		return err
+	if o.plan.Tree == nil {
+		if err := refuseForeignTarget(ctx, optimizer.ForeignUpdateRefused, o.plan.Table); err != nil {
+			return err
+		}
 	}
 	if err := checkCmdReplicaIdentity(ctx, o.plan.Table, true); err != nil {
 		return err
@@ -5458,7 +5526,7 @@ func (o *updateOp) Open(ctx *Context) error {
 		}
 		return err
 	}
-	return nil
+	return o.tree.open(ctx)
 }
 
 func (o *updateOp) Close() error {
@@ -5466,7 +5534,7 @@ func (o *updateOp) Close() error {
 	// goopg has no HOT update) for the current transaction. Gated by track_counts.
 	// M0118-0009 (`stats`, rung 7; design 0118-0131).
 	recordRelUpdate(o.ctx, tableOIDFromCatalog(o.plan.Table), o.rowsAffected)
-	return nil
+	return o.tree.close()
 }
 
 // nextVirtualPgDatabase implements `UPDATE pg_database SET ... WHERE ...`
@@ -6384,6 +6452,10 @@ func (o *updateOp) next() (TupleSlot, error) {
 		}
 	}
 
+	updateScanTables = o.tree.locals(updateScanTables)
+	if err := o.begin(o.ctx, o.plan); err != nil {
+		return nil, err
+	}
 	if err := refuseForeignTarget(o.ctx, optimizer.ForeignUpdateRefused, updateScanTables...); err != nil {
 		return nil, err
 	}
@@ -6408,7 +6480,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 	// every predicate shape, so falling through is correct, not a workaround;
 	// teaching updateViaIndex to drive a range/composite probe is the
 	// performance follow-up recorded in the deferral ledger.
-	if o.idxScan != nil && o.idxScan.Key != nil && len(updateScanTables) == 1 {
+	if o.idxScan != nil && o.idxScan.Key != nil && len(updateScanTables) == 1 && o.plan.Tree == nil {
 		return o.updateViaIndex(rel, cols)
 	}
 
@@ -6802,6 +6874,9 @@ func (o *updateOp) next() (TupleSlot, error) {
 	}
 	fksToRecheckSeq := o.childFKsToRecheck()
 	for _, pu := range pending {
+		if err := o.reach(pu.scanTbl, &o.retRows); err != nil {
+			return nil, err
+		}
 		// Honour a row lock propagated forward onto this live version by
 		// heap_lock_updated_tuple before writing: wait for every still-active
 		// conflicting foreign holder. A lock-only xmax does not relocate the
@@ -6849,7 +6924,19 @@ func (o *updateOp) next() (TupleSlot, error) {
 		// follow-up — UPDATE previously enforced none of these). Checked here
 		// — rather than only in the "!used" non-HOT branch further down — so
 		// a HOT update (which never reaches that branch) cannot bypass it.
-		{
+		toForeign := false
+		if o.route != nil {
+			routeRow := pu.newRow
+			if pu.childColMap != nil {
+				routeRow = remapChildRowToParent(pu.newRow, pu.childColMap)
+			}
+			dest, err := o.destination(routeRow)
+			if err != nil {
+				return nil, err
+			}
+			toForeign = dest != nil
+		}
+		if !toForeign {
 			chkTblSeq := pu.scanTbl
 			if chkTblSeq == nil {
 				chkTblSeq = tbl
@@ -6871,6 +6958,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 			}
 		}
 		epqSkipSeq := false
+		movedAway := false
 		if !used {
 			// EvalPlanQual retry loop (M0098-0004).
 			epqDoUpdateSeq := false // abort-confirmed bypass flag
@@ -7068,7 +7156,8 @@ func (o *updateOp) next() (TupleSlot, error) {
 				// the moved-partition sentinel on the old slot.
 				targetWriteRel := puRel
 				targetWriteCols := puCols
-				var destPart *catalog.Table
+				var destPart, foreignDest *catalog.Table
+				var foreignRow Row
 				isCrossPartitionMove := false
 				if imW, ok := o.ctx.Catalog.(*catalog.InMemory); ok && len(tbl.PartitionKey) > 0 {
 					// Route on the parent-ordered row; a moved row is
@@ -7080,8 +7169,16 @@ func (o *updateOp) next() (TupleSlot, error) {
 						routeRow = remapChildRowToParent(pu.newRow, pu.childColMap)
 					}
 					var routeErr error
-					destPart, routeErr = routeToPartition(tbl, routeRow, imW, o.ctx)
+					destPart, routeErr = routeToAnyPartition(tbl, routeRow, imW, o.ctx)
+					if destPart != nil && destPart.ForeignServerName != "" {
+						if routeErr = o.tree.checkRoute(destPart); routeErr == nil {
+							foreignDest, foreignRow = destPart, routeRow
+							destPart, isCrossPartitionMove = nil, true
+						}
+					}
 					if routeErr != nil {
+						s.Unlock()
+						o.ctx.Pool.Unpin(s)
 						return nil, routeErr
 					}
 					if destPart != nil {
@@ -7146,6 +7243,13 @@ func (o *updateOp) next() (TupleSlot, error) {
 				if derr != nil {
 					return nil, derr
 				}
+				if foreignDest != nil {
+					if err := o.route.insert(foreignDest, foreignRow, o.storedForeign(foreignDest, nil)); err != nil {
+						return nil, err
+					}
+					movedAway = true
+					break
+				}
 				// Check unique constraints on the new row AFTER stamping xmax on the
 				// old tuple (so isLiveForUniqueCheck treats the old version as dead).
 				// Skip indexes whose key columns are unchanged: a no-key-change UPDATE
@@ -7209,6 +7313,14 @@ func (o *updateOp) next() (TupleSlot, error) {
 			if serr := ssiRecordTupleWrite(o.ctx, puRel, pu.blk, pu.slot); serr != nil {
 				return nil, serr
 			}
+			if movedAway {
+				// The router counts the row, if a trigger did not drop it, and
+				// has it for RETURNING.
+				if err := queueAfterRowTriggers(o.ctx, pu.scanTbl, "delete", pu.oldRow, nil, nil); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			// AFTER UPDATE triggers (M0097-0140), queued to the end of the query
 			// (M0146-0076).
 			scanTblForAfterTrig := pu.scanTbl
@@ -7231,6 +7343,11 @@ func (o *updateOp) next() (TupleSlot, error) {
 			o.rowsAffected++
 		}
 	}
+	n, err := o.end(&o.retRows)
+	if err != nil {
+		return nil, err
+	}
+	o.rowsAffected += n
 	// M0100-0005: yield first RETURNING row inline.
 	if o.retIdx < len(o.retRows) {
 		row := o.retRows[o.retIdx]
@@ -7257,6 +7374,7 @@ type deleteOp struct {
 	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
 	retTID    storage.ItemPointer
 	hasRetTID bool
+	foreignParts
 }
 
 // RowsAffected satisfies executor.RowCounter.
@@ -7390,7 +7508,7 @@ func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) {
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
 	retRow := make(Row, len(o.plan.Returning))
-	for i, expr := range o.plan.Returning {
+	for i, expr := range o.returningOf(o.plan.Table, o.plan.Returning) {
 		v, _ := evalExprSlot(expr, slot, o.ctx)
 		retRow[i] = v
 	}
@@ -7408,8 +7526,10 @@ func (o *deleteOp) Open(ctx *Context) error {
 	if !dmlPrivilegePermitted(ctx, o.plan.Table, "DELETE") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
-	if err := refuseForeignTarget(ctx, optimizer.ForeignDeleteRefused, o.plan.Table); err != nil {
-		return err
+	if o.plan.Tree == nil {
+		if err := refuseForeignTarget(ctx, optimizer.ForeignDeleteRefused, o.plan.Table); err != nil {
+			return err
+		}
 	}
 	if err := checkCmdReplicaIdentity(ctx, o.plan.Table, false); err != nil {
 		return err
@@ -7427,7 +7547,7 @@ func (o *deleteOp) Open(ctx *Context) error {
 		}
 		return err
 	}
-	return nil
+	return o.tree.open(ctx)
 }
 
 func (o *deleteOp) Close() error {
@@ -7435,7 +7555,7 @@ func (o *deleteOp) Close() error {
 	// and produces a dead one) for the current transaction. Gated by track_counts.
 	// M0118-0009 (`stats`, rung 7; design 0118-0131).
 	recordRelDelete(o.ctx, tableOIDFromCatalog(o.plan.Table), o.rowsAffected)
-	return nil
+	return o.tree.close()
 }
 
 // Next fires the statement-level triggers around the operator's single
@@ -7537,7 +7657,11 @@ func (o *deleteOp) next() (TupleSlot, error) {
 			}
 		}
 	}
+	scanTables = o.tree.locals(scanTables)
 	if err := refuseForeignTarget(o.ctx, optimizer.ForeignDeleteRefused, scanTables...); err != nil {
+		return nil, err
+	}
+	if err := o.tree.read(); err != nil {
 		return nil, err
 	}
 	for _, scanTbl := range scanTables {
@@ -7701,6 +7825,9 @@ func (o *deleteOp) next() (TupleSlot, error) {
 	}
 	victims = filtered
 	for _, v := range victims {
+		if err := o.reach(v.scanTbl, &o.retRows); err != nil {
+			return nil, err
+		}
 		victimRel := v.rel
 		if victimRel == (storage.RelFileNode{}) {
 			victimRel = rel // fallback to parent rel
@@ -7878,6 +8005,11 @@ func (o *deleteOp) next() (TupleSlot, error) {
 			o.rowsAffected++
 		}
 	}
+	n, err := o.end(&o.retRows)
+	if err != nil {
+		return nil, err
+	}
+	o.rowsAffected += n
 	// M0100-0005: yield first RETURNING row inline.
 	if o.retIdx < len(o.retRows) {
 		row := o.retRows[o.retIdx]
@@ -7955,6 +8087,12 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		retNewRow   Row // parent-aligned new row for RETURNING (nil = use newRow); M0097-0078
 		oldRow      Row
 		fromPortion Row // joined FROM-table columns for RETURNING; nil when RETURNING absent
+		srcTbl      *catalog.Table
+		colMap      []int // parent→source column mapping, nil if the orders agree
+		foreignRow  Row   // the row in the parent's order, if tbl is a foreign table
+	}
+	if err := o.begin(o.ctx, o.plan); err != nil {
+		return nil, err
 	}
 	var pending []pendingUpdate
 	tgtColCount := len(tgtCols)
@@ -7981,22 +8119,22 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		// Partition children: same column ordinals as parent, possibly overridden
 		// GeneratedExpr. Recurses through sub-partitioned intermediate nodes to
 		// leaf partitions. M0134-0005aq.
-		for _, pc := range collectDMLPartitionLeaves(imFrom, o.plan.Table.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(o.plan.Table.DBOid)) {
+		for _, pc := range o.tree.locals(collectDMLPartitionLeaves(imFrom, o.plan.Table.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(o.plan.Table.DBOid))) {
 			if err := refuseForeignTarget(o.ctx, optimizer.ForeignUpdateRefused, pc); err != nil {
 				return nil, err
 			}
 			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(pc), lmgr.RowExclusiveLock); err != nil {
 				return nil, err
 			}
-			fromScanTargets = append(fromScanTargets, fromScanTarget{
-				rel:  o.ctx.Catalog.RelFileNode(pc),
-				cols: pc.Columns,
-				tbl:  pc,
-			})
+			fst := fromScanTarget{rel: o.ctx.Catalog.RelFileNode(pc), cols: pc.Columns, tbl: pc}
+			if !partitionColOrderMatches(tgtCols, pc.Columns) {
+				fst.colMap = buildInheritColMap(tgtCols, pc.Columns)
+			}
+			fromScanTargets = append(fromScanTargets, fst)
 		}
 		// Inheritance children: require column remapping. Drop other-session
 		// temp children (RELATION_IS_OTHER_TEMP). Design 0118-0036.
-		for _, ic := range catalog.AccessibleInheritanceChildren(imFrom.InheritanceChildren(o.plan.Table.OID, catalog.NamespaceDBOid(o.plan.Table.DBOid)), sessionTempOwner(o.ctx)) {
+		for _, ic := range o.tree.locals(catalog.AccessibleInheritanceChildren(imFrom.InheritanceChildren(o.plan.Table.OID, catalog.NamespaceDBOid(o.plan.Table.DBOid)), sessionTempOwner(o.ctx))) {
 			if err := refuseForeignTarget(o.ctx, optimizer.ForeignUpdateRefused, ic); err != nil {
 				return nil, err
 			}
@@ -8012,6 +8150,9 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		}
 	}
 
+	if o.plan.Table.ForeignServerName != "" {
+		fromScanTargets = fromScanTargets[1:] // the tree has it as a member
+	}
 	for _, fst := range fromScanTargets {
 		fst := fst // capture
 		if err := scanMatching(o.ctx, fst.rel, 0, fst.cols, nil, func(blk storage.BlockNumber, slot uint16, rawRow Row) error {
@@ -8066,12 +8207,13 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 					writeRel := fst.rel
 					writeCols := fst.cols
 					writeTbl := fst.tbl
+					var foreignRow Row
 					if fst.tbl != nil && fst.tbl.PartitionParentOID != 0 {
 						// fst is a partition child; check if the new row still routes here.
 						if im2, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-							parentTbl, parentOK := im2.LookupTableByOID(fst.tbl.PartitionParentOID)
+							parentTbl, parentOK := o.routingRoot(im2, fst.tbl)
 							if parentOK {
-								destPart, routeErr := routeToPartition(parentTbl, parentNewRow, im2, o.ctx)
+								destPart, routeErr := routeToAnyPartition(parentTbl, parentNewRow, im2, o.ctx)
 								if routeErr != nil {
 									return routeErr
 								}
@@ -8079,8 +8221,14 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 									writeRel = o.ctx.Catalog.RelFileNode(destPart)
 									writeCols = destPart.Columns
 									writeTbl = destPart
-									actualNewRow = parentNewRow // destination uses parent ordinals
+									actualNewRow = remapRowForPartition(tgtCols, destPart.Columns, parentNewRow)
 									retNewRow = parentNewRow
+									if destPart.ForeignServerName != "" {
+										if err := o.tree.checkRoute(destPart); err != nil {
+											return err
+										}
+										foreignRow = parentNewRow
+									}
 								}
 							}
 						}
@@ -8107,6 +8255,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 						blk: blk, slot: slot,
 						newRow: actualNewRow, retNewRow: retNewRow,
 						oldRow: cloneRow(rawRow), fromPortion: fromPortion,
+						srcTbl: fst.tbl, colMap: fst.colMap, foreignRow: foreignRow,
 					})
 					return nil
 				}
@@ -8162,6 +8311,9 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 			continue // already updated by an earlier FROM match
 		}
 		seen[key] = true
+		if err := o.reach(pu.srcTbl, &o.retRows); err != nil {
+			return nil, err
+		}
 
 		// Honour a row lock propagated forward onto this live version by
 		// heap_lock_updated_tuple before writing: wait for every still-active
@@ -8183,6 +8335,9 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 				continue
 			}
 			pu.newRow = retRow
+			if pu.foreignRow != nil {
+				pu.foreignRow = remapRowForPartition(puCols, tgtCols, retRow)
+			}
 		}
 		// RI_FKey_check: the new FK key value must reference an existing parent
 		// row. M0118-0008 (detach-partition-concurrently-4).
@@ -8196,7 +8351,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		// — so a HOT update (which never reaches that branch) cannot bypass
 		// it. puCols/pu.tbl already describe the destination (partition-
 		// routed) relation's own column layout.
-		{
+		if pu.foreignRow == nil {
 			chkTblFrom := pu.tbl
 			if chkTblFrom == nil {
 				chkTblFrom = o.plan.Table
@@ -8281,7 +8436,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 						Message: "deadlock detected"}
 				}
 				// Re-check: follow HOT chain for the latest version in the source relation.
-				newSlot, epqRow, hotFound, _ := epqFollowHOT(o.ctx, puSrcRel, pu.blk, pu.slot, puCols, nil, &origSnap)
+				newSlot, epqRow, hotFound, _ := epqFollowHOT(o.ctx, puSrcRel, pu.blk, pu.slot, pu.srcTbl.Columns, nil, &origSnap)
 				epqBlk := pu.blk
 				if !hotFound {
 					// HOT chain failed. Check for moved-partition sentinel before
@@ -8290,7 +8445,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 						return nil, &ExecError{Code: "55000", Pos: o.plan.Pos(),
 							Message: "tuple to be locked was already moved to another partition due to concurrent update"}
 					}
-					cBlk, cSlot, cRow, cFound := epqFollowChain(o.ctx, puSrcRel, pu.blk, pu.slot, puCols, nil, &origSnap)
+					cBlk, cSlot, cRow, cFound := epqFollowChain(o.ctx, puSrcRel, pu.blk, pu.slot, pu.srcTbl.Columns, nil, &origSnap)
 					if !cFound {
 						continue // row deleted or chain exhausted
 					}
@@ -8320,6 +8475,10 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 					o.ctx.Pool.Unpin(tms)
 				}
 				// Re-evaluate predicate against the new row + FROM portion.
+				srcRow := epqRow
+				if pu.colMap != nil {
+					epqRow = remapChildRowToParent(epqRow, pu.colMap)
+				}
 				epqCombined := append(append(Row(nil), epqRow...), pu.fromPortion...)
 				if o.plan.FromPred != nil {
 					v, _ := evalExpr(o.plan.FromPred, epqCombined, o.ctx)
@@ -8345,26 +8504,37 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 				}
 				// Re-route to partition if partition key changed. M0100-0010.
 				epqWriteRel := puSrcRel
-				epqWriteCols := puCols
-				if pu.tbl != nil && pu.tbl.PartitionParentOID != 0 {
+				epqWriteCols := pu.srcTbl.Columns
+				pu.newRow = parentNewRow
+				if pu.colMap != nil {
+					pu.newRow = remapParentRowToChild(parentNewRow, srcRow, tgtCols, epqWriteCols)
+				}
+				pu.foreignRow = nil
+				if pu.srcTbl.PartitionParentOID != 0 {
 					if im2, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-						parentTbl, parentOK := im2.LookupTableByOID(pu.tbl.PartitionParentOID)
+						parentTbl, parentOK := o.routingRoot(im2, pu.srcTbl)
 						if parentOK {
-							destPart, routeErr := routeToPartition(parentTbl, parentNewRow, im2, o.ctx)
+							destPart, routeErr := routeToAnyPartition(parentTbl, parentNewRow, im2, o.ctx)
 							if routeErr != nil {
 								return nil, routeErr
 							}
-							if destPart != nil && destPart.OID != pu.tbl.OID {
+							if destPart != nil && destPart.OID != pu.srcTbl.OID {
 								epqWriteRel = o.ctx.Catalog.RelFileNode(destPart)
 								epqWriteCols = destPart.Columns
+								pu.newRow = remapRowForPartition(tgtCols, epqWriteCols, parentNewRow)
+								if destPart.ForeignServerName != "" {
+									if err := o.tree.checkRoute(destPart); err != nil {
+										return nil, err
+									}
+									pu.tbl, pu.foreignRow = destPart, parentNewRow
+								}
 							}
 						}
 					}
 				}
-				_ = computeGeneratedColumns(epqWriteCols, parentNewRow)
-				pu.newRow = parentNewRow
-				pu.retNewRow = nil // EPQ recomputed parentNewRow into pu.newRow; clear stale retNewRow so RETURNING uses pu.newRow
-				pu.oldRow = cloneRow(epqRow)
+				_ = computeGeneratedColumns(epqWriteCols, pu.newRow)
+				pu.retNewRow = parentNewRow
+				pu.oldRow = cloneRow(srcRow)
 				pu.blk = epqBlk
 				pu.slot = newSlot
 				puRel = epqWriteRel
@@ -8428,6 +8598,19 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 			if derr != nil {
 				return nil, derr
 			}
+			if pu.foreignRow != nil {
+				// The router counts the row and has it for RETURNING.
+				if serr := ssiRecordTupleWrite(o.ctx, puSrcRel, pu.blk, pu.slot); serr != nil {
+					return nil, serr
+				}
+				if err := o.route.insert(pu.tbl, pu.foreignRow, o.storedForeign(pu.tbl, pu.fromPortion)); err != nil {
+					return nil, err
+				}
+				if err := queueAfterRowTriggers(o.ctx, pu.srcTbl, "delete", pu.oldRow, nil, nil); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			// For cross-partition move: also need to handle stampOldCtid from srcRel to new location.
 			isCrossPartMove := puSrcRel != puRel
 			// Unique constraints, after the old version is stamped deleted, as the
@@ -8474,6 +8657,11 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		}
 		o.appendUpdateRetRowWithFrom(retForRet, pu.fromPortion)
 	}
+	n, err := o.end(&o.retRows)
+	if err != nil {
+		return nil, err
+	}
+	o.rowsAffected += n
 
 	o.done = true
 	if o.retIdx < len(o.retRows) {
@@ -8482,6 +8670,15 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		return SlotFromRow(o.plan.ReturningSchema, row), nil
 	}
 	return nil, EOF
+}
+
+// routingRoot is the partitioned table that a changed row of leaf is routed
+// from. Its columns are in the order of the target's.
+func (o *updateOp) routingRoot(im *catalog.InMemory, leaf *catalog.Table) (*catalog.Table, bool) {
+	if o.plan.Table.PartitionMethod != "" {
+		return o.plan.Table, true
+	}
+	return im.LookupTableByOID(leaf.PartitionParentOID)
 }
 
 // deleteWithUsing implements DELETE … USING by collecting all USING-table
@@ -8524,6 +8721,7 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 		retOldRow    Row // parent-aligned row for RETURNING (nil = use oldRow); M0097-0078
 		usingPortion Row              // joined USING-table columns for RETURNING; nil when RETURNING absent
 			cols         []catalog.Column // source relation columns for EPQ chain-following (M0129-S2)
+			tbl          *catalog.Table
 		}
 	var victims []victim
 	seen := make(map[rowDedupKey]bool)
@@ -8533,8 +8731,9 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 		rel    storage.RelFileNode
 		cols   []catalog.Column
 		colMap []int // nil = parent; set for inheritance children
+		tbl    *catalog.Table
 	}
-	usingScanTargets := []usingScanTarget{{rel: rel, cols: tgtCols}}
+	usingScanTargets := []usingScanTarget{{rel: rel, cols: tgtCols, tbl: tbl}}
 	// DELETE FROM ONLY … USING skips inheritance children entirely — see
 	// updateOp.Next's identical gate. M0134-0005ao.
 	if imDel, ok := o.ctx.Catalog.(*catalog.InMemory); ok && !o.plan.Only {
@@ -8542,20 +8741,21 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 		// Mirrors updateOp.updateWithFrom's partition loop and deleteOp.Next's
 		// partition-leaf collection. Recurses through sub-partitioned
 		// intermediate nodes to leaf partitions. M0134-0005ap, M0134-0005aq.
-		for _, pc := range collectDMLPartitionLeaves(imDel, tbl.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(tbl.DBOid)) {
+		for _, pc := range o.tree.locals(collectDMLPartitionLeaves(imDel, tbl.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(tbl.DBOid))) {
 			if err := refuseForeignTarget(o.ctx, optimizer.ForeignDeleteRefused, pc); err != nil {
 				return nil, err
 			}
 			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(pc), lmgr.RowExclusiveLock); err != nil {
 				return nil, err
 			}
-			usingScanTargets = append(usingScanTargets, usingScanTarget{
-				rel:  o.ctx.Catalog.RelFileNode(pc),
-				cols: pc.Columns,
-			})
+			ust := usingScanTarget{rel: o.ctx.Catalog.RelFileNode(pc), cols: pc.Columns, tbl: pc}
+			if !partitionColOrderMatches(tgtCols, pc.Columns) {
+				ust.colMap = buildInheritColMap(tgtCols, pc.Columns)
+			}
+			usingScanTargets = append(usingScanTargets, ust)
 		}
 		// Drop other-session temp inheritance children. Design 0118-0036.
-		for _, ic := range catalog.AccessibleInheritanceChildren(imDel.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx)) {
+		for _, ic := range o.tree.locals(catalog.AccessibleInheritanceChildren(imDel.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx))) {
 			if err := refuseForeignTarget(o.ctx, optimizer.ForeignDeleteRefused, ic); err != nil {
 				return nil, err
 			}
@@ -8566,10 +8766,17 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 				rel:    o.ctx.Catalog.RelFileNode(ic),
 				cols:   ic.Columns,
 				colMap: buildInheritColMap(tgtCols, ic.Columns),
+				tbl:    ic,
 			})
 		}
 	}
 
+	if tbl.ForeignServerName != "" {
+		usingScanTargets = usingScanTargets[1:] // the tree has it as a member
+	}
+	if err := o.tree.read(); err != nil {
+		return nil, err
+	}
 	for _, ust := range usingScanTargets {
 		ust := ust // capture
 		if err := scanMatching(o.ctx, ust.rel, 0, ust.cols, nil, func(blk storage.BlockNumber, slot uint16, rawRow Row) error {
@@ -8614,7 +8821,7 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 						rel: ust.rel, blk: blk, slot: slot,
 						oldRow: cloneRow(rawRow), retOldRow: retOldRow,
 						usingPortion: usingPortion,
-						cols: ust.cols,
+						cols: ust.cols, tbl: ust.tbl,
 					})
 					seen[key] = true
 					return nil
@@ -8638,6 +8845,9 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 
 	// Step 3: apply pending deletes. Uses v.rel for child tables. M0097-0076, M0097-0078.
 	for _, v := range victims {
+		if err := o.reach(v.tbl, &o.retRows); err != nil {
+			return nil, err
+		}
 		vRel := v.rel
 		if vRel == (storage.RelFileNode{}) {
 			vRel = rel
@@ -8840,6 +9050,11 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 		o.appendDeleteRetRowWithUsing(delRetRow, v.usingPortion)
 		o.rowsAffected++
 	}
+	n, err := o.end(&o.retRows)
+	if err != nil {
+		return nil, err
+	}
+	o.rowsAffected += n
 
 	// Yield first RETURNING row inline.
 	if o.retIdx < len(o.retRows) {

@@ -288,6 +288,9 @@ func scanIdentityOf(n Node) *scanIdentity {
 			privilegeCheckRoleSet: s.PrivilegeCheckRoleSet,
 		}
 	case *ForeignScan:
+		if s.Rels != nil {
+			return nil // a planned join of another problem
+		}
 		// Admits the leaf to the search and names it there. The scan itself
 		// is rebuilt by createForeignScanPlan.
 		return &scanIdentity{

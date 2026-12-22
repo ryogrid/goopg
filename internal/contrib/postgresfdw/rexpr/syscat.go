@@ -487,10 +487,9 @@ func (c *Catalog) userOper(u *catalog.UserOperator) *OperInfo {
 	o := &OperInfo{OID: u.OID, Name: u.Name, Schema: c.schemaName(u.NamespaceOID), Kind: 'b', Commutator: u.CommutatorOID, Negator: u.NegatorOID, Code: u.FuncOID}
 	if u.LeftType == "" {
 		o.Kind = 'l'
-	} else if o.Left = c.typeByGoopgName(catalog.Type{Name: u.LeftType}); o.Left == 0 {
-		return nil
 	}
-	if o.Right = c.typeByGoopgName(catalog.Type{Name: u.RightType}); o.Right == 0 {
+	o.Left, o.Right = u.OperandOIDs()
+	if o.Left == 0 && o.Kind == 'b' || o.Right == 0 {
 		return nil
 	}
 	p := c.Proc(o.Code)
@@ -675,7 +674,7 @@ func (c *Catalog) userRoutines(name string) []*catalog.Routine {
 		return nil
 	}
 	var out []*catalog.Routine
-	for _, r := range rs.LookupByName(parser.ObjectName{Name: name}) {
+	for _, r := range rs.InDB(c.db).LookupByName(parser.ObjectName{Name: name}) {
 		if r.Name == name && !r.IsProcedure {
 			out = append(out, r)
 		}
@@ -718,4 +717,13 @@ func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
 		}
 	}
 	return nil
+}
+
+// TypeOID is the OID of a goopg type, 0 when it is not certain which type the
+// name means.
+func (c *Catalog) TypeOID(t catalog.Type) uint32 { return c.typeByGoopgName(t) }
+
+// IsDomain reports whether oid is a domain, and its base type.
+func (c *Catalog) IsDomain(oid uint32) (base uint32, ok bool) {
+	return c.getBaseType(oid), c.typType(oid) == 'd'
 }

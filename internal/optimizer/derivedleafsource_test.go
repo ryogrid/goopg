@@ -29,22 +29,20 @@ func TestDerivedLeafVariableFreeJoinAliasPlans(t *testing.T) {
 	}
 }
 
-func TestProjectWithUnknownSources(t *testing.T) {
+func TestProjectWithSchema(t *testing.T) {
 	p := &Project{schema: Schema{{Name: "f1", SourceTableIdx: 1}, {Name: "x"}}}
-	got, ok := projectWithUnknownSources(p).(*Project)
+	got, ok := projectWithSchema(p, Schema{{Name: "c1"}, {Name: "x"}}).(*Project)
 	if !ok || got == p {
-		t.Fatal("a Project publishing inner ids must be copied, not mutated")
+		t.Fatal("a Project publishing other names or inner ids must be copied, not mutated")
 	}
-	for _, c := range got.Output() {
-		if c.SourceTableIdx != 0 {
-			t.Fatalf("column %s still carries inner id %d", c.Name, c.SourceTableIdx)
-		}
+	if out := got.Output(); out[0].Name != "c1" || out[0].SourceTableIdx != 0 || out[1].Name != "x" {
+		t.Fatalf("published columns = %+v", out)
 	}
-	if p.schema[0].SourceTableIdx != 1 {
+	if p.schema[0].SourceTableIdx != 1 || p.schema[0].Name != "f1" {
 		t.Fatal("the original (possibly shared) root was mutated")
 	}
 	clean := &Project{schema: Schema{{Name: "x"}}}
-	if projectWithUnknownSources(clean) != Node(clean) {
-		t.Fatal("a root with no inner ids needs no copy")
+	if projectWithSchema(clean, clean.schema) != Node(clean) {
+		t.Fatal("a root which already publishes the schema needs no copy")
 	}
 }

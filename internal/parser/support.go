@@ -604,44 +604,13 @@ func buildSimilarTo(l yyLexer, left, pattern, escape Expr, pos int, negate bool)
 
 // binOp maps an operator spelling to its OpCode; unknown spellings raise a hard error.
 func binOp(l yyLexer, s string) OpCode {
-	if op := ParseBinaryOp(s); op != OpUnknown {
+	if op := ParseBinaryOp(strings.TrimPrefix(s, "pg_catalog.")); op != OpUnknown {
 		return op
 	}
 	if ls, ok := l.(*lexerState); ok && ls.err == nil {
 		ls.err = &SyntaxError{Message: fmt.Sprintf("unsupported operator %q", s), Raw: true, Pos: ls.lastConsumedPos()}
 	}
 	return OpUnknown
-}
-
-// qualOpName returns the operator spelling of an OPERATOR(...) name. goopg's
-// AST has no schema-qualified operator node — every operator is an OpCode —
-// so the qualifier is dropped and only the spelling survives. Upstream
-// resolves the name in the named schema (oper() via LookupOperName,
-// postgres/src/backend/parser/parse_oper.c:99), which goopg cannot do because
-// it has no user-defined operators; see the deferral ledger row for
-// M0134-0158.
-func qualOpName(q qname) string {
-	if len(q.parts) == 0 {
-		return ""
-	}
-	return q.parts[len(q.parts)-1]
-}
-
-// qualPrefixExpr builds gram.y's `qual_Op a_expr %prec Op` (gram.y:15011) for
-// the OPERATOR(...) spelling. '-' and '+' have their own char-terminal
-// alternatives on the bare-Op path, so they can only reach a prefix position
-// through OPERATOR(...); route them to the same constructors those rules use
-// so `OPERATOR(pg_catalog.-) 1` folds to the same IntegerConst{-1} that `-1`
-// does (§12.5's doNegate note). Everything else goes through prefixOp, which
-// keeps the narrow {~} prefix set the bare-Op rule pins.
-func qualPrefixExpr(l yyLexer, q qname, operand Expr) Expr {
-	switch qualOpName(q) {
-	case "-":
-		return foldNegate(q.pos, operand)
-	case "+":
-		return NewUnaryOp(q.pos, OpUnaryPos, operand)
-	}
-	return NewUnaryOp(q.pos, prefixOp(l, qualOpName(q)), operand)
 }
 
 // whens is a CaseWhen list carrier (union field).
@@ -1692,21 +1661,6 @@ type tableNotNull struct {
 	name      string
 	col       string
 	noInherit bool
-}
-
-// prefixOp maps a prefix operator token to its OpCode. Legacy's prefix set is
-// exactly {-, +, NOT, ~} (internal/parser/select.go:3005-3031); '-', '+' and
-// NOT reach the grammar as their own terminals, so '~' is the only spelling
-// that arrives here. Anything else is rejected rather than silently accepted:
-// widening past legacy is a behaviour change, not a port.
-func prefixOp(l yyLexer, s string) OpCode {
-	if s == "~" {
-		return OpBitNot
-	}
-	if ls, ok := l.(*lexerState); ok && ls.err == nil {
-		ls.err = &SyntaxError{Message: fmt.Sprintf("operator does not exist: %s", s), Raw: true, Pos: ls.lastConsumedPos()}
-	}
-	return OpUnknown
 }
 
 // partKey is one entry of a PARTITION BY key list.

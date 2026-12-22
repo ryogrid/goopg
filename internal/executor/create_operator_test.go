@@ -165,7 +165,7 @@ func TestCreateOperatorUnaryAndValidation(t *testing.T) {
 
 	t.Run("unary ok", func(t *testing.T) {
 		ctx := newCtx()
-		if err := runDDL(t, ctx, `CREATE OPERATOR public.@-@ (FUNCTION = int4eq, RIGHTARG = int4)`); err != nil {
+		if err := runDDL(t, ctx, `CREATE OPERATOR public.@-@ (FUNCTION = int4um, RIGHTARG = int4)`); err != nil {
 			t.Fatalf("unary CREATE OPERATOR: %v", err)
 		}
 		im := ctx.Catalog.(*catalog.InMemory)
@@ -202,7 +202,7 @@ func TestCreateOperatorUnaryAndValidation(t *testing.T) {
 
 	t.Run("commutator on unary rejected", func(t *testing.T) {
 		ctx := newCtx()
-		err := runDDL(t, ctx, `CREATE OPERATOR public.@-@ (FUNCTION = int4eq, RIGHTARG = int4, COMMUTATOR = public.@-@)`)
+		err := runDDL(t, ctx, `CREATE OPERATOR public.@-@ (FUNCTION = int4um, RIGHTARG = int4, COMMUTATOR = public.@-@)`)
 		if err == nil || !strings.Contains(err.Error(), "only binary operators can have commutators") {
 			t.Fatalf("error = %v, want binary-only commutator message", err)
 		}
@@ -210,7 +210,7 @@ func TestCreateOperatorUnaryAndValidation(t *testing.T) {
 
 	t.Run("hashes on non-boolean rejected", func(t *testing.T) {
 		ctx := newCtx()
-		err := runDDL(t, ctx, `CREATE OPERATOR public.%%% (FUNCTION = int4recv, LEFTARG = int4, RIGHTARG = int4, HASHES)`)
+		err := runDDL(t, ctx, `CREATE OPERATOR public.%%% (FUNCTION = int4pl, LEFTARG = int4, RIGHTARG = int4, HASHES)`)
 		if err == nil || !strings.Contains(err.Error(), "only boolean operators can hash") {
 			t.Fatalf("error = %v, want boolean-only hash message", err)
 		}

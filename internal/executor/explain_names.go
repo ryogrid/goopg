@@ -364,7 +364,7 @@ func (nm *explainNames) scopeSources(n optimizer.Node) map[int16]int32 {
 			return
 		}
 		_, isSetOp := x.(*optimizer.SetOp)
-		for _, c := range planChildren(x) {
+		for _, c := range nameChildren(x) {
 			walk(c, false, belowSetOp || isSetOp)
 		}
 	}
@@ -462,7 +462,7 @@ func (nm *explainNames) collect(n optimizer.Node) {
 				found = append(found, entry{rtid: rtid, src: src, base: base, node: node})
 			}
 		}
-		for _, c := range planChildren(node) {
+		for _, c := range nameChildren(node) {
 			if c != nil {
 				if _, ok := nm.parent[nodePtr(c)]; !ok {
 					nm.parent[nodePtr(c)] = node
@@ -627,6 +627,9 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 		}
 		return "generate_series", true
 	case *optimizer.ForeignScan:
+		if p.Rels != nil {
+			return "", false // its relations have the names
+		}
 		if p.Alias != "" {
 			return p.Alias, true
 		}
@@ -820,7 +823,7 @@ func (nm *explainNames) resolveLabelInAncestorSrc(anc optimizer.Node, colName st
 				}
 			}
 		}
-		for _, c := range planChildren(node) {
+		for _, c := range nameChildren(node) {
 			walk(c)
 		}
 	}
@@ -853,7 +856,7 @@ func (nm *explainNames) resolveInAncestor(anc optimizer.Node, colName string) st
 				}
 			}
 		}
-		for _, c := range planChildren(node) {
+		for _, c := range nameChildren(node) {
 			walk(c)
 		}
 		// A-01(ii) cut 2 (F3): same Expr-hanging bodies as collect —

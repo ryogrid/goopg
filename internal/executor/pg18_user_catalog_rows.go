@@ -1334,6 +1334,15 @@ func buildUserPGAttributeRowsForIndex(cat catalog.Catalog, idx *catalog.Index) (
 // know is reported as variable-length (-1). RowDescription carries it.
 func TypeLengthForOID(oid uint32) int16 { return userTypeAttrsForOID(oid).TypLen }
 
+// TypeCollation is typcollation, as buildUserPGAttributeRow takes it for a
+// column without a COLLATE clause.
+func TypeCollation(cat *catalog.InMemory, oid uint32) uint32 {
+	if d, ok := cat.LookupDomainByOID(oid); ok && d != nil && d.Collation != 0 {
+		return d.Collation
+	}
+	return userTypeAttrsForOID(oid).TypCollation
+}
+
 // AttTypmodForOID is the atttypmod of a column of the built-in type oid declared
 // with args, or -1 when the declaration has no modifier.
 func AttTypmodForOID(oid uint32, args []int64) int32 { return int32(pgAttTypmod(oid, args)) }

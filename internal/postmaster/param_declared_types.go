@@ -95,7 +95,7 @@ func typeFromOID(cat catalog.Catalog, oid uint32) (catalog.Type, bool) {
 		}
 		return catalog.Type{Name: strings.Trim(elem, `"`), IsArray: isArray}, true
 	}
-	if im, ok := cat.(*catalog.InMemory); ok {
+	if im, ok := executor.UnderlyingInMemory(cat); ok {
 		if name, isArray, kind := executor.UserTypeByOID(im, oid); kind != 0 {
 			return catalog.Type{Name: name, IsArray: isArray}, true
 		}

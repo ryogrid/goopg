@@ -1,0 +1,13 @@
+CREATE SCHEMA r;
+CREATE TABLE r.p1 (a int, b text, k int);
+CREATE TABLE r.p2 (b text, a int, k int);
+CREATE TABLE r.o (a int, b text, w int);
+CREATE TABLE r.o2 (w int, d text);
+CREATE TABLE r.c1 (id int, b text, extra int);
+CREATE TABLE r.v (a int, s text, v text DEFAULT 'remote', w int);
+INSERT INTO r.p1 VALUES (1, 'p1a', 1), (1, 'p1b', 2);
+INSERT INTO r.p2 VALUES ('p2a', 2, 1), ('p2b', 2, 3);
+INSERT INTO r.o VALUES (1, 'o1', 1), (2, 'o2', 2), (3, 'o3', 3);
+INSERT INTO r.o2 VALUES (1, 'd1'), (2, 'd2'), (3, 'd3');
+INSERT INTO r.c1 VALUES (2, 'c2', 20), (3, 'c3', 30);
+INSERT INTO r.v (a, s, w) VALUES (1, 'one', 100), (2, 'two', 100), (3, NULL, 100);

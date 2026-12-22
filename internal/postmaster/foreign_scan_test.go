@@ -595,7 +595,8 @@ func TestForeignScanCopyAndWarnings(t *testing.T) {
 		{"COPY rem.a FROM STDIN", `E 0A000 cannot insert into foreign table "a" / Z I`},
 		{"ANALYZE a", fmt.Sprintf(skip, "a") + "C ANALYZE / Z I"},
 		{"ANALYZE part", fmt.Sprintf(skip+skip, "part1", "part2") + "C ANALYZE / Z I"},
-		{"ANALYZE inh", "C ANALYZE / Z I"},
+		// expand_vacuum_rel includes the children.
+		{"ANALYZE inh", fmt.Sprintf(skip, "inhc") + "C ANALYZE / Z I"},
 	} {
 		wantTrace(t, conn, c.sql, c.want)
 	}

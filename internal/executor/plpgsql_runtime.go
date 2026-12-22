@@ -191,6 +191,9 @@ func followedByDot(s string, j int) bool {
 // plpgsqlFrame is the local variable frame for one routine call.
 // Names are case-insensitive and map to row slots consumed by evalExpr.
 type plpgsqlFrame struct {
+	// cat tells the operators with user-defined overloads, which only the
+	// planner resolves.
+	cat         catalog.Catalog
 	indexByName    map[string]int
 	types          []catalog.Type
 	values         Row
@@ -459,7 +462,7 @@ func evalStoredRoutineFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	}
 	// PG's planner folds a strict call with a constant NULL argument away, so
 	// that one is never checked (evaluate_function).
-	if r.Strict && slices.ContainsFunc(x.Args, func(a optimizer.Expr) bool { _, isNull := a.(*optimizer.NullConst); return isNull }) {
+	if r.Strict && slices.ContainsFunc(x.Args, isNullConst) {
 		return NullDatum, nil
 	}
 	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
@@ -2961,6 +2964,9 @@ func evalPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 		}
 		return evalScalarSubquery(sq, ctx)
 	}
+	if frame != nil && frame.cat == nil && ctx != nil && ctx.Catalog != nil {
+		frame.cat = ctxPlanCatalogBase(ctx)
+	}
 	pe, err := lowerPLpgSQLExpr(e, frame)
 	if err != nil {
 		// A sublink nested below the expression root (EXISTS(...), IN
@@ -3232,12 +3238,18 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		return nil, &ExecError{Code: "42601", Pos: x.Pos(), Message: "'*' is not allowed in PL/pgSQL expression context"}
 	case *parser.UnaryOp:
+		if frame.overloaded(x.Op) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
+		}
 		op, err := lowerPLpgSQLExpr(x.Operand, frame)
 		if err != nil {
 			return nil, err
 		}
 		return &optimizer.UnaryOp{Op: x.Op, Operand: op}, nil
 	case *parser.BinaryOp:
+		if frame.overloaded(x.Op) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
+		}
 		left, err := lowerPLpgSQLExpr(x.Left, frame)
 		if err != nil {
 			return nil, err
@@ -3258,6 +3270,9 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		return optimizer.NewCastExprFromParser(x, operand), nil
 	case *parser.FuncCall:
+		if x.Operator != nil {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
+		}
 		if x.Over != nil {
 			return nil, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "window function calls are not supported in PL/pgSQL expressions in v0"}
 		}

@@ -1,0 +1,819 @@
+package optimizer
+
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// Grouping, ORDER BY and LIMIT that the server of the foreign tables computes.
+// PostgreSQL asks the wrapper at every upper relation. goopg builds these stages
+// as plan nodes while it analyses the query, so here the finished nodes above the
+// FROM list are offered together, and what the server can do replaces them.
+
+// FdwUpperRoutine is implemented by a wrapper that can compute what comes after
+// the joins.
+type FdwUpperRoutine interface {
+	FdwPlanRoutine
+	// GetForeignGroupingPaths can add a path for the grouping c.Upper with
+	// c.AddPath, and sets the rows of c.Rel. It leaves c.Private nil if the
+	// server cannot do it.
+	GetForeignGroupingPaths(c *FdwRelContext) error
+	// GetForeignFinalPath returns a path for c that also sorts or limits its
+	// rows, or nil.
+	GetForeignFinalPath(c *FdwRelContext, f *FdwFinal) (*Path, error)
+}
+
+// FdwUpper describes the grouping of an FdwRelContext.
+type FdwUpper struct {
+	Input *FdwRelContext
+	// GroupBy and the arguments of Aggs are in the coordinates of the output of
+	// Input (OutputRef).
+	GroupBy []Expr
+	Aggs    []AggregateCall
+	// Pinned are keys of GROUP BY that a condition pins to a constant. The groups
+	// are the same without them.
+	Pinned []Expr
+	// Having are the conjuncts of HAVING, and Target is what the query computes
+	// from the groups: its select list, then what else ORDER BY and GROUP BY
+	// name. A column n of theirs is GroupBy[n], and those of Aggs and
+	// Pinned follow.
+	Having, Target []Expr
+	// Rows are goopg's estimate of the rows before HAVING.
+	Rows float64
+	// TransCost per input row and FinalCost per group are get_agg_clause_costs,
+	// InputCost and TargetCost those of evaluating GroupBy and Target.
+	TransCost, FinalCost, InputCost, TargetCost float64
+
+	// Out is set by the wrapper: the columns of the scan.
+	Out []FdwUpperColumn
+	// ColumnAt says which column of the scan has an entry of these
+	// three lists, and TargetAt which one has all of a Target; -1 is none.
+	ColumnAt, TargetAt []int
+}
+
+// FdwUpperColumn is a column that a grouping returns. It shows column Col of a
+// table if Rel is set.
+type FdwUpperColumn struct {
+	Name string
+	Type catalog.Type
+	Rel  *ForeignScan
+	Col  int
+	// Expr is what it computes, in the terms of FdwUpper.Target.
+	Expr Expr
+}
+
+// FdwFinal is the last sort and LIMIT of a query.
+type FdwFinal struct {
+	// Sort says that the query has ORDER BY. SortKeys are in the terms of
+	// FdwUpper.Target, or like QueryPathkeys if there is no grouping.
+	Sort     bool
+	SortKeys []PathKey
+	// HasLimit says that LIMIT or OFFSET has an effect.
+	HasLimit      bool
+	Limit, Offset Expr
+	est           limitEstimates
+}
+
+// LimitTuples is how many rows are needed, or -1 if that is not known.
+func (f *FdwFinal) LimitTuples() float64 {
+	if f.est.count > 0 && f.est.offset >= 0 {
+		return float64(f.est.count + f.est.offset)
+	}
+	return -1
+}
+
+// AdjustLimit is adjust_limit_rows_costs.
+func (f *FdwFinal) AdjustLimit(rows, startup, total float64) (float64, float64, float64) {
+	return adjustLimitRowsCosts(rows, startup, total, f.est)
+}
+
+// SortCost is cost_sort for rows of the relation that cost input to make.
+func (c *FdwRelContext) SortCost(input, rows float64, width int, limitTuples float64) (startup, total float64) {
+	cost := costSortRunWithWidth(c.Env.Settings.costParams(), rows, c.Rel.NCols, c.Rel.AvgVarBytes, limitTuples, width, "foreign")
+	return input + cost.Startup, input + cost.Total
+}
+
+// toOutput moves expressions from the terms of Target to the columns of the
+// scan.
+func (u *FdwUpper) toOutput(list []Expr) ([]Expr, error) {
+	out := make([]Expr, len(list))
+	for i, e := range list {
+		found := true
+		moved, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
+			cr, isCol := x.(*ColumnRef)
+			if !isCol {
+				return x
+			}
+			if cr.Index < 0 || cr.Index >= len(u.ColumnAt) || u.ColumnAt[cr.Index] < 0 {
+				found = false
+				return x
+			}
+			return u.column(u.ColumnAt[cr.Index], cr.pos)
+		}})
+		if !ok || !found {
+			return nil, &PlanError{Code: "XX000", Message: "an expression above a foreign grouping cannot be rewritten"}
+		}
+		out[i] = moved
+	}
+	return out, nil
+}
+
+func (u *FdwUpper) column(at, pos int) *ColumnRef {
+	return &ColumnRef{pos: pos, Index: at, Name: u.Out[at].Name, Type: u.Out[at].Type}
+}
+
+// target is Target[i] above the scan.
+func (u *FdwUpper) target(i int) (Expr, error) {
+	if at := u.TargetAt[i]; at >= 0 {
+		return u.column(at, u.Target[i].Pos()), nil
+	}
+	out, err := u.toOutput(u.Target[i : i+1])
+	if err != nil {
+		return nil, err
+	}
+	return out[0], nil
+}
+
+// Grouping returns what the server computes for an upper relation and the node
+// that it replaces; nil for other scans.
+func (n *ForeignScan) Grouping() (*FdwUpper, *Aggregate) {
+	if n.ctx == nil || n.ctx.Upper == nil {
+		return nil, nil
+	}
+	return n.ctx.Upper, n.grouping
+}
+
+// upperInput is the FROM list below the upper stages.
+type upperInput struct {
+	ctx *FdwRelContext
+	// cols are the columns of the node in the output of ctx.
+	cols []Expr
+	// rebuild puts a scan of ctx in the place of the one there is.
+	rebuild func(scan Node) Node
+}
+
+// foreignInputOf finds the foreign relation that is all of n. There is none if a
+// condition is checked in between.
+func foreignInputOf(n Node) *upperInput {
+	if s, ok := n.(searchRootNode); ok && s.isFromJoinSearch() {
+		// The relation of the search counts even if its own path lost: the
+		// server may still be the best place for the grouping.
+		if rel := s.searchedRel(); rel != nil && rel.foreign != nil && rel.foreign.Private != nil {
+			if in := searchedInput(n, rel.foreign); in != nil {
+				return in
+			}
+		}
+	}
+	through := func(child Node, rebuild func(Node) Node) *upperInput {
+		in := foreignInputOf(child)
+		if in == nil {
+			return nil
+		}
+		below := in.rebuild
+		in.rebuild = func(scan Node) Node { return rebuild(below(scan)) }
+		return in
+	}
+	switch x := n.(type) {
+	case *ForeignScan:
+		if !x.Planned || x.ctx == nil || x.ctx.Upper != nil || x.limited || x.ctx.Private == nil {
+			return nil
+		}
+		in := &upperInput{ctx: x.ctx, rebuild: func(scan Node) Node { return scan }}
+		for i := range x.schema {
+			in.cols = append(in.cols, x.ctx.OutputRef(i))
+		}
+		return in
+	case *Sort:
+		return through(x.Child, func(c Node) Node { return c })
+	case *Filter:
+		if b, ok := x.Predicate.(*BooleanConst); !ok || !b.Value {
+			return nil
+		}
+		return through(x.Child, func(c Node) Node { return c })
+	case *Project:
+		in := through(x.Child, func(c Node) Node {
+			cp := *x
+			cp.Child, cp.searchedTree = c, searchedTree{}
+			return &cp
+		})
+		if in == nil {
+			return nil
+		}
+		cols := make([]Expr, len(x.Targets))
+		for i, t := range x.Targets {
+			moved, ok := replaceColumns(t, in.cols)
+			if !ok {
+				return nil
+			}
+			cols[i] = moved
+		}
+		in.cols = cols
+		return in
+	}
+	return nil
+}
+
+// searchedInput is the input for the root n of a join search whose relations are
+// all foreign and together c. Its columns are the coordinates of the search.
+func searchedInput(n Node, c *FdwRelContext) *upperInput {
+	schema := n.Output()
+	in := &upperInput{ctx: c}
+	same := len(schema) == len(c.Scan.schema)
+	for i := range schema {
+		if at := c.OutputColumn(i); at >= 0 {
+			in.cols = append(in.cols, c.OutputRef(at))
+			same = same && at == i
+		} else {
+			in.cols = append(in.cols, &NullConst{pos: n.Pos()})
+			same = false
+		}
+	}
+	in.rebuild = func(scan Node) Node {
+		if same {
+			return scan
+		}
+		p := &Project{pos: n.Pos(), Child: scan, schema: schema}
+		for i, col := range schema {
+			if at := c.OutputColumn(i); at >= 0 {
+				p.Targets = append(p.Targets, &ColumnRef{pos: n.Pos(), Index: at, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx})
+			} else {
+				p.Targets = append(p.Targets, &NullConst{pos: n.Pos()})
+			}
+		}
+		return p
+	}
+	return in
+}
+
+// replaceColumns puts cols in place of the columns that e reads. It fails for a
+// subquery on the current row, whose references are not seen here.
+func replaceColumns(e Expr, cols []Expr) (Expr, bool) {
+	if e == nil {
+		return nil, true
+	}
+	if !onlyInitPlans(e) {
+		return nil, false
+	}
+	found := true
+	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
+		cr, isCol := x.(*ColumnRef)
+		if !isCol {
+			return x
+		}
+		if cr.Index < 0 || cr.Index >= len(cols) {
+			found = false
+			return x
+		}
+		return cols[cr.Index]
+	}})
+	return out, ok && found
+}
+
+func replaceKeyColumns(keys []SortKey, cols []Expr) ([]SortKey, bool) {
+	out := slices.Clone(keys)
+	for i := range out {
+		var ok bool
+		if out[i].Expr, ok = replaceColumns(out[i].Expr, cols); !ok {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// overInput is the call with arguments in the output of in.
+func (a AggregateCall) overInput(in *upperInput) (AggregateCall, bool) {
+	good := true
+	move := func(e Expr) Expr {
+		if e == nil {
+			return nil
+		}
+		out, ok := replaceColumns(e, in.cols)
+		good = good && ok
+		return out
+	}
+	a.Arg, a.Arg2, a.Filter = move(a.Arg), move(a.Arg2), move(a.Filter)
+	a.ExtraArgs = slices.Clone(a.ExtraArgs)
+	for i := range a.ExtraArgs {
+		a.ExtraArgs[i] = move(a.ExtraArgs[i])
+	}
+	var ok1, ok2 bool
+	a.OrderBy, ok1 = replaceKeyColumns(a.OrderBy, in.cols)
+	a.WithinGroupOrderBy, ok2 = replaceKeyColumns(a.WithinGroupOrderBy, in.cols)
+	return a, good && ok1 && ok2
+}
+
+// groupForeign offers the grouping agg to the wrapper. The relation starts with
+// the local plan of cost local, so that its paths compete with it. The result is
+// nil if the server cannot do it.
+func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat catalog.Catalog) (*FdwRelContext, error) {
+	if agg.Mode != AggModeSimple || agg.GroupingSets != nil || len(agg.GroupingMasks) > 0 {
+		return nil, nil
+	}
+	in := foreignInputOf(agg.Child)
+	if in == nil {
+		return nil, nil
+	}
+	r, ok := in.ctx.Scan.Routine.(FdwUpperRoutine)
+	if !ok {
+		return nil, nil
+	}
+	for _, b := range in.ctx.BaseContexts() {
+		if b.Scan.RowMark != 0 {
+			return nil, nil // of a subquery
+		}
+	}
+	u := &FdwUpper{Input: in.ctx, Having: having, Target: target, Rows: float64(estimateAggregate(agg))}
+	for _, e := range agg.GroupExprs {
+		moved, ok := replaceColumns(e, in.cols)
+		if !ok {
+			return nil, nil
+		}
+		u.GroupBy = append(u.GroupBy, moved)
+	}
+	pinned := slices.Clone(agg.PrunedGroupInputs)
+	for _, e := range agg.Passthrough {
+		cr, ok := e.(*ColumnRef)
+		if !ok || !slices.Contains(agg.PrunedGroupInputs, cr.Index) {
+			return nil, nil
+		}
+		u.Pinned = append(u.Pinned, in.cols[cr.Index])
+		pinned = slices.DeleteFunc(pinned, func(i int) bool { return i == cr.Index })
+	}
+	for _, i := range pinned {
+		if i < 0 || i >= len(in.cols) {
+			return nil, nil
+		}
+		u.Pinned = append(u.Pinned, in.cols[i])
+	}
+	if agg.GroupedNoKeys && len(u.Pinned) == 0 {
+		return nil, nil
+	}
+	for _, a := range agg.Aggs {
+		moved, ok := a.overInput(in)
+		if !ok {
+			return nil, nil
+		}
+		u.Aggs = append(u.Aggs, moved)
+	}
+	for _, e := range slices.Concat(having, target) {
+		inside := true
+		walkForeignExpr(e, func(x Expr) {
+			if cr, ok := x.(*ColumnRef); ok && (cr.Index < 0 || cr.Index >= len(agg.schema)) {
+				inside = false
+			}
+		})
+		if !onlyInitPlans(e) || !inside {
+			return nil, nil
+		}
+	}
+	rel := newRelOptInfo(1, u.Rows, tupleWidth(agg.Output()))
+	rel.NCols = len(agg.Output())
+	c := &FdwRelContext{Env: in.ctx.Env, Rel: rel, Upper: u}
+	scan := *in.ctx.Scan
+	scan.PlanCost, scan.searchedTree, scan.InitPlanCharge = PlanCost{}, searchedTree{}, InitPlanCharge{}
+	scan.Rels, scan.relCols, scan.schema = in.ctx.Scan.BaseRels(), nil, nil
+	scan.Alias, scan.RTIndex, scan.RTID, scan.need = "", 0, 0, nil
+	scan.CtidColumn, scan.NeedCtid, scan.SkipIfVanished = false, false, false
+	scan.LockParentOID, scan.InheritParentOID = 0, 0
+	scan.Table = &catalog.Table{ForeignServerName: scan.Table.ForeignServerName, DBOid: scan.Table.DBOid}
+	scan.grouping = agg
+	c.Scan = &scan
+
+	cp := c.Env.Settings.costParams()
+	costs := aggClauseCosts(cp, agg, aggSplitSimple)
+	u.TransCost, u.FinalCost = costs.transPerTuple, costs.finalPerGroup
+	_, u.InputCost = c.QualCost(u.GroupBy)
+	_, u.TargetCost = c.QualCost(target)
+
+	addPath(rel, &Path{Kind: PathPrebuilt, Rel: rel, Rows: local.PlanRows, Cost: Cost{Startup: local.StartupCost, Total: local.TotalCost}}, "local")
+	if err := r.GetForeignGroupingPaths(c); err != nil {
+		return nil, noteFdwError(cat, err)
+	}
+	if c.Private == nil {
+		return nil, nil
+	}
+	for i, col := range u.Out {
+		stored := catalog.Column{Name: col.Name, Type: col.Type}
+		if col.Rel != nil {
+			stored = col.Rel.Table.Columns[col.Col]
+		}
+		stored.Ordinal = i
+		scan.Table.Columns = append(scan.Table.Columns, stored)
+		scan.schema = append(scan.schema, SchemaColumn{Name: col.Name, Type: col.Type})
+		scan.relCols = append(scan.relCols, foreignRelCol{col.Rel, col.Col})
+		c.Needed = append(c.Needed, true)
+	}
+	return c, nil
+}
+
+// foreignStage is a query's plan after the joins, taken apart. Each node is nil
+// if there is none.
+type foreignStage struct {
+	proj   *Project
+	limit  *Limit
+	sort   *Sort
+	having *Filter
+	agg    *Aggregate
+	locks  bool // a LockRows would be needed
+}
+
+// pushForeignUpper replaces the grouping, the last sort and the LIMIT below the
+// projection proj by what the server can do of them. keys is ORDER BY in the
+// columns of the grouping or of the FROM list. In a query with a stage in
+// between, such as DISTINCT or window functions, only the grouping is pushed.
+func pushForeignUpper(proj *Project, s *parser.SelectStmt, keys []SortKey, cat catalog.Catalog) (*Project, error) {
+	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
+		return proj, nil
+	}
+	q := foreignStage{proj: proj, locks: len(s.Locking) > 0}
+	n := proj.Child
+	if l, ok := n.(*Limit); ok && !l.WithTies {
+		q.limit, n = l, l.Child
+	}
+	if x, ok := n.(*Sort); ok {
+		q.sort, n = x, x.Child
+	}
+	below := n
+	if f, ok := n.(*Filter); ok {
+		if _, isAgg := f.Child.(*Aggregate); isAgg {
+			q.having, n = f, f.Child
+		}
+	}
+	q.agg, _ = n.(*Aggregate)
+	simple := !s.Distinct && len(s.DistinctOn) == 0 && !s.WithTies
+	if q.agg != nil && simple {
+		out, err := q.pushGrouped(keys, len(s.OrderBy) > 0, cat)
+		if out == nil && err == nil {
+			out = proj
+		}
+		return out, err
+	}
+	if q.agg == nil && simple && q.limit != nil {
+		if out, err := q.pushLimit(below, keys, len(s.OrderBy) > 0, cat); out != nil || err != nil {
+			return out, err
+		}
+	}
+	return proj, pushForeignGroupingBelow(proj, keys, cat)
+}
+
+func sortKeysAsPathKeys(keys []SortKey) []PathKey {
+	out := make([]PathKey, len(keys))
+	for i, k := range keys {
+		out[i] = PathKey{Expr: k.Expr, SortAsc: !k.Desc, NullsFirst: k.NullsFirst}
+	}
+	return out
+}
+
+// final is what remains to be done after the joins or the grouping.
+func (q *foreignStage) final(keys []SortKey, ordered bool) *FdwFinal {
+	f := &FdwFinal{Sort: ordered, SortKeys: sortKeysAsPathKeys(keys)}
+	if q.limit != nil {
+		f.HasLimit, f.Limit, f.Offset = true, q.limit.Limit, q.limit.Offset
+		f.est = limitEstimatesOf(q.limit)
+	}
+	return f
+}
+
+func (f *FdwFinal) shippable() bool {
+	return (f.Limit == nil || onlyInitPlans(f.Limit)) && (f.Offset == nil || onlyInitPlans(f.Offset))
+}
+
+// pushLimit is add_foreign_final_paths for a query without grouping. The order
+// is part of the paths of the relation already.
+func (q *foreignStage) pushLimit(below Node, keys []SortKey, ordered bool, cat catalog.Catalog) (*Project, error) {
+	in := foreignInputOf(below)
+	if in == nil {
+		return nil, nil
+	}
+	c := in.ctx
+	r, ok := c.Scan.Routine.(FdwUpperRoutine)
+	if !ok {
+		return nil, nil
+	}
+	f := q.final(keys, ordered)
+	if !f.shippable() {
+		return nil, nil
+	}
+	for i := range f.SortKeys {
+		moved, ok := replaceColumns(f.SortKeys[i].Expr, in.cols)
+		if !ok {
+			return nil, nil
+		}
+		if c.Join == nil {
+			if moved, ok = shiftColumns(moved, c.Offset); !ok {
+				return nil, nil
+			}
+		}
+		f.SortKeys[i].Expr = moved
+	}
+	best, err := r.GetForeignFinalPath(c, f)
+	if best == nil || err != nil {
+		return nil, noteFdwError(cat, err)
+	}
+	local := upperInputPathCost(q.limit.Child)
+	if q.locks {
+		local.TotalCost += c.Env.Settings.CPUTupleCost * local.PlanRows
+	}
+	local = f.limited(local)
+	if !cheaperThan(best, local) {
+		return nil, nil
+	}
+	scan, quals, err := c.plan(best)
+	if err != nil {
+		return nil, noteFdwError(cat, err)
+	}
+	if len(quals) > 0 {
+		return nil, noteFdwError(cat, &PlanError{Code: "XX000", Message: "a foreign scan with a LIMIT leaves conditions to be checked"})
+	}
+	scan.limited = true
+	stampPlanCost(scan, best)
+	return q.over(in.rebuild(scan)), nil
+}
+
+func (q *foreignStage) over(n Node) *Project {
+	cp := *q.proj
+	cp.Child = n
+	return &cp
+}
+
+func shiftColumns(e Expr, by int) (Expr, bool) {
+	return cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
+		if cr, ok := x.(*ColumnRef); ok {
+			cp := *cr
+			cp.Index += by
+			return &cp
+		}
+		return x
+	}})
+}
+
+// limited is the cost with a LIMIT that goopg applies.
+func (f *FdwFinal) limited(pc PlanCost) PlanCost {
+	if f.HasLimit {
+		pc.PlanRows, pc.StartupCost, pc.TotalCost = f.AdjustLimit(pc.PlanRows, pc.StartupCost, pc.TotalCost)
+	}
+	return pc
+}
+
+// cheaperThan is add_path and set_cheapest for the path p after a local plan.
+func cheaperThan(p *Path, local PlanCost) bool {
+	rel := newRelOptInfo(1, p.Rows, 0)
+	mine := *p
+	mine.Pathkeys = nil // both have the order that is needed
+	addPath(rel, &Path{Kind: PathPrebuilt, Rel: rel, Rows: local.PlanRows, Cost: Cost{Startup: local.StartupCost, Total: local.TotalCost}}, "local")
+	addPath(rel, &mine, "foreign")
+	setCheapest(rel)
+	return rel.CheapestTotal == &mine
+}
+
+// pushGrouped replaces a grouping, and ORDER BY and LIMIT if they can follow it
+// to the server. It returns nil if the local plan stays.
+func (q *foreignStage) pushGrouped(keys []SortKey, ordered bool, cat catalog.Catalog) (*Project, error) {
+	var having []Expr
+	groupedLocal := upperInputPathCost(q.agg)
+	if q.having != nil {
+		having = splitAnd(q.having.Predicate)
+		groupedLocal = upperInputPathCost(q.having)
+	}
+	target := slices.Clone(q.proj.Targets)
+	place := func(e Expr) int {
+		if i := slices.IndexFunc(target, func(t Expr) bool { return exprEqual(t, e) }); i >= 0 {
+			return i
+		}
+		target = append(target, e)
+		return len(target) - 1
+	}
+	sortAt := make([]int, len(keys))
+	for i, k := range keys {
+		sortAt[i] = place(k.Expr)
+	}
+	for i, e := range q.agg.GroupExprs {
+		col := q.agg.schema[i]
+		place(&ColumnRef{pos: e.Pos(), Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx})
+	}
+	c, err := groupForeign(q.agg, having, target, groupedLocal, cat)
+	if c == nil || err != nil {
+		return nil, err
+	}
+	f := q.final(keys, ordered)
+
+	// The local plan first, then the foreign grouping with the rest done here,
+	// then with the rest done there.
+	local := upperInputPathCost(q.proj.Child)
+	if q.limit != nil {
+		local = f.limited(upperInputPathCost(q.limit.Child))
+	}
+	grouped := c.foreignPath()
+	var best *Path
+	if grouped != nil {
+		pc := PlanCost{StartupCost: grouped.Cost.Startup, TotalCost: grouped.Cost.Total, PlanRows: grouped.Rows, PlanWidth: c.Rel.Width}
+		if len(keys) > 0 {
+			pc.StartupCost, pc.TotalCost = c.SortCost(pc.TotalCost, pc.PlanRows, pc.PlanWidth, f.LimitTuples())
+		}
+		pc = f.limited(pc)
+		if p := (&Path{Kind: PathForeign, Rel: c.Rel, Rows: pc.PlanRows, Cost: Cost{Startup: pc.StartupCost, Total: pc.TotalCost}}); cheaperThan(p, local) {
+			best, local = grouped, pc
+		}
+	}
+	all := false
+	if (f.Sort || f.HasLimit) && f.shippable() {
+		r := c.Scan.Routine.(FdwUpperRoutine)
+		p, err := r.GetForeignFinalPath(c, f)
+		if err != nil {
+			return nil, noteFdwError(cat, err)
+		}
+		if p != nil && cheaperThan(p, local) {
+			best, all = p, true
+		} else if f.HasLimit && f.Sort {
+			// The sort alone can still go.
+			sorted := *f
+			sorted.HasLimit = false
+			if p, err = r.GetForeignFinalPath(c, &sorted); err != nil {
+				return nil, noteFdwError(cat, err)
+			}
+			if p != nil {
+				pc := f.limited(PlanCost{StartupCost: p.Cost.Startup, TotalCost: p.Cost.Total, PlanRows: p.Rows})
+				if cheaperThan(&Path{Kind: PathForeign, Rel: c.Rel, Rows: pc.PlanRows, Cost: Cost{Startup: pc.StartupCost, Total: pc.TotalCost}}, local) {
+					best, sortAt = p, nil
+				}
+			}
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	scan, quals, err := c.plan(best)
+	if err != nil {
+		return nil, noteFdwError(cat, err)
+	}
+	stampPlanCost(scan, best)
+	var n Node = scan
+	if len(quals) > 0 {
+		n = &Filter{pos: scan.pos, Child: n, Predicate: combineAnd(quals), LeafLocal: true}
+		stampPlanCost(n, best)
+	}
+	u := c.Upper
+	if all {
+		scan.limited = f.HasLimit
+	} else {
+		if len(sortAt) > 0 {
+			x := &Sort{pos: q.proj.pos, Child: n, Keys: slices.Clone(keys)}
+			for i, at := range sortAt {
+				if x.Keys[i].Expr, err = u.target(at); err != nil {
+					return nil, noteFdwError(cat, err)
+				}
+			}
+			startup, total := c.SortCost(best.Cost.Total, best.Rows, c.Rel.Width, f.LimitTuples())
+			stampPlanCost(x, &Path{Kind: PathSort, Rel: c.Rel, Rows: best.Rows, Cost: Cost{Startup: startup, Total: total}})
+			n = x
+		}
+		if q.limit != nil {
+			cp := *q.limit
+			cp.Child = n
+			n = &cp
+		}
+	}
+	out := q.over(n)
+	out.Targets = slices.Clone(out.Targets)
+	for i := range out.Targets {
+		if out.Targets[i], err = u.target(i); err != nil {
+			return nil, noteFdwError(cat, err)
+		}
+	}
+	return out, nil
+}
+
+// foreignPath is the wrapper's path if it is not worse than the local plan.
+func (c *FdwRelContext) foreignPath() *Path {
+	for _, p := range c.Rel.Pathlist {
+		if p.Kind == PathForeign {
+			return p
+		}
+	}
+	return nil
+}
+
+// pushForeignGroupingBelow replaces a grouping somewhere below n by a scan with
+// the same columns. order is the order that n needs of its input: the grouping
+// can have it without a Sort.
+func pushForeignGroupingBelow(n Node, order []SortKey, cat catalog.Catalog) error {
+	var child *Node
+	switch x := n.(type) {
+	case *Project:
+		child = &x.Child
+	case *Limit:
+		child = &x.Child
+	case *Sort:
+		child, order = &x.Child, nil
+	case *Filter:
+		child = &x.Child
+	case *WindowAgg:
+		child, order = &x.Child, nil
+		for _, e := range x.PartitionBy {
+			order = append(order, SortKey{Expr: e})
+		}
+		order = append(order, x.OrderBy...)
+	case *ProjectSet:
+		child = &x.Child
+	default:
+		return nil
+	}
+	var having []Expr
+	agg, ok := (*child).(*Aggregate)
+	if f, isFilter := (*child).(*Filter); isFilter && !ok {
+		if agg, ok = f.Child.(*Aggregate); ok {
+			having = splitAnd(f.Predicate)
+		}
+	}
+	if !ok {
+		if _, isProject := (*child).(*Project); isProject && len(order) > 0 {
+			return nil // the keys are about its columns
+		}
+		return pushForeignGroupingBelow(*child, order, cat)
+	}
+	local := upperInputPathCost(*child)
+	schema := agg.Output()
+	target := make([]Expr, len(schema))
+	for i, col := range schema {
+		target[i] = &ColumnRef{pos: agg.pos, Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
+	}
+	c, err := groupForeign(agg, having, target, local, cat)
+	if c == nil || err != nil {
+		return err
+	}
+	best := c.foreignPath()
+	if best == nil {
+		return nil
+	}
+	sorted := *best
+	if len(order) > 0 {
+		sorted.Cost.Startup, sorted.Cost.Total = c.SortCost(best.Cost.Total, best.Rows, c.Rel.Width, -1)
+	}
+	if !cheaperThan(&sorted, local) {
+		return nil
+	}
+	scan, quals, err := c.plan(best)
+	if err != nil {
+		return noteFdwError(cat, err)
+	}
+	stampPlanCost(scan, best)
+	var out Node = scan
+	if len(quals) > 0 {
+		out = &Filter{pos: scan.pos, Child: out, Predicate: combineAnd(quals), LeafLocal: true}
+		stampPlanCost(out, best)
+	}
+	p := &Project{pos: agg.pos, Child: out, schema: schema}
+	for i := range schema {
+		e, err := c.Upper.target(i)
+		if err != nil {
+			return noteFdwError(cat, err)
+		}
+		p.Targets = append(p.Targets, e)
+	}
+	*child = p
+	if len(order) > 0 {
+		x := &Sort{pos: agg.pos, Child: p, Keys: order}
+		stampPlanCost(x, &sorted)
+		*child = x
+	}
+	return nil
+}
+
+// UpperColumn is column i of those that FdwUpper.Target reads.
+func (c *FdwRelContext) UpperColumn(i int) Expr {
+	agg := c.Scan.grouping
+	if i >= len(agg.schema) {
+		pinned := c.Upper.Pinned[i-len(agg.GroupExprs)-len(agg.Aggs)]
+		return &ColumnRef{pos: agg.pos, Index: i, Name: exprName(pinned), Type: exprType(pinned)}
+	}
+	col := agg.schema[i]
+	return &ColumnRef{pos: agg.pos, Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
+}
+
+func exprName(e Expr) string {
+	if cr, ok := e.(*ColumnRef); ok {
+		return cr.Name
+	}
+	return "?column?"
+}
+
+// foreignScanIsAll reports a query that one foreign scan answers. It has locked
+// the rows too, so that no LockRows is needed. As in PostgreSQL that is up to a
+// wrapper that plans the final step.
+func foreignScanIsAll(n Node) bool {
+	for {
+		switch x := n.(type) {
+		case *ForeignScan:
+			_, ok := x.Routine.(FdwUpperRoutine)
+			return ok && x.Planned
+		case *Project:
+			n = x.Child
+		case *Filter:
+			n = x.Child
+		default:
+			return false
+		}
+	}
+}

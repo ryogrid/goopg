@@ -37,6 +37,7 @@ type viewDeparser struct {
 	buf         []byte
 	indentLevel int
 	cat         *catalog.InMemory
+	db          uint32
 	visible     func(schema, name string) bool
 	pretty      bool
 	rtes        []*vdRTE
@@ -60,7 +61,7 @@ type vdRTE struct {
 // queries without operator expressions — where both modes print the same.
 // visible is RelationIsVisible over the session's search_path (schema ""
 // is public); a relation it does not reach prints schema-qualified.
-func deparseViewDef(view *catalog.Table, cat *catalog.InMemory, visible func(schema, name string) bool, pretty bool) (string, bool) {
+func deparseViewDef(view *catalog.Table, cat *catalog.InMemory, db uint32, visible func(schema, name string) bool, pretty bool) (string, bool) {
 	if view == nil || view.ViewDef == "" || cat == nil {
 		return "", false
 	}
@@ -72,7 +73,7 @@ func deparseViewDef(view *catalog.Table, cat *catalog.InMemory, visible func(sch
 	for _, c := range view.Columns {
 		colnames = append(colnames, c.Name)
 	}
-	d := &viewDeparser{cat: cat, visible: visible, ok: true, pretty: pretty}
+	d := &viewDeparser{cat: cat, db: db, visible: visible, ok: true, pretty: pretty}
 	d.selectQuery(sel, colnames)
 	if !d.ok {
 		return "", false
@@ -278,7 +279,7 @@ func (d *viewDeparser) buildRangeTable(from []parser.RangeVar) {
 				d.fail()
 				return
 			}
-			tbl, found := d.cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
+			tbl, found := d.cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, d.db)
 			if !found || d.visible == nil {
 				d.fail()
 				return
@@ -320,7 +321,9 @@ func figureColname(t parser.ResTarget) string {
 	case *parser.ColumnRef:
 		return e.Column
 	case *parser.FuncCall:
-		return e.Name.Name
+		if e.Operator == nil {
+			return e.Name.Name
+		}
 	}
 	return "?column?"
 }
@@ -383,7 +386,7 @@ func (d *viewDeparser) fromItem(rv parser.RangeVar, r *vdRTE) {
 	switch {
 	case rv.Subquery != nil:
 		d.appendString("(")
-		sub := &viewDeparser{cat: d.cat, visible: d.visible, ok: true, pretty: d.pretty, indentLevel: d.indentLevel}
+		sub := &viewDeparser{cat: d.cat, db: d.db, visible: d.visible, ok: true, pretty: d.pretty, indentLevel: d.indentLevel}
 		sub.selectQuery(rv.Subquery, nil)
 		if !sub.ok {
 			d.fail()
@@ -674,6 +677,10 @@ func (d *viewDeparser) funcArg(a parser.Expr) {
 
 // funcCall is get_func_expr / get_agg_expr for a plain or aggregate call.
 func (d *viewDeparser) funcCall(f *parser.FuncCall) {
+	if f.Operator != nil {
+		d.operatorCall(f)
+		return
+	}
 	if f.Over != nil || f.Name.Schema != "" {
 		d.fail()
 		return
@@ -718,6 +725,29 @@ func (d *viewDeparser) funcCall(f *parser.FuncCall) {
 		d.expr(f.Filter)
 		d.appendString(")")
 	}
+}
+
+// operatorCall is get_oper_expr for an operator made by CREATE OPERATOR.
+func (d *viewDeparser) operatorCall(f *parser.FuncCall) {
+	if d.pretty || f.Operator.Quantifier != "" {
+		d.fail()
+		return
+	}
+	d.appendString("(")
+	for i, a := range f.Args {
+		if !vdOperandOK(a) {
+			d.fail()
+			return
+		}
+		if i > 0 || len(f.Args) == 1 {
+			d.appendString(f.Operator.String() + " ")
+		}
+		d.expr(a)
+		if i < len(f.Args)-1 {
+			d.appendString(" ")
+		}
+	}
+	d.appendString(")")
 }
 
 // sortOptions is get_rule_orderby's decoration: ASC default prints nothing
@@ -888,7 +918,7 @@ func relationVisibleFunc(ctx *Context, cat *catalog.InMemory) func(schema, name 
 			return false
 		}
 		for _, s := range path {
-			t, ok := cat.LookupTable(parser.ObjectName{Schema: s, Name: name})
+			t, ok := cat.LookupTable(parser.ObjectName{Schema: s, Name: name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 			if !ok {
 				continue
 			}

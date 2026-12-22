@@ -339,6 +339,7 @@ type CopyFromExecutor struct {
 	bulk    *bulkInsertState
 
 	foreign *foreignCopy // the target is a foreign table
+	route   *foreignCopyRoute
 }
 
 // copyMaxBufferedTuples and copyMaxBufferedBytes are copyfrom.c's
@@ -530,7 +531,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		return nil, err
 	}
 
-	return &CopyFromExecutor{
+	c := &CopyFromExecutor{
 		foreign:          foreign,
 		ctx:              ctx,
 		plan:             plan,
@@ -545,7 +546,9 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		needsConstraints: needsConstraints,
 		srcEnc:           srcEnc,
 		multiInsert:      copyUsesMultiInsert(ctx, plan.Table, cols, missing),
-	}, nil
+	}
+	c.beginForeignRoute()
+	return c, nil
 }
 
 // PushLine decodes one COPY TEXT or COPY CSV row and inserts it. line
@@ -676,6 +679,13 @@ func (c *CopyFromExecutor) endStatement() error {
 		return err
 	}
 	c.stmtEnded = true
+	if c.route != nil {
+		n, err := c.route.finish()
+		if err != nil {
+			return err
+		}
+		c.rowsIn += n
+	}
 	rows := c.afterRows
 	c.afterRows = nil
 	for _, row := range rows {
@@ -807,6 +817,12 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		autoGenerateSerialValues(c.ctx, c.plan.Table.Name, c.cols, row, c.missing)
 	}
 
+	if c.route != nil {
+		if routed, err := c.route.store(row, c.lineLen, c.hasRowBefore); routed || err != nil {
+			return err
+		}
+	}
+
 	// BEFORE ROW INSERT triggers see the row with its defaults and may
 	// replace or suppress it; constraints check what they return (PG
 	// CopyFrom: ExecBRInsertTriggers precedes ExecConstraints). A
@@ -820,6 +836,11 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 			return nil
 		}
 		row = newRow
+		if c.route != nil {
+			if err := c.route.localStays(row); err != nil {
+				return err
+			}
+		}
 	}
 	// Stored generated columns are computed after the BEFORE ROW triggers
 	// and before the constraints check them, the INSERT path's order

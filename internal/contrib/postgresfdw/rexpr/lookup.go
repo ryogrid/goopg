@@ -36,7 +36,7 @@ func (c *Catalog) operators(name string, kind byte) []candidate {
 		add(o)
 	}
 	if c.mem != nil {
-		for _, u := range c.mem.UserOperatorsByName(name) {
+		for _, u := range c.mem.UserOperatorsByName(name, c.db) {
 			if c.schemaPosition(c.schemaName(u.NamespaceOID)) < 0 {
 				continue
 			}

@@ -1,0 +1,320 @@
+# setup
+CREATE TABLE pt (a int, b text) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE p1 (a int, b text) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE p2 (b text, a int) SERVER s1 OPTIONS (schema_name 'r')
+CREATE TABLE p3 (a int, b text)
+CREATE TABLE p4 (b text, x int, a int)
+ALTER TABLE p4 DROP COLUMN x
+ALTER TABLE pt ATTACH PARTITION p1 FOR VALUES IN (1)
+ALTER TABLE pt ATTACH PARTITION p2 FOR VALUES IN (2)
+ALTER TABLE pt ATTACH PARTITION p3 FOR VALUES IN (3)
+ALTER TABLE pt ATTACH PARTITION p4 FOR VALUES IN (4)
+CREATE TABLE loc (a int, b text)
+INSERT INTO loc VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four')
+CREATE FUNCTION localf(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'
+# insert
+INSERT INTO pt VALUES (1, 'foo')
+INSERT INTO pt VALUES (1, 'bar') RETURNING *
+INSERT INTO pt VALUES (2, 'baz')
+INSERT INTO pt VALUES (2, 'qux') RETURNING *, a + 1
+INSERT INTO pt VALUES (1, 'test1'), (2, 'test2'), (3, 'test3'), (4, 'test4') RETURNING *
+INSERT INTO pt (b, a) SELECT b, a FROM loc RETURNING b
+INSERT INTO pt VALUES (1, 'x'), (9, 'none')
+INSERT INTO pt VALUES (2, 'ret') RETURNING tableoid::regclass, a
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+WITH r AS (INSERT INTO pt VALUES (1, 'cte1'), (4, 'cte4') RETURNING *) SELECT * FROM r
+INSERT INTO pt VALUES (1, NULL), (3, NULL)
+PREPARE ins(int, text) AS INSERT INTO pt VALUES ($1, $2) RETURNING *
+EXECUTE ins(1, 'p1')
+EXECUTE ins(3, 'p3')
+EXECUTE ins(2, 'p2')
+INSERT INTO pt VALUES (1, 'in') RETURNING b IN ('in', 'x'), a = ANY (ARRAY[1, 2])
+INSERT INTO p1 VALUES (1, 'in') RETURNING b IN ('in', 'x')
+UPDATE pt SET a = 1 WHERE a = 3 AND b = 'p3' RETURNING b IN ('p3', 'x')
+UPDATE pt SET b = 'xx' WHERE b = 'in' RETURNING a IN (1, 2), b IN ('xx', 'y')
+DELETE FROM pt WHERE b = 'xx' RETURNING b IN ('xx', 'x')
+INSERT INTO pt VALUES (2, 'sub') RETURNING (SELECT max(loc.b) FROM loc WHERE loc.a = pt.a), pt
+DELETE FROM pt
+SELECT count(*) FROM pt
+MERGE INTO pt USING loc ON (pt.a = loc.a) WHEN MATCHED THEN DO NOTHING
+# on conflict
+CREATE TABLE cf (a int, b text) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE uq PARTITION OF cf FOR VALUES IN (1) SERVER s1 OPTIONS (schema_name 'r')
+CREATE TABLE cf2 PARTITION OF cf FOR VALUES IN (2)
+INSERT INTO cf VALUES (1, 'foo'), (2, 'bar') ON CONFLICT DO NOTHING RETURNING *
+INSERT INTO cf VALUES (1, 'foo'), (2, 'baz') ON CONFLICT DO NOTHING RETURNING *
+INSERT INTO cf VALUES (1, 'foo') ON CONFLICT DO NOTHING
+INSERT INTO cf VALUES (1, 'foo')
+INSERT INTO cf VALUES (1, 'bar') ON CONFLICT (a) DO NOTHING
+INSERT INTO cf VALUES (1, 'bar') ON CONFLICT (a) DO UPDATE SET b = excluded.b
+SELECT * FROM cf ORDER BY a, b
+# remote triggers
+\remote CREATE TRIGGER t1 BEFORE INSERT ON r.p1 FOR EACH ROW EXECUTE FUNCTION r.trgf()
+\remote CREATE TRIGGER t2 BEFORE INSERT ON r.p2 FOR EACH ROW EXECUTE FUNCTION r.trgf()
+INSERT INTO pt VALUES (1, 'test1'), (2, 'test2') RETURNING *
+WITH r AS (INSERT INTO pt VALUES (1, 'test1'), (2, 'test2') RETURNING *) SELECT * FROM r
+\remote DROP TRIGGER t2 ON r.p2
+DELETE FROM pt
+# update
+INSERT INTO pt VALUES (1, 'foo'), (3, 'qux'), (4, 'quux')
+UPDATE pt SET a = 3 WHERE b = 'foo' RETURNING *
+UPDATE pt SET a = 1 WHERE b = 'qux' RETURNING *
+UPDATE pt SET a = 1 WHERE a = 3 RETURNING *
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+UPDATE pt SET a = 1 WHERE a IN (3, 4) RETURNING tableoid::regclass, *
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+UPDATE pt SET a = 1 WHERE b = 'nothing'
+\remote DROP TRIGGER t1 ON r.p1
+DELETE FROM pt
+INSERT INTO pt VALUES (1, 'a1'), (2, 'a2'), (3, 'a3'), (4, 'a4')
+UPDATE pt SET b = b || '+'
+UPDATE pt SET b = b || '-' RETURNING *
+UPDATE pt SET b = b || localf(a) RETURNING *
+UPDATE pt SET b = b || '=' WHERE localf(a) > 1 RETURNING a, b
+UPDATE pt SET b = 'x' WHERE a = 2 RETURNING *
+UPDATE pt SET a = 2 WHERE a > 2 RETURNING *
+UPDATE pt SET a = 2 WHERE a = 4 RETURNING b
+UPDATE pt SET a = a + 1 WHERE a = 3 RETURNING a, b
+UPDATE pt SET a = 9 WHERE a = 4
+UPDATE pt SET a = 1
+UPDATE pt SET a = 1 WHERE a IN (1, 4)
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+PREPARE upd(int) AS UPDATE pt SET b = b || 'p' WHERE a = $1 RETURNING *
+EXECUTE upd(2)
+EXECUTE upd(4)
+UPDATE pt SET b = 'where' WHERE ctid = '(0,1)' AND a = 77
+UPDATE ONLY pt SET b = 'only'
+# update from
+DELETE FROM pt
+INSERT INTO pt VALUES (1, 'a1'), (2, 'a2'), (3, 'a3'), (4, 'a4')
+UPDATE pt SET b = loc.b FROM loc WHERE pt.a = loc.a RETURNING pt.a, pt.b, loc.b
+UPDATE pt SET b = pt.b || loc.a FROM loc WHERE pt.a = loc.a AND loc.a > 2
+UPDATE pt SET a = 1 FROM (VALUES (3), (4)) s(x) WHERE a = s.x RETURNING *
+UPDATE pt SET a = 1 FROM (VALUES (3), (4)) s(x) WHERE a = s.x AND a > 2 RETURNING *
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+UPDATE pt SET b = 'in' WHERE a IN (SELECT a FROM loc WHERE b LIKE 't%') RETURNING *
+INSERT INTO pt VALUES (3, 'a3'), (4, 'a4')
+UPDATE pt SET b = (SELECT b FROM loc WHERE loc.a = pt.a)
+SELECT * FROM pt ORDER BY 1, 2
+# delete
+DELETE FROM pt WHERE a = 1 RETURNING *
+DELETE FROM pt USING loc WHERE pt.a = loc.a AND loc.a IN (2, 4) RETURNING pt.a, pt.b, loc.b
+DELETE FROM pt RETURNING *
+INSERT INTO pt VALUES (1, 'a1'), (2, 'a2'), (3, 'a3'), (4, 'a4')
+DELETE FROM pt WHERE localf(a) IN (1, 4) RETURNING tableoid::regclass, a
+DELETE FROM pt WHERE a IN (SELECT a FROM loc WHERE a < 3)
+SELECT * FROM pt
+WITH d AS (DELETE FROM pt RETURNING *) SELECT count(*) FROM d
+# errors
+INSERT INTO pt VALUES (1, 'a1'), (3, 'a3')
+UPDATE p1 SET a = 2
+UPDATE pt SET a = 2 WHERE a = 1
+BEGIN
+DECLARE c CURSOR FOR SELECT * FROM pt
+FETCH c
+UPDATE pt SET b = 'c' WHERE CURRENT OF c
+ROLLBACK
+BEGIN
+UPDATE pt SET b = 'rolled back'
+SELECT * FROM pt ORDER BY a
+ROLLBACK
+SELECT * FROM pt ORDER BY a
+ALTER FOREIGN TABLE p1 OPTIONS (ADD updatable 'false')
+INSERT INTO pt VALUES (1, 'no')
+INSERT INTO pt VALUES (3, 'yes')
+UPDATE pt SET b = 'no'
+DELETE FROM pt
+UPDATE pt SET b = 'yes' WHERE a = 3
+UPDATE pt SET a = 1 WHERE a = 3
+ALTER FOREIGN TABLE p1 OPTIONS (DROP updatable)
+CREATE ROLE joe
+GRANT ALL ON pt TO joe
+SET ROLE joe
+INSERT INTO pt VALUES (1, 'joe')
+INSERT INTO pt VALUES (3, 'joe')
+UPDATE pt SET a = 1 WHERE a = 3
+UPDATE pt SET b = 'joe' WHERE a = 1
+RESET ROLE
+DELETE FROM pt
+# batches
+CREATE TABLE bt (a int, b text) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE b1 PARTITION OF bt FOR VALUES IN (1) SERVER s1 OPTIONS (schema_name 'r', batch_size '2')
+CREATE FOREIGN TABLE b2 PARTITION OF bt FOR VALUES IN (2) SERVER s1 OPTIONS (schema_name 'r', batch_size '10')
+CREATE TABLE b3 PARTITION OF bt FOR VALUES IN (3)
+INSERT INTO bt SELECT g % 3 + 1, 'r' || g FROM generate_series(1, 20) g
+SELECT tableoid::regclass, * FROM bt ORDER BY 1, 2, length(b), b
+INSERT INTO bt SELECT g % 3 + 1, 's' || g FROM generate_series(1, 6) g RETURNING *
+UPDATE bt SET a = 1 WHERE a = 3
+SELECT tableoid::regclass, count(*) FROM bt GROUP BY 1 ORDER BY 1
+DELETE FROM bt
+\copy bt FROM STDIN | 1	foo | 1	bar | 2	baz | 3	loc | 2	qux | 1	test1 | 2	test2
+SELECT tableoid::regclass, * FROM bt ORDER BY 1, 2, 3
+\copy bt FROM STDIN | 1	foo | 9	bar
+\copy pt FROM STDIN | 1	foo | 2	qux | 3	three | 4	four
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+\copy pt (b, a) FROM STDIN | foo	1 | qux	2 | x	4
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+\copy cf FROM STDIN | 1	dup | 2	x
+DELETE FROM bt
+DELETE FROM pt
+# local triggers
+CREATE TABLE tr (a int, b text) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE tr1 PARTITION OF tr FOR VALUES IN (1) SERVER s1 OPTIONS (schema_name 'r', table_name 'tr', batch_size '10')
+CREATE TABLE tr2 PARTITION OF tr FOR VALUES IN (2)
+CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE NOTICE ''% % % % % old=% new=%'', TG_NAME, TG_TABLE_NAME, TG_WHEN, TG_LEVEL, TG_OP, OLD, NEW; IF TG_WHEN = ''BEFORE'' AND TG_OP <> ''DELETE'' THEN NEW.b := NEW.b || ''*''; RETURN NEW; END IF; RETURN OLD; END'
+CREATE TRIGGER f_before BEFORE INSERT OR UPDATE OR DELETE ON tr1 FOR EACH ROW EXECUTE FUNCTION note()
+CREATE TRIGGER f_after AFTER INSERT OR UPDATE OR DELETE ON tr1 FOR EACH ROW EXECUTE FUNCTION note()
+INSERT INTO tr VALUES (1, 'x'), (2, 'y'), (1, 'z') RETURNING *
+UPDATE tr SET b = b || 'u' RETURNING *
+\copy tr FROM STDIN | 1	copy | 2	copy
+UPDATE tr SET a = 1 WHERE a = 2
+DELETE FROM tr WHERE a = 1
+DROP TRIGGER f_before ON tr1
+DROP TRIGGER f_after ON tr1
+CREATE TRIGGER p_after AFTER INSERT OR UPDATE OR DELETE ON tr FOR EACH ROW EXECUTE FUNCTION note()
+INSERT INTO tr VALUES (1, 'x')
+UPDATE tr SET b = 'u'
+DELETE FROM tr
+DROP TRIGGER p_after ON tr
+CREATE FUNCTION move() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := 3 - NEW.a; RETURN NEW; END'
+CREATE TRIGGER p_before BEFORE INSERT ON tr FOR EACH ROW EXECUTE FUNCTION move()
+INSERT INTO tr VALUES (1, 'x')
+INSERT INTO tr VALUES (2, 'x')
+SELECT * FROM tr
+DROP TRIGGER p_before ON tr
+CREATE FUNCTION stmt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE NOTICE ''% % %'', TG_WHEN, TG_LEVEL, TG_OP; RETURN NULL; END'
+CREATE TRIGGER s_before BEFORE INSERT OR UPDATE OR DELETE ON tr FOR EACH STATEMENT EXECUTE FUNCTION stmt()
+CREATE TRIGGER s_after AFTER INSERT OR UPDATE OR DELETE ON tr FOR EACH STATEMENT EXECUTE FUNCTION stmt()
+INSERT INTO tr VALUES (1, 'x'), (2, 'y')
+UPDATE tr SET b = 'v' RETURNING *
+DELETE FROM tr
+# moves by triggers
+CREATE TRIGGER p_before BEFORE INSERT ON tr FOR EACH ROW EXECUTE FUNCTION move()
+\copy tr FROM STDIN | 2	copy
+DROP TRIGGER p_before ON tr
+CREATE TRIGGER mv BEFORE UPDATE ON tr2 FOR EACH ROW EXECUTE FUNCTION move()
+INSERT INTO tr VALUES (2, 'y')
+UPDATE tr SET b = 'moved' WHERE a = 2 RETURNING tableoid::regclass, *
+SELECT tableoid::regclass, * FROM tr
+DROP TRIGGER mv ON tr2
+DELETE FROM tr
+# transition tables
+CREATE TABLE tt (a text, b int) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE tt1 PARTITION OF tt FOR VALUES IN ('AAA') SERVER s1 OPTIONS (schema_name 'r', table_name 'tt')
+INSERT INTO tt1 VALUES ('AAA', 42)
+CREATE FUNCTION ttf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'
+CREATE TRIGGER ti AFTER INSERT ON tt REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION ttf()
+CREATE TRIGGER tu AFTER UPDATE ON tt REFERENCING OLD TABLE AS old_table NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION ttf()
+CREATE TRIGGER td AFTER DELETE ON tt REFERENCING OLD TABLE AS old_table FOR EACH STATEMENT EXECUTE FUNCTION ttf()
+INSERT INTO tt VALUES ('AAA', 42)
+\copy tt FROM STDIN | AAA	42
+\sql UPDATE tt SET b = b + 1
+UPDATE tt SET b = b + 1
+UPDATE tt SET b = b + 1 WHERE b = 0
+\sql DELETE FROM tt
+DELETE FROM tt
+ALTER FOREIGN TABLE tt1 OPTIONS (ADD batch_size '10')
+INSERT INTO tt VALUES ('AAA', 42)
+\copy tt FROM STDIN | AAA	42
+DROP TABLE tt
+# views
+CREATE TABLE wp (a int, b int) PARTITION BY RANGE (a)
+CREATE FOREIGN TABLE wco PARTITION OF wp FOR VALUES FROM (0) TO (100) SERVER s1 OPTIONS (schema_name 'r')
+CREATE VIEW rw AS SELECT * FROM wp WHERE a < b WITH CHECK OPTION
+INSERT INTO rw VALUES (0, 5)
+INSERT INTO rw VALUES (0, 15)
+SELECT * FROM wco
+\sql UPDATE rw SET b = b + 5
+UPDATE rw SET b = b + 5
+UPDATE rw SET b = b + 15
+SELECT * FROM wco
+ALTER FOREIGN TABLE wco OPTIONS (ADD batch_size '10')
+INSERT INTO rw VALUES (0, 15), (0, 5)
+SELECT * FROM wco
+GRANT ALL ON rw TO joe
+SET ROLE joe
+INSERT INTO rw VALUES (1, 25)
+UPDATE rw SET b = 26 WHERE a = 1 RETURNING *
+RESET ROLE
+INSERT INTO p1 VALUES (1, 'x')
+CREATE VIEW inv AS SELECT a, b IN ('x', 'y') AS f FROM p1
+SELECT f FROM inv
+SELECT f FROM (SELECT b = ANY (ARRAY['x', 'y']) AS f FROM p1) s
+DELETE FROM p1
+CREATE TABLE d0 (a int, b text, c numeric) PARTITION BY RANGE (a)
+CREATE TABLE d1 (c numeric, a int, b text) PARTITION BY RANGE (a)
+ALTER TABLE d0 ATTACH PARTITION d1 FOR VALUES FROM (1) TO (10)
+CREATE FOREIGN TABLE deep (b text, c numeric, a int) SERVER s1 OPTIONS (schema_name 'r')
+ALTER TABLE d1 ATTACH PARTITION deep FOR VALUES FROM (1) TO (10)
+CREATE VIEW dv AS SELECT * FROM d0 WHERE a < 5 WITH CHECK OPTION
+INSERT INTO d0 (a) VALUES (1), (5)
+UPDATE dv SET b = 'text', c = 123.456
+UPDATE dv SET a = 7 RETURNING *
+SELECT * FROM d0 ORDER BY a
+DELETE FROM dv RETURNING c, a
+# inheritance
+CREATE TABLE bar (f1 int, f2 int)
+CREATE FOREIGN TABLE bar2 (f3 int) INHERITS (bar) SERVER s1 OPTIONS (schema_name 'r')
+CREATE TABLE foo (f1 int, f2 int)
+CREATE FOREIGN TABLE foo2 (f3 int) INHERITS (foo) SERVER s1 OPTIONS (schema_name 'r')
+INSERT INTO foo VALUES (1, 1), (3, 3)
+INSERT INTO foo2 VALUES (2, 2, 2), (4, 4, 4)
+INSERT INTO bar VALUES (1, 11), (2, 22), (6, 66)
+INSERT INTO bar2 VALUES (3, 33, 33), (4, 44, 44), (7, 77, 77)
+UPDATE bar SET f2 = f2 + 100 WHERE f1 IN (SELECT f1 FROM foo)
+SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2
+UPDATE bar SET f2 = f2 + 100 FROM (SELECT f1 FROM foo UNION ALL SELECT f1 + 3 FROM foo) ss WHERE bar.f1 = ss.f1
+SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2
+DELETE FROM foo WHERE f1 < 5 RETURNING *
+UPDATE bar SET f2 = f2 + 100 RETURNING *
+UPDATE bar SET f2 = f2 + 100 RETURNING tableoid::regclass, *
+UPDATE ONLY bar SET f2 = 0 WHERE f1 = 6 RETURNING *
+UPDATE bar2 SET f3 = 1 WHERE f1 = 7 RETURNING *
+BEGIN
+DECLARE c CURSOR FOR SELECT * FROM bar WHERE f1 = 7
+FETCH c
+UPDATE bar SET f2 = NULL WHERE CURRENT OF c
+ROLLBACK
+CREATE FUNCTION tnote() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE NOTICE ''% % % old=% new=%'', TG_NAME, TG_WHEN, TG_OP, OLD, NEW; IF TG_OP = ''DELETE'' THEN RETURN OLD; END IF; RETURN NEW; END'
+CREATE TRIGGER before_row BEFORE UPDATE OR DELETE ON bar2 FOR EACH ROW EXECUTE FUNCTION tnote()
+CREATE TRIGGER after_row AFTER UPDATE OR DELETE ON bar2 FOR EACH ROW EXECUTE FUNCTION tnote()
+UPDATE bar SET f2 = f2 + 100
+DELETE FROM bar WHERE f2 < 600
+SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2
+DROP TRIGGER before_row ON bar2
+DROP TRIGGER after_row ON bar2
+CREATE TRIGGER tcap AFTER UPDATE ON bar REFERENCING OLD TABLE AS old_table FOR EACH STATEMENT EXECUTE FUNCTION tnote()
+UPDATE bar SET f2 = f2 + 1
+CREATE FOREIGN TABLE root (a int, b text) SERVER s1 OPTIONS (schema_name 'r')
+CREATE TABLE rootc (x int) INHERITS (root)
+INSERT INTO root VALUES (1, 'foreign')
+INSERT INTO rootc VALUES (2, 'local', 5)
+UPDATE root SET b = b || '!' RETURNING *
+UPDATE root SET b = b || localf(a) RETURNING *
+UPDATE root SET b = loc.b FROM loc WHERE root.a = loc.a RETURNING *
+DELETE FROM root USING loc WHERE root.a = loc.a AND loc.a = 2 RETURNING root.*
+DELETE FROM root
+# join with a foreign table
+CREATE TABLE parent (a int, b text)
+CREATE FOREIGN TABLE remt1 (a int, b text) SERVER s1 OPTIONS (schema_name 'r', table_name 'root')
+CREATE FOREIGN TABLE remt2 (a int, b text) SERVER s1 OPTIONS (schema_name 'r', table_name 'o')
+ALTER FOREIGN TABLE remt1 INHERIT parent
+INSERT INTO remt1 VALUES (1, 'foo'), (2, 'bar')
+UPDATE parent SET b = parent.b || remt2.b FROM remt2 WHERE parent.a = remt2.a RETURNING *
+DELETE FROM parent USING remt2 WHERE parent.a = remt2.a RETURNING parent
+# explain
+INSERT INTO pt VALUES (1, 'a1'), (3, 'a3')
+\sql UPDATE pt SET b = 'x' WHERE a = 1 OR a = 2
+\sql UPDATE pt SET b = 'x' WHERE a = 1 RETURNING *
+\sql UPDATE pt SET b = 'x' WHERE localf(a) = 1
+\sql DELETE FROM pt WHERE a < 3
+\sql DELETE FROM pt WHERE a = 3
+\sql UPDATE pt SET b = b || loc.b FROM loc WHERE pt.a = loc.a
+EXPLAIN (COSTS OFF) UPDATE pt SET b = 'x' WHERE a < 4
+EXPLAIN (COSTS OFF) DELETE FROM pt
+EXPLAIN (VERBOSE, COSTS OFF) UPDATE pt SET b = 'x' WHERE localf(a) = 1
+EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM pt WHERE a = 1
+EXPLAIN (COSTS OFF) DELETE FROM bar WHERE f1 = 1
+EXPLAIN (COSTS OFF, FORMAT JSON) DELETE FROM pt WHERE a > 1
+EXPLAIN (COSTS OFF, ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE pt SET b = b || 'y'
+SELECT * FROM pt ORDER BY a

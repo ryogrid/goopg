@@ -380,11 +380,40 @@ func TestColumnNDistinctOverride(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			col := &catalog.Column{Options: tc.options}
-			nd, ok := columnNDistinctOverride(col, rows)
+			nd, ok := columnNDistinctOverride(col, rows, false)
 			if ok != tc.wantOK || nd != tc.wantND {
 				t.Errorf("columnNDistinctOverride(%v)=(%d,%v) want (%d,%v)", tc.options, nd, ok, tc.wantND, tc.wantOK)
 			}
 		})
+	}
+	col := &catalog.Column{Options: []string{"n_distinct=5", "n_distinct_inherited=7"}}
+	if nd, ok := columnNDistinctOverride(col, rows, true); !ok || nd != 7 {
+		t.Errorf("inheritance tree: (%d,%v)", nd, ok)
+	}
+}
+
+// The sample of a stream never holds more rows than wanted, reads only the rows
+// it takes, and is spread over the stream.
+func TestSampleReservoir(t *testing.T) {
+	const target, total = 100, 20000
+	s := newSampleReservoir(target, rand.New(rand.NewSource(1)))
+	reads := 0
+	for i := range total {
+		if err := s.Offer(func() (Row, error) { reads++; return Row{NewIntDatum(int64(i))}, nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.Len() != target || cap(s.rows) > 2*target || s.Seen() != total || reads > total/10 {
+		t.Fatalf("%d rows (cap %d) of %v, %d read", s.Len(), cap(s.rows), s.Seen(), reads)
+	}
+	late := 0
+	for _, r := range s.rows {
+		if r[0].Int >= total/2 {
+			late++
+		}
+	}
+	if late < target/4 || late > 3*target/4 {
+		t.Errorf("%d of %d rows are from the second half", late, target)
 	}
 }
 

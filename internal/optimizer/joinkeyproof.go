@@ -143,7 +143,11 @@ func resolveBaseColumn(idx int, child Node) (baseColumnRef, bool) {
 	case *SeqScan:
 		return baseColumnOfTable(x, x.Table, x.UniqueKeys, idx)
 	case *ForeignScan:
-		return baseColumnOfTable(x, x.Table, nil, idx)
+		rel, col := x.RelColumn(idx)
+		if rel == nil {
+			return baseColumnRef{}, false
+		}
+		return baseColumnOfTable(rel, rel.Table, nil, col)
 	case *IndexScan:
 		// Heap-fetching probe: output schema is the table's column order,
 		// same as *SeqScan.
@@ -564,6 +568,9 @@ func soleBaseScan(n Node) Node {
 	case *SeqScan:
 		return x
 	case *ForeignScan:
+		if x.Rels != nil {
+			return nil
+		}
 		return x
 	case *IndexScan:
 		return x

@@ -3901,7 +3901,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		}
 		if s.IfNotExists {
 			o.ctx.Notices = append(o.ctx.Notices,
-				fmt.Sprintf("relation %q already exists, skipping", s.Name.String()))
+				fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name))
 			return nil
 		}
 		// TEMP TABLE shadows the permanent table: save the permanent table for
@@ -3935,7 +3935,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				}
 			}()
 		} else {
-			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation %q already exists", s.Name.String())}
+			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 		}
 	}
 afterExistsCheck:
@@ -5608,6 +5608,9 @@ afterExistsCheck:
 			return err
 		}
 	}
+	if err := o.bindTableOperators(s, cols); err != nil {
+		return err
+	}
 	createTable := o.createTableHonoringPendingDrop
 	if s.ForeignServer != "" {
 		createTable = o.registerTableHonoringPendingDrop
@@ -7276,6 +7279,9 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	if err != nil {
 		return err
 	}
+	if err := o.bindTableOperators(s, cols); err != nil {
+		return err
+	}
 	tbl, err := o.ctx.Catalog.CreateTable(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
@@ -7972,6 +7978,9 @@ func defaultExprToSQL(e parser.Expr) string {
 		for _, a := range v.Args {
 			args = append(args, defaultExprToSQL(a))
 		}
+		if v.Operator != nil {
+			return v.OperatorSQL(args)
+		}
 		name := v.Name.Name
 		if v.Name.Schema != "" {
 			name = v.Name.Schema + "." + name
@@ -8345,7 +8354,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	}
 	if !s.OrReplace {
 		if existing, ok := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok && existing.View == nil {
-			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation %q already exists", s.Name.String())}
+			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 		}
 	}
 	// Compute the column count + names. Use planSchema (which expands
@@ -8433,6 +8442,11 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	}
 	// M0149-0001h1a81a: the view's date/time literals are read now, under
 	// this session's TimeZone and DateStyle, as PG's parse analysis does.
+	if text, q, ok, err := bindViewOperators(o.ctx, s.RawDef); err != nil {
+		return err
+	} else if ok {
+		s.RawDef, s.Query = text, q
+	}
 	if text, q, ok := bindViewDateTimeLiterals(o.ctx, s.RawDef, o.planCatalog()); ok {
 		s.RawDef, s.Query = text, q
 	}
@@ -8538,7 +8552,7 @@ func deriveTargetName(e parser.Expr) string {
 	case *parser.ColumnRef:
 		return x.Column
 	case *parser.FuncCall:
-		return x.Name.Name
+		return x.Name.Name // empty for an operator
 	}
 	return ""
 }
@@ -9820,6 +9834,9 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// sits exactly here: after the access-method capability block and before
 	// transformRelOptions/index_reloptions. M0134-0170.
 	if s.HasPredicate {
+		if err := rejectUserOperators(o.ctx, s.Predicate, tbl.Columns, "index predicates"); err != nil {
+			return err
+		}
 		if merr := checkIndexPredicateMutability(s.Predicate, o.ctx.Catalog, s.Pos()); merr != nil {
 			return merr
 		}
@@ -9841,6 +9858,11 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// negative cases keeps reporting the mutability error rather than
 	// "relation already exists" — the same ordering constraint M0134-0160
 	// established for the reloption check above. M0134-0170.
+	for _, e := range s.ColExprs {
+		if err := rejectUserOperators(o.ctx, e, tbl.Columns, "index expressions"); err != nil {
+			return err
+		}
+	}
 	if merr := checkIndexExprMutability(s.ColExprs, o.ctx.Catalog, s.Pos()); merr != nil {
 		return merr
 	}
@@ -9853,7 +9875,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 		if s.IfNotExists {
 			return nil
 		}
-		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation %q already exists", idxName.String())}
+		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", idxName.Name)}
 	}
 	if s.OpClassWithOptions != "" {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
@@ -11676,6 +11698,11 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := validateCheckExprSystemColumns(act.CheckExpr); err != nil {
 					return err
 				}
+				checkExpr, err := bindCheckOperators(o.ctx, act.CheckExpr, tbl.Columns)
+				if err != nil {
+					return err
+				}
+				act.CheckExpr = checkExpr
 				// PG18: NO INHERIT constraints cannot be added to partitioned
 				// tables — ATAddCheckConstraint raises 42P16
 				// (tablecmds.c). Mirrors the CREATE TABLE sibling above
@@ -13496,6 +13523,11 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := validateDefaultExpr(act.DefaultExpr, act.Pos(), o.ctx); err != nil {
 					return err
 				}
+				def, err := bindTreeOperators(o.ctx, act.DefaultExpr, exprScope{}, "a default expression")
+				if err != nil {
+					return err
+				}
+				act.DefaultExpr = def
 			}
 			found := false
 			for i := range tbl.Columns {
@@ -14327,6 +14359,12 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	}
 	newColType, newColDeclared, rerr := resolveDomainColumnType(o.ctx, colTypeForDefault, col.Type.Schema, col.Type.Pos())
 	if rerr != nil {
+		return rerr
+	}
+	if col.DefaultExpr, rerr = bindTreeOperators(o.ctx, col.DefaultExpr, exprScope{}, "a default expression"); rerr != nil {
+		return rerr
+	}
+	if rerr = rejectGeneratedOperators(o.ctx, col.GeneratedExpr, append(slices.Clone(tbl.Columns), catalog.Column{Name: col.Name, Type: newColType})); rerr != nil {
 		return rerr
 	}
 	newCol := catalog.Column{
@@ -16650,7 +16688,7 @@ func (o *ddlOp) validateCheckConstraintRows(tbl *catalog.Table, conName, exprSQL
 		}
 		return &ExecError{Code: "42601", Pos: 0, Message: err.Error()}
 	}
-	planned, err := optimizer.ResolveIndexPredicate(expr, tbl)
+	planned, err := optimizer.ResolveExprOver(expr, o.planCatalog(), "CHECK", []*catalog.Table{tbl}, []string{""})
 	if err != nil {
 		// Convert *planner.PlanError so the wire layer renders a clean
 		// "ERROR:  <message>" line — returning the raw PlanError would let its
@@ -22784,6 +22822,11 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if err := checkForeignTrigger(tbl, catalog.TriggerTiming(s.Timing), s.IsConstraint, s.OldTransitionTable != "" || s.NewTransitionTable != ""); err != nil {
 		return err
 	}
+	whenExpr, err := bindTreeOperators(o.ctx, s.WhenExpr, exprScope{construct: "WHEN",
+		tables: []*catalog.Table{tbl, tbl}, aliases: []string{"new", "old"}}, "this trigger")
+	if err != nil {
+		return err
+	}
 	trig := catalog.Trigger{
 		Name:               s.Name,
 		OID:                o.ctx.Catalog.AllocOID(),
@@ -22796,7 +22839,7 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 		InitDeferred:       s.InitDeferred,
 		OldTransitionTable: s.OldTransitionTable,
 		NewTransitionTable: s.NewTransitionTable,
-		WhenExpr:           s.WhenExpr,
+		WhenExpr:           whenExpr,
 		ForEachRow:         s.ForEachRow,
 		FuncName:           s.FuncName.Name,
 		FuncSchema:         s.FuncName.Schema,
@@ -22934,17 +22977,27 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 	if public || len(roles) == 0 {
 		roles = []uint32{0}
 	}
+	policy := tableScope("POLICY", tbl.Columns)
+	policy.aliases[0] = tbl.Name
+	usingExpr, err := bindTreeOperators(o.ctx, s.Using, policy, "this policy")
+	if err != nil {
+		return err
+	}
+	withCheck, err := bindTreeOperators(o.ctx, s.WithCheck, policy, "this policy")
+	if err != nil {
+		return err
+	}
 	pol := catalog.PolicyInfo{
 		Name:       s.Name,
 		OID:        o.ctx.Catalog.AllocOID(),
 		Command:    cmd,
 		Permissive: s.Permissive,
 		Roles:      roles,
-		Using:      s.Using,
-		WithCheck:  s.WithCheck,
+		Using:      usingExpr,
+		WithCheck:  withCheck,
 
-		UsingSQL:     s.UsingSQL,
-		WithCheckSQL: s.WithCheckSQL,
+		UsingSQL:     boundSource(s.Using, usingExpr, s.UsingSQL),
+		WithCheckSQL: boundSource(s.WithCheck, withCheck, s.WithCheckSQL),
 	}
 	// A new slice: a rollback puts the old one back.
 	tbl.Policies = append(slices.Clone(tbl.Policies), pol)
@@ -23771,10 +23824,10 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// errors (e.g. division by zero) from constant folding in the query.
 	if _, exists := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
 		if s.IfNotExists {
-			o.ctx.AddNotice(fmt.Sprintf("relation %q already exists, skipping", s.Name.String()))
+			o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name))
 			return nil
 		}
-		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation %q already exists", s.Name.String())}
+		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 	}
 	// Plan the SELECT query to determine output columns. Uses the same
 	// search-path/dbOid-aware o.planCatalog() every planner.Plan call in this
@@ -23815,6 +23868,11 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 			name = s.ColumnAliases[i]
 		}
 		cols[i] = catalog.Column{Name: name, Type: sc.Type, Ordinal: i}
+	}
+	if text, q, ok, err := bindViewOperators(o.ctx, s.RawDef); err != nil {
+		return err
+	} else if ok {
+		s.RawDef, s.Query = text, q
 	}
 	tbl, err := o.ctx.Catalog.CreateTable(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
@@ -24932,7 +24990,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		}
 		// Validate left type (non-schema-qualified).
 		if leftType != "" && leftType != "none" {
-			if dropCompatCanonicalType(leftType) == "" && !o.isUserTypeName(leftType) {
+			if operandTypeOID(o.ctx, leftType) == 0 && !o.isUserTypeName(leftType) {
 				if s.IfExists {
 					// Unknown type in operator args → PG says "type X does not exist, skipping"
 					o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", leftType))
@@ -24944,7 +25002,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		}
 		// Validate right type.
 		if rightType != "" && rightType != "none" {
-			if dropCompatCanonicalType(rightType) == "" && !o.isUserTypeName(rightType) {
+			if operandTypeOID(o.ctx, rightType) == 0 && !o.isUserTypeName(rightType) {
 				if s.IfExists {
 					o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", rightType))
 					return nil
@@ -24963,47 +25021,19 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			rightCanon = rightType
 		}
 		opName := opNameObj.Name
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			if op := o.findUserOperator(im, opNameObj.Schema, opName, leftType, rightType); op != nil {
+				im.DropCompatObject("operator", opName+"("+leftCanon+","+rightCanon+")")
+				im.DropUserOperator(userOperatorSchema(im, op), opName, op.LeftType, op.RightType, o.ctx.CurrentDatabaseOid)
+				// B2.2 slice 3: stamp xmax on the operator's pg_operator
+				// heap row (kind 84 retired).
+				deleteOperatorCatalogRow(o.ctx, op.OID)
+				return nil
+			}
+		}
 		if s.IfExists {
 			o.ctx.AddNotice(fmt.Sprintf("operator %s does not exist, skipping", opName))
 			return nil
-		}
-		// Existence check: the dedicated operator registry (catalog.UserOperator)
-		// is the restart-durable source of truth as of loop #65's CREATE/DROP
-		// OPERATOR WAL persistence — unlike the ephemeral compatObjects registry
-		// below, RegisterUserOperatorDuringRecovery repopulates it on replay.
-		// Gating existence on compatObjects alone (the pre-loop-66 behavior)
-		// meant a `DROP OPERATOR` on any user operator surviving a restart
-		// spuriously failed with 42883 even though pg_operator still listed it
-		// (looked like a "=...=-shaped symbol" lexer quirk when first noticed —
-		// it reproduces for any operator symbol, e.g. `~~~`, once persisted
-		// across a restart; see deferral ledger loop #65 row).
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			schema := opNameObj.Schema
-			if schema == "" {
-				schema = "public"
-			}
-			// NONE spells the missing operand of a prefix operator, which
-			// CREATE OPERATOR registers with an empty LEFTARG (M0148-0001j3).
-			lt, rt := leftType, rightType
-			if _, found := im.LookupUserOperator(schema, opName, lt, rt); !found {
-				if strings.EqualFold(lt, "none") {
-					lt = ""
-				}
-				if strings.EqualFold(rt, "none") {
-					rt = ""
-				}
-			}
-			if existing, found := im.LookupUserOperator(schema, opName, lt, rt); found {
-				// Best-effort cleanup of the compat registry too; absent (e.g.
-				// after a restart) is expected and not an error.
-				key := opName + "(" + leftCanon + "," + rightCanon + ")"
-				im.DropCompatObject("operator", key)
-				im.DropUserOperator(schema, opName, lt, rt)
-				// B2.2 slice 3: stamp xmax on the operator's pg_operator
-				// heap row (kind 84 retired).
-				deleteOperatorCatalogRow(o.ctx, existing.OID)
-				return nil
-			}
 		}
 		return &ExecError{Code: "42883", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator does not exist: %s %s %s", leftCanon, opName, rightCanon)}
@@ -25507,34 +25537,6 @@ func isKnownUserType(im *catalog.InMemory, name string) bool {
 	return kind != typeKindNone
 }
 
-// resolveOperatorSupportFunc resolves a CREATE/ALTER OPERATOR RESTRICT=/JOIN=
-// selectivity estimator function reference to a pg_proc OID exactly like the
-// FUNCTION= clause: first the user routine registry, then the hand-curated
-// builtin table for an unqualified/pg_catalog-qualified name. Returns 0 for a
-// zero-value reference (no clause given / explicit NONE) or no match — the
-// caller decides whether that means "leave the estimator unset/cleared" or
-// "function does not exist". M0119-0004 (DU-002).
-func (o *ddlOp) resolveOperatorSupportFunc(ref parser.ObjectName) uint32 {
-	if ref.Name == "" {
-		return 0
-	}
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return 0
-	}
-	if rs := im.Routines(); rs != nil {
-		if overloads := rs.LookupByName(ref); len(overloads) == 1 {
-			return overloads[0].OID
-		}
-	}
-	if ref.Schema == "" || strings.EqualFold(ref.Schema, "pg_catalog") {
-		if b, ok := catalog.LookupBuiltinProc(ref.Name); ok {
-			return b.OID
-		}
-	}
-	return 0
-}
-
 // resolveOperatorRef resolves a COMMUTATOR/NEGATOR operand reference during
 // CREATE/ALTER OPERATOR, mirroring PG's get_other_operator/OperatorShellMake
 // (pg_operator.c): the referenced operator may already exist (real or a
@@ -25553,7 +25555,12 @@ func (o *ddlOp) resolveOperatorRef(ref parser.ObjectName, otherLeft, otherRight,
 	if otherSchema == "" {
 		otherSchema = ownSchema
 	}
-	if existing, ok := im.LookupUserOperator(otherSchema, ref.Name, otherLeft, otherRight); ok {
+	if ref.Schema == "" || strings.EqualFold(ref.Schema, "pg_catalog") {
+		if oid := builtinOperatorOID(ref.Name, operandTypeOID(o.ctx, otherLeft), operandTypeOID(o.ctx, otherRight)); oid != 0 {
+			return oid, false
+		}
+	}
+	if existing := o.findUserOperator(im, otherSchema, ref.Name, otherLeft, otherRight); existing != nil {
 		return existing.OID, false
 	}
 	if strings.EqualFold(otherSchema, ownSchema) && ref.Name == ownName &&
@@ -25564,7 +25571,8 @@ func (o *ddlOp) resolveOperatorRef(ref parser.ObjectName, otherLeft, otherRight,
 	if otherNsOID == 0 {
 		otherNsOID = ownNsOID
 	}
-	shell := im.EnsureUserOperatorShell(otherSchema, ref.Name, otherLeft, otherRight, otherNsOID)
+	shell := im.EnsureUserOperatorShell(otherSchema, ref.Name, otherLeft, otherRight, otherNsOID, o.ctx.CurrentDatabaseOid)
+	shell.LeftOID, shell.RightOID = operandTypeOID(o.ctx, otherLeft), operandTypeOID(o.ctx, otherRight)
 	return shell.OID, false
 }
 
@@ -25581,30 +25589,26 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 	if !ok {
 		return nil
 	}
-	schema := s.Name.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	op, found := im.LookupUserOperator(schema, s.Name.Name, s.LeftType, s.RightType)
-	if !found {
-		sig := s.Name.Name + "(" + operatorArgOrNone(s.LeftType) + "," + operatorArgOrNone(s.RightType) + ")"
-		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("operator does not exist: %s", sig)}
+	op := o.findUserOperator(im, s.Name.Schema, s.Name.Name, s.LeftType, s.RightType)
+	if op == nil {
+		sig := operatorSignature(o.ctx, s.Name.String(), operandTypeOID(o.ctx, s.LeftType), operandTypeOID(o.ctx, s.RightType))
+		return &ExecError{Code: "42883", Message: "operator does not exist: " + sig}
 	}
 	invalidDef := func(attr string) *ExecError {
 		return &ExecError{Code: "42P13", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator attribute %q cannot be changed if it has already been set", attr)}
 	}
 
+	schema := userOperatorSchema(im, op)
+
 	catalog.Track(im, op)
 	if s.RestrictSet {
 		if s.Restrict.Name == "" {
 			op.RestrictOID = 0
 		} else {
-			oid := o.resolveOperatorSupportFunc(s.Restrict)
-			if oid == 0 {
-				return &ExecError{Code: "42883", Pos: s.Pos(),
-					Message: fmt.Sprintf("function %s does not exist", s.Restrict.Name)}
+			oid, err := o.operatorEstimator(s.Restrict, false)
+			if err != nil {
+				return err
 			}
 			op.RestrictOID = oid
 		}
@@ -25613,10 +25617,9 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 		if s.Join.Name == "" {
 			op.JoinOID = 0
 		} else {
-			oid := o.resolveOperatorSupportFunc(s.Join)
-			if oid == 0 {
-				return &ExecError{Code: "42883", Pos: s.Pos(),
-					Message: fmt.Sprintf("function %s does not exist", s.Join.Name)}
+			oid, err := o.operatorEstimator(s.Join, true)
+			if err != nil {
+				return err
 			}
 			op.JoinOID = oid
 		}
@@ -25635,9 +25638,8 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 		}
 		op.CommutatorOID = otherOID
 		if !selfLink {
-			if other := im.LookupUserOperatorByOID(otherOID); other != nil && other.CommutatorOID == 0 {
-				catalog.Track(im, other)
-				other.CommutatorOID = op.OID
+			if err := linkOperator(im, op, otherOID, true); err != nil {
+				return err
 			}
 		}
 	}
@@ -25653,9 +25655,8 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 			return invalidDef("negator")
 		}
 		op.NegatorOID = otherOID
-		if other := im.LookupUserOperatorByOID(otherOID); other != nil && other.NegatorOID == 0 {
-			catalog.Track(im, other)
-			other.NegatorOID = op.OID
+		if err := linkOperator(im, op, otherOID, false); err != nil {
+			return err
 		}
 	}
 	if s.Merges != nil {
@@ -25671,15 +25672,6 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 		op.CanHash = *s.Hashes
 	}
 	return nil
-}
-
-// operatorArgOrNone renders an empty operator argument type as PG's "NONE"
-// display, matching op_signature_string's own unary-operator formatting.
-func operatorArgOrNone(t string) string {
-	if t == "" {
-		return "NONE"
-	}
-	return t
 }
 
 // execCompatNoop handles CompatNoopStmt (GRANT/REVOKE/COMMENT/CREATE RULE/etc).
@@ -25810,7 +25802,16 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// OperatorUpd), RESTRICT/JOIN, and MERGES/HASHES. A missing RIGHTARG
 		// (postfix operator) is rejected — PG14+ removed postfix operator
 		// support outright (DefineOperator, operatorcmds.c). DU-002 slice 407.
-		if s.OpFuncName.Name != "" {
+		if s.OpFuncName.Name == "" {
+			return &ExecError{Code: "42P13", Message: "operator function must be specified"}
+		} else {
+			schema, nsOID, err := o.creationSchema(s.ObjName.Schema)
+			if err != nil {
+				return err
+			}
+			if leftArg == "" && rightArg == "" {
+				return &ExecError{Code: "42P13", Message: "operator argument types must be specified"}
+			}
 			if rightArg == "" {
 				return &ExecError{Code: "42P13", Pos: s.Pos(),
 					Message: "operator right argument type must be specified",
@@ -25829,43 +25830,30 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			if err := checkSupportFunctionExecute(o.ctx, s.OpFuncName); err != nil {
 				return err
 			}
-			var funcOID uint32
-			var funcRetType string
-			if rs := im.Routines(); rs != nil {
-				if overloads := rs.LookupByName(s.OpFuncName); len(overloads) == 1 {
-					funcOID = overloads[0].OID
-					funcRetType = overloads[0].ReturnType.Name
+			var args []uint32
+			for _, t := range []string{leftArg, rightArg} {
+				if t == "" {
+					continue
 				}
-			}
-			if funcOID == 0 && (s.OpFuncName.Schema == "" || strings.EqualFold(s.OpFuncName.Schema, "pg_catalog")) {
-				// Not a user-created routine. Fall back to the hand-curated
-				// built-in pg_proc table, mirroring resolveTransformFunc's and
-				// CREATE CAST's identical fallback.
-				if b, ok := catalog.LookupBuiltinProc(s.OpFuncName.Name); ok {
-					funcOID = b.OID
-					funcRetType = b.RetType
-				} else {
-					var operands []uint32
-					for _, t := range []string{leftArg, rightArg} {
-						if oid := operandTypeOID(o.ctx, t); oid != 0 {
-							operands = append(operands, oid)
-						}
-					}
-					if oid, ok := catalog.LookupProcForNode(s.OpFuncName.Name, operands); ok {
-						funcOID = oid
-						if ret, _ := catalog.ProcResultType(oid); ret == catalog.TypeNameToOID("bool") {
-							funcRetType = "bool"
-						}
+				if !o.isUserTypeName(t) {
+					if _, err := regIdentifierInput(NewStringDatum(t), "regtype", o.ctx, 0); err != nil {
+						return err
 					}
 				}
+				oid := operandTypeOID(o.ctx, t)
+				args = append(args, oid)
 			}
-			schema := s.ObjName.Schema
-			if schema == "" {
-				schema = "public"
+			funcOID, funcRetType := lookupOperatorFunc(o.ctx, s.OpFuncName, args)
+			if funcOID == 0 {
+				return funcNotFound(o.ctx, s.OpFuncName, args)
 			}
-			nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if nsOID == 0 {
-				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			restrictOID, err := o.operatorEstimator(s.OpRestrictFuncName, false)
+			if err != nil {
+				return err
+			}
+			joinOID, err := o.operatorEstimator(s.OpJoinFuncName, true)
+			if err != nil {
+				return err
 			}
 
 			// OperatorValidateParams (operatorcmds.c): commutator/join
@@ -25873,7 +25861,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			// restriction selectivity/join selectivity/merge/hash require a
 			// boolean-returning function.
 			isBinary := leftArg != "" && rightArg != ""
-			returnsBool := strings.EqualFold(funcRetType, "bool") || strings.EqualFold(funcRetType, "boolean")
+			returnsBool := funcRetType == catalog.OIDBool
 			hasCommutator := s.OpCommutatorName.Name != ""
 			hasNegator := s.OpNegatorName.Name != ""
 			hasRestrict := s.OpRestrictFuncName.Name != ""
@@ -25902,14 +25890,20 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				return invalidDef("only boolean operators can hash")
 			}
 
-			op := im.RegisterUserOperator(schema, s.ObjName.Name, leftArg, rightArg, nsOID, funcOID, 0)
+			// OperatorCreate: a shell is filled in, a complete operator is not
+			// replaced.
+			if old := o.findUserOperator(im, schema, s.ObjName.Name, leftArg, rightArg); old != nil {
+				if old.FuncOID != 0 {
+					return &ExecError{Code: "42723", Message: fmt.Sprintf("operator %s already exists", s.ObjName.Name)}
+				}
+				leftArg, rightArg = old.LeftType, old.RightType
+			}
+			op := im.RegisterUserOperator(schema, s.ObjName.Name, leftArg, rightArg, nsOID, funcOID, currentRoleOID(im, o.ctx), o.ctx.CurrentDatabaseOid)
+			op.LeftOID, op.RightOID = operandTypeOID(o.ctx, leftArg), operandTypeOID(o.ctx, rightArg)
 			op.CanMerge = s.OpCanMerge
 			op.CanHash = s.OpCanHash
 
-			// RESTRICT / JOIN: a bare (possibly schema-qualified) selectivity
-			// estimator function name, resolved exactly like FUNCTION=.
-			op.RestrictOID = o.resolveOperatorSupportFunc(s.OpRestrictFuncName)
-			op.JoinOID = o.resolveOperatorSupportFunc(s.OpJoinFuncName)
+			op.RestrictOID, op.JoinOID = restrictOID, joinOID
 
 			// COMMUTATOR / NEGATOR: two-pass forward-reference resolution
 			// mirroring get_other_operator/OperatorShellMake (pg_operator.c).
@@ -25951,15 +25945,13 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			// of operators be defined in either order without restating the
 			// link on both sides.
 			if hasCommutator && !selfCommutator {
-				if other := im.LookupUserOperatorByOID(commutatorOID); other != nil && other.CommutatorOID == 0 {
-					catalog.Track(im, other)
-					other.CommutatorOID = op.OID
+				if err := linkOperator(im, op, commutatorOID, true); err != nil {
+					return err
 				}
 			}
 			if hasNegator {
-				if other := im.LookupUserOperatorByOID(negatorOID); other != nil && other.NegatorOID == 0 {
-					catalog.Track(im, other)
-					other.NegatorOID = op.OID
+				if err := linkOperator(im, op, negatorOID, false); err != nil {
+					return err
 				}
 			}
 
@@ -26035,7 +26027,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				// explicit arg-type list keys the right overload; a bare
 				// `WITH FUNCTION fn` (no args) falls back to the sole overload.
 				// DU-002 slice 397.
-				if rs := im.Routines(); rs != nil && s.CastFuncName.Name != "" {
+				if rs := routineRegistry(o.ctx); rs != nil && s.CastFuncName.Name != "" {
 					if len(s.CastFuncArgs) > 0 {
 						argTypes := make([]catalog.Type, len(s.CastFuncArgs))
 						for i, a := range s.CastFuncArgs {
@@ -26210,7 +26202,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		if cerr != nil {
 			return cerr
 		}
-		rs := im.Routines()
+		rs := routineRegistry(o.ctx)
 		if rs == nil {
 			return &ExecError{Code: "XX000", Message: "CREATE CONVERSION requires routine registry"}
 		}
@@ -26407,7 +26399,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		if im.TransformExists(s.TransformType, s.TransformLang) {
 			return &ExecError{Code: "42710", Message: fmt.Sprintf("transform for type %s language %q already exists", s.TransformType, s.TransformLang)}
 		}
-		rs := im.Routines()
+		rs := routineRegistry(o.ctx)
 		var fromFuncOID, toFuncOID uint32
 		if s.TransformFromFunc.Name != "" {
 			oid, ferr := resolveTransformFunc(rs, s.TransformFromFunc, s.TransformFromArgs, true, s.TransformType)
@@ -27735,6 +27727,11 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 	// expression element. DU-002 slice 316.
 	var exprs []string
 	for _, e := range s.Exprs {
+		if tbl, ok := im.LookupTable(s.FromTable, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
+			if err := rejectUserOperators(o.ctx, e, tbl.Columns, "statistics expressions"); err != nil {
+				return err
+			}
+		}
 		exprs = append(exprs, defaultExprToSQL(e))
 	}
 	obj := im.RegisterStatisticsFull(schema, s.Name.Name, tableOID, s.Kinds, s.Columns, exprs, s.HasExpr)
@@ -28447,7 +28444,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			opSchema = schema
 		}
 		if m.IsFunction {
-			procOID, leftOID, rightOID, ok := resolveOpClassFunction(im, opSchema, m)
+			procOID, leftOID, rightOID, ok := resolveOpClassFunction(im, routineRegistry(o.ctx), opSchema, m)
 			if !ok {
 				continue
 			}
@@ -28474,7 +28471,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			return &ExecError{Code: "42601", Pos: pos,
 				Message: "operator argument types must be specified in ALTER OPERATOR FAMILY"}
 		}
-		operOID, leftOID, rightOID, ok := resolveOpClassOperator(im, opSchema, m)
+		operOID, leftOID, rightOID, ok := resolveOpClassOperator(im, opSchema, m, o.ctx.CurrentDatabaseOid)
 		if !ok {
 			continue
 		}
@@ -28535,9 +28532,9 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 // the lefttype/righttype OIDs to record (the entry's own explicit operand
 // types when given, else the resolved operator's own oprleft/oprright —
 // mirroring assignOperTypes, opclasscmds.c). DU-002 (M0119-0004) slice 411.
-func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClassMember) (operOID, leftOID, rightOID uint32, ok bool) {
+func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClassMember, dbOid uint32) (operOID, leftOID, rightOID uint32, ok bool) {
 	if m.LeftType != "" {
-		if op, found := im.LookupUserOperator(schema, m.Name, m.LeftType, m.RightType); found {
+		if op, found := im.LookupUserOperator(schema, m.Name, m.LeftType, m.RightType, dbOid); found {
 			return op.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
 		}
 		// Not a user-defined operator — try the small hand-curated builtin
@@ -28548,11 +28545,12 @@ func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClas
 		}
 		return 0, 0, 0, false
 	}
-	op, found := im.LookupUserOperatorByName(m.Name)
+	op, found := im.LookupUserOperatorByName(m.Name, dbOid)
 	if !found {
 		return 0, 0, 0, false
 	}
-	return op.OID, catalog.TypeNameToOID(op.LeftType), catalog.TypeNameToOID(op.RightType), true
+	leftOID, rightOID = op.OperandOIDs()
+	return op.OID, leftOID, rightOID, true
 }
 
 // resolveOpClassFunction resolves a FUNCTION entry to its function OID plus
@@ -28564,8 +28562,8 @@ func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClas
 // Ambiguous unqualified matches deterministically pick the lowest-OID
 // routine, mirroring resolveOpClassOperator/LookupUserOperatorByName. DU-002
 // (M0119-0004) slice 411.
-func resolveOpClassFunction(im *catalog.InMemory, schema string, m parser.OpClassMember) (procOID, leftOID, rightOID uint32, ok bool) {
-	candidates := im.Routines().LookupByName(parser.ObjectName{Schema: schema, Name: m.Name})
+func resolveOpClassFunction(im *catalog.InMemory, rs *catalog.Routines, schema string, m parser.OpClassMember) (procOID, leftOID, rightOID uint32, ok bool) {
+	candidates := rs.LookupByName(parser.ObjectName{Schema: schema, Name: m.Name})
 	var chosen *catalog.Routine
 	if m.LeftType != "" {
 		for _, r := range candidates {
@@ -29446,6 +29444,20 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if nsOID == 0 {
 		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	}
+	checks := slices.Clone(s.Checks)
+	for i, c := range checks {
+		if len(c.InValues) == 0 {
+			expr, err := bindCheckOperators(o.ctx, c.Expr, domainValueColumn(baseType))
+			if err != nil {
+				return err
+			}
+			checks[i].Expr = expr
+		}
+	}
+	def, err := bindTreeOperators(o.ctx, s.Default, exprScope{}, "a default expression")
+	if err != nil {
+		return err
+	}
 	d, err := cat.RegisterDomainInNamespace(s.Name, baseType, s.NotNull, nsOID, o.ctx.CurrentDatabaseOid)
 	if err != nil {
 		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
@@ -29485,7 +29497,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	}
 	// Record the DEFAULT expression so buildUserPGTypeRowForDomain can emit
 	// typdefaultbin and pg_dump re-renders `DEFAULT <expr>`. DU-002 slice 92.
-	d.Default = s.Default
+	d.Default = def
 	// Record every CHECK predicate (e.g. `VALUE > 0`) so pg_dump's
 	// getDomainConstraints surfaces each and dumpDomain re-emits the inline
 	// `CONSTRAINT <name> CHECK ((<expr>))` clauses, `ORDER BY conname`. A domain
@@ -29496,7 +29508,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// ScalarArrayOpExpr — `VALUE = ANY (ARRAY['a'::text, ...])` — so we synthesize
 	// the same text here and store it as the constraint's conbin, making it
 	// round-trip through pg_dump too. DU-002 slice 97.
-	for _, clause := range s.Checks {
+	for _, clause := range checks {
 		if len(clause.InValues) > 0 {
 			expr := domainInValuesCheckExpr(s.BaseType, clause.InValues, cat)
 			cat.AddDomainCheck(d, clause.Name, expr, clause.InValues)
@@ -29594,6 +29606,11 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 			// Synthesize the deparsed ScalarArrayOpExpr text, same as CREATE
 			// DOMAIN's CHECK (VALUE IN (...)) shortcut form.
 			expr = domainInValuesCheckExpr(d.Base.Name, s.CheckInValues, cat)
+		} else {
+			var err error
+			if expr, err = bindCheckOperators(o.ctx, expr, domainValueColumn(d.Base)); err != nil {
+				return err
+			}
 		}
 		// PG's validateDomainCheckConstraint (typecmds.c:3196) calls
 		// get_rels_with_domain (typecmds.c:3215) to find every table
@@ -30752,7 +30769,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	var plannedUsing optimizer.Expr
 	if act.UsingExpr != nil {
 		var rerr error
-		plannedUsing, rerr = optimizer.ResolveAlterColumnTypeUsing(tbl, act.UsingExpr)
+		plannedUsing, rerr = optimizer.ResolveExprOver(act.UsingExpr, o.planCatalog(), "", []*catalog.Table{tbl}, []string{""})
 		if rerr != nil {
 			return rerr
 		}

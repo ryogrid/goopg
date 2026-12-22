@@ -894,6 +894,12 @@ func analyzeUpdate(s *parser.UpdateStmt, cat catalog.Catalog) error {
 	// their columns (e.g. `UPDATE t SET i = b.j FROM other b WHERE ...`). M0097-0065.
 	// Use resolveTable (CTE-aware) so modifying CTEs in WITH are found.
 	for _, rv := range s.From {
+		if grouped, err := groupedJoinRels(rv, ctx); err != nil {
+			return err
+		} else if grouped != nil {
+			ctx.rels = append(ctx.rels, grouped...)
+			continue
+		}
 		fromTbl, err := resolveTable(ctx, rv)
 		if err != nil {
 			return err
@@ -955,6 +961,12 @@ func analyzeDelete(s *parser.DeleteStmt, cat catalog.Catalog) error {
 	// can reference their columns. Mirrors analyzeUpdate's FROM handling.
 	// M0097-0076. Use resolveTable (CTE-aware) so modifying CTEs in WITH are found.
 	for _, rv := range s.Using {
+		if grouped, err := groupedJoinRels(rv, ctx); err != nil {
+			return err
+		} else if grouped != nil {
+			ctx.rels = append(ctx.rels, grouped...)
+			continue
+		}
 		useTbl, err := resolveTable(ctx, rv)
 		if err != nil {
 			return err
@@ -1561,6 +1573,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if err != nil {
 			return catalog.Type{}, err
 		}
+		if userOperatorNamed(scopeCatalog(ctx), x.Op) {
+			return catalog.Type{Name: "unknown"}, nil
+		}
 		switch x.Op {
 		case parser.OpUnaryNeg:
 			// Unary minus accepts numeric operands and also `interval`
@@ -1592,6 +1607,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if err != nil {
 			return catalog.Type{}, err
 		}
+		if userOperatorNamed(scopeCatalog(ctx), x.Op) {
+			return catalog.Type{Name: "unknown"}, nil // the planner selects one
+		}
 		switch x.Op {
 		case parser.OpAnd, parser.OpOr:
 			if !isBooleanLike(leftTyp) || !isBooleanLike(rightTyp) {
@@ -1600,7 +1618,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			if !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) {
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s has incompatible operand types %q and %q", x.Op, leftTyp.Name, rightTyp.Name))
+				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
+					operandTypeDisplayName(x.Left, leftTyp), x.Op, operandTypeDisplayName(x.Right, rightTyp)),
+					"No operator matches the given name and argument types. You might need to add explicit type casts.")
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
@@ -1822,6 +1842,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if _, err := analyzeExpr(a, ctx); err != nil {
 				return catalog.Type{}, err
 			}
+		}
+		if x.Operator != nil {
+			return catalog.Type{Name: "unknown"}, nil // the planner looks it up
 		}
 		name := strings.ToLower(x.Name.Name)
 		switch name {
@@ -2603,7 +2626,7 @@ func lookupTable(cat catalog.Catalog, rv parser.RangeVar) (*catalog.Table, error
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	if !ok {
-		return nil, analyzeError(rv.Pos(), "42P01", fmt.Sprintf("relation %q does not exist", rv.Name))
+		return nil, analyzeError(rv.Pos(), "42P01", fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: rv.Schema, Name: rv.Name}))
 	}
 	return tbl, nil
 }
@@ -3382,11 +3405,61 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			if err != nil {
 				return nil, err
 			}
+			if grouped, err := groupedJoinRels(j.Right, ctx); err != nil {
+				return nil, err
+			} else if grouped != nil {
+				for _, g := range grouped {
+					g.usingHidden = append(append([]string(nil), g.usingHidden...), j.Using...)
+					rels = append(rels, g)
+				}
+				continue
+			}
 			rt = applyRangeVarColumnAliases(j.Right, rt)
 			rels = append(rels, scopeRel{table: rt, alias: j.Right.Alias, usingHidden: j.Using})
 		}
 	}
 	return rels, nil
+}
+
+// joinsMergeColumns reports a USING or NATURAL join inside a parenthesized
+// join. SELECT * leaves out the merged columns of its right sides, so their
+// values cannot be read from it.
+func joinsMergeColumns(rv parser.RangeVar) bool {
+	for _, item := range rv.Subquery.FromExprs {
+		if item.Base.GroupedJoinUnaliased && joinsMergeColumns(item.Base) {
+			return true
+		}
+		for _, j := range item.Joins {
+			if j.Natural || len(j.Using) > 0 || j.Right.GroupedJoinUnaliased && joinsMergeColumns(j.Right) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// groupedJoinRels lists the tables of a parenthesized join without alias, in
+// the order in which SELECT * returns their columns, or nil if rv is something
+// else or merges columns.
+func groupedJoinRels(rv parser.RangeVar, ctx *scope) ([]scopeRel, error) {
+	if !rv.GroupedJoinUnaliased || joinsMergeColumns(rv) {
+		return nil, nil
+	}
+	return buildSelectScopeIn(rv.Subquery, &scope{parent: ctx, cat: ctx.cat})
+}
+
+// GroupedJoinRelations is groupedJoinRels for the planner, whose statement has
+// these CTEs.
+func GroupedJoinRelations(rv parser.RangeVar, cat catalog.Catalog, ctes map[string]*catalog.Table) ([]OuterRelation, error) {
+	rels, err := groupedJoinRels(rv, &scope{parent: outerScopeOf(cat), cat: cat, ctes: ctes})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]OuterRelation, len(rels))
+	for i, r := range rels {
+		out[i] = OuterRelation{Table: r.table, Alias: r.alias}
+	}
+	return out, nil
 }
 
 // checkLateralJoinTypeRefs rejects a reference from the right side of a RIGHT
@@ -3701,6 +3774,9 @@ func deriveAnalyzerTargetName(e parser.Expr) string {
 	case *parser.ColumnRef:
 		return x.Column
 	case *parser.FuncCall:
+		if x.Operator != nil {
+			return ""
+		}
 		return strings.ToLower(x.Name.Name)
 	}
 	return ""
@@ -3794,6 +3870,14 @@ func isUnknownType(t catalog.Type) bool {
 
 func isBooleanTypeName(name string) bool {
 	return strings.EqualFold(name, "bool") || strings.EqualFold(name, "boolean")
+}
+
+// userOperatorNamed reports whether CREATE OPERATOR made one with op's symbol.
+func userOperatorNamed(cat catalog.Catalog, op parser.OpCode) bool {
+	if op == parser.OpAnd || op == parser.OpOr || op == parser.OpNot {
+		return false
+	}
+	return catalog.UserOperatorNamed(cat, op.String())
 }
 
 func isBooleanLike(t catalog.Type) bool {

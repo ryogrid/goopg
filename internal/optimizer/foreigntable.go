@@ -64,34 +64,6 @@ const (
 	ForeignDeleteRefused = "cannot delete from foreign table \"%s\""
 )
 
-// foreignTargetError refuses a data-modifying statement on a foreign table,
-// the target itself or an inheritance child. No wrapper can modify tables yet.
-// The executor checks a partitioned target's partitions when it gets to them.
-func foreignTargetError(cat catalog.Catalog, tbl *catalog.Table, only bool, refused string) error {
-	check := func(t *catalog.Table) error {
-		if t.ForeignServerName == "" || planStateOf(cat).schemaOnlyPlan() {
-			return nil
-		}
-		if err := RequireForeignRoutine(cat, t); err != nil {
-			return err
-		}
-		return &PlanError{Code: "0A000", Message: fmt.Sprintf(refused, t.Name)}
-	}
-	if err := check(tbl); err != nil || only {
-		return err
-	}
-	im := inMemoryCat(cat)
-	if im == nil {
-		return nil
-	}
-	for _, child := range collectInheritanceDescendants(im, tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat)) {
-		if err := check(child); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // mergeTargetError is transformMergeStmt's relkind check, and make_modifytable's
 // for the children of the target.
 func mergeTargetError(cat catalog.Catalog, tbl *catalog.Table) error {

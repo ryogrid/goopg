@@ -420,36 +420,68 @@ type directPrivate struct {
 	paramTypes     []catalog.Type
 }
 
-// PlanDirectModify is postgresPlanDirectModify for one table.
-func (Routine) PlanDirectModify(env *optimizer.FdwEnv, t *optimizer.ForeignTarget, scan *optimizer.ForeignScan) (*optimizer.ForeignPlan, error) {
-	from, ok := scan.FdwPrivate.(*scanPrivate)
+// PlanDirectModify is postgresPlanDirectModify.
+func (Routine) PlanDirectModify(env *optimizer.FdwEnv, t *optimizer.ForeignTarget, d *optimizer.ForeignDirect) (*optimizer.ForeignPlan, error) {
+	from, ok := d.Scan.FdwPrivate.(*scanPrivate)
 	if !ok || from.rel == nil || len(from.rel.localConds) > 0 {
 		return nil, nil
 	}
 	p := from.rel
 	var values []rexpr.Node
+	var set []int
 	for i, c := range t.SetColumns {
-		n, reason := p.scope.ResolveAssigned(t.Values[i], t.Table, c)
+		if t.Table.Columns[c].GeneratedAlways {
+			continue // DEFAULT, which rewriteTargetListIU leaves out
+		}
+		set = append(set, c)
+		n, reason := p.scope.ResolveAssigned(d.Values[i], t.Table, c)
 		if reason != "" || !IsForeignExpr(p.cat, p.rel, n) {
 			return nil, nil
 		}
 		values = append(values, n)
 	}
+	conds := from.remoteConds
+	var returning []rexpr.TargetEntry
+	if !onlyInnerJoins(p.rel) {
+		return nil, nil
+	}
+	if p.rel.Kind == JoinRel {
+		conds = p.rel.RemoteConds
+		for _, c := range d.Joined {
+			n, reason := p.scope.Resolve(c.Ref)
+			if _, isVar := n.(*rexpr.Var); reason != "" || !isVar {
+				return nil, nil
+			}
+			returning = append(returning, rexpr.TargetEntry{Expr: n})
+		}
+	}
 	params := &Params{}
 	var stmt SelectStmt
 	var err error
 	if t.Op == optimizer.ForeignUpdate {
-		stmt, err = DeparseDirectUpdateSQL(p.cat, p.rel, modifyTarget(t), attnos(t.Table, t.SetColumns), values, from.remoteConds, nil, params)
+		stmt, err = DeparseDirectUpdateSQL(p.cat, p.rel, modifyTarget(t), attnos(t.Table, set), values, conds, returning, params)
 	} else {
-		stmt, err = DeparseDirectDeleteSQL(p.cat, p.rel, modifyTarget(t), from.remoteConds, nil, params)
+		stmt, err = DeparseDirectDeleteSQL(p.cat, p.rel, modifyTarget(t), conds, returning, params)
 	}
 	if err != nil {
 		return nil, err
 	}
 	priv := &directPrivate{sql: stmt.SQL, retrievedAttrs: stmt.RetrievedAttrs}
+	if p.rel.Kind == JoinRel {
+		for i, c := range d.Joined {
+			priv.retrievedAttrs[i] = c.Place + 1
+		}
+	}
 	plan := &optimizer.ForeignPlan{FdwPrivate: priv}
 	plan.FdwExprs, priv.paramTypes, err = p.paramExprs(params)
 	return plan, err
+}
+
+// onlyInnerJoins says that the target can be taken out of the joins of rel, which
+// leaves their conditions to WHERE. The planner offers no other joins of it.
+func onlyInnerJoins(rel *RelInfo) bool {
+	return rel.Kind == BaseRel || rel.Kind == JoinRel && rel.JoinType == JoinInner &&
+		!rel.MakeOuterSubquery && !rel.MakeInnerSubquery && onlyInnerJoins(rel.Outer) && onlyInnerJoins(rel.Inner)
 }
 
 // directState is PgFdwDirectModifyState.
@@ -500,7 +532,7 @@ func (s *directState) Next() (executor.Row, storage.ItemPointer, error) {
 		return nil, tid, executor.EOF
 	}
 	s.next++
-	ncols := len(s.scan.Table.Columns)
+	ncols := len(s.scan.Table.Columns) // for a join also those of other tables
 	if s.returned == nil {
 		// RETURNING needs no column.
 		return make(executor.Row, ncols), tid, nil

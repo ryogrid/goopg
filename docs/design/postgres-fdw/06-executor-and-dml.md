@@ -24,7 +24,7 @@ type ForeignScanState interface { Next() (Row, storage.ItemPointer, error); ReSc
 type FdwModifyPlanRoutine interface {
     IsForeignRelUpdatable(*catalog.ForeignServer, *catalog.Table) (ins, upd, del bool, err error)
     PlanForeignModify(*FdwEnv, *ForeignTarget) error
-    PlanDirectModify(*FdwEnv, *ForeignTarget, *ForeignScan) (*ForeignPlan, error) // nil: not possible
+    PlanDirectModify(*FdwEnv, *ForeignTarget, *ForeignDirect) (*ForeignPlan, error) // nil: not possible
 }
 type FdwModifyRoutine interface {
     BeginForeignModify(*Context, *optimizer.ForeignTarget) (ForeignModifyState, error)
@@ -111,11 +111,48 @@ trigger, not counted (two source rows for one target give `UPDATE 1` for that ta
 **Direct modify** (`postgresPlanDirectModify` :2453): if the source is a bare foreign scan (or such a scan as a direct child of an Append) with no local quals, no row triggers, no
 transition tables, no stored generated columns, no check options, a RETURNING list without OLD/NEW references (`createplan.c:7321-7368`), and all SET expressions are shippable, the whole statement is sent (`Foreign Update`/`Foreign Delete`), including pushed joins and RETURNING.
 
+**Joins of the target** (`internal/optimizer/foreigndirect.go`). `UPDATE ... FROM` and `DELETE ... USING` push the join of the target with other tables of
+its server. Without direct modify the pushed join returns the target's `ctid` (and its row, for UPDATE) under `FOR UPDATE OF rN`, and the rows are changed one by one.
+With direct modify the other tables become the `FROM`/`USING` of the remote statement. For it `ForeignDirect` describes the join: the new values and the
+columns RETURNING reads, both as columns of the join, and a synthetic table for the returned rows (the target's columns, `ctid`, then the other tables' columns).
+
+A wrong row here changes data, so the target's joins stay local in more cases than upstream's (`targetJoinsSafe`, `onlyInnerJoins`):
+
+- FROM has an outer join, or a subquery or view that was pulled up. For some of these goopg places a condition at the wrong join, or takes a column of the
+  nullable side for not NULL, with local tables too. Only the target's join is held back: joins among the other tables are pushed as in a SELECT.
+- Semi joins (`EXISTS`, `IN`). Upstream does not send them in UPDATE and DELETE either.
+- The target is a member of a partitioned or inherited target. Upstream joins the append of the members, which is never sent. Here each member has a join of its
+  own, and one that also changed the rows would let the joins of the other members see the change.
+
+`ctid` and `tableoid` of the target in RETURNING are those of the row. Upstream returns an invalid `ctid` and `tableoid` 0 from a direct modify of a join.
+
 ## 6. Mixed partitioned and inheritance targets
 
-UPDATE/DELETE over a parent whose leaves are partly foreign: each foreign leaf runs its own `ForeignModify` with column-mapped expressions; local leaves
-keep the existing loops. Moving a row into a foreign partition is a remote INSERT; the restrictions of `postgresBeginForeignInsert` (:2162) are raised with the same texts.
-This is the largest single DML item and comes last.
+**Routing** (`foreign_route.go`). INSERT, COPY FROM and an UPDATE that moves a row give a row for a foreign partition to a `foreignRouter`. It opens the
+partition at the first row for it, fires its row triggers (its own and those of the partitioned tables above it), computes stored generated columns and collects batches as
+`ExecInsert` does: a partition's full batch is sent alone; everything is sent before a BEFORE ROW trigger and at the end. COPY keeps rows until its buffer is full and then
+sends all partitions' rows. Partition bound, NOT NULL and CHECK are the server's. What is refused is what PostgreSQL refuses: `ON CONFLICT` with an inference or DO UPDATE,
+MERGE, a trigger with transition tables on the parent, a BEFORE ROW trigger of the parent that changes the partition (goopg does not check the last one for tables with local
+partitions only).
+
+**UPDATE and DELETE** (`foreigntree.go`, `foreign_tree.go`). `Update.Tree`/`Delete.Tree` lists the members of the target in the order of PostgreSQL's append, and `Members` has a
+plan per foreign member, made like that of a statement on this table, with direct modification where it is possible. Local members are changed by the existing loops.
+PostgreSQL has one loop over an append of all members. goopg reads the foreign members first, then the local ones, and changes them in the order of the members, so
+RETURNING, row counts and the remote commands come in PostgreSQL's order. The differences:
+
+- the scans of the foreign members are opened before the first change, and BEFORE ROW triggers of local members (which run while the rows are read) come before the changes
+  of a foreign member that is ahead of them;
+- the tables of FROM/USING are read once per foreign member and once for the local ones, so a volatile function there may give them different rows;
+- `WHERE CURRENT OF` is refused before a scan starts, and children are not excluded by their CHECK constraints.
+
+**Which partitions are members** matters, because moving a row into a foreign partition that the statement also changes is an error (`cannot route tuples into foreign table to be
+updated`, `postgresBeginForeignInsert` :2162). Partitions are left out for conditions that compare an integer or text key of LIST and RANGE partitions with constants or, when the
+statement starts, parameters. PostgreSQL knows more cases; in those goopg raises the error where PostgreSQL does not. A foreign row never moves: the server's CHECK decides.
+
+**Virtual generated columns** (`foreignvirtual.go`) are never the server's value. PostgreSQL replaces them by their expression before planning; goopg stores those of its own
+tables, so it does this for foreign tables only. The wrapper fetches the columns the expression reads, `foreignScanOp` (or, for RETURNING, the modification) computes the
+column, and `rexpr` resolves a reference to the column as its expression, so conditions, sort keys and SET values that use it are pushed down. EXPLAIN shows the column's name
+where PostgreSQL shows the expression, if it is evaluated here.
 
 ## 7. Not consumed
 

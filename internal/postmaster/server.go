@@ -2594,7 +2594,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 			s.showUsage(usage, "BIND MESSAGE STATISTICS", sess, connTx)
 		case libpq.MsgDescribe:
-			em, err := s.handleDescribeFrame(extended, f.Payload, w, sess)
+			em, err := s.handleDescribeFrame(extended, f.Payload, w, sess, connTx)
 			if err != nil {
 				return
 			}

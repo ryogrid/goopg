@@ -125,3 +125,16 @@ func TestLoadTablesPeelsWrappedCatalog(t *testing.T) {
 		t.Fatalf("loadTables(SearchPathCatalog) = %v, want the one wrapped table", got)
 	}
 }
+
+func TestLoadTablesSkipsForeignTables(t *testing.T) {
+	base := catalog.NewInMemory()
+	cols := []catalog.Column{{Name: "id", Type: catalog.Type{Name: "int4"}}}
+	tbl, err := base.CreateTable(parser.ObjectName{Schema: "public", Name: "ft"}, cols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl.ForeignServerName = "s"
+	if got := NewLauncher(nil, nil, base).loadTables(); len(got) != 0 {
+		t.Fatalf("%d tables", len(got))
+	}
+}

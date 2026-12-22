@@ -31,10 +31,14 @@ var fdwModifyDiffers = differs(map[string][]string{
 		`UPDATE t2 SET c = l.x FROM LATERAL (SELECT t2.a + 1 AS x) l`, `UPDATE t2 x SET c = 1 FROM t2 x WHERE x.a = 1`,
 		`UPDATE t2 SET c = 'x'`, `UPDATE t2 SET c = b`,
 	},
-	"joins are not pushed down": {
+	"the scans end in another order": {
 		`UPDATE t2 SET c = o.a FROM t2 AS o WHERE t2.a = o.a AND o.a > 299 RETURNING t2.a, t2.c, o.a, o.c`,
+	},
+	"a view's table has another number, and the join condition is sent although constants imply it": {
 		`UPDATE v SET vb = t2.b || 'x' FROM t2 WHERE v.va = t2.a AND t2.a = 300 RETURNING t2.a, v.va, vb, t2.b`,
 		`DELETE FROM v USING t2 WHERE v.va = t2.a AND t2.a = 301 RETURNING v.*, t2.b`,
+	},
+	"the columns of a row are fetched, not the row": {
 		`UPDATE other.t2 SET c = o.c + localf(1) FROM public.t2 o WHERE t2.a = 300 AND o.a = t2.a RETURNING t2.c`,
 	},
 	"permissions are checked when a scan starts, not before all of them": {`UPDATE uq SET b = 'x' FROM t WHERE t.a = 1`},
@@ -46,12 +50,9 @@ var fdwModifyDiffers = differs(map[string][]string{
 		`UPDATE types SET dd = '29.02.2020', f8 = 1.0 / 3 WHERE id = 1 RETURNING dd, f8`,
 	},
 	"DELETE on a local table filters what USING reads after the scan": {`DELETE FROM loc USING t2 WHERE t2.a = loc.a AND t2.a = 2`},
-	"aggregates are not pushed down": {
-		`SELECT count(*), sum(a) FROM batch`, `SELECT count(*) FROM uq`, `SELECT count(*) FROM ser WHERE id > 0`,
-	},
-	"a scan closes its cursor after an error elsewhere": {`UPDATE vc SET a = 1 WHERE a = 70`},
-	"a NULL parameter is not made a constant":           {`EXECUTE upd(110, NULL)`},
-	"refused before the scan starts":                    {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
+	"a scan closes its cursor after an error elsewhere":               {`UPDATE vc SET a = 1 WHERE a = 70`},
+	"a NULL parameter is not made a constant":                         {`EXECUTE upd(110, NULL)`},
+	"refused before the scan starts":                                  {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
 	"COPY has no line text or column in its context, words conversion errors its own way, and notices have no context, for local tables too": {
 		"\\copy t (a, c) FROM STDIN | 4\t-4 | 5\t1000", `\copy t (a) FROM STDIN | 6 | x`, `\copy t (a) FROM STDIN | 7 | 1`,
 		"\\copy uq FROM STDIN | 1\ta | 1\tb", "\\copy trg FROM STDIN | 20\tcopy | 13\tgone | -1\tnull", "\\copy trg FROM STDIN | 21\tcopy | -1\tnull | 22\tx",

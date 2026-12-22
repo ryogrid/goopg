@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -407,6 +408,9 @@ func (o *ddlOp) checkForeignTableDef(s *parser.CreateTableStmt) error {
 		return err
 	}
 	for _, c := range s.Columns {
+		if err := d.checkColumnType(c.Type); err != nil {
+			return err
+		}
 		if len(c.FDWOptions) > 0 {
 			if _, err := transformGenericOptions(o.ctx, fdwOptionsCatalogAttribute, nil, c.FDWOptions, fdw.ValidatorOID); err != nil {
 				return err
@@ -418,6 +422,27 @@ func (o *ddlOp) checkForeignTableDef(s *parser.CreateTableStmt) error {
 	}
 	_, err = transformGenericOptions(o.ctx, fdwOptionsCatalogForeignTbl, nil, s.ForeignOptions, fdw.ValidatorOID)
 	return err
+}
+
+// checkColumnType is the error of typenameTypeId for a type that does not
+// exist. CREATE TABLE lets such names pass; the types that IMPORT FOREIGN SCHEMA
+// finds on another server have to be checked.
+func (d *foreignDDL) checkColumnType(t parser.ColumnType) error {
+	builtin := t.Schema == "" || t.Schema == "pg_catalog"
+	if t.Name == "" || builtin && isBuiltinTypeName(t.Name) || t.Schema != "pg_catalog" && isKnownUserType(d.im, t.Name) {
+		return nil
+	}
+	switch strings.ToLower(t.Name) {
+	case "serial", "serial2", "serial4", "serial8", "bigserial", "smallserial":
+		if t.Schema == "" {
+			return nil // transformColumnDefinition replaces it by an integer type
+		}
+	}
+	name := parser.ObjectName{Schema: t.Schema, Name: t.Name}
+	if _, ok := ctxPlanCatalog(d.ctx).LookupTable(name); ok {
+		return nil // its row type
+	}
+	return &ExecError{Code: "42704", Pos: t.Pos(), Message: fmt.Sprintf("type \"%s\" does not exist", name.String())}
 }
 
 // alterForeignOptions is transformGenericOptions for the options of a foreign
@@ -436,27 +461,6 @@ func (o *ddlOp) alterForeignOptions(tbl *catalog.Table, catalogOID uint32, old [
 		return nil, err
 	}
 	return transformGenericOptions(o.ctx, catalogOID, old, changes, fdw.ValidatorOID)
-}
-
-// checkForeignAnalyze refuses ANALYZE of a foreign table, or of a table with a
-// foreign child (acquire_inherited_sample_rows), whose wrapper has no routine.
-func checkForeignAnalyze(ctx *Context, tbl *catalog.Table) error {
-	for _, t := range relationTree(ctx, tbl) {
-		if err := requireForeignRoutine(ctx, t); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// skipForeignAnalyze is analyze_rel's foreign-table arm. No wrapper has an
-// AnalyzeForeignTable callback yet.
-func skipForeignAnalyze(ctx *Context, tbl *catalog.Table) bool {
-	if tbl.ForeignServerName == "" {
-		return false
-	}
-	ctx.AddWarning(fmt.Sprintf("skipping \"%s\" --- cannot analyze this foreign table", tbl.Name))
-	return true
 }
 
 // checkMaintainsTable is the relkind check of RangeVarCallbackMaintainsTable.

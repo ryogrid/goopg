@@ -64,7 +64,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// state). The M0107-0003 Phase C.3 mctx token-arena fast path was retired
 	// as fundamentally GC-unsafe — see docs/design/0107-0003d-token-pool-gc-safety.md
 	// — so we no longer acquire a throwaway KindExpr child just to pass it in.
-	stmts, err := parser.Parse(sql)
+	stmts, isMove, err := parseWithMove(sql)
 	if err != nil {
 		// M0054-0001: CREATE DATABASE / DROP DATABASE are intercepted
 		// here (the parser doesn't recognise CREATE DATABASE / ALTER
@@ -687,7 +687,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 						}
 					}
 					// Infer parameter types from comparison contexts.
-					inferred := inferParamTypesFromStmt(ps.Query, ectx.Catalog, declared)
+					inferred := inferParamTypesFromStmt(ps.Query, sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), declared)
 					if inferred != nil {
 						prepStmts.SetParamTypes(ps.Name, inferred)
 					}
@@ -810,40 +810,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// DECLARE ... CURSOR FOR select (M0097-0003).
 		if dc, ok := stmt.(*parser.DeclareCursorStmt); ok {
 			if connTx != nil {
-				// PerformCursorOpen: without WITH HOLD the cursor would go at
-				// the end of this statement's transaction.
-				hold := parser.CursorWithHold(sql, dc.Pos())
-				if !hold && ectx.InTransactionBlock != nil && !ectx.InTransactionBlock() {
-					return s.writeQueryError(w, errcodes.NoActiveSQLTransaction,
-						"DECLARE CURSOR can only be used in transaction blocks")
-				}
-				if _, dup := connTx.cursorLookup(dc.Name); dup {
-					return s.writeQueryError(w, "42P03", fmt.Sprintf("cursor \"%s\" already exists", dc.Name))
-				}
-				// Store the cursor's SELECT SQL for later FETCH.
-				// Re-extract the raw SQL for this cursor declaration.
-				// Since we have the parsed query, reconstruct by storing
-				// the original sql text (trimmed to the cursor portion).
-				connTx.cursorDeclare(dc.Name, sql, hold)
-				// Materialise the cursor eagerly at DECLARE, mirroring PG: a
-				// cursor's portal is opened and its snapshot taken at DECLARE,
-				// not at first FETCH. This matters for snapshot stability and
-				// for locking: inside an explicit transaction the materialising
-				// scan takes a txn-scoped AccessShare on every relation it reads
-				// (acquireScanReadLockTxn), held to commit, so a concurrent
-				// ALTER TABLE … DETACH PARTITION … CONCURRENTLY parks behind the
-				// open cursor (it waits for relation lockers) and a later FETCH
-				// returns the declaration-time partition set rather than the
-				// post-detach one. goopg already buffers all rows at first FETCH,
-				// so this only shifts the materialisation point earlier (no new
-				// memory cost). M0118-0008 detach-partition-concurrently-4
-				// (design 0118-0063). A materialisation error surfaces at DECLARE
-				// (as in PG, where planning/opening happens at DECLARE).
-				if cur, found := connTx.cursorLookup(dc.Name); found {
-					if err := s.openCursor(ectx, cur, dc.Name, connTx.SessCtx); err != nil {
-						connTx.cursorClose(dc.Name)
-						return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
-					}
+				if err := s.declareCursor(ectx, connTx, dc, sql); err != nil {
+					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 				}
 			}
 			if err := w.WriteCommandComplete("DECLARE CURSOR"); err != nil {
@@ -855,7 +823,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if fs, ok := stmt.(*parser.FetchStmt); ok {
 			if connTx != nil {
 				if cur, found := connTx.cursorLookup(fs.CursorName); found {
-					if err := s.executeFetch(ctx, w, ectx, cur, fs.Count, fs.Forward); err != nil {
+					if err := s.executeFetch(ctx, w, ectx, cur, fs.Count, fs.Forward, isMove); err != nil {
 						return err
 					}
 					continue
@@ -869,17 +837,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		}
 		// CLOSE cursor_name (M0097-0003).
 		if cs, ok := stmt.(*parser.CloseStmt); ok {
-			if connTx != nil {
-				if cs.Name != "" {
-					if _, found := connTx.cursorLookup(cs.Name); !found {
-						return s.writeQueryError(w, "34000", fmt.Sprintf("cursor \"%s\" does not exist", cs.Name))
-					}
-				}
-				connTx.cursorClose(cs.Name)
-			}
 			tag := "CLOSE CURSOR"
-			if cs.Name == "" {
-				tag = "CLOSE CURSOR ALL"
+			if connTx != nil {
+				var err error
+				if tag, err = closeCursor(connTx, cs.Name); err != nil {
+					return s.writeQueryError(w, execErrCode(err), execErrMsg(err))
+				}
 			}
 			if err := w.WriteCommandComplete(tag); err != nil {
 				return err
@@ -1921,6 +1884,7 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 	wrapped := catalog.WithSearchPath(base, func() []string {
 		return searchPathSchemas(sess)
 	})
+	wrapped.OperatorSchemas = func() []string { return operatorSearchPath(sess) }
 	wrapped.DBOid = dbOid
 	// Carry the session's temp-relation ownership token so the planner drops
 	// other-session temp inheritance children during expansion. Must match
@@ -2729,6 +2693,11 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 			walkCount(bo.Left)
 			walkCount(bo.Right)
 		}
+		if call, ok := e.(*parser.FuncCall); ok && call.Operator != nil {
+			for _, a := range call.Args {
+				walkCount(a)
+			}
+		}
 	}
 	walkCount(whereExpr)
 	for _, a := range setAssigns {
@@ -2752,6 +2721,13 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 	var walkInfer func(e parser.Expr)
 	walkInfer = func(e parser.Expr) {
 		if e == nil {
+			return
+		}
+		if call, ok := e.(*parser.FuncCall); ok && call.Operator != nil {
+			inferOperatorParams(cat, call, colType, types)
+			for _, a := range call.Args {
+				walkInfer(a)
+			}
 			return
 		}
 		bo, ok := e.(*parser.BinaryOp)
@@ -4302,10 +4278,10 @@ func typeOIDFor(t catalog.Type) uint32 {
 	return builtinWireTypeOID(strings.ToLower(t.Name))
 }
 
-// executeFetch executes or resumes a cursor fetch, tracking the cursor position
-// across FETCH FORWARD / FETCH BACKWARD calls. count < 0 means ALL. forward=true for FORWARD
-// (default), false for BACKWARD. M0097-0042 cursor position tracking.
-func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, count int64, forward bool) error {
+// fetchCursorRows moves a cursor and returns the rows it passes, tracking the
+// position across FETCH FORWARD / FETCH BACKWARD calls. count < 0 means ALL.
+// M0097-0042 cursor position tracking.
+func fetchCursorRows(ctx context.Context, ectx *executor.Context, cur *cursorEntry, count int64, forward bool) ([]executor.Row, error) {
 	// PortalRunFetch: pull from the cursor's open portal only the rows this
 	// FETCH reaches (M0149-0031b). A backward fetch reads rows already
 	// pulled; one that starts past the end (AtEnd) has drained the portal.
@@ -4315,18 +4291,7 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 			want = cur.Pos + int(count)
 		}
 		if err := fillCursor(ctx, ectx, cur, want); err != nil {
-			return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
-		}
-	}
-
-	schema := cur.Schema
-	if schema != nil {
-		fields := make([]libpq.FieldDescription, len(schema))
-		for i, sc := range schema {
-			fields[i] = wireFieldDescription(ectx.Catalog, ectx.CurrentDatabaseOid, sc.Name, sc.Type)
-		}
-		if err := w.WriteRowDescription(fields); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -4406,18 +4371,36 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 		cur.Pos = current
 		cur.AtEnd = false // BACKWARD moves toward BOF, not EOF (M0134-0074)
 	}
+	return rowsToSend, nil
+}
+
+// executeFetch answers a FETCH, or a MOVE, on the simple protocol.
+func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, count int64, forward, move bool) error {
+	rows, err := fetchCursorRows(ctx, ectx, cur, count, forward)
+	if err != nil {
+		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+	}
+	if move {
+		return w.WriteCommandComplete(fmt.Sprintf("MOVE %d", len(rows)))
+	}
+	schema := cur.Schema
+	if schema != nil {
+		if err := w.WriteRowDescription(s.cursorFields(cur, ectx.CurrentDatabaseOid)); err != nil {
+			return err
+		}
+	}
 
 	var rowCount int64
-	for _, row := range rowsToSend {
+	for _, row := range rows {
 		if schema != nil {
 			cells, valueBuf := w.DataRowScratch(len(row))
-			for _, d := range row {
+			for i, d := range row {
 				if d.IsNull() {
 					cells = append(cells, nil)
 					continue
 				}
 				start := len(valueBuf)
-				valueBuf = d.AppendValueText(valueBuf)
+				valueBuf = s.cursorCell(valueBuf, d, cur, i, ectx)
 				cell := valueBuf[start:len(valueBuf)]
 				if cell == nil {
 					// Non-null Datum rendered to zero bytes (empty
@@ -4474,6 +4457,10 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	ps.MaxParallelWorkersPerGather = 0
 	node, planErr := optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
 	if planErr != nil {
+		var pe *optimizer.PlanError
+		if errors.As(planErr, &pe) {
+			return &executor.ExecError{Pos: pe.Pos, Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+		}
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}
 	}

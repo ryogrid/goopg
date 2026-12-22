@@ -111,7 +111,7 @@
 %type <str>	type_set_arg
 %type <node>	ext_opt
 %type <expr>	opt_policy_using opt_policy_check
-%type <str>	ext_member_kind drop_compat_kind opclass_or_family drop_arg_type aggr_arg_type op_run op_char
+%type <str>	ext_member_kind drop_compat_kind opclass_or_family drop_arg_type aggr_arg_type op_char
 %type <qn>	any_operator_name qual_op
 %type <str>	trig_arg comment_text alter_routine_kind alter_fn_owner
 %type <fargs>	opt_comment_args
@@ -1076,12 +1076,8 @@ sort_by_list:
 				$$ = append($1, $3)
 			}
 
-/* The operator after USING: gram.y spells this `any_operator |
-   OPERATOR '(' any_operator ')'`, but legacy's parseSortUsingOperator
-   (select.go:1771) never consumed the OPERATOR(...) form — it returns the bare
-   keyword and then chokes on '(' — so porting that alternative would ACCEPT
-   MORE than legacy. Pinned to what legacy takes: symbol operators (shared with
-   exclude_op) plus a plain or schema-qualified operator name. */
+/* The operator after USING: gram.y's qual_all_Op, plus the plain or
+   schema-qualified identifier older goopg versions took. */
 func_name_keyword:
 		AUTHORIZATION  { $$ = "authorization" }
 	| BINARY           { $$ = "binary" }
@@ -1290,6 +1286,7 @@ arbiter_elem:
 
 sort_using_op:
 		exclude_op        { $$ = $1 }
+	| qual_op         { $$ = dottedName($1) }
 	| ColId               { $$ = $1 }
 	| ColId '.' ColId     { $$ = $1 + "." + $3 }
 
@@ -1312,17 +1309,17 @@ SortBy:
 	/* ORDER BY x USING op — gram.y sortby's first alternative. */
 	| a_expr USING sort_using_op
 			{
-				$$ = NewSortBy($<p>1, $1, sortUsingIsDesc($3), $3)
+				$$ = newSortUsing($<p>1, $1, $3, $<p>3)
 			}
 	| a_expr USING sort_using_op NULLS_LA FIRST_P
 			{
-				$$ = NewSortBy($<p>1, $1, sortUsingIsDesc($3), $3)
+				$$ = newSortUsing($<p>1, $1, $3, $<p>3)
 				v := true
 				$$.NullsFirst = &v
 			}
 	| a_expr USING sort_using_op NULLS_LA LAST_P
 			{
-				$$ = NewSortBy($<p>1, $1, sortUsingIsDesc($3), $3)
+				$$ = newSortUsing($<p>1, $1, $3, $<p>3)
 				v := false
 				$$.NullsFirst = &v
 			}
@@ -2608,15 +2605,13 @@ a_expr:
 			}
 	| a_expr Op a_expr
 			{
-				$$ = NewBinaryOp($<p>2, binOp(yylex, $2), $1, $3)
+				$$ = operatorExpr($<p>2, qname{parts: []string{$2}}, $1, $3)
 			}
 	/* Prefix operator — gram.y `qual_Op a_expr %prec Op`. '-' and '+' arrive
-	   as char terminals and have their own alternatives above, so the only
-	   spelling that reaches here and that legacy also takes (select.go:3025)
-	   is '~'; prefixOp rejects the rest rather than silently widening. */
+	   as char terminals and have their own alternatives above. */
 	| Op a_expr %prec Op
 			{
-				$$ = NewUnaryOp($<p>1, prefixOp(yylex, $1), $2)
+				$$ = operatorExpr($<p>1, qname{parts: []string{$1}}, nil, $2)
 			}
 	/* Schema-qualified spellings of the two rules above — gram.y :15009 and
 	   :15011 reach them through qual_Op. `%prec Op` is mandatory: the rule
@@ -2624,11 +2619,11 @@ a_expr:
 	   precedence from ')' . */
 	| a_expr qual_op a_expr %prec Op
 			{
-				$$ = NewBinaryOp($2.pos, binOp(yylex, qualOpName($2)), $1, $3)
+				$$ = operatorExpr($2.pos, $2, $1, $3)
 			}
 	| qual_op a_expr %prec Op
 			{
-				$$ = qualPrefixExpr(yylex, $1, $2)
+				$$ = operatorExpr($1.pos, $1, nil, $2)
 			}
 	/* op ANY/SOME/ALL — gram.y :15150ff quantified comparisons via
 	   subquery_Op subset. */
@@ -2645,15 +2640,15 @@ a_expr:
 			{ $$ = quantifiedAll(yylex, $<p>2, $1, OpCode($2), $5, $<p>5) }
 	| a_expr subq_op ANY '(' expr_list ')'
 			{
-				$$ = quantifiedAny(yylex, $<p>2, $1, binOp(yylex, $2), nil, $5, $<p>5)
+				$$ = quantifiedOp(yylex, $<p>2, $1, $2, false, $5, $<p>5)
 			}
 	| a_expr subq_op SOME '(' expr_list ')'
 			{
-				$$ = quantifiedAny(yylex, $<p>2, $1, binOp(yylex, $2), nil, $5, $<p>5)
+				$$ = quantifiedOp(yylex, $<p>2, $1, $2, false, $5, $<p>5)
 			}
 	| a_expr subq_op ALL '(' expr_list ')'
 			{
-				$$ = quantifiedAll(yylex, $<p>2, $1, binOp(yylex, $2), $5, $<p>5)
+				$$ = quantifiedOp(yylex, $<p>2, $1, $2, true, $5, $<p>5)
 			}
 	| a_expr subq_op ANY select_with_parens
 			{
@@ -3307,22 +3302,22 @@ b_expr:
 			}
 	| b_expr Op b_expr
 			{
-				$$ = NewBinaryOp($<p>2, binOp(yylex, $2), $1, $3)
+				$$ = operatorExpr($<p>2, qname{parts: []string{$2}}, $1, $3)
 			}
 	| Op b_expr %prec Op
 			{
-				$$ = NewUnaryOp($<p>1, prefixOp(yylex, $1), $2)
+				$$ = operatorExpr($<p>1, qname{parts: []string{$1}}, nil, $2)
 			}
 	/* b_expr's qual_Op pair — gram.y :15488 and :15490. BETWEEN's operands are
 	   b_expr, so without these `x BETWEEN OPERATOR(pg_catalog.-) 1 AND 1` and
 	   `a OPERATOR(pg_catalog.||) b BETWEEN ...` would not parse. */
 	| b_expr qual_op b_expr %prec Op
 			{
-				$$ = NewBinaryOp($2.pos, binOp(yylex, qualOpName($2)), $1, $3)
+				$$ = operatorExpr($2.pos, $2, $1, $3)
 			}
 	| qual_op b_expr %prec Op
 			{
-				$$ = qualPrefixExpr(yylex, $1, $2)
+				$$ = operatorExpr($1.pos, $1, nil, $2)
 			}
 
 opt_func_call_args:
@@ -3688,7 +3683,7 @@ within_group_clause:
    offset, where upstream anchors the A_Expr. */
 subq_op:
 		Op        { $$ = $1 }
-	| qual_op       { $$ = qualOpName($1) }
+	| qual_op       { $$ = dottedName($1) }
 	| '='           { $$ = "=" }
 	| '<'           { $$ = "<" }
 	| '>'           { $$ = ">" }
@@ -3705,9 +3700,7 @@ subq_op:
    their positions are untouched.
 
    The operand is any_operator_name (goopg_ext.y), which is already gram.y's
-   `any_operator` minus the >1-qualifier recursion: `schema.op`, with op_run
-   rejoining the per-character Op tokens the lexer splits. It is bounded by the
-   ')' here, so op_run's greedy join stays unambiguous.
+   `any_operator` minus the >1-qualifier recursion.
 
    qname.pos carries the OPERATOR keyword's offset, which is where upstream
    anchors the resulting A_Expr (`@2` of gram.y:15009 is the start of qual_Op).

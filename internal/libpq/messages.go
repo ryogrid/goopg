@@ -264,6 +264,9 @@ const (
 	// string. psql uses it to render the caret-pointer line under the error.
 	FieldPosition byte = 'P'
 	FieldWhere    byte = 'W'
+	// FieldInternalPosition is an offset into FieldInternalQuery.
+	FieldInternalPosition byte = 'p'
+	FieldInternalQuery    byte = 'q'
 	FieldSchema   byte = 's'
 	FieldTable    byte = 't'
 	FieldColumn   byte = 'c'

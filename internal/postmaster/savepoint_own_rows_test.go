@@ -33,4 +33,14 @@ func TestSavepointOwnRows(t *testing.T) {
 		"BEGIN", "SAVEPOINT a", "DELETE FROM k WHERE a = 2", "ROLLBACK TO a", "COMMIT")
 	wantTrace(t, conn, "SELECT a FROM c", "T / D 2 / C SELECT 1 / Z I")
 	wantTrace(t, conn, "SELECT a FROM n", "T / D 2 / C SELECT 1 / Z I")
+
+	// An update that a savepoint rolled back is not a concurrent update, also
+	// when the transaction around it committed.
+	mustRun(t, conn, "BEGIN", "SAVEPOINT a", "UPDATE k SET b = 5", "ROLLBACK TO a", "COMMIT", "BEGIN ISOLATION LEVEL REPEATABLE READ")
+	wantTrace(t, conn, "UPDATE k SET b = 6", "C UPDATE 1 / Z T")
+	wantTrace(t, conn, "DELETE FROM k", "C DELETE 1 / Z T")
+	mustRun(t, conn, "ROLLBACK")
+	mustRun(t, conn, "BEGIN", "SAVEPOINT a", "DELETE FROM k", "ROLLBACK TO a", "COMMIT", "BEGIN ISOLATION LEVEL REPEATABLE READ")
+	wantTrace(t, conn, "DELETE FROM k", "C DELETE 1 / Z T")
+	mustRun(t, conn, "ROLLBACK")
 }
