@@ -274,3 +274,20 @@ COMMIT
 EXPLAIN (COSTS OFF) SELECT * FROM small WHERE a = 1
 EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM small WHERE a = 1
 EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1
+# conditions as the planner hands them over
+\sql SELECT * FROM ft1 WHERE c1 = c2 AND c2 = 1
+\sql SELECT * FROM ft1 WHERE c2 = c1 AND c3 = 'x' AND c1 = 7 AND c2 > 1
+\sql SELECT * FROM ft1 WHERE c1 = c1
+\sql SELECT * FROM ft1 WHERE c1 = 1 AND c1 = 2
+\sql SELECT * FROM ft1 WHERE c1 = c2 AND c3 LIKE 'a%'
+\sql SELECT * FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5
+\sql SELECT * FROM ft1 WHERE c1 IN (1, 2) AND c3 > 'a' AND c1 > 3
+\sql SELECT * FROM ft1 WHERE (c1 = 1 AND c2 = 2) OR (c1 = 1 AND c2 = 3)
+\sql SELECT * FROM ft1 WHERE NOT (c1 = 1 OR c2 = 2)
+\sql SELECT * FROM ft1 WHERE c1 = ANY (ARRAY[1, 2, 3]) AND c2 = 1 AND c1 % 2 = 1 AND length(c3) > 3
+\sql SELECT * FROM ft1 WHERE c1 IS NOT NULL AND c2 IS NOT NULL
+\sql SELECT * FROM ft1 WHERE c2 IS NULL
+\sql SELECT * FROM ft1 WHERE c1 = c2 + 1 AND c2 = 3
+SELECT c1 FROM ft1 WHERE c1 = c2 AND c2 = 1
+SELECT c1 FROM ft1 WHERE c1 = c2 AND isodd(c1)
+SELECT c1 FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5

@@ -1,0 +1,1725 @@
+\where c1 = 1
+  ((c1 = 1))
+  = 1|2
+\where 1 = c1
+  ((1 = c1))
+  = 1|2
+\where c1 = -1
+  ((c1 = (-1)))
+  = -1|1
+\where c1 <> 2
+  ((c1 <> 2))
+  = 1|2 = -1|1 = 3|1
+\where c1 != 2
+  ((c1 <> 2))
+  = 1|2 = -1|1 = 3|1
+\where c1 < c2
+  ((c1 < c2))
+  = 1|2 = -1|1
+\where c1 > 1 AND c2 <= 5
+  ((c1 > 1)) AND ((c2 <= 5))
+  = 2|2 = 3|1
+\where c1 = 1 OR c2 = 2
+  (((c1 = 1) OR (c2 = 2)))
+  = 1|2 = 2|2
+\where c1 = 1 OR c2 = 2 OR i2 = 3
+  (((c1 = 1) OR (c2 = 2) OR (i2 = 3)))
+  = 1|2 = 2|2 = 3|1
+\where NOT (c1 = 1)
+  ((c1 <> 1))
+  = 2|2 = -1|1 = 3|1
+\where NOT (c1 = 1 AND c2 > 2)
+  (((c1 <> 1) OR (c2 <= 2)))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where NOT b
+  ((NOT b))
+  = 2|2
+\where b
+  (b)
+  = 1|2 = 3|1
+\where b = true
+  (b)
+  = 1|2 = 3|1
+\where b = false
+  ((NOT b))
+  = 2|2
+\where b <> true
+  ((NOT b))
+  = 2|2
+\where b IS TRUE
+  local
+  = 1|2 = 3|1
+\where b IS NOT FALSE
+  local
+  = 1|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where b IS UNKNOWN
+  local
+  = -1|1 = NULL|7 = NULL|NULL
+\where i2 = 1
+  ((i2 = 1))
+  = 1|2
+\where i2 = 1::smallint
+  ((i2 = 1::smallint))
+  = 1|2
+\where i2 = 100000
+  ((i2 = 100000))
+  
+\where i8 = 1
+  ((i8 = 1))
+  = 1|2
+\where i8 = 3000000000
+  ((i8 = 3000000000::bigint))
+  
+\where c1 = 3000000000
+  ((c1 = 3000000000::bigint))
+  
+\where c1 = i8
+  ((c1 = i8))
+  = 1|2 = 2|2 = -1|1
+\where i2 = c1
+  ((i2 = c1))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where i2 + 1 = 2
+  (((i2 + 1) = 2))
+  = 1|2
+\where c1 + c2 = 3
+  (((c1 + c2) = 3))
+  = 1|2
+\where c1 + 1 > 2
+  (((c1 + 1) > 2))
+  = 2|2 = 3|1
+\where c1 - 1 = 0
+  (((c1 - 1) = 0))
+  = 1|2
+\where c1 * 2 = 4
+  (((c1 * 2) = 4))
+  = 2|2
+\where c1 / 2 = 1
+  (((c1 / 2) = 1))
+  = 2|2 = 3|1
+\where c1 % 2 = 0
+  (((c1 % 2) = 0))
+  = 2|2
+\where c1 = 1 + 1
+  ((c1 = 2))
+  = 2|2
+\where c1 = 2 * 3 - 1
+  ((c1 = 5))
+  
+\where -c1 = 1
+  (((- c1) = 1))
+  = -1|1
+\where +c1 = 1
+  (((+ c1) = 1))
+  = 1|2
+\where abs(c1) = 1
+  ((abs(c1) = 1))
+  = 1|2 = -1|1
+\where abs(i2) = 1
+  ((abs(i2) = 1))
+  = 1|2 = -1|1
+\where c1 & 1 = 1
+  (((c1 & 1) = 1))
+  = 1|2 = -1|1 = 3|1
+\where c1 | 2 = 3
+  (((c1 | 2) = 3))
+  = 1|2 = 3|1
+\where c1 # 1 = 0
+  (((c1 # 1) = 0))
+  = 1|2
+\where ~c1 = 1
+  (((~ c1) = 1))
+  
+\where c1 << 2 = 4
+  (((c1 << 2) = 4))
+  = 1|2
+\where c1 >> 1 = 4
+  (((c1 >> 1) = 4))
+  
+\where c1 BETWEEN 1 AND 10
+  ((c1 >= 1)) AND ((c1 <= 10))
+  = 1|2 = 2|2 = 3|1
+\where c1 NOT BETWEEN 1 AND 10
+  (((c1 < 1) OR (c1 > 10)))
+  = -1|1
+\where c1 BETWEEN SYMMETRIC 10 AND 1
+  ((((c1 >= 10) AND (c1 <= 1)) OR ((c1 >= 1) AND (c1 <= 10))))
+  = 1|2 = 2|2 = 3|1
+\where c1 = '1'
+  ((c1 = 1))
+  = 1|2
+\where c1 = ' 12 '
+  ((c1 = 12))
+  
+\where c1 = '0x1F'
+  ((c1 = 31))
+  
+\where c1 = 1.5
+  ((c1 = 1.5))
+  
+\where c1 = 1.0
+  ((c1 = 1.0))
+  = 1|2
+\where c1 > f8
+  ((c1 > f8))
+  = 2|2 = -1|1
+\where o = 1
+  ((o = 1::oid))
+  = 1|2
+\where o = '4294967295'
+  ((o = 4294967295::oid))
+  = 3|1
+\where o > 5
+  ((o > 5::oid))
+  = 3|1
+\where c1 = 1::bigint
+  ((c1 = 1::bigint))
+  = 1|2
+\where c1::bigint = 1
+  ((c1::bigint = 1))
+  = 1|2
+\where c1::text = '1'
+  local
+  = 1|2
+\where c1::smallint = 1
+  ((c1::smallint = 1))
+  = 1|2
+\where c1::numeric = 1
+  ((c1::numeric = 1::numeric))
+  = 1|2
+\where c1::int4 = 1
+  ((c1 = 1))
+  = 1|2
+\where CAST(c1 AS bigint) = 1
+  ((c1::bigint = 1))
+  = 1|2
+\where "Mixed Name" = 1
+  (("Mixed Name" = 1))
+  = 1|2
+\where opt = 1
+  (("Remote Col" = 1))
+  = 1|2
+\where dm = 1
+  local
+  = 1|2
+\where dm + 1 = 2
+  local
+  = 1|2
+\where c1 = 1/0
+  no scan
+  ERROR 22012 division by zero
+\where f8 = 1.5
+  ((f8 = 1.5::double precision))
+  = 1|2
+\where f8 = 1
+  ((f8 = 1::double precision))
+  
+\where f8 = '1.5'
+  ((f8 = 1.5::double precision))
+  = 1|2
+\where f8 = 'NaN'
+  ((f8 = 'NaN'::double precision))
+  = 3|1
+\where f8 = '-Infinity'
+  ((f8 = '-Infinity'::double precision))
+  = -1|1
+\where f8 = 1e10
+  ((f8 = 10000000000::double precision))
+  
+\where f8 = 1e300
+  ((f8 = 1e+300::double precision))
+  
+\where f8 > 0.1::float8
+  ((f8 > 0.1::double precision))
+  = 1|2 = 3|1
+\where f4 = 1.5
+  ((f4 = 1.5::double precision))
+  = 1|2
+\where f4 = '1.5'
+  ((f4 = 1.5::real))
+  = 1|2
+\where f4 = 1.5::real
+  ((f4 = 1.5::real))
+  = 1|2
+\where f8 = f4
+  ((f8 = f4))
+  = 1|2 = 3|1
+\where f8 * 2 > 1
+  (((f8 * 2::double precision) > 1::double precision))
+  = 1|2 = 3|1
+\where f8 ^ 2 > 1
+  (((f8 ^ 2::double precision) > 1::double precision))
+  = 1|2 = -1|1 = 3|1
+\where n = 1
+  ((n = 1::numeric))
+  = 1|2
+\where n = 1.5
+  ((n = 1.5))
+  
+\where n = -1.5
+  ((n = (-1.5)))
+  
+\where n = 1.50
+  ((n = 1.50))
+  
+\where n = '1.50'
+  ((n = 1.50))
+  
+\where n = 'NaN'
+  ((n = 'NaN'::numeric))
+  = 3|1
+\where n = 1e5
+  ((n = 100000::numeric))
+  
+\where n = 1.5e-3
+  ((n = 0.0015))
+  
+\where n2 = 1.5
+  ((n2 = 1.5))
+  
+\where n2 = 100
+  ((n2 = 100::numeric))
+  
+\where n2 = 1.555::numeric(10,2)
+  ((n2 = 1.56::numeric(10,2)))
+  
+\where n::numeric(5,1) = 1.5
+  ((n::numeric(5,1) = 1.5))
+  
+\where n2::numeric(12,2) = 1.5
+  ((n2::numeric(12,2) = 1.5))
+  
+\where n2::numeric(8,2) = 1.5
+  ((n2::numeric(8,2) = 1.5))
+  
+\where n2::numeric(12,3) = 1.5
+  ((n2::numeric(12,3) = 1.5))
+  
+\where n = c1
+  ((n = c1))
+  = 1|2 = -1|1
+\where n = f8
+  ((n = f8))
+  = 3|1
+\where n + 1 = 2
+  (((n + 1::numeric) = 2::numeric))
+  = 1|2
+\where n * n2 > 10
+  (((n * n2) > 10::numeric))
+  = 3|1
+\where round(n) = 1
+  ((round(n, 0) = 1::numeric))
+  = 1|2
+\where round(n, 2) = 1
+  ((round(n, 2) = 1::numeric))
+  = 1|2
+\where trunc(n) = 1
+  ((trunc(n, 0) = 1::numeric))
+  = 1|2
+\where ceil(n) = 1
+  ((ceil(n) = 1::numeric))
+  = 1|2
+\where ceiling(f8) = 1
+  ((ceiling(f8) = 1::double precision))
+  = 2|2
+\where floor(f8) = 1
+  ((floor(f8) = 1::double precision))
+  = 1|2
+\where sqrt(f8) = 1
+  ((sqrt(f8) = 1::double precision))
+  ERROR 2201F cannot take square root of a negative number     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((sqrt(f8) = 1::double precision))
+\where sqrt(n) = 1
+  ((sqrt(n) = 1::numeric))
+  ERROR 2201F cannot take square root of a negative number     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((sqrt(n) = 1::numeric))
+\where power(f8, 2) = 1
+  ((power(f8, 2::double precision) = 1::double precision))
+  
+\where mod(c1, 2) = 1
+  ((mod(c1, 2) = 1))
+  = 1|2 = 3|1
+\where mod(n, 2) = 1
+  ((mod(n, 2::numeric) = 1::numeric))
+  = 1|2
+\where exp(f8) > 1
+  ((exp(f8) > 1::double precision))
+  = 1|2 = 2|2 = 3|1
+\where ln(n) > 1
+  ((ln(n) > 1::numeric))
+  ERROR 2201E cannot take logarithm of a negative number     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((ln(n) > 1::numeric))
+\where log(n) > 1
+  ((log(10::numeric, n) > 1::numeric))
+  ERROR 2201E cannot take logarithm of a negative number     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((log(10::numeric, n) > 1::numeric))
+\where log(f8) > 1
+  ((log(f8) > 1::double precision))
+  ERROR 2201E cannot take logarithm of a negative number     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((log(f8) > 1::double precision))
+\where log(2, n) > 1
+  ((log(2::numeric, n) > 1::numeric))
+  ERROR 2201E cannot take logarithm of a negative number     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((log(2::numeric, n) > 1::numeric))
+\where sign(n) = 1
+  ((sign(n) = 1::numeric))
+  = 1|2 = 2|2
+\where greatest(c1, 1) = 1
+  local
+  = 1|2 = -1|1 = NULL|7 = NULL|NULL
+\where least(c1, c2) = 1
+  local
+  = 1|2 = 3|1
+\where n::int = 1
+  ((n::integer = 1))
+  ERROR 0A000 cannot convert NaN to integer     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((n::integer = 1))
+\where n::float8 = 1
+  ((n::double precision = 1::double precision))
+  = 1|2
+\where f8::int = 1
+  ((f8::integer = 1))
+  ERROR 22003 integer out of range     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((f8::integer = 1))
+\where f8::numeric = 1
+  ((f8::numeric = 1::numeric))
+  
+\where c1::float8 / 2 = 1
+  (((c1::double precision / 2::double precision) = 1::double precision))
+  = 2|2
+\where c1 / 2.0 = 1
+  (((c1 / 2.0) = 1::numeric))
+  = 2|2
+\where t = 'foo'
+  ((t = 'foo'))
+  = 1|2
+\where 'foo' = t
+  (('foo' = t))
+  = 1|2
+\where t = 'it''s'
+  ((t = 'it''s'))
+  
+\where t = E'back\\slash'
+  ((t = E'back\\slash'))
+  
+\where t = ''
+  ((t = ''))
+  = -1|1
+\where t <> 'foo'
+  ((t <> 'foo'))
+  = 2|2 = -1|1 = 3|1
+\where t < 'foo'
+  ((t < 'foo'))
+  = 2|2 = -1|1 = 3|1
+\where t > v
+  ((t > v))
+  
+\where t = v
+  ((t = v))
+  = 1|2 = -1|1
+\where v = 'foo'
+  ((v = 'foo'))
+  = 1|2
+\where v = 'foo'::text
+  ((v = 'foo'))
+  = 1|2
+\where v = 'foo'::varchar
+  ((v = 'foo'))
+  = 1|2
+\where v = 'foo'::varchar(2)
+  ((v = 'fo'))
+  
+\where v = 'foobar'::varchar(10)
+  ((v = 'foobar'))
+  
+\where v::varchar(20) = 'foo'
+  ((v = 'foo'))
+  = 1|2
+\where v::varchar(5) = 'foo'
+  ((v::character varying(5) = 'foo'::text))
+  = 1|2
+\where v::text = 'foo'
+  ((v::text = 'foo'::text))
+  = 1|2
+\where vv = v
+  ((vv = v))
+  = 1|2 = 2|2 = -1|1
+\where vv::varchar(5) = 'foo'
+  ((vv::character varying(5) = 'foo'::text))
+  = 1|2
+\where c = 'foo'
+  ((c = 'foo'))
+  = 1|2
+\where c = 'foo  '
+  ((c = 'foo  '))
+  = 1|2
+\where c = 'foo'::char(5)
+  ((c = 'foo  '))
+  = 1|2
+\where c = 'foo'::text
+  ((c = 'foo'::text))
+  = 1|2
+\where c = 'fo'||'o'
+  ((c = 'foo'::text))
+  = 1|2
+\where c = t
+  ((c = t))
+  = 1|2 = -1|1
+\where c = v
+  ((c = v))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where c::text = 'foo'
+  ((c::text = 'foo'::text))
+  = 1|2
+\where c || 'x' = 'foox'
+  (((c || 'x'::text) = 'foox'::text))
+  = 1|2
+\where c::char(3) = 'foo'
+  ((c::character(3) = 'foo'::bpchar))
+  = 1|2
+\where ch = 'a'
+  ((ch = 'a'))
+  
+\where ch = 'a'::"char"
+  ((ch = 'a'))
+  
+\where nm = 'foo'
+  local
+  = 1|2
+\where nm = t
+  local
+  = 1|2 = -1|1
+\where nm = 'foo'::name
+  local
+  = 1|2
+\where nm::text = 'foo'
+  ((nm::text = 'foo'::text))
+  = 1|2
+\where t = 'foo'::name
+  local
+  = 1|2
+\where t LIKE 'foo%'
+  ((t ~~ 'foo%'))
+  = 1|2
+\where t NOT LIKE 'foo%'
+  ((t !~~ 'foo%'))
+  = 2|2 = -1|1 = 3|1
+\where t ILIKE 'foo%'
+  ((t ~~* 'foo%'))
+  = 1|2
+\where t NOT ILIKE 'foo%'
+  ((t !~~* 'foo%'))
+  = 2|2 = -1|1 = 3|1
+\where v LIKE 'foo%'
+  ((v ~~ 'foo%'))
+  = 1|2
+\where c LIKE 'foo%'
+  ((c ~~ 'foo%'::text))
+  = 1|2
+\where nm LIKE 'foo%'
+  ((nm ~~ 'foo%'::text))
+  = 1|2
+\where t LIKE v
+  ((t ~~ v))
+  = 1|2 = -1|1
+\where t LIKE 'a#%b' ESCAPE '#'
+  ((t ~~ E'a\\%b'))
+  
+\where t LIKE v ESCAPE '#'
+  ((t ~~ like_escape(v, '#'::text)))
+  = 1|2 = -1|1
+\where t LIKE 'a\\%'
+  ((t ~~ E'a\\\\%'))
+  = 3|1
+\where t SIMILAR TO 'foo%'
+  ((t ~ '^(?:foo.*)$'))
+  = 1|2
+\where t ~ '^foo'
+  ((t ~ '^foo'))
+  = 1|2
+\where t ~* '^foo'
+  ((t ~* '^foo'))
+  = 1|2
+\where t !~ '^foo'
+  ((t !~ '^foo'))
+  = 2|2 = -1|1 = 3|1
+\where t !~* '^foo'
+  ((t !~* '^foo'))
+  = 2|2 = -1|1 = 3|1
+\where v ~ '^foo'
+  ((v ~ '^foo'))
+  = 1|2
+\where c ~ '^foo'
+  ((c ~ '^foo'::text))
+  = 1|2
+\where t || 'x' = 'foox'
+  (((t || 'x') = 'foox'::text))
+  = 1|2
+\where 'x' || t = 'xfoo'
+  ((('x' || t) = 'xfoo'::text))
+  = 1|2
+\where t || v = 'a'
+  (((t || v) = 'a'::text))
+  
+\where t || c1 = 'a'
+  local
+  
+\where v || v = 'a'
+  (((v || v) = 'a'::text))
+  
+\where upper(t) = 'FOO'
+  ((upper(t) = 'FOO'::text))
+  = 1|2
+\where upper(v) = 'FOO'
+  ((upper(v) = 'FOO'::text))
+  = 1|2
+\where lower(t) = upper('foo')
+  ((lower(t) = 'FOO'::text))
+  
+\where initcap(t) = 'Foo'
+  ((initcap(t) = 'Foo'::text))
+  = 1|2
+\where length(t) = 3
+  ((length(t) = 3))
+  = 1|2 = 2|2
+\where length(v) = 3
+  ((length(v) = 3))
+  = 1|2 = 2|2
+\where length(c) = 3
+  ((length(c) = 3))
+  = 1|2 = 2|2
+\where char_length(t) = 3
+  ((char_length(t) = 3))
+  = 1|2 = 2|2
+\where character_length(v) = 3
+  ((character_length(v) = 3))
+  = 1|2 = 2|2
+\where octet_length(t) = 3
+  ((octet_length(t) = 3))
+  = 1|2 = 2|2
+\where bit_length(t) = 24
+  (((octet_length(t) * 8) = 24))
+  = 1|2 = 2|2
+\where substr(t, 1, 2) = 'fo'
+  ((substr(t, 1, 2) = 'fo'::text))
+  = 1|2
+\where substr(t, 2) = 'fo'
+  ((substr(t, 2) = 'fo'::text))
+  
+\where substring(t from 1 for 2) = 'fo'
+  (("substring"(t, 1, 2) = 'fo'::text))
+  = 1|2
+\where substring(t from 2) = 'fo'
+  (("substring"(t, 2) = 'fo'::text))
+  
+\where substring(t for 2) = 'fo'
+  (("substring"(t, 1, 2) = 'fo'::text))
+  = 1|2
+\where substring(t from 'o.') = 'fo'
+  (("substring"(t, 'o.'::text) = 'fo'::text))
+  
+\where position('o' in t) = 2
+  (("position"(t, 'o'::text) = 2))
+  = 1|2
+\where strpos(t, 'o') = 2
+  ((strpos(t, 'o'::text) = 2))
+  = 1|2
+\where overlay(t placing 'x' from 2 for 1) = 'fxo'
+  (("overlay"(t, 'x'::text, 2, 1) = 'fxo'::text))
+  = 1|2
+\where trim(t) = 'foo'
+  ((btrim(t) = 'foo'::text))
+  = 1|2
+\where trim(leading 'x' from t) = 'foo'
+  ((ltrim(t, 'x'::text) = 'foo'::text))
+  = 1|2
+\where trim(trailing from t) = 'foo'
+  ((rtrim(t) = 'foo'::text))
+  = 1|2
+\where btrim(t, 'x') = 'foo'
+  ((btrim(t, 'x'::text) = 'foo'::text))
+  = 1|2
+\where ltrim(t) = 'foo'
+  ((ltrim(t) = 'foo'::text))
+  = 1|2
+\where rtrim(t) = 'foo'
+  ((rtrim(t) = 'foo'::text))
+  = 1|2
+\where rtrim(c) = 'foo'
+  ((rtrim(c) = 'foo'::text))
+  = 1|2
+\where lpad(t, 5) = 'foo'
+  ((lpad(t, 5, ' '::text) = 'foo'::text))
+  
+\where lpad(t, 5, '*') = 'foo'
+  ((lpad(t, 5, '*'::text) = 'foo'::text))
+  
+\where rpad(t, 5) = 'foo'
+  ((rpad(t, 5, ' '::text) = 'foo'::text))
+  
+\where replace(t, 'a', 'b') = 'foo'
+  ((replace(t, 'a'::text, 'b'::text) = 'foo'::text))
+  = 1|2
+\where translate(t, 'ab', 'cd') = 'foo'
+  ((translate(t, 'ab'::text, 'cd'::text) = 'foo'::text))
+  = 1|2
+\where repeat(t, 2) = 'foofoo'
+  ((repeat(t, 2) = 'foofoo'::text))
+  = 1|2
+\where reverse(t) = 'oof'
+  ((reverse(t) = 'oof'::text))
+  = 1|2
+\where left(t, 2) = 'fo'
+  (("left"(t, 2) = 'fo'::text))
+  = 1|2
+\where right(t, 2) = 'fo'
+  (("right"(t, 2) = 'fo'::text))
+  
+\where split_part(t, ',', 1) = 'fo'
+  ((split_part(t, ','::text, 1) = 'fo'::text))
+  
+\where starts_with(t, 'fo')
+  (starts_with(t, 'fo'::text))
+  = 1|2
+\where md5(t) = 'x'
+  ((md5(t) = 'x'::text))
+  
+\where ascii(t) = 1
+  ((ascii(t) = 1))
+  
+\where chr(c1) = 'a'
+  local
+  ERROR 22023 character number must be positive
+\where to_hex(c1) = 'a'
+  local
+  
+\where concat(t, v) = 'a'
+  local
+  
+\where concat_ws(',', t, v) = 'a'
+  local
+  
+\where format('%s', t) = 'a'
+  local
+  
+\where quote_ident(t) = 'a'
+  ((quote_ident(t) = 'a'::text))
+  
+\where quote_literal(t) = 'a'
+  ((quote_literal(t) = 'a'::text))
+  
+\where regexp_replace(t, 'a', 'b') = 'foo'
+  ((regexp_replace(t, 'a'::text, 'b'::text) = 'foo'::text))
+  = 1|2
+\where regexp_replace(t, 'a', 'b', 'g') = 'foo'
+  ((regexp_replace(t, 'a'::text, 'b'::text, 'g'::text) = 'foo'::text))
+  = 1|2
+\where to_number(t, '999') = 1
+  local
+  ERROR 22P02 invalid input syntax for type numeric: " "
+\where to_char(c1, '999') = '1'
+  local
+  
+\where to_char(d, 'YYYY') = '2020'
+  local
+  = 1|2 = 3|1
+\where t = c1::text
+  local
+  
+\where t COLLATE "C" = 'foo'
+  local
+  = 1|2
+\where t = 'foo' COLLATE "C"
+  local
+  = 1|2
+\where t = 'foo' COLLATE "default"
+  ((t = 'foo'))
+  = 1|2
+\where t COLLATE "default" = 'foo'
+  ((t = 'foo'))
+  = 1|2
+\where tc = 'foo'
+  ((tc = 'foo'))
+  = 1|2
+\where tc = t
+  local
+  = 1|2 = -1|1
+\where tc = tc
+  ((tc IS NOT NULL))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where tc < 'foo'
+  ((tc < 'foo'))
+  = 2|2 = -1|1 = 3|1
+\where tc COLLATE "default" = 'foo'
+  local
+  = 1|2
+\where tc COLLATE "C" = 'foo'
+  ((tc = 'foo'))
+  = 1|2
+\where tc || 'x' = 'foo'
+  (((tc || 'x') = 'foo'::text))
+  
+\where tc || t = 'foo'
+  (((tc || t) = 'foo'::text))
+  
+\where upper(tc) = 'FOO'
+  ((upper(tc) = 'FOO'::text))
+  = 1|2
+\where vc = 'foo'
+  ((vc = 'foo'))
+  = 1|2
+\where vc = tc
+  ((vc = tc))
+  ERROR 42P22 could not determine which collation to use for string comparison     HINT Use the COLLATE clause to set the collation explicitly.     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((vc = tc))
+\where vc || 'a' = tc
+  (((vc || 'a') = tc))
+  ERROR 42P22 could not determine which collation to use for string comparison     HINT Use the COLLATE clause to set the collation explicitly.     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE (((vc || 'a') = tc))
+\where length(tc) = 1
+  ((length(tc) = 1))
+  = 2|2 = 3|1
+\where tc IS NULL
+  ((tc IS NULL))
+  = NULL|7 = NULL|NULL
+\where tc IN ('a', 'b')
+  ((tc = ANY ('{a,b}'::text[])))
+  = 2|2
+\where tc = ANY (ta)
+  ((tc = ANY (ta)))
+  
+\where tc LIKE 'a%'
+  ((tc ~~ 'a%'))
+  = 2|2
+\where c1 IS NULL
+  ((c1 IS NULL))
+  = NULL|7 = NULL|NULL
+\where c1 IS NOT NULL
+  ((c1 IS NOT NULL))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where NOT (c1 IS NULL)
+  ((c1 IS NOT NULL))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where c1 = NULL
+  no scan local
+  
+\where c1 + NULL = 1
+  no scan local
+  
+\where NULL IS NULL
+  
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where c1 IS DISTINCT FROM 1
+  ((c1 IS DISTINCT FROM 1))
+  = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where c1 IS DISTINCT FROM c2
+  ((c1 IS DISTINCT FROM c2))
+  = 1|2 = -1|1 = 3|1 = NULL|7
+\where c1 IS NOT DISTINCT FROM c2
+  ((NOT (c1 IS DISTINCT FROM c2)))
+  = 2|2 = NULL|NULL
+\where c1 IS DISTINCT FROM NULL
+  ((c1 IS NOT NULL))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where c1 IS NOT DISTINCT FROM NULL
+  ((c1 IS NULL))
+  = NULL|7 = NULL|NULL
+\where t IS DISTINCT FROM 'a'
+  ((t IS DISTINCT FROM 'a'::text))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where c1 IS DISTINCT FROM NULL::int
+  ((c1 IS DISTINCT FROM NULL::integer))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where coalesce(c1, 1) = 1
+  local
+  = 1|2 = NULL|7 = NULL|NULL
+\where coalesce(1, 2) = c1
+  ((1 = c1))
+  = 1|2
+\where nullif(c1, 1) = 1
+  local
+  
+\where c1 = 1 AND NULL
+  no scan local
+  
+\where c1 = 1 OR NULL
+  ((c1 = 1))
+  = 1|2
+\where c1 = 1 OR true
+  
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where c1 = 1 AND true
+  ((c1 = 1))
+  = 1|2
+\where c1 = 1 AND false
+  no scan local
+  
+\where true
+  
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where false
+  no scan local
+  
+\where CASE WHEN c1 = 1 THEN true ELSE false END
+  ((CASE WHEN (c1 = 1) THEN true ELSE false END))
+  = 1|2
+\where CASE WHEN c1 = 1 THEN 1 ELSE 0 END = 1
+  (((CASE WHEN (c1 = 1) THEN 1 ELSE 0 END) = 1))
+  = 1|2
+\where CASE WHEN c1 = 1 THEN 'a' ELSE 'b' END = 'a'
+  local
+  = 1|2
+\where CASE WHEN c1 = 1 THEN t ELSE 'b' END = 'a'
+  (((CASE WHEN (c1 = 1) THEN t ELSE 'b'::text END) = 'a'::text))
+  
+\where CASE WHEN c1 = 1 THEN t ELSE v END = 'a'
+  (((CASE WHEN (c1 = 1) THEN t ELSE v END) = 'a'::text))
+  
+\where CASE WHEN c1 = 1 THEN tc ELSE 'b' END = 'a'
+  (((CASE WHEN (c1 = 1) THEN tc ELSE 'b'::text END) = 'a'::text))
+  
+\where CASE WHEN c1 = 1 THEN 1 WHEN c1 = 2 THEN 2.5 END = 1
+  (((CASE WHEN (c1 = 1) THEN 1::numeric WHEN (c1 = 2) THEN 2.5 ELSE NULL::numeric END) = 1::numeric))
+  = 1|2
+\where CASE c1 WHEN 1 THEN 2 WHEN 3 THEN 4 ELSE 5 END = 2
+  (((CASE c1 WHEN 1 THEN 2 WHEN 3 THEN 4 ELSE 5 END) = 2))
+  = 1|2
+\where CASE c1 WHEN 1 THEN 2 END = 2
+  (((CASE c1 WHEN 1 THEN 2 ELSE NULL::integer END) = 2))
+  = 1|2
+\where CASE t WHEN 'a' THEN 1 ELSE 0 END = 1
+  (((CASE t WHEN 'a'::text THEN 1 ELSE 0 END) = 1))
+  
+\where CASE v WHEN 'a' THEN 1 ELSE 0 END = 1
+  (((CASE v WHEN 'a'::text THEN 1 ELSE 0 END) = 1))
+  
+\where CASE tc WHEN 'a' THEN 1 ELSE 0 END = 1
+  (((CASE tc WHEN 'a'::text THEN 1 ELSE 0 END) = 1))
+  = 2|2
+\where CASE i2 WHEN 1 THEN 1 ELSE 0 END = 1
+  (((CASE i2 WHEN 1 THEN 1 ELSE 0 END) = 1))
+  = 1|2
+\where CASE i2 WHEN c1 THEN 1 ELSE 0 END = 1
+  (((CASE i2 WHEN c1 THEN 1 ELSE 0 END) = 1))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where CASE c1 WHEN 1.5 THEN 1 ELSE 0 END = 1
+  (((CASE c1 WHEN 1.5 THEN 1 ELSE 0 END) = 1))
+  
+\where CASE 1 WHEN 1 THEN c1 ELSE 0 END = 1
+  ((c1 = 1))
+  = 1|2
+\where CASE 1 WHEN c1 THEN 1 ELSE 0 END = 1
+  (((CASE WHEN (1 = c1) THEN 1 ELSE 0 END) = 1))
+  = 1|2
+\where CASE WHEN true THEN c1 ELSE 0 END = 1
+  ((c1 = 1))
+  = 1|2
+\where CASE WHEN false THEN 0 WHEN c1 = 1 THEN 3 ELSE 4 END = 3
+  (((CASE WHEN (c1 = 1) THEN 3 ELSE 4 END) = 3))
+  = 1|2
+\where CASE b WHEN true THEN 1 ELSE 0 END = 1
+  local
+  = 1|2 = 3|1
+\where CASE WHEN c1 = 1 THEN n2 ELSE n2 END = 1
+  (((CASE WHEN (c1 = 1) THEN n2 ELSE n2 END) = 1::numeric))
+  = 1|2
+\where CASE WHEN c1 = 1 THEN NULL ELSE c1 END = 1
+  (((CASE WHEN (c1 = 1) THEN NULL::integer ELSE c1 END) = 1))
+  
+\where c1 IN (1, 2, 3)
+  ((c1 = ANY ('{1,2,3}'::integer[])))
+  = 1|2 = 2|2 = 3|1
+\where c1 IN (1)
+  ((c1 = 1))
+  = 1|2
+\where c1 NOT IN (1, 2, 3)
+  ((c1 <> ALL ('{1,2,3}'::integer[])))
+  = -1|1
+\where c1 NOT IN (1)
+  ((c1 <> 1))
+  = 2|2 = -1|1 = 3|1
+\where NOT (c1 IN (1, 2))
+  ((c1 <> ALL ('{1,2}'::integer[])))
+  = -1|1 = 3|1
+\where c1 IN (1, c2)
+  (((c1 = 1) OR (c1 = c2)))
+  = 1|2 = 2|2
+\where c1 IN (1, 2, c2)
+  (((c1 = ANY ('{1,2}'::integer[])) OR (c1 = c2)))
+  = 1|2 = 2|2
+\where c1 IN (c2, i2)
+  (((c1 = c2) OR (c1 = i2)))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where c1 NOT IN (1, 2, c2)
+  ((c1 <> ALL ('{1,2}'::integer[]))) AND ((c1 <> c2))
+  = -1|1 = 3|1
+\where c1 IN (1, NULL)
+  ((c1 = ANY ('{1,NULL}'::integer[])))
+  = 1|2
+\where c1 IN (1, 2.5)
+  ((c1 = ANY ('{1,2.5}'::numeric[])))
+  = 1|2
+\where c1 IN (1, 3000000000)
+  ((c1 = ANY ('{1,3000000000}'::bigint[])))
+  = 1|2
+\where i2 IN (1, 2)
+  ((i2 = ANY ('{1,2}'::integer[])))
+  = 1|2 = 2|2
+\where i8 IN (1, 2)
+  ((i8 = ANY ('{1,2}'::bigint[])))
+  = 1|2 = 2|2
+\where n IN (1, 2.5)
+  ((n = ANY ('{1,2.5}'::numeric[])))
+  = 1|2 = 2|2
+\where f8 IN (1, 2.5)
+  ((f8 = ANY ('{1,2.5}'::double precision[])))
+  
+\where t IN ('a', 'b')
+  ((t = ANY ('{a,b}'::text[])))
+  
+\where t IN ('a', 'b c', 'd"e', E'f\\g', '')
+  ((t = ANY (E'{a,"b c","d\\"e","f\\\\g",""}'::text[])))
+  = -1|1
+\where v IN ('a', 'b')
+  ((v = ANY ('{a,b}'::text[])))
+  
+\where c IN ('a', 'b')
+  ((c = ANY ('{a,b}'::bpchar[])))
+  
+\where nm IN ('a', 'b')
+  local
+  
+\where e IN ('foo', 'bar')
+  local
+  = 1|2 = 2|2 = 3|1
+\where d IN ('2020-01-01', '2020-01-02')
+  ((d = ANY ('{2020-01-01,2020-01-02}'::date[])))
+  = 1|2
+\where b IN (true, false)
+  ((b = ANY ('{t,f}'::boolean[])))
+  = 1|2 = 2|2 = 3|1
+\where c1 IN (1, 1+1)
+  ((c1 = ANY ('{1,2}'::integer[])))
+  = 1|2 = 2|2
+\where c1 + 1 IN (1, 2)
+  (((c1 + 1) = ANY ('{1,2}'::integer[])))
+  = 1|2
+\where c1 = ANY (ARRAY[1, 2, 3])
+  ((c1 = ANY ('{1,2,3}'::integer[])))
+  = 1|2 = 2|2 = 3|1
+\where c1 = ANY ('{1,2,3}')
+  ((c1 = ANY ('{1,2,3}'::integer[])))
+  = 1|2 = 2|2 = 3|1
+\where c1 = ANY ('{1,2,3}'::int[])
+  ((c1 = ANY ('{1,2,3}'::integer[])))
+  = 1|2 = 2|2 = 3|1
+\where c1 = ANY (ia)
+  ((c1 = ANY (ia)))
+  = 1|2 = 2|2 = 3|1
+\where c1 = ANY (ARRAY[c2, 1])
+  ((c1 = ANY (ARRAY[c2, 1])))
+  = 1|2 = 2|2
+\where c1 = ANY (ARRAY[c1, c2 + 1])
+  ((c1 = ANY (ARRAY[c1, (c2 + 1)])))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where c1 = ANY (ARRAY[1, 2]::int[])
+  ((c1 = ANY ('{1,2}'::integer[])))
+  = 1|2 = 2|2
+\where c1 = ANY (ARRAY['1', '2']::int[])
+  ((c1 = ANY ('{1,2}'::integer[])))
+  = 1|2 = 2|2
+\where c1 <> ALL (ARRAY[1, 2])
+  ((c1 <> ALL ('{1,2}'::integer[])))
+  = -1|1 = 3|1
+\where c1 <> ANY (ARRAY[1, 2])
+  ((c1 <> ANY ('{1,2}'::integer[])))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where c1 < ANY (ARRAY[1, 2])
+  ((c1 < ANY ('{1,2}'::integer[])))
+  = 1|2 = -1|1
+\where c1 >= ALL (ARRAY[1, 2])
+  ((c1 >= ALL ('{1,2}'::integer[])))
+  = 2|2 = 3|1
+\where c1 > ALL (ia)
+  ((c1 > ALL (ia)))
+  = -1|1
+\where t = ANY (ARRAY['a', 'b'])
+  ((t = ANY ('{a,b}'::text[])))
+  
+\where t = ANY (ARRAY['a', 'b']::text[])
+  ((t = ANY ('{a,b}'::text[])))
+  
+\where v = ANY (ARRAY['a', 'b']::varchar[])
+  ((v = ANY ('{a,b}'::text[])))
+  
+\where v = ANY (ARRAY['a', 'b'])
+  ((v = ANY ('{a,b}'::text[])))
+  
+\where v = ANY (va)
+  local
+  = 3|1
+\where v = ANY (ta)
+  ((v = ANY (ta)))
+  = 3|1
+\where t LIKE ANY (ARRAY['a%', 'b%'])
+  ((t ~~ ANY ('{a%,b%}'::text[])))
+  = 3|1
+\where t ~ ANY (ARRAY['a', 'b'])
+  ((t ~ ANY ('{a,b}'::text[])))
+  = 2|2 = 3|1
+\where ia = '{1,2}'
+  ((ia = '{1,2}'))
+  = 1|2
+\where ia = '{1,NULL}'
+  ((ia = '{1,NULL}'))
+  
+\where ia = ARRAY[1, 2]
+  ((ia = '{1,2}'))
+  = 1|2
+\where ia = ARRAY[c1, 2]
+  ((ia = ARRAY[c1, 2]))
+  = 1|2
+\where ia = ARRAY[]::int[]
+  ((ia = '{}'))
+  = -1|1
+\where ta = '{a,b}'
+  ((ta = '{a,b}'))
+  = 1|2
+\where ta = ARRAY['a', 'b']
+  ((ta = '{a,b}'))
+  = 1|2
+\where ta = ARRAY[t, v]
+  ((ta = ARRAY[t, v]))
+  
+\where ia[1] = 1
+  (((ia[1]) = 1))
+  = 1|2
+\where ia[c1] = 1
+  (((ia[c1]) = 1))
+  = 1|2
+\where ia[1][2] = 1
+  (((ia[1][2]) = 1))
+  
+\where ia[1:2] = '{1,2}'
+  (((ia[1:2]) = '{1,2}'::integer[]))
+  = 1|2
+\where ia[:2] = '{1,2}'
+  (((ia[:2]) = '{1,2}'::integer[]))
+  = 1|2
+\where ia[1:] = '{1,2}'
+  (((ia[1:]) = '{1,2}'::integer[]))
+  = 1|2
+\where (ARRAY[c1, c2])[1] = 1
+  ((((ARRAY[c1, c2])[1]) = 1))
+  = 1|2
+\where ta[1] = 'a'
+  (((ta[1]) = 'a'::text))
+  = 1|2
+\where va[1] = 'a'
+  (((va[1]) = 'a'::text))
+  = 1|2
+\where ia @> ARRAY[1]
+  ((ia @> '{1}'))
+  = 1|2
+\where ia @> '{1}'
+  ((ia @> '{1}'))
+  = 1|2
+\where ia <@ ARRAY[1, 2]
+  ((ia <@ '{1,2}'))
+  = 1|2 = -1|1
+\where ia && ARRAY[1, 2]
+  ((ia && '{1,2}'))
+  = 1|2 = 2|2
+\where ia || 1 = '{1}'
+  (((ia || 1) = '{1}'::integer[]))
+  = -1|1 = NULL|7 = NULL|NULL
+\where ia || ia = '{1}'
+  (((ia || ia) = '{1}'::integer[]))
+  
+\where array_length(ia, 1) = 1
+  ((array_length(ia, 1) = 1))
+  
+\where array_upper(ia, 1) = 1
+  ((array_upper(ia, 1) = 1))
+  
+\where cardinality(ia) = 1
+  ((cardinality(ia) = 1))
+  
+\where array_append(ia, 1) = ia
+  ((array_append(ia, 1) = ia))
+  
+\where array_position(ia, 1) = 1
+  ((array_position(ia, 1) = 1))
+  = 1|2
+\where array_to_string(ia, ',') = '1'
+  local
+  
+\where ia::bigint[] = '{1}'
+  local
+  
+\where va::text[] = '{a}'
+  local
+  
+\where na = '{1.5,2}'
+  ((na = '{1.5,2}'))
+  
+\where ia = '{{1,2},{3,4}}'
+  ((ia = '{{1,2},{3,4}}'))
+  
+\where d = '2020-01-01'
+  ((d = '2020-01-01'))
+  = 1|2
+\where d = '2020-01-01'::date
+  ((d = '2020-01-01'))
+  = 1|2
+\where d = date '2020-01-01'
+  ((d = '2020-01-01'))
+  = 1|2
+\where d > '01/02/2020'
+  ((d > '2020-01-02'))
+  = 2|2 = 3|1
+\where d = '2020-01-01'::timestamp
+  ((d = '2020-01-01 00:00:00'::timestamp without time zone))
+  = 1|2
+\where d + 1 = '2020-01-02'
+  (((d + 1) = '2020-01-02'::date))
+  = 1|2
+\where d - 1 = '2020-01-02'
+  (((d - 1) = '2020-01-02'::date))
+  
+\where 1 + d = '2020-01-02'
+  (((d + 1) = '2020-01-02'::date))
+  = 1|2
+\where d - d = 1
+  (((d - d) = 1))
+  
+\where d - '2020-01-01' = 1
+  (((d - '2020-01-01') = 1))
+  
+\where d = current_date
+  local
+  
+\where d < now()
+  local
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where d + interval '1 day' = '2020-01-01'
+  (((d + '1 day'::interval) = '2020-01-01 00:00:00'::timestamp without time zone))
+  
+\where d = 'infinity'
+  ((d = 'infinity'))
+  
+\where d < ts
+  ((d < ts))
+  = 2|2 = 3|1
+\where d < tsz
+  local
+  = 2|2 = -1|1 = 3|1
+\where tm = '12:34'
+  ((tm = '12:34:00'))
+  
+\where tm = '12:34:56.789'
+  ((tm = '12:34:56.789'))
+  
+\where tm > time '01:00'
+  ((tm > '01:00:00'))
+  = 1|2 = -1|1 = 3|1
+\where tmz = '12:34+02'
+  ((tmz = '12:34:00+02'))
+  
+\where tmz = '12:34'
+  ((tmz = '12:34:00-05'))
+  
+\where ts = '2020-01-01'
+  ((ts = '2020-01-01 00:00:00'))
+  = 1|2
+\where ts = '2020-01-01 12:34:56.5'
+  ((ts = '2020-01-01 12:34:56.5'))
+  
+\where ts = timestamp '2020-01-01 12:34:56'
+  ((ts = '2020-01-01 12:34:56'))
+  
+\where ts = '2020-01-01'::date
+  ((ts = '2020-01-01'::date))
+  = 1|2
+\where ts + interval '1 day' > '2020-01-01'
+  (((ts + '1 day'::interval) > '2020-01-01 00:00:00'::timestamp without time zone))
+  = 1|2 = 2|2 = 3|1
+\where ts - ts > '1 day'
+  (((ts - ts) > '1 day'::interval))
+  ERROR 22008 interval out of range     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE (((ts - ts) > '1 day'::interval))
+\where ts - interval '1 month' > ts
+  (((ts - '1 mon'::interval) > ts))
+  
+\where ts::date = '2020-01-01'
+  ((ts::date = '2020-01-01'::date))
+  = 1|2
+\where ts::timestamp(3) = '2020-01-01'
+  ((ts::timestamp(3) without time zone = '2020-01-01 00:00:00'::timestamp without time zone))
+  = 1|2
+\where ts3 = '2020-01-01 00:00:00.1234'
+  ((ts3 = '2020-01-01 00:00:00.1234'))
+  
+\where ts3::timestamp(5) = '2020-01-01'
+  ((ts3::timestamp(5) without time zone = '2020-01-01 00:00:00'::timestamp without time zone))
+  
+\where ts3::timestamp(2) = '2020-01-01'
+  ((ts3::timestamp(2) without time zone = '2020-01-01 00:00:00'::timestamp without time zone))
+  
+\where tsz = '2020-01-01'
+  ((tsz = '2020-01-01 00:00:00-05'))
+  
+\where tsz = '2020-07-01 12:00'
+  ((tsz = '2020-07-01 12:00:00-04'))
+  
+\where tsz = '2020-07-01 12:00+00'
+  ((tsz = '2020-07-01 08:00:00-04'))
+  
+\where tsz = timestamptz '2020-01-01 00:00:00+09'
+  ((tsz = '2019-12-31 10:00:00-05'))
+  
+\where tsz > ts
+  local
+  = -1|1
+\where tsz::date = '2020-01-01'
+  local
+  
+\where tsz + interval '1 day' > '2020-01-01'
+  local
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where iv = '1 day'
+  ((iv = '1 day'))
+  = 1|2
+\where iv = '1 year 2 months 3 days 04:05:06.7'
+  ((iv = '1 year 2 mons 3 days 04:05:06.7'))
+  
+\where iv = '-1 day'
+  ((iv = '-1 days'))
+  = -1|1
+\where iv > interval '1 hour'
+  ((iv > '01:00:00'))
+  = 1|2 = 2|2 = 3|1
+\where iv = interval '90 minutes'
+  ((iv = '01:30:00'))
+  
+\where iv = interval '1' day
+  ((iv = '1 day'))
+  = 1|2
+\where iv * 2 = '2 days'
+  (((iv * 2::double precision) = '2 days'::interval))
+  = 1|2
+\where iv + iv = '2 days'
+  (((iv + iv) = '2 days'::interval))
+  = 1|2
+\where -iv = '1 day'
+  (((- iv) = '1 day'::interval))
+  = -1|1
+\where extract(year from d) = 2020
+  local
+  = 1|2 = 3|1
+\where extract(year from ts) = 2020
+  local
+  = 1|2 = 3|1
+\where extract(epoch from tsz) = 1
+  local
+  
+\where extract(day from iv) = 1
+  local
+  = 1|2
+\where date_part('year', ts) = 2020
+  local
+  = 1|2 = 3|1
+\where date_part('year', d) = 2020
+  local
+  = 1|2 = 3|1
+\where date_trunc('month', ts) = '2020-01-01'
+  local
+  = 1|2
+\where date_trunc('month', tsz) = '2020-01-01'
+  local
+  
+\where age(ts) = '1 day'
+  local
+  
+\where age(ts, ts) = '1 day'
+  ((age(ts, ts) = '1 day'::interval))
+  ERROR 22008 interval out of range     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((age(ts, ts) = '1 day'::interval))
+\where ts AT TIME ZONE 'UTC' = tsz
+  local
+  = 1|2 = 2|2 = 3|1
+\where tsz AT TIME ZONE 'UTC' = ts
+  local
+  = 1|2 = 2|2 = 3|1
+\where timezone('UTC', ts) = tsz
+  local
+  = 1|2 = 2|2 = 3|1
+\where make_date(c1, 1, 1) = d
+  ((make_date(c1, 1, 1) = d))
+  
+\where make_interval(days => c1) = iv
+  ((make_interval(0, 0, 0, c1, 0, 0, 0::double precision) = iv))
+  = 1|2 = -1|1
+\where to_date(t, 'YYYY') = d
+  local
+  ERROR 22007 invalid value "foo" for "YYYY"     DETAIL Value must be an integer.
+\where to_timestamp(f8) = tsz
+  ((to_timestamp(f8) = tsz))
+  ERROR 22008 timestamp cannot be NaN     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((to_timestamp(f8) = tsz))
+\where isfinite(d)
+  (isfinite(d))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where (d, d) OVERLAPS (d, d)
+  local
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where by = '\x0102'
+  ((by = E'\\x0102'))
+  = 2|2
+\where by = 'abc'
+  ((by = E'\\x616263'))
+  
+\where by = '\x01AB'::bytea
+  ((by = E'\\x01ab'))
+  
+\where length(by) = 1
+  ((length(by) = 1))
+  = 1|2 = 3|1
+\where u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'
+  ((u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'))
+  = 1|2
+\where u = 'A0EEBC999C0B4EF8BB6D6BB9BD380A11'
+  ((u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'))
+  = 1|2
+\where bt = B'1010'
+  ((bt = B'1010'::"bit"))
+  = 1|2
+\where bt = '1010'
+  ((bt = B'1010'::"bit"))
+  = 1|2
+\where bt = '1010'::bit(4)
+  ((bt = B'1010'::bit(4)))
+  = 1|2
+\where bt & B'1100' = B'1000'
+  (((bt & B'1100'::"bit") = B'1000'::"bit"))
+  = 1|2
+\where ~bt = B'0101'
+  (((~ bt) = B'0101'::"bit"))
+  = 1|2
+\where bt << 1 = B'0100'
+  (((bt << 1) = B'0100'::"bit"))
+  = 1|2
+\where vb = B'101'
+  ((vb = B'101'::bit varying))
+  = 1|2
+\where vb = '101'
+  ((vb = B'101'::bit varying))
+  = 1|2
+\where vb = '101'::varbit
+  ((vb = B'101'::bit varying))
+  = 1|2
+\where vb::varbit(4) = B'101'
+  ((vb::bit varying(4) = B'101'::bit varying))
+  = 1|2
+\where bt || vb = B'1010'
+  (((bt || vb) = B'1010'::bit varying))
+  
+\where length(bt) = 4
+  ((length(bt) = 4))
+  = 1|2 = 2|2 = 3|1
+\where octet_length(bt) = 1
+  ((octet_length(bt) = 1))
+  = 1|2 = 2|2 = 3|1
+\where bit_length(bt) = 4
+  ((length(bt) = 4))
+  = 1|2 = 2|2 = 3|1
+\where get_bit(bt, 0) = 1
+  ((get_bit(bt, 0) = 1))
+  = 1|2 = 3|1
+\where j->>'a' = 'x'
+  local
+  
+\where j->'a' IS NULL
+  local
+  = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where (j->'a')::text = 'x'
+  local
+  
+\where jb->>'a' = 'x'
+  local
+  
+\where jb->>1 = 'x'
+  local
+  
+\where jb->'a' = '1'
+  local
+  = 1|2
+\where jb = '{"a": 1}'
+  ((jb = '{"a": 1}'))
+  = 1|2
+\where jb @> '{"a": 1}'
+  ((jb @> '{"a": 1}'))
+  = 1|2
+\where jb @> '{"b":1,"a":[1,2]}'::jsonb
+  ((jb @> '{"a": [1, 2], "b": 1}'))
+  
+\where jb #>> '{a,b}' = 'x'
+  local
+  
+\where jb #> '{a,b}' IS NOT NULL
+  local
+  
+\where jsonb_typeof(jb) = 'object'
+  local
+  = 1|2
+\where jsonb_array_length(jb) = 1
+  ((jsonb_array_length(jb) = 1))
+  ERROR 22023 cannot get array length of a non-array     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((jsonb_array_length(jb) = 1))
+\where e = 'foo'
+  local
+  = 1|2 = 3|1
+\where e = 'it''s'
+  local
+  = -1|1
+\where e = 'foo'::user_enum
+  local
+  = 1|2 = 3|1
+\where e < 'bar'
+  local
+  = 1|2 = 3|1
+\where e::text = 'foo'
+  local
+  = 1|2 = 3|1
+\where e IS NULL
+  local
+  = NULL|7 = NULL|NULL
+\where e = e
+  local
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where m = '12.34'
+  ((m = '$12.34'))
+  = 1|2
+\where m > 5::money
+  local
+  = 1|2 = 3|1
+\where m * 2 = m
+  (((m * 2) = m))
+  
+\where pt = pt
+  no scan
+  ERROR 42883 operator does not exist: point = point     HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+\where r = '[1,5)'
+  ((r = '[1,5)'))
+  = 1|2
+\where r = '[1,5]'
+  ((r = '[1,6)'))
+  
+\where r @> 3
+  ((r @> 3))
+  = 1|2 = 3|1
+\where r @> '[2,3)'
+  ((r @> '[2,3)'))
+  = 1|2 = 3|1
+\where r && int4range(1, 5)
+  ((r && '[1,5)'))
+  = 1|2 = 2|2 = 3|1
+\where 3 <@ r
+  ((3 <@ r))
+  = 1|2 = 3|1
+\where r << '[7,8)'
+  ((r << '[7,8)'))
+  = 1|2 = 2|2
+\where r = 'empty'
+  ((r = 'empty'))
+  = -1|1
+\where lower(r) = 1
+  ((lower(r) = 1))
+  = 1|2 = 2|2
+\where isempty(r)
+  (isempty(r))
+  = -1|1
+\where ip = '192.168.1.1'
+  ((ip = '192.168.1.1'))
+  
+\where ip = '192.168.1.0/24'
+  ((ip = '192.168.1.0/24'))
+  
+\where ip << '192.168.0.0/16'
+  ((ip << '192.168.0.0/16'))
+  = 2|2
+\where host(ip) = 'x'
+  local
+  
+\where f_ext(c1) = 1
+  ((public.f_ext(c1) = 1))
+  = 1|2
+\where f_ext(1) = c1
+  ((1 = c1))
+  = 1|2
+\where f_local(c1) = 1
+  local
+  = 1|2
+\where f_stable_ext(c1) = 1
+  local
+  = 1|2
+\where f_text_ext(t, 1) = 'a'
+  ((public.f_text_ext(t, 1) = 'a'::text))
+  
+\where f_text_ext(v, 1) = 'a'
+  ((public.f_text_ext(v, 1) = 'a'::text))
+  
+\where f_strict_ext(c1, NULL) = 1
+  no scan local
+  
+\where f_strict_ext(c1, 'a') = 1
+  local
+  = 1|2
+\where f_ext(i2) = 1
+  ((public.f_ext(i2) = 1))
+  = 1|2
+\where f_over_ext(c1) = 1
+  ((public.f_over_ext(c1) = 1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_over_ext(i2) = 1
+  ((public.f_over_ext(i2) = 1))
+  = 1|2 = 2|2 = -1|1 = 3|1 = NULL|7 = NULL|NULL
+\where f_over_ext(t) = 1
+  ((public.f_over_ext(t) = 1))
+  
+\where f_over_ext(v) = 1
+  ((public.f_over_ext(v) = 1))
+  
+\where f_over_ext('a') = c1
+  ((2 = c1))
+  = 2|2
+\where s2.f_ext(c1) = 1
+  ((s2.f_ext(c1) = 1))
+  = 1|2
+\where s2.f_ext(i8) = 1
+  ((s2.f_ext(i8) = 1))
+  = 1|2
+\where c1 === 1
+  ((c1 OPERATOR(public.===) 1))
+  = 1|2
+\where c1 === i2
+  ((c1 OPERATOR(public.===) i2))
+  = 1|2 = 2|2 = -1|1 = 3|1
+\where c1 ==== 1
+  local
+  = 1|2
+\where f_ext(c1) === c2
+  ((public.f_ext(c1) OPERATOR(public.===) c2))
+  = 2|2
+\where log10(n) > 1
+  ((log(10::numeric, n) > 1::numeric))
+  ERROR 2201E cannot take logarithm of a negative number     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((log(10::numeric, n) > 1::numeric))
+\where date_part(t, d) = 1
+  ((date_part(t, d::timestamp without time zone) = 1::double precision))
+  ERROR 22023 unit "foo" not recognized for type timestamp without time zone     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((date_part(t, d::timestamp without time zone) = 1::double precision))
+\where t || b = 'a'
+  (((t || b::text) = 'a'::text))
+  
+\where b || t = 'a'
+  (((b::text || t) = 'a'::text))
+  
+\where t || i8 = 'a'
+  local
+  
+\where o = -1
+  ((o = 4294967295::oid))
+  = 3|1
+\where v IN ('a'::varchar, t)
+  (((v = 'a') OR (v = t)))
+  = 1|2 = -1|1
+\where f8 = ANY (ARRAY[1, 2])
+  ((f8 = ANY ('{1,2}'::double precision[])))
+  
+\where n IN (1::numeric(5,2), 2::numeric(5,2))
+  ((n = ANY ('{1.00,2.00}'::numeric(5,2)[])))
+  = 1|2
+\where c1 = random()
+  local
+  
+\where now() > tsz
+  local
+  = 1|2 = 2|2 = 3|1
+\where pi() > f8
+  ((3.141592653589793::double precision > f8))
+  = 1|2 = 2|2 = -1|1
+\where clock_timestamp() > tsz
+  local
+  = 1|2 = 2|2 = 3|1
+\where version() = t
+  local
+  
+\where current_user = t
+  local
+  
+\where int4(f8) = 1
+  ((int4(f8) = 1))
+  ERROR 22003 integer out of range     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((int4(f8) = 1))
+\where int8(c1) = 1
+  ((int8(c1) = 1))
+  = 1|2
+\where text(c) = 'a'
+  ((text(c) = 'a'::text))
+  
+\where float8(c1) = 1
+  ((float8(c1) = 1::double precision))
+  = 1|2
+\where date(ts) = '2020-01-01'
+  ((date(ts) = '2020-01-01'::date))
+  = 1|2
+\where int4 '5' = c1
+  ((5 = c1))
+  
+\where bool 't' = b
+  (b)
+  = 1|2 = 3|1
+\where hashtext(t) = 1
+  ((hashtext(t) = 1))
+  
+\where num_nulls(c1, c2) = 1
+  ((num_nulls(c1, c2) = 1))
+  = NULL|7
+\where num_nonnulls(c1, c2) = 1
+  ((num_nonnulls(c1, c2) = 1))
+  = NULL|7
+\where width_bucket(f8, 1, 2, 3) = 1
+  ((width_bucket(f8, 1::double precision, 2::double precision, 3) = 1))
+  ERROR 2201G operand, lower bound, and upper bound cannot be NaN     CONTEXT remote SQL command: SELECT c1, c2 FROM "S 1"."T 1" WHERE ((width_bucket(f8, 1::double precision, 2::double precision, 3) = 1))
+\where gcd(c1, c2) = 1
+  ((gcd(c1, c2) = 1))
+  = 1|2 = -1|1 = 3|1
+\where (c1 = 1 AND c2 = 2) OR (c1 = 1 AND c2 = 3)
+  ((c1 = 1)) AND (((c2 = 2) OR (c2 = 3)))
+  = 1|2
+\where (c1 = 1 AND c2 = 2) OR c1 = 1
+  ((c1 = 1))
+  = 1|2
+\where (c1 = 1 OR c2 = 2) AND (c1 = 1 OR c2 = 3)
+  (((c1 = 1) OR (c2 = 2))) AND (((c1 = 1) OR (c2 = 3)))
+  = 1|2
+\where ((c1 = 1 AND c2 = 2) AND i2 = 3)
+  ((c1 = 1)) AND ((c2 = 2)) AND ((i2 = 3))
+  
+\where NOT (c1 IN (1, 2) OR c2 = 3)
+  ((c1 <> ALL ('{1,2}'::integer[]))) AND ((c2 <> 3))
+  = -1|1 = 3|1
+\where NOT NOT b
+  (b)
+  = 1|2 = 3|1
+\where NOT (c1 IS DISTINCT FROM 1)
+  ((NOT (c1 IS DISTINCT FROM 1)))
+  = 1|2
+\where NOT (t LIKE 'a%')
+  ((t !~~ 'a%'))
+  = 1|2 = 2|2 = -1|1
+\where NOT (t ~ 'a')
+  ((t !~ 'a'))
+  = 1|2 = -1|1
+\where (c1 = 1) = true
+  ((c1 = 1))
+  = 1|2
+\where (c1 = 1) = false
+  ((c1 <> 1))
+  = 2|2 = -1|1 = 3|1
+\where (c1 = 1) = (c2 = 2)
+  (((c1 = 1) = (c2 = 2)))
+  = 1|2 = -1|1 = 3|1
+\where (c1 = 1) IS NULL
+  (((c1 = 1) IS NULL))
+  = NULL|7 = NULL|NULL
+\where c1 = 1 AND f_local(c1) = 1
+  ((c1 = 1)) local
+  = 1|2
+\where c1 = 1 OR f_local(c1) = 1
+  local
+  = 1|2

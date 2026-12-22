@@ -60,6 +60,7 @@ func (p *relPrivate) equivalences(clauses []clause) []clause {
 			out = append(out, c)
 			continue
 		}
+		left, right = canonicalMember(left, op.InColl), canonicalMember(right, op.InColl)
 		find := func(n rexpr.Node) int {
 			return slices.IndexFunc(classes, func(ec *eqClass) bool {
 				return ec.op.Op == op.Op && ec.op.InColl == op.InColl &&
@@ -114,6 +115,21 @@ func (p *relPrivate) hasVar(n rexpr.Node) bool {
 	return found
 }
 
+// canonicalMember is canonicalize_ec_expression, as far as it is about the
+// collation: a member shows the one its class compares with.
+func canonicalMember(n rexpr.Node, coll uint32) rexpr.Node {
+	if n.Coll() == coll {
+		return n
+	}
+	b := rexpr.Base{TypeOID: n.Type(), TypeMod: n.Typmod(), Collation: coll}
+	if c, ok := n.(*rexpr.Const); ok {
+		cp := *c
+		cp.Base = b
+		return &cp
+	}
+	return &rexpr.RelabelType{Base: b, Arg: n, Format: rexpr.ImplicitCast}
+}
+
 func (p *relPrivate) impliedEqualities(ec *eqClass) []clause {
 	constAt := -1
 	for i, m := range ec.members {
@@ -129,7 +145,7 @@ func (p *relPrivate) impliedEqualities(ec *eqClass) []clause {
 		}
 	}
 	// One clause says it all. The same is done if the implied clauses could not
-	// be written down or not all be sent.
+	// be written down.
 	if constAt >= 0 && len(ec.sources) == 1 && len(ec.members) == 2 {
 		return ec.sources
 	}
@@ -148,7 +164,7 @@ func (p *relPrivate) impliedEqualities(ec *eqClass) []clause {
 		op := *ec.op
 		op.Args = []rexpr.Node{l, r}
 		out = append(out, clause{&op, from})
-		return IsForeignExpr(p.cat, p.rel, &op)
+		return true
 	}
 	ok := true
 	if constAt >= 0 {

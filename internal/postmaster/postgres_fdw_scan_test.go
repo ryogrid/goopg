@@ -3,6 +3,8 @@ package postmaster
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -12,8 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goopg/goopg/internal/contrib/postgresfdw"
+	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/initdb"
 	"github.com/goopg/goopg/internal/libpq/client"
 	"github.com/goopg/goopg/internal/testutil/pgcluster"
+	"github.com/goopg/goopg/internal/utils/activity"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // SELECT through postgres_fdw against a real PostgreSQL. The statements of
@@ -29,6 +36,7 @@ import (
 //
 //	\sql QUERY      the Remote SQL and Filter lines of the query's plan
 //	\ext QUERY | v  the query with the extended protocol and parameters
+//	\where COND     the rows of ft it selects, and what of it is sent
 //	\cancel QUERY   cancels it while the remote server sleeps
 
 const fdwScanFile = "testdata/postgres_fdw_scan.txt"
@@ -51,12 +59,14 @@ var fdwScanDiffers = differs(map[string][]string{
 	},
 	"EXPLAIN writes the filter or the join differently for local tables too": {
 		`\sql SELECT * FROM small WHERE isodd(a)`, `\sql SELECT b FROM small WHERE isodd(a) AND a > 1`, `\sql SELECT b FROM small WHERE random() > 2 AND a = 1`,
+		`\sql SELECT * FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5`,
 		`\sql SELECT * FROM small WHERE b = current_user`, `\sql SELECT * FROM colls WHERE a = 'a' AND b < 'x' COLLATE "C"`,
 		`\sql SELECT * FROM types WHERE e = 'ok'`, `\sql SELECT * FROM types WHERE p = ROW(1, 'x')::pair`,
 		`\sql SELECT b FROM small WHERE a = (SELECT max(a) FROM loc WHERE a < 3)`,
 		`\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR UPDATE OF l`, `\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR SHARE OF s`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1`,
 	},
+	"conditions that contradict each other are sent": {`\sql SELECT * FROM ft1 WHERE c1 = 1 AND c1 = 2`},
 	"a scan that a false condition prevents is not started": {
 		`SELECT * FROM small WHERE now() < '1990-01-01'`,
 	},
@@ -76,6 +86,21 @@ var fdwScanDiffers = differs(map[string][]string{
 		`FETCH ABSOLUTE 2 FROM a`, `FETCH NEXT FROM a`, `COMMIT`,
 	},
 	"a foreign table has no other system columns": {`SELECT xmin IS NULL, a FROM small WHERE a = 1`},
+})
+
+var fdwQualsDiffer = differs(map[string][]string{
+	"goopg does not accept the expression, on local tables either": {
+		`\where substring(t for 2) = 'fo'`, `\where trim(t) = 'foo'`, `\where ia = ARRAY[1, 2]`, `\where ia = ARRAY[c1, 2]`,
+		`\where make_interval(days => c1) = iv`, `\where (d, d) OVERLAPS (d, d)`, `\where jsonb_typeof(jb) = 'object'`,
+		`\where host(ip) = 'x'`, `\where f_ext(1) = c1`, `\where c1 === 1`, `\where c1 === i2`, `\where c1 ==== 1`, `\where f_ext(c1) === c2`,
+	},
+	"another error, or none, on local tables too": {
+		`\where to_number(t, '999') = 1`, `\where to_date(t, 'YYYY') = d`, `\where pt = pt`,
+	},
+	"checked here, with the same rows: the constant is not understood while planning": {
+		`\where c1 = '0x1F'`, `\where ia = '{{1,2},{3,4}}'`, `\where iv = interval '1' day`, `\where m = '12.34'`, `\where r && int4range(1, 5)`,
+		`\where f_strict_ext(c1, NULL) = 1`, `\where f_over_ext('a') = c1`, `\where pi() > f8`,
+	},
 })
 
 func differs(byReason map[string][]string) map[string]string {
@@ -225,6 +250,18 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 				vals = strings.Split(params, " | ")
 			}
 			reply = l.runAll(sql, vals, true)
+		case `\where`:
+			sql := "SELECT c1, c2 FROM ft WHERE " + arg
+			plan := l.runAll("EXPLAIN (VERBOSE, COSTS OFF) "+sql, nil, false)
+			_, where, _ := strings.Cut(regexp.MustCompile(`(?m)^= *Remote SQL: .*$`).FindString(plan), " WHERE ")
+			if !strings.Contains(plan, "Foreign Scan on") {
+				where = "no scan"
+			}
+			if strings.Contains(plan, "Filter: ") {
+				where += " local"
+			}
+			reply = strings.TrimSpace(where) + "\n" + strings.ReplaceAll(l.runAll(sql, nil, false), "\n", " ")
+			log.statements(t)
 		case `\cancel`:
 			done := make(chan struct{})
 			go func() {
@@ -334,6 +371,106 @@ func compareFdwSteps(t *testing.T, got []fdwStep, file string, differs map[strin
 	}
 }
 
+// startFdwCluster runs goopg on a data directory of its own, so with the system
+// catalogs in it, and with postgres_fdw set up.
+func startFdwCluster(t *testing.T) (addr string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := initdb.Init(initdb.Options{DataDir: dir, NoSync: true}); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := initdb.Open(initdb.OpenOptions{DataDir: dir, PoolSlots: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor.SetCFunctionsForTest(map[string]func(*executor.Context, []executor.Datum) (executor.Datum, error){"validator": postgresfdw.Validator})
+	srv := New(Config{
+		Address: "127.0.0.1:0", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		AcceptDeadline: 25 * time.Millisecond, HandshakeTimeout: 2 * time.Second,
+		Catalog: rt.Catalog, Pool: rt.Pool, TxnMgr: rt.TxnMgr, Checkpointer: rt.Checkpointer, WAL: rt.WAL, VM: rt.VM,
+		Registry: misc.BuildDefaultRegistry(), Activity: activity.NewActivityRegistry(20),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Run(ctx) }()
+	<-srv.Ready()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		_ = rt.Close()
+		executor.SetCFunctionsForTest(nil)
+	})
+	addr = srv.Addr().String()
+	l := connectLocal(t, addr)
+	createPostgresFdw(l)
+	l.conn.Close()
+	return addr
+}
+
+const fdwFixtures = "../contrib/postgresfdw/testdata/"
+
+// TestPostgresFdwQuals runs every condition of the deparser's fixtures.
+func TestPostgresFdwQuals(t *testing.T) {
+	read := func(name string) string {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	schema := read(fdwFixtures + "schema.sql")
+	remote := startRemote(t, localInstallBin(t))
+	remote.Exec(t, `CREATE SCHEMA "S 1"; `+strings.NewReplacer("CREATE TABLE ft (", `CREATE TABLE "S 1"."T 1" (`,
+		"CREATE TABLE fs (", `CREATE TABLE "S 1"."T 2" (`, " opt int,", ` "Remote Col" int,`).Replace(schema)+read("testdata/postgres_fdw_quals_data.sql"))
+
+	oracle := os.Getenv("GOOPG_PGFDW_ORACLE")
+	addr := ""
+	if oracle != "" {
+		addr = startFdwOracle(t, oracle)
+	} else {
+		addr = startFdwCluster(t)
+	}
+	l := connectLocal(t, addr)
+	createServer(l, remote.Port(), "s1", ", extensions 'plpgsql'", false)
+	schema = strings.NewReplacer("CREATE TABLE ", "CREATE FOREIGN TABLE ", " opt int,", " opt int OPTIONS (column_name 'Remote Col'),",
+		"w int);", "w int) SERVER s1 OPTIONS (schema_name 'S 1', table_name 'T 2');",
+		"\n);", "\n) SERVER s1 OPTIONS (schema_name 'S 1', table_name 'T 1');").Replace(schema)
+	for _, stmt := range strings.SplitAfter(regexp.MustCompile(`(?m)^--.*\n`).ReplaceAllString(schema, ""), ";\n") {
+		if strings.TrimSpace(stmt) != "" {
+			l.must(stmt)
+		}
+	}
+	if oracle != "" {
+		l.must("ALTER EXTENSION plpgsql ADD OPERATOR === (int, int)", `DO $$ DECLARE f regprocedure; BEGIN
+			FOR f IN SELECT oid FROM pg_proc WHERE proname LIKE '%\_ext' LOOP EXECUTE 'ALTER EXTENSION plpgsql ADD FUNCTION ' || f; END LOOP; END $$`)
+	} else {
+		// goopg's ALTER EXTENSION ADD does nothing.
+		member := "INSERT INTO pg_depend SELECT %d::oid, oid, 0, 3079::oid, (SELECT oid FROM pg_extension WHERE extname = 'plpgsql'), 0, 'e' FROM %s WHERE %s"
+		l.must(fmt.Sprintf(member, 1255, "pg_proc", `proname LIKE '%\_ext'`), fmt.Sprintf(member, 2617, "pg_operator", "oprname = '==='"))
+	}
+	l.must("SET timezone = 'America/New_York'")
+
+	script := filepath.Join(t.TempDir(), "quals.sql")
+	var b strings.Builder
+	for _, line := range strings.Split(read(fdwFixtures+"quals.txt"), "\n") {
+		if line != "" && line[0] != '#' && !strings.HasPrefix(line, "random()") {
+			fmt.Fprintln(&b, `\where`, line)
+		}
+	}
+	if err := os.WriteFile(script, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	steps := runFdwScript(t, l, remote, script)
+	const file = "testdata/postgres_fdw_quals.txt"
+	if oracle != "" {
+		if err := os.WriteFile(file, []byte(formatFdwSteps(steps)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	compareFdwSteps(t, steps, file, fdwQualsDiffer)
+}
+
 func TestPostgresFdwScan(t *testing.T) {
 	oracle := os.Getenv("GOOPG_PGFDW_ORACLE")
 	remote := startRemote(t, localInstallBin(t))
@@ -346,7 +483,7 @@ func TestPostgresFdwScan(t *testing.T) {
 	if oracle != "" {
 		addr = startFdwOracle(t, oracle)
 	} else {
-		addr, _ = startFdwServer(t, nil)
+		addr = startFdwCluster(t)
 	}
 	l := connectLocal(t, addr)
 	createServer(l, remote.Port(), "s1", "", false)
