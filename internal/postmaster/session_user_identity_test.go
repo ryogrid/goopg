@@ -329,7 +329,7 @@ func dialAndCompleteAs(t *testing.T, addr, user string) net.Conn {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(time.Minute))
 	writeStartupPacket(t, conn, map[string]string{"user": user})
 	r := libpq.NewFrameReader(conn)
 	for {

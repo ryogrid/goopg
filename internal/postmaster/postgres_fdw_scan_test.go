@@ -55,8 +55,7 @@ var fdwScanDiffers = differs(map[string][]string{
 		`\sql SELECT * FROM ft1 ORDER BY c1 FOR UPDATE`,
 		`\sql SELECT * FROM small WHERE a = 1 FOR UPDATE`, `\sql SELECT b FROM small WHERE a = 1 FOR UPDATE`,
 	},
-	"the values differ on local tables too: float8 * int is 0 for NULL, and IntervalStyle has no effect": {
-		`SELECT id, pg_typeof(iv), i8 + 1, f8 * 2, n + 1, length(vc), c || '|', d + 1, ts + iv, tsz, ia[1], ta[2], (p).b, dom + 1, e > 'sad', r4 @> 2, jb -> 'b' -> 1 FROM types WHERE id < 3`,
+	"the values differ on local tables too: IntervalStyle has no effect": {
 		`SELECT f4, f8, ba, d, tiz, ts, tsz, iv, da, tza, tr FROM types WHERE id = 1`,
 	},
 	"EXPLAIN writes the filter or the join differently for local tables too": {

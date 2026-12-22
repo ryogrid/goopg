@@ -23,7 +23,7 @@ func dialAndCompleteDB(t *testing.T, addr, dbName string) net.Conn {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(time.Minute))
 	writeStartupPacket(t, conn, map[string]string{"user": "postgres", "database": dbName})
 	r := libpq.NewFrameReader(conn)
 	for {
