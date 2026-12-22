@@ -103,7 +103,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [x] P9-1 `foreign_join_ok`, join deparse, costs, EXPLAIN `Relations`
 - [x] P9-2 Shapes the join search declines (FULL, nested outer)
 - [x] P9-3 Parameterised paths
-- [ ] P9-4 UPDATE ... FROM / DELETE ... USING, direct modify over joins
+- [x] P9-4 UPDATE ... FROM / DELETE ... USING, direct modify over joins
 - [ ] G9 Phase gate
 
 ## P10 — Upper relations (design 05 §5)
@@ -143,7 +143,7 @@ See the deviation table in the design README. Additional items found during impl
 - P2: ALTER EXTENSION ADD/DROP of rare object kinds (cast, transform, collation, ...) and SET SCHEMA of extensions with types or operators raise 0A000. postgres_fdw is not affected.
 - Gates G1, G2, G4 were run together on 293a25720: units, `internal/postmaster`, `internal/initdb` (needs more than the gate's 10 minutes on a busy host), extension/foreign testport tests, tpch-spotcheck, TPC-DS SF0.25 (99 of 99, plans unchanged).
 - P7: differences from the original's plans are listed with reasons in the scan test; the main ones are in design 05. Existing goopg defects reported by the P7 agent, not yet confirmed, outside this work: `float8` arithmetic took NULL for 0 (fixed in d5c50de3d); a parameterised nested loop in a correlated subquery can use the wrong outer reference; an aggregate whose arguments are all outer columns is computed at the wrong level.
-- P9/P10: partitionwise joins and aggregates over foreign partitions, and hypothetical-set aggregates, run locally. Until P9-4 a join with the target of an UPDATE or DELETE runs locally too. Steps whose plan differs from the original's are listed with reasons in the join and upper tests.
+- P9/P10: partitionwise joins and aggregates over foreign partitions, and hypothetical-set aggregates, run locally. The target of an UPDATE or DELETE is not pushed down in a join with an outer join, a subquery or a view in FROM (design 06 §5), because goopg plans some of these wrongly, with local tables too; lift this when the defects below are fixed. Steps whose plan differs from the original's are listed with reasons in the join and upper tests.
 - P11: ANALYZE of several tables is one transaction; relative `n_distinct` is stored as a number.
 - P13-0: user-defined operators are refused (0A000) in generated columns, index expressions and predicates, statistics expressions and partition keys. `CREATE DATABASE ... TEMPLATE` refuses functions and operators over user-defined types, and does not copy types, casts, aggregates, operator classes and collations.
 - Existing goopg defects reported by the P9/P10 agent, reproducible on local tables, outside this work. Wrong rows:

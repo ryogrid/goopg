@@ -134,7 +134,7 @@ func foreignModifyProperties(t *optimizer.ForeignTarget, verbose bool) []explain
 // foreignScanLabel is the first line of a foreign scan.
 func foreignScanLabel(p *optimizer.ForeignScan, verbose bool, nm *explainNames) string {
 	if p.Rels != nil {
-		return "Foreign Scan"
+		return foreignScanName(p)
 	}
 	node := foreignScanName(p) + " on "
 	rel := foreignRelationName(p, verbose)
@@ -274,7 +274,7 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("foreign-data wrapper of \"%s\" cannot scan", tbl.Name)}
 	}
 	for _, rel := range o.plan.BaseRels() {
-		if !o.plan.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, rel.Table, "SELECT", selectPrivilegeCheckRole(ctx, rel.PrivilegeCheckRoleSet, rel.PrivilegeCheckRole)) {
+		if !rel.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, rel.Table, "SELECT", selectPrivilegeCheckRole(ctx, rel.PrivilegeCheckRoleSet, rel.PrivilegeCheckRole)) {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for foreign table %s", rel.Table.Name)}
 		}
 	}
