@@ -19618,7 +19618,8 @@ Movement: none — wire metadata fix; psql and the regress / plan instruments do
   - Progress 2026\-12\-23 \(slice 5\): exprType types a subscript / slice from its container \(`f\[1\]` keeps varchar\(3\), `f\[1:1\]` is varchar\(3\)\[\] — the slice was typed as its element\); a plain reference to a `d\[\]` column is sent as the domain array type \(SchemaColumn\.DomainArrayOID via the origins stamp; setDomainArrayWireType at the four RowDescription builders\); TestDomainArrayWireTypeAndSubscriptTypes\.
     - Regress: 19\-case A/B unchanged \(RowDescription types are not in psql text output\)\.
   - Progress 2026\-12\-23 \(slice 6\): a multidimensional ARRAY constructor is typed as its element array type \(was text\), and subscripts of it as the scalar; TestPgTypeofMultidimArrayConstructor\. Regress: 15\-case A/B identical\. Found nearby: M0150\-0128\.
-    - Still open here: whole\-row wire type \(record\); domain columns — the wire type of a domain\-array expression that is not a plain reference \(`c\[1:1\]`, `coalesce\(c, c\)`\) and of a view column over a `d\[\]` column, pg\_typeof of a view column over a domain column \(view columns carry no DeclaredTypeName\), `y\[1\]` of `vdom\[\]` loses the base typmod \(planner column types carry only the base; DeclaredTypeName must reach scans / ColumnRef without leaking into derived expressions\); UNION / array typmods; pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change\); void ORDER BY / DISTINCT \(42883, for every type without a btree opclass\)\.
+  - Progress 2026\-12\-23 \(slice 7\): ORDER BY / DISTINCT / GROUP BY / UNION\-INTERSECT\-EXCEPT raise 42883 for types without a btree opclass \(ordering\) or without btree/hash equality \(void, geometric types, json, jsonpath, xml, snapshots; xid / cid / aclitem ordering only; arrays follow the element\); sort\_group\_ops\.go, hooked in checkSortUsing, the GROUP BY loop, the DISTINCT block and the set\-op segment loop; TestSortGroupOperatorRequired\. Regress: 35\-case A/B identical\. Found nearby: M0150\-0129, M0150\-0130\.
+    - Still open here: whole\-row wire type \(record\); domain columns — the wire type of a domain\-array expression that is not a plain reference \(`c\[1:1\]`, `coalesce\(c, c\)`\) and of a view column over a `d\[\]` column, pg\_typeof of a view column over a domain column \(view columns carry no DeclaredTypeName\), `y\[1\]` of `vdom\[\]` loses the base typmod \(planner column types carry only the base; DeclaredTypeName must reach scans / ColumnRef without leaking into derived expressions\); UNION / array typmods; pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change\)\.
 - [ ] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
@@ -21569,6 +21570,18 @@ completion path.
   Origin: M0149\-0001h1a41
   - Proof: `select array\_dims\('\{\{1,2\},\{3,4\}\}'::int\[\]\), array\_ndims\(\.\.\.\), array\_length\(\.\.\., 1\)` gives `\[1:4\] \| 1 \| 4` on goopg; PG gives `\[1:2\]\[1:2\] \| 2 \| 2` \(cardinality 4 matches\)\. The constructor `array\[\[1,2\],\[3,4\]\]` gives the same\.
   - Scope: the array functions read the element list without the dimension metadata \(arrayfuncs\.c array\_dims / array\_ndims / array\_length read ARR\_NDIM / ARR\_DIMS\)\.
+- [ ] **M0150-0129 — `json::text::int` returns the text instead of raising 22P02** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked; wrong results\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a41
+  - Proof: `create table gp\(j json\); insert into gp values \('\{\}'\); select j::text::int from gp` gives `\{\}` on goopg \(HEAD too\); PG raises `invalid input syntax for type integer: "\{\}"`\.
+  - Scope: the text→int4 cast over a json\-derived value skips int4in; check the evalCast arm for a json/text source \(the "missing evalCast arm" class\)\.
+- [ ] **M0150-0130 — a VALUES column of point is typed text** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a41
+  - Proof: `select x from \(values \(point\(1,1\)\)\) v\(x\) order by x <\-> point\(0,0\)` fails `operator does not exist: text <\-> point` on goopg; PG returns the row\. ORDER BY / DISTINCT over such a column therefore skip the 42883 check\.
+  - Scope: the VALUES column type comes from the first row's expression type; point\(\) returns text there \(exprType has no arm for the geometric constructors\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

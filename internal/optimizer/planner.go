@@ -1651,6 +1651,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			typesDiffer := setOpBranchTypesDiffer(acc, right)
 			acc, right = setOpUnifyBranches(seg.opPos, acc, right)
 			right = wrapSetOpBranchWithCasts(seg.opPos, acc.Output(), right)
+			// A deduplicating set operation compares its columns for
+			// equality (get_sort_group_operators). M0149-0001h1a41.
+			if !seg.opAll {
+				if err := checkSetOpEquality(acc.Output(), s); err != nil {
+					return nil, err
+				}
+			}
 			// C-18 (P4-09): the SETOP upper rel's path for this node —
 			// `createSetOpPaths` (windowsetoppaths.go) prices the two
 			// branches and the set work and rebuilds the node through
@@ -3108,6 +3115,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// sorting so ORDER BY is respected. M0097-0005. Gated on empty
 	// DistinctOn (defense-in-depth: both parsers leave Distinct=false for
 	// DISTINCT ON today, but the ast.go contract claims otherwise).
+	// transformDistinctClause: every DISTINCT key needs an equality
+	// operator (M0149-0001h1a41).
+	if s.Distinct && len(s.DistinctOn) == 0 {
+		if err := checkDistinctEquality(out.Output(), s); err != nil {
+			return nil, err
+		}
+	}
 	if s.Distinct && len(s.DistinctOn) == 0 && agg == nil && win == nil && selectSrfPending == nil && distinctKeysAllPinned(s) {
 		// M0146-0113: every distinct key is constant or WHERE-pinned, so
 		// PG's distinct_pathkeys is empty and the DISTINCT is a LIMIT 1
@@ -10754,6 +10768,9 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 					}
 				}
 			}
+		}
+		if err := checkEqualityType(r, written.Pos()); err != nil {
+			return nil, nil, nil, nil, err
 		}
 		groupExprs = append(groupExprs, r)
 		outputSchema = append(outputSchema, SchemaColumn{Name: groupExprName(r), Type: exprType(r)})

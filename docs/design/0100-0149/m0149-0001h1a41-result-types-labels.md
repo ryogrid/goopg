@@ -1,6 +1,6 @@
 # Result types and labels that differ from PG 18.3 (M0149-0001h1a41)
 
-Status: in progress (2026-12-23), slices 1–6
+Status: in progress (2026-12-23), slices 1–7
 
 The task lists result types (RowDescription type OIDs, `pg_typeof`) and
 column labels where goopg differs from PG. Re-probed on 2026-12-23 against
@@ -142,7 +142,45 @@ rowsecurity, name, aggregates and strings are unchanged.
 - Found nearby: array\_dims / array\_ndims / array\_length treat a
   multidimensional array as one dimension (M0150-0128).
 
+## Slice 7 (landed)
+
+- Sort and group operators (get\_sort\_group\_operators, parse\_oper.c):
+  - ORDER BY without USING needs a default btree operator class.
+  - DISTINCT, GROUP BY and a deduplicating UNION / INTERSECT / EXCEPT need
+    an equality operator from a btree or hash class.
+  - Otherwise PG raises 42883 "could not identify an ordering \| equality
+    operator for type T". goopg sorted and deduplicated such values anyway.
+- `sort_group_ops.go` holds PG 18.3's two sets, read off pg\_opclass:
+  - No equality: void, point, box, circle, line, lseg, path, polygon, json,
+    jsonpath, xml, pg\_snapshot, txid\_snapshot.
+  - Hash equality only (no ordering): xid, cid, aclitem.
+  - Types binary-coercible to one with a class (varchar, cidr, the reg\*
+    types) are excluded, because GetDefaultOpClass accepts them.
+  - An array follows its element.
+- The checks are hooked at:
+  - `checkSortUsing`, which every ORDER BY site already calls;
+  - the GROUP BY resolution loop (position of the GROUP BY item as
+    written);
+  - the DISTINCT block;
+  - the set-operation segment loop, for non-ALL segments (position of the
+    leftmost arm's target).
+- Verification:
+  - Probes match PG's messages and carets, except `SELECT DISTINCT *`, where
+    goopg has no target position to report.
+  - `TestSortGroupOperatorRequired` (mutation-checked).
+  - Regress A/B over 35 cases (the geometric types, json/jsonb/jsonpath, xml,
+    xid, select\_distinct, union, groupingsets, window and others):
+    identical diffs. The regress cases that expect this error do so for a
+    composite or a CYCLE clause, which goopg does not check yet.
+- Found nearby: M0150-0129 (`json::text::int` does not raise) and
+  M0150-0130 (a VALUES column of point is typed text).
+
 ## Still open on the task
+
+- Sort/group operator checks for composite types (record\_ops needs every
+  column's operators: rowtypes' cantcompare case) and for user-defined
+  types without an operator class; the caret for `SELECT DISTINCT *`; the
+  CYCLE clause's equality check (with.sql).
 
 - `select wt from wt` is `record`; PG gives the rowtype. The RowExpr now
   carries RowTypeOID (M0149-0001h1a36), but the wire type does not use it
@@ -170,6 +208,3 @@ rowsecurity, name, aggregates and strings are unchanged.
   pg\_attribute heap encoding (pgAttributeColumnsPG18, catalog/codec.go), so
   retyping them is a storage change: text[] and anyarray varlena in the
   physical tuple.
-- ORDER BY / DISTINCT on a void column succeed. PG raises 42883 "could not
-  identify an ordering / equality operator", and does so for every type
-  that has no btree opclass, not only void.
