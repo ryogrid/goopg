@@ -255,7 +255,7 @@ func TestExplainAnalyzeNonHashPlanHasNoHashInfoLine(t *testing.T) {
 	if strings.Contains(joined, "Batches:") {
 		t.Errorf("hash-table line on a plan with no hash join:\n%s", joined)
 	}
-	if formatHashJoinInfoLine(nil) != "" {
+	if formatHashJoinInfoLine(nil, true) != "" {
 		t.Errorf("nil stats must render nothing")
 	}
 }

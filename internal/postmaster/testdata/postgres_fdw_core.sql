@@ -200,3 +200,13 @@ SELECT round(1.5, 1 / a) FROM fa
 SELECT array_append(ARRAY[1], 1 / a) FROM fa
 SELECT array_agg(s ORDER BY 1 / a) FROM fa
 SELECT position('x' in (1 / a)::text), trim(both (1 / a)::text from s) FROM fa
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+CREATE TABLE ec ("Id" int PRIMARY KEY, m mood, f float8, v varchar(5))
+INSERT INTO ec SELECT i FROM generate_series(1, 2000) i
+ANALYZE ec
+EXPLAIN (COSTS OFF) SELECT * FROM ec WHERE "Id" = 3
+EXPLAIN (COSTS OFF) SELECT * FROM ec WHERE m > 'sad' AND f <= 1
+EXPLAIN (COSTS OFF) SELECT * FROM ec WHERE v COLLATE "C" = 'x'
+EXPLAIN (COSTS OFF) SELECT * FROM ec WHERE CASE "Id" WHEN 1 THEN true ELSE f < 2.5 END
+EXPLAIN (COSTS OFF) SELECT * FROM ec ORDER BY v COLLATE "POSIX"
+EXPLAIN (COSTS OFF) SELECT 1 FROM ec WHERE current_user = session_user
