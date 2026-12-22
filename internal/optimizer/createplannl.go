@@ -136,6 +136,9 @@ func createNestLoopPlan(p *Path) (Node, outputLayout) {
 		// M0146-0049: a parameterised Append inner (paramappend.go).
 		return createNestLoopParamAppendPlan(p, innerPath)
 	}
+	if innerPath != nil && innerPath.RequiredOuter != 0 && innerPath.Kind == PathForeign {
+		return createNestLoopForeignPlan(p, innerPath)
+	}
 	if innerPath != nil && innerPath.RequiredOuter != 0 {
 		return createNestLoopIndexJoinPlan(p, innerPath)
 	}

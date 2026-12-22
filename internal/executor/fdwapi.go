@@ -77,6 +77,9 @@ func foreignExplainProperties(scan *optimizer.ForeignScan, verbose bool) []expla
 // foreignScanLabel is the first line of a foreign scan.
 func foreignScanLabel(p *optimizer.ForeignScan, verbose bool, nm *explainNames) string {
 	rel := explainRelName(p.Table, verbose)
+	if verbose {
+		rel = schemaQualify(rel)
+	}
 	if dname := nm.disambiguatedName(p); dname != "" {
 		return "Foreign Scan on " + scanTargetRef(rel, dname)
 	}
@@ -111,7 +114,7 @@ func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any) {
 	obj["Operation"] = "Select"
 	obj["Relation Name"] = scan.Table.Name
 	if verbose {
-		obj["Schema"] = scan.Table.Schema
+		obj["Schema"], _, _ = strings.Cut(schemaQualify(scan.Table.QualifiedName()), ".")
 	}
 	obj["Alias"] = scan.Table.Name
 	if scan.Alias != "" {
@@ -252,6 +255,15 @@ func (o *foreignScanOp) end() {
 func (o *foreignScanOp) Close() error {
 	o.end()
 	return nil
+}
+
+// scansForeignTable reports a foreign scan with at most a filter above it.
+func scansForeignTable(n optimizer.Node) bool {
+	if f, ok := n.(*optimizer.Filter); ok {
+		n = f.Child
+	}
+	_, ok := n.(*optimizer.ForeignScan)
+	return ok
 }
 
 // foreignFilterIsTrue reports the filter that planning leaves above a foreign

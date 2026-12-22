@@ -601,6 +601,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if err := op.Close(); err != nil {
 		return nil, newExtendedQueryError(err)
 	}
+	// Before the commit and before the client hears of the end: a subquery can
+	// have a remote cursor open.
+	ectx.CloseSubPlans()
 	if err := endAfterTriggers(true); err != nil {
 		return nil, newExtendedQueryError(err)
 	}

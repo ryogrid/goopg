@@ -239,7 +239,7 @@ func startFdwServer(t *testing.T, setup func(*Server)) (addr string, cat *catalo
 		"conns1": func(ctx *executor.Context, _ []executor.Datum) (executor.Datum, error) {
 			return rowsText(postgresfdw.GetConnections(ctx, nil))
 		},
-		"disc": postgresfdw.Disconnect, "discall": postgresfdw.DisconnectAll, "validator": postgresfdw.Validator,
+		"disc": postgresfdw.Disconnect, "discall": postgresfdw.DisconnectAll,
 	})
 	addr, c, stop := startCopyExecServerWith(t, func(s *Server) {
 		s.cfg.Registry = misc.BuildDefaultRegistry()
@@ -254,11 +254,15 @@ func startFdwServer(t *testing.T, setup func(*Server)) (addr string, cat *catalo
 		l.must("CREATE FUNCTION " + f + " RETURNS text LANGUAGE c AS 'fdw_test', 'x'")
 	}
 	l.must("CREATE FUNCTION disc(text) RETURNS bool LANGUAGE c AS 'fdw_test', 'x'",
-		"CREATE FUNCTION discall() RETURNS bool LANGUAGE c AS 'fdw_test', 'x'",
-		"CREATE FUNCTION validator(text[], oid) RETURNS void LANGUAGE c AS 'fdw_test', 'x'",
-		"CREATE FOREIGN DATA WRAPPER postgres_fdw VALIDATOR validator")
+		"CREATE FUNCTION discall() RETURNS bool LANGUAGE c AS 'fdw_test', 'x'")
+	createPostgresFdw(l)
 	l.conn.Close()
 	return addr, c.(*catalog.InMemory)
+}
+
+func createPostgresFdw(l *fdwLocal) {
+	l.t.Helper()
+	l.must("CREATE EXTENSION postgres_fdw")
 }
 
 // startFdwOracle prepares a cluster with the original postgres_fdw.

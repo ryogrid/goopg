@@ -4337,7 +4337,12 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			// a later FROM item resolves its RTIDs from this statement.
 			lateralCtx.rtScope = scope
 		}
+		restoreOwner := func() {}
+		if owner != nil && owner.view != nil {
+			restoreOwner = setViewOwner(cat, owner.view)
+		}
 		itemNode, itemBindings, itemScope, err := planFromItem(item, cat, &nextSourceIdx, lateralCtx, ps, scope)
+		restoreOwner()
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -20633,7 +20638,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 				if level == 0 {
 					return &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}, true, nil
 				}
-				return &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}, true, nil
+				return &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i)}, true, nil
 			}
 		}
 		// `<rel>.tableoid` system-column resolution. M0100-0005y.
@@ -20695,7 +20700,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			if level == 0 {
 				found = &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}
 			} else {
-				found = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}
+				found = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i)}
 			}
 		}
 	}

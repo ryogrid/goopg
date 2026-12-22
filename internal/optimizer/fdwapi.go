@@ -41,6 +41,8 @@ type FdwEnv struct {
 	Cat      catalog.Catalog
 	Session  FdwSession
 	Settings PlannerSettings
+	// Memo is the wrapper's for as long as the statement is being planned.
+	Memo map[any]any
 }
 
 // InMemory is the catalog the Get functions of foreign_get.go take.
@@ -71,12 +73,17 @@ type FdwRelContext struct {
 	Tuples float64
 	// Private is fdw_private of the relation.
 	Private any
+
+	search *searchCtx // nil outside a join search
 }
 
 // ForeignPlan is what GetForeignPlan decides about a ForeignScan.
 type ForeignPlan struct {
 	// LocalQuals are the conjuncts of Restrict to check after the scan.
 	LocalQuals []Expr
+	// LocalJoinQuals are the clauses of the path's FdwParamInfo to check
+	// after the scan.
+	LocalJoinQuals []Expr
 	// FdwExprs are expressions the wrapper evaluates while it runs the scan.
 	// Later passes rewrite them like any expression of the plan.
 	FdwExprs []Expr
@@ -234,4 +241,13 @@ func foreignRowsGuess(tbl *catalog.Table) int64 {
 		return int64(tuples)
 	}
 	return int64(math.Trunc(float64(10*blockSizeBytes) / float64(tableDataWidth(tbl)+24)))
+}
+
+// DeclaredParamType is the type of $n in the statement planned with cat; its
+// name is "unknown" if none was declared.
+func DeclaredParamType(cat catalog.Catalog, n int) catalog.Type {
+	if t, ok := paramDeclaredType(cat, n); ok {
+		return t
+	}
+	return catalog.Type{Name: UnknownTypeName}
 }

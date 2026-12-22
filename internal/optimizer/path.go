@@ -601,6 +601,8 @@ type Path struct {
 
 	// FdwPrivate is fdw_private of a PathForeign.
 	FdwPrivate any
+	// fdwParam has the join clauses that a parameterized PathForeign checks.
+	fdwParam *FdwParamInfo
 }
 
 // RelOptInfo is a relation — base or join — and its candidate paths. Rows is the
