@@ -1,0 +1,44 @@
+base	SELECT x, z FROM fs WHERE x > 1	SELECT x, z FROM "S 1"."T 2" WHERE ((x > 1))
+base_order	SELECT x FROM fs ORDER BY x DESC, w NULLS FIRST	SELECT x, w FROM "S 1"."T 2" ORDER BY x DESC NULLS FIRST, w ASC NULLS FIRST
+base_order_expr	SELECT x FROM fs ORDER BY x + 1	SELECT x FROM "S 1"."T 2" ORDER BY (x + 1) ASC NULLS LAST
+base_limit	SELECT x FROM fs ORDER BY x LIMIT 10 OFFSET 5	SELECT x FROM "S 1"."T 2" ORDER BY x ASC NULLS LAST LIMIT 10::bigint OFFSET 5::bigint
+base_limit_only	SELECT x FROM fs LIMIT 10	SELECT x FROM "S 1"."T 2" LIMIT 10::bigint
+base_whole_row	SELECT fs FROM fs	SELECT x, y, z, w FROM "S 1"."T 2"
+base_ctid	SELECT ctid, x FROM fs	SELECT x, ctid FROM "S 1"."T 2"
+base_no_columns	SELECT FROM fs	SELECT NULL FROM "S 1"."T 2"
+base_for_update	SELECT x FROM fs WHERE x = 1 FOR UPDATE	SELECT x, y, z, w FROM "S 1"."T 2" WHERE ((x = 1)) FOR UPDATE
+base_for_share	SELECT x FROM fs FOR SHARE	SELECT x, y, z, w FROM "S 1"."T 2" FOR SHARE
+base_for_no_key_update	SELECT x FROM fs FOR NO KEY UPDATE	SELECT x, y, z, w FROM "S 1"."T 2" FOR UPDATE
+base_for_key_share	SELECT x FROM fs FOR KEY SHARE	SELECT x, y, z, w FROM "S 1"."T 2" FOR SHARE
+join_inner	SELECT a.x, b.y FROM fs a JOIN fs b ON a.x = b.x WHERE a.w > 1	SELECT r1.x, r2.y FROM ("S 1"."T 2" r1 INNER JOIN "S 1"."T 2" r2 ON (((r1.x = r2.x)) AND ((r1.w > 1))))
+join_left	SELECT a.x, b.y FROM fs a LEFT JOIN fs b ON a.x = b.x AND b.w > 1	SELECT r1.x, r2.y FROM ("S 1"."T 2" r1 LEFT JOIN "S 1"."T 2" r2 ON (((r1.x = r2.x)) AND ((r2.w > 1))))
+join_left_where	SELECT a.x, b.y FROM fs a LEFT JOIN fs b ON a.x = b.x WHERE a.w > 1	SELECT r1.x, r2.y FROM ("S 1"."T 2" r1 LEFT JOIN "S 1"."T 2" r2 ON (((r1.x = r2.x)))) WHERE ((r1.w > 1))
+join_right	SELECT a.x, b.y FROM fs a RIGHT JOIN fs b ON a.x = b.x AND a.w > 1	SELECT r1.x, r2.y FROM ("S 1"."T 2" r2 LEFT JOIN "S 1"."T 2" r1 ON (((r1.x = r2.x)) AND ((r1.w > 1))))
+join_full	SELECT a.x, b.y FROM fs a FULL JOIN fs b ON a.x = b.x	SELECT r1.x, r2.y FROM ("S 1"."T 2" r1 FULL JOIN "S 1"."T 2" r2 ON (((r1.x = r2.x))))
+join_full_subquery	SELECT a.x, b.y FROM (SELECT x, y FROM fs WHERE w > 1) a FULL JOIN (SELECT x, y FROM fs WHERE w < 5) b ON a.x = b.x	SELECT s4.c1, s5.c1 FROM ((SELECT x FROM "S 1"."T 2" WHERE ((w > 1))) s4(c1) FULL JOIN (SELECT y, x FROM "S 1"."T 2" WHERE ((w < 5))) s5(c1, c2) ON (((s4.c1 = s5.c2))))
+join_semi	SELECT a.x FROM fs a WHERE a.w > 1 AND EXISTS (SELECT 1 FROM fs b WHERE a.x < b.x AND b.w > 2)	SELECT r1.x FROM "S 1"."T 2" r1 WHERE ((r1.w > 1)) AND EXISTS (SELECT NULL FROM "S 1"."T 2" r2 WHERE ((r2.w > 2)) AND ((r1.x < r2.x)))
+join_three	SELECT a.x, b.y, c.z FROM (fs a LEFT JOIN fs b ON a.x = b.x) LEFT JOIN fs c ON b.x = c.x	SELECT r1.x, r2.y, r4.z FROM (("S 1"."T 2" r1 LEFT JOIN "S 1"."T 2" r2 ON (((r1.x = r2.x)))) LEFT JOIN "S 1"."T 2" r4 ON (((r2.x = r4.x))))
+join_whole_row	SELECT a, b.x FROM fs a LEFT JOIN fs b ON a.x = b.x	SELECT CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.x, r1.y, r1.z, r1.w) END, r2.x FROM ("S 1"."T 2" r1 LEFT JOIN "S 1"."T 2" r2 ON (((r1.x = r2.x))))
+join_cross	SELECT a.x, b.x FROM fs a CROSS JOIN fs b WHERE a.x < 3	SELECT r1.x, r2.x FROM ("S 1"."T 2" r1 INNER JOIN "S 1"."T 2" r2 ON (((r1.x < 3))))
+join_order_limit	SELECT a.x, b.y FROM fs a JOIN fs b ON a.x = b.x ORDER BY a.x LIMIT 3	SELECT r1.x, r2.y FROM ("S 1"."T 2" r1 INNER JOIN "S 1"."T 2" r2 ON (((r1.x = r2.x)))) ORDER BY r1.x ASC NULLS LAST LIMIT 3::bigint
+join_for_update	SELECT a.x, b.y FROM fs a JOIN fs b ON a.x = b.x FOR UPDATE OF a	SELECT r1.x, r2.y, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.x, r1.y, r1.z, r1.w) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.x, r2.y, r2.z, r2.w) END FROM ("S 1"."T 2" r1 INNER JOIN "S 1"."T 2" r2 ON (((r1.x = r2.x)))) FOR UPDATE OF r1
+group_by	SELECT w, sum(x) FROM fs WHERE x > 1 GROUP BY w	SELECT w, sum(x) FROM "S 1"."T 2" WHERE ((x > 1)) GROUP BY 1
+group_having	SELECT w, sum(x) FROM fs GROUP BY w HAVING sum(x) > 2	SELECT w, sum(x) FROM "S 1"."T 2" GROUP BY 1 HAVING ((sum(x) > 2))
+group_order	SELECT w, count(*) FROM fs GROUP BY w ORDER BY w	SELECT w, count(*) FROM "S 1"."T 2" GROUP BY 1 ORDER BY w ASC NULLS LAST
+group_expr	SELECT w + 1, count(*) FROM fs GROUP BY w + 1	SELECT (w + 1), count(*) FROM "S 1"."T 2" GROUP BY 1
+group_hidden	SELECT count(*) FROM fs GROUP BY w	SELECT count(*), w FROM "S 1"."T 2" GROUP BY 2
+group_join	SELECT a.w, sum(b.x) FROM fs a JOIN fs b ON a.x = b.x GROUP BY a.w	SELECT r1.w, sum(r2.x) FROM ("S 1"."T 2" r1 INNER JOIN "S 1"."T 2" r2 ON (((r1.x = r2.x)))) GROUP BY 1
+insert	INSERT INTO fs VALUES (1, 'a', 'b', 2)	INSERT INTO "S 1"."T 2"(x, y, z, w) VALUES ($1, $2, $3, $4)
+insert_returning	INSERT INTO fs (x, y) VALUES (1, 'a') RETURNING x, w	INSERT INTO "S 1"."T 2"(x, y, z, w) VALUES ($1, $2, $3, $4) RETURNING x, w
+insert_nothing	INSERT INTO fs (x, y) VALUES (1, 'a') ON CONFLICT DO NOTHING	INSERT INTO "S 1"."T 2"(x, y, z, w) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING
+insert_default	INSERT INTO fs DEFAULT VALUES	INSERT INTO "S 1"."T 2"(x, y, z, w) VALUES ($1, $2, $3, $4)
+update	UPDATE fs SET y = 'a', w = 2 WHERE x = random()	UPDATE "S 1"."T 2" SET y = $2, w = $3 WHERE ctid = $1	SELECT x, y, z, w, ctid FROM "S 1"."T 2" FOR UPDATE
+update_returning	UPDATE fs SET y = 'a' WHERE x = random() RETURNING x, y	UPDATE "S 1"."T 2" SET y = $2 WHERE ctid = $1 RETURNING x, y	SELECT x, y, z, w, ctid FROM "S 1"."T 2" FOR UPDATE
+delete	DELETE FROM fs WHERE x = random()	DELETE FROM "S 1"."T 2" WHERE ctid = $1	SELECT x, ctid FROM "S 1"."T 2" FOR UPDATE
+delete_returning	DELETE FROM fs WHERE x = random() RETURNING x	DELETE FROM "S 1"."T 2" WHERE ctid = $1 RETURNING x	SELECT x, ctid FROM "S 1"."T 2" FOR UPDATE
+direct_update	UPDATE fs SET y = 'a', w = w + 1 WHERE x = 1	UPDATE "S 1"."T 2" SET y = 'a'::text, w = (w + 1) WHERE ((x = 1))
+direct_update_returning	UPDATE fs SET y = NULL WHERE x = 1 RETURNING x, y	UPDATE "S 1"."T 2" SET y = NULL::text WHERE ((x = 1)) RETURNING x, y
+direct_delete	DELETE FROM fs WHERE x = 1 RETURNING w	DELETE FROM "S 1"."T 2" WHERE ((x = 1)) RETURNING w
+direct_update_join	UPDATE fs SET y = b.y FROM fs b WHERE fs.x = b.x	UPDATE "S 1"."T 2" r1 SET y = r2.y FROM "S 1"."T 2" r2 WHERE ((r1.x = r2.x))
+direct_update_join_returning	UPDATE fs SET y = b.y FROM fs b WHERE fs.x = b.x AND b.w > 1 RETURNING fs.x, b.z	UPDATE "S 1"."T 2" r1 SET y = r2.y FROM "S 1"."T 2" r2 WHERE ((r1.x = r2.x)) AND ((r2.w > 1)) RETURNING r1.x, r2.z
+direct_delete_join	DELETE FROM fs USING fs b WHERE fs.x = b.x RETURNING fs.x	DELETE FROM "S 1"."T 2" r1 USING "S 1"."T 2" r2 WHERE ((r1.x = r2.x)) RETURNING r1.x
