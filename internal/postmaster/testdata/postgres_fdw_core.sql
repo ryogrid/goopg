@@ -152,3 +152,31 @@ UPDATE m t SET a = 1 FROM (VALUES (1), (2)) s(a) WHERE t.a = s.a AND s.a = 2 RET
 SELECT tableoid::regclass, * FROM m ORDER BY b
 INSERT INTO m VALUES (2, 'z')
 UPDATE m t SET a = 1 FROM (VALUES (1), (2)) s(a) WHERE t.a = s.a AND s.a > 1
+# errors of COPY FROM
+CREATE TABLE cp (a int2 NOT NULL, b bool, d date, n numeric, u int UNIQUE CHECK (u <> 9))
+\copy cp FROM STDIN | 1	t	2020-01-01	1.5	1 | 70000	t	2020-01-01	1.5	2
+\copy cp FROM STDIN | 1	t	2020-02-31	1.5	1
+\copy cp (a, b) FROM STDIN | 1	of | 2	maybe
+\copy cp (a, n) FROM STDIN | 0x1F	1 | 2	1,5
+\copy cp (a, n) FROM STDIN | 1
+\copy cp (a, n) FROM STDIN | 1	2	3
+\copy cp (a, u) FROM STDIN | \N	2
+\copy cp (a, u) FROM STDIN | 1	2 | 1	9
+\copy cp (a, u) FROM STDIN | 1	2 | 1	2
+SELECT count(*) FROM cp
+# privileges and dependent objects
+CREATE ROLE owned1
+GRANT SELECT ON cp TO owned1
+GRANT UPDATE (b) ON cp TO owned1
+GRANT USAGE ON SCHEMA public TO owned1
+DROP OWNED BY owned1
+DROP ROLE owned1
+SELECT relacl FROM pg_class WHERE relname = 'cp'
+CREATE VIEW stars AS SELECT * FROM cp WHERE a < 3 AND (u + 1) * 2 > 5 OR b
+ALTER TABLE cp ADD COLUMN z int
+SELECT pg_get_viewdef('stars'::regclass), pg_get_viewdef('stars'::regclass, true)
+CREATE FUNCTION least_accum(anyelement, VARIADIC anyarray) RETURNS anyelement LANGUAGE sql AS 'SELECT least($1, min($2[i])) FROM generate_subscripts($2, 1) g(i)'
+CREATE AGGREGATE least_agg (VARIADIC items anyarray) (stype = anyelement, sfunc = least_accum)
+DROP AGGREGATE least_agg (VARIADIC items anyarray)
+CREATE TABLE "Q t" ("Up" int, "end" int)
+EXPLAIN (VERBOSE, COSTS OFF) SELECT "Up" FROM "Q t" "A" WHERE "end" = 1

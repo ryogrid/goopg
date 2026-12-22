@@ -613,11 +613,8 @@ func (c *CopyFromExecutor) PushLine(line []byte) error {
 	} else {
 		src, err = DecodeCopyTextRowDelim(line, c.listedColumns(), delim, c.format.nullStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
 	}
-	if errors.Is(err, errCopyExtraData) {
-		return c.atRow(&ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: err.Error()})
-	}
 	if err != nil {
-		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("COPY: %v", err), Context: c.copyContext()}
+		return c.decodeError(err)
 	}
 	return c.atRow(c.insertSourceRow(src, defMask))
 }
@@ -646,18 +643,33 @@ func (c *CopyFromExecutor) atRow(err error) error {
 	}
 	at := c.copyContext()
 	if c.line != nil {
-		const maxDisplay = 100 // MAX_COPY_DATA_DISPLAY
-		line, more := c.line, ""
-		if len(line) > maxDisplay {
-			n := maxDisplay
-			for n > 0 && !utf8.RuneStart(line[n]) {
-				n--
-			}
-			line, more = line[:n], "..."
-		}
-		at += ": \"" + string(line) + more + "\""
+		at += ": \"" + copyDisplay(c.line) + "\""
 	}
 	return WithErrorContext(err, at)
+}
+
+// decodeError is for an error of splitting the current line or of a column's
+// input function.
+func (c *CopyFromExecutor) decodeError(err error) error {
+	var col *copyColumnError
+	var ee *ExecError
+	if errors.As(err, &col) && errors.As(err, &ee) {
+		return WithErrorContext(ee, fmt.Sprintf("%s, column %s: \"%s\"", c.copyContext(), col.column, copyDisplay(col.value)))
+	}
+	return c.atRow(&ExecError{Code: "22P04", Message: err.Error()})
+}
+
+// copyDisplay is CopyLimitPrintoutLength.
+func copyDisplay(text []byte) string {
+	const maxDisplay = 100 // MAX_COPY_DATA_DISPLAY
+	if len(text) <= maxDisplay {
+		return string(text)
+	}
+	n := maxDisplay
+	for n > 0 && !utf8.RuneStart(text[n]) {
+		n--
+	}
+	return string(text[:n]) + "..."
 }
 
 // pushCsvLine feeds one physical line into the CSV reader, re-joining a
@@ -677,11 +689,13 @@ func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
 		if len(c.csvPartial) == 0 {
 			c.csvPartial = append(c.csvPartial, line...)
 		}
+		c.lineNo-- // cur_lineno counts records
 		return nil
 	}
 	c.csvPartial = c.csvPartial[:0]
 	if err != nil {
-		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("%v", err)}
+		c.line = trimCopyLineCR(line)
+		return c.decodeError(err)
 	}
 	c.line = trimCopyLineCR(line)
 	c.lineLen = len(c.line)

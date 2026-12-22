@@ -89,8 +89,8 @@ func DecodeCopyTextRowDelim(line []byte, cols []catalog.Column, delim byte, null
 	if err != nil {
 		return nil, err
 	}
-	if len(fields) != len(cols) {
-		return nil, fmt.Errorf("COPY: row has %d fields, expected %d", len(fields), len(cols))
+	if err := checkCopyFieldCount(fields, cols); err != nil {
+		return nil, err
 	}
 	return datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
 }
@@ -106,8 +106,8 @@ func decodeCopyTextRowDefaults(line []byte, cols []catalog.Column, delim byte, n
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(fields) != len(cols) {
-		return nil, nil, fmt.Errorf("COPY: row has %d fields, expected %d", len(fields), len(cols))
+	if err := checkCopyFieldCount(fields, cols); err != nil {
+		return nil, nil, err
 	}
 	row, err := datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
 	return row, copyDefaultMask(fields), err
@@ -130,6 +130,31 @@ func copyDefaultMask(fields []copyField) []bool {
 
 // errCopyExtraData is PG's error for input past the last expected column.
 var errCopyExtraData = errors.New("extra data after last expected column")
+
+func checkCopyFieldCount(fields []copyField, cols []catalog.Column) error {
+	if len(fields) > len(cols) {
+		return errCopyExtraData
+	}
+	if len(fields) < len(cols) {
+		return copyMissingData(cols[len(fields)].Name)
+	}
+	return nil
+}
+
+// copyMissingData is the error for a line that ends before this column.
+type copyMissingData string
+
+func (c copyMissingData) Error() string { return fmt.Sprintf("missing data for column \"%s\"", string(c)) }
+
+// copyColumnError is an error of a column's input function.
+type copyColumnError struct {
+	column string
+	value  []byte
+	err    error
+}
+
+func (e *copyColumnError) Error() string { return fmt.Sprintf("column %q: %v", e.column, e.err) }
+func (e *copyColumnError) Unwrap() error { return e.err }
 
 // decodeZeroColumnCopyRow is the special case CopyReadAttributesText and
 // CopyReadAttributesCSV both start with (copyfromparse.c): a table with no
@@ -159,7 +184,7 @@ func datumsFromCopyFields(fields []copyField, cols []catalog.Column, timeZone st
 		}
 		d, err := copyTextToDatum(cols[i].Type, raw.bytes, timeZone, dateOrder...)
 		if err != nil {
-			return nil, fmt.Errorf("column %q: %w", cols[i].Name, err)
+			return nil, &copyColumnError{cols[i].Name, raw.bytes, err}
 		}
 		row[i] = d
 	}
@@ -571,21 +596,25 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		return NewStringDatum(string(raw)), nil
 	}
 	switch t.Name {
-	case "int4", "integer", "int", "int8", "bigint":
-		v, err := strconv.ParseInt(string(raw), 10, 64)
-		if err != nil {
-			return Datum{}, fmt.Errorf("invalid integer %q: %w", string(raw), err)
+	case "int4", "integer", "int", "int8", "bigint", "int2", "smallint":
+		if v, err := strconv.ParseInt(string(raw), 10, 32); err == nil && (t.Name[0] != 's' && t.Name != "int2" || v == int64(int16(v))) {
+			return Datum{Kind: KindInt, Int: v}, nil
 		}
-		return Datum{Kind: KindInt, Int: v}, nil
+		bits := 32
+		switch t.Name {
+		case "int8", "bigint":
+			bits = 64
+		case "int2", "smallint":
+			bits = 16
+		}
+		v, err := parseIntegerInput(string(raw), pgFormatTypeName(t.Name), bits)
+		return Datum{Kind: KindInt, Int: v}, err
 	case "bool", "boolean":
-		switch string(raw) {
-		case "t", "true", "T", "TRUE", "y", "Y", "yes", "1":
-			return NewBoolDatum(true), nil
-		case "f", "false", "F", "FALSE", "n", "N", "no", "0":
-			return NewBoolDatum(false), nil
-		default:
-			return Datum{}, fmt.Errorf("invalid boolean %q", string(raw))
+		v, ok := pgBoolIn(string(raw))
+		if !ok {
+			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", raw)}
 		}
+		return NewBoolDatum(v), nil
 	case "timestamp", "timestamptz", "date":
 		// The column's own type decides whether a zone in the text is applied or
 		// thrown away (tsZoneMode): a COPY of '2020-01-02 02:00:00+05:30' into a
@@ -607,7 +636,11 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 			ts, _, err = decodeTimestampText(string(raw), tsZoneModeForType(t.Name), in)
 		}
 		if err != nil {
-			return Datum{}, err
+			name := "date"
+			if !isDateType(t.Name) {
+				name = timestampInputTypeName(isTimestampTZTypeName(t.Name))
+			}
+			return Datum{}, dateTimeInputError(err, name, string(raw), 0)
 		}
 		// M0119-0006 (41st slice): the same three-way tag the heap decode applies
 		// (decodeValuePG, codec.go). tsZoneModeForType above already reads t.Name
@@ -661,7 +694,7 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		// surfaces later as DecodeRow errors.
 		m, s, err := parseNumeric(text)
 		if err != nil {
-			return Datum{}, fmt.Errorf("invalid numeric %q: %w", text, err)
+			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", text)}
 		}
 		return newNumeric(m, int(s)), nil
 	case "interval":

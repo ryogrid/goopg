@@ -48,7 +48,12 @@ func runFdwLoopback(t *testing.T, base string) {
 			continue
 		}
 		parts := strings.Split(step, " | ")
-		reply := l.runAll(parts[0], parts[1:], len(parts) > 1)
+		var reply string
+		if arg, ok := strings.CutPrefix(step, `\copy `); ok {
+			reply = l.copyFrom(arg)
+		} else {
+			reply = l.runAll(parts[0], parts[1:], len(parts) > 1)
+		}
 		steps = append(steps, fdwStep{section, step, strings.ReplaceAll(reply, l.port, "PORT")})
 	}
 	if oracle != "" {
