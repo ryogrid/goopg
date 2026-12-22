@@ -2041,3 +2041,115 @@ DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNIN
   - t1(12,2,b0,6.00)
   - t1(2,2,b2,1.00)
   - t1(8,3,b2,4.00)
+# a join in FROM and USING
+\plan UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2
+  s1: EXPLAIN SELECT id, a, d FROM public.t3
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 ORDER BY id ASC NULLS LAST FOR UPDATE
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer))) FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY w ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((w = ((SELECT null::integer)::integer)))
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id))))
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: COMMIT TRANSACTION
+UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
+  = d1|1|2
+  = d2|2|4
+  = d3|3|6
+  = d4|4|8
+  = d5|5|10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2
+  s1: EXPLAIN SELECT id, a, d FROM public.t3
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 ORDER BY id ASC NULLS LAST FOR UPDATE
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer))) FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY w ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((w = ((SELECT null::integer)::integer)))
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id))))
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
+  - t1(10,0,b1,5.00)
+  + t1(10,0,d5,5.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,d1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,d2,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,d3,3.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,d4,4.00)
+\plan DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) WHERE ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, ctid FROM public.t1 FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2
+  s1: EXPLAIN SELECT id, a, d FROM public.t3
+  s1: EXPLAIN SELECT id, ctid FROM public.t1 ORDER BY id ASC NULLS LAST FOR UPDATE
+  s1: EXPLAIN SELECT id, ctid FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer))) FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY w ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r3.d FROM (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id))))
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r3.d FROM (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: COMMIT TRANSACTION
+DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
+  = d1|1|2
+  = d2|2|4
+  = d3|3|6
+  = d4|4|8
+  = d5|5|10
+  = NULL|6|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, ctid FROM public.t1 FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2
+  s1: EXPLAIN SELECT id, a, d FROM public.t3
+  s1: EXPLAIN SELECT id, ctid FROM public.t1 ORDER BY id ASC NULLS LAST FOR UPDATE
+  s1: EXPLAIN SELECT id, ctid FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer))) FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY w ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r3.d FROM (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id))))
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END, r3.d FROM (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: DELETE FROM public.t1 r1 USING (public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.w = r3.id)))) WHERE ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+  - t1(8,3,b2,4.00)

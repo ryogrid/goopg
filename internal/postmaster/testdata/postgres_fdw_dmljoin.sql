@@ -167,3 +167,6 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE t1 SET
 ALTER SERVER s1 OPTIONS (ADD use_remote_estimate 'true')
 \dml UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id
 \dml DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t2.c, t1.id
+# a join in FROM and USING
+\dml UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
+\dml DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id

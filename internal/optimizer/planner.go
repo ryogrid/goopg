@@ -3560,6 +3560,8 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 	// map is a pure old→new position function, so a ref remapped once must
 	// never be remapped again.
 	seen := map[*ColumnRef]bool{}
+	// inJoin: the columns that a Project adds shift those of a join above it.
+	inJoin := false
 	var walk func(n Node) []int
 	walk = func(n Node) []int {
 		if n == nil {
@@ -3568,6 +3570,13 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 		oldLen, snap := oldW[n]
 		if !snap {
 			oldLen = len(n.Output()) // untouched subtree — identity width
+		}
+		defer func(saved bool) { inJoin = saved }(inJoin)
+		switch n.(type) {
+		case *Join, *NestedLoopIndexJoin:
+			inJoin = true
+		case *Aggregate, *WindowAgg, *OrdinalityWrap, *ProjectSet, *SetOp:
+			inJoin = false
 		}
 		switch v := n.(type) {
 		case *Join:
@@ -3614,6 +3623,9 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 			cm := walk(v.Child)
 			for _, t := range v.Targets {
 				rebaseExprRefsSeen(t, cm, seen)
+			}
+			if inJoin {
+				passRowMarkCtids(v)
 			}
 			return identityRemap(oldLen)
 		case *Filter:
@@ -3798,6 +3810,17 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 		}
 	}
 	walk(root)
+}
+
+// passRowMarkCtids makes a Project return the resjunk ctid columns of its child.
+func passRowMarkCtids(p *Project) {
+	for i, c := range p.Child.Output() {
+		if !c.Resjunk || c.Type.Name != "tid" || schemaHasCtidCol(p.schema, c.Name) {
+			continue
+		}
+		p.Targets = append(p.Targets, &ColumnRef{pos: p.pos, Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: -1})
+		p.schema = append(p.schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: -1, Resjunk: true})
+	}
 }
 
 // resolveRowMarkCtidResnos runs after rebaseRowMarkPlan. When the plan root
@@ -4876,7 +4899,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 
 		// The parentheses of a join on the right side do not hide its tables.
 		rightBindings := []rangeBinding{rightBinding}
-		if grouped, err := groupedJoinBindings(j.Right, cat, rightBinding, len(rightNode.Output())); err != nil {
+		if grouped, err := groupedJoinBindings(j.Right, cat, rightBinding, len(rightNode.Output()), scope); err != nil {
 			return nil, nil, nil, err
 		} else if grouped != nil {
 			rightBindings = grouped
@@ -5156,15 +5179,8 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 // the subquery SELECT * that whole stands for, so each table's columns follow
 // those of the tables before it. nil if rv is something else, or merges columns
 // (USING).
-func groupedJoinBindings(rv parser.RangeVar, cat catalog.Catalog, whole rangeBinding, width int) ([]rangeBinding, error) {
-	if !rv.GroupedJoinUnaliased {
-		return nil, nil
-	}
-	ctes := map[string]*catalog.Table{}
-	for name, ce := range plannedCTEsOf(cat) {
-		ctes[name] = ce.table
-	}
-	rels, err := analyzer.GroupedJoinRelations(rv, cat, ctes)
+func groupedJoinBindings(rv parser.RangeVar, cat catalog.Catalog, whole rangeBinding, width int, scope *rtableScope) ([]rangeBinding, error) {
+	rels, err := groupedJoinRelations(rv, cat)
 	if err != nil || len(rels) == 0 {
 		return nil, err
 	}
@@ -5174,10 +5190,54 @@ func groupedJoinBindings(rv parser.RangeVar, cat catalog.Catalog, whole rangeBin
 		out[i] = rangeBinding{table: r.Table, alias: r.Alias, offset: whole.offset + at, sourceIdx: whole.sourceIdx + int16(i)}
 		at += len(r.Table.Columns)
 	}
+	for i := range out {
+		if groupedJoinWantsCtid(out[i], scope) {
+			out[i].ctidColIdx = whole.offset + at - out[i].offset
+			at++
+		}
+	}
 	if at != width {
 		return nil, nil // not the columns that were planned
 	}
 	return out, nil
+}
+
+func groupedJoinRelations(rv parser.RangeVar, cat catalog.Catalog) ([]analyzer.OuterRelation, error) {
+	if !rv.GroupedJoinUnaliased {
+		return nil, nil
+	}
+	ctes := map[string]*catalog.Table{}
+	for name, ce := range plannedCTEsOf(cat) {
+		ctes[name] = ce.table
+	}
+	return analyzer.GroupedJoinRelations(rv, cat, ctes)
+}
+
+func groupedJoinWantsCtid(b rangeBinding, scope *rtableScope) bool {
+	return bindingHasCtid(b) && scope.foreignCtidWants(b.alias, b.table.Name)
+}
+
+// withGroupedJoinCtids adds the ctid columns that the statement reads of tables
+// inside the join to the subquery that stands for it.
+func withGroupedJoinCtids(rv parser.RangeVar, cat catalog.Catalog, scope *rtableScope) (parser.RangeVar, error) {
+	rels, err := groupedJoinRelations(rv, cat)
+	if err != nil {
+		return rv, err
+	}
+	sub := *rv.Subquery
+	sub.Targets = slices.Clone(sub.Targets)
+	for _, r := range rels {
+		if !groupedJoinWantsCtid(rangeBinding{table: r.Table, alias: r.Alias}, scope) {
+			continue
+		}
+		name := r.Alias
+		if name == "" {
+			name = r.Table.Name
+		}
+		sub.Targets = append(sub.Targets, parser.ResTarget{Expr: parser.NewColumnRef(rv.Pos(), []string{name, "ctid"})})
+		rv.Subquery = &sub
+	}
+	return rv, nil
 }
 
 func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
@@ -5189,6 +5249,12 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	// 0 → today's rendering.
 	rtid := scope.Alloc()
 	if rv.Subquery != nil {
+		if rv.GroupedJoinUnaliased {
+			var err error
+			if rv, err = withGroupedJoinCtids(rv, cat, scope); err != nil {
+				return nil, rangeBinding{}, err
+			}
+		}
 		return planSubqueryRangeVar(rv, cat, sourceIdx, lateralCtx, ps, scope)
 	}
 	if rv.TableFunc != nil {
@@ -16681,7 +16747,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			b := rangeBinding{
 				table: fromTbl, alias: alias, offset: offset, sourceIdx: si, ctidColIdx: fromBinding.ctidColIdx,
 			}
-			grouped, err2 := groupedJoinBindings(rv, cat, b, len(fromTbl.Columns))
+			grouped, err2 := groupedJoinBindings(rv, cat, b, len(fromTbl.Columns), scope)
 			if err2 != nil {
 				return nil, err2
 			}
@@ -16932,7 +16998,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			b := rangeBinding{
 				table: useTbl, alias: alias, offset: offset, sourceIdx: si, ctidColIdx: usingBinding.ctidColIdx,
 			}
-			grouped, err2 := groupedJoinBindings(rv, cat, b, len(useTbl.Columns))
+			grouped, err2 := groupedJoinBindings(rv, cat, b, len(useTbl.Columns), scope)
 			if err2 != nil {
 				return nil, err2
 			}

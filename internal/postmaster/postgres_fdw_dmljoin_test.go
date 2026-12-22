@@ -25,6 +25,14 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 		`\plan DELETE FROM t1 USING vl WHERE t1.id = vl.id AND vl.d IS NULL`,
 		`DELETE FROM t1 USING vl WHERE t1.id = vl.id AND vl.d IS NULL`,
 	},
+	"a join of FROM is put together in another order": {
+		`\plan UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id`,
+		`UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id`,
+	},
+	"an outer join in USING is not pushed down with the target": {
+		`\plan DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id`,
+		`DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id`,
+	},
 	"goopg groups on the server here": {
 		`\plan DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id`,
 		`DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id`,

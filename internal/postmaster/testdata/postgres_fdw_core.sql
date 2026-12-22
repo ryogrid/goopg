@@ -67,3 +67,16 @@ CREATE TABLE rc (r regclass, t regtype)
 INSERT INTO rc VALUES ('mm', 'int4'), ('no', 'int4')
 INSERT INTO rc VALUES ('mm', 'int4') RETURNING *, rc
 SELECT row(a), a::text, array_agg(a) FROM (VALUES (timestamp '2020-02-03 04:05:06')) v(a) GROUP BY a
+# ctid beside a join in parentheses
+CREATE TABLE j1 (a int, b int)
+CREATE TABLE j2 (c int, d int)
+CREATE TABLE j3 (e int, f int)
+INSERT INTO j1 VALUES (1, 1), (2, 2)
+INSERT INTO j2 VALUES (1, 1), (2, 2)
+INSERT INTO j3 VALUES (1, 1), (2, 2)
+SELECT j1.ctid, j2.ctid, j3.ctid, * FROM j1 JOIN (j2 JOIN j3 ON c = e) ON b = c ORDER BY a
+SELECT j1.ctid, * FROM j1 JOIN (j2 JOIN j3 ON c = e) ON b = c ORDER BY a FOR UPDATE OF j1
+SELECT a, j2.ctid, x.ctid FROM j1 LEFT JOIN (j2 CROSS JOIN (j3 JOIN j2 x ON true)) ON b = j2.c WHERE x.ctid = '(0,1)' ORDER BY a, e
+SELECT x.ctid, y.ctid, * FROM j1 x, j1 y WHERE x.a = y.b ORDER BY x.a FOR UPDATE
+UPDATE j1 SET b = 1 FROM j2 JOIN j3 ON c = e WHERE b = c AND a = 1 RETURNING j3.ctid, j2.ctid, j1.ctid
+DELETE FROM j1 USING j2 JOIN j3 ON c = e WHERE b = c AND a = 2 RETURNING j3.ctid, j2.ctid, j1.ctid

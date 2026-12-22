@@ -315,7 +315,11 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	rv.Only = true
 	s.From = append([]parser.RangeVar{rv}, in.from...)
 	for _, rv := range s.From {
-		s.FromExprs = append(s.FromExprs, parser.FromExpr{Base: rv})
+		fe := parser.FromExpr{Base: rv}
+		if rv.GroupedJoinUnaliased && len(rv.Subquery.FromExprs) == 1 {
+			fe = rv.Subquery.FromExprs[0] // what the parser made the group of
+		}
+		s.FromExprs = append(s.FromExprs, fe)
 	}
 	s.Where = in.where
 	// These only tell the planner which columns are read.
