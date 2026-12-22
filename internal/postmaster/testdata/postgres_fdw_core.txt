@@ -201,6 +201,20 @@ SELECT b, rank(b) WITHIN GROUP (ORDER BY b) FROM nm GROUP BY b HAVING b = 2
 SELECT (SELECT max(b) FROM nm) FROM nm
   = 3
   = 3
+SELECT (SELECT count(*) FILTER (WHERE o <> 0) FROM (VALUES (1)) t(i)) FROM (VALUES (2), (3)) u(o)
+  = 2
+SELECT (SELECT sum(o) FROM (VALUES (1)) t(i)) FROM (VALUES (2), (3)) u(o)
+  = 5
+SELECT (SELECT sum(i) FROM (VALUES (1), (o)) t(i)) FROM (VALUES (2), (3)) u(o)
+  = 3
+  = 4
+SELECT (SELECT sum(u.o) FROM (SELECT 1 AS i) t) FROM (VALUES (2), (3)) u(o)
+  = 5
+WITH w(i) AS (VALUES (1), (2)) SELECT (SELECT sum(i) FROM w) FROM (VALUES (2), (3)) u(i)
+  = 3
+  = 3
+SELECT (SELECT sum(o) FROM generate_series(1, 1) g) FROM (VALUES (2), (3)) u(o)
+  = 5
 SELECT DISTINCT (SELECT count(*) FILTER (WHERE n.b = 2) FROM nm WHERE b = 3) FROM nm n ORDER BY 1
   = 1
 SELECT b FROM nm WHERE b LIKE '1'

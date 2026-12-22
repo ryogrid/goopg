@@ -114,6 +114,12 @@ INSERT INTO nm VALUES (1, 2)
 SELECT count(b), b AS x, 5 AS y FROM nm GROUP BY 2, y ORDER BY 2
 SELECT b, rank(b) WITHIN GROUP (ORDER BY b) FROM nm GROUP BY b HAVING b = 2
 SELECT (SELECT max(b) FROM nm) FROM nm
+SELECT (SELECT count(*) FILTER (WHERE o <> 0) FROM (VALUES (1)) t(i)) FROM (VALUES (2), (3)) u(o)
+SELECT (SELECT sum(o) FROM (VALUES (1)) t(i)) FROM (VALUES (2), (3)) u(o)
+SELECT (SELECT sum(i) FROM (VALUES (1), (o)) t(i)) FROM (VALUES (2), (3)) u(o)
+SELECT (SELECT sum(u.o) FROM (SELECT 1 AS i) t) FROM (VALUES (2), (3)) u(o)
+WITH w(i) AS (VALUES (1), (2)) SELECT (SELECT sum(i) FROM w) FROM (VALUES (2), (3)) u(i)
+SELECT (SELECT sum(o) FROM generate_series(1, 1) g) FROM (VALUES (2), (3)) u(o)
 SELECT DISTINCT (SELECT count(*) FILTER (WHERE n.b = 2) FROM nm WHERE b = 3) FROM nm n ORDER BY 1
 SELECT b FROM nm WHERE b LIKE '1'
 SELECT pg_terminate_backend(0, -1)

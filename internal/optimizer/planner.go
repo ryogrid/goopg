@@ -5278,11 +5278,15 @@ func groupedJoinRelations(rv parser.RangeVar, cat catalog.Catalog) ([]analyzer.O
 	if !rv.GroupedJoinUnaliased {
 		return nil, nil
 	}
+	return analyzer.GroupedJoinRelations(rv, cat, cteTablesOf(cat))
+}
+
+func cteTablesOf(cat catalog.Catalog) map[string]*catalog.Table {
 	ctes := map[string]*catalog.Table{}
 	for name, ce := range plannedCTEsOf(cat) {
 		ctes[name] = ce.table
 	}
-	return analyzer.GroupedJoinRelations(rv, cat, ctes)
+	return ctes
 }
 
 func groupedJoinWantsCtid(b rangeBinding, scope *rtableScope) bool {
@@ -9574,30 +9578,22 @@ func hasColumnRefOrSubquery(e parser.Expr) bool {
 // readsOwnTables reports that a column of the aggregate call may be one of the
 // query it is written in.
 func readsOwnTables(fc *parser.FuncCall, s *parser.SelectStmt, cat catalog.Catalog) bool {
-	var rels []parser.RangeVar
-	for _, fe := range s.FromExprs {
-		rels = append(rels, fe.Base)
-		for _, j := range fe.Joins {
-			rels = append(rels, j.Right)
-		}
+	rels, err := analyzer.SelectRelations(s, cat, cteTablesOf(cat))
+	if err != nil || s.With != nil {
+		return true
 	}
 	found := false
 	visit := func(c *parser.ColumnRef) {
-		for _, rv := range rels {
-			name := rv.Alias
-			if name == "" {
-				name = rv.Name
-			}
+		for _, r := range rels {
 			if c.Table != "" {
+				name := r.Alias
+				if name == "" {
+					name = r.Table.Name
+				}
 				found = found || strings.EqualFold(c.Table, name)
 				continue
 			}
-			tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
-			if rv.Subquery != nil || rv.TableFunc != nil || !ok || len(rv.Columns) > 0 {
-				found = true
-				continue
-			}
-			for _, col := range tbl.Columns {
+			for _, col := range r.Table.Columns {
 				found = found || strings.EqualFold(col.Name, c.Column)
 			}
 		}

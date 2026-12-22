@@ -3465,7 +3465,16 @@ func groupedJoinRels(rv parser.RangeVar, ctx *scope) ([]scopeRel, error) {
 // GroupedJoinRelations is groupedJoinRels for the planner, whose statement has
 // these CTEs.
 func GroupedJoinRelations(rv parser.RangeVar, cat catalog.Catalog, ctes map[string]*catalog.Table) ([]OuterRelation, error) {
-	rels, err := groupedJoinRels(rv, &scope{parent: outerScopeOf(cat), cat: cat, ctes: ctes})
+	return outerRelations(groupedJoinRels(rv, &scope{parent: outerScopeOf(cat), cat: cat, ctes: ctes}))
+}
+
+// SelectRelations lists the relations in FROM of s, a subquery in a statement
+// that has these CTEs.
+func SelectRelations(s *parser.SelectStmt, cat catalog.Catalog, ctes map[string]*catalog.Table) ([]OuterRelation, error) {
+	return outerRelations(buildSelectScopeIn(s, &scope{parent: &scope{parent: outerScopeOf(cat), cat: cat, ctes: ctes}, cat: cat}))
+}
+
+func outerRelations(rels []scopeRel, err error) ([]OuterRelation, error) {
 	if err != nil {
 		return nil, err
 	}
