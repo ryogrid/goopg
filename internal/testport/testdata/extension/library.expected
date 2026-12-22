@@ -1,0 +1,210 @@
+\set VERBOSITY verbose
+reset foo.bar;
+RESET
+show foo.bar;
+ foo.bar 
+---------
+ 
+(1 row)
+
+set foo2.bar to default;
+SET
+show foo2.bar;
+ foo2.bar 
+----------
+ 
+(1 row)
+
+set nosuch=1;
+ERROR:  42704: unrecognized configuration parameter "nosuch"
+set "1a.b"=1;
+ERROR:  42602: invalid configuration parameter name "1a.b"
+DETAIL:  Custom parameter names must be two or more simple identifiers separated by dots.
+set a.b$=1;
+SET
+set postgres_fdw.bogus='x';
+SET
+set postgres_fdw.application_name='zz';
+SET
+alter role postgres reset all;
+ALTER ROLE
+load 'postgres_fdw';
+WARNING:  42602: invalid configuration parameter name "postgres_fdw.bogus", removing it
+DETAIL:  "postgres_fdw" is now a reserved prefix.
+LOAD
+show postgres_fdw.application_name;
+ postgres_fdw.application_name 
+-------------------------------
+ zz
+(1 row)
+
+show postgres_fdw.bogus;
+ERROR:  42704: unrecognized configuration parameter "postgres_fdw.bogus"
+set postgres_fdw.bogus='x';
+ERROR:  42602: invalid configuration parameter name "postgres_fdw.bogus"
+DETAIL:  "postgres_fdw" is a reserved prefix.
+select set_config('postgres_fdw.bogus','x',false);
+ERROR:  42602: invalid configuration parameter name "postgres_fdw.bogus"
+DETAIL:  "postgres_fdw" is a reserved prefix.
+alter role postgres set postgres_fdw.bogus='x';
+ERROR:  42602: invalid configuration parameter name "postgres_fdw.bogus"
+DETAIL:  "postgres_fdw" is a reserved prefix.
+alter role postgres set postgres_fdw.application_name='x';
+ALTER ROLE
+alter role postgres reset all;
+ALTER ROLE
+alter role postgres reset postgres_fdw.bogus;
+ALTER ROLE
+alter system set postgres_fdw.bogus='x';
+ERROR:  42602: invalid configuration parameter name "postgres_fdw.bogus"
+DETAIL:  "postgres_fdw" is a reserved prefix.
+alter system set nosuch='x';
+ERROR:  42704: unrecognized configuration parameter "nosuch"
+alter system reset nosuch;
+ERROR:  42704: unrecognized configuration parameter "nosuch"
+alter system reset postgres_fdw.bogus;
+ALTER SYSTEM
+alter system set "1a.x"='x';
+ERROR:  42602: invalid configuration parameter name "1a.x"
+DETAIL:  Custom parameter names must be two or more simple identifiers separated by dots.
+grant set on parameter postgres_fdw.bogus to public;
+ERROR:  42602: invalid configuration parameter name "postgres_fdw.bogus"
+DETAIL:  "postgres_fdw" is a reserved prefix.
+grant set on parameter postgres_fdw.application_name to public;
+GRANT
+create function ff() returns int language sql set postgres_fdw.bogus='x' as 'select 1';
+ERROR:  42602: invalid configuration parameter name "postgres_fdw.bogus"
+DETAIL:  "postgres_fdw" is a reserved prefix.
+create database d2; alter database d2 set postgres_fdw.bogus='x'; drop database d2;
+CREATE DATABASE
+ERROR:  42602: invalid configuration parameter name "postgres_fdw.bogus"
+DETAIL:  "postgres_fdw" is a reserved prefix.
+DROP DATABASE
+select * from pg_get_loaded_modules();
+ module_name  | version |    file_name    
+--------------+---------+-----------------
+ postgres_fdw | 18.3    | postgres_fdw.so
+(1 row)
+
+select * from pg_settings where name like 'postgres_fdw%' \gx
+-[ RECORD 1 ]---+-----------------------------------------------------------
+name            | postgres_fdw.application_name
+setting         | zz
+unit            | 
+category        | Customized Options
+short_desc      | Sets the application name to be used on the remote server.
+extra_desc      | 
+context         | user
+vartype         | string
+source          | session
+min_val         | 
+max_val         | 
+enumvals        | 
+boot_val        | 
+reset_val       | 
+sourcefile      | 
+sourceline      | 
+pending_restart | f
+
+reset postgres_fdw.application_name;
+RESET
+show postgres_fdw.application_name;
+ postgres_fdw.application_name 
+-------------------------------
+ 
+(1 row)
+
+select current_setting('postgres_fdw.application_name') is null;
+ ?column? 
+----------
+ f
+(1 row)
+
+load 'nosuch'; load '/x/y'; load '$foo/x'; load ''; load '$libdir/postgres_fdw'; load 'postgres_fdw.so';
+ERROR:  58P01: could not access file "nosuch": No such file or directory
+ERROR:  58P01: could not access file "/x/y": No such file or directory
+ERROR:  42602: invalid macro name in path: $foo/x
+ERROR:  58P01: could not access file "": No such file or directory
+LOAD
+LOAD
+create role r1; set role r1; load 'postgres_fdw'; load '$libdir/plugins/a/b'; load '$libdir/plugins/a'; reset role; drop role r1;
+CREATE ROLE
+SET
+ERROR:  42501: access to library "postgres_fdw" is not allowed
+ERROR:  42501: access to library "$libdir/plugins/a/b" is not allowed
+ERROR:  58P01: could not access file "$libdir/plugins/a": No such file or directory
+RESET
+DROP ROLE
+select * from pg_get_loaded_modules();
+ module_name  | version |    file_name    
+--------------+---------+-----------------
+ postgres_fdw | 18.3    | postgres_fdw.so
+(1 row)
+
+load 'plpgsql'; set plpgsql.nosuch=1; select * from pg_get_loaded_modules();
+LOAD
+ERROR:  42602: invalid configuration parameter name "plpgsql.nosuch"
+DETAIL:  "plpgsql" is a reserved prefix.
+ module_name  | version |    file_name    
+--------------+---------+-----------------
+ postgres_fdw | 18.3    | postgres_fdw.so
+ plpgsql      | 18.3    | plpgsql.so
+(2 rows)
+
+load 'pgoutput';
+LOAD
+create function f() returns int language c as 'postgres_fdw','nosuch';
+ERROR:  42883: could not find function "nosuch" in file "/usr/lib/postgresql/18/lib/postgres_fdw.so"
+create function postgres_fdw_handler() returns int language c as 'postgres_fdw'; 
+CREATE FUNCTION
+\df+ postgres_fdw_handler
+                                                                                              List of functions
+ Schema |         Name         | Result data type | Argument data types | Type | Volatility | Parallel |  Owner   | Security | Leakproof? | Access privileges | Language |    Internal name     | Description 
+--------+----------------------+------------------+---------------------+------+------------+----------+----------+----------+------------+-------------------+----------+----------------------+-------------
+ public | postgres_fdw_handler | integer          |                     | func | volatile   | unsafe   | postgres | invoker  | no         |                   | c        | postgres_fdw_handler | 
+(1 row)
+
+select prosrc, probin from pg_proc where proname='postgres_fdw_handler';
+        prosrc        |    probin    
+----------------------+--------------
+ postgres_fdw_handler | postgres_fdw
+(1 row)
+
+select postgres_fdw_handler() is null;
+ ?column? 
+----------
+ f
+(1 row)
+
+drop function postgres_fdw_handler();
+DROP FUNCTION
+create function postgres_fdw_handler() returns fdw_handler language c as 'postgres_fdw'; 
+CREATE FUNCTION
+select postgres_fdw_handler();
+ERROR:  0A000: cannot display a value of type fdw_handler
+select postgres_fdw_handler() is null;
+ ?column? 
+----------
+ f
+(1 row)
+
+drop function postgres_fdw_handler();
+DROP FUNCTION
+reset postgres_fdw.nosuch;
+ERROR:  42602: invalid configuration parameter name "postgres_fdw.nosuch"
+DETAIL:  "postgres_fdw" is a reserved prefix.
+set postgres_fdw.nosuch to default;
+ERROR:  42602: invalid configuration parameter name "postgres_fdw.nosuch"
+DETAIL:  "postgres_fdw" is a reserved prefix.
+\c
+You are now connected to database "postgres" as user "postgres".
+drop function if exists h2();
+NOTICE:  00000: function h2() does not exist, skipping
+DROP FUNCTION
+create function h2() returns fdw_handler language c as '$libdir/postgres_fdw','postgres_fdw_handler';
+CREATE FUNCTION
+\sf h2
+CREATE OR REPLACE FUNCTION public.h2()
+ RETURNS fdw_handler
+ LANGUAGE c
+AS '$libdir/postgres_fdw', $function$postgres_fdw_handler$function$

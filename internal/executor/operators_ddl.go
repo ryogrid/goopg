@@ -377,6 +377,8 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execAlterOpFamilyDrop(s)
 	case *parser.CreateExtensionStmt:
 		return nil, o.execCreateExtension(s)
+	case *parser.LoadStmt:
+		return nil, o.execLoad(s)
 	case *parser.CreateTablespaceStmt:
 		return nil, o.execCreateTablespace(s)
 	case *parser.DropTablespaceStmt:
@@ -20063,8 +20065,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			return &ExecError{Code: "42883", Pos: s.Pos(), Message: fmt.Sprintf("there is no built-in function named %q", s.Body)}
 		}
 	}
-	// LANGUAGE C: store as a stub. When called, evalFuncCall detects lang=="c"
-	// and returns a type-appropriate default value (true for bool, 0 for int, etc.).
+	if (lang == "c" || lang == "internal") && o.ctx.NonSuperuserRole != "" {
+		return &ExecError{Code: "42501", Pos: s.Pos(), Message: "permission denied for language " + lang}
+	}
 	argTypes := make([]catalog.Type, len(s.Args))
 	argNames := make([]string, len(s.Args))
 	argModes := make([]string, len(s.Args))
@@ -20098,7 +20101,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
-			argDefaults[i] = defaultExprToSQL(a.Default)
+			argDefaults[i] = argDefaultSQL(a.Default, argTypes[i].Name, argTypeOIDs[i])
 		}
 	}
 	volatile := s.Volatile
@@ -20198,6 +20201,12 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			noteFunctionStatsDrop(o.ctx, old.OID)
 		}
 	}
+	if lang == "c" { // interpret_AS_clause
+		r.Probin, r.Body = s.Body, s.LinkSymbol
+		if r.Body == "" || r.Body == "-" {
+			r.Body = s.Name.Name
+		}
+	}
 	created, err := rs.Create(r, s.OrReplace)
 	if err != nil {
 		// ErrRoutineExists → SQLSTATE 42723 (duplicate function).
@@ -20223,6 +20232,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	}
 	if werr := o.walLogCreateRoutine(created); werr != nil {
 		return werr
+	}
+	if lang == "c" {
+		return o.checkCFunction(created)
 	}
 	return nil
 }

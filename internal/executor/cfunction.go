@@ -6,6 +6,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/extension"
+	"github.com/goopg/goopg/internal/optimizer"
 )
 
 // LANGUAGE c functions whose library is built into goopg: fmgr_info_C_lang and
@@ -62,7 +63,7 @@ func lookupCFunction(ctx *Context, r *catalog.Routine) (f CFunction, known bool,
 	}
 	ctx.LoadLibrary(m)
 	if !m.HasSymbol(r.Symbol()) {
-		return f, true, missingSymbol(m, r.Symbol())
+		return f, true, missingSymbolError(r)
 	}
 	f, ok = extension.Symbol(r.Probin, r.Symbol()).(CFunction)
 	if !ok {
@@ -72,10 +73,29 @@ func lookupCFunction(ctx *Context, r *catalog.Routine) (f CFunction, known bool,
 	return f, true, nil
 }
 
-// missingSymbol is load_external_function's error.
-func missingSymbol(m *extension.Module, symbol string) error {
+// missingSymbolError is load_external_function's error for a library without the
+// function.
+func missingSymbolError(r *catalog.Routine) error {
+	file := r.Probin
+	if m, ok := extension.FindModule(r.Probin); ok {
+		file = m.ExpandedPath()
+	}
 	return &ExecError{Code: "42883",
-		Message: fmt.Sprintf("could not find function \"%s\" in file \"%s\"", symbol, m.ExpandedPath())}
+		Message: fmt.Sprintf("could not find function \"%s\" in file \"%s\"", r.Symbol(), file)}
+}
+
+// checkCFunction is fmgr_c_validator. A library that is not built into goopg is
+// accepted without a look, because its functions can only be stubs.
+func (o *ddlOp) checkCFunction(r *catalog.Routine) error {
+	m, ok := extension.FindModule(r.Probin)
+	if !ok {
+		return nil
+	}
+	o.ctx.LoadLibrary(m)
+	if m.Symbols != nil && !m.HasSymbol(r.Symbol()) {
+		return missingSymbolError(r)
+	}
+	return nil
 }
 
 // callCScalar is a call in an expression.
@@ -89,8 +109,27 @@ func callCScalar(f CFunction, r *catalog.Routine, args []Datum, ctx *Context) (D
 	return f.Scalar(ctx, args)
 }
 
-// callCSRF is a call that returns a set of rows.
-func callCSRF(f CFunction, r *catalog.Routine, args []Datum, ctx *Context) ([]Row, error) {
+// evalCFunctionSetof runs a C function that is called where a set is expected.
+func evalCFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context) ([]Row, error) {
+	f, known, err := lookupCFunction(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if !known {
+		_, err := extension.Resolve(r.Probin, false)
+		if err == nil {
+			err = missingSymbolError(r)
+		}
+		return nil, extensionError(err)
+	}
+	restore, err := enterRoutineConfig(r, ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer restore()
+	if args, err = coerceCArgs(r, args, 0, ctx); err != nil {
+		return nil, err
+	}
 	if r.Strict && anyNull(args) {
 		return nil, nil
 	}
@@ -102,4 +141,42 @@ func callCSRF(f CFunction, r *catalog.Routine, args []Datum, ctx *Context) ([]Ro
 		return nil, err
 	}
 	return []Row{{d}}, nil
+}
+
+// coerceCArgs converts the arguments to the parameter types: an untyped literal
+// arrives as text.
+func coerceCArgs(r *catalog.Routine, args []Datum, pos int, ctx *Context) ([]Datum, error) {
+	types, _ := routineInputParams(r)
+	out := make([]Datum, len(args))
+	for i, a := range args {
+		if i < len(types) && !a.IsNull() {
+			var err error
+			if a, err = evalCast(a, types[i].Name, pos, ctx); err != nil {
+				return nil, err
+			}
+		}
+		out[i] = a
+	}
+	return out, nil
+}
+
+// postgres_fdw_handler returns a pointer to its FdwRoutine. goopg finds that
+// struct with extension.FdwRoutine, so the value only has to be not null.
+func init() {
+	RegisterCFunction("postgres_fdw", "postgres_fdw_handler",
+		CFunction{Scalar: func(*Context, []Datum) (Datum, error) { return NewIntDatum(1), nil }})
+}
+
+// CheckDisplayable is the output function of the handler pseudo-types: a value
+// of one of them has no text form.
+func CheckDisplayable(schema optimizer.Schema, row Row) error {
+	for i, c := range schema {
+		switch c.Type.Name {
+		case "fdw_handler", "index_am_handler", "table_am_handler", "tsm_handler", "language_handler":
+			if i < len(row) && !row[i].IsNull() {
+				return &ExecError{Code: "0A000", Message: "cannot display a value of type " + c.Type.Name}
+			}
+		}
+	}
+	return nil
 }

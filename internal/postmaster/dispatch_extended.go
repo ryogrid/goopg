@@ -543,6 +543,10 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 		if schema != nil {
 			row := slot.Row()
+			if err := executor.CheckDisplayable(schema, row); err != nil {
+				_ = op.Close()
+				return nil, newExtendedQueryError(err)
+			}
 			cells := make([][]byte, len(row))
 			for i, d := range row {
 				if d.IsNull() {
@@ -654,6 +658,9 @@ func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole st
 		_, eff, ok := sess.GetDisplay(name)
 		return eff, ok
 	})
+	if qerr := checkAlterSettingName(sess, query); qerr != nil {
+		return nil, qerr, true
+	}
 	if handled, notice, herr := s.tryHandleDatabaseDDL(query, dbName, actingRole, resolveCurrentGUC); handled {
 		if herr != nil {
 			hint, detail := "", ""

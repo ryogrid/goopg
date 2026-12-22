@@ -149,6 +149,7 @@ var routedStmts = map[string]bool{
 	"merge": true,
 	// P5.5 — DO leads no other statement.
 	"do": true,
+	"load": true,
 	// P5.6
 	"comment": true,
 	// P5.11
@@ -384,7 +385,7 @@ var routedCreatePairs = map[string]map[string]bool{
 		"language": true}, // M0110-0001c — CREATE [TRUSTED] [PROCEDURAL] LANGUAGE (legacy rejected it)
 	"alter": {"table": true, "server": true, "foreign": true,
 		"function": true, "procedure": true, "routine": true, // P5.6
-		"schema": true, // P5.9
+		"schema": true, "extension": true, // P5.9
 		"sequence": true, "type": true, "domain": true, // P5.10
 		"index": true, // P5.12
 		"view": true, // P5.13

@@ -1,6 +1,10 @@
 package parser
 
-import "github.com/goopg/goopg/internal/utils/misc"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/utils/misc"
+)
 
 // Node is implemented by every AST node. Pos returns the byte offset
 // of the node's first token, used by error messages.
@@ -1905,7 +1909,63 @@ type CreateExtensionStmt struct {
 	Schema      string // optional SCHEMA clause; "" → default (public)
 	Version     string // optional VERSION clause; "" → extension default
 	Cascade     bool
+	given       []string // the options written
+	repeated    int      // 1 + the position of the first one written again
 }
+
+func (s *CreateExtensionStmt) once(option string, pos int) {
+	if s.Has(option) && s.repeated == 0 {
+		s.repeated = pos + 1
+	}
+	s.given = append(s.given, option)
+}
+
+// Has reports whether the option ("schema", "version", "cascade") was written.
+func (s *CreateExtensionStmt) Has(option string) bool { return slices.Contains(s.given, option) }
+
+// Repeated returns the position of the first option written twice.
+func (s *CreateExtensionStmt) Repeated() (pos int, ok bool) { return s.repeated - 1, s.repeated > 0 }
+
+// AlterExtensionStmt is ALTER EXTENSION name UPDATE [TO version]. Versions has
+// every TO written; more than one is an error of the executor's.
+type AlterExtensionStmt struct {
+	pos      int
+	Name     string
+	Versions []string
+}
+
+func (s *AlterExtensionStmt) Pos() int  { return s.pos }
+func (s *AlterExtensionStmt) stmtNode() {}
+
+// AlterExtensionSchemaStmt is ALTER EXTENSION name SET SCHEMA schema.
+type AlterExtensionSchemaStmt struct {
+	pos          int
+	Name, Schema string
+}
+
+func (s *AlterExtensionSchemaStmt) Pos() int  { return s.pos }
+func (s *AlterExtensionSchemaStmt) stmtNode() {}
+
+// AlterExtensionContentsStmt is ALTER EXTENSION name ADD | DROP member. Member
+// is the DROP statement (DropCompatStmt or DropFunctionStmt) of the object.
+type AlterExtensionContentsStmt struct {
+	pos    int
+	Name   string
+	Add    bool
+	Member Stmt
+}
+
+func (s *AlterExtensionContentsStmt) Pos() int  { return s.pos }
+func (s *AlterExtensionContentsStmt) stmtNode() {}
+
+// LoadStmt is LOAD 'file'.
+type LoadStmt struct {
+	pos  int
+	File string
+}
+
+func (s *LoadStmt) Pos() int  { return s.pos }
+func (s *LoadStmt) stmtNode() {}
 
 func (s *CreateExtensionStmt) Pos() int  { return s.pos }
 func (s *CreateExtensionStmt) stmtNode() {}
@@ -4021,6 +4081,7 @@ type CreateFunctionStmt struct {
 	ReturnsTable    bool   // RETURNS TABLE (...) — table columns stored as trailing OUT args
 	Language        string // lower-cased, e.g. "plpgsql"
 	Body            string // raw source between the dollar-quote delimiters
+	LinkSymbol      string // the second string of AS 'obj_file', 'link_symbol'
 	Strict          bool   // STRICT / RETURNS NULL ON NULL INPUT M0097-0035
 	Volatile        string // "v"=volatile (default), "s"=stable, "i"=immutable
 	SecurityDefiner bool   // SECURITY DEFINER

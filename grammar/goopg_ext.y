@@ -2079,7 +2079,7 @@ fn_attr:
 			}
 	| AS fn_body_list
 			{
-				s, two, at := $2, twoItemAS(yylex, $<p>2), $<p>1
+				as, two, at := $2, twoItemAS(yylex, $<p>2), $<p>1
 				$$ = func(a *fnAttrs) {
 					if a.hasBody {
 						/* Legacy's errAtCur appends the token it stopped on;
@@ -2088,7 +2088,10 @@ fn_attr:
 						a.fail("duplicate AS clause (got as)", false, at)
 						return
 					}
-					a.body, a.hasBody, a.twoItemAs = s, true, two
+					a.body, a.hasBody, a.twoItemAs = as[0], true, two
+					if len(as) > 1 {
+						a.linkSymbol = as[1]
+					}
 				}
 			}
 	/* `RETURN expr` (PG14 SQL-standard body). Legacy swallows every remaining
@@ -2150,11 +2153,10 @@ fn_lang_name:
 		ColId       { $$ = lowerIdent($1) }
 	| SCONST        { $$ = lowerIdent($1) }
 
-/* `AS 'obj', 'link'` is the LANGUAGE C two-item form; legacy keeps only the
-   object-file string and discards the link symbol. */
+/* `AS 'obj', 'link'` is the LANGUAGE C two-item form. */
 fn_body_list:
-		SCONST                  { $$ = $1 }
-	| SCONST ',' SCONST         { $$ = $1 }
+		SCONST                  { $$ = []string{$1} }
+	| SCONST ',' SCONST         { $$ = []string{$1, $3} }
 
 fn_config_name:
 		ColId               { $$ = $1 }
@@ -3271,9 +3273,81 @@ ext_opts:
 	| ext_opts ext_opt       { $$ = append($1, $2) }
 
 ext_opt:
-		SCHEMA ext_name      { $$ = extSchema($2) }
-	| VERSION_P ext_name     { $$ = extVersion($2) }
-	| CASCADE                { $$ = extCascade() }
+		SCHEMA ext_name      { $$ = extSchema($2, $<p>1) }
+	| VERSION_P ext_name     { $$ = extVersion($2, $<p>1) }
+	| CASCADE                { $$ = extCascade($<p>1) }
+
+/* gram.y AlterExtensionStmt, AlterExtensionContentsStmt and the extension arm
+   of AlterObjectSchemaStmt. */
+alter_extension_stmt:
+		ALTER EXTENSION ColId UPDATE alter_ext_opts
+			{ $$ = &AlterExtensionStmt{pos: $<p>1, Name: $3, Versions: $5} }
+	| ALTER EXTENSION ColId SET SCHEMA ColId
+			{ $$ = &AlterExtensionSchemaStmt{pos: $<p>1, Name: $3, Schema: $6} }
+	| ALTER EXTENSION ColId ADD_P ext_member
+			{ $$ = extContents($<p>1, $3, true, $5) }
+	| ALTER EXTENSION ColId DROP ext_member
+			{ $$ = extContents($<p>1, $3, false, $5) }
+
+alter_ext_opts:
+		/* empty */                  { $$ = []string(nil) }
+	| alter_ext_opts TO ext_name     { $$ = append($1, $3) }
+
+/* The member is held as the DROP statement that names it. */
+ext_member:
+		drop_compat_kind qualified_name
+			{ $$ = NewDropCompatStmt($<p>1, $1, false, []ObjectName{objectNameFromQn($2)}, DropDefault) }
+	| ext_member_kind qualified_name
+			{ $$ = NewDropCompatStmt($<p>1, $1, false, []ObjectName{objectNameFromQn($2)}, DropDefault) }
+	| alter_routine_kind qualified_name opt_comment_args
+			{
+				if $1 == "function" {
+					$$ = NewDropFunctionStmt($<p>1, false, objectNameFromQn($2), $3, DropDefault, nil)
+				} else {
+					$$ = NewDropProcedureStmt($<p>1, false, objectNameFromQn($2), nil, $3, DropDefault, $1)
+				}
+			}
+	| AGGREGATE qualified_name '(' drop_arg_types ')'
+			{ $$ = dropWithArgs($<p>1, "aggregate", false, $2, firstArg($4), DropDefault) }
+	| OPERATOR any_operator_name oper_argtypes
+			{ $$ = dropWithArgs($<p>1, "operator", false, $2, $3, DropDefault) }
+	| OPERATOR opclass_or_family qualified_name USING ColId
+			{
+				st := NewDropCompatStmt($<p>1, $2, false, []ObjectName{objectNameFromQn($3)}, DropDefault)
+				SetDropCompatExtras(st, nil, $5, nil, "", "")
+				$$ = st
+			}
+	| CAST '(' fn_type AS fn_type ')'
+			{
+				st := NewDropCompatStmt($<p>1, "cast", false, nil, DropDefault)
+				SetDropCompatExtras(st, nil, "", []string{typeNameOf($3), typeNameOf($5)}, "", "")
+				$$ = st
+			}
+	| TRANSFORM FOR fn_type LANGUAGE ColId
+			{
+				st := NewDropCompatStmt($<p>1, "transform", false, nil, DropDefault)
+				SetDropCompatExtras(st, nil, "", nil, typeNameOf($3), lowerIdent($5))
+				$$ = st
+			}
+
+/* The kinds of object_type_name and object_type_any_name that DROP handles in
+   other statements. */
+ext_member_kind:
+		TABLE                  { $$ = "table" }
+	| INDEX                    { $$ = "index" }
+	| VIEW                     { $$ = "view" }
+	| MATERIALIZED VIEW        { $$ = "materialized view" }
+	| TYPE_P                   { $$ = "type" }
+	| DOMAIN_P                 { $$ = "domain" }
+	| PROCEDURAL LANGUAGE      { $$ = "language" }
+	| DATABASE                 { $$ = "database" }
+	| ROLE                     { $$ = "role" }
+	| PUBLICATION              { $$ = "publication" }
+	| SUBSCRIPTION             { $$ = "subscription" }
+	| TABLESPACE               { $$ = "tablespace" }
+
+load_stmt:
+		LOAD SCONST                { $$ = &LoadStmt{pos: $<p>1, File: $2} }
 
 /* Real PostgreSQL has exactly two ALTER SCHEMA forms (schemacmds.c's
    RenameSchema / AlterSchemaOwner) and so does legacy. */

@@ -47,8 +47,17 @@ func (r *Registry) defineModules() {
 }
 
 // SetSharedModules records the libraries of shared_preload_libraries, which
-// every session has loaded from the start.
-func (r *Registry) SetSharedModules(names []string) { r.sharedModules = names }
+// every session has loaded from the start. It returns the warnings of loading
+// them.
+func (r *Registry) SetSharedModules(names []string) []*ValidationError {
+	probe := NewSessionRegistry(r)
+	var warnings []*ValidationError
+	for _, n := range names {
+		warnings = append(warnings, probe.LoadModule(n)...)
+	}
+	r.sharedModules = names
+	return warnings
+}
 
 // newPlaceholder is add_placeholder_variable.
 func newPlaceholder(name string) *Variable {
@@ -144,6 +153,10 @@ func customNameError(name string, reserved []string) error {
 	}
 	return nil
 }
+
+// CheckCustomName is customNameError where no session is at hand to know
+// reserved prefixes.
+func CheckCustomName(name string) error { return customNameError(name, nil) }
 
 // CheckAssignableName reports whether this session may set name: nil for a
 // variable it has, otherwise the answer of assignable_custom_variable_name.

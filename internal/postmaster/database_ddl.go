@@ -2519,9 +2519,9 @@ func (s *Server) applyAlterDatabaseConfig(op alterDatabaseConfigOp, liveDBName s
 		return true, "", &databaseDDLError{code: errcodes.InvalidParameterValue, msg: op.valueErr.Error()}
 	}
 	if !op.resetAll {
-		name, code, msg, _ := configArrayItem(op.configName, op.configValue, op.reset)
+		name, code, msg, detail := configArrayItem(op.configName, op.configValue, op.reset)
 		if code != "" {
-			return true, "", &databaseDDLError{code: code, msg: msg}
+			return true, "", &databaseDDLError{code: code, msg: msg, detail: detail}
 		}
 		op.configName = name
 	}

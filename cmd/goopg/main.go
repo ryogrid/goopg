@@ -30,6 +30,7 @@ import (
 	"github.com/goopg/goopg/internal/libpq/auth"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/extension"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/initdb"
@@ -489,6 +490,25 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		cfg.Registry = registry
+	}
+	// process_shared_preload_libraries
+	if v, ok := registry.Get("shared_preload_libraries"); ok && v.Value != "" {
+		names, ok := extension.PreloadList(v.Value, false)
+		if !ok {
+			logger.Error("invalid list syntax in parameter \"shared_preload_libraries\"")
+		}
+		var modules []string
+		for _, n := range names {
+			m, err := extension.Resolve(n, false)
+			if err != nil {
+				fmt.Fprintf(stderr, "goopg start: FATAL: %v\n", err)
+				return 1
+			}
+			modules = append(modules, m.Name)
+		}
+		for _, w := range registry.SetSharedModules(modules) {
+			logger.Warn(w.Msg, "detail", w.Detail)
+		}
 	}
 	// --listen host:port is goopg's -h/-p: the port GUC (PGC_POSTMASTER) is
 	// the port the server listens on, set from the command line as

@@ -647,23 +647,24 @@ func (p *parser) parseCreateExtensionTail(pos int) (Stmt, error) {
 	_ = p.acceptKeyword(KwWith)
 	// Option list: SCHEMA name | VERSION version | CASCADE, any order.
 	for {
+		optPos := p.cur().Pos
 		switch {
 		case p.acceptIdentKeyword("schema"):
 			nt := p.cur()
 			if nt.Kind != TokenIdent && nt.Kind != TokenKeyword && nt.Kind != TokenStringLit {
 				return nil, p.errAtCur("expected schema name after SCHEMA")
 			}
-			stmt.Schema = nt.Value
+			extSchema(nt.Value, optPos)(stmt)
 			p.advance()
 		case p.acceptIdentKeyword("version"):
 			nt := p.cur()
 			if nt.Kind != TokenIdent && nt.Kind != TokenKeyword && nt.Kind != TokenStringLit {
 				return nil, p.errAtCur("expected version after VERSION")
 			}
-			stmt.Version = nt.Value
+			extVersion(nt.Value, optPos)(stmt)
 			p.advance()
 		case p.acceptKeyword(KwCascade):
-			stmt.Cascade = true
+			extCascade(optPos)(stmt)
 		default:
 			return stmt, nil
 		}

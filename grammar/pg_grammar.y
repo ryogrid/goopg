@@ -95,6 +95,7 @@
 %type <str>	ext_name opt_policy_as opt_policy_for
 %type <strs>	trigger_toggle trigger_target
 %type <str>	opt_trigger_mode
+%type <strs>	alter_ext_opts fn_body_list
 %type <nodes>	ext_opts alter_seq_opts
 %type <stmt>	copy_inner
 %type <strs>	opt_copy_cols
@@ -110,7 +111,7 @@
 %type <str>	type_set_arg
 %type <node>	ext_opt
 %type <expr>	opt_policy_using opt_policy_check
-%type <str>	drop_compat_kind opclass_or_family drop_arg_type op_run op_char
+%type <str>	ext_member_kind drop_compat_kind opclass_or_family drop_arg_type op_run op_char
 %type <qn>	any_operator_name qual_op
 %type <str>	trig_arg comment_text alter_routine_kind alter_fn_owner
 %type <fargs>	opt_comment_args
@@ -139,7 +140,7 @@
 %type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg fn_drop_item opt_call_named_args call_named_arg_list call_named_arg
 %type <fargs>	opt_func_args func_arg_list_p
 %type <fitems>	fn_drop_extras
-%type <str>	fn_param_name fn_number fn_lang_name fn_set_values fn_body_list fn_config_name
+%type <str>	fn_param_name fn_number fn_lang_name fn_set_values fn_config_name
 %type <node>	fn_config_value
 %type <ival>	fn_arg_mode
 %type <expr>	opt_arg_default
@@ -218,7 +219,7 @@
 %type <node>	opt_inline_handler opt_plang_validator
 %type <str>	am_type
 %type <strs>	evtrig_when evtrig_filter_list evtrig_sconst_list
-%type <stmt>	explainable_stmt merge_stmt copy_stmt alter_system_stmt alter_index_stmt alter_view_stmt listen_stmt notify_stmt unlisten_stmt alter_matview_stmt alter_sequence_stmt alter_type_stmt alter_domain_stmt drop_misc_stmt drop_database_stmt create_extension_stmt alter_schema_stmt alter_large_object_stmt create_policy_stmt create_trigger_stmt drop_trigger_stmt comment_stmt alter_function_stmt create_type_stmt drop_type_stmt create_domain_stmt drop_domain_stmt create_sequence_stmt do_stmt create_function_stmt drop_function_stmt call_stmt savepoint_stmt checkpoint_stmt discard_stmt deallocate_stmt prepare_stmt execute_stmt close_stmt declare_stmt fetch_stmt analyze_stmt vacuum_stmt reindex_stmt cluster_stmt lock_stmt tx_begin tx_commit tx_rollback alter_table_stmt create_index_stmt drop_index_stmt create_table_stmt_as drop_table_stmt truncate_stmt create_table_stmt delete_stmt delete_core update_stmt update_core insert_stmt insert_core set_stmt show_stmt reset_stmt create_view_stmt drop_view_stmt create_matview_stmt
+%type <stmt>	explainable_stmt merge_stmt copy_stmt alter_system_stmt alter_index_stmt alter_view_stmt listen_stmt notify_stmt unlisten_stmt alter_matview_stmt alter_sequence_stmt alter_type_stmt alter_domain_stmt drop_misc_stmt drop_database_stmt create_extension_stmt alter_extension_stmt ext_member load_stmt alter_schema_stmt alter_large_object_stmt create_policy_stmt create_trigger_stmt drop_trigger_stmt comment_stmt alter_function_stmt create_type_stmt drop_type_stmt create_domain_stmt drop_domain_stmt create_sequence_stmt do_stmt create_function_stmt drop_function_stmt call_stmt savepoint_stmt checkpoint_stmt discard_stmt deallocate_stmt prepare_stmt execute_stmt close_stmt declare_stmt fetch_stmt analyze_stmt vacuum_stmt reindex_stmt cluster_stmt lock_stmt tx_begin tx_commit tx_rollback alter_table_stmt create_index_stmt drop_index_stmt create_table_stmt_as drop_table_stmt truncate_stmt create_table_stmt delete_stmt delete_core update_stmt update_core insert_stmt insert_core set_stmt show_stmt reset_stmt create_view_stmt drop_view_stmt create_matview_stmt
 
 %type <telems>	opt_of_elements of_element_list
 %type <b>	alter_table_kind
@@ -519,6 +520,8 @@ explainable_stmt:
 				$$ = $1
 			}
 	| create_extension_stmt
+	| alter_extension_stmt
+	| load_stmt
 			{
 				$$ = $1
 			}

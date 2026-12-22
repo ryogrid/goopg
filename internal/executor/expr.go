@@ -22506,57 +22506,42 @@ func buildFunctionDef(r *catalog.Routine) string {
 	sb.WriteString(r.Language)
 	sb.WriteByte('\n')
 
-	// Volatility modifiers (STABLE, IMMUTABLE — VOLATILE is the default, omitted)
+	// The attributes share one line.
+	attrs := ""
 	switch r.Volatile {
 	case "s":
-		sb.WriteString(" STABLE\n")
+		attrs += " STABLE"
 	case "i":
-		sb.WriteString(" IMMUTABLE\n")
+		attrs += " IMMUTABLE"
 	}
-
-	// STRICT
-	if r.Strict {
-		sb.WriteString(" STRICT\n")
-	}
-
-	// LEAKPROOF
-	if r.Leakproof {
-		sb.WriteString(" LEAKPROOF\n")
-	}
-
-	// SECURITY DEFINER
-	if r.SecurityDefiner {
-		sb.WriteString(" SECURITY DEFINER\n")
-	}
-
-	// PARALLEL SAFE / RESTRICTED (UNSAFE is the default, omitted — matches PG's deparser)
 	switch r.Parallel {
 	case "s":
-		sb.WriteString(" PARALLEL SAFE\n")
+		attrs += " PARALLEL SAFE"
 	case "r":
-		sb.WriteString(" PARALLEL RESTRICTED\n")
+		attrs += " PARALLEL RESTRICTED"
 	}
-
-	// COST — emitted only when non-default, matching pg_get_functiondef
-	// (ruleutils.c): default is 1 for internal/C, 100 otherwise.
-	if r.Cost != "" {
-		defaultCost := "100"
-		switch strings.ToLower(r.Language) {
-		case "internal", "c":
-			defaultCost = "1"
-		}
-		if r.Cost != defaultCost {
-			sb.WriteString(" COST ")
-			sb.WriteString(r.Cost)
-			sb.WriteByte('\n')
-		}
+	if r.Strict {
+		attrs += " STRICT"
 	}
-
-	// ROWS — set-returning functions only; omitted at the 1000 default.
+	if r.SecurityDefiner {
+		attrs += " SECURITY DEFINER"
+	}
+	if r.Leakproof {
+		attrs += " LEAKPROOF"
+	}
+	defaultCost := "100"
+	switch strings.ToLower(r.Language) {
+	case "internal", "c":
+		defaultCost = "1"
+	}
+	if r.Cost != "" && r.Cost != defaultCost {
+		attrs += " COST " + r.Cost
+	}
 	if r.ReturnsSet && r.Rows != "" && r.Rows != "0" && r.Rows != "1000" {
-		sb.WriteString(" ROWS ")
-		sb.WriteString(r.Rows)
-		sb.WriteByte('\n')
+		attrs += " ROWS " + r.Rows
+	}
+	if attrs != "" {
+		sb.WriteString(attrs + "\n")
 	}
 
 	// Body
@@ -22599,7 +22584,11 @@ func buildFunctionDef(r *catalog.Routine) string {
 		sb.WriteString("$procedure$\n")
 	} else {
 		// Function body: inline $function$...$function$ format
-		sb.WriteString("AS $function$")
+		sb.WriteString("AS ")
+		if r.Probin != "" {
+			sb.WriteString("'" + strings.ReplaceAll(r.Probin, "'", "''") + "', ")
+		}
+		sb.WriteString("$function$")
 		sb.WriteString(body)
 		sb.WriteString("$function$\n")
 	}

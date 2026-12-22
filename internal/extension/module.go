@@ -24,7 +24,8 @@ const PkgLibDir = "/usr/lib/postgresql/18/lib"
 // which of them a session has loaded is misc.SessionRegistry's business.
 type Module struct {
 	// Name and Version are PG_MODULE_MAGIC_EXT's, shown by
-	// pg_get_loaded_modules(). Name is also the library's base name.
+	// pg_get_loaded_modules(); Version is empty for a plain PG_MODULE_MAGIC,
+	// which shows neither. Name is also the library's base name.
 	Name, Version string
 	// Symbols are the C functions of the library. nil means that goopg does
 	// not dispatch calls through the library: functions naming it keep the
@@ -57,7 +58,7 @@ var modules = []*Module{
 	{Name: "amcheck", Version: misc.PGVersion},
 	{Name: "hstore", Version: misc.PGVersion},
 	{Name: "pg_prewarm", Version: misc.PGVersion},
-	{Name: "injection_points", Version: misc.PGVersion},
+	{Name: "injection_points"},
 }
 
 // FindModule resolves a library name as given in AS, LOAD or a preload list.

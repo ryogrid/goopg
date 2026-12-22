@@ -187,6 +187,56 @@ func (r *Routine) NumInputArgs() int {
 	return n
 }
 
+// acceptsArgs reports whether a call may give r n arguments, and how many of
+// its parameters then take their default.
+func (r *Routine) acceptsArgs(n int) (defaults int, ok bool) {
+	in, withDefault := 0, 0
+	for i := range r.ArgTypes {
+		mode := ""
+		if i < len(r.ArgModes) {
+			mode = r.ArgModes[i]
+		}
+		if mode == "o" {
+			continue
+		}
+		if mode == "v" {
+			return 0, n >= in
+		}
+		in++
+		if i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" {
+			withDefault++
+		} else {
+			withDefault = 0
+		}
+	}
+	return in - n, n <= in && in-n <= withDefault
+}
+
+// SelectByArity returns the routine called name that a call with n arguments
+// means as far as their number tells, and the default expressions of the
+// parameters it does not give. An exact match wins over one with defaults, then
+// the older routine. nil when no routine of that name accepts n arguments.
+func (rs *Routines) SelectByArity(name parser.ObjectName, n int) (*Routine, []string) {
+	var best *Routine
+	bestDefaults := 0
+	for _, r := range rs.LookupByName(name) {
+		d, ok := r.acceptsArgs(n)
+		if ok && (best == nil || d < bestDefaults || d == bestDefaults && r.OID < best.OID) {
+			best, bestDefaults = r, d
+		}
+	}
+	if best == nil || bestDefaults == 0 {
+		return best, nil
+	}
+	var defaults []string
+	for i, d := range best.ArgDefaults {
+		if d != "" && (i >= len(best.ArgModes) || best.ArgModes[i] != "o") {
+			defaults = append(defaults, d)
+		}
+	}
+	return best, defaults[len(defaults)-bestDefaults:]
+}
+
 func (r *Routine) Signature() string {
 	var parts []string
 	for i, t := range r.ArgTypes {

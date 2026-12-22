@@ -9,17 +9,20 @@ import (
 // its list of query trees. It is the inverse of OutRuleAction. Any tag or field
 // outside the supported single-base-relation view shape is reported as an error,
 // which callers use as their "not canonical, keep the SQL text" signal.
-func ReadRuleAction(s string) ([]Node, error) {
+func ReadRuleAction(s string) ([]Node, error) { return ReadList(s) }
+
+// ReadList parses a List of nodes, the inverse of OutList.
+func ReadList(s string) ([]Node, error) {
 	t := &tokenizer{s: s}
 	open, ok := t.next()
 	if !ok || open != "(" {
-		return nil, fmt.Errorf("pgnodes: expected '(' to start rule action, got %q", open)
+		return nil, fmt.Errorf("pgnodes: expected '(' to start list, got %q", open)
 	}
 	var nodes []Node
 	for {
 		p, ok := t.peek()
 		if !ok {
-			return nil, fmt.Errorf("pgnodes: unterminated rule action list")
+			return nil, fmt.Errorf("pgnodes: unterminated list")
 		}
 		if p == ")" {
 			t.next()
@@ -32,7 +35,7 @@ func ReadRuleAction(s string) ([]Node, error) {
 		nodes = append(nodes, n)
 	}
 	if tok, ok := t.next(); ok {
-		return nil, fmt.Errorf("pgnodes: trailing token %q after rule action", tok)
+		return nil, fmt.Errorf("pgnodes: trailing token %q after list", tok)
 	}
 	return nodes, nil
 }

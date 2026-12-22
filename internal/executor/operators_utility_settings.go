@@ -501,6 +501,11 @@ func flattenFunctionConfigOps(ctx *Context, pos int, ops []parser.FunctionConfig
 				op.Value = v
 			}
 			value = &op.Value
+			if ctx.CheckSettingName != nil {
+				if err := ctx.CheckSettingName(op.Name); err != nil {
+					return nil, execErrorFromGUCError(pos, err)
+				}
+			}
 		}
 		name, err := misc.ConfigArrayItem(op.Name, value)
 		if err != nil {

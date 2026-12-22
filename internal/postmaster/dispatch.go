@@ -73,6 +73,13 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// it, and (b) emit a WAL record so the registration survives a
 		// crash. Other commands fall through to the wire-protocol no-op
 		// tag handler.
+		if qerr := checkAlterSettingName(sess, sql); qerr != nil {
+			var extra []libpq.ErrorField
+			if qerr.Detail != "" {
+				extra = append(extra, libpq.ErrorField{Code: libpq.FieldDetail, Value: qerr.Detail})
+			}
+			return s.writeQueryError(w, qerr.Code, qerr.Message, extra...)
+		}
 		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
@@ -3655,6 +3662,10 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		}
 		if schema != nil {
 			row := slot.Row()
+			if err := executor.CheckDisplayable(schema, row); err != nil {
+				_ = op.Close()
+				return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+			}
 			// M0092-0004: per-connection scratch buffers back the
 			// wire frame so the simple-query result loop is O(1)
 			// allocation across rows AND statements.

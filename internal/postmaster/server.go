@@ -1788,6 +1788,9 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			return
 		}
 	}
+	if !s.preloadSessionModules(w, sess, logger) {
+		return
+	}
 
 	// Now wire the per-session ParameterStatus emitter so subsequent
 	// SET application_name = 'X' (etc.) auto-emits.

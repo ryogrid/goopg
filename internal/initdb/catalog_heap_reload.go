@@ -2050,14 +2050,10 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 			body := decoded[25].StringValue() // prosrc
 			r, derr := executor.DecodePGProcArgMeta(meta, body)
 			if derr != nil {
-				// A C function with a probin is an extension script's
-				// function (CREATE EXTENSION writes them in PG's layout,
-				// M0149-0029e); goopg implements those natively and
-				// resolves them without a Routine.
-				if !decoded[26].IsNull() && uint32(decoded[4].Int) == 13 {
-					return nil, false, errSkipBuiltinRow
-				}
-				if !replay {
+				// A C function with defaults is in PG's layout here too
+				// (argDefaultsDatum).
+				isC := !decoded[26].IsNull() && uint32(decoded[4].Int) == 13
+				if !replay && !isC {
 					return nil, false, derr
 				}
 				var ok bool
@@ -2065,6 +2061,7 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 					return nil, false, errSkipBuiltinRow
 				}
 			}
+			r.Probin = decoded[26].StringValue()
 			// B2.2 slice 2: prokind='a' rows are aggregates — they belong to
 			// the userAggregates registry (reloadUserAggregatesFromHeap),
 			// not Routines; registering one here would shadow the aggregate
@@ -2187,6 +2184,7 @@ func pgProcRowRoutine(cat *catalog.InMemory, d executor.Row) (*catalog.Routine, 
 	default:
 		return nil, false
 	}
+	r.Owner = uint32(d[3].Int)
 	r.IsProcedure = r.KindChar == "p"
 	r.IsWindow = r.KindChar == "w"
 	ret, ok := typeFor(uint32(d[18].Int))
@@ -2198,6 +2196,27 @@ func pgProcRowRoutine(cat *catalog.InMemory, d executor.Row) (*catalog.Routine, 
 	if !ok {
 		return nil, false
 	}
+	if !d[20].IsNull() { // proallargtypes, proargmodes
+		argOIDs = argOIDs[:0]
+		for _, s := range executor.ParseTextArrayLiteral(d[20].StringValue()) {
+			oid, err := strconv.ParseUint(s, 10, 32)
+			if err != nil {
+				return nil, false
+			}
+			argOIDs = append(argOIDs, uint32(oid))
+		}
+		modes := d[21].StringValue() // the ArrayType after its length word
+		if len(modes) != 20+len(argOIDs) {
+			return nil, false
+		}
+		for _, m := range modes[20:] {
+			if m == 't' {
+				r.ReturnsTable = true
+				m = 'o'
+			}
+			r.ArgModes = append(r.ArgModes, string(m))
+		}
+	}
 	for _, oid := range argOIDs {
 		at, ok := typeFor(oid)
 		if !ok {
@@ -2205,6 +2224,14 @@ func pgProcRowRoutine(cat *catalog.InMemory, d executor.Row) (*catalog.Routine, 
 		}
 		r.ArgTypes = append(r.ArgTypes, at)
 		r.ArgNames = append(r.ArgNames, "")
+	}
+	if !d[22].IsNull() {
+		copy(r.ArgNames, executor.ParseTextArrayLiteral(d[22].StringValue()))
+	}
+	if d[17].Int > 0 {
+		if r.ArgDefaults, ok = executor.DecodeArgDefaults(d[23].StringValue(), r); !ok {
+			return nil, false
+		}
 	}
 	return r, true
 }

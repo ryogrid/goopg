@@ -628,7 +628,17 @@ func dispatchStoredRoutineByLanguage(r *catalog.Routine, args []Datum, ctx *Cont
 	case "sql":
 		return executeSQLRoutine(r, args, ctx, pos)
 	case "c":
-		// C-language functions are stored as stubs. Return a type-appropriate
+		f, known, err := lookupCFunction(ctx, r)
+		if err != nil {
+			return NullDatum, err
+		}
+		if known {
+			if args, err = coerceCArgs(r, args, pos, ctx); err != nil {
+				return NullDatum, err
+			}
+			return callCScalar(f, r, args, ctx)
+		}
+		// A function of a library that is not built in is a stub. Return a type-appropriate
 		// default: true for bool (most C regress functions test things that pass),
 		// NULL for everything else.
 		switch strings.ToLower(r.ReturnType.Name) {
