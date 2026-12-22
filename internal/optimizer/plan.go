@@ -3248,6 +3248,11 @@ type LockRows struct {
 	// user-visible projection. The executor trims the ctid columns from
 	// returned rows. M0128-P6.1 resjunk-ctid rowmark.
 	NumCtidCols int
+
+	// Recheck says that the child can be computed again for one combination of
+	// rows (EvalPlanQual): each of its scans has a last column that identifies
+	// or copies its row, and the child's output has all of these.
+	Recheck bool
 }
 
 func (n *LockRows) Pos() int { return n.pos }

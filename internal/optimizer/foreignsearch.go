@@ -51,7 +51,7 @@ func newFdwRelContext(cat catalog.Catalog, rel *RelOptInfo, scan *ForeignScan, q
 		Needed:   scan.need.columns(scan, quals),
 	}
 	c.Pages, c.Tuples = foreignRelStats(scan.Table)
-	c.wholeRow = scan.RowMark != 0 && !scan.target || scan.need != nil && scan.need.wholeRow
+	c.wholeRow = scan.copiesRow() || scan.need != nil && scan.need.wholeRow
 	return c
 }
 
@@ -95,6 +95,12 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
 	// The rows of the node, which local quals reduce further.
 	n.EstRelRows = int64(best.Rows)
+	n.rowCopies = nil
+	if c.Join != nil {
+		for _, b := range c.rowCopies() {
+			n.rowCopies = append(n.rowCopies, b.Scan)
+		}
+	}
 	local := fp.LocalQuals[:len(fp.LocalQuals):len(fp.LocalQuals)]
 	for _, q := range fp.LocalJoinQuals {
 		if q, err = c.localJoinQual(q); err != nil {
@@ -104,6 +110,11 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		// AddColumns ignores the columns of other relations.
 		AddColumns([]Expr{q}, n.Needed)
 		AddColumns([]Expr{q}, n.Above)
+	}
+	if c.Join == nil && c.Upper == nil && c.Scan.copiesRow() {
+		if n.recheck, err = c.recheckQuals(best, fp); err != nil {
+			return nil, nil, err
+		}
 	}
 	if n.Virtual, err = virtualColumnsIn(c.Env.Cat, n.Table, n.Needed); err != nil {
 		return nil, nil, err
@@ -173,6 +184,10 @@ func createForeignScanPlan(p *Path) Node {
 	if err != nil {
 		_ = noteFdwError(c.Env.Cat, err)
 		return p.Rel.baseLeaf
+	}
+	if c.localPath != nil {
+		local, lay := createPlanNode(c.localPath)
+		n.setLocalJoin(local, lay, c.columns)
 	}
 	if len(local) == 0 {
 		return n
@@ -281,6 +296,12 @@ type foreignNeed struct {
 	all bool
 	// wholeRow says that every column is needed for a copy of the row.
 	wholeRow bool
+	// rowCopies says that the query has a locking clause: a row mark on a foreign
+	// table carries a copy of the row (ROW_MARK_COPY).
+	rowCopies bool
+	// implied are conditions that restrictions of the tables stand for
+	// (foreignConstantClasses).
+	implied []Expr
 	// refs are the references outside WHERE and ON.
 	refs foreignRefs
 	// rows says that the row of a pulled-up subquery is read, whose columns can
@@ -386,11 +407,7 @@ func (r *foreignRefs) collect(v reflect.Value, nested bool) (sublink bool) {
 }
 
 func (n *foreignNeed) addStatement(s *parser.SelectStmt) {
-	if len(s.Locking) > 0 {
-		// A row mark carries the whole row (ROW_MARK_COPY).
-		n.all = true
-		return
-	}
+	n.rowCopies = n.rowCopies || len(s.Locking) > 0
 	above := *s
 	above.Where, above.With, above.SetOp = nil, nil, nil
 	above.FromExprs, above.From = nil, nil
@@ -495,13 +512,19 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 
 // columns applies the need to a scan whose restrictions are quals.
 func (n *foreignNeed) columns(scan *ForeignScan, quals []Expr) []bool {
-	return n.columnsBut(scan, quals, nil)
+	out := n.columnsBut(scan, quals, nil)
+	if scan.copiesRow() {
+		for i := range out {
+			out[i] = true
+		}
+	}
+	return out
 }
 
 // columnsBut leaves out the conjuncts in done too.
 func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*foreignConjunct]bool) []bool {
 	out := make([]bool, len(scan.schema))
-	if n == nil || n.all || scan.renamed || scan.RowMark != 0 && !scan.target {
+	if n == nil || n.all || scan.renamed {
 		for i := range out {
 			out[i] = true
 		}
@@ -538,7 +561,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 	}
 	restricts := make(map[int]int, len(quals))
 	sublinks := make(map[int]bool)
-	for _, q := range quals {
+	for _, q := range slices.Concat(quals, n.impliedIn(scan)) {
 		refs := 0
 		WalkExprHostScope(q, func(e Expr) {
 			if _, ok := e.(*ColumnRef); ok {
@@ -630,6 +653,9 @@ func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 		need.addStatement(&body)
 	}
 	need.resolvePulled(ctx.pulledDerived)
+	if st := planStateOf(ctx.cat); st != nil && len(st.lock.clauses) > 0 {
+		need.rowCopies = true
+	}
 	return need
 }
 

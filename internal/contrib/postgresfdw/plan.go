@@ -487,7 +487,12 @@ type scanPrivate struct {
 
 	relations *relName // of a join or an upper relation
 	rowMarks  []rowMark
+	// rowCopies are the range table indexes of the relations whose rows the
+	// wholeRowAttNo in retrievedAttrs stand for, in the same order.
+	rowCopies []int
 }
+
+const wholeRowAttNo = 0 // InvalidAttrNumber
 
 // deparse writes the query of a path. The query for the remote EXPLAIN has the
 // conditions of a base relation in another order than the one that runs.
@@ -535,6 +540,10 @@ func (Routine) GetForeignPlan(c *optimizer.FdwRelContext, best *optimizer.Path) 
 		priv.relations = p.relName
 		priv.retrievedAttrs, priv.rowMarks = nil, p.rowMarks
 		for _, i := range p.target {
+			if i < 0 {
+				priv.rowCopies = append(priv.rowCopies, -i)
+				i = wholeRowAttNo - 1
+			}
 			priv.retrievedAttrs = append(priv.retrievedAttrs, i+1)
 		}
 	}

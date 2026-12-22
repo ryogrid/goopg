@@ -1,0 +1,199 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s0_v s1_expr s0_commit s1_commit
+step s0_v: UPDATE l SET v = 'new';
+step s1_expr: SELECT l.i + 10 AS n, upper(l.v), ft.v FROM l, ft WHERE l.i <= ft.i AND ft.i = 1 FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_expr: <... completed>
+ n|upper|v 
+--+-----+--
+11|NEW  |t1
+(1 row)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_i s1_expr s0_commit s1_commit
+step s0_i: UPDATE l SET i = 2;
+step s1_expr: SELECT l.i + 10 AS n, upper(l.v), ft.v FROM l, ft WHERE l.i <= ft.i AND ft.i = 1 FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_expr: <... completed>
+n|upper|v
+-+-----+-
+(0 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_v s1_whole s0_commit s1_commit
+step s0_v: UPDATE l SET v = 'new';
+step s1_whole: SELECT l, ft FROM l, ft WHERE l.i <> ft.i + 5 AND ft.i = 2 FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_whole: <... completed>
+l      |ft  
+-------+----
+(1,new)|(2,)
+(1 row)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_m s1_both s0_commit s1_commit
+step s0_m: UPDATE m SET w = 'dos';
+step s1_both: SELECT l.v, m.w, ft.v FROM l, m, ft WHERE l.i = m.i AND ft.i = 1 FOR UPDATE OF l, m; <waiting ...>
+step s0_commit: COMMIT;
+step s1_both: <... completed>
+v  |w  |v 
+---+---+--
+one|dos|t1
+(1 row)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_mi s1_both s0_commit s1_commit
+step s0_mi: UPDATE m SET i = 7;
+step s1_both: SELECT l.v, m.w, ft.v FROM l, m, ft WHERE l.i = m.i AND ft.i = 1 FOR UPDATE OF l, m; <waiting ...>
+step s0_commit: COMMIT;
+step s1_both: <... completed>
+v|w|v
+-+-+-
+(0 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_v s0_m s1_both s0_commit s1_commit
+step s0_v: UPDATE l SET v = 'new';
+step s0_m: UPDATE m SET w = 'dos';
+step s1_both: SELECT l.v, m.w, ft.v FROM l, m, ft WHERE l.i = m.i AND ft.i = 1 FOR UPDATE OF l, m; <waiting ...>
+step s0_commit: COMMIT;
+step s1_both: <... completed>
+v  |w  |v 
+---+---+--
+new|dos|t1
+(1 row)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_i s1_left s0_commit s1_commit
+step s0_i: UPDATE l SET i = 2;
+step s1_left: SELECT l.*, ft.* FROM l LEFT JOIN ft ON l.i = ft.i FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_left: <... completed>
+i|v  |i|v
+-+---+-+-
+2|one| | 
+(1 row)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_i s1_leftjoin s0_commit s1_commit
+step s0_i: UPDATE l SET i = 2;
+step s1_leftjoin: SELECT l.*, ft.*, fu.* FROM l LEFT JOIN (ft JOIN fu ON ft.i = fu.i) ON l.i = ft.i FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_leftjoin: <... completed>
+i|v  |i|v|i|v
+-+---+-+-+-+-
+2|one| | | | 
+(1 row)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_v s1_leftjoin s0_commit s1_commit
+step s0_v: UPDATE l SET v = 'new';
+step s1_leftjoin: SELECT l.*, ft.*, fu.* FROM l LEFT JOIN (ft JOIN fu ON ft.i = fu.i) ON l.i = ft.i FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_leftjoin: <... completed>
+i|v  |i|v |i|v 
+-+---+-+--+-+--
+1|new|1|t1|1|u1
+(1 row)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_v s1_fleft s0_commit s1_commit
+step s0_v: UPDATE l SET v = 'new';
+step s1_fleft: SELECT l.v, ft, fu FROM l, ft LEFT JOIN fu ON ft.i = fu.i AND fu.v = 'none' WHERE l.i <> ft.i + 5 AND ft.i = 2 FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_fleft: <... completed>
+v  |ft  |fu
+---+----+--
+new|(2,)|  
+(1 row)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_v s1_filter s0_commit s1_commit
+step s0_v: UPDATE l SET v = 'new';
+step s1_filter: SELECT l.* FROM l, ft WHERE l.i = ft.i AND l.v <> 'new' FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_filter: <... completed>
+i|v
+-+-
+(0 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_v s1_cross s0_commit s1_commit
+step s0_v: UPDATE l SET v = 'new';
+step s1_cross: SELECT l.v, ft.v FROM l, ft WHERE l.v || ft.v <> 'newt1' AND ft.i = 1 FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_cross: <... completed>
+v|v
+-+-
+(0 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_v s1_sort s0_commit s1_commit
+step s0_v: UPDATE l SET v = 'new';
+step s1_sort: SELECT l.v, ft.i FROM l, ft WHERE l.i <= ft.i ORDER BY ft.i DESC FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_sort: <... completed>
+v  |i
+---+-
+new|2
+new|1
+(2 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_i s1_exists s0_commit s1_commit
+step s0_i: UPDATE l SET i = 2;
+step s1_exists: SELECT l.* FROM l WHERE EXISTS (SELECT FROM ft WHERE ft.i = l.i AND ft.v IS NOT NULL) FOR UPDATE; <waiting ...>
+step s0_commit: COMMIT;
+step s1_exists: <... completed>
+i|v
+-+-
+(0 rows)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_v s1_exists s0_commit s1_commit
+step s0_v: UPDATE l SET v = 'new';
+step s1_exists: SELECT l.* FROM l WHERE EXISTS (SELECT FROM ft WHERE ft.i = l.i AND ft.v IS NOT NULL) FOR UPDATE; <waiting ...>
+step s0_commit: COMMIT;
+step s1_exists: <... completed>
+i|v  
+-+---
+1|new
+(1 row)
+
+step s1_commit: COMMIT;
+
+starting permutation: s0_i s1_notexists s0_commit s1_commit
+step s0_i: UPDATE l SET i = 2;
+step s1_notexists: SELECT l.* FROM l WHERE NOT EXISTS (SELECT FROM ft WHERE ft.i = l.i + 1) FOR UPDATE;
+i|v
+-+-
+(0 rows)
+
+step s0_commit: COMMIT;
+step s1_commit: COMMIT;
+
+starting permutation: s0_del s1_left s0_commit s1_commit
+step s0_del: DELETE FROM l;
+step s1_left: SELECT l.*, ft.* FROM l LEFT JOIN ft ON l.i = ft.i FOR UPDATE OF l; <waiting ...>
+step s0_commit: COMMIT;
+step s1_left: <... completed>
+i|v|i|v
+-+-+-+-
+(0 rows)
+
+step s1_commit: COMMIT;

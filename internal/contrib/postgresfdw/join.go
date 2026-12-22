@@ -216,6 +216,10 @@ func (p *relPrivate) targetVars(c *optimizer.FdwRelContext, cols []int, base boo
 		scope.Rels = []rexpr.Rel{p.scopeRel(c, 0)}
 	}
 	for _, i := range cols {
+		if i < 0 {
+			out = append(out, wholeRow(-i))
+			continue
+		}
 		n, reason := scope.Resolve(c.OutputRef(i))
 		if reason != "" {
 			return nil, false
@@ -227,6 +231,9 @@ func (p *relPrivate) targetVars(c *optimizer.FdwRelContext, cols []int, base boo
 	}
 	// Whether an outer join below this subquery found a row.
 	for _, ref := range c.RowRefs() {
+		if slices.Contains(cols, -ref.Rel.Scan.RTIndex) {
+			continue
+		}
 		out = append(out, wholeRow(ref.Rel.Scan.RTIndex))
 	}
 	return out, true
@@ -238,7 +245,7 @@ func wholeRow(rtindex int) *rexpr.Var {
 
 // joinTarget is build_tlist_to_deparse for a join: the columns needed above it,
 // then those of the conditions checked here. It sets the output column each one
-// goes to.
+// goes to, or -n for a copy of the row of the relation with RTIndex n.
 func (p *relPrivate) joinTarget(c *optimizer.FdwRelContext) ([]rexpr.TargetEntry, error) {
 	p.target = c.Target()
 	if len(p.localConds) > 0 {
@@ -263,8 +270,14 @@ func (p *relPrivate) joinTarget(c *optimizer.FdwRelContext) ([]rexpr.TargetEntry
 		tlist[i].Expr = v
 	}
 	p.rowMarks = nil
-	for i, ref := range c.RowRefs() {
-		p.rowMarks = append(p.rowMarks, rowMark{len(p.target) + i, ref.Columns})
+	next := len(p.target)
+	for _, ref := range c.RowRefs() {
+		if at := slices.Index(p.target, -ref.Rel.Scan.RTIndex); at >= 0 {
+			p.rowMarks = append(p.rowMarks, rowMark{at, ref.Columns})
+			continue
+		}
+		p.rowMarks = append(p.rowMarks, rowMark{next, ref.Columns})
+		next++
 	}
 	return tlist, nil
 }

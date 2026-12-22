@@ -129,7 +129,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 - [x] P13-0 User-defined operators in the parser; `CREATE DATABASE TEMPLATE` clones extensions and foreign objects
 - [x] P13-1 Upstream `postgres_fdw.sql` burn-down (loopback and against real PostgreSQL)
-- [ ] P13-2 `query_cancel`, `eval_plan_qual`, `001_auth_scram`
+- [x] P13-2 `query_cancel`, `eval_plan_qual`, `001_auth_scram`
 - [ ] P13-3 User documentation, `docs/design/README.md` entry, ledger rows
 - [ ] G13 Final gate
 
@@ -155,14 +155,14 @@ See the deviation table in the design README. Additional items found during impl
   - With overloads `f(int)` and `f(bigint)`, a call is an error (`function f is not unique`): the overload is chosen from the values, which have no integer width.
   - Not tried again: a template and its clone share table ACLs; `DROP FUNCTION` ignores dependent operators; some `IS NULL` antijoins fail; `FOR UPDATE OF` with ORDER BY over a FULL-join subquery fails with "short read at block"; a semijoin made unique before an outer join gives wrong rows.
   - No longer seen: two NULL groups above a merge LEFT JOIN; the same table name at two query levels; an aggregate of outer columns only; the ON condition of a LEFT JOIN at the wrong join; rows lost by a RIGHT JOIN on `<>`; empty whole rows above a hash join; names inside a parenthesised join; `oid::regclass` outside the `postgres` database.
-- P13-1: `TestPort_PostgresFdwUpstream` runs all 1980 statements of `postgres_fdw.sql`. Statements that differ from PostgreSQL (lines), before and after: with goopg as the remote server 400 (4110) and 244 (about 2990), with PostgreSQL as the remote server 368 (3781) and 235 (about 2880). Each is listed in `internal/testport/testdata/fdwupstream/` with its reasons, which `fdwUpstreamReasons` explains. Most are EXPLAIN output. Answers other than plans that differ:
+- P13-1: `TestPort_PostgresFdwUpstream` runs all 1980 statements of `postgres_fdw.sql`. Statements that differ from PostgreSQL (lines), before and after: with goopg as the remote server 400 (4110) and 243 (about 2910), with PostgreSQL as the remote server 368 (3781) and 234 (about 2820). Each is listed in `internal/testport/testdata/fdwupstream/` with its reasons, which `fdwUpstreamReasons` explains. Most are EXPLAIN output. Answers other than plans that differ:
   - no text search (`to_tsvector`: 465 to 477, line numbers of the script); no sort by the operator class of a user-defined operator (1014 to 1054); no `constraint_exclusion` (1744 to 1758); no `pg_stat_get_activity()` in FROM (4276, 4282);
   - a data-modifying WITH runs to its end before the main statement, so an INSERT sees other rows of a foreign table (3838 to 3859);
   - DDL is seen by other sessions before the commit, so with goopg as the remote server IMPORT misses a type dropped in the same transaction (3199);
   - messages: a failed conversion in a whole row names the column (1290); a type is printed without its schema (1310, 1311);
   - the order of rows where none is asked for.
 - P13-1, defects of the core found on the way and not fixed:
-  - `FOR UPDATE` over a join locks the rows of the first locked table only; over a subquery with aggregates or UNION it is accepted and locks nothing.
+  - `FOR UPDATE` over a subquery with aggregates or UNION is accepted and locks nothing. (Over a join it locked the rows of the first locked table only; fixed by P13-2.)
   - UPDATE and DELETE do not fire the row triggers of a partitioned parent for rows of a partition; `TG_TABLE_NAME` is the parent's name.
   - A field of OLD or NEW that has no row is an error, not NULL. `xmax` cannot be selected. `RETURNING WITH (OLD AS o)` is not implemented.
   - `t1 LEFT JOIN (a JOIN b USING (x))` cannot name `b.x`. Column names that differ only in case (`n`, `"N"`) are refused as duplicates. `'nosuch'::regconfig` is accepted.

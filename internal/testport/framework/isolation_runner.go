@@ -112,6 +112,8 @@ type IsolationRunner struct {
 	// SetupTeardownGuard bounds one global setup or teardown block; zero
 	// means defaultSetupTeardownGuard. See setupTeardownGuard.
 	SetupTeardownGuard time.Duration
+	// ComparePlans keeps the output of EXPLAIN in the comparison.
+	ComparePlans bool
 }
 
 // defaultSetupTeardownGuard is the hang guard for a global setup or teardown
@@ -1874,21 +1876,23 @@ func (r *IsolationRunner) RunAndCompare(ctx context.Context, repoRoot string, sp
 	}
 
 	// Debug: write actual output to a temp file for analysis.
-	_ = os.WriteFile("/tmp/iso_actual_out.txt", []byte(normalizeIsoOutput(actual)), 0644)
+	_ = os.WriteFile("/tmp/iso_actual_out.txt", []byte(r.normalize(actual)), 0644)
 
-	if normalizeIsoOutput(actual) == normalizeIsoOutput(string(expectedBytes)) {
+	if r.normalize(actual) == r.normalize(string(expectedBytes)) {
 		return IsolationSpecResult{SpecPath: specRelPath, Status: "pass"}
 	}
 	return IsolationSpecResult{
 		SpecPath: specRelPath,
 		Status:   "defer",
-		Diff:     diffLines(normalizeIsoOutput(string(expectedBytes)), normalizeIsoOutput(actual)),
+		Diff:     diffLines(r.normalize(string(expectedBytes)), r.normalize(actual)),
 	}
 }
 
 // normalizeIsoOutput trims trailing whitespace, removes trailing blank lines,
 // and normalises \r\n → \n.
-func normalizeIsoOutput(s string) string {
+func normalizeIsoOutput(s string) string { return (&IsolationRunner{}).normalize(s) }
+
+func (r *IsolationRunner) normalize(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	lines := strings.Split(s, "\n")
 	for i, l := range lines {
@@ -1902,7 +1906,7 @@ func normalizeIsoOutput(s string) string {
 	// goopg and PostgreSQL choose different plan strategies, so plan text never
 	// matches byte-for-byte. Stripping both sides makes structural equivalence
 	// tests pass (e.g. merge-join) without requiring plan-level compatibility.
-	{
+	if !r.ComparePlans {
 		out := lines[:0]
 		inExplain := false
 		skipNextBlank := false

@@ -85,6 +85,8 @@ type FdwRelContext struct {
 	columns []int
 	// joinNumber is the position of the join, if there is no search.
 	joinNumber int
+	// localPath computes a join here, for EvalPlanQual.
+	localPath *Path
 	// tookPushed says that the join has the delayed conditions of WHERE.
 	tookPushed bool
 }

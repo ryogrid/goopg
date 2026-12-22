@@ -136,7 +136,11 @@ As built (`internal/optimizer/foreignjoin.go`, `internal/contrib/postgresfdw/joi
   give wrong results for local tables too.
 - Open: `tryPartitionwiseJoin` makes child joinrels of local scans only, so joins of foreign partitions are done here.
 
-The EPQ-only outer path of upstream is not built (see README, deviations). Locking is handled remotely (§6).
+In a statement with a locking clause a foreign join carries copies of its relations' rows and a local plan of the same join (06 §7). The latter is `GetExistingLocalJoinPath`: the first
+local path without parameters (`localJoinPath`, `epqplan.go`); without one the join is not pushed down. Locking is handled remotely (§6).
+
+`foreignConstantClasses` treats an equivalence class with a constant as `generate_base_implied_equalities_const` does, for statements with foreign tables: every member is compared with the
+constant and the join clause goes away. A column of an outer query is such a constant.
 
 ## 5. Upper relations
 
@@ -176,5 +180,5 @@ Within one statement a plan can run more than once (subplans, PL/pgSQL loops); `
 
 ## 8. Acceptance
 
-For each supported construct `EXPLAIN (VERBOSE, COSTS OFF)` equals the oracle's on the same tables and statistics, including `Remote SQL`, except the EPQ subtrees named in the README.
+For each supported construct `EXPLAIN (VERBOSE, COSTS OFF)` equals the oracle's on the same tables and statistics, including `Remote SQL`, except the EPQ subtrees that the README names.
 TPC-H / TPC-DS plans do not change: queries without foreign tables take no new branch other than a nil check.

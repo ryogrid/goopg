@@ -33,7 +33,9 @@ type scanState struct {
 	stale  bool
 
 	input *executor.ForeignInput
-	attrs []int // of each result column, the index into Table.Columns, or -1 for ctid
+	attrs []int // of each result column, the index into Table.Columns, or one of attrCtid, attrCopy
+	// copyAt has the index into the row for each attrCopy.
+	copyAt []int
 
 	batch     *client.Result
 	next      int
@@ -44,6 +46,11 @@ type scanState struct {
 	pending *pendingFetch // set if the scan is asynchronous
 }
 
+const (
+	attrCtid = -1
+	attrCopy = -2 // of a whole row
+)
+
 // BeginForeignScan is postgresBeginForeignScan.
 func (Routine) BeginForeignScan(ctx *executor.Context, scan *optimizer.ForeignScan) (executor.ForeignScanState, error) {
 	priv, ok := scan.FdwPrivate.(*scanPrivate)
@@ -52,8 +59,15 @@ func (Routine) BeginForeignScan(ctx *executor.Context, scan *optimizer.ForeignSc
 	}
 	s := &scanState{ctx: ctx, scan: scan, priv: priv, stale: true}
 	for _, attno := range priv.retrievedAttrs {
-		i := -1
-		if attno != ctidAttNo {
+		i := attrCtid
+		if attno == wholeRowAttNo {
+			i = attrCopy
+			at := slices.IndexFunc(scan.RowCopies(), func(r *optimizer.ForeignScan) bool { return r.RTIndex == priv.rowCopies[len(s.copyAt)] })
+			if at < 0 {
+				return nil, internalError("no relation has the row of a remote query result")
+			}
+			s.copyAt = append(s.copyAt, len(scan.Table.Columns)+at)
+		} else if attno != ctidAttNo {
 			i = slices.IndexFunc(scan.Table.Columns, func(c catalog.Column) bool { return c.Ordinal == attno-1 && !c.Dropped })
 			if i < 0 {
 				return nil, internalError("remote query result does not match the foreign table")
@@ -267,16 +281,26 @@ func (s *scanState) storeBatch(res *client.Result) error {
 // makeRow is make_tuple_from_result_row.
 func (s *scanState) makeRow(res *client.Result, n int) (executor.Row, storage.ItemPointer, error) {
 	var tid storage.ItemPointer
-	row := make(executor.Row, len(s.scan.Table.Columns)) // all NULL
+	row := make(executor.Row, len(s.scan.Table.Columns)+len(s.scan.RowCopies())) // all NULL
 	cells := res.Row(n)
+	want := len(s.attrs)
+	for _, m := range s.priv.rowMarks {
+		want = max(want, m.cell+1)
+	}
 	// Without columns the query returns one NULL.
-	if len(s.attrs) > 0 && len(cells) != len(s.attrs)+len(s.priv.rowMarks) {
+	if len(s.attrs) > 0 && len(cells) != want {
 		return nil, tid, internalError("remote query result does not match the foreign table")
 	}
+	copies := 0
 	for j, i := range s.attrs {
 		var err error
 		if i >= 0 {
 			row[i], err = s.input.Value(i, cells[j])
+		} else if i == attrCopy {
+			if cells[j] != nil {
+				row[s.copyAt[copies]] = executor.NewStringDatum(string(cells[j]))
+			}
+			copies++
 		} else if cells[j] != nil {
 			tid, err = executor.ParseTID(string(cells[j]))
 		}

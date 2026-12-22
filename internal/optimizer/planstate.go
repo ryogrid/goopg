@@ -76,6 +76,9 @@ type planState struct {
 	// passLock what the level about to be planned inherits.
 	lock     lockScope
 	passLock inheritedLock
+	// passGroup has the clauses themselves if that level is a join in
+	// parentheses: its relations are those of this query.
+	passGroup []*parser.LockingClause
 }
 
 // inheritedLock is the strongest lock that the query levels further out ask for
@@ -113,6 +116,9 @@ func (l lockScope) passTo(name string) inheritedLock {
 	}
 	return best
 }
+
+// hasForeignLeaves reports whether a scan of a foreign table was made so far.
+func (st *planState) hasForeignLeaves() bool { return st != nil && st.foreignLeaves }
 
 func (st *planState) schemaOnlyPlan() bool { return st != nil && st.schemaOnly }
 

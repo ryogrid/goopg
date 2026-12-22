@@ -4700,6 +4700,9 @@ type subPlanReg struct {
 
 	num     map[optimizer.Expr]int
 	pending []subPlanEntry
+	// passed are sublinks in the Output line of a node that only passes them on
+	// from the node below that computes them (lockRowsOutput).
+	passed []subPlanEntry
 
 	// initPlanQueued holds the initPlans already queued for printing
 	// (M0146-0104): one plan, one `InitPlan N` section.
@@ -7276,6 +7279,9 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 	if txt, ok := foreignGroupingOutput(n, reg, qualify); ok {
 		return txt
 	}
+	if txt, ok := lockedOutput(n, reg, qualify); ok {
+		return txt
+	}
 	// show_plan_tlist (explain.c): "The tlist of an Append isn't real
 	// helpful, so suppress it" — likewise MergeAppend (M0148-0001f1).
 	if so, ok := n.(*optimizer.SetOp); ok && setOpRendersAsAppend(so) {
@@ -7623,6 +7629,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 	// and correct. Substituting unconditionally silently dropped the whole
 	// `(actual ...)` suffix and the `Rows Removed by Filter` line for every
 	// seq scan — caught by TestExplainAnalyzeRowsRemovedByFilter.
+	markLocalJoinUnused(n, stats)
 	statSrc := n
 	if attachedFilterNode != nil {
 		if fs, ok := stats[attachedFilterNode]; ok && fs != nil {
@@ -8148,7 +8155,7 @@ func planToJSONWithStatsNamed(n optimizer.Node, opts parser.ExplainOptions, stat
 	// stats-free children that planToJSONNamed installed. Children come
 	// from the SURVIVING node (wrappers collapsed above must not reappear
 	// as entries) through the same shared table.
-	children := planChildren(surviving)
+	children := explainedChildren(surviving)
 	if len(children) > 0 {
 		plans := make([]map[string]any, 0, len(children))
 		for _, c := range children {
@@ -8281,7 +8288,7 @@ func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanR
 			obj["Output"] = cols
 		}
 	}
-	children := planChildren(n)
+	children := explainedChildren(n)
 	if len(children) > 0 {
 		plans := make([]map[string]any, 0, len(children))
 		for _, c := range children {

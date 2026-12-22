@@ -691,6 +691,10 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	if synth := inferTransitiveEqualities(conjuncts); len(synth) > 0 {
 		conjuncts = append(conjuncts, synth...)
 	}
+	foreign := planStateOf(cat).hasForeignLeaves()
+	if foreign {
+		conjuncts = foreignConstantClasses(conjuncts, scans)
+	}
 	// M0146-0127: the closure's own input, kept for the semijoin pass below
 	// (outer ON quals join the list after this point and must stay out).
 	ecInner := append([]Expr(nil), conjuncts...)
@@ -1380,6 +1384,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// conjuncts themselves, which the restrict infos hold by pointer and
 	// later lowering re-reads (TPC-DS Q91's Join Filter). Only now, after
 	// the search, so the search saw the written orientation.
+	if foreign {
+		ecWant = foreignOrientation(searched, ecWant)
+	}
 	applyECOrientation(searched, ecWant)
 	for _, c := range conjuncts {
 		orientECExpr(c, ecWant)

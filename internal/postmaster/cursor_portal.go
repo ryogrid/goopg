@@ -2,6 +2,7 @@ package postmaster
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage"
@@ -36,6 +37,42 @@ func newCursorContext(stmt *executor.Context, mctx *mmgr.Context) *executor.Cont
 	c := executor.NewPortalContext(stmt)
 	c.Mctx = mctx
 	return c
+}
+
+// portalOpenContext is the context a cursor's plan is opened with. Err gives the
+// reason of the statement that ended it, which tells a timeout from a cancel.
+type portalOpenContext struct {
+	context.Context
+	cancel context.CancelFunc
+	reason atomic.Pointer[error]
+}
+
+func newPortalOpenContext() *portalOpenContext {
+	c := &portalOpenContext{}
+	c.Context, c.cancel = context.WithCancel(context.Background())
+	return c
+}
+
+func (c *portalOpenContext) Err() error {
+	if err := c.Context.Err(); err == nil {
+		return nil
+	} else if r := c.reason.Load(); r != nil {
+		return *r
+	} else {
+		return err
+	}
+}
+
+// follow ends c together with stmt, until the returned function is called.
+func (c *portalOpenContext) follow(stmt context.Context) (stop func() bool) {
+	if stmt == nil {
+		return func() bool { return true }
+	}
+	return context.AfterFunc(stmt, func() {
+		err := stmt.Err()
+		c.reason.Store(&err)
+		c.cancel()
+	})
 }
 
 // close is PortalDrop: the plan, its sublink plans, its spill files and its

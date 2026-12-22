@@ -413,11 +413,15 @@ func (nm *explainNames) collect(n optimizer.Node) {
 	// M0146-0109: multi-row VALUES nodes, in walk order, for their
 	// `"*VALUES*"` label numbering.
 	var valuesNodes []optimizer.Node
+	var foreignJoins []*optimizer.ForeignScan
 	cteWalked := map[string]bool{}
 	var walk func(optimizer.Node)
 	walk = func(node optimizer.Node) {
 		if node == nil {
 			return
+		}
+		if fs, ok := node.(*optimizer.ForeignScan); ok && fs.Rels != nil {
+			foreignJoins = append(foreignJoins, fs)
 		}
 		// M0146-0042: a CTE referenced twice can hang a separate copy of
 		// its body under each reference, while EXPLAIN prints one
@@ -509,6 +513,11 @@ func (nm *explainNames) collect(n optimizer.Node) {
 	for _, e := range found {
 		nm.register(e.rtid, e.base, e.node)
 	}
+	defer func() {
+		for _, fs := range foreignJoins {
+			nm.collectLocalJoin(fs)
+		}
+	}()
 
 	// M0128-P5.1: assign per-node disambiguated labels for the EXPLAIN
 	// node label ("Seq Scan on <name>"). This is a separate pass from
@@ -712,7 +721,7 @@ func explainSingleSourceIdx(n optimizer.Node) (int16, bool) {
 	}
 	var src int16
 	for _, c := range n.Output() {
-		if c.SourceTableIdx == 0 {
+		if c.SourceTableIdx == 0 || c.Resjunk {
 			continue
 		}
 		if src == 0 {

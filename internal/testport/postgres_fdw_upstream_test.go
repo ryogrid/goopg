@@ -552,7 +552,7 @@ var fdwUpstreamReasons = map[string]string{
 	"agglevel":      "an aggregate of the outer query inside a subquery is computed locally and shown without the subquery",
 	"limit":         "goopg does not push LIMIT over this semijoin",
 	"lock":          "goopg locks the rows of a local table below the join",
-	"epq":           "goopg has no local join plan below a foreign join for rechecks of locked rows (task P13-2)",
+	"epq":           "goopg has no local join plan below a foreign join for rechecks in UPDATE and DELETE, nor where the foreign join answers the whole locking query (design 06 §7)",
 	"subquery":      "goopg shows no Subquery Scan here",
 	"dmljoin":       "goopg does not send a DELETE whose USING has an outer join as one statement",
 	"cte":           "goopg shows a data-modifying WITH as a node of its own",

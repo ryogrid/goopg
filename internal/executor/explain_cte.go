@@ -226,5 +226,5 @@ func renderChildren(n optimizer.Node, h *cteHoist) []optimizer.Node {
 	if h.hoisted(n) {
 		return nil
 	}
-	return planChildren(n)
+	return explainedChildren(n)
 }

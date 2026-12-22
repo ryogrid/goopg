@@ -97,7 +97,7 @@ cmd/goopg`; the plan-side and exec-side interfaces are separate because
 
 | Area | PostgreSQL | goopg | Reason |
 |---|---|---|---|
-| EvalPlanQual recheck of a foreign join | re-runs the outer path / recheck quals | not re-run; the local join subtree EXPLAIN prints under a `Foreign Scan` that is locked or updated non-directly is missing too, and the `eval_plan_qual` spec cannot pass | goopg has no plan re-execution for EPQ |
+| EvalPlanQual | re-runs the plan for the new row, a foreign join through its outer path | done for `SELECT … FOR UPDATE/SHARE` (06 §7), not for UPDATE and DELETE with FROM/USING, nor for the plans 06 §7 names; there the local join subtree under the `Foreign Scan` is missing in EXPLAIN too | goopg's UPDATE and DELETE check a changed row with their own code |
 | Partitionwise aggregate over foreign partitions | supported | not produced | goopg has no partitionwise aggregate at all |
 | GSSAPI connections | supported | refused with a clear error | the oracle build has no GSS either |
 

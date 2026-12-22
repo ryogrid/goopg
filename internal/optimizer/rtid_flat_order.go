@@ -211,6 +211,20 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 				}
 				foreignDone[r] = true
 			}
+			if fs.localJoin != nil {
+				// Its scans are of the same relations.
+				for _, leaf := range RecheckLeaves(fs.localJoin) {
+					f := rtidField(leaf)
+					r, ok := leaf.(*ForeignScan)
+					if !ok || foreignDone[r] || !f.IsValid() {
+						continue
+					}
+					foreignDone[r] = true
+					if nw, ok := remap[int32(f.Int())]; ok {
+						f.SetInt(int64(nw))
+					}
+				}
+			}
 		}
 		if so, ok := n.(*SetOp); ok {
 			for _, par := range so.PartitionwiseParents {
