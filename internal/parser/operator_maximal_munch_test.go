@@ -106,7 +106,7 @@ func TestOperatorMaximalMunch(t *testing.T) {
 // rules take one `subq_op`, and `@@` arrived as two `@` tokens.
 //
 // goopg's AST models operators as a closed OpCode enum with no pg_operator
-// lookup, so `@@`/`~~` are still rejected — but now by that enum, naming the
+// lookup, so `@@` is still rejected — but now by that enum, naming the
 // whole operator, which is what proves the scanner reached the right rule.
 // The remaining layer is the deferral ledger row for M0134-0179.
 func TestOperatorMaximalMunchParses(t *testing.T) {
@@ -114,7 +114,6 @@ func TestOperatorMaximalMunchParses(t *testing.T) {
 		{"SELECT 1 FROM t WHERE a @@ any ('{x,y}')", `unsupported operator "@@"`},
 		{"SELECT 1 FROM t WHERE a @@ all ('{x,y}')", `unsupported operator "@@"`},
 		{"SELECT 1 FROM t WHERE a @@ any (SELECT b FROM u)", `unsupported operator "@@"`},
-		{"SELECT 1 FROM t WHERE a ~~ any ('{x,y}')", `unsupported operator "~~"`},
 		{"SELECT a @@ b FROM t", `unsupported operator "@@"`},
 	} {
 		_, err := parser.Parse(tc.sql)
@@ -157,5 +156,20 @@ func TestOperatorTooLong(t *testing.T) {
 	}
 	if _, err := parser.Lex("a " + strings.Repeat("@", 63) + " b"); err != nil {
 		t.Fatalf("63-character operator: want ok, got %v", err)
+	}
+}
+
+// TestLikeOperatorSpelling: ~~ and its relatives are LIKE and ILIKE; postgres_fdw
+// sends them in this form.
+func TestLikeOperatorSpelling(t *testing.T) {
+	for op, want := range map[string]parser.OpCode{"~~": parser.OpLike, "!~~": parser.OpNotLike, "~~*": parser.OpILike, "!~~*": parser.OpNotILike} {
+		if got := parser.ParseBinaryOp(op); got != want {
+			t.Errorf("%s is %v, want %v", op, got, want)
+		}
+		for _, sql := range []string{"SELECT a " + op + " 'x%' FROM t", "SELECT a " + op + " any ('{x,y}') FROM t"} {
+			if _, err := parser.Parse(sql); err != nil {
+				t.Errorf("Parse(%q): %v", sql, err)
+			}
+		}
 	}
 }

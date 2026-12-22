@@ -26823,7 +26823,14 @@ type SearchPathCatalog struct {
 	// FdwSession is the session foreign-data wrappers plan for, an
 	// optimizer.FdwSession; nil when the caller has none.
 	FdwSession any
+	// ParamTyper is an optimizer.ParamTyper while the types of undeclared
+	// parameters are being found, else nil.
+	ParamTyper any
 }
+
+// ParameterTyper returns ParamTyper; the planner finds it by walking the
+// catalog wrappers.
+func (c *SearchPathCatalog) ParameterTyper() any { return c.ParamTyper }
 
 // ForeignDataSession returns FdwSession; the planner finds it by walking the
 // catalog wrappers.

@@ -15,16 +15,6 @@ type VirtualColumn struct {
 	Expr  Expr // in the table's coordinates
 }
 
-// HasVirtualColumns is TupleConstr.has_generated_virtual.
-func HasVirtualColumns(tbl *catalog.Table) bool {
-	for i := range tbl.Columns {
-		if isVirtual(&tbl.Columns[i]) {
-			return true
-		}
-	}
-	return false
-}
-
 func isVirtual(c *catalog.Column) bool {
 	return c.GeneratedVirtual && c.GeneratedExpr != "" && !c.Dropped
 }

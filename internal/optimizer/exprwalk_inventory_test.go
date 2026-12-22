@@ -357,6 +357,9 @@ var exprSwitchInventory = map[string]walkerRole{
 	// Partition exclusion: AND, OR, IN and comparisons of the key with a
 	// constant. Any other type excludes nothing.
 	"foreigntree.go:keyExcluded":                 nonRecursiveClassifier,
+	// The operand types of one node; the walk is resolveExpr's, and any other
+	// type leaves a parameter without a type.
+	"paramdeduce.go:deduceNode": nonRecursiveClassifier,
 	"patternsel.go:patternConstString":          nonRecursiveClassifier,
 	"pushdown.go:walkColumnRefsImpl":             walkerPending, // 18 of 32 arms
 	"selectivity.go:clauseSelectivity":           walkerPending, // 4 of 32 arms

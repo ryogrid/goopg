@@ -136,13 +136,13 @@ func ParseBinaryOp(s string) OpCode {
 		return OpAnd
 	case "OR":
 		return OpOr
-	case "LIKE":
+	case "LIKE", "~~":
 		return OpLike
-	case "NOT LIKE":
+	case "NOT LIKE", "!~~":
 		return OpNotLike
-	case "ILIKE":
+	case "ILIKE", "~~*":
 		return OpILike
-	case "NOT ILIKE":
+	case "NOT ILIKE", "!~~*":
 		return OpNotILike
 	case "~":
 		return OpRegexMatch

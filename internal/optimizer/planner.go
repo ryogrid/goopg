@@ -7617,6 +7617,7 @@ func userRoutineColumnSchema(cat catalog.Catalog, r *catalog.Routine, alias stri
 // are supported.
 func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext) (Node, rangeBinding, error) {
 	tf := rv.TableFunc
+	deduceFuncArgs(cat, tf, lateralCtx)
 	// ROWS FROM(func1, func2, ...) [WITH ORDINALITY]
 	if len(tf.RowsFuncs) > 0 {
 		return planRowsFrom(rv, cat, sourceIdx, lateralCtx)
@@ -11110,6 +11111,14 @@ func groupBySlotContested(e parser.Expr, agg *aggregateSurface) (int, bool) {
 }
 
 func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, error) {
+	n, err := resolveExprAfterAggregateNode(e, agg)
+	if err == nil && agg.input != nil {
+		deduceParams(agg.input.cat, e, n)
+	}
+	return n, err
+}
+
+func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, error) {
 	// GROUPING(...) resolves to the aggregate output column buildAggregateStage
 	// allocated for it: the bitmask depends only on which grouping set produced
 	// the row, never on data, so the executor fills the column per set and the
@@ -13127,6 +13136,10 @@ func planIsBareSeqScanTree(n Node) bool {
 // only the first. Declining here returns the caller to its non-index fallback,
 // which is the Seq Scan (or bitmap path) PG lands on.
 func planIndexScanFromWhere(where parser.Expr, ctx *resolveContext, cat catalog.Catalog, enforceInheritanceFanout bool) (Node, bool, error) {
+	if where != nil && paramTyper(cat) != nil {
+		// The shapes below resolve only the values of the condition.
+		_, _ = resolveExpr(where, ctx)
+	}
 	n, ok, err := planIndexScanFromWhereShape(where, ctx, cat, enforceInheritanceFanout)
 	if err != nil || !ok {
 		return n, ok, err
@@ -13379,7 +13392,7 @@ func trySAOPIndexScan(ix *parser.InExpr, tbl *catalog.Table, ctx *resolveContext
 		if err != nil {
 			return nil, false, nil
 		}
-		if !isSAOPProbeElement(rk) {
+		if _, isParam := rk.(*ParamRef); !isSAOPProbeElement(rk) || isParam && ix.Quantified && !ix.SplicedArray {
 			return nil, false, nil
 		}
 		if _, isStr := rk.(*StringConst); isStr {
@@ -20073,6 +20086,14 @@ func castTargetTakesStringLiteral(typeName string) bool {
 }
 
 func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
+	n, err := resolveExprNode(e, ctx)
+	if err == nil {
+		deduceParams(ctx.cat, e, n)
+	}
+	return n, err
+}
+
+func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	switch x := e.(type) {
 	case *parser.FieldSelect:
 		return resolveFieldSelect(x, ctx)

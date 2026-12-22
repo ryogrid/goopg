@@ -719,3 +719,12 @@ func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
 	}
 	return nil
 }
+
+// TypeOID is the OID of a goopg type, 0 when it is not certain which type the
+// name means.
+func (c *Catalog) TypeOID(t catalog.Type) uint32 { return c.typeByGoopgName(t) }
+
+// IsDomain reports whether oid is a domain, and its base type.
+func (c *Catalog) IsDomain(oid uint32) (base uint32, ok bool) {
+	return c.getBaseType(oid), c.typType(oid) == 'd'
+}

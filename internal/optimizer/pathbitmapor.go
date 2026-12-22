@@ -230,7 +230,14 @@ func orInequalitySAOP(cat catalog.Catalog, tbl *catalog.Table, colName string, c
 // another element type): the qual then stays a Filter, which evaluates it
 // correctly. Without this the probe encoded the whole `{7, 8, 9}` string as
 // one integer key and failed with 22P02 (M0148-0001c3a4 (i)).
-func saopElementsFor(col catalog.Column, list []Expr) ([]Expr, bool) {
+func saopElementsFor(col catalog.Column, in *InExpr) ([]Expr, bool) {
+	list := in.List
+	if in.Quantified && !in.SplicedArray && len(list) == 1 {
+		// `= ANY ($1)`: the parameter is the array, not an element.
+		if _, isParam := list[0].(*ParamRef); isParam {
+			return nil, false
+		}
+	}
 	return arrayLiteralElements(col.Type, list)
 }
 
@@ -450,7 +457,7 @@ func bitmapSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 			if !ok || cr.Index < 0 || cr.Index >= len(tbl.Columns) || tbl.Columns[cr.Index].Name != colName {
 				continue
 			}
-			list, listOK := saopElementsFor(tbl.Columns[cr.Index], in.List)
+			list, listOK := saopElementsFor(tbl.Columns[cr.Index], in)
 			if !listOK || len(list) == 0 {
 				continue
 			}

@@ -1051,10 +1051,13 @@ func (r *resolver) funcCall(schema, name string, args []Node, form CoercionForm)
 		}
 	}
 	cd, p := r.funcCandidate(schema, name, types)
-	if cd == nil || p.Kind != 'f' || p.RetSet {
+	if cd == nil || p.Kind != 'f' {
 		fail("function " + name)
 	}
 	ret := r.functionArguments(args, cd.args[:len(args)], p.RetType)
+	if p.RetSet { // after the arguments: they have given a parameter its type
+		fail("function " + name)
+	}
 	args, variadic := r.collectVariadic(args, cd, p)
 	return &FuncExpr{Base: Base{TypeOID: ret, TypeMod: -1}, Func: p.OID, Variadic: variadic, Format: form, Args: args}
 }
