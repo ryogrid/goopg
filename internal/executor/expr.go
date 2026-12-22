@@ -1227,6 +1227,10 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// — so if the two disagreed, the fallback would land in the branch it
 		// was diverted to avoid. M0127-PS6.2 sibling audit.
 		if isFloatResultType(x.ResultType) {
+			// The float operators are strict.
+			if left.IsNull() || right.IsNull() {
+				return NullDatum, nil
+			}
 			var lf, rf float64
 			if left.Kind == KindNumeric {
 				lf, _ = strconv.ParseFloat(left.Format(), 64)
