@@ -844,6 +844,7 @@ func (s SetOpClause) Pos() int { return s.pos }
 // SortBy is one entry in an ORDER BY list.
 type SortBy struct {
 	pos        int
+	usingPos   int
 	Expr       Expr
 	Desc       bool   // true for DESC, false for ASC (the default)
 	UsingOp    string // operator name from ORDER BY x USING op; "" if not used
@@ -851,6 +852,9 @@ type SortBy struct {
 }
 
 func (s SortBy) Pos() int { return s.pos }
+
+// UsingPos is the position of UsingOp.
+func (s SortBy) UsingPos() int { return s.usingPos }
 
 // CommonTableExpr is one `WITH cte_name [(col, ...)] AS (SELECT ...)`
 // entry. Stage A of M0016 restricts the body to a SelectStmt; the

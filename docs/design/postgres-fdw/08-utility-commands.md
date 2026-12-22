@@ -18,6 +18,12 @@
 reservoir sampling on top. `analyzeRelationWith` is split so that sample acquisition and column statistics are separate; the foreign path uses the second half.
 Bare `ANALYZE`/`VACUUM` and autovacuum skip foreign tables; they are analysed when named or as children.
 
+Status: done (`executor/foreign_analyze.go`, `postgresfdw/analyze.go`). A wrapper implements `FdwAnalyzeRoutine`; its acquisition function offers rows to a `SampleReservoir`,
+which never holds more than the wanted rows. For an inheritance tree or partitioned table with a foreign member goopg now does `acquire_inherited_sample_rows`: the result is stored
+with `stainherit` and shown by `pg_stats`, and is not used by the planner yet. Trees without a foreign member still get the summed sizes only, and children of a plain inheritance
+parent are analysed with it only in a tree with a foreign member. Differences: several tables are analysed in one transaction; `default_statistics_target` counts for foreign tables and their trees,
+and is still ignored for others; a column list is checked, but all columns are analysed.
+
 ## 3. TRUNCATE
 
 `postgresExecForeignTruncate` (:3005): foreign relations are grouped by server and sent as one statement each. PostgreSQL does that after truncating the local ones; goopg does it before, because an error could not always bring back a truncated local table; `truncatable` is honoured; `RESTART IDENTITY`, `CASCADE` passed on.
@@ -30,7 +36,9 @@ COPY FROM into a foreign table or a foreign partition uses the INSERT path with 
 
 `ImportForeignSchema` (`foreigncmds.c`) + `postgresImportForeignSchema` (:5466): two remote queries (schema exists, else HV00Q; then `pg_class`/`pg_attribute`), options
 `import_collate`, `import_generated`, `import_not_null` (on) and `import_default` (off); `LIMIT TO`/`EXCEPT`. Partitions are skipped unless named in `LIMIT TO`. The generated `CREATE FOREIGN TABLE` strings run through the normal
-parser and executor; errors get upstream's CONTEXT line.
+parser and executor; errors get upstream's CONTEXT line, and the internal query with the position in it.
+
+Status: done (`postgresfdw/import.go`, `FdwImportRoutine`). `CREATE FOREIGN TABLE` refuses types that do not exist, which `CREATE TABLE` in goopg still accepts.
 
 ## 6. Partitions and inheritance
 

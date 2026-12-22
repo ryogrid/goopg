@@ -30,11 +30,10 @@ type FdwModifyPlanRoutine interface {
 	// PlanForeignModify plans modifying the target row by row and may keep its
 	// result in t.FdwPrivate, which must not change afterwards.
 	PlanForeignModify(env *FdwEnv, t *ForeignTarget) error
-	// PlanDirectModify tries to turn scan, the planned scan of t's table, and
-	// the command into one remote statement. It returns the scan that runs it
-	// and says what it read in FdwExprs and FdwPrivate, or nil if the command
-	// has to be done row by row.
-	PlanDirectModify(env *FdwEnv, t *ForeignTarget, scan *ForeignScan) (*ForeignPlan, error)
+	// PlanDirectModify tries to turn d.Scan and the command into one remote
+	// statement. It returns FdwExprs and FdwPrivate for a scan that runs it, or
+	// nil if the command has to be done row by row.
+	PlanDirectModify(env *FdwEnv, t *ForeignTarget, d *ForeignDirect) (*ForeignPlan, error)
 }
 
 // ForeignTarget is the foreign table that an Insert, Update or Delete modifies:
@@ -87,6 +86,8 @@ type ForeignTarget struct {
 	OldRow int   // -1 without one
 	Extras []int // coordinates in the FROM list of the last columns of Child
 	Width  int   // of the FROM list
+	// returnedOrder has the FROM list's columns that RETURNING reads.
+	returnedOrder []int
 
 	// Direct says that Child, a ForeignScan, does the work on the server.
 	Direct     bool
@@ -371,6 +372,9 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 			continue
 		}
 		scan.target = true
+		// PostgreSQL joins the append of a tree's members. A join of one member
+		// that also changes it would show its rows to the joins of the others.
+		scan.joinsHere = t.Root != nil || !targetJoinsSafe(from, ctx)
 		scan.RowMark = LockStrengthForUpdate
 		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
 		scan.SkipPrivilegeCheck = t.Root != nil || !reads && ch.viewQual == nil
@@ -540,6 +544,7 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 		}
 	}
 	t.setReturned(ch.outExprs, ch.checkQual)
+	t.setReturnedOrder(ch.outExprs)
 	if t.Op == ForeignUpdate {
 		if err := t.setUpdatedColumns(); err != nil {
 			return nil, nil, err
@@ -605,17 +610,16 @@ func planForeignTargets(root Node, cat catalog.Catalog) error {
 			return
 		}
 		env := newFdwEnv(cat)
-		if scan := t.directScan(child); scan != nil {
-			fp, err := t.Routine.PlanDirectModify(env, t, scan)
+		if d := t.directScan(child); d != nil {
+			fp, err := t.Routine.PlanDirectModify(env, t, d)
 			if err != nil {
 				first = err
 				return
 			}
 			if fp != nil {
-				direct := *scan
-				direct.Operation = t.Op
+				direct := d.scan(t)
 				direct.FdwExprs, direct.FdwPrivate = fp.FdwExprs, fp.FdwPrivate
-				*child, t.Direct = &direct, true
+				*child, t.Direct = direct, true
 				return
 			}
 		}
@@ -625,9 +629,9 @@ func planForeignTargets(root Node, cat catalog.Catalog) error {
 }
 
 // directScan holds the conditions of make_modifytable, and of the wrapper that
-// nothing is left to do above the scan: it returns the scan if the command could
-// be done on the server alone.
-func (t *ForeignTarget) directScan(child *Node) *ForeignScan {
+// nothing is left to do above the scan: it returns what the wrapper needs if the
+// command could be done on the server alone.
+func (t *ForeignTarget) directScan(child *Node) *ForeignDirect {
 	if child == nil || t.CheckOptions || t.Captured || HasRowTrigger(t.Table, catalog.TriggerBefore, t.Op.event()) || HasRowTrigger(t.Table, catalog.TriggerAfter, t.Op.event()) {
 		return nil
 	}
@@ -646,10 +650,16 @@ func (t *ForeignTarget) directScan(child *Node) *ForeignScan {
 		n = f.Child
 	}
 	scan, ok := n.(*ForeignScan)
-	if !ok || !scan.target || !scan.Planned {
+	if !ok || !scan.Planned || scan.limited {
 		return nil
 	}
-	return scan
+	if scan.Rels != nil {
+		return t.directJoin(p, scan)
+	}
+	if !scan.target {
+		return nil
+	}
+	return &ForeignDirect{Scan: scan, Values: t.Values}
 }
 
 // hasForeignTarget reports whether n modifies a foreign table.

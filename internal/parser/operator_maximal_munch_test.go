@@ -105,30 +105,29 @@ func TestOperatorMaximalMunch(t *testing.T) {
 // `a @@ any ('{wr,qh}')`, which was a SYNTAX error at "any" — the quantifier
 // rules take one `subq_op`, and `@@` arrived as two `@` tokens.
 //
-// goopg's AST models operators as a closed OpCode enum with no pg_operator
-// lookup, so `@@` is still rejected — but now by that enum, naming the
-// whole operator, which is what proves the scanner reached the right rule.
-// The remaining layer is the deferral ledger row for M0134-0179.
+// An operator without an OpCode parses to a call by name, which the planner
+// looks up in pg_operator. The name proves that the scanner kept the operator
+// in one piece.
 func TestOperatorMaximalMunchParses(t *testing.T) {
-	for _, tc := range []struct{ sql, wantErr string }{
-		{"SELECT 1 FROM t WHERE a @@ any ('{x,y}')", `unsupported operator "@@"`},
-		{"SELECT 1 FROM t WHERE a @@ all ('{x,y}')", `unsupported operator "@@"`},
-		{"SELECT 1 FROM t WHERE a @@ any (SELECT b FROM u)", `unsupported operator "@@"`},
-		{"SELECT a @@ b FROM t", `unsupported operator "@@"`},
+	for _, tc := range []struct{ sql, op, quantifier string }{
+		{"SELECT a @@ any ('{x,y}')", "@@", "ANY"},
+		{"SELECT a @@ all ('{x,y}')", "@@", "ALL"},
+		{"SELECT a @@ b", "@@", ""},
+		{"SELECT a *<> b", "*<>", ""},
 	} {
-		_, err := parser.Parse(tc.sql)
-		if err == nil {
-			t.Errorf("Parse(%q): want %s, got nil", tc.sql, tc.wantErr)
+		stmts, err := parser.Parse(tc.sql)
+		if err != nil {
+			t.Errorf("Parse(%q): %v", tc.sql, err)
 			continue
 		}
-		if !strings.Contains(err.Error(), tc.wantErr) {
-			t.Errorf("Parse(%q) = %v, want %s", tc.sql, err, tc.wantErr)
+		c, ok := stmts[0].(*parser.SelectStmt).Targets[0].Expr.(*parser.FuncCall)
+		if !ok || c.Operator == nil || c.Operator.Name != tc.op || c.Operator.Quantifier != tc.quantifier {
+			t.Errorf("Parse(%q) = %+v, want the operator %s %s", tc.sql, c, tc.op, tc.quantifier)
 		}
-		// The regression this guards: a "syntax error" here means the run
-		// split again and the quantifier rule never matched.
-		if strings.Contains(err.Error(), "syntax error") {
-			t.Errorf("Parse(%q) = %v; operator run split again", tc.sql, err)
-		}
+	}
+	// A subquery on the right is not supported for these.
+	if _, err := parser.Parse("SELECT 1 FROM t WHERE a @@ any (SELECT b FROM u)"); err == nil || !strings.Contains(err.Error(), `unsupported operator "@@"`) {
+		t.Errorf("@@ ANY (SELECT ...): %v", err)
 	}
 }
 

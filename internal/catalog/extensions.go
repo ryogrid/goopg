@@ -335,7 +335,8 @@ func (c *InMemory) isUserAggregateLocked(oid uint32) bool {
 }
 
 // extensionDependRowsLocked is what CREATE EXTENSION puts into pg_depend: the
-// extension's schema and prerequisites, and its members. Caller holds c.mu.
+// extension's schema and prerequisites, and its members. The members that
+// initdb gave to plpgsql are listed elsewhere. Caller holds c.mu.
 func (c *InMemory) extensionDependRowsLocked(dbOid uint32) [][]string {
 	var out [][]string
 	add := func(obj, ref ObjectAddress, deptype string) {
@@ -344,9 +345,6 @@ func (c *InMemory) extensionDependRowsLocked(dbOid uint32) [][]string {
 	}
 	db := c.databaseNameLocked(dbOid)
 	for _, e := range c.listExtensionsLocked(db) {
-		if e.OID < FirstUserOID {
-			continue
-		}
 		self := ObjectAddress{classPgExtension, e.OID}
 		// The schema public is the one bootstrap object that is not pinned.
 		if e.NamespaceOID >= firstUnpinnedObjectID || e.NamespaceOID == publicNamespaceOID {

@@ -215,6 +215,9 @@ func applyDemotion(item *parser.FromExpr, upperNN, upperFN, upperFNCols map[stri
 	// RIGHT(A,B) → LEFT(B,A) by swapping Base↔Right.
 	if len(item.Joins) > 0 {
 		first := &item.Joins[0]
+		if hasForeignTable(tableMap) {
+			defer keepWrittenSides(item, first.Right)()
+		}
 		if first.Type == parser.JoinRight {
 			item.Base, first.Right = first.Right, item.Base
 			first.Type = parser.JoinLeft
@@ -469,11 +472,10 @@ func collectNonNullableWalk(e parser.Expr, topLevel bool, tableMap map[string]*c
 
 	switch x := e.(type) {
 	case *parser.BinaryOp:
-		if isStrictOp(x.Op, x.Left, x.Right, tableMap, cat) {
-			for _, name := range collectColumnRefTableNames(x.Left, tableMap, cat) {
-				result[name] = true
-			}
-			for _, name := range collectColumnRefTableNames(x.Right, tableMap, cat) {
+		// Only the operands' own strict parts count: `coalesce(d.x, 3) = e.y`
+		// says nothing about d.
+		for _, ref := range strictOperandRefs(x, tableMap, cat) {
+			for _, name := range collectColumnRefTableNames(ref, tableMap, cat) {
 				result[name] = true
 			}
 		}
@@ -569,6 +571,10 @@ func isStrictOp(op parser.OpCode, left, right parser.Expr, tableMap map[string]*
 	// Fast path: comparison operators are always strict.
 	if isStrictCompareOp(op) {
 		return true
+	}
+	switch op {
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
+		return true // so are PG's arithmetic operators, whatever the types
 	}
 
 	// For non-comparison operators, try to resolve operand types and check

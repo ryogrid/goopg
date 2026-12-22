@@ -74,8 +74,19 @@ type FdwRelContext struct {
 	// Private is fdw_private of the relation.
 	Private any
 
+	// Join is set for a join and Upper for a grouping; then Scan describes the
+	// output, and Restrict, Pages and Tuples are not used.
+	Join  *FdwJoin
+	Upper *FdwUpper
+
 	search   *searchCtx // nil outside a join search
 	wholeRow bool       // a copy of the row is needed: a row mark, an old row
+	// columns are the coordinates of the output columns of a join.
+	columns []int
+	// joinNumber is the position of the join, if there is no search.
+	joinNumber int
+	// tookPushed says that the join has the delayed conditions of WHERE.
+	tookPushed bool
 }
 
 // ForeignPlan is what GetForeignPlan decides about a ForeignScan.
@@ -176,8 +187,15 @@ func (c *FdwRelContext) NewPath(rows, startup, total float64, pathkeys []PathKey
 }
 
 // Selectivity is clauselist_selectivity for conjuncts in the relation's
-// coordinates.
+// coordinates, or for a join in those of the join search.
 func (c *FdwRelContext) Selectivity(clauses []Expr) float64 {
+	if c.Join != nil {
+		moved, err := c.allToOutput(clauses)
+		if err != nil {
+			return 1
+		}
+		clauses = moved
+	}
 	return clauseSelectivity(combineAnd(clauses), c.Scan)
 }
 
@@ -213,15 +231,23 @@ func AddColumns(exprs []Expr, columns []bool) {
 	}
 }
 
-// NeededWidth is the width of the needed columns.
+// NeededWidth is the width of the needed columns (set_rel_width).
 func (c *FdwRelContext) NeededWidth() int {
-	var cols Schema
+	width := 0
 	for i, n := range c.Needed {
-		if n {
-			cols = append(cols, c.Scan.schema[i])
+		if !n {
+			continue
 		}
+		w := 0
+		if st := c.Scan.Table.Stats; st != nil && i < len(st.Columns) {
+			w = int(st.Columns[i].AvgWidth + 0.5) // get_attavgwidth
+		}
+		if w <= 0 {
+			w = typeWidth(c.Scan.schema[i].Type)
+		}
+		width += w
 	}
-	return tupleWidth(cols)
+	return max(width, 1)
 }
 
 // foreignRelStats is what get_relation_info leaves in rel->pages and

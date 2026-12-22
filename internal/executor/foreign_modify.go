@@ -571,11 +571,13 @@ func (o *foreignChangeOp) runDirect() error {
 		if err != nil {
 			return err
 		}
+		// A join has the other tables' columns after the row and its ctid.
 		row := slotRow(slot)
+		n := len(o.target.Table.Columns) + 1
 		if err := computeVirtual(o.ctx, o.target.Virtual, row); err != nil {
 			return err
 		}
-		if err := o.project(row, nil); err != nil {
+		if err := o.project(row[:n:n], row[n:]); err != nil {
 			return err
 		}
 	}

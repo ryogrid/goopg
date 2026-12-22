@@ -460,6 +460,9 @@ func pullupSafeTargetCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 		fc.Star || fc.Distinct || len(fc.OrderBy) > 0 {
 		return false
 	}
+	if fc.Operator != nil {
+		return !userOperatorVolatile(fc, cat)
+	}
 	if isAggregateFuncName(fc) || isUserAggregateFunc(fc, cat) {
 		return false
 	}

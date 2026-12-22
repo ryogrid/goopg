@@ -13,7 +13,6 @@ const fdwGeneratedFile = "testdata/postgres_fdw_generated.txt"
 
 // fdwGeneratedDiffers is like fdwScanDiffers. What the server stores is the same.
 var fdwGeneratedDiffers = differs(map[string][]string{
-	"aggregates are not pushed down":      {`SELECT count(v), max(w) FROM t`, `SELECT v, count(*) FROM t GROUP BY v ORDER BY v`},
 	"a hash join instead of a merge join": {`SELECT x.v, y.w FROM t x JOIN t y ON x.w = y.w + 1 ORDER BY x.w`},
 })
 

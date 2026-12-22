@@ -283,8 +283,9 @@ func (c *FdwRelContext) MergeKeys() []PathKey {
 			continue
 		}
 		key := ri.leftKey
-		if ri.leftRelids != c.Rel.Relids {
-			if key = ri.rightKey; ri.rightRelids != c.Rel.Relids {
+		if !relsSubset(ri.leftRelids, c.Rel.Relids) || relsOverlap(ri.rightRelids, c.Rel.Relids) {
+			key = ri.rightKey
+			if !relsSubset(ri.rightRelids, c.Rel.Relids) || relsOverlap(ri.leftRelids, c.Rel.Relids) {
 				continue
 			}
 		}

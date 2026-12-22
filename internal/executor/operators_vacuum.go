@@ -248,13 +248,8 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			continue
 		}
 		if tbl.ForeignServerName != "" {
-			o.ctx.AddWarning(fmt.Sprintf("skipping \"%s\" --- cannot vacuum non-tables or special system tables", tbl.Name))
+			o.ctx.AddWarningFields("01000", fmt.Sprintf("skipping \"%s\" --- cannot vacuum non-tables or special system tables", tbl.Name), "", "", "")
 			continue
-		}
-		if vs.Analyze {
-			if err := checkForeignAnalyze(o.ctx, tbl); err != nil {
-				return nil, err
-			}
 		}
 		// A TEMPORARY relation is private to its owning backend, so reclamation
 		// uses the session-local horizon (PG's GlobalVisTempRels) — a concurrent
@@ -377,8 +372,8 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// to stop at reltuples/relpages, leaving pg_stats empty after
 		// regress test_setup.sql's VACUUM ANALYZE. M0146-0009j.
 		if vs.Analyze && vacuumed {
-			if err := analyzeTableStats(o.ctx, tbl); err != nil {
-				return nil, &ExecError{Code: "XX000", Pos: vs.Pos(), Message: err.Error()}
+			if err := analyzeRel(o.ctx, tbl, vs.Verbose); err != nil {
+				return nil, analyzeError(err, vs.Pos())
 			}
 		}
 	}
@@ -391,13 +386,18 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 	// though the per-relation SKIP_LOCKED pass above skipped it. Plain VACUUM
 	// (no ANALYZE) does no such scan and never blocks. M0118-0008.
 	if vs.Analyze {
+		var local []*catalog.Table
 		for _, parent := range parents {
-			if err := checkForeignAnalyze(o.ctx, parent); err != nil {
-				return nil, err
+			if treeHasForeignMember(o.ctx, parent) {
+				if err := analyzeRel(o.ctx, parent, vs.Verbose); err != nil {
+					return nil, analyzeError(err, vs.Pos())
+				}
+				continue
 			}
 			analyzeInheritanceWait(o.ctx, parent)
+			local = append(local, parent)
 		}
-		rollupPartitionedParentStats(o.ctx, parents)
+		rollupPartitionedParentStats(o.ctx, local)
 	}
 
 	// Advance pg_database.datfrozenxid on disk to the freshly recomputed

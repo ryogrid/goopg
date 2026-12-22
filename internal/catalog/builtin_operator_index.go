@@ -43,14 +43,14 @@ func BuiltinOperatorEntryByOID(oid uint32) (OperatorEntry, bool) {
 	return e, ok
 }
 
-// UserOperatorsByName returns the defined (non-shell) user operators spelled
-// name, in OID order.
-func (c *InMemory) UserOperatorsByName(name string) []*UserOperator {
+// UserOperatorsByName returns the defined (non-shell) user operators of a
+// database spelled name, in OID order.
+func (c *InMemory) UserOperatorsByName(name string, dbOid ...uint32) []*UserOperator {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	var out []*UserOperator
 	for _, op := range c.userOperators {
-		if op.FuncOID != 0 && op.Name == name {
+		if op.FuncOID != 0 && op.Name == name && op.DBOid == schemaDBOid(dbOid) {
 			out = append(out, op)
 		}
 	}

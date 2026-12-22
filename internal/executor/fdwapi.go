@@ -27,7 +27,7 @@ type FdwExecRoutine interface {
 // ForeignScanState is a running foreign scan.
 type ForeignScanState interface {
 	// Next is IterateForeignScan: the next row, or EOF. The row has a value for
-	// each column of the table, NULL where ForeignScan.Needed is false, and
+	// each column of the table (ForeignScan.Table), NULL where ForeignScan.Needed is false, and
 	// belongs to the caller. tid matters only if ForeignScan.NeedCtid is set.
 	// Values that FdwExprs supplies are to be read at the first Next after
 	// Begin or ReScan (EvalForeignExprs). ctx.Ctx can be another one at every
@@ -45,6 +45,28 @@ type ForeignScanState interface {
 type ForeignExplain struct {
 	Verbose bool
 	props   []explainProperty
+	names   *explainNames
+}
+
+// RelationName is how a list of the relations of a foreign join names rel.
+func (es *ForeignExplain) RelationName(rel *optimizer.ForeignScan) string {
+	name := foreignRelationName(rel, es.Verbose)
+	ref := es.names.disambiguatedName(rel)
+	if ref == "" {
+		ref, _ = explainRelBaseName(rel)
+	}
+	if ref != rel.Table.Name {
+		name += " " + pgQuoteIdent(ref)
+	}
+	return name
+}
+
+func foreignRelationName(rel *optimizer.ForeignScan, verbose bool) string {
+	name := explainRelName(rel.Table, verbose)
+	if verbose {
+		name = schemaQualify(name)
+	}
+	return name
 }
 
 type explainProperty struct {
@@ -63,12 +85,12 @@ func (es *ForeignExplain) Integer(label string, value int64) {
 }
 
 // foreignExplainProperties is show_foreignscan_info.
-func foreignExplainProperties(scan *optimizer.ForeignScan, verbose bool) []explainProperty {
+func foreignExplainProperties(scan *optimizer.ForeignScan, verbose bool, nm *explainNames) []explainProperty {
 	r, ok := scan.Routine.(FdwExecRoutine)
 	if !ok || !scan.Planned {
 		return nil
 	}
-	es := &ForeignExplain{Verbose: verbose}
+	es := &ForeignExplain{Verbose: verbose, names: nm}
 	if err := r.ExplainForeignScan(scan, es); err != nil {
 		es.Text("Error", err.Error())
 	}
@@ -123,11 +145,11 @@ func foreignModifyProperties(t *optimizer.ForeignTarget, verbose bool) []explain
 
 // foreignScanLabel is the first line of a foreign scan.
 func foreignScanLabel(p *optimizer.ForeignScan, verbose bool, nm *explainNames) string {
-	rel := explainRelName(p.Table, verbose)
-	if verbose {
-		rel = schemaQualify(rel)
+	if p.Rels != nil {
+		return foreignScanName(p)
 	}
 	node := foreignScanName(p) + " on "
+	rel := foreignRelationName(p, verbose)
 	if dname := nm.disambiguatedName(p); dname != "" {
 		return node + scanTargetRef(rel, dname)
 	}
@@ -148,10 +170,10 @@ func foreignScanName(p *optimizer.ForeignScan) string {
 	return "Foreign Scan"
 }
 
-func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]Row) {
+func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]Row, nm *explainNames) {
 	var props []explainProperty
 	if scan, ok := n.(*optimizer.ForeignScan); ok {
-		props = foreignExplainProperties(scan, verbose)
+		props = foreignExplainProperties(scan, verbose, nm)
 	} else if t := foreignTargetOf(n); t != nil {
 		props = foreignModifyProperties(t, verbose)
 	} else if t, op := modifyTreeOf(n); t != nil {
@@ -166,7 +188,7 @@ func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			}
 			*rows = append(*rows, Row{NewStringDatum(line + op + " on " + rel + " " + sqlkeywords.QuoteIdentifier(m.Alias))})
 			if m.Node != nil {
-				foreignExplainLines(m.Node, indent+"  ", verbose, rows)
+				foreignExplainLines(m.Node, indent+"  ", verbose, rows, nm)
 			}
 		}
 	}
@@ -181,7 +203,7 @@ func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]
 
 // foreignExplainObject adds a foreign scan's properties to a node of the other
 // formats.
-func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any) {
+func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any, nm *explainNames) {
 	scan, ok := n.(*optimizer.ForeignScan)
 	if !ok {
 		if t := foreignTargetOf(n); t != nil {
@@ -196,7 +218,7 @@ func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any) {
 					o["Schema"], _, _ = strings.Cut(schemaQualify(m.Table.QualifiedName()), ".")
 				}
 				if m.Node != nil {
-					foreignExplainObject(m.Node, verbose, o)
+					foreignExplainObject(m.Node, verbose, o, nm)
 				}
 				targets = append(targets, o)
 			}
@@ -207,15 +229,17 @@ func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any) {
 	obj["Node Type"] = "Foreign Scan"
 	obj["Operation"] = map[optimizer.ForeignOp]string{optimizer.ForeignSelect: "Select",
 		optimizer.ForeignUpdate: "Update", optimizer.ForeignDelete: "Delete"}[scan.Operation]
-	obj["Relation Name"] = scan.Table.Name
-	if verbose {
-		obj["Schema"], _, _ = strings.Cut(schemaQualify(scan.Table.QualifiedName()), ".")
+	if scan.Rels == nil {
+		obj["Relation Name"] = scan.Table.Name
+		if verbose {
+			obj["Schema"], _, _ = strings.Cut(schemaQualify(scan.Table.QualifiedName()), ".")
+		}
+		obj["Alias"] = scan.Table.Name
+		if scan.Alias != "" {
+			obj["Alias"] = scan.Alias
+		}
 	}
-	obj["Alias"] = scan.Table.Name
-	if scan.Alias != "" {
-		obj["Alias"] = scan.Alias
-	}
-	for _, p := range foreignExplainProperties(scan, verbose) {
+	for _, p := range foreignExplainProperties(scan, verbose, nm) {
 		obj[p.label] = p.value
 	}
 }
@@ -289,12 +313,16 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 	if !ok {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("foreign-data wrapper of \"%s\" cannot scan", tbl.Name)}
 	}
-	if !o.plan.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
-		return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for foreign table %s", tbl.Name)}
+	for _, rel := range o.plan.BaseRels() {
+		if !rel.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, rel.Table, "SELECT", selectPrivilegeCheckRole(ctx, rel.PrivilegeCheckRoleSet, rel.PrivilegeCheckRole)) {
+			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for foreign table %s", rel.Table.Name)}
+		}
 	}
 	o.ctx = ctx
-	if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
-		return err
+	for _, rel := range o.plan.BaseRels() {
+		if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(rel.Table)); err != nil {
+			return err
+		}
 	}
 	o.vanished = false
 	if o.plan.SkipIfVanished {
@@ -404,3 +432,24 @@ func foreignFilterIsTrue(f *optimizer.Filter) bool {
 	b, ok := f.Predicate.(*optimizer.BooleanConst)
 	return ok && b.Value
 }
+
+// foreignJoinRels are the relations of a foreign join.
+func foreignJoinRels(p *optimizer.ForeignScan) []optimizer.Node {
+	out := make([]optimizer.Node, len(p.Rels))
+	for i, r := range p.Rels {
+		out[i] = r
+	}
+	return out
+}
+
+// nameChildren is planChildren for finding the relations below a node.
+func nameChildren(n optimizer.Node) []optimizer.Node {
+	if fs, ok := n.(*optimizer.ForeignScan); ok {
+		return foreignJoinRels(fs)
+	}
+	return planChildren(n)
+}
+
+// NullExtendedDatum is the NULL for a column of a row that an outer join did
+// not find.
+func NullExtendedDatum() Datum { return nullExtendedDatum }

@@ -4244,15 +4244,10 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 				if err != nil {
 					return nil, false, err
 				}
-			} else if row.AttHasMissing && !row.AttIsDropped {
-				// attmissingval lies past the fixed part. P0-E32.
-				cols := executor.PGAttributeColumnsPG18()
-				decoded := make(executor.Row, len(cols))
-				natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
-				if err := executor.DecodeRowIntoMctxPGTuple(decoded, cols, ht.Data, ht.Bitmap, natts, nil); err != nil {
-					slog.Warn("cannot read attmissingval; rows older than the column read NULL", "relation", row.AttRelID, "column", row.AttName, "err", err)
-				} else if mv := decoded[len(cols)-1]; !mv.IsNull() {
-					row.MissingVal = strings.Clone(mv.StringValue())
+			} else if !row.AttIsDropped && row.AttRelID >= catalog.FirstUserOID && hasAttributeTail(ht) {
+				if err := readAttributeTail(&row, ht); err != nil {
+					slog.Warn("cannot read the nullable columns of pg_attribute; the column loses its options and rows older than it read NULL",
+						"relation", row.AttRelID, "column", row.AttName, "err", err)
 				}
 			}
 			return row, committedOnly, nil
@@ -4297,6 +4292,10 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 				GeneratedVirtual: ar.AttGenerated == 'v',
 				// The domain, whose constraints INSERT and UPDATE check. P0-E25.
 				DeclaredTypeName: declared,
+				Collation:        columnCollation(cat, ar),
+				StatTarget:       ar.StatTarget,
+				Options:          optionsFromLiteral(ar.Options),
+				FDWOptions:       optionsFromLiteral(ar.FDWOptions),
 			}
 			if ar.MissingVal != "" {
 				if mv, ok := executor.MissingValueFromCatalog([]byte(ar.MissingVal), colType); ok {
@@ -5188,6 +5187,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 	type statKey struct {
 		relid  uint32
 		attnum int16
+		inh    bool
 	}
 	statMap := make(map[statKey]catalog.PGStatisticRow)
 
@@ -5213,7 +5213,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 				continue
 			}
 			if row.StaRelid >= catalog.FirstUserOID && row.StaAttNum > 0 {
-				statMap[statKey{relid: row.StaRelid, attnum: row.StaAttNum}] = row
+				statMap[statKey{relid: row.StaRelid, attnum: row.StaAttNum, inh: row.StaInherit}] = row
 			}
 		}
 	}
@@ -5281,6 +5281,8 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		sort.Slice(rows, func(i, j int) bool { return rows[i].StaAttNum < rows[j].StaAttNum })
 
 		colStats := make([]catalog.ColumnStats, len(tbl.Columns))
+		var inhStats []catalog.ColumnStats
+		own := false
 		for _, sr := range rows {
 			idx := int(sr.StaAttNum) - 1
 			if idx < 0 || idx >= len(colStats) {
@@ -5319,7 +5321,17 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if len(sr.HistBounds) > 0 {
 				cs.Histogram = append([]string(nil), sr.HistBounds...)
 			}
-			colStats[idx] = cs
+			if sr.StaInherit {
+				if inhStats == nil {
+					inhStats = make([]catalog.ColumnStats, len(tbl.Columns))
+				}
+				inhStats[idx] = cs
+				continue
+			}
+			colStats[idx], own = cs, true
+		}
+		if !own {
+			colStats = nil // only the size, or the statistics of the tree
 		}
 		// Analyzed is true regardless of whether a sidecar size row exists:
 		// the presence of pg_statistic rows proves an ANALYZE ran. A heap
@@ -5328,7 +5340,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		// (ledger row pq-P6). Without Analyzed the planner's relation-size
 		// fallback would read an analyzed-then-restarted relation as "never
 		// analyzed" and apply upstream's 10-page floor to it. M0125-0003.
-		stats := &catalog.TableStats{Columns: colStats, Analyzed: true}
+		stats := &catalog.TableStats{Columns: colStats, InhColumns: inhStats, Analyzed: true}
 		if sz, ok := sizeMap[relid]; ok {
 			if sz.rowCount < 0 {
 				// pg_class's reltuples=-1 sentinel persisted by TRUNCATE

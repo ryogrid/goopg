@@ -128,14 +128,8 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 			}
 			continue
 		}
-		if err := checkForeignAnalyze(o.ctx, tbl); err != nil {
-			return nil, err
-		}
-		if skipForeignAnalyze(o.ctx, tbl) {
-			continue
-		}
-		if err := analyzeTableStats(o.ctx, tbl); err != nil {
-			return nil, &ExecError{Code: "XX000", Pos: o.stmt.Pos(), Message: err.Error()}
+		if err := analyzeRel(o.ctx, tbl, o.stmt.Verbose); err != nil {
+			return nil, analyzeError(err, o.stmt.Pos())
 		}
 	}
 	// Inheritance-tree statistics for partitioned parents read every leaf
@@ -143,9 +137,6 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 	// this scan), so ANALYZE of a partitioned table waits on a child held in a
 	// conflicting mode by another session. M0118-0008.
 	for _, parent := range parents {
-		if err := checkForeignAnalyze(o.ctx, parent); err != nil {
-			return nil, err
-		}
 		analyzeInheritanceWait(o.ctx, parent)
 	}
 
@@ -163,6 +154,9 @@ func analyzeTableStats(ctx *Context, tbl *catalog.Table) error {
 	stats, err := analyzeRelationCtx(ctx, tbl)
 	if err != nil {
 		return err
+	}
+	if tbl.Stats != nil {
+		stats.InhColumns = tbl.Stats.InhColumns
 	}
 	ctx.Catalog.SetTableStats(tbl, stats)
 	// do_analyze_rel counts the visibility map (visibilitymap_count) and
@@ -298,7 +292,11 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 		if im == nil {
 			return
 		}
-		parents = append(parents, tbl)
+		// A tree with a foreign member is a target like any other, since its
+		// statistics are taken from a sample of the tree.
+		if !treeHasForeignMember(o.ctx, tbl) {
+			parents = append(parents, tbl)
+		}
 		for _, child := range im.PartitionChildren(tbl.OID, nsOid) {
 			add(child, false)
 		}
@@ -308,10 +306,20 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 			return
 		}
 		if tbl.PartitionMethod != "" && im != nil {
+			if treeHasForeignMember(o.ctx, tbl) {
+				out = append(out, vacuumTarget{tbl: tbl, explicit: explicit})
+			}
 			expandChildren(tbl)
 			return
 		}
 		out = append(out, vacuumTarget{tbl: tbl, explicit: explicit})
+		// PostgreSQL also takes the inheritance children of a table that is
+		// named. Here that is so only for trees with a foreign member.
+		if explicit && im != nil && treeHasForeignMember(o.ctx, tbl) {
+			for _, child := range relationTree(o.ctx, tbl)[1:] {
+				out = append(out, vacuumTarget{tbl: child})
+			}
+		}
 	}
 	if len(o.stmt.Targets) == 0 {
 		// Bare ANALYZE: every relation in the CURRENT database, mirroring
@@ -337,7 +345,7 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 				if tbl.ForeignServerName != "" || !maintenancePermitted(o.ctx, tbl) {
 					continue
 				}
-				if tbl.PartitionMethod != "" {
+				if tbl.PartitionMethod != "" && !treeHasForeignMember(o.ctx, tbl) {
 					parents = append(parents, tbl)
 					continue
 				}
@@ -442,7 +450,7 @@ func persistStatsToPGStatistic(ctx *Context, tbl *catalog.Table, stats *catalog.
 			// (examine_attribute returns NULL upstream); write no row.
 			continue
 		}
-		if err := writeColumnStatRow(ctx, statRel, cols, tbl, col, cs); err != nil && firstErr == nil {
+		if err := writeColumnStatRow(ctx, statRel, cols, tbl, col, cs, false); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -456,16 +464,33 @@ func persistStatsToPGStatistic(ctx *Context, tbl *catalog.Table, stats *catalog.
 // step of persistStatsToPGStatistic, shared with pg_restore_attribute_stats
 // so an imported column is persisted by ANALYZE's own writer (M0146-0215).
 // An oversized row is truncated to fit, as there (B-02).
-func writeColumnStatRow(ctx *Context, statRel storage.RelFileNode, cols []catalog.Column, tbl *catalog.Table, col catalog.Column, cs catalog.ColumnStats) error {
+func writeColumnStatRow(ctx *Context, statRel storage.RelFileNode, cols []catalog.Column, tbl *catalog.Table, col catalog.Column, cs catalog.ColumnStats, inh bool) error {
 	attNum := int16(col.Ordinal + 1)
 	row := buildUserPGStatisticRowTyped(tbl.OID, attNum, col.Type, cs)
 	if n, serr := pgStatisticRowTupleLen(cols, row); serr == nil && n > storage.MaxHeapTupleSize {
 		row, _ = truncateColumnStatsToFitTyped(tbl.OID, attNum, col.Type, cols, cs)
 	}
+	row[2] = NewBoolDatum(inh) // stainherit
 	if _, err := writeHeapRowCanonical(ctx, statRel, cols, row); err != nil {
 		return fmt.Errorf("pg_statistic col %q: %w", col.Name, err)
 	}
 	return nil
+}
+
+// persistInhStats writes the pg_statistic rows of a table's inheritance tree.
+func persistInhStats(ctx *Context, tbl *catalog.Table, stats *catalog.TableStats) error {
+	statRel := storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: catalog.StatisticRelationId, Fork: storage.MainFork}
+	var first error
+	for i, cs := range stats.InhColumns {
+		col := tbl.Columns[i]
+		if col.Dropped || col.StatTarget != nil && *col.StatTarget == 0 {
+			continue
+		}
+		if err := writeColumnStatRow(ctx, statRel, pgStatisticColumnsPG18(), tbl, col, cs, true); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // persistColumnStats writes one column's pg_statistic row to the connection's
@@ -479,7 +504,7 @@ func persistColumnStats(ctx *Context, tbl *catalog.Table, col catalog.Column, cs
 		RelOid: catalog.StatisticRelationId,
 		Fork:   storage.MainFork,
 	}
-	return writeColumnStatRow(ctx, statRel, pgStatisticColumnsPG18(), tbl, col, cs)
+	return writeColumnStatRow(ctx, statRel, pgStatisticColumnsPG18(), tbl, col, cs, false)
 }
 
 // pgStatisticMaxBoundBytes caps one histogram/MCV bound's width in the B-02
@@ -894,6 +919,43 @@ func analyzeRelation(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catal
 // session context is available (falls back to ISO/MDY, matching
 // Datum.Format()'s pre-existing hardcoded default).
 func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table, target int, rng *rand.Rand, mxs *multixact.Store, dsCtx *Context) (*catalog.TableStats, error) {
+	sample, err := acquireSampleRows(pool, mgr, cat, tbl, target*upstreamSampleMultiplier, rng, mxs, dsCtx)
+	if err != nil {
+		return nil, err
+	}
+	stats := &catalog.TableStats{
+		RowCount: sample.totalRows,
+		Pages:    sample.pages,
+		AvgWidth: sample.avgWidth,
+		// This IS the analyze cycle, so the counters are measured — including
+		// a measured zero for an empty relation. See TableStats.Analyzed for
+		// why that distinction is recorded explicitly instead of inferred from
+		// RowCount. M0125-0003.
+		Analyzed: true,
+	}
+	stats.Columns = computeSampleStats(tbl, sample.rows, target, stats.RowCount, false, dsCtx)
+	// B-05a: extended statistics (pg_statistic_ext_data _data write path).
+	// The test-only analyzeRelation wrapper passes a nil dsCtx and skips the
+	// write (its contexts have no Pool). Best-effort: a _data write failure must
+	// never fail ANALYZE itself, matching persistStatsToPGStatistic's
+	// non-fatal contract at the analyzeOp.Next call site.
+	if dsCtx != nil {
+		_ = buildAndStoreExtStatistics(dsCtx, tbl, target, sample.rows, stats.RowCount)
+	}
+	return stats, nil
+}
+
+// relationSample is what an acquisition function of ANALYZE returns.
+type relationSample struct {
+	rows      []Row
+	totalRows int64 // estimated number of live rows
+	pages     int
+	avgWidth  float64
+}
+
+// acquireSampleRows is acquire_sample_rows: at most sampleCap rows of a
+// relation with local storage, in physical order.
+func acquireSampleRows(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table, sampleCap int, rng *rand.Rand, mxs *multixact.Store, dsCtx *Context) (*relationSample, error) {
 	rel := cat.RelFileNode(tbl)
 
 	tx, err := mgr.Begin(transam.IsolationReadCommitted)
@@ -932,7 +994,6 @@ func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.C
 		return nil, err
 	}
 
-	sampleCap := target * upstreamSampleMultiplier
 	if sampleCap < 1 {
 		sampleCap = 1
 	}
@@ -947,15 +1008,7 @@ func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.C
 	// collapsed toward 0 for every relation bigger than the sample cap.
 	reservoirTID := make([]analyzeSampleTID, 0, sampleCap)
 
-	stats := &catalog.TableStats{
-		Pages:   int(nBlocks),
-		Columns: make([]catalog.ColumnStats, len(tbl.Columns)),
-		// This IS the analyze cycle, so the counters below are measured —
-		// including a measured zero for an empty relation. See
-		// TableStats.Analyzed for why that distinction is recorded
-		// explicitly instead of inferred from RowCount. M0125-0003.
-		Analyzed: true,
-	}
+	out := &relationSample{pages: int(nBlocks)}
 	var totalBytes int64
 	// PG: liverows == samplerows. acquire_sample_rows keeps these as two
 	// counters because heapam_scan_analyze_next_tuple can also report
@@ -1083,26 +1136,33 @@ func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.C
 	// an exact count when blkSampler.m == nBlocks (every block sampled),
 	// the same case PG's BlockSampler_Next degrades to a full scan.
 	if blkSampler.m > 0 {
-		stats.RowCount = int64(math.Floor((liverows/float64(blkSampler.m))*float64(nBlocks) + 0.5))
+		out.totalRows = int64(math.Floor((liverows/float64(blkSampler.m))*float64(nBlocks) + 0.5))
 	}
 
 	if liverows > 0 {
-		stats.AvgWidth = float64(totalBytes) / liverows
+		out.avgWidth = float64(totalBytes) / liverows
 	}
+	out.rows = reservoir
+	return out, nil
+}
 
+// computeSampleStats is the compute_stats step of do_analyze_rel for each
+// column of tbl; inh says that the sample is of its inheritance tree.
+func computeSampleStats(tbl *catalog.Table, sample []Row, target int, totalRows int64, inh bool, dsCtx *Context) []catalog.ColumnStats {
+	columns := make([]catalog.ColumnStats, len(tbl.Columns))
 	for i := range tbl.Columns {
 		colTarget, ok := columnStatsTarget(&tbl.Columns[i], target)
 		if !ok {
 			continue
 		}
-		stats.Columns[i] = computeColumnStats(reservoir, i, colTarget, stats.RowCount, tbl.Columns[i].Type, dsCtx)
+		columns[i] = computeColumnStats(sample, i, colTarget, totalRows, tbl.Columns[i].Type, dsCtx)
 		// Honor a per-column `n_distinct` attribute option, mirroring
 		// upstream's override in compute_index_stats/do_analyze_rel
 		// (postgres/src/backend/commands/analyze.c:571-581): a manual
 		// n_distinct baked into the stored statistics at ANALYZE time,
 		// so the planner consults it like any other stadistinct value.
-		if nd, ok := columnNDistinctOverride(&tbl.Columns[i], stats.RowCount); ok {
-			stats.Columns[i].NDistinct = nd
+		if nd, ok := columnNDistinctOverride(&tbl.Columns[i], totalRows, inh); ok {
+			columns[i].NDistinct = nd
 			// take2 P1-07: NDistinctFrac must be cleared too, or the override
 			// is silently discarded. ColumnStats.StaDistinct() consults the
 			// FRACTION first whenever it exceeds 0.1 (catalog.go:1884-1886),
@@ -1116,21 +1176,10 @@ func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.C
 			// n_distinct REPLACES what ANALYZE measured, which is upstream's
 			// behaviour (analyze.c applies it to stadistinct itself, leaving
 			// no second field to disagree).
-			stats.Columns[i].NDistinctFrac = 0
+			columns[i].NDistinctFrac = 0
 		}
 	}
-	// B-05a: extended statistics (pg_statistic_ext_data _data write path).
-	// reservoir/tbl/target/stats.RowCount are all in scope here — the same
-	// inputs BuildRelationExtStatistics consumes (sample rows, relation,
-	// computed target, totalrows). dsCtx carries the heap-write handles;
-	// the test-only analyzeRelation wrapper passes nil and skips the write
-	// (its contexts have no Pool). Best-effort: a _data write failure must
-	// never fail ANALYZE itself, matching persistStatsToPGStatistic's
-	// non-fatal contract at the analyzeOp.Next call site.
-	if dsCtx != nil {
-		_ = buildAndStoreExtStatistics(dsCtx, tbl, target, reservoir, stats.RowCount)
-	}
-	return stats, nil
+	return columns
 }
 
 // columnNDistinctOverride resolves a per-column `n_distinct` attribute option
@@ -1145,13 +1194,16 @@ func analyzeRelationWith(pool *storage.Pool, mgr *transam.Manager, cat catalog.C
 //   - v  < 0: a fraction, clamped to the valid [-1, 0) range; the estimate is
 //     |v| * rowCount (so -1 ⇒ all rows distinct, -0.5 ⇒ each value twice).
 //
-// Only the non-inherited `n_distinct` flavor is honored: goopg's ANALYZE is a
-// single-relation (non-inherited) scan, so `n_distinct_inherited` — which
-// upstream applies only during the inheritance-tree pass — never fires here.
-func columnNDistinctOverride(col *catalog.Column, rowCount int64) (int64, bool) {
+// The statistics of an inheritance tree (inh) take `n_distinct_inherited`
+// instead.
+func columnNDistinctOverride(col *catalog.Column, rowCount int64, inh bool) (int64, bool) {
+	want := "n_distinct"
+	if inh {
+		want = "n_distinct_inherited"
+	}
 	for _, opt := range col.Options {
 		name, val, found := strings.Cut(opt, "=")
-		if !found || !strings.EqualFold(strings.TrimSpace(name), "n_distinct") {
+		if !found || !strings.EqualFold(strings.TrimSpace(name), want) {
 			continue
 		}
 		v, err := strconv.ParseFloat(strings.TrimSpace(val), 64)

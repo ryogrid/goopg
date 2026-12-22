@@ -53,6 +53,12 @@ type Scope struct {
 	// JoinScope says that a column of none of Rels is one of another relation
 	// in the same query, whose value is as good as a parameter.
 	JoinScope bool
+	// Computed, if set, are the columns that expressions above a grouping read,
+	// in the place of those of Rels.
+	Computed []Node
+
+	// typeOnly asks for a type, which user casts do not decide.
+	typeOnly bool
 }
 
 type resolver struct {
@@ -75,7 +81,7 @@ func (s *Scope) run(f func(r *resolver) Node) (n Node, reason string) {
 			n, reason = nil, u.reason
 		}
 	}()
-	if s.Catalog.castsUnknown {
+	if s.Catalog.castsUnknown && !s.typeOnly {
 		fail("a user cast names an unknown type")
 	}
 	r := &resolver{c: s.Catalog, s: s, paramTypes: s.ParamTypes}
@@ -111,6 +117,16 @@ func (s *Scope) ResolveAssigned(e optimizer.Expr, tbl *catalog.Table, i int) (No
 		return n
 	})
 }
+
+// ResolveLimit is Resolve for the count of LIMIT or OFFSET.
+func (s *Scope) ResolveLimit(e optimizer.Expr) (Node, string) {
+	return s.run(func(r *resolver) Node {
+		return r.coerceType(r.expr(e), int8OID, -1, coerceAssignment, ImplicitCast)
+	})
+}
+
+// TypeOID is the OID of a type of goopg, or 0.
+func (s *Scope) TypeOID(t catalog.Type) uint32 { return s.Catalog.typeByGoopgName(t) }
 
 // ResolveQual is Resolve for a WHERE or JOIN condition, followed by
 // canonicalize_qual and make_ands_implicit: it returns the conditions to be
@@ -298,6 +314,12 @@ func (r *resolver) nullTest(e optimizer.Expr, isNull bool) Node {
 // column finds the attribute by binding coordinate; the reference's name may be
 // an alias.
 func (r *resolver) column(x *optimizer.ColumnRef) Node {
+	if r.s.Computed != nil {
+		if x.Index < 0 || x.Index >= len(r.s.Computed) {
+			fail("column of an unknown relation")
+		}
+		return r.s.Computed[x.Index]
+	}
 	for _, rel := range r.s.Rels {
 		n := len(rel.Columns)
 		if rel.Columns == nil {
@@ -626,7 +648,14 @@ func (r *resolver) scalarArrayOp(name string, useOr bool, left, right Node) Node
 			fail("ANY/ALL without an array")
 		}
 	}
-	o := r.c.oper(name, left.Type(), elem)
+	return r.scalarArrayOpExpr(r.c.oper(name, left.Type(), elem), useOr, left, right)
+}
+
+func (r *resolver) scalarArrayOpExpr(o *OperInfo, useOr bool, left, right Node) Node {
+	arrayType, elem := right.Type(), uint32(unknownOID)
+	if arrayType != unknownOID {
+		elem = r.c.getBaseElementType(arrayType)
+	}
 	declared := []uint32{o.Left, o.Right}
 	ret := r.c.enforceGenericTypeConsistency([]uint32{left.Type(), elem}, declared, o.Result)
 	p := r.c.Proc(o.Code)
@@ -893,6 +922,9 @@ func (r *resolver) exprs(es []optimizer.Expr) []Node {
 func (r *resolver) call(x *optimizer.FuncCall) Node {
 	if x.Star || x.Distinct || x.Variadic {
 		fail("function call form")
+	}
+	if x.Op != nil {
+		return r.operatorCall(x)
 	}
 	if x.Operator != "" {
 		// The planner replaced an operator by the function behind it.

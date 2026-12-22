@@ -33,8 +33,12 @@ import (
 // A line of the script is a statement, a "# section", or a command:
 //
 //	\sql QUERY      the Remote SQL and Filter lines of the query's plan
+//	\plan QUERY     the query's plan without Output and other details
 //	\ext QUERY | v  the query with the extended protocol and parameters
 //	\where COND     the rows of ft it selects, and what of it is sent
+//	\dml QUERY      the \plan of a statement, the statement, and \changes
+//	\changes ...    what the remote tables have that they did not at the start,
+//	                to which they return (saved.changes and saved.reset there)
 //	\copy ... | l   a COPY, with its input lines, in a session of its own
 //	\cancel QUERY   cancels it while the remote server sleeps
 
@@ -43,20 +47,7 @@ const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 // fdwScanDiffers lists the steps whose output is not PostgreSQL's. The rows are
 // the same but where the reason says so.
 var fdwScanDiffers = differs(map[string][]string{
-	"aggregates and LIMIT are not pushed down": {
-		`\sql SELECT * FROM ft1 ORDER BY c1 LIMIT 3`, `\sql SELECT * FROM ft1 WHERE c1 > 1 ORDER BY c1 OFFSET 2`,
-		`SELECT count(*) FROM vexpr`,
-		`SELECT count(*) FROM small`, `SELECT * FROM small LIMIT 1`, `SELECT * FROM small LIMIT 0`, `\sql SELECT count(*) FROM small`,
-		`SELECT * FROM small2 LIMIT 2`, `SELECT * FROM small2 LIMIT 3`, `SELECT count(*) FROM ft1`, `SELECT count(*), sum(c1) FROM ft1`,
-		`SELECT count(*) FROM types WHERE tsz = '29.02.2020 21:34:56.5' AND iv = 'P1Y2M-3DT4H5M6.7S'`, `SELECT * FROM diverr LIMIT 1`,
-		`SELECT g, (SELECT s.b FROM small s WHERE s.a = g LIMIT 1) FROM generate_series(1, 3) g`,
-	},
-	"the row locks are checked again here, without effect": {
-		`\sql SELECT * FROM ft1 ORDER BY c1 FOR UPDATE`,
-		`\sql SELECT * FROM small WHERE a = 1 FOR UPDATE`, `\sql SELECT b FROM small WHERE a = 1 FOR UPDATE`,
-	},
-	"the values differ on local tables too: float8 * int is 0 for NULL, and IntervalStyle has no effect": {
-		`SELECT id, pg_typeof(iv), i8 + 1, f8 * 2, n + 1, length(vc), c || '|', d + 1, ts + iv, tsz, ia[1], ta[2], (p).b, dom + 1, e > 'sad', r4 @> 2, jb -> 'b' -> 1 FROM types WHERE id < 3`,
+	"the values differ on local tables too: IntervalStyle has no effect": {
 		`SELECT f4, f8, ba, d, tiz, ts, tsz, iv, da, tza, tr FROM types WHERE id = 1`,
 	},
 	"EXPLAIN writes the filter or the join differently for local tables too": {
@@ -69,15 +60,13 @@ var fdwScanDiffers = differs(map[string][]string{
 		`\sql SELECT * FROM ft1 WHERE isodd(c1) ORDER BY c1`, `\sql SELECT * FROM (SELECT * FROM ft1 ORDER BY c1 OFFSET 0) x WHERE isodd(c2)`,
 		`\sql SELECT * FROM small WHERE b = current_user`, `\sql SELECT * FROM colls WHERE a = 'a' AND b < 'x' COLLATE "C"`,
 		`\sql SELECT * FROM types WHERE e = 'ok'`, `\sql SELECT * FROM types WHERE p = ROW(1, 'x')::pair`,
-		`\sql SELECT b FROM small WHERE a = (SELECT max(a) FROM loc WHERE a < 3)`,
 		`\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR UPDATE OF l`, `\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR SHARE OF s`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1`,
 	},
 	"DISTINCT and window functions sort what is sorted": {
 		`\sql SELECT DISTINCT c1 FROM ft1 ORDER BY c1`, `\sql SELECT c2, row_number() OVER (ORDER BY c1) FROM ft1`,
 	},
-	"joins are not pushed down": {
-		`\sql SELECT * FROM ft1 x, ft1 y WHERE x.c1 = y.c2 AND x.c3 = '00005'`,
+	"another join method, and the column b of both": {
 		`SELECT v.a, w.b FROM vsmall v, vsmall w WHERE v.a = w.a ORDER BY 1`,
 		`SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1`,
 	},
@@ -123,7 +112,7 @@ var fdwQualsDiffer = differs(map[string][]string{
 	"goopg does not accept the expression, on local tables either": {
 		`\where substring(t for 2) = 'fo'`, `\where trim(t) = 'foo'`, `\where ia = ARRAY[1, 2]`, `\where ia = ARRAY[c1, 2]`,
 		`\where make_interval(days => c1) = iv`, `\where (d, d) OVERLAPS (d, d)`, `\where jsonb_typeof(jb) = 'object'`,
-		`\where host(ip) = 'x'`, `\where f_ext(1) = c1`, `\where c1 === 1`, `\where c1 === i2`, `\where c1 ==== 1`, `\where f_ext(c1) === c2`,
+		`\where host(ip) = 'x'`, `\where f_ext(1) = c1`,
 	},
 	"another error, or none, on local tables too": {
 		`\where to_number(t, '999') = 1`, `\where to_date(t, 'YYYY') = d`, `\where pt = pt`,
@@ -261,7 +250,16 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 	log.statements(t)
 	var out []fdwStep
 	section := ""
+	var todo []string
 	for _, step := range strings.Split(strings.TrimSpace(string(src)), "\n") {
+		if stmt, ok := strings.CutPrefix(step, `\dml `); ok {
+			// Apart, so that a listed difference of one hides nothing of the others.
+			todo = append(todo, `\plan `+stmt, stmt, `\changes `+stmt)
+		} else {
+			todo = append(todo, step)
+		}
+	}
+	for _, step := range todo {
 		if strings.HasPrefix(step, "#") {
 			section = step
 			continue
@@ -271,6 +269,9 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 		switch cmd {
 		case `\sql`:
 			reply = planLines(l.runAll("EXPLAIN (VERBOSE, COSTS OFF) "+arg, nil, false))
+		case `\plan`:
+			reply = regexp.MustCompile(`(?m)^= *(?:Output|Buffers|Disabled): .*\n`).ReplaceAllString(l.runAll("EXPLAIN (VERBOSE, COSTS OFF) "+arg, nil, false)+"\n", "")
+			reply = strings.TrimSuffix(reply, "\n")
 		case `\ext`:
 			sql, params, has := strings.Cut(arg, " | ")
 			var vals []string
@@ -309,10 +310,16 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 			log.statements(t)
 		case `\copy`:
 			reply = l.copyFrom(arg)
+		case `\changes`:
+			var err error
+			if reply, err = remote.PSQLCombined("-X", "-q", "-At", "-c", "SELECT saved.changes()", "-c", "SELECT saved.reset()"); err != nil {
+				t.Fatal(reply)
+			}
+			reply = strings.TrimSpace(reply)
 		default:
 			reply = l.runAll(step, nil, false)
 		}
-		if out := strings.Split(reply, "\n"); len(out) > 12 && cmd != `\sql` {
+		if out := strings.Split(reply, "\n"); len(out) > 12 && cmd != `\sql` && cmd != `\plan` && cmd != `\changes` {
 			reply = strings.Join(append(out[:6], fmt.Sprintf("(%d lines)", len(out)), out[len(out)-1]), "\n")
 		}
 		lines := log.statements(t)
@@ -329,7 +336,7 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 				lines = slices.Replace(lines, i+1, i+n, fmt.Sprintf("(%d times)", n))
 			}
 		}
-		text := strings.ReplaceAll(strings.Join(lines, "\n"), strconv.Itoa(remote.Port()), "PORT")
+		text := regexp.MustCompile(`\b`+strconv.Itoa(remote.Port())+`\b`).ReplaceAllString(strings.Join(lines, "\n"), "PORT")
 		out = append(out, fdwStep{section, step, text})
 	}
 	return out

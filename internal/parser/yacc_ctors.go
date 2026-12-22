@@ -90,6 +90,13 @@ func NewSortBy(pos int, expr Expr, desc bool, usingOp string) SortBy {
 	return SortBy{pos: pos, Expr: expr, Desc: desc, UsingOp: usingOp}
 }
 
+// newSortUsing is `expr USING op`, the operator being at opPos.
+func newSortUsing(pos int, expr Expr, op string, opPos int) SortBy {
+	sb := NewSortBy(pos, expr, sortUsingIsDesc(op), op)
+	sb.usingPos = opPos
+	return sb
+}
+
 func NewJoinExpr(pos int, jt JoinType, natural bool, right RangeVar, on Expr, using []string) JoinExpr {
 	return JoinExpr{pos: pos, Type: jt, Natural: natural, Right: right, On: on, Using: using}
 }

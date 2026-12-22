@@ -78,7 +78,7 @@ func createPlanNodeUnpriced(p *Path) (Node, outputLayout) {
 		return n, baseRelLayout(p.Rel, n)
 	case PathForeign:
 		n := createForeignScanPlan(p)
-		return n, baseRelLayout(p.Rel, n)
+		return n, foreignJoinLayout(p.Rel, n)
 	case PathSort:
 		// The first arm with a child path (M0127-P5.5-d): P5.4c's merge paths
 		// carry Sort children, so this must exist before the join arms do.

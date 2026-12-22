@@ -1,0 +1,139 @@
+# The template. Server s1 leads to the remote server.
+CREATE ROLE tmpl_r
+CREATE FUNCTION h_eq(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 = $2'
+CREATE FUNCTION h_ne(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 <> $2'
+REVOKE ALL ON FUNCTION h_ne(int, int) FROM PUBLIC
+GRANT EXECUTE ON FUNCTION h_ne(int, int) TO tmpl_r
+CREATE OPERATOR ext.=== (LEFTARG = int, RIGHTARG = int, FUNCTION = h_eq, COMMUTATOR = OPERATOR(ext.===), NEGATOR = OPERATOR(ext.!==), RESTRICT = eqsel)
+CREATE OPERATOR ext.!== (LEFTARG = int, RIGHTARG = int, FUNCTION = h_ne, NEGATOR = OPERATOR(ext.===))
+CREATE FOREIGN DATA WRAPPER w2 HANDLER ext.postgres_fdw_handler VALIDATOR ext.postgres_fdw_validator
+CREATE FOREIGN DATA WRAPPER w3 OPTIONS (a 'b c')
+CREATE SERVER s2 TYPE 'ty' VERSION 'v 1' FOREIGN DATA WRAPPER w2 OPTIONS (host 'h''q')
+GRANT USAGE ON FOREIGN SERVER s2 TO tmpl_r
+GRANT USAGE ON FOREIGN DATA WRAPPER w3 TO tmpl_r WITH GRANT OPTION
+COMMENT ON SERVER s2 IS 'the server'
+CREATE USER MAPPING FOR PUBLIC SERVER s2 OPTIONS (password 'pa''ss, "1"')
+CREATE USER MAPPING FOR tmpl_r SERVER s2 OPTIONS (user 'x')
+CREATE TABLE loc (a int PRIMARY KEY, b text COLLATE "C" DEFAULT 'dflt', CHECK (a OPERATOR(ext.===) a))
+INSERT INTO loc VALUES (1, 'one'), (2, 'two')
+CREATE FOREIGN TABLE ft (x int OPTIONS (column_name 'a'), y text OPTIONS (column_name 'b')) SERVER s1 OPTIONS (table_name 'loc')
+CREATE VIEW v AS SELECT x, x OPERATOR(ext.===) 1 AS eq FROM ft
+CREATE FUNCTION f_row(loc) RETURNS text LANGUAGE sql AS 'SELECT $1::text'
+CREATE FUNCTION f_view(v) RETURNS text LANGUAGE sql AS 'SELECT $1::text'
+ALTER EXTENSION plpgsql ADD FUNCTION f_row(loc)
+ALTER EXTENSION plpgsql ADD VIEW v
+# The copy.
+SELECT e.extname, n.nspname, extversion, obj_description(e.oid, 'pg_extension') FROM pg_extension e JOIN pg_namespace n ON n.oid = extnamespace ORDER BY 1
+  = plpgsql|pg_catalog|1.0|PL/pgSQL procedural language
+  = postgres_fdw|ext|1.2|foreign-data wrapper for remote PostgreSQL servers
+SELECT e.extname, pg_describe_object(classid, objid, 0) FROM pg_depend d JOIN pg_extension e ON e.oid = refobjid WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e' ORDER BY 1, pg_describe_object(classid, objid, 0) COLLATE "C"
+  = plpgsql|function f_row(loc)
+  = plpgsql|function plpgsql_call_handler()
+  = plpgsql|function plpgsql_inline_handler(internal)
+  = plpgsql|function plpgsql_validator(oid)
+  = plpgsql|language plpgsql
+  = plpgsql|type v
+  (14 lines)
+  = postgres_fdw|function ext.postgres_fdw_validator(text[],oid)
+SELECT fdwname, fdwhandler::regproc, fdwvalidator::regproc, fdwacl, fdwoptions FROM pg_foreign_data_wrapper ORDER BY 1
+  = postgres_fdw|ext.postgres_fdw_handler|ext.postgres_fdw_validator|NULL|NULL
+  = w2|ext.postgres_fdw_handler|ext.postgres_fdw_validator|NULL|NULL
+  = w3|-|-|{postgres=U/postgres,tmpl_r=U*/postgres}|{"a=b c"}
+SELECT srvname, fdwname, srvtype, srvversion, srvacl, CASE srvname WHEN 's2' THEN srvoptions END, obj_description(s.oid, 'pg_foreign_server') FROM pg_foreign_server s JOIN pg_foreign_data_wrapper f ON f.oid = srvfdw ORDER BY 1
+  = s1|postgres_fdw|NULL|NULL|NULL|NULL|NULL
+  = s2|w2|ty|v 1|{postgres=U/postgres,tmpl_r=U/postgres}|{host=h'q}|the server
+SELECT srvname, usename, umoptions FROM pg_user_mappings ORDER BY 1, 2
+  = s1|postgres|{user=postgres}
+  = s2|public|{"password=pa'ss, \"1\""}
+  = s2|tmpl_r|{user=x}
+SELECT relname, srvname, ftoptions FROM pg_foreign_table JOIN pg_class c ON c.oid = ftrelid JOIN pg_foreign_server s ON s.oid = ftserver ORDER BY 1
+  = ft|s1|{table_name=loc}
+SELECT attname, attfdwoptions FROM pg_attribute WHERE attrelid = 'ft'::regclass AND attnum > 0 ORDER BY attnum
+  = x|{column_name=a}
+  = y|{column_name=b}
+SELECT oprname, oprcode, oprcom::regoperator, oprnegate::regoperator, oprrest FROM pg_operator WHERE oid >= 16384 ORDER BY 1
+  = !==|h_ne|0|ext.===(integer,integer)|-
+  = ===|h_eq|ext.===(integer,integer)|ext.!==(integer,integer)|eqsel
+SELECT proname, proacl, pronamespace::regnamespace FROM pg_proc WHERE oid >= 16384 ORDER BY proname COLLATE "C"
+  = f_row|NULL|public
+  = f_view|NULL|public
+  = h_eq|NULL|public
+  = h_ne|{postgres=X/postgres,tmpl_r=X/postgres}|public
+  = postgres_fdw_disconnect|NULL|ext
+  = postgres_fdw_disconnect_all|NULL|ext
+  = postgres_fdw_get_connections|NULL|ext
+  = postgres_fdw_handler|NULL|ext
+  = postgres_fdw_validator|NULL|ext
+\sql SELECT * FROM ft WHERE x = 1
+  Foreign Scan on public.ft
+  Remote SQL: SELECT a, b FROM public.loc WHERE ((a = 1))
+SELECT * FROM ft ORDER BY x
+  = 1|r1
+  = 2|r2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.loc ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM v ORDER BY x
+  = 1|t
+  = 2|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.loc ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT f_row(loc) FROM loc ORDER BY a
+  = (1,one)
+  = (2,two)
+SELECT f_view(v) FROM v ORDER BY x
+  = (1,t)
+  = (2,f)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.loc ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT 1 OPERATOR(ext.!==) 2
+  = t
+INSERT INTO loc (a) VALUES (3) RETURNING *
+  = 3|dflt
+CREATE EXTENSION postgres_fdw
+  ERROR 42710 extension "postgres_fdw" already exists
+CREATE SERVER s2 FOREIGN DATA WRAPPER w3
+  ERROR 42710 server "s2" already exists
+DROP FUNCTION ext.postgres_fdw_handler()
+  ERROR 2BP01 cannot drop function ext.postgres_fdw_handler() because extension postgres_fdw requires it
+      HINT You can drop extension postgres_fdw instead.
+DROP FUNCTION f_row(loc)
+  ERROR 2BP01 cannot drop function f_row(loc) because extension plpgsql requires it
+      HINT You can drop extension plpgsql instead.
+ALTER SERVER s2 OPTIONS (SET host 'other')
+DROP FUNCTION f_view(v)
+DROP EXTENSION plpgsql
+SELECT to_regclass('v') IS NULL, to_regclass('loc') IS NULL
+  = t|f
+DROP EXTENSION postgres_fdw CASCADE
+SELECT fdwname FROM pg_foreign_data_wrapper
+  = w3
+SELECT srvname FROM pg_foreign_server
+# The template has not changed.
+SELECT extname FROM pg_extension ORDER BY 1
+  = plpgsql
+  = postgres_fdw
+SELECT srvname, CASE srvname WHEN 's2' THEN srvoptions END FROM pg_foreign_server ORDER BY 1
+  = s1|NULL
+  = s2|{host=h'q}
+SELECT count(*) FROM pg_user_mappings
+  = 3
+SELECT * FROM v ORDER BY x
+  = 1|t
+  = 2|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.loc ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM loc ORDER BY a
+  = 1|one
+  = 2|two

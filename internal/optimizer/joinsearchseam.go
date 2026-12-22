@@ -1383,7 +1383,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	if rel := searchedRelOf(searched); rel != nil {
 		rel.ecWant = ecWant
 	}
-	if len(priced) > 0 {
+	if len(priced) > 0 && !foreignTookPushed(searched) {
 		searched = pricedPushedDownFilter(searched, priced)
 	}
 	return searched, residual, true

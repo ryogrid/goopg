@@ -49,8 +49,20 @@ A wrong resolution could change results, so each mapping is tested by comparing 
 Three things PostgreSQL's planner does before `postgres_fdw` sees a condition are the caller's: `order_qual_clauses`, removing duplicates, and rewriting equalities through equivalence classes (`a = a` becomes
 `a IS NOT NULL`; `c_collated = default_collated` gets a relabeled member and then stays local). Without them the remote text differs, not the result.
 
-User-defined operators do not parse in goopg at all. The parser gets a generic operator token path (`Op`, `OPERATOR(schema.op)`, `USING`) with resolution against `pg_operator`,
-as its own task: upstream's regression file depends on it, `postgres_fdw` itself does not.
+The lexer builds operators as scan.l does, and one without a parser opcode becomes `parser.FuncCall{Operator}` by name. The planner resolves it through `optimizer.ResolveOperator`,
+which `rexpr/operator.go` sets: `parse_oper.c`'s rules over the built-in and user-defined operators on `search_path`. The result is a call of the operator's function
+(`optimizer.FuncCall.Op`), so clauses, costs and execution go the way of function calls; `oprrest` picks the estimator of a built-in operator. A symbol with an opcode takes this path only
+if the database has a user-defined operator of that name, so built-in operators keep their plans and speed (`instructions:u` of scans and of short statements is unchanged).
+Operators belong to a database, like the other rows of its catalogs.
+
+Stored expressions are SQL text in goopg, not node trees with OIDs. Views, CHECK constraints, defaults, domain constraints, policies and trigger conditions are therefore planned when they are
+created and every user-defined operator in them is stored as `OPERATOR(schema.op)` (`executor/operator_bind.go`); `pg_get_viewdef` and the like leave out the schema when `search_path` finds the
+operator. Where an operator's own precedence makes that text parse differently, the statement is refused with a hint to add parentheses.
+
+Differences from PostgreSQL: user-defined operators are refused (0A000) in index expressions and predicates, partition keys, generated columns and extended statistics, whose expressions goopg evaluates
+without a catalog; `ORDER BY ... USING` accepts only the built-in ordering operators and refuses one from a user-defined operator class; built-in operators without an opcode (`@@`, `~~` by symbol)
+stay unsupported; a name that built-in operators have too is always printed with its schema; `op ANY (SELECT ...)` works for operators with an opcode only; `BEGIN ATOMIC` bodies are resolved when they run.
+The replies are recorded from PostgreSQL in `internal/postmaster/testdata/user_operators.txt`.
 
 ## 3. Shippability
 

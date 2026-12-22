@@ -75,8 +75,9 @@ func columnIndex(cols []catalog.Column, name string) int {
 	return -1
 }
 
-// pgPublicNamespaceOID is PG_PUBLIC_NAMESPACE, the one built-in object whose
-// ACL a user's GRANT is written for.
+// pgPublicNamespaceOID is PG_PUBLIC_NAMESPACE. It and the functions of
+// catalog.BuiltinProcHasInitACL are the built-in objects whose ACL a user's GRANT
+// is written for.
 const pgPublicNamespaceOID = 2200
 
 func reloadACLColumn(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, dbOid uint32, c aclCatalog, replay bool) error {
@@ -98,6 +99,9 @@ func reloadACLColumn(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.
 			}
 			r := aclRow{oid: uint32(d[0].Int), owner: uint32(d[ownerCol].Int), kind: c.kind}
 			user := r.oid >= catalog.FirstUserOID || c.kind == catalog.ACLKindSchema && r.oid == pgPublicNamespaceOID && defaultDB
+			if c.kind == catalog.ACLKindFunction && catalog.BuiltinProcHasInitACL(r.oid) {
+				user = defaultDB
+			}
 			if r.null = executor.ACLColumnIsNull(d[aclCol]); !user || r.null && !replay {
 				return nil, false, errSkipBuiltinRow
 			}

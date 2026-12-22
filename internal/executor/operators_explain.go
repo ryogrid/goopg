@@ -640,7 +640,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 	reg.withFilterSrc(attachedFilterNode, func() {
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
-	foreignExplainLines(n, detailIndent, opts.Verbose, rows)
+	foreignExplainLines(n, detailIndent, opts.Verbose, rows, reg.names())
 
 	// The `CTE <name>` sections belong to the top plan node, before its
 	// InitPlans and children — upstream prints them from the top node's
@@ -2501,7 +2501,9 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 		// `(sum(...)) DESC`; unexpanded keys behave exactly as
 		// before.
 		keyExpr := k.Expr
-		if agg := sortInputAggregate(child); agg != nil {
+		if e, ok := foreignGroupingExpr(k.Expr, child, reg, qualify); ok {
+			keyExpr = e
+		} else if agg := sortInputAggregate(child); agg != nil {
 			if _, isCol := k.Expr.(*optimizer.ColumnRef); !isCol {
 				// M0146-0042: a computed key over the aggregate's outputs —
 				// a WindowAgg's PARTITION BY over a grouping-sets rollup —
@@ -3361,7 +3363,13 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		}
 	case *optimizer.ForeignScan:
 		// The wrapper's lines follow the filter's row count: foreignExplainLines.
+		for _, e := range p.FdwExprs {
+			formatExprQual(e, reg, qualify) // notes its InitPlans
+		}
 		if attachedFilter != nil {
+			if e, ok := foreignGroupingExpr(attachedFilter, p, reg, qualify); ok {
+				attachedFilter = e
+			}
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
 	case *optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan:
@@ -4899,10 +4907,12 @@ func execParamOwnerChildren(n optimizer.Node) (children []optimizer.Node, recogn
 	// inspected even though the general EXPLAIN walker renders it. A
 	// SubqueryScan is the same class: its Child is the derived table's
 	// own planning scope, whose SourceTableIdx numbering restarts inside.
+	case *optimizer.ForeignScan:
+		return foreignJoinRels(p), true
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
 		*optimizer.SubqueryScan,
-		*optimizer.BitmapHeapScan, *optimizer.ForeignScan:
+		*optimizer.BitmapHeapScan:
 		return nil, true
 
 	// Audited explicit query / DML scope boundaries. They are recognized so
@@ -7210,6 +7220,9 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 		return names
 	}
 	qualify := reg.names().qualifyTlist()
+	if txt, ok := foreignGroupingOutput(n, reg, qualify); ok {
+		return txt
+	}
 	// show_plan_tlist (explain.c): "The tlist of an Append isn't real
 	// helpful, so suppress it" — likewise MergeAppend (M0148-0001f1).
 	if so, ok := n.(*optimizer.SetOp); ok && setOpRendersAsAppend(so) {
@@ -7665,7 +7678,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			}
 		}
 
-		foreignExplainLines(n, detailIndent, opts.Verbose, rows)
+		foreignExplainLines(n, detailIndent, opts.Verbose, rows, reg.names())
 
 		// M0122-0021: a Bitmap Heap Scan's `Heap Blocks:` line, after its
 		// Recheck Cond / Filter / Rows Removed lines (explain.c
@@ -8190,7 +8203,7 @@ func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanR
 		}
 		obj["Filter"] = qualText(filter, reg, fqual)
 	}
-	foreignExplainObject(n, opts.Verbose, obj)
+	foreignExplainObject(n, opts.Verbose, obj, reg.names())
 	if opts.Verbose {
 		if cols := explainOutputNames(n, reg); len(cols) > 0 {
 			obj["Output"] = cols
@@ -9748,6 +9761,7 @@ func explainScanProjectionOutput(n optimizer.Node, reg *subPlanReg, qualify bool
 	// targetlist (plus each sort key the list lacks, as a resjunk entry).
 	var proj *optimizer.Project
 	var sortKeys []optimizer.Expr
+	var moved *optimizer.Project // above a foreign join
 	for cur := n; proj == nil; {
 		p := nm.parent[nodePtr(cur)]
 		switch w := p.(type) {
@@ -9764,10 +9778,17 @@ func explainScanProjectionOutput(n optimizer.Node, reg *subPlanReg, qualify bool
 			cur = w
 			continue
 		case *optimizer.Project:
+			if fs, ok := n.(*optimizer.ForeignScan); ok && moved == nil && fs.IsColumnProject(w) {
+				moved, cur = w, w
+				continue
+			}
 			proj = w
 			continue
 		}
-		return nil, false
+		if moved == nil {
+			return nil, false
+		}
+		proj = moved
 	}
 	if len(proj.Targets) == 0 {
 		return nil, false

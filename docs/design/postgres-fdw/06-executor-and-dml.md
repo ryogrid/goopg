@@ -24,7 +24,7 @@ type ForeignScanState interface { Next() (Row, storage.ItemPointer, error); ReSc
 type FdwModifyPlanRoutine interface {
     IsForeignRelUpdatable(*catalog.ForeignServer, *catalog.Table) (ins, upd, del bool, err error)
     PlanForeignModify(*FdwEnv, *ForeignTarget) error
-    PlanDirectModify(*FdwEnv, *ForeignTarget, *ForeignScan) (*ForeignPlan, error) // nil: not possible
+    PlanDirectModify(*FdwEnv, *ForeignTarget, *ForeignDirect) (*ForeignPlan, error) // nil: not possible
 }
 type FdwModifyRoutine interface {
     BeginForeignModify(*Context, *optimizer.ForeignTarget) (ForeignModifyState, error)
@@ -110,6 +110,21 @@ trigger, not counted (two source rows for one target give `UPDATE 1` for that ta
 
 **Direct modify** (`postgresPlanDirectModify` :2453): if the source is a bare foreign scan (or such a scan as a direct child of an Append) with no local quals, no row triggers, no
 transition tables, no stored generated columns, no check options, a RETURNING list without OLD/NEW references (`createplan.c:7321-7368`), and all SET expressions are shippable, the whole statement is sent (`Foreign Update`/`Foreign Delete`), including pushed joins and RETURNING.
+
+**Joins of the target** (`internal/optimizer/foreigndirect.go`). `UPDATE ... FROM` and `DELETE ... USING` push the join of the target with other tables of
+its server. Without direct modify the pushed join returns the target's `ctid` (and its row, for UPDATE) under `FOR UPDATE OF rN`, and the rows are changed one by one.
+With direct modify the other tables become the `FROM`/`USING` of the remote statement. For it `ForeignDirect` describes the join: the new values and the
+columns RETURNING reads, both as columns of the join, and a synthetic table for the returned rows (the target's columns, `ctid`, then the other tables' columns).
+
+A wrong row here changes data, so the target's joins stay local in more cases than upstream's (`targetJoinsSafe`, `onlyInnerJoins`):
+
+- FROM has an outer join, or a subquery or view that was pulled up. For some of these goopg places a condition at the wrong join, or takes a column of the
+  nullable side for not NULL, with local tables too. Only the target's join is held back: joins among the other tables are pushed as in a SELECT.
+- Semi joins (`EXISTS`, `IN`). Upstream does not send them in UPDATE and DELETE either.
+- The target is a member of a partitioned or inherited target. Upstream joins the append of the members, which is never sent. Here each member has a join of its
+  own, and one that also changed the rows would let the joins of the other members see the change.
+
+`ctid` and `tableoid` of the target in RETURNING are those of the row. Upstream returns an invalid `ctid` and `tableoid` 0 from a direct modify of a join.
 
 ## 6. Mixed partitioned and inheritance targets
 

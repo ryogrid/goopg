@@ -217,6 +217,16 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		}
 		return nil, nil
 	}
+	if cs, ok := stmts[0].(*parser.CopyStmt); ok {
+		who := executor.NewContext()
+		who.Catalog = s.cfg.Catalog
+		if connTx != nil {
+			connTx.syncRoleTo(who)
+		}
+		if err := executor.CheckCopyServerAccess(who, cs); err != nil {
+			return nil, s.copyQueryError(w, e, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+		}
+	}
 	// Resolve the plan through the SAME per-database scoping batch dispatch
 	// uses (dispatch.go's PlanCatalog site, M0122-0007 slice 4c): a
 	// search-path-aware catalog wrapper carrying the connecting database's
@@ -499,6 +509,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 // ErrorResponse + ReadyForQuery, so this returns errQueryErrorSent and the
 // caller aborts the rest of the batch without emitting a second RFQ.
 func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx *executor.Context, cs *parser.CopyStmt) error {
+	if err := executor.CheckCopyServerAccess(ectx, cs); err != nil {
+		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+	}
 	// Plan through the batch context's own per-database scoping — the SAME
 	// call executeOneSimpleStmt uses (ctxPlanCatalog + ctxPlannerSettings,
 	// M0122-0007 slice 4c). The raw s.cfg.Catalog keys relation lookup off
@@ -1012,6 +1025,12 @@ func execErrDetailFields(err error) []libpq.ErrorField {
 	// ExecError.Pos is 0-based (0 = unset); wire protocol FieldPosition is 1-based.
 	if ee.Pos > 0 {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(ee.Pos + 1)})
+	}
+	if ee.InternalQuery != "" {
+		if ee.InternalPos > 0 {
+			fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalPosition, Value: strconv.Itoa(ee.InternalPos + 1)})
+		}
+		fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalQuery, Value: ee.InternalQuery})
 	}
 	return fields
 }

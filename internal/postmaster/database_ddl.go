@@ -817,11 +817,12 @@ func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 // resolveCreateDatabaseTemplate resolves templateName to the real dbOid
 // CREATE DATABASE ... TEMPLATE should copy from, plus the sets of the
 // template's own tables, sequences, plain views, and materialized views that
-// this bounded slice knows how to copy. The template database must exist
+// this bounded slice knows how to copy (copyTemplateObjects does the rest).
+// The template database must exist
 // (mirrors dbcommands.c createdb()'s get_db_info ERRCODE_UNDEFINED_DATABASE
 // check). Beyond that, three shapes are distinguished:
 //
-//   - templateName resolves to catalog.DefaultDBOid ("template1"/"postgres",
+//   - templateName resolves to catalog.DefaultDBOid ("postgres",
 //     see the dual-mirror note below), or genuinely has zero user content:
 //     returns (0, nil, nil, nil, nil) — "nothing to copy", the caller
 //     proceeds exactly like a plain CREATE DATABASE (unchanged pre-existing
@@ -964,7 +965,8 @@ func (s *Server) resolveCreateDatabaseTemplate(templateName string) (srcOid uint
 				"supported", templateName),
 		}
 	}
-	if len(userTables) == 0 && len(seqInfos) == 0 && len(viewTables) == 0 && len(matViewTables) == 0 {
+	if len(userTables) == 0 && len(seqInfos) == 0 && len(viewTables) == 0 && len(matViewTables) == 0 &&
+		!s.hasTemplateObjects(oid, templateName) {
 		return 0, nil, nil, nil, nil, nil
 	}
 	return oid, userTables, seqInfos, viewTables, matViewTables, nil
@@ -1357,11 +1359,23 @@ func (s *Server) copyTemplateSequences(srcOid, newOid uint32, sequences []execut
 		payload.DBOid = newOid
 		executor.RestoreSequenceFromWAL(payload)
 		executor.CreateSequenceCatalogRelation(im, seqObjName, name, newOid)
-		if s.cfg.WAL != nil {
-			ectx := executor.NewContext()
-			ectx.CurrentDatabaseOid = newOid
-			ectx.WAL = s.cfg.WAL
+		// As CREATE SEQUENCE stores it: the pg_class row, by which a restart
+		// finds the sequence, then its definition.
+		if err := s.runCopiedCatalogHeapTxn(newOid, func(ectx *executor.Context) error {
+			if seqTbl, ok := im.LookupTable(seqObjName, newOid); ok {
+				if srcTbl, ok := im.LookupTable(seqObjName, srcOid); ok {
+					seqTbl.Unlogged = srcTbl.Unlogged
+					copyRelationOwner(im, srcTbl, seqTbl)
+				}
+				if err := executor.SyncTableToCatalogHeap(ectx, seqTbl); err != nil {
+					return err
+				}
+			}
 			executor.WALLogSequenceState(ectx, name)
+			return nil
+		}); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("syncing catalog heap for sequence %q: %w", name, err)
 		}
 	}
 	return nil
@@ -1411,6 +1425,7 @@ func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table) error 
 		newTbl.SecurityBarrierSet = srcView.SecurityBarrierSet
 		newTbl.SecurityInvoker = srcView.SecurityInvoker
 		newTbl.SecurityInvokerSet = srcView.SecurityInvokerSet
+		copyRelationOwner(im, srcView, newTbl)
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("syncing catalog heap for view %q: %w", srcView.Name, err)
@@ -1462,6 +1477,7 @@ func (s *Server) copyTemplateMatViews(srcOid, newOid uint32, matViews []*catalog
 		newTbl.IsPopulated = srcMV.IsPopulated
 		newTbl.View = srcMV.View
 		newTbl.ViewDef = srcMV.ViewDef
+		copyRelationOwner(im, srcMV, newTbl)
 		oldRel := storage.RelFileNode{DBOid: srcOid, RelOid: srcMV.OID, Fork: storage.MainFork}
 		newRel := storage.RelFileNode{DBOid: newOid, RelOid: newTbl.OID, Fork: storage.MainFork}
 		if err := s.copyTemplateRelationFile(oldRel, newRel); err != nil {
@@ -1925,7 +1941,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 				}
 			}
 		}
-		if len(tmplTables) > 0 || len(tmplSequences) > 0 || len(tmplViews) > 0 || len(tmplMatViews) > 0 {
+		if srcOid != 0 {
 			// PG: dbcommands.c createdb(), CountOtherDBBackends(src_dboid)
 			// (ERRCODE_OBJECT_IN_USE) — real PostgreSQL refuses to copy a
 			// template while another backend is connected to it (mirrors the
@@ -1936,7 +1952,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 			// needs no such guard, preserving
 			// TestTryHandleDatabaseDDLCreateEmptyTemplateSucceeds's behavior.
 			if s.cfg.Activity != nil {
-				if n := s.cfg.Activity.CountByDatName(templateName); n > 0 {
+				if s.otherBackendsStay(templateName, liveDBName) {
 					return true, "", &databaseDDLError{
 						code: errcodes.ObjectInUse,
 						msg:  fmt.Sprintf("source database %q is being accessed by other users", templateName),
@@ -2041,16 +2057,29 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// journalled as rows of its own pg_namespace heap the way CREATE
 		// SCHEMA writes them — before the relation copy, whose tables may
 		// live in those schemas. M0119-0006.
-		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
-			for _, name := range im.CopyUserSchemas(srcOid, oid) {
+		//
+		// srcOid 0 is a template without user objects, or postgres, whose
+		// other objects are not copied (resolveCreateDatabaseTemplate).
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && (srcOid != 0 || templateName == "postgres") {
+			for _, schema := range im.CopyUserSchemas(srcOid, oid) {
 				if s.cfg.Pool == nil {
 					continue
 				}
-				if serr := executor.SyncCompatSchemaToCatalogHeap(s.cfg.Pool, im, oid, name); serr != nil {
+				if serr := executor.SyncCompatSchemaToCatalogHeap(s.cfg.Pool, im, oid, schema); serr != nil {
 					s.rollbackTemplateCopy(oid)
-					return true, "", &databaseDDLError{code: errcodes.InternalError, msg: fmt.Sprintf("CREATE DATABASE: copy schema %q: %v", name, serr)}
+					_ = cat.DropDatabase(name)
+					s.removeDatabasePhysicalDirectory(oid)
+					return true, "", &databaseDDLError{code: errcodes.InternalError, msg: fmt.Sprintf("CREATE DATABASE: copy schema %q: %v", schema, serr)}
 				}
 			}
+		}
+		// Before the relations: a foreign table's row names its server.
+		tmplObjects, cerr := s.copyTemplateObjects(srcOid, oid, templateName, name)
+		if cerr != nil {
+			s.rollbackTemplateCopy(oid)
+			_ = cat.DropDatabase(name)
+			s.removeDatabasePhysicalDirectory(oid)
+			return true, "", cerr
 		}
 		if len(tmplTables) > 0 {
 			// M0122-0007 4e (last item): copy the template's relation files +
@@ -2097,6 +2126,12 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 				s.removeDatabasePhysicalDirectory(oid)
 				return true, "", cerr
 			}
+		}
+		if cerr := s.storeTemplateObjects(srcOid, oid, name, tmplObjects); cerr != nil {
+			s.rollbackTemplateCopy(oid)
+			_ = cat.DropDatabase(name)
+			s.removeDatabasePhysicalDirectory(oid)
+			return true, "", cerr
 		}
 		// B4.6 Stage 1: journal the new database's pg_database SHARED heap row
 		// (global/1262) so a real PG18 standby sees the catalog row. Written

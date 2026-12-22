@@ -2846,6 +2846,19 @@ func checkVirtualViewFunction(ctx *Context, tbl *catalog.Table) error {
 	return checkRevokedFunctionExecute(ctx, procOIDShowReplicationOriginStatus, "pg_show_replication_origin_status")
 }
 
+// checkBuiltinExecute is the EXECUTE check for a call of a built-in function.
+// Only those that system_functions.sql revokes from PUBLIC can fail it. It comes
+// before the arguments are looked at: PostgreSQL checks when the plan starts.
+func checkBuiltinExecute(ctx *Context, name string, nargs int) error {
+	if ctx == nil || ctx.NonSuperuserRole == "" {
+		return nil
+	}
+	if oid := catalog.RevokedBuiltinProc(name, nargs); oid != 0 {
+		return checkRevokedFunctionExecute(ctx, oid, name)
+	}
+	return nil
+}
+
 // checkRevokedFunctionExecute checks the current role's EXECUTE privilege on
 // a built-in function that system_functions.sql revokes from PUBLIC: without
 // a stored ACL, only its owner (the bootstrap superuser) and superusers have
@@ -2855,7 +2868,7 @@ func checkRevokedFunctionExecute(ctx *Context, procOID uint32, name string) erro
 	if !ok {
 		return &ExecError{Code: "XX000", Message: name + ": catalog unavailable"}
 	}
-	obj := aclObject{owner: catalog.BootstrapSuperuserOID, aclText: im.ProcACLText(procOID),
+	obj := aclObject{owner: catalog.BootstrapSuperuserOID, aclText: procACLText(im, procOID, ""),
 		letters: "X", defaultOwner: "X"}
 	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'X', false}}) {
 		return &ExecError{Code: "42501", Message: "permission denied for function " + name}
@@ -11233,14 +11246,21 @@ func buildCatalogPGHeapTuple(ctx *Context, cols []catalog.Column, row Row) (stor
 // loudly (R-B0-3).
 func updateHeapRowCanonicalPG(ctx *Context, rel storage.RelFileNode, cols []catalog.Column,
 	oldTID storage.ItemPointer, newRow Row) (storage.ItemPointer, error) {
-	var newTID storage.ItemPointer
 	if err := ctx.MaterializeWriterXID(); err != nil {
-		return newTID, err
+		return storage.ItemPointer{}, err
 	}
 	tuple, tupleBytes, err := buildCatalogPGHeapTuple(ctx, cols, newRow)
 	if err != nil {
-		return newTID, err
+		return storage.ItemPointer{}, err
 	}
+	return updateCatalogTuple(ctx, rel, oldTID, tuple, tupleBytes)
+}
+
+// updateCatalogTuple is updateHeapRowCanonicalPG for a new version that is
+// built already. The caller has materialized the writer's XID.
+func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.ItemPointer,
+	tuple storage.HeapTuple, tupleBytes []byte) (storage.ItemPointer, error) {
+	var newTID storage.ItemPointer
 	xmax := effectiveWriterXID(ctx)
 	logUpdate := ctx.Pool.LogHeapUpdate()
 

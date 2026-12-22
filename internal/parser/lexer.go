@@ -492,7 +492,7 @@ func (l *lexer) next() (Token, error) {
 		}
 		return Token{Kind: TokenParam, Value: paramStr, Pos: start}, nil
 
-	case c == ',' || c == ';' || c == '(' || c == ')' || c == '.' || c == '*' || c == '[' || c == ']':
+	case c == ',' || c == ';' || c == '(' || c == ')' || c == '.' || c == '*' && !isOpRunChar(l.peekAt(1)) || c == '[' || c == ']':
 		if c == '.' && l.peekAt(1) == '.' {
 			l.pos += 2
 			return Token{Kind: TokenOperator, Value: "..", Pos: start}, nil
@@ -551,7 +551,7 @@ func (l *lexer) next() (Token, error) {
 		l.pos++
 		return Token{Kind: TokenSymbol, Value: ":", Pos: start}, nil
 
-	case isOpRunChar(c) && c != '*':
+	case isOpRunChar(c):
 		// Maximal-munch operator scan — a faithful port of scan.l's
 		// `{operator}` rule (postgres/src/backend/parser/scan.l:886-990),
 		// replacing a hand-maintained allowlist of two-character spellings.
@@ -614,6 +614,10 @@ func (l *lexer) next() (Token, error) {
 			return Token{}, l.errf(start, "operator too long")
 		}
 		l.pos += nchars
+		if run[:nchars] == "*" {
+			// The parsers know the lone star, as in count(*), as a symbol.
+			return Token{Kind: TokenSymbol, Value: "*", Pos: start}, nil
+		}
 		return Token{Kind: TokenOperator, Value: run[:nchars], Pos: start}, nil
 	}
 
@@ -1226,13 +1230,6 @@ func isDollarTagCont(c byte) bool {
 // isOpRunChar reports membership in scan.l's {op_chars} set
 // (postgres/src/backend/parser/scan.l:367) — the alphabet of a PostgreSQL
 // operator name, and therefore of the maximal-munch run scanned above.
-//
-// It is used for the run's CONTINUATION unconditionally, but the run's first
-// character additionally excludes '*': in this lexer '*' is claimed earlier by
-// the {self} case it shares with `, ; ( ) . [ ]`, so a run BEGINNING with '*'
-// (`**`, `*/`, `*<`) still splits. Every other position absorbs '*' normally,
-// which is what `~*`, `!~*` and `#>>` depend on. See the deferral ledger row
-// for M0134-0179.
 func isOpRunChar(c byte) bool {
 	switch c {
 	case '~', '!', '@', '#', '^', '&', '|', '`', '?', '+', '-', '*', '/', '%', '<', '>', '=':

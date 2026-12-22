@@ -687,7 +687,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 						}
 					}
 					// Infer parameter types from comparison contexts.
-					inferred := inferParamTypesFromStmt(ps.Query, ectx.Catalog, declared)
+					inferred := inferParamTypesFromStmt(ps.Query, sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), declared)
 					if inferred != nil {
 						prepStmts.SetParamTypes(ps.Name, inferred)
 					}
@@ -1884,6 +1884,7 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 	wrapped := catalog.WithSearchPath(base, func() []string {
 		return searchPathSchemas(sess)
 	})
+	wrapped.OperatorSchemas = func() []string { return operatorSearchPath(sess) }
 	wrapped.DBOid = dbOid
 	// Carry the session's temp-relation ownership token so the planner drops
 	// other-session temp inheritance children during expansion. Must match
@@ -2692,6 +2693,11 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 			walkCount(bo.Left)
 			walkCount(bo.Right)
 		}
+		if call, ok := e.(*parser.FuncCall); ok && call.Operator != nil {
+			for _, a := range call.Args {
+				walkCount(a)
+			}
+		}
 	}
 	walkCount(whereExpr)
 	for _, a := range setAssigns {
@@ -2715,6 +2721,13 @@ func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []s
 	var walkInfer func(e parser.Expr)
 	walkInfer = func(e parser.Expr) {
 		if e == nil {
+			return
+		}
+		if call, ok := e.(*parser.FuncCall); ok && call.Operator != nil {
+			inferOperatorParams(cat, call, colType, types)
+			for _, a := range call.Args {
+				walkInfer(a)
+			}
 			return
 		}
 		bo, ok := e.(*parser.BinaryOp)

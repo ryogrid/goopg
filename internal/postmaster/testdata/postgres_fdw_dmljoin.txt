@@ -1,0 +1,2043 @@
+# setup
+CREATE FOREIGN TABLE t1 (id int NOT NULL, a int, b text, v numeric(8,2) DEFAULT 5) SERVER s1
+CREATE FOREIGN TABLE t2 (id int NOT NULL, a int, c text, w bigint) SERVER s1
+CREATE FOREIGN TABLE t3 (id int NOT NULL, a int, d varchar(8)) SERVER s1
+CREATE FOREIGN TABLE o2 (id int NOT NULL, a int, c text, w bigint) SERVER s2 OPTIONS (table_name 't2')
+CREATE FOREIGN TABLE nulls (x int, y text) SERVER s1
+CREATE FOREIGN TABLE gen (a int, b int GENERATED ALWAYS AS (a * 2) STORED) SERVER s1
+CREATE FOREIGN TABLE noupd (id int, a int, d varchar(8)) SERVER s1 OPTIONS (table_name 't3', updatable 'false')
+CREATE TABLE loc (a int, b text)
+INSERT INTO loc VALUES (1, 'one'), (2, 'two'), (NULL, NULL)
+CREATE FUNCTION localf(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN $1 + 1; END'
+CREATE VIEW v1 (vid, va, vb) AS SELECT id, a, b FROM t1 WHERE id < 9
+CREATE VIEW vchk AS SELECT id, a, b FROM t1 WHERE a < 3 WITH CHECK OPTION
+CREATE VIEW vj AS SELECT x.id, x.c, y.d FROM t2 x JOIN t3 y ON y.id = x.id
+CREATE VIEW vl AS SELECT x.id, x.c, y.d FROM t2 x LEFT JOIN t3 y ON y.id = x.id
+ALTER SERVER s1 OPTIONS (ADD fdw_startup_cost '1000000')
+ALTER SERVER s2 OPTIONS (ADD fdw_startup_cost '1000000')
+# one statement
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id))
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id
+  - t1(10,0,b1,5.00)
+  + t1(10,0,c1,5.00)
+  - t1(12,2,b0,6.00)
+  + t1(12,2,c0,6.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,c0,4.00)
+\plan UPDATE t1 x SET a = x.a + y.a, b = upper(y.c) || x.b FROM t2 y WHERE x.id = y.id AND y.w > 2
+  = Update on public.t1 x
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET a = (r1.a + r2.a), b = (upper(r2.c) || r1.b) FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w > 2))
+UPDATE t1 x SET a = x.a + y.a, b = upper(y.c) || x.b FROM t2 y WHERE x.id = y.id AND y.w > 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET a = (r1.a + r2.a), b = (upper(r2.c) || r1.b) FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w > 2))
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 x SET a = x.a + y.a, b = upper(y.c) || x.b FROM t2 y WHERE x.id = y.id AND y.w > 2
+  - t1(10,0,b1,5.00)
+  + t1(10,1,C1b1,5.00)
+  - t1(12,2,b0,6.00)
+  + t1(12,4,C0b0,6.00)
+  + t1(6,,C1b0,3.00)
+  - t1(6,1,b0,3.00)
+  + t1(8,3,C0b2,4.00)
+  - t1(8,3,b2,4.00)
+\plan UPDATE t1 SET v = t2.w, a = t2.w, b = t2.id FROM t2 WHERE t1.id = t2.id AND t1.a < 3
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET a = $2, b = $3, v = $4 WHERE ctid = $1
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a < 3)))) FOR UPDATE OF r1
+UPDATE t1 SET v = t2.w, a = t2.w, b = t2.id FROM t2 WHERE t1.id = t2.id AND t1.a < 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a < 3)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET a = $2, b = $3, v = $4 WHERE ctid = $1 [$1 = '(0,2)', $2 = '1', $3 = '2', $4 = '1.00']
+  s1: UPDATE public.t1 SET a = $2, b = $3, v = $4 WHERE ctid = $1 [$1 = '(0,6)', $2 = '3', $3 = '6', $4 = '3.00']
+  s1: UPDATE public.t1 SET a = $2, b = $3, v = $4 WHERE ctid = $1 [$1 = '(0,10)', $2 = '5', $3 = '10', $4 = '5.00']
+  s1: UPDATE public.t1 SET a = $2, b = $3, v = $4 WHERE ctid = $1 [$1 = '(0,12)', $2 = '6', $3 = '12', $4 = '6.00']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET v = t2.w, a = t2.w, b = t2.id FROM t2 WHERE t1.id = t2.id AND t1.a < 3
+  - t1(10,0,b1,5.00)
+  + t1(10,5,10,5.00)
+  - t1(12,2,b0,6.00)
+  + t1(12,6,12,6.00)
+  + t1(2,1,2,1.00)
+  - t1(2,2,b2,1.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,3,6,3.00)
+\plan UPDATE t1 SET v = DEFAULT, a = NULL, b = 'k' FROM t2 WHERE t1.id = t2.id AND t2.c = 'c1'
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET a = NULL::integer, b = 'k'::text, v = 5.00::numeric(8,2) FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.c = 'c1'))
+UPDATE t1 SET v = DEFAULT, a = NULL, b = 'k' FROM t2 WHERE t1.id = t2.id AND t2.c = 'c1'
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET a = NULL::integer, b = 'k'::text, v = 5.00::numeric(8,2) FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.c = 'c1'))
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET v = DEFAULT, a = NULL, b = 'k' FROM t2 WHERE t1.id = t2.id AND t2.c = 'c1'
+  + t1(10,,k,5.00)
+  - t1(10,0,b1,5.00)
+  + t1(2,,k,5.00)
+  - t1(2,2,b2,1.00)
+  + t1(6,,k,5.00)
+  - t1(6,1,b0,3.00)
+\plan UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id))
+UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id))
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id
+  - t1(10,0,b1,5.00)
+  + t1(10,0,d5,5.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,d1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,d2,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,d3,3.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,d4,4.00)
+\plan UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t1.id = t3.id AND t2.a + t3.a > t1.a
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE (((r2.a + r3.a) > r1.a)) AND ((r1.id = r3.id)) AND ((r1.id = r2.id))
+UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t1.id = t3.id AND t2.a + t3.a > t1.a
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE (((r2.a + r3.a) > r1.a)) AND ((r1.id = r3.id)) AND ((r1.id = r2.id))
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t1.id = t3.id AND t2.a + t3.a > t1.a
+  - t1(2,2,b2,1.00)
+  + t1(2,2,d2,1.00)
+\plan UPDATE t1 SET b = o.b || o.id FROM t1 o WHERE t1.id = o.id + 1
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t1 o)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t1 r2 ON (((r1.id = (r2.id + 1))))) FOR UPDATE OF r1
+UPDATE t1 SET b = o.b || o.id FROM t1 o WHERE t1.id = o.id + 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t1 r2 ON (((r1.id = (r2.id + 1))))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,2)', $2 = 'b11']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,3)', $2 = 'b22']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,4)', $2 = 'b03']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,5)', $2 = 'b14']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,6)', $2 = 'b25']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,7)', $2 = 'b06']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,8)', $2 = 'b17']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,9)', $2 = 'b28']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,10)', $2 = 'b09']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,11)', $2 = 'b110']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 [$1 = '(0,12)', $2 = 'b211']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = o.b || o.id FROM t1 o WHERE t1.id = o.id + 1
+  + t1(10,0,b09,5.00)
+  - t1(10,0,b1,5.00)
+  + t1(11,1,b110,5.50)
+  - t1(11,1,b2,5.50)
+  - t1(12,2,b0,6.00)
+  + t1(12,2,b211,6.00)
+  + t1(2,2,b11,1.00)
+  - t1(2,2,b2,1.00)
+  - t1(3,3,b0,1.50)
+  + t1(3,3,b22,1.50)
+  + t1(4,,b03,2.00)
+  - t1(4,,b1,2.00)
+  + t1(5,0,b14,2.50)
+  - t1(5,0,b2,2.50)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,b25,3.00)
+  + t1(7,2,b06,3.50)
+  - t1(7,2,b1,3.50)
+  + t1(8,3,b17,4.00)
+  - t1(8,3,b2,4.00)
+  - t1(9,,b0,4.50)
+  + t1(9,,b28,4.50)
+\plan UPDATE t1 SET a = 0 FROM t2
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET a = 0 FROM public.t2 r2
+UPDATE t1 SET a = 0 FROM t2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET a = 0 FROM public.t2 r2
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET a = 0 FROM t2
+  + t1(1,0,b1,0.50)
+  - t1(1,1,b1,0.50)
+  + t1(11,0,b2,5.50)
+  - t1(11,1,b2,5.50)
+  + t1(12,0,b0,6.00)
+  - t1(12,2,b0,6.00)
+  + t1(2,0,b2,1.00)
+  - t1(2,2,b2,1.00)
+  + t1(3,0,b0,1.50)
+  - t1(3,3,b0,1.50)
+  - t1(4,,b1,2.00)
+  + t1(4,0,b1,2.00)
+  + t1(6,0,b0,3.00)
+  - t1(6,1,b0,3.00)
+  + t1(7,0,b1,3.50)
+  - t1(7,2,b1,3.50)
+  + t1(8,0,b2,4.00)
+  - t1(8,3,b2,4.00)
+  - t1(9,,b0,4.50)
+  + t1(9,0,b0,4.50)
+\plan UPDATE t1 SET a = 0 FROM t2 WHERE t1.id < 3 AND t2.a = 1
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET a = 0 FROM public.t2 r2 WHERE ((r2.a = 1)) AND ((r1.id < 3))
+UPDATE t1 SET a = 0 FROM t2 WHERE t1.id < 3 AND t2.a = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET a = 0 FROM public.t2 r2 WHERE ((r2.a = 1)) AND ((r1.id < 3))
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET a = 0 FROM t2 WHERE t1.id < 3 AND t2.a = 1
+  + t1(1,0,b1,0.50)
+  - t1(1,1,b1,0.50)
+  + t1(2,0,b2,1.00)
+  - t1(2,2,b2,1.00)
+\plan UPDATE t1 SET a = CASE WHEN t2.a IS NULL THEN -1 WHEN t2.a = 1 THEN t1.id ELSE t2.a END FROM t2 WHERE t1.id = t2.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET a = (CASE WHEN (r2.a IS NULL) THEN (-1) WHEN (r2.a = 1) THEN r1.id ELSE r2.a END) FROM public.t2 r2 WHERE ((r1.id = r2.id))
+UPDATE t1 SET a = CASE WHEN t2.a IS NULL THEN -1 WHEN t2.a = 1 THEN t1.id ELSE t2.a END FROM t2 WHERE t1.id = t2.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET a = (CASE WHEN (r2.a IS NULL) THEN (-1) WHEN (r2.a = 1) THEN r1.id ELSE r2.a END) FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET a = CASE WHEN t2.a IS NULL THEN -1 WHEN t2.a = 1 THEN t1.id ELSE t2.a END FROM t2 WHERE t1.id = t2.id
+  - t1(10,0,b1,5.00)
+  + t1(10,10,b1,5.00)
+  - t1(4,,b1,2.00)
+  + t1(4,2,b1,2.00)
+  + t1(6,-1,b0,3.00)
+  - t1(6,1,b0,3.00)
+  + t1(8,0,b2,4.00)
+  - t1(8,3,b2,4.00)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id))
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+  - t1(8,3,b2,4.00)
+\plan DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.a = t3.a
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.a = r3.a)) AND ((r1.id = r2.id))
+DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.a = t3.a
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.a = r3.a)) AND ((r1.id = r2.id))
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.a = t3.a
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(8,3,b2,4.00)
+\plan DELETE FROM t1 USING t1 o WHERE t1.a = o.a AND t1.id > o.id
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t1 r2 WHERE ((r1.id > r2.id)) AND ((r1.a = r2.a))
+DELETE FROM t1 USING t1 o WHERE t1.a = o.a AND t1.id > o.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t1 r2 WHERE ((r1.id > r2.id)) AND ((r1.a = r2.a))
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t1 o WHERE t1.a = o.a AND t1.id > o.id
+  - t1(10,0,b1,5.00)
+  - t1(11,1,b2,5.50)
+  - t1(12,2,b0,6.00)
+  - t1(6,1,b0,3.00)
+  - t1(7,2,b1,3.50)
+  - t1(8,3,b2,4.00)
+\plan DELETE FROM t2 y USING t1 x WHERE x.id = y.id AND x.b IN ('b0', 'b1') AND y.a IS NOT NULL
+  = Delete on public.t2 y
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t2 r1 USING public.t1 r2 WHERE ((r1.id = r2.id)) AND ((r2.b = ANY ('{b0,b1}'::text[]))) AND ((r1.a IS NOT NULL))
+DELETE FROM t2 y USING t1 x WHERE x.id = y.id AND x.b IN ('b0', 'b1') AND y.a IS NOT NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t2 r1 USING public.t1 r2 WHERE ((r1.id = r2.id)) AND ((r2.b = ANY ('{b0,b1}'::text[]))) AND ((r1.a IS NOT NULL))
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t2 y USING t1 x WHERE x.id = y.id AND x.b IN ('b0', 'b1') AND y.a IS NOT NULL
+  - t2(10,1,c1,5)
+  - t2(12,2,c0,6)
+  - t2(4,2,c0,2)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.a = 77
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.a = 77))
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.a = 77
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.a = 77))
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.a = 77
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND false
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1
+  =   ->  Result
+  =         One-Time Filter: false
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND false
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND false
+# RETURNING of one statement
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING *
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r1.a, r1.b, r1.v, r2.id, r2.a, r2.c, r2.w
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING *
+  = 2|2|c1|1.00|2|1|c1|1
+  = 4|NULL|c0|2.00|4|2|c0|2
+  = 6|1|c1|3.00|6|NULL|c1|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r1.a, r1.b, r1.v, r2.id, r2.a, r2.c, r2.w
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING *
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.*, t2.*
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r1.a, r1.b, r1.v, r2.id, r2.a, r2.c, r2.w
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.*, t2.*
+  = 2|2|c1|1.00|2|1|c1|1
+  = 4|NULL|c0|2.00|4|2|c0|2
+  = 6|1|c1|3.00|6|NULL|c1|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r1.a, r1.b, r1.v, r2.id, r2.a, r2.c, r2.w
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.*, t2.*
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.c, t1.b, t2.id, t2.c, t1.b || t2.w
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r2.c, r1.b, r2.id, r2.w
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.c, t1.b, t2.id, t2.c, t1.b || t2.w
+  = c1|c1|2|c1|c11
+  = c0|c0|4|c0|c02
+  = c1|c1|6|c1|c13
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r2.c, r1.b, r2.id, r2.w
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.c, t1.b, t2.id, t2.c, t1.b || t2.w
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE t1 SET b = t2.c, a = 100 FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.a, t1.a, t1.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET a = 100, b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r2.a, r1.a, r1.id
+UPDATE t1 SET b = t2.c, a = 100 FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.a, t1.a, t1.id
+  = 1|100|2
+  = 2|100|4
+  = NULL|100|6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET a = 100, b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r2.a, r1.a, r1.id
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c, a = 100 FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.a, t1.a, t1.id
+  + t1(2,100,c1,1.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,100,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,100,c1,3.00)
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r1.a, r1.b, r1.v
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1
+  = (2,2,c1,1.00)
+  = (4,,c0,2.00)
+  = (6,1,c1,3.00)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r1.a, r1.b, r1.v
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r1.a, r1.b, r1.v, r2.w, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1
+  = 1|(2,1,c1,1)|(2,2,c1,1.00)
+  = 2|(4,2,c0,2)|(4,,c0,2.00)
+  = 3|(6,,c1,3)|(6,1,c1,3.00)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r1.a, r1.b, r1.v, r2.w, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, localf(t2.a), 5 AS five
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r2.a
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, localf(t2.a), 5 AS five
+  = 2|2|5
+  = 4|3|5
+  = 6|NULL|5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r2.a
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, localf(t2.a), 5 AS five
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING 100
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4))
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING 100
+  = 100
+  (3 times)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4))
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING 100
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING CASE WHEN (r2.*)::text IS NOT NULL THEN 16410 END, r2.id
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id
+  = -|t2|2
+  = -|t2|4
+  = -|t2|6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING CASE WHEN (r2.*)::text IS NOT NULL THEN 16410 END, r2.id
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.tableoid::regclass, t2.tableoid::regclass, t2.id
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
+UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id
+  = d1|1|2
+  = d2|2|4
+  = d3|3|6
+  = d4|4|8
+  = d5|5|10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id
+  - t1(10,0,b1,5.00)
+  + t1(10,0,d5,5.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,d1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,d2,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,d3,3.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,d4,4.00)
+\plan UPDATE t1 SET b = o.b || 'x' FROM t1 o WHERE t1.id = o.id AND o.id < 4 RETURNING o.b, t1.b, o.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = (r2.b || 'x') FROM public.t1 r2 WHERE ((r1.id = r2.id)) AND ((r2.id < 4)) RETURNING r2.b, r1.b, r2.id
+UPDATE t1 SET b = o.b || 'x' FROM t1 o WHERE t1.id = o.id AND o.id < 4 RETURNING o.b, t1.b, o.id
+  = b1|b1x|1
+  = b2|b2x|2
+  = b0|b0x|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = (r2.b || 'x') FROM public.t1 r2 WHERE ((r1.id = r2.id)) AND ((r2.id < 4)) RETURNING r2.b, r1.b, r2.id
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = o.b || 'x' FROM t1 o WHERE t1.id = o.id AND o.id < 4 RETURNING o.b, t1.b, o.id
+  - t1(1,1,b1,0.50)
+  + t1(1,1,b1x,0.50)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,b2x,1.00)
+  - t1(3,3,b0,1.50)
+  + t1(3,3,b0x,1.50)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.c, t1.*
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r2.c, r1.id, r1.a, r1.b, r1.v
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.c, t1.*
+  = c1|2|2|b2|1.00
+  = c0|4|NULL|b1|2.00
+  = c1|6|1|b0|3.00
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r2.c, r1.id, r1.a, r1.b, r1.v
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.c, t1.*
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+\plan DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t1.id, t3.*, t2.a
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id)) RETURNING r1.id, r3.id, r3.a, r3.d, r2.a
+DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t1.id, t3.*, t2.a
+  = 2|1|1|d1|1
+  = 4|2|2|d2|2
+  = 6|3|0|d3|NULL
+  = 8|4|1|d4|0
+  = 10|5|2|d5|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id)) RETURNING r1.id, r3.id, r3.a, r3.d, r2.a
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t1.id, t3.*, t2.a
+  - t1(10,0,b1,5.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+  - t1(8,3,b2,4.00)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1 IS NULL, t2 IS NOT NULL, t1.ctid = '(0,2)'
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r1.a, r1.b, r1.v, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r1.ctid
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1 IS NULL, t2 IS NOT NULL, t1.ctid = '(0,2)'
+  = f|t|f
+  = f|t|f
+  = f|f|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r1.a, r1.b, r1.v, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r1.ctid
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1 IS NULL, t2 IS NOT NULL, t1.ctid = '(0,2)'
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.id, (SELECT b FROM loc WHERE loc.a = t2.w)
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r2.id, r2.w
+  =   SubPlan 1
+  =     ->  Seq Scan on public.loc
+  =           Filter: (loc.a = t2.w)
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.id, (SELECT b FROM loc WHERE loc.a = t2.w)
+  = 2|one
+  = 4|two
+  = 6|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r2.id, r2.w
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.id, (SELECT b FROM loc WHERE loc.a = t2.w)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w = 1000 RETURNING t2.id, t1.id
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w = 1000)) RETURNING r2.id, r1.id
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w = 1000 RETURNING t2.id, t1.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w = 1000)) RETURNING r2.id, r1.id
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w = 1000 RETURNING t2.id, t1.id
+# rows of NULLs
+\plan UPDATE nulls SET y = 'was ' || coalesce(nulls.x::text, 'null') FROM t3 WHERE t3.id = 1
+  = Update on public.nulls
+  =   Remote SQL: UPDATE public.nulls SET y = $2 WHERE ctid = $1
+  =   ->  Foreign Scan
+  =         Relations: (public.nulls) INNER JOIN (public.t3)
+  =         Remote SQL: SELECT ... FROM (public.nulls r1 INNER JOIN public.t3 r2 ON (((r2.id = 1)))) FOR UPDATE OF r1
+UPDATE nulls SET y = 'was ' || coalesce(nulls.x::text, 'null') FROM t3 WHERE t3.id = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.nulls r1 INNER JOIN public.t3 r2 ON (((r2.id = 1)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.nulls SET y = $2 WHERE ctid = $1 [$1 = '(0,1)', $2 = 'was null']
+  s1: UPDATE public.nulls SET y = $2 WHERE ctid = $1 [$1 = '(0,2)', $2 = 'was 1']
+  s1: UPDATE public.nulls SET y = $2 WHERE ctid = $1 [$1 = '(0,3)', $2 = 'was 3']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE nulls SET y = 'was ' || coalesce(nulls.x::text, 'null') FROM t3 WHERE t3.id = 1
+\plan UPDATE nulls SET y = coalesce(o.x, -1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x
+  = Update on public.nulls
+  =   Remote SQL: UPDATE public.nulls SET y = $2 WHERE ctid = $1 RETURNING x, y
+  =   ->  Foreign Scan
+  =         Relations: (public.nulls) INNER JOIN (public.nulls o)
+  =         Remote SQL: SELECT ... FROM (public.nulls r1 INNER JOIN public.nulls r2 ON (((NOT (r1.x IS DISTINCT FROM r2.x))))) FOR UPDATE OF r1
+UPDATE nulls SET y = coalesce(o.x, -1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x
+  = (,-1)|(,)|t|NULL
+  = (1,1)|(1,)|f|1
+  = (3,3)|(3,three)|f|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.nulls r1 INNER JOIN public.nulls r2 ON (((NOT (r1.x IS DISTINCT FROM r2.x))))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.nulls SET y = $2 WHERE ctid = $1 RETURNING x, y [$1 = '(0,1)', $2 = '-1']
+  s1: UPDATE public.nulls SET y = $2 WHERE ctid = $1 RETURNING x, y [$1 = '(0,2)', $2 = '1']
+  s1: UPDATE public.nulls SET y = $2 WHERE ctid = $1 RETURNING x, y [$1 = '(0,3)', $2 = '3']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE nulls SET y = coalesce(o.x, -1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x
+\plan DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls IS NULL
+  = Delete on public.nulls
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.nulls r1 USING public.nulls r2 WHERE ((NOT (r1.x IS DISTINCT FROM r2.x))) RETURNING r1.x, r1.y, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.x, r2.y) END
+DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls IS NULL
+  = (,)|(,)|t|t
+  = (1,)|(1,)|f|f
+  = (3,three)|(3,three)|f|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.nulls r1 USING public.nulls r2 WHERE ((NOT (r1.x IS DISTINCT FROM r2.x))) RETURNING r1.x, r1.y, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.x, r2.y) END
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls IS NULL
+  - nulls1
+  - nulls3
+\plan UPDATE nulls SET y = localf(1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x
+  = Update on public.nulls
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.nulls r1 SET y = '2'::text FROM public.nulls r2 WHERE ((NOT (r1.x IS DISTINCT FROM r2.x))) RETURNING r1.x, r1.y, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.x, r2.y) END
+UPDATE nulls SET y = localf(1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x
+  = (,2)|(,)|t|NULL
+  = (1,2)|(1,)|f|1
+  = (3,2)|(3,three)|f|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.nulls r1 SET y = '2'::text FROM public.nulls r2 WHERE ((NOT (r1.x IS DISTINCT FROM r2.x))) RETURNING r1.x, r1.y, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.x, r2.y) END
+  s1: COMMIT TRANSACTION
+\changes UPDATE nulls SET y = localf(1) FROM nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x RETURNING nulls, o, o IS NULL, nulls.x
+\plan DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x AND localf(coalesce(o.x, 1)) = 2 RETURNING nulls, o, o IS NULL, nulls IS NULL
+  = Delete on public.nulls
+  =   Remote SQL: DELETE FROM public.nulls WHERE ctid = $1 RETURNING x, y
+  =   ->  Nested Loop
+  =         Join Filter: (NOT (nulls.x IS DISTINCT FROM o.x))
+  =         ->  Foreign Scan on public.nulls
+  =               Remote SQL: SELECT x, ctid FROM public.nulls FOR UPDATE
+  =         ->  Materialize
+  =               ->  Foreign Scan on public.nulls o
+  =                     Filter: (localf(COALESCE(o.x, 1)) = 2)
+  =                     Remote SQL: SELECT x, y FROM public.nulls
+DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x AND localf(coalesce(o.x, 1)) = 2 RETURNING nulls, o, o IS NULL, nulls IS NULL
+  = (,)|(,)|t|t
+  = (1,)|(1,)|f|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT x, ctid FROM public.nulls FOR UPDATE
+  s1: FETCH 100 FROM cN
+  s1: DECLARE cN CURSOR FOR SELECT x, y FROM public.nulls
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.nulls WHERE ctid = $1 RETURNING x, y [$1 = '(0,1)']
+  s1: DELETE FROM public.nulls WHERE ctid = $1 RETURNING x, y [$1 = '(0,2)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM nulls USING nulls o WHERE nulls.x IS NOT DISTINCT FROM o.x AND localf(coalesce(o.x, 1)) = 2 RETURNING nulls, o, o IS NULL, nulls IS NULL
+  - nulls1
+\plan UPDATE t1 SET b = nulls::text FROM nulls WHERE t1.id = coalesce(nulls.x, 2) RETURNING t1.id, t1.b, nulls
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b
+  =   ->  Foreign Scan
+  =         Filter: (t1.id = COALESCE(nulls.x, 2))
+  =         Relations: (public.t1) INNER JOIN (public.nulls)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.nulls r2 ON (TRUE)) FOR UPDATE OF r1
+UPDATE t1 SET b = nulls::text FROM nulls WHERE t1.id = coalesce(nulls.x, 2) RETURNING t1.id, t1.b, nulls
+  = 2|(,)|(,)
+  = 1|(1,)|(1,)
+  = 3|(3,three)|(3,three)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.nulls r2 ON (TRUE)) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,2)', $2 = '(,)']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,1)', $2 = '(1,)']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,3)', $2 = '(3,three)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = nulls::text FROM nulls WHERE t1.id = coalesce(nulls.x, 2) RETURNING t1.id, t1.b, nulls
+  + t1(1,1,"(1,)",0.50)
+  - t1(1,1,b1,0.50)
+  + t1(2,2,"(,)",1.00)
+  - t1(2,2,b2,1.00)
+  + t1(3,3,"(3,three)",1.50)
+  - t1(3,3,b0,1.50)
+# parameters
+\plan UPDATE t1 SET a = (SELECT max(a) FROM loc) FROM t2 WHERE t1.id = t2.id AND t2.a = (SELECT min(a) FROM loc) RETURNING t1.id, t1.a, t2.a
+  = Update on public.t1
+  =   InitPlan 1
+  =     ->  Aggregate
+  =           ->  Seq Scan on public.loc
+  =   InitPlan 2
+  =     ->  Aggregate
+  =           ->  Seq Scan on public.loc loc_1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET a = $1::integer FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.a = $2::integer)) RETURNING r1.id, r1.a, r2.a
+UPDATE t1 SET a = (SELECT max(a) FROM loc) FROM t2 WHERE t1.id = t2.id AND t2.a = (SELECT min(a) FROM loc) RETURNING t1.id, t1.a, t2.a
+  = 2|2|1
+  = 10|2|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET a = $1::integer FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.a = $2::integer)) RETURNING r1.id, r1.a, r2.a [$1 = '2', $2 = '1']
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET a = (SELECT max(a) FROM loc) FROM t2 WHERE t1.id = t2.id AND t2.a = (SELECT min(a) FROM loc) RETURNING t1.id, t1.a, t2.a
+  - t1(10,0,b1,5.00)
+  + t1(10,2,b1,5.00)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w > (SELECT count(*) FROM loc) RETURNING t2.w
+  = Delete on public.t1
+  =   InitPlan 1
+  =     ->  Aggregate
+  =           ->  Seq Scan on public.loc
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w > $1::bigint)) RETURNING r2.w
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w > (SELECT count(*) FROM loc) RETURNING t2.w
+  = 4
+  = 5
+  = 6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w > $1::bigint)) RETURNING r2.w [$1 = '3']
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w > (SELECT count(*) FROM loc) RETURNING t2.w
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(8,3,b2,4.00)
+PREPARE up(int, text) AS UPDATE t1 SET b = t2.c || $2 FROM t2 WHERE t1.id = t2.id AND t2.w = $1 RETURNING t1.id, t1.b, t2.w
+\plan EXECUTE up(1, 'p')
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = (r2.c || 'p') FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w = 1)) RETURNING r1.id, r1.b, r2.w
+EXECUTE up(1, 'p')
+  = 2|c1p|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = (r2.c || 'p') FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w = 1)) RETURNING r1.id, r1.b, r2.w
+  s1: COMMIT TRANSACTION
+\changes EXECUTE up(1, 'p')
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1p,1.00)
+\plan EXECUTE up(2, 'q')
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = (r2.c || 'q') FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w = 2)) RETURNING r1.id, r1.b, r2.w
+EXECUTE up(2, 'q')
+  = 4|c0q|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = (r2.c || 'q') FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w = 2)) RETURNING r1.id, r1.b, r2.w
+  s1: COMMIT TRANSACTION
+\changes EXECUTE up(2, 'q')
+  - t1(4,,b1,2.00)
+  + t1(4,,c0q,2.00)
+\plan EXECUTE up(NULL, 'q')
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b
+  =   ->  Result
+  =         One-Time Filter: false
+EXECUTE up(NULL, 'q')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+\changes EXECUTE up(NULL, 'q')
+\ext UPDATE t1 SET b = t2.c || $2::text FROM t2 WHERE t1.id = t2.id AND t2.w = $1::int RETURNING t1.id, t1.b, t2.w | 3 | r
+  = 6|c1r|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = (r2.c || 'r') FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w = 3)) RETURNING r1.id, r1.b, r2.w
+  s1: COMMIT TRANSACTION
+\changes 1
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1r,3.00)
+\ext DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w = $1::int | 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w = 3))
+  s1: COMMIT TRANSACTION
+\changes 2
+  - t1(6,1,b0,3.00)
+# row by row over a join
+\plan UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET a = $2 WHERE ctid = $1
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,2)', $2 = '2']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,4)', $2 = '3']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,6)', $2 = NULL]
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,8)', $2 = '1']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,10)', $2 = '2']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,12)', $2 = '3']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id
+  - t1(10,0,b1,5.00)
+  + t1(10,2,b1,5.00)
+  - t1(12,2,b0,6.00)
+  + t1(12,3,b0,6.00)
+  - t1(4,,b1,2.00)
+  + t1(4,3,b1,2.00)
+  + t1(6,,b0,3.00)
+  - t1(6,1,b0,3.00)
+  + t1(8,1,b2,4.00)
+  - t1(8,3,b2,4.00)
+\plan UPDATE t1 SET a = localf(t2.a), b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.*, t1.*
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
+UPDATE t1 SET a = localf(t2.a), b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.*, t1.*
+  = 2|1|c1|1|2|2|c1|1.00
+  = 4|2|c0|2|4|3|c0|2.00
+  = 6|NULL|c1|3|6|NULL|c1|3.00
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)', $2 = '2', $3 = 'c1']
+  s1: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)', $2 = '3', $3 = 'c0']
+  s1: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,6)', $2 = NULL, $3 = 'c1']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET a = localf(t2.a), b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.*, t1.*
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,3,c0,2.00)
+  + t1(6,,c1,3.00)
+  - t1(6,1,b0,3.00)
+\plan UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2, t1
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a, b, v
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
+UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2, t1
+  = (2,1,c1,1)|(2,2,b2,1.00)
+  = (4,2,c0,2)|(4,3,b1,2.00)
+  = (6,,c1,3)|(6,,b0,3.00)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)', $2 = '2']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)', $2 = '3']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,6)', $2 = NULL]
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET a = localf(t2.a) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2, t1
+  - t1(4,,b1,2.00)
+  + t1(4,3,b1,2.00)
+  + t1(6,,b0,3.00)
+  - t1(6,1,b0,3.00)
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t1.id, t2.id
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id
+  =   ->  Foreign Scan
+  =         Filter: (localf((t1.a + t2.a)) > 2)
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t1.id, t2.id
+  = 2|2
+  = 8|8
+  = 12|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,2)', $2 = 'c1']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,8)', $2 = 'c0']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,12)', $2 = 'c0']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t1.id, t2.id
+  - t1(12,2,b0,6.00)
+  + t1(12,2,c0,6.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,c0,4.00)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t2.c, t1.id
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id
+  =   ->  Foreign Scan
+  =         Filter: (localf((t1.a + t2.a)) > 2)
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t2.c, t1.id
+  = c1|2
+  = c0|8
+  = c0|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,2)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,8)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,12)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t2.c, t1.id
+  - t1(12,2,b0,6.00)
+  - t1(2,2,b2,1.00)
+  - t1(8,3,b2,4.00)
+\plan DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id AND localf(t3.a) = t1.a + 1
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1
+  =   ->  Foreign Scan
+  =         Filter: ((t1.a + 1) = localf(t3.a))
+  =         Relations: ((public.t1) INNER JOIN (public.t2)) INNER JOIN (public.t3)
+  =         Remote SQL: SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id AND localf(t3.a) = t1.a + 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id AND localf(t3.a) = t1.a + 1
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, t2.ctid IS NULL
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r2.ctid
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, t2.ctid IS NULL
+  = 2|f
+  = 4|f
+  = 6|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r2.ctid
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, t2.ctid IS NULL
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+\plan UPDATE t1 SET (a, b) = (SELECT l.a, l.b FROM loc l WHERE l.a = t2.w) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.*
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
+  =         SubPlan 1
+UPDATE t1 SET (a, b) = (SELECT l.a, l.b FROM loc l WHERE l.a = t2.w) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.*
+  = 2|1|one|1.00
+  = 4|2|two|2.00
+  = 6|NULL|NULL|3.00
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 4)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)', $2 = '1', $3 = 'one']
+  s1: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)', $2 = '2', $3 = 'two']
+  s1: UPDATE public.t1 SET a = $2, b = $3 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,6)', $2 = NULL, $3 = NULL]
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET (a, b) = (SELECT l.a, l.b FROM loc l WHERE l.a = t2.w) FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.*
+  + t1(2,1,one,1.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,2,two,2.00)
+  + t1(6,,,3.00)
+  - t1(6,1,b0,3.00)
+\plan UPDATE gen SET a = t2.id FROM t2 WHERE gen.a = t2.w RETURNING gen.*, t2.w
+  = Update on public.gen
+  =   Remote SQL: UPDATE public.gen SET a = $2, b = DEFAULT WHERE ctid = $1 RETURNING a, b
+  =   ->  Foreign Scan
+  =         Relations: (public.gen) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r1.a = r2.w)))) FOR UPDATE OF r1
+UPDATE gen SET a = t2.id FROM t2 WHERE gen.a = t2.w RETURNING gen.*, t2.w
+  = 2|4|1
+  = 4|8|2
+  = 6|12|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r1.a = r2.w)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.gen SET a = $2, b = DEFAULT WHERE ctid = $1 RETURNING a, b [$1 = '(0,1)', $2 = '2']
+  s1: UPDATE public.gen SET a = $2, b = DEFAULT WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = '4']
+  s1: UPDATE public.gen SET a = $2, b = DEFAULT WHERE ctid = $1 RETURNING a, b [$1 = '(0,3)', $2 = '6']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE gen SET a = t2.id FROM t2 WHERE gen.a = t2.w RETURNING gen.*, t2.w
+  - gen(1,2)
+  - gen(3,6)
+  + gen(4,8)
+  + gen(6,12)
+\plan DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w
+  = Delete on public.gen
+  =   Remote SQL: DELETE FROM public.gen WHERE ctid = $1 RETURNING a, b
+  =   ->  Foreign Scan
+  =         Relations: (public.gen) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r2.w = 1)) AND ((r1.a = 1)))) FOR UPDATE OF r1
+DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w
+  = 1|2|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.gen r1 INNER JOIN public.t2 r2 ON (((r2.w = 1)) AND ((r1.a = 1)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.gen WHERE ctid = $1 RETURNING a, b [$1 = '(0,1)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM gen USING t2 WHERE gen.a = t2.w AND t2.w = 1 RETURNING gen.*, t2.w
+  - gen(1,2)
+# with a local table
+\plan UPDATE t1 SET b = loc.b FROM t2, loc WHERE t1.id = t2.id AND t2.w = loc.a RETURNING t1.id, t1.b, t2.c, loc.a
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b
+  =   ->  Merge Join
+  =         Merge Cond: (loc.a = t2.w)
+  =         ->  Sort
+  =               Sort Key: loc.a
+  =               ->  Seq Scan on public.loc
+  =         ->  Sort
+  =               Sort Key: t2.w
+  =               ->  Foreign Scan
+  =                     Relations: (public.t1) INNER JOIN (public.t2)
+  =                     Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+UPDATE t1 SET b = loc.b FROM t2, loc WHERE t1.id = t2.id AND t2.w = loc.a RETURNING t1.id, t1.b, t2.c, loc.a
+  = 2|one|c1|1
+  = 4|two|c0|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,2)', $2 = 'one']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,4)', $2 = 'two']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = loc.b FROM t2, loc WHERE t1.id = t2.id AND t2.w = loc.a RETURNING t1.id, t1.b, t2.c, loc.a
+  - t1(2,2,b2,1.00)
+  + t1(2,2,one,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,two,2.00)
+\plan DELETE FROM t1 USING t2, loc WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1 RETURNING b
+  =   ->  Merge Join
+  =         Merge Cond: (loc.a = t2.w)
+  =         ->  Sort
+  =               Sort Key: loc.a
+  =               ->  Seq Scan on public.loc
+  =         ->  Sort
+  =               Sort Key: t2.w
+  =               ->  Foreign Scan
+  =                     Relations: (public.t1) INNER JOIN (public.t2)
+  =                     Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+DELETE FROM t1 USING t2, loc WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b
+  = 1|one|c1|b2
+  = 2|two|c0|b1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING b [$1 = '(0,2)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING b [$1 = '(0,4)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2, loc WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+\plan DELETE FROM loc USING t1, t2 WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b
+  = Delete on public.loc
+  =   ->  Merge Join
+  =         Merge Cond: (loc.a = t2.w)
+  =         ->  Sort
+  =               Sort Key: loc.a
+  =               ->  Seq Scan on public.loc
+  =         ->  Sort
+  =               Sort Key: t2.w
+  =               ->  Foreign Scan
+  =                     Relations: (public.t1) INNER JOIN (public.t2)
+  =                     Remote SQL: SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.b, r2.v) END, r2.b, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.c, r3.w) END, r3.c, r3.w FROM (public.t1 r2 INNER JOIN public.t2 r3 ON (((r2.id = r3.id))))
+DELETE FROM loc USING t1, t2 WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b
+  = 1|one|c1|b2
+  = 2|two|c0|b1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.b, r2.v) END, r2.b, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.c, r3.w) END, r3.c, r3.w FROM (public.t1 r2 INNER JOIN public.t2 r3 ON (((r2.id = r3.id))))
+  s1: FETCH 100 FROM cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM loc USING t1, t2 WHERE t1.id = t2.id AND t2.w = loc.a RETURNING loc.*, t2.c, t1.b
+INSERT INTO loc VALUES (1, 'one'), (2, 'two')
+# subqueries
+\plan DELETE FROM t1 WHERE id IN (SELECT id FROM t2)
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1
+  =   ->  Hash Join
+  =         Hash Cond: (t1.id = t2.id)
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT id, ctid FROM public.t1 FOR UPDATE
+  =         ->  Hash
+  =               ->  HashAggregate
+  =                     Group Key: t2.id
+  =                     ->  Foreign Scan on public.t2
+  =                           Remote SQL: SELECT id, a, c, w FROM public.t2
+DELETE FROM t1 WHERE id IN (SELECT id FROM t2)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT id, ctid FROM public.t1 FOR UPDATE
+  s1: FETCH 100 FROM cN
+  s1: DECLARE cN CURSOR FOR SELECT id, a, c, w FROM public.t2
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,2)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,4)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,6)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,8)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,10)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,12)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 WHERE id IN (SELECT id FROM t2)
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+  - t1(8,3,b2,4.00)
+\plan DELETE FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id AND t2.a > 0) RETURNING id
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id
+  =   ->  Hash Join
+  =         Hash Cond: (t1.id = t2.id)
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT id, ctid FROM public.t1 FOR UPDATE
+  =         ->  Hash
+  =               ->  HashAggregate
+  =                     Group Key: t2.id
+  =                     ->  Foreign Scan on public.t2
+  =                           Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((a > 0))
+DELETE FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id AND t2.a > 0) RETURNING id
+  = 2
+  = 4
+  = 10
+  = 12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT id, ctid FROM public.t1 FOR UPDATE
+  s1: FETCH 100 FROM cN
+  s1: DECLARE cN CURSOR FOR SELECT id, a, c, w FROM public.t2 WHERE ((a > 0))
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,2)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,4)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,10)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,12)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id AND t2.a > 0) RETURNING id
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+\plan UPDATE t1 SET a = 9 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET a = $2 WHERE ctid = $1
+  =   ->  Hash Anti Join
+  =         Hash Cond: (t1.id = t2.id)
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
+  =         ->  Hash
+  =               ->  Foreign Scan on public.t2
+  =                     Remote SQL: SELECT id, a, c, w FROM public.t2
+UPDATE t1 SET a = 9 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
+  s1: FETCH 100 FROM cN
+  s1: DECLARE cN CURSOR FOR SELECT id, a, c, w FROM public.t2
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,1)', $2 = '9']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,3)', $2 = '9']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,5)', $2 = '9']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,7)', $2 = '9']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,9)', $2 = '9']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,11)', $2 = '9']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET a = 9 WHERE NOT EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)
+  - t1(1,1,b1,0.50)
+  + t1(1,9,b1,0.50)
+  - t1(11,1,b2,5.50)
+  + t1(11,9,b2,5.50)
+  - t1(3,3,b0,1.50)
+  + t1(3,9,b0,1.50)
+  - t1(5,0,b2,2.50)
+  + t1(5,9,b2,2.50)
+  - t1(7,2,b1,3.50)
+  + t1(7,9,b1,3.50)
+  - t1(9,,b0,4.50)
+  + t1(9,9,b0,4.50)
+\plan UPDATE t1 SET a = 9 WHERE id NOT IN (SELECT id FROM t2)
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET a = $2 WHERE ctid = $1
+  =   ->  Foreign Scan on public.t1
+  =         Filter: (NOT (ANY (t1.id = (hashed SubPlan 1).col1)))
+  =         Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
+  =         SubPlan 1
+  =           ->  Foreign Scan on public.t2
+  =                 Remote SQL: SELECT id FROM public.t2
+UPDATE t1 SET a = 9 WHERE id NOT IN (SELECT id FROM t2)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
+  s1: FETCH 100 FROM cN
+  s1: DECLARE cN CURSOR FOR SELECT id FROM public.t2
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,1)', $2 = '9']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,3)', $2 = '9']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,5)', $2 = '9']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,7)', $2 = '9']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,9)', $2 = '9']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 [$1 = '(0,11)', $2 = '9']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET a = 9 WHERE id NOT IN (SELECT id FROM t2)
+  - t1(1,1,b1,0.50)
+  + t1(1,9,b1,0.50)
+  - t1(11,1,b2,5.50)
+  + t1(11,9,b2,5.50)
+  - t1(3,3,b0,1.50)
+  + t1(3,9,b0,1.50)
+  - t1(5,0,b2,2.50)
+  + t1(5,9,b2,2.50)
+  - t1(7,2,b1,3.50)
+  + t1(7,9,b1,3.50)
+  - t1(9,,b0,4.50)
+  + t1(9,9,b0,4.50)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND EXISTS (SELECT 1 FROM t3 WHERE t3.id = t2.w AND t3.a > 0)
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1
+  =   ->  Hash Join
+  =         Hash Cond: (t2.w = t3.id)
+  =         ->  Foreign Scan
+  =               Relations: (public.t1) INNER JOIN (public.t2)
+  =               Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  =         ->  Hash
+  =               ->  HashAggregate
+  =                     Group Key: t3.id
+  =                     ->  Foreign Scan on public.t3
+  =                           Remote SQL: SELECT id, a, d FROM public.t3 WHERE ((a > 0))
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND EXISTS (SELECT 1 FROM t3 WHERE t3.id = t2.w AND t3.a > 0)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: DECLARE cN CURSOR FOR SELECT id, a, d FROM public.t3 WHERE ((a > 0))
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,2)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,4)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,8)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,10)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND EXISTS (SELECT 1 FROM t3 WHERE t3.id = t2.w AND t3.a > 0)
+  - t1(10,0,b1,5.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(8,3,b2,4.00)
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t1.a IN (SELECT a FROM t3 WHERE d < 'd3') RETURNING t1.id, t2.id
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id
+  =   ->  Hash Join
+  =         Hash Cond: (t1.a = t3.a)
+  =         ->  Foreign Scan
+  =               Relations: (public.t1) INNER JOIN (public.t2)
+  =               Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  =         ->  Hash
+  =               ->  HashAggregate
+  =                     Group Key: t3.a
+  =                     ->  Foreign Scan on public.t3
+  =                           Remote SQL: SELECT id, a, d FROM public.t3 WHERE ((d < 'd3'))
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t1.a IN (SELECT a FROM t3 WHERE d < 'd3') RETURNING t1.id, t2.id
+  = 2|2
+  = 6|6
+  = 12|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: DECLARE cN CURSOR FOR SELECT id, a, d FROM public.t3 WHERE ((d < 'd3'))
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,2)', $2 = 'c1']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,6)', $2 = 'c1']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,12)', $2 = 'c0']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t1.a IN (SELECT a FROM t3 WHERE d < 'd3') RETURNING t1.id, t2.id
+  - t1(12,2,b0,6.00)
+  + t1(12,2,c0,6.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE t1 SET b = s.d FROM (SELECT x.id, y.d FROM t2 x JOIN t3 y ON x.w = y.id) s WHERE t1.id = s.id RETURNING t1.id, s.d
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r4.d FROM (public.t2 r3 INNER JOIN public.t3 r4 ON (TRUE)) WHERE ((r3.w = r4.id)) AND ((r1.id = r3.id)) RETURNING r1.id, r4.d
+UPDATE t1 SET b = s.d FROM (SELECT x.id, y.d FROM t2 x JOIN t3 y ON x.w = y.id) s WHERE t1.id = s.id RETURNING t1.id, s.d
+  = 2|d1
+  = 4|d2
+  = 6|d3
+  = 8|d4
+  = 10|d5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r4.d FROM (public.t2 r3 INNER JOIN public.t3 r4 ON (TRUE)) WHERE ((r3.w = r4.id)) AND ((r1.id = r3.id)) RETURNING r1.id, r4.d
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = s.d FROM (SELECT x.id, y.d FROM t2 x JOIN t3 y ON x.w = y.id) s WHERE t1.id = s.id RETURNING t1.id, s.d
+  - t1(10,0,b1,5.00)
+  + t1(10,0,d5,5.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,d1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,d2,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,d3,3.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,d4,4.00)
+\plan UPDATE t1 SET b = s.d FROM (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.w = y.id) s WHERE t1.id = s.id RETURNING t1.id, s.d, s
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r4.d FROM (public.t2 r3 LEFT JOIN public.t3 r4 ON (((r3.w = r4.id)))) WHERE ((r1.id = r3.id)) RETURNING r1.id, r4.d, r3.id
+UPDATE t1 SET b = s.d FROM (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.w = y.id) s WHERE t1.id = s.id RETURNING t1.id, s.d, s
+  = 2|d1|(2,d1)
+  = 4|d2|(4,d2)
+  = 6|d3|(6,d3)
+  = 8|d4|(8,d4)
+  = 10|d5|(10,d5)
+  = 12|NULL|(12,)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r4.d FROM (public.t2 r3 LEFT JOIN public.t3 r4 ON (((r3.w = r4.id)))) WHERE ((r1.id = r3.id)) RETURNING r1.id, r4.d, r3.id
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = s.d FROM (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.w = y.id) s WHERE t1.id = s.id RETURNING t1.id, s.d, s
+  - t1(10,0,b1,5.00)
+  + t1(10,0,d5,5.00)
+  + t1(12,2,,6.00)
+  - t1(12,2,b0,6.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,d1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,d2,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,d3,3.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,d4,4.00)
+\plan DELETE FROM t1 USING (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.id = y.id AND x.a = 1) s WHERE t1.id = s.id AND s.d IS NULL
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING (public.t2 r3 LEFT JOIN public.t3 r4 ON (((r3.a = 1)) AND ((r3.id = r4.id)))) WHERE ((r4.d IS NULL)) AND ((r1.id = r3.id))
+DELETE FROM t1 USING (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.id = y.id AND x.a = 1) s WHERE t1.id = s.id AND s.d IS NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING (public.t2 r3 LEFT JOIN public.t3 r4 ON (((r3.a = 1)) AND ((r3.id = r4.id)))) WHERE ((r4.d IS NULL)) AND ((r1.id = r3.id))
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING (SELECT x.id, y.d FROM t2 x LEFT JOIN t3 y ON x.id = y.id AND x.a = 1) s WHERE t1.id = s.id AND s.d IS NULL
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+  - t1(8,3,b2,4.00)
+\plan DELETE FROM t1 USING (SELECT x.id FROM t2 x FULL JOIN t3 y ON x.id = y.id WHERE y.id IS NULL) s WHERE t1.id = s.id
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1
+  =   ->  Hash Anti Join
+  =         Hash Cond: (x.id = y.id)
+  =         ->  Foreign Scan
+  =               Relations: (public.t1) INNER JOIN (public.t2 x)
+  =               Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) FOR UPDATE OF r1
+  =         ->  Hash
+  =               ->  Foreign Scan on public.t3 y
+  =                     Remote SQL: SELECT id, a, d FROM public.t3
+DELETE FROM t1 USING (SELECT x.id FROM t2 x FULL JOIN t3 y ON x.id = y.id WHERE y.id IS NULL) s WHERE t1.id = s.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: DECLARE cN CURSOR FOR SELECT id, a, d FROM public.t3
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,6)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,8)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,10)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,12)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING (SELECT x.id FROM t2 x FULL JOIN t3 y ON x.id = y.id WHERE y.id IS NULL) s WHERE t1.id = s.id
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(6,1,b0,3.00)
+  - t1(8,3,b2,4.00)
+\plan DELETE FROM t1 USING (SELECT id, a FROM t2 WHERE a > 0) s WHERE t1.id = s.id RETURNING s.*, t1.id
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r3 WHERE ((r1.id = r3.id)) AND ((r3.a > 0)) RETURNING r3.id, r3.a, r1.id
+DELETE FROM t1 USING (SELECT id, a FROM t2 WHERE a > 0) s WHERE t1.id = s.id RETURNING s.*, t1.id
+  = 2|1|2
+  = 4|2|4
+  = 10|1|10
+  = 12|2|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r3 WHERE ((r1.id = r3.id)) AND ((r3.a > 0)) RETURNING r3.id, r3.a, r1.id
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING (SELECT id, a FROM t2 WHERE a > 0) s WHERE t1.id = s.id RETURNING s.*, t1.id
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+\plan DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id
+  =   ->  Hash Join
+  =         Hash Cond: (t1.id = s.m)
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT id, ctid FROM public.t1 FOR UPDATE
+  =         ->  Hash
+  =               ->  Subquery Scan on s
+  =                     ->  GroupAggregate
+  =                           Group Key: t2.a
+  =                           ->  Foreign Scan on public.t2
+  =                                 Remote SQL: SELECT id, a FROM public.t2 ORDER BY a ASC NULLS LAST
+DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id
+  = 10|10
+  = 12|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT id, ctid FROM public.t1 FOR UPDATE
+  s1: FETCH 100 FROM cN
+  s1: DECLARE cN CURSOR FOR SELECT id, a FROM public.t2 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,10)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,12)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+\plan DELETE FROM t1 USING vj WHERE t1.id = vj.id RETURNING vj.*, t1.id
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING (public.t2 r3 INNER JOIN public.t3 r4 ON (TRUE)) WHERE ((r3.id = r4.id)) AND ((r1.id = r3.id)) RETURNING r3.id, r3.c, r4.d, r1.id
+DELETE FROM t1 USING vj WHERE t1.id = vj.id RETURNING vj.*, t1.id
+  = 2|c1|d2|2
+  = 4|c0|d4|4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING (public.t2 r3 INNER JOIN public.t3 r4 ON (TRUE)) WHERE ((r3.id = r4.id)) AND ((r1.id = r3.id)) RETURNING r3.id, r3.c, r4.d, r1.id
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING vj WHERE t1.id = vj.id RETURNING vj.*, t1.id
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+\plan DELETE FROM t1 USING vl WHERE t1.id = vl.id AND vl.d IS NULL
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING (public.t2 r3 LEFT JOIN public.t3 r4 ON (((r4.id = r3.id)))) WHERE ((r4.d IS NULL)) AND ((r1.id = r3.id))
+DELETE FROM t1 USING vl WHERE t1.id = vl.id AND vl.d IS NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING (public.t2 r3 LEFT JOIN public.t3 r4 ON (((r4.id = r3.id)))) WHERE ((r4.d IS NULL)) AND ((r1.id = r3.id))
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING vl WHERE t1.id = vl.id AND vl.d IS NULL
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(6,1,b0,3.00)
+  - t1(8,3,b2,4.00)
+# views as the target
+\plan UPDATE v1 SET vb = t2.c || va FROM t2 WHERE v1.vid = t2.id AND t2.w > 1 RETURNING v1.*, t2.w
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w > 1)) AND ((r3.id < 9)))) FOR UPDATE OF r3
+UPDATE v1 SET vb = t2.c || va FROM t2 WHERE v1.vid = t2.id AND t2.w > 1 RETURNING v1.*, t2.w
+  = 4|NULL|NULL|2
+  = 6|1|c11|3
+  = 8|3|c03|4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w > 1)) AND ((r3.id < 9)))) FOR UPDATE OF r3
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b [$1 = '(0,4)', $2 = NULL]
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b [$1 = '(0,6)', $2 = 'c11']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b [$1 = '(0,8)', $2 = 'c03']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE v1 SET vb = t2.c || va FROM t2 WHERE v1.vid = t2.id AND t2.w > 1 RETURNING v1.*, t2.w
+  + t1(4,,,2.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c11,3.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,c03,4.00)
+\plan DELETE FROM v1 USING t2 WHERE v1.vid = t2.id AND t2.a > 0 RETURNING vid, t2.*, v1
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r3 USING public.t2 r2 WHERE ((r3.id = r2.id)) AND ((r2.a > 0)) AND ((r3.id < 9)) RETURNING r3.id, r2.id, r2.a, r2.c, r2.w, r3.a, r3.b
+DELETE FROM v1 USING t2 WHERE v1.vid = t2.id AND t2.a > 0 RETURNING vid, t2.*, v1
+  = 2|2|1|c1|1|(2,2,b2)
+  = 4|4|2|c0|2|(4,,b1)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r3 USING public.t2 r2 WHERE ((r3.id = r2.id)) AND ((r2.a > 0)) AND ((r3.id < 9)) RETURNING r3.id, r2.id, r2.a, r2.c, r2.w, r3.a, r3.b
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM v1 USING t2 WHERE v1.vid = t2.id AND t2.a > 0 RETURNING vid, t2.*, v1
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+\plan UPDATE vchk SET b = t2.c FROM t2 WHERE vchk.id = t2.id AND t2.w < 4
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING a
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w < 4)) AND ((r3.a < 3)))) FOR UPDATE OF r3
+UPDATE vchk SET b = t2.c FROM t2 WHERE vchk.id = t2.id AND t2.w < 4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r2.w < 4)) AND ((r3.a < 3)))) FOR UPDATE OF r3
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING a [$1 = '(0,2)', $2 = 'c1']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING a [$1 = '(0,6)', $2 = 'c1']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE vchk SET b = t2.c FROM t2 WHERE vchk.id = t2.id AND t2.w < 4
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE vchk SET a = t2.w FROM t2 WHERE vchk.id = t2.id RETURNING vchk.id
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r3.a < 3)))) FOR UPDATE OF r3
+UPDATE vchk SET a = t2.w FROM t2 WHERE vchk.id = t2.id RETURNING vchk.id
+  ERROR 44000 new row violates check option for view "vchk"
+      DETAIL Failing row contains (6, 3, null, null).
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r3 INNER JOIN public.t2 r2 ON (((r3.id = r2.id)) AND ((r3.a < 3)))) FOR UPDATE OF r3
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a [$1 = '(0,2)', $2 = '1']
+  s1: UPDATE public.t1 SET a = $2 WHERE ctid = $1 RETURNING id, a [$1 = '(0,6)', $2 = '3']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+\changes UPDATE vchk SET a = t2.w FROM t2 WHERE vchk.id = t2.id RETURNING vchk.id
+# what the server is not asked for
+\plan UPDATE t1 SET b = o2.c FROM o2 WHERE t1.id = o2.id AND o2.w < 4 RETURNING t1.id, o2.c
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id
+  =   ->  Hash Join
+  =         Hash Cond: (t1.id = o2.id)
+  =         ->  Foreign Scan on public.t1
+  =               Remote SQL: SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
+  =         ->  Hash
+  =               ->  Foreign Scan on public.o2
+  =                     Remote SQL: SELECT id, a, c, w FROM public.t2 WHERE ((w < 4))
+UPDATE t1 SET b = o2.c FROM o2 WHERE t1.id = o2.id AND o2.w < 4 RETURNING t1.id, o2.c
+  = 2|c1
+  = 4|c0
+  = 6|c1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
+  s1: FETCH 100 FROM cN
+  s2: DECLARE cN CURSOR FOR SELECT id, a, c, w FROM public.t2 WHERE ((w < 4))
+  s2: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,2)', $2 = 'c1']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,4)', $2 = 'c0']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id [$1 = '(0,6)', $2 = 'c1']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s2: CLOSE cN
+  s2: COMMIT TRANSACTION
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = o2.c FROM o2 WHERE t1.id = o2.id AND o2.w < 4 RETURNING t1.id, o2.c
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan UPDATE noupd SET a = 1 FROM t2 WHERE noupd.id = t2.id
+  ERROR 55000 foreign table "noupd" does not allow updates
+UPDATE noupd SET a = 1 FROM t2 WHERE noupd.id = t2.id
+  ERROR 55000 foreign table "noupd" does not allow updates
+\changes UPDATE noupd SET a = 1 FROM t2 WHERE noupd.id = t2.id
+CREATE FUNCTION trf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE NOTICE ''% % % % %'', TG_WHEN, TG_OP, TG_LEVEL, OLD, NEW; IF TG_OP = ''DELETE'' THEN RETURN OLD; END IF; RETURN NEW; END'
+CREATE TRIGGER tr BEFORE UPDATE ON t1 FOR EACH ROW EXECUTE FUNCTION trf()
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.*, t2.w
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET id = $2, a = $3, b = $4, v = $5 WHERE ctid = $1 RETURNING id, a, b, v
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.*, t2.w
+  = 2|2|c1|1.00|1
+  = 4|NULL|c0|2.00|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET id = $2, a = $3, b = $4, v = $5 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)', $2 = '2', $3 = '2', $4 = 'c1', $5 = '1.00']
+  s1: UPDATE public.t1 SET id = $2, a = $3, b = $4, v = $5 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)', $2 = '4', $3 = NULL, $4 = 'c0', $5 = '2.00']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.*, t2.w
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.*, t2.w
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 3)) RETURNING r1.id, r1.a, r1.b, r1.v, r2.w
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.*, t2.w
+  = 2|2|b2|1.00|1
+  = 4|NULL|b1|2.00|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 3)) RETURNING r1.id, r1.a, r1.b, r1.v, r2.w
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.*, t2.w
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+DROP TRIGGER tr ON t1
+CREATE TRIGGER tr AFTER UPDATE OR DELETE ON t1 FOR EACH ROW EXECUTE FUNCTION trf()
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b, v
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
+  = 1
+  = 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)', $2 = 'c1']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)', $2 = 'c0']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id, a, b, v
+  =   ->  Foreign Scan
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
+  = 1
+  = 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,2)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id, a, b, v [$1 = '(0,4)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+DROP TRIGGER tr ON t1
+CREATE TRIGGER tr AFTER UPDATE OR DELETE ON t1 FOR EACH STATEMENT EXECUTE FUNCTION trf()
+\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 3)) RETURNING r2.w
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
+  = 1
+  = 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 3)) RETURNING r2.w
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t2.w
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+DROP TRIGGER tr ON t1
+# as a part of something else
+\plan WITH u AS (UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, t2.w) SELECT u.id, u.w, loc.b FROM u LEFT JOIN loc ON loc.a = u.w ORDER BY 1
+  = Sort
+  =   Sort Key: u.id
+  =   CTE u
+  =     ->  Update on public.t1
+  =           ->  Foreign Update
+  =                 Remote SQL: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r2.w
+  =   ->  Hash Right Join
+  =         Hash Cond: (loc.a = u.w)
+  =         ->  Seq Scan on public.loc
+  =         ->  Hash
+  =               ->  CTE Scan on u
+WITH u AS (UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, t2.w) SELECT u.id, u.w, loc.b FROM u LEFT JOIN loc ON loc.a = u.w ORDER BY 1
+  = 2|1|one
+  = 4|2|two
+  = 6|3|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r1.id, r2.w
+  s1: COMMIT TRANSACTION
+\changes WITH u AS (UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t1.id, t2.w) SELECT u.id, u.w, loc.b FROM u LEFT JOIN loc ON loc.a = u.w ORDER BY 1
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+\plan WITH s AS MATERIALIZED (SELECT 2 AS k) DELETE FROM t1 USING t2, s WHERE t1.id = t2.id AND t2.w = s.k RETURNING t2.*, k
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1
+  =   CTE s
+  =     ->  Result
+  =   ->  Hash Join
+  =         Hash Cond: (t2.w = s.k)
+  =         ->  Foreign Scan
+  =               Relations: (public.t1) INNER JOIN (public.t2)
+  =               Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  =         ->  Hash
+  =               ->  CTE Scan on s
+WITH s AS MATERIALIZED (SELECT 2 AS k) DELETE FROM t1 USING t2, s WHERE t1.id = t2.id AND t2.w = s.k RETURNING t2.*, k
+  = 4|2|c0|2|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 [$1 = '(0,4)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes WITH s AS MATERIALIZED (SELECT 2 AS k) DELETE FROM t1 USING t2, s WHERE t1.id = t2.id AND t2.w = s.k RETURNING t2.*, k
+  - t1(4,,b1,2.00)
+DO $$ DECLARE n int; r record; BEGIN UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id; GET DIAGNOSTICS n = ROW_COUNT; RAISE NOTICE '%', n; DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w = 1 RETURNING t2.c, t1.id INTO r; RAISE NOTICE '%', r; END $$
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w = 1)) RETURNING r2.c, r1.id
+  s1: COMMIT TRANSACTION
+\changes 3
+  - t1(10,0,b1,5.00)
+  + t1(10,0,c1,5.00)
+  - t1(12,2,b0,6.00)
+  + t1(12,2,c0,6.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,c0,4.00)
+BEGIN
+UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w = 1))
+UPDATE t1 SET b = t1.b || t2.w FROM t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.id, t1.b
+  = 2|c11
+  = 4|b12
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r2.w < 3)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,13)', $2 = 'c11']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,4)', $2 = 'b12']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+SAVEPOINT s
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id
+  s1: SAVEPOINT s2
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id))
+ROLLBACK TO s
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+COMMIT
+  s1: COMMIT TRANSACTION
+  s1: DEALLOCATE ALL
+\changes 4
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c11,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,b12,2.00)
+BEGIN
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id))
+ROLLBACK
+  s1: ABORT TRANSACTION
+\changes 5
+# errors
+\plan UPDATE t3 SET d = 'no' FROM t2 WHERE t3.id = t2.id
+  = Update on public.t3
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t3 r1 SET d = 'no'::character varying(8) FROM public.t2 r2 WHERE ((r1.id = r2.id))
+UPDATE t3 SET d = 'no' FROM t2 WHERE t3.id = t2.id
+  ERROR 23514 new row for relation "t3" violates check constraint "t3_d_check"
+      DETAIL Failing row contains (2, 2, no).
+      CONTEXT remote SQL command: UPDATE public.t3 r1 SET d = 'no'::character varying(8) FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t3 r1 SET d = 'no'::character varying(8) FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: ABORT TRANSACTION
+\changes UPDATE t3 SET d = 'no' FROM t2 WHERE t3.id = t2.id
+\plan UPDATE t3 SET d = t2.c || 'too long' FROM t2 WHERE t3.id = t2.id
+  = Update on public.t3
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t3 r1 SET d = (r2.c || 'too long') FROM public.t2 r2 WHERE ((r1.id = r2.id))
+UPDATE t3 SET d = t2.c || 'too long' FROM t2 WHERE t3.id = t2.id
+  ERROR 22001 value too long for type character varying(8)
+      CONTEXT remote SQL command: UPDATE public.t3 r1 SET d = (r2.c || 'too long') FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t3 r1 SET d = (r2.c || 'too long') FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: ABORT TRANSACTION
+\changes UPDATE t3 SET d = t2.c || 'too long' FROM t2 WHERE t3.id = t2.id
+\plan UPDATE t1 SET id = 1 FROM t2 WHERE t1.id = t2.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET id = 1 FROM public.t2 r2 WHERE ((r1.id = r2.id))
+UPDATE t1 SET id = 1 FROM t2 WHERE t1.id = t2.id
+  ERROR 23505 duplicate key value violates unique constraint "t1_pkey"
+      DETAIL Key (id)=(1) already exists.
+      CONTEXT remote SQL command: UPDATE public.t1 r1 SET id = 1 FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET id = 1 FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: ABORT TRANSACTION
+\changes UPDATE t1 SET id = 1 FROM t2 WHERE t1.id = t2.id
+\plan UPDATE t1 SET a = t1.a / (t2.a - 1) FROM t2 WHERE t1.id = t2.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET a = (r1.a / (r2.a - 1)) FROM public.t2 r2 WHERE ((r1.id = r2.id))
+UPDATE t1 SET a = t1.a / (t2.a - 1) FROM t2 WHERE t1.id = t2.id
+  ERROR 22012 division by zero
+      CONTEXT remote SQL command: UPDATE public.t1 r1 SET a = (r1.a / (r2.a - 1)) FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET a = (r1.a / (r2.a - 1)) FROM public.t2 r2 WHERE ((r1.id = r2.id))
+  s1: ABORT TRANSACTION
+\changes UPDATE t1 SET a = t1.a / (t2.a - 1) FROM t2 WHERE t1.id = t2.id
+\plan UPDATE t1 SET b = c FROM t2 WHERE id = 1
+  ERROR 42702 column reference "id" is ambiguous
+UPDATE t1 SET b = c FROM t2 WHERE id = 1
+  ERROR 42702 column reference "id" is ambiguous
+\changes UPDATE t1 SET b = c FROM t2 WHERE id = 1
+# privileges
+CREATE ROLE dml
+CREATE USER MAPPING FOR dml SERVER s1 OPTIONS (user 'postgres', password_required 'false')
+GRANT UPDATE, DELETE ON t1 TO dml
+SET ROLE dml
+UPDATE t1 SET b = 'x' FROM t2
+  ERROR 42501 permission denied for foreign table t2
+DELETE FROM t1 USING t2
+  ERROR 42501 permission denied for foreign table t2
+RESET ROLE
+GRANT SELECT ON t2 TO dml
+SET ROLE dml
+\plan UPDATE t1 SET b = 'x' FROM t2 WHERE t2.w = 1
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = 'x'::text FROM public.t2 r2 WHERE ((r2.w = 1))
+UPDATE t1 SET b = 'x' FROM t2 WHERE t2.w = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = 'x'::text FROM public.t2 r2 WHERE ((r2.w = 1))
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = 'x' FROM t2 WHERE t2.w = 1
+  - t1(1,1,b1,0.50)
+  + t1(1,1,x,0.50)
+  - t1(10,0,b1,5.00)
+  + t1(10,0,x,5.00)
+  - t1(11,1,b2,5.50)
+  + t1(11,1,x,5.50)
+  - t1(12,2,b0,6.00)
+  + t1(12,2,x,6.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,x,1.00)
+  - t1(3,3,b0,1.50)
+  + t1(3,3,x,1.50)
+  - t1(4,,b1,2.00)
+  + t1(4,,x,2.00)
+  - t1(5,0,b2,2.50)
+  + t1(5,0,x,2.50)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,x,3.00)
+  - t1(7,2,b1,3.50)
+  + t1(7,2,x,3.50)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,x,4.00)
+  - t1(9,,b0,4.50)
+  + t1(9,,x,4.50)
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id
+  ERROR 42501 permission denied for foreign table t1
+RESET ROLE
+GRANT SELECT ON t1 TO dml
+SET ROLE dml
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.id
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 3)) RETURNING r1.id
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.id
+  = 2
+  = 4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 3)) RETURNING r1.id
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 3 RETURNING t1.id
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+RESET ROLE
+# EXPLAIN
+EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id RETURNING t2.w
+  = [
+    {
+      "Plan": {
+        "Node Type": "ModifyTable",
+        "Operation": "Update",
+        "Parallel Aware": false,
+  (26 lines)
+  ]
+EXPLAIN (COSTS OFF) DELETE FROM t1 USING t2 WHERE t1.id = t2.id
+  = Delete on t1
+  =   ->  Foreign Delete
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w
+  = Update on t1 (actual rows=3.00 loops=1)
+  =   ->  Foreign Update (actual rows=3.00 loops=1)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE public.t1 r1 SET b = r2.c FROM public.t2 r2 WHERE ((r1.id = r2.id)) AND ((r2.w < 4)) RETURNING r2.w
+  s1: COMMIT TRANSACTION
+\changes 6
+  - t1(2,2,b2,1.00)
+  + t1(2,2,c1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,c0,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,c1,3.00)
+# with remote estimates
+ALTER SERVER s1 OPTIONS (ADD use_remote_estimate 'true')
+\plan UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id
+  = Update on public.t1
+  =   ->  Foreign Update
+  =         Remote SQL: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2
+  s1: EXPLAIN SELECT id, a, d FROM public.t3
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 ORDER BY id ASC NULLS LAST FOR UPDATE
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer))) FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY w ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((w = ((SELECT null::integer)::integer)))
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id))))
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: COMMIT TRANSACTION
+UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id
+  = d1|1|2
+  = d2|2|4
+  = d3|3|6
+  = d4|4|8
+  = d5|5|10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2
+  s1: EXPLAIN SELECT id, a, d FROM public.t3
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 ORDER BY id ASC NULLS LAST FOR UPDATE
+  s1: EXPLAIN SELECT id, a, b, v, ctid FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer))) FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY w ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((w = ((SELECT null::integer)::integer)))
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, d FROM public.t3 WHERE ((((SELECT null::bigint)::bigint) = id))
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r2.w ASC NULLS LAST FOR UPDATE OF r1
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id))))
+  s1: EXPLAIN SELECT CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END, r2.w, r2.id, r3.d, CASE WHEN (r3.*)::text IS NOT NULL THEN ROW(r3.id, r3.a, r3.d) END FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) ORDER BY r2.id ASC NULLS LAST
+  s1: EXPLAIN SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.w = r3.id)))) FOR UPDATE OF r1
+  s1: UPDATE public.t1 r1 SET b = r3.d FROM (public.t2 r2 INNER JOIN public.t3 r3 ON (TRUE)) WHERE ((r2.w = r3.id)) AND ((r1.id = r2.id)) RETURNING r3.d, r2.w, r1.id
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = t3.d FROM t2, t3 WHERE t1.id = t2.id AND t2.w = t3.id RETURNING t3.d, t2.w, t1.id
+  - t1(10,0,b1,5.00)
+  + t1(10,0,d5,5.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,d1,1.00)
+  - t1(4,,b1,2.00)
+  + t1(4,,d2,2.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,d3,3.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,d4,4.00)
+\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t2.c, t1.id
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id
+  =   ->  Foreign Scan
+  =         Filter: (localf((t1.a + t2.a)) > 2)
+  =         Relations: (public.t1) INNER JOIN (public.t2)
+  =         Remote SQL: SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, a, ctid FROM public.t1 FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2
+  s1: EXPLAIN SELECT id, a, ctid FROM public.t1 ORDER BY id ASC NULLS LAST FOR UPDATE
+  s1: EXPLAIN SELECT id, a, ctid FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer))) FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: COMMIT TRANSACTION
+DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t2.c, t1.id
+  = c1|2
+  = c0|8
+  = c0|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT id, a, ctid FROM public.t1 FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2
+  s1: EXPLAIN SELECT id, a, ctid FROM public.t1 ORDER BY id ASC NULLS LAST FOR UPDATE
+  s1: EXPLAIN SELECT id, a, ctid FROM public.t1 WHERE ((id = ((SELECT null::integer)::integer))) FOR UPDATE
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 ORDER BY id ASC NULLS LAST
+  s1: EXPLAIN SELECT id, a, c, w FROM public.t2 WHERE ((((SELECT null::integer)::integer) = id))
+  s1: EXPLAIN SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,2)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,8)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,12)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND localf(t1.a + t2.a) > 2 RETURNING t2.c, t1.id
+  - t1(12,2,b0,6.00)
+  - t1(2,2,b2,1.00)
+  - t1(8,3,b2,4.00)

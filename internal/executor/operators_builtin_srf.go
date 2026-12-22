@@ -86,6 +86,9 @@ func (o *builtinSRFScanOp) Open(ctx *Context) error {
 	if !ok {
 		return &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", o.plan.Func)}
 	}
+	if err := checkBuiltinExecute(ctx, o.plan.Func, len(o.plan.Args)); err != nil {
+		return err
+	}
 	// Correlated arguments see the current lateral outer row, as in
 	// fromRegexpSplitToTableOp.Open.
 	var outerRow Row
@@ -120,6 +123,9 @@ func builtinSRFSetofValues(name string, args []Datum, ctx *Context) ([]Datum, er
 	fn, ok := builtinSRFFuncs[name]
 	if !ok {
 		return nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", name)}
+	}
+	if err := checkBuiltinExecute(ctx, name, len(args)); err != nil {
+		return nil, err
 	}
 	for _, d := range args {
 		if d.IsNull() && !builtinSRFNotStrict[name] {

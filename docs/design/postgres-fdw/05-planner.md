@@ -110,24 +110,52 @@ For the first two a **syntactic pass** runs after planning: bottom-up over `Join
 of the same server, it builds the joinrel info from the node's own type and clauses and calls the same `foreign_join_ok` and costing;
 the cheaper alternative is kept. LATERAL is not pushed (upstream does not push it either).
 
+As built (`internal/optimizer/foreignjointree.go`): the pass runs right after the search, while the relations of the FROM list still have the coordinates in which they
+were written. It also takes subqueries and views apart that only select columns of foreign tables, and makes new contexts from those of their planned scans. If a
+FROM list has such a subquery under an outer join, the pass is tried before the search, because the search would take the subquery for a relation of its own; the
+result is used only if the server can compute the whole FROM list. Views with `security_barrier`, subqueries with row marks, conditions on an outer query's row and,
+under an outer join, queries that may read a subquery's row as a value are not pushed. The merged column of `FULL JOIN ... USING` is computed above the scan.
+
 Core's precondition (`set_foreign_rel_properties`, `relnode.c:588-619`) is same server OID and same effective `checkAsUser` — the *user*, not the mapping: two users
 sharing a PUBLIC mapping are not joined remotely. If the match relied on "no checkAsUser = current user", the plan depends on the role (§7).
+
+As built (`internal/optimizer/foreignjoin.go`, `internal/contrib/postgresfdw/join.go`):
+
+- A joined scan is a `ForeignScan` with `Rels` set and a synthetic table that describes its output. The output has every column of the inputs, in the order of
+  the search's coordinates; columns that nobody reads above are NULL. `RelColumn` leads back to the base column.
+- A relation has two numbers: `RTID` (goopg's own) and `RTIndex`, PostgreSQL's range table index with entries for joins and subqueries
+  (`foreignrtable.go`). The remote aliases `rN` and subquery aliases use the second, so that the SQL is upstream's.
+- `foreignJoinNeed` is the reltarget: what the statement reads, less the conditions that the join checked. A condition is recognised by its position,
+  or by the positions of all column references in it.
+- For a whole-row reference to the nullable side the scan also fetches upstream's `CASE WHEN (rN.*)::text IS NOT NULL` value, and marks
+  the columns as null-extended if it is NULL.
+- Conditions that WHERE puts above an outer join are taken along (`tookPushed`); the filter for them is then not built.
+- `foreignclause.go` corrects three errors of the join search, for statements with foreign tables only so that other plans stay as they are:
+  a condition of an outer join on its preserved side could be applied at a later join, conditions of an inner join were checked again
+  at the outer join above it, and `a RIGHT JOIN b` at the head of a chain got relids with the sides exchanged. The first and the last
+  give wrong results for local tables too.
+- Open: `tryPartitionwiseJoin` makes child joinrels of local scans only, so joins of foreign partitions are done here.
 
 The EPQ-only outer path of upstream is not built (see README, deviations). Locking is handled remotely (§6).
 
 ## 5. Upper relations
 
 Port of `postgresGetForeignUpperPaths` for the stages `GROUP_AGG`, `ORDERED`, `FINAL`. goopg plans these stages on finished nodes,
-so the hook receives the input's `RelOptInfo` through `searchedRelOf(node)`.
+so the pass finds the input's relation below them (`foreignInputOf`).
 
 - GROUP_AGG: `foreign_grouping_ok` (:6513); no local conditions below; HAVING split into remote and local; grouping sets are refused.
-  The `ForeignScan` output schema equals `Aggregate.Output()`. Replacing the node needs more than a new return type: the HAVING `Filter` is built
-  before the election and holds the `*Aggregate` pointer, later name resolution can append passthrough columns to it, and
-  `electOrderedGrouping` overwrites it. So: freeze the schema after `prefetchFuncDepPassthroughs`, elect, then re-point the HAVING filter (or drop it when shipped),
-  skip `electOrderedGrouping` for a foreign result, and keep the detached `*Aggregate` as the resolution surface only.
 - ORDERED: `add_foreign_ordered_paths` (:6902).
-- FINAL: `add_foreign_final_paths` (:7040). Applies to a SELECT with LIMIT/OFFSET **or row marks**, never with set-returning functions in the target list. LIMIT/OFFSET must be shippable; never with `WITH TIES`; not when a local condition remains.
-  goopg has no FINAL upperrel; the step is applied where the `Limit` node would be built, with upstream's cost formula.
+- FINAL: `add_foreign_final_paths` (:7040). LIMIT/OFFSET must be shippable; never with `WITH TIES`, nor with set-returning functions in the target list; not when a local condition remains.
+
+As built (`foreignupper.go`): not one hook per stage while goopg stacks the nodes, but one pass (`pushForeignUpper`) over the finished
+stack `Project / Limit / Sort / HAVING Filter / Aggregate`. By then the names are resolved, the aggregate's columns are final and
+`electOrderedGrouping` has run, so nothing has to be frozen or re-pointed. The pass offers these paths, in upstream's order and through `addPath`:
+the local plan, the foreign grouping with a local Sort and LIMIT, and the foreign grouping with ORDER BY and LIMIT.
+`FdwUpperRoutine` has `GetForeignGroupingPaths` and `GetForeignFinalPath` for that; the final target list goes to the server where it can, as upstream's does.
+Below DISTINCT, window functions and set-returning functions only the `Aggregate` is replaced, by a scan with the same columns
+(`pushForeignGroupingBelow`). A Sort is added where the node above relied on the order that the local grouping had.
+
+The value of an aggregate must have the type that goopg gives it; else the grouping stays here.
 
 DISTINCT, window functions and set operations are not pushed by upstream 18 and stay local; the sort a DISTINCT needs is pushed.
 
@@ -136,7 +164,7 @@ DISTINCT, window functions and set operations are not pushed by upstream 18 and 
 Foreign relations are excluded from the local lock set. As in `deparseLockingClause` (:1479), the remote query gets
 `FOR UPDATE`/`FOR SHARE` when the relation is the target of UPDATE/DELETE or has a row mark: KEY SHARE and SHARE → `FOR SHARE`, NO KEY UPDATE and UPDATE → `FOR UPDATE`; NOWAIT and SKIP LOCKED are not transmitted; in pushed joins `OF rN`.
 As in `transformLockingClause`, a clause covers the relations inside a subquery or view it names; `lockScope` in the planner state carries it down, so that the wrapper knows the lock (`ForeignScan.RowMark`) when it plans.
-If one foreign path covers the whole query it replaces the `LockRows` node (FINAL above); otherwise the node remains and passes foreign rows through.
+If one foreign scan answers the whole query there is no `LockRows` node (`foreignScanIsAll`, for a wrapper with `FdwUpperRoutine`); otherwise the node remains and passes foreign rows through.
 
 ## 7. Plan caching
 

@@ -54,6 +54,7 @@ const (
 	pgAttributeOffIdentity   = 89
 	pgAttributeOffGenerated  = 90
 	pgAttributeOffIsDropped  = 91
+	pgAttributeOffCollation  = 96
 )
 
 // Namespace OIDs — matching upstream's bootstrap constants.
@@ -685,6 +686,12 @@ type PGAttributeRow struct {
 	// MissingVal is the attmissingval array's bytes, "" for none; filled by
 	// loadUserTablesFromHeap's full decode. P0-E32.
 	MissingVal string
+	// AttCollation is attcollation, decoded by the PG-physical decoder only.
+	AttCollation uint32
+	// StatTarget, Options and FDWOptions are attstattarget, attoptions and
+	// attfdwoptions, filled like MissingVal; the options are array literals.
+	StatTarget          *int
+	Options, FDWOptions string
 }
 
 // PGTypeRow is the v0 on-disk shape of one pg_type tuple.
@@ -1060,6 +1067,7 @@ func DecodePGAttributePhysicalRow(data []byte) (PGAttributeRow, error) {
 		AttIdentity:  data[pgAttributeOffIdentity],
 		AttGenerated: data[pgAttributeOffGenerated],
 		AttTypMod:    int32(binary.LittleEndian.Uint32(data[pgAttributeOffTypMod : pgAttributeOffTypMod+4])),
+		AttCollation: binary.LittleEndian.Uint32(data[pgAttributeOffCollation : pgAttributeOffCollation+4]),
 	}
 	if !r.AttIsDropped && r.AttTypID == 0 {
 		return r, fmt.Errorf("pg_attribute.atttypid: invalid 0")
@@ -1536,6 +1544,7 @@ func decodePGIndexOIDVector(data []byte, off int) ([]uint32, int, bool) {
 type PGStatisticRow struct {
 	StaRelid    uint32    // starelid — owning relation OID
 	StaAttNum   int16     // staattnum — column number (1-based)
+	StaInherit  bool      // stainherit — statistics of the inheritance tree
 	StaNullFrac float32   // stanullfrac
 	StaWidth    int32     // stawidth (avg column width in bytes)
 	StaDistinct float32   // stadistinct (<0 → fraction; >0 → count)
@@ -1562,6 +1571,7 @@ const pgStatisticPhysicalFixed = 72
 const (
 	pgStatOffStaRelid    = 0
 	pgStatOffStaAttNum   = 4
+	pgStatOffStaInherit  = 6
 	pgStatOffStaNullFrac = 8 // after bool + 1 pad → aligned to 4
 	pgStatOffStaWidth    = 12
 	pgStatOffStaDistinct = 16
@@ -1584,6 +1594,7 @@ func DecodePGStatisticPhysicalRow(data []byte, bitmap []byte) (PGStatisticRow, e
 	r.StaRelid = binary.LittleEndian.Uint32(data[pgStatOffStaRelid : pgStatOffStaRelid+4])
 	r.StaAttNum = int16(binary.LittleEndian.Uint16(data[pgStatOffStaAttNum : pgStatOffStaAttNum+2]))
 	// float4 stored as IEEE-754 little-endian
+	r.StaInherit = data[pgStatOffStaInherit] != 0
 	r.StaNullFrac = math.Float32frombits(binary.LittleEndian.Uint32(data[pgStatOffStaNullFrac : pgStatOffStaNullFrac+4]))
 	r.StaWidth = int32(binary.LittleEndian.Uint32(data[pgStatOffStaWidth : pgStatOffStaWidth+4]))
 	r.StaDistinct = math.Float32frombits(binary.LittleEndian.Uint32(data[pgStatOffStaDistinct : pgStatOffStaDistinct+4]))

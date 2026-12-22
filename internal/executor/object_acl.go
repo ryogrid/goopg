@@ -3,6 +3,7 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -123,7 +124,7 @@ func (t aclTarget) aclText(im *catalog.InMemory) string {
 	case catalog.ACLKindSchema:
 		return im.NamespaceACLText(t.obj.OID, owner)
 	case catalog.ACLKindFunction:
-		return im.ProcACLText(t.obj.OID, owner)
+		return procACLText(im, t.obj.OID, owner)
 	case catalog.ACLKindForeignServer:
 		return im.ForeignServerACLText(t.obj.OID, owner)
 	case catalog.ACLKindForeignDataWrapper:
@@ -232,6 +233,10 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 			}
 			if r != nil {
 				out = append(out, aclRoutineTarget(r))
+			} else if t, ok, err := aclBuiltinTarget(item); err != nil {
+				return nil, err
+			} else if ok {
+				out = append(out, t)
 			}
 		}
 		return out, nil
@@ -317,6 +322,31 @@ func aclRoutineTarget(r *catalog.Routine) aclTarget {
 		name: r.Name, owner: r.OwnerOrDefault(), allowed: "X", world: true}
 }
 
+// aclBuiltinTarget is a built-in function whose ACL goopg keeps.
+func aclBuiltinTarget(item parser.DropFunctionItem) (aclTarget, bool, error) {
+	argTypes := make([]catalog.Type, len(item.Args))
+	for i, a := range item.Args {
+		argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
+	}
+	oid, ok, err := builtinFunctionOID(item.Name, argTypes, item.Args != nil, 0)
+	if err != nil {
+		return aclTarget{}, false, err
+	}
+	if !ok && slices.ContainsFunc(catalog.BuiltinProcOIDsByName(strings.ToLower(item.Name.Name)), catalog.BuiltinProcHasInitACL) {
+		return aclTarget{}, false, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s%s does not exist", item.Name.String(), routineArgListStr(argTypes))}
+	}
+	if !catalog.BuiltinProcHasInitACL(oid) {
+		return aclTarget{}, false, nil
+	}
+	return builtinACLTarget(oid), true, nil
+}
+
+func builtinACLTarget(oid uint32) aclTarget {
+	name, _ := catalog.RegprocName(oid)
+	return aclTarget{obj: ACLObject{Kind: ACLFunction, OID: oid}, kind: catalog.ACLKindFunction,
+		name: name, owner: catalog.BootstrapSuperuserOID, allowed: "X"}
+}
+
 // aclTargetsInSchema lists a schema's relations or routines, by OID.
 func (o *ddlOp) aclTargetsInSchema(im *catalog.InMemory, class, schema string, dbOid uint32) []aclTarget {
 	var out []aclTarget
@@ -344,8 +374,8 @@ func (o *ddlOp) aclTargetsInSchema(im *catalog.InMemory, class, schema string, d
 	return out
 }
 
-// aclRoutine is LookupFuncWithArgs. It returns nil for a built-in function and
-// for an aggregate, whose ACLs goopg does not keep.
+// aclRoutine is LookupFuncWithArgs. It returns nil for a built-in function
+// (aclBuiltinTarget) and for an aggregate, whose ACL goopg does not keep.
 func (o *ddlOp) aclRoutine(im *catalog.InMemory, class string, item parser.DropFunctionItem, dbOid uint32) (*catalog.Routine, error) {
 	rs := routineRegistry(o.ctx)
 	noun := class

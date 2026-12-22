@@ -121,7 +121,7 @@ func TestForeignServerRegistry(t *testing.T) {
 		"srv1",                                  // srvname
 		"10",                                    // srvowner
 		strconv.FormatUint(uint64(fdw.OID), 10), // srvfdw → FDW OID
-		"", "", "", "",                          // srvtype, srvversion, srvacl, srvoptions (NULL)
+		VirtualNull, VirtualNull, "", "",        // srvtype, srvversion, srvacl, srvoptions (NULL)
 	}
 	if len(srvrow) != len(want) {
 		t.Fatalf("server row width %d, want %d", len(srvrow), len(want))

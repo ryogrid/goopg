@@ -54,8 +54,8 @@ func TestPort_ExtensionRestart(t *testing.T) {
 		ALTER EXTENSION pg_prewarm ADD TABLE member;
 		ALTER EXTENSION pg_prewarm ADD TABLE left_again;
 		ALTER EXTENSION pg_prewarm DROP TABLE left_again;
-		CREATE OPERATOR ext.+++ (LEFTARG = int, RIGHTARG = int, FUNCTION = int4lt);
-		ALTER EXTENSION pg_prewarm ADD OPERATOR ext.+++ (int, int);
+		CREATE OPERATOR ext.<+> (LEFTARG = int, RIGHTARG = int, FUNCTION = int4lt);
+		ALTER EXTENSION pg_prewarm ADD OPERATOR ext.<+> (int, int);
 		CREATE TEXT SEARCH CONFIGURATION ext.conf (COPY = pg_catalog.english);
 		ALTER EXTENSION pg_prewarm ADD TEXT SEARCH CONFIGURATION ext.conf;`)
 	n.SafePSQL("postgres", "CREATE DATABASE other")
@@ -70,7 +70,7 @@ func TestPort_ExtensionRestart(t *testing.T) {
 		"postgres": `pg_prewarm|ext_owner|ext|t|1.1|prewarm relation data
 plpgsql|postgres|pg_catalog|f|1.0|PL/pgSQL procedural language
 function ext.pg_prewarm(regclass,text,text,bigint,bigint)
-operator ext.+++(integer,integer)
+operator ext.<+>(integer,integer)
 table member
 text search configuration ext.conf
 type member
@@ -96,7 +96,7 @@ function pg_prewarm(regclass,text,text,bigint,bigint)`,
 	if _, err := n.PSQL("postgres", "DROP TABLE member"); err == nil || !strings.Contains(err.Error(), "because extension pg_prewarm requires it") {
 		t.Errorf("DROP TABLE of a member: %v", err)
 	}
-	n.SafePSQL("postgres", "DROP TABLE left_again; ALTER TABLE member SET SCHEMA ext; ALTER EXTENSION pg_prewarm UPDATE; ALTER EXTENSION pg_prewarm DROP OPERATOR ext.+++ (int, int); ALTER EXTENSION pg_prewarm SET SCHEMA public")
+	n.SafePSQL("postgres", "DROP TABLE left_again; ALTER TABLE member SET SCHEMA ext; ALTER EXTENSION pg_prewarm UPDATE; ALTER EXTENSION pg_prewarm DROP OPERATOR ext.<+> (int, int); ALTER EXTENSION pg_prewarm SET SCHEMA public")
 	n.SafePSQL("other", "DROP EXTENSION pg_prewarm")
 
 	cmd := n.PSQLCommandsCmd(n.ConnStr())
@@ -119,7 +119,7 @@ function pg_prewarm(regclass,text,text,bigint,bigint)`,
 	}
 
 	n.Restart()
-	want["postgres"] = strings.NewReplacer("|ext|", "|public|", "operator ext.+++(integer,integer)\n", "", " ext.conf", " conf", "|1.1|", "|1.2|",
+	want["postgres"] = strings.NewReplacer("|ext|", "|public|", "operator ext.<+>(integer,integer)\n", "", " ext.conf", " conf", "|1.1|", "|1.2|",
 		"function ext.pg", "function autoprewarm_dump_now()\nfunction autoprewarm_start_worker()\nfunction pg").Replace(want["postgres"])
 	want["other"] = "plpgsql|postgres|pg_catalog|f|1.0|PL/pgSQL procedural language"
 	check("after the second restart")

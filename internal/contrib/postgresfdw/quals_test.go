@@ -27,9 +27,6 @@ var declined = map[string]string{
 	"pi() > f8":                      "constant call not in foldable.tsv",
 	"f_ext(1) = c1":                  "constant call of a user function",
 	"f_over_ext('a') = c1":           "constant call of a user function",
-	"c1 === 1":                       "goopg's lexer knows only built-in operator names",
-	"c1 === i2":                      "goopg's lexer knows only built-in operator names",
-	"f_ext(c1) === c2":               "goopg's lexer knows only built-in operator names",
 }
 
 // planned lists conditions PostgreSQL's planner rewrites through an equivalence
@@ -220,24 +217,26 @@ func TestAggregatesMatchPostgresFdw(t *testing.T) {
 	}
 }
 
-// TestUserOperator deparses a node by hand, as goopg cannot parse the operator.
-func TestUserOperator(t *testing.T) {
+// TestOperatorOfExtension: a user-defined operator is sent only while a listed
+// extension has it as a member, always with its schema.
+func TestOperatorOfExtension(t *testing.T) {
 	f := newFixture(t)
-	c1 := &rexpr.Var{Base: rexpr.Base{TypeOID: 23, TypeMod: -1}, RTIndex: 1, AttNo: 1}
-	for _, o := range f.mem.ListUserOperators() {
-		op := f.cat.Oper(o.OID)
-		n := &rexpr.OpExpr{Base: rexpr.Base{TypeOID: 16, TypeMod: -1}, Op: op.OID, Func: op.Code, Args: []rexpr.Node{c1, c1}}
-		remote, _ := ClassifyConditions(f.cat, f.rel, []rexpr.Node{n})
-		if o.Name == "====" { // not in the extension
-			if len(remote) != 0 {
-				t.Error("==== is sent")
-			}
-			continue
+	for cond, want := range map[string]string{
+		"c1 === c2":                       "((c1 OPERATOR(public.===) c2))",
+		"c1 operator(public.===) c2 + 1":  "((c1 OPERATOR(public.===) (c2 + 1)))",
+		"c1 === any (array[c2, 3])":       "((c1 OPERATOR(public.===) ANY (ARRAY[c2, 3])))",
+		"NOT (c1 === c2)":                 "((NOT (c1 OPERATOR(public.===) c2)))",
+		"c1 === c2 OR c1 ==== c2":         "-", // ==== is not in the extension
+		"c1 ==== c2":                      "-",
+		"c1 operator(public.====) c2 + 1": "-",
+	} {
+		if got, _, reason := f.remoteWhere(t, f.scope, cond, &Params{}); got != want {
+			t.Errorf("%s: got %s %s, want %s", cond, got, reason, want)
 		}
-		stmt, err := DeparseSelectStmtForRel(f.cat, f.rel, nil, remote, nil, false, &Params{})
-		if err != nil || !strings.HasSuffix(stmt.SQL, " WHERE ((c1 OPERATOR(public.===) c1))") {
-			t.Error(stmt.SQL, err)
-		}
+	}
+	f.rel.Server.ShippableExtensions = nil
+	if got, _, _ := f.remoteWhere(t, f.scope, "c1 === c2", &Params{}); got != "-" {
+		t.Error(got)
 	}
 }
 

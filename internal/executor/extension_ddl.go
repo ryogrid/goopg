@@ -359,19 +359,7 @@ func (o *ddlOp) runScript(sql, file string) error {
 // scriptError is script_error_callback. PostgreSQL reports an error with a
 // position as an internal query; goopg shows the statement as context instead.
 func scriptError(err error, stmt, file string, line int) error {
-	var ee *ExecError
-	var se *parser.SyntaxError
-	switch {
-	case errors.As(planErrorAsExec(err), &ee):
-	case errors.As(err, &se):
-		ee = &ExecError{Code: cmp.Or(se.Code, "42601"), Message: se.Message, Hint: se.Hint}
-		if !se.Raw {
-			ee.Message = fmt.Sprintf("syntax error at or near \"%s\"", se.Message)
-		}
-	default:
-		return err
-	}
-	out := *ee
+	out := *scriptExecError(err)
 	out.Pos = 0
 	lines := []string{fmt.Sprintf("extension script file \"%s\"", file)}
 	if line > 0 {
@@ -384,6 +372,23 @@ func scriptError(err error, stmt, file string, line int) error {
 	return &out
 }
 
+// scriptExecError is an error of parsing, planning or executing a statement.
+func scriptExecError(err error) *ExecError {
+	var ee *ExecError
+	var se *parser.SyntaxError
+	switch {
+	case errors.As(planErrorAsExec(err), &ee):
+	case errors.As(err, &se):
+		ee = &ExecError{Code: cmp.Or(se.Code, "42601"), Message: se.Message, Hint: se.Hint, Pos: se.Pos}
+		if !se.Raw {
+			ee.Message = fmt.Sprintf("syntax error at or near \"%s\"", se.Message)
+		}
+	default:
+		ee = &ExecError{Code: "XX000", Message: err.Error()}
+	}
+	return ee
+}
+
 // runSQL executes one statement and discards its result.
 func (o *ddlOp) runSQL(sql string) error {
 	stmts, err := parser.Parse(sql)
@@ -391,25 +396,32 @@ func (o *ddlOp) runSQL(sql string) error {
 		return err
 	}
 	for _, stmt := range stmts {
-		plan, err := optimizer.Plan(stmt, ctxPlanCatalog(o.ctx))
-		if err != nil {
+		if err := o.runStmt(stmt); err != nil {
 			return err
 		}
-		if _, ok := plan.(*optimizer.Transaction); ok {
-			return unsupported("transaction control statements are not allowed within an extension script")
-		}
-		op, err := buildStatementScoped(plan)
-		if err != nil {
-			return err
-		}
-		err = op.Open(o.ctx)
-		for err == nil {
-			_, err = op.Next()
-		}
-		op.Close()
-		if err != EOF {
-			return err
-		}
+	}
+	return nil
+}
+
+func (o *ddlOp) runStmt(stmt parser.Stmt) error {
+	plan, err := optimizer.Plan(stmt, ctxPlanCatalog(o.ctx))
+	if err != nil {
+		return err
+	}
+	if _, ok := plan.(*optimizer.Transaction); ok {
+		return unsupported("transaction control statements are not allowed within an extension script")
+	}
+	op, err := buildStatementScoped(plan)
+	if err != nil {
+		return err
+	}
+	err = op.Open(o.ctx)
+	for err == nil {
+		_, err = op.Next()
+	}
+	op.Close()
+	if err != EOF {
+		return err
 	}
 	return nil
 }

@@ -39,6 +39,9 @@ func figureColnameInternal(e Expr) (string, int) {
 		// p))[1]` is regexp_matches, `(array[1,2])[1]` is array.
 		return figureColnameInternal(x.Base)
 	case *FuncCall:
+		if x.Operator != nil {
+			return "", 0
+		}
 		return x.Name.Name, 2
 	case *CastExpr:
 		name, strength := figureColnameInternal(x.Operand)

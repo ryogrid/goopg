@@ -633,8 +633,7 @@ func (d *foreignDDL) dropUserMapping(s *parser.DropUserMappingStmt) error {
 	return nil
 }
 
-// importSchema is ImportForeignSchema up to the call of the wrapper's routine.
-// No Go routine is known yet, so every wrapper with a handler fails there.
+// importSchema is ImportForeignSchema.
 func (d *foreignDDL) importSchema(o *ddlOp, s *parser.ImportForeignSchemaStmt) error {
 	srv, err := d.server(s.Server)
 	if err != nil {
@@ -651,8 +650,73 @@ func (d *foreignDDL) importSchema(o *ddlOp, s *parser.ImportForeignSchemaStmt) e
 		schemaACLObject(d.im, s.LocalSchema, d.im.SchemaOID(s.LocalSchema, d.dbOid), d.dbOid), []privWant{{'C', false}}) {
 		return insufficientPrivilege("", "permission denied for schema %s", s.LocalSchema)
 	}
-	if _, err := optimizer.ServerRoutine(d.im, srv); err != nil {
+	routine, err := optimizer.ServerRoutine(d.im, srv)
+	if err != nil {
 		return planErrorAsExec(err)
 	}
-	return &ExecError{Code: "HV00P", Message: fmt.Sprintf("foreign-data wrapper \"%s\" does not support IMPORT FOREIGN SCHEMA", srv.FdwName)}
+	r, ok := routine.(FdwImportRoutine)
+	if !ok {
+		return &ExecError{Code: "HV00P", Message: fmt.Sprintf("foreign-data wrapper \"%s\" does not support IMPORT FOREIGN SCHEMA", srv.FdwName)}
+	}
+	commands, err := r.ImportForeignSchema(d.ctx, s, srv)
+	if err != nil {
+		return err
+	}
+	for _, cmd := range commands {
+		if err := o.importTable(cmd, s, srv.FdwName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// FdwImportRoutine is implemented by wrappers that support IMPORT FOREIGN
+// SCHEMA.
+type FdwImportRoutine interface {
+	// ImportForeignSchema returns CREATE FOREIGN TABLE commands. Tables that
+	// the statement excludes may be among them.
+	ImportForeignSchema(ctx *Context, stmt *parser.ImportForeignSchemaStmt, srv *catalog.ForeignServer) ([]string, error)
+}
+
+// importTable executes a command that a wrapper made for IMPORT FOREIGN SCHEMA.
+func (o *ddlOp) importTable(cmd string, s *parser.ImportForeignSchemaStmt, fdwName string) error {
+	stmts, err := parser.Parse(cmd)
+	if err != nil {
+		return importError(err, cmd, "")
+	}
+	for _, stmt := range stmts {
+		create, ok := stmt.(*parser.CreateTableStmt)
+		if !ok || create.ForeignServer == "" {
+			return &ExecError{Code: "XX000", Message: fmt.Sprintf("foreign-data wrapper \"%s\" returned incorrect statement type %T", fdwName, stmt)}
+		}
+		if !importable(create.Name.Name, s) {
+			continue
+		}
+		create.Name.Schema = s.LocalSchema
+		if err := o.runStmt(create); err != nil {
+			return importError(err, cmd, create.Name.Name)
+		}
+	}
+	return nil
+}
+
+// importable is IsImportableForeignTable.
+func importable(table string, s *parser.ImportForeignSchemaStmt) bool {
+	if s.ListType == parser.ImportAll {
+		return true
+	}
+	listed := slices.ContainsFunc(s.Tables, func(n parser.ObjectName) bool { return n.Name == table })
+	return listed == (s.ListType == parser.ImportLimitTo)
+}
+
+// importError is import_error_callback.
+func importError(err error, cmd, table string) error {
+	ee := *scriptExecError(err)
+	if ee.Pos > 0 {
+		ee.InternalQuery, ee.InternalPos, ee.Pos = cmd, ee.Pos, 0
+	}
+	if table == "" {
+		return &ee
+	}
+	return WithErrorContext(&ee, fmt.Sprintf("importing foreign table \"%s\"", table))
 }
