@@ -82,7 +82,7 @@ func FoldConstants(e Expr) Expr {
 		for i, item := range x.List {
 			folded[i] = FoldConstants(item)
 		}
-		if !x.Quantified && x.AnyOp == 0 && !x.NotEqualAny {
+		if !x.Quantified && x.AnyOp == 0 && !x.NotEqualAny && characterTyped(x.Operand) {
 			untypeInListTexts(folded)
 		}
 		// Subquery rides alongside Plan: this arm REBUILDS the node, so a
@@ -120,7 +120,8 @@ func FoldConstants(e Expr) Expr {
 // items without Vars to one type, which for a character operand is the
 // operand's own (select_common_type), so `bpchar_col IN ('a'||' ', 'b'||' ')`
 // compares as bpchar like the literals would. An item left alone is compared
-// by itself and keeps text.
+// by itself and keeps text. Beside any other operand the items keep text too:
+// there PostgreSQL finds no operator.
 func untypeInListTexts(items []Expr) {
 	n := 0
 	for _, it := range items {
@@ -138,6 +139,15 @@ func untypeInListTexts(items []Expr) {
 			items[i] = &c
 		}
 	}
+}
+
+func characterTyped(e Expr) bool {
+	t := exprType(e)
+	switch strings.ToLower(t.Name) {
+	case "text", "varchar", "character varying", "bpchar", "char", "character":
+		return !t.IsArray
+	}
+	return false
 }
 
 // foldEvalPanic is the panic payload used to propagate a constant-fold

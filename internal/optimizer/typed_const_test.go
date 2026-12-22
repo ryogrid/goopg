@@ -76,11 +76,13 @@ func TestTextConstantsStillFold(t *testing.T) {
 }
 
 // TestInListTextsTakeTheListType: two or more items without Vars are compared
-// in one common type, so a folded text item is a literal again; an array or a
-// lone item keeps text.
+// in one common type, so beside a character operand a folded text item is a
+// literal again; an array or a lone item keeps text.
 func TestInListTextsTakeTheListType(t *testing.T) {
 	for _, c := range []struct{ expr, want string }{
-		{`$1 IN ('a'||' ', 'b'||' ')`, "unknown"},
+		{`'x'::bpchar IN ('a'||' ', 'b'||' ')`, "unknown"},
+		{`$1 IN ('a'||' ', 'b'||' ')`, "text"},
+		{`1 IN ('1'||'2', '3'||'4')`, "text"}, // PostgreSQL: no such operator
 		{`$1 = ANY (ARRAY['a'||' ', 'b'||' '])`, "text"},
 	} {
 		in, ok := FoldConstants(resolvedTarget(t, catalog.NewInMemory(), c.expr)).(*InExpr)
