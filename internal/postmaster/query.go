@@ -349,10 +349,14 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 		}
 		return w.ReadyForQuery()
 	case strings.HasPrefix(upper, "RESET "):
-		name := strings.TrimSpace(matchable[len("RESET "):])
+		name := settingName(strings.TrimSpace(matchable[len("RESET "):]))
 		if err := sess.Reset(name); err != nil {
 			qe := gucResetError(err)
-			return s.writeQueryError(w, qe.Code, qe.Message)
+			var extra []libpq.ErrorField
+			if qe.Detail != "" {
+				extra = append(extra, libpq.ErrorField{Code: libpq.FieldDetail, Value: qe.Detail})
+			}
+			return s.writeQueryError(w, qe.Code, qe.Message, extra...)
 		}
 		if err := w.WriteCommandComplete("RESET"); err != nil {
 			return err
@@ -613,7 +617,7 @@ func splitSet(body string) (string, string, bool) {
 	if end == 0 {
 		return "", "", false
 	}
-	name := body[:end]
+	name := settingName(body[:end])
 	rest := strings.TrimSpace(body[end:])
 	rest = strings.TrimPrefix(rest, "=")
 	rest = strings.TrimSpace(rest)
@@ -630,6 +634,22 @@ func splitSet(body string) (string, string, bool) {
 		return name, inner, true
 	}
 	return name, rest, true
+}
+
+// settingName reads gram.y's var_name: identifiers separated by dots, folded to
+// lower case unless quoted.
+func settingName(text string) string {
+	var b strings.Builder
+	quoted := false
+	for _, part := range strings.Split(text, `"`) {
+		if quoted {
+			b.WriteString(part)
+		} else {
+			b.WriteString(strings.ToLower(part))
+		}
+		quoted = !quoted
+	}
+	return b.String()
 }
 
 func (s *Server) respondSelectOne(w *libpq.FrameWriter) error {

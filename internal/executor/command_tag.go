@@ -53,6 +53,10 @@ func DDLCommandTag(stmt parser.Stmt) string {
 		return "ALTER DOMAIN"
 	case *parser.CreateExtensionStmt:
 		return "CREATE EXTENSION"
+	case *parser.AlterExtensionStmt, *parser.AlterExtensionSchemaStmt, *parser.AlterExtensionContentsStmt:
+		return "ALTER EXTENSION"
+	case *parser.LoadStmt:
+		return "LOAD"
 	case *parser.CreateCollationStmt:
 		return "CREATE COLLATION"
 	case *parser.AlterCollationStmt:

@@ -149,6 +149,7 @@ var routedStmts = map[string]bool{
 	"merge": true,
 	// P5.5 — DO leads no other statement.
 	"do": true,
+	"load": true,
 	// P5.6
 	"comment": true,
 	// P5.11
@@ -384,7 +385,7 @@ var routedCreatePairs = map[string]map[string]bool{
 		"language": true}, // M0110-0001c — CREATE [TRUSTED] [PROCEDURAL] LANGUAGE (legacy rejected it)
 	"alter": {"table": true, "server": true, "foreign": true,
 		"function": true, "procedure": true, "routine": true, // P5.6
-		"schema": true, // P5.9
+		"schema": true, "extension": true, // P5.9
 		"sequence": true, "type": true, "domain": true, // P5.10
 		"index": true, // P5.12
 		"view": true, // P5.13
@@ -985,4 +986,31 @@ func routeExpr(src string, toks []Token) (Expr, bool, error) {
 		return nil, true, &SyntaxError{Message: "unexpected trailing tokens after expression"}
 	}
 	return sel.Targets[0].Expr, true, nil
+}
+
+// ScriptStmt is one statement of a script and where it starts.
+type ScriptStmt struct {
+	SQL string
+	Pos int
+}
+
+// SplitScript separates the statements of an SQL script without parsing them.
+func SplitScript(src string) ([]ScriptStmt, error) {
+	toks, err := Lex(src)
+	if err != nil {
+		return nil, err
+	}
+	var out []ScriptStmt
+	for _, f := range SplitStatements(toks) {
+		first := firstMeaningful(f)
+		if first == nil {
+			continue
+		}
+		end := len(src)
+		if last := f[len(f)-1]; last.Kind == TokenSymbol && last.Value == ";" {
+			end = last.Pos
+		}
+		out = append(out, ScriptStmt{SQL: strings.TrimSpace(src[first.Pos:end]), Pos: first.Pos})
+	}
+	return out, nil
 }

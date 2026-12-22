@@ -11,33 +11,40 @@ Current state: [appendix a1](appendix/a1-current-extension-machinery.md).
 
 ## 1. Module registry
 
-New package `internal/extension` (imports only `catalog`-level packages so
-that both `executor` and `cmd/goopg` can use it):
+Leaf package `internal/extension` (imports only `internal/utils/misc`), so that
+the optimizer, the executor and `cmd/goopg` can all use it:
 
 ```go
 type Module struct {              // stands in for a shared library
-    Name       string             // "postgres_fdw"
-    Init       func(*misc.Registry) error   // _PG_init
-    Functions  map[string]any     // C symbol → executor.CFunction
+    Name, Version string          // PG_MODULE_MAGIC_EXT
+    Symbols       []string        // C functions; nil: calls are not dispatched
+    GUCs          func() []*misc.Variable // _PG_init's DefineCustom*Variable
+    GUCPrefix     string          // _PG_init's MarkGUCPrefixReserved
 }
 type Extension struct {           // stands in for control file + scripts
-    Name, DefaultVersion, Comment, Library string
+    Name, DefaultVersion, Comment, ModulePathname, Schema string
     Relocatable, Superuser, Trusted bool
-    Requires  []string
-    Versions  []string            // installable versions
-    Updates   []UpdatePath        // {From, To, Script}
-    Install   map[string]string   // version → script text (nil: legacy Go members)
+    Requires, NoRelocate []string
+    Scripts map[string]string     // "1.0", "1.0--1.1" → text ("": goopg provides the objects)
 }
+func RegisterSymbol(library, symbol string, impl any)       // use executor.RegisterCFunction
+func Symbol(probin, prosrc string) any
 ```
+
+The module descriptions are static; the implementations are registered by the
+packages that hold them (`internal/contrib/postgresfdw`) from `init`. A listed
+symbol without an implementation raises an error when called. The optimizer
+finds a wrapper's routine with `fdw.Lookup(r.Probin, r.Symbol())` (package
+`internal/fdw`), `r` being the `catalog.Routine` of the handler OID.
 
 A module name is looked up by the *base name* of the configured path with an
 optional `.so` suffix removed, so `postgres_fdw`, `$libdir/postgres_fdw` and
 `/any/dummy/path/postgres_fdw.so` are all the same module: there is no file, so a
 path is accepted but never needed (R3).
 
-The four existing entries of `knownExtensions`
-(`internal/executor/operators_ddl.go:426`) move into this registry;
-their behaviour does not change.
+The four entries of the former `knownExtensions` moved into this registry.
+`pg_prewarm` runs its real scripts too; `amcheck`, `hstore` and
+`injection_points` keep their built-in Go implementations and have empty scripts.
 
 ### The `postgres_fdw` extension
 
@@ -90,13 +97,13 @@ Being loaded is visible only through `pg_get_loaded_modules()` and the custom GU
 
 ## 3. Custom GUC
 
-`Module.Init` for `postgres_fdw` defines `postgres_fdw.application_name`
-(string, USERSET, no default, short description from `option.c`) and calls
-`MarkGUCPrefixReserved("postgres_fdw")`.
+The `postgres_fdw` module defines `postgres_fdw.application_name`
+(string, USERSET, no default, short description from `option.c`) and reserves the
+prefix as `MarkGUCPrefixReserved("postgres_fdw")` does.
 
 - `misc.Registry` has no lock and is read by all sessions, so no map entry may be
-  added after start. The GUCs of all built-in modules are registered at server start,
-  tagged with their module. A session that has not loaded the module sees the name as PostgreSQL does before
+  added after start. The GUCs of all built-in modules exist in every registry from
+  the start, set aside from the others (`misc/modules.go`). A session that has not loaded the module sees the name as PostgreSQL does before
   `_PG_init`: unset it is unrecognised, set it is an unchecked placeholder. Loading the module turns a placeholder's value into the
   variable's value and makes the prefix reserved for that session.
 - Dotted names in `postgresql.conf` are dropped today
@@ -148,18 +155,25 @@ would dump members twice), and consulted by:
   dependents (servers → user mappings, foreign tables), members removed;
 - `ALTER EXTENSION x ADD/DROP member` (used by the 1.1→1.2 script).
 
-Inside a transaction block goopg defers `DROP FUNCTION` to COMMIT, so after the
-1.1→1.2 script both `get_connections` signatures would be visible until then.
-Lookups must exclude pending drops of the own transaction.
-`pgDependRuntimeRowsForDBOid` returns early when `SequenceParamsFunc` is nil; the
-new rows are produced before that check.
+Inside a transaction block goopg defers `DROP FUNCTION` to COMMIT. A script's
+`DROP FUNCTION` runs at once instead, so that the 1.1→1.2 script leaves one
+`get_connections`; the undo journal restores it on ROLLBACK.
+
+The cascade of `DROP EXTENSION` and the refusal to drop a member use P1's
+`performDeletions` (`executor/drop_foreign.go`). `DROP TYPE ... CASCADE` and the like,
+which have their own code, do not look at the membership of what they drop along.
 
 ### `ALTER EXTENSION`
 
-Real grammar for `UPDATE [TO v]`, `SET SCHEMA`, and `ADD`/`DROP` of every member kind
-of `gram.y` that goopg can resolve to an object address. Upstream's regression file needs
-FUNCTION, OPERATOR, AGGREGATE, OPERATOR CLASS, OPERATOR FAMILY and TEXT SEARCH CONFIGURATION. A kind that
-cannot be resolved raises 0A000 instead of the present silent no-op.
+Grammar for `UPDATE [TO v]`, `SET SCHEMA`, and `ADD`/`DROP` of every member kind
+of `gram.y`. The parser holds the member as the DROP statement that would name it.
+Resolved are relations, types and domains, routines and aggregates, schemas, languages,
+wrappers, servers, operators, operator classes and families, and text search
+configurations and dictionaries. The remaining kinds (cast, transform, collation,
+conversion, text search parser and template, access method, event trigger) raise 0A000.
+
+`SET SCHEMA` raises 0A000 for a member whose own `ALTER ... SET SCHEMA` has no effect in
+goopg: types, aggregates, operators, operator classes and families.
 
 ### Catalog functions
 
@@ -187,11 +201,8 @@ Resolution at call time: library base name → module → symbol. Outcomes:
 - library not known to goopg at all → today's stub behaviour is kept, because
   regression cases depend on it. Narrowing the stub is out of scope.
 
-Dispatch sites: `dispatchStoredRoutineByLanguage`
-(`plpgsql_runtime.go:623`), `operators_user_srf_scan.go:49`,
-`operators_project_set.go:284`. Default arguments (`check_conn boolean DEFAULT
-false`) and OUT parameters must work through both call forms; scalar calls do
-not fill defaults today.
+Default arguments (`check_conn boolean DEFAULT false`) and OUT parameters work in the
+select list and in FROM. The code is in `executor/cfunction.go`.
 
 Symbols: `postgres_fdw_handler`, `postgres_fdw_validator`,
 `postgres_fdw_get_connections`, `postgres_fdw_get_connections_1_2`,

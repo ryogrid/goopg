@@ -283,6 +283,16 @@ func (o *projectSetOp) openSelectSrfMode(ctx *Context) error {
 			)
 			if strings.EqualFold(usc.Routine.Language, "internal") {
 				vals, srfErr = builtinSRFSetofValues(usc.Routine.Name, args, ctx)
+			} else if strings.EqualFold(usc.Routine.Language, "c") {
+				var rows []Row
+				rows, srfErr = evalCFunctionSetof(usc.Routine, args, ctx)
+				for _, r := range rows {
+					if len(r) == 1 {
+						vals = append(vals, r[0])
+					} else {
+						vals = append(vals, NewStringDatum(recordText(r)))
+					}
+				}
 			} else if strings.EqualFold(usc.Routine.Language, "plpgsql") {
 				vals, srfErr = evalPLpgSQLFunctionSetof(usc.Routine, args, ctx, usc.FuncPos)
 			} else {

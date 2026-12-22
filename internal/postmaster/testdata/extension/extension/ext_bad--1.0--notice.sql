@@ -1,0 +1,5 @@
+
+CREATE FUNCTION ext_bad_g() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+DROP FUNCTION IF EXISTS ext_bad_none();
+DROP FUNCTION ext_bad_f();
+CREATE FUNCTION ext_bad_f(int) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;

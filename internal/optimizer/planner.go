@@ -373,7 +373,8 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		*parser.AlterTSConfigStmt, *parser.AlterTSDictStmt,
 		*parser.CreateAggregateStmt,
 		*parser.AlterAggregateRenameStmt, *parser.AlterAggregateOwnerStmt,
-		*parser.CreateExtensionStmt,
+		*parser.CreateExtensionStmt, *parser.AlterExtensionStmt, *parser.AlterExtensionSchemaStmt,
+		*parser.AlterExtensionContentsStmt, *parser.LoadStmt,
 		*parser.CreateCollationStmt, *parser.AlterCollationStmt, *parser.AlterConversionStmt,
 		*parser.CreateTablespaceStmt, *parser.DropTablespaceStmt, *parser.AlterTablespaceStmt,
 		*parser.CreateOpClassStmt, *parser.AlterOperatorSetStmt, *parser.AlterOpFamilyAddStmt,
@@ -7109,13 +7110,16 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		}
 		// Check if the function is a user-defined SETOF SQL function. M0097-0020.
 		if rs != nil {
-			candidates := rs.LookupByName(fc.Name)
-			for _, r := range candidates {
-				if r.ReturnsSet && (strings.EqualFold(r.Language, "sql") || strings.EqualFold(r.Language, "plpgsql")) {
-					if r.NumInputArgs() == len(fc.Args) {
-						userSrfs = append(userSrfs, userSrfEntry{colIdx: i, fc: fc, routine: r})
-						break
-					}
+			args, err := withDefaultArgs(rs, fc.Name, fc.Args)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range rs.LookupByName(fc.Name) {
+				if expandsAsUserSRF(r) && r.NumInputArgs() == len(args) {
+					call := *fc
+					call.Args = args
+					userSrfs = append(userSrfs, userSrfEntry{colIdx: i, fc: &call, routine: r})
+					break
 				}
 			}
 		}
@@ -7162,7 +7166,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			name = parser.ObjectName{Schema: fc.Name[:dot], Name: fc.Name[dot+1:]}
 		}
 		for _, r := range rs.LookupByName(name) {
-			if r.ReturnsSet && (strings.EqualFold(r.Language, "sql") || strings.EqualFold(r.Language, "plpgsql")) && r.NumInputArgs() == len(fc.Args) {
+			if expandsAsUserSRF(r) && r.NumInputArgs() == len(fc.Args) {
 				return r
 			}
 		}
@@ -7740,7 +7744,16 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 	if !strings.EqualFold(tf.Name, "generate_series") {
 		// Try user-defined SETOF functions from the Routines registry.
 		if rs := cat.Routines(); rs != nil {
-			cands := rs.LookupByName(parser.ObjectName{Name: tf.Name})
+			fnName := parser.ObjectName{Name: tf.Name}
+			cands := rs.LookupByName(fnName)
+			callArgs := tf.Args
+			if r, _ := rs.SelectByArity(fnName, len(tf.Args)); r != nil {
+				cands = []*catalog.Routine{r}
+				var err error
+				if callArgs, err = withDefaultArgs(rs, fnName, tf.Args); err != nil {
+					return nil, rangeBinding{}, err
+				}
+			}
 			for _, r := range cands {
 				// Wire lateral siblings + outer-scope parent chain so
 				// correlated references (e.g. `lateral f(t.col)`, or a bare
@@ -7761,8 +7774,8 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 						ctx = lateralCtx
 					}
 				}
-				resolvedArgs := make([]Expr, len(tf.Args))
-				for i, a := range tf.Args {
+				resolvedArgs := make([]Expr, len(callArgs))
+				for i, a := range callArgs {
 					re, err := resolveExpr(a, ctx)
 					if err != nil {
 						return nil, rangeBinding{}, err
@@ -18620,9 +18633,6 @@ func exprType(e Expr) catalog.Type {
 		case "bt_index_check", "bt_index_parent_check":
 			// amcheck verification functions RETURN void (slice S4 of 0110-0008).
 			return catalog.Type{Name: "void"}
-		case "pg_prewarm":
-			// contrib/pg_prewarm: the number of blocks processed.
-			return catalog.Type{Name: "int8"}
 		case "injection_points_attach", "injection_points_detach", "injection_points_wakeup":
 			// src/test/modules/injection_points: RETURNS void (M0149-0079a).
 			return catalog.Type{Name: "void"}
@@ -20212,8 +20222,17 @@ func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			}
 			return &FuncCall{pos: x.Pos(), Name: fname, Args: []Expr{resolvedArg}, ArgWidth: width}, nil
 		}
-		args := make([]Expr, 0, len(x.Args))
-		for _, a := range x.Args {
+		callArgs := x.Args
+		if ctx.cat != nil {
+			if rs := ctx.cat.Routines(); rs != nil {
+				var err error
+				if callArgs, err = withDefaultArgs(rs, x.Name, x.Args); err != nil {
+					return nil, err
+				}
+			}
+		}
+		args := make([]Expr, 0, len(callArgs))
+		for _, a := range callArgs {
 			pa, err := resolveExpr(a, ctx)
 			if err != nil {
 				return nil, err

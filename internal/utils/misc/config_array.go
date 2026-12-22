@@ -48,7 +48,9 @@ func builtinRegistry() *Registry {
 //
 // It returns the name to store. A custom name keeps the given spelling.
 // Errors are *AlterSystemError, carrying PostgreSQL's SQLSTATE. The caller
-// is responsible for the superuser / parameter-ACL check.
+// is responsible for the superuser / parameter-ACL check, and for
+// SessionRegistry.CheckAssignableName: which custom names are refused depends
+// on the libraries the session has loaded.
 func ConfigArrayItem(name string, value *string) (string, error) {
 	r := builtinRegistry()
 	lname := strings.ToLower(name)
@@ -58,8 +60,11 @@ func ConfigArrayItem(name string, value *string) (string, error) {
 	v, ok := r.Get(lname)
 	pg, isPG := pgGUCs[lname]
 	if !ok && !isPG {
-		if !IsCustomGUCName(name) {
-			return "", &AlterSystemError{Code: "42704", Msg: fmt.Sprintf("unrecognized configuration parameter %q", lname)}
+		if mv, ok := r.moduleVars[lname]; ok {
+			return mv.v.Name, nil
+		}
+		if err := customNameError(name, nil); err != nil {
+			return "", asAlterSystemError(err)
 		}
 		return name, nil
 	}
@@ -85,10 +90,7 @@ func ConfigArrayItem(name string, value *string) (string, error) {
 		// name and context alone; there is no definition to check the
 		// value against.
 		if _, err := v.canonicalize(*value); err != nil {
-			if verr, ok := err.(*ValidationError); ok {
-				return "", &AlterSystemError{Code: verr.SQLState(), Msg: verr.Msg, Hint: verr.Hint, Detail: verr.Detail}
-			}
-			return "", &AlterSystemError{Code: "22023", Msg: err.Error()}
+			return "", asAlterSystemError(err)
 		}
 	}
 	return canon, nil

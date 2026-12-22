@@ -19,6 +19,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/extension"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/nodes"
@@ -2050,14 +2051,10 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 			body := decoded[25].StringValue() // prosrc
 			r, derr := executor.DecodePGProcArgMeta(meta, body)
 			if derr != nil {
-				// A C function with a probin is an extension script's
-				// function (CREATE EXTENSION writes them in PG's layout,
-				// M0149-0029e); goopg implements those natively and
-				// resolves them without a Routine.
-				if !decoded[26].IsNull() && uint32(decoded[4].Int) == 13 {
-					return nil, false, errSkipBuiltinRow
-				}
-				if !replay {
+				// A C function with defaults is in PG's layout here too
+				// (argDefaultsDatum).
+				isC := !decoded[26].IsNull() && uint32(decoded[4].Int) == 13
+				if !replay && !isC {
 					return nil, false, derr
 				}
 				var ok bool
@@ -2065,6 +2062,7 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 					return nil, false, errSkipBuiltinRow
 				}
 			}
+			r.Probin = decoded[26].StringValue()
 			// B2.2 slice 2: prokind='a' rows are aggregates — they belong to
 			// the userAggregates registry (reloadUserAggregatesFromHeap),
 			// not Routines; registering one here would shadow the aggregate
@@ -2187,6 +2185,7 @@ func pgProcRowRoutine(cat *catalog.InMemory, d executor.Row) (*catalog.Routine, 
 	default:
 		return nil, false
 	}
+	r.Owner = uint32(d[3].Int)
 	r.IsProcedure = r.KindChar == "p"
 	r.IsWindow = r.KindChar == "w"
 	ret, ok := typeFor(uint32(d[18].Int))
@@ -2198,6 +2197,27 @@ func pgProcRowRoutine(cat *catalog.InMemory, d executor.Row) (*catalog.Routine, 
 	if !ok {
 		return nil, false
 	}
+	if !d[20].IsNull() { // proallargtypes, proargmodes
+		argOIDs = argOIDs[:0]
+		for _, s := range executor.ParseTextArrayLiteral(d[20].StringValue()) {
+			oid, err := strconv.ParseUint(s, 10, 32)
+			if err != nil {
+				return nil, false
+			}
+			argOIDs = append(argOIDs, uint32(oid))
+		}
+		modes := d[21].StringValue() // the ArrayType after its length word
+		if len(modes) != 20+len(argOIDs) {
+			return nil, false
+		}
+		for _, m := range modes[20:] {
+			if m == 't' {
+				r.ReturnsTable = true
+				m = 'o'
+			}
+			r.ArgModes = append(r.ArgModes, string(m))
+		}
+	}
 	for _, oid := range argOIDs {
 		at, ok := typeFor(oid)
 		if !ok {
@@ -2205,6 +2225,14 @@ func pgProcRowRoutine(cat *catalog.InMemory, d executor.Row) (*catalog.Routine, 
 		}
 		r.ArgTypes = append(r.ArgTypes, at)
 		r.ArgNames = append(r.ArgNames, "")
+	}
+	if !d[22].IsNull() {
+		copy(r.ArgNames, executor.ParseTextArrayLiteral(d[22].StringValue()))
+	}
+	if d[17].Int > 0 {
+		if r.ArgDefaults, ok = executor.DecodeArgDefaults(d[23].StringValue(), r); !ok {
+			return nil, false
+		}
 	}
 	return r, true
 }
@@ -4451,12 +4479,6 @@ func reloadUserExtensionsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 func reloadUserExtensionsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, dbName string) error {
 	extCols := executor.PGExtensionColumnsPG18()
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3079, Fork: storage.MainFork}
-	type extRec struct {
-		oid     uint32
-		name    string
-		schema  string
-		version string
-	}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_extension",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -4464,24 +4486,60 @@ func reloadUserExtensionsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 			if derr := executor.DecodeRowIntoMctxPGTuple(decoded, extCols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
 				return nil, false, derr
 			}
-			nsOID := uint32(decoded[3].Int)
-			schema := cat.SchemaNameForOID(nsOID)
-			if schema == "" {
-				schema = "public"
-			}
-			return extRec{
-				oid:     uint32(decoded[0].Int),
-				name:    decoded[1].StringValue(),
-				schema:  schema,
-				version: decoded[5].StringValue(),
+			return catalog.Extension{
+				OID:          uint32(decoded[0].Int),
+				Name:         decoded[1].StringValue(),
+				Owner:        uint32(decoded[2].Int),
+				NamespaceOID: uint32(decoded[3].Int),
+				Relocatable:  decoded[4].BoolValue(),
+				Version:      decoded[5].StringValue(),
+				Database:     dbName,
 			}, false, nil
 		})
 	if err != nil {
 		return err
 	}
 	for _, raw := range rows {
-		r := raw.(extRec)
-		cat.CreateExtensionDuringRecovery(r.name, r.schema, r.version, dbName, r.oid)
+		e := raw.(catalog.Extension)
+		if old, ok := cat.LookupExtension(e.Name, dbName); ok {
+			// plpgsql, which every database starts with.
+			cat.UpdateExtension(old.OID, dbName, func(x *catalog.Extension) { *x = e })
+		} else if _, err := cat.CreateExtension(e); err != nil {
+			return err
+		}
+		// Comments are not stored; this is the one CREATE EXTENSION made.
+		if x, ok := extension.Find(e.Name); ok && e.OID >= catalog.FirstUserOID {
+			cat.SetComment(3079, e.OID, 0, x.Comment, catalog.NamespaceDBOid(heapDBOid))
+		}
+	}
+	return reloadExtensionMembersFromHeap(mgr, cat, clog, heapDBOid)
+}
+
+// reloadExtensionMembersFromHeap reads the pg_depend rows that make objects
+// members of an extension. initdb's own are known to the catalog.
+func reloadExtensionMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
+	cols := executor.PGDependColumnsPG18()
+	type member struct {
+		obj catalog.ObjectAddress
+		ext uint32
+	}
+	rows, err := scanOwnAndLegacyCatalogRows(mgr, cat, clog, heapDBOid, 2608, "pg_depend",
+		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
+			decoded := make(executor.Row, len(cols))
+			if derr := executor.DecodeRowIntoMctxPGTuple(decoded, cols, ht.Data, ht.Bitmap, int(ht.Header.Infomask2&storage.HeapNattsMask), nil); derr != nil {
+				return nil, false, derr
+			}
+			if decoded[6].StringValue() != "e" || uint32(decoded[1].Int) < catalog.FirstUserOID {
+				return nil, false, errSkipBuiltinRow
+			}
+			return member{catalog.ObjectAddress{Class: uint32(decoded[0].Int), OID: uint32(decoded[1].Int)}, uint32(decoded[4].Int)}, false, nil
+		})
+	if err != nil {
+		return err
+	}
+	for _, raw := range rows {
+		m := raw.(member)
+		cat.SetExtensionMember(catalog.NamespaceDBOid(heapDBOid), m.obj, m.ext)
 	}
 	return nil
 }

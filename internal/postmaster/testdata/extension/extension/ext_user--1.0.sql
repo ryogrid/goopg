@@ -1,0 +1,1 @@
+CREATE FUNCTION ext_user_f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;

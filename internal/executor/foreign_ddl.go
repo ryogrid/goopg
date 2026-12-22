@@ -303,6 +303,9 @@ func (d *foreignDDL) createFdw(s *parser.CreateFdwStmt) error {
 	if !added {
 		return exists
 	}
+	if err := recordCurrentExtension(d.ctx, pgFdwRelOID, f.OID); err != nil {
+		return err
+	}
 	return writeFdwCatalogRow(d.ctx, f)
 }
 
@@ -401,9 +404,12 @@ func (d *foreignDDL) alterFdwOwner(name string, to parser.RoleSpec) error {
 
 func (d *foreignDDL) createServer(s *parser.CreateForeignServerStmt) error {
 	exists := duplicateObject("server \"%s\" already exists", s.Name)
-	if _, ok := d.im.LookupForeignServer(s.Name, d.dbOid); ok {
+	if old, ok := d.im.LookupForeignServer(s.Name, d.dbOid); ok {
 		if !s.IfNotExists {
 			return exists
+		}
+		if err := checkExistingMember(d.ctx, d.im, d.serverMember(old)); err != nil {
+			return err
 		}
 		d.ctx.AddNoticeFields("42710", fmt.Sprintf("server \"%s\" already exists, skipping", s.Name), "", "")
 		return nil
@@ -423,6 +429,9 @@ func (d *foreignDDL) createServer(s *parser.CreateForeignServerStmt) error {
 		Type: s.Type, Version: s.Version, Options: opts, DBOid: d.dbOid})
 	if !added {
 		return exists
+	}
+	if err := recordCurrentExtension(d.ctx, pgForeignServerRelOID, srv.OID); err != nil {
+		return err
 	}
 	return writeForeignServerCatalogRow(d.ctx, srv)
 }

@@ -16,13 +16,21 @@ var psqlNoise = regexp.MustCompile(`(?m)^psql:[^ ]*: |^LOCATION:.*\n`)
 // compares what it prints with what PostgreSQL 18.3 printed for them:
 //
 //	psql -X -a -f NAME.sql 2>&1 | sed -E 's/^psql:[^ ]*: //; /^LOCATION:/d'
-func TestPort_ForeignScripts(t *testing.T) {
+//
+// with the installation's library directory replaced by extension.PkgLibDir.
+func TestPort_ForeignScripts(t *testing.T) { runOracleScripts(t, "foreign") }
+
+// TestPort_ExtensionScripts does the same for testdata/extension: libraries,
+// LANGUAGE c functions and extensions.
+func TestPort_ExtensionScripts(t *testing.T) { runOracleScripts(t, "extension") }
+
+func runOracleScripts(t *testing.T, dir string) {
 	if testing.Short() {
 		t.Skip("skipping cluster test in short mode")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)
-	scripts, err := filepath.Glob("testdata/foreign/*.sql")
+	scripts, err := filepath.Glob("testdata/" + dir + "/*.sql")
 	if err != nil || len(scripts) == 0 {
 		t.Fatalf("no scripts: %v", err)
 	}
@@ -38,7 +46,8 @@ func TestPort_ForeignScripts(t *testing.T) {
 			cmd := n.PSQLCommandsCmd(n.ConnStr())
 			cmd.Args = append(cmd.Args, "-a", "-f", script)
 			out, _ := cmd.CombinedOutput()
-			if got := psqlNoise.ReplaceAllString(string(out), ""); got != string(want) {
+			got := psqlNoise.ReplaceAllString(string(out), "")
+			if got != string(want) {
 				t.Errorf("output differs from PostgreSQL's:\n%s", scriptDiff(t, string(want), got))
 			}
 		})

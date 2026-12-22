@@ -2639,8 +2639,8 @@ func tableFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string
 }
 
 // userFuncColumns returns the result columns of a user-defined function called
-// in FROM, mirroring planTableFuncRangeVar's user-routine arm (first candidate
-// by name), or nil when tf names no user routine or one of the built-in
+// in FROM, mirroring planTableFuncRangeVar's user-routine arm (by name and
+// number of arguments), or nil when tf names no user routine or one of the built-in
 // functions the planner plans before consulting the routine registry.
 func userFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string, colAliases []string) []catalog.Column {
 	if cat == nil || len(tf.RowsFuncs) > 0 || strings.EqualFold(tf.Name, "generate_series") {
@@ -2661,7 +2661,11 @@ func userFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string,
 	if rs == nil {
 		return nil
 	}
-	for _, r := range rs.LookupByName(parser.ObjectName{Name: tf.Name}) {
+	name := parser.ObjectName{Name: tf.Name}
+	if r, _ := rs.SelectByArity(name, len(tf.Args)); r != nil {
+		return catalog.RoutineResultColumns(cat, r, alias, colAliases)
+	}
+	for _, r := range rs.LookupByName(name) {
 		return catalog.RoutineResultColumns(cat, r, alias, colAliases)
 	}
 	return nil

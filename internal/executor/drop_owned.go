@@ -15,7 +15,7 @@ import (
 //
 //   - every role must exist, and the bootstrap superuser is refused, because
 //     the objects it owns are required by the database system;
-//   - the tables, foreign-data wrappers and servers the roles own and their
+//   - the tables, foreign-data wrappers, servers and extensions the roles own and their
 //     user mappings are dropped together with the statement's behaviour, so
 //     dependencies among them do not matter (performMultipleDeletions);
 //   - the roles' privileges on the remaining wrappers and servers are revoked
@@ -72,6 +72,11 @@ func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 	for _, srv := range im.ListForeignServers(dbOid) {
 		if roleOIDs[srv.Owner] {
 			roots = append(roots, d.dropServerObject(o, srv))
+		}
+	}
+	for _, e := range im.ListExtensions(o.ctx.CurrentDatabase) {
+		if roleOIDs[e.Owner] {
+			roots = append(roots, d.dropExtensionObject(o, e, s.Behavior))
 		}
 	}
 	for _, um := range im.ListUserMappings(dbOid) {

@@ -255,6 +255,26 @@ func DropSequence(name string, dbOid ...uint32) bool {
 	return loaded
 }
 
+// registeredSequenceName is name as the registry has it: a sequence of public
+// is registered as its CREATE SEQUENCE wrote it, with or without the schema.
+func registeredSequenceName(name parser.ObjectName, dbOid uint32) parser.ObjectName {
+	other := name
+	switch {
+	case name.Schema == "":
+		other.Schema = "public"
+	case strings.EqualFold(name.Schema, "public"):
+		other.Schema = ""
+	default:
+		return name
+	}
+	if _, ok := seqRegistry.Load(seqKey(name.String(), dbOid)); !ok {
+		if _, ok := seqRegistry.Load(seqKey(other.String(), dbOid)); ok {
+			return other
+		}
+	}
+	return name
+}
+
 // RenameSequence moves a sequence from oldName to newName in the registry.
 // Updates the internal schema/seqName fields. Returns false if oldName is not found.
 // M0097-0024.

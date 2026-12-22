@@ -1,0 +1,137 @@
+create function d1(a int, b int default 5, c text default 'x') returns text language sql as 'select a::text||b||c';
+CREATE FUNCTION
+select d1(1);
+ d1  
+-----
+ 15x
+(1 row)
+
+select d1(1,2);
+ d1  
+-----
+ 12x
+(1 row)
+
+select * from d1(7);
+ d1  
+-----
+ 75x
+(1 row)
+
+create function d2(a int default 3, out x int, out y text) returns setof record language sql as 'select a, ''r'' union all select a+1, null';
+CREATE FUNCTION
+select * from d2();
+ x | y 
+---+---
+ 3 | r
+ 4 | 
+(2 rows)
+
+select * from d2(9);
+ x  | y 
+----+---
+  9 | r
+ 10 | 
+(2 rows)
+
+select d2();
+  d2   
+-------
+ (3,r)
+ (4,)
+(2 rows)
+
+select * from d2(a => 4);
+ x | y 
+---+---
+ 4 | r
+ 5 | 
+(2 rows)
+
+create function d3(a int default 3) returns int language plpgsql as 'begin return a*2; end';
+CREATE FUNCTION
+select d3(), d3(4);
+ d3 | d3 
+----+----
+  6 |  8
+(1 row)
+
+select * from d3();
+ d3 
+----
+  6
+(1 row)
+
+create schema s1; create function s1.d4() returns setof int language sql as 'select 1';
+CREATE SCHEMA
+CREATE FUNCTION
+select * from s1.d4();
+ d4 
+----
+  1
+(1 row)
+
+select s1.d4();
+ d4 
+----
+  1
+(1 row)
+
+\df d[0-9]
+                                         List of functions
+ Schema | Name | Result data type |                   Argument data types                    | Type 
+--------+------+------------------+----------------------------------------------------------+------
+ public | d1   | text             | a integer, b integer DEFAULT 5, c text DEFAULT 'x'::text | func
+ public | d2   | SETOF record     | a integer DEFAULT 3, OUT x integer, OUT y text           | func
+ public | d3   | integer          | a integer DEFAULT 3                                      | func
+(3 rows)
+
+create function ext_gc(check_conn boolean default false, out a text, out b bool) returns setof record as 'postgres_fdw','postgres_fdw_get_connections_1_2' language c strict parallel restricted;
+CREATE FUNCTION
+\df ext_gc
+                                            List of functions
+ Schema |  Name  | Result data type |                     Argument data types                     | Type 
+--------+--------+------------------+-------------------------------------------------------------+------
+ public | ext_gc | SETOF record     | check_conn boolean DEFAULT false, OUT a text, OUT b boolean | func
+(1 row)
+
+\sf ext_gc
+CREATE OR REPLACE FUNCTION public.ext_gc(check_conn boolean DEFAULT false, OUT a text, OUT b boolean)
+ RETURNS SETOF record
+ LANGUAGE c
+ PARALLEL RESTRICTED STRICT
+AS 'postgres_fdw', $function$postgres_fdw_get_connections_1_2$function$
+create role rr; grant create on schema public to rr; set role rr; create function xx() returns int language c as 'postgres_fdw','postgres_fdw_handler'; create function xx() returns int language internal as 'int4pl'; reset role;
+CREATE ROLE
+GRANT
+SET
+ERROR:  permission denied for language c
+ERROR:  permission denied for language internal
+RESET
+revoke create on schema public from rr; drop role rr;
+REVOKE
+DROP ROLE
+\c
+You are now connected to database "postgres" as user "postgres".
+\df
+                                            List of functions
+ Schema |  Name  | Result data type |                     Argument data types                     | Type 
+--------+--------+------------------+-------------------------------------------------------------+------
+ public | d1     | text             | a integer, b integer DEFAULT 5, c text DEFAULT 'x'::text    | func
+ public | d2     | SETOF record     | a integer DEFAULT 3, OUT x integer, OUT y text              | func
+ public | d3     | integer          | a integer DEFAULT 3                                         | func
+ public | ext_gc | SETOF record     | check_conn boolean DEFAULT false, OUT a text, OUT b boolean | func
+(4 rows)
+
+\sf ext_gc
+CREATE OR REPLACE FUNCTION public.ext_gc(check_conn boolean DEFAULT false, OUT a text, OUT b boolean)
+ RETURNS SETOF record
+ LANGUAGE c
+ PARALLEL RESTRICTED STRICT
+AS 'postgres_fdw', $function$postgres_fdw_get_connections_1_2$function$
+select d3();
+ d3 
+----
+  6
+(1 row)
+

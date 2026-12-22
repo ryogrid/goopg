@@ -1,6 +1,7 @@
 package misc
 
 import (
+	"cmp"
 	"math"
 	"sort"
 	"strconv"
@@ -230,7 +231,7 @@ var pgSettingsOwnerHeldBoot = map[string]bool{
 // null is the caller's SQL NULL cell marker. sourcefile/sourceline are NULL:
 // goopg does not record where a configuration-file value came from.
 func (s *SessionRegistry) PGSettingsRows(null string) [][]string {
-	return pgSettingsRows(s.global, func(v *Variable) (string, string, string) {
+	return pgSettingsRows(s.allVariables(), func(v *Variable) (string, string, string) {
 		key := strings.ToLower(v.Name)
 		reset := v.Value
 		if val, ok := s.startup[key]; ok {
@@ -253,7 +254,7 @@ func (s *SessionRegistry) PGSettingsRows(null string) [][]string {
 // nothing, over the built-in boot values — the fallback for callers with no
 // session.
 func DefaultPGSettingsRows(null string) [][]string {
-	return pgSettingsRows(builtinRegistry(), func(v *Variable) (string, string, string) {
+	return pgSettingsRows(builtinRegistry().All(), func(v *Variable) (string, string, string) {
 		return v.Value, gucSourceNames[v.Source], v.Value
 	}, null)
 }
@@ -261,11 +262,17 @@ func DefaultPGSettingsRows(null string) [][]string {
 // PGSettingShortDesc is pg_settings.short_desc for name ("" when unknown) —
 // the third column of SHOW ALL.
 func PGSettingShortDesc(name string) string {
-	return pgSettingsMeta[strings.ToLower(name)].ShortDesc
+	lname := strings.ToLower(name)
+	if m, ok := pgSettingsMeta[lname]; ok {
+		return m.ShortDesc
+	}
+	if mv, ok := builtinRegistry().moduleVars[lname]; ok {
+		return mv.v.ShortDesc
+	}
+	return customSettingShortDescs[lname]
 }
 
-func pgSettingsRows(reg *Registry, eff func(*Variable) (value, source, reset string), null string) [][]string {
-	all := reg.All()
+func pgSettingsRows(all []*Variable, eff func(*Variable) (value, source, reset string), null string) [][]string {
 	rows := make([][]string, 0, len(all))
 	opt := func(has bool, s string) string {
 		if has {
@@ -356,7 +363,7 @@ func goopgSettingMeta(v *Variable) pgSettingMeta {
 	m := pgSettingMeta{
 		Name:      v.Name,
 		Category:  "Customized Options",
-		ShortDesc: customSettingShortDescs[strings.ToLower(v.Name)],
+		ShortDesc: cmp.Or(v.ShortDesc, customSettingShortDescs[strings.ToLower(v.Name)]),
 		Context:  gucContextNames[v.Context],
 		VarType:  gucTypeNames[v.Type],
 		Has:      pgMetaBoot,

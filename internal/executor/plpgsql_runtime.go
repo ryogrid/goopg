@@ -621,7 +621,8 @@ func executeStoredRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos in
 
 var cFunctionsForTest map[string]func(*Context, []Datum) (Datum, error)
 
-// SetCFunctionsForTest gives LANGUAGE c functions an implementation, by name.
+// SetCFunctionsForTest gives LANGUAGE c functions of unknown libraries an
+// implementation, by name.
 // It must be called while no statement runs.
 func SetCFunctionsForTest(m map[string]func(*Context, []Datum) (Datum, error)) { cFunctionsForTest = m }
 
@@ -635,10 +636,20 @@ func dispatchStoredRoutineByLanguage(r *catalog.Routine, args []Datum, ctx *Cont
 	case "sql":
 		return executeSQLRoutine(r, args, ctx, pos)
 	case "c":
+		f, known, err := lookupCFunction(ctx, r)
+		if err != nil {
+			return NullDatum, err
+		}
+		if known {
+			if args, err = coerceCArgs(r, args, pos, ctx); err != nil {
+				return NullDatum, err
+			}
+			return callCScalar(f, r, args, ctx)
+		}
 		if f := cFunctionsForTest[strings.ToLower(r.Name)]; f != nil {
 			return f(ctx, args)
 		}
-		// C-language functions are stored as stubs. Return a type-appropriate
+		// A function of a library that is not built in is a stub. Return a type-appropriate
 		// default: true for bool (most C regress functions test things that pass),
 		// NULL for everything else.
 		switch strings.ToLower(r.ReturnType.Name) {
@@ -1317,6 +1328,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
 	inTypes, inNames := routineInputParams(r)
+	ctx.loadPLpgSQL()
 	// STRICT: if any argument is NULL, return empty set without executing the body.
 	if r.Strict {
 		for _, arg := range args {
@@ -1641,6 +1653,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	if strings.ToLower(r.Language) != "plpgsql" {
 		return Datum{}, &ExecError{Code: "0A000", Pos: pos, Message: fmt.Sprintf("function language %q is not executable in v0", r.Language)}
 	}
+	ctx.loadPLpgSQL()
 	// STRICT: if any argument is NULL, return NULL without executing the body.
 	if r.Strict {
 		for _, arg := range args {
@@ -3733,6 +3746,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		// postgres/src/backend/commands/trigger.c ExecCallTriggerFunc.
 		return nil, false, nil
 	}
+	ctx.loadPLpgSQL()
 	block, err := parsePLpgSQLBody(r.Body)
 	if err != nil {
 		return nil, false, &ExecError{Code: "P0000", Message: fmt.Sprintf("invalid trigger body for %s: %v", r.QualifiedName(), err)}

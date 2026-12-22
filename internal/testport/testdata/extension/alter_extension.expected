@@ -1,0 +1,351 @@
+-- ALTER EXTENSION ... ADD / DROP, membership of other objects, and objects
+-- that depend on members.
+\set VERBOSITY verbose
+CREATE EXTENSION postgres_fdw VERSION '1.1';
+CREATE EXTENSION
+CREATE TABLE t (a int);
+CREATE TABLE
+CREATE VIEW v AS SELECT 1 AS x;
+CREATE VIEW
+CREATE SEQUENCE sq;
+CREATE SEQUENCE
+CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'select $1';
+CREATE FUNCTION
+CREATE FUNCTION f2(int, text) RETURNS int LANGUAGE sql AS 'select $1';
+CREATE FUNCTION
+CREATE PROCEDURE pr() LANGUAGE sql AS 'select 1';
+CREATE PROCEDURE
+CREATE TYPE mood AS ENUM ('a', 'b');
+CREATE TYPE
+CREATE DOMAIN dom AS int;
+CREATE DOMAIN
+CREATE SCHEMA sch;
+CREATE SCHEMA
+CREATE FOREIGN DATA WRAPPER w;
+CREATE FOREIGN DATA WRAPPER
+CREATE SERVER sw FOREIGN DATA WRAPPER w;
+CREATE SERVER
+ALTER EXTENSION postgres_fdw ADD TABLE t;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD TABLE t;
+ERROR:  55000: table t is already a member of extension "postgres_fdw"
+ALTER EXTENSION postgres_fdw ADD VIEW v;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD SEQUENCE sq;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD FUNCTION f(int);
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD FUNCTION f2;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD PROCEDURE pr();
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD TYPE mood;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD DOMAIN dom;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD SCHEMA sch;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD FOREIGN DATA WRAPPER w;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD SERVER sw;
+ALTER EXTENSION
+\dx+ postgres_fdw
+     Objects in extension "postgres_fdw"
+             Object description              
+---------------------------------------------
+ foreign-data wrapper postgres_fdw
+ foreign-data wrapper w
+ function f(integer)
+ function f2(integer,text)
+ function postgres_fdw_disconnect(text)
+ function postgres_fdw_disconnect_all()
+ function postgres_fdw_get_connections()
+ function postgres_fdw_handler()
+ function postgres_fdw_validator(text[],oid)
+ function pr()
+ schema sch
+ sequence sq
+ server sw
+ table t
+ type dom
+ type dom[]
+ type mood
+ type mood[]
+ type t
+ type t[]
+ type v
+ type v[]
+ view v
+(23 rows)
+
+-- Errors
+ALTER EXTENSION postgres_fdw ADD SCHEMA public;
+ERROR:  55000: cannot add schema "public" to extension "postgres_fdw" because the schema contains the extension
+ALTER EXTENSION postgres_fdw ADD EXTENSION plpgsql;
+ERROR:  42P17: cannot add an object of this type to an extension
+ALTER EXTENSION postgres_fdw ADD DATABASE postgres;
+ERROR:  42P17: cannot add an object of this type to an extension
+ALTER EXTENSION postgres_fdw ADD ROLE postgres;
+ERROR:  42P17: cannot add an object of this type to an extension
+ALTER EXTENSION postgres_fdw ADD INDEX i;
+ERROR:  42P17: cannot add an object of this type to an extension
+ALTER EXTENSION postgres_fdw ADD TABLE nosuch;
+ERROR:  42P01: relation "nosuch" does not exist
+ALTER EXTENSION postgres_fdw ADD TABLE v;
+ERROR:  42809: "v" is not a table
+ALTER EXTENSION postgres_fdw ADD FUNCTION nosuch(int, text);
+ERROR:  42883: function nosuch(integer, text) does not exist
+ALTER EXTENSION postgres_fdw ADD FUNCTION nosuch;
+ERROR:  42883: could not find a function named "nosuch"
+ALTER EXTENSION postgres_fdw ADD TYPE nosuch;
+ERROR:  42704: type "nosuch" does not exist
+ALTER EXTENSION postgres_fdw ADD SCHEMA nosuch;
+ERROR:  3F000: schema "nosuch" does not exist
+ALTER EXTENSION postgres_fdw ADD FOREIGN DATA WRAPPER nosuch;
+ERROR:  42704: foreign-data wrapper "nosuch" does not exist
+ALTER EXTENSION postgres_fdw ADD SERVER nosuch;
+ERROR:  42704: server "nosuch" does not exist
+ALTER EXTENSION nosuch ADD TABLE t;
+ERROR:  42704: extension "nosuch" does not exist
+ALTER EXTENSION plpgsql ADD TABLE t;
+ERROR:  55000: table t is already a member of extension "postgres_fdw"
+ALTER EXTENSION plpgsql DROP TABLE t;
+ERROR:  55000: table t is not a member of extension "plpgsql"
+-- Members are protected
+DROP TABLE t;
+ERROR:  2BP01: cannot drop table t because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP VIEW v;
+ERROR:  2BP01: cannot drop view v because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP SEQUENCE sq;
+ERROR:  2BP01: cannot drop sequence sq because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP FUNCTION f(int);
+ERROR:  2BP01: cannot drop function f(integer) because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP PROCEDURE pr();
+ERROR:  2BP01: cannot drop function pr() because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP TYPE mood;
+ERROR:  2BP01: cannot drop type mood because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP DOMAIN dom;
+ERROR:  2BP01: cannot drop type dom because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP SCHEMA sch;
+ERROR:  2BP01: cannot drop schema sch because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP FOREIGN DATA WRAPPER w;
+ERROR:  2BP01: cannot drop foreign-data wrapper w because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP SERVER sw;
+ERROR:  2BP01: cannot drop server sw because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP TABLE t CASCADE;
+ERROR:  2BP01: cannot drop table t because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+-- A member leads to the extension
+CREATE FUNCTION h() RETURNS fdw_handler LANGUAGE c AS '$libdir/postgres_fdw', 'postgres_fdw_handler';
+CREATE FUNCTION
+CREATE FOREIGN DATA WRAPPER w2 HANDLER h;
+CREATE FOREIGN DATA WRAPPER
+ALTER EXTENSION postgres_fdw ADD FOREIGN DATA WRAPPER w2;
+ALTER EXTENSION
+DROP FUNCTION h();
+ERROR:  2BP01: cannot drop function h() because other objects depend on it
+DETAIL:  extension postgres_fdw depends on function h()
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+BEGIN;
+BEGIN
+DROP FUNCTION h() CASCADE;
+NOTICE:  00000: drop cascades to extension postgres_fdw
+DROP FUNCTION
+\dx
+                          List of installed extensions
+  Name   | Version | Default version |   Schema   |         Description          
+---------+---------+-----------------+------------+------------------------------
+ plpgsql | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+\dx
+                                        List of installed extensions
+     Name     | Version | Default version |   Schema   |                    Description                     
+--------------+---------+-----------------+------------+----------------------------------------------------
+ plpgsql      | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+ postgres_fdw | 1.1     | 1.2             | public     | foreign-data wrapper for remote PostgreSQL servers
+(2 rows)
+
+ALTER EXTENSION postgres_fdw DROP FOREIGN DATA WRAPPER w2;
+ALTER EXTENSION
+DROP FUNCTION h() CASCADE;
+NOTICE:  00000: drop cascades to foreign-data wrapper w2
+DROP FUNCTION
+-- Leaving the extension
+ALTER EXTENSION postgres_fdw DROP TABLE t;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw DROP TABLE t;
+ERROR:  55000: table t is not a member of extension "postgres_fdw"
+DROP TABLE t;
+DROP TABLE
+BEGIN;
+BEGIN
+ALTER EXTENSION postgres_fdw DROP FUNCTION f(int);
+ALTER EXTENSION
+DROP FUNCTION f(int);
+DROP FUNCTION
+ROLLBACK;
+ROLLBACK
+DROP FUNCTION f(int);
+ERROR:  2BP01: cannot drop function f(integer) because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+ALTER EXTENSION postgres_fdw UPDATE;
+ALTER EXTENSION
+\dx+ postgres_fdw
+      Objects in extension "postgres_fdw"
+               Object description               
+------------------------------------------------
+ foreign-data wrapper postgres_fdw
+ foreign-data wrapper w
+ function f(integer)
+ function f2(integer,text)
+ function postgres_fdw_disconnect(text)
+ function postgres_fdw_disconnect_all()
+ function postgres_fdw_get_connections(boolean)
+ function postgres_fdw_handler()
+ function postgres_fdw_validator(text[],oid)
+ function pr()
+ schema sch
+ sequence sq
+ server sw
+ type dom
+ type dom[]
+ type mood
+ type mood[]
+ type v
+ type v[]
+ view v
+(20 rows)
+
+ALTER EXTENSION postgres_fdw DROP SCHEMA sch;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw DROP TYPE mood;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw DROP DOMAIN dom;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw SET SCHEMA sch;
+ALTER EXTENSION
+SELECT p.proname, p.pronamespace::regnamespace FROM pg_proc p WHERE proname IN ('f', 'f2', 'pr') ORDER BY 1;
+ proname | pronamespace 
+---------+--------------
+ f       | sch
+ f2      | sch
+ pr      | sch
+(3 rows)
+
+SELECT relname, relnamespace::regnamespace FROM pg_class WHERE relname IN ('v', 'sq') ORDER BY 1;
+ relname | relnamespace 
+---------+--------------
+ sq      | sch
+ v       | sch
+(2 rows)
+
+ALTER EXTENSION postgres_fdw SET SCHEMA public;
+ALTER EXTENSION
+ALTER VIEW v SET SCHEMA sch;
+ALTER VIEW
+ALTER EXTENSION postgres_fdw SET SCHEMA sch;
+ERROR:  0A000: extension "postgres_fdw" does not support SET SCHEMA
+DETAIL:  view sch.v is not in the extension's schema "public"
+CREATE SCHEMA other;
+CREATE SCHEMA
+ALTER EXTENSION postgres_fdw SET SCHEMA other;
+ERROR:  0A000: extension "postgres_fdw" does not support SET SCHEMA
+DETAIL:  view sch.v is not in the extension's schema "public"
+ALTER EXTENSION postgres_fdw ADD SCHEMA other;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD TYPE mood;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw ADD DOMAIN dom;
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw SET SCHEMA other;
+ERROR:  55000: cannot move extension "postgres_fdw" into schema "other" because the extension contains the schema
+-- The members go with the extension
+DROP EXTENSION postgres_fdw;
+DROP EXTENSION
+\dx
+                          List of installed extensions
+  Name   | Version | Default version |   Schema   |         Description          
+---------+---------+-----------------+------------+------------------------------
+ plpgsql | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+(1 row)
+
+SELECT proname FROM pg_proc WHERE proname IN ('f', 'f2', 'pr', 'postgres_fdw_handler');
+ proname 
+---------
+(0 rows)
+
+SELECT relname FROM pg_class WHERE relname IN ('v', 'sq');
+ relname 
+---------
+(0 rows)
+
+SELECT typname FROM pg_type WHERE typname IN ('mood', 'dom');
+ typname 
+---------
+(0 rows)
+
+\dew
+   List of foreign-data wrappers
+ Name | Owner | Handler | Validator 
+------+-------+---------+-----------
+(0 rows)
+
+\des
+       List of foreign servers
+ Name | Owner | Foreign-data wrapper 
+------+-------+----------------------
+(0 rows)
+
+\dn
+      List of schemas
+  Name  |       Owner       
+--------+-------------------
+ public | pg_database_owner
+ sch    | postgres
+(2 rows)
+
+-- What DROP OWNED and role membership do with an extension
+CREATE ROLE regress_ext_owner SUPERUSER;
+CREATE ROLE
+SET ROLE regress_ext_owner;
+SET
+CREATE EXTENSION postgres_fdw;
+CREATE EXTENSION
+RESET ROLE;
+RESET
+ALTER ROLE regress_ext_owner NOSUPERUSER;
+ALTER ROLE
+CREATE TABLE plain (a int);
+CREATE TABLE
+SET ROLE regress_ext_owner;
+SET
+ALTER EXTENSION postgres_fdw ADD TABLE plain;
+ERROR:  42501: must be owner of table plain
+RESET ROLE;
+RESET
+DROP OWNED BY regress_ext_owner;
+DROP OWNED
+\dx
+                          List of installed extensions
+  Name   | Version | Default version |   Schema   |         Description          
+---------+---------+-----------------+------------+------------------------------
+ plpgsql | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+(1 row)
+
+DROP ROLE regress_ext_owner;
+DROP ROLE
+DROP TABLE plain;
+DROP TABLE
