@@ -6,6 +6,7 @@ The design is followed in principle; a deviation is written into the design docu
 Owner clarification 2026-12-22: the FDW framework is core, not an extension; `postgres_fdw` works without any setting upstream does not need.
 
 Marks: `[ ]` open, `[~]` in progress, `[x]` done (with commit), `[!]` blocked (with reason).
+Branch: `emb-pfdw` (from 2026-12-22; earlier commits up to 8ebcc6977 are also on `after-planparity-261029`).
 Commits use `git commit -n` except at the phase gates (`Gn`), which run the full gates of design 09 §4.
 
 ## P0 — Design
