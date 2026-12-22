@@ -215,6 +215,11 @@ WITH w(i) AS (VALUES (1), (2)) SELECT (SELECT sum(i) FROM w) FROM (VALUES (2), (
   = 3
 SELECT (SELECT sum(o) FROM generate_series(1, 1) g) FROM (VALUES (2), (3)) u(o)
   = 5
+UPDATE nm SET b = nm.b + 10 FROM nm x JOIN nm y ON (x.b = (SELECT b FROM nm z WHERE z.b = y.b)) WHERE nm.b = x.b RETURNING nm.*
+  = 1|12
+  = 2|13
+DELETE FROM nm USING nm x JOIN nm y ON (x.b = (SELECT b FROM nm z WHERE z.b = y.b)) WHERE nm.b = x.b AND false
+UPDATE nm SET b = b - 10
 SELECT DISTINCT (SELECT count(*) FILTER (WHERE n.b = 2) FROM nm WHERE b = 3) FROM nm n ORDER BY 1
   = 1
 SELECT b FROM nm WHERE b LIKE '1'

@@ -166,7 +166,7 @@ See the deviation table in the design README. Additional items found during impl
   - UPDATE and DELETE do not fire the row triggers of a partitioned parent for rows of a partition; `TG_TABLE_NAME` is the parent's name.
   - A field of OLD or NEW that has no row is an error, not NULL. `xmax` cannot be selected. `RETURNING WITH (OLD AS o)` is not implemented.
   - `t1 LEFT JOIN (a JOIN b USING (x))` cannot name `b.x`. Column names that differ only in case (`n`, `"N"`) are refused as duplicates. `'nosuch'::regconfig` is accepted.
-  - A subquery of several rows whose only target is an aggregate of the outer query returns the aggregate; PostgreSQL raises 21000.
+  - Wrong result: a subquery whose only target is an aggregate of the outer query returns the aggregate whatever its own rows are. PostgreSQL returns NULL for none and raises 21000 for several.
   - `array_agg` and `ARRAY[]` of regclass values print OIDs.
   - Errors in the final function of a user-defined aggregate and in generated columns may still become NULL.
   - Missing CONTEXT, DETAIL or HINT: updates in the lock timeout message, "no partition of relation found", errors and notices of PL/pgSQL, DROP ROLE, unknown functions (also without argument types), COPY of types whose input is checked late (float8, uuid).
