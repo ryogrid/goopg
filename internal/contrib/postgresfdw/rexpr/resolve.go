@@ -56,6 +56,9 @@ type Scope struct {
 	// Computed, if set, are the columns that expressions above a grouping read,
 	// in the place of those of Rels.
 	Computed []Node
+
+	// typeOnly asks for a type, which user casts do not decide.
+	typeOnly bool
 }
 
 type resolver struct {
@@ -78,7 +81,7 @@ func (s *Scope) run(f func(r *resolver) Node) (n Node, reason string) {
 			n, reason = nil, u.reason
 		}
 	}()
-	if s.Catalog.castsUnknown {
+	if s.Catalog.castsUnknown && !s.typeOnly {
 		fail("a user cast names an unknown type")
 	}
 	r := &resolver{c: s.Catalog, s: s, paramTypes: s.ParamTypes}

@@ -17,7 +17,8 @@ var estimators = map[uint32]parser.OpCode{
 }
 
 // resolveOperator is optimizer.ResolveOperator: oper() and left_oper() with
-// their errors, and the coercions of make_op and make_scalar_array_op.
+// their errors, and the coercions of make_op and make_scalar_array_op. Builtin
+// is also set next to an error that says nothing about user-defined operators.
 func resolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args []optimizer.Expr) (res *optimizer.OperatorResolution, err error) {
 	c := NewCatalog(cat)
 	for cur := cat; cur != nil; {
@@ -30,13 +31,14 @@ func resolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args 
 		}
 		cur = u.Unwrap()
 	}
+	selected := false
 	defer func() {
 		if p := recover(); p != nil {
 			u, ok := p.(unresolved)
 			if !ok {
 				panic(p)
 			}
-			res, err = nil, &optimizer.PlanError{Pos: pos, Code: "0A000", Message: "cannot resolve operator " + op.String() + ": " + u.reason}
+			res, err = &optimizer.OperatorResolution{Builtin: !selected}, &optimizer.PlanError{Pos: pos, Code: "0A000", Message: "cannot resolve operator " + op.String() + ": " + u.reason}
 		}
 	}()
 
@@ -57,8 +59,14 @@ func resolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args 
 	}
 	oid, ambiguous := c.selectOperator(op, input)
 	if oid == 0 {
-		return nil, c.operatorError(pos, op, input, ambiguous)
+		builtin := true
+		if ambiguous {
+			b, several := c.selectOperator(parser.OperatorName{Schema: "pg_catalog", Name: op.Name}, input)
+			builtin = b != 0 || several
+		}
+		return &optimizer.OperatorResolution{Builtin: builtin}, c.operatorError(pos, op, input, ambiguous)
 	}
+	selected = oid >= FirstGenbkiObjectID
 	o := c.Oper(oid)
 	if o == nil {
 		fail("its operand types or function")
@@ -120,7 +128,17 @@ func resolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args 
 // operandType is exprType(). What the resolver cannot analyse has the type the
 // planner gives it.
 func (c *Catalog) operandType(e optimizer.Expr) uint32 {
-	s := &Scope{Catalog: c, JoinScope: true, Outer: func(x optimizer.Expr) (Base, bool) {
+	switch x := e.(type) {
+	case *optimizer.StringConst:
+		if untypedLiteral(x) {
+			return unknownOID
+		}
+	case *optimizer.NullConst:
+		if rawNull(x) {
+			return unknownOID
+		}
+	}
+	s := &Scope{Catalog: c, JoinScope: true, typeOnly: true, Outer: func(x optimizer.Expr) (Base, bool) {
 		b := Base{TypeOID: c.typeByGoopgName(optimizer.ExprType(x)), TypeMod: -1}
 		return b, b.TypeOID != 0
 	}}

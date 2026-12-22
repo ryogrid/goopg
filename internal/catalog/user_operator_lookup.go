@@ -13,7 +13,8 @@ func (o *UserOperator) OperandOIDs() (left, right uint32) {
 }
 
 // UserOperatorNamed reports whether CREATE OPERATOR made an operator of this
-// name, in any schema of the database cat reads.
+// name, in any schema of the database cat reads. A shell, which only a
+// commutator or negator clause names, does not count.
 func UserOperatorNamed(cat Catalog, name string) bool {
 	db := DefaultDBOid
 	for cat != nil {
@@ -36,7 +37,7 @@ func (c *InMemory) hasUserOperator(name string, db uint32) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, op := range c.userOperators {
-		if op.Name == name && op.DBOid == db {
+		if op.Name == name && op.DBOid == db && op.FuncOID != 0 {
 			return true
 		}
 	}

@@ -25555,6 +25555,11 @@ func (o *ddlOp) resolveOperatorRef(ref parser.ObjectName, otherLeft, otherRight,
 	if otherSchema == "" {
 		otherSchema = ownSchema
 	}
+	if ref.Schema == "" || strings.EqualFold(ref.Schema, "pg_catalog") {
+		if oid := builtinOperatorOID(ref.Name, operandTypeOID(o.ctx, otherLeft), operandTypeOID(o.ctx, otherRight)); oid != 0 {
+			return oid, false
+		}
+	}
 	if existing := o.findUserOperator(im, otherSchema, ref.Name, otherLeft, otherRight); existing != nil {
 		return existing.OID, false
 	}
@@ -25633,9 +25638,8 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 		}
 		op.CommutatorOID = otherOID
 		if !selfLink {
-			if other := im.LookupUserOperatorByOID(otherOID); other != nil && other.CommutatorOID == 0 {
-				catalog.Track(im, other)
-				other.CommutatorOID = op.OID
+			if err := linkOperator(im, op, otherOID, true); err != nil {
+				return err
 			}
 		}
 	}
@@ -25651,9 +25655,8 @@ func (o *ddlOp) execAlterOperatorSet(s *parser.AlterOperatorSetStmt) error {
 			return invalidDef("negator")
 		}
 		op.NegatorOID = otherOID
-		if other := im.LookupUserOperatorByOID(otherOID); other != nil && other.NegatorOID == 0 {
-			catalog.Track(im, other)
-			other.NegatorOID = op.OID
+		if err := linkOperator(im, op, otherOID, false); err != nil {
+			return err
 		}
 	}
 	if s.Merges != nil {
@@ -25942,15 +25945,13 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			// of operators be defined in either order without restating the
 			// link on both sides.
 			if hasCommutator && !selfCommutator {
-				if other := im.LookupUserOperatorByOID(commutatorOID); other != nil && other.CommutatorOID == 0 {
-					catalog.Track(im, other)
-					other.CommutatorOID = op.OID
+				if err := linkOperator(im, op, commutatorOID, true); err != nil {
+					return err
 				}
 			}
 			if hasNegator {
-				if other := im.LookupUserOperatorByOID(negatorOID); other != nil && other.NegatorOID == 0 {
-					catalog.Track(im, other)
-					other.NegatorOID = op.OID
+				if err := linkOperator(im, op, negatorOID, false); err != nil {
+					return err
 				}
 			}
 

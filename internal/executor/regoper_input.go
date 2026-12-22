@@ -32,7 +32,11 @@ func regTypeOIDOf(ctx *Context, name string) uint32 {
 	}
 	d, err := regIdentifierInput(NewStringDatum(name), "regtype", ctx, 0)
 	if err != nil || d.Kind != KindInt {
-		return catalog.TypeNameToOID(name)
+		// TypeNameToOID answers text for a name it does not know.
+		if oid := catalog.TypeNameToOID(name); oid != catalog.OIDText {
+			return oid
+		}
+		return 0
 	}
 	return uint32(d.Int)
 }

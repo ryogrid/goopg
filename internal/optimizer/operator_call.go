@@ -39,6 +39,7 @@ type OperatorCall struct {
 type OperatorResolution struct {
 	Call *OperatorCall
 	// Builtin is set for an operator of pg_catalog; the rest is then unset.
+	// Next to an error it says that no user-defined operator is involved.
 	Builtin bool
 	// Coerce names the type each operand has to be cast to, "" for none.
 	Coerce [2]string
@@ -94,11 +95,13 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 		return nil, false, nil
 	}
 	r, err := ResolveOperator(cat, pos, parser.OperatorName{Name: name}, args)
+	// goopg's built-in operators take more operands than PostgreSQL's and raise
+	// their own errors: both stay the same when some user operator exists.
+	if r != nil && r.Builtin {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, err
-	}
-	if r.Builtin {
-		return nil, false, nil
 	}
 	noteUserOperator(cat, pos, r.Call.Schema)
 	return operatorFuncCall(pos, r, args), true, nil
