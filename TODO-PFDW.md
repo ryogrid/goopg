@@ -131,7 +131,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [x] P13-1 Upstream `postgres_fdw.sql` burn-down (loopback and against real PostgreSQL)
 - [x] P13-2 `query_cancel`, `eval_plan_qual`, `001_auth_scram`
 - [x] P13-3 User documentation, `docs/design/README.md` entry, ledger rows
-- [ ] G13 Final gate
+- [x] G13 Final gate
 
 ## Open differences
 
@@ -172,6 +172,7 @@ See the deviation table in the design README. Additional items found during impl
   - Missing CONTEXT, DETAIL or HINT: updates in the lock timeout message, "no partition of relation found", errors and notices of PL/pgSQL, DROP ROLE, unknown functions (also without argument types), COPY of types whose input is checked late (float8, uuid).
   - `pg_get_viewdef` does not follow `search_path` for tables outside `public`.
   - The join of an `UPDATE ... FROM` of local tables is not in EXPLAIN. No partition pruning for SELECT.
+- Gate G13 was run on 4e8ea230f: units, `internal/postmaster`, `internal/initdb`, tpch-spotcheck and TPC-DS SF0.25 (99 of 99, plans unchanged) pass. The sweep was slower only because other tests ran beside it: alone, all 99 queries take 921G instructions against 922G on 701c35833, with equal results. Of all testport tests three failed: `TestPort_Scripts010Clusterdb` needs a database named like the OS user and failed before this work too; `TestE2E_GoopgStandbyFollowsPGTimelineSwitch` and `TestPort_PgCtl001StartStop` failed at stopping a server under load and pass three times of three alone.
 - `COPY ... TO/FROM` with a server file did not check any role; fixed in 987dbfd9e. `pg_ls_dir`, `pg_stat_file` and the other functions revoked from PUBLIC need EXECUTE since 2a0afb965 and b3ba65e00. The views `pg_hba_file_rules`, `pg_ident_file_mappings`, `pg_file_settings`, `pg_config`, `pg_aios` and `pg_backend_memory_contexts` are restricted since 23cdc7ba3. Still open: `COPY ... PROGRAM` is not supported.
 - Fixed: checkpoints could fail for good (`WriteBlockAIO ... blk 0: out of range (nblocks=0)`), and the next start could stop in WAL replay (`btree: replay split-left`). Two separate causes. (1) A sublink in a function body, a PL/pgSQL expression or a COPY query was never closed and kept its page pinned; the page stayed dirty after DROP TABLE. (2) Splits of temporary and unlogged indexes were written to WAL without the inserts before them. WAL that already holds such records still cannot be replayed: stop the server cleanly before changing to the new version.
 - Fixed in e19eb1302, for local tables too: the order of the nullable key of a merge LEFT JOIN, ON conditions applied at the wrong join, names inside a parenthesised join, `IS NULL` antijoins, column aliases of a subquery.
