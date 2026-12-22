@@ -3,6 +3,7 @@ package postgresfdw
 import (
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
@@ -47,8 +48,8 @@ type relPrivate struct {
 	// The restrictions checked here, as goopg's expressions.
 	localConds     []optimizer.Expr
 	localCondsSel  float64
-	localStartup   float64
-	localPerTuple  float64
+	restrictOps    float64 // to evaluate all conditions, and
+	localOps       float64 // localConds, in cpu_operator_cost
 	rows           float64
 	width          int
 	startup, total float64
@@ -169,7 +170,7 @@ func (Routine) GetForeignRelSize(c *optimizer.FdwRelContext) error {
 	}
 	c.Private = p
 
-	remote, local := p.classify(c.Restrict)
+	remote, local := p.classify(c)
 	p.rel.RemoteConds = remote
 	for _, i := range local {
 		p.localConds = append(p.localConds, c.Restrict[i])
@@ -179,7 +180,6 @@ func (Routine) GetForeignRelSize(c *optimizer.FdwRelContext) error {
 	p.localCondsSel = 1
 	if len(p.localConds) > 0 {
 		p.localCondsSel = c.Selectivity(p.localConds)
-		p.localStartup, p.localPerTuple = c.QualCost(p.localConds)
 	}
 
 	// Statistics of a table that was never analyzed are not used: ten pages is
@@ -223,9 +223,9 @@ func (p *relPrivate) estimatePathCostSize(c *optimizer.FdwRelContext, pathkeys [
 		p.retrievedRows = math.Min(clampRowEst(c.Rel.Rows/p.localCondsSel), c.Tuples)
 		// Cost as though this were a sequential scan. It is in the local costs
 		// of evaluating the conditions too, which is fine for a guess.
-		qualStartup, qualPerTuple := c.QualCost(c.Restrict)
-		p.relStartup = qualStartup
-		p.relTotal = p.relStartup + ps.SeqPageCost*float64(c.Pages) + (ps.CPUTupleCost+qualPerTuple)*c.Tuples
+		qualPerTuple := p.restrictOps * ps.CPUOperatorCost
+		p.relStartup = 0
+		p.relTotal = ps.SeqPageCost*float64(c.Pages) + (ps.CPUTupleCost+qualPerTuple)*c.Tuples
 	}
 	rows, width = c.Rel.Rows, c.Rel.Width
 	startup, total = p.relStartup, p.relTotal
@@ -263,7 +263,78 @@ type pathPrivate struct {
 func (Routine) GetForeignPaths(c *optimizer.FdwRelContext) error {
 	p := c.Private.(*relPrivate)
 	c.AddPath(c.NewPath(p.rows, p.startup, p.total, nil, &pathPrivate{}))
+	return p.addSortedPaths(c)
+}
+
+// addSortedPaths is add_paths_with_pathkeys_for_rel.
+func (p *relPrivate) addSortedPaths(c *optimizer.FdwRelContext) error {
+	for _, keys := range p.usefulPathkeys(c) {
+		rows, _, startup, total, err := p.estimatePathCostSize(c, keys.remote)
+		if err != nil {
+			return err
+		}
+		c.AddPath(c.NewPath(rows, startup, total, keys.local, &pathPrivate{sortKeys: keys.remote}))
+	}
 	return nil
+}
+
+// sortOrder is a list of path keys, and the ORDER BY that makes it.
+type sortOrder struct {
+	local  []optimizer.PathKey
+	remote []SortKey
+}
+
+// usefulPathkeys is get_useful_pathkeys_for_relation. Sorting on the server is
+// always worth considering for the order the query needs, but only if it takes
+// care of all of it.
+func (p *relPrivate) usefulPathkeys(c *optimizer.FdwRelContext) []sortOrder {
+	var out []sortOrder
+	if len(c.QueryPathkeys) > 0 {
+		if remote, ok := p.remoteSortKeys(c, c.QueryPathkeys); ok {
+			out = append(out, sortOrder{c.QueryPathkeys, remote})
+		}
+	}
+	return out
+}
+
+// remoteSortKeys translates path keys, which are in the coordinates of the join
+// search. A key whose column can have only one value is left out, as in
+// PostgreSQL's canonical path keys.
+func (p *relPrivate) remoteSortKeys(c *optimizer.FdwRelContext, keys []optimizer.PathKey) ([]SortKey, bool) {
+	scope := *p.scope
+	scope.Rels = []rexpr.Rel{p.scopeRel(c, c.Offset)}
+	var out []SortKey
+	for _, k := range keys {
+		n, reason := scope.Resolve(k.Expr)
+		if reason != "" || !p.hasVar(n) || containVolatileFunctions(p.cat, n) {
+			return nil, false
+		}
+		lt, _, gt, ok := p.cat.SortOperators(n.Type())
+		if !ok || !IsForeignSortKey(p.cat, p.rel, n, btreeFamily) {
+			return nil, false
+		}
+		if p.isConstant(n) || slices.ContainsFunc(out, func(o SortKey) bool { return rexpr.Equal(o.Expr, n) }) {
+			continue
+		}
+		key := SortKey{Expr: n, SortOp: lt, NullsFirst: k.NullsFirst}
+		if !k.SortAsc {
+			key.SortOp = gt
+		}
+		out = append(out, key)
+	}
+	return out, true
+}
+
+// btreeFamily stands for the operator family of a default sort order. Only
+// built-in ones are known here, and which it is does not matter then.
+const btreeFamily = 1976 // integer_ops
+
+// isConstant reports whether a restriction equates n with a constant.
+func (p *relPrivate) isConstant(n rexpr.Node) bool {
+	return slices.ContainsFunc(p.rel.RemoteConds, func(r rexpr.Node) bool {
+		op := p.mergeClause(r)
+		return op != nil && (rexpr.Equal(op.Args[0], n) && !p.hasVar(op.Args[1]) || rexpr.Equal(op.Args[1], n) && !p.hasVar(op.Args[0]))
+	})
 }
 
 // scanPrivate is ForeignScan.FdwPrivate.

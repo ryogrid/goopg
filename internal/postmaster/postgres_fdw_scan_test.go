@@ -45,12 +45,14 @@ const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 // the same but where the reason says so.
 var fdwScanDiffers = differs(map[string][]string{
 	"aggregates and LIMIT are not pushed down": {
+		`\sql SELECT * FROM ft1 ORDER BY c1 LIMIT 3`, `\sql SELECT * FROM ft1 WHERE c1 > 1 ORDER BY c1 OFFSET 2`,
 		`SELECT count(*) FROM small`, `SELECT * FROM small LIMIT 1`, `SELECT * FROM small LIMIT 0`, `\sql SELECT count(*) FROM small`,
 		`SELECT * FROM small2 LIMIT 2`, `SELECT * FROM small2 LIMIT 3`, `SELECT count(*) FROM ft1`, `SELECT count(*), sum(c1) FROM ft1`,
 		`SELECT count(*) FROM types WHERE tsz = '29.02.2020 21:34:56.5' AND iv = 'P1Y2M-3DT4H5M6.7S'`, `SELECT * FROM diverr LIMIT 1`,
 		`SELECT g, (SELECT s.b FROM small s WHERE s.a = g LIMIT 1) FROM generate_series(1, 3) g`,
 	},
 	"the row locks are checked again here, without effect": {
+		`\sql SELECT * FROM ft1 ORDER BY c1 FOR UPDATE`,
 		`\sql SELECT * FROM small WHERE a = 1 FOR UPDATE`, `\sql SELECT b FROM small WHERE a = 1 FOR UPDATE`,
 	},
 	"the values differ on local tables too: float8 * int is 0 for NULL, and IntervalStyle has no effect": {
@@ -59,12 +61,16 @@ var fdwScanDiffers = differs(map[string][]string{
 	},
 	"EXPLAIN writes the filter or the join differently for local tables too": {
 		`\sql SELECT * FROM small WHERE isodd(a)`, `\sql SELECT b FROM small WHERE isodd(a) AND a > 1`, `\sql SELECT b FROM small WHERE random() > 2 AND a = 1`,
-		`\sql SELECT * FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5`,
+		`\sql SELECT * FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5`, `\sql SELECT * FROM ft1 ORDER BY c3 COLLATE "C"`,
+		`\sql SELECT * FROM ft1 WHERE isodd(c1) ORDER BY c1`, `\sql SELECT * FROM (SELECT * FROM ft1 ORDER BY c1 OFFSET 0) x WHERE isodd(c2)`,
 		`\sql SELECT * FROM small WHERE b = current_user`, `\sql SELECT * FROM colls WHERE a = 'a' AND b < 'x' COLLATE "C"`,
 		`\sql SELECT * FROM types WHERE e = 'ok'`, `\sql SELECT * FROM types WHERE p = ROW(1, 'x')::pair`,
 		`\sql SELECT b FROM small WHERE a = (SELECT max(a) FROM loc WHERE a < 3)`,
 		`\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR UPDATE OF l`, `\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR SHARE OF s`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1`,
+	},
+	"DISTINCT and window functions sort what is sorted": {
+		`\sql SELECT DISTINCT c1 FROM ft1 ORDER BY c1`, `\sql SELECT c2, row_number() OVER (ORDER BY c1) FROM ft1`,
 	},
 	"conditions that contradict each other are sent": {`\sql SELECT * FROM ft1 WHERE c1 = 1 AND c1 = 2`},
 	"a scan that a false condition prevents is not started": {
@@ -82,8 +88,7 @@ var fdwScanDiffers = differs(map[string][]string{
 	},
 	"another join order": {`SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM small2 s WHERE s.a = l.a)`},
 	"a cursor's plan is closed at its end, and FETCH ABSOLUTE does not go back from there, which is so for local tables too": {
-		`FETCH ALL FROM a`, `CLOSE a`, `DECLARE a SCROLL CURSOR FOR SELECT * FROM small2 ORDER BY a`, `FETCH 3 FROM a`,
-		`FETCH ABSOLUTE 2 FROM a`, `FETCH NEXT FROM a`, `COMMIT`,
+		`FETCH ALL FROM a`, `CLOSE a`, `FETCH ABSOLUTE 2 FROM a`, `FETCH NEXT FROM a`, `COMMIT`,
 	},
 	"a foreign table has no other system columns": {`SELECT xmin IS NULL, a FROM small WHERE a = 1`},
 })
@@ -145,9 +150,6 @@ func (l *fdwLocal) reply(res *client.Result, err error) string {
 				}
 			}
 			out = append(out, "= "+strings.Join(cells, "|"))
-		}
-		if len(out) > 12 {
-			out = append(out[:6], fmt.Sprintf("(%d rows)", len(out)), out[len(out)-1])
 		}
 	}
 	return strings.Join(out, "\n")
@@ -278,6 +280,9 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 			waitRemote(t, remote, "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'", "0")
 		default:
 			reply = l.runAll(step, nil, false)
+		}
+		if out := strings.Split(reply, "\n"); len(out) > 12 && cmd != `\sql` {
+			reply = strings.Join(append(out[:6], fmt.Sprintf("(%d lines)", len(out)), out[len(out)-1]), "\n")
 		}
 		lines := log.statements(t)
 		if reply != "" {

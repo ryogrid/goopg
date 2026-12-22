@@ -1170,15 +1170,7 @@ EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1
         "Node Type": "Foreign Scan",
         "Operation": "Select",
         "Parallel Aware": false,
-        "Async Capable": false,
-        "Relation Name": "small",
-        "Schema": "public",
-        "Alias": "small",
-        "Disabled": false,
-        "Output": ["a", "b"],
-        "Remote SQL": "SELECT a, b FROM public.small WHERE ((a = 1))"
-      }
-    }
+  (16 lines)
   ]
 # conditions as the planner hands them over
 \sql SELECT * FROM ft1 WHERE c1 = c2 AND c2 = 1
@@ -1241,6 +1233,164 @@ SELECT c1 FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5
   = 5
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
   s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = 5)) AND ((c2 = 5))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# order
+\sql SELECT * FROM ft1 ORDER BY c1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+\sql SELECT * FROM ft1 ORDER BY c3 DESC, c1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY c3 DESC NULLS FIRST, "C 1" ASC NULLS LAST
+\sql SELECT * FROM ft1 ORDER BY c3 COLLATE "C"
+  Sort
+  Sort Key: ft1.c3 COLLATE "C"
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+\sql SELECT * FROM colls ORDER BY a
+  Foreign Scan on public.colls
+  Remote SQL: SELECT a, b FROM public.colls ORDER BY a ASC NULLS LAST
+\sql SELECT * FROM ft1 ORDER BY c1 NULLS FIRST, c2 DESC NULLS LAST
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS FIRST, c2 DESC NULLS LAST
+\sql SELECT * FROM ft1 ORDER BY c1 + 1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY ("C 1" + 1) ASC NULLS LAST
+\sql SELECT c1 + 1 FROM ft1 ORDER BY 1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY ("C 1" + 1) ASC NULLS LAST
+\sql SELECT * FROM ft1 ORDER BY isodd(c1), c1
+  Sort
+  Sort Key: (isodd(ft1.c1)), ft1.c1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+\sql SELECT * FROM ft1 ORDER BY random()
+  Sort
+  Sort Key: (random())
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+\sql SELECT * FROM ft1 WHERE c1 = 1 ORDER BY c1, c2
+  Sort
+  Sort Key: ft1.c2
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = 1))
+\sql SELECT * FROM ft1 WHERE isodd(c1) ORDER BY c1
+  Sort
+  Sort Key: ft1.c1
+  Foreign Scan on public.ft1
+  Filter: isodd(ft1.c1)
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+\sql SELECT * FROM types ORDER BY d DESC, n
+  Foreign Scan on public.types
+  Remote SQL: SELECT id, i2, i8, f4, f8, n, n2, b, t, vc, c, nm, qc, ba, d, ti, tiz, ts, tsz, ts0, iv, u, j, jb, x, inet, cidr, mac, mac8, bi, vb, m, o, pt, ls, bx, pa, po, li, ci, tsv, tsq, lsn, xi, r4, nr, tr, dr, mr, ia, ta, na, da, tza, ba2, ba3, e, ea, p, pas, dom FROM public.types ORDER BY d DESC NULLS FIRST, n ASC NULLS LAST
+\sql SELECT * FROM types ORDER BY e
+  Sort
+  Sort Key: types.e
+  Foreign Scan on public.types
+  Remote SQL: SELECT id, i2, i8, f4, f8, n, n2, b, t, vc, c, nm, qc, ba, d, ti, tiz, ts, tsz, ts0, iv, u, j, jb, x, inet, cidr, mac, mac8, bi, vb, m, o, pt, ls, bx, pa, po, li, ci, tsv, tsq, lsn, xi, r4, nr, tr, dr, mr, ia, ta, na, da, tza, ba2, ba3, e, ea, p, pas, dom FROM public.types
+\sql SELECT * FROM ft1 ORDER BY c1 FOR UPDATE
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST FOR UPDATE
+\sql SELECT * FROM ft1 ORDER BY c1 LIMIT 3
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST LIMIT 3::bigint
+\sql SELECT * FROM ft1 WHERE c1 > 1 ORDER BY c1 OFFSET 2
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" > 1)) ORDER BY "C 1" ASC NULLS LAST OFFSET 2::bigint
+\sql SELECT * FROM (SELECT * FROM ft1 ORDER BY c1 OFFSET 0) x WHERE isodd(c2)
+  Filter: isodd(x.c2)
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+\sql SELECT DISTINCT c1 FROM ft1 ORDER BY c1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+\sql SELECT c2, row_number() OVER (ORDER BY c1) FROM ft1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+\sql SELECT c1 FROM ft1 t ORDER BY t.c1
+  Foreign Scan on public.ft1 t
+  Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+SELECT * FROM small ORDER BY a
+  = 1|one
+  = 2|two
+  = 3|NULL
+  = NULL|none
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small ORDER BY a DESC
+  = NULL|none
+  = 3|NULL
+  = 2|two
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small ORDER BY a DESC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small2 ORDER BY b NULLS FIRST
+  = 3|NULL
+  = NULL|none
+  = 1|one
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small ORDER BY b ASC NULLS FIRST
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a, b FROM colls ORDER BY a
+  = B|b
+  = a|A
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.colls ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a, b FROM colls ORDER BY b
+  = a|A
+  = B|b
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.colls ORDER BY b ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT c1 FROM ft1 WHERE c1 > 990 ORDER BY c2, c1 DESC
+  = 1000
+  = 991
+  = 992
+  = 993
+  = 994
+  = 995
+  = 996
+  = 997
+  = 998
+  = 999
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" > 990)) ORDER BY c2 ASC NULLS LAST, "C 1" DESC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT id, d FROM types ORDER BY d DESC
+  = 2|NULL
+  = 3|infinity
+  = 1|2020-02-29
+  = 4|0044-03-15 BC
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, d FROM public.types ORDER BY d DESC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a FROM (SELECT a FROM small ORDER BY a DESC) x
+  = NULL
+  = 3
+  = 2
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small ORDER BY a DESC NULLS FIRST
   s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s1: COMMIT TRANSACTION

@@ -186,14 +186,29 @@ func (p *relPrivate) impliedEqualities(ec *eqClass) []clause {
 
 // classify splits the restrictions into those for the server and those for
 // goopg, the latter as indexes into the relation's conjuncts.
-func (p *relPrivate) classify(conds []optimizer.Expr) (remote []rexpr.Node, local []int) {
-	clauses, local := p.restrictions(conds)
+//
+// It also adds up what the evaluation costs, in cpu_operator_cost, of all and of
+// the local ones; goopg's planner knows no costs of functions.
+func (p *relPrivate) classify(c *optimizer.FdwRelContext) (remote []rexpr.Node, local []int) {
+	clauses, local := p.restrictions(c.Restrict)
+	for _, i := range local {
+		ops := 1.0
+		if unit := c.Env.Settings.CPUOperatorCost; unit > 0 {
+			_, cost := c.QualCost(c.Restrict[i : i+1])
+			ops = cost / unit
+		}
+		p.restrictOps += ops
+		p.localOps += ops
+	}
 	for _, c := range clauses {
+		cost := qualCost(p.cat, c.node)
+		p.restrictOps += cost
 		// A condition without a column is a one-time filter upstream.
 		if p.hasVar(c.node) && IsForeignExpr(p.cat, p.rel, c.node) {
 			remote = append(remote, c.node)
 		} else {
 			local = append(local, c.from...)
+			p.localOps += cost
 		}
 	}
 	slices.Sort(local)
