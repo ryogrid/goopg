@@ -74,7 +74,18 @@ type FdwRelContext struct {
 	// Private is fdw_private of the relation.
 	Private any
 
+	// Join is set for a join and Upper for a grouping; then Scan describes the
+	// output, and Restrict, Pages and Tuples are not used.
+	Join  *FdwJoin
+	Upper *FdwUpper
+
 	search *searchCtx // nil outside a join search
+	// columns are the coordinates of the output columns of a join.
+	columns []int
+	// joinNumber is the position of the join, if there is no search.
+	joinNumber int
+	// tookPushed says that the join has the delayed conditions of WHERE.
+	tookPushed bool
 }
 
 // ForeignPlan is what GetForeignPlan decides about a ForeignScan.
@@ -175,8 +186,15 @@ func (c *FdwRelContext) NewPath(rows, startup, total float64, pathkeys []PathKey
 }
 
 // Selectivity is clauselist_selectivity for conjuncts in the relation's
-// coordinates.
+// coordinates, or for a join in those of the join search.
 func (c *FdwRelContext) Selectivity(clauses []Expr) float64 {
+	if c.Join != nil {
+		moved, err := c.allToOutput(clauses)
+		if err != nil {
+			return 1
+		}
+		clauses = moved
+	}
 	return clauseSelectivity(combineAnd(clauses), c.Scan)
 }
 
@@ -205,7 +223,7 @@ func AddColumns(exprs []Expr, columns []bool) {
 			}
 			return
 		}
-		walkExprTree(e, func(x Expr) {
+		walkForeignExpr(e, func(x Expr) {
 			if cr, ok := x.(*ColumnRef); ok && cr.Index >= 0 && cr.Index < len(columns) {
 				columns[cr.Index] = true
 			}

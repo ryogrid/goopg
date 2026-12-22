@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -430,6 +431,12 @@ func (d *foreignDDL) checkColumnType(t parser.ColumnType) error {
 	builtin := t.Schema == "" || t.Schema == "pg_catalog"
 	if t.Name == "" || builtin && isBuiltinTypeName(t.Name) || t.Schema != "pg_catalog" && isKnownUserType(d.im, t.Name) {
 		return nil
+	}
+	switch strings.ToLower(t.Name) {
+	case "serial", "serial2", "serial4", "serial8", "bigserial", "smallserial":
+		if t.Schema == "" {
+			return nil // transformColumnDefinition replaces it by an integer type
+		}
 	}
 	name := parser.ObjectName{Schema: t.Schema, Name: t.Name}
 	if _, ok := ctxPlanCatalog(d.ctx).LookupTable(name); ok {

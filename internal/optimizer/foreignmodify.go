@@ -600,7 +600,7 @@ func (t *ForeignTarget) directScan(child *Node) *ForeignScan {
 		n = f.Child
 	}
 	scan, ok := n.(*ForeignScan)
-	if !ok || !scan.target || !scan.Planned {
+	if !ok || !scan.target || !scan.Planned || scan.Rels != nil || scan.limited {
 		return nil
 	}
 	return scan

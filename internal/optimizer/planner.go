@@ -522,6 +522,10 @@ type resolveContext struct {
 	// they rename) and the bodies' resolved WHERE conjuncts, ANDed into this
 	// scope's WHERE by planSelect.
 	pulledDerived []*pulledDerivedRel
+	// foreignNeed and foreignRTLen are what the query reads and the length of its
+	// range table, for foreign scans (annotateForeignLeaves).
+	foreignNeed  *foreignNeed
+	foreignRTLen int
 	pulledQuals   []Expr
 	// pulledQualCtx maps each top-level conjunct of a pulled body's WHERE
 	// to the body context it was resolved in (M0146-0028f). The jointree
@@ -2130,6 +2134,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if f, okf := node.(*Filter); okf {
 			ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
 			ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
+			numberPulledSublinks(f.Child, ctx.jtPullup)
 			if ctx.jtPullup != nil {
 				// M0145-0007 slice 3 census (nlicensus.go).
 				noteSublinkRoute(spineRouteJointree)
@@ -2144,7 +2149,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// R40/K69: a fully-stripped WHERE (stripForcingNullQuals elided
 		// the entire clause) leaves `node` as the bare join tree, never
 		// a Filter — the `whereQual == nil` arm below.
-		if f, ok := node.(*Filter); ok {
+		if n, err := pushForeignSubqueries(node, ctx, cat); err != nil {
+			return nil, err
+		} else if n != nil {
+			node = n
+		} else if f, ok := node.(*Filter); ok {
 			// Run the join-order search over the left-deep CROSS
 			// chain. Until M0127-P6.3 this door led to the
 			// subset-bitmask bushy DP (bushy.go, deleted); it now
@@ -2268,7 +2277,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
-		if newChild, newPred := tryJoinSearch(node, nil, ctx, cat); newPred == nil {
+		if n, err := pushForeignSubqueries(node, ctx, cat); err != nil {
+			return nil, err
+		} else if n != nil {
+			node = n
+		} else if newChild, newPred := tryJoinSearch(node, nil, ctx, cat); newPred == nil {
 			node = newChild
 		} else if newChild != node {
 			node = &Filter{pos: node.Pos(), Child: newChild, Predicate: newPred}
@@ -2330,6 +2343,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// C-02c: the pass may splice out Filters whose every conjunct moved
 	// below, so it returns the replacement tree.
 	node = pushSingleSideQualsIntoInnerJoinInputs(node)
+	if n, err := pushForeignJoinTrees(node, ctx, cat); err != nil {
+		return nil, err
+	} else {
+		node = n
+	}
 	// M0145-0008o: PG's gating plan for pseudoconstant WHERE quals — an
 	// uncorrelated sublink conjunct becomes a Result's One-Time Filter above
 	// the scope's FROM tree instead of a per-row Filter (create_gating_plan).
@@ -2873,6 +2891,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 
 	proj := &Project{pos: s.Pos(), Child: node, Targets: targets, schema: schema}
+	if proj, err = pushForeignUpper(proj, s, keys, cat); err != nil {
+		return nil, err
+	}
 
 	// Promote to IndexOnlyScan (M0046-0004) only when there are no locking
 	// clauses. FOR UPDATE / FOR SHARE rely on the IndexScan leaf being
@@ -2917,7 +2938,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			return nil, lerr
 		}
 	}
-	if len(locks) > 0 || locksForeignRel(s, ctx) {
+	if len(locks) > 0 || locksForeignRel(s, ctx) && !foreignScanIsAll(out) {
 		// M0129-S6 resjunk-ctid column-path re-enable: wire ctid columns
 		// into leaf scan schemas, then rebase the whole plan's expression
 		// coordinates (rebaseRowMarkPlan — the goopg analogue of PG's
@@ -11247,30 +11268,30 @@ func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, erro
 		}
 		return &LikeEscapePattern{pos: x.Pos(), Pattern: pat, Escape: esc}, nil
 	case *parser.IsNullExpr:
-		operand, err := resolveExpr(x.Operand, agg.input)
+		operand, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
 			return nil, err
 		}
 		return &IsNullExpr{pos: x.Pos(), Operand: operand, Negated: x.Negated}, nil
 	case *parser.IsBoolExpr:
-		operand, err := resolveExpr(x.Operand, agg.input)
+		operand, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
 			return nil, err
 		}
 		return &IsBoolExpr{pos: x.Pos(), Operand: operand, TestTrue: x.TestTrue, TestFalse: x.TestFalse, Negated: x.Negated}, nil
 	case *parser.IsDistinctFromExpr:
-		lv, err := resolveExpr(x.Left, agg.input)
+		lv, err := resolveExprAfterAggregate(x.Left, agg)
 		if err != nil {
 			return nil, err
 		}
-		rv, err := resolveExpr(x.Right, agg.input)
+		rv, err := resolveExprAfterAggregate(x.Right, agg)
 		if err != nil {
 			return nil, err
 		}
 		lv, rv = coerceTimestampOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
 	case *parser.ExtractExpr:
-		src, err := resolveExpr(x.Source, agg.input)
+		src, err := resolveExprAfterAggregate(x.Source, agg)
 		if err != nil {
 			return nil, err
 		}

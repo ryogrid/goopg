@@ -1174,6 +1174,7 @@ const (
 	int8OID    = 20
 	int2OID    = 21
 	int4OID    = 23
+	textOID    = 25
 	oidOID     = 26
 	float4OID  = 700
 	float8OID  = 701

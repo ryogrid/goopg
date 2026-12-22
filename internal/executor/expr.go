@@ -634,6 +634,16 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if err != nil {
 			return Datum{}, err
 		}
+		if v.Kind == KindBool {
+			// bool_int4 is an explicit cast only, so evalCast, which assignments
+			// use too, does not know it.
+			if t := strings.ToLower(x.TargetType); t == "int4" || t == "integer" || t == "int" {
+				if v.BoolValue() {
+					return Datum{Kind: KindInt, Int: 1}, nil
+				}
+				return Datum{Kind: KindInt}, nil
+			}
+		}
 		// `CAST(x AS interval <qualifier>)` / `x::interval <qualifier>` with an
 		// interval typmod (a field qualifier and/or SECOND precision): the low
 		// field changes the bare-magnitude default unit during parsing, so it

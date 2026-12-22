@@ -32,6 +32,8 @@ type ForeignScan struct {
 	// the end, for EXPLAIN.
 	RTIndex int
 	RTID    int32
+	// rtableLen is the length of the query's range table.
+	rtableLen int
 	// EstRelRows is the number of rows the node returns.
 	EstRelRows int64
 
@@ -63,6 +65,18 @@ type ForeignScan struct {
 	FdwExprs   []Expr
 	FdwPrivate any
 
+	// Rels are the tables of a join or an upper relation (scanrelid 0). Table
+	// then has the output columns only, and relCols says what they show.
+	Rels    []*ForeignScan
+	relCols []foreignRelCol
+	// ctx and path are what the scan was planned from. limited says that the
+	// server applies the query's LIMIT too, and grouping is the node whose work it
+	// does in an upper relation.
+	ctx      *FdwRelContext
+	path     *Path
+	limited  bool
+	grouping *Aggregate
+
 	// need is what the query reads from its FROM list; nil means every column.
 	need *foreignNeed
 	// target marks the table that an UPDATE or DELETE changes. Its row mark is
@@ -71,6 +85,9 @@ type ForeignScan struct {
 	// member marks a member of an appendrel: the query names its columns
 	// through the parent, unless renamed says that an alias list intervenes.
 	member, renamed bool
+	// barrier keeps the conditions of a query apart from those of the view the
+	// scan is in (security_barrier).
+	barrier bool
 }
 
 func (n *ForeignScan) Pos() int       { return n.pos }
@@ -83,7 +100,7 @@ func newForeignLeaf(cat catalog.Catalog, tbl *catalog.Table, pos int, alias stri
 		EstRelRows: foreignRowsGuess(tbl)}
 	st := planStateOf(cat)
 	if st != nil {
-		n.PrivilegeCheckRole, n.PrivilegeCheckRoleSet = st.viewOwner, st.viewOwnerSet
+		n.PrivilegeCheckRole, n.PrivilegeCheckRoleSet, n.barrier = st.viewOwner, st.viewOwnerSet, st.viewBarrier
 		if alias == "" {
 			alias = tbl.Name
 		}
@@ -164,13 +181,14 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 	if st == nil {
 		return func() {}
 	}
-	owner, set := st.viewOwner, st.viewOwnerSet
+	owner, set, barrier := st.viewOwner, st.viewOwnerSet, st.viewBarrier
+	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
 		st.viewOwner, st.viewOwnerSet = "", false
 	} else {
 		st.viewOwner, st.viewOwnerSet = view.Owner, true
 	}
-	return func() { st.viewOwner, st.viewOwnerSet = owner, set }
+	return func() { st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier }
 }
 
 // HasForeignCtid reports whether rows under root can carry the identity of a

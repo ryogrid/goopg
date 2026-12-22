@@ -239,6 +239,9 @@ func aggColumnStats(idx int, child Node) *catalog.ColumnStats {
 		}
 		return &x.Table.Stats.Columns[idx]
 	case *ForeignScan:
+		if x, idx = x.RelColumn(idx); x == nil {
+			return nil
+		}
 		if x.Table.Stats == nil || idx < 0 || idx >= len(x.Table.Stats.Columns) {
 			return nil
 		}

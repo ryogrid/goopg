@@ -1504,3 +1504,27 @@ func TestReduceOuterJoinsCoalesceIsNullDoesNotForce(t *testing.T) {
 		t.Errorf("LEFT JOIN under coalesce(d.u1,e.u1) IS NULL: got %v, want JoinLeft", got)
 	}
 }
+
+// A comparison only rules out the missing row of an outer join through operands
+// that are NULL for it.
+func TestNonNullableTablesNeedStrictOperands(t *testing.T) {
+	for cond, want := range map[string]bool{
+		"b.x = 5":                                     true,
+		"b.x + 1 = 5":                                 true,
+		"(b.x * 2 + a.x) % 3 > 5":                     true,
+		"coalesce(b.x, 3) = 3":                        false,
+		"coalesce(b.x, 3) + 1 > a.x":                  false,
+		"CASE WHEN b.x IS NULL THEN 1 END = 1":        false,
+		"(b.x IS NULL) = true":                        false,
+		"coalesce(b.x, 3) = 3 AND b.x < 5":            true,
+		"a.x = 5 AND (coalesce(b.x, 0) + a.x) <> a.x": false,
+	} {
+		stmts, err := parser.Parse("SELECT 1 FROM a LEFT JOIN b ON true WHERE " + cond)
+		if err != nil {
+			t.Fatal(cond, err)
+		}
+		if got := collectNonNullableTableNames(stmts[0].(*parser.SelectStmt).Where, nil, nil)["b"]; got != want {
+			t.Errorf("%s: b cannot be missing: %v, want %v", cond, got, want)
+		}
+	}
+}

@@ -46,12 +46,9 @@ var fdwModifyDiffers = differs(map[string][]string{
 		`UPDATE types SET dd = '29.02.2020', f8 = 1.0 / 3 WHERE id = 1 RETURNING dd, f8`,
 	},
 	"DELETE on a local table filters what USING reads after the scan": {`DELETE FROM loc USING t2 WHERE t2.a = loc.a AND t2.a = 2`},
-	"aggregates are not pushed down": {
-		`SELECT count(*), sum(a) FROM batch`, `SELECT count(*) FROM uq`, `SELECT count(*) FROM ser WHERE id > 0`,
-	},
-	"a scan closes its cursor after an error elsewhere": {`UPDATE vc SET a = 1 WHERE a = 70`},
-	"a NULL parameter is not made a constant":           {`EXECUTE upd(110, NULL)`},
-	"refused before the scan starts":                    {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
+	"a scan closes its cursor after an error elsewhere":               {`UPDATE vc SET a = 1 WHERE a = 70`},
+	"a NULL parameter is not made a constant":                         {`EXECUTE upd(110, NULL)`},
+	"refused before the scan starts":                                  {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},
 	"COPY has no line text or column in its context, words conversion errors its own way, and notices have no context, for local tables too": {
 		"\\copy t (a, c) FROM STDIN | 4\t-4 | 5\t1000", `\copy t (a) FROM STDIN | 6 | x`, `\copy t (a) FROM STDIN | 7 | 1`,
 		"\\copy uq FROM STDIN | 1\ta | 1\tb", "\\copy trg FROM STDIN | 20\tcopy | 13\tgone | -1\tnull", "\\copy trg FROM STDIN | 21\tcopy | -1\tnull | 22\tx",

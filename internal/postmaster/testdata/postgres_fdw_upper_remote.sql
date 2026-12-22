@@ -1,0 +1,12 @@
+CREATE TABLE t1 (id int PRIMARY KEY, a int, b text, v numeric);
+CREATE TABLE t2 (id int PRIMARY KEY, a int, c text, w int);
+CREATE TABLE t3 (id int PRIMARY KEY, a int, d varchar(8));
+CREATE TABLE bad (id int, n text);
+INSERT INTO t1 SELECT i, nullif(i % 5, 4), 'b' || i % 3, i / 2.0 FROM generate_series(1, 12) i;
+INSERT INTO t2 SELECT i * 2, nullif(i % 4, 3), 'c' || i % 2, i FROM generate_series(1, 8) i;
+INSERT INTO t3 SELECT i, i % 3, 'd' || i FROM generate_series(1, 5) i;
+INSERT INTO t3 VALUES (99, NULL, NULL);
+INSERT INTO bad VALUES (1, '1'), (2, 'oops');
+CREATE TABLE nulls (x int, y int);
+INSERT INTO nulls VALUES (NULL, NULL), (1, NULL);
+ANALYZE;

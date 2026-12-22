@@ -53,6 +53,9 @@ type Scope struct {
 	// JoinScope says that a column of none of Rels is one of another relation
 	// in the same query, whose value is as good as a parameter.
 	JoinScope bool
+	// Computed, if set, are the columns that expressions above a grouping read,
+	// in the place of those of Rels.
+	Computed []Node
 }
 
 type resolver struct {
@@ -111,6 +114,16 @@ func (s *Scope) ResolveAssigned(e optimizer.Expr, tbl *catalog.Table, i int) (No
 		return n
 	})
 }
+
+// ResolveLimit is Resolve for the count of LIMIT or OFFSET.
+func (s *Scope) ResolveLimit(e optimizer.Expr) (Node, string) {
+	return s.run(func(r *resolver) Node {
+		return r.coerceType(r.expr(e), int8OID, -1, coerceAssignment, ImplicitCast)
+	})
+}
+
+// TypeOID is the OID of a type of goopg, or 0.
+func (s *Scope) TypeOID(t catalog.Type) uint32 { return s.Catalog.typeByGoopgName(t) }
 
 // ResolveQual is Resolve for a WHERE or JOIN condition, followed by
 // canonicalize_qual and make_ands_implicit: it returns the conditions to be
@@ -298,6 +311,12 @@ func (r *resolver) nullTest(e optimizer.Expr, isNull bool) Node {
 // column finds the attribute by binding coordinate; the reference's name may be
 // an alias.
 func (r *resolver) column(x *optimizer.ColumnRef) Node {
+	if r.s.Computed != nil {
+		if x.Index < 0 || x.Index >= len(r.s.Computed) {
+			fail("column of an unknown relation")
+		}
+		return r.s.Computed[x.Index]
+	}
 	for _, rel := range r.s.Rels {
 		n := len(rel.Columns)
 		if rel.Columns == nil {
