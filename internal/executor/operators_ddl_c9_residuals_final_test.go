@@ -77,18 +77,16 @@ func TestC9S1AddColumnToPartitionRefused(t *testing.T) {
 }
 
 // TestC9S2AttachMarksColumnsInherited covers S2: after ATTACH, the child's
-// same-named columns are Inherited while a column with no parent counterpart
-// stays local, and the inherited-DDL refusals fire on the ATTACHed child
+// columns are Inherited, and the inherited-DDL refusals fire on the ATTACHed child
 // (which S3 makes live-hierarchy-visible despite PartitionParentOID == 0).
 func TestC9S2AttachMarksColumnsInherited(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
 
-	// part_2 is created LIKE parent (local columns) with an extra local-only
-	// column x, then ATTACHed — the regress part_2 shape.
+	// part_2 is created LIKE parent (local columns), then ATTACHed.
 	for _, s := range []string{
 		"CREATE TABLE list_parted2 (a int, b int) PARTITION BY LIST (a)",
-		"CREATE TABLE part_2 (LIKE list_parted2, x int)",
+		"CREATE TABLE part_2 (LIKE list_parted2)",
 		"ALTER TABLE list_parted2 ATTACH PARTITION part_2 FOR VALUES IN (2)",
 	} {
 		if err := runDDL(t, ctx, s); err != nil {
@@ -106,9 +104,6 @@ func TestC9S2AttachMarksColumnsInherited(t *testing.T) {
 	}
 	if !inherited["a"] || !inherited["b"] {
 		t.Errorf("after ATTACH, part_2 columns a/b Inherited = %v/%v, want true/true", inherited["a"], inherited["b"])
-	}
-	if inherited["x"] {
-		t.Errorf("part_2 column x (no same-named parent column) Inherited = true, want false (stays local)")
 	}
 
 	// The inherited-DDL refusals must now fire on the ATTACHed child.
@@ -147,11 +142,6 @@ func TestC9S2AttachMarksColumnsInherited(t *testing.T) {
 				t.Errorf("Pos = 0, want nonzero (column-name errposition)")
 			}
 		})
-	}
-
-	// A purely local column drops fine — no false positive from the merge.
-	if err := runDDL(t, ctx, "ALTER TABLE part_2 DROP COLUMN x"); err != nil {
-		t.Fatalf("DROP COLUMN x on ATTACHed child: %v", err)
 	}
 
 	// S2 sibling: DETACH PARTITION clears the Inherited flags again

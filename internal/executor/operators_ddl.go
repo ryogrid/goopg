@@ -3905,8 +3905,12 @@ func (o *ddlOp) touchHeapMainForkFile(tbl *catalog.Table) error {
 }
 
 func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
-	if s.ForeignServer != "" {
-		if err := o.checkForeignTableDef(s); err != nil {
+	if s.ForeignServer == "" {
+		if err := checkNoForeignOptions(s); err != nil {
+			return err
+		}
+	} else if !s.IfNotExists {
+		if err := checkForeignTableConstraints(s); err != nil {
 			return err
 		}
 	}
@@ -4022,6 +4026,17 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		}
 	}
 afterExistsCheck:
+
+	if s.ForeignServer != "" {
+		if s.IfNotExists {
+			if err := checkForeignTableConstraints(s); err != nil {
+				return err
+			}
+		}
+		if err := o.checkForeignTableDef(s); err != nil {
+			return err
+		}
+	}
 
 	// CREATE TABLE child PARTITION OF parent FOR VALUES … (M0096-0007)
 	if s.PartitionOf != nil {
@@ -4410,6 +4425,7 @@ afterExistsCheck:
 				}
 				for _, sc := range src.Columns {
 					c := sc
+					c.FDWOptions = nil
 					// Clear IdentityColumn unless INCLUDING IDENTITY or INCLUDING ALL was specified.
 					if !includeIdentity {
 						c.IdentityColumn = false
@@ -7751,11 +7767,11 @@ func validatePartitionChild(s *parser.CreateTableStmt, parent *catalog.Table, ct
 
 	// 2. Temporary/permanent mixing.
 	if parent.Temp && !s.Temporary {
-		return &ExecError{Code: "0A000", Pos: pos,
+		return &ExecError{Code: "42809",
 			Message: fmt.Sprintf("cannot create a permanent relation as partition of temporary relation %q", poc.Parent.String())}
 	}
 	if !parent.Temp && s.Temporary {
-		return &ExecError{Code: "0A000", Pos: pos,
+		return &ExecError{Code: "42809",
 			Message: fmt.Sprintf("cannot create a temporary relation as partition of permanent relation %q", poc.Parent.String())}
 	}
 
@@ -9866,9 +9882,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	if s.Unique && !s.OnOnly && tbl.PartitionMethod != "" {
 		for _, part := range relationTree(o.ctx, tbl) {
 			if part.ForeignServerName != "" {
-				return &ExecError{Code: "42809",
-					Message: fmt.Sprintf("cannot create unique index on partitioned table \"%s\"", tbl.Name),
-					Detail:  fmt.Sprintf("Table \"%s\" contains partitions that are foreign tables.", tbl.Name)}
+				return uniqueWithForeignPartitions(tbl)
 			}
 		}
 	}
@@ -11400,7 +11414,16 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 		}
 	}
-	if tbl.ForeignServerName != "" {
+	if tbl.ForeignServerName == "" {
+		for _, act := range s.Actions {
+			switch act.Kind {
+			case parser.AlterTableAlterColumnOptions, parser.AlterTableSetForeignOptions:
+				return &ExecError{Code: "42809",
+					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
+					Detail:  relkindNotSupportedDetail(tbl)}
+			}
+		}
+	} else {
 		for _, act := range s.Actions {
 			if !foreignAllowedAlterAction(act.Kind) {
 				return &ExecError{Code: "42809",
@@ -11430,10 +11453,20 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				return err
 			}
 		case parser.AlterTableAddPrimaryKey:
+			if !s.Only {
+				if err := o.uniqueOnForeignPartition(tbl); err != nil {
+					return err
+				}
+			}
 			if err := o.execAlterTableAddPrimaryKey(tbl, act, s.Only); err != nil {
 				return err
 			}
 		case parser.AlterTableAddUnique:
+			if !s.Only {
+				if err := o.uniqueOnForeignPartition(tbl); err != nil {
+					return err
+				}
+			}
 			if err := o.execAlterTableAddUnique(tbl, act); err != nil {
 				return err
 			}
@@ -11818,24 +11851,6 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if act.AttachPartitionOf == nil {
 				break
 			}
-			// Handle DEFAULT partition — same as regular partition attachment
-			// for catalog purposes (partition child must be registered so DROP
-			// TABLE parent CASCADE can find and drop it). M0100-0005.
-			if act.AttachPartitionOf.Default {
-				childTbl, ok := lookupTableOnSearchPath(o.ctx, act.AttachPartitionOf.Parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				if ok {
-					childTbl.PartitionParentOID = tbl.OID
-					// Mark child as DEFAULT so checkDefaultPartitionDataConflict can find it.
-					childTbl.PartitionBounds = []catalog.PartitionBound{{IsDefault: true, ChildName: childTbl.Name}}
-					if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-						im.RegisterPartitionChild(tbl.OID, childTbl.OID)
-					}
-					if err := o.resyncPartitionLink(childTbl); err != nil {
-						return err
-					}
-				}
-				break
-			}
 			poc := act.AttachPartitionOf
 			// poc.Parent contains the child table name here (set in parser).
 			// The child is a RangeVar resolved through search_path, like
@@ -11847,6 +11862,15 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// RangeVarGetRelid's miss: 42P01, not a silent no-op.
 				return &ExecError{Code: "42P01", Pos: act.Pos(),
 					Message: fmt.Sprintf("relation %q does not exist", poc.Parent.Name)}
+			}
+			kind := "table"
+			if childTbl.ForeignServerName != "" {
+				kind = "foreign table"
+			}
+			if d, err := o.foreignDDL(); err != nil {
+				return err
+			} else if !d.owns(uint32(tableOwnerOID(o.ctx.Catalog, childTbl))) {
+				return insufficientPrivilege("", "must be owner of %s %s", kind, childTbl.Name)
 			}
 			// M0134-0002 C9 residual (S4): reject a circular attach — the table
 			// being attached (attachrel) is the ALTER target (the prospective
@@ -11877,13 +11901,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 						Detail:  fmt.Sprintf("%q is already a child of %q.", tbl.Name, childTbl.Name)}
 				}
 			}
-			if childTbl.ForeignServerName != "" {
-				if err := o.foreignPartitionIndexError(tbl, childTbl.Name); err != nil {
-					return err
-				}
-				if len(tbl.ForeignKeys) > 0 {
-					return &ExecError{Code: "42809", Message: "foreign key constraints are not supported on foreign tables"}
-				}
+			if err := checkAttachedRelation(o.ctx.Catalog, tbl, childTbl); err != nil {
+				return err
 			}
 			// Lock the parent's existing DEFAULT partition AccessExclusive for the
 			// attaching transaction — PG ATExecAttachPartition locks it first
@@ -11922,6 +11941,29 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// (tablecmds.c:17638-17817) with no errposition(), so no
 				// cursor position is stamped — M0134-0005u.
 				return err
+			}
+			if childTbl.ForeignServerName != "" {
+				if err := o.foreignPartitionIndexError(tbl, childTbl.Name); err != nil {
+					return err
+				}
+				if len(tbl.ForeignKeys) > 0 {
+					return &ExecError{Code: "42809", Message: "foreign key constraints are not supported on foreign tables"}
+				}
+			}
+			// Handle DEFAULT partition — same as regular partition attachment
+			// for catalog purposes (partition child must be registered so DROP
+			// TABLE parent CASCADE can find and drop it). M0100-0005.
+			if poc.Default {
+				childTbl.PartitionParentOID = tbl.OID
+				// Mark child as DEFAULT so checkDefaultPartitionDataConflict can find it.
+				childTbl.PartitionBounds = []catalog.PartitionBound{{IsDefault: true, ChildName: childTbl.Name}}
+				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+					im.RegisterPartitionChild(tbl.OID, childTbl.OID)
+				}
+				if err := o.resyncPartitionLink(childTbl); err != nil {
+					return err
+				}
+				break
 			}
 			if catalogHeapSyncAvailable(o.ctx) {
 				if err := o.ctx.MaterializeWriterXID(); err == nil {
@@ -13479,16 +13521,10 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// pg_attribute.attfdwoptions, mirroring PG's
 			// ATExecAlterColumnGenericOptions -> transformGenericOptions
 			// (commands/foreigncmds.c): ADD/bare errors 42710 if the option
-			// already exists, SET/DROP each error 42704 if it does not. Only
-			// meaningful on a foreign table (relkind='f'); a plain table errors
-			// 42809, mirroring real PG's "... is not a foreign table". Like the
+			// already exists, SET/DROP each error 42704 if it does not. Like the
 			// sibling attoptions/attfdwoptions cases above, the in-memory
 			// mutation alone is invisible to pg_dump until flushed through the
 			// same delete-old-rows + re-sync path. DU-002 slice 419.
-			if tbl.ForeignServerName == "" {
-				return &ExecError{Code: "42809", Pos: s.Pos(),
-					Message: fmt.Sprintf("%q is not a foreign table", tbl.Name)}
-			}
 			found := false
 			for i := range tbl.Columns {
 				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
@@ -13501,8 +13537,11 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					break
 				}
 			}
+			if !found && isSystemColumn(act.ColumnName) {
+				return &ExecError{Code: "0A000", Message: fmt.Sprintf("cannot alter system column \"%s\"", act.ColumnName)}
+			}
 			if !found {
-				return &ExecError{Code: "42703", Pos: s.Pos(),
+				return &ExecError{Code: "42703",
 					Message: fmt.Sprintf("column %q of relation %q does not exist", act.ColumnName, tbl.Name)}
 			}
 			if catalogHeapSyncAvailable(o.ctx) {
@@ -13517,21 +13556,15 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 			}
 		case parser.AlterTableSetForeignOptions:
-			// ALTER FOREIGN TABLE ... OPTIONS ( [ADD|SET|DROP] name ['value'], … )
-			// — the table-level counterpart of AlterTableAlterColumnOptions above,
-			// merging onto pg_foreign_table.ftoptions (ATExecGenericOptions ->
-			// transformGenericOptions). Unlike attfdwoptions, pg_foreign_table is
-			// fully virtual (catalog.go's VirtualRows reads catalog.Table.ForeignOptions
-			// live on every scan), so no heap re-sync is needed here. DU-002 slice 420.
-			if tbl.ForeignServerName == "" {
-				return &ExecError{Code: "42809", Pos: s.Pos(),
-					Message: fmt.Sprintf("%q is not a foreign table", tbl.Name)}
-			}
+			// ATExecGenericOptions.
 			merged, err := o.alterForeignOptions(tbl, fdwOptionsCatalogForeignTbl, tbl.ForeignOptions, act.FDWOptionChanges)
 			if err != nil {
 				return err
 			}
 			tbl.ForeignOptions = merged
+			if err := writeForeignTableCatalogRow(o.ctx, tbl); err != nil {
+				return err
+			}
 		case parser.AlterTableSetDefault:
 			// SET DEFAULT expr — record the parsed DEFAULT on the catalog column
 			// AND rewrite the pg_attribute heap row so pg_dump observes
@@ -14280,6 +14313,9 @@ func (o *ddlOp) execAlterTableResetReloptions(tbl *catalog.Table, act parser.Alt
 
 func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalog.Table, act parser.AlterTableAction) error {
 	col := act.Column
+	if len(col.FDWOptions) > 0 && tbl.ForeignServerName == "" {
+		return notForeignTable(tbl.Name)
+	}
 	// M0134-0183: a typed table (`CREATE TABLE ... OF type`) may not gain a
 	// column outside its defining composite type. This is the FIRST check in
 	// ATPrepAddColumn (postgres/src/backend/commands/tablecmds.c:7200-7203),
@@ -14387,6 +14423,11 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 		NotNull:          col.NotNull,
 		DefaultExpr:      col.DefaultExpr,
 	}
+	if len(col.FDWOptions) > 0 {
+		if newCol.FDWOptions, rerr = o.alterForeignOptions(tbl, fdwOptionsCatalogAttribute, nil, col.FDWOptions); rerr != nil {
+			return rerr
+		}
+	}
 	// "Fast default" backfill (mirrors PostgreSQL's attmissingval): when the
 	// new column has a constant DEFAULT, evaluate it once at ALTER time and
 	// record the Datum on the column. The heap decoder uses it to fill the
@@ -14395,7 +14436,11 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	if hasAddColMissingValue {
 		newCol.MissingValue = addColMissingValue
 	}
-	if err := o.addColumnRecursive(tbl, newCol, act, stmt, true); err != nil {
+	notNullName := col.NotNullConstraintName
+	if notNullName == "" {
+		notNullName = strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_not_null"
+	}
+	if err := o.addColumnRecursive(tbl, newCol, act, stmt, notNullName, true); err != nil {
 		return err
 	}
 	// M0134-0005n D2: register the NamedNotNullConstraint row that ADD
@@ -14407,11 +14452,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	// already produces.
 	if col.NotNull {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			name := col.NotNullConstraintName
-			if name == "" {
-				name = strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_not_null"
-			}
-			tbl.AddNotNull(name, col.Name, im.AllocOID(), col.NotNullNoInherit, false, true, 0)
+			tbl.AddNotNull(notNullName, col.Name, im.AllocOID(), col.NotNullNoInherit, false, true, 0)
 		}
 	}
 	// M0130-S3: sync the new column set to the pg_attribute heap so a
@@ -14445,7 +14486,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 // is silently skipped (PG attaches by name + type-compatibility merge);
 // goopg v0 just treats "already exists" as a no-op so subsequent SELECTs
 // project the inherited column rather than erroring. M0097-0077.
-func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, col catalog.Column, act parser.AlterTableAction, stmt *parser.AlterTableStmt, isRoot bool) error {
+func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, col catalog.Column, act parser.AlterTableAction, stmt *parser.AlterTableStmt, notNullName string, isRoot bool) error {
 	o.recordAddColumnUndo(tbl)
 	if _, err := o.ctx.Catalog.AddColumn(tbl, col, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 		if !strings.Contains(strings.ToLower(err.Error()), "already exists") {
@@ -14459,7 +14500,13 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, col catalog.Column, act p
 		if isRoot {
 			return &ExecError{Code: "42701", Pos: act.Pos(), Message: err.Error()}
 		}
-	} else if !isRoot && catalogHeapSyncAvailable(o.ctx) {
+	} else if !isRoot && col.NotNull && !act.Column.NotNullNoInherit {
+		// The child inherits the constraint with the column, name included.
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			tbl.AddNotNull(notNullName, col.Name, im.AllocOID(), false, false, false, 1)
+		}
+	}
+	if !isRoot && catalogHeapSyncAvailable(o.ctx) {
 		// A recursed child's pg_attribute / pg_class rows are re-synced
 		// like the root's (the caller syncs the root), so pg_attribute
 		// scans — and pg_dump — see the inherited column. M0149-0061g.
@@ -14487,7 +14534,8 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, col catalog.Column, act p
 			seen[child.OID] = true
 			childCol := col
 			childCol.Inherited = true
-			if err := o.addColumnRecursive(child, childCol, act, stmt, false); err != nil {
+			childCol.FDWOptions = nil
+			if err := o.addColumnRecursive(child, childCol, act, stmt, notNullName, false); err != nil {
 				return err
 			}
 		}
@@ -24109,6 +24157,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					dropDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 					for _, r := range rs.List() {
 						if r.DBOid == dropDBOid && strings.EqualFold(r.Schema, schemaName) {
+							if err := o.dropRoutineWrappers(r, s.Behavior); err != nil {
+								return err
+							}
 							// Build canonical arg list for NOTICE.
 							argStr := r.Name + "(" + buildFunctionArgsList(r) + ")"
 							droppedRoutines = append(droppedRoutines, argStr)
@@ -24123,6 +24174,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 						}
 					}
 					sort.Strings(droppedRoutines)
+					// Dropping a wrapper's function may have dropped some.
+					tables = o.ctx.Catalog.TablesInSchema(schemaName)
 				}
 				// Collect views in the schema.
 				var droppedViews []string
@@ -30731,6 +30784,10 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		return rerr
 	}
 
+	if act.UsingExpr != nil && tbl.ForeignServerName != "" {
+		return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a table", tbl.Name)}
+	}
+
 	// Resolve the USING expression against the OLD column schema BEFORE any
 	// mutation, so ColumnRefs still resolve to old-column positions (PG
 	// parses the USING expr against the original row type —
@@ -30945,6 +31002,9 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 			return werr
 		}
 	}
+	// Another ALTER TYPE in this statement reads the rows just written.
+	o.ctx.CommandCounterIncrement()
+	o.ctx.CmdID = o.ctx.GetCurrentCommandId(true)
 	return nil
 }
 

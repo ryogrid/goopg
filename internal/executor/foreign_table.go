@@ -3,6 +3,7 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -141,6 +142,72 @@ func (o *ddlOp) foreignPartitionIndexError(parent *catalog.Table, attached strin
 	return nil
 }
 
+// uniqueOnForeignPartition refuses an index of ALTER TABLE ... ADD PRIMARY KEY
+// or UNIQUE that would need one on a foreign partition (DefineIndex). The error
+// names the direct parent of the first one found.
+func (o *ddlOp) uniqueOnForeignPartition(tbl *catalog.Table) error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok || tbl.PartitionMethod == "" {
+		return nil
+	}
+	for _, part := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		if part.ForeignServerName != "" {
+			return uniqueWithForeignPartitions(tbl)
+		}
+		if err := o.uniqueOnForeignPartition(part); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func uniqueWithForeignPartitions(tbl *catalog.Table) error {
+	return &ExecError{Code: "42809",
+		Message: fmt.Sprintf("cannot create unique index on partitioned table \"%s\"", tbl.Name),
+		Detail:  fmt.Sprintf("Table \"%s\" contains partitions that are foreign tables.", tbl.Name)}
+}
+
+// checkAttachedRelation holds ATExecAttachPartition's checks of persistence
+// and of the columns, which must be the parent's.
+func checkAttachedRelation(cat catalog.Catalog, parent, child *catalog.Table) error {
+	if parent.Temp != child.Temp {
+		msg := "cannot attach a permanent relation as partition of temporary relation \"%s\""
+		if child.Temp {
+			msg = "cannot attach a temporary relation as partition of permanent relation \"%s\""
+		}
+		return &ExecError{Code: "42809", Message: fmt.Sprintf(msg, parent.Name)}
+	}
+	for _, c := range child.Columns {
+		if !c.Dropped && !slices.ContainsFunc(parent.Columns, func(p catalog.Column) bool { return !p.Dropped && p.Name == c.Name }) {
+			return &ExecError{Code: "42804",
+				Message: fmt.Sprintf("table \"%s\" contains column \"%s\" not found in parent \"%s\"", child.Name, c.Name, parent.Name),
+				Detail:  "The new partition may contain only the columns present in parent."}
+		}
+	}
+	// MergeAttributesIntoExisting
+	for _, p := range parent.Columns {
+		if p.Dropped {
+			continue
+		}
+		i := slices.IndexFunc(child.Columns, func(c catalog.Column) bool { return !c.Dropped && c.Name == p.Name })
+		if i < 0 {
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("child table is missing column \"%s\"", p.Name)}
+		}
+		want, got := buildUserPGAttributeRow(cat, parent, p), buildUserPGAttributeRow(cat, child, child.Columns[i])
+		differs := func(attr string) bool {
+			at := slices.IndexFunc(pgAttributeColumnsPG18(), func(c catalog.Column) bool { return c.Name == attr })
+			return want[at].Int != got[at].Int
+		}
+		if differs("atttypid") || differs("atttypmod") {
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("child table \"%s\" has different type for column \"%s\"", child.Name, p.Name)}
+		}
+		if differs("attcollation") {
+			return &ExecError{Code: "42P21", Message: fmt.Sprintf("child table \"%s\" has different collation for column \"%s\"", child.Name, p.Name)}
+		}
+	}
+	return nil
+}
+
 // foreignAllowedAlterAction says which ALTER TABLE subcommands list
 // ATT_FOREIGN_TABLE in ATPrepCmd.
 func foreignAllowedAlterAction(kind parser.AlterTableActionKind) bool {
@@ -219,34 +286,45 @@ func checkForeignTableConstraints(s *parser.CreateTableStmt) error {
 	case poc != nil && len(poc.UniqueColumns) > 0:
 		return foreignTableConstraint("unique", 0)
 	case len(s.PrimaryKey) > 0:
-		return foreignTableConstraint("primary key", 0)
+		return foreignTableConstraint("primary key", s.KeyConstraintPos)
 	case len(s.TableUniques) > 0:
-		return foreignTableConstraint("unique", 0)
+		return foreignTableConstraint("unique", s.KeyConstraintPos)
 	case len(s.TableExclusions) > 0:
-		return foreignTableConstraint("exclusion", 0)
+		return foreignTableConstraint("exclusion", s.KeyConstraintPos)
 	case len(s.TableForeignKeys) > 0:
-		return foreignTableConstraint("foreign key", 0)
+		return foreignTableConstraint("foreign key", s.KeyConstraintPos)
 	}
 	for _, nc := range s.NamedConstraints {
 		switch {
 		case nc.IsPrimary:
-			return foreignTableConstraint("primary key", 0)
+			return foreignTableConstraint("primary key", s.KeyConstraintPos)
 		case nc.IsExclusion:
-			return foreignTableConstraint("exclusion", 0)
+			return foreignTableConstraint("exclusion", s.KeyConstraintPos)
 		default:
-			return foreignTableConstraint("unique", 0)
+			return foreignTableConstraint("unique", s.KeyConstraintPos)
 		}
 	}
 	return nil
 }
 
-// checkForeignTableDef is the part of CREATE FOREIGN TABLE that goopg does
-// before the relation exists: constraints, column options, and the checks of
-// CreateForeignTable.
-func (o *ddlOp) checkForeignTableDef(s *parser.CreateTableStmt) error {
-	if err := checkForeignTableConstraints(s); err != nil {
-		return err
+// checkNoForeignOptions refuses column OPTIONS in a CREATE TABLE that is not
+// CREATE FOREIGN TABLE (transformColumnDefinition).
+func checkNoForeignOptions(s *parser.CreateTableStmt) error {
+	for _, c := range s.Columns {
+		if len(c.FDWOptions) > 0 {
+			return notForeignTable(s.Name.Name)
+		}
 	}
+	return nil
+}
+
+func notForeignTable(name string) error {
+	return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a foreign table", name)}
+}
+
+// checkForeignTableDef holds the checks of CreateForeignTable and of the
+// column options. goopg does them before the relation exists.
+func (o *ddlOp) checkForeignTableDef(s *parser.CreateTableStmt) error {
 	d, err := o.foreignDDL()
 	if err != nil {
 		return err

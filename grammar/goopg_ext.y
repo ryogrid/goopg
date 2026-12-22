@@ -199,18 +199,18 @@ table_element:
 				$$ = &tableElem{col: cs}
 			}
 	| PRIMARY KEY pk_cols opt_include opt_constr_attrs
-			{ a, _ := $5.(*constrAttrs); $$ = &tableElem{pk: $3, pkIncl: $4, pkAttrs: a} }
+			{ a, _ := $5.(*constrAttrs); $$ = &tableElem{keyPos: $<p>1, pk: $3, pkIncl: $4, pkAttrs: a} }
 	| UNIQUE opt_unique_nnd uq_cols opt_include opt_constr_attrs
-			{ a, _ := $5.(*constrAttrs); $$ = &tableElem{uq: [][]string{$3}, uqNND: $2, uqIncl: $4, uqAttrs: a} }
+			{ a, _ := $5.(*constrAttrs); $$ = &tableElem{keyPos: $<p>1, uq: [][]string{$3}, uqNND: $2, uqIncl: $4, uqAttrs: a} }
 	| CONSTRAINT ColId PRIMARY KEY pk_cols opt_include opt_constr_attrs
 			{
 				a, _ := $7.(*constrAttrs)
-				$$ = &tableElem{pk: $5, namedPk: namedTableConstraint($2, $5, true, $6, false, a)}
+				$$ = &tableElem{keyPos: $<p>1, pk: $5, namedPk: namedTableConstraint($2, $5, true, $6, false, a)}
 			}
 	| CONSTRAINT ColId UNIQUE opt_unique_nnd uq_cols opt_include opt_constr_attrs
 			{
 				a, _ := $7.(*constrAttrs)
-				$$ = &tableElem{namedUq: namedTableConstraint($2, $5, false, $6, $4, a)}
+				$$ = &tableElem{keyPos: $<p>1, namedUq: namedTableConstraint($2, $5, false, $6, $4, a)}
 			}
 	/* LIKE source_table [INCLUDING|EXCLUDING option ...] — gram.y TableLikeClause.
 	   Legacy keeps only the table NAME (CreateTableStmt.LikeTables) and
@@ -229,13 +229,13 @@ table_element:
 			{
 				a, _ := $8.(*constrAttrs)
 				w, _ := $7.(Expr) // opt_exclude_where boxes an untyped nil
-				$$ = &tableElem{exclusion: newExclusionConstraint("", $2, $4.([]excludeElem), $6, w, a)}
+				$$ = &tableElem{keyPos: $<p>1, exclusion: newExclusionConstraint("", $2, $4.([]excludeElem), $6, w, a)}
 			}
 	| CONSTRAINT ColId EXCLUDE opt_using_method '(' exclude_elem_list ')' opt_include opt_exclude_where opt_constr_attrs
 			{
 				a, _ := $10.(*constrAttrs)
 				w, _ := $9.(Expr)
-				$$ = &tableElem{namedUq: newExclusionConstraint($2, $4, $6.([]excludeElem), $8, w, a)}
+				$$ = &tableElem{keyPos: $<p>1, namedUq: newExclusionConstraint($2, $4, $6.([]excludeElem), $8, w, a)}
 			}
 	/* Table-level NOT NULL (PG 18's TableConstraint `NOT NULL columnname
 	   ConstraintAttributeSpec`, gram.y :4183). Distinct from the column
@@ -275,7 +275,7 @@ table_element:
 					fk.Deferrable, fk.InitiallyDeferred = a.deferrable, a.initiallyDeferred
 					fk.NotValid, fk.NotEnforced = a.notValid, a.notEnforced
 				}
-				$$ = &tableElem{fkDef: fk}
+				$$ = &tableElem{keyPos: $<p>1, fkDef: fk}
 			}
 	| CONSTRAINT ColId FOREIGN KEY '(' colid_list ')' REFERENCES qualified_name opt_ref_cols opt_fk_match opt_fk_actions opt_constr_attrs
 			{
@@ -293,7 +293,7 @@ table_element:
 					fk.Deferrable, fk.InitiallyDeferred = a.deferrable, a.initiallyDeferred
 					fk.NotValid, fk.NotEnforced = a.notValid, a.notEnforced
 				}
-				$$ = &tableElem{fkDef: fk}
+				$$ = &tableElem{keyPos: $<p>1, fkDef: fk}
 			}
 
 /* The LIKE options are not a separate AST field: legacy ENCODES them into the
@@ -1553,13 +1553,18 @@ alter_table_action:
 			}
 	| ALTER opt_COLUMN ColId DROP EXPRESSION opt_if_exists_drop
 			{ $$ = NewATAction(AlterTableNoOp) }
-	/* SET EXPRESSION / SET DATA TYPE / the identity-sequence tweaks are all
-	   NoOp in legacy — note SET DATA TYPE differs from plain TYPE, which does
-	   record AlterColumnType. Reproduced as legacy has it. */
+	/* SET EXPRESSION and the identity-sequence tweaks are NoOp in legacy. */
 	| ALTER opt_COLUMN ColId SET EXPRESSION AS '(' a_expr ')'
 			{ $$ = NewATAction(AlterTableNoOp) }
 	| ALTER opt_COLUMN ColId SET DATA_P TYPE_P col_type_name opt_at_using
-			{ $$ = NewATAction(AlterTableNoOp) }
+			{
+				ct := $7.(*typeWithArgs)
+				a := NewATActionAt(AlterTableAlterColumnType, $<p>3)
+				a.ColumnName = $3
+				a.NewType = colTypeOf(yylex, ct, $<p>7)
+				a.UsingExpr, _ = $8.(Expr)
+				$$ = a
+			}
 	| ALTER opt_COLUMN ColId RESTART opt_restart_with
 			{ $$ = NewATAction(AlterTableNoOp) }
 	| ALTER opt_COLUMN ColId SET identity_seq_opt

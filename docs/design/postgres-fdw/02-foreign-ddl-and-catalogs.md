@@ -50,10 +50,13 @@ through one catalog method that rewrites all referrers under the catalog lock,
 in one undo-journal entry, and re-syncs their heap rows. A full move to
 OIDs is not needed for this project.
 
-Accessors to add (`foreign.c` names): `GetForeignServerByID`,
-`GetUserMapping(user, server)` **with the PUBLIC fallback** and its error (42704
-`user mapping not found for user "u", server "s"`), `GetForeignTable`,
-`GetForeignColumnOptions`. Registry entries (`internal/catalog/foreign.go`) are
+The functions of `foreign.c` for wrappers are in
+`internal/optimizer/foreign_get.go`, because the planner and the executor both
+need them and their error is a `PlanError`: `GetForeignDataWrapper`,
+`GetForeignServerByID`, `GetUserMapping(user, server)` **with the PUBLIC
+fallback** and its error (42704 `user mapping not found for user "u", server
+"s"`), `GetForeignTable`, `GetForeignColumnOptions`. Options are name/value
+pairs, copied from the catalog. Registry entries (`internal/catalog/foreign.go`) are
 immutable: a change stores a new entry, so what a lookup returned is a snapshot.
 A mapping refers to its user by role OID (0 for PUBLIC), so a role can be renamed.
 

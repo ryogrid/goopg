@@ -48,8 +48,7 @@ func TestAlterAddConstraint(t *testing.T) {
 }
 
 // TestAlterColumnActions pins the ALTER [COLUMN] sub-actions. Several are
-// NoOp in legacy and reproduced as such — including SET DATA TYPE, which
-// differs from plain TYPE (that one does record AlterColumnType).
+// NoOp in legacy and reproduced as such.
 func TestAlterColumnActions(t *testing.T) {
 	for _, q := range []string{
 		"ALTER TABLE t ALTER COLUMN a TYPE int USING 0",
