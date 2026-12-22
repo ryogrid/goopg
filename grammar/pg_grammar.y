@@ -213,7 +213,7 @@
 %type <stmt>	refresh_matview_stmt drop_matview_stmt
 %type <b>	opt_concurrently
 %type <stmt>	create_event_trigger_stmt alter_event_trigger_stmt create_access_method_stmt
-%type <stmt>	create_language_stmt
+%type <stmt>	create_language_stmt foreign_stmt
 %type <b>	opt_trusted opt_procedural
 %type <node>	opt_inline_handler opt_plang_validator
 %type <str>	am_type
@@ -221,6 +221,16 @@
 %type <stmt>	explainable_stmt merge_stmt copy_stmt alter_system_stmt alter_index_stmt alter_view_stmt listen_stmt notify_stmt unlisten_stmt alter_matview_stmt alter_sequence_stmt alter_type_stmt alter_domain_stmt drop_misc_stmt drop_database_stmt create_extension_stmt alter_schema_stmt alter_large_object_stmt create_policy_stmt create_trigger_stmt drop_trigger_stmt comment_stmt alter_function_stmt create_type_stmt drop_type_stmt create_domain_stmt drop_domain_stmt create_sequence_stmt do_stmt create_function_stmt drop_function_stmt call_stmt savepoint_stmt checkpoint_stmt discard_stmt deallocate_stmt prepare_stmt execute_stmt close_stmt declare_stmt fetch_stmt analyze_stmt vacuum_stmt reindex_stmt cluster_stmt lock_stmt tx_begin tx_commit tx_rollback alter_table_stmt create_index_stmt drop_index_stmt create_table_stmt_as drop_table_stmt truncate_stmt create_table_stmt delete_stmt delete_core update_stmt update_core insert_stmt insert_core set_stmt show_stmt reset_stmt create_view_stmt drop_view_stmt create_matview_stmt
 
 %type <telems>	opt_of_elements of_element_list
+%type <b>	alter_table_kind
+%type <fopts>	create_generic_options generic_option_list alter_generic_options alter_generic_option_list
+%type <fopt>	generic_option_elem alter_generic_option_elem
+%type <ffuncs>	opt_fdw_options fdw_options
+%type <ffunc>	fdw_option
+%type <strp>	opt_server_type server_version opt_server_version
+%type <rspec>	role_spec auth_ident
+%type <onames>	opt_ft_inherit
+%type <ctt>	ft_partition_of
+%type <node>	import_qualification
 %type <node>	of_element
 %type <node>	table_element_list table_element col_type_name col_constraints col_constraint
 %type <strs>	str_pair_list
@@ -521,6 +531,7 @@ explainable_stmt:
 	| create_event_trigger_stmt
 	| create_access_method_stmt
 	| create_language_stmt
+	| foreign_stmt
 	| alter_event_trigger_stmt
 			{
 				$$ = $1
@@ -4264,13 +4275,24 @@ col_constraints:
 			{
 				cc := $1.(*colConstraints)
 				k := $2.(*colConstraint)
+				switch k.kind {
+				case "storage", "compression", "fdwoptions":
+				default:
+					cc.sawQual = true
+				}
+				switch k.kind {
+				case "pk", "uq", "uq_nnd", "fk":
+					if cc.keyPos == 0 {
+						cc.keyPos = $<p>2
+					}
+				}
 				/* Every non-attribute element becomes the one a following
 				   [NOT] ENFORCED binds to (parse_utilcmd.c's lastprimarycon).
 				   CHECK and FOREIGN KEY are the only two that accept it. */
 				switch k.kind {
 				case "attr_deferrable", "attr_not_deferrable", "attr_initially_deferred",
 					"attr_initially_immediate", "attr_enforced", "attr_not_enforced",
-					"attr_not_valid", "collate", "compression", "storage":
+					"attr_not_valid", "collate", "compression", "storage", "fdwoptions":
 				case "check", "check_noinh":
 					noteConstraintElem(cc, "check")
 				case "fk":
@@ -4327,6 +4349,11 @@ col_constraints:
 					cc.collation = k.text
 				case "compression":
 					cc.compression = k.text
+				case "fdwoptions":
+					if cc.sawQual || cc.fdwOptions != nil {
+						raiseErr(yylex, &SyntaxError{Pos: $<p>2, Raw: true, Message: "syntax error at or near \"OPTIONS\""})
+					}
+					cc.fdwOptions = k.fdwOptions
 				case "fk":
 					cc.fk, cc.lastWasFK = k.fk, true
 				case "uq_nnd":
@@ -4374,6 +4401,9 @@ col_constraint:
 	   into the DEFAULT expression exactly as it did before. */
 	| COLLATE collation_name { $$ = &colConstraint{kind: "collate", text: $2} }
 	| COMPRESSION ColId   { $$ = &colConstraint{kind: "compression", text: $2} }
+	/* gram.y columnDef has create_generic_options between the storage clauses
+	   and ColQualList; col_constraints' action keeps that order. */
+	| OPTIONS '(' generic_option_list ')'   { $$ = &colConstraint{kind: "fdwoptions", fdwOptions: $3} }
 	/* PRIMARY KEY / UNIQUE / DEFAULT used to sit at the END of fk_kw below:
 	   the FK rules (opt_ref_cols … fk_kw) were inserted between REFERENCES
 	   and these three alternatives, so yacc read them as fk_kw alternatives.

@@ -1652,7 +1652,7 @@ func TableHasToastRelation(t *Table) bool {
 }
 
 func tableHasToastRelation(t *Table) bool {
-	if len(t.ToastReloptions) > 0 {
+	if len(t.ToastReloptions) > 0 && t.ForeignServerName == "" {
 		return true
 	}
 	if IsSystemRelation(t.OID) {
@@ -1661,7 +1661,7 @@ func tableHasToastRelation(t *Table) bool {
 	// relkind must be ordinary table ('r') or materialized view ('m'): exclude
 	// sequences ('S'), plain views ('v') and partitioned parents ('p'), matching
 	// the relkind computation in the virtual builder.
-	if t.IsSequence || (t.View != nil && !t.IsMatView) ||
+	if t.IsSequence || (t.View != nil && !t.IsMatView) || t.ForeignServerName != "" ||
 		(t.PartitionMethod != "" && t.PartitionParentOID == 0) {
 		return false
 	}
@@ -13164,9 +13164,24 @@ func (c *InMemory) registerSystemTables() {
 	// with no options it emits the bare `CREATE USER MAPPING FOR <usename> SERVER
 	// <srv>;`. DU-002 slice 377 (options: slice 379).
 	pgUserMappings.VirtualRows = func() [][]string {
-		return c.PGUserMappingsRowsForDBOid(DefaultDBOid)
+		// The executor builds the rows with the options the current role may
+		// see; whatever reads them here knows no role.
+		return c.PGUserMappingsRowsForDBOid(DefaultDBOid, nil)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_user_mappings"] = pgUserMappings
+
+	pgUserMapping := &Table{
+		Schema: "pg_catalog", Name: "pg_user_mapping", Virtual: true, OID: 1418,
+		Columns: []Column{
+			{Name: "oid", Type: Type{Name: "oid"}, Ordinal: 0},
+			{Name: "umuser", Type: Type{Name: "oid"}, Ordinal: 1},
+			{Name: "umserver", Type: Type{Name: "oid"}, Ordinal: 2},
+			{Name: "umoptions", Type: Type{Name: "text[]"}, Ordinal: 3},
+		},
+	}
+	pgUserMapping.VirtualRows = func() [][]string { return c.PGUserMappingRowsForDBOid(DefaultDBOid) }
+	pgUserMapping.VirtualRowsForDB = c.PGUserMappingRowsForDBOid
+	c.ns(DefaultDBOid).tables["pg_catalog.pg_user_mapping"] = pgUserMapping
 
 	// pg_default_acl — default-ACL catalog (OID 826). After getForeignServers,
 	// pg_dump's getUserMappings short-circuits (no foreign servers → no catalog
@@ -17921,6 +17936,8 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 		}
 	}
 
+	rows = append(rows, c.foreignDependRowsLocked(dbOid)...)
+
 	// CREATE OPERATOR: makeOperatorDependencies (pg_operator.c) records a
 	// NORMAL ('n') dependency from the operator onto its namespace, left/
 	// right/result argument types, and its oprcode/oprrest/oprjoin
@@ -18318,41 +18335,6 @@ func (c *InMemory) PGRewriteRowsForDBOid(dbOid uint32) [][]string {
 				"",                         // ev_action (NULL — DO NOTHING)
 			})
 		}
-	}
-	return out
-}
-
-// PGForeignTableRowsForDBOid builds the pg_foreign_table catalog row-set for
-// dbOid's own foreign tables (mirrors PGRewriteRowsForDBOid's per-connection
-// dbOid scoping above). registerSystemTables's VirtualRows closure calls this
-// with DefaultDBOid so every existing caller (server dispatch without a
-// per-connection PgForeignTableRows wire-up, every test) sees byte-identical
-// behavior; a per-connection dbOid is wired in via
-// executor.Context.PgForeignTableRows (internal/server/dispatch.go's
-// wireExtensionRows). M0122-0007 4e follow-up 32.
-func (c *InMemory) PGForeignTableRowsForDBOid(dbOid uint32) [][]string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	keys := make([]string, 0, len(c.ns(dbOid).tables))
-	for k := range c.ns(dbOid).tables {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var out [][]string
-	for _, k := range keys {
-		t := c.ns(dbOid).tables[k]
-		if t.ForeignServerName == "" {
-			continue
-		}
-		var srvOID uint32
-		if s, ok := c.foreignServers[foreignServerKey(dbOid, t.ForeignServerName)]; ok {
-			srvOID = s.OID
-		}
-		out = append(out, []string{
-			strconv.FormatUint(uint64(t.OID), 10),  // ftrelid
-			strconv.FormatUint(uint64(srvOID), 10), // ftserver
-			optionsArrayLiteral(t.ForeignOptions),  // ftoptions
-		})
 	}
 	return out
 }
@@ -18939,68 +18921,6 @@ func (c *InMemory) RenameRole(oldName, newName string) bool {
 		c.roleAttrs[newKey] = a
 	}
 	return true
-}
-
-// RoleDropDependencyDescriptions is a bounded port of pg_shdepend's
-// checkSharedDependencies (postgres/src/backend/catalog/pg_shdepend.c
-// ~660-870), invoked by DROP ROLE/USER/GROUP to refuse the drop with PG's
-// `role "%s" cannot be dropped because some objects depend on it` /
-// per-line DETAIL when roleName still holds a non-owner ACL grant or owns a
-// table. Only the two dependency shapes goopg's `tableACLs`/`Table.Owner`
-// registries can currently answer are covered: SHARED_DEPENDENCY_ACL
-// ("privileges for table/database X", via the OID-keyed tableACLs store
-// GRANT/REVOKE already maintain — shared between tables and databases, see
-// execDatabaseACLChange's doc comment) and SHARED_DEPENDENCY_OWNER for
-// tables ("owner of table X", via Table.Owner). Sequence/schema/function/
-// type ownership and default-privilege ownership are NOT tracked here (no
-// per-object-kind owner registry exists yet for those kinds) — ledgered as
-// a REFACTOR-tier follow-up (M0134-0118). Results are returned in OID order
-// (ACL dependents first, then ownership dependents), which is a reasonable
-// approximation of PG's shared_dependency_comparator sort for the
-// single-object-type cases this covers, but is not a full port of that
-// comparator (classid-then-objid across every dependency kind at once).
-func (c *InMemory) RoleDropDependencyDescriptions(roleName string) []string {
-	role := strings.ToLower(strings.TrimSpace(roleName))
-	if role == "" || role == aclOwnerRole {
-		return nil
-	}
-	c.mu.RLock()
-	var aclOids []uint32
-	for oid, byRole := range c.tableACLs {
-		// A privilege's boolean value records its WITH GRANT OPTION flag
-		// (GrantTablePrivilegeWithGrantOption: `privs[priv] = privs[priv] ||
-		// withGrantOption`), not whether it is held at all — the key's mere
-		// presence in the map is the grant. An empty privs map is dropped
-		// entirely by RevokeTablePrivilege, so a non-empty map here always
-		// means at least one live grant.
-		if privs, ok := byRole[role]; ok && len(privs) > 0 {
-			aclOids = append(aclOids, oid)
-		}
-	}
-	dbNameByOid := make(map[uint32]string, len(c.databaseOid))
-	for name, oid := range c.databaseOid {
-		dbNameByOid[oid] = name
-	}
-	c.mu.RUnlock()
-	sort.Slice(aclOids, func(i, j int) bool { return aclOids[i] < aclOids[j] })
-
-	var descs []string
-	for _, oid := range aclOids {
-		if t, _, ok := c.LookupTableByOIDAllDBs(oid); ok {
-			descs = append(descs, "privileges for table "+t.Name)
-			continue
-		}
-		if name, ok := dbNameByOid[oid]; ok {
-			descs = append(descs, "privileges for database "+name)
-			continue
-		}
-	}
-	for _, t := range c.AllTables() {
-		if strings.EqualFold(t.Owner, roleName) {
-			descs = append(descs, "owner of table "+t.Name)
-		}
-	}
-	return descs
 }
 
 // RoleOID returns the OID minted for a registered role, resolving the seeded
@@ -20449,159 +20369,6 @@ func (c *InMemory) ListCompatObjects(objType string) []string {
 	return out
 }
 
-// ForeignDataWrapper is a user-created foreign-data wrapper (CREATE FOREIGN DATA
-// WRAPPER). goopg does not execute FDWs; this records just enough metadata to
-// round-trip the CREATE/DROP through pg_dump (pg_foreign_data_wrapper virtual
-// view → getForeignDataWrappers/dumpForeignDataWrapper). DU-002 slice 375.
-type ForeignDataWrapper struct {
-	Name  string // fdwname
-	OID   uint32 // pg_foreign_data_wrapper.oid (assigned from the catalog OID counter)
-	Owner uint32 // fdwowner; 0 → defaults to the bootstrap superuser at render time
-	// Options holds the wrapper's OPTIONS as "name=value" elements, the on-disk
-	// pg_foreign_data_wrapper.fdwoptions text[] representation. pg_dump's
-	// getForeignDataWrappers expands these via pg_options_to_table(fdwoptions) and
-	// dumpForeignDataWrapper re-emits an `OPTIONS (name 'value', …)` clause.
-	// Nil/empty → no OPTIONS clause. DU-002 slice 380.
-	Options []string
-	// HandlerOID / ValidatorOID are pg_foreign_data_wrapper.fdwhandler/
-	// fdwvalidator — the pg_proc OIDs of a `HANDLER f`/`VALIDATOR f` clause,
-	// resolved by the executor (resolveFDWHandlerFunc/resolveFDWValidatorFunc)
-	// at CREATE/ALTER time. 0 (InvalidOid) means no handler/validator; the
-	// `::regproc` cast pg_dump's getForeignDataWrappers applies renders 0 as
-	// '-', so dumpForeignDataWrapper omits the clause. DU-002 (M0119-0004).
-	HandlerOID   uint32
-	ValidatorOID uint32
-	// DBOid is the namespace oid of the database the FDW was created in:
-	// pg_foreign_data_wrapper is per-database, so the registry is keyed by
-	// fdwKey(DBOid, Name) like the foreign-server registry (M0122-0015e; an
-	// FDW created in postgres used to show in every database and its dump).
-	DBOid uint32
-}
-
-// fdwKey is the fdws registry key: "<dbOid>:<name>", foreignServerKey's
-// scheme. M0122-0015e.
-func fdwKey(dbOid uint32, name string) string {
-	return strconv.FormatUint(uint64(dbOid), 10) + ":" + name
-}
-
-// RegisterForeignDataWrapper records an FDW in dbOid's database (trailing
-// variadic, DefaultDBOid when omitted), allocating a stable OID on first
-// sight. Idempotent: re-registering an existing name returns the existing
-// entry without changing its OID (the OPTIONS are refreshed when non-empty).
-// DU-002 slice 375 (options: slice 380; per-database: M0122-0015e).
-func (c *InMemory) RegisterForeignDataWrapper(name string, options []string, dbOid ...uint32) *ForeignDataWrapper {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.fdws == nil {
-		c.fdws = make(map[string]*ForeignDataWrapper)
-	}
-	db := resolveDBOid(dbOid)
-	if f, ok := c.fdws[fdwKey(db, name)]; ok {
-		if len(options) > 0 {
-			f.Options = options
-		}
-		return f
-	}
-	f := &ForeignDataWrapper{Name: name, OID: c.allocOIDLocked(), Options: options, DBOid: db}
-	c.fdws[fdwKey(db, name)] = f
-	return f
-}
-
-// DropForeignDataWrapper removes an FDW from dbOid's registry (DefaultDBOid
-// when omitted). Returns true if found. DU-002 slice 375.
-func (c *InMemory) DropForeignDataWrapper(name string, dbOid ...uint32) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.fdws == nil {
-		return false
-	}
-	k := fdwKey(resolveDBOid(dbOid), name)
-	if _, ok := c.fdws[k]; ok {
-		delete(c.fdws, k)
-		return true
-	}
-	return false
-}
-
-// ListForeignDataWrappers returns dbOid's FDWs (DefaultDBOid when omitted)
-// sorted by name. DU-002 slice 375; per-database: M0122-0015e.
-func (c *InMemory) ListForeignDataWrappers(dbOid ...uint32) []*ForeignDataWrapper {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if len(c.fdws) == 0 {
-		return nil
-	}
-	db := resolveDBOid(dbOid)
-	out := make([]*ForeignDataWrapper, 0, len(c.fdws))
-	for _, f := range c.fdws {
-		if f.DBOid == db {
-			out = append(out, f)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
-// ForeignDataWrapperOID returns the stable OID of the named FDW in dbOid's
-// database (DefaultDBOid when omitted), or 0 if no such FDW is registered.
-// Used by pg_foreign_server's rows to populate srvfdw. DU-002 slice 376.
-func (c *InMemory) ForeignDataWrapperOID(name string, dbOid ...uint32) uint32 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if f, ok := c.fdws[fdwKey(resolveDBOid(dbOid), name)]; ok {
-		return f.OID
-	}
-	return 0
-}
-
-// LookupForeignDataWrapperByOID returns the FDW registry entry with this OID,
-// or nil. B3.4: the pg_foreign_server reload reverses srvfdw (an OID column)
-// back to the FdwName the registry stores.
-func (c *InMemory) LookupForeignDataWrapperByOID(oid uint32) *ForeignDataWrapper {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for _, f := range c.fdws {
-		if f.OID == oid {
-			return f
-		}
-	}
-	return nil
-}
-
-// RegisterForeignDataWrapperDuringRecovery re-registers an FDW from the
-// pg_foreign_data_wrapper heap reload with its recovered OID, in the database
-// whose heap held the row (fdw.DBOid; DefaultDBOid when zero). Idempotent.
-// B3.4 (restart durability); per-database: M0122-0015e.
-func (c *InMemory) RegisterForeignDataWrapperDuringRecovery(fdw *ForeignDataWrapper) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.fdws == nil {
-		c.fdws = make(map[string]*ForeignDataWrapper)
-	}
-	out := *fdw
-	if out.DBOid == 0 {
-		out.DBOid = DefaultDBOid
-	}
-	out.Options = append([]string(nil), fdw.Options...)
-	c.fdws[fdwKey(out.DBOid, fdw.Name)] = &out
-	if fdw.OID >= c.nextOID {
-		c.nextOID = fdw.OID + 1
-	}
-}
-
-// LookupForeignDataWrapper returns the named FDW's registry entry in dbOid's
-// database (DefaultDBOid when omitted), or (nil, false). Unlike
-// RegisterForeignDataWrapper (which creates-or-fetches), this is a read-only
-// lookup — used by ALTER FOREIGN DATA WRAPPER, which must error 42704
-// undefined_object on a nonexistent name rather than silently creating one.
-// DU-002 slice 421; per-database: M0122-0015e.
-func (c *InMemory) LookupForeignDataWrapper(name string, dbOid ...uint32) (*ForeignDataWrapper, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	f, ok := c.fdws[fdwKey(resolveDBOid(dbOid), name)]
-	return f, ok
-}
-
 // AccessMethod is a user-created access method (CREATE ACCESS METHOD). goopg
 // never invokes a user-defined AM (no pluggable table/index storage engine);
 // this records just enough metadata to round-trip the CREATE through pg_dump
@@ -20980,10 +20747,6 @@ func (c *InMemory) SetEventTriggerOwnerDuringRecovery(name string, owner uint32)
 	_ = c.SetEventTriggerOwner(name, owner)
 }
 
-// ForeignServer is a user-created foreign server (CREATE SERVER). goopg does not
-// execute foreign servers; this records just enough metadata to round-trip the
-// CREATE/DROP through pg_dump (pg_foreign_server virtual view →
-// getForeignServers/dumpForeignServer). DU-002 slice 376.
 // quoteArrayElement renders a single text[] element using PostgreSQL's array_out
 // quoting rules (array_out / ARRAY_QUOTE in src/backend/utils/adt/arrayfuncs.c).
 // An element is wrapped in double quotes — with embedded `"` and `\` backslash-
@@ -21383,309 +21146,6 @@ func optionsArrayLiteral(opts []string) string {
 // never had a SET clause). DU-002 proconfig follow-up to M0097-0150.
 func RoutineConfigArrayLiteral(cfg []string) string {
 	return optionsArrayLiteral(cfg)
-}
-
-type ForeignServer struct {
-	Name    string // srvname
-	OID     uint32 // pg_foreign_server.oid (assigned from the catalog OID counter)
-	Owner   uint32 // srvowner; 0 → defaults to the bootstrap superuser at render time
-	FdwName string // the referenced FDW name; resolved to srvfdw OID at render time
-	// Type / Version hold the CREATE SERVER TYPE 'x' / VERSION 'y' clauses
-	// (pg_foreign_server.srvtype / srvversion). Empty → SQL NULL, so
-	// dumpForeignServer omits the corresponding TYPE/VERSION clause. DU-002 slice 381.
-	Type    string
-	Version string
-	// Options holds the server's OPTIONS as "name=value" elements, the on-disk
-	// pg_foreign_server.srvoptions text[] representation. pg_dump's
-	// getForeignServers expands these via pg_options_to_table(srvoptions) and
-	// dumpForeignServer re-emits an `OPTIONS (name 'value', …)` clause. Nil/empty
-	// → no OPTIONS clause. DU-002 slice 378.
-	Options []string
-	// DBOid is the real physical database oid this server was CREATE SERVER'd
-	// under (mirrors catalog.Table.DBOid / seqState.dbOid). Registry entries
-	// are keyed by foreignServerKey(DBOid, Name), so two distinct databases
-	// may each CREATE SERVER a same-named server without colliding.
-	// M0122-0007 4e follow-up 36.
-	DBOid uint32
-}
-
-// foreignServerKey builds the foreignServers registry key from a (dbOid,
-// name) pair, mirroring seqKey's "<dbOid>:<name>" scheme
-// (internal/executor/operators_sequence.go) so a same-named server in two
-// distinct databases no longer collides (last-writer-wins) the way the
-// pre-4e-follow-up-36 bare-name key did. M0122-0007 4e follow-up 36.
-// LookupForeignServer returns the (dbOid, name) server registry entry, or
-// (nil, false). B3.4: CREATE USER MAPPING resolves umserver to the server's
-// OID.
-func (c *InMemory) LookupForeignServer(name string, dbOid ...uint32) (*ForeignServer, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	srv, ok := c.foreignServers[foreignServerKey(resolveDBOid(dbOid), name)]
-	return srv, ok
-}
-
-// LookupForeignServerByOID returns the server registry entry with this OID
-// (across all databases), or nil. B3.4: the pg_user_mapping reload reverses
-// umserver (an OID column) to the SrvName the registry stores.
-func (c *InMemory) LookupForeignServerByOID(oid uint32) *ForeignServer {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	for _, srv := range c.foreignServers {
-		if srv.OID == oid {
-			return srv
-		}
-	}
-	return nil
-}
-
-func foreignServerKey(dbOid uint32, name string) string {
-	return strconv.FormatUint(uint64(dbOid), 10) + ":" + name
-}
-
-// RegisterForeignServer records a foreign server, allocating a stable OID on
-// first sight. Idempotent: re-registering an existing name returns the existing
-// entry without changing its OID (the FDW association, TYPE/VERSION, and OPTIONS
-// are refreshed when non-empty). DU-002 slice 376 (options: slice 378;
-// type/version: slice 381).
-// RegisterForeignServer records a foreign server under dbOid (variadic,
-// defaults to DefaultDBOid — every pre-4e-follow-up-36 call site keeps
-// resolving there unchanged, mirroring resolveDBOid's convention),
-// allocating a stable OID on first sight. Idempotent: re-registering an
-// existing (dbOid, name) pair returns the existing entry without changing
-// its OID (the FDW association, TYPE/VERSION, and OPTIONS are refreshed
-// when non-empty). DU-002 slice 376 (options: slice 378; type/version:
-// slice 381; dbOid scoping: M0122-0007 4e follow-up 36).
-func (c *InMemory) RegisterForeignServer(name, fdwName, srvType, srvVersion string, options []string, dbOid ...uint32) *ForeignServer {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.foreignServers == nil {
-		c.foreignServers = make(map[string]*ForeignServer)
-	}
-	oid := resolveDBOid(dbOid)
-	key := foreignServerKey(oid, name)
-	if s, ok := c.foreignServers[key]; ok {
-		if fdwName != "" {
-			s.FdwName = fdwName
-		}
-		if srvType != "" {
-			s.Type = srvType
-		}
-		if srvVersion != "" {
-			s.Version = srvVersion
-		}
-		if len(options) > 0 {
-			s.Options = options
-		}
-		return s
-	}
-	s := &ForeignServer{Name: name, OID: c.allocOIDLocked(), FdwName: fdwName, Type: srvType, Version: srvVersion, Options: options, DBOid: oid}
-	c.foreignServers[key] = s
-	return s
-}
-
-// DropForeignServer removes a foreign server from dbOid's registry
-// (variadic, defaults to DefaultDBOid). Returns true if found. DU-002 slice
-// 376; dbOid scoping: M0122-0007 4e follow-up 36.
-func (c *InMemory) DropForeignServer(name string, dbOid ...uint32) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.foreignServers == nil {
-		return false
-	}
-	key := foreignServerKey(resolveDBOid(dbOid), name)
-	if _, ok := c.foreignServers[key]; ok {
-		delete(c.foreignServers, key)
-		return true
-	}
-	return false
-}
-
-// ListForeignServers returns dbOid's own registered foreign servers
-// (variadic, defaults to DefaultDBOid), sorted by name. DU-002 slice 376;
-// dbOid scoping: M0122-0007 4e follow-up 36.
-func (c *InMemory) ListForeignServers(dbOid ...uint32) []*ForeignServer {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if len(c.foreignServers) == 0 {
-		return nil
-	}
-	oid := resolveDBOid(dbOid)
-	out := make([]*ForeignServer, 0, len(c.foreignServers))
-	for _, s := range c.foreignServers {
-		if s.DBOid == oid {
-			out = append(out, s)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
-}
-
-// ForeignServerOID returns the stable OID of the named foreign server under
-// dbOid (variadic, defaults to DefaultDBOid), or 0 if no such server is
-// registered. Used by pg_user_mappings.VirtualRows to populate srvid (the
-// column pg_dump's dumpUserMappings filters on). DU-002 slice 377; dbOid
-// scoping: M0122-0007 4e follow-up 36.
-func (c *InMemory) ForeignServerOID(name string, dbOid ...uint32) uint32 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if s, ok := c.foreignServers[foreignServerKey(resolveDBOid(dbOid), name)]; ok {
-		return s.OID
-	}
-	return 0
-}
-
-// RegisterForeignServerDuringRecovery re-registers a foreign server with its
-// original OID under dbOid (variadic, defaults to DefaultDBOid), replayed
-// from a RecordKindCreateForeignServer WAL record (M0122-0007 foreign-server
-// registry restart-durability follow-up). Mirrors
-// RegisterTablespaceDuringRecovery. Owner is not carried (see
-// RecordKindCreateForeignServer's doc comment). dbOid scoping: M0122-0007 4e
-// follow-up 36.
-func (c *InMemory) RegisterForeignServerDuringRecovery(name, fdwName, srvType, srvVersion string, options []string, oid uint32, dbOid ...uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.foreignServers == nil {
-		c.foreignServers = make(map[string]*ForeignServer)
-	}
-	dboid := resolveDBOid(dbOid)
-	c.foreignServers[foreignServerKey(dboid, name)] = &ForeignServer{Name: name, OID: oid, FdwName: fdwName, Type: srvType, Version: srvVersion, Options: options, DBOid: dboid}
-	if oid >= c.nextOID {
-		c.nextOID = oid + 1
-	}
-}
-
-// UnregisterForeignServerDuringRecovery removes a foreign server from
-// dbOid's registry (variadic, defaults to DefaultDBOid), replayed from a
-// RecordKindDropForeignServer WAL record. Counterpart to
-// RegisterForeignServerDuringRecovery; mirrors
-// UnregisterTablespaceDuringRecovery. dbOid scoping: M0122-0007 4e follow-up
-// 36.
-func (c *InMemory) UnregisterForeignServerDuringRecovery(name string, dbOid ...uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.foreignServers, foreignServerKey(resolveDBOid(dbOid), name))
-}
-
-// PGForeignDataWrapperRowsForDBOid builds the pg_foreign_data_wrapper rows
-// of dbOid's database (a connection's real oid is normalised), mirroring
-// PGForeignServerRowsForDBOid. M0122-0015e.
-func (c *InMemory) PGForeignDataWrapperRowsForDBOid(dbOid uint32) [][]string {
-	fdws := c.ListForeignDataWrappers(NamespaceDBOid(dbOid))
-	if len(fdws) == 0 {
-		return nil
-	}
-	out := make([][]string, 0, len(fdws))
-	for _, f := range fdws {
-		owner := f.Owner
-		if owner == 0 {
-			owner = 10 // bootstrap superuser (postgres); getRoleName(10) → "postgres"
-		}
-		out = append(out, []string{
-			strconv.FormatUint(uint64(f.OID), 10),          // oid
-			f.Name,                                         // fdwname
-			strconv.FormatUint(uint64(owner), 10),          // fdwowner
-			strconv.FormatUint(uint64(f.HandlerOID), 10),   // fdwhandler
-			strconv.FormatUint(uint64(f.ValidatorOID), 10), // fdwvalidator
-			c.ForeignDataWrapperACLText(f.OID, c.RoleNameForOID(owner)), // fdwacl
-			optionsArrayLiteral(f.Options),                 // fdwoptions text[] ("{name=value,…}" or "" for NULL)
-		})
-	}
-	return out
-}
-
-// PGForeignServerRowsForDBOid builds the pg_foreign_server catalog row-set
-// for dbOid's own registered servers (mirrors PGForeignTableRowsForDBOid's
-// per-connection dbOid scoping). registerSystemTables's VirtualRows closure
-// calls this with DefaultDBOid so every existing caller (server dispatch
-// without a per-connection PgForeignServerRows wire-up, every test) sees
-// byte-identical behavior; a per-connection dbOid is wired in via
-// executor.Context.PgForeignServerRows (internal/server/dispatch.go's
-// wireExtensionRows). M0122-0007 4e follow-up 36.
-func (c *InMemory) PGForeignServerRowsForDBOid(dbOid uint32) [][]string {
-	servers := c.ListForeignServers(dbOid)
-	if len(servers) == 0 {
-		return nil
-	}
-	out := make([][]string, 0, len(servers))
-	for _, s := range servers {
-		owner := s.Owner
-		if owner == 0 {
-			owner = 10 // bootstrap superuser (postgres); getRoleName(10) → "postgres"
-		}
-		out = append(out, []string{
-			strconv.FormatUint(uint64(s.OID), 10), // oid
-			s.Name,                                // srvname
-			strconv.FormatUint(uint64(owner), 10), // srvowner
-			strconv.FormatUint(uint64(c.ForeignDataWrapperOID(s.FdwName, s.DBOid)), 10), // srvfdw
-			s.Type,                         // srvtype ("" → NULL, TYPE clause omitted)
-			s.Version,                      // srvversion ("" → NULL, VERSION clause omitted)
-			c.ForeignServerACLText(s.OID, c.RoleNameForOID(owner)), // srvacl (NULL until a GRANT, DU-002 slice 427)
-			optionsArrayLiteral(s.Options), // srvoptions text[] ("{name=value,…}" or "" for NULL)
-		})
-	}
-	return out
-}
-
-// RegisterUserMappingDuringRecovery restores a user mapping with its
-// original OID under dbOid (variadic, defaults to DefaultDBOid) during WAL
-// replay (M0122-0007 user-mapping restart-durability follow-up). Mirrors
-// RegisterForeignServerDuringRecovery. dbOid scoping: M0122-0007 4e
-// follow-up 37.
-func (c *InMemory) RegisterUserMappingDuringRecovery(user, server string, options []string, oid uint32, dbOid ...uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.userMappings == nil {
-		c.userMappings = make(map[string]*UserMapping)
-	}
-	dboid := resolveDBOid(dbOid)
-	c.userMappings[userMappingKey(dboid, user, server)] = &UserMapping{OID: oid, UmUser: user, SrvName: server, Options: options, DBOid: dboid}
-	if oid >= c.nextOID {
-		c.nextOID = oid + 1
-	}
-}
-
-// UnregisterUserMappingDuringRecovery removes a user mapping from dbOid's
-// registry (variadic, defaults to DefaultDBOid) during WAL replay of a DROP
-// USER MAPPING record. Mirrors UnregisterForeignServerDuringRecovery. dbOid
-// scoping: M0122-0007 4e follow-up 37.
-func (c *InMemory) UnregisterUserMappingDuringRecovery(user, server string, dbOid ...uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.userMappings, userMappingKey(resolveDBOid(dbOid), user, server))
-}
-
-// PGUserMappingsRowsForDBOid builds the pg_user_mappings catalog row-set for
-// dbOid's own registered user mappings (mirrors PGForeignServerRowsForDBOid's
-// per-connection dbOid scoping). registerSystemTables's VirtualRows closure
-// calls this with DefaultDBOid so every existing caller (server dispatch
-// without a per-connection PgUserMappingsRows wire-up, every test) sees
-// byte-identical behavior; a per-connection dbOid is wired in via
-// executor.Context.PgUserMappingsRows (internal/server/dispatch.go's
-// wireExtensionRows). M0122-0007 4e follow-up 37.
-func (c *InMemory) PGUserMappingsRowsForDBOid(dbOid uint32) [][]string {
-	mappings := c.ListUserMappings(dbOid)
-	if len(mappings) == 0 {
-		return nil
-	}
-	out := make([][]string, 0, len(mappings))
-	for _, m := range mappings {
-		usename := m.UmUser
-		umuser := uint32(0) // ACL_ID_PUBLIC
-		if usename == "" || strings.EqualFold(usename, "public") {
-			usename = "public"
-		} else if oid, ok := c.RoleOID(m.UmUser); ok {
-			umuser = oid
-		}
-		out = append(out, []string{
-			strconv.FormatUint(uint64(m.OID), 10),                                // umid
-			strconv.FormatUint(uint64(c.ForeignServerOID(m.SrvName, dbOid)), 10), // srvid
-			m.SrvName,                              // srvname
-			strconv.FormatUint(uint64(umuser), 10), // umuser
-			usename,                                // usename
-			optionsArrayLiteral(m.Options),         // umoptions text[] ("{name=value,…}" or "" for NULL)
-		})
-	}
-	return out
 }
 
 // Cast is a user-defined cast (CREATE CAST (source AS target) …). goopg does not
@@ -23776,119 +23236,6 @@ func (c *InMemory) RegoperatorNameAndSchema(oid uint32) (schema, sig string, ok 
 		schema = "public"
 	}
 	return schema, op.Name + "(" + left + "," + right + ")", true
-}
-
-// UserMapping is a user-created user mapping (CREATE USER MAPPING FOR <user>
-// SERVER <server>). goopg does not execute foreign access; this records just
-// enough metadata to round-trip the CREATE/DROP through pg_dump (pg_user_mappings
-// virtual view → dumpUserMappings). DU-002 slice 377.
-type UserMapping struct {
-	OID     uint32 // pg_user_mapping.oid (assigned from the catalog OID counter)
-	UmUser  string // the mapped role name; "" / "public" → the PUBLIC pseudo-role
-	SrvName string // the referenced server name; resolved to srvid OID at render time
-	// Options holds the mapping's OPTIONS as "name=value" elements, the on-disk
-	// pg_user_mapping.umoptions text[] representation surfaced by the
-	// pg_user_mappings view. pg_dump's dumpUserMappings expands these via
-	// pg_options_to_table(umoptions); an empty list → NULL → no OPTIONS clause.
-	// DU-002 slice 379.
-	Options []string
-	// DBOid is the real physical database oid this mapping was CREATE USER
-	// MAPPING'd under (mirrors catalog.ForeignServer.DBOid). Registry entries
-	// are keyed by userMappingKey(DBOid, user, server), so two distinct
-	// databases may each CREATE USER MAPPING a same-named (user, server) pair
-	// without colliding. M0122-0007 4e follow-up 37.
-	DBOid uint32
-}
-
-// userMappingKey builds the registry key for a (dbOid, user, server) triple.
-// The user and server names are matched case-insensitively (goopg lowercases
-// unquoted idents); the dbOid prefix mirrors foreignServerKey's "<dbOid>:"
-// scheme so a same-named (user, server) pair in two distinct databases no
-// longer collides. M0122-0007 4e follow-up 37.
-func userMappingKey(dbOid uint32, user, server string) string {
-	return strconv.FormatUint(uint64(dbOid), 10) + ":" + strings.ToLower(user) + "\x00" + strings.ToLower(server)
-}
-
-// RegisterUserMapping records a user mapping under dbOid (variadic, defaults
-// to DefaultDBOid — every pre-4e-follow-up-37 call site keeps resolving
-// there unchanged, mirroring resolveDBOid's convention), allocating a stable
-// OID on first sight. Idempotent: re-registering an existing (dbOid, user,
-// server) triple returns the existing entry without changing its OID
-// (OPTIONS are refreshed when non-empty). DU-002 slice 377 (options: slice
-// 379; dbOid scoping: M0122-0007 4e follow-up 37).
-func (c *InMemory) RegisterUserMapping(user, server string, options []string, dbOid ...uint32) *UserMapping {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.userMappings == nil {
-		c.userMappings = make(map[string]*UserMapping)
-	}
-	oid := resolveDBOid(dbOid)
-	key := userMappingKey(oid, user, server)
-	if m, ok := c.userMappings[key]; ok {
-		if len(options) > 0 {
-			m.Options = options
-		}
-		return m
-	}
-	m := &UserMapping{OID: c.allocOIDLocked(), UmUser: user, SrvName: server, Options: options, DBOid: oid}
-	c.userMappings[key] = m
-	return m
-}
-
-// DropUserMapping removes a user mapping from dbOid's registry (variadic,
-// defaults to DefaultDBOid). Returns true if found. DU-002 slice 377; dbOid
-// scoping: M0122-0007 4e follow-up 37.
-// LookupUserMapping returns the (dbOid, user, server) mapping registry
-// entry, or (nil, false). B3.4: DROP USER MAPPING captures the OID before the
-// registry drop to stamp its pg_user_mapping heap row.
-func (c *InMemory) LookupUserMapping(user, server string, dbOid ...uint32) (*UserMapping, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.userMappings == nil {
-		return nil, false
-	}
-	um, ok := c.userMappings[userMappingKey(resolveDBOid(dbOid), user, server)]
-	return um, ok
-}
-
-func (c *InMemory) DropUserMapping(user, server string, dbOid ...uint32) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.userMappings == nil {
-		return false
-	}
-	key := userMappingKey(resolveDBOid(dbOid), user, server)
-	if _, ok := c.userMappings[key]; ok {
-		delete(c.userMappings, key)
-		return true
-	}
-	return false
-}
-
-// ListUserMappings returns dbOid's own registered user mappings (variadic,
-// defaults to DefaultDBOid), sorted by server name then user name
-// (deterministic dump order). DU-002 slice 377; dbOid scoping: M0122-0007
-// 4e follow-up 37.
-func (c *InMemory) ListUserMappings(dbOid ...uint32) []*UserMapping {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if len(c.userMappings) == 0 {
-		return nil
-	}
-	oid := resolveDBOid(dbOid)
-	out := make([]*UserMapping, 0, len(c.userMappings))
-	for _, m := range c.userMappings {
-		if m.DBOid == oid {
-			out = append(out, m)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].SrvName != out[j].SrvName {
-			return out[i].SrvName < out[j].SrvName
-		}
-		return out[i].UmUser < out[j].UmUser
-	})
-	return out
 }
 
 // RegisterTableRuleKind records the most recently created rule kind for a table.
@@ -27690,6 +27037,9 @@ type SearchPathCatalog struct {
 	// false in the default (toggle-untouched) case so legacy plans are unchanged.
 	// Design 0118-0103 (M0118-0009 horizons enabler).
 	DisableSeqScan bool
+	// RestrictForeignTable says restrict_nonsystem_relation_kind lists
+	// foreign-table: the session may not use foreign tables.
+	RestrictForeignTable bool
 	// DisableIndexScan / DisableBitmapScan / DisableIndexOnlyScan mirror the
 	// querying session's `enable_indexscan` / `enable_bitmapscan` /
 	// `enable_indexonlyscan` GUCs, exactly as DisableSeqScan mirrors
@@ -27752,6 +27102,10 @@ func (c *SearchPathCatalog) ParamDeclaredType(n int) (Type, bool) {
 // (dropping the Sort). The planner discovers it via a seqScanToggleCarrier
 // interface walk over the catalog wrapper chain. Design 0118-0103 (horizons).
 func (c *SearchPathCatalog) SeqScanDisabled() bool { return c.DisableSeqScan }
+
+// ForeignTableRestricted reports RestrictForeignTable to the planner, which
+// finds it by the same carrier walk.
+func (c *SearchPathCatalog) ForeignTableRestricted() bool { return c.RestrictForeignTable }
 
 // IndexScanDisabled / BitmapScanDisabled / IndexOnlyScanDisabled report the
 // querying session's enable_indexscan / enable_bitmapscan / enable_indexonlyscan

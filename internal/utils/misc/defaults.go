@@ -1134,6 +1134,13 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeSession | ScopeTransaction,
 		Flags:   FlagNotInSample,
 	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "restrict_nonsystem_relation_kind", Type: TypeString, BootVal: "",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+		Flags:   FlagListInput | FlagNotInSample,
+		CheckFn: restrictNonsystemRelationKindCheck,
+	}))
 	for _, name := range []string{"plpgsql.extra_warnings", "plpgsql.extra_errors"} {
 		name := name
 		r.MustRegister(NewVariable(Variable{
@@ -2311,4 +2318,40 @@ func plpgsqlExtraChecksCheck(name, value string) error {
 		}
 	}
 	return nil
+}
+
+// restrictNonsystemRelationKindCheck is
+// check_restrict_nonsystem_relation_kind (postgres.c).
+func restrictNonsystemRelationKindCheck(value string) error {
+	for _, it := range splitRelationKinds(value) {
+		switch strings.ToLower(it) {
+		case "view", "foreign-table":
+		default:
+			return &ValidationError{Msg: fmt.Sprintf("invalid value for parameter \"restrict_nonsystem_relation_kind\": \"%s\"", value),
+				Detail: fmt.Sprintf("Unrecognized key word: \"%s\".", it)}
+		}
+	}
+	return nil
+}
+
+// RestrictsRelationKind says whether the value of
+// restrict_nonsystem_relation_kind lists kind.
+func RestrictsRelationKind(value, kind string) bool {
+	for _, it := range splitRelationKinds(value) {
+		if strings.EqualFold(it, kind) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitRelationKinds(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	items := strings.Split(value, ",")
+	for i := range items {
+		items[i] = strings.Trim(strings.TrimSpace(items[i]), "\"")
+	}
+	return items
 }

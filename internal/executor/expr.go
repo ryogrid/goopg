@@ -12265,6 +12265,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return evalHasTypePrivilege(args, ctx, x.Pos())
 		case "has_largeobject_privilege":
 			return evalHasLargeObjectPrivilege(args, ctx, x.Pos())
+		case "has_foreign_data_wrapper_privilege", "has_server_privilege":
+			return evalHasForeignPrivilege(name, args, ctx, x.Pos())
 		case "lo_create", "lo_creat":
 			return evalLoCreate(name, args, ctx)
 		case "lo_unlink":

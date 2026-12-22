@@ -1957,6 +1957,9 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 	wrapped.DisableIndexScan = sessOff("enable_indexscan")
 	wrapped.DisableBitmapScan = sessOff("enable_bitmapscan")
 	wrapped.DisableIndexOnlyScan = sessOff("enable_indexonlyscan")
+	if _, eff, ok := sess.Get("restrict_nonsystem_relation_kind"); ok {
+		wrapped.RestrictForeignTable = misc.RestrictsRelationKind(eff, "foreign-table")
+	}
 	return wrapped
 }
 
@@ -2047,6 +2050,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	wrapped.DisableIndexScan = ctxOff("enable_indexscan")
 	wrapped.DisableBitmapScan = ctxOff("enable_bitmapscan")
 	wrapped.DisableIndexOnlyScan = ctxOff("enable_indexonlyscan")
+	if v, ok := getSetting("restrict_nonsystem_relation_kind"); ok {
+		wrapped.RestrictForeignTable = misc.RestrictsRelationKind(v, "foreign-table")
+	}
 	return wrapped
 }
 
@@ -2114,6 +2120,8 @@ func publicSchemaVisible(getSetting func(name string) (string, bool)) bool {
 func compatNoopCommandTag(sql string) (string, bool) {
 	norm := normalizeCompatSQL(sql)
 	switch {
+	case isUserMappingDDL(norm):
+		return "", false
 	case strings.HasPrefix(norm, "create user "), strings.HasPrefix(norm, "create role "):
 		return "CREATE ROLE", true
 	case strings.HasPrefix(norm, "create schema "), norm == "create schema":
@@ -3219,17 +3227,9 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 			return pfs.PGForeignServerRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
 	}
-	// pg_user_mappings must likewise reflect the connecting database's own
-	// CREATE USER MAPPING'd mappings, not always DefaultDBOid's. Mirrors the
-	// pg_foreign_server wiring above. M0122-0007 4e follow-up 37.
-	if pum, ok := s.cfg.Catalog.(pgUserMappingsRowLister); ok {
-		ectx.PgUserMappingsRows = func() [][]string {
-			return pum.PGUserMappingsRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
-		}
-	}
 	// pg_collation must likewise reflect the connecting database's own
 	// CREATE COLLATION'd collations, not always DefaultDBOid's. Mirrors the
-	// pg_user_mappings wiring above. M0122-0007 4e follow-up (DU-002
+	// pg_foreign_server wiring above. M0122-0007 4e follow-up (DU-002
 	// round-trip probe unblock).
 	if pc, ok := s.cfg.Catalog.(pgCollationRowLister); ok {
 		ectx.PgCollationRows = func() [][]string {
@@ -3376,15 +3376,8 @@ type pgForeignServerRowLister interface {
 	PGForeignServerRowsForDBOid(dbOid uint32) [][]string
 }
 
-// pgUserMappingsRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_user_mappings row-set, mirroring pgForeignServerRowLister
-// above. M0122-0007 4e follow-up 37.
-type pgUserMappingsRowLister interface {
-	PGUserMappingsRowsForDBOid(dbOid uint32) [][]string
-}
-
 // pgCollationRowLister is implemented by catalog.InMemory to expose a
-// per-database pg_collation row-set, mirroring pgUserMappingsRowLister
+// per-database pg_collation row-set, mirroring pgForeignServerRowLister
 // above. M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
 type pgCollationRowLister interface {
 	PGCollationRowsForDBOid(dbOid uint32) [][]string

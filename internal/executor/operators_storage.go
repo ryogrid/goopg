@@ -1608,6 +1608,9 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	if o.tbl != nil && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.privilegeCheckRoleSet, o.privilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.pos, Message: fmt.Sprintf("permission denied for table %s", o.tbl.Name)}
 	}
+	if err := refuseForeignHeap(ctx, o.tbl); err != nil {
+		return err
+	}
 	// Reject scans of unpopulated materialized views (WITH NO DATA / before REFRESH). M0097-0025.
 	if o.tbl != nil && o.tbl.IsMatView && !o.tbl.IsPopulated {
 		return &ExecError{Code: "55000",
@@ -2963,6 +2966,9 @@ func (o *insertOp) Open(ctx *Context) error {
 	if !dmlPrivilegePermitted(ctx, o.plan.Table, "INSERT") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
+	if err := refuseForeignHeap(ctx, o.plan.Table); err != nil {
+		return err
+	}
 	rel := ctx.Catalog.RelFileNode(o.plan.Table)
 	if err := ctx.acquireRelLock(rel, lmgr.RowExclusiveLock); err != nil {
 		if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
@@ -3646,7 +3652,11 @@ func partitionColOrderMatches(parentCols, childCols []catalog.Column) bool {
 // based on the parent's partition key. Returns nil if no partition matches.
 // M0096-0007.
 func routeToPartition(parent *catalog.Table, row Row, im *catalog.InMemory, ctx *Context) (*catalog.Table, error) {
-	return routeToPartitionDepth(parent, row, im, ctx, 0)
+	leaf, err := routeToPartitionDepth(parent, row, im, ctx, 0)
+	if err != nil || leaf == nil || leaf.ForeignServerName == "" {
+		return leaf, err
+	}
+	return nil, refuseForeignHeap(ctx, leaf)
 }
 
 // partitionKeyExprValue computes a partition key expression's value for row,
@@ -5394,6 +5404,9 @@ func (o *updateOp) Open(ctx *Context) error {
 	if !dmlPrivilegePermitted(ctx, o.plan.Table, "UPDATE") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
+	if err := refuseForeignHeap(ctx, o.plan.Table); err != nil {
+		return err
+	}
 	if err := checkCmdReplicaIdentity(ctx, o.plan.Table, true); err != nil {
 		return err
 	}
@@ -6334,6 +6347,10 @@ func (o *updateOp) next() (TupleSlot, error) {
 				inheritChildOIDs[ic.OID] = true
 			}
 		}
+	}
+
+	if err := refuseForeignHeap(o.ctx, updateScanTables...); err != nil {
+		return nil, err
 	}
 
 	// Use IndexScan (B-tree) when available — O(log n) instead of O(n).
@@ -7356,6 +7373,9 @@ func (o *deleteOp) Open(ctx *Context) error {
 	if !dmlPrivilegePermitted(ctx, o.plan.Table, "DELETE") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
+	if err := refuseForeignHeap(ctx, o.plan.Table); err != nil {
+		return err
+	}
 	if err := checkCmdReplicaIdentity(ctx, o.plan.Table, false); err != nil {
 		return err
 	}
@@ -7481,6 +7501,9 @@ func (o *deleteOp) next() (TupleSlot, error) {
 				delInheritChildOIDs[ic.OID] = true
 			}
 		}
+	}
+	if err := refuseForeignHeap(o.ctx, scanTables...); err != nil {
+		return nil, err
 	}
 	for _, scanTbl := range scanTables {
 		scanRel := o.ctx.Catalog.RelFileNode(scanTbl)
@@ -7924,6 +7947,9 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		// GeneratedExpr. Recurses through sub-partitioned intermediate nodes to
 		// leaf partitions. M0134-0005aq.
 		for _, pc := range collectDMLPartitionLeaves(imFrom, o.plan.Table.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(o.plan.Table.DBOid)) {
+			if err := refuseForeignHeap(o.ctx, pc); err != nil {
+				return nil, err
+			}
 			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(pc), lmgr.RowExclusiveLock); err != nil {
 				return nil, err
 			}
@@ -7936,6 +7962,9 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		// Inheritance children: require column remapping. Drop other-session
 		// temp children (RELATION_IS_OTHER_TEMP). Design 0118-0036.
 		for _, ic := range catalog.AccessibleInheritanceChildren(imFrom.InheritanceChildren(o.plan.Table.OID, catalog.NamespaceDBOid(o.plan.Table.DBOid)), sessionTempOwner(o.ctx)) {
+			if err := refuseForeignHeap(o.ctx, ic); err != nil {
+				return nil, err
+			}
 			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(ic), lmgr.RowExclusiveLock); err != nil {
 				return nil, err
 			}
@@ -8007,7 +8036,11 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 						if im2, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
 							parentTbl, parentOK := im2.LookupTableByOID(fst.tbl.PartitionParentOID)
 							if parentOK {
-								if destPart, _ := routeToPartition(parentTbl, parentNewRow, im2, o.ctx); destPart != nil && destPart.OID != fst.tbl.OID {
+								destPart, routeErr := routeToPartition(parentTbl, parentNewRow, im2, o.ctx)
+								if routeErr != nil {
+									return routeErr
+								}
+								if destPart != nil && destPart.OID != fst.tbl.OID {
 									writeRel = o.ctx.Catalog.RelFileNode(destPart)
 									writeCols = destPart.Columns
 									writeTbl = destPart
@@ -8282,7 +8315,11 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 					if im2, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
 						parentTbl, parentOK := im2.LookupTableByOID(pu.tbl.PartitionParentOID)
 						if parentOK {
-							if destPart, _ := routeToPartition(parentTbl, parentNewRow, im2, o.ctx); destPart != nil && destPart.OID != pu.tbl.OID {
+							destPart, routeErr := routeToPartition(parentTbl, parentNewRow, im2, o.ctx)
+							if routeErr != nil {
+								return nil, routeErr
+							}
+							if destPart != nil && destPart.OID != pu.tbl.OID {
 								epqWriteRel = o.ctx.Catalog.RelFileNode(destPart)
 								epqWriteCols = destPart.Columns
 							}
@@ -8471,6 +8508,9 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 		// partition-leaf collection. Recurses through sub-partitioned
 		// intermediate nodes to leaf partitions. M0134-0005ap, M0134-0005aq.
 		for _, pc := range collectDMLPartitionLeaves(imDel, tbl.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(tbl.DBOid)) {
+			if err := refuseForeignHeap(o.ctx, pc); err != nil {
+				return nil, err
+			}
 			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(pc), lmgr.RowExclusiveLock); err != nil {
 				return nil, err
 			}
@@ -8481,6 +8521,9 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 		}
 		// Drop other-session temp inheritance children. Design 0118-0036.
 		for _, ic := range catalog.AccessibleInheritanceChildren(imDel.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx)) {
+			if err := refuseForeignHeap(o.ctx, ic); err != nil {
+				return nil, err
+			}
 			if err := o.ctx.acquireRelLock(o.ctx.Catalog.RelFileNode(ic), lmgr.RowExclusiveLock); err != nil {
 				return nil, err
 			}

@@ -225,8 +225,9 @@ func TestRegisterForeignServerDuringRecoveryPreservesOID(t *testing.T) {
 	c := NewInMemory()
 	const wantOID = uint32(40777)
 
-	c.RegisterForeignServerDuringRecovery("recovered_srv", "postgres_fdw", "prod", "9.1",
-		[]string{"host=localhost"}, wantOID)
+	typ, version := "prod", "9.1"
+	c.RegisterForeignServerDuringRecovery(ForeignServer{Name: "recovered_srv", FdwName: "postgres_fdw",
+		Type: &typ, Version: &version, Options: []string{"host=localhost"}, OID: wantOID})
 
 	if got := c.ForeignServerOID("recovered_srv"); got != wantOID {
 		t.Fatalf("ForeignServerOID(recovered_srv) = %d, want %d (OID not preserved)", got, wantOID)
@@ -235,7 +236,7 @@ func TestRegisterForeignServerDuringRecoveryPreservesOID(t *testing.T) {
 	if len(list) != 1 {
 		t.Fatalf("ListForeignServers = %+v, want exactly 1 entry", list)
 	}
-	if list[0].FdwName != "postgres_fdw" || list[0].Type != "prod" || list[0].Version != "9.1" ||
+	if list[0].FdwName != "postgres_fdw" || *list[0].Type != "prod" || *list[0].Version != "9.1" ||
 		len(list[0].Options) != 1 || list[0].Options[0] != "host=localhost" {
 		t.Fatalf("recovered server fields = %+v, want fdw=postgres_fdw type=prod version=9.1 options=[host=localhost]", list[0])
 	}
@@ -246,24 +247,6 @@ func TestRegisterForeignServerDuringRecoveryPreservesOID(t *testing.T) {
 	if fresh.OID <= wantOID {
 		t.Fatalf("fresh RegisterForeignServer minted OID %d, want > recovered OID %d (nextOID not bumped)", fresh.OID, wantOID)
 	}
-}
-
-// TestUnregisterForeignServerDuringRecoveryRemovesEntry is the DROP
-// counterpart.
-func TestUnregisterForeignServerDuringRecoveryRemovesEntry(t *testing.T) {
-	c := NewInMemory()
-	c.RegisterForeignServerDuringRecovery("gone_srv", "postgres_fdw", "", "", nil, 40778)
-	if got := c.ForeignServerOID("gone_srv"); got == 0 {
-		t.Fatalf("setup: ForeignServerOID(gone_srv) = 0, want registered")
-	}
-
-	c.UnregisterForeignServerDuringRecovery("gone_srv")
-
-	if got := c.ForeignServerOID("gone_srv"); got != 0 {
-		t.Fatalf("after UnregisterForeignServerDuringRecovery, ForeignServerOID(gone_srv) = %d, want 0", got)
-	}
-	// Idempotent: unregistering an already-gone name must not panic or error.
-	c.UnregisterForeignServerDuringRecovery("gone_srv")
 }
 
 // TestUserMappingRegistry verifies the user-mapping registry and the
@@ -289,13 +272,13 @@ func TestUserMappingRegistry(t *testing.T) {
 	c.RegisterRole("um_role")
 	roleOID, _ := c.RoleOID("um_role")
 
-	m := c.RegisterUserMapping("um_role", "goopg_srv", []string{"user=remote", "password=secret"})
+	m := c.RegisterUserMapping(roleOID, "goopg_srv", []string{"user=remote", "password=secret"})
 	if m.OID < FirstUserOID {
 		t.Fatalf("RegisterUserMapping minted OID %d below FirstUserOID %d", m.OID, FirstUserOID)
 	}
 	// Idempotent: same (user, server) returns the same OID; passing nil options on
 	// re-register does NOT clear the stored options.
-	if m2 := c.RegisterUserMapping("um_role", "goopg_srv", nil); m2.OID != m.OID {
+	if m2 := c.RegisterUserMapping(roleOID, "goopg_srv", nil); m2.OID != m.OID {
 		t.Fatalf("re-register mapping changed OID: %d → %d", m.OID, m2.OID)
 	}
 
@@ -312,7 +295,7 @@ func TestUserMappingRegistry(t *testing.T) {
 		"goopg_srv",                             // srvname
 		strconv.FormatUint(uint64(roleOID), 10), // umuser → role OID
 		"um_role",                               // usename
-		"{user=remote,password=secret}",         // umoptions text[]
+		"",                                      // umoptions: hidden without a role that may see them
 	}
 	if len(rows[0]) != len(want) {
 		t.Fatalf("mapping row width %d, want %d", len(rows[0]), len(want))
@@ -324,7 +307,7 @@ func TestUserMappingRegistry(t *testing.T) {
 	}
 
 	// A PUBLIC mapping renders usename='public' with umuser=0 (ACL_ID_PUBLIC).
-	c.RegisterUserMapping("public", "goopg_srv", nil)
+	c.RegisterUserMapping(0, "goopg_srv", nil)
 	pubRows := umView.VirtualRows()
 	var foundPublic bool
 	for _, r := range pubRows {
@@ -340,10 +323,10 @@ func TestUserMappingRegistry(t *testing.T) {
 	}
 
 	// Drop removes it; dropping a missing pair is a no-op.
-	if !c.DropUserMapping("um_role", "goopg_srv") {
+	if !c.DropUserMapping(roleOID, "goopg_srv") {
 		t.Fatalf("DropUserMapping(um_role, goopg_srv) returned false")
 	}
-	if c.DropUserMapping("um_role", "goopg_srv") {
+	if c.DropUserMapping(roleOID, "goopg_srv") {
 		t.Fatalf("DropUserMapping second call returned true")
 	}
 	if rows := umView.VirtualRows(); len(rows) != 1 { // only the PUBLIC mapping remains

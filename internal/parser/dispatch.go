@@ -161,6 +161,7 @@ var routedStmts = map[string]bool{
 	// the routing entry was missing.
 	"table": true,
 	"values": true,
+	"import": true, // IMPORT FOREIGN SCHEMA
 	// "create table": routed via createClassRouted two-keyword check (P4.1)
 }
 
@@ -379,8 +380,9 @@ var routedCreatePairs = map[string]map[string]bool{
 		"extension": true, "policy": true, // P5.9
 		"event": true, // P7.2 — CREATE EVENT TRIGGER
 		"access": true, // P7.2 — CREATE ACCESS METHOD
+		"server": true, "foreign": true,
 		"language": true}, // M0110-0001c — CREATE [TRUSTED] [PROCEDURAL] LANGUAGE (legacy rejected it)
-	"alter": {"table": true,
+	"alter": {"table": true, "server": true, "foreign": true,
 		"function": true, "procedure": true, "routine": true, // P5.6
 		"schema": true, // P5.9
 		"sequence": true, "type": true, "domain": true, // P5.10
@@ -449,10 +451,13 @@ func secondKeywordRouted(frag []Token, key string) bool {
 	if modifierSeen && second != "table" && second != "view" && second != "sequence" {
 		return false // CREATE TEMP <other kind>: stays legacy
 	}
+	if second == "user" {
+		return userMappingRouted(frag)
+	}
 	if !allowed[second] {
 		return false
 	}
-	if key == "alter" && second == "table" {
+	if key == "alter" && (second == "table" || second == "foreign" && len(frag) > 2 && eqFold(frag[2].Value, "table")) {
 		return alterTableActionsRouted(frag)
 	}
 	if key == "create" && (second == "function" || second == "procedure") {
@@ -471,6 +476,13 @@ func secondKeywordRouted(frag []Token, key string) bool {
 		return alterMatviewRouted(frag)
 	}
 	return true
+}
+
+// userMappingRouted tells `{CREATE|ALTER|DROP} USER MAPPING FOR ...` from the
+// role statements, whose role may be called mapping.
+func userMappingRouted(frag []Token) bool {
+	return len(frag) > 3 && eqFold(frag[1].Value, "user") && eqFold(frag[2].Value, "mapping") &&
+		(eqFold(frag[3].Value, "for") || eqFold(frag[3].Value, "if"))
 }
 
 // commentRouted gates COMMENT ON by its object kind. parseCommentOnTail's
@@ -781,7 +793,11 @@ func actionWords(frag []Token) []string {
 		}
 		return false
 	}
-	if !eat("alter") || !eat("table") {
+	if !eat("alter") {
+		return nil
+	}
+	eat("foreign")
+	if !eat("table") {
 		return nil
 	}
 	if eat("if") {
@@ -860,9 +876,8 @@ func alterActionRouted(a []string) bool {
 		}
 		i++ // the column name
 		switch at(i) {
-		case "type", "set", "drop", "reset", "add":
-			// SET/DROP OPTIONS (foreign tables) has no grammar.
-			return at(i+1) != "options"
+		case "type", "set", "drop", "reset", "add", "options":
+			return true
 		default:
 			return false
 		}
@@ -876,7 +891,7 @@ func alterActionRouted(a []string) bool {
 		return at(1) == "partition"
 	case "detach":
 		return at(1) == "partition"
-	case "inherit", "of":
+	case "inherit", "of", "options":
 		return true
 	case "not":
 		return at(1) == "of"

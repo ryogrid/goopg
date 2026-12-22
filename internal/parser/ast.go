@@ -1248,6 +1248,9 @@ type ColumnDef struct {
 	Type    ColumnType
 	NotNull bool
 	Primary bool // inline `PRIMARY KEY` constraint
+	// KeyConstraintPos is the position of the inline PRIMARY KEY, UNIQUE or
+	// REFERENCES constraint, for errors about it.
+	KeyConstraintPos int
 	Unique  bool // inline `UNIQUE` constraint
 	// UniqueNullsNotDistinct is true when an inline column UNIQUE was declared
 	// `UNIQUE NULLS NOT DISTINCT` (PostgreSQL 15+). It is threaded into
@@ -1405,13 +1408,12 @@ type ColumnDef struct {
 	Collation string
 	// FDWOptions holds the raw `name value` pairs from a per-column
 	// `OPTIONS ( name 'value', … )` clause on a CREATE FOREIGN TABLE column
-	// (`c1 int OPTIONS (column_name 'col1')`), each normalized to
-	// "name=value" (matching scanFDWOptionsList's existing table/server-level
-	// output format). Threaded onto catalog.Column.FDWOptions so the
+	// (`c1 int OPTIONS (column_name 'col1')`). Threaded onto
+	// catalog.Column.FDWOptions so the
 	// synthesized pg_attribute row reports attfdwoptions and pg_dump re-emits
 	// `ALTER FOREIGN TABLE ONLY ... ALTER COLUMN ... OPTIONS (...)`. Empty for
 	// every non-foreign-table column. DU-002 slice 418.
-	FDWOptions []string
+	FDWOptions []FDWOptionChange
 }
 
 func (c ColumnDef) Pos() int { return c.pos }
@@ -1639,10 +1641,8 @@ type CreateTableStmt struct {
 	// `CREATE FOREIGN TABLE name (cols) SERVER srv [OPTIONS (...)]`. Empty for
 	// an ordinary (non-foreign) table. DU-002 slice 417.
 	ForeignServer string
-	// ForeignOptions holds the table-level OPTIONS as "name=value" elements —
-	// the on-disk pg_foreign_table.ftoptions text[] representation pg_dump's
-	// getTables reads via pg_options_to_table. DU-002 slice 417.
-	ForeignOptions []string
+	// ForeignOptions holds the table-level OPTIONS.
+	ForeignOptions []FDWOptionChange
 	// Tablespace holds the name from an optional `TABLESPACE name` clause.
 	// Empty means unspecified (the table lands in the database's default
 	// tablespace). M0122-0007.
@@ -2423,39 +2423,6 @@ type CompatNoopStmt struct {
 	// keeps (M0146-0161a). With a mixed list of table and column privileges
 	// AttrACL is set as well.
 	ObjectACL *ObjectACLChange `dump:"omitempty"`
-	// Options carries an OPTIONS (name 'value', …) clause as "name=value" elements
-	// for foreign-object DDL (CREATE SERVER, and later FDW / USER MAPPING). The
-	// executor stores them in the catalog's foreign-server registry so pg_dump
-	// re-emits the OPTIONS clause from pg_foreign_server.srvoptions. Nil when the
-	// statement carries no OPTIONS. DU-002 slice 378.
-	Options []string
-	// FDWOptionChanges carries a verb-tagged `ALTER FOREIGN DATA WRAPPER name
-	// OPTIONS ([ADD|SET|DROP] name ['value'], …)` clause (Tag == "ALTER",
-	// ObjType == "foreign-data wrapper"). Unlike the flat CREATE-time Options
-	// above, ALTER merges onto the existing pg_foreign_data_wrapper.fdwoptions
-	// via applyFDWOptionChanges, mirroring the identical ALTER FOREIGN TABLE
-	// ... OPTIONS (...) mechanism. Nil for every other CompatNoopStmt use.
-	// DU-002 slice 421.
-	FDWOptionChanges []FDWOptionChange
-	// ServerType / ServerVersion carry the TYPE 'x' / VERSION 'y' clauses of a
-	// CREATE SERVER statement. They round-trip through pg_foreign_server.srvtype /
-	// srvversion so pg_dump's dumpForeignServer re-emits the TYPE/VERSION clauses.
-	// Empty when the clause is absent. DU-002 slice 381.
-	ServerType    string
-	ServerVersion string
-	// FDWHandlerFunc / FDWValidatorFunc carry the possibly-schema-qualified
-	// function name from a `[CREATE|ALTER] FOREIGN DATA WRAPPER name [HANDLER
-	// f|NO HANDLER] [VALIDATOR f|NO VALIDATOR] ...` clause (Tag ==
-	// "CREATE FOREIGN DATA WRAPPER" or "ALTER FOREIGN DATA WRAPPER"). Nil means
-	// the clause named no function (`NO HANDLER`/`NO VALIDATOR`, or CREATE's
-	// default when the clause is absent entirely). The paired *Given flag
-	// disambiguates, for ALTER only, "clause absent → leave unchanged" (Given
-	// false) from "NO HANDLER/NO VALIDATOR → clear it" (Given true, Func nil);
-	// CREATE has no "unchanged" state so it ignores *Given. DU-002 (M0119-0004).
-	FDWHandlerFunc    *ObjectName
-	FDWHandlerGiven   bool
-	FDWValidatorFunc  *ObjectName
-	FDWValidatorGiven bool
 	// SchemaAuthRole carries a CREATE SCHEMA statement's `AUTHORIZATION
 	// <role_spec>` role token verbatim (lowercased keywords for
 	// CURRENT_ROLE/CURRENT_USER/SESSION_USER/USER resolve at execCompatNoop
@@ -3650,9 +3617,9 @@ const (
 	FDWOptionDrop FDWOptionVerb = 'd'
 )
 
-// FDWOptionChange is one verb-tagged entry of an ALTER FOREIGN TABLE ALTER
-// COLUMN OPTIONS (...) clause. Value is empty for FDWOptionDrop, which takes
-// no value in PG's grammar (`DROP generic_option_name`).
+// FDWOptionChange is one element of an OPTIONS (...) clause of foreign data
+// DDL. The verb is Add when none was written. FDWOptionDrop has no value; every
+// other verb has one, which may be empty.
 type FDWOptionChange struct {
 	Verb  FDWOptionVerb
 	Name  string
@@ -3877,6 +3844,9 @@ type AlterTableStmt struct {
 	// ("column/constraint must be added/renamed in child tables too").
 	// M0134-0002 C9.
 	Only bool
+	// Foreign is set by ALTER FOREIGN TABLE (objtype OBJECT_FOREIGN_TABLE), which
+	// accepts foreign tables only.
+	Foreign bool `dump:"omitempty"`
 	// SetSchema holds the target schema name for ALTER TABLE/VIEW/MATERIALIZED VIEW
 	// ... SET SCHEMA <newschema>. Empty means no SET SCHEMA action. M0097-0025.
 	SetSchema string

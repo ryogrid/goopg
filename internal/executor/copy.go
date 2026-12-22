@@ -377,6 +377,9 @@ func resolveCopyFromEncoding(opts []parser.CopyOption, getSetting func(string) (
 }
 
 func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor, error) {
+	if err := refuseForeignHeap(ctx, plan.Table); err != nil {
+		return nil, err
+	}
 	format := copyToFormatFromOptions(plan.Options)
 	cols := plan.Table.Columns
 

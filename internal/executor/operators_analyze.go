@@ -128,6 +128,9 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 			}
 			continue
 		}
+		if err := checkForeignAnalyze(o.ctx, tbl); err != nil {
+			return nil, err
+		}
 		if err := analyzeTableStats(o.ctx, tbl); err != nil {
 			return nil, &ExecError{Code: "XX000", Pos: o.stmt.Pos(), Message: err.Error()}
 		}
@@ -137,6 +140,9 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 	// this scan), so ANALYZE of a partitioned table waits on a child held in a
 	// conflicting mode by another session. M0118-0008.
 	for _, parent := range parents {
+		if err := checkForeignAnalyze(o.ctx, parent); err != nil {
+			return nil, err
+		}
 		analyzeInheritanceWait(o.ctx, parent)
 	}
 
@@ -325,7 +331,7 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 				if tbl.Temp && tbl.TempOwner != "" && tbl.TempOwner != owner {
 					continue
 				}
-				if !maintenancePermitted(o.ctx, tbl) {
+				if tbl.ForeignServerName != "" || !maintenancePermitted(o.ctx, tbl) {
 					continue
 				}
 				if tbl.PartitionMethod != "" {

@@ -47,7 +47,11 @@ type planState struct {
 	// rel's whole pathlist; an enclosing join search reads this record to
 	// offer a derived leaf the same surviving paths.
 	groupedRels map[*Aggregate]groupedRelRecord
+	// schemaOnly says the plan is made for its row type only (WithSchemaOnly).
+	schemaOnly bool
 }
+
+func (st *planState) schemaOnlyPlan() bool { return st != nil && st.schemaOnly }
 
 // groupedRelRecord is one scope's GROUP_AGG rel and the path that won it.
 type groupedRelRecord struct {

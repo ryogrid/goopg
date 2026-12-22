@@ -11,14 +11,17 @@ Current state: [appendix a2](appendix/a2-current-foreign-ddl.md).
 ## 1. Grammar
 
 The skip-to-semicolon parsers in `internal/parser/ddl.go:478-605` are replaced
-by grammar rules in `internal/parser/grammar/` that follow `gram.y`, producing real
+by grammar rules in `grammar/*.y` (worktree root; `make gen-parser`) that follow `gram.y`, producing real
 statement nodes instead of `CompatNoopStmt`:
 
 `CreateFdwStmt`, `AlterFdwStmt`, `CreateForeignServerStmt`,
 `AlterForeignServerStmt`, `CreateUserMappingStmt`, `AlterUserMappingStmt`,
-`DropUserMappingStmt`, `CreateForeignTableStmt` (a `CreateStmt` plus server and
-options, including `PARTITION OF`), `ImportForeignSchemaStmt`; `AlterTableStmt`
-gains the object kind so `ALTER FOREIGN TABLE` can be checked and tagged.
+`DropUserMappingStmt`, `ImportForeignSchemaStmt` (`internal/parser/foreign.go`).
+`CREATE FOREIGN TABLE` stays a `CreateTableStmt` with `ForeignServer` set, since
+it shares every column and constraint rule with `CREATE TABLE`, including
+`PARTITION OF`. `RENAME TO` and `OWNER TO` are fields of the two `Alter`
+statements, as goopg has no generic `RenameStmt` / `AlterOwnerStmt`.
+`AlterTableStmt` gains `Foreign`, so `ALTER FOREIGN TABLE` can be checked and tagged.
 Options are a list of `{action, name, value}`; "no value" and "empty value" stay
 distinguishable.
 
@@ -35,10 +38,10 @@ distinguishable.
 | `ImportForeignSchema` | see 08 |
 | owner changes, `RenameObject` | `ALTER SERVER/FDW ... OWNER TO / RENAME TO` |
 
-**Validator dispatch.** `validateFDWOptions(ctx, routine, options, catalogOID)`
+**Validator dispatch.** `callFDWValidator(ctx, validatorOID, options, catalogOID)`
 calls the function identified by `fdwvalidator`: the built-in 2316, a Go C
-symbol (01 §5), or a user SQL/plpgsql function. `resolveFDWHandlerFunc` and
-`resolveFDWValidatorFunc` must search the current database, not only the default.
+symbol (01 §5), or a user SQL/plpgsql function. `lookupFDWHandler` and
+`lookupFDWValidator` search the current database, along the search path.
 
 ## 3. Links between objects
 
@@ -50,8 +53,9 @@ OIDs is not needed for this project.
 Accessors to add (`foreign.c` names): `GetForeignServerByID`,
 `GetUserMapping(user, server)` **with the PUBLIC fallback** and its error (42704
 `user mapping not found for user "u", server "s"`), `GetForeignTable`,
-`GetForeignColumnOptions`. They return copies taken under the read lock: the
-current lookups hand out pointers that are modified in place.
+`GetForeignColumnOptions`. Registry entries (`internal/catalog/foreign.go`) are
+immutable: a change stores a new entry, so what a lookup returned is a snapshot.
+A mapping refers to its user by role OID (0 for PUBLIC), so a role can be renamed.
 
 ## 4. Dependencies
 
@@ -59,6 +63,13 @@ current lookups hand out pointers that are modified in place.
 validator functions (n), server → wrapper (n), mapping → server (n), foreign table →
 server (n), owners (o), ACL grantees (a), extension membership (01 §4). DROP reports the PostgreSQL message set
 (2BP01 with DETAIL lines and `NOTICE: drop cascades to ...`).
+
+The `pg_depend` and `pg_shdepend` views are rendered from the registries
+(`internal/catalog/foreign_depend.go`), as for every other kind of object, and not
+written to their heaps. `internal/executor/drop_foreign.go` ports the search, the
+report and the deletion order of `dependency.c` for these objects and for what
+depends on a foreign table (views, inheritance children, functions); DROP OWNED BY
+uses it too.
 
 ## 5. Privileges and visibility
 

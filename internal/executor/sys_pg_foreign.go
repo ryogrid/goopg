@@ -142,22 +142,15 @@ func writeFdwCatalogRow(ctx *Context, fdw *catalog.ForeignDataWrapper) error {
 	return nil
 }
 
-// writeForeignServerCatalogRow journals CREATE SERVER: a heap INSERT with
-// srvfdw resolved to the FDW's OID, plus the FDW's own row (CREATE SERVER
-// implies the FDW exists but goopg never wrote its row before this slice —
-// ensure it is present so srvfdw resolves on a standby / reload).
+// writeForeignServerCatalogRow writes the server's row, replacing an earlier
+// version of it.
 func writeForeignServerCatalogRow(ctx *Context, srv *catalog.ForeignServer) error {
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
+	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return nil
-	}
-	if fdw, found := im.LookupForeignDataWrapper(srv.FdwName, srv.DBOid); found && fdw != nil {
-		if werr := writeFdwCatalogRow(ctx, fdw); werr != nil {
-			return werr
-		}
 	}
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return err
@@ -172,8 +165,8 @@ func writeForeignServerCatalogRow(ctx *Context, srv *catalog.ForeignServer) erro
 		NewStringDatum(srv.Name),
 		NewIntDatum(int64(owner)),
 		NewIntDatum(int64(im.ForeignDataWrapperOID(srv.FdwName, srv.DBOid))),
-		textOrNullDatum(srv.Type),
-		textOrNullDatum(srv.Version),
+		textPtrDatum(srv.Type),
+		textPtrDatum(srv.Version),
 		aclDatum(im, im.ForeignServerACLText(srv.OID, im.RoleNameForOID(owner))), // srvacl (M0146-0161)
 		optionsDatum(srv.Options),
 	}
@@ -210,7 +203,7 @@ func writeForeignTableCatalogRow(ctx *Context, tbl *catalog.Table) error {
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
+	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return nil
 	}
@@ -247,15 +240,9 @@ func writeUserMappingCatalogRow(ctx *Context, um *catalog.UserMapping) error {
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
+	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return nil
-	}
-	umuser := uint32(0)
-	if um.UmUser != "" && um.UmUser != "public" {
-		if roleOID, found := im.RoleOID(um.UmUser); found {
-			umuser = roleOID
-		}
 	}
 	srvOID := uint32(0)
 	if srv, found := im.LookupForeignServer(um.SrvName, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found && srv != nil {
@@ -267,7 +254,7 @@ func writeUserMappingCatalogRow(ctx *Context, um *catalog.UserMapping) error {
 	stampByOID(ctx, sysForeignRel(ctx, pgUserMappingRelOID), um.OID)
 	row := Row{
 		NewIntDatum(int64(um.OID)),
-		NewIntDatum(int64(umuser)),
+		NewIntDatum(int64(um.UserOID)),
 		NewIntDatum(int64(srvOID)),
 		optionsDatum(um.Options),
 	}
@@ -280,7 +267,7 @@ func writeUserMappingCatalogRow(ctx *Context, um *catalog.UserMapping) error {
 		return err
 	}
 	if err := insertCanonicalSysBtreeLeaf(ctx, pgUserMappingUserSrvIdx,
-		buildIndexTupleOidOidKey(blk, off, umuser, srvOID), cmpKeyOidOid); err != nil {
+		buildIndexTupleOidOidKey(blk, off, um.UserOID, srvOID), cmpKeyOidOid); err != nil {
 		return err
 	}
 	mirrorForeignCatalogFiles(ctx)
@@ -324,12 +311,11 @@ func stampForeignTableRows(ctx *Context, relOID uint32, xmax storage.Transaction
 	mirrorForeignCatalogFiles(ctx)
 }
 
-// textOrNullDatum returns a NULL datum for an empty string, else the string.
-func textOrNullDatum(s string) Datum {
-	if s == "" {
+func textPtrDatum(s *string) Datum {
+	if s == nil {
 		return NullDatum
 	}
-	return NewStringDatum(s)
+	return NewStringDatum(*s)
 }
 
 // mirrorForeignCatalogFiles propagates all four foreign-data heaps + their

@@ -938,6 +938,7 @@ func TestPgUserMappingsRowsScopedToConnectionDBOid(t *testing.T) {
 	ctx, cleanup := newVMFixture(t)
 	defer cleanup()
 
+	ctx.Catalog.(*catalog.InMemory).RegisterRole("um_user")
 	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
 	mustCreateFDW(t, ctx, "goopg_fdw")
 	if err := runDDL(t, ctx, "CREATE SERVER um_srv FOREIGN DATA WRAPPER goopg_fdw"); err != nil {
@@ -970,7 +971,7 @@ func TestPgUserMappingsRowsScopedToConnectionDBOid(t *testing.T) {
 		t.Fatalf("user mapping OIDs: default=%d other=%d, want distinct non-zero OIDs", defaultOID, otherOID)
 	}
 
-	defaultRows := im.PGUserMappingsRowsForDBOid(catalog.DefaultDBOid)
+	defaultRows := im.PGUserMappingsRowsForDBOid(catalog.DefaultDBOid, nil)
 	if !pgForeignTableRowsContainFtrelid(defaultRows, defaultOID) {
 		t.Fatal("DefaultDBOid's pg_user_mappings rows are missing its own mapping")
 	}
@@ -978,7 +979,7 @@ func TestPgUserMappingsRowsScopedToConnectionDBOid(t *testing.T) {
 		t.Fatal("DefaultDBOid's pg_user_mappings rows include otherDBOid's mapping")
 	}
 
-	otherRows := im.PGUserMappingsRowsForDBOid(otherDBOid)
+	otherRows := im.PGUserMappingsRowsForDBOid(otherDBOid, nil)
 	if !pgForeignTableRowsContainFtrelid(otherRows, otherOID) {
 		t.Fatal("otherDBOid's pg_user_mappings rows are missing its own mapping")
 	}

@@ -155,6 +155,9 @@ func (o *upsertOp) Open(ctx *Context) error {
 	if o.plan.OnConflict == nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "upsertOp built without OnConflict plan"}
 	}
+	if err := refuseForeignHeap(ctx, o.plan.Table); err != nil {
+		return err
+	}
 	o.ctx = ctx
 
 	rel := ctx.Catalog.RelFileNode(o.plan.Table)

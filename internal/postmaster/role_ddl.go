@@ -64,6 +64,9 @@ func (s *Server) tryHandleRoleDDL(sql string, dbName string, resolveCurrent curr
 		acting = actingRole[0]
 	}
 	norm := normalizeCompatSQL(sql)
+	if isUserMappingDDL(norm) {
+		return false, nil
+	}
 	// CREATE / ALTER / DROP ROLE are not read-only commands
 	// (ClassifyUtilityCommandAsReadOnly): a standby refuses them.
 	// M0149-0009a.
@@ -1294,6 +1297,9 @@ func splitLeadingRoleDDL(sql string) (first, rest string, ok bool) {
 		return "", "", false // trailing ';' only — not a real second statement
 	}
 	norm := normalizeCompatSQL(first)
+	if isUserMappingDDL(norm) {
+		return "", "", false
+	}
 	switch {
 	case strings.HasPrefix(norm, "create role "), strings.HasPrefix(norm, "create user "),
 		strings.HasPrefix(norm, "create group "),
@@ -1412,6 +1418,14 @@ func roleErrorDetail(err error) string {
 		return re.detail
 	}
 	return ""
+}
+
+// isUserMappingDDL tells CREATE / ALTER / DROP USER MAPPING from the statements
+// on a role called mapping. The parser handles them, so one that comes here
+// has a syntax error.
+func isUserMappingDDL(norm string) bool {
+	w := strings.Fields(norm)
+	return len(w) > 3 && w[1] == "user" && w[2] == "mapping" && (w[3] == "for" || w[3] == "if")
 }
 
 // roleDDLReadOnlyTag is the command tag of the role statement norm starts

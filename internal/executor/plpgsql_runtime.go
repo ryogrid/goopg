@@ -23,6 +23,7 @@ func wrapSQLFunctionContext(err error, funcName string, stmtNum int) error {
 	if err == nil {
 		return nil
 	}
+	err = planErrorAsExec(err)
 	var ctx string
 	if stmtNum > 0 {
 		ctx = fmt.Sprintf("SQL function %q statement %d", funcName, stmtNum)

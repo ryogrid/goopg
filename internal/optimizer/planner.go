@@ -59,6 +59,7 @@ func PlanSchemaOnly(s *parser.SelectStmt, cat catalog.Catalog) (Node, error) {
 	if err := rewriteIndirectionStarTargets(s); err != nil {
 		return nil, err
 	}
+	cat = WithSchemaOnly(cat)
 	if err := analyzer.Analyze(s, cat); err != nil {
 		return nil, toPlanError(err)
 	}
@@ -347,6 +348,10 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		*parser.CreateSequenceStmt, *parser.AlterSequenceStmt,
 		*parser.CreateMatViewStmt, *parser.RefreshMatViewStmt,
 		*parser.CompatNoopStmt,
+		*parser.CreateFdwStmt, *parser.AlterFdwStmt,
+		*parser.CreateForeignServerStmt, *parser.AlterForeignServerStmt,
+		*parser.CreateUserMappingStmt, *parser.AlterUserMappingStmt, *parser.DropUserMappingStmt,
+		*parser.ImportForeignSchemaStmt,
 		*parser.CommentOnStmt,
 		*parser.CreateStatisticsStmt,
 		*parser.AlterStatisticsStmt,
@@ -5213,18 +5218,12 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			Message: fmt.Sprintf("relation %q does not exist", rv.Name),
 		}
 	}
-	// A foreign table whose FDW has NO HANDLER cannot be read. PostgreSQL
-	// refuses at PLAN time — GetFdwRoutineByServerId (foreign.c:403) is reached
-	// from the planner's create_foreignscan_path, which is why `EXPLAIN SELECT
-	// * FROM t` fails there too and not only the execution. Raising here rather
-	// than at scan Open keeps that property. M0122-0015.
-	if fdwName, noHandler := foreignTableWithoutHandler(cat, tbl); noHandler {
-		return nil, rangeBinding{}, &PlanError{
-			Pos:  rv.Pos(),
-			Code: "55000", // ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE
-			Message: fmt.Sprintf("foreign-data wrapper %q has no handler",
-				fdwName),
-		}
+	if rv.TableSample != nil && (tbl.ForeignServerName != "" || tbl.IsSequence || tbl.View != nil && !tbl.IsMatView) {
+		return nil, rangeBinding{}, &PlanError{Pos: rv.Pos(), Code: "0A000",
+			Message: "TABLESAMPLE clause can only be applied to tables and materialized views"}
+	}
+	if err := foreignLeafError(cat, tbl); err != nil {
+		return nil, rangeBinding{}, err
 	}
 	// Validate column alias count when provided: AS t(c1, c2, ...).
 	// PostgreSQL raises an error only if MORE aliases are given than there are columns.
@@ -5387,6 +5386,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// `tableoid` to the leaf through the binding.
 			if len(leaves) == 1 && columnsInSameOrder(leaves[0].Columns, tbl.Columns) && len(leaves[0].Columns) == len(tbl.Columns) {
 				leaf := leaves[0]
+				if err := foreignLeafError(cat, leaf); err != nil {
+					return nil, rangeBinding{}, err
+				}
 				alias := rv.Alias
 				if alias == "" {
 					alias = strings.ToLower(tbl.Name)
@@ -5459,6 +5461,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					// has a different column order from the root partition table,
 					// buildInheritanceRemapProject wraps the scan in a Project
 					// that reorders to the root table's logical schema.
+					if err := foreignLeafError(cat, leaf); err != nil {
+						return nil, rangeBinding{}, err
+					}
 					leafPhysSchema := tableSchemaWithSource(leaf, sourceIdx)
 					leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: memberAlias, schema: leafPhysSchema, LockParentOID: tbl.OID, TableSample: tsSpec, RTID: leafRTID,
 						EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
@@ -5524,6 +5529,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			for _, child := range allDesc {
 				// Use the child's own physical schema for the SeqScan so that
 				// physical column indices are correct for the child's row layout.
+				if err := foreignLeafError(cat, child); err != nil {
+					return nil, rangeBinding{}, err
+				}
 				childScanSchema := tableSchemaWithSource(child, sourceIdx)
 				// SkipIfVanished: this child was identified before locking it; if a
 				// concurrent DROP of the child commits while the scan waits on its
@@ -5751,45 +5759,6 @@ func containsSetOp(n Node) bool {
 // Required because SearchPathCatalog wraps InMemory for search-path resolution
 // but planner internals need the concrete type for partition/inheritance BFS.
 // M0097-0022.
-// foreignTableWithoutHandler reports the FDW name when tbl is a foreign table
-// whose foreign-data wrapper has no handler function, which upstream treats as
-// unreadable: GetFdwRoutineByServerId raises
-//
-//	ERROR:  55000: foreign-data wrapper "%s" has no handler
-//
-// (postgres/src/backend/foreign/foreign.c:403, verified against PG 18.3 —
-// SQLSTATE 55000 is ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, and the message
-// is byte-for-byte what the server emits).
-//
-// Fail-OPEN by construction: an unresolvable server or wrapper returns false,
-// so this can only refuse a relation whose wrapper is positively known to have
-// fdwhandler = 0. The server registry is keyed by (dbOid, name), so the lookup
-// passes the catalog's current database rather than defaulting to DefaultDBOid
-// — a server created in another database must not decide this one's plans.
-func foreignTableWithoutHandler(cat catalog.Catalog, tbl *catalog.Table) (string, bool) {
-	if tbl == nil || tbl.ForeignServerName == "" {
-		return "", false
-	}
-	im := inMemoryCat(cat)
-	if im == nil {
-		return "", false
-	}
-	// The server registry is keyed by the NAMESPACE dbOid, which is what
-	// CREATE SERVER registers under (operators_ddl.go: NamespaceDBOid of the
-	// connection's database). Looking up with the raw catalog DBOID misses
-	// every server in the default database, where the two differ — measured:
-	// DBOID()=5 while the registry key is DefaultDBOid.
-	srv, ok := im.LookupForeignServer(tbl.ForeignServerName, catalog.NamespaceDBOid(im.DBOID()))
-	if !ok || srv == nil {
-		return "", false
-	}
-	fdw, ok := im.LookupForeignDataWrapper(srv.FdwName, srv.DBOid)
-	if !ok || fdw == nil || fdw.HandlerOID != 0 {
-		return "", false
-	}
-	return fdw.Name, true
-}
-
 func inMemoryCat(cat catalog.Catalog) *catalog.InMemory {
 	type unwrapper interface {
 		Unwrap() catalog.Catalog
@@ -13450,6 +13419,12 @@ func rewriteMinMaxAggregates(s *parser.SelectStmt, ctx *resolveContext, cat cata
 	if im := inMemoryCat(cat); im != nil && !rv.Only && !searchOnly {
 		members = collectInheritanceDescendants(im, tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
 	}
+	// The rewrite's own scans read local storage.
+	for _, m := range append([]*catalog.Table{tbl}, members...) {
+		if m.ForeignServerName != "" {
+			return nil, false, nil
+		}
+	}
 	refname := rv.Alias
 	if refname == "" {
 		refname = strings.ToLower(tbl.Name)
@@ -15532,6 +15507,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), outerColMap)
 		tbl = base
 	}
+	if err := foreignTargetError(cat, tbl, true); err != nil {
+		return nil, err
+	}
 	// Map source-row column index -> target table column ordinal.
 	// For an INSERT … SELECT with no explicit column list, generated
 	// columns are excluded from the mapping — they are computed by the
@@ -16425,6 +16403,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), colMaps[0])
 		tbl = base
 	}
+	if err := foreignTargetError(cat, tbl, s.Target.Only); err != nil {
+		return nil, err
+	}
 	resolveScope := tbl
 	targetAlias := s.Target.Alias
 	if resolveTbl != nil {
@@ -16623,6 +16604,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), colMaps[0])
 		tbl = base
 	}
+	if err := foreignTargetError(cat, tbl, s.Target.Only); err != nil {
+		return nil, err
+	}
 	resolveScope := tbl
 	targetAlias := s.Target.Alias
 	if resolveTbl != nil {
@@ -16776,6 +16760,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	if !ok {
 		return nil, &PlanError{Pos: s.Target.Pos(), Code: "42P01",
 			Message: fmt.Sprintf("relation %q does not exist", s.Target.Name)}
+	}
+	if err := mergeTargetError(cat, tbl); err != nil {
+		return nil, err
 	}
 
 	// Plan the USING source.
@@ -18204,7 +18191,8 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "bit"}
 		case "has_database_privilege", "has_table_privilege", "has_schema_privilege",
 			"has_column_privilege", "has_any_column_privilege", "has_sequence_privilege",
-			"has_function_privilege", "has_type_privilege", "has_largeobject_privilege":
+			"has_function_privilege", "has_type_privilege", "has_largeobject_privilege",
+			"has_foreign_data_wrapper_privilege", "has_server_privilege":
 			return catalog.Type{Name: "bool"} // M0149-0001h / h1 / h1a
 		case "is_normalized":
 			return catalog.Type{Name: "bool"} // IS [NOT] NORMALIZED (varlena.c unicode_is_normalized)

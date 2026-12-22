@@ -257,7 +257,12 @@ func evalHasSchemaPrivilege(args []Datum, ctx *Context, pos int) (Datum, error) 
 	if err != nil {
 		return Datum{}, err
 	}
-	obj := aclObject{owner: im.SchemaOwnerOID(name), aclText: im.NamespaceACLText(oid, im.RoleNameForOID(im.SchemaOwnerOID(name))), letters: "UC",
+	return NewBoolDatum(aclAnyHeld(im, role, schemaACLObject(im, name, oid), want)), nil
+}
+
+// schemaACLObject is pg_namespace_aclmask's view of a schema.
+func schemaACLObject(im *catalog.InMemory, name string, oid uint32, dbOid ...uint32) aclObject {
+	owner := im.SchemaOwnerOID(name, dbOid...)
+	return aclObject{owner: owner, aclText: im.NamespaceACLText(oid, im.RoleNameForOID(owner)), letters: "UC",
 		defaultOwner: "UC", implied: map[uint32]string{roleReadAllData: "U", roleWriteAllData: "U"}}
-	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
 }

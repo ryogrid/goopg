@@ -1,0 +1,312 @@
+package executor
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage"
+)
+
+// A foreign table has no local storage. The planner and the utility commands
+// refuse what its wrapper cannot do; the checks here are the last line, at the
+// point where a relation's heap would be read or written.
+
+// requireForeignRoutine is optimizer.RequireForeignRoutine with the executor's
+// error type.
+func requireForeignRoutine(ctx *Context, tbl *catalog.Table) error {
+	if tbl == nil || tbl.ForeignServerName == "" {
+		return nil
+	}
+	return planErrorAsExec(optimizer.RequireForeignRoutine(ctxPlanCatalog(ctx), tbl))
+}
+
+func planErrorAsExec(err error) error {
+	var pe *optimizer.PlanError
+	if errors.As(err, &pe) {
+		return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Pos: pe.Pos}
+	}
+	return err
+}
+
+// refuseForeignHeap is called with every relation whose heap an operator is
+// about to scan, change or insert into.
+func refuseForeignHeap(ctx *Context, tbls ...*catalog.Table) error {
+	for _, tbl := range tbls {
+		if tbl == nil || tbl.ForeignServerName == "" {
+			continue
+		}
+		if err := requireForeignRoutine(ctx, tbl); err != nil {
+			return err
+		}
+		return &ExecError{Code: "XX000", Message: fmt.Sprintf("foreign table \"%s\" has no local storage", tbl.Name)}
+	}
+	return nil
+}
+
+// relkindNotSupportedDetail is errdetail_relkind_not_supported (pg_class.c)
+// for the relation kinds of the table registry.
+func relkindNotSupportedDetail(tbl *catalog.Table) string {
+	return map[string]string{
+		"r": "This operation is not supported for tables.",
+		"p": "This operation is not supported for partitioned tables.",
+		"m": "This operation is not supported for materialized views.",
+		"v": "This operation is not supported for views.",
+		"S": "This operation is not supported for sequences.",
+		"f": "This operation is not supported for foreign tables.",
+	}[catalog.TableRelkind(tbl)]
+}
+
+// wrongRelkind is the 42809 of a command that does not take this kind of
+// relation.
+func wrongRelkind(tbl *catalog.Table, format string) error {
+	return &ExecError{Code: "42809", Message: fmt.Sprintf(format, tbl.Name), Detail: relkindNotSupportedDetail(tbl)}
+}
+
+// relationTree is find_all_inheritors: tbl and every inheritance child and
+// partition below it.
+func relationTree(ctx *Context, tbl *catalog.Table) []*catalog.Table {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return []*catalog.Table{tbl}
+	}
+	tree := []*catalog.Table{tbl}
+	seen := map[uint32]bool{tbl.OID: true}
+	for i := 0; i < len(tree); i++ {
+		for _, child := range collectInheritanceAndPartitionChildren(im, tree[i]) {
+			if !seen[child.OID] {
+				seen[child.OID] = true
+				tree = append(tree, child)
+			}
+		}
+	}
+	return tree
+}
+
+// checkForeignTruncate is truncate_check_rel's foreign-table arm for tbl and,
+// unless only, its descendants.
+func checkForeignTruncate(ctx *Context, tbl *catalog.Table, only bool) error {
+	tree := []*catalog.Table{tbl}
+	if !only {
+		tree = relationTree(ctx, tbl)
+	}
+	for _, t := range tree {
+		if t.ForeignServerName == "" {
+			continue
+		}
+		if err := requireForeignRoutine(ctx, t); err != nil {
+			return err
+		}
+		return &ExecError{Code: "0A000", Message: fmt.Sprintf("cannot truncate foreign table \"%s\"", t.Name)}
+	}
+	return nil
+}
+
+// checkForeignTrigger holds CreateTriggerFiringOn's rules for foreign tables.
+func checkForeignTrigger(tbl *catalog.Table, timing catalog.TriggerTiming, isConstraint, transitionTables bool) error {
+	detail := ""
+	switch {
+	case tbl.ForeignServerName == "":
+		return nil
+	case timing == catalog.TriggerInsteadOf:
+		detail = "Foreign tables cannot have INSTEAD OF triggers."
+	case isConstraint:
+		detail = "Foreign tables cannot have constraint triggers."
+	case transitionTables:
+		detail = "Triggers on foreign tables cannot have transition tables."
+	default:
+		return nil
+	}
+	return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is a foreign table", tbl.Name), Detail: detail}
+}
+
+// foreignPartitionIndexError refuses a foreign partition of a partitioned
+// table that has a unique index (DefineRelation, AttachPartitionEnsureIndexes).
+func (o *ddlOp) foreignPartitionIndexError(parent *catalog.Table, attached string) error {
+	for _, idx := range o.ctx.Catalog.IndexesOnTable(parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		if !idx.Unique && !idx.Primary {
+			continue
+		}
+		if attached != "" {
+			return &ExecError{Code: "42809",
+				Message: fmt.Sprintf("cannot attach foreign table \"%s\" as partition of partitioned table \"%s\"", attached, parent.Name),
+				Detail:  fmt.Sprintf("Partitioned table \"%s\" contains unique indexes.", parent.Name)}
+		}
+		return &ExecError{Code: "42809",
+			Message: fmt.Sprintf("cannot create foreign partition of partitioned table \"%s\"", parent.Name),
+			Detail:  fmt.Sprintf("Table \"%s\" contains indexes that are unique.", parent.Name)}
+	}
+	return nil
+}
+
+// foreignAllowedAlterAction says which ALTER TABLE subcommands list
+// ATT_FOREIGN_TABLE in ATPrepCmd.
+func foreignAllowedAlterAction(kind parser.AlterTableActionKind) bool {
+	switch kind {
+	case parser.AlterTableSetCompression,
+		parser.AlterTableSetReloptions,
+		parser.AlterTableResetReloptions,
+		parser.AlterTableAttachPartition,
+		parser.AlterTableDetachPartition,
+		parser.AlterTableReplicaIdentity,
+		parser.AlterTableClusterOn,
+		parser.AlterTableSetWithoutCluster,
+		parser.AlterTableEnableRowSecurity,
+		parser.AlterTableDisableRowSecurity,
+		parser.AlterTableForceRowSecurity,
+		parser.AlterTableNoForceRowSecurity,
+		parser.AlterTableEnableDisableRule,
+		parser.AlterTableAlterConstraint,
+		parser.AlterTableSetTablespace,
+		parser.AlterTableSetAccessMethod,
+		parser.AlterTableAddOf,
+		parser.AlterTableDropOf:
+		return false
+	}
+	return true
+}
+
+// foreignTableConstraint refuses the index-backed and referential constraints
+// (transformTableConstraint's cxt->isforeign checks).
+func foreignTableConstraint(kind string, pos int) error {
+	return &ExecError{Code: "0A000", Pos: pos, Message: kind + " constraints are not supported on foreign tables"}
+}
+
+// heapBlocks is the number of pages an ALTER TABLE has to scan or rewrite:
+// none for a foreign table (ATRewriteTables skips relations without storage).
+func (o *ddlOp) heapBlocks(tbl *catalog.Table) (storage.BlockNumber, error) {
+	if tbl.ForeignServerName != "" {
+		return 0, nil
+	}
+	return o.ctx.Pool.NBlocks(o.ctx.Catalog.RelFileNode(tbl))
+}
+
+// checkForeignReferenced refuses a FOREIGN KEY that references a foreign table
+// or a partitioned table with a foreign partition (addFkConstraint).
+func checkForeignReferenced(ctx *Context, ref parser.ObjectName) error {
+	tbl, ok := lookupTableOnSearchPath(ctx, ref, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if !ok {
+		return nil // the caller reports the missing relation
+	}
+	refs := []*catalog.Table{tbl}
+	if tbl.PartitionMethod != "" {
+		refs = relationTree(ctx, tbl)
+	}
+	for _, t := range refs {
+		if t.ForeignServerName != "" {
+			return &ExecError{Code: "42809", Message: fmt.Sprintf("referenced relation \"%s\" is not a table", t.Name)}
+		}
+	}
+	return nil
+}
+
+// checkForeignTableConstraints refuses in CREATE FOREIGN TABLE the constraints
+// a foreign table cannot have.
+func checkForeignTableConstraints(s *parser.CreateTableStmt) error {
+	for _, c := range s.Columns {
+		switch {
+		case c.Primary:
+			return foreignTableConstraint("primary key", c.KeyConstraintPos)
+		case c.Unique:
+			return foreignTableConstraint("unique", c.KeyConstraintPos)
+		case c.RefTable.Name != "":
+			return foreignTableConstraint("foreign key", c.KeyConstraintPos)
+		}
+	}
+	switch poc := s.PartitionOf; {
+	case poc != nil && len(poc.UniqueColumns) > 0:
+		return foreignTableConstraint("unique", 0)
+	case len(s.PrimaryKey) > 0:
+		return foreignTableConstraint("primary key", 0)
+	case len(s.TableUniques) > 0:
+		return foreignTableConstraint("unique", 0)
+	case len(s.TableExclusions) > 0:
+		return foreignTableConstraint("exclusion", 0)
+	case len(s.TableForeignKeys) > 0:
+		return foreignTableConstraint("foreign key", 0)
+	}
+	for _, nc := range s.NamedConstraints {
+		switch {
+		case nc.IsPrimary:
+			return foreignTableConstraint("primary key", 0)
+		case nc.IsExclusion:
+			return foreignTableConstraint("exclusion", 0)
+		default:
+			return foreignTableConstraint("unique", 0)
+		}
+	}
+	return nil
+}
+
+// checkForeignTableDef is the part of CREATE FOREIGN TABLE that goopg does
+// before the relation exists: constraints, column options, and the checks of
+// CreateForeignTable.
+func (o *ddlOp) checkForeignTableDef(s *parser.CreateTableStmt) error {
+	if err := checkForeignTableConstraints(s); err != nil {
+		return err
+	}
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	srv, err := d.server(s.ForeignServer)
+	if err != nil {
+		return err
+	}
+	fdw, err := serverWrapper(d.im, srv)
+	if err != nil {
+		return err
+	}
+	for _, c := range s.Columns {
+		if len(c.FDWOptions) > 0 {
+			if _, err := transformGenericOptions(o.ctx, fdwOptionsCatalogAttribute, nil, c.FDWOptions, fdw.ValidatorOID); err != nil {
+				return err
+			}
+		}
+	}
+	if err := d.checkServerUsage(d.role, srv); err != nil {
+		return err
+	}
+	_, err = transformGenericOptions(o.ctx, fdwOptionsCatalogForeignTbl, nil, s.ForeignOptions, fdw.ValidatorOID)
+	return err
+}
+
+// alterForeignOptions is transformGenericOptions for the options of a foreign
+// table or one of its columns.
+func (o *ddlOp) alterForeignOptions(tbl *catalog.Table, catalogOID uint32, old []string, changes []parser.FDWOptionChange) ([]string, error) {
+	d, err := o.foreignDDL()
+	if err != nil {
+		return nil, err
+	}
+	srv, err := d.server(tbl.ForeignServerName)
+	if err != nil {
+		return nil, err
+	}
+	fdw, err := serverWrapper(d.im, srv)
+	if err != nil {
+		return nil, err
+	}
+	return transformGenericOptions(o.ctx, catalogOID, old, changes, fdw.ValidatorOID)
+}
+
+// checkForeignAnalyze refuses ANALYZE of a foreign table, or of a table with a
+// foreign child (acquire_inherited_sample_rows), whose wrapper has no routine.
+func checkForeignAnalyze(ctx *Context, tbl *catalog.Table) error {
+	for _, t := range relationTree(ctx, tbl) {
+		if err := requireForeignRoutine(ctx, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkMaintainsTable is the relkind check of RangeVarCallbackMaintainsTable.
+func checkMaintainsTable(tbl *catalog.Table) error {
+	switch catalog.TableRelkind(tbl) {
+	case "r", "m", "p":
+		return nil
+	}
+	return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a table or materialized view", tbl.Name)}
+}

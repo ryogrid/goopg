@@ -684,6 +684,9 @@ func (o *bitmapHeapScanOp) openPrep(ctx *Context) error {
 	}
 	o.ctx = ctx
 	o.tbl = o.plan.Table
+	if err := refuseForeignHeap(ctx, o.tbl); err != nil {
+		return err
+	}
 	o.rel = ctx.Catalog.RelFileNode(o.plan.Table)
 
 	// Resolve columns for decode.

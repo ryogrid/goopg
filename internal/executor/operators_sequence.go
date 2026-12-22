@@ -785,24 +785,7 @@ func seqWrongRelkindError(ctx *Context, name string, dbOid uint32) *ExecError {
 	return &ExecError{
 		Code:    "42809",
 		Message: fmt.Sprintf("cannot open relation %q", name),
-		Detail:  seqRelkindNotSupportedDetail(tbl),
-	}
-}
-
-// seqRelkindNotSupportedDetail mirrors errdetail_relkind_not_supported
-// (postgres/src/backend/catalog/pg_class.c:24-52) for the relkinds
-// resolveSeqCatalogTable can actually return (ordinary/partitioned tables,
-// views, materialized views — sequences are excluded by the caller).
-func seqRelkindNotSupportedDetail(tbl *catalog.Table) string {
-	switch relkindByteForTable(tbl) {
-	case 'p':
-		return "This operation is not supported for partitioned tables."
-	case 'm':
-		return "This operation is not supported for materialized views."
-	case 'v':
-		return "This operation is not supported for views."
-	default:
-		return "This operation is not supported for tables."
+		Detail:  relkindNotSupportedDetail(tbl),
 	}
 }
 

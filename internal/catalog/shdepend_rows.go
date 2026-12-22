@@ -20,7 +20,8 @@ import (
 //
 // Covered: 'o' rows for relations (classid pg_class 1259) and schemas
 // (pg_namespace 2615) whose owner is not pinned, and 'r' rows for every
-// non-PUBLIC, non-pinned role of a policy (pg_policy 3256). The rows carry
+// non-PUBLIC, non-pinned role of a policy (pg_policy 3256), and the 'o' and 'a'
+// rows of foreign-data wrappers, servers and user mappings. The rows carry
 // dbid = the database's oid. Other dependent classes (types, functions, ACL
 // 'a' entries, shared objects with dbid 0) are not rendered yet — see the
 // deferral ledger row for M0095-0004m3.
@@ -53,6 +54,7 @@ func (c *InMemory) PGShdependRows() [][]string {
 		refObjID       uint32
 		depType        string
 	}
+	foreign := c.foreignShDepsLocked()
 	var out [][]string
 	for _, db := range dbs {
 		n := c.namespaces[db]
@@ -91,6 +93,11 @@ func (c *InMemory) PGShdependRows() [][]string {
 			}
 			if ok {
 				addRole(shdepClassPgNamespace, oid, owner, "o")
+			}
+		}
+		for _, d := range foreign {
+			if d.db == db {
+				addRole(d.class, d.obj, d.role, d.depType)
 			}
 		}
 		sort.Slice(deps, func(i, j int) bool {
