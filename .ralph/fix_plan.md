@@ -19534,6 +19534,11 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
   - Resume: re\-write the rowtype rows in the rename / set\-schema / owner
     paths \(deleteRelationRowtypeFromCatalogHeap \+ the two builders\); the
     planner's whole\-row Var type.
+  - Progress 2026\-12\-23 \(slice 1\):
+    - Re\-probed vs PG 18\.3: RENAME / SET SCHEMA / OWNER already move the rowtype and `_name` rows \(fixed earlier\); nothing to do there\.
+    - Landed: pg\_typeof of a whole\-row reference is the relation's rowtype — RowExpr\.RowTypeOID from table / `rel\.\*` / view bindings, folded to the type OID \(also after GROUP BY\); `record` maps to RECORDOID\. Probe identical to PG for table, `t\.\*`, view, derived table, CTE, join, GROUP BY, on\- and off\-path schema\. Design: docs/design/0100\-0149/m0149\-0001h1a36\-whole\-row\-rowtype\.md\. Test: TestWholeRowPgTypeofIsTheRelationRowtype\.
+    - Movement: none on regress \(11 cases against a HEAD build, all unchanged\)\.
+    - Still open here: \(a\) makeArrayTypeName's collision rule — `CREATE TABLE \_attmp3 \(…\); CREATE TABLE attmp3 \(…\)` gives two `\_attmp3` rows in one namespace \(PG: `\_attmp3\_1`\), plus moveArrayTypeName for the reverse order; all user type kinds derive `"\_" \+ name` on the fly \(pg18\_user\_catalog\_rows\.go\), so the array name must be stored and persisted; \(b\) TOAST relation and rule OIDs from the shared counter\.
 - [x] **M0149-0001h1a37 — WRONG TYPE: schema\-qualified `pg_catalog."char"` resolves to character\(1\), not the one\-byte `"char"`** \(filed 2026-11-18 by M0149-0001h1a35; S2\)
   Kind: impl
   Parent: M0149-0001h1a
@@ -21471,6 +21476,12 @@ completion path.
   Origin: M0095\-0005h
   - Proof: `pg_basebackup \-\-compress server\-lz4` / `server\-zstd` fail "invalid compression specification: this build does not support compression with LZ4 / ZSTD", as on the PG 18\.3 oracle build \(no lz4 / zstd\); a PG built with them writes `\.tar\.lz4` / `\.tar\.zst` archives \(basebackup\_lz4\.c, basebackup\_zstd\.c\), and 008 / 009 / 010 then run their lz4 / zstd cases\.
   - Scope: internal/backup/basebackup\_target\.go parseCompressSpecification \(level ranges, zstd workers / long\) and a compressor stage in baseBackupStreamer\.beginArchive; needs an lz4 / zstd codec and an oracle build with them to compare against\.
+- [ ] **M0150-0119 — pg\_typeof inside a polymorphic SQL function reports text, not the actual argument type** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a36
+  - Proof: regress polymorphism's `pg\_typeof\(x\)` over `anyarray` / `anycompatiblearray` / `anyelement` / `anycompatible` arguments prints `text` where PG 18\.3 prints the resolved type \(`integer\[\]`, `numeric\[\]`, …\); the planner folds pg\_typeof from the declared pseudo\-type name, which pgTypeofOIDForName maps to text\.
+  - Scope: resolve polymorphic parameters to the call's actual argument types before folding pg\_typeof \(PG: the function body is planned with the resolved types, get\_call\_expr\_argtype / sql\_fn\_parser\_setup\), internal/optimizer foldPgTypeof and the SQL\-function body planning\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

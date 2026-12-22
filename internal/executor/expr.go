@@ -18344,6 +18344,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			// Folded with a set-returning argument kept for its row count
 			// (foldPgTypeof); only the type name is read.
+			if ic, ok := x.Args[0].(*optimizer.IntegerConst); ok {
+				return NewIntDatum(ic.Value), nil // a relation rowtype's OID
+			}
 			if sc, ok := x.Args[0].(*optimizer.StringConst); ok {
 				var cat catalog.Catalog
 				if ctx != nil {
@@ -18372,6 +18375,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// evaluating. M0097-0035.
 			if sc, ok := x.Args[0].(*optimizer.StringConst); ok {
 				return NewIntDatum(int64(pgTypeofOIDForName(cat, sc.Value))), nil
+			}
+			// foldPgTypeof of a whole-row reference: the relation rowtype's
+			// OID. M0149-0001h1a36.
+			if ic, ok := x.Args[0].(*optimizer.IntegerConst); ok {
+				return NewIntDatum(ic.Value), nil
 			}
 			// Runtime path: evaluate arg and map Datum kind to PG type name.
 			// KindString must map to "text" here (NOT the string value).
@@ -21515,6 +21523,14 @@ func pgTypeofOIDForName(cat catalog.Catalog, name string) uint32 {
 	}
 	if oid := catalog.TypeNameToOID(name); oid != catalog.OIDText || strings.EqualFold(name, "text") {
 		return oid
+	}
+	// `record` is what pg_typeof(ROW(…)) reports (RECORDOID); TypeNameToOID
+	// does not map it. Polymorphic pseudo-types are not resolved here: PG
+	// reports the actual argument type there (M0150-0119). M0149-0001h1a36.
+	if strings.EqualFold(name, "record") {
+		if oid, ok := catalog.BuiltinTypeOIDByFormatName("record"); ok {
+			return oid
+		}
 	}
 	// TypeNameToOID falls back to OIDText for any name it doesn't
 	// recognize (the check above already handled genuine "text"), most

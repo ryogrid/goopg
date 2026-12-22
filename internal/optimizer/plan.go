@@ -803,6 +803,11 @@ type RowExpr struct {
 	// a separate expression, so rewriters that remap the elements keep it
 	// valid by copying the field.
 	NotNullElem int
+	// RowTypeOID is the relation's composite rowtype (pg_class.reltype) when
+	// the row is a whole-row reference to a relation — PG's whole-row Var
+	// has vartype reltype, so pg_typeof(t) is the relation's type, not
+	// record. 0 for a row constructor. M0149-0001h1a36.
+	RowTypeOID uint32
 }
 
 func (e *RowExpr) Pos() int { return e.pos }

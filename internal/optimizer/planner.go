@@ -5572,6 +5572,13 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				Message: fmt.Sprintf("view %q has %d columns but its body produces %d", tbl.QualifiedName(), len(tbl.Columns), n),
 			}
 		}
+		// The view keeps its own rowtype: a whole-row reference to it is
+		// of type reltype, not record (M0149-0001h1a36).
+		if vb.table != nil && tbl.RowTypeOID != 0 {
+			vt := *vb.table
+			vt.RowTypeOID = tbl.RowTypeOID
+			vb.table = &vt
+		}
 		return node, vb, nil
 	}
 	if tbl.Virtual {
@@ -7122,6 +7129,11 @@ func nestedSRFArityOK(fc *FuncCall) bool {
 // executor does not read; buildSelectSrfProjectSet finds the call there.
 func foldPgTypeof(pos int, arg Expr) *FuncCall {
 	args := []Expr{&StringConst{Value: pgTypeofDisplayName(exprType(arg))}}
+	// A whole-row reference to a relation is of the relation's rowtype: the
+	// argument carries the type OID itself (M0149-0001h1a36).
+	if row, ok := arg.(*RowExpr); ok && row.RowTypeOID != 0 {
+		args[0] = &IntegerConst{pos: pos, Value: int64(row.RowTypeOID)}
+	}
 	if findFirstNestedSRF(arg) != nil {
 		args = append(args, arg)
 	}
@@ -11663,6 +11675,16 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			arg, err := resolveExprAfterAggregate(x.Args[0], agg)
 			if err != nil {
 				return nil, err
+			}
+			// A grouped whole-row reference keeps the relation's rowtype:
+			// only the type is read, so take it from the pre-aggregation
+			// resolution (M0149-0001h1a36).
+			if _, isCol := x.Args[0].(*parser.ColumnRef); isCol && agg.input != nil {
+				if pre, perr := resolveExpr(x.Args[0], agg.input); perr == nil {
+					if row, ok := pre.(*RowExpr); ok && row.RowTypeOID != 0 {
+						return foldPgTypeof(x.Pos(), pre), nil
+					}
+				}
 			}
 			return foldPgTypeof(x.Pos(), arg), nil
 		}
@@ -17565,7 +17587,22 @@ func expandQualifiedStarToRowExpr(star *parser.StarExpr, ctx *resolveContext) (*
 	for i, sc := range colSchema {
 		types[i] = sc.Type
 	}
-	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types}, nil
+	// `rel.*` naming one relation is a whole-row Var of its rowtype, like a
+	// bare `rel` (M0149-0001h1a36).
+	var rowType uint32
+	if star.Table != "" || star.Schema != "" {
+		for _, b := range ctx.bindings {
+			if b.notReferenceable || b.pulledHidden || !bindingMatchesRelation(b, star.Table, star.Schema) {
+				continue
+			}
+			if rowType != 0 || b.table == nil {
+				rowType = 0
+				break
+			}
+			rowType = b.table.RowTypeOID
+		}
+	}
+	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types, RowTypeOID: rowType}, nil
 }
 
 func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schema, error) {
@@ -21298,7 +21335,7 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 				notNull = i + 1
 			}
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull}, true, nil
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull, RowTypeOID: b.table.RowTypeOID}, true, nil
 	}
 	// M0146-0028: whole-row reference to a pulled-up derived table.
 	if r := pulledDerivedAliasMatches(ctx, x.Column, ""); r != nil {
