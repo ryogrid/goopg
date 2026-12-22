@@ -38,9 +38,14 @@ type copyInState struct {
 	fromExec *executor.CopyFromExecutor
 	lineBuf  []byte
 	own      *ownXact // the COPY's transaction; not open inside a block
+	// stmtDone ends the statement's context, before the commit.
+	stmtDone func()
 	// onDone saves the COPY's session state (sequence currval/lastval) back
 	// to the connection once the CopyIn stream ends, however it ends.
 	onDone func()
+	// endQuery ends the message's context. A cancel request reaches the COPY
+	// through it until then.
+	endQuery func()
 	// onSuccess, when set, runs when the COPY succeeds, before its
 	// ReadyForQuery (log_statement_stats).
 	onSuccess func()
@@ -262,8 +267,10 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		sess.BeginImplicitTransaction(false)
 	}
 	streaming := false
+	stmtDone := func() {}
 	defer func() {
 		if !streaming {
+			stmtDone()
 			own.abort() // unless it has ended
 		}
 	}()
@@ -273,7 +280,12 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	}
 	ectx := executor.NewContext()
 	own.ectx = ectx
-	ectx.Ctx = ctx
+	stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
+	ectx.Ctx = stmtCtx
+	stmtDone = func() {
+		stmtCancel()
+		ectx.Ctx = commitCtx
+	}
 	// COPY FROM is refused on a standby (checkCopyFromReadOnly). M0149-0009a.
 	if s.cfg.IsStandby != nil {
 		ectx.IsStandby = s.cfg.IsStandby()
@@ -345,31 +357,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	// Deliver NOTICEs as they are raised (a COPY FROM's trigger RAISE
 	// NOTICE included), as dispatch wires every other statement's context;
 	// otherwise they sat in ectx.Notices and were never sent (M0146-0055).
-	ectx.NoticeFlush = func(msg string) {
-		_ = w.WriteNoticeResponse([]libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "NOTICE"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
-			{Code: libpq.FieldSQLState, Value: "00000"},
-			{Code: libpq.FieldMessage, Value: msg},
-		})
-		_ = w.Flush()
-	}
-	ectx.NoticeFieldsFlush = func(code, msg, detail, hint string) {
-		fields := []libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "NOTICE"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
-			{Code: libpq.FieldSQLState, Value: code},
-			{Code: libpq.FieldMessage, Value: msg},
-		}
-		if detail != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: detail})
-		}
-		if hint != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: hint})
-		}
-		_ = w.WriteNoticeResponse(fields)
-		_ = w.Flush()
-	}
+	wireNotices(ectx, w)
 	defer func() {
 		if !streaming {
 			saveSeqState()
@@ -417,6 +405,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		if err := own.endStatement(); err != nil {
 			return fail(err)
 		}
+		stmtDone()
 		if err := own.commit(); err != nil {
 			return fail(err)
 		}
@@ -470,7 +459,8 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			extended: e != nil,
 			fromExec: from,
 			own:      own,
-			onDone:   saveSeqState,
+			stmtDone: stmtDone,
+			onDone:   func() { stmtDone(); saveSeqState() },
 		}, nil
 	}
 	return nil, s.copyQueryError(w, e, errcodes.FeatureNotSupported, "unknown COPY direction")
@@ -695,13 +685,8 @@ func (s *Server) runCopyToStream(w *libpq.FrameWriter, ctx *executor.Context, pl
 		return count, false, err
 	}
 	// Flush NOTICEs accumulated by DML operators (e.g. trigger RAISE NOTICE). M0097-0140.
-	for _, msg := range ctx.TakeNotices() {
-		_ = w.WriteNoticeResponse([]libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "NOTICE"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
-			{Code: libpq.FieldSQLState, Value: "00000"},
-			{Code: libpq.FieldMessage, Value: msg},
-		})
+	for _, fields := range executorNoticeFrames(ctx) {
+		_ = w.WriteNoticeResponse(fields)
 	}
 	return count, false, nil
 }
@@ -814,6 +799,7 @@ func (st *copyInState) complete(w *libpq.FrameWriter, rows int64) error {
 		if err := st.own.endStatement(); err != nil {
 			return st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
+		st.stmtDone()
 		if err := st.own.commit(); err != nil {
 			return st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}

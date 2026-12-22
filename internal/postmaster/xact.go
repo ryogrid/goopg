@@ -1,9 +1,13 @@
 package postmaster
 
 import (
+	"context"
+	"time"
+
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/storage/lmgr/lockwait"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -153,6 +157,11 @@ func (x *ownXact) abort() {
 	}
 	x.connTx.dropPortals()
 	if x.ectx != nil {
+		// The cleanup runs even when a cancel or timeout is why we are here.
+		if ctx := x.ectx.Ctx; ctx != nil {
+			x.ectx.Ctx = context.WithoutCancel(ctx)
+			defer func() { x.ectx.Ctx = ctx }()
+		}
 		// What the failed statements had done outside their heap rows, such as
 		// the in-memory registration of a relation created earlier in the same
 		// message, is put back while the XID is still live.
@@ -275,6 +284,30 @@ func (c *connTxState) abortCurrentLevel(mgr *transam.Manager) {
 	c.Fail()
 	c.ReleasePinnedSnapshotOnFail(mgr)
 	c.XactCallbacks.AbortCurrent(level)
+}
+
+// statementContext returns the context a statement runs under, which ends with
+// ctx or after statement_timeout, and the one of the commit that follows it, to
+// which statement_timeout does not apply (finish_xact_command). Both carry
+// lock_timeout for the lock waits.
+func statementContext(ctx context.Context, sess *misc.SessionRegistry) (stmt, commit context.Context, cancel context.CancelFunc) {
+	if ms := sessionLockTimeout(sess); ms > 0 {
+		ctx = lockwait.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+	}
+	if ms := sessionStatementTimeout(sess); ms > 0 {
+		stmt, cancel = context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+		return stmt, ctx, cancel
+	}
+	return ctx, ctx, func() {}
+}
+
+// wireNotices has the notices and warnings of ectx's statement sent to the
+// client as they are raised.
+func wireNotices(ectx *executor.Context, w *libpq.FrameWriter) {
+	ectx.SendNotice = func(severity, code, msg, detail, hint, where string) {
+		_ = w.WriteNoticeResponse(noticeFields(severity, code, msg, detail, hint, where))
+		_ = w.Flush()
+	}
 }
 
 // noticeFields builds a NoticeResponse; empty optional fields are left out.

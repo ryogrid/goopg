@@ -376,7 +376,7 @@ func (o *gatherMergeOp) runWorker(idx int, wctx *Context) error {
 
 	for {
 		if err := wctx.Ctx.Err(); err != nil {
-			return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return statementCanceled(err)
 		}
 		slot, err := child.Next()
 		if err == EOF {

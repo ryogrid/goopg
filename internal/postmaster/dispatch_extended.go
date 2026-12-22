@@ -27,7 +27,7 @@ import (
 // are rejected at Bind time); we feed them through to
 // executor.Context.Params and let the executor's expression
 // evaluator coerce inside ParamRef.
-func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc.SessionRegistry, query string, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
+func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
 	// DROP DATABASE has real parser grammar (a generic no-op DDL absorption,
 	// DropCompatStmt) that would otherwise shadow tryHandleDatabaseDDL's real
 	// catalog-backed DROP entirely — see dispatchSimpleQueryViaExecutor's
@@ -52,17 +52,16 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// identical key.
 	cacheFP := sessionPlannerFingerprint(sess)
 	var node optimizer.Node
-	cacheHit := false
+	var stmt parser.Stmt // nil on a cache hit
 	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
 	// A cache hit is always a planned query or DML. M0095-0004i12.
 	takesSnapshot := true
 	if s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
 		if cached, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
 			node = cached
-			cacheHit = true
 		}
 	}
-	if !cacheHit {
+	if node == nil {
 		stmts, err := parser.Parse(query)
 		if err != nil {
 			// CREATE/DROP/ALTER DATABASE and CREATE/DROP/ALTER ROLE are not
@@ -104,7 +103,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 		if len(stmts) > 1 {
 			return nil, &extendedQueryError{Code: errcodes.SyntaxError, Message: "extended query may contain only one statement"}
 		}
-		stmt := stmts[0]
+		stmt = stmts[0]
 		takesSnapshot = stmtRequiresSnapshot(stmt)
 		// LISTEN / NOTIFY / UNLISTEN are handled at the server layer (the planner
 		// has no node for them). The simple path intercepts them before planning
@@ -120,18 +119,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 			}
 			return &extendedQueryResult{CommandTag: tag}, nil
 		}
-		// DISCARD ALL's session-layer half, as on the simple path (dispatch.go).
-		if ds, ok := stmt.(*parser.DiscardStmt); ok && ds.Mode == "ALL" {
-			s.discardAllSessionState(connTx, nil)
-		}
-		var perr error
-		node, perr = optimizer.PlanWithSettings(stmt, withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), sessionPlannerSettings(sess))
-		if perr != nil {
-			return nil, newPlannerExtendedQueryError(perr)
-		}
-		if s.pc != nil && planCacheIsCacheable(node) {
-			s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node)
-		}
 	} else {
 		// Cache hit: the query was already parsed and planned once (it could not
 		// be in the cache otherwise). Log the statement exactly as the miss path
@@ -141,34 +128,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 		defer s.logDuration(stmtStart, wasLogged, "extended", query, sess, connTx)
 	}
 
-	// M0132-S2: BEGIN/COMMIT/ROLLBACK are no longer answered with a bare
-	// command tag. They drive the SAME state machine the simple path drives
-	// (applyTransactionVerb, txn_verb.go) — but only once the executor context
-	// below exists, because the machine needs ctx.Tx, ctx.Session, the
-	// Begin/EndLocalTransaction hooks and the pending type-DDL queues.
-	txNode, isTxVerb := node.(*optimizer.Transaction)
-
-	if !isTxVerb {
-		// P6: wrap AFTER the plan-cache read/write above, so the cache holds the
-		// SERIAL plan and the Gather is chosen per statement from this session's
-		// GUCs. See applyParallelPostPass in dispatch.go for why the placement
-		// matters.
-		//
-		// Note this path reads the GUCs from `sess` directly rather than from an
-		// executor context: on the extended protocol, planning happens ~40 lines
-		// before ectx exists.
-		node = optimizer.MaybeAddGather(node, optimizer.ParallelSettings{
-			MaxWorkersPerGather: sessionMaxParallelWorkersPerGather(sess),
-			MinTableScanBlocks:  sessionMinParallelTableScanSize(sess),
-			LeaderParticipates:  sessionParallelLeaderParticipation(sess),
-			DebugParallelQuery:  sessionDebugParallelQuery(sess),
-			// The size lookup needs only the pool and catalog, both available on
-			// the server here — unlike ectx, which does not exist yet on this path.
-			BlocksForTable: parallelBlocksForTableFrom(s.cfg.Pool, s.cfg.Catalog),
-			BlocksForIndex: parallelBlocksForIndexFrom(s.cfg.Catalog),
-		})
-	}
-
+	// The transaction starts before planning, which may already need it (an FDW
+	// can ask the remote server for estimates).
+	//
 	// M0132-S3: an Execute that arrives inside an explicit block joins the
 	// block's transaction (connTx.Tx(), the accessor — it returns the session's
 	// current transaction once an XID has been materialised, M0100-0002, so a
@@ -208,6 +170,51 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 		}
 		sess.EndImplicitTransaction(true)
 	}()
+	stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
+	defer stmtCancel()
+	if stmt != nil {
+		// DISCARD ALL's session-layer half, as on the simple path (dispatch.go).
+		if ds, ok := stmt.(*parser.DiscardStmt); ok && ds.Mode == "ALL" {
+			s.discardAllSessionState(connTx, nil)
+		}
+		var perr error
+		node, perr = optimizer.PlanWithSettings(stmt, withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), sessionPlannerSettings(sess))
+		if perr != nil {
+			return nil, newPlannerExtendedQueryError(perr)
+		}
+		if s.pc != nil && planCacheIsCacheable(node) {
+			s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node)
+		}
+	}
+
+	// M0132-S2: BEGIN/COMMIT/ROLLBACK are no longer answered with a bare
+	// command tag. They drive the SAME state machine the simple path drives
+	// (applyTransactionVerb, txn_verb.go) — but only once the executor context
+	// below exists, because the machine needs ctx.Tx, ctx.Session, the
+	// Begin/EndLocalTransaction hooks and the pending type-DDL queues.
+	txNode, isTxVerb := node.(*optimizer.Transaction)
+
+	if !isTxVerb {
+		// P6: wrap AFTER the plan-cache read/write above, so the cache holds the
+		// SERIAL plan and the Gather is chosen per statement from this session's
+		// GUCs. See applyParallelPostPass in dispatch.go for why the placement
+		// matters.
+		//
+		// Note this path reads the GUCs from `sess` directly rather than from an
+		// executor context: on the extended protocol, planning happens ~40 lines
+		// before ectx exists.
+		node = optimizer.MaybeAddGather(node, optimizer.ParallelSettings{
+			MaxWorkersPerGather: sessionMaxParallelWorkersPerGather(sess),
+			MinTableScanBlocks:  sessionMinParallelTableScanSize(sess),
+			LeaderParticipates:  sessionParallelLeaderParticipation(sess),
+			DebugParallelQuery:  sessionDebugParallelQuery(sess),
+			// The size lookup needs only the pool and catalog, both available on
+			// the server here — unlike ectx, which does not exist yet on this path.
+			BlocksForTable: parallelBlocksForTableFrom(s.cfg.Pool, s.cfg.Catalog),
+			BlocksForIndex: parallelBlocksForIndexFrom(s.cfg.Catalog),
+		})
+	}
+
 	// An RR/SSI transaction pins its snapshot at its first snapshot-taking
 	// statement, not at BEGIN (see dispatch.go). M0095-0004i12.
 	snap, err := s.statementSnapshot(own.tx, takesSnapshot)
@@ -234,7 +241,15 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// per-statement spill-file release (dispatch.go). Extended Execute is
 	// one statement, so the dispatch scope IS the statement scope here.
 	defer ectx.ReleaseSpillFiles()
-	ectx.Ctx = ctx
+	ectx.Ctx = stmtCtx
+	wireNotices(ectx, w)
+	// What the operators queued goes out before the ErrorResponse too.
+	sendQueued := func() {
+		for _, fields := range executorNoticeFrames(ectx) {
+			_ = w.WriteNoticeResponse(fields)
+		}
+	}
+	defer sendQueued()
 	ectx.Pool = s.cfg.Pool
 	ectx.Catalog = s.cfg.Catalog
 	s.wireExtensionRows(ectx, dbName) // per-database pg_extension (M0110-0003 gap #7c)
@@ -459,6 +474,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// DROP TABLE / DROP FUNCTION appliers, enum-DDL undo, the NOTIFY publish)
 	// rather than a hand-written re-derivation of it.
 	if isTxVerb {
+		ectx.Ctx = commitCtx
 		// own.open means the same thing it does on the simple path: "this
 		// dispatch still owns the transaction". applyTransactionVerb clears it
 		// when BEGIN promotes the transaction into the block, which is exactly
@@ -569,7 +585,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	if err := endAfterTriggers(true); err != nil {
 		return nil, newExtendedQueryError(err)
 	}
-	res.NoticeFrames = executorNoticeFrames(ectx)
+	sendQueued()
 	// End-of-statement drain for DEFERRABLE (but not currently deferred-to-
 	// COMMIT) UNIQUE/PK checks queued by this Execute, mirroring the
 	// simple-query dispatcher's identical hook (dispatch.go). Extended Execute
@@ -587,6 +603,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// M0132-S3: only an Execute that began its own transaction commits one.
 	// In a block the work stays uncommitted until the client's COMMIT, and the
 	// transaction-scoped advisory locks stay held for the block.
+	stmtCancel()
+	ectx.Ctx = commitCtx
 	if err := own.commit(); err != nil {
 		return nil, newExtendedQueryError(err)
 	}

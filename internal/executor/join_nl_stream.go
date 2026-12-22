@@ -373,7 +373,7 @@ func (m *nlJoinStream) next() (Row, joinRowCTID, error) {
 		m.steps++
 		if m.steps&0xFF == 1 && m.o.ctx != nil && m.o.ctx.Ctx != nil {
 			if err := m.o.ctx.Ctx.Err(); err != nil {
-				return nil, joinRowCTID{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, joinRowCTID{}, statementCanceled(err)
 			}
 		}
 		var (
@@ -588,7 +588,7 @@ func (m *nlJoinStream) drainInner() error {
 		m.steps++
 		if m.steps&0xFFF == 1 && m.o.ctx != nil && m.o.ctx.Ctx != nil {
 			if err := m.o.ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 	}

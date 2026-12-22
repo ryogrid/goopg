@@ -4267,15 +4267,17 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 		return nil
 	}
 	if level == "warning" {
-		if code != "" || hint != "" {
-			c := code
-			if c == "" {
-				c = "01000"
-			}
-			ctx.AddWarningWithHint(c, msg, hint)
-		} else {
-			ctx.AddWarning(msg)
+		if code == "" {
+			code = "01000"
 		}
+		ctx.AddWarningFields(code, msg, detail, hint, "")
+		return nil
+	}
+	if severity := map[string]string{"info": "INFO", "log": "LOG", "debug": "DEBUG1"}[level]; severity != "" && ctx.SendNotice != nil {
+		if code == "" {
+			code = "00000"
+		}
+		ctx.SendNotice(severity, code, msg, detail, hint, "")
 		return nil
 	}
 	ctx.AddNoticeFields(code, msg, detail, hint)

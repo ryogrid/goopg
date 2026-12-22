@@ -638,18 +638,11 @@ type Context struct {
 	// plain continuation lines in its output. M0097-0020.
 	NoticesWithDetail []NoticeWithDetail
 
-	// NoticeFlush, when non-nil, is called for each NOTICE as it is generated
-	// so the server can send it to the client in real-time (before CommandComplete).
-	// This matches PostgreSQL's behavior where NOTICE messages arrive before
-	// any blocking point. M0100-0005.
-	NoticeFlush func(string)
-	// NoticeFieldsFlush is NoticeFlush for a NOTICE with its own SQLSTATE,
-	// DETAIL and HINT fields (AddNoticeFields).
-	NoticeFieldsFlush func(code, msg, detail, hint string)
-	// WarningFieldsFlush sends a WARNING with its own SQLSTATE, DETAIL and
-	// HINT to the client at once, as ereport(WARNING) does, so it keeps its
-	// place before a later inline NOTICE (AddWarningWithHintInline).
-	WarningFieldsFlush func(code, msg, detail, hint string)
+	// SendNotice, when non-nil, sends a NOTICE or WARNING to the client at once,
+	// as ereport does, so that it arrives before anything that may block and
+	// keeps its place among the others. Without it they are queued. detail,
+	// hint and where (CONTEXT) may be empty. M0100-0005.
+	SendNotice func(severity, code, msg, detail, hint, where string)
 
 	// Warnings accumulates WARNING-severity messages emitted during statement
 	// execution (e.g. "you don't own a lock of type ExclusiveLock" from
@@ -1432,37 +1425,30 @@ type SettingValue struct {
 }
 
 // AddNotice appends a NOTICE-severity message to the context's notice queue.
-// If NoticeFlush is set, the message is also flushed to the client immediately
-// (matching PostgreSQL's real-time notice delivery). M0100-0005.
+// With SendNotice it goes to the client immediately instead (matching
+// PostgreSQL's real-time notice delivery). M0100-0005.
 func (c *Context) AddNotice(msg string) {
-	if c.NoticeFlush != nil {
-		// Inline flush: send the notice to the client immediately so it
-		// arrives before any row-level lock wait. When NoticeFlush is wired
-		// (server path), the notice is NOT additionally buffered in Notices
-		// to avoid double-delivery at CommandComplete time.
-		c.NoticeFlush(msg)
+	if c.SendNotice != nil {
+		c.SendNotice("NOTICE", "00000", msg, "", "", "")
 		return
 	}
 	c.Notices = append(c.Notices, msg)
 }
 
 // AddNoticeFields delivers a NOTICE carrying its own SQLSTATE, DETAIL and
-// HINT (RAISE NOTICE ... USING). It goes through NoticeFieldsFlush inline,
-// like AddNotice, so it keeps its place among plain notices; with no
-// flusher wired it falls back to the buffered queues.
+// HINT (RAISE NOTICE ... USING), like AddNotice.
 func (c *Context) AddNoticeFields(code, msg, detail, hint string) {
-	if code == "" && detail == "" && hint == "" {
+	if code == "" {
+		code = "00000"
+	}
+	switch {
+	case c.SendNotice != nil:
+		c.SendNotice("NOTICE", code, msg, detail, hint, "")
+	case code == "00000" && detail == "" && hint == "":
 		c.AddNotice(msg)
-		return
+	default:
+		c.AddNoticeWithDetail(msg, detail)
 	}
-	if c.NoticeFieldsFlush != nil {
-		if code == "" {
-			code = "00000"
-		}
-		c.NoticeFieldsFlush(code, msg, detail, hint)
-		return
-	}
-	c.AddNoticeWithDetail(msg, detail)
 }
 
 // TakeNotices returns and clears the accumulated notices.
@@ -1513,17 +1499,22 @@ func (c *Context) AddWarningWithHint(code, msg, hint string) {
 	c.WarningsWithHint = append(c.WarningsWithHint, WarningWithHint{Code: code, Message: msg, Hint: hint})
 }
 
-// AddWarningWithHintInline is AddWarningWithHint sent at once through
-// WarningFieldsFlush when the server wired it (buffered otherwise), for a
-// WARNING an inline NOTICE of the same statement must follow, as in
+// AddWarningWithHintInline is AddWarningWithHint sent at once when possible,
+// for a WARNING an inline NOTICE of the same statement must follow, as in
 // REINDEX TABLE CONCURRENTLY's skipped-invalid-index WARNING before its
 // no-indexes NOTICE. M0148-0001c3a8a.
 func (c *Context) AddWarningWithHintInline(code, msg, hint string) {
-	if c.WarningFieldsFlush != nil {
-		c.WarningFieldsFlush(code, msg, "", hint)
+	c.AddWarningFields(code, msg, "", hint, "")
+}
+
+// AddWarningFields delivers a WARNING with all its fields, at once when
+// possible; where is its CONTEXT, which the queue does not keep.
+func (c *Context) AddWarningFields(code, msg, detail, hint, where string) {
+	if c.SendNotice != nil {
+		c.SendNotice("WARNING", code, msg, detail, hint, where)
 		return
 	}
-	c.AddWarningWithHint(code, msg, hint)
+	c.WarningsWithHint = append(c.WarningsWithHint, WarningWithHint{Code: code, Message: msg, Hint: hint, Detail: detail})
 }
 
 // TakeWarningsWithHint returns and clears the hint-carrying warnings.
@@ -2104,10 +2095,7 @@ func (c *Context) waitForRelationLockers(rel storage.RelFileNode) error {
 			if c.Activity != nil {
 				c.Activity.WaitEventEnd(c.ProcNum)
 			}
-			if ee := lockWaitCancelError(lockCtx.Err()); ee != nil {
-				return ee
-			}
-			return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return statementCanceled(lockCtx.Err())
 		case <-time.After(pollInterval):
 		}
 	}
@@ -2115,11 +2103,11 @@ func (c *Context) waitForRelationLockers(rel storage.RelFileNode) error {
 
 // lockWaitCancelError maps the cancellation/timeout error returned by a
 // lock-wait primitive (lockmgr.Acquire* or mvcc.WaitForXID) to the matching
-// SQLSTATE-57014 ExecError, or nil when err is not a recognised cancellation.
+// ExecError, or nil when err is not a recognised cancellation.
 // The three message variants mirror PostgreSQL exactly:
-//   - lock_timeout      → "canceling statement due to lock timeout"
-//   - statement_timeout → "canceling statement due to statement timeout"
-//   - client cancel     → "canceling statement due to user request"
+//   - lock_timeout      → 55P03 "canceling statement due to lock timeout"
+//   - statement_timeout → 57014 "canceling statement due to statement timeout"
+//   - client cancel     → 57014 "canceling statement due to user request"
 //
 // statement_timeout is the only source of a context *deadline* in goopg, so
 // context.DeadlineExceeded is reported as a statement timeout; a plain
@@ -2134,6 +2122,15 @@ func lockWaitCancelError(err error) *ExecError {
 	return nil
 }
 
+// statementCanceled is the error of a statement whose context has ended with
+// err, as ProcessInterrupts words it.
+func statementCanceled(err error) *ExecError {
+	if ee := lockWaitTimeoutError(err); ee != nil {
+		return ee
+	}
+	return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+}
+
 // lockWaitTimeoutError is the subset of lockWaitCancelError that recognises
 // only the two *timeout* causes — lock_timeout and statement_timeout — and
 // returns nil for a plain client cancellation. Lock-wait sites that retry on
@@ -2142,7 +2139,7 @@ func lockWaitCancelError(err error) *ExecError {
 func lockWaitTimeoutError(err error) *ExecError {
 	switch {
 	case errors.Is(err, lockwait.ErrLockTimeout):
-		return &ExecError{Code: "57014", Message: "canceling statement due to lock timeout"}
+		return &ExecError{Code: "55P03", Message: "canceling statement due to lock timeout"}
 	case errors.Is(err, context.DeadlineExceeded):
 		return &ExecError{Code: "57014", Message: "canceling statement due to statement timeout"}
 	default:

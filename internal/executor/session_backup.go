@@ -243,7 +243,7 @@ func waitForBackupArchive(ctx *Context, walDir, last, hist string) error {
 		if ctx.Ctx != nil {
 			select {
 			case <-ctx.Ctx.Done():
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(ctx.Ctx.Err())
 			case <-time.After(time.Second):
 			}
 		} else {

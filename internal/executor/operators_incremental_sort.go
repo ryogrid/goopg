@@ -94,7 +94,7 @@ func (o *incrementalSortOp) readGroup() (bool, error) {
 		// every 4096 rows.
 		if o.pulled&0xFFF == 0 && o.ctx != nil && o.ctx.Ctx != nil {
 			if err := o.ctx.Ctx.Err(); err != nil {
-				return false, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return false, statementCanceled(err)
 			}
 		}
 		slot, err := o.child.Next()

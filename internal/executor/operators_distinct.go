@@ -79,7 +79,7 @@ func (o *distinctOp) Open(ctx *Context) error {
 		rowN++
 		if rowN&0x3FF == 0 && ctx.Ctx != nil {
 			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(cerr)
 			}
 		}
 		slot, err := o.child.Next()

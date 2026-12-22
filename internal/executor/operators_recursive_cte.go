@@ -174,7 +174,7 @@ func (o *recursiveUnionOp) Next() (TupleSlot, error) {
 			// so LIMIT propagation works even within a long recursive iteration.
 			if err := o.ctx.Ctx.Err(); err != nil {
 				o.recursive.Close()
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(err)
 			}
 			slot, err := o.recursive.Next()
 			if err == EOF {

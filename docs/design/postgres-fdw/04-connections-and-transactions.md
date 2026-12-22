@@ -76,8 +76,14 @@ where `PostgresMain` aborts (`EmitErrorReport`, then `AbortCurrentTransaction`),
 simple protocol, and before the skip to Sync on the extended one, which writes no ReadyForQuery with the error. Transactions the server opens
 itself (simple message, Execute, COPY) share one type, `ownXact` (`internal/postmaster/xact.go`), whose abort that hook runs. Three COPY paths that ignore commit errors must report them.
 
-A notice variant with CONTEXT is added, and the extended protocol gets inline
-notices, because `pgfdw_report_error(WARNING)` uses both.
+`Context.AddWarningFields(code, msg, detail, hint, where)` sends a warning with CONTEXT, and the extended protocol sends
+notices when they are raised, because `pgfdw_report_error(WARNING)` uses both. Outside a statement (abort callbacks)
+the same is `XactCallbacks.Warning`.
+
+**What still runs outside a transaction.** goopg plans a statement at Parse, to report its errors there, and at Describe,
+to learn its columns; PostgreSQL only analyses it at those points. No transaction is open then, so planning must not contact a
+remote server from there: it uses local estimates, and the plan of the Execute, inside the transaction, is the one that counts.
+A plan cached at Describe is reused by Execute, so a plan that needs a remote estimate must not be cached (`planCacheIsCacheable`).
 
 ## 2. Connection cache
 
@@ -101,8 +107,9 @@ key user-mapping OID, `conn`, `xactDepth`, `havePrepStmt`, `haveError`,
 
 Cleanup uses its own context with the 30 s limit: the statement's context is already cancelled at that point.
 Waiting for a remote result selects on the statement context, so `pg_cancel_backend`, client cancel, `statement_timeout`
-and backend termination interrupt it, with the message chosen by `lockWaitCancelError`.
-`statement_timeout` is not applied on the extended protocol today; that is fixed here since a hung remote would otherwise block forever.
+and backend termination interrupt it, with the error made by `statementCanceled`.
+`statement_timeout` and `lock_timeout` now apply on the extended protocol and to COPY as well, since a hung remote would otherwise block forever. They
+do not apply to the commit after the statement (`statementContext` in `internal/postmaster/xact.go`).
 
 The password rule protects against a non-superuser borrowing the server's own
 credentials (`.pgpass`, trust from localhost). It is security-relevant and gets

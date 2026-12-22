@@ -6,14 +6,12 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage/lmgr"
-	"github.com/goopg/goopg/internal/storage/lmgr/lockwait"
 	"github.com/goopg/goopg/internal/utils/mb"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -515,47 +513,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// time — AFTER the wait resolves — causing the isolation runner to print
 	// them after <waiting ...> instead of before the step header.
 	// M0100-0005 (eval-plan-qual / eval-plan-qual-trigger).
-	ectx.NoticeFlush = func(msg string) {
-		_ = w.WriteNoticeResponse([]libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "NOTICE"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
-			{Code: libpq.FieldSQLState, Value: "00000"},
-			{Code: libpq.FieldMessage, Value: msg},
-		})
-		_ = w.Flush()
-	}
-	ectx.NoticeFieldsFlush = func(code, msg, detail, hint string) {
-		fields := []libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "NOTICE"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
-			{Code: libpq.FieldSQLState, Value: code},
-			{Code: libpq.FieldMessage, Value: msg},
-		}
-		if detail != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: detail})
-		}
-		if hint != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: hint})
-		}
-		_ = w.WriteNoticeResponse(fields)
-		_ = w.Flush()
-	}
-	ectx.WarningFieldsFlush = func(code, msg, detail, hint string) {
-		fields := []libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "WARNING"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "WARNING"},
-			{Code: libpq.FieldSQLState, Value: code},
-			{Code: libpq.FieldMessage, Value: msg},
-		}
-		if detail != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: detail})
-		}
-		if hint != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: hint})
-		}
-		_ = w.WriteNoticeResponse(fields)
-		_ = w.Flush()
-	}
+	wireNotices(ectx, w)
 
 	// Wire pg_prepared_statements session rows into the executor context.
 	if prepStmts != nil {
@@ -1014,6 +972,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		ectx.CTEStableCache = nil
 		ectx.DeadlockVictim = false
 
+		stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess) // M0097-0059, M0118-0009
+		if _, ok := stmt.(*parser.CommitStmt); ok {
+			stmtCtx = commitCtx
+		}
+		ectx.Ctx = stmtCtx
+
 		// COPY inside a multi-statement simple-query batch (psql `\;`).
 		// Intercept before the plan-cache / executeOneSimpleStmt path —
 		// the executor has no COPY operator (COPY is driven from the wire
@@ -1022,7 +986,10 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// covers the whole Query message. COPY FROM STDIN reads its
 		// CopyData/CopyDone frames synchronously from r mid-batch. M0097-0024.
 		if cs, ok := stmt.(*parser.CopyStmt); ok {
-			if err := s.runInlineCopy(r, w, ectx, cs); err != nil {
+			err := s.runInlineCopy(r, w, ectx, cs)
+			stmtCancel()
+			ectx.Ctx = commitCtx
+			if err != nil {
 				if errors.Is(err, errQueryErrorSent) {
 					// ErrorResponse + RFQ already sent; abort the rest of
 					// the batch (PG aborts the whole message on error).
@@ -1046,6 +1013,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				// Cache miss: plan now so we can store it.
 				freshNode, perr := optimizer.PlanWithSettings(stmt, withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess))
 				if perr != nil {
+					stmtCancel()
 					code, msg := planErrorFields(perr)
 					return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)
 				}
@@ -1059,29 +1027,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// session's GUCs. See applyParallelPostPass.
 			precached = applyParallelPostPass(precached, sess, ectx)
 		}
-		// M0097-0059: enforce statement_timeout by deriving a deadline
-		// context. The executor checks ctx.Ctx.Err() at each outer-row
-		// boundary; when the deadline fires the next check returns
-		// context.DeadlineExceeded and the executor surfaces error 57014.
-		savedCtx := ectx.Ctx
-		var stmtCancel context.CancelFunc
-		stmtCtx := ctx
-		if timeoutMs := sessionStatementTimeout(sess); timeoutMs > 0 {
-			stmtCtx, stmtCancel = context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
-		}
-		// Carry the session's lock_timeout down to the lock-wait primitives
-		// (lockmgr / WaitForXID) so a statement that blocks on a lock is
-		// aborted with "canceling statement due to lock timeout" after the
-		// configured interval, independent of statement_timeout. M0118-0009.
-		if ltMs := sessionLockTimeout(sess); ltMs > 0 {
-			stmtCtx = lockwait.WithTimeout(stmtCtx, time.Duration(ltMs)*time.Millisecond)
-		}
-		ectx.Ctx = stmtCtx
 		err := s.executeOneSimpleStmt(w, ectx, stmt, connTx, &own.open, precached)
-		if stmtCancel != nil {
-			stmtCancel()
-		}
-		ectx.Ctx = savedCtx
+		stmtCancel()
+		ectx.Ctx = commitCtx
 		ectx.Params = restoreParams
 		ectx.PreparedLiterals = restoreLiterals
 		if err != nil {

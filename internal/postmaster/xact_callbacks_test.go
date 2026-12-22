@@ -91,6 +91,7 @@ const ok = "PRE_COMMIT COMMIT"
 var xactTopSteps = []xactStep{
 	{"INSERT INTO t VALUES (1)", ok},
 	{"SELECT 1/(a-1) FROM t", "ABORT"},
+	{"SELECT 1/0", "ABORT"}, // fails in the planner
 	{"SELECT count(*) FROM t", ok},
 	// A block.
 	{"BEGIN", ""},

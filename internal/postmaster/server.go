@@ -2388,6 +2388,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				extended.syncRequired = true
 			}
 			if done {
+				copyIn.endQuery()
 				if copyIn.onDone != nil {
 					copyIn.onDone()
 				}
@@ -2484,8 +2485,15 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			usage := startStatementUsage(sess)
 			nextCopyIn, err := s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			eofWatch.Stop()
-			entry.clearQueryCancel()
-			queryCancel()
+			endQuery := func() {
+				entry.clearQueryCancel()
+				queryCancel()
+			}
+			if nextCopyIn != nil {
+				nextCopyIn.endQuery = endQuery
+			} else {
+				endQuery()
+			}
 			if err != nil {
 				if errors.Is(err, executor.ErrSelfTerminate) {
 					// pg_terminate_backend(pg_backend_pid()): the query targeted
@@ -2595,15 +2603,20 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 			em, err := s.handleExecuteFrame(queryCtx, extended, f.Payload, w, sess, connTx)
 			eofWatch.Stop()
-			entry.clearQueryCancel()
-			queryCancel()
-			if err != nil {
-				return
+			endQuery := func() {
+				entry.clearQueryCancel()
+				queryCancel()
 			}
 			if extended.pendingCopyIn != nil {
 				// An Execute of COPY FROM STDIN: CopyData follows. M0095-0004c4.
 				copyIn = extended.pendingCopyIn
+				copyIn.endQuery = endQuery
 				extended.pendingCopyIn = nil
+			} else {
+				endQuery()
+			}
+			if err != nil {
+				return
 			}
 			if em != nil {
 				if err := s.writeExtendedMessageError(w, em); err != nil {

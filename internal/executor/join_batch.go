@@ -1132,9 +1132,7 @@ func (bs *hashBatchState) waitSharedLoad(d *sharedBatchDesc, ld *sharedBatchLoad
 		// A nil `cancel` channel blocks forever, which is the right shape for
 		// a participant with no cancellation source: the done arm still fires.
 		if cancelled != nil {
-			if ee := lockWaitCancelError(cancelled()); ee != nil {
-				return ee
-			}
+			return statementCanceled(cancelled())
 		}
 		return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
 	}
