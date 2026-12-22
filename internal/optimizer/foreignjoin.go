@@ -216,6 +216,9 @@ func onlyInitPlans(e Expr) bool {
 		if sq, isSub := x.(*SubqueryExpr); isSub && sq.IsNonCorrelated {
 			return
 		}
+		if _, isExists := x.(*ExistsExpr); isExists && SublinkIsInitPlan(x) {
+			return
+		}
 		if len(ExprSubplans(x)) > 0 {
 			ok = false
 		}

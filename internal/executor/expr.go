@@ -6371,6 +6371,11 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return Datum{}, &ExecError{Code: "22003", Pos: pos, Message: "integer out of range"}
 			}
 			return d, nil
+		case KindBool: // bool_int4
+			if d.BoolValue() {
+				return Datum{Kind: KindInt, Int: 1}, nil
+			}
+			return Datum{Kind: KindInt}, nil
 		case KindBytes:
 			// bytea_int4 (postgres/src/backend/utils/adt/varlena.c:4166):
 			// big-endian MSB-first; len > 4 → 22003 with no errposition;

@@ -5,6 +5,10 @@ import "testing"
 // fdwUpperDiffers lists the steps whose output is not PostgreSQL's. The rows are
 // the same but where the reason says so.
 var fdwUpperDiffers = differs(map[string][]string{
+	"goopg keeps a condition on an InitPlan alone in HAVING, and carries no constant to the other side of an equality": {
+		`SELECT a, count(*) FROM t1 GROUP BY a HAVING NOT exists(SELECT 1 FROM loc WHERE a > 100) AND count(*) > 1 ORDER BY a`,
+		`SELECT l.a, y.id, z.id FROM loc l LEFT JOIN t2 y ON l.a = y.id + 100 LEFT JOIN t3 z ON coalesce(y.id, 3) = z.id WHERE l.a = 1`,
+	},
 	"goopg does not inline SQL functions": {
 		`\plan SELECT a, count(*) FROM t1 GROUP BY a HAVING odd(count(*)::int) ORDER BY a`,
 		`SELECT a, count(*) FROM t1 GROUP BY a HAVING odd(count(*)::int) ORDER BY a`,
@@ -23,8 +27,6 @@ var fdwUpperDiffers = differs(map[string][]string{
 		`\plan SELECT a, count(*) FROM t1 GROUP BY a HAVING odd(count(*)::int) ORDER BY a LIMIT 2`,
 		`SELECT a, count(*) FROM t1 GROUP BY a HAVING odd(count(*)::int) ORDER BY a LIMIT 2`,
 		`\plan SELECT sum(odd(id)::int) FROM t1`,
-	},
-	"goopg cannot cast the bool of a SQL function to int, of local tables either: an error": {
 		`SELECT sum(odd(id)::int) FROM t1`,
 	},
 	"a repeated grouping key is fetched once": {
@@ -55,6 +57,7 @@ var fdwUpperDiffers = differs(map[string][]string{
 		`EXECUTE p(3, 1)`,
 	},
 	"the columns that only ORDER BY or a locked row needs are fetched differently": {
+		`SELECT x.id, exists(SELECT 1 FROM loc WHERE a = 100) FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY 1 LIMIT 2`,
 		`\plan SELECT count(*) FROM (SELECT a FROM t1 ORDER BY id LIMIT 3) s`,
 		`SELECT count(*) FROM (SELECT a FROM t1 ORDER BY id LIMIT 3) s`,
 		`\plan SELECT id FROM t1 ORDER BY id LIMIT (SELECT min(a) + 1 FROM loc)`,

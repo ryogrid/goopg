@@ -42,6 +42,14 @@ SELECT count(*) FROM t1 HAVING count(*) > 5
 SELECT a FROM t1 GROUP BY a HAVING sum(id) > (SELECT min(a) FROM loc) ORDER BY a
 SELECT a, max(id) IS NULL, a IS NULL, a IS DISTINCT FROM 1, (max(id) > 9) IS TRUE FROM t1 GROUP BY a HAVING max(id) IS NOT NULL ORDER BY a
 SELECT b, a IS NULL, max(a) IS NULL FROM loc GROUP BY b, a HAVING max(a) IS NOT NULL OR b IS NULL ORDER BY b
+\plan SELECT exists(SELECT 1 FROM loc), sum(a) FROM t1
+SELECT exists(SELECT 1 FROM loc), sum(a) FROM t1
+SELECT a, count(*) FROM t1 GROUP BY a HAVING NOT exists(SELECT 1 FROM loc WHERE a > 100) AND count(*) > 1 ORDER BY a
+SELECT x.id, exists(SELECT 1 FROM loc WHERE a = 100) FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY 1 LIMIT 2
+# conditions that hold for the missing row of an outer join
+SELECT x.id, y.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id + 100 WHERE coalesce(y.id, 3) = 3 ORDER BY 1 LIMIT 3
+SELECT x.id, y.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id + 100 WHERE CASE WHEN y.id IS NULL THEN 1 END = 1 ORDER BY 1 LIMIT 3
+SELECT l.a, y.id, z.id FROM loc l LEFT JOIN t2 y ON l.a = y.id + 100 LEFT JOIN t3 z ON coalesce(y.id, 3) = z.id WHERE l.a = 1
 # aggregates with DISTINCT, ORDER BY and FILTER
 \plan SELECT count(DISTINCT a), sum(DISTINCT a) FROM t1
 SELECT count(DISTINCT a), sum(DISTINCT a) FROM t1
