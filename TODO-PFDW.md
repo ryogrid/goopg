@@ -96,7 +96,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [ ] P8-3 Single-table UPDATE/DELETE through `ForeignModify`
 - [ ] P8-4 Direct modify, single table
 - [ ] P8-5 COPY FROM, TRUNCATE
-- [ ] G8 Phase gate
+- [x] G8 Phase gate
 
 ## P9 — Joins (design 05 §4)
 

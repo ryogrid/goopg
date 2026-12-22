@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,4 +104,33 @@ func BuiltinProcInitACL(oid uint32, superuser string) string {
 		items[i] = grantee + "=" + strings.TrimSuffix(rest, "B") + superuser
 	}
 	return "{" + strings.Join(items, ",") + "}"
+}
+
+type revokedProc struct {
+	oid   uint32
+	nargs int
+}
+
+var revokedProcsByName = sync.OnceValue(func() map[string][]revokedProc {
+	out := map[string][]revokedProc{}
+	for oid := range builtinProcInitACLs() {
+		name := pgProcNamesByOID[oid]
+		out[name] = append(out[name], revokedProc{oid, len(pgProcArgTypeNamesByOID[oid])})
+	}
+	for _, procs := range out {
+		sort.Slice(procs, func(i, j int) bool { return procs[i].nargs < procs[j].nargs })
+	}
+	return out
+})
+
+// RevokedBuiltinProc is the built-in function of BuiltinProcHasInitACL that a
+// call with nargs arguments means, or 0 if name is not one. Arguments with a
+// default may be missing in the call.
+func RevokedBuiltinProc(name string, nargs int) uint32 {
+	for _, p := range revokedProcsByName()[name] {
+		if p.nargs >= nargs {
+			return p.oid
+		}
+	}
+	return 0
 }
