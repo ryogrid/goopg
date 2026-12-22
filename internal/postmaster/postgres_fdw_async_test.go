@@ -49,9 +49,8 @@ var fdwAsyncDiffers = differs(map[string][]string{
 		`\ext SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x`,
 		`\plan SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)`,
 	},
-	"a one-time filter is above the append, and is written differently, for local tables too": {
+	"a one-time filter is above the append, for local tables too": {
 		`\plan SELECT * FROM async_pt WHERE CURRENT_USER = SESSION_USER`,
-		`\plan (SELECT * FROM async_p1 WHERE CURRENT_USER = SESSION_USER) UNION ALL (SELECT * FROM async_p2 WHERE CURRENT_USER = SESSION_USER)`,
 		`\plan SELECT * FROM ((SELECT * FROM async_p1 WHERE b < 10) UNION ALL (SELECT * FROM async_p2 WHERE b < 10)) s WHERE CURRENT_USER = SESSION_USER`,
 	},
 	"cursors are numbered when a scan is opened, which a local member's is after the first requests": {
@@ -66,7 +65,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	},
 	"constants and subqueries are written differently, for local tables too": {
 		`\plan SELECT a FROM async_p1 UNION ALL SELECT a FROM (SELECT a, random() AS r FROM async_p2) x WHERE r < 2`,
-		`\plan SELECT a FROM async_p1 WHERE random() < 2 UNION ALL SELECT 1`,
 	},
 	"another plan for the aggregate": {
 		`\plan SELECT a FROM async_p1 UNION ALL SELECT max(a) FROM async_p2 HAVING random() < 2`,

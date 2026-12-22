@@ -128,7 +128,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 ## P13 — Conformance and hand-over
 
 - [x] P13-0 User-defined operators in the parser; `CREATE DATABASE TEMPLATE` clones extensions and foreign objects
-- [ ] P13-1 Upstream `postgres_fdw.sql` burn-down (loopback and against real PostgreSQL)
+- [x] P13-1 Upstream `postgres_fdw.sql` burn-down (loopback and against real PostgreSQL)
 - [ ] P13-2 `query_cancel`, `eval_plan_qual`, `001_auth_scram`
 - [ ] P13-3 User documentation, `docs/design/README.md` entry, ledger rows
 - [ ] G13 Final gate
@@ -148,13 +148,28 @@ See the deviation table in the design README. Additional items found during impl
 - P12-1: differences are listed in design 08 §7 and, with reasons, in `postgres_fdw_async_test.go`. Most are plans that goopg makes differently without this feature too (no pruning by `<` and none at run time, no parameterized path into an append, no order pushed into an append).
 - P12-1 also fixed: a cursor first fetched after a savepoint and read on after `ROLLBACK TO` that savepoint returned its first rows again; it now fails as in PostgreSQL.
 - P13-0: user-defined operators are refused (0A000) in generated columns, index expressions and predicates, statistics expressions and partition keys. `CREATE DATABASE ... TEMPLATE` refuses functions and operators over user-defined types, and does not copy types, casts, aggregates, operator classes and collations.
-- Existing goopg defects reported by the P9/P10 agent, reproducible on local tables, outside this work. Wrong rows:
-  - A merge LEFT JOIN claims the order of its nullable key: `GROUP BY` returns two NULL groups, `ORDER BY` has no Sort.
-  - The same table name at two query levels binds the inner reference to the outer table: `select * from p where c1 in (select c1 from p where exists (select 1 from s where s.c2 = p.c2))`.
-  - An aggregate whose arguments are all outer columns is computed in the subquery.
-  - `a JOIN b LEFT JOIN c ON a.id = c.id AND a.a = 4` applies the ON condition at the wrong join; a RIGHT JOIN on `<>` followed by a LEFT JOIN can lose all rows; a semijoin made unique before an outer join gives wrong rows.
-  - `tableoid` of the nullable side is not NULL; whole rows of a subquery above a hash join are empty.
-- Same source, errors: after a restart, tables in a schema whose name needs quotes are not found; `FOR UPDATE OF` with ORDER BY over a FULL-join subquery fails with "short read at block"; names inside a parenthesised join are not resolved; some `IS NULL` antijoins fail; `f(bigint)` resolves to an int function.
-- Existing defects reported by the P11 agent: `oid::regclass` prints a number outside the `postgres` database; a template and its clone share table ACLs; user triggers are lost at a restart; a cast to a domain does not check its constraints; `DROP FUNCTION` ignores dependent operators.
+- Existing goopg defects reported by the P9/P10 and P11 agents, tried again for P13-1 on local tables. Still there:
+  - `tableoid` of the nullable side of an outer join is not NULL.
+  - After a restart, tables in a schema whose name needs quotes are not found, and user triggers are lost.
+  - A cast to a domain does not check its constraints.
+  - With overloads `f(int)` and `f(bigint)`, a call is an error (`function f is not unique`): the overload is chosen from the values, which have no integer width.
+  - Not tried again: a template and its clone share table ACLs; `DROP FUNCTION` ignores dependent operators; some `IS NULL` antijoins fail; `FOR UPDATE OF` with ORDER BY over a FULL-join subquery fails with "short read at block"; a semijoin made unique before an outer join gives wrong rows.
+  - No longer seen: two NULL groups above a merge LEFT JOIN; the same table name at two query levels; an aggregate of outer columns only; the ON condition of a LEFT JOIN at the wrong join; rows lost by a RIGHT JOIN on `<>`; empty whole rows above a hash join; names inside a parenthesised join; `oid::regclass` outside the `postgres` database.
+- P13-1: `TestPort_PostgresFdwUpstream` runs all 1980 statements of `postgres_fdw.sql`. Statements that differ from PostgreSQL (lines), before and after: with goopg as the remote server 400 (4110) and 244 (about 2990), with PostgreSQL as the remote server 368 (3781) and 235 (about 2880). Each is listed in `internal/testport/testdata/fdwupstream/` with its reasons, which `fdwUpstreamReasons` explains. Most are EXPLAIN output. Answers other than plans that differ:
+  - no text search (`to_tsvector`: 465 to 477, line numbers of the script); no sort by the operator class of a user-defined operator (1014 to 1054); no `constraint_exclusion` (1744 to 1758); no `pg_stat_get_activity()` in FROM (4276, 4282);
+  - a data-modifying WITH runs to its end before the main statement, so an INSERT sees other rows of a foreign table (3838 to 3859);
+  - DDL is seen by other sessions before the commit, so with goopg as the remote server IMPORT misses a type dropped in the same transaction (3199);
+  - messages: a failed conversion in a whole row names the column (1290); a type is printed without its schema (1310, 1311);
+  - the order of rows where none is asked for.
+- P13-1, defects of the core found on the way and not fixed:
+  - `FOR UPDATE` over a join locks the rows of the first locked table only; over a subquery with aggregates or UNION it is accepted and locks nothing.
+  - UPDATE and DELETE do not fire the row triggers of a partitioned parent for rows of a partition; `TG_TABLE_NAME` is the parent's name.
+  - A field of OLD or NEW that has no row is an error, not NULL. `xmax` cannot be selected. `RETURNING WITH (OLD AS o)` is not implemented.
+  - `t1 LEFT JOIN (a JOIN b USING (x))` cannot name `b.x`. Column names that differ only in case (`n`, `"N"`) are refused as duplicates. `'nosuch'::regconfig` is accepted.
+  - `array_agg` and `ARRAY[]` of regclass values print OIDs.
+  - Errors in the final function of a user-defined aggregate and in generated columns may still become NULL.
+  - Missing CONTEXT, DETAIL or HINT: updates in the lock timeout message, "no partition of relation found", errors and notices of PL/pgSQL, DROP ROLE, unknown functions (also without argument types), COPY of types whose input is checked late (float8, uuid).
+  - `pg_get_viewdef` does not follow `search_path` for tables outside `public`.
+  - The join of an `UPDATE ... FROM` of local tables is not in EXPLAIN. No partition pruning for SELECT.
 - `COPY ... TO/FROM` with a server file did not check any role; fixed in 987dbfd9e. `pg_ls_dir`, `pg_stat_file` and the other functions revoked from PUBLIC need EXECUTE since 2a0afb965 and b3ba65e00. The views `pg_hba_file_rules`, `pg_ident_file_mappings`, `pg_file_settings`, `pg_config`, `pg_aios` and `pg_backend_memory_contexts` are restricted since 23cdc7ba3. Still open: `COPY ... PROGRAM` is not supported.
 - Fixed: checkpoints could fail for good (`WriteBlockAIO ... blk 0: out of range (nblocks=0)`), and the next start could stop in WAL replay (`btree: replay split-left`). Two separate causes. (1) A sublink in a function body, a PL/pgSQL expression or a COPY query was never closed and kept its page pinned; the page stayed dirty after DROP TABLE. (2) Splits of temporary and unlogged indexes were written to WAL without the inserts before them. WAL that already holds such records still cannot be replayed: stop the server cleanly before changing to the new version.
