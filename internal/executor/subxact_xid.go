@@ -51,13 +51,13 @@ func (c *Context) concurrentlyUpdated(h storage.HeapTupleHeader) bool {
 	if !isConcurrentlyUpdated(h, c.Tx.XID, &c.Snap, c.MultiXact) {
 		return false
 	}
-	r := c.subxactResolver()
-	if r == nil {
+	if c.TxnMgr == nil {
 		return true
 	}
 	xid := concurrentModifierXID(h, c.MultiXact)
-	// The snapshot does not know a subtransaction rolled back after it.
-	return !c.isOwnXID(xid) && !(r.IsSubxact(xid) && r.IsAborted(xid))
+	// The snapshot does not know a subtransaction that was rolled back, of this
+	// transaction or of one that has committed.
+	return !c.isOwnXID(xid) && !c.TxnMgr.IsAborted(xid)
 }
 
 // isSelfModifiedWrite is the function of that name for the statement's
