@@ -386,6 +386,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, sess *misc
 	// so any such statement here was silently dropped.
 	if connTx != nil {
 		s.wireSetRole(sess, connTx, ectx)
+		wireSubxacts(sess, connTx, ectx)
 		// pg_notify(channel, payload) buffers into the connection's transaction
 		// so it publishes to LISTENers at commit, exactly like the NOTIFY
 		// statement. Mirrors dispatch.go's identical wiring (the simple path

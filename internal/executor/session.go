@@ -3,6 +3,8 @@ package executor
 import (
 	"bytes"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -285,6 +287,8 @@ type BasicSession struct {
 	deferRoutineDrops   []DeferredRoutineDrop      // DROP FUNCTION deferred to COMMIT (M0118-0009 stats)
 	subxactStack        transam.SubxactStack          // savepoint stack (M0050-0004)
 	currentSubXid       storage.TransactionID      // 0 = use top-level tx.XID
+	subXidPending       bool                       // the innermost subtransaction has no id yet; see assignSubXids
+	subxactMarks        []subxactMark              // parallel to subxactStack
 	usedSubxids         bool                       // the transaction has assigned a subtransaction id
 	txFailed            bool                       // in_failed_sql_transaction (25P02)
 	txnReadOnly         bool                       // true while inside a READ ONLY transaction (M0097-0024)
@@ -462,6 +466,8 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.subxactStack = transam.SubxactStack{}
 	s.currentSubXid = 0
 	s.usedSubxids = false
+	s.subXidPending = false
+	s.subxactMarks = nil
 	s.txFailed = false
 	s.deferredFKChecks = nil
 	s.deferredUniqChecks = nil
@@ -808,7 +814,8 @@ func (s *BasicSession) TakeDeferredFKChecksMatching(all bool, names []string) []
 
 // EffectiveWriterXID returns the XID to stamp on new heap tuples.
 // Inside an open savepoint this is the sub-transaction's XID; otherwise
-// it is the top-level transaction XID.
+// it is the top-level transaction XID. A subtransaction gets its XID from
+// MaterializeWriterXID; before that, this is its nearest ancestor's.
 func (s *BasicSession) EffectiveWriterXID() storage.TransactionID {
 	if s.currentSubXid != 0 {
 		return s.currentSubXid
@@ -818,11 +825,66 @@ func (s *BasicSession) EffectiveWriterXID() storage.TransactionID {
 
 // PushSavepoint records a new savepoint on the stack with the given
 // sub-transaction XID. The sub-XID is stamped on subsequent heap mutations.
+// Without a name it is an internal subtransaction, which no savepoint command
+// finds; it takes its XID when it first writes.
 func (s *BasicSession) PushSavepoint(name string, snap transam.Snapshot, subXid storage.TransactionID) {
 	entry := s.subxactStack.Push(name, snap)
 	entry.SubXid = subXid
-	s.currentSubXid = subXid
-	s.usedSubxids = true
+	s.subxactMarks = append(s.subxactMarks, s.markSubxact())
+	s.resetCurrentSubXid()
+}
+
+// assignSubXids gives every open subtransaction an XID, the outer ones first
+// (AssignTransactionId). top is the transaction's own.
+func (s *BasicSession) assignSubXids(mgr *transam.Manager, top storage.TransactionID) error {
+	for _, e := range s.subxactStack.All() {
+		if e.SubXid != storage.InvalidTransactionID {
+			continue
+		}
+		xid, err := mgr.AllocateSubXid(top)
+		if err != nil {
+			return err
+		}
+		e.SubXid = xid
+	}
+	s.resetCurrentSubXid()
+	return nil
+}
+
+// subxactMark is what a subtransaction's abort puts back of the session's
+// deferred checks and SET CONSTRAINTS state (AfterTriggerEndSubXact).
+type subxactMark struct {
+	fkChecks   []DeferredFKCheck
+	uniqChecks []DeferredUniqueCheck
+	exclChecks []DeferredExclusionCheck
+	trigEvents []DeferredTriggerEvent
+	allMode    int8
+	deferral   map[string]bool
+}
+
+func (s *BasicSession) markSubxact() subxactMark {
+	// Without spare capacity: what is appended to a list now stays out of the mark.
+	return subxactMark{
+		fkChecks:   slices.Clip(s.deferredFKChecks),
+		uniqChecks: slices.Clip(s.deferredUniqChecks),
+		exclChecks: slices.Clip(s.deferredExclChecks),
+		trigEvents: slices.Clip(s.deferredTrigEvents),
+		allMode:    s.constraintsAllMode,
+		deferral:   maps.Clone(s.constraintDeferral),
+	}
+}
+
+// abortSubxactsFrom marks the subtransactions from stack index idx up as
+// aborted, takes them off the stack and returns them.
+func (s *BasicSession) abortSubxactsFrom(idx int) []*transam.SubTransactionState {
+	aborted := s.subxactStack.AbortFrom(idx)
+	m := s.subxactMarks[idx]
+	s.subxactMarks = s.subxactMarks[:idx]
+	s.deferredFKChecks, s.deferredUniqChecks = m.fkChecks, m.uniqChecks
+	s.deferredExclChecks, s.deferredTrigEvents = m.exclChecks, m.trigEvents
+	s.constraintsAllMode, s.constraintDeferral = m.allMode, m.deferral
+	s.resetCurrentSubXid()
+	return aborted
 }
 
 // FindSavepoint returns the stack index of the innermost savepoint called
@@ -842,6 +904,7 @@ func (s *BasicSession) FindSavepoint(name string) (int, error) {
 // not that of a later sibling savepoint at the same depth. M0149-0105.
 func (s *BasicSession) releaseSubxactsFrom(idx int) {
 	s.subxactStack.ReleaseFrom(idx)
+	s.subxactMarks = s.subxactMarks[:idx]
 	depth := s.SavepointDepth()
 	for i := range s.savepointUndos {
 		s.savepointUndos[i].depth = min(s.savepointUndos[i].depth, depth)
@@ -875,9 +938,13 @@ func (s *BasicSession) releaseSubxactsFrom(idx int) {
 
 // resetCurrentSubXid makes the innermost open subtransaction the writer.
 func (s *BasicSession) resetCurrentSubXid() {
-	s.currentSubXid = 0
-	if top := s.subxactStack.Top(); top != nil {
-		s.currentSubXid = top.SubXid
+	s.currentSubXid, s.subXidPending = 0, false
+	for e := s.subxactStack.Top(); e != nil; e = e.Parent {
+		if e.SubXid != storage.InvalidTransactionID {
+			s.currentSubXid, s.usedSubxids = e.SubXid, true
+			return
+		}
+		s.subXidPending = true
 	}
 }
 

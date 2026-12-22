@@ -262,7 +262,7 @@ func (p *bodyParser) parseExceptionBlock() (*ExceptionBlock, error) {
 			p.advance()
 		}
 		// Parse handler body until next WHEN or END.
-		handlerStmts, _, err := p.parseStmtListWithException(parser.KwEnd)
+		handlerStmts, _, err := p.parseStmtListWithException(parser.KwEnd, parser.KwWhen)
 		if err != nil {
 			return nil, err
 		}

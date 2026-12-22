@@ -291,6 +291,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// work after SET SESSION AUTHORIZATION regress_unpriv_user, and so
 		// session_user()/current_user() (M0134-0009) see the live identity.
 		s.wireSetRole(sess, connTx, ectx)
+		wireSubxacts(sess, connTx, ectx)
 		// Wire per-connection sequence session state (currval/lastval) so
 		// values persist across statements within the same connection. M0097-0042.
 		if connTx.SeqCurrVals != nil {
@@ -1167,21 +1168,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if connTx != nil && connTx.InExplicit() {
 			connTx.PendingEnumValues = ectx.PendingEnumValues
 			connTx.PendingCreatedEnums = ectx.PendingCreatedEnums
-		}
-		// Keep the savepoint-aware NOTIFY buffer in sync with the just-executed
-		// savepoint command so a later ROLLBACK TO SAVEPOINT discards the
-		// notifications queued since the savepoint and RELEASE merges them
-		// (PostgreSQL async.c per-subtransaction pendingNotifies). Runs only on
-		// success — an erroring statement returned above. M0118-0009.
-		if connTx != nil {
-			switch sp := stmt.(type) {
-			case *parser.SavepointStmt:
-				connTx.notifySavepoint(sp.Name)
-			case *parser.ReleaseSavepointStmt:
-				connTx.notifyReleaseSavepoint(sp.Name)
-			case *parser.RollbackToSavepointStmt:
-				connTx.notifyRollbackToSavepoint(sp.Name)
-			}
 		}
 	}
 	// Update pg_stat_activity after successful execution: upstream parks as

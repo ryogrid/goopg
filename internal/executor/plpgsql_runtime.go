@@ -2085,6 +2085,13 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if ctx.PLpgSQLCommitChain == nil {
 			return Datum{}, flowNone, &ExecError{Code: "2D000", Message: "invalid transaction termination"}
 		}
+		if sess, ok := ctx.Session.(*BasicSession); ok && sess.SavepointDepth() > 0 {
+			verb := "commit"
+			if s.Rollback {
+				verb = "roll back"
+			}
+			return Datum{}, flowNone, &ExecError{Code: "2D000", Message: "cannot " + verb + " while a subtransaction is active"}
+		}
 		if err := ctx.PLpgSQLCommitChain(ctx, s.Rollback); err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2297,6 +2304,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return Datum{}, flowNone, nil // best-effort; ignore parse failures for side-effect EXECUTE
 			}
 			return Datum{}, flowNone, nil
+		}
+		switch stmts[0].(type) {
+		case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
+			*parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt,
+			*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt:
+			return Datum{}, flowNone, &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
 		}
 		plan, perr := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
 		if perr != nil {
@@ -2711,7 +2724,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 	case *plpgsql.ExceptionBlock:
 		// BEGIN...EXCEPTION...END — try/catch block. M0097-0012.
 		// Execute TryBody; if it errors, try matching handlers.
-		v, flow, err := executePLpgSQLStmtList(s.TryBody, r, frame, ctx)
+		var v Datum
+		var flow controlFlow
+		err := runInSubxact(ctx, func() (err error) {
+			v, flow, err = executePLpgSQLStmtList(s.TryBody, r, frame, ctx)
+			return err
+		})
 		if err == nil {
 			return v, flow, nil
 		}

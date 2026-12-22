@@ -15,6 +15,7 @@ import (
 //	T            RowDescription          D a|b        DataRow
 //	C INSERT 0 1 CommandComplete         Z I          ReadyForQuery
 //	E 23505 msg  ErrorResponse           N NOTICE msg NoticeResponse
+//	A ch text    NotificationResponse
 //
 // and the bare type byte for anything else. ParameterStatus is left out.
 func frameTrace(frames []libpq.Frame) []string {
@@ -50,6 +51,8 @@ func frameTrace(frames []libpq.Frame) []string {
 			}
 		case libpq.MsgDataRow:
 			s += " " + dataRowText(f.Payload)
+		case libpq.MsgNotificationResponse:
+			s += " " + strings.ReplaceAll(strings.TrimRight(string(f.Payload[4:]), "\x00"), "\x00", " ")
 		}
 		out = append(out, s)
 	}

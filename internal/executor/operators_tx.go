@@ -561,8 +561,7 @@ func (o *transactionOp) startSavepoint(sess *BasicSession) error {
 	if err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
-	sess.PushSavepoint(o.plan.Name, snap, subXid)
-	o.ctx.Tx.XID = subXid
+	beginSubxact(o.ctx, sess, o.plan.Name, snap, subXid)
 	return nil
 }
 

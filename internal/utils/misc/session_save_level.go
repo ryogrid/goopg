@@ -62,6 +62,7 @@ func (s *SessionRegistry) PushSaveLevel(config []string) (level int, err error) 
 			s.custom[strings.ToLower(name)] = v
 		}
 		key := strings.ToLower(name)
+		s.journalSubxact(key)
 		if _, saved := lvl.prior[key]; !saved {
 			lvl.keys = append(lvl.keys, key)
 			if old, had := s.local[key]; had {
@@ -119,8 +120,11 @@ func (s *SessionRegistry) PopSaveLevel(level int) {
 // (GUC_SET merging down through the levels).
 func (s *SessionRegistry) markOverridden(key string) {
 	for _, lvl := range s.saveLevels {
-		if _, saved := lvl.prior[key]; saved {
+		if _, saved := lvl.prior[key]; saved && !lvl.overridden[key] {
 			lvl.overridden[key] = true
+			if n := len(s.subxacts); n > 0 {
+				s.subxacts[n-1].overridden = append(s.subxacts[n-1].overridden, gucOverride{lvl, key})
+			}
 		}
 	}
 }

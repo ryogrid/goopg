@@ -62,6 +62,9 @@ type SessionRegistry struct {
 	// fidelity. Design 0134-0001-p6-guc-transaction-rollback.
 	txPrior map[string]*string
 
+	// subxacts are the open subtransactions, outermost first.
+	subxacts []gucSubxact
+
 	// saveLevels are the GUC nest levels open for routines with SET clauses
 	// (PushSaveLevel / PopSaveLevel), innermost last.
 	saveLevels []*gucSaveLevel
@@ -233,6 +236,7 @@ func (s *SessionRegistry) Set(name, value string, isLocal bool) error {
 		s.custom[strings.ToLower(name)] = v
 	}
 	key := strings.ToLower(name)
+	s.journalSubxact(key)
 	if isLocal {
 		// Outside any transaction block PostgreSQL still applies a local
 		// value; it lasts until the surrounding (autocommit) transaction
@@ -378,6 +382,7 @@ func (s *SessionRegistry) SetInternal(name, value string) error {
 		return err
 	}
 	key := strings.ToLower(name)
+	s.journalSubxact(key)
 	s.session[key] = canon
 	delete(s.local, key)
 	s.markOverridden(key)
@@ -409,6 +414,7 @@ func (s *SessionRegistry) reset(name string, checkPrivilege bool) error {
 		}
 	}
 	key := strings.ToLower(name)
+	s.journalSubxact(key)
 	s.snapshotPrior(key)
 	delete(s.local, key)
 	s.markOverridden(key)
@@ -593,6 +599,7 @@ func (s *SessionRegistry) EndTransaction(committed bool) {
 // endXact is AtEOXact_GUC: drop the local layer and, on abort, restore the
 // journalled session values.
 func (s *SessionRegistry) endXact(committed bool) {
+	s.subxacts = nil
 	for name := range s.local {
 		v, _ := s.global.Get(name)
 		delete(s.local, name)

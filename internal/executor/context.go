@@ -513,6 +513,13 @@ type Context struct {
 	// cannot be applied in this context (see enterRoutineConfig).
 	PushFunctionConfig func(config []string) (pop func(), err error)
 
+	// BeginSubxact and EndSubxacts keep the connection's state in step with the
+	// subtransactions (AtEOXact_GUC, AtEOSubXact_Notify): the first is called
+	// when one starts, the second when those above depth end. Nil where there
+	// is no connection.
+	BeginSubxact func()
+	EndSubxacts  func(depth int, committed bool)
+
 	// PushSessionRole makes role ("" = superuser) the effective role for the
 	// session registry's PGC_SUSET privilege check while a SECURITY DEFINER
 	// routine runs; the returned func pops it. CheckSetPrivilege reports the
@@ -2240,7 +2247,9 @@ func NewContext() *Context {
 // open savepoint), the session's cached tx.XID is updated too so
 // later savepoint AllocateSubXid calls see the real parent XID.
 func (c *Context) MaterializeWriterXID() error {
-	if c.Tx.XID != storage.InvalidTransactionID {
+	sess, _ := c.Session.(*BasicSession)
+	needSub := sess != nil && sess.subXidPending
+	if c.Tx.XID != storage.InvalidTransactionID && !needSub {
 		// Already materialized (or pre-stamped, e.g. the frozen-xid compat
 		// paths) — no manager needed. B1.1 moved this check ahead of the
 		// TxnMgr guard so pre-stamped contexts work without one.
@@ -2260,8 +2269,13 @@ func (c *Context) MaterializeWriterXID() error {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
 	c.Tx.XID = xid
-	if sess, ok := c.Session.(*BasicSession); ok {
+	if sess != nil {
 		sess.OnTopLevelXIDAssigned(xid)
+	}
+	if needSub {
+		if err := sess.assignSubXids(c.TxnMgr, xid); err != nil {
+			return &ExecError{Code: "XX000", Message: err.Error()}
+		}
 	}
 	return nil
 }

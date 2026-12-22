@@ -1,8 +1,58 @@
 package executor
 
 import (
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/storage"
 )
+
+// beginSubxact starts a subtransaction (StartSubTransaction).
+func beginSubxact(ctx *Context, sess *BasicSession, name string, snap transam.Snapshot, xid storage.TransactionID) {
+	sess.PushSavepoint(name, snap, xid)
+	if ctx.BeginSubxact != nil {
+		ctx.BeginSubxact()
+	}
+}
+
+// runInSubxact runs fn in an internal subtransaction, which commits when fn
+// succeeds and is rolled back when it fails (BeginInternalSubTransaction,
+// ReleaseCurrentSubTransaction, RollbackAndReleaseCurrentSubTransaction). It
+// takes a transaction id only if fn writes.
+func runInSubxact(ctx *Context, fn func() error) (err error) {
+	if ctx.TxnMgr == nil {
+		return fn()
+	}
+	sess, ok := ctx.Session.(*BasicSession)
+	if !ok {
+		// A parallel worker or a background process.
+		sess = NewAutocommitUndoSession()
+		ctx.Session = sess
+		defer func() { ctx.Session = nil }()
+		body := fn
+		fn = func() error {
+			if err := body(); err != nil {
+				return err
+			}
+			return RunStmtEndDeferredUniqueChecks(ctx, sess)
+		}
+	}
+	depth := sess.SavepointDepth()
+	beginSubxact(ctx, sess, "", transam.Snapshot{}, storage.InvalidTransactionID)
+	committed := false
+	defer func() { // also when fn panics
+		if !committed {
+			abortSubxacts(ctx, sess, depth)
+		}
+	}()
+	if err := fn(); err != nil {
+		return err
+	}
+	if err := CommitSubxacts(ctx, sess, depth); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
 
 // CommitSubxacts commits the open subtransactions above stack depth depth,
 // innermost first (CommitSubTransaction). On error the failing one is still
@@ -16,8 +66,10 @@ func CommitSubxacts(ctx *Context, sess *BasicSession, depth int) error {
 			return err
 		}
 		sess.releaseSubxactsFrom(sess.SavepointDepth() - 1)
+		if ctx.EndSubxacts != nil {
+			ctx.EndSubxacts(sess.SavepointDepth(), true)
+		}
 	}
-	ctx.Tx.XID = sess.EffectiveWriterXID()
 	return nil
 }
 
@@ -27,15 +79,16 @@ func abortSubxacts(ctx *Context, sess *BasicSession, depth int) {
 	level := depth + 1 // of the outermost subtransaction going away
 	sess.runCursorClosesToDepth(level)
 	ctx.XactCallbacks.AbortSubs(sess.NestLevel(), level+1)
-	for _, entry := range sess.subxactStack.AbortFrom(depth) {
+	for _, entry := range sess.abortSubxactsFrom(depth) {
 		// With the subtransactions released into it (TransactionIdAbortTree).
 		for _, xid := range entry.Xids() {
 			ctx.TxnMgr.MarkSubxactAborted(xid)
 		}
 	}
-	sess.resetCurrentSubXid()
 	undoSubxactCatalog(ctx, sess, level)
-	ctx.Tx.XID = sess.EffectiveWriterXID()
+	if ctx.EndSubxacts != nil {
+		ctx.EndSubxacts(depth, false)
+	}
 }
 
 // undoSubxactCatalog puts back what was changed outside the heap rows at

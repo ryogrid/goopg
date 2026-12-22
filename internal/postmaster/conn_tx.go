@@ -219,7 +219,7 @@ type connTxState struct {
 	// the notifying transaction commits, so they are published to the hub at
 	// COMMIT and discarded at ROLLBACK. Each entry is one (sub)transaction
 	// level, mirroring async.c's per-subtransaction pendingNotifies list:
-	// pendingNotify[0] is the transaction top level (name ""), and a SAVEPOINT
+	// pendingNotify[0] is the transaction top level, and a subtransaction
 	// pushes a new level. ROLLBACK TO SAVEPOINT discards the notifications
 	// queued since that savepoint; RELEASE SAVEPOINT merges them into the
 	// enclosing level. Notifications are deduplicated by (channel,payload)
@@ -241,10 +241,10 @@ type connTxState struct {
 }
 
 // notifyLevel holds one (sub)transaction level's buffered notifications.
-// name is the savepoint name that opened the level ("" for the transaction top
-// level). M0118-0009 (async-notify).
+// role is the role state at the start of a subtransaction (unset for the
+// transaction top level). M0118-0009 (async-notify).
 type notifyLevel struct {
-	name   string
+	role   roleSnapshot
 	notifs []Notification
 }
 
@@ -273,59 +273,40 @@ func (c *connTxState) bufferNotify(channel, payload string, srcPID uint32) {
 		Notification{PID: srcPID, Channel: channel, Payload: payload})
 }
 
-// notifySavepoint pushes a new (empty) notification level for a SAVEPOINT, so
-// notifications queued until the matching ROLLBACK TO / RELEASE are isolated to
-// it. M0118-0009.
-func (c *connTxState) notifySavepoint(name string) {
+// beginSubxact opens the connection's level of a subtransaction, which isolates
+// the notifications queued in it and remembers the role it starts with.
+func (c *connTxState) beginSubxact() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.pendingNotify) == 0 {
 		c.pendingNotify = append(c.pendingNotify, notifyLevel{})
 	}
-	c.pendingNotify = append(c.pendingNotify, notifyLevel{name: name})
+	c.pendingNotify = append(c.pendingNotify, notifyLevel{role: c.role()})
 }
 
-// notifyReleaseSavepoint merges the named savepoint level (and any levels above
-// it) into the enclosing level, mirroring RELEASE SAVEPOINT keeping the
-// subtransaction's effects. A no-op if the name is not found. M0118-0009.
-func (c *connTxState) notifyReleaseSavepoint(name string) {
+// endSubxacts closes the levels of the subtransactions above depth. A committed
+// one leaves its notifications to its parent (AtSubCommit_Notify); an aborted
+// one drops them (AtSubAbort_Notify), and SET ROLE and SET SESSION
+// AUTHORIZATION in it are undone. It reports whether the role changed.
+func (c *connTxState) endSubxacts(depth int, committed bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	idx := c.findNotifyLevel(name)
-	if idx <= 0 {
-		return
+	if len(c.pendingNotify) <= depth+1 {
+		return false
 	}
-	for i := idx; i < len(c.pendingNotify); i++ {
-		c.pendingNotify[idx-1].notifs = append(c.pendingNotify[idx-1].notifs, c.pendingNotify[i].notifs...)
-	}
-	c.pendingNotify = c.pendingNotify[:idx]
-}
-
-// notifyRollbackToSavepoint discards every notification queued since the named
-// savepoint was established (the named level and anything above it), keeping
-// the savepoint itself active as the current level — mirroring ROLLBACK TO
-// SAVEPOINT aborting the subtransaction's pending notifies. A no-op if the name
-// is not found. M0118-0009.
-func (c *connTxState) notifyRollbackToSavepoint(name string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	idx := c.findNotifyLevel(name)
-	if idx <= 0 {
-		return
-	}
-	c.pendingNotify[idx].notifs = nil
-	c.pendingNotify = c.pendingNotify[:idx+1]
-}
-
-// findNotifyLevel returns the index of the topmost notification level opened by
-// the named savepoint, or -1 if absent. Caller holds c.mu. M0118-0009.
-func (c *connTxState) findNotifyLevel(name string) int {
-	for i := len(c.pendingNotify) - 1; i >= 1; i-- {
-		if c.pendingNotify[i].name == name {
-			return i
+	ending := c.pendingNotify[depth+1:]
+	c.pendingNotify = c.pendingNotify[:depth+1]
+	if committed {
+		for _, lvl := range ending {
+			c.pendingNotify[depth].notifs = append(c.pendingNotify[depth].notifs, lvl.notifs...)
 		}
+		return false
 	}
-	return -1
+	if c.role() == ending[0].role {
+		return false
+	}
+	c.setRole(ending[0].role)
+	return true
 }
 
 // takePendingNotify flattens every level into a single FIFO slice and clears
@@ -495,7 +476,17 @@ func (c *connTxState) snapshotTxRoleIfNeeded() {
 	if !c.active || c.txRolePrior != nil {
 		return
 	}
-	c.txRolePrior = &roleSnapshot{c.NonSuperuserRole, c.SessionUser, c.SetRoleIsActive, c.ActiveRole}
+	prior := c.role()
+	c.txRolePrior = &prior
+}
+
+func (c *connTxState) role() roleSnapshot {
+	return roleSnapshot{c.NonSuperuserRole, c.SessionUser, c.SetRoleIsActive, c.ActiveRole}
+}
+
+func (c *connTxState) setRole(r roleSnapshot) {
+	c.NonSuperuserRole, c.SessionUser = r.nonSuperuserRole, r.sessionUser
+	c.SetRoleIsActive, c.ActiveRole = r.setRoleIsActive, r.activeRole
 }
 
 // RestoreTxRoleForRollback reverts every role change made inside the
@@ -506,10 +497,7 @@ func (c *connTxState) RestoreTxRoleForRollback() {
 	if c.txRolePrior == nil {
 		return
 	}
-	c.NonSuperuserRole = c.txRolePrior.nonSuperuserRole
-	c.SessionUser = c.txRolePrior.sessionUser
-	c.SetRoleIsActive = c.txRolePrior.setRoleIsActive
-	c.ActiveRole = c.txRolePrior.activeRole
+	c.setRole(*c.txRolePrior)
 	c.txRolePrior = nil
 	c.LocalRolePriorValue = nil
 	c.LocalSessionUserPriorValue = nil
