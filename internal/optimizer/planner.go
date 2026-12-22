@@ -301,6 +301,9 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// M0146-0034: record which index scan carries the ORDER BY, for the
 	// parallel post-pass that runs on this plan without the statement.
 	markIndexOrderRelied(node, stmt)
+	if st.foreignLeaves && plannerSet.EnableAsyncAppend {
+		markAsyncAppends(node, cat)
+	}
 	return node, int(scope.next - 1), nil
 }
 

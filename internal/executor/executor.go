@@ -110,6 +110,9 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		// child's own columns at identical positions.
 		return buildNode(p.Child, deformBoundBelow(p, bound), scope)
 	case *optimizer.CTEScan:
+		if p.RunsAsync() {
+			return buildNode(p.Child, bound, scope)
+		}
 		// CTEScan wraps the inlined CTE body. Use cteScanOp which materializes
 		// all rows on first Open() and replays them on subsequent Open() calls
 		// (same CTE declaration, same ctx.CTERowCache entry). This implements PostgreSQL's
@@ -442,6 +445,9 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		}
 		return maybeInstrument(p, newDistinctOnOp(p, child), scope), nil
 	case *optimizer.SetOp:
+		if p.AsyncAppend {
+			return buildAsyncAppend(p, scope)
+		}
 		left, err := buildNode(p.Left, deformBoundFull, scope)
 		if err != nil {
 			return nil, err
@@ -1278,14 +1284,14 @@ func (o *stmtCTEScopeOp) Open(ctx *Context) error {
 	o.trig = stmtAfterTriggers{}
 	defer o.enter()()
 	err := o.Operator.Open(ctx)
-	o.trig.noteErr(err)
+	o.trig.noteErr(o.ctx, err)
 	return err
 }
 
 func (o *stmtCTEScopeOp) Next() (TupleSlot, error) {
 	defer o.enter()()
 	slot, err := o.Operator.Next()
-	o.trig.noteErr(err)
+	o.trig.noteErr(o.ctx, err)
 	return slot, err
 }
 

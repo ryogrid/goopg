@@ -412,6 +412,8 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 		// delegates to whichever child is currently active.
 		case *setOp:
 			return v, nil
+		case *asyncAppendOp:
+			return v, nil
 		// Join operators — prefer the left (outer) child, fall back to right.
 		case *joinOp:
 			left, lerr := findScanLeaf(v.left)
@@ -530,6 +532,11 @@ func disableFilterReadAhead(op Operator) {
 		case *setOp:
 			disableFilterReadAhead(v.left)
 			op = v.right
+		case *asyncAppendOp:
+			for _, m := range v.members {
+				disableFilterReadAhead(m.op)
+			}
+			return
 		case *joinOp:
 			disableFilterReadAhead(v.left)
 			op = v.right
@@ -596,7 +603,7 @@ func findScanLeafForRel(op Operator, targetRel storage.RelFileNode, ctx *Context
 			op = v.inner
 		// setOp: implements currentTIDProvider but we can't check its
 		// target rel — fall back to generic findScanLeaf.
-		case *setOp:
+		case *setOp, *asyncAppendOp:
 			return nil, nil
 		// Join operators — recurse into both children.
 		case *joinOp:

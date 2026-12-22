@@ -121,7 +121,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 ## P12 — Remaining features
 
-- [ ] P12-1 Asynchronous append
+- [x] P12-1 Asynchronous append
 - [x] P12-2 SCRAM pass-through
 - [x] P12-3 Wait events
 
@@ -145,6 +145,8 @@ See the deviation table in the design README. Additional items found during impl
 - P7: differences from the original's plans are listed with reasons in the scan test; the main ones are in design 05. Existing goopg defects reported by the P7 agent, not yet confirmed, outside this work: `float8` arithmetic took NULL for 0 (fixed in d5c50de3d); a parameterised nested loop in a correlated subquery can use the wrong outer reference; an aggregate whose arguments are all outer columns is computed at the wrong level.
 - P9/P10: partitionwise joins and aggregates over foreign partitions, and hypothetical-set aggregates, run locally. The target of an UPDATE or DELETE is not pushed down in a join with an outer join, a subquery or a view in FROM (design 06 §5), because goopg plans some of these wrongly, with local tables too; lift this when the defects below are fixed. Steps whose plan differs from the original's are listed with reasons in the join and upper tests.
 - P11: ANALYZE of several tables is one transaction; relative `n_distinct` is stored as a number.
+- P12-1: differences are listed in design 08 §7 and, with reasons, in `postgres_fdw_async_test.go`. Most are plans that goopg makes differently without this feature too (no pruning by `<` and none at run time, no parameterized path into an append, no order pushed into an append).
+- P12-1 also fixed: a cursor first fetched after a savepoint and read on after `ROLLBACK TO` that savepoint returned its first rows again; it now fails as in PostgreSQL.
 - P13-0: user-defined operators are refused (0A000) in generated columns, index expressions and predicates, statistics expressions and partition keys. `CREATE DATABASE ... TEMPLATE` refuses functions and operators over user-defined types, and does not copy types, casts, aggregates, operator classes and collations.
 - Existing goopg defects reported by the P9/P10 agent, reproducible on local tables, outside this work. Wrong rows:
   - A merge LEFT JOIN claims the order of its nullable key: `GROUP BY` returns two NULL groups, `ORDER BY` has no Sort.

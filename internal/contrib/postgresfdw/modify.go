@@ -588,7 +588,10 @@ func (s *directState) ReScan() error {
 func (s *directState) Processed() int64 { return s.processed }
 
 // End is postgresEndDirectModify.
-func (s *directState) End() { s.res = nil }
+func (s *directState) End() error {
+	s.res = nil
+	return nil
+}
 
 // ---- TRUNCATE ----
 

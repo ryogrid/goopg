@@ -100,6 +100,7 @@ const (
 
 // IPC-type events  (PG_WAIT_IPC).
 const (
+	WaitAppendReady        = "AppendReady"
 	WaitSyncRep            = "SyncRep"
 	WaitCheckpointDone     = "CheckpointDone"
 	WaitCheckpointStart    = "CheckpointStart"

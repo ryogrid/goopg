@@ -15,7 +15,7 @@ type FdwExecRoutine interface {
     BeginForeignScan(*Context, *optimizer.ForeignScan) (ForeignScanState, error)
     ExplainForeignScan(*optimizer.ForeignScan, *ForeignExplain) error
 }
-type ForeignScanState interface { Next() (Row, storage.ItemPointer, error); ReScan() error; End() }
+type ForeignScanState interface { Next() (Row, storage.ItemPointer, error); ReScan() error; End() error }
 ```
 
 `internal/executor/foreign_modify.go` (and `internal/optimizer/foreignmodify.go` for the planner's side):

@@ -546,7 +546,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	endAfterTriggers := executor.BeginAfterTriggerQuery(ectx)
 	defer func() { _ = endAfterTriggers(false) }()
 	if err := op.Open(ectx); err != nil {
+		ectx.NoteStatementFailed()
 		_ = op.Close()
+		ectx.CloseSubPlans()
 		return nil, newExtendedQueryError(err)
 	}
 
@@ -573,13 +575,17 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			break
 		}
 		if err != nil {
+			ectx.NoteStatementFailed()
 			_ = op.Close()
+			ectx.CloseSubPlans()
 			return nil, newExtendedQueryError(err)
 		}
 		if schema != nil {
 			row := slot.Row()
 			if err := executor.CheckDisplayable(schema, row); err != nil {
+				ectx.NoteStatementFailed()
 				_ = op.Close()
+				ectx.CloseSubPlans()
 				return nil, newExtendedQueryError(err)
 			}
 			cells := make([][]byte, len(row))

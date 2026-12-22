@@ -46,6 +46,27 @@ Foreign leaves in scans come from 05 §2, routing and modification from 06 §4 a
 
 ## 7. Asynchronous append
 
-`async_capable` + `enable_async_append`. New `asyncAppendOp` over flattened UNION ALL, partition and inheritance members, never for an ordered append: per connection one request in flight, and readiness by `Conn.Ready()`.
-Two scans that share a connection are serialised through `pendingAreq` (`process_pending_request` :7529); before any other command is sent on a connection the pending request is completed.
-No goroutine other than the client's reader touches a connection. EXPLAIN shows `Async Foreign Scan`. Off by default upstream, therefore the last feature phase.
+Options `async_capable` (server, table; a join is capable if one side is) and the setting `enable_async_append` (on). `async_capable` is off by default, so nothing changes without it: costs are the
+same, as in PostgreSQL, and an Append without an asynchronous member still runs as `setOp`.
+
+**Planning** (`optimizer/asyncappend.go`). `markAsyncAppends` runs last, only for a statement with foreign tables. It marks the scans directly below an Append (UNION, UNION ALL, partitions, inheritance
+children) with `ForeignScan.Async` and the top link of the chain with `SetOp.AsyncAppend`. Never for a Merge Append or a parallel Append. `asyncCapableScan` is `mark_async_capable_plan`: projections and
+conditions between Append and scan belong to the scan in PostgreSQL; a one-time filter, a subquery with a volatile target list, and every other node make the member synchronous. An inlined CTE is no node.
+
+**Execution** (`executor/append_async.go`). `asyncAppendOp` is a port of `execAsync.c` and the `ExecAppendAsync*` functions, with the same order of requests, waits and results. It calls the wrapper through
+`ForeignAsyncScanState` (request, configure wait, notify). In an asynchronous scan `Next` returns `ErrNoAsyncRow` when the rows at hand are used up; projections and filters pass it on and can go on
+afterwards. The Append waits on the channels of `Conn.Ready()` and the statement's context, with the wait event `AppendReady`. All of it runs in the session's goroutine; no other goroutine than the
+client's reader touches a connection.
+
+**postgres_fdw** (`postgresfdw/scan_async.go`). At most one FETCH is in process on a connection, in `RemoteConn.PendingAreq`. Whoever wants to send another command first reads its result
+(`ProcessPending`); rows found then wait in the scan until the Append comes to it. A rescan and the end of a scan do so too. After an error, or when the statement is cancelled, `End` does not wait:
+the abort cancels the FETCH. `Context.StatementFailed` tells `End` about an error elsewhere in the plan. An error of the FETCH that is found only by `End` (`LIMIT`) is the error of the statement, as in
+PostgreSQL; `ForeignScanState.End` returns an error for that. `RELEASE SAVEPOINT` with a FETCH in process fails with "another command is already in progress", also as in PostgreSQL.
+
+Differences:
+
+- Synchronous members are opened after the first requests, not before, because `Open` of a goopg operator can do much of the work (sort, hash). A nested Append with a scan on the same connection
+  therefore completes the outer request when it is opened.
+- The foreign members of a partitioned or inherited target of UPDATE or DELETE are read one after the other (06 §4), so EXPLAIN shows `Foreign Scan` there and not `Async Foreign Scan`.
+- There is no pruning when the Append starts, so no `Subplans Removed` and no member that is `never executed`.
+- The formats JSON, XML and YAML of EXPLAIN have no `Async Capable`, as they have no `Parallel Aware`. The node type is `Foreign Scan`.

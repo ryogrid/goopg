@@ -23,6 +23,10 @@ type scanState struct {
 	conn *RemoteConn
 
 	cursor remoteCursor
+	// declared is cursor_exists. Unlike cursor.open it stays when a rollback on
+	// the remote server closes the cursor. The next FETCH fails then: with a new
+	// cursor the scan would return rows again.
+	declared bool
 	// params are the values the cursor was made with; stale says that they have
 	// to be read again before the next row.
 	params []*string
@@ -36,6 +40,8 @@ type scanState struct {
 	fetchCt2  int // Min(# of fetches done, 2)
 	eofRemote bool
 	failed    bool // the abort of the transaction closes the cursor
+
+	pending *pendingFetch // set if the scan is asynchronous
 }
 
 // BeginForeignScan is postgresBeginForeignScan.
@@ -71,37 +77,42 @@ func (Routine) BeginForeignScan(ctx *executor.Context, scan *optimizer.ForeignSc
 // Next is postgresIterateForeignScan.
 func (s *scanState) Next() (executor.Row, storage.ItemPointer, error) {
 	row, tid, err := s.nextRow()
-	if err != nil && err != executor.EOF {
+	if err != nil && err != executor.EOF && err != executor.ErrNoAsyncRow {
 		s.failed = true
 	}
 	return row, tid, err
 }
 
 func (s *scanState) nextRow() (executor.Row, storage.ItemPointer, error) {
+	if s.pending != nil && !s.hasRow() {
+		return nil, storage.ItemPointer{}, executor.ErrNoAsyncRow
+	}
 	if s.stale {
 		if err := s.readParams(); err != nil {
 			return nil, storage.ItemPointer{}, err
 		}
 	}
-	if !s.cursor.open {
+	if !s.declared {
 		if err := s.createCursor(); err != nil {
 			return nil, storage.ItemPointer{}, err
 		}
 	}
-	if s.batch == nil || s.next >= s.batch.NumRows() {
+	if !s.hasRow() {
 		// No point in another fetch if we already detected EOF, though.
 		if !s.eofRemote {
 			if err := s.fetchMoreData(); err != nil {
 				return nil, storage.ItemPointer{}, err
 			}
 		}
-		if s.batch == nil || s.next >= s.batch.NumRows() {
+		if !s.hasRow() {
 			return nil, storage.ItemPointer{}, executor.EOF
 		}
 	}
 	s.next++
 	return s.makeRow(s.batch, s.next-1)
 }
+
+func (s *scanState) hasRow() bool { return s.batch != nil && s.next < s.batch.NumRows() }
 
 // readParams is process_query_params. Upstream is told whether a parameter may
 // have changed since the cursor was made; here the values are compared.
@@ -123,6 +134,7 @@ func (s *scanState) readParams() error {
 	})
 	s.params = params
 	if !s.cursor.open {
+		s.forget()
 		return nil
 	}
 	if !same {
@@ -150,12 +162,19 @@ func paramTexts(ctx *executor.Context, types []catalog.Type, vals []executor.Dat
 // ReScan is postgresReScanForeignScan. With parameters the work is left to the
 // next Next, which knows them.
 func (s *scanState) ReScan() error {
+	if s.fetching() {
+		if err := s.fetchEnd(s.ctx); err != nil {
+			return err
+		}
+	}
 	if len(s.scan.FdwExprs) > 0 {
 		s.stale = true
 		return nil
 	}
 	if !s.cursor.open {
-		return nil // nothing was read yet, or the cursor went with its transaction
+		// Nothing was read yet, or the cursor went with its transaction.
+		s.forget()
+		return nil
 	}
 	return s.rewind()
 }
@@ -186,8 +205,14 @@ func (s *scanState) restart(sql string) error {
 	if sql[0] == 'C' {
 		s.conn.removeCursor(&s.cursor)
 	}
-	s.batch, s.next, s.fetchCt2, s.eofRemote = nil, 0, 0, false
+	s.forget()
+	s.declared = s.cursor.open
 	return nil
+}
+
+// forget has the scan start with a new cursor.
+func (s *scanState) forget() {
+	s.declared, s.batch, s.next, s.fetchCt2, s.eofRemote = false, nil, 0, 0, false
 }
 
 // createCursor is create_cursor.
@@ -209,17 +234,26 @@ func (s *scanState) createCursor() error {
 		return s.conn.ReportError(res, s.priv.sql)
 	}
 	s.conn.addCursor(&s.cursor)
-	s.batch, s.next, s.fetchCt2, s.eofRemote = nil, 0, 0, false
+	s.forget()
+	s.declared = true
 	return nil
 }
 
 // fetchMoreData is fetch_more_data.
 func (s *scanState) fetchMoreData() error {
 	s.batch = nil
-	res, err := s.conn.ExecQuery(s.ctx, fmt.Sprintf("FETCH %d FROM c%d", s.priv.fetchSize, s.cursor.number))
+	res, err := s.conn.ExecQuery(s.ctx, s.fetchSQL())
 	if err != nil {
 		return err
 	}
+	return s.storeBatch(res)
+}
+
+func (s *scanState) fetchSQL() string {
+	return fmt.Sprintf("FETCH %d FROM c%d", s.priv.fetchSize, s.cursor.number)
+}
+
+func (s *scanState) storeBatch(res *client.Result) error {
 	// On error, report the original query, not the FETCH.
 	if res == nil || res.Status != client.TuplesOK {
 		return s.conn.ReportError(res, s.priv.sql)
@@ -281,12 +315,30 @@ func (s *scanState) columnContext(i, j int) string {
 
 // End is postgresEndForeignScan. After an error the abort of the transaction
 // closes the cursor.
-func (s *scanState) End() {
-	if !s.cursor.open || s.failed || stmtContext(s.ctx).Err() != nil || !s.conn.usable() {
-		return
+func (s *scanState) End() error {
+	if !s.cursor.open || s.ctx.StatementFailed() || stmtContext(s.ctx).Err() != nil {
+		return nil
 	}
-	res, err := s.conn.ExecQuery(s.ctx, fmt.Sprintf("CLOSE c%d", s.cursor.number))
-	if err == nil && res != nil && res.Status == client.CommandOK {
-		s.conn.removeCursor(&s.cursor)
+	if s.pending != nil && s.pending.err != nil {
+		return s.pending.err
 	}
+	if s.failed {
+		return nil
+	}
+	if err := s.conn.ProcessPending(s.ctx); err != nil {
+		return err
+	}
+	if !s.conn.usable() {
+		return nil
+	}
+	sql := fmt.Sprintf("CLOSE c%d", s.cursor.number)
+	res, err := s.conn.ExecQuery(s.ctx, sql)
+	if err != nil {
+		return err
+	}
+	if res == nil || res.Status != client.CommandOK {
+		return s.conn.ReportError(res, sql)
+	}
+	s.conn.removeCursor(&s.cursor)
+	return nil
 }

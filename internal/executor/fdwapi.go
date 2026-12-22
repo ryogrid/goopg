@@ -38,7 +38,8 @@ type ForeignScanState interface {
 	ReScan() error
 	// End is EndForeignScan. It is called once, after an error too, and must
 	// not wait for a server that has failed.
-	End()
+	// An error of End is that of the statement, if it has no other.
+	End() error
 }
 
 // ForeignExplain is the part of ExplainState that wrappers use.
@@ -167,6 +168,9 @@ func foreignScanName(p *optimizer.ForeignScan) string {
 	case optimizer.ForeignDelete:
 		return "Foreign Delete"
 	}
+	if p.Async {
+		return "Async Foreign Scan"
+	}
 	return "Foreign Scan"
 }
 
@@ -287,6 +291,8 @@ type foreignScanOp struct {
 	ncols int
 	// target is what a scan with an Operation changes.
 	target *optimizer.ForeignTarget
+	// areq is set if an Append runs the scan asynchronously.
+	areq *AsyncRequest
 	// vanished is set for an inheritance child dropped before it was locked.
 	vanished bool
 }
@@ -303,7 +309,9 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 		if o.ctx == ctx {
 			return o.state.ReScan()
 		}
-		o.end()
+		if err := o.end(); err != nil {
+			return err
+		}
 	}
 	tbl := o.plan.Table
 	if !o.plan.Planned {
@@ -339,6 +347,9 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 			return err
 		}
 		o.state = state
+		if o.areq != nil {
+			return o.areq.setState(state)
+		}
 		return nil
 	}
 	if o.target == nil {
@@ -402,16 +413,20 @@ func computeVirtual(ctx *Context, cols []optimizer.VirtualColumn, row Row) error
 	return nil
 }
 
-func (o *foreignScanOp) end() {
-	if o.state != nil {
-		o.state.End()
-		o.state = nil
+func (o *foreignScanOp) end() error {
+	if o.state == nil {
+		return nil
 	}
+	err := o.state.End()
+	o.state = nil
+	if o.areq != nil {
+		o.areq.state = nil
+	}
+	return err
 }
 
 func (o *foreignScanOp) Close() error {
-	o.end()
-	return nil
+	return o.end()
 }
 
 // scansForeignTable reports a foreign scan with at most a filter above it.

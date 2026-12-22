@@ -41,6 +41,7 @@ import (
 //	                to which they return (saved.changes and saved.reset there)
 //	\copy ... | l   a COPY, with its input lines, in a session of its own
 //	\cancel QUERY   cancels it while the remote server sleeps
+//	\fetch QUERY    waits until s2 has got the FETCH that the query leaves behind
 
 const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 
@@ -305,6 +306,9 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 			reply = l.runAll(arg, nil, false)
 			<-done
 			waitRemote(t, remote, "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'", "0")
+		case `\fetch`:
+			reply = l.runAll(arg, nil, false)
+			waitRemote(t, remote, "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'seq_s2' AND query LIKE 'FETCH %'", "1")
 		case `\remote`:
 			remote.Exec(t, arg)
 			log.statements(t)

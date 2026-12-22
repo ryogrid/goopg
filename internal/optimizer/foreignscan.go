@@ -65,6 +65,10 @@ type ForeignScan struct {
 	Virtual    []VirtualColumn // to compute, of the needed ones
 	FdwExprs   []Expr
 	FdwPrivate any
+	// AsyncCapable says that the wrapper can run the scan asynchronously, and
+	// Async that the Append above it does (async_capable of the plan node).
+	AsyncCapable bool
+	Async        bool
 
 	// Rels are the tables of a join or an upper relation (scanrelid 0). Table
 	// then has the output columns only, and relCols says what they show.

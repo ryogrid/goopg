@@ -498,8 +498,8 @@ func (it *OpIterator) Open(ctx *Context) error {
 	it.trig = stmtAfterTriggers{}
 	saved := it.trig.swapIn(ctx)
 	err := opOpen(it.tree, it.rootIdx, ctx)
+	it.trig.noteErr(ctx, err)
 	it.trig.swapOut(ctx, saved)
-	it.trig.noteErr(err)
 	return err
 }
 
@@ -509,9 +509,9 @@ func (it *OpIterator) Next() (TupleSlot, error) {
 	it.dst.Reset()
 	saved := it.trig.swapIn(it.ctx)
 	err := opNext(it.tree, it.rootIdx, &it.dst)
+	it.trig.noteErr(it.ctx, err)
 	it.trig.swapOut(it.ctx, saved)
 	if err != nil {
-		it.trig.noteErr(err)
 		return nil, err
 	}
 	if !it.dst.HasRow {

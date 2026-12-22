@@ -2144,6 +2144,20 @@ func statementCanceled(err error) *ExecError {
 	return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
 }
 
+// NoteStatementFailed is called before the plan of a failed statement is closed.
+func (c *Context) NoteStatementFailed() {
+	if c != nil && c.afterTrigQuery != nil {
+		c.afterTrigQuery.failed = true
+	}
+}
+
+// StatementFailed says to an operator that is being closed that the transaction
+// or subtransaction aborts next. PostgreSQL does not shut the plan down then, so
+// work that the abort makes unnecessary is to be left out.
+func (c *Context) StatementFailed() bool {
+	return c.afterTrigQuery != nil && c.afterTrigQuery.failed
+}
+
 // checkInterrupts is CHECK_FOR_INTERRUPTS.
 func checkInterrupts(ctx *Context) error {
 	if ctx != nil && ctx.Ctx != nil {

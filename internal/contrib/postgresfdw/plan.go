@@ -36,6 +36,7 @@ type scanSettings struct {
 	startupCost       float64
 	tupleCost         float64
 	fetchSize         int
+	asyncCapable      bool
 }
 
 // relPrivate is PgFdwRelationInfo with the names of the C fields.
@@ -87,6 +88,10 @@ func (o *scanSettings) apply(ctx *executor.Context, opts []optimizer.ForeignOpti
 		case "fetch_size":
 			if v, ok := parseInt(opt.Value); ok {
 				o.fetchSize = v
+			}
+		case "async_capable":
+			if o.asyncCapable, err = optionBool(opt.Name, opt.Value); err != nil {
+				return nil, err
 			}
 		case "fdw_startup_cost":
 			if v, ok := parseReal(opt.Value); ok && server {
@@ -533,7 +538,7 @@ func (Routine) GetForeignPlan(c *optimizer.FdwRelContext, best *optimizer.Path) 
 			priv.retrievedAttrs = append(priv.retrievedAttrs, i+1)
 		}
 	}
-	plan := &optimizer.ForeignPlan{LocalQuals: p.localConds, FdwPrivate: priv}
+	plan := &optimizer.ForeignPlan{LocalQuals: p.localConds, FdwPrivate: priv, AsyncCapable: p.asyncCapable}
 	if pp.joins != nil {
 		plan.LocalJoinQuals = pp.joins.local
 	}

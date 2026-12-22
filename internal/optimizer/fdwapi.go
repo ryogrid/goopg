@@ -101,6 +101,9 @@ type ForeignPlan struct {
 	FdwExprs []Expr
 	// FdwPrivate is for the wrapper alone.
 	FdwPrivate any
+	// AsyncCapable is IsForeignPathAsyncCapable: the state that
+	// BeginForeignScan returns is an executor.ForeignAsyncScanState.
+	AsyncCapable bool
 }
 
 // ErrFdwSessionRequired says that a statement reads a foreign table and has to

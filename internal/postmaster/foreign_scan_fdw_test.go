@@ -242,11 +242,12 @@ func (s *memScan) ReScan() error {
 	return nil
 }
 
-func (s *memScan) End() {
+func (s *memScan) End() error {
 	s.f.event("end(%s)", s.plan.src)
 	s.f.mu.Lock()
 	s.f.open--
 	s.f.mu.Unlock()
+	return nil
 }
 
 func (f *memFdw) ExplainForeignScan(scan *optimizer.ForeignScan, es *executor.ForeignExplain) error {

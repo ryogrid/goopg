@@ -92,7 +92,7 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	n.Planned, n.ctx, n.path = true, c, best
 	n.Needed = append([]bool(nil), c.Needed...)
 	AddColumns(fp.LocalQuals, n.Needed)
-	n.FdwExprs, n.FdwPrivate = fp.FdwExprs, fp.FdwPrivate
+	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
 	// The rows of the node, which local quals reduce further.
 	n.EstRelRows = int64(best.Rows)
 	local := fp.LocalQuals[:len(fp.LocalQuals):len(fp.LocalQuals)]

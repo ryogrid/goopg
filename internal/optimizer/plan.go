@@ -3744,6 +3744,9 @@ type SetOp struct {
 	// the path that built it, so the next link up can order its whole chain
 	// (parallelappendorder.go). nil on every other node.
 	appendArms []parallelAppendArm
+	// AsyncAppend is set on the top link of an Append that has members with
+	// ForeignScan.Async (nasyncplans > 0).
+	AsyncAppend bool
 }
 
 func (n *SetOp) Pos() int       { return n.pos }

@@ -85,6 +85,7 @@ func foreignJoinOK(c *optimizer.FdwRelContext) *relPrivate {
 		conn: outer.conn, relStartup: -1, relTotal: -1, retrievedRows: -1, remoteSel: 1}
 	p.useRemoteEstimate = outer.useRemoteEstimate || inner.useRemoteEstimate
 	p.fetchSize = max(outer.fetchSize, inner.fetchSize)
+	p.asyncCapable = outer.asyncCapable || inner.asyncCapable
 	if !outer.useRemoteEstimate {
 		p.conn = inner.conn
 	}

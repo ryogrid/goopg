@@ -1,0 +1,16 @@
+CREATE TABLE base_tbl1 (a int, b int, c text);
+CREATE TABLE base_tbl2 (a int, b int, c text);
+CREATE TABLE base_tbl3 (a int, b int, c text);
+CREATE TABLE base_tbl4 (a int, b int, c text);
+CREATE TABLE base_tbl5 (a int, b int, c text);
+CREATE TABLE base_tbl (a int, b int);
+INSERT INTO base_tbl VALUES (1, 11), (2, 22), (3, 33);
+CREATE FUNCTION slow(i int, seconds float8) RETURNS int LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(seconds); RETURN i; END';
+CREATE VIEW slow1 AS SELECT slow(1, 2) AS a, 1 AS b, 'x'::text AS c;
+CREATE VIEW slow2 AS SELECT slow(2, 2) AS a, 2 AS b, 'y'::text AS c;
+CREATE VIEW sleeper AS SELECT slow(1, 30) AS a, 1 AS b, 'z'::text AS c;
+CREATE TABLE late (a int, b int, c text);
+INSERT INTO late SELECT i, i, 'late' FROM generate_series(1, 300) i;
+CREATE VIEW laterr AS SELECT 1 / (250 - a) AS a, b, c FROM late;
+CREATE VIEW nap AS SELECT slow(i, 0.35) AS a, i AS b, 'n'::text AS c FROM generate_series(1, 2) i;
+CREATE VIEW naperr AS SELECT 1 / slow(0, 0.5) AS a, 1 AS b, 'e'::text AS c;

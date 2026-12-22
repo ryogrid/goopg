@@ -190,6 +190,13 @@ func markScanBorrowChain(op Operator) {
 				markScanBorrowChain(o.right)
 			}
 			return
+		case *asyncAppendOp:
+			for _, m := range o.members {
+				if m.areq == nil {
+					markScanBorrowChain(m.op)
+				}
+			}
+			return
 		default:
 			return
 		}

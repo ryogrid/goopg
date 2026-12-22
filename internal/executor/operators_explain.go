@@ -9224,15 +9224,7 @@ func appendRelMergeKeyParts(p *optimizer.SetOp, reg *subPlanReg, qualify bool) (
 }
 
 func setOpAppendBranches(p *optimizer.SetOp, out []optimizer.Node) []optimizer.Node {
-	for _, side := range [...]optimizer.Node{p.Left, p.Right} {
-		if inner, ok := side.(*optimizer.SetOp); ok && setOpRendersAsAppend(inner) &&
-			(len(inner.MergeKeys) > 0) == (len(p.MergeKeys) > 0) {
-			out = setOpAppendBranches(inner, out)
-			continue
-		}
-		out = append(out, side)
-	}
-	return out
+	return append(out, optimizer.AppendMembers(p)...)
 }
 
 // joinLabel renders PG's EXPLAIN node name for a join, mirroring the
