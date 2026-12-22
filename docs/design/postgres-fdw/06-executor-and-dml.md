@@ -13,15 +13,13 @@ Current state: [appendix a3](appendix/a3-current-planner-executor.md) §3–4.
 ```go
 type FdwExecRoutine interface {
     BeginForeignScan(*Context, *optimizer.ForeignScan) (ForeignScanState, error)
-    BeginDirectModify(*Context, *optimizer.ForeignScan) (ForeignScanState, error)
-    BeginForeignModify(*Context, *ForeignModifyTarget) (ForeignModifyState, error)
-    ExecForeignTruncate(*Context, []*catalog.Table, TruncateOpts) error
-    AnalyzeForeignTable(*Context, *catalog.Table, AnalyzeOpts) (*ForeignSample, error)
-    ImportForeignSchema(*Context, *parser.ImportForeignSchemaStmt, ServerRef) ([]string, error)
-    ExplainForeignScan(...); ExplainForeignModify(...); ExplainDirectModify(...)
+    ExplainForeignScan(*optimizer.ForeignScan, *ForeignExplain) error
 }
-type ForeignScanState interface { Next() (Row, *RemoteTID, error); ReScan(*Context) error; End() error }
+type ForeignScanState interface { Next() (Row, storage.ItemPointer, error); ReScan() error; End() }
 ```
+
+The callbacks of P8 (modification, direct modification, TRUNCATE) and P11 (ANALYZE, IMPORT FOREIGN SCHEMA) are added together with the code that calls them; until then
+the statements raise what PostgreSQL raises for a wrapper without the callback. `End` returns nothing: it runs after errors too, when there is nobody to report to.
 
 The handler function's module symbol selects the routine (01 §5): plan-side and exec-side
 objects are registered together under the symbol `postgres_fdw_handler`.
