@@ -19108,8 +19108,16 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "text[]"}
 		case "array_construct":
 			// ARRAY[e1,...] constructor: return element type with [] suffix.
+			// Elements that are arrays themselves (ARRAY[[1,2],[3,4]],
+			// ARRAY[ARRAY[1]], ARRAY[int[] column]) build a multidimensional
+			// array of the SAME array type: PG arrays carry no dimension
+			// count in their type (transformArrayExpr's multidims case).
+			// M0149-0001h1a41.
 			if len(x.Args) > 0 {
 				et := exprType(x.Args[0])
+				if et.IsArray || strings.HasSuffix(et.Name, "[]") {
+					return et
+				}
 				if et.Name != "" {
 					return catalog.Type{Name: et.Name + "[]"}
 				}
@@ -19128,7 +19136,17 @@ func exprType(e Expr) catalog.Type {
 			// Return element type: check array_construct args, subquery schema, or array type name.
 			if len(x.Args) > 0 {
 				if fc, ok := x.Args[0].(*FuncCall); ok && fc.Name == "array_construct" && len(fc.Args) > 0 {
-					return exprType(fc.Args[0])
+					// The element of a multidimensional constructor is the
+					// scalar, however many subscripts (refrestype).
+					et := exprType(fc.Args[0])
+					if et.IsArray {
+						et.IsArray = false
+						return et
+					}
+					if base, ok := strings.CutSuffix(et.Name, "[]"); ok {
+						return catalog.Type{Name: base}
+					}
+					return et
 				}
 				// Subquery base: infer element type from subquery output schema.
 				if sq, ok := x.Args[0].(*SubqueryExpr); ok && sq.Plan != nil {

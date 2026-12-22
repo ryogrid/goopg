@@ -19617,7 +19617,8 @@ Movement: none — wire metadata fix; psql and the regress / plan instruments do
     - Regress: domain 375→371 vs HEAD \(inventory 379→371\); 9 other pg\_typeof cases unchanged\. Found nearby: M0150\-0127\.
   - Progress 2026\-12\-23 \(slice 5\): exprType types a subscript / slice from its container \(`f\[1\]` keeps varchar\(3\), `f\[1:1\]` is varchar\(3\)\[\] — the slice was typed as its element\); a plain reference to a `d\[\]` column is sent as the domain array type \(SchemaColumn\.DomainArrayOID via the origins stamp; setDomainArrayWireType at the four RowDescription builders\); TestDomainArrayWireTypeAndSubscriptTypes\.
     - Regress: 19\-case A/B unchanged \(RowDescription types are not in psql text output\)\.
-    - Still open here: whole\-row wire type \(record\); domain columns — the wire type of a domain\-array expression that is not a plain reference \(`c\[1:1\]`, `coalesce\(c, c\)`\) and of a view column over a `d\[\]` column, pg\_typeof of a view column over a domain column \(view columns carry no DeclaredTypeName\), `y\[1\]` of `vdom\[\]` loses the base typmod \(planner column types carry only the base; DeclaredTypeName must reach scans / ColumnRef without leaking into derived expressions\); `pg\_typeof\(array\[\[1\]\]\)` is text; UNION / array typmods; pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change\); void ORDER BY / DISTINCT \(42883, for every type without a btree opclass\)\.
+  - Progress 2026\-12\-23 \(slice 6\): a multidimensional ARRAY constructor is typed as its element array type \(was text\), and subscripts of it as the scalar; TestPgTypeofMultidimArrayConstructor\. Regress: 15\-case A/B identical\. Found nearby: M0150\-0128\.
+    - Still open here: whole\-row wire type \(record\); domain columns — the wire type of a domain\-array expression that is not a plain reference \(`c\[1:1\]`, `coalesce\(c, c\)`\) and of a view column over a `d\[\]` column, pg\_typeof of a view column over a domain column \(view columns carry no DeclaredTypeName\), `y\[1\]` of `vdom\[\]` loses the base typmod \(planner column types carry only the base; DeclaredTypeName must reach scans / ColumnRef without leaking into derived expressions\); UNION / array typmods; pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change\); void ORDER BY / DISTINCT \(42883, for every type without a btree opclass\)\.
 - [ ] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
@@ -21562,6 +21563,12 @@ completion path.
   Origin: M0149\-0001h1a41
   - Proof: `create table it\(c int\[\]\); select c\[1\] from it group by c` errors on goopg \(also `c\[1\]\+0`\); PG returns the element\.
   - Scope: resolveExprAfterAggregate has no ArraySubscriptExpr arm; resolve the base against the grouped columns and build array\_subscript / array\_slice as resolveExpr does\.
+- [ ] **M0150-0128 — array\_dims / array\_ndims / array\_length treat a multidimensional array as one dimension** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked; wrong results\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a41
+  - Proof: `select array\_dims\('\{\{1,2\},\{3,4\}\}'::int\[\]\), array\_ndims\(\.\.\.\), array\_length\(\.\.\., 1\)` gives `\[1:4\] \| 1 \| 4` on goopg; PG gives `\[1:2\]\[1:2\] \| 2 \| 2` \(cardinality 4 matches\)\. The constructor `array\[\[1,2\],\[3,4\]\]` gives the same\.
+  - Scope: the array functions read the element list without the dimension metadata \(arrayfuncs\.c array\_dims / array\_ndims / array\_length read ARR\_NDIM / ARR\_DIMS\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

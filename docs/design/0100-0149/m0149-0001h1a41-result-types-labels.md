@@ -1,6 +1,6 @@
 # Result types and labels that differ from PG 18.3 (M0149-0001h1a41)
 
-Status: in progress (2026-12-23), slices 1–5
+Status: in progress (2026-12-23), slices 1–6
 
 The task lists result types (RowDescription type OIDs, `pg_typeof`) and
 column labels where goopg differs from PG. Re-probed on 2026-12-23 against
@@ -122,6 +122,26 @@ rowsecurity, name, aggregates and strings are unchanged.
     json/jsonb, rowtypes, views and others): no line moved. psql's text
     output does not show RowDescription types.
 
+## Slice 6 (landed)
+
+- Multidimensional ARRAY constructors were typed as text.
+  - The inner `[1]` of `ARRAY[[1]]` is itself an `array_construct`, so
+    `exprType` appended a second `[]` (`int4[][]`), which no type name
+    matches.
+  - PG array types carry no dimension count: an ARRAY whose elements are
+    arrays is a multidimensional array of the same array type
+    (transformArrayExpr). `array_construct` now returns the element's type
+    when the element is an array. This covers `ARRAY[[1]]`,
+    `ARRAY[ARRAY[1]]` and ARRAY over an array column.
+  - A subscript of a constructor typed as the first element, so
+    `(ARRAY[[1,2],[3,4]])[1][2]` was `integer[]`. It is now the scalar
+    element, as refrestype is.
+- Verification: probes match PG (`pg_typeof` and `\gdesc`);
+  `TestPgTypeofMultidimArrayConstructor` (mutation-checked). Regress A/B
+  over 15 cases: identical diffs.
+- Found nearby: array\_dims / array\_ndims / array\_length treat a
+  multidimensional array as one dimension (M0150-0128).
+
 ## Still open on the task
 
 - `select wt from wt` is `record`; PG gives the rowtype. The RowExpr now
@@ -142,7 +162,6 @@ rowsecurity, name, aggregates and strings are unchanged.
     `Column.DeclaredTypeName` would have to reach the scan schema and
     ColumnRef, without leaking into derived expressions, where PG gives the
     base type (`x + 1` is integer).
-- `pg_typeof(array[[1]])` is text; PG gives integer[].
 - Typmods: a UNION keeps the left branch's typmod, where PG gives -1 when
   the branches differ. `array[vc]` and `array[nu]` drop the element
   typmod, which PG keeps.

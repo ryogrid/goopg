@@ -69,3 +69,17 @@ func TestPgTypeofDomainColumns(t *testing.T) {
 		}
 	}
 }
+
+// TestPgTypeofMultidimArrayConstructor pins the type of a multidimensional
+// ARRAY constructor: elements that are arrays build an array of the same
+// array type (PG array types carry no dimension count), and any number of
+// subscripts on it yields the scalar element. Expected values are PG 18.3's.
+// M0149-0001h1a41.
+func TestPgTypeofMultidimArrayConstructor(t *testing.T) {
+	ctx, _, cleanup := newDDLFixture(t)
+	t.Cleanup(cleanup)
+	q := "SELECT pg_typeof(array[[1]])::text, pg_typeof(array[array[1]])::text, pg_typeof(array[['a']])::text, pg_typeof((array[[1,2],[3,4]])[2][1])::text, (array[[1,2],[3,4]])[2][1]"
+	if got, want := strings.Join(renderRows(runSQL(t, ctx, q)), ";"), "integer[]|integer[]|text[]|integer|3"; got != want {
+		t.Errorf("got %q, want PG's %q", got, want)
+	}
+}
