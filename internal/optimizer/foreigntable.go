@@ -20,6 +20,11 @@ func RequireForeignRoutine(cat catalog.Catalog, tbl *catalog.Table) error {
 	return err
 }
 
+// ForeignRoutineOf returns the server and the routine of a foreign table.
+func ForeignRoutineOf(cat catalog.Catalog, tbl *catalog.Table) (*catalog.ForeignServer, FdwPlanRoutine, error) {
+	return foreignRoutine(cat, tbl)
+}
+
 // foreignRoutine returns the server and the routine of a foreign table.
 func foreignRoutine(cat catalog.Catalog, tbl *catalog.Table) (*catalog.ForeignServer, FdwPlanRoutine, error) {
 	// get_relation_info checks the restriction before it looks at the wrapper.

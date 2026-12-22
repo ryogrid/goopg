@@ -3111,6 +3111,9 @@ type Insert struct {
 	// view. M0119-0004 slice-365 follow-up.
 	ViewCheckQual Expr
 	ViewCheckName string
+
+	// Foreign is set if Table is a foreign table (foreignmodify.go).
+	Foreign *ForeignTarget
 }
 
 func (n *Insert) Pos() int       { return n.pos }
@@ -3360,6 +3363,9 @@ type Update struct {
 	// against the post-SET row before it is written back.
 	ViewCheckQual Expr
 	ViewCheckName string
+
+	// Foreign is as in Insert. Set and the From fields are empty then.
+	Foreign *ForeignTarget
 }
 
 func (n *Update) Pos() int       { return n.pos }
@@ -3384,6 +3390,9 @@ type Delete struct {
 	UsingScans  []Node // one per USING table (may be SeqScan or subquery node)
 	UsingSchema Schema
 	UsingPred   Expr
+
+	// Foreign is as in Update.
+	Foreign *ForeignTarget
 }
 
 func (n *Delete) Pos() int       { return n.pos }

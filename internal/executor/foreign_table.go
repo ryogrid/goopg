@@ -115,7 +115,61 @@ func checkForeignTruncate(ctx *Context, tbl *catalog.Table, only bool) error {
 		if err := requireForeignRoutine(ctx, t); err != nil {
 			return err
 		}
-		return &ExecError{Code: "0A000", Message: fmt.Sprintf("cannot truncate foreign table \"%s\"", t.Name)}
+		if _, _, err := foreignTruncateRoutine(ctx, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func foreignTruncateRoutine(ctx *Context, tbl *catalog.Table) (FdwModifyRoutine, *catalog.ForeignServer, error) {
+	srv, routine, err := optimizer.ForeignRoutineOf(ctxPlanCatalog(ctx), tbl)
+	if err != nil {
+		return nil, nil, planErrorAsExec(err)
+	}
+	r, ok := routine.(FdwModifyRoutine)
+	if !ok {
+		return nil, nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("cannot truncate foreign table \"%s\"", tbl.Name)}
+	}
+	return r, srv, nil
+}
+
+// truncateForeign is the part of ExecuteTruncateGuts that has each server empty
+// its tables. Unlike there it comes before the local tables, which an error could
+// not always bring back.
+func truncateForeign(ctx *Context, entries []*truncateTableEntry, cascade, restartSeqs bool) error {
+	type group struct {
+		routine FdwModifyRoutine
+		srv     *catalog.ForeignServer
+		tables  []*catalog.Table
+	}
+	var groups []*group
+	seen := map[uint32]bool{}
+	for _, e := range entries {
+		tree := []*catalog.Table{e.tbl}
+		if !e.only {
+			tree = relationTree(ctx, e.tbl)
+		}
+		for _, t := range tree {
+			if t.ForeignServerName == "" || seen[t.OID] {
+				continue
+			}
+			seen[t.OID] = true
+			routine, srv, err := foreignTruncateRoutine(ctx, t)
+			if err != nil {
+				return err
+			}
+			i := slices.IndexFunc(groups, func(g *group) bool { return g.srv.OID == srv.OID })
+			if i < 0 {
+				i, groups = len(groups), append(groups, &group{routine: routine, srv: srv})
+			}
+			groups[i].tables = append(groups[i].tables, t)
+		}
+	}
+	for _, g := range groups {
+		if err := g.routine.ExecForeignTruncate(ctx, g.srv, g.tables, cascade, restartSeqs); err != nil {
+			return err
+		}
 	}
 	return nil
 }

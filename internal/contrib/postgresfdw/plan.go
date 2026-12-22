@@ -403,6 +403,11 @@ type scanPrivate struct {
 	retrievedAttrs []int
 	fetchSize      int
 	paramTypes     []catalog.Type // of FdwExprs
+
+	// What PlanDirectModify needs to make another statement of the scan: the
+	// relation, and its conditions in the order they are sent.
+	rel         *relPrivate
+	remoteConds []rexpr.Node
 }
 
 // GetForeignPlan is postgresGetForeignPlan.
@@ -417,11 +422,20 @@ func (Routine) GetForeignPlan(c *optimizer.FdwRelContext, best *optimizer.Path) 
 	if err != nil {
 		return nil, err
 	}
-	priv := &scanPrivate{sql: stmt.SQL, retrievedAttrs: stmt.RetrievedAttrs, fetchSize: p.fetchSize}
+	priv := &scanPrivate{sql: stmt.SQL, retrievedAttrs: stmt.RetrievedAttrs, fetchSize: p.fetchSize, rel: p, remoteConds: remote}
 	plan := &optimizer.ForeignPlan{LocalQuals: p.localConds, FdwPrivate: priv}
 	if pp.joins != nil {
 		plan.LocalJoinQuals = pp.joins.local
 	}
+	if plan.FdwExprs, priv.paramTypes, err = p.paramExprs(params); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+// paramExprs returns the expressions that supply the parameters of a remote
+// statement, and the types they are written as.
+func (p *relPrivate) paramExprs(params *Params) (exprs []optimizer.Expr, types []catalog.Type, err error) {
 	for _, n := range params.List {
 		var src optimizer.Expr
 		switch x := n.(type) {
@@ -431,12 +445,12 @@ func (Routine) GetForeignPlan(c *optimizer.FdwRelContext, best *optimizer.Path) 
 			src = x.Source
 		}
 		if src == nil {
-			return nil, internalError("a remote parameter has no expression")
+			return nil, nil, internalError("a remote parameter has no expression")
 		}
-		plan.FdwExprs = append(plan.FdwExprs, src)
-		priv.paramTypes = append(priv.paramTypes, p.paramType(src, n.Type()))
+		exprs = append(exprs, src)
+		types = append(types, p.paramType(src, n.Type()))
 	}
-	return plan, nil
+	return exprs, types, nil
 }
 
 // paramType is the type whose output function writes a parameter.
@@ -466,12 +480,17 @@ func extensionOf(ctx *executor.Context) func(class, oid uint32) uint32 {
 
 // ExplainForeignScan is postgresExplainForeignScan.
 func (Routine) ExplainForeignScan(scan *optimizer.ForeignScan, es *executor.ForeignExplain) error {
-	priv, ok := scan.FdwPrivate.(*scanPrivate)
-	if !ok {
+	var sql string
+	switch priv := scan.FdwPrivate.(type) {
+	case *scanPrivate:
+		sql = priv.sql
+	case *directPrivate:
+		sql = priv.sql
+	default:
 		return fmt.Errorf("the scan was not planned by postgres_fdw")
 	}
 	if es.Verbose {
-		es.Text("Remote SQL", priv.sql)
+		es.Text("Remote SQL", sql)
 	}
 	return nil
 }

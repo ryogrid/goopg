@@ -1363,6 +1363,7 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // legacy-deletion slices.
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
+	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock != 0 || len(s.Locking) > 0 || st.lock.inherited != 0 || st.lock.clauses != nil {
 		saved := st.lock
 		st.lock, st.passLock = lockScope{inherited: st.passLock, clauses: s.Locking}, 0
@@ -1869,7 +1870,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		s = removeUselessLeftJoins(s, cat)
 		// M0146-0115: remove_useless_self_joins — an inner self-join on a
 		// unique key keeps one of the two scans.
-		s = removeUselessSelfJoins(s, cat)
+		if change == nil {
+			s = removeUselessSelfJoins(s, cat)
+		}
 		s = pushWhereQualsIntoGroupedItems(s, cat)
 		// M0146-0094: set_append_rel_size's push of the appendrel's
 		// restrictions into its UNION ALL members.
@@ -1952,6 +1955,14 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	var pulledQuals []Expr
 	if ctx != nil {
 		pulledQuals = ctx.pulledQuals
+	}
+	if change != nil {
+		if err := change.bind(node, ctx); err != nil {
+			return nil, err
+		}
+		if change.viewQual != nil {
+			pulledQuals = append(pulledQuals[:len(pulledQuals):len(pulledQuals)], change.viewQual)
+		}
 	}
 	if s.Where != nil || len(pulledQuals) > 0 {
 		// Aggregate functions are not allowed in WHERE. M0097-0035.
@@ -2077,7 +2088,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 					// distributes a FromExpr's items before its own quals
 					// (deconstruct_recurse), and that order is the
 					// equivalence classes' member order.
-					pred = combineAnd(append(append([]Expr{}, pulledQuals...), pred))
+					if change != nil && len(ctx.pulledDerived) == 0 {
+						// rewriteTargetView puts a view's own last.
+						pred = combineAnd(append([]Expr{pred}, pulledQuals...))
+					} else {
+						pred = combineAnd(append(append([]Expr{}, pulledQuals...), pred))
+					}
 				}
 				node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: pred}
 			}
@@ -2778,7 +2794,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		targets []Expr
 		schema  Schema
 	)
-	if ps != nil {
+	if change != nil {
+		if ps != nil || win != nil || agg != nil {
+			return nil, change.misplaced(agg != nil, win != nil)
+		}
+		targets, schema, err = change.targets(ctx, cat, scope)
+	} else if ps != nil {
 		// Identity passthrough over the ProjectSet's expanded composite.
 		// The IndirectionStar in s.Targets is consumed by the ProjectSet;
 		// the wrapping Project becomes a no-op identity that surfaces the
@@ -15646,12 +15667,14 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	var viewCheckName string
 	var resolveTbl *catalog.Table // non-nil only when tbl was a view; see viewProxyTable
 	var outerColMap []int         // view's own column ordinal -> base ordinal, only when resolveTbl != nil
+	var viewChain []*catalog.Table
 	viewName := tbl.Name
 	if tbl.View != nil {
 		chain, base, colMaps, autoOK := viewAutoUpdatableChain(tbl, cat)
 		if !autoOK {
 			return nil, viewNotUpdatableError(s.Pos(), tbl.Name, viewCmdInsert)
 		}
+		viewChain = chain
 		_, checked, qerr := viewChainQuals(s.Pos(), chain, colMaps, base, cat, ps)
 		if qerr != nil {
 			return nil, qerr
@@ -15664,8 +15687,16 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), outerColMap)
 		tbl = base
 	}
-	if err := foreignTargetError(cat, tbl, true, ForeignInsertRefused); err != nil {
+	foreign, err := newForeignTarget(cat, tbl, true, ForeignInsert)
+	if err != nil {
 		return nil, err
+	}
+	if foreign != nil {
+		for i, name := range s.Columns {
+			if slices.Contains(s.Columns[:i], name) {
+				return nil, &PlanError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
+			}
+		}
 	}
 	// Map source-row column index -> target table column ordinal.
 	// For an INSERT … SELECT with no explicit column list, generated
@@ -15833,7 +15864,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		}
 		source = &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex)}
 	}
-	insert := &Insert{pos: s.Pos(), Table: tbl, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName}
+	insert := &Insert{pos: s.Pos(), Table: tbl, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName, Foreign: foreign}
 	if s.OnConflict != nil {
 		oc, err := planOnConflict(s.OnConflict, tbl, resolveTbl, viewName, s.Target.Alias, cat, ps, scope)
 		if err != nil {
@@ -15853,6 +15884,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// RETURNING can hold scalar subqueries, so it resolves under ps —
 		// expression resolution only otherwise; see the note in planSelect.
 		retCtx := singleBindingContext(retTbl, retAlias, ps)
+		if foreign != nil {
+			addTargetCtid(retCtx)
+		}
 		retCtx.cat = cat
 		// A-01(ii) cut 2: RETURNING may hang a scalar sublink; keep the scope.
 		retCtx.rtScope = scope
@@ -15875,6 +15909,14 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		}
 		insert.Returning = retExprs
 		insert.ReturningSchema = retSchema
+	}
+	if foreign != nil {
+		foreign.Alias = s.Target.Alias
+		foreign.setViewChain(viewChain)
+		foreign.setAllColumns()
+		foreign.setReturned(insert.Returning, viewCheckQual)
+		foreign.DoNothing = insert.OnConflict != nil
+		foreign.ReadsView = len(s.Returning) > 0 && slices.Contains(foreign.Returned, true)
 	}
 	return wrapDMLCTEPrefix(insert, dmlPlans), nil
 }
@@ -16542,12 +16584,14 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	var viewCheckQual Expr
 	var viewCheckName string
 	var resolveTbl *catalog.Table // non-nil only when tbl was a view; see viewProxyTable
+	var viewChain []*catalog.Table
 	viewName := tbl.Name
 	if tbl.View != nil {
 		chain, base, colMaps, autoOK := viewAutoUpdatableChain(tbl, cat)
 		if !autoOK {
 			return nil, viewNotUpdatableError(s.Pos(), tbl.Name, viewCmdUpdate)
 		}
+		viewChain = chain
 		all, checked, qerr := viewChainQuals(s.Pos(), chain, colMaps, base, cat, ps)
 		if qerr != nil {
 			return nil, qerr
@@ -16560,8 +16604,16 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), colMaps[0])
 		tbl = base
 	}
-	if err := foreignTargetError(cat, tbl, s.Target.Only, ForeignUpdateRefused); err != nil {
+	if foreign, err := newForeignTarget(cat, tbl, s.Target.Only, ForeignUpdate); err != nil {
 		return nil, err
+	} else if foreign != nil {
+		child, ch, err := planForeignChange(foreign, foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set,
+			returning: s.Returning, currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, viewQual: viewQual, checkQual: viewCheckQual}, cat, ps, scope)
+		if err != nil {
+			return nil, err
+		}
+		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: s.Target.Only, Returning: ch.outExprs, ReturningSchema: ch.outSchema,
+			ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName, Foreign: foreign}, dmlPlans), nil
 	}
 	resolveScope := tbl
 	targetAlias := s.Target.Alias
@@ -16760,12 +16812,14 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	// being written into it).
 	var viewQual Expr
 	var resolveTbl *catalog.Table // non-nil only when tbl was a view; see viewProxyTable
+	var viewChain []*catalog.Table
 	viewName := tbl.Name
 	if tbl.View != nil {
 		chain, base, colMaps, autoOK := viewAutoUpdatableChain(tbl, cat)
 		if !autoOK {
 			return nil, viewNotUpdatableError(s.Pos(), tbl.Name, viewCmdDelete)
 		}
+		viewChain = chain
 		all, _, qerr := viewChainQuals(s.Pos(), chain, colMaps, base, cat, ps)
 		if qerr != nil {
 			return nil, qerr
@@ -16774,8 +16828,16 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), colMaps[0])
 		tbl = base
 	}
-	if err := foreignTargetError(cat, tbl, s.Target.Only, ForeignDeleteRefused); err != nil {
+	if foreign, err := newForeignTarget(cat, tbl, s.Target.Only, ForeignDelete); err != nil {
 		return nil, err
+	} else if foreign != nil {
+		child, ch, err := planForeignChange(foreign, foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where,
+			returning: s.Returning, currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, viewQual: viewQual}, cat, ps, scope)
+		if err != nil {
+			return nil, err
+		}
+		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: s.Target.Only, Returning: ch.outExprs, ReturningSchema: ch.outSchema,
+			Foreign: foreign}, dmlPlans), nil
 	}
 	resolveScope := tbl
 	targetAlias := s.Target.Alias

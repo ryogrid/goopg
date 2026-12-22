@@ -19186,10 +19186,14 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 				continue
 			}
 			if !dmlPrivilegePermittedAs(o.ctx, tbl, "TRUNCATE", role) {
+				kind := "table"
+				if tbl.ForeignServerName != "" {
+					kind = "foreign table"
+				}
 				return &ExecError{
 					Code:    "42501",
 					Pos:     s.Pos(),
-					Message: fmt.Sprintf("permission denied for table %s", tbl.Name),
+					Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name),
 				}
 			}
 		}
@@ -19345,6 +19349,10 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 		}
 	}
 
+	if err := truncateForeign(o.ctx, sortedTruncateTableSet(tableSet, nameOrder), s.Behavior == parser.DropCascade, s.RestartIdentity); err != nil {
+		return err
+	}
+
 	// Truncate all tables (and their partition children unless ONLY).
 	var loggedRelids []uint32
 	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
@@ -19361,6 +19369,9 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 	// (pgstat_count_truncate). Recorded after the physical truncate succeeds.
 	// M0118-0009 (`stats`, rung 7; design 0118-0131).
 	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
+		if entry.tbl.ForeignServerName != "" {
+			continue
+		}
 		recordRelTruncate(o.ctx, entry.tbl.OID)
 	}
 
@@ -19397,6 +19408,9 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 	// unanalyzed state (initdb/open.go decode arm), mirroring pg_class's own
 	// persistence.
 	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
+		if entry.tbl.ForeignServerName != "" {
+			continue
+		}
 		if entry.tbl.Stats != nil {
 			// Pointer-replace (as UpdateRelStats does): a concurrent planner
 			// never sees a torn struct. Columns (pg_statistic) are kept.
@@ -19725,7 +19739,7 @@ func (o *ddlOp) truncateTableAndPartitions(tbl *catalog.Table, pos int, only boo
 	// parents carry a synthesized relfilenode, so this guard is what keeps
 	// TRUNCATE from materialising a 0-byte file through the smgr
 	// (M-NIGHTLY 0-byte relfilenode-file class).
-	if len(tbl.PartitionKey) > 0 {
+	if len(tbl.PartitionKey) > 0 || tbl.ForeignServerName != "" {
 		return nil
 	}
 	idxs := o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))

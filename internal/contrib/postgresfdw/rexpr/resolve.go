@@ -99,6 +99,19 @@ func (s *Scope) Resolve(e optimizer.Expr) (Node, string) {
 	})
 }
 
+// ResolveAssigned is Resolve for a value that is assigned to column i of tbl
+// (transformAssignedExpr).
+func (s *Scope) ResolveAssigned(e optimizer.Expr, tbl *catalog.Table, i int) (Node, string) {
+	return s.run(func(r *resolver) Node {
+		col := r.c.ColumnVar(0, tbl, i, nil)
+		n := r.coerceToTargetType(r.expr(e), col.Type(), col.Typmod(), coerceAssignment, ImplicitCast)
+		if n == nil {
+			fail("no assignment cast")
+		}
+		return n
+	})
+}
+
 // ResolveQual is Resolve for a WHERE or JOIN condition, followed by
 // canonicalize_qual and make_ands_implicit: it returns the conditions to be
 // met together, none if e is always true. A reason means failure.

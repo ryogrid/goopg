@@ -67,6 +67,9 @@ type planState struct {
 	foreignLeaves bool
 	fdwErr        error
 	fdwMemo       map[any]any
+	// change is the UPDATE or DELETE of a foreign table whose subplan is being
+	// planned.
+	change *foreignChange
 	// lock is what locking clauses cover in the query level being planned, and
 	// passLock what the level about to be planned inherits.
 	lock     lockScope
