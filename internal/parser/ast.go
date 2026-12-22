@@ -1567,6 +1567,9 @@ type CreateTableStmt struct {
 	// TableNamedChecks holds explicitly named table-level CHECK constraints,
 	// e.g. `CONSTRAINT check_a CHECK (a > 0)`. M0097-0023.
 	TableNamedChecks []PartitionCheckConstraint
+	// KeyConstraintPos is the position of the first table-level PRIMARY KEY,
+	// UNIQUE, EXCLUDE or FOREIGN KEY constraint, for errors about it.
+	KeyConstraintPos int
 	// TableUniques holds column-name lists from table-level UNIQUE (col1, col2)
 	// constraints. Each entry is the list of columns for one UNIQUE clause.
 	// Anonymous constraints only; named ones are in NamedConstraints. M0097-0028.

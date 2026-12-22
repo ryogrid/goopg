@@ -26,7 +26,11 @@ CREATE SERVER gone FOREIGN DATA WRAPPER w0;
 CREATE USER MAPPING FOR alice SERVER s0 OPTIONS (password 'x');
 CREATE USER MAPPING FOR PUBLIC SERVER s0;
 CREATE USER MAPPING FOR boss SERVER s0;
-CREATE FOREIGN TABLE ft (a int) SERVER s0;
+CREATE FOREIGN TABLE ft (a int OPTIONS (n 'a, "b"')) SERVER s0 OPTIONS (t 'x');
+CREATE TABLE par (a int, b int) PARTITION BY LIST (a);
+CREATE FOREIGN TABLE part PARTITION OF par FOR VALUES IN (1) SERVER s0 OPTIONS (t 'p {1}');
+ALTER FOREIGN TABLE ft ADD COLUMN c int OPTIONS (n 'c'), ALTER COLUMN a OPTIONS (ADD m ''), OPTIONS (SET t 'y', ADD u 'z');
+ALTER FOREIGN TABLE part ALTER b OPTIONS (n 'q\r');
 ALTER FOREIGN DATA WRAPPER w0 HANDLER h OPTIONS (SET a '2', b '3');
 ALTER FOREIGN DATA WRAPPER w0 RENAME TO w; ALTER FOREIGN DATA WRAPPER w OWNER TO boss;
 ALTER SERVER s0 VERSION '2' OPTIONS (ADD dbname 'd');
@@ -37,12 +41,17 @@ ALTER ROLE alice RENAME TO alicia;`)
 	const probe = `SELECT fdwname, fdwowner::regrole, fdwhandler::regproc, fdwoptions FROM pg_foreign_data_wrapper;
 SELECT srvname, srvowner::regrole, fdwname, srvtype, srvversion, srvoptions FROM pg_foreign_server s JOIN pg_foreign_data_wrapper w ON w.oid = srvfdw;
 SELECT srvname, usename, umoptions FROM pg_user_mappings ORDER BY 2;
-SELECT ftrelid::regclass, srvname FROM pg_foreign_table JOIN pg_foreign_server s ON s.oid = ftserver`
+SELECT ftrelid::regclass, srvname, ftoptions FROM pg_foreign_table JOIN pg_foreign_server s ON s.oid = ftserver ORDER BY 1;
+SELECT attrelid::regclass, attname, attfdwoptions FROM pg_attribute WHERE attfdwoptions IS NOT NULL ORDER BY attrelid, attnum`
 	const want = `w|boss|h|{a=2,b=3}
 S|alicia|w|typ|2|{"host=a, \"b\"",port=,dbname=d}
 S|alicia|{password=y,user=u}
 S|public|
-ft|S`
+ft|S|{t=y,u=z}
+part|S|{"t=p {1}"}
+ft|a|{"n=a, \"b\"",m=}
+ft|c|{n=c}
+part|b|{"n=q\\r"}`
 	check := func(when string) {
 		t.Helper()
 		if got := strings.TrimSpace(n.SafePSQL("postgres", probe)); got != want {
@@ -56,6 +65,8 @@ ALTER SERVER "S" RENAME TO s9; ALTER SERVER s9 OWNER TO boss; ALTER SERVER s9 OP
 CREATE SERVER s10 FOREIGN DATA WRAPPER w9; CREATE USER MAPPING FOR boss SERVER s9;
 ALTER USER MAPPING FOR alicia SERVER s9 OPTIONS (DROP password); DROP USER MAPPING FOR PUBLIC SERVER s9;
 CREATE FOREIGN TABLE ft9 (a int) SERVER s10;
+ALTER FOREIGN TABLE ft ALTER a OPTIONS (DROP n), OPTIONS (DROP t), ADD COLUMN d int OPTIONS (n 'd');
+ALTER FOREIGN TABLE part ALTER b OPTIONS (SET n 'r'), OPTIONS (SET t 'r');
 ROLLBACK`)
 	check("after ROLLBACK")
 	n.Restart()

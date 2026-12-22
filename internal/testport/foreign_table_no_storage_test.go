@@ -31,6 +31,7 @@ CREATE TABLE par (a int, b text) PARTITION BY LIST (a);
 CREATE TABLE par1 PARTITION OF par FOR VALUES IN (1);
 CREATE FOREIGN TABLE par2 PARTITION OF par FOR VALUES IN (2) SERVER s;
 CREATE TABLE pk (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+CREATE TABLE uq (a int UNIQUE, b text) PARTITION BY LIST (a);
 CREATE TABLE inh (a int, b text);
 CREATE FOREIGN TABLE inhc () INHERITS (inh) SERVER s;
 CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
@@ -95,7 +96,7 @@ ALTER FOREIGN TABLE ft2 ADD COLUMN c int NOT NULL, ALTER COLUMN a TYPE bigint, D
 		{"CREATE TABLE fk (a int REFERENCES ft (a))", `42809: referenced relation "ft" is not a table`},
 		{"CREATE UNIQUE INDEX ON par (a)", "42809: cannot create unique index on partitioned table \"par\"\nDETAIL:  Table \"par\" contains partitions that are foreign tables."},
 		{"CREATE FOREIGN TABLE pk1 PARTITION OF pk FOR VALUES IN (1) SERVER s", "42809: cannot create foreign partition of partitioned table \"pk\"\nDETAIL:  Table \"pk\" contains indexes that are unique."},
-		{"ALTER TABLE pk ATTACH PARTITION ft FOR VALUES IN (1)", "42809: cannot attach foreign table \"ft\" as partition of partitioned table \"pk\"\nDETAIL:  Partitioned table \"pk\" contains unique indexes."},
+		{"ALTER TABLE uq ATTACH PARTITION ft FOR VALUES IN (1)", "42809: cannot attach foreign table \"ft\" as partition of partitioned table \"uq\"\nDETAIL:  Partitioned table \"uq\" contains unique indexes."},
 		{"SET restrict_nonsystem_relation_kind = 'view, foreign-table'; SELECT * FROM ft", "55000: access to non-system foreign table is restricted"},
 	} {
 		check(c[0], c[1])

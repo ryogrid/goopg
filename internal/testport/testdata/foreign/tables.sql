@@ -1,0 +1,116 @@
+\set VERBOSITY verbose
+\set SHOW_CONTEXT never
+CREATE FOREIGN DATA WRAPPER w;
+CREATE SERVER s FOREIGN DATA WRAPPER w;
+CREATE SERVER s2 FOREIGN DATA WRAPPER w;
+CREATE FOREIGN TABLE ft (a int OPTIONS (column_name 'x, "y" {z}\'), b text OPTIONS (e '', n 'NULL') NOT NULL, c int) SERVER s OPTIONS (schema_name 'S 1', table_name 'a,b');
+SELECT attname, attfdwoptions, pg_catalog.array_length(attfdwoptions, 1) FROM pg_attribute WHERE attrelid = 'ft'::regclass AND attnum > 0 ORDER BY attnum;
+SELECT ftoptions FROM pg_foreign_table;
+-- ALTER
+ALTER FOREIGN TABLE ft OPTIONS (SET table_name 't2', DROP schema_name, ADD updatable 'false');
+ALTER FOREIGN TABLE ft OPTIONS (DROP nope);
+ALTER FOREIGN TABLE ft OPTIONS (updatable 'x');
+ALTER FOREIGN TABLE ft ADD COLUMN d int OPTIONS (column_name 'dd') NOT NULL, ADD COLUMN e int DEFAULT 5;
+ALTER FOREIGN TABLE ft ADD COLUMN f int OPTIONS (x '1', x '2');
+ALTER FOREIGN TABLE ft ALTER c OPTIONS (column_name 'cc'), ALTER b OPTIONS (DROP e, SET n 'm');
+ALTER FOREIGN TABLE ft ALTER c OPTIONS (SET nope 'cc');
+ALTER FOREIGN TABLE ft ALTER nope OPTIONS (a 'cc');
+ALTER FOREIGN TABLE ft ALTER xmin OPTIONS (a 'cc');
+ALTER FOREIGN TABLE ft RENAME a TO aa;
+\d+ ft
+ALTER TABLE ft OPTIONS (x 'y');
+ALTER TABLE ft ADD COLUMN g int OPTIONS (x 'y');
+CREATE TABLE plain (a int, b text);
+ALTER TABLE plain ALTER a OPTIONS (x 'y');
+ALTER TABLE plain ADD COLUMN c int OPTIONS (x 'y');
+ALTER TABLE plain OPTIONS (x 'y');
+CREATE TABLE plain2 (a int OPTIONS (x 'y'));
+ALTER FOREIGN TABLE plain ADD COLUMN z int;
+ALTER FOREIGN TABLE IF EXISTS nope ADD COLUMN z int;
+ALTER FOREIGN TABLE nope ADD COLUMN z int;
+-- LIKE
+CREATE TABLE lk (LIKE ft INCLUDING ALL);
+CREATE FOREIGN TABLE flk (LIKE ft INCLUDING ALL) SERVER s;
+CREATE FOREIGN TABLE flk (LIKE ft) SERVER s;
+SELECT attrelid::regclass, attname, attfdwoptions FROM pg_attribute WHERE attrelid IN (to_regclass('lk'), to_regclass('flk')) AND attnum > 0 ORDER BY attrelid::regclass::text, attnum;
+\d lk
+-- partitions
+CREATE TABLE par (a int, b text) PARTITION BY LIST (a);
+CREATE FOREIGN TABLE p1 PARTITION OF par (b WITH OPTIONS NOT NULL) FOR VALUES IN (1) SERVER s2 OPTIONS (table_name 'p one');
+CREATE FOREIGN TABLE pd PARTITION OF par DEFAULT SERVER s;
+CREATE FOREIGN TABLE p2 (a int, b text) SERVER s OPTIONS (table_name 'p2');
+CREATE FOREIGN TABLE p3 (a int, b text, c int) SERVER s;
+ALTER TABLE par ATTACH PARTITION p2 FOR VALUES IN (2);
+ALTER TABLE par ATTACH PARTITION p3 FOR VALUES IN (3);
+ALTER TABLE p2 OPTIONS (SET table_name 'P2');
+\d p1
+\d+ par
+SELECT ftrelid::regclass, srvname, ftoptions FROM pg_foreign_table JOIN pg_foreign_server ON ftserver = pg_foreign_server.oid ORDER BY ftrelid::regclass::text;
+ALTER TABLE par DETACH PARTITION p2;
+\d p2
+ALTER TABLE par ADD PRIMARY KEY (a);
+ALTER TABLE par ADD UNIQUE (a);
+CREATE UNIQUE INDEX ON par (a);
+CREATE UNIQUE INDEX ON ONLY par (a);
+CREATE INDEX ON par (b);
+CREATE TABLE upar (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+CREATE FOREIGN TABLE u1 PARTITION OF upar FOR VALUES IN (1) SERVER s;
+ALTER TABLE upar ATTACH PARTITION p2 FOR VALUES IN (2);
+CREATE TABLE sub (a int, b text) PARTITION BY LIST (a);
+CREATE FOREIGN TABLE sub1 PARTITION OF sub FOR VALUES IN (2) SERVER s;
+ALTER TABLE upar ATTACH PARTITION sub FOR VALUES IN (2);
+CREATE FOREIGN TABLE bad (a int PRIMARY KEY) SERVER s;
+CREATE FOREIGN TABLE bad (a int UNIQUE) SERVER s;
+CREATE FOREIGN TABLE bad (a int, UNIQUE (a)) SERVER s;
+CREATE FOREIGN TABLE bad (a int REFERENCES upar) SERVER s;
+CREATE FOREIGN TABLE bad (a int, EXCLUDE USING btree (a WITH =)) SERVER s;
+CREATE FOREIGN TABLE bad (a int) SERVER nope;
+CREATE FOREIGN TABLE bad (a int) INHERITS (plain) SERVER s;
+CREATE FOREIGN TABLE kid () INHERITS (plain) SERVER s OPTIONS (o 'v');
+\d kid
+\d+ plain
+ALTER TABLE plain ADD COLUMN n int NOT NULL;
+\d kid
+ALTER FOREIGN TABLE kid NO INHERIT plain;
+ALTER FOREIGN TABLE kid INHERIT plain;
+ALTER FOREIGN TABLE kid SET SCHEMA pg_catalog;
+CREATE SCHEMA sc;
+ALTER FOREIGN TABLE kid SET SCHEMA sc;
+ALTER FOREIGN TABLE sc.kid RENAME TO kiddo;
+SELECT ftrelid::regclass, ftoptions FROM pg_foreign_table ORDER BY ftrelid::regclass::text;
+CREATE TEMP TABLE tpar (a int) PARTITION BY LIST (a);
+CREATE FOREIGN TABLE tp PARTITION OF tpar DEFAULT SERVER s;
+CREATE FOREIGN TABLE tp (a int) SERVER s;
+ALTER TABLE tpar ATTACH PARTITION tp DEFAULT;
+DROP TABLE plain, par, upar CASCADE;
+CREATE TABLE t (a int, b int);
+INSERT INTO t VALUES (1, 23);
+ALTER TABLE t ALTER b SET DATA TYPE text USING b || 'x', ALTER a SET DATA TYPE bigint;
+SELECT a, pg_typeof(a), b, pg_typeof(b) FROM t;
+CREATE FOREIGN TABLE ty (a int, b text) SERVER s;
+ALTER FOREIGN TABLE ty ALTER a TYPE text USING a::text;
+ALTER FOREIGN TABLE ty ALTER a SET DATA TYPE text, ALTER b TYPE varchar(3);
+\d ty
+BEGIN;
+ALTER TABLE t ALTER b TYPE varchar(5), ALTER a TYPE numeric(5,1);
+SELECT * FROM t;
+ROLLBACK;
+SELECT * FROM t;
+CREATE ROLE alice;
+GRANT ALL ON SCHEMA public TO alice;
+GRANT USAGE ON FOREIGN SERVER s TO alice;
+SET ROLE alice;
+CREATE TABLE apar (a int, b text) PARTITION BY LIST (a);
+ALTER TABLE apar ATTACH PARTITION ty FOR VALUES IN (1);
+ALTER TABLE apar ATTACH PARTITION t DEFAULT;
+RESET ROLE;
+CREATE ROLE boss; ALTER TABLE ty OWNER TO boss;
+DO $$ BEGIN EXECUTE 'GRANT boss TO alice'; END $$;
+SET ROLE alice;
+ALTER TABLE apar ATTACH PARTITION ty FOR VALUES IN (1);
+CREATE FOREIGN TABLE miss (b text) SERVER s;
+ALTER TABLE apar ATTACH PARTITION miss FOR VALUES IN (1);
+CREATE FOREIGN TABLE coll (b text COLLATE "C", a integer) SERVER s;
+ALTER TABLE apar ATTACH PARTITION coll FOR VALUES IN (1);
+CREATE FOREIGN TABLE fine (b text, a int4) SERVER s;
+ALTER TABLE apar ATTACH PARTITION fine FOR VALUES IN (1);

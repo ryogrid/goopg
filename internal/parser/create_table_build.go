@@ -163,6 +163,12 @@ func createTableFromElems(yylex yyLexer, tbl ObjectName, elems []*tableElem) *Cr
 	}
 	ct := NewCreateTableStmt(0, tbl, cols, pk)
 	ct.BodyOrder = bodyOrder
+	for _, e := range elems {
+		if e.keyPos > 0 {
+			ct.KeyConstraintPos = e.keyPos
+			break
+		}
+	}
 	ct.TableUniques = uqs
 	ct.TableUniqueIncludes = uqIncludes
 	ct.TableUniqueNullsNotDistinct = uqNullsNotDistinct

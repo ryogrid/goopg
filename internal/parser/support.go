@@ -934,6 +934,7 @@ type colSpec struct {
 // table-level PRIMARY KEY / UNIQUE marker.
 type tableElem struct {
 	col        *colSpec
+	keyPos     int // of a PRIMARY KEY, UNIQUE, EXCLUDE or FOREIGN KEY constraint
 	pk         []string
 	uq         [][]string
 	check      string

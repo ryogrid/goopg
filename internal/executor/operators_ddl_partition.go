@@ -372,11 +372,11 @@ func (o *ddlOp) validatePartitionChildBounds(s *parser.CreateTableStmt, parent *
 
 	// Temp/permanent mixing.
 	if parent.Temp && !s.Temporary {
-		return &ExecError{Code: "0A000", Pos: pos,
+		return &ExecError{Code: "42809",
 			Message: fmt.Sprintf("cannot create a permanent relation as partition of temporary relation %q", poc.Parent.String())}
 	}
 	if !parent.Temp && s.Temporary {
-		return &ExecError{Code: "0A000", Pos: pos,
+		return &ExecError{Code: "42809",
 			Message: fmt.Sprintf("cannot create a temporary relation as partition of permanent relation %q", poc.Parent.String())}
 	}
 
