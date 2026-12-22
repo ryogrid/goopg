@@ -614,6 +614,10 @@ type Context struct {
 	// Nil where there is no client session, and in parallel workers.
 	XactCallbacks *XactCallbacks
 
+	// SessionModules holds what loadable modules keep for the client session.
+	// Nil where there is no client session, and in parallel workers.
+	SessionModules *SessionModules
+
 	// EnableOpportunisticPrune mirrors the enable_opportunistic_prune
 	// GUC (M0046-0002). When true, the HOT-update path calls
 	// PagePruneOpt before falling back to a relation extension.
@@ -2128,6 +2132,9 @@ func lockWaitCancelError(err error) *ExecError {
 	return nil
 }
 
+// StatementCanceled is statementCanceled for modules that wait themselves.
+func StatementCanceled(err error) error { return statementCanceled(err) }
+
 // statementCanceled is the error of a statement whose context has ended with
 // err, as ProcessInterrupts words it.
 func statementCanceled(err error) *ExecError {
@@ -2135,6 +2142,16 @@ func statementCanceled(err error) *ExecError {
 		return ee
 	}
 	return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+}
+
+// checkInterrupts is CHECK_FOR_INTERRUPTS.
+func checkInterrupts(ctx *Context) error {
+	if ctx != nil && ctx.Ctx != nil {
+		if err := ctx.Ctx.Err(); err != nil {
+			return statementCanceled(err)
+		}
+	}
+	return nil
 }
 
 // lockWaitTimeoutError is the subset of lockWaitCancelError that recognises

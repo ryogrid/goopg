@@ -491,6 +491,11 @@ func subtreeHasUnsafeNode(n Node) bool {
 			// disables parallelism outright for plans carrying row marks.
 			unsafe = true
 			return
+		case *ForeignScan:
+			// Without IsForeignScanParallelSafe a wrapper's scan stays in the
+			// leader: a connection cannot be shared.
+			unsafe = true
+			return
 		case *SeqScan:
 			if tableIsUnsafeForParallel(x.Table) {
 				unsafe = true
@@ -1881,6 +1886,8 @@ func scanTable(n Node) *catalog.Table {
 		return x.Table
 	case *IndexScan:
 		return x.Table
+	case *ForeignScan:
+		return x.Table
 	}
 	return nil
 }
@@ -2720,7 +2727,7 @@ func unstampParallelScan(n Node) Node {
 // isBaseScanNode reports whether n scans one base relation directly.
 func isBaseScanNode(n Node) bool {
 	switch n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan:
 		return true
 	}
 	return false

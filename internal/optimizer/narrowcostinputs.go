@@ -624,7 +624,7 @@ func subqueryVarWidth(idx int, n Node, depth int) (int, bool) {
 		return 0, false
 	}
 	switch x := n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan:
 		tbl := scanTable(x)
 		out := x.Output()
 		if tbl == nil || idx >= len(out) {

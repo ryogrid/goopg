@@ -92,11 +92,11 @@ func isInheritanceAppendRel(s *SetOp) bool {
 }
 
 // appendRelMember is one member of the chain: the Project whose Child is
-// the member's SeqScan (where the Filter is attached) and the Projects the
-// conjunct is translated through, outermost first.
+// the member's SeqScan or ForeignScan (where the Filter is attached) and the
+// Projects the conjunct is translated through, outermost first.
 type appendRelMember struct {
 	attach *Project
-	scan   *SeqScan
+	scan   Node
 	path   []*Project
 }
 
@@ -135,11 +135,15 @@ func appendRelMemberOf(n Node) (appendRelMember, bool) {
 		path = append(path, p)
 		cur = p.Child
 	}
-	scan, ok := cur.(*SeqScan)
-	if !ok || len(path) == 0 {
+	switch cur.(type) {
+	case *SeqScan, *ForeignScan:
+	default:
 		return appendRelMember{}, false
 	}
-	return appendRelMember{attach: path[len(path)-1], scan: scan, path: path}, true
+	if len(path) == 0 {
+		return appendRelMember{}, false
+	}
+	return appendRelMember{attach: path[len(path)-1], scan: cur, path: path}, true
 }
 
 // pushFilterIntoAppendRelMembers moves every translatable conjunct of f

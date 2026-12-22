@@ -163,7 +163,7 @@ func (o *transactionOp) execCommit() error {
 			return err
 		}
 	}
-	if err := o.ctx.XactCallbacks.PreCommit(); err != nil {
+	if err := o.ctx.XactCallbacks.PreCommit(o.ctx); err != nil {
 		o.abortCommit(tx)
 		return err
 	}

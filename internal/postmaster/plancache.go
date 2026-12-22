@@ -167,11 +167,12 @@ func (pc *planCache) Invalidate() {
 
 // planCacheIsCacheable reports whether node is safe to cache across sessions.
 // DDL, Transaction, and utility nodes change server state and must never be
-// cached.
+// cached, and a foreign scan's plan depends on its server's options, the user
+// mapping and what the wrapper asked the remote server.
 func planCacheIsCacheable(node optimizer.Node) bool {
 	switch node.(type) {
 	case *optimizer.DDL, *optimizer.Transaction, *optimizer.Copy:
 		return false
 	}
-	return true
+	return !optimizer.HasForeignScan(node)
 }

@@ -240,7 +240,7 @@ func (s *Server) analyzeAtParse(query string, sess *misc.SessionRegistry, dbName
 	default:
 		return nil
 	}
-	if _, perr := optimizer.PlanWithSettings(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess)); perr != nil {
+	if _, perr := planForSchema(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess)); perr != nil {
 		var pe *optimizer.PlanError
 		if !errors.As(perr, &pe) || !strings.HasPrefix(pe.Code, "42") {
 			return nil
@@ -958,11 +958,12 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 				return nil, false
 			}
 			var perr error
-			node, perr = optimizer.PlanWithSettings(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess))
+			var schemaOnly bool
+			node, schemaOnly, perr = planForSchemaOnly(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess))
 			if perr != nil {
 				return nil, false
 			}
-			if planCacheIsCacheable(node) {
+			if !schemaOnly && planCacheIsCacheable(node) {
 				s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node)
 			}
 		}
@@ -972,7 +973,7 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 			return nil, false
 		}
 		var perr error
-		node, perr = optimizer.PlanWithSettings(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess))
+		node, perr = planForSchema(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess))
 		if perr != nil {
 			return nil, false
 		}

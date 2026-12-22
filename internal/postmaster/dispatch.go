@@ -466,6 +466,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	if connTx != nil {
 		ectx.ProcNum = connTx.ProcNum
 		ectx.XactCallbacks = connTx.XactCallbacks
+		ectx.SessionModules = connTx.Modules
 	}
 	ectx.WAL = s.cfg.WAL
 	ectx.SyncRep = s.cfg.SyncRep
@@ -667,7 +668,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				// Infer result column types and undeclared parameter types by planning/walking.
 				if ectx.Catalog != nil {
-					if plan, planErr := optimizer.PlanWithSettings(ps.Query, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), declaredParamTypes(declared)), sessionPlannerSettings(sess)); planErr == nil {
+					if plan, planErr := planForSchema(ps.Query, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), declaredParamTypes(declared)), sessionPlannerSettings(sess)); planErr == nil {
 						schema := plan.Output()
 						if len(schema) > 0 {
 							resultTypes := make([]string, len(schema))
@@ -714,7 +715,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					// without RETURNING, DDL, …) has none, mirroring PG's
 					// fixed_result gate.
 					if len(prepDef.resultTypes) > 0 && ectx.Catalog != nil {
-						if plan, planErr := optimizer.PlanWithSettings(prepDef.stmt, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), prepDef.declared), sessionPlannerSettings(sess)); planErr == nil {
+						if plan, planErr := planForSchema(prepDef.stmt, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), prepDef.declared), sessionPlannerSettings(sess)); planErr == nil {
 							schema := plan.Output()
 							changed := len(schema) != len(prepDef.resultTypes)
 							if !changed {
@@ -1023,7 +1024,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				precached = cached
 			} else {
 				// Cache miss: plan now so we can store it.
-				freshNode, perr := optimizer.PlanWithSettings(stmt, withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess))
+				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess))
 				if perr != nil {
 					stmtCancel()
 					code, msg := planErrorFields(perr)
@@ -1934,6 +1935,23 @@ func sessionPushFunctionConfig(sess *misc.SessionRegistry) func(config []string)
 	}
 }
 
+// planForSchema plans stmt for its result columns only. Nothing runs, so where
+// a foreign table is in the way it is planned without its wrapper, as parse
+// analysis upstream; schemaOnly then says that node must not be executed.
+func planForSchema(stmt parser.Stmt, cat catalog.Catalog, settings optimizer.PlannerSettings) (optimizer.Node, error) {
+	node, _, err := planForSchemaOnly(stmt, cat, settings)
+	return node, err
+}
+
+func planForSchemaOnly(stmt parser.Stmt, cat catalog.Catalog, settings optimizer.PlannerSettings) (node optimizer.Node, schemaOnly bool, err error) {
+	node, err = optimizer.PlanWithSettings(stmt, cat, settings)
+	if err == nil || !optimizer.HasForeignServers(cat) {
+		return node, false, err
+	}
+	node, err = optimizer.PlanWithSettings(stmt, optimizer.WithSchemaOnly(cat), settings)
+	return node, true, err
+}
+
 func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid uint32) catalog.Catalog {
 	if sess == nil {
 		return base
@@ -2012,8 +2030,11 @@ func resolveConnDBOid(cat catalog.Catalog, dbName string) uint32 {
 // executor.Context's GetSetting hook. Used inside executeOneSimpleStmt and
 // materializeCursor which receive an executor.Context rather than a *config.SessionRegistry.
 func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog {
-	if ctx == nil || ctx.GetSetting == nil {
+	if ctx == nil {
 		return base
+	}
+	if ctx.GetSetting == nil {
+		return optimizer.WithFdwSession(base, ctx)
 	}
 	getSetting := ctx.GetSetting // capture
 	wrapped := catalog.WithSearchPath(base, func() []string {
@@ -2028,6 +2049,7 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	// falls back to DefaultDBOid via effectiveDBOid.
 	wrapped.DBOid = ctx.CurrentDatabaseOid
 	wrapped.ParamTypes = paramTypesOf(ctx.PlanCatalog) // EXECUTE's declared types
+	wrapped.FdwSession = ctx
 	// A resolved temporary relation marks the transaction block's session
 	// (withTempAccessHook's executor-context twin). AI-20261209-094030-008.
 	wrapped.OnTempAccess = func() { executor.MarkSessionAccessedTempNamespace(ctx) }

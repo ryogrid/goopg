@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -618,6 +619,13 @@ func executeStoredRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	return dispatchStoredRoutineByLanguage(r, args, ctx, pos)
 }
 
+var cFunctionsForTest map[string]func(*Context, []Datum) (Datum, error)
+
+// SetCFunctionsForTest gives LANGUAGE c functions of unknown libraries an
+// implementation, by name.
+// It must be called while no statement runs.
+func SetCFunctionsForTest(m map[string]func(*Context, []Datum) (Datum, error)) { cFunctionsForTest = m }
+
 // dispatchStoredRoutineByLanguage runs a (non-procedure) stored routine by its
 // implementation language. Split out of executeStoredRoutine so the
 // function-statistics path can wrap it with timing.
@@ -637,6 +645,9 @@ func dispatchStoredRoutineByLanguage(r *catalog.Routine, args []Datum, ctx *Cont
 				return NullDatum, err
 			}
 			return callCScalar(f, r, args, ctx)
+		}
+		if f := cFunctionsForTest[strings.ToLower(r.Name)]; f != nil {
+			return f(ctx, args)
 		}
 		// A function of a library that is not built in is a stub. Return a type-appropriate
 		// default: true for bool (most C regress functions test things that pass),
@@ -1769,7 +1780,15 @@ func (f controlFlow) returns() bool {
 }
 
 func executePLpgSQLStmtList(stmts []plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFrame, ctx *Context) (Datum, controlFlow, error) {
+	// exec_stmts: CHECK_FOR_INTERRUPTS for an empty list too, so that every
+	// loop can be cancelled.
+	if len(stmts) == 0 {
+		return Datum{}, flowNone, checkInterrupts(ctx)
+	}
 	for _, stmt := range stmts {
+		if err := checkInterrupts(ctx); err != nil {
+			return Datum{}, flowNone, err
+		}
 		res, flow, err := executePLpgSQLStmt(stmt, r, frame, ctx)
 		if err != nil || flow != flowNone {
 			return res, flow, err
@@ -2760,6 +2779,10 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// Try each handler.
 		for _, h := range s.Handlers {
 			if exceptionHandlerMatches(h.Conditions, sqlstate, condName) {
+				if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
+					// The handler has consumed the cancel or timeout.
+					ctx.Ctx = context.WithoutCancel(ctx.Ctx)
+				}
 				// Bind the special diagnostic variables SQLERRM / SQLSTATE so the
 				// handler body can reference them (e.g. RAISE WARNING 'got: %',
 				// regexp_replace(sqlerrm, …)). Mirrors PostgreSQL's exception block.

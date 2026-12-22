@@ -455,6 +455,15 @@ func findUniqueSeqScanByColumn(n Node, colName string, topParent *Filter) (*SeqS
 			return
 		}
 		switch x := node.(type) {
+		case *ForeignScan:
+			// It cannot become an index scan, but it can make the name
+			// ambiguous.
+			for _, c := range x.Output() {
+				if c.Name == colName {
+					collide = true
+					return
+				}
+			}
 		case *SeqScan:
 			for _, c := range x.Output() {
 				if c.Name == colName {

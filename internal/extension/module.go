@@ -4,8 +4,8 @@
 //
 // It is a leaf package so that the optimizer, the executor and the server can
 // all use it. The implementations live in higher packages, which register them
-// here from an init function: executor.RegisterCFunction for a C function and
-// RegisterFdwRoutine for what a foreign-data wrapper's handler returns.
+// here from an init function with executor.RegisterCFunction. Package fdw has
+// the registry for what a foreign-data wrapper's handler returns.
 package extension
 
 import (
@@ -93,51 +93,32 @@ func (m *Module) ExpandedPath() string { return PkgLibDir + "/" + m.File() }
 // Implementations are keyed by library and C symbol. Registration happens in
 // init functions, but tests may add their own later.
 var (
-	implMu      sync.RWMutex
-	symbols     = map[string]any{}
-	fdwRoutines = map[string]any{}
+	implMu  sync.RWMutex
+	symbols = map[string]any{}
 )
 
 func implKey(library, symbol string) string { return library + "\x00" + symbol }
 
-func register(m map[string]any, library, symbol string, impl any) {
-	mod, ok := FindModule(library)
-	if !ok || !mod.HasSymbol(symbol) {
+// RegisterSymbol installs the implementation of a C function. Use the typed
+// executor.RegisterCFunction. It panics when the module does not list symbol.
+func RegisterSymbol(library, symbol string, impl any) {
+	m, ok := FindModule(library)
+	if !ok || !m.HasSymbol(symbol) {
 		panic(fmt.Sprintf("extension: library %q has no symbol %q", library, symbol))
 	}
 	implMu.Lock()
 	defer implMu.Unlock()
-	m[implKey(mod.Name, symbol)] = impl
+	symbols[implKey(m.Name, symbol)] = impl
 }
 
-func lookup(m map[string]any, library, symbol string) any {
-	mod, ok := FindModule(library)
+// Symbol returns what RegisterSymbol installed for a function whose pg_proc row
+// has this probin and prosrc, or nil.
+func Symbol(probin, prosrc string) any {
+	m, ok := FindModule(probin)
 	if !ok {
 		return nil
 	}
 	implMu.RLock()
 	defer implMu.RUnlock()
-	return m[implKey(mod.Name, symbol)]
+	return symbols[implKey(m.Name, prosrc)]
 }
-
-// RegisterSymbol installs the implementation of a C function. Use the typed
-// executor.RegisterCFunction. It panics when the module does not list symbol.
-func RegisterSymbol(library, symbol string, impl any) { register(symbols, library, symbol, impl) }
-
-// Symbol returns what RegisterSymbol installed for a function whose pg_proc row
-// has this probin and prosrc, or nil.
-func Symbol(probin, prosrc string) any { return lookup(symbols, probin, prosrc) }
-
-// RegisterFdwRoutine installs what the handler function handlerSymbol of a
-// library returns: PostgreSQL's FdwRoutine. The value's type is the caller's.
-//
-// To find the routine of a wrapper, take the catalog.Routine its handler OID
-// names and call FdwRoutine(routine.Probin, routine.Symbol()). A caller that
-// runs in a session must also load the module, since PostgreSQL loads the
-// library when it calls the handler: executor.Context.LoadModule.
-func RegisterFdwRoutine(library, handlerSymbol string, routine any) {
-	register(fdwRoutines, library, handlerSymbol, routine)
-}
-
-// FdwRoutine returns what RegisterFdwRoutine installed, or nil.
-func FdwRoutine(probin, handlerSymbol string) any { return lookup(fdwRoutines, probin, handlerSymbol) }

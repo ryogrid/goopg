@@ -640,6 +640,7 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 	reg.withFilterSrc(attachedFilterNode, func() {
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
+	foreignExplainLines(n, detailIndent, opts.Verbose, rows)
 
 	// The `CTE <name>` sections belong to the top plan node, before its
 	// InitPlans and children — upstream prints them from the top node's
@@ -1411,7 +1412,7 @@ func resolveKeySourceDepth(expr optimizer.Expr, node optimizer.Node, reg *subPla
 			wantRel, wantName = 0, ""
 			depth--
 			continue
-		case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan:
+		case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
 			// M0146-0005bz: the chase ends at the relation: the column
 			// renders as that relation's own, qualified the way the scan
 			// names it (PG's `customer.c_last_name` where goopg printed the
@@ -1939,6 +1940,8 @@ func scanNodeTable(n optimizer.Node) *catalog.Table {
 	case *optimizer.IndexOnlyScan:
 		return t.Table
 	case *optimizer.BitmapHeapScan:
+		return t.Table
+	case *optimizer.ForeignScan:
 		return t.Table
 	}
 	return nil
@@ -3353,6 +3356,11 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		if p.TableSample != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Sampling: " + formatTableSample(p.TableSample, reg, qualify))})
 		}
+		if attachedFilter != nil {
+			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
+		}
+	case *optimizer.ForeignScan:
+		// The wrapper's lines follow the filter's row count: foreignExplainLines.
 		if attachedFilter != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
@@ -4894,7 +4902,7 @@ func execParamOwnerChildren(n optimizer.Node) (children []optimizer.Node, recogn
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
 		*optimizer.SubqueryScan,
-		*optimizer.BitmapHeapScan:
+		*optimizer.BitmapHeapScan, *optimizer.ForeignScan:
 		return nil, true
 
 	// Audited explicit query / DML scope boundaries. They are recognized so
@@ -7654,6 +7662,8 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			}
 		}
 
+		foreignExplainLines(n, detailIndent, opts.Verbose, rows)
+
 		// M0122-0021: a Bitmap Heap Scan's `Heap Blocks:` line, after its
 		// Recheck Cond / Filter / Rows Removed lines (explain.c
 		// show_tidbitmap_info). Text mode prints only the non-zero counts,
@@ -8081,7 +8091,8 @@ func jsonCollapse(n optimizer.Node) (surviving optimizer.Node, filter optimizer.
 			continue
 		}
 		if f, ok := n.(*optimizer.Filter); ok {
-			if filter == nil {
+			// As in the text walkers, a constant true is no qual.
+			if b, ok := f.Predicate.(*optimizer.BooleanConst); filter == nil && !(ok && b.Value) {
 				filter, filterNode = f.Predicate, f
 			}
 			n = f.Child
@@ -8176,6 +8187,7 @@ func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanR
 		}
 		obj["Filter"] = qualText(filter, reg, fqual)
 	}
+	foreignExplainObject(n, opts.Verbose, obj)
 	if opts.Verbose {
 		if cols := explainOutputNames(n, reg); len(cols) > 0 {
 			obj["Output"] = cols
@@ -8418,6 +8430,8 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		return describePlan(n, nm)
 	}
 	switch p := n.(type) {
+	case *optimizer.ForeignScan:
+		return foreignScanLabel(p, true, nm)
 	// SIBLING PAIR (M0134-0001 S17): this case and describePlan's
 	// *optimizer.SeqScan case must move together. PG's "Parallel " prefix is
 	// emitted in ExplainNode before the pname append and is entirely
@@ -8716,6 +8730,8 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// No sibling to keep in sync — the other *optimizer.WindowAgg case
 		// in this file is the children accessor, not a second renderer.
 		return "WindowAgg"
+	case *optimizer.ForeignScan:
+		return foreignScanLabel(p, verbose, nm)
 	case *optimizer.SeqScan:
 		// S17 (0134-0001): "Parallel " prefix mirrors PG's plan->parallel_aware
 		// (explain.c:1630-1631), stamped once at Gather-construction time by
@@ -9707,7 +9723,7 @@ func partialAggPrefix(agg *optimizer.Aggregate, i int) string {
 // targetlists, so ok is false for them and the schema names stand.
 func explainScanProjectionOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bool) {
 	switch n.(type) {
-	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan,
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan,
 		*optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan:
 	default:
 		return nil, false
@@ -9793,7 +9809,7 @@ func explainScanProjectionOutput(n optimizer.Node, reg *subPlanReg, qualify bool
 // other shape, keeping the schema names.
 func explainAppendMemberOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bool) {
 	switch n.(type) {
-	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan:
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan, *optimizer.BitmapHeapScan, *optimizer.ForeignScan:
 	default:
 		return nil, false
 	}

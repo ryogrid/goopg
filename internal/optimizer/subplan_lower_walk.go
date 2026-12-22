@@ -66,6 +66,8 @@ func lowerTraverseNodeHooked(n Node, fx lowerExprFn, hook lowerNodeHook) bool {
 	switch x := n.(type) {
 	case *SeqScan:
 		return true
+	case *ForeignScan:
+		return rewriteAll(x.FdwExprs)
 	case *IndexScan:
 		// Cond is walked with the probe keys, not skipped: it holds the
 		// relation's local quals when the scan is an NLI inner (plan.go,

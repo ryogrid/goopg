@@ -570,3 +570,11 @@ func (c *InMemory) PGUserMappingRowsForDBOid(dbOid uint32) [][]string {
 	}
 	return out
 }
+
+// HasForeignServers reports whether any foreign server exists: without one no
+// statement can read a foreign table.
+func (c *InMemory) HasForeignServers() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.foreignServers) > 0
+}

@@ -29,15 +29,13 @@ type Extension struct {           // stands in for control file + scripts
 }
 func RegisterSymbol(library, symbol string, impl any)       // use executor.RegisterCFunction
 func Symbol(probin, prosrc string) any
-func RegisterFdwRoutine(library, handler string, routine any)
-func FdwRoutine(probin, handler string) any
 ```
 
 The module descriptions are static; the implementations are registered by the
 packages that hold them (`internal/contrib/postgresfdw`) from `init`. A listed
 symbol without an implementation raises an error when called. The optimizer
-finds a wrapper's routine with `FdwRoutine(r.Probin, r.Symbol())`, `r` being the
-`catalog.Routine` of the handler OID.
+finds a wrapper's routine with `fdw.Lookup(r.Probin, r.Symbol())` (package
+`internal/fdw`), `r` being the `catalog.Routine` of the handler OID.
 
 A module name is looked up by the *base name* of the configured path with an
 optional `.so` suffix removed, so `postgres_fdw`, `$libdir/postgres_fdw` and

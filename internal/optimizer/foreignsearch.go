@@ -1,0 +1,527 @@
+package optimizer
+
+import (
+	"math"
+	"reflect"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// foreignLeafOf returns the unplanned ForeignScan of a leaf and the conjuncts
+// of the filters above it.
+func foreignLeafOf(leaf Node) (*ForeignScan, []Expr) {
+	var quals []Expr
+	for {
+		switch x := leaf.(type) {
+		case *Filter:
+			quals = append(quals, splitConjuncts(x.Predicate, nil)...)
+			leaf = x.Child
+			continue
+		case *ForeignScan:
+			if x.Planned || x.Routine == nil {
+				return nil, nil
+			}
+			return x, quals
+		}
+		return nil, nil
+	}
+}
+
+func newFdwRelContext(cat catalog.Catalog, rel *RelOptInfo, scan *ForeignScan, quals []Expr) *FdwRelContext {
+	c := &FdwRelContext{
+		Env:      &FdwEnv{Cat: cat, Session: fdwSessionOf(cat)},
+		Rel:      rel,
+		Scan:     scan,
+		Restrict: quals,
+		Needed:   scan.need.columns(scan, quals),
+	}
+	if st := planStateOf(cat); st != nil {
+		c.Env.Settings = st.settings
+	}
+	c.Pages, c.Tuples = foreignRelStats(scan.Table)
+	return c
+}
+
+// setForeignSize is set_foreign_size.
+func (c *FdwRelContext) setForeignSize() error {
+	if err := c.Scan.Routine.GetForeignRelSize(c); err != nil {
+		return err
+	}
+	c.Rel.Rows = clampRowEst(c.Rel.Rows)
+	c.Tuples = math.Max(c.Tuples, c.Rel.Rows)
+	return nil
+}
+
+// setForeignPathlist is set_foreign_pathlist and set_cheapest.
+func (c *FdwRelContext) setForeignPathlist() error {
+	c.Rel.Pathlist = nil
+	if err := c.Scan.Routine.GetForeignPaths(c); err != nil {
+		return err
+	}
+	if len(c.Rel.Pathlist) == 0 {
+		return &PlanError{Code: "XX000", Message: "could not devise a query plan for the given query"}
+	}
+	setCheapest(c.Rel)
+	return nil
+}
+
+// plan is create_foreignscan_plan: a new scan for the path, and the quals
+// goopg checks above it.
+func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
+	fp, err := c.Scan.Routine.GetForeignPlan(c, best)
+	if err != nil {
+		return nil, nil, err
+	}
+	n := *c.Scan
+	n.Planned = true
+	n.Needed = append([]bool(nil), c.Needed...)
+	AddColumns(fp.LocalQuals, n.Needed)
+	n.FdwExprs, n.FdwPrivate = fp.FdwExprs, fp.FdwPrivate
+	// The rows of the node, which local quals reduce further.
+	n.EstRelRows = int64(best.Rows)
+	return &n, fp.LocalQuals, nil
+}
+
+// noteFdwError keeps the first error of a wrapper for the end of planning: the
+// callers of the join search take an error for "plan this another way".
+func noteFdwError(cat catalog.Catalog, err error) error {
+	if st := planStateOf(cat); st != nil && err != nil && st.fdwErr == nil {
+		st.fdwErr = err
+	}
+	return err
+}
+
+// sizeForeignRels runs GetForeignRelSize for the foreign relations of the
+// problem, before anything reads the size of a relation.
+func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey) (bool, error) {
+	found := false
+	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
+		return false, nil
+	}
+	for i := range s.relInfos {
+		rel := s.findRel(RelSet(1) << uint(i))
+		if rel == nil {
+			continue
+		}
+		scan, quals := foreignLeafOf(rel.baseLeaf)
+		if scan == nil {
+			continue
+		}
+		found = true
+		c := newFdwRelContext(cat, rel, scan, quals)
+		c.Offset, c.QueryPathkeys = rel.baseOffset, queryPathkeys
+		if err := c.setForeignSize(); err != nil {
+			return false, noteFdwError(cat, err)
+		}
+		rel.foreign = c
+		s.relInfos[i].baseRows = int64(c.Tuples)
+		s.relInfos[i].filteredRows = int64(rel.Rows)
+	}
+	return found, nil
+}
+
+// addForeignPaths runs GetForeignPaths; the paths replace the one that
+// buildInitialRels gave every leaf.
+func (s *searchCtx) addForeignPaths(cat catalog.Catalog) error {
+	for i := range s.relInfos {
+		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil {
+			if err := rel.foreign.setForeignPathlist(); err != nil {
+				return noteFdwError(cat, err)
+			}
+		}
+	}
+	return nil
+}
+
+// createForeignScanPlan builds the scan of a PathForeign. A failing wrapper
+// leaves its error for the end of planning.
+func createForeignScanPlan(p *Path) Node {
+	c := p.Rel.foreign
+	if c == nil {
+		panic("createPlan: PathForeign over a relation without a foreign-data wrapper")
+	}
+	n, local, err := c.plan(p)
+	if err != nil {
+		_ = noteFdwError(c.Env.Cat, err)
+		return p.Rel.baseLeaf
+	}
+	if len(local) == 0 {
+		return n
+	}
+	return &Filter{pos: n.pos, Child: n, Predicate: combineAnd(local), LeafLocal: true}
+}
+
+// planForeignLeaves plans the foreign scans that the join search did not see:
+// it declines some FROM lists, and members of appendrels and the sources of
+// data-modifying statements never enter it. Filters directly above a scan are
+// its restrictions. Nodes are changed in place, since a CTE's body can be
+// reachable in more than one way.
+func planForeignLeaves(root Node, cat catalog.Catalog) error {
+	st := planStateOf(cat)
+	forEachPlanNodeDeep(root, func(n Node) {
+		if st.fdwErr != nil {
+			return
+		}
+		scan, quals := foreignLeafOf(n)
+		if scan == nil {
+			return
+		}
+		rel := newRelOptInfo(1, float64(scan.EstRelRows), tupleWidth(scan.schema))
+		rel.NCols = len(scan.schema)
+		rel.baseLeaf = n
+		c := newFdwRelContext(cat, rel, scan, quals)
+		planned, local, err := func() (*ForeignScan, []Expr, error) {
+			if err := c.setForeignSize(); err != nil {
+				return nil, nil, err
+			}
+			if err := c.setForeignPathlist(); err != nil {
+				return nil, nil, err
+			}
+			best := rel.CheapestTotal
+			planned, local, err := c.plan(best)
+			if err == nil {
+				stampPlanCost(planned, best)
+			}
+			return planned, local, err
+		}()
+		if err != nil {
+			_ = noteFdwError(cat, err)
+			return
+		}
+		*scan = *planned
+		if f, ok := n.(*Filter); ok {
+			f.Child, f.LeafLocal = scan, true
+			f.Predicate = combineAnd(local)
+			if len(local) == 0 {
+				f.Predicate = &BooleanConst{pos: f.pos, Value: true}
+			}
+			stampPlanCost(f, rel.CheapestTotal)
+		}
+	})
+	return st.fdwErr
+}
+
+// foreignNeed is what one query reads from the relations of its FROM list, as
+// written: PostgreSQL's attr_needed. Every rule errs towards needing a column.
+type foreignNeed struct {
+	all bool
+	// refs are the references outside WHERE and ON.
+	refs foreignRefs
+	// conjuncts are those of WHERE and ON. A column that only restrictions of
+	// its own relation read is not needed above the scan.
+	conjuncts []foreignConjunct
+}
+
+type foreignConjunct struct {
+	pos, nrefs int
+	refs       foreignRefs
+	opaque     bool // has a subquery, or shares its position with another
+}
+
+type foreignRefs struct {
+	// cols maps a column to the qualifiers it was read with ("" for none).
+	cols map[string]map[string]bool
+	// whole has the qualifiers of whole-row references; "" is a bare star.
+	whole map[string]bool
+	n     int
+}
+
+func (r *foreignRefs) add(qual, col string) {
+	if r.cols == nil {
+		r.cols = map[string]map[string]bool{}
+	}
+	qual, col = strings.ToLower(qual), strings.ToLower(col)
+	if r.cols[col] == nil {
+		r.cols[col] = map[string]bool{}
+	}
+	r.cols[col][qual] = true
+	r.n++
+}
+
+// collect records the references under v. nested says that v is inside a
+// subquery, where a bare star is the subquery's own.
+func (r *foreignRefs) collect(v reflect.Value, nested bool) (sublink bool) {
+	switch v.Kind() {
+	case reflect.Interface, reflect.Ptr:
+		if v.IsNil() || !v.CanInterface() {
+			return false
+		}
+		switch x := v.Interface().(type) {
+		case *parser.ColumnRef:
+			r.add(x.Table, x.Column)
+			return false
+		case *parser.StarExpr:
+			if x.Table != "" || !nested {
+				if r.whole == nil {
+					r.whole = map[string]bool{}
+				}
+				r.whole[strings.ToLower(x.Table)] = true
+			}
+			return false
+		case *parser.SelectStmt:
+			r.collect(v.Elem(), true)
+			return true
+		}
+		return r.collect(v.Elem(), nested)
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			if f := v.Field(i); f.CanInterface() && r.collect(f, nested) {
+				sublink = true
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			if r.collect(v.Index(i), nested) {
+				sublink = true
+			}
+		}
+	case reflect.Map:
+		for it := v.MapRange(); it.Next(); {
+			if r.collect(it.Value(), nested) {
+				sublink = true
+			}
+		}
+	}
+	return sublink
+}
+
+func (n *foreignNeed) addStatement(s *parser.SelectStmt) {
+	if len(s.Locking) > 0 {
+		// A row mark carries the whole row (ROW_MARK_COPY).
+		n.all = true
+		return
+	}
+	above := *s
+	above.Where, above.With, above.SetOp = nil, nil, nil
+	above.FromExprs, above.From = nil, nil
+	n.refs.collect(reflect.ValueOf(above), false)
+	n.addQual(s.Where)
+	item := func(rv parser.RangeVar) {
+		// Only a LATERAL item reads its neighbours. A function is one always.
+		if rv.Subquery == nil || rv.Lateral {
+			n.refs.collect(reflect.ValueOf(rv), true)
+		}
+	}
+	for _, rv := range s.From {
+		item(rv)
+	}
+	for _, fe := range s.FromExprs {
+		item(fe.Base)
+		for _, j := range fe.Joins {
+			item(j.Right)
+			if j.Natural {
+				n.all = true
+			}
+			for _, u := range j.Using {
+				n.refs.add("", u)
+			}
+			n.addQual(j.On)
+		}
+	}
+}
+
+func (n *foreignNeed) addQual(e parser.Expr) {
+	if e == nil {
+		return
+	}
+	if b, ok := e.(*parser.BinaryOp); ok && b.Op == parser.OpAnd {
+		n.addQual(b.Left)
+		n.addQual(b.Right)
+		return
+	}
+	c := foreignConjunct{pos: e.Pos()}
+	c.opaque = c.refs.collect(reflect.ValueOf(e), false)
+	c.nrefs = c.refs.n
+	for i := range n.conjuncts {
+		if o := &n.conjuncts[i]; o.pos == c.pos {
+			o.opaque, c.opaque = true, true
+		}
+	}
+	n.conjuncts = append(n.conjuncts, c)
+}
+
+// resolvePulled adds what the columns of pulled-up subqueries stand for.
+func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
+	resolve := func(refs *foreignRefs) {
+		written := refs.n
+		// A subquery can read another pulled-up one.
+		for range pulled {
+			for _, r := range pulled {
+				alias := strings.ToLower(r.alias)
+				whole := refs.whole[""] || refs.whole[alias] || refs.cols[alias][""]
+				for i, name := range r.names {
+					by := refs.cols[strings.ToLower(name)]
+					if !whole && !by[""] && !by[alias] {
+						continue
+					}
+					walkExprTree(r.cols[i], func(e Expr) {
+						if cr, ok := e.(*ColumnRef); ok {
+							refs.add("", cr.Name)
+						}
+					})
+					if exprHasSublinkPlan(r.cols[i]) {
+						n.all = true
+					}
+				}
+			}
+		}
+		refs.n = written
+	}
+	resolve(&n.refs)
+	for i := range n.conjuncts {
+		resolve(&n.conjuncts[i].refs)
+	}
+}
+
+// columns applies the need to a scan whose restrictions are quals.
+func (n *foreignNeed) columns(scan *ForeignScan, quals []Expr) []bool {
+	out := make([]bool, len(scan.schema))
+	if n == nil || n.all || scan.renamed || scan.RowMark != 0 {
+		for i := range out {
+			out[i] = true
+		}
+		return out
+	}
+	alias := strings.ToLower(scan.Alias)
+	if alias == "" {
+		alias = strings.ToLower(scan.Table.Name)
+	}
+	mine := func(qual string) bool {
+		return qual == "" || qual == alias || scan.member
+	}
+	reads := func(r *foreignRefs, col string) bool {
+		for q := range r.whole {
+			if mine(q) {
+				return true
+			}
+		}
+		for q := range r.cols[strings.ToLower(col)] {
+			if mine(q) {
+				return true
+			}
+		}
+		// The name of a relation is a reference to its row.
+		for name := range r.cols {
+			if r.cols[name][""] && (name == alias || scan.member) && !schemaHasColumn(scan.schema, name) {
+				return true
+			}
+		}
+		return false
+	}
+	restricts := make(map[int]int, len(quals))
+	for _, q := range quals {
+		refs := 0
+		walkExprTree(q, func(e Expr) {
+			if _, ok := e.(*ColumnRef); ok {
+				refs++
+			}
+		})
+		restricts[q.Pos()] = refs
+	}
+	for i, col := range scan.schema {
+		out[i] = i >= len(scan.Table.Columns) || reads(&n.refs, col.Name)
+		for j := 0; j < len(n.conjuncts) && !out[i]; j++ {
+			c := &n.conjuncts[j]
+			refs, isRestriction := restricts[c.pos]
+			if !c.opaque && isRestriction && refs == c.nrefs {
+				continue
+			}
+			out[i] = reads(&c.refs, col.Name)
+		}
+	}
+	return out
+}
+
+func schemaHasColumn(s Schema, name string) bool {
+	for _, c := range s {
+		if strings.EqualFold(c.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// annotateForeignLeaves tells the foreign scans of a FROM list what the query
+// reads. A subquery planned on its own has done so for its scans already.
+func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) {
+	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
+		return
+	}
+	var leaves []*ForeignScan
+	seen := map[Node]bool{}
+	var walk func(Node)
+	walk = func(n Node) {
+		if n == nil || seen[n] {
+			return
+		}
+		seen[n] = true
+		switch x := n.(type) {
+		case *ForeignScan:
+			leaves = append(leaves, x)
+			return
+		case *CTEScan:
+			return
+		}
+		kids, _ := planChildNodes(n)
+		for _, k := range kids {
+			walk(k)
+		}
+	}
+	walk(from)
+	if len(leaves) == 0 {
+		return
+	}
+	need := &foreignNeed{}
+	need.addStatement(s)
+	for _, r := range ctx.pulledDerived {
+		body := *r.body
+		body.Targets = nil
+		need.addStatement(&body)
+	}
+	need.resolvePulled(ctx.pulledDerived)
+	for _, l := range leaves {
+		if l.need == nil {
+			l.need = need
+		}
+	}
+}
+
+// lockRank orders lock strengths as LockClauseStrength does.
+func lockRank(s LockStrength) int {
+	switch s {
+	case LockStrengthForKeyShare:
+		return 1
+	case LockStrengthForShare:
+		return 2
+	case LockStrengthForNoKeyUpdate:
+		return 3
+	case LockStrengthForUpdate:
+		return 4
+	}
+	return 0
+}
+
+// locksForeignRel reports a locking clause of s over a foreign table. The plan
+// then has a LockRows node, even if it has no local relation to lock.
+func locksForeignRel(s *parser.SelectStmt, ctx *resolveContext) bool {
+	if len(s.Locking) == 0 || ctx == nil {
+		return false
+	}
+	for _, b := range ctx.bindings {
+		if b.table != nil && b.table.ForeignServerName != "" {
+			for _, lc := range s.Locking {
+				if len(lc.Targets) == 0 {
+					return true
+				}
+				for _, name := range lc.Targets {
+					if o, ok := findBindingByName(ctx.bindings, name); ok && o.offset == b.offset {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}

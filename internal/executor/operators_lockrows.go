@@ -73,6 +73,9 @@ type lockRowsOp struct {
 	ctx   *Context
 	child Operator
 
+	// foreignCTIDs says that a slot's ctid can be a foreign row's.
+	foreignCTIDs bool
+
 	// scan is the underlying TID-providing leaf operator
 	// resolved at Open time — found by walking the child chain
 	// past Project / Filter wrappers. Each row that bubbles up
@@ -181,7 +184,7 @@ type pendingLockedRow struct {
 }
 
 func newLockRowsOp(p *optimizer.LockRows, child Operator) *lockRowsOp {
-	return &lockRowsOp{plan: p, child: child, junkPos: resjunkPositions(p)}
+	return &lockRowsOp{plan: p, child: child, junkPos: resjunkPositions(p), foreignCTIDs: optimizer.HasForeignCtid(p.Child)}
 }
 
 // resjunkPositions computes the set of column positions in the LockRows
@@ -454,6 +457,7 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			*pgInputErrorInfoOp,
 			*tsTokenTypeOp,
 			*callOp,
+			*foreignScanOp,
 			*recursiveUnionOp:
 			return nil, nil
 		// Barrier / DML / utility operators — with the M0128-P6.1
@@ -1242,7 +1246,7 @@ func (o *lockRowsOp) drainAndStamp() error {
 		}
 		// Fallback: ctid embedded in slot by eager NL join operator when the
 		// scan was drained and closed during Open() (M0100-0010).
-		if !entry.haveTID && ms.hasCTID && len(o.plan.Locks) > 0 && o.plan.Locks[0].Table != nil {
+		if !entry.haveTID && ms.hasCTID && !o.foreignCTIDs && len(o.plan.Locks) > 0 && o.plan.Locks[0].Table != nil {
 			entry.rel = o.ctx.Catalog.RelFileNode(o.plan.Locks[0].Table)
 			entry.ptr = storage.ItemPointer{Block: storage.BlockNumber(ms.ctidBlock), Offset: ms.ctidOff}
 			entry.haveTID = true

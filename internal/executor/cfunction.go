@@ -176,7 +176,7 @@ func coerceCArgs(r *catalog.Routine, args []Datum, pos int, ctx *Context) ([]Dat
 }
 
 // postgres_fdw_handler returns a pointer to its FdwRoutine. goopg finds that
-// struct with extension.FdwRoutine, so the value only has to be not null.
+// struct with fdw.Lookup, so the value only has to be not null.
 func init() {
 	RegisterCFunction("postgres_fdw", "postgres_fdw_handler",
 		CFunction{Scalar: func(*Context, []Datum) (Datum, error) { return NewIntDatum(1), nil }})

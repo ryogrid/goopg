@@ -3652,6 +3652,8 @@ type inMemoryState struct {
 	// fidelity. Key: lowercase "<user>\x00<server>". DU-002 slice 377.
 	userMappings map[string]*UserMapping
 
+	foreignRows foreignRowVersions
+
 	// casts tracks user-defined casts (CREATE CAST) with a stable OID so they
 	// round-trip through pg_dump's getCasts (pg_cast virtual view → dumpCast).
 	// goopg does not perform user casts; only enough metadata is kept for dump
@@ -12141,7 +12143,7 @@ func (c *InMemory) registerSystemTables() {
 		OID: 3403,
 	}
 	pgWaitEvents.VirtualRows = func() [][]string {
-		return [][]string{
+		rows := [][]string{
 			{"Activity", "ArchiverMain", "Waiting in main loop of archiver process."},
 			{"Activity", "AutoVacuumMain", "Waiting in main loop of autovacuum launcher process."},
 			{"Activity", "BgWriterHibernate", "Waiting in background writer process, hibernating."},
@@ -12220,6 +12222,11 @@ func (c *InMemory) registerSystemTables() {
 			{"IPC", "RecoveryEndCommand", "Waiting for recovery_end_command to complete."},
 			{"IPC", "RestoreCommand", "Waiting for restore_command to complete."},
 		}
+		for _, name := range activity.ExtensionWaitEvents() {
+			rows = append(rows, []string{"Extension", name,
+				"Waiting for custom wait event \"" + name + "\" defined by extension module"})
+		}
+		return rows
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_wait_events"] = pgWaitEvents
 
@@ -26813,7 +26820,14 @@ type SearchPathCatalog struct {
 	// (relation.c relation_open sets XACT_FLAGS_ACCESSEDTEMPNAMESPACE), so it
 	// cannot be prepared. AI-20261209-094030-008.
 	OnTempAccess func()
+	// FdwSession is the session foreign-data wrappers plan for, an
+	// optimizer.FdwSession; nil when the caller has none.
+	FdwSession any
 }
+
+// ForeignDataSession returns FdwSession; the planner finds it by walking the
+// catalog wrappers.
+func (c *SearchPathCatalog) ForeignDataSession() any { return c.FdwSession }
 
 // WithSearchPath returns a SearchPathCatalog that falls back to the schemas
 // returned by getSchemas (in order) when LookupTable finds no match for an

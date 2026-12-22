@@ -31,6 +31,15 @@ func resolveRoleArg(d Datum, im *catalog.InMemory) (uint32, error) {
 	return oid, nil
 }
 
+// CurrentRoleOID is GetUserId(); 0 if the role was dropped.
+func CurrentRoleOID(ctx *Context) uint32 {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return 0
+	}
+	return currentRoleOID(im, ctx)
+}
+
 // currentRoleOID is GetUserId() for the forms without a role argument. A
 // session whose role was dropped under it gets InvalidOid, which holds only
 // what PUBLIC does, not the bootstrap superuser's rights. M0149-0116.

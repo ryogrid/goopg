@@ -31,6 +31,8 @@ func tagViewOwnerScans(n Node, owner string) {
 		if !p.PrivilegeCheckRoleSet {
 			p.PrivilegeCheckRole, p.PrivilegeCheckRoleSet = owner, true
 		}
+	case *ForeignScan:
+		// newForeignLeaf set it, the wrapper having to know while planning.
 	case *Project:
 		tagViewOwnerScans(p.Child, owner)
 	case *Filter:

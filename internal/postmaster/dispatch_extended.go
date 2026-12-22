@@ -2,6 +2,7 @@ package postmaster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -173,17 +174,21 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	}()
 	stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
 	defer stmtCancel()
+	// foreignPlanCat is set if planning has to wait for ectx.
+	var foreignPlanCat catalog.Catalog
 	if stmt != nil {
 		// DISCARD ALL's session-layer half, as on the simple path (dispatch.go).
 		if ds, ok := stmt.(*parser.DiscardStmt); ok && ds.Mode == "ALL" {
 			s.discardAllSessionState(connTx, nil)
 		}
 		var perr error
-		node, perr = optimizer.PlanWithSettings(stmt, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared), sessionPlannerSettings(sess))
-		if perr != nil {
+		planCat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
+		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess))
+		if errors.Is(perr, optimizer.ErrFdwSessionRequired) {
+			node, foreignPlanCat = nil, planCat
+		} else if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
-		}
-		if s.pc != nil && planCacheIsCacheable(node) {
+		} else if s.pc != nil && planCacheIsCacheable(node) {
 			s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node)
 		}
 	}
@@ -195,7 +200,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// Begin/EndLocalTransaction hooks and the pending type-DDL queues.
 	txNode, isTxVerb := node.(*optimizer.Transaction)
 
-	if !isTxVerb {
+	if !isTxVerb && node != nil {
 		// P6: wrap AFTER the plan-cache read/write above, so the cache holds the
 		// SERIAL plan and the Gather is chosen per statement from this session's
 		// GUCs. See applyParallelPostPass in dispatch.go for why the placement
@@ -266,6 +271,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	ectx.ProcNum = procNum
 	if connTx != nil {
 		ectx.XactCallbacks = connTx.XactCallbacks
+		ectx.SessionModules = connTx.Modules
 	}
 	// A CALL or DO outside a block and a pipeline may end the transaction, as on
 	// the simple path.
@@ -501,6 +507,13 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		// throwaway session rather than XX000 "requires Session in Context".
 	}
 
+	if foreignPlanCat != nil {
+		var perr error
+		node, perr = optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(foreignPlanCat, ectx), sessionPlannerSettings(sess))
+		if perr != nil {
+			return nil, newPlannerExtendedQueryError(perr)
+		}
+	}
 	op, err := executor.Build(node)
 	if err != nil {
 		return nil, newExtendedQueryError(err)

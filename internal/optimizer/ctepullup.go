@@ -249,8 +249,11 @@ func planCTEReferenceAsSubquery(rv parser.RangeVar, e *plannedCTE, alias string,
 	st := mustPlanState(cat)
 	saved := st.ctes
 	st.ctes = e.declScope
+	// A locking clause does not apply to a WITH query.
+	savedLock := st.lock
+	st.lock = lockScope{}
 	node, b, err := planSubqueryRangeVar(sub, cat, sourceIdx, lateralCtx, ps, scope)
-	st.ctes = saved
+	st.ctes, st.lock = saved, savedLock
 	if err != nil {
 		return nil, rangeBinding{}, err
 	}

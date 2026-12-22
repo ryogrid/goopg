@@ -33,6 +33,8 @@ func estimateSubplanCostPerCall(n Node) int64 {
 	switch x := n.(type) {
 	case *SeqScan:
 		return tableRows(x.Table)
+	case *ForeignScan:
+		return x.EstRelRows
 	case *IndexScan:
 		return indexProbeMatchSet(x)
 	case *IndexOnlyScan:

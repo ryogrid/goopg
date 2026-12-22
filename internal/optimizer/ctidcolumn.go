@@ -196,3 +196,29 @@ func resolveCtidForBinding(b rangeBinding, level, pos int) Expr {
 	}
 	return &CTIDExpr{pos: pos}
 }
+
+// foreignCtidWants reports whether the statement reads ctid of a foreign table
+// with this alias or name. Such a scan always returns it as a column, also when
+// it is the only relation: the wrapper has to know before it plans the scan.
+func (s *rtableScope) foreignCtidWants(alias, name string) bool {
+	if s == nil || s.ctidStmt == nil {
+		return false
+	}
+	n := &ctidNeed{}
+	collectCtidRefs(reflect.ValueOf(s.ctidStmt), n, 0)
+	if alias == "" {
+		alias = name
+	}
+	return n.wants(alias)
+}
+
+// setCtidStmt makes s the statement foreignCtidWants reads, until the returned
+// function is called.
+func (sc *rtableScope) setCtidStmt(s parser.Stmt) func() {
+	if sc == nil {
+		return func() {}
+	}
+	saved := sc.ctidStmt
+	sc.ctidStmt = s
+	return func() { sc.ctidStmt = saved }
+}

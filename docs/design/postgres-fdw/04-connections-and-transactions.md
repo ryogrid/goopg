@@ -15,13 +15,13 @@ away and which autocommit recreates per message.
 
 ```go
 type XactCallbacks struct { /* registered handlers, per-xact state */ }
-func (x *XactCallbacks) Register(xact func(XactEvent) error, sub func(SubXactEvent, int) error)
-func (x *XactCallbacks) PreCommit() error
-func (x *XactCallbacks) PrePrepare() error
+func (x *XactCallbacks) Register(xact func(context.Context, XactEvent) error, sub func(context.Context, SubXactEvent, int) error)
+func (x *XactCallbacks) PreCommit(ctx *Context) error
+func (x *XactCallbacks) PrePrepare(ctx *Context) error
 func (x *XactCallbacks) Commit()
 func (x *XactCallbacks) Prepare()
 func (x *XactCallbacks) Abort()              // Commit, Prepare, Abort: the first one counts
-func (x *XactCallbacks) PreCommitSub(level int) error
+func (x *XactCallbacks) PreCommitSub(ctx *Context, level int) error
 func (x *XactCallbacks) AbortCurrent(level int)  // an error at level: aborts that level only, once
 func (x *XactCallbacks) AbortSubs(from, to int)  // levels leaving the stack, skipping one already aborted
 func (x *XactCallbacks) Begin()              // re-arms the guards
@@ -30,6 +30,8 @@ x.Warning(code, msg, detail, hint, context)  // WARNING sent at once; abort has 
 
 The code is `internal/executor/xact_callbacks.go`; the postmaster raises the top-level events in `internal/postmaster/xact.go` and
 `txn_verb.go`.
+
+The context a callback gets is that of the committing statement, so a remote COMMIT can be cancelled; for an abort it never ends.
 
 With nothing registered every call is a nil check, so sessions that never use
 a foreign table pay nothing measurable.
@@ -87,9 +89,10 @@ A plan cached at Describe is reused by Execute, so a plan that needs a remote es
 
 ## 2. Connection cache
 
-Port of `connection.c` with one `ConnCache` per session, held on `connTxState` behind an interface declared in
-`executor` (`SessionModuleState`), since the postmaster cannot name a contrib type (a session is one
-goroutine at a time; the cache is absent in parallel workers). Entry fields are those of `ConnCacheEntry`:
+Port of `connection.c` with one `connCache` per session (`internal/contrib/postgresfdw/connection.go`). It is a `SessionModuleState` in the session's
+`executor.SessionModules`, which `connTxState` owns and `Context` points to, since the postmaster cannot name a contrib type (a session is one
+goroutine at a time; the pointer is nil in parallel workers, where asking for a connection is an error). `SessionModules` also has what
+connection.c takes from `MyProcPort`. Entry fields are those of `ConnCacheEntry`:
 key user-mapping OID, `conn`, `xactDepth`, `havePrepStmt`, `haveError`,
 `changingXactState`, `parallelCommit`, `parallelAbort`, `invalidated`, `keepConnections`, `serverOID`, `pendingAreq`.
 
@@ -118,10 +121,11 @@ tests for each branch: superuser, `password_required=false`, missing password, p
 ### Invalidation
 
 goopg has no syscache messages, but all sessions share one in-process catalog.
-Each entry stores a fingerprint of its server and mapping rows. It is compared
-in `GetConnection`, at the start of each statement (skipped when the cache is empty) and at transaction end.
-The fingerprint includes a per-row version that every DDL bumps and that rollback does not restore: upstream drops the connection even when the
-ALTER is rolled back, and `invalidated` is sticky.
+Each entry stores the state of its server and mapping rows (`catalog.ForeignRowState`: version, existence, options). It is compared
+in `GetConnection`, at each client message, in the SQL functions and at transaction end, but only if `ForeignRowEpoch` has changed.
+The version is counted where the catalog row is written (`ForeignRowChanged`), so it also covers GRANT, and not the rename of the wrapper, as
+upstream. Rollback does not restore it: upstream drops the connection even when the ALTER is rolled back, and `invalidated` is sticky.
+A rollback changes the epoch too, since the options go back to the old ones for the other sessions.
 Changed: disconnect at once if `xactDepth == 0`, otherwise set `invalidated` and close at transaction end.
 
 ### Whose mapping
@@ -131,7 +135,7 @@ Scans and DML use the relation's `checkAsUser` (view owner), else the current us
 
 ### Session end
 
-`closeForeignConns` is deferred so that it runs after the open transaction has been rolled back.
+`SessionModules.Close` is deferred so that it runs after the open transaction has been rolled back.
 
 ## 3. Options and validator (`option.c`)
 
@@ -153,8 +157,8 @@ Port of `postgres_fdw_validator` and `InitPgFdwOptions`:
 
 ## 4. SCRAM keys and wait events
 
-The login's ClientKey and ServerKey are returned by `Exchange` and stored on
-`connTxState`. With `use_scram_passthrough` both are sent as base64
+The login's ClientKey and ServerKey are returned by `Exchange` as `*auth.SCRAMKeys`, which keeps them in a closure so that no log call or dump can
+print them, and stored in the session's `SessionModules`. With `use_scram_passthrough` both are sent as base64
 and `require_auth=scram-sha-256` is forced. As upstream this only works if both servers hold the
 same verifier; a goopg role stored in plaintext cannot use it.
 
@@ -165,4 +169,5 @@ Wait events `PostgresFdwConnect`, `PostgresFdwCleanupResult`, `PostgresFdwGetRes
 A remote PostgreSQL with `log_statement=all` gives the exact statement sequence;
 the same local script on the oracle must produce the same sequence for commit, rollback, savepoint
 release/rollback at several depths, errors at PRE_COMMIT (remote deferred constraint), caught plpgsql errors,
-cancel during fetch, terminated remote backend, PREPARE TRANSACTION and session exit.
+cancel during fetch, terminated remote backend, PREPARE TRANSACTION and session exit. `TestPostgresFdwSequences` does that; its expected file is
+written by the same test running against the original (`GOOPG_PGFDW_ORACLE=$(scripts/pgfdw-oracle.sh bindir)`). It also covers the password rules and the validator.

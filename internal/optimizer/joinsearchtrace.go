@@ -266,6 +266,8 @@ func tracePathKind(p *Path) string {
 		return "nl"
 	case PathSeqScan:
 		return "seq"
+	case PathForeign:
+		return "foreign"
 	case PathIndexScan:
 		return "idx"
 	case PathBitmapHeapScan:
@@ -446,6 +448,8 @@ func traceLeafKind(leaf Node) string {
 	switch base.(type) {
 	case *SeqScan:
 		return "seq"
+	case *ForeignScan:
+		return "foreign"
 	case *IndexScan:
 		return "idx"
 	case *IndexOnlyScan:

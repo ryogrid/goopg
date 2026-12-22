@@ -1462,7 +1462,8 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	}
 	logger = logger.With("user", user, "application_name", app)
 
-	if !s.checkAuth(raw, r, w, params, logger) {
+	scramKeys, ok := s.checkAuth(raw, r, w, params, logger)
+	if !ok {
 		return
 	}
 
@@ -1828,7 +1829,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// replication=database (exact, as backend_startup.c compares it) makes a
 	// database-bound walsender (am_db_walsender).
 	replDatabase := isReplication && params["replication"] == "database"
-	s.runPostStartupLoop(connCtx, cancelEntry, raw, r, w, sess, logger, isReplication, replDatabase, app, params["database"], sessCtx, pid, procNum, user)
+	s.runPostStartupLoop(connCtx, cancelEntry, raw, r, w, sess, logger, isReplication, replDatabase, app, params["database"], sessCtx, pid, procNum, user, scramKeys)
 }
 
 // isReplicationStartupParam interprets the StartupMessage `replication`
@@ -1959,8 +1960,8 @@ func parseStartupBool(v string) (value bool, ok bool) {
 // exchange (Trust → AuthenticationOk; Password / MD5 → AuthRequest +
 // PasswordMessage round-trip; Reject / unsupported method → FATAL
 // ErrorResponse). It returns true iff the connection should proceed to
-// the parameter-status block.
-func (s *Server) checkAuth(raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, params map[string]string, logger *slog.Logger) bool {
+// the parameter-status block. The keys are those of a SCRAM login.
+func (s *Server) checkAuth(raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, params map[string]string, logger *slog.Logger) (*auth.SCRAMKeys, bool) {
 	req := auth.Request{
 		ConnType: connTypeFor(raw),
 		Remote:   remoteIP(raw),
@@ -1973,24 +1974,24 @@ func (s *Server) checkAuth(raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWri
 		req.Database = req.User
 	}
 	decision := s.cfg.Policy.Match(req)
-	err := auth.Exchange(decision, r, w, s.cfg.UserStore, req.User)
+	keys, err := auth.Exchange(decision, r, w, s.cfg.UserStore, req.User)
 	switch {
 	case err == nil:
-		return true
+		return keys, true
 	case isAuthRejected(err) || isInvalidPassword(err) || isUserUnknown(err):
 		logger.Info("connection rejected",
 			"err", err,
 			"method", decision.Method.String(),
 		)
 		s.writeFatal(w, errcodes.InvalidAuthorizationSpecification, err.Error())
-		return false
+		return nil, false
 	case isAuthExchangeFailure(err) || errors.Is(err, auth.ErrUnexpectedFrame):
 		// Wire-level failure or client misbehaved during the exchange.
 		// The connection is already in a bad state — log and close
 		// without trying to emit FATAL, matching how upstream's
 		// auth.c quits on EOF during a password packet read.
 		logger.Info("auth exchange failed", "err", err)
-		return false
+		return nil, false
 	default:
 		// ErrMethodUnsupported and any future errors land here.
 		logger.Info("auth method not supported",
@@ -1998,7 +1999,7 @@ func (s *Server) checkAuth(raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWri
 			"method", decision.Method.String(),
 		)
 		s.writeFatal(w, errcodes.FeatureNotSupported, err.Error())
-		return false
+		return nil, false
 	}
 }
 
@@ -2192,7 +2193,7 @@ func (s *Server) cleanupSessionTempObjects(sess *misc.SessionRegistry) {
 	im.DropTempNamespace(owner)
 }
 
-func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, sess *misc.SessionRegistry, logger *slog.Logger, isReplication, replDatabase bool, appName, dbName string, sessCtx *mmgr.Context, pid uint32, procNum int32, loginUser string) {
+func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, sess *misc.SessionRegistry, logger *slog.Logger, isReplication, replDatabase bool, appName, dbName string, sessCtx *mmgr.Context, pid uint32, procNum int32, loginUser string, scramKeys *auth.SCRAMKeys) {
 	extended := newExtendedState()
 	// do_pg_abort_backup at backend exit: a session that called
 	// pg_backup_start and disconnects without pg_backup_stop ends its backup
@@ -2245,7 +2246,17 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// whether the failed block still needs a ROLLBACK, and a permanent 'I' made
 	// it skip that ROLLBACK and abort on the next BEGIN with 25P02
 	// (AI-20260810-011258-006). See connTxState.wireStatus.
+	info := executor.SessionInfo{LoginUser: loginUser, Database: dbName, PID: pid, ProcNum: procNum, Activity: s.cfg.Activity, SCRAMKeys: scramKeys}
+	if reg := s.cfg.Activity; reg != nil {
+		if lc, ok := reg.LogContext(procNum); ok {
+			info.Start = time.Unix(0, lc.BackendStart)
+		}
+	}
+	connTx.Modules = executor.NewSessionModules(info)
 	s.installXactHooks(w, connTx)
+	// Runs after the deferred rollback of an open transaction below, which the
+	// modules take part in.
+	defer connTx.Modules.Close()
 	// Honor client_min_messages for every NOTICE/WARNING this connection
 	// emits. The GUC is read through the session registry on each message
 	// rather than snapshotted, so a mid-session `SET client_min_messages`
@@ -2406,6 +2417,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			continue
 		}
 		s.refreshSessionRole(connTx)
+		connTx.Modules.MessageStart()
 		switch f.Type {
 		case libpq.MsgTerminate:
 			return

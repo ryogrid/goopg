@@ -348,6 +348,8 @@ func foldPlanConstantsInner(node Node) {
 		foldPlanConstantsInner(n.Child)
 	case *SeqScan, *IndexScan, *IndexOnlyScan, *Values, *WorkTableScan:
 		// leaf nodes: nothing to fold
+	case *ForeignScan:
+		// FdwExprs belong to a decision the wrapper made already.
 	case *GenerateSubscripts:
 		n.ArrExpr = FoldConstants(n.ArrExpr)
 		n.Dim = FoldConstants(n.Dim)

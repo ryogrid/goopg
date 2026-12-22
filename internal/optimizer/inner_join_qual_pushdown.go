@@ -802,7 +802,7 @@ func innerJoinPushEligibleInput(n Node) bool {
 // agree.
 func innerJoinPushLeafScan(n Node) bool {
 	switch n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *ForeignScan:
 		return true
 	}
 	return false

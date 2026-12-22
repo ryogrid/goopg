@@ -626,6 +626,11 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 			return p.Alias, true
 		}
 		return "generate_series", true
+	case *optimizer.ForeignScan:
+		if p.Alias != "" {
+			return p.Alias, true
+		}
+		return strings.ToLower(p.Table.Name), true
 	case *optimizer.SeqScan:
 		if p.Alias != "" {
 			return p.Alias, true
@@ -720,6 +725,8 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 	var rtid int32
 	switch p := n.(type) {
 	case *optimizer.SeqScan:
+		rtid = p.RTID
+	case *optimizer.ForeignScan:
 		rtid = p.RTID
 	case *optimizer.IndexScan:
 		rtid = p.RTID
@@ -892,7 +899,7 @@ func explainIsScanNode(n optimizer.Node) bool {
 	switch n.(type) {
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
-		*optimizer.BitmapHeapScan:
+		*optimizer.BitmapHeapScan, *optimizer.ForeignScan:
 		return true
 	}
 	return false

@@ -24,8 +24,8 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [x] P1-5 User-defined validator dispatch; handler/validator lookup in the current database
 - [x] P1-6 Dependencies and RESTRICT/CASCADE
 - [x] P1-7 Privileges: USAGE/ownership checks, `has_server_privilege`, `has_foreign_data_wrapper_privilege`
-- [~] P1-8 Foreign partitions keep server/options; durable options; `attfdwoptions` quoting; command tags
-- [~] P1-9 Copying accessors incl. PUBLIC fallback (`GetUserMapping`)
+- [x] P1-8 Foreign partitions keep server/options; durable options; `attfdwoptions` quoting; command tags
+- [x] P1-9 Copying accessors incl. PUBLIC fallback (`GetUserMapping`)
 - [ ] G1 Phase gate (with `foreign_data` diff count, 713 missing lines at the start)
 
 ## P2 — Extension surface (design 01)
@@ -139,3 +139,4 @@ See the deviation table in the design README. Additional items found during impl
 
 - Server certificates that Go's `crypto/x509` rejects (for example SHA-1 signatures) fail verification although OpenSSL may accept them.
 - P6: some expressions that PostgreSQL ships are evaluated locally (same results, slower): non-decimal integer strings, multidimensional array literals, money, interval literals with fields, calls relying on default arguments, constant calls of functions not in `rexpr/foldable.tsv`. Listed in `quals_test.go`.
+- P4 (existing defect, not part of this work): PL/pgSQL statements get no fresh snapshot under READ COMMITTED, so the documented upsert retry loop never ends when another session inserts the key first. Needs its own task.

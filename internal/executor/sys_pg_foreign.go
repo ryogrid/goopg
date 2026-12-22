@@ -145,6 +145,7 @@ func writeFdwCatalogRow(ctx *Context, fdw *catalog.ForeignDataWrapper) error {
 // writeForeignServerCatalogRow writes the server's row, replacing an earlier
 // version of it.
 func writeForeignServerCatalogRow(ctx *Context, srv *catalog.ForeignServer) error {
+	noteForeignRowChange(ctx, srv.OID)
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
@@ -237,6 +238,7 @@ func writeForeignTableCatalogRow(ctx *Context, tbl *catalog.Table) error {
 // writeUserMappingCatalogRow journals CREATE USER MAPPING: umuser = the
 // role's OID (0 for PUBLIC), umserver = the server's OID.
 func writeUserMappingCatalogRow(ctx *Context, um *catalog.UserMapping) error {
+	noteForeignRowChange(ctx, um.OID)
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
@@ -274,9 +276,17 @@ func writeUserMappingCatalogRow(ctx *Context, um *catalog.UserMapping) error {
 	return nil
 }
 
+// noteForeignRowChange is the invalidation message a catalog update sends.
+func noteForeignRowChange(ctx *Context, oid uint32) {
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		im.ForeignRowChanged(oid)
+	}
+}
+
 // deleteForeignRowByOID stamps xmax on the row of rel whose oid column
 // matches (DROP SERVER / DROP USER MAPPING).
 func deleteForeignRowByOID(ctx *Context, relOID, rowOID uint32) {
+	noteForeignRowChange(ctx, rowOID)
 	if !catalogHeapSyncAvailable(ctx) {
 		return
 	}

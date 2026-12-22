@@ -651,7 +651,7 @@ func (d *foreignDDL) importSchema(o *ddlOp, s *parser.ImportForeignSchemaStmt) e
 		schemaACLObject(d.im, s.LocalSchema, d.im.SchemaOID(s.LocalSchema, d.dbOid), d.dbOid), []privWant{{'C', false}}) {
 		return insufficientPrivilege("", "permission denied for schema %s", s.LocalSchema)
 	}
-	if err := optimizer.RequireServerRoutine(d.im, srv); err != nil {
+	if _, err := optimizer.ServerRoutine(d.im, srv); err != nil {
 		return planErrorAsExec(err)
 	}
 	return &ExecError{Code: "HV00P", Message: fmt.Sprintf("foreign-data wrapper \"%s\" does not support IMPORT FOREIGN SCHEMA", srv.FdwName)}
