@@ -1,6 +1,9 @@
 package optimizer
 
 import (
+	"reflect"
+	"strings"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -178,4 +181,63 @@ func (b *rangeBinding) storedColumn(i int) *catalog.Column {
 		return nil
 	}
 	return &b.table.Columns[i]
+}
+
+// foreignViewAsDerivedItem returns `it` as the subquery the rewriter makes of a
+// view reference, if the view only reads foreign tables and can be pulled up.
+// The statement's conditions then reach the remote query, and it fetches only
+// the columns that are used. Other views are planned on their own.
+func foreignViewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr, *catalog.Table, bool) {
+	rv := it.Base
+	if cat == nil || !pullupPlainRelation(parser.RangeVar{Name: rv.Name, Subquery: rv.Subquery, TableFunc: rv.TableFunc,
+		TableSample: rv.TableSample, Lateral: rv.Lateral, GroupedJoinUnaliased: rv.GroupedJoinUnaliased}) || len(it.Joins) > 0 {
+		return it, nil, false
+	}
+	if rv.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(rv.Name)] != nil {
+		return it, nil, false
+	}
+	view, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
+	// The conditions of a security barrier come first, whatever their cost.
+	if !ok || view == nil || view.View == nil || view.IsMatView || view.SecurityBarrier ||
+		len(rv.Columns) > len(view.Columns) {
+		return it, nil, false
+	}
+	foreign := func(b parser.RangeVar) bool {
+		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(b.Name)] != nil {
+			return false
+		}
+		t, ok := cat.LookupTable(parser.ObjectName{Schema: b.Schema, Name: b.Name})
+		return ok && t != nil && t.ForeignServerName != ""
+	}
+	for _, f := range view.View.FromExprs {
+		if !foreign(f.Base) {
+			return it, nil, false
+		}
+		for _, j := range f.Joins {
+			if !foreign(j.Right) {
+				return it, nil, false
+			}
+		}
+	}
+	// A subquery would be planned after the owner of the view is forgotten.
+	if parserExprHasNode(reflect.ValueOf(view.View.Where), 0, parserNodeIsSelect) {
+		return it, nil, false
+	}
+	out := it
+	out.Base = parser.RangeVar{Alias: rv.Alias, Subquery: view.View}
+	if out.Base.Alias == "" {
+		out.Base.Alias = strings.ToLower(view.Name)
+	}
+	for i, c := range view.Columns {
+		name := c.Name
+		if i < len(rv.Columns) {
+			name = rv.Columns[i]
+		}
+		out.Base.Columns = append(out.Base.Columns, name)
+	}
+	body, ok := simpleDerivedPullupBody(out, cat)
+	if !ok || len(body.Targets) != len(view.Columns) {
+		return it, nil, false
+	}
+	return out, view, true
 }

@@ -46,6 +46,7 @@ const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 var fdwScanDiffers = differs(map[string][]string{
 	"aggregates and LIMIT are not pushed down": {
 		`\sql SELECT * FROM ft1 ORDER BY c1 LIMIT 3`, `\sql SELECT * FROM ft1 WHERE c1 > 1 ORDER BY c1 OFFSET 2`,
+		`SELECT count(*) FROM vexpr`,
 		`SELECT count(*) FROM small`, `SELECT * FROM small LIMIT 1`, `SELECT * FROM small LIMIT 0`, `\sql SELECT count(*) FROM small`,
 		`SELECT * FROM small2 LIMIT 2`, `SELECT * FROM small2 LIMIT 3`, `SELECT count(*) FROM ft1`, `SELECT count(*), sum(c1) FROM ft1`,
 		`SELECT count(*) FROM types WHERE tsz = '29.02.2020 21:34:56.5' AND iv = 'P1Y2M-3DT4H5M6.7S'`, `SELECT * FROM diverr LIMIT 1`,
@@ -76,7 +77,18 @@ var fdwScanDiffers = differs(map[string][]string{
 	"DISTINCT and window functions sort what is sorted": {
 		`\sql SELECT DISTINCT c1 FROM ft1 ORDER BY c1`, `\sql SELECT c2, row_number() OVER (ORDER BY c1) FROM ft1`,
 	},
-	"joins are not pushed down": {`\sql SELECT * FROM ft1 x, ft1 y WHERE x.c1 = y.c2 AND x.c3 = '00005'`},
+	"joins are not pushed down": {
+		`\sql SELECT * FROM ft1 x, ft1 y WHERE x.c1 = y.c2 AND x.c3 = '00005'`,
+		`SELECT v.a, w.b FROM vsmall v, vsmall w WHERE v.a = w.a ORDER BY 1`,
+		`SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1`,
+	},
+	"permissions are checked when a scan starts, not before all of them": {
+		`SELECT v.a FROM vsmall v, small s WHERE v.a = s.a`,
+	},
+	"an order by an expression that a view computes stays here": {
+		`SELECT * FROM vexpr WHERE k > 1 ORDER BY k`, `SELECT l.a, e.t FROM loc l JOIN vexpr e ON l.a = e.k ORDER BY 1`,
+	},
+	"a view with security_barrier is planned by itself": {`SELECT b FROM vbar WHERE a = 2`},
 	"goopg also plans the subquery by itself, and asks for its costs": {
 		`\sql SELECT * FROM few WHERE EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
 		`\sql SELECT * FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,

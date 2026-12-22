@@ -254,6 +254,8 @@ GRANT SELECT ON vsmall TO bob
 SET ROLE bob
 SELECT * FROM vsmall
 SELECT * FROM small
+SELECT v.a FROM vsmall v, small s WHERE v.a = s.a
+SELECT v.a, w.b FROM vsmall v, vsmall w WHERE v.a = w.a ORDER BY 1
 RESET ROLE
 GRANT SELECT ON small TO bob
 CREATE VIEW vinv WITH (security_invoker) AS SELECT * FROM small WHERE a < 3
@@ -261,7 +263,19 @@ GRANT SELECT ON vinv TO bob
 SET ROLE bob
 SELECT * FROM small WHERE a = 1
 SELECT * FROM vinv
+SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1
 RESET ROLE
+\sql SELECT b FROM vsmall WHERE a = 2
+\sql SELECT x.p FROM vsmall x(p, q) WHERE x.p > 0 AND length(x.q) > 0
+\sql SELECT x FROM vsmall x WHERE a = 1
+CREATE VIEW vexpr (k, t) AS SELECT a * 2, b || '!' FROM small WHERE a > 0
+\sql SELECT t FROM vexpr WHERE k = 4
+SELECT * FROM vexpr WHERE k > 1 ORDER BY k
+SELECT l.a, e.t FROM loc l JOIN vexpr e ON l.a = e.k ORDER BY 1
+SELECT l.a, e.t FROM loc l LEFT JOIN vexpr e ON l.a = e.k ORDER BY 1
+SELECT count(*) FROM vexpr
+CREATE VIEW vbar WITH (security_barrier) AS SELECT * FROM small WHERE a < 3
+SELECT b FROM vbar WHERE a = 2
 CREATE MATERIALIZED VIEW mv AS SELECT * FROM small
 SELECT count(*) FROM mv
 # modes

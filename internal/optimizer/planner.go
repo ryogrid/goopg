@@ -4336,7 +4336,12 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			// a later FROM item resolves its RTIDs from this statement.
 			lateralCtx.rtScope = scope
 		}
+		restoreOwner := func() {}
+		if owner != nil && owner.view != nil {
+			restoreOwner = setViewOwner(cat, owner.view)
+		}
 		itemNode, itemBindings, itemScope, err := planFromItem(item, cat, &nextSourceIdx, lateralCtx, ps, scope)
+		restoreOwner()
 		if err != nil {
 			return nil, nil, false, err
 		}
