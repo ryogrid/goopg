@@ -235,6 +235,9 @@ type connTxState struct {
 	// parked state of a prepared transaction, which no longer belongs to a
 	// session: COMMIT PREPARED raises nothing for it.
 	XactCallbacks *executor.XactCallbacks
+	// Modules is what loadable modules keep for the session, such as
+	// postgres_fdw its connections. Nil like XactCallbacks.
+	Modules *executor.SessionModules
 	// abortsOnError is set once the connection's writer aborts the current
 	// transaction after each ErrorResponse (installXactHooks).
 	abortsOnError bool

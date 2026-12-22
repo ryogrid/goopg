@@ -605,6 +605,10 @@ type Context struct {
 	// Nil where there is no client session, and in parallel workers.
 	XactCallbacks *XactCallbacks
 
+	// SessionModules holds what loadable modules keep for the client session.
+	// Nil where there is no client session, and in parallel workers.
+	SessionModules *SessionModules
+
 	// EnableOpportunisticPrune mirrors the enable_opportunistic_prune
 	// GUC (M0046-0002). When true, the HOT-update path calls
 	// PagePruneOpt before falling back to a relation extension.
@@ -2114,6 +2118,9 @@ func lockWaitCancelError(err error) *ExecError {
 	}
 	return nil
 }
+
+// StatementCanceled is statementCanceled for modules that wait themselves.
+func StatementCanceled(err error) error { return statementCanceled(err) }
 
 // statementCanceled is the error of a statement whose context has ended with
 // err, as ProcessInterrupts words it.

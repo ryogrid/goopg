@@ -1,6 +1,7 @@
 package postmaster
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -37,12 +38,12 @@ func (r *xactRecorder) register(c *connTxState) {
 			c.XactCallbacks.Warning("01000", "cleanup at "+ev, "", "", "remote SQL command: ABORT")
 		}
 	}
-	c.XactCallbacks.Register(func(e executor.XactEvent) error {
+	c.XactCallbacks.Register(func(_ context.Context, e executor.XactEvent) error {
 		if e == executor.XactAbort {
 			warn(e.String())
 		}
 		return r.add(e.String())
-	}, func(e executor.SubXactEvent, level int) error {
+	}, func(_ context.Context, e executor.SubXactEvent, level int) error {
 		ev := fmt.Sprintf("%s(%d)", e, level)
 		if e == executor.SubXactAbort {
 			warn(ev)

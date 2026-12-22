@@ -619,6 +619,12 @@ func executeStoredRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	return dispatchStoredRoutineByLanguage(r, args, ctx, pos)
 }
 
+var cFunctionsForTest map[string]func(*Context, []Datum) (Datum, error)
+
+// SetCFunctionsForTest gives LANGUAGE c functions an implementation, by name.
+// It must be called while no statement runs.
+func SetCFunctionsForTest(m map[string]func(*Context, []Datum) (Datum, error)) { cFunctionsForTest = m }
+
 // dispatchStoredRoutineByLanguage runs a (non-procedure) stored routine by its
 // implementation language. Split out of executeStoredRoutine so the
 // function-statistics path can wrap it with timing.
@@ -629,6 +635,9 @@ func dispatchStoredRoutineByLanguage(r *catalog.Routine, args []Datum, ctx *Cont
 	case "sql":
 		return executeSQLRoutine(r, args, ctx, pos)
 	case "c":
+		if f := cFunctionsForTest[strings.ToLower(r.Name)]; f != nil {
+			return f(ctx, args)
+		}
 		// C-language functions are stored as stubs. Return a type-appropriate
 		// default: true for bool (most C regress functions test things that pass),
 		// NULL for everything else.

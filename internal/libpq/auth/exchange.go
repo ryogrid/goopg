@@ -28,35 +28,38 @@ import (
 //     the exchange. The caller logs and closes; no FATAL is needed
 //     because the connection is already broken or the client misbehaved.
 //
+// The keys are those of a SCRAM login, for SCRAM pass-through; nil after any
+// other method.
+//
 // A nil UserStore is acceptable when the decision is `trust` or a reject
 // (those don't need credentials). Methods that need credentials with a
 // nil store report ErrMethodUnsupported with a clear message rather
 // than panicking.
-func Exchange(d Decision, r *libpq.FrameReader, w *libpq.FrameWriter, store UserStore, user string) error {
+func Exchange(d Decision, r *libpq.FrameReader, w *libpq.FrameWriter, store UserStore, user string) (*SCRAMKeys, error) {
 	switch d.Method {
 	case MethodTrust:
 		if err := w.WriteAuthenticationOk(); err != nil {
-			return ErrAuthExchange{Err: err}
+			return nil, ErrAuthExchange{Err: err}
 		}
 		if err := w.Flush(); err != nil {
-			return ErrAuthExchange{Err: err}
+			return nil, ErrAuthExchange{Err: err}
 		}
-		return nil
+		return nil, nil
 
 	case MethodReject, MethodImplicitReject:
-		return ErrRejected{Decision: d}
+		return nil, ErrRejected{Decision: d}
 
 	case MethodPassword:
-		return runCleartext(d, r, w, store, user)
+		return nil, runCleartext(d, r, w, store, user)
 
 	case MethodMD5:
-		return runMD5(d, r, w, store, user)
+		return nil, runMD5(d, r, w, store, user)
 
 	case MethodSCRAMSHA256:
 		return runSCRAM(d, r, w, store, user)
 
 	default:
-		return ErrMethodUnsupported{Method: d.Method}
+		return nil, ErrMethodUnsupported{Method: d.Method}
 	}
 }
 
@@ -148,25 +151,25 @@ func runMD5(d Decision, r *libpq.FrameReader, w *libpq.FrameWriter, store UserSt
 //
 // See postgres/src/backend/libpq/auth.c:CheckSASLAuth and
 // auth-scram.c:scram_init/scram_exchange for the upstream reference.
-func runSCRAM(d Decision, r *libpq.FrameReader, w *libpq.FrameWriter, store UserStore, user string) error {
+func runSCRAM(d Decision, r *libpq.FrameReader, w *libpq.FrameWriter, store UserStore, user string) (*SCRAMKeys, error) {
 	if store == nil {
-		return ErrMethodUnsupported{Method: d.Method}
+		return nil, ErrMethodUnsupported{Method: d.Method}
 	}
 
 	if err := w.WriteAuthenticationSASL([]string{scramMechanism}); err != nil {
-		return ErrAuthExchange{Err: err}
+		return nil, ErrAuthExchange{Err: err}
 	}
 	if err := w.Flush(); err != nil {
-		return ErrAuthExchange{Err: err}
+		return nil, ErrAuthExchange{Err: err}
 	}
 
 	// SASLInitialResponse: mechanism\0 + int32 dataLen + data
 	mech, clientFirst, err := readSASLInitial(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if mech != scramMechanism {
-		return ErrAuthExchange{Err: fmt.Errorf("client selected unsupported SASL mechanism %q", mech)}
+		return nil, ErrAuthExchange{Err: fmt.Errorf("client selected unsupported SASL mechanism %q", mech)}
 	}
 
 	// Lookup credential. Unknown user -> doomed exchange (mock secret).
@@ -190,23 +193,23 @@ func runSCRAM(d Decision, r *libpq.FrameReader, w *libpq.FrameWriter, store User
 
 	server, err := NewSCRAMServer(user, secret)
 	if err != nil {
-		return ErrAuthExchange{Err: err}
+		return nil, ErrAuthExchange{Err: err}
 	}
 
 	serverFirst, _, err := server.Step(clientFirst)
 	if err != nil {
-		return ErrAuthExchange{Err: err}
+		return nil, ErrAuthExchange{Err: err}
 	}
 	if err := w.WriteAuthenticationSASLContinue(serverFirst); err != nil {
-		return ErrAuthExchange{Err: err}
+		return nil, ErrAuthExchange{Err: err}
 	}
 	if err := w.Flush(); err != nil {
-		return ErrAuthExchange{Err: err}
+		return nil, ErrAuthExchange{Err: err}
 	}
 
 	clientFinal, err := readSASLResponse(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	serverFinal, done, err := server.Step(clientFinal)
 	if err != nil {
@@ -214,21 +217,21 @@ func runSCRAM(d Decision, r *libpq.FrameReader, w *libpq.FrameWriter, store User
 		// is an exchange-level malformed-message error.
 		var bad ErrInvalidPassword
 		if errors.As(err, &bad) {
-			return bad
+			return nil, bad
 		}
-		return ErrAuthExchange{Err: err}
+		return nil, ErrAuthExchange{Err: err}
 	}
 	if !done {
-		return ErrAuthExchange{Err: errors.New("scram: unexpected continuation after final")}
+		return nil, ErrAuthExchange{Err: errors.New("scram: unexpected continuation after final")}
 	}
 	if err := w.WriteAuthenticationSASLFinal(serverFinal); err != nil {
-		return ErrAuthExchange{Err: err}
+		return nil, ErrAuthExchange{Err: err}
 	}
 	if err := w.WriteAuthenticationOk(); err != nil {
-		return ErrAuthExchange{Err: err}
+		return nil, ErrAuthExchange{Err: err}
 	}
 	if err := w.Flush(); err != nil {
-		return ErrAuthExchange{Err: err}
+		return nil, ErrAuthExchange{Err: err}
 	}
 	if secret == nil {
 		// We completed the exchange (timing parity) but there was no
@@ -237,9 +240,9 @@ func runSCRAM(d Decision, r *libpq.FrameReader, w *libpq.FrameWriter, store User
 		// produced this above, but we belt-and-brace here in case the
 		// proof happened to "verify" against the mock (vanishingly
 		// unlikely but cheap to defend against).
-		return ErrInvalidPassword{User: user}
+		return nil, ErrInvalidPassword{User: user}
 	}
-	return nil
+	return server.keys, nil
 }
 
 // readSASLInitial decodes a SASLInitialResponse frame into (mechanism,

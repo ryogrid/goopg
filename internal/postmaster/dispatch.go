@@ -458,6 +458,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	if connTx != nil {
 		ectx.ProcNum = connTx.ProcNum
 		ectx.XactCallbacks = connTx.XactCallbacks
+		ectx.SessionModules = connTx.Modules
 	}
 	ectx.WAL = s.cfg.WAL
 	ectx.SyncRep = s.cfg.SyncRep

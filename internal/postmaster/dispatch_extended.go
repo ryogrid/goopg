@@ -271,6 +271,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	ectx.ProcNum = procNum
 	if connTx != nil {
 		ectx.XactCallbacks = connTx.XactCallbacks
+		ectx.SessionModules = connTx.Modules
 	}
 	// A CALL or DO outside a block and a pipeline may end the transaction, as on
 	// the simple path.

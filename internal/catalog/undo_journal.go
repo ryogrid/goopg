@@ -121,7 +121,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.roles), captureObjects(&s.roleAttrs),
 		captureValues(&s.parameterACLOIDs), captureValues(&s.parameterACLNames),
 		captureValues(&s.compatObjects), captureObjects(&s.fdws), captureObjects(&s.accessMethods),
-		captureObjects(&s.eventTriggers), captureObjects(&s.foreignServers), captureObjects(&s.userMappings),
+		captureObjects(&s.eventTriggers), s.foreignRowUndo(captureObjects(&s.foreignServers)), s.foreignRowUndo(captureObjects(&s.userMappings)),
 		captureObjects(&s.casts), captureObjects(&s.transforms),
 		captureObjects(&s.userOperators), captureObjects(&s.userOperatorFamilies), captureObjects(&s.userOperatorClasses),
 		captureValues(&s.tableRuleKinds), captureObjects(&s.statisticsObjs),

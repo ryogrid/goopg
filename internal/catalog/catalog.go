@@ -3699,6 +3699,8 @@ type inMemoryState struct {
 	// fidelity. Key: lowercase "<user>\x00<server>". DU-002 slice 377.
 	userMappings map[string]*UserMapping
 
+	foreignRows foreignRowVersions
+
 	// casts tracks user-defined casts (CREATE CAST) with a stable OID so they
 	// round-trip through pg_dump's getCasts (pg_cast virtual view → dumpCast).
 	// goopg does not perform user casts; only enough metadata is kept for dump
@@ -12226,7 +12228,7 @@ func (c *InMemory) registerSystemTables() {
 		OID: 3403,
 	}
 	pgWaitEvents.VirtualRows = func() [][]string {
-		return [][]string{
+		rows := [][]string{
 			{"Activity", "ArchiverMain", "Waiting in main loop of archiver process."},
 			{"Activity", "AutoVacuumMain", "Waiting in main loop of autovacuum launcher process."},
 			{"Activity", "BgWriterHibernate", "Waiting in background writer process, hibernating."},
@@ -12305,6 +12307,11 @@ func (c *InMemory) registerSystemTables() {
 			{"IPC", "RecoveryEndCommand", "Waiting for recovery_end_command to complete."},
 			{"IPC", "RestoreCommand", "Waiting for restore_command to complete."},
 		}
+		for _, name := range activity.ExtensionWaitEvents() {
+			rows = append(rows, []string{"Extension", name,
+				"Waiting for custom wait event \"" + name + "\" defined by extension module"})
+		}
+		return rows
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_wait_events"] = pgWaitEvents
 

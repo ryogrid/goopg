@@ -65,6 +65,11 @@ func compositeKeyFields(ctx *Context, typeName string) ([]catalog.Column, bool) 
 // (catalog.WithSearchPath). A bare `.(*catalog.InMemory)` assertion failed
 // there, so a replicated row's composite / enum key did not encode and the
 // row went missing from its primary-key index (M0149-0046g).
+// UnderlyingInMemory is the registry behind the catalog wrappers of a session.
+func UnderlyingInMemory(cat catalog.Catalog) (*catalog.InMemory, bool) {
+	return underlyingInMemory(cat)
+}
+
 func underlyingInMemory(cat catalog.Catalog) (*catalog.InMemory, bool) {
 	for i := 0; i < 4 && cat != nil; i++ {
 		switch c := cat.(type) {
