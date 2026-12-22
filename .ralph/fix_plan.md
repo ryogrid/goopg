@@ -19601,6 +19601,9 @@ Movement: none — wire metadata fix; psql and the regress / plan instruments do
   - Labels: `case when true then vc end` is named vc \(PG case\); `vc collate "C"` is `?column?` \(PG vc\).
   - `order by` and `distinct` on a void column succeed; PG raises 42883.
   - Resume: optimizer exprType and targetMeta \(compare parser.figureColnameInternal\); the catalog stub schemas.
+  - Progress 2026\-12\-23 \(slice 1\): re\-probed with psql \\gdesc against PG 18\.3 — `generate\_series\(1,1\)`, `max\(varchar\)` and `nullif\(varchar, …\)` already match\. Landed: name\-returning builtins \(current\_user, session\_user, user, current\_role, current\_schema\(\), current\_catalog, current\_database\(\)\) typed name; abs by its argument's type, gcd / lcm like mod without int2, div numeric; CASE and COLLATE labels from the parsed expression \(targetMeta → parser\.FigureIndexColname\)\. Design: m0149\-0001h1a41\-result\-types\-labels\.md\.
+    - Regress: collate 149→148 \(inventory updated\); 13 other cases unchanged vs HEAD\.
+    - Still open here: whole\-row wire type \(record\), `wdom\[\]` column type, UNION / array typmods, the catalog stub types, void ORDER BY / DISTINCT \(42883, for every type without a btree opclass\)\.
 - [ ] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a

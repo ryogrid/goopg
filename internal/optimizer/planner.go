@@ -17783,6 +17783,17 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	if _, ok := t.Expr.(*parser.ExistsExpr); ok {
 		return "exists", exprType(e)
 	}
+	// FigureColnameInternal's CASE and COLLATE arms read the parsed
+	// expression, not what it folds to: `case when true then vc end` is
+	// `case` (a CASE without a strong ELSE name), `vc collate "C"` is its
+	// operand's name. M0149-0001h1a41.
+	switch t.Expr.(type) {
+	case *parser.CaseExpr, *parser.CollateExpr:
+		if name := parser.FigureIndexColname(t.Expr); name != "" {
+			return name, exprType(e)
+		}
+		return "?column?", exprType(e)
+	}
 	// A subscript has no field name, so FigureColname names it by the
 	// subscripted expression: `(array[1,2])[1]` is array, `(regexp_match(s,
 	// p))[1]` is regexp_match (M0149-0001h1a78).
@@ -19011,9 +19022,26 @@ func exprType(e Expr) catalog.Type {
 			// numeric — resolved as func_select_candidate does: a numeric
 			// argument wins, then the widest integer.
 			return modResultType(x.Args)
-		case "gcd", "lcm", "abs", "div":
-			// These return integer; use int8 as generic integer type. M0097-0003.
-			return catalog.Type{Name: "int8"}
+		case "abs":
+			// pg_proc: abs(int2 / int4 / int8 / float4 / float8 / numeric)
+			// returns its argument's type. M0149-0001h1a41.
+			return absResultType(x.Args)
+		case "gcd", "lcm":
+			// gcd / lcm (int4, int8, numeric): func_select_candidate as for
+			// mod, with no int2 overload. M0149-0001h1a41.
+			if t := modResultType(x.Args); t.Name != "int2" {
+				return t
+			}
+			return catalog.Type{Name: "int4"}
+		case "div":
+			// div(numeric, numeric) is the only overload. M0149-0001h1a41.
+			return catalog.Type{Name: "numeric"}
+		case "current_user", "session_user", "user", "current_role", "current_schema",
+			"current_catalog", "current_database", "getpgusername":
+			// pg_proc prorettype name (19). M0149-0001h1a41.
+			if len(x.Args) == 0 {
+				return catalog.Type{Name: "name"}
+			}
 		case "char_length", "character_length", "length", "octet_length",
 			"bit_length", "array_length", "array_upper", "array_lower",
 			"cardinality", "strpos", "position":
@@ -22282,6 +22310,37 @@ func findExprInTargets(re Expr, targets []Expr) int {
 // modResultType is mod()'s result type over its argument types (pg_proc
 // mod(int2,int2) int2 / mod(int4,int4) int4 / mod(int8,int8) int8 /
 // mod(numeric,numeric) numeric). M0146-0044.
+// absResultType is abs's overload resolution: the argument's own type for
+// int2 / int4 / int8 / float4 / float8 / numeric (an integer literal is int4
+// when it fits, a decimal literal numeric); anything else keeps the int8
+// the planner used before. M0149-0001h1a41.
+func absResultType(args []Expr) catalog.Type {
+	if len(args) != 1 {
+		return catalog.Type{Name: "int8"}
+	}
+	if ic, isInt := args[0].(*IntegerConst); isInt {
+		if ic.Value >= -2147483648 && ic.Value <= 2147483647 && !ic.Wide {
+			return catalog.Type{Name: "int4"}
+		}
+		return catalog.Type{Name: "int8"}
+	}
+	switch t := exprType(args[0]); strings.ToLower(t.Name) {
+	case "int2", "smallint":
+		return catalog.Type{Name: "int2"}
+	case "int4", "int", "integer":
+		return catalog.Type{Name: "int4"}
+	case "int8", "bigint":
+		return catalog.Type{Name: "int8"}
+	case "float4", "real":
+		return catalog.Type{Name: "float4"}
+	case "float8", "double precision":
+		return catalog.Type{Name: "float8"}
+	case "numeric", "decimal":
+		return catalog.Type{Name: "numeric"}
+	}
+	return catalog.Type{Name: "int8"}
+}
+
 func modResultType(args []Expr) catalog.Type {
 	rank := map[string]int{"int2": 1, "int4": 2, "int8": 3, "numeric": 4}
 	best := 0
