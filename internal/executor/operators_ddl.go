@@ -21990,16 +21990,12 @@ func syncRangeTypeToCatalogHeap(ctx *Context, rt *catalog.RangeType) {
 	if !catalogHeapSyncAvailable(ctx) {
 		return
 	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForRange(rt)); err != nil {
+	// The range and the multirange each with its array, named by
+	// makeArrayTypeName (M0149-0001h1a36).
+	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForRange(rt), buildUserPGTypeRowForRangeArray(rt), false, "", ""); err != nil {
 		return
 	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForRangeArray(rt)); err != nil {
-		return
-	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForMultirange(rt)); err != nil {
-		return
-	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForMultirangeArray(rt)); err != nil {
+	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForMultirange(rt), buildUserPGTypeRowForMultirangeArray(rt), false, "", ""); err != nil {
 		return
 	}
 	// B2.1c: the pg_range row + 3542/2228 entries make the range ↔
@@ -28810,6 +28806,9 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		// round-trips through pg_dump instead of vanishing as a bare name-only
 		// stub. DU-002 (M0110-0001).
 		if s.IsRange {
+			if err := o.checkRangeTypeNames(s); err != nil {
+				return err
+			}
 			rt, err := cat.RegisterRangeType(s.Name, s.RangeSubtype, s.RangeMultirangeName, s.RangeOpclassName, s.RangeCollationName, o.ctx.CurrentDatabaseOid)
 			if err != nil {
 				// RegisterRangeType reports option-resolution failures (missing
@@ -29927,16 +29926,10 @@ func (o *ddlOp) resyncRangeHeapAfterAlter(cat *catalog.InMemory, name string) {
 	if !ok {
 		return
 	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForRange(rt)); err != nil {
+	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForRange(rt), buildUserPGTypeRowForRangeArray(rt), true, "", ""); err != nil {
 		return
 	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForRangeArray(rt)); err != nil {
-		return
-	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForMultirange(rt)); err != nil {
-		return
-	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForMultirangeArray(rt)); err != nil {
+	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForMultirange(rt), buildUserPGTypeRowForMultirangeArray(rt), true, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(o.ctx)

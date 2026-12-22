@@ -26,7 +26,7 @@ func TestPort_ArrayTypeNameFollowsMakeArrayTypeName(t *testing.T) {
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)
-	names := `select string_agg(typname || ':' || (typnamespace = 'public'::regnamespace), ',' order by typname, typnamespace = 'public'::regnamespace) from pg_type where typname ~ '(attmp|x4|r7|e[123]|c[123]|d[123]|f1)'`
+	names := `select string_agg(typname || ':' || (typnamespace = 'public'::regnamespace), ',' order by typname, typnamespace = 'public'::regnamespace) from pg_type where typname ~ '(attmp|x4|r7|e[123]|c[123]|d[123]|f1|r[123])'`
 	steps := []string{
 		`create table attmp_array (id int); create table attmp_array2 (id int)`,
 		`alter table attmp_array2 rename to _attmp_array`,
@@ -42,6 +42,10 @@ func TestPort_ArrayTypeNameFollowsMakeArrayTypeName(t *testing.T) {
 		`create table _d1 (a int); create domain d1 as int; create domain d2 as int; create domain _d2 as text`,
 		`alter type e1 add value 'b'; alter domain d1 set default 3; alter type c1 add attribute y int`,
 		`alter type e2 rename to e3; alter domain d2 rename to d3; alter type c2 rename to c3; create type f1 as enum ('a'); alter type f1 rename to _e3`,
+		// Ranges: the range and its multirange each take an array by the
+		// same rules; DefineRange's multirange-name checks.
+		`create table _r1 (a int); create type r1 as range (subtype = int4); create type r2 as range (subtype = int4)`,
+		`create type _r2 as range (subtype = int8, multirange_type_name = _r2_mr); create type r3 as range (subtype = int4, multirange_type_name = _r2_multirange); alter type r1 owner to current_user`,
 	}
 	results := map[string][]string{}
 	for _, kind := range pgAndGoopg {
@@ -60,6 +64,10 @@ func TestPort_ArrayTypeNameFollowsMakeArrayTypeName(t *testing.T) {
 				}
 				got = append(got, n.SafePSQL("postgres", s+";\n"+q))
 			}
+			// makeMultirangeTypeName: a taken derived multirange name is
+			// 42710 with a DETAIL and a HINT.
+			_, rstderr, rrc := n.PSQLExit("postgres", `create type _r2 as range (subtype = int8)`)
+			got = append(got, fmt.Sprintf("%s rc=%d", strings.TrimSpace(rstderr), rrc))
 			n.SafePSQL("postgres", `create type ee as enum ('a')`)
 			_, stderr, rc := n.PSQLExit("postgres", `create table ee (x int)`)
 			msg := ""
@@ -78,7 +86,7 @@ func TestPort_ArrayTypeNameFollowsMakeArrayTypeName(t *testing.T) {
 	if pg == nil || g == nil {
 		return
 	}
-	labels := append(append([]string{}, steps...), "create table ee over an enum", "after a restart, alter table x4 add column d")
+	labels := append(append([]string{}, steps...), "create type _r2 with a taken multirange name", "create table ee over an enum", "after a restart, alter table x4 add column d")
 	for i, l := range labels {
 		if g[i] != pg[i] {
 			t.Errorf("%s:\ngoopg:   %s\nPG 18.3: %s", l, g[i], pg[i])
