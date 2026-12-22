@@ -136,18 +136,23 @@ type joinQual struct {
 }
 
 // buildJoin assembles one JoinExpr and validates the qualifier combination
-// exactly like parseJoinClause (:1329-1360): NATURAL CROSS JOIN rejected;
-// NATURAL implies no ON/USING; everything else REQUIRES ON or USING.
+// like parseJoinClause (:1329-1360): NATURAL CROSS JOIN rejected.
 func buildJoin(l *lexerState, spec *joinSpec, right RangeVar, q joinQual) JoinExpr {
 	j := NewJoinExpr(spec.pos, spec.jt, spec.natural, right, q.on, q.using)
 	if spec.jt == JoinCross && spec.natural {
 		l.err = &SyntaxError{Message: "NATURAL CROSS JOIN is not supported", Raw: true, Pos: spec.pos}
 		return j
 	}
-	if !spec.natural && spec.jt != JoinCross && q.on == nil && len(q.using) == 0 {
-		l.err = &SyntaxError{Message: "expected ON or USING in JOIN", Raw: true, Pos: spec.pos}
-	}
 	return j
+}
+
+// joinOperand is a FROM item as one relation: a join becomes the group that it
+// is with parentheses around it.
+func joinOperand(l *lexerState, fe FromExpr) RangeVar {
+	if len(fe.Joins) == 0 {
+		return fe.Base
+	}
+	return groupedJoinRangeVar(l, fe.pos, syntheticParenSelect(fe.pos, fe), "", nil, false)
 }
 
 // derivedRangeVar mirrors parseRangeVar's subquery arm (:1416-1452):

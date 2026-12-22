@@ -14,7 +14,6 @@ import (
 // declined lists conditions postgres_fdw sends and this package evaluates
 // locally. The result is the same, so an entry here is lost speed, not a bug.
 var declined = map[string]string{
-	"substring(t for 2) = 'fo'":      "goopg's grammar",
 	"trim(t) = 'foo'":                "goopg's grammar",
 	"ia = ARRAY[1, 2]":               "goopg rejects the comparison",
 	"ia = ARRAY[c1, 2]":              "goopg rejects the comparison",

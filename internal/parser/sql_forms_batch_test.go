@@ -13,6 +13,8 @@ func TestSqlStandardFunctionForms(t *testing.T) {
 	for _, q := range []string{
 		"SELECT SUBSTRING(b FROM 2 FOR 4)",
 		"SELECT SUBSTRING(b FROM 6)",
+		"SELECT SUBSTRING(b FOR 3)",
+		"SELECT SUBSTRING(b FOR 3 FROM 2)",
 		"SELECT SUBSTRING(b, 1, 2)",
 		"SELECT substring(b, 1)",
 		"SELECT OVERLAY('abcdef' PLACING '45' FROM 4)",
@@ -23,7 +25,6 @@ func TestSqlStandardFunctionForms(t *testing.T) {
 	} {
 		assertParity(t, q)
 	}
-	assertBothReject(t, "SELECT SUBSTRING(b FOR 3)")
 }
 
 // TestBitStringLiterals — B'...' and X'...' become plain StringConsts, a hex

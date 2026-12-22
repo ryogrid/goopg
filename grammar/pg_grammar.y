@@ -77,8 +77,8 @@
 %type <fexpr>	table_ref
 %type <rvar>	base_table_ref
 %type <node>	tablesample_clause opt_repeatable_clause
-%type <jspec>	join_outer
-%type <node>	join_qual_opt opt_derived_alias group_clause opt_with_ordinality
+%type <jspec>	join_outer join_no_qual
+%type <node>	join_qual opt_derived_alias group_clause opt_with_ordinality
 %type <node>	func_table_expr
 %type <rfes>	row_from_list
 %type <rfe>	row_from_entry_one
@@ -1231,6 +1231,13 @@ array_expr_list:
 substr_list:
 		a_expr FROM a_expr                 { $$ = []Expr{$1, $3} }
 	| a_expr FROM a_expr FOR a_expr        { $$ = []Expr{$1, $3, $5} }
+	| a_expr FOR a_expr FROM a_expr        { $$ = []Expr{$1, $5, $3} }
+	/* gram.y: the start is 1, and the cast rules out the other functions
+	   with three arguments. */
+	| a_expr FOR a_expr
+			{
+				$$ = []Expr{$1, NewIntegerConst($<p>1, 1), NewCastExpr($<p>3, $3, ObjectName{Name: "int4"}, nil)}
+			}
 	| expr_list                            { $$ = $1 }
 
 overlay_list:
@@ -1583,14 +1590,21 @@ table_ref:
 			{
 				$$ = NewFromExpr($1.Pos(), $1, nil)
 			}
-	| table_ref join_outer base_table_ref join_qual_opt
+	/* The right operand is a table_ref, as in gram.y's joined_table: in
+	   `a JOIN b JOIN c ON p ON q` the first ON ends the inner join. A join on
+	   the right becomes the group that `a JOIN (b JOIN c ON p) ON q` is. */
+	| table_ref join_outer table_ref join_qual
 			{
-				spec := $2
 				q := joinQual{}
 				if jq, ok := $4.(*joinQual); ok && jq != nil {
 					q = *jq
 				}
-				j := buildJoin(yylex.(*lexerState), spec, $3, q)
+				j := buildJoin(yylex.(*lexerState), $2, joinOperand(yylex.(*lexerState), $3), q)
+				$$.Joins = append($1.Joins, j)
+			}
+	| table_ref join_no_qual base_table_ref
+			{
+				j := buildJoin(yylex.(*lexerState), $2, $3, joinQual{})
 				$$.Joins = append($1.Joins, j)
 			}
 
@@ -1607,16 +1621,6 @@ join_outer:
 	| INNER_P JOIN
 			{
 				$$ = newJoinSpec(false, "inner")
-				$$.pos = $<p>1
-			}
-	| NATURAL JOIN
-			{
-				$$ = newJoinSpec(true, "inner")
-				$$.pos = $<p>1
-			}
-	| NATURAL INNER_P JOIN
-			{
-				$$ = newJoinSpec(true, "inner")
 				$$.pos = $<p>1
 			}
 	| LEFT OUTER_P JOIN
@@ -1647,6 +1651,19 @@ join_outer:
 	| FULL JOIN
 			{
 				$$ = newJoinSpec(false, "full")
+				$$.pos = $<p>1
+			}
+
+/* The joins that take no ON or USING. */
+join_no_qual:
+		NATURAL JOIN
+			{
+				$$ = newJoinSpec(true, "inner")
+				$$.pos = $<p>1
+			}
+	| NATURAL INNER_P JOIN
+			{
+				$$ = newJoinSpec(true, "inner")
 				$$.pos = $<p>1
 			}
 	| NATURAL LEFT OUTER_P JOIN
@@ -1685,13 +1702,9 @@ join_outer:
 				$$.pos = $<p>1
 			}
 
-/* join_qual_opt — ON a_expr | USING '(' cols ')' | none (NATURAL/CROSS). */
-join_qual_opt:
-		/* empty */
-			{
-				$$ = nil
-			}
-	| ON a_expr
+/* join_qual — ON a_expr | USING '(' cols ')'. */
+join_qual:
+		ON a_expr
 			{
 				$$ = &joinQual{on: $2}
 			}
@@ -4181,16 +4194,11 @@ opt_upd_from:
 		/* empty */                       { $$ = nil }
 	| FROM upd_from_list               { $$ = $2 }
 
-/* base_table_ref, not qualified_name: legacy accepts EVERYTHING that
-   nonterminal covers in `UPDATE ... FROM` and `DELETE ... USING` — aliases,
-   AS aliases, ONLY, the inheritance star, derived tables, function tables and
-   LATERAL — and rejects only JOIN, which base_table_ref also excludes (joins
-   live in table_ref). The bare-name list dropped every alias, so
-   `UPDATE t SET ... FROM u b WHERE ...` was a hard 42601. Shared by both
-   statements, exactly as before. */
+/* The FROM list of UPDATE and the USING list of DELETE. Their nodes hold
+   relations only, so a join is the group that it is in parentheses. */
 upd_from_list:
-		base_table_ref                     { $$ = []RangeVar{$1} }
-	| upd_from_list ',' base_table_ref    { $$ = append($1, $3) }
+		table_ref                     { $$ = []RangeVar{joinOperand(yylex.(*lexerState), $1)} }
+	| upd_from_list ',' table_ref    { $$ = append($1, joinOperand(yylex.(*lexerState), $3)) }
 
 /* upd_where / del_where — the empty alternative was MISSING, so an
    unqualified `UPDATE t SET x = 1` or `DELETE FROM t` was a syntax error on

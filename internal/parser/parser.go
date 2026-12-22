@@ -1534,7 +1534,7 @@ identLedStatement:
 			return p.parseUnlisten()
 		}
 	}
-	return nil, p.errAtCur("unsupported statement")
+	return nil, p.errSyntaxAtCur()
 }
 
 // parseStatementWithCTE handles a `WITH cte ...` prefix: parses
