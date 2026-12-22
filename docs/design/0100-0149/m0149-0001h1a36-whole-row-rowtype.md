@@ -1,6 +1,6 @@
 # Relation rowtypes: whole-row type and array type names (M0149-0001h1a36)
 
-Status: accepted (2026-12-23), slices 1 and 2 of M0149-0001h1a36
+Status: accepted (2026-12-23), M0149-0001h1a36 complete (slices 1–4)
 
 ## Problem
 
@@ -159,7 +159,15 @@ Verification:
 
   The other nine cases are unchanged.
 
-## Not done (still on M0149-0001h1a36)
+## Not done (moved out at close-out)
+
+- TOAST relation and toast-index OIDs from the shared counter: M0150-0088.
+- A view's `_RETURN` rule: there is no pg\_rewrite row and no OID is drawn
+  for it. M0150-0123.
+- The temp pg\_class heap relnamespace, and the deletedRowtypes map on DROP:
+  M0150-0124.
+
+The notes below were written before the close-out:
 - TOAST relations and view rules take no OIDs from the shared counter, so
   later user OIDs differ from PG's.
 - The wire RowDescription type of a whole-row column is a separate task

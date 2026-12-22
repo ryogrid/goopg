@@ -19522,7 +19522,7 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     above the Values scan\).
   - **Owner triage 2026-12-12 (HEAD cb2c2ad5d):** fixed (fff19ea2c): INSERT ... VALUES (generate_series(1,5)) inserts 5 rows.
   Movement: none — closed by owner triage, no code change
-- [ ] **M0149-0001h1a36 — relation rowtype residue: RENAME / SET SCHEMA / OWNER leave the rowtype rows stale; TOAST relations and view rules take no OIDs; pg\_typeof\(whole row\) is text** \(filed 2026-11-18 by M0149-0001h1a34\)
+- [x] **M0149-0001h1a36 — relation rowtype residue: RENAME / SET SCHEMA / OWNER leave the rowtype rows stale; TOAST relations and view rules take no OIDs; pg\_typeof\(whole row\) is text** \(filed 2026-11-18 by M0149-0001h1a34\)
   Kind: impl
   Parent: M0149-0001h1a
   - PG: RenameRelationInternal → RenameTypeInternal \(and the `_name` array
@@ -19550,6 +19550,8 @@ Rules: `docs/milestones/0150-correctness-backlog.md`.
     - Remaining here: \(b\) below \(TOAST / rule OIDs\)\.
     - Also here: a temp relation's pg\_class heap row still names public in relnamespace \(buildUserPGClassRow; the virtual pg\_class is right\); the deleted\-names hand\-off map \(deletedRowtypes\) keeps an entry per dropped relation until restart — clear it on DROP\.
     - \(superseded by slice 2 for relations\) Still open here: \(a\) makeArrayTypeName's collision rule — `CREATE TABLE \_attmp3 \(…\); CREATE TABLE attmp3 \(…\)` gives two `\_attmp3` rows in one namespace \(PG: `\_attmp3\_1`\), plus moveArrayTypeName for the reverse order; all user type kinds derive `"\_" \+ name` on the fly \(pg18\_user\_catalog\_rows\.go\), so the array name must be stored and persisted; \(b\) TOAST relation and rule OIDs from the shared counter\.
+  - Close\-out 2026\-12\-23: slices 1–4 landed \(72170f336 whole\-row pg\_typeof; a01fb2d92 relation rowtype arrays; 5d76c3a3c enum / composite / domain arrays; 7ba719986 range / multirange arrays and DefineRange's name checks\)\. RENAME / SET SCHEMA / OWNER of the rowtype rows were already right when re\-probed\. The OID part moves out: TOAST relation identity is M0150\-0088 \(synthetic parent \+ 100M scheme; PG allocates toast = rel\+3, toast index = rel\+4\), and the view rule is M0150\-0123 \(goopg's pg\_rewrite has no `\_RETURN` row for a view and draws no OID for it\)\. The two small leftovers \(temp pg\_class heap relnamespace; the deleted\-names map on DROP\) are M0150\-0124\.
+Movement: yes — regress alter\_table 587→583, multirangetypes 1830→1828
 - [x] **M0149-0001h1a37 — WRONG TYPE: schema\-qualified `pg_catalog."char"` resolves to character\(1\), not the one\-byte `"char"`** \(filed 2026-11-18 by M0149-0001h1a35; S2\)
   Kind: impl
   Parent: M0149-0001h1a
@@ -21511,6 +21513,18 @@ completion path.
   Origin: M0149\-0001h1a36
   - Proof: regress multirangetypes `create type textrange1 as range\(subtype=text, multirange\_type\_name=int, collation="C"\)` — PG raises 42710 `type "int4" already exists` \(the grammar maps `int` to pg\_catalog\.int4\); goopg creates textrange1 with a multirange named `int`, so the following `… multirange\_type\_name=multirange\_of\_text …` fails with `type "textrange1" already exists`\.
   - Scope: resolve the multirange\_type\_name option like a type name \(SystemTypeName aliases, schema qualification\) in the parser / execCreateType before checkRangeTypeNames\.
+- [ ] **M0150-0123 — a view's `\_RETURN` rule has no pg\_rewrite row and takes no OID** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a36
+  - Proof: `create view v2 as select \* from u; select rulename from pg\_rewrite where ev\_class = 'v2'::regclass` — PG returns `\_RETURN` \(DefineQueryRewrite, OID drawn right after the view's rowtype\); goopg returns no row, and the next relation's OID is 2 lower than PG's per view created before it \(probe: v2 − v = 10 on goopg, 12 on PG, with one view and a TOAST\-bearing table between\)\.
+  - Scope: execCreateView: allocate the rule OID after the rowtype and expose / persist the pg\_rewrite row for every view \(writeViewRewriteRow already exists for the canonical case\); TOAST OIDs are M0150\-0088\.
+- [ ] **M0150-0124 — temp relations' pg\_class heap rows name public; the rowtype names hand\-off map keeps an entry per dropped relation** \(filed 2026\-12\-23 by M0149\-0001h1a36; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a36
+  - Proof: a temp table's pg\_class heap row carries relnamespace = public \(buildUserPGClassRow → namespaceOIDForSchema\); the virtual pg\_class shows pg\_temp\_N, but a PG reader of the heap \(standby, pg\_upgrade\-style tools\) sees public\. Separately, deleteRelationRowtypeFromCatalogHeap stores the stamped names in deletedRowtypes \(pg\_type\_array\_name\.go\) and a DROP never consumes them, so the map grows by one entry per dropped relation until restart\.
+  - Scope: buildUserPGClassRow relnamespace via relationTypeNamespaceOID; drop the deletedRowtypes entry in the DROP paths \(or key it to the statement\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
