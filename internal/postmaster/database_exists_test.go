@@ -252,6 +252,18 @@ func TestConnectExceedsPositiveDatconnlimitRejected(t *testing.T) {
 			got[libpq.FieldSQLState], got[libpq.FieldMessage])
 	}
 
+	// The server registers the backend after AuthenticationOk. Wait for
+	// ReadyForQuery, or the second connection may be counted first and the
+	// first one rejected in its place.
+	for f1.Type != libpq.MsgReadyForQuery {
+		if f1, err = r1.ReadFrame(); err != nil {
+			t.Fatalf("first connection: wait for ReadyForQuery: %v", err)
+		}
+		if f1.Type == libpq.MsgErrorResponse {
+			t.Fatalf("first connection rejected: %v", decodeFields(t, f1.Payload))
+		}
+	}
+
 	// Second connection: count becomes 2 > limit 1 — must be rejected.
 	second := dial(t)
 	defer second.Close()
