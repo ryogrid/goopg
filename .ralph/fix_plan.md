@@ -3032,12 +3032,14 @@ assert s.count(old)==1
   - Inventory row stays `port` / pass\_required while this is open \(M0149 shortcut\-row precedent\); on close the faithful func replaces the stub in one commit and the row's rationale names it\.
   - First step: transcribe the \.pl step by step against goopg, count assertions, and file one child per proven engine blocker\.
   - Done: TestPort\_Scripts011ClusterdbAll \(internal/testport/scripts\_011\_clusterdb\_all\_test\.go\) transcribes the \.pl in order over the pgb001 Cluster\.pm / Utils mirror, with Cluster\.pm's PGDATABASE=postgres that clusterdb \-\-all relies on; no engine blocker \(prove 7/7 on 2026\-12\-21\)\. The stub is removed and inventory row D\-005k names the new function\.
-- [ ] **M0095-0005 — port pg_verifybackup/t/001–010** (owner 2026-12-12)
+- [x] **M0095-0005 — port pg_verifybackup/t/001–010** (owner 2026-12-12)
   Kind: recon
   Parent: none
   - First step: run each upstream script's steps against goopg, file one
     `Kind: impl` child per script with its blockers.
   - Recon 2026\-12\-21: prove of each upstream script against goopg \(with\_lz4=no, with\_zstd=no: the PG 18\.3 oracle build has neither, so the lz4/zstd cases skip there too\)\. 001, 002, 004, 005, 006, 007, 009, 010 pass in full; 003 and 008 die at their first backup\. Children a–j below, one per script\.
+  - Close\-out 2026\-12\-23: all ten children a–j are \[x\]\. prove of every upstream script against goopg \(tmp/vb/run\.sh, TAR=tar, with\_lz4=no, with\_zstd=no as on the PG 18\.3 oracle build\) passes: 001 17, 002 38, 003 92, 004 32, 005 60, 006 5, 007 9, 008 18, 009 10, 010 21 \(302\)\. The ten faithful ports TestPort\_PgVerifybackup001…010 pass with the same counts; inventory rows VB\-001…VB\-010 are port / yes; no ci/batch/expected\-failures\.csv rows\. Engine work it needed: external tablespaces in BASE\_BACKUP \(0005c\), TARGET server / blackhole and server\-side gzip \(0005h\)\. Residuals filed: M0150\-0117, M0150\-0118\.
+  Movement: yes — tap pg\_verifybackup 8/10 scripts → 10/10 \(302/302 assertions\)
 - [x] **M0095-0005a — faithful port of pg\_verifybackup/t/001\_basic\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
   Movement: yes — tap pg\_verifybackup 001 not\-tried → port 17/17; TestPort\_PgVerifybackup001Basic
   Kind: impl
