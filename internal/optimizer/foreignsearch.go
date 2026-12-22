@@ -90,7 +90,7 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	}
 	n := *c.Scan
 	n.Planned, n.ctx, n.path = true, c, best
-	n.Needed = append([]bool(nil), c.Needed...)
+	n.Needed, n.Above = append([]bool(nil), c.Needed...), append([]bool(nil), c.Needed...)
 	AddColumns(fp.LocalQuals, n.Needed)
 	n.FdwExprs, n.FdwPrivate, n.AsyncCapable = fp.FdwExprs, fp.FdwPrivate, fp.AsyncCapable
 	// The rows of the node, which local quals reduce further.
@@ -103,6 +103,7 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		local = append(local, q)
 		// AddColumns ignores the columns of other relations.
 		AddColumns([]Expr{q}, n.Needed)
+		AddColumns([]Expr{q}, n.Above)
 	}
 	if n.Virtual, err = virtualColumnsIn(c.Env.Cat, n.Table, n.Needed); err != nil {
 		return nil, nil, err

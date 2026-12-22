@@ -37,7 +37,7 @@ func (d *ForeignDirect) scan(t *ForeignTarget) *ForeignScan {
 	n := *d.Scan
 	n.Operation = t.Op
 	if d.Table != nil {
-		n.Table, n.relCols, n.schema, n.Needed = d.Table, d.relCols, nil, nil
+		n.Table, n.relCols, n.schema, n.Needed, n.Above = d.Table, d.relCols, nil, nil, nil
 		for _, c := range d.Table.Columns {
 			n.schema = append(n.schema, SchemaColumn{Name: c.Name, Type: c.Type})
 		}

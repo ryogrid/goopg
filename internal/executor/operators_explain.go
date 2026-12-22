@@ -144,7 +144,7 @@ func (o *explainOp) Open(ctx *Context) error {
 			return nil
 		}
 		var b strings.Builder
-		walkPlanAnalyze(&b, o.plan.Child, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, explainHashMem(ctx), o.plan.RtableSize, currentTimeLiteralTexts(o.plan.Child, ctx))
+		walkPlanAnalyze(&b, o.plan.Child, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(o.plan.Child, ctx))
 		appendExplainSettingsRow(ctx, opts, &o.rows)
 		if summary {
 			o.rows = append(o.rows,
@@ -181,7 +181,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		return nil
 	}
 	var b strings.Builder
-	walkPlan(&b, o.plan.Child, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, currentTimeLiteralTexts(o.plan.Child, ctx))
+	walkPlan(&b, o.plan.Child, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(o.plan.Child, ctx))
 	appendExplainSettingsRow(ctx, opts, &o.rows)
 	if plainSummary {
 		o.rows = append(o.rows,
@@ -481,10 +481,10 @@ func (o *explainOp) Close() error { return nil }
 // `(rows=N)` is only appended when opts.Costs is true (the PG
 // default). `EXPLAIN (COSTS OFF) ...` therefore renders bare
 // node labels, matching upstream `COSTS OFF` output.
-func walkPlan(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, hashMem int64, rtableSize int, lits ...map[optimizer.Expr]string) {
+func walkPlan(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, hashMem int64, rtableSize int, env ...explainEnv) {
 	reg := &subPlanReg{rel: newExplainNamesSized(n, rtableSize, opts.Verbose), cte: collectCTEHoist(n), hashMemLimit: hashMem}
-	if len(lits) > 0 {
-		reg.currentTimeText = lits[0]
+	if len(env) > 0 {
+		reg.explainEnv = env[0]
 	}
 	reg.reservePGPlanIDs(n)
 	depth = emitRootSRFResult(n, depth, rows, opts, reg)
@@ -2585,6 +2585,9 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 			s = forceParen(s)
 		}
 		bare = append(bare, s)
+		if c, ok := keyExpr.(*optimizer.CollateExpr); ok {
+			s += " COLLATE " + pgQuoteIdent(c.CollationName)
+		}
 		if k.Desc {
 			s += " DESC"
 		}
@@ -4617,7 +4620,8 @@ func isLiteralOneTimeFilterConst(e optimizer.Expr) bool {
 // boolean Var qual, `Filter: a`) carries no parentheses; any other
 // expression is wrapped (wrapParen). M0148-0001c3a5 (d).
 func qualText(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
-	if _, isCol := e.(*optimizer.ColumnRef); isCol {
+	switch e.(type) {
+	case *optimizer.ColumnRef, *optimizer.CaseExpr:
 		return formatExprQual(e, reg, qualify)
 	}
 	return wrapParen(formatExprQual(e, reg, qualify))
@@ -4657,6 +4661,25 @@ func forceParen(s string) string {
 	return "(" + s + ")"
 }
 
+// explainEnv is what the rendering needs to know of the statement's session.
+type explainEnv struct {
+	// currentTimeText is the EXPLAIN text of each current-time literal
+	// ('today', 'now', ...) as the instant it denotes under the statement's
+	// clock (currentTimeLiteralTexts, M0149-0001h1a81). nil = print as written.
+	currentTimeText map[optimizer.Expr]string
+	isEnum          func(typ string) bool
+}
+
+func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
+	return explainEnv{currentTimeLiteralTexts(n, ctx), func(typ string) bool {
+		if ctx.Catalog == nil {
+			return false
+		}
+		_, ok := ctx.Catalog.LookupEnum(typ, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+		return ok
+	}}
+}
+
 // subPlanReg assigns PG-style "SubPlan N" numbers to the sublink
 // expressions encountered while rendering one EXPLAIN result, and
 // queues their inner plans so the owning node can print them as
@@ -4673,10 +4696,7 @@ func forceParen(s string) string {
 // nothing, so callers without a registry (JSON rendering, direct
 // formatExprPG users) keep working unchanged.
 type subPlanReg struct {
-	// currentTimeText is the EXPLAIN text of each current-time literal
-	// ('today', 'now', ...) as the instant it denotes under the statement's
-	// clock (currentTimeLiteralTexts, M0149-0001h1a81). nil = print as written.
-	currentTimeText map[optimizer.Expr]string
+	explainEnv
 
 	num     map[optimizer.Expr]int
 	pending []subPlanEntry
@@ -5702,6 +5722,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// M0148-0001c3a1: an unknown literal coerced to name (namein at parse
 		// analysis) is a name-typed Const, which get_const_expr labels:
 		// `(stringu1 = 'TVAAAA'::name)`, regress create_index / select.
+		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && !x.Explicit && reg != nil && reg.isEnum != nil && reg.isEnum(x.TargetType) {
+			return quoteLiteral(sc.Value) + "::" + pgQuoteIdent(x.TargetType)
+		}
 		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && strings.EqualFold(x.TargetType, "name") {
 			return quoteLiteral(sc.Value) + "::name"
 		}
@@ -5941,7 +5964,17 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 	case *optimizer.ExtractExpr:
 		return "EXTRACT(" + x.Field + " FROM " + formatExprQual(x.Source, reg, qualify) + ")"
 	case *optimizer.CollateExpr:
-		return "(" + formatExprQual(x.Operand, reg, qualify) + " COLLATE " + x.CollationName + ")"
+		// eval_const_expressions makes it a RelabelType to the same type.
+		o := formatExprQual(x.Operand, reg, qualify)
+		if t, ok := optimizer.ExprResultType(x.Operand); ok && !t.IsArray {
+			switch typ, ok := castTypeName(t.Name, 0); {
+			case typ == "character varying": // it was coerced to text
+				return "(" + o + ")::text"
+			case ok:
+				return "(" + o + ")::" + typ
+			}
+		}
+		return "(" + o + " COLLATE " + pgQuoteIdent(x.CollationName) + ")"
 	case *optimizer.RowExpr:
 		elems := make([]string, len(x.Elems))
 		for i, el := range x.Elems {
@@ -6473,6 +6506,20 @@ func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text stri
 	case "varchar", "character varying":
 		if c, isStr := lit.(*optimizer.StringConst); isStr {
 			return "text", quoteLiteral(c.Value) + "::text", true
+		}
+	case "float4", "real", "float8", "double precision":
+		// float4 has operators with float8, the preferred type of numbers.
+		switch c := lit.(type) {
+		case *optimizer.IntegerConst:
+			return "", "'" + strconv.FormatInt(c.Value, 10) + "'::double precision", true
+		case *optimizer.NumericConst:
+			if f, err := strconv.ParseFloat(c.Value, 64); err == nil {
+				return "", "'" + PGFloatOut(f, 64) + "'::double precision", true
+			}
+		}
+	case "uuid":
+		if c, isStr := lit.(*optimizer.StringConst); isStr {
+			return "", quoteLiteral(strings.ToLower(c.Value)) + "::uuid", true
 		}
 	}
 	return "", "", false
@@ -7306,8 +7353,11 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 		}
 		return names
 	}
+	for i := range names {
+		names[i] = explainIdent(names[i])
+	}
 	if !qualify {
-		return names
+		return foreignTarget(n, names)
 	}
 	for i, c := range n.Output() {
 		if c.SourceTableIdx == 0 {
@@ -7321,7 +7371,23 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 		}
 		names[i] = reg.names().columnIn(n, c.SourceTableIdx, c.Name, true)
 	}
-	return names
+	return foreignTarget(n, names)
+}
+
+// foreignTarget leaves the columns out that a foreign scan returns as NULL or
+// reads for its own filter only.
+func foreignTarget(n optimizer.Node, names []string) []string {
+	scan, ok := n.(*optimizer.ForeignScan)
+	if !ok || len(scan.Above) != len(names) {
+		return names
+	}
+	var out []string
+	for i, name := range names {
+		if scan.Above[i] {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // explainDeparseThroughChildren is get_special_variable for an output
@@ -7422,10 +7488,10 @@ func schemaColumnNames(n optimizer.Node) []string {
 // `(actual time=startup..total rows=R loops=L)` suffix pulled
 // from the instrumentation table. Loops > 0 means the operator
 // ran at least once. Total time is in milliseconds.
-func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, stats nodeStatsTable, spStats map[optimizer.Expr]*SubPlanSiteStats, memoStats map[*optimizer.Memoize]*MemoizeStats, hashStats map[*optimizer.Join]*HashJoinStats, gatherLaunched gatherLaunchedTable, workerStats workerNodeStatsTable, sortStats map[*optimizer.Sort]SortStat, sortWorkers map[*optimizer.Sort][]SortStat, memoWorkers map[*optimizer.Memoize][]MemoizeStats, hashMem int64, rtableSize int, lits ...map[optimizer.Expr]string) {
+func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts parser.ExplainOptions, stats nodeStatsTable, spStats map[optimizer.Expr]*SubPlanSiteStats, memoStats map[*optimizer.Memoize]*MemoizeStats, hashStats map[*optimizer.Join]*HashJoinStats, gatherLaunched gatherLaunchedTable, workerStats workerNodeStatsTable, sortStats map[*optimizer.Sort]SortStat, sortWorkers map[*optimizer.Sort][]SortStat, memoWorkers map[*optimizer.Memoize][]MemoizeStats, hashMem int64, rtableSize int, env ...explainEnv) {
 	reg := &subPlanReg{rel: newExplainNamesSized(n, rtableSize, opts.Verbose), cte: collectCTEHoist(n), hashMemLimit: hashMem}
-	if len(lits) > 0 {
-		reg.currentTimeText = lits[0]
+	if len(env) > 0 {
+		reg.explainEnv = env[0]
 	}
 	reg.reservePGPlanIDs(n)
 	reg.sortStats, reg.sortWorkers = sortStats, sortWorkers
