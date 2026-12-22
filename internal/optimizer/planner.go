@@ -2086,6 +2086,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if f, okf := node.(*Filter); okf {
 			ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
 			ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
+			numberPulledSublinks(f.Child, ctx.jtPullup)
 			if ctx.jtPullup != nil {
 				// M0145-0007 slice 3 census (nlicensus.go).
 				noteSublinkRoute(spineRouteJointree)

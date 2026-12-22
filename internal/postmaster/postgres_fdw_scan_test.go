@@ -33,6 +33,7 @@ import (
 // A line of the script is a statement, a "# section", or a command:
 //
 //	\sql QUERY      the Remote SQL and Filter lines of the query's plan
+//	\plan QUERY     the query's plan without Output and other details
 //	\ext QUERY | v  the query with the extended protocol and parameters
 //	\where COND     the rows of ft it selects, and what of it is sent
 //	\cancel QUERY   cancels it while the remote server sleeps
@@ -75,8 +76,7 @@ var fdwScanDiffers = differs(map[string][]string{
 	"DISTINCT and window functions sort what is sorted": {
 		`\sql SELECT DISTINCT c1 FROM ft1 ORDER BY c1`, `\sql SELECT c2, row_number() OVER (ORDER BY c1) FROM ft1`,
 	},
-	"joins are not pushed down": {
-		`\sql SELECT * FROM ft1 x, ft1 y WHERE x.c1 = y.c2 AND x.c3 = '00005'`,
+	"another join method, and the column b of both": {
 		`SELECT v.a, w.b FROM vsmall v, vsmall w WHERE v.a = w.a ORDER BY 1`,
 		`SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1`,
 	},
@@ -270,6 +270,9 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 		switch cmd {
 		case `\sql`:
 			reply = planLines(l.runAll("EXPLAIN (VERBOSE, COSTS OFF) "+arg, nil, false))
+		case `\plan`:
+			reply = regexp.MustCompile(`(?m)^= *(?:Output|Buffers|Disabled): .*\n`).ReplaceAllString(l.runAll("EXPLAIN (VERBOSE, COSTS OFF) "+arg, nil, false)+"\n", "")
+			reply = strings.TrimSuffix(reply, "\n")
 		case `\ext`:
 			sql, params, has := strings.Cut(arg, " | ")
 			var vals []string
@@ -306,7 +309,7 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 		default:
 			reply = l.runAll(step, nil, false)
 		}
-		if out := strings.Split(reply, "\n"); len(out) > 12 && cmd != `\sql` {
+		if out := strings.Split(reply, "\n"); len(out) > 12 && cmd != `\sql` && cmd != `\plan` {
 			reply = strings.Join(append(out[:6], fmt.Sprintf("(%d lines)", len(out)), out[len(out)-1]), "\n")
 		}
 		lines := log.statements(t)

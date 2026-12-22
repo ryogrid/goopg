@@ -113,6 +113,23 @@ the cheaper alternative is kept. LATERAL is not pushed (upstream does not push i
 Core's precondition (`set_foreign_rel_properties`, `relnode.c:588-619`) is same server OID and same effective `checkAsUser` — the *user*, not the mapping: two users
 sharing a PUBLIC mapping are not joined remotely. If the match relied on "no checkAsUser = current user", the plan depends on the role (§7).
 
+As built (`internal/optimizer/foreignjoin.go`, `internal/contrib/postgresfdw/join.go`):
+
+- A joined scan is a `ForeignScan` with `Rels` set and a synthetic table that describes its output. The output has every column of the inputs, in the order of
+  the search's coordinates; columns that nobody reads above are NULL. `RelColumn` leads back to the base column.
+- A relation has two numbers: `RTID` (goopg's own) and `RTIndex`, PostgreSQL's range table index with entries for joins and subqueries
+  (`foreignrtable.go`). The remote aliases `rN` and subquery aliases use the second, so that the SQL is upstream's.
+- `foreignJoinNeed` is the reltarget: what the statement reads, less the conditions that the join checked. A condition is recognised by its position,
+  or by the positions of all column references in it.
+- For a whole-row reference to the nullable side the scan also fetches upstream's `CASE WHEN (rN.*)::text IS NOT NULL` value, and marks
+  the columns as null-extended if it is NULL.
+- Conditions that WHERE puts above an outer join are taken along (`tookPushed`); the filter for them is then not built.
+- `foreignclause.go` corrects three errors of the join search, for statements with foreign tables only so that other plans stay as they are:
+  a condition of an outer join on its preserved side could be applied at a later join, conditions of an inner join were checked again
+  at the outer join above it, and `a RIGHT JOIN b` at the head of a chain got relids with the sides exchanged. The first and the last
+  give wrong results for local tables too.
+- Open: `tryPartitionwiseJoin` makes child joinrels of local scans only, so joins of foreign partitions are done here.
+
 The EPQ-only outer path of upstream is not built (see README, deviations). Locking is handled remotely (§6).
 
 ## 5. Upper relations

@@ -230,6 +230,8 @@ type restrictInfoList struct {
 	// clauses written inner = outer, so a clause keeps one identity
 	// across the joinrel pairs that choose it (PG's ec_derives reuse).
 	flips map[*restrictInfo]*restrictInfo
+	// foreign says that foreignClausePlaces was applied.
+	foreign bool
 }
 
 // relsOverlap reports whether two relsets share a base relation (bms_overlap).
@@ -583,8 +585,8 @@ func (l *restrictInfoList) buildJoinRelRestrictList(outer, inner RelSet, sjinfo 
 // nullableSideFilters is buildJoinRelRestrictList's outer-join half: the
 // clauses computable at this join that reference only the nullable side.
 func (l *restrictInfoList) nullableSideFilters(outer, inner RelSet, sjinfo *SpecialJoinInfo) []*restrictInfo {
-	if l == nil {
-		return nil
+	if l == nil || l.foreign {
+		return nil // see foreignClausePlaces
 	}
 
 	// For outer joins, also admit clauses on the nullable side as filter

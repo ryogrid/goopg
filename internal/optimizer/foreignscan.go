@@ -32,6 +32,8 @@ type ForeignScan struct {
 	// the end, for EXPLAIN.
 	RTIndex int
 	RTID    int32
+	// rtableLen is the length of the query's range table.
+	rtableLen int
 	// EstRelRows is the number of rows the node returns.
 	EstRelRows int64
 
@@ -56,6 +58,14 @@ type ForeignScan struct {
 	Needed     []bool
 	FdwExprs   []Expr
 	FdwPrivate any
+
+	// Rels are the tables of a join or an upper relation (scanrelid 0). Table
+	// then has the output columns only, and relCols says what they show.
+	Rels    []*ForeignScan
+	relCols []foreignRelCol
+	// ctx and path are what the scan was planned from.
+	ctx  *FdwRelContext
+	path *Path
 
 	// need is what the query reads from its FROM list; nil means every column.
 	need *foreignNeed

@@ -49,6 +49,9 @@ const (
 	textArrayOID               = 1009
 )
 
+// RecordOID is the type of a row without a type of its own.
+const RecordOID = recordOID
+
 // Collation OIDs (pg_collation_d.h).
 const (
 	DefaultCollationOID = 100

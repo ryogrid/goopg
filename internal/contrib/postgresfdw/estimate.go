@@ -136,7 +136,7 @@ func (p *relPrivate) addParamPaths(c *optimizer.FdwRelContext) error {
 			}
 		}
 		joins.localSel = c.JoinSelectivity(local)
-		rows, _, startup, total, err := p.estimatePathCostSize(c, joins, nil)
+		rows, _, startup, total, err := p.estimatePathCostSize(c, joins, pathExtra{})
 		if err != nil {
 			return err
 		}

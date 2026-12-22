@@ -722,5 +722,8 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 	if err := s.tryPartitionwiseJoin(joinrel, rel1, rel2, clauses, sjinfo); err != nil {
 		return nil, err
 	}
+	if err := s.addForeignJoinPaths(joinrel, rel1, rel2, clauses, sjinfo); err != nil {
+		return nil, err
+	}
 	return joinrel, nil
 }

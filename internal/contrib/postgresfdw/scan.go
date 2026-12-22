@@ -158,12 +158,12 @@ func (s *scanState) rewind() error {
 		s.next = 0
 		return nil
 	}
-	// Before PostgreSQL 15, MOVE BACKWARD ALL could run a query again that is
-	// not safe to run again (a volatile function in it).
+	// Since version 15 only a scrollable cursor can be rewound, and nothing
+	// tells whether this one is.
 	if s.conn.ServerVersion() < 150000 {
-		return s.restart(fmt.Sprintf("CLOSE c%d", s.cursor.number))
+		return s.restart(fmt.Sprintf("MOVE BACKWARD ALL IN c%d", s.cursor.number))
 	}
-	return s.restart(fmt.Sprintf("MOVE BACKWARD ALL IN c%d", s.cursor.number))
+	return s.restart(fmt.Sprintf("CLOSE c%d", s.cursor.number))
 }
 
 func (s *scanState) restart(sql string) error {
@@ -227,7 +227,7 @@ func (s *scanState) makeRow(res *client.Result, n int) (executor.Row, storage.It
 	row := make(executor.Row, len(s.scan.Table.Columns)) // all NULL
 	cells := res.Row(n)
 	// Without columns the query returns one NULL.
-	if len(s.attrs) > 0 && len(cells) != len(s.attrs) {
+	if len(s.attrs) > 0 && len(cells) != len(s.attrs)+len(s.priv.rowMarks) {
 		return nil, tid, internalError("remote query result does not match the foreign table")
 	}
 	for j, i := range s.attrs {
@@ -238,20 +238,34 @@ func (s *scanState) makeRow(res *client.Result, n int) (executor.Row, storage.It
 			tid, err = executor.ParseTID(string(cells[j]))
 		}
 		if err != nil {
-			return nil, tid, executor.WithErrorContext(err, s.columnContext(i))
+			return nil, tid, executor.WithErrorContext(err, s.columnContext(i, j))
+		}
+	}
+	for _, m := range s.priv.rowMarks {
+		if cells[m.cell] == nil {
+			for _, i := range m.cols {
+				row[i] = executor.NullExtendedDatum()
+			}
 		}
 	}
 	return row, tid, nil
 }
 
-// columnContext is conversion_error_callback.
-func (s *scanState) columnContext(i int) string {
-	rel, col := s.scan.Alias, "ctid"
+// columnContext is conversion_error_callback for the result's column j, which
+// goes to column i.
+func (s *scanState) columnContext(i, j int) string {
+	scan := s.scan
+	if s.scan.Rels != nil && i >= 0 {
+		if scan, i = s.scan.RelColumn(i); scan == nil {
+			return fmt.Sprintf("processing expression at position %d in select list", j+1)
+		}
+	}
+	rel, col := scan.Alias, "ctid"
 	if rel == "" {
-		rel = s.scan.Table.Name
+		rel = scan.Table.Name
 	}
 	if i >= 0 {
-		col = s.scan.Output()[i].Name
+		col = scan.Output()[i].Name
 	}
 	return fmt.Sprintf("column \"%s\" of foreign table \"%s\"", col, rel)
 }
