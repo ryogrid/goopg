@@ -121,3 +121,56 @@ func TestRevokedBuiltinFunctions(t *testing.T) {
 		}
 	}
 }
+
+// TestRevokedSystemViews: system_views.sql revokes these views from PUBLIC. Any
+// role could read pg_hba.conf and the settings files through them. A reader
+// needs SELECT on the view and EXECUTE on its function.
+func TestRevokedSystemViews(t *testing.T) {
+	addr, _, stop := startCopyExecServer(t)
+	defer stop()
+	conn := dialAndComplete(t, addr)
+	defer conn.Close()
+
+	run := func(sql string) string {
+		t.Helper()
+		_, e := allRowsQuery(t, conn, sql)
+		return e
+	}
+	for _, sql := range []string{
+		"CREATE ROLE rv_none", "CREATE ROLE rv_view", "CREATE ROLE rv_both", "CREATE ROLE rv_stats", "CREATE ROLE rv_data",
+		"GRANT pg_read_all_stats TO rv_stats", "GRANT pg_read_all_data TO rv_data",
+		"GRANT SELECT ON pg_hba_file_rules, pg_config TO rv_view, rv_both",
+		"GRANT EXECUTE ON FUNCTION pg_hba_file_rules(), pg_config() TO rv_both",
+	} {
+		if e := run(sql); e != "" {
+			t.Fatalf("%s: %s", sql, e)
+		}
+	}
+	const view, function = "permission denied for view ", "permission denied for function "
+	for _, c := range []struct{ role, view, denied string }{
+		{"rv_none", "pg_hba_file_rules", view + "pg_hba_file_rules"},
+		{"rv_none", "pg_ident_file_mappings", view + "pg_ident_file_mappings"},
+		{"rv_none", "pg_file_settings", view + "pg_file_settings"},
+		{"rv_none", "pg_config", view + "pg_config"},
+		{"rv_none", "pg_backend_memory_contexts", view + "pg_backend_memory_contexts"},
+		{"rv_none", "pg_settings", ""},
+		{"rv_view", "pg_hba_file_rules", function + "pg_hba_file_rules"},
+		{"rv_both", "pg_hba_file_rules", ""},
+		{"rv_both", "pg_config", ""},
+		{"rv_both", "pg_file_settings", view + "pg_file_settings"},
+		{"rv_stats", "pg_backend_memory_contexts", ""},
+		{"rv_stats", "pg_config", view + "pg_config"},
+		{"rv_data", "pg_file_settings", function + "pg_show_all_file_settings"},
+		{"postgres", "pg_hba_file_rules", ""},
+	} {
+		if e := run("SET ROLE " + c.role); e != "" {
+			t.Fatal(e)
+		}
+		if e := run("SELECT * FROM " + c.view); c.denied == "" && e != "" || !strings.Contains(e, c.denied) {
+			t.Errorf("%s: %s: %q, want %q", c.role, c.view, e, c.denied)
+		}
+		if e := run("RESET ROLE"); e != "" {
+			t.Fatal(e)
+		}
+	}
+}
