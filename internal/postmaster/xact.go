@@ -42,9 +42,9 @@ func (s *Server) preCommit(ctx *executor.Context, connTx *connTxState, isPrepare
 		}
 	}
 	if isPrepare {
-		return connTx.XactCallbacks.PrePrepare()
+		return connTx.XactCallbacks.PrePrepare(ctx)
 	}
-	return connTx.XactCallbacks.PreCommit()
+	return connTx.XactCallbacks.PreCommit(ctx)
 }
 
 // runDeferredConstraints is AfterTriggerFireDeferred for an explicit block:

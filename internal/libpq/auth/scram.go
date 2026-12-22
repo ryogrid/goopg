@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -181,6 +182,22 @@ func (s *SCRAMSecret) VerifySCRAMSecretFromPassword(password string) bool {
 	return subtle.ConstantTimeCompare(c.StoredKey, s.StoredKey) == 1
 }
 
+// SCRAMKeys are the ClientKey and ServerKey of a SCRAM login. Whoever has them
+// can log in as that role wherever the same verifier is stored, so they are held
+// in a closure, which no formatting verb, logger or encoder can look into.
+type SCRAMKeys struct {
+	get func() (clientKey, serverKey []byte)
+}
+
+// NewSCRAMKeys copies the keys.
+func NewSCRAMKeys(clientKey, serverKey []byte) *SCRAMKeys {
+	c, s := bytes.Clone(clientKey), bytes.Clone(serverKey)
+	return &SCRAMKeys{get: func() ([]byte, []byte) { return bytes.Clone(c), bytes.Clone(s) }}
+}
+
+// Reveal returns the keys.
+func (k *SCRAMKeys) Reveal() (clientKey, serverKey []byte) { return k.get() }
+
 // SCRAMServer holds the per-connection state of a SCRAM-SHA-256 server
 // exchange. Use NewSCRAMServer + Step() in the order:
 //
@@ -215,6 +232,8 @@ type SCRAMServer struct {
 	// (RFC 5802 §3, used for verifying the client proof and computing the
 	// server signature.)
 	authMessage string
+
+	keys *SCRAMKeys // set once the client has proved itself
 
 	state scramState
 }
@@ -378,6 +397,7 @@ func (s *SCRAMServer) handleClientFinal(input []byte) ([]byte, error) {
 		return nil, ErrInvalidPassword{User: s.username}
 	}
 
+	s.keys = NewSCRAMKeys(clientKey, s.secret.ServerKey)
 	serverSignature := hmacSHA256(s.secret.ServerKey, []byte(s.authMessage))
 	out := "v=" + base64.StdEncoding.EncodeToString(serverSignature)
 	return []byte(out), nil

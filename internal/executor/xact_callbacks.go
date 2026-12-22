@@ -1,5 +1,7 @@
 package executor
 
+import "context"
+
 // XactEvent is xact.h's XactEvent, without the parallel-worker variants.
 type XactEvent int
 
@@ -40,8 +42,8 @@ func (s *BasicSession) NestLevel() int { return 1 + s.SavepointDepth() }
 // concurrent use: a session is one goroutine at a time, and parallel workers
 // have none.
 type XactCallbacks struct {
-	xact []func(XactEvent) error
-	sub  []func(SubXactEvent, int) error
+	xact []func(context.Context, XactEvent) error
+	sub  []func(context.Context, SubXactEvent, int) error
 
 	// ended: the transaction has raised COMMIT, ABORT or PREPARE, and raises
 	// nothing more. A failed block stays in this state until the client ends it.
@@ -58,28 +60,30 @@ type XactCallbacks struct {
 // Register adds a pair of callbacks for the rest of the session. Only the
 // errors of PRE_COMMIT, PRE_PREPARE and PRE_COMMIT_SUB are looked at; they turn
 // the commit into an abort. sub's level is GetCurrentTransactionNestLevel().
+// The context is the one of the statement that commits, which a cancel request
+// ends; an abort cannot be interrupted and gets one that never ends.
 // As upstream the latest pair runs first.
-func (x *XactCallbacks) Register(xact func(XactEvent) error, sub func(SubXactEvent, int) error) {
+func (x *XactCallbacks) Register(xact func(context.Context, XactEvent) error, sub func(context.Context, SubXactEvent, int) error) {
 	if xact != nil {
-		x.xact = append([]func(XactEvent) error{xact}, x.xact...)
+		x.xact = append([]func(context.Context, XactEvent) error{xact}, x.xact...)
 	}
 	if sub != nil {
-		x.sub = append([]func(SubXactEvent, int) error{sub}, x.sub...)
+		x.sub = append([]func(context.Context, SubXactEvent, int) error{sub}, x.sub...)
 	}
 }
 
-func (x *XactCallbacks) fire(e XactEvent) error {
+func (x *XactCallbacks) fire(ctx context.Context, e XactEvent) error {
 	for _, fn := range x.xact {
-		if err := fn(e); err != nil && (e == XactPreCommit || e == XactPrePrepare) {
+		if err := fn(ctx, e); err != nil && (e == XactPreCommit || e == XactPrePrepare) {
 			return err
 		}
 	}
 	return nil
 }
 
-func (x *XactCallbacks) fireSub(e SubXactEvent, level int) error {
+func (x *XactCallbacks) fireSub(ctx context.Context, e SubXactEvent, level int) error {
 	for _, fn := range x.sub {
-		if err := fn(e, level); err != nil && e == SubXactPreCommit {
+		if err := fn(ctx, e, level); err != nil && e == SubXactPreCommit {
 			return err
 		}
 	}
@@ -93,27 +97,30 @@ func (x *XactCallbacks) Begin() {
 	}
 }
 
+// InTransaction reports whether the transaction will still raise its end.
+func (x *XactCallbacks) InTransaction() bool { return x != nil && !x.ended }
+
 // PreCommit runs after the deferred triggers and before the ON COMMIT actions
 // and the commit record.
-func (x *XactCallbacks) PreCommit() error {
+func (x *XactCallbacks) PreCommit(ctx *Context) error {
 	if x == nil || x.ended {
 		return nil
 	}
-	return x.fire(XactPreCommit)
+	return x.fire(ctx.interruptContext(), XactPreCommit)
 }
 
 // PrePrepare is PreCommit for PREPARE TRANSACTION.
-func (x *XactCallbacks) PrePrepare() error {
+func (x *XactCallbacks) PrePrepare(ctx *Context) error {
 	if x == nil || x.ended {
 		return nil
 	}
-	return x.fire(XactPrePrepare)
+	return x.fire(ctx.interruptContext(), XactPrePrepare)
 }
 
 func (x *XactCallbacks) end(e XactEvent) {
 	if x != nil && !x.ended {
 		x.ended = true
-		_ = x.fire(e)
+		_ = x.fire(context.Background(), e)
 	}
 }
 
@@ -123,11 +130,11 @@ func (x *XactCallbacks) Prepare() { x.end(XactPrepare) }
 func (x *XactCallbacks) Abort()   { x.end(XactAbort) }
 
 // PreCommitSub announces the commit of the subtransaction at level.
-func (x *XactCallbacks) PreCommitSub(level int) error {
+func (x *XactCallbacks) PreCommitSub(ctx *Context, level int) error {
 	if x == nil || x.ended {
 		return nil
 	}
-	return x.fireSub(SubXactPreCommit, level)
+	return x.fireSub(ctx.interruptContext(), SubXactPreCommit, level)
 }
 
 // AbortCurrent is AbortCurrentTransaction after an error at level: it aborts
@@ -140,7 +147,7 @@ func (x *XactCallbacks) AbortCurrent(level int) {
 		x.Abort()
 	case x.failedLevel != level:
 		x.failedLevel = level
-		_ = x.fireSub(SubXactAbort, level)
+		_ = x.fireSub(context.Background(), SubXactAbort, level)
 	}
 }
 
@@ -156,6 +163,14 @@ func (x *XactCallbacks) AbortSubs(from, to int) {
 			x.failedLevel = 0
 			continue
 		}
-		_ = x.fireSub(SubXactAbort, level)
+		_ = x.fireSub(context.Background(), SubXactAbort, level)
 	}
+}
+
+// interruptContext is Ctx, which may be unset.
+func (c *Context) interruptContext() context.Context {
+	if c == nil || c.Ctx == nil {
+		return context.Background()
+	}
+	return c.Ctx
 }

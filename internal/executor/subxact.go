@@ -62,7 +62,7 @@ func CommitSubxacts(ctx *Context, sess *BasicSession, depth int) error {
 		return nil
 	}
 	for sess.SavepointDepth() > depth {
-		if err := ctx.XactCallbacks.PreCommitSub(sess.NestLevel()); err != nil {
+		if err := ctx.XactCallbacks.PreCommitSub(ctx, sess.NestLevel()); err != nil {
 			return err
 		}
 		sess.releaseSubxactsFrom(sess.SavepointDepth() - 1)

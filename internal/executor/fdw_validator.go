@@ -129,6 +129,11 @@ func isConninfoOption(name string, catalogOID uint32) bool {
 	return false
 }
 
+// ClosestMatch is closestMatch for the validators of modules.
+func ClosestMatch(source string, candidates []string, maxD int) string {
+	return closestMatch(source, candidates, maxD)
+}
+
 // closestMatch is varlena.c's initClosestMatch / updateClosestMatch /
 // getClosestMatch: the first candidate at the smallest Levenshtein distance
 // that is at most maxD and at most half the source's length, or "".
