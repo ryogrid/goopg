@@ -1,8 +1,10 @@
 package catalog
 
 import (
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // InitdbInitPriv is one pg_init_privs row a PG 18.3 initdb records
@@ -67,4 +69,68 @@ func InitdbACLText(acl, superuser string) string {
 		items[i] = grantee + "=" + privs + "/" + grantor
 	}
 	return "{" + strings.Join(items, ",") + "}"
+}
+
+var builtinProcInitACLs = sync.OnceValue(func() map[uint32]string {
+	out := map[uint32]string{}
+	for _, r := range PGInitdbInitPrivs {
+		if r.ClassOID == ProcedureRelationId {
+			out[r.ObjOID] = r.InitPrivs
+		}
+	}
+	return out
+})
+
+// BuiltinProcHasInitACL reports whether initdb gives a built-in function an
+// ACL: system_functions.sql revokes its EXECUTE from PUBLIC. These are the
+// built-in functions whose ACL goopg keeps.
+func BuiltinProcHasInitACL(oid uint32) bool {
+	return builtinProcInitACLs()[oid] != ""
+}
+
+// BuiltinProcInitACL is that ACL, or "". superuser is the bootstrap
+// superuser's name as aclitem text has it.
+func BuiltinProcInitACL(oid uint32, superuser string) string {
+	acl := builtinProcInitACLs()[oid]
+	if acl == "" {
+		return ""
+	}
+	items := strings.Split(strings.Trim(acl, "{}"), ",")
+	for i, item := range items {
+		grantee, rest, _ := strings.Cut(item, "=")
+		if grantee == "B" {
+			grantee = superuser
+		}
+		items[i] = grantee + "=" + strings.TrimSuffix(rest, "B") + superuser
+	}
+	return "{" + strings.Join(items, ",") + "}"
+}
+
+type revokedProc struct {
+	oid   uint32
+	nargs int
+}
+
+var revokedProcsByName = sync.OnceValue(func() map[string][]revokedProc {
+	out := map[string][]revokedProc{}
+	for oid := range builtinProcInitACLs() {
+		name := pgProcNamesByOID[oid]
+		out[name] = append(out[name], revokedProc{oid, len(pgProcArgTypeNamesByOID[oid])})
+	}
+	for _, procs := range out {
+		sort.Slice(procs, func(i, j int) bool { return procs[i].nargs < procs[j].nargs })
+	}
+	return out
+})
+
+// RevokedBuiltinProc is the built-in function of BuiltinProcHasInitACL that a
+// call with nargs arguments means, or 0 if name is not one. Arguments with a
+// default may be missing in the call.
+func RevokedBuiltinProc(name string, nargs int) uint32 {
+	for _, p := range revokedProcsByName()[name] {
+		if p.nargs >= nargs {
+			return p.oid
+		}
+	}
+	return 0
 }

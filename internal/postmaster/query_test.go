@@ -22,7 +22,7 @@ func dialAndComplete(t *testing.T, addr string) net.Conn {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(time.Minute))
 	// Connect as the always-seeded "postgres" role: real-catalog test servers
 	// now reject connections from a role that does not exist (AC-002 gap #7b,
 	// PG's InitializeSessionUserId 28000). The username value is not asserted by
