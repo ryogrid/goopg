@@ -21775,14 +21775,12 @@ func syncEnumTypeToCatalogHeap(ctx *Context, et *catalog.EnumType) {
 	if !catalogHeapSyncAvailable(ctx) {
 		return
 	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForEnum(et)); err != nil {
-		return
-	}
-	// Also write the auto-generated array type (`_name`) so a `mood[]` column's
+	// With the auto-generated array type (`_name`) so a `mood[]` column's
 	// atttypid joins to a real pg_type row — pg_dump's getTableAttrs passes the
 	// joined t.oid to format_type, and a missing row renders the column type
-	// blank. DU-002 slice 89.
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForEnumArray(et)); err != nil {
+	// blank. DU-002 slice 89. The array takes makeArrayTypeName's name
+	// (M0149-0001h1a36).
+	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForEnum(et), buildUserPGTypeRowForEnumArray(et), false, "", ""); err != nil {
 		return
 	}
 	// B2.1d: one pg_enum heap row per label (+ 3502/3503/3534 entries) —
@@ -21897,13 +21895,18 @@ func mirrorTypeCatalogFiles(ctx *Context) {
 // syncEnumTypeToCatalogHeap (pg_type) and syncTableToCatalogHeap (pg_class /
 // pg_attribute + index entries). DU-002 slice 242 (pg_type), slice 243 (relation).
 func syncCompositeTypeToCatalogHeap(ctx *Context, ct *catalog.CompositeType) {
+	syncCompositeTypeToCatalogHeapNamed(ctx, ct, "", "")
+}
+
+// syncCompositeTypeToCatalogHeapNamed is syncCompositeTypeToCatalogHeap for a
+// rewrite: prevBase/prevArray are the type's and its array's stored names
+// before the old rows were stamped, so the array keeps its name
+// (M0149-0001h1a36).
+func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType, prevBase, prevArray string) {
 	if ct == nil || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForComposite(ct)); err != nil {
-		return
-	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForCompositeArray(ct)); err != nil {
+	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForComposite(ct), buildUserPGTypeRowForCompositeArray(ct), false, prevBase, prevArray); err != nil {
 		return
 	}
 
@@ -21963,14 +21966,12 @@ func syncDomainTypeToCatalogHeap(ctx *Context, d *catalog.Domain) {
 	if !catalogHeapSyncAvailable(ctx) {
 		return
 	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForDomain(d)); err != nil {
-		return
-	}
-	// Also write the auto-generated array type (`_name`) so a `d[]` column's
+	// With the auto-generated array type (`_name`) so a `d[]` column's
 	// atttypid joins to a real pg_type row and pg_dump's format_type renders it
 	// as `public.d[]` rather than the base type's built-in array. DU-002 slice 251
-	// (mirrors syncEnumTypeToCatalogHeap's array-row write).
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForDomainArray(d)); err != nil {
+	// (mirrors syncEnumTypeToCatalogHeap's array-row write). The array takes
+	// makeArrayTypeName's name (M0149-0001h1a36).
+	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForDomain(d), buildUserPGTypeRowForDomainArray(d), false, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(ctx)
@@ -29878,10 +29879,7 @@ func (o *ddlOp) resyncDomainHeapAfterAlter(cat *catalog.InMemory, name string, d
 	if !ok {
 		return
 	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForDomain(d)); err != nil {
-		return
-	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForDomainArray(d)); err != nil {
+	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForDomain(d), buildUserPGTypeRowForDomainArray(d), true, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(o.ctx)
@@ -29911,8 +29909,9 @@ func (o *ddlOp) resyncCompositeCatalogRows(cat *catalog.InMemory, name string) {
 	if ct == nil || len(ct.Fields) == 0 {
 		return // a base or shell type has no catalog rows (M0150-0021)
 	}
+	prevBase, prevArray := pgTypeStoredName(o.ctx, ct.OID), pgTypeStoredName(o.ctx, ct.ArrayOID)
 	o.deleteCompositeCatalogRows(ct)
-	syncCompositeTypeToCatalogHeap(o.ctx, ct)
+	syncCompositeTypeToCatalogHeapNamed(o.ctx, ct, prevBase, prevArray)
 }
 
 // resyncRangeHeapAfterAlter journals a successful ALTER TYPE (range
@@ -29955,10 +29954,7 @@ func (o *ddlOp) resyncEnumHeapAfterAlter(cat *catalog.InMemory, name string) {
 	if !ok {
 		return
 	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForEnum(et)); err != nil {
-		return
-	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForEnumArray(et)); err != nil {
+	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForEnum(et), buildUserPGTypeRowForEnumArray(et), true, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(o.ctx)

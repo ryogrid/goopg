@@ -15,7 +15,9 @@ import (
 // TABLE ... RENAME (RenameTypeInternal); regress alter_table's attmp_array
 // block. An ALTER that keeps the name keeps the array's name, also after a
 // rolled-back rename and a restart. A temporary table's rowtype lives in its
-// pg_temp namespace; a table over a non-array type is 42710. goopg wrote
+// pg_temp namespace; a table over a non-array type is 42710. Enum,
+// composite and domain arrays follow the same rules, and an ALTER that keeps
+// the type's name keeps its array's name. goopg wrote
 // `"_" + name` unconditionally, so two `_x` rows could share a namespace.
 // The PG 18.3 arm is the oracle. M0149-0001h1a36.
 func TestPort_ArrayTypeNameFollowsMakeArrayTypeName(t *testing.T) {
@@ -24,7 +26,7 @@ func TestPort_ArrayTypeNameFollowsMakeArrayTypeName(t *testing.T) {
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)
-	names := `select string_agg(typname || ':' || (typnamespace = 'public'::regnamespace), ',' order by typname, typnamespace = 'public'::regnamespace) from pg_type where typname ~ '(attmp|x4|r7|tfoo)'`
+	names := `select string_agg(typname || ':' || (typnamespace = 'public'::regnamespace), ',' order by typname, typnamespace = 'public'::regnamespace) from pg_type where typname ~ '(attmp|x4|r7|e[123]|c[123]|d[123]|f1)'`
 	steps := []string{
 		`create table attmp_array (id int); create table attmp_array2 (id int)`,
 		`alter table attmp_array2 rename to _attmp_array`,
@@ -33,6 +35,13 @@ func TestPort_ArrayTypeNameFollowsMakeArrayTypeName(t *testing.T) {
 		`alter table x4 add column b int; alter table x4 owner to current_user`,
 		`begin; alter table x4 rename to y4; rollback; alter table x4 add column c int`,
 		`create table tfoo (a int); create temp table tfoo (b int)`,
+		// Enum, composite and domain types (typecmds.c's moveArrayTypeName
+		// calls, RenameTypeInternal for ALTER TYPE / DOMAIN RENAME).
+		`create table _e1 (a int); create type e1 as enum ('a'); create type e2 as enum ('a'); create type _e2 as enum ('b')`,
+		`create table _c1 (a int); create type c1 as (x int); create type c2 as (x int); create type _c2 as (y int)`,
+		`create table _d1 (a int); create domain d1 as int; create domain d2 as int; create domain _d2 as text`,
+		`alter type e1 add value 'b'; alter domain d1 set default 3; alter type c1 add attribute y int`,
+		`alter type e2 rename to e3; alter domain d2 rename to d3; alter type c2 rename to c3; create type f1 as enum ('a'); alter type f1 rename to _e3`,
 	}
 	results := map[string][]string{}
 	for _, kind := range pgAndGoopg {
@@ -42,8 +51,14 @@ func TestPort_ArrayTypeNameFollowsMakeArrayTypeName(t *testing.T) {
 			var got []string
 			// Each step and its check share a session: a temporary table
 			// ends with it.
+			// tfoo is read only in its own session: goopg keeps a temporary
+			// table's rowtype rows after its session ends (M0150-0120).
 			for _, s := range steps {
-				got = append(got, n.SafePSQL("postgres", s+";\n"+names))
+				q := names
+				if strings.Contains(s, "tfoo") {
+					q = strings.Replace(names, "|e[123]", "|tfoo|e[123]", 1)
+				}
+				got = append(got, n.SafePSQL("postgres", s+";\n"+q))
 			}
 			n.SafePSQL("postgres", `create type ee as enum ('a')`)
 			_, stderr, rc := n.PSQLExit("postgres", `create table ee (x int)`)
@@ -54,10 +69,8 @@ func TestPort_ArrayTypeNameFollowsMakeArrayTypeName(t *testing.T) {
 			got = append(got, fmt.Sprintf("%s rc=%d", msg, rc))
 			n.Stop(tapnode.StopFast)
 			n.Start()
-			// tfoo is left out: goopg keeps a temporary table's rowtype rows
-			// after its session ends (M0150-0120).
 			got = append(got, n.SafePSQL("postgres", `alter table x4 add column d int;
-`+strings.Replace(names, "|tfoo", "", 1)))
+`+names))
 			results[kind.name] = got
 		})
 	}
