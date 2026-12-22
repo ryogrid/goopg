@@ -180,3 +180,23 @@ CREATE AGGREGATE least_agg (VARIADIC items anyarray) (stype = anyelement, sfunc 
 DROP AGGREGATE least_agg (VARIADIC items anyarray)
 CREATE TABLE "Q t" ("Up" int, "end" int)
 EXPLAIN (VERBOSE, COSTS OFF) SELECT "Up" FROM "Q t" "A" WHERE "end" = 1
+# errors in the arguments of a function
+CREATE TABLE fa (a int, s text)
+INSERT INTO fa VALUES (0, 'x')
+SELECT length((1 / a)::text) FROM fa
+SELECT a FROM fa WHERE upper((1 / a)::text) IS NULL
+SELECT abs(1 / a), lower(s) FROM fa
+SELECT substr(s, 1 / a) FROM fa
+SELECT md5((1 / a)::text) FROM fa
+SELECT left(s, 1 / a) FROM fa
+SELECT initcap((s::int)::text) FROM fa
+# expressions of columns
+CREATE TABLE ge (a int, b int GENERATED ALWAYS AS ((a * 2)) STORED, c int DEFAULT (3 + 1) * 2, d int DEFAULT 7)
+SELECT adnum, pg_get_expr(adbin, adrelid, true) FROM pg_attrdef WHERE adrelid = 'ge'::regclass ORDER BY 1
+SELECT lpad(s, 5, (1 / a)::text) FROM fa
+SELECT replace(s, 'x', (1 / a)::text) FROM fa
+SELECT concat(s, 1 / a), concat_ws(',', s, 1 / a) FROM fa
+SELECT round(1.5, 1 / a) FROM fa
+SELECT array_append(ARRAY[1], 1 / a) FROM fa
+SELECT array_agg(s ORDER BY 1 / a) FROM fa
+SELECT position('x' in (1 / a)::text), trim(both (1 / a)::text from s) FROM fa

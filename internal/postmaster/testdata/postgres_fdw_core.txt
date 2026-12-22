@@ -329,3 +329,40 @@ EXPLAIN (VERBOSE, COSTS OFF) SELECT "Up" FROM "Q t" "A" WHERE "end" = 1
   = Seq Scan on public."Q t" "A"
   =   Output: "Up"
   =   Filter: ("A"."end" = 1)
+# errors in the arguments of a function
+CREATE TABLE fa (a int, s text)
+INSERT INTO fa VALUES (0, 'x')
+SELECT length((1 / a)::text) FROM fa
+  ERROR 22012 division by zero
+SELECT a FROM fa WHERE upper((1 / a)::text) IS NULL
+  ERROR 22012 division by zero
+SELECT abs(1 / a), lower(s) FROM fa
+  ERROR 22012 division by zero
+SELECT substr(s, 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT md5((1 / a)::text) FROM fa
+  ERROR 22012 division by zero
+SELECT left(s, 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT initcap((s::int)::text) FROM fa
+  ERROR 22P02 invalid input syntax for type integer: "x"
+# expressions of columns
+CREATE TABLE ge (a int, b int GENERATED ALWAYS AS ((a * 2)) STORED, c int DEFAULT (3 + 1) * 2, d int DEFAULT 7)
+SELECT adnum, pg_get_expr(adbin, adrelid, true) FROM pg_attrdef WHERE adrelid = 'ge'::regclass ORDER BY 1
+  = 2|a * 2
+  = 3|(3 + 1) * 2
+  = 4|7
+SELECT lpad(s, 5, (1 / a)::text) FROM fa
+  ERROR 22012 division by zero
+SELECT replace(s, 'x', (1 / a)::text) FROM fa
+  ERROR 22012 division by zero
+SELECT concat(s, 1 / a), concat_ws(',', s, 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT round(1.5, 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT array_append(ARRAY[1], 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT array_agg(s ORDER BY 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT position('x' in (1 / a)::text), trim(both (1 / a)::text from s) FROM fa
+  ERROR 22012 division by zero

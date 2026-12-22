@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	cryptorand "crypto/rand"
@@ -8765,11 +8766,11 @@ func evalDateTrunc(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 	}
 	fieldArg, err := evalExprSlot(x.Args[0], slot, ctx)
 	if err != nil || fieldArg.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	src, err := evalExprSlot(x.Args[1], slot, ctx)
 	if err != nil || src.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	// timestamptz_trunc / timestamptz_trunc_zone (timestamp.c) work on the wall
 	// clock in the session zone or the zone given; a date or an untyped literal
@@ -8899,18 +8900,18 @@ func evalAge(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) 
 	case 1:
 		d, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || d.IsNull() || d.Kind != KindTime {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		ts1 = d.TimeValue().UTC()
 		ts2 = ctx.Now.UTC()
 	case 2:
 		d2, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || d2.IsNull() || d2.Kind != KindTime {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		d1, err := evalExprSlot(x.Args[1], slot, ctx)
 		if err != nil || d1.IsNull() || d1.Kind != KindTime {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		ts2 = d2.TimeValue().UTC()
 		ts1 = d1.TimeValue().UTC()
@@ -9479,15 +9480,15 @@ func evalMakeDate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	}
 	yArg, err := evalExprSlot(x.Args[0], slot, ctx)
 	if err != nil || yArg.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	mArg, err := evalExprSlot(x.Args[1], slot, ctx)
 	if err != nil || mArg.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	dArg, err := evalExprSlot(x.Args[2], slot, ctx)
 	if err != nil || dArg.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	t := time.Date(int(yArg.Int), time.Month(mArg.Int), int(dArg.Int), 0, 0, 0, 0, time.UTC)
 	return NewTimeDatum(t), nil
@@ -9584,15 +9585,15 @@ func evalMakeTime(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	}
 	h, err := evalExprSlot(x.Args[0], slot, ctx)
 	if err != nil || h.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	m, err := evalExprSlot(x.Args[1], slot, ctx)
 	if err != nil || m.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	s, err := evalExprSlot(x.Args[2], slot, ctx)
 	if err != nil || s.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	t := time.Date(1970, 1, 1, int(h.Int), int(m.Int), int(s.Int), 0, time.UTC)
 	return NewTimeDatum(t), nil
@@ -10000,7 +10001,7 @@ func evalIsFinite(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	}
 	d, err := evalExprSlot(x.Args[0], slot, ctx)
 	if err != nil || d.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	if d.IsTimestampNotFinite() || d.IsIntervalNotFinite() {
 		return NewBoolDatum(false), nil
@@ -12404,7 +12405,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		d := NewTimeTZDatum(clock, offset)
 		if len(x.Args) > 0 {
 			prec, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && prec.Kind == KindInt {
+			if err != nil {
+				return NullDatum, err
+			}
+			if prec.Kind == KindInt {
 				d = roundTimeDatumToPrecision(d, prec.Int)
 			}
 		}
@@ -12421,12 +12425,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			nameArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || nameArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			missingOK := false
 			if len(x.Args) >= 2 {
 				missingArg, err := evalExprSlot(x.Args[1], slot, ctx)
-				if err == nil && !missingArg.IsNull() {
+				if err != nil {
+					return NullDatum, err
+				}
+				if !missingArg.IsNull() {
 					missingOK = missingArg.BoolValue()
 				}
 			}
@@ -12486,7 +12493,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		im, ok := ctx.Catalog.(*catalog.InMemory)
 		if !ok {
@@ -12606,16 +12613,19 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 2 {
 			nameArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || nameArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			newVal, err := evalExprSlot(x.Args[1], slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			isLocal := false
 			if len(x.Args) >= 3 {
 				localArg, err := evalExprSlot(x.Args[2], slot, ctx)
-				if err == nil && !localArg.IsNull() {
+				if err != nil {
+					return NullDatum, err
+				}
+				if !localArg.IsNull() {
 					isLocal = localArg.BoolValue()
 				}
 			}
@@ -12858,7 +12868,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		includeImplicit := false
 		if len(x.Args) >= 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && !v.IsNull() {
+			if err != nil {
+				return NullDatum, err
+			}
+			if !v.IsNull() {
 				includeImplicit = v.BoolValue()
 			}
 		}
@@ -12872,7 +12885,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return v, nil
 		}
@@ -12937,7 +12950,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// enum_range(lo, hi): lo=NULL means start from first; hi=NULL means end at last.
 			loVal, loErr := evalExprSlot(x.Args[0], slot, ctx)
 			hiVal, hiErr := evalExprSlot(x.Args[1], slot, ctx)
-			if loErr == nil && !loVal.IsNull() {
+			if err := cmp.Or(loErr, hiErr); err != nil {
+				return NullDatum, err
+			}
+			if !loVal.IsNull() {
 				loStr := loVal.StringValue()
 				for i, v := range vals {
 					if strings.EqualFold(v.Label, loStr) {
@@ -12946,7 +12962,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					}
 				}
 			}
-			if hiErr == nil && !hiVal.IsNull() {
+			if !hiVal.IsNull() {
 				hiStr := hiVal.StringValue()
 				for i, v := range vals {
 					if strings.EqualFold(v.Label, hiStr) {
@@ -13024,11 +13040,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			a, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			b, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err2 != nil {
-				return NullDatum, nil
+				return NullDatum, err2
 			}
 			if a.IsNull() || b.IsNull() {
 				return NullDatum, nil
@@ -13039,11 +13055,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			a, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			b, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err2 != nil {
-				return NullDatum, nil
+				return NullDatum, err2
 			}
 			if a.IsNull() || b.IsNull() {
 				return NullDatum, nil
@@ -13058,11 +13074,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			a, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || a.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			b, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err2 != nil || b.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err2
 			}
 			return NewBoolDatum(a.BoolValue() && b.BoolValue()), nil
 		}
@@ -13070,11 +13086,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			a, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || a.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			b, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err2 != nil || b.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err2
 			}
 			return NewBoolDatum(a.BoolValue() || b.BoolValue()), nil
 		}
@@ -13475,12 +13491,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			strDatum, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || strDatum.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			strict := true
 			if len(x.Args) >= 2 {
 				strictDatum, err2 := evalExprSlot(x.Args[1], slot, ctx)
-				if err2 == nil && !strictDatum.IsNull() {
+				if err2 != nil {
+					return NullDatum, err2
+				}
+				if !strictDatum.IsNull() {
 					strict = strictDatum.BoolValue()
 				}
 			}
@@ -13501,8 +13520,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "pg_input_is_valid":
 		// M0097-0018: enhanced to validate xid/xid8 inputs.
 		if len(x.Args) == 2 {
-			val, _ := evalExprSlot(x.Args[0], slot, ctx)
-			typName, _ := evalExprSlot(x.Args[1], slot, ctx)
+			val, err1 := evalExprSlot(x.Args[0], slot, ctx)
+			typName, err2 := evalExprSlot(x.Args[1], slot, ctx)
+			if err := cmp.Or(err1, err2); err != nil {
+				return NullDatum, err
+			}
 			if val.IsNull() || typName.IsNull() {
 				return NullDatum, nil
 			}
@@ -13747,7 +13769,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				return NewStringDatum(sizePretty(v.Int)), nil
@@ -13761,7 +13783,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			bytes, err2 := parseSizeBytes(s.StringValue())
 			if err2 != nil {
@@ -13795,7 +13817,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			a, err1 := evalExprSlot(x.Args[0], slot, ctx)
 			b, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err1 != nil || err2 != nil || a.IsNull() || b.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(err1, err2)
 			}
 			var aVal, bVal uint64
 			if a.Kind == KindInt {
@@ -13823,7 +13845,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			h := md5.Sum([]byte(v.StringValue()))
 			return NewStringDatum(hex.EncodeToString(h[:])), nil
@@ -13926,7 +13948,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, err1 := evalExprSlot(x.Args[0], slot, ctx)
 			alg, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err1 != nil || err2 != nil || s.IsNull() || alg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(err1, err2)
 			}
 			switch strings.ToLower(alg.StringValue()) {
 			case "md5":
@@ -13962,12 +13984,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			pat, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || s.IsNull() || pat.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			caseInsensitive := false
 			if len(x.Args) >= 3 {
 				flags, e3 := evalExprSlot(x.Args[2], slot, ctx)
-				if e3 == nil && !flags.IsNull() {
+				if e3 != nil {
+					return NullDatum, e3
+				}
+				if !flags.IsNull() {
 					caseInsensitive = strings.Contains(flags.StringValue(), "i")
 				}
 			}
@@ -13988,7 +14013,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		for i, a := range x.Args {
 			v, err := evalExprSlot(a, slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			args[i] = v
 		}
@@ -13998,7 +14023,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		for i, a := range x.Args {
 			v, err := evalExprSlot(a, slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			args[i] = v
 		}
@@ -14008,7 +14033,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		for i, a := range x.Args {
 			v, err := evalExprSlot(a, slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			args[i] = v
 		}
@@ -14027,7 +14052,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			tbl, err1 := evalExprSlot(x.Args[0], slot, ctx)
 			col, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err1 != nil || err2 != nil || tbl.IsNull() || col.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(err1, err2)
 			}
 			tblArg := strings.ToLower(strings.TrimSpace(tbl.StringValue()))
 			colName := strings.ToLower(strings.TrimSpace(col.StringValue()))
@@ -14066,7 +14091,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14079,7 +14104,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 2 {
 			colArg, err := evalExprSlot(x.Args[1], slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if !colArg.IsNull() {
 				if colArg.Kind == KindInt {
@@ -14228,7 +14253,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14257,7 +14282,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14289,7 +14314,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14325,7 +14350,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14358,7 +14383,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14375,7 +14400,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		pretty := false
 		if len(x.Args) >= 2 {
 			prettyArg, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err == nil && !prettyArg.IsNull() {
+			if err != nil {
+				return NullDatum, err
+			}
+			if !prettyArg.IsNull() {
 				pretty = prettyArg.BoolValue()
 			}
 		}
@@ -14477,7 +14505,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14525,11 +14553,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arrDatum, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arrDatum.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		sepDatum, err := evalExprSlot(x.Args[1], slot, ctx)
 		if err != nil {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		sep := ""
 		if !sepDatum.IsNull() {
@@ -14539,7 +14567,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		useNullStr := false
 		if len(x.Args) >= 3 {
 			nsDatum, err2 := evalExprSlot(x.Args[2], slot, ctx)
-			if err2 == nil && !nsDatum.IsNull() {
+			if err2 != nil {
+				return NullDatum, err2
+			}
+			if !nsDatum.IsNull() {
 				nullStr = nsDatum.StringValue()
 				useNullStr = true
 			}
@@ -14564,7 +14595,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14600,8 +14631,18 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if treeArg.IsNull() {
 				return NullDatum, nil
 			}
-			if treeArg.StringValue() != "" {
-				return NewStringDatum(displayOperators(ctx, treeArg.StringValue())), nil
+			if text := treeArg.StringValue(); text != "" {
+				if len(x.Args) == 3 {
+					pretty, err := evalExprSlot(x.Args[2], slot, ctx)
+					if err != nil || pretty.IsNull() {
+						return NullDatum, err
+					}
+					// The pretty form has no parentheses around the whole.
+					if pretty.BoolValue() && text[0] == '(' && matchingParen(text, 0) == len(text)-1 {
+						text = text[1 : len(text)-1]
+					}
+				}
+				return NewStringDatum(displayOperators(ctx, text)), nil
 			}
 		}
 		return NewStringDatum(""), nil
@@ -15070,7 +15111,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		v, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || v.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		im, ok := ctx.Catalog.(*catalog.InMemory)
 		if !ok {
@@ -15209,7 +15250,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			oidArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || oidArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if ctx == nil || ctx.Catalog == nil {
 				return NullDatum, nil
@@ -15249,7 +15290,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// pg_get_function_arguments(oid) → text: comma-separated arg list
 		if len(x.Args) == 1 && ctx != nil && ctx.Catalog != nil {
 			oidArg, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && !oidArg.IsNull() && oidArg.Kind == KindInt {
+			if err != nil {
+				return NullDatum, err
+			}
+			if !oidArg.IsNull() && oidArg.Kind == KindInt {
 				if r := routineOrAggregateArgs(ctx.Catalog, uint32(oidArg.Int)); r != nil {
 					return NewStringDatum(buildFunctionArguments(r, true)), nil
 				}
@@ -15269,7 +15313,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// so the identity form drops any ` DEFAULT <expr>` carried by the full form.
 		if len(x.Args) == 1 && ctx != nil && ctx.Catalog != nil {
 			oidArg, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && !oidArg.IsNull() && oidArg.Kind == KindInt {
+			if err != nil {
+				return NullDatum, err
+			}
+			if !oidArg.IsNull() && oidArg.Kind == KindInt {
 				if r := routineOrAggregateArgs(ctx.Catalog, uint32(oidArg.Int)); r != nil {
 					return NewStringDatum(buildFunctionArguments(r, false)), nil
 				}
@@ -15292,7 +15339,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// pg_get_function_result(oid) → text: return type
 		if len(x.Args) == 1 && ctx != nil && ctx.Catalog != nil {
 			oidArg, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && !oidArg.IsNull() && oidArg.Kind == KindInt {
+			if err != nil {
+				return NullDatum, err
+			}
+			if !oidArg.IsNull() && oidArg.Kind == KindInt {
 				if rs := routineRegistry(ctx); rs != nil {
 					if r := rs.LookupByOID(uint32(oidArg.Int)); r != nil && !r.IsProcedure {
 						// RETURNS TABLE: PG's pg_get_function_result renders the
@@ -15406,12 +15456,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			n, err := evalExprSlot(x.Args[1], slot, ctx)
 			if err != nil || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			// PG text_repeat (varlena.c): count <= 0 returns empty string,
 			// not an error.
@@ -15425,7 +15475,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			return Datum{Kind: KindInt, Int: int64(len([]rune(s.StringValue())))}, nil
@@ -15437,7 +15487,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if s.Kind != KindString && s.Kind != KindBytes {
 				typName := "unknown"
@@ -15486,7 +15536,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if s.Kind == KindBytes {
 				return Datum{Kind: KindInt, Int: int64(len(s.BytesValue()))}, nil
@@ -15526,7 +15576,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if s.Kind == KindBytes {
 				return Datum{Kind: KindInt, Int: int64(8 * len(s.BytesValue()))}, nil
@@ -15547,7 +15597,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return NewStringDatum(strings.ToUpper(
 				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
@@ -15556,7 +15606,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return NewStringDatum(strings.ToLower(
 				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
@@ -15565,7 +15615,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return NewStringDatum(initCap(
 				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
@@ -15575,7 +15625,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			// PG: postgres/src/backend/utils/adt/oracle_compat.c:638-703
 			// (dobyteatrim / byteatrim) — bytea input trims by byte-set
@@ -15584,7 +15634,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				cutset := []byte(" ")
 				if len(x.Args) >= 2 {
 					c, err := evalExprSlot(x.Args[1], slot, ctx)
-					if err == nil && !c.IsNull() {
+					if err != nil {
+						return NullDatum, err
+					}
+					if !c.IsNull() {
 						cutset = c.BytesValue()
 					}
 				}
@@ -15593,7 +15646,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			cutset := " "
 			if len(x.Args) >= 2 {
 				c, err := evalExprSlot(x.Args[1], slot, ctx)
-				if err == nil && !c.IsNull() {
+				if err != nil {
+					return NullDatum, err
+				}
+				if !c.IsNull() {
 					cutset = c.StringValue()
 				}
 			}
@@ -15603,7 +15659,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			// PG: postgres/src/backend/utils/adt/oracle_compat.c:638-703
@@ -15612,7 +15668,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				cutset := []byte(" ")
 				if len(x.Args) >= 2 {
 					c, err := evalExprSlot(x.Args[1], slot, ctx)
-					if err == nil && !c.IsNull() {
+					if err != nil {
+						return NullDatum, err
+					}
+					if !c.IsNull() {
 						cutset = c.BytesValue()
 					}
 				}
@@ -15621,7 +15680,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			cutset := " "
 			if len(x.Args) >= 2 {
 				c, err := evalExprSlot(x.Args[1], slot, ctx)
-				if err == nil && !c.IsNull() {
+				if err != nil {
+					return NullDatum, err
+				}
+				if !c.IsNull() {
 					cutset = c.StringValue()
 				}
 			}
@@ -15631,7 +15693,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			// PG: postgres/src/backend/utils/adt/oracle_compat.c:638-703
 			// (dobyteatrim / byteartrim) — same byte-set semantics as btrim.
@@ -15639,7 +15701,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				cutset := []byte(" ")
 				if len(x.Args) >= 2 {
 					c, err := evalExprSlot(x.Args[1], slot, ctx)
-					if err == nil && !c.IsNull() {
+					if err != nil {
+						return NullDatum, err
+					}
+					if !c.IsNull() {
 						cutset = c.BytesValue()
 					}
 				}
@@ -15648,7 +15713,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			cutset := " "
 			if len(x.Args) >= 2 {
 				c, err := evalExprSlot(x.Args[1], slot, ctx)
-				if err == nil && !c.IsNull() {
+				if err != nil {
+					return NullDatum, err
+				}
+				if !c.IsNull() {
 					cutset = c.StringValue()
 				}
 			}
@@ -15664,7 +15732,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			formStr := "NFC"
 			if len(x.Args) >= 2 {
@@ -15693,7 +15761,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			formStr := "NFC"
 			if len(x.Args) >= 2 {
@@ -15724,7 +15792,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			assigned := true
 			for _, r := range s.StringValue() {
@@ -15750,12 +15818,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			n, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err != nil || err2 != nil || s.IsNull() || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(err, err2)
 			}
 			fill := " "
 			if len(x.Args) >= 3 {
 				f, ferr := evalExprSlot(x.Args[2], slot, ctx)
-				if ferr == nil && !f.IsNull() {
+				if ferr != nil {
+					return NullDatum, ferr
+				}
+				if !f.IsNull() {
 					fill = f.StringValue()
 				}
 			}
@@ -15766,12 +15837,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			n, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err != nil || err2 != nil || s.IsNull() || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(err, err2)
 			}
 			fill := " "
 			if len(x.Args) >= 3 {
 				f, ferr := evalExprSlot(x.Args[2], slot, ctx)
-				if ferr == nil && !f.IsNull() {
+				if ferr != nil {
+					return NullDatum, ferr
+				}
+				if !f.IsNull() {
 					fill = f.StringValue()
 				}
 			}
@@ -15784,7 +15858,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			f, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			t, e3 := evalExprSlot(x.Args[2], slot, ctx)
 			if e1 != nil || e2 != nil || e3 != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			return NewStringDatum(strings.ReplaceAll(s.StringValue(), f.StringValue(), t.StringValue())), nil
@@ -15796,7 +15870,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			f, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			t, e3 := evalExprSlot(x.Args[2], slot, ctx)
 			if e1 != nil || e2 != nil || e3 != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			return NewStringDatum(translateStr(s.StringValue(), f.StringValue(), t.StringValue())), nil
@@ -15807,7 +15881,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			sub, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || s.IsNull() || sub.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			idx := strings.Index(s.StringValue(), sub.StringValue())
 			if idx < 0 {
@@ -15825,7 +15899,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			d, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			n, e3 := evalExprSlot(x.Args[2], slot, ctx)
 			if e1 != nil || e2 != nil || e3 != nil || s.IsNull() || d.IsNull() || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			fldnum := int(n.Int)
@@ -15887,7 +15961,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// concat(VARIADIC arr) — single array arg with VARIADIC flag.
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			elems := parseTextArray(v.StringValue())
 			var buf strings.Builder
@@ -15899,7 +15973,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		var buf strings.Builder
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
-			if err != nil || v.IsNull() {
+			if err != nil {
+				return NullDatum, err
+			}
+			if v.IsNull() {
 				continue
 			}
 			v = regArgText(arg, v, ctx)
@@ -15912,7 +15989,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			sepArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || sepArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			sep := sepArg.StringValue()
 
@@ -15920,7 +15997,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if x.Variadic && len(x.Args) == 2 {
 				arrVal, verr := evalExprSlot(x.Args[1], slot, ctx)
 				if verr != nil || arrVal.IsNull() {
-					return NullDatum, nil
+					return NullDatum, verr
 				}
 				// Must be an array (string starting with '{').
 				sv := arrVal.StringValue()
@@ -15940,7 +16017,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			var parts []string
 			for _, arg := range x.Args[1:] {
 				v, verr := evalExprSlot(arg, slot, ctx)
-				if verr != nil || v.IsNull() {
+				if verr != nil {
+					return NullDatum, verr
+				}
+				if v.IsNull() {
 					continue
 				}
 				v = regArgText(arg, v, ctx)
@@ -15954,7 +16034,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			n, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || s.IsNull() || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			runes := []rune(s.StringValue())
@@ -15971,7 +16051,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			n, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || s.IsNull() || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			runes := []rune(s.StringValue())
@@ -15998,7 +16078,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			p, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || s.IsNull() || p.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			return NewBoolDatum(strings.HasPrefix(s.StringValue(), p.StringValue())), nil
 		}
@@ -16006,7 +16086,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			if s.Kind == KindBytes {
@@ -16029,7 +16109,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			runes := []rune(s.StringValue())
 			if len(runes) == 0 {
@@ -16041,7 +16121,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			n, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			// PG: postgres/src/backend/utils/adt/oracle_compat.c:1030-1047 (chr)
 			// — reject non-positive/zero codepoints with PG's exact SQLSTATEs.
@@ -16056,7 +16136,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "quote_literal":
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || s.IsNull() {
+			if err != nil {
+				return NullDatum, err
+			}
+			if s.IsNull() {
 				return NewStringDatum("NULL"), nil
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
@@ -16066,7 +16149,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			// PG's quote_ident only adds double quotes when the identifier
@@ -16102,7 +16185,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			pat, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			repl, e3 := evalExprSlot(x.Args[2], slot, ctx)
 			if e1 != nil || e2 != nil || e3 != nil || s.IsNull() || pat.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			flagsStr := ""
@@ -16392,7 +16475,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				n := v.Int
@@ -16426,7 +16509,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				return v, nil
@@ -16441,7 +16524,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				return v, nil
@@ -16456,7 +16539,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			// PG: round(±Infinity) = ±Infinity for both float8 and numeric
 			// (dround / numeric_round). The julian/epoch infinity results of
@@ -16472,7 +16555,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			scale := int64(0)
 			if len(x.Args) >= 2 {
 				sc, serr := evalExprSlot(x.Args[1], slot, ctx)
-				if serr == nil && !sc.IsNull() {
+				if serr != nil {
+					return NullDatum, serr
+				}
+				if !sc.IsNull() {
 					scale = sc.Int
 				}
 			}
@@ -16500,7 +16586,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				return v, nil
@@ -16529,7 +16615,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			scale := int64(0)
 			if len(x.Args) >= 2 {
 				sc, serr := evalExprSlot(x.Args[1], slot, ctx)
-				if serr == nil && !sc.IsNull() {
+				if serr != nil {
+					return NullDatum, serr
+				}
+				if !sc.IsNull() {
 					scale = sc.Int
 				}
 			}
@@ -16541,7 +16630,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				if v.Int > 0 {
@@ -16603,7 +16692,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			m := numericMant(v)
 			scale := int(v.Scale)
@@ -16625,7 +16714,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			f, ferr := strconv.ParseFloat(v.Format(), 64)
 			if ferr != nil {
@@ -16644,7 +16733,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			base, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			exp, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || base.IsNull() || exp.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			b, _ := strconv.ParseFloat(base.Format(), 64)
 			e, _ := strconv.ParseFloat(exp.Format(), 64)
@@ -16663,7 +16752,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			f, _ := strconv.ParseFloat(v.Format(), 64)
 			result := math.Exp(f)
@@ -16678,14 +16767,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			f, _ := strconv.ParseFloat(v.Format(), 64)
 			var result float64
 			if name == "ln" || len(x.Args) == 1 {
 				result = math.Log(f)
 			} else {
-				base, _ := evalExprSlot(x.Args[1], slot, ctx)
+				base, err := evalExprSlot(x.Args[1], slot, ctx)
+				if err != nil {
+					return NullDatum, err
+				}
 				b, _ := strconv.ParseFloat(base.Format(), 64)
 				result = math.Log(f) / math.Log(b)
 			}
@@ -16703,7 +16795,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			av, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			bv, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || av.IsNull() || bv.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			absA := int64ToAbsUint64(av.Int)
 			absB := int64ToAbsUint64(bv.Int)
@@ -16730,7 +16822,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			av, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			bv, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || av.IsNull() || bv.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			if av.Int == 0 || bv.Int == 0 {
 				return Datum{Kind: KindInt, Int: 0}, nil
@@ -16761,7 +16853,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			a, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			b, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || a.IsNull() || b.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			// M0146-0044: mod(numeric, numeric) (PG's numeric_mod — an
 			// integer argument is promoted, as the int variants lose to the
@@ -16789,7 +16881,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			loD, loErr := evalExprSlot(x.Args[0], slot, ctx)
 			hiD, hiErr := evalExprSlot(x.Args[1], slot, ctx)
 			if loErr != nil || hiErr != nil || loD.IsNull() || hiD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(loErr, hiErr)
 			}
 			// Both args are integer-kind → integer range.
 			if loD.Kind == KindInt && hiD.Kind == KindInt {
@@ -16891,7 +16983,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		seedD, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || seedD.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		seedF, ok := datumToFloat64(seedD)
 		if !ok {
@@ -16912,7 +17004,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			mD, mErr := evalExprSlot(x.Args[0], slot, ctx)
 			sD, sErr := evalExprSlot(x.Args[1], slot, ctx)
 			if mErr != nil || sErr != nil || mD.IsNull() || sD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(mErr, sErr)
 			}
 			if f, ok := datumToFloat64(mD); ok {
 				mean = f
@@ -16944,7 +17036,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			stateD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			valD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || valD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			var state [3]float64
 			if !stateD.IsNull() {
@@ -16989,7 +17081,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			yD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			xD, e3 := evalExprSlot(x.Args[2], slot, ctx)
 			if e1 != nil || e2 != nil || e3 != nil || yD.IsNull() || xD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			var state [6]float64
 			if !stateD.IsNull() {
@@ -17035,7 +17127,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s1D, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			s2D, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			parse3 := func(d Datum) ([3]float64, bool) {
 				var s [3]float64
@@ -17083,7 +17175,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s1D, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			s2D, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			parse6 := func(d Datum) ([6]float64, bool) {
 				var s [6]float64
@@ -17142,7 +17234,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			arrD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			elemD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			var elems []string
 			if !arrD.IsNull() {
@@ -17164,7 +17256,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			elemD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			arrD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			var elems []string
 			if !arrD.IsNull() {
@@ -17219,7 +17311,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			arrD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			elemD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			if arrD.IsNull() {
 				return NullDatum, nil
@@ -17244,7 +17336,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			arrD, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || arrD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			elems := parseTextArray(arrD.StringValue())
 			return NewStringDatum(fmt.Sprintf("[1:%d]", len(elems))), nil
@@ -17255,7 +17347,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			arrD, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || arrD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			_ = parseTextArray(arrD.StringValue())
 			return NewIntDatum(1), nil
@@ -17295,12 +17387,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || strD.IsNull() || patD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			flags := ""
 			if len(x.Args) >= 3 {
 				flagD, fe := evalExprSlot(x.Args[2], slot, ctx)
-				if fe == nil && !flagD.IsNull() {
+				if fe != nil {
+					return NullDatum, fe
+				}
+				if !flagD.IsNull() {
 					flags = flagD.StringValue()
 				}
 			}
@@ -17640,7 +17735,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			cleaned := strings.TrimSpace(strings.ReplaceAll(s.StringValue(), ",", ""))
 			m, sc, perr := parseNumeric(cleaned)
@@ -17660,7 +17755,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if x.ArgWidth == "int8" {
 				return NewStringDatum(fmt.Sprintf("%x", uint64(v.Int))), nil
@@ -17679,7 +17774,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if x.ArgWidth == "int8" {
 				return NewStringDatum(strconv.FormatUint(uint64(v.Int), 2)), nil
@@ -17698,7 +17793,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if x.ArgWidth == "int8" {
 				return NewStringDatum(strconv.FormatUint(uint64(v.Int), 8)), nil
@@ -17717,7 +17812,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			f, ferr := pgFloatFromDatum(v, 32)
 			if ferr != nil {
@@ -17734,7 +17829,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			f, ferr := pgFloatFromDatum(v, 64)
 			if ferr != nil {
@@ -17950,11 +18045,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		src, serr := evalExprSlot(x.Args[0], slot, ctx)
 		if serr != nil || src.IsNull() {
-			return NullDatum, nil
+			return NullDatum, serr
 		}
 		fmtArg, ferr := evalExprSlot(x.Args[1], slot, ctx)
 		if ferr != nil || fmtArg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, ferr
 		}
 		format := strings.ToLower(strings.TrimSpace(fmtArg.Format()))
 		// M0125-0021: all three decoders now come from bytea.go, shared with
@@ -18000,11 +18095,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		src, serr := evalExprSlot(x.Args[0], slot, ctx)
 		if serr != nil || src.IsNull() {
-			return NullDatum, nil
+			return NullDatum, serr
 		}
 		encArg, eerr := evalExprSlot(x.Args[1], slot, ctx)
 		if eerr != nil || encArg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, eerr
 		}
 		raw := src.BytesValue()
 		if src.Kind != KindBytes {
@@ -18034,11 +18129,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		src, serr := evalExprSlot(x.Args[0], slot, ctx)
 		if serr != nil || src.IsNull() {
-			return NullDatum, nil
+			return NullDatum, serr
 		}
 		encArg, eerr := evalExprSlot(x.Args[1], slot, ctx)
 		if eerr != nil || encArg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, eerr
 		}
 		destEnc := catalog.EncodingNameToID(encArg.StringValue())
 		if destEnc < 0 {
@@ -18309,13 +18404,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			oidArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || oidArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			typeOID := oidArg.Int
 			typmod := int64(-1)
 			if len(x.Args) >= 2 {
 				modArg, merr := evalExprSlot(x.Args[1], slot, ctx)
-				if merr == nil && !modArg.IsNull() {
+				if merr != nil {
+					return NullDatum, merr
+				}
+				if !modArg.IsNull() {
 					typmod = modArg.Int
 				}
 			}
@@ -18355,7 +18453,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			encArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || encArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return NewStringDatum(catalog.EncodingIDToName(int32(encArg.Int))), nil
 		}
@@ -18367,7 +18465,7 @@ case "pg_char_to_encoding":
 	if len(x.Args) >= 1 {
 		encArg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || encArg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		return Datum{Kind: KindInt, Int: int64(catalog.EncodingNameToID(encArg.StringValue()))}, nil
 	}
@@ -18375,7 +18473,7 @@ case "pg_char_to_encoding":
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return Datum{Kind: KindInt, Int: int64(len(v.Format()))}, nil
 		}
@@ -18547,7 +18645,10 @@ case "pg_char_to_encoding":
 		d := NewTimeOfDayDatum(clock)
 		if len(x.Args) > 0 {
 			prec, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && prec.Kind == KindInt {
+			if err != nil {
+				return NullDatum, err
+			}
+			if prec.Kind == KindInt {
 				d = roundTimeDatumToPrecision(d, prec.Int)
 			}
 		}

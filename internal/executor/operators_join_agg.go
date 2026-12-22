@@ -4812,7 +4812,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				row := make([]Datum, 0, nSortKeys+1+1+len(call.ExtraArgs))
 				// Evaluate sort keys first.
 				for _, sk := range call.OrderBy {
-					kv, _ := evalExprSlot(sk.Expr, slot, o.ctx)
+					kv, err := evalExprSlot(sk.Expr, slot, o.ctx)
+					if err != nil {
+						return err
+					}
 					row = append(row, o.retain(kv))
 				}
 				// Then arg values.
@@ -4820,16 +4823,18 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				// Arg2
 				if call.Arg2 != nil {
 					a2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err == nil {
-						row = append(row, o.retain(a2))
+					if a2err != nil {
+						return a2err
 					}
+					row = append(row, o.retain(a2))
 				}
 				// ExtraArgs
 				for _, ea := range call.ExtraArgs {
 					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr == nil {
-						row = append(row, o.retain(ev))
+					if everr != nil {
+						return everr
 					}
+					row = append(row, o.retain(ev))
 				}
 				st.distinctUserAggRows = append(st.distinctUserAggRows, row)
 				st.hasValue = true
@@ -4850,15 +4855,17 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				elems = append(elems, formatDatumDateStyle(arg, o.ctx))
 				if call.Arg2 != nil {
 					a2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err == nil {
-						elems = append(elems, formatDatumDateStyle(a2, o.ctx))
+					if a2err != nil {
+						return a2err
 					}
+					elems = append(elems, formatDatumDateStyle(a2, o.ctx))
 				}
 				for _, ea := range call.ExtraArgs {
 					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr == nil {
-						elems = append(elems, formatDatumDateStyle(ev, o.ctx))
+					if everr != nil {
+						return everr
 					}
+					elems = append(elems, formatDatumDateStyle(ev, o.ctx))
 				}
 				sfuncArgs = append(sfuncArgs, NewStringDatum(formatTextArray(elems)))
 			} else {
@@ -4866,16 +4873,18 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				// Evaluate optional second argument.
 				if call.Arg2 != nil {
 					arg2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err == nil {
-						sfuncArgs = append(sfuncArgs, arg2)
+					if a2err != nil {
+						return a2err
 					}
+					sfuncArgs = append(sfuncArgs, arg2)
 				}
 				// Evaluate any extra arguments beyond the second (3-arg+ user aggregates).
 				for _, ea := range call.ExtraArgs {
 					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr == nil {
-						sfuncArgs = append(sfuncArgs, ev)
+					if everr != nil {
+						return everr
 					}
+					sfuncArgs = append(sfuncArgs, ev)
 				}
 			}
 			if call.Distinct && call.Presorted {
