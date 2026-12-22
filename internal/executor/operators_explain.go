@@ -7202,6 +7202,9 @@ func isCanonicalISODate(v string) bool {
 // binding (a plain relation column) is qualified; computed outputs keep their
 // name. M0148-0001f.
 func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
+	if scan, ok := n.(*optimizer.ForeignScan); ok && scan.Operation != optimizer.ForeignSelect {
+		return nil // show_plan_tlist: a direct modification only passes RETURNING on
+	}
 	names := schemaColumnNames(n)
 	if reg == nil {
 		return names
@@ -8506,11 +8509,11 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		}
 		return fmt.Sprintf("%sIndex Only Scan%s using %s on %s", parallelPrefix, dir, explainIndexName(p.Index), schemaQualify(p.Table.QualifiedName()))
 	case *optimizer.Insert:
-		return "Insert on " + schemaQualify(p.Table.QualifiedName())
+		return foreignModifyLabel(p.Foreign, "Insert on "+schemaQualify(p.Table.QualifiedName()))
 	case *optimizer.Update:
-		return "Update on " + schemaQualify(p.Table.QualifiedName())
+		return foreignModifyLabel(p.Foreign, "Update on "+schemaQualify(p.Table.QualifiedName()))
 	case *optimizer.Delete:
-		return "Delete on " + schemaQualify(p.Table.QualifiedName())
+		return foreignModifyLabel(p.Foreign, "Delete on "+schemaQualify(p.Table.QualifiedName()))
 	case *optimizer.GenerateSeries:
 		// M0134-0001 P2 S2: verbose Function Scan label qualifies the
 		// schema (explain.c:4493-4495); builtin SRFs live in pg_catalog.
@@ -8797,11 +8800,11 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		}
 		return fmt.Sprintf("%sIndex Only Scan%s using %s on %s", parallelPrefix, dir, explainIndexName(p.Index), explainRelName(p.Table, verbose))
 	case *optimizer.Insert:
-		return fmt.Sprintf("Insert on %s", explainRelName(p.Table, verbose))
+		return foreignModifyLabel(p.Foreign, fmt.Sprintf("Insert on %s", explainRelName(p.Table, verbose)))
 	case *optimizer.Update:
-		return fmt.Sprintf("Update on %s", explainRelName(p.Table, verbose))
+		return foreignModifyLabel(p.Foreign, fmt.Sprintf("Update on %s", explainRelName(p.Table, verbose)))
 	case *optimizer.Delete:
-		return fmt.Sprintf("Delete on %s", explainRelName(p.Table, verbose))
+		return foreignModifyLabel(p.Foreign, fmt.Sprintf("Delete on %s", explainRelName(p.Table, verbose)))
 	case *optimizer.DDL:
 		return fmt.Sprintf("DDL %T", p.Stmt)
 	case *optimizer.Transaction:

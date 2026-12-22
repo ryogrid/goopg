@@ -1,0 +1,620 @@
+package optimizer
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// ForeignOp is the command a wrapper runs on a foreign table.
+type ForeignOp uint8
+
+const (
+	ForeignSelect ForeignOp = iota
+	ForeignInsert
+	ForeignUpdate
+	ForeignDelete
+)
+
+// FdwModifyPlanRoutine holds the planning callbacks for modifying foreign
+// tables. The object that implements it is the FdwPlanRoutine, and it also
+// implements executor.FdwModifyRoutine. A wrapper without it is read-only.
+type FdwModifyPlanRoutine interface {
+	// IsForeignRelUpdatable says which commands the table accepts.
+	IsForeignRelUpdatable(srv *catalog.ForeignServer, tbl *catalog.Table) (ins, upd, del bool, err error)
+	// PlanForeignModify plans modifying the target row by row and may keep its
+	// result in t.FdwPrivate, which must not change afterwards.
+	PlanForeignModify(env *FdwEnv, t *ForeignTarget) error
+	// PlanDirectModify tries to turn scan, the planned scan of t's table, and
+	// the command into one remote statement. It returns the scan that runs it
+	// and says what it read in FdwExprs and FdwPrivate, or nil if the command
+	// has to be done row by row.
+	PlanDirectModify(env *FdwEnv, t *ForeignTarget, scan *ForeignScan) (*ForeignPlan, error)
+}
+
+// ForeignTarget is the foreign table that an Insert, Update or Delete modifies:
+// the parts of ModifyTable and ResultRelInfo that belong to foreign tables.
+//
+// The source of an INSERT is as for a local table. The Child of an UPDATE or
+// DELETE is a subplan whose columns are the new values of SetColumns, the row's
+// ctid, then, from OldRow on, the row as it was, and last the columns of other
+// relations that RETURNING reads. RETURNING itself and the check of a view are in
+// the coordinates of the FROM list: the table's columns, its ctid, and what
+// follows from the other items.
+type ForeignTarget struct {
+	Op      ForeignOp
+	Table   *catalog.Table
+	Alias   string // the name EXPLAIN shows, if it is not the table's
+	Server  *catalog.ForeignServer
+	Routine FdwModifyPlanRoutine
+	RTIndex int
+
+	// SetColumns are the columns an UPDATE assigns, in table order, and Values
+	// what it assigns to them.
+	SetColumns []int
+	Values     []Expr
+	// UpdatedColumns also has the generated columns that depend on them
+	// (ExecGetAllUpdatedCols). For an INSERT it has every column.
+	UpdatedColumns []int
+	DoNothing      bool // ON CONFLICT DO NOTHING
+	// HasReturning and CheckOptions say what the row the wrapper returns is used
+	// for, Returned which of its columns: those of the table, then ctid.
+	HasReturning bool
+	CheckOptions bool
+	Returned     []bool
+
+	// PrivilegeCheckRole is as in SeqScan. View is the view the statement
+	// names instead of the table.
+	PrivilegeCheckRole    string
+	PrivilegeCheckRoleSet bool
+	View                  *catalog.Table
+	// ReadsView says that the statement reads columns of View.
+	ReadsView bool
+
+	OldRow int   // -1 without one
+	Extras []int // coordinates in the FROM list of the last columns of Child
+	Width  int   // of the FROM list
+
+	// Direct says that Child, a ForeignScan, does the work on the server.
+	Direct     bool
+	FdwPrivate any
+}
+
+// CtidColumn is the column of Child that has the ctid.
+func (t *ForeignTarget) CtidColumn() int { return len(t.SetColumns) }
+
+// HasRowTrigger reports a row-level trigger of tbl, enabled or not (trigdesc).
+func HasRowTrigger(tbl *catalog.Table, timing catalog.TriggerTiming, event string) bool {
+	return slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool {
+		return t.ForEachRow && t.Timing == timing && slices.ContainsFunc(t.Events, func(e string) bool { return strings.EqualFold(e, event) })
+	})
+}
+
+func (op ForeignOp) event() string {
+	return [...]string{"select", "insert", "update", "delete"}[op]
+}
+
+// newForeignTarget returns the description of the target of a data-modifying
+// statement, nil if it is not a foreign table (or only the row type of the
+// statement matters), and an error if it, or a child of it, is a foreign table
+// that cannot be modified (CheckValidResultRel).
+func newForeignTarget(cat catalog.Catalog, tbl *catalog.Table, only bool, op ForeignOp) (*ForeignTarget, error) {
+	refused := [...]string{"", ForeignInsertRefused, ForeignUpdateRefused, ForeignDeleteRefused}[op]
+	if tbl.ForeignServerName == "" || planStateOf(cat).schemaOnlyPlan() {
+		return nil, foreignTargetError(cat, tbl, only, refused)
+	}
+	srv, routine, err := foreignRoutine(cat, tbl)
+	if err != nil {
+		return nil, err
+	}
+	mod, ok := routine.(FdwModifyPlanRoutine)
+	if !ok {
+		return nil, &PlanError{Code: "0A000", Message: fmt.Sprintf(refused, tbl.Name)}
+	}
+	if im := inMemoryCat(cat); !only && im != nil &&
+		len(collectInheritanceDescendants(im, tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))) > 0 {
+		return nil, foreignTargetError(cat, tbl, only, refused)
+	}
+	if fdwSessionOf(cat) == nil {
+		return nil, ErrFdwSessionRequired
+	}
+	ins, upd, del, err := mod.IsForeignRelUpdatable(srv, tbl)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case op == ForeignInsert && !ins:
+		err = &PlanError{Code: "55000", Message: fmt.Sprintf("foreign table \"%s\" does not allow inserts", tbl.Name)}
+	case op == ForeignUpdate && !upd:
+		err = &PlanError{Code: "55000", Message: fmt.Sprintf("foreign table \"%s\" does not allow updates", tbl.Name)}
+	case op == ForeignDelete && !del:
+		err = &PlanError{Code: "55000", Message: fmt.Sprintf("foreign table \"%s\" does not allow deletes", tbl.Name)}
+	}
+	if err != nil {
+		return nil, err
+	}
+	planStateOf(cat).foreignLeaves = true
+	return &ForeignTarget{Op: op, Table: tbl, Server: srv, Routine: mod, RTIndex: 1, OldRow: -1}, nil
+}
+
+// NewForeignInsertTarget describes foreign table tbl for rows that come from
+// elsewhere than a plan (BeginForeignInsert): COPY and tuple routing. returned
+// says which columns are wanted back, those of the table and then ctid, and
+// doNothing is ON CONFLICT DO NOTHING.
+func NewForeignInsertTarget(cat catalog.Catalog, tbl *catalog.Table, returned []bool, doNothing bool) (*ForeignTarget, error) {
+	cat = withPlanState(cat)
+	t, err := newForeignTarget(cat, tbl, true, ForeignInsert)
+	if err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, errors.New("not a foreign table")
+	}
+	t.DoNothing = doNothing
+	t.Returned = returned
+	t.HasReturning = slices.Contains(returned, true)
+	t.setAllColumns()
+	return t, t.Routine.PlanForeignModify(newFdwEnv(cat), t)
+}
+
+func (t *ForeignTarget) setAllColumns() {
+	for i, c := range t.Table.Columns {
+		if !c.Dropped {
+			t.UpdatedColumns = append(t.UpdatedColumns, i)
+		}
+	}
+}
+
+// setViewChain records the views between the statement and the table.
+func (t *ForeignTarget) setViewChain(chain []*catalog.Table) {
+	if len(chain) == 0 {
+		return
+	}
+	t.View = chain[0]
+	if last := chain[len(chain)-1]; !(last.SecurityInvokerSet && last.SecurityInvoker) {
+		t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet = last.Owner, true
+	}
+}
+
+// setReturned notes what is read of the row the wrapper returns.
+func (t *ForeignTarget) setReturned(returning []Expr, check Expr) {
+	t.HasReturning = len(returning) > 0
+	t.CheckOptions = check != nil
+	t.Returned = make([]bool, len(t.Table.Columns)+1)
+	AddColumns(returning, t.Returned)
+	if check != nil {
+		AddColumns([]Expr{check}, t.Returned)
+	}
+	for i, c := range t.Table.Columns {
+		t.Returned[i] = t.Returned[i] && !c.Dropped
+	}
+}
+
+// addTargetCtid gives the binding of a foreign target the ctid as a column after
+// those of the table.
+func addTargetCtid(ctx *resolveContext) {
+	b := &ctx.bindings[0]
+	b.ctidColIdx = len(b.table.Columns)
+	ctx.schema = append(ctx.schema[:len(ctx.schema):len(ctx.schema)],
+		SchemaColumn{Name: "ctid", Type: catalog.Type{Name: "tid"}, SourceTableIdx: b.sourceIdx})
+}
+
+// foreignChange is an UPDATE or DELETE of a foreign table while its subplan is
+// being planned as the query stmt, whose first FROM item is the table.
+type foreignChange struct {
+	stmt      *parser.SelectStmt
+	target    *ForeignTarget
+	proxy     *catalog.Table // names the table's columns as the view does
+	alias     string         // the name the statement uses, and
+	scanAlias string         // the scan's, which is not that of a view
+	explicit  bool           // the statement gave the alias
+	viewQual  Expr
+	checkQual Expr
+	set       []parser.UpdateAssign
+	returning []parser.ResTarget
+
+	bound     bool
+	outExprs  []Expr // of RETURNING
+	outSchema Schema
+}
+
+// changeOf returns the change that s is the subplan of.
+func changeOf(cat catalog.Catalog, s *parser.SelectStmt) *foreignChange {
+	if st := planStateOf(cat); st != nil && st.change != nil && st.change.stmt == s {
+		return st.change
+	}
+	return nil
+}
+
+// foreignChangeInput is an UPDATE or DELETE statement on a foreign table.
+type foreignChangeInput struct {
+	pos       int
+	target    parser.RangeVar
+	from      []parser.RangeVar
+	where     parser.Expr
+	set       []parser.UpdateAssign
+	returning []parser.ResTarget
+	currentOf bool
+
+	chain     []*catalog.Table
+	proxy     *catalog.Table
+	viewQual  Expr
+	checkQual Expr
+}
+
+// planForeignChange plans the subplan of an UPDATE or DELETE. Its parts are put
+// into an ordinary query, so that joins and conditions are planned as for a
+// SELECT; what the query returns is replaced by foreignChange.targets.
+func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *foreignChange, error) {
+	if in.currentOf {
+		return nil, nil, &PlanError{Code: "0A000", Message: "WHERE CURRENT OF is not supported for this table type"}
+	}
+	t.setViewChain(in.chain)
+	ch := &foreignChange{target: t, proxy: in.proxy, alias: strings.ToLower(in.target.Alias), explicit: in.target.Alias != "",
+		viewQual: in.viewQual, checkQual: in.checkQual, set: in.set, returning: in.returning}
+	if ch.alias == "" {
+		ch.alias = strings.ToLower(t.Table.Name)
+		if t.View != nil {
+			ch.alias = strings.ToLower(t.View.Name)
+		}
+	}
+	ch.scanAlias = ch.alias
+	if t.View != nil {
+		ch.scanAlias = strings.ToLower(t.Table.Name)
+	}
+	t.Alias = ch.scanAlias
+	schema := t.Table.Schema
+	if schema == "" {
+		schema = "public"
+	}
+
+	s := parser.NewSelectStmt(in.pos)
+	rv := parser.NewRangeVar(in.target.Pos(), schema, t.Table.Name, ch.scanAlias)
+	rv.Only = true
+	s.From = append([]parser.RangeVar{rv}, in.from...)
+	for _, rv := range s.From {
+		s.FromExprs = append(s.FromExprs, parser.FromExpr{Base: rv})
+	}
+	s.Where = in.where
+	// These only tell the planner which columns are read.
+	s.Targets = []parser.ResTarget{{Expr: parser.NewColumnRef(in.pos, []string{ch.scanAlias, "ctid"})}}
+	if t.Op == ForeignUpdate {
+		s.Targets = append(s.Targets, parser.ResTarget{Expr: parser.NewStarExpr(in.pos, "", ch.scanAlias)})
+	}
+	for _, a := range in.set {
+		s.Targets = append(s.Targets, parser.ResTarget{Expr: a.Expr})
+	}
+	s.Targets = append(s.Targets, in.returning...)
+	ch.stmt = s
+
+	st := mustPlanState(cat)
+	saved := st.change
+	st.change = ch
+	defer func() { st.change = saved }()
+	node, err := planSelectWithSettings(s, cat, ps, scope)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !ch.bound || ch.outExprs == nil && len(in.returning) > 0 {
+		return nil, nil, &PlanError{Code: "XX000", Pos: in.pos, Message: "the statement on the foreign table could not be planned"}
+	}
+	return node, ch, nil
+}
+
+// bind is called with the FROM list: it gives the first item the names the
+// statement uses, and tells the scans what to fetch.
+func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
+	t := ch.target
+	n := len(t.Table.Columns)
+	if len(ctx.bindings) == 0 || ctx.bindings[0].table.OID != t.Table.OID || ctx.bindings[0].ctidColIdx != n || ctx.bindings[0].offset != 0 {
+		return errors.New("the target is not the first relation of the subplan")
+	}
+	b := &ctx.bindings[0]
+	if ch.proxy != nil {
+		b.table = ch.proxy
+		b.alias = ch.alias
+	}
+	b.blockOriginalName = ch.explicit
+	t.RTIndex = int(b.rtid)
+	t.Width = len(ctx.schema)
+	reads := ch.readsTarget()
+	t.ReadsView = reads
+	if t.Op == ForeignUpdate || HasRowTrigger(t.Table, catalog.TriggerBefore, "delete") || HasRowTrigger(t.Table, catalog.TriggerAfter, "delete") {
+		t.OldRow = len(ch.assigned()) + 1
+	}
+	for _, scan := range foreignLeavesOf(from) {
+		if scan.RTIndex != t.RTIndex {
+			// A row mark carries the whole row (ROW_MARK_COPY).
+			if scan.need == nil {
+				scan.need = &foreignNeed{all: true}
+			}
+			continue
+		}
+		scan.target = true
+		scan.RowMark = LockStrengthForUpdate
+		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
+		scan.SkipPrivilegeCheck = !reads && ch.viewQual == nil
+		if t.OldRow >= 0 {
+			scan.need = &foreignNeed{all: true}
+			continue
+		}
+		s := *ch.stmt
+		s.Targets = s.Targets[:1]
+		need := statementNeed(&s, ctx)
+		if ch.proxy != nil {
+			need.renameColumns(ch, t.Table.Columns)
+		}
+		scan.need = need
+	}
+	ch.bound = true
+	return nil
+}
+
+// assigned are the columns of the SET list, unresolved.
+func (ch *foreignChange) assigned() map[string]bool {
+	out := map[string]bool{}
+	for _, a := range ch.set {
+		if a.Column != "" && len(a.Columns) == 0 {
+			out[strings.ToLower(a.Column)] = true
+		}
+		for _, c := range a.Columns {
+			out[strings.ToLower(c)] = true
+		}
+	}
+	return out
+}
+
+// readsTarget reports whether the statement as written reads a column of the
+// target, which takes the SELECT privilege.
+func (ch *foreignChange) readsTarget() bool {
+	var refs foreignRefs
+	refs.collect(reflect.ValueOf(ch.stmt.Where), false)
+	for _, a := range ch.set {
+		refs.collect(reflect.ValueOf(a.Expr), false)
+		refs.collect(reflect.ValueOf(a.Subscript), false)
+	}
+	for _, r := range ch.returning {
+		refs.collect(reflect.ValueOf(r.Expr), false)
+	}
+	mine := func(q string) bool { return q == "" || q == ch.alias }
+	for q := range refs.whole {
+		if mine(q) {
+			return true
+		}
+	}
+	table := ch.target.Table
+	if ch.proxy != nil {
+		table = ch.proxy
+	}
+	for col, quals := range refs.cols {
+		if quals[ch.alias] {
+			return true
+		}
+		if quals[""] && (col == "ctid" || col == ch.alias || slices.ContainsFunc(table.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, col) })) {
+			return true
+		}
+	}
+	return false
+}
+
+// renameColumns makes the references to a view's columns also name those of its
+// table.
+func (n *foreignNeed) renameColumns(ch *foreignChange, table []catalog.Column) {
+	rename := func(refs *foreignRefs) {
+		written := refs.n
+		add := map[string]bool{}
+		for i, c := range ch.proxy.Columns {
+			by := refs.cols[strings.ToLower(c.Name)]
+			if c.Name != "" && (by[ch.alias] || by[""] || refs.whole[ch.alias] || refs.cols[ch.alias][""]) {
+				add[table[i].Name] = true
+			}
+		}
+		for c := range add {
+			refs.add(ch.scanAlias, c)
+		}
+		refs.n = written
+	}
+	rename(&n.refs)
+	for i := range n.conjuncts {
+		rename(&n.conjuncts[i].refs)
+	}
+}
+
+// misplaced is the error for a function that the statement cannot have in its
+// SET or RETURNING list.
+func (ch *foreignChange) misplaced(agg, window bool) error {
+	clause := strings.ToUpper(ch.target.Op.event())
+	for _, r := range ch.returning {
+		if agg && exprHasAggregate(r.Expr) {
+			clause = "RETURNING"
+		}
+	}
+	switch {
+	case agg:
+		return &PlanError{Code: "42803", Pos: ch.stmt.Pos(), Message: "aggregate functions are not allowed in " + clause}
+	case window:
+		return &PlanError{Code: "42P20", Pos: ch.stmt.Pos(), Message: "window functions are not allowed in " + clause}
+	}
+	return &PlanError{Code: "0A000", Pos: ch.stmt.Pos(), Message: "set-returning functions are not allowed in " + clause}
+}
+
+// targets resolves what the subplan returns, and the RETURNING list.
+func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope *rtableScope) ([]Expr, Schema, error) {
+	t := ch.target
+	table := t.Table
+	if ch.proxy != nil {
+		table = ch.proxy
+	}
+	pos := ch.stmt.Pos()
+	var exprs []Expr
+	var schema Schema
+	column := func(i int) {
+		c := ctx.schema[i]
+		exprs = append(exprs, &ColumnRef{pos: pos, Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
+		schema = append(schema, c)
+	}
+	set := make([]Expr, len(table.Columns))
+	for _, a := range ch.set {
+		assigned := make([]Expr, len(set))
+		if err := applyUpdateAssign(a, table, assigned, ctx, cat, scope); err != nil {
+			return nil, nil, err
+		}
+		for i, e := range assigned {
+			if e == nil {
+				continue
+			}
+			if set[i] != nil {
+				return nil, nil, &PlanError{Code: "42601", Pos: pos, Message: fmt.Sprintf("multiple assignments to same column \"%s\"", t.Table.Columns[i].Name)}
+			}
+			set[i] = e
+		}
+	}
+	for i, e := range set {
+		if e != nil {
+			t.SetColumns = append(t.SetColumns, i)
+			t.Values = append(t.Values, e)
+			exprs = append(exprs, e)
+			schema = append(schema, SchemaColumn{Name: t.Table.Columns[i].Name, Type: ExprType(e)})
+		}
+	}
+	n := len(table.Columns)
+	column(n)
+	if t.OldRow >= 0 {
+		t.OldRow = len(exprs)
+		for i := 0; i < n; i++ {
+			column(i)
+		}
+	}
+	if len(ch.returning) > 0 {
+		var err error
+		if ch.outExprs, ch.outSchema, err = resolveTargets(ch.returning, ctx); err != nil {
+			return nil, nil, err
+		}
+		read := make([]bool, len(ctx.schema))
+		AddColumns(ch.outExprs, read)
+		for i := n + 1; i < len(read); i++ {
+			if read[i] {
+				t.Extras = append(t.Extras, i)
+				column(i)
+			}
+		}
+	}
+	t.setReturned(ch.outExprs, ch.checkQual)
+	if t.Op == ForeignUpdate {
+		if err := t.setUpdatedColumns(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return exprs, schema, nil
+}
+
+// setUpdatedColumns is get_rel_all_updated_cols.
+func (t *ForeignTarget) setUpdatedColumns() error {
+	names := map[string]bool{}
+	for _, i := range t.SetColumns {
+		names[strings.ToLower(t.Table.Columns[i].Name)] = true
+	}
+	for i, c := range t.Table.Columns {
+		updated := slices.Contains(t.SetColumns, i)
+		if c.GeneratedExpr != "" && !updated {
+			stmts, err := parser.Parse("SELECT " + c.GeneratedExpr)
+			if err != nil {
+				return err
+			}
+			var refs foreignRefs
+			refs.collect(reflect.ValueOf(stmts[0].(*parser.SelectStmt).Targets), false)
+			updated = len(refs.whole) > 0
+			for col := range refs.cols {
+				updated = updated || names[col]
+			}
+		}
+		if updated {
+			t.UpdatedColumns = append(t.UpdatedColumns, i)
+		}
+	}
+	return nil
+}
+
+// planForeignTargets lets the wrappers plan the changes of foreign tables in the
+// statement, once its scans are planned.
+func planForeignTargets(root Node, cat catalog.Catalog) error {
+	var first error
+	forEachPlanNodeDeep(root, func(n Node) {
+		var t *ForeignTarget
+		var child *Node
+		switch x := n.(type) {
+		case *Insert:
+			t = x.Foreign
+		case *Update:
+			t, child = x.Foreign, &x.Child
+		case *Delete:
+			t, child = x.Foreign, &x.Child
+		}
+		if t == nil || first != nil {
+			return
+		}
+		env := newFdwEnv(cat)
+		if scan := t.directScan(child); scan != nil {
+			fp, err := t.Routine.PlanDirectModify(env, t, scan)
+			if err != nil {
+				first = err
+				return
+			}
+			if fp != nil {
+				direct := *scan
+				direct.Operation = t.Op
+				direct.FdwExprs, direct.FdwPrivate = fp.FdwExprs, fp.FdwPrivate
+				*child, t.Direct = &direct, true
+				return
+			}
+		}
+		first = t.Routine.PlanForeignModify(env, t)
+	})
+	return first
+}
+
+// directScan holds the conditions of make_modifytable, and of the wrapper that
+// nothing is left to do above the scan: it returns the scan if the command could
+// be done on the server alone.
+func (t *ForeignTarget) directScan(child *Node) *ForeignScan {
+	if child == nil || t.CheckOptions || HasRowTrigger(t.Table, catalog.TriggerBefore, t.Op.event()) || HasRowTrigger(t.Table, catalog.TriggerAfter, t.Op.event()) {
+		return nil
+	}
+	if t.Op == ForeignUpdate && slices.ContainsFunc(t.Table.Columns, func(c catalog.Column) bool { return c.GeneratedExpr != "" }) {
+		return nil
+	}
+	p, ok := (*child).(*Project)
+	if !ok {
+		return nil
+	}
+	n := p.Child
+	if f, ok := n.(*Filter); ok {
+		if b, ok := f.Predicate.(*BooleanConst); !ok || !b.Value {
+			return nil
+		}
+		n = f.Child
+	}
+	scan, ok := n.(*ForeignScan)
+	if !ok || !scan.target || !scan.Planned {
+		return nil
+	}
+	return scan
+}
+
+// hasForeignTarget reports whether n modifies a foreign table.
+func hasForeignTarget(n Node) bool {
+	switch x := n.(type) {
+	case *Insert:
+		return x.Foreign != nil
+	case *Update:
+		return x.Foreign != nil
+	case *Delete:
+		return x.Foreign != nil
+	}
+	return false
+}

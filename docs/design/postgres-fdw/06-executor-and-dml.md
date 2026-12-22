@@ -18,7 +18,31 @@ type FdwExecRoutine interface {
 type ForeignScanState interface { Next() (Row, storage.ItemPointer, error); ReScan() error; End() }
 ```
 
-The callbacks of P8 (modification, direct modification, TRUNCATE) and P11 (ANALYZE, IMPORT FOREIGN SCHEMA) are added together with the code that calls them; until then
+`internal/executor/foreign_modify.go` (and `internal/optimizer/foreignmodify.go` for the planner's side):
+
+```go
+type FdwModifyPlanRoutine interface {
+    IsForeignRelUpdatable(*catalog.ForeignServer, *catalog.Table) (ins, upd, del bool, err error)
+    PlanForeignModify(*FdwEnv, *ForeignTarget) error
+    PlanDirectModify(*FdwEnv, *ForeignTarget, *ForeignScan) (*ForeignPlan, error) // nil: not possible
+}
+type FdwModifyRoutine interface {
+    BeginForeignModify(*Context, *optimizer.ForeignTarget) (ForeignModifyState, error)
+    BeginDirectModify(*Context, *optimizer.ForeignScan, *optimizer.ForeignTarget) (ForeignDirectState, error)
+    ExplainForeignModify(*optimizer.ForeignTarget, *ForeignExplain) error
+    ExecForeignTruncate(ctx *Context, srv *catalog.ForeignServer, tbls []*catalog.Table, cascade, restartSeqs bool) error
+}
+type ForeignModifyState interface {
+    BatchSize() int
+    Insert([]Row) ([]Row, error); Update(Row, tid Datum) (Row, error); Delete(tid Datum) (Row, error)
+    End() error
+}
+```
+
+There is no separate `BeginForeignInsert`: `optimizer.NewForeignInsertTarget` makes the target that COPY uses, and tuple routing can use, and `BeginForeignModify` takes it.
+A row given back is the server's: the table's columns, then the ctid. `End` is not called after an error of the change itself.
+
+The callbacks of P11 (ANALYZE, IMPORT FOREIGN SCHEMA) are added together with the code that calls them; until then
 the statements raise what PostgreSQL raises for a wrapper without the callback. `End` returns nothing: it runs after errors too, when there is nobody to report to.
 
 The handler function's module symbol selects the routine (01 §5): plan-side and exec-side
@@ -53,8 +77,8 @@ A table-driven round-trip test covers every built-in type, arrays, enums, ranges
 
 ## 4. INSERT
 
-`insertOp` keeps its per-row pipeline (defaults, BEFORE triggers, stored generated columns, routing). The heap write and
-index maintenance are replaced by a call to the FDW for a direct foreign target or a routed foreign partition.
+`Insert`, `Update` and `Delete` have a field `Foreign *ForeignTarget` for a foreign target, and operators of their own for it (`foreignInsertOp`, `foreignChangeOp`), so that the local
+operators stay as they are. `foreignInsertOp` repeats the per-row steps before the write (defaults, BEFORE triggers, stored generated columns) and calls the FDW.
 
 - **Local NOT NULL, CHECK and partition-bound constraints are not enforced on a foreign target**, for INSERT and UPDATE alike: `ExecConstraints` and
   `ExecPartitionCheck` are in the non-FDW branch (`nodeModifyTable.c:922` versus `:1096`). They are planner hints only.
@@ -69,15 +93,14 @@ index maintenance are replaced by a call to the FDW for a direct foreign target 
 ## 5. UPDATE and DELETE
 
 For a foreign target `planUpdate`/`planDelete` plan an internal SELECT: new column values, the old row (always for UPDATE; for DELETE only with row DELETE triggers, `appendinfo.c:960` — RETURNING does not cause it), and `ctid`; FROM/USING items and WHERE are taken over; the target is locked `FOR UPDATE`.
-The result is wrapped in `ForeignModify`. Join search, pushdown and parameterised paths therefore apply without extra code.
+The result is the child of the `Update` or `Delete`; `ForeignTarget` says where in its rows the values, the ctid and the old row are. Join search, pushdown and parameterised paths therefore apply without extra code.
 
 This cannot be a parser-AST SELECT: view expansion inside `planUpdate` yields resolved `optimizer.Expr` quals and a proxy table, and some SET forms
-(array subscripts) have no target-list equivalent. The planner gets an internal entry point `planPrebuiltSelect(bindings, extraQuals, targets, locks)` that
-starts after name resolution; targets come from the existing `applyUpdateAssign`. Privileges are those of the original statement: the internal SELECT must not add a
+(array subscripts) have no target-list equivalent. So the SELECT is only a skeleton with the FROM items and WHERE, and `planState.change` (`foreignChange`) makes
+`planSelectWithSettings` bind the target under the view's column names, add the view's quals, and take its target list from `applyUpdateAssign`. Privileges are those of the original statement: the internal SELECT must not add a
 SELECT requirement on the target beyond what PostgreSQL asks for (columns read in WHERE, SET or RETURNING).
 
-`ForeignModify` is added wherever `*Update`/`*Delete` are switched on (`dispatch.go:3949`, `plpgsql_runtime.go:3853`, `parallel.go:468`, `planner.go:3406`/`:3653`, `copy.go:202`,
-`subplan_lower.go:176`, `walk_export.go:338`, `createplanroot.go:481`, `pulledsublink.go:467`, `appendrel_pushdown.go:72`); the guard test of 05 §2 covers these too.
+There is no new node type, so the places that switch on `*Update`/`*Delete` need nothing. (An earlier version of this design had a node `ForeignModify`.)
 
 The remote statement is `UPDATE t SET c = $2 WHERE ctid = $1` / `DELETE FROM t WHERE ctid = $1`, one per row.
 Sent columns are the assigned ones plus dependent generated columns as `DEFAULT`; with a BEFORE ROW UPDATE trigger, all columns.

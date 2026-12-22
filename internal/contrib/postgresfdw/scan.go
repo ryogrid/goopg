@@ -114,16 +114,9 @@ func (s *scanState) readParams() error {
 	if err != nil {
 		return err
 	}
-	params := make([]*string, len(vals))
-	for i, d := range vals {
-		if d.IsNull() {
-			continue
-		}
-		text, err := executor.ForeignOutput(s.ctx, s.priv.paramTypes[i], d)
-		if err != nil {
-			return err
-		}
-		params[i] = &text
+	params, err := paramTexts(s.ctx, s.priv.paramTypes, vals)
+	if err != nil {
+		return err
 	}
 	same := slices.EqualFunc(params, s.params, func(a, b *string) bool {
 		return a == b || a != nil && b != nil && *a == *b
@@ -136,6 +129,22 @@ func (s *scanState) readParams() error {
 		return s.restart(fmt.Sprintf("CLOSE c%d", s.cursor.number))
 	}
 	return s.rewind()
+}
+
+// paramTexts writes parameter values as text.
+func paramTexts(ctx *executor.Context, types []catalog.Type, vals []executor.Datum) ([]*string, error) {
+	params := make([]*string, len(vals))
+	for i, d := range vals {
+		if d.IsNull() {
+			continue
+		}
+		text, err := executor.ForeignOutput(ctx, types[i], d)
+		if err != nil {
+			return nil, err
+		}
+		params[i] = &text
+	}
+	return params, nil
 }
 
 // ReScan is postgresReScanForeignScan. With parameters the work is left to the

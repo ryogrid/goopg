@@ -7,6 +7,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -74,27 +75,75 @@ func foreignExplainProperties(scan *optimizer.ForeignScan, verbose bool) []expla
 	return es.props
 }
 
+// foreignModifyLabel completes the first line of an INSERT, UPDATE or DELETE.
+func foreignModifyLabel(t *optimizer.ForeignTarget, label string) string {
+	if t == nil || t.Alias == "" || strings.EqualFold(t.Alias, t.Table.Name) {
+		return label
+	}
+	return label + " " + sqlkeywords.QuoteIdentifier(t.Alias)
+}
+
+// foreignTargetOf is the target of a data-modifying node, if it is foreign.
+func foreignTargetOf(n optimizer.Node) *optimizer.ForeignTarget {
+	switch p := n.(type) {
+	case *optimizer.Insert:
+		return p.Foreign
+	case *optimizer.Update:
+		return p.Foreign
+	case *optimizer.Delete:
+		return p.Foreign
+	}
+	return nil
+}
+
+// foreignModifyProperties is the part of show_modifytable_info for wrappers.
+func foreignModifyProperties(t *optimizer.ForeignTarget, verbose bool) []explainProperty {
+	r, ok := t.Routine.(FdwModifyRoutine)
+	if !ok || t.Direct {
+		return nil
+	}
+	es := &ForeignExplain{Verbose: verbose}
+	if err := r.ExplainForeignModify(t, es); err != nil {
+		es.Text("Error", err.Error())
+	}
+	return es.props
+}
+
 // foreignScanLabel is the first line of a foreign scan.
 func foreignScanLabel(p *optimizer.ForeignScan, verbose bool, nm *explainNames) string {
 	rel := explainRelName(p.Table, verbose)
 	if verbose {
 		rel = schemaQualify(rel)
 	}
+	node := foreignScanName(p) + " on "
 	if dname := nm.disambiguatedName(p); dname != "" {
-		return "Foreign Scan on " + scanTargetRef(rel, dname)
+		return node + scanTargetRef(rel, dname)
 	}
 	if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
-		return "Foreign Scan on " + rel + " " + p.Alias
+		return node + rel + " " + p.Alias
 	}
-	return "Foreign Scan on " + rel
+	return node + rel
+}
+
+// foreignScanName is the node's name in EXPLAIN.
+func foreignScanName(p *optimizer.ForeignScan) string {
+	switch p.Operation {
+	case optimizer.ForeignUpdate:
+		return "Foreign Update"
+	case optimizer.ForeignDelete:
+		return "Foreign Delete"
+	}
+	return "Foreign Scan"
 }
 
 func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]Row) {
-	scan, ok := n.(*optimizer.ForeignScan)
-	if !ok {
-		return
+	var props []explainProperty
+	if scan, ok := n.(*optimizer.ForeignScan); ok {
+		props = foreignExplainProperties(scan, verbose)
+	} else if t := foreignTargetOf(n); t != nil {
+		props = foreignModifyProperties(t, verbose)
 	}
-	for _, p := range foreignExplainProperties(scan, verbose) {
+	for _, p := range props {
 		v, isText := p.value.(string)
 		if !isText {
 			v = strconv.FormatInt(p.value.(int64), 10)
@@ -108,10 +157,16 @@ func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]
 func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any) {
 	scan, ok := n.(*optimizer.ForeignScan)
 	if !ok {
+		if t := foreignTargetOf(n); t != nil {
+			for _, p := range foreignModifyProperties(t, verbose) {
+				obj[p.label] = p.value
+			}
+		}
 		return
 	}
 	obj["Node Type"] = "Foreign Scan"
-	obj["Operation"] = "Select"
+	obj["Operation"] = map[optimizer.ForeignOp]string{optimizer.ForeignSelect: "Select",
+		optimizer.ForeignUpdate: "Update", optimizer.ForeignDelete: "Delete"}[scan.Operation]
 	obj["Relation Name"] = scan.Table.Name
 	if verbose {
 		obj["Schema"], _, _ = strings.Cut(schemaQualify(scan.Table.QualifiedName()), ".")
@@ -166,6 +221,8 @@ type foreignScanOp struct {
 	ctx   *Context
 	state ForeignScanState
 	ncols int
+	// target is what a scan with an Operation changes.
+	target *optimizer.ForeignTarget
 	// vanished is set for an inheritance child dropped before it was locked.
 	vanished bool
 }
@@ -192,7 +249,7 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 	if !ok {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("foreign-data wrapper of \"%s\" cannot scan", tbl.Name)}
 	}
-	if !dmlPrivilegePermittedAs(ctx, tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
+	if !o.plan.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
 		return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for foreign table %s", tbl.Name)}
 	}
 	o.ctx = ctx
@@ -208,7 +265,22 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 			}
 		}
 	}
-	state, err := routine.BeginForeignScan(ctx, o.plan)
+	if o.plan.Operation == optimizer.ForeignSelect {
+		state, err := routine.BeginForeignScan(ctx, o.plan)
+		if err != nil {
+			return err
+		}
+		o.state = state
+		return nil
+	}
+	if o.target == nil {
+		return &ExecError{Code: "XX000", Message: "foreign scan changes a table outside of an UPDATE or DELETE"}
+	}
+	modify, err := foreignModifyRoutine(o.target)
+	if err != nil {
+		return err
+	}
+	state, err := modify.BeginDirectModify(ctx, o.plan, o.target)
 	if err != nil {
 		return err
 	}

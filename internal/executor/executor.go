@@ -402,6 +402,9 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
+		if p.Foreign != nil {
+			return maybeInstrument(p, newForeignInsertOp(p, child), scope), nil
+		}
 		if p.OnConflict != nil {
 			return maybeInstrument(p, newUpsertOp(p, child), scope), nil
 		}
@@ -463,12 +466,18 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 	case *optimizer.WorkTableScan:
 		return maybeInstrument(p, newWorkTableScanOp(p), scope), nil
 	case *optimizer.Update:
+		if p.Foreign != nil {
+			return buildForeignChange(p, scope)
+		}
 		op, err := newUpdateOp(p)
 		if err != nil {
 			return nil, err
 		}
 		return maybeInstrument(p, op, scope), nil
 	case *optimizer.Delete:
+		if p.Foreign != nil {
+			return buildForeignChange(p, scope)
+		}
 		op, err := newDeleteOp(p)
 		if err != nil {
 			return nil, err
@@ -1066,6 +1075,9 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		return tree.add(OpNode{Kind: OpSort, childA: noChild, childB: noChild, state: &sortOpState{op: sortLegacy, schema: p.Output()}}), nil
 
 	case *optimizer.Update:
+		if p.Foreign != nil {
+			return tree.addForeignChange(p)
+		}
 		op, err := newUpdateOp(p)
 		if err != nil {
 			return noChild, err
@@ -1073,6 +1085,9 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		return tree.add(OpNode{Kind: OpUpdate, childA: noChild, childB: noChild, state: &updateOpState{op: op}}), nil
 
 	case *optimizer.Delete:
+		if p.Foreign != nil {
+			return tree.addForeignChange(p)
+		}
 		op, err := newDeleteOp(p)
 		if err != nil {
 			return noChild, err
@@ -1085,6 +1100,9 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 			return noChild, err
 		}
 		childOp := &opNodeOperator{tree: tree, idx: childIdx, schema: p.Source.Output()}
+		if p.Foreign != nil {
+			return tree.add(OpNode{Kind: OpAdapter, childA: noChild, childB: noChild, state: &opAdapterState{op: newForeignInsertOp(p, childOp)}}), nil
+		}
 		if p.OnConflict != nil {
 			// upsertOp has complex conflict-resolution logic; keep on adapter.
 			uop := newUpsertOp(p, childOp)

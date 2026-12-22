@@ -306,6 +306,8 @@ type CopyFromExecutor struct {
 	// binary input.
 	lineLen int
 	bulk    *bulkInsertState
+
+	foreign *foreignCopy // the target is a foreign table
 }
 
 // copyMaxBufferedTuples and copyMaxBufferedBytes are copyfrom.c's
@@ -377,9 +379,6 @@ func resolveCopyFromEncoding(opts []parser.CopyOption, getSetting func(string) (
 }
 
 func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor, error) {
-	if err := refuseForeignTarget(ctx, optimizer.ForeignInsertRefused, plan.Table); err != nil {
-		return nil, err
-	}
 	format := copyToFormatFromOptions(plan.Options)
 	cols := plan.Table.Columns
 
@@ -457,7 +456,13 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		}
 	}
 
+	foreign, err := beginForeignCopy(ctx, plan)
+	if err != nil {
+		return nil, err
+	}
+
 	return &CopyFromExecutor{
+		foreign:          foreign,
 		ctx:              ctx,
 		plan:             plan,
 		cols:             cols,
@@ -610,7 +615,12 @@ func (c *CopyFromExecutor) endStatement() error {
 		}
 	}
 	if c.hasStmtTriggers {
-		return fireStatementTriggers(c.ctx, c.plan.Table, "after", "insert")
+		if err := fireStatementTriggers(c.ctx, c.plan.Table, "after", "insert"); err != nil {
+			return err
+		}
+	}
+	if c.foreign != nil {
+		return c.foreign.state.End()
 	}
 	return nil
 }
@@ -747,6 +757,9 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	// (ExecComputeStoredGenerated in CopyFrom). COPY never computed them, so
 	// a GENERATED ALWAYS ... STORED column was stored NULL (M0146-0055).
 	_ = computeGeneratedColumns(c.cols, row)
+	if c.foreign != nil {
+		return c.storeForeignRow(row)
+	}
 
 	if c.needsConstraints {
 
@@ -908,6 +921,9 @@ func (c *CopyFromExecutor) bulkState() (storage.RelFileNode, *bulkInsertState) {
 func (c *CopyFromExecutor) flushBatch() error {
 	if len(c.batch) == 0 {
 		return nil
+	}
+	if c.foreign != nil {
+		return c.flushForeign()
 	}
 	batch := c.batch
 	c.batch, c.batchBytes = nil, 0

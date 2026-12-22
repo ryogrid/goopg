@@ -20,7 +20,7 @@ Bare `ANALYZE`/`VACUUM` and autovacuum skip foreign tables; they are analysed wh
 
 ## 3. TRUNCATE
 
-`postgresExecForeignTruncate` (:3005): foreign relations are grouped by server and sent as one statement each, after local ones; `truncatable` is honoured; `RESTART IDENTITY`, `CASCADE` passed on.
+`postgresExecForeignTruncate` (:3005): foreign relations are grouped by server and sent as one statement each. PostgreSQL does that after truncating the local ones; goopg does it before, because an error could not always bring back a truncated local table; `truncatable` is honoured; `RESTART IDENTITY`, `CASCADE` passed on.
 
 ## 4. COPY
 

@@ -29,20 +29,25 @@ func foreignLeafOf(leaf Node) (*ForeignScan, []Expr) {
 	}
 }
 
+func newFdwEnv(cat catalog.Catalog) *FdwEnv {
+	env := &FdwEnv{Cat: cat, Session: fdwSessionOf(cat)}
+	if st := planStateOf(cat); st != nil {
+		env.Settings = st.settings
+		if st.fdwMemo == nil {
+			st.fdwMemo = map[any]any{}
+		}
+		env.Memo = st.fdwMemo
+	}
+	return env
+}
+
 func newFdwRelContext(cat catalog.Catalog, rel *RelOptInfo, scan *ForeignScan, quals []Expr) *FdwRelContext {
 	c := &FdwRelContext{
-		Env:      &FdwEnv{Cat: cat, Session: fdwSessionOf(cat)},
+		Env:      newFdwEnv(cat),
 		Rel:      rel,
 		Scan:     scan,
 		Restrict: quals,
 		Needed:   scan.need.columns(scan, quals),
-	}
-	if st := planStateOf(cat); st != nil {
-		c.Env.Settings = st.settings
-		if st.fdwMemo == nil {
-			st.fdwMemo = map[any]any{}
-		}
-		c.Env.Memo = st.fdwMemo
 	}
 	c.Pages, c.Tuples = foreignRelStats(scan.Table)
 	return c
@@ -213,7 +218,10 @@ func planForeignLeaves(root Node, cat catalog.Catalog) error {
 			stampPlanCost(f, rel.CheapestTotal)
 		}
 	})
-	return st.fdwErr
+	if st.fdwErr != nil {
+		return st.fdwErr
+	}
+	return planForeignTargets(root, cat)
 }
 
 // foreignNeed is what one query reads from the relations of its FROM list, as
@@ -392,7 +400,7 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 // columns applies the need to a scan whose restrictions are quals.
 func (n *foreignNeed) columns(scan *ForeignScan, quals []Expr) []bool {
 	out := make([]bool, len(scan.schema))
-	if n == nil || n.all || scan.renamed || scan.RowMark != 0 {
+	if n == nil || n.all || scan.renamed || scan.RowMark != 0 && !scan.target {
 		for i := range out {
 			out[i] = true
 		}
@@ -471,6 +479,20 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
 		return
 	}
+	leaves := foreignLeavesOf(from)
+	if len(leaves) == 0 {
+		return
+	}
+	need := statementNeed(s, ctx)
+	for _, l := range leaves {
+		if l.need == nil {
+			l.need = need
+		}
+	}
+}
+
+// foreignLeavesOf returns the foreign scans of a FROM list.
+func foreignLeavesOf(from Node) []*ForeignScan {
 	var leaves []*ForeignScan
 	seen := map[Node]bool{}
 	var walk func(Node)
@@ -492,9 +514,10 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		}
 	}
 	walk(from)
-	if len(leaves) == 0 {
-		return
-	}
+	return leaves
+}
+
+func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 	need := &foreignNeed{}
 	need.addStatement(s)
 	for _, r := range ctx.pulledDerived {
@@ -503,11 +526,7 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		need.addStatement(&body)
 	}
 	need.resolvePulled(ctx.pulledDerived)
-	for _, l := range leaves {
-		if l.need == nil {
-			l.need = need
-		}
-	}
+	return need
 }
 
 // lockRank orders lock strengths as LockClauseStrength does.

@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -99,8 +98,43 @@ func (in *ForeignInput) Value(i int, text []byte) (Datum, error) {
 		}
 	}
 
-	d := NewStringDatum(string(text))
-	if col.Type.IsArray && (text[0] == '[' || bytes.HasPrefix(text, []byte("{{"))) {
+	return in.store(i, NewStringDatum(string(text)))
+}
+
+// Datum converts a value that is to be assigned to column i, as Value does with
+// text. It needs an input made by newForeignRowInput.
+func (in *ForeignInput) Datum(i int, d Datum) (Datum, error) {
+	if d.IsNull() {
+		return in.Value(i, nil)
+	}
+	switch in.kinds[i] {
+	case foreignInputText:
+		if d.Kind == KindString {
+			return d, nil
+		}
+	case foreignInputBool:
+		if d.Kind == KindBool {
+			return d, nil
+		}
+	case foreignInputInt8:
+		if d.Kind == KindInt {
+			return d, nil
+		}
+	}
+	return in.store(i, d)
+}
+
+// newForeignRowInput is NewForeignInput for values of the session, whose dates
+// are in the session's style.
+func newForeignRowInput(ctx *Context, cols []catalog.Column) *ForeignInput {
+	in := NewForeignInput(ctx, cols)
+	in.ctx = ctx
+	return in
+}
+
+func (in *ForeignInput) store(i int, d Datum) (Datum, error) {
+	col := &in.cols[i]
+	if text := d.StringValue(); d.Kind == KindString && col.Type.IsArray && (strings.HasPrefix(text, "[") || strings.HasPrefix(text, "{{")) {
 		// The tuple format has no place for more dimensions or other bounds.
 		return evalCast(d, col.Type.Name+"[]", 0, in.ctx)
 	}
