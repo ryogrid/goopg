@@ -1536,6 +1536,7 @@ func decodePGIndexOIDVector(data []byte, off int) ([]uint32, int, bool) {
 type PGStatisticRow struct {
 	StaRelid    uint32    // starelid — owning relation OID
 	StaAttNum   int16     // staattnum — column number (1-based)
+	StaInherit  bool      // stainherit — statistics of the inheritance tree
 	StaNullFrac float32   // stanullfrac
 	StaWidth    int32     // stawidth (avg column width in bytes)
 	StaDistinct float32   // stadistinct (<0 → fraction; >0 → count)
@@ -1562,6 +1563,7 @@ const pgStatisticPhysicalFixed = 72
 const (
 	pgStatOffStaRelid    = 0
 	pgStatOffStaAttNum   = 4
+	pgStatOffStaInherit  = 6
 	pgStatOffStaNullFrac = 8 // after bool + 1 pad → aligned to 4
 	pgStatOffStaWidth    = 12
 	pgStatOffStaDistinct = 16
@@ -1584,6 +1586,7 @@ func DecodePGStatisticPhysicalRow(data []byte, bitmap []byte) (PGStatisticRow, e
 	r.StaRelid = binary.LittleEndian.Uint32(data[pgStatOffStaRelid : pgStatOffStaRelid+4])
 	r.StaAttNum = int16(binary.LittleEndian.Uint16(data[pgStatOffStaAttNum : pgStatOffStaAttNum+2]))
 	// float4 stored as IEEE-754 little-endian
+	r.StaInherit = data[pgStatOffStaInherit] != 0
 	r.StaNullFrac = math.Float32frombits(binary.LittleEndian.Uint32(data[pgStatOffStaNullFrac : pgStatOffStaNullFrac+4]))
 	r.StaWidth = int32(binary.LittleEndian.Uint32(data[pgStatOffStaWidth : pgStatOffStaWidth+4]))
 	r.StaDistinct = math.Float32frombits(binary.LittleEndian.Uint32(data[pgStatOffStaDistinct : pgStatOffStaDistinct+4]))

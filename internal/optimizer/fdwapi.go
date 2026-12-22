@@ -213,15 +213,23 @@ func AddColumns(exprs []Expr, columns []bool) {
 	}
 }
 
-// NeededWidth is the width of the needed columns.
+// NeededWidth is the width of the needed columns (set_rel_width).
 func (c *FdwRelContext) NeededWidth() int {
-	var cols Schema
+	width := 0
 	for i, n := range c.Needed {
-		if n {
-			cols = append(cols, c.Scan.schema[i])
+		if !n {
+			continue
 		}
+		w := 0
+		if st := c.Scan.Table.Stats; st != nil && i < len(st.Columns) {
+			w = int(st.Columns[i].AvgWidth + 0.5) // get_attavgwidth
+		}
+		if w <= 0 {
+			w = typeWidth(c.Scan.schema[i].Type)
+		}
+		width += w
 	}
-	return tupleWidth(cols)
+	return max(width, 1)
 }
 
 // foreignRelStats is what get_relation_info leaves in rel->pages and

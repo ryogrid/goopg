@@ -2301,6 +2301,10 @@ type TableStats struct {
 	Pages    int           `json:"pages,omitempty"`
 	AvgWidth float64       `json:"avg_width,omitempty"`
 	Columns  []ColumnStats `json:"columns,omitempty"`
+	// InhColumns are the statistics of the inheritance tree below the relation
+	// (pg_statistic.stainherit). ANALYZE takes them only of a tree with a
+	// foreign member; nothing but pg_stats reads them.
+	InhColumns []ColumnStats `json:"-"`
 	// Analyzed records that a VACUUM or ANALYZE cycle has run on this
 	// relation, i.e. that RowCount/Pages are MEASURED values (possibly a
 	// measured zero) rather than simply absent.

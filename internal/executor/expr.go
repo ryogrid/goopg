@@ -58,6 +58,8 @@ type ExecError struct {
 	Context       string // optional CONTEXT (WHERE) message for wire protocol. M0097-0022.
 	Pos           int
 	ConditionName string // set for RAISE condition_name; used for exception matching. M0097-0003.
+	InternalQuery string // internalerrquery: the statement the server made itself, and
+	InternalPos   int    // the position of the error in it, 0-based; 0 = unset
 }
 
 func (e *ExecError) Error() string {

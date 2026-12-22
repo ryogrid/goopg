@@ -5188,6 +5188,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 	type statKey struct {
 		relid  uint32
 		attnum int16
+		inh    bool
 	}
 	statMap := make(map[statKey]catalog.PGStatisticRow)
 
@@ -5213,7 +5214,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 				continue
 			}
 			if row.StaRelid >= catalog.FirstUserOID && row.StaAttNum > 0 {
-				statMap[statKey{relid: row.StaRelid, attnum: row.StaAttNum}] = row
+				statMap[statKey{relid: row.StaRelid, attnum: row.StaAttNum, inh: row.StaInherit}] = row
 			}
 		}
 	}
@@ -5281,6 +5282,8 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		sort.Slice(rows, func(i, j int) bool { return rows[i].StaAttNum < rows[j].StaAttNum })
 
 		colStats := make([]catalog.ColumnStats, len(tbl.Columns))
+		var inhStats []catalog.ColumnStats
+		own := false
 		for _, sr := range rows {
 			idx := int(sr.StaAttNum) - 1
 			if idx < 0 || idx >= len(colStats) {
@@ -5319,7 +5322,17 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if len(sr.HistBounds) > 0 {
 				cs.Histogram = append([]string(nil), sr.HistBounds...)
 			}
-			colStats[idx] = cs
+			if sr.StaInherit {
+				if inhStats == nil {
+					inhStats = make([]catalog.ColumnStats, len(tbl.Columns))
+				}
+				inhStats[idx] = cs
+				continue
+			}
+			colStats[idx], own = cs, true
+		}
+		if !own {
+			colStats = nil // only the size, or the statistics of the tree
 		}
 		// Analyzed is true regardless of whether a sidecar size row exists:
 		// the presence of pg_statistic rows proves an ANALYZE ran. A heap
@@ -5328,7 +5341,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		// (ledger row pq-P6). Without Analyzed the planner's relation-size
 		// fallback would read an analyzed-then-restarted relation as "never
 		// analyzed" and apply upstream's 10-page floor to it. M0125-0003.
-		stats := &catalog.TableStats{Columns: colStats, Analyzed: true}
+		stats := &catalog.TableStats{Columns: colStats, InhColumns: inhStats, Analyzed: true}
 		if sz, ok := sizeMap[relid]; ok {
 			if sz.rowCount < 0 {
 				// pg_class's reltuples=-1 sentinel persisted by TRUNCATE

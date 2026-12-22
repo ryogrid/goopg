@@ -3901,7 +3901,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		}
 		if s.IfNotExists {
 			o.ctx.Notices = append(o.ctx.Notices,
-				fmt.Sprintf("relation %q already exists, skipping", s.Name.String()))
+				fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name))
 			return nil
 		}
 		// TEMP TABLE shadows the permanent table: save the permanent table for
@@ -3935,7 +3935,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				}
 			}()
 		} else {
-			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation %q already exists", s.Name.String())}
+			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 		}
 	}
 afterExistsCheck:
@@ -8345,7 +8345,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	}
 	if !s.OrReplace {
 		if existing, ok := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok && existing.View == nil {
-			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation %q already exists", s.Name.String())}
+			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 		}
 	}
 	// Compute the column count + names. Use planSchema (which expands
@@ -9853,7 +9853,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 		if s.IfNotExists {
 			return nil
 		}
-		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation %q already exists", idxName.String())}
+		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", idxName.Name)}
 	}
 	if s.OpClassWithOptions != "" {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
@@ -23757,10 +23757,10 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// errors (e.g. division by zero) from constant folding in the query.
 	if _, exists := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
 		if s.IfNotExists {
-			o.ctx.AddNotice(fmt.Sprintf("relation %q already exists, skipping", s.Name.String()))
+			o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name))
 			return nil
 		}
-		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation %q already exists", s.Name.String())}
+		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 	}
 	// Plan the SELECT query to determine output columns. Uses the same
 	// search-path/dbOid-aware o.planCatalog() every planner.Plan call in this

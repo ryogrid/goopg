@@ -8,6 +8,7 @@ package autovacuum
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -289,6 +290,9 @@ func (l *Launcher) runAnalyze(log *slog.Logger, tbl *catalog.Table,
 		log.Error("autovacuum: analyze failed", "table", key, "error", err)
 		return
 	}
+	if tbl.Stats != nil {
+		ts.InhColumns = tbl.Stats.InhColumns
+	}
 	tbl.Stats = ts
 	l.lastAnalyze[key] = now
 	executor.ResetAnalyzeTriggers(tbl.OID)
@@ -478,7 +482,8 @@ func (l *Launcher) loadTables() []*catalog.Table {
 	base := l.Cat
 	for {
 		if c, ok := base.(*catalog.InMemory); ok {
-			return c.AllTables()
+			// The rows of a foreign table are elsewhere.
+			return slices.DeleteFunc(c.AllTables(), func(t *catalog.Table) bool { return t.ForeignServerName != "" })
 		}
 		if u, ok := base.(unwrapper); ok {
 			base = u.Unwrap()
