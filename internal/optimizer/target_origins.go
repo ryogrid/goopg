@@ -27,6 +27,11 @@ type colOrigin struct {
 	name string
 	tbl  uint32
 	col  int16
+	// domArray is the column's type when it is a domain's array type (a
+	// `d[]` column), which RowDescription sends as itself: printtup
+	// replaces only a domain by its base, and a domain's array type is an
+	// array type. 0 otherwise. M0149-0001h1a41.
+	domArray uint32
 }
 
 // fromItemScope is the column list one FROM item exposes under its alias.
@@ -163,7 +168,11 @@ func fromItemOrigins(rv parser.RangeVar, cat catalog.Catalog, ctes map[string][]
 		if c.Dropped {
 			continue
 		}
-		cols = append(cols, colOrigin{name: c.Name, tbl: tbl.OID, col: int16(c.Ordinal + 1)})
+		o := colOrigin{name: c.Name, tbl: tbl.OID, col: int16(c.Ordinal + 1)}
+		if typ, elem := columnDomainTypeOID(cat, tbl, c); elem != 0 {
+			o.domArray = typ
+		}
+		cols = append(cols, o)
 	}
 	return fromItemScope{alias: alias, cols: renameOrigins(cols, rv.Columns), known: true}
 }
@@ -250,6 +259,12 @@ func stampTargetOrigins(s *parser.SelectStmt, node Node, cat catalog.Catalog) {
 			continue
 		}
 		schema[i].OrigTable, schema[i].OrigCol = origins[k].tbl, origins[k].col
+		// The output keeps the base array type for the executor; the wire
+		// reports the domain's array type only while the column is still
+		// that array (a USING-merged column may have been coerced).
+		if origins[k].domArray != 0 && schema[i].Type.IsArray {
+			schema[i].DomainArrayOID = origins[k].domArray
+		}
 		k++
 	}
 }
@@ -304,10 +319,10 @@ func joinOrigins(left, right fromItemScope, j parser.JoinExpr) fromItemScope {
 		o := colOrigin{name: l.name}
 		switch j.Type {
 		case parser.JoinRight:
-			o.tbl, o.col = r.tbl, r.col
+			o.tbl, o.col, o.domArray = r.tbl, r.col, r.domArray
 		case parser.JoinFull:
 		default:
-			o.tbl, o.col = l.tbl, l.col
+			o.tbl, o.col, o.domArray = l.tbl, l.col, l.domArray
 		}
 		out = append(out, o)
 	}

@@ -57,6 +57,10 @@ type SchemaColumn struct {
 	// M0149-0001h1a40.
 	OrigTable uint32
 	OrigCol   int16
+	// DomainArrayOID is the type a plain reference to a `d[]` column of a
+	// domain d is sent as in RowDescription: the domain's array type. Type
+	// stays the base array. Set with OrigTable. M0149-0001h1a41.
+	DomainArrayOID uint32
 }
 
 // Expr is implemented by every planner expression. The planner

@@ -1,6 +1,6 @@
 # Result types and labels that differ from PG 18.3 (M0149-0001h1a41)
 
-Status: in progress (2026-12-23), slices 1–4
+Status: in progress (2026-12-23), slices 1–5
 
 The task lists result types (RowDescription type OIDs, `pg_typeof`) and
 column labels where goopg differs from PG. Re-probed on 2026-12-23 against
@@ -91,15 +91,49 @@ rowsecurity, name, aggregates and strings are unchanged.
 - Found nearby: `select c[1] from it group by c` fails with "unsupported
   expression" (M0150-0127).
 
+## Slice 5 (landed)
+
+- Subscript and slice result types:
+  - `exprType` returned a subscript's or slice's stamped `ReturnType`
+    string. That string carries neither typmod args nor the array flag, so:
+    - `f[1]` of a `varchar(3)[]` column typed as plain varchar;
+    - the slice `f[1:1]` typed as the element `varchar`.
+  - Both are now typed from the container, as PG's SubscriptingRef is
+    (refrestype is the element for a fetch and the container for a slice;
+    reftypmod is the container's typmod). Results:
+    - `f[1]` is varchar(3), as are the vd2[] elements;
+    - `f[1:1]` is varchar(3)[].
+- RowDescription of a domain-array column:
+  - printtup replaces only a domain by its base. A `d[]` column's type is
+    the domain's array type, a real array type, so PG sends `wd2[]`; goopg
+    sent `integer[]`.
+  - The planner keeps the base array as the column type. The override rides
+    on `SchemaColumn.DomainArrayOID`, which `stampTargetOrigins` sets from
+    the column's origin (`colOrigin.domArray`, filled by
+    `columnDomainTypeOID`).
+  - It therefore follows the origin through derived tables, CTEs and join
+    columns, including USING-merged ones.
+  - The four RowDescription builders apply it with `setDomainArrayWireType`
+    (OID, typlen -1, typmod -1).
+- Verification:
+  - `\gdesc` probes match PG for the cases above.
+  - `TestDomainArrayWireTypeAndSubscriptTypes`; both halves mutation-checked.
+  - Regress A/B over 19 cases (arrays, domain, plpgsql, polymorphism,
+    json/jsonb, rowtypes, views and others): no line moved. psql's text
+    output does not show RowDescription types.
+
 ## Still open on the task
 
 - `select wt from wt` is `record`; PG gives the rowtype. The RowExpr now
   carries RowTypeOID (M0149-0001h1a36), but the wire type does not use it
   yet.
 - Domain columns:
-  - A `wdom[]` column's wire type is `integer[]`; PG gives `wdom[]`, an
-    array over a domain being a real array type. printtup sends the base
-    type only for a scalar domain.
+  - The wire type of a domain-array expression that is not a plain column
+    reference (`c[1:1]`, `coalesce(c, c)`) is still the base array; PG
+    gives the domain array. Only origin-bearing columns carry
+    DomainArrayOID.
+  - A view column over a `d[]` column is sent as the base array, and its
+    pg\_typeof prints the base. View columns carry no DeclaredTypeName.
   - `pg_typeof` of a view column over a domain column prints the base
     type. A view's columns are derived, so they carry no
     `DeclaredTypeName`.

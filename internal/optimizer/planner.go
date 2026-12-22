@@ -18782,7 +18782,13 @@ func exprType(e Expr) catalog.Type {
 		// known-typed builtins; everything else stays unknown.
 		// If ReturnType was populated at plan time (e.g. for user-defined
 		// functions), use it directly so psql receives the correct OID.
-		if x.ReturnType != "" {
+		// A subscript or slice is typed from its container instead: the
+		// ReturnType string carries neither the typmod nor the array flag,
+		// so `f[1]` of a varchar(3)[] lost the (3) and the slice `f[1:1]`
+		// typed as its element (SubscriptingRef: refrestype is the element
+		// for a fetch and the container for a slice, reftypmod the
+		// container's typmod). M0149-0001h1a41.
+		if x.ReturnType != "" && x.Name != "array_subscript" && x.Name != "array_slice" {
 			return catalog.Type{Name: x.ReturnType}
 		}
 		// A pg_catalog-qualified call names the same builtin (the executor
@@ -19109,6 +19115,15 @@ func exprType(e Expr) catalog.Type {
 				}
 			}
 			return catalog.Type{Name: "text[]"}
+		case "array_slice":
+			if len(x.Args) > 0 {
+				if t := exprType(x.Args[0]); t.Name != "" && t.Name != "unknown" {
+					return t
+				}
+			}
+			if x.ReturnType != "" {
+				return catalog.Type{Name: x.ReturnType}
+			}
 		case "array_subscript":
 			// Return element type: check array_construct args, subquery schema, or array type name.
 			if len(x.Args) > 0 {
@@ -19156,6 +19171,9 @@ func exprType(e Expr) catalog.Type {
 				if arrT.Name == "" || arrT.Name == "unknown" {
 					return catalog.Type{Name: "unknown"}
 				}
+			}
+			if x.ReturnType != "" {
+				return catalog.Type{Name: x.ReturnType}
 			}
 			return catalog.Type{Name: "text"}
 		case "timezone":

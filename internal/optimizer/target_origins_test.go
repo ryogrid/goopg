@@ -71,3 +71,62 @@ func TestTargetListOrigins(t *testing.T) {
 		}
 	}
 }
+
+// TestDomainArrayWireTypeAndSubscriptTypes pins the result types of array
+// columns that printtup reports differently from their base:
+//   - a plain reference to a `d[]` column of a domain d is sent as the
+//     domain's array type (only a domain is replaced by its base), carried on
+//     SchemaColumn.DomainArrayOID through derived tables and joins;
+//   - one element of a varchar(3)[] keeps the (3), and a slice keeps the
+//     array type (SubscriptingRef's reftypmod / refrestype).
+//
+// Each expectation is PG 18.3's \gdesc. M0149-0001h1a41.
+func TestDomainArrayWireTypeAndSubscriptTypes(t *testing.T) {
+	c := catalog.NewInMemory()
+	d, err := c.RegisterDomain("wd", catalog.Type{Name: "int4"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateTable(parser.ObjectName{Name: "dt"}, []catalog.Column{
+		{Name: "a", Type: catalog.Type{Name: "int4"}, Ordinal: 0, DeclaredTypeName: "wd"},
+		{Name: "c", Type: catalog.Type{Name: "int4", IsArray: true}, Ordinal: 1, DeclaredTypeName: "wd"},
+		{Name: "f", Type: catalog.Type{Name: "varchar", Args: []int64{3}, IsArray: true}, Ordinal: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	plan := func(sql string) Schema {
+		stmts, err := parser.Parse(sql)
+		if err != nil {
+			t.Fatalf("parse %q: %v", sql, err)
+		}
+		node, err := Plan(stmts[0], c)
+		if err != nil {
+			t.Fatalf("plan %q: %v", sql, err)
+		}
+		return node.Output()
+	}
+	for _, tc := range []struct {
+		sql  string
+		want []uint32
+	}{
+		{"select a, c, f from dt", []uint32{0, d.ArrayOID, 0}},
+		{"select s.c from (select c from dt) s", []uint32{d.ArrayOID}},
+		{"select x.c, y.c from dt x join dt y using (a)", []uint32{d.ArrayOID, d.ArrayOID}},
+		{"select c[1] from dt", []uint32{0}},
+	} {
+		var got []uint32
+		for _, sc := range plan(tc.sql) {
+			got = append(got, sc.DomainArrayOID)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("%s: DomainArrayOID %v, want %v", tc.sql, got, tc.want)
+		}
+	}
+	out := plan("select f[1], f[1:1] from dt")
+	if ty := out[0].Type; ty.Name != "varchar" || ty.IsArray || fmt.Sprint(ty.Args) != "[3]" {
+		t.Errorf("f[1]: type %+v, want varchar(3)", ty)
+	}
+	if ty := out[1].Type; ty.Name != "varchar" || !ty.IsArray || fmt.Sprint(ty.Args) != "[3]" {
+		t.Errorf("f[1:1]: type %+v, want varchar(3)[]", ty)
+	}
+}
