@@ -93,6 +93,28 @@ func ResolveIndexPredicate(predicate parser.Expr, tbl *catalog.Table) (Expr, err
 	return resolveExpr(predicate, ctx)
 }
 
+// ResolveExprOver resolves an expression of a DDL statement over the given
+// tables, a condition when construct names a clause.
+func ResolveExprOver(e parser.Expr, cat catalog.Catalog, construct string, tables []*catalog.Table, aliases []string) (Expr, error) {
+	var bindings []rangeBinding
+	var schema Schema
+	for i, t := range tables {
+		alias := aliases[i]
+		if alias == "" {
+			alias = t.Name
+		}
+		bindings = append(bindings, rangeBinding{table: t, alias: alias, offset: len(schema), sourceIdx: int16(i + 1)})
+		schema = append(schema, tableSchemaWithSource(t, int16(i+1))...)
+	}
+	ctx := newResolveContext(bindings, schema, DefaultPlannerSettings())
+	ctx.cat = withPlanState(cat)
+	r, err := resolveExpr(e, ctx)
+	if err == nil && construct != "" {
+		err = requireBoolean(r, construct)
+	}
+	return r, err
+}
+
 // Plan is the public planning entry: dispatch to the per-statement
 // planner, then run the PARAM_EXEC lowering pass (D4.1,
 // subplan_lower.go) exactly once over the finished tree — after every
@@ -974,15 +996,18 @@ func wrapSetOpSortLimit(s *parser.SelectStmt, node Node, cat catalog.Catalog, ps
 						Message: fmt.Sprintf("ORDER BY position %d is not in select list", ic.Value),
 					}
 				}
-				keys = append(keys, SortKey{
-					Expr:       &ColumnRef{pos: sb.Expr.Pos(), Index: idx, Name: out[idx].Name, Type: out[idx].Type},
-					Desc:       sb.Desc,
-					NullsFirst: sortByNullsFirst(sb),
-				})
+				ref := &ColumnRef{pos: sb.Expr.Pos(), Index: idx, Name: out[idx].Name, Type: out[idx].Type}
+				if err := checkSortUsing(cat, sb, ref); err != nil {
+					return nil, err
+				}
+				keys = append(keys, SortKey{Expr: ref, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
 				continue
 			}
 			e, err := resolveExpr(sb.Expr, ctx)
 			if err != nil {
+				return nil, err
+			}
+			if err := checkSortUsing(ctx.cat, sb, e); err != nil {
 				return nil, err
 			}
 			keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
@@ -1980,6 +2005,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			if err != nil {
 				return nil, err
 			}
+			if err = requireBoolean(pred, "WHERE"); err != nil {
+				return nil, err
+			}
 			// R44/K83 step A: see the sibling call in the single-relation
 			// arm above.
 			if pred, err = foldQualConstants(pred); err != nil {
@@ -2579,6 +2607,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 					return nil, err
 				}
 			}
+			if err := checkSortUsing(sortCtx.cat, sb, e); err != nil {
+				return nil, err
+			}
 			keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
 		}
 		// M0141-S2a-fix1-sweep-a: derive the ORDERED rel's narrow cost-input
@@ -2667,6 +2698,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 					if err != nil {
 						return nil, err
 					}
+				}
+				if err := checkSortUsing(ctx.cat, sb, e); err != nil {
+					return nil, err
 				}
 				keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
 			}
@@ -3074,6 +3108,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 					// Key not resolvable in Distinct output — skip outer sort.
 					outerKeys = nil
 					break
+				}
+				if err := checkSortUsing(outerCtx.cat, sb, e); err != nil {
+					return nil, err
 				}
 				outerKeys = append(outerKeys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
 			}
@@ -6299,6 +6336,9 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 					return nil, err
 				}
 			}
+			if err := checkSortUsing(sortCtx.cat, sb, e); err != nil {
+				return nil, err
+			}
 			keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
 		}
 		node = &Sort{pos: s.Pos(), Child: node, Keys: keys}
@@ -6993,7 +7033,7 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 		for i, a := range x.Args {
 			args[i] = replaceExprNode(a, target, repl)
 		}
-		return &FuncCall{pos: x.Pos(), Name: x.Name, Args: args, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, SQLName: x.SQLName}
+		return &FuncCall{pos: x.Pos(), Name: x.Name, Args: args, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, Op: x.Op, SQLName: x.SQLName}
 	case *BinaryOp:
 		return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: replaceExprNode(x.Left, target, repl), Right: replaceExprNode(x.Right, target, repl), ResultType: x.ResultType}
 	case *UnaryOp:
@@ -7531,6 +7571,9 @@ func exprOutputName(e parser.Expr) string {
 	case *parser.ColumnRef:
 		return x.Column
 	case *parser.FuncCall:
+		if x.Operator != nil {
+			return "?column?"
+		}
 		return strings.ToLower(x.Name.Name)
 	case *parser.ArraySubqueryExpr:
 		_ = x
@@ -8964,6 +9007,9 @@ func deriveSubqueryTargetName(e parser.Expr) string {
 	case *parser.ColumnRef:
 		return x.Column
 	case *parser.FuncCall:
+		if x.Operator != nil {
+			return ""
+		}
 		return strings.ToLower(x.Name.Name)
 	}
 	return ""
@@ -8995,6 +9041,9 @@ func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx *resol
 		onCtx.parent = planParentOf(cat)
 		onPred, onErr := resolveExpr(join.On, &onCtx)
 		if onErr != nil {
+			return nil, onErr
+		}
+		if onErr = requireBoolean(onPred, "JOIN/ON"); onErr != nil {
 			return nil, onErr
 		}
 		// M0145-0017 step 1: census sublinks sitting in an explicit join's ON
@@ -9605,6 +9654,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 		for _, ob := range g.calls[0].Over.OrderBy {
 			r, err := resolveExprForWindowInput(ob.Expr, currentCtx, agg)
 			if err != nil {
+				return nil, nil, nil, err
+			}
+			if err := checkSortUsing(currentCtx.cat, ob, r); err != nil {
 				return nil, nil, nil, err
 			}
 			order = append(order, SortKey{Expr: r, Desc: ob.Desc, NullsFirst: sortByNullsFirst(ob)})
@@ -10883,6 +10935,9 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
+		if err = requireBoolean(having, "HAVING"); err != nil {
+			return nil, nil, nil, nil, err
+		}
 	}
 	return aggNode, outputCtx, surface, having, nil
 }
@@ -11303,6 +11358,9 @@ func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, erro
 		if err != nil {
 			return nil, err
 		}
+		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+			return e, err
+		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		} else if ok {
@@ -11341,6 +11399,9 @@ func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, erro
 		op, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
 			return nil, err
+		}
+		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, op); ok || err != nil {
+			return e, err
 		}
 		if x.Op == parser.OpBitNot && isBitStringType(exprType(op)) {
 			return &FuncCall{pos: x.Pos(), Name: "bitnot", Args: []Expr{op}, ReturnType: "bit", Operator: "~"}, nil
@@ -11424,6 +11485,9 @@ func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, erro
 				varExp = true
 				break
 			}
+		}
+		if x.Operator != nil {
+			return resolveNamedOperator(agg.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		if err := coerceCommonTypeArgs(fc); err != nil {
@@ -11541,6 +11605,9 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if e, ok, err := resolveOverloadedOperator(win.input.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+			return e, err
+		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		} else if ok {
@@ -11580,6 +11647,9 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if e, ok, err := resolveOverloadedOperator(win.input.cat, x.Pos(), x.Op, op); ok || err != nil {
+			return e, err
+		}
 		if x.Op == parser.OpBitNot && isBitStringType(exprType(op)) {
 			return &FuncCall{pos: x.Pos(), Name: "bitnot", Args: []Expr{op}, ReturnType: "bit", Operator: "~"}, nil
 		}
@@ -11613,6 +11683,11 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
+			if x.Operand == nil {
+				if err := requireBoolean(when, "CASE/WHEN"); err != nil {
+					return nil, err
+				}
+			}
 			then, err := resolveExprAfterWindow(w.Then, win)
 			if err != nil {
 				return nil, err
@@ -11643,6 +11718,9 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 				return nil, err
 			}
 			args = append(args, pa)
+		}
+		if x.Operator != nil {
+			return resolveNamedOperator(win.input.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
 		if err := coerceCommonTypeArgs(fc); err != nil {
@@ -12507,6 +12585,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			if serr != nil {
 				return AggregateCall{}, serr
 			}
+			if err := checkSortUsing(inputCtx.cat, sb, e); err != nil {
+				return AggregateCall{}, err
+			}
 			withinGroupKeys = append(withinGroupKeys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
 		}
 		// Validate: collation mismatch between direct arg and WITHIN GROUP ORDER BY key.
@@ -12775,6 +12856,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 					if serr != nil {
 						return AggregateCall{}, serr
 					}
+					if err := checkSortUsing(inputCtx.cat, sb, e); err != nil {
+						return AggregateCall{}, err
+					}
 					orderByKeys = append(orderByKeys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
 				}
 				// Resolve extra args beyond the second (e.g. aggfns(a,b,c) has c as ExtraArgs[0]).
@@ -12811,6 +12895,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		e, serr := resolveExpr(sb.Expr, inputCtx)
 		if serr != nil {
 			return AggregateCall{}, serr
+		}
+		if err := checkSortUsing(inputCtx.cat, sb, e); err != nil {
+			return AggregateCall{}, err
 		}
 		orderByKeys = append(orderByKeys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
 	}
@@ -12898,6 +12985,9 @@ func parserExprKey(e parser.Expr) string {
 		k := strings.Builder{}
 		k.WriteString("f:")
 		k.WriteString(strings.ToLower(x.Name.String()))
+		if x.Operator != nil {
+			fmt.Fprintf(&k, "%s %s", x.Operator, x.Operator.Quantifier)
+		}
 		k.WriteString("|")
 		if x.Star {
 			k.WriteString("*")
@@ -13679,6 +13769,9 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 	if s.Where != nil {
 		wherePred, err = resolveExpr(s.Where, ctx)
 		if err != nil {
+			return nil, SchemaColumn{}, false, err
+		}
+		if err = requireBoolean(wherePred, "WHERE"); err != nil {
 			return nil, SchemaColumn{}, false, err
 		}
 		walkExprTree(wherePred, func(e Expr) {
@@ -14580,6 +14673,9 @@ func wrapMinMaxOrderByDistinct(s *parser.SelectStmt, rewritten Node, cat catalog
 			}
 			e, err := resolveExpr(substituted, orderCtx)
 			if err != nil {
+				return nil, false
+			}
+			if err := checkSortUsing(orderCtx.cat, sb, e); err != nil {
 				return nil, false
 			}
 			keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
@@ -16261,7 +16357,7 @@ func parserExprStructEqual(a, b parser.Expr) bool {
 		if !strings.EqualFold(av.Name.Schema, bv.Name.Schema) || !strings.EqualFold(av.Name.Name, bv.Name.Name) {
 			return false
 		}
-		if av.Star != bv.Star || av.Distinct != bv.Distinct {
+		if av.Star != bv.Star || av.Distinct != bv.Distinct || (av.Operator == nil) != (bv.Operator == nil) || av.Operator != nil && *av.Operator != *bv.Operator {
 			return false
 		}
 		if len(av.Args) != len(bv.Args) {
@@ -16546,6 +16642,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err != nil {
 				return nil, err
 			}
+			if err = requireBoolean(pred, "WHERE"); err != nil {
+				return nil, err
+			}
 		}
 		set := make([]Expr, len(tbl.Columns))
 		for _, a := range s.Set {
@@ -16606,6 +16705,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		} else {
 			pred, err := resolveExpr(s.Where, ctx)
 			if err != nil {
+				return nil, err
+			}
+			if err = requireBoolean(pred, "WHERE"); err != nil {
 				return nil, err
 			}
 			node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: andExpr(s.Where.Pos(), viewQual, pred)}
@@ -16746,6 +16848,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err != nil {
 				return nil, err
 			}
+			if err = requireBoolean(pred, "WHERE"); err != nil {
+				return nil, err
+			}
 		}
 		// The target scan has NO filter; the executor does the nested-loop
 		// cross-product and applies UsingPred against the combined row.
@@ -16799,6 +16904,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		} else {
 			pred, err := resolveExpr(s.Where, ctx)
 			if err != nil {
+				return nil, err
+			}
+			if err = requireBoolean(pred, "WHERE"); err != nil {
 				return nil, err
 			}
 			node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: andExpr(s.Where.Pos(), viewQual, pred)}
@@ -16884,6 +16992,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 
 	onExpr, err := resolveExpr(s.On, mergedCtx)
 	if err != nil {
+		return nil, err
+	}
+	if err = requireBoolean(onExpr, "JOIN/ON"); err != nil {
 		return nil, err
 	}
 
@@ -19862,6 +19973,11 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if x.Operand == nil {
+			if err := requireBoolean(when, "CASE/WHEN"); err != nil {
+				return nil, err
+			}
+		}
 		if out.Operand != nil {
 			when = typedTimestampLiteral(when, timestampLiteralType(out.Operand))
 		}
@@ -19900,6 +20016,11 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 		when, err := resolveExprAfterAggregate(w.When, agg)
 		if err != nil {
 			return nil, err
+		}
+		if x.Operand == nil {
+			if err := requireBoolean(when, "CASE/WHEN"); err != nil {
+				return nil, err
+			}
 		}
 		then, err := resolveExprAfterAggregate(w.Then, agg)
 		if err != nil {
@@ -20023,6 +20144,9 @@ func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, l, r); ok || err != nil {
+			return e, err
+		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		} else if ok {
@@ -20096,6 +20220,9 @@ func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		op, err := resolveExpr(x.Operand, ctx)
 		if err != nil {
 			return nil, err
+		}
+		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, op); ok || err != nil {
+			return e, err
 		}
 		if x.Op == parser.OpBitNot && isBitStringType(exprType(op)) {
 			return &FuncCall{pos: x.Pos(), Name: "bitnot", Args: []Expr{op}, ReturnType: "bit", Operator: "~"}, nil
@@ -20270,6 +20397,9 @@ func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 					}
 				}
 			}
+		}
+		if x.Operator != nil {
+			return resolveNamedOperator(ctx.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp, ReturnType: returnType}
 		bitStringFuncOverload(fc)
@@ -21121,7 +21251,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		for i, a := range x.Args {
 			args[i] = remapColumnRefsToSchema(a, oldSchema, newIndex)
 		}
-		return &FuncCall{pos: x.Pos(), Name: x.Name, Args: args, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, SQLName: x.SQLName}
+		return &FuncCall{pos: x.Pos(), Name: x.Name, Args: args, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, Op: x.Op, SQLName: x.SQLName}
 	case *InExpr:
 		list := make([]Expr, len(x.List))
 		for i, item := range x.List {
@@ -21358,7 +21488,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		for i, a := range x.Args {
 			args[i] = shiftColumnRefsBy(a, delta)
 		}
-		return &FuncCall{pos: x.Pos(), Name: x.Name, Args: args, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, SQLName: x.SQLName}
+		return &FuncCall{pos: x.Pos(), Name: x.Name, Args: args, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, Op: x.Op, SQLName: x.SQLName}
 	case *InExpr:
 		// Mirror walkColumnRefs' InExpr handling so this rewriter stays in
 		// sync with the side-classifier (classifyConjunctSide). A literal-list

@@ -1561,6 +1561,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if err != nil {
 			return catalog.Type{}, err
 		}
+		if userOperatorNamed(scopeCatalog(ctx), x.Op) {
+			return catalog.Type{Name: "unknown"}, nil
+		}
 		switch x.Op {
 		case parser.OpUnaryNeg:
 			// Unary minus accepts numeric operands and also `interval`
@@ -1591,6 +1594,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		rightTyp, err := analyzeExpr(x.Right, ctx)
 		if err != nil {
 			return catalog.Type{}, err
+		}
+		if userOperatorNamed(scopeCatalog(ctx), x.Op) {
+			return catalog.Type{Name: "unknown"}, nil // the planner selects one
 		}
 		switch x.Op {
 		case parser.OpAnd, parser.OpOr:
@@ -1822,6 +1828,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if _, err := analyzeExpr(a, ctx); err != nil {
 				return catalog.Type{}, err
 			}
+		}
+		if x.Operator != nil {
+			return catalog.Type{Name: "unknown"}, nil // the planner looks it up
 		}
 		name := strings.ToLower(x.Name.Name)
 		switch name {
@@ -3701,6 +3710,9 @@ func deriveAnalyzerTargetName(e parser.Expr) string {
 	case *parser.ColumnRef:
 		return x.Column
 	case *parser.FuncCall:
+		if x.Operator != nil {
+			return ""
+		}
 		return strings.ToLower(x.Name.Name)
 	}
 	return ""
@@ -3794,6 +3806,14 @@ func isUnknownType(t catalog.Type) bool {
 
 func isBooleanTypeName(name string) bool {
 	return strings.EqualFold(name, "bool") || strings.EqualFold(name, "boolean")
+}
+
+// userOperatorNamed reports whether CREATE OPERATOR made one with op's symbol.
+func userOperatorNamed(cat catalog.Catalog, op parser.OpCode) bool {
+	if op == parser.OpAnd || op == parser.OpOr || op == parser.OpNot {
+		return false
+	}
+	return catalog.UserOperatorNamed(cat, op.String())
 }
 
 func isBooleanLike(t catalog.Type) bool {

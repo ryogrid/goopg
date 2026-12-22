@@ -3262,6 +3262,8 @@ func reloadUserOperatorsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 					CanHash:       decoded[6].BoolValue(),
 					LeftType:      reloadTypeNameForOID(cat, uint32(decoded[7].Int)),
 					RightType:     reloadTypeNameForOID(cat, uint32(decoded[8].Int)),
+					LeftOID:       uint32(decoded[7].Int),
+					RightOID:      uint32(decoded[8].Int),
 					CommutatorOID: uint32(decoded[10].Int),
 					NegatorOID:    uint32(decoded[11].Int),
 					FuncOID:       uint32(decoded[12].Int),
@@ -3281,6 +3283,7 @@ func reloadUserOperatorsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 			schema = "public"
 		}
 		cat.CatalogRowDB(or.op.OID, catalog.NamespaceDBOid(heapDBOid))
+		or.op.DBOid = heapDBOid
 		cat.RegisterUserOperatorDuringRecovery(&or.op, schema)
 		cat.SetOperatorHeapTID(or.op.OID, catalog.SchemaHeapTID{Block: uint32(or.tid.Block), Offset: or.tid.Offset})
 	}

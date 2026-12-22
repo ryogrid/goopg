@@ -72,14 +72,7 @@ func buildPGOperatorRow(cat catalog.Catalog, op *catalog.UserOperator) Row {
 	if op.LeftType == "" {
 		kind = "l"
 	}
-	leftOID := uint32(0)
-	if op.LeftType != "" {
-		leftOID = catalog.TypeNameToOID(op.LeftType)
-	}
-	rightOID := uint32(0)
-	if op.RightType != "" {
-		rightOID = catalog.TypeNameToOID(op.RightType)
-	}
+	leftOID, rightOID := op.OperandOIDs()
 	return Row{
 		NewIntDatum(int64(op.OID)),
 		NewStringDatum(op.Name),
@@ -177,14 +170,7 @@ func upsertOperatorCatalogRow(ctx *Context, op *catalog.UserOperator) error {
 		buildIndexTupleOidKey(blk, off, op.OID), cmpKeyUint32); err != nil {
 		return err
 	}
-	leftOID := uint32(0)
-	if op.LeftType != "" {
-		leftOID = catalog.TypeNameToOID(op.LeftType)
-	}
-	rightOID := uint32(0)
-	if op.RightType != "" {
-		rightOID = catalog.TypeNameToOID(op.RightType)
-	}
+	leftOID, rightOID := op.OperandOIDs()
 	if err := insertCanonicalSysBtreeLeafInDB(ctx, pgOperatorRel(ctx, op.OID).DBOid, pgOperatorOprnameLRNIndexOID,
 		buildIndexTupleNameOidOidOidKey(blk, off, op.Name, leftOID, rightOID, op.NamespaceOIDOrDefault()),
 		cmpKeyNameOidOidOid); err != nil {

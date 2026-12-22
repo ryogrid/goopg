@@ -72,22 +72,12 @@ func TestQualifiedOperatorFoldsLikeBareSpelling(t *testing.T) {
 	}
 }
 
-// TestPatternOperatorSpellingsStillUnsupported pins a gap this change did NOT
-// close, so that closing it later is a deliberate, reviewed golden drift
-// rather than a side effect. PG spells LIKE/ILIKE as the operators ~~, !~~,
-// ~~* and !~~* (postgres/src/include/catalog/pg_operator.dat) and accepts them
-// wherever an operator is legal. goopg's ParseBinaryOp (op.go:101) has no case
-// for them, so the OPERATOR(...) path — which only inherits that lookup —
-// reports `unsupported operator`. Nothing psql sends needs them.
-//
-// The BARE spelling is worse and is deliberately NOT pinned here: the lexer
-// emits `~~` as two separate `~` tokens, so `'a' ~~ 'b'` parses as
-// `'a' ~ (~ 'b')` and reaches the executor as a regex match over a bitwise
-// NOT instead of erroring. op_run rejoins the run inside OPERATOR(...), which
-// is why only the qualified spelling gets the honest message. Both are in the
-// M0134-0158 deferral-ledger row.
-func TestPatternOperatorSpellingsStillUnsupported(t *testing.T) {
-	assertBothReject(t, "SELECT 1 WHERE 'a' OPERATOR(pg_catalog.!~~) 'b'")
+// TestPatternOperatorSpellingParses: PG spells LIKE/ILIKE as the operators ~~,
+// !~~, ~~* and !~~* (pg_operator.dat). They have no OpCode, so the parser keeps
+// the name and the planner decides; it reports the ones it does not evaluate as
+// `unsupported operator`.
+func TestPatternOperatorSpellingParses(t *testing.T) {
+	assertParity(t, "SELECT 1 WHERE 'a' OPERATOR(pg_catalog.!~~) 'b'")
 }
 
 // TestCollateAnyNameParity — gram.y takes `any_name` after COLLATE (:14867)

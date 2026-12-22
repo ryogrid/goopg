@@ -3169,21 +3169,12 @@ drop_compat_kind:
 	| FOREIGN DATA_P WRAPPER   { $$ = "foreign-data wrapper" }
 	| TEXT_P SEARCH ColId      { $$ = "text search " + lowerIdent($3) }
 
-/* An operator name is not an identifier, and it is not ONE token either: the
-   lexer splits `===` into three separate `=` tokens (scan.l's {self} set is
-   per-character), so legacy's parseOperatorRefName joins the run back up. The
-   run rule is reachable only after DROP OPERATOR, where nothing else can
-   follow, so it costs no conflict in expression context. */
 /* The qname carries its own offset, like qualified_name's: objectNameFromQn
    forwards it to ObjectName.pos, which is the errposition a failed
    DROP OPERATOR reports. */
 any_operator_name:
-		op_run                 { $$ = qname{parts: []string{$1}, pos: $<p>1} }
-	| ColId '.' op_run         { $$ = qname{parts: []string{$1, $3}, pos: $<p>3} }
-
-op_run:
-		op_char                { $$ = $1 }
-	| op_run op_char           { $$ = $1 + $2 }
+		op_char                { $$ = qname{parts: []string{$1}, pos: $<p>1} }
+	| ColId '.' op_char        { $$ = qname{parts: []string{$1, $3}, pos: $<p>3} }
 
 /* scan.l's {self} characters arrive as char terminals, everything else as Op,
    and the handful of two-character operators as their own named terminals. */
@@ -3198,12 +3189,9 @@ op_char:
 	| '<'                  { $$ = "<" }
 	| '>'                  { $$ = ">" }
 	| '='                  { $$ = "=" }
-	/* These carry their ORIGINAL text: `!=` and `<>` are the same terminal but
-	   an operator NAME keeps the spelling it was written with, so `!====`
-	   must not come back as `<>===`. */
 	| LESS_EQUALS          { $$ = $1 }
 	| GREATER_EQUALS       { $$ = $1 }
-	| NOT_EQUALS           { $$ = $1 }
+	| NOT_EQUALS           { $$ = "<>" }
 
 /* NONE is the "no operand" spelling for a prefix operator and stores "". */
 drop_arg_types:

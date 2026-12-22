@@ -25,6 +25,11 @@ func regTypeOIDOf(ctx *Context, name string) uint32 {
 	if name == "" {
 		return 0
 	}
+	if im, ok := ctx.Catalog.(*catalog.InMemory); ok && !isBuiltinTypeName(strings.TrimSuffix(name, "[]")) {
+		if oid := im.UserTypeOID(name, ctx.CurrentDatabaseOid); oid != 0 {
+			return oid
+		}
+	}
 	d, err := regIdentifierInput(NewStringDatum(name), "regtype", ctx, 0)
 	if err != nil || d.Kind != KindInt {
 		return catalog.TypeNameToOID(name)
@@ -70,7 +75,7 @@ func regoperCandidates(ctx *Context, schema, name string) []regoperCandidate {
 	if im == nil {
 		return out
 	}
-	for _, op := range im.UserOperatorsByName(name) {
+	for _, op := range im.UserOperatorsByName(name, ctx.CurrentDatabaseOid) {
 		s := userOperatorSchema(im, op)
 		if schema != "" {
 			if s != schema {
@@ -79,7 +84,8 @@ func regoperCandidates(ctx *Context, schema, name string) []regoperCandidate {
 		} else if !RegObjectSchemaVisible(ctx, s) {
 			continue
 		}
-		add(regoperCandidate{op.OID, regTypeOIDOf(ctx, op.LeftType), regTypeOIDOf(ctx, op.RightType)})
+		l, r := op.OperandOIDs()
+		add(regoperCandidate{op.OID, l, r})
 	}
 	return out
 }
@@ -256,7 +262,8 @@ func regoperLookupOID(ctx *Context, oid uint32) (name, schema string, left, righ
 	}
 	if im, isIM := ctx.Catalog.(*catalog.InMemory); isIM {
 		if op := im.LookupUserOperatorByOID(oid); op != nil && op.FuncOID != 0 {
-			return op.Name, userOperatorSchema(im, op), regTypeOIDOf(ctx, op.LeftType), regTypeOIDOf(ctx, op.RightType), true
+			l, r := op.OperandOIDs()
+			return op.Name, userOperatorSchema(im, op), l, r, true
 		}
 	}
 	return "", "", 0, 0, false

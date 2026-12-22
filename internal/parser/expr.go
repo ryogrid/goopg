@@ -666,8 +666,12 @@ func (*CastExpr) exprNode()  {}
 // or aggregate to a window function. nil for plain calls so every
 // existing parser/planner test path stays byte-for-byte unchanged.
 type FuncCall struct {
-	pos      int
-	Name     ObjectName
+	pos  int
+	Name ObjectName
+	// Operator is set, and Name empty, when the call is an operator expression
+	// whose operator has no OpCode: one argument for a prefix operator, two
+	// for a binary one.
+	Operator *OperatorName `dump:"omitempty"`
 	Args     []Expr
 	Star     bool // count(*)-style star argument
 	Distinct bool // DISTINCT inside the arg list

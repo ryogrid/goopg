@@ -12230,6 +12230,11 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 // no-arg time functions pgbench needs; HammerDB TPC-H also uses
 // to_timestamp(text, fmt) to load TIMESTAMP columns.
 func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	if x.Op != nil {
+		if d, done, err := evalOperatorCall(x, slot, ctx); done || err != nil {
+			return d, err
+		}
+	}
 	if fn, typ, ok := strings.Cut(x.Name, optimizer.RangeOpTypeSep); ok {
 		return evalRangeOperator(fn, typ, x, slot, ctx)
 	}
@@ -12460,18 +12465,18 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		var view *catalog.Table
 		if arg.Kind == KindInt {
-			if t, found := im.LookupTableByOID(uint32(arg.Int)); found {
+			if t, found := im.LookupTableByOID(uint32(arg.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
 				view = t
 			}
 		} else if v, perr := strconv.ParseUint(strings.TrimSpace(arg.StringValue()), 10, 32); perr == nil {
-			if t, found := im.LookupTableByOID(uint32(v)); found {
+			if t, found := im.LookupTableByOID(uint32(v), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
 				view = t
 			}
 		} else if name := strings.TrimSpace(arg.StringValue()); name != "" {
 			if parsed, perr := parser.Parse("SELECT 1 FROM " + name); perr == nil && len(parsed) == 1 {
 				if sel, ok := parsed[0].(*parser.SelectStmt); ok && len(sel.From) == 1 {
 					rv := sel.From[0]
-					if t, found := im.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}); found {
+					if t, found := im.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
 						view = t
 					}
 				}
@@ -12489,8 +12494,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				pretty = pv.Kind != KindBool || pv.BoolValue()
 			}
 		}
-		if txt, ok := deparseViewDef(view, im, relationVisibleFunc(ctx, im), pretty); ok {
-			return NewStringDatum(txt), nil
+		if txt, ok := deparseViewDef(view, im, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), relationVisibleFunc(ctx, im), pretty); ok {
+			return NewStringDatum(displayOperators(ctx, txt)), nil
 		}
 		def := view.ViewDef
 		if viewDefIsNodeTree(def) {
@@ -12507,7 +12512,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(view.ViewColumnAliases) > 0 {
 			def = applyViewColumnAliases(def, view.ViewColumnAliases)
 		}
-		return NewStringDatum(def + ";"), nil
+		return NewStringDatum(displayOperators(ctx, def) + ";"), nil
 	case "pg_collation_for":
 		// Left unchanged deliberately for the ordered-set-aggregate WITHIN
 		// GROUP collation merge (M0134-0001 S20): this runtime path sees only
@@ -14288,7 +14293,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, tbl := range im.AllTables() {
+			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				if tbl.Virtual || tbl.OID == 0 {
 					continue
 				}
@@ -14324,7 +14329,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, tbl := range im.AllTables() {
+			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				if tbl.Virtual || tbl.OID == 0 {
 					continue
 				}
@@ -14332,7 +14337,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if trig.OID == 0 || trig.OID != targetOID {
 						continue
 					}
-					return NewStringDatum(buildTriggerDefString(tbl, trig)), nil
+					return NewStringDatum(displayOperators(ctx, buildTriggerDefString(tbl, trig))), nil
 				}
 			}
 		}
@@ -14382,12 +14387,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// predicate in an extra paren layer (CHECK ((expr))), and appends
 		// NO INHERIT for a NO-INHERIT check; mirror that here. M0110-0001.
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, tbl := range im.AllTables() {
+			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				for _, nc := range tbl.NamedChecks {
 					if nc.OID == 0 || nc.OID != targetOID {
 						continue
 					}
-					def := renderCheckPredicate(nc.Expr, pretty)
+					def := displayOperators(ctx, renderCheckPredicate(nc.Expr, pretty))
 					if nc.NoInherit {
 						def += " NO INHERIT"
 					}
@@ -14408,7 +14413,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// renders each FK via pg_get_constraintdef; with search_path='' the
 			// deparser fully schema-qualifies the referenced relation
 			// (`REFERENCES public.foo(id)`). DU-002 slice 51.
-			for _, tbl := range im.AllTables() {
+			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				for _, fk := range tbl.ForeignKeys {
 					if fk.OID == 0 || fk.OID != targetOID {
 						continue
@@ -14441,7 +14446,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if len(ck.InValues) > 0 {
 						return NewStringDatum("CHECK ((" + ck.Expr + "))"), nil
 					}
-					return NewStringDatum(renderDomainCheckPredicate(ck.Expr, pretty)), nil
+					return NewStringDatum(displayOperators(ctx, renderDomainCheckPredicate(ck.Expr, pretty))), nil
 				}
 			}
 		}
@@ -14479,11 +14484,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !ok {
 			return NullDatum, nil
 		}
-		tbl, found := im.LookupTableByOID(targetOID)
+		tbl, found := im.LookupTableByOID(targetOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !found || tbl.PartitionParentOID == 0 || len(tbl.PartitionBounds) == 0 {
 			return NullDatum, nil
 		}
-		parent, found := im.LookupTableByOID(tbl.PartitionParentOID)
+		parent, found := im.LookupTableByOID(tbl.PartitionParentOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !found {
 			return NullDatum, nil
 		}
@@ -14566,7 +14571,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !ok {
 			return NullDatum, nil
 		}
-		tbl, found := im.LookupTableByOID(targetOID)
+		tbl, found := im.LookupTableByOID(targetOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !found || tbl.PartitionMethod == "" {
 			return NullDatum, nil
 		}
@@ -14590,7 +14595,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, nil
 			}
 			if treeArg.StringValue() != "" {
-				return NewStringDatum(treeArg.StringValue()), nil
+				return NewStringDatum(displayOperators(ctx, treeArg.StringValue())), nil
 			}
 		}
 		return NewStringDatum(""), nil

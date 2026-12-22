@@ -591,7 +591,14 @@ func (r *resolver) scalarArrayOp(name string, useOr bool, left, right Node) Node
 			fail("ANY/ALL without an array")
 		}
 	}
-	o := r.c.oper(name, left.Type(), elem)
+	return r.scalarArrayOpExpr(r.c.oper(name, left.Type(), elem), useOr, left, right)
+}
+
+func (r *resolver) scalarArrayOpExpr(o *OperInfo, useOr bool, left, right Node) Node {
+	arrayType, elem := right.Type(), uint32(unknownOID)
+	if arrayType != unknownOID {
+		elem = r.c.getBaseElementType(arrayType)
+	}
 	declared := []uint32{o.Left, o.Right}
 	ret := r.c.enforceGenericTypeConsistency([]uint32{left.Type(), elem}, declared, o.Result)
 	p := r.c.Proc(o.Code)
@@ -858,6 +865,9 @@ func (r *resolver) exprs(es []optimizer.Expr) []Node {
 func (r *resolver) call(x *optimizer.FuncCall) Node {
 	if x.Star || x.Distinct || x.Variadic {
 		fail("function call form")
+	}
+	if x.Op != nil {
+		return r.operatorCall(x)
 	}
 	if x.Operator != "" {
 		// The planner replaced an operator by the function behind it.

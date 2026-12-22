@@ -34,6 +34,10 @@ func clauseSelectivity(expr Expr, child Node) float64 {
 		return 1.0
 	}
 	switch e := expr.(type) {
+	case *FuncCall:
+		if sel, ok := operatorSelectivity(e, child); ok {
+			return sel
+		}
 	case *BinaryOp:
 		// Row-constructor comparison: estimate from the leading pair
 		// (take2 P1-14b, rowcomparesel). Checked before the operator
@@ -1446,6 +1450,10 @@ func clauseSelectivityWithSource(expr Expr, child Node) selectivityEstimate {
 		return selectivityEstimate{value: 1.0, reliable: true}
 	}
 	switch e := expr.(type) {
+	case *FuncCall:
+		if sel, ok := operatorSelectivity(e, child); ok {
+			return selectivityEstimate{value: sel}
+		}
 	case *BinaryOp:
 		// Same row-constructor check as clauseSelectivity above, through
 		// the reliability-tracking estimators.

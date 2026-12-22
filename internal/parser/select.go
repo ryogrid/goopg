@@ -1773,8 +1773,11 @@ func (p *parser) parseSortUsingOperator() string {
 // sortUsingIsDesc returns true when op is a "greater-than"-style operator,
 // meaning ORDER BY x USING op should sort descending.
 func sortUsingIsDesc(op string) bool {
+	if _, name, ok := strings.Cut(op, "."); ok { // OPERATOR(pg_catalog.>)
+		op = name
+	}
 	// Symbol operators: > or >= (and locale-independent variants ~>~ / ~>=~).
-	if op == ">" || op == ">=" || op == "~>~" || op == "~>=~" {
+	if op == ">" || op == ">=" || op == "*>" || op == "~>~" || op == "~>=~" {
 		return true
 	}
 	// Named operators: anything containing "gt" as a suffix or standalone.

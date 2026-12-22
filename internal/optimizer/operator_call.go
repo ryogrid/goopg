@@ -1,0 +1,260 @@
+package optimizer
+
+import (
+	"fmt"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// OperatorCall is an operator expression resolved through pg_operator, as an
+// OpExpr or ScalarArrayOpExpr names its operator and function. The FuncCall
+// that carries it has the function's name and the operands as arguments.
+type OperatorCall struct {
+	OID    uint32
+	Schema string
+	Name   string
+	// Quantifier is "ANY" or "ALL" for `x op ANY (array)`; Elem is then the
+	// type the array's elements are passed as.
+	Quantifier string
+	Elem       string
+	// Proc is the function. ProcSchema is empty for a built-in one, and
+	// Code is then the built-in operator that is the same function, if there is
+	// one with an OpCode.
+	Proc       uint32
+	ProcSchema string
+	ProcName   string
+	Code       parser.OpCode
+	Strict     bool
+	Volatile   byte
+	Cost       float64
+	// Restrict is the built-in operator whose estimator oprrest names, of
+	// OpUnknown for none.
+	Restrict parser.OpCode
+	// Coerced marks the operands that got an implicit cast.
+	Coerced [2]bool
+}
+
+// OperatorResolution is the answer of ResolveOperator.
+type OperatorResolution struct {
+	Call *OperatorCall
+	// Builtin is set for an operator of pg_catalog; the rest is then unset.
+	Builtin bool
+	// Coerce names the type each operand has to be cast to, "" for none.
+	Coerce [2]string
+	// Result is the operator's result type.
+	Result string
+	// Display is the operator as ruleutils.c prints it (generate_operator_name).
+	Display string
+	// BuiltinOperator is the symbol of the built-in operator with the same
+	// function.
+	BuiltinOperator string
+}
+
+// ResolveOperator selects an operator for the operands as parse_oper.c does; the
+// error is a *PlanError. The expression resolver of postgres_fdw, which knows
+// PostgreSQL's operators and coercion rules, sets it.
+var ResolveOperator func(cat catalog.Catalog, pos int, op parser.OperatorName, args []Expr) (*OperatorResolution, error)
+
+// resolveNamedOperator is make_op for an operator without an OpCode.
+func resolveNamedOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args []Expr) (Expr, error) {
+	unsupported := &PlanError{Pos: pos, Code: "0A000", Message: fmt.Sprintf("unsupported operator %q", op.Name)}
+	if ResolveOperator == nil {
+		return nil, unsupported
+	}
+	r, err := ResolveOperator(cat, pos, op, args)
+	if err != nil {
+		return nil, err
+	}
+	if r.Builtin {
+		return nil, unsupported
+	}
+	if op.Schema == "" {
+		noteUserOperator(cat, pos, r.Call.Schema)
+	}
+	return operatorFuncCall(pos, r, args), nil
+}
+
+// resolveOverloadedOperator looks for a user-defined operator with the symbol
+// of a built-in one. ok is false when the built-in operators decide.
+func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode, args ...Expr) (e Expr, ok bool, err error) {
+	if code == parser.OpAnd || code == parser.OpOr || code == parser.OpNot {
+		for _, a := range args {
+			if err := requireBoolean(a, code.String()); err != nil {
+				return nil, false, err
+			}
+		}
+		return nil, false, nil
+	}
+	if cat == nil {
+		return nil, false, nil
+	}
+	name := code.String()
+	if !catalog.UserOperatorNamed(cat, name) || ResolveOperator == nil {
+		return nil, false, nil
+	}
+	r, err := ResolveOperator(cat, pos, parser.OperatorName{Name: name}, args)
+	if err != nil {
+		return nil, false, err
+	}
+	if r.Builtin {
+		return nil, false, nil
+	}
+	noteUserOperator(cat, pos, r.Call.Schema)
+	return operatorFuncCall(pos, r, args), true, nil
+}
+
+func noteUserOperator(cat catalog.Catalog, pos int, schema string) {
+	for cat != nil {
+		if x, ok := cat.(*catalog.SearchPathCatalog); ok && x.OnUserOperator != nil {
+			x.OnUserOperator(pos, schema)
+			return
+		}
+		u, ok := cat.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			return
+		}
+		cat = u.Unwrap()
+	}
+}
+
+// requireBoolean is coerce_to_boolean for operators the analyzer cannot type:
+// those made by CREATE OPERATOR, and built-in ones with such a namesake.
+func requireBoolean(e Expr, construct string) error {
+	if x, ok := e.(*FuncCall); ok {
+		if x.Op == nil {
+			return nil
+		}
+	} else if x, ok := e.(*BinaryOp); ok {
+		// Of the others exprType does not always know that the result is boolean
+		// (inet << inet).
+		switch x.Op {
+		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
+		default:
+			return nil
+		}
+	} else if x, ok := e.(*UnaryOp); !ok || x.Op != parser.OpUnaryNeg && x.Op != parser.OpUnaryPos {
+		return nil
+	}
+	t := exprType(e)
+	if t.Name == "" || t.Name == UnknownTypeName || t.Name == "bool" || t.Name == "boolean" {
+		return nil
+	}
+	return &PlanError{Pos: leftmostPos(e), Code: "42804",
+		Message: fmt.Sprintf("argument of %s must be type boolean, not type %s", construct, catalog.ArgTypeDisplayAlias(t.Name))}
+}
+
+// leftmostPos is exprLocation of an operator expression.
+func leftmostPos(e Expr) int {
+	left := e
+	if x, ok := e.(*BinaryOp); ok {
+		left = x.Left
+	} else if x, ok := e.(*FuncCall); ok && x.Op != nil && len(x.Args) == 2 {
+		left = x.Args[0]
+	} else {
+		return e.Pos()
+	}
+	if p := leftmostPos(left); p > 0 && p < e.Pos() {
+		return p
+	}
+	return e.Pos()
+}
+
+func operatorFuncCall(pos int, r *OperatorResolution, args []Expr) Expr {
+	call := *r.Call
+	in := make([]Expr, len(args))
+	for i, a := range args {
+		in[i] = a
+		if r.Coerce[i] != "" {
+			in[i] = &CastExpr{pos: a.Pos(), Operand: a, TargetType: r.Coerce[i], SourceType: exprType(a).Name}
+			call.Coerced[i] = true
+		}
+	}
+	fc := &FuncCall{pos: pos, Name: call.ProcName, Args: in, ReturnType: r.Result, Operator: r.Display, Op: &call}
+	if call.ProcSchema != "" {
+		fc.Name = call.ProcSchema + "." + call.ProcName
+		return fc
+	}
+	// A built-in function runs as the operator it belongs to.
+	if len(in) == 1 {
+		switch r.BuiltinOperator {
+		case "-":
+			call.Code = parser.OpUnaryNeg
+		case "+":
+			call.Code = parser.OpUnaryPos
+		case "~":
+			call.Code = parser.OpBitNot
+			if isBitStringType(exprType(in[0])) {
+				call.Code, fc.Name = parser.OpUnknown, "bitnot"
+			}
+		}
+		return fc
+	}
+	code := parser.ParseBinaryOp(r.BuiltinOperator)
+	if code == parser.OpUnknown {
+		return fc
+	}
+	right := in[1]
+	if call.Quantifier != "" {
+		right = &CastExpr{Operand: right, TargetType: call.Elem}
+	}
+	impl := builtinOperatorImpl(pos, code, in[0], right)
+	if _, ok := impl.(*BinaryOp); ok {
+		call.Code = code
+	} else if f, ok := impl.(*FuncCall); ok {
+		fc.Name = f.Name
+	}
+	return fc
+}
+
+// builtinOperatorImpl is what the resolver makes of `l op r`, or nil when that
+// is not a call with the same operands.
+func builtinOperatorImpl(pos int, code parser.OpCode, l, r Expr) Expr {
+	same := func(e Expr) Expr {
+		if fc, ok := e.(*FuncCall); ok && len(fc.Args) == 2 && fc.Args[0] == l && fc.Args[1] == r {
+			return fc
+		}
+		return nil
+	}
+	if fc, ok := bitStringOpCall(pos, code, l, r); ok {
+		return same(fc)
+	}
+	if fc, ok := moneyArithCall(pos, code, l, r); ok {
+		return same(fc)
+	}
+	if e, ok, err := timeArithCall(pos, code, l, r); ok || err != nil {
+		return same(e)
+	}
+	if e, ok := rangeOpCall(pos, code, l, r); ok {
+		return same(e)
+	}
+	return &BinaryOp{pos: pos, Op: code, Left: l, Right: r}
+}
+
+// BinaryForm is the built-in operator a call with a Code runs as.
+func (x *FuncCall) BinaryForm(l, r Expr) *BinaryOp {
+	b := &BinaryOp{pos: x.pos, Op: x.Op.Code, Left: l, Right: r}
+	switch b.Op {
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod,
+		parser.OpBitAnd, parser.OpBitOr, parser.OpBitXor, parser.OpBitShiftLeft, parser.OpBitShiftRight:
+		b.ResultType = x.ReturnType
+	}
+	return b
+}
+
+// UnaryForm is BinaryForm for a prefix operator.
+func (x *FuncCall) UnaryForm() *UnaryOp {
+	return &UnaryOp{pos: x.pos, Op: x.Op.Code, Operand: x.Args[0]}
+}
+
+// operatorSelectivity is restriction_selectivity: the operator's estimator, or
+// 0.5 without one.
+func operatorSelectivity(x *FuncCall, child Node) (float64, bool) {
+	if x.Op == nil || x.Op.Quantifier != "" || x.ReturnType != "bool" {
+		return 0, false
+	}
+	if x.Op.Restrict == parser.OpUnknown || len(x.Args) != 2 {
+		return 0.5, true
+	}
+	return clauseSelectivity(&BinaryOp{pos: x.pos, Op: x.Op.Restrict, Left: x.Args[0], Right: x.Args[1]}, child), true
+}

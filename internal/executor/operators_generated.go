@@ -216,6 +216,9 @@ func evalGenExpr(e parser.Expr, cols []catalog.Column, row Row, dbOid ...uint32)
 // not a place where SQL-level currval/lastval should observe a side
 // effect. See docs/design/0103-0042 for the divergence rationale.
 func evalGenFuncCall(x *parser.FuncCall, cols []catalog.Column, row Row, dbOid ...uint32) (Datum, error) {
+	if x.Operator != nil {
+		return NullDatum, fmt.Errorf("operator %s cannot be evaluated here", x.Operator)
+	}
 	if x.Star {
 		return NullDatum, nil
 	}

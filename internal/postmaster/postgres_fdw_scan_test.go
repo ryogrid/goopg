@@ -122,7 +122,7 @@ var fdwQualsDiffer = differs(map[string][]string{
 	"goopg does not accept the expression, on local tables either": {
 		`\where substring(t for 2) = 'fo'`, `\where trim(t) = 'foo'`, `\where ia = ARRAY[1, 2]`, `\where ia = ARRAY[c1, 2]`,
 		`\where make_interval(days => c1) = iv`, `\where (d, d) OVERLAPS (d, d)`, `\where jsonb_typeof(jb) = 'object'`,
-		`\where host(ip) = 'x'`, `\where f_ext(1) = c1`, `\where c1 === 1`, `\where c1 === i2`, `\where c1 ==== 1`, `\where f_ext(c1) === c2`,
+		`\where host(ip) = 'x'`, `\where f_ext(1) = c1`,
 	},
 	"another error, or none, on local tables too": {
 		`\where to_number(t, '999') = 1`, `\where to_date(t, 'YYYY') = d`, `\where pt = pt`,

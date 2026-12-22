@@ -826,6 +826,8 @@ type FuncCall struct {
 	// column is then "?column?" and EXPLAIN renders the infix form, as PG's
 	// OpExpr would. Empty for an ordinary function call. M0149-0001k1.
 	Operator string
+	// Op is set when Operator was made by CREATE OPERATOR.
+	Op *OperatorCall
 	// SQLName is the function's SQL name when Name is the resolved variant
 	// of an overloaded builtin (bit_length(bit) → bitlength): the column
 	// label and EXPLAIN print it, as PG prints proname. M0149-0001h1a1.

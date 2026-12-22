@@ -665,6 +665,9 @@ func exprSelfKey(e Expr) (string, bool) {
 		//
 		// Star must be keyed even though it adds no child: count(*)
 		// and a zero-arg count() are different calls.
+		if x.Op != nil {
+			return fmt.Sprintf("op:%d/%s", x.Op.OID, x.Op.Quantifier), true
+		}
 		return fmt.Sprintf("fn:%s/%t/%t", strings.ToLower(x.Name), x.Star, x.Variadic), true
 	case *RowExpr:
 		return "row", true

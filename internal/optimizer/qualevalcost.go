@@ -59,7 +59,13 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 			if n.Op != parser.OpNot {
 				perTuple++
 			}
-		case *FuncCall, *IsDistinctFromExpr:
+		case *FuncCall:
+			cost := 1.0
+			if n.Op != nil {
+				cost = n.Op.Cost
+			}
+			perTuple += cost
+		case *IsDistinctFromExpr:
 			perTuple++
 		case *InExpr:
 			if n.Plan != nil {

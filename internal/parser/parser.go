@@ -1994,12 +1994,8 @@ func (p *parser) parseOperatorName() (ObjectName, error) {
 		if p.acceptSymbol(".") {
 			// Schema-qualified: schema.op
 			pos := p.cur().Pos
-			opName := ""
-			for p.cur().Kind == TokenOperator {
-				opName += p.cur().Value
-				p.advance()
-			}
-			if opName == "" {
+			opName, ok := p.operatorSymbol()
+			if !ok {
 				return ObjectName{}, p.errSyntaxAtCur()
 			}
 			return ObjectName{pos: pos, Schema: name, Name: opName}, nil
@@ -2011,15 +2007,10 @@ func (p *parser) parseOperatorName() (ObjectName, error) {
 			return ObjectName{pos: t.Pos, Name: t.Value}, nil
 		}
 		return ObjectName{}, p.errSyntaxAtCur()
-	case TokenOperator:
-		// Accumulate consecutive operator chars (e.g. "===").
-		opName := ""
-		pos := t.Pos
-		for p.cur().Kind == TokenOperator {
-			opName += p.cur().Value
-			p.advance()
+	case TokenOperator, TokenSymbol:
+		if opName, ok := p.operatorSymbol(); ok {
+			return ObjectName{pos: t.Pos, Name: opName}, nil
 		}
-		return ObjectName{pos: pos, Name: opName}, nil
 	}
 	return ObjectName{}, p.errSyntaxAtCur()
 }
@@ -2043,16 +2034,8 @@ func (p *parser) parseOperatorRefName() (ObjectName, error) {
 			p.advance() // .
 		}
 		pos := p.cur().Pos
-		opName := ""
-		for p.cur().Kind == TokenOperator {
-			opName += p.cur().Value
-			p.advance()
-		}
-		if opName == "" && p.cur().Kind != TokenSymbol {
-			opName = p.cur().Value
-			p.advance()
-		}
-		if opName == "" || !p.acceptSymbol(")") {
+		opName, ok := p.operatorSymbol()
+		if !ok || !p.acceptSymbol(")") {
 			return ObjectName{}, p.errSyntaxAtCur()
 		}
 		return ObjectName{pos: pos, Schema: schema, Name: opName}, nil
