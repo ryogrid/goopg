@@ -76,6 +76,9 @@ type planState struct {
 	// passLock what the level about to be planned inherits.
 	lock     lockScope
 	passLock LockStrength
+	// passGroup has the clauses themselves if that level is a join in
+	// parentheses: its relations are those of this query.
+	passGroup []*parser.LockingClause
 }
 
 // lockScope has the locking clauses of a query level, and the strength with

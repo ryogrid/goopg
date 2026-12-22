@@ -82,6 +82,18 @@ type ForeignScan struct {
 	limited  bool
 	grouping *Aggregate
 
+	// For EvalPlanQual, of a scan in a statement that locks rows. rowCopies are
+	// the relations of a join whose rows the wrapper returns whole, after the
+	// output columns, and marked says that the scan's last output columns are
+	// copies of rows. recheck are the conditions the server checked.
+	rowCopies []*ForeignScan
+	marked    bool
+	recheck   []Expr
+	// localJoin computes the join here (fdw_outerplan). Column i of the scan is
+	// its column localCols[i].
+	localJoin Node
+	localCols []int
+
 	// need is what the query reads from its FROM list; nil means every column.
 	need *foreignNeed
 	// target marks the table that an UPDATE or DELETE changes. Its row mark is

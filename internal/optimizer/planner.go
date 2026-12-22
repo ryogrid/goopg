@@ -1371,9 +1371,13 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
-	if st := mustPlanState(cat); st.passLock != 0 || len(s.Locking) > 0 || st.lock.inherited != 0 || st.lock.clauses != nil {
+	if st := mustPlanState(cat); st.passLock != 0 || st.passGroup != nil || len(s.Locking) > 0 || st.lock.inherited != 0 || st.lock.clauses != nil {
 		saved := st.lock
-		st.lock, st.passLock = lockScope{inherited: st.passLock, clauses: s.Locking}, 0
+		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking}
+		if st.passGroup != nil {
+			st.lock.clauses = st.passGroup
+		}
+		st.passLock, st.passGroup = 0, nil
 		defer func() { st.lock = saved }()
 	}
 	// M0103-0008: indirection-star rewrite runs at Plan() entry
@@ -2953,10 +2957,15 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// M0143-0009: the AI-007 self-join guard is retired — the rebase
 		// repairs every expression coordinate after injection, so
 		// self-joins take the real ctid path like any other shape.
-		numCtid, oldW := wireRowMarkCtidColumns(out, locks)
-		if numCtid > 0 {
+		if err := planForeignMarks(out, cat); err != nil {
+			return nil, err
+		}
+		recheck := canRecheckRows(out, locks)
+		numCtid, others, oldW := wireRowMarks(out, locks, recheck)
+		if numCtid+others > 0 {
 			rebaseRowMarkPlan(out, oldW)
 			resolveRowMarkCtidResnos(out, locks)
+			recheck = recheck && surfaceRecheckMarks(out)
 			// NumCtidCols must count only ctids that actually surfaced into
 			// the LockRows child's output row — a leaf injection that could
 			// not thread up (schema-pinning ancestor it can't cross) occupies
@@ -2982,11 +2991,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// LIMIT+OFFSET locked rows. M0118-0003.
 		if lifted := liftLimitAboveLockRows(out, locks, s.Locking[0].Pos(), numCtid); lifted != nil {
 			out = lifted
-			if lr, ok := out.(*LockRows); ok {
-				lr.NumCtidCols = numCtid
+			if lr, ok := out.(*Limit).Child.(*LockRows); ok {
+				lr.Recheck = recheck
 			}
 		} else {
-			out = &LockRows{pos: s.Locking[0].Pos(), Child: out, Locks: locks, NumCtidCols: numCtid}
+			out = &LockRows{pos: s.Locking[0].Pos(), Child: out, Locks: locks, NumCtidCols: numCtid, Recheck: recheck}
 		}
 	}
 	// Collapse all-constant sub-expressions in the final plan tree.
@@ -3411,20 +3420,23 @@ func findBindingByName(bindings []rangeBinding, name string) (rangeBinding, bool
 // (e.g. a CTE scan) keep -1 and the executor falls back to the
 // walker/side-channel path. M0128-P6.1 resjunk-ctid rowmark.
 func wireRowMarkCtidColumns(root Node, locks []LockedRel) (int, map[Node]int) {
-	if len(locks) == 0 {
-		return 0, nil
-	}
+	numCtid, _, oldW := wireRowMarks(root, locks, false)
+	return numCtid, oldW
+}
+
+// wireRowMarks is wireRowMarkCtidColumns. If recheck is set, the other leaves
+// get a column for EvalPlanQual too (addRecheckMark); others is their number.
+func wireRowMarks(root Node, locks []LockedRel, recheck bool) (numCtid, others int, oldW map[Node]int) {
 	lockedOID := map[uint32]bool{}
 	for i := range locks {
 		if locks[i].Table != nil {
 			lockedOID[locks[i].Table.OID] = true
 		}
 	}
-	if len(lockedOID) == 0 {
-		return 0, nil
+	if len(lockedOID) == 0 && !recheck {
+		return 0, 0, nil
 	}
 	ctidType := catalog.Type{Name: "tid"}
-	numCtid := 0
 	// tagScan appends a ctid column to the leaf's schema when its table is
 	// rowmarked. The match is by (OID, effective alias): self-joins bind the
 	// same OID under distinct aliases and each range-table entry gets its own
@@ -3461,7 +3473,7 @@ func wireRowMarkCtidColumns(root Node, locks []LockedRel) (int, map[Node]int) {
 			return
 		}
 	}
-	oldW := map[Node]int{}
+	oldW = map[Node]int{}
 	var walk func(n Node)
 	walk = func(n Node) {
 		if n == nil {
@@ -3529,10 +3541,21 @@ func wireRowMarkCtidColumns(root Node, locks []LockedRel) (int, map[Node]int) {
 		}
 	}
 	walk(root)
-	if numCtid == 0 {
-		return 0, nil
+	if recheck {
+		first := 1
+		for i := range locks {
+			first = max(first, locks[i].RowMarkId+1)
+		}
+		for _, leaf := range RecheckLeaves(root) {
+			if addRecheckMark(leaf, first+others) {
+				others++
+			}
+		}
 	}
-	return numCtid, oldW
+	if numCtid+others == 0 {
+		return 0, 0, nil
+	}
+	return numCtid, others, oldW
 }
 
 // rebaseRowMarkPlan is the goopg analogue of PostgreSQL's setrefs.c Var
@@ -3573,6 +3596,9 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 		case *Join:
 			lm := walk(v.Left)
 			rm := walk(v.Right)
+			if v.Lateral {
+				rebaseLateralRefs(v.Right, lm)
+			}
 			newLW := len(v.Left.Output())
 			if v.Type != JoinTypeSemi && v.Type != JoinTypeAnti {
 				v.schema = appendSchema(v.Left.Output(), v.Right.Output())
@@ -3598,13 +3624,19 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 		case *NestedLoopIndexJoin:
 			om := walk(v.Outer)
 			im := walk(v.Inner)
-			v.schema = appendSchema(v.Outer.Output(), v.Inner.Output())
+			if v.Type != JoinTypeSemi && v.Type != JoinTypeAnti {
+				v.schema = appendSchema(v.Outer.Output(), v.Inner.Output())
+			}
 			merged := concatRemap(om, im, len(v.Outer.Output()))
 			rebaseExprRefsSeen(v.Predicate, merged, seen)
 			// Probe keys on the inner scan are OUTER-scoped (nl_index_join.go
 			// binds them by name against the outer node's output): rebase
 			// them against the outer map, not the inner's.
 			rebaseNLIProbeKeys(v.Inner, om, seen)
+			if v.Type == JoinTypeSemi || v.Type == JoinTypeAnti {
+				v.schema = v.Outer.Output()
+				return om
+			}
 			return merged
 		case *SetOp:
 			walk(v.Left)
@@ -4014,7 +4046,10 @@ func surfaceRowMarkCtid(n Node, ctidName string, ctidType catalog.Type) int {
 			v.schema = appendSchema(v.Left.Output(), v.Right.Output())
 		}
 	case *NestedLoopIndexJoin:
-		v.schema = appendSchema(v.Outer.Output(), v.Inner.Output())
+		v.schema = v.Outer.Output()
+		if v.Type != JoinTypeSemi && v.Type != JoinTypeAnti {
+			v.schema = appendSchema(v.Outer.Output(), v.Inner.Output())
+		}
 	case *Distinct:
 		v.schema = v.Child.Output()
 	case *DistinctOn:
@@ -6572,7 +6607,11 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 		subqueryChainIsSimpleUnionAll(rv.Subquery)
 	// M0146-0093: the member wrappers' mark, on both arms below.
 	ps.appendrelLabel = appendrelSubquery
-	mustPlanState(cat).passLock = mustPlanState(cat).lock.on(rv.Alias)
+	if st := mustPlanState(cat); rv.GroupedJoinUnaliased {
+		st.passLock, st.passGroup = st.lock.inherited, st.lock.clauses
+	} else {
+		st.passLock, st.passGroup = st.lock.on(rv.Alias), nil
+	}
 	if lateralCtx != nil {
 		latCtxWithCat := *lateralCtx
 		latCtxWithCat.cat = cat

@@ -557,6 +557,9 @@ func (t *foreignTree) pushed() (Node, error) {
 		return nil, err
 	}
 	stampPlanCost(scan, best)
+	if len(scan.rowCopies) > 0 {
+		scan.setLocalJoin(t.node, t.coords, t.ctx.columns)
+	}
 	var n Node = scan
 	if len(local) > 0 {
 		n = &Filter{pos: scan.pos, Child: n, Predicate: combineAnd(local), LeafLocal: true}
@@ -600,7 +603,7 @@ func (t *foreignTree) pushed() (Node, error) {
 // mayReadRow reports whether the query uses a row as a value, or something that
 // is not among columns and so can be one.
 func (n *foreignNeed) mayReadRow(columns []string) bool {
-	if n.all || n.rows {
+	if n.all || n.rows || n.rowCopies {
 		return true
 	}
 	reads := func(refs *foreignRefs) bool {

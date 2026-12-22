@@ -54,7 +54,6 @@ var fdwScanDiffers = differs(map[string][]string{
 	"EXPLAIN writes the filter or the join differently for local tables too": {
 		`EXPLAIN SELECT * FROM ft1 WHERE c2 = 5 AND isodd(c1)`,
 		`\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + few.a)`,
-		`\sql SELECT * FROM few f, few g, ft1 WHERE f.b = ft1.c1 AND g.a = ft1.c2`,
 		`\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1`,
 		`\sql SELECT * FROM small WHERE isodd(a)`, `\sql SELECT b FROM small WHERE isodd(a) AND a > 1`, `\sql SELECT b FROM small WHERE random() > 2 AND a = 1`,
 		`\sql SELECT * FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5`, `\sql SELECT * FROM ft1 ORDER BY c3 COLLATE "C"`,

@@ -154,9 +154,20 @@ tables, so it does this for foreign tables only. The wrapper fetches the columns
 column, and `rexpr` resolves a reference to the column as its expression, so conditions, sort keys and SET values that use it are pushed down. EXPLAIN shows the column's name
 where PostgreSQL shows the expression, if it is evaluated here.
 
-## 7. Not consumed
+## 7. EvalPlanQual
 
-`RefetchForeignRow`, `RecheckForeignScan` and `fdw_recheck_quals` have no caller because goopg does not re-run plans for EvalPlanQual. They are not implemented; the consequence is listed in the README.
+If a row that `SELECT … FOR UPDATE/SHARE` wants to lock was changed meanwhile, `lockRowsOp` locks the newest version of every locked table's row and computes the plan below it again for
+that one combination of rows (`rowRecheck`, `executor/epq.go`): conditions, joins, null-extension and target list. Before, goopg only checked the scan's own filter with the new row, for local tables too.
+
+- The rows come from junk columns, as upstream: the ctid of a heap row (`ROW_MARK_REFERENCE`), for a foreign table a copy of the row (`ROW_MARK_COPY`). A foreign base scan makes the copy itself;
+  in a join it is upstream's `CASE WHEN (rN.*)::text IS NOT NULL THEN ROW(…) END`.
+- A foreign base scan checks `fdw_recheck_quals` (`ForeignScan.RecheckQuals`), a foreign join computes its local plan (`LocalJoin`, `postgresRecheckForeignScan`). EXPLAIN prints that plan.
+- The inner side of a semi or anti join has no row mark and is read again.
+- `LockRows.Recheck` is set only if every node of the plan is known (`recheckChildren`, `optimizer/epqplan.go`). Other plans keep the old check: scans of system catalogs, partitioned tables, subqueries that
+  are not pulled up, functions, VALUES and CTEs, index-only scans, index scans with skip prefixes or IS NULL keys, semi and anti joins as an index nested loop, null-aware anti joins.
+- If one foreign scan answers the whole statement there is no `LockRows` (05 §6) and nothing to compute again.
+
+`RefetchForeignRow` has no caller, as postgres_fdw does not implement it either.
 
 ## 8. Failure atomicity
 

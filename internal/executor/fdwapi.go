@@ -28,7 +28,8 @@ type FdwExecRoutine interface {
 type ForeignScanState interface {
 	// Next is IterateForeignScan: the next row, or EOF. The row has a value for
 	// each column of the table (ForeignScan.Table), NULL where ForeignScan.Needed is false, and
-	// belongs to the caller. tid matters only if ForeignScan.NeedCtid is set.
+	// belongs to the caller. For a join, the rows of ForeignScan.RowCopies follow, as
+	// text of a composite value, or NULL for a row that an outer join did not find. tid matters only if ForeignScan.NeedCtid is set.
 	// Values that FdwExprs supplies are to be read at the first Next after
 	// Begin or ReScan (EvalForeignExprs). ctx.Ctx can be another one at every
 	// call, since a portal outlives a statement.
@@ -383,9 +384,11 @@ func (o *foreignScanOp) Next() (TupleSlot, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(row) != o.ncols {
+	if len(row) != o.ncols+len(o.plan.RowCopies()) {
 		return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("foreign-data wrapper returned %d columns for \"%s\", which has %d", len(row), o.plan.Table.Name, o.ncols)}
 	}
+	copies := row[o.ncols:]
+	row = row[:o.ncols:o.ncols]
 	if o.plan.CtidColumn {
 		row = append(row[:o.ncols:o.ncols], NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)))
 	}
@@ -393,6 +396,16 @@ func (o *foreignScanOp) Next() (TupleSlot, error) {
 		if err := computeVirtual(o.ctx, o.plan.Virtual, row); err != nil {
 			return nil, err
 		}
+	}
+	if o.plan.Marked() {
+		if o.plan.Rels == nil {
+			text, err := foreignRowText(o.ctx, o.plan.Table.Columns, row)
+			if err != nil {
+				return nil, err
+			}
+			copies = Row{NewStringDatum(text)}
+		}
+		row = append(row, copies...)
 	}
 	slot := SlotFromRow(o.plan.Output(), row)
 	if o.plan.NeedCtid {

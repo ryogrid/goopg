@@ -129,7 +129,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 - [x] P13-0 User-defined operators in the parser; `CREATE DATABASE TEMPLATE` clones extensions and foreign objects
 - [ ] P13-1 Upstream `postgres_fdw.sql` burn-down (loopback and against real PostgreSQL)
-- [ ] P13-2 `query_cancel`, `eval_plan_qual`, `001_auth_scram`
+- [x] P13-2 `query_cancel`, `eval_plan_qual`, `001_auth_scram`
 - [ ] P13-3 User documentation, `docs/design/README.md` entry, ledger rows
 - [ ] G13 Final gate
 

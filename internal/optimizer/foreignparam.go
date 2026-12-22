@@ -367,6 +367,11 @@ func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout) {
 		exprs[i] = bindOuterRow(e, 0, outerLay)
 	}
 	scan.FdwExprs = exprs
+	recheck := make([]Expr, len(scan.recheck))
+	for i, e := range scan.recheck {
+		recheck[i] = bindOuterRow(e, len(scan.schema), outerLay)
+	}
+	scan.recheck = recheck
 }
 
 // bindOuterRow makes the columns from index own on, which are own more than

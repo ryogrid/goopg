@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -770,6 +771,35 @@ func parseRowCTID(d Datum) (storage.ItemPointer, bool) {
 	return storage.ItemPointer{Block: storage.BlockNumber(block), Offset: uint16(off)}, true
 }
 
+// useLock sets the strength and the wait policy of the locks that stampLock takes.
+func (o *lockRowsOp) useLock(lk *optimizer.LockedRel) {
+	// Resolve the four-way row-lock strength to its tuple-lock infomask bits
+	// (M0118-0003). FOR KEY SHARE and FOR SHARE are distinct read-intent
+	// strengths — a no-key UPDATE conflicts with FOR SHARE but not FOR KEY
+	// SHARE — and FOR UPDATE additionally reserves the key (HEAP_KEYS_UPDATED)
+	// vs FOR NO KEY UPDATE. Mirrors heap_lock_tuple's per-mode new_infomask.
+	o.lockKeysUpdated = false
+	switch lk.Strength {
+	case optimizer.LockStrengthForKeyShare:
+		o.lockStrength = storage.HeapXmaxKeyShrLock
+	case optimizer.LockStrengthForShare:
+		o.lockStrength = storage.HeapXmaxShrLock
+	case optimizer.LockStrengthForNoKeyUpdate:
+		o.lockStrength = storage.HeapXmaxExclLock
+	default:
+		// FOR UPDATE — strongest; reserves the key just as a key-changing
+		// UPDATE writes it, so a concurrent FOR KEY SHARE conflicts.
+		o.lockStrength = storage.HeapXmaxExclLock
+		o.lockKeysUpdated = true
+	}
+	// Resolve the wait policy and relation name once for stampLock's
+	// per-tuple acquisition (NOWAIT / SKIP LOCKED). M0118-0003.
+	o.waitPolicy = lk.WaitPolicy
+	if lk.Table != nil {
+		o.lockRelName = lk.Table.Name
+	}
+}
+
 func (o *lockRowsOp) Schema() optimizer.Schema { return o.plan.Output() }
 
 func (o *lockRowsOp) Open(ctx *Context) error {
@@ -796,36 +826,9 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 	o.pending = nil
 	o.pos = 0
 	o.drained = false
-	// Resolve the lock-strength bit for the heap-tuple
-	// stamper. v0 supports a single FOR UPDATE / FOR SHARE
-	// strength per LockRows (multi-clause merge under
-	// strongest-wins is deferred); use the first LockedRel's
-	// strength.
+	// The lock of the first relation. lockAndRecheck sets that of each one.
 	if len(o.plan.Locks) > 0 {
-		// Resolve the four-way row-lock strength to its tuple-lock infomask bits
-		// (M0118-0003). FOR KEY SHARE and FOR SHARE are distinct read-intent
-		// strengths — a no-key UPDATE conflicts with FOR SHARE but not FOR KEY
-		// SHARE — and FOR UPDATE additionally reserves the key (HEAP_KEYS_UPDATED)
-		// vs FOR NO KEY UPDATE. Mirrors heap_lock_tuple's per-mode new_infomask.
-		switch o.plan.Locks[0].Strength {
-		case optimizer.LockStrengthForKeyShare:
-			o.lockStrength = storage.HeapXmaxKeyShrLock
-		case optimizer.LockStrengthForShare:
-			o.lockStrength = storage.HeapXmaxShrLock
-		case optimizer.LockStrengthForNoKeyUpdate:
-			o.lockStrength = storage.HeapXmaxExclLock
-		default:
-			// FOR UPDATE — strongest; reserves the key just as a key-changing
-			// UPDATE writes it, so a concurrent FOR KEY SHARE conflicts.
-			o.lockStrength = storage.HeapXmaxExclLock
-			o.lockKeysUpdated = true
-		}
-		// Resolve the wait policy and relation name once for stampLock's
-		// per-tuple acquisition (NOWAIT / SKIP LOCKED). M0118-0003.
-		o.waitPolicy = o.plan.Locks[0].WaitPolicy
-		if o.plan.Locks[0].Table != nil {
-			o.lockRelName = o.plan.Locks[0].Table.Name
-		}
+		o.useLock(&o.plan.Locks[0])
 	}
 	for i := range o.plan.Locks {
 		lk := &o.plan.Locks[i]
@@ -916,6 +919,9 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 		// a function), and not on the scan that was found next to it.
 		o.scan = nil
 	}
+	if o.plan.Recheck {
+		o.scan = nil // every row is found by its junk column
+	}
 	// Extract filter predicate for EPQ re-eval after CTID chain follow.
 	o.filterPred = findFilterPred(o.child)
 	if len(o.plan.Locks) > 0 && o.plan.Locks[0].Table != nil {
@@ -988,6 +994,9 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 				}
 			}
 		}
+	}
+	if o.plan.Recheck {
+		o.filterPred = nil // the whole plan is computed again
 	}
 	// When the planner lifted a LIMIT above this LockRows (SKIP LOCKED), cap the
 	// drain at LIMIT (+OFFSET) successfully-locked rows so the row lock claims
@@ -1234,6 +1243,17 @@ func (o *lockRowsOp) drainAndStamp() error {
 		ms := slot.Materialize()
 		row := ms.Row()
 		entry := pendingLockedRow{row: row}
+		if o.plan.Recheck {
+			keep, err := o.lockAndRecheck(&entry)
+			if err != nil {
+				return err
+			}
+			if keep {
+				o.pending = append(o.pending, entry)
+				successCount++
+			}
+			continue
+		}
 		// M0128-P6.1 resjunk-ctid rowmark: preferred path — read the TID
 		// from the ctid column in the row (the durable PG approach) rather
 		// than reconstructing it from the plan shape. Falls through to the
@@ -1296,6 +1316,52 @@ func (o *lockRowsOp) drainAndStamp() error {
 		o.pgClassRowMarkOID = 0
 	}
 	return nil
+}
+
+// lockAndRecheck is ExecLockRows for one row of the child: it locks the tuples
+// the row was made of and, if one of them has a newer version, computes the row
+// again. It returns false if there is no row any more, or if one was skipped.
+func (o *lockRowsOp) lockAndRecheck(entry *pendingLockedRow) (bool, error) {
+	schema := o.plan.Child.Output()
+	newest := map[string]storage.ItemPointer{}
+	for i := range o.plan.Locks {
+		lk := &o.plan.Locks[i]
+		name := lk.CtidName()
+		at := slices.IndexFunc(schema, func(c optimizer.SchemaColumn) bool { return c.Resjunk && c.Name == name })
+		if at < 0 || at >= len(entry.row) {
+			return false, &ExecError{Code: "XX000", Message: fmt.Sprintf("could not find junk %s column", name)}
+		}
+		tid, ok := newest[name]
+		if !ok {
+			if tid, ok = parseRowCTID(entry.row[at]); !ok {
+				continue
+			}
+		}
+		o.useLock(lk)
+		rel := o.ctx.Catalog.RelFileNode(lk.Table)
+		successor, followed, skipped, err := o.stampLock(rel, tid)
+		if err != nil || skipped {
+			return false, err
+		}
+		if followed && successor != (storage.ItemPointer{}) {
+			tid, newest[name] = successor, successor
+		}
+		if !entry.haveTID {
+			entry.rel, entry.ptr, entry.haveTID = rel, tid, true
+		}
+	}
+	if len(newest) == 0 {
+		return true, nil
+	}
+	r, err := newRowRecheck(o.ctx, o.plan.Child, entry.row, newest)
+	if err != nil {
+		return false, err
+	}
+	row, ok, err := r.row(o.plan.Child)
+	if ok {
+		entry.row = cloneRowOwned(row)
+	}
+	return ok, err
 }
 
 // stampLock acquires a tuple-level lock and stamps the lock-only xmax on the

@@ -1961,6 +1961,17 @@ func remapSourceTableIdx(node Node, offset int16) (Node, error) {
 				return nil, err
 			}
 		}
+		c.recheck = make([]Expr, len(n.recheck))
+		for i, e := range n.recheck {
+			if c.recheck[i], err = remapExpr(e); err != nil {
+				return nil, err
+			}
+		}
+		if n.localJoin != nil {
+			if c.localJoin, err = remapSourceTableIdx(n.localJoin, offset); err != nil {
+				return nil, err
+			}
+		}
 		return &c, nil
 	case *IndexScan:
 		c := *n
