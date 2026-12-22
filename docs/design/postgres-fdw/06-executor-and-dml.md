@@ -134,6 +134,11 @@ RETURNING, row counts and the remote commands come in PostgreSQL's order. The di
 updated`, `postgresBeginForeignInsert` :2162). Partitions are left out for conditions that compare an integer or text key of LIST and RANGE partitions with constants or, when the
 statement starts, parameters. PostgreSQL knows more cases; in those goopg raises the error where PostgreSQL does not. A foreign row never moves: the server's CHECK decides.
 
+**Virtual generated columns** (`foreignvirtual.go`) are never the server's value. PostgreSQL replaces them by their expression before planning; goopg stores those of its own
+tables, so it does this for foreign tables only. The wrapper fetches the columns the expression reads, `foreignScanOp` (or, for RETURNING, the modification) computes the
+column, and `rexpr` resolves a reference to the column as its expression, so conditions, sort keys and SET values that use it are pushed down. EXPLAIN shows the column's name
+where PostgreSQL shows the expression, if it is evaluated here.
+
 ## 7. Not consumed
 
 `RefetchForeignRow`, `RecheckForeignScan` and `fdw_recheck_quals` have no caller because goopg does not re-run plans for EvalPlanQual. They are not implemented; the consequence is listed in the README.

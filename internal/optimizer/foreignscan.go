@@ -60,6 +60,7 @@ type ForeignScan struct {
 	// the wrapper returns NULL for the others if it does not fetch them.
 	Planned    bool
 	Needed     []bool
+	Virtual    []VirtualColumn // to compute, of the needed ones
 	FdwExprs   []Expr
 	FdwPrivate any
 

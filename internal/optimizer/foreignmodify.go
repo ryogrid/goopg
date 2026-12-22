@@ -78,6 +78,8 @@ type ForeignTarget struct {
 	// Root is the table that the statement names, if it is one above this. Its
 	// privileges are the ones that count then.
 	Root *catalog.Table
+	// Virtual are the virtual columns that are read of the returned row.
+	Virtual []VirtualColumn
 	// Captured says that a trigger of that table wants the changed rows as a
 	// table, which is an error if there are any.
 	Captured bool
@@ -169,6 +171,12 @@ func NewForeignInsertTarget(cat catalog.Catalog, tbl *catalog.Table, o ForeignIn
 	t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet = o.PrivilegeCheckRole, o.PrivilegeCheckRoleSet
 	t.Returned = o.Returned
 	t.setAllColumns()
+	if t.Virtual, err = virtualColumnsIn(cat, t.Table, t.Returned); err != nil {
+		return nil, err
+	}
+	if err := fetchedColumns(cat, t.Table, t.Returned, false); err != nil {
+		return nil, err
+	}
 	return t, t.Routine.PlanForeignModify(newFdwEnv(cat), t)
 }
 
@@ -358,7 +366,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		if scan.RTIndex != t.RTIndex {
 			// A row mark carries the whole row (ROW_MARK_COPY).
 			if scan.need == nil {
-				scan.need = &foreignNeed{all: true}
+				scan.need = &foreignNeed{all: true, wholeRow: true}
 			}
 			continue
 		}
@@ -367,7 +375,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
 		scan.SkipPrivilegeCheck = t.Root != nil || !reads && ch.viewQual == nil
 		if t.OldRow >= 0 {
-			scan.need = &foreignNeed{all: true}
+			scan.need = &foreignNeed{all: true, wholeRow: true}
 			continue
 		}
 		s := *ch.stmt
@@ -540,15 +548,20 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 	return exprs, schema, nil
 }
 
+func hasStoredGenerated(tbl *catalog.Table) bool {
+	return slices.ContainsFunc(tbl.Columns, func(c catalog.Column) bool { return c.GeneratedExpr != "" && !c.GeneratedVirtual && !c.Dropped })
+}
+
 // setUpdatedColumns is get_rel_all_updated_cols.
 func (t *ForeignTarget) setUpdatedColumns() error {
 	names := map[string]bool{}
+	stored := hasStoredGenerated(t.Table) // or upstream looks at none
 	for _, i := range t.SetColumns {
 		names[strings.ToLower(t.Table.Columns[i].Name)] = true
 	}
 	for i, c := range t.Table.Columns {
 		updated := slices.Contains(t.SetColumns, i)
-		if c.GeneratedExpr != "" && !updated {
+		if stored && c.GeneratedExpr != "" && !updated {
 			stmts, err := parser.Parse("SELECT " + c.GeneratedExpr)
 			if err != nil {
 				return err
@@ -585,6 +598,12 @@ func planForeignTargets(root Node, cat catalog.Catalog) error {
 		if t == nil || first != nil {
 			return
 		}
+		if t.Virtual, first = virtualColumnsIn(cat, t.Table, t.Returned); first != nil {
+			return
+		}
+		if first = fetchedColumns(cat, t.Table, t.Returned, false); first != nil {
+			return
+		}
 		env := newFdwEnv(cat)
 		if scan := t.directScan(child); scan != nil {
 			fp, err := t.Routine.PlanDirectModify(env, t, scan)
@@ -612,7 +631,7 @@ func (t *ForeignTarget) directScan(child *Node) *ForeignScan {
 	if child == nil || t.CheckOptions || t.Captured || HasRowTrigger(t.Table, catalog.TriggerBefore, t.Op.event()) || HasRowTrigger(t.Table, catalog.TriggerAfter, t.Op.event()) {
 		return nil
 	}
-	if t.Op == ForeignUpdate && slices.ContainsFunc(t.Table.Columns, func(c catalog.Column) bool { return c.GeneratedExpr != "" }) {
+	if hasStoredGenerated(t.Table) {
 		return nil
 	}
 	p, ok := (*child).(*Project)

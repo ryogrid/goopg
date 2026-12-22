@@ -3595,6 +3595,10 @@ func (o *insertOp) Next() (TupleSlot, error) {
 func formatRowForDetail(ctx *Context, cols []catalog.Column, row Row) string {
 	parts := make([]string, len(cols))
 	for i := range cols {
+		if cols[i].GeneratedVirtual {
+			parts[i] = "virtual"
+			continue
+		}
 		if i >= len(row) || row[i].IsNull() {
 			parts[i] = "null"
 			continue

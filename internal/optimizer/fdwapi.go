@@ -74,7 +74,8 @@ type FdwRelContext struct {
 	// Private is fdw_private of the relation.
 	Private any
 
-	search *searchCtx // nil outside a join search
+	search   *searchCtx // nil outside a join search
+	wholeRow bool       // a copy of the row is needed: a row mark, an old row
 }
 
 // ForeignPlan is what GetForeignPlan decides about a ForeignScan.

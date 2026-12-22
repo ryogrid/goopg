@@ -298,6 +298,9 @@ func (o *foreignModify) finished(oldRow, stored, extras Row) error {
 	if err := queueAfterRowTriggers(o.ctx, tbl, o.event, oldRow, newRow, o.updCols); err != nil {
 		return err
 	}
+	if err := computeVirtual(o.ctx, o.target.Virtual, stored); err != nil {
+		return err
+	}
 	if o.checkQual != nil {
 		if err := checkViewCheckOption(o.ctx, o.checkQual, o.checkName, stored); err != nil {
 			cols, row := tbl.Columns, newRow
@@ -568,7 +571,11 @@ func (o *foreignChangeOp) runDirect() error {
 		if err != nil {
 			return err
 		}
-		if err := o.project(slotRow(slot), nil); err != nil {
+		row := slotRow(slot)
+		if err := computeVirtual(o.ctx, o.target.Virtual, row); err != nil {
+			return err
+		}
+		if err := o.project(row, nil); err != nil {
 			return err
 		}
 	}

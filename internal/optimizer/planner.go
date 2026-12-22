@@ -15528,6 +15528,9 @@ func rewriteUpdateDefaultMarkers(s *parser.UpdateStmt, cat catalog.Catalog) erro
 					break
 				}
 				if _, ok := row.Elems[j].(*parser.DefaultMarker); !ok {
+					if err := checkGeneratedAssignment(tbl, colName, row.Elems[j]); err != nil {
+						return err
+					}
 					continue
 				}
 				col, ok := cat.LookupColumn(tbl, colName)
@@ -15539,6 +15542,9 @@ func rewriteUpdateDefaultMarkers(s *parser.UpdateStmt, cat catalog.Catalog) erro
 			continue
 		}
 		if _, ok := a.Expr.(*parser.DefaultMarker); !ok {
+			if err := checkGeneratedAssignment(tbl, a.Column, a.Expr); err != nil {
+				return err
+			}
 			continue
 		}
 		col, ok := cat.LookupColumn(tbl, a.Column)
@@ -15549,6 +15555,22 @@ func rewriteUpdateDefaultMarkers(s *parser.UpdateStmt, cat catalog.Catalog) erro
 			return nil
 		}
 		a.Expr = defaultMarkerReplacement(tbl, col.Ordinal)
+	}
+	return nil
+}
+
+// checkGeneratedAssignment is rewriteTargetListIU's check. A NULL passes: the
+// statement may have been here before, and that is what DEFAULT became.
+func checkGeneratedAssignment(tbl *catalog.Table, column string, e parser.Expr) error {
+	if _, null := e.(*parser.NullConst); null {
+		return nil
+	}
+	for i := range tbl.Columns {
+		if c := &tbl.Columns[i]; c.GeneratedAlways && c.GeneratedExpr != "" && !c.Dropped && strings.EqualFold(c.Name, column) {
+			return &PlanError{Pos: e.Pos(), Code: "428C9",
+				Message: fmt.Sprintf("column %q can only be updated to DEFAULT", c.Name),
+				Detail:  fmt.Sprintf("Column %q is a generated column.", c.Name)}
+		}
 	}
 	return nil
 }

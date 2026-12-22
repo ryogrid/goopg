@@ -350,11 +350,28 @@ func (o *foreignScanOp) Next() (TupleSlot, error) {
 	if o.plan.CtidColumn {
 		row = append(row[:o.ncols:o.ncols], NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)))
 	}
+	if o.plan.Operation == optimizer.ForeignSelect {
+		if err := computeVirtual(o.ctx, o.plan.Virtual, row); err != nil {
+			return nil, err
+		}
+	}
 	slot := SlotFromRow(o.plan.Output(), row)
 	if o.plan.NeedCtid {
 		slot.ctidBlock, slot.ctidOff, slot.hasCTID = uint32(tid.Block), tid.Offset, true
 	}
 	return slot, nil
+}
+
+// computeVirtual sets virtual generated columns.
+func computeVirtual(ctx *Context, cols []optimizer.VirtualColumn, row Row) error {
+	for _, c := range cols {
+		d, err := evalExpr(c.Expr, row, ctx)
+		if err != nil {
+			return err
+		}
+		row[c.Index] = d
+	}
+	return nil
 }
 
 func (o *foreignScanOp) end() {

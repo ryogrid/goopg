@@ -50,6 +50,7 @@ func newFdwRelContext(cat catalog.Catalog, rel *RelOptInfo, scan *ForeignScan, q
 		Needed:   scan.need.columns(scan, quals),
 	}
 	c.Pages, c.Tuples = foreignRelStats(scan.Table)
+	c.wholeRow = scan.RowMark != 0 && !scan.target || scan.need != nil && scan.need.wholeRow
 	return c
 }
 
@@ -98,6 +99,9 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		local = append(local, q)
 		// AddColumns ignores the columns of other relations.
 		AddColumns([]Expr{q}, n.Needed)
+	}
+	if n.Virtual, err = virtualColumnsIn(c.Env.Cat, n.Table, n.Needed); err != nil {
+		return nil, nil, err
 	}
 	return &n, local, nil
 }
@@ -228,6 +232,8 @@ func planForeignLeaves(root Node, cat catalog.Catalog) error {
 // written: PostgreSQL's attr_needed. Every rule errs towards needing a column.
 type foreignNeed struct {
 	all bool
+	// wholeRow says that every column is needed for a copy of the row.
+	wholeRow bool
 	// refs are the references outside WHERE and ON.
 	refs foreignRefs
 	// conjuncts are those of WHERE and ON. A column that only restrictions of
