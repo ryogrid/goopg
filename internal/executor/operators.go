@@ -90,7 +90,7 @@ func (o *valuesOp) Open(ctx *Context) error {
 		// like a heap scan of it would be.
 		if isPublicRevokedCatalog(tbl) && !dmlPrivilegePermitted(ctx, tbl, "SELECT") {
 			kind := "table"
-			if tbl.Name == "pg_replication_origin_status" {
+			if publicRevokedViewFunctions[tbl.Name] != "" {
 				kind = "view"
 			}
 			return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name)}

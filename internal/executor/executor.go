@@ -1223,12 +1223,17 @@ func RunFast(tree *opTreeSlab, rootIdx int32, ctx *Context) ([]Row, error) {
 // fetched by later statements) never leaks its entries into them.
 //
 // It also owns the statement's AFTER trigger query level (M0146-0076),
-// swapped in the same way and fired once the root has closed cleanly.
+// swapped in the same way and fired once the root has closed cleanly, and its
+// sublinks' operator trees, which Close closes. An EXISTS stops at the first
+// row and so keeps a page pinned until then; a function body's sublinks stayed
+// open for good, and the page of a table dropped later could not be discarded:
+// every checkpoint failed on it.
 type stmtCTEScopeOp struct {
 	Operator
 	ctx    *Context
 	rows   map[string][]Row
 	stable map[string][]Row
+	subs   map[optimizer.Expr]*subPlanHandle
 	trig   stmtAfterTriggers
 }
 
@@ -1258,12 +1263,13 @@ func (o *stmtCTEScopeOp) enter() func() {
 		return func() {}
 	}
 	savedRows, savedStable := ctx.CTERowCache, ctx.CTEStableCache
-	ctx.CTERowCache, ctx.CTEStableCache = o.rows, o.stable
+	savedSubs := ctx.SubPlanHandles
+	ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles = o.rows, o.stable, o.subs
 	savedTrig := o.trig.swapIn(ctx)
 	return func() {
 		o.trig.swapOut(ctx, savedTrig)
-		o.rows, o.stable = ctx.CTERowCache, ctx.CTEStableCache
-		ctx.CTERowCache, ctx.CTEStableCache = savedRows, savedStable
+		o.rows, o.stable, o.subs = ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles
+		ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles = savedRows, savedStable, savedSubs
 	}
 }
 
@@ -1285,6 +1291,7 @@ func (o *stmtCTEScopeOp) Next() (TupleSlot, error) {
 
 func (o *stmtCTEScopeOp) Close() error {
 	defer o.enter()()
+	defer o.ctx.CloseSubPlans()
 	return o.trig.finish(o.ctx, o.Operator.Close())
 }
 
