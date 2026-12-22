@@ -68,6 +68,23 @@ var builtinSRFNotStrict = map[string]bool{
 	"pg_logical_slot_peek_changes":        true,
 }
 
+// builtinSRFRevoked are the functions that system_functions.sql revokes from
+// PUBLIC: pg_proc OIDs by number of arguments.
+var builtinSRFRevoked = map[string]map[int]uint32{
+	"pg_ls_dir":    {1: 2625, 3: 3297},
+	"pg_stat_file": {1: 2623, 2: 3307},
+}
+
+// checkBuiltinSRFExecute checks EXECUTE before the arguments count: PostgreSQL
+// does it when the plan starts, so also for a NULL argument.
+func checkBuiltinSRFExecute(ctx *Context, name string, nargs int) error {
+	overloads, ok := builtinSRFRevoked[name]
+	if !ok {
+		return nil
+	}
+	return checkRevokedFunctionExecute(ctx, overloads[nargs], name)
+}
+
 type builtinSRFScanOp struct {
 	plan *optimizer.BuiltinSRFScan
 	rows []Row
@@ -85,6 +102,9 @@ func (o *builtinSRFScanOp) Open(ctx *Context) error {
 	fn, ok := builtinSRFFuncs[o.plan.Func]
 	if !ok {
 		return &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", o.plan.Func)}
+	}
+	if err := checkBuiltinSRFExecute(ctx, o.plan.Func, len(o.plan.Args)); err != nil {
+		return err
 	}
 	// Correlated arguments see the current lateral outer row, as in
 	// fromRegexpSplitToTableOp.Open.
@@ -120,6 +140,9 @@ func builtinSRFSetofValues(name string, args []Datum, ctx *Context) ([]Datum, er
 	fn, ok := builtinSRFFuncs[name]
 	if !ok {
 		return nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", name)}
+	}
+	if err := checkBuiltinSRFExecute(ctx, name, len(args)); err != nil {
+		return nil, err
 	}
 	for _, d := range args {
 		if d.IsNull() && !builtinSRFNotStrict[name] {

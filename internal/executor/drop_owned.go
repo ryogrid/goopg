@@ -18,7 +18,8 @@ import (
 //   - the tables, foreign-data wrappers, servers and extensions the roles own and their
 //     user mappings are dropped together with the statement's behaviour, so
 //     dependencies among them do not matter (performMultipleDeletions);
-//   - the roles' privileges on the remaining wrappers and servers are revoked
+//   - the roles' privileges on the remaining wrappers and servers, and on the
+//     built-in functions whose ACL goopg keeps, are revoked
 //     (RemoveRoleFromObjectACL);
 //   - the roles are removed from the policies of the tables that remain, and
 //     a policy left with no role is dropped (RemoveRoleFromObjectPolicy).

@@ -60,6 +60,9 @@ func SyncObjectACL(ctx *Context, obj ACLObject) error {
 		if r := im.Routines().LookupByOID(obj.OID); r != nil && obj.OID >= catalog.FirstUserOID {
 			return syncRoutineToCatalogHeap(ctx, r)
 		}
+		if catalog.BuiltinProcHasInitACL(obj.OID) {
+			return syncBuiltinProcACL(ctx, im, obj.OID)
+		}
 	case ACLForeignDataWrapper:
 		if fdw := im.LookupForeignDataWrapperByOID(obj.OID); fdw != nil {
 			return writeFdwCatalogRow(ctx, fdw)

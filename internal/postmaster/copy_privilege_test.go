@@ -2,6 +2,8 @@ package postmaster
 
 import (
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -54,6 +56,72 @@ func TestCopyFromChecksInsertPrivilege(t *testing.T) {
 	}
 	if rows, e := allRowsQuery(t, conn, "SELECT count(*) FROM cp"); e != "" || strings.Join(rows, "") != "6" {
 		t.Errorf("rows in cp: %v %s, want 6", rows, e)
+	}
+}
+
+// TestCopyServerFileNeedsRole: COPY with a server file needs the privileges of
+// pg_read_server_files or pg_write_server_files (DoCopy). Any role could read
+// and write the files of the server.
+func TestCopyServerFileNeedsRole(t *testing.T) {
+	addr, _, stop := startCopyExecServer(t)
+	defer stop()
+	conn := dialAndComplete(t, addr)
+	defer conn.Close()
+
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "in"), filepath.Join(dir, "out")
+	if err := os.WriteFile(in, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	must := func(sql string) {
+		t.Helper()
+		if _, e := allRowsQuery(t, conn, sql); e != "" {
+			t.Fatalf("%s: %s", sql, e)
+		}
+	}
+	for _, sql := range []string{
+		"CREATE TABLE cf (a int)", "GRANT ALL ON cf TO PUBLIC",
+		"CREATE ROLE cf_none LOGIN", "CREATE ROLE cf_read", "CREATE ROLE cf_write", "CREATE ROLE cf_member", "CREATE ROLE cf_noinherit NOINHERIT", "CREATE ROLE cf_super SUPERUSER",
+		"GRANT pg_read_server_files TO cf_read", "GRANT pg_write_server_files TO cf_write", "GRANT cf_read TO cf_member", "GRANT pg_read_server_files TO cf_noinherit",
+	} {
+		must(sql)
+	}
+	from, to, query := "COPY cf FROM '"+in+"'", "COPY cf TO '"+out+"'", "COPY (SELECT 1) TO '"+out+"'"
+	const noRead, noWrite = "permission denied to COPY from a file", "permission denied to COPY to a file"
+	for _, tc := range []struct{ role, sql, want string }{
+		{"cf_none", from, noRead},
+		{"cf_none", to, noWrite},
+		{"cf_none", query, noWrite},
+		{"cf_none", "COPY no_such_table FROM '" + in + "'", noRead},
+		{"cf_none", "COPY cf FROM PROGRAM 'true'", "permission denied to COPY to or from an external program"},
+		{"cf_read", from, ""},
+		{"cf_read", to, noWrite},
+		{"cf_write", from, noRead},
+		{"cf_write", to, ""},
+		{"cf_write", query, ""},
+		{"cf_member", from, ""},
+		{"cf_noinherit", from, noRead},
+		{"cf_super", from, ""},
+		{"cf_super", to, ""},
+	} {
+		// Alone, and inside a query with several statements, which takes another path.
+		for _, prefix := range []string{"", "SELECT 1; "} {
+			_ = os.Remove(out)
+			must("SET ROLE " + tc.role)
+			if got := copyInError(t, conn, prefix+tc.sql, ""); got != tc.want {
+				t.Errorf("%s: %s%s: error %q, want %q", tc.role, prefix, tc.sql, got, tc.want)
+			}
+			must("RESET ROLE")
+			if _, err := os.Stat(out); tc.want != "" && err == nil {
+				t.Errorf("%s: %s%s: the file was written", tc.role, prefix, tc.sql)
+			}
+		}
+	}
+
+	login := dialAndCompleteAs(t, addr, "cf_none")
+	defer login.Close()
+	if got := copyInError(t, login, from, ""); got != noRead {
+		t.Errorf("logged in as cf_none: error %q, want %q", got, noRead)
 	}
 }
 

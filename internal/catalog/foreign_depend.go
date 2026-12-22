@@ -123,7 +123,8 @@ func (c *InMemory) foreignShDepsLocked() []foreignShDep {
 // RoleDropDependencyDescriptions is the DETAIL checkSharedDependencies
 // (pg_shdepend.c) gives DROP ROLE, a line for each object that role owns or
 // has privileges on, in the order of shared_dependency_comparator. Covered are
-// tables, databases, foreign-data wrappers, servers and user mappings; the
+// tables, databases, foreign-data wrappers, servers, user mappings and the
+// built-in functions whose ACL goopg keeps; the
 // other kinds are not tracked by role (M0134-0118). Foreign objects of
 // databases other than dbOid are only counted, as PostgreSQL cannot name them.
 func (c *InMemory) RoleDropDependencyDescriptions(roleName string, dbOid ...uint32) []string {
@@ -167,6 +168,9 @@ func (c *InMemory) RoleDropDependencyDescriptions(roleName string, dbOid ...uint
 			deps = append(deps, dep{a.oid, "privileges for " + relationKindWord(t) + t.Name})
 		} else if name, ok := dbNameByOid[a.oid]; ok {
 			deps = append(deps, dep{a.oid, "privileges for database " + name})
+		} else if BuiltinProcHasInitACL(a.oid) {
+			sig, _ := RegprocedureName(a.oid, nil)
+			deps = append(deps, dep{a.oid, "privileges for function " + sig})
 		}
 	}
 	for _, t := range c.AllTables() {

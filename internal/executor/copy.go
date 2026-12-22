@@ -61,6 +61,37 @@ func RunCopyTo(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) (cou
 	return runCopyToCore(ctx, plan, emit)
 }
 
+// The predefined roles that COPY with a file or a program needs.
+const (
+	rolePgReadServerFiles      uint32 = 4569
+	rolePgWriteServerFiles     uint32 = 4570
+	rolePgExecuteServerProgram uint32 = 4571
+)
+
+// CheckCopyServerAccess is the first step of DoCopy (copy.c): COPY with a file
+// or a program of the server is only for roles with the privileges of a
+// predefined role. It comes before the relation and the query are looked at, so
+// callers run it before they plan the statement.
+func CheckCopyServerAccess(ctx *Context, s *parser.CopyStmt) error {
+	role, name, message, detail := rolePgExecuteServerProgram, "pg_execute_server_program",
+		"permission denied to COPY to or from an external program", "COPY to or from an external program"
+	switch {
+	case s.Endpoint == parser.CopyEndpointProgram:
+	case s.Endpoint != parser.CopyEndpointFile:
+		return nil
+	case s.Direction == parser.CopyFrom:
+		role, name, message, detail = rolePgReadServerFiles, "pg_read_server_files", "permission denied to COPY from a file", "COPY from a file"
+	default:
+		role, name, message, detail = rolePgWriteServerFiles, "pg_write_server_files", "permission denied to COPY to a file", "COPY to a file"
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && im.HasPrivsOfRole(currentRoleOID(im, ctx), role) {
+		return nil
+	}
+	return &ExecError{Code: "42501", Message: message,
+		Detail: fmt.Sprintf("Only roles with privileges of the \"%s\" role may %s.", name, detail),
+		Hint:   "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone."}
+}
+
 // RunCopyToFile implements server-side `COPY ... TO 'filepath'`: it opens
 // the file for writing and drives the same row-encoding path RunCopyTo
 // uses for STDOUT, so the two endpoints stay byte-for-byte identical
