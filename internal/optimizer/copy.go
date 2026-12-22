@@ -152,9 +152,13 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 	// columns in declared order" — same as INSERT.
 	var colIndex []int
 	if len(s.Columns) == 0 {
-		colIndex = make([]int, len(tbl.Columns))
-		for i := range tbl.Columns {
-			colIndex[i] = i
+		colIndex = make([]int, 0, len(tbl.Columns))
+		for i, c := range tbl.Columns {
+			// CopyGetAttnums also leaves these out for a local table.
+			if tbl.ForeignServerName != "" && (c.GeneratedAlways || c.Dropped) {
+				continue
+			}
+			colIndex = append(colIndex, i)
 		}
 	} else {
 		colIndex = make([]int, 0, len(s.Columns))

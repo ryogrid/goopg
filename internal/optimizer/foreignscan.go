@@ -42,6 +42,9 @@ type ForeignScan struct {
 	NeedCtid   bool
 	// RowMark is the strongest FOR UPDATE/SHARE clause on the table, or zero.
 	RowMark LockStrength
+	// Operation is what the scan does instead of reading if the wrapper runs an
+	// UPDATE or DELETE of its table as one remote statement.
+	Operation ForeignOp
 
 	// Same as in SeqScan.
 	LockParentOID         uint32
@@ -49,6 +52,9 @@ type ForeignScan struct {
 	InheritParentOID      uint32
 	PrivilegeCheckRole    string
 	PrivilegeCheckRoleSet bool
+	// SkipPrivilegeCheck is for the target of an UPDATE or DELETE that reads
+	// none of its columns.
+	SkipPrivilegeCheck bool
 
 	// Set by the wrapper's plan. Needed says which output columns are used;
 	// the wrapper returns NULL for the others if it does not fetch them.
@@ -59,6 +65,9 @@ type ForeignScan struct {
 
 	// need is what the query reads from its FROM list; nil means every column.
 	need *foreignNeed
+	// target marks the table that an UPDATE or DELETE changes. Its row mark is
+	// for the server and does not make it return whole rows.
+	target bool
 	// member marks a member of an appendrel: the query names its columns
 	// through the parent, unless renamed says that an alias list intervenes.
 	member, renamed bool
@@ -118,11 +127,12 @@ func (n *ForeignScan) addCtidColumn(sourceIdx int16) {
 		SchemaColumn{Name: "ctid", Type: catalog.Type{Name: "tid"}, SourceTableIdx: sourceIdx})
 }
 
-// HasForeignScan reports whether a plan reads a foreign table anywhere.
+// HasForeignScan reports whether a plan reads or modifies a foreign table
+// anywhere.
 func HasForeignScan(root Node) bool {
 	found := false
 	forEachPlanNodeDeep(root, func(n Node) {
-		if _, ok := n.(*ForeignScan); ok {
+		if _, ok := n.(*ForeignScan); ok || hasForeignTarget(n) {
 			found = true
 		}
 	})

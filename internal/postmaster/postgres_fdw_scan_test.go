@@ -35,6 +35,7 @@ import (
 //	\sql QUERY      the Remote SQL and Filter lines of the query's plan
 //	\ext QUERY | v  the query with the extended protocol and parameters
 //	\where COND     the rows of ft it selects, and what of it is sent
+//	\copy ... | l   a COPY, with its input lines, in a session of its own
 //	\cancel QUERY   cancels it while the remote server sleeps
 
 const fdwScanFile = "testdata/postgres_fdw_scan.txt"
@@ -202,7 +203,7 @@ func (l *fdwLocal) runAll(sql string, params []string, extended bool) string {
 	return l.reply(l.conn.GetResultLast(ctx))
 }
 
-var fdwPlanLineRE = regexp.MustCompile(`^= *(?:->)? *((?:Remote SQL|Filter|Sort Key|Join Filter|Hash Cond|Merge Cond|One-Time Filter): .*|(?:->)? *(?:Sort|LockRows|Limit|Merge Join|Hash Join|Nested Loop.*|Foreign Scan on .*))$`)
+var fdwPlanLineRE = regexp.MustCompile(`^= *(?:->)? *((?:Remote SQL|Batch Size|Filter|Sort Key|Join Filter|Hash Cond|Merge Cond|One-Time Filter): .*|(?:->)? *(?:Sort|LockRows|Limit|Merge Join|Hash Join|Nested Loop.*|(?:Foreign (?:Scan|Update|Delete)|Insert|Update|Delete) on .*))$`)
 
 func planLines(explain string) string {
 	var out []string
@@ -249,7 +250,7 @@ func (r *remoteLog) statements(t *testing.T) []string {
 	return out
 }
 
-var remoteAnyStatementRE = regexp.MustCompile(`^seq_(\w+)\|(LOG:  statement: |LOG:  execute <unnamed>: |DETAIL:  Parameters: )(.*)$`)
+var remoteAnyStatementRE = regexp.MustCompile(`^seq_(\w+)\|(LOG:  statement: |LOG:  execute (?:<unnamed>|pgsql_fdw_prep_\d+): |DETAIL:  Parameters: )(.*)$`)
 
 func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script string) []fdwStep {
 	src, err := os.ReadFile(script)
@@ -303,6 +304,8 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 			reply = l.runAll(arg, nil, false)
 			<-done
 			waitRemote(t, remote, "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'", "0")
+		case `\copy`:
+			reply = l.copyFrom(arg)
 		default:
 			reply = l.runAll(step, nil, false)
 		}

@@ -69,6 +69,7 @@ func localInstallBin(t *testing.T) string {
 type fdwLocal struct {
 	t       *testing.T
 	conn    *client.Conn
+	port    string
 	notices []string
 }
 
@@ -83,7 +84,7 @@ func connectLocal(t *testing.T, addr string, extra ...client.KV) *fdwLocal {
 		t.Fatal(err)
 	}
 	t.Cleanup(conn.Close)
-	l := &fdwLocal{t: t, conn: conn}
+	l := &fdwLocal{t: t, conn: conn, port: port}
 	conn.SetNoticeHandler(func(f *client.Fields) {
 		if f.SeverityNonLocalized == "WARNING" {
 			l.notices = append(l.notices, fieldsText(f))

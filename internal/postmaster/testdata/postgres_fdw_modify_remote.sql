@@ -1,0 +1,21 @@
+CREATE SCHEMA r;
+CREATE TYPE r.mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE r.t (a int PRIMARY KEY, "B col" text DEFAULT 'remote', c numeric(10,2) CHECK (c < 1000), d timestamptz);
+CREATE TABLE r.t2 (a int, b text, c int);
+CREATE TABLE r.child (x int) INHERITS (r.t2);
+INSERT INTO r.t2 SELECT g, 'row' || g, g % 3 FROM generate_series(1, 9) g;
+INSERT INTO r.child VALUES (100, 'child', 0, 1);
+CREATE TABLE r.types (id int, b bool, i8 bigint, f8 float8, n numeric, ch char(5), vc varchar(4), ba bytea, dd date, ts timestamp, iv interval, ia int[], ta text[], jb jsonb, u uuid, e r.mood);
+CREATE TABLE r.gen (a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+CREATE TABLE r.trg (a int, b text);
+CREATE FUNCTION r.trgf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+  IF NEW.a < 0 THEN RETURN NULL; END IF; NEW.b := coalesce(NEW.b, '') || '+remote'; RETURN NEW; END $$;
+CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON r.trg FOR EACH ROW EXECUTE FUNCTION r.trgf();
+CREATE TABLE r.uq (a int UNIQUE, b text);
+CREATE TABLE r.batch (a int, b text);
+CREATE TABLE r.ser (id serial, v text);
+CREATE TABLE r.ref (a int REFERENCES r.t (a));
+CREATE TABLE r.bad (a int, b text);
+INSERT INTO r.bad VALUES (1, 'notanumber');
+CREATE TABLE r.none ();
+CREATE VIEW r.v AS SELECT a, b, c FROM r.t2 WHERE c = 1 WITH CHECK OPTION;
