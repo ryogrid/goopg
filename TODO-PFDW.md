@@ -96,7 +96,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [x] P8-3 Single-table UPDATE/DELETE through `ForeignModify`
 - [x] P8-4 Direct modify, single table
 - [x] P8-5 COPY FROM, TRUNCATE
-- [ ] G8 Phase gate
+- [x] G8 Phase gate
 
 ## P9 — Joins (design 05 §4)
 
@@ -104,20 +104,20 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [x] P9-2 Shapes the join search declines (FULL, nested outer)
 - [x] P9-3 Parameterised paths
 - [x] P9-4 UPDATE ... FROM / DELETE ... USING, direct modify over joins
-- [ ] G9 Phase gate
+- [x] G9 Phase gate
 
 ## P10 — Upper relations (design 05 §5)
 
 - [x] P10-1 Aggregates and HAVING
 - [x] P10-2 Final ORDER BY
 - [x] P10-3 LIMIT/OFFSET
-- [ ] G10 Phase gate
+- [x] G10 Phase gate
 
 ## P11 — Utilities and partitions (design 08)
 
 - [x] P11-1 ANALYZE
 - [x] P11-2 IMPORT FOREIGN SCHEMA
-- [ ] P11-3 Foreign partitions: scan, routing, UPDATE/DELETE on mixed trees
+- [x] P11-3 Foreign partitions: scan, routing, UPDATE/DELETE on mixed trees
 
 ## P12 — Remaining features
 
@@ -130,7 +130,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [x] P13-0 User-defined operators in the parser; `CREATE DATABASE TEMPLATE` clones extensions and foreign objects
 - [x] P13-1 Upstream `postgres_fdw.sql` burn-down (loopback and against real PostgreSQL)
 - [x] P13-2 `query_cancel`, `eval_plan_qual`, `001_auth_scram`
-- [ ] P13-3 User documentation, `docs/design/README.md` entry, ledger rows
+- [x] P13-3 User documentation, `docs/design/README.md` entry, ledger rows
 - [ ] G13 Final gate
 
 ## Open differences
@@ -174,3 +174,5 @@ See the deviation table in the design README. Additional items found during impl
   - The join of an `UPDATE ... FROM` of local tables is not in EXPLAIN. No partition pruning for SELECT.
 - `COPY ... TO/FROM` with a server file did not check any role; fixed in 987dbfd9e. `pg_ls_dir`, `pg_stat_file` and the other functions revoked from PUBLIC need EXECUTE since 2a0afb965 and b3ba65e00. The views `pg_hba_file_rules`, `pg_ident_file_mappings`, `pg_file_settings`, `pg_config`, `pg_aios` and `pg_backend_memory_contexts` are restricted since 23cdc7ba3. Still open: `COPY ... PROGRAM` is not supported.
 - Fixed: checkpoints could fail for good (`WriteBlockAIO ... blk 0: out of range (nblocks=0)`), and the next start could stop in WAL replay (`btree: replay split-left`). Two separate causes. (1) A sublink in a function body, a PL/pgSQL expression or a COPY query was never closed and kept its page pinned; the page stayed dirty after DROP TABLE. (2) Splits of temporary and unlogged indexes were written to WAL without the inserts before them. WAL that already holds such records still cannot be replayed: stop the server cleanly before changing to the new version.
+- Fixed in e19eb1302, for local tables too: the order of the nullable key of a merge LEFT JOIN, ON conditions applied at the wrong join, names inside a parenthesised join, `IS NULL` antijoins, column aliases of a subquery.
+- Gates G9 and G10 and P11 were run together on the merge of `pfdw-p11`: tpch-spotcheck, TPC-DS SF0.25 (99 of 99, plans unchanged), all of `internal/postmaster`, `internal/initdb` and `internal/testport`. The units run did not pass as a whole on the busy host: `internal/initdb` ran into the 10 minute limit and one test of `internal/replication` timed out; both pass on their own. Committed with `-n` by permission of the owner. `TestPort_Scripts010Clusterdb` fails where no database has the name of the OS user, before this work too.

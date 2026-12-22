@@ -28,4 +28,8 @@ Potential Optimisations).
 | REF-022 | Session & Transaction Management | ✅ Done |
 | REF-023 | Autovacuum | ✅ Done |
 
+User guides:
+
+- [Using `postgres_fdw`](postgres-fdw.md): access tables of another PostgreSQL or goopg server
+
 Total: 23 planned, 23 completed (as of 2026-05-01).

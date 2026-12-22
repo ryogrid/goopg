@@ -3,6 +3,7 @@
 - Status: accepted (reviewed 2026-12-22 for oracle fidelity and for feasibility in goopg; all findings are incorporated)
 - Date: 2026-12-22
 - Supersedes: none
+- User guide: [`docs/reference/postgres-fdw.md`](../../reference/postgres-fdw.md)
 - Task list: [`TODO-PFDW.md`](../../../TODO-PFDW.md) (repository root)
 
 ## What this bundle designs
