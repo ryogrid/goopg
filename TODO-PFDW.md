@@ -17,15 +17,15 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 ## P1 — Foreign DDL and catalogs (design 02)
 
-- [ ] P1-1 `pg_user_mappings` masks options (password exposure) — first
-- [ ] P1-2 No statement reaches local storage of a foreign table: refusals of 02 §6, executor backstop, MIN/MAX rewrite
-- [ ] P1-3 Grammar and statement nodes for FDW / SERVER / USER MAPPING / FOREIGN TABLE
-- [ ] P1-4 Semantics: existence, duplicates, options, owner, rename, ALTER SERVER, ALTER USER MAPPING
-- [ ] P1-5 User-defined validator dispatch; handler/validator lookup in the current database
-- [ ] P1-6 Dependencies and RESTRICT/CASCADE
-- [ ] P1-7 Privileges: USAGE/ownership checks, `has_server_privilege`, `has_foreign_data_wrapper_privilege`
-- [ ] P1-8 Foreign partitions keep server/options; durable options; `attfdwoptions` quoting; command tags
-- [ ] P1-9 Copying accessors incl. PUBLIC fallback (`GetUserMapping`)
+- [x] P1-1 `pg_user_mappings` masks options (password exposure) — first
+- [x] P1-2 No statement reaches local storage of a foreign table: refusals of 02 §6, executor backstop, MIN/MAX rewrite
+- [x] P1-3 Grammar and statement nodes for FDW / SERVER / USER MAPPING / FOREIGN TABLE
+- [x] P1-4 Semantics: existence, duplicates, options, owner, rename, ALTER SERVER, ALTER USER MAPPING
+- [x] P1-5 User-defined validator dispatch; handler/validator lookup in the current database
+- [x] P1-6 Dependencies and RESTRICT/CASCADE
+- [x] P1-7 Privileges: USAGE/ownership checks, `has_server_privilege`, `has_foreign_data_wrapper_privilege`
+- [~] P1-8 Foreign partitions keep server/options; durable options; `attfdwoptions` quoting; command tags
+- [~] P1-9 Copying accessors incl. PUBLIC fallback (`GetUserMapping`)
 - [ ] G1 Phase gate (with `foreign_data` diff count, 713 missing lines at the start)
 
 ## P2 — Extension surface (design 01)
@@ -53,13 +53,13 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 ## P4 — Transaction hooks (design 04 §1)
 
-- [ ] P4-1 Portals materialised/closed before commit, dropped unread on abort
-- [ ] P4-2 Frame writer: pending CommandComplete, hook before ReadyForQuery
-- [ ] P4-3 `XactCallbacks` and all top-level sites (simple, extended, COPY, PREPARE, disconnect)
-- [ ] P4-4 Savepoint events with per-level abort
-- [ ] P4-5 PL/pgSQL: `RETURN` in nested blocks
-- [ ] P4-6 PL/pgSQL `EXCEPTION` blocks as real subtransactions (lazy sub-XID, GUC nesting)
-- [ ] P4-7 Extended protocol: Begin before planning, inline notices, `statement_timeout`; notices with CONTEXT
+- [x] P4-1 Portals materialised/closed before commit, dropped unread on abort
+- [x] P4-2 Frame writer: pending CommandComplete, hook before ReadyForQuery
+- [x] P4-3 `XactCallbacks` and all top-level sites (simple, extended, COPY, PREPARE, disconnect)
+- [x] P4-4 Savepoint events with per-level abort
+- [x] P4-5 PL/pgSQL: `RETURN` in nested blocks
+- [x] P4-6 PL/pgSQL `EXCEPTION` blocks as real subtransactions (lazy sub-XID, GUC nesting)
+- [x] P4-7 Extended protocol: Begin before planning, inline notices, `statement_timeout`; notices with CONTEXT
 - [ ] G4 Phase gate (with `internal/postmaster` suite)
 
 ## P5 — Connections (design 04 §2–3)
@@ -72,10 +72,10 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 ## P6 — Expressions (design 07)
 
-- [ ] P6-1 Constants and parameters keep their types through folding; parameter types in the plan-cache key
-- [ ] P6-2 Resolved IR and resolver (incl. simplification)
-- [ ] P6-3 `foreign_expr_walker`, shippability, volatility
-- [ ] P6-4 Deparser for base relations, unit-tested against oracle output
+- [x] P6-1 Constants and parameters keep their types through folding; parameter types in the plan-cache key
+- [x] P6-2 Resolved IR and resolver (incl. simplification)
+- [x] P6-3 `foreign_expr_walker`, shippability, volatility
+- [x] P6-4 Deparser for base relations, unit-tested against oracle output
 
 ## P7 — Foreign scan (design 05 §2–3, 06 §2)
 
@@ -138,3 +138,4 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 See the deviation table in the design README. Additional items found during implementation are listed here.
 
 - Server certificates that Go's `crypto/x509` rejects (for example SHA-1 signatures) fail verification although OpenSSL may accept them.
+- P6: some expressions that PostgreSQL ships are evaluated locally (same results, slower): non-decimal integer strings, multidimensional array literals, money, interval literals with fields, calls relying on default arguments, constant calls of functions not in `rexpr/foldable.tsv`. Listed in `quals_test.go`.
