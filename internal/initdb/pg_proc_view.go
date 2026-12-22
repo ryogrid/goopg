@@ -303,7 +303,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 		Name:   "pg_proc",
 		Columns: []catalog.Column{
 			{Name: "oid", Type: catalog.Type{Name: "oid"}},
-			{Name: "proname", Type: catalog.Type{Name: "text"}},
+			{Name: "proname", Type: catalog.Type{Name: "name"}}, // name, as PG (M0149-0001h1a41)
 			{Name: "pronamespace", Type: catalog.Type{Name: "oid"}},
 			{Name: "prolang", Type: catalog.Type{Name: "oid"}},
 			{Name: "prorettype", Type: catalog.Type{Name: "oid"}},
@@ -312,11 +312,11 @@ func registerPgProcView(cat *catalog.InMemory) error {
 			{Name: "proacl", Type: catalog.Type{Name: "aclitem[]"}},
 			{Name: "proowner", Type: catalog.Type{Name: "oid"}},
 			{Name: "prosrc", Type: catalog.Type{Name: "text"}},
-			{Name: "provolatile", Type: catalog.Type{Name: "text"}},
+			{Name: "provolatile", Type: catalog.Type{Name: "char"}}, // "char" (M0149-0001h1a41)
 			{Name: "prosecdef", Type: catalog.Type{Name: "bool"}},
 			{Name: "proleakproof", Type: catalog.Type{Name: "bool"}},
 			{Name: "proisstrict", Type: catalog.Type{Name: "bool"}},
-			{Name: "prokind", Type: catalog.Type{Name: "text"}},
+			{Name: "prokind", Type: catalog.Type{Name: "char"}}, // "char" (M0149-0001h1a41)
 			{Name: "proretset", Type: catalog.Type{Name: "bool"}},
 			{Name: "probin", Type: catalog.Type{Name: "text"}},
 			{Name: "proconfig", Type: catalog.Type{Name: "text[]"}},

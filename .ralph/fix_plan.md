@@ -19603,7 +19603,9 @@ Movement: none — wire metadata fix; psql and the regress / plan instruments do
   - Resume: optimizer exprType and targetMeta \(compare parser.figureColnameInternal\); the catalog stub schemas.
   - Progress 2026\-12\-23 \(slice 1\): re\-probed with psql \\gdesc against PG 18\.3 — `generate\_series\(1,1\)`, `max\(varchar\)` and `nullif\(varchar, …\)` already match\. Landed: name\-returning builtins \(current\_user, session\_user, user, current\_role, current\_schema\(\), current\_catalog, current\_database\(\)\) typed name; abs by its argument's type, gcd / lcm like mod without int2, div numeric; CASE and COLLATE labels from the parsed expression \(targetMeta → parser\.FigureIndexColname\)\. Design: m0149\-0001h1a41\-result\-types\-labels\.md\.
     - Regress: collate 149→148 \(inventory updated\); 13 other cases unchanged vs HEAD\.
-    - Still open here: whole\-row wire type \(record\), `wdom\[\]` column type, UNION / array typmods, the catalog stub types, void ORDER BY / DISTINCT \(42883, for every type without a btree opclass\)\.
+  - Progress 2026\-12\-23 \(slice 2\): the pg\_proc view types proname name, provolatile and prokind "char" \(initdb/pg\_proc\_view\.go\); \\gdesc and value probes identical to PG 18\.3; pg\_dump / psql port tests pass\.
+    - Regress: 8 pg\_proc\-reading cases unchanged vs HEAD \(opr\_sanity, type\_sanity, misc\_functions, create\_function\_sql, create\_procedure, psql, polymorphism, rangefuncs\)\.
+    - Still open here: whole\-row wire type \(record\), `wdom\[\]` column type, UNION / array typmods, pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change: those column lists drive the pg\_attribute heap encoding\), void ORDER BY / DISTINCT \(42883, for every type without a btree opclass\)\.
 - [ ] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a

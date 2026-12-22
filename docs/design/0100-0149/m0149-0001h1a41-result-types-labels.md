@@ -1,6 +1,6 @@
 # Result types and labels that differ from PG 18.3 (M0149-0001h1a41)
 
-Status: in progress (2026-12-23), slice 1
+Status: in progress (2026-12-23), slices 1–2
 
 The task lists result types (RowDescription type OIDs, `pg_typeof`) and
 column labels where goopg differs from PG. Re-probed on 2026-12-23 against
@@ -30,6 +30,20 @@ a HEAD build: collate 149 → 148, which is now also the inventory figure.
 int2, int4, int8, float4, float8, numeric, case, select, privileges,
 rowsecurity, name, aggregates and strings are unchanged.
 
+## Slice 2 (landed)
+
+- The pg\_proc view (`internal/initdb/pg_proc_view.go`) types `proname` as
+  `name` and `provolatile` / `prokind` as `"char"`, as PG's pg\_proc does. It
+  used text for all three.
+- The view's rows are rendered from strings, so only the column type changes.
+- Verification:
+  - `\gdesc` and value queries (equality, LIKE, DISTINCT / ORDER BY, GROUP BY,
+    concatenation) are identical to PG 18.3.
+  - The pg\_dump and psql port tests pass.
+  - Regress against a HEAD build is unchanged: opr\_sanity 104, type\_sanity 20,
+    misc\_functions 186, create\_function\_sql 39, create\_procedure 29,
+    psql 215, polymorphism 672, rangefuncs 796.
+
 ## Still open on the task
 
 - `select wt from wt` is `record`; PG gives the rowtype. The RowExpr now
@@ -39,8 +53,11 @@ rowsecurity, name, aggregates and strings are unchanged.
 - Typmods: a UNION keeps the left branch's typmod, where PG gives -1 when
   the branches differ. `array[vc]` and `array[nu]` drop the element
   typmod, which PG keeps.
-- Catalog stubs: pg\_proc.proname / provolatile, and pg\_attribute
-  attoptions / attfdwoptions / attmissingval, are typed text.
+- Catalog stubs: pg\_attribute attoptions / attfdwoptions /
+  attmissingval are typed text. Their column lists also drive the
+  pg\_attribute heap encoding (pgAttributeColumnsPG18, catalog/codec.go), so
+  retyping them is a storage change: text[] and anyarray varlena in the
+  physical tuple.
 - ORDER BY / DISTINCT on a void column succeed. PG raises 42883 "could not
   identify an ordering / equality operator", and does so for every type
   that has no btree opclass, not only void.
