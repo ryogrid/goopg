@@ -248,7 +248,7 @@ func (s *searchCtx) joinIsLegal(rel1, rel2 *RelOptInfo) (sjinfo *SpecialJoinInfo
 			}
 			matchSJInfo = sj
 			matchReversed = true
-		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel2.Relids &&
+		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel2.Relids && !s.semiAcrossOuterJoin(sj) &&
 			createUniquePath(rel2, rel2.CheapestTotal, sj, s.cp) != nil {
 			// M0142-0008c-2: for a semijoin, the RHS can be joined to
 			// anything else by unique-ifying it first, then treating the
@@ -261,7 +261,7 @@ func (s *searchCtx) joinIsLegal(rel1, rel2 *RelOptInfo) (sjinfo *SpecialJoinInfo
 			}
 			matchSJInfo = sj
 			matchReversed = false
-		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel1.Relids &&
+		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel1.Relids && !s.semiAcrossOuterJoin(sj) &&
 			createUniquePath(rel1, rel1.CheapestTotal, sj, s.cp) != nil {
 			// Reversed semijoin case (joinrels.c:469-489).
 			if matchSJInfo != nil {
@@ -720,6 +720,9 @@ func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
 	// try_partitionwise_join (joinrels.c), after the whole-rel paths, as
 	// populate_joinrel_with_paths does (M0148-0001c3a9).
 	if err := s.tryPartitionwiseJoin(joinrel, rel1, rel2, clauses, sjinfo); err != nil {
+		return nil, err
+	}
+	if err := s.addForeignJoinPaths(joinrel, rel1, rel2, clauses, sjinfo); err != nil {
 		return nil, err
 	}
 	return joinrel, nil

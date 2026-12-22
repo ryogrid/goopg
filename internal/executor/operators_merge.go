@@ -277,13 +277,16 @@ func (o *mergeOp) next() (TupleSlot, error) {
 	scanTables := []*catalog.Table{tbl}
 	if len(tbl.PartitionKey) > 0 {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			children := im.PartitionChildren(tbl.OID)
+			children := im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))
 			if len(children) > 0 {
 				scanTables = children // replace parent with children
 			}
 		}
 	}
 
+	if err := refuseForeignHeap(o.ctx, scanTables...); err != nil {
+		return nil, err
+	}
 	for _, scanTbl := range scanTables {
 		scanRel := o.ctx.Catalog.RelFileNode(scanTbl)
 		// Lock child partitions (parent already locked above).
@@ -715,7 +718,10 @@ func (o *mergeOp) applyMod(rel storage.RelFileNode, tbl *catalog.Table, n int, m
 			// Route newRow to the correct partition; for cross-partition UPDATEs
 			// (e.g. key change that moves a row to a different child), destRel/destCols
 			// will differ from rel/tbl.Columns. M0100-0007.
-			destRel, destCols, destTbl, writeNewRow = o.routeModNewRow(parentTbl, tbl, rel, mod.newRow)
+			destRel, destCols, destTbl, writeNewRow, err = o.routeModNewRow(parentTbl, tbl, rel, mod.newRow)
+			if err != nil {
+				return false, err
+			}
 		}
 		switch mod.action {
 		case optimizer.MergeActionUpdate:
@@ -810,13 +816,16 @@ func (o *mergeOp) applyMod(rel storage.RelFileNode, tbl *catalog.Table, n int, m
 // to a different child partition. newRowParent must be in parentTbl column order.
 // If routing is unavailable or the row stays in the same partition, scanRel/scanTbl
 // are returned unchanged. M0100-0007.
-func (o *mergeOp) routeModNewRow(parentTbl, scanTbl *catalog.Table, scanRel storage.RelFileNode, newRowParent Row) (destRel storage.RelFileNode, destCols []catalog.Column, destTbl *catalog.Table, writeNewRow Row) {
+func (o *mergeOp) routeModNewRow(parentTbl, scanTbl *catalog.Table, scanRel storage.RelFileNode, newRowParent Row) (destRel storage.RelFileNode, destCols []catalog.Column, destTbl *catalog.Table, writeNewRow Row, err error) {
 	destRel = scanRel
 	destCols = scanTbl.Columns
 	destTbl = scanTbl
 	writeNewRow = remapRowForPartition(parentTbl.Columns, scanTbl.Columns, newRowParent)
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		dp, _ := routeToPartition(parentTbl, newRowParent, im, o.ctx)
+		dp, routeErr := routeToPartition(parentTbl, newRowParent, im, o.ctx)
+		if routeErr != nil {
+			return destRel, destCols, destTbl, writeNewRow, routeErr
+		}
 		if dp != nil && dp.OID != scanTbl.OID {
 			destRel = o.ctx.Catalog.RelFileNode(dp)
 			destCols = dp.Columns
@@ -964,7 +973,7 @@ func mergeApplyUpdate(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	}
 	s.Lock()
 	oldTup, oldGerr := storage.PageGetHeapTuple(s.Page(), slot)
-	if oldGerr == nil && isConcurrentlyUpdated(oldTup.Header, ctx.Tx.XID, &ctx.Snap, ctx.MultiXact) {
+	if oldGerr == nil && ctx.concurrentlyUpdated(oldTup.Header) {
 		xmax := concurrentModifierXID(oldTup.Header, ctx.MultiXact)
 		s.Unlock()
 		ctx.Pool.Unpin(s)
@@ -1143,7 +1152,7 @@ func mergeApplyDelete(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	}
 	s.Lock()
 	oldTup, oldGerr := storage.PageGetHeapTuple(s.Page(), slot)
-	if oldGerr == nil && isConcurrentlyUpdated(oldTup.Header, ctx.Tx.XID, &ctx.Snap, ctx.MultiXact) {
+	if oldGerr == nil && ctx.concurrentlyUpdated(oldTup.Header) {
 		xmax := concurrentModifierXID(oldTup.Header, ctx.MultiXact)
 		s.Unlock()
 		ctx.Pool.Unpin(s)

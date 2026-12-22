@@ -81,6 +81,18 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 	if len(elems) == 0 {
 		return emptyArrayTypeBytes(oid), nil
 	}
+	if len(t.Args) > 0 {
+		for i, e := range elems {
+			if isNull[i] {
+				continue
+			}
+			ce, err := applyArrayElemTypmod(t, e)
+			if err != nil {
+				return nil, err
+			}
+			elems[i] = ce
+		}
+	}
 	// A NULL element sets no bit in the null bitmap and takes no data
 	// (array_in / construct_md_array). The bitmap follows lbound[0] and
 	// dataoffset is ARR_OVERHEAD_WITHNULLS = MAXALIGN(24 + ceil(n/8));
@@ -146,6 +158,81 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 	copy(buf[arrayHeaderSize:], bitmap)
 	copy(buf[dataStart:], body)
 	return buf, nil
+}
+
+// applyArrayElemTypmod applies an array column's declared typmod to one
+// element, as PG's array_in does by calling the element type's input function
+// with the column's typmod for every element (arrayfuncs.c ReadArrayStr →
+// InputFunctionCallSafe(..., typmod)): varchar(n) and char(n) check the length
+// (trailing spaces trimmed first) and char(n) pads; numeric(p,s) rounds and
+// checks the precision (apply_typmod). The scalar arms are the same code the
+// column paths use. M0149-0001h1a46.
+func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
+	switch strings.ToLower(t.Name) {
+	case "varchar", "character varying":
+		return coerceTextLikeDatum(catalog.Type{Name: "varchar", Args: t.Args}, NewStringDatum(e))
+	case "bpchar", "char", "character":
+		return coerceTextLikeDatum(catalog.Type{Name: "bpchar", Args: t.Args}, NewStringDatum(e))
+	case "numeric", "decimal":
+		prec, scale, ok := numericColumnTypmod(t)
+		if !ok {
+			return e, nil
+		}
+		d, err := applyNumericTypmod(NewStringDatum(strings.TrimSpace(e)), prec, scale)
+		if err != nil {
+			return "", err
+		}
+		if d.Kind == KindNumeric {
+			return numericText(d), nil
+		}
+		return e, nil
+	}
+	return e, nil
+}
+
+// coerceArrayTextTypmod applies an array column's element typmod to a
+// one-dimensional array literal before the row is stored, so the row a
+// RETURNING clause or a trigger sees already holds the rounded / padded
+// elements, as it does in PG (the input function ran with the typmod). It
+// reports ok=false for a value it leaves to the codec: a nested or
+// bounds-decorated literal, or a column without a typmod. The codec applies
+// the same typmod again (applyArrayElemTypmod is idempotent). M0149-0001h1a46.
+func coerceArrayTextTypmod(t catalog.Type, text string) (string, bool, error) {
+	if len(t.Args) == 0 {
+		return "", false, nil
+	}
+	body := strings.TrimSpace(text)
+	if !strings.HasPrefix(body, "{") || !strings.HasSuffix(body, "}") {
+		return "", false, nil
+	}
+	inQuote, escaped := false, false
+	for _, c := range body[1:] {
+		switch {
+		case escaped:
+			escaped = false
+		case c == '\\':
+			escaped = true
+		case c == '"':
+			inQuote = !inQuote
+		case c == '{' && !inQuote:
+			return "", false, nil // nested: more than one dimension
+		}
+	}
+	parsed := parseTextArrayElemsDelim(body, array.ElemDelim(t.Name))
+	elems := make([]string, len(parsed))
+	nulls := make([]bool, len(parsed))
+	for i, pe := range parsed {
+		nulls[i] = !pe.Quoted && strings.EqualFold(pe.Text, "NULL")
+		if nulls[i] {
+			continue
+		}
+		e, err := applyArrayElemTypmod(t, pe.Text)
+		if err != nil {
+			return "", false, err
+		}
+		elems[i] = e
+	}
+	return formatTextArrayWithNulls(elems, nulls), true, nil
 }
 
 func alignPad(off, align int) int {
@@ -243,8 +330,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 		// array literal, so interval_in's tokenizer is the only entry point.
 		months, days, micros, ok := parser.ParseIntervalBody(strings.TrimSpace(e))
 		if !ok {
-			return nil, &ExecError{Code: "22007",
-				Message: fmt.Sprintf("invalid input syntax for type interval: %q", e)}
+			return nil, intervalInputExecError(strings.TrimSpace(e), "second", 0)
 		}
 		var b [16]byte
 		binary.LittleEndian.PutUint64(b[0:8], uint64(micros))

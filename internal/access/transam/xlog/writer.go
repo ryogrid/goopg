@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/port/gls"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/activity/stats"
@@ -604,7 +605,7 @@ func NewWriter(cfg Config) (*Writer, error) {
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedSyncMethod, cfg.SyncMethod)
 	}
-	if err := os.MkdirAll(cfg.WALDir, 0o700); err != nil {
+	if err := os.MkdirAll(cfg.WALDir, fileperm.Dir()); err != nil {
 		return nil, fmt.Errorf("wal: mkdir %s: %w", cfg.WALDir, err)
 	}
 
@@ -2712,7 +2713,7 @@ func recycleSegmentFile(oldPath, newPath string, size int64) error {
 	if err := os.Rename(oldPath, newPath); err != nil {
 		return fmt.Errorf("wal: recycle rename %s -> %s: %w", oldPath, newPath, err)
 	}
-	f, err := os.OpenFile(newPath, os.O_RDWR, 0o600)
+	f, err := os.OpenFile(newPath, os.O_RDWR, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("wal: recycle open %s: %w", newPath, err)
 	}
@@ -2789,7 +2790,7 @@ func (s *state) openSegment(segNo uint64) (*os.File, error) {
 		return nil, fmt.Errorf("wal: stat %s: %w", path, err)
 	}
 
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, fileperm.File())
 	if err != nil {
 		return nil, fmt.Errorf("wal: open %s: %w", path, err)
 	}
@@ -2882,7 +2883,7 @@ func (s *state) eagerPreallocSegment(segNo uint64) {
 // the expected, harmless outcome, not an error.
 func (s *state) eagerPreallocWorker(finalPath string) {
 	tmpPath := fmt.Sprintf("%s.eager%d.tmp", finalPath, os.Getpid())
-	tf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	tf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, fileperm.File())
 	if err != nil {
 		return
 	}

@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -21,16 +20,11 @@ import (
 // a goopg standby, and a goopg primary with a PG 18.3 standby; the PG nodes
 // run from the PG 18.3 test-module toolchain, which has pg_prewarm.
 //
-// Gated by GOOPG_TAP_032=1 until it passes (M0149-0029): a goopg primary
-// cannot yet CREATE DATABASE from a template holding indexes (M0149-0029a),
-// and a goopg standby rejects PG records whose header padding is nonzero
-// (M0149-0029b).
+// Promoted to pass_required at the M0149-0029 close-out (2026-12-19): all
+// three pairings pass since M0149-0029h.
 func TestPort_Recovery032RelfilenodeReuse(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_032") == "" {
-		t.Skip("032 re-port is not passing yet (M0149-0029); set GOOPG_TAP_032=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

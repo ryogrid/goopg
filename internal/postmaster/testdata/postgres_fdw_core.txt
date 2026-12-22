@@ -1,0 +1,411 @@
+# settings
+SET datestyle = 'Postgres, MDY'
+SET timezone = 'America/Los_Angeles'
+# joins without parentheses
+CREATE TABLE a (c1 int, c2 int)
+CREATE TABLE b (c1 int, c2 int)
+CREATE TABLE u (c1 int, c2 int, c3 text, d timestamptz)
+INSERT INTO a VALUES (1, 1), (2, 2)
+INSERT INTO b VALUES (1, 5), (2, 6)
+INSERT INTO u VALUES (1, 1), (2, 2, 'y')
+  ERROR 42601 VALUES lists must all be the same length
+INSERT INTO u VALUES (1, 1, 'x', '2020-01-01 00:00:00+00'), (2, 2, 'y', NULL), (3, 3, 'z', NULL)
+SELECT * FROM a JOIN b JOIN u ON b.c1 = u.c1 ON a.c1 = b.c1 ORDER BY a.c1
+  = 1|1|1|5|1|1|x|Tue Dec 31 16:00:00 2019 PST
+  = 2|2|2|6|2|2|y|NULL
+SELECT * FROM a LEFT JOIN b CROSS JOIN u ON a.c1 = b.c1 AND u.c1 = 3 ORDER BY a.c1
+  = 1|1|1|5|3|3|z|NULL
+  = 2|2|2|6|3|3|z|NULL
+UPDATE u SET c3 = 'q' FROM a JOIN b ON a.c1 = b.c1 WHERE u.c1 > 0 AND u.c2 = a.c1 RETURNING u.c1, a.*, b.*
+  = 1|1|1|1|5
+  = 2|2|2|2|6
+DELETE FROM u USING a LEFT JOIN b ON a.c1 = b.c1 WHERE u.c1 > 1 AND u.c2 = a.c1 RETURNING 100
+  = 100
+SELECT substring('abcdef' FOR 3), substring('abcdef' FOR 3 FROM 2)
+  = abc|bcd
+SELECT 1 2 3
+  ERROR 42601 syntax error at or near "2"
+FOO BAR
+  ERROR 42601 syntax error at or near "FOO"
+# RETURNING old, new
+INSERT INTO u VALUES (5, 1, 'x', '2020-01-01') RETURNING old, new, old.*, new.*, old.ctid IS NULL, new.ctid = u.ctid
+  = NULL|(5,1,x,"Wed Jan 01 00:00:00 2020 PST")|NULL|NULL|NULL|NULL|5|1|x|Wed Jan 01 00:00:00 2020 PST|t|t
+INSERT INTO u VALUES (6, 2, 'x') RETURNING old IS NULL, new.c1 + 1, coalesce(old.c1, -1), (SELECT new.c1 + max(c1) FROM a)
+  = t|7|-1|8
+UPDATE u SET c3 = c3 || 'w' RETURNING old.*, new.*, old, new, old.ctid = new.ctid, u.ctid = new.ctid
+  = 3|3|z|NULL|3|3|zw|NULL|(3,3,z,)|(3,3,zw,)|f|t
+  = 1|1|q|Tue Dec 31 16:00:00 2019 PST|1|1|qw|Tue Dec 31 16:00:00 2019 PST|(1,1,q,"Tue Dec 31 16:00:00 2019 PST")|(1,1,qw,"Tue Dec 31 16:00:00 2019 PST")|f|t
+  = 5|1|x|Wed Jan 01 00:00:00 2020 PST|5|1|xw|Wed Jan 01 00:00:00 2020 PST|(5,1,x,"Wed Jan 01 00:00:00 2020 PST")|(5,1,xw,"Wed Jan 01 00:00:00 2020 PST")|f|t
+  = 6|2|x|NULL|6|2|xw|NULL|(6,2,x,)|(6,2,xw,)|f|t
+UPDATE u SET c3 = c3 || 'w' FROM a WHERE a.c1 = u.c2 RETURNING old.c3, new.c3, a.*, u
+  = qw|qww|1|1|(1,1,qww,"Tue Dec 31 16:00:00 2019 PST")
+  = xw|xww|1|1|(5,1,xww,"Wed Jan 01 00:00:00 2020 PST")
+  = xw|xww|2|2|(6,2,xww,)
+UPDATE u SET c3 = c3 || 'w' FROM a old WHERE old.c1 = u.c2 RETURNING old.*, new.c3
+  = 1|1|qwww
+  = 1|1|xwww
+  = 2|2|xwww
+UPDATE u SET c2 = 5 RETURNING 1 / (c1 - 5)
+  ERROR 22012 division by zero
+UPDATE u SET c2 = 5 RETURNING old.nope
+  ERROR 42703 column old.nope does not exist
+DELETE FROM u WHERE c1 = 5 RETURNING old.c1, new.c2, old, new, c3, old.ctid = u.ctid
+  = 5|NULL|(5,1,xwww,"Wed Jan 01 00:00:00 2020 PST")|NULL|xwww|t
+CREATE TABLE k (id int PRIMARY KEY, v text)
+INSERT INTO k VALUES (1, 'a')
+INSERT INTO k VALUES (1, 'b'), (2, 'c') ON CONFLICT (id) DO UPDATE SET v = excluded.v || k.v RETURNING old, new, old.v, new.v, v
+  = (1,a)|(1,ba)|a|ba|ba
+  = NULL|(2,c)|NULL|c|c
+CREATE VIEW kv AS SELECT v AS vv, id AS ii FROM k
+INSERT INTO kv VALUES ('n', 9) RETURNING *, kv, old, new, new.ii
+  = n|9|(n,9)|NULL|(n,9)|9
+UPDATE kv SET vv = 'z' WHERE ii = 1 RETURNING *, kv, old, new, old.vv, new.*
+  = z|1|(z,1)|(ba,1)|(z,1)|ba|z|1
+DELETE FROM kv WHERE ii = 9 RETURNING *, kv, old, new, old.ii
+  = n|9|(n,9)|(n,9)|NULL|9
+CREATE TABLE oldcol (old int, z int)
+INSERT INTO oldcol VALUES (4, 5) RETURNING old, new, old.z
+  = 4|(4,5)|NULL
+CREATE TABLE old (x int)
+INSERT INTO old VALUES (1) RETURNING old, new, old.x
+  = (1)|(1)|1
+# RETURNING of partitions and children in another column order
+CREATE TABLE p (a int, b text) PARTITION BY LIST (a)
+CREATE TABLE p1 (b text, a int)
+ALTER TABLE p ATTACH PARTITION p1 FOR VALUES IN (1)
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2)
+INSERT INTO p VALUES (1, 'one'), (2, 'two') RETURNING new, old, new.b, tableoid::regclass
+  = (1,one)|NULL|one|p1
+  = (2,two)|NULL|two|p2
+UPDATE p SET a = 3 - a RETURNING *, old, new, old.b, new.a, tableoid::regclass
+  = 2|one|(1,one)|(2,one)|one|2|p2
+  = 1|two|(2,two)|(1,two)|two|1|p1
+UPDATE p SET b = b || '!' RETURNING *, old, new, tableoid::regclass
+  = 1|two!|(1,two)|(1,two!)|p1
+  = 2|one!|(2,one)|(2,one!)|p2
+UPDATE p SET b = b || '!' FROM a WHERE a.c1 = p.a RETURNING old, new, old.b, new.a, a.*, p.tableoid::regclass
+  = (1,two!)|(1,two!!)|two!|1|1|1|p1
+  = (2,one!)|(2,one!!)|one!|2|2|2|p2
+DELETE FROM p RETURNING *, old, new, old.b, tableoid::regclass
+  = 1|two!!|(1,two!!)|NULL|two!!|p1
+  = 2|one!!|(2,one!!)|NULL|one!!|p2
+CREATE TABLE i0 (a int, b text)
+CREATE TABLE i1 (z int) INHERITS (i0)
+ALTER TABLE i0 ADD c int
+INSERT INTO i1 VALUES (1, 'b', 3, 4)
+INSERT INTO i0 VALUES (7, 'c', 9)
+UPDATE i0 SET a = a + 1 RETURNING old, new, old.c, new.c, tableoid::regclass
+  = (7,c,9)|(8,c,9)|9|9|i0
+  = (1,b,4)|(2,b,4)|4|4|i1
+UPDATE i0 SET a = a + 1 FROM a WHERE c1 = 1 RETURNING old, new, old.c, new.c, i0.tableoid::regclass
+  = (8,c,9)|(9,c,9)|9|9|i0
+  = (2,b,4)|(3,b,4)|4|4|i1
+CREATE FUNCTION show_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := format('%s %s %s', OLD, OLD.z, TG_NARGS); RETURN NEW; END $$
+CREATE TRIGGER t BEFORE UPDATE ON i1 FOR EACH ROW EXECUTE FUNCTION show_row('x', 'y')
+UPDATE i0 SET a = a + 1 RETURNING old, new
+  = (9,c,9)|(10,c,9)
+  = (3,b,4)|(4,"(3,b,3,4) 3 2",4)
+DELETE FROM i0 RETURNING old, new, old.c, new.c, tableoid::regclass
+  = (10,c,9)|NULL|9|NULL|i0
+  = (4,"(3,b,3,4) 3 2",4)|NULL|4|NULL|i1
+# messages and output functions
+CREATE TABLE mm (a int, b int)
+CREATE TABLE mc (b int, a int) INHERITS (mm)
+CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE '% % % % %', TG_RELID::regclass, TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_NARGS, TG_ARGV[1]; RETURN NEW; END $$
+CREATE TRIGGER t BEFORE INSERT ON mm FOR EACH ROW EXECUTE FUNCTION tg('x', 'y')
+INSERT INTO mm VALUES (1, 2) RETURNING tableoid::regclass, mm, row(1.50, true, date '2020-02-03', timestamp '2020-02-03 04:05:06', 'a b')
+  = mm|(1,2)|(1.50,t,02-03-2020,"Mon Feb 03 04:05:06 2020","a b")
+CREATE TABLE rc (r regclass, t regtype)
+INSERT INTO rc VALUES ('mm', 'int4'), ('no', 'int4')
+  ERROR 42P01 relation "no" does not exist
+INSERT INTO rc VALUES ('mm', 'int4') RETURNING *, rc
+  = mm|integer|(mm,integer)
+SELECT row(a), a::text, array_agg(a) FROM (VALUES (timestamp '2020-02-03 04:05:06')) v(a) GROUP BY a
+  = ("Mon Feb 03 04:05:06 2020")|Mon Feb 03 04:05:06 2020|{"Mon Feb 03 04:05:06 2020"}
+# ctid beside a join in parentheses
+CREATE TABLE j1 (a int, b int)
+CREATE TABLE j2 (c int, d int)
+CREATE TABLE j3 (e int, f int)
+INSERT INTO j1 VALUES (1, 1), (2, 2)
+INSERT INTO j2 VALUES (1, 1), (2, 2)
+INSERT INTO j3 VALUES (1, 1), (2, 2)
+SELECT j1.ctid, j2.ctid, j3.ctid, * FROM j1 JOIN (j2 JOIN j3 ON c = e) ON b = c ORDER BY a
+  = (0,1)|(0,1)|(0,1)|1|1|1|1|1|1
+  = (0,2)|(0,2)|(0,2)|2|2|2|2|2|2
+SELECT j1.ctid, * FROM j1 JOIN (j2 JOIN j3 ON c = e) ON b = c ORDER BY a FOR UPDATE OF j1
+  = (0,1)|1|1|1|1|1|1
+  = (0,2)|2|2|2|2|2|2
+SELECT a, j2.ctid, x.ctid FROM j1 LEFT JOIN (j2 CROSS JOIN (j3 JOIN j2 x ON true)) ON b = j2.c WHERE x.ctid = '(0,1)' ORDER BY a, e
+  = 1|(0,1)|(0,1)
+  = 1|(0,1)|(0,1)
+  = 2|(0,2)|(0,1)
+  = 2|(0,2)|(0,1)
+SELECT x.ctid, y.ctid, * FROM j1 x, j1 y WHERE x.a = y.b ORDER BY x.a FOR UPDATE
+  = (0,1)|(0,1)|1|1|1|1
+  = (0,2)|(0,2)|2|2|2|2
+UPDATE j1 SET b = 1 FROM j2 JOIN j3 ON c = e WHERE b = c AND a = 1 RETURNING j3.ctid, j2.ctid, j1.ctid
+  = (0,1)|(0,1)|(0,3)
+DELETE FROM j1 USING j2 JOIN j3 ON c = e WHERE b = c AND a = 2 RETURNING j3.ctid, j2.ctid, j1.ctid
+  = (0,2)|(0,2)|(0,2)
+# a locking clause over a subquery or a view
+SELECT j3.e, s.a, s.b FROM j3 JOIN (SELECT x.e AS a, y.e AS b FROM (SELECT e FROM j3 WHERE e < 2) x FULL JOIN (SELECT e FROM j3 WHERE e > 0) y ON x.e = y.e) s ON true ORDER BY 1, 2, 3 FOR UPDATE OF j3
+  = 1|1|1
+  = 1|NULL|2
+  = 2|1|1
+  = 2|NULL|2
+SELECT * FROM (SELECT a FROM j1 WHERE a < 9 FOR SHARE) s FOR UPDATE
+  = 1
+# row triggers of a partition, for rows inserted into its parent
+CREATE FUNCTION addb() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.b = 0 THEN RETURN NULL; END IF; NEW.b := NEW.b + 100; IF NEW.b = 109 THEN NEW.a := 'two'; END IF; RETURN NEW; END $$
+CREATE TABLE seen (what text)
+CREATE FUNCTION saw() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r text := TG_RELID::regclass; BEGIN INSERT INTO seen VALUES (r || NEW); RETURN NULL; END $$
+CREATE TABLE q (a text, b int) PARTITION BY LIST (a)
+CREATE TABLE q1 PARTITION OF q FOR VALUES IN ('one')
+CREATE TABLE q2 (b int, a text)
+ALTER TABLE q ATTACH PARTITION q2 FOR VALUES IN ('two')
+CREATE TRIGGER t BEFORE INSERT ON q1 FOR EACH ROW EXECUTE FUNCTION addb()
+CREATE TRIGGER t BEFORE INSERT ON q2 FOR EACH ROW EXECUTE FUNCTION addb()
+CREATE TRIGGER u AFTER INSERT ON q2 FOR EACH ROW EXECUTE FUNCTION saw()
+INSERT INTO q VALUES ('one', 1), ('two', 2), ('two', 0) RETURNING tableoid::regclass, *
+  = q1|one|101
+  = q2|two|102
+INSERT INTO q VALUES ('one', 9)
+  ERROR 23514 new row for relation "q1" violates partition constraint
+      DETAIL Failing row contains (two, 109).
+SELECT * FROM q ORDER BY b
+  = one|101
+  = two|102
+SELECT * FROM seen
+  = q2(102,two)
+CREATE TRIGGER d BEFORE DELETE ON q1 FOR EACH ROW EXECUTE FUNCTION saw()
+DELETE FROM q1 RETURNING *
+CREATE SCHEMA other
+CREATE TABLE other.tr (a int)
+INSERT INTO other.tr VALUES (1)
+SET search_path = other, public
+TRUNCATE tr
+SELECT count(*) FROM tr
+  = 0
+RESET search_path
+# names, positions and operators
+CREATE TABLE nm ("C 1" int UNIQUE, b int)
+INSERT INTO nm VALUES (1, 2), (2, 3)
+INSERT INTO nm VALUES (1, 2)
+  ERROR 23505 duplicate key value violates unique constraint "nm_C 1_key"
+      DETAIL Key ("C 1")=(1) already exists.
+SELECT count(b), b AS x, 5 AS y FROM nm GROUP BY 2, y ORDER BY 2
+  = 1|2|5
+  = 1|3|5
+SELECT b, rank(b) WITHIN GROUP (ORDER BY b) FROM nm GROUP BY b HAVING b = 2
+  = 2|1
+SELECT (SELECT max(b) FROM nm) FROM nm
+  = 3
+  = 3
+SELECT (SELECT count(*) FILTER (WHERE o <> 0) FROM (VALUES (1)) t(i)) FROM (VALUES (2), (3)) u(o)
+  = 2
+SELECT (SELECT sum(o) FROM (VALUES (1)) t(i)) FROM (VALUES (2), (3)) u(o)
+  = 5
+SELECT (SELECT sum(i) FROM (VALUES (1), (o)) t(i)) FROM (VALUES (2), (3)) u(o)
+  = 3
+  = 4
+SELECT (SELECT sum(u.o) FROM (SELECT 1 AS i) t) FROM (VALUES (2), (3)) u(o)
+  = 5
+WITH w(i) AS (VALUES (1), (2)) SELECT (SELECT sum(i) FROM w) FROM (VALUES (2), (3)) u(i)
+  = 3
+  = 3
+SELECT (SELECT sum(o) FROM generate_series(1, 1) g) FROM (VALUES (2), (3)) u(o)
+  = 5
+UPDATE nm SET b = nm.b + 10 FROM nm x JOIN nm y ON (x.b = (SELECT b FROM nm z WHERE z.b = y.b)) WHERE nm.b = x.b RETURNING nm.*
+  = 1|12
+  = 2|13
+DELETE FROM nm USING nm x JOIN nm y ON (x.b = (SELECT b FROM nm z WHERE z.b = y.b)) WHERE nm.b = x.b AND false
+UPDATE nm SET b = b - 10
+SELECT DISTINCT (SELECT count(*) FILTER (WHERE n.b = 2) FROM nm WHERE b = 3) FROM nm n ORDER BY 1
+  = 1
+SELECT b FROM nm WHERE b LIKE '1'
+  ERROR 42883 operator does not exist: integer ~~ unknown
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+SELECT pg_terminate_backend(0, -1)
+  ERROR 22003 "timeout" must not be negative
+# which rows a locking clause over a subquery locks; the server gives up waiting
+ALTER SERVER s1 OPTIONS (ADD options '-c lock_timeout=200')
+CREATE TABLE lk (a int, b int)
+INSERT INTO lk VALUES (1, 1), (2, 2)
+CREATE VIEW vlk AS SELECT * FROM lk WHERE b < 2
+CREATE FOREIGN TABLE flk (a int, b int) SERVER s1 OPTIONS (table_name 'lk')
+BEGIN
+SELECT * FROM (SELECT * FROM (SELECT a FROM lk WHERE b < 2) x) s FOR UPDATE
+  = 1
+SELECT * FROM flk WHERE a = 2 FOR UPDATE
+  = 2|2
+SELECT * FROM flk WHERE a = 1 FOR UPDATE
+  ERROR 55P03 canceling statement due to lock timeout
+      CONTEXT while locking tuple (0,1) in relation "lk"
+  remote SQL command: SELECT a, b FROM public.lk WHERE ((a = 1)) FOR UPDATE
+ROLLBACK
+BEGIN
+SELECT * FROM vlk FOR SHARE
+  = 1|1
+SELECT * FROM flk WHERE a = 1 FOR SHARE
+  = 1|1
+SELECT * FROM flk WHERE a = 1 FOR UPDATE
+  ERROR 55P03 canceling statement due to lock timeout
+      CONTEXT while locking tuple (0,1) in relation "lk"
+  remote SQL command: SELECT a, b FROM public.lk WHERE ((a = 1)) FOR UPDATE
+ROLLBACK
+BEGIN
+SELECT j3.e, s.a FROM j3, (SELECT a FROM lk WHERE b < 2) s WHERE j3.e = 1 FOR UPDATE OF j3
+  = 1|1
+SELECT * FROM flk WHERE a = 1 FOR UPDATE
+  = 1|1
+ROLLBACK
+# a trigger that keeps the row
+CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.a = 1 THEN RETURN NULL; END IF; RETURN OLD; END $$
+CREATE TRIGGER t BEFORE DELETE ON flk FOR EACH ROW EXECUTE FUNCTION keep()
+DELETE FROM flk RETURNING a
+  = 2
+SELECT * FROM lk
+  = 1|1
+# rows moved into a foreign partition that the condition excludes
+CREATE TABLE mr (a int, b text)
+CREATE TABLE m (a int, b text) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE m1 PARTITION OF m FOR VALUES IN (1) SERVER s1 OPTIONS (table_name 'mr')
+CREATE TABLE m2 PARTITION OF m FOR VALUES IN (2)
+INSERT INTO m VALUES (2, 'x'), (2, 'y')
+UPDATE m t SET a = 1 FROM (VALUES (1), (2)) s(a) WHERE t.a = s.a AND s.a = 2 RETURNING t.*
+  = 1|x
+  = 1|y
+SELECT tableoid::regclass, * FROM m ORDER BY b
+  = m1|1|x
+  = m1|1|y
+INSERT INTO m VALUES (2, 'z')
+UPDATE m t SET a = 1 FROM (VALUES (1), (2)) s(a) WHERE t.a = s.a AND s.a > 1
+  ERROR 0A000 cannot route tuples into foreign table to be updated "m1"
+# errors of COPY FROM
+CREATE TABLE cp (a int2 NOT NULL, b bool, d date, n numeric, u int UNIQUE CHECK (u <> 9))
+\copy cp FROM STDIN | 1	t	2020-01-01	1.5	1 | 70000	t	2020-01-01	1.5	2
+  ERROR:  value "70000" is out of range for type smallint
+  CONTEXT:  COPY cp, line 2, column a: "70000"
+\copy cp FROM STDIN | 1	t	2020-02-31	1.5	1
+  ERROR:  date/time field value out of range: "2020-02-31"
+  CONTEXT:  COPY cp, line 1, column d: "2020-02-31"
+\copy cp (a, b) FROM STDIN | 1	of | 2	maybe
+  ERROR:  invalid input syntax for type boolean: "maybe"
+  CONTEXT:  COPY cp, line 2, column b: "maybe"
+\copy cp (a, n) FROM STDIN | 0x1F	1 | 2	1,5
+  ERROR:  invalid input syntax for type numeric: "1,5"
+  CONTEXT:  COPY cp, line 2, column n: "1,5"
+\copy cp (a, n) FROM STDIN | 1
+  ERROR:  missing data for column "n"
+  CONTEXT:  COPY cp, line 1: "1"
+\copy cp (a, n) FROM STDIN | 1	2	3
+  ERROR:  extra data after last expected column
+  CONTEXT:  COPY cp, line 1: "1	2	3"
+\copy cp (a, u) FROM STDIN | \N	2
+  ERROR:  null value in column "a" of relation "cp" violates not-null constraint
+  DETAIL:  Failing row contains (null, null, null, null, 2).
+  CONTEXT:  COPY cp, line 1: "\N	2"
+\copy cp (a, u) FROM STDIN | 1	2 | 1	9
+  ERROR:  new row for relation "cp" violates check constraint "cp_u_check"
+  DETAIL:  Failing row contains (1, null, null, null, 9).
+  CONTEXT:  COPY cp, line 2: "1	9"
+\copy cp (a, u) FROM STDIN | 1	2 | 1	2
+  ERROR:  duplicate key value violates unique constraint "cp_u_key"
+  DETAIL:  Key (u)=(2) already exists.
+  CONTEXT:  COPY cp, line 2
+SELECT count(*) FROM cp
+  = 0
+# privileges and dependent objects
+CREATE ROLE owned1
+GRANT SELECT ON cp TO owned1
+GRANT UPDATE (b) ON cp TO owned1
+GRANT USAGE ON SCHEMA public TO owned1
+DROP OWNED BY owned1
+DROP ROLE owned1
+SELECT relacl FROM pg_class WHERE relname = 'cp'
+  = {postgres=arwdDxtm/postgres}
+CREATE VIEW stars AS SELECT * FROM cp WHERE a < 3 AND (u + 1) * 2 > 5 OR b
+ALTER TABLE cp ADD COLUMN z int
+SELECT pg_get_viewdef('stars'::regclass), pg_get_viewdef('stars'::regclass, true)
+  =  SELECT a,
+      b,
+      d,
+      n,
+      u
+     FROM cp
+    WHERE (((a < 3) AND (((u + 1) * 2) > 5)) OR b);| SELECT a,
+      b,
+      d,
+      n,
+      u
+     FROM cp
+    WHERE a < 3 AND ((u + 1) * 2) > 5 OR b;
+CREATE FUNCTION least_accum(anyelement, VARIADIC anyarray) RETURNS anyelement LANGUAGE sql AS 'SELECT least($1, min($2[i])) FROM generate_subscripts($2, 1) g(i)'
+CREATE AGGREGATE least_agg (VARIADIC items anyarray) (stype = anyelement, sfunc = least_accum)
+DROP AGGREGATE least_agg (VARIADIC items anyarray)
+CREATE TABLE "Q t" ("Up" int, "end" int)
+EXPLAIN (VERBOSE, COSTS OFF) SELECT "Up" FROM "Q t" "A" WHERE "end" = 1
+  = Seq Scan on public."Q t" "A"
+  =   Output: "Up"
+  =   Filter: ("A"."end" = 1)
+# errors in the arguments of a function
+CREATE TABLE fa (a int, s text)
+INSERT INTO fa VALUES (0, 'x')
+SELECT length((1 / a)::text) FROM fa
+  ERROR 22012 division by zero
+SELECT a FROM fa WHERE upper((1 / a)::text) IS NULL
+  ERROR 22012 division by zero
+SELECT abs(1 / a), lower(s) FROM fa
+  ERROR 22012 division by zero
+SELECT substr(s, 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT md5((1 / a)::text) FROM fa
+  ERROR 22012 division by zero
+SELECT left(s, 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT initcap((s::int)::text) FROM fa
+  ERROR 22P02 invalid input syntax for type integer: "x"
+# expressions of columns
+CREATE TABLE ge (a int, b int GENERATED ALWAYS AS ((a * 2)) STORED, c int DEFAULT (3 + 1) * 2, d int DEFAULT 7)
+SELECT adnum, pg_get_expr(adbin, adrelid, true) FROM pg_attrdef WHERE adrelid = 'ge'::regclass ORDER BY 1
+  = 2|a * 2
+  = 3|(3 + 1) * 2
+  = 4|7
+SELECT lpad(s, 5, (1 / a)::text) FROM fa
+  ERROR 22012 division by zero
+SELECT replace(s, 'x', (1 / a)::text) FROM fa
+  ERROR 22012 division by zero
+SELECT concat(s, 1 / a), concat_ws(',', s, 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT round(1.5, 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT array_append(ARRAY[1], 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT array_agg(s ORDER BY 1 / a) FROM fa
+  ERROR 22012 division by zero
+SELECT position('x' in (1 / a)::text), trim(both (1 / a)::text from s) FROM fa
+  ERROR 22012 division by zero
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+CREATE TABLE ec ("Id" int PRIMARY KEY, m mood, f float8, v varchar(5))
+INSERT INTO ec SELECT i FROM generate_series(1, 2000) i
+ANALYZE ec
+EXPLAIN (COSTS OFF) SELECT * FROM ec WHERE "Id" = 3
+  = Index Scan using ec_pkey on ec
+  =   Index Cond: ("Id" = 3)
+EXPLAIN (COSTS OFF) SELECT * FROM ec WHERE m > 'sad' AND f <= 1
+  = Seq Scan on ec
+  =   Filter: ((m > 'sad'::mood) AND (f <= '1'::double precision))
+EXPLAIN (COSTS OFF) SELECT * FROM ec WHERE v COLLATE "C" = 'x'
+  = Seq Scan on ec
+  =   Filter: ((v)::text = 'x'::text)
+EXPLAIN (COSTS OFF) SELECT * FROM ec WHERE CASE "Id" WHEN 1 THEN true ELSE f < 2.5 END
+  = Seq Scan on ec
+  =   Filter: CASE "Id" WHEN 1 THEN true ELSE (f < '2.5'::double precision) END
+EXPLAIN (COSTS OFF) SELECT * FROM ec ORDER BY v COLLATE "POSIX"
+  = Sort
+  =   Sort Key: v COLLATE "POSIX"
+  =   ->  Seq Scan on ec
+EXPLAIN (COSTS OFF) SELECT 1 FROM ec WHERE current_user = session_user
+  = Result
+  =   One-Time Filter: (CURRENT_USER = SESSION_USER)
+  =   ->  Seq Scan on ec

@@ -325,7 +325,7 @@ func (s *Handler) replyTimelineHistory(w *libpq.FrameWriter, args string) error 
 //
 //	systemid  : text   — pg_control identifier
 //	timeline  : int4   — current timeline from pg_control (M0130-S8)
-//	xlogpos   : text   — current write LSN as `X/X` hex pair
+//	xlogpos   : text   — current flush LSN as `X/X` hex pair
 //	dbname    : text   — empty for physical replication
 //
 // dbname is the connection's database for a database-bound walsender
@@ -343,7 +343,7 @@ func (s *Handler) replyIdentifySystem(w *libpq.FrameWriter, dbName string, dbBou
 	}
 	var lsn uint64
 	if s.cfg.WAL != nil {
-		lsn = s.cfg.WAL.WrittenLSN()
+		lsn = s.cfg.WAL.FlushedLSN() // IdentifySystem: GetFlushRecPtr
 	}
 	if err := w.WriteRowDescription([]libpq.FieldDescription{
 		{Name: "systemid", TypeOID: oidText, TypeSize: -1, TypeModifier: -1, Format: 0},
@@ -560,6 +560,11 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 		slot, err = s.cfg.Slots.CreateLogical(name, plugin, dbOID, startLSN)
 		if err == nil && s.cfg.LogStandbySnapshot != nil {
 			_ = s.cfg.LogStandbySnapshot()
+		}
+		if err == nil && s.cfg.WAL != nil {
+			// DecodingContextFindStartpoint has read the WAL up to the slot's
+			// start, so it is flushed. M0149-0111.
+			err = s.cfg.WAL.FlushUpTo(s.cfg.WAL.WrittenLSN())
 		}
 		if err == nil && s.cfg.OldestSafeDecodingXid != nil {
 			// CreateInitDecodingContext: the slot's catalog_xmin.
@@ -953,6 +958,15 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 		return s.writeStreamingError(w, errcodes.InternalError, err.Error())
 	}
 	defer it.Close()
+	it.SetFlushedReads(executor.CountWALSenderRead)
+
+	// StartReplication: a standby that holds more WAL than this server has
+	// flushed cannot follow it.
+	if flushed := s.cfg.WAL.FlushedLSN(); !hist.set && args.StartLSN > flushed {
+		return s.writeStreamingError(w, errcodes.InternalError,
+			fmt.Sprintf("requested starting point %s is ahead of the WAL flush position of this server %s",
+				formatLSN(args.StartLSN), formatLSN(flushed)))
+	}
 
 	// Register this walsender into the process-wide observability
 	// registry so the pg_stat_replication virtual view can render
@@ -1059,8 +1073,6 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 				recErrCh <- err
 				return
 			}
-			// WALRead's pg_stat_io accounting (IOOP_READ on wal). M0149-0077d.
-			executor.CountWALSenderRead(int(chunk.EndLSN - chunk.StartLSN))
 			select {
 			case chunkCh <- chunk:
 			case <-streamCtx.Done():
@@ -1148,7 +1160,8 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 			}
 			keepaliveTimer.Reset(keepaliveInterval)
 		case <-keepaliveTimer.C:
-			frame := libpq.EncodeKeepalive(s.cfg.WAL.WrittenLSN(), time.Now().UTC(), false)
+			// WalSndKeepalive: the position sent so far.
+			frame := libpq.EncodeKeepalive(sentPtr, time.Now().UTC(), false)
 			if err := w.WriteCopyData(frame); err != nil {
 				streamCancel()
 				return err

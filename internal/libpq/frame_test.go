@@ -2,6 +2,7 @@ package libpq
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"testing"
@@ -164,5 +165,39 @@ func TestReadStartupPacketEOF(t *testing.T) {
 	_, _, err := r.ReadStartupPacket()
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("expected io.EOF, got %v", err)
+	}
+}
+
+// PayloadBuffer hands payloads to the caller, who may keep them, and decides
+// about lengths alone.
+func TestFrameReaderPayloadBuffer(t *testing.T) {
+	big := bytes.Repeat([]byte{'x'}, MaxRegularMessageLength+10)
+	var in bytes.Buffer
+	in.WriteString("A\x00\x00\x00\x06ab" + "B\x00\x00\x00\x06cd" + "C")
+	in.Write(binary.BigEndian.AppendUint32(nil, uint32(len(big)+4)))
+	in.Write(big)
+	in.WriteString("D\x00\x00\x00\x03")
+
+	refused := errors.New("refused")
+	fr := NewFrameReader(&in)
+	fr.PayloadBuffer = func(typ byte, length uint32) ([]byte, error) {
+		if length < 4 {
+			return nil, refused
+		}
+		return make([]byte, length-4), nil
+	}
+	var frames []Frame
+	for range 3 {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames = append(frames, f)
+	}
+	if string(frames[0].Payload) != "ab" || string(frames[1].Payload) != "cd" || !bytes.Equal(frames[2].Payload, big) {
+		t.Errorf("payloads %q %q and %d bytes", frames[0].Payload, frames[1].Payload, len(frames[2].Payload))
+	}
+	if f, err := fr.ReadFrame(); !errors.Is(err, refused) || f.Type != 'D' {
+		t.Errorf("refused length: %+v %v", f, err)
 	}
 }

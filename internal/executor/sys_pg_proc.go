@@ -341,6 +341,10 @@ func buildPGProcRow(cat catalog.Catalog, r *catalog.Routine, dbOid ...uint32) Ro
 			argNames = NewBytesDatum(pgTextArrayBytes(r.ArgNames))
 		}
 	}
+	probin := NullDatum
+	if r.Probin != "" {
+		probin = NewStringDatum(r.Probin)
+	}
 	proconfig := NullDatum
 	if len(r.Config) > 0 {
 		proconfig = NewBytesDatum(pgTextArrayBytes(r.Config))
@@ -369,10 +373,10 @@ func buildPGProcRow(cat catalog.Catalog, r *catalog.Routine, dbOid ...uint32) Ro
 		allArgTypes,                                                        // 21 proallargtypes
 		argModes,                                                           // 22 proargmodes
 		argNames,                                                           // 23 proargnames
-		argMetaDatum(r),                                                    // 24 proargdefaults (see pgProcArgMetaJSON)
+		argDefaultsDatum(cat, r),                                                // 24 proargdefaults (see pgProcArgMetaJSON)
 		NullDatum,                                                          // 25 protrftypes
 		NewStringDatum(r.Body),                                             // 26 prosrc
-		NullDatum,                                                          // 27 probin
+		probin,                                                             // 27 probin
 		NullDatum,                                                          // 28 prosqlbody (NULL ⇒ PG executes prosrc)
 		proconfig,                                                          // 29 proconfig
 		procACLDatum(cat, r),                                           // 30 proacl (NULL ⇒ owner + PUBLIC EXECUTE default)
@@ -398,7 +402,7 @@ func procACLDatum(cat catalog.Catalog, r *catalog.Routine) Datum {
 // prosrc carries it.
 func pgProcArgMetaJSON(r *catalog.Routine) []byte {
 	clone := *r
-	clone.Body = ""
+	clone.Body, clone.Probin = "", ""
 	b, err := json.Marshal(&clone)
 	if err != nil {
 		return nil

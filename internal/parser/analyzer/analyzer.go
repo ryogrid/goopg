@@ -6,7 +6,9 @@ package analyzer
 
 import (
 	"fmt"
+	"math"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -121,6 +123,14 @@ type scope struct {
 	ctes map[string]*catalog.Table
 }
 
+// scopeRelHasCtid reports a range entry that names a relation, the only one
+// with a ctid (PG's scanNSItemForColumn looks system columns up only for
+// RTE_RELATION): a FROM subquery, CTE, view or function has none. M0146-0238;
+// the planner's twin is bindingHasCtid.
+func scopeRelHasCtid(r scopeRel) bool {
+	return r.table != nil && r.table.OID != 0 && r.table.View == nil
+}
+
 type scopeRel struct {
 	table *catalog.Table
 	alias string
@@ -132,6 +142,8 @@ type scopeRel struct {
 	// fully-qualified path. Mirrors upstream's name-resolution
 	// rule for the EXCLUDED pseudo-relation.
 	qualifiedOnly bool
+	// rowVersion marks `old` and `new` of RETURNING, which have a ctid.
+	rowVersion bool
 	// blockOriginalName, when set alongside an alias, causes a
 	// deferred error when the underlying table name is used as a
 	// qualifier — only the alias is valid. The error is deferred
@@ -668,6 +680,9 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 		}
 	} else {
 		for _, row := range s.Rows {
+			if len(row) != len(s.Rows[0]) && len(row) > 0 {
+				return analyzeError(row[0].Pos(), "42601", "VALUES lists must all be the same length")
+			}
 			for _, e := range row {
 				if exprHasSRF(e, cat) {
 					return analyzeError(e.Pos(), "0A000", "set-returning functions are not allowed in VALUES")
@@ -885,6 +900,12 @@ func analyzeUpdate(s *parser.UpdateStmt, cat catalog.Catalog) error {
 	// their columns (e.g. `UPDATE t SET i = b.j FROM other b WHERE ...`). M0097-0065.
 	// Use resolveTable (CTE-aware) so modifying CTEs in WITH are found.
 	for _, rv := range s.From {
+		if grouped, err := groupedJoinRels(rv, ctx); err != nil {
+			return err
+		} else if grouped != nil {
+			ctx.rels = append(ctx.rels, grouped...)
+			continue
+		}
 		fromTbl, err := resolveTable(ctx, rv)
 		if err != nil {
 			return err
@@ -946,6 +967,12 @@ func analyzeDelete(s *parser.DeleteStmt, cat catalog.Catalog) error {
 	// can reference their columns. Mirrors analyzeUpdate's FROM handling.
 	// M0097-0076. Use resolveTable (CTE-aware) so modifying CTEs in WITH are found.
 	for _, rv := range s.Using {
+		if grouped, err := groupedJoinRels(rv, ctx); err != nil {
+			return err
+		} else if grouped != nil {
+			ctx.rels = append(ctx.rels, grouped...)
+			continue
+		}
 		useTbl, err := resolveTable(ctx, rv)
 		if err != nil {
 			return err
@@ -958,6 +985,11 @@ func analyzeDelete(s *parser.DeleteStmt, cat catalog.Catalog) error {
 	}
 	if err := analyzeWhere(s.Where, ctx); err != nil {
 		return err
+	}
+	for _, name := range []string{"old", "new"} {
+		if !slices.ContainsFunc(ctx.rels, func(r scopeRel) bool { return r.alias == name || r.alias == "" && r.table.Name == name }) {
+			ctx.rels = append(ctx.rels, scopeRel{table: tbl, alias: name, qualifiedOnly: true, rowVersion: true})
+		}
 	}
 	return analyzeTargets(s.Returning, ctx)
 }
@@ -1539,11 +1571,21 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if strings.EqualFold(x.Type.Name, "date") && (x.Type.Schema == "" || strings.EqualFold(x.Type.Schema, "pg_catalog")) {
 			return catalog.Type{Name: "date"}, nil
 		}
+		// M0149-0001h1a37 sibling, M0149-0001h1a43: a cast to interval IS an
+		// interval, so `ts + '1 s'::interval` takes the timestamp ± interval
+		// arm instead of failing the numeric-operand check as
+		// `timestamp + unknown` (PG: timestamp_pl_interval).
+		if strings.EqualFold(x.Type.Name, "interval") && (x.Type.Schema == "" || strings.EqualFold(x.Type.Schema, "pg_catalog")) {
+			return catalog.Type{Name: "interval"}, nil
+		}
 		return catalog.Type{Name: "unknown"}, nil
 	case *parser.UnaryOp:
 		opTyp, err := analyzeExpr(x.Operand, ctx)
 		if err != nil {
 			return catalog.Type{}, err
+		}
+		if userOperatorNamed(scopeCatalog(ctx), x.Op) {
+			return catalog.Type{Name: "unknown"}, nil
 		}
 		switch x.Op {
 		case parser.OpUnaryNeg:
@@ -1576,6 +1618,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		if err != nil {
 			return catalog.Type{}, err
 		}
+		if userOperatorNamed(scopeCatalog(ctx), x.Op) {
+			return catalog.Type{Name: "unknown"}, nil // the planner selects one
+		}
 		switch x.Op {
 		case parser.OpAnd, parser.OpOr:
 			if !isBooleanLike(leftTyp) || !isBooleanLike(rightTyp) {
@@ -1584,7 +1629,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			if !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) {
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s has incompatible operand types %q and %q", x.Op, leftTyp.Name, rightTyp.Name))
+				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
+					operandTypeDisplayName(x.Left, leftTyp), x.Op, operandTypeDisplayName(x.Right, rightTyp)),
+					"No operator matches the given name and argument types. You might need to add explicit type casts.")
 			}
 			return catalog.Type{Name: "bool"}, nil
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
@@ -1700,6 +1747,16 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				return t, nil
 			}
 			if !isNumericLike(leftTyp) || !isNumericLike(rightTyp) {
+				// An interval operand no arm above accepted (interval + int,
+				// interval - timestamp): PG finds no operator for the pair
+				// (42883, oper_select_candidate), M0149-0001h1a43.
+				if (strings.EqualFold(leftTyp.Name, "interval") || strings.EqualFold(rightTyp.Name, "interval")) &&
+					!isUnknownType(leftTyp) && !isUnknownType(rightTyp) && !leftTyp.IsArray && !rightTyp.IsArray {
+					ae := analyzeError(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
+						operandTypeDisplayName(x.Left, leftTyp), x.Op, operandTypeDisplayName(x.Right, rightTyp)))
+					ae.Hint = "No operator matches the given name and argument types. You might need to add explicit type casts."
+					return catalog.Type{}, ae
+				}
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires numeric operands", x.Op))
 			}
 			// Return the wider type per the coercion lattice
@@ -1777,7 +1834,13 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			leftStr, rightStr := isStringLike(leftTyp), isStringLike(rightTyp)
 			leftByt, rightByt := isByteaOrUnknown(leftTyp), isByteaOrUnknown(rightTyp)
 			if !((leftStr && rightStr) || (leftByt && rightByt)) {
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires string operands", x.Op))
+				op := "~~"
+				if x.Op == parser.OpNotLike {
+					op = "!~~"
+				}
+				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
+					operandTypeDisplayName(x.Left, leftTyp), op, operandTypeDisplayName(x.Right, rightTyp)),
+					"No operator matches the given name and argument types. You might need to add explicit type casts.")
 			}
 			return catalog.Type{Name: "bool"}, nil
 		default:
@@ -1796,6 +1859,9 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			if _, err := analyzeExpr(a, ctx); err != nil {
 				return catalog.Type{}, err
 			}
+		}
+		if x.Operator != nil {
+			return catalog.Type{Name: "unknown"}, nil // the planner looks it up
 		}
 		name := strings.ToLower(x.Name.Name)
 		switch name {
@@ -1836,6 +1902,30 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			// as int8 and no longer compared with a `'…'::date` operand.
 			if len(x.Args) == 0 && x.Name.Schema == "" {
 				return catalog.Type{Name: "date"}, nil
+			}
+			return catalog.Type{Name: "unknown"}, nil
+		case "now", "transaction_timestamp", "statement_timestamp", "clock_timestamp", "current_timestamp":
+			// pg_proc: these return timestamptz (CURRENT_TIMESTAMP [(n)] is the
+			// SQLValueFunction of the same type). Typed `unknown`, `now() -
+			// tscol` fell into the numeric-operand check (psql 001_basic's
+			// `now() - backend_start`). M0095-0004c3.
+			if len(x.Args) <= 1 && (x.Name.Schema == "" || strings.EqualFold(x.Name.Schema, "pg_catalog")) {
+				return catalog.Type{Name: "timestamptz"}, nil
+			}
+			return catalog.Type{Name: "unknown"}, nil
+		case "localtimestamp":
+			if len(x.Args) <= 1 && x.Name.Schema == "" {
+				return catalog.Type{Name: "timestamp"}, nil
+			}
+			return catalog.Type{Name: "unknown"}, nil
+		case "current_time":
+			if len(x.Args) <= 1 && x.Name.Schema == "" {
+				return catalog.Type{Name: "timetz"}, nil
+			}
+			return catalog.Type{Name: "unknown"}, nil
+		case "localtime":
+			if len(x.Args) <= 1 && x.Name.Schema == "" {
+				return catalog.Type{Name: "time"}, nil
 			}
 			return catalog.Type{Name: "unknown"}, nil
 		default:
@@ -2350,7 +2440,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 			// `<rel>.ctid` system-column resolution — NOT allowed for the
 			// `excluded` pseudo-table (qualifiedOnly) since EXCLUDED is not
 			// a stored tuple and has no system columns. M0097-0038.
-			if strings.EqualFold(x.Column, "ctid") && !matched.qualifiedOnly {
+			if strings.EqualFold(x.Column, "ctid") && (!matched.qualifiedOnly || matched.rowVersion) && scopeRelHasCtid(matched) {
 				return catalog.Type{Name: "tid"}, true, nil
 			}
 			// DML CTE tables have no columns registered; the planner
@@ -2431,7 +2521,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		if strings.EqualFold(x.Column, "ctid") {
 			var match *scopeRel
 			for i := range ctx.rels {
-				if ctx.rels[i].qualifiedOnly {
+				if ctx.rels[i].qualifiedOnly || !scopeRelHasCtid(ctx.rels[i]) {
 					continue
 				}
 				if match != nil {
@@ -2455,9 +2545,6 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 func wholeRowTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool) {
 	// Whole-row variable: unqualified column name matches a binding alias → composite (text). M0097-0020.
 	for _, rel := range ctx.rels {
-		if rel.qualifiedOnly {
-			continue
-		}
 		name := rel.alias
 		if name == "" {
 			name = rel.table.Name
@@ -2553,7 +2640,7 @@ func lookupTable(cat catalog.Catalog, rv parser.RangeVar) (*catalog.Table, error
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 	if !ok {
-		return nil, analyzeError(rv.Pos(), "42P01", fmt.Sprintf("relation %q does not exist", rv.Name))
+		return nil, analyzeError(rv.Pos(), "42P01", fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: rv.Schema, Name: rv.Name}))
 	}
 	return tbl, nil
 }
@@ -2589,8 +2676,8 @@ func tableFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string
 }
 
 // userFuncColumns returns the result columns of a user-defined function called
-// in FROM, mirroring planTableFuncRangeVar's user-routine arm (first candidate
-// by name), or nil when tf names no user routine or one of the built-in
+// in FROM, mirroring planTableFuncRangeVar's user-routine arm (by name and
+// number of arguments), or nil when tf names no user routine or one of the built-in
 // functions the planner plans before consulting the routine registry.
 func userFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string, colAliases []string) []catalog.Column {
 	if cat == nil || len(tf.RowsFuncs) > 0 || strings.EqualFold(tf.Name, "generate_series") {
@@ -2611,7 +2698,11 @@ func userFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string,
 	if rs == nil {
 		return nil
 	}
-	for _, r := range rs.LookupByName(parser.ObjectName{Name: tf.Name}) {
+	name := parser.ObjectName{Name: tf.Name}
+	if r, _ := rs.SelectByArity(name, len(tf.Args)); r != nil {
+		return catalog.RoutineResultColumns(cat, r, alias, colAliases)
+	}
+	for _, r := range rs.LookupByName(name) {
 		return catalog.RoutineResultColumns(cat, r, alias, colAliases)
 	}
 	return nil
@@ -2732,6 +2823,22 @@ func tableFuncBaseColumns(tf *parser.TableFuncRef, alias string, colAliases []st
 		// failed to resolve. M0149-0078j.
 		names := []string{"slot_name", "lsn"}
 		types := []string{"name", "pg_lsn"}
+		for i := range names {
+			if i < len(colAliases) && colAliases[i] != "" {
+				names[i] = colAliases[i]
+			}
+		}
+		cols := make([]catalog.Column, len(names))
+		for i := range names {
+			cols[i] = catalog.Column{Name: names[i], Type: catalog.Type{Name: types[i]}, Ordinal: i}
+		}
+		return cols
+	case "pg_control_system":
+		// pg_control_system() → pg_control_version, catalog_version_no,
+		// system_identifier, pg_control_last_modified. Mirrors
+		// planPgControlRecord. M0095-0004b5.
+		names := []string{"pg_control_version", "catalog_version_no", "system_identifier", "pg_control_last_modified"}
+		types := []string{"int4", "int4", "int8", "timestamptz"}
 		for i := range names {
 			if i < len(colAliases) && colAliases[i] != "" {
 				names[i] = colAliases[i]
@@ -3312,11 +3419,70 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			if err != nil {
 				return nil, err
 			}
+			if grouped, err := groupedJoinRels(j.Right, ctx); err != nil {
+				return nil, err
+			} else if grouped != nil {
+				for _, g := range grouped {
+					g.usingHidden = append(append([]string(nil), g.usingHidden...), j.Using...)
+					rels = append(rels, g)
+				}
+				continue
+			}
 			rt = applyRangeVarColumnAliases(j.Right, rt)
 			rels = append(rels, scopeRel{table: rt, alias: j.Right.Alias, usingHidden: j.Using})
 		}
 	}
 	return rels, nil
+}
+
+// joinsMergeColumns reports a USING or NATURAL join inside a parenthesized
+// join. SELECT * leaves out the merged columns of its right sides, so their
+// values cannot be read from it.
+func joinsMergeColumns(rv parser.RangeVar) bool {
+	for _, item := range rv.Subquery.FromExprs {
+		if item.Base.GroupedJoinUnaliased && joinsMergeColumns(item.Base) {
+			return true
+		}
+		for _, j := range item.Joins {
+			if j.Natural || len(j.Using) > 0 || j.Right.GroupedJoinUnaliased && joinsMergeColumns(j.Right) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// groupedJoinRels lists the tables of a parenthesized join without alias, in
+// the order in which SELECT * returns their columns, or nil if rv is something
+// else or merges columns.
+func groupedJoinRels(rv parser.RangeVar, ctx *scope) ([]scopeRel, error) {
+	if !rv.GroupedJoinUnaliased || joinsMergeColumns(rv) {
+		return nil, nil
+	}
+	return buildSelectScopeIn(rv.Subquery, &scope{parent: ctx, cat: ctx.cat})
+}
+
+// GroupedJoinRelations is groupedJoinRels for the planner, whose statement has
+// these CTEs.
+func GroupedJoinRelations(rv parser.RangeVar, cat catalog.Catalog, ctes map[string]*catalog.Table) ([]OuterRelation, error) {
+	return outerRelations(groupedJoinRels(rv, &scope{parent: outerScopeOf(cat), cat: cat, ctes: ctes}))
+}
+
+// SelectRelations lists the relations in FROM of s, a subquery in a statement
+// that has these CTEs.
+func SelectRelations(s *parser.SelectStmt, cat catalog.Catalog, ctes map[string]*catalog.Table) ([]OuterRelation, error) {
+	return outerRelations(buildSelectScopeIn(s, &scope{parent: &scope{parent: outerScopeOf(cat), cat: cat, ctes: ctes}, cat: cat}))
+}
+
+func outerRelations(rels []scopeRel, err error) ([]OuterRelation, error) {
+	if err != nil {
+		return nil, err
+	}
+	out := make([]OuterRelation, len(rels))
+	for i, r := range rels {
+		out[i] = OuterRelation{Table: r.table, Alias: r.alias}
+	}
+	return out, nil
 }
 
 // checkLateralJoinTypeRefs rejects a reference from the right side of a RIGHT
@@ -3631,6 +3797,9 @@ func deriveAnalyzerTargetName(e parser.Expr) string {
 	case *parser.ColumnRef:
 		return x.Column
 	case *parser.FuncCall:
+		if x.Operator != nil {
+			return ""
+		}
 		return strings.ToLower(x.Name.Name)
 	}
 	return ""
@@ -3724,6 +3893,14 @@ func isUnknownType(t catalog.Type) bool {
 
 func isBooleanTypeName(name string) bool {
 	return strings.EqualFold(name, "bool") || strings.EqualFold(name, "boolean")
+}
+
+// userOperatorNamed reports whether CREATE OPERATOR made one with op's symbol.
+func userOperatorNamed(cat catalog.Catalog, op parser.OpCode) bool {
+	if op == parser.OpAnd || op == parser.OpOr || op == parser.OpNot {
+		return false
+	}
+	return catalog.UserOperatorNamed(cat, op.String())
 }
 
 func isBooleanLike(t catalog.Type) bool {
@@ -4408,6 +4585,16 @@ func castFamily(name string) string {
 }
 
 // pgTypeDisplayName is format_type's spelling for the modelled types.
+// operandTypeDisplayName is an operand's type as PG's operator errors print
+// it. An integer literal that fits in int4 is integer (make_const), though the
+// analyzer types every integer literal int8.
+func operandTypeDisplayName(e parser.Expr, t catalog.Type) string {
+	if c, ok := e.(*parser.IntegerConst); ok && c.Value >= math.MinInt32 && c.Value <= math.MaxInt32 {
+		return "integer"
+	}
+	return pgTypeDisplayName(t.Name)
+}
+
 func pgTypeDisplayName(name string) string {
 	switch strings.ToLower(name) {
 	case "int2", "smallint":

@@ -986,6 +986,9 @@ func numericFamilyCastFuncid(fromType, toType uint32) (funcid, resultType uint32
 // built-ins forward-resolve via S0's proc index). Shared by the scalar
 // (resolver_expr.go) and query-scoped (resolver_query.go) resolvers.
 func funcCallGuard(f *parser.FuncCall) error {
+	if f.Operator != nil {
+		return ErrUnsupported
+	}
 	if f.Star || f.Distinct || f.Over != nil || f.Filter != nil ||
 		len(f.OrderBy) != 0 || len(f.WithinGroup) != 0 {
 		return ErrUnsupported

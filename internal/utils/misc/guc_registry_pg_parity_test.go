@@ -136,7 +136,9 @@ func TestRegistryNamesArePGOrGoopgNamespaced(t *testing.T) {
 		if _, ok := pgGUCs[strings.ToLower(v.Name)]; ok {
 			continue
 		}
-		if !strings.HasPrefix(v.Name, "goopg.") {
+		// PL/pgSQL's own parameters (pl_handler.c _PG_init) are PG's too,
+		// defined by the library rather than guc_tables.c. M0095-0004d2.
+		if !strings.HasPrefix(v.Name, "goopg.") && !strings.HasPrefix(v.Name, "plpgsql.") {
 			t.Errorf("%q is neither a PG 18.3 parameter nor in the goopg. namespace", v.Name)
 		}
 	}

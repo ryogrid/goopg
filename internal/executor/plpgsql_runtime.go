@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"regexp"
@@ -23,6 +24,7 @@ func wrapSQLFunctionContext(err error, funcName string, stmtNum int) error {
 	if err == nil {
 		return nil
 	}
+	err = planErrorAsExec(err)
 	var ctx string
 	if stmtNum > 0 {
 		ctx = fmt.Sprintf("SQL function %q statement %d", funcName, stmtNum)
@@ -189,6 +191,9 @@ func followedByDot(s string, j int) bool {
 // plpgsqlFrame is the local variable frame for one routine call.
 // Names are case-insensitive and map to row slots consumed by evalExpr.
 type plpgsqlFrame struct {
+	// cat tells the operators with user-defined overloads, which only the
+	// planner resolves.
+	cat         catalog.Catalog
 	indexByName    map[string]int
 	types          []catalog.Type
 	values         Row
@@ -239,7 +244,7 @@ type plpgsqlTrigCtx struct {
 	TGWhen  string // "before" or "after"
 	TGOp    string // "insert", "update", "delete", "truncate"
 	TGLevel string // "row" or "statement"
-	TGTable string
+	TGRel   *catalog.Table
 	TGArgs  []string // trigger function arguments (TG_ARGV)
 }
 
@@ -457,7 +462,7 @@ func evalStoredRoutineFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	}
 	// PG's planner folds a strict call with a constant NULL argument away, so
 	// that one is never checked (evaluate_function).
-	if r.Strict && slices.ContainsFunc(x.Args, func(a optimizer.Expr) bool { _, isNull := a.(*optimizer.NullConst); return isNull }) {
+	if r.Strict && slices.ContainsFunc(x.Args, isNullConst) {
 		return NullDatum, nil
 	}
 	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
@@ -617,6 +622,13 @@ func executeStoredRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	return dispatchStoredRoutineByLanguage(r, args, ctx, pos)
 }
 
+var cFunctionsForTest map[string]func(*Context, []Datum) (Datum, error)
+
+// SetCFunctionsForTest gives LANGUAGE c functions of unknown libraries an
+// implementation, by name.
+// It must be called while no statement runs.
+func SetCFunctionsForTest(m map[string]func(*Context, []Datum) (Datum, error)) { cFunctionsForTest = m }
+
 // dispatchStoredRoutineByLanguage runs a (non-procedure) stored routine by its
 // implementation language. Split out of executeStoredRoutine so the
 // function-statistics path can wrap it with timing.
@@ -627,7 +639,20 @@ func dispatchStoredRoutineByLanguage(r *catalog.Routine, args []Datum, ctx *Cont
 	case "sql":
 		return executeSQLRoutine(r, args, ctx, pos)
 	case "c":
-		// C-language functions are stored as stubs. Return a type-appropriate
+		f, known, err := lookupCFunction(ctx, r)
+		if err != nil {
+			return NullDatum, err
+		}
+		if known {
+			if args, err = coerceCArgs(r, args, pos, ctx); err != nil {
+				return NullDatum, err
+			}
+			return callCScalar(f, r, args, ctx)
+		}
+		if f := cFunctionsForTest[strings.ToLower(r.Name)]; f != nil {
+			return f(ctx, args)
+		}
+		// A function of a library that is not built in is a stub. Return a type-appropriate
 		// default: true for bool (most C regress functions test things that pass),
 		// NULL for everything else.
 		switch strings.ToLower(r.ReturnType.Name) {
@@ -830,6 +855,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
@@ -946,7 +972,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			// Several output parameters make the result a record of the final
 			// row's columns (M0146-0165).
 			if routineOutParamCount(r) > 1 {
-				out = NewStringDatum(recordText(row))
+				out = NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row)))
 			}
 			if _, nextErr2 := op.Next(); nextErr2 != EOF {
 				if nextErr2 != nil {
@@ -1006,6 +1032,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
@@ -1108,6 +1135,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
@@ -1186,13 +1214,13 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				continue
 			}
 			if compositeCols != nil && len(row) > 1 {
-				out = append(out, NewStringDatum(rowToCompositeText(compositeCols, row)))
+				out = append(out, NewStringDatum(rowToCompositeText(ctx, compositeCols, row)))
 				continue
 			}
 			// Several output parameters (OUT, INOUT or RETURNS TABLE columns):
 			// each row is a record of them (M0146-0165).
 			if nOut > 1 {
-				out = append(out, NewStringDatum(recordText(row)))
+				out = append(out, NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row))))
 				continue
 			}
 			coerced, err := coerceDatumToType(row[0], retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
@@ -1279,7 +1307,7 @@ func routineOutParamCount(r *catalog.Routine) int {
 // end of its body: the single output variable's value, or a record of all of
 // them in declaration order (pl_exec.c: the out-parameter row is the
 // function's result). An unnamed output is NULL.
-func plpgsqlOutParamResult(r *catalog.Routine, frame *plpgsqlFrame) Datum {
+func plpgsqlOutParamResult(ctx *Context, r *catalog.Routine, frame *plpgsqlFrame) Datum {
 	var vals []Datum
 	for i, mode := range r.ArgModes {
 		if mode != "o" && mode != "b" {
@@ -1296,13 +1324,14 @@ func plpgsqlOutParamResult(r *catalog.Routine, frame *plpgsqlFrame) Datum {
 	if len(vals) == 1 {
 		return vals[0]
 	}
-	return NewStringDatum(recordText(vals))
+	return NewStringDatum(recordText(regFieldsAsNames(ctx, routineOutTypeNames(r), vals)))
 }
 
 func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos int) ([]Datum, error) {
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
 	inTypes, inNames := routineInputParams(r)
+	ctx.loadPLpgSQL()
 	// STRICT: if any argument is NULL, return empty set without executing the body.
 	if r.Strict {
 		for _, arg := range args {
@@ -1323,10 +1352,12 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
+	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
 	frame := newPLpgSQLFrame()
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
@@ -1351,7 +1382,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 		typ := catalogTypeFromColumnType(d.Type)
 		value := NullDatum
 		if d.Default != nil {
-			value, err = evalPLpgSQLExpr(d.Default, frame, child)
+			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, child)
 			if err != nil {
 				return nil, err
 			}
@@ -1625,6 +1656,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	if strings.ToLower(r.Language) != "plpgsql" {
 		return Datum{}, &ExecError{Code: "0A000", Pos: pos, Message: fmt.Sprintf("function language %q is not executable in v0", r.Language)}
 	}
+	ctx.loadPLpgSQL()
 	// STRICT: if any argument is NULL, return NULL without executing the body.
 	if r.Strict {
 		for _, arg := range args {
@@ -1640,12 +1672,14 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	routineCommandCounterIncrement(child, r)
 	// Reset notices so TakeNotices propagates only new ones from this call,
 	// not the parent's accumulated notices. M0100-0005.
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
+	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
 	frame := newPLpgSQLFrame()
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
@@ -1678,7 +1712,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		typ := catalogTypeFromColumnType(d.Type)
 		value := NullDatum
 		if d.Default != nil {
-			value, err = evalPLpgSQLExpr(d.Default, frame, child)
+			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, child)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -1713,7 +1747,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	// A function with output parameters returns them on reaching the end of its
 	// body; there is no "control reached end" error (M0146-0165).
 	if hasOut {
-		return plpgsqlOutParamResult(r, frame), nil
+		return plpgsqlOutParamResult(ctx, r, frame), nil
 	}
 	// VOID functions may fall off the end without an explicit RETURN. M0097-0025.
 	if strings.EqualFold(r.ReturnType.Name, "void") {
@@ -1738,8 +1772,26 @@ const (
 	flowReturnTriggerNull
 )
 
+// returns reports whether the flow leaves the function (PLPGSQL_RC_RETURN), as
+// opposed to a loop.
+func (f controlFlow) returns() bool {
+	switch f {
+	case flowReturn, flowReturnTriggerOld, flowReturnTriggerNew, flowReturnTriggerNull:
+		return true
+	}
+	return false
+}
+
 func executePLpgSQLStmtList(stmts []plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFrame, ctx *Context) (Datum, controlFlow, error) {
+	// exec_stmts: CHECK_FOR_INTERRUPTS for an empty list too, so that every
+	// loop can be cancelled.
+	if len(stmts) == 0 {
+		return Datum{}, flowNone, checkInterrupts(ctx)
+	}
 	for _, stmt := range stmts {
+		if err := checkInterrupts(ctx); err != nil {
+			return Datum{}, flowNone, err
+		}
 		res, flow, err := executePLpgSQLStmt(stmt, r, frame, ctx)
 		if err != nil || flow != flowNone {
 			return res, flow, err
@@ -1797,7 +1849,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if !ok {
 			return Datum{}, flowNone, &ExecError{Code: "42703", Pos: s.Pos(), Message: fmt.Sprintf("variable %q does not exist", s.Target)}
 		}
-		v, err := evalPLpgSQLExpr(s.Value, frame, ctx)
+		v, err := evalPLpgSQLAssigned(s.Value, frame.types[idx], frame, ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -1906,7 +1958,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow == flowReturn {
+			if flow.returns() {
 				return res, flow, nil
 			}
 			if flow == flowExit {
@@ -1930,7 +1982,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow == flowReturn {
+			if flow.returns() {
 				return res, flow, nil
 			}
 			if flow == flowExit {
@@ -2004,7 +2056,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				if err != nil {
 					return Datum{}, flowNone, err
 				}
-				if flow == flowReturn {
+				if flow.returns() {
 					return res, flow, nil
 				}
 				if flow == flowExit {
@@ -2021,7 +2073,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				if err != nil {
 					return Datum{}, flowNone, err
 				}
-				if flow == flowReturn {
+				if flow.returns() {
 					return res, flow, nil
 				}
 				if flow == flowExit {
@@ -2068,10 +2120,16 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// PG rejects with SQLSTATE 2D000 (invalid transaction termination).
 		// M0118-0008 (plpgsql-toast).
 		if ctx.PLpgSQLCommitChain == nil {
-			return Datum{}, flowNone, &ExecError{Code: "2D000", Pos: s.Pos(),
-				Message: "invalid transaction termination"}
+			return Datum{}, flowNone, &ExecError{Code: "2D000", Message: "invalid transaction termination"}
 		}
-		if err := ctx.PLpgSQLCommitChain(s.Rollback); err != nil {
+		if sess, ok := ctx.Session.(*BasicSession); ok && sess.SavepointDepth() > 0 {
+			verb := "commit"
+			if s.Rollback {
+				verb = "roll back"
+			}
+			return Datum{}, flowNone, &ExecError{Code: "2D000", Message: "cannot " + verb + " while a subtransaction is active"}
+		}
+		if err := ctx.PLpgSQLCommitChain(ctx, s.Rollback); err != nil {
 			return Datum{}, flowNone, err
 		}
 		return Datum{}, flowNone, nil
@@ -2112,7 +2170,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			// With output parameters a bare RETURN returns them (M0146-0165).
 			if !r.IsProcedure && routineHasOutParams(r) {
-				return plpgsqlOutParamResult(r, frame), flowReturn, nil
+				return plpgsqlOutParamResult(ctx, r, frame), flowReturn, nil
 			}
 			if !strings.EqualFold(r.ReturnType.Name, "void") {
 				return Datum{}, flowNone, &ExecError{
@@ -2165,7 +2223,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			// Used by RETURNS TABLE functions. M0097-0028. Non-string outputs
 			// render through their output function (M0146-0165).
 			if routineHasOutParams(r) {
-				frame.returnNextRows = append(frame.returnNextRows, plpgsqlOutParamResult(r, frame))
+				frame.returnNextRows = append(frame.returnNextRows, plpgsqlOutParamResult(ctx, r, frame))
 			}
 			return Datum{}, flowNone, nil
 		}
@@ -2226,6 +2284,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			} else if len(row) > 1 {
 				// Pack multi-column row as PostgreSQL composite text (v1,v2,...).
 				// Use datumForCompositeText for correct integer/bool/etc. formatting.
+				row = regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row)
 				var buf strings.Builder
 				buf.WriteByte('(')
 				for i, d := range row {
@@ -2271,13 +2330,23 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			dynSQL = strings.ReplaceAll(dynSQL, placeholder, plpgsqlFormatDynArg(argDatum))
 		}
 
-		// 3. Execute the dynamic SQL and optionally capture INTO var.
+		// 3. Execute the dynamic SQL and optionally capture INTO var. A CALL in
+		// it is atomic (exec_stmt_dynexecute does not set allow_nonatomic).
+		chain := ctx.PLpgSQLCommitChain
+		ctx.PLpgSQLCommitChain = nil
+		defer func() { ctx.PLpgSQLCommitChain = chain }()
 		stmts, perr := parser.Parse(dynSQL)
 		if perr != nil || len(stmts) == 0 {
 			if s.IntoVar == "" {
 				return Datum{}, flowNone, nil // best-effort; ignore parse failures for side-effect EXECUTE
 			}
 			return Datum{}, flowNone, nil
+		}
+		switch stmts[0].(type) {
+		case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
+			*parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt,
+			*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt:
+			return Datum{}, flowNone, &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
 		}
 		plan, perr := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
 		if perr != nil {
@@ -2610,7 +2679,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow == flowReturn || flow == flowReturnTriggerOld || flow == flowReturnTriggerNew || flow == flowReturnTriggerNull {
+			if flow.returns() {
 				return v, flow, nil
 			}
 			if flow == flowExit {
@@ -2629,7 +2698,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				// The same evaluation and assignment coercion as an
 				// outer DECLARE (M0146-0080). The lowered-only path
 				// ignored sublink defaults and every evaluation error.
-				v, err := evalPLpgSQLExpr(d.Default, frame, ctx)
+				v, err := evalPLpgSQLAssigned(d.Default, typ, frame, ctx)
 				if err != nil {
 					return Datum{}, flowNone, err
 				}
@@ -2641,11 +2710,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			_ = frame.add(strings.ToLower(d.Name), typ, val)
 		}
-		_, flow, err := executePLpgSQLStmtList(s.Statements, r, frame, ctx)
-		if err != nil {
-			return Datum{}, flowNone, err
-		}
-		return Datum{}, flow, nil
+		return executePLpgSQLStmtList(s.Statements, r, frame, ctx)
 
 	case *plpgsql.GetDiagStmt:
 		// GET [CURRENT | STACKED] DIAGNOSTICS (pl_exec.c exec_stmt_getdiag).
@@ -2696,7 +2761,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 	case *plpgsql.ExceptionBlock:
 		// BEGIN...EXCEPTION...END — try/catch block. M0097-0012.
 		// Execute TryBody; if it errors, try matching handlers.
-		v, flow, err := executePLpgSQLStmtList(s.TryBody, r, frame, ctx)
+		var v Datum
+		var flow controlFlow
+		err := runInSubxact(ctx, func() (err error) {
+			v, flow, err = executePLpgSQLStmtList(s.TryBody, r, frame, ctx)
+			return err
+		})
 		if err == nil {
 			return v, flow, nil
 		}
@@ -2712,6 +2782,10 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// Try each handler.
 		for _, h := range s.Handlers {
 			if exceptionHandlerMatches(h.Conditions, sqlstate, condName) {
+				if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
+					// The handler has consumed the cancel or timeout.
+					ctx.Ctx = context.WithoutCancel(ctx.Ctx)
+				}
 				// Bind the special diagnostic variables SQLERRM / SQLSTATE so the
 				// handler body can reference them (e.g. RAISE WARNING 'got: %',
 				// regexp_replace(sqlerrm, …)). Mirrors PostgreSQL's exception block.
@@ -2875,6 +2949,21 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 	return row[0], nil
 }
 
+// evalPLpgSQLAssigned is evalPLpgSQLExpr for a variable of type typ. A reg* value,
+// which is an OID here, becomes a name in a string variable.
+func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
+	v, err := evalPLpgSQLExpr(e, frame, ctx)
+	if err != nil || v.Kind != KindInt || typ.IsArray || !isTextTypeName(typ.Name) {
+		return v, err
+	}
+	if pe, lerr := lowerPLpgSQLExpr(e, frame); lerr == nil {
+		if from := optimizer.ExprType(pe); !from.IsArray && isRegIdentifierTypeName(from.Name) {
+			return NewStringDatum(RegOutSession(ctx, from.Name, uint32(v.Int))), nil
+		}
+	}
+	return v, nil
+}
+
 func evalPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
 	// A top-level scalar subquery (`x := (SELECT ...)`) cannot be lowered to a
 	// planner.Expr — it must be planned and executed against the live catalog to
@@ -2889,6 +2978,9 @@ func evalPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 			sq = bound
 		}
 		return evalScalarSubquery(sq, ctx)
+	}
+	if frame != nil && frame.cat == nil && ctx != nil && ctx.Catalog != nil {
+		frame.cat = ctxPlanCatalogBase(ctx)
 	}
 	pe, err := lowerPLpgSQLExpr(e, frame)
 	if err != nil {
@@ -3161,12 +3253,18 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		return nil, &ExecError{Code: "42601", Pos: x.Pos(), Message: "'*' is not allowed in PL/pgSQL expression context"}
 	case *parser.UnaryOp:
+		if frame.overloaded(x.Op) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
+		}
 		op, err := lowerPLpgSQLExpr(x.Operand, frame)
 		if err != nil {
 			return nil, err
 		}
 		return &optimizer.UnaryOp{Op: x.Op, Operand: op}, nil
 	case *parser.BinaryOp:
+		if frame.overloaded(x.Op) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
+		}
 		left, err := lowerPLpgSQLExpr(x.Left, frame)
 		if err != nil {
 			return nil, err
@@ -3187,6 +3285,9 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		return optimizer.NewCastExprFromParser(x, operand), nil
 	case *parser.FuncCall:
+		if x.Operator != nil {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "user-defined operators are not supported here"})
+		}
 		if x.Over != nil {
 			return nil, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "window function calls are not supported in PL/pgSQL expressions in v0"}
 		}
@@ -3591,7 +3692,7 @@ func isIntervalTypeName(name string) bool {
 // injectTriggerVars adds OLD/NEW column values as mangled frame variables
 // "_old_<colname>" / "_new_<colname>" so lowerPLpgSQLExpr can resolve
 // OLD.col / NEW.col references. M0096-0012.
-func injectTriggerVars(frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
+func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
 	for i, col := range trig.Cols {
 		colKey := strings.ToLower(col.Name)
 		typ := normalizeCatalogType(col.Type)
@@ -3616,8 +3717,15 @@ func injectTriggerVars(frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
 	_ = frame.add("tg_when", strType, NewStringDatum(trig.TGWhen))
 	_ = frame.add("tg_level", strType, NewStringDatum(trig.TGLevel))
 	_ = frame.add("tg_op", strType, NewStringDatum(trig.TGOp))
-	_ = frame.add("tg_table_name", strType, NewStringDatum(trig.TGTable))
-	_ = frame.add("tg_relname", strType, NewStringDatum(trig.TGTable))
+	schema := trig.TGRel.Schema
+	if schema == "" {
+		schema = "public"
+	}
+	_ = frame.add("tg_relid", catalog.Type{Name: "oid"}, NewIntDatum(int64(trig.TGRel.OID)))
+	_ = frame.add("tg_table_name", strType, NewStringDatum(trig.TGRel.Name))
+	_ = frame.add("tg_relname", strType, NewStringDatum(trig.TGRel.Name))
+	_ = frame.add("tg_table_schema", strType, NewStringDatum(schema))
+	_ = frame.add("tg_nargs", catalog.Type{Name: "int4"}, NewIntDatum(int64(len(trig.TGArgs))))
 	// Inject tg_argv as a text[] array (0-based indexing per PG convention).
 	// Build as "{arg0,arg1,...}" text array. Individual elements are quoted if
 	// they contain commas, braces, or backslashes.
@@ -3644,12 +3752,12 @@ func injectTriggerVars(frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
 	// variable undefined failed the whole statement with "column new does
 	// not exist" (M0146-0076).
 	if trig.OldRow != nil {
-		_ = frame.add("old", strType, NewStringDatum(rowToCompositeText(trig.Cols, trig.OldRow)))
+		_ = frame.add("old", strType, NewStringDatum(rowToCompositeText(ctx, trig.Cols, trig.OldRow)))
 	} else {
 		_ = frame.add("old", strType, NullDatum)
 	}
 	if trig.NewRow != nil {
-		_ = frame.add("new", strType, NewStringDatum(rowToCompositeText(trig.Cols, trig.NewRow)))
+		_ = frame.add("new", strType, NewStringDatum(rowToCompositeText(ctx, trig.Cols, trig.NewRow)))
 	} else {
 		_ = frame.add("new", strType, NullDatum)
 	}
@@ -3675,6 +3783,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		// postgres/src/backend/commands/trigger.c ExecCallTriggerFunc.
 		return nil, false, nil
 	}
+	ctx.loadPLpgSQL()
 	block, err := parsePLpgSQLBody(r.Body)
 	if err != nil {
 		return nil, false, &ExecError{Code: "P0000", Message: fmt.Sprintf("invalid trigger body for %s: %v", r.QualifiedName(), err)}
@@ -3687,6 +3796,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 		routineCommandCounterIncrement(child, r)
 		child.TriggerDepth = ctx.TriggerDepth + 1
 		// Clear inherited notices so the child accumulates only its own;
@@ -3696,13 +3806,13 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	}
 	frame := newPLpgSQLFrame()
 	frame.trig = trig
-	injectTriggerVars(frame, trig)
+	injectTriggerVars(ctx, frame, trig)
 	// Process DECLARE section.
 	for _, d := range block.Declarations {
 		typ := catalogTypeFromColumnType(d.Type)
 		value := NullDatum
 		if d.Default != nil {
-			value, err = evalPLpgSQLExpr(d.Default, frame, child)
+			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, child)
 			if err != nil {
 				return nil, false, err
 			}
@@ -4112,6 +4222,11 @@ func raiseDatumText(val Datum, lowered optimizer.Expr, ctx *Context) string {
 		}
 		return RegtypeName(cat, uint32(val.Int), func(s string) bool { return !RegObjectSchemaVisible(ctx, s) })
 	}
+	if val.Kind == KindInt && lowered != nil && ctx != nil {
+		if t := optimizer.ExprType(lowered); !t.IsArray && isRegIdentifierTypeName(t.Name) {
+			return RegOutSession(ctx, t.Name, uint32(val.Int))
+		}
+	}
 	// DATE/TIMESTAMP/TIMESTAMPTZ render per the session's datestyle
 	// (formatDatumDateStyle falls back to Format() for other kinds).
 	return formatDatumDateStyle(val, ctx)
@@ -4233,15 +4348,17 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 		return nil
 	}
 	if level == "warning" {
-		if code != "" || hint != "" {
-			c := code
-			if c == "" {
-				c = "01000"
-			}
-			ctx.AddWarningWithHint(c, msg, hint)
-		} else {
-			ctx.AddWarning(msg)
+		if code == "" {
+			code = "01000"
 		}
+		ctx.AddWarningFields(code, msg, detail, hint, "")
+		return nil
+	}
+	if severity := map[string]string{"info": "INFO", "log": "LOG", "debug": "DEBUG1"}[level]; severity != "" && ctx.SendNotice != nil {
+		if code == "" {
+			code = "00000"
+		}
+		ctx.SendNotice(severity, code, msg, detail, hint, "")
 		return nil
 	}
 	ctx.AddNoticeFields(code, msg, detail, hint)
@@ -4371,6 +4488,11 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 	// Pass 2: substitute bare variable names (skip string/quoted literals, skip qualified names).
 	var out strings.Builder
 	i = 0
+	// Every caller passes a whole statement, whose first word is its command
+	// keyword (`COMMENT ON ...`, `SELECT ...`), never a ColumnRef -- so it is
+	// never a variable reference even when a variable shares the name
+	// (plpgsql.sql unreserved_test declares `comment int`). M0095-0004i8.
+	firstWord := true
 	for i < len(s1) {
 		switch {
 		case s1[i] == '\'':
@@ -4408,6 +4530,18 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 			// Skip if preceded by '.' (qualified name) or followed by '.' or '['.
 			preceded := i > 0 && s1[i-1] == '.'
 			followed := j < len(s1) && (s1[j] == '.' || s1[j] == '[')
+			// A word followed by '(' is a function call or a keyword construct
+			// (`EXISTS (SELECT ...)`), never a ColumnRef, so PL/pgSQL's
+			// plpgsql_pre_column_ref hook never sees it and no variable is
+			// substituted -- even when a variable has the same name.
+			// M0095-0004i8.
+			if k := skipSQLSpace(s1, j); k < len(s1) && s1[k] == '(' {
+				followed = true
+			}
+			if firstWord {
+				firstWord = false
+				followed = true
+			}
 			varName := s1[i:j]
 			// Qualified record-field reference: `r.field` where `r` is a
 			// record/composite PL/pgSQL variable. Substitute the whole
@@ -4536,48 +4670,15 @@ func plpgsqlExtractMsgText(msg string) string {
 	return msg
 }
 
-// rowToCompositeText formats a row as PostgreSQL composite type text notation:
-// "(val1,val2,...)" with double-quoting for values that contain special characters.
-// Used for RAISE NOTICE '... %', OLD / NEW substitution. M0100-0005.
-func rowToCompositeText(cols []catalog.Column, row Row) string {
-	var sb strings.Builder
-	sb.WriteByte('(')
-	for i, d := range row {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		if i >= len(cols) {
-			break
-		}
-		if d.IsNull() {
-			// NULL renders as empty (no quotes)
-			continue
-		}
-		s := d.Format() // Format() returns correct representation for all kinds (int, float, text)
-		// Quote if the value contains comma, parens, whitespace, double-quote,
-		// backslash, or is empty — matching PostgreSQL's composite output rules.
-		needsQuote := len(s) == 0
-		for _, c := range s {
-			if c == ',' || c == '(' || c == ')' || c == '"' || c == '\\' || c == ' ' || c == '\t' || c == '\n' {
-				needsQuote = true
-				break
-			}
-		}
-		if needsQuote {
-			sb.WriteByte('"')
-			for _, c := range s {
-				if c == '"' || c == '\\' {
-					sb.WriteByte('\\')
-				}
-				sb.WriteRune(c)
-			}
-			sb.WriteByte('"')
-		} else {
-			sb.WriteString(s)
+// rowToCompositeText is the text of a row as record_out writes it.
+func rowToCompositeText(ctx *Context, cols []catalog.Column, row Row) string {
+	parts := make([]string, min(len(row), len(cols)))
+	for i := range parts {
+		if !row[i].IsNull() {
+			parts[i] = recordFieldQuote(sessionFieldText(ctx, cols[i].Type, row[i]))
 		}
 	}
-	sb.WriteByte(')')
-	return sb.String()
+	return "(" + strings.Join(parts, ",") + ")"
 }
 
 // ── Composite type helpers (M0097-composite) ─────────────────────────────────
@@ -4624,4 +4725,13 @@ func updateCompositeField(current Datum, fieldIdx, nFields int, newVal Datum) Da
 		parts[fieldIdx] = newVal.Format()
 	}
 	return NewStringDatum("(" + strings.Join(parts, ",") + ")")
+}
+
+// skipSQLSpace returns the index of the first non-whitespace byte of s at or
+// after i.
+func skipSQLSpace(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\f') {
+		i++
+	}
+	return i
 }

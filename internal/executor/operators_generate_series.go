@@ -286,7 +286,7 @@ func newDatumSeries(typeName string, args [4]Datum, hasStep, hasZone bool, ctx *
 	if target == "timestamptz" {
 		s.zone = timeZoneFromCtx(ctx)
 		if hasZone {
-			if s.zone, err = lookupTimeZoneName(args[3].StringValue()); err != nil {
+			if s.zone, err = lookupTimeZoneName(ctx, args[3].StringValue()); err != nil {
 				return nil, err
 			}
 		}

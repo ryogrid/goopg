@@ -83,6 +83,10 @@ type lateralJoinStream struct {
 	emitOuter bool // SEMI or ANTI: emit the outer row alone
 	antiEmit  bool // ANTI: emit iff no inner tuple qualified
 
+	// keepRight is set for a foreign scan: opening it again without a Close is
+	// ExecReScanForeignScan, which keeps the wrapper's state.
+	keepRight bool
+
 	phase        int
 	outerRow     Row
 	outerMatched bool
@@ -132,6 +136,7 @@ func (o *joinOp) openLateral(ctx *Context) error {
 		fillOuter: o.plan.Type == optimizer.JoinTypeLeft,
 		emitOuter: o.plan.Type == optimizer.JoinTypeSemi || o.plan.Type == optimizer.JoinTypeAnti,
 		antiEmit:  o.plan.Type == optimizer.JoinTypeAnti,
+		keepRight: scansForeignTable(o.plan.Right),
 	}
 	if bindable, ok := o.right.(lateralBindable); ok {
 		m.bindable = bindable
@@ -179,7 +184,7 @@ func (m *lateralJoinStream) next() (Row, error) {
 		m.steps++
 		if m.steps&0xFF == 1 && m.o.ctx != nil && m.o.ctx.Ctx != nil {
 			if err := m.o.ctx.Ctx.Err(); err != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(err)
 			}
 		}
 		var (
@@ -327,6 +332,10 @@ func (m *lateralJoinStream) finishOuter() (Row, bool, error) {
 // an operator that flushes on Close can still resolve the outer row.
 func (m *lateralJoinStream) closeRight() {
 	if !m.rightOpen {
+		return
+	}
+	if m.keepRight {
+		m.rightOpen = false // joinOp.Close closes it
 		return
 	}
 	m.bindOuter()

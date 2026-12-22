@@ -45,28 +45,14 @@ type lexerState struct {
 	endMark  int    // optional explicit span end (>=0); set by with_data_kw
 	genSpanEnd int  // span end for a generated-column expression: the ')' position
 
-	// lastIntervalNode / lastIntervalRaw remember the most recent
-	// `INTERVAL SCONST` reduction so `AT TIME ZONE INTERVAL '...'` can recover
-	// the literal's RAW body. Legacy deliberately degrades that zone to a plain
-	// StringConst (select.go:2442: "the standard interval parser only handles
-	// day/month/year units, so INTERVAL '00:00' / '-10:00' fall through here as
-	// strings"), and the body is not recoverable from the IntervalLit node.
-	// A single slot is enough, and is exact: the check is POINTER identity
-	// against the zone expression, so `AT TIME ZONE 'UTC' + interval '1 day'`
-	// — whose zone is a BinaryOp, not the interval node — correctly does not
-	// match.
-	lastIntervalNode Expr
-	lastIntervalRaw  string
-	// lastIntervalLitPos is the SCONST's own offset: the degraded zone is a
-	// StringConst anchored at the LITERAL, while the IntervalLit it replaces
-	// is anchored at the INTERVAL keyword.
-	lastIntervalLitPos int
-
 	// intoFor maps a simple_select's SelectStmt to the `SELECT ... INTO name`
 	// target recorded for it. Keyed by POINTER rather than kept in a single
 	// slot because the INTO clause is parsed BEFORE the FROM list, so an outer
 	// select's target is already recorded when an inner subquery reduces.
 	intoFor map[*SelectStmt]*intoTarget
+	// policySQL is the source text of a CREATE POLICY's USING and WITH CHECK
+	// expressions. M0149-0122.
+	policySQL [2]string
 	prevPos  int    // absolute Pos of the token before that (mid-rule pos capture)
 
 	// base_yylex one-token pushback (base_yylex.go)
@@ -129,6 +115,21 @@ func (l *lexerState) spanTextUpTo(end int) string {
 		return ""
 	}
 	return strings.TrimSpace(l.src[l.spanStart:end])
+}
+
+// notePolicySQL keeps src[start:end], a policy expression without its
+// parentheses, for takePolicySQL.
+func (l *lexerState) notePolicySQL(i, start, end int) {
+	if start >= 0 && start <= end && end <= len(l.src) {
+		l.policySQL[i] = strings.TrimSpace(l.src[start:end])
+	}
+}
+
+// takePolicySQL returns the USING and WITH CHECK texts and forgets them.
+func (l *lexerState) takePolicySQL() (using, check string) {
+	using, check = l.policySQL[0], l.policySQL[1]
+	l.policySQL = [2]string{}
+	return using, check
 }
 
 // lexResult is one mapped terminal plus its semantic values and position.

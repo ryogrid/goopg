@@ -112,9 +112,9 @@ func coerceUnknownLit(n *ExprNode, left, right *Datum) bool {
 // plain-equality loop of evalInExprScalarRow: entry i is valid when its Kind
 // is k, and the zero Datum where the item is not a string literal or does
 // not parse. Only the kinds whose compareEq arm is compareDatum itself are
-// served — numeric (its own arm) and date/timestamp/interval (the cross-kind
-// fallback); compareEq compares an integer to a string as text, so KindInt
-// is not. The item is bpchar-normalised first exactly as the loop does
+// served — numeric (its own arm) and integer, date/timestamp and interval
+// (the cross-kind fallback; integers joined it in P0-E10, when compareEq
+// stopped comparing an integer to a string as text). The item is bpchar-normalised first exactly as the loop does
 // (comparisonOperandsAsBpchar never touches the non-string operand, so a
 // NULL stands in for it). The list is per statement and private to its
 // Context, so the cache is filled lazily.
@@ -123,7 +123,7 @@ func (c *inListConst) coercedItems(k DatumKind, opBP int64, opLit bool) []Datum 
 		return nil
 	}
 	switch k {
-	case KindTime, KindInterval, KindNumeric:
+	case KindTime, KindInterval, KindNumeric, KindInt:
 	default:
 		return nil
 	}

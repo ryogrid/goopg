@@ -60,7 +60,9 @@ func TestSampleConfigCoversRegistry(t *testing.T) {
 	sampleEntries := parseSampleEntries(t, sample)
 
 	for _, v := range reg.All() {
-		if v.Flags&FlagDisallowInFile != 0 {
+		// GUC_NOT_IN_SAMPLE: PG's sample omits them too (PL/pgSQL's
+		// custom variables).
+		if v.Flags&(FlagDisallowInFile|FlagNotInSample) != 0 {
 			continue
 		}
 		if _, ok := sampleEntries[strings.ToLower(v.Name)]; !ok {

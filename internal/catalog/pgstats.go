@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 )
@@ -52,16 +53,20 @@ func (c *InMemory) PGStatsRowsForDBOid(dbOid uint32) [][]string {
 	out := make([][]string, 0, len(keys))
 	for _, k := range keys {
 		t := c.ns(dbOid).tables[k]
-		if t == nil || t.Stats == nil || len(t.Stats.Columns) == 0 {
+		if t == nil || t.Stats == nil || len(t.Stats.Columns)+len(t.Stats.InhColumns) == 0 {
 			continue
 		}
 		schema := t.Schema
 		if schema == "" {
 			schema = "public"
 		}
-		for i, cs := range t.Stats.Columns {
+		for n, cs := range slices.Concat(t.Stats.Columns, t.Stats.InhColumns) {
+			i, inherited := n, "f"
+			if n >= len(t.Stats.Columns) {
+				i, inherited = n-len(t.Stats.Columns), "t"
+			}
 			if i >= len(t.Columns) {
-				break
+				continue
 			}
 			col := t.Columns[i]
 			// SET STATISTICS 0 disables collection: examine_attribute returns
@@ -119,7 +124,7 @@ func (c *InMemory) PGStatsRowsForDBOid(dbOid uint32) [][]string {
 				schema,    // 0:  schemaname
 				t.Name,    // 1:  tablename
 				col.Name,  // 2:  attname
-				"f",       // 3:  inherited (stainherit=false; goopg has no inheritance stats)
+				inherited, // 3:  inherited (stainherit)
 				nullFrac,  // 4:  null_frac
 				avgWidth,  // 5:  avg_width (M0128-P3.1)
 				nDistinct, // 6:  n_distinct

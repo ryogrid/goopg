@@ -20,7 +20,6 @@ package postmaster
 // is still open at the time the second session tries the same key.
 
 import (
-	"context"
 	"sort"
 	"strings"
 	"sync"
@@ -38,13 +37,12 @@ import (
 )
 
 // cursorEntry holds the state of an open SQL cursor. M0097-0042.
-// The cursor is materialised lazily: on the first FETCH the server
-// executes the stored SELECT, buffers all rows, and sets Materialized.
-// Subsequent FETCHes advance/retreat Pos without re-running the query.
+// DECLARE opens the plan (openCursor); each FETCH pulls the rows it
+// needs into Rows and advances/retreats Pos.
 // Pos is the *next* row index for a forward fetch; ranges [0, len(Rows)].
 type cursorEntry struct {
 	SQL          string         // raw SQL containing the DECLARE … FOR <select>
-	Rows         []executor.Row // all result rows, nil until Materialized
+	Rows         []executor.Row // rows pulled so far
 	Schema       optimizer.Schema // output schema from the first execution
 	Pos          int            // current position: 0 = before first row, len(Rows) = past last
 	// AtEnd distinguishes "positioned past the last row" from "at the last
@@ -55,11 +53,16 @@ type cursorEntry struct {
 	// lockstep with Rows: TIDs[i] is the ctid of Rows[i]. Used to resolve
 	// UPDATE/DELETE … WHERE CURRENT OF at dispatch time. M0134-0074.
 	TIDs []storage.ItemPointer
-	Materialized bool
 	// portal is the cursor's open plan while it still has rows to give
 	// (nil once exhausted, closed, or for a cursor materialised eagerly).
 	// FETCH pulls from it on demand (fillCursor). M0149-0031b.
 	portal *cursorPortal
+	// hold is WITH HOLD (CURSOR_OPT_HOLD).
+	hold bool
+	// held marks a cursor its creating transaction has committed (portal
+	// createSubid == InvalidSubTransactionId): it holds all its rows and no
+	// later transaction end touches it.
+	held bool
 }
 
 // connTxState is the per-connection explicit-transaction holder.
@@ -127,22 +130,9 @@ type connTxState struct {
 	// inside the current explicit transaction.  They are "unsafe" until COMMIT.
 	// map[enumTypeName][label]=true.  Cleared on COMMIT/ROLLBACK (End()).
 	PendingEnumValues map[string]map[string]bool
-	// PendingEnumRenames tracks ALTER TYPE … RENAME TO within the current tx.
-	// On ROLLBACK, reversed in reverse order.  Cleared on COMMIT/ROLLBACK. M0097-0022.
-	PendingEnumRenames []executor.EnumRenameEntry
 	// PendingCreatedEnums tracks CREATE TYPE … AS ENUM within the current tx.
-	// On ROLLBACK, created types are dropped.  map[name(lowercase)]=true.  M0097-0022.
+	// map[name(lowercase)]=true.  M0097-0022.
 	PendingCreatedEnums map[string]bool
-	// PendingCreatedComposites tracks CREATE TYPE … AS (...) within the current
-	// tx.  On ROLLBACK, created composite types are dropped.
-	// map[name(lowercase)]=true.  DU-002 slice 244.
-	PendingCreatedComposites map[string]bool
-	// PendingCreatedRangeTypes tracks CREATE TYPE … AS RANGE within the
-	// current tx.  On ROLLBACK, created range types are dropped.  Mirrors
-	// PendingCreatedComposites — range types had no undo tracking at all
-	// until this field was added.  map[name(lowercase)]=true.  M0122-0007 4e
-	// follow-up (fifth loop).
-	PendingCreatedRangeTypes map[string]bool
 	// NonSuperuserRole is the effective role's name when that role is not a
 	// superuser, else empty; every privilege check keys on it. Derived from
 	// LoginUser / SessionUser / ActiveRole by Server.nonSuperuserRole at
@@ -229,20 +219,35 @@ type connTxState struct {
 	// the notifying transaction commits, so they are published to the hub at
 	// COMMIT and discarded at ROLLBACK. Each entry is one (sub)transaction
 	// level, mirroring async.c's per-subtransaction pendingNotifies list:
-	// pendingNotify[0] is the transaction top level (name ""), and a SAVEPOINT
+	// pendingNotify[0] is the transaction top level, and a subtransaction
 	// pushes a new level. ROLLBACK TO SAVEPOINT discards the notifications
 	// queued since that savepoint; RELEASE SAVEPOINT merges them into the
 	// enclosing level. Notifications are deduplicated by (channel,payload)
 	// across ALL active levels, the way async.c collapses duplicate
 	// same-transaction notifications. M0118-0009.
 	pendingNotify []notifyLevel
+	// abortXact ends the transaction an error is about to be reported for: the
+	// open one of a client outside a transaction block, or a block whose COMMIT
+	// or PREPARE failed. Nil otherwise: an error inside a block only marks it
+	// failed.
+	abortXact func()
+	// XactCallbacks is the session's RegisterXactCallback list. Nil on the
+	// parked state of a prepared transaction, which no longer belongs to a
+	// session: COMMIT PREPARED raises nothing for it.
+	XactCallbacks *executor.XactCallbacks
+	// Modules is what loadable modules keep for the session, such as
+	// postgres_fdw its connections. Nil like XactCallbacks.
+	Modules *executor.SessionModules
+	// abortsOnError is set once the connection's writer aborts the current
+	// transaction after each ErrorResponse (installXactHooks).
+	abortsOnError bool
 }
 
 // notifyLevel holds one (sub)transaction level's buffered notifications.
-// name is the savepoint name that opened the level ("" for the transaction top
-// level). M0118-0009 (async-notify).
+// role is the role state at the start of a subtransaction (unset for the
+// transaction top level). M0118-0009 (async-notify).
 type notifyLevel struct {
-	name   string
+	role   roleSnapshot
 	notifs []Notification
 }
 
@@ -271,59 +276,40 @@ func (c *connTxState) bufferNotify(channel, payload string, srcPID uint32) {
 		Notification{PID: srcPID, Channel: channel, Payload: payload})
 }
 
-// notifySavepoint pushes a new (empty) notification level for a SAVEPOINT, so
-// notifications queued until the matching ROLLBACK TO / RELEASE are isolated to
-// it. M0118-0009.
-func (c *connTxState) notifySavepoint(name string) {
+// beginSubxact opens the connection's level of a subtransaction, which isolates
+// the notifications queued in it and remembers the role it starts with.
+func (c *connTxState) beginSubxact() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.pendingNotify) == 0 {
 		c.pendingNotify = append(c.pendingNotify, notifyLevel{})
 	}
-	c.pendingNotify = append(c.pendingNotify, notifyLevel{name: name})
+	c.pendingNotify = append(c.pendingNotify, notifyLevel{role: c.role()})
 }
 
-// notifyReleaseSavepoint merges the named savepoint level (and any levels above
-// it) into the enclosing level, mirroring RELEASE SAVEPOINT keeping the
-// subtransaction's effects. A no-op if the name is not found. M0118-0009.
-func (c *connTxState) notifyReleaseSavepoint(name string) {
+// endSubxacts closes the levels of the subtransactions above depth. A committed
+// one leaves its notifications to its parent (AtSubCommit_Notify); an aborted
+// one drops them (AtSubAbort_Notify), and SET ROLE and SET SESSION
+// AUTHORIZATION in it are undone. It reports whether the role changed.
+func (c *connTxState) endSubxacts(depth int, committed bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	idx := c.findNotifyLevel(name)
-	if idx <= 0 {
-		return
+	if len(c.pendingNotify) <= depth+1 {
+		return false
 	}
-	for i := idx; i < len(c.pendingNotify); i++ {
-		c.pendingNotify[idx-1].notifs = append(c.pendingNotify[idx-1].notifs, c.pendingNotify[i].notifs...)
-	}
-	c.pendingNotify = c.pendingNotify[:idx]
-}
-
-// notifyRollbackToSavepoint discards every notification queued since the named
-// savepoint was established (the named level and anything above it), keeping
-// the savepoint itself active as the current level — mirroring ROLLBACK TO
-// SAVEPOINT aborting the subtransaction's pending notifies. A no-op if the name
-// is not found. M0118-0009.
-func (c *connTxState) notifyRollbackToSavepoint(name string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	idx := c.findNotifyLevel(name)
-	if idx <= 0 {
-		return
-	}
-	c.pendingNotify[idx].notifs = nil
-	c.pendingNotify = c.pendingNotify[:idx+1]
-}
-
-// findNotifyLevel returns the index of the topmost notification level opened by
-// the named savepoint, or -1 if absent. Caller holds c.mu. M0118-0009.
-func (c *connTxState) findNotifyLevel(name string) int {
-	for i := len(c.pendingNotify) - 1; i >= 1; i-- {
-		if c.pendingNotify[i].name == name {
-			return i
+	ending := c.pendingNotify[depth+1:]
+	c.pendingNotify = c.pendingNotify[:depth+1]
+	if committed {
+		for _, lvl := range ending {
+			c.pendingNotify[depth].notifs = append(c.pendingNotify[depth].notifs, lvl.notifs...)
 		}
+		return false
 	}
-	return -1
+	if c.role() == ending[0].role {
+		return false
+	}
+	c.setRole(ending[0].role)
+	return true
 }
 
 // takePendingNotify flattens every level into a single FIFO slice and clears
@@ -493,7 +479,17 @@ func (c *connTxState) snapshotTxRoleIfNeeded() {
 	if !c.active || c.txRolePrior != nil {
 		return
 	}
-	c.txRolePrior = &roleSnapshot{c.NonSuperuserRole, c.SessionUser, c.SetRoleIsActive, c.ActiveRole}
+	prior := c.role()
+	c.txRolePrior = &prior
+}
+
+func (c *connTxState) role() roleSnapshot {
+	return roleSnapshot{c.NonSuperuserRole, c.SessionUser, c.SetRoleIsActive, c.ActiveRole}
+}
+
+func (c *connTxState) setRole(r roleSnapshot) {
+	c.NonSuperuserRole, c.SessionUser = r.nonSuperuserRole, r.sessionUser
+	c.SetRoleIsActive, c.ActiveRole = r.setRoleIsActive, r.activeRole
 }
 
 // RestoreTxRoleForRollback reverts every role change made inside the
@@ -504,10 +500,7 @@ func (c *connTxState) RestoreTxRoleForRollback() {
 	if c.txRolePrior == nil {
 		return
 	}
-	c.NonSuperuserRole = c.txRolePrior.nonSuperuserRole
-	c.SessionUser = c.txRolePrior.sessionUser
-	c.SetRoleIsActive = c.txRolePrior.setRoleIsActive
-	c.ActiveRole = c.txRolePrior.activeRole
+	c.setRole(*c.txRolePrior)
 	c.txRolePrior = nil
 	c.LocalRolePriorValue = nil
 	c.LocalSessionUserPriorValue = nil
@@ -599,7 +592,7 @@ func (c *connTxState) Session() *executor.BasicSession {
 // End clears the explicit transaction state. Should be called after
 // TxnMgr.Commit() or TxnMgr.Rollback().
 func (c *connTxState) End() {
-	c.drainCursorPortals()
+	c.dropPortals() // none left after a commit (preCommitPortals)
 	c.mu.Lock()
 	if c.sess != nil {
 		// Release xact-scoped advisory locks under the stable per-connection
@@ -625,10 +618,7 @@ func (c *connTxState) End() {
 	c.preparedGid, c.isPrepared = "", false
 	c.tx = transam.Transaction{}
 	c.PendingEnumValues = nil
-	c.PendingEnumRenames = nil
 	c.PendingCreatedEnums = nil
-	c.PendingCreatedComposites = nil
-	c.PendingCreatedRangeTypes = nil
 	// Restore a pending SET LOCAL ROLE / SET LOCAL SESSION AUTHORIZATION to
 	// its pre-transaction value on both COMMIT and ROLLBACK — see
 	// SnapshotLocalRoleIfNeeded. Mirrors PendingEnumValues et al.: cleared
@@ -727,10 +717,7 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 		BackendPID:               c.BackendPID,
 		NotifySession:            c.NotifySession,
 		PendingEnumValues:        c.PendingEnumValues,
-		PendingEnumRenames:       c.PendingEnumRenames,
 		PendingCreatedEnums:      c.PendingCreatedEnums,
-		PendingCreatedComposites: c.PendingCreatedComposites,
-		PendingCreatedRangeTypes: c.PendingCreatedRangeTypes,
 		pendingNotify:            c.pendingNotify,
 	}
 	// Reset the live connection to free/auto-commit, keeping the per-connection
@@ -741,18 +728,18 @@ func (c *connTxState) DetachPrepared(gid string, newTx transam.Transaction) *con
 	c.tx = transam.Transaction{}
 	c.sess = nil
 	c.PendingEnumValues = nil
-	c.PendingEnumRenames = nil
 	c.PendingCreatedEnums = nil
-	c.PendingCreatedComposites = nil
-	c.PendingCreatedRangeTypes = nil
 	c.pendingNotify = nil
 	return p
 }
 
 type preparedStatementDef struct {
-	stmt        parser.Stmt
-	sql         string   // original PREPARE … AS … text for pg_prepared_statements
-	paramTypes  []string // declared parameter types from PREPARE (…); nil = no declaration
+	stmt       parser.Stmt
+	sql        string   // original PREPARE … AS … text for pg_prepared_statements
+	paramTypes []string // declared parameter types from PREPARE (…); nil = no declaration
+	// declared is PREPARE's own type list for the planner. paramTypes cannot
+	// serve: SetParamTypes replaces it with inferred names, without array marks.
+	declared    []catalog.Type
 	resultTypes []string // inferred output column types; nil = unknown
 	// resultNames holds the output column names captured at PREPARE time,
 	// parallel to resultTypes. Used by EXECUTE to detect a result-type change
@@ -798,7 +785,7 @@ func (ps *preparedStatements) Store(name string, stmt parser.Stmt, sql string, p
 	if _, exists := ps.stmts[name]; exists {
 		return false
 	}
-	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes}
+	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes)}
 	return true
 }
 
@@ -913,14 +900,24 @@ func (ps *preparedStatements) DeleteAll() {
 	ps.mu.Unlock()
 }
 
-// cursorDeclare stores a named cursor's SELECT SQL text.
-func (c *connTxState) cursorDeclare(name, sql string) {
+// cursorDeclare stores a named cursor's SELECT SQL text. A cursor declared in a
+// transaction block goes when the (sub)transaction is rolled back; one without
+// hold also goes when the transaction commits.
+func (c *connTxState) cursorDeclare(name, sql string, hold bool) {
+	entry := &cursorEntry{SQL: sql, hold: hold}
 	c.mu.Lock()
 	if c.Cursors == nil {
 		c.Cursors = make(map[string]*cursorEntry)
 	}
-	c.Cursors[strings.ToLower(name)] = &cursorEntry{SQL: sql}
+	c.Cursors[strings.ToLower(name)] = entry
 	c.mu.Unlock()
+	if sess := c.Session(); sess != nil {
+		sess.RecordCursorClose(func() {
+			if cur, ok := c.cursorLookup(name); ok && cur == entry {
+				c.cursorsDrop(name, true)
+			}
+		})
+	}
 }
 
 // cursorLookup returns the cursor entry for a named cursor.
@@ -936,7 +933,9 @@ func (c *connTxState) cursorLookup(name string) (*cursorEntry, bool) {
 
 // cursorClose removes a named cursor (or all cursors when name is "").
 // A closed cursor's portal is dropped (PortalDrop).
-func (c *connTxState) cursorClose(name string) {
+func (c *connTxState) cursorClose(name string) { c.cursorsDrop(name, false) }
+
+func (c *connTxState) cursorsDrop(name string, abort bool) {
 	var closed []*cursorEntry
 	c.mu.Lock()
 	if name == "" {
@@ -951,24 +950,58 @@ func (c *connTxState) cursorClose(name string) {
 		delete(c.Cursors, strings.ToLower(name))
 	}
 	c.mu.Unlock()
-	closeCursorPortals(closed)
+	closeCursorPortals(closed, abort)
 }
 
-// drainCursorPortals runs every open cursor portal to completion and drops
-// it, keeping the rows in the cursor's buffer. Called at the end of the
-// transaction: goopg keeps cursors across COMMIT with the rows they would
-// have returned, where PG drops a non-holdable cursor and materialises a
-// WITH HOLD one (PersistHoldablePortal). M0149-0031b.
-func (c *connTxState) drainCursorPortals() {
-	var open []*cursorEntry
+// preCommitPortals is PreCommit_Portals: the transaction's WITH HOLD cursors are
+// run to completion and keep their rows (HoldPortal), its other cursors are
+// closed, and cursors held over from earlier transactions are left alone. It
+// runs before the commit, under the committing statement's context, because
+// pulling rows can fail and runs user code. changed reports whether any cursor
+// was dealt with, in which case deferred triggers may have been queued.
+func (c *connTxState) preCommitPortals(stmt *executor.Context, isPrepare bool) (changed bool, err error) {
+	var hold, drop []*cursorEntry
 	c.mu.Lock()
-	for _, e := range c.Cursors {
-		if e.portal != nil {
-			open = append(open, e)
+	for name, e := range c.Cursors {
+		switch {
+		case e.held:
+		case e.hold:
+			hold = append(hold, e)
+		default:
+			drop = append(drop, e)
+			delete(c.Cursors, name)
 		}
 	}
 	c.mu.Unlock()
-	for _, e := range open {
-		_ = fillCursor(context.Background(), nil, e, -1)
+	closeCursorPortals(drop, false)
+	if isPrepare && len(hold) > 0 {
+		return true, &executor.ExecError{Code: "0A000",
+			Message: "cannot PREPARE a transaction that has created a cursor WITH HOLD"}
 	}
+	for _, e := range hold {
+		if err := fillCursor(stmt.Ctx, stmt, e, -1); err != nil {
+			return true, err
+		}
+		e.held = true
+	}
+	return len(hold)+len(drop) > 0, nil
+}
+
+// dropPortals is AtAbort_Portals and AtCleanup_Portals: the transaction's
+// cursors go without being read, since what they refer to may have gone with
+// the transaction. Held cursors stay.
+func (c *connTxState) dropPortals() {
+	if c == nil {
+		return
+	}
+	var drop []*cursorEntry
+	c.mu.Lock()
+	for name, e := range c.Cursors {
+		if !e.held {
+			drop = append(drop, e)
+			delete(c.Cursors, name)
+		}
+	}
+	c.mu.Unlock()
+	closeCursorPortals(drop, true)
 }

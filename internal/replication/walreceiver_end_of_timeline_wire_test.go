@@ -30,6 +30,9 @@ func TestWalReceiverEndsHistoricTimeline(t *testing.T) {
 		}
 		ends = append(ends, end)
 	}
+	if err := primary.FlushUpTo(ends[len(ends)-1]); err != nil { // only flushed WAL is sent
+		t.Fatal(err)
+	}
 	sw1, sw2 := ends[1], ends[3]
 	writeHistory(t, walDir, 3, fmt.Sprintf("1\t%X/%X\tx\n2\t%X/%X\tx\n", uint32(sw1>>32), uint32(sw1), uint32(sw2>>32), uint32(sw2)))
 	writeHistory(t, walDir, 2, fmt.Sprintf("1\t%X/%X\tx\n", uint32(sw1>>32), uint32(sw1)))

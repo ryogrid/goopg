@@ -24,7 +24,7 @@ func TestDropServerGatesOnForeignServerRegistryNotCompatObjects(t *testing.T) {
 	if !ok {
 		t.Fatalf("Catalog is %T, expected *catalog.InMemory", cat)
 	}
-	im.RegisterForeignServerDuringRecovery("recovered_srv", "postgres_fdw", "", "", nil, 50123)
+	im.RegisterForeignServerDuringRecovery(catalog.ForeignServer{Name: "recovered_srv", FdwName: "postgres_fdw", OID: 50123})
 	if im.ForeignServerOID("recovered_srv") == 0 {
 		t.Fatalf("setup: recovered_srv not registered")
 	}
@@ -53,7 +53,7 @@ func TestDropForeignDataWrapperCascadeUsesForeignServerRegistry(t *testing.T) {
 		t.Fatalf("Catalog is %T, expected *catalog.InMemory", cat)
 	}
 	im.RegisterForeignDataWrapper("recovered_fdw", nil)
-	im.RegisterForeignServerDuringRecovery("cascaded_srv", "recovered_fdw", "", "", nil, 50124)
+	im.RegisterForeignServerDuringRecovery(catalog.ForeignServer{Name: "cascaded_srv", FdwName: "recovered_fdw", OID: 50124})
 	if im.ForeignServerOID("cascaded_srv") == 0 {
 		t.Fatalf("setup: cascaded_srv not registered")
 	}
@@ -84,7 +84,7 @@ func TestCreateServerRegistersForeignServerWithCapturedOID(t *testing.T) {
 		t.Fatalf("ListForeignServers = %+v, want exactly 1 entry", list)
 	}
 	srv := list[0]
-	if srv.Name != "srv1" || srv.FdwName != "goopg_fdw" || srv.Type != "prod" || srv.Version != "9.1" {
+	if srv.Name != "srv1" || srv.FdwName != "goopg_fdw" || *srv.Type != "prod" || *srv.Version != "9.1" {
 		t.Fatalf("registered server = %+v, want name=srv1 fdw=goopg_fdw type=prod version=9.1", srv)
 	}
 	if srv.OID == 0 {
@@ -131,11 +131,11 @@ func TestCreateServerSameNameAcrossDistinctDBOidDoesNotCollide(t *testing.T) {
 	}
 
 	defaultList := im.ListForeignServers(catalog.DefaultDBOid)
-	if len(defaultList) != 1 || defaultList[0].Type != "a" {
+	if len(defaultList) != 1 || *defaultList[0].Type != "a" {
 		t.Fatalf("DefaultDBOid's ListForeignServers = %+v, want exactly 1 entry with Type=a", defaultList)
 	}
 	otherList := im.ListForeignServers(otherDBOid)
-	if len(otherList) != 1 || otherList[0].Type != "b" {
+	if len(otherList) != 1 || *otherList[0].Type != "b" {
 		t.Fatalf("otherDBOid's ListForeignServers = %+v, want exactly 1 entry with Type=b", otherList)
 	}
 

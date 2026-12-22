@@ -1,0 +1,390 @@
+\set VERBOSITY verbose
+\set SHOW_CONTEXT never
+CREATE ROLE alice; CREATE ROLE bob; CREATE ROLE carol SUPERUSER;
+CREATE ROLE
+CREATE ROLE
+CREATE ROLE
+CREATE FUNCTION h() RETURNS fdw_handler LANGUAGE c AS '$libdir/postgres_fdw', 'postgres_fdw_handler';
+CREATE FUNCTION
+CREATE FUNCTION v(text[], oid) RETURNS bool LANGUAGE sql AS 'SELECT true';
+CREATE FUNCTION
+CREATE FOREIGN DATA WRAPPER w HANDLER h VALIDATOR v;
+CREATE FOREIGN DATA WRAPPER
+CREATE FOREIGN DATA WRAPPER w2;
+CREATE FOREIGN DATA WRAPPER
+CREATE SERVER s1 FOREIGN DATA WRAPPER w;
+CREATE SERVER
+CREATE SERVER s2 FOREIGN DATA WRAPPER w;
+CREATE SERVER
+CREATE USER MAPPING FOR alice SERVER s2;
+CREATE USER MAPPING
+CREATE USER MAPPING FOR PUBLIC SERVER s1;
+CREATE USER MAPPING
+CREATE FOREIGN TABLE ft (a int, b int) SERVER s1;
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE ft2 (a int, b int) SERVER s2;
+CREATE FOREIGN TABLE
+CREATE USER MAPPING FOR bob SERVER s1;
+CREATE USER MAPPING
+CREATE VIEW vw AS SELECT * FROM ft;
+CREATE VIEW
+CREATE VIEW vw2 AS SELECT a FROM vw;
+CREATE VIEW
+CREATE TABLE kid () INHERITS (ft);
+CREATE TABLE
+CREATE SCHEMA sc;
+CREATE SCHEMA
+CREATE FOREIGN TABLE sc.ft3 () INHERITS (kid) SERVER s1;
+CREATE FOREIGN TABLE
+CREATE TABLE par (a int) PARTITION BY LIST (a);
+CREATE TABLE
+CREATE FOREIGN TABLE part PARTITION OF par FOR VALUES IN (1) SERVER s1;
+CREATE FOREIGN TABLE
+SELECT classid::regclass, objid > 16383, refclassid::regclass, deptype FROM pg_depend WHERE refclassid IN ('pg_foreign_server'::regclass, 'pg_foreign_data_wrapper'::regclass) OR classid = 'pg_foreign_data_wrapper'::regclass ORDER BY objid;
+         classid         | ?column? |       refclassid        | deptype 
+-------------------------+----------+-------------------------+---------
+ pg_foreign_data_wrapper | t        | pg_proc                 | n
+ pg_foreign_data_wrapper | t        | pg_proc                 | n
+ pg_foreign_server       | t        | pg_foreign_data_wrapper | n
+ pg_foreign_server       | t        | pg_foreign_data_wrapper | n
+ pg_user_mapping         | t        | pg_foreign_server       | n
+ pg_user_mapping         | t        | pg_foreign_server       | n
+ pg_class                | t        | pg_foreign_server       | n
+ pg_class                | t        | pg_foreign_server       | n
+ pg_user_mapping         | t        | pg_foreign_server       | n
+ pg_class                | t        | pg_foreign_server       | n
+ pg_class                | t        | pg_foreign_server       | n
+(11 rows)
+
+-- RESTRICT
+DROP SERVER s1;
+ERROR:  2BP01: cannot drop server s1 because other objects depend on it
+DETAIL:  user mapping for public on server s1 depends on server s1
+foreign table ft depends on server s1
+view vw depends on foreign table ft
+view vw2 depends on view vw
+table kid depends on foreign table ft
+user mapping for bob on server s1 depends on server s1
+foreign table sc.ft3 depends on server s1
+foreign table part depends on server s1
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DROP SERVER s2;
+ERROR:  2BP01: cannot drop server s2 because other objects depend on it
+DETAIL:  user mapping for alice on server s2 depends on server s2
+foreign table ft2 depends on server s2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DROP SERVER s1, s2;
+ERROR:  2BP01: cannot drop desired object(s) because other objects depend on them
+DETAIL:  user mapping for alice on server s2 depends on server s2
+foreign table ft2 depends on server s2
+user mapping for public on server s1 depends on server s1
+foreign table ft depends on server s1
+view vw depends on foreign table ft
+view vw2 depends on view vw
+table kid depends on foreign table ft
+user mapping for bob on server s1 depends on server s1
+foreign table sc.ft3 depends on server s1
+foreign table part depends on server s1
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DROP FOREIGN DATA WRAPPER w;
+ERROR:  2BP01: cannot drop foreign-data wrapper w because other objects depend on it
+DETAIL:  server s1 depends on foreign-data wrapper w
+user mapping for public on server s1 depends on server s1
+foreign table ft depends on server s1
+view vw depends on foreign table ft
+view vw2 depends on view vw
+table kid depends on foreign table ft
+user mapping for bob on server s1 depends on server s1
+foreign table sc.ft3 depends on server s1
+foreign table part depends on server s1
+server s2 depends on foreign-data wrapper w
+user mapping for alice on server s2 depends on server s2
+foreign table ft2 depends on server s2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DROP FOREIGN DATA WRAPPER w2, w RESTRICT;
+ERROR:  2BP01: cannot drop desired object(s) because other objects depend on them
+DETAIL:  server s1 depends on foreign-data wrapper w
+user mapping for public on server s1 depends on server s1
+foreign table ft depends on server s1
+view vw depends on foreign table ft
+view vw2 depends on view vw
+table kid depends on foreign table ft
+user mapping for bob on server s1 depends on server s1
+foreign table sc.ft3 depends on server s1
+foreign table part depends on server s1
+server s2 depends on foreign-data wrapper w
+user mapping for alice on server s2 depends on server s2
+foreign table ft2 depends on server s2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DROP FUNCTION h();
+ERROR:  2BP01: cannot drop function h() because other objects depend on it
+DETAIL:  foreign-data wrapper w depends on function h()
+server s1 depends on foreign-data wrapper w
+user mapping for public on server s1 depends on server s1
+foreign table ft depends on server s1
+view vw depends on foreign table ft
+view vw2 depends on view vw
+table kid depends on foreign table ft
+user mapping for bob on server s1 depends on server s1
+foreign table sc.ft3 depends on server s1
+foreign table part depends on server s1
+server s2 depends on foreign-data wrapper w
+user mapping for alice on server s2 depends on server s2
+foreign table ft2 depends on server s2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DROP FUNCTION v;
+ERROR:  2BP01: cannot drop function v(text[],oid) because other objects depend on it
+DETAIL:  foreign-data wrapper w depends on function v(text[],oid)
+server s1 depends on foreign-data wrapper w
+user mapping for public on server s1 depends on server s1
+foreign table ft depends on server s1
+view vw depends on foreign table ft
+view vw2 depends on view vw
+table kid depends on foreign table ft
+user mapping for bob on server s1 depends on server s1
+foreign table sc.ft3 depends on server s1
+foreign table part depends on server s1
+server s2 depends on foreign-data wrapper w
+user mapping for alice on server s2 depends on server s2
+foreign table ft2 depends on server s2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DROP FOREIGN TABLE ft;
+ERROR:  2BP01: cannot drop foreign table ft because other objects depend on it
+DETAIL:  view vw depends on foreign table ft
+view vw2 depends on view vw
+table kid depends on foreign table ft
+foreign table sc.ft3 depends on table kid
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DROP FOREIGN TABLE kid;
+ERROR:  42809: "kid" is not a foreign table
+HINT:  Use DROP TABLE to remove a table.
+DROP FOREIGN TABLE vw;
+ERROR:  42809: "vw" is not a foreign table
+HINT:  Use DROP VIEW to remove a view.
+DROP FOREIGN TABLE nope;
+ERROR:  42704: foreign table "nope" does not exist
+DROP FOREIGN TABLE nosc.nope;
+ERROR:  3F000: schema "nosc" does not exist
+DROP TABLE ft;
+ERROR:  42809: "ft" is not a table
+HINT:  Use DROP FOREIGN TABLE to remove a foreign table.
+DROP TABLE nope, ft;
+ERROR:  42P01: table "nope" does not exist
+DROP FOREIGN TABLE IF EXISTS nope, nosc.nope, kid;
+NOTICE:  00000: foreign table "nope" does not exist, skipping
+NOTICE:  00000: schema "nosc" does not exist, skipping
+ERROR:  42809: "kid" is not a foreign table
+HINT:  Use DROP TABLE to remove a table.
+DROP SERVER IF EXISTS nope, nope2;
+NOTICE:  00000: server "nope" does not exist, skipping
+NOTICE:  00000: server "nope2" does not exist, skipping
+DROP SERVER
+DROP SERVER nope;
+ERROR:  42704: server "nope" does not exist
+DROP FOREIGN DATA WRAPPER IF EXISTS nope;
+NOTICE:  00000: foreign-data wrapper "nope" does not exist, skipping
+DROP FOREIGN DATA WRAPPER
+DROP FOREIGN DATA WRAPPER nope;
+ERROR:  42704: foreign-data wrapper "nope" does not exist
+-- ownership
+SET ROLE alice;
+SET
+DROP SERVER s1 CASCADE;
+ERROR:  42501: must be owner of foreign server s1
+DROP FOREIGN DATA WRAPPER w CASCADE;
+ERROR:  42501: must be owner of foreign-data wrapper w
+DROP FOREIGN TABLE ft CASCADE;
+ERROR:  42501: must be owner of foreign table ft
+RESET ROLE;
+RESET
+-- comments and privileges go with the object
+COMMENT ON SERVER s2 IS 'x';
+COMMENT
+GRANT USAGE ON FOREIGN SERVER s2 TO bob;
+GRANT
+GRANT USAGE ON FOREIGN DATA WRAPPER w TO bob WITH GRANT OPTION;
+GRANT
+DROP ROLE bob;
+ERROR:  2BP01: role "bob" cannot be dropped because some objects depend on it
+DETAIL:  privileges for foreign-data wrapper w
+privileges for server s2
+owner of user mapping for bob on server s1
+DROP ROLE alice;
+ERROR:  2BP01: role "alice" cannot be dropped because some objects depend on it
+DETAIL:  owner of user mapping for alice on server s2
+BEGIN;
+BEGIN
+DROP SERVER s2 CASCADE;
+NOTICE:  00000: drop cascades to 2 other objects
+DETAIL:  drop cascades to user mapping for alice on server s2
+drop cascades to foreign table ft2
+DROP SERVER
+SELECT count(*) FROM pg_description WHERE classoid = 'pg_foreign_server'::regclass;
+ count 
+-------
+     0
+(1 row)
+
+SELECT srvname FROM pg_foreign_server ORDER BY 1;
+ srvname 
+---------
+ s1
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+SELECT description FROM pg_description WHERE classoid = 'pg_foreign_server'::regclass;
+ description 
+-------------
+ x
+(1 row)
+
+SELECT srvname, srvacl FROM pg_foreign_server ORDER BY 1;
+ srvname |                srvacl                
+---------+--------------------------------------
+ s1      | 
+ s2      | {postgres=U/postgres,bob=U/postgres}
+(2 rows)
+
+SELECT count(*) FROM pg_user_mapping;
+ count 
+-------
+     3
+(1 row)
+
+SELECT classid::regclass, refobjid::regrole, deptype FROM pg_shdepend WHERE classid IN ('pg_foreign_server'::regclass, 'pg_foreign_data_wrapper'::regclass, 'pg_user_mapping'::regclass) ORDER BY 1, 2;
+         classid         | refobjid | deptype 
+-------------------------+----------+---------
+ pg_foreign_server       | bob      | a
+ pg_user_mapping         | alice    | o
+ pg_user_mapping         | bob      | o
+ pg_foreign_data_wrapper | bob      | a
+(4 rows)
+
+-- CASCADE
+BEGIN; DROP FOREIGN TABLE ft CASCADE; ROLLBACK;
+BEGIN
+NOTICE:  00000: drop cascades to 4 other objects
+DETAIL:  drop cascades to view vw
+drop cascades to view vw2
+drop cascades to table kid
+drop cascades to foreign table sc.ft3
+DROP FOREIGN TABLE
+ROLLBACK
+BEGIN; DROP SERVER s2, s1 CASCADE; ROLLBACK;
+BEGIN
+NOTICE:  00000: drop cascades to 10 other objects
+DETAIL:  drop cascades to user mapping for public on server s1
+drop cascades to foreign table ft
+drop cascades to view vw
+drop cascades to view vw2
+drop cascades to table kid
+drop cascades to user mapping for bob on server s1
+drop cascades to foreign table sc.ft3
+drop cascades to foreign table part
+drop cascades to user mapping for alice on server s2
+drop cascades to foreign table ft2
+DROP SERVER
+ROLLBACK
+BEGIN; DROP FUNCTION v CASCADE; ROLLBACK;
+BEGIN
+NOTICE:  00000: drop cascades to 13 other objects
+DETAIL:  drop cascades to foreign-data wrapper w
+drop cascades to server s1
+drop cascades to user mapping for public on server s1
+drop cascades to foreign table ft
+drop cascades to view vw
+drop cascades to view vw2
+drop cascades to table kid
+drop cascades to user mapping for bob on server s1
+drop cascades to foreign table sc.ft3
+drop cascades to foreign table part
+drop cascades to server s2
+drop cascades to user mapping for alice on server s2
+drop cascades to foreign table ft2
+DROP FUNCTION
+ROLLBACK
+SELECT count(*) FROM pg_foreign_table;
+ count 
+-------
+     4
+(1 row)
+
+DROP TABLE par;
+DROP TABLE
+-- roles
+ALTER SERVER s2 OWNER TO bob;
+ALTER SERVER
+GRANT USAGE ON FOREIGN DATA WRAPPER w TO alice;
+GRANT
+DROP ROLE alice;
+ERROR:  2BP01: role "alice" cannot be dropped because some objects depend on it
+DETAIL:  privileges for foreign-data wrapper w
+owner of user mapping for alice on server s2
+DROP OWNED BY bob;
+ERROR:  2BP01: cannot drop desired object(s) because other objects depend on them
+DETAIL:  user mapping for alice on server s2 depends on server s2
+foreign table ft2 depends on server s2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+CREATE SERVER s3 FOREIGN DATA WRAPPER w2;
+CREATE SERVER
+ALTER SERVER s3 OWNER TO alice;
+ALTER SERVER
+DROP OWNED BY alice;
+DROP OWNED
+SELECT srvname FROM pg_foreign_server ORDER BY 1;
+ srvname 
+---------
+ s1
+ s2
+(2 rows)
+
+SELECT fdwname, fdwacl FROM pg_foreign_data_wrapper WHERE fdwname LIKE 'w%' ORDER BY 1;
+ fdwname |                fdwacl                 
+---------+---------------------------------------
+ w       | {postgres=U/postgres,bob=U*/postgres}
+ w2      | 
+(2 rows)
+
+DROP OWNED BY bob CASCADE;
+NOTICE:  00000: drop cascades to foreign table ft2
+DROP OWNED
+SELECT srvname FROM pg_foreign_server ORDER BY 1;
+ srvname 
+---------
+ s1
+(1 row)
+
+DROP ROLE alice, bob;
+DROP ROLE
+DROP FUNCTION h() CASCADE;
+NOTICE:  00000: drop cascades to 8 other objects
+DETAIL:  drop cascades to foreign-data wrapper w
+drop cascades to server s1
+drop cascades to user mapping for public on server s1
+drop cascades to foreign table ft
+drop cascades to view vw
+drop cascades to view vw2
+drop cascades to table kid
+drop cascades to foreign table sc.ft3
+DROP FUNCTION
+SELECT count(*) FROM pg_foreign_server;
+ count 
+-------
+     0
+(1 row)
+
+SELECT fdwname FROM pg_foreign_data_wrapper WHERE fdwname LIKE 'w%';
+ fdwname 
+---------
+ w2
+(1 row)
+
+SELECT to_regclass('ft'), to_regclass('vw2'), to_regclass('sc.ft3');
+ to_regclass | to_regclass | to_regclass 
+-------------+-------------+-------------
+             |             | 
+(1 row)
+
+DROP FOREIGN DATA WRAPPER w2;
+DROP FOREIGN DATA WRAPPER

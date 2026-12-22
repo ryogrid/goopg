@@ -1,0 +1,24 @@
+# The template. Server s1 leads to the remote server.
+CREATE ROLE tmpl_r
+CREATE FUNCTION h_eq(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 = $2'
+CREATE FUNCTION h_ne(int, int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 <> $2'
+REVOKE ALL ON FUNCTION h_ne(int, int) FROM PUBLIC
+GRANT EXECUTE ON FUNCTION h_ne(int, int) TO tmpl_r
+CREATE OPERATOR ext.=== (LEFTARG = int, RIGHTARG = int, FUNCTION = h_eq, COMMUTATOR = OPERATOR(ext.===), NEGATOR = OPERATOR(ext.!==), RESTRICT = eqsel)
+CREATE OPERATOR ext.!== (LEFTARG = int, RIGHTARG = int, FUNCTION = h_ne, NEGATOR = OPERATOR(ext.===))
+CREATE FOREIGN DATA WRAPPER w2 HANDLER ext.postgres_fdw_handler VALIDATOR ext.postgres_fdw_validator
+CREATE FOREIGN DATA WRAPPER w3 OPTIONS (a 'b c')
+CREATE SERVER s2 TYPE 'ty' VERSION 'v 1' FOREIGN DATA WRAPPER w2 OPTIONS (host 'h''q')
+GRANT USAGE ON FOREIGN SERVER s2 TO tmpl_r
+GRANT USAGE ON FOREIGN DATA WRAPPER w3 TO tmpl_r WITH GRANT OPTION
+COMMENT ON SERVER s2 IS 'the server'
+CREATE USER MAPPING FOR PUBLIC SERVER s2 OPTIONS (password 'pa''ss, "1"')
+CREATE USER MAPPING FOR tmpl_r SERVER s2 OPTIONS (user 'x')
+CREATE TABLE loc (a int PRIMARY KEY, b text COLLATE "C" DEFAULT 'dflt', CHECK (a OPERATOR(ext.===) a))
+INSERT INTO loc VALUES (1, 'one'), (2, 'two')
+CREATE FOREIGN TABLE ft (x int OPTIONS (column_name 'a'), y text OPTIONS (column_name 'b')) SERVER s1 OPTIONS (table_name 'loc')
+CREATE VIEW v AS SELECT x, x OPERATOR(ext.===) 1 AS eq FROM ft
+CREATE FUNCTION f_row(loc) RETURNS text LANGUAGE sql AS 'SELECT $1::text'
+CREATE FUNCTION f_view(v) RETURNS text LANGUAGE sql AS 'SELECT $1::text'
+ALTER EXTENSION plpgsql ADD FUNCTION f_row(loc)
+ALTER EXTENSION plpgsql ADD VIEW v

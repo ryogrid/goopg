@@ -116,11 +116,10 @@ func TestIntervalCastFromStringInvalidSyntax(t *testing.T) {
 		"SELECT '1 2 days'::interval FROM t",
 		"SELECT '1 day 05:00:00 5'::interval FROM t",
 		"SELECT '5 5'::interval FROM t",
-		// Year-month hyphen field bounds (PG DecodeInterval DTK_NUMBER hyphen
-		// branch): the month part must be 0 ≤ m < 12 with nothing trailing.
-		"SELECT '1-12'::interval FROM t",  // month == MONTHS_PER_YEAR (out of range)
-		"SELECT '1-13'::interval FROM t",  // month > MONTHS_PER_YEAR
-		"SELECT '1--2'::interval FROM t",  // negative month part
+		// Year-month hyphen field (PG DecodeInterval DTK_NUMBER hyphen
+		// branch): anything trailing the month part is DTERR_BAD_FORMAT. An
+		// out-of-range month part is DTERR_FIELD_OVERFLOW (22015), checked in
+		// the second loop below.
 		"SELECT '1-2-3'::interval FROM t", // trailing "-3" after the month part
 		"SELECT '1-2x'::interval FROM t",  // trailing non-digit after the month part
 		// quarter/qtr and the timezone tokens appear in PG's deltatktbl but have
@@ -132,19 +131,32 @@ func TestIntervalCastFromStringInvalidSyntax(t *testing.T) {
 		"SELECT '1 tz'::interval FROM t",
 		"SELECT '1 timezone'::interval FROM t",
 	}
-	for _, sql := range cases {
+	check := func(sql, want string) {
 		t.Run(sql, func(t *testing.T) {
 			_, err := runQueryErr(t, ctx, sql)
 			if err == nil {
 				t.Fatalf("%s: expected error, got none", sql)
 			}
 			if execErr, ok := err.(*ExecError); ok {
-				if execErr.Code != "22007" {
-					t.Errorf("%s: got SQLSTATE %s, want 22007", sql, execErr.Code)
+				if execErr.Code != want {
+					t.Errorf("%s: got SQLSTATE %s, want %s", sql, execErr.Code, want)
 				}
 			} else {
 				t.Errorf("%s: expected *ExecError, got %T: %v", sql, err, err)
 			}
 		})
+	}
+	for _, sql := range cases {
+		check(sql, "22007")
+	}
+	// `val2 < 0 || val2 >= MONTHS_PER_YEAR` is DTERR_FIELD_OVERFLOW, which
+	// interval_in reports as 22015 "interval field value out of range"
+	// (measured on PG 18.3; M0149-0001h1a79a).
+	for _, sql := range []string{
+		"SELECT '1-12'::interval FROM t", // month == MONTHS_PER_YEAR
+		"SELECT '1-13'::interval FROM t", // month > MONTHS_PER_YEAR
+		"SELECT '1--2'::interval FROM t", // negative month part
+	} {
+		check(sql, "22015")
 	}
 }

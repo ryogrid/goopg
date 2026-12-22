@@ -6,6 +6,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // pg_class (FormData_pg_class) field offsets inside the tuple's data area; see
@@ -81,7 +83,7 @@ func stampPgClassRelStats(dataDir string) error {
 				le.PutUint32(d[pgClassOffRelallfrozen:], uint32(allVisible))
 			}
 		}
-		if err := os.WriteFile(path, data, 0o600); err != nil {
+		if err := os.WriteFile(path, data, fileperm.File()); err != nil {
 			return fmt.Errorf("pg_class stats: %w", err)
 		}
 	}

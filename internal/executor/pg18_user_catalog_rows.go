@@ -136,6 +136,11 @@ type userTypeAttrs struct {
 // wrong type — preferable to a 4-byte by-val descriptor that would dereference
 // inline bytes as a pointer.
 func userTypeAttrsForOID(oid uint32) userTypeAttrs {
+	// Built-in ranges, multiranges and their arrays: varlena, extended,
+	// non-collatable, aligned to the subtype (pg_type.dat). M0149-0099.
+	if align, ok := catalog.BuiltinRangeTypeAlign(oid); ok {
+		return userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: align, TypStorage: 'x'}
+	}
 	switch oid {
 	case catalog.OIDBool: // 16
 		return userTypeAttrs{TypLen: 1, TypByVal: true, TypAlign: 'c', TypStorage: 'p'}
@@ -386,9 +391,6 @@ const (
 	// support lands) user tables list this as their relowner.
 	bootstrapSuperuserOID int64 = 10
 
-	// pgHeapAccessMethodOID is pg_am.oid for the heap table AM.
-	pgHeapAccessMethodOID int64 = 2
-
 	// pgBTreeAccessMethodOID is pg_am.oid for the btree index AM.
 	pgBTreeAccessMethodOID int64 = 403
 
@@ -438,6 +440,14 @@ func IndexKeyColumnCollationOID(cat catalog.Catalog, tbl *catalog.Table, colName
 		typOID = catalog.OIDChar
 	}
 	base := userTypeAttrsForOID(typOID).TypCollation
+	// A column of a domain takes the domain's typcollation (its COLLATE
+	// clause), as buildUserPGAttributeRow's attcollation does. M0110-0001e1.
+	if im, ok := cat.(*catalog.InMemory); ok && col.DeclaredTypeName != "" && base != 0 {
+		var d *catalog.Domain
+		if foundInDB(tbl.DBOid, func(db ...uint32) (ok bool) { d, ok = im.LookupDomain(col.DeclaredTypeName, db...); return ok }) && d.Collation != 0 {
+			base = d.Collation
+		}
+	}
 	// A per-column COLLATE shadows the type default, but only on a collatable
 	// type — the same guard buildUserPGAttributeRow applies to attcollation,
 	// which is the field this must agree with.
@@ -486,13 +496,9 @@ func collationNameToOID(name string) uint32 {
 // installs the heap AM routine itself) and views have no storage at all.
 func relamFor(relkind string) int64 {
 	// RELKIND_HAS_TABLE_AM: only tables, TOAST tables and matviews carry
-	// the heap AM. M0149-0001h1a16.
-	switch relkind {
-	case "r", "t", "m":
-		return pgHeapAccessMethodOID
-	default:
-		return 0
-	}
+	// the heap AM. M0149-0001h1a16. The per-table form (an explicit AM) is
+	// catalog.TableRelam, M0110-0001d.
+	return int64(catalog.TableRelam(nil, relkind))
 }
 
 // buildUserPGClassRow constructs a 34-column PG18-canonical pg_class row for
@@ -593,7 +599,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewIntDatum(int64(tbl.RowTypeOID)),              // reltype (the relation's rowtype; 0 for a sequence, M0149-0001h1a34)
 		NewIntDatum(int64(tbl.OfTypeOID)),               // reloftype (typed table `OF type`; 0 otherwise, DU-002 slice 374)
 		NewIntDatum(tableOwnerOID(cat, tbl)),            // relowner (M0149-0001h1a26)
-		NewIntDatum(relamFor(relkind)),                  // relam (0 for sequences/views — relcache.c:1841 asserts it)
+		NewIntDatum(int64(catalog.TableRelam(tbl, relkind))), // relam (explicit table AM, M0110-0001d; 0 for sequences/views — relcache.c:1841 asserts it)
 		NewIntDatum(relfilenode),                        // relfilenode
 		NewIntDatum(int64(tbl.Tablespace)),              // reltablespace (0 = default; explicit CREATE TABLE ... TABLESPACE otherwise, M0122-0007)
 		NewIntDatum(0),                                  // relpages
@@ -897,9 +903,11 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// this slice. DU-002 slice 90.
 	domainBaseOID := uint32(0)
 	domainArrayOID := uint32(0)
+	var colDomain *catalog.Domain // the column's domain (M0110-0001e1 typcollation)
 	if cat != nil && col.DeclaredTypeName != "" {
 		var d *catalog.Domain
 		if inTableDB(func(db ...uint32) (ok bool) { d, ok = cat.LookupDomain(col.DeclaredTypeName, db...); return ok }) {
+			colDomain = d
 			if col.Type.IsArray {
 				// A `d[]` column resolves to the domain's auto-generated array
 				// type OID; the array element layout still follows the base type
@@ -993,10 +1001,14 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 		// base's layout, and an array's alignment equals its element's). DU-002
 		// slice 251.
 		base := userTypeAttrsForOID(domainBaseOID)
-		attrs = userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: base.TypAlign, TypStorage: 'x', TypCollation: base.TypCollation}
+		attrs = userTypeAttrs{TypLen: -1, TypByVal: false, TypAlign: base.TypAlign, TypStorage: 'x', TypCollation: domainCollation(colDomain, base)}
 	case domainBaseOID != 0:
 		// A domain inherits its base type's physical layout. DU-002 slice 90.
 		attrs = userTypeAttrsForOID(domainBaseOID)
+		// A column of a domain takes the domain's typcollation, which a
+		// COLLATE clause may set (DefineDomain domaincoll; heap.c copies
+		// typcollation into attcollation). M0110-0001e1.
+		attrs.TypCollation = domainCollation(colDomain, attrs)
 	case compositeOID != 0:
 		// A composite type is a varlena, double-aligned, extended-storage,
 		// non-collatable value (mirrors buildUserPGTypeRowForComposite). The
@@ -1063,14 +1075,11 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	}
 	// Per-column foreign-table options (`CREATE FOREIGN TABLE (col type
 	// OPTIONS (name 'value', …))`) are stored in pg_attribute.attfdwoptions
-	// as a text[] array — same encoding as attoptions above. pg_dump's
+	// as a text[] array. pg_dump's
 	// getTableAttrs expands it via pg_options_to_table(attfdwoptions) and
 	// dumpTableSchema emits `ALTER FOREIGN TABLE ONLY ... ALTER COLUMN ...
 	// OPTIONS (...)` whenever it is non-empty. DU-002 slice 418.
-	attFDWOptionsDatum := NullDatum
-	if len(col.FDWOptions) > 0 {
-		attFDWOptionsDatum = NewStringDatum("{" + strings.Join(col.FDWOptions, ",") + "}")
-	}
+	attFDWOptionsDatum := optionsDatum(col.FDWOptions)
 	// A per-column explicit collation (`COLLATE <name>`) shadows the type's
 	// typcollation in pg_attribute.attcollation. pg_dump's getTableAttrs query
 	// reports attcollation only when `a.attcollation <> t.typcollation`, and
@@ -1324,6 +1333,15 @@ func buildUserPGAttributeRowsForIndex(cat catalog.Catalog, idx *catalog.Index) (
 // TypeLengthForOID is pg_type.typlen for a built-in type; an OID it does not
 // know is reported as variable-length (-1). RowDescription carries it.
 func TypeLengthForOID(oid uint32) int16 { return userTypeAttrsForOID(oid).TypLen }
+
+// TypeCollation is typcollation, as buildUserPGAttributeRow takes it for a
+// column without a COLLATE clause.
+func TypeCollation(cat *catalog.InMemory, oid uint32) uint32 {
+	if d, ok := cat.LookupDomainByOID(oid); ok && d != nil && d.Collation != 0 {
+		return d.Collation
+	}
+	return userTypeAttrsForOID(oid).TypCollation
+}
 
 // AttTypmodForOID is the atttypmod of a column of the built-in type oid declared
 // with args, or -1 when the declaration has no modifier.
@@ -1880,6 +1898,15 @@ func pgSingletonArrayElement(blob []byte, t catalog.Type) (Datum, bool) {
 	return d, true
 }
 
+// MissingValueFromCatalog reads the value of a column of type t for rows older
+// than the column from its pg_attribute.attmissingval, as decoded from the heap
+// (the ArrayType without its varlena header). RelationBuildTupleDesc does this
+// for TupleConstr.missing (relcache.c). P0-E32.
+func MissingValueFromCatalog(array []byte, t catalog.Type) (Datum, bool) {
+	// The element's bytes must outlive the catalog page they came from.
+	return pgSingletonArrayElement(append(make([]byte, 4, 4+len(array)), array...), t)
+}
+
 // pgTextArrayBytes builds a PG text[] (OID 25) ArrayType blob from a slice of strings.
 // Each element is a varlena with 4-byte header (total_size << 2) followed by UTF-8 bytes.
 func pgTextArrayBytes(strs []string) []byte {
@@ -2334,6 +2361,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 			if isArray {
 				domainArrayOID = d.ArrayOID
 				_, domainArrayAttrs, _ = domainStorage(d)
+				domainArrayAttrs.TypCollation = domainCollation(d, domainArrayAttrs) // M0110-0001e1
 			} else {
 				domain = d
 				typOID = d.OID
@@ -2451,6 +2479,7 @@ func buildUserPGAttributeRowForCompositeField(cat catalog.Catalog, ct *catalog.C
 		// A domain inherits its base type's physical layout, resolved exactly as
 		// buildUserPGTypeRowForDomain does. DU-002 slice 248.
 		_, attrs, _ = domainStorage(domain)
+		attrs.TypCollation = domainCollation(domain, attrs) // M0110-0001e1
 	case nestedComposite:
 		// A composite type is a pass-by-ref varlena: typlen=-1, not by-value,
 		// double-aligned (like RECORD), extended storage. Mirrors
@@ -2534,6 +2563,16 @@ func pgTypeCategoryForOID(oid uint32) byte {
 // typnotnull reflects the declared NOT NULL; typdefaultbin carries the rendered
 // DEFAULT expression (pg_get_expr is a pass-through in goopg) so dumpDomain
 // re-emits `DEFAULT <expr>` — NULL when the domain has no default. DU-002 slice 92.
+// domainCollation is the domain's typcollation (and its array type's): its
+// COLLATE clause's collation, else the base type's (DefineDomain domaincoll).
+// M0110-0001e1.
+func domainCollation(d *catalog.Domain, attrs userTypeAttrs) uint32 {
+	if d.Collation != 0 {
+		return d.Collation
+	}
+	return attrs.TypCollation
+}
+
 func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 	baseOID := d.BaseOID
 	if baseOID == 0 {
@@ -2549,7 +2588,7 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 	return Row{
 		NewIntDatum(int64(d.OID)),                      // oid
 		NewStringDatum(d.Name),                         // typname (name type)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace = public
+		NewIntDatum(int64(d.EffectiveTypeNamespace())), // typnamespace (the domain's schema, M0110-0001e2)
 		NewIntDatum(int64(d.OwnerOrDefault())),         // typowner
 		NewIntDatum(int64(attrs.TypLen)),               // typlen (inherit base)
 		NewBoolDatum(attrs.TypByVal),                   // typbyval (inherit base)
@@ -2575,7 +2614,7 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 		NewIntDatum(int64(baseOID)),                    // typbasetype
 		NewIntDatum(typmod),                            // typtypmod (base typmod)
 		NewIntDatum(0),                                 // typndims
-		NewIntDatum(int64(attrs.TypCollation)),         // typcollation (inherit base)
+		NewIntDatum(int64(domainCollation(d, attrs))),  // typcollation (COLLATE clause, else the base's)
 		typdefaultbin,                                  // typdefaultbin (rendered DEFAULT expr, NULL if none)
 		NullDatum,                                      // typdefault (NULL; pg_dump prefers typdefaultbin)
 		NullDatum,                                      // typacl (NULL)
@@ -2595,7 +2634,7 @@ func buildUserPGTypeRowForDomainArray(d *catalog.Domain) Row {
 	return Row{
 		NewIntDatum(int64(d.ArrayOID)),                 // oid
 		NewStringDatum("_" + d.Name),                   // typname (array type name)
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // typnamespace = public
+		NewIntDatum(int64(d.EffectiveTypeNamespace())), // typnamespace (the domain's schema, M0110-0001e2)
 		NewIntDatum(int64(d.OwnerOrDefault())),         // typowner
 		NewIntDatum(-1),                                // typlen (varlena array)
 		NewBoolDatum(false),                            // typbyval
@@ -2621,7 +2660,7 @@ func buildUserPGTypeRowForDomainArray(d *catalog.Domain) Row {
 		NewIntDatum(0),                                 // typbasetype
 		NewIntDatum(-1),                                // typtypmod
 		NewIntDatum(0),                                 // typndims
-		NewIntDatum(int64(attrs.TypCollation)),         // typcollation (inherit base)
+		NewIntDatum(int64(domainCollation(d, attrs))),  // typcollation (COLLATE clause, else the base's)
 		NullDatum,                                      // typdefaultbin (NULL)
 		NullDatum,                                      // typdefault (NULL)
 		NullDatum,                                      // typacl (NULL)
@@ -3025,9 +3064,9 @@ func tableOwnerOID(cat catalog.Catalog, tbl *catalog.Table) int64 {
 }
 
 // catalogRelfilenodeForIndex is relfilenode for an index's pg_class row: 0
-// for a partitioned index (no storage), the index OID otherwise.
+// for a partitioned index (no storage), its file (FileOID) otherwise.
 func catalogRelfilenodeForIndex(idx *catalog.Index) uint32 {
-	n, _ := strconv.ParseUint(catalog.RelfilenodeForRelkind(catalog.IndexRelkind(idx), idx.OID), 10, 32)
+	n, _ := strconv.ParseUint(catalog.RelfilenodeForRelkind(catalog.IndexRelkind(idx), idx.FileOID()), 10, 32)
 	return uint32(n)
 }
 

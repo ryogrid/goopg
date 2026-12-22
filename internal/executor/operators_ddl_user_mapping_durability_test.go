@@ -19,6 +19,12 @@ func TestCreateUserMappingSameNameAcrossDistinctDBOidDoesNotCollide(t *testing.T
 	ctx, cleanup := newVMFixture(t)
 	defer cleanup()
 
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		t.Fatalf("ctx.Catalog is %T, want *catalog.InMemory", ctx.Catalog)
+	}
+	im.RegisterRole("shared_user")
+
 	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
 	mustCreateFDW(t, ctx, "goopg_fdw")
 	if err := runDDL(t, ctx, `CREATE SERVER shared_srv FOREIGN DATA WRAPPER goopg_fdw`); err != nil {
@@ -34,11 +40,6 @@ func TestCreateUserMappingSameNameAcrossDistinctDBOidDoesNotCollide(t *testing.T
 	}
 	if err := runDDL(t, ctx, `CREATE USER MAPPING FOR shared_user SERVER shared_srv OPTIONS (username 'b')`); err != nil {
 		t.Fatalf("CREATE USER MAPPING (otherDBOid): %v", err)
-	}
-
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		t.Fatalf("ctx.Catalog is %T, want *catalog.InMemory", ctx.Catalog)
 	}
 
 	defaultList := im.ListUserMappings(catalog.DefaultDBOid)

@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/activity"
 )
 
@@ -338,10 +339,10 @@ func readyXlog(walDir string) (string, bool) {
 // writeArchiveStatus creates pg_wal/archive_status/<name><suffix>.
 func writeArchiveStatus(walDir, name, suffix string) error {
 	dir := filepath.Join(walDir, archiveStatusDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, fileperm.Dir()); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, name+suffix), os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, name+suffix), os.O_CREATE|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		return err
 	}

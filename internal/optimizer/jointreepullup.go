@@ -528,6 +528,9 @@ func pullUpExistsBody(ex *ExistsExpr, negated bool, parent *resolveContext, cat 
 // here, so the next question ("why does a body fail to bind") has to be
 // countable too rather than re-derived by reading the code.
 func bindPulledBodyScope(sub *parser.SelectStmt, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings) (*resolveContext, []Node, []int, []Expr, string, bool) {
+	if parent.rtScope != nil {
+		parent.rtScope.ctidPulled = true // M0146-0238: spliced into a join
+	}
 	node, bodyCtx, err := planFromClause(sub, cat, ps, parent.rtScope)
 	if err != nil || bodyCtx == nil {
 		return nil, nil, nil, nil, "from-clause-not-plannable", false
@@ -535,6 +538,7 @@ func bindPulledBodyScope(sub *parser.SelectStmt, parent *resolveContext, cat cat
 	bodyCtx.cat = cat
 	bodyCtx.parent = parent
 	bodyCtx.settings = ps
+	annotateForeignLeaves(node, sub, bodyCtx, cat)
 	leafScans, onQuals, why, ok := flattenPulledBodyTree(node, len(bodyCtx.bindings))
 	if !ok {
 		return nil, nil, nil, nil, why, false
@@ -598,6 +602,9 @@ func flattenPulledBodyTree(node Node, wantLeaves int) ([]Node, []Expr, string, b
 	}
 	for _, l := range leaves {
 		if _, isScan := l.(*SeqScan); isScan {
+			continue
+		}
+		if _, isForeign := l.(*ForeignScan); isForeign {
 			continue
 		}
 		// A `*CTEScan` is a base rel of the pulled jointree, as PG's CTE

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
@@ -34,6 +35,16 @@ type DbaseRedoState struct {
 	// (standby.c): XLOG_TBLSPC_DROP replay that finds temp files left in the
 	// tablespace cancels the backends that may be using it. M0149-0031d.
 	ResolveConflictWithTablespace func(spcOID uint32)
+	// DropDatabaseBuffers is bufmgr.c's DropDatabaseBuffers: XLOG_DBASE_DROP
+	// replay discards the database's buffers without writing them, before
+	// its directories go. Left in the pool, a later database created under
+	// the same OID (relfilenodes reused, 032_relfilenode_reuse) read the
+	// dropped database's pages from them. M0149-0029f.
+	DropDatabaseBuffers func(dbOID uint32)
+	// FlushDatabaseBuffers is bufmgr.c's FlushDatabaseBuffers: replay of
+	// XLOG_DBASE_CREATE_FILE_COPY writes the source database's dirty buffers
+	// before copying its files. M0149-0029f.
+	FlushDatabaseBuffers func(dbOID uint32) error
 }
 
 var dbaseRedoState atomic.Pointer[DbaseRedoState]
@@ -101,7 +112,7 @@ func recoveryCreateDBDir(dataDir, rel string, onlyTblspc bool) error {
 	} else {
 		slog.Debug("creating missing directory: " + rel)
 	}
-	if err := os.MkdirAll(path, 0o700); err != nil {
+	if err := os.MkdirAll(path, fileperm.Dir()); err != nil {
 		return &RecoveryFatalError{Msg: fmt.Sprintf("could not create missing directory \"%s\": %v", rel, err)}
 	}
 	return nil
@@ -138,6 +149,13 @@ func applyDbaseCreateFileCopyAt(dataDir string, mainData []byte) error {
 			return &RecoveryFatalError{Msg: fmt.Sprintf("could not stat directory \"%s\": %v", dstRel, err)}
 		}
 	}
+	// Force dirty buffers out to disk, to ensure source database is
+	// up-to-date for the copy (dbase_redo).
+	if st := dbaseRedoState.Load(); st != nil && st.FlushDatabaseBuffers != nil {
+		if err := st.FlushDatabaseBuffers(srcDB); err != nil {
+			return fmt.Errorf("wal: dbase create file copy: flush database %d buffers: %w", srcDB, err)
+		}
+	}
 	if _, err := os.Stat(filepath.Join(dataDir, srcRel)); os.IsNotExist(err) {
 		if err := recoveryCreateDBDir(dataDir, srcRel, false); err != nil {
 			return err
@@ -154,7 +172,7 @@ func applyDbaseCreateFileCopyAt(dataDir string, mainData []byte) error {
 // copyDatabaseDir is copydir(src, dst, false): create dst and copy every
 // regular file of src into it.
 func copyDatabaseDir(src, dst string) error {
-	if err := os.MkdirAll(dst, 0o700); err != nil {
+	if err := os.MkdirAll(dst, fileperm.Dir()); err != nil {
 		return fmt.Errorf("wal: dbase-create replay: could not create directory %q: %w", dst, err)
 	}
 	ents, err := os.ReadDir(src)
@@ -178,7 +196,7 @@ func copyRegularFile(from, to string) error {
 		return fmt.Errorf("wal: dbase-create replay: %w", err)
 	}
 	defer in.Close()
-	out, err := os.OpenFile(to, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	out, err := os.OpenFile(to, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("wal: dbase-create replay: %w", err)
 	}

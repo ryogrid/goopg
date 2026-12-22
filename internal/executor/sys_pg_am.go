@@ -46,8 +46,8 @@ func buildPGAccessMethodRow(am *catalog.AccessMethod) Row {
 	}
 }
 
-func pgAmRel() storage.RelFileNode {
-	return storage.RelFileNode{DBOid: catalog.DefaultDBOid, RelOid: pgAmRelOID, Fork: storage.MainFork}
+func pgAmRel(ctx *Context) storage.RelFileNode {
+	return storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: pgAmRelOID, Fork: storage.MainFork}
 }
 
 // writeAccessMethodCatalogRow journals CREATE ACCESS METHOD: a pg_am heap
@@ -62,7 +62,7 @@ func writeAccessMethodCatalogRow(ctx *Context, am *catalog.AccessMethod) error {
 		return err
 	}
 	stampAccessMethodRow(ctx, am.OID)
-	if _, err := writeHeapRowCanonical(ctx, pgAmRel(), PGAccessMethodColumnsPG18(), buildPGAccessMethodRow(am)); err != nil {
+	if _, err := writeHeapRowCanonical(ctx, pgAmRel(ctx), PGAccessMethodColumnsPG18(), buildPGAccessMethodRow(am)); err != nil {
 		return err
 	}
 	mirrorAccessMethodCatalogFiles(ctx)
@@ -84,7 +84,7 @@ func deleteAccessMethodCatalogRow(ctx *Context, amOID uint32) {
 // stampAccessMethodRow marks every live pg_am row for amOID (oid = column 0)
 // deleted. The caller has materialized the writer XID.
 func stampAccessMethodRow(ctx *Context, amOID uint32) {
-	stampCatalogRows(ctx, pgAmRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgAmRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 4 && binary.LittleEndian.Uint32(data[0:4]) == amOID
 	})
 }

@@ -90,7 +90,7 @@ func (o *valuesOp) Open(ctx *Context) error {
 		// like a heap scan of it would be.
 		if isPublicRevokedCatalog(tbl) && !dmlPrivilegePermitted(ctx, tbl, "SELECT") {
 			kind := "table"
-			if tbl.Name == "pg_replication_origin_status" {
+			if publicRevokedViewFunctions[tbl.Name] != "" {
 				kind = "view"
 			}
 			return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name)}
@@ -102,6 +102,10 @@ func (o *valuesOp) Open(ctx *Context) error {
 		// lister when available rather than the static empty VirtualRows.
 		if tbl.Name == "pg_prepared_statements" && ctx != nil && ctx.PrepStmtsRows != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PrepStmtsRows())
+		} else if tbl.Name == "pg_settings" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.SettingsRows != nil {
+			// pg_settings shows the session's values (SET, startup options),
+			// as show_all_settings does. M0095-0004b3.
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.SettingsRows())
 		} else if tbl.VirtualRowsForDB != nil && ctx != nil {
 			// A per-database virtual catalog (pg_proc): the connection's
 			// database's rows. M0122-0015d.
@@ -274,16 +278,12 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// CREATE SERVER'd servers, not always DefaultDBOid's — mirrors
 			// the pg_foreign_table branch above. M0122-0007 4e follow-up 36.
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgForeignServerRows())
-		} else if tbl.Name == "pg_user_mappings" && ctx != nil && ctx.PgUserMappingsRows != nil {
-			// pg_user_mappings must list the connecting database's own
-			// CREATE USER MAPPING'd mappings, not always DefaultDBOid's —
-			// mirrors the pg_foreign_server branch above. M0122-0007 4e
-			// follow-up 37.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgUserMappingsRows())
+		} else if tbl.Name == "pg_user_mappings" && ctx != nil {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, userMappingsViewRows(ctx))
 		} else if tbl.Name == "pg_collation" && ctx != nil && ctx.PgCollationRows != nil {
 			// pg_collation must list the connecting database's own CREATE
 			// COLLATION'd collations, not always DefaultDBOid's — mirrors
-			// the pg_user_mappings branch above. M0122-0007 4e follow-up
+			// the pg_foreign_server branch above. M0122-0007 4e follow-up
 			// (DU-002 round-trip probe unblock).
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgCollationRows())
 		} else if tbl.Name == "pg_conversion" && ctx != nil && ctx.PgConversionRows != nil {
@@ -310,6 +310,10 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// the pg_ts_config branch above. M0119-0004 (DU-002 per-DB
 			// publication scoping).
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgPublicationRows())
+		} else if rows, ok := publicationViewRows(ctx, tbl.Name); ok {
+			// pg_publication_rel / _namespace / _tables, per database too.
+			// M0149-0115.
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
 		} else if tbl.Name == "pg_subscription" && ctx != nil && ctx.PgSubscriptionRows != nil {
 			// pg_subscription must list the connecting database's own CREATE
 			// SUBSCRIPTION'd subscriptions, not always DefaultDBOid's —
@@ -373,6 +377,15 @@ type projectOp struct {
 	// ExprAdapter nodes, which call evalExprSlot exactly as before.
 	fast    exprTreeSlab
 	fastIdx []int32
+
+	// copyComputed is set when the project sits in a scan-borrow chain
+	// (markScanBorrowChain): its input row is the scan's reused row, and a
+	// computed target over an arena-backed cell (substr, left, split_part, …)
+	// can point into the scan's page arena with ArenaID 0, so a consumer that
+	// keeps the row (Sort, Gather, hash build, aggregate) could not detach it
+	// with MaterializeArena. Such a target's string or bytes value is copied.
+	// P0-E12.
+	copyComputed bool
 }
 
 // projectColRefs maps each projection target that is a bare ColumnRef to its
@@ -466,6 +479,9 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		v, err := evalFastExpr(o.fast, o.fastIdx[i], inSlot, o.ctx)
 		if err != nil {
 			return nil, err
+		}
+		if o.copyComputed {
+			v = ownComputedValue(v)
 		}
 		o.out[i] = v
 	}
@@ -733,7 +749,7 @@ func (o *filterOp) nextPerRow() (TupleSlot, error) {
 		// cancel propagation. Check ctx every 4096 rejections.
 		if rejected&0xFFF == 0 && o.ctx != nil && o.ctx.Ctx != nil {
 			if err := o.ctx.Ctx.Err(); err != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(err)
 			}
 		}
 		slot, err := o.child.Next()
@@ -813,7 +829,7 @@ func (o *filterOp) nextBatch() (TupleSlot, error) {
 		for len(o.batchRows) < filterBatchSize {
 			if o.batchRejected&0xFFF == 0 && o.ctx != nil && o.ctx.Ctx != nil {
 				if err := o.ctx.Ctx.Err(); err != nil {
-					return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+					return nil, statementCanceled(err)
 				}
 			}
 			slot, err := o.child.Next()
@@ -1245,7 +1261,7 @@ func (o *sortOp) Open(ctx *Context) error {
 		// every 4096 rows pulled.
 		if pulled&0xFFF == 0 && ctx != nil && ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 		slot, err := o.child.Next()
@@ -2088,4 +2104,18 @@ func (h *sortHeap) Pop() any {
 	x := h.sources[n-1]
 	h.sources = h.sources[:n-1]
 	return x
+}
+
+// ownComputedValue gives a computed value its own bytes. A value computed from
+// an arena-backed cell can share that cell's bytes while carrying ArenaID 0
+// (NewStringDatum over a slice of StringValue), so MaterializeArena would keep
+// the alias; an arena-backed value is detached as usual. P0-E12.
+func ownComputedValue(d Datum) Datum {
+	if d.ArenaID != 0 {
+		return d.MaterializeArena()
+	}
+	if (d.Kind == KindString || d.Kind == KindBytes) && len(d.Buf) > 0 {
+		d.Buf = append([]byte(nil), d.Buf...)
+	}
+	return d
 }

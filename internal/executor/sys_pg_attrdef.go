@@ -24,7 +24,8 @@ import (
 
 const pgAttrdefRelOID = 2604 // pg_attrdef
 
-// canonicalAttrdefText computes the pg_attrdef.adbin text for a defaulted column.
+// canonicalAttrdefText computes the pg_attrdef.adbin text for a defaulted or
+// generated column.
 // M0123-S2 (sub-slice 2): when the column's DEFAULT expression is fully
 // representable as a canonical PG18 pg_node_tree AND its top-level result type
 // matches the column type exactly (pgnodes.ResolveForColumn), it emits the
@@ -39,6 +40,12 @@ const pgAttrdefRelOID = 2604 // pg_attrdef
 // and the reload's StringValue() decode — no codec change; the leading '{' is the
 // reload discriminator between the two forms.
 func canonicalAttrdefText(col catalog.Column) string {
+	if col.GeneratedExpr != "" {
+		// A generation expression reads other columns, which the canonical form
+		// below does not cover. The column keeps the text itself, so the text
+		// is what the reload needs. M0149-0100.
+		return col.GeneratedExpr
+	}
 	if col.DefaultExpr == nil {
 		return ""
 	}

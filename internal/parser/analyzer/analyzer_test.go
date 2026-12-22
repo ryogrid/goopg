@@ -133,9 +133,9 @@ func TestAnalyzeByteaLike(t *testing.T) {
 			t.Fatalf("Analyze(%q): %v", sql, err)
 		}
 	}
-	// No cross-type operator: bytea vs text stays a 42804.
-	expectAnalyzeCode(t, cat, "SELECT a FROM byteatest WHERE a LIKE t", "42804")
-	expectAnalyzeCode(t, cat, "SELECT a FROM byteatest WHERE t LIKE a", "42804")
+	// No cross-type operator: bytea vs text is a 42883.
+	expectAnalyzeCode(t, cat, "SELECT a FROM byteatest WHERE a LIKE t", "42883")
+	expectAnalyzeCode(t, cat, "SELECT a FROM byteatest WHERE t LIKE a", "42883")
 	// OpConcat must NOT gain a bytea lane: int || bytea stays 42883.
 	expectAnalyzeCode(t, cat, "SELECT i || a FROM byteatest", "42883")
 	// Existing string lane is unchanged.

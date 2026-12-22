@@ -105,7 +105,7 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 		return nil, &PlanError{
 			Pos:     s.Pos(),
 			Code:    "42P01",
-			Message: fmt.Sprintf("relation %q does not exist", s.Table.Name),
+			Message: fmt.Sprintf("relation %q does not exist", s.Table),
 		}
 	}
 
@@ -133,13 +133,32 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 		}
 	}
 
+	if tbl.ForeignServerName != "" {
+		if s.Direction == parser.CopyTo {
+			return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy from foreign table \"%s\"", tbl.Name),
+				Hint: "Try the COPY (SELECT ...) TO variant."}
+		}
+		for _, o := range s.Options {
+			if strings.EqualFold(o.Name, "freeze") && (o.Bool || copyOptionBoolValue(o.Value)) {
+				return nil, &PlanError{Code: "0A000", Message: "cannot perform COPY FREEZE on a foreign table"}
+			}
+		}
+		if err := RequireForeignRoutine(cat, tbl); err != nil {
+			return nil, err
+		}
+	}
+
 	// Resolve the column list. An empty list means "all declared
 	// columns in declared order" — same as INSERT.
 	var colIndex []int
 	if len(s.Columns) == 0 {
-		colIndex = make([]int, len(tbl.Columns))
-		for i := range tbl.Columns {
-			colIndex[i] = i
+		colIndex = make([]int, 0, len(tbl.Columns))
+		for i, c := range tbl.Columns {
+			// CopyGetAttnums also leaves these out for a local table.
+			if tbl.ForeignServerName != "" && (c.GeneratedAlways || c.Dropped) {
+				continue
+			}
+			colIndex = append(colIndex, i)
 		}
 	} else {
 		colIndex = make([]int, 0, len(s.Columns))
@@ -289,6 +308,8 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 		onErrorSpecified, onErrorIsStop                        bool
 		logVerbositySpecified                                  bool
 		rejectLimitSpecified                                   bool
+		haveDefault                                            bool
+		defaultVal, delimVal, quoteVal, nullVal                string
 	)
 
 	conflict := func(o parser.CopyOption) error {
@@ -345,11 +366,21 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 				return conflict(o)
 			}
 			haveDelim = true
+			delimVal = o.Value
 		case "null":
 			if haveNull {
 				return conflict(o)
 			}
 			haveNull = true
+			nullVal = o.Value
+		case "default":
+			// PG 16+ DEFAULT 'string' (copy.c ProcessCopyOptions): a field
+			// equal to it takes the column's default. M0095-0004c2.
+			if haveDefault {
+				return conflict(o)
+			}
+			haveDefault = true
+			defaultVal = o.Value
 		case "header":
 			if haveHeader {
 				return conflict(o)
@@ -367,6 +398,7 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 				return conflict(o)
 			}
 			haveQuote = true
+			quoteVal = o.Value
 		case "escape":
 			if haveEscape {
 				return conflict(o)
@@ -456,6 +488,12 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 	if binary && haveNull {
 		return &PlanError{Pos: s.Pos(), Code: "42601", Message: "cannot specify NULL in BINARY mode"}
 	}
+	if binary && haveDefault {
+		return &PlanError{Pos: s.Pos(), Code: "42601", Message: "cannot specify DEFAULT in BINARY mode"}
+	}
+	if haveDefault && strings.ContainsAny(defaultVal, "\r\n") {
+		return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY default representation cannot use newline or carriage return"}
+	}
 	if binary && haveHeader {
 		return &PlanError{Pos: s.Pos(), Code: "0A000", Message: "cannot specify HEADER in BINARY mode"}
 	}
@@ -485,6 +523,36 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 	}
 	if freezeVal && !isFrom {
 		return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY FREEZE cannot be used with COPY TO"}
+	}
+	if haveDefault {
+		// copy.c's DEFAULT block, against the effective delimiter, quote and
+		// NULL string (their CSV / TEXT defaults when not given).
+		if !isFrom {
+			return &PlanError{Pos: s.Pos(), Code: "0A000", Message: "COPY DEFAULT cannot be used with COPY TO"}
+		}
+		delim, null := "\t", `\N`
+		if csvMode {
+			delim, null = ",", ""
+		}
+		if haveDelim {
+			delim = delimVal
+		}
+		if haveNull {
+			null = nullVal
+		}
+		quote := `"`
+		if haveQuote {
+			quote = quoteVal
+		}
+		if delim != "" && strings.Contains(defaultVal, delim[:1]) {
+			return &PlanError{Pos: s.Pos(), Code: "0A000", Message: "COPY delimiter character must not appear in the DEFAULT specification"}
+		}
+		if csvMode && quote != "" && strings.Contains(defaultVal, quote[:1]) {
+			return &PlanError{Pos: s.Pos(), Code: "0A000", Message: "CSV quote character must not appear in the DEFAULT specification"}
+		}
+		if null == defaultVal {
+			return &PlanError{Pos: s.Pos(), Code: "0A000", Message: "NULL specification and DEFAULT specification cannot be the same"}
+		}
 	}
 	if binary && onErrorSpecified && !onErrorIsStop {
 		return &PlanError{Pos: s.Pos(), Code: "42601", Message: "only ON_ERROR STOP is allowed in BINARY mode"}

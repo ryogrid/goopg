@@ -255,6 +255,26 @@ func DropSequence(name string, dbOid ...uint32) bool {
 	return loaded
 }
 
+// registeredSequenceName is name as the registry has it: a sequence of public
+// is registered as its CREATE SEQUENCE wrote it, with or without the schema.
+func registeredSequenceName(name parser.ObjectName, dbOid uint32) parser.ObjectName {
+	other := name
+	switch {
+	case name.Schema == "":
+		other.Schema = "public"
+	case strings.EqualFold(name.Schema, "public"):
+		other.Schema = ""
+	default:
+		return name
+	}
+	if _, ok := seqRegistry.Load(seqKey(name.String(), dbOid)); !ok {
+		if _, ok := seqRegistry.Load(seqKey(other.String(), dbOid)); ok {
+			return other
+		}
+	}
+	return name
+}
+
 // RenameSequence moves a sequence from oldName to newName in the registry.
 // Updates the internal schema/seqName fields. Returns false if oldName is not found.
 // M0097-0024.
@@ -357,6 +377,12 @@ func SetSequenceOwnedBy(name, owner string, dbOid ...uint32) {
 // ownedBy field starts with "tableName." (case-insensitive). Called by DROP
 // TABLE to cascade-drop owned sequences.
 func DropSequencesOwnedByTable(tableName string, dbOid ...uint32) []string {
+	return dropSequencesOwnedByTable(nil, tableName, dbOid...)
+}
+
+// dropSequencesOwnedByTable is DropSequencesOwnedByTable calling before with
+// each sequence's name ahead of its removal.
+func dropSequencesOwnedByTable(before func(name string), tableName string, dbOid ...uint32) []string {
 	oid := resolveSeqDBOid(dbOid)
 	prefix := strings.ToLower(tableName) + "."
 	oidPrefix := fmt.Sprintf("%d:", oid)
@@ -370,8 +396,12 @@ func DropSequencesOwnedByTable(tableName string, dbOid ...uint32) []string {
 		owned := s.ownedBy
 		s.mu.Unlock()
 		if strings.HasPrefix(owned, prefix) {
+			name := strings.TrimPrefix(k.(string), oidPrefix)
+			if before != nil {
+				before(name)
+			}
 			seqRegistry.Delete(k)
-			dropped = append(dropped, strings.TrimPrefix(k.(string), oidPrefix))
+			dropped = append(dropped, name)
 		}
 		return true
 	})
@@ -474,24 +504,36 @@ func walLogSequenceStateInPlace(ctx *Context, name string) {
 }
 
 func walLogSequenceState(ctx *Context, name string, rewriteInit bool) {
+	if p, ok := writeSequenceCounter(ctx, name, rewriteInit); ok {
+		// B1.3 (doc 02c §3): the DEFINITION journals as a real pg_sequence heap
+		// row (INSERT/UPDATE via the fingerprint-gated upsert; counter-only
+		// snapshots skip).
+		syncSequenceDefinitionToCatalogHeap(ctx, name, p)
+	}
+}
+
+// writeSequenceCounter writes the sequence's live counter to its page. ok is
+// false when there is nothing to write.
+func writeSequenceCounter(ctx *Context, name string, rewriteInit bool) (p xlog.SequenceStatePayload, ok bool) {
 	if ctx == nil || ctx.WAL == nil {
-		return
+		return p, false
 	}
 	s := LookupSequence(name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if s == nil {
-		return
+		return p, false
 	}
 	s.mu.Lock()
 	if s.temporary {
 		s.mu.Unlock()
-		return
+		return p, false
 	}
 	cur := s.current.Load()
 	called := s.called.Load()
-	p := s.payloadLocked(cur, called)
+	p = s.payloadLocked(cur, called)
 	s.logHorizon = s.loggedHorizonLocked(cur, called)
 	s.hasLogged = true
 	s.mu.Unlock()
+	assignXIDForSequenceWAL(ctx, name, p.DBOid)
 	// B1.3b: the COUNTER journals as XLOG_SEQ_LOG — a rewrite of the
 	// sequence relation's single physical page (replacing the retired
 	// RecordKindSequenceState). Best-effort like the walLog* helpers.
@@ -502,10 +544,7 @@ func walLogSequenceState(ctx *Context, name string, rewriteInit bool) {
 	if rewriteInit && sequenceIsUnlogged(ctx, name, p.DBOid) {
 		writeSequenceInitFork(ctx, name, p.DBOid, p.Current, p.Called)
 	}
-	// B1.3 (doc 02c §3): the DEFINITION journals as a real pg_sequence heap
-	// row (INSERT/UPDATE via the fingerprint-gated upsert; counter-only
-	// snapshots skip).
-	syncSequenceDefinitionToCatalogHeap(ctx, name, p)
+	return p, true
 }
 
 // SnapshotSequenceState returns the sequence's exact live definitional state
@@ -531,6 +570,17 @@ func SnapshotSequenceState(name string, dbOid uint32) (xlog.SequenceStatePayload
 		return xlog.SequenceStatePayload{}, false
 	}
 	return s.payloadLocked(s.current.Load(), s.called.Load()), true
+}
+
+// assignXIDForSequenceWAL gives the transaction an xid before it logs a
+// sequence change, as nextval_internal, do_setval and AlterSequence do
+// (sequence.c): its commit then flushes the WAL and waits for the synchronous
+// standbys. Without one a crash could hand out the same value twice. A context
+// with no transaction manager (an undo) has nothing to commit. M0149-0111.
+func assignXIDForSequenceWAL(ctx *Context, name string, dbOid uint32) {
+	if ctx.TxnMgr != nil && !sequenceIsUnlogged(ctx, name, dbOid) {
+		_ = ctx.MaterializeWriterXID()
+	}
 }
 
 // maybePreLogNextval WAL-logs the sequence state with the counter advanced
@@ -565,6 +615,7 @@ func (s *seqState) maybePreLogNextval(ctx *Context, v int64) {
 	s.logHorizon = horizon
 	s.hasLogged = true
 	s.mu.Unlock()
+	assignXIDForSequenceWAL(ctx, p.Name, p.DBOid)
 	// B1.3b: the pre-log horizon rides XLOG_SEQ_LOG (crash restarts at the
 	// horizon, skipping ≤ SEQ_LOG_VALS values — PG-identical).
 	WriteSequencePageAndLog(ctx, p.Name, p.DBOid, p.Current, 0, p.Called)
@@ -754,24 +805,7 @@ func seqWrongRelkindError(ctx *Context, name string, dbOid uint32) *ExecError {
 	return &ExecError{
 		Code:    "42809",
 		Message: fmt.Sprintf("cannot open relation %q", name),
-		Detail:  seqRelkindNotSupportedDetail(tbl),
-	}
-}
-
-// seqRelkindNotSupportedDetail mirrors errdetail_relkind_not_supported
-// (postgres/src/backend/catalog/pg_class.c:24-52) for the relkinds
-// resolveSeqCatalogTable can actually return (ordinary/partitioned tables,
-// views, materialized views — sequences are excluded by the caller).
-func seqRelkindNotSupportedDetail(tbl *catalog.Table) string {
-	switch relkindByteForTable(tbl) {
-	case 'p':
-		return "This operation is not supported for partitioned tables."
-	case 'm':
-		return "This operation is not supported for materialized views."
-	case 'v':
-		return "This operation is not supported for views."
-	default:
-		return "This operation is not supported for tables."
+		Detail:  relkindNotSupportedDetail(tbl),
 	}
 }
 

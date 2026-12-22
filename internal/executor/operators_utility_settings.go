@@ -339,9 +339,10 @@ func (o *utilitySettingsOp) nextShow(stmt *parser.ShowStmt) (TupleSlot, error) {
 				return nil, &ExecError{Code: "0A000", Pos: stmt.Pos(), Message: "SHOW is not supported in this executor context"}
 			}
 			value, ok := getSetting(stmt.Name)
-			// transaction_read_only shows the live XactReadOnly. M0149-0009a.
-			if strings.EqualFold(stmt.Name, "transaction_read_only") {
-				value, ok = onOff(XactReadOnly(o.ctx)), true
+			// transaction_read_only and transaction_isolation show the live
+			// XactReadOnly / XactIsoLevel. M0149-0009a, M0095-0004i12.
+			if v, live := liveXactSetting(o.ctx, stmt.Name); live {
+				value, ok = v, true
 			}
 			if !ok {
 				return nil, &ExecError{Code: "42704", Pos: stmt.Pos(), Message: fmt.Sprintf("unrecognized configuration parameter %q", stmt.Name)}
@@ -500,6 +501,11 @@ func flattenFunctionConfigOps(ctx *Context, pos int, ops []parser.FunctionConfig
 				op.Value = v
 			}
 			value = &op.Value
+			if ctx.CheckSettingName != nil {
+				if err := ctx.CheckSettingName(op.Name); err != nil {
+					return nil, execErrorFromGUCError(pos, err)
+				}
+			}
 		}
 		name, err := misc.ConfigArrayItem(op.Name, value)
 		if err != nil {

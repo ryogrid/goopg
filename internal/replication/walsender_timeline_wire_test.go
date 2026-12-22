@@ -31,6 +31,9 @@ func TestWalsenderEndsHistoricTimelineAtSwitchPoint(t *testing.T) {
 		}
 		ends = append(ends, end)
 	}
+	if err := w.FlushUpTo(ends[len(ends)-1]); err != nil { // only flushed WAL is sent
+		t.Fatal(err)
+	}
 	sw1, sw2 := ends[1], ends[3] // timeline 1 ends at sw1, timeline 2 at sw2
 	writeHistory(t, walDir, 3, fmt.Sprintf("1\t%X/%X\tno recovery target specified\n2\t%X/%X\tno recovery target specified\n",
 		uint32(sw1>>32), uint32(sw1), uint32(sw2>>32), uint32(sw2)))

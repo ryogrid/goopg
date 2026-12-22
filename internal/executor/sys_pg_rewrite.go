@@ -150,9 +150,15 @@ func (r viewRelationResolver) LookupRelation(schema, name string) (*nodes.Relati
 	if !ok || tbl == nil {
 		return nil, false
 	}
+	return relationInfoForTable(r.ctx.Catalog, tbl)
+}
+
+// relationInfoForTable describes tbl's columns for a stored expression; ok is
+// false when one of them is outside the supported subset.
+func relationInfoForTable(cat catalog.Catalog, tbl *catalog.Table) (*nodes.RelationInfo, bool) {
 	cols := make([]nodes.ColumnInfo, 0, len(tbl.Columns))
 	for _, col := range tbl.Columns {
-		typeOID, typmod, collation, ok := viewColumnCanonicalType(r.ctx.Catalog, tbl, col)
+		typeOID, typmod, collation, ok := viewColumnCanonicalType(cat, tbl, col)
 		if !ok {
 			return nil, false // user/array/dropped column ⇒ not serializable
 		}

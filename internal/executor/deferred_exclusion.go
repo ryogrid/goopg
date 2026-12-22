@@ -162,7 +162,7 @@ func runAllDeferredExclusionChecks(ctx *Context, checks []DeferredExclusionCheck
 		}
 		switch c.ExclusionOp {
 		case "=":
-			if err := recheckDeferredExclusionEq(ctx, tbl, idx, c.Key, c.Detail); err != nil {
+			if err := waitForKeyHolders(ctx, 0, func() error { return recheckDeferredExclusionEq(ctx, tbl, idx, c.Key, c.Detail) }); err != nil {
 				return err
 			}
 		case "&&":
@@ -206,8 +206,9 @@ func recheckDeferredExclusionEq(ctx *Context, tbl *catalog.Table, idx *catalog.I
 		// live-for-check, which would double-count a single row).
 		anyLive := false
 		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, _ uint16) bool {
-			if isLiveForUniqueCheck(ctx, tuple.Header.Xmin, tuple.Header.Xmax) {
+			if tupleHoldsUniqueKey(ctx, tuple.Header) {
 				anyLive = true
+				noteKeyHolder(ctx, tuple.Header)
 				return false
 			}
 			return true // dead member — try the HOT successor
@@ -290,7 +291,7 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 			if terr != nil {
 				continue
 			}
-			if !isLiveForUniqueCheck(ctx, tup.Header.Xmin, tup.Header.Xmax) {
+			if !tupleHoldsUniqueKey(ctx, tup.Header) {
 				continue
 			}
 			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
@@ -320,7 +321,7 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 	}
 	if overlapCount >= 2 {
 		detail := fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
-			excColName, boxStr, excColName, existBox)
+			pgQuoteIdent(excColName), boxStr, pgQuoteIdent(excColName), existBox)
 		return &ExecError{
 			Code:    "23P01",
 			Pos:     0,

@@ -59,7 +59,7 @@ const (
 	VMWALDropRelation    uint8 = 0x08
 )
 
-// VMWALLoggedFeature is the global/pg_goopg_features capability saying that
+// VMWALLoggedFeature is the goopg_features (formerly global/pg_goopg_features) capability saying that
 // every change of this cluster's visibility map is WAL-logged and its forks
 // are saved at each checkpoint, so a crash start may load them and let replay
 // bring them up to date. A cluster without it (initdb'd, or last run, by a

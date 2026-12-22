@@ -91,8 +91,8 @@ func PGAmprocColumnsPG18() []catalog.Column {
 	}
 }
 
-func sysCatalogRel(relOID uint32) storage.RelFileNode {
-	return storage.RelFileNode{DBOid: catalog.DefaultDBOid, RelOid: relOID, Fork: storage.MainFork}
+func sysCatalogRel(ctx *Context, relOID uint32) storage.RelFileNode {
+	return storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: relOID, Fork: storage.MainFork}
 }
 
 // buildIndexTupleOidNameOidKey builds the 80-byte (oid, name, oid)
@@ -224,7 +224,7 @@ func writeOpFamilyCatalogRow(ctx *Context, fam *catalog.UserOperatorFamily) erro
 		NewIntDatum(int64(fam.NamespaceOIDOrDefault())),
 		NewIntDatum(int64(fam.OwnerOrDefault())),
 	}
-	tid, err := writeHeapRowCanonical(ctx, sysCatalogRel(pgOpfamilyRelOID), PGOpfamilyColumnsPG18(), row)
+	tid, err := writeHeapRowCanonical(ctx, sysCatalogRel(ctx, pgOpfamilyRelOID), PGOpfamilyColumnsPG18(), row)
 	if err != nil {
 		return err
 	}
@@ -258,7 +258,7 @@ func writeOpClassCatalogRow(ctx *Context, oc *catalog.UserOperatorClass) error {
 		NewBoolDatum(oc.IsDefault),
 		NewIntDatum(int64(oc.KeyTypeOID)),
 	}
-	tid, err := writeHeapRowCanonical(ctx, sysCatalogRel(pgOpclassRelOID), PGOpclassColumnsPG18(), row)
+	tid, err := writeHeapRowCanonical(ctx, sysCatalogRel(ctx, pgOpclassRelOID), PGOpclassColumnsPG18(), row)
 	if err != nil {
 		return err
 	}
@@ -297,7 +297,7 @@ func writeAmOpMemberRow(ctx *Context, m *catalog.AmOpMember) error {
 		NewIntDatum(int64(m.Method)),
 		NewIntDatum(int64(m.SortFamilyOID)),
 	}
-	tid, err := writeHeapRowCanonical(ctx, sysCatalogRel(pgAmopRelOID), PGAmopColumnsPG18(), row)
+	tid, err := writeHeapRowCanonical(ctx, sysCatalogRel(ctx, pgAmopRelOID), PGAmopColumnsPG18(), row)
 	if err != nil {
 		return err
 	}
@@ -349,7 +349,7 @@ func writeAmMemberClassDependRow(ctx *Context, memberClassID, memberOID, classOI
 		NewIntDatum(0),                      // refobjsubid
 		NewStringDatum("i"),                 // deptype = DEPENDENCY_INTERNAL
 	}
-	if _, err := writeHeapRowCanonical(ctx, pgDependRel(), PGDependColumnsPG18(), row); err != nil {
+	if _, err := writeHeapRowCanonical(ctx, pgDependRel(ctx), PGDependColumnsPG18(), row); err != nil {
 		return err
 	}
 	mirrorDependCatalogFiles(ctx)
@@ -360,7 +360,7 @@ func writeAmMemberClassDependRow(ctx *Context, memberClassID, memberOID, classOI
 // row (ALTER OPERATOR FAMILY DROP). Column offsets: classid@0, objid@4.
 func deleteAmMemberClassDependRow(ctx *Context, memberClassID, memberOID uint32) {
 	le := binary.LittleEndian
-	stampCatalogRows(ctx, pgDependRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampOwnAndLegacyCatalogRows(ctx, pgDependRelOID, ctx.Tx.XID, func(data []byte) bool {
 		if len(data) < 8 {
 			return false
 		}
@@ -382,7 +382,7 @@ func writeAmProcMemberRow(ctx *Context, m *catalog.AmProcMember) error {
 		NewIntDatum(int64(m.ProcNum)),
 		NewIntDatum(int64(m.ProcOID)),
 	}
-	tid, err := writeHeapRowCanonical(ctx, sysCatalogRel(pgAmprocRelOID), PGAmprocColumnsPG18(), row)
+	tid, err := writeHeapRowCanonical(ctx, sysCatalogRel(ctx, pgAmprocRelOID), PGAmprocColumnsPG18(), row)
 	if err != nil {
 		return err
 	}
@@ -410,7 +410,7 @@ func deleteOpclassFamilyRowByOID(ctx *Context, relOID, rowOID uint32) {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return
 	}
-	stampCatalogRows(ctx, sysCatalogRel(relOID), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, sysCatalogRel(ctx, relOID), ctx.Tx.XID, func(data []byte) bool {
 		if len(data) < 4 {
 			return false
 		}
@@ -432,7 +432,7 @@ func deleteAmMemberRow(ctx *Context, relOID, familyOID, leftType, rightType uint
 	}
 	le := binary.LittleEndian
 	var memberOIDs []uint32
-	stampCatalogRows(ctx, sysCatalogRel(relOID), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, sysCatalogRel(ctx, relOID), ctx.Tx.XID, func(data []byte) bool {
 		if len(data) < 18 {
 			return false
 		}

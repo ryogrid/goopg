@@ -11,7 +11,7 @@ import (
 // pointed at them, and nothing removed those entries; a cluster written by
 // such a binary may hold LP_UNUSED items an index still references, so no
 // LP_UNUSED item there may ever be reused. initdb of a lifecycle-aware binary
-// names the capability in global/pg_goopg_features, and open sets this flag
+// names the capability in goopg_features (formerly global/pg_goopg_features), and open sets this flag
 // from it. With the flag off VACUUM leaves its LP_DEAD items as they are:
 // no second heap pass, no line-pointer truncation, no reuse.
 var heapLinePointerLifecycle atomic.Bool

@@ -473,6 +473,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 		child.PLpgSQLCommitChain = nil
 	}
 	child.Params = make([]Datum, len(r.ArgTypes))
+	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
 	frame := newPLpgSQLFrame()
 
 	// o.args is POSITION-aligned (resolve() scatters, reorders and pads it to
@@ -549,6 +550,10 @@ func (o *callOp) Next() (TupleSlot, error) {
 	}
 
 	_, _, err = executePLpgSQLStmtList(block.Statements, r, frame, child)
+	if o.ctx != nil {
+		// The body may have ended the transaction and started another.
+		o.ctx.Tx, o.ctx.Snap = child.Tx, child.Snap
+	}
 	if err != nil {
 		return nil, err
 	}

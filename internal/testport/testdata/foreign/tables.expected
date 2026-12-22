@@ -1,0 +1,385 @@
+\set VERBOSITY verbose
+\set SHOW_CONTEXT never
+CREATE FOREIGN DATA WRAPPER w;
+CREATE FOREIGN DATA WRAPPER
+CREATE SERVER s FOREIGN DATA WRAPPER w;
+CREATE SERVER
+CREATE SERVER s2 FOREIGN DATA WRAPPER w;
+CREATE SERVER
+CREATE FOREIGN TABLE ft (a int OPTIONS (column_name 'x, "y" {z}\'), b text OPTIONS (e '', n 'NULL') NOT NULL, c int) SERVER s OPTIONS (schema_name 'S 1', table_name 'a,b');
+CREATE FOREIGN TABLE
+SELECT attname, attfdwoptions, pg_catalog.array_length(attfdwoptions, 1) FROM pg_attribute WHERE attrelid = 'ft'::regclass AND attnum > 0 ORDER BY attnum;
+ attname |         attfdwoptions          | array_length 
+---------+--------------------------------+--------------
+ a       | {"column_name=x, \"y\" {z}\\"} |            1
+ b       | {e=,n=NULL}                    |            2
+ c       |                                |             
+(3 rows)
+
+SELECT ftoptions FROM pg_foreign_table;
+              ftoptions               
+--------------------------------------
+ {"schema_name=S 1","table_name=a,b"}
+(1 row)
+
+-- ALTER
+ALTER FOREIGN TABLE ft OPTIONS (SET table_name 't2', DROP schema_name, ADD updatable 'false');
+ALTER FOREIGN TABLE
+ALTER FOREIGN TABLE ft OPTIONS (DROP nope);
+ERROR:  42704: option "nope" not found
+ALTER FOREIGN TABLE ft OPTIONS (updatable 'x');
+ERROR:  42710: option "updatable" provided more than once
+ALTER FOREIGN TABLE ft ADD COLUMN d int OPTIONS (column_name 'dd') NOT NULL, ADD COLUMN e int DEFAULT 5;
+ALTER FOREIGN TABLE
+ALTER FOREIGN TABLE ft ADD COLUMN f int OPTIONS (x '1', x '2');
+ERROR:  42710: option "x" provided more than once
+ALTER FOREIGN TABLE ft ALTER c OPTIONS (column_name 'cc'), ALTER b OPTIONS (DROP e, SET n 'm');
+ALTER FOREIGN TABLE
+ALTER FOREIGN TABLE ft ALTER c OPTIONS (SET nope 'cc');
+ERROR:  42704: option "nope" not found
+ALTER FOREIGN TABLE ft ALTER nope OPTIONS (a 'cc');
+ERROR:  42703: column "nope" of relation "ft" does not exist
+ALTER FOREIGN TABLE ft ALTER xmin OPTIONS (a 'cc');
+ERROR:  0A000: cannot alter system column "xmin"
+ALTER FOREIGN TABLE ft RENAME a TO aa;
+ALTER FOREIGN TABLE
+\d+ ft
+                                                 Foreign table "public.ft"
+ Column |  Type   | Collation | Nullable | Default |          FDW options          | Storage  | Stats target | Description 
+--------+---------+-----------+----------+---------+-------------------------------+----------+--------------+-------------
+ aa     | integer |           |          |         | (column_name E'x, "y" {z}\\') | plain    |              | 
+ b      | text    |           | not null |         | (n 'm')                       | extended |              | 
+ c      | integer |           |          |         | (column_name 'cc')            | plain    |              | 
+ d      | integer |           | not null |         | (column_name 'dd')            | plain    |              | 
+ e      | integer |           |          | 5       |                               | plain    |              | 
+Not-null constraints:
+    "ft_b_not_null" NOT NULL "b"
+    "ft_d_not_null" NOT NULL "d"
+Server: s
+FDW options: (table_name 't2', updatable 'false')
+
+ALTER TABLE ft OPTIONS (x 'y');
+ALTER TABLE
+ALTER TABLE ft ADD COLUMN g int OPTIONS (x 'y');
+ALTER TABLE
+CREATE TABLE plain (a int, b text);
+CREATE TABLE
+ALTER TABLE plain ALTER a OPTIONS (x 'y');
+ERROR:  42809: ALTER action ALTER COLUMN ... OPTIONS cannot be performed on relation "plain"
+DETAIL:  This operation is not supported for tables.
+ALTER TABLE plain ADD COLUMN c int OPTIONS (x 'y');
+ERROR:  42809: "plain" is not a foreign table
+ALTER TABLE plain OPTIONS (x 'y');
+ERROR:  42809: ALTER action OPTIONS cannot be performed on relation "plain"
+DETAIL:  This operation is not supported for tables.
+CREATE TABLE plain2 (a int OPTIONS (x 'y'));
+ERROR:  42809: "plain2" is not a foreign table
+ALTER FOREIGN TABLE plain ADD COLUMN z int;
+ERROR:  42809: "plain" is not a foreign table
+ALTER FOREIGN TABLE IF EXISTS nope ADD COLUMN z int;
+NOTICE:  00000: relation "nope" does not exist, skipping
+ALTER FOREIGN TABLE
+ALTER FOREIGN TABLE nope ADD COLUMN z int;
+ERROR:  42P01: relation "nope" does not exist
+-- LIKE
+CREATE TABLE lk (LIKE ft INCLUDING ALL);
+CREATE TABLE
+CREATE FOREIGN TABLE flk (LIKE ft INCLUDING ALL) SERVER s;
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE flk (LIKE ft) SERVER s;
+ERROR:  42P07: relation "flk" already exists
+SELECT attrelid::regclass, attname, attfdwoptions FROM pg_attribute WHERE attrelid IN (to_regclass('lk'), to_regclass('flk')) AND attnum > 0 ORDER BY attrelid::regclass::text, attnum;
+ attrelid | attname | attfdwoptions 
+----------+---------+---------------
+ flk      | aa      | 
+ flk      | b       | 
+ flk      | c       | 
+ flk      | d       | 
+ flk      | e       | 
+ flk      | g       | 
+ lk       | aa      | 
+ lk       | b       | 
+ lk       | c       | 
+ lk       | d       | 
+ lk       | e       | 
+ lk       | g       | 
+(12 rows)
+
+\d lk
+                 Table "public.lk"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ aa     | integer |           |          | 
+ b      | text    |           | not null | 
+ c      | integer |           |          | 
+ d      | integer |           | not null | 
+ e      | integer |           |          | 5
+ g      | integer |           |          | 
+
+-- partitions
+CREATE TABLE par (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE
+CREATE FOREIGN TABLE p1 PARTITION OF par (b WITH OPTIONS NOT NULL) FOR VALUES IN (1) SERVER s2 OPTIONS (table_name 'p one');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE pd PARTITION OF par DEFAULT SERVER s;
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE p2 (a int, b text) SERVER s OPTIONS (table_name 'p2');
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE p3 (a int, b text, c int) SERVER s;
+CREATE FOREIGN TABLE
+ALTER TABLE par ATTACH PARTITION p2 FOR VALUES IN (2);
+ALTER TABLE
+ALTER TABLE par ATTACH PARTITION p3 FOR VALUES IN (3);
+ERROR:  42804: table "p3" contains column "c" not found in parent "par"
+DETAIL:  The new partition may contain only the columns present in parent.
+ALTER TABLE p2 OPTIONS (SET table_name 'P2');
+ALTER TABLE
+\d p1
+                    Foreign table "public.p1"
+ Column |  Type   | Collation | Nullable | Default | FDW options 
+--------+---------+-----------+----------+---------+-------------
+ a      | integer |           |          |         | 
+ b      | text    |           | not null |         | 
+Partition of: par FOR VALUES IN (1)
+Server: s2
+FDW options: (table_name 'p one')
+
+\d+ par
+                                     Partitioned table "public.par"
+ Column |  Type   | Collation | Nullable | Default | Storage  | Compression | Stats target | Description 
+--------+---------+-----------+----------+---------+----------+-------------+--------------+-------------
+ a      | integer |           |          |         | plain    |             |              | 
+ b      | text    |           |          |         | extended |             |              | 
+Partition key: LIST (a)
+Partitions: p1 FOR VALUES IN (1), FOREIGN,
+            p2 FOR VALUES IN (2), FOREIGN,
+            pd DEFAULT, FOREIGN
+
+SELECT ftrelid::regclass, srvname, ftoptions FROM pg_foreign_table JOIN pg_foreign_server ON ftserver = pg_foreign_server.oid ORDER BY ftrelid::regclass::text;
+ ftrelid | srvname |              ftoptions              
+---------+---------+-------------------------------------
+ flk     | s       | 
+ ft      | s       | {table_name=t2,updatable=false,x=y}
+ p1      | s2      | {"table_name=p one"}
+ p2      | s       | {table_name=P2}
+ p3      | s       | 
+ pd      | s       | 
+(6 rows)
+
+ALTER TABLE par DETACH PARTITION p2;
+ALTER TABLE
+\d p2
+                    Foreign table "public.p2"
+ Column |  Type   | Collation | Nullable | Default | FDW options 
+--------+---------+-----------+----------+---------+-------------
+ a      | integer |           |          |         | 
+ b      | text    |           |          |         | 
+Server: s
+FDW options: (table_name 'P2')
+
+ALTER TABLE par ADD PRIMARY KEY (a);
+ERROR:  42809: cannot create unique index on partitioned table "par"
+DETAIL:  Table "par" contains partitions that are foreign tables.
+ALTER TABLE par ADD UNIQUE (a);
+ERROR:  42809: cannot create unique index on partitioned table "par"
+DETAIL:  Table "par" contains partitions that are foreign tables.
+CREATE UNIQUE INDEX ON par (a);
+ERROR:  42809: cannot create unique index on partitioned table "par"
+DETAIL:  Table "par" contains partitions that are foreign tables.
+CREATE UNIQUE INDEX ON ONLY par (a);
+CREATE INDEX
+CREATE INDEX ON par (b);
+CREATE INDEX
+CREATE TABLE upar (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+CREATE TABLE
+CREATE FOREIGN TABLE u1 PARTITION OF upar FOR VALUES IN (1) SERVER s;
+ERROR:  42809: cannot create foreign partition of partitioned table "upar"
+DETAIL:  Table "upar" contains indexes that are unique.
+ALTER TABLE upar ATTACH PARTITION p2 FOR VALUES IN (2);
+ERROR:  42804: column "a" in child table "p2" must be marked NOT NULL
+CREATE TABLE sub (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE
+CREATE FOREIGN TABLE sub1 PARTITION OF sub FOR VALUES IN (2) SERVER s;
+CREATE FOREIGN TABLE
+ALTER TABLE upar ATTACH PARTITION sub FOR VALUES IN (2);
+ERROR:  42804: column "a" in child table "sub" must be marked NOT NULL
+CREATE FOREIGN TABLE bad (a int PRIMARY KEY) SERVER s;
+ERROR:  0A000: primary key constraints are not supported on foreign tables
+LINE 1: CREATE FOREIGN TABLE bad (a int PRIMARY KEY) SERVER s;
+                                        ^
+CREATE FOREIGN TABLE bad (a int UNIQUE) SERVER s;
+ERROR:  0A000: unique constraints are not supported on foreign tables
+LINE 1: CREATE FOREIGN TABLE bad (a int UNIQUE) SERVER s;
+                                        ^
+CREATE FOREIGN TABLE bad (a int, UNIQUE (a)) SERVER s;
+ERROR:  0A000: unique constraints are not supported on foreign tables
+LINE 1: CREATE FOREIGN TABLE bad (a int, UNIQUE (a)) SERVER s;
+                                         ^
+CREATE FOREIGN TABLE bad (a int REFERENCES upar) SERVER s;
+ERROR:  0A000: foreign key constraints are not supported on foreign tables
+LINE 1: CREATE FOREIGN TABLE bad (a int REFERENCES upar) SERVER s;
+                                        ^
+CREATE FOREIGN TABLE bad (a int, EXCLUDE USING btree (a WITH =)) SERVER s;
+ERROR:  0A000: exclusion constraints are not supported on foreign tables
+LINE 1: CREATE FOREIGN TABLE bad (a int, EXCLUDE USING btree (a WITH...
+                                         ^
+CREATE FOREIGN TABLE bad (a int) SERVER nope;
+ERROR:  42704: server "nope" does not exist
+CREATE FOREIGN TABLE bad (a int) INHERITS (plain) SERVER s;
+NOTICE:  00000: merging column "a" with inherited definition
+CREATE FOREIGN TABLE
+CREATE FOREIGN TABLE kid () INHERITS (plain) SERVER s OPTIONS (o 'v');
+CREATE FOREIGN TABLE
+\d kid
+                   Foreign table "public.kid"
+ Column |  Type   | Collation | Nullable | Default | FDW options 
+--------+---------+-----------+----------+---------+-------------
+ a      | integer |           |          |         | 
+ b      | text    |           |          |         | 
+Server: s
+FDW options: (o 'v')
+Inherits: plain
+
+\d+ plain
+                                          Table "public.plain"
+ Column |  Type   | Collation | Nullable | Default | Storage  | Compression | Stats target | Description 
+--------+---------+-----------+----------+---------+----------+-------------+--------------+-------------
+ a      | integer |           |          |         | plain    |             |              | 
+ b      | text    |           |          |         | extended |             |              | 
+Child tables: bad, FOREIGN,
+              kid, FOREIGN
+Access method: heap
+
+ALTER TABLE plain ADD COLUMN n int NOT NULL;
+ALTER TABLE
+\d kid
+                   Foreign table "public.kid"
+ Column |  Type   | Collation | Nullable | Default | FDW options 
+--------+---------+-----------+----------+---------+-------------
+ a      | integer |           |          |         | 
+ b      | text    |           |          |         | 
+ n      | integer |           | not null |         | 
+Server: s
+FDW options: (o 'v')
+Inherits: plain
+
+ALTER FOREIGN TABLE kid NO INHERIT plain;
+ALTER FOREIGN TABLE
+ALTER FOREIGN TABLE kid INHERIT plain;
+ALTER FOREIGN TABLE
+ALTER FOREIGN TABLE kid SET SCHEMA pg_catalog;
+ALTER FOREIGN TABLE
+CREATE SCHEMA sc;
+CREATE SCHEMA
+ALTER FOREIGN TABLE kid SET SCHEMA sc;
+ALTER FOREIGN TABLE
+ALTER FOREIGN TABLE sc.kid RENAME TO kiddo;
+ALTER FOREIGN TABLE
+SELECT ftrelid::regclass, ftoptions FROM pg_foreign_table ORDER BY ftrelid::regclass::text;
+ ftrelid  |              ftoptions              
+----------+-------------------------------------
+ bad      | 
+ flk      | 
+ ft       | {table_name=t2,updatable=false,x=y}
+ p1       | {"table_name=p one"}
+ p2       | {table_name=P2}
+ p3       | 
+ pd       | 
+ sc.kiddo | {o=v}
+ sub1     | 
+(9 rows)
+
+CREATE TEMP TABLE tpar (a int) PARTITION BY LIST (a);
+CREATE TABLE
+CREATE FOREIGN TABLE tp PARTITION OF tpar DEFAULT SERVER s;
+ERROR:  42809: cannot create a permanent relation as partition of temporary relation "tpar"
+CREATE FOREIGN TABLE tp (a int) SERVER s;
+CREATE FOREIGN TABLE
+ALTER TABLE tpar ATTACH PARTITION tp DEFAULT;
+ERROR:  42809: cannot attach a permanent relation as partition of temporary relation "tpar"
+DROP TABLE plain, par, upar CASCADE;
+NOTICE:  00000: drop cascades to 2 other objects
+DETAIL:  drop cascades to foreign table bad
+drop cascades to foreign table sc.kiddo
+DROP TABLE
+CREATE TABLE t (a int, b int);
+CREATE TABLE
+INSERT INTO t VALUES (1, 23);
+INSERT 0 1
+ALTER TABLE t ALTER b SET DATA TYPE text USING b || 'x', ALTER a SET DATA TYPE bigint;
+ALTER TABLE
+SELECT a, pg_typeof(a), b, pg_typeof(b) FROM t;
+ a | pg_typeof |  b  | pg_typeof 
+---+-----------+-----+-----------
+ 1 | bigint    | 23x | text
+(1 row)
+
+CREATE FOREIGN TABLE ty (a int, b text) SERVER s;
+CREATE FOREIGN TABLE
+ALTER FOREIGN TABLE ty ALTER a TYPE text USING a::text;
+ERROR:  42809: "ty" is not a table
+ALTER FOREIGN TABLE ty ALTER a SET DATA TYPE text, ALTER b TYPE varchar(3);
+ALTER FOREIGN TABLE
+\d ty
+                          Foreign table "public.ty"
+ Column |         Type         | Collation | Nullable | Default | FDW options 
+--------+----------------------+-----------+----------+---------+-------------
+ a      | text                 |           |          |         | 
+ b      | character varying(3) |           |          |         | 
+Server: s
+
+BEGIN;
+BEGIN
+ALTER TABLE t ALTER b TYPE varchar(5), ALTER a TYPE numeric(5,1);
+ALTER TABLE
+SELECT * FROM t;
+  a  |  b  
+-----+-----
+ 1.0 | 23x
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+SELECT * FROM t;
+ a |  b  
+---+-----
+ 1 | 23x
+(1 row)
+
+CREATE ROLE alice;
+CREATE ROLE
+GRANT ALL ON SCHEMA public TO alice;
+GRANT
+GRANT USAGE ON FOREIGN SERVER s TO alice;
+GRANT
+SET ROLE alice;
+SET
+CREATE TABLE apar (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE
+ALTER TABLE apar ATTACH PARTITION ty FOR VALUES IN (1);
+ERROR:  42501: must be owner of foreign table ty
+ALTER TABLE apar ATTACH PARTITION t DEFAULT;
+ERROR:  42501: must be owner of table t
+RESET ROLE;
+RESET
+CREATE ROLE boss; ALTER TABLE ty OWNER TO boss;
+CREATE ROLE
+ALTER TABLE
+DO $$ BEGIN EXECUTE 'GRANT boss TO alice'; END $$;
+DO
+SET ROLE alice;
+SET
+ALTER TABLE apar ATTACH PARTITION ty FOR VALUES IN (1);
+ERROR:  42804: child table "ty" has different type for column "a"
+CREATE FOREIGN TABLE miss (b text) SERVER s;
+CREATE FOREIGN TABLE
+ALTER TABLE apar ATTACH PARTITION miss FOR VALUES IN (1);
+ERROR:  42804: child table is missing column "a"
+CREATE FOREIGN TABLE coll (b text COLLATE "C", a integer) SERVER s;
+CREATE FOREIGN TABLE
+ALTER TABLE apar ATTACH PARTITION coll FOR VALUES IN (1);
+ERROR:  42P21: child table "coll" has different collation for column "b"
+CREATE FOREIGN TABLE fine (b text, a int4) SERVER s;
+CREATE FOREIGN TABLE
+ALTER TABLE apar ATTACH PARTITION fine FOR VALUES IN (1);
+ALTER TABLE

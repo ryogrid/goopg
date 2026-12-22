@@ -185,6 +185,9 @@ func relConsiderParallel(leaf Node, tbl *catalog.Table, cat catalog.Catalog) boo
 		base = f.Child
 	}
 	switch x := base.(type) {
+	case *ForeignScan:
+		// No IsForeignScanParallelSafe.
+		return false
 	case *SeqScan:
 		// RTE_RELATION: temp is parallel-restricted (:610-622), and goopg's
 		// virtual catalog relations are backed by per-leader callbacks
@@ -399,6 +402,9 @@ func subtreeHasNoParallelHazard(n Node, cat catalog.Catalog) bool {
 			for _, c := range legacyDisplayChildren(cur) {
 				walk(c)
 			}
+			return
+		case *ForeignScan:
+			ok = false
 			return
 		case *SeqScan, *IndexScan, *IndexOnlyScan, *Values, *GenerateSeries,
 			*GenerateSubscripts, *FromUnnest, *UserSrfScan, *CTEScan,
@@ -914,7 +920,10 @@ func addPartialSeqScanPath(rel *RelOptInfo, cp costParams, relPages int64, relTu
 // worker launch (prepareWorkerInitPlans) evaluates exactly the sublinks
 // this predicate admits, so the two sides cannot disagree.
 func InitPlanEvaluatedByLeader(sq *SubqueryExpr) bool {
-	if sq == nil || sq.Plan == nil || !sq.IsNonCorrelated || sq.ParamInitPlan ||
+	// A ROWCOMPARE sublink yields a row, which the leader's initplan
+	// hand-off (one Datum per sublink) cannot carry; it stays
+	// parallel-restricted (P0-E16).
+	if sq == nil || sq.Plan == nil || !sq.IsNonCorrelated || sq.ParamInitPlan || sq.RowCompare ||
 		len(sq.ParParam) > 0 || len(sq.Args) > 0 || planHasOuterRef(sq.Plan) {
 		return false
 	}

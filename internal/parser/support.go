@@ -136,18 +136,23 @@ type joinQual struct {
 }
 
 // buildJoin assembles one JoinExpr and validates the qualifier combination
-// exactly like parseJoinClause (:1329-1360): NATURAL CROSS JOIN rejected;
-// NATURAL implies no ON/USING; everything else REQUIRES ON or USING.
+// like parseJoinClause (:1329-1360): NATURAL CROSS JOIN rejected.
 func buildJoin(l *lexerState, spec *joinSpec, right RangeVar, q joinQual) JoinExpr {
 	j := NewJoinExpr(spec.pos, spec.jt, spec.natural, right, q.on, q.using)
 	if spec.jt == JoinCross && spec.natural {
 		l.err = &SyntaxError{Message: "NATURAL CROSS JOIN is not supported", Raw: true, Pos: spec.pos}
 		return j
 	}
-	if !spec.natural && spec.jt != JoinCross && q.on == nil && len(q.using) == 0 {
-		l.err = &SyntaxError{Message: "expected ON or USING in JOIN", Raw: true, Pos: spec.pos}
-	}
 	return j
+}
+
+// joinOperand is a FROM item as one relation: a join becomes the group that it
+// is with parentheses around it.
+func joinOperand(l *lexerState, fe FromExpr) RangeVar {
+	if len(fe.Joins) == 0 {
+		return fe.Base
+	}
+	return groupedJoinRangeVar(l, fe.pos, syntheticParenSelect(fe.pos, fe), "", nil, false)
 }
 
 // derivedRangeVar mirrors parseRangeVar's subquery arm (:1416-1452):
@@ -604,44 +609,13 @@ func buildSimilarTo(l yyLexer, left, pattern, escape Expr, pos int, negate bool)
 
 // binOp maps an operator spelling to its OpCode; unknown spellings raise a hard error.
 func binOp(l yyLexer, s string) OpCode {
-	if op := ParseBinaryOp(s); op != OpUnknown {
+	if op := ParseBinaryOp(strings.TrimPrefix(s, "pg_catalog.")); op != OpUnknown {
 		return op
 	}
 	if ls, ok := l.(*lexerState); ok && ls.err == nil {
 		ls.err = &SyntaxError{Message: fmt.Sprintf("unsupported operator %q", s), Raw: true, Pos: ls.lastConsumedPos()}
 	}
 	return OpUnknown
-}
-
-// qualOpName returns the operator spelling of an OPERATOR(...) name. goopg's
-// AST has no schema-qualified operator node — every operator is an OpCode —
-// so the qualifier is dropped and only the spelling survives. Upstream
-// resolves the name in the named schema (oper() via LookupOperName,
-// postgres/src/backend/parser/parse_oper.c:99), which goopg cannot do because
-// it has no user-defined operators; see the deferral ledger row for
-// M0134-0158.
-func qualOpName(q qname) string {
-	if len(q.parts) == 0 {
-		return ""
-	}
-	return q.parts[len(q.parts)-1]
-}
-
-// qualPrefixExpr builds gram.y's `qual_Op a_expr %prec Op` (gram.y:15011) for
-// the OPERATOR(...) spelling. '-' and '+' have their own char-terminal
-// alternatives on the bare-Op path, so they can only reach a prefix position
-// through OPERATOR(...); route them to the same constructors those rules use
-// so `OPERATOR(pg_catalog.-) 1` folds to the same IntegerConst{-1} that `-1`
-// does (§12.5's doNegate note). Everything else goes through prefixOp, which
-// keeps the narrow {~} prefix set the bare-Op rule pins.
-func qualPrefixExpr(l yyLexer, q qname, operand Expr) Expr {
-	switch qualOpName(q) {
-	case "-":
-		return foldNegate(q.pos, operand)
-	case "+":
-		return NewUnaryOp(q.pos, OpUnaryPos, operand)
-	}
-	return NewUnaryOp(q.pos, prefixOp(l, qualOpName(q)), operand)
 }
 
 // whens is a CaseWhen list carrier (union field).
@@ -719,10 +693,38 @@ func (c castType) withArrays(n int) castType {
 // carries the bpchar length-1 typmod (ddl.go M0134-0070 note); everything
 // else passes the grammar's typmods through untouched.
 func typmodsFor(name string, given []int64, _ int) []int64 {
-	if name == "char" && len(given) == 0 {
+	// The array form `char[]` and the CHARACTER spelling are character(1) too:
+	// colTypeOf stamps both after splitting the array tail off, and a cast
+	// must agree (M0149-0001h1a37).
+	if elem, _ := trimArrayTail(name); (elem == "char" || elem == "character") && len(given) == 0 {
 		return []int64{1}
 	}
 	return given
+}
+
+// rejectOneByteCharTypmod raises PG's typenameTypeMod error for a type
+// modifier on the one-byte "char" type: the quoted name `"char"` or any
+// pg_catalog-qualified `char`, which name pg_type "char" (typmodin 0), not the
+// CHAR keyword's bpchar. goopg folds both into Name "char" and tells them
+// apart downstream only by a typmod, so a typmod here would silently turn the
+// column or cast into bpchar(n). PG reports TypeNameToString's spelling at the
+// type name (parse_type.c typenameTypeMod, ERRCODE_SYNTAX_ERROR).
+// M0149-0001h1a37.
+func rejectOneByteCharTypmod(l yyLexer, quoted bool, schema, name string, args []int64, pos int) {
+	if len(args) == 0 || (!quoted && schema == "") {
+		return
+	}
+	if schema != "" && !strings.EqualFold(schema, "pg_catalog") {
+		return
+	}
+	if elem, _ := trimArrayTail(name); elem != "char" {
+		return
+	}
+	shown := name
+	if schema != "" {
+		shown = schema + "." + name
+	}
+	raiseErr(l, &SyntaxError{Pos: pos, Message: fmt.Sprintf("type modifier is not allowed for type %q", shown), Raw: true})
 }
 
 // tzJoin appends the tz suffix for cast targets: "time"+"tz" -> "timetz",
@@ -745,6 +747,12 @@ func buildIntervalLit(pos int, body string) Expr {
 	// ParseIntervalBody made `interval '1 day'` a PreComputed literal, so every
 	// routed statement using the single-unit spelling — which is exactly what
 	// the TPC-H query templates use — carried a different node than legacy.
+	// A body that overflows (`'2147483648 months'`) is left to interval_in
+	// at run time — the cast the grammar builds for a nil result — so the
+	// error quotes the whole literal as PG's does (M0149-0001h1a79a).
+	if _, _, _, st := ParseIntervalBodyStatus(body, "second"); st == IntervalFieldOverflow || st == IntervalOutOfRange {
+		return nil
+	}
 	if val, unit, ok := SplitEmbeddedInterval(body); ok {
 		return NewIntervalLitEmbedded(pos, val, unit)
 	}
@@ -892,12 +900,15 @@ type colSpec struct {
 	checkNotEnforced bool
 	storage          string
 	nnOccur          []colNotNullOccurrence
+	fdwOptions       []FDWOptionChange
+	keyPos           int
 }
 
 // tableElem is one element of a CREATE TABLE parens list: a column spec or a
 // table-level PRIMARY KEY / UNIQUE marker.
 type tableElem struct {
 	col        *colSpec
+	keyPos     int // of a PRIMARY KEY, UNIQUE, EXCLUDE or FOREIGN KEY constraint
 	pk         []string
 	uq         [][]string
 	check      string
@@ -959,6 +970,11 @@ type colConstraints struct {
 	// single notNull flag cannot: `CONSTRAINT foo NOT NULL CONSTRAINT bar NOT
 	// NULL` is a 42601 upstream and was silently collapsing to one.
 	nnOccur []colNotNullOccurrence
+	// fdwOptions is OPTIONS (...); sawQual notes that a ColQualList element was
+	// read, after which OPTIONS is a syntax error.
+	fdwOptions []FDWOptionChange
+	sawQual    bool
+	keyPos     int // of the first PRIMARY KEY, UNIQUE or REFERENCES
 	// lastCon / sawEnforced mirror parse_utilcmd.c transformConstraintAttrs'
 	// lastprimarycon and saw_enforced: an ENFORCED attribute binds to the
 	// constraint element it FOLLOWS, is legal only on CHECK and FOREIGN KEY,
@@ -1009,6 +1025,7 @@ type colConstraint struct {
 	seq  *identityOpts   // identity_*: the `(START WITH n ...)` option list
 	name string          // `CONSTRAINT name` prefix; legacy keeps it only for NOT NULL / UNIQUE / CHECK
 	notEnforced bool     // check: trailing NOT ENFORCED
+	fdwOptions []FDWOptionChange
 }
 
 // identityOpts carries an identity column's sequence options — legacy's
@@ -1126,6 +1143,8 @@ type ctTail struct {
 	inherits  []ObjectName
 	partition *PartitionByClause
 	asSelect  *SelectStmt
+
+	accessMethod string // USING am (table_access_method_clause), M0110-0001d
 }
 
 // splitKV splits a "key=value" WITH-pair string (first '=' only).
@@ -1649,21 +1668,6 @@ type tableNotNull struct {
 	noInherit bool
 }
 
-// prefixOp maps a prefix operator token to its OpCode. Legacy's prefix set is
-// exactly {-, +, NOT, ~} (internal/parser/select.go:3005-3031); '-', '+' and
-// NOT reach the grammar as their own terminals, so '~' is the only spelling
-// that arrives here. Anything else is rejected rather than silently accepted:
-// widening past legacy is a behaviour change, not a port.
-func prefixOp(l yyLexer, s string) OpCode {
-	if s == "~" {
-		return OpBitNot
-	}
-	if ls, ok := l.(*lexerState); ok && ls.err == nil {
-		ls.err = &SyntaxError{Message: fmt.Sprintf("operator does not exist: %s", s), Raw: true, Pos: ls.lastConsumedPos()}
-	}
-	return OpUnknown
-}
-
 // partKey is one entry of a PARTITION BY key list.
 type partKey struct {
 	name      string      // plain column key; "" for an expression key
@@ -1728,18 +1732,14 @@ func specialFormCall(pos int, name string, args []Expr) *FuncCall {
 	return fc
 }
 
-// tzZone reproduces legacy's AT TIME ZONE special case: a zone written as
-// `INTERVAL '<body>'` degrades to a plain StringConst of that body rather than
-// staying an interval literal (internal/parser/select.go:2442). The check is
-// pointer identity against the most recent INTERVAL SCONST reduction, so a
-// zone that merely CONTAINS an interval — `AT TIME ZONE 'UTC' + interval '1
-// day'`, whose zone is a BinaryOp — is left alone.
-func tzZone(l yyLexer, zone Expr) Expr {
-	ls, ok := l.(*lexerState)
-	if !ok || ls.lastIntervalNode == nil || ls.lastIntervalNode != zone {
-		return zone
-	}
-	return NewStringConst(ls.lastIntervalLitPos, ls.lastIntervalRaw)
+// tzZone is the zone operand of AT TIME ZONE, unchanged. It used to degrade a
+// zone written as `INTERVAL '<body>'` to a plain StringConst of that body, from
+// a time when the interval parser could not read sub-day bodies. The interval
+// parser reads them now, and the degraded string took the opposite sign: a
+// string zone is a POSIX spec, where '-03:00' means three hours EAST, while
+// INTERVAL '-03:00' means three hours west (timestamp_izone, M0149-0001h1a75).
+func tzZone(_ yyLexer, zone Expr) Expr {
+	return zone
 }
 
 // ctasSrc carries CREATE TABLE ... AS's source, which is either a query or a
@@ -1884,11 +1884,11 @@ func quantifiedAny(l yyLexer, pos int, left Expr, op OpCode, sub *SelectStmt, li
 	case OpNe:
 		anyOp, notEq = OpUnknown, true
 	}
-	list, spliced := unwrapAnyArray(l, list, listPos)
+	list, spliced, casts := unwrapAnyArray(l, list, listPos)
 	ie := NewInExpr(pos, left, false, anyOp, false, sub, list)
 	ie.NotEqualAny = notEq
 	ie.Quantified = true
-	ie.SplicedArray = spliced
+	ie.SplicedArray, ie.SplicedCasts = spliced, casts
 	return ie
 }
 
@@ -1899,9 +1899,9 @@ func quantifiedAny(l yyLexer, pos int, left Expr, op OpCode, sub *SelectStmt, li
 // quantifiedAny does, and InExpr.SplicedArray records that so the
 // M0122-0015f array-operand check exempts it.
 func quantifiedAll(l yyLexer, pos int, left Expr, op OpCode, list []Expr, listPos int) Expr {
-	spliced, wasSplice := unwrapAnyArray(l, list, listPos)
+	spliced, wasSplice, casts := unwrapAnyArray(l, list, listPos)
 	ie := NewInExpr(pos, left, false, op, true, nil, spliced)
-	ie.SplicedArray = wasSplice
+	ie.SplicedArray, ie.SplicedCasts = wasSplice, casts
 	return ie
 }
 
@@ -1925,26 +1925,33 @@ func quantifiedAll(l yyLexer, pos int, left Expr, op OpCode, list []Expr, listPo
 // The second result reports whether the splice happened. A spliced list is
 // scalar-element by construction yet is PG's legal `op ANY (ARRAY[...])`
 // (make_scalar_array_op takes the ARRAY syntax), so the caller records it on
-// InExpr.SplicedArray to exempt it from the M0122-0015f non-array rejection.
-func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool) {
+// InExpr.SplicedArray to exempt it from the M0122-0015f non-array rejection. The
+// third result names the discarded casts, outermost first (InExpr.SplicedCasts).
+func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool, []string) {
 	if len(list) != 1 {
-		return list, false
+		return list, false, nil
 	}
 	if ls, ok := l.(*lexerState); ok && !ls.directArrayAt(listPos) {
-		return list, false
+		return list, false, nil
 	}
 	e := list[0]
+	var casts []string
 	for {
 		c, ok := e.(*CastExpr)
 		if !ok {
 			break
 		}
+		name := strings.ToLower(c.Type.String())
+		if len(c.Typmods) > 0 {
+			name += "(typmod)" // names no type: the exact cast is not kept
+		}
+		casts = append(casts, name)
 		e = c.Operand
 	}
 	if ac, ok := e.(*ArrayConstructorExpr); ok && len(ac.Elements) > 0 {
-		return ac.Elements, true
+		return ac.Elements, true, casts
 	}
-	return list, false
+	return list, false, nil
 }
 
 // copyColConstraints moves the constraint carrier's per-column fields onto a
@@ -2222,6 +2229,9 @@ func mergeCtTail(dst, src *ctTail) *ctTail {
 	}
 	if src.onCommit != "" {
 		dst.onCommit = src.onCommit
+	}
+	if src.accessMethod != "" {
+		dst.accessMethod = src.accessMethod
 	}
 	return dst
 }
@@ -2542,6 +2552,7 @@ type fnAttrs struct {
 	errPos      int
 	language        string
 	body            string
+	linkSymbol      string
 	hasBody         bool
 	beginAtomic     bool
 	isReturnForm    bool
@@ -2618,7 +2629,7 @@ func mustFnAttrs(v any) *fnAttrs {
 
 // applyFnAttrs copies the accumulated attributes onto a CREATE FUNCTION.
 func applyFnAttrs(st *CreateFunctionStmt, a *fnAttrs) *CreateFunctionStmt {
-	st.Language, st.Body = a.language, a.body
+	st.Language, st.Body, st.LinkSymbol = a.language, a.body, a.linkSymbol
 	st.BeginAtomic, st.IsReturnForm = a.beginAtomic, a.isReturnForm
 	st.Strict, st.Volatile = a.strict, a.volatility
 	st.SecurityDefiner, st.Leakproof, st.Window = a.securityDefiner, a.leakproof, a.window
@@ -2747,8 +2758,9 @@ func colTypeOf(l yyLexer, tw *typeWithArgs, pos int) ColumnType {
 		// qualifier means a user type that merely happens to be called float.
 		name, args = floatNormalized(l, name, args)
 	}
+	rejectOneByteCharTypmod(l, tw.quoted, tw.ct.schema, name, args, pos)
 	elem, isArray := trimArrayTail(name)
-	if !tw.quoted && len(args) == 0 &&
+	if !tw.quoted && tw.ct.schema == "" && len(args) == 0 &&
 		(strings.EqualFold(elem, "char") || strings.EqualFold(elem, "character")) {
 		// gram.y CharacterWithoutLength -> bpchar with typmod 1. ddl.go:5195
 		// stamps it AFTER the array tail is split off, so `character[]` gets
@@ -3249,8 +3261,22 @@ func rawTypeSpan(l yyLexer, from int) string {
 // domainOp is one CREATE DOMAIN constraint clause, applied in written order.
 type domainOp func(*CreateDomainStmt)
 
-func domainNotNull(v bool) domainOp {
-	return func(d *CreateDomainStmt) { d.NotNull = v }
+// domainNullClause is one [CONSTRAINT name] NOT NULL / NULL element of a
+// CREATE DOMAIN, applied in order by applyDomainConstraints so DefineDomain's
+// nullDefined checks see them in written order (M0110-0001e).
+type domainNullClause struct {
+	notNull bool
+	name    string
+	pos     int
+}
+
+func domainNull(notNull bool, name string, pos int) domainNullClause {
+	return domainNullClause{notNull: notNull, name: name, pos: pos}
+}
+
+// domainCollate is CREATE DOMAIN's COLLATE clause (M0110-0001e1).
+func domainCollate(n ObjectName) domainOp {
+	return func(d *CreateDomainStmt) { d.Collation = &n }
 }
 
 func domainDefault(e Expr) domainOp {
@@ -3377,9 +3403,30 @@ func domainCheckInValues(st *lexerState, openParen int) ([]string, bool) {
 
 func applyDomainConstraints(st *CreateDomainStmt, v any) {
 	ops, _ := v.([]any)
+	nullDefined := false
 	for _, o := range ops {
-		if f, ok := o.(domainOp); ok {
+		switch f := o.(type) {
+		case domainOp:
 			f(st)
+		case domainNullClause:
+			// typecmds.c DefineDomain CONSTR_NOTNULL / CONSTR_NULL: a second
+			// NULL-ness clause is "conflicting" when it flips the setting and
+			// "redundant" for a repeated NOT NULL. M0110-0001e.
+			if nullDefined && st.NullClauseError == nil {
+				switch {
+				case f.notNull && !st.NotNull, !f.notNull && st.NotNull:
+					st.NullClauseError = &DomainNullError{Code: "42601", Message: "conflicting NULL/NOT NULL constraints", Pos: f.pos}
+				case f.notNull:
+					st.NullClauseError = &DomainNullError{Code: "42P17", Message: "redundant NOT NULL constraint definition", Pos: f.pos}
+				}
+			}
+			nullDefined = true
+			st.NotNull = f.notNull
+			if f.notNull {
+				st.NotNullName = f.name
+			} else {
+				st.NotNullName = ""
+			}
 		}
 	}
 }
@@ -3756,17 +3803,30 @@ func rewriteIndirectionStars(l yyLexer, s *SelectStmt) error {
 // extOp is one CREATE EXTENSION option, applied in written order.
 type extOp func(*CreateExtensionStmt)
 
-func extSchema(name string) extOp {
+func extSchema(name string, pos int) extOp {
 	n := name
-	return func(e *CreateExtensionStmt) { e.Schema = n }
+	return func(e *CreateExtensionStmt) { e.once("schema", pos); e.Schema = n }
 }
 
-func extVersion(v string) extOp {
+func extVersion(v string, pos int) extOp {
 	s := v
-	return func(e *CreateExtensionStmt) { e.Version = s }
+	return func(e *CreateExtensionStmt) { e.once("version", pos); e.Version = s }
 }
 
-func extCascade() extOp { return func(e *CreateExtensionStmt) { e.Cascade = true } }
+func extCascade(pos int) extOp {
+	return func(e *CreateExtensionStmt) { e.once("cascade", pos); e.Cascade = true }
+}
+
+func newAlterExtensionStmt(pos int, name string, opts any) *AlterExtensionStmt {
+	s := &AlterExtensionStmt{pos: pos, Name: name}
+	applyExtOpts(&s.Options, opts)
+	return s
+}
+
+// extContents is ALTER EXTENSION ... ADD / DROP of a member.
+func extContents(pos int, name string, add bool, member Stmt) *AlterExtensionContentsStmt {
+	return &AlterExtensionContentsStmt{pos: pos, Name: name, Add: add, Member: member}
+}
 
 func applyExtOpts(st *CreateExtensionStmt, v any) {
 	for _, raw := range asAnySlice(v) {
@@ -3970,6 +4030,7 @@ func alterDomainAt(pos int, st *AlterDomainStmt) Stmt {
 	out.ConstraintName, out.NewConstraintName = st.ConstraintName, st.NewConstraintName
 	out.CheckExpr, out.CheckInValues = st.CheckExpr, st.CheckInValues
 	out.IfExists, out.DefaultExpr = st.IfExists, st.DefaultExpr
+	out.Schema = st.Schema
 	return out
 }
 
@@ -4168,6 +4229,31 @@ func applyOfElements(ct *CreateTableStmt, v any) {
 }
 
 
+// subscriptAfter marks a subscript whose base is a parenthesized expression
+// — the token just before its `[` is `)` — so `(a[1])[2]` stays two
+// separate subscripts while `a[1][2]` folds into one multi-index fetch
+// downstream (PG: one SubscriptingRef per indirection list). Only a
+// subscript base matters: a parenthesized scalar subscripted once is a
+// single subscript either way. M0149-0001h1a78e.
+func subscriptAfter(l yyLexer, e *ArraySubscriptExpr, bracketPos int) *ArraySubscriptExpr {
+	if _, ok := e.Base.(*ArraySubscriptExpr); !ok {
+		return e
+	}
+	st, ok := l.(*lexerState)
+	if !ok {
+		return e
+	}
+	for i, t := range st.toks {
+		if t.Pos == bracketPos {
+			if i > 0 && st.toks[i-1].Kind == TokenSymbol && st.toks[i-1].Value == ")" {
+				e.BaseParenthesized = true
+			}
+			break
+		}
+	}
+	return e
+}
+
 // isQuotedIdentAt reports whether the token at byte position pos was written
 // as a quoted identifier. A quoted type name is a USER type: `"float"` must
 // not take the float4/float8 normalisation and `"char"` must not take the
@@ -4212,7 +4298,11 @@ func castTo(l yyLexer, operand Expr, ct castType, extra []int64, pos, castPos in
 	if ct.schema == "" && !quoted {
 		name, args = floatNormalized(l, name, args)
 	}
-	if !quoted {
+	rejectOneByteCharTypmod(l, quoted, ct.schema, name, args, pos)
+	if !quoted && ct.schema == "" {
+		// Only the CHAR keyword is bpchar (gram.y CharacterWithoutLength);
+		// a qualified name — pg_catalog.char, pg_catalog."char" — is a
+		// GenericType lookup of pg_type "char" (M0149-0001h1a37).
 		args = typmodsFor(name, args, len(args))
 	}
 	ce := NewCastExpr(castPos, operand, ObjectName{Schema: ct.schema, Name: name}, args)
@@ -4343,4 +4433,24 @@ func mergeWhenAt(v any, pos int) *MergeWhenClause {
 		c.pos = pos
 	}
 	return c
+}
+
+// reindexOpts carries REINDEX's parenthesised option list (VERBOSE,
+// TABLESPACE name) through the grammar. M0095-0004n4.
+type reindexOpts struct {
+	verbose    bool
+	tablespace string
+}
+
+// mergeReindexOpts folds one more option into the list; a later TABLESPACE
+// replaces an earlier one, as ExecReindex's option loop does.
+func mergeReindexOpts(a, b *reindexOpts) *reindexOpts {
+	out := *a
+	if b.verbose {
+		out.verbose = true
+	}
+	if b.tablespace != "" {
+		out.tablespace = b.tablespace
+	}
+	return &out
 }

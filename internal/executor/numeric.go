@@ -702,8 +702,8 @@ func numericDivScaleInt64(am, bm int64, da, db int) int {
 		absB = -absB
 	}
 	if absA == 0 {
-		// Caller short-circuits zero numerator before this; defensive.
-		return 0
+		// A zero dividend has weight 0 and first digit 0 (select_div_scale).
+		return numericDivScale(new(big.Int), big.NewInt(bm), da, db)
 	}
 	ndA := decimalDigitCount(absA)
 	ndB := decimalDigitCount(absB)
@@ -747,15 +747,11 @@ func numericDivInt64Fast(a, b Datum) (Datum, bool) {
 	bm := b.NumericMantissaValue()
 	da, db := int(a.Scale), int(b.Scale)
 
-	// Zero numerator → result scale = max(da, db, 0).
+	// Zero numerator: zero at select_div_scale's rscale, which still comes
+	// from the divisor (a zero dividend has weight 0, first digit 0), not
+	// max(da, db). The caller has already rejected a zero divisor. P0-E11.
 	if am == 0 {
-		zScale := da
-		if db > zScale {
-			zScale = db
-		}
-		if zScale < 0 {
-			zScale = 0
-		}
+		zScale := numericDivScale(new(big.Int), big.NewInt(bm), da, db)
 		return Datum{Kind: KindNumeric, Int: 0, Scale: int16(zScale)}, true
 	}
 
@@ -844,7 +840,7 @@ func numericDivInt64Fast(a, b Datum) (Datum, bool) {
 func numericMod(a, b Datum, pos int) (Datum, error) {
 	bm := numericMant(b)
 	if bm.Sign() == 0 {
-		return Datum{}, &ExecError{Code: "22012", Pos: pos, Message: "division by zero"}
+		return Datum{}, &ExecError{Code: "22012", Message: "division by zero"} // numeric_div/numeric_mod: no errposition
 	}
 	am, bmAligned, scale := alignNumericBig(numericMant(a), a.Scale, bm, b.Scale)
 	r := new(big.Int).Rem(am, bmAligned)
@@ -855,7 +851,7 @@ func numericDiv(a, b Datum, pos int) (Datum, error) {
 	if !isBigNumeric(a) && !isBigNumeric(b) {
 		bmFast := b.NumericMantissaValue()
 		if bmFast == 0 {
-			return Datum{}, &ExecError{Code: "22012", Pos: pos, Message: "division by zero"}
+			return Datum{}, &ExecError{Code: "22012", Message: "division by zero"} // numeric_div/numeric_mod: no errposition
 		}
 		if d, ok := numericDivInt64Fast(a, b); ok {
 			return d, nil
@@ -949,20 +945,13 @@ var bigNumericOne = big.NewInt(1)
 func numericDivBig(a, b Datum, pos int) (Datum, error) {
 	bm := numericMant(b)
 	if bm.Sign() == 0 {
-		return Datum{}, &ExecError{Code: "22012", Pos: pos, Message: "division by zero"}
+		return Datum{}, &ExecError{Code: "22012", Message: "division by zero"} // numeric_div/numeric_mod: no errposition
 	}
 	am := numericMant(a)
 	da, db := int(a.Scale), int(b.Scale)
 	if am.Sign() == 0 {
-		// Zero numerator — short-circuit at max(da, db, 0).
-		zScale := da
-		if db > zScale {
-			zScale = db
-		}
-		if zScale < 0 {
-			zScale = 0
-		}
-		return newNumeric(new(big.Int).SetInt64(0), zScale), nil
+		// Zero numerator: zero at select_div_scale's rscale (P0-E11).
+		return newNumeric(new(big.Int).SetInt64(0), numericDivScale(am, bm, da, db)), nil
 	}
 
 	rscale := numericDivScale(am, bm, da, db)

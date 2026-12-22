@@ -55,6 +55,7 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -304,11 +305,11 @@ func bootstrapToastRelationFiles(dataDir string, chunks []toastChunk) error {
 				continue
 			}
 			heapPath := filepath.Join(dir, strconv.FormatUint(uint64(p.ToastRel), 10))
-			if err := os.WriteFile(heapPath, heapPage, 0o600); err != nil {
+			if err := os.WriteFile(heapPath, heapPage, fileperm.File()); err != nil {
 				return fmt.Errorf("write toast heap %d: %w", p.ToastRel, err)
 			}
 			idxPath := filepath.Join(dir, strconv.FormatUint(uint64(p.ToastIdx), 10))
-			if err := os.WriteFile(idxPath, btreePage, 0o600); err != nil {
+			if err := os.WriteFile(idxPath, btreePage, fileperm.File()); err != nil {
 				return fmt.Errorf("write toast index %d: %w", p.ToastIdx, err)
 			}
 		}

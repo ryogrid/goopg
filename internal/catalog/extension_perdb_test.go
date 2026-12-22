@@ -1,6 +1,15 @@
 package catalog
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+func installExtension(c *InMemory, name, version, database string) error {
+	_, err := c.CreateExtension(Extension{Name: name, Version: version, Database: database, NamespaceOID: 2200})
+	return err
+}
 
 // TestExtensionRowsForDB verifies the per-database scoping of pg_extension
 // (M0110-0003, AC-002 gap #7c). PostgreSQL's pg_extension is a per-database
@@ -11,7 +20,7 @@ func TestExtensionRowsForDB(t *testing.T) {
 	c := NewInMemory()
 
 	// amcheck created while connected to "postgres".
-	if _, err := c.CreateExtension("amcheck", "public", "1.4", "postgres", false); err != nil {
+	if err := installExtension(c, "amcheck", "1.4", "postgres"); err != nil {
 		t.Fatalf("CreateExtension(postgres): %v", err)
 	}
 
@@ -43,7 +52,7 @@ func TestExtensionRowsForDB(t *testing.T) {
 // from every database, so existing behaviour is preserved.
 func TestExtensionRowsForDB_UnscopedVisibleEverywhere(t *testing.T) {
 	c := NewInMemory()
-	if _, err := c.CreateExtension("amcheck", "public", "1.4", "", false); err != nil {
+	if err := installExtension(c, "amcheck", "1.4", ""); err != nil {
 		t.Fatalf("CreateExtension(unscoped): %v", err)
 	}
 	for _, db := range []string{"postgres", "template1", "anything", ""} {
@@ -57,7 +66,7 @@ func TestExtensionRowsForDB_UnscopedVisibleEverywhere(t *testing.T) {
 // (used when no per-connection lister is wired) still returns every row.
 func TestExtensionVirtualRowsGlobal(t *testing.T) {
 	c := NewInMemory()
-	if _, err := c.CreateExtension("amcheck", "public", "1.4", "postgres", false); err != nil {
+	if err := installExtension(c, "amcheck", "1.4", "postgres"); err != nil {
 		t.Fatalf("CreateExtension: %v", err)
 	}
 	tbl, ok := c.ns(DefaultDBOid).tables["pg_catalog.pg_extension"]
@@ -79,14 +88,12 @@ func TestExtensionVirtualRowsGlobal(t *testing.T) {
 func TestCreateExtensionPerDatabase(t *testing.T) {
 	c := NewInMemory()
 
-	created, err := c.CreateExtension("amcheck", "public", "1.4", "postgres", false)
-	if err != nil || !created {
-		t.Fatalf("CreateExtension(postgres): created=%v err=%v", created, err)
+	if err := installExtension(c, "amcheck", "1.4", "postgres"); err != nil {
+		t.Fatalf("CreateExtension(postgres): %v", err)
 	}
 	// Same name in a second database is legal and independent.
-	created, err = c.CreateExtension("amcheck", "public", "1.4", "amcheckdb", false)
-	if err != nil || !created {
-		t.Fatalf("CreateExtension(amcheckdb): created=%v err=%v", created, err)
+	if err := installExtension(c, "amcheck", "1.4", "amcheckdb"); err != nil {
+		t.Fatalf("CreateExtension(amcheckdb): %v", err)
 	}
 	// Each database sees exactly its own row.
 	if rows := c.ExtensionRowsForDB("postgres"); len(rows) != 1 {
@@ -100,14 +107,9 @@ func TestCreateExtensionPerDatabase(t *testing.T) {
 	if po == 0 || ao == 0 || po == ao {
 		t.Fatalf("ExtensionOID: postgres=%d amcheckdb=%d — want two distinct nonzero oids", po, ao)
 	}
-	// Duplicate inside one database still errors; IF NOT EXISTS reports
-	// created=false without erroring (the executor turns that into PG's
-	// "already exists, skipping" NOTICE).
-	if _, err := c.CreateExtension("amcheck", "public", "1.4", "postgres", false); err == nil {
+	// Duplicate inside one database still errors.
+	if err := installExtension(c, "amcheck", "1.4", "postgres"); err == nil {
 		t.Fatal("duplicate CreateExtension(postgres): want error")
-	}
-	if created, err := c.CreateExtension("amcheck", "public", "1.4", "postgres", true); err != nil || created {
-		t.Fatalf("IF NOT EXISTS on installed: created=%v err=%v, want (false, nil)", created, err)
 	}
 }
 
@@ -116,17 +118,18 @@ func TestCreateExtensionPerDatabase(t *testing.T) {
 // in one database uninstalled it everywhere.
 func TestDropExtensionPerDatabase(t *testing.T) {
 	c := NewInMemory()
-	if _, err := c.CreateExtension("amcheck", "public", "1.4", "postgres", false); err != nil {
+	if err := installExtension(c, "amcheck", "1.4", "postgres"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.CreateExtension("amcheck", "public", "1.4", "amcheckdb", false); err != nil {
+	if err := installExtension(c, "amcheck", "1.4", "amcheckdb"); err != nil {
 		t.Fatal(err)
 	}
 
 	// Dropping in amcheckdb leaves the postgres install intact.
-	oid, scope, ok := c.DropExtension("amcheck", "amcheckdb")
-	if !ok || scope != "amcheckdb" || oid == 0 {
-		t.Fatalf("DropExtension(amcheckdb): oid=%d scope=%q ok=%v", oid, scope, ok)
+	oid := c.ExtensionOID("amcheck", "amcheckdb")
+	c.SetExtensionMember(7, ObjectAddress{1255, 20000}, oid)
+	if !c.DropExtension(oid, "amcheckdb") || c.ExtensionOf(7, ObjectAddress{1255, 20000}) != 0 {
+		t.Fatalf("DropExtension(amcheckdb) left the extension or its member")
 	}
 	if rows := c.ExtensionRowsForDB("amcheckdb"); len(rows) != 0 {
 		t.Fatalf("amcheckdb after drop: got %d rows, want 0", len(rows))
@@ -137,10 +140,9 @@ func TestDropExtensionPerDatabase(t *testing.T) {
 	if c.ExtensionOID("amcheck", "postgres") == 0 {
 		t.Fatal("postgres ExtensionOID = 0 after dropping amcheckdb's row")
 	}
-	// Dropping a name absent from this database (installed only elsewhere)
-	// is a no-op — the caller's existence check produces the 42704.
-	if _, _, ok := c.DropExtension("plperl", "amcheckdb"); ok {
-		t.Fatal("DropExtension of absent name: want ok=false")
+	// An extension of another database is not found.
+	if c.DropExtension(c.ExtensionOID("amcheck", "postgres"), "amcheckdb") {
+		t.Fatal("DropExtension found another database's extension")
 	}
 }
 
@@ -153,7 +155,7 @@ func TestExtensionScopeSurvivesDropDatabase(t *testing.T) {
 	if _, err := c.CreateDatabase("amcheckdb", 10); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.CreateExtension("amcheck", "public", "1.4", "amcheckdb", false); err != nil {
+	if err := installExtension(c, "amcheck", "1.4", "amcheckdb"); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.DropDatabase("amcheckdb"); err != nil {
@@ -166,18 +168,21 @@ func TestExtensionScopeSurvivesDropDatabase(t *testing.T) {
 	if _, err := c.CreateDatabase("amcheckdb", 10); err != nil {
 		t.Fatal(err)
 	}
-	if created, err := c.CreateExtension("amcheck", "public", "1.4", "amcheckdb", false); err != nil || !created {
-		t.Fatalf("reinstall after recreate: created=%v err=%v, want (true, nil)", created, err)
+	if err := installExtension(c, "amcheck", "1.4", "amcheckdb"); err != nil {
+		t.Fatalf("reinstall after recreate: %v", err)
 	}
 }
 
-// TestCreateExtensionDuringRecoveryPerDatabase verifies restart replay
+// TestCreateExtensionWithOIDPerDatabase verifies restart replay
 // registers same-named rows in distinct database scopes independently
 // (M0119-0006bs) — previously the second row was silently deduped.
-func TestCreateExtensionDuringRecoveryPerDatabase(t *testing.T) {
+func TestCreateExtensionWithOIDPerDatabase(t *testing.T) {
 	c := NewInMemory()
-	c.CreateExtensionDuringRecovery("amcheck", "public", "1.4", "postgres", 16400)
-	c.CreateExtensionDuringRecovery("amcheck", "public", "1.4", "amcheckdb", 16401)
+	for i, db := range []string{"postgres", "amcheckdb"} {
+		if _, err := c.CreateExtension(Extension{OID: uint32(16400 + i), Name: "amcheck", Version: "1.4", Database: db}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if rows := c.ExtensionRowsForDB("postgres"); len(rows) != 1 {
 		t.Fatalf("postgres: got %d rows, want 1", len(rows))
 	}
@@ -186,8 +191,8 @@ func TestCreateExtensionDuringRecoveryPerDatabase(t *testing.T) {
 	}
 	// nextOID must be advanced past recovered OIDs or a later runtime
 	// install can reallocate 16400/16401.
-	if created, err := c.CreateExtension("plperl", "public", "1.0", "postgres", false); err != nil || !created {
-		t.Fatalf("post-recovery CreateExtension: created=%v err=%v", created, err)
+	if err := installExtension(c, "plperl", "1.0", "postgres"); err != nil {
+		t.Fatalf("post-recovery CreateExtension: %v", err)
 	}
 	if oid := c.ExtensionOID("plperl", "postgres"); oid <= 16401 {
 		t.Fatalf("post-recovery oid = %d, want > 16401 (no collision with recovered oids)", oid)
@@ -199,17 +204,13 @@ func TestCreateExtensionDuringRecoveryPerDatabase(t *testing.T) {
 // by name, with installed_version only where the connection's database has
 // the extension installed.
 func TestAvailableExtensionRows(t *testing.T) {
-	saved := AvailableExtensionsFunc
-	t.Cleanup(func() { AvailableExtensionsFunc = saved })
-	AvailableExtensionsFunc = func() [][3]string {
-		return [][3]string{{"pg_prewarm", "1.2", "prewarm relation data"}, {"amcheck", "1.4", "functions for verifying relation integrity"}}
-	}
 	c := NewInMemory()
-	if _, err := c.CreateExtension("amcheck", "public", "1.4", "postgres", false); err != nil {
+	if err := installExtension(c, "amcheck", "1.4", "postgres"); err != nil {
 		t.Fatalf("CreateExtension: %v", err)
 	}
 	rows := c.availableExtensionRows(0)
-	if len(rows) != 2 || rows[0][0] != "amcheck" || rows[0][2] != "1.4" || rows[1][0] != "pg_prewarm" || rows[1][2] != VirtualNull {
+	if !slices.IsSortedFunc(rows, func(a, b []string) int { return strings.Compare(a[0], b[0]) }) ||
+		rows[0][0] != "amcheck" || rows[0][2] != "1.4" || rows[1][2] != VirtualNull {
 		t.Fatalf("rows = %q", rows)
 	}
 	if rows[0][1] != "1.4" || rows[0][3] != "functions for verifying relation integrity" {

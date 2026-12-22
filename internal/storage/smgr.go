@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -655,18 +656,28 @@ func (m *Manager) SyncAll() error {
 		defer m.OnSyncDone()
 	}
 	m.mu.Lock()
-	files := make([]*relFile, 0, len(m.files))
-	for _, f := range m.files {
-		files = append(files, f)
+	files := make(map[RelFileNode]*relFile, len(m.files))
+	for rel, f := range m.files {
+		files[rel] = f
 	}
 	m.mu.Unlock()
 	var firstErr error
-	for _, f := range files {
-		if err := f.sync(); err != nil && firstErr == nil {
+	for rel, f := range files {
+		err := f.sync()
+		if errors.Is(err, os.ErrClosed) && !m.isOpenAs(rel, f) {
+			continue // dropped or moved since the list was made
+		}
+		if err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("sync %s: %w", f.path, err)
 		}
 	}
 	return firstErr
+}
+
+func (m *Manager) isOpenAs(rel RelFileNode, f *relFile) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.files[rel] == f
 }
 
 // DropRelation closes the open file (if any) and removes it from
@@ -764,7 +775,7 @@ func (m *Manager) relFileForTruncate(rel RelFileNode) (*relFile, bool, error) {
 		return f, true, nil
 	}
 	path := m.relPath(rel)
-	osFile, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	osFile, err := os.OpenFile(path, os.O_RDWR, fileperm.File())
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, false, nil
@@ -801,11 +812,11 @@ func (m *Manager) relFile(rel RelFileNode) (*relFile, error) {
 		return f, nil
 	}
 	path := m.relPath(rel)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
 		return nil, fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
 	}
 	flags := os.O_RDWR | os.O_CREATE
-	osFile, err := os.OpenFile(path, flags, 0o600)
+	osFile, err := os.OpenFile(path, flags, fileperm.File())
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}

@@ -18,7 +18,9 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/activity"
@@ -44,8 +46,10 @@ func int4ToKey(classid, objid int32) advisoryKey {
 
 // advisoryWaiter is one goroutine blocked waiting for a specific key.
 type advisoryWaiter struct {
-	sess  uintptr
-	ready chan struct{} // closed by release() to wake this waiter
+	sess   uintptr
+	ready  chan struct{} // closed by release() to wake this waiter
+	shared bool          // requested mode, for the waiter's pg_locks row
+	twoArg bool          // key form, for the waiter's pg_locks objsubid
 }
 
 type advisoryHold struct {
@@ -67,6 +71,17 @@ type advisoryManager struct {
 	held      map[advisoryKey]advisoryHold       // key → hold counts for one owner
 	waiters   map[advisoryKey][]*advisoryWaiter  // key → pending waiters
 	bySession map[uintptr]*advisorySessionHolds  // session → held keys by scope
+	// waitingOn records the key each blocked session waits for (a backend
+	// waits on at most one lock), the wait-for edges the deadlock check
+	// follows. M0095-0004i11.
+	waitingOn map[uintptr]advisoryWait
+}
+
+// advisoryWait is one wait-for edge's lock: the key and requested mode.
+type advisoryWait struct {
+	key    advisoryKey
+	shared bool
+	twoArg bool
 }
 
 // globalAdvisoryMgr is the single advisory lock manager for this process.
@@ -74,6 +89,7 @@ var globalAdvisoryMgr = &advisoryManager{
 	held:      make(map[advisoryKey]advisoryHold),
 	waiters:   make(map[advisoryKey][]*advisoryWaiter),
 	bySession: make(map[uintptr]*advisorySessionHolds),
+	waitingOn: make(map[uintptr]advisoryWait),
 }
 
 func (m *advisoryManager) sessionStateLocked(sess uintptr) *advisorySessionHolds {
@@ -199,8 +215,11 @@ func (m *advisoryManager) releaseAllXactLocked(sess uintptr) {
 }
 
 // acquire blocks until the lock is available for sess or ctx is cancelled.
-// Returns ctx.Err() if cancelled, nil on success.
-func (m *advisoryManager) acquire(ctx context.Context, key advisoryKey, sess uintptr, xactScoped, shared, twoArg bool) error {
+// Returns ctx.Err() if cancelled, nil on success. After waiting
+// deadlockTimeout (<= 0: never) it runs the deadlock check once, as
+// ProcSleep's CheckDeadLock does, and returns the 40P01 error if this wait
+// closes a cycle.
+func (m *advisoryManager) acquire(ctx context.Context, key advisoryKey, sess uintptr, xactScoped, shared, twoArg bool, deadlockTimeout time.Duration) error {
 	m.mu.Lock()
 
 	holder, held := m.held[key]
@@ -218,9 +237,20 @@ func (m *advisoryManager) acquire(ctx context.Context, key advisoryKey, sess uin
 	}
 
 	// Lock is held by another session — register a waiter and block.
-	w := &advisoryWaiter{sess: sess, ready: make(chan struct{})}
+	w := &advisoryWaiter{sess: sess, ready: make(chan struct{}), shared: shared, twoArg: twoArg}
 	m.waiters[key] = append(m.waiters[key], w)
+	if m.waitingOn == nil {
+		m.waitingOn = make(map[uintptr]advisoryWait)
+	}
+	m.waitingOn[sess] = advisoryWait{key: key, shared: shared, twoArg: twoArg}
 	m.mu.Unlock()
+
+	var deadlockTimer <-chan time.Time
+	if deadlockTimeout > 0 {
+		t := time.NewTimer(deadlockTimeout)
+		defer t.Stop()
+		deadlockTimer = t.C
+	}
 
 	// Parked on the ready channel = blocked on an advisory hold; upstream
 	// reports Lock:advisory (ProcSleep). Probe only this park — the retry
@@ -231,33 +261,105 @@ func (m *advisoryManager) acquire(ctx context.Context, key advisoryKey, sess uin
 		reg.WaitEventStart(procNum, activity.WaitTypeLock, activity.WaitAdvisoryLock)
 	}
 
-	select {
-	case <-w.ready:
-		// Lock was released; retry acquiring (there may be multiple waiters).
-		if hasActivity {
-			reg.WaitEventEnd(procNum)
-		}
-		if ctx.Err() != nil {
+	for {
+		select {
+		case <-w.ready:
+			// Lock was released; retry acquiring (there may be multiple waiters).
+			if hasActivity {
+				reg.WaitEventEnd(procNum)
+			}
+			m.mu.Lock()
+			delete(m.waitingOn, sess)
+			m.mu.Unlock()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return m.acquire(ctx, key, sess, xactScoped, shared, twoArg, deadlockTimeout)
+
+		case <-deadlockTimer:
+			// deadlock_timeout elapsed: check once whether this wait closes a
+			// cycle (CheckDeadLock). If not, keep waiting without re-checking.
+			deadlockTimer = nil
+			m.mu.Lock()
+			detail, deadlocked := m.deadlockCycleLocked(sess)
+			if deadlocked {
+				m.removeWaiterLocked(key, w)
+				delete(m.waitingOn, sess)
+			}
+			m.mu.Unlock()
+			if deadlocked {
+				if hasActivity {
+					reg.WaitEventEnd(procNum)
+				}
+				return &ExecError{Code: "40P01", Message: "deadlock detected",
+					Detail: detail, Hint: "See server log for query details."}
+			}
+
+		case <-ctx.Done():
+			if hasActivity {
+				reg.WaitEventEnd(procNum)
+			}
+			// Cancelled before we got the lock — remove our waiter entry.
+			m.mu.Lock()
+			m.removeWaiterLocked(key, w)
+			delete(m.waitingOn, sess)
+			m.mu.Unlock()
 			return ctx.Err()
 		}
-		return m.acquire(ctx, key, sess, xactScoped, shared, twoArg)
-
-	case <-ctx.Done():
-		if hasActivity {
-			reg.WaitEventEnd(procNum)
-		}
-		// Cancelled before we got the lock — remove our waiter entry.
-		m.mu.Lock()
-		list := m.waiters[key]
-		for i, ww := range list {
-			if ww == w {
-				m.waiters[key] = append(list[:i], list[i+1:]...)
-				break
-			}
-		}
-		m.mu.Unlock()
-		return ctx.Err()
 	}
+}
+
+func (m *advisoryManager) removeWaiterLocked(key advisoryKey, w *advisoryWaiter) {
+	list := m.waiters[key]
+	for i, ww := range list {
+		if ww == w {
+			m.waiters[key] = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(m.waiters[key]) == 0 {
+		delete(m.waiters, key)
+	}
+}
+
+// deadlockCycleLocked follows the wait-for edges from sess -- the holder of
+// the lock sess waits for, then the lock that holder waits for, and so on --
+// and reports whether the chain returns to sess (deadlock.c DeadLockCheck,
+// restricted to advisory locks). On a deadlock it returns DeadLockReport's
+// DETAIL: one "Process %d waits for %s on %s; blocked by process %d." line
+// per edge, starting at sess.
+func (m *advisoryManager) deadlockCycleLocked(sess uintptr) (string, bool) {
+	var lines []string
+	cur := sess
+	seen := map[uintptr]bool{}
+	for !seen[cur] {
+		seen[cur] = true
+		wait, ok := m.waitingOn[cur]
+		if !ok {
+			return "", false
+		}
+		hold, held := m.held[wait.key]
+		if !held || hold.owner == 0 || hold.owner == cur {
+			return "", false
+		}
+		subid := 1
+		if wait.twoArg {
+			subid = 2
+		}
+		mode := "ExclusiveLock"
+		if wait.shared {
+			mode = "ShareLock"
+		}
+		lines = append(lines, fmt.Sprintf("Process %s waits for %s on advisory lock [%d,%d,%d,%d]; blocked by process %s.",
+			advisorySessionPID(cur), mode, catalog.PostgresDBOid, wait.key.hi, wait.key.lo, subid, advisorySessionPID(hold.owner)))
+		if hold.owner == sess {
+			return strings.Join(lines, "\n"), true
+		}
+		cur = hold.owner
+	}
+	// A cycle that does not include sess: someone else's deadlock, which
+	// that waiter's own check reports.
+	return "", false
 }
 
 // tryAcquire is a non-blocking attempt to acquire the lock.
@@ -396,41 +498,92 @@ func (m *advisoryManager) PgLockRows() [][]string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if len(m.held) == 0 {
+	if len(m.held) == 0 && len(m.waiters) == 0 {
 		return nil
 	}
 	rows := make([][]string, 0, len(m.held))
-	for key, hold := range m.held {
+	// One row per holder and one per waiter (granted = f), as
+	// pg_lock_status reports both the granted holders and the waitProcs of
+	// each LOCK. Rows carry the session's backend pid so pg_locks joins
+	// pg_stat_activity. M0095-0004i9.
+	row := func(key advisoryKey, twoArg, shared bool, sess uintptr, granted string) []string {
 		classid := fmt.Sprintf("%d", key.hi)
 		objid := fmt.Sprintf("%d", key.lo)
 		subid := "1"
-		if hold.twoArg {
+		if twoArg {
 			subid = "2"
 		}
 		mode := "ExclusiveLock"
-		if hold.shared {
+		if shared {
 			mode = "ShareLock"
 		}
-		rows = append(rows, []string{
-			"advisory", // locktype
+		return []string{
+			"advisory",                               // locktype
 			fmt.Sprintf("%d", catalog.PostgresDBOid), // database (postgres, M0149-0001a1 S2)
-			"",         // relation
-			"",         // page
-			"",         // tuple
-			"",         // virtualxid
-			"",         // transactionid
-			classid,    // classid
-			objid,      // objid
-			subid,      // objsubid
-			"",         // virtualtransaction
-			"0",        // pid
-			mode,       // mode
-			"t",        // granted
-			"f",        // fastpath
-			"",         // waitstart
-		})
+			"",                                       // relation
+			"",                                       // page
+			"",                                       // tuple
+			"",                                       // virtualxid
+			"",                                       // transactionid
+			classid,                                  // classid
+			objid,                                    // objid
+			subid,                                    // objsubid
+			"",                                       // virtualtransaction
+			advisorySessionPID(sess),                 // pid
+			mode,                                     // mode
+			granted,                                  // granted
+			"f",                                      // fastpath
+			"",                                       // waitstart
+		}
+	}
+	for key, hold := range m.held {
+		rows = append(rows, row(key, hold.twoArg, hold.shared, hold.owner, "t"))
+	}
+	for key, list := range m.waiters {
+		for _, w := range list {
+			rows = append(rows, row(key, w.twoArg, w.shared, w.sess, "f"))
+		}
 	}
 	return rows
+}
+
+// advisorySessionPIDs maps a connection's advisory identity (the pointer
+// advisorySessionIDFromContext returns) to its backend pid string.
+var (
+	advisorySessionPIDMu sync.RWMutex
+	advisorySessionPIDs  = map[uintptr]string{}
+)
+
+// RegisterAdvisorySessionPID records the backend pid of the connection whose
+// advisory identity is identity, so its advisory locks show that pid in
+// pg_locks. Called once per connection; UnregisterAdvisorySessionPID drops it.
+func RegisterAdvisorySessionPID(identity any, pid uint32) {
+	if id := advisoryPointerID(identity); id != 0 {
+		advisorySessionPIDMu.Lock()
+		advisorySessionPIDs[id] = fmt.Sprintf("%d", pid)
+		advisorySessionPIDMu.Unlock()
+	}
+}
+
+// UnregisterAdvisorySessionPID drops the mapping at connection teardown.
+func UnregisterAdvisorySessionPID(identity any) {
+	if id := advisoryPointerID(identity); id != 0 {
+		advisorySessionPIDMu.Lock()
+		delete(advisorySessionPIDs, id)
+		advisorySessionPIDMu.Unlock()
+	}
+}
+
+// advisorySessionPID returns the registered pid, or "0" for an identity with
+// no connection (unit tests, internal sessions).
+func advisorySessionPID(sess uintptr) string {
+	advisorySessionPIDMu.RLock()
+	pid, ok := advisorySessionPIDs[sess]
+	advisorySessionPIDMu.RUnlock()
+	if !ok {
+		return "0"
+	}
+	return pid
 }
 
 // init registers the advisory lock row provider with the catalog package so

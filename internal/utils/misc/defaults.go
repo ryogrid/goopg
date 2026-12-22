@@ -74,6 +74,11 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextInternal, Flags: FlagDisallowInFile,
 		Scope: ScopeServer,
 	}))
+	// Accepted for the regression tests; it has no effect.
+	r.MustRegister(NewVariable(Variable{
+		Name: "debug_discard_caches", Type: TypeInt, BootVal: "0", MinVal: 0, MaxVal: 5,
+		Context: ContextSuset, Flags: FlagNotInSample, Scope: ScopeSession,
+	}))
 	// data_checksums and huge_pages_status describe the running cluster: the
 	// boot values are PG's, and cmd/goopg records the real state at start
 	// (pg_control's data_checksum_version; goopg never maps huge pages), as
@@ -346,6 +351,25 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextPostmaster,
 		Scope:   ScopeServer,
 		Flags:   FlagListInput,
+	}))
+	// Unix-domain client sockets (pqcomm.c StreamServerPort for AF_UNIX).
+	// DEFAULT_PGSOCKET_DIR is /tmp; permissions show in octal as PG's
+	// show_unix_socket_permissions does. M0095-0004b2.
+	r.MustRegister(NewVariable(Variable{
+		Name: "unix_socket_directories", Type: TypeString, BootVal: "/tmp",
+		Context: ContextPostmaster,
+		Scope:   ScopeServer,
+		Flags:   FlagListInput,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "unix_socket_permissions", Type: TypeString, BootVal: "0777",
+		Context: ContextPostmaster,
+		Scope:   ScopeServer,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "unix_socket_group", Type: TypeString, BootVal: "",
+		Context: ContextPostmaster,
+		Scope:   ScopeServer,
 	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "port", Type: TypeInt, BootVal: "5432",
@@ -1091,6 +1115,66 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeSession | ScopeTransaction,
 	}))
 
+	// Library loading (guc_tables.c). dynamic_library_path and
+	// extension_control_path can be set but have no effect: goopg's libraries
+	// and extensions are built in, not files.
+	for _, v := range []Variable{
+		{Name: "shared_preload_libraries", Context: ContextPostmaster, Flags: FlagListInput | FlagListQuote},
+		{Name: "session_preload_libraries", Context: ContextSuset, Flags: FlagListInput | FlagListQuote},
+		{Name: "local_preload_libraries", Context: ContextUserset, Flags: FlagListInput | FlagListQuote},
+		{Name: "dynamic_library_path", Context: ContextSuset, BootVal: "$libdir"},
+		{Name: "extension_control_path", Context: ContextSuset, BootVal: "$system"},
+	} {
+		v.Type = TypeString
+		v.Scope = ScopeServer
+		if v.Context != ContextPostmaster {
+			v.Scope = ScopeSession | ScopeTransaction
+		}
+		r.MustRegister(NewVariable(v))
+	}
+
+	// PL/pgSQL's parameters (pl_handler.c _PG_init DefineCustom*Variable).
+	// PL/pgSQL is built into goopg, so they exist from boot, as with a
+	// shared_preload_libraries load; PG defines them when the library first
+	// loads in a session (deferral ledger). psql completes them from
+	// pg_settings (010_tab_completion). M0095-0004d2.
+	r.MustRegister(NewVariable(Variable{
+		Name: "plpgsql.variable_conflict", Type: TypeEnum, BootVal: "error",
+		EnumOptions: []string{"error", "use_variable", "use_column"},
+		Context:     ContextSuset,
+		Scope:       ScopeSession | ScopeTransaction,
+		Flags:       FlagNotInSample,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "plpgsql.print_strict_params", Type: TypeBool, BootVal: "off",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+		Flags:   FlagNotInSample,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "plpgsql.check_asserts", Type: TypeBool, BootVal: "on",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+		Flags:   FlagNotInSample,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "restrict_nonsystem_relation_kind", Type: TypeString, BootVal: "",
+		Context: ContextUserset,
+		Scope:   ScopeSession | ScopeTransaction,
+		Flags:   FlagListInput | FlagNotInSample,
+		CheckFn: restrictNonsystemRelationKindCheck,
+	}))
+	for _, name := range []string{"plpgsql.extra_warnings", "plpgsql.extra_errors"} {
+		name := name
+		r.MustRegister(NewVariable(Variable{
+			Name: name, Type: TypeString, BootVal: "none",
+			Context: ContextUserset,
+			Scope:   ScopeSession | ScopeTransaction,
+			Flags:   FlagListInput | FlagNotInSample,
+			CheckFn: func(v string) error { return plpgsqlExtraChecksCheck(name, v) },
+		}))
+	}
+
 	// vacuum_cost_delay — sleep duration between vacuum cost cycles. Default 0
 	// (disabled). Unit is ms; values < 1ms display in µs (e.g. "900us").
 	// M0097-0031: stub so guc.sql SET/SHOW round-trips work.
@@ -1656,8 +1740,64 @@ func BuildDefaultRegistry() *Registry {
 	// (ProcessConfigFileInternal treats an unknown name as fatal there, so
 	// the failure itself is PG-faithful; the gap was the missing names).
 	// goopg's server log does not filter or format by them yet.
+	// The logging collector's parameters (guc_tables.c LOGGING_WHERE;
+	// syslogger.c consumes them). M0095-0004h1.
+	r.MustRegister(NewVariable(Variable{
+		Name: "logging_collector", Type: TypeBool, BootVal: "off",
+		Context: ContextPostmaster, Scope: ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_destination", Type: TypeString, BootVal: "stderr",
+		Context: ContextSigHup, Scope: ScopeSession,
+		CheckFn: checkLogDestination,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_directory", Type: TypeString, BootVal: "log",
+		Context: ContextSigHup, Scope: ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_filename", Type: TypeString, BootVal: "postgresql-%Y-%m-%d_%H%M%S.log",
+		Context: ContextSigHup, Scope: ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_rotation_age", Type: TypeInt, Unit: UnitMin, BootVal: "1d",
+		MinVal: 0, MaxVal: 2147483647 / 60,
+		Context: ContextSigHup, Scope: ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_rotation_size", Type: TypeInt, Unit: UnitKB, BootVal: "10MB",
+		MinVal: 0, MaxVal: 2147483647,
+		Context: ContextSigHup, Scope: ScopeSession,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_truncate_on_rotation", Type: TypeBool, BootVal: "off",
+		Context: ContextSigHup, Scope: ScopeSession,
+	}))
 	r.MustRegister(NewVariable(Variable{
 		Name: "log_min_messages", Type: TypeEnum, BootVal: "warning",
+		EnumOptions: []string{"debug5", "debug4", "debug3", "debug2", "debug1", "info", "notice", "warning", "error", "log", "fatal", "panic"},
+		EnumHidden:  map[string]string{"debug": "debug2"},
+		Context:     ContextSuset,
+		Scope:       ScopeSession | ScopeTransaction,
+	}))
+	// log_parameter_max_length / log_parameter_max_length_on_error
+	// (guc_tables.c, GUC_UNIT_BYTE, -1 = log in full): how much of each bind
+	// parameter statement logging and error CONTEXT show. M0095-0004i4a.
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_parameter_max_length", Type: TypeInt, Unit: UnitBytes, BootVal: "-1",
+		MinVal: -1, MaxVal: 2147483647 / 2,
+		Context: ContextSuset, Scope: ScopeSession | ScopeTransaction,
+	}))
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_parameter_max_length_on_error", Type: TypeInt, Unit: UnitBytes, BootVal: "0",
+		MinVal: -1, MaxVal: 2147483647 / 2,
+		Context: ContextUserset, Scope: ScopeSession | ScopeTransaction,
+	}))
+	// log_min_error_statement (guc_tables.c, PGC_SUSET, default error):
+	// a failed statement at or above this level is logged with its
+	// STATEMENT line. M0095-0004h2.
+	r.MustRegister(NewVariable(Variable{
+		Name: "log_min_error_statement", Type: TypeEnum, BootVal: "error",
 		EnumOptions: []string{"debug5", "debug4", "debug3", "debug2", "debug1", "info", "notice", "warning", "error", "log", "fatal", "panic"},
 		EnumHidden:  map[string]string{"debug": "debug2"},
 		Context:     ContextSuset,
@@ -1823,6 +1963,16 @@ func BuildDefaultRegistry() *Registry {
 	// MAX_BACKENDS), never a goopg-tuned value.
 	r.MustRegister(NewVariable(Variable{
 		Name: "max_logical_replication_workers", Type: TypeInt, BootVal: "4",
+		MinVal: 0, MaxVal: 262143, // MAX_BACKENDS
+		Context: ContextPostmaster,
+		Scope:   ScopeServer,
+	}))
+	// max_active_replication_origins (PG 18, PGC_POSTMASTER, guc_tables.c:
+	// 10, 0, MAX_BACKENDS): the replication origins a subscriber may track.
+	// pg_createsubscriber reads it from the target server, and a
+	// postgresql.conf setting it must not stop the start. M0095-0004b4.
+	r.MustRegister(NewVariable(Variable{
+		Name: "max_active_replication_origins", Type: TypeInt, BootVal: "10",
 		MinVal: 0, MaxVal: 262143, // MAX_BACKENDS
 		Context: ContextPostmaster,
 		Scope:   ScopeServer,
@@ -2117,6 +2267,27 @@ func checkSSL(value string) error {
 // checkLogConnections is check_log_connections (tcop/backend_startup.c): a
 // comma list of receipt, authentication, authorization, setup_durations and
 // all, or one of the pre-18 boolean spellings on its own.
+// checkLogDestination is elog.c check_log_destination: a comma-separated
+// list of stderr, csvlog, jsonlog and syslog (eventlog is Windows-only).
+// Case does not matter.
+func checkLogDestination(v string) error {
+	bad := func(detail string) error {
+		return &ValidationError{Msg: fmt.Sprintf("invalid value for parameter %q: %q", "log_destination", v), Detail: detail}
+	}
+	items, ok := SplitIdentifierList(v)
+	if !ok {
+		return bad("List syntax is invalid.")
+	}
+	for _, it := range items {
+		switch strings.ToLower(it) {
+		case "stderr", "csvlog", "jsonlog", "syslog":
+		default:
+			return bad(fmt.Sprintf("Unrecognized key word: \"%s\".", it))
+		}
+	}
+	return nil
+}
+
 func checkLogConnections(v string) error {
 	var items []string
 	for _, it := range strings.Split(v, ",") {
@@ -2145,4 +2316,65 @@ func checkLogConnections(v string) error {
 		}
 	}
 	return nil
+}
+
+// plpgsqlExtraChecksCheck is pl_handler.c plpgsql_extra_checks_check_hook:
+// "none" or "all" alone, else a list of shadowed_variables, too_many_rows and
+// strict_multi_assignment (case-insensitive, comma-separated).
+func plpgsqlExtraChecksCheck(name, value string) error {
+	items := strings.Split(value, ",")
+	for i := range items {
+		items[i] = strings.TrimSpace(items[i])
+	}
+	if len(items) == 1 && (strings.EqualFold(items[0], "none") || strings.EqualFold(items[0], "all")) {
+		return nil
+	}
+	for _, it := range items {
+		switch strings.ToLower(it) {
+		case "shadowed_variables", "too_many_rows", "strict_multi_assignment":
+		case "none", "all":
+			return &ValidationError{Msg: fmt.Sprintf("invalid value for parameter %q: %q", name, value),
+				Detail: fmt.Sprintf("Key word \"%s\" cannot be combined with other key words.", it)}
+		default:
+			return &ValidationError{Msg: fmt.Sprintf("invalid value for parameter %q: %q", name, value),
+				Detail: fmt.Sprintf("Unrecognized key word: \"%s\".", it)}
+		}
+	}
+	return nil
+}
+
+// restrictNonsystemRelationKindCheck is
+// check_restrict_nonsystem_relation_kind (postgres.c).
+func restrictNonsystemRelationKindCheck(value string) error {
+	for _, it := range splitRelationKinds(value) {
+		switch strings.ToLower(it) {
+		case "view", "foreign-table":
+		default:
+			return &ValidationError{Msg: fmt.Sprintf("invalid value for parameter \"restrict_nonsystem_relation_kind\": \"%s\"", value),
+				Detail: fmt.Sprintf("Unrecognized key word: \"%s\".", it)}
+		}
+	}
+	return nil
+}
+
+// RestrictsRelationKind says whether the value of
+// restrict_nonsystem_relation_kind lists kind.
+func RestrictsRelationKind(value, kind string) bool {
+	for _, it := range splitRelationKinds(value) {
+		if strings.EqualFold(it, kind) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitRelationKinds(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	items := strings.Split(value, ",")
+	for i := range items {
+		items[i] = strings.Trim(strings.TrimSpace(items[i]), "\"")
+	}
+	return items
 }

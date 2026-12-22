@@ -103,6 +103,40 @@ func DeletePgDatabaseCatalogRow(ctx *Context, oid uint32) error {
 	return nil
 }
 
+// RenamePgDatabaseCatalogRow gives the pg_database row of rowOid the name
+// newName: a new row version with its index entries, as RenameDatabase's
+// heap_update does. Before, only the in-memory registry was renamed, and the
+// next start read the old name back from this row. M0149-0128.
+func RenamePgDatabaseCatalogRow(ctx *Context, rowOid uint32, newName string) error {
+	if !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	cols := catalog.PgDatabaseColumnsPG18()
+	row, found, err := readLiveDatabaseRow(ctx, pgDatabaseRel(), cols, rowOid)
+	if err != nil || !found {
+		return err
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	row[pgDatabaseDatnameOrdinal] = NewStringDatum(newName)
+	deleteDatabaseFromCatalogHeap(ctx, rowOid, ctx.Tx.XID)
+	tid, err := writeHeapRowCanonical(ctx, pgDatabaseRel(), cols, row)
+	if err != nil {
+		return err
+	}
+	blk, off := uint32(tid.Block), tid.Offset
+	if err := insertCanonicalSysBtreeLeafInDB(ctx, 0, pgDatabaseOidIndexOID,
+		buildIndexTupleOidKey(blk, off, rowOid), cmpKeyUint32); err != nil {
+		return err
+	}
+	return insertCanonicalSysBtreeLeafInDB(ctx, 0, pgDatabaseDatnameIndexOID,
+		buildIndexTupleNameKey(blk, off, newName), cmpKeyName)
+}
+
+// pgDatabaseDatnameOrdinal is datname's position in PgDatabaseColumnsPG18.
+const pgDatabaseDatnameOrdinal = 1
+
 // clonePgDatabaseRowForCreate copies the template database's decoded row and
 // overwrites only the identity columns for the new database: oid, datname,
 // datdba (owner), datistemplate=false, datallowconn=true. Every other column

@@ -138,11 +138,11 @@ func TestSavepointDoD(t *testing.T) {
 	insertRow(t, ctx, cat, 1, "a")
 	topXID := sess.tx.XID
 
-	// SAVEPOINT s — allocates sub-XID, updates ctx.Tx.XID
+	// SAVEPOINT s — allocates a sub-XID, which the session holds
 	if err := runSavepointStmt(t, ctx, "SAVEPOINT s"); err != nil {
 		t.Fatalf("SAVEPOINT s: %v", err)
 	}
-	subXID1 := ctx.Tx.XID
+	subXID1 := effectiveWriterXID(ctx)
 	if subXID1 == topXID {
 		t.Fatal("SAVEPOINT must allocate a distinct sub-XID")
 	}
@@ -165,7 +165,7 @@ func TestSavepointDoD(t *testing.T) {
 	if err := runSavepointStmt(t, ctx, "ROLLBACK TO SAVEPOINT s"); err != nil {
 		t.Fatalf("ROLLBACK TO s: %v", err)
 	}
-	subXID2 := ctx.Tx.XID
+	subXID2 := effectiveWriterXID(ctx)
 	if subXID2 == subXID1 {
 		t.Fatal("ROLLBACK TO must allocate a new sub-XID for the fresh entry")
 	}

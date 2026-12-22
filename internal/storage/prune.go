@@ -32,7 +32,7 @@ type PruneResult struct {
 // only a lock (or a multixact, whose update member goopg does not resolve
 // here), or the tuple deleted itself.
 func (r *PruneResult) advanceConflictHorizon(h HeapTupleHeader) {
-	if h.Infomask&HeapXminInvalid != 0 || h.Xmax == InvalidTransactionID || xminAborted(h) {
+	if HeapXminIsInvalid(h.Infomask) || h.Xmax == InvalidTransactionID || xminAborted(h) {
 		return
 	}
 	if isHeapXmaxLockedOnlyPG(h.Infomask) || h.Infomask&HeapXmaxIsMulti != 0 || h.Xmax == h.Xmin {

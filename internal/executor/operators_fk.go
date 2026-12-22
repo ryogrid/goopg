@@ -162,7 +162,7 @@ func enforceFKOnDelete(ctx *Context, parentTbl *catalog.Table, parentRow Row) er
 	// case. (When the DELETE targets a leaf directly, parentTbl already IS the
 	// leaf and routing is a no-op.) fk-partitioned-2.
 	leafTbl := parentTbl
-	if len(im.PartitionChildren(parentTbl.OID)) > 0 {
+	if len(im.PartitionChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid))) > 0 {
 		if leaf, rerr := routeToPartition(parentTbl, parentRow, im, ctx); rerr == nil && leaf != nil {
 			leafTbl = leaf
 		}
@@ -333,7 +333,7 @@ func fkDeleteAncestorPass(ctx *Context, im *catalog.InMemory, leafTbl *catalog.T
 		// 1-based ordinal of `child` among `parent`'s partition children — the
 		// dedup suffix PostgreSQL appends to the cloned per-partition constraint.
 		suffix := 0
-		for i, c := range im.PartitionChildren(parent.OID) {
+		for i, c := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
 			if c != nil && c.OID == child.OID {
 				suffix = i + 1
 				break
@@ -389,7 +389,7 @@ func fkDeleteAncestorPass(ctx *Context, im *catalog.InMemory, leafTbl *catalog.T
 			// clone is skipped and the ROOT pfk names the violation).
 			// fk-partitioned-1 concurrent Class B.
 			if axid, ok := im.PendingAttachXID(ref.Child.OID); ok &&
-				axid != uint32(ctx.Tx.XID) && ctx.TxnMgr != nil &&
+				!ctx.isOwnXID(storage.TransactionID(axid)) && ctx.TxnMgr != nil &&
 				ctx.TxnMgr.IsXIDActive(storage.TransactionID(axid)) {
 				qctx := ctx.Ctx
 				if qctx == nil {
@@ -854,8 +854,8 @@ func fkCascadeDelete(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignKe
 	// Collect all relation tables to scan (parent + partition/inheritance children).
 	tables := []*catalog.Table{childTbl}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		tables = append(tables, im.PartitionChildren(childTbl.OID)...)
-		tables = append(tables, im.InheritanceChildren(childTbl.OID)...)
+		tables = append(tables, im.PartitionChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
+		tables = append(tables, im.InheritanceChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
 	}
 
 	type victim struct {
@@ -924,12 +924,12 @@ func fkCascadeDelete(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignKe
 			return err
 		}
 		s.Lock()
-		if err := storage.PageSetHeapTupleXmax(s.Page(), v.slot, ctx.Tx.XID); err != nil {
+		if err := storage.PageSetHeapTupleXmax(s.Page(), v.slot, effectiveWriterXID(ctx)); err != nil {
 			s.Unlock()
 			ctx.Pool.Unpin(s)
 			continue // slot may have been reused; skip
 		}
-		markHeapDeleteDirtyAndClearVM(ctx, s, rel, v.blk, v.slot, ctx.Tx.XID, nil)
+		markHeapDeleteDirtyAndClearVM(ctx, s, rel, v.blk, v.slot, effectiveWriterXID(ctx), nil)
 		s.Unlock()
 		ctx.Pool.Unpin(s)
 	}
@@ -1005,12 +1005,12 @@ func fkSetNull(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignKey, val
 			return err
 		}
 		s.Lock()
-		if err := storage.PageSetHeapTupleXmax(s.Page(), pu.slot, ctx.Tx.XID); err != nil {
+		if err := storage.PageSetHeapTupleXmax(s.Page(), pu.slot, effectiveWriterXID(ctx)); err != nil {
 			s.Unlock()
 			ctx.Pool.Unpin(s)
 			continue
 		}
-		markHeapDeleteDirtyAndClearVM(ctx, s, rel, pu.blk, pu.slot, ctx.Tx.XID, nil)
+		markHeapDeleteDirtyAndClearVM(ctx, s, rel, pu.blk, pu.slot, effectiveWriterXID(ctx), nil)
 		s.Unlock()
 		ctx.Pool.Unpin(s)
 		if err := writeHeapRow(ctx, rel, cols, pu.newRow); err != nil {
@@ -1050,8 +1050,8 @@ func allDescendants(im *catalog.InMemory, tbl *catalog.Table, snapEpoch uint64) 
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		kids := append([]*catalog.Table(nil), im.InheritanceChildren(cur.OID)...)
-		kids = append(kids, im.PartitionChildren(cur.OID)...)
+		kids := append([]*catalog.Table(nil), im.InheritanceChildren(cur.OID, catalog.NamespaceDBOid(cur.DBOid))...)
+		kids = append(kids, im.PartitionChildren(cur.OID, catalog.NamespaceDBOid(cur.DBOid))...)
 		for _, k := range kids {
 			if k != nil && k.DetachPendingEpoch != 0 && snapEpoch >= k.DetachPendingEpoch {
 				continue // detach-pending and invisible to this snapshot — skip subtree
@@ -1120,7 +1120,7 @@ func detachPartitionFKRefCheck(ctx *Context, parentTbl, childTbl *catalog.Table)
 	// 1-based ordinal of the detaching child among the parent's partition
 	// children (PG appends this as the cloned-constraint dedup suffix).
 	suffix := 0
-	for i, c := range im.PartitionChildren(parentTbl.OID) {
+	for i, c := range im.PartitionChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid)) {
 		if c != nil && c.OID == childTbl.OID {
 			suffix = i + 1
 			break
@@ -1462,7 +1462,7 @@ func fkPendingOutcome(ctx *Context, tuple storage.HeapTuple, rel storage.RelFile
 			storage.ItemPointer{Block: blk, Offset: slotIdx})
 	}
 	if effXmax == storage.InvalidTransactionID || isLockOnly || !keyChanging ||
-		effXmax == ctx.Tx.XID || ctx.TxnMgr == nil || !ctx.TxnMgr.IsXIDActive(effXmax) {
+		ctx.isOwnXID(effXmax) || ctx.TxnMgr == nil || !ctx.TxnMgr.IsXIDActive(effXmax) {
 		// Clean match: no in-flight key-changing modification — FK is
 		// satisfied (FOR KEY SHARE is compatible with the in-flight
 		// no-key update / pure lock, if any).
@@ -1743,8 +1743,8 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) (storage.TransactionID, bool) {
 	tables := []*catalog.Table{childTbl}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		tables = append(tables, im.InheritanceChildren(childTbl.OID)...)
-		tables = append(tables, im.PartitionChildren(childTbl.OID)...)
+		tables = append(tables, im.InheritanceChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
+		tables = append(tables, im.PartitionChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
 	}
 	for _, t := range tables {
 		rel := ctx.Catalog.RelFileNode(t)
@@ -1778,7 +1778,7 @@ func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []s
 					continue
 				}
 				xmin := tuple.Header.Xmin
-				if xmin == storage.InvalidTransactionID || xmin == ctx.Tx.XID {
+				if xmin == storage.InvalidTransactionID || ctx.isOwnXID(xmin) {
 					continue
 				}
 				if !ctx.Snap.HasInProgress(xmin) {
@@ -1975,7 +1975,7 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 	//   SELECT (expr) FROM (VALUES (v1::t1, v2::t2,...)) AS _chk(c1, c2,...)
 	colNames := make([]string, len(tbl.Columns))
 	for i, col := range tbl.Columns {
-		colNames[i] = col.Name
+		colNames[i] = pgQuoteIdent(col.Name)
 	}
 	// tableoid is the only system column a CHECK expression may reference
 	// (validateCheckExprSystemColumns, operators_ddl.go, rejects every other
@@ -2053,7 +2053,7 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 		if err != nil {
 			return unevaluable("plan", err)
 		}
-		op, err := Build(plan)
+		op, err := buildStatementScoped(plan)
 		if err != nil {
 			return unevaluable("build", err)
 		}
@@ -2246,7 +2246,7 @@ func evalDomainCheckExpr(ctx *Context, exprSQL string, v Datum, baseType string)
 	if err != nil {
 		return true, nil
 	}
-	op, err := Build(plan)
+	op, err := buildStatementScoped(plan)
 	if err != nil {
 		return true, nil
 	}

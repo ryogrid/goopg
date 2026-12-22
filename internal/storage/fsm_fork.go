@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // FSM fork page layout (mirrors PG fsm_internals.h / fsmpage.c).
@@ -195,7 +197,7 @@ func WriteFSMFork(path string, freeSpace []uint16) error {
 // cluster (a PG 18 primary's, by default) otherwise fails verification on
 // the next read of the fork. M0149-0010b.
 func writeFSMFork(path string, freeSpace []uint16, checksums bool) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
 		return fmt.Errorf("fsm fork: mkdir: %w", err)
 	}
 
@@ -213,6 +215,12 @@ func writeFSMFork(path string, freeSpace []uint16, checksums bool) error {
 		return fmt.Errorf("fsm fork: tempfile: %w", err)
 	}
 	tmpName := tmp.Name()
+	// CreateTemp makes the file 0600; give it pg_file_create_mode.
+	if err := tmp.Chmod(fileperm.File()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("fsm fork: tempfile: %w", err)
+	}
 	closed := false
 	defer func() {
 		if !closed {

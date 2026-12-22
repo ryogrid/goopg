@@ -1,8 +1,13 @@
 package executor
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
+	"github.com/goopg/goopg/internal/access/common/pglz"
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
@@ -103,11 +108,8 @@ func pgIndexTupleKey(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, vals [
 			return nil, false, fmt.Errorf("pgIndexTupleKey: key attribute %d has no column", i+1)
 		}
 		if d.Kind == KindToastPointer {
-			// PostgreSQL detoasts before index_form_tuple (the TOAST_INDEX_HACK
-			// in indextuple.c); storing the pointer would index the reference
-			// rather than the value, and the comparator would order 18-byte
-			// pointers. Refusing keeps the caller on the blob path instead of
-			// building a wrong tree.
+			// The callers detoast key columns (detoastIndexRow): storing the
+			// pointer would index the reference rather than the value.
 			return nil, false, fmt.Errorf("pgIndexTupleKey: key attribute %d is an unresolved TOAST pointer", i+1)
 		}
 		img, encErr := encodeValuePG(cols[i].Type, d)
@@ -117,6 +119,10 @@ func pgIndexTupleKey(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, vals [
 		values[i] = img
 	}
 
+	probe := tid.Offset == 0 // an entry names its heap row
+	if probe {
+		shortenProbeValues(cols, values, isnull)
+	}
 	raw, err := nbtree.FormPGIndexTuple(phys, values, isnull, tid)
 	if err != nil {
 		return nil, false, err
@@ -130,12 +136,123 @@ func pgIndexTupleKey(desc *nbtree.PGIndexKeyDesc, cols []*catalog.Column, vals [
 		}
 	}
 	// BTMaxItemSize is the leaf-page limit upstream enforces in _bt_check_
-	// natts' caller (nbtinsert.c's _bt_check_third_page). Reporting it here,
-	// where the offending column is still nameable, beats a page-split failure.
-	if err := nbtree.CheckPGBTItemSize(len(raw), true); err != nil {
-		return nil, false, err
+	// natts' caller (nbtinsert.c's _bt_check_third_page). It limits what is
+	// stored, not what is searched for: a longer search value finds no equal.
+	if !probe {
+		if err := nbtree.CheckPGBTItemSize(len(raw), true); err != nil {
+			return nil, false, err
+		}
 	}
 	return raw, hasNull, nil
+}
+
+// maxProbeValueSize keeps a search key inside the 13-bit size of an index
+// tuple. It is far above what a stored entry can hold.
+const maxProbeValueSize = 6000
+
+// shortenProbeValues cuts string search values that do not fit an index tuple
+// even when compressed. PG keeps such a value in its scan key; goopg's search
+// key is itself an index tuple. The value is replaced by its longest prefix
+// that compresses to at most maxProbeValueSize. No entry can start with that
+// prefix, because its own compressed size would exceed the btree limit, so the
+// prefix sorts against every entry exactly as the whole value does.
+func shortenProbeValues(cols []*catalog.Column, values [][]byte, isnull []bool) {
+	for i, img := range values {
+		if isnull[i] || len(img) <= maxProbeValueSize || cols[i].Type.IsArray || !bytewiseVarlenaType(cols[i].Type.Name) ||
+			img[0]&0x03 != 0 {
+			continue
+		}
+		body := img[4:]
+		size := func(n int) int {
+			if c := pglz.Compress(body[:n]); c != nil {
+				return min(len(c)+8, n+4)
+			}
+			return n + 4
+		}
+		if size(len(body)) <= maxProbeValueSize {
+			continue
+		}
+		n := sort.Search(len(body), func(n int) bool { return n > 0 && size(n) > maxProbeValueSize }) - 1
+		short := make([]byte, 4+n)
+		binary.LittleEndian.PutUint32(short, uint32(4+n)<<2)
+		copy(short[4:], body[:n])
+		values[i] = short
+	}
+}
+
+// bytewiseVarlenaType reports the types whose btree order is the byte order
+// of their content.
+func bytewiseVarlenaType(name string) bool {
+	switch catalog.TypeNameToOID(name) {
+	case 17, 25, 1042, 1043: // bytea, text, bpchar, varchar
+		return true
+	}
+	return false
+}
+
+// detoastIndexRow returns row with the values index idx reads fetched from the
+// TOAST table. An UPDATE carries the pointer of a value it does not change.
+func (ctx *Context) detoastIndexRow(idx *catalog.Index, cols []catalog.Column, row Row) (Row, error) {
+	if idx.Table == nil || ctx.Catalog == nil || !needsDetoast(row) {
+		return row, nil
+	}
+	rel := ctx.Catalog.RelFileNode(idx.Table)
+	if indexHasExprKey(idx) {
+		return DetoastRow(ctx, rel, cols, row)
+	}
+	out := row
+	for _, name := range idx.Columns {
+		for i := range cols {
+			if i >= len(row) || row[i].Kind != KindToastPointer || !strings.EqualFold(cols[i].Name, name) {
+				continue
+			}
+			v, err := DetoastAttr(ctx, rel, cols[i], row[i])
+			if err != nil {
+				return nil, err
+			}
+			if &out[0] == &row[0] {
+				out = append(Row(nil), row...)
+			}
+			out[i] = v
+		}
+	}
+	return out, nil
+}
+
+// indexInsertError is indexRowError for the result of a tree insert. It
+// returns an untyped nil for success.
+func indexInsertError(err error, idx *catalog.Index, tid storage.ItemPointer) error {
+	if err == nil {
+		return nil
+	}
+	return indexRowError(err, idx, tid, 0)
+}
+
+// indexRowError turns a failure to form or store the index entry of the heap
+// row at tid into the error the statement raises: PG's for a row that is too
+// large, the error itself when it has a SQLSTATE, XX000 otherwise.
+func indexRowError(err error, idx *catalog.Index, tid storage.ItemPointer, pos int) *ExecError {
+	if err == nil {
+		return nil
+	}
+	var ee *ExecError
+	if errors.As(err, &ee) {
+		return ee
+	}
+	var size *nbtree.IndexRowSizeError
+	if !errors.As(err, &size) {
+		return &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf("could not store an entry in index \"%s\": %v", idx.Name, err)}
+	}
+	if size.Form {
+		return &ExecError{Code: "54000", Message: size.Error()}
+	}
+	e := &ExecError{Code: "54000",
+		Message: fmt.Sprintf("%s for index \"%s\"", size, idx.Name),
+		Hint:    "Values larger than 1/3 of a buffer page cannot be indexed.\nConsider a function index of an MD5 hash of the value, or use full text indexing."}
+	if idx.Table != nil {
+		e.Detail = fmt.Sprintf("Index row references tuple (%d,%d) in relation \"%s\".", tid.Block, tid.Offset, idx.Table.Name)
+	}
+	return e
 }
 
 // pgIndexTupleKeyFromRow is pgIndexTupleKey for the writer path: it projects a

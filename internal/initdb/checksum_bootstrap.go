@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -124,7 +125,7 @@ func stampClusterChecksums(dataDir string) error {
 			if len(raw) == 0 {
 				continue // empty placeholder relfile — no pages to checksum
 			}
-			if err := os.WriteFile(path, checksumRelationData(raw, true), 0o600); err != nil {
+			if err := os.WriteFile(path, checksumRelationData(raw, true), fileperm.File()); err != nil {
 				return fmt.Errorf("write %q: %w", path, err)
 			}
 		}

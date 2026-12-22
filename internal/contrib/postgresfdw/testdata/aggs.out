@@ -1,0 +1,43 @@
+count(*)	count(*) FROM "S 1"."T 1"
+count(c1)	count(c1) FROM "S 1"."T 1"
+count(DISTINCT c1)	count(DISTINCT c1) FROM "S 1"."T 1"
+sum(c1)	sum(c1) FROM "S 1"."T 1"
+sum(c1), sum(i2), sum(i8), sum(f8), sum(n), sum(iv)	sum(c1), sum(i2), sum(i8), sum(f8), sum(n), sum(iv) FROM "S 1"."T 1"
+sum(n2)	sum(n2) FROM "S 1"."T 1"
+avg(c1)	avg(c1) FROM "S 1"."T 1"
+min(t), max(v)	min(t), max(v) FROM "S 1"."T 1"
+max(tc), min(vc)	max(tc), min(vc) FROM "S 1"."T 1"
+min(d), max(ts)	min(d), max(ts) FROM "S 1"."T 1"
+sum(c1) FILTER (WHERE c2 > 1)	sum(c1) FILTER (WHERE (c2 > 1)) FROM "S 1"."T 1"
+sum(c1 * 2)	sum((c1 * 2)) FROM "S 1"."T 1"
+sum(c1 + f_ext(c2))	sum((c1 + public.f_ext(c2))) FROM "S 1"."T 1"
+sum(f_local(c2))	-
+array_agg(c1)	array_agg(c1) FROM "S 1"."T 1"
+array_agg(c1 ORDER BY c2)	array_agg(c1 ORDER BY c2 ASC NULLS LAST) FROM "S 1"."T 1"
+array_agg(c1 ORDER BY c1 DESC NULLS LAST)	array_agg(c1 ORDER BY c1 DESC NULLS LAST) FROM "S 1"."T 1"
+array_agg(c1 ORDER BY c1 DESC, c2 + 1 NULLS FIRST)	array_agg(c1 ORDER BY c1 DESC NULLS FIRST, ((c2 + 1)) ASC NULLS FIRST) FROM "S 1"."T 1"
+array_agg(DISTINCT c1)	array_agg(DISTINCT c1) FROM "S 1"."T 1"
+array_agg(DISTINCT c1 ORDER BY c1)	array_agg(DISTINCT c1 ORDER BY c1 ASC NULLS LAST) FROM "S 1"."T 1"
+array_agg(DISTINCT c1 % 2 ORDER BY c1 % 2 DESC)	array_agg(DISTINCT (c1 % 2) ORDER BY ((c1 % 2)) DESC NULLS FIRST) FROM "S 1"."T 1"
+array_agg(t ORDER BY t COLLATE "C")	-
+array_agg(t ORDER BY tc)	-
+string_agg(t, ',')	string_agg(t, ','::text) FROM "S 1"."T 1"
+string_agg(t, ',' ORDER BY c1)	string_agg(t, ','::text ORDER BY c1 ASC NULLS LAST) FROM "S 1"."T 1"
+string_agg(t, t)	string_agg(t, t) FROM "S 1"."T 1"
+string_agg(tc, ',')	string_agg(tc, ','::text) FROM "S 1"."T 1"
+bool_and(b), bool_or(b), every(b)	bool_and(b), bool_or(b), every(b) FROM "S 1"."T 1"
+bit_and(c1), bit_or(c1), bit_xor(c1)	bit_and(c1), bit_or(c1), bit_xor(c1) FROM "S 1"."T 1"
+stddev(c1), variance(f8)	stddev(c1), variance(f8) FROM "S 1"."T 1"
+corr(f8, f8)	corr(f8, f8) FROM "S 1"."T 1"
+covar_pop(c1, c2)	covar_pop(c1, c2) FROM "S 1"."T 1"
+percentile_cont(0.5) WITHIN GROUP (ORDER BY c1)	percentile_cont(0.5::double precision) WITHIN GROUP (ORDER BY (c1) ASC NULLS LAST) FROM "S 1"."T 1"
+percentile_cont(0.5) WITHIN GROUP (ORDER BY f8 DESC)	percentile_cont(0.5::double precision) WITHIN GROUP (ORDER BY f8 DESC NULLS FIRST) FROM "S 1"."T 1"
+percentile_disc(0.5) WITHIN GROUP (ORDER BY c1)	percentile_disc(0.5::double precision) WITHIN GROUP (ORDER BY c1 ASC NULLS LAST) FROM "S 1"."T 1"
+percentile_disc(0.25) WITHIN GROUP (ORDER BY t)	percentile_disc(0.25::double precision) WITHIN GROUP (ORDER BY t ASC NULLS LAST) FROM "S 1"."T 1"
+mode() WITHIN GROUP (ORDER BY c1)	mode() WITHIN GROUP (ORDER BY c1 ASC NULLS LAST) FROM "S 1"."T 1"
+json_agg(c1)	-
+jsonb_agg(c1)	-
+json_object_agg(t, c1)	-
+sum(random())	-
+count(e)	-
+count(1)	count(1) FROM "S 1"."T 1"

@@ -1,0 +1,87 @@
+\set VERBOSITY verbose
+\set SHOW_CONTEXT never
+CREATE ROLE alice; CREATE ROLE bob; CREATE ROLE carol SUPERUSER;
+CREATE FUNCTION h() RETURNS fdw_handler LANGUAGE c AS '$libdir/postgres_fdw', 'postgres_fdw_handler';
+CREATE FUNCTION v(text[], oid) RETURNS bool LANGUAGE sql AS 'SELECT true';
+CREATE FOREIGN DATA WRAPPER w HANDLER h VALIDATOR v;
+CREATE FOREIGN DATA WRAPPER w2;
+CREATE SERVER s1 FOREIGN DATA WRAPPER w;
+CREATE SERVER s2 FOREIGN DATA WRAPPER w;
+CREATE USER MAPPING FOR alice SERVER s2;
+CREATE USER MAPPING FOR PUBLIC SERVER s1;
+CREATE FOREIGN TABLE ft (a int, b int) SERVER s1;
+CREATE FOREIGN TABLE ft2 (a int, b int) SERVER s2;
+CREATE USER MAPPING FOR bob SERVER s1;
+CREATE VIEW vw AS SELECT * FROM ft;
+CREATE VIEW vw2 AS SELECT a FROM vw;
+CREATE TABLE kid () INHERITS (ft);
+CREATE SCHEMA sc;
+CREATE FOREIGN TABLE sc.ft3 () INHERITS (kid) SERVER s1;
+CREATE TABLE par (a int) PARTITION BY LIST (a);
+CREATE FOREIGN TABLE part PARTITION OF par FOR VALUES IN (1) SERVER s1;
+SELECT classid::regclass, objid > 16383, refclassid::regclass, deptype FROM pg_depend WHERE refclassid IN ('pg_foreign_server'::regclass, 'pg_foreign_data_wrapper'::regclass) OR classid = 'pg_foreign_data_wrapper'::regclass ORDER BY objid;
+-- RESTRICT
+DROP SERVER s1;
+DROP SERVER s2;
+DROP SERVER s1, s2;
+DROP FOREIGN DATA WRAPPER w;
+DROP FOREIGN DATA WRAPPER w2, w RESTRICT;
+DROP FUNCTION h();
+DROP FUNCTION v;
+DROP FOREIGN TABLE ft;
+DROP FOREIGN TABLE kid;
+DROP FOREIGN TABLE vw;
+DROP FOREIGN TABLE nope;
+DROP FOREIGN TABLE nosc.nope;
+DROP TABLE ft;
+DROP TABLE nope, ft;
+DROP FOREIGN TABLE IF EXISTS nope, nosc.nope, kid;
+DROP SERVER IF EXISTS nope, nope2;
+DROP SERVER nope;
+DROP FOREIGN DATA WRAPPER IF EXISTS nope;
+DROP FOREIGN DATA WRAPPER nope;
+-- ownership
+SET ROLE alice;
+DROP SERVER s1 CASCADE;
+DROP FOREIGN DATA WRAPPER w CASCADE;
+DROP FOREIGN TABLE ft CASCADE;
+RESET ROLE;
+-- comments and privileges go with the object
+COMMENT ON SERVER s2 IS 'x';
+GRANT USAGE ON FOREIGN SERVER s2 TO bob;
+GRANT USAGE ON FOREIGN DATA WRAPPER w TO bob WITH GRANT OPTION;
+DROP ROLE bob;
+DROP ROLE alice;
+BEGIN;
+DROP SERVER s2 CASCADE;
+SELECT count(*) FROM pg_description WHERE classoid = 'pg_foreign_server'::regclass;
+SELECT srvname FROM pg_foreign_server ORDER BY 1;
+ROLLBACK;
+SELECT description FROM pg_description WHERE classoid = 'pg_foreign_server'::regclass;
+SELECT srvname, srvacl FROM pg_foreign_server ORDER BY 1;
+SELECT count(*) FROM pg_user_mapping;
+SELECT classid::regclass, refobjid::regrole, deptype FROM pg_shdepend WHERE classid IN ('pg_foreign_server'::regclass, 'pg_foreign_data_wrapper'::regclass, 'pg_user_mapping'::regclass) ORDER BY 1, 2;
+-- CASCADE
+BEGIN; DROP FOREIGN TABLE ft CASCADE; ROLLBACK;
+BEGIN; DROP SERVER s2, s1 CASCADE; ROLLBACK;
+BEGIN; DROP FUNCTION v CASCADE; ROLLBACK;
+SELECT count(*) FROM pg_foreign_table;
+DROP TABLE par;
+-- roles
+ALTER SERVER s2 OWNER TO bob;
+GRANT USAGE ON FOREIGN DATA WRAPPER w TO alice;
+DROP ROLE alice;
+DROP OWNED BY bob;
+CREATE SERVER s3 FOREIGN DATA WRAPPER w2;
+ALTER SERVER s3 OWNER TO alice;
+DROP OWNED BY alice;
+SELECT srvname FROM pg_foreign_server ORDER BY 1;
+SELECT fdwname, fdwacl FROM pg_foreign_data_wrapper WHERE fdwname LIKE 'w%' ORDER BY 1;
+DROP OWNED BY bob CASCADE;
+SELECT srvname FROM pg_foreign_server ORDER BY 1;
+DROP ROLE alice, bob;
+DROP FUNCTION h() CASCADE;
+SELECT count(*) FROM pg_foreign_server;
+SELECT fdwname FROM pg_foreign_data_wrapper WHERE fdwname LIKE 'w%';
+SELECT to_regclass('ft'), to_regclass('vw2'), to_regclass('sc.ft3');
+DROP FOREIGN DATA WRAPPER w2;

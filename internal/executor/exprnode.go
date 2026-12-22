@@ -257,6 +257,11 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// ExprBinaryOp would evaluate the SubqueryExpr via ExprAdapter and fail
 		// with "scalar subquery returned N columns" before reaching evalBinary.
 		// M0097-0020.
+		if sq, okR := t.Right.(*optimizer.SubqueryExpr); okR && sq.RowCompare {
+			idx := int32(len(*s))
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
+		}
 		if t.Op == parser.OpEq || t.Op == parser.OpNe {
 			if rowFc, okL := t.Left.(*optimizer.FuncCall); okL && strings.EqualFold(rowFc.Name, "row") {
 				if _, okR := t.Right.(*optimizer.SubqueryExpr); okR {

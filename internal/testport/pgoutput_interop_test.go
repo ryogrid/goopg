@@ -2886,10 +2886,12 @@ func TestPort_PgoutputInteropPGToGoopgBpcharPadding(t *testing.T) {
 			t.Fatalf("subscriber length(filler) where id=%d = %s, want %s", c.id, got, c.wantLen)
 		}
 	}
-	// NULL preservation: filler IS NULL at id=4.
+	// NULL preservation: filler IS NULL at id=4. The column is boolean (as
+	// in PG), and QueryScalar reads through lib/pq, which scans a boolean as
+	// "true" — psql would print "t" (AI-20261219-022431-001).
 	if got := psc.Subscriber.QueryScalar(t,
-		"SELECT filler IS NULL FROM public.bpchar_log WHERE id = 4"); got != "t" {
-		t.Fatalf("subscriber filler IS NULL where id=4 = %s, want t", got)
+		"SELECT filler IS NULL FROM public.bpchar_log WHERE id = 4"); got != "true" {
+		t.Fatalf("subscriber filler IS NULL where id=4 = %s, want true", got)
 	}
 	// char(1) NOT NULL roundtrip: code = 'A' where id=1.
 	if got := psc.Subscriber.QueryScalar(t,
@@ -3143,16 +3145,23 @@ func TestPort_PgoutputInteropPGToGoopgPgbenchKillSyncRemoteApply(t *testing.T) {
 
 	// Sustain the workload so several dozen commits accumulate.
 	// Throughput is RTT-bound (each INSERT pays at minimum one
-	// replay-confirmation poll); 2 s wall time comfortably delivers
-	// >20 commits in CI.
+	// replay-confirmation poll). Hold at least 2 s, then keep the
+	// workload running until it reaches the commit floor: a fixed 2 s
+	// delivered only 10 commits on a loaded nightly host
+	// (AI-20261216-005754-003), which tested the host's speed, not the
+	// DoD. The cap keeps a stalled apply worker a failure.
 	const workloadHoldMs = 2000
+	const minWorkloadCommits int64 = 20
 	time.Sleep(workloadHoldMs * time.Millisecond)
+	floorDeadline := time.Now().Add(60 * time.Second)
+	for committed.Load() < minWorkloadCommits && time.Now().Before(floorDeadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
 
 	workCancel()
 	wg.Wait()
 	killCommitted := committed.Load()
 
-	const minWorkloadCommits int64 = 20
 	if killCommitted < minWorkloadCommits {
 		t.Fatalf("workload too anemic to test DoD: killCommitted=%d, want ≥ %d", killCommitted, minWorkloadCommits)
 	}

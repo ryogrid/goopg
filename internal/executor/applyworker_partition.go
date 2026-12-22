@@ -132,6 +132,9 @@ func (w *ApplyWorker) applyUpdatePartitioned(ctx *Context, r *applyRel, oldKeyRo
 				return nil
 			}
 		}
+		if err := applyWaitForUniqueUpdaters(ctx, oldLeaf, found.row, leafRow); err != nil {
+			return err
+		}
 		conflicts, err := applyFindConflicts(ctx, oldRel, oldLeaf, oldLeaf.Columns, leafRow, &found.ptr)
 		if err != nil {
 			return err
@@ -140,7 +143,7 @@ func (w *ApplyWorker) applyUpdatePartitioned(ctx *Context, r *applyRel, oldKeyRo
 			return w.applyConflictError(ctx, oldLeaf, oldLeaf.Columns, "update_exists", conflicts, leafRow)
 		}
 		if err := applyUpdateFound(ctx, oldRel, oldLeaf, oldLeaf.Columns, found, leafRow); err != nil {
-			return err
+			return w.applyLateConflict(ctx, oldRel, oldLeaf, "update_exists", leafRow, err)
 		}
 		if tableHasTrigger(oldLeaf, "after", "update", true) {
 			if err := queueAfterRowTriggers(trigCtx, oldLeaf, "update", found.row, leafRow, updCols); err != nil {
@@ -157,6 +160,9 @@ func (w *ApplyWorker) applyUpdatePartitioned(ctx *Context, r *applyRel, oldKeyRo
 		return err
 	}
 	newRel := w.cat.RelFileNode(newLeaf)
+	if err := applyWaitForUniqueInserters(ctx, newLeaf, leafRow); err != nil {
+		return err
+	}
 	conflicts, err := applyFindConflicts(ctx, newRel, newLeaf, newLeaf.Columns, leafRow, nil)
 	if err != nil {
 		return err
@@ -178,7 +184,7 @@ func (w *ApplyWorker) applyUpdatePartitioned(ctx *Context, r *applyRel, oldKeyRo
 		}
 	}
 	if err := applyUpdateFound(ctx, newRel, newLeaf, newLeaf.Columns, nil, leafRow); err != nil {
-		return err
+		return w.applyLateConflict(ctx, newRel, newLeaf, "update_exists", leafRow, err)
 	}
 	if tableHasTrigger(newLeaf, "after", "insert", true) {
 		if err := queueAfterRowTriggers(trigCtx, newLeaf, "insert", nil, leafRow, nil); err != nil {

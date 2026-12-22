@@ -1,6 +1,6 @@
 # PostgreSQL Oracle Compatibility Report (M0060)
 
-Generated at: 2026-12-12T16:27:55+09:00
+Generated at: 2026-12-19T20:33:58+09:00
 
 Single authority: `docs/test-port/postgres-oracle-target-inventory.csv`.
 ## Inventory Snapshot
@@ -24,10 +24,10 @@ Single authority: `docs/test-port/postgres-oracle-target-inventory.csv`.
 | contrib-suites | 0 | 0 | 0 | 0 | 0 | 63 |
 | isolation-specs | 119 | 1 | 0 | 0 | 0 | 1 |
 | modules-suites | 0 | 0 | 0 | 1 | 0 | 46 |
-| recovery-tap | 0 | 1 | 3 | 0 | 44 | 3 |
+| recovery-tap | 0 | 0 | 3 | 0 | 45 | 3 |
 | regress-expected | 2 | 0 | 31 | 0 | 0 | 0 |
 | regress-sql | 65 | 165 | 0 | 2 | 0 | 0 |
-| subscription-tap | 0 | 1 | 1 | 0 | 37 | 1 |
+| subscription-tap | 0 | 0 | 1 | 0 | 38 | 1 |
 
 ## Deferred Blockers
 

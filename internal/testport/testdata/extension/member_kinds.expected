@@ -1,0 +1,168 @@
+CREATE EXTENSION pg_prewarm;
+CREATE EXTENSION
+CREATE FUNCTION int_abs(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT abs($1)';
+CREATE FUNCTION
+CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, PROCEDURE = int4eq, COMMUTATOR = ===);
+CREATE OPERATOR
+CREATE OPERATOR public.<^ (LEFTARG = int4, RIGHTARG = int4, PROCEDURE = int4eq);
+CREATE OPERATOR
+CREATE OPERATOR public.=^ (LEFTARG = int4, RIGHTARG = int4, PROCEDURE = int4lt);
+CREATE OPERATOR
+CREATE OPERATOR public.>^ (LEFTARG = int4, RIGHTARG = int4, PROCEDURE = int4gt);
+CREATE OPERATOR
+CREATE OPERATOR FAMILY my_op_family USING btree;
+CREATE OPERATOR FAMILY
+CREATE FUNCTION my_op_cmp(a int, b int) RETURNS int AS
+  $$BEGIN RETURN btint4cmp(a, b); END $$ LANGUAGE plpgsql;
+CREATE FUNCTION
+CREATE OPERATOR CLASS my_op_class FOR TYPE int USING btree FAMILY my_op_family AS
+  OPERATOR 1 public.<^, OPERATOR 3 public.=^, OPERATOR 5 public.>^, FUNCTION 1 my_op_cmp(int, int);
+CREATE OPERATOR CLASS
+CREATE TEXT SEARCH CONFIGURATION public.custom_search (COPY = pg_catalog.english);
+CREATE TEXT SEARCH CONFIGURATION
+CREATE TEXT SEARCH DICTIONARY custom_dict (TEMPLATE = pg_catalog.simple);
+CREATE TEXT SEARCH DICTIONARY
+CREATE FUNCTION least_accum(anyelement, VARIADIC anyarray) RETURNS anyelement LANGUAGE sql AS
+  'SELECT least($1, min($2[i])) FROM generate_subscripts($2,1) g(i)';
+CREATE FUNCTION
+CREATE AGGREGATE least_agg(VARIADIC items anyarray) (STYPE = anyelement, SFUNC = least_accum);
+CREATE AGGREGATE
+-- the statements of the postgres_fdw regression test
+ALTER EXTENSION pg_prewarm ADD FUNCTION int_abs(int);
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm ADD OPERATOR === (int, int);
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm ADD TEXT SEARCH CONFIGURATION public.custom_search;
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm ADD TEXT SEARCH DICTIONARY custom_dict;
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm ADD FUNCTION least_accum(anyelement, VARIADIC anyarray);
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm ADD AGGREGATE least_agg(VARIADIC items anyarray);
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm ADD OPERATOR CLASS my_op_class USING btree;
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm ADD FUNCTION my_op_cmp(a int, b int);
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm ADD OPERATOR FAMILY my_op_family USING btree;
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm ADD OPERATOR public.<^(int, int);
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm ADD OPERATOR public.=^(int, int);
+ALTER EXTENSION
+\dx+ pg_prewarm
+           Objects in extension "pg_prewarm"
+                  Object description                   
+-------------------------------------------------------
+ function autoprewarm_dump_now()
+ function autoprewarm_start_worker()
+ function int_abs(integer)
+ function least_accum(anyelement,anyarray)
+ function least_agg(anyarray)
+ function my_op_cmp(integer,integer)
+ function pg_prewarm(regclass,text,text,bigint,bigint)
+ operator <^(integer,integer)
+ operator ===(integer,integer)
+ operator =^(integer,integer)
+ operator class my_op_class for access method btree
+ operator family my_op_family for access method btree
+ text search configuration custom_search
+ text search dictionary custom_dict
+(14 rows)
+
+ALTER EXTENSION pg_prewarm ADD OPERATOR === (int, int);
+ERROR:  operator ===(integer,integer) is already a member of extension "pg_prewarm"
+ALTER EXTENSION pg_prewarm ADD OPERATOR CLASS my_op_class USING btree;
+ERROR:  operator class my_op_class for access method btree is already a member of extension "pg_prewarm"
+ALTER EXTENSION pg_prewarm DROP OPERATOR public.>^(int, int);
+ERROR:  operator >^(integer,integer) is not a member of extension "pg_prewarm"
+ALTER EXTENSION pg_prewarm ADD OPERATOR ==== (int, text);
+ERROR:  operator does not exist: integer ==== text
+ALTER EXTENSION pg_prewarm ADD OPERATOR public.@@@@ (NONE, int);
+ERROR:  operator does not exist: public.@@@@ integer
+ALTER EXTENSION pg_prewarm ADD OPERATOR CLASS nosuch USING btree;
+ERROR:  operator class "nosuch" does not exist for access method "btree"
+ALTER EXTENSION pg_prewarm ADD OPERATOR FAMILY my_op_family USING hash;
+ERROR:  operator family "my_op_family" does not exist for access method "hash"
+ALTER EXTENSION pg_prewarm ADD OPERATOR CLASS my_op_class USING nosuch;
+ERROR:  access method "nosuch" does not exist
+ALTER EXTENSION pg_prewarm ADD TEXT SEARCH CONFIGURATION nosuch;
+ERROR:  text search configuration "nosuch" does not exist
+ALTER EXTENSION pg_prewarm ADD TEXT SEARCH DICTIONARY public.nosuch;
+ERROR:  text search dictionary "public.nosuch" does not exist
+DROP OPERATOR === (int, int);
+ERROR:  cannot drop operator ===(integer,integer) because extension pg_prewarm requires it
+HINT:  You can drop extension pg_prewarm instead.
+DROP OPERATOR CLASS my_op_class USING btree;
+ERROR:  cannot drop operator class my_op_class for access method btree because extension pg_prewarm requires it
+HINT:  You can drop extension pg_prewarm instead.
+DROP OPERATOR FAMILY my_op_family USING btree;
+ERROR:  cannot drop operator family my_op_family for access method btree because extension pg_prewarm requires it
+HINT:  You can drop extension pg_prewarm instead.
+DROP TEXT SEARCH CONFIGURATION custom_search;
+ERROR:  cannot drop text search configuration custom_search because extension pg_prewarm requires it
+HINT:  You can drop extension pg_prewarm instead.
+DROP TEXT SEARCH DICTIONARY custom_dict;
+ERROR:  cannot drop text search dictionary custom_dict because extension pg_prewarm requires it
+HINT:  You can drop extension pg_prewarm instead.
+DROP AGGREGATE least_agg(VARIADIC items anyarray);
+ERROR:  cannot drop function least_agg(anyarray) because extension pg_prewarm requires it
+HINT:  You can drop extension pg_prewarm instead.
+ALTER EXTENSION pg_prewarm DROP OPERATOR CLASS my_op_class USING btree;
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm DROP FUNCTION my_op_cmp(a int, b int);
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm DROP OPERATOR FAMILY my_op_family USING btree;
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm DROP OPERATOR public.<^(int, int);
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm DROP AGGREGATE least_agg(VARIADIC items anyarray);
+ALTER EXTENSION
+ALTER EXTENSION pg_prewarm DROP FUNCTION least_accum(anyelement, VARIADIC anyarray);
+ALTER EXTENSION
+\dx+ pg_prewarm
+           Objects in extension "pg_prewarm"
+                  Object description                   
+-------------------------------------------------------
+ function autoprewarm_dump_now()
+ function autoprewarm_start_worker()
+ function int_abs(integer)
+ function pg_prewarm(regclass,text,text,bigint,bigint)
+ operator ===(integer,integer)
+ operator =^(integer,integer)
+ text search configuration custom_search
+ text search dictionary custom_dict
+(8 rows)
+
+DROP OPERATOR CLASS my_op_class USING btree;
+DROP OPERATOR CLASS
+DROP EXTENSION pg_prewarm;
+DROP EXTENSION
+SELECT oprname FROM pg_operator WHERE oid >= 16384 ORDER BY 1;
+ oprname 
+---------
+ <^
+ >^
+(2 rows)
+
+SELECT opcname FROM pg_opclass WHERE oid >= 16384;
+ opcname 
+---------
+(0 rows)
+
+SELECT cfgname FROM pg_ts_config WHERE oid >= 16384;
+ cfgname 
+---------
+(0 rows)
+
+SELECT dictname FROM pg_ts_dict WHERE oid >= 16384;
+ dictname 
+----------
+(0 rows)
+
+SELECT count(*) FROM pg_depend WHERE deptype = 'e' AND objid >= 16384;
+ count 
+-------
+     0
+(1 row)
+

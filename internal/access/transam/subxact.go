@@ -70,6 +70,10 @@ type SubTransactionState struct {
 	// Parent points to the enclosing SubTransactionState, or nil when
 	// this entry is a direct child of the top-level transaction.
 	Parent *SubTransactionState
+
+	// ChildXids are the XIDs of the subtransactions released into this one
+	// (xact.c AtSubCommit_childXids). Aborting it aborts them.
+	ChildXids []storage.TransactionID
 }
 
 // SubxactStack manages the ordered list of subtransaction states for
@@ -157,6 +161,16 @@ func (s *SubxactStack) Find(name string) (int, *SubTransactionState) {
 	return -1, nil
 }
 
+// Xids returns the XIDs whose changes are the subtransaction's: its
+// committed children's, then its own.
+func (e *SubTransactionState) Xids() []storage.TransactionID {
+	xids := append([]storage.TransactionID(nil), e.ChildXids...)
+	if e.SubXid != storage.InvalidTransactionID {
+		xids = append(xids, e.SubXid)
+	}
+	return xids
+}
+
 // Release marks the named savepoint and all savepoints above it
 // (inner) as committed and removes them from the stack.
 //
@@ -171,13 +185,22 @@ func (s *SubxactStack) Release(name string) ([]*SubTransactionState, error) {
 	if idx < 0 {
 		return nil, fmt.Errorf("savepoint %q does not exist", name)
 	}
+	return s.ReleaseFrom(idx), nil
+}
+
+// ReleaseFrom is Release for the entry at index idx and those above it.
+func (s *SubxactStack) ReleaseFrom(idx int) []*SubTransactionState {
 	released := make([]*SubTransactionState, len(s.entries)-idx)
 	copy(released, s.entries[idx:])
 	for _, e := range released {
 		e.Status = SubXactCommitted
+		if idx > 0 {
+			parent := s.entries[idx-1]
+			parent.ChildXids = append(parent.ChildXids, e.Xids()...)
+		}
 	}
 	s.entries = s.entries[:idx]
-	return released, nil
+	return released
 }
 
 // RollbackTo aborts the named savepoint and all above it, then pushes
@@ -195,15 +218,22 @@ func (s *SubxactStack) RollbackTo(name string, newSnap Snapshot) ([]*SubTransact
 	if idx < 0 {
 		return nil, nil, fmt.Errorf("savepoint %q does not exist", name)
 	}
+	aborted := s.AbortFrom(idx)
+	// Push a fresh entry so the savepoint name remains usable.
+	fresh := s.Push(name, newSnap)
+	return aborted, fresh, nil
+}
+
+// AbortFrom marks the entry at index idx and those above it as aborted and
+// removes them from the stack. It returns them, outermost first.
+func (s *SubxactStack) AbortFrom(idx int) []*SubTransactionState {
 	aborted := make([]*SubTransactionState, len(s.entries)-idx)
 	copy(aborted, s.entries[idx:])
 	for _, e := range aborted {
 		e.Status = SubXactAborted
 	}
 	s.entries = s.entries[:idx]
-	// Push a fresh entry so the savepoint name remains usable.
-	fresh := s.Push(name, newSnap)
-	return aborted, fresh, nil
+	return aborted
 }
 
 // AbortAll marks every entry on the stack as aborted. Called when the

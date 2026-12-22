@@ -1,0 +1,23 @@
+# Parameter types and a condition
+int	c1 = $1
+bigint	c1 = $1
+smallint	c1 = $1
+text	t = $1
+text	v = $1
+varchar	v = $1
+text	c = $1
+bpchar	c = $1
+int,int	c1 BETWEEN $1 AND $2
+int,text	c1 = $1 AND t = $2
+int,text	t = $2 AND c1 = $1
+int	c1 = $1 AND c2 = $1
+int	c1 + $1 > 2
+int[]	c1 = ANY ($1)
+numeric	n = $1
+timestamptz	tsz > $1
+date	d = $1::date
+text	d = $1::date
+text	tc = $1
+int,int	c1 IN ($1, $2)
+user_enum	e = $1
+int	f_ext($1) = c1

@@ -63,6 +63,12 @@ func fireTriggersCols(ctx *Context, tbl *catalog.Table, timing, event string, ol
 		} else if !pass {
 			continue
 		}
+		// A deferred constraint trigger is queued for COMMIT, after its WHEN
+		// condition passed (AfterTriggerSaveEvent). P0-E14.
+		if timingLow == "after" && triggerDeferredToCommit(ctx, trig) {
+			queueDeferredTriggerEvent(ctx, tbl, trig, eventLow, oldRow, newRow)
+			continue
+		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
 			continue // trigger function not found — skip
@@ -75,7 +81,7 @@ func fireTriggersCols(ctx *Context, tbl *catalog.Table, timing, event string, ol
 			TGWhen:  strings.ToUpper(timing),  // PostgreSQL uses uppercase BEFORE/AFTER
 			TGOp:    strings.ToUpper(event),   // PostgreSQL uses uppercase INSERT/UPDATE/DELETE
 			TGLevel: "ROW",                     // PostgreSQL uses uppercase ROW/STATEMENT
-			TGTable: tbl.Name,
+			TGRel:   tbl,
 			TGArgs:  trig.Args,
 		}
 		retRow, ok, err := executePLpgSQLTriggerBody(r, trigCtx, ctx)
@@ -152,7 +158,7 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 			TGWhen:  strings.ToUpper(timing),
 			TGOp:    strings.ToUpper(event),
 			TGLevel: "STATEMENT",
-			TGTable: tbl.Name,
+			TGRel:   tbl,
 			TGArgs:  trig.Args,
 		}
 		_, _, err := executePLpgSQLTriggerBody(r, trigCtx, ctx)

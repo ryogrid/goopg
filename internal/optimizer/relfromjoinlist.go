@@ -655,6 +655,10 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	if err != nil {
 		return joinlistRel{}, err
 	}
+	hasForeign, err := s.sizeForeignRels(prob.cat, prob.queryPathkeys)
+	if err != nil {
+		return joinlistRel{}, err
+	}
 	// M0146-0222: the base relations' rows, for the enclosing problem's
 	// get_loop_count (baseRelInfo.subproblemBaseRows).
 	baseRows := map[int16]float64{}
@@ -687,6 +691,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// clauses stay out of the equivalence classes.
 	s.clauses = buildRestrictInfosExcluding(prob.conjuncts, 0, itemSpans, antiRighthands(sjis))
 	s.clauses.appendOJHeld(prob.ojHeldQuals, itemSpans)
+	if hasForeign {
+		s.clauses.foreignClausePlaces(sjis, itemSpans)
+	}
 	// M0146-0224: the delayed WHERE conjuncts, on the root problem only —
 	// the joinrel of every FROM item is where check_outerjoin_delay places
 	// them. One that does not resolve to this problem's items is left to
@@ -772,6 +779,11 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// already filed onto the leaf rel (jointreeappendrel.go). Inert on
 	// the legacy arm, which never sets the mark.
 	s.addAppendRelPartialPaths()
+	if hasForeign {
+		if err := s.addForeignPaths(prob.cat); err != nil {
+			return joinlistRel{}, err
+		}
+	}
 	s.addBaseRelIndexPaths(prob.cat)
 	// R121 Slice A(i): narrow the COST width triple on every base-rel scan
 	// path, in ONE sweep after all of them exist.

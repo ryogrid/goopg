@@ -214,7 +214,7 @@ func evalLoUnlink(args []Datum, ctx *Context) (Datum, error) {
 		}
 	}
 	// inv_drop's performDeletion also removes the object's comment.
-	im.SetComment(largeObjectRelationOID, loid, 0, "")
+	im.SetComment(largeObjectRelationOID, loid, 0, "", commentDBOid(ctx))
 	return NewIntDatum(1), nil
 }
 

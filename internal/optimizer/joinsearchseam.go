@@ -691,6 +691,10 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	if synth := inferTransitiveEqualities(conjuncts); len(synth) > 0 {
 		conjuncts = append(conjuncts, synth...)
 	}
+	foreign := planStateOf(cat).hasForeignLeaves()
+	if foreign {
+		conjuncts = foreignConstantClasses(conjuncts, scans)
+	}
 	// M0146-0127: the closure's own input, kept for the semijoin pass below
 	// (outer ON quals join the list after this point and must stay out).
 	ecInner := append([]Expr(nil), conjuncts...)
@@ -765,7 +769,14 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 				// would push it into the preserved scan, dropping rows the
 				// join null-extends. It travels as a held outer-join qual.
 				if rs, ok := relidsOfExpr(c, spans); ok && rs != 0 && relsSubset(rs, lk.preserved) {
-					ojHeld = append(ojHeld, ojHeldQual{clause: c, scopeCols: linkScopeCols(lk, spans)})
+					// The search performs the link where its minimum hands meet,
+					// which may be below the join of its whole sides.
+					sj := outerLinkSJInfo(lk, ctx.joinInfoList)
+					if !relsSubset(rs, sj.MinLefthand|sj.MinRighthand) {
+						traceSeamDecline("outer-on-qual-hand", nrels, nprefix)
+						return node, pred, false
+					}
+					ojHeld = append(ojHeld, ojHeldQual{clause: c, scopeCols: linkScopeCols(sj.MinLefthand|sj.MinRighthand, spans)})
 					continue
 				}
 				conjuncts = append(conjuncts, c)
@@ -1019,7 +1030,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			// Deferred chain semi/anti leaf — a real joinlist item,
 			// non-emitting. Same dispatch as the synthetic tail arm
 			// below.
-			if _, isScan := scan.(*SeqScan); isScan {
+			_, isScan := scan.(*SeqScan)
+			_, isForeign := scan.(*ForeignScan)
+			if isScan || isForeign {
 				b, ok := seamLeafBinding(scan, spans[i].lo, nil, 0)
 				if !ok {
 					traceSeamDecline("chain-leaf-not-scan", nrels, len(scans))
@@ -1371,6 +1384,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// conjuncts themselves, which the restrict infos hold by pointer and
 	// later lowering re-reads (TPC-DS Q91's Join Filter). Only now, after
 	// the search, so the search saw the written orientation.
+	if foreign {
+		ecWant = foreignOrientation(searched, ecWant)
+	}
 	applyECOrientation(searched, ecWant)
 	for _, c := range conjuncts {
 		orientECExpr(c, ecWant)
@@ -1381,7 +1397,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	if rel := searchedRelOf(searched); rel != nil {
 		rel.ecWant = ecWant
 	}
-	if len(priced) > 0 {
+	if len(priced) > 0 && !foreignTookPushed(searched) {
 		searched = pricedPushedDownFilter(searched, priced)
 	}
 	return searched, residual, true
@@ -1466,19 +1482,21 @@ func pricedPushedDownFilter(searched Node, priced []Expr) Node {
 // rather than getting an inner join for its outer one.
 func outerLinksHaveSJInfos(links []outerChainLink, list []*SpecialJoinInfo) bool {
 	for _, lk := range links {
-		found := false
-		for _, sj := range list {
-			if sj != nil && sj.Jointype == lk.jointype &&
-				sj.SynLefthand == lk.preserved && sj.SynRighthand == lk.nullable {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if outerLinkSJInfo(lk, list) == nil {
 			return false
 		}
 	}
 	return true
+}
+
+func outerLinkSJInfo(lk outerChainLink, list []*SpecialJoinInfo) *SpecialJoinInfo {
+	for _, sj := range list {
+		if sj != nil && sj.Jointype == lk.jointype &&
+			sj.SynLefthand == lk.preserved && sj.SynRighthand == lk.nullable {
+			return sj
+		}
+	}
+	return nil
 }
 
 // deriveOuterLinkConstants is `reconsider_outer_join_clauses` (equivclass.c)
@@ -2977,6 +2995,11 @@ func seamLeafBinding(scan Node, offset int, pullCtx *resolveContext, k int) (ran
 		if b.alias == "" {
 			b.alias = x.Alias
 		}
+	case *ForeignScan:
+		b.table = x.Table
+		if b.alias == "" {
+			b.alias = x.Alias
+		}
 	case *CTEScan:
 		// No catalog table, by construction. `seamLeafRelInfo` routes on
 		// exactly this nil to the statistics-free pricing path.
@@ -3210,12 +3233,11 @@ func semiAntiPredHasKeyEq(pred, lk, rk Expr) bool {
 	return false
 }
 
-// linkScopeCols is an outer link's scope — its preserved and nullable leaves —
+// linkScopeCols is an outer link's scope — the leaves of its two hands —
 // as one representative column per leaf (the leaf's first column), the form
 // `appendOJHeld` re-expresses in each joinlist problem's item coordinates.
-func linkScopeCols(lk outerChainLink, spans []leafSpan) []int {
+func linkScopeCols(scope RelSet, spans []leafSpan) []int {
 	var cols []int
-	scope := lk.preserved | lk.nullable
 	for t, sp := range spans {
 		if t < maxSearchRels && scope&(RelSet(1)<<uint(t)) != 0 {
 			cols = append(cols, sp.lo)

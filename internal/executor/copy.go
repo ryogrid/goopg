@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -59,6 +60,37 @@ func RunCopyTo(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) (cou
 		return 0, false, err
 	}
 	return runCopyToCore(ctx, plan, emit)
+}
+
+// The predefined roles that COPY with a file or a program needs.
+const (
+	rolePgReadServerFiles      uint32 = 4569
+	rolePgWriteServerFiles     uint32 = 4570
+	rolePgExecuteServerProgram uint32 = 4571
+)
+
+// CheckCopyServerAccess is the first step of DoCopy (copy.c): COPY with a file
+// or a program of the server is only for roles with the privileges of a
+// predefined role. It comes before the relation and the query are looked at, so
+// callers run it before they plan the statement.
+func CheckCopyServerAccess(ctx *Context, s *parser.CopyStmt) error {
+	role, name, message, detail := rolePgExecuteServerProgram, "pg_execute_server_program",
+		"permission denied to COPY to or from an external program", "COPY to or from an external program"
+	switch {
+	case s.Endpoint == parser.CopyEndpointProgram:
+	case s.Endpoint != parser.CopyEndpointFile:
+		return nil
+	case s.Direction == parser.CopyFrom:
+		role, name, message, detail = rolePgReadServerFiles, "pg_read_server_files", "permission denied to COPY from a file", "COPY from a file"
+	default:
+		role, name, message, detail = rolePgWriteServerFiles, "pg_write_server_files", "permission denied to COPY to a file", "COPY to a file"
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && im.HasPrivsOfRole(currentRoleOID(im, ctx), role) {
+		return nil
+	}
+	return &ExecError{Code: "42501", Message: message,
+		Detail: fmt.Sprintf("Only roles with privileges of the \"%s\" role may %s.", name, detail),
+		Hint:   "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone."}
 }
 
 // RunCopyToFile implements server-side `COPY ... TO 'filepath'`: it opens
@@ -159,6 +191,20 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 		}
 	}
 
+	// Their names are those of the session's database, which the encoders do
+	// not know.
+	var regTypes []string
+	if ctx != nil && !binary {
+		for i, c := range cols {
+			if !c.Type.IsArray && isRegIdentifierTypeName(c.Type.Name) {
+				if regTypes == nil {
+					regTypes = make([]string, len(cols))
+				}
+				regTypes[i] = c.Type.Name
+			}
+		}
+	}
+
 	var buf []byte
 	for {
 		slot, nextErr := src.Next()
@@ -175,6 +221,9 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 				projected[i] = row[idx]
 			}
 			row = projected
+		}
+		if regTypes != nil {
+			row = regFieldsAsNames(ctx, regTypes, row)
 		}
 		buf = buf[:0]
 		var encErr error
@@ -227,6 +276,9 @@ type CopyFromExecutor struct {
 	// BeginCopyFrom prepares defexprs — so a volatile default such as
 	// random() or clock_timestamp() gets a fresh value per row (M0146-0054).
 	defaults []optimizer.Expr
+	// markedDefaults caches the resolved DEFAULT of each listed column a
+	// DEFAULT marker has filled (COPY FROM ... DEFAULT 'string').
+	markedDefaults map[int]optimizer.Expr
 	// Trigger state (M0146-0055). PG's CopyFrom fires BEFORE STATEMENT
 	// before the first row, BEFORE ROW per row (ExecBRInsertTriggers,
 	// which may suppress the row), queues AFTER ROW events and fires them,
@@ -242,6 +294,8 @@ type CopyFromExecutor struct {
 	stmtBegun       bool
 	stmtEnded       bool
 	afterRows       []Row
+	parts           *partitionTriggers
+	afterLeaf       []afterTriggerEvent // the same for triggers of partitions
 	// lineNo is the 1-based physical line counter PG's CONTEXT message
 	// reports ("COPY tbl, line N", copyfromparse.c CopyFromErrorCallback).
 	// Incremented once per PushLine call, matching cur_lineno's per-line
@@ -302,7 +356,13 @@ type CopyFromExecutor struct {
 	// the size CopyMultiInsertInfoStore counts (cstate->line_buf.len); 0 for
 	// binary input.
 	lineLen int
+	line    []byte // the current record of a text format, for error messages
+
+	batchLines []int64 // the line of each row of batch
 	bulk    *bulkInsertState
+
+	foreign *foreignCopy // the target is a foreign table
+	route   *foreignCopyRoute
 }
 
 // copyMaxBufferedTuples and copyMaxBufferedBytes are copyfrom.c's
@@ -313,6 +373,41 @@ const (
 	copyMaxBufferedBytes  = 65535
 )
 
+// checkCopyFromPrivileges is DoCopy's ExecCheckPermissions for COPY FROM:
+// INSERT on the table, or on every column that is copied.
+func checkCopyFromPrivileges(ctx *Context, plan *optimizer.Copy) error {
+	tbl := plan.Table
+	if ctx.NonSuperuserRole == "" || dmlPrivilegePermitted(ctx, tbl, "INSERT") {
+		return nil
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		role, want := currentRoleOID(im, ctx), []privWant{{letter: 'a'}}
+		obj := relationACLObject(im, tbl, tbl.OID)
+		if aclAnyHeld(im, role, obj, want) {
+			return nil
+		}
+		held := len(plan.ColumnIndex) > 0
+		for _, i := range plan.ColumnIndex {
+			held = held && aclAnyHeld(im, role, columnACLObject(im, obj, tbl.OID, int16(tbl.Columns[i].Ordinal+1)), want)
+		}
+		if held {
+			return nil
+		}
+	}
+	kind := "table"
+	switch {
+	case tbl.ForeignServerName != "":
+		kind = "foreign table"
+	case tbl.IsMatView:
+		kind = "materialized view"
+	case tbl.IsSequence:
+		kind = "sequence"
+	case tbl.View != nil:
+		kind = "view"
+	}
+	return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name)}
+}
+
 // NewCopyFromExecutor binds a CopyFromExecutor to ctx and plan.
 // Returns an error when plan is wrong-shape, the endpoint is
 // file/PROGRAM, or the storage handles are missing.
@@ -322,6 +417,9 @@ func NewCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 	}
 	if plan.Table == nil {
 		return nil, &ExecError{Code: "0A000", Pos: plan.Pos(), Message: "COPY FROM requires a target table"}
+	}
+	if err := checkCopyFromPrivileges(ctx, plan); err != nil {
+		return nil, err
 	}
 	if err := checkCopyFromReadOnly(ctx, plan.Table); err != nil {
 		return nil, err
@@ -451,12 +549,19 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		}
 	}
 
-	return &CopyFromExecutor{
+	foreign, err := beginForeignCopy(ctx, plan)
+	if err != nil {
+		return nil, err
+	}
+
+	c := &CopyFromExecutor{
+		foreign:          foreign,
 		ctx:              ctx,
 		plan:             plan,
 		cols:             cols,
 		defaults:         defaults,
 		hasRowBefore:     hasRowBefore,
+		parts:            newPartitionTriggers(ctx, plan.Table),
 		hasRowAfter:      hasRowAfter,
 		hasStmtTriggers:  hasStmtTriggers,
 		format:           format,
@@ -465,7 +570,9 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		needsConstraints: needsConstraints,
 		srcEnc:           srcEnc,
 		multiInsert:      copyUsesMultiInsert(ctx, plan.Table, cols, missing),
-	}, nil
+	}
+	c.beginForeignRoute()
+	return c, nil
 }
 
 // PushLine decodes one COPY TEXT or COPY CSV row and inserts it. line
@@ -492,19 +599,24 @@ func (c *CopyFromExecutor) PushLine(line []byte) error {
 	if c.format.csv {
 		return c.pushCsvLine(line)
 	}
-	c.lineLen = len(trimCopyLineCR(line))
+	c.line = trimCopyLineCR(line)
+	c.lineLen = len(c.line)
 	delim := c.format.delim
 	if delim == 0 {
 		delim = '\t'
 	}
-	src, err := DecodeCopyTextRowDelim(line, c.listedColumns(), delim, c.format.nullStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
-	if errors.Is(err, errCopyExtraData) {
-		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: err.Error(), Context: c.copyContext()}
+	var src Row
+	var defMask []bool
+	var err error
+	if c.format.hasDefault {
+		src, defMask, err = decodeCopyTextRowDefaults(line, c.listedColumns(), delim, c.format.nullStr, c.format.defaultStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
+	} else {
+		src, err = DecodeCopyTextRowDelim(line, c.listedColumns(), delim, c.format.nullStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
 	}
 	if err != nil {
-		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("COPY: %v", err), Context: c.copyContext()}
+		return c.decodeError(err)
 	}
-	return c.insertSourceRow(src)
+	return c.atRow(c.insertSourceRow(src, defMask))
 }
 
 // copyContext renders PG's CONTEXT line for a COPY FROM error —
@@ -519,6 +631,47 @@ func (c *CopyFromExecutor) copyContext() string {
 	return fmt.Sprintf("COPY %s, line %d", name, c.lineNo)
 }
 
+// atRow adds the context of CopyFromErrorCallback to an error about the
+// current row, unless the error has the one of a batch.
+func (c *CopyFromExecutor) atRow(err error) error {
+	var ee *ExecError
+	if err == nil || !errors.As(err, &ee) {
+		return err
+	}
+	if strings.HasPrefix(ee.Context[strings.LastIndexByte(ee.Context, '\n')+1:], "COPY "+c.plan.Table.Name) {
+		return err
+	}
+	at := c.copyContext()
+	if c.line != nil {
+		at += ": \"" + copyDisplay(c.line) + "\""
+	}
+	return WithErrorContext(err, at)
+}
+
+// decodeError is for an error of splitting the current line or of a column's
+// input function.
+func (c *CopyFromExecutor) decodeError(err error) error {
+	var col *copyColumnError
+	var ee *ExecError
+	if errors.As(err, &col) && errors.As(err, &ee) {
+		return WithErrorContext(ee, fmt.Sprintf("%s, column %s: \"%s\"", c.copyContext(), col.column, copyDisplay(col.value)))
+	}
+	return c.atRow(&ExecError{Code: "22P04", Message: err.Error()})
+}
+
+// copyDisplay is CopyLimitPrintoutLength.
+func copyDisplay(text []byte) string {
+	const maxDisplay = 100 // MAX_COPY_DATA_DISPLAY
+	if len(text) <= maxDisplay {
+		return string(text)
+	}
+	n := maxDisplay
+	for n > 0 && !utf8.RuneStart(text[n]) {
+		n--
+	}
+	return string(text[:n]) + "..."
+}
+
 // pushCsvLine feeds one physical line into the CSV reader, re-joining a
 // record whose quoted field the wire layer's split on '\n' cut in half.
 // The embedded newline is restored as the '\n' that was removed; a '\r'
@@ -531,25 +684,31 @@ func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
 		c.csvPartial = append(c.csvPartial, line...)
 		line = c.csvPartial
 	}
-	src, err := DecodeCopyCsvRow(trimCopyLineCR(line), c.listedColumns(), c.format, timeZoneFromCtx(c.ctx))
+	src, defMask, err := decodeCopyCsvRowDefaults(trimCopyLineCR(line), c.listedColumns(), c.format, timeZoneFromCtx(c.ctx))
 	if errors.Is(err, errCsvIncompleteRecord) {
 		if len(c.csvPartial) == 0 {
 			c.csvPartial = append(c.csvPartial, line...)
 		}
+		c.lineNo-- // cur_lineno counts records
 		return nil
 	}
 	c.csvPartial = c.csvPartial[:0]
 	if err != nil {
-		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("%v", err)}
+		c.line = trimCopyLineCR(line)
+		return c.decodeError(err)
 	}
-	c.lineLen = len(trimCopyLineCR(line))
-	return c.insertSourceRow(src)
+	c.line = trimCopyLineCR(line)
+	c.lineLen = len(c.line)
+	return c.atRow(c.insertSourceRow(src, defMask))
 }
 
 // Finish reports an end-of-stream condition the per-line path cannot see.
 // Today that is only a CSV record still inside a quoted field, which
 // upstream raises as `unterminated CSV quoted field`.
 func (c *CopyFromExecutor) Finish() error {
+	if err := checkInterrupts(c.ctx); err != nil {
+		return err
+	}
 	if len(c.csvPartial) > 0 {
 		c.csvPartial = c.csvPartial[:0]
 		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: "unterminated CSV quoted field"}
@@ -586,6 +745,13 @@ func (c *CopyFromExecutor) endStatement() error {
 		return err
 	}
 	c.stmtEnded = true
+	if c.route != nil {
+		n, err := c.route.finish()
+		if err != nil {
+			return err
+		}
+		c.rowsIn += n
+	}
 	rows := c.afterRows
 	c.afterRows = nil
 	for _, row := range rows {
@@ -593,8 +759,20 @@ func (c *CopyFromExecutor) endStatement() error {
 			return err
 		}
 	}
+	leafRows := c.afterLeaf
+	c.afterLeaf = nil
+	for _, ev := range leafRows {
+		if _, _, err := fireTriggers(c.ctx, ev.tbl, "after", "insert", nil, ev.newRow); err != nil {
+			return err
+		}
+	}
 	if c.hasStmtTriggers {
-		return fireStatementTriggers(c.ctx, c.plan.Table, "after", "insert")
+		if err := fireStatementTriggers(c.ctx, c.plan.Table, "after", "insert"); err != nil {
+			return err
+		}
+	}
+	if c.foreign != nil {
+		return c.foreign.state.End()
 	}
 	return nil
 }
@@ -629,8 +807,16 @@ func (c *CopyFromExecutor) listedColumns() []catalog.Column {
 // insertSourceRow scatters a decoded input row into the table's full
 // column slice (unlisted columns stay NULL) and writes it through the
 // heap-write path.
-func (c *CopyFromExecutor) insertSourceRow(src Row) error {
+func (c *CopyFromExecutor) insertSourceRow(src Row, defMask []bool) error {
+	if err := checkInterrupts(c.ctx); err != nil {
+		return err
+	}
 	row := c.scatterSourceRow(src)
+	if defMask != nil {
+		if err := c.fillMarkedDefaults(row, defMask); err != nil {
+			return err
+		}
+	}
 	// M0119-0006 (68th slice): route reg* columns through the SAME
 	// coerceRowForConstraintChecks the INSERT path uses, so a name field
 	// resolves like regclassin/regrolein ("-" → OID 0, pure-digit → numeric OID,
@@ -704,6 +890,12 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		autoGenerateSerialValues(c.ctx, c.plan.Table.Name, c.cols, row, c.missing)
 	}
 
+	if c.route != nil {
+		if routed, err := c.route.store(row, c.lineLen, c.hasRowBefore); routed || err != nil {
+			return err
+		}
+	}
+
 	// BEFORE ROW INSERT triggers see the row with its defaults and may
 	// replace or suppress it; constraints check what they return (PG
 	// CopyFrom: ExecBRInsertTriggers precedes ExecConstraints). A
@@ -717,12 +909,32 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 			return nil
 		}
 		row = newRow
+		if c.route != nil {
+			if err := c.route.localStays(row); err != nil {
+				return err
+			}
+		}
+	}
+	if c.parts != nil {
+		newRow, ok, err := c.parts.beforeRow(row, func() error {
+			if c.route == nil {
+				return nil
+			}
+			return c.route.queued(c.route.flush)
+		})
+		if err != nil || !ok {
+			return err
+		}
+		row = newRow
 	}
 	// Stored generated columns are computed after the BEFORE ROW triggers
 	// and before the constraints check them, the INSERT path's order
 	// (ExecComputeStoredGenerated in CopyFrom). COPY never computed them, so
 	// a GENERATED ALWAYS ... STORED column was stored NULL (M0146-0055).
 	_ = computeGeneratedColumns(c.cols, row)
+	if c.foreign != nil {
+		return c.storeForeignRow(row)
+	}
 
 	if c.needsConstraints {
 
@@ -759,6 +971,7 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	if c.multiInsert {
 		// CopyMultiInsertInfoStore + CopyMultiInsertInfoIsFull.
 		c.batch = append(c.batch, row)
+		c.batchLines = append(c.batchLines, c.lineNo)
 		c.batchBytes += c.lineLen
 		c.rowsIn++ // accepted; written by the flush
 		if len(c.batch) >= copyMaxBufferedTuples || c.batchBytes >= copyMaxBufferedBytes {
@@ -862,6 +1075,9 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err := maintainUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, ptr); err != nil {
 		return err
 	}
+	if c.parts != nil && tableHasTrigger(leaf, "after", "insert", true) {
+		c.afterLeaf = append(c.afterLeaf, afterTriggerEvent{tbl: leaf, newRow: leafRow})
+	}
 	recordRelInsert(c.ctx, tableOIDFromCatalog(leaf), 1)
 	c.rowsIn++
 	return nil
@@ -885,8 +1101,18 @@ func (c *CopyFromExecutor) flushBatch() error {
 	if len(c.batch) == 0 {
 		return nil
 	}
-	batch := c.batch
-	c.batch, c.batchBytes = nil, 0
+	if c.foreign != nil {
+		return c.flushForeign()
+	}
+	batch, lines := c.batch, c.batchLines
+	c.batch, c.batchLines, c.batchBytes = nil, nil, 0
+	at := func(i int, err error) error {
+		var ee *ExecError
+		if !errors.As(err, &ee) {
+			return err
+		}
+		return WithErrorContext(err, fmt.Sprintf("COPY %s, line %d", c.plan.Table.Name, lines[i]))
+	}
 	rel, bs := c.bulkState()
 	prepared := make([]preparedHeapTuple, len(batch))
 	lens := make([]int, len(batch))
@@ -932,10 +1158,10 @@ func (c *CopyFromExecutor) flushBatch() error {
 		// one batch is caught too). The heap tuples already placed die with
 		// the aborted transaction. M0149-0071a.
 		if err := checkUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, c.plan.Pos()); err != nil {
-			return err
+			return at(i, err)
 		}
 		if err := maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptrs[i]); err != nil {
-			return err
+			return at(i, err)
 		}
 	}
 	return nil
@@ -978,10 +1204,11 @@ func (c *CopyFromExecutor) PushBinaryData(chunk []byte) (done bool, err error) {
 
 	c.lineLen = 0
 	for _, src := range rows {
+		c.lineNo++
 		// Same per-row work as the text/CSV path: PG's CopyFrom() applies
 		// defaults and ExecConstraints for every format, so a binary stream
 		// must not be a way around NOT NULL / CHECK / DEFAULT (EC-4).
-		if storeErr := c.storeCopyRow(c.scatterSourceRow(src)); storeErr != nil {
+		if storeErr := c.atRow(c.storeCopyRow(c.scatterSourceRow(src))); storeErr != nil {
 			return false, storeErr
 		}
 	}
@@ -1013,7 +1240,7 @@ func (c *CopyFromExecutor) RowsInserted() int64 { return c.rowsIn }
 // declared order). projection is nil when no reordering is needed.
 func buildCopySource(plan *optimizer.Copy) (Operator, []catalog.Column, []int, error) {
 	if plan.Query != nil {
-		op, err := Build(plan.Query)
+		op, err := buildStatementScoped(plan.Query)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1081,6 +1308,9 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 	if plan.Table == nil {
 		return 0, &ExecError{Code: "0A000", Pos: plan.Pos(), Message: "COPY FROM requires a target table"}
 	}
+	if err := checkCopyFromPrivileges(ctx, plan); err != nil {
+		return 0, err
+	}
 	if err := checkCopyFromReadOnly(ctx, plan.Table); err != nil {
 		return 0, err
 	}
@@ -1135,6 +1365,55 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 		return fe.rowsIn, err
 	}
 	return fe.rowsIn, nil
+}
+
+// fillMarkedDefaults is NextCopyFrom's cstate->defaults[m] arm: every listed
+// column whose field matched the DEFAULT marker takes its default expression
+// (built for every column when the option is given, copyfrom.c
+// BeginCopyFrom); a column without one is "unexpected default marker in COPY
+// data". M0095-0004c2.
+func (c *CopyFromExecutor) fillMarkedDefaults(row Row, defMask []bool) error {
+	var filled []bool
+	for srcIdx, marked := range defMask {
+		if !marked || srcIdx >= len(c.plan.ColumnIndex) {
+			continue
+		}
+		tgt := c.plan.ColumnIndex[srcIdx]
+		col := c.cols[tgt]
+		if col.DefaultExpr == nil || col.GeneratedAlways {
+			return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: "unexpected default marker in COPY data",
+				Detail: fmt.Sprintf("Column %q has no default value.", col.Name), Context: c.copyContext()}
+		}
+		if c.markedDefaults == nil {
+			c.markedDefaults = map[int]optimizer.Expr{}
+		}
+		e, ok := c.markedDefaults[tgt]
+		if !ok {
+			var cat catalog.Catalog
+			if c.ctx != nil {
+				cat = c.ctx.Catalog
+			}
+			pe, err := optimizer.ResolveColumnDefault(col.DefaultExpr, cat)
+			if err != nil {
+				return err
+			}
+			e = pe
+			c.markedDefaults[tgt] = e
+		}
+		v, err := evalExprSlot(e, nil, c.ctx)
+		if err != nil {
+			return err
+		}
+		row[tgt] = v.MaterializeArena()
+		if filled == nil {
+			filled = make([]bool, len(row))
+		}
+		filled[tgt] = true
+	}
+	if filled == nil {
+		return nil
+	}
+	return coerceRowForConstraintChecks(c.cols, row, func(i int) bool { return filled[i] }, c.ctx, c.plan.Pos())
 }
 
 // fillDefaults evaluates each omitted column's DEFAULT for one row through

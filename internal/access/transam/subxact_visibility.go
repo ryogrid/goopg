@@ -75,19 +75,6 @@ func (m *SubxactMap) EnablePersistence(dir string) error {
 	return nil
 }
 
-// SetFsyncDisabled mirrors `fsync = off` for the pg_subtrans mirror: parent
-// links are still written through, but SetParent's fsync is skipped. Call
-// after EnablePersistence; a nil SLRU (persistence disabled) is a no-op.
-// Test harnesses only; see ci/design/test-gate-speedups/02.
-func (m *SubxactMap) SetFsyncDisabled(disabled bool) {
-	m.mu.RLock()
-	slru := m.slru
-	m.mu.RUnlock()
-	if slru != nil {
-		slru.fsyncDisabled.Store(disabled)
-	}
-}
-
 // ExtendSubtrans is ExtendSUBTRANS for the attached SLRU (see
 // SubtransSLRU.ExtendForXID); without persistence it does nothing.
 func (m *SubxactMap) ExtendSubtrans(newestXact storage.TransactionID) error {
@@ -357,9 +344,13 @@ func TupleVisibleSubxactPtr(h *storage.HeapTupleHeader, snap *Snapshot, currentX
 	}
 
 	// M0115-0001: FrozenTransactionID fast path (same as TupleVisible).
-	if h.Xmin != storage.FrozenTransactionID {
+	// A frozen tuple (HEAP_XMIN_FROZEN: both hint bits, xmin kept — what
+	// PG's VACUUM FULL / VACUUM FREEZE write) is visible like a
+	// FrozenTransactionID one; only the INVALID bit alone means the
+	// inserter aborted (HeapTupleHeaderXminInvalid). M0149-0029g.
+	if h.Xmin != storage.FrozenTransactionID && !storage.HeapXminIsFrozen(h.Infomask) {
 		// M0115-0002: hint-bit read for xmin.
-		if h.Infomask&storage.HeapXminInvalid != 0 {
+		if storage.HeapXminIsInvalid(h.Infomask) {
 			return false
 		}
 		if h.Infomask&storage.HeapXminCommitted == 0 {

@@ -79,7 +79,7 @@ func buildPGConstraintRowForDomainCheck(d *catalog.Domain, chk catalog.DomainChe
 	return Row{
 		NewIntDatum(int64(chk.OID)),                    // 1  oid
 		NewStringDatum(chk.Name),                       // 2  conname
-		NewIntDatum(int64(catalog.PublicNamespaceOID)), // 3  connamespace
+		NewIntDatum(int64(d.EffectiveTypeNamespace())), // 3  connamespace (the domain's, M0110-0001e2)
 		NewStringDatum("c"),                            // 4  contype
 		NewBoolDatum(false),                            // 5  condeferrable
 		NewBoolDatum(false),                            // 6  condeferred
@@ -697,6 +697,27 @@ func writeForeignKeyConstraintRow(ctx *Context, fk catalog.ForeignKey, conrelid,
 
 // writeDomainCheckConstraintRow journals one domain CHECK as a pg_constraint
 // heap INSERT (XLOG_HEAP_INSERT).
+// buildPGConstraintRowForDomainNotNull is a domain's not-null constraint row
+// (domainAddNotNullConstraint: contype 'n', contypid = the domain, conkey and
+// conbin NULL). M0110-0001e.
+func buildPGConstraintRowForDomainNotNull(d *catalog.Domain) Row {
+	row := buildPGConstraintRowForDomainCheck(d, catalog.DomainCheck{Name: d.NotNullName, OID: d.NotNullOID})
+	row[3] = NewStringDatum("n")
+	row[27] = NullDatum
+	return row
+}
+
+// writeDomainNotNullConstraintRow journals d's not-null constraint row; a
+// no-op when the domain has none. M0110-0001e.
+func writeDomainNotNullConstraintRow(ctx *Context, d *catalog.Domain) error {
+	if d == nil || d.NotNullOID == 0 {
+		return nil
+	}
+	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(),
+		buildPGConstraintRowForDomainNotNull(d))
+	return err
+}
+
 func writeDomainCheckConstraintRow(ctx *Context, d *catalog.Domain, chk catalog.DomainCheck) error {
 	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(),
 		buildPGConstraintRowForDomainCheck(d, chk))

@@ -161,8 +161,10 @@ func TestNumericDivInt64FastZeroNumerator(t *testing.T) {
 	if r.Int != 0 {
 		t.Errorf("zero-numerator result mantissa = %d, want 0", r.Int)
 	}
-	if r.Scale != 4 {
-		t.Errorf("zero-numerator result scale = %d, want max(4,2)=4", r.Scale)
+	// select_div_scale derives rscale from the divisor even for a zero
+	// dividend: PG 18.3 prints 0.0000::numeric / 0.07 at scale 16. P0-E11.
+	if r.Scale != 16 {
+		t.Errorf("zero-numerator result scale = %d, want 16 (PG 18.3)", r.Scale)
 	}
 }
 

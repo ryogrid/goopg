@@ -1,7 +1,6 @@
 package testport
 
 import (
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -11,22 +10,17 @@ import (
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
 
-// TestPort_Recovery038SaveLogicalSlotsWire is the M0149-0083 re-port of
+// TestPort_Recovery038SaveLogicalSlots ports
 // postgres/src/test/recovery/t/038_save_logical_slots_shutdown.pl to the
-// M0149 contract: real publisher and subscriber servers, every upstream
-// assertion, in upstream order, in three pairings. Assertions are counted
-// ("tap 038 <pairing>: a/n") and do not stop the run; a timeout does, as
-// upstream's die does.
-//
-// TestPort_Recovery038SaveLogicalSlots stays the must-pass function until
-// this one passes everywhere and replaces it (the milestone's re-port rules
-// 2 and 3). Set GOOPG_TAP_038=1 to run this one.
-func TestPort_Recovery038SaveLogicalSlotsWire(t *testing.T) {
+// M0149 contract (re-port M0149-0083): real publisher and subscriber
+// servers, every upstream assertion, in upstream order, in three pairings.
+// Assertions are counted ("tap 038 <pairing>: a/n") and do not stop the
+// run; a timeout does, as upstream's die does. It replaced the earlier
+// shortcut of the same name, which created its slot offline through the Go
+// API and compared no positions.
+func TestPort_Recovery038SaveLogicalSlots(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping recovery TAP port in short mode")
-	}
-	if os.Getenv("GOOPG_TAP_038") == "" {
-		t.Skip("M0149-0083 re-port in progress; set GOOPG_TAP_038=1 to run")
 	}
 	repo := repoRoot(t)
 	tapnode.Available(t, repo)

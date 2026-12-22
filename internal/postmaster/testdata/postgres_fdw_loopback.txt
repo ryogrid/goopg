@@ -1,0 +1,150 @@
+# setup
+SET timezone = 'UTC'
+CREATE SCHEMA r
+CREATE TABLE r.t (id int PRIMARY KEY, code varchar(10), txt text, ch char(5), n numeric(10,2), f float8, r4 float4, d date, ts timestamp, tz timestamptz, iv interval, b bool, by bytea, j jsonb, ia int[], ta text[])
+INSERT INTO r.t SELECT g, lpad(g::text, 5, '0'), 't' || g % 10, g % 3, g / 7.0, g / 3.0, g / 3.0, date '2020-01-01' + g, timestamp '2020-01-01' + g * interval '1 hour', timestamptz '2020-01-01 00:00+00' + g * interval '1.5 s', g * interval '1 min', g % 2 = 0, decode(lpad(to_hex(g % 256), 2, '0'), 'hex'), ('{"a": ' || g || '}')::jsonb, array[g, -g], array['0' || g, 'x,y'] FROM generate_series(1, 300) g
+CREATE FOREIGN TABLE t (id int, code varchar(10), txt text, ch char(5), n numeric(10,2), f float8, r4 float4, d date, ts timestamp, tz timestamptz, iv interval, b bool, by bytea, j jsonb, ia int[], ta text[]) SERVER s1 OPTIONS (schema_name 'r', table_name 't')
+CREATE TABLE l (id int, name text)
+INSERT INTO l SELECT g, 'l' || g FROM generate_series(1, 20) g
+# scan
+SELECT * FROM t WHERE id IN (1, 2, 299) ORDER BY id
+  = 1|00001|t1|1    |0.14|0.3333333333333333|0.33333334|2020-01-02|2020-01-01 01:00:00|2020-01-01 00:00:01.5+00|00:01:00|f|\x01|{"a": 1}|{1,-1}|{01,"x,y"}
+  = 2|00002|t2|2    |0.29|0.6666666666666666|0.6666667|2020-01-03|2020-01-01 02:00:00|2020-01-01 00:00:03+00|00:02:00|t|\x02|{"a": 2}|{2,-2}|{02,"x,y"}
+  = 299|00299|t9|2    |42.71|99.66666666666667|99.666664|2020-10-26|2020-01-13 11:00:00|2020-01-01 00:07:28.5+00|04:59:00|f|\x2b|{"a": 299}|{299,-299}|{0299,"x,y"}
+SELECT count(*), sum(id), min(code), max(d) FROM t
+  = 300|45150|00001|2020-10-27
+SELECT id FROM t WHERE code = '00012'
+  = 12
+SELECT id FROM t WHERE code = '12'
+SELECT id FROM t WHERE ch = '2' AND id < 9 ORDER BY id
+  = 2
+  = 5
+  = 8
+SELECT id FROM t WHERE d = '2020-01-06' OR tz > '2020-01-01 00:07:29+00' ORDER BY id
+  = 5
+  = 300
+SELECT id, code FROM t WHERE txt LIKE 't1%' AND id < 40 ORDER BY code DESC LIMIT 3
+  = 31|00031
+  = 21|00021
+  = 11|00011
+SELECT count(*) FROM t WHERE txt NOT LIKE 't1%' AND txt ILIKE 'T%' AND txt NOT ILIKE 'T2' AND txt ~ '^t' AND txt !~ '3$'
+  = 210
+SELECT id FROM t WHERE upper(txt) = 'T7' AND length(code) = 5 AND id > 280 ORDER BY id
+  = 287
+  = 297
+SELECT id FROM t WHERE txt = $1 AND code > $2 ORDER BY id LIMIT 2 | t3 | 00100
+  = 103
+  = 113
+SELECT id FROM t WHERE code = $1 | 00012
+  = 12
+# joins with local tables, with parameters and rescans
+SELECT l.name, t.code FROM l JOIN t ON t.id = l.id WHERE l.id < 4 ORDER BY 1
+  = l1|00001
+  = l2|00002
+  = l3|00003
+SELECT l.id, (SELECT t.code FROM t WHERE t.id = l.id) FROM l WHERE l.id > 17 ORDER BY 1
+  = 18|00018
+  = 19|00019
+  = 20|00020
+SELECT l.id, (SELECT count(*) FROM t WHERE t.code < lpad(l.id::text, 5, '0')) FROM l WHERE l.id > 17 ORDER BY 1
+  = 18|17
+  = 19|18
+  = 20|19
+SELECT count(*) FROM l, t WHERE l.id > t.id
+  = 190
+SELECT a.id, b.code FROM t a JOIN t b ON a.id = b.id + 1 WHERE a.id < 4 ORDER BY 1
+  = 2|00001
+  = 3|00002
+SELECT l.id FROM l WHERE EXISTS (SELECT 1 FROM t WHERE t.txt = 't' || l.id) ORDER BY 1
+  = 1
+  = 2
+  = 3
+  = 4
+  = 5
+  = 6
+  = 7
+  = 8
+  = 9
+# modification
+INSERT INTO t (id, code, txt) VALUES (1001, '02001', '1e3'), (1002, 'true', '2020-01-02') RETURNING id, code, txt
+  = 1001|02001|1e3
+  = 1002|true|2020-01-02
+INSERT INTO t (id, code) VALUES ($1, $2) RETURNING * | 1003 | 007
+  = 1003|007|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+INSERT INTO t (id, code) SELECT id + 2000, '0' || id FROM l
+SELECT count(*), min(code), max(code) FROM t WHERE id > 2000
+  = 20|01|09
+INSERT INTO t (id, code) VALUES (1, 'x')
+  ERROR 23505 duplicate key value violates unique constraint "t_pkey"
+      DETAIL Key (id)=(1) already exists.
+      CONTEXT remote SQL command: INSERT INTO r.t(id, code, txt, ch, n, f, r4, d, ts, tz, iv, b, by, j, ia, ta) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+INSERT INTO t (id, code) VALUES (1, 'x') ON CONFLICT DO NOTHING
+INSERT INTO t (id, code) VALUES (5000, 'far too long')
+  ERROR 22001 value too long for type character varying(10)
+UPDATE t SET code = '03001' WHERE id = 1001
+UPDATE t SET code = $1, d = $2, n = $3 WHERE code = $4 RETURNING id, code, d, n | 0099 | 2021-02-03 | 01.50 | 03001
+  = 1001|0099|2021-02-03|1.50
+UPDATE t SET txt = l.name FROM l WHERE t.id = l.id AND l.id < 3 RETURNING t.id, t.txt, l.name
+  = 1|l1|l1
+  = 2|l2|l2
+UPDATE t SET ia = array[7], ta = array['007', NULL], by = '\x00ff', j = '{"b": 1}', b = NULL, iv = '1 day' WHERE id = 1 RETURNING ia, ta, by, j, b, iv
+  = {7}|{007,NULL}|\x00ff|{"b": 1}|NULL|1 day
+UPDATE t SET code = code || 'x' WHERE id < 3 AND random() < 2 RETURNING code
+  = 00002x
+  = 00001x
+DELETE FROM t WHERE id > 2000
+DELETE FROM t USING l WHERE t.id = l.id AND l.id = 3 RETURNING t.id, l.name
+  = 3|l3
+DELETE FROM t WHERE code = '00004' RETURNING id
+  = 4
+SELECT id, code, txt FROM r.t WHERE id < 6 OR id > 300 ORDER BY id
+  = 1|00001x|l1
+  = 2|00002x|l2
+  = 5|00005|t5
+  = 1001|0099|1e3
+  = 1002|true|2020-01-02
+  = 1003|007|NULL
+# transactions
+BEGIN
+INSERT INTO t (id, code) VALUES (3000, 'a')
+SAVEPOINT s
+INSERT INTO t (id, code) VALUES (3001, 'b')
+ROLLBACK TO s
+INSERT INTO t (id, code) VALUES (3002, 'c')
+COMMIT
+SELECT id FROM t WHERE id >= 3000 ORDER BY id
+  = 3000
+  = 3002
+BEGIN
+DELETE FROM t
+SELECT count(*) FROM t
+  = 0
+ROLLBACK
+SELECT count(*) FROM t
+  = 303
+BEGIN
+DECLARE c CURSOR FOR SELECT id FROM t WHERE id < 200 ORDER BY id
+FETCH 2 FROM c
+  = 1
+  = 2
+FETCH 2 FROM c
+  = 5
+  = 6
+COMMIT
+# batches and remote estimates
+ALTER FOREIGN TABLE t OPTIONS (ADD batch_size '7', ADD use_remote_estimate 'true')
+INSERT INTO t (id, code, ta) SELECT g, '0' || g, array['0' || g] FROM generate_series(4000, 4019) g
+SELECT id, code, ta FROM r.t WHERE id >= 4018 ORDER BY id
+  = 4018|04018|{04018}
+  = 4019|04019|{04019}
+SELECT l.id, t.code FROM l JOIN t ON t.id = l.id WHERE t.txt ~~ any (array['t5', 't6']) ORDER BY 1
+  = 5|00005
+  = 6|00006
+  = 15|00015
+  = 16|00016
+SELECT count(*) FROM r.t WHERE txt ~~ any ('{t5,t6}') OR txt OPERATOR(pg_catalog.~~) 't7'
+  = 90
+DELETE FROM t WHERE id >= 4000 AND code LIKE '0%'
+TRUNCATE t
+SELECT count(*) FROM r.t
+  = 0

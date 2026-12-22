@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"slices"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -649,8 +650,7 @@ func TestPublicationDDLForms(t *testing.T) {
 // publisher side (subscriptioncmds.c): the slot is created on the publisher
 // only with connect and create_slot (both default true), a failure leaves no
 // subscription behind; DROP SUBSCRIPTION drops the slot after removing the
-// subscription and restores it when the publisher side fails (PG's DROP
-// rolls back); IF EXISTS on a missing subscription is a NOTICE.
+// subscription, and a failure there rolls the DROP back; IF EXISTS on a missing subscription is a NOTICE.
 func TestSubscriptionPublisherSlotHooks(t *testing.T) {
 	ctx, _, cleanup := newStorageFixture(t)
 	defer cleanup()
@@ -666,12 +666,13 @@ func TestSubscriptionPublisherSlotHooks(t *testing.T) {
 		failoverOf[slot] = failover
 		return nil
 	}
-	ctx.DropSubscriptionSlot = func(sub uint32, conninfo, slot string) error {
+	var syncRels []uint32
+	ctx.DropSubscriptionSlot = func(sub uint32, conninfo, slot string, rels []uint32) ([]string, error) {
 		if failDrop != nil {
-			return failDrop
+			return nil, failDrop
 		}
-		dropped = append(dropped, slot)
-		return nil
+		dropped, syncRels = append(dropped, slot), rels
+		return []string{slot}, nil
 	}
 	const conn = "host=127.0.0.1 port=1 dbname=postgres"
 	mustDDL := func(q string) {
@@ -699,12 +700,43 @@ func TestSubscriptionPublisherSlotHooks(t *testing.T) {
 	if err := runDDL(t, ctx, "CREATE SUBSCRIPTION s4 CONNECTION '"+conn+"' PUBLICATION p"); err == nil || exists("s4") {
 		t.Errorf("failed slot creation: err=%v, subscription exists=%v; want an error and no subscription", err, exists("s4"))
 	}
-	failDrop = &ExecError{Code: "08006", Message: `could not drop replication slot "s1" on publisher: down`}
-	if err := runDDL(t, ctx, "DROP SUBSCRIPTION s1"); err == nil || !exists("s1") {
-		t.Errorf("failed slot drop: err=%v, subscription exists=%v; want an error and the subscription kept", err, exists("s1"))
+	// Only the tables not synchronized yet can have a table sync slot left.
+	s1 := ctx.PubSub.SubscriptionOID("s1")
+	for rel, state := range map[uint32]string{20001: "i", 20002: "d", 20003: "s"} {
+		if _, err := ctx.PubSub.AddSubscriptionRel(s1, rel); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ctx.PubSub.AdvanceSubscriptionRel(s1, rel, state, 0); err != nil {
+			t.Fatal(err)
+		}
 	}
+	// A failed DROP is rolled back as any statement is. The launcher is woken
+	// when both the subscription and its table states are back, never in
+	// between: a worker that finds no table states skips every change.
+	// M0149-0117.
+	failDrop = &ExecError{Code: "08006", Message: `could not drop replication slot "s1" on publisher: down`}
+	sess, base := NewAutocommitUndoSession(), ctx.PubSub
+	ctx.Session = sess
+	wokenWith := []int{}
+	ctx.OnSubscriptionChange = func() {
+		if _, ok := base.LookupSubscription("s1"); ok {
+			wokenWith = append(wokenWith, len(base.SubscriptionRels(s1)))
+		}
+	}
+	if err := runDDL(t, ctx, "DROP SUBSCRIPTION s1"); err == nil {
+		t.Error("failed slot drop: no error")
+	}
+	sess.RunSavepointUndosToDepth(0)
+	if !exists("s1") || fmt.Sprint(wokenWith) != "[3]" {
+		t.Errorf("after a failed DROP: subscription exists=%v, launcher woken with %v table states; want true and [3]", exists("s1"), wokenWith)
+	}
+	ctx.Session, ctx.OnSubscriptionChange = nil, nil
 	failDrop = nil
 	mustDDL("DROP SUBSCRIPTION s1")
+	slices.Sort(syncRels)
+	if fmt.Sprint(syncRels) != "[20001 20002]" {
+		t.Errorf("DROP passed unsynchronized tables %v, want [20001 20002]", syncRels)
+	}
 	if exists("s1") || fmt.Sprint(dropped) != "[s1]" {
 		t.Errorf("after DROP: exists=%v dropped=%v, want gone and [s1]", exists("s1"), dropped)
 	}

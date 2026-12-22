@@ -24,11 +24,6 @@
 //     the publisher; we drive only the framed exchange. The
 //     LogicalReceiver wiring that opens a per-subscription tablesync
 //     connection lives in a follow-up loop.
-//   - LSN handoff. The simple-COPY path doesn't surface the
-//     publisher slot's snapshot LSN, so we advance to 's' with
-//     LSN=0. The apply-worker integration that drives 's → r' on
-//     a streaming commit boundary is a separate slice (also
-//     deferred — see fix_plan.md).
 //   - Multi-row CopyData frames + cross-frame row boundaries. v0
 //     goopg's runCopyTo emits exactly one COPY-TEXT line per
 //     CopyData frame, terminated by '\n'. We accept that shape
@@ -87,9 +82,13 @@ type TableSyncConfig struct {
 	// remote table (relkind 'r'), copied with FROM ONLY. M0149-0059a.
 	Quals    []string
 	Ordinary bool
-	// CaptureSyncLSN copies inside a REPEATABLE READ transaction and
-	// records its pg_current_wal_lsn() as the SYNCDONE LSN (M0149-0061b).
-	CaptureSyncLSN bool
+	// SyncSlot names the replication slot the copy is made with
+	// (ReplicationSlotNameForTablesync). The slot is created inside the
+	// copy's REPEATABLE READ transaction with SNAPSHOT 'use', so its
+	// consistent point, recorded as the SYNCDONE LSN, matches what the copy
+	// sees; it is dropped when the sync ends. Empty copies without a slot
+	// and records no LSN. M0149-0069a2.
+	SyncSlot string
 	// Binary is copy_table's binary format (the subscription's binary
 	// option): COPY ... TO STDOUT WITH (FORMAT binary), the stream pushed
 	// through the writer's PushBinaryData.
@@ -150,6 +149,20 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 		!errors.Is(err, catalog.ErrSubscriptionRelExists) {
 		return 0, fmt.Errorf("tablesync: seed subscription_rel: %w", err)
 	}
+	advanceToCopy := func() error {
+		prev, _ := cfg.PubSub.LookupSubscriptionRel(cfg.SubOID, cfg.RelOID)
+		if _, err := cfg.PubSub.AdvanceSubscriptionRel(cfg.SubOID, cfg.RelOID,
+			catalog.SubRelStateDataCopy, 0); err != nil {
+			return fmt.Errorf("tablesync: advance to d: %w", err)
+		}
+		if prev != nil && prev.State != catalog.SubRelStateDataCopy {
+			logger.Info("logical tablesync: state change",
+				"event", xlog.EventTablesyncStateChange,
+				"sub", cfg.SubName, "rel_oid", cfg.RelOID,
+				"from", prev.State, "to", catalog.SubRelStateDataCopy)
+		}
+		return nil
+	}
 
 	logger.Info("logical tablesync: started",
 		"event", xlog.EventTablesyncStarted,
@@ -161,26 +174,31 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 	// quotes for the schema and table parts so a name with a dot
 	// inside still parses; the upstream tablesync uses the same
 	// dotted form.
-	// The sync LSN (M0149-0061b): PG's tablesync worker copies inside the
-	// snapshot of its own replication slot and records the slot's
-	// consistent point as the SYNCDONE statelsn, so the apply worker skips
-	// exactly the changes the copy holds. goopg copies in a REPEATABLE READ
-	// transaction whose first statement reads pg_current_wal_lsn(): the
-	// snapshot and the LSN are taken by the same statement.
+	// The sync LSN: PG's tablesync worker copies inside the snapshot of its
+	// own replication slot and records the slot's consistent point, so the
+	// apply worker skips exactly the changes the copy holds
+	// (LogicalRepSyncTableStart). No LSN the publisher could be asked for
+	// instead is exact: a commit becomes visible after its record is
+	// inserted and possibly before it is written. M0149-0069a2.
 	var syncLSN uint64
-	if cfg.CaptureSyncLSN {
-		if _, err := queryRowsOn(cfg.Reader, cfg.Writer, "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ"); err != nil {
-			return 0, fmt.Errorf("tablesync: begin: %w", err)
-		}
-		rows, err := queryRowsOn(cfg.Reader, cfg.Writer, "SELECT pg_catalog.pg_current_wal_lsn()")
-		if err != nil {
-			return 0, fmt.Errorf("tablesync: read sync LSN: %w", err)
-		}
-		if len(rows) == 1 && len(rows[0]) == 1 && rows[0][0] != nil {
-			syncLSN, err = parseLSN(string(rows[0][0]))
-			if err != nil {
-				return 0, fmt.Errorf("tablesync: parse sync LSN %q: %w", rows[0][0], err)
+	if cfg.SyncSlot != "" {
+		// State d left by an earlier attempt: its slot may still exist.
+		if sr, ok := cfg.PubSub.LookupSubscriptionRel(cfg.SubOID, cfg.RelOID); ok && sr.State == catalog.SubRelStateDataCopy {
+			if _, err := dropSlotAtPubNode(cfg.Reader, cfg.Writer, cfg.SyncSlot, true); err != nil {
+				return 0, err
 			}
+		}
+		// State d comes before the slot, so whoever cleans up knows there
+		// may be one.
+		if err := advanceToCopy(); err != nil {
+			return 0, err
+		}
+		if _, err := queryRowsOn(cfg.Reader, cfg.Writer, "BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ"); err != nil {
+			return 0, fmt.Errorf("table copy could not start transaction on publisher: %w", err)
+		}
+		var err error
+		if syncLSN, err = createSyncSlot(cfg.Reader, cfg.Writer, cfg.SyncSlot); err != nil {
+			return 0, err
 		}
 	}
 	sql := fmt.Sprintf("COPY %s TO STDOUT", cfg.Relname)
@@ -239,16 +257,8 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 	// Move i → d now that the publisher has agreed to stream.
 	// This transition is allowed and a no-op if we're already at d
 	// (the validity map has d → d).
-	prev, _ := cfg.PubSub.LookupSubscriptionRel(cfg.SubOID, cfg.RelOID)
-	if _, err := cfg.PubSub.AdvanceSubscriptionRel(cfg.SubOID, cfg.RelOID,
-		catalog.SubRelStateDataCopy, 0); err != nil {
-		return 0, fmt.Errorf("tablesync: advance to d: %w", err)
-	}
-	if prev != nil && prev.State != catalog.SubRelStateDataCopy {
-		logger.Info("logical tablesync: state change",
-			"event", xlog.EventTablesyncStateChange,
-			"sub", cfg.SubName, "rel_oid", cfg.RelOID,
-			"from", prev.State, "to", catalog.SubRelStateDataCopy)
+	if err := advanceToCopy(); err != nil {
+		return 0, err
 	}
 
 	// Phase 2: stream rows until CopyDone. Each CopyData payload
@@ -294,7 +304,7 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 			if err := drainCopyTrailer(cfg.Reader); err != nil {
 				return cfg.From.RowsInserted(), fmt.Errorf("tablesync: drain trailer: %w", err)
 			}
-			if cfg.CaptureSyncLSN {
+			if cfg.SyncSlot != "" {
 				if _, err := queryRowsOn(cfg.Reader, cfg.Writer, "COMMIT"); err != nil {
 					return cfg.From.RowsInserted(), fmt.Errorf("tablesync: end copy transaction: %w", err)
 				}
@@ -318,6 +328,14 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 				"event", xlog.EventTablesyncCompleted,
 				"sub", cfg.SubName, "rel_oid", cfg.RelOID,
 				"rel", cfg.Relname, "rows", rows)
+			// The slot goes after the state change is stored
+			// (process_syncing_tables_for_sync). The table is synchronized
+			// whether or not this works.
+			if cfg.SyncSlot != "" {
+				if _, err := dropSlotAtPubNode(cfg.Reader, cfg.Writer, cfg.SyncSlot, false); err != nil {
+					logger.Error(err.Error(), "subscription", cfg.SubName, "relation", cfg.Relname)
+				}
+			}
 			return rows, nil
 		case libpq.MsgErrorResponse:
 			return cfg.From.RowsInserted(),
@@ -329,6 +347,39 @@ func RunTableSync(cfg TableSyncConfig) (int64, error) {
 				fmt.Errorf("tablesync: unexpected frame %q during COPY stream", f.Type)
 		}
 	}
+}
+
+// createSyncSlot creates the table sync's slot in the open transaction of the
+// connection, which takes over the slot's snapshot, and returns the slot's
+// consistent point (walrcv_create_slot with CRS_USE_SNAPSHOT).
+func createSyncSlot(rd *libpq.FrameReader, wr *libpq.FrameWriter, slot string) (uint64, error) {
+	rows, err := queryRowsOn(rd, wr, "CREATE_REPLICATION_SLOT "+quoteSlotIdent(slot)+" LOGICAL pgoutput (SNAPSHOT 'use')")
+	if err != nil {
+		return 0, fmt.Errorf("could not create replication slot \"%s\": %w", slot, err)
+	}
+	if len(rows) != 1 || len(rows[0]) < 2 || rows[0][1] == nil {
+		return 0, fmt.Errorf("could not create replication slot \"%s\": unexpected reply", slot)
+	}
+	lsn, err := parseLSN(string(rows[0][1]))
+	if err != nil {
+		return 0, fmt.Errorf("could not create replication slot \"%s\": %w", slot, err)
+	}
+	return lsn, nil
+}
+
+// dropSlotAtPubNode is ReplicationSlotDropAtPubNode on an open connection.
+// With missingOK a slot that does not exist is no error. dropped is false
+// for it.
+func dropSlotAtPubNode(rd *libpq.FrameReader, wr *libpq.FrameWriter, slot string, missingOK bool) (dropped bool, err error) {
+	_, err = queryRowsOn(rd, wr, "DROP_REPLICATION_SLOT "+quoteSlotIdent(slot)+" WAIT")
+	var rce *RemoteCommandError
+	if missingOK && errors.As(err, &rce) && rce.SQLState == string(errcodes.UndefinedObject) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("could not drop replication slot \"%s\" on publisher: %w", slot, err)
+	}
+	return true, nil
 }
 
 // pushCopyDataLines splits one CopyData payload on '\n' and forwards

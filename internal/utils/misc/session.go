@@ -34,7 +34,11 @@ type SessionRegistry struct {
 	// 0134-0075-guc-reset-session-start-value.
 	startup map[string]string
 	custom  map[string]*Variable
-	inTx    bool
+	// modules are the libraries the session has loaded, reserved the prefixes
+	// they have reserved (reserved_class_prefix). See modules.go.
+	modules  []string
+	reserved []string
+	inTx     bool
 
 	// xactOpen marks an autocommit transaction in progress — a simple-query
 	// message or an extended-protocol Execute that runs outside an explicit
@@ -47,6 +51,11 @@ type SessionRegistry struct {
 	// (exec_simple_query's use_implicit_block). SET LOCAL there is no
 	// out-of-block use and draws no warning.
 	implicitBlock bool
+	// pipelining is xact.c XACT_FLAGS_PIPELINING: an extended-protocol
+	// Execute has completed and no Sync has followed yet, so the next
+	// statement runs in the pipeline's implicit transaction block.
+	// M0095-0004i5a.
+	pipelining bool
 
 	// txPrior is the undo journal for plain SET while inTx: for each
 	// session-layer key mutated since BeginTransaction, the value that key
@@ -56,6 +65,9 @@ type SessionRegistry struct {
 	// GucStack / AtEOXact_GUC(isCommit=false) at goopg's flat, non-nested
 	// fidelity. Design 0134-0001-p6-guc-transaction-rollback.
 	txPrior map[string]*string
+
+	// subxacts are the open subtransactions, outermost first.
+	subxacts []gucSubxact
 
 	// saveLevels are the GUC nest levels open for routines with SET clauses
 	// (PushSaveLevel / PopSaveLevel), innermost last.
@@ -76,7 +88,7 @@ type SessionRegistry struct {
 
 // NewSessionRegistry constructs a fresh SessionRegistry over global.
 func NewSessionRegistry(global *Registry) *SessionRegistry {
-	return &SessionRegistry{
+	s := &SessionRegistry{
 		global:  global,
 		id:      sessionIDCounter.Add(1),
 		session: map[string]string{},
@@ -85,6 +97,13 @@ func NewSessionRegistry(global *Registry) *SessionRegistry {
 		custom:  map[string]*Variable{},
 		txPrior: map[string]*string{},
 	}
+	if global != nil {
+		// The server has reported the warnings of these.
+		for _, m := range global.sharedModules {
+			s.LoadModule(m)
+		}
+	}
+	return s
 }
 
 // UniqueID returns this session's stable, process-unique identity. It is fixed
@@ -170,8 +189,7 @@ func (s *SessionRegistry) lookupVariableLower(lname string) (*Variable, bool) {
 	if v, ok := s.global.getLower(lname); ok {
 		return v, true
 	}
-	v, ok := s.custom[lname]
-	return v, ok
+	return s.lookupCustom(lname)
 }
 
 // GetDisplay is like Get but returns the client-visible display form (e.g.
@@ -193,7 +211,7 @@ func (s *SessionRegistry) GetDisplay(name string) (*Variable, string, bool) {
 // ALL / pg_settings-style counterpart to GetDisplay. FlagNoShowAll variables
 // are left out, as ShowAllGUCConfig skips GUC_NO_SHOW_ALL.
 func (s *SessionRegistry) AllDisplay() []ReportableValue {
-	all := s.global.All()
+	all := s.allVariables()
 	out := make([]ReportableValue, 0, len(all))
 	for _, v := range all {
 		if v.Flags&FlagNoShowAll != 0 {
@@ -228,6 +246,7 @@ func (s *SessionRegistry) Set(name, value string, isLocal bool) error {
 		s.custom[strings.ToLower(name)] = v
 	}
 	key := strings.ToLower(name)
+	s.journalSubxact(key)
 	if isLocal {
 		// Outside any transaction block PostgreSQL still applies a local
 		// value; it lasts until the surrounding (autocommit) transaction
@@ -260,17 +279,10 @@ func (s *SessionRegistry) Set(name, value string, isLocal bool) error {
 func (s *SessionRegistry) prepareSet(name, value string) (v *Variable, placeholder bool, canon string, err error) {
 	v, ok := s.lookupVariable(name)
 	if !ok {
-		if !IsCustomGUCName(name) {
-			return nil, false, "", fmt.Errorf("unrecognized configuration parameter %q", name)
+		if err := customNameError(name, s.reserved); err != nil {
+			return nil, false, "", err
 		}
-		v = NewVariable(Variable{
-			Name:    name,
-			Type:    TypeString,
-			BootVal: "",
-			Context: ContextUserset,
-			Scope:   ScopeSession | ScopeTransaction,
-			Flags:   FlagCustom | FlagDisallowInFile | FlagNotInSample,
-		})
+		v = newPlaceholder(name)
 		placeholder = true
 	}
 	if v.Context < ContextSuset {
@@ -314,17 +326,10 @@ func (s *SessionRegistry) CheckSet(name, value string) error {
 func (s *SessionRegistry) SetStartup(name, value string) error {
 	v, ok := s.lookupVariable(name)
 	if !ok {
-		if !IsCustomGUCName(name) {
-			return fmt.Errorf("unrecognized configuration parameter %q", name)
+		if err := customNameError(name, s.reserved); err != nil {
+			return err
 		}
-		v = NewVariable(Variable{
-			Name:    name,
-			Type:    TypeString,
-			BootVal: "",
-			Context: ContextUserset,
-			Scope:   ScopeSession | ScopeTransaction,
-			Flags:   FlagCustom | FlagDisallowInFile | FlagNotInSample,
-		})
+		v = newPlaceholder(name)
 		s.custom[strings.ToLower(name)] = v
 	}
 	if v.Context < ContextSuset {
@@ -373,6 +378,7 @@ func (s *SessionRegistry) SetInternal(name, value string) error {
 		return err
 	}
 	key := strings.ToLower(name)
+	s.journalSubxact(key)
 	s.session[key] = canon
 	delete(s.local, key)
 	s.markOverridden(key)
@@ -396,7 +402,12 @@ func (s *SessionRegistry) Reset(name string) error {
 func (s *SessionRegistry) reset(name string, checkPrivilege bool) error {
 	v, ok := s.lookupVariable(name)
 	if !ok {
-		return fmt.Errorf("unrecognized configuration parameter %q", name)
+		// find_option creates the placeholder here too.
+		if err := customNameError(name, s.reserved); err != nil {
+			return err
+		}
+		v = newPlaceholder(name)
+		s.custom[strings.ToLower(name)] = v
 	}
 	if checkPrivilege {
 		if perr := s.checkSetPrivilege(v); perr != nil {
@@ -404,6 +415,7 @@ func (s *SessionRegistry) reset(name string, checkPrivilege bool) error {
 		}
 	}
 	key := strings.ToLower(name)
+	s.journalSubxact(key)
 	s.snapshotPrior(key)
 	delete(s.local, key)
 	s.markOverridden(key)
@@ -455,15 +467,13 @@ func (s *SessionRegistry) lookupVariable(name string) (*Variable, bool) {
 	if v, ok := s.global.Get(name); ok {
 		return v, true
 	}
-	v, ok := s.custom[strings.ToLower(name)]
-	return v, ok
+	return s.lookupCustom(strings.ToLower(name))
 }
 
 // IsCustomGUCName reports whether name has the syntactic shape PostgreSQL
 // accepts for a custom/extension GUC (two or more dot-separated simple
-// identifiers, e.g. "plpgsql.check_asserts") — mirrors guc.c's
-// valid_custom_variable_name (minus the loaded-extension reserved-prefix
-// check, which goopg does not track). Used both by SET on an unregistered
+// identifiers, e.g. "plpgsql.check_asserts") — guc.c's
+// valid_custom_variable_name. Used both by SET on an unregistered
 // name and by GRANT/REVOKE ... ON PARAMETER's name validation
 // (check_GUC_name_for_parameter_acl).
 func IsCustomGUCName(name string) bool {
@@ -484,8 +494,8 @@ func isCustomGUCName(name string) bool {
 			switch {
 			case ch >= 'a' && ch <= 'z':
 			case ch >= 'A' && ch <= 'Z':
-			case ch == '_':
-			case i > 0 && ch >= '0' && ch <= '9':
+			case ch == '_', ch >= 0x80:
+			case i > 0 && (ch >= '0' && ch <= '9' || ch == '$'):
 			default:
 				return false
 			}
@@ -555,7 +565,16 @@ func (s *SessionRegistry) EndImplicitTransaction(committed bool) {
 // i.e. whether IsTransactionBlock() would hold. SET LOCAL outside one draws
 // WarnNoTransactionBlock's 25P01 warning.
 func (s *SessionRegistry) InTransactionBlock() bool {
-	return s != nil && (s.inTx || s.implicitBlock)
+	return s != nil && (s.inTx || s.implicitBlock || s.pipelining)
+}
+
+// SetPipelining sets or clears the pipeline flag (see pipelining): set when an
+// extended-protocol Execute of a non-transaction-control statement completes,
+// cleared at Sync. M0095-0004i5a.
+func (s *SessionRegistry) SetPipelining(on bool) {
+	if s != nil {
+		s.pipelining = on
+	}
 }
 
 // EndTransaction discards the local layer and, on an aborted transaction
@@ -579,6 +598,7 @@ func (s *SessionRegistry) EndTransaction(committed bool) {
 // endXact is AtEOXact_GUC: drop the local layer and, on abort, restore the
 // journalled session values.
 func (s *SessionRegistry) endXact(committed bool) {
+	s.subxacts = nil
 	for name := range s.local {
 		v, _ := s.global.Get(name)
 		delete(s.local, name)
@@ -670,7 +690,7 @@ func (s *SessionRegistry) ExplainVariables() []ReportableValue {
 
 // All returns every variable plus its effective value, for SHOW ALL.
 func (s *SessionRegistry) All() []ReportableValue {
-	all := s.global.All()
+	all := s.allVariables()
 	out := make([]ReportableValue, 0, len(all))
 	for _, v := range all {
 		_, eff, _ := s.Get(v.Name)

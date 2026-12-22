@@ -125,16 +125,19 @@ func TestAlterForeignDataWrapperHandlerValidatorSetAndClear(t *testing.T) {
 	if err := runDDL(t, ctx, `CREATE FOREIGN DATA WRAPPER fdw_alt`); err != nil {
 		t.Fatalf("CREATE FOREIGN DATA WRAPPER: %v", err)
 	}
-	fdw, _ := im.LookupForeignDataWrapper("fdw_alt")
-	if fdw.HandlerOID != 0 {
-		t.Fatalf("initial HandlerOID = %d, want 0", fdw.HandlerOID)
+	handler := func() int64 {
+		fdw, _ := im.LookupForeignDataWrapper("fdw_alt")
+		return int64(fdw.HandlerOID)
+	}
+	if handler() != 0 {
+		t.Fatalf("initial HandlerOID = %d, want 0", handler())
 	}
 
 	if err := runDDL(t, ctx, `ALTER FOREIGN DATA WRAPPER fdw_alt HANDLER alt_fdw_handler`); err != nil {
 		t.Fatalf("ALTER ... HANDLER: %v", err)
 	}
-	if int64(fdw.HandlerOID) != handlerOID {
-		t.Fatalf("after ALTER HANDLER, HandlerOID = %d, want %d", fdw.HandlerOID, handlerOID)
+	if handler() != handlerOID {
+		t.Fatalf("after ALTER HANDLER, HandlerOID = %d, want %d", handler(), handlerOID)
 	}
 
 	// An OPTIONS-only ALTER (no HANDLER/VALIDATOR clause) must not disturb the
@@ -142,14 +145,14 @@ func TestAlterForeignDataWrapperHandlerValidatorSetAndClear(t *testing.T) {
 	if err := runDDL(t, ctx, `ALTER FOREIGN DATA WRAPPER fdw_alt OPTIONS (ADD debug 'true')`); err != nil {
 		t.Fatalf("ALTER ... OPTIONS: %v", err)
 	}
-	if int64(fdw.HandlerOID) != handlerOID {
-		t.Fatalf("after unrelated OPTIONS ALTER, HandlerOID = %d, want unchanged %d", fdw.HandlerOID, handlerOID)
+	if handler() != handlerOID {
+		t.Fatalf("after unrelated OPTIONS ALTER, HandlerOID = %d, want unchanged %d", handler(), handlerOID)
 	}
 
 	if err := runDDL(t, ctx, `ALTER FOREIGN DATA WRAPPER fdw_alt NO HANDLER`); err != nil {
 		t.Fatalf("ALTER ... NO HANDLER: %v", err)
 	}
-	if fdw.HandlerOID != 0 {
-		t.Fatalf("after ALTER NO HANDLER, HandlerOID = %d, want 0", fdw.HandlerOID)
+	if handler() != 0 {
+		t.Fatalf("after ALTER NO HANDLER, HandlerOID = %d, want 0", handler())
 	}
 }

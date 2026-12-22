@@ -112,12 +112,25 @@ func TestPGWaldumpParsesEmittedWAL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// XLOG_FPW_CHANGE carries its bool as main data (27 bytes, like PG's
+	// UpdateFullPageWrites). M0149-0029d: a bare-byte 25-byte record broke
+	// pg_waldump and goopg's own standby replay.
+	fpwOff, err := EncodeXLogFPWChangePG(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fpwOn, err := EncodeXLogFPWChangePG(true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	records := [][]byte{
 		EncodeCheckpoint(),
 		EncodeHeapInsert(rel, 0, 1, tupBytes),
 		EncodeHeapDelete(rel, 0, 1, storage.TransactionID(42), nil),
 		updPayload,
 		relmapPayload,
+		fpwOff,
+		fpwOn,
 		EncodeXactCommit(storage.TransactionID(42)),
 		pagePayload,
 	}

@@ -89,6 +89,9 @@ type derivedPullupCandidate struct {
 	// cte is set when the item was a reference to an inlinable CTE,
 	// presented as its body (M0146-0007e, ctepullup.go).
 	cte *plannedCTE
+	// view is set when the item was a reference to a view over foreign
+	// tables, presented as its body (foreignViewAsDerivedItem).
+	view *catalog.Table
 	// parent is the pulled body whose FROM list held this item (nil for an
 	// item of the statement's own FROM list), and depth its nesting level.
 	// pull_up_simple_subquery flattens the subquery's own simple subqueries
@@ -457,6 +460,9 @@ func pullupSafeTargetCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 		fc.Star || fc.Distinct || len(fc.OrderBy) > 0 {
 		return false
 	}
+	if fc.Operator != nil {
+		return !userOperatorVolatile(fc, cat)
+	}
 	if isAggregateFuncName(fc) || isUserAggregateFunc(fc, cat) {
 		return false
 	}
@@ -554,6 +560,10 @@ func expandDerivedPullups(s *parser.SelectStmt, mode derivedPullupMode, cat cata
 			if conv, e, ok := cteAsDerivedItem(it, cat); ok {
 				src, cteEntry = conv, e
 			}
+			var view *catalog.Table
+			if conv, v, ok := foreignViewAsDerivedItem(it, cat); ok {
+				src, view = conv, v
+			}
 			lateral := depth == 0 && src.Base.Lateral && cteEntry == nil
 			probe := src
 			if lateral {
@@ -578,7 +588,7 @@ func expandDerivedPullups(s *parser.SelectStmt, mode derivedPullupMode, cat cata
 				continue
 			}
 			c := &derivedPullupCandidate{alias: src.Base.Alias, columns: src.Base.Columns, lateral: lateral, body: body,
-				itemLo: len(out), cte: cteEntry, parent: parent, depth: depth}
+				itemLo: len(out), cte: cteEntry, view: view, parent: parent, depth: depth}
 			cands = append(cands, c)
 			expand(body.FromExprs, c, depth+1)
 			c.itemHi = len(out)
@@ -635,6 +645,8 @@ func splitInnerJoinChainForPullup(it parser.FromExpr, cat catalog.Catalog) ([]pa
 		// inline_cte makes of it (cteAsDerivedItem); the pieces loop below
 		// converts it the same way.
 		if conv, _, ok := cteAsDerivedItem(item, cat); ok {
+			item = conv
+		} else if conv, _, ok := foreignViewAsDerivedItem(item, cat); ok {
 			item = conv
 		}
 		if _, ok := simpleDerivedPullupBody(item, cat); ok {

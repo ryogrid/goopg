@@ -44,12 +44,13 @@ func TestTypeDomainSequenceDDL(t *testing.T) {
 		"CREATE SEQUENCE s NO MINVALUE NO MAXVALUE NO CYCLE OWNED BY NONE",
 		"CREATE UNLOGGED SEQUENCE s", "CREATE SEQUENCE s INCREMENT -1 START -5",
 		"DO $$ BEGIN END $$",
+		// gram.y dostmt_opt_list: LANGUAGE before or after the code. M0095-0004d2.
+		"DO LANGUAGE plpgsql $$ BEGIN END $$",
+		"DO $$ BEGIN END $$ LANGUAGE plpgsql",
 		} {
 		assertParity(t, q)
 	}
-	// Legacy rejects an empty ENUM list, and DO takes no LANGUAGE clause on
-	// either side — gram.y allows both, so the narrowing has to be pinned.
+	// Legacy rejects an empty ENUM list — gram.y allows it, so the narrowing
+	// has to be pinned.
 	assertBothReject(t, "CREATE TYPE e AS ENUM ()")
-	assertBothReject(t, "DO LANGUAGE plpgsql $$ BEGIN END $$")
-	assertBothReject(t, "DO $$ x $$ LANGUAGE plpgsql")
 }

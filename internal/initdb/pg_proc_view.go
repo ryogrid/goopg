@@ -10,6 +10,7 @@ package initdb
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -362,6 +363,34 @@ func registerPgProcView(cat *catalog.InMemory) error {
 		// shared: consumers re-materialise cells and never write them.
 		rows := make([][]string, 0, len(pgProcInitdbViewRows)+16)
 		rows = append(rows, pgProcInitdbViewRows...)
+		// ALTER FUNCTION … OWNER TO on a built-in changes that database's
+		// pg_proc.proowner (column 8). M0110-0001b.
+		if owners := cat.BuiltinProcOwners(db); len(owners) > 0 {
+			for i, r := range rows {
+				oid, err := strconv.ParseUint(r[0], 10, 32)
+				if err != nil {
+					continue
+				}
+				if owner, ok := owners[uint32(oid)]; ok {
+					row := append([]string(nil), r...)
+					row[8] = strconv.FormatUint(uint64(owner), 10)
+					rows[i] = row
+				}
+			}
+		}
+		// GRANT and REVOKE on a built-in change its proacl (column 7).
+		for i, r := range rows {
+			if r[7] == vn {
+				continue
+			}
+			if oid, err := strconv.ParseUint(r[0], 10, 32); err == nil {
+				if acl := cat.ProcACLText(uint32(oid)); acl != "" && acl != r[7] {
+					row := append([]string(nil), r...)
+					row[7] = acl
+					rows[i] = row
+				}
+			}
+		}
 		// Append user-defined routines.
 		for _, r := range cat.Routines().List() {
 			if catalog.NamespaceDBOid(r.DBOid) != db {
@@ -488,7 +517,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				strict,
 				prokind,
 				retset,
-				"",       // probin: NULL (goopg has no C-language functions)
+				r.Probin, // probin
 				catalog.RoutineConfigArrayLiteral(r.Config), // proconfig: CREATE/ALTER FUNCTION ... SET, else NULL. DU-002 follow-up to M0097-0150.
 				procost,  // procost: language-derived (1 internal/C, else 100)
 				prorows,  // prorows: 1000 for SRFs, 0 otherwise

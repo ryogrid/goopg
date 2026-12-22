@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // Replication origin progress (origin.c replication_states): how far each
@@ -83,6 +85,35 @@ func (m *Manager) RedoAdvanceReplOrigin(id uint16, remote, local uint64) {
 	st.LocalLSN = max(st.LocalLSN, local)
 }
 
+// SetReplOriginRemote is replorigin_advance(node, remote_commit,
+// InvalidXLogRecPtr, go_backward, ...) as pg_replication_origin_advance calls
+// it: the origin takes a free entry when it has none, and its remote_lsn is
+// set — backwards too when goBackward — leaving local_lsn alone. It reports
+// false when no entry is free (max entries in use).
+func (m *Manager) SetReplOriginRemote(id uint16, remote uint64, goBackward bool, maxEntries int) bool {
+	if id == 0 {
+		return false
+	}
+	s := &m.replOrigins
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.states == nil {
+		s.states = map[uint16]*ReplOriginState{}
+	}
+	st, ok := s.states[id]
+	if !ok {
+		if maxEntries >= 0 && len(s.states) >= maxEntries {
+			return false
+		}
+		st = &ReplOriginState{ID: id}
+		s.states[id] = st
+	}
+	if goBackward || remote > st.RemoteLSN {
+		st.RemoteLSN = remote
+	}
+	return true
+}
+
 // ReplOriginProgress is replorigin_get_progress(id, flush = false): the
 // origin's remote_lsn, and whether it has an entry.
 func (m *Manager) ReplOriginProgress(id uint16) (uint64, bool) {
@@ -147,7 +178,7 @@ const replicationStateOnDiskSize = 16
 func (m *Manager) CheckPointReplicationOrigin(dataDir string, flush func(lsn uint64) error) error {
 	path := filepath.Join(dataDir, ReplOriginCheckpointFile)
 	tmp := path + ".tmp"
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
 		return err
 	}
 	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
@@ -166,7 +197,7 @@ func (m *Manager) CheckPointReplicationOrigin(dataDir string, flush func(lsn uin
 		buf = append(buf, disk[:]...)
 	}
 	buf = binary.LittleEndian.AppendUint32(buf, crc32.Checksum(buf, crc32.MakeTable(crc32.Castagnoli)))
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("could not create file %q: %w", tmp, err)
 	}

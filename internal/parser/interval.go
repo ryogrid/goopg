@@ -192,52 +192,25 @@ func intervalFractMicros(frac float64, scale int64) int64 {
 // The unit must already be canonicalised to the singular base form (see
 // canonicalIntervalUnit). Returns ok=false for an unrecognised unit.
 func IntervalUnitToParts(val int64, fval float64, unit string) (months, days int32, micros int64, ok bool) {
-	switch unit {
-	case "day":
-		return 0, int32(val), intervalFractMicros(fval, usecsPerDay), true
-	case "week":
-		// AdjustDays(val,7) + AdjustFractDays(fval,7): whole days then the
-		// leftover fraction spills to micros (postgres DecodeInterval DTK_WEEK).
-		f := fval * 7
-		extraDays := int64(f)
-		f -= float64(extraDays)
-		return 0, int32(val*7 + extraDays), intervalFractMicros(f, usecsPerDay), true
-	case "month":
-		// AdjustFractDays(fval, DAYS_PER_MONTH): whole days then remainder → micros.
-		f := fval * 30
-		extraDays := int64(f)
-		f -= float64(extraDays)
-		return int32(val), int32(extraDays), intervalFractMicros(f, usecsPerDay), true
-	case "year":
-		// AdjustFractYears discards any sub-month remainder (round-half-to-even).
-		extraMonths := int64(math.RoundToEven(fval * 12))
-		return int32(val*12 + extraMonths), 0, 0, true
-	case "decade":
-		// AdjustYears(val,10)+AdjustFractYears(fval,10): 1 decade = 120 months.
-		extraMonths := int64(math.RoundToEven(fval * 10 * 12))
-		return int32(val*120 + extraMonths), 0, 0, true
-	case "century":
-		// AdjustYears(val,100)+AdjustFractYears(fval,100): 1 century = 1200 months.
-		extraMonths := int64(math.RoundToEven(fval * 100 * 12))
-		return int32(val*1200 + extraMonths), 0, 0, true
-	case "millennium":
-		// AdjustYears(val,1000)+AdjustFractYears(fval,1000): 1 mil = 12000 months.
-		extraMonths := int64(math.RoundToEven(fval * 1000 * 12))
-		return int32(val*12000 + extraMonths), 0, 0, true
-	case "hour":
-		return 0, 0, val*usecsPerHour + intervalFractMicros(fval, usecsPerHour), true
-	case "minute":
-		return 0, 0, val*usecsPerMinute + intervalFractMicros(fval, usecsPerMinute), true
-	case "second":
-		return 0, 0, val*usecsPerSecond + intervalFractMicros(fval, usecsPerSecond), true
-	case "millisecond":
-		return 0, 0, val*usecsPerMilli + intervalFractMicros(fval, usecsPerMilli), true
-	case "microsecond":
-		// AdjustMicroseconds(val,fval,1): sub-microsecond fraction is discarded.
-		return 0, 0, val + intervalFractMicros(fval, 1), true
-	default:
+	// The Adjust* helpers of DecodeInterval's per-unit switch, overflow-checked
+	// (itmAccum.unit, M0149-0001h1a79a); ok=false for an unknown unit or an
+	// overflow — IntervalUnitKnown tells the two apart.
+	var acc itmAccum
+	if !acc.unit(val, fval, unit) {
 		return 0, 0, 0, false
 	}
+	m, d, mu, st := acc.interval()
+	return m, d, mu, st == IntervalOK
+}
+
+// IntervalUnitKnown reports a canonical unit IntervalUnitToParts accepts.
+func IntervalUnitKnown(unit string) bool {
+	switch unit {
+	case "microsecond", "millisecond", "second", "minute", "hour", "day", "week",
+		"month", "year", "decade", "century", "millennium":
+		return true
+	}
+	return false
 }
 
 // canonicalIntervalUnit maps a unit word (any accepted spelling, any case) to
@@ -306,8 +279,20 @@ func canonicalIntervalUnit(w string) (string, bool) {
 // to plain magnitude parsing, matching PG's DTERR_BAD_FORMAT /
 // DTERR_FIELD_OVERFLOW rejection for `1-2-3` / `1-2x` / `1-12` / `1--2`.
 func parseYearMonthField(f string) (months int32, ok bool) {
-	if f == "" {
+	total, isYM, overflow := parseYearMonthField64(f)
+	if !isYM || overflow || total > math.MaxInt32 || total < math.MinInt32 {
 		return 0, false
+	}
+	return int32(total), true
+}
+
+// parseYearMonthField64 is parseYearMonthField before the int32 fold:
+// overflow reports DecodeInterval's DTERR_FIELD_OVERFLOW for a year that
+// strtoi64 rejects or a year*12+month that overflows int64
+// (M0149-0001h1a79a); the caller's AdjustMonths checks the int32 range.
+func parseYearMonthField64(f string) (months int64, isYM, overflow bool) {
+	if f == "" {
+		return 0, false, false
 	}
 	// A leading '+'/'-' is the year's sign, not the field separator; the
 	// separating hyphen is the first '-' AFTER that optional sign.
@@ -317,12 +302,14 @@ func parseYearMonthField(f string) (months int32, ok bool) {
 	}
 	rel := strings.IndexByte(f[start:], '-')
 	if rel < 0 {
-		return 0, false // no separator → not a year-month field
+		return 0, false, false // no separator → not a year-month field
 	}
 	sep := start + rel
 	year, err := strconv.ParseInt(f[:sep], 10, 64)
 	if err != nil {
-		return 0, false
+		// strtoi64 ERANGE is DTERR_FIELD_OVERFLOW; anything else is not a
+		// year-month field.
+		return 0, false, integerFieldOverflows(f[:sep])
 	}
 	// The month part must be a bare non-negative integer < MONTHS_PER_YEAR
 	// with nothing trailing (Go's ParseInt requires the whole string to be a
@@ -337,18 +324,26 @@ func parseYearMonthField(f string) (months int32, ok bool) {
 	if monStr != "" {
 		var err error
 		mon, err = strconv.ParseInt(monStr, 10, 64)
-		if err != nil || mon < 0 || mon >= 12 {
-			return 0, false
+		if err != nil {
+			// strtoint ERANGE is a field overflow; a non-numeric tail
+			// (`1-2x`, `1-2.5`) is not a year-month field (bad format).
+			return 0, false, integerFieldOverflows(monStr)
+		}
+		if mon < 0 || mon >= 12 {
+			return 0, false, true // val2 < 0 || val2 >= MONTHS_PER_YEAR
 		}
 	}
 	if f[0] == '-' {
 		mon = -mon
 	}
-	total := year*12 + mon
-	if total > math.MaxInt32 || total < math.MinInt32 {
-		return 0, false
+	if year > math.MaxInt64/12 || year < math.MinInt64/12 {
+		return 0, false, true // pg_mul_s64_overflow
 	}
-	return int32(total), true
+	total, ok := addInt64(year*12, mon)
+	if !ok {
+		return 0, false, true // pg_add_s64_overflow
+	}
+	return total, true, false
 }
 
 // parseIntervalTimeToken parses a `[+-]HH:MM[:SS[.ffffff]]` time word from a
@@ -831,18 +826,29 @@ func ParseIntervalBodyWithDefault(body, defaultUnit string) (months, days int32,
 	// interval ±infinity is a whole-body special that pre-empts field decoding
 	// and ignores any typmod default (`interval 'infinity' hour to minute` is
 	// still infinity). unimplemented_feat #5(d-iv).
+	months, days, micros, st := ParseIntervalBodyStatus(body, defaultUnit)
+	return months, days, micros, st == IntervalOK
+}
+
+// ParseIntervalBodyStatus is ParseIntervalBodyWithDefault with interval_in's
+// error class: bad format (22007), a field overflow (22015 "interval field
+// value out of range") or a months total outside int32 (22008 "interval out
+// of range"); IntervalInputError renders it. M0149-0001h1a79a.
+func ParseIntervalBodyStatus(body, defaultUnit string) (months, days int32, micros int64, st IntervalStatus) {
 	if mo, d, mu, isInf := IntervalInfinitySentinel(body); isInf {
-		return mo, d, mu, true
+		return mo, d, mu, IntervalOK
 	}
 	// ParseDateTime skips stray punctuation such as the `@` of the verbose output
 	// style, which may precede every field.
-	if mo, d, mu, fok := decodeIntervalFields(strings.ReplaceAll(body, "@", " "), defaultUnit); fok {
-		return mo, d, mu, true
+	mo, d, mu, fst := decodeIntervalFieldsStatus(strings.ReplaceAll(body, "@", " "), defaultUnit)
+	if fst != IntervalBadFormat {
+		// interval_in tries DecodeISO8601Interval only after DTERR_BAD_FORMAT.
+		return mo, d, mu, fst
 	}
 	// PostgreSQL feeds the ORIGINAL (untrimmed) string to DecodeISO8601Interval,
 	// whose `str[0] != 'P'` guard makes a leading space fail — so pass body
 	// verbatim rather than trimming, keeping the space-sensitivity byte-accurate.
-	return decodeISO8601Interval(body)
+	return decodeISO8601IntervalStatus(body)
 }
 
 // scanISONumberPrefix returns the leading run of s that strtod would consume as
@@ -923,18 +929,6 @@ func iso8601IntegerWidth(field string) int {
 	return w
 }
 
-// clampISOInterval bounds an accumulated ISO 8601 interval to the on-disk
-// Interval field widths (month/day are int32, time is int64), mirroring
-// PostgreSQL's itmin2interval overflow check (total months against INT_MAX).
-// Returns ok=false on overflow.
-func clampISOInterval(months, days, micros int64) (int32, int32, int64, bool) {
-	if months > math.MaxInt32 || months < math.MinInt32 ||
-		days > math.MaxInt32 || days < math.MinInt32 {
-		return 0, 0, 0, false
-	}
-	return int32(months), int32(days), micros, true
-}
-
 // decodeISO8601Interval decodes an ISO 8601 duration into interval
 // months/days/micros, mirroring PostgreSQL's DecodeISO8601Interval
 // (postgres/src/backend/utils/adt/datetime.c). It accepts both the "format with
@@ -951,18 +945,46 @@ func clampISOInterval(months, days, micros int64) (int32, int32, int64, bool) {
 // as a fallback. Returns ok=false for anything that is not a well-formed ISO 8601
 // duration.
 func decodeISO8601Interval(str string) (months, days int32, micros int64, ok bool) {
+	months, days, micros, st := decodeISO8601IntervalStatus(str)
+	return months, days, micros, st == IntervalOK
+}
+
+// decodeISO8601IntervalStatus is decodeISO8601Interval with
+// DecodeISO8601Interval's error class, accumulating through the
+// overflow-checked Adjust* helpers (M0149-0001h1a79a).
+func decodeISO8601IntervalStatus(str string) (months, days int32, micros int64, st IntervalStatus) {
+	var acc itmAccum
+	bad := IntervalBadFormat
+	failed := false // an Adjust* overflow, reported as DTERR_FIELD_OVERFLOW
+	done := func() (int32, int32, int64, IntervalStatus) {
+		if failed {
+			return 0, 0, 0, IntervalFieldOverflow
+		}
+		return acc.interval()
+	}
+	num := func(s string) (int64, float64, string, bool, bool) {
+		v, f, rest, ok := parseISO8601Number(s)
+		if ok {
+			return v, f, rest, true, false
+		}
+		// ParseISO8601Number: |val| > 1e15 is DTERR_FIELD_OVERFLOW.
+		n, _ := scanISONumberPrefix(s)
+		if fv, err := strconv.ParseFloat(n, 64); err == nil && (fv > 1.0e15 || fv < -1.0e15) {
+			return 0, 0, s, false, true
+		}
+		return 0, 0, s, false, false
+	}
 	if len(str) < 2 || str[0] != 'P' {
-		return 0, 0, 0, false
+		return 0, 0, 0, bad
 	}
 	str = str[1:]
 	datepart := true
 	havefield := false
-	var mo, dy, us int64
+	var nover2 bool
 	add := func(unit string, val int64, fval float64) {
-		m, d, mu, _ := IntervalUnitToParts(val, fval, unit)
-		mo += int64(m)
-		dy += int64(d)
-		us += mu
+		if !failed && !acc.unit(val, fval, unit) {
+			failed = true
+		}
 	}
 	for len(str) > 0 {
 		if str[0] == 'T' { // begin the time part
@@ -972,9 +994,12 @@ func decodeISO8601Interval(str string) (months, days int32, micros int64, ok boo
 			continue
 		}
 		fieldstart := str
-		val, fval, next, nok := parseISO8601Number(str)
+		val, fval, next, nok, nover := num(str)
+		if nover {
+			return 0, 0, 0, IntervalFieldOverflow
+		}
 		if !nok {
-			return 0, 0, 0, false
+			return 0, 0, 0, bad
 		}
 		str = next
 		var unit byte // '\0' when the number ran to end-of-string
@@ -996,11 +1021,12 @@ func decodeISO8601Interval(str string) (months, days int32, micros int64, ok boo
 				// ISO 8601 4.4.3.3 alternative format. Basic: an 8-digit date
 				// field packs YYYYMMDD into one number (only as the first field).
 				if (unit == 'T' || unit == 0) && iso8601IntegerWidth(fieldstart) == 8 && !havefield {
-					mo += (val/10000)*12 + (val/100)%100
-					dy += val % 100
-					us += intervalFractMicros(fval, usecsPerDay)
+					if !failed && !(acc.years(val/10000, 1) && acc.months((val/100)%100) &&
+						acc.days(val%100, 1) && acc.fractMicros(fval, usecsPerDay)) {
+						failed = true
+					}
 					if unit == 0 {
-						return clampISOInterval(mo, dy, us)
+						return done()
 					}
 					datepart = false // unit == 'T'
 					havefield = false
@@ -1009,11 +1035,11 @@ func decodeISO8601Interval(str string) (months, days int32, micros int64, ok boo
 				// Extended alternative format (`0002-06-07`), also the T/'\0'
 				// fall-through when the date field was not 8 digits wide.
 				if havefield {
-					return 0, 0, 0, false
+					return 0, 0, 0, bad
 				}
 				add("year", val, fval)
 				if unit == 0 {
-					return clampISOInterval(mo, dy, us)
+					return done()
 				}
 				if unit == 'T' {
 					datepart = false
@@ -1021,12 +1047,14 @@ func decodeISO8601Interval(str string) (months, days int32, micros int64, ok boo
 					continue
 				}
 				// unit == '-': the month, then (after another '-') the day.
-				if val, fval, str, nok = parseISO8601Number(str); !nok {
-					return 0, 0, 0, false
+				if val, fval, str, nok, nover2 = num(str); nover2 {
+					return 0, 0, 0, IntervalFieldOverflow
+				} else if !nok {
+					return 0, 0, 0, bad
 				}
 				add("month", val, fval)
 				if len(str) == 0 {
-					return clampISOInterval(mo, dy, us)
+					return done()
 				}
 				if str[0] == 'T' {
 					datepart = false
@@ -1034,24 +1062,26 @@ func decodeISO8601Interval(str string) (months, days int32, micros int64, ok boo
 					continue
 				}
 				if str[0] != '-' {
-					return 0, 0, 0, false
+					return 0, 0, 0, bad
 				}
 				str = str[1:]
-				if val, fval, str, nok = parseISO8601Number(str); !nok {
-					return 0, 0, 0, false
+				if val, fval, str, nok, nover2 = num(str); nover2 {
+					return 0, 0, 0, IntervalFieldOverflow
+				} else if !nok {
+					return 0, 0, 0, bad
 				}
 				add("day", val, fval)
 				if len(str) == 0 {
-					return clampISOInterval(mo, dy, us)
+					return done()
 				}
 				if str[0] == 'T' {
 					datepart = false
 					havefield = false
 					continue
 				}
-				return 0, 0, 0, false
+				return 0, 0, 0, bad
 			default:
-				return 0, 0, 0, false
+				return 0, 0, 0, bad
 			}
 		} else {
 			switch unit { // after T: H M S (+ alternative formats)
@@ -1064,44 +1094,51 @@ func decodeISO8601Interval(str string) (months, days int32, micros int64, ok boo
 			case 0, ':':
 				// Basic alternative format: a 6-digit time field packs HHMMSS.
 				if unit == 0 && iso8601IntegerWidth(fieldstart) == 6 && !havefield {
-					us += (val/10000)*usecsPerHour + ((val/100)%100)*usecsPerMinute +
-						(val%100)*usecsPerSecond + intervalFractMicros(fval, 1)
-					return clampISOInterval(mo, dy, us)
+					if !failed && !(acc.micros(val/10000, 0, usecsPerHour) &&
+						acc.micros((val/100)%100, 0, usecsPerMinute) &&
+						acc.micros(val%100, fval, usecsPerSecond)) {
+						failed = true
+					}
+					return done()
 				}
 				// Extended alternative format (`01:30:00`).
 				if havefield {
-					return 0, 0, 0, false
+					return 0, 0, 0, bad
 				}
-				us += val*usecsPerHour + intervalFractMicros(fval, usecsPerHour)
+				add("hour", val, fval)
 				if unit == 0 {
-					return clampISOInterval(mo, dy, us)
+					return done()
 				}
-				if val, fval, str, nok = parseISO8601Number(str); !nok {
-					return 0, 0, 0, false
+				if val, fval, str, nok, nover2 = num(str); nover2 {
+					return 0, 0, 0, IntervalFieldOverflow
+				} else if !nok {
+					return 0, 0, 0, bad
 				}
-				us += val*usecsPerMinute + intervalFractMicros(fval, usecsPerMinute)
+				add("minute", val, fval)
 				if len(str) == 0 {
-					return clampISOInterval(mo, dy, us)
+					return done()
 				}
 				if str[0] != ':' {
-					return 0, 0, 0, false
+					return 0, 0, 0, bad
 				}
 				str = str[1:]
-				if val, fval, str, nok = parseISO8601Number(str); !nok {
-					return 0, 0, 0, false
+				if val, fval, str, nok, nover2 = num(str); nover2 {
+					return 0, 0, 0, IntervalFieldOverflow
+				} else if !nok {
+					return 0, 0, 0, bad
 				}
-				us += val*usecsPerSecond + intervalFractMicros(fval, usecsPerSecond)
+				add("second", val, fval)
 				if len(str) == 0 {
-					return clampISOInterval(mo, dy, us)
+					return done()
 				}
-				return 0, 0, 0, false
+				return 0, 0, 0, bad
 			default:
-				return 0, 0, 0, false
+				return 0, 0, 0, bad
 			}
 		}
 		havefield = true
 	}
-	return clampISOInterval(mo, dy, us)
+	return done()
 }
 
 // decodeIntervalFields decodes a free-form interval literal body into
@@ -1133,6 +1170,25 @@ func decodeISO8601Interval(str string) (months, days int32, micros int64, ok boo
 //
 // Returns ok=false for any body that doesn't decompose cleanly.
 func decodeIntervalFields(body, defaultUnit string) (months, days int32, micros int64, ok bool) {
+	months, days, micros, st := decodeIntervalFieldsStatus(body, defaultUnit)
+	return months, days, micros, st == IntervalOK
+}
+
+// decodeIntervalFieldsStatus is decodeIntervalFields with DecodeInterval's
+// error class (M0149-0001h1a79a).
+func decodeIntervalFieldsStatus(body, defaultUnit string) (months, days int32, micros int64, st IntervalStatus) {
+	acc, st := decodeIntervalAccum(body, defaultUnit)
+	if st != IntervalOK {
+		return 0, 0, 0, st
+	}
+	return acc.interval()
+}
+
+// decodeIntervalAccum is the field loop: it accumulates into a pg_itm_in
+// (itmAccum) through the overflow-checked Adjust* helpers.
+func decodeIntervalAccum(body, defaultUnit string) (acc itmAccum, st IntervalStatus) {
+	bad := func() (itmAccum, IntervalStatus) { return itmAccum{}, IntervalBadFormat }
+	overflow := func() (itmAccum, IntervalStatus) { return itmAccum{}, IntervalFieldOverflow }
 	// "ago" negates every field and may only be the last one (DecodeInterval's
 	// AGO case and its final is_before block).
 	if words := strings.Fields(body); len(words) > 1 && strings.EqualFold(words[len(words)-1], "ago") {
@@ -1141,16 +1197,19 @@ func decodeIntervalFields(body, defaultUnit string) (months, days int32, micros 
 		// second "ago", has no unit to take and is a bad format.
 		last := rest[len(rest)-1]
 		if strings.EqualFold(last, "ago") {
-			return 0, 0, 0, false
+			return bad()
 		}
 		if _, err := strconv.ParseFloat(last, 64); err == nil {
-			return 0, 0, 0, false
+			return bad()
 		}
-		months, days, micros, ok = decodeIntervalFields(strings.Join(rest, " "), defaultUnit)
-		if !ok || months == math.MinInt32 || days == math.MinInt32 || micros == math.MinInt64 {
-			return 0, 0, 0, false
+		inner, ist := decodeIntervalAccum(strings.Join(rest, " "), defaultUnit)
+		if ist != IntervalOK {
+			return itmAccum{}, ist
 		}
-		return -months, -days, -micros, true
+		if !inner.negate() {
+			return overflow()
+		}
+		return inner, IntervalOK
 	}
 	// Expand glued `<magnitude><unit>` fields (`2h30m`, `1.5h`, `1y2mon`) into
 	// separate tokens first, so the field loop below sees the same token stream
@@ -1159,10 +1218,10 @@ func decodeIntervalFields(body, defaultUnit string) (months, days int32, micros 
 	// `1w2d`), keeping glued and spaced parsing in lock-step with PG.
 	fields, ok := expandIntervalFields(strings.Fields(strings.TrimSpace(body)))
 	if !ok {
-		return 0, 0, 0, false
+		return bad()
 	}
 	if len(fields) == 0 {
-		return 0, 0, 0, false
+		return bad()
 	}
 	consumedAny := false
 	// fmask accumulates the field-mask bits already set, exactly like
@@ -1197,9 +1256,11 @@ func decodeIntervalFields(body, defaultUnit string) (months, days int32, micros 
 			// preceding HOUR/MINUTE/SECOND field.
 			mu, tok := parseIntervalTimeToken(f)
 			if !tok || !add(imTime) {
-				return 0, 0, 0, false
+				return bad()
 			}
-			micros += mu
+			if !acc.micros(mu, 0, 1) {
+				return overflow()
+			}
 			consumedAny = true
 			prevAbsorbs = true
 			continue
@@ -1208,16 +1269,24 @@ func decodeIntervalFields(body, defaultUnit string) (months, days int32, micros 
 		// self-contained field that contributes months only (PostgreSQL's
 		// DTK_NUMBER hyphen branch, type DTK_MONTH); it occupies the MONTH slot,
 		// so `interval '1-2 3 mons'` collides.
-		if ym, isYM := parseYearMonthField(f); isYM {
-			if !add(imMonth) {
-				return 0, 0, 0, false
+		if ym, isYM, ymOverflow := parseYearMonthField64(f); isYM || ymOverflow {
+			if ymOverflow {
+				return overflow()
 			}
-			months += ym
+			if !add(imMonth) {
+				return bad()
+			}
+			if !acc.months(ym) {
+				return overflow()
+			}
 			consumedAny = true
 			prevAbsorbs = true
 			continue
 		}
 		val, fval, mok := ParseIntervalMagnitude(f)
+		if !mok && integerFieldOverflows(f) {
+			return overflow() // strtoi64 ERANGE
+		}
 		if !mok {
 			// Not a magnitude: the only field shape still acceptable here is a
 			// bare unit word swallowed by a preceding year-month/time field
@@ -1229,7 +1298,7 @@ func decodeIntervalFields(body, defaultUnit string) (months, days int32, micros 
 					continue
 				}
 			}
-			return 0, 0, 0, false
+			return bad()
 		}
 		// A real magnitude field consumes any pending unit type (it is not a
 		// candidate to be swallowed), so a following lone unit word is a
@@ -1259,26 +1328,24 @@ func decodeIntervalFields(body, defaultUnit string) (months, days int32, micros 
 				// DTK_MONTH type would collide with the number's own MONTH) — is
 				// the ambiguous type-carry case PostgreSQL rejects.
 				if strings.ContainsRune(fields[i+1], ':') {
-					m, d, mu, pok := IntervalUnitToParts(val, fval, "day")
-					if !pok || !add(intervalUnitMask("day", fval != 0)) {
-						return 0, 0, 0, false
+					if _, uok := canonicalIntervalUnit("day"); !uok || !add(intervalUnitMask("day", fval != 0)) {
+						return bad()
 					}
-					months += m
-					days += d
-					micros += mu
+					if !acc.unit(val, fval, "day") {
+						return overflow()
+					}
 					consumedAny = true
 					continue
 				}
-				return 0, 0, 0, false
+				return bad()
 			}
 			i++ // consume the unit word
-			m, d, mu, pok := IntervalUnitToParts(val, fval, unit)
-			if !pok || !add(intervalUnitMask(unit, fval != 0)) {
-				return 0, 0, 0, false
+			if _, uok := canonicalIntervalUnit(unit); !uok || !add(intervalUnitMask(unit, fval != 0)) {
+				return bad()
 			}
-			months += m
-			days += d
-			micros += mu
+			if !acc.unit(val, fval, unit) {
+				return overflow()
+			}
 			consumedAny = true
 			continue
 		}
@@ -1289,17 +1356,16 @@ func decodeIntervalFields(body, defaultUnit string) (months, days int32, micros 
 		// bad-format error, exactly as DecodeInterval's `tmask & fmask` check
 		// rejects it (a fractional SECOND value widens to imAllSecs, per
 		// intervalUnitMask).
-		m, d, mu, pok := IntervalUnitToParts(val, fval, defaultUnit)
-		if !pok || !add(intervalUnitMask(defaultUnit, fval != 0)) {
-			return 0, 0, 0, false
+		if _, uok := canonicalIntervalUnit(defaultUnit); !uok || !add(intervalUnitMask(defaultUnit, fval != 0)) {
+			return bad()
 		}
-		months += m
-		days += d
-		micros += mu
+		if !acc.unit(val, fval, defaultUnit) {
+			return overflow()
+		}
 		consumedAny = true
 	}
 	if !consumedAny {
-		return 0, 0, 0, false
+		return bad()
 	}
-	return months, days, micros, true
+	return acc, IntervalOK
 }

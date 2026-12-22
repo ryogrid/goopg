@@ -1,0 +1,476 @@
+package executor
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// DROP of foreign-data wrappers, servers and foreign tables: RemoveObjects
+// (dropcmds.c), RemoveRelations (tablecmds.c) and as much of dependency.c as
+// their dependents need.
+
+// dropObject is an object to delete, and how to find what depends on it.
+type dropObject struct {
+	class, oid uint32
+	desc       string // getObjectDescription
+	auto       bool   // goes with what it depends on, unreported (a partition)
+	deps       func() []*dropObject
+	drop       func() error
+}
+
+type dropTarget struct{ obj, dependee *dropObject }
+
+// compareDropObjects is object_address_comparator: newest first.
+func compareDropObjects(x, y *dropObject) int {
+	return cmp.Or(cmp.Compare(y.oid, x.oid), cmp.Compare(x.class, y.class))
+}
+
+// planDrop is findDependentObjects for every root: what is to be deleted, in
+// that order, dependents first. owner finds the extension an object belongs
+// to: it goes in the object's place, or the object cannot be a root.
+func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropTarget, error) {
+	type address struct{ class, oid uint32 }
+	seen := map[address]*dropObject{}
+	var list []dropTarget
+	var failure error
+	var visit func(obj, dependee *dropObject)
+	visit = func(obj, dependee *dropObject) {
+		a := address{obj.class, obj.oid}
+		if prior := seen[a]; prior != nil {
+			prior.auto = prior.auto || obj.auto
+			return
+		}
+		if ext := owner(obj); ext != nil && seen[address{ext.class, ext.oid}] == nil {
+			switch {
+			case dependee != nil:
+				visit(ext, dependee)
+			case !slices.ContainsFunc(roots, func(r *dropObject) bool { return r.class == ext.class && r.oid == ext.oid }) && failure == nil:
+				failure = requiredByExtension(obj.desc, strings.TrimPrefix(ext.desc, "extension "))
+			}
+			return
+		}
+		seen[a] = obj
+		if obj.deps != nil {
+			deps := obj.deps()
+			slices.SortStableFunc(deps, compareDropObjects)
+			for _, dep := range deps {
+				visit(dep, obj)
+			}
+		}
+		list = append(list, dropTarget{obj, dependee})
+	}
+	for _, r := range roots {
+		visit(r, nil)
+	}
+	return list, failure
+}
+
+// dropReport is the list of reportDependentObjects: everything in list that is
+// not a root, back to front.
+func dropReport(list []dropTarget, roots []*dropObject, cascade bool) []string {
+	var lines []string
+	for _, t := range slices.Backward(list) {
+		if t.obj.auto || slices.ContainsFunc(roots, func(r *dropObject) bool { return r.class == t.obj.class && r.oid == t.obj.oid }) {
+			continue
+		}
+		if cascade {
+			lines = append(lines, "drop cascades to "+t.obj.desc)
+		} else {
+			lines = append(lines, t.obj.desc+" depends on "+t.dependee.desc)
+		}
+	}
+	return lines
+}
+
+func runDrop(list []dropTarget) error {
+	for _, t := range list {
+		if t.obj.drop != nil {
+			if err := t.obj.drop(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// performDeletions is performMultipleDeletions.
+func (o *ddlOp) performDeletions(roots []*dropObject, behavior parser.DropBehavior) error {
+	const maxReportedDeps = 100
+	cascade := behavior == parser.DropCascade
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	list, err := planDrop(roots, func(obj *dropObject) *dropObject { return d.owningExtension(o, obj, behavior) })
+	if err != nil {
+		return err
+	}
+	lines := dropReport(list, roots, cascade)
+	total := len(lines)
+	if total > maxReportedDeps {
+		rest := "\nand %d other objects (see server log for list)"
+		if total == maxReportedDeps+1 {
+			rest = "\nand %d other object (see server log for list)"
+		}
+		lines = lines[:maxReportedDeps]
+		lines[maxReportedDeps-1] += fmt.Sprintf(rest, total-maxReportedDeps)
+	}
+	detail := strings.Join(lines, "\n")
+	switch {
+	case total > 0 && !cascade:
+		msg := "cannot drop desired object(s) because other objects depend on them"
+		if len(roots) == 1 {
+			msg = fmt.Sprintf("cannot drop %s because other objects depend on it", roots[0].desc)
+		}
+		return &ExecError{Code: "2BP01", Message: msg, Detail: detail,
+			Hint: "Use DROP ... CASCADE to drop the dependent objects too."}
+	case total == 1:
+		o.ctx.AddNotice(detail)
+	case total > 1:
+		o.ctx.AddNoticeWithDetail(fmt.Sprintf("drop cascades to %d other objects", total), detail)
+	}
+	for _, t := range list {
+		d.dropMembership(t.obj.class, t.obj.oid)
+	}
+	return runDrop(list)
+}
+
+// dropMembership forgets that an object to be dropped belongs to an extension.
+func (d *foreignDDL) dropMembership(class, oid uint32) {
+	a := catalog.ObjectAddress{Class: class, OID: oid}
+	if d.im.ExtensionOf(d.dbOid, a) != 0 {
+		// The row goes with the object; failing to stamp it is no reason to
+		// keep the object.
+		_ = removeExtensionMember(d.ctx, d.im, a)
+	}
+}
+
+// forget removes the comment and the ACL of a dropped object.
+func (d *foreignDDL) forget(class, oid uint32) {
+	if _, ok := d.im.GetComment(class, oid, 0, commentDBOid(d.ctx)); ok {
+		d.im.SetComment(class, oid, 0, "", commentDBOid(d.ctx))
+	}
+	recordCatalogUndo(d.ctx, d.im.SnapshotACLEntry(oid))
+	d.im.ForgetACL(oid)
+}
+
+func (d *foreignDDL) dropWrapperObject(o *ddlOp, f *catalog.ForeignDataWrapper) *dropObject {
+	return &dropObject{class: pgFdwRelOID, oid: f.OID, desc: "foreign-data wrapper " + f.Name,
+		deps: func() (out []*dropObject) {
+			for _, srv := range d.im.ListForeignServers(d.dbOid) {
+				if srv.FdwName == f.Name {
+					out = append(out, d.dropServerObject(o, srv))
+				}
+			}
+			return out
+		},
+		drop: func() error {
+			if !d.im.DropForeignDataWrapper(f.Name, d.dbOid) {
+				return concurrentUpdate()
+			}
+			deleteForeignRowByOID(d.ctx, pgFdwRelOID, f.OID)
+			d.forget(pgFdwRelOID, f.OID)
+			return nil
+		}}
+}
+
+func (d *foreignDDL) dropServerObject(o *ddlOp, srv *catalog.ForeignServer) *dropObject {
+	return &dropObject{class: pgForeignServerRelOID, oid: srv.OID, desc: "server " + srv.Name,
+		deps: func() (out []*dropObject) {
+			for _, um := range d.im.ListUserMappings(d.dbOid) {
+				if um.SrvName == srv.Name {
+					out = append(out, d.dropMappingObject(um))
+				}
+			}
+			for _, tbl := range d.im.ListForeignTables(srv.Name, d.dbOid) {
+				out = append(out, d.dropTableObject(o, tbl))
+			}
+			return out
+		},
+		drop: func() error {
+			if !d.im.DropForeignServer(srv.Name, d.dbOid) {
+				return concurrentUpdate()
+			}
+			deleteForeignRowByOID(d.ctx, pgForeignServerRelOID, srv.OID)
+			d.forget(pgForeignServerRelOID, srv.OID)
+			return nil
+		}}
+}
+
+func (d *foreignDDL) dropMappingObject(um *catalog.UserMapping) *dropObject {
+	return &dropObject{class: pgUserMappingRelOID, oid: um.OID,
+		desc: fmt.Sprintf("user mapping for %s on server %s", d.im.MappingUserName(um.UserOID), um.SrvName),
+		drop: func() error {
+			if !d.im.DropUserMapping(um.UserOID, um.SrvName, d.dbOid) {
+				return concurrentUpdate()
+			}
+			deleteForeignRowByOID(d.ctx, pgUserMappingRelOID, um.OID)
+			return nil
+		}}
+}
+
+// dropTableObject is a table with its partitions, inheritance children, views
+// and functions.
+func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
+	name := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
+	named := *tbl
+	named.Name = dropCascadeObjectName(name, d.ctx)
+	return &dropObject{class: depClassClass, oid: tbl.OID, desc: relationDependencyDesc(&named),
+		deps: func() (out []*dropObject) {
+			for _, c := range d.im.PartitionChildren(tbl.OID, d.dbOid) {
+				part := d.dropTableObject(o, c)
+				part.auto = true
+				out = append(out, part)
+			}
+			for _, c := range d.im.InheritanceChildren(tbl.OID, d.dbOid) {
+				out = append(out, d.dropTableObject(o, c))
+			}
+			views := viewsDependingOnTable(d.im, name, d.dbOid)
+			if tbl.View != nil {
+				views = viewsDependingOnView(d.im, name, d.dbOid)
+			}
+			for _, vn := range append(views, matViewsDependingOnRelation(d.im, name, d.dbOid)...) {
+				if v, ok := d.im.LookupTable(vn, d.dbOid); ok && v.Temp == tbl.Temp {
+					out = append(out, d.dropTableObject(o, v))
+				}
+			}
+			for _, r := range functionsDependingOnTable(d.im, name) {
+				out = append(out, d.dropFunctionObject(o, r))
+			}
+			return out
+		},
+		drop: func() error {
+			switch {
+			case tbl.IsMatView:
+				return o.execDropOneMatView(name, false, parser.DropDefault, 0, map[string]bool{}, false)
+			case tbl.View != nil:
+				return o.execDropOneView(name, false, parser.DropDefault, 0, map[string]bool{})
+			}
+			return o.dropTableByRef(name, tbl, false)
+		}}
+}
+
+func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObject {
+	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + routineDependencyDesc(r),
+		deps: func() (out []*dropObject) {
+			for _, f := range d.im.ListForeignDataWrappers(d.dbOid) {
+				if f.HandlerOID == r.OID || f.ValidatorOID == r.OID {
+					out = append(out, d.dropWrapperObject(o, f))
+				}
+			}
+			for _, dep := range functionsDependingOnRoutineOID(d.im, r.OID) {
+				out = append(out, d.dropFunctionObject(o, dep))
+			}
+			return out
+		},
+		drop: func() error {
+			rs := routineRegistry(d.ctx)
+			if rs == nil || rs.DropRoutine(r) != nil {
+				return concurrentUpdate()
+			}
+			return o.walLogDropRoutine(r.OID)
+		}}
+}
+
+// dropRoutineWrappers is the part of DROP FUNCTION for a function that is a
+// wrapper's handler or validator. The function itself is left to the caller.
+func (o *ddlOp) dropRoutineWrappers(r *catalog.Routine, behavior parser.DropBehavior) error {
+	d, err := o.foreignDDL()
+	if err != nil {
+		return nil
+	}
+	fn := d.dropFunctionObject(o, r)
+	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool { return dep.class != pgFdwRelOID })
+	if len(wrappers) == 0 {
+		return nil
+	}
+	fn.deps, fn.drop = func() []*dropObject { return wrappers }, nil
+	return o.performDeletions([]*dropObject{fn}, behavior)
+}
+
+// dropForeignObjects is DROP FOREIGN DATA WRAPPER / SERVER / FOREIGN TABLE.
+func (o *ddlOp) dropForeignObjects(s *parser.DropCompatStmt) error {
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	var roots []*dropObject
+	for _, n := range s.Names {
+		var obj *dropObject
+		switch strings.ToLower(s.ObjType) {
+		case "foreign table":
+			obj, err = d.dropForeignTableRoot(o, n, s.IfExists)
+		case "server":
+			var srv *catalog.ForeignServer
+			if srv, err = d.server(n.String()); err == nil {
+				obj = d.dropServerObject(o, srv)
+				if !d.owns(srv.Owner) {
+					return insufficientPrivilege("", "must be owner of foreign server %s", srv.Name)
+				}
+			}
+		default:
+			var f *catalog.ForeignDataWrapper
+			if f, err = d.wrapper(n.String()); err == nil {
+				obj = d.dropWrapperObject(o, f)
+				if !d.owns(f.Owner) {
+					return insufficientPrivilege("", "must be owner of foreign-data wrapper %s", f.Name)
+				}
+			}
+		}
+		if err != nil {
+			if s.IfExists && execErrIs(err, "42704", "3F000") {
+				o.ctx.AddNotice(err.(*ExecError).Message + ", skipping")
+				continue
+			}
+			return err
+		}
+		if !slices.ContainsFunc(roots, func(r *dropObject) bool { return r.class == obj.class && r.oid == obj.oid }) {
+			roots = append(roots, obj)
+		}
+	}
+	return o.performDeletions(roots, s.Behavior)
+}
+
+func execErrIs(err error, codes ...string) bool {
+	e, ok := err.(*ExecError)
+	return ok && slices.Contains(codes, e.Code)
+}
+
+// dropForeignTableRoot is RemoveRelations' lookup of one name with
+// RangeVarCallbackForDropRelation.
+func (d *foreignDDL) dropForeignTableRoot(o *ddlOp, n parser.ObjectName, missingOK bool) (*dropObject, error) {
+	tbl, ok := o.lookupTableWithSearch(n)
+	if !ok {
+		if n.Schema != "" && !d.im.SchemaExists(n.Schema, d.dbOid) {
+			return nil, &ExecError{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", n.Schema)}
+		}
+		if _, isIndex := d.im.LookupIndex(n, d.dbOid); isIndex {
+			return nil, &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a foreign table", n.Name),
+				Hint: "Use DROP INDEX to remove an index."}
+		}
+		return nil, undefinedObject("foreign table \"%s\" does not exist", n.Name)
+	}
+	if err := dropWrongRelkind(tbl, true); err != nil {
+		return nil, err
+	}
+	owner, _ := d.im.RoleOID(tbl.Owner)
+	if !d.owns(owner) && !d.owns(d.im.SchemaOwnerOID(tbl.Schema, d.dbOid)) {
+		return nil, insufficientPrivilege("", "must be owner of foreign table %s", tbl.Name)
+	}
+	return d.dropTableObject(o, tbl), nil
+}
+
+// dropWrongRelkind is DropErrorMsgWrongType for DROP TABLE of a foreign table
+// and DROP FOREIGN TABLE of anything else.
+func dropWrongRelkind(tbl *catalog.Table, wantForeign bool) error {
+	if (tbl.ForeignServerName != "") == wantForeign {
+		return nil
+	}
+	want, hint := "a foreign table", "Use DROP TABLE to remove a table."
+	switch {
+	case !wantForeign:
+		want, hint = "a table", "Use DROP FOREIGN TABLE to remove a foreign table."
+	case tbl.IsSequence:
+		hint = "Use DROP SEQUENCE to remove a sequence."
+	case tbl.IsMatView:
+		hint = "Use DROP MATERIALIZED VIEW to remove a materialized view."
+	case tbl.View != nil:
+		hint = "Use DROP VIEW to remove a view."
+	}
+	return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not %s", tbl.Name, want), Hint: hint}
+}
+
+// inheritedChildDesc describes a child that DROP TABLE ... CASCADE takes along.
+func inheritedChildDesc(child *catalog.Table) string {
+	named := *child
+	named.Name = parser.ObjectName{Schema: child.Schema, Name: child.Name}.String()
+	return relationDependencyDesc(&named)
+}
+
+// dropFunctionTarget is the one function a DROP FUNCTION means, or nil.
+func dropFunctionTarget(rs *catalog.Routines, s *parser.DropFunctionStmt, dbOid uint32) *catalog.Routine {
+	if s.Args == nil {
+		if found := rs.LookupByName(s.Name, dbOid); len(found) == 1 {
+			return found[0]
+		}
+		return nil
+	}
+	argTypes := make([]catalog.Type, len(s.Args))
+	for i, a := range s.Args {
+		argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
+	}
+	if r, ok := rs.LookupWithArgModes(s.Name, argTypes, funcArgModes(s.Args), dbOid); ok {
+		return r
+	}
+	return nil
+}
+
+// revokeAll is RemoveRoleFromObjectACL for the wrappers, servers, functions,
+// schemas and relations of the database: REVOKE ALL ... FROM roles CASCADE.
+func (d *foreignDDL) revokeAll(o *ddlOp, roles []uint32) error {
+	var targets []aclTarget
+	for _, f := range d.im.ListForeignDataWrappers(d.dbOid) {
+		targets = append(targets, fdwACLTarget(f))
+	}
+	for _, s := range d.im.ListForeignServers(d.dbOid) {
+		targets = append(targets, serverACLTarget(s))
+	}
+	for _, p := range catalog.PGInitdbInitPrivs {
+		if catalog.BuiltinProcHasInitACL(p.ObjOID) && d.im.ProcACLText(p.ObjOID) != "" {
+			targets = append(targets, builtinACLTarget(p.ObjOID))
+		}
+	}
+	names := make([]string, len(roles))
+	for i, r := range roles {
+		names[i] = d.im.RoleNameForOID(r)
+	}
+	for _, r := range routineRegistry(o.ctx).List() {
+		if r.DBOid == d.dbOid {
+			targets = append(targets, aclRoutineTarget(r))
+		}
+	}
+	schemas := d.im.UserSchemasInDB(d.dbOid)
+	maps.Copy(schemas, d.im.BootstrapSchemas())
+	for name, oid := range schemas {
+		targets = append(targets, aclTarget{obj: ACLObject{Kind: ACLSchema, OID: oid, Name: name}, kind: catalog.ACLKindSchema,
+			name: name, owner: d.im.SchemaOwnerOID(name, d.dbOid), allowed: "UC"})
+	}
+	for _, t := range d.im.UserRelations(d.dbOid) {
+		targets = append(targets, aclRelationTarget(d.im, t))
+	}
+	for _, t := range targets {
+		if t.table != nil {
+			if err := o.revokeFromColumns(d.im, t.table, names, aclColumnBits); err != nil {
+				return err
+			}
+		}
+		if t.aclText(d.im) == "" {
+			continue
+		}
+		all, _ := aclModeFromPrivLetters(t.allowed)
+		items, err := t.items(d.im, all)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(items, func(it aclItem) bool { return it.grantee != t.owner && slices.Contains(roles, it.grantee) }) {
+			continue
+		}
+		spec := aclGrantSpec{revoke: true, cascade: true, allPrivs: true, privs: all, grantees: roles,
+			objName: t.name, class: aclClassName(t.kind)}
+		if t.obj.Kind == ACLRelation {
+			if err := o.lockPgClassRowForACL(d.im, t.obj.OID); err != nil {
+				return err
+			}
+		}
+		if err := o.changeACL(d.im, t, all, spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}

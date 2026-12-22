@@ -4,10 +4,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/common/pglz"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
@@ -178,8 +178,31 @@ var toastCols = []catalog.Column{
 	{Name: "chunk_data", Type: catalog.Type{Name: "bytea"}, Ordinal: 2},
 }
 
+// toastRelOverrides maps a main relation (database, relfilenode) to the
+// relfilenode of a real TOAST relation its pg_class row names — a PG-origin
+// table replayed onto a goopg standby. Set by the catalog reload
+// (RegisterToastRelOverride); everything else uses the synthetic offset.
+// M0149-0029c slice 1.
+var toastRelOverrides sync.Map // toastOverrideKey -> uint32
+
+type toastOverrideKey struct{ db, rel uint32 }
+
+// RegisterToastRelOverride records that the TOAST data of mainRel lives in the
+// relation file toastFileOID of the same database (0 clears the override).
+func RegisterToastRelOverride(mainRel storage.RelFileNode, toastFileOID uint32) {
+	k := toastOverrideKey{mainRel.DBOid, mainRel.RelOid}
+	if toastFileOID == 0 {
+		toastRelOverrides.Delete(k)
+		return
+	}
+	toastRelOverrides.Store(k, toastFileOID)
+}
+
 // ToastRelFor returns the RelFileNode of the TOAST table for mainRel.
 func ToastRelFor(mainRel storage.RelFileNode) storage.RelFileNode {
+	if v, ok := toastRelOverrides.Load(toastOverrideKey{mainRel.DBOid, mainRel.RelOid}); ok {
+		return storage.RelFileNode{TblOid: mainRel.TblOid, DBOid: mainRel.DBOid, RelOid: v.(uint32), Fork: storage.MainFork}
+	}
 	return storage.RelFileNode{
 		DBOid:  mainRel.DBOid,
 		RelOid: mainRel.RelOid + toastRelOIDOffset,
@@ -359,7 +382,7 @@ func toastStore(ctx *Context, toastRel storage.RelFileNode, data []byte, compres
 		if err != nil {
 			return nil, err
 		}
-		tuple := storage.NewHeapTuple(ctx.Tx.XID, storage.InvalidTransactionID, body)
+		tuple := storage.NewHeapTuple(effectiveWriterXID(ctx), storage.InvalidTransactionID, body)
 		tuple.Header.SetNatts(len(toastCols))
 		tuple.Header.Infomask |= storage.HeapXmaxInvalid
 			// M0129-S8.3c: stamp the inserting command id (cmin).
@@ -528,7 +551,7 @@ func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([
 			if err != nil {
 				continue
 			}
-			if !transam.TupleVisible(t.Header, ctx.Snap, ctx.Tx.XID, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
+			if !ctx.tupleVisible(&t.Header) {
 				continue
 			}
 			row, err := DecodeHeapTupleRow(toastCols, t, nil)

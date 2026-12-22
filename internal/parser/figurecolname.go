@@ -39,6 +39,9 @@ func figureColnameInternal(e Expr) (string, int) {
 		// p))[1]` is regexp_matches, `(array[1,2])[1]` is array.
 		return figureColnameInternal(x.Base)
 	case *FuncCall:
+		if x.Operator != nil {
+			return "", 0
+		}
 		return x.Name.Name, 2
 	case *CastExpr:
 		name, strength := figureColnameInternal(x.Operand)
@@ -47,7 +50,9 @@ func figureColnameInternal(e Expr) (string, int) {
 			// keyword CHAR is SystemTypeName("bpchar"). The grammar folds
 			// both into Name "char" and tells them apart only by the bare
 			// keyword's implicit length-1 typmod (typmodsFor).
-			if x.Type.Schema == "" && x.Type.Name == "char" && len(x.Typmods) == 0 {
+			// A qualified name is never the keyword (M0149-0001h1a37), and the
+			// label ignores an array tail (systemTypeColname).
+			if elem, _ := trimArrayTail(x.Type.Name); elem == "char" && (x.Type.Schema != "" || len(x.Typmods) == 0) {
 				return "char", 1
 			}
 			return systemTypeColname(x.Type), 1

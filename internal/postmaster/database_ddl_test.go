@@ -58,11 +58,22 @@ func TestExtractFirstIdentifier(t *testing.T) {
 		"tpch,more":        "tpch",
 		"":                 "",
 		"   ":              "",
+		// scan.l xddouble: "" inside a quoted identifier is one quote;
+		// backslashes are ordinary (M0095-0004b3).
+		`"a""b"`:              `a"b`,
+		`"e"""`:               `e"`,
+		`"c\""d" TEMPLATE x`:  `c\"d`,
+		"\"f\x01g\"":           "f\x01g",
 	}
 	for in, want := range cases {
 		if got := extractFirstIdentifier(in); got != want {
 			t.Errorf("extractFirstIdentifier(%q) = %q, want %q", in, got, want)
 		}
+	}
+	// The span ends after the closing quote, so option parsing starts at
+	// the right place.
+	if _, end := extractFirstIdentifierSpan(` "a""b" ENCODING x`); end != 7 {
+		t.Errorf("span end = %d, want 7", end)
 	}
 }
 
@@ -268,13 +279,24 @@ func TestTryHandleDatabaseDDLAlterDatabaseConfigFromCurrent(t *testing.T) {
 		t.Fatalf("ALTER DATABASE postgres SET work_mem FROM CURRENT (nil resolver): handled=%v err=%v", handled, err)
 	}
 
-	// A database other than the connection's own live database is a silent
-	// no-op — the resolver must never be consulted (a nil resolver here must
-	// NOT error), mirroring applyAlterDatabaseConfig's identical restriction
-	// for the literal-value forms.
+	// Any existing database can be altered from any connection, as in PG
+	// (AlterDatabaseSet); a database that does not exist is 3D000, raised
+	// before FROM CURRENT is resolved. M0122-0008a.
 	handled, _, err = s.tryHandleDatabaseDDL("ALTER DATABASE otherdb SET work_mem FROM CURRENT", "postgres", "", nil)
+	if !handled || err == nil || err.Error() != `database "otherdb" does not exist` {
+		t.Fatalf("ALTER DATABASE otherdb (missing) SET work_mem FROM CURRENT: handled=%v err=%v", handled, err)
+	}
+	im = s.cfg.Catalog.(*catalog.InMemory)
+	if _, cerr := im.CreateDatabase("otherdb", catalog.BootstrapSuperuserOID); cerr != nil {
+		t.Fatalf("CreateDatabase(otherdb): %v", cerr)
+	}
+	handled, _, err = s.tryHandleDatabaseDDL("ALTER DATABASE otherdb SET work_mem FROM CURRENT", "postgres", "", resolver)
 	if !handled || err != nil {
 		t.Fatalf("ALTER DATABASE otherdb SET work_mem FROM CURRENT: handled=%v err=%v", handled, err)
+	}
+	otherOid, _ := im.DatabaseDisplayOIDByName("otherdb")
+	if got := im.DatabaseConfigEntries(otherOid); len(got) != 1 {
+		t.Errorf("DatabaseConfigEntries(otherdb) = %v, want one entry", got)
 	}
 }
 
@@ -758,13 +780,12 @@ func TestTryHandleDatabaseDDLCreatePlainTableTemplateCopies(t *testing.T) {
 	}
 }
 
-// TestTryHandleDatabaseDDLCreateTemplateWithIndexErrors pins the still-
-// rejected shape: a template containing an INDEX cannot be copied by this
-// bounded slice (no index-file cloning implemented yet) even though its
-// table alone would otherwise qualify — must fail LOUDLY with a typed
-// FeatureNotSupported error, not silently produce an empty or a
-// partially-copied database.
-func TestTryHandleDatabaseDDLCreateTemplateWithIndexErrors(t *testing.T) {
+// TestTryHandleDatabaseDDLCreateTemplateWithIndexCopies pins that a template
+// whose table carries an index is copied with the index: the copy registers
+// an index of the same OID and name on the copied table in the new database
+// (PG copies every relation of the template). M0149-0029a; before, this
+// shape was refused with FeatureNotSupported.
+func TestTryHandleDatabaseDDLCreateTemplateWithIndexCopies(t *testing.T) {
 	s := newTestRoleServer()
 	im := s.cfg.Catalog.(*catalog.InMemory)
 
@@ -777,19 +798,29 @@ func TestTryHandleDatabaseDDLCreateTemplateWithIndexErrors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTable under idxsrc: %v", err)
 	}
-	if _, err := im.CreateIndex(parser.ObjectName{Name: "t_id_idx"}, tbl, []string{"id"}, false, "btree", false, srcOid); err != nil {
+	srcIdx, err := im.CreateIndex(parser.ObjectName{Name: "t_id_idx"}, tbl, []string{"id"}, true, "btree", false, srcOid)
+	if err != nil {
 		t.Fatalf("CreateIndex under idxsrc: %v", err)
 	}
 
-	handled, _, err := s.tryHandleDatabaseDDL("CREATE DATABASE foo TEMPLATE idxsrc", "postgres", "", nil)
-	if !handled || err == nil {
-		t.Fatalf("CREATE DATABASE foo TEMPLATE idxsrc: handled=%v err=%v, want a typed error", handled, err)
+	if handled, _, err := s.tryHandleDatabaseDDL("CREATE DATABASE foo TEMPLATE idxsrc", "postgres", "", nil); !handled || err != nil {
+		t.Fatalf("CREATE DATABASE foo TEMPLATE idxsrc: handled=%v err=%v", handled, err)
 	}
-	if got := databaseDDLErrorSQLState(err); got != errcodes.FeatureNotSupported {
-		t.Errorf("SQLSTATE = %q, want %q", got, errcodes.FeatureNotSupported)
+	newOid := im.DatabaseOid("foo")
+	var got *catalog.Index
+	for _, idx := range im.AllIndexes(newOid) {
+		if idx.Name == "t_id_idx" {
+			got = idx
+		}
 	}
-	if im.HasDatabase("foo") {
-		t.Error("CREATE DATABASE foo TEMPLATE idxsrc: database was registered despite the error")
+	if got == nil {
+		t.Fatal("copied database has no index t_id_idx")
+	}
+	if got.OID != srcIdx.OID || !got.Unique || got.DBOid != newOid {
+		t.Errorf("copied index = {OID %d unique %v db %d}, want {OID %d unique true db %d}", got.OID, got.Unique, got.DBOid, srcIdx.OID, newOid)
+	}
+	if got.Table == nil || got.Table.DBOid != newOid || got.Table == tbl {
+		t.Errorf("copied index is not attached to the copied table (table %+v)", got.Table)
 	}
 }
 

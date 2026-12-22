@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // Missing continuation records at the end of crash recovery (M0149-0017a).
@@ -162,7 +164,7 @@ func WriteOverwriteContrecord(walDir string, segSize int64, mc MissingContrecord
 	segNo := page / uint64(segSize)
 	segOff := int64(page % uint64(segSize))
 	path := filepath.Join(walDir, FormatSegmentNameTLI(segNo, mc.TLI))
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, fileperm.File())
 	if err != nil {
 		return 0, fmt.Errorf("wal: open %s: %w", path, err)
 	}

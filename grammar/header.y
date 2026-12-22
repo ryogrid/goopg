@@ -79,5 +79,11 @@ import (
 	ua     UpdateAssign
 	nwd    NamedWindowDef
 	nwds   []NamedWindowDef
+	fopts  []FDWOptionChange
+	fopt   FDWOptionChange
+	ffuncs []FDWFuncOption
+	ffunc  FDWFuncOption
+	strp   *string
+	rspec  RoleSpec
 	list   []any            // heterogeneous lists, mirroring PG's untyped List
 }

@@ -205,17 +205,26 @@ func (nm *explainNames) name(src int16) string {
 // truthful to print.
 func (nm *explainNames) column(src int16, colName string, prefix bool) string {
 	if !prefix {
-		return colName
+		return explainIdent(colName)
 	}
 	rtid, ok := nm.bySrc[src]
 	if !ok {
-		return colName
+		return explainIdent(colName)
 	}
 	rel := nm.bySource[rtid]
 	if rel == "" || !nm.cols[rtid][colName] {
-		return colName
+		return explainIdent(colName)
 	}
-	return rel + "." + colName
+	return explainIdent(rel) + "." + explainIdent(colName)
+}
+
+// explainIdent is quote_identifier. A name that is the text of an expression,
+// as goopg gives to some computed columns, is left alone.
+func explainIdent(name string) string {
+	if name == "" || strings.ContainsAny(name, "(?*") {
+		return name
+	}
+	return pgQuoteIdent(name)
 }
 
 // columnIn is column resolved against the node being rendered, the way
@@ -233,7 +242,7 @@ func (nm *explainNames) column(src int16, colName string, prefix bool) string {
 // scope names the column.
 func (nm *explainNames) columnIn(at optimizer.Node, src int16, colName string, prefix bool) string {
 	if !prefix || nm == nil {
-		return colName
+		return explainIdent(colName)
 	}
 	if q := nm.columnInScope(at, src, colName); q != "" {
 		return q
@@ -253,7 +262,7 @@ func (nm *explainNames) columnInScope(at optimizer.Node, src int16, colName stri
 	for n := at; n != nil; n = nm.parent[nodePtr(n)] {
 		if rtid, ok := nm.scopeSources(n)[src]; ok {
 			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
-				return rel + "." + colName
+				return explainIdent(rel) + "." + explainIdent(colName)
 			}
 		}
 		// M0146-0042: then every other relation the scope binds to src. An
@@ -264,7 +273,7 @@ func (nm *explainNames) columnInScope(at optimizer.Node, src int16, colName stri
 		// relation that has the column is the one the reference names.
 		for _, rtid := range nm.scopeLists[nodePtr(n)][src] {
 			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
-				return rel + "." + colName
+				return explainIdent(rel) + "." + explainIdent(colName)
 			}
 		}
 		if p := nm.parent[nodePtr(n)]; p != nil && explainLevelBoundary(p) {
@@ -364,7 +373,7 @@ func (nm *explainNames) scopeSources(n optimizer.Node) map[int16]int32 {
 			return
 		}
 		_, isSetOp := x.(*optimizer.SetOp)
-		for _, c := range planChildren(x) {
+		for _, c := range nameChildren(x) {
 			walk(c, false, belowSetOp || isSetOp)
 		}
 	}
@@ -404,11 +413,15 @@ func (nm *explainNames) collect(n optimizer.Node) {
 	// M0146-0109: multi-row VALUES nodes, in walk order, for their
 	// `"*VALUES*"` label numbering.
 	var valuesNodes []optimizer.Node
+	var foreignJoins []*optimizer.ForeignScan
 	cteWalked := map[string]bool{}
 	var walk func(optimizer.Node)
 	walk = func(node optimizer.Node) {
 		if node == nil {
 			return
+		}
+		if fs, ok := node.(*optimizer.ForeignScan); ok && fs.Rels != nil {
+			foreignJoins = append(foreignJoins, fs)
 		}
 		// M0146-0042: a CTE referenced twice can hang a separate copy of
 		// its body under each reference, while EXPLAIN prints one
@@ -462,7 +475,7 @@ func (nm *explainNames) collect(n optimizer.Node) {
 				found = append(found, entry{rtid: rtid, src: src, base: base, node: node})
 			}
 		}
-		for _, c := range planChildren(node) {
+		for _, c := range nameChildren(node) {
 			if c != nil {
 				if _, ok := nm.parent[nodePtr(c)]; !ok {
 					nm.parent[nodePtr(c)] = node
@@ -500,6 +513,11 @@ func (nm *explainNames) collect(n optimizer.Node) {
 	for _, e := range found {
 		nm.register(e.rtid, e.base, e.node)
 	}
+	defer func() {
+		for _, fs := range foreignJoins {
+			nm.collectLocalJoin(fs)
+		}
+	}()
 
 	// M0128-P5.1: assign per-node disambiguated labels for the EXPLAIN
 	// node label ("Seq Scan on <name>"). This is a separate pass from
@@ -626,6 +644,14 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 			return p.Alias, true
 		}
 		return "generate_series", true
+	case *optimizer.ForeignScan:
+		if p.Rels != nil {
+			return "", false // its relations have the names
+		}
+		if p.Alias != "" {
+			return p.Alias, true
+		}
+		return strings.ToLower(p.Table.Name), true
 	case *optimizer.SeqScan:
 		if p.Alias != "" {
 			return p.Alias, true
@@ -695,7 +721,7 @@ func explainSingleSourceIdx(n optimizer.Node) (int16, bool) {
 	}
 	var src int16
 	for _, c := range n.Output() {
-		if c.SourceTableIdx == 0 {
+		if c.SourceTableIdx == 0 || c.Resjunk {
 			continue
 		}
 		if src == 0 {
@@ -720,6 +746,8 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 	var rtid int32
 	switch p := n.(type) {
 	case *optimizer.SeqScan:
+		rtid = p.RTID
+	case *optimizer.ForeignScan:
 		rtid = p.RTID
 	case *optimizer.IndexScan:
 		rtid = p.RTID
@@ -813,7 +841,7 @@ func (nm *explainNames) resolveLabelInAncestorSrc(anc optimizer.Node, colName st
 				}
 			}
 		}
-		for _, c := range planChildren(node) {
+		for _, c := range nameChildren(node) {
 			walk(c)
 		}
 	}
@@ -846,7 +874,7 @@ func (nm *explainNames) resolveInAncestor(anc optimizer.Node, colName string) st
 				}
 			}
 		}
-		for _, c := range planChildren(node) {
+		for _, c := range nameChildren(node) {
 			walk(c)
 		}
 		// A-01(ii) cut 2 (F3): same Expr-hanging bodies as collect —
@@ -892,7 +920,7 @@ func explainIsScanNode(n optimizer.Node) bool {
 	switch n.(type) {
 	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.IndexOnlyScan,
 		*optimizer.CTEScan, *optimizer.MaterializedCTEScan,
-		*optimizer.BitmapHeapScan:
+		*optimizer.BitmapHeapScan, *optimizer.ForeignScan:
 		return true
 	}
 	return false
@@ -1101,7 +1129,7 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 			if rel == "" || !nm.cols[rtid][col] {
 				return ""
 			}
-			return rel + "." + col
+			return explainIdent(rel) + "." + explainIdent(col)
 		}
 	}
 	return ""

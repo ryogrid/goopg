@@ -70,9 +70,9 @@ func aggregateSchemaName(cat catalog.Catalog, agg *catalog.UserAggregate) string
 	return "public"
 }
 
-func pgAggregateRel() storage.RelFileNode {
+func pgAggregateRel(ctx *Context) storage.RelFileNode {
 	return storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
+		DBOid:  tableCatalogHeapDBOid(ctx),
 		RelOid: catalog.AggregateRelationId,
 		Fork:   storage.MainFork,
 	}
@@ -89,7 +89,7 @@ func writeAggregateCatalogRows(ctx *Context, agg *catalog.UserAggregate, schema 
 	if err := syncRoutineToCatalogHeap(ctx, routineForAggregate(ctx.Catalog, agg, schema)); err != nil {
 		return err
 	}
-	tid, err := writeHeapRowCanonical(ctx, pgAggregateRel(), pgAggregateColumnsPG18(), buildUserPGAggregateRow(ctx, agg))
+	tid, err := writeHeapRowCanonical(ctx, pgAggregateRel(ctx), pgAggregateColumnsPG18(), buildUserPGAggregateRow(ctx, agg))
 	if err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func deleteAggregateCatalogRows(ctx *Context, aggOID uint32) {
 		return
 	}
 	_ = deleteRoutineCatalogHeapRow(ctx, aggOID)
-	stampCatalogRows(ctx, pgAggregateRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgAggregateRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		if len(data) < 4 {
 			return false
 		}

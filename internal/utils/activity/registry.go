@@ -6,6 +6,7 @@ package activity
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -748,10 +749,11 @@ var waitTypeStringCode = map[string]uint32{
 	WaitTypeBufferPin: 8 << 16,
 
 	WaitTypeInjectionPoint: 9 << 16,
+	WaitTypeExtension:      10 << 16,
 }
 
 // waitTypeCodeString maps high-word code back to string (built from waitTypeStringCode).
-var waitTypeCodeString [10]string
+var waitTypeCodeString [11]string
 
 var waitEventStringCode = map[string]uint32{
 	// IO events
@@ -871,6 +873,7 @@ var (
 	customWaitMu   sync.RWMutex
 	customWaitCode = map[string]uint32{}
 	customWaitName = map[uint32]string{}
+	extensionWaits []string // in order of registration
 )
 
 // RegisterCustomWaitEvent makes name usable as a wait_event string and
@@ -888,6 +891,24 @@ func RegisterCustomWaitEvent(name string) uint32 {
 	customWaitCode[name] = c
 	customWaitName[c] = name
 	return c
+}
+
+// RegisterExtensionWaitEvent is WaitEventExtensionNew: it makes name usable with
+// WaitTypeExtension and lists it in pg_wait_events.
+func RegisterExtensionWaitEvent(name string) {
+	RegisterCustomWaitEvent(name)
+	customWaitMu.Lock()
+	defer customWaitMu.Unlock()
+	if !slices.Contains(extensionWaits, name) {
+		extensionWaits = append(extensionWaits, name)
+	}
+}
+
+// ExtensionWaitEvents is GetWaitEventCustomNames(PG_WAIT_EXTENSION).
+func ExtensionWaitEvents() []string {
+	customWaitMu.RLock()
+	defer customWaitMu.RUnlock()
+	return slices.Clone(extensionWaits)
 }
 
 // ——— Package-level goroutine → (ActivityRegistry, procNum) map ———————————
@@ -989,4 +1010,38 @@ func lookupCurrentGoroutineLegacy() (*ActivityRegistry, int32, bool) {
 		return nil, 0, false
 	}
 	return entry.reg, entry.procNum, true
+}
+
+// LogContext is what elog reads from MyProcPort and debug_query_string for
+// one backend: the fields of its log_line_prefix and its STATEMENT line.
+type LogContext struct {
+	PID      string
+	Database string
+	User     string
+	AppName  string
+	Query    string // the statement being run, or the last one when idle
+	// BackendStart is the backend's start (unix nanos; 0 when unknown), for
+	// csvlog/jsonlog session_start and session_id.
+	BackendStart int64
+	BackendType  string
+}
+
+// LogContext returns procNum's LogContext. ok is false for a free slot.
+func (r *ActivityRegistry) LogContext(procNum int32) (lc LogContext, ok bool) {
+	if procNum < 0 || int(procNum) >= len(r.slots) {
+		return lc, false
+	}
+	c := r.slots[procNum].cold.Load()
+	if c == nil {
+		return lc, false
+	}
+	lc = LogContext{PID: c.PID, Database: c.DatName, User: c.UserName,
+		BackendStart: c.BackendStart, BackendType: c.BackendType}
+	if p := c.ApplicationName.Load(); p != nil {
+		lc.AppName = *p
+	}
+	if q := c.Query.Load(); q != nil {
+		lc.Query = *q
+	}
+	return lc, true
 }

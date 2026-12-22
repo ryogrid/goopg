@@ -601,8 +601,10 @@ func TestPgSettingsEnableGUCsCompleteAndSorted(t *testing.T) {
 	var prevName string
 	for _, row := range tbl.VirtualRows() {
 		name := row[0]
-		// Overall name-sort contract (mirrors PG's sorted GUC table).
-		if prevName != "" && name < prevName {
+		// Overall name-sort contract: PG's GUC table is sorted by
+		// guc_name_compare, case-insensitively (data_sync_retry precedes
+		// DateStyle on PostgreSQL 18.3).
+		if prevName != "" && strings.ToLower(name) < strings.ToLower(prevName) {
 			t.Errorf("pg_settings rows not name-sorted: %q precedes %q", prevName, name)
 		}
 		prevName = name

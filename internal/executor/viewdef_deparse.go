@@ -37,6 +37,7 @@ type viewDeparser struct {
 	buf         []byte
 	indentLevel int
 	cat         *catalog.InMemory
+	db          uint32
 	visible     func(schema, name string) bool
 	pretty      bool
 	rtes        []*vdRTE
@@ -50,25 +51,20 @@ type vdRTE struct {
 	relname string // relation RTEs: generate_relation_name's text
 	cols    []string
 	types   []string // catalog type names, relation RTEs only
+	dropped bool     // a column of the relation was dropped
 }
 
 // deparseViewDef returns view's pg_get_viewdef text (with the trailing ';'),
 // or ok=false when the stored body falls outside the supported subset.
 // pretty is pg_get_viewdef's second argument (psql's \d+ passes true):
-// PRETTYFLAG_PAREN elides operator parentheses by precedence (isSimpleNode),
-// which this file does not model yet, so a pretty request is served only for
-// queries without operator expressions — where both modes print the same.
+// PRETTYFLAG_PAREN elides operator parentheses by precedence (isSimpleNode).
 // visible is RelationIsVisible over the session's search_path (schema ""
 // is public); a relation it does not reach prints schema-qualified.
-func deparseViewDef(view *catalog.Table, cat *catalog.InMemory, visible func(schema, name string) bool, pretty bool) (string, bool) {
+func deparseViewDef(view *catalog.Table, cat *catalog.InMemory, db uint32, visible func(schema, name string) bool, pretty bool) (string, bool) {
 	if view == nil || view.ViewDef == "" || cat == nil {
 		return "", false
 	}
-	stmts, err := parser.Parse(view.ViewDef)
-	if err != nil || len(stmts) != 1 {
-		return "", false
-	}
-	sel, ok := stmts[0].(*parser.SelectStmt)
+	sel, ok := viewDefSelect(view)
 	if !ok {
 		return "", false
 	}
@@ -76,13 +72,34 @@ func deparseViewDef(view *catalog.Table, cat *catalog.InMemory, visible func(sch
 	for _, c := range view.Columns {
 		colnames = append(colnames, c.Name)
 	}
-	d := &viewDeparser{cat: cat, visible: visible, ok: true, pretty: pretty}
+	d := &viewDeparser{cat: cat, db: db, visible: visible, ok: true, pretty: pretty}
 	d.selectQuery(sel, colnames)
 	if !d.ok {
 		return "", false
 	}
 	return string(d.buf) + ";", true
 }
+
+// viewDefSelect is the view's defining SELECT. ViewDef is the captured SQL
+// text until a restart; the catalog reload then stores pg_rewrite.ev_action
+// there, which for a canonical rule is the node tree `({QUERY ...})` and not
+// SQL. The reload also rebuilds view.View from that tree
+// (nodes.RebuildViewQuery), so a node-tree ViewDef deparses from the rebuilt
+// AST instead of being parsed. M0149-0001h1a81b.
+func viewDefSelect(view *catalog.Table) (*parser.SelectStmt, bool) {
+	if viewDefIsNodeTree(view.ViewDef) {
+		return view.View, view.View != nil
+	}
+	stmts, err := parser.Parse(view.ViewDef)
+	if err != nil || len(stmts) != 1 {
+		return nil, false
+	}
+	sel, ok := stmts[0].(*parser.SelectStmt)
+	return sel, ok
+}
+
+// viewDefIsNodeTree reports a ViewDef holding a canonical rule action.
+func viewDefIsNodeTree(def string) bool { return strings.HasPrefix(def, "({") }
 
 func (d *viewDeparser) fail() { d.ok = false }
 
@@ -175,7 +192,7 @@ func (d *viewDeparser) selectQuery(sel *parser.SelectStmt, colnames []string) {
 	if sel.Distinct {
 		d.appendString(" DISTINCT")
 	}
-	d.targetList(sel.Targets, colnames)
+	d.targetList(d.expandStar(sel.Targets, colnames), colnames)
 	d.fromClause(sel.From)
 	if sel.Where != nil {
 		d.contextKeyword(" WHERE ", -prettyIndentStd, prettyIndentStd, 1)
@@ -261,7 +278,7 @@ func (d *viewDeparser) buildRangeTable(from []parser.RangeVar) {
 				d.fail()
 				return
 			}
-			tbl, found := d.cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
+			tbl, found := d.cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, d.db)
 			if !found || d.visible == nil {
 				d.fail()
 				return
@@ -287,6 +304,7 @@ func (d *viewDeparser) buildRangeTable(from []parser.RangeVar) {
 					typ = ""
 				}
 				r.types = append(r.types, typ)
+				r.dropped = r.dropped || c.Dropped
 			}
 		}
 		d.rtes = append(d.rtes, r)
@@ -303,9 +321,27 @@ func figureColname(t parser.ResTarget) string {
 	case *parser.ColumnRef:
 		return e.Column
 	case *parser.FuncCall:
-		return e.Name.Name
+		if e.Operator == nil {
+			return e.Name.Name
+		}
 	}
 	return "?column?"
+}
+
+// expandStar replaces a lone `*` over one relation by the columns it stood for
+// when the view was made: the first ones, as columns are only added at the end.
+func (d *viewDeparser) expandStar(targets []parser.ResTarget, colnames []string) []parser.ResTarget {
+	if len(targets) != 1 || len(d.rtes) != 1 || d.rtes[0].dropped || d.rtes[0].types == nil || len(colnames) > len(d.rtes[0].cols) {
+		return targets
+	}
+	if star, ok := targets[0].Expr.(*parser.StarExpr); !ok || star.Table != "" && star.Table != d.rtes[0].refname {
+		return targets
+	}
+	out := make([]parser.ResTarget, len(colnames))
+	for i := range out {
+		out[i].Expr = &parser.ColumnRef{Column: d.rtes[0].cols[i]}
+	}
+	return out
 }
 
 // targetList is get_target_list with WRAP_COLUMN_DEFAULT (every target after
@@ -366,7 +402,7 @@ func (d *viewDeparser) fromItem(rv parser.RangeVar, r *vdRTE) {
 	switch {
 	case rv.Subquery != nil:
 		d.appendString("(")
-		sub := &viewDeparser{cat: d.cat, visible: d.visible, ok: true, pretty: d.pretty, indentLevel: d.indentLevel}
+		sub := &viewDeparser{cat: d.cat, db: d.db, visible: d.visible, ok: true, pretty: d.pretty, indentLevel: d.indentLevel}
 		sub.selectQuery(rv.Subquery, nil)
 		if !sub.ok {
 			d.fail()
@@ -588,9 +624,9 @@ func (d *viewDeparser) expr(e parser.Expr) {
 		}
 		d.appendString(strconv.FormatInt(x.Value, 10))
 	case *parser.BinaryOp:
+		open, end := "(", ")"
 		if d.pretty {
-			d.fail()
-			return
+			open, end = "", ""
 		}
 		switch x.Op {
 		case parser.OpAnd, parser.OpOr:
@@ -606,25 +642,25 @@ func (d *viewDeparser) expr(e parser.Expr) {
 				args = append(args, n)
 			}
 			flatten(x)
-			d.appendString("(")
+			d.appendString(open)
 			for i, a := range args {
 				if i > 0 {
 					d.appendString(" " + x.Op.String() + " ")
 				}
-				d.expr(a)
+				d.operand(a, x, i == 0)
 			}
-			d.appendString(")")
+			d.appendString(end)
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod,
 			parser.OpEq, parser.OpLt, parser.OpGt, parser.OpLe, parser.OpGe, parser.OpNe:
 			if !vdOperandOK(x.Left) || !vdOperandOK(x.Right) {
 				d.fail()
 				return
 			}
-			d.appendString("(")
-			d.expr(x.Left)
+			d.appendString(open)
+			d.operand(x.Left, x, true)
 			d.appendString(" " + x.Op.String() + " ")
-			d.expr(x.Right)
-			d.appendString(")")
+			d.operand(x.Right, x, false)
+			d.appendString(end)
 		default:
 			d.fail()
 		}
@@ -633,6 +669,33 @@ func (d *viewDeparser) expr(e parser.Expr) {
 	default:
 		d.fail()
 	}
+}
+
+// operand is get_rule_expr_paren for an argument of the operator parent.
+func (d *viewDeparser) operand(e parser.Expr, parent *parser.BinaryOp, first bool) {
+	op, ok := e.(*parser.BinaryOp)
+	if !d.pretty || !ok || vdSimpleOperand(op.Op, parent.Op, first) {
+		d.expr(e)
+		return
+	}
+	d.appendString("(")
+	d.expr(e)
+	d.appendString(")")
+}
+
+// vdSimpleOperand is isSimpleNode for an operator below another one.
+func vdSimpleOperand(op, parent parser.OpCode, first bool) bool {
+	low := func(o parser.OpCode) bool { return o == parser.OpAdd || o == parser.OpSub }
+	high := func(o parser.OpCode) bool { return o == parser.OpMul || o == parser.OpDiv || o == parser.OpMod }
+	switch {
+	case parent == parser.OpAnd || parent == parser.OpOr:
+		return op != parser.OpOr || parent == parser.OpOr
+	case low(parent):
+		return high(op) || low(op) && first
+	case high(parent):
+		return high(op) && first
+	}
+	return false
 }
 
 // vdOperandOK limits operator operands to forms whose deparse needs no type
@@ -657,6 +720,10 @@ func (d *viewDeparser) funcArg(a parser.Expr) {
 
 // funcCall is get_func_expr / get_agg_expr for a plain or aggregate call.
 func (d *viewDeparser) funcCall(f *parser.FuncCall) {
+	if f.Operator != nil {
+		d.operatorCall(f)
+		return
+	}
 	if f.Over != nil || f.Name.Schema != "" {
 		d.fail()
 		return
@@ -701,6 +768,29 @@ func (d *viewDeparser) funcCall(f *parser.FuncCall) {
 		d.expr(f.Filter)
 		d.appendString(")")
 	}
+}
+
+// operatorCall is get_oper_expr for an operator made by CREATE OPERATOR.
+func (d *viewDeparser) operatorCall(f *parser.FuncCall) {
+	if d.pretty || f.Operator.Quantifier != "" {
+		d.fail()
+		return
+	}
+	d.appendString("(")
+	for i, a := range f.Args {
+		if !vdOperandOK(a) {
+			d.fail()
+			return
+		}
+		if i > 0 || len(f.Args) == 1 {
+			d.appendString(f.Operator.String() + " ")
+		}
+		d.expr(a)
+		if i < len(f.Args)-1 {
+			d.appendString(" ")
+		}
+	}
+	d.appendString(")")
 }
 
 // sortOptions is get_rule_orderby's decoration: ASC default prints nothing
@@ -871,7 +961,7 @@ func relationVisibleFunc(ctx *Context, cat *catalog.InMemory) func(schema, name 
 			return false
 		}
 		for _, s := range path {
-			t, ok := cat.LookupTable(parser.ObjectName{Schema: s, Name: name})
+			t, ok := cat.LookupTable(parser.ObjectName{Schema: s, Name: name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 			if !ok {
 				continue
 			}

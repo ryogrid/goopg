@@ -137,6 +137,7 @@ func markScanBorrowChain(op Operator) {
 			o.borrowRows = true
 			return
 		case *projectOp:
+			o.copyComputed = true
 			op = o.child
 		case *joinOp:
 			if o.plan != nil && o.plan.Algo == optimizer.JoinAlgoNestedLoop {
@@ -187,6 +188,13 @@ func markScanBorrowChain(op Operator) {
 			if o.streaming && len(o.plan.MergeKeys) == 0 {
 				markScanBorrowChain(o.left)
 				markScanBorrowChain(o.right)
+			}
+			return
+		case *asyncAppendOp:
+			for _, m := range o.members {
+				if m.areq == nil {
+					markScanBorrowChain(m.op)
+				}
 			}
 			return
 		default:

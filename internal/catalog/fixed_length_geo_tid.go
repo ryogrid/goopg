@@ -7,7 +7,7 @@ import "sync/atomic"
 // (internal/utils/adt/fixedgeo), not as goopg's older varlena text. A heap
 // value carries no format marker, so the unit is the cluster, as for
 // null_keyed_index_entries: initdb of a capable binary lists the feature in
-// global/pg_goopg_features and open sets this flag from it. Older clusters
+// goopg_features (formerly global/pg_goopg_features) and open sets this flag from it. Older clusters
 // keep the flag off and keep reading and writing varlena, so no stored value
 // changes meaning. PhysicalTypeIsVarlena / PhysicalTypeAlign, the executor's
 // heap codec and the pgoutput decoder all consult it. M0149-0001k.

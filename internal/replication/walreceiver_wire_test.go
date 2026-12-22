@@ -66,6 +66,9 @@ func TestWalReceiverStreamsRecordsToLocalWAL(t *testing.T) {
 			t.Fatalf("primary Append: %v", err)
 		}
 	}
+	if err := primaryWAL.FlushUpTo(primaryWAL.WrittenLSN()); err != nil { // only flushed WAL is sent
+		t.Fatal(err)
+	}
 
 	// Wait for the receiver to durably append all three.
 	deadline := time.Now().Add(3 * time.Second)

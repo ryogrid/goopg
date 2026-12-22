@@ -684,6 +684,9 @@ func (o *bitmapHeapScanOp) openPrep(ctx *Context) error {
 	}
 	o.ctx = ctx
 	o.tbl = o.plan.Table
+	if err := refuseForeignHeap(ctx, o.tbl); err != nil {
+		return err
+	}
 	o.rel = ctx.Catalog.RelFileNode(o.plan.Table)
 
 	// Resolve columns for decode.
@@ -1060,7 +1063,7 @@ func (o *bitmapHeapScanOp) fetchOneTupleLocked(block storage.BlockNumber, offset
 	}
 
 	// Follow HOT chain + MVCC visibility.
-	tuple, liveSlot, found := followHOTChainNoCopy(o.pageBuf, offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore())
+	tuple, liveSlot, found := followHOTChainNoCopy(o.pageBuf, offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.subxactResolver())
 	if !found {
 		// Present but invisible (a concurrent insert, or deleted at our
 		// snapshot): remember its inserter for the SSI phantom conflict-out.
@@ -1125,7 +1128,7 @@ func (o *bitmapHeapScanOp) fetchOneTupleLocked(block storage.BlockNumber, offset
 //
 //  1. resjunk ctid (M0128-P6.1): when wireRowMarkCtidColumns extended the
 //     scan's schema past the table's own columns, the trailing slots carry
-//     this tuple's TID as a "(block,offset)" string datum so it rides the
+//     this tuple's TID (scanCtidDatum) so it rides the
 //     row through the plan tree to lockRowsOp's CtidResno read.
 //  2. slot side-channel: hasCTID/ctidBlock/ctidOff on the emitted slot —
 //     the same stamp seqScanOp applies (M0097-0038), consumed by
@@ -1142,10 +1145,10 @@ func (o *bitmapHeapScanOp) emitRow(block storage.BlockNumber, offset uint16) Tup
 	if o.borrowRows && len(o.plan.Output()) == len(o.scanRow) {
 		row = o.scanRow
 	} else {
-		row = cloneRowOwned(o.scanRow)
+		row = cloneRowOwnedPrefixRoom(o.scanRow, len(o.scanRow), max(0, len(o.plan.Output())-len(o.cols)))
 	}
 	for i := len(o.cols); i < len(o.plan.Output()); i++ {
-		row = append(row, NewStringDatum(fmt.Sprintf("(%d,%d)", block, offset)))
+		row = append(row, scanCtidDatum(&o.plan.Output()[i], storage.ItemPointer{Block: block, Offset: offset}))
 	}
 	o.slot = MaterializedSlot{schema: o.plan.Output(), row: row}
 	o.slot.hasCTID = true

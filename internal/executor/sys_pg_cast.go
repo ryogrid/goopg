@@ -47,12 +47,9 @@ func buildPGCastRow(c *catalog.Cast) Row {
 	}
 }
 
-func pgCastRel() storage.RelFileNode {
-	return storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
-		RelOid: pgCastRelOID,
-		Fork:   storage.MainFork,
-	}
+// pgCastRel is the heap holding an object's row: see clusterWideObjectRel.
+func pgCastRel(ctx *Context, oid uint32) storage.RelFileNode {
+	return clusterWideObjectRel(ctx, pgCastRelOID, oid)
 }
 
 // buildIndexTupleOidOidKey builds the 16-byte (oid, oid) IndexTuple for
@@ -85,23 +82,23 @@ func cmpKeyOidOid(a, b []byte) int {
 // writeCastCatalogRow journals one cast as a pg_cast heap INSERT plus both
 // index entries.
 func writeCastCatalogRow(ctx *Context, c *catalog.Cast) error {
-	tid, err := writeHeapRowCanonical(ctx, pgCastRel(), PGCastColumnsPG18(), buildPGCastRow(c))
+	tid, err := writeHeapRowCanonical(ctx, pgCastRel(ctx, c.OID), PGCastColumnsPG18(), buildPGCastRow(c))
 	if err != nil {
 		return err
 	}
 	blk, off := uint32(tid.Block), tid.Offset
-	if err := insertCanonicalSysBtreeLeaf(ctx, pgCastOidIndexOID,
+	if err := insertCanonicalSysBtreeLeafInDB(ctx, pgCastRel(ctx, c.OID).DBOid, pgCastOidIndexOID,
 		buildIndexTupleOidKey(blk, off, c.OID), cmpKeyUint32); err != nil {
 		return err
 	}
-	return insertCanonicalSysBtreeLeaf(ctx, pgCastSourceTargetIndexOID,
+	return insertCanonicalSysBtreeLeafInDB(ctx, pgCastRel(ctx, c.OID).DBOid, pgCastSourceTargetIndexOID,
 		buildIndexTupleOidOidKey(blk, off,
 			catalog.TypeNameToOID(c.SourceType), catalog.TypeNameToOID(c.TargetType)), cmpKeyOidOid)
 }
 
 // deleteCastCatalogRow stamps xmax on the cast's row (DROP CAST).
 func deleteCastCatalogRow(ctx *Context, castOID uint32, xmax storage.TransactionID) {
-	stampCatalogRows(ctx, pgCastRel(), xmax, func(data []byte) bool {
+	stampCatalogRows(ctx, pgCastRel(ctx, castOID), xmax, func(data []byte) bool {
 		if len(data) < 4 {
 			return false
 		}

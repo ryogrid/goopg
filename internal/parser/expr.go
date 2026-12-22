@@ -331,6 +331,10 @@ type InExpr struct {
 	// array-operand check of M0122-0015f — `op ANY (non-array-expr)` is
 	// 42809 — skips these. Only set with the splicing sites.
 	SplicedArray bool
+	// SplicedCasts are the target types of the casts the splice discarded,
+	// `ANY (ARRAY['a']::bpchar[])`, outermost first. The executor does not
+	// need them; a remote server would.
+	SplicedCasts []string `dump:"omitempty"`
 }
 
 func (e *InExpr) Pos() int { return e.pos }
@@ -662,8 +666,12 @@ func (*CastExpr) exprNode()  {}
 // or aggregate to a window function. nil for plain calls so every
 // existing parser/planner test path stays byte-for-byte unchanged.
 type FuncCall struct {
-	pos      int
-	Name     ObjectName
+	pos  int
+	Name ObjectName
+	// Operator is set, and Name empty, when the call is an operator expression
+	// whose operator has no OpCode: one argument for a prefix operator, two
+	// for a binary one.
+	Operator *OperatorName `dump:"omitempty"`
 	Args     []Expr
 	Star     bool // count(*)-style star argument
 	Distinct bool // DISTINCT inside the arg list
@@ -801,6 +809,11 @@ type ArraySubscriptExpr struct {
 	Index   Expr
 	IsSlice bool
 	Upper   Expr
+	// BaseParenthesized marks `(a[i])[j]`: the base was written in
+	// parentheses, so the two subscripts are separate SubscriptingRefs in
+	// PG (each subscripting the previous result), not one `a[i][j]`.
+	// M0149-0001h1a78e.
+	BaseParenthesized bool
 }
 
 func (e *ArraySubscriptExpr) Pos() int { return e.pos }

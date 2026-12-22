@@ -173,9 +173,8 @@ func TestSimpleQueryBatchStatementAfterBlockEndRunsInFreshTransaction(t *testing
 // failure in the same message left the enum permanently registered despite
 // the whole implicit batch transaction rolling back everywhere else. The fix
 // adds Session.TracksDDLUndo() (true for both a real explicit transaction and
-// the autocommit throwaway session) and wires the abort defer to call the
-// existing undoEnumDDLFromContext machinery (exported as
-// executor.UndoEnumDDLOnAbort) alongside ProcessRollbackUndos.
+// the autocommit throwaway session); the catalog's undo journal, which the
+// abort defer's ProcessRollbackUndos runs, reverses the registration.
 func TestSimpleQueryBatchAbortUndoesEarlierCreateType(t *testing.T) {
 	addr, cat, stop := startCopyExecServer(t)
 	defer stop()
@@ -335,7 +334,7 @@ func TestSimpleQueryMidBatchBeginUndoesEarlierAutocommitAddValue(t *testing.T) {
 // (regress/enum). M0132-S2's extraction of the transaction-verb state machine
 // (txn_verb.go applyTransactionVerb) collapsed the terminal teardown of all
 // five block-ending paths into endExplicitBlock, which unconditionally called
-// undoEnumDDLForRollback. That undoes an ALTER TYPE … ADD VALUE on ROLLBACK —
+// the enum undo of the time. That undoes an ALTER TYPE … ADD VALUE on ROLLBACK —
 // correct — but it also ran on a SUCCESSFUL COMMIT, so the newly-added label
 // was silently removed from the in-memory catalog the moment the block ended.
 // The regress enum case caught it as `invalid input value for enum bogus:

@@ -75,6 +75,9 @@ type Routine struct {
 	ReturnsTable    bool   // RETURNS TABLE (...) — table cols stored as trailing OUT args
 	Language        string // lower-cased
 	Body            string // raw routine source between the dollar-quote delimiters
+	// Probin is pg_proc.probin: the library of a LANGUAGE c function, whose
+	// Body is then the link symbol (prosrc).
+	Probin          string `json:",omitempty"`
 	Strict          bool   // STRICT / CALLED ON NULL INPUT
 	Volatile        string // "v"=volatile (default), "s"=stable, "i"=immutable
 	Parallel        string // proparallel: "u"=unsafe (default), "s"=safe, "r"=restricted
@@ -156,6 +159,9 @@ type RoutineColRef struct {
 	ColumnName  string
 }
 
+// Symbol is the C function a LANGUAGE c routine is linked to.
+func (r *Routine) Symbol() string { return r.Body }
+
 // QualifiedName returns the upstream-style schema-qualified routine
 // name for log lines and error messages.
 func (r *Routine) QualifiedName() string {
@@ -179,6 +185,56 @@ func (r *Routine) NumInputArgs() int {
 		n++
 	}
 	return n
+}
+
+// acceptsArgs reports whether a call may give r n arguments, and how many of
+// its parameters then take their default.
+func (r *Routine) acceptsArgs(n int) (defaults int, ok bool) {
+	in, withDefault := 0, 0
+	for i := range r.ArgTypes {
+		mode := ""
+		if i < len(r.ArgModes) {
+			mode = r.ArgModes[i]
+		}
+		if mode == "o" {
+			continue
+		}
+		if mode == "v" {
+			return 0, n >= in
+		}
+		in++
+		if i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" {
+			withDefault++
+		} else {
+			withDefault = 0
+		}
+	}
+	return in - n, n <= in && in-n <= withDefault
+}
+
+// SelectByArity returns the routine called name that a call with n arguments
+// means as far as their number tells, and the default expressions of the
+// parameters it does not give. An exact match wins over one with defaults, then
+// the older routine. nil when no routine of that name accepts n arguments.
+func (rs *Routines) SelectByArity(name parser.ObjectName, n int) (*Routine, []string) {
+	var best *Routine
+	bestDefaults := 0
+	for _, r := range rs.LookupByName(name) {
+		d, ok := r.acceptsArgs(n)
+		if ok && (best == nil || d < bestDefaults || d == bestDefaults && r.OID < best.OID) {
+			best, bestDefaults = r, d
+		}
+	}
+	if best == nil || bestDefaults == 0 {
+		return best, nil
+	}
+	var defaults []string
+	for i, d := range best.ArgDefaults {
+		if d != "" && (i >= len(best.ArgModes) || best.ArgModes[i] != "o") {
+			defaults = append(defaults, d)
+		}
+	}
+	return best, defaults[len(defaults)-bestDefaults:]
 }
 
 func (r *Routine) Signature() string {
@@ -231,6 +287,7 @@ func signatureTypeName(name string) string {
 // rowcounts.
 type Routines struct {
 	*routineStore
+	mu catalogLock // see InMemory.mu
 
 	// db is the database this handle resolves calls that pass no dbOid
 	// against (0 = DefaultDBOid). pg_proc is per-database in PostgreSQL, so
@@ -243,7 +300,7 @@ type Routines struct {
 
 // routineStore is the registry state every database's handle shares.
 type routineStore struct {
-	mu      sync.RWMutex
+	rw      sync.RWMutex        // taken through Routines.mu
 	byKey   map[string]*Routine // schema.name(argtypes) → routine
 	byName  map[string][]string // schema.name → list of overload keys
 	nextOID uint32
@@ -277,7 +334,9 @@ func (rs *Routines) InDB(dbOid uint32) *Routines {
 	if rs == nil {
 		return nil
 	}
-	return &Routines{routineStore: rs.routineStore, db: NamespaceDBOid(dbOid)}
+	h := &Routines{routineStore: rs.routineStore, db: NamespaceDBOid(dbOid)}
+	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record}
+	return h
 }
 
 // dbFor resolves the database a call addresses: an explicit dbOid wins, then
@@ -342,11 +401,12 @@ const FirstRoutineOID uint32 = 1 << 17
 
 // NewRoutines returns an empty registry.
 func NewRoutines() *Routines {
-	return &Routines{routineStore: &routineStore{
+	st := &routineStore{
 		byKey:   make(map[string]*Routine),
 		byName:  make(map[string][]string),
 		nextOID: FirstRoutineOID,
-	}}
+	}
+	return &Routines{routineStore: st, mu: catalogLock{rw: &st.rw}}
 }
 
 // shareOIDCounter makes the registry draw routine OIDs from alloc and report

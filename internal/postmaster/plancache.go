@@ -43,6 +43,7 @@ const (
 
 // planCache is the server-level cross-session plan cache. M0098-0005.
 type planCache struct {
+	params paramTypeCache
 	shards [planCacheNumShards]planCacheShard
 	// doorkeeper is the admission filter (perf-optimize-take3/06 candidate H).
 	// Lock-free: one atomic Swap per Put.
@@ -156,6 +157,7 @@ func (pc *planCache) Put(key string, node optimizer.Node) {
 // Invalidate drops all cached entries. Called after DDL statements to
 // prevent stale schema references. M0098-0005.
 func (pc *planCache) Invalidate() {
+	pc.params.clear()
 	for i := range pc.shards {
 		s := &pc.shards[i]
 		s.mu.Lock()
@@ -167,11 +169,12 @@ func (pc *planCache) Invalidate() {
 
 // planCacheIsCacheable reports whether node is safe to cache across sessions.
 // DDL, Transaction, and utility nodes change server state and must never be
-// cached.
+// cached, and a foreign scan's plan depends on its server's options, the user
+// mapping and what the wrapper asked the remote server.
 func planCacheIsCacheable(node optimizer.Node) bool {
 	switch node.(type) {
 	case *optimizer.DDL, *optimizer.Transaction, *optimizer.Copy:
 		return false
 	}
-	return true
+	return !optimizer.HasForeignScan(node)
 }

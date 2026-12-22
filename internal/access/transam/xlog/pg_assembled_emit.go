@@ -1951,12 +1951,20 @@ func DecodeXLogClogZeroPage(mainData []byte) (pageno int64, err error) {
 // carrying the new full_page_writes state. Upstream emits this on every
 // runtime toggle so standbys/backup tooling can detect FPW-disabled spans
 // (xlog.c:8253-8259).
+//
+// The bool is the record's MAIN DATA (UpdateFullPageWrites:
+// `XLogRegisterData(&fullPageWrites, sizeof(bool))`), so the assembled body
+// is XLR_BLOCK_ID_DATA_SHORT + length 1 + the byte — a 27-byte record.
+// Framing the bare byte as an already-assembled body wrote a 25-byte record
+// that neither pg_waldump nor goopg's own decoder accepts; a standby restored
+// from a base backup of a full_page_writes=off primary stopped at it
+// (M0149-0029d).
 func EncodeXLogFPWChangePG(fpw bool) ([]byte, error) {
-	body := []byte{0}
+	mainData := []byte{0}
 	if fpw {
-		body[0] = 1
+		mainData[0] = 1
 	}
-	return framePGAssembled(RmgrXLog, xlogXLogFPWChange, 0, body), nil
+	return framedAssemble(RmgrXLog, xlogXLogFPWChange, 0, mainData, nil)
 }
 
 // sizeofSharedInvalidationMessage is sizeof(SharedInvalidationMessage).

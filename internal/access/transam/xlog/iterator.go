@@ -134,6 +134,16 @@ type walPage struct {
 // Next. Call before the first Next. M0149-0080b.
 func (it *RecordIterator) SetFlushedPageReads(onRead func(n int)) {
 	it.flushedPages = true
+	it.SetFlushedReads(onRead)
+}
+
+// SetFlushedReads makes the iterator stop at the flush position, as a
+// physical walsender does (XLogSendPhysical reads up to GetFlushRecPtr): a
+// crash of this server never loses WAL the iterator has returned. Unlike
+// SetFlushedPageReads it takes WAL from memory when it is there
+// (WALReadFromBuffers); onRead is called for the reads that go to a segment
+// file. Call before the first Next or NextRaw. M0149-0111.
+func (it *RecordIterator) SetFlushedReads(onRead func(n int)) {
 	it.onFileRead = onRead
 	it.readLimit = it.writer.FlushedLSN
 	// Appends cannot make anything readable here; only a flush can.
@@ -455,6 +465,7 @@ func (it *RecordIterator) AtEndOfWAL() bool {
 // NextRaw returns the next contiguous physical WAL byte chunk starting at the
 // iterator's current byte position. Unlike Next, it preserves page headers and
 // zero padding so PostgreSQL-compatible peers can persist the bytes verbatim.
+// It stops at the read limit (SetReadLimit, SetFlushedReads), if one is set.
 func (it *RecordIterator) NextRaw(ctx context.Context, maxBytes int) (RawChunk, error) {
 	if it.closed.Load() {
 		return RawChunk{}, io.EOF
@@ -463,9 +474,12 @@ func (it *RecordIterator) NextRaw(ctx context.Context, maxBytes int) (RawChunk, 
 		maxBytes = XLOGBlockSize
 	}
 	for {
-		written := it.writer.WrittenLSN()
-		if int64(written) > it.pos {
-			want := int64(written) - it.pos
+		end := it.writer.WrittenLSN()
+		if it.readLimit != nil {
+			end = min(end, it.readLimit())
+		}
+		if int64(end) > it.pos {
+			want := int64(end) - it.pos
 			if want > int64(maxBytes) {
 				want = int64(maxBytes)
 			}

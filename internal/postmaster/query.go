@@ -66,6 +66,7 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 	// executor — mirroring PostgreSQL's exec_simple_query, which logs before
 	// parse. No-op when logging is disabled. root-0023.
 	stmtStart := time.Now()
+	s.noteDebugQuery(q)
 	wasLogged := s.logStatement("simple", trimmed, sess, connTx)
 	// `log_min_duration_statement` (check_log_duration, postgres.c): timed
 	// across every return path below via defer, since handleQuery's
@@ -348,10 +349,14 @@ func (s *Server) handleQuery(ctx context.Context, r *libpq.FrameReader, w *libpq
 		}
 		return w.ReadyForQuery()
 	case strings.HasPrefix(upper, "RESET "):
-		name := strings.TrimSpace(matchable[len("RESET "):])
+		name := settingName(strings.TrimSpace(matchable[len("RESET "):]))
 		if err := sess.Reset(name); err != nil {
 			qe := gucResetError(err)
-			return s.writeQueryError(w, qe.Code, qe.Message)
+			var extra []libpq.ErrorField
+			if qe.Detail != "" {
+				extra = append(extra, libpq.ErrorField{Code: libpq.FieldDetail, Value: qe.Detail})
+			}
+			return s.writeQueryError(w, qe.Code, qe.Message, extra...)
 		}
 		if err := w.WriteCommandComplete("RESET"); err != nil {
 			return err
@@ -612,7 +617,7 @@ func splitSet(body string) (string, string, bool) {
 	if end == 0 {
 		return "", "", false
 	}
-	name := body[:end]
+	name := settingName(body[:end])
 	rest := strings.TrimSpace(body[end:])
 	rest = strings.TrimPrefix(rest, "=")
 	rest = strings.TrimSpace(rest)
@@ -629,6 +634,22 @@ func splitSet(body string) (string, string, bool) {
 		return name, inner, true
 	}
 	return name, rest, true
+}
+
+// settingName reads gram.y's var_name: identifiers separated by dots, folded to
+// lower case unless quoted.
+func settingName(text string) string {
+	var b strings.Builder
+	quoted := false
+	for _, part := range strings.Split(text, `"`) {
+		if quoted {
+			b.WriteString(part)
+		} else {
+			b.WriteString(strings.ToLower(part))
+		}
+		quoted = !quoted
+	}
+	return b.String()
 }
 
 func (s *Server) respondSelectOne(w *libpq.FrameWriter) error {
@@ -688,6 +709,18 @@ func (s *Server) writeQueryError(w *libpq.FrameWriter, code errcodes.Code, msg s
 		{Code: libpq.FieldRoutine, Value: "postmaster.handleQuery"},
 	}
 	fields = append(fields, extra...)
+	var detail, hint, errCtx string
+	for _, f := range extra {
+		switch f.Code {
+		case libpq.FieldDetail:
+			detail = f.Value
+		case libpq.FieldHint:
+			hint = f.Value
+		case libpq.FieldWhere:
+			errCtx = f.Value
+		}
+	}
+	s.logStatementError(code, msg, detail, hint, errCtx)
 	if err := w.WriteErrorResponse(fields); err != nil {
 		return err
 	}
@@ -714,7 +747,9 @@ func extractCString(buf []byte) (string, error) {
 }
 
 // isTransactionReadOnlyGUCStmt reports a SHOW or SET [SESSION | LOCAL] of
-// transaction_read_only (upper-cased statement text). M0149-0009a.
+// transaction_read_only, or a SHOW of transaction_isolation (upper-cased
+// statement text): both read live transaction state only the executor has.
+// M0149-0009a, M0095-0004i12.
 func isTransactionReadOnlyGUCStmt(upper string) bool {
 	f := strings.Fields(strings.NewReplacer("=", " = ").Replace(upper))
 	if len(f) < 2 {
@@ -722,7 +757,16 @@ func isTransactionReadOnlyGUCStmt(upper string) bool {
 	}
 	switch f[0] {
 	case "SHOW":
-		return strings.Trim(f[1], `"`) == "TRANSACTION_READ_ONLY"
+		// transaction_isolation is the live XactIsoLevel too, also spelled
+		// SHOW TRANSACTION ISOLATION LEVEL (gram.y VariableShowStmt).
+		// M0095-0004i12.
+		switch strings.Trim(f[1], `"`) {
+		case "TRANSACTION_READ_ONLY", "TRANSACTION_ISOLATION":
+			return true
+		case "TRANSACTION":
+			return len(f) >= 4 && f[2] == "ISOLATION" && f[3] == "LEVEL"
+		}
+		return false
 	case "SET":
 		i := 1
 		if f[1] == "SESSION" || f[1] == "LOCAL" {

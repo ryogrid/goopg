@@ -564,6 +564,18 @@ func (m *Manager) FreshSnapshot() Snapshot {
 	return m.captureSnapshot()
 }
 
+// HasTransactionSnapshot reports whether tx (REPEATABLE READ / SERIALIZABLE)
+// has already pinned its transaction snapshot -- whether a statement has run
+// that took one. PG takes that snapshot at the transaction's first
+// snapshot-taking statement, not at BEGIN. M0095-0004i12.
+func (m *Manager) HasTransactionSnapshot(tx Transaction) bool {
+	procNum := int32(tx.Handle) - 1
+	if procNum < 0 || int(procNum) >= len(m.procArray.slots) {
+		return false
+	}
+	return m.procArray.slots[procNum].firstSnap != nil
+}
+
 // SnapshotFor returns the statement snapshot for tx.
 //
 // READ COMMITTED gets a fresh snapshot on every call.

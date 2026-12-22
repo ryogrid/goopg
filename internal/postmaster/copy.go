@@ -12,12 +12,16 @@ import (
 
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
-	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
+
+// errCopyInRead marks a read failure, or the client's Terminate, while an
+// inline COPY FROM STDIN waited for data.
+var errCopyInRead = errors.New("COPY FROM STDIN")
 
 // copyInState carries the per-connection state for an in-flight
 // COPY FROM STDIN. Either fromExec is non-nil (executor-backed path,
@@ -31,35 +35,87 @@ type copyInState struct {
 	partialRow bool
 
 	// Executor path.
-	fromExec    *executor.CopyFromExecutor
-	lineBuf     []byte
-	tx          transam.Transaction
-	mgr         *transam.Manager
-	asyncCommit bool
+	fromExec *executor.CopyFromExecutor
+	lineBuf  []byte
+	own      *ownXact // the COPY's transaction; not open inside a block
+	// stmtDone ends the statement's context, before the commit.
+	stmtDone func()
 	// onDone saves the COPY's session state (sequence currval/lastval) back
 	// to the connection once the CopyIn stream ends, however it ends.
 	onDone func()
+	// endQuery ends the message's context. A cancel request reaches the COPY
+	// through it until then.
+	endQuery func()
 	// onSuccess, when set, runs when the COPY succeeds, before its
 	// ReadyForQuery (log_statement_stats).
 	onSuccess func()
+	// extended marks a COPY FROM STDIN started by an extended-protocol
+	// Execute: its end writes no ReadyForQuery (the client's Sync does),
+	// and a failure sets failed so the message loop skips to that Sync.
+	// M0095-0004c4.
+	extended bool
+	failed   bool
 }
+
+// copyExt is the extended-protocol mode of a COPY started by Execute (nil
+// for a simple Query): no ReadyForQuery after the COPY ends, and failed
+// records that an ErrorResponse went out. M0095-0004c4.
+type copyExt struct {
+	failed bool
+}
+
+// readyForQuery writes the simple protocol's ReadyForQuery; an extended
+// COPY leaves it to the client's Sync.
+func (e *copyExt) readyForQuery(w *libpq.FrameWriter) error {
+	if e != nil {
+		return nil
+	}
+	return w.ReadyForQuery()
+}
+
+// copyQueryError is writeQueryError for a COPY in either protocol: the
+// extended one writes the ErrorResponse alone and marks the failure.
+func (s *Server) copyQueryError(w *libpq.FrameWriter, e *copyExt, code errcodes.Code, msg string, extra ...libpq.ErrorField) error {
+	if e == nil {
+		return s.writeQueryError(w, code, msg, extra...)
+	}
+	e.failed = true
+	fields := []libpq.ErrorField{
+		{Code: libpq.FieldSeverity, Value: "ERROR"},
+		{Code: libpq.FieldSeverityNonLocal, Value: "ERROR"},
+		{Code: libpq.FieldSQLState, Value: string(code)},
+		{Code: libpq.FieldMessage, Value: msg},
+		{Code: libpq.FieldRoutine, Value: "postmaster.handleExecuteFrame"},
+	}
+	return w.WriteErrorResponse(append(fields, extra...))
+}
+
+// readyForQuery / readyForQueryAfterError end a COPY FROM STDIN: a simple
+// Query's ends with ReadyForQuery, an extended Execute's does not.
+func (st *copyInState) readyForQuery(w *libpq.FrameWriter) error {
+	if st.extended {
+		return nil
+	}
+	return w.ReadyForQuery()
+}
+
+func (st *copyInState) readyForQueryAfterError(w *libpq.FrameWriter) error {
+	if st.extended {
+		st.failed = true
+		return nil
+	}
+	return w.ReadyForQueryAfterError()
+}
+
+// errCopyProtocolSyncLost ends the connection: a message other than
+// CopyData/CopyDone/CopyFail/Flush/Sync arrived during COPY FROM STDIN.
+var errCopyProtocolSyncLost = errors.New("protocol synchronization was lost during COPY FROM STDIN")
 
 // succeeded runs onSuccess.
 func (st *copyInState) succeeded() {
 	if st.onSuccess != nil {
 		st.onSuccess()
 	}
-}
-
-// commitCopyTx commits tx through mgr, honoring the session-effective
-// synchronous_commit GUC the same way executor.Context.CommitTransaction
-// does for every other live commit call site. M0117-0007 Part B follow-up:
-// COPY's own commit sites were previously always synchronous.
-func commitCopyTx(mgr *transam.Manager, tx transam.Transaction, asyncCommit bool) error {
-	if asyncCommit {
-		return mgr.CommitAsync(tx)
-	}
-	return mgr.Commit(tx)
 }
 
 func (s *Server) handleQueryOrCopy(ctx context.Context, r *libpq.FrameReader, w *libpq.FrameWriter, sess *misc.SessionRegistry, payload []byte, connTx *connTxState, prepStmts *preparedStatements) (*copyInState, error) {
@@ -79,7 +135,11 @@ func (s *Server) handleQueryOrCopy(ctx context.Context, r *libpq.FrameReader, w 
 	// rejects them with "expected exactly one COPY statement". The
 	// dispatcher runs each COPY inline via runInlineCopy. M0097-0024.
 	multiStatement := strings.ContainsRune(matchable, ';')
-	if empty || !strings.HasPrefix(upper, "COPY ") || multiStatement {
+	// Inside a transaction block the COPY belongs to the block's transaction,
+	// and it is refused in an aborted one. The dispatcher does both; the path
+	// below runs a transaction of its own. M0146-0205.
+	inBlock := s.cfg.hasStorage() && connTx != nil && connTx.InExplicit()
+	if empty || !strings.HasPrefix(upper, "COPY ") || multiStatement || inBlock {
 		if err := s.handleQuery(ctx, r, w, sess, payload, connTx, prepStmts); err != nil {
 			return nil, err
 		}
@@ -128,11 +188,15 @@ func (s *Server) handleQueryOrCopy(ctx context.Context, r *libpq.FrameReader, w 
 
 // dispatchCopyViaExecutor parses + plans the COPY statement and
 // either streams rows out (CopyTo) or arms the connection's CopyIn
-// frame consumer (CopyFrom). connTx is the connection's explicit
-// transaction state (may be nil); its ProcNum is forwarded to the
-// COPY-internal transaction so it does not collide with the
-// connection's own ProcArray slot.
-func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWriter, sql string, connTx *connTxState, sess *misc.SessionRegistry) (*copyInState, error) {
+// frame consumer (CopyFrom), in a transaction of its own unless a block is
+// open. connTx is the
+// connection's transaction state (may be nil). A simple-protocol COPY inside
+// a transaction block goes through the dispatcher instead (handleQueryOrCopy).
+func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWriter, sql string, connTx *connTxState, sess *misc.SessionRegistry, ext ...*copyExt) (*copyInState, error) {
+	var e *copyExt
+	if len(ext) > 0 {
+		e = ext[0]
+	}
 	stmts, err := parser.Parse(sql)
 	if err != nil {
 		// Render parser syntax errors the same way the main simple-query
@@ -142,16 +206,26 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		// (byte 27)` and no caret. M0097-0024.
 		msg, extra := syntaxErrorMsg(err)
 		code := syntaxErrorCode(err)
-		if err := s.writeQueryError(w, code, msg, extra...); err != nil {
+		if err := s.copyQueryError(w, e, code, msg, extra...); err != nil {
 			return nil, err
 		}
 		return nil, nil
 	}
 	if len(stmts) != 1 {
-		if err := s.writeQueryError(w, errcodes.SyntaxError, "expected exactly one COPY statement"); err != nil {
+		if err := s.copyQueryError(w, e, errcodes.SyntaxError, "expected exactly one COPY statement"); err != nil {
 			return nil, err
 		}
 		return nil, nil
+	}
+	if cs, ok := stmts[0].(*parser.CopyStmt); ok {
+		who := executor.NewContext()
+		who.Catalog = s.cfg.Catalog
+		if connTx != nil {
+			connTx.syncRoleTo(who)
+		}
+		if err := executor.CheckCopyServerAccess(who, cs); err != nil {
+			return nil, s.copyQueryError(w, e, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+		}
 	}
 	// Resolve the plan through the SAME per-database scoping batch dispatch
 	// uses (dispatch.go's PlanCatalog site, M0122-0007 slice 4c): a
@@ -166,61 +240,65 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	}
 	planCat := sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName))
 	node, err := optimizer.PlanWithSettings(stmts[0], planCat, sessionPlannerSettings(sess))
-	if err != nil {
+	// Such a COPY is planned below, once ectx exists.
+	needsSession := errors.Is(err, optimizer.ErrFdwSessionRequired)
+	if err != nil && !needsSession {
 		code, msg := planErrorFields(err)
 		// Carry any planner hint (e.g. "Try the COPY (SELECT ...) TO
 		// variant." for a COPY-from-view rejection) onto the wire.
-		if err := s.writeQueryError(w, code, msg, planErrorHintFields(err)...); err != nil {
+		if err := s.copyQueryError(w, e, code, msg, planErrorHintFields(err)...); err != nil {
 			return nil, err
 		}
 		return nil, nil
 	}
 	plan, ok := node.(*optimizer.Copy)
-	if !ok {
+	if !ok && !needsSession {
 		// Wire layer routed this here only because the SQL starts
 		// with "COPY "; if the planner returned something else, the
 		// SQL was a non-COPY statement that happened to start with
 		// the COPY keyword (none exist today, but future-proofed).
-		if err := s.writeQueryError(w, errcodes.FeatureNotSupported, "expected COPY statement"); err != nil {
+		if err := s.copyQueryError(w, e, errcodes.FeatureNotSupported, "expected COPY statement"); err != nil {
 			return nil, err
 		}
 		return nil, nil
 	}
 
-	// M0132-S7: out of block, COPY's own auto-commit transaction lives on the
-	// connection's OWN ProcArray slot (connTx.ProcNum) — the connection holds
-	// it exclusively, and out of block nothing else uses it, so this matches
-	// the simple path's discipline. In a block, COPY still runs its own
-	// auto-commit transaction regardless of the open block (a pre-existing
-	// divergence, ledger'd), so it needs a slot that is NOT the block's own
-	// slot; use the manager's auto-assign path (CAS scan for an inTxn==0 slot)
-	// rather than the historical `(procNum + halfSize) % ConnSlotCount`
-	// offset, which deterministically landed on a DIFFERENT connection's slot
-	// and produced `mvcc: unknown transaction` aborts. The connTx==nil path
-	// (no connection state) previously degenerated to slot 0 and now
-	// auto-assigns too.
-	var tx transam.Transaction
-	if connTx != nil && !connTx.InExplicit() {
-		tx, err = s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted, connTx.ProcNum)
+	// The COPY's own auto-commit transaction lives on the connection's OWN
+	// ProcArray slot (connTx.ProcNum), which nothing else uses outside a
+	// transaction block. Without connection state the manager picks a slot.
+	// M0132-S7, M0146-0205.
+	own := &ownXact{s: s, connTx: connTx, sess: sess}
+	if connTx != nil {
+		own.slot = []int32{connTx.ProcNum}
+	}
+	if connTx != nil && connTx.InExplicit() {
+		own.tx = connTx.Tx() // an extended-protocol COPY joins the block
+	} else if err := own.begin(); err != nil {
+		return nil, s.copyQueryError(w, e, errcodes.SystemError, err.Error())
 	} else {
-		tx, err = s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
+		sess.BeginImplicitTransaction(false)
 	}
-	if err != nil {
-		if err := s.writeQueryError(w, errcodes.SystemError, err.Error()); err != nil {
-			return nil, err
+	streaming := false
+	stmtDone := func() {}
+	defer func() {
+		if !streaming {
+			stmtDone()
+			own.abort() // unless it has ended
 		}
-		return nil, nil
-	}
-	snap, err := s.cfg.TxnMgr.SnapshotFor(tx)
+	}()
+	snap, err := s.cfg.TxnMgr.SnapshotFor(own.tx)
 	if err != nil {
-		_ = s.cfg.TxnMgr.Rollback(tx)
-		if err := s.writeQueryError(w, errcodes.SystemError, err.Error()); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		return nil, s.copyQueryError(w, e, errcodes.SystemError, err.Error())
 	}
 	ectx := executor.NewContext()
-	ectx.Ctx = ctx
+	defer ectx.CloseSubPlans()
+	own.ectx = ectx
+	stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
+	ectx.Ctx = stmtCtx
+	stmtDone = func() {
+		stmtCancel()
+		ectx.Ctx = commitCtx
+	}
 	// COPY FROM is refused on a standby (checkCopyFromReadOnly). M0149-0009a.
 	if s.cfg.IsStandby != nil {
 		ectx.IsStandby = s.cfg.IsStandby()
@@ -237,7 +315,16 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	// page left the page's visibility bit set.
 	ectx.FSM = s.cfg.FSM
 	ectx.VM = s.cfg.VM
-	ectx.Tx = tx
+	ectx.Tx = own.tx
+	ectx.Session = executor.NewAutocommitUndoSession()
+	if !own.open {
+		sess := connTx.Session()
+		ectx.Session = sess
+		ectx.SetCmdCounter(sess.CmdCounter())
+		ectx.CommandCounterIncrement()
+		ectx.CmdID = ectx.GetCurrentCommandId(true)
+		ectx.TxnLockBackendID = connTx.LockBackendID
+	}
 	ectx.Snap = snap
 	// Session identity, exactly as dispatch wires every other statement: the
 	// pgstat relation counters (COPY's recordRelInsert staging/pending tiers)
@@ -249,9 +336,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	// wiring below).
 	if sess != nil {
 		ectx.AdvisorySessionIdentity = sess
+		own.advisoryOwner = sess
 	}
-	asyncCommit := sessionAsyncCommit(sess)
-	ectx.AsyncCommit = asyncCommit
+	ectx.AsyncCommit = sessionAsyncCommit(sess)
 	// Thread session identity (M0134-0009 round 2, R5 — the named SELECT/COPY
 	// twin): without this, `COPY (SELECT current_user) TO STDOUT` reported the
 	// hardcoded/login default instead of the connection's actual SET ROLE /
@@ -259,6 +346,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	saveSeqState := func() {}
 	if connTx != nil {
 		connTx.syncRoleTo(ectx)
+		ectx.XactCallbacks = connTx.XactCallbacks
+		ectx.SessionModules = connTx.Modules
+		wireSubxacts(sess, connTx, ectx)
 		// Per-connection sequence state, as dispatch wires it for every
 		// other statement: a COPY FROM filling an omitted column with
 		// `DEFAULT nextval(...)` sets currval/lastval for the session, as in
@@ -281,32 +371,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	// Deliver NOTICEs as they are raised (a COPY FROM's trigger RAISE
 	// NOTICE included), as dispatch wires every other statement's context;
 	// otherwise they sat in ectx.Notices and were never sent (M0146-0055).
-	ectx.NoticeFlush = func(msg string) {
-		_ = w.WriteNoticeResponse([]libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "NOTICE"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
-			{Code: libpq.FieldSQLState, Value: "00000"},
-			{Code: libpq.FieldMessage, Value: msg},
-		})
-		_ = w.Flush()
-	}
-	ectx.NoticeFieldsFlush = func(code, msg, detail, hint string) {
-		fields := []libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "NOTICE"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
-			{Code: libpq.FieldSQLState, Value: code},
-			{Code: libpq.FieldMessage, Value: msg},
-		}
-		if detail != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: detail})
-		}
-		if hint != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: hint})
-		}
-		_ = w.WriteNoticeResponse(fields)
-		_ = w.Flush()
-	}
-	streaming := false
+	wireNotices(ectx, w)
 	defer func() {
 		if !streaming {
 			saveSeqState()
@@ -344,6 +409,33 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		s.wireExtensionRows(ectx, connTx.DBName)
 	}
 
+	// fail reports an executor error; finish commits, before CommandComplete so
+	// that what a COPY of a DML … RETURNING wrote is visible once the client
+	// proceeds, and reports a commit that fails.
+	fail := func(err error) (*copyInState, error) {
+		return nil, s.copyQueryError(w, e, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+	}
+	finish := func(count int64) (*copyInState, error) {
+		if err := own.endStatement(); err != nil {
+			return fail(err)
+		}
+		stmtDone()
+		if err := own.commit(); err != nil {
+			return fail(err)
+		}
+		if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", count)); err != nil {
+			return nil, err
+		}
+		return nil, e.readyForQuery(w)
+	}
+	if needsSession {
+		node, err := optimizer.PlanWithSettings(stmts[0], optimizer.WithFdwSession(planCat, ectx), sessionPlannerSettings(sess))
+		if err != nil {
+			code, msg := planErrorFields(err)
+			return nil, s.copyQueryError(w, e, code, msg, planErrorHintFields(err)...)
+		}
+		plan = node.(*optimizer.Copy)
+	}
 	switch plan.Direction {
 	case optimizer.CopyTo:
 		if plan.Endpoint == optimizer.CopyEndpointFile {
@@ -351,101 +443,49 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			// CopyOutResponse/CopyData framing. M0134-0107.
 			count, err := executor.RunCopyToFile(ectx, plan)
 			if err != nil {
-				_ = s.cfg.TxnMgr.Rollback(tx)
-				if wErr := s.writeQueryError(w, execErrCode(err), execErrMsg(err)); wErr != nil {
-					return nil, wErr
-				}
-				return nil, nil
+				return fail(err)
 			}
-			if cErr := ectx.CommitTransaction(tx); cErr != nil {
-				if wErr := s.writeQueryError(w, errcodes.SystemError, cErr.Error()); wErr != nil {
-					return nil, wErr
-				}
-				return nil, nil
-			}
-			if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", count)); err != nil {
-				return nil, err
-			}
-			if err := w.ReadyForQuery(); err != nil {
-				return nil, err
-			}
-			return nil, nil
+			return finish(count)
 		}
-		count, errorSent, err := s.runCopyToStream(w, ectx, plan)
+		count, errorSent, err := s.runCopyToStream(w, ectx, plan, e)
 		if err != nil {
-			_ = s.cfg.TxnMgr.Rollback(tx)
 			return nil, err
 		}
 		if errorSent {
 			// runCopyToStream already wrote ErrorResponse + RFQ.
-			_ = s.cfg.TxnMgr.Rollback(tx)
 			return nil, nil
 		}
-		// Commit BEFORE CommandComplete so COPY (DML … RETURNING)
-		// writes are durable/visible by the time the client proceeds.
-		if cErr := ectx.CommitTransaction(tx); cErr != nil {
-			if wErr := s.writeQueryError(w, errcodes.SystemError, cErr.Error()); wErr != nil {
-				return nil, wErr
-			}
-			return nil, nil
-		}
-		if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", count)); err != nil {
-			return nil, err
-		}
-		if err := w.ReadyForQuery(); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		return finish(count)
 	case optimizer.CopyFrom:
 		if plan.Endpoint == optimizer.CopyEndpointFile {
 			// Server-side COPY FROM 'file': read file directly and insert rows.
 			count, err := executor.RunCopyFromFile(ectx, plan)
 			if err != nil {
-				_ = s.cfg.TxnMgr.Rollback(tx)
-				if wErr := s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...); wErr != nil {
-					return nil, wErr
-				}
-				return nil, nil
+				return fail(err)
 			}
-			_ = ectx.CommitTransaction(tx)
-			if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", count)); err != nil {
-				return nil, err
-			}
-			if err := w.ReadyForQuery(); err != nil {
-				return nil, err
-			}
-			return nil, nil
+			return finish(count)
 		}
 		from, err := executor.NewCopyFromExecutor(ectx, plan)
 		if err != nil {
-			_ = s.cfg.TxnMgr.Rollback(tx)
-			if err := s.writeQueryError(w, execErrCode(err), execErrMsg(err)); err != nil {
-				return nil, err
-			}
-			return nil, nil
+			return fail(err)
 		}
 		fmtCode := byte(0)
 		if executor.IsBinaryFormat(plan.Options) {
 			fmtCode = 1
 		}
 		if err := w.WriteCopyInResponse(fmtCode, nil); err != nil {
-			_ = s.cfg.TxnMgr.Rollback(tx)
 			return nil, err
 		}
 		streaming = true
 		return &copyInState{
-			fromExec:    from,
-			tx:          tx,
-			mgr:         s.cfg.TxnMgr,
-			asyncCommit: asyncCommit,
-			onDone:      saveSeqState,
+			extended: e != nil,
+			fromExec: from,
+			own:      own,
+			stmtDone: stmtDone,
+			onDone:   func() { stmtDone(); saveSeqState() },
 		}, nil
 	}
-	_ = s.cfg.TxnMgr.Rollback(tx)
-	if err := s.writeQueryError(w, errcodes.FeatureNotSupported, "unknown COPY direction"); err != nil {
-		return nil, err
-	}
-	return nil, nil
+	return nil, s.copyQueryError(w, e, errcodes.FeatureNotSupported, "unknown COPY direction")
 }
 
 // runInlineCopy executes a COPY statement that appears inside a
@@ -470,6 +510,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 // ErrorResponse + ReadyForQuery, so this returns errQueryErrorSent and the
 // caller aborts the rest of the batch without emitting a second RFQ.
 func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx *executor.Context, cs *parser.CopyStmt) error {
+	if err := executor.CheckCopyServerAccess(ectx, cs); err != nil {
+		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+	}
 	// Plan through the batch context's own per-database scoping — the SAME
 	// call executeOneSimpleStmt uses (ctxPlanCatalog + ctxPlannerSettings,
 	// M0122-0007 slice 4c). The raw s.cfg.Catalog keys relation lookup off
@@ -495,11 +538,11 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 			// interaction, so it works inline. M0134-0107.
 			count, err := executor.RunCopyToFile(ectx, plan)
 			if err != nil {
-				return s.writeQueryError(w, execErrCode(err), execErrMsg(err))
+				return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 			}
 			return w.WriteCommandComplete(fmt.Sprintf("COPY %d", count))
 		}
-		count, errorSent, err := s.runCopyToStream(w, ectx, plan)
+		count, errorSent, err := s.runCopyToStream(w, ectx, plan, nil)
 		if err != nil {
 			// runCopyToStream already wrote ErrorResponse + RFQ on a
 			// mid-stream executor error; propagate the sentinel so the
@@ -546,7 +589,7 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWriter, ectx *executor.Context, plan *optimizer.Copy) error {
 	from, err := executor.NewCopyFromExecutor(ectx, plan)
 	if err != nil {
-		return s.writeQueryError(w, execErrCode(err), execErrMsg(err))
+		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 	}
 	fmtCode := byte(0)
 	if executor.IsBinaryFormat(plan.Options) {
@@ -564,15 +607,18 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 	var lineBuf []byte
 	for {
 		f, err := r.ReadFrame()
+		if errors.Is(err, libpq.ErrFrameTooLarge) {
+			return s.writeQueryError(w, errcodes.ProtocolViolation, err.Error())
+		}
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errCopyInRead, err)
 		}
 		switch f.Type {
 		case libpq.MsgCopyData:
 			if from.IsBinary() {
 				done, perr := from.PushBinaryData(f.Payload)
 				if perr != nil {
-					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr))
+					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
 				}
 				if done {
 					// Binary trailer seen inside CopyData — same as CopyDone.
@@ -592,7 +638,7 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 				// Inside a quoted CSV field it is data, not a marker.
 				if !isCopyTextEOD(line) || from.InCsvQuotedField() {
 					if perr := from.PushLine(line); perr != nil {
-						return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr))
+						return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
 					}
 				}
 				lineBuf = lineBuf[idx+1:]
@@ -601,12 +647,12 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 			// Flush any partial trailing line (no terminating newline).
 			if !from.IsBinary() && len(lineBuf) > 0 && (!isCopyTextEOD(lineBuf) || from.InCsvQuotedField()) {
 				if perr := from.PushLine(lineBuf); perr != nil {
-					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr))
+					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
 				}
 			}
 			if !from.IsBinary() {
 				if perr := from.Finish(); perr != nil {
-					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr))
+					return s.writeQueryError(w, execErrCode(perr), execErrMsg(perr), execErrDetailFields(perr)...)
 				}
 			}
 			return w.WriteCommandComplete(fmt.Sprintf("COPY %d", from.RowsInserted()))
@@ -619,7 +665,7 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 		case libpq.MsgFlush:
 			// No-op: nothing buffered to push out mid-COPY.
 		case libpq.MsgTerminate:
-			return io.EOF
+			return fmt.Errorf("%w: %w", errCopyInRead, io.EOF)
 		default:
 			return s.writeQueryError(w, errcodes.ProtocolViolation,
 				fmt.Sprintf("unexpected message %q in COPY FROM STDIN", f.Type))
@@ -640,7 +686,7 @@ func (s *Server) runInlineCopyFromStdin(r *libpq.FrameReader, w *libpq.FrameWrit
 // On a mid-stream executor error this writes the wire ErrorResponse +
 // ReadyForQuery itself and returns errorSent=true so the caller rolls
 // back and emits nothing further.
-func (s *Server) runCopyToStream(w *libpq.FrameWriter, ctx *executor.Context, plan *optimizer.Copy) (count int64, errorSent bool, err error) {
+func (s *Server) runCopyToStream(w *libpq.FrameWriter, ctx *executor.Context, plan *optimizer.Copy, e *copyExt) (count int64, errorSent bool, err error) {
 	// Peek at the options to decide the wire format code before opening
 	// the operator — WriteCopyOutResponse must precede any CopyData frames.
 	binary := executor.IsBinaryFormat(plan.Options)
@@ -655,7 +701,7 @@ func (s *Server) runCopyToStream(w *libpq.FrameWriter, ctx *executor.Context, pl
 		return w.WriteCopyData(line)
 	})
 	if execErr != nil {
-		if wErr := s.writeQueryError(w, execErrCode(execErr), execErrMsg(execErr)); wErr != nil {
+		if wErr := s.copyQueryError(w, e, execErrCode(execErr), execErrMsg(execErr), execErrDetailFields(execErr)...); wErr != nil {
 			return count, true, wErr
 		}
 		return count, true, nil
@@ -664,13 +710,8 @@ func (s *Server) runCopyToStream(w *libpq.FrameWriter, ctx *executor.Context, pl
 		return count, false, err
 	}
 	// Flush NOTICEs accumulated by DML operators (e.g. trigger RAISE NOTICE). M0097-0140.
-	for _, msg := range ctx.TakeNotices() {
-		_ = w.WriteNoticeResponse([]libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "NOTICE"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
-			{Code: libpq.FieldSQLState, Value: "00000"},
-			{Code: libpq.FieldMessage, Value: msg},
-		})
+	for _, fields := range executorNoticeFrames(ctx) {
+		_ = w.WriteNoticeResponse(fields)
 	}
 	return count, false, nil
 }
@@ -704,168 +745,122 @@ func (s *Server) handleCopyToStdoutQuery(w *libpq.FrameWriter, matchable string)
 func (s *Server) handleCopyInFrame(w *libpq.FrameWriter, st *copyInState, f libpq.Frame) (bool, error) {
 	switch f.Type {
 	case libpq.MsgCopyData:
-		if st.fromExec != nil {
-			var err error
-			if st.fromExec.IsBinary() {
-				var done bool
-				done, err = st.fromExec.PushBinaryData(f.Payload)
-				if err == nil && done {
-					// Trailer found inside CopyData — treat as CopyDone.
-					rows := st.fromExec.RowsInserted()
-					if st.mgr != nil {
-						_ = commitCopyTx(st.mgr, st.tx, st.asyncCommit)
-					}
-					if cerr := w.WriteCommandComplete(fmt.Sprintf("COPY %d", rows)); cerr != nil {
-						return true, cerr
-					}
-					st.succeeded()
-					if cerr := w.ReadyForQuery(); cerr != nil {
-						return true, cerr
-					}
-					return true, nil
-				}
-			} else {
-				err = st.consumeExecCopyData(f.Payload)
-			}
+		if st.fromExec == nil {
+			st.consumeTextCopyData(f.Payload)
+			return false, nil
+		}
+		if st.fromExec.IsBinary() {
+			done, err := st.fromExec.PushBinaryData(f.Payload)
 			if err != nil {
-				// Decode/insert error: abort transaction and report.
-				if st.mgr != nil {
-					_ = st.mgr.Rollback(st.tx)
-				}
-				st.fromExec = nil
-				if werr := w.WriteErrorResponse([]libpq.ErrorField{
-					{Code: libpq.FieldSeverity, Value: "ERROR"},
-					{Code: libpq.FieldSeverityNonLocal, Value: "ERROR"},
-					{Code: libpq.FieldSQLState, Value: execErrCodeStr(err)},
-					{Code: libpq.FieldMessage, Value: execErrMsg(err)},
-					{Code: libpq.FieldRoutine, Value: "postmaster.handleCopyInFrame"},
-				}); werr != nil {
-					return true, werr
-				}
-				if werr := w.ReadyForQueryAfterError(); werr != nil {
-					return true, werr
-				}
-				return true, nil
+				return true, st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+			}
+			if done {
+				// Trailer found inside CopyData — treat as CopyDone.
+				return true, st.complete(w, st.fromExec.RowsInserted())
 			}
 			return false, nil
 		}
-		st.consumeTextCopyData(f.Payload)
+		if err := st.consumeExecCopyData(f.Payload); err != nil {
+			return true, st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+		}
 		return false, nil
 	case libpq.MsgCopyDone:
-		if st.fromExec != nil {
-			// Flush any partial trailing line (no terminating \n on
-			// the wire).
-			if len(st.lineBuf) > 0 {
-				if err := st.fromExec.PushLine(st.lineBuf); err != nil {
-					if st.mgr != nil {
-						_ = st.mgr.Rollback(st.tx)
-					}
-					if werr := w.WriteErrorResponse([]libpq.ErrorField{
-						{Code: libpq.FieldSeverity, Value: "ERROR"},
-						{Code: libpq.FieldSeverityNonLocal, Value: "ERROR"},
-						{Code: libpq.FieldSQLState, Value: execErrCodeStr(err)},
-						{Code: libpq.FieldMessage, Value: execErrMsg(err)},
-						{Code: libpq.FieldRoutine, Value: "postmaster.handleCopyInFrame"},
-					}); werr != nil {
-						return true, werr
-					}
-					if werr := w.ReadyForQueryAfterError(); werr != nil {
-						return true, werr
-					}
-					return true, nil
-				}
-				st.lineBuf = st.lineBuf[:0]
+		if st.fromExec == nil {
+			if st.partialRow {
+				st.rows++
+				st.partialRow = false
 			}
-			// End-of-stream conditions the per-line path cannot see —
-			// today a CSV record left inside a quoted field.
-			if err := st.fromExec.Finish(); err != nil {
-				if st.mgr != nil {
-					_ = st.mgr.Rollback(st.tx)
-				}
-				if werr := w.WriteErrorResponse([]libpq.ErrorField{
-					{Code: libpq.FieldSeverity, Value: "ERROR"},
-					{Code: libpq.FieldSeverityNonLocal, Value: "ERROR"},
-					{Code: libpq.FieldSQLState, Value: execErrCodeStr(err)},
-					{Code: libpq.FieldMessage, Value: execErrMsg(err)},
-					{Code: libpq.FieldRoutine, Value: "postmaster.handleCopyInFrame"},
-				}); werr != nil {
-					return true, werr
-				}
-				if werr := w.ReadyForQueryAfterError(); werr != nil {
-					return true, werr
-				}
-				return true, nil
-			}
-			rows := st.fromExec.RowsInserted()
-			if st.mgr != nil {
-				_ = commitCopyTx(st.mgr, st.tx, st.asyncCommit)
-			}
-			if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", rows)); err != nil {
-				return true, err
-			}
-			st.succeeded()
-			if err := w.ReadyForQuery(); err != nil {
-				return true, err
-			}
-			return true, nil
+			return true, st.complete(w, st.rows)
 		}
-		if st.partialRow {
-			st.rows++
-			st.partialRow = false
+		// Flush any partial trailing line (no terminating \n on the wire).
+		if len(st.lineBuf) > 0 {
+			if err := st.fromExec.PushLine(st.lineBuf); err != nil {
+				return true, st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+			}
+			st.lineBuf = st.lineBuf[:0]
 		}
-		if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", st.rows)); err != nil {
-			return true, err
+		// End-of-stream conditions the per-line path cannot see —
+		// today a CSV record left inside a quoted field.
+		if err := st.fromExec.Finish(); err != nil {
+			return true, st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
-		st.succeeded()
-		if err := w.ReadyForQuery(); err != nil {
-			return true, err
-		}
-		return true, nil
+		return true, st.complete(w, st.fromExec.RowsInserted())
 	case libpq.MsgCopyFail:
 		msg, err := extractCString(f.Payload)
 		if err != nil || msg == "" {
 			msg = "COPY from stdin aborted by frontend"
 		}
-		if st.fromExec != nil && st.mgr != nil {
-			_ = st.mgr.Rollback(st.tx)
-		}
-		if err := w.WriteErrorResponse([]libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "ERROR"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "ERROR"},
-			{Code: libpq.FieldSQLState, Value: string(errcodes.QueryCanceled)},
-			{Code: libpq.FieldMessage, Value: msg},
-			{Code: libpq.FieldRoutine, Value: "postmaster.handleCopyInFrame"},
-		}); err != nil {
-			return true, err
-		}
-		if err := w.ReadyForQueryAfterError(); err != nil {
-			return true, err
-		}
-		return true, nil
-	case libpq.MsgFlush:
+		return true, st.fail(w, errcodes.QueryCanceled, msg)
+	case libpq.MsgFlush, libpq.MsgSync:
+		// CopyGetData ignores Flush and Sync "for the convenience of client
+		// libraries (such as libpq) that may send those without noticing
+		// that the command they just sent was COPY". M0095-0004c4.
 		return false, nil
 	case libpq.MsgTerminate:
-		if st.fromExec != nil && st.mgr != nil {
-			_ = st.mgr.Rollback(st.tx)
-		}
+		st.abort()
 		return true, nil
 	default:
-		if st.fromExec != nil && st.mgr != nil {
-			_ = st.mgr.Rollback(st.tx)
-		}
-		if err := w.WriteErrorResponse([]libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "ERROR"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "ERROR"},
-			{Code: libpq.FieldSQLState, Value: string(errcodes.ProtocolViolation)},
-			{Code: libpq.FieldMessage, Value: fmt.Sprintf("unexpected message %q in COPY FROM STDIN", f.Type)},
-			{Code: libpq.FieldRoutine, Value: "postmaster.handleCopyInFrame"},
-		}); err != nil {
+		// CopyGetData raises "unexpected message type" after reading the
+		// type byte, inside a message read, so error recovery turns it into
+		// FATAL "terminating connection because protocol synchronization was
+		// lost" and the backend exits (postgres.c PostgresMain,
+		// pq_is_reading_msg). Both protocols. M0095-0004c4.
+		msg := fmt.Sprintf("unexpected message type 0x%02X during COPY from stdin", byte(f.Type))
+		s.cfg.Logger.Error(msg)
+		if err := st.writeError(w, errcodes.ProtocolViolation, msg); err != nil {
 			return true, err
 		}
-		if err := w.ReadyForQueryAfterError(); err != nil {
-			return true, err
+		const fatal = "terminating connection because protocol synchronization was lost"
+		s.cfg.Logger.Log(context.Background(), xlog.LogLevelFatal, fatal)
+		s.writeFatal(w, errcodes.ProtocolViolation, fatal)
+		return true, errCopyProtocolSyncLost
+	}
+}
+
+// complete ends a COPY FROM STDIN whose data has all arrived: it commits, then
+// reports the row count, or reports the commit's failure.
+func (st *copyInState) complete(w *libpq.FrameWriter, rows int64) error {
+	if st.own != nil {
+		if err := st.own.endStatement(); err != nil {
+			return st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
-		return true, nil
+		st.stmtDone()
+		if err := st.own.commit(); err != nil {
+			return st.fail(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+		}
+	}
+	if err := w.WriteCommandComplete(fmt.Sprintf("COPY %d", rows)); err != nil {
+		return err
+	}
+	st.succeeded()
+	return st.readyForQuery(w)
+}
+
+// fail reports an error of a COPY FROM STDIN and aborts its transaction.
+func (st *copyInState) fail(w *libpq.FrameWriter, code errcodes.Code, msg string, extra ...libpq.ErrorField) error {
+	st.fromExec = nil
+	if err := st.writeError(w, code, msg, extra...); err != nil {
+		return err
+	}
+	return st.readyForQueryAfterError(w)
+}
+
+func (st *copyInState) writeError(w *libpq.FrameWriter, code errcodes.Code, msg string, extra ...libpq.ErrorField) error {
+	err := w.WriteErrorResponse(append([]libpq.ErrorField{
+		{Code: libpq.FieldSeverity, Value: "ERROR"},
+		{Code: libpq.FieldSeverityNonLocal, Value: "ERROR"},
+		{Code: libpq.FieldSQLState, Value: string(code)},
+		{Code: libpq.FieldMessage, Value: msg},
+		{Code: libpq.FieldRoutine, Value: "postmaster.handleCopyInFrame"},
+	}, extra...))
+	st.abort() // the connection's writer has already done it
+	return err
+}
+
+// abort rolls the COPY's transaction back unless it has ended.
+func (st *copyInState) abort() {
+	if st.own != nil {
+		st.own.abort()
 	}
 }
 
@@ -971,6 +966,10 @@ func planErrorFields(err error) (errcodes.Code, string) {
 	if errors.As(err, &pe) {
 		return errcodes.Code(pe.Code), pe.Message
 	}
+	var ee *executor.ExecError // a foreign-data wrapper's callback
+	if errors.As(err, &ee) {
+		return execErrCode(ee), execErrMsg(ee)
+	}
 	return errcodes.FeatureNotSupported, err.Error()
 }
 
@@ -979,6 +978,10 @@ func planErrorFields(err error) (errcodes.Code, string) {
 func planErrorHintFields(err error) []libpq.ErrorField {
 	var pe *optimizer.PlanError
 	if !errors.As(err, &pe) {
+		var ee *executor.ExecError
+		if errors.As(err, &ee) {
+			return execErrDetailFields(ee)
+		}
 		return nil
 	}
 	var fields []libpq.ErrorField
@@ -1024,6 +1027,12 @@ func execErrDetailFields(err error) []libpq.ErrorField {
 	if ee.Pos > 0 {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(ee.Pos + 1)})
 	}
+	if ee.InternalQuery != "" {
+		if ee.InternalPos > 0 {
+			fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalPosition, Value: strconv.Itoa(ee.InternalPos + 1)})
+		}
+		fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalQuery, Value: ee.InternalQuery})
+	}
 	return fields
 }
 
@@ -1050,7 +1059,9 @@ func newExtendedQueryError(err error) *extendedQueryError {
 			Code:     execErrCode(err),
 			Message:  execErrMsg(err),
 			Detail:   ee.Detail,
+			Hint:     ee.Hint,
 			Position: pos,
+			Context:  ee.Context,
 		}
 	}
 	return &extendedQueryError{Code: execErrCode(err), Message: execErrMsg(err)}
@@ -1070,6 +1081,10 @@ func newPlannerExtendedQueryError(err error) *extendedQueryError {
 			Hint:     pe.Hint,
 			Position: pos,
 		}
+	}
+	var ee *executor.ExecError
+	if errors.As(err, &ee) {
+		return newExtendedQueryError(ee)
 	}
 	return &extendedQueryError{Code: errcodes.FeatureNotSupported, Message: err.Error()}
 }

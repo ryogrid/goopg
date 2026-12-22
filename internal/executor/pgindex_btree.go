@@ -289,6 +289,10 @@ func (ctx *Context) indexRowProbeKey(idx *catalog.Index, cols []catalog.Column, 
 }
 
 func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row Row, tid storage.ItemPointer, keepNull bool) ([]byte, error) {
+	row, err := ctx.detoastIndexRow(idx, cols, row)
+	if err != nil {
+		return nil, err
+	}
 	desc := ctx.pgIndexKeyDesc(idx)
 	if desc == nil {
 		return encodeIndexKeyFromCols(ctx, idx, cols, row, ctx.Catalog)
@@ -367,6 +371,13 @@ func (ctx *Context) indexRowKey(idx *catalog.Index, cols []catalog.Column, row R
 // unresolvable column is therefore a contradiction, and is reported rather than
 // silently encoded as a shorter (pivot!) key.
 func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Column, keyExprs []optimizer.Expr, row Row, tid storage.ItemPointer, pos int) (key []byte, hasNullKey bool, err *ExecError) {
+	if idx.Table != nil {
+		detoasted, derr := ctx.detoastIndexRow(idx, idx.Table.Columns, row)
+		if derr != nil {
+			return nil, false, indexRowError(derr, idx, tid, pos)
+		}
+		row = detoasted
+	}
 	desc := ctx.pgIndexKeyDesc(idx)
 	if desc == nil {
 		return encodeCompositeBTreeKeyWithExprs(ctx, row, cols, keyExprs, pos)
@@ -435,8 +446,7 @@ func (ctx *Context) indexBuildEntryKey(idx *catalog.Index, cols []*catalog.Colum
 	if encErr != nil {
 		// No blob fallback, for B2-c-iii's reason: the tree is tuple-shaped, so
 		// a blob key would be filed in the wrong place rather than rejected.
-		return nil, false, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
-			"indexBuildEntryKey: index %q: %v", idx.Name, encErr)}
+		return nil, false, indexRowError(encErr, idx, tid, pos)
 	}
 	return k, hasNullKey, nil
 }
@@ -500,6 +510,12 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 		return nil, nil
 	}
 	idx := oc.ArbiterIndex
+	if tbl != nil {
+		var err error
+		if row, err = ctx.detoastIndexRow(idx, tbl.Columns, row); err != nil {
+			return nil, err
+		}
+	}
 	desc := ctx.pgIndexKeyDesc(idx)
 	if desc == nil {
 		return encodeArbiterKey(ctx, oc, tbl, row, pos)
@@ -553,8 +569,7 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 	if err != nil {
 		// No blob fallback, for B2-c-iii's reason: the tree is tuple-shaped, so a
 		// blob key would address the wrong place rather than be rejected.
-		return nil, &ExecError{Code: "XX000", Pos: pos, Message: fmt.Sprintf(
-			"arbiterKey: index %q: %v", idx.Name, err)}
+		return nil, indexRowError(err, idx, tid, pos)
 	}
 	return key, nil
 }

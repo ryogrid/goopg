@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -88,14 +89,72 @@ func DecodeCopyTextRowDelim(line []byte, cols []catalog.Column, delim byte, null
 	if err != nil {
 		return nil, err
 	}
-	if len(fields) != len(cols) {
-		return nil, fmt.Errorf("COPY: row has %d fields, expected %d", len(fields), len(cols))
+	if err := checkCopyFieldCount(fields, cols); err != nil {
+		return nil, err
 	}
 	return datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
 }
 
+// decodeCopyTextRowDefaults is DecodeCopyTextRowDelim with COPY FROM's
+// DEFAULT marker def; it also reports which fields matched it.
+func decodeCopyTextRowDefaults(line []byte, cols []catalog.Column, delim byte, nullStr, def string, timeZone string, dateOrder ...string) (Row, []bool, error) {
+	if len(cols) == 0 {
+		row, err := decodeZeroColumnCopyRow(trimCopyLineCR(line))
+		return row, nil, err
+	}
+	fields, err := splitCopyTextFieldsDefault(line, delim, nullStr, &def)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkCopyFieldCount(fields, cols); err != nil {
+		return nil, nil, err
+	}
+	row, err := datumsFromCopyFields(fields, cols, timeZone, dateOrder...)
+	return row, copyDefaultMask(fields), err
+}
+
+// copyDefaultMask reports which fields matched the DEFAULT marker; nil when
+// none did.
+func copyDefaultMask(fields []copyField) []bool {
+	var mask []bool
+	for i, f := range fields {
+		if f.isDefault {
+			if mask == nil {
+				mask = make([]bool, len(fields))
+			}
+			mask[i] = true
+		}
+	}
+	return mask
+}
+
 // errCopyExtraData is PG's error for input past the last expected column.
 var errCopyExtraData = errors.New("extra data after last expected column")
+
+func checkCopyFieldCount(fields []copyField, cols []catalog.Column) error {
+	if len(fields) > len(cols) {
+		return errCopyExtraData
+	}
+	if len(fields) < len(cols) {
+		return copyMissingData(cols[len(fields)].Name)
+	}
+	return nil
+}
+
+// copyMissingData is the error for a line that ends before this column.
+type copyMissingData string
+
+func (c copyMissingData) Error() string { return fmt.Sprintf("missing data for column \"%s\"", string(c)) }
+
+// copyColumnError is an error of a column's input function.
+type copyColumnError struct {
+	column string
+	value  []byte
+	err    error
+}
+
+func (e *copyColumnError) Error() string { return fmt.Sprintf("column %q: %v", e.column, e.err) }
+func (e *copyColumnError) Unwrap() error { return e.err }
 
 // decodeZeroColumnCopyRow is the special case CopyReadAttributesText and
 // CopyReadAttributesCSV both start with (copyfromparse.c): a table with no
@@ -118,13 +177,14 @@ func decodeZeroColumnCopyRow(line []byte) (Row, error) {
 func datumsFromCopyFields(fields []copyField, cols []catalog.Column, timeZone string, dateOrder ...string) (Row, error) {
 	row := make(Row, len(cols))
 	for i, raw := range fields {
-		if raw.isNull {
+		if raw.isNull || raw.isDefault {
+			// A DEFAULT-marked field is filled by the caller.
 			row[i] = NullDatum
 			continue
 		}
 		d, err := copyTextToDatum(cols[i].Type, raw.bytes, timeZone, dateOrder...)
 		if err != nil {
-			return nil, fmt.Errorf("column %q: %w", cols[i].Name, err)
+			return nil, &copyColumnError{cols[i].Name, raw.bytes, err}
 		}
 		row[i] = d
 	}
@@ -134,6 +194,10 @@ func datumsFromCopyFields(fields []copyField, cols []catalog.Column, timeZone st
 type copyField struct {
 	bytes  []byte
 	isNull bool
+	// isDefault marks a field equal to COPY FROM's DEFAULT marker: it takes
+	// the column's default and no input function runs (copyfromparse.c
+	// NextCopyFrom, cstate->defaults[m]).
+	isDefault bool
 }
 
 // splitCopyTextFields splits one COPY-text row on the delimiter (tab by
@@ -143,6 +207,13 @@ type copyField struct {
 // distinct from the literal two-byte string "\N", which would have
 // to be written `\\N` on the wire.
 func splitCopyTextFields(line []byte, delim byte, nullStr string) ([]copyField, error) {
+	return splitCopyTextFieldsDefault(line, delim, nullStr, nil)
+}
+
+// splitCopyTextFieldsDefault is splitCopyTextFields with COPY FROM's DEFAULT
+// marker: a raw field (before backslash processing, as
+// CopyReadAttributesText compares it) equal to *def is marked isDefault.
+func splitCopyTextFieldsDefault(line []byte, delim byte, nullStr string, def *string) ([]copyField, error) {
 	// Phase 1: split on unescaped tabs. Backslash escapes are NOT
 	// processed here — we first find tab boundaries, then unescape
 	// each field in phase 2. This prevents a trailing `\` in a
@@ -162,6 +233,10 @@ func splitCopyTextFields(line []byte, delim byte, nullStr string) ([]copyField, 
 	for _, raw := range rawFields {
 		if bytes.Equal(raw, nullBytes) {
 			out = append(out, copyField{isNull: true})
+			continue
+		}
+		if def != nil && string(raw) == *def {
+			out = append(out, copyField{isDefault: true})
 			continue
 		}
 		cf, err := unescapeCopyTextField(raw)
@@ -521,21 +596,25 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		return NewStringDatum(string(raw)), nil
 	}
 	switch t.Name {
-	case "int4", "integer", "int", "int8", "bigint":
-		v, err := strconv.ParseInt(string(raw), 10, 64)
-		if err != nil {
-			return Datum{}, fmt.Errorf("invalid integer %q: %w", string(raw), err)
+	case "int4", "integer", "int", "int8", "bigint", "int2", "smallint":
+		if v, err := strconv.ParseInt(string(raw), 10, 32); err == nil && (t.Name[0] != 's' && t.Name != "int2" || v == int64(int16(v))) {
+			return Datum{Kind: KindInt, Int: v}, nil
 		}
-		return Datum{Kind: KindInt, Int: v}, nil
+		bits := 32
+		switch t.Name {
+		case "int8", "bigint":
+			bits = 64
+		case "int2", "smallint":
+			bits = 16
+		}
+		v, err := parseIntegerInput(string(raw), pgFormatTypeName(t.Name), bits)
+		return Datum{Kind: KindInt, Int: v}, err
 	case "bool", "boolean":
-		switch string(raw) {
-		case "t", "true", "T", "TRUE", "y", "Y", "yes", "1":
-			return NewBoolDatum(true), nil
-		case "f", "false", "F", "FALSE", "n", "N", "no", "0":
-			return NewBoolDatum(false), nil
-		default:
-			return Datum{}, fmt.Errorf("invalid boolean %q", string(raw))
+		v, ok := pgBoolIn(string(raw))
+		if !ok {
+			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", raw)}
 		}
+		return NewBoolDatum(v), nil
 	case "timestamp", "timestamptz", "date":
 		// The column's own type decides whether a zone in the text is applied or
 		// thrown away (tsZoneMode): a COPY of '2020-01-02 02:00:00+05:30' into a
@@ -557,7 +636,11 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 			ts, _, err = decodeTimestampText(string(raw), tsZoneModeForType(t.Name), in)
 		}
 		if err != nil {
-			return Datum{}, err
+			name := "date"
+			if !isDateType(t.Name) {
+				name = timestampInputTypeName(isTimestampTZTypeName(t.Name))
+			}
+			return Datum{}, dateTimeInputError(err, name, string(raw), 0)
 		}
 		// M0119-0006 (41st slice): the same three-way tag the heap decode applies
 		// (decodeValuePG, codec.go). tsZoneModeForType above already reads t.Name
@@ -611,7 +694,7 @@ func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...s
 		// surfaces later as DecodeRow errors.
 		m, s, err := parseNumeric(text)
 		if err != nil {
-			return Datum{}, fmt.Errorf("invalid numeric %q: %w", text, err)
+			return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", text)}
 		}
 		return newNumeric(m, int(s)), nil
 	case "interval":
@@ -975,9 +1058,11 @@ func parseTimestampSpecialLiteral(s string, now time.Time, tz bool, zone ...stri
 	}
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "infinity", "+infinity":
-		return NewTimestampInfinity(true), true
+		// Tagged like any other timestamptz, so a function given one knows
+		// its type (date_trunc's unit errors name it). M0149-0001h1a75.
+		return newTimestampDatumFromPGMicros(math.MaxInt64, tz), true
 	case "-infinity":
-		return NewTimestampInfinity(false), true
+		return newTimestampDatumFromPGMicros(math.MinInt64, tz), true
 	case "now":
 		if tz {
 			return NewTimestampTZDatum(now), true

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -186,7 +187,7 @@ func copyRelationFile(src, dst string) error {
 		return fmt.Errorf("could not open file %q: %w", src, err)
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("could not create file %q: %w", dst, err)
 	}

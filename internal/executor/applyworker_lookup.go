@@ -238,7 +238,10 @@ func applyIndexHasEntryFor(ctx *Context, idx *catalog.Index, tbl *catalog.Table,
 		return false
 	}
 	if key == nil && ctx.pgIndexKeyDesc(idx) == nil {
-		key = encodeExprIndexKey(ctx, idx, tbl, keyRow)
+		key, err = encodeExprIndexKey(ctx, idx, tbl, keyRow)
+		if err != nil {
+			return false
+		}
 	}
 	return key != nil
 }

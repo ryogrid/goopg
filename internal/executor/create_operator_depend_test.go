@@ -51,12 +51,8 @@ func TestCreateOperatorPopulatesPGDepend(t *testing.T) {
 		}
 	}
 	// namespace (public, unpinned) + oprcode (alter_op_test_fn, user-defined)
-	// + oprrest (customcontsel, user-defined) = 3. oprjoin (contjoinsel) has
-	// no matching routine at all in this throwaway context (goopg's curated
-	// builtin-proc set does not include it either), so it stays unresolved
-	// (FuncOID 0) and contributes no row — matching the live PG 18.3
-	// oracle's 3-row count for the identical fixture (there contjoinsel IS a
-	// resolvable builtin, but it is PINNED, so it is likewise excluded).
+	// + oprrest (customcontsel, user-defined) = 3. oprjoin (contjoinsel) is
+	// pinned.
 	if len(opRows) != 3 {
 		t.Fatalf("pg_depend rows for operator === = %d, want 3: %v", len(opRows), opRows)
 	}

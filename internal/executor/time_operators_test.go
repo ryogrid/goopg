@@ -91,15 +91,15 @@ func TestDateWithTime(t *testing.T) {
 
 func TestLookupTimeZoneNameIgnoresCase(t *testing.T) {
 	for _, name := range []string{"america/new_york", "AMERICA/NEW_YORK", "America/New_York"} {
-		got, err := lookupTimeZoneName(name)
+		got, err := lookupTimeZoneName(nil, name)
 		if err != nil || got != "America/New_York" {
 			t.Errorf("%s = %q, %v", name, got, err)
 		}
 	}
-	if got, err := lookupTimeZoneName("jst-9"); err != nil || got != "JST-9" {
+	if got, err := lookupTimeZoneName(nil, "jst-9"); err != nil || got != "JST-9" {
 		t.Errorf("POSIX spec = %q, %v", got, err)
 	}
-	if _, err := lookupTimeZoneName("no/such"); err == nil {
+	if _, err := lookupTimeZoneName(nil, "no/such"); err == nil {
 		t.Error("unknown zone accepted")
 	}
 }

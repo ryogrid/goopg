@@ -74,6 +74,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/utils/activity"
@@ -1598,7 +1599,7 @@ func (s *Handler) writeBackupEnd(start0, ckpt0 uint64, tli uint32, segSize int64
 	}
 	hist := xlog.BackupHistoryFileName(tli, start0, segSize)
 	content := executor.BuildBackupHistory(label, start0, ckpt0, tli, end, s.cfg.WAL.TimelineID(), segSize, time.Now(), time.Now())
-	if err := os.WriteFile(filepath.Join(s.cfg.DataDir, "pg_wal", hist), content, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.cfg.DataDir, "pg_wal", hist), content, fileperm.File()); err != nil {
 		return 0, fmt.Errorf("could not write file \"%s\": %w", filepath.Join("pg_wal", hist), err)
 	}
 	s.cfg.WAL.Archiver().Notify(hist)

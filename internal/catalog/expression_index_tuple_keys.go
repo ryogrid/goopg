@@ -11,7 +11,7 @@ import "sync/atomic"
 // is blob-format on disk and nothing durable records which format each index
 // has, so the unit is the cluster, as for null_keyed_index_entries: initdb of
 // a binary that writes expression keys in the tuple format records the
-// capability in global/pg_goopg_features, and open sets this flag from it.
+// capability in goopg_features (formerly global/pg_goopg_features), and open sets this flag from it.
 // Older clusters keep their expression indexes in the blob format.
 // M0148-0001c3a8.
 var expressionIndexTupleKeys atomic.Bool

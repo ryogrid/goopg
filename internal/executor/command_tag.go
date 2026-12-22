@@ -18,6 +18,9 @@ func DDLCommandTag(stmt parser.Stmt) string {
 		if v.SelectSource != nil {
 			return "CREATE TABLE AS"
 		}
+		if v.ForeignServer != "" {
+			return "CREATE FOREIGN TABLE"
+		}
 		return "CREATE TABLE"
 	case *parser.CreateIndexStmt:
 		return "CREATE INDEX"
@@ -50,6 +53,10 @@ func DDLCommandTag(stmt parser.Stmt) string {
 		return "ALTER DOMAIN"
 	case *parser.CreateExtensionStmt:
 		return "CREATE EXTENSION"
+	case *parser.AlterExtensionStmt, *parser.AlterExtensionSchemaStmt, *parser.AlterExtensionContentsStmt:
+		return "ALTER EXTENSION"
+	case *parser.LoadStmt:
+		return "LOAD"
 	case *parser.CreateCollationStmt:
 		return "CREATE COLLATION"
 	case *parser.AlterCollationStmt:
@@ -182,6 +189,8 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 		return "CREATE POLICY", true
 	case *parser.DropPolicyStmt:
 		return "DROP POLICY", true
+	case *parser.DropOwnedStmt:
+		return "DROP OWNED", true
 	case *parser.CreateMatViewStmt:
 		// WITH NO DATA; a populating one reports SELECT <n> via
 		// DDLProcessed before ddlTag is consulted.
@@ -202,6 +211,8 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 		return "DROP SUBSCRIPTION", true
 	case *parser.CreateAccessMethodStmt:
 		return "CREATE ACCESS METHOD", true
+	case *parser.CreateLanguageStmt:
+		return "CREATE LANGUAGE", true
 	case *parser.AlterOperatorSetStmt:
 		return "ALTER OPERATOR", true
 	case *parser.DoStmt:
@@ -212,6 +223,22 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 		return "CLUSTER", true
 	case *parser.LockTableStmt:
 		return "LOCK TABLE", true
+	case *parser.CreateFdwStmt:
+		return "CREATE FOREIGN DATA WRAPPER", true
+	case *parser.AlterFdwStmt:
+		return "ALTER FOREIGN DATA WRAPPER", true
+	case *parser.CreateForeignServerStmt:
+		return "CREATE SERVER", true
+	case *parser.AlterForeignServerStmt:
+		return "ALTER SERVER", true
+	case *parser.CreateUserMappingStmt:
+		return "CREATE USER MAPPING", true
+	case *parser.AlterUserMappingStmt:
+		return "ALTER USER MAPPING", true
+	case *parser.DropUserMappingStmt:
+		return "DROP USER MAPPING", true
+	case *parser.ImportForeignSchemaStmt:
+		return "IMPORT FOREIGN SCHEMA", true
 	}
 	return "", false
 }

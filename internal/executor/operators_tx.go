@@ -112,6 +112,7 @@ func (o *transactionOp) execBegin() error {
 			return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 		}
 	}
+	o.ctx.XactCallbacks.Begin()
 	o.ctx.Session.BeginExplicitTransaction(tx, snap)
 	o.ctx.Session.SetReadOnlyTxn(readOnly)
 	o.ctx.Tx = tx
@@ -131,35 +132,40 @@ func (o *transactionOp) execCommit() error {
 	// Run deferred FK constraint checks (DEFERRABLE INITIALLY DEFERRED).
 	// M0096-0011: check before committing so a violation aborts the transaction.
 	if sess, isBas := o.ctx.Session.(*BasicSession); isBas {
+		if err := CommitSubxacts(o.ctx, sess, 0); err != nil {
+			o.abortCommit(tx)
+			return err
+		}
+		// Deferred constraint triggers fire first (AfterTriggerFireDeferred);
+		// one that raises aborts the COMMIT. P0-E14.
+		if err := RunDeferredTriggerEvents(o.ctx, sess); err != nil {
+			o.abortCommit(tx)
+			return err
+		}
 		checks := sess.TakeDeferredFKChecks()
 		if len(checks) > 0 && o.ctx.Pool != nil {
 			if err := runAllDeferredFKChecks(o.ctx, checks); err != nil {
 				// Rollback the transaction on constraint violation.
-				_ = o.ctx.TxnMgr.Rollback(tx)
-				o.ctx.Session.EndExplicitTransaction()
-				undoEnumDDLFromContext(o.ctx)
-				o.clearCtxTransaction()
+				o.abortCommit(tx)
 				return err
 			}
 		}
 		// Deferred UNIQUE/PK constraint checks (DEFERRABLE INITIALLY DEFERRED, or
 		// made deferred by SET CONSTRAINTS … DEFERRED). 0119-0004 (deferred-unique).
 		if err := RunDeferredUniqueChecks(o.ctx, sess); err != nil {
-			_ = o.ctx.TxnMgr.Rollback(tx)
-			o.ctx.Session.EndExplicitTransaction()
-			undoEnumDDLFromContext(o.ctx)
-			o.clearCtxTransaction()
+			o.abortCommit(tx)
 			return err
 		}
 		// Deferred EXCLUDE constraint checks (DEFERRABLE INITIALLY DEFERRED, or
 		// made deferred by SET CONSTRAINTS … DEFERRED). 0119-0004 (deferred-exclusion).
 		if err := RunDeferredExclusionChecks(o.ctx, sess); err != nil {
-			_ = o.ctx.TxnMgr.Rollback(tx)
-			o.ctx.Session.EndExplicitTransaction()
-			undoEnumDDLFromContext(o.ctx)
-			o.clearCtxTransaction()
+			o.abortCommit(tx)
 			return err
 		}
+	}
+	if err := o.ctx.XactCallbacks.PreCommit(o.ctx); err != nil {
+		o.abortCommit(tx)
+		return err
 	}
 	// M0134-0072: ON COMMIT {DELETE ROWS|DROP} pass for temp tables. Mirrors
 	// xact.c PreCommit_on_commit_actions (:2311), which runs BEFORE the SSI
@@ -178,11 +184,7 @@ func (o *transactionOp) execCommit() error {
 			// live to find them). Without this the tables persist with a stale
 			// ON COMMIT registration and a later commit fires the same FK
 			// error again (temp.sql's temptest3/temptest4 case). M0134-0072.
-			ProcessRollbackUndos(o.ctx, sess)
-			_ = o.ctx.TxnMgr.Rollback(tx)
-			o.ctx.Session.EndExplicitTransaction()
-			undoEnumDDLFromContext(o.ctx)
-			o.clearCtxTransaction()
+			o.abortCommit(tx)
 			return err
 		}
 	}
@@ -191,10 +193,7 @@ func (o *transactionOp) execCommit() error {
 	// SQLSTATE 40001 and rolled back here without burning a commit record.
 	// Helper returns nil for RC/RR and write-less SERIALIZABLE xacts.
 	if ssiErr := ssiPreCommitCheck(o.ctx, tx); ssiErr != nil {
-		_ = o.ctx.TxnMgr.Rollback(tx)
-		o.ctx.Session.EndExplicitTransaction()
-		undoEnumDDLFromContext(o.ctx)
-		o.clearCtxTransaction()
+		o.abortCommit(tx)
 		if ee, ok := ssiErr.(*ExecError); ok && ee.Pos == 0 {
 			ee.Pos = o.plan.Pos()
 		}
@@ -224,18 +223,21 @@ func (o *transactionOp) execCommit() error {
 	if err := o.ctx.CommitTransaction(tx); err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
+	o.ctx.XactCallbacks.Commit()
 	o.clearPgClassRowMarks(tx)
 	// M0102-0005: synchronous-replication wait. The xactMarker hook
 	// in initdb.Open writes the commit WAL record and flushes locally
 	// before TxnMgr.Commit returns; if SyncRep is configured and the
 	// session-effective synchronous_commit level is remote_*, block
 	// here until enough standbys have acknowledged the commit's LSN.
-	// WrittenLSN reads the position just past the commit record (the
-	// hook always advances it). NeedsWait short-circuits the cheap
+	// The flush position covers the commit record, and unlike the write
+	// position it is something the walsender may send: waiting for WAL
+	// another backend has written but not flushed would last until the WAL
+	// writer's next round (M0149-0111). NeedsWait short-circuits the cheap
 	// path when synchronous_standby_names is empty.
 	if o.ctx.SyncRep != nil && o.ctx.WAL != nil &&
 		o.ctx.SyncCommitMode != xlog.SyncRepOff && o.ctx.SyncRep.NeedsWait() {
-		_ = o.ctx.SyncRep.WaitForLSN(o.ctx.Ctx, o.ctx.WAL.WrittenLSN(), o.ctx.SyncCommitMode)
+		_ = o.ctx.SyncRep.WaitForLSN(o.ctx.Ctx, o.ctx.WAL.FlushedLSN(), o.ctx.SyncCommitMode)
 	}
 	// M0118-0009 (`stats`, rung 7; design 0118-0131): fold this transaction's
 	// staged relation-stat counters (tuples_inserted/_updated/_deleted + live/dead
@@ -257,6 +259,19 @@ func (o *transactionOp) execCommit() error {
 	return nil
 }
 
+// abortCommit ends a transaction whose COMMIT failed. As AbortTransaction, it
+// reverses everything a ROLLBACK would, while the XID is still live.
+func (o *transactionOp) abortCommit(tx transam.Transaction) {
+	if sess, ok := o.ctx.Session.(*BasicSession); ok {
+		o.ctx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
+		ProcessRollbackUndos(o.ctx, sess)
+	}
+	_ = o.ctx.TxnMgr.Rollback(tx)
+	o.ctx.XactCallbacks.Abort()
+	o.ctx.Session.EndExplicitTransaction()
+	o.clearCtxTransaction()
+}
+
 func (o *transactionOp) execRollback() error {
 	tx, _, ok := o.ctx.Session.CurrentTransaction()
 	if !ok {
@@ -276,6 +291,7 @@ func (o *transactionOp) execRollback() error {
 	// TxnMgr.Rollback so the catalog DropTable/DropIndex can still
 	// find the entries (they're still in the in-memory map).
 	if sess, isBas := o.ctx.Session.(*BasicSession); isBas {
+		o.ctx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
 		// Undo DDL creates, TRUNCATE page snapshots, and RESTART IDENTITY.
 		ProcessRollbackUndos(o.ctx, sess)
 		// M0118-0009 (`stats`): discard DROP FUNCTION/PROCEDURE drops deferred to COMMIT —
@@ -296,6 +312,7 @@ func (o *transactionOp) execRollback() error {
 	if err := o.ctx.TxnMgr.Rollback(tx); err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
+	o.ctx.XactCallbacks.Abort()
 	o.clearPgClassRowMarks(tx)
 	// M0118-0009 (`stats`, rung 7; design 0118-0131): fold this transaction's
 	// staged relation-stat counters into pending using abort math — aborted
@@ -308,7 +325,6 @@ func (o *transactionOp) execRollback() error {
 		o.ctx.EndLocalTransaction(false)
 	}
 	globalRelLockMgr.ReleaseSession(o.ctx.Session)
-	undoEnumDDLFromContext(o.ctx)
 	o.clearCtxTransaction()
 	return nil
 }
@@ -367,7 +383,7 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 	// A scheduled relation's storage goes after the abort record, which
 	// lists it (createdRelationStorage).
 	if ctx.Pool != nil && !entry.StorageScheduled {
-		ctx.Pool.InvalidateRel(rel)
+		ctx.Pool.DropRelBuffers(rel)
 		_ = ctx.Pool.Manager().DropRelation(rel)
 	}
 	// Stamp xmax on the pg_class / pg_attribute rows so that after a
@@ -396,6 +412,7 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 // production-server Context (which has Pool set).  Must be called BEFORE
 // TxnMgr.Rollback so catalog.DropTable/DropIndex can still find entries.
 func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
+	sess.runCursorClosesToDepth(0)
 	for _, entry := range sess.TakePendingDDLCreates() {
 		rollbackDDLCreate(ctx, entry)
 	}
@@ -408,6 +425,7 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 	}
 	for _, sr := range sess.TakePendingSeqRestores() {
 		SetSequenceCurrentValue(sr.Name, sr.OldCurr, sr.OldCalled, sr.DBOid)
+		writeSequenceCounter(ctx, sr.Name, true)
 	}
 	// Restore catalog entries for any DROP TABLEs that happened inside savepoints.
 	// On full ROLLBACK these are all being undone (the top-level transaction aborts).
@@ -481,13 +499,10 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 	// leaves the inheritance state untouched (and clears the catalog pending-change
 	// marks that bypass the plan cache). M0118-0008 (alter-table-4).
 	DiscardPendingInheritanceChanges(ctx, sess)
-	// Changes whose undo is keyed by savepoint depth (SET TABLESPACE), all of
-	// them. M0149-0006.
-	sess.RunSavepointUndosToDepth(0)
-	// In-memory catalog changes (pg_default_acl entries), newest first.
-	undos := sess.TakePendingCatalogUndos()
-	for i := len(undos) - 1; i >= 0; i-- {
-		undos[i]()
+	// The catalog changes and whatever else is keyed by savepoint depth, all
+	// of them. M0149-0006.
+	if sess.RunSavepointUndosToDepth(0) && ctx.OnCommitDDL != nil {
+		ctx.OnCommitDDL() // plans cached under the rolled-back catalog
 	}
 }
 
@@ -501,73 +516,7 @@ func (o *transactionOp) clearCtxTransaction() {
 	// write-back in dispatch.go does not restore stale pending labels
 	// and incorrectly block usage of committed enum values.
 	o.ctx.PendingEnumValues = nil
-	o.ctx.PendingEnumRenames = nil
 	o.ctx.PendingCreatedEnums = nil
-	o.ctx.PendingCreatedComposites = nil
-	o.ctx.PendingCreatedRangeTypes = nil
-}
-
-// UndoEnumDDLOnAbort reverses enum/composite-type DDL (CREATE TYPE ... AS
-// ENUM/composite, ALTER TYPE ... ADD VALUE/RENAME TO) recorded in ctx.Pending*
-// for an aborting message-scoped autocommit batch. Exported so dispatch.go's
-// implicit-batch abort defer can call it alongside ProcessRollbackUndos, the
-// same way execRollback calls the unexported undoEnumDDLFromContext directly
-// (same package). root-0024 residual, M0110-0001.
-func UndoEnumDDLOnAbort(ctx *Context) {
-	undoEnumDDLFromContext(ctx)
-}
-
-// undoEnumDDLFromContext reverses enum DDL (ADD VALUE, RENAME TO, CREATE TYPE AS ENUM)
-// recorded in ctx.  Must be called before clearCtxTransaction() on ROLLBACK.  M0097-0022.
-func undoEnumDDLFromContext(ctx *Context) {
-	inm, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return
-	}
-	// Step 1: Remove any enum values added via ALTER TYPE … ADD VALUE in this tx.
-	// Do this before undoing renames so type names are still at current (renamed) values.
-	for typeName, labels := range ctx.PendingEnumValues {
-		for label := range labels {
-			inm.RemoveEnumValue(typeName, label, ctx.CurrentDatabaseOid)
-		}
-	}
-	// Step 2: Undo renames in reverse order.  Also reverse their effect on the
-	// created-set so that after all renames are undone, 'created' holds current
-	// (post-undo) names — the keys to pass to DropEnum.
-	created := make(map[string]bool, len(ctx.PendingCreatedEnums))
-	for k, v := range ctx.PendingCreatedEnums {
-		created[k] = v
-	}
-	for i := len(ctx.PendingEnumRenames) - 1; i >= 0; i-- {
-		r := ctx.PendingEnumRenames[i]
-		_ = inm.RenameEnum(r.NewName, r.OldName, ctx.CurrentDatabaseOid)
-		if created[r.NewName] {
-			delete(created, r.NewName)
-			created[r.OldName] = true
-		}
-	}
-	// Step 3: Drop types created in this transaction (now at original names).
-	for name := range created {
-		_ = inm.DropEnum(name, false, ctx.CurrentDatabaseOid)
-	}
-	// Step 4: Drop composite types created via CREATE TYPE … AS (...) in this
-	// transaction.  Their pg_type/pg_attribute heap rows carry the aborting
-	// XID (MVCC-invisible post-rollback) and the virtual pg_class builder
-	// iterates the in-memory registry, so removing the registration below is
-	// what makes the aborted composite disappear.  DU-002 slice 244.
-	for name := range ctx.PendingCreatedComposites {
-		_ = inm.DropCompositeType(name, ctx.CurrentDatabaseOid)
-	}
-	// Step 5: Drop range types created via CREATE TYPE … AS RANGE in this
-	// transaction. Their pg_type heap row (typtype='r', plus the
-	// auto-generated multirange typtype='m') carries the aborting XID
-	// (MVCC-invisible post-rollback); removing the in-memory registration is
-	// what makes the aborted range type disappear from LookupRangeType and
-	// the virtual pg_class builder. Range types had no rollback-undo
-	// tracking at all until this step was added. M0122-0007 4e follow-up.
-	for name := range ctx.PendingCreatedRangeTypes {
-		_ = inm.DropRangeType(name, ctx.CurrentDatabaseOid)
-	}
 }
 
 // execSavepoint allocates a sub-transaction XID and pushes the savepoint
@@ -599,6 +548,11 @@ func (o *transactionOp) execSavepoint() error {
 			return err
 		}
 	}
+	return o.startSavepoint(sess)
+}
+
+// startSavepoint opens the subtransaction of the statement's savepoint.
+func (o *transactionOp) startSavepoint(sess *BasicSession) error {
 	subXid, err := o.ctx.TxnMgr.AllocateSubXid(sess.tx.XID)
 	if err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
@@ -607,8 +561,7 @@ func (o *transactionOp) execSavepoint() error {
 	if err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
-	sess.PushSavepoint(o.plan.Name, snap, subXid)
-	o.ctx.Tx.XID = subXid
+	beginSubxact(o.ctx, sess, o.plan.Name, snap, subXid)
 	return nil
 }
 
@@ -624,10 +577,16 @@ func (o *transactionOp) execRelease() error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(),
 			Message: "savepoints require BasicSession"}
 	}
-	if _, err := sess.ReleaseSavepoint(o.plan.Name); err != nil {
+	depth, err := sess.FindSavepoint(o.plan.Name)
+	if err != nil {
 		return &ExecError{Code: "3B001", Pos: o.plan.Pos(), Message: err.Error()}
 	}
-	o.ctx.Tx.XID = sess.EffectiveWriterXID()
+	if err := CommitSubxacts(o.ctx, sess, depth); err != nil {
+		// A failure while a subtransaction ends aborts it, and the error then
+		// aborts its parent (AbortCurrentTransaction, TBLOCK_SUBRELEASE).
+		abortSubxacts(o.ctx, sess, depth)
+		return err
+	}
 	return nil
 }
 
@@ -645,67 +604,13 @@ func (o *transactionOp) execRollbackTo() error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(),
 			Message: "savepoints require BasicSession"}
 	}
-	snap, err := o.ctx.TxnMgr.SnapshotFor(sess.tx)
-	if err != nil {
-		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
-	}
-	newSubXid, err := o.ctx.TxnMgr.AllocateSubXid(sess.tx.XID)
-	if err != nil {
-		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
-	}
-	aborted, _, err := sess.RollbackToSavepoint(o.plan.Name, snap, newSubXid)
+	depth, err := sess.FindSavepoint(o.plan.Name)
 	if err != nil {
 		return &ExecError{Code: "3B001", Pos: o.plan.Pos(), Message: err.Error()}
 	}
-	for _, entry := range aborted {
-		if entry.SubXid != 0 {
-			o.ctx.TxnMgr.MarkSubxactAborted(entry.SubXid)
-		}
-	}
-	// Restore catalog entries for DROP TABLEs performed inside the rolled-back
-	// savepoint. Their storage was only scheduled for removal under the
-	// now-aborted sub-XID, so it is kept (dropRelationStorage). M0097-0023.
-	newDepth := sess.SavepointDepth()
-	// TRUNCATE and the table rewrites (DROP COLUMN, ALTER COLUMN TYPE) made
-	// inside the rolled-back savepoint get their pages back. M0149-0105.
-	if o.ctx.Pool != nil {
-		for _, entry := range sess.TakePendingTruncatesToDepth(newDepth) {
-			restoreTruncateUndo(o.ctx, entry)
-		}
-	}
-	sess.RunSavepointUndosToDepth(newDepth)
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-		for _, drop := range sess.RollbackDDLDropsToDepth(newDepth) {
-			im.RegisterTable(drop.Table, dbOid)
-			for _, idx := range drop.Indexes {
-				im.RestoreIndex(idx, dbOid)
-			}
-		}
-	}
-	// M0118-0008: discard DROP INDEX removals and ATTACH PARTITION registrations
-	// deferred inside the rolled-back savepoint so they are not applied at the
-	// outer COMMIT.
-	sess.CancelPendingIndexDropsToDepth(newDepth)
-	sess.CancelPendingPartitionAttachesToDepth(newDepth)
-	// Discard DROP TABLE removals deferred inside the rolled-back savepoint so
-	// they are not applied at the outer COMMIT. M0118-0008 (alter-table-4).
-	sess.CancelPendingTableDropsToDepth(newDepth)
-	// Discard DROP FUNCTION removals deferred inside the rolled-back savepoint so
-	// the function survives the outer COMMIT. M0118-0009 (`stats`).
-	sess.CancelDeferredRoutineDropsToDepth(newDepth)
-	// Discard deferred ALTER TABLE {NO} INHERIT changes recorded inside the
-	// rolled-back savepoint, clearing the matching catalog pending-change marks.
-	// M0118-0008 (alter-table-4).
-	if cancelled := sess.CancelPendingInheritanceChangesToDepth(newDepth); cancelled > 0 {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			for i := 0; i < cancelled; i++ {
-				im.UnmarkInheritanceChangePending()
-			}
-		}
-	}
-	o.ctx.Tx.XID = newSubXid
-	return nil
+	abortSubxacts(o.ctx, sess, depth)
+	sess.txFailed = false
+	return o.startSavepoint(sess)
 }
 
 // setTransactionOp applies a SET [LOCAL] TRANSACTION statement: the
@@ -799,6 +704,9 @@ func (o *setConstraintsOp) Next() (TupleSlot, error) {
 	// IMMEDIATE: run any pending deferred FK + UNIQUE checks the change makes
 	// immediate right away, so a violation raises at this statement (PG semantics).
 	if !o.stmt.Deferred {
+		if err := fireDeferredTriggerEvents(o.ctx, sess.TakeDeferredTriggerEventsMatching(o.stmt.All, o.stmt.Names)); err != nil {
+			return nil, err
+		}
 		checks := sess.TakeDeferredFKChecksMatching(o.stmt.All, o.stmt.Names)
 		if err := runAllDeferredFKChecks(o.ctx, checks); err != nil {
 			return nil, err

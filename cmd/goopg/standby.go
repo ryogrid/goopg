@@ -354,6 +354,17 @@ func startStandby(parent context.Context, rt *initdb.Runtime, registry *misc.Reg
 				(*fn)(spcOID, standbyLimitTime(registry))
 			}
 		},
+		DropDatabaseBuffers: func(dbOID uint32) {
+			if rt.Pool != nil {
+				rt.Pool.DropDatabaseBuffers(dbOID)
+			}
+		},
+		FlushDatabaseBuffers: func(dbOID uint32) error {
+			if rt.Pool == nil {
+				return nil
+			}
+			return rt.Pool.FlushDatabaseBuffers(dbOID)
+		},
 	})
 	// Clear any stale promote signal file left by a previous run before
 	// starting the watcher. Upstream's xlogrecovery.c initialises
@@ -537,7 +548,7 @@ func (sc *standbyController) runPromote(ctx context.Context) error {
 //  1. Compute the new TLI (oldTLI + 1) from the persisted value.
 //  2. Append a history entry for oldTLI + EndOfLog to any pre-existing
 //     history chain and atomically write `pg_wal/<newTLI>.history`.
-//  3. Persist newTLI to `global/timeline_id` and pg_control.
+//  3. Persist newTLI to `goopg_timeline_id` and pg_control.
 //  4. Switch the running WAL writer to newTLI at the end of the last
 //     replayed record and write XLOG_END_OF_RECOVERY there
 //     (Writer.SwitchTimeline; design m0119-promotion-timeline-switch.md).

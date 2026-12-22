@@ -58,14 +58,17 @@ func mirrorCatalogRelToPostgresDB(ctx *Context, relOID uint32) error {
 		// copying a relation onto itself would only re-dirty its pages.
 		return nil
 	}
+	// Both files are the relation's current relfilenode: base/5 mirrors
+	// base/1 under the same number (M0095-0004n2e1).
+	fileOID := catalogRelFileOID(ctx, catalog.DefaultDBOid, relOID)
 	srcRel := storage.RelFileNode{
 		DBOid:  catalog.DefaultDBOid,
-		RelOid: relOID,
+		RelOid: fileOID,
 		Fork:   storage.MainFork,
 	}
 	dstRel := storage.RelFileNode{
 		DBOid:  catalog.PostgresDBOid,
-		RelOid: relOID,
+		RelOid: fileOID,
 		Fork:   storage.MainFork,
 	}
 	srcBlocks, err := ctx.Pool.NBlocks(srcRel)

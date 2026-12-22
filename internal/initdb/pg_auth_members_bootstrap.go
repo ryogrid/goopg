@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/executor"
 )
 
@@ -91,7 +92,7 @@ func bootstrapPgAuthMembers(dataDir string) error {
 		if err != nil {
 			return fmt.Errorf("index %d: %w", oid, err)
 		}
-		return os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(uint64(oid), 10)), file, 0o600)
+		return os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(uint64(oid), 10)), file, fileperm.File())
 	}
 	if err := build(6303, 1, func(e pgAuthMembersEntry) [3]uint32 { return [3]uint32{e.OID} }); err != nil {
 		return err

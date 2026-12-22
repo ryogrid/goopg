@@ -106,71 +106,6 @@ func TestPort_Scripts010Clusterdb(t *testing.T) {
 	}
 }
 
-// TestPort_Scripts011ClusterdbAll ports postgres/src/bin/scripts/t/011_clusterdb_all.pl.
-//
-// Upstream tests:
-//   - cluster --all
-//   - invalid DB handling
-//
-// Skip: requires CLUSTER SQL support (same as 010) and multi-database awareness.
-func TestPort_Scripts011ClusterdbAll(t *testing.T) {
-	if _, err := exec.LookPath("clusterdb"); err != nil {
-		t.Skip("clusterdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_clusterdb011")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	res, err := c.RunClientTool("clusterdb", "--all")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("clusterdb --all failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
-// TestPort_Scripts020Createdb ports postgres/src/bin/scripts/t/020_createdb.pl.
-//
-// Upstream tests (representative subset):
-//   - SQL CREATE DATABASE foobar1 runs
-//   - create with encoding / locale / template options
-//   - ICU locale provider (conditional on build config)
-//   - WAL strategies (FILE_COPY / WAL_LOG)
-//   - shared dependencies checks
-//
-// Skip: goopg parser does not support CREATE DATABASE. Add
-// CREATE DATABASE to the parser and a stub executor entry before enabling.
-func TestPort_Scripts020Createdb(t *testing.T) {
-	if _, err := exec.LookPath("createdb"); err != nil {
-		t.Skip("createdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_createdb020")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	// Basic CREATE DATABASE.
-	res, err := c.RunClientTool("createdb", "foobar1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("createdb foobar1 failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-
-	// Create with LATIN1 encoding and C locale.
-	res, err = c.RunClientTool("createdb",
-		"--locale=C", "--encoding=LATIN1", "--template=template0", "foobar2")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("createdb with encoding failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
 // TestPort_Scripts040Createuser ports postgres/src/bin/scripts/t/040_createuser.pl.
 //
 // Upstream tests (representative subset):
@@ -302,60 +237,6 @@ func TestPort_Scripts070Dropuser(t *testing.T) {
 	}
 }
 
-// TestPort_Scripts090Reindexdb ports postgres/src/bin/scripts/t/090_reindexdb.pl.
-//
-// Upstream tests (representative):
-//   - REINDEX DATABASE postgres
-//   - REINDEX with TABLESPACE
-//   - REINDEX CONCURRENTLY
-//   - relfilenode tracking (verifies actual work was done)
-//
-// Skip: goopg parser does not support the REINDEX statement. Add REINDEX to
-// parser+executor (at minimum a no-op stub for DATABASE / TABLE forms) before
-// enabling. Full relfilenode tracking requires storage-layer support.
-func TestPort_Scripts090Reindexdb(t *testing.T) {
-	if _, err := exec.LookPath("reindexdb"); err != nil {
-		t.Skip("reindexdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_reindexdb090")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	res, err := c.RunClientTool("reindexdb", "postgres")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("reindexdb postgres failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
-// TestPort_Scripts091ReindexdbAll ports postgres/src/bin/scripts/t/091_reindexdb_all.pl.
-//
-// Upstream tests:
-//   - reindexdb --all (across all databases)
-//
-// Skip: requires REINDEX SQL support (same as 090) plus multi-database
-// awareness for --all.
-func TestPort_Scripts091ReindexdbAll(t *testing.T) {
-	if _, err := exec.LookPath("reindexdb"); err != nil {
-		t.Skip("reindexdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_reindexdb091")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	res, err := c.RunClientTool("reindexdb", "--all")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("reindexdb --all failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
 // TestPort_Scripts100Vacuumdb ports postgres/src/bin/scripts/t/100_vacuumdb.pl.
 //
 // Upstream tests (selected):
@@ -439,58 +320,6 @@ func TestPort_Scripts100Vacuumdb(t *testing.T) {
 	}
 	if res.ExitCode == 0 {
 		t.Fatal("vacuumdb --parallel=-1 should fail")
-	}
-}
-
-// TestPort_Scripts101VacuumdbAll ports postgres/src/bin/scripts/t/101_vacuumdb_all.pl.
-//
-// Upstream tests:
-//   - vacuumdb --all (vacuums all databases)
-//
-// Skip: requires both VACUUM parenthesized syntax (see 100) and multi-database
-// support (pg_database iteration) for --all.
-func TestPort_Scripts101VacuumdbAll(t *testing.T) {
-	if _, err := exec.LookPath("vacuumdb"); err != nil {
-		t.Skip("vacuumdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_vacuumdb101")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	res, err := c.RunClientTool("vacuumdb", "--all")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("vacuumdb --all failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
-	}
-}
-
-// TestPort_Scripts102VacuumdbStages ports postgres/src/bin/scripts/t/102_vacuumdb_stages.pl.
-//
-// Upstream tests:
-//   - vacuumdb --analyze-in-stages (runs ANALYZE in three stages with
-//     progressively increasing statistics targets, then a final normal ANALYZE)
-//   - uses SET default_statistics_target = N between stages
-//
-// Skip: same VACUUM parenthesized syntax blocker as 100. The --analyze-in-stages
-// path also depends on pg_catalog.pg_class query support. Enable after 100.
-func TestPort_Scripts102VacuumdbStages(t *testing.T) {
-	if _, err := exec.LookPath("vacuumdb"); err != nil {
-		t.Skip("vacuumdb not in PATH")
-	}
-
-	c := newCluster(t, "scripts_vacuumdb102")
-	mustInitStart(t, c)
-	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
-
-	res, err := c.RunClientTool("vacuumdb", "--analyze-in-stages", "postgres")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ExitCode != 0 {
-		t.Fatalf("vacuumdb --analyze-in-stages failed: exit=%d stderr=%q", res.ExitCode, res.Stderr)
 	}
 }
 

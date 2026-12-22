@@ -137,6 +137,9 @@ func (fw *FrameWriter) WriteBackendKeyData(pid, secret uint32) error {
 
 // WriteReadyForQuery emits 'Z' / 1-byte transaction status.
 func (fw *FrameWriter) WriteReadyForQuery(status TransactionStatus) error {
+	if err := fw.ReleaseCommandComplete(); err != nil {
+		return err
+	}
 	if err := fw.WriteFrame(MsgReadyForQuery, []byte{byte(status)}); err != nil {
 		return err
 	}
@@ -261,6 +264,9 @@ const (
 	// string. psql uses it to render the caret-pointer line under the error.
 	FieldPosition byte = 'P'
 	FieldWhere    byte = 'W'
+	// FieldInternalPosition is an offset into FieldInternalQuery.
+	FieldInternalPosition byte = 'p'
+	FieldInternalQuery    byte = 'q'
 	FieldSchema   byte = 's'
 	FieldTable    byte = 't'
 	FieldColumn   byte = 'c'
@@ -269,9 +275,15 @@ const (
 	FieldRoutine  byte = 'R'
 )
 
-// WriteErrorResponse emits 'E' / [code,value\0]+ / \0.
+// WriteErrorResponse emits 'E' / [code,value\0]+ / \0, drops a held
+// CommandComplete and runs OnErrorSent.
 func (fw *FrameWriter) WriteErrorResponse(fields []ErrorField) error {
-	return fw.writeFieldedMessage(MsgErrorResponse, fields)
+	fw.holdTag, fw.hasTag, fw.heldTag = false, false, ""
+	err := fw.writeFieldedMessage(MsgErrorResponse, fields)
+	if fw.OnErrorSent != nil {
+		fw.OnErrorSent()
+	}
+	return err
 }
 
 // Message elevels, mirroring postgres/src/include/utils/elog.h. The numeric
@@ -524,10 +536,33 @@ func (fw *FrameWriter) WriteDataRowReuse(columns [][]byte, scratch []byte) ([]by
 // WriteCommandComplete emits 'C' with a NUL-terminated tag like "SELECT 1".
 // See postgres/src/backend/tcop/cmdtag.c:BuildQueryCompletionString.
 func (fw *FrameWriter) WriteCommandComplete(tag string) error {
+	if fw.holdTag {
+		fw.hasTag, fw.heldTag = true, tag
+		return nil
+	}
 	payload := make([]byte, 0, len(tag)+1)
 	payload = append(payload, tag...)
 	payload = append(payload, 0)
 	return fw.WriteFrame(MsgCommandComplete, payload)
+}
+
+// HoldCommandComplete keeps back the CommandComplete written from now on until
+// ReleaseCommandComplete. The statement that ends a message must not report
+// success before its transaction has committed: exec_simple_query runs
+// finish_xact_command before EndCommand. An ErrorResponse discards the held
+// message.
+func (fw *FrameWriter) HoldCommandComplete() { fw.holdTag = true }
+
+// ReleaseCommandComplete ends HoldCommandComplete and sends the held message,
+// if there is one.
+func (fw *FrameWriter) ReleaseCommandComplete() error {
+	fw.holdTag = false
+	if !fw.hasTag {
+		return nil
+	}
+	tag := fw.heldTag
+	fw.hasTag, fw.heldTag = false, ""
+	return fw.WriteCommandComplete(tag)
 }
 
 // WriteEmptyQueryResponse emits 'I' with no payload. PostgreSQL sends this

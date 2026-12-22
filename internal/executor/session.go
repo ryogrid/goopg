@@ -3,6 +3,8 @@ package executor
 import (
 	"bytes"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -276,6 +278,8 @@ type BasicSession struct {
 	pendingSeqRestores  []SeqRestoreEntry          // sequence counter restores for RESTART IDENTITY rollback
 	savepointDDLDrops   []DDLDropUndoEntry         // DROP TABLE inside savepoints, for ROLLBACK TO (M0097-0023)
 	savepointUndos      []savepointUndo            // undo for ROLLBACK TO and ROLLBACK, by savepoint depth (M0149-0006)
+	undoing             bool                       // RunSavepointUndosToDepth is running
+	cursorCloses        []savepointUndo            // see RecordCursorClose (M0146-0205)
 	pendingIndexDrops   []PendingIndexDrop         // DROP INDEX deferred to COMMIT (M0118-0008)
 	pendingPartAttaches []PendingPartitionAttach   // ATTACH PARTITION deferred to COMMIT (M0118-0008)
 	pendingInheritChng  []PendingInheritanceChange // ALTER TABLE {NO} INHERIT deferred to COMMIT (M0118-0008)
@@ -283,10 +287,14 @@ type BasicSession struct {
 	deferRoutineDrops   []DeferredRoutineDrop      // DROP FUNCTION deferred to COMMIT (M0118-0009 stats)
 	subxactStack        transam.SubxactStack          // savepoint stack (M0050-0004)
 	currentSubXid       storage.TransactionID      // 0 = use top-level tx.XID
+	subXidPending       bool                       // the innermost subtransaction has no id yet; see assignSubXids
+	subxactMarks        []subxactMark              // parallel to subxactStack
+	usedSubxids         bool                       // the transaction has assigned a subtransaction id
 	txFailed            bool                       // in_failed_sql_transaction (25P02)
 	txnReadOnly         bool                       // true while inside a READ ONLY transaction (M0097-0024)
 	deferredFKChecks    []DeferredFKCheck          // INITIALLY DEFERRED FK checks (M0096-0011)
 	deferredUniqChecks  []DeferredUniqueCheck      // INITIALLY DEFERRED UNIQUE/PK checks (0119-0004)
+	deferredTrigEvents  []DeferredTriggerEvent     // deferred constraint trigger events (P0-E14)
 	deferredExclChecks  []DeferredExclusionCheck   // INITIALLY DEFERRED EXCLUDE checks (0119-0004)
 	constraintsAllMode  int8                       // SET CONSTRAINTS ALL: 0 unset, 1 DEFERRED, 2 IMMEDIATE (0119-0004)
 	constraintDeferral  map[string]bool            // SET CONSTRAINTS <name>: per-constraint override (0119-0004)
@@ -298,7 +306,6 @@ type BasicSession struct {
 	pendingAlterIndex   []AlterIndexUndoEntry      // ALTER TABLE ADD CONSTRAINT ... USING INDEX field mutations pending rollback (P0-E5/M0143-0008)
 	pendingNotNullAlter []NotNullUndoEntry         // PRIMARY KEY NOT-NULL synthesis pending rollback (P0-E5/M0143-0008)
 	pendingRelStats     []RelStatsUndoEntry        // pg_class reltuples/relpages UPDATEs pending rollback (M0146-0064)
-	pendingCatalogUndos []func()                // in-memory catalog changes to reverse on ROLLBACK, newest last (M0149-0001h1a)
 	pendingDropConstAlt []DropConstraintUndoEntry  // ALTER TABLE DROP CONSTRAINT (CHECK/FK/NOT NULL) field mutations pending rollback (M0143-0008b)
 }
 
@@ -448,9 +455,9 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.pendingTruncates = nil
 	s.pendingSeqRestores = nil
 	s.pendingRelStats = nil // committed (or already restored by ROLLBACK)
-	s.pendingCatalogUndos = nil
 	s.savepointDDLDrops = nil
 	s.savepointUndos = nil
+	s.cursorCloses = nil
 	s.pendingIndexDrops = nil
 	s.pendingPartAttaches = nil
 	s.pendingInheritChng = nil
@@ -458,10 +465,14 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.deferRoutineDrops = nil
 	s.subxactStack = transam.SubxactStack{}
 	s.currentSubXid = 0
+	s.usedSubxids = false
+	s.subXidPending = false
+	s.subxactMarks = nil
 	s.txFailed = false
 	s.deferredFKChecks = nil
 	s.deferredUniqChecks = nil
 	s.deferredExclChecks = nil
+	s.deferredTrigEvents = nil
 	// SET CONSTRAINTS settings last only for the current transaction (PG
 	// AfterTriggerEndXact resets the deferral state at every txn boundary). 0119-0004.
 	s.constraintsAllMode = 0
@@ -597,7 +608,7 @@ func (s *BasicSession) ConstraintsOverrideActive() bool {
 // transaction's final row state is visible; Detail is the pre-rendered "Key
 // (...)=(...) already exists." text for the 23505 raised at COMMIT. 0119-0004.
 type DeferredUniqueCheck struct {
-	TableName string
+	TableOID  uint32
 	IndexName string // == the UNIQUE/PK constraint name (SET CONSTRAINTS match key)
 	Key       []byte
 	// NNDKeyCols, when non-nil, marks a NULLS NOT DISTINCT check whose candidate
@@ -803,7 +814,8 @@ func (s *BasicSession) TakeDeferredFKChecksMatching(all bool, names []string) []
 
 // EffectiveWriterXID returns the XID to stamp on new heap tuples.
 // Inside an open savepoint this is the sub-transaction's XID; otherwise
-// it is the top-level transaction XID.
+// it is the top-level transaction XID. A subtransaction gets its XID from
+// MaterializeWriterXID; before that, this is its nearest ancestor's.
 func (s *BasicSession) EffectiveWriterXID() storage.TransactionID {
 	if s.currentSubXid != 0 {
 		return s.currentSubXid
@@ -813,51 +825,127 @@ func (s *BasicSession) EffectiveWriterXID() storage.TransactionID {
 
 // PushSavepoint records a new savepoint on the stack with the given
 // sub-transaction XID. The sub-XID is stamped on subsequent heap mutations.
+// Without a name it is an internal subtransaction, which no savepoint command
+// finds; it takes its XID when it first writes.
 func (s *BasicSession) PushSavepoint(name string, snap transam.Snapshot, subXid storage.TransactionID) {
 	entry := s.subxactStack.Push(name, snap)
 	entry.SubXid = subXid
-	s.currentSubXid = subXid
+	s.subxactMarks = append(s.subxactMarks, s.markSubxact())
+	s.resetCurrentSubXid()
 }
 
-// ReleaseSavepoint marks the named savepoint and all savepoints above it
-// as committed and removes them from the stack. Returns released entries.
-func (s *BasicSession) ReleaseSavepoint(name string) ([]*transam.SubTransactionState, error) {
-	released, err := s.subxactStack.Release(name)
-	if err != nil {
-		return nil, err
+// assignSubXids gives every open subtransaction an XID, the outer ones first
+// (AssignTransactionId). top is the transaction's own.
+func (s *BasicSession) assignSubXids(mgr *transam.Manager, top storage.TransactionID) error {
+	for _, e := range s.subxactStack.All() {
+		if e.SubXid != storage.InvalidTransactionID {
+			continue
+		}
+		xid, err := mgr.AllocateSubXid(top)
+		if err != nil {
+			return err
+		}
+		e.SubXid = xid
 	}
-	// A released subtransaction's changes belong to its parent: their undos
-	// move to the parent's level, so only a rollback of an enclosing
-	// savepoint (or ROLLBACK) runs them — not a ROLLBACK TO a later sibling
-	// savepoint at the same depth. M0149-0105.
+	s.resetCurrentSubXid()
+	return nil
+}
+
+// subxactMark is what a subtransaction's abort puts back of the session's
+// deferred checks and SET CONSTRAINTS state (AfterTriggerEndSubXact).
+type subxactMark struct {
+	fkChecks   []DeferredFKCheck
+	uniqChecks []DeferredUniqueCheck
+	exclChecks []DeferredExclusionCheck
+	trigEvents []DeferredTriggerEvent
+	allMode    int8
+	deferral   map[string]bool
+}
+
+func (s *BasicSession) markSubxact() subxactMark {
+	// Without spare capacity: what is appended to a list now stays out of the mark.
+	return subxactMark{
+		fkChecks:   slices.Clip(s.deferredFKChecks),
+		uniqChecks: slices.Clip(s.deferredUniqChecks),
+		exclChecks: slices.Clip(s.deferredExclChecks),
+		trigEvents: slices.Clip(s.deferredTrigEvents),
+		allMode:    s.constraintsAllMode,
+		deferral:   maps.Clone(s.constraintDeferral),
+	}
+}
+
+// abortSubxactsFrom marks the subtransactions from stack index idx up as
+// aborted, takes them off the stack and returns them.
+func (s *BasicSession) abortSubxactsFrom(idx int) []*transam.SubTransactionState {
+	aborted := s.subxactStack.AbortFrom(idx)
+	m := s.subxactMarks[idx]
+	s.subxactMarks = s.subxactMarks[:idx]
+	s.deferredFKChecks, s.deferredUniqChecks = m.fkChecks, m.uniqChecks
+	s.deferredExclChecks, s.deferredTrigEvents = m.exclChecks, m.trigEvents
+	s.constraintsAllMode, s.constraintDeferral = m.allMode, m.deferral
+	s.resetCurrentSubXid()
+	return aborted
+}
+
+// FindSavepoint returns the stack index of the innermost savepoint called
+// name, or an error as from ReleaseSavepoint.
+func (s *BasicSession) FindSavepoint(name string) (int, error) {
+	idx, _ := s.subxactStack.Find(name)
+	if idx < 0 {
+		return 0, fmt.Errorf("savepoint %q does not exist", name)
+	}
+	return idx, nil
+}
+
+// releaseSubxactsFrom marks the subtransactions from stack index idx up as
+// committed and removes them from the stack. What is recorded by savepoint
+// depth moves to the parent's: a released subtransaction's changes belong to
+// it, so only a rollback of an enclosing savepoint (or ROLLBACK) undoes them —
+// not that of a later sibling savepoint at the same depth. M0149-0105.
+func (s *BasicSession) releaseSubxactsFrom(idx int) {
+	s.subxactStack.ReleaseFrom(idx)
+	s.subxactMarks = s.subxactMarks[:idx]
 	depth := s.SavepointDepth()
 	for i := range s.savepointUndos {
 		s.savepointUndos[i].depth = min(s.savepointUndos[i].depth, depth)
 	}
+	for i := range s.cursorCloses {
+		s.cursorCloses[i].depth = min(s.cursorCloses[i].depth, depth)
+	}
 	for i := range s.pendingTruncates {
 		s.pendingTruncates[i].Depth = min(s.pendingTruncates[i].Depth, depth)
 	}
-	top := s.subxactStack.Top()
-	if top != nil {
-		s.currentSubXid = top.SubXid
-	} else {
-		s.currentSubXid = 0
+	for i := range s.savepointDDLDrops {
+		s.savepointDDLDrops[i].SavepointDepth = min(s.savepointDDLDrops[i].SavepointDepth, depth)
 	}
-	return released, nil
+	for i := range s.pendingIndexDrops {
+		s.pendingIndexDrops[i].SavepointDepth = min(s.pendingIndexDrops[i].SavepointDepth, depth)
+	}
+	for i := range s.pendingPartAttaches {
+		s.pendingPartAttaches[i].SavepointDepth = min(s.pendingPartAttaches[i].SavepointDepth, depth)
+	}
+	for i := range s.pendingInheritChng {
+		s.pendingInheritChng[i].SavepointDepth = min(s.pendingInheritChng[i].SavepointDepth, depth)
+	}
+	for i := range s.pendingTableDrops {
+		s.pendingTableDrops[i].SavepointDepth = min(s.pendingTableDrops[i].SavepointDepth, depth)
+	}
+	for i := range s.deferRoutineDrops {
+		s.deferRoutineDrops[i].SavepointDepth = min(s.deferRoutineDrops[i].SavepointDepth, depth)
+	}
+	s.resetCurrentSubXid()
 }
 
-// RollbackToSavepoint aborts the named savepoint and all savepoints above
-// it, then pushes a fresh entry for the same name with the given snapshot
-// and new sub-XID. Returns the aborted entries.
-func (s *BasicSession) RollbackToSavepoint(name string, newSnap transam.Snapshot, newSubXid storage.TransactionID) ([]*transam.SubTransactionState, *transam.SubTransactionState, error) {
-	aborted, fresh, err := s.subxactStack.RollbackTo(name, newSnap)
-	if err != nil {
-		return nil, nil, err
+// resetCurrentSubXid makes the innermost open subtransaction the writer.
+func (s *BasicSession) resetCurrentSubXid() {
+	s.currentSubXid, s.subXidPending = 0, false
+	for e := s.subxactStack.Top(); e != nil; e = e.Parent {
+		if e.SubXid != storage.InvalidTransactionID {
+			s.currentSubXid, s.usedSubxids = e.SubXid, true
+			return
+		}
+		s.subXidPending = true
 	}
-	fresh.SubXid = newSubXid
-	s.currentSubXid = newSubXid
-	s.txFailed = false
-	return aborted, fresh, nil
 }
 
 // IsTransactionFailed reports whether the transaction has an unresolved
@@ -921,20 +1009,6 @@ func (s *BasicSession) TakePendingNotNullUndos() []NotNullUndoEntry {
 // replaced them, for ROLLBACK (M0146-0064).
 func (s *BasicSession) RecordRelStatsUndo(e RelStatsUndoEntry) {
 	s.pendingRelStats = append(s.pendingRelStats, e)
-}
-
-// RecordCatalogUndo queues fn to run if the transaction rolls back: an
-// in-memory catalog change with no heap row of its own (a pg_default_acl
-// entry) whose PG counterpart would vanish with the aborted transaction.
-func (s *BasicSession) RecordCatalogUndo(fn func()) {
-	s.pendingCatalogUndos = append(s.pendingCatalogUndos, fn)
-}
-
-// TakePendingCatalogUndos drains the queued catalog undos.
-func (s *BasicSession) TakePendingCatalogUndos() []func() {
-	p := s.pendingCatalogUndos
-	s.pendingCatalogUndos = nil
-	return p
 }
 
 // TakePendingRelStatsUndos drains and returns the pending relation-stats undo
@@ -1022,13 +1096,54 @@ type savepointUndo struct {
 // it, as a released subtransaction's changes belong to its parent.
 // M0149-0006.
 func (s *BasicSession) RecordSavepointUndo(fn func()) {
+	if s.undoing {
+		return // an undo changing the catalog through a recording handle
+	}
 	s.savepointUndos = append(s.savepointUndos, savepointUndo{depth: s.SavepointDepth(), fn: fn})
 }
 
+// AdoptCatalogUndos moves prior's undos to s at the current depth: the
+// statements of a message before its BEGIN belong to the block it opens
+// (xact.c BeginTransactionBlock, TBLOCK_IMPLICIT_INPROGRESS).
+func (s *BasicSession) AdoptCatalogUndos(prior *BasicSession) {
+	if prior == s {
+		return
+	}
+	for _, u := range prior.savepointUndos {
+		s.RecordSavepointUndo(u.fn)
+	}
+	prior.savepointUndos = nil
+}
+
+// RecordCursorClose queues fn, which closes a cursor declared in the current
+// (sub)transaction, for when that is rolled back. M0146-0205.
+func (s *BasicSession) RecordCursorClose(fn func()) {
+	s.cursorCloses = append(s.cursorCloses, savepointUndo{depth: s.SavepointDepth(), fn: fn})
+}
+
+// runCursorClosesToDepth closes the cursors declared at savepoint depth >=
+// depth. It comes first of all undo steps, as AtAbort_Portals and
+// AtSubAbort_Portals do: an open cursor pins a page of the relation it reads,
+// and the undo of a TRUNCATE could not discard that page.
+func (s *BasicSession) runCursorClosesToDepth(depth int) {
+	var keep []savepointUndo
+	for _, c := range s.cursorCloses {
+		if c.depth >= depth {
+			c.fn()
+		} else {
+			keep = append(keep, c)
+		}
+	}
+	s.cursorCloses = keep
+}
+
+// CloseCursorsOfLevel closes the cursors created at nest level level or deeper.
+func (s *BasicSession) CloseCursorsOfLevel(level int) { s.runCursorClosesToDepth(level - 1) }
+
 // RunSavepointUndosToDepth runs, newest first, the undos recorded at
 // savepoint depth >= depth (ROLLBACK TO), or all of them for depth 0
-// (ROLLBACK), and forgets them.
-func (s *BasicSession) RunSavepointUndosToDepth(depth int) {
+// (ROLLBACK), and forgets them. It reports whether there were any.
+func (s *BasicSession) RunSavepointUndosToDepth(depth int) bool {
 	var keep []savepointUndo
 	var run []savepointUndo
 	for _, u := range s.savepointUndos {
@@ -1039,9 +1154,12 @@ func (s *BasicSession) RunSavepointUndosToDepth(depth int) {
 		}
 	}
 	s.savepointUndos = keep
+	s.undoing = true
+	defer func() { s.undoing = false }()
 	for i := len(run) - 1; i >= 0; i-- {
 		run[i].fn()
 	}
+	return len(run) > 0
 }
 
 // RecordDDLDrop records a DROP TABLE performed inside an active savepoint

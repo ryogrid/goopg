@@ -55,7 +55,7 @@ func TestReindexIndexPhysicallyRebuilds(t *testing.T) {
 		t.Fatalf("REINDEX INDEX: %v", err)
 	}
 
-	bt, err := nbtree.Open(ctx.Pool, idxRel)
+	bt, err := nbtree.Open(ctx.Pool, rebuiltIndexRel(t, ctx, idxRel))
 	if err != nil {
 		t.Fatalf("nbtree.Open after REINDEX: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestReindexTablePhysicallyRebuildsAllIndexes(t *testing.T) {
 		t.Fatalf("REINDEX TABLE: %v", err)
 	}
 
-	bt, err := nbtree.Open(ctx.Pool, aRel)
+	bt, err := nbtree.Open(ctx.Pool, rebuiltIndexRel(t, ctx, aRel))
 	if err != nil {
 		t.Fatalf("nbtree.Open(t_a_idx) after REINDEX TABLE: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestReindexSchemaPhysicallyRebuildsAllTables(t *testing.T) {
 	}
 
 	for name, rel := range map[string]storage.RelFileNode{"t1_idx": rel1, "t2_idx": rel2} {
-		bt, err := nbtree.Open(ctx.Pool, rel)
+		bt, err := nbtree.Open(ctx.Pool, rebuiltIndexRel(t, ctx, rel))
 		if err != nil {
 			t.Fatalf("nbtree.Open(%s) after REINDEX SCHEMA: %v", name, err)
 		}
@@ -254,8 +254,8 @@ func TestReindexIndexBlocksBehindConcurrentIndexReader(t *testing.T) {
 // untouched (a pure no-op past the CONCURRENTLY wait). REINDEX INDEX
 // CONCURRENTLY must now build a shadow file from the current heap contents
 // and swap it in — same DoD shape as TestReindexIndexPhysicallyRebuilds
-// above, just via the shadow-build-then-swap path (rebuildIndexConcurrently)
-// instead of rebuildIndex's in-place truncate+rebuild.
+// above, just via the shadow-build path (rebuildIndexConcurrently), whose
+// copy becomes the index's new relfilenode.
 func TestReindexIndexConcurrentlyPhysicallyRebuilds(t *testing.T) {
 	ctx, cleanup := newFSMFixture(t)
 	defer cleanup()
@@ -276,6 +276,7 @@ func TestReindexIndexConcurrentlyPhysicallyRebuilds(t *testing.T) {
 		t.Fatalf("t_idx not found after CREATE INDEX")
 	}
 	idxRel := ctx.Catalog.IndexRelFileNode(idx)
+	oldOID := idx.OID
 
 	if err := ctx.Pool.Manager().TruncateRelation(idxRel); err != nil {
 		t.Fatalf("TruncateRelation: %v", err)
@@ -289,14 +290,20 @@ func TestReindexIndexConcurrentlyPhysicallyRebuilds(t *testing.T) {
 		t.Fatalf("REINDEX INDEX CONCURRENTLY: %v", err)
 	}
 
-	// idx's identity (OID/RelFileNode) must be unchanged — the swap replaces
-	// bytes in place, it never introduces a new relOid the catalog would need
-	// to learn about.
-	if got := ctx.Catalog.IndexRelFileNode(idx); got != idxRel {
-		t.Fatalf("index RelFileNode changed after REINDEX CONCURRENTLY: got %v, want unchanged %v", got, idxRel)
+	// The copy becomes the index's new relfilenode, as PG's
+	// index_concurrently_build writes it under its own (090_reindexdb test
+	// 30: "relfilenode has changed"). M0095-0004n2d1.
+	newRel := ctx.Catalog.IndexRelFileNode(idx)
+	if newRel == idxRel {
+		t.Fatalf("index RelFileNode unchanged after REINDEX CONCURRENTLY: %v", idxRel)
+	}
+	// ...and a new OID equal to it, as index_concurrently_create_copy's new
+	// index has (090_reindexdb test 30: "OID has changed"). M0095-0004n2d2.
+	if idx.OID == oldOID || idx.OID != newRel.RelOid {
+		t.Fatalf("REINDEX CONCURRENTLY OID: old %d, now %d, relfilenode %d; want a new OID equal to the relfilenode", oldOID, idx.OID, newRel.RelOid)
 	}
 
-	bt, err := nbtree.Open(ctx.Pool, idxRel)
+	bt, err := nbtree.Open(ctx.Pool, newRel)
 	if err != nil {
 		t.Fatalf("nbtree.Open after REINDEX INDEX CONCURRENTLY: %v", err)
 	}
@@ -348,7 +355,11 @@ func TestReindexTableConcurrentlyPhysicallyRebuildsAllIndexes(t *testing.T) {
 		t.Fatalf("REINDEX TABLE CONCURRENTLY: %v", err)
 	}
 
-	bt, err := nbtree.Open(ctx.Pool, aRel)
+	newARel := ctx.Catalog.IndexRelFileNode(aIdx)
+	if newARel == aRel {
+		t.Fatalf("t_a_idx relfilenode unchanged after REINDEX TABLE CONCURRENTLY")
+	}
+	bt, err := nbtree.Open(ctx.Pool, newARel)
 	if err != nil {
 		t.Fatalf("nbtree.Open(t_a_idx) after REINDEX TABLE CONCURRENTLY: %v", err)
 	}

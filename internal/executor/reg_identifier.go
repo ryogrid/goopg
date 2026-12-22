@@ -312,6 +312,28 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 				}
 			}
 		}
+		// A system catalog's index or TOAST relation, or an
+		// information_schema relation, from the seeded pg_class rows; an
+		// unqualified name is looked up in pg_catalog, which is always
+		// searched. M0095-0004n2a.
+		{
+			sc := schema
+			if sc == "" {
+				sc = "pg_catalog"
+			}
+			if oid, found := catalog.SystemRelOIDByName(sc, rel); found {
+				return NewIntDatum(int64(oid)), nil
+			}
+		}
+		// A TOAST relation or its index (pg_toast.pg_toast_<parent>[_index]):
+		// goopg keeps them as synthetic OIDs outside the table / index maps,
+		// so regclassout renders them (ToastRelName) and regclassin must
+		// resolve the same names back. M0095-0004n1.
+		if im, ok := ctx.Catalog.(*catalog.InMemory); ok && schema != "" {
+			if oid, _, found := im.LookupToastRel(schema, rel, connDBOid); found {
+				return NewIntDatum(int64(oid)), nil
+			}
+		}
 		// Miss message uses the STRIPPED parsed name — regclassin's
 		// `relation "%s" does not exist` takes NameListToString(names), so a
 		// quoted miss renders `relation "No Such Table"` not the raw quotes.
@@ -671,6 +693,13 @@ func RegOutVisible(typeName string, oid uint32, cat catalog.Catalog, visible fun
 	return regOutShared(typeName, oid, cat, func(s string) bool { return !visible(s) }, visible, dbOid...)
 }
 
+// RegOutSession is RegOutVisible for the search_path and the database of a
+// session.
+func RegOutSession(ctx *Context, typeName string, oid uint32) string {
+	return RegOutVisible(typeName, oid, ctx.Catalog, func(s string) bool { return RegObjectSchemaVisible(ctx, s) },
+		catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+}
+
 // RegOutRenderer returns a closure over RegOut bound to a fixed catalog and
 // qualification flag, so a caller that has no catalog/qualify at hand (the
 // logical-replication pgoutput decoder in internal/wal) can still render a reg*
@@ -759,6 +788,12 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			if name, found := im.ToastRelName(oid, dbOid...); found {
 				return name
 			}
+		}
+		// A system catalog's index or TOAST relation, or an
+		// information_schema relation: not in the table / index maps, so
+		// render it from the seeded pg_class rows. M0095-0004n2a.
+		if schema, name, found := catalog.SystemRelNameByOID(oid); found {
+			return regOutQualified(schema, name, qualify(schema))
 		}
 	case "regproc":
 		if name, ok := catalog.RegprocName(oid); ok {
@@ -955,6 +990,9 @@ func splitArraySuffix(name string) (base string, isArray bool) {
 	}
 	return name, false
 }
+
+// IsRegIdentifierTypeName is isRegIdentifierTypeName for other packages.
+func IsRegIdentifierTypeName(name string) bool { return isRegIdentifierTypeName(name) }
 
 // isRegIdentifierTypeName reports whether name is one of the six reg* types
 // with a name→OID seam (regproc/regprocedure/regclass/regtype/regrole/

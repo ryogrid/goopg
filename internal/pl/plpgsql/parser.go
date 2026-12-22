@@ -262,7 +262,7 @@ func (p *bodyParser) parseExceptionBlock() (*ExceptionBlock, error) {
 			p.advance()
 		}
 		// Parse handler body until next WHEN or END.
-		handlerStmts, _, err := p.parseStmtListWithException(parser.KwEnd)
+		handlerStmts, _, err := p.parseStmtListWithException(parser.KwEnd, parser.KwWhen)
 		if err != nil {
 			return nil, err
 		}
@@ -309,6 +309,15 @@ Loop:
 func (p *bodyParser) parseStmt() (Stmt, error) {
 	t := p.cur()
 	switch {
+	// A keyword-named variable being assigned (`exists := ...`, and the
+	// PL/pgSQL unreserved keywords: `return := return + 1`). pl_scanner.c
+	// turns a declared name into T_DATUM and, for an unreserved keyword,
+	// looks ahead for '=', ':=' or '[' (pl_scanner.c plpgsql_yylex, the
+	// IDENTIFIER_LOOKUP_DECLARE/statement-start rule) before treating it as
+	// a statement keyword. Checked first so RETURN/EXIT/... do not claim it.
+	// M0095-0004i8.
+	case t.Kind == parser.TokenKeyword && p.isPLVarNameToken(t) && (p.peek(1).Value == ":=" || p.peek(1).Value == "=" || p.peek(1).Value == "["):
+		return p.parseAssign()
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwReturn:
 		return p.parseReturn()
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwIf:
@@ -890,12 +899,38 @@ func (p *bodyParser) parseDeclSection() ([]*Declaration, error) {
 	}
 }
 
+// plReservedKeywords is pl_reserved_kwlist.h: the only words PL/pgSQL's
+// scanner refuses as a variable name. Every other word -- an SQL keyword
+// such as EXISTS, or a PL/pgSQL unreserved keyword -- is a T_WORD or an
+// unreserved_keyword, both of which pl_gram.y decl_varname accepts.
+var plReservedKeywords = map[string]bool{
+	"all": true, "begin": true, "by": true, "case": true, "declare": true,
+	"else": true, "end": true, "execute": true, "for": true, "foreach": true,
+	"from": true, "if": true, "in": true, "into": true, "loop": true,
+	"not": true, "null": true, "or": true, "strict": true, "then": true,
+	"to": true, "using": true, "when": true, "while": true,
+}
+
+// isPLVarNameToken reports whether tok can name a PL/pgSQL variable
+// (decl_varname): a quoted identifier, or any unquoted word that is not
+// PL/pgSQL-reserved. goopg's SQL lexer leaves some reserved PL/pgSQL words
+// (STRICT, LOOP, ...) as plain identifiers, so the check covers both kinds.
+func (p *bodyParser) isPLVarNameToken(tok parser.Token) bool {
+	if tok.Kind != parser.TokenIdent && tok.Kind != parser.TokenKeyword {
+		return false
+	}
+	if tok.Kind == parser.TokenIdent && tok.Pos >= 0 && tok.Pos < len(p.src) && p.src[tok.Pos] == '"' {
+		return true
+	}
+	return !plReservedKeywords[strings.ToLower(tok.Value)]
+}
+
 // parseDeclaration parses a single `varname type [ DEFAULT expr |
 // := expr ] ;`. CONSTANT and NOT NULL surface Stage-A-4b
 // diagnostics so handwritten PL/pgSQL using them gets a specific
 // message.
 func (p *bodyParser) parseDeclaration() (*Declaration, error) {
-	if p.cur().Kind != parser.TokenIdent {
+	if !p.isPLVarNameToken(p.cur()) {
 		return nil, p.errAtCur("expected variable name in DECLARE section")
 	}
 	nameTok := p.advance()
@@ -1183,7 +1218,7 @@ func (p *bodyParser) parseSQLStmt() (Stmt, error) {
 			}
 			for {
 				nt := p.cur()
-				if nt.Kind != parser.TokenIdent {
+				if !p.isPLVarNameToken(nt) {
 					break
 				}
 				name := nt.Value
@@ -1258,7 +1293,7 @@ func (p *bodyParser) parseExecute() (*ExecuteStmt, error) {
 			p.advance()
 		}
 		varTok := p.advance()
-		if varTok.Kind != parser.TokenIdent {
+		if !p.isPLVarNameToken(varTok) {
 			return nil, p.errAt(varTok.Pos, "expected variable name after INTO")
 		}
 		stmt.IntoVar = varTok.Value

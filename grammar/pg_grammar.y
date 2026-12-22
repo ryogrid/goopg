@@ -61,6 +61,7 @@
 %type <node>	cte_item
 %type <stmt>	cte_dml_body
 %type <str>	opt_materialized
+%type <str>	opt_cons_tablespace
 %type <withc>	with_clause
 %type <node>	opt_with_clause
 %type <b>	set_quantifier opt_if_exists_drop opt_restart opt_if_not_exists opt_unique opt_drop_if_exists
@@ -76,8 +77,8 @@
 %type <fexpr>	table_ref
 %type <rvar>	base_table_ref
 %type <node>	tablesample_clause opt_repeatable_clause
-%type <jspec>	join_outer
-%type <node>	join_qual_opt opt_derived_alias group_clause opt_with_ordinality
+%type <jspec>	join_outer join_no_qual
+%type <node>	join_qual opt_derived_alias group_clause opt_with_ordinality
 %type <node>	func_table_expr
 %type <rfes>	row_from_list
 %type <rfe>	row_from_entry_one
@@ -90,11 +91,12 @@
 %type <ival>	trig_timing
 %type <b>	opt_initially
 %type <expr>	opt_trig_when
-%type <strs>	opt_trig_args trig_arg_list drop_arg_types oper_argtypes opt_policy_to policy_role_list
+%type <strs>	opt_trig_args trig_arg_list drop_arg_types aggr_arg_types oper_argtypes opt_policy_to policy_role_list
 %type <str>	ext_name opt_policy_as opt_policy_for
 %type <strs>	trigger_toggle trigger_target
 %type <str>	opt_trigger_mode
-%type <nodes>	ext_opts alter_seq_opts
+%type <strs>	fn_body_list
+%type <nodes>	ext_opts alter_ext_opts alter_seq_opts
 %type <stmt>	copy_inner
 %type <strs>	opt_copy_cols
 %type <ival>	copy_dir
@@ -109,7 +111,7 @@
 %type <str>	type_set_arg
 %type <node>	ext_opt
 %type <expr>	opt_policy_using opt_policy_check
-%type <str>	drop_compat_kind opclass_or_family drop_arg_type op_run op_char
+%type <str>	ext_member_kind drop_compat_kind opclass_or_family drop_arg_type aggr_arg_type op_char
 %type <qn>	any_operator_name qual_op
 %type <str>	trig_arg comment_text alter_routine_kind alter_fn_owner
 %type <fargs>	opt_comment_args
@@ -131,13 +133,14 @@
 %type <strs>	opt_prep_types prep_type_list lock_mode_words
 %type <str>	cursor_ref reindex_kind opt_cluster_using lock_mode_word opt_lock_mode
 %type <i64>	fetch_count
-%type <b>	opt_reindex_opts reindex_opt_list reindex_opt opt_verbose_kw opt_nowait
+%type <node>	opt_reindex_opts reindex_opt_list reindex_opt
+%type <b>	opt_verbose_kw opt_nowait
 %type <lrels>	lock_rel_list
 %type <lrel>	lock_rel
 %type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg fn_drop_item opt_call_named_args call_named_arg_list call_named_arg
 %type <fargs>	opt_func_args func_arg_list_p
 %type <fitems>	fn_drop_extras
-%type <str>	fn_param_name fn_number fn_lang_name fn_set_values fn_body_list fn_config_name
+%type <str>	fn_param_name fn_number fn_lang_name fn_set_values fn_config_name
 %type <node>	fn_config_value
 %type <ival>	fn_arg_mode
 %type <expr>	opt_arg_default
@@ -211,11 +214,24 @@
 %type <stmt>	refresh_matview_stmt drop_matview_stmt
 %type <b>	opt_concurrently
 %type <stmt>	create_event_trigger_stmt alter_event_trigger_stmt create_access_method_stmt
+%type <stmt>	create_language_stmt foreign_stmt
+%type <b>	opt_trusted opt_procedural
+%type <node>	opt_inline_handler opt_plang_validator
 %type <str>	am_type
 %type <strs>	evtrig_when evtrig_filter_list evtrig_sconst_list
-%type <stmt>	explainable_stmt merge_stmt copy_stmt alter_system_stmt alter_index_stmt alter_view_stmt listen_stmt notify_stmt unlisten_stmt alter_matview_stmt alter_sequence_stmt alter_type_stmt alter_domain_stmt drop_misc_stmt drop_database_stmt create_extension_stmt alter_schema_stmt alter_large_object_stmt create_policy_stmt create_trigger_stmt drop_trigger_stmt comment_stmt alter_function_stmt create_type_stmt drop_type_stmt create_domain_stmt drop_domain_stmt create_sequence_stmt do_stmt create_function_stmt drop_function_stmt call_stmt savepoint_stmt checkpoint_stmt discard_stmt deallocate_stmt prepare_stmt execute_stmt close_stmt declare_stmt fetch_stmt analyze_stmt vacuum_stmt reindex_stmt cluster_stmt lock_stmt tx_begin tx_commit tx_rollback alter_table_stmt create_index_stmt drop_index_stmt create_table_stmt_as drop_table_stmt truncate_stmt create_table_stmt delete_stmt delete_core update_stmt update_core insert_stmt insert_core set_stmt show_stmt reset_stmt create_view_stmt drop_view_stmt create_matview_stmt
+%type <stmt>	explainable_stmt merge_stmt copy_stmt alter_system_stmt alter_index_stmt alter_view_stmt listen_stmt notify_stmt unlisten_stmt alter_matview_stmt alter_sequence_stmt alter_type_stmt alter_domain_stmt drop_misc_stmt drop_database_stmt create_extension_stmt alter_extension_stmt ext_member load_stmt alter_schema_stmt alter_large_object_stmt create_policy_stmt create_trigger_stmt drop_trigger_stmt comment_stmt alter_function_stmt create_type_stmt drop_type_stmt create_domain_stmt drop_domain_stmt create_sequence_stmt do_stmt create_function_stmt drop_function_stmt call_stmt savepoint_stmt checkpoint_stmt discard_stmt deallocate_stmt prepare_stmt execute_stmt close_stmt declare_stmt fetch_stmt analyze_stmt vacuum_stmt reindex_stmt cluster_stmt lock_stmt tx_begin tx_commit tx_rollback alter_table_stmt create_index_stmt drop_index_stmt create_table_stmt_as drop_table_stmt truncate_stmt create_table_stmt delete_stmt delete_core update_stmt update_core insert_stmt insert_core set_stmt show_stmt reset_stmt create_view_stmt drop_view_stmt create_matview_stmt
 
 %type <telems>	opt_of_elements of_element_list
+%type <b>	alter_table_kind
+%type <fopts>	create_generic_options generic_option_list alter_generic_options alter_generic_option_list
+%type <fopt>	generic_option_elem alter_generic_option_elem
+%type <ffuncs>	opt_fdw_options fdw_options
+%type <ffunc>	fdw_option
+%type <strp>	opt_server_type server_version opt_server_version
+%type <rspec>	role_spec auth_ident
+%type <onames>	opt_ft_inherit
+%type <ctt>	ft_partition_of
+%type <node>	import_qualification
 %type <node>	of_element
 %type <node>	table_element_list table_element col_type_name col_constraints col_constraint
 %type <strs>	str_pair_list
@@ -504,6 +520,8 @@ explainable_stmt:
 				$$ = $1
 			}
 	| create_extension_stmt
+	| alter_extension_stmt
+	| load_stmt
 			{
 				$$ = $1
 			}
@@ -515,6 +533,8 @@ explainable_stmt:
 	| create_policy_stmt
 	| create_event_trigger_stmt
 	| create_access_method_stmt
+	| create_language_stmt
+	| foreign_stmt
 	| alter_event_trigger_stmt
 			{
 				$$ = $1
@@ -810,6 +830,12 @@ constr_attr:
 	| INITIALLY DEFERRED    { $$ = "initially_deferred" }
 	| INITIALLY IMMEDIATE   { $$ = "initially_immediate" }
 
+/* gram.y OptConsTableSpace: the tablespace of a PRIMARY KEY / UNIQUE
+   constraint's index. M0095-0004i7. */
+opt_cons_tablespace:
+		/* empty */                    { $$ = "" }
+	| USING INDEX TABLESPACE ColId     { $$ = $4 }
+
 opt_include:
 		/* empty */                   { $$ = nil }
 	| INCLUDE '(' colid_list ')'      { $$ = $3 }
@@ -1050,12 +1076,8 @@ sort_by_list:
 				$$ = append($1, $3)
 			}
 
-/* The operator after USING: gram.y spells this `any_operator |
-   OPERATOR '(' any_operator ')'`, but legacy's parseSortUsingOperator
-   (select.go:1771) never consumed the OPERATOR(...) form — it returns the bare
-   keyword and then chokes on '(' — so porting that alternative would ACCEPT
-   MORE than legacy. Pinned to what legacy takes: symbol operators (shared with
-   exclude_op) plus a plain or schema-qualified operator name. */
+/* The operator after USING: gram.y's qual_all_Op, plus the plain or
+   schema-qualified identifier older goopg versions took. */
 func_name_keyword:
 		AUTHORIZATION  { $$ = "authorization" }
 	| BINARY           { $$ = "binary" }
@@ -1209,6 +1231,13 @@ array_expr_list:
 substr_list:
 		a_expr FROM a_expr                 { $$ = []Expr{$1, $3} }
 	| a_expr FROM a_expr FOR a_expr        { $$ = []Expr{$1, $3, $5} }
+	| a_expr FOR a_expr FROM a_expr        { $$ = []Expr{$1, $5, $3} }
+	/* gram.y: the start is 1, and the cast rules out the other functions
+	   with three arguments. */
+	| a_expr FOR a_expr
+			{
+				$$ = []Expr{$1, NewIntegerConst($<p>1, 1), NewCastExpr($<p>3, $3, ObjectName{Name: "int4"}, nil)}
+			}
 	| expr_list                            { $$ = $1 }
 
 overlay_list:
@@ -1264,6 +1293,7 @@ arbiter_elem:
 
 sort_using_op:
 		exclude_op        { $$ = $1 }
+	| qual_op         { $$ = dottedName($1) }
 	| ColId               { $$ = $1 }
 	| ColId '.' ColId     { $$ = $1 + "." + $3 }
 
@@ -1286,17 +1316,17 @@ SortBy:
 	/* ORDER BY x USING op — gram.y sortby's first alternative. */
 	| a_expr USING sort_using_op
 			{
-				$$ = NewSortBy($<p>1, $1, sortUsingIsDesc($3), $3)
+				$$ = newSortUsing($<p>1, $1, $3, $<p>3)
 			}
 	| a_expr USING sort_using_op NULLS_LA FIRST_P
 			{
-				$$ = NewSortBy($<p>1, $1, sortUsingIsDesc($3), $3)
+				$$ = newSortUsing($<p>1, $1, $3, $<p>3)
 				v := true
 				$$.NullsFirst = &v
 			}
 	| a_expr USING sort_using_op NULLS_LA LAST_P
 			{
-				$$ = NewSortBy($<p>1, $1, sortUsingIsDesc($3), $3)
+				$$ = newSortUsing($<p>1, $1, $3, $<p>3)
 				v := false
 				$$.NullsFirst = &v
 			}
@@ -1560,14 +1590,21 @@ table_ref:
 			{
 				$$ = NewFromExpr($1.Pos(), $1, nil)
 			}
-	| table_ref join_outer base_table_ref join_qual_opt
+	/* The right operand is a table_ref, as in gram.y's joined_table: in
+	   `a JOIN b JOIN c ON p ON q` the first ON ends the inner join. A join on
+	   the right becomes the group that `a JOIN (b JOIN c ON p) ON q` is. */
+	| table_ref join_outer table_ref join_qual
 			{
-				spec := $2
 				q := joinQual{}
 				if jq, ok := $4.(*joinQual); ok && jq != nil {
 					q = *jq
 				}
-				j := buildJoin(yylex.(*lexerState), spec, $3, q)
+				j := buildJoin(yylex.(*lexerState), $2, joinOperand(yylex.(*lexerState), $3), q)
+				$$.Joins = append($1.Joins, j)
+			}
+	| table_ref join_no_qual base_table_ref
+			{
+				j := buildJoin(yylex.(*lexerState), $2, $3, joinQual{})
 				$$.Joins = append($1.Joins, j)
 			}
 
@@ -1584,16 +1621,6 @@ join_outer:
 	| INNER_P JOIN
 			{
 				$$ = newJoinSpec(false, "inner")
-				$$.pos = $<p>1
-			}
-	| NATURAL JOIN
-			{
-				$$ = newJoinSpec(true, "inner")
-				$$.pos = $<p>1
-			}
-	| NATURAL INNER_P JOIN
-			{
-				$$ = newJoinSpec(true, "inner")
 				$$.pos = $<p>1
 			}
 	| LEFT OUTER_P JOIN
@@ -1624,6 +1651,19 @@ join_outer:
 	| FULL JOIN
 			{
 				$$ = newJoinSpec(false, "full")
+				$$.pos = $<p>1
+			}
+
+/* The joins that take no ON or USING. */
+join_no_qual:
+		NATURAL JOIN
+			{
+				$$ = newJoinSpec(true, "inner")
+				$$.pos = $<p>1
+			}
+	| NATURAL INNER_P JOIN
+			{
+				$$ = newJoinSpec(true, "inner")
 				$$.pos = $<p>1
 			}
 	| NATURAL LEFT OUTER_P JOIN
@@ -1662,13 +1702,9 @@ join_outer:
 				$$.pos = $<p>1
 			}
 
-/* join_qual_opt — ON a_expr | USING '(' cols ')' | none (NATURAL/CROSS). */
-join_qual_opt:
-		/* empty */
-			{
-				$$ = nil
-			}
-	| ON a_expr
+/* join_qual — ON a_expr | USING '(' cols ')'. */
+join_qual:
+		ON a_expr
 			{
 				$$ = &joinQual{on: $2}
 			}
@@ -2582,15 +2618,13 @@ a_expr:
 			}
 	| a_expr Op a_expr
 			{
-				$$ = NewBinaryOp($<p>2, binOp(yylex, $2), $1, $3)
+				$$ = operatorExpr($<p>2, qname{parts: []string{$2}}, $1, $3)
 			}
 	/* Prefix operator — gram.y `qual_Op a_expr %prec Op`. '-' and '+' arrive
-	   as char terminals and have their own alternatives above, so the only
-	   spelling that reaches here and that legacy also takes (select.go:3025)
-	   is '~'; prefixOp rejects the rest rather than silently widening. */
+	   as char terminals and have their own alternatives above. */
 	| Op a_expr %prec Op
 			{
-				$$ = NewUnaryOp($<p>1, prefixOp(yylex, $1), $2)
+				$$ = operatorExpr($<p>1, qname{parts: []string{$1}}, nil, $2)
 			}
 	/* Schema-qualified spellings of the two rules above — gram.y :15009 and
 	   :15011 reach them through qual_Op. `%prec Op` is mandatory: the rule
@@ -2598,11 +2632,11 @@ a_expr:
 	   precedence from ')' . */
 	| a_expr qual_op a_expr %prec Op
 			{
-				$$ = NewBinaryOp($2.pos, binOp(yylex, qualOpName($2)), $1, $3)
+				$$ = operatorExpr($2.pos, $2, $1, $3)
 			}
 	| qual_op a_expr %prec Op
 			{
-				$$ = qualPrefixExpr(yylex, $1, $2)
+				$$ = operatorExpr($1.pos, $1, nil, $2)
 			}
 	/* op ANY/SOME/ALL — gram.y :15150ff quantified comparisons via
 	   subquery_Op subset. */
@@ -2619,15 +2653,15 @@ a_expr:
 			{ $$ = quantifiedAll(yylex, $<p>2, $1, OpCode($2), $5, $<p>5) }
 	| a_expr subq_op ANY '(' expr_list ')'
 			{
-				$$ = quantifiedAny(yylex, $<p>2, $1, binOp(yylex, $2), nil, $5, $<p>5)
+				$$ = quantifiedOp(yylex, $<p>2, $1, $2, false, $5, $<p>5)
 			}
 	| a_expr subq_op SOME '(' expr_list ')'
 			{
-				$$ = quantifiedAny(yylex, $<p>2, $1, binOp(yylex, $2), nil, $5, $<p>5)
+				$$ = quantifiedOp(yylex, $<p>2, $1, $2, false, $5, $<p>5)
 			}
 	| a_expr subq_op ALL '(' expr_list ')'
 			{
-				$$ = quantifiedAll(yylex, $<p>2, $1, binOp(yylex, $2), $5, $<p>5)
+				$$ = quantifiedOp(yylex, $<p>2, $1, $2, true, $5, $<p>5)
 			}
 	| a_expr subq_op ANY select_with_parens
 			{
@@ -2680,7 +2714,7 @@ a_expr:
 	   base[l:u], base[:u], base[l:], base[:] (M0097 array slice parity). */
 	| a_expr '[' a_expr ']'
 			{
-				$$ = NewArraySubscriptExpr($<p>2, $1, false, $3, nil)
+				$$ = subscriptAfter(yylex, NewArraySubscriptExpr($<p>2, $1, false, $3, nil), $<p>2)
 			}
 	| a_expr '[' a_expr ':' a_expr ']'
 			{
@@ -2933,7 +2967,6 @@ c_expr:
 			}
 	| INTERVAL SCONST
 			{
-				l := yylex.(*lexerState)
 				/* $<p>1 — the INTERVAL keyword, where select.go's
 				   tryTypedLiteral anchors the node. The error, though, points
 				   at the LITERAL ($<p>2), which is the token legacy's
@@ -2944,8 +2977,6 @@ c_expr:
 					   at the string, as makeStringConstCast leaves it to do. */
 					e = NewCastExpr($<p>2, NewStringConst($<p>2, $2), ObjectName{Name: "interval"}, nil)
 				}
-				// Remember the raw body for AT TIME ZONE — see lastIntervalNode.
-				l.lastIntervalNode, l.lastIntervalRaw, l.lastIntervalLitPos = e, $2, $<p>2
 				$$ = e
 			}
 	/* GROUPING(a, b) — the SQL-standard pseudo-function, which legacy gives
@@ -3284,22 +3315,22 @@ b_expr:
 			}
 	| b_expr Op b_expr
 			{
-				$$ = NewBinaryOp($<p>2, binOp(yylex, $2), $1, $3)
+				$$ = operatorExpr($<p>2, qname{parts: []string{$2}}, $1, $3)
 			}
 	| Op b_expr %prec Op
 			{
-				$$ = NewUnaryOp($<p>1, prefixOp(yylex, $1), $2)
+				$$ = operatorExpr($<p>1, qname{parts: []string{$1}}, nil, $2)
 			}
 	/* b_expr's qual_Op pair — gram.y :15488 and :15490. BETWEEN's operands are
 	   b_expr, so without these `x BETWEEN OPERATOR(pg_catalog.-) 1 AND 1` and
 	   `a OPERATOR(pg_catalog.||) b BETWEEN ...` would not parse. */
 	| b_expr qual_op b_expr %prec Op
 			{
-				$$ = NewBinaryOp($2.pos, binOp(yylex, qualOpName($2)), $1, $3)
+				$$ = operatorExpr($2.pos, $2, $1, $3)
 			}
 	| qual_op b_expr %prec Op
 			{
-				$$ = qualPrefixExpr(yylex, $1, $2)
+				$$ = operatorExpr($1.pos, $1, nil, $2)
 			}
 
 opt_func_call_args:
@@ -3665,7 +3696,7 @@ within_group_clause:
    offset, where upstream anchors the A_Expr. */
 subq_op:
 		Op        { $$ = $1 }
-	| qual_op       { $$ = qualOpName($1) }
+	| qual_op       { $$ = dottedName($1) }
 	| '='           { $$ = "=" }
 	| '<'           { $$ = "<" }
 	| '>'           { $$ = ">" }
@@ -3682,9 +3713,7 @@ subq_op:
    their positions are untouched.
 
    The operand is any_operator_name (goopg_ext.y), which is already gram.y's
-   `any_operator` minus the >1-qualifier recursion: `schema.op`, with op_run
-   rejoining the per-character Op tokens the lexer splits. It is bounded by the
-   ')' here, so op_run's greedy join stays unambiguous.
+   `any_operator` minus the >1-qualifier recursion.
 
    qname.pos carries the OPERATOR keyword's offset, which is where upstream
    anchors the resulting A_Expr (`@2` of gram.y:15009 is the start of qual_Op).
@@ -4165,16 +4194,11 @@ opt_upd_from:
 		/* empty */                       { $$ = nil }
 	| FROM upd_from_list               { $$ = $2 }
 
-/* base_table_ref, not qualified_name: legacy accepts EVERYTHING that
-   nonterminal covers in `UPDATE ... FROM` and `DELETE ... USING` — aliases,
-   AS aliases, ONLY, the inheritance star, derived tables, function tables and
-   LATERAL — and rejects only JOIN, which base_table_ref also excludes (joins
-   live in table_ref). The bare-name list dropped every alias, so
-   `UPDATE t SET ... FROM u b WHERE ...` was a hard 42601. Shared by both
-   statements, exactly as before. */
+/* The FROM list of UPDATE and the USING list of DELETE. Their nodes hold
+   relations only, so a join is the group that it is in parentheses. */
 upd_from_list:
-		base_table_ref                     { $$ = []RangeVar{$1} }
-	| upd_from_list ',' base_table_ref    { $$ = append($1, $3) }
+		table_ref                     { $$ = []RangeVar{joinOperand(yylex.(*lexerState), $1)} }
+	| upd_from_list ',' table_ref    { $$ = append($1, joinOperand(yylex.(*lexerState), $3)) }
 
 /* upd_where / del_where — the empty alternative was MISSING, so an
    unqualified `UPDATE t SET x = 1` or `DELETE FROM t` was a syntax error on
@@ -4255,13 +4279,24 @@ col_constraints:
 			{
 				cc := $1.(*colConstraints)
 				k := $2.(*colConstraint)
+				switch k.kind {
+				case "storage", "compression", "fdwoptions":
+				default:
+					cc.sawQual = true
+				}
+				switch k.kind {
+				case "pk", "uq", "uq_nnd", "fk":
+					if cc.keyPos == 0 {
+						cc.keyPos = $<p>2
+					}
+				}
 				/* Every non-attribute element becomes the one a following
 				   [NOT] ENFORCED binds to (parse_utilcmd.c's lastprimarycon).
 				   CHECK and FOREIGN KEY are the only two that accept it. */
 				switch k.kind {
 				case "attr_deferrable", "attr_not_deferrable", "attr_initially_deferred",
 					"attr_initially_immediate", "attr_enforced", "attr_not_enforced",
-					"attr_not_valid", "collate", "compression", "storage":
+					"attr_not_valid", "collate", "compression", "storage", "fdwoptions":
 				case "check", "check_noinh":
 					noteConstraintElem(cc, "check")
 				case "fk":
@@ -4318,6 +4353,11 @@ col_constraints:
 					cc.collation = k.text
 				case "compression":
 					cc.compression = k.text
+				case "fdwoptions":
+					if cc.sawQual || cc.fdwOptions != nil {
+						raiseErr(yylex, &SyntaxError{Pos: $<p>2, Raw: true, Message: "syntax error at or near \"OPTIONS\""})
+					}
+					cc.fdwOptions = k.fdwOptions
 				case "fk":
 					cc.fk, cc.lastWasFK = k.fk, true
 				case "uq_nnd":
@@ -4365,6 +4405,9 @@ col_constraint:
 	   into the DEFAULT expression exactly as it did before. */
 	| COLLATE collation_name { $$ = &colConstraint{kind: "collate", text: $2} }
 	| COMPRESSION ColId   { $$ = &colConstraint{kind: "compression", text: $2} }
+	/* gram.y columnDef has create_generic_options between the storage clauses
+	   and ColQualList; col_constraints' action keeps that order. */
+	| OPTIONS '(' generic_option_list ')'   { $$ = &colConstraint{kind: "fdwoptions", fdwOptions: $3} }
 	/* PRIMARY KEY / UNIQUE / DEFAULT used to sit at the END of fk_kw below:
 	   the FK rules (opt_ref_cols … fk_kw) were inserted between REFERENCES
 	   and these three alternatives, so yacc read them as fk_kw alternatives.

@@ -595,6 +595,9 @@ func TestReplicationStartReplicationStreamsRecord(t *testing.T) {
 	if _, _, err := walWriter.Append(want); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
+	if err := walWriter.FlushUpTo(walWriter.WrittenLSN()); err != nil { // only flushed WAL is sent
+		t.Fatal(err)
+	}
 
 	// Read CopyData frames until we see the WAL-data payload our
 	// record produced. Keepalives may come first if the timer

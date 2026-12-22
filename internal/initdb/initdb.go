@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/executor"
@@ -46,7 +47,17 @@ import (
 // pg_control convention: a random uint64 generated at initdb time that
 // uniquely identifies the cluster. M0101-0001. Since M0131-S2 this is a
 // SECONDARY copy — pg_control's system_identifier is authoritative.
-const systemIdentifierFile = "global/system_identifier"
+//
+// It lives at the top of the data directory, not under global/: PG's
+// pg_checksums (and basebackup's checksum verification) treat every file
+// under global/, base/ and the tablespaces as relation pages except a fixed
+// list, so a goopg-private file there fails `pg_checksums --enable` with
+// "could not read block 0". M0095-0004l1.
+const systemIdentifierFile = "goopg_system_identifier"
+
+// legacySystemIdentifierFile is where clusters created before M0095-0004l1
+// keep the flat file; it is still read when the new one is absent.
+const legacySystemIdentifierFile = "global/system_identifier"
 
 // LoadOrCreateSystemID resolves the cluster system identifier, with
 // pg_control as the authoritative source. Resolution order (M0131-S2,
@@ -56,7 +67,7 @@ const systemIdentifierFile = "global/system_identifier"
 //     This is what upstream assigns once at BootStrapXLOG
 //     (postgres/src/backend/access/transam/xlog.c:5099-5101) and the only
 //     copy PG itself keeps.
-//  2. the goopg-private global/system_identifier flat file — fallback when
+//  2. the goopg-private goopg_system_identifier (formerly global/system_identifier) flat file — fallback when
 //     pg_control is absent or fails its CRC check (a fresh `goopg init`
 //     still in progress, or a cluster from an older goopg).
 //  3. a freshly generated random uint64 — a genuinely new cluster.
@@ -82,7 +93,7 @@ func LoadOrCreateSystemID(dataDir string) (uint64, error) {
 	if cd, ctrlErr := control.ReadControlFile(dataDir); ctrlErr == nil && cd != nil && cd.SystemIdentifier != 0 {
 		if flatErr != nil || flatID != cd.SystemIdentifier {
 			if flatErr == nil {
-				log.Printf("goopg: WARNING: global/system_identifier (%d) disagrees with pg_control (%d); pg_control wins",
+				log.Printf("goopg: WARNING: goopg_system_identifier (%d) disagrees with pg_control (%d); pg_control wins",
 					flatID, cd.SystemIdentifier)
 			}
 			if err := writeSystemIDFile(path, cd.SystemIdentifier); err != nil {
@@ -112,10 +123,13 @@ func LoadOrCreateSystemID(dataDir string) (uint64, error) {
 	return id, nil
 }
 
-// readSystemIDFile reads the goopg-private global/system_identifier flat
+// readSystemIDFile reads the goopg-private goopg_system_identifier (formerly global/system_identifier) flat
 // file. Returns a wrapped os.ErrNotExist when the file is absent.
 func readSystemIDFile(dataDir string) (uint64, error) {
 	data, err := os.ReadFile(filepath.Join(dataDir, systemIdentifierFile))
+	if errors.Is(err, os.ErrNotExist) {
+		data, err = os.ReadFile(filepath.Join(dataDir, legacySystemIdentifierFile))
+	}
 	if err != nil {
 		return 0, fmt.Errorf("goopg: read system_identifier: %w", err)
 	}
@@ -129,7 +143,7 @@ func readSystemIDFile(dataDir string) (uint64, error) {
 func writeSystemIDFile(path string, id uint64) error {
 	var buf [8]byte
 	binary.LittleEndian.PutUint64(buf[:], id)
-	if err := os.WriteFile(path, buf[:], 0o600); err != nil {
+	if err := os.WriteFile(path, buf[:], fileperm.File()); err != nil {
 		return fmt.Errorf("goopg: write system_identifier: %w", err)
 	}
 	return nil
@@ -200,10 +214,27 @@ func SampleFiles() []FileSpec {
 
 // goopgFeaturesFile is the goopg-private per-cluster capability marker: one
 // capability name per line, written by the initdb that created the cluster.
-// PostgreSQL ignores unknown files under global/. A cluster created before a
-// capability existed has no line for it, and open leaves the capability off
-// (catalog.NullKeyedIndexEntries is the first one).
-const goopgFeaturesFile = "global/pg_goopg_features"
+// A cluster created before a capability existed has no line for it, and open
+// leaves the capability off (catalog.NullKeyedIndexEntries is the first one).
+// It sits at the top of the data directory: under global/ PG's pg_checksums
+// reads it as a relation file and fails. M0095-0004l1.
+const goopgFeaturesFile = "goopg_features"
+
+// legacyGoopgFeaturesFile is the marker's location in clusters created before
+// M0095-0004l1. readGoopgFeatures falls back to it, so an older cluster keeps
+// its capabilities; addGoopgFeature then writes the merged set to the new
+// path.
+const legacyGoopgFeaturesFile = "global/pg_goopg_features"
+
+// goopgFeaturesRaw returns the marker file's contents, from the new location
+// or else the legacy one.
+func goopgFeaturesRaw(dataDir string) ([]byte, error) {
+	raw, err := os.ReadFile(filepath.Join(dataDir, goopgFeaturesFile))
+	if os.IsNotExist(err) {
+		raw, err = os.ReadFile(filepath.Join(dataDir, legacyGoopgFeaturesFile))
+	}
+	return raw, err
+}
 
 func defaultGoopgFeatures() []byte {
 	return []byte(catalog.NullKeyedIndexEntriesFeature + "\n" + storage.HeapLinePointerLifecycleFeature + "\n" +
@@ -228,7 +259,7 @@ const clogCompleteHistoryFeature = "clog-complete-history"
 // or none when the file is absent (a cluster older than the marker).
 func readGoopgFeatures(dataDir string) map[string]bool {
 	out := map[string]bool{}
-	raw, err := os.ReadFile(filepath.Join(dataDir, goopgFeaturesFile))
+	raw, err := goopgFeaturesRaw(dataDir)
 	if err != nil {
 		return out
 	}
@@ -250,7 +281,7 @@ func addGoopgFeature(dataDir, name string) error {
 		return nil
 	}
 	path := filepath.Join(dataDir, goopgFeaturesFile)
-	raw, err := os.ReadFile(path)
+	raw, err := goopgFeaturesRaw(dataDir)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -277,7 +308,7 @@ func addGoopgFeature(dataDir, name string) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
+	if err := os.Chmod(tmpName, fileperm.File()); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
@@ -478,10 +509,10 @@ type Options struct {
 // append that makes it durable) is always safe.
 func CreatePerDatabaseScaffolding(dataDir string, dbOID uint32) error {
 	dbDir := filepath.Join(dataDir, "base", strconv.FormatUint(uint64(dbOID), 10))
-	if err := os.MkdirAll(dbDir, 0o700); err != nil {
+	if err := os.MkdirAll(dbDir, fileperm.Dir()); err != nil {
 		return fmt.Errorf("create base/%d: %w", dbOID, err)
 	}
-	if err := os.WriteFile(filepath.Join(dbDir, "PG_VERSION"), []byte(CatalogVersion+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dbDir, "PG_VERSION"), []byte(CatalogVersion+"\n"), fileperm.File()); err != nil {
 		return fmt.Errorf("write base/%d/PG_VERSION: %w", dbOID, err)
 	}
 	// B0.3 (doc 02a §4): a CREATE DATABASE database gets the full pristine
@@ -514,7 +545,7 @@ func CopyDatabaseDirectory(dataDir string, srcDB, srcSpc, dstDB, dstSpc uint32) 
 	if err != nil {
 		return fmt.Errorf("could not open directory %q: %w", srcDir, err)
 	}
-	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+	if err := os.MkdirAll(dstDir, fileperm.Dir()); err != nil {
 		return fmt.Errorf("could not create directory %q: %w", dstDir, err)
 	}
 	for _, e := range entries {
@@ -527,7 +558,7 @@ func CopyDatabaseDirectory(dataDir string, srcDB, srcSpc, dstDB, dstSpc uint32) 
 		}
 		dst := filepath.Join(dstDir, e.Name())
 		tmp := dst + ".tmp"
-		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fileperm.File())
 		if err != nil {
 			return err
 		}
@@ -592,7 +623,7 @@ func copyBootstrapCatalogImage(dataDir string, dbOID uint32) error {
 			return fmt.Errorf("read template0 %s: %w", e.Name(), err)
 		}
 		tmp := dst + ".tmp"
-		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fileperm.File())
 		if err != nil {
 			return fmt.Errorf("create %s: %w", tmp, err)
 		}
@@ -652,7 +683,7 @@ func refreshTemplate0Image(dataDir string) error {
 		name string
 	}{{template0DbOid, "template0"}, {catalog.Template1NamespaceDBOid, "template1"}} {
 		dstDir := filepath.Join(dataDir, "base", strconv.FormatUint(uint64(db.oid), 10))
-		if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		if err := os.MkdirAll(dstDir, fileperm.Dir()); err != nil {
 			return fmt.Errorf("create %s image dir: %w", db.name, err)
 		}
 		for _, e := range entries {
@@ -663,7 +694,7 @@ func refreshTemplate0Image(dataDir string) error {
 			if err != nil {
 				return fmt.Errorf("read postgres %s: %w", e.Name(), err)
 			}
-			if err := os.WriteFile(filepath.Join(dstDir, e.Name()), data, 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(dstDir, e.Name()), data, fileperm.File()); err != nil {
 				return fmt.Errorf("write %s %s: %w", db.name, e.Name(), err)
 			}
 		}
@@ -708,7 +739,7 @@ func setupWALDir(abs, walDir string) error {
 		}
 	case errors.Is(err, os.ErrNotExist):
 		// Not there, must create it (upstream pg_check_dir case 0).
-		if err := os.MkdirAll(walDir, 0o700); err != nil {
+		if err := os.MkdirAll(walDir, fileperm.Dir()); err != nil {
 			return fmt.Errorf("create WAL directory %q: %w", walDir, err)
 		}
 	default:
@@ -1067,7 +1098,7 @@ func Init(opts Options) error {
 	if err := ensureEmptyDir(abs); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(abs, 0o700); err != nil {
+	if err := os.MkdirAll(abs, fileperm.Dir()); err != nil {
 		return fmt.Errorf("goopg init: create %q: %w", abs, err)
 	}
 	// When an external WAL directory is requested, set up <abs>/pg_wal as
@@ -1084,7 +1115,7 @@ func Init(opts Options) error {
 			continue // already created as a symlink to the external WAL dir
 		}
 		path := filepath.Join(abs, sub)
-		if err := os.Mkdir(path, 0o700); err != nil {
+		if err := os.Mkdir(path, fileperm.Dir()); err != nil {
 			return fmt.Errorf("goopg init: mkdir %q: %w", path, err)
 		}
 	}
@@ -1108,7 +1139,7 @@ func Init(opts Options) error {
 	// setup_config). SampleFiles wrote the trust default above; this
 	// substitutes the requested methods (a no-op when both are trust).
 	hbaPath := filepath.Join(abs, "pg_hba.conf")
-	if err := os.WriteFile(hbaPath, buildPgHBAConf(authHost, authLocal), 0o600); err != nil {
+	if err := os.WriteFile(hbaPath, buildPgHBAConf(authHost, authLocal), fileperm.File()); err != nil {
 		return fmt.Errorf("goopg init: write %q: %w", hbaPath, err)
 	}
 	// Seed any --text-search-config / --set GUC overrides into the
@@ -1118,6 +1149,13 @@ func Init(opts Options) error {
 	// relevant option was given.
 	if err := seedPostgresqlConf(abs, opts.TextSearchConfig, passwordEncryption, opts.AllowGroupAccess, locale.localeGUCSettings(), opts.ExtraGUC); err != nil {
 		return fmt.Errorf("goopg init: seed postgresql.conf: %w", err)
+	}
+	// The bootstrap backend initdb runs next reads this postgresql.conf, so a
+	// --set naming an unknown parameter, or a value the parameter rejects,
+	// fails initdb there ("configuration file ... contains errors"). Check it
+	// the same way here, before any catalog is written. M0095-0004k1.
+	if err := checkBootstrapConf(filepath.Join(abs, "postgresql.conf")); err != nil {
+		return err
 	}
 	if err := bootstrapSystemCatalogs(abs); err != nil {
 		return fmt.Errorf("goopg init: system catalogs: %w", err)
@@ -1729,7 +1767,7 @@ func bootstrapSLRUPlaceholders(dataDir string) error {
 		"pg_multixact/offsets/0000",
 	} {
 		path := filepath.Join(dataDir, relPath)
-		if err := os.WriteFile(path, zeroPage, 0o600); err != nil {
+		if err := os.WriteFile(path, zeroPage, fileperm.File()); err != nil {
 			return err
 		}
 	}
@@ -1762,7 +1800,7 @@ func bootstrapSharedCatalogPlaceholders(dataDir string) error {
 	}
 	for _, oid := range heapOIDs {
 		path := filepath.Join(dataDir, "global", strconv.FormatUint(uint64(oid), 10))
-		if err := os.WriteFile(path, heapPage, 0o600); err != nil {
+		if err := os.WriteFile(path, heapPage, fileperm.File()); err != nil {
 			return err
 		}
 	}
@@ -1883,12 +1921,12 @@ func bootstrapMappedLocalCatalogHeaps(dataDir string) error {
 	oids := mappedLocalCatalogPlaceholderOIDs()
 	for _, dbOid := range []uint32{1, 5} {
 		dbDir := filepath.Join(dataDir, "base", strconv.FormatUint(uint64(dbOid), 10))
-		if err := os.MkdirAll(dbDir, 0o700); err != nil {
+		if err := os.MkdirAll(dbDir, fileperm.Dir()); err != nil {
 			return err
 		}
 		for _, oid := range oids {
 			path := filepath.Join(dbDir, strconv.FormatUint(uint64(oid), 10))
-			if err := os.WriteFile(path, heapPage, 0o600); err != nil {
+			if err := os.WriteFile(path, heapPage, fileperm.File()); err != nil {
 				return err
 			}
 		}
@@ -2120,7 +2158,7 @@ func bootstrapPostgresRoleWithPassword(dataDir, superuser, rolpassword string) (
 	}
 
 	path := filepath.Join(dataDir, "global", "1260") // pg_authid OID
-	if err := os.WriteFile(path, page, 0o600); err != nil {
+	if err := os.WriteFile(path, page, fileperm.File()); err != nil {
 		return nil, err
 	}
 	return entries, nil
@@ -2288,7 +2326,7 @@ func bootstrapPostgresDatabase(dataDir string, encodingID int32, locale localeSe
 		6111, // pg_publication_pubname_index (Step 3bv)
 		6110, // pg_publication_oid_index (Step 3bw)
 	} {
-		if err := os.WriteFile(filepath.Join(base1Dir, strconv.FormatUint(uint64(oid), 10)), btreePage, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(base1Dir, strconv.FormatUint(uint64(oid), 10)), btreePage, fileperm.File()); err != nil {
 			return err
 		}
 	}
@@ -2296,10 +2334,10 @@ func bootstrapPostgresDatabase(dataDir string, encodingID int32, locale localeSe
 	// Create the database directory with PG_VERSION and copies of
 	// the default database catalog files (from base/1/).
 	dbDir := filepath.Join(dataDir, "base", "5")
-	if err := os.MkdirAll(dbDir, 0o700); err != nil {
+	if err := os.MkdirAll(dbDir, fileperm.Dir()); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dbDir, "PG_VERSION"), []byte("18\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dbDir, "PG_VERSION"), []byte("18\n"), fileperm.File()); err != nil {
 		return err
 	}
 	entries, _ := os.ReadDir(base1Dir)
@@ -2310,7 +2348,7 @@ func bootstrapPostgresDatabase(dataDir string, encodingID int32, locale localeSe
 		if err != nil {
 			continue
 		}
-		if err := os.WriteFile(dst, data, 0o600); err != nil {
+		if err := os.WriteFile(dst, data, fileperm.File()); err != nil {
 			return err
 		}
 	}
@@ -2319,7 +2357,7 @@ func bootstrapPostgresDatabase(dataDir string, encodingID int32, locale localeSe
 	// non-mapped catalogs plus stale OIDs; harmless while every pg_class row
 	// carried relfilenode = oid, wrong once mapped rows carry 0.
 	localRelMap := makeRelMapFile(identityRelMap(pgLocalRelMapOIDs))
-	if err := os.WriteFile(filepath.Join(dbDir, "pg_filenode.map"), localRelMap, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dbDir, "pg_filenode.map"), localRelMap, fileperm.File()); err != nil {
 		return err
 	}
 	// Critical index placeholder pages — PG backends PANIC if these
@@ -2423,7 +2461,7 @@ func bootstrapPostgresDatabase(dataDir string, encodingID int32, locale localeSe
 		if isSharedRelOID(oid) {
 			continue
 		}
-		if err := os.WriteFile(filepath.Join(dbDir, strconv.FormatUint(uint64(oid), 10)), btreePage, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dbDir, strconv.FormatUint(uint64(oid), 10)), btreePage, fileperm.File()); err != nil {
 			return err
 		}
 	}
@@ -2522,17 +2560,17 @@ func bootstrapPostgresDatabase(dataDir string, encodingID int32, locale localeSe
 		174,  // pg_user_mapping_oid_index (Step 3cp)
 		175,  // pg_user_mapping_user_server_index (Step 3cp)
 	} {
-		if err := os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(uint64(oid), 10)), btreePage, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dataDir, "global", strconv.FormatUint(uint64(oid), 10)), btreePage, fileperm.File()); err != nil {
 			return err
 		}
 	}
 	// Create the database directory for template0 (OID 4) with the same
 	// structure as postgres (OID 5): PG_VERSION, catalog copies, relmap, indexes.
 	tmpl0Dir := filepath.Join(dataDir, "base", "4")
-	if err := os.MkdirAll(tmpl0Dir, 0o700); err != nil {
+	if err := os.MkdirAll(tmpl0Dir, fileperm.Dir()); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(tmpl0Dir, "PG_VERSION"), []byte("18\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpl0Dir, "PG_VERSION"), []byte("18\n"), fileperm.File()); err != nil {
 		return err
 	}
 	entries4, _ := os.ReadDir(base1Dir)
@@ -2543,24 +2581,24 @@ func bootstrapPostgresDatabase(dataDir string, encodingID int32, locale localeSe
 		if err != nil {
 			continue
 		}
-		if err := os.WriteFile(dst, data, 0o600); err != nil {
+		if err := os.WriteFile(dst, data, fileperm.File()); err != nil {
 			return err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(tmpl0Dir, "pg_filenode.map"), localRelMap, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpl0Dir, "pg_filenode.map"), localRelMap, fileperm.File()); err != nil {
 		return err
 	}
 	for _, oid := range perDBIndexOIDs {
 		if isSharedRelOID(oid) {
 			continue
 		}
-		if err := os.WriteFile(filepath.Join(tmpl0Dir, strconv.FormatUint(uint64(oid), 10)), btreePage, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(tmpl0Dir, strconv.FormatUint(uint64(oid), 10)), btreePage, fileperm.File()); err != nil {
 			return err
 		}
 	}
 
 	path := filepath.Join(dataDir, "global", "1262") // pg_database OID
-	return os.WriteFile(path, page, 0o600)
+	return os.WriteFile(path, page, fileperm.File())
 }
 
 // bootstrapPgClassTuples writes PG-native pg_class heap tuples for every
@@ -2865,7 +2903,7 @@ func bootstrapPgNamespaceNspnameIndex(dataDir string, tids map[uint32]heapTID) e
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, "2684"), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "2684"), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_namespace_nspname_index in %s: %w", dir, err)
 		}
 	}
@@ -2900,7 +2938,7 @@ func bootstrapPgNamespaceOidIndex(dataDir string, tids map[uint32]heapTID) error
 		filepath.Join(dataDir, "base", "1"),
 		filepath.Join(dataDir, "base", "5"),
 	} {
-		if err := os.WriteFile(filepath.Join(dir, "2685"), file, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "2685"), file, fileperm.File()); err != nil {
 			return fmt.Errorf("write pg_namespace_oid_index in %s: %w", dir, err)
 		}
 	}
@@ -6878,14 +6916,14 @@ func writeMultiPageHeapRowsExternal(dataDir, relFile string, cols []catalog.Colu
 		return nil, err
 	}
 	b1 := filepath.Join(dataDir, "base", "1")
-	if err := os.WriteFile(filepath.Join(b1, relFile), raw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(b1, relFile), raw, fileperm.File()); err != nil {
 		return nil, err
 	}
 	b5 := filepath.Join(dataDir, "base", "5")
-	if err := os.MkdirAll(b5, 0o700); err != nil {
+	if err := os.MkdirAll(b5, fileperm.Dir()); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(b5, relFile), raw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(b5, relFile), raw, fileperm.File()); err != nil {
 		return nil, err
 	}
 	return tids, nil
@@ -6898,7 +6936,7 @@ func writeSharedHeapRows(dataDir, relFile string, cols []catalog.Column, rows []
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(dataDir, "global", relFile), raw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "global", relFile), raw, fileperm.File()); err != nil {
 		return nil, err
 	}
 	return tids, nil
@@ -7327,4 +7365,35 @@ func prettyWALSize(segSizeMB, segments int) string {
 		return fmt.Sprintf("%dGB", sz/1024)
 	}
 	return fmt.Sprintf("%dMB", sz)
+}
+
+// checkBootstrapConf reads the generated postgresql.conf as the bootstrap
+// backend's ProcessConfigFile does (guc-file.l): every entry must name a
+// known parameter -- a dotted custom name is a placeholder and passes -- with
+// a value the parameter accepts. Each bad entry is reported as PG's LOG line,
+// then the FATAL that ends the bootstrap run. M0095-0004k1.
+func checkBootstrapConf(path string) error {
+	entries, err := misc.ParseConfigFile(path)
+	if err != nil {
+		return fmt.Errorf("goopg init: FATAL:  configuration file %q contains errors: %w", path, err)
+	}
+	reg := misc.BuildDefaultRegistry()
+	var lines []string
+	for _, e := range entries {
+		if _, ok := reg.Get(e.Name); !ok {
+			if strings.Contains(e.Name, ".") {
+				continue
+			}
+			lines = append(lines, fmt.Sprintf("LOG:  unrecognized configuration parameter %q in file %q line %d", e.Name, path, e.SourceLine))
+			continue
+		}
+		if err := reg.ApplyConfigEntries([]misc.ConfigEntry{e}); err != nil {
+			lines = append(lines, fmt.Sprintf("LOG:  %v", err))
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	lines = append(lines, fmt.Sprintf("FATAL:  configuration file %q contains errors", path))
+	return errors.New("goopg init: " + strings.Join(lines, "\n"))
 }

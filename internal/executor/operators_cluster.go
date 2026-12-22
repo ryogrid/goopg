@@ -56,15 +56,19 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 	// Try schema-qualified first (e.g. "public.test1"), then bare name
 	// (e.g. "test1") for user tables created without an explicit schema.
 	if o.ctx != nil && o.ctx.Catalog != nil {
-		tbl, ok := o.ctx.Catalog.LookupTable(*o.stmt.Target)
+		dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+		tbl, ok := o.ctx.Catalog.LookupTable(*o.stmt.Target, dbOid)
 		if !ok && o.stmt.Target.Schema != "" {
-			tbl, ok = o.ctx.Catalog.LookupTable(parser.ObjectName{Name: o.stmt.Target.Name})
+			tbl, ok = o.ctx.Catalog.LookupTable(parser.ObjectName{Name: o.stmt.Target.Name}, dbOid)
 		}
 		if !ok {
 			return nil, &ExecError{
 				Code:    "42P01",
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Target.Name),
 			}
+		}
+		if err := checkMaintainsTable(tbl); err != nil {
+			return nil, err
 		}
 		// CLUSTER takes an AccessExclusiveLock on the table (cluster.c
 		// cluster_rel → LockRelationOid(AccessExclusiveLock)). That conflicts with
@@ -88,6 +92,7 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 			// clustering index and clear the flag on every other index
 			// (mark_index_clustered, cluster.c). The `ALTER TABLE <t> CLUSTER ON
 			// <idx>` clause records the same selection (slice 321). DU-002 slice 320.
+			defer recordCatalogChanges(o.ctx, true)()
 			if err := markTableClusterIndex(o.ctx, tbl, o.stmt.IndexName, o.stmt.Pos()); err != nil {
 				return nil, err
 			}

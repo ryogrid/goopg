@@ -1,6 +1,10 @@
 package parser
 
-import "github.com/goopg/goopg/internal/utils/misc"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/utils/misc"
+)
 
 // Node is implemented by every AST node. Pos returns the byte offset
 // of the node's first token, used by error messages.
@@ -170,6 +174,8 @@ type ReindexStmt struct {
 	// Object type: one of "INDEX", "TABLE", "DATABASE", "SCHEMA", "SYSTEM".
 	ObjectType string
 	Name       string // qualified relation / database / schema name
+	// Tablespace is the TABLESPACE option ("" = none). M0095-0004n4.
+	Tablespace string
 }
 
 func (s *ReindexStmt) Pos() int  { return s.pos }
@@ -465,6 +471,10 @@ type CreatePolicyStmt struct {
 	Roles      []string // TO role list; empty or contains "public" ⇒ PUBLIC
 	Using      Expr     // USING (expr); nil if absent
 	WithCheck  Expr     // WITH CHECK (expr); nil if absent
+
+	// UsingSQL and WithCheckSQL are the expressions as written. They are what
+	// the catalog keeps when the expression cannot be deparsed. M0149-0122.
+	UsingSQL, WithCheckSQL string
 }
 
 func (s *CreatePolicyStmt) Pos() int  { return s.pos }
@@ -481,6 +491,17 @@ type DropPolicyStmt struct {
 
 func (s *DropPolicyStmt) Pos() int  { return s.pos }
 func (s *DropPolicyStmt) stmtNode() {}
+
+// DropOwnedStmt — `DROP OWNED BY role [, …] [CASCADE | RESTRICT]` (gram.y
+// DropOwnedStmt). Roles are lower-cased role names. M0095-0004m1.
+type DropOwnedStmt struct {
+	pos      int
+	Roles    []string
+	Behavior DropBehavior
+}
+
+func (s *DropOwnedStmt) Pos() int  { return s.pos }
+func (s *DropOwnedStmt) stmtNode() {}
 
 // ClusterStmt — `CLUSTER [VERBOSE] [tablename [USING indexname]]`.
 // M0095-0008: no-op executor stub.  When a table name is provided the
@@ -823,6 +844,7 @@ func (s SetOpClause) Pos() int { return s.pos }
 // SortBy is one entry in an ORDER BY list.
 type SortBy struct {
 	pos        int
+	usingPos   int
 	Expr       Expr
 	Desc       bool   // true for DESC, false for ASC (the default)
 	UsingOp    string // operator name from ORDER BY x USING op; "" if not used
@@ -830,6 +852,9 @@ type SortBy struct {
 }
 
 func (s SortBy) Pos() int { return s.pos }
+
+// UsingPos is the position of UsingOp.
+func (s SortBy) UsingPos() int { return s.usingPos }
 
 // CommonTableExpr is one `WITH cte_name [(col, ...)] AS (SELECT ...)`
 // entry. Stage A of M0016 restricts the body to a SelectStmt; the
@@ -1231,6 +1256,9 @@ type ColumnDef struct {
 	Type    ColumnType
 	NotNull bool
 	Primary bool // inline `PRIMARY KEY` constraint
+	// KeyConstraintPos is the position of the inline PRIMARY KEY, UNIQUE or
+	// REFERENCES constraint, for errors about it.
+	KeyConstraintPos int
 	Unique  bool // inline `UNIQUE` constraint
 	// UniqueNullsNotDistinct is true when an inline column UNIQUE was declared
 	// `UNIQUE NULLS NOT DISTINCT` (PostgreSQL 15+). It is threaded into
@@ -1388,13 +1416,12 @@ type ColumnDef struct {
 	Collation string
 	// FDWOptions holds the raw `name value` pairs from a per-column
 	// `OPTIONS ( name 'value', … )` clause on a CREATE FOREIGN TABLE column
-	// (`c1 int OPTIONS (column_name 'col1')`), each normalized to
-	// "name=value" (matching scanFDWOptionsList's existing table/server-level
-	// output format). Threaded onto catalog.Column.FDWOptions so the
+	// (`c1 int OPTIONS (column_name 'col1')`). Threaded onto
+	// catalog.Column.FDWOptions so the
 	// synthesized pg_attribute row reports attfdwoptions and pg_dump re-emits
 	// `ALTER FOREIGN TABLE ONLY ... ALTER COLUMN ... OPTIONS (...)`. Empty for
 	// every non-foreign-table column. DU-002 slice 418.
-	FDWOptions []string
+	FDWOptions []FDWOptionChange
 }
 
 func (c ColumnDef) Pos() int { return c.pos }
@@ -1497,6 +1524,10 @@ type CreateTableStmt struct {
 	// PartitionOf is non-nil for `CREATE TABLE child PARTITION OF parent FOR VALUES …`.
 	// M0096-0007.
 	PartitionOf *PartitionOfClause
+	// AccessMethod is the `USING am` table_access_method_clause ("" when
+	// absent: the executor then applies the partitioned parent's relam or
+	// default_table_access_method, as DefineRelation does). M0110-0001d.
+	AccessMethod string
 	// Inherits lists the parent table names from `INHERITS (parent, …)`.
 	// M0096-0009 will use these; for now the field is populated so the
 	// syntax is accepted and the executor can create the child table.
@@ -1544,6 +1575,9 @@ type CreateTableStmt struct {
 	// TableNamedChecks holds explicitly named table-level CHECK constraints,
 	// e.g. `CONSTRAINT check_a CHECK (a > 0)`. M0097-0023.
 	TableNamedChecks []PartitionCheckConstraint
+	// KeyConstraintPos is the position of the first table-level PRIMARY KEY,
+	// UNIQUE, EXCLUDE or FOREIGN KEY constraint, for errors about it.
+	KeyConstraintPos int
 	// TableUniques holds column-name lists from table-level UNIQUE (col1, col2)
 	// constraints. Each entry is the list of columns for one UNIQUE clause.
 	// Anonymous constraints only; named ones are in NamedConstraints. M0097-0028.
@@ -1618,10 +1652,8 @@ type CreateTableStmt struct {
 	// `CREATE FOREIGN TABLE name (cols) SERVER srv [OPTIONS (...)]`. Empty for
 	// an ordinary (non-foreign) table. DU-002 slice 417.
 	ForeignServer string
-	// ForeignOptions holds the table-level OPTIONS as "name=value" elements —
-	// the on-disk pg_foreign_table.ftoptions text[] representation pg_dump's
-	// getTables reads via pg_options_to_table. DU-002 slice 417.
-	ForeignOptions []string
+	// ForeignOptions holds the table-level OPTIONS.
+	ForeignOptions []FDWOptionChange
 	// Tablespace holds the name from an optional `TABLESPACE name` clause.
 	// Empty means unspecified (the table lands in the database's default
 	// tablespace). M0122-0007.
@@ -1881,7 +1913,62 @@ type CreateExtensionStmt struct {
 	Schema      string // optional SCHEMA clause; "" → default (public)
 	Version     string // optional VERSION clause; "" → extension default
 	Cascade     bool
+	given       []string // the options written
+	repeated    int      // 1 + the position of the first one written again
 }
+
+func (s *CreateExtensionStmt) once(option string, pos int) {
+	if s.Has(option) && s.repeated == 0 {
+		s.repeated = pos + 1
+	}
+	s.given = append(s.given, option)
+}
+
+// Has reports whether the option ("schema", "version", "cascade") was written.
+func (s *CreateExtensionStmt) Has(option string) bool { return slices.Contains(s.given, option) }
+
+// Repeated returns the position of the first option written twice.
+func (s *CreateExtensionStmt) Repeated() (pos int, ok bool) { return s.repeated - 1, s.repeated > 0 }
+
+// AlterExtensionStmt is ALTER EXTENSION name UPDATE [TO version].
+type AlterExtensionStmt struct {
+	pos     int
+	Name    string
+	Options CreateExtensionStmt // at most a version
+}
+
+func (s *AlterExtensionStmt) Pos() int  { return s.pos }
+func (s *AlterExtensionStmt) stmtNode() {}
+
+// AlterExtensionSchemaStmt is ALTER EXTENSION name SET SCHEMA schema.
+type AlterExtensionSchemaStmt struct {
+	pos          int
+	Name, Schema string
+}
+
+func (s *AlterExtensionSchemaStmt) Pos() int  { return s.pos }
+func (s *AlterExtensionSchemaStmt) stmtNode() {}
+
+// AlterExtensionContentsStmt is ALTER EXTENSION name ADD | DROP member. Member
+// is the DROP statement (DropCompatStmt or DropFunctionStmt) of the object.
+type AlterExtensionContentsStmt struct {
+	pos    int
+	Name   string
+	Add    bool
+	Member Stmt
+}
+
+func (s *AlterExtensionContentsStmt) Pos() int  { return s.pos }
+func (s *AlterExtensionContentsStmt) stmtNode() {}
+
+// LoadStmt is LOAD 'file'.
+type LoadStmt struct {
+	pos  int
+	File string
+}
+
+func (s *LoadStmt) Pos() int  { return s.pos }
+func (s *LoadStmt) stmtNode() {}
 
 func (s *CreateExtensionStmt) Pos() int  { return s.pos }
 func (s *CreateExtensionStmt) stmtNode() {}
@@ -2402,39 +2489,6 @@ type CompatNoopStmt struct {
 	// keeps (M0146-0161a). With a mixed list of table and column privileges
 	// AttrACL is set as well.
 	ObjectACL *ObjectACLChange `dump:"omitempty"`
-	// Options carries an OPTIONS (name 'value', …) clause as "name=value" elements
-	// for foreign-object DDL (CREATE SERVER, and later FDW / USER MAPPING). The
-	// executor stores them in the catalog's foreign-server registry so pg_dump
-	// re-emits the OPTIONS clause from pg_foreign_server.srvoptions. Nil when the
-	// statement carries no OPTIONS. DU-002 slice 378.
-	Options []string
-	// FDWOptionChanges carries a verb-tagged `ALTER FOREIGN DATA WRAPPER name
-	// OPTIONS ([ADD|SET|DROP] name ['value'], …)` clause (Tag == "ALTER",
-	// ObjType == "foreign-data wrapper"). Unlike the flat CREATE-time Options
-	// above, ALTER merges onto the existing pg_foreign_data_wrapper.fdwoptions
-	// via applyFDWOptionChanges, mirroring the identical ALTER FOREIGN TABLE
-	// ... OPTIONS (...) mechanism. Nil for every other CompatNoopStmt use.
-	// DU-002 slice 421.
-	FDWOptionChanges []FDWOptionChange
-	// ServerType / ServerVersion carry the TYPE 'x' / VERSION 'y' clauses of a
-	// CREATE SERVER statement. They round-trip through pg_foreign_server.srvtype /
-	// srvversion so pg_dump's dumpForeignServer re-emits the TYPE/VERSION clauses.
-	// Empty when the clause is absent. DU-002 slice 381.
-	ServerType    string
-	ServerVersion string
-	// FDWHandlerFunc / FDWValidatorFunc carry the possibly-schema-qualified
-	// function name from a `[CREATE|ALTER] FOREIGN DATA WRAPPER name [HANDLER
-	// f|NO HANDLER] [VALIDATOR f|NO VALIDATOR] ...` clause (Tag ==
-	// "CREATE FOREIGN DATA WRAPPER" or "ALTER FOREIGN DATA WRAPPER"). Nil means
-	// the clause named no function (`NO HANDLER`/`NO VALIDATOR`, or CREATE's
-	// default when the clause is absent entirely). The paired *Given flag
-	// disambiguates, for ALTER only, "clause absent → leave unchanged" (Given
-	// false) from "NO HANDLER/NO VALIDATOR → clear it" (Given true, Func nil);
-	// CREATE has no "unchanged" state so it ignores *Given. DU-002 (M0119-0004).
-	FDWHandlerFunc    *ObjectName
-	FDWHandlerGiven   bool
-	FDWValidatorFunc  *ObjectName
-	FDWValidatorGiven bool
 	// SchemaAuthRole carries a CREATE SCHEMA statement's `AUTHORIZATION
 	// <role_spec>` role token verbatim (lowercased keywords for
 	// CURRENT_ROLE/CURRENT_USER/SESSION_USER/USER resolve at execCompatNoop
@@ -3001,6 +3055,8 @@ func (s *AlterSchemaStmt) stmtNode() {}
 type AlterDomainStmt struct {
 	pos  int
 	Name string
+	// Schema is the qualifying schema of Name ("" when bare). M0110-0001e2a.
+	Schema string
 	// Action selects the form: "rename" | "owner" | "renameconstraint" |
 	// "addconstraint" | "dropconstraint" | "setdefault" | "dropdefault".
 	Action            string
@@ -3307,6 +3363,23 @@ type CreateAccessMethodStmt struct {
 	HandlerName ObjectName
 }
 
+// CreateLanguageStmt — CREATE [OR REPLACE] [TRUSTED] [PROCEDURAL] LANGUAGE
+// name [HANDLER handler [INLINE inline] [VALIDATOR validator | NO
+// VALIDATOR]] (gram.y CreatePLangStmt). A bare CREATE LANGUAGE name (no
+// HANDLER) is PG's extension-backed form. M0110-0001c.
+type CreateLanguageStmt struct {
+	pos       int
+	Replace   bool
+	Trusted   bool
+	Name      string
+	Handler   *ObjectName // nil: no HANDLER clause
+	Inline    *ObjectName
+	Validator *ObjectName
+}
+
+func (s *CreateLanguageStmt) Pos() int  { return s.pos }
+func (s *CreateLanguageStmt) stmtNode() {}
+
 func (s *CreateAccessMethodStmt) Pos() int  { return s.pos }
 func (s *CreateAccessMethodStmt) stmtNode() {}
 
@@ -3610,9 +3683,9 @@ const (
 	FDWOptionDrop FDWOptionVerb = 'd'
 )
 
-// FDWOptionChange is one verb-tagged entry of an ALTER FOREIGN TABLE ALTER
-// COLUMN OPTIONS (...) clause. Value is empty for FDWOptionDrop, which takes
-// no value in PG's grammar (`DROP generic_option_name`).
+// FDWOptionChange is one element of an OPTIONS (...) clause of foreign data
+// DDL. The verb is Add when none was written. FDWOptionDrop has no value; every
+// other verb has one, which may be empty.
 type FDWOptionChange struct {
 	Verb  FDWOptionVerb
 	Name  string
@@ -3811,6 +3884,10 @@ type AlterTableAction struct {
 	// constraint's backing index. tablecmds.c:ATExecAddIndexConstraint.
 	// M0134-0005x.
 	UsingIndexName string
+	// IndexTablespace is gram.y OptConsTableSpace, `USING INDEX TABLESPACE
+	// name` after an ADD PRIMARY KEY / UNIQUE column list: the tablespace of
+	// the constraint's index ("" = the database default). M0095-0004i7.
+	IndexTablespace string
 }
 
 func (a AlterTableAction) Pos() int { return a.pos }
@@ -3833,6 +3910,9 @@ type AlterTableStmt struct {
 	// ("column/constraint must be added/renamed in child tables too").
 	// M0134-0002 C9.
 	Only bool
+	// Foreign is set by ALTER FOREIGN TABLE (objtype OBJECT_FOREIGN_TABLE), which
+	// accepts foreign tables only.
+	Foreign bool `dump:"omitempty"`
 	// SetSchema holds the target schema name for ALTER TABLE/VIEW/MATERIALIZED VIEW
 	// ... SET SCHEMA <newschema>. Empty means no SET SCHEMA action. M0097-0025.
 	SetSchema string
@@ -4004,6 +4084,7 @@ type CreateFunctionStmt struct {
 	ReturnsTable    bool   // RETURNS TABLE (...) — table columns stored as trailing OUT args
 	Language        string // lower-cased, e.g. "plpgsql"
 	Body            string // raw source between the dollar-quote delimiters
+	LinkSymbol      string // the second string of AS 'obj_file', 'link_symbol'
 	Strict          bool   // STRICT / RETURNS NULL ON NULL INPUT M0097-0035
 	Volatile        string // "v"=volatile (default), "s"=stable, "i"=immutable
 	SecurityDefiner bool   // SECURITY DEFINER
@@ -4292,6 +4373,29 @@ type CreateDomainStmt struct {
 	// former single CheckExpr/CheckName/CheckInValues fields. DU-002 slice 385
 	// (multi-CHECK; single-CHECK was slices 96/97).
 	Checks []DomainCheckClause
+
+	// NotNullName is the explicit `CONSTRAINT name NOT NULL` name ("" for a
+	// bare NOT NULL: the executor generates `<domain>_not_null`). M0110-0001e.
+	NotNullName string
+	// NullClauseError is DefineDomain's conflicting / redundant NULL-ness
+	// clause error, raised by the executor (nil when the clauses agree).
+	NullClauseError *DomainNullError
+	// Collation is the COLLATE clause (nil when absent: the domain takes the
+	// base type's collation). M0110-0001e1.
+	Collation *ObjectName
+
+	typePos int // byte offset of the base type name (DefineDomain's errposition)
+}
+
+// TypePos is the base type name's byte offset. M0110-0001e1.
+func (s *CreateDomainStmt) TypePos() int { return s.typePos }
+
+// DomainNullError is a CREATE DOMAIN NULL / NOT NULL clause conflict:
+// SQLSTATE, message and the offending clause's byte offset. M0110-0001e.
+type DomainNullError struct {
+	Code    string
+	Message string
+	Pos     int
 }
 
 func (s *CreateDomainStmt) Pos() int  { return s.pos }

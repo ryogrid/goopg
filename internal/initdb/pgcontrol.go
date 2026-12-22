@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
@@ -87,7 +88,7 @@ var crcCastagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 func writePgControl(dataDir string, systemID uint64, cfg *misc.Registry, dataChecksums bool) error {
 	buf := buildPgControl(systemID, time.Now(), cfg, dataChecksums)
 	path := filepath.Join(dataDir, pgControlFile)
-	if err := os.WriteFile(path, buf, 0o600); err != nil {
+	if err := os.WriteFile(path, buf, fileperm.File()); err != nil {
 		return fmt.Errorf("goopg: write pg_control: %w", err)
 	}
 	return nil

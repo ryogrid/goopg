@@ -217,6 +217,14 @@ func TestPlanCopyIncorrectOptions(t *testing.T) {
 		// Incompatible combinations.
 		{"COPY pgbench_accounts FROM STDIN (format BINARY, delimiter ',')", "cannot specify DELIMITER in BINARY mode"},
 		{"COPY pgbench_accounts FROM STDIN (format BINARY, null 'x')", "cannot specify NULL in BINARY mode"},
+		// DEFAULT 'string' (PG 16+, copy.c ProcessCopyOptions; copy2.sql). M0095-0004c2.
+		{"COPY pgbench_accounts FROM STDIN (default 'x', default 'y')", "conflicting or redundant options"},
+		{"COPY pgbench_accounts FROM STDIN (format BINARY, default 'x')", "cannot specify DEFAULT in BINARY mode"},
+		{"COPY pgbench_accounts TO STDOUT (default '\\D')", "COPY DEFAULT cannot be used with COPY TO"},
+		{"COPY pgbench_accounts FROM STDIN (delimiter ',', default ',')", "COPY delimiter character must not appear in the DEFAULT specification"},
+		{"COPY pgbench_accounts FROM STDIN (format csv, default '\"')", "CSV quote character must not appear in the DEFAULT specification"},
+		{"COPY pgbench_accounts FROM STDIN (default '\\N')", "NULL specification and DEFAULT specification cannot be the same"},
+		{"COPY pgbench_accounts FROM STDIN (format csv, null 'x', default 'x')", "NULL specification and DEFAULT specification cannot be the same"},
 		{"COPY pgbench_accounts FROM STDIN (format BINARY, on_error ignore)", "only ON_ERROR STOP is allowed in BINARY mode"},
 		{"COPY pgbench_accounts FROM STDIN (on_error unsupported)", "COPY ON_ERROR \"unsupported\" not recognized"},
 		{"COPY pgbench_accounts FROM STDIN (format TEXT, force_quote(aid))", "COPY FORCE_QUOTE requires CSV mode"},

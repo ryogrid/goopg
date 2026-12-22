@@ -103,6 +103,11 @@ var catalogIndexDefs = map[uint32][]catIdxDef{
 	1259: {
 		{3455, []catIdxKey{{8, catKeyOid}, {7, catKeyOid}}},
 	},
+	// pg_policy (3256): oid 0, polname 1, polrelid 2. M0149-0122.
+	3256: {
+		{3257, []catIdxKey{{0, catKeyOid}}},                  // pg_policy_oid_index
+		{3258, []catIdxKey{{2, catKeyOid}, {1, catKeyName}}}, // pg_policy_polrelid_polname_index
+	},
 	// pg_am (2601): oid 0, amname 1.
 	2601: {
 		{2652, []catIdxKey{{0, catKeyOid}}},  // pg_am_oid_index

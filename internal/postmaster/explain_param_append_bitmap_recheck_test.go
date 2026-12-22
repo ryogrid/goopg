@@ -3,6 +3,7 @@ package postmaster
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestExplainParamAppendBitmapRecheck pins M0146-0187 against PG 18.3.
@@ -18,6 +19,7 @@ func TestExplainParamAppendBitmapRecheck(t *testing.T) {
 	defer stop()
 	conn := dialAndComplete(t, addr)
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Minute)) // the data takes 1 s to load on an idle host; the default is 2 s
 
 	for _, q := range []string{
 		"CREATE TABLE pa_o (k int, tag int)",

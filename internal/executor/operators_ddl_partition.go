@@ -372,11 +372,11 @@ func (o *ddlOp) validatePartitionChildBounds(s *parser.CreateTableStmt, parent *
 
 	// Temp/permanent mixing.
 	if parent.Temp && !s.Temporary {
-		return &ExecError{Code: "0A000", Pos: pos,
+		return &ExecError{Code: "42809",
 			Message: fmt.Sprintf("cannot create a permanent relation as partition of temporary relation %q", poc.Parent.String())}
 	}
 	if !parent.Temp && s.Temporary {
-		return &ExecError{Code: "0A000", Pos: pos,
+		return &ExecError{Code: "42809",
 			Message: fmt.Sprintf("cannot create a temporary relation as partition of permanent relation %q", poc.Parent.String())}
 	}
 
@@ -703,7 +703,7 @@ func validateRangeOverlap(childName string, fromExprs, toExprs []parser.Expr, pa
 	if !ok {
 		return nil
 	}
-	children := im.PartitionChildren(parent.OID)
+	children := im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid))
 	for _, child := range children {
 		for _, pb := range child.PartitionBounds {
 			if pb.IsDefault || pb.IsHash || len(pb.FromValues) == 0 {
@@ -758,7 +758,7 @@ func validateListOverlap(childName string, inValues []parser.Expr, parent *catal
 	if !ok {
 		return nil
 	}
-	children := im.PartitionChildren(parent.OID)
+	children := im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid))
 	for _, child := range children {
 		for _, pb := range child.PartitionBounds {
 			if pb.IsDefault || pb.IsHash {
@@ -785,7 +785,7 @@ func validateHashBounds(childName string, modulus, remainder int64, parent *cata
 	if !ok {
 		return nil
 	}
-	children := im.PartitionChildren(parent.OID)
+	children := im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid))
 
 	// Pass 1: modulus compatibility — iterate ALL children, tracking the last failure
 	// so DETAIL matches the last incompatible partition (PostgreSQL semantics).
@@ -878,7 +878,7 @@ func validateDefaultPartitionConflict(childName string, parent *catalog.Table, p
 	if !ok {
 		return nil
 	}
-	children := im.PartitionChildren(parent.OID)
+	children := im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid))
 	for _, child := range children {
 		for _, pb := range child.PartitionBounds {
 			if pb.IsDefault {
@@ -1044,7 +1044,7 @@ func checkDefaultPartitionDataConflict(childName string, parent *catalog.Table, 
 	if !ok {
 		return nil
 	}
-	children := im.PartitionChildren(parent.OID)
+	children := im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid))
 	var defPart *catalog.Table
 	for _, child := range children {
 		for _, pb := range child.PartitionBounds {
@@ -1077,7 +1077,7 @@ func checkDefaultPartitionDataConflict(childName string, parent *catalog.Table, 
 	leafDef := defPart
 	for {
 		next := (*catalog.Table)(nil)
-		for _, sub := range im.PartitionChildren(leafDef.OID) {
+		for _, sub := range im.PartitionChildren(leafDef.OID, catalog.NamespaceDBOid(leafDef.DBOid)) {
 			for _, pb := range sub.PartitionBounds {
 				if pb.IsDefault {
 					next = sub
@@ -1139,7 +1139,7 @@ func checkDefaultPartitionDataConflict(childName string, parent *catalog.Table, 
 	if err != nil {
 		return nil
 	}
-	op, err := Build(plan)
+	op, err := buildStatementScoped(plan)
 	if err != nil {
 		return nil
 	}

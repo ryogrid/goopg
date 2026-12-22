@@ -5,16 +5,16 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// TestCommitCopyTxRespectsAsyncCommit pins the M0117-0007 Part B follow-up:
-// COPY's own commit sites (dispatchCopyViaExecutor's CopyTo/CopyFrom-file
-// branches, handleCopyInFrame's CopyDone/binary-trailer branches) must honor
+// TestOwnXactRespectsAsyncCommit pins the M0117-0007 Part B follow-up: the
+// commit of a transaction the server opened (COPY's included) must honor
 // the session-effective synchronous_commit GUC the same way every other live
 // commit call site does via executor.Context.CommitTransaction, instead of
 // always committing synchronously.
-func TestCommitCopyTxRespectsAsyncCommit(t *testing.T) {
+func TestOwnXactRespectsAsyncCommit(t *testing.T) {
 	mgr := transam.NewManager()
 	var got []bool
 	mgr.SetXactMarkerLogger(func(_ storage.TransactionID, _ transam.XactMarker, waitLocalFlush bool) error {
@@ -35,14 +35,20 @@ func TestCommitCopyTxRespectsAsyncCommit(t *testing.T) {
 		return tx
 	}
 
+	commitOwn := func(tx transam.Transaction, async bool) error {
+		ectx := executor.NewContext()
+		ectx.TxnMgr, ectx.AsyncCommit = mgr, async
+		return (&ownXact{s: &Server{}, tx: tx, open: true, ectx: ectx}).commit()
+	}
+
 	tx1 := beginAndAssign()
-	if err := commitCopyTx(mgr, tx1, false); err != nil {
-		t.Fatalf("commitCopyTx (sync): %v", err)
+	if err := commitOwn(tx1, false); err != nil {
+		t.Fatalf("commit (sync): %v", err)
 	}
 
 	tx2 := beginAndAssign()
-	if err := commitCopyTx(mgr, tx2, true); err != nil {
-		t.Fatalf("commitCopyTx (async): %v", err)
+	if err := commitOwn(tx2, true); err != nil {
+		t.Fatalf("commit (async): %v", err)
 	}
 
 	want := []bool{true, false}

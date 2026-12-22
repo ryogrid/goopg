@@ -3,6 +3,7 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -71,6 +72,12 @@ type Publication struct {
 	// TABLE ... SET SCHEMA leaves (GetSchemaPublicationRelations). The
 	// slice is replaced, never mutated, so shallow copies may share it.
 	Schemas []string
+	// TableRowOIDs and SchemaRowOIDs are the pg_publication_rel and
+	// pg_publication_namespace row OIDs of the members, by table and schema
+	// name; pg_dump tells the rows apart by them. The maps are replaced,
+	// never mutated. M0149-0115.
+	TableRowOIDs  map[string]uint32
+	SchemaRowOIDs map[string]uint32
 	// DBOid is the real physical database oid this publication was CREATE
 	// PUBLICATION'd under (mirrors Subscription.DBOid + UserTSConfig.DBOid).
 	// Two distinct databases may each create a same-named publication without
@@ -204,9 +211,16 @@ var (
 // PubSub is the in-memory registry for publications and
 // subscriptions. Single-process; mutations and reads are
 // serialised by an internal RWMutex. Construct one per goopg
-// runtime via NewPubSub.
+// runtime via NewPubSub. A handle from WithUndo records how to reverse its
+// changes, as InMemory.WithUndo.
 type PubSub struct {
-	mu            sync.RWMutex
+	*pubSubState
+	mu catalogLock
+}
+
+// pubSubState is the registry every handle shares.
+type pubSubState struct {
+	rw            sync.RWMutex // taken through PubSub.mu
 	publications  map[string]*Publication
 	subscriptions map[string]*Subscription
 
@@ -240,12 +254,32 @@ type PubSub struct {
 
 // NewPubSub constructs an empty registry.
 func NewPubSub() *PubSub {
-	return &PubSub{
+	st := &pubSubState{
 		publications:  map[string]*Publication{},
 		subscriptions: map[string]*Subscription{},
 		subRels:       map[uint32]map[uint32]*SubscriptionRel{},
 		nextOID:       FirstUserOID,
 	}
+	return &PubSub{pubSubState: st, mu: catalogLock{rw: &st.rw}}
+}
+
+// WithUndo returns a handle on the same registry whose changes are handed to
+// record as undo functions.
+func (p *PubSub) WithUndo(record func(undo func())) *PubSub {
+	v := &PubSub{pubSubState: p.pubSubState}
+	v.mu = catalogLock{
+		rw: &p.rw,
+		captures: func() []undoCapture {
+			return []undoCapture{captureObjects(&v.publications), captureObjects(&v.subscriptions), captureValues(&v.subRels)}
+		},
+		record: func(undo func()) {
+			record(func() {
+				undo()
+				v.pubGen.Add(1)
+			})
+		},
+	}
+	return v
 }
 
 // pubMapKey returns the compound map key for a (dbOid, name) pair.
@@ -565,6 +599,31 @@ func (p *PubSub) SetPublicationRowFilters(name string, filters map[string]string
 	return nil
 }
 
+// AddPublicationMemberRowOIDs records the catalog row OIDs of members that
+// were just added: the tables' pg_publication_rel rows and the schemas'
+// pg_publication_namespace rows. M0149-0115.
+func (p *PubSub) AddPublicationMemberRowOIDs(name string, tables, schemas map[string]uint32, dbOid ...uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pub, ok := p.publications[pubMapKey(resolveDBOid(dbOid), name)]
+	if !ok {
+		return
+	}
+	merge := func(old, added map[string]uint32) map[string]uint32 {
+		if len(added) == 0 {
+			return old
+		}
+		next := maps.Clone(old)
+		if next == nil {
+			next = map[string]uint32{}
+		}
+		maps.Copy(next, added)
+		return next
+	}
+	pub.TableRowOIDs = merge(pub.TableRowOIDs, tables)
+	pub.SchemaRowOIDs = merge(pub.SchemaRowOIDs, schemas)
+}
+
 // SetPublicationOptions replaces a publication's publish actions (ALTER
 // PUBLICATION ... SET ( ... )). AllTables is not changed. It returns the
 // updated publication.
@@ -667,6 +726,17 @@ func (p *PubSub) Publications() []*Publication {
 // superuser. slotName is stored as given — "" is slot_name = NONE; see
 // CreateSubscriptionAsOwner. Callers that know the connection's
 // currently-effective role should use CreateSubscriptionAsOwner instead.
+// DatabaseOID is pg_subscription.subdbid: the pg_database.oid of the database
+// the subscription was created in (CreateSubscription's MyDatabaseId). The
+// postgres database's namespace oid (DefaultDBOid) is its pg_database oid,
+// and a subscription with no recorded database belongs to postgres.
+func (s *Subscription) DatabaseOID() uint32 {
+	if s.DBOid == 0 {
+		return PostgresDBOid
+	}
+	return s.DBOid
+}
+
 func (p *PubSub) CreateSubscription(name, conninfo string, publications []string, slotName string, enabled bool) (*Subscription, error) {
 	return p.CreateSubscriptionAsOwner(name, conninfo, publications, slotName, enabled, 10)
 }
@@ -960,24 +1030,19 @@ func (p *PubSub) SetSubscriptionPublications(name string, publications []string,
 // re-CREATE under the same name doesn't inherit stale state.
 // dbOid is variadic (mirrors LookupPublication); omitted defaults to
 // DefaultDBOid. M0119-0004 (DU-002 per-DB subscription scoping).
+// The caller removes the pg_subscription and pg_subscription_rel rows in its
+// own transaction, so a DROP that fails or is rolled back keeps them; the
+// subscription-rel hook, which writes in a transaction of its own, is not
+// called. M0149-0117.
 func (p *PubSub) DropSubscription(name string, dbOid ...uint32) error {
-	var fire func()
-	defer func() {
-		if fire != nil {
-			fire()
-		}
-	}()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	oid := resolveDBOid(dbOid)
-	key := subMapKey(oid, name)
-	if _, ok := p.subscriptions[key]; !ok {
+	key := subMapKey(resolveDBOid(dbOid), name)
+	sub, ok := p.subscriptions[key]
+	if !ok {
 		return ErrSubscriptionNotFound
 	}
-	if sub := p.subscriptions[key]; sub != nil {
-		if _, had := p.subRels[sub.OID]; had {
-			fire = p.subRelFire(*sub, SubscriptionRel{SubID: sub.OID}, true)
-		}
+	if sub != nil {
 		delete(p.subRels, sub.OID)
 	}
 	delete(p.subscriptions, key)

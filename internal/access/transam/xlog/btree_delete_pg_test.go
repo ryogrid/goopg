@@ -232,6 +232,37 @@ func TestApplyRecordReplaysPGBtreeDeleteCollapsesPostingToPlainTuple(t *testing.
 	} else if ptr := nbtree.PGIndexTupleTID(next); ptr != tid(9, 10) {
 		t.Errorf("neighbour t_tid = %v, want %v", ptr, tid(9, 10))
 	}
+	// btree_xlog_updates overwrites through PageIndexTupleOverwrite, which
+	// keeps the data area compact: pd_upper sits exactly at special minus the
+	// MAXALIGNed items. An in-place shrink that left the freed bytes as a
+	// hole filled a standby's page where the primary's had room
+	// (M0149-0029h).
+	assertBtreePageCompact(t, leaf)
+}
+
+// assertBtreePageCompact checks pd_upper == pd_special - sum(MAXALIGN(len))
+// over the page's items with storage.
+func assertBtreePageCompact(t *testing.T, page storage.Page) {
+	t.Helper()
+	h, err := storage.Header(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := storage.PageLinePointerCount(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	used := 0
+	for off := 1; off <= n; off++ {
+		id, err := storage.PageGetItemID(page, uint16(off))
+		if err != nil {
+			t.Fatal(err)
+		}
+		used += (int(id.Length) + 7) &^ 7
+	}
+	if want := int(h.Special()) - used; int(h.Upper()) != want {
+		t.Errorf("pd_upper = %d, want %d: the data area holds a hole of %d bytes", h.Upper(), want, want-int(h.Upper()))
+	}
 }
 
 // TestApplyRecordReplaysPGBtreeVacuumWithPostingUpdates is the sibling-path

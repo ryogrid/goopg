@@ -367,7 +367,7 @@ func deriveJoinKeepsAt(p *Path, out map[string]bool, anc map[string]bool, poison
 		for _, c := range p.Children {
 			deriveJoinKeepsAt(c, out, anc, poisoned)
 		}
-	case PathSeqScan, PathIndexScan:
+	case PathSeqScan, PathIndexScan, PathForeign:
 		// Leaves: nothing to stamp, nothing to descend into.
 	default:
 		return
@@ -459,7 +459,7 @@ func joinSubtreeNarrowable(p *Path) bool {
 		return false
 	}
 	switch p.Kind {
-	case PathSeqScan, PathIndexScan, PathPrebuilt:
+	case PathSeqScan, PathIndexScan, PathForeign, PathPrebuilt:
 		return true
 	case PathHashJoin:
 		if len(p.Children) != 2 {

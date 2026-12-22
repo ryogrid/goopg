@@ -17,6 +17,7 @@ package executor
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"sort"
 	"strings"
@@ -41,6 +42,22 @@ func (o *reindexOp) Schema() optimizer.Schema { return nil }
 
 func (o *reindexOp) Open(ctx *Context) error {
 	o.ctx = ctx
+	// ExecReindex: REINDEX CONCURRENTLY and the multi-table forms (DATABASE,
+	// SCHEMA, SYSTEM) run their own transactions, so PreventInTransactionBlock.
+	// M0095-0004i5a.
+	stmtType := ""
+	switch strings.ToUpper(o.stmt.ObjectType) {
+	case "DATABASE", "SCHEMA", "SYSTEM":
+		stmtType = "REINDEX " + strings.ToUpper(o.stmt.ObjectType)
+	}
+	if o.stmt.Concurrently {
+		stmtType = "REINDEX CONCURRENTLY"
+	}
+	if stmtType != "" {
+		if err := preventInTransactionBlock(ctx, stmtType); err != nil {
+			return err
+		}
+	}
 	// Allowed in a read-only transaction, refused during recovery
 	// (ClassifyUtilityCommandAsReadOnly). M0149-0009a.
 	return checkUtilityReadOnly(ctx, o.stmt, UtilityCommandTag(o.stmt))
@@ -54,7 +71,22 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 	}
 	o.done = true
 
-	if o.stmt.Name == "" || o.ctx == nil || o.ctx.Catalog == nil {
+	if o.ctx == nil || o.ctx.Catalog == nil {
+		return nil, EOF
+	}
+	// ExecReindex resolves the TABLESPACE option before any object: an
+	// unknown name is 42704, and the database's own default tablespace means
+	// no move (tablespaceOid = InvalidOid). M0095-0004n4.
+	moveTo, err := o.reindexTablespace()
+	if err != nil {
+		return nil, err
+	}
+	// REINDEX DATABASE (its name is optional since PG 15) rebuilds the
+	// indexes of every user table of the current database. M0095-0004n2b.
+	if strings.EqualFold(o.stmt.ObjectType, "DATABASE") {
+		return nil, o.reindexDatabase()
+	}
+	if o.stmt.Name == "" {
 		return nil, EOF
 	}
 
@@ -83,6 +115,24 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
 			}
 		}
+		// A TOAST relation is a system relation and cannot be moved to
+		// another tablespace (reindex_index, ReindexRelationConcurrently;
+		// even with allow_system_table_mods). The plain forms name the TOAST
+		// index, the CONCURRENTLY forms its TOAST table. M0095-0004n4.
+		if moveTo != 0 {
+			if parent, pok := im.ToastParentTable(toastOID); pok {
+				relOID := parent.ToastIndexOID()
+				if o.stmt.Concurrently {
+					relOID = parent.ToastOID()
+				}
+				relName, _ := im.ToastRelName(relOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+				if dot := indexOfDot(relName); dot >= 0 {
+					relName = relName[dot+1:]
+				}
+				return nil, &ExecError{Code: "0A000",
+					Message: fmt.Sprintf("cannot move system relation \"%s\"", relName)}
+			}
+		}
 		if o.stmt.Concurrently {
 			// Wait for lockers of the TOAST relation (parentOID + offset), not
 			// the parent table: REINDEX CONCURRENTLY on a toast relation/index
@@ -106,7 +156,18 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 				}
 			}
 		}
-		// Physical reindex of the synthetic TOAST object is a no-op in v0.
+		// REINDEX TABLE of a TOAST relation rebuilds its index, as does
+		// REINDEX INDEX of that index: the index gets a new relfilenode
+		// (reindex_index → RelationSetNewRelfilenumber), and under
+		// CONCURRENTLY is replaced by a new index with a new OID too.
+		// M0095-0004n2c, M0095-0004n2d3.
+		if parent, pok := im.ToastParentTable(toastOID); pok {
+			if o.stmt.Concurrently {
+				o.replaceToastIndex(parent)
+			} else {
+				o.rotateToastIndexRelfilenode(parent)
+			}
+		}
 		return nil, EOF
 	}
 
@@ -153,6 +214,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 					Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
 				}
 			}
+		}
+		if err := checkMaintainsTable(tbl); err != nil {
+			return nil, err
 		}
 		// REINDEX TABLE CONCURRENTLY waits for every transaction that holds a
 		// lock on the table to finish before it can swap in the rebuilt
@@ -207,8 +271,17 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 				return nil, err
 			}
 		}
+	case "SYSTEM":
+		// ReindexMultipleTables REINDEX_OBJECT_SYSTEM: every system catalog of
+		// the current database. M0095-0004n2e2. CONCURRENTLY is refused first,
+		// as ReindexMultipleTables does (indexcmds.c). M0095-0004n3.
+		if o.stmt.Concurrently {
+			return nil, &ExecError{Code: "0A000", Message: "cannot reindex system catalogs concurrently"}
+		}
+		if err := o.reindexSystemCatalogs(); err != nil {
+			return nil, err
+		}
 	}
-	// Physical reindex is a no-op in v0.
 	return nil, EOF
 }
 
@@ -261,11 +334,54 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 		return err
 	}
 	defer release()
+	// reindex_index → RelationSetNewRelfilenumber: the index is built into a
+	// new file under a fresh relfilenode (GetNewRelFileNumber draws from the
+	// OID counter); the new file goes if the transaction aborts, the old one
+	// once it commits, and pg_class.relfilenode names the new one.
+	// M0095-0004n2b.
+	newRel := idxRel
+	newRel.RelOid = o.ctx.Catalog.AllocOID()
+	scheduled := createdRelationStorage(o.ctx, newRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	if err := dop.bulkBuildBTreeFull(idx, idxRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
+	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
+		if !scheduled {
+			_ = removeRelationStorage(o.ctx.Pool, o.ctx.FSM, o.ctx.VM, newRel, false)
+		}
+		return err
+	}
+	if err := o.setIndexRelfilenode(idx, idxRel, newRel, scheduled); err != nil {
 		return err
 	}
 	return o.markRebuiltIndexValid(idx)
+}
+
+// setIndexRelfilenode points idx at the file newRel REINDEX just built and
+// retires its old file oldRel at commit (RelationDropStorage), recording
+// pg_class.relfilenode. A ROLLBACK puts the old file back in place: the
+// session's undo restores the field, and the pending deletes remove the new
+// file instead of the old one. M0095-0004n2b.
+func (o *reindexOp) setIndexRelfilenode(idx *catalog.Index, oldRel, newRel storage.RelFileNode, newScheduled bool) error {
+	prev := idx.RelFileNodeOID
+	idx.RelFileNodeOID = newRel.RelOid
+	if idx.RelFileNodeOID == idx.OID {
+		idx.RelFileNodeOID = 0
+	}
+	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+		pool, fsm, vm := o.ctx.Pool, o.ctx.FSM, o.ctx.VM
+		sess.RecordSavepointUndo(func() {
+			idx.RelFileNodeOID = prev
+			if !newScheduled {
+				_ = removeRelationStorage(pool, fsm, vm, newRel, false)
+			}
+		})
+	}
+	if err := dropRelationStorage(o.ctx, oldRel, false); err != nil {
+		return err
+	}
+	if catalogHeapSyncAvailable(o.ctx) {
+		return resyncIndexClassHeapRow(o.ctx, idx)
+	}
+	return nil
 }
 
 // markRebuiltIndexValid is reindex_index's flag repair: an index rebuilt in
@@ -325,7 +441,28 @@ func (o *reindexOp) rebuildTableIndexes(tbl *catalog.Table, pos int) error {
 			return err
 		}
 	}
+	// reindex_relation's REINDEX_REL_PROCESS_TOAST: the TOAST table's index
+	// is rebuilt with the table's own. M0095-0004n2c.
+	o.rotateToastIndexRelfilenode(tbl)
 	return nil
+}
+
+// rotateToastIndexRelfilenode gives tbl's TOAST index a new relfilenode, as
+// reindex_index → RelationSetNewRelfilenumber does when REINDEX rebuilds it
+// (GetNewRelFileNumber draws from the OID counter). A ROLLBACK restores the
+// old one through the session's undo. goopg's TOAST index has no file of its
+// own (chunks are found by a TOAST-heap scan), so there is nothing to build
+// and only pg_class.relfilenode moves; the number is not persisted across a
+// restart (the synthetic TOAST rows have no pg_class heap row). M0095-0004n2c.
+func (o *reindexOp) rotateToastIndexRelfilenode(tbl *catalog.Table) {
+	if tbl == nil || !catalog.TableHasToastRelation(tbl) {
+		return
+	}
+	prev := tbl.ToastIndexFileNode
+	tbl.ToastIndexFileNode = o.ctx.Catalog.AllocOID()
+	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+		sess.RecordSavepointUndo(func() { tbl.ToastIndexFileNode = prev })
+	}
 }
 
 // rebuildIndexConcurrently is REINDEX INDEX CONCURRENTLY's physical rebuild:
@@ -339,13 +476,13 @@ func (o *reindexOp) rebuildTableIndexes(tbl *catalog.Table, pos int) error {
 // the shadow build's heap scan never observes an in-flight uncommitted
 // writer as live (isLiveForUniqueCheck, operators_storage.go), which used to
 // raise a spurious 23505 unique-violation when goopg built before waiting.
-// After the build, atomically swap the shadow file in under a brief ACCESS
-// EXCLUSIVE hold on the index (acquireReindexLocks — the same locking plain
-// REINDEX INDEX holds for its *entire* rebuild, here held only for the swap
-// itself, which is the whole point of CONCURRENTLY not blocking for the
-// build). idx's OID/RelFileNode never changes; only its on-disk bytes do, so
-// the swap needs no catalog mutation or WAL record — see
-// swapRelationPhysicalFile's doc comment (operators_ddl.go).
+// After the build, the copy becomes idx's relfilenode (adoptShadow) under a
+// brief ACCESS EXCLUSIVE hold on the index (acquireReindexLocks — the same
+// locking plain REINDEX INDEX holds for its *entire* rebuild, here held only
+// for the hand-over, which is the whole point of CONCURRENTLY not blocking
+// for the build). pg_class.relfilenode moves to the copy, the old file goes
+// at commit and the copy at abort (M0095-0004n2d1). idx keeps its OID; PG's
+// index_concurrently_swap gives the rebuilt index a new one (M0095-0004n2d2).
 //
 // Known remaining gap (unchanged by this slice, still deferred): PG closes
 // the window between "wait returns" and "build scan completes" with a
@@ -363,25 +500,110 @@ func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error 
 	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
 		return err
 	}
-	shadowRel, built, err := o.buildIndexShadow(idx, pos)
+	shadow, err := o.buildIndexShadow(idx, pos)
 	if err != nil {
 		return o.leaveFailedConcurrentCopy(idx, pos, err)
 	}
-	if !built {
+	if !shadow.built {
 		return nil
 	}
 	idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	release, err := o.acquireReindexLocks(idxRel, tblRel)
 	if err != nil {
-		o.removeShadowFile(shadowRel)
+		o.discardShadow(shadow)
 		return err
 	}
 	defer release()
-	dop := &ddlOp{ctx: o.ctx}
-	if err := dop.swapRelationPhysicalFile(idxRel, shadowRel); err != nil {
-		return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
+	return o.adoptShadow(idx, idxRel, shadow)
+}
+
+// adoptShadow makes the copy REINDEX CONCURRENTLY built the index, as PG's
+// ReindexRelationConcurrently does: index_concurrently_create_copy makes a
+// new index whose OID is also its relfilenode, index_concurrently_build
+// fills it, and index_concurrently_swap gives it the old index's name,
+// constraint and comments before the old index is dropped. Here the copy's
+// file number becomes idx's OID and relfilenode (ReassignIndexOID moves the
+// OID-keyed stores), the old index's catalog rows are deleted and the new
+// ones written, the old file goes at commit and an abort removes the copy
+// instead. 090_reindexdb test 30: "OID has changed|relfilenode has changed".
+// M0095-0004n2d1 (relfilenode), M0095-0004n2d2 (OID).
+func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, shadow indexShadow) error {
+	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		if err := o.setIndexRelfilenode(idx, idxRel, shadow.rel, shadow.scheduled); err != nil {
+			return err
+		}
+		return o.markRebuiltIndexValid(idx)
+	}
+	oldOID := idx.OID
+	if catalogHeapSyncAvailable(o.ctx) {
+		if err := o.ctx.MaterializeWriterXID(); err != nil {
+			return err
+		}
+		xmax := o.ctx.Tx.XID
+		for _, dbOid := range tableCatalogDBOids(o.ctx) {
+			deleteCatalogRowsForOID(o.ctx, dbOid, oldOID, xmax)
+			stampIndexRowsForIndexOID(o.ctx, dbOid, oldOID, xmax)
+			stampConstraintRowsForOID(o.ctx, dbOid, oldOID, xmax)
+		}
+	}
+	prevFile := idx.RelFileNodeOID
+	undoOID := im.ReassignIndexOID(idx, shadow.rel.RelOid)
+	idx.RelFileNodeOID = 0
+	delete(o.ctx.pgKeyDescCache, oldOID)
+	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+		pool, fsm, vm, rel, scheduled := o.ctx.Pool, o.ctx.FSM, o.ctx.VM, shadow.rel, shadow.scheduled
+		sess.RecordSavepointUndo(func() {
+			undoOID()
+			idx.RelFileNodeOID = prevFile
+			if !scheduled {
+				_ = removeRelationStorage(pool, fsm, vm, rel, false)
+			}
+		})
+	}
+	if err := dropRelationStorage(o.ctx, idxRel, false); err != nil {
+		return err
+	}
+	if catalogHeapSyncAvailable(o.ctx) {
+		if err := syncIndexToCatalogHeap(o.ctx, idx); err != nil {
+			return err
+		}
+	}
+	if o.ctx.TxnMgr != nil {
+		o.ctx.TxnMgr.SetRelcacheInvalPending()
 	}
 	return o.markRebuiltIndexValid(idx)
+}
+
+// stampIndexRowsForIndexOID deletes the pg_index heap row of index oid in
+// dbOid's catalog heap (DROP INDEX leaves it to the pg_class row; the OID
+// swap of adoptShadow cannot, since the new row is written right after).
+func stampIndexRowsForIndexOID(ctx *Context, dbOid, oid uint32, xmax storage.TransactionID) {
+	rel := storage.RelFileNode{DBOid: dbOid, RelOid: catalog.IndexRelationId, Fork: storage.MainFork}
+	stampCatalogRows(ctx, rel, xmax, func(data []byte) bool {
+		row, err := catalog.DecodePGIndexPhysicalRow(data, nil)
+		return err == nil && row.IndexRelid == oid
+	})
+}
+
+// stampConstraintRowsForOID deletes the pg_constraint heap row whose oid is
+// oid: goopg gives a UNIQUE / EXCLUDE constraint its index's OID, so a new
+// index OID means a new constraint row (written by the table resync).
+func stampConstraintRowsForOID(ctx *Context, dbOid, oid uint32, xmax storage.TransactionID) {
+	rel := storage.RelFileNode{DBOid: dbOid, RelOid: pgConstraintRelOID, Fork: storage.MainFork}
+	stampCatalogRowsTuple(ctx, rel, xmax, func(ht storage.HeapTuple) bool {
+		return len(ht.Data) >= 4 && binary.LittleEndian.Uint32(ht.Data[:4]) == oid
+	})
+}
+
+// discardShadow removes a shadow build that will not be adopted (a sibling's
+// build failed, or the swap lock wait errored). A shadow whose removal is
+// already scheduled for abort is removed now all the same: the statement is
+// failing, and nothing names the file.
+func (o *reindexOp) discardShadow(shadow indexShadow) {
+	if shadow.built {
+		o.removeShadowFile(shadow.rel)
+	}
 }
 
 // rebuildTableIndexesConcurrently is REINDEX TABLE/SCHEMA CONCURRENTLY's
@@ -412,22 +634,21 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
 		return err
 	}
-	shadows := make(map[uint32]storage.RelFileNode, len(idxs))
+	shadows := make(map[uint32]indexShadow, len(idxs))
 	for _, idx := range idxs {
-		shadowRel, built, err := o.buildIndexShadow(idx, pos)
+		shadow, err := o.buildIndexShadow(idx, pos)
 		if err != nil {
-			for _, sr := range shadows {
-				o.removeShadowFile(sr)
+			for _, sh := range shadows {
+				o.discardShadow(sh)
 			}
 			return o.leaveFailedConcurrentCopy(idx, pos, err)
 		}
-		if built {
-			shadows[idx.OID] = shadowRel
+		if shadow.built {
+			shadows[idx.OID] = shadow
 		}
 	}
-	dop := &ddlOp{ctx: o.ctx}
 	for _, idx := range idxs {
-		shadowRel, ok := shadows[idx.OID]
+		shadow, ok := shadows[idx.OID]
 		if !ok {
 			continue
 		}
@@ -436,16 +657,37 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 		if err != nil {
 			return err
 		}
-		swapErr := dop.swapRelationPhysicalFile(idxRel, shadowRel)
+		adoptErr := o.adoptShadow(idx, idxRel, shadow)
 		release()
-		if swapErr != nil {
-			return &ExecError{Code: "XX000", Pos: pos, Message: swapErr.Error()}
-		}
-		if err := o.markRebuiltIndexValid(idx); err != nil {
-			return err
+		if adoptErr != nil {
+			return adoptErr
 		}
 	}
+	// ReindexRelationConcurrently rebuilds the TOAST table's index with the
+	// table's own (it adds the toast relation's indexes to the list).
+	// M0095-0004n2d1, M0095-0004n2d3.
+	if !tbl.Temp {
+		o.replaceToastIndex(tbl)
+	}
 	return nil
+}
+
+// replaceToastIndex is REINDEX CONCURRENTLY of tbl's TOAST index: PG builds a
+// new index (index_concurrently_create_copy: a new OID, which is also its
+// relfilenode) and swaps it in under the old name, so pg_toast_<oid>_index
+// gets a new OID and relfilenode. goopg's TOAST index has no file, so only
+// the catalog identity moves; a ROLLBACK restores it through the session's
+// undo. Not persisted across a restart, like rotateToastIndexRelfilenode.
+// M0095-0004n2d3.
+func (o *reindexOp) replaceToastIndex(tbl *catalog.Table) {
+	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	if !ok || tbl == nil || !catalog.TableHasToastRelation(tbl) {
+		return
+	}
+	undo := im.ReassignToastIndexOID(tbl, o.ctx.Catalog.AllocOID())
+	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+		sess.RecordSavepointUndo(undo)
+	}
 }
 
 // buildIndexShadow physically builds idx's would-be-rebuilt btree contents
@@ -457,11 +699,11 @@ func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int)
 // throughout. Returns built=false for non-btree access methods (gist/spgist/
 // gin/brin are catalog-only in goopg — nothing to rebuild), matching
 // rebuildIndex's existing no-op for those. The returned file is fully built
-// and durably flushed before return; swapRelationPhysicalFile's atomic
-// rename is the only remaining step.
-func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (storage.RelFileNode, bool, error) {
+// and durably flushed before return, and its removal at abort is scheduled
+// (createdRelationStorage); adoptShadow makes it the index's relfilenode.
+func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (indexShadow, error) {
 	if idx == nil || idx.Method != "btree" || idx.Table == nil {
-		return storage.RelFileNode{}, false, nil
+		return indexShadow{}, nil
 	}
 	tbl := idx.Table
 	cols := make([]*catalog.Column, len(idx.Columns))
@@ -475,7 +717,7 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (storage.RelFi
 		}
 		col, ok := o.ctx.Catalog.LookupColumn(tbl, name)
 		if !ok {
-			return storage.RelFileNode{}, false, &ExecError{Code: "42703", Pos: pos, Message: fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name)}
+			return indexShadow{}, &ExecError{Code: "42703", Pos: pos, Message: fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name)}
 		}
 		cols[i] = col
 	}
@@ -485,19 +727,30 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (storage.RelFi
 	}
 	shadowRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	shadowRel.RelOid = o.ctx.Catalog.AllocOID()
+	// RelationCreateStorage's pending delete: an abort removes the copy.
+	scheduled := createdRelationStorage(o.ctx, shadowRel, false)
 	dop := &ddlOp{ctx: o.ctx}
 	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
 	if buildErr != nil {
 		o.removeShadowFile(shadowRel)
-		return storage.RelFileNode{}, false, buildErr
+		return indexShadow{}, buildErr
 	}
 	if o.ctx.Pool != nil {
 		if err := o.ctx.Pool.FlushRel(shadowRel); err != nil {
 			o.removeShadowFile(shadowRel)
-			return storage.RelFileNode{}, false, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
+			return indexShadow{}, &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
 		}
 	}
-	return shadowRel, true, nil
+	return indexShadow{rel: shadowRel, built: true, scheduled: scheduled}, nil
+}
+
+// indexShadow is one REINDEX CONCURRENTLY copy: the file it was built into,
+// whether one was built at all (non-btree indexes have no file), and whether
+// its removal at abort is scheduled (createdRelationStorage).
+type indexShadow struct {
+	rel       storage.RelFileNode
+	built     bool
+	scheduled bool
 }
 
 // removeShadowFile best-effort removes a shadow file built by
@@ -702,4 +955,70 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 		return buildErr
 	}
 	return err
+}
+
+// reindexDatabase is ReindexMultipleTables for REINDEX DATABASE: every
+// table and materialized view of the current database, in OID order, each
+// reindexed as REINDEX TABLE would (its TOAST relation's index included in
+// PG). Since PG 16 the system catalogs are left out (REINDEX SYSTEM covers
+// them), as are other sessions' temporary tables (RELATION_IS_OTHER_TEMP);
+// a relation dropped meanwhile is skipped. M0095-0004n2b.
+func (o *reindexOp) reindexDatabase() error {
+	if o.stmt.Name != "" && !strings.EqualFold(o.stmt.Name, o.ctx.CurrentDatabase) {
+		return &ExecError{Code: "0A000", Pos: o.stmt.Pos(), Message: "can only reindex the currently open database"}
+	}
+	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	nsOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	owner := sessionTempOwner(o.ctx)
+	type named struct {
+		name parser.ObjectName
+		oid  uint32
+	}
+	var rels []named
+	for _, tbl := range im.UserTableHandles(nsOid) {
+		if tbl == nil || tbl.Virtual || tbl.IsSequence || tbl.OID < catalog.FirstUserOID {
+			continue
+		}
+		if tbl.Temp && tbl.TempOwner != "" && tbl.TempOwner != owner {
+			continue
+		}
+		rels = append(rels, named{parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, tbl.OID})
+	}
+	sort.Slice(rels, func(i, j int) bool { return rels[i].oid < rels[j].oid })
+	for _, r := range rels {
+		tbl, ok := o.ctx.Catalog.LookupTable(r.name, nsOid)
+		if !ok || tbl.OID != r.oid {
+			continue
+		}
+		var err error
+		if o.stmt.Concurrently {
+			err = o.rebuildTableIndexesConcurrently(tbl, o.stmt.Pos())
+		} else {
+			err = o.rebuildTableIndexes(tbl, o.stmt.Pos())
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reindexTablespace resolves REINDEX's TABLESPACE option as ExecReindex does
+// (indexcmds.c): an unknown tablespace is 42704, and the database's own
+// default tablespace means no move (0). M0095-0004n4.
+func (o *reindexOp) reindexTablespace() (uint32, error) {
+	if o.stmt.Tablespace == "" {
+		return 0, nil
+	}
+	oid, found := o.ctx.Catalog.LookupTablespaceOID(o.stmt.Tablespace)
+	if !found {
+		return 0, &ExecError{Code: "42704", Message: fmt.Sprintf("tablespace %q does not exist", o.stmt.Tablespace)}
+	}
+	if oid == catalog.DefaultTablespaceOID {
+		return 0, nil
+	}
+	return oid, nil
 }

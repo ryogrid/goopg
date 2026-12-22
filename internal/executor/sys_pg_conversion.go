@@ -51,9 +51,9 @@ func buildPGConversionRow(uc *catalog.UserConversion) Row {
 	}
 }
 
-func pgConversionRel() storage.RelFileNode {
+func pgConversionRel(ctx *Context) storage.RelFileNode {
 	return storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
+		DBOid:  tableCatalogHeapDBOid(ctx),
 		RelOid: pgConversionRelOID,
 		Fork:   storage.MainFork,
 	}
@@ -110,9 +110,9 @@ func upsertConversionCatalogRow(ctx *Context, uc *catalog.UserConversion) error 
 	var err error
 	if old, ok := im.ConversionHeapTID(uc.OID); ok {
 		oldTID := storage.ItemPointer{Block: storage.BlockNumber(old.Block), Offset: old.Offset}
-		tid, err = updateHeapRowCanonicalPG(ctx, pgConversionRel(), PGConversionColumnsPG18(), oldTID, row)
+		tid, err = updateHeapRowCanonicalPG(ctx, pgConversionRel(ctx), PGConversionColumnsPG18(), oldTID, row)
 	} else {
-		tid, err = writeHeapRowCanonical(ctx, pgConversionRel(), PGConversionColumnsPG18(), row)
+		tid, err = writeHeapRowCanonical(ctx, pgConversionRel(ctx), PGConversionColumnsPG18(), row)
 	}
 	if err != nil {
 		return err
@@ -145,7 +145,7 @@ func deleteConversionCatalogRow(ctx *Context, convOID uint32) {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return
 	}
-	stampCatalogRows(ctx, pgConversionRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgConversionRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		if len(data) < 4 {
 			return false
 		}

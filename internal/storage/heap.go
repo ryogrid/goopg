@@ -128,6 +128,11 @@ func XIDPrecedes(a, b TransactionID) bool {
 const (
 	HeapXminCommitted uint16 = 0x0100 // xmin is a committed transaction (cached hint)
 	HeapXminInvalid   uint16 = 0x0200 // xmin is invalid / rolled-back (cached hint)
+	// HeapXminFrozen is HEAP_XMIN_FROZEN (htup_details.h): both xmin hint
+	// bits set means the tuple is frozen — visible to every snapshot whatever
+	// xmin says (PG 9.4+ freezes in place, keeping xmin). It is NOT "xmin
+	// invalid": HeapXminIsInvalid tests the INVALID bit alone. M0149-0029g.
+	HeapXminFrozen = HeapXminCommitted | HeapXminInvalid
 	HeapXmaxInvalid   uint16 = 0x0800
 	HeapXmaxCommitted uint16 = 0x0400
 	// HeapXmaxIsMulti indicates xmax is a MultiXactId (a *set* of
@@ -353,6 +358,13 @@ var XidCommitted func(xid TransactionID) bool
 // P0-E15.
 var XidAborted func(xid TransactionID) bool
 
+// HeapXminIsFrozen is HeapTupleHeaderXminFrozen: both xmin hint bits set.
+func HeapXminIsFrozen(infomask uint16) bool { return infomask&HeapXminFrozen == HeapXminFrozen }
+
+// HeapXminIsInvalid is HeapTupleHeaderXminInvalid: the INVALID hint without
+// COMMITTED (with it, the pair means frozen).
+func HeapXminIsInvalid(infomask uint16) bool { return infomask&HeapXminFrozen == HeapXminInvalid }
+
 // xminAborted reports whether h's inserter rolled back, which makes the tuple
 // dead to everyone whatever the horizon (HeapTupleSatisfiesVacuumHorizon).
 func xminAborted(h HeapTupleHeader) bool {
@@ -367,7 +379,7 @@ func xminVisibleToAll(h HeapTupleHeader, cutoff TransactionID) bool {
 	if h.Xmin == InvalidTransactionID {
 		return false
 	}
-	if h.Xmin < FirstNormalTransactionID {
+	if h.Xmin < FirstNormalTransactionID || HeapXminIsFrozen(h.Infomask) {
 		return true
 	}
 	return XIDPrecedes(h.Xmin, cutoff) &&
@@ -1185,6 +1197,75 @@ func PageReplaceItemRaw(p Page, slot uint16, raw []byte) error {
 		return err
 	}
 	h.SetUpper(uint16(newUpper))
+	return nil
+}
+
+// PageIndexTupleOverwrite is bufpage.c's PageIndexTupleOverwrite: replace
+// the index tuple at slot with raw in place, keeping the data area compact.
+// When the MAXALIGNed size changes, every tuple stored below the target is
+// moved by the difference, pd_upper follows, and the line pointers of those
+// tuples are adjusted — so a shrinking rewrite returns its bytes to the free
+// space instead of leaving a hole, as PageReplaceItemRaw's in-place branch
+// does. btree_xlog_updates rewrites posting lists through it; a goopg standby
+// replaying 179 shrinking updates of a PG primary's bottom-up deletion lost
+// ~2.3 KB of its index page to such holes and failed the next insert
+// (M0149-0029h). The line pointer becomes LP_NORMAL (ItemIdSetNormal). It
+// returns ErrNoSpaceInPage when the new tuple does not fit.
+func PageIndexTupleOverwrite(p Page, slot uint16, raw []byte) error {
+	h, err := Header(p)
+	if err != nil {
+		return err
+	}
+	lower, upper, special := int(h.Lower()), int(h.Upper()), int(h.Special())
+	if lower < SizeOfPageHeaderData || lower > upper || upper > special || special > BlockSize || special != maxAlign8(special) {
+		return fmt.Errorf("corrupted page pointers: lower = %d, upper = %d, special = %d", lower, upper, special)
+	}
+	count, err := PageLinePointerCount(p)
+	if err != nil {
+		return err
+	}
+	if int(slot) < 1 || int(slot) > count {
+		return fmt.Errorf("invalid index offnum: %d", slot)
+	}
+	id, err := readItemID(p, int(slot)-1)
+	if err != nil {
+		return err
+	}
+	offset, oldsize := int(id.Offset), int(id.Length)
+	if offset < upper || offset+oldsize > special || offset != maxAlign8(offset) {
+		return fmt.Errorf("corrupted line pointer: offset = %d, size = %d", offset, oldsize)
+	}
+	if len(raw) > 0x7FFF {
+		return fmt.Errorf("item too large for line pointer len=%d", len(raw))
+	}
+	oldsize = maxAlign8(oldsize)
+	alignedNew := maxAlign8(len(raw))
+	if alignedNew > oldsize+(upper-lower) {
+		return ErrNoSpaceInPage
+	}
+	sizeDiff := oldsize - alignedNew
+	if sizeDiff != 0 {
+		// Relocate all tuple data before the target tuple.
+		copy(p[upper+sizeDiff:offset+sizeDiff], p[upper:offset])
+		h.SetUpper(uint16(upper + sizeDiff))
+		for i := 0; i < count; i++ {
+			ii, err := readItemID(p, i)
+			if err != nil {
+				return err
+			}
+			if ii.Length != 0 && int(ii.Offset) <= offset {
+				ii.Offset = uint16(int(ii.Offset) + sizeDiff)
+				if err := writeItemID(p, i, ii); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	newOff := offset + sizeDiff
+	if err := writeItemID(p, int(slot)-1, ItemID{Offset: uint16(newOff), Flags: ItemIDNormal, Length: uint16(len(raw))}); err != nil {
+		return err
+	}
+	copy(p[newOff:newOff+len(raw)], raw)
 	return nil
 }
 

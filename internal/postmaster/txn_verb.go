@@ -10,6 +10,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/errcodes"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // M0132-S2: the BEGIN/COMMIT/ROLLBACK state machine, extracted verbatim from
@@ -92,42 +93,54 @@ func setLocalOutsideBlockNotice() []libpq.ErrorField {
 	}
 }
 
+// newTxnVerbError renders an executor error with every field it carries.
+func newTxnVerbError(err error) *txnVerbError {
+	return &txnVerbError{Code: execErrCode(err), Msg: execErrMsg(err), Fields: execErrDetailFields(err)}
+}
+
 // endExplicitBlock performs the teardown every terminal path of the arm
 // shares: optionally undo enum DDL, release the per-connection explicit state,
 // fire the EndLocalTransaction hook and clear the pending type-DDL queues. The
 // inline arm repeated this block five times; keeping it one function is what
 // makes the five paths verifiably identical.
 //
-// undoEnumDDL is true on every path that ends in a ROLLBACK (an explicit
+// aborted is true on every path that ends in a ROLLBACK (an explicit
 // ROLLBACK, a COMMIT in a failed block, a deferred-constraint or SSI abort, or
-// a CommitTransaction error) and false only on a successful COMMIT — a
-// committed ALTER TYPE … ADD VALUE must persist, not be reversed. M0132-S2's
-// extraction collapsed the original five inline teardown blocks into this one
-// helper and dropped that asymmetry: the pre-extraction COMMIT-success block
-// (dispatch.go's "Transaction verbs" arm) called connTx.End() + cleared the
-// queues WITHOUT undoEnumDDLForRollback. The M-NIGHTLY regress/enum regression
-// (AI-20260814-011711-001) is the direct consequence — after COMMIT, the newly
-// added enum label had been removed from the in-memory catalog.
-//
-// The same undoEnumDDL flag doubles as the COMMIT/ROLLBACK verb for
-// EndLocalTransaction (committed = !undoEnumDDL, 0134-0001 P6/S15): every
-// call site above sets undoEnumDDL=true exactly on an abort path.
-func (s *Server) endExplicitBlock(ctx *executor.Context, connTx *connTxState, undoEnumDDL bool) {
-	if undoEnumDDL {
-		undoEnumDDLForRollback(connTx, s.cfg.Catalog, ctx.CurrentDatabaseOid)
+// a CommitTransaction error) and false only on a successful COMMIT. It is also
+// the verb for EndLocalTransaction (0134-0001 P6/S15).
+func (s *Server) endExplicitBlock(ctx *executor.Context, connTx *connTxState, aborted bool) {
+	if aborted {
 		// AtEOXact_GUC(false): role changes made inside the aborted
 		// transaction revert (M0148-0001j3).
 		connTx.RestoreTxRoleForRollback()
+		executor.AbortRelStats(ctx)
+	} else {
+		// AtEOXact_PgStat_Relations: the block's insert / update / delete
+		// counts become the backend's. Without it they waited for the next
+		// autocommit write, and were then folded as committed. M0146-0205.
+		executor.CommitRelStats(ctx)
 	}
 	connTx.End()
 	if ctx.EndLocalTransaction != nil {
-		ctx.EndLocalTransaction(!undoEnumDDL)
+		ctx.EndLocalTransaction(!aborted)
 	}
 	ctx.PendingEnumValues = nil
-	ctx.PendingEnumRenames = nil
 	ctx.PendingCreatedEnums = nil
-	ctx.PendingCreatedComposites = nil
-	ctx.PendingCreatedRangeTypes = nil
+}
+
+// abortExplicitBlock rolls the open block back: what it changed outside its
+// heap rows is put back first, while its XID is still live
+// (ProcessRollbackUndos), then the transaction and the block end. A COMMIT that
+// fails aborts the same way (AbortTransaction).
+func (s *Server) abortExplicitBlock(ctx *executor.Context, connTx *connTxState) {
+	connTx.dropPortals()
+	if sess := connTx.Session(); sess != nil {
+		connTx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
+		executor.ProcessRollbackUndos(ctx, sess)
+	}
+	_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
+	connTx.XactCallbacks.Abort()
+	s.endExplicitBlock(ctx, connTx, true)
 }
 
 // abortedBlockMessage is the 25P02 text PostgreSQL raises for any statement
@@ -173,8 +186,10 @@ func allowedInAbortedBlock(upper string) bool {
 // PostgreSQL aborts the block from its top-level error handler (postgres.c),
 // so ANY error inside a block aborts it — parse and plan errors included, not
 // only executor errors. M0132-S5.
+//
+// Where the connection's writer aborts after an ErrorResponse, that does it.
 func failExplicitBlock(connTx *connTxState) {
-	if connTx != nil && connTx.InExplicit() {
+	if connTx != nil && connTx.InExplicit() && !connTx.abortsOnError {
 		connTx.Fail()
 	}
 }
@@ -206,6 +221,8 @@ func extendedQueryErrorFromVerb(ve *txnVerbError) *extendedQueryError {
 			if p, err := strconv.Atoi(f.Value); err == nil && p > 0 {
 				qerr.Position = p
 			}
+		case libpq.FieldWhere:
+			qerr.Context = f.Value
 		}
 	}
 	return qerr
@@ -236,10 +253,7 @@ func (s *Server) writeBackConnTxState(ctx *executor.Context, connTx *connTxState
 	// autocommit statement must not leak its pending set onto the connection.
 	if connTx.InExplicit() {
 		connTx.PendingEnumValues = ctx.PendingEnumValues
-		connTx.PendingEnumRenames = ctx.PendingEnumRenames
 		connTx.PendingCreatedEnums = ctx.PendingCreatedEnums
-		connTx.PendingCreatedComposites = ctx.PendingCreatedComposites
-		connTx.PendingCreatedRangeTypes = ctx.PendingCreatedRangeTypes
 	}
 }
 
@@ -264,8 +278,6 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				}
 				return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: msg}}
 			}
-			// Promote the current auto-commit transaction to explicit.
-			*autoCommitPtr = false
 			// M0104-0008: honour `BEGIN ISOLATION LEVEL <level>`. The
 			// auto-commit tx allocated at dispatch entry was created at
 			// the session default (typically READ COMMITTED); when the
@@ -282,6 +294,8 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 					// Roll back the placeholder auto-commit tx so it does
 					// not consume an XID / leak SSI bookkeeping.
 					_ = s.cfg.TxnMgr.Rollback(ctx.Tx)
+					connTx.XactCallbacks.Abort()
+					connTx.XactCallbacks.Begin()
 					newTx, berr := s.cfg.TxnMgr.Begin(parsedLvl, ctx.ProcNum)
 					if berr != nil {
 						return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: errcodes.SystemError, Msg: berr.Error()}}
@@ -314,8 +328,10 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 			// (root-0024 residual: "compound batch still loses t1's undo entry").
 			var priorDDLCreates []executor.DDLUndoEntry
 			var priorOnCommit []executor.OnCommitAction
+			var priorSess *executor.BasicSession
 			if bs, ok := ctx.Session.(*executor.BasicSession); ok && bs != nil {
 				priorDDLCreates = bs.TakePendingDDLCreates()
+				priorSess = bs
 				// Same transfer for ON COMMIT registrations: the throwaway
 				// autocommit session was seeded (dispatch.go) with the
 				// connection's persisted list — including a DELETE ROWS entry
@@ -326,6 +342,9 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				// case). M0134-0072.
 				priorOnCommit = bs.OnCommitActions()
 			}
+			// Promote the current auto-commit transaction to explicit.
+			*autoCommitPtr = false
+			connTx.setAbortXact(nil)
 			connTx.Begin(ctx.Tx)
 			// connTx.Begin lazily creates the BasicSession; when BEGIN is the
 			// first statement of a multi-statement simple-query message the
@@ -337,6 +356,9 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				ctx.Session = sess
 				for _, e := range priorDDLCreates {
 					sess.RecordDDLCreate(e)
+				}
+				if priorSess != nil {
+					sess.AdoptCatalogUndos(priorSess)
 				}
 				sess.SetOnCommitActions(priorOnCommit)
 			}
@@ -368,59 +390,15 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				// `BEGIN; CREATE TABLE t; <error>; COMMIT;` table alive in the
 				// catalog while its pg_class/pg_attribute rows were rolled
 				// back (review/260831-2 CP-1).
-				if sess := connTx.Session(); sess != nil {
-					executor.ProcessRollbackUndos(ctx, sess)
-				}
-				_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
-				s.endExplicitBlock(ctx, connTx, true)
+				s.abortExplicitBlock(ctx, connTx)
 				return txnVerbOutcome{Handled: true, Tag: "ROLLBACK"}
 			}
 			explicitTx := connTx.Tx()
-			// Run FK constraint checks deferred to COMMIT (DEFERRABLE
-			// INITIALLY DEFERRED, or made deferred by SET CONSTRAINTS …
-			// DEFERRED). The simple-query dispatch bypasses
-			// transactionOp.execCommit, so the checks queued on the session
-			// during INSERT/UPDATE/DELETE must be run here BEFORE
-			// TxnMgr.Commit; a violation aborts the transaction with 23503,
-			// exactly as PG raises a deferred constraint violation at COMMIT.
-			// RunDeferredFKChecks runs them under a fresh "latest" snapshot
-			// (mvcc.Manager.FreshSnapshot) so a concurrently-committed parent
-			// row satisfies the check even under REPEATABLE READ — matching
-			// PG's deferred-RI snapshot semantics (fk-snapshot). 0119-0004.
-			if sess := connTx.Session(); sess != nil {
-				// Deferred FK checks first, then deferred UNIQUE/PK checks
-				// (0119-0004 deferred-unique). Both run under a fresh "latest"
-				// snapshot and roll the transaction back on a violation — FK with
-				// 23503, UNIQUE with 23505. The ExecError's own Code drives the
-				// SQLSTATE below, so a single rollback block serves both.
-				deferErr := executor.RunDeferredFKChecks(ctx, sess)
-				if deferErr == nil {
-					deferErr = executor.RunDeferredUniqueChecks(ctx, sess)
-				}
-				if deferErr == nil {
-					// Deferred EXCLUDE constraint checks (23P01). 0119-0004
-					// (deferred-exclusion). Same fresh-snapshot + rollback block.
-					deferErr = executor.RunDeferredExclusionChecks(ctx, sess)
-				}
-				if deferErr != nil {
-					_ = s.cfg.TxnMgr.Rollback(explicitTx)
-					s.endExplicitBlock(ctx, connTx, true)
-					code := errcodes.ForeignKeyViolation
-					var fields []libpq.ErrorField
-					if ee, ok := deferErr.(*executor.ExecError); ok {
-						if ee.Code != "" {
-							code = errcodes.Code(ee.Code)
-						}
-						if ee.Detail != "" {
-							fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: ee.Detail})
-						}
-						if ee.Pos > 0 {
-							fields = append(fields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(ee.Pos + 1)})
-						}
-						return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: ee.Message, Fields: fields}}
-					}
-					return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: deferErr.Error()}}
-				}
+			// Deferred constraints and open cursors; a failure aborts the
+			// transaction exactly as PG reports it at COMMIT.
+			if err := s.preCommit(ctx, connTx, false); err != nil {
+				s.abortFailedCommit(ctx, connTx)
+				return txnVerbOutcome{Handled: true, Err: newTxnVerbError(err)}
 			}
 			// M0134-0072: ON COMMIT {DELETE ROWS|DROP} pass for temp tables
 			// (the simple-query dispatch bypasses transactionOp.execCommit, so
@@ -440,24 +418,8 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 					// Without this, the tables persist with a stale ON COMMIT
 					// registration and a LATER commit fires the same FK error
 					// again (temp.sql's temptest3/temptest4 case). M0134-0072.
-					executor.ProcessRollbackUndos(ctx, sess)
-					_ = s.cfg.TxnMgr.Rollback(explicitTx)
-					s.endExplicitBlock(ctx, connTx, true)
-					code := errcodes.FeatureNotSupported
-					var ocFields []libpq.ErrorField
-					if ee, ok := ocErr.(*executor.ExecError); ok {
-						if ee.Code != "" {
-							code = errcodes.Code(ee.Code)
-						}
-						if ee.Detail != "" {
-							ocFields = append(ocFields, libpq.ErrorField{Code: libpq.FieldDetail, Value: ee.Detail})
-						}
-						if ee.Pos > 0 {
-							ocFields = append(ocFields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(ee.Pos + 1)})
-						}
-						return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: ee.Message, Fields: ocFields}}
-					}
-					return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: code, Msg: ocErr.Error()}}
+					s.abortFailedCommit(ctx, connTx)
+					return txnVerbOutcome{Handled: true, Err: newTxnVerbError(ocErr)}
 				}
 			}
 			// M0104-0008: SSI pre-commit dangerous-structure check.
@@ -471,8 +433,7 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 			if explicitTx.Isolation == transam.IsolationSerializable && explicitTx.Handle != 0 {
 				if ssiErr := s.cfg.TxnMgr.PreCommitCheckForSerializationFailure(explicitTx.Handle); ssiErr != nil {
 					// SSI failure: rollback.
-					_ = s.cfg.TxnMgr.Rollback(explicitTx)
-					s.endExplicitBlock(ctx, connTx, true)
+					s.abortFailedCommit(ctx, connTx)
 					// Primary message is the bare upstream errmsg; the reason
 					// code rides in DETAIL (predicate.c parity). isolationtester
 					// and psql print only the errmsg line.
@@ -510,9 +471,10 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				executor.ApplyDeferredRoutineDrops(ctx, sess)
 			}
 			if err := ctx.CommitTransaction(explicitTx); err != nil {
-				s.endExplicitBlock(ctx, connTx, true)
-				return txnVerbOutcome{Handled: true, Err: &txnVerbError{Code: errcodes.SystemError, Msg: err.Error()}}
+				s.abortFailedCommit(ctx, connTx)
+				return txnVerbOutcome{Handled: true, Err: newTxnVerbError(err)}
 			}
+			connTx.XactCallbacks.Commit()
 			// Publish NOTIFYs buffered by this explicit transaction now that it
 			// has committed — BEFORE connTx.End() discards the buffer. Delivery
 			// to this session happens at the trailing ReadyForQuery via
@@ -529,16 +491,12 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 		if connTx != nil && connTx.InExplicit() {
 			// Undo DDL creates, TRUNCATE page snapshots, and RESTART IDENTITY
 			// before TxnMgr.Rollback so catalog lookups still work.
-			if sess := connTx.Session(); sess != nil {
-				// ON COMMIT actions never fire on ROLLBACK (PG's AtAbort has no
-				// ON-COMMIT pass); the per-session registrations are deliberately
-				// left untouched — a stale entry left by a rolled-back CREATE is
-				// skipped at the next commit because the relation no longer
-				// exists (OIDs are monotonic and never reused). M0134-0072.
-				executor.ProcessRollbackUndos(ctx, sess)
-			}
-			_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
-			s.endExplicitBlock(ctx, connTx, true)
+			// ON COMMIT actions never fire on ROLLBACK (PG's AtAbort has no
+			// ON-COMMIT pass); the per-session registrations are deliberately
+			// left untouched — a stale entry left by a rolled-back CREATE is
+			// skipped at the next commit because the relation no longer
+			// exists (OIDs are monotonic and never reused). M0134-0072.
+			s.abortExplicitBlock(ctx, connTx)
 			// Leave *autoCommitPtr = false to avoid a second rollback attempt.
 			return txnVerbOutcome{Handled: true, Tag: transactionTag(txNode.Verb)}
 		}
@@ -549,4 +507,40 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 	// machine: the caller falls through to BuildFastIterator so
 	// execSavepoint / execRollbackTo / execRelease run properly (M0097-0023).
 	return txnVerbOutcome{}
+}
+
+// sessionDefaultIsolation is the isolation level a new transaction starts at:
+// xact.c StartTransaction sets XactIsoLevel = DefaultXactIsoLevel, the
+// session's default_transaction_isolation, for every transaction -- autocommit
+// statements, explicit blocks before any BEGIN ISOLATION LEVEL, and the
+// transactions a procedure's COMMIT starts. READ UNCOMMITTED runs as READ
+// COMMITTED, as in PG. M0095-0004i12.
+func sessionDefaultIsolation(sess *misc.SessionRegistry) transam.IsolationLevel {
+	if sess == nil {
+		return transam.IsolationReadCommitted
+	}
+	_, eff, ok := sess.Get("default_transaction_isolation")
+	if !ok {
+		return transam.IsolationReadCommitted
+	}
+	lvl, err := transam.ParseIsolationLevel(eff)
+	if err != nil {
+		return transam.IsolationReadCommitted
+	}
+	return lvl
+}
+
+// statementSnapshot returns the snapshot a statement (or simple-query
+// message) starts with. READ COMMITTED takes a fresh one; a REPEATABLE READ /
+// SERIALIZABLE transaction returns its pinned snapshot, pinning it now when
+// the statement takes a snapshot (takesSnapshot). An RR/SSI transaction with
+// no pinned snapshot yet, running a statement that takes none (BEGIN, SET,
+// SHOW), gets an unpinned fresh snapshot, so the transaction snapshot is
+// taken at its first real statement as in PG (GetTransactionSnapshot), not
+// at BEGIN. M0095-0004i12.
+func (s *Server) statementSnapshot(tx transam.Transaction, takesSnapshot bool) (transam.Snapshot, error) {
+	if !takesSnapshot && tx.Isolation != transam.IsolationReadCommitted && !s.cfg.TxnMgr.HasTransactionSnapshot(tx) {
+		return s.cfg.TxnMgr.FreshSnapshot(), nil
+	}
+	return s.cfg.TxnMgr.SnapshotFor(tx)
 }

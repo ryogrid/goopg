@@ -155,6 +155,14 @@ func (r *backendCancelRegistry) terminateByPID(pid uint32) bool {
 	return true
 }
 
+// running reports whether the backend with the given pid still exists.
+func (r *backendCancelRegistry) running(pid int32) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.entries[uint32(pid)]
+	return ok
+}
+
 // cancelByPID cancels the in-flight query of the backend with the given pid
 // WITHOUT a secret key — the privileged, in-server path behind the
 // pg_cancel_backend(pid) SQL function. Returns true if a backend with that pid

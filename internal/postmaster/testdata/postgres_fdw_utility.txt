@@ -1,0 +1,788 @@
+# analyze
+CREATE FOREIGN TABLE ft1 (c1 int OPTIONS (column_name 'C 1'), c2 int NOT NULL, c3 text, c4 numeric) SERVER s1 OPTIONS (schema_name 'S 1', table_name 'T 1')
+CREATE FOREIGN TABLE few (a int, b text) SERVER s1
+CREATE FOREIGN TABLE empty (a int, b text) SERVER s1
+CREATE FOREIGN TABLE never (a int, b text) SERVER s1
+CREATE FOREIGN TABLE bad (a int, b text) SERVER s1
+CREATE FOREIGN TABLE nosuch (a int) SERVER s1
+CREATE FOREIGN TABLE v ("C 1" int, c2 int) SERVER s1
+CREATE FOREIGN TABLE mv ("C 1" int, c2 int) SERVER s1
+CREATE FOREIGN TABLE rparted (a int, b text) SERVER s1 OPTIONS (table_name 'parted')
+CREATE FOREIGN TABLE nocols () SERVER s1
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('ft1', 'few', 'empty') ORDER BY 1
+  = empty|0|-1
+  = few|0|-1
+  = ft1|0|-1
+SELECT count(*) FROM pg_stats WHERE tablename = 'ft1'
+  = 0
+ANALYZE
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('ft1', 'few', 'empty') ORDER BY 1
+  = empty|0|-1
+  = few|0|-1
+  = ft1|0|-1
+EXPLAIN SELECT * FROM ft1 WHERE c2 = 5
+  = Foreign Scan on ft1  (cost=100.00..121.50 rows=4 width=72)
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1"
+  s1: FETCH 100 FROM c1
+  (11 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT relname, relpages, reltuples, relallvisible FROM pg_class WHERE relname = 'ft1'
+  = ft1|7|1000|0
+SELECT schemaname, tablename, attname, inherited, null_frac, avg_width, n_distinct, most_common_vals, most_common_freqs, correlation FROM pg_stats WHERE tablename = 'ft1' ORDER BY attname
+  = public|ft1|c1|f|0|4|-1|NULL|NULL|1
+  = public|ft1|c2|f|0|4|10|{0,1,2,3,4,5,6,7,8,9}|{0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1,0.1}|0.1044901
+  = public|ft1|c3|f|0.25|3|5|{v0,v1,v2,v3,v4}|{0.15,0.15,0.15,0.15,0.15}|0.20638579
+  = public|ft1|c4|f|0|6|-1|NULL|NULL|1
+SELECT attname, (histogram_bounds::text::text[])[1], (histogram_bounds::text::text[])[101], array_length(histogram_bounds::text::text[], 1) FROM pg_stats WHERE tablename = 'ft1' ORDER BY attname
+  = c1|1|1000|101
+  = c2|NULL|NULL|NULL
+  = c3|NULL|NULL|NULL
+  = c4|0.25000000000000000000|250.0000000000000000|101
+EXPLAIN SELECT * FROM ft1
+  = Foreign Scan on ft1  (cost=100.00..327.00 rows=1000 width=17)
+EXPLAIN SELECT * FROM ft1 WHERE c2 = 5
+  = Foreign Scan on ft1  (cost=100.00..140.50 rows=100 width=17)
+EXPLAIN SELECT * FROM ft1 WHERE c1 < 100
+  = Foreign Scan on ft1  (cost=100.00..140.29 rows=99 width=17)
+EXPLAIN SELECT * FROM ft1 WHERE c3 IS NULL
+  = Foreign Scan on ft1  (cost=100.00..169.50 rows=250 width=17)
+ANALYZE few
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.few'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.few
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT attname, null_frac, avg_width, n_distinct, most_common_vals, most_common_freqs, histogram_bounds, correlation FROM pg_stats WHERE tablename = 'few' ORDER BY attname
+  = a|0|4|-1|NULL|NULL|{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30}|1
+  = b|0|6|3|{"row 0","row 1","row 2"}|{0.33333334,0.33333334,0.33333334}|NULL|0.2858732
+ANALYZE empty
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.empty'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.empty'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.empty
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname = 'empty'
+  = empty|0|0
+SELECT count(*) FROM pg_stats WHERE tablename = 'empty'
+  = 0
+EXPLAIN SELECT * FROM empty
+  = Foreign Scan on empty  (cost=100.00..100.00 rows=1 width=36)
+ANALYZE never
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.never'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.never'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.never
+  s1: FETCH 100 FROM c1
+  (6 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname = 'never'
+  = never|3|500
+ANALYZE nocols
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.nocols'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.nocols'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM public.nocols
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname = 'nocols'
+  = nocols|1|1
+ANALYZE few (b)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.few'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.few
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ANALYZE few (nosuch)
+  ERROR 42703 column "nosuch" of relation "few" does not exist
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: ABORT TRANSACTION
+ANALYZE few (b, b)
+  ERROR 42701 column "b" of relation "few" appears more than once
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: ABORT TRANSACTION
+ANALYZE few, never
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.few'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.few
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.never'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.never'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.never
+  s1: FETCH 100 FROM c1
+  (6 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# errors
+ANALYZE bad
+  ERROR 22P02 invalid input syntax for type integer: "oops"
+      CONTEXT column "a" of foreign table "bad"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.bad'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.bad'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.bad
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+ANALYZE nosuch
+  ERROR 42P01 relation "public.nosuch" does not exist
+      CONTEXT remote SQL command: SELECT pg_catalog.pg_relation_size('public.nosuch'::pg_catalog.regclass) / 8192
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.nosuch'::pg_catalog.regclass) / 8192
+  s1: ABORT TRANSACTION
+SELECT count(*) FROM pg_stats WHERE tablename = 'bad'
+  = 0
+BEGIN
+ANALYZE few
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.few'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.few
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+SAVEPOINT a
+ANALYZE nosuch
+  ERROR 42P01 relation "public.nosuch" does not exist
+      CONTEXT remote SQL command: SELECT pg_catalog.pg_relation_size('public.nosuch'::pg_catalog.regclass) / 8192
+  s1: SAVEPOINT s2
+  s1: SELECT pg_catalog.pg_relation_size('public.nosuch'::pg_catalog.regclass) / 8192
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+ROLLBACK TO a
+ANALYZE few
+  s1: SAVEPOINT s2
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.few'::pg_catalog.regclass
+  s1: DECLARE c2 CURSOR FOR SELECT a, b FROM public.few
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c2
+COMMIT
+  s1: RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+# vacuum
+VACUUM few
+  WARNING 01000 skipping "few" --- cannot vacuum non-tables or special system tables
+VACUUM ANALYZE few
+  WARNING 01000 skipping "few" --- cannot vacuum non-tables or special system tables
+VACUUM (ANALYZE)
+VACUUM (FULL, ANALYZE) few
+  WARNING 01000 skipping "few" --- cannot vacuum non-tables or special system tables
+# messages
+ANALYZE VERBOSE few
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.few'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.few
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ANALYZE (VERBOSE) ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1"
+  s1: FETCH 100 FROM c1
+  (11 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# sampling
+SET default_statistics_target = 1
+ALTER SERVER s1 OPTIONS (ADD fetch_size '10000')
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1" TABLESAMPLE BERNOULLI(30.000000)
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT relpages, reltuples FROM pg_class WHERE relname = 'ft1'
+  = 7|1000
+ALTER SERVER s1 OPTIONS (ADD analyze_sampling 'invalid')
+  ERROR 22023 invalid value for string option "analyze_sampling": invalid
+ALTER SERVER s1 OPTIONS (ADD analyze_sampling 'auto')
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1" TABLESAMPLE BERNOULLI(30.000000)
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER SERVER s1 OPTIONS (SET analyze_sampling 'system')
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1" TABLESAMPLE SYSTEM(30.000000)
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER SERVER s1 OPTIONS (SET analyze_sampling 'bernoulli')
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1" TABLESAMPLE BERNOULLI(30.000000)
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER SERVER s1 OPTIONS (SET analyze_sampling 'random')
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1" WHERE pg_catalog.random() < 0.300000
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER SERVER s1 OPTIONS (SET analyze_sampling 'off')
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1"
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT relpages, reltuples FROM pg_class WHERE relname = 'ft1'
+  = 7|1000
+ALTER FOREIGN TABLE ft1 OPTIONS (ADD analyze_sampling 'random')
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1" WHERE pg_catalog.random() < 0.300000
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 OPTIONS (ADD fetch_size '1000')
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1" WHERE pg_catalog.random() < 0.300000
+  s1: FETCH 1000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 OPTIONS (DROP analyze_sampling, SET fetch_size '7')
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1"
+  s1: FETCH 7 FROM c1
+  (143 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 OPTIONS (DROP fetch_size)
+ALTER SERVER s1 OPTIONS (DROP analyze_sampling)
+ANALYZE few
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.few'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.few
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ANALYZE never
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.never'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.never'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.never
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ANALYZE mv
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.mv'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.mv'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM public.mv TABLESAMPLE BERNOULLI(30.000000)
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ANALYZE v
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.v'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.v'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM public.v
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE v OPTIONS (ADD analyze_sampling 'system')
+ANALYZE v
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.v'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.v'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM public.v
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ANALYZE rparted
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.parted'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.parted'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.parted TABLESAMPLE BERNOULLI(30.000000)
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 ALTER COLUMN c3 SET STATISTICS 2
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1" TABLESAMPLE BERNOULLI(60.000000)
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 ALTER COLUMN c3 SET STATISTICS 0
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1" TABLESAMPLE BERNOULLI(30.000000)
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 ALTER COLUMN c1 SET STATISTICS 0, ALTER COLUMN c2 SET STATISTICS 0, ALTER COLUMN c4 SET STATISTICS 0
+ANALYZE ft1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('"S 1"."T 1"'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = '"S 1"."T 1"'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4 FROM "S 1"."T 1" TABLESAMPLE BERNOULLI(10.000000)
+  s1: FETCH 10000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 ALTER COLUMN c1 SET STATISTICS -1, ALTER COLUMN c2 SET STATISTICS -1, ALTER COLUMN c3 SET STATISTICS -1, ALTER COLUMN c4 SET STATISTICS -1
+RESET default_statistics_target
+ALTER SERVER s1 OPTIONS (DROP fetch_size)
+ALTER FOREIGN TABLE few ALTER COLUMN a SET (n_distinct = -0.25)
+ANALYZE few
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.few'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.few
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT attname, n_distinct FROM pg_stats WHERE tablename = 'few' ORDER BY attname
+  = a|-0.25
+  = b|3
+ALTER FOREIGN TABLE few ALTER COLUMN a RESET (n_distinct)
+# owner
+CREATE ROLE ann SUPERUSER
+CREATE ROLE bob
+GRANT USAGE ON FOREIGN SERVER s1 TO bob
+CREATE USER MAPPING FOR bob SERVER s1 OPTIONS (user 'other', password_required 'false')
+CREATE FOREIGN TABLE bobs (a int, b text) SERVER s1 OPTIONS (table_name 'few')
+ALTER FOREIGN TABLE bobs OWNER TO bob
+ANALYZE bobs
+  ERROR 42501 permission denied for table few
+      CONTEXT remote SQL command: DECLARE c1 CURSOR FOR SELECT a, b FROM public.few
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.few'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.few'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.few
+  s1: ABORT TRANSACTION
+ALTER FOREIGN TABLE bobs OWNER TO ann
+ANALYZE bobs
+  ERROR 42704 user mapping not found for user "ann", server "s1"
+SET ROLE bob
+ANALYZE bobs
+  WARNING 01000 permission denied to analyze "bobs", skipping it
+RESET ROLE
+# inheritance
+CREATE TABLE inh (a int, b text)
+INSERT INTO inh SELECT i, 'l' FROM generate_series(1, 20) i
+CREATE FOREIGN TABLE inh_f () INHERITS (inh) SERVER s1 OPTIONS (table_name 'part_a')
+ANALYZE inh
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT tablename, attname, inherited, null_frac, avg_width, n_distinct, most_common_vals, most_common_freqs FROM pg_stats WHERE tablename LIKE 'inh%' ORDER BY 1, 2, 3
+  = inh|a|f|0|4|-1|NULL|NULL
+  = inh|a|t|0|4|-0.8333333|{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20}|{0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668,0.016666668}
+  = inh|b|f|0|2|1|{l}|{1}
+  = inh|b|t|0|2|5|{a0,a1,a2,a3,l}|{0.20833333,0.20833333,0.20833333,0.20833333,0.16666667}
+  = inh_f|a|f|0|4|-1|NULL|NULL
+  = inh_f|b|f|0|3|4|{a0,a1,a2,a3}|{0.25,0.25,0.25,0.25}
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'inh%' ORDER BY 1
+  = inh|1|20
+  = inh_f|1|100
+ALTER TABLE inh ALTER COLUMN a SET (n_distinct_inherited = -0.5)
+ANALYZE inh
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT attname, inherited, n_distinct FROM pg_stats WHERE tablename = 'inh' ORDER BY 1, 2
+  = a|f|-1
+  = a|t|-0.5
+  = b|f|1
+  = b|t|5
+ANALYZE inh_f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'inh%' ORDER BY 1
+  = inh|1|20
+  = inh_f|1|100
+# partitions
+CREATE TABLE p (a int, b text) PARTITION BY RANGE (a)
+CREATE TABLE p_loc PARTITION OF p FOR VALUES FROM (1000) TO (2000)
+INSERT INTO p SELECT i, 'b' FROM generate_series(1000, 1199) i
+CREATE FOREIGN TABLE p_a (b text, a int) SERVER s1 OPTIONS (table_name 'part_a')
+ALTER TABLE p ATTACH PARTITION p_a FOR VALUES FROM (0) TO (100)
+ANALYZE p
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT b, a FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT b, a FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT tablename, attname, inherited, null_frac, avg_width, n_distinct, most_common_vals, most_common_freqs FROM pg_stats WHERE tablename LIKE 'p\_%' OR tablename = 'p' ORDER BY 1, 2, 3
+  = p|a|t|0|4|-1|NULL|NULL
+  = p|b|t|0|2|5|{b,a0,a1,a2,a3}|{0.6666667,0.083333336,0.083333336,0.083333336,0.083333336}
+  = p_a|a|f|0|4|-1|NULL|NULL
+  = p_a|b|f|0|3|4|{a0,a1,a2,a3}|{0.25,0.25,0.25,0.25}
+  = p_loc|a|f|0|4|-1|NULL|NULL
+  = p_loc|b|f|0|2|1|{b}|{1}
+SELECT relname, reltuples FROM pg_class WHERE relname IN ('p', 'p_a', 'p_loc') ORDER BY 1
+  = p|300
+  = p_a|100
+  = p_loc|200
+ANALYZE
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT b, a FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+VACUUM ANALYZE p
+  WARNING 01000 skipping "p_a" --- cannot vacuum non-tables or special system tables
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT b, a FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ANALYZE VERBOSE p
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT b, a FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'public.part_a'::pg_catalog.regclass
+  s1: DECLARE c1 CURSOR FOR SELECT b, a FROM public.part_a
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+CREATE FOREIGN TABLE p_bad PARTITION OF p FOR VALUES FROM (200) TO (300) SERVER s1 OPTIONS (table_name 'nosuch')
+ANALYZE p
+  ERROR 42P01 relation "public.nosuch" does not exist
+      CONTEXT remote SQL command: SELECT pg_catalog.pg_relation_size('public.nosuch'::pg_catalog.regclass) / 8192
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('public.part_a'::pg_catalog.regclass) / 8192
+  s1: SELECT pg_catalog.pg_relation_size('public.nosuch'::pg_catalog.regclass) / 8192
+  s1: ABORT TRANSACTION
+DROP FOREIGN TABLE p_bad
+DROP TABLE p, inh CASCADE
+# import
+CREATE TYPE typ1 AS (m1 int, m2 varchar)
+CREATE SCHEMA dest1
+IMPORT FOREIGN SCHEMA import_source FROM SERVER s1 INTO dest1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'import_source'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'import_source' AND NOT c.relispartition  ORDER BY c.relname, a.attnum
+  s1: COMMIT TRANSACTION
+SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attgenerated, a.attfdwoptions, l.collname, ft.ftoptions FROM pg_class c JOIN pg_foreign_table ft ON ft.ftrelid = c.oid LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 LEFT JOIN pg_collation l ON l.oid = a.attcollation WHERE c.relnamespace = 'dest1'::regnamespace AND relname < 't4' ORDER BY 1, a.attnum
+  = mv|one|integer|f||{column_name=one}|NULL|{schema_name=import_source,table_name=mv}
+  = t1|c1|integer|f||{column_name=c1}|NULL|{schema_name=import_source,table_name=t1}
+  = t1|c2|character varying|t||{column_name=c2}|default|{schema_name=import_source,table_name=t1}
+  = t2|c1|integer|f||{column_name=c1}|NULL|{schema_name=import_source,table_name=t2}
+  = t2|c2|character varying|f||{column_name=c2}|default|{schema_name=import_source,table_name=t2}
+  = t2|c3|text|f||{column_name=c3}|POSIX|{schema_name=import_source,table_name=t2}
+  = t3|c1|timestamp with time zone|f||{column_name=c1}|NULL|{schema_name=import_source,table_name=t3}
+  = t3|c2|typ1|f||{column_name=c2}|NULL|{schema_name=import_source,table_name=t3}
+SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attgenerated, a.attfdwoptions, l.collname, ft.ftoptions FROM pg_class c JOIN pg_foreign_table ft ON ft.ftrelid = c.oid LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 LEFT JOIN pg_collation l ON l.oid = a.attcollation WHERE c.relnamespace = 'dest1'::regnamespace AND relname >= 't4' ORDER BY 1, a.attnum
+  = t4|c1|integer|f||{column_name=c1}|NULL|{schema_name=import_source,table_name=t4}
+  = v|c1|integer|f||{column_name=c1}|NULL|{schema_name=import_source,table_name=v}
+  = x 4|c1|double precision|f||{column_name=c1}|NULL|{schema_name=import_source,"table_name=x 4"}
+  = x 4|C 2|text|f||{"column_name=C 2"}|default|{schema_name=import_source,"table_name=x 4"}
+  = x 4|c3|character varying(42)|f||{column_name=c3}|default|{schema_name=import_source,"table_name=x 4"}
+  = x 5|NULL|NULL|NULL|NULL|NULL|NULL|{schema_name=import_source,"table_name=x 5"}
+  = x 6|c1|integer|f||{column_name=c1}|NULL|{schema_name=import_source,"table_name=x 6"}
+  = x 6|c2|integer|f|s|{column_name=c2}|NULL|{schema_name=import_source,"table_name=x 6"}
+  = x 6|c3|integer|f||{column_name=c3}|NULL|{schema_name=import_source,"table_name=x 6"}
+SELECT count(*) FROM pg_attrdef d JOIN pg_class c ON c.oid = adrelid WHERE relnamespace = 'dest1'::regnamespace
+  = 1
+SELECT * FROM dest1.t4
+  = 7
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT c1 FROM import_source.t4
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT count(*) FROM pg_depend d JOIN pg_class c ON c.oid = d.objid WHERE d.classid = 'pg_class'::regclass AND c.relnamespace = 'dest1'::regnamespace AND refclassid = 'pg_foreign_server'::regclass AND deptype = 'n'
+  = 9
+CREATE SCHEMA dest2
+IMPORT FOREIGN SCHEMA import_source FROM SERVER s1 INTO dest2 OPTIONS (import_default 'true')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'import_source'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'import_source' AND NOT c.relispartition  ORDER BY c.relname, a.attnum
+  s1: COMMIT TRANSACTION
+SELECT c.relname, attname, pg_get_expr(adbin, adrelid) FROM pg_attrdef d JOIN pg_class c ON c.oid = adrelid JOIN pg_attribute a ON a.attrelid = c.oid AND adnum = attnum WHERE relnamespace = 'dest2'::regnamespace ORDER BY 1, 2
+  = t2|c1|42
+  = t3|c1|now()
+  = x 6|c2|(c1 * 2)
+CREATE SCHEMA dest3
+IMPORT FOREIGN SCHEMA import_source FROM SERVER s1 INTO dest3 OPTIONS (import_collate 'false', import_generated 'off', import_not_null 'false')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'import_source'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   NULL, NULL FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'import_source' AND NOT c.relispartition  ORDER BY c.relname, a.attnum
+  s1: COMMIT TRANSACTION
+SELECT c.relname, a.attname, a.attnotnull, a.attgenerated, l.collname FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 LEFT JOIN pg_collation l ON l.oid = a.attcollation WHERE c.relnamespace = 'dest3'::regnamespace AND relname IN ('t1', 't2', 'x 6') ORDER BY 1, a.attnum
+  = t1|c1|f||NULL
+  = t1|c2|f||default
+  = t2|c1|f||NULL
+  = t2|c2|f||default
+  = t2|c3|f||default
+  = x 6|c1|f||NULL
+  = x 6|c2|f||NULL
+  = x 6|c3|f||NULL
+CREATE SCHEMA dest4
+IMPORT FOREIGN SCHEMA import_source LIMIT TO (t1, nonesuch, t4_part) FROM SERVER s1 INTO dest4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'import_source'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'import_source' AND c.relname IN ('t1', 'nonesuch', 't4_part') ORDER BY c.relname, a.attnum
+  s1: COMMIT TRANSACTION
+IMPORT FOREIGN SCHEMA import_source EXCEPT (t1, "x 4", nonesuch, t4) FROM SERVER s1 INTO dest4 OPTIONS (import_not_null 'on')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'import_source'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'import_source' AND NOT c.relispartition  AND c.relname NOT IN ('t1', 'x 4', 'nonesuch', 't4') ORDER BY c.relname, a.attnum
+  s1: COMMIT TRANSACTION
+SELECT relname FROM pg_class WHERE relnamespace = 'dest4'::regnamespace ORDER BY 1
+  = mv
+  = t1
+  = t2
+  = t3
+  = t4_part
+  = v
+  = x 5
+  = x 6
+IMPORT FOREIGN SCHEMA import_source LIMIT TO (T1, "T1", other.t3) FROM SERVER s1 INTO dest4
+  ERROR 42P07 relation "t1" already exists
+      CONTEXT importing foreign table "t1"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'import_source'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'import_source' AND c.relname IN ('t1', 'T1', 't3') ORDER BY c.relname, a.attnum
+  s1: ABORT TRANSACTION
+IMPORT FOREIGN SCHEMA nothing FROM SERVER s1 INTO dest4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'nothing'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'nothing' AND NOT c.relispartition  ORDER BY c.relname, a.attnum
+  s1: COMMIT TRANSACTION
+# import quoting and types
+CREATE SCHEMA "De st"
+IMPORT FOREIGN SCHEMA "it's \" LIMIT TO ("select ""q"" '\") FROM SERVER s1 INTO "De st" OPTIONS (import_default 'on')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = E'it''s \\'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = E'it''s \\' AND c.relname IN (E'select "q" ''\\') ORDER BY c.relname, a.attnum
+  s1: COMMIT TRANSACTION
+SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attfdwoptions, ft.ftoptions FROM pg_class c JOIN pg_foreign_table ft ON ft.ftrelid = c.oid JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 WHERE c.relnamespace = '"De st"'::regnamespace ORDER BY a.attnum
+  = select "q" '\|a"b|integer|f|{"column_name=a\"b"}|{"schema_name=it's \\","table_name=select \"q\" '\\"}
+  = select "q" '\|c'\d|text|f|{"column_name=c'\\d"}|{"schema_name=it's \\","table_name=select \"q\" '\\"}
+  = select "q" '\|order|numeric(10,2)[]|t|{column_name=order}|{"schema_name=it's \\","table_name=select \"q\" '\\"}
+SELECT * FROM "De st"."select ""q"" '\"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT "a""b", "c'\d", "order" FROM "it's \"."select ""q"" '\"
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+CREATE SCHEMA kinds
+IMPORT FOREIGN SCHEMA kinds FROM SERVER s1 INTO kinds
+  ERROR 42704 type "public.Mood" does not exist
+      CONTEXT importing foreign table "k"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'kinds'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'kinds' AND NOT c.relispartition  ORDER BY c.relname, a.attnum
+  s1: ABORT TRANSACTION
+SELECT count(*) FROM pg_class WHERE relnamespace = 'kinds'::regnamespace
+  = 0
+CREATE TYPE "Mood" AS ENUM ('sad', 'ok')
+IMPORT FOREIGN SCHEMA kinds FROM SERVER s1 INTO kinds
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'kinds'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'kinds' AND NOT c.relispartition  ORDER BY c.relname, a.attnum
+  s1: COMMIT TRANSACTION
+SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull FROM pg_attribute a WHERE a.attrelid = 'kinds.k'::regclass AND attnum > 0 ORDER BY attnum
+  = a|integer|t
+  = b|bigint|f
+  = c|timestamp(3) without time zone|f
+  = d|interval day to second(2)|f
+  = e|bit varying(5)|f
+  = f|character(3)|f
+  = g|"char"|f
+  = h|name|f
+  = i|text[]|f
+  = j|"Mood"|f
+  = k|time with time zone|f
+  = l|numeric|f
+# import errors
+IMPORT FOREIGN SCHEMA import_source FROM SERVER s1 INTO dest4
+  ERROR 42P07 relation "mv" already exists
+      CONTEXT importing foreign table "mv"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'import_source'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'import_source' AND NOT c.relispartition  ORDER BY c.relname, a.attnum
+  s1: ABORT TRANSACTION
+SELECT count(*) FROM pg_class WHERE relnamespace = 'dest4'::regnamespace
+  = 8
+IMPORT FOREIGN SCHEMA nonesuch FROM SERVER s1 INTO dest4
+  ERROR HV00Q schema "nonesuch" is not present on foreign server "s1"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'nonesuch'
+  s1: ABORT TRANSACTION
+IMPORT FOREIGN SCHEMA nonesuch FROM SERVER s1 INTO notthere
+  ERROR 3F000 schema "notthere" does not exist
+IMPORT FOREIGN SCHEMA nonesuch FROM SERVER nowhere INTO notthere
+  ERROR 42704 server "nowhere" does not exist
+IMPORT FOREIGN SCHEMA import_source FROM SERVER s1 INTO dest4 OPTIONS (import_foo 'x')
+  ERROR HV00D invalid option "import_foo"
+IMPORT FOREIGN SCHEMA import_source FROM SERVER s1 INTO dest4 OPTIONS (import_default 'maybe')
+  ERROR 42601 import_default requires a Boolean value
+IMPORT FOREIGN SCHEMA import_source FROM SERVER s1 INTO dest4 OPTIONS (import_default '1')
+  ERROR 42601 import_default requires a Boolean value
+SET ROLE bob
+IMPORT FOREIGN SCHEMA import_source LIMIT TO (t2) FROM SERVER s1 INTO dest4
+  ERROR 42501 permission denied for schema dest4
+RESET ROLE
+GRANT CREATE, USAGE ON SCHEMA dest4 TO bob
+REVOKE USAGE ON FOREIGN SERVER s1 FROM bob
+SET ROLE bob
+IMPORT FOREIGN SCHEMA import_source LIMIT TO (t2) FROM SERVER s1 INTO dest4
+  ERROR 42501 permission denied for foreign server s1
+RESET ROLE
+GRANT USAGE ON FOREIGN SERVER s1 TO bob
+CREATE SCHEMA dest5
+GRANT CREATE, USAGE ON SCHEMA dest5 TO bob
+SET ROLE bob
+IMPORT FOREIGN SCHEMA import_source LIMIT TO (t2) FROM SERVER s1 INTO dest5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'import_source'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'import_source' AND c.relname IN ('t2') ORDER BY c.relname, a.attnum
+  s1: COMMIT TRANSACTION
+RESET ROLE
+SELECT relname, pg_get_userbyid(relowner) FROM pg_class WHERE relnamespace = 'dest5'::regnamespace
+  = t2|bob
+BEGIN
+IMPORT FOREIGN SCHEMA import_source EXCEPT (t1) FROM SERVER s1 INTO dest5
+  ERROR 42P07 relation "t2" already exists
+      CONTEXT importing foreign table "t2"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'import_source'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'import_source' AND NOT c.relispartition  AND c.relname NOT IN ('t1') ORDER BY c.relname, a.attnum
+  s1: ABORT TRANSACTION
+ROLLBACK
+IMPORT FOREIGN SCHEMA import_source EXCEPT (t2) FROM SERVER s1 INTO dest5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'import_source'
+  s1: SELECT relname,   attname,   format_type(atttypid, atttypmod),   attnotnull,   pg_get_expr(adbin, adrelid),   attgenerated,   collname,   collnsp.nspname FROM pg_class c   JOIN pg_namespace n ON     relnamespace = n.oid   LEFT JOIN pg_attribute a ON     attrelid = c.oid AND attnum > 0       AND NOT attisdropped   LEFT JOIN pg_attrdef ad ON     adrelid = c.oid AND adnum = attnum   LEFT JOIN pg_collation coll ON     coll.oid = attcollation   LEFT JOIN pg_namespace collnsp ON     collnsp.oid = collnamespace WHERE c.relkind IN ('r','v','f','m','p')   AND n.nspname = 'import_source' AND NOT c.relispartition  AND c.relname NOT IN ('t2') ORDER BY c.relname, a.attnum
+  s1: COMMIT TRANSACTION
+ROLLBACK
+  WARNING 25P01 there is no transaction in progress
+SELECT relname FROM pg_class WHERE relnamespace = 'dest5'::regnamespace ORDER BY 1
+  = mv
+  = t1
+  = t2
+  = t3
+  = t4
+  = v
+  = x 4
+  = x 5
+  = x 6
+CREATE FOREIGN DATA WRAPPER nohandler
+CREATE SERVER s2 FOREIGN DATA WRAPPER nohandler
+IMPORT FOREIGN SCHEMA import_source FROM SERVER s2 INTO dest5
+  ERROR 55000 foreign-data wrapper "nohandler" has no handler
+DROP SERVER s1
+  ERROR 2BP01 cannot drop server s1 because other objects depend on it
+      DETAIL user mapping for postgres on server s1 depends on server s1
+  foreign table ft1 depends on server s1
+  foreign table few depends on server s1
+  foreign table empty depends on server s1
+  foreign table never depends on server s1
+  (61 lines)
+      HINT Use DROP ... CASCADE to drop the dependent objects too.

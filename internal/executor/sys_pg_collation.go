@@ -70,9 +70,9 @@ func buildPGCollationRow(uc *catalog.UserCollation) Row {
 	}
 }
 
-func pgCollationRel() storage.RelFileNode {
+func pgCollationRel(ctx *Context) storage.RelFileNode {
 	return storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
+		DBOid:  tableCatalogHeapDBOid(ctx),
 		RelOid: pgCollationRelOID,
 		Fork:   storage.MainFork,
 	}
@@ -148,9 +148,9 @@ func upsertCollationCatalogRow(ctx *Context, uc *catalog.UserCollation) error {
 	var err error
 	if old, ok := im.CollationHeapTID(uc.OID); ok {
 		oldTID := storage.ItemPointer{Block: storage.BlockNumber(old.Block), Offset: old.Offset}
-		tid, err = updateHeapRowCanonicalPG(ctx, pgCollationRel(), PGCollationColumnsPG18(), oldTID, row)
+		tid, err = updateHeapRowCanonicalPG(ctx, pgCollationRel(ctx), PGCollationColumnsPG18(), oldTID, row)
 	} else {
-		tid, err = writeHeapRowCanonical(ctx, pgCollationRel(), PGCollationColumnsPG18(), row)
+		tid, err = writeHeapRowCanonical(ctx, pgCollationRel(ctx), PGCollationColumnsPG18(), row)
 	}
 	if err != nil {
 		return err
@@ -180,7 +180,7 @@ func deleteCollationCatalogRow(ctx *Context, collOID uint32) {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return
 	}
-	stampCatalogRows(ctx, pgCollationRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgCollationRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		if len(data) < 4 {
 			return false
 		}

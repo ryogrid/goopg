@@ -3,9 +3,10 @@ package catalog
 import "testing"
 
 // TestSubscriptionRelHookJournalsEveryChange pins M0149-0061m: every
-// tablesync state change — add, advance, drop, and DROP SUBSCRIPTION — is
-// handed to the journal hook (pg_subscription_rel durability), outside the
-// registry lock (the hook may read the registry).
+// tablesync state change — add, advance and drop — is handed to the journal
+// hook (pg_subscription_rel durability), outside the registry lock (the hook
+// may read the registry). DROP SUBSCRIPTION deletes the rows in its own
+// transaction instead, so a rollback keeps them (M0149-0117).
 func TestSubscriptionRelHookJournalsEveryChange(t *testing.T) {
 	ps := NewPubSub()
 	if _, err := ps.CreateSubscription("s1", "x", []string{"p"}, "", true); err != nil {
@@ -38,7 +39,7 @@ func TestSubscriptionRelHookJournalsEveryChange(t *testing.T) {
 	if err := ps.DropSubscription("s1"); err != nil {
 		t.Fatal(err)
 	}
-	want := []ev{{10, SubRelStateInit, false}, {11, SubRelStateInit, false}, {10, SubRelStateDataCopy, false}, {11, SubRelStateInit, true}, {0, "", true}}
+	want := []ev{{10, SubRelStateInit, false}, {11, SubRelStateInit, false}, {10, SubRelStateDataCopy, false}, {11, SubRelStateInit, true}}
 	if len(got) != len(want) {
 		t.Fatalf("hook events = %v, want %v", got, want)
 	}

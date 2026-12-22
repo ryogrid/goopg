@@ -9,6 +9,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/utils/activity"
+	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor/kvcache"
 	"github.com/goopg/goopg/internal/storage/lmgr"
@@ -17,6 +18,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 )
@@ -197,6 +199,10 @@ type Context struct {
 	// even when no btree index exists. Keys are datumKey(inner_col_value);
 	// values are the projected result datum.
 	CorrSubqHashMaps map[*optimizer.SubqueryExpr]map[string]Datum
+	// partKeyExprs caches each partition key expression resolved against
+	// its partitioned table, so tuple routing resolves it once per
+	// statement, not once per row (P0-E31).
+	partKeyExprs map[parser.Expr]optimizer.Expr
 
 	// SubPlanHandles keeps each sublink's inner operator tree built
 	// (and, where safe, open) across outer rows — the Stage-9 (D4.2)
@@ -397,6 +403,15 @@ type Context struct {
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
 
+	// uniqueProbes are the passed unique checks of the row whose first datum
+	// is uniqueProbeRow, until its index entries are inserted
+	// (unique_insert.go). M0149-0124.
+	uniqueProbes   []uniqueProbe
+	uniqueProbeRow *Datum
+	// uniqueHolder is an open transaction that decides a conflict the last
+	// check found (noteKeyHolder).
+	uniqueHolder storage.TransactionID
+
 	// heapFillfactorCache memoises the `fillfactor` reloption per relation
 	// OID for this session — goopg's stand-in for the rd_options PG reads off
 	// an already-open Relation. Populated lazily by (*Context).heapFillfactor
@@ -499,6 +514,13 @@ type Context struct {
 	// cannot be applied in this context (see enterRoutineConfig).
 	PushFunctionConfig func(config []string) (pop func(), err error)
 
+	// BeginSubxact and EndSubxacts keep the connection's state in step with the
+	// subtransactions (AtEOXact_GUC, AtEOSubXact_Notify): the first is called
+	// when one starts, the second when those above depth end. Nil where there
+	// is no connection.
+	BeginSubxact func()
+	EndSubxacts  func(depth int, committed bool)
+
 	// PushSessionRole makes role ("" = superuser) the effective role for the
 	// session registry's PGC_SUSET privilege check while a SECURITY DEFINER
 	// routine runs; the returned func pops it. CheckSetPrivilege reports the
@@ -519,6 +541,11 @@ type Context struct {
 	// TEXT format then omits the "Settings:" line entirely, matching
 	// upstream's behaviour with zero modified GUCs).
 	ExplainSettings func() []SettingValue
+
+	// SettingsRows returns this session's pg_settings rows (17 columns,
+	// misc.SessionRegistry.PGSettingsRows); nil falls back to the catalog's
+	// boot-value rows. M0095-0004b3.
+	SettingsRows func() [][]string
 
 	// GetSettingDisplay and AllSettingsDisplay are the client-visible-display
 	// counterparts of GetSetting/AllSettings — unit-flagged GUCs come back
@@ -544,6 +571,14 @@ type Context struct {
 	// nil means ALTER SYSTEM is unsupported in this context. M0122-0008.
 	AlterSystem func(name, value string, set, resetAll bool) error
 
+	// LoadModule, LoadedModules and CheckSettingName are
+	// misc.SessionRegistry's LoadModule, LoadedModules and
+	// CheckAssignableName. nil without a session.
+	LoadModule       func(module string) []*misc.ValidationError
+	LoadedModules    func() []string
+	CheckSettingName func(name string) error
+	plpgsqlLoaded    bool
+
 	// ReloadConfig re-reads the configuration files into the running server
 	// (pg_reload_conf(); upstream SIGHUPs the postmaster). Wired by the
 	// server to the same path as SIGHUP / `goopg reload`; nil makes
@@ -566,13 +601,22 @@ type Context struct {
 
 	// PLpgSQLCommitChain commits (rollback=false) or rolls back (rollback=true)
 	// the current transaction and immediately begins a fresh one, updating
-	// ctx.Tx / ctx.Snap in place. It backs PL/pgSQL `COMMIT;` / `ROLLBACK;`
+	// Tx and Snap of ctx, the context the statement runs in, and of the
+	// client's statement. It backs PL/pgSQL `COMMIT;` / `ROLLBACK;`
 	// transaction-control statements in a non-atomic execution context (a
 	// top-level DO block / procedure run outside an explicit transaction). It is
-	// installed by the simple-query dispatch ONLY when the statement runs in
-	// auto-commit mode; inside an explicit BEGIN block it is nil, so the runtime
-	// raises SQLSTATE 2D000 (invalid transaction termination). M0118-0008.
-	PLpgSQLCommitChain func(rollback bool) error
+	// installed by the dispatch ONLY when the statement runs in auto-commit
+	// mode; inside an explicit BEGIN block and in a routine that a query calls
+	// it is nil, so the runtime raises SQLSTATE 2D000 (invalid transaction termination). M0118-0008.
+	PLpgSQLCommitChain func(ctx *Context, rollback bool) error
+
+	// XactCallbacks is the session's transaction callbacks (RegisterXactCallback).
+	// Nil where there is no client session, and in parallel workers.
+	XactCallbacks *XactCallbacks
+
+	// SessionModules holds what loadable modules keep for the client session.
+	// Nil where there is no client session, and in parallel workers.
+	SessionModules *SessionModules
 
 	// EnableOpportunisticPrune mirrors the enable_opportunistic_prune
 	// GUC (M0046-0002). When true, the HOT-update path calls
@@ -607,18 +651,11 @@ type Context struct {
 	// plain continuation lines in its output. M0097-0020.
 	NoticesWithDetail []NoticeWithDetail
 
-	// NoticeFlush, when non-nil, is called for each NOTICE as it is generated
-	// so the server can send it to the client in real-time (before CommandComplete).
-	// This matches PostgreSQL's behavior where NOTICE messages arrive before
-	// any blocking point. M0100-0005.
-	NoticeFlush func(string)
-	// NoticeFieldsFlush is NoticeFlush for a NOTICE with its own SQLSTATE,
-	// DETAIL and HINT fields (AddNoticeFields).
-	NoticeFieldsFlush func(code, msg, detail, hint string)
-	// WarningFieldsFlush sends a WARNING with its own SQLSTATE, DETAIL and
-	// HINT to the client at once, as ereport(WARNING) does, so it keeps its
-	// place before a later inline NOTICE (AddWarningWithHintInline).
-	WarningFieldsFlush func(code, msg, detail, hint string)
+	// SendNotice, when non-nil, sends a NOTICE or WARNING to the client at once,
+	// as ereport does, so that it arrives before anything that may block and
+	// keeps its place among the others. Without it they are queued. detail,
+	// hint and where (CONTEXT) may be empty. M0100-0005.
+	SendNotice func(severity, code, msg, detail, hint, where string)
 
 	// Warnings accumulates WARNING-severity messages emitted during statement
 	// execution (e.g. "you don't own a lock of type ExclusiveLock" from
@@ -645,28 +682,10 @@ type Context struct {
 	// the current explicit transaction.  They must not be used until COMMIT.
 	// map[enumTypeName][label]=true.  Nil when not in an explicit transaction.
 	PendingEnumValues map[string]map[string]bool
-	// PendingEnumRenames tracks ALTER TYPE … RENAME TO operations within the
-	// current explicit transaction.  On ROLLBACK, reversed in reverse order.
-	// M0097-0022.
-	PendingEnumRenames []EnumRenameEntry
 	// PendingCreatedEnums tracks enum types created via CREATE TYPE … AS ENUM
-	// within the current explicit transaction.  On ROLLBACK, created types are
-	// dropped from the catalog.  map[enumTypeName(lowercase)]=true.  M0097-0022.
+	// within the current explicit transaction, whose later ADD VALUE labels are
+	// usable at once.  map[enumTypeName(lowercase)]=true.  M0097-0022.
 	PendingCreatedEnums map[string]bool
-	// PendingCreatedComposites tracks composite types created via
-	// CREATE TYPE … AS (...) within the current explicit transaction.  On
-	// ROLLBACK, created types are dropped from the catalog so they do not
-	// outlive the aborted transaction (the enum analogue is
-	// PendingCreatedEnums).  map[compositeTypeName(lowercase)]=true.
-	// DU-002 slice 244.
-	PendingCreatedComposites map[string]bool
-	// PendingCreatedRangeTypes tracks range types created via CREATE TYPE …
-	// AS RANGE within the current explicit transaction.  On ROLLBACK,
-	// created types are dropped from the catalog so they do not outlive the
-	// aborted transaction (mirrors PendingCreatedComposites; range types had
-	// no undo tracking at all until this field was added).
-	// map[rangeTypeName(lowercase)]=true.  M0122-0007 4e follow-up.
-	PendingCreatedRangeTypes map[string]bool
 
 	// WAL exposes the cluster's WAL writer so execCommit can read the
 	// WrittenLSN after a local flush to bound the SyncRep wait. nil
@@ -735,7 +754,13 @@ type Context struct {
 	// failover is the subscription's failover option, the slot's FAILOVER
 	// (walrcv_create_slot). M0149-0072a.
 	CreateSubscriptionSlot func(subName, conninfo, slotName string, failover bool) error
-	DropSubscriptionSlot   func(subOID uint32, conninfo, slotName string) error
+	// StopSubscriptionWorker stops a subscription's apply worker and waits for
+	// it to exit (logicalrep_worker_stop). nil without a server. M0149-0117.
+	StopSubscriptionWorker func(subOID uint32)
+	// DropSubscriptionSlot also drops the slots of the table syncs of
+	// syncRels, the tables not synchronized yet, and returns the names of
+	// all slots it dropped. slotName is empty for slot_name = NONE.
+	DropSubscriptionSlot func(subOID uint32, conninfo, slotName string, syncRels []uint32) (dropped []string, err error)
 	// AlterSubscriptionSlot changes a subscription slot's two_phase /
 	// failover on its publisher (walrcv_alter_slot → ALTER_REPLICATION_SLOT);
 	// a nil option is left as it is. nil skips the publisher side.
@@ -1024,13 +1049,6 @@ type Context struct {
 	// to close over CurrentDatabaseOid. M0122-0007 4e follow-up 36.
 	PgForeignServerRows func() [][]string
 
-	// PgUserMappingsRows mirrors PgForeignServerRows above for the
-	// pg_user_mappings catalog table: it lists CurrentDatabaseOid's own
-	// CREATE USER MAPPING'd mappings rather than always DefaultDBOid's
-	// (catalog.InMemory's PGUserMappingsRowsForDBOid). Wired by the server
-	// to close over CurrentDatabaseOid. M0122-0007 4e follow-up 37.
-	PgUserMappingsRows func() [][]string
-
 	// PgCollationRows mirrors PgForeignServerRows above for the pg_collation
 	// catalog table: it lists CurrentDatabaseOid's own CREATE COLLATION'd
 	// collations (plus the shared BKI-pinned builtins) rather than always
@@ -1117,6 +1135,10 @@ type Context struct {
 	// owner's privileges for the same span. M0146-0157.
 	SecurityDefinerUser string
 
+	// CurrentExtension is the extension whose script is running
+	// (extension.c CurrentExtensionObject), 0 outside one.
+	CurrentExtension uint32
+
 	// SetSessionAuthorization, when non-nil, updates the per-connection
 	// NonSuperuserRole when SET SESSION AUTHORIZATION is executed via the
 	// parser path (multi-statement batches). The caller (operators_utility_settings)
@@ -1155,6 +1177,10 @@ type Context struct {
 	// the FATAL and tear down its own connection cleanly). M0118-0009
 	// (temp-schema-cleanup process-exit permutation).
 	TerminateBackend func(pid int32) bool
+
+	// BackendRunning reports whether a backend with that pid still exists. It is
+	// set wherever TerminateBackend is.
+	BackendRunning func(pid int32) bool
 
 	// QueueNotify, when non-nil, buffers a notification (the engine behind the
 	// pg_notify(channel, payload) SQL function) into the connection's
@@ -1413,37 +1439,30 @@ type SettingValue struct {
 }
 
 // AddNotice appends a NOTICE-severity message to the context's notice queue.
-// If NoticeFlush is set, the message is also flushed to the client immediately
-// (matching PostgreSQL's real-time notice delivery). M0100-0005.
+// With SendNotice it goes to the client immediately instead (matching
+// PostgreSQL's real-time notice delivery). M0100-0005.
 func (c *Context) AddNotice(msg string) {
-	if c.NoticeFlush != nil {
-		// Inline flush: send the notice to the client immediately so it
-		// arrives before any row-level lock wait. When NoticeFlush is wired
-		// (server path), the notice is NOT additionally buffered in Notices
-		// to avoid double-delivery at CommandComplete time.
-		c.NoticeFlush(msg)
+	if c.SendNotice != nil {
+		c.SendNotice("NOTICE", "00000", msg, "", "", "")
 		return
 	}
 	c.Notices = append(c.Notices, msg)
 }
 
 // AddNoticeFields delivers a NOTICE carrying its own SQLSTATE, DETAIL and
-// HINT (RAISE NOTICE ... USING). It goes through NoticeFieldsFlush inline,
-// like AddNotice, so it keeps its place among plain notices; with no
-// flusher wired it falls back to the buffered queues.
+// HINT (RAISE NOTICE ... USING), like AddNotice.
 func (c *Context) AddNoticeFields(code, msg, detail, hint string) {
-	if code == "" && detail == "" && hint == "" {
+	if code == "" {
+		code = "00000"
+	}
+	switch {
+	case c.SendNotice != nil:
+		c.SendNotice("NOTICE", code, msg, detail, hint, "")
+	case code == "00000" && detail == "" && hint == "":
 		c.AddNotice(msg)
-		return
+	default:
+		c.AddNoticeWithDetail(msg, detail)
 	}
-	if c.NoticeFieldsFlush != nil {
-		if code == "" {
-			code = "00000"
-		}
-		c.NoticeFieldsFlush(code, msg, detail, hint)
-		return
-	}
-	c.AddNoticeWithDetail(msg, detail)
 }
 
 // TakeNotices returns and clears the accumulated notices.
@@ -1494,17 +1513,22 @@ func (c *Context) AddWarningWithHint(code, msg, hint string) {
 	c.WarningsWithHint = append(c.WarningsWithHint, WarningWithHint{Code: code, Message: msg, Hint: hint})
 }
 
-// AddWarningWithHintInline is AddWarningWithHint sent at once through
-// WarningFieldsFlush when the server wired it (buffered otherwise), for a
-// WARNING an inline NOTICE of the same statement must follow, as in
+// AddWarningWithHintInline is AddWarningWithHint sent at once when possible,
+// for a WARNING an inline NOTICE of the same statement must follow, as in
 // REINDEX TABLE CONCURRENTLY's skipped-invalid-index WARNING before its
 // no-indexes NOTICE. M0148-0001c3a8a.
 func (c *Context) AddWarningWithHintInline(code, msg, hint string) {
-	if c.WarningFieldsFlush != nil {
-		c.WarningFieldsFlush(code, msg, "", hint)
+	c.AddWarningFields(code, msg, "", hint, "")
+}
+
+// AddWarningFields delivers a WARNING with all its fields, at once when
+// possible; where is its CONTEXT, which the queue does not keep.
+func (c *Context) AddWarningFields(code, msg, detail, hint, where string) {
+	if c.SendNotice != nil {
+		c.SendNotice("WARNING", code, msg, detail, hint, where)
 		return
 	}
-	c.AddWarningWithHint(code, msg, hint)
+	c.WarningsWithHint = append(c.WarningsWithHint, WarningWithHint{Code: code, Message: msg, Hint: hint, Detail: detail})
 }
 
 // TakeWarningsWithHint returns and clears the hint-carrying warnings.
@@ -2085,10 +2109,7 @@ func (c *Context) waitForRelationLockers(rel storage.RelFileNode) error {
 			if c.Activity != nil {
 				c.Activity.WaitEventEnd(c.ProcNum)
 			}
-			if ee := lockWaitCancelError(lockCtx.Err()); ee != nil {
-				return ee
-			}
-			return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return statementCanceled(lockCtx.Err())
 		case <-time.After(pollInterval):
 		}
 	}
@@ -2096,11 +2117,11 @@ func (c *Context) waitForRelationLockers(rel storage.RelFileNode) error {
 
 // lockWaitCancelError maps the cancellation/timeout error returned by a
 // lock-wait primitive (lockmgr.Acquire* or mvcc.WaitForXID) to the matching
-// SQLSTATE-57014 ExecError, or nil when err is not a recognised cancellation.
+// ExecError, or nil when err is not a recognised cancellation.
 // The three message variants mirror PostgreSQL exactly:
-//   - lock_timeout      → "canceling statement due to lock timeout"
-//   - statement_timeout → "canceling statement due to statement timeout"
-//   - client cancel     → "canceling statement due to user request"
+//   - lock_timeout      → 55P03 "canceling statement due to lock timeout"
+//   - statement_timeout → 57014 "canceling statement due to statement timeout"
+//   - client cancel     → 57014 "canceling statement due to user request"
 //
 // statement_timeout is the only source of a context *deadline* in goopg, so
 // context.DeadlineExceeded is reported as a statement timeout; a plain
@@ -2115,6 +2136,42 @@ func lockWaitCancelError(err error) *ExecError {
 	return nil
 }
 
+// StatementCanceled is statementCanceled for modules that wait themselves.
+func StatementCanceled(err error) error { return statementCanceled(err) }
+
+// statementCanceled is the error of a statement whose context has ended with
+// err, as ProcessInterrupts words it.
+func statementCanceled(err error) *ExecError {
+	if ee := lockWaitTimeoutError(err); ee != nil {
+		return ee
+	}
+	return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+}
+
+// NoteStatementFailed is called before the plan of a failed statement is closed.
+func (c *Context) NoteStatementFailed() {
+	if c != nil && c.afterTrigQuery != nil {
+		c.afterTrigQuery.failed = true
+	}
+}
+
+// StatementFailed says to an operator that is being closed that the transaction
+// or subtransaction aborts next. PostgreSQL does not shut the plan down then, so
+// work that the abort makes unnecessary is to be left out.
+func (c *Context) StatementFailed() bool {
+	return c.afterTrigQuery != nil && c.afterTrigQuery.failed
+}
+
+// checkInterrupts is CHECK_FOR_INTERRUPTS.
+func checkInterrupts(ctx *Context) error {
+	if ctx != nil && ctx.Ctx != nil {
+		if err := ctx.Ctx.Err(); err != nil {
+			return statementCanceled(err)
+		}
+	}
+	return nil
+}
+
 // lockWaitTimeoutError is the subset of lockWaitCancelError that recognises
 // only the two *timeout* causes — lock_timeout and statement_timeout — and
 // returns nil for a plain client cancellation. Lock-wait sites that retry on
@@ -2123,7 +2180,7 @@ func lockWaitCancelError(err error) *ExecError {
 func lockWaitTimeoutError(err error) *ExecError {
 	switch {
 	case errors.Is(err, lockwait.ErrLockTimeout):
-		return &ExecError{Code: "57014", Message: "canceling statement due to lock timeout"}
+		return &ExecError{Code: "55P03", Message: "canceling statement due to lock timeout"}
 	case errors.Is(err, context.DeadlineExceeded):
 		return &ExecError{Code: "57014", Message: "canceling statement due to statement timeout"}
 	default:
@@ -2228,7 +2285,9 @@ func NewContext() *Context {
 // open savepoint), the session's cached tx.XID is updated too so
 // later savepoint AllocateSubXid calls see the real parent XID.
 func (c *Context) MaterializeWriterXID() error {
-	if c.Tx.XID != storage.InvalidTransactionID {
+	sess, _ := c.Session.(*BasicSession)
+	needSub := sess != nil && sess.subXidPending
+	if c.Tx.XID != storage.InvalidTransactionID && !needSub {
 		// Already materialized (or pre-stamped, e.g. the frozen-xid compat
 		// paths) — no manager needed. B1.1 moved this check ahead of the
 		// TxnMgr guard so pre-stamped contexts work without one.
@@ -2248,15 +2307,16 @@ func (c *Context) MaterializeWriterXID() error {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
 	c.Tx.XID = xid
-	if sess, ok := c.Session.(*BasicSession); ok {
+	if sess != nil {
 		sess.OnTopLevelXIDAssigned(xid)
+	}
+	if needSub {
+		if err := sess.assignSubXids(c.TxnMgr, xid); err != nil {
+			return &ExecError{Code: "XX000", Message: err.Error()}
+		}
 	}
 	return nil
 }
-
-// EnumRenameEntry records one ALTER TYPE … RENAME TO operation for transactional rollback.
-// OldName and NewName are lowercase. M0097-0022.
-type EnumRenameEntry struct{ OldName, NewName string }
 
 // sessionUniqueIDer is satisfied by *config.SessionRegistry (and test doubles).
 // It exposes the stable per-connection identity without the executor importing

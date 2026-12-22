@@ -1,0 +1,117 @@
+# setup
+SET timezone = 'UTC'
+  SET
+CREATE TABLE t (a int, b varchar(10), f float8, d date, z timestamptz, n numeric(6,2), y bytea)
+  CREATE TABLE
+INSERT INTO t SELECT g, '0' || g, g / 4.0, date '2020-01-01' + g, timestamptz '2020-01-01 00:00:00+00' + g * interval '1 hour', g, '\x0a' FROM generate_series(1, 5) g
+  INSERT 0 5
+# DECLARE needs a transaction block
+DECLARE c CURSOR FOR SELECT a FROM t
+  ERROR 25P01 DECLARE CURSOR can only be used in transaction blocks
+FETCH 1 FROM c
+  ERROR 34000 cursor "c" does not exist
+CLOSE c
+  ERROR 34000 cursor "c" does not exist
+BEGIN
+  BEGIN
+DECLARE c CURSOR FOR SELECT * FROM t ORDER BY a
+  DECLARE CURSOR
+FETCH 2 FROM c
+  = 1|01|0.25|2020-01-02|2020-01-01 01:00:00+00|1.00|\x0a
+  = 2|02|0.5|2020-01-03|2020-01-01 02:00:00+00|2.00|\x0a
+  FETCH 2
+FETCH c
+  = 3|03|0.75|2020-01-04|2020-01-01 03:00:00+00|3.00|\x0a
+  FETCH 1
+MOVE 1 FROM c
+  MOVE 1
+FETCH ALL FROM c
+  = 5|05|1.25|2020-01-06|2020-01-01 05:00:00+00|5.00|\x0a
+  FETCH 1
+FETCH 1 FROM c
+  FETCH 0
+FETCH BACKWARD 2 FROM c
+  = 5|05|1.25|2020-01-06|2020-01-01 05:00:00+00|5.00|\x0a
+  = 4|04|1|2020-01-05|2020-01-01 04:00:00+00|4.00|\x0a
+  FETCH 2
+MOVE BACKWARD ALL IN c
+  MOVE 3
+FETCH 1 FROM c
+  = 1|01|0.25|2020-01-02|2020-01-01 01:00:00+00|1.00|\x0a
+  FETCH 1
+CLOSE c
+  CLOSE CURSOR
+DECLARE c CURSOR FOR SELECT * FROM t
+  DECLARE CURSOR
+FETCH 2 FROM c
+  = 1|01|0.25|2020-01-02|2020-01-01 01:00:00+00|1.00|\x0a
+  = 2|02|0.5|2020-01-03|2020-01-01 02:00:00+00|2.00|\x0a
+  FETCH 2
+UPDATE t SET b = $1 WHERE CURRENT OF c | 007
+  types 1043
+  UPDATE 1
+SELECT a, b FROM t WHERE b = $1 | 007
+  types 25
+  = 2|007
+  SELECT 1
+CLOSE c
+  CLOSE CURSOR
+COMMIT
+  COMMIT
+# parameters
+BEGIN
+  BEGIN
+DECLARE p CURSOR FOR SELECT a, b, $2 FROM t WHERE b = $1 OR a > $3 ORDER BY a | 007 | 0x | 3
+  types 25 25 23
+  DECLARE CURSOR
+FETCH ALL FROM p
+  = 2|007|0x
+  = 4|04|0x
+  = 5|05|0x
+  FETCH 3
+CLOSE ALL
+  CLOSE CURSOR ALL
+DECLARE q CURSOR FOR SELECT 1 / (a - 2) FROM t WHERE a < 3
+  DECLARE CURSOR
+FETCH 1 FROM q
+  = -1
+  FETCH 1
+FETCH 1 FROM q
+  ERROR 22012 division by zero
+FETCH 1 FROM q
+  ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+  ROLLBACK
+FETCH 1 FROM q
+  ERROR 34000 cursor "q" does not exist
+# WITH HOLD
+DECLARE h CURSOR WITH HOLD FOR SELECT a FROM t WHERE a < $1 ORDER BY a | 3
+  types 23
+  DECLARE CURSOR
+FETCH ALL FROM h
+  = 1
+  = 2
+  FETCH 2
+MOVE BACKWARD ALL IN h
+  MOVE 2
+FETCH 1 FROM h
+  = 1
+  FETCH 1
+CLOSE h
+  CLOSE CURSOR
+CLOSE h
+  ERROR 34000 cursor "h" does not exist
+BEGIN
+  BEGIN
+DECLARE x CURSOR FOR SELECT nosuch FROM t
+  ERROR 42703 column "nosuch" does not exist
+ROLLBACK
+  ROLLBACK
+BEGIN
+  BEGIN
+DECLARE x CURSOR FOR SELECT 1
+  DECLARE CURSOR
+DECLARE x CURSOR FOR SELECT 1
+  ERROR 42P03 cursor "x" already exists
+ROLLBACK
+  ROLLBACK

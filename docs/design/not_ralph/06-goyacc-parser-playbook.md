@@ -523,7 +523,8 @@ and neither is a gap to be closed:
   these would be dead code.
 - **Parse-and-ignore token walks.** `CREATE`/`ALTER OPERATOR`, TEXT SEARCH,
   `CREATE CAST`, `CREATE RULE`, `CREATE AGGREGATE`, `CREATE STATISTICS`,
-  `ALTER DEFAULT PRIVILEGES`, FOREIGN/SERVER/CONVERSION. Their handlers end in
+  `ALTER DEFAULT PRIVILEGES`, CONVERSION. (Foreign data DDL was on this
+  list until it was ported as real rules, `foreign_stmt`.) Their handlers end in
   `parseSkipToSemicolon` and therefore accept arbitrary token soup. **A real
   grammar for them would be STRICTER than what ships.** goopg does not execute
   these — they exist to round-trip DDL for pg_dump — so porting one can only

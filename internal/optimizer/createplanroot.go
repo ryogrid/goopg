@@ -479,9 +479,9 @@ func boundaryWalkChildren(n Node) []Node {
 	case *NestedLoopIndexJoin:
 		return []Node{x.Outer, x.Inner}
 	case *Update:
-		return []Node{x.Child}
+		return append([]Node{x.Child}, x.Members...)
 	case *Delete:
-		return []Node{x.Child}
+		return append([]Node{x.Child}, x.Members...)
 	case *Insert:
 		return []Node{x.Source}
 	}

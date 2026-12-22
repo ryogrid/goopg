@@ -19,6 +19,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 type builtinSRFFunc func(ctx *Context, args []Datum) ([]Row, error)
@@ -31,6 +32,30 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 	"pg_logical_slot_peek_binary_changes": pgLogicalSlotPeekBinaryChanges,
 	"pg_logical_slot_get_changes":         pgLogicalSlotGetChanges,
 	"pg_logical_slot_peek_changes":        pgLogicalSlotPeekChanges,
+
+	"pg_timezone_names": pgTimezoneNames,
+
+	"pg_get_loaded_modules":           pgGetLoadedModules,
+	"pg_available_extensions":         pgAvailableExtensions,
+	"pg_available_extension_versions": pgAvailableExtensionVersions,
+	"pg_extension_update_paths":       pgExtensionUpdatePaths,
+}
+
+// pgTimezoneNames is datetime.c pg_timezone_names(): every zone of the tz
+// database with its abbreviation, UTC offset and DST flag at the current
+// time — the rows the pg_timezone_names view shows. M0095-0004d1.
+func pgTimezoneNames(_ *Context, _ []Datum) ([]Row, error) {
+	zones := misc.TimezoneNames(time.Now())
+	rows := make([]Row, 0, len(zones))
+	for _, z := range zones {
+		rows = append(rows, Row{
+			NewStringDatum(z.Name),
+			NewStringDatum(z.Abbrev),
+			NewIntervalDatumFull(0, 0, int64(z.Offset)*1_000_000),
+			NewBoolDatum(z.IsDST),
+		})
+	}
+	return rows, nil
 }
 
 // builtinSRFNotStrict names the functions whose NULL arguments are
@@ -60,6 +85,9 @@ func (o *builtinSRFScanOp) Open(ctx *Context) error {
 	fn, ok := builtinSRFFuncs[o.plan.Func]
 	if !ok {
 		return &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", o.plan.Func)}
+	}
+	if err := checkBuiltinExecute(ctx, o.plan.Func, len(o.plan.Args)); err != nil {
+		return err
 	}
 	// Correlated arguments see the current lateral outer row, as in
 	// fromRegexpSplitToTableOp.Open.
@@ -95,6 +123,9 @@ func builtinSRFSetofValues(name string, args []Datum, ctx *Context) ([]Datum, er
 	fn, ok := builtinSRFFuncs[name]
 	if !ok {
 		return nil, &ExecError{Code: "0A000", Message: fmt.Sprintf("table-valued function %q not supported", name)}
+	}
+	if err := checkBuiltinExecute(ctx, name, len(args)); err != nil {
+		return nil, err
 	}
 	for _, d := range args {
 		if d.IsNull() && !builtinSRFNotStrict[name] {

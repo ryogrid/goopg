@@ -74,9 +74,10 @@ func buildPGSubscriptionRow(sub *catalog.Subscription) Row {
 	if sub.Origin != "" {
 		origin = sub.Origin
 	}
+	dbOID := sub.DatabaseOID()
 	return Row{
 		NewIntDatum(int64(sub.OID)),   // oid
-		NewIntDatum(int64(sub.DBOid)), // subdbid
+		NewIntDatum(int64(dbOID)),     // subdbid
 		skipLSN,                       // subskiplsn (M0149-0071b)
 		NewStringDatum(sub.Name),      // subname
 		NewIntDatum(int64(owner)),     // subowner

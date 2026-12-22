@@ -1,0 +1,1977 @@
+# setup
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+CREATE TYPE pair AS (a int, b text)
+CREATE DOMAIN pos AS int CHECK (VALUE > 0)
+CREATE FOREIGN TABLE ft1 (c1 int OPTIONS (column_name 'C 1'), c2 int NOT NULL, c3 text, c4 timestamptz, c5 timestamp, c6 varchar(10), c7 char(10)) SERVER s1 OPTIONS (schema_name 'S 1', table_name 'T 1')
+CREATE FOREIGN TABLE small (a int, b text) SERVER s1
+CREATE FOREIGN TABLE small2 (a int, b text) SERVER s1 OPTIONS (table_name 'small', fetch_size '2')
+CREATE FOREIGN TABLE ftempty (a int, b text) SERVER s1 OPTIONS (table_name 'empty')
+CREATE FOREIGN TABLE bad (a int, b text) SERVER s1
+CREATE FOREIGN TABLE diverr (a int, b int) SERVER s1
+CREATE FOREIGN TABLE slow (a int) SERVER s1
+CREATE FOREIGN TABLE nosuch (a int) SERVER s1
+CREATE FOREIGN TABLE renamed (x int OPTIONS (column_name 'Other Name'), "select" text) SERVER s1
+CREATE FOREIGN TABLE colls (a text COLLATE "C", b text) SERVER s1
+CREATE FOREIGN TABLE types (id int, i2 int2, i8 int8, f4 float4, f8 float8, n numeric, n2 numeric(10,2), b bool, t text, vc varchar(5), c char(5), nm name, qc "char", ba bytea, d date, ti time, tiz timetz, ts timestamp, tsz timestamptz, ts0 timestamp(0), iv interval, u uuid, j json, jb jsonb, x text, inet inet, cidr cidr, mac macaddr, mac8 macaddr8, bi bit(4), vb varbit, m money, o oid, pt point, ls lseg, bx box, pa path, po polygon, li line, ci circle, tsv tsvector, tsq tsquery, lsn pg_lsn, xi xid, r4 int4range, nr numrange, tr tstzrange, dr daterange, mr int4multirange, ia int[], ta text[], na numeric[], da date[], tza timestamptz[], ba2 bytea[], ba3 bool[], e mood, ea mood[], p pair, pas pair[], dom pos) SERVER s1
+CREATE TABLE loc (a int, b text)
+INSERT INTO loc VALUES (1, 'one'), (2, 'two'), (2, 'zwei'), (4, 'four'), (NULL, NULL)
+# basic scans
+SELECT * FROM small
+  = 1|one
+  = 2|two
+  = 3|NULL
+  = NULL|none
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small
+  = 1|one
+  = 2|two
+  = 3|NULL
+  = NULL|none
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT b FROM small
+  = one
+  = two
+  = NULL
+  = none
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT 1 FROM small
+  = 1
+  (4 times)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT count(*) FROM small
+  = 4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM ftempty
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.empty
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small LIMIT 1
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small LIMIT 1::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small LIMIT 0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small LIMIT 0::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM renamed
+  = 1|r
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT "Other Name", "select" FROM public.renamed
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT small FROM small
+  = (1,one)
+  = (2,two)
+  = (3,)
+  = (,none)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT small.*, small IS NULL FROM small
+  = 1|one|f
+  = 2|two|f
+  = 3|NULL|f
+  = NULL|none|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.a, x.q FROM small AS x(a, q)
+  = 1|one
+  = 2|two
+  = 3|NULL
+  = NULL|none
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, a FROM small
+  = small|1
+  = small|2
+  = small|3
+  = small|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT ctid, a FROM small
+  = (0,1)|1
+  = (0,2)|2
+  = (0,3)|3
+  = (0,4)|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, ctid FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT ctid, tableoid::regclass, * FROM small WHERE ctid = '(0,2)'
+  = (0,2)|small|2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM public.small WHERE ((ctid = '(0,2)'))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM small
+  Foreign Scan on public.small
+  Remote SQL: SELECT a, b FROM public.small
+\sql SELECT 1 FROM small
+  Foreign Scan on public.small
+  Remote SQL: SELECT NULL FROM public.small
+\sql SELECT count(*) FROM small
+  Remote SQL: SELECT count(*) FROM public.small
+\sql SELECT small FROM small
+  Foreign Scan on public.small
+  Remote SQL: SELECT a, b FROM public.small
+\sql SELECT ctid, b FROM small
+  Foreign Scan on public.small
+  Remote SQL: SELECT b, ctid FROM public.small
+\sql SELECT * FROM renamed
+  Foreign Scan on public.renamed
+  Remote SQL: SELECT "Other Name", "select" FROM public.renamed
+\sql SELECT * FROM small WHERE ctid = '(0,2)'
+  Foreign Scan on public.small
+  Remote SQL: SELECT a, b FROM public.small WHERE ((ctid = '(0,2)'))
+# fetch_size
+SELECT * FROM small2
+  = 1|one
+  = 2|two
+  = 3|NULL
+  = NULL|none
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small2 LIMIT 2
+  = 1|one
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small LIMIT 2::bigint
+  s1: FETCH 2 FROM c1
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small2 LIMIT 3
+  = 1|one
+  = 2|two
+  = 3|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small LIMIT 3::bigint
+  s1: FETCH 2 FROM c1
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT count(*) FROM ft1
+  = 1000
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM "S 1"."T 1"
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 OPTIONS (ADD fetch_size '1000')
+SELECT count(*) FROM ft1
+  = 1000
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM "S 1"."T 1"
+  s1: FETCH 1000 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 OPTIONS (SET fetch_size '999')
+SELECT count(*), sum(c1) FROM ft1
+  = 1000|500500
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*), sum("C 1") FROM "S 1"."T 1"
+  s1: FETCH 999 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 OPTIONS (SET fetch_size '1001')
+SELECT count(*), sum(c1) FROM ft1
+  = 1000|500500
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*), sum("C 1") FROM "S 1"."T 1"
+  s1: FETCH 1001 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE ft1 OPTIONS (DROP fetch_size)
+ALTER SERVER s1 OPTIONS (ADD fetch_size '3')
+SELECT * FROM small
+  = 1|one
+  = 2|two
+  = 3|NULL
+  = NULL|none
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 3 FROM c1
+  s1: FETCH 3 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small2
+  = 1|one
+  = 2|two
+  = 3|NULL
+  = NULL|none
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER SERVER s1 OPTIONS (DROP fetch_size)
+# types
+SELECT id, i2, i8, f4, f8, n, n2, b, t, vc, c, nm, qc, ba, d, ti, tiz, ts, tsz, ts0, iv FROM types
+  = 1|-5|9007199254740993|1.1|0.1|12345678901234567890.123456789|1.50|t|tab	here "q" 's' \ é|ab|ab   |Name|q|\x00ff5c|2020-02-29|12:34:56.789|12:34:56+05:30|2020-02-29 12:34:56.123456|2020-02-29 12:34:56.5+00|2020-02-29 12:34:57|1 year 2 mons -3 days +04:05:06.7
+  = 2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+  = 3|NULL|NULL|NaN|-Infinity|NaN|NULL|NULL||NULL|NULL|NULL|NULL|NULL|infinity|NULL|NULL|-infinity|infinity|NULL|-1 days -00:00:01
+  = 4|NULL|-9223372036854775808|1e-37|1.7976931348623157e+308|-Infinity|NULL|NULL|w*9000|NULL|NULL|NULL|NULL|NULL|0044-03-15 BC|NULL|NULL|0001-01-01 00:00:00 BC|1883-11-18 12:00:00+00|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, i2, i8, f4, f8, n, n2, b, t, vc, c, nm, qc, ba, d, ti, tiz, ts, tsz, ts0, iv FROM public.types
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT id, u, j, jb, x, inet, cidr, mac, mac8, bi, vb, m, o, pt, ls, bx, pa, po, li, ci, tsv, tsq, lsn, xi FROM types
+  = 1|a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|{"a" : 1}|{"a": null, "b": [1, 2]}|<a>1</a>|10.1.2.3/8|10.0.0.0/8|08:00:2b:01:02:03|08:00:2b:01:02:03:04:05|1010|10101|$1,234.50|4294967295|(1.5,2)|[(0,0),(1,1)]|(1,1),(0,0)|[(0,0),(1,1)]|((0,0),(1,1),(1,0))|{1,2,3}|<(1,2),3>|'a':1 'b':2|'a' & 'b'|16/B374D848|7
+  = 2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+  = 3|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+  = 4|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, u, j, jb, x, inet, cidr, mac, mac8, bi, vb, m, o, pt, ls, bx, pa, po, li, ci, tsv, tsq, lsn, xi FROM public.types
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT id, r4, nr, tr, dr, mr, ia, ta, na, da, tza, ba2, ba3, e, ea, p, pas, dom FROM types
+  = 1|[1,5)|(1.5,)|["2020-01-01 00:00:00+00","2020-01-02 00:00:00+00")|[2020-01-01,2020-01-06)|{[1,3),[5,7)}|{1,NULL,3}|{a,"b c",NULL,"NULL"}|{1.50,2}|{2020-02-29,infinity}|{"2020-02-29 12:00:00+00"}|{"\\x00ff"}|{t,f}|ok|{sad,happy}|(1,"x y")|{"(1,a)","(,)"}|5
+  = 2|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+  = 3|NULL|NULL|NULL|NULL|NULL|{}|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+  = 4|NULL|NULL|NULL|NULL|NULL|{{7,8},{9,10}}|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, r4, nr, tr, dr, mr, ia, ta, na, da, tza, ba2, ba3, e, ea, p, pas, dom FROM public.types
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT id, pg_typeof(iv), i8 + 1, f8 * 2, n + 1, length(vc), c || '|', d + 1, ts + iv, tsz, ia[1], ta[2], (p).b, dom + 1, e > 'sad', r4 @> 2, jb -> 'b' -> 1 FROM types WHERE id < 3
+  = 1|interval|9007199254740994|0.2|12345678901234567891.123456789|2|ab||2020-03-01|2021-04-26 16:40:02.823456|2020-02-29 12:34:56.5+00|1|b c|x y|6|t|t|2
+  = 2|interval|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, i8, f8, n, vc, c, d, ts, tsz, iv, jb, r4, ia, ta, e, p, dom FROM public.types WHERE ((id < 3))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT types FROM types WHERE id = 2
+  = (2,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, i2, i8, f4, f8, n, n2, b, t, vc, c, nm, qc, ba, d, ti, tiz, ts, tsz, ts0, iv, u, j, jb, x, inet, cidr, mac, mac8, bi, vb, m, o, pt, ls, bx, pa, po, li, ci, tsv, tsq, lsn, xi, r4, nr, tr, dr, mr, ia, ta, na, da, tza, ba2, ba3, e, ea, p, pas, dom FROM public.types WHERE ((id = 2))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SET datestyle = 'German, DMY'
+SET intervalstyle = 'iso_8601'
+SET timezone = 'Asia/Tokyo'
+SET extra_float_digits = 0
+SET bytea_output = 'escape'
+SELECT f4, f8, ba, d, tiz, ts, tsz, iv, da, tza, tr FROM types WHERE id = 1
+  = 1.1|0.1|\000\377\\|29.02.2020|12:34:56+05:30|29.02.2020 12:34:56.123456|29.02.2020 21:34:56.5 JST|P1Y2M-3DT4H5M6.7S|{29.02.2020,infinity}|{"29.02.2020 21:00:00 JST"}|["01.01.2020 09:00:00 JST","02.01.2020 09:00:00 JST")
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT f4, f8, ba, d, tiz, ts, tsz, iv, tr, da, tza FROM public.types WHERE ((id = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT count(*) FROM types WHERE tsz = '29.02.2020 21:34:56.5' AND iv = 'P1Y2M-3DT4H5M6.7S'
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM public.types WHERE ((tsz = '2020-02-29 21:34:56.5+09')) AND ((iv = '1 year 2 mons -3 days +04:05:06.7'))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\ext SELECT id FROM types WHERE tsz = $1::timestamptz AND f8 < $2::float8 AND iv = $3::interval | 29.02.2020 21:34:56.5 | 0.30000000000000004 | P1Y2M-3DT4H5M6.7S
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.types WHERE ((f8 < 0.30000000000000004::double precision)) AND ((tsz = '2020-02-29 21:34:56.5+09')) AND ((iv = '1 year 2 mons -3 days +04:05:06.7'))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+RESET datestyle
+RESET intervalstyle
+SET timezone = 'UTC'
+RESET extra_float_digits
+RESET bytea_output
+# conversion errors
+SELECT * FROM bad
+  ERROR 22P02 invalid input syntax for type integer: "oops"
+      CONTEXT column "a" of foreign table "bad"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.bad
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+SELECT b FROM bad
+  = x
+  = y
+  = z
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.bad
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a FROM bad AS x(a) WHERE b = 'z'
+  ERROR 22P02 invalid input syntax for type integer: "oops"
+      CONTEXT column "a" of foreign table "x"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.bad WHERE ((b = 'z'))
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+SELECT count(a) FROM (SELECT a FROM bad OFFSET 0) s
+  ERROR 22P02 invalid input syntax for type integer: "oops"
+      CONTEXT column "a" of foreign table "bad"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.bad
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+CREATE FOREIGN TABLE neg (id int, i2 pos OPTIONS (column_name 'i2')) SERVER s1 OPTIONS (table_name 'types')
+SELECT * FROM neg
+  ERROR 23514 value for domain pos violates check constraint "pos_check"
+      CONTEXT column "i2" of foreign table "neg"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, i2 FROM public.types
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+CREATE FOREIGN TABLE small_enum (a int, b mood) SERVER s1 OPTIONS (table_name 'small')
+SELECT * FROM small_enum
+  ERROR 22P02 invalid input value for enum mood: "one"
+      CONTEXT column "b" of foreign table "small_enum"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+CREATE FOREIGN TABLE cut (id int, t varchar(3), n2 numeric(2,1), ts0 timestamp(0)) SERVER s1 OPTIONS (table_name 'types')
+SELECT * FROM cut WHERE id < 3
+  ERROR 22001 value too long for type character varying(3)
+      CONTEXT column "t" of foreign table "cut"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, t, n2, ts0 FROM public.types WHERE ((id < 3))
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+SELECT * FROM cut WHERE id = 4
+  ERROR 22001 value too long for type character varying(3)
+      CONTEXT column "t" of foreign table "cut"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, t, n2, ts0 FROM public.types WHERE ((id = 4))
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+SELECT small_enum FROM small_enum
+  ERROR 22P02 invalid input value for enum mood: "one"
+      CONTEXT column "b" of foreign table "small_enum"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+# remote errors
+SELECT * FROM nosuch
+  ERROR 42P01 relation "public.nosuch" does not exist
+      CONTEXT remote SQL command: SELECT a FROM public.nosuch
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: ABORT TRANSACTION
+SELECT * FROM diverr
+  ERROR 22012 division by zero
+      CONTEXT remote SQL command: SELECT a, b FROM public.diverr
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.diverr
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+SELECT * FROM diverr LIMIT 1
+  = 1|0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.diverr LIMIT 1::bigint
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+BEGIN
+SELECT count(b) FROM (SELECT b FROM diverr OFFSET 0) s
+  ERROR 22012 division by zero
+      CONTEXT remote SQL command: SELECT b FROM public.diverr
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.diverr
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+SELECT 1
+  ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+BEGIN
+SELECT a FROM small WHERE a = 1
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+SAVEPOINT s
+SELECT * FROM nosuch
+  ERROR 42P01 relation "public.nosuch" does not exist
+      CONTEXT remote SQL command: SELECT a FROM public.nosuch
+  s1: SAVEPOINT s2
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+ROLLBACK TO s
+SELECT a FROM small WHERE a = 2
+  = 2
+  s1: SAVEPOINT s2
+  s1: DECLARE c3 CURSOR FOR SELECT a FROM public.small WHERE ((a = 2))
+  s1: FETCH 100 FROM c3
+  s1: CLOSE c3
+RELEASE s
+  s1: RELEASE SAVEPOINT s2
+SELECT a FROM small WHERE a = 3
+  = 3
+  s1: DECLARE c4 CURSOR FOR SELECT a FROM public.small WHERE ((a = 3))
+  s1: FETCH 100 FROM c4
+  s1: CLOSE c4
+COMMIT
+  s1: COMMIT TRANSACTION
+BEGIN
+SAVEPOINT s
+SELECT a FROM small WHERE a = 1
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+ROLLBACK TO s
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+SELECT a FROM small WHERE a = 2
+  = 2
+  s1: SAVEPOINT s2
+  s1: DECLARE c2 CURSOR FOR SELECT a FROM public.small WHERE ((a = 2))
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c2
+COMMIT
+  s1: RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+\cancel SELECT * FROM slow
+  ERROR 57014 canceling statement due to user request
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.slow
+  s1: FETCH 100 FROM c1
+  s1: ABORT TRANSACTION
+SELECT a FROM small WHERE a = 1
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+BEGIN
+SAVEPOINT s
+\cancel SELECT * FROM slow
+  ERROR 57014 canceling statement due to user request
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.slow
+  s1: FETCH 100 FROM c1
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+ROLLBACK TO s
+SELECT a FROM small WHERE a = 1
+  = 1
+  s1: SAVEPOINT s2
+  s1: DECLARE c2 CURSOR FOR SELECT a FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c2
+COMMIT
+  s1: RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+# local conditions
+CREATE FUNCTION odd(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 % 2 = 1'
+CREATE FUNCTION isodd(i int) RETURNS bool LANGUAGE plpgsql IMMUTABLE AS 'BEGIN RETURN i % 2 = 1; END'
+\sql SELECT * FROM small WHERE isodd(a)
+  Foreign Scan on public.small
+  Filter: isodd(small.a)
+  Remote SQL: SELECT a, b FROM public.small
+SELECT * FROM small WHERE isodd(a)
+  = 1|one
+  = 3|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\sql SELECT b FROM small WHERE isodd(a) AND a > 1
+  Foreign Scan on public.small
+  Filter: isodd(small.a)
+  Remote SQL: SELECT a, b FROM public.small WHERE ((a > 1))
+SELECT b FROM small WHERE isodd(a) AND a > 1
+  = NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a > 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\sql SELECT b FROM small WHERE random() > 2 AND a = 1
+  Foreign Scan on public.small
+  Filter: (random() > '2'::double precision)
+  Remote SQL: SELECT b FROM public.small WHERE ((a = 1))
+\sql SELECT * FROM small WHERE false
+  One-Time Filter: false
+SELECT * FROM small WHERE false
+SELECT * FROM small WHERE now() < '1990-01-01'
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM small WHERE now() < '1990-01-01'
+  One-Time Filter: (now() < '1990-01-01 00:00:00+00'::timestamp with time zone)
+  Foreign Scan on public.small
+  Remote SQL: SELECT a, b FROM public.small
+\sql SELECT * FROM small WHERE b = current_user
+  Foreign Scan on public.small
+  Filter: (small.b = CURRENT_USER)
+  Remote SQL: SELECT a, b FROM public.small
+\sql SELECT * FROM ft1 WHERE c4 < now()
+  Foreign Scan on public.ft1
+  Filter: (ft1.c4 < now())
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+\sql SELECT * FROM ft1 WHERE c4 < '2020-01-01'::timestamp
+  Foreign Scan on public.ft1
+  Filter: (ft1.c4 < '2020-01-01 00:00:00'::timestamp without time zone)
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+\sql SELECT * FROM colls WHERE a < b
+  Foreign Scan on public.colls
+  Remote SQL: SELECT a, b FROM public.colls WHERE ((a < b))
+\sql SELECT * FROM colls WHERE a = 'a' AND b < 'x' COLLATE "C"
+  Foreign Scan on public.colls
+  Filter: (colls.b < 'x'::text COLLATE "C")
+  Remote SQL: SELECT a, b FROM public.colls WHERE ((a = 'a'))
+\sql SELECT * FROM colls WHERE a < 'b'
+  Foreign Scan on public.colls
+  Remote SQL: SELECT a, b FROM public.colls WHERE ((a < 'b'))
+\sql SELECT * FROM types WHERE e = 'ok'
+  Foreign Scan on public.types
+  Filter: (types.e = 'ok'::mood)
+  Remote SQL: SELECT id, i2, i8, f4, f8, n, n2, b, t, vc, c, nm, qc, ba, d, ti, tiz, ts, tsz, ts0, iv, u, j, jb, x, inet, cidr, mac, mac8, bi, vb, m, o, pt, ls, bx, pa, po, li, ci, tsv, tsq, lsn, xi, r4, nr, tr, dr, mr, ia, ta, na, da, tza, ba2, ba3, e, ea, p, pas, dom FROM public.types
+\sql SELECT * FROM types WHERE p = ROW(1, 'x')::pair
+  Foreign Scan on public.types
+  Filter: (types.p = '(1,x)'::pair)
+  Remote SQL: SELECT id, i2, i8, f4, f8, n, n2, b, t, vc, c, nm, qc, ba, d, ti, tiz, ts, tsz, ts0, iv, u, j, jb, x, inet, cidr, mac, mac8, bi, vb, m, o, pt, ls, bx, pa, po, li, ci, tsv, tsq, lsn, xi, r4, nr, tr, dr, mr, ia, ta, na, da, tza, ba2, ba3, e, ea, p, pas, dom FROM public.types
+# rescans
+SET enable_hashjoin = off
+SET enable_mergejoin = off
+SET enable_material = off
+SELECT l.a, s.b FROM loc l, small2 s WHERE l.a = s.a
+  = 1|one
+  = 2|two
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT l.a, (SELECT b FROM small2 s WHERE s.a = l.a) FROM loc l
+  = 1|one
+  = 2|two
+  = 2|two
+  = 4|NULL
+  = NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = '1']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = '2']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = '2']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = '4']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = NULL]
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\sql SELECT l.a, (SELECT b FROM small2 s WHERE s.a = l.a) FROM loc l
+  Foreign Scan on public.small2 s
+  Remote SQL: SELECT b FROM public.small WHERE ((a = $1::integer))
+SELECT l.a, (SELECT count(*) FROM (SELECT * FROM small2 s OFFSET 0) x WHERE x.a > 1 OR l.a IS NULL) FROM loc l
+  = 1|2
+  = 2|2
+  = 2|2
+  = 4|2
+  = NULL|4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT l.a, x.b FROM loc l, LATERAL (SELECT b FROM small2 s WHERE s.a >= l.a ORDER BY a LIMIT 1) x
+  = 1|one
+  = 2|two
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a >= $1::integer)) ORDER BY a ASC NULLS LAST LIMIT 1::bigint [$1 = '1']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a >= $1::integer)) ORDER BY a ASC NULLS LAST LIMIT 1::bigint [$1 = '2']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a >= $1::integer)) ORDER BY a ASC NULLS LAST LIMIT 1::bigint [$1 = '2']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a >= $1::integer)) ORDER BY a ASC NULLS LAST LIMIT 1::bigint [$1 = '4']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a >= $1::integer)) ORDER BY a ASC NULLS LAST LIMIT 1::bigint [$1 = NULL]
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT l.a, x.b FROM loc l LEFT JOIN LATERAL (SELECT b FROM small2 s WHERE s.a = l.a OFFSET 0) x ON true
+  = 1|one
+  = 2|two
+  = 2|two
+  = 4|NULL
+  = NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = '1']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = '2']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = '2']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = '4']
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = NULL]
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM small2 s WHERE s.a = l.a)
+  = 2
+  = 2
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT l.a FROM loc l WHERE l.a NOT IN (SELECT a FROM small2 s WHERE s.a IS NOT NULL)
+  = 4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small WHERE ((a IS NOT NULL))
+  s1: FETCH 2 FROM c1
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT b FROM small WHERE a = (SELECT max(a) FROM loc WHERE a < 3)
+  = two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\sql SELECT b FROM small WHERE a = (SELECT max(a) FROM loc WHERE a < 3)
+  Foreign Scan on public.small
+  Remote SQL: SELECT b FROM public.small WHERE ((a = $1::integer))
+  Filter: (loc.a < 3)
+SELECT b FROM small WHERE a IN (SELECT a FROM loc)
+  = one
+  = two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT g, (SELECT s.b FROM small s WHERE s.a = g LIMIT 1) FROM generate_series(1, 3) g
+  = 1|one
+  = 2|two
+  = 3|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) LIMIT 1::bigint [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) LIMIT 1::bigint [$1 = '2']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = $1::integer)) LIMIT 1::bigint [$1 = '3']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+RESET enable_hashjoin
+RESET enable_mergejoin
+RESET enable_material
+# cursors
+BEGIN
+DECLARE a CURSOR FOR SELECT * FROM small2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+FETCH 1 FROM a
+  = 1|one
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 2 FROM c1
+FETCH 2 FROM a
+  = 2|two
+  = 3|NULL
+  s1: FETCH 2 FROM c1
+FETCH ALL FROM a
+  = NULL|none
+  s1: FETCH 2 FROM c1
+FETCH 1 FROM a
+CLOSE a
+  s1: CLOSE c1
+DECLARE a SCROLL CURSOR FOR SELECT * FROM small2 ORDER BY a
+FETCH 3 FROM a
+  = 1|one
+  = 2|two
+  = 3|NULL
+  s1: DECLARE c2 CURSOR FOR SELECT a, b FROM public.small ORDER BY a ASC NULLS LAST
+  s1: FETCH 2 FROM c2
+  s1: FETCH 2 FROM c2
+FETCH BACKWARD 2 FROM a
+  = 2|two
+  = 1|one
+MOVE FIRST FROM a
+FETCH ALL FROM a
+  = 2|two
+  = 3|NULL
+  = NULL|none
+  s1: FETCH 2 FROM c2
+FETCH ABSOLUTE 2 FROM a
+  = 2|two
+DECLARE b CURSOR FOR SELECT a FROM small
+FETCH b
+  = 1
+  s1: DECLARE c3 CURSOR FOR SELECT a FROM public.small
+  s1: FETCH 100 FROM c3
+FETCH NEXT FROM a
+  = 3|NULL
+COMMIT
+  s1: CLOSE c3
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+BEGIN
+DECLARE h CURSOR WITH HOLD FOR SELECT * FROM small2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+FETCH 1 FROM h
+  = 1|one
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 2 FROM c1
+COMMIT
+  s1: FETCH 2 FROM c1
+  s1: FETCH 2 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+FETCH 1 FROM h
+  = 2|two
+FETCH ALL FROM h
+  = 3|NULL
+  = NULL|none
+CLOSE h
+BEGIN
+DECLARE a CURSOR FOR SELECT * FROM small
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SAVEPOINT s
+FETCH 1 FROM a
+  = 1|one
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+DECLARE b CURSOR FOR SELECT * FROM small
+  s1: SAVEPOINT s2
+FETCH 1 FROM b
+  = 1|one
+  s1: DECLARE c2 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c2
+ROLLBACK TO s
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+FETCH 1 FROM a
+  = 2|two
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+DECLARE a NO SCROLL CURSOR FOR SELECT * FROM small
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+FETCH 1 FROM a
+  = 1|one
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+ROLLBACK
+  s1: ABORT TRANSACTION
+# prepared statements
+PREPARE p(int) AS SELECT * FROM small WHERE a = $1
+EXECUTE p(1)
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+EXECUTE p(2)
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 2))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+EXECUTE p(NULL)
+\sql EXECUTE p(2)
+  Foreign Scan on public.small
+  Remote SQL: SELECT a, b FROM public.small WHERE ((a = 2))
+SET plan_cache_mode = force_generic_plan
+EXECUTE p(1)
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = $1::integer)) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\sql EXECUTE p(2)
+  Foreign Scan on public.small
+  Remote SQL: SELECT a, b FROM public.small WHERE ((a = $1::integer))
+RESET plan_cache_mode
+\ext SELECT * FROM small WHERE a = $1 | 2
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 2))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\ext SELECT * FROM small WHERE a = $1::int | NULL
+\ext SELECT * FROM small WHERE a > $1 AND b = $2 | 1 | two
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a > 1)) AND ((b = 'two'))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\ext SELECT * FROM small WHERE b = $1 | it's \ here
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((b = E'it''s \\ here'))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SET plan_cache_mode = force_generic_plan
+\ext SELECT * FROM small WHERE a > $1 AND b = $2 | 1 | two
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a > $1::integer)) AND ((b = $2::text)) [$1 = '1', $2 = 'two']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\ext SELECT * FROM small WHERE a = $1::int | NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\ext SELECT id FROM types WHERE d = $1 AND n > $2 | 2020-02-29 | 1.0
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.types WHERE ((n > $1::numeric)) AND ((d = $2::date)) [$1 = '1.0', $2 = '2020-02-29']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+RESET plan_cache_mode
+DEALLOCATE p
+# functions
+CREATE FUNCTION f1(k int) RETURNS SETOF text LANGUAGE sql AS 'SELECT b FROM small WHERE a = k'
+SELECT f1(1)
+  = one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM f1(2)
+  = two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = 2))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+CREATE FUNCTION f2(k int) RETURNS text LANGUAGE plpgsql AS 'DECLARE r text; BEGIN SELECT b INTO r FROM small WHERE a = k; RETURN r; END'
+SELECT f2(1)
+  = one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT f2(a) FROM loc WHERE a < 3
+  = one
+  = two
+  = two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c2 CURSOR FOR SELECT b FROM public.small WHERE ((a = 2))
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c2
+  s1: DECLARE c3 CURSOR FOR SELECT b FROM public.small WHERE ((a = 2))
+  s1: FETCH 100 FROM c3
+  s1: CLOSE c3
+  s1: COMMIT TRANSACTION
+CREATE FUNCTION f3() RETURNS int LANGUAGE plpgsql AS 'DECLARE n int := 0; r record; BEGIN FOR r IN SELECT * FROM small2 LOOP n := n + coalesce(r.a, 10); END LOOP; RETURN n; END'
+SELECT f3()
+  = 16
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+CREATE FUNCTION f4() RETURNS text LANGUAGE plpgsql AS 'BEGIN PERFORM * FROM nosuch; RETURN 1; EXCEPTION WHEN undefined_table THEN RETURN SQLERRM; END'
+SELECT f4()
+  = relation "public.nosuch" does not exist
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+# system columns and row locks
+SELECT tableoid::regclass, ctid, a FROM small WHERE a = 1
+  = small|(0,1)|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, ctid FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small WHERE tableoid = 'small'::regclass AND a = 1
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT xmin IS NULL, a FROM small WHERE a = 1
+  = f|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small WHERE a = 1 FOR UPDATE
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 1)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small WHERE a = 1 FOR SHARE
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 1)) FOR SHARE
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small WHERE a = 1 FOR NO KEY UPDATE
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 1)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small WHERE a = 1 FOR KEY SHARE
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 1)) FOR SHARE
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM small WHERE a = 1 FOR UPDATE
+  Foreign Scan on public.small
+  Remote SQL: SELECT a, b FROM public.small WHERE ((a = 1)) FOR UPDATE
+\sql SELECT b FROM small WHERE a = 1 FOR UPDATE
+  Foreign Scan on public.small
+  Remote SQL: SELECT a, b FROM public.small WHERE ((a = 1)) FOR UPDATE
+\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR UPDATE OF l
+  LockRows
+  Hash Join
+  Hash Cond: (l.a = s.a)
+  Foreign Scan on public.small s
+  Remote SQL: SELECT a, b FROM public.small
+\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR SHARE OF s
+  LockRows
+  Hash Join
+  Hash Cond: (l.a = s.a)
+  Foreign Scan on public.small s
+  Remote SQL: SELECT a, b FROM public.small FOR SHARE
+SELECT s.b FROM small s, loc l WHERE s.a = l.a AND l.a = 1 FOR SHARE OF s
+  = one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 1)) FOR SHARE
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# writes that read
+CREATE TABLE copy AS SELECT * FROM small
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM copy
+  = 1|one
+  = 2|two
+  = 3|NULL
+  = NULL|none
+INSERT INTO copy SELECT a + 10, b FROM small WHERE a > 0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a > 0))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+UPDATE copy SET b = s.b || '!' FROM small s WHERE copy.a = s.a + 10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM copy
+  = 1|one
+  = 2|two
+  = 3|NULL
+  = NULL|none
+  = 11|one!
+  = 12|two!
+  = 13|NULL
+COPY (SELECT * FROM small WHERE a = 1) TO '/dev/null'
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DROP TABLE copy
+# views
+CREATE ROLE bob
+CREATE USER MAPPING FOR bob SERVER s1 OPTIONS (user 'postgres', password_required 'false')
+CREATE VIEW vsmall AS SELECT * FROM small WHERE a < 3
+GRANT SELECT ON vsmall TO bob
+SET ROLE bob
+SELECT * FROM vsmall
+  = 1|one
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a < 3))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small
+  ERROR 42501 permission denied for foreign table small
+SELECT v.a FROM vsmall v, small s WHERE v.a = s.a
+  ERROR 42501 permission denied for foreign table small
+SELECT v.a, w.b FROM vsmall v, vsmall w WHERE v.a = w.a ORDER BY 1
+  = 1|one
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a < 3)) ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT a FROM public.small WHERE ((a < 3)) ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c2
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+RESET ROLE
+GRANT SELECT ON small TO bob
+CREATE VIEW vinv WITH (security_invoker) AS SELECT * FROM small WHERE a < 3
+GRANT SELECT ON vinv TO bob
+SET ROLE bob
+SELECT * FROM small WHERE a = 1
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM vinv
+  = 1|one
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a < 3))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1
+  = 1|one
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a < 3)) ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT a FROM public.small WHERE ((a < 3)) ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c2
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+  s1: COMMIT TRANSACTION
+RESET ROLE
+\sql SELECT b FROM vsmall WHERE a = 2
+  Foreign Scan on public.small
+  Remote SQL: SELECT b FROM public.small WHERE ((a < 3)) AND ((a = 2))
+\sql SELECT x.p FROM vsmall x(p, q) WHERE x.p > 0 AND length(x.q) > 0
+  Foreign Scan on public.small
+  Remote SQL: SELECT a FROM public.small WHERE ((a < 3)) AND ((a > 0)) AND ((length(b) > 0))
+\sql SELECT x FROM vsmall x WHERE a = 1
+  Foreign Scan on public.small
+  Remote SQL: SELECT a, b FROM public.small WHERE ((a < 3)) AND ((a = 1))
+CREATE VIEW vexpr (k, t) AS SELECT a * 2, b || '!' FROM small WHERE a > 0
+\sql SELECT t FROM vexpr WHERE k = 4
+  Foreign Scan on public.small
+  Remote SQL: SELECT b FROM public.small WHERE ((a > 0)) AND (((a * 2) = 4))
+SELECT * FROM vexpr WHERE k > 1 ORDER BY k
+  = 2|one!
+  = 4|two!
+  = 6|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a > 0)) AND (((a * 2) > 1)) ORDER BY (a * 2) ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT l.a, e.t FROM loc l JOIN vexpr e ON l.a = e.k ORDER BY 1
+  = 2|one!
+  = 2|one!
+  = 4|two!
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a > 0)) ORDER BY (a * 2) ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT l.a, e.t FROM loc l LEFT JOIN vexpr e ON l.a = e.k ORDER BY 1
+  = 1|NULL
+  = 2|one!
+  = 2|one!
+  = 4|two!
+  = NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a > 0))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT count(*) FROM vexpr
+  = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*) FROM public.small WHERE ((a > 0))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+CREATE VIEW vbar WITH (security_barrier) AS SELECT * FROM small WHERE a < 3
+SELECT b FROM vbar WHERE a = 2
+  = two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM public.small WHERE ((a < 3)) AND ((a = 2))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+CREATE MATERIALIZED VIEW mv AS SELECT * FROM small
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT count(*) FROM mv
+  = 4
+# modes
+BEGIN READ ONLY
+SELECT count(a) FROM (SELECT a FROM small OFFSET 0) x
+  = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+COMMIT
+  s1: COMMIT TRANSACTION
+BEGIN ISOLATION LEVEL SERIALIZABLE
+SELECT a FROM small WHERE a = 1
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL SERIALIZABLE
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+COMMIT
+  s1: COMMIT TRANSACTION
+EXPLAIN (COSTS OFF) SELECT * FROM small WHERE a = 1
+  = Foreign Scan on small
+EXPLAIN (ANALYZE, VERBOSE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM small WHERE a = 1
+  = Foreign Scan on public.small (actual rows=1.00 loops=1)
+  =   Output: a, b
+  =   Remote SQL: SELECT a, b FROM public.small WHERE ((a = 1))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small WHERE ((a = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1
+  = [
+    {
+      "Plan": {
+        "Node Type": "Foreign Scan",
+        "Operation": "Select",
+        "Parallel Aware": false,
+  (16 lines)
+  ]
+# conditions as the planner hands them over
+\sql SELECT * FROM ft1 WHERE c1 = c2 AND c2 = 1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = 1)) AND ((c2 = 1))
+\sql SELECT * FROM ft1 WHERE c2 = c1 AND c3 = 'x' AND c1 = 7 AND c2 > 1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 > 1)) AND ((c2 = 7)) AND (("C 1" = 7)) AND ((c3 = 'x'))
+\sql SELECT * FROM ft1 WHERE c1 = c1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" IS NOT NULL))
+\sql SELECT * FROM ft1 WHERE c1 = 1 AND c1 = 2
+  One-Time Filter: false
+\sql SELECT * FROM ft1 WHERE c1 = c2 AND c3 LIKE 'a%'
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c3 ~~ 'a%')) AND (("C 1" = c2))
+\sql SELECT * FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5
+  Foreign Scan on public.ft1
+  Filter: isodd(ft1.c1)
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = 5)) AND ((c2 = 5))
+\sql SELECT * FROM ft1 WHERE c1 IN (1, 2) AND c3 > 'a' AND c1 > 3
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ANY ('{1,2}'::integer[]))) AND ((c3 > 'a')) AND (("C 1" > 3))
+\sql SELECT * FROM ft1 WHERE (c1 = 1 AND c2 = 2) OR (c1 = 1 AND c2 = 3)
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = 1)) AND (((c2 = 2) OR (c2 = 3)))
+\sql SELECT * FROM ft1 WHERE NOT (c1 = 1 OR c2 = 2)
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" <> 1)) AND ((c2 <> 2))
+\sql SELECT * FROM ft1 WHERE c1 = ANY (ARRAY[1, 2, 3]) AND c2 = 1 AND c1 % 2 = 1 AND length(c3) > 3
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = 1)) AND (("C 1" = ANY ('{1,2,3}'::integer[]))) AND ((length(c3) > 3)) AND ((("C 1" % 2) = 1))
+\sql SELECT * FROM ft1 WHERE c1 IS NOT NULL AND c2 IS NOT NULL
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" IS NOT NULL))
+\sql SELECT * FROM ft1 WHERE c2 IS NULL
+  One-Time Filter: false
+\sql SELECT * FROM ft1 WHERE c1 = c2 + 1 AND c2 = 3
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = 3)) AND (("C 1" = (c2 + 1)))
+SELECT c1 FROM ft1 WHERE c1 = c2 AND c2 = 1
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = 1)) AND ((c2 = 1))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT c1 FROM ft1 WHERE c1 = c2 AND isodd(c1)
+  = 1
+  = 3
+  = 5
+  = 7
+  = 9
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = c2))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT c1 FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5
+  = 5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = 5)) AND ((c2 = 5))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# order
+\sql SELECT * FROM ft1 ORDER BY c1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+\sql SELECT * FROM ft1 ORDER BY c3 DESC, c1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY c3 DESC NULLS FIRST, "C 1" ASC NULLS LAST
+\sql SELECT * FROM ft1 ORDER BY c3 COLLATE "C"
+  Sort
+  Sort Key: ft1.c3 COLLATE "C"
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+\sql SELECT * FROM colls ORDER BY a
+  Foreign Scan on public.colls
+  Remote SQL: SELECT a, b FROM public.colls ORDER BY a ASC NULLS LAST
+\sql SELECT * FROM ft1 ORDER BY c1 NULLS FIRST, c2 DESC NULLS LAST
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS FIRST, c2 DESC NULLS LAST
+\sql SELECT * FROM ft1 ORDER BY c1 + 1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY ("C 1" + 1) ASC NULLS LAST
+\sql SELECT c1 + 1 FROM ft1 ORDER BY 1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY ("C 1" + 1) ASC NULLS LAST
+\sql SELECT * FROM ft1 ORDER BY isodd(c1), c1
+  Sort
+  Sort Key: (isodd(ft1.c1)), ft1.c1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+\sql SELECT * FROM ft1 ORDER BY random()
+  Sort
+  Sort Key: (random())
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+\sql SELECT * FROM ft1 WHERE c1 = 1 ORDER BY c1, c2
+  Sort
+  Sort Key: ft1.c2
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = 1))
+\sql SELECT * FROM ft1 WHERE isodd(c1) ORDER BY c1
+  Sort
+  Sort Key: ft1.c1
+  Foreign Scan on public.ft1
+  Filter: isodd(ft1.c1)
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+\sql SELECT * FROM types ORDER BY d DESC, n
+  Foreign Scan on public.types
+  Remote SQL: SELECT id, i2, i8, f4, f8, n, n2, b, t, vc, c, nm, qc, ba, d, ti, tiz, ts, tsz, ts0, iv, u, j, jb, x, inet, cidr, mac, mac8, bi, vb, m, o, pt, ls, bx, pa, po, li, ci, tsv, tsq, lsn, xi, r4, nr, tr, dr, mr, ia, ta, na, da, tza, ba2, ba3, e, ea, p, pas, dom FROM public.types ORDER BY d DESC NULLS FIRST, n ASC NULLS LAST
+\sql SELECT * FROM types ORDER BY e
+  Sort
+  Sort Key: types.e
+  Foreign Scan on public.types
+  Remote SQL: SELECT id, i2, i8, f4, f8, n, n2, b, t, vc, c, nm, qc, ba, d, ti, tiz, ts, tsz, ts0, iv, u, j, jb, x, inet, cidr, mac, mac8, bi, vb, m, o, pt, ls, bx, pa, po, li, ci, tsv, tsq, lsn, xi, r4, nr, tr, dr, mr, ia, ta, na, da, tza, ba2, ba3, e, ea, p, pas, dom FROM public.types
+\sql SELECT * FROM ft1 ORDER BY c1 FOR UPDATE
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST FOR UPDATE
+\sql SELECT * FROM ft1 ORDER BY c1 LIMIT 3
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST LIMIT 3::bigint
+\sql SELECT * FROM ft1 WHERE c1 > 1 ORDER BY c1 OFFSET 2
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" > 1)) ORDER BY "C 1" ASC NULLS LAST OFFSET 2::bigint
+\sql SELECT * FROM (SELECT * FROM ft1 ORDER BY c1 OFFSET 0) x WHERE isodd(c2)
+  Filter: isodd(x.c2)
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+\sql SELECT DISTINCT c1 FROM ft1 ORDER BY c1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+\sql SELECT c2, row_number() OVER (ORDER BY c1) FROM ft1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+\sql SELECT c1 FROM ft1 t ORDER BY t.c1
+  Foreign Scan on public.ft1 t
+  Remote SQL: SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+SELECT * FROM small ORDER BY a
+  = 1|one
+  = 2|two
+  = 3|NULL
+  = NULL|none
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small ORDER BY a DESC
+  = NULL|none
+  = 3|NULL
+  = 2|two
+  = 1|one
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small ORDER BY a DESC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM small2 ORDER BY b NULLS FIRST
+  = 3|NULL
+  = NULL|none
+  = 1|one
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.small ORDER BY b ASC NULLS FIRST
+  s1: FETCH 2 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a, b FROM colls ORDER BY a
+  = B|b
+  = a|A
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.colls ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a, b FROM colls ORDER BY b
+  = a|A
+  = B|b
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM public.colls ORDER BY b ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT c1 FROM ft1 WHERE c1 > 990 ORDER BY c2, c1 DESC
+  = 1000
+  = 991
+  = 992
+  = 993
+  = 994
+  = 995
+  = 996
+  = 997
+  = 998
+  = 999
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" > 990)) ORDER BY c2 ASC NULLS LAST, "C 1" DESC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT id, d FROM types ORDER BY d DESC
+  = 2|NULL
+  = 3|infinity
+  = 1|2020-02-29
+  = 4|0044-03-15 BC
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, d FROM public.types ORDER BY d DESC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT a FROM (SELECT a FROM small ORDER BY a DESC) x
+  = NULL
+  = 3
+  = 2
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a FROM public.small ORDER BY a DESC NULLS FIRST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# remote estimates
+CREATE TABLE few (a int, b int, t text)
+INSERT INTO few VALUES (1, 47, 'x'), (2, 48, '00048'), (3, NULL, NULL)
+ANALYZE few
+CREATE TABLE many AS SELECT g AS a, g % 100 AS b FROM generate_series(1, 5000) g
+ANALYZE many
+CREATE TABLE keyed (a int PRIMARY KEY, b int)
+INSERT INTO keyed SELECT a, a FROM many
+ANALYZE keyed
+ALTER FOREIGN TABLE ft1 OPTIONS (ADD use_remote_estimate 'true')
+EXPLAIN SELECT * FROM ft1
+  = Foreign Scan on ft1  (cost=100.00..330.00 rows=1000 width=43)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: COMMIT TRANSACTION
+EXPLAIN SELECT c1 FROM ft1 WHERE c1 = 5
+  = Foreign Scan on ft1  (cost=100.28..108.50 rows=1 width=4)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = 5))
+  s1: COMMIT TRANSACTION
+EXPLAIN SELECT * FROM ft1 WHERE c2 = 5 AND isodd(c1)
+  = Foreign Scan on ft1  (cost=100.00..168.50 rows=33 width=43)
+  =   Filter: isodd(c1)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = 5))
+  s1: COMMIT TRANSACTION
+EXPLAIN SELECT * FROM ft1 ORDER BY c3
+  = Foreign Scan on ft1  (cost=169.83..382.33 rows=1000 width=43)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY c3 ASC NULLS LAST
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM ft1 ORDER BY c1
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM ft1 ORDER BY c3 COLLATE "C"
+  Sort
+  Sort Key: ft1.c3 COLLATE "C"
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1
+  Nested Loop
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few, ft1 WHERE ft1.c1 = few.b
+  Nested Loop
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few, ft1 WHERE few.b + 1 = ft1.c1
+  Nested Loop
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ($1::integer + 1)))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = (((SELECT null::integer)::integer) + 1)))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 = 7
+  Hash Join
+  Hash Cond: (ft1.c1 = few.b)
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = 7))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = 7))
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = 7)) ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((c2 = 7))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c3 = few.t
+  Nested Loop
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) AND (($2::text = c3))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY c3 ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((((SELECT null::text)::text) = c3))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + few.a)
+  Nested Loop
+  Foreign Scan on public.ft1
+  Filter: isodd((ft1.c2 + few.a))
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > few.a
+  Nested Loop
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 > $1::integer)) AND (($2::integer = "C 1"))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 > ((SELECT null::integer)::integer))) AND ((((SELECT null::integer)::integer) = "C 1"))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 = few.a AND ft1.c5 > ft1.c4
+  Nested Loop
+  Foreign Scan on public.ft1
+  Filter: (ft1.c5 > ft1.c4)
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) AND (($2::integer = c2))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((((SELECT null::integer)::integer) = c2))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM ft1 x, ft1 y WHERE x.c1 = y.c2 AND x.c3 = '00005'
+  Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2.c2)) AND ((r1.c3 = '00005'))))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c3 = '00005'))
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c3 = '00005')) ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((c3 = '00005'))
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((((SELECT null::integer)::integer) = c2))
+  s1: EXPLAIN SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2.c2)) AND ((r1.c3 = '00005'))))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND k.a = ft1.c1
+  Nested Loop
+  Filter: (k.b = 5)
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (($1::integer = "C 1"))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((((SELECT null::integer)::integer) = "C 1"))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1
+  Nested Loop
+  Filter: (k.b = 5)
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = 5)) AND (($1::integer = "C 1"))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = 5))
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = 5)) ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((((SELECT null::integer)::integer) = "C 1")) AND ((c2 = 5))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few LEFT JOIN ft1 ON few.b = ft1.c1
+  Nested Loop Left Join
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (($1::integer = "C 1"))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((((SELECT null::integer)::integer) = "C 1"))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few WHERE EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)
+  Nested Loop Semi Join
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)
+  Nested Loop Anti Join
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE (($1::integer = "C 1"))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE ((((SELECT null::integer)::integer) = "C 1"))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few f, few g, ft1 WHERE f.b = ft1.c1 AND g.a = ft1.c2
+  Nested Loop
+  Join Filter: (ft1.c2 = g.a)
+  Nested Loop
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE ((c2 = ((SELECT null::integer)::integer)))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM many m, ft1 WHERE m.a = ft1.c1 ORDER BY m.a
+  Sort
+  Sort Key: m.a
+  Hash Join
+  Hash Cond: (ft1.c1 = m.a)
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM ft1, (SELECT max(b) AS m FROM few) x WHERE ft1.c1 = x.m
+  Nested Loop
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few o WHERE a = (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > o.a)
+  Filter: (o.a = (SubPlan 1))
+  Hash Join
+  Hash Cond: (ft1.c1 = few.b)
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 > $1::integer))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 > ((SELECT null::integer)::integer)))
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 > ((SELECT null::integer)::integer))) ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((c2 > ((SELECT null::integer)::integer)))
+  s1: COMMIT TRANSACTION
+SELECT few.a, c1, c3 FROM few, ft1 WHERE few.b = ft1.c1
+  = 1|47|00047
+  = 2|48|00048
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c3 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c3 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '47']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '48']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT few.a, c1, c3 FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c3 = few.t
+  = 2|48|00048
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c3 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c3 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c3 FROM "S 1"."T 1" ORDER BY c3 ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((((SELECT null::text)::text) = c3))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) AND (($2::text = c3)) [$1 = '47', $2 = 'x']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) AND (($2::text = c3)) [$1 = '48', $2 = '00048']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) AND (($2::text = c3)) [$1 = NULL, $2 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT few.a, c1, c2 FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + few.a)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '47']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '48']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT few.a, c1, c2 FROM few LEFT JOIN ft1 ON few.b = ft1.c1 AND ft1.c2 > 7 ORDER BY 1
+  = 1|NULL|NULL
+  = 2|48|8
+  = 3|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1" WHERE ((c2 > 7))
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1" WHERE ((c2 > 7)) ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1" WHERE ((((SELECT null::integer)::integer) = "C 1")) AND ((c2 > 7))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE ((c2 > 7))
+  s1: FETCH 100 FROM c1
+  (3 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT few.a FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)
+  = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE ((((SELECT null::integer)::integer) = "C 1"))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (($1::integer = "C 1")) [$1 = '47']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (($1::integer = "C 1")) [$1 = '48']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (($1::integer = "C 1")) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > o.a * 3) FROM few o
+  = 1|2
+  = 2|2
+  = 3|0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 > (((SELECT null::integer)::integer) * 3)))
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 > (((SELECT null::integer)::integer) * 3))) ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((c2 > (((SELECT null::integer)::integer) * 3)))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 > ($1::integer * 3))) [$1 = '1']
+  s1: FETCH 100 FROM c1
+  (7 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 > ($1::integer * 3))) [$1 = '2']
+  s1: FETCH 100 FROM c1
+  (4 times)
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 > ($1::integer * 3))) [$1 = '3']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + o.a)) FROM few o
+  = 1|1
+  = 2|1
+  = 3|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '47']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '48']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '47']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '48']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '47']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '48']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT count(*), sum(m.a) FROM many m, ft1 WHERE m.a = ft1.c1
+  = 1000|500500
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1"
+  s1: FETCH 100 FROM c1
+  (11 times)
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\ext SELECT few.a, c1 FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 = $1::int | 7
+  = 1|47
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 = 7))
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 = 7)) ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer))) AND ((c2 = 7))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE ((c2 = 7))
+  s1: FETCH 100 FROM c1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT c1, few.a FROM ft1 LEFT JOIN few ON few.b = ft1.c1 WHERE c1 < 3
+  = 1|NULL
+  = 2|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" < 3))
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" < 3)) ORDER BY "C 1" ASC NULLS LAST
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" < 3)) ORDER BY "C 1" ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM ft1 LEFT JOIN few ON few.b = ft1.c1 WHERE c1 < 3
+  Nested Loop Left Join
+  Join Filter: (few.b = ft1.c1)
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" < 3)) ORDER BY "C 1" ASC NULLS LAST
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" < 3))
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" < 3)) ORDER BY "C 1" ASC NULLS LAST
+  s1: COMMIT TRANSACTION
+\sql SELECT * FROM few f LEFT JOIN ft1 ON ft1.c1 = f.b LEFT JOIN few g ON g.b = ft1.c2
+  Nested Loop Left Join
+  Join Filter: (g.b = ft1.c2)
+  Nested Loop Left Join
+  Foreign Scan on public.ft1
+  Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: COMMIT TRANSACTION
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM few, ft1 WHERE few.b = ft1.c1
+  = Nested Loop (actual rows=2.00 loops=1)
+  =   ->  Seq Scan on few (actual rows=3.00 loops=1)
+  =   ->  Memoize (actual rows=0.67 loops=3)
+  =         Cache Key: few.b
+  =         Cache Mode: logical
+  =         Hits: 0  Misses: 3  Evictions: 0  Overflows: 0  Memory Usage: 1kB
+  =         ->  Foreign Scan on ft1 (actual rows=0.67 loops=3)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1"
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" ORDER BY "C 1" ASC NULLS LAST
+  s1: EXPLAIN SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '47']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '48']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1", c2, c3, c4, c5, c6, c7 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = NULL]
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+PREPARE re(int) AS SELECT c1 FROM ft1 WHERE c1 = $1
+EXECUTE re(5)
+  = 5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = 5))
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = 5))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+EXPLAIN (VERBOSE) EXECUTE re(5)
+  = Foreign Scan on public.ft1  (cost=100.28..108.50 rows=1 width=4)
+  =   Output: c1
+  =   Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = 5))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = 5))
+  s1: COMMIT TRANSACTION
+SET plan_cache_mode = force_generic_plan
+EXPLAIN (VERBOSE) EXECUTE re(5)
+  = Foreign Scan on public.ft1  (cost=100.29..108.51 rows=1 width=4)
+  =   Output: c1
+  =   Remote SQL: SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = ((SELECT null::integer)::integer)))
+  s1: COMMIT TRANSACTION
+EXECUTE re(6)
+  = 6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT "C 1" FROM "S 1"."T 1" WHERE (("C 1" = $1::integer)) [$1 = '6']
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+RESET plan_cache_mode
+DEALLOCATE re
+ALTER FOREIGN TABLE ft1 OPTIONS (SET use_remote_estimate 'false')
+ALTER SERVER s1 OPTIONS (ADD use_remote_estimate 'true')
+EXPLAIN SELECT c1 FROM ft1 WHERE c1 = 5
+  = Foreign Scan on ft1  (cost=100.00..149.71 rows=15 width=4)
+EXPLAIN SELECT * FROM small WHERE a = 1
+  = Foreign Scan on small  (cost=100.00..101.26 rows=1 width=8)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT a, b FROM public.small WHERE ((a = 1))
+  s1: COMMIT TRANSACTION
+EXPLAIN SELECT * FROM nosuch
+  ERROR 42P01 relation "public.nosuch" does not exist
+      CONTEXT remote SQL command: EXPLAIN SELECT a FROM public.nosuch
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT a FROM public.nosuch
+  s1: ABORT TRANSACTION
+EXPLAIN SELECT * FROM bad WHERE a = 1
+  ERROR 42883 operator does not exist: text = integer
+      HINT No operator matches the given name and argument types. You might need to add explicit type casts.
+      CONTEXT remote SQL command: EXPLAIN SELECT a, b FROM public.bad WHERE ((a = 1))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: EXPLAIN SELECT a, b FROM public.bad WHERE ((a = 1))
+  s1: ABORT TRANSACTION
+CREATE ROLE nomap
+GRANT SELECT ON small TO nomap
+SET ROLE nomap
+SELECT * FROM small
+  ERROR 42704 user mapping not found for user "nomap", server "s1"
+RESET ROLE
+ALTER SERVER s1 OPTIONS (DROP use_remote_estimate)

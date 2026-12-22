@@ -587,6 +587,10 @@ func exprSelfKey(e Expr) (string, bool) {
 	case *IntegerConst:
 		return fmt.Sprintf("int:%d", x.Value), true
 	case *StringConst:
+		if !x.IsUntyped() {
+			// 'ab '::text and an untyped 'ab ' compare differently with bpchar.
+			return "str(" + x.Type.Name + "):" + x.Value, true
+		}
 		return "str:" + x.Value, true
 	case *NumericConst:
 		// Value is the literal's text form. Two spellings of one
@@ -661,6 +665,9 @@ func exprSelfKey(e Expr) (string, bool) {
 		//
 		// Star must be keyed even though it adds no child: count(*)
 		// and a zero-arg count() are different calls.
+		if x.Op != nil {
+			return fmt.Sprintf("op:%d/%s", x.Op.OID, x.Op.Quantifier), true
+		}
 		return fmt.Sprintf("fn:%s/%t/%t", strings.ToLower(x.Name), x.Star, x.Variadic), true
 	case *RowExpr:
 		return "row", true

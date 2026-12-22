@@ -1773,8 +1773,11 @@ func (p *parser) parseSortUsingOperator() string {
 // sortUsingIsDesc returns true when op is a "greater-than"-style operator,
 // meaning ORDER BY x USING op should sort descending.
 func sortUsingIsDesc(op string) bool {
+	if _, name, ok := strings.Cut(op, "."); ok { // OPERATOR(pg_catalog.>)
+		op = name
+	}
 	// Symbol operators: > or >= (and locale-independent variants ~>~ / ~>=~).
-	if op == ">" || op == ">=" || op == "~>~" || op == "~>=~" {
+	if op == ">" || op == ">=" || op == "*>" || op == "~>~" || op == "~>=~" {
 		return true
 	}
 	// Named operators: anything containing "gt" as a suffix or standalone.
@@ -2389,7 +2392,7 @@ func (p *parser) parseExprPrec(min int) (Expr, error) {
 		// Desugar to FuncCall to avoid introducing new plan nodes:
 		//   f1 AT LOCAL                    → FuncCall{Name:"timezone", Args:[f1]}
 		//   f1 AT TIME ZONE 'UTC+10'       → FuncCall{Name:"timezone", Args:['UTC+10', f1]}
-		//   f1 AT TIME ZONE INTERVAL '-10' → FuncCall{Name:"timezone", Args:[StringConst("-10:00"), f1]}
+		//   f1 AT TIME ZONE INTERVAL '-10' → FuncCall{Name:"timezone", Args:[interval '-10', f1]}
 		// Arg order matches timetz_at_local(timetz), timetz_zone(text,timetz),
 		// timetz_izone(interval,timetz) — PG convention puts zone first.
 		if t := p.cur(); t.Kind == TokenIdent && strings.EqualFold(t.Value, "at") {
@@ -2404,23 +2407,9 @@ func (p *parser) parseExprPrec(min int) (Expr, error) {
 				if !p.acceptIdentKeyword("zone") {
 					return nil, p.errAtCur("expected ZONE after AT TIME")
 				}
-				// Special-case: INTERVAL 'HH:MM' as a sub-day timezone offset.
-				// The standard interval parser only handles day/month/year units, so
-				// INTERVAL '00:00' / INTERVAL '-10:00' fall through here as strings.
-				var zone Expr
-				if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "interval") {
-					if p.peek(1).Kind == TokenStringLit {
-						p.advance()           // INTERVAL
-						strTok := p.advance() // string literal
-						zone = &StringConst{pos: strTok.Pos, Value: strTok.Value}
-					}
-				}
-				if zone == nil {
-					var err error
-					zone, err = p.parseExprPrec(precCompare + 1)
-					if err != nil {
-						return nil, err
-					}
+				zone, err := p.parseExprPrec(precCompare + 1)
+				if err != nil {
+					return nil, err
 				}
 				left = &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: "timezone"}, Args: []Expr{zone, left}}
 				continue
@@ -2602,7 +2591,9 @@ func (p *parser) parseAnyTail(left Expr, pos int) (Expr, error) {
 // otherwise discards whether the type-name token was quoted, an explicit
 // (possibly synthesized) typmod is the only signal later stages have to
 // tell the two apart — so a bare, typmod-less `char` gets length 1
-// synthesized here, exactly as the column-type path already does.
+// synthesized here, exactly as the column-type path already does. A
+// schema-qualified name counts as quoted: only the bare keyword is bpchar
+// (M0149-0001h1a37).
 func synthesizeBareCharTypmod(quoted bool, name string, typmods []int64) []int64 {
 	if !quoted && len(typmods) == 0 && strings.EqualFold(name, "char") {
 		return []int64{1}
@@ -2665,7 +2656,7 @@ func (p *parser) parseCastTail(operand Expr) (Expr, error) {
 		}
 		p.advance()
 	}
-	typmods = synthesizeBareCharTypmod(firstTok.Kind == TokenQuotedIdent, name.Name, typmods)
+	typmods = synthesizeBareCharTypmod(firstTok.Kind == TokenQuotedIdent || name.Schema != "", name.Name, typmods)
 	if firstTok.Kind != TokenQuotedIdent && name.Schema == "" {
 		tn, tm, ferr := normalizeFloatTypeName(name.Name, typmods, firstTok.Pos)
 		if ferr != nil {
@@ -2783,7 +2774,7 @@ func (p *parser) parseCastFuncExpr(pos int) (Expr, error) {
 	if !p.acceptSymbol(")") {
 		return nil, p.errAtCur("expected ')' to close CAST()")
 	}
-	typmods = synthesizeBareCharTypmod(firstTok.Kind == TokenQuotedIdent, name.Name, typmods)
+	typmods = synthesizeBareCharTypmod(firstTok.Kind == TokenQuotedIdent || name.Schema != "", name.Name, typmods)
 	if firstTok.Kind != TokenQuotedIdent && name.Schema == "" {
 		tn, tm, ferr := normalizeFloatTypeName(name.Name, typmods, firstTok.Pos)
 		if ferr != nil {
@@ -3341,6 +3332,9 @@ func (p *parser) tryTypedLiteral() (Expr, bool) {
 		// `interval '90 day'`, `interval '1 year'`,
 		// `interval '3 month'`). Parse the string body so
 		// downstream IntervalLit handling stays unchanged.
+		if _, _, _, st := ParseIntervalBodyStatus(next.Value, "second"); st == IntervalFieldOverflow || st == IntervalOutOfRange {
+			return nil, false // interval_in raises it at run time (M0149-0001h1a79a)
+		}
 		if v, u, ok := splitEmbeddedInterval(next.Value); ok {
 			p.advance() // INTERVAL
 			p.advance() // string literal

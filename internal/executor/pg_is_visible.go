@@ -85,6 +85,14 @@ func relationIsVisible(oid uint32, ctx *Context) Datum {
 	} else if _, found := im.ToastRelName(oid, dbOid); found {
 		// pg_toast is never on a search_path.
 		return NewBoolDatum(false)
+	} else if schema, relName, found := catalog.SystemRelNameByOID(oid); found {
+		// A catalog index or TOAST relation, or an information_schema
+		// relation, from the seeded pg_class rows (regclassout's fallback,
+		// M0095-0004n2a).
+		if schema != "pg_catalog" {
+			return NewBoolDatum(RegObjectSchemaVisible(ctx, schema))
+		}
+		name = relName
 	} else if ct, found := im.LookupCompositeTypeByRelOID(oid); found {
 		// A standalone composite type's relation (relkind 'c') lives in the
 		// type registry, not the table map; visible when its schema is

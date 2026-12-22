@@ -1137,7 +1137,7 @@ func (o *joinOp) buildLoopLeft(ctx *Context, rightWidth int) error {
 		// while build keeps draining.
 		if buildCount&0xFFF == 0 && ctx != nil && ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 		lSlot, err := o.left.Next()
@@ -1207,7 +1207,7 @@ func (o *joinOp) buildLoopRight(ctx *Context, leftWidth int) error {
 		// M0062-followup: same ctx check on the build-right path.
 		if buildCount&0xFFF == 0 && ctx != nil && ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 		rSlot, err := o.right.Next()
@@ -1864,7 +1864,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 	// (M0058-0005.)
 	if o.ctx != nil && o.ctx.Ctx != nil {
 		if err := o.ctx.Ctx.Err(); err != nil {
-			return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return nil, statementCanceled(err)
 		}
 	}
 	// M0122-0011: `x NOT IN (subquery)` three-valued-NULL semantics
@@ -2334,6 +2334,13 @@ func (o *joinOp) BindLateralOuter(slot SlotView) {
 
 // aggregateOp performs grouped aggregation in memory.
 type aggregateOp struct {
+	// retainOwned is set when the aggregate borrows its input scan's rows
+	// (aggregateBorrowsScanRows): a value computed from a borrowed cell —
+	// substr over an arena-backed text — can point into the scan's page
+	// arena with ArenaID 0, which MaterializeArena cannot see, so retain
+	// copies every string and bytes value it keeps. P0-E12.
+	retainOwned bool
+
 	plan   *optimizer.Aggregate
 	child  Operator
 	schema optimizer.Schema
@@ -2872,7 +2879,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 				// evalGroupExprs (M0145-0008f): only a group-founding
 				// row's key values are retained, so only they are
 				// detached from the input arena.
-				gv[ci] = allVals[ci].MaterializeArena()
+				gv[ci] = o.retain(allVals[ci])
 			}
 		}
 		g := newGroupRuntime()
@@ -2934,7 +2941,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		}
 		if ctx.Ctx != nil {
 			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(cerr)
 			}
 		}
 		// M0146-0003b: a row-transport finalize's child delivers
@@ -3118,7 +3125,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		// opportunity.
 		if idx&0xFFF == 0 && ctx != nil && ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 		var gr *groupRuntime
@@ -3296,7 +3303,7 @@ func (o *aggregateOp) evalGroupExprs(slot TupleSlot) (Row, []string, error) {
 		// groupRuntime.groupValues — the next input page's
 		// arena.Reset would invalidate them otherwise.
 		// MaterializeArena is a no-op for non-arena Datums.
-		v = v.MaterializeArena()
+		v = o.retain(v)
 		vals = append(vals, v)
 		kv := v
 		if i < len(o.gkTrims) && o.gkTrims[i] {
@@ -3555,7 +3562,7 @@ func (o *aggregateOp) openSortedPartialEmit(ctx *Context) error {
 		}
 		if ctx.Ctx != nil {
 			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(cerr)
 			}
 		}
 		allVals, parts, err := o.evalGroupExprs(slot)
@@ -3695,13 +3702,13 @@ func (o *aggregateOp) absorbPartialStateRow(slot TupleSlot, groups map[string]*g
 		// applies (M0073-0004).
 		ngv := make(Row, nGroupCols)
 		for i := range ngv {
-			ngv[i] = dr.gv[i].MaterializeArena()
+			ngv[i] = o.retain(dr.gv[i])
 		}
 		var npt Row
 		if len(dr.pt) > 0 {
 			npt = make(Row, len(dr.pt))
 			for i := range npt {
-				npt[i] = dr.pt[i].MaterializeArena()
+				npt[i] = o.retain(dr.pt[i])
 			}
 		}
 		gr = &groupRuntime{setIdx: 0, groupValues: ngv, passthroughVals: npt, aggs: make([]aggRuntime, len(dr.states))}
@@ -3809,7 +3816,7 @@ func (o *aggregateOp) openSortedPartialTransport(ctx *Context) error {
 		}
 		if ctx.Ctx != nil {
 			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(cerr)
 			}
 		}
 		dr, err := o.decodePartialStateRow(slot.Row())
@@ -3850,14 +3857,14 @@ func (o *aggregateOp) openSortedPartialTransport(ctx *Context) error {
 			if len(dr.gv) > 0 {
 				ngv = make(Row, len(dr.gv))
 				for i := range ngv {
-					ngv[i] = dr.gv[i].MaterializeArena()
+					ngv[i] = o.retain(dr.gv[i])
 				}
 			}
 			var npt Row
 			if len(dr.pt) > 0 {
 				npt = make(Row, len(dr.pt))
 				for i := range npt {
-					npt[i] = dr.pt[i].MaterializeArena()
+					npt[i] = o.retain(dr.pt[i])
 				}
 			}
 			cur = &groupRuntime{setIdx: 0, groupValues: ngv, passthroughVals: npt, aggs: make([]aggRuntime, len(dr.states))}
@@ -4040,7 +4047,7 @@ func (o *aggregateOp) nextSorted() (TupleSlot, error) {
 		}
 		if o.ctx != nil && o.ctx.Ctx != nil {
 			if cerr := o.ctx.Ctx.Err(); cerr != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(cerr)
 			}
 		}
 		allVals, err := o.evalGroupValsScratch(slot)
@@ -4100,7 +4107,7 @@ func (o *aggregateOp) nextSorted() (TupleSlot, error) {
 			if nGroupCols > 0 {
 				gv = reuseRowLen(gr.groupValues, nGroupCols)
 				for i, v := range allVals {
-					gv[i] = v.MaterializeArena()
+					gv[i] = o.retain(v)
 					o.sCurKey = o.appendGroupColKey(o.sCurKey, i, gv[i])
 					o.sCurEnds = append(o.sCurEnds, len(o.sCurKey))
 				}
@@ -4545,7 +4552,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			// Datums must be promoted before storage in
 			// st.value (next input page's Reset would
 			// invalidate the arena bytes otherwise).
-			st.value = arg.MaterializeArena()
+			st.value = o.retain(arg)
 			st.hasValue = true
 			return nil
 		}
@@ -4554,11 +4561,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			return err
 		}
 		if cmp < 0 {
-			st.value = arg.MaterializeArena()
+			st.value = o.retain(arg)
 		}
 	case "max":
 		if !st.hasValue {
-			st.value = arg.MaterializeArena()
+			st.value = o.retain(arg)
 			st.hasValue = true
 			return nil
 		}
@@ -4567,7 +4574,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			return err
 		}
 		if cmp > 0 {
-			st.value = arg.MaterializeArena()
+			st.value = o.retain(arg)
 		}
 	case "bool_and", "every":
 		bv, ok := arg.Kind == KindBool && arg.BoolValue(), arg.Kind == KindBool
@@ -4785,7 +4792,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 	case "any_value":
 		// any_value(x) — return the first non-null value seen.
 		if !st.hasValue && !arg.IsNull() {
-			st.value = arg.MaterializeArena()
+			st.value = o.retain(arg)
 			st.hasValue = true
 		}
 	default:
@@ -4805,24 +4812,29 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				row := make([]Datum, 0, nSortKeys+1+1+len(call.ExtraArgs))
 				// Evaluate sort keys first.
 				for _, sk := range call.OrderBy {
-					kv, _ := evalExprSlot(sk.Expr, slot, o.ctx)
-					row = append(row, kv.MaterializeArena())
+					kv, err := evalExprSlot(sk.Expr, slot, o.ctx)
+					if err != nil {
+						return err
+					}
+					row = append(row, o.retain(kv))
 				}
 				// Then arg values.
-				row = append(row, arg.MaterializeArena())
+				row = append(row, o.retain(arg))
 				// Arg2
 				if call.Arg2 != nil {
 					a2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err == nil {
-						row = append(row, a2.MaterializeArena())
+					if a2err != nil {
+						return a2err
 					}
+					row = append(row, o.retain(a2))
 				}
 				// ExtraArgs
 				for _, ea := range call.ExtraArgs {
 					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr == nil {
-						row = append(row, ev.MaterializeArena())
+					if everr != nil {
+						return everr
 					}
+					row = append(row, o.retain(ev))
 				}
 				st.distinctUserAggRows = append(st.distinctUserAggRows, row)
 				st.hasValue = true
@@ -4843,15 +4855,17 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				elems = append(elems, formatDatumDateStyle(arg, o.ctx))
 				if call.Arg2 != nil {
 					a2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err == nil {
-						elems = append(elems, formatDatumDateStyle(a2, o.ctx))
+					if a2err != nil {
+						return a2err
 					}
+					elems = append(elems, formatDatumDateStyle(a2, o.ctx))
 				}
 				for _, ea := range call.ExtraArgs {
 					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr == nil {
-						elems = append(elems, formatDatumDateStyle(ev, o.ctx))
+					if everr != nil {
+						return everr
 					}
+					elems = append(elems, formatDatumDateStyle(ev, o.ctx))
 				}
 				sfuncArgs = append(sfuncArgs, NewStringDatum(formatTextArray(elems)))
 			} else {
@@ -4859,16 +4873,18 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				// Evaluate optional second argument.
 				if call.Arg2 != nil {
 					arg2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err == nil {
-						sfuncArgs = append(sfuncArgs, arg2)
+					if a2err != nil {
+						return a2err
 					}
+					sfuncArgs = append(sfuncArgs, arg2)
 				}
 				// Evaluate any extra arguments beyond the second (3-arg+ user aggregates).
 				for _, ea := range call.ExtraArgs {
 					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr == nil {
-						sfuncArgs = append(sfuncArgs, ev)
+					if everr != nil {
+						return everr
 					}
+					sfuncArgs = append(sfuncArgs, ev)
 				}
 			}
 			if call.Distinct && call.Presorted {
@@ -5039,7 +5055,7 @@ func (o *aggregateOp) evalAggOrderByKeys(orderBy []optimizer.SortKey, idx int, s
 		if err != nil {
 			kv = NullDatum
 		}
-		keys = append(keys, kv.MaterializeArena())
+		keys = append(keys, o.retain(kv))
 	}
 	return keys
 }
@@ -6152,7 +6168,7 @@ func drainRowsCtx(op Operator, ctx *Context) ([]Row, error) {
 	for {
 		if ctx != nil && ctx.Ctx != nil && n%1000 == 0 {
 			if err := ctx.Ctx.Err(); err != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(err)
 			}
 		}
 		slot, err := op.Next()
@@ -6187,7 +6203,7 @@ func drainRowsCtxCTID(op Operator, ctx *Context, scanLeaf currentTIDProvider) ([
 	for {
 		if ctx != nil && ctx.Ctx != nil && n%1000 == 0 {
 			if err := ctx.Ctx.Err(); err != nil {
-				return nil, nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, nil, statementCanceled(err)
 			}
 		}
 		slot, err := op.Next()
@@ -6222,10 +6238,12 @@ func concatRows(a, b Row) Row {
 	return out
 }
 
+// nullRow is the padding an outer join emits for its missing side. Its NULLs
+// carry the null-extension mark (nullExtendedDatum, P0-E28).
 func nullRow(n int) Row {
 	out := make(Row, n)
 	for i := range out {
-		out[i] = NullDatum
+		out[i] = nullExtendedDatum
 	}
 	return out
 }
@@ -7296,4 +7314,15 @@ func finishIntervalSumAvg(st *aggRuntime, avg bool) (Datum, bool) {
 		return NullDatum, true
 	}
 	return d, true
+}
+
+// retain detaches a value the aggregate keeps past the current input row (a
+// group key, a min/max state, an ordered-aggregate row): MaterializeArena,
+// and under a borrowed scan also a copy of any string or bytes value, which
+// may alias the scan's page arena without carrying its ArenaID (P0-E12).
+func (o *aggregateOp) retain(d Datum) Datum {
+	if o.retainOwned {
+		return ownComputedValue(d)
+	}
+	return d.MaterializeArena()
 }

@@ -164,6 +164,13 @@ func NewPGModules(t testing.TB, repo, name string, initArgs ...string) *Node {
 	return newPGAt(t, repo, ModulesBinDir(t, repo), name, initArgs...)
 }
 
+// NewPGIn is NewPG with the server programs in binDir, for an installation with
+// an extension that neither of the others has.
+func NewPGIn(t testing.TB, repo, binDir, name string, initArgs ...string) *Node {
+	t.Helper()
+	return newPGAt(t, repo, binDir, name, initArgs...)
+}
+
 func newPGAt(t testing.TB, repo, binDir, name string, initArgs ...string) *Node {
 	t.Helper()
 	p, err := pgcluster.New(name, pgcluster.Options{

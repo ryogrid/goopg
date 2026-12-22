@@ -11,6 +11,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // Template1AtBase1Feature marks a cluster whose template1 lives at base/1, the
@@ -91,7 +92,7 @@ func copyTemplate1ToBase1(dataDir string) error {
 	}
 	base1 := filepath.Join(dataDir, "base", "1")
 	base2 := filepath.Join(dataDir, "base", "2")
-	if err := os.MkdirAll(base1, 0o700); err != nil {
+	if err := os.MkdirAll(base1, fileperm.Dir()); err != nil {
 		return fmt.Errorf("copy template1 base/2 → base/1: %w", err)
 	}
 	src, err := os.ReadDir(base2)
@@ -183,7 +184,7 @@ func walEndLSN(walDir string) (uint64, error) {
 
 func writeFileSync(path string, data []byte) error {
 	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		return err
 	}

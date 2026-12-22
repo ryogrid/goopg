@@ -32,9 +32,9 @@ func PGDependColumnsPG18() []catalog.Column {
 	}
 }
 
-func pgDependRel() storage.RelFileNode {
+func pgDependRel(ctx *Context) storage.RelFileNode {
 	return storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
+		DBOid:  tableCatalogHeapDBOid(ctx),
 		RelOid: pgDependRelOID,
 		Fork:   storage.MainFork,
 	}
@@ -59,14 +59,14 @@ func writeSequenceOwnedByDependRow(ctx *Context, seqrelid, tableOID uint32, attn
 		NewIntDatum(int64(attnum)),                     // refobjsubid
 		NewStringDatum(deptype),                        // 'a' (serial / OWNED BY) or 'i' (identity)
 	}
-	_, err := writeHeapRowCanonical(ctx, pgDependRel(), PGDependColumnsPG18(), row)
+	_, err := writeHeapRowCanonical(ctx, pgDependRel(ctx), PGDependColumnsPG18(), row)
 	return err
 }
 
 // deleteSequenceOwnedByDependRow stamps xmax on the sequence's ownership
 // row(s) (DROP SEQUENCE / OWNED BY NONE / re-point).
 func deleteSequenceOwnedByDependRow(ctx *Context, seqrelid uint32, xmax storage.TransactionID) {
-	stampCatalogRows(ctx, pgDependRel(), xmax, func(data []byte) bool {
+	stampOwnAndLegacyCatalogRows(ctx, pgDependRelOID, xmax, func(data []byte) bool {
 		if len(data) < 8 {
 			return false
 		}
@@ -103,6 +103,6 @@ func writeInheritsDependRow(ctx *Context, childOID, parentOID uint32) error {
 		NewIntDatum(0),                                  // refobjsubid
 		NewStringDatum("n"),                             // deptype = DEPENDENCY_NORMAL
 	}
-	_, err := writeHeapRowCanonical(ctx, pgDependRel(), PGDependColumnsPG18(), row)
+	_, err := writeHeapRowCanonical(ctx, pgDependRel(ctx), PGDependColumnsPG18(), row)
 	return err
 }

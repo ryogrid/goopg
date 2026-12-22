@@ -66,12 +66,12 @@ func buildPGTSConfigRow(uc *catalog.UserTSConfig) Row {
 	}
 }
 
-func pgTSConfigRel() storage.RelFileNode {
-	return storage.RelFileNode{DBOid: catalog.DefaultDBOid, RelOid: pgTSConfigRelOID, Fork: storage.MainFork}
+func pgTSConfigRel(ctx *Context) storage.RelFileNode {
+	return storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: pgTSConfigRelOID, Fork: storage.MainFork}
 }
 
-func pgTSConfigMapRel() storage.RelFileNode {
-	return storage.RelFileNode{DBOid: catalog.DefaultDBOid, RelOid: pgTSConfigMapRelOID, Fork: storage.MainFork}
+func pgTSConfigMapRel(ctx *Context) storage.RelFileNode {
+	return storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: pgTSConfigMapRelOID, Fork: storage.MainFork}
 }
 
 // buildIndexTupleOidInt4Int4Key builds the 24-byte (oid, int4, int4)
@@ -127,9 +127,9 @@ func upsertTSConfigCatalogRow(ctx *Context, uc *catalog.UserTSConfig) error {
 	var err error
 	if old, ok := im.TSConfigHeapTID(uc.OID); ok {
 		oldTID := storage.ItemPointer{Block: storage.BlockNumber(old.Block), Offset: old.Offset}
-		tid, err = updateHeapRowCanonicalPG(ctx, pgTSConfigRel(), PGTSConfigColumnsPG18(), oldTID, row)
+		tid, err = updateHeapRowCanonicalPG(ctx, pgTSConfigRel(ctx), PGTSConfigColumnsPG18(), oldTID, row)
 	} else {
-		tid, err = writeHeapRowCanonical(ctx, pgTSConfigRel(), PGTSConfigColumnsPG18(), row)
+		tid, err = writeHeapRowCanonical(ctx, pgTSConfigRel(ctx), PGTSConfigColumnsPG18(), row)
 	}
 	if err != nil {
 		return err
@@ -169,7 +169,7 @@ func syncTSConfigMapRows(ctx *Context, uc *catalog.UserTSConfig) error {
 				NewIntDatum(int64(seq)),
 				NewIntDatum(int64(dictOID)),
 			}
-			tid, err := writeHeapRowCanonical(ctx, pgTSConfigMapRel(), PGTSConfigMapColumnsPG18(), row)
+			tid, err := writeHeapRowCanonical(ctx, pgTSConfigMapRel(ctx), PGTSConfigMapColumnsPG18(), row)
 			if err != nil {
 				return err
 			}
@@ -192,7 +192,7 @@ func deleteTSConfigCatalogRows(ctx *Context, cfgOID uint32) {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return
 	}
-	stampCatalogRows(ctx, pgTSConfigRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgTSConfigRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 4 && binary.LittleEndian.Uint32(data[0:4]) == cfgOID
 	})
 	stampTSConfigMapRows(ctx, cfgOID)
@@ -205,7 +205,7 @@ func deleteTSConfigCatalogRows(ctx *Context, cfgOID uint32) {
 // stampTSConfigMapRows marks every live pg_ts_config_map row for cfgOID
 // (mapcfg = column 0) deleted. The caller has materialized the writer XID.
 func stampTSConfigMapRows(ctx *Context, cfgOID uint32) {
-	stampCatalogRows(ctx, pgTSConfigMapRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgTSConfigMapRel(ctx), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 4 && binary.LittleEndian.Uint32(data[0:4]) == cfgOID
 	})
 }

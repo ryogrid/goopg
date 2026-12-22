@@ -30,6 +30,9 @@ type ACLObject struct {
 // read the ACL from there. M0146-0161.
 func SyncObjectACL(ctx *Context, obj ACLObject) error {
 	im, ok := underlyingInMemory(ctx.Catalog)
+	if ok && obj.Kind == ACLForeignServer {
+		im.ForeignRowChanged(obj.OID) // also without a catalog heap to write to
+	}
 	if !ok || !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
@@ -56,6 +59,9 @@ func SyncObjectACL(ctx *Context, obj ACLObject) error {
 	case ACLFunction:
 		if r := im.Routines().LookupByOID(obj.OID); r != nil && obj.OID >= catalog.FirstUserOID {
 			return syncRoutineToCatalogHeap(ctx, r)
+		}
+		if catalog.BuiltinProcHasInitACL(obj.OID) {
+			return syncBuiltinProcACL(ctx, im, obj.OID)
 		}
 	case ACLForeignDataWrapper:
 		if fdw := im.LookupForeignDataWrapperByOID(obj.OID); fdw != nil {

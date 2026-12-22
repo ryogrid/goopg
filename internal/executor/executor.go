@@ -110,6 +110,9 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		// child's own columns at identical positions.
 		return buildNode(p.Child, deformBoundBelow(p, bound), scope)
 	case *optimizer.CTEScan:
+		if p.RunsAsync() {
+			return buildNode(p.Child, bound, scope)
+		}
 		// CTEScan wraps the inlined CTE body. Use cteScanOp which materializes
 		// all rows on first Open() and replays them on subsequent Open() calls
 		// (same CTE declaration, same ctx.CTERowCache entry). This implements PostgreSQL's
@@ -141,6 +144,9 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		child, err := buildNode(p.Child, deformBoundBelow(p, bound), scope)
 		if err != nil {
 			return nil, err
+		}
+		if foreignFilterIsTrue(p) {
+			return child, nil
 		}
 		// M0118-0002 (design 0118-0137): hand a Filter sitting directly above a
 		// SeqScan its spatial predicate so a SERIALIZABLE scan of a GiST-indexed
@@ -329,7 +335,8 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		// M0145-0008u: for an aggregate that provably keeps nothing of
 		// the row it reads (aggregateBorrowsScanRows), a seq scan child
 		// hands up its own reused row instead of a per-tuple clone.
-		if aggregateBorrowsScanRows(p) {
+		borrowsScan := aggregateBorrowsScanRows(p)
+		if borrowsScan {
 			markScanBorrowChain(child)
 		}
 		if aggregateBorrowsGatherRows(p) {
@@ -338,13 +345,17 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if aggregateIgnoresInputOrder(p) {
 			markDistinctUnordered(child)
 		}
-		return maybeInstrument(p, newAggregateOp(p, child), scope), nil
+		aggOp := newAggregateOp(p, child)
+		aggOp.retainOwned = borrowsScan
+		return maybeInstrument(p, aggOp, scope), nil
 	case *optimizer.WindowAgg:
 		child, err := buildNode(p.Child, deformBoundFull, scope)
 		if err != nil {
 			return nil, err
 		}
 		return maybeInstrument(p, newWindowOp(p, child), scope), nil
+	case *optimizer.ForeignScan:
+		return maybeInstrument(p, newForeignScanOp(p), scope), nil
 	case *optimizer.SeqScan:
 		// EX1-01: stamp the threaded bound. effectiveDeformBound maps
 		// None/Full to full width; a narrow bound narrows the survivor
@@ -394,6 +405,9 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
+		if p.Foreign != nil {
+			return maybeInstrument(p, newForeignInsertOp(p, child), scope), nil
+		}
 		if p.OnConflict != nil {
 			return maybeInstrument(p, newUpsertOp(p, child), scope), nil
 		}
@@ -431,6 +445,9 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		}
 		return maybeInstrument(p, newDistinctOnOp(p, child), scope), nil
 	case *optimizer.SetOp:
+		if p.AsyncAppend {
+			return buildAsyncAppend(p, scope)
+		}
 		left, err := buildNode(p.Left, deformBoundFull, scope)
 		if err != nil {
 			return nil, err
@@ -455,14 +472,26 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 	case *optimizer.WorkTableScan:
 		return maybeInstrument(p, newWorkTableScanOp(p), scope), nil
 	case *optimizer.Update:
+		if p.Foreign != nil {
+			return buildForeignChange(p, scope)
+		}
 		op, err := newUpdateOp(p)
 		if err != nil {
 			return nil, err
 		}
+		if op.tree, err = buildForeignTree(p.Tree, scope); err != nil {
+			return nil, err
+		}
 		return maybeInstrument(p, op, scope), nil
 	case *optimizer.Delete:
+		if p.Foreign != nil {
+			return buildForeignChange(p, scope)
+		}
 		op, err := newDeleteOp(p)
 		if err != nil {
+			return nil, err
+		}
+		if op.tree, err = buildForeignTree(p.Tree, scope); err != nil {
 			return nil, err
 		}
 		return maybeInstrument(p, op, scope), nil
@@ -961,6 +990,9 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		if err != nil {
 			return noChild, err
 		}
+		if foreignFilterIsTrue(p) {
+			return childIdx, nil
+		}
 		// M0118-0002 (design 0118-0137): a Filter directly above a SeqScan hands
 		// the scan its spatial predicate so a SERIALIZABLE scan of a GiST-indexed
 		// table takes per-matching-tuple grid-cell SIREAD locks instead of a
@@ -1055,15 +1087,27 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		return tree.add(OpNode{Kind: OpSort, childA: noChild, childB: noChild, state: &sortOpState{op: sortLegacy, schema: p.Output()}}), nil
 
 	case *optimizer.Update:
+		if p.Foreign != nil {
+			return tree.addForeignChange(p)
+		}
 		op, err := newUpdateOp(p)
 		if err != nil {
+			return noChild, err
+		}
+		if op.tree, err = tree.foreignTree(p.Tree); err != nil {
 			return noChild, err
 		}
 		return tree.add(OpNode{Kind: OpUpdate, childA: noChild, childB: noChild, state: &updateOpState{op: op}}), nil
 
 	case *optimizer.Delete:
+		if p.Foreign != nil {
+			return tree.addForeignChange(p)
+		}
 		op, err := newDeleteOp(p)
 		if err != nil {
+			return noChild, err
+		}
+		if op.tree, err = tree.foreignTree(p.Tree); err != nil {
 			return noChild, err
 		}
 		return tree.add(OpNode{Kind: OpDelete, childA: noChild, childB: noChild, state: &deleteOpState{op: op}}), nil
@@ -1074,6 +1118,9 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 			return noChild, err
 		}
 		childOp := &opNodeOperator{tree: tree, idx: childIdx, schema: p.Source.Output()}
+		if p.Foreign != nil {
+			return tree.add(OpNode{Kind: OpAdapter, childA: noChild, childB: noChild, state: &opAdapterState{op: newForeignInsertOp(p, childOp)}}), nil
+		}
 		if p.OnConflict != nil {
 			// upsertOp has complex conflict-resolution logic; keep on adapter.
 			uop := newUpsertOp(p, childOp)
@@ -1182,12 +1229,17 @@ func RunFast(tree *opTreeSlab, rootIdx int32, ctx *Context) ([]Row, error) {
 // fetched by later statements) never leaks its entries into them.
 //
 // It also owns the statement's AFTER trigger query level (M0146-0076),
-// swapped in the same way and fired once the root has closed cleanly.
+// swapped in the same way and fired once the root has closed cleanly, and its
+// sublinks' operator trees, which Close closes. An EXISTS stops at the first
+// row and so keeps a page pinned until then; a function body's sublinks stayed
+// open for good, and the page of a table dropped later could not be discarded:
+// every checkpoint failed on it.
 type stmtCTEScopeOp struct {
 	Operator
 	ctx    *Context
 	rows   map[string][]Row
 	stable map[string][]Row
+	subs   map[optimizer.Expr]*subPlanHandle
 	trig   stmtAfterTriggers
 }
 
@@ -1217,12 +1269,13 @@ func (o *stmtCTEScopeOp) enter() func() {
 		return func() {}
 	}
 	savedRows, savedStable := ctx.CTERowCache, ctx.CTEStableCache
-	ctx.CTERowCache, ctx.CTEStableCache = o.rows, o.stable
+	savedSubs := ctx.SubPlanHandles
+	ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles = o.rows, o.stable, o.subs
 	savedTrig := o.trig.swapIn(ctx)
 	return func() {
 		o.trig.swapOut(ctx, savedTrig)
-		o.rows, o.stable = ctx.CTERowCache, ctx.CTEStableCache
-		ctx.CTERowCache, ctx.CTEStableCache = savedRows, savedStable
+		o.rows, o.stable, o.subs = ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles
+		ctx.CTERowCache, ctx.CTEStableCache, ctx.SubPlanHandles = savedRows, savedStable, savedSubs
 	}
 }
 
@@ -1231,19 +1284,20 @@ func (o *stmtCTEScopeOp) Open(ctx *Context) error {
 	o.trig = stmtAfterTriggers{}
 	defer o.enter()()
 	err := o.Operator.Open(ctx)
-	o.trig.noteErr(err)
+	o.trig.noteErr(o.ctx, err)
 	return err
 }
 
 func (o *stmtCTEScopeOp) Next() (TupleSlot, error) {
 	defer o.enter()()
 	slot, err := o.Operator.Next()
-	o.trig.noteErr(err)
+	o.trig.noteErr(o.ctx, err)
 	return slot, err
 }
 
 func (o *stmtCTEScopeOp) Close() error {
 	defer o.enter()()
+	defer o.ctx.CloseSubPlans()
 	return o.trig.finish(o.ctx, o.Operator.Close())
 }
 

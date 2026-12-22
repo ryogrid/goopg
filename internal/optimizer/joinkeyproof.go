@@ -142,6 +142,12 @@ func resolveBaseColumn(idx int, child Node) (baseColumnRef, bool) {
 	switch x := child.(type) {
 	case *SeqScan:
 		return baseColumnOfTable(x, x.Table, x.UniqueKeys, idx)
+	case *ForeignScan:
+		rel, col := x.RelColumn(idx)
+		if rel == nil {
+			return baseColumnRef{}, false
+		}
+		return baseColumnOfTable(rel, rel.Table, nil, col)
 	case *IndexScan:
 		// Heap-fetching probe: output schema is the table's column order,
 		// same as *SeqScan.
@@ -503,6 +509,9 @@ func baseColumnOfTable(scan Node, tbl *catalog.Table, uniq [][]string, idx int) 
 		if ss, ok := scan.(*SeqScan); ok && ss.EstRelRows > 0 {
 			ref.rawRows = float64(ss.EstRelRows)
 		}
+		if fs, ok := scan.(*ForeignScan); ok {
+			ref.rawRows = float64(foreignRowsGuess(fs.Table))
+		}
 	}
 	// take2 P1-19: `get_variable_numdistinct`'s isunique branch
 	// (selfuncs.c:6332) — "assume it is unique no matter what pg_statistic
@@ -557,6 +566,11 @@ func uniqueSingleColumnKey(uniq [][]string, col string) bool {
 func soleBaseScan(n Node) Node {
 	switch x := n.(type) {
 	case *SeqScan:
+		return x
+	case *ForeignScan:
+		if x.Rels != nil {
+			return nil
+		}
 		return x
 	case *IndexScan:
 		return x

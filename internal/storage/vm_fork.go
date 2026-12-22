@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // VM fork page layout (mirrors PG visibilitymap.c).
@@ -91,7 +93,7 @@ func appendVMPage(dst []uint8, p []byte) []uint8 {
 //
 // The file is written atomically (temp + rename) to path.
 func WriteVMFork(path string, masks []uint8) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), fileperm.Dir()); err != nil {
 		return fmt.Errorf("vm fork: mkdir: %w", err)
 	}
 
@@ -121,6 +123,12 @@ func WriteVMFork(path string, masks []uint8) error {
 		return fmt.Errorf("vm fork: tempfile: %w", err)
 	}
 	tmpName := tmp.Name()
+	// CreateTemp makes the file 0600; give it pg_file_create_mode.
+	if err := tmp.Chmod(fileperm.File()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("vm fork: tempfile: %w", err)
+	}
 	closed := false
 	defer func() {
 		if !closed {

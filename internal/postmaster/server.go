@@ -66,6 +66,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/storage/file"
 	"github.com/goopg/goopg/internal/libpq"
+	"github.com/goopg/goopg/internal/postmaster/syslogger"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
@@ -77,6 +78,16 @@ type Config struct {
 	// "127.0.0.1:5432" if empty.
 	Address string
 
+	// UnixSocketDirs, UnixSocketPermissions and UnixSocketGroup are
+	// unix_socket_directories / _permissions / _group: one client socket
+	// .s.PGSQL.<port> (and its .lock) per directory. NoTCP is
+	// listen_addresses = '' — sockets only. Empty dirs mean no sockets
+	// (embedded and unit-test servers). M0095-0004b2.
+	UnixSocketDirs        []string
+	UnixSocketPermissions os.FileMode
+	UnixSocketGroup       string
+	NoTCP                 bool
+
 	// ServerVersion is the value reported in the `server_version`
 	// ParameterStatus message. Tracked in
 	// docs/design/0001-architecture-overview.md §5.
@@ -85,6 +96,18 @@ type Config struct {
 	// Logger receives connection-lifecycle events. nil means
 	// slog.Default().
 	Logger *slog.Logger
+
+	// ServerLog receives PostgreSQL-format server-log messages (elog.c
+	// send_message_to_server_log), such as a failed statement's ERROR and
+	// STATEMENT lines. goopg start sets it to the process's stderr, which
+	// the logging collector redirects. nil, as in embedded and unit-test
+	// servers, turns them off. M0095-0004h2.
+	ServerLog io.Writer
+
+	// LogRecords receives the same messages as structured records for the
+	// csvlog and jsonlog destinations (the logging collector). nil means no
+	// such destination. M0095-0004h3.
+	LogRecords interface{ WriteRecord(syslogger.Record) }
 
 	// LogStatement controls per-statement query logging, mirroring
 	// PostgreSQL's log_statement GUC: "none" (default), "ddl", "mod",
@@ -381,7 +404,13 @@ func (c *Config) defaults() {
 //
 // Once Run returns, the Server cannot be restarted.
 type Server struct {
+	// unixSocketDirs lists the directories whose client socket was
+	// created; the first is postmaster.pid's socket-directory line.
+	unixSocketDirs []string
 	cfg Config
+
+	// onSession, when set by a test, sees each session's state at its start.
+	onSession func(*connTxState)
 
 	// tableSyncRetry holds each subscription's pending tablesync retry
 	// timer (tablesync_retry.go); a newer refresh replaces it.
@@ -726,12 +755,12 @@ func (s *Server) allRoles() []string {
 // a non-recoverable Accept error occurs. It returns nil on a clean shutdown
 // (ctx cancelled), or the underlying error otherwise.
 func (s *Server) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.cfg.Address)
+	ln, err := s.openListeners()
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", s.cfg.Address, err)
+		return err
 	}
 	s.listener = ln
-	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
 		s.addr.Store(tcpAddr)
 	}
 	// M0127-P3.3: sweep spill files a previous crash left in
@@ -874,6 +903,9 @@ func (s *Server) startControlPlane(runCtx context.Context, runCancel context.Can
 		ListenAddr: ln.Addr().String(),
 		SocketPath: socketPath,
 	}
+	if len(s.unixSocketDirs) > 0 {
+		clog.SocketDir = s.unixSocketDirs[0]
+	}
 	if err := control.WritePIDFile(dir, clog); err != nil {
 		return fmt.Errorf("write pidfile: %w", err)
 	}
@@ -919,6 +951,32 @@ func (s *Server) startControlPlane(runCtx context.Context, runCancel context.Can
 		}
 		return "ready"
 	}
+	// Keep postmaster.pid's status line current, as PostgreSQL's
+	// AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, …) does on every PM
+	// state change: pg_ctl start -w waits for "ready" (or "standby") in the
+	// file, not on the control socket. M0095-0004b1.
+	go func(pf control.PIDFile, status func() string) {
+		last := ""
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			if st := status(); st != last {
+				// Never recreate a pidfile shutdown already removed.
+				if _, err := os.Stat(filepath.Join(dir, control.PIDFileName)); err != nil {
+					return
+				}
+				pf.Status = st
+				if err := control.WritePIDFile(dir, pf); err == nil {
+					last = st
+				}
+			}
+			select {
+			case <-runCtx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}(clog, cl.PMStatus)
 	cl.OnReload = func() error {
 		s.cfg.Logger.Info("control: reload requested")
 		s.reloadConfig()
@@ -1109,6 +1167,76 @@ func (s *Server) stopControlPlane() {
 	if s.cfg.DataDir != "" {
 		_ = control.RemovePIDFile(s.cfg.DataDir)
 	}
+}
+
+// openListeners is the listener half of PostmasterMain: the TCP socket
+// (unless listen_addresses is empty) and one Unix-domain socket per
+// unix_socket_directories entry. A directory that fails is logged and
+// skipped, as PG does ("could not create Unix-domain socket in directory");
+// with no socket at all the start fails ("no socket created for
+// listening"). With a single TCP listener the listener is returned as is.
+func (s *Server) openListeners() (net.Listener, error) {
+	var tcp net.Listener
+	if !s.cfg.NoTCP {
+		ln, err := net.Listen("tcp", s.cfg.Address)
+		if err != nil {
+			return nil, fmt.Errorf("listen %s: %w", s.cfg.Address, err)
+		}
+		tcp = ln
+	}
+	if len(s.cfg.UnixSocketDirs) == 0 {
+		if tcp == nil {
+			return nil, errors.New("no socket created for listening")
+		}
+		return tcp, nil
+	}
+	port := 5432
+	if _, p, err := net.SplitHostPort(s.cfg.Address); err == nil {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 {
+			port = n
+		}
+	}
+	if tcp != nil {
+		if a, ok := tcp.Addr().(*net.TCPAddr); ok {
+			port = a.Port
+		}
+	}
+	perm := s.cfg.UnixSocketPermissions
+	if perm == 0 {
+		perm = 0o777
+	}
+	lns := []net.Listener{}
+	if tcp != nil {
+		lns = append(lns, tcp)
+	}
+	started := time.Now()
+	for _, dir := range s.cfg.UnixSocketDirs {
+		u, err := openUnixSocket(dir, port, perm, s.cfg.UnixSocketGroup, s.cfg.DataDir, started)
+		if err != nil {
+			var lockErr *lockFileExistsError
+			if errors.As(err, &lockErr) {
+				for _, l := range lns {
+					_ = l.Close()
+				}
+				return nil, err
+			}
+			s.cfg.Logger.Warn("could not create Unix-domain socket in directory \""+dir+"\"", "err", err)
+			continue
+		}
+		if len(s.unixSocketDirs) == 0 {
+			s.unixSocketDirs = append(s.unixSocketDirs, dir)
+		}
+		lns = append(lns, u)
+		s.cfg.Logger.Info("listening on Unix socket \"" + unixSocketName(dir, port) + "\"")
+	}
+	if len(lns) == 0 {
+		return nil, errors.New("no socket created for listening")
+	}
+	var addr net.Addr = &net.TCPAddr{Port: port}
+	if tcp != nil {
+		addr = tcp.Addr()
+	}
+	return newMultiListener(addr, lns...), nil
 }
 
 func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) error {
@@ -1334,7 +1462,8 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	}
 	logger = logger.With("user", user, "application_name", app)
 
-	if !s.checkAuth(raw, r, w, params, logger) {
+	scramKeys, ok := s.checkAuth(raw, r, w, params, logger)
+	if !ok {
 		return
 	}
 
@@ -1628,6 +1757,9 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// runPostStartupLoop replaces it with one that follows SET ROLE. Other
 	// errors are still ignored, where PG's are FATAL too (ledgered).
 	// M0149-0080g.
+	// ALTER DATABASE / ROLE ... SET values (pg_db_role_setting) are the
+	// session's starting values below the startup packet's. M0122-0008a.
+	s.applyDbRoleSettings(sess, params["database"], user)
 	sess.SetPrivilegeHook(
 		func() string { return s.nonSuperuserName(user) },
 		func(role, name string) bool { return executor.ParameterSetAllowed(s.cfg.Catalog, role, name) })
@@ -1657,6 +1789,9 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 			return
 		}
 	}
+	if !s.preloadSessionModules(w, sess, logger) {
+		return
+	}
 
 	// Now wire the per-session ParameterStatus emitter so subsequent
 	// SET application_name = 'X' (etc.) auto-emits.
@@ -1679,7 +1814,10 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 		return
 	}
 	cancelEntry := s.cancelReg.register(pid, secret)
-	defer s.cancelReg.unregister(pid)
+	defer func() {
+		_ = raw.Close() // before a waiting pg_terminate_backend sees it gone
+		s.cancelReg.unregister(pid)
+	}()
 	// Wire the connection-termination function so a peer's pg_terminate_backend(pid)
 	// can tear this connection down (cancelling connCtx fires the FATAL path at the
 	// top of the serve loop). M0118-0009.
@@ -1694,7 +1832,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// replication=database (exact, as backend_startup.c compares it) makes a
 	// database-bound walsender (am_db_walsender).
 	replDatabase := isReplication && params["replication"] == "database"
-	s.runPostStartupLoop(connCtx, cancelEntry, raw, r, w, sess, logger, isReplication, replDatabase, app, params["database"], sessCtx, pid, procNum, user)
+	s.runPostStartupLoop(connCtx, cancelEntry, raw, r, w, sess, logger, isReplication, replDatabase, app, params["database"], sessCtx, pid, procNum, user, scramKeys)
 }
 
 // isReplicationStartupParam interprets the StartupMessage `replication`
@@ -1713,34 +1851,78 @@ func isSuperuserRoleName(roleName string) bool {
 }
 
 // parsePGOptions parses a PGOPTIONS-style command-line options string (the
-// startup packet's "options" key) into GUC name=value pairs, covering the
-// `-c name=value` form (attached, `-cname=value`, or split across two
-// whitespace-separated tokens) that PGOPTIONS/libpq's `options=` connstring
-// parameter and every real client actually emit. Unlike PostgreSQL's own
-// pg_split_opts (postmaster.c), this does not support shell-style quoting —
-// no goopg caller needs it, since values containing spaces would require
-// quoting the whole PGOPTIONS string anyway.
+// startup packet's "options" key) into GUC name=value pairs. The string is
+// split as postinit.c pg_split_opts does (whitespace separates options, a
+// backslash makes the next character literal, so `-c x=a\ b` sets "a b"),
+// then the GUC switches are read as process_postgres_switches does: `-c
+// name=value` (attached or as two words) and `--name=value`, with ParseLongOption
+// turning '-' into '_' in the name. M0095-0004i10.
 func parsePGOptions(opts string) map[string]string {
 	result := map[string]string{}
-	fields := strings.Fields(opts)
+	fields := splitPGOpts(opts)
+	set := func(arg string) {
+		eq := strings.IndexByte(arg, '=')
+		if eq <= 0 {
+			return
+		}
+		result[strings.ReplaceAll(arg[:eq], "-", "_")] = arg[eq+1:]
+	}
 	for i := 0; i < len(fields); i++ {
 		f := fields[i]
-		if !strings.HasPrefix(f, "-c") {
-			continue
-		}
-		rest := f[len("-c"):]
-		if rest == "" {
-			if i+1 >= len(fields) {
-				continue
+		switch {
+		case strings.HasPrefix(f, "--"):
+			set(f[len("--"):])
+		case strings.HasPrefix(f, "-c"):
+			rest := f[len("-c"):]
+			if rest == "" {
+				if i+1 >= len(fields) {
+					continue
+				}
+				i++
+				rest = fields[i]
 			}
-			i++
-			rest = fields[i]
-		}
-		if eq := strings.IndexByte(rest, '='); eq > 0 {
-			result[rest[:eq]] = rest[eq+1:]
+			set(rest)
 		}
 	}
 	return result
+}
+
+// splitPGOpts is postinit.c pg_split_opts: options are separated by unescaped
+// whitespace, and a backslash adds the following character literally.
+func splitPGOpts(opts string) []string {
+	var out []string
+	var b strings.Builder
+	i := 0
+	for i < len(opts) {
+		for i < len(opts) && isPGOptSpace(opts[i]) {
+			i++
+		}
+		if i >= len(opts) {
+			break
+		}
+		b.Reset()
+		escaped := false
+		for i < len(opts) {
+			c := opts[i]
+			if isPGOptSpace(c) && !escaped {
+				break
+			}
+			if !escaped && c == '\\' {
+				escaped = true
+			} else {
+				escaped = false
+				b.WriteByte(c)
+			}
+			i++
+		}
+		out = append(out, b.String())
+	}
+	return out
+}
+
+// isPGOptSpace is C isspace for the bytes pg_split_opts sees.
+func isPGOptSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
 }
 
 func isReplicationStartupParam(v string) (isRepl bool, ok bool) {
@@ -1781,8 +1963,8 @@ func parseStartupBool(v string) (value bool, ok bool) {
 // exchange (Trust → AuthenticationOk; Password / MD5 → AuthRequest +
 // PasswordMessage round-trip; Reject / unsupported method → FATAL
 // ErrorResponse). It returns true iff the connection should proceed to
-// the parameter-status block.
-func (s *Server) checkAuth(raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, params map[string]string, logger *slog.Logger) bool {
+// the parameter-status block. The keys are those of a SCRAM login.
+func (s *Server) checkAuth(raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, params map[string]string, logger *slog.Logger) (*auth.SCRAMKeys, bool) {
 	req := auth.Request{
 		ConnType: connTypeFor(raw),
 		Remote:   remoteIP(raw),
@@ -1795,24 +1977,24 @@ func (s *Server) checkAuth(raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWri
 		req.Database = req.User
 	}
 	decision := s.cfg.Policy.Match(req)
-	err := auth.Exchange(decision, r, w, s.cfg.UserStore, req.User)
+	keys, err := auth.Exchange(decision, r, w, s.cfg.UserStore, req.User)
 	switch {
 	case err == nil:
-		return true
+		return keys, true
 	case isAuthRejected(err) || isInvalidPassword(err) || isUserUnknown(err):
 		logger.Info("connection rejected",
 			"err", err,
 			"method", decision.Method.String(),
 		)
 		s.writeFatal(w, errcodes.InvalidAuthorizationSpecification, err.Error())
-		return false
+		return nil, false
 	case isAuthExchangeFailure(err) || errors.Is(err, auth.ErrUnexpectedFrame):
 		// Wire-level failure or client misbehaved during the exchange.
 		// The connection is already in a bad state — log and close
 		// without trying to emit FATAL, matching how upstream's
 		// auth.c quits on EOF during a password packet read.
 		logger.Info("auth exchange failed", "err", err)
-		return false
+		return nil, false
 	default:
 		// ErrMethodUnsupported and any future errors land here.
 		logger.Info("auth method not supported",
@@ -1820,7 +2002,7 @@ func (s *Server) checkAuth(raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWri
 			"method", decision.Method.String(),
 		)
 		s.writeFatal(w, errcodes.FeatureNotSupported, err.Error())
-		return false
+		return nil, false
 	}
 }
 
@@ -1947,11 +2129,18 @@ func (s *Server) sendStartupReply(w *libpq.FrameWriter, sess *misc.SessionRegist
 // transaction is active (auto-commit statements finish their own per-statement
 // transaction inline).
 func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Logger) {
-	if connTx == nil || !connTx.InExplicit() || s.cfg.TxnMgr == nil {
+	if connTx == nil || s.cfg.TxnMgr == nil {
+		return
+	}
+	connTx.runAbortXact() // a COPY FROM STDIN the client abandoned
+	if !connTx.InExplicit() {
 		return
 	}
 	// As on ROLLBACK, what the transaction changed outside its heap rows
 	// (TRUNCATE, created and dropped relations, ACLs) is put back first.
+	if sess := connTx.Session(); sess != nil {
+		connTx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
+	}
 	if sess := connTx.Session(); sess != nil && s.cfg.Catalog != nil {
 		ectx := executor.NewContext()
 		defer ectx.CloseSubPlans()
@@ -1966,9 +2155,7 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 		executor.ProcessRollbackUndos(ectx, sess)
 	}
 	_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
-	if s.cfg.Catalog != nil {
-		undoEnumDDLForRollback(connTx, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connTx.DBName))
-	}
+	connTx.XactCallbacks.Abort()
 	connTx.End()
 	if logger != nil {
 		logger.Info("rolled back open transaction on connection teardown")
@@ -2009,7 +2196,7 @@ func (s *Server) cleanupSessionTempObjects(sess *misc.SessionRegistry) {
 	im.DropTempNamespace(owner)
 }
 
-func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, sess *misc.SessionRegistry, logger *slog.Logger, isReplication, replDatabase bool, appName, dbName string, sessCtx *mmgr.Context, pid uint32, procNum int32, loginUser string) {
+func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, sess *misc.SessionRegistry, logger *slog.Logger, isReplication, replDatabase bool, appName, dbName string, sessCtx *mmgr.Context, pid uint32, procNum int32, loginUser string, scramKeys *auth.SCRAMKeys) {
 	extended := newExtendedState()
 	// do_pg_abort_backup at backend exit: a session that called
 	// pg_backup_start and disconnects without pg_backup_stop ends its backup
@@ -2062,7 +2249,17 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// whether the failed block still needs a ROLLBACK, and a permanent 'I' made
 	// it skip that ROLLBACK and abort on the next BEGIN with 25P02
 	// (AI-20260810-011258-006). See connTxState.wireStatus.
-	w.TxStatusFn = connTx.wireStatus
+	info := executor.SessionInfo{LoginUser: loginUser, Database: dbName, PID: pid, ProcNum: procNum, Activity: s.cfg.Activity, SCRAMKeys: scramKeys}
+	if reg := s.cfg.Activity; reg != nil {
+		if lc, ok := reg.LogContext(procNum); ok {
+			info.Start = time.Unix(0, lc.BackendStart)
+		}
+	}
+	connTx.Modules = executor.NewSessionModules(info)
+	s.installXactHooks(w, connTx)
+	// Runs after the deferred rollback of an open transaction below, which the
+	// modules take part in.
+	defer connTx.Modules.Close()
 	// Honor client_min_messages for every NOTICE/WARNING this connection
 	// emits. The GUC is read through the session registry on each message
 	// rather than snapshotted, so a mid-session `SET client_min_messages`
@@ -2115,6 +2312,10 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// (defers run LIFO) so the xact-scoped release there is a harmless no-op.
 	// M0118-0003.
 	defer executor.ReleaseAllAdvisoryLocks(sess)
+	// pg_locks reports advisory holders and waiters with this backend's pid
+	// (pg_lock_status). M0095-0004i9.
+	executor.RegisterAdvisorySessionPID(sess, pid)
+	defer executor.UnregisterAdvisorySessionPID(sess)
 	// On connection teardown, drop this session's temporary objects (temp tables,
 	// their implicit composite rowtypes, the non-temp routines that depend on
 	// those rowtypes, and finally the temp namespace itself). PostgreSQL performs
@@ -2137,9 +2338,22 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// (AtAbort_Portals at proc exit): their plans close and their temp files
 	// are unlinked, instead of being drained by the rollback. Deferred after
 	// the rollback, so it runs first. M0149-0031d.
-	defer connTx.cursorClose("")
+	defer connTx.cursorsDrop("", true)
 	prepStmts := newPreparedStatements() // per-connection prepared statements (M0096-0006)
 	var copyIn *copyInState
+	// reportTermination tells the client why a read was cut short, when a
+	// shutdown or pg_terminate_backend did it.
+	reportTermination := func() {
+		if ctx.Err() == nil {
+			return
+		}
+		_ = raw.SetWriteDeadline(time.Now().Add(time.Second))
+		if s.immediateStopping.Load() {
+			s.writeQuickdie(w)
+		} else {
+			s.writeTerminationFatal(w, logger, entry, dbName)
+		}
+	}
 	for {
 		if ctx.Err() != nil {
 			if s.immediateStopping.Load() {
@@ -2174,14 +2388,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			// why it is going away before the socket closes — quickdie's
 			// notice for an immediate stop, die()'s FATAL 57P01 for a fast
 			// one — as PG's idle backend does on SIGQUIT / SIGTERM.
-			if ctx.Err() != nil {
-				_ = raw.SetWriteDeadline(time.Now().Add(time.Second))
-				if s.immediateStopping.Load() {
-					s.writeQuickdie(w)
-				} else {
-					s.writeTerminationFatal(w, logger, entry, dbName)
-				}
-			}
+			reportTermination()
 			return
 		}
 		if copyIn != nil {
@@ -2192,7 +2399,13 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			if err != nil {
 				return
 			}
+			if done && copyIn.extended && copyIn.failed {
+				// An extended COPY that failed skips to the client's Sync.
+				failExplicitBlock(connTx)
+				extended.syncRequired = true
+			}
 			if done {
+				copyIn.endQuery()
 				if copyIn.onDone != nil {
 					copyIn.onDone()
 				}
@@ -2207,6 +2420,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			continue
 		}
 		s.refreshSessionRole(connTx)
+		connTx.Modules.MessageStart()
 		switch f.Type {
 		case libpq.MsgTerminate:
 			return
@@ -2251,13 +2465,8 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 					entry.clearQueryCancel()
 					queryCancel()
 					if errors.Is(err, errQueryErrorSent) {
-						// Error + ReadyForQuery already sent cleanly. The
-						// ERROR aborts an open transaction block, as any
-						// error does in PG (M0149-0069a1).
-						if connTx.InExplicit() {
-							connTx.Fail()
-							connTx.ReleasePinnedSnapshotOnFail(s.cfg.TxnMgr)
-						}
+						// Error + ReadyForQuery already sent cleanly, which
+						// aborted an open transaction block (M0149-0069a1).
 						break
 					}
 					if errors.Is(err, replication.ErrWalSndDone) {
@@ -2294,8 +2503,15 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			usage := startStatementUsage(sess)
 			nextCopyIn, err := s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			eofWatch.Stop()
-			entry.clearQueryCancel()
-			queryCancel()
+			endQuery := func() {
+				entry.clearQueryCancel()
+				queryCancel()
+			}
+			if nextCopyIn != nil {
+				nextCopyIn.endQuery = endQuery
+			} else {
+				endQuery()
+			}
 			if err != nil {
 				if errors.Is(err, executor.ErrSelfTerminate) {
 					// pg_terminate_backend(pg_backend_pid()): the query targeted
@@ -2312,6 +2528,12 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 					// Error + ReadyForQuery already sent cleanly; keep connection.
 					// The client received the error and will send the next Query.
 					break
+				}
+				if errors.Is(err, errCopyInRead) {
+					// The connection went away while a COPY FROM STDIN waited
+					// for data, like a read error above.
+					reportTermination()
+					return
 				}
 				logger.Info("query write error", "err", err)
 				// A statement an immediate stop cut short without reaching
@@ -2343,7 +2565,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 		case libpq.MsgParse:
 			usage := startStatementUsage(sess)
-			em := s.handleParseFrame(extended, f.Payload)
+			em := s.handleParseFrame(extended, f.Payload, sess)
 			if em != nil {
 				// M0132-S5: PostgreSQL aborts an open block from its top-level
 				// error handler, so a Parse/Bind/Describe error inside a block
@@ -2361,7 +2583,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			s.showUsage(usage, "PARSE MESSAGE STATISTICS", sess, connTx)
 		case libpq.MsgBind:
 			usage := startStatementUsage(sess)
-			em := s.handleBindFrame(extended, f.Payload)
+			em := s.handleBindFrame(extended, f.Payload, sess)
 			if em != nil {
 				failExplicitBlock(connTx) // M0132-S5, see MsgParse above
 				if err := s.writeExtendedMessageError(w, em); err != nil {
@@ -2375,7 +2597,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 			s.showUsage(usage, "BIND MESSAGE STATISTICS", sess, connTx)
 		case libpq.MsgDescribe:
-			em, err := s.handleDescribeFrame(extended, f.Payload, w, sess)
+			em, err := s.handleDescribeFrame(extended, f.Payload, w, sess, connTx)
 			if err != nil {
 				return
 			}
@@ -2399,8 +2621,18 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 			em, err := s.handleExecuteFrame(queryCtx, extended, f.Payload, w, sess, connTx)
 			eofWatch.Stop()
-			entry.clearQueryCancel()
-			queryCancel()
+			endQuery := func() {
+				entry.clearQueryCancel()
+				queryCancel()
+			}
+			if extended.pendingCopyIn != nil {
+				// An Execute of COPY FROM STDIN: CopyData follows. M0095-0004c4.
+				copyIn = extended.pendingCopyIn
+				copyIn.endQuery = endQuery
+				extended.pendingCopyIn = nil
+			} else {
+				endQuery()
+			}
 			if err != nil {
 				return
 			}
@@ -2424,6 +2656,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 		case libpq.MsgSync:
 			extended.syncRequired = false
+			// finish_xact_command at Sync ends the pipeline's implicit block.
+			// M0095-0004i5a.
+			sess.SetPipelining(false)
 			// Deliver queued LISTEN/NOTIFY notifications at this command
 			// boundary, before ReadyForQuery — mirroring the simple path's
 			// deliverNotifications before its ReadyForQuery (dispatch.go:1113).

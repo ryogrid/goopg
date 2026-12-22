@@ -152,6 +152,9 @@ func (o *indexOnlyScanOp) openPrep(ctx *Context) error {
 	if o.plan.Table != nil && !dmlPrivilegePermittedAs(ctx, o.plan.Table, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
+	if err := refuseForeignHeap(ctx, o.plan.Table); err != nil {
+		return err
+	}
 	o.ctx = ctx
 	// The array element output style, resolved once per scan (M0119-0006). An
 	// index-only scan renders array elements from the KEY rather than the heap;
@@ -482,7 +485,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 			o.touchedBlocks[ptr.Block] = struct{}{}
 		}
 		tuple, actualSlot, found := followHOTChain(slot.Page(), ptr.Offset, ctx.Snap, ctx.Tx.XID, ctx.MultiXact,
-			ctx.CmdID, ctx.comboStore())
+			ctx.CmdID, ctx.comboStore(), ctx.subxactResolver())
 		// M0118-0001: SSI phantom conflict-out for an index-only-scanned tuple
 		// present at this TID but invisible because a concurrent transaction
 		// inserted it — the IOS analog of the seq-scan invisible-tuple path. The

@@ -121,10 +121,13 @@ func ReplayPostingUpdates(page storage.Page, updates []PostingUpdate) error {
 		rewritten[i] = updated
 	}
 	for i, u := range updates {
-		// The rewrite is never longer than the original (TIDs only leave), so
-		// PageReplaceItemRaw takes its in-place branch and no line pointer
-		// moves — which is what keeps the deletion offsets valid afterwards.
-		if err := storage.PageReplaceItemRaw(page, u.Offset, rewritten[i]); err != nil {
+		// PageIndexTupleOverwrite, as btree_xlog_updates does: the item keeps
+		// its offset number (so the deletion offsets stay valid) and the
+		// bytes the shrunken posting list frees go back to the page's free
+		// space. PageReplaceItemRaw left them as a hole, and after many
+		// updates the standby's page was full where the primary's was not
+		// (M0149-0029h).
+		if err := storage.PageIndexTupleOverwrite(page, u.Offset, rewritten[i]); err != nil {
 			return fmt.Errorf("btree: replay posting update %d: overwrite item %d: %w", i, u.Offset, err)
 		}
 	}

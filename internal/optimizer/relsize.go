@@ -471,6 +471,9 @@ func estimateTableRowsFallback(cat catalog.Catalog, tbl *catalog.Table) int64 {
 	if tbl == nil || tbl.Virtual {
 		return 0
 	}
+	if tbl.ForeignServerName != "" {
+		return foreignRowsGuess(tbl)
+	}
 	im := inMemoryCat(cat)
 	if im == nil {
 		return 0
@@ -490,7 +493,7 @@ func estimateTableRowsFallback(cat catalog.Catalog, tbl *catalog.Table) int64 {
 		relpages = int64(tbl.Stats.Pages)
 		analyzed = tbl.Stats.Analyzed
 	}
-	hasSubclass := len(tbl.PartitionKey) > 0 || len(im.InheritanceChildren(tbl.OID)) > 0
+	hasSubclass := len(tbl.PartitionKey) > 0 || len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) > 0
 	_, rows := estimateRelSize(relSizeInputs{
 		curpages:  blocks,
 		relpages:  relpages,
@@ -573,7 +576,7 @@ func baseRelRows(rowCount, blocks int64, width int) float64 {
 // relation (0 blocks) is also declined, because goopg's callers read 0 tuples
 // as "unknown" (ledger).
 func liveRelSize(tbl *catalog.Table) (pages int64, tuples float64, ok bool) {
-	if tbl == nil || tbl.Virtual || tbl.Stats == nil || catalog.RelationBlocksFunc == nil {
+	if tbl == nil || tbl.Virtual || tbl.ForeignServerName != "" || tbl.Stats == nil || catalog.RelationBlocksFunc == nil {
 		return 0, 0, false
 	}
 	if tbl.Stats.Pages <= 0 || (tbl.Stats.RowCount <= 0 && !tbl.Stats.Analyzed) {

@@ -171,6 +171,10 @@ type PlannerSettings struct {
 	// defaults); PG's is off.
 	EnablePartitionwiseJoin bool
 
+	// EnableAsyncAppend is `enable_async_append`: whether an Append may run
+	// foreign scans asynchronously (asyncappend.go).
+	EnableAsyncAppend bool
+
 	// KeepAppendRelsWhole is set by the planner (never by a GUC) for a
 	// row-locking SELECT and for UPDATE / DELETE / MERGE: their EPQ recheck
 	// reads a restriction kept above the appendrel's scan chain
@@ -293,6 +297,7 @@ func DefaultPlannerSettings() PlannerSettings {
 		EnableGatherMerge: true,
 		EnableMemoize:   true,
 		EnablePartitionwiseJoin: true,
+		EnableAsyncAppend: true,
 		EnableMaterial:  true,
 
 		EnableHashAgg:            HashAggEnabled(),

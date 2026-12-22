@@ -36,6 +36,14 @@ type FrameReader struct {
 	// wait events (Stage B wait-event taxonomy).
 	OnBeforeRead func()
 	OnAfterRead  func()
+
+	// PayloadBuffer, when non-nil, supplies the memory for every ReadFrame
+	// payload instead of the reused internal buffer, so the caller may retain
+	// payloads. It receives the message type and the length word as sent (which
+	// counts itself), must return length-4 bytes, and takes over all length
+	// checks: the reader's own limit does not apply. An error it returns ends
+	// ReadFrame, with the payload unread.
+	PayloadBuffer func(typ byte, length uint32) ([]byte, error)
 }
 
 // NewFrameReader wraps r with the production message-size limits.
@@ -119,6 +127,16 @@ func (fr *FrameReader) ReadFrame() (Frame, error) {
 		return Frame{}, err
 	}
 	total := binary.BigEndian.Uint32(hdr[1:5])
+	if fr.PayloadBuffer != nil {
+		buf, err := fr.PayloadBuffer(hdr[0], total)
+		if err != nil {
+			return Frame{Type: hdr[0]}, err
+		}
+		if _, err := io.ReadFull(fr.r, buf); err != nil {
+			return Frame{}, fmt.Errorf("frame %q: %w", hdr[0], err)
+		}
+		return Frame{Type: hdr[0], Payload: buf}, nil
+	}
 	if total < 4 {
 		return Frame{}, fmt.Errorf("frame %q: length %d below minimum", hdr[0], total)
 	}
@@ -183,6 +201,18 @@ type FrameWriter struct {
 	// ClientAuthInProgress carve-out (client_min_messages is honored only
 	// after authentication).
 	ClientMinMessagesFn func() string
+
+	// OnErrorSent, when non-nil, runs after every ErrorResponse, before any
+	// later message. The server aborts the current transaction there, as
+	// PostgresMain does after EmitErrorReport, so that warnings the abort
+	// raises arrive between the ErrorResponse and ReadyForQuery.
+	OnErrorSent func()
+
+	// holdTag makes WriteCommandComplete keep the tag in heldTag instead of
+	// sending it (HoldCommandComplete).
+	holdTag bool
+	hasTag  bool
+	heldTag string
 
 	// M0092-0004: per-connection scratch buffers for WriteDataRowReuse.
 	// Reused across rows AND across statements on the same connection

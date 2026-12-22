@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 // GUCSetting is a single name=value GUC override seeded into
@@ -77,7 +79,7 @@ func seedPostgresqlConf(abs, tsConfig, passwordEncryption string, allowGroupAcce
 	if hadFinalNewline {
 		out += "\n"
 	}
-	if err := os.WriteFile(path, []byte(out), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(out), fileperm.File()); err != nil {
 		return fmt.Errorf("write postgresql.conf: %w", err)
 	}
 	return nil

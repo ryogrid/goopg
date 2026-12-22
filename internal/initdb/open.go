@@ -377,7 +377,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 	abs, err := filepath.Abs(opts.DataDir)
 	if err == nil {
-		// Cluster capabilities (global/pg_goopg_features): set before any
+		// Cluster capabilities (goopg_features (formerly global/pg_goopg_features)): set before any
 		// index is read or written.
 		features := readGoopgFeatures(abs)
 		catalog.SetNullKeyedIndexEntries(features[catalog.NullKeyedIndexEntriesFeature])
@@ -1435,9 +1435,6 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: restore pg_subtrans: %w", err)
 	}
-	if opts.FsyncDisabled {
-		subxactMap.SetFsyncDisabled(true)
-	}
 	txnMgr.SetSubxactMap(subxactMap)
 	// C3-S3 blocker fix B: storage.TupleDeadToAll (prune / VACUUM / the
 	// index kill oracle) must only treat a deleter as dead-making when it
@@ -1910,7 +1907,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// 02a §2) — replaced replayTransformDDLRecords' bespoke WAL scan (kinds
 	// 36/37, retired). Order relative to schema replay does not matter —
 	// transforms are keyed by (type, language), not by schema OID.
-	if err := reloadUserTransformsFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadUserTransformsFromHeap(mgr, cat, clog, cat.DBOID()); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -1930,7 +1927,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// replaySchemaDDLRecords above has repopulated the schema OID map. (Text
 	// search CONFIGURATION — pg_ts_config/config_map, kinds 106-113 — stays on
 	// its bespoke records below until B3.6.)
-	if err := reloadUserTSDictsFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadUserTSDictsFromHeap(mgr, cat, clog, cat.DBOID()); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -1941,7 +1938,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// (kinds 106-113, retired). Runs after the pg_ts_dict reload above so a
 	// mapping's mapdict references a known dictionary; schema-scoped, so it
 	// also runs after replaySchemaDDLRecords.
-	if err := reloadUserTSConfigsFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadUserTSConfigsFromHeap(mgr, cat, clog, cat.DBOID()); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -1989,7 +1986,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 
 	// Collations come before the types: an attribute of a composite type names
 	// its collation by OID (P0-E26). They need the schemas only.
-	if err := reloadUserCollationsFromHeap(mgr, cat, clog); err != nil {
+	if err := reloadUserCollationsFromHeap(mgr, cat, clog, cat.DBOID()); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -2070,6 +2067,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: per-database pg_namespace reload: %w", err)
 	}
+	// System relations REINDEX moved to a new relfilenode (M0095-0004n2e1).
+	if err := ReloadCatalogRelFileNodes(mgr, cat, clog); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: catalog relfilenode reload: %w", err)
+	}
 
 	// M0122-0007 4e follow-up 39: load each distinct-dbOid database's user
 	// tables from its OWN per-database pg_class/pg_attribute heap
@@ -2101,6 +2105,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			dbOid == catalog.PostgresDBOid || dbOid == cat.DBOID() {
 			continue
 		}
+		// The attributes of a composite type name their collation by OID.
+		if err := reloadUserCollationsFromHeap(mgr, cat, clog, dbOid); err != nil {
+			_ = pool.Close()
+			_ = walWriter.Close()
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: collations (db %q oid %d): %w", dbName, dbOid, err)
+		}
 		if err := reloadUserTypesFromHeap(mgr, cat, clog, dbOid, false); err != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
@@ -2113,6 +2124,24 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			_ = mgr.Close()
 			return nil, fmt.Errorf("goopg: user table heap load (db %q oid %d): %w", dbName, dbOid, err)
 		}
+	}
+
+	// The kinds read above for the connecting database, before the database list
+	// existed. A configuration's mappings name its dictionaries. M0146-0160.
+	if err := forEachUserDatabase(cat, func(heapDBOid uint32) error {
+		for _, reload := range []func(*storage.Manager, *catalog.InMemory, *transam.CLog, uint32) error{
+			reloadUserTransformsFromHeap, reloadUserTSDictsFromHeap, reloadUserTSConfigsFromHeap,
+		} {
+			if err := reload(mgr, cat, clog, heapDBOid); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: per-database catalog reload: %w", err)
 	}
 
 	// M0143-0002f: register each distinct-dbOid database's OWN
@@ -2182,7 +2211,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// replaySequenceDDLRecords' bespoke WAL scan (kinds 65/66, retired) and
 	// folds in the former reloadSequenceHeapTIDs TID seeding.
 	if cat != nil {
-		if err := reloadSequencesFromHeap(mgr, cat, clog); err != nil {
+		if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadSequencesFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
 			_ = mgr.Close()
@@ -2499,7 +2528,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// forks (FlushCLOGFn below). It stays empty, and a save writes nothing,
 	// until the forks are loaded after replay.
 	// vmLogging is set once the map's WAL hook is installed; vmCapability
-	// once global/pg_goopg_features says the map is WAL-logged. The
+	// once goopg_features (formerly global/pg_goopg_features) says the map is WAL-logged. The
 	// capability is recorded by the first checkpoint that saves the forks
 	// with logging on: from then the forks on disk are checksummed and
 	// current as of a redo pointer, which a crash start needs before it may
@@ -2911,11 +2940,19 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// B3.4: foreign-data trio reload (FDW → server → user-mapping); runs
 	// after the role reload so umuser reverses to a role name (kinds 126-129
 	// retired).
-	if err := reloadForeignDataFromHeap(mgr, cat, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadForeignDataFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: foreign-data reload: %w", err)
+	}
+
+	// Row-level security policies, onto the tables loaded above. M0149-0122.
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadPoliciesFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_policy reload: %w", err)
 	}
 
 	// B3.3: publications reload from the pg_publication + pg_publication_rel
@@ -2923,7 +2960,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// replayPubSubDDLRecords' bespoke WAL scan (kinds 50-52, retired;
 	// subscription 53-55 stays bespoke for B4). Runs after the table reload
 	// above so pg_publication_rel.prrelid resolves to a qualified name.
-	if err := reloadUserPublicationsFromHeap(mgr, cat, pubsub, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error {
+			return reloadUserPublicationsFromHeap(mgr, cat, pubsub, clog, heapDBOid)
+		}); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -2964,7 +3003,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// index) — replaced replayAccessMethodDDLRecords' bespoke WAL scan
 	// (kinds 70/71, retired). Keyed by name, so order relative to schema
 	// replay does not matter.
-	if err := reloadUserAccessMethodsFromHeap(mgr, cat, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserAccessMethodsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -2990,7 +3029,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// B2.2a: casts reload from the pg_cast HEAP (generic scan) — replaced
 	// replayCastDDLRecords' bespoke WAL scan (kinds 38/39, retired).
 	if cat != nil {
-		if err := reloadUserCastsFromHeap(mgr, cat, clog); err != nil {
+		if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserCastsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()
 			_ = mgr.Close()
@@ -3001,7 +3040,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// scan, doc 02a §2) — replaced replayOperatorDDLRecords' bespoke WAL
 	// scan (kinds 83/84, retired). Still runs after schema replay (above)
 	// since an operator's registry key embeds its schema name.
-	if err := reloadUserOperatorsFromHeap(mgr, cat, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserOperatorsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -3023,7 +3062,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 	// B2.2 slice 4: conversions reload from their heap, after the routines (the
 	// conproc name fallback) and after the schemas.
-	if err := reloadUserConversionsFromHeap(mgr, cat, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserConversionsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -3036,7 +3075,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// 85-92, retired). Still runs after the operator reload above (schema
 	// replay must have already run, and a class's AS-list OPERATOR entries
 	// reference user operators by OID).
-	if err := reloadOpClassFamilyFromHeap(mgr, cat, clog); err != nil {
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadOpClassFamilyFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -4135,6 +4174,9 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 						if c.Name == "relpartbound" && i < len(decoded) && !decoded[i].IsNull() {
 							row.RelPartBound = decoded[i].StringValue()
 						}
+						if c.Name == "reltoastrelid" && i < len(decoded) && !decoded[i].IsNull() {
+							row.RelToastRelid = uint32(decoded[i].Int)
+						}
 					}
 				}
 			}
@@ -4146,6 +4188,7 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 	if err != nil {
 		return fmt.Errorf("loadUserTablesFromHeap: %w", err)
 	}
+	toastFileNodes := map[uint32]uint32{}
 	var userTableRows []recoveredPGClassRow
 	for _, r := range classRows {
 		rec := r.(recoveredPGClassRow)
@@ -4166,6 +4209,11 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		// its row was skipped, so every partitioned table vanished across a
 		// restart and its partitions came back as standalone tables.
 		// loadPartitionsFromHeap restores the key and the partition links.
+		// TOAST relations (relkind 't'): their relfilenodes, for the
+		// tables whose pg_class row names a real one. M0149-0029c.
+		if rec.row.RelKind == "t" {
+			toastFileNodes[rec.row.OID] = rec.row.RelFileNode
+		}
 		if (rec.row.RelKind == "r" || rec.row.RelKind == "p" || rec.row.RelKind == "m" || rec.row.RelKind == "v" || rec.row.RelKind == "S" || rec.row.RelKind == "f") && rec.row.OID >= catalog.FirstUserOID {
 			userTableRows = append(userTableRows, rec)
 		}
@@ -4195,6 +4243,11 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 				row, err = catalog.DecodePGAttributeRow(ht.Data)
 				if err != nil {
 					return nil, false, err
+				}
+			} else if !row.AttIsDropped && row.AttRelID >= catalog.FirstUserOID && hasAttributeTail(ht) {
+				if err := readAttributeTail(&row, ht); err != nil {
+					slog.Warn("cannot read the nullable columns of pg_attribute; the column loses its options and rows older than it read NULL",
+						"relation", row.AttRelID, "column", row.AttName, "err", err)
 				}
 			}
 			return row, committedOnly, nil
@@ -4233,8 +4286,24 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 				// retired kind-65 IdentityKind marker's replacement).
 				IdentityColumn: ar.AttIdentity != 0,
 				IdentityAlways: ar.AttIdentity == 'a',
+				// The expression follows from pg_attrdef
+				// (loadColumnDefaultsFromHeap). M0149-0100.
+				GeneratedAlways:  ar.AttGenerated != 0,
+				GeneratedVirtual: ar.AttGenerated == 'v',
 				// The domain, whose constraints INSERT and UPDATE check. P0-E25.
 				DeclaredTypeName: declared,
+				Collation:        columnCollation(cat, ar),
+				StatTarget:       ar.StatTarget,
+				Options:          optionsFromLiteral(ar.Options),
+				FDWOptions:       optionsFromLiteral(ar.FDWOptions),
+			}
+			if ar.MissingVal != "" {
+				if mv, ok := executor.MissingValueFromCatalog([]byte(ar.MissingVal), colType); ok {
+					cols[i].MissingValue = mv
+				} else {
+					slog.Warn("attmissingval is not a one-element array of the column's type; rows older than the column read NULL",
+						"relation", tr.RelName, "column", ar.AttName, "type", colType.Name)
+				}
 			}
 		}
 
@@ -4301,6 +4370,17 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		// had a non-default tablespace and a legacy-format row predating this
 		// field.
 		tbl.Tablespace = tr.RelTablespace
+		// Restore an explicit table access method (pg_class.relam): a
+		// partitioned table's relam is only ever set explicitly, and a
+		// storage relation's is explicit when it is not heap. M0110-0001d.
+		switch tr.RelKind {
+		case "p":
+			tbl.AccessMethodOID = tr.RelAm
+		case "r", "m":
+			if tr.RelAm != catalog.HeapTableAMOID {
+				tbl.AccessMethodOID = tr.RelAm
+			}
+		}
 		// Restore matview populated state from pg_class.relispopulated (02e item
 		// A). Only the physical decoder reads byte 129; the legacy path leaves it
 		// Go-zero false, so guard on `physical` to never demote a matview. For a
@@ -4319,6 +4399,11 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 				tbl.ReplicaIdentity = tr.RelReplIdent
 			}
 		}
+		// Restore the row security flags; the apply worker refuses tables by
+		// them (applyworker_privilege.go). M0149-0122.
+		if recovered.physical && (tr.RelKind == "r" || tr.RelKind == "p") {
+			tbl.RowSecurity, tbl.ForceRowSecurity = tr.RelRowSecurity, tr.RelForceRowSecurity
+		}
 		// Restore pg_class.relowner: every relation came back owned by the
 		// bootstrap superuser, so its owner lost access to it at each
 		// restart. M0146-0162.
@@ -4334,10 +4419,35 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		if tr.RelOptions != "" {
 			catalog.ApplyTableReloptions(tbl, tr.RelOptions)
 		}
+		// A real TOAST relation named by the row (a PG-origin table on a
+		// goopg standby) replaces the synthetic parent+offset identity, so
+		// detoasting and pg_class read PG's TOAST file. M0149-0029c.
+		if tr.RelToastRelid != 0 && tr.RelToastRelid != catalog.ToastRelOID(tr.OID) {
+			tbl.PGToastRelOID = tr.RelToastRelid
+			tbl.PGToastRelFileNode = toastFileNodes[tr.RelToastRelid]
+		}
 		tbl.OfTypeOID = tr.RelOfType
 		if tr.RelType >= catalog.FirstUserOID {
 			tbl.RowTypeOID = tr.RelType
 			cat.AdvanceNextOIDPast(tr.RelType)
+		}
+		// A running standby's refresh: a table it already knows keeps its
+		// entry (registration is idempotent), but a replayed relfilenode
+		// change — VACUUM FULL, CLUSTER or TRUNCATE on the primary swapped
+		// its files — must reach it, or the standby keeps reading the old,
+		// removed file. M0149-0029g.
+		if committedOnly && recovered.physical && tr.RelFileNode != 0 {
+			var known *catalog.Table
+			toastFile := toastFileNodes[tr.RelToastRelid]
+			if nsDBOid != 0 {
+				known = cat.SetRelFileNodeDuringRecovery(tr.OID, tr.RelFileNode, tr.RelToastRelid, toastFile, nsDBOid)
+			} else {
+				known = cat.SetRelFileNodeDuringRecovery(tr.OID, tr.RelFileNode, tr.RelToastRelid, toastFile)
+			}
+			if known != nil {
+				registerPGToastOverride(cat, known)
+				continue
+			}
 		}
 		if nsDBOid != 0 {
 			// Distinct-dbOid database (follow-up 39): register into the
@@ -4348,13 +4458,24 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 			if err := cat.TryRegisterUserTable(tbl, nsDBOid); err != nil {
 				return fmt.Errorf("loadUserTablesFromHeap: register %q (db %d): %w", tr.RelName, nsDBOid, err)
 			}
+			registerPGToastOverride(cat, tbl)
 			continue
 		}
 		if err := cat.TryRegisterUserTable(tbl); err != nil {
 			return fmt.Errorf("loadUserTablesFromHeap: register %q: %w", tr.RelName, err)
 		}
+		registerPGToastOverride(cat, tbl)
 	}
 	return nil
+}
+
+// registerPGToastOverride points the executor's TOAST storage for tbl at the
+// real TOAST relation its pg_class row names, when it has one. M0149-0029c.
+func registerPGToastOverride(cat *catalog.InMemory, tbl *catalog.Table) {
+	if tbl.PGToastRelOID == 0 {
+		return
+	}
+	executor.RegisterToastRelOverride(cat.RelFileNode(tbl), tbl.ToastFileOID())
 }
 
 func detectCatalogDBOID(dataDir string) uint32 {
@@ -4678,6 +4799,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		nsp        uint32
 		relOptions string
 		tablespace uint32
+		filenode   uint32 // pg_class.relfilenode (M0095-0004n2b)
 	}
 	var indexRows []indexClassRow
 
@@ -4724,7 +4846,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 						relOptions = decoded[reloptionsOrdinal].StringValue()
 					}
 				}
-				indexRows = append(indexRows, indexClassRow{oid: row.OID, name: row.RelName, nsp: row.RelNamespace, relOptions: relOptions, tablespace: row.RelTablespace})
+				indexRows = append(indexRows, indexClassRow{oid: row.OID, name: row.RelName, nsp: row.RelNamespace, relOptions: relOptions, tablespace: row.RelTablespace, filenode: row.RelFileNode})
 			}
 		}
 	}
@@ -4754,6 +4876,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		isUnique         bool
 		isPrimary        bool
 		isReplIdent      bool
+		isClustered      bool
 		nullsNotDistinct bool
 		hasPred          bool
 		predText         string
@@ -4796,6 +4919,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 					isUnique:         row.IndIsUnique,
 					isPrimary:        row.IndIsPrimary,
 					isReplIdent:      row.IndIsReplIdent,
+					isClustered:      row.IndIsClustered,
 					nullsNotDistinct: row.IndNullsNotDistinct,
 					hasPred:          row.IndHasPred,
 					predText:         row.IndPred,
@@ -4978,12 +5102,21 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// (M0119-0004 index-reloptions follow-up, sibling of loadUserTablesFromHeap's
 		// catalog.ApplyTableReloptions call for tables/views).
 		if newIdx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+			// A REINDEX gave the index a file named other than its OID.
+			// M0095-0004n2b.
+			if ir.filenode != 0 && ir.filenode != ir.oid {
+				newIdx.RelFileNodeOID = ir.filenode
+				// The number came from the OID counter
+				// (GetNewRelFileNumber): no later OID may name that file.
+				cat.AdvanceNextOIDPast(ir.filenode)
+			}
 			if ir.relOptions != "" {
 				catalog.ApplyIndexReloptions(newIdx, ir.relOptions)
 			}
 			// REPLICA IDENTITY USING INDEX (pg_index.indisreplident).
 			// M0149-0080h.
 			newIdx.IsReplicaIdentity = pgIdx.isReplIdent
+			newIdx.IsClustered = pgIdx.isClustered // M0149-0122
 		}
 	}
 	return nil
@@ -5054,6 +5187,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 	type statKey struct {
 		relid  uint32
 		attnum int16
+		inh    bool
 	}
 	statMap := make(map[statKey]catalog.PGStatisticRow)
 
@@ -5079,7 +5213,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 				continue
 			}
 			if row.StaRelid >= catalog.FirstUserOID && row.StaAttNum > 0 {
-				statMap[statKey{relid: row.StaRelid, attnum: row.StaAttNum}] = row
+				statMap[statKey{relid: row.StaRelid, attnum: row.StaAttNum, inh: row.StaInherit}] = row
 			}
 		}
 	}
@@ -5147,6 +5281,8 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		sort.Slice(rows, func(i, j int) bool { return rows[i].StaAttNum < rows[j].StaAttNum })
 
 		colStats := make([]catalog.ColumnStats, len(tbl.Columns))
+		var inhStats []catalog.ColumnStats
+		own := false
 		for _, sr := range rows {
 			idx := int(sr.StaAttNum) - 1
 			if idx < 0 || idx >= len(colStats) {
@@ -5185,7 +5321,17 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if len(sr.HistBounds) > 0 {
 				cs.Histogram = append([]string(nil), sr.HistBounds...)
 			}
-			colStats[idx] = cs
+			if sr.StaInherit {
+				if inhStats == nil {
+					inhStats = make([]catalog.ColumnStats, len(tbl.Columns))
+				}
+				inhStats[idx] = cs
+				continue
+			}
+			colStats[idx], own = cs, true
+		}
+		if !own {
+			colStats = nil // only the size, or the statistics of the tree
 		}
 		// Analyzed is true regardless of whether a sidecar size row exists:
 		// the presence of pg_statistic rows proves an ANALYZE ran. A heap
@@ -5194,7 +5340,7 @@ func loadStatisticsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, cl
 		// (ledger row pq-P6). Without Analyzed the planner's relation-size
 		// fallback would read an analyzed-then-restarted relation as "never
 		// analyzed" and apply upstream's 10-page floor to it. M0125-0003.
-		stats := &catalog.TableStats{Columns: colStats, Analyzed: true}
+		stats := &catalog.TableStats{Columns: colStats, InhColumns: inhStats, Analyzed: true}
 		if sz, ok := sizeMap[relid]; ok {
 			if sz.rowCount < 0 {
 				// pg_class's reltuples=-1 sentinel persisted by TRUNCATE

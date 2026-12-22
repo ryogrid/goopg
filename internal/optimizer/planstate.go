@@ -1,7 +1,10 @@
 package optimizer
 
 import (
+	"strings"
+
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // planState is one top-level statement's planner dynamic scope (P0-E8).
@@ -47,7 +50,77 @@ type planState struct {
 	// rel's whole pathlist; an enclosing join search reads this record to
 	// offer a derived leaf the same surviving paths.
 	groupedRels map[*Aggregate]groupedRelRecord
+	// schemaOnly says the plan is made for its row type only (WithSchemaOnly).
+	schemaOnly bool
+
+	// settings are the planner settings of the statement, for foreign-data
+	// wrappers (FdwEnv).
+	settings PlannerSettings
+	// viewOwner is the role whose privileges apply to the tables of the view
+	// body being planned (checkAsUser); viewOwnerSet is false outside a view
+	// and in a security_invoker view.
+	viewOwner    string
+	viewOwnerSet bool
+	// viewBarrier is set inside a security_barrier view.
+	viewBarrier bool
+	// foreignLeaves says that the statement has a ForeignScan, and fdwErr is
+	// the first error of a wrapper: the join search cannot return it, its
+	// caller falls back to another plan on any error.
+	foreignLeaves bool
+	fdwErr        error
+	fdwMemo       map[any]any
+	// change is the UPDATE or DELETE of a foreign table whose subplan is being
+	// planned.
+	change *foreignChange
+	// lock is what locking clauses cover in the query level being planned, and
+	// passLock what the level about to be planned inherits.
+	lock     lockScope
+	passLock inheritedLock
+	// passGroup has the clauses themselves if that level is a join in
+	// parentheses: its relations are those of this query.
+	passGroup []*parser.LockingClause
 }
+
+// inheritedLock is the strongest lock that the query levels further out ask for
+// on all relations of a level.
+type inheritedLock struct {
+	strength LockStrength
+	parsed   parser.LockStrength // the same in the clause
+	wait     parser.LockWaitPolicy
+	// marked says that the level outside locks the local relations itself, as it
+	// does for a join in parentheses.
+	marked bool
+}
+
+// lockScope has the locking clauses of a query level, and the strength with
+// which those further out cover all of its relations (transformLockingClause
+// recurses into subqueries and views).
+type lockScope struct {
+	inherited inheritedLock
+	clauses   []*parser.LockingClause
+}
+
+// on is the strongest lock on the relation called name.
+func (l lockScope) on(name string) LockStrength { return l.passTo(name).strength }
+
+func (l lockScope) passTo(name string) inheritedLock {
+	best := l.inherited
+	for _, lc := range l.clauses {
+		covers := len(lc.Targets) == 0
+		for _, t := range lc.Targets {
+			covers = covers || strings.EqualFold(t, name)
+		}
+		if s := lockStrengthFromParser(lc.Strength); covers && lockRank(s) > lockRank(best.strength) {
+			best = inheritedLock{strength: s, parsed: lc.Strength, wait: lc.WaitPolicy}
+		}
+	}
+	return best
+}
+
+// hasForeignLeaves reports whether a scan of a foreign table was made so far.
+func (st *planState) hasForeignLeaves() bool { return st != nil && st.foreignLeaves }
+
+func (st *planState) schemaOnlyPlan() bool { return st != nil && st.schemaOnly }
 
 // groupedRelRecord is one scope's GROUP_AGG rel and the path that won it.
 type groupedRelRecord struct {

@@ -18,6 +18,8 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+
+	"github.com/goopg/goopg/internal/common/fileperm"
 )
 
 const (
@@ -72,6 +74,10 @@ type ControlFileData struct {
 	// preserves the original bytes and a caller that leaves this field zero
 	// cannot clobber the cluster identity. M0131-S2.
 	SystemIdentifier uint64
+	// offset 8: pg_control_version (PG_CONTROL_VERSION) and offset 12:
+	// catalog_version_no, read for pg_control_system(). Decode-only.
+	PGControlVersion uint32
+	CatalogVersion   uint32
 	// offset 16: DBState enum (uint32)
 	State uint32
 	// offset 24: pg_time_t / int64 — seconds since Unix epoch
@@ -182,6 +188,8 @@ func decodeControlFileData(buf []byte) *ControlFileData {
 	le := binary.LittleEndian
 	return &ControlFileData{
 		SystemIdentifier:             le.Uint64(buf[0:]),
+		PGControlVersion:             le.Uint32(buf[8:]),
+		CatalogVersion:               le.Uint32(buf[12:]),
 		State:                        le.Uint32(buf[16:]),
 		Time:                         int64(le.Uint64(buf[24:])),
 		CheckPoint:                   le.Uint64(buf[32:]),
@@ -365,7 +373,7 @@ func writeControlFileDurably(path string, buf []byte) error {
 	if len(buf) != pgControlFileSize {
 		return fmt.Errorf("control: refusing to write %d-byte pg_control image (want %d)", len(buf), pgControlFileSize)
 	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("control: open pg_control for update: %w", err)
 	}

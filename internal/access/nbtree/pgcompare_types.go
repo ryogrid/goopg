@@ -49,6 +49,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+
+	"github.com/goopg/goopg/internal/access/common/pglz"
 )
 
 // ---------------------------------------------------------------------------
@@ -540,12 +542,9 @@ func decodeNumericParts(raw []byte) (numericParts, bool) {
 
 // pgVarlenaPayload strips a varlena header and returns the value bytes.
 //
-// Only the two UNCOMPRESSED header forms are accepted — 1-byte short and
-// 4-byte long. A compressed or external datum is rejected (ok=false) rather
-// than compared as ciphertext: upstream's index_form_tuple de-toasts through
-// TOAST_INDEX_HACK before an index tuple is ever built, so a compressed datum
-// inside an index tuple is a bug, not a case to support. (goopg's own
-// non-implementation of TOAST_INDEX_HACK is the slice-1 ledger row.)
+// A value FormPGIndexTuple compressed is decompressed, as the upstream
+// comparators detoast their arguments (PG_GETARG_..._PP). An external datum is
+// rejected (ok=false): index_form_tuple never stores one.
 func pgVarlenaPayload(v []byte) ([]byte, bool) {
 	if len(v) == 0 {
 		return nil, false
@@ -565,7 +564,8 @@ func pgVarlenaPayload(v []byte) ([]byte, bool) {
 	}
 	word := binary.LittleEndian.Uint32(v[0:4])
 	if word&0x03 != 0x00 {
-		return nil, false // 4-byte COMPRESSED header
+		raw, _, err := pglz.DecodeInlineCompressed(v)
+		return raw, err == nil
 	}
 	sz := int(word >> 2)
 	if sz < varHdrSz || sz > len(v) {

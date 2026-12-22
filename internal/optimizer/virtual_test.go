@@ -99,6 +99,10 @@ func TestTypedVirtualCell(t *testing.T) {
 		{"empty _text is NULL", "", "_text", &NullConst{}},
 		// A non-empty array cell passes through as the array text literal.
 		{"non-empty text[] passes through", "{a,b}", "text[]", &StringConst{Value: "{a,b}"}},
+		// A timestamptz cell is its timestamptz_in text cast to timestamptz
+		// (pg_stat_activity.backend_start, stats_reset). M0095-0004c3.
+		{"timestamptz cell is a cast", "2026-12-19 04:02:18.551555+00", "timestamptz", &CastExpr{TargetType: "timestamptz"}},
+		{"empty timestamptz is NULL", "", "timestamptz", &NullConst{}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -117,6 +121,14 @@ func TestTypedVirtualCell(t *testing.T) {
 			case *NullConst:
 				if _, ok := got.(*NullConst); !ok {
 					t.Fatalf("got %#v, want NullConst", got)
+				}
+			case *CastExpr:
+				g, ok := got.(*CastExpr)
+				if !ok || g.TargetType != want.TargetType {
+					t.Fatalf("got %#v, want CastExpr to %s", got, want.TargetType)
+				}
+				if sc, ok := g.Operand.(*StringConst); !ok || sc.Value != c.value {
+					t.Fatalf("cast operand %#v, want StringConst{%q}", g.Operand, c.value)
 				}
 			case *StringConst:
 				g, ok := got.(*StringConst)

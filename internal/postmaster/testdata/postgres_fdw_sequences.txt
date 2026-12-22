@@ -1,0 +1,1267 @@
+# commit and rollback
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT conns()
+  = s1|postgres|t|f|f
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SELECT conns()
+  = s1|postgres|t|t|f
+COMMIT
+  s1: COMMIT TRANSACTION
+BEGIN ISOLATION LEVEL SERIALIZABLE
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL SERIALIZABLE
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+SELECT 1
+  = 1
+COMMIT
+# savepoints
+BEGIN
+SAVEPOINT a
+SAVEPOINT b
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+  s1: SAVEPOINT s3
+SAVEPOINT c
+SELECT q('s1')
+  = 1
+  s1: SAVEPOINT s4
+ROLLBACK TO b
+  s1: ROLLBACK TO SAVEPOINT s4; RELEASE SAVEPOINT s4
+  s1: ROLLBACK TO SAVEPOINT s3; RELEASE SAVEPOINT s3
+SELECT q('s1')
+  = 1
+  s1: SAVEPOINT s3
+RELEASE a
+  s1: RELEASE SAVEPOINT s3
+  s1: RELEASE SAVEPOINT s2
+SELECT q('s1')
+  = 1
+SAVEPOINT d
+SAVEPOINT e
+SELECT q('s1')
+  = 1
+  s1: SAVEPOINT s2
+  s1: SAVEPOINT s3
+COMMIT
+  s1: RELEASE SAVEPOINT s3
+  s1: RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SAVEPOINT a
+SAVEPOINT b
+SAVEPOINT c
+SELECT q('s1')
+  = 1
+  s1: SAVEPOINT s2
+  s1: SAVEPOINT s3
+  s1: SAVEPOINT s4
+ROLLBACK TO a
+  s1: ROLLBACK TO SAVEPOINT s4; RELEASE SAVEPOINT s4
+  s1: ROLLBACK TO SAVEPOINT s3; RELEASE SAVEPOINT s3
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+SAVEPOINT a
+ROLLBACK TO a
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+ROLLBACK
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+  s1: ABORT TRANSACTION
+# errors
+SELECT e('s1')
+  ERROR 22012 division by zero
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: ABORT TRANSACTION
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SAVEPOINT a
+SELECT e('s1')
+  ERROR 22012 division by zero
+  s1: SAVEPOINT s2
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+SELECT 1
+  ERROR 25P02 current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK TO a
+SELECT q('s1')
+  = 1
+  s1: SAVEPOINT s2
+COMMIT
+  s1: RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+BEGIN
+SAVEPOINT a
+SAVEPOINT b
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+  s1: SAVEPOINT s3
+SELECT 1/0
+  ERROR 22012 division by zero
+  s1: ROLLBACK TO SAVEPOINT s3; RELEASE SAVEPOINT s3
+ROLLBACK TO a
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+SELECT q('s1')
+  = 1
+  s1: SAVEPOINT s2
+SELECT 1/0
+  ERROR 22012 division by zero
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+SAVEPOINT a
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+SELECT 1/0
+  ERROR 22012 division by zero
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+COMMIT
+  s1: ABORT TRANSACTION
+SELECT conns()
+  = s1|postgres|t|f|f
+# plpgsql
+DO $$ BEGIN PERFORM q('s1'); BEGIN PERFORM e('s1'); EXCEPTION WHEN division_by_zero THEN PERFORM q('s1'); END; PERFORM q('s1'); END $$
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+DO $$ BEGIN BEGIN BEGIN PERFORM q('s1'); EXCEPTION WHEN OTHERS THEN NULL; END; PERFORM 1/0; EXCEPTION WHEN OTHERS THEN NULL; END; END $$
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+  s1: SAVEPOINT s3
+  s1: RELEASE SAVEPOINT s3
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+# prepared statements
+SELECT i('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+BEGIN
+SAVEPOINT a
+SELECT i('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+SELECT 1/0
+  ERROR 22012 division by zero
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+ROLLBACK TO a
+SELECT q('s1')
+  = 1
+  s1: SAVEPOINT s2
+COMMIT
+  s1: RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+  s1: DEALLOCATE ALL
+\truncate
+BEGIN
+SELECT i('p1')
+  = 1
+  p1: SET search_path = pg_catalog
+  p1: SET timezone = 'GMT'
+  p1: SET datestyle = ISO
+  p1: SET intervalstyle = postgres
+  p1: SET extra_float_digits = 3
+  p1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SAVEPOINT a
+SELECT q('p1')
+  = 1
+  p1: SAVEPOINT s2
+SELECT 1/0
+  ERROR 22012 division by zero
+  p1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+ROLLBACK TO a
+COMMIT
+  p1: COMMIT TRANSACTION
+  p1: DEALLOCATE ALL
+BEGIN
+SELECT i('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ROLLBACK
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+BEGIN
+SELECT i('p1')
+  = 1
+  p1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ROLLBACK
+  p1: ABORT TRANSACTION
+  p1: DEALLOCATE ALL
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ROLLBACK
+  s1: ABORT TRANSACTION
+# pre-commit failure
+BEGIN
+SELECT i('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SELECT i('s1')
+  = 1
+COMMIT
+  ERROR 23505 duplicate key value violates unique constraint "d_a_key"
+    DETAIL Key (a)=(1) already exists.
+    CONTEXT remote SQL command: COMMIT TRANSACTION
+  s1: COMMIT TRANSACTION
+SELECT conns()
+  = p1|postgres|t|f|f
+SELECT i('s1') || i('s1')
+  ERROR 23505 duplicate key value violates unique constraint "d_a_key"
+    DETAIL Key (a)=(1) already exists.
+    CONTEXT remote SQL command: COMMIT TRANSACTION
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+BEGIN
+SELECT i('p1')
+  = 1
+  p1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SELECT i('p1')
+  = 1
+SELECT q('p2')
+  = 1
+  p2: SET search_path = pg_catalog
+  p2: SET timezone = 'GMT'
+  p2: SET datestyle = ISO
+  p2: SET intervalstyle = postgres
+  p2: SET extra_float_digits = 3
+  p2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+\gone p2 COMMIT
+  ERROR 23505 duplicate key value violates unique constraint "d_a_key"
+    DETAIL Key (a)=(1) already exists.
+    CONTEXT remote SQL command: COMMIT TRANSACTION
+  p1: COMMIT TRANSACTION
+  p2: COMMIT TRANSACTION
+SELECT conns()
+  = s1|postgres|t|f|f
+SELECT q('p1')
+  = 1
+  p1: SET search_path = pg_catalog
+  p1: SET timezone = 'GMT'
+  p1: SET datestyle = ISO
+  p1: SET intervalstyle = postgres
+  p1: SET extra_float_digits = 3
+  p1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  p1: COMMIT TRANSACTION
+# parallel
+BEGIN
+SELECT q('p1') || q('p2')
+  = 11
+  p1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  p2: SET search_path = pg_catalog
+  p2: SET timezone = 'GMT'
+  p2: SET datestyle = ISO
+  p2: SET intervalstyle = postgres
+  p2: SET extra_float_digits = 3
+  p2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SAVEPOINT a
+SELECT q('p1') || q('p2')
+  = 11
+  p1: SAVEPOINT s2
+  p2: SAVEPOINT s2
+RELEASE a
+  p1: RELEASE SAVEPOINT s2
+  p2: RELEASE SAVEPOINT s2
+SAVEPOINT b
+SELECT q('p1') || q('p2')
+  = 11
+  p1: SAVEPOINT s2
+  p2: SAVEPOINT s2
+ROLLBACK TO b
+  p1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+  p2: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+COMMIT
+  p1: COMMIT TRANSACTION
+  p2: COMMIT TRANSACTION
+BEGIN
+SELECT q('p1') || q('p2')
+  = 11
+  p1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  p2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SAVEPOINT b
+SELECT q('p1') || q('p2')
+  = 11
+  p1: SAVEPOINT s2
+  p2: SAVEPOINT s2
+ROLLBACK
+  p1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+  p1: ABORT TRANSACTION
+  p2: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+  p2: ABORT TRANSACTION
+SELECT conns()
+  = p1|postgres|t|f|f p2|postgres|t|f|f s1|postgres|t|f|f
+# cancel
+\cancel SELECT sl('s1')
+  ERROR 57014 canceling statement due to user request
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: ABORT TRANSACTION
+SELECT conns()
+  = p1|postgres|t|f|f p2|postgres|t|f|f s1|postgres|t|f|f
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SAVEPOINT a
+\cancel SELECT sl('s1')
+  ERROR 57014 canceling statement due to user request
+  s1: SAVEPOINT s2
+  s1: ROLLBACK TO SAVEPOINT s2; RELEASE SAVEPOINT s2
+ROLLBACK TO a
+SELECT q('s1')
+  = 1
+  s1: SAVEPOINT s2
+COMMIT
+  s1: RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+\cancel SELECT q('p2') || sl('p1')
+  ERROR 57014 canceling statement due to user request
+  p1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  p1: ABORT TRANSACTION
+  p2: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  p2: ABORT TRANSACTION
+SELECT conns()
+  = p1|postgres|t|f|f p2|postgres|t|f|f s1|postgres|t|f|f
+BEGIN
+SELECT w('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+\cancel! COMMIT
+  ERROR 57014 canceling statement due to user request
+  s1: COMMIT TRANSACTION
+SELECT conns()
+  = p1|postgres|t|f|f p2|postgres|t|f|f
+\cancel! SELECT w('s1')
+  ERROR 57014 canceling statement due to user request
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT conns()
+  = p1|postgres|t|f|f p2|postgres|t|f|f
+BEGIN
+SELECT w('p1')
+  = 1
+  p1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+\cancel! COMMIT
+  ERROR 57014 canceling statement due to user request
+  p1: COMMIT TRANSACTION
+SELECT conns()
+  = p2|postgres|t|f|f
+# terminated remote backend
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+\kill s1
+SELECT conns()
+  = p2|postgres|t|f|f s1|postgres|t|f|t
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT conns()
+  = p2|postgres|t|f|f s1|postgres|t|f|f
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+\kill s1
+SELECT q('s1')
+  WARNING 08006 no connection to the server
+    CONTEXT remote SQL command: ABORT TRANSACTION
+  ERROR 08006 FATAL:  terminating connection due to administrator command
+server closed the connection unexpectedly
+	This probably means the server terminated abnormally
+	before or while processing the request.
+invalid socket
+ROLLBACK
+SELECT conns()
+  = p2|postgres|t|f|f
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SAVEPOINT a
+\kill s1
+SELECT q('s1')
+  ERROR 08006 FATAL:  terminating connection due to administrator command
+server closed the connection unexpectedly
+	This probably means the server terminated abnormally
+	before or while processing the request.
+invalid socket
+    CONTEXT remote SQL command: SAVEPOINT s2
+ROLLBACK TO a
+SELECT q('s1')
+  ERROR 08000 connection to server "s1" was lost
+ROLLBACK
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+\kill s1
+COMMIT
+  ERROR 08006 FATAL:  terminating connection due to administrator command
+server closed the connection unexpectedly
+	This probably means the server terminated abnormally
+	before or while processing the request.
+invalid socket
+    CONTEXT remote SQL command: COMMIT TRANSACTION
+SELECT conns()
+  = p2|postgres|t|f|f
+BEGIN
+SELECT q('p1')
+  = 1
+  p1: SET search_path = pg_catalog
+  p1: SET timezone = 'GMT'
+  p1: SET datestyle = ISO
+  p1: SET intervalstyle = postgres
+  p1: SET extra_float_digits = 3
+  p1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+\kill p1
+COMMIT
+  ERROR 08006 FATAL:  terminating connection due to administrator command
+server closed the connection unexpectedly
+	This probably means the server terminated abnormally
+	before or while processing the request.
+invalid socket
+    CONTEXT remote SQL command: COMMIT TRANSACTION
+# prepare transaction
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+PREPARE TRANSACTION 'x'
+  ERROR 0A000 cannot PREPARE a transaction that has operated on postgres_fdw foreign tables
+  s1: ABORT TRANSACTION
+SELECT conns()
+  = p2|postgres|t|f|f s1|postgres|t|f|f
+# invalidation
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+ALTER SERVER s1 OPTIONS (ADD fetch_size '10')
+SELECT conns()
+  = p2|postgres|t|f|f
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT conns()
+  = p2|postgres|t|f|f s1|postgres|t|f|f
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+ALTER SERVER s1 OPTIONS (SET fetch_size '11')
+SELECT conns()
+  = p2|postgres|t|f|f s1|postgres|f|t|f
+SELECT q('s1')
+  = 1
+COMMIT
+  s1: COMMIT TRANSACTION
+SELECT conns()
+  = p2|postgres|t|f|f
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+BEGIN
+ALTER USER MAPPING FOR postgres SERVER s1 OPTIONS (ADD password 'x')
+ROLLBACK
+SELECT conns()
+  = p2|postgres|t|f|f
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SAVEPOINT a
+ALTER USER MAPPING FOR postgres SERVER s1 OPTIONS (ADD password 'x')
+ROLLBACK TO a
+SELECT conns()
+  = p2|postgres|t|f|f s1|postgres|f|t|f
+COMMIT
+  s1: COMMIT TRANSACTION
+SELECT conns()
+  = p2|postgres|t|f|f
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+GRANT USAGE ON FOREIGN SERVER s1 TO alice
+SELECT conns()
+  = p2|postgres|t|f|f
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN DATA WRAPPER postgres_fdw RENAME TO other_fdw
+SELECT conns()
+  = p2|postgres|t|f|f s1|postgres|t|f|f
+SELECT q('s1')
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+ALTER SERVER p1 OPTIONS (ADD fetch_size '10')
+SELECT conns()
+  = p2|postgres|t|f|f s1|postgres|t|f|f
+BEGIN
+SELECT q('gone')
+  = 1
+  gone: SET search_path = pg_catalog
+  gone: SET timezone = 'GMT'
+  gone: SET datestyle = ISO
+  gone: SET intervalstyle = postgres
+  gone: SET extra_float_digits = 3
+  gone: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+DROP USER MAPPING FOR postgres SERVER gone
+SELECT conns()
+  = gone|NULL|f|t|f p2|postgres|t|f|f s1|postgres|t|f|f
+DROP SERVER gone CASCADE
+SELECT conns()
+  = NULL|NULL|f|t|f p2|postgres|t|f|f s1|postgres|t|f|f
+SELECT discall()
+  WARNING 01000 cannot close dropped server connection because it is still in use
+  = t
+COMMIT
+  gone: COMMIT TRANSACTION
+SELECT conns()
+  = 
+# keep_connections off
+SELECT q('k')
+  = 1
+  k: SET search_path = pg_catalog
+  k: SET timezone = 'GMT'
+  k: SET datestyle = ISO
+  k: SET intervalstyle = postgres
+  k: SET extra_float_digits = 3
+  k: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  k: COMMIT TRANSACTION
+SELECT conns()
+  = 
+BEGIN
+SELECT q('k')
+  = 1
+  k: SET search_path = pg_catalog
+  k: SET timezone = 'GMT'
+  k: SET datestyle = ISO
+  k: SET intervalstyle = postgres
+  k: SET extra_float_digits = 3
+  k: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SELECT conns()
+  = k|postgres|t|t|f
+SAVEPOINT a
+SELECT q('k')
+  = 1
+  k: SAVEPOINT s2
+RELEASE a
+  k: RELEASE SAVEPOINT s2
+COMMIT
+  k: COMMIT TRANSACTION
+SELECT conns()
+  = 
+# disconnect
+SELECT discall()
+  = f
+SELECT discall()
+  = f
+SELECT disc('nosuch')
+  ERROR 42704 server "nosuch" does not exist
+SELECT disc('s1')
+  = f
+SELECT q('s1') || q('p1')
+  = 11
+  p1: SET search_path = pg_catalog
+  p1: SET timezone = 'GMT'
+  p1: SET datestyle = ISO
+  p1: SET intervalstyle = postgres
+  p1: SET extra_float_digits = 3
+  p1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  p1: COMMIT TRANSACTION
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT disc('s1')
+  = t
+SELECT conns()
+  = p1|postgres|t|f|f
+SELECT disc('s1')
+  = f
+BEGIN
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+SELECT disc('s1')
+  WARNING 01000 cannot close connection for server "s1" because it is still in use
+  = f
+SELECT disc('p1')
+  = t
+SELECT discall()
+  WARNING 01000 cannot close connection for server "s1" because it is still in use
+  = f
+COMMIT
+  s1: COMMIT TRANSACTION
+SELECT disc('s1')
+  = t
+# password rules
+CREATE USER MAPPING FOR alice SERVER s1 OPTIONS (user 'postgres')
+SET ROLE alice
+SELECT q('s1')
+  ERROR 2F003 password or GSSAPI delegated credentials required
+    DETAIL Non-superusers must delegate GSSAPI credentials, provide a password, or enable SCRAM pass-through in user mapping.
+RESET ROLE
+SELECT conns()
+  = 
+ALTER USER MAPPING FOR alice SERVER s1 OPTIONS (ADD password '')
+SET ROLE alice
+SELECT q('s1')
+  ERROR 2F003 password or GSSAPI delegated credentials required
+    DETAIL Non-superusers must delegate GSSAPI credentials, provide a password, or enable SCRAM pass-through in user mapping.
+RESET ROLE
+ALTER USER MAPPING FOR alice SERVER s1 OPTIONS (SET password 'secret')
+SET ROLE alice
+SELECT q('s1')
+  ERROR 2F003 password or GSSAPI delegated credentials required
+    DETAIL Non-superuser cannot connect if the server does not request a password or use GSSAPI with delegated credentials.
+    HINT Target server's authentication method must be changed or password_required=false set in the user mapping attributes.
+SELECT conns()
+  = 
+RESET ROLE
+ALTER USER MAPPING FOR alice SERVER s1 OPTIONS (SET user 'scram_user')
+SET ROLE alice
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT conns()
+  = s1|alice|t|f|f
+RESET ROLE
+ALTER USER MAPPING FOR alice SERVER s1 OPTIONS (SET password 'wrong')
+SET ROLE alice
+SELECT q('s1')
+  ERROR 08001 could not connect to server "s1"
+    DETAIL connection to server at "127.0.0.1", port PORT failed: FATAL:  password authentication failed for user "scram_user"
+RESET ROLE
+ALTER USER MAPPING FOR alice SERVER s1 OPTIONS (DROP password, SET user 'postgres', ADD password_required 'true')
+SET ROLE alice
+SELECT q('s1')
+  ERROR 2F003 password or GSSAPI delegated credentials required
+    DETAIL Non-superusers must delegate GSSAPI credentials, provide a password, or enable SCRAM pass-through in user mapping.
+ALTER USER MAPPING FOR alice SERVER s1 OPTIONS (SET password_required 'false')
+  ERROR 42501 password_required=false is superuser-only
+    HINT User mappings with the password_required option set to false may only be created or modified by the superuser.
+ALTER USER MAPPING FOR alice SERVER s1 OPTIONS (ADD sslcert 'x')
+  ERROR 42501 sslcert and sslkey are superuser-only
+    HINT User mappings with the sslcert or sslkey options set may only be created or modified by the superuser.
+ALTER USER MAPPING FOR alice SERVER s1 OPTIONS (ADD sslkey 'x')
+  ERROR 42501 sslcert and sslkey are superuser-only
+    HINT User mappings with the sslcert or sslkey options set may only be created or modified by the superuser.
+RESET ROLE
+ALTER USER MAPPING FOR alice SERVER s1 OPTIONS (SET password_required 'false')
+SET ROLE alice
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT conns()
+  = s1|alice|t|f|f
+RESET ROLE
+DROP USER MAPPING FOR alice SERVER s1
+CREATE USER MAPPING FOR PUBLIC SERVER s1 OPTIONS (user 'postgres')
+SET ROLE alice
+SELECT q('s1')
+  ERROR 2F003 password or GSSAPI delegated credentials required
+    DETAIL Non-superusers must delegate GSSAPI credentials, provide a password, or enable SCRAM pass-through in user mapping.
+RESET ROLE
+DROP USER MAPPING FOR PUBLIC SERVER s1
+SET ROLE alice
+SELECT q('s1')
+  ERROR 42704 user mapping not found for user "alice", server "s1"
+RESET ROLE
+SELECT discall()
+  = f
+CREATE USER MAPPING FOR alice SERVER s1 OPTIONS (user 'scram_user', use_scram_passthrough 'true')
+SET ROLE alice
+SELECT q('s1')
+  ERROR 2F003 password or GSSAPI delegated credentials required
+    DETAIL Non-superusers must delegate GSSAPI credentials, provide a password, or enable SCRAM pass-through in user mapping.
+RESET ROLE
+SELECT discall()
+  = f
+# options
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_sise 'x')
+  ERROR HV00D invalid option "fetch_sise"
+    HINT Perhaps you meant the option "fetch_size".
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD zzzzzzzzzzzz 'x')
+  ERROR HV00D invalid option "zzzzzzzzzzzz"
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD user 'x')
+  ERROR HV00D invalid option "user"
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD password 'x')
+  ERROR HV00D invalid option "password"
+    HINT Perhaps you meant the option "passfile".
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD replication 'x')
+  ERROR HV00D invalid option "replication"
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD scram_client_key 'x')
+  ERROR HV00D invalid option "scram_client_key"
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD client_encoding 'x')
+  ERROR HV00D invalid option "client_encoding"
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fallback_application_name 'x')
+  ERROR HV00D invalid option "fallback_application_name"
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD oauth_issuer 'x')
+  ERROR HV00D invalid option "oauth_issuer"
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD password_required 'x')
+  ERROR HV00D invalid option "password_required"
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD table_name 'x')
+  ERROR HV00D invalid option "table_name"
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD use_scram_passthrough 'x')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD gssdelegation 'x')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD sslcert 'x')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD service 'x')
+ROLLBACK
+BEGIN
+ALTER USER MAPPING FOR postgres SERVER k OPTIONS (ADD host 'x')
+  ERROR HV00D invalid option "host"
+ROLLBACK
+BEGIN
+ALTER USER MAPPING FOR postgres SERVER k OPTIONS (ADD passwort 'x')
+  ERROR HV00D invalid option "passwort"
+    HINT Perhaps you meant the option "password".
+ROLLBACK
+BEGIN
+ALTER USER MAPPING FOR postgres SERVER k OPTIONS (ADD use_scram_passthrough 'x')
+ROLLBACK
+BEGIN
+ALTER USER MAPPING FOR postgres SERVER k OPTIONS (ADD sslkey 'x')
+ROLLBACK
+BEGIN
+ALTER USER MAPPING FOR postgres SERVER k OPTIONS (ADD sslpassword 'x')
+ROLLBACK
+BEGIN
+ALTER USER MAPPING FOR postgres SERVER k OPTIONS (ADD password_required 'x')
+  ERROR 42601 password_required requires a Boolean value
+ROLLBACK
+BEGIN
+ALTER USER MAPPING FOR postgres SERVER k OPTIONS (ADD gssdelegation 'x')
+ROLLBACK
+BEGIN
+ALTER USER MAPPING FOR postgres SERVER k OPTIONS (ADD passfile 'x')
+  ERROR HV00D invalid option "passfile"
+    HINT Perhaps you meant the option "password".
+ROLLBACK
+BEGIN
+ALTER FOREIGN DATA WRAPPER other_fdw OPTIONS (ADD host 'x')
+  ERROR HV00D invalid option "host"
+    HINT There are no valid options in this context.
+ROLLBACK
+BEGIN
+CREATE FOREIGN TABLE ft (a int OPTIONS (column_name 'x')) SERVER k
+ROLLBACK
+BEGIN
+CREATE FOREIGN TABLE ft (a int OPTIONS (table_name 'x')) SERVER k
+  ERROR HV00D invalid option "table_name"
+ROLLBACK
+BEGIN
+CREATE FOREIGN TABLE ft (a int) SERVER k OPTIONS (schema_name 'x', table_name 'y', truncatable 'off')
+ROLLBACK
+BEGIN
+CREATE FOREIGN TABLE ft (a int) SERVER k OPTIONS (updatable 'x')
+  ERROR 42601 updatable requires a Boolean value
+ROLLBACK
+BEGIN
+CREATE FOREIGN TABLE ft (a int) SERVER k OPTIONS (batch_size '0')
+  ERROR 22023 "batch_size" must be an integer value greater than zero
+ROLLBACK
+BEGIN
+CREATE FOREIGN TABLE ft (a int) SERVER k OPTIONS (analyze_sampling 'auto')
+ROLLBACK
+BEGIN
+CREATE FOREIGN TABLE ft (a int) SERVER k OPTIONS (parallel_commit 'true')
+  ERROR HV00D invalid option "parallel_commit"
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD async_capable 'TRUE')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD async_capable 'oFF')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD async_capable '1')
+  ERROR 42601 async_capable requires a Boolean value
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD async_capable 'yes')
+  ERROR 42601 async_capable requires a Boolean value
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD async_capable '')
+  ERROR 42601 async_capable requires a Boolean value
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD async_capable 't')
+  ERROR 42601 async_capable requires a Boolean value
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD use_remote_estimate 'maybe')
+  ERROR 42601 use_remote_estimate requires a Boolean value
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD updatable 'maybe')
+  ERROR 42601 updatable requires a Boolean value
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD truncatable 'maybe')
+  ERROR 42601 truncatable requires a Boolean value
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD parallel_commit 'maybe')
+  ERROR 42601 parallel_commit requires a Boolean value
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD parallel_abort 'maybe')
+  ERROR 42601 parallel_abort requires a Boolean value
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '')
+  ERROR 22023 invalid value for integer option "fetch_size": 
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size ' ')
+  ERROR 22023 invalid value for integer option "fetch_size":  
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size 'x')
+  ERROR 22023 invalid value for integer option "fetch_size": x
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '0')
+  ERROR 22023 "fetch_size" must be an integer value greater than zero
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '-1')
+  ERROR 22023 "fetch_size" must be an integer value greater than zero
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '1')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size ' 5 ')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '+7')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '1.4')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '0.5')
+  ERROR 22023 "fetch_size" must be an integer value greater than zero
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '1.5')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '1e3')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '.9e1')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '0x10')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '0x')
+  ERROR 22023 invalid value for integer option "fetch_size": 0x
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '010')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '08')
+  ERROR 22023 invalid value for integer option "fetch_size": 08
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '5 kB')
+  ERROR 22023 invalid value for integer option "fetch_size": 5 kB
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '1.5.2')
+  ERROR 22023 invalid value for integer option "fetch_size": 1.5.2
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '1e')
+  ERROR 22023 invalid value for integer option "fetch_size": 1e
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '2147483647')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '2147483648')
+  ERROR 22023 invalid value for integer option "fetch_size": 2147483648
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '99999999999999999999')
+  ERROR 22023 invalid value for integer option "fetch_size": 99999999999999999999
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size 'NaN')
+  ERROR 22023 invalid value for integer option "fetch_size": NaN
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size 'inf')
+  ERROR 22023 invalid value for integer option "fetch_size": inf
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '-inf')
+  ERROR 22023 invalid value for integer option "fetch_size": -inf
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size 'infinit')
+  ERROR 22023 invalid value for integer option "fetch_size": infinit
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '1e-400')
+  ERROR 22023 invalid value for integer option "fetch_size": 1e-400
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '1e400')
+  ERROR 22023 invalid value for integer option "fetch_size": 1e400
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '0x1p3')
+  ERROR 22023 invalid value for integer option "fetch_size": 0x1p3
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fetch_size '0e5')
+  ERROR 22023 "fetch_size" must be an integer value greater than zero
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost": 
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost ' ')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost":  
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost 'x')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost": x
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '0')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '-1')
+  ERROR 22023 "fdw_startup_cost" must be a floating point value greater than or equal to zero
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '1')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost ' 5 ')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '+7')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '1.4')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '0.5')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '1.5')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '1e3')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '.9e1')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '0x10')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '0x')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost": 0x
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '010')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '08')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '5 kB')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost": 5 kB
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '1.5.2')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost": 1.5.2
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '1e')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost": 1e
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '2147483647')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '2147483648')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '99999999999999999999')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost 'NaN')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost": NaN
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost 'inf')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '-inf')
+  ERROR 22023 "fdw_startup_cost" must be a floating point value greater than or equal to zero
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost 'infinit')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost": infinit
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '1e-400')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost": 1e-400
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '1e400')
+  ERROR 22023 invalid value for floating point option "fdw_startup_cost": 1e400
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '0x1p3')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_startup_cost '0e5')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_tuple_cost '-0.1')
+  ERROR 22023 "fdw_tuple_cost" must be a floating point value greater than or equal to zero
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD fdw_tuple_cost '0.1')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD extensions '')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD extensions 'nosuch')
+  WARNING 42704 extension "nosuch" is not installed
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD extensions 'a b')
+  ERROR 22023 parameter "extensions" must be a list of extension names
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD extensions 'nosuch, other')
+  WARNING 42704 extension "nosuch" is not installed
+  WARNING 42704 extension "other" is not installed
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD extensions 'a,')
+  ERROR 22023 parameter "extensions" must be a list of extension names
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD analyze_sampling 'off')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD analyze_sampling 'auto')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD analyze_sampling 'random')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD analyze_sampling 'system')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD analyze_sampling 'bernoulli')
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD analyze_sampling 'Auto')
+  ERROR 22023 invalid value for string option "analyze_sampling": Auto
+ROLLBACK
+BEGIN
+ALTER SERVER k OPTIONS (ADD analyze_sampling '')
+  ERROR 22023 invalid value for string option "analyze_sampling": 
+ROLLBACK
+# connection failure
+SELECT q('nodb')
+  ERROR 08001 could not connect to server "nodb"
+    DETAIL connection to server at "127.0.0.1", port PORT failed: FATAL:  database "nosuch" does not exist
+BEGIN
+SAVEPOINT a
+SELECT q('nodb')
+  ERROR 08001 could not connect to server "nodb"
+    DETAIL connection to server at "127.0.0.1", port PORT failed: FATAL:  database "nosuch" does not exist
+ROLLBACK TO a
+SELECT q('s1')
+  = 1
+  s1: SET search_path = pg_catalog
+  s1: SET timezone = 'GMT'
+  s1: SET datestyle = ISO
+  s1: SET intervalstyle = postgres
+  s1: SET extra_float_digits = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SAVEPOINT s2
+COMMIT
+  s1: RELEASE SAVEPOINT s2
+  s1: COMMIT TRANSACTION
+# session exit
+  p1: ABORT TRANSACTION
+  s1: ABORT TRANSACTION

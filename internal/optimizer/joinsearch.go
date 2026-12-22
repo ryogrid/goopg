@@ -203,6 +203,9 @@ type searchCtx struct {
 	// "no special joins" — a simple inner-join-only FROM clause — which is
 	// the fast path equivalent of an empty list. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	// fdwDerived has the side written first of the equivalence-class clauses
+	// that foreign relations have used (FdwRelContext.derive).
+	fdwDerived map[*restrictInfo]RelSet
 
 	// problemItems is the FROM-item run this problem searches, in order:
 	// item i owns relid 1<<i. Stamped by searchOneProblem beside the
@@ -787,6 +790,11 @@ func isSubplanLeaf(leaf Node) bool {
 	switch leafBaseScan(leaf).(type) {
 	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan:
 		return false
+	case *ForeignScan:
+		// Before planning it is a relation, whose paths the wrapper adds;
+		// afterwards it is priced like a finished plan.
+		scan, _ := foreignLeafOf(leaf)
+		return scan == nil
 	default:
 		return true
 	}
@@ -935,7 +943,7 @@ func subplanLeafSubpathCost(leaf Node) PlanCost {
 // false, so their projection keeps its cpu_tuple_cost.
 func projectionCapableNode(n Node) bool {
 	switch x := n.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *Join, *NestedLoopIndexJoin,
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan, *Join, *NestedLoopIndexJoin,
 		*Aggregate, *WindowAgg, *Gather, *GatherMerge, *Result:
 		return true
 	case *Filter:

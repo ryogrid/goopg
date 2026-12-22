@@ -38,6 +38,9 @@ func TestSQLDecodingStart(t *testing.T) {
 		if _, _, err := w.Append(rec); err != nil {
 			t.Fatal(err)
 		}
+		if err := w.FlushUpTo(w.WrittenLSN()); err != nil { // decoding stops at the flush position
+			t.Fatal(err)
+		}
 		return w.WrittenLSN()
 	}
 	restart := emit("before-the-slot")

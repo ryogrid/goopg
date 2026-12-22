@@ -42,6 +42,14 @@ func isTypmodNumericColumn(c catalog.Column) bool {
 // DEFAULT, COPY FROM, MERGE — so SELECT sees `2.50` for 2.5 and `1.3` for
 // 1.26 in numeric(4,1) (M0146-0087). Non-numeric datums pass through.
 func applyNumericTypmod(d Datum, precision, scale int) (Datum, error) {
+	// An infinity never fits a typmod'd numeric; NaN does (apply_typmod).
+	if k := numericSpecialOf(d); k == numPInf || k == numNInf {
+		return Datum{}, &ExecError{
+			Code:    "22003",
+			Message: "numeric field overflow",
+			Detail:  fmt.Sprintf("A field with precision %d, scale %d cannot hold an infinite value.", precision, scale),
+		}
+	}
 	switch d.Kind {
 	case KindNumeric:
 	case KindInt:

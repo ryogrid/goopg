@@ -1177,3 +1177,31 @@ func (x *decoder) run(fields []dateField) (Decoded, error) {
 	}
 	return *d, nil
 }
+
+// ZoneAbbrev is DecodeTimezoneAbbrev's table lookup in the timezone_abbreviations
+// set ("" = Default): a fixed-offset abbreviation's offset east of UTC, or, for
+// a dynamic one, the zone it stands for. M0149-0001h1a75.
+func ZoneAbbrev(set, name string) (offsetEast int, zone string, ok bool) {
+	ab, ok := (&DecodeEnv{AbbrevSet: set}).abbrev(strings.ToLower(name))
+	if !ok {
+		return 0, "", false
+	}
+	if ab.kind == tokDynTZ {
+		return 0, ab.zone, true
+	}
+	return ab.offset, "", true
+}
+
+// DecodeTimezone is DecodeTimezone: a numeric zone ("+05", "-04:30") in seconds
+// west of UTC. ErrBadFormat means the text is not a numeric zone,
+// ErrTZDispOverflow that it is out of range.
+func DecodeTimezone(s string) (int, error) {
+	return decodeTimezone(s)
+}
+
+// AbbrevOffsetAt is DetermineTimeZoneAbbrevOffsetInternal: the offset east of
+// UTC that the abbreviation has in loc at Unix time t, or at its next use; ok
+// is false when loc never uses it. M0149-0001h1a75.
+func AbbrevOffsetAt(abbr string, loc *time.Location, t int64) (int, bool) {
+	return abbrevOffsetAt(abbr, loc, t)
+}

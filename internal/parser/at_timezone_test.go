@@ -116,6 +116,5 @@ func TestUpdateFromAndDeleteUsing(t *testing.T) {
 	} {
 		assertParity(t, q)
 	}
-	// JOIN is table_ref, not base_table_ref — legacy refuses it here too.
-	assertBothReject(t, "UPDATE t SET i = 1 FROM u JOIN v ON u.a = v.a")
+	assertParity(t, "UPDATE t SET i = 1 FROM u JOIN v ON u.a = v.a")
 }

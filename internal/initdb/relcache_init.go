@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -44,7 +45,7 @@ func bootstrapRelcacheInitFiles(dataDir string) error {
 	if err != nil {
 		return fmt.Errorf("read base/1/pg_internal.init: %w", err)
 	}
-	if err := os.WriteFile(dst, srcData, 0o600); err != nil {
+	if err := os.WriteFile(dst, srcData, fileperm.File()); err != nil {
 		return fmt.Errorf("write base/5/pg_internal.init: %w", err)
 	}
 	// No chmod — PG must be able to unlink and rewrite the file when a
@@ -2079,7 +2080,7 @@ func writeRelcacheInitFile(dataDir string, shared bool, rels []nailedRel) error 
 		}
 	}
 
-	return os.WriteFile(path, buf.Bytes(), 0o600)
+	return os.WriteFile(path, buf.Bytes(), fileperm.File())
 }
 
 func buildRelationDataBlob(rel nailedRel) []byte {

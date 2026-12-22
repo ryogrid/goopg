@@ -9,6 +9,7 @@ package executor
 // (catalog.SchemaHeapTID, doc 02a §3.3/§6).
 
 import (
+	"encoding/binary"
 	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -122,6 +123,9 @@ func syncSchemaToCatalogHeap(ctx *Context, im *catalog.InMemory, name string, oi
 // with newName/owner and the TID cache re-keyed.
 func updateSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, oldName, newName string, oid, owner uint32) error {
 	tid, ok := im.SchemaHeapTID(oldName, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if !ok && oid < catalog.FirstUserOID {
+		tid, ok = schemaHeapTIDByScan(ctx, oid)
+	}
 	if !ok {
 		// Pre-conversion data dir (no heap row known): fall back to a fresh
 		// INSERT so the heap converges on the new state.
@@ -145,6 +149,11 @@ func updateSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, oldName, new
 // dir) is a no-op — there is no row to delete.
 func deleteSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, name string) error {
 	tid, ok := im.SchemaHeapTID(name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if !ok {
+		if oid := im.SchemaOID(name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); oid != 0 && oid < catalog.FirstUserOID {
+			tid, ok = schemaHeapTIDByScan(ctx, oid)
+		}
+	}
 	if !ok {
 		return nil
 	}
@@ -185,4 +194,61 @@ func deleteSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, name string)
 	}
 	im.DeleteSchemaHeapTID(name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	return mirrorSchemaCatalogFiles(ctx)
+}
+// schemaHeapTIDByScan finds the live row of namespace oid in the connection's
+// pg_namespace heap. The bootstrap rows (pg_catalog, pg_toast, public,
+// information_schema) reach a database with its template's catalog, so no
+// CREATE SCHEMA ever recorded their TIDs; without this, DROP SCHEMA public
+// deleted nothing (the schema came back at restart) and ALTER SCHEMA public
+// inserted a second row for OID 2200 instead of updating the first.
+// M0110-0001a.
+func schemaHeapTIDByScan(ctx *Context, oid uint32) (catalog.SchemaHeapTID, bool) {
+	tid, _, ok := catalogRowByOID(ctx, pgNamespaceRel(ctx), oid)
+	return catalog.SchemaHeapTID{Block: uint32(tid.Block), Offset: tid.Offset}, ok
+}
+
+// catalogRowByOID finds the live row whose first attribute (a catalog's oid
+// column: a fixed int4 at the start of the data area) is oid in the catalog
+// heap rel, returning its TID and a copy of the tuple. M0110-0001a,
+// M0095-0004n2e1.
+func catalogRowByOID(ctx *Context, rel storage.RelFileNode, oid uint32) (storage.ItemPointer, storage.HeapTuple, bool) {
+	if ctx.Pool == nil {
+		return storage.ItemPointer{}, storage.HeapTuple{}, false
+	}
+	nBlocks, err := ctx.Pool.NBlocks(rel)
+	if err != nil {
+		return storage.ItemPointer{}, storage.HeapTuple{}, false
+	}
+	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
+		if err != nil {
+			continue
+		}
+		slot.Lock()
+		page := slot.Page()
+		count, err := storage.PageLinePointerCount(page)
+		var found storage.HeapTuple
+		foundAt := uint16(0)
+		if err == nil {
+			for lineNo := uint16(1); lineNo <= uint16(count); lineNo++ {
+				ht, err := storage.PageGetHeapTuple(page, lineNo)
+				if err != nil || !catalogTupleLive(ctx, ht.Header) || len(ht.Data) < 4 {
+					continue
+				}
+				if binary.LittleEndian.Uint32(ht.Data[:4]) == oid {
+					found = ht
+					found.Data = append([]byte(nil), ht.Data...)
+					found.Bitmap = append([]byte(nil), ht.Bitmap...)
+					foundAt = lineNo
+					break
+				}
+			}
+		}
+		slot.Unlock()
+		ctx.Pool.Unpin(slot)
+		if foundAt != 0 {
+			return storage.ItemPointer{Block: blk, Offset: foundAt}, found, true
+		}
+	}
+	return storage.ItemPointer{}, storage.HeapTuple{}, false
 }

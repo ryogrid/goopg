@@ -114,6 +114,21 @@ func (*MergeActionExpr) exprNode()  {}
 type MergeWholeRowRef struct {
 	pos   int
 	IsOld bool // true = old (pre-action) row; false = new (post-action) row
+	// Columns are those of the row, and star, if set, the order they are shown in.
+	Columns []catalog.Column
+	star    []int
+}
+
+// Ordinals lists the positions in the row of the composite's fields.
+func (e *MergeWholeRowRef) Ordinals() []int {
+	if e.star != nil {
+		return e.star
+	}
+	out := make([]int, len(e.Columns))
+	for i := range out {
+		out[i] = i
+	}
+	return out
 }
 
 func (e *MergeWholeRowRef) Pos() int { return e.pos }
@@ -135,10 +150,29 @@ type StringConst struct {
 	Value string
 	// BitString: a B'...' / X'...' literal, typed bit (M0149-0001h1a1).
 	BitString bool
+	// Type is the literal's resolved type. A quoted literal of the query is
+	// "unknown" until coercion settles it; the constant text concatenation
+	// folds to is "text". The difference decides comparisons: `bpchar_col =
+	// 'ab '` compares as bpchar, `bpchar_col = 'ab'||' '` as text. A zero Type
+	// means the node's maker recorded none; it is treated as a query literal.
+	Type catalog.Type
 }
 
 func (e *StringConst) Pos() int { return e.pos }
 func (*StringConst) exprNode()  {}
+
+// IsUntyped reports whether e plays PG's unknown-type literal: the other
+// operand's type decides how it is read.
+func (e *StringConst) IsUntyped() bool {
+	return e.Type.Name == "" || e.Type.Name == UnknownTypeName
+}
+
+// UnknownTypeName is pg_type's "unknown": the type of a quoted literal, a NULL
+// or a parameter that parse analysis has not settled. It is distinct from an
+// empty type name, which says that nobody recorded the type.
+const UnknownTypeName = "unknown"
+
+func unknownType() catalog.Type { return catalog.Type{Name: UnknownTypeName} }
 
 // NumericConst carries a verbatim NUMERIC / decimal literal (e.g.
 // `123.45`, `1e-5`). v0 treats the value as opaque text — the
@@ -271,8 +305,16 @@ type InExpr struct {
 	// Subquery is the UNPLANNED parser body `Plan` was built from, when the
 	// source is a subquery — see ExistsExpr.Subquery for why it is retained
 	// and why nothing reads it yet (M0142-0008a-3i-route-a step 1).
-	Subquery        *parser.SelectStmt
-	List            []Expr
+	Subquery *parser.SelectStmt
+	List     []Expr
+	// Quantified marks the `op ANY|ALL (...)` spelling and SplicedArray its
+	// direct `ANY (ARRAY[...])` form, whose elements are in List
+	// (parser.InExpr, as SplicedCasts). Both fix how List is typed: an IN list takes the common
+	// type of the operand and its items (transformAExprIn), ARRAY[...] that of
+	// its elements alone, and any other quantified operand is one array.
+	Quantified      bool
+	SplicedArray    bool
+	SplicedCasts    []string
 	IsNonCorrelated bool
 	// UnknownEqFalse is subplan->unknownEqFalse (subselect.c
 	// build_subplan): the ANY was produced from a two-valued EXISTS, so a
@@ -408,6 +450,11 @@ type SubqueryExpr struct {
 	ParamInitPlan bool
 	// OuterRowPad: see ExistsExpr.OuterRowPad (M0146-0130).
 	OuterRowPad int
+	// RowCompare marks the right operand of `(a, b) OP (SELECT x, y …)`,
+	// PG's ROWCOMPARE_SUBLINK (transformAExprOp, parse_expr.c): its one
+	// row is compared column by column with the row constructor on the
+	// left, so it yields a row, never a scalar value (P0-E16).
+	RowCompare bool
 }
 
 // ArraySubqueryExpr represents ARRAY(SELECT ...) — collects all rows of the
@@ -482,7 +529,13 @@ func (e *CaseExpr) Pos() int { return e.pos }
 func (*CaseExpr) exprNode()  {}
 
 // NullConst — SQL NULL.
-type NullConst struct{ pos int }
+type NullConst struct {
+	pos int
+	// Type is the NULL's resolved type: "unknown" for the query's own NULL, the
+	// operator's result type for one a strict operator folded to, and zero when
+	// that type could not be determined.
+	Type catalog.Type
+}
 
 func (e *NullConst) Pos() int { return e.pos }
 func (*NullConst) exprNode()  {}
@@ -535,6 +588,10 @@ type OuterColumnRef struct {
 	Name           string
 	Type           catalog.Type
 	SourceTableIdx int16
+	// Column is the table column the reference names, nil if it names something
+	// else or is not known to be one. A foreign-data wrapper takes the
+	// collation of the value from it.
+	Column *catalog.Column
 }
 
 func (e *OuterColumnRef) Pos() int { return e.pos }
@@ -621,6 +678,9 @@ func NullTestsContradict(lead IndexNullTest, extras []ExtraIndexNullTest) bool {
 type ParamRef struct {
 	pos    int
 	Number int
+	// Type is the parameter's declared type (PREPARE's list, the Parse
+	// message's OIDs, a SQL function's argument), else "unknown".
+	Type catalog.Type
 }
 
 func (e *ParamRef) Pos() int { return e.pos }
@@ -781,6 +841,8 @@ type FuncCall struct {
 	// column is then "?column?" and EXPLAIN renders the infix form, as PG's
 	// OpExpr would. Empty for an ordinary function call. M0149-0001k1.
 	Operator string
+	// Op is set when Operator was made by CREATE OPERATOR.
+	Op *OperatorCall
 	// SQLName is the function's SQL name when Name is the resolved variant
 	// of an overloaded builtin (bit_length(bit) → bitlength): the column
 	// label and EXPLAIN print it, as PG prints proname. M0149-0001h1a1.
@@ -3054,6 +3116,9 @@ type Insert struct {
 	OnConflict      *OnConflictPlan
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
+	// OldNewAt is where RETURNING finds the old and then the new row of the
+	// target, each with its ctid as last column; 0 if it names neither.
+	OldNewAt int
 
 	// ViewCheckQual/ViewCheckName are set when this INSERT's original target
 	// was a `WITH CHECK OPTION` view that was rewritten onto Table (its
@@ -3064,6 +3129,13 @@ type Insert struct {
 	// view. M0119-0004 slice-365 follow-up.
 	ViewCheckQual Expr
 	ViewCheckName string
+
+	// Foreign is set if Table is a foreign table (foreignmodify.go).
+	Foreign *ForeignTarget
+	// CheckRole is ForeignTarget.PrivilegeCheckRole for rows that are routed
+	// to foreign partitions.
+	CheckRole    string
+	CheckRoleSet bool
 }
 
 func (n *Insert) Pos() int       { return n.pos }
@@ -3176,6 +3248,11 @@ type LockRows struct {
 	// user-visible projection. The executor trims the ctid columns from
 	// returned rows. M0128-P6.1 resjunk-ctid rowmark.
 	NumCtidCols int
+
+	// Recheck says that the child can be computed again for one combination of
+	// rows (EvalPlanQual): each of its scans has a last column that identifies
+	// or copies its row, and the child's output has all of these.
+	Recheck bool
 }
 
 func (n *LockRows) Pos() int { return n.pos }
@@ -3247,6 +3324,10 @@ type OnConflictPlan struct {
 	// shape (no-target — executor must check every unique index).
 	ArbiterIndex *catalog.Index
 
+	// AllArbiters is ON CONFLICT DO NOTHING without a target: a conflict on any
+	// unique index skips the row, not only one on ArbiterIndex. M0149-0124.
+	AllArbiters bool
+
 	// ArbiterColumns are the column ordinals on Table.Columns that
 	// match ArbiterIndex.Columns in catalog order. Same length as
 	// ArbiterIndex.Columns when ArbiterIndex != nil; nil otherwise.
@@ -3294,6 +3375,9 @@ type Update struct {
 	Set             []Expr // len == len(Table.Columns)
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
+	// OldNewAt is where RETURNING finds the old and then the new row of the
+	// target, each with its ctid as last column; 0 if it names neither.
+	OldNewAt int
 	// UPDATE … FROM (M0097-0065): additional source tables.
 	// When non-empty the executor iterates all FROM tables as a nested
 	// loop cross-product against the target scan and applies FromPred
@@ -3309,6 +3393,14 @@ type Update struct {
 	// against the post-SET row before it is written back.
 	ViewCheckQual Expr
 	ViewCheckName string
+
+	// Foreign is as in Insert. Set and the From fields are empty then.
+	Foreign *ForeignTarget
+
+	// Tree is set if there are foreign tables below Table, and Members are the
+	// nodes that change them.
+	Tree    *ModifyTree
+	Members []Node
 }
 
 func (n *Update) Pos() int       { return n.pos }
@@ -3323,6 +3415,9 @@ type Delete struct {
 	Only            bool // DELETE FROM ONLY <table> — skip inheritance/partition children
 	Returning       []Expr
 	ReturningSchema Schema
+	// OldNewAt is where RETURNING finds the old and then the new row of the
+	// target, each with its ctid as last column; 0 if it names neither.
+	OldNewAt int
 	// DELETE … USING (M0097-0076): additional source tables.
 	// Same semantics as Update.FromTables: when non-empty the executor
 	// iterates all USING tables as a nested-loop cross-product against
@@ -3333,6 +3428,11 @@ type Delete struct {
 	UsingScans  []Node // one per USING table (may be SeqScan or subquery node)
 	UsingSchema Schema
 	UsingPred   Expr
+
+	// Foreign, Tree and Members are as in Update.
+	Foreign *ForeignTarget
+	Tree    *ModifyTree
+	Members []Node
 }
 
 func (n *Delete) Pos() int       { return n.pos }
@@ -3673,6 +3773,9 @@ type SetOp struct {
 	// the path that built it, so the next link up can order its whole chain
 	// (parallelappendorder.go). nil on every other node.
 	appendArms []parallelAppendArm
+	// AsyncAppend is set on the top link of an Append that has members with
+	// ForeignScan.Async (nasyncplans > 0).
+	AsyncAppend bool
 }
 
 func (n *SetOp) Pos() int       { return n.pos }

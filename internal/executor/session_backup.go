@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -202,7 +203,7 @@ func evalPgBackupStop(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum
 			if walDir != "" {
 				hist := xlog.BackupHistoryFileName(stopTLI, b.startLSN, segSize)
 				content := BuildBackupHistory(b.label, b.startLSN, b.ckptLSN, b.tli, stop, stopTLI, segSize, b.startTime, time.Now())
-				if err := os.WriteFile(filepath.Join(walDir, hist), content, 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(walDir, hist), content, fileperm.File()); err != nil {
 					return Datum{}, &ExecError{Code: "58030", Message: fmt.Sprintf("could not write file \"%s\": %v", filepath.Join("pg_wal", hist), err)}
 				}
 				ctx.WAL.Archiver().Notify(hist)
@@ -242,7 +243,7 @@ func waitForBackupArchive(ctx *Context, walDir, last, hist string) error {
 		if ctx.Ctx != nil {
 			select {
 			case <-ctx.Ctx.Done():
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(ctx.Ctx.Err())
 			case <-time.After(time.Second):
 			}
 		} else {

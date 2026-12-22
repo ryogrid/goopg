@@ -42,6 +42,14 @@ func (o *pgAvailableWalSummariesOp) Open(ctx *Context) error {
 		o.rows = []Row{walSummarizerStateRow(ctx)}
 		return nil
 	}
+	if o.plan.Func == "pg_control_system" {
+		row, err := pgControlSystemRow(ctx)
+		if err != nil {
+			return err
+		}
+		o.rows = []Row{row}
+		return nil
+	}
 	if o.plan.Func == "pg_control_checkpoint" {
 		row, err := pgControlCheckpointRow(ctx)
 		if err != nil {
@@ -251,5 +259,25 @@ func pgControlCheckpointRow(ctx *Context) (Row, error) {
 		u(cf.CheckPointCopyOldestCommitTsXid),
 		u(cf.CheckPointCopyNewestCommitTsXid),
 		NewTimestampTZDatum(time.Unix(cf.CheckPointCopyTime, 0)),
+	}, nil
+}
+
+// pgControlSystemRow is pg_control_system() (misc/pg_controldata.c): the
+// control file's pg_control_version, catalog_version_no, system_identifier
+// and the time it was last modified. pg_createsubscriber reads the
+// publisher's and the target's system_identifier this way. M0095-0004b5.
+func pgControlSystemRow(ctx *Context) (Row, error) {
+	if ctx == nil || ctx.DataDir == "" {
+		return nil, &ExecError{Code: "58P01", Message: "could not read control file"}
+	}
+	cf, err := control.ReadControlFile(ctx.DataDir)
+	if err != nil {
+		return nil, &ExecError{Code: "58030", Message: err.Error()}
+	}
+	return Row{
+		NewIntDatum(int64(cf.PGControlVersion)),
+		NewIntDatum(int64(cf.CatalogVersion)),
+		NewIntDatum(int64(cf.SystemIdentifier)),
+		NewTimestampTZDatum(time.Unix(cf.Time, 0)),
 	}, nil
 }

@@ -26,15 +26,19 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/libpq/auth"
 	"github.com/goopg/goopg/internal/catalog"
+	_ "github.com/goopg/goopg/internal/contrib/postgresfdw" // its functions
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/extension"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/initdb"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/postmaster"
 	"github.com/goopg/goopg/internal/postmaster/autovacuum"
+	"github.com/goopg/goopg/internal/postmaster/syslogger"
 	"github.com/goopg/goopg/internal/postmaster/walsummarizer"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/storage"
@@ -79,6 +83,16 @@ var subcommands = []subcommand{
 }
 
 func main() {
+	// Invoked as `postgres` (pg_ctl execs the postgres beside it): answer as
+	// PostgreSQL's postmaster. M0095-0004b1.
+	if invokedAsPostgres(os.Args[0]) {
+		os.Exit(runAsPostgres(os.Args[1:], os.Stdout, os.Stderr))
+	}
+	// Invoked as `initdb` (pg_ctl initdb runs the initdb beside it).
+	// M0095-0004f1.
+	if invokedAsInitdb(os.Args[0]) {
+		os.Exit(runAsInitdb(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -383,6 +397,12 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	// `goopg stop` once milestone 7 builds it.
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	// PostmasterMain: pqsignal(SIGPIPE, SIG_IGN). A server started by
+	// pg_ctl without -l inherits pg_ctl's stdout and stderr. If the reader
+	// goes away, a later log write must fail with EPIPE. Without this, Go
+	// kills the process on a broken-pipe write to fd 1 or 2, and
+	// postmaster.pid is left behind. M0095-0004f2.
+	signal.Ignore(syscall.SIGPIPE)
 	// SIGHUP is caught from here on, as the postmaster's handler is
 	// installed before the startup process runs: until the server's own
 	// reload handler is live, a SIGHUP (pg_ctl reload finds the pid in the
@@ -399,6 +419,9 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 	cfg := postmaster.Config{
 		Address: *addr,
 		Logger:  logger,
+		// The ERROR/STATEMENT server-log lines go to stderr, which the
+		// logging collector redirects to its file (M0095-0004h2).
+		ServerLog: stderr,
 		// GOOPG_LOG_STATEMENT enables per-statement query logging
 		// (none|ddl|mod|all), mirroring PostgreSQL's log_statement. Off by
 		// default; used by the WordPress-on-goopg verification flow to
@@ -469,6 +492,25 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		}
 		cfg.Registry = registry
 	}
+	// process_shared_preload_libraries
+	if v, ok := registry.Get("shared_preload_libraries"); ok && v.Value != "" {
+		names, ok := extension.PreloadList(v.Value, false)
+		if !ok {
+			logger.Error("invalid list syntax in parameter \"shared_preload_libraries\"")
+		}
+		var modules []string
+		for _, n := range names {
+			m, err := extension.Resolve(n, false)
+			if err != nil {
+				fmt.Fprintf(stderr, "goopg start: FATAL: %v\n", err)
+				return 1
+			}
+			modules = append(modules, m.Name)
+		}
+		for _, w := range registry.SetSharedModules(modules) {
+			logger.Warn(w.Msg, "detail", w.Detail)
+		}
+	}
 	// --listen host:port is goopg's -h/-p: the port GUC (PGC_POSTMASTER) is
 	// the port the server listens on, set from the command line as
 	// postmaster's -p does (PGC_S_ARGV), so SHOW port and libpq's
@@ -480,12 +522,40 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		}
 		cfg.Registry = registry
 	}
+	// Client sockets: listen_addresses = '' turns TCP off, and every
+	// unix_socket_directories entry gets a .s.PGSQL.<port> socket, as
+	// PostmasterMain's StreamServerPort calls do. M0095-0004b2.
+	if *dataDir != "" {
+		cfg.UnixSocketDirs = postmaster.SplitSocketDirectories(stringGUC(registry, "unix_socket_directories", "/tmp"))
+		perm, err := postmaster.ParseUnixSocketPermissions(stringGUC(registry, "unix_socket_permissions", "0777"))
+		if err != nil {
+			fmt.Fprintf(stderr, "goopg start: FATAL: %v\n", err)
+			return 1
+		}
+		cfg.UnixSocketPermissions = perm
+		cfg.UnixSocketGroup = stringGUC(registry, "unix_socket_group", "")
+		// stringGUC folds an empty value into the fallback; an explicitly
+		// empty listen_addresses is exactly the case that matters here.
+		if v, ok := registry.Get("listen_addresses"); ok {
+			cfg.NoTCP = strings.Trim(strings.TrimSpace(v.Display()), "'") == ""
+		}
+	}
 	// CreateDataDirLockFile (PostmasterMain): postmaster.pid is created
 	// before the data directory is touched — before crash or archive
 	// recovery — so a second server on a directory a live one owns stops
 	// here. A directory that does not exist is left to initdb.Open's error.
 	if *dataDir != "" {
 		if st, err := os.Stat(*dataDir); err == nil && st.IsDir() {
+			// checkDataDir (miscinit.c): a group-readable (0750) data
+			// directory widens the create modes to 0750/0640
+			// (SetDataDirectoryCreatePerm), installs pg_mode_mask as the
+			// umask, and data_directory_mode reports pg_dir_create_mode.
+			// M0095-0004f2.
+			fileperm.SetDataDirectoryCreatePerm(st.Mode())
+			syscall.Umask(int(fileperm.ModeMask()))
+			if registry != nil {
+				_ = registry.Set("data_directory_mode", strconv.Itoa(int(fileperm.Dir())), misc.SourceDefault)
+			}
 			lockErr := control.CreateDataDirLockFile(*dataDir, control.PIDFile{
 				PID:       os.Getpid(),
 				DataDir:   *dataDir,
@@ -502,6 +572,40 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			// The lock file's on_proc_exit unlink; the server's own teardown
 			// removes it first on a normal run.
 			defer func() { _ = control.RemoveDataDirLockFile(*dataDir) }()
+		}
+	}
+	// PostmasterMain: remove a stale current_logfiles, then SysLogger_Start.
+	// With logging_collector on, the server's stdout and stderr go to the
+	// collector's log file from here on. M0095-0004h1.
+	if *dataDir != "" {
+		if err := syslogger.RemoveMetainfo(*dataDir); err != nil {
+			logger.Warn(err.Error())
+		}
+		if boolGUC(registry, "logging_collector", false) {
+			opts := syslogOptions(registry)
+			fmt.Fprintf(stderr, "LOG:  redirecting log output to logging collector process\nHINT:  Future log output will appear in directory %q.\n", opts.Directory)
+			collector, err := syslogger.Start(*dataDir, opts, time.Now())
+			if err != nil {
+				fmt.Fprintf(stderr, "goopg start: FATAL: %v\n", err)
+				return 1
+			}
+			// csvlog/jsonlog records go to the collector (M0095-0004h3).
+			cfg.LogRecords = collector
+			// pg_ctl logrotate: the logrotate file plus SIGUSR1 to the
+			// postmaster (process_pmsignal → CheckLogrotateSignal → the
+			// syslogger's logfile_rotate). M0095-0004h5.
+			rotateCh := make(chan os.Signal, 1)
+			signal.Notify(rotateCh, syscall.SIGUSR1)
+			defer signal.Stop(rotateCh)
+			go func() {
+				for range rotateCh {
+					if syslogger.CheckLogrotateSignal(*dataDir) {
+						if err := collector.Rotate(time.Now()); err != nil {
+							logger.Warn("log rotation failed", "err", err)
+						}
+					}
+				}
+			}()
 		}
 	}
 	var rt *initdb.Runtime
@@ -1465,6 +1569,28 @@ func logFPWChange(standby bool, dataDir, walLevel string) bool {
 // boolGUC reads a boolean GUC by name, returning fallback when the
 // registry is nil, the variable isn't registered, or the value
 // can't be parsed.
+// syslogOptions reads the logging collector's GUCs: log_destination,
+// log_directory, log_filename, log_file_mode and log_timezone.
+func syslogOptions(registry *misc.Registry) syslogger.Options {
+	opts := syslogger.Options{
+		Enabled:   true,
+		Directory: stringGUC(registry, "log_directory", "log"),
+		Filename:  stringGUC(registry, "log_filename", "postgresql-%Y-%m-%d_%H%M%S.log"),
+		FileMode:  0o600,
+		Location:  time.UTC,
+	}
+	if items, ok := misc.SplitIdentifierList(stringGUC(registry, "log_destination", "stderr")); ok {
+		opts.Destinations = items
+	}
+	if m, err := strconv.ParseUint(stringGUC(registry, "log_file_mode", "0600"), 0, 32); err == nil {
+		opts.FileMode = os.FileMode(m) & 0o777
+	}
+	if loc, err := time.LoadLocation(stringGUC(registry, "log_timezone", "GMT")); err == nil {
+		opts.Location = loc
+	}
+	return opts
+}
+
 func boolGUC(registry *misc.Registry, name string, fallback bool) bool {
 	if registry == nil {
 		return fallback

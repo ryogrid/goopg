@@ -84,7 +84,21 @@ const (
 	// (bit 1 was flagDate until M0127-P5.9-u; it is now Datum.TimeSub, a
 	// structural field rather than a decoration on Flags. Do not reuse the bit
 	// without reading the TimeSubtype comment below.)
+
+	// flagNullExtended marks a NULL that an outer join produced by null-
+	// extending a side (nullRow). It is still KindNull — IsNull is true and
+	// nothing else reads the bit — but a whole-row reference whose fields are
+	// all such NULLs is the null-extended row itself, which PG's whole-row Var
+	// makes NULL, while a real row whose fields happen to be NULL stays a
+	// composite of NULLs. P0-E28.
+	flagNullExtended uint8 = 1 << 2
 )
+
+// nullExtendedDatum is the NULL an outer join pads a missing side with.
+var nullExtendedDatum = Datum{Kind: KindNull, Flags: flagNullExtended}
+
+// IsNullExtended reports a NULL produced by an outer join's null extension.
+func (d Datum) IsNullExtended() bool { return d.Kind == KindNull && d.Flags&flagNullExtended != 0 }
 
 // TimeSubtype names which SQL type a KindTime Datum actually is.
 //
@@ -720,13 +734,13 @@ func cloneRowOwnedLive(src Row, live []bool) Row {
 // tail is written as NULL, or kept poisoned when the EX1-01 debug flag is
 // armed, so a read past the bound still panics there.
 func cloneRowOwnedPrefix(src Row, bound int) Row {
-	if bound >= len(src) {
-		return cloneRowOwned(src)
-	}
-	if bound < 0 {
-		bound = 0
-	}
-	dst := acquireRow(len(src))
+	return cloneRowOwnedPrefixRoom(src, bound, 0)
+}
+
+// cloneRowOwnedPrefixRoom leaves room to append extra cells.
+func cloneRowOwnedPrefixRoom(src Row, bound, extra int) Row {
+	bound = min(max(bound, 0), len(src))
+	dst := acquireRow(len(src) + extra)[:len(src)]
 	for i := 0; i < bound; i++ {
 		dst[i] = src[i].MaterializeArena()
 	}

@@ -60,6 +60,8 @@ type stmtTriggerKey struct {
 type afterTriggerQuery struct {
 	events  []afterTriggerEvent
 	bsFired map[stmtTriggerKey]bool
+	// failed is for Context.StatementFailed.
+	failed bool
 }
 
 func stmtKey(tbl *catalog.Table, event string) stmtTriggerKey {
@@ -230,10 +232,11 @@ func (s *stmtAfterTriggers) swapOut(ctx *Context, saved *afterTriggerQuery) {
 
 // noteErr records a failed Open or Next: the statement aborts, and PG
 // discards its queued events (AfterTriggerAbortQuery semantics at the
-// statement's error exit).
-func (s *stmtAfterTriggers) noteErr(err error) {
+// statement's error exit). It must run between swapIn and swapOut.
+func (s *stmtAfterTriggers) noteErr(ctx *Context, err error) {
 	if err != nil && err != EOF {
 		s.failed = true
+		ctx.NoteStatementFailed()
 	}
 }
 

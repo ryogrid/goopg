@@ -423,6 +423,16 @@ func (w *ApplyWorker) stopParallelWorkers() {
 // duplicate is left to applyFindConflicts (insert_exists); a wait cycle is
 // 40P01.
 func applyWaitForUniqueInserters(ctx *Context, tbl *catalog.Table, row Row) error {
+	return applyUniqueWait(ctx, func() error { return checkUniqueIndexesForInsert(ctx, tbl, tbl.Columns, row, 0) })
+}
+
+// applyWaitForUniqueUpdaters is applyWaitForUniqueInserters for an UPDATE that
+// replaces oldRow with newRow.
+func applyWaitForUniqueUpdaters(ctx *Context, tbl *catalog.Table, oldRow, newRow Row) error {
+	return applyUniqueWait(ctx, func() error { return checkUniqueIndexesForUpdate(ctx, tbl, tbl.Columns, oldRow, newRow, false, 0) })
+}
+
+func applyUniqueWait(ctx *Context, check func() error) error {
 	if ctx.TxnMgr == nil {
 		return nil
 	}
@@ -432,18 +442,51 @@ func applyWaitForUniqueInserters(ctx *Context, tbl *catalog.Table, row Row) erro
 	if ctx.Ctx == nil {
 		ctx.Ctx = context.Background()
 	}
-	err := checkUniqueIndexesForInsert(ctx, tbl, tbl.Columns, row, 0)
+	err := check()
 	if err == nil {
 		return nil
 	}
-	var ee *ExecError
-	if errors.As(err, &ee) && ee.Code == "23505" {
-		if snap, serr := ctx.TxnMgr.SnapshotFor(ctx.Tx); serr == nil {
-			ctx.Snap = snap.Clone()
-		}
+	if isUniqueViolation(err) {
+		applyFreshSnapshot(ctx)
 		return nil
 	}
 	return err
+}
+
+// applyIndexError is a failed index insert for the row written at self.
+type applyIndexError struct {
+	error
+	self storage.ItemPointer
+}
+
+func (e *applyIndexError) Unwrap() error { return e.error }
+
+func applyFreshSnapshot(ctx *Context) {
+	if snap, err := ctx.TxnMgr.SnapshotFor(ctx.Tx); err == nil {
+		ctx.Snap = snap.Clone()
+	}
+}
+
+// applyLateConflict turns the duplicate key error of an index insert into the
+// conflict report: another transaction inserted the key after
+// applyFindConflicts had looked (ExecInsertIndexTuples finds it, then
+// CheckAndReportConflict reports it). Any other error is returned as it is.
+// M0149-0124.
+func (w *ApplyWorker) applyLateConflict(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, kind string, row Row, err error) error {
+	var ie *applyIndexError
+	if !errors.As(err, &ie) {
+		return err
+	}
+	err = ie.error
+	if !isUniqueViolation(err) || ctx.TxnMgr == nil {
+		return err
+	}
+	applyFreshSnapshot(ctx)
+	conflicts, ferr := applyFindConflicts(ctx, rel, tbl, tbl.Columns, row, &ie.self)
+	if ferr != nil || len(conflicts) == 0 {
+		return err
+	}
+	return w.applyConflictError(ctx, tbl, tbl.Columns, kind, conflicts, row)
 }
 
 // leaderWFGNode is the leader's pseudo node in the wait-for graph: a

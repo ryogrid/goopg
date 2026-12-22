@@ -83,11 +83,24 @@ func NewSelectStmt(pos int) *SelectStmt { return &SelectStmt{pos: pos} }
 // already exists in op.go; this alias documents the cross-package usage.
 // (No new code; see op.go ParseBinaryOp/ParseUnaryOp.)
 
+// NewFromExpr: joins are left-deep, so the parentheses of a join that is the
+// left side mean nothing, and its tables stay tables of this FROM item.
 func NewFromExpr(pos int, base RangeVar, joins []JoinExpr) FromExpr {
+	if base.GroupedJoinUnaliased && len(base.Subquery.FromExprs) == 1 {
+		inner := base.Subquery.FromExprs[0]
+		return FromExpr{pos: pos, Base: inner.Base, Joins: append(append([]JoinExpr(nil), inner.Joins...), joins...)}
+	}
 	return FromExpr{pos: pos, Base: base, Joins: joins}
 }
 func NewSortBy(pos int, expr Expr, desc bool, usingOp string) SortBy {
 	return SortBy{pos: pos, Expr: expr, Desc: desc, UsingOp: usingOp}
+}
+
+// newSortUsing is `expr USING op`, the operator being at opPos.
+func newSortUsing(pos int, expr Expr, op string, opPos int) SortBy {
+	sb := NewSortBy(pos, expr, sortUsingIsDesc(op), op)
+	sb.usingPos = opPos
+	return sb
 }
 
 func NewJoinExpr(pos int, jt JoinType, natural bool, right RangeVar, on Expr, using []string) JoinExpr {
@@ -1072,4 +1085,16 @@ func NewRangeTableSample(pos int, method string, args []Expr, repeatable Expr) *
 
 func NewAlterLargeObjectOwnerStmt(pos int, oid int64, newOwner string) *AlterLargeObjectOwnerStmt {
 	return &AlterLargeObjectOwnerStmt{pos: pos, OID: oid, NewOwner: newOwner}
+}
+
+// NewCreateLanguageStmt builds a CreateLanguageStmt. M0110-0001c.
+func NewCreateLanguageStmt(pos int, replace, trusted bool, name string, handler, inline, validator *ObjectName) *CreateLanguageStmt {
+	return &CreateLanguageStmt{pos: pos, Replace: replace, Trusted: trusted, Name: name,
+		Handler: handler, Inline: inline, Validator: validator}
+}
+
+// plangHandlerRef is the grammar's carrier for an optional handler name.
+func plangHandlerRef(qn qname) *ObjectName {
+	n := objectNameFromQn(qn)
+	return &n
 }

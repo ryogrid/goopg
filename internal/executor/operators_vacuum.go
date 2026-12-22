@@ -53,6 +53,13 @@ func (o *vacuumOp) Schema() optimizer.Schema { return nil }
 
 func (o *vacuumOp) Open(ctx *Context) error {
 	o.ctx = ctx
+	// vacuum(): the VACUUM command (not ANALYZE alone) calls
+	// PreventInTransactionBlock. M0095-0004i5a.
+	if _, ok := o.plan.Stmt.(*parser.VacuumStmt); ok {
+		if err := preventInTransactionBlock(ctx, "VACUUM"); err != nil {
+			return err
+		}
+	}
 	// Allowed in a read-only transaction, refused during recovery
 	// (ClassifyUtilityCommandAsReadOnly). M0149-0009a.
 	return checkUtilityReadOnly(ctx, o.plan.Stmt, UtilityCommandTag(o.plan.Stmt))
@@ -240,6 +247,10 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 			}
 			continue
 		}
+		if tbl.ForeignServerName != "" {
+			o.ctx.AddWarningFields("01000", fmt.Sprintf("skipping \"%s\" --- cannot vacuum non-tables or special system tables", tbl.Name), "", "", "")
+			continue
+		}
 		// A TEMPORARY relation is private to its owning backend, so reclamation
 		// uses the session-local horizon (PG's GlobalVisTempRels) — a concurrent
 		// session's older snapshot must NOT pin temp-row reclamation it can never
@@ -361,8 +372,8 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// to stop at reltuples/relpages, leaving pg_stats empty after
 		// regress test_setup.sql's VACUUM ANALYZE. M0146-0009j.
 		if vs.Analyze && vacuumed {
-			if err := analyzeTableStats(o.ctx, tbl); err != nil {
-				return nil, &ExecError{Code: "XX000", Pos: vs.Pos(), Message: err.Error()}
+			if err := analyzeRel(o.ctx, tbl, vs.Verbose); err != nil {
+				return nil, analyzeError(err, vs.Pos())
 			}
 		}
 	}
@@ -375,10 +386,18 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 	// though the per-relation SKIP_LOCKED pass above skipped it. Plain VACUUM
 	// (no ANALYZE) does no such scan and never blocks. M0118-0008.
 	if vs.Analyze {
+		var local []*catalog.Table
 		for _, parent := range parents {
+			if treeHasForeignMember(o.ctx, parent) {
+				if err := analyzeRel(o.ctx, parent, vs.Verbose); err != nil {
+					return nil, analyzeError(err, vs.Pos())
+				}
+				continue
+			}
 			analyzeInheritanceWait(o.ctx, parent)
+			local = append(local, parent)
 		}
-		rollupPartitionedParentStats(o.ctx, parents)
+		rollupPartitionedParentStats(o.ctx, local)
 	}
 
 	// Advance pg_database.datfrozenxid on disk to the freshly recomputed
@@ -535,7 +554,7 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 	// relstats / relfrozenxid writes landed on throwaway copies. M0143-0011.
 	if im != nil {
 		for _, tbl := range im.UserTableHandles(nsOid) {
-			if !tbl.Virtual {
+			if !tbl.Virtual && tbl.ForeignServerName == "" {
 				out = append(out, vacuumTarget{tbl: tbl, explicit: false})
 			}
 		}
@@ -707,7 +726,7 @@ func (o *vacuumOp) vacuumTableTargets(vs *parser.VacuumStmt) []*catalog.Table {
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 		var out []*catalog.Table
 		for _, tbl := range im.UserTableHandles(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-			if !tbl.Virtual {
+			if !tbl.Virtual && tbl.ForeignServerName == "" {
 				out = append(out, tbl)
 			}
 		}

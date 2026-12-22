@@ -43,6 +43,10 @@ const (
 	// WaitTypeInjectionPoint is PG_WAIT_INJECTIONPOINT: the type of the
 	// custom wait events injection points register (RegisterCustomWaitEvent).
 	WaitTypeInjectionPoint = "InjectionPoint"
+
+	// WaitTypeExtension is PG_WAIT_EXTENSION, the type of the wait events of
+	// loadable modules (RegisterExtensionWaitEvent).
+	WaitTypeExtension = "Extension"
 )
 
 // Wait event name constants  (pgstat_get_wait_* display names  —
@@ -96,6 +100,7 @@ const (
 
 // IPC-type events  (PG_WAIT_IPC).
 const (
+	WaitAppendReady        = "AppendReady"
 	WaitSyncRep            = "SyncRep"
 	WaitCheckpointDone     = "CheckpointDone"
 	WaitCheckpointStart    = "CheckpointStart"

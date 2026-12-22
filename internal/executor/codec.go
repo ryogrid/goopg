@@ -201,7 +201,7 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 		// Covers DEFAULT(now()) and similar timestamp-valued expressions
 		// being stored in a text column. M0097-0029.
 		s = d.Format()
-	case KindInterval:
+	case KindInterval, KindEnum: // an enum is stored as its label
 		s = d.Format()
 	default:
 		return "", fmt.Errorf("kind %d cannot encode as %s", d.Kind, t.Name)
@@ -2081,6 +2081,12 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		if err != nil {
 			return Datum{}, 0, err
 		}
+		// NaN and ±Infinity (NUMERIC_SPECIAL, or a legacy text spelling) are the
+		// string Datums the numeric cast produces for them; parseNumeric
+		// cannot read them, and the scan used to drop the row. P0-E9.
+		if special, ok := numericSpecialDatum(text); ok {
+			return special, n, nil
+		}
 		if v, scale, ok := parseNumericFastInt(text); ok {
 			return Datum{Kind: KindNumeric, Int: v, Scale: scale}, n, nil
 		}
@@ -2747,8 +2753,7 @@ func pgIntervalFieldsFromDatum(d Datum) (months, days int32, micros int64, err e
 	case KindString:
 		months, days, micros, ok := parser.ParseIntervalBody(d.StringValue())
 		if !ok {
-			return 0, 0, 0, &ExecError{Code: "22007",
-				Message: fmt.Sprintf("invalid input syntax for type interval: %q", d.StringValue())}
+			return 0, 0, 0, intervalInputExecError(d.StringValue(), "second", 0)
 		}
 		return months, days, micros, nil
 	default:

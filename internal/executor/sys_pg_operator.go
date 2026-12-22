@@ -48,7 +48,7 @@ func PGOperatorColumnsPG18() []catalog.Column {
 }
 
 // operatorResultTypeOID resolves oprresult from the operator's function:
-// the user routine registry by OID, else the hand-curated builtin set.
+// the user routine registry by OID, else pg_proc's initial contents.
 // 0 for a shell (FuncOID=0) — PG shell rows carry InvalidOid there too.
 func operatorResultTypeOID(cat catalog.Catalog, funcOID uint32) uint32 {
 	if funcOID == 0 {
@@ -59,10 +59,8 @@ func operatorResultTypeOID(cat catalog.Catalog, funcOID uint32) uint32 {
 			return catalog.TypeNameToOID(r.ReturnType.Name)
 		}
 	}
-	if bp, ok := catalog.LookupBuiltinProcByOID(funcOID); ok {
-		return catalog.TypeNameToOID(bp.RetType)
-	}
-	return 0
+	oid, _ := catalog.ProcResultType(funcOID)
+	return oid
 }
 
 // buildPGOperatorRow builds the pg_operator row for a user (or shell)
@@ -74,14 +72,7 @@ func buildPGOperatorRow(cat catalog.Catalog, op *catalog.UserOperator) Row {
 	if op.LeftType == "" {
 		kind = "l"
 	}
-	leftOID := uint32(0)
-	if op.LeftType != "" {
-		leftOID = catalog.TypeNameToOID(op.LeftType)
-	}
-	rightOID := uint32(0)
-	if op.RightType != "" {
-		rightOID = catalog.TypeNameToOID(op.RightType)
-	}
+	leftOID, rightOID := op.OperandOIDs()
 	return Row{
 		NewIntDatum(int64(op.OID)),
 		NewStringDatum(op.Name),
@@ -101,12 +92,9 @@ func buildPGOperatorRow(cat catalog.Catalog, op *catalog.UserOperator) Row {
 	}
 }
 
-func pgOperatorRel() storage.RelFileNode {
-	return storage.RelFileNode{
-		DBOid:  catalog.DefaultDBOid,
-		RelOid: pgOperatorRelOID,
-		Fork:   storage.MainFork,
-	}
+// pgOperatorRel is the heap holding an object's row: see clusterWideObjectRel.
+func pgOperatorRel(ctx *Context, oid uint32) storage.RelFileNode {
+	return clusterWideObjectRel(ctx, pgOperatorRelOID, oid)
 }
 
 // buildIndexTupleNameOidOidOidKey builds the 88-byte (name, oid, oid, oid)
@@ -169,28 +157,21 @@ func upsertOperatorCatalogRow(ctx *Context, op *catalog.UserOperator) error {
 	var err error
 	if old, ok := im.OperatorHeapTID(op.OID); ok {
 		oldTID := storage.ItemPointer{Block: storage.BlockNumber(old.Block), Offset: old.Offset}
-		tid, err = updateHeapRowCanonicalPG(ctx, pgOperatorRel(), PGOperatorColumnsPG18(), oldTID, row)
+		tid, err = updateHeapRowCanonicalPG(ctx, pgOperatorRel(ctx, op.OID), PGOperatorColumnsPG18(), oldTID, row)
 	} else {
-		tid, err = writeHeapRowCanonical(ctx, pgOperatorRel(), PGOperatorColumnsPG18(), row)
+		tid, err = writeHeapRowCanonical(ctx, pgOperatorRel(ctx, op.OID), PGOperatorColumnsPG18(), row)
 	}
 	if err != nil {
 		return err
 	}
 	im.SetOperatorHeapTID(op.OID, catalog.SchemaHeapTID{Block: uint32(tid.Block), Offset: tid.Offset})
 	blk, off := uint32(tid.Block), tid.Offset
-	if err := insertCanonicalSysBtreeLeaf(ctx, pgOperatorOidIndexOID,
+	if err := insertCanonicalSysBtreeLeafInDB(ctx, pgOperatorRel(ctx, op.OID).DBOid, pgOperatorOidIndexOID,
 		buildIndexTupleOidKey(blk, off, op.OID), cmpKeyUint32); err != nil {
 		return err
 	}
-	leftOID := uint32(0)
-	if op.LeftType != "" {
-		leftOID = catalog.TypeNameToOID(op.LeftType)
-	}
-	rightOID := uint32(0)
-	if op.RightType != "" {
-		rightOID = catalog.TypeNameToOID(op.RightType)
-	}
-	if err := insertCanonicalSysBtreeLeaf(ctx, pgOperatorOprnameLRNIndexOID,
+	leftOID, rightOID := op.OperandOIDs()
+	if err := insertCanonicalSysBtreeLeafInDB(ctx, pgOperatorRel(ctx, op.OID).DBOid, pgOperatorOprnameLRNIndexOID,
 		buildIndexTupleNameOidOidOidKey(blk, off, op.Name, leftOID, rightOID, op.NamespaceOIDOrDefault()),
 		cmpKeyNameOidOidOid); err != nil {
 		return err
@@ -209,7 +190,7 @@ func deleteOperatorCatalogRow(ctx *Context, opOID uint32) {
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return
 	}
-	stampCatalogRows(ctx, pgOperatorRel(), ctx.Tx.XID, func(data []byte) bool {
+	stampCatalogRows(ctx, pgOperatorRel(ctx, opOID), ctx.Tx.XID, func(data []byte) bool {
 		if len(data) < 4 {
 			return false
 		}

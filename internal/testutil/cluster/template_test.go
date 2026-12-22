@@ -67,7 +67,7 @@ func TestTemplateCloneEquivalence(t *testing.T) {
 	}
 
 	excluded := map[string]bool{
-		"global/system_identifier":      true, // re-randomized per clone (checked below)
+		"goopg_system_identifier":       true, // re-randomized per clone (checked below)
 		"global/pg_control":             true, // sysid+CRC rewritten (checked below)
 		"pg_wal/" + bootstrapWALSegment: true, // long-header sysid rewritten (checked below)
 	}

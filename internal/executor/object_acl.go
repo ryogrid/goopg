@@ -3,6 +3,7 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -91,25 +92,7 @@ func (o *ddlOp) execObjectACLChange(oc *parser.ObjectACLChange) error {
 				return err
 			}
 		}
-		if err := claimACLChange(ctx, im, t.obj.OID); err != nil {
-			return err
-		}
-		// Read the ACL once it is ours to change.
-		items, err := t.items(im, all)
-		if err != nil {
-			return err
-		}
-		if items, err = aclApplyGrant(ctx, im, items, t.owner, all, spec); err != nil {
-			return err
-		}
-		recordCatalogUndo(ctx, im.SnapshotACLEntry(t.obj.OID))
-		entries := make([]catalog.ACLEntry, len(items))
-		for i, it := range items {
-			entries[i] = catalog.ACLEntry{Grantee: im.RoleNameForOID(it.grantee),
-				Grantor: im.RoleNameForOID(it.grantor), Privileges: aclModeToPrivLetters(it.mode)}
-		}
-		im.RestoreObjectACL(t.obj.OID, t.kind, im.RoleNameForOID(t.owner), entries)
-		if err := SyncObjectACL(ctx, t.obj); err != nil {
+		if err := o.changeACL(im, t, all, spec); err != nil {
 			return err
 		}
 		if oc.Revoke && !oc.GrantOptionFor && t.table != nil {
@@ -141,7 +124,7 @@ func (t aclTarget) aclText(im *catalog.InMemory) string {
 	case catalog.ACLKindSchema:
 		return im.NamespaceACLText(t.obj.OID, owner)
 	case catalog.ACLKindFunction:
-		return im.ProcACLText(t.obj.OID, owner)
+		return procACLText(im, t.obj.OID, owner)
 	case catalog.ACLKindForeignServer:
 		return im.ForeignServerACLText(t.obj.OID, owner)
 	case catalog.ACLKindForeignDataWrapper:
@@ -199,6 +182,35 @@ func aclStatementPrivs(oc *parser.ObjectACLChange) (privs uint64, all bool, err 
 	return privs, false, nil
 }
 
+// store makes items the ACL of t in the registry.
+func (t aclTarget) store(ctx *Context, im *catalog.InMemory, items []aclItem) {
+	recordCatalogUndo(ctx, im.SnapshotACLEntry(t.obj.OID))
+	entries := make([]catalog.ACLEntry, len(items))
+	for i, it := range items {
+		entries[i] = catalog.ACLEntry{Grantee: im.RoleNameForOID(it.grantee),
+			Grantor: im.RoleNameForOID(it.grantor), Privileges: aclModeToPrivLetters(it.mode)}
+	}
+	im.RestoreObjectACL(t.obj.OID, t.kind, im.RoleNameForOID(t.owner), entries)
+}
+
+// changeACL applies one GRANT or REVOKE to t and stores the result.
+func (o *ddlOp) changeACL(im *catalog.InMemory, t aclTarget, all uint64, spec aclGrantSpec) error {
+	ctx := o.ctx
+	if err := claimACLChange(ctx, im, t.obj.OID); err != nil {
+		return err
+	}
+	// Read the ACL once it is ours to change.
+	items, err := t.items(im, all)
+	if err != nil {
+		return err
+	}
+	if items, err = aclApplyGrant(ctx, im, items, t.owner, all, spec); err != nil {
+		return err
+	}
+	t.store(ctx, im, items)
+	return SyncObjectACL(ctx, t.obj)
+}
+
 // aclTargets is objectNamesToOids and objectsInSchemaToOids.
 func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]aclTarget, error) {
 	ctx := o.ctx
@@ -221,6 +233,10 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 			}
 			if r != nil {
 				out = append(out, aclRoutineTarget(r))
+			} else if t, ok, err := aclBuiltinTarget(item); err != nil {
+				return nil, err
+			} else if ok {
+				out = append(out, t)
 			}
 		}
 		return out, nil
@@ -259,19 +275,27 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 			if oid == 0 || srv == nil {
 				return nil, &ExecError{Code: "42704", Message: fmt.Sprintf("server \"%s\" does not exist", n.Name)}
 			}
-			out = append(out, aclTarget{obj: ACLObject{Kind: ACLForeignServer, OID: oid}, kind: catalog.ACLKindForeignServer,
-				name: n.Name, owner: aclOwnerOrBootstrap(srv.Owner), allowed: "U"})
+			out = append(out, serverACLTarget(srv))
 		case "foreign-data wrapper":
 			oid := im.ForeignDataWrapperOID(n.Name, dbOid)
 			fdw := im.LookupForeignDataWrapperByOID(oid)
 			if oid == 0 || fdw == nil {
 				return nil, &ExecError{Code: "42704", Message: fmt.Sprintf("foreign-data wrapper \"%s\" does not exist", n.Name)}
 			}
-			out = append(out, aclTarget{obj: ACLObject{Kind: ACLForeignDataWrapper, OID: oid}, kind: catalog.ACLKindForeignDataWrapper,
-				name: n.Name, owner: aclOwnerOrBootstrap(fdw.Owner), allowed: "U"})
+			out = append(out, fdwACLTarget(fdw))
 		}
 	}
 	return out, nil
+}
+
+func serverACLTarget(s *catalog.ForeignServer) aclTarget {
+	return aclTarget{obj: ACLObject{Kind: ACLForeignServer, OID: s.OID}, kind: catalog.ACLKindForeignServer,
+		name: s.Name, owner: aclOwnerOrBootstrap(s.Owner), allowed: "U"}
+}
+
+func fdwACLTarget(f *catalog.ForeignDataWrapper) aclTarget {
+	return aclTarget{obj: ACLObject{Kind: ACLForeignDataWrapper, OID: f.OID}, kind: catalog.ACLKindForeignDataWrapper,
+		name: f.Name, owner: aclOwnerOrBootstrap(f.Owner), allowed: "U"}
 }
 
 func aclOwnerOrBootstrap(owner uint32) uint32 {
@@ -296,6 +320,31 @@ func aclRelationTarget(im *catalog.InMemory, tbl *catalog.Table) aclTarget {
 func aclRoutineTarget(r *catalog.Routine) aclTarget {
 	return aclTarget{obj: ACLObject{Kind: ACLFunction, OID: r.OID}, kind: catalog.ACLKindFunction,
 		name: r.Name, owner: r.OwnerOrDefault(), allowed: "X", world: true}
+}
+
+// aclBuiltinTarget is a built-in function whose ACL goopg keeps.
+func aclBuiltinTarget(item parser.DropFunctionItem) (aclTarget, bool, error) {
+	argTypes := make([]catalog.Type, len(item.Args))
+	for i, a := range item.Args {
+		argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
+	}
+	oid, ok, err := builtinFunctionOID(item.Name, argTypes, item.Args != nil, 0)
+	if err != nil {
+		return aclTarget{}, false, err
+	}
+	if !ok && slices.ContainsFunc(catalog.BuiltinProcOIDsByName(strings.ToLower(item.Name.Name)), catalog.BuiltinProcHasInitACL) {
+		return aclTarget{}, false, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s%s does not exist", item.Name.String(), routineArgListStr(argTypes))}
+	}
+	if !catalog.BuiltinProcHasInitACL(oid) {
+		return aclTarget{}, false, nil
+	}
+	return builtinACLTarget(oid), true, nil
+}
+
+func builtinACLTarget(oid uint32) aclTarget {
+	name, _ := catalog.RegprocName(oid)
+	return aclTarget{obj: ACLObject{Kind: ACLFunction, OID: oid}, kind: catalog.ACLKindFunction,
+		name: name, owner: catalog.BootstrapSuperuserOID, allowed: "X"}
 }
 
 // aclTargetsInSchema lists a schema's relations or routines, by OID.
@@ -325,8 +374,8 @@ func (o *ddlOp) aclTargetsInSchema(im *catalog.InMemory, class, schema string, d
 	return out
 }
 
-// aclRoutine is LookupFuncWithArgs. It returns nil for a built-in function and
-// for an aggregate, whose ACLs goopg does not keep.
+// aclRoutine is LookupFuncWithArgs. It returns nil for a built-in function
+// (aclBuiltinTarget) and for an aggregate, whose ACL goopg does not keep.
 func (o *ddlOp) aclRoutine(im *catalog.InMemory, class string, item parser.DropFunctionItem, dbOid uint32) (*catalog.Routine, error) {
 	rs := routineRegistry(o.ctx)
 	noun := class

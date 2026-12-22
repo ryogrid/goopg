@@ -67,14 +67,11 @@ func (o *ddlOp) execAlterDefaultPrivileges(s *parser.AlterDefaultPrivilegesStmt)
 	if err != nil {
 		return err
 	}
-	bs, _ := o.ctx.Session.(*BasicSession)
 	for _, roleOID := range roleOIDs {
 		for _, schemaOID := range schemaOIDs {
-			if bs != nil && bs.TracksDDLUndo() {
-				// SetDefaultACL's pg_default_acl write rolls back with the
-				// transaction; the in-memory entry is snapshotted first.
-				bs.RecordCatalogUndo(im.SnapshotACLEntry(im.DefaultACLOID(roleOID, schemaOID, objType)))
-			}
+			// SetDefaultACL's pg_default_acl write rolls back with the
+			// transaction; the in-memory entry is snapshotted first.
+			recordCatalogUndo(o.ctx, im.SnapshotACLEntry(im.DefaultACLOID(roleOID, schemaOID, objType)))
 			if s.Revoke {
 				// A REVOKE against a triple with no materialized row (never
 				// granted, or already back at its implicit default) is a

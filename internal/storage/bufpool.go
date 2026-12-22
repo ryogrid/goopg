@@ -931,7 +931,23 @@ func NewPool(mgr *Manager, cfg PoolConfig) (*Pool, error) {
 }
 
 // LogBtreeSplit returns the configured atomic split-record hook.
-func (p *Pool) LogBtreeSplit() LogBtreeSplitFunc { return p.logBtreeSplit }
+//
+// This hook and those for a new root, an internal insert and a page deletion
+// are called directly, not through MarkDirtyChangeRecord, so they check
+// themselves that the relation is logged. A temporary or unlogged index
+// logged its splits but not the inserts before them, and recovery stopped at
+// the first split: the server could not start after a crash.
+func (p *Pool) LogBtreeSplit() LogBtreeSplitFunc {
+	if p.logBtreeSplit == nil {
+		return nil
+	}
+	return func(rel RelFileNode, leftBlk, rightBlk BlockNumber, prePage, leftPage, rightPage Page, newItem []byte, sibBlk BlockNumber, sibPage Page, childBlk BlockNumber) (LSN, error) {
+		if p.relSkipsWAL(rel) {
+			return 0, nil
+		}
+		return p.logBtreeSplit(rel, leftBlk, rightBlk, prePage, leftPage, rightPage, newItem, sibBlk, sibPage, childBlk)
+	}
+}
 
 // LogPageImage returns the configured full-page-image hook.
 func (p *Pool) LogPageImage() func(rel RelFileNode, blk BlockNumber, page Page) (LSN, error) {
@@ -989,6 +1005,9 @@ func (p *Pool) relSkipsWAL(rel RelFileNode) bool {
 	return ok
 }
 
+// RelNeedsWAL is RelationNeedsWAL: false for a temporary or unlogged relation.
+func (p *Pool) RelNeedsWAL(rel RelFileNode) bool { return !p.relSkipsWAL(rel) }
+
 // LogHeapInsert returns the configured heap-insert change-record hook.
 func (p *Pool) LogHeapInsert() LogHeapInsertFunc { return p.logHeapInsert }
 
@@ -1043,7 +1062,17 @@ func (p *Pool) LogChangeRecord(payload []byte) (LSN, error) {
 func (p *Pool) LogBtreeInsert() LogBtreeInsertFunc { return p.logBtreeInsert }
 
 // LogBtreeInsertUpper returns the configured internal-page insert hook.
-func (p *Pool) LogBtreeInsertUpper() LogBtreeInsertUpperFunc { return p.logBtreeInsertUpper }
+func (p *Pool) LogBtreeInsertUpper() LogBtreeInsertUpperFunc {
+	if p.logBtreeInsertUpper == nil {
+		return nil
+	}
+	return func(rel RelFileNode, blk BlockNumber, offnum uint16, item []byte, childBlk BlockNumber) (LSN, error) {
+		if p.relSkipsWAL(rel) {
+			return 0, nil
+		}
+		return p.logBtreeInsertUpper(rel, blk, offnum, item, childBlk)
+	}
+}
 
 // LogHeapDelete returns the configured heap-delete change-record hook.
 func (p *Pool) LogHeapDelete() LogHeapDeleteFunc { return p.logHeapDelete }
@@ -1089,14 +1118,42 @@ func (p *Pool) HasWALFrontier() bool { return p.walFrontier != nil }
 func (p *Pool) LogBtreeVacuum() LogBtreeVacuumFunc { return p.logBtreeVacuum }
 
 // LogBtreeUnlinkPage returns the configured atomic page-deletion change-record emitter.
-func (p *Pool) LogBtreeUnlinkPage() LogBtreeUnlinkPageFunc { return p.logBtreeUnlinkPage }
+func (p *Pool) LogBtreeUnlinkPage() LogBtreeUnlinkPageFunc {
+	if p.logBtreeUnlinkPage == nil {
+		return nil
+	}
+	return func(rel RelFileNode, req BtreeUnlinkPageRequest) (LSN, error) {
+		if p.relSkipsWAL(rel) {
+			return 0, nil
+		}
+		return p.logBtreeUnlinkPage(rel, req)
+	}
+}
 
 // LogBtreeNewRoot returns the configured root-replacement change-record emitter.
-func (p *Pool) LogBtreeNewRoot() LogBtreeNewRootFunc { return p.logBtreeNewRoot }
+func (p *Pool) LogBtreeNewRoot() LogBtreeNewRootFunc {
+	if p.logBtreeNewRoot == nil {
+		return nil
+	}
+	return func(rel RelFileNode, rootBlk BlockNumber, rootPage Page, leftChildBlk BlockNumber, metaBlk BlockNumber, metaPage Page) (LSN, error) {
+		if p.relSkipsWAL(rel) {
+			return 0, nil
+		}
+		return p.logBtreeNewRoot(rel, rootBlk, rootPage, leftChildBlk, metaBlk, metaPage)
+	}
+}
 
 // LogBtreeMarkPageHalfDead returns the configured leaf-only half-dead transition emitter.
 func (p *Pool) LogBtreeMarkPageHalfDead() LogBtreeMarkPageHalfDeadFunc {
-	return p.logBtreeMarkPageHalfDead
+	if p.logBtreeMarkPageHalfDead == nil {
+		return nil
+	}
+	return func(rel RelFileNode, req BtreeMarkPageHalfDeadRequest) (LSN, error) {
+		if p.relSkipsWAL(rel) {
+			return 0, nil
+		}
+		return p.logBtreeMarkPageHalfDead(rel, req)
+	}
 }
 
 // LogHeapFreeze returns the configured heap-freeze change-record emitter.
@@ -1571,7 +1628,7 @@ func (p *Pool) TruncateRelationTail(rel RelFileNode, keep BlockNumber) error {
 		}
 	}
 	for b := keep; b < oldN; b++ {
-		p.InvalidateBlock(BufferTag{Rel: rel, Block: b})
+		p.invalidateBlock(BufferTag{Rel: rel, Block: b}, true)
 	}
 	return p.mgr.TruncateRelationTo(rel, keep)
 }
@@ -1593,6 +1650,34 @@ func (p *Pool) InvalidateRelForTruncate(rel RelFileNode) {
 	p.invalidateRel(rel, true)
 }
 
+// DropRelBuffers is DropRelationBuffers (bufmgr.c) for a relation whose file is
+// about to be removed: no page of it may be written afterwards. It waits for a
+// pin to go away; a page still pinned after that stays in the pool but is no
+// longer dirty. Left dirty, it made every later checkpoint fail, as its block
+// does not exist.
+func (p *Pool) DropRelBuffers(rel RelFileNode) {
+	rel = rel.Canonical()
+	p.invalidateRel(rel, true)
+	for i := range p.slots {
+		s := &p.slots[i]
+		if s.tag.Rel != rel {
+			continue
+		}
+		s.contentMu.Lock()
+		for {
+			st := s.state.Load()
+			if s.tag.Rel != rel || !stateValid(st) || stateIO(st) {
+				break
+			}
+			if s.state.CompareAndSwap(st, st&^slotDirtyBit) {
+				slog.Warn("page of a dropped relation is still pinned", "rel", rel, "block", s.tag.Block, "pins", statePin(st))
+				break
+			}
+		}
+		s.contentMu.Unlock()
+	}
+}
+
 // DropDatabaseBuffers discards every buffer of database dbOid without
 // writing it (bufmgr.c DropDatabaseBuffers). The caller has checkpointed
 // and holds the database exclusively (movedb), so no page is dirty and a
@@ -1605,7 +1690,7 @@ func (p *Pool) DropDatabaseBuffers(dbOid uint32) {
 		if !match(s.tag) {
 			continue
 		}
-		p.invalidateSlot(s, int32(i), match, true)
+		p.invalidateSlot(s, int32(i), match, true, true)
 	}
 }
 
@@ -1615,7 +1700,7 @@ func (p *Pool) invalidateRel(rel RelFileNode, waitPins bool) {
 		if s.tag.Rel != rel {
 			continue
 		}
-		p.invalidateSlot(s, int32(i), func(t BufferTag) bool { return t.Rel == rel }, waitPins)
+		p.invalidateSlot(s, int32(i), func(t BufferTag) bool { return t.Rel == rel }, waitPins, true)
 	}
 }
 
@@ -1636,12 +1721,20 @@ var invalidateWaitLimit = 10 * time.Second
 // relation was re-extended past it, that page's eviction flush wrote a
 // block past the new end — "flush victim: write … blk 677: out of range
 // (nblocks=50)" in the 2026-11-03 nightly (AI-20261103-004134-005).
-func (p *Pool) invalidateSlot(s *Slot, idx int32, match func(BufferTag) bool, waitPins bool) {
+//
+// With waitWrite it returns only when no write of the discarded page is under way. The
+// bgwriter, the checkpointer and an evicting backend hold the slot's content
+// lock, not a pin, from their last check of the slot to the end of the write;
+// InvalidateBuffer waits for that I/O (WaitIO). Without the wait the page
+// landed after the caller had truncated and rebuilt the file: a ROLLBACK of
+// TRUNCATE + INSERT then lost the rows of a restored page. M0146-0205.
+func (p *Pool) invalidateSlot(s *Slot, idx int32, match func(BufferTag) bool, waitPins, waitWrite bool) {
 	var deadline time.Time
 	backoff := 10 * time.Microsecond
 	for {
 		st := s.state.Load()
-		if !match(s.tag) {
+		tag := s.tag
+		if !match(tag) {
 			return
 		}
 		if stateIO(st) {
@@ -1652,7 +1745,10 @@ func (p *Pool) invalidateSlot(s *Slot, idx int32, match func(BufferTag) bool, wa
 			// cleared valid+dirty, so the plain bit-clear below cannot reach
 			// the slot; bumping the generation instead makes the in-flight
 			// flush discard itself (see the claimGen check in evictVictim).
-			if p.bumpSlotGen(s, st) {
+			if p.bumpSlotGen(s, tag, st) {
+				if waitWrite {
+					s.waitForWriter()
+				}
 				return
 			}
 			continue
@@ -1680,11 +1776,20 @@ func (p *Pool) invalidateSlot(s *Slot, idx int32, match func(BufferTag) bool, wa
 		}
 		newSt := st &^ (slotValidBit | slotDirtyBit)
 		if s.state.CompareAndSwap(st, newSt) {
-			p.bmDelete(s.tag, idx)
+			p.bmDelete(tag, idx)
 			p.tombstones.Add(1)
+			if waitWrite {
+				s.waitForWriter()
+			}
 			return
 		}
 	}
+}
+
+// waitForWriter returns once whoever held the slot's content lock has let go.
+func (s *Slot) waitForWriter() {
+	s.contentMu.Lock()
+	s.contentMu.Unlock() //nolint:staticcheck // only the wait matters
 }
 
 // bumpSlotGen stamps a generation bump onto a slot observed in st, used to
@@ -1692,24 +1797,28 @@ func (p *Pool) invalidateSlot(s *Slot, idx int32, match func(BufferTag) bool, wa
 // relation was invalidated underneath them. Best-effort CAS: a concurrent
 // state change means its owner already observed something newer; callers
 // that must deliver the signal retry on false.
-func (p *Pool) bumpSlotGen(s *Slot, st uint64) bool {
+func (p *Pool) bumpSlotGen(s *Slot, tag BufferTag, st uint64) bool {
 	g := stateGen(st)
 	newSt := (st &^ slotGenMask) | (uint64((g+1)&0x7FFF) << slotGenShift)
 	ok := s.state.CompareAndSwap(st, newSt)
-	p.traceSlotEvent(s.idx, evReleaseVictimSlot, s.tag, st, newSt)
+	p.traceSlotEvent(s.idx, evReleaseVictimSlot, tag, st, newSt)
 	return ok
 }
 
 // InvalidateBlock evicts the slot bound to tag if it exists and is unpinned
-// (retrying a CAS that loses a race; an in-flight slot is told to discard).
-func (p *Pool) InvalidateBlock(tag BufferTag) {
+// (retrying a CAS that loses a race; an in-flight slot is told to discard). It
+// does not wait for a write of the block: the writer itself calls it, from
+// Manager.OnBlockWritten, while it holds the slot's content lock.
+func (p *Pool) InvalidateBlock(tag BufferTag) { p.invalidateBlock(tag, false) }
+
+func (p *Pool) invalidateBlock(tag BufferTag, waitWrite bool) {
 	tag.Rel = tag.Rel.Canonical()
 	slotIdx, _ := p.bm.Lookup(tag)
 	if slotIdx < 0 {
 		return
 	}
 	slot := &p.slots[slotIdx]
-	p.invalidateSlot(slot, slotIdx, func(t BufferTag) bool { return t == tag }, false)
+	p.invalidateSlot(slot, slotIdx, func(t BufferTag) bool { return t == tag }, false, waitWrite)
 	if p.hotStandby.Load() && stateValid(slot.state.Load()) && slot.tag == tag {
 		p.staleMu.Lock()
 		p.staleBlocks = append(p.staleBlocks, tag)
@@ -2722,8 +2831,16 @@ func (p *Pool) MarkDirtyCoveredByRecordLocked(s *Slot, lsn LSN) {
 }
 
 // MarkDirtyForceFPI emits a fresh full-page image, overriding any stale FPI.
+//
+// The image is the WAL record of the change (the catalog btree and catalog
+// heap writers log their page edits this way), so it is written whatever
+// full_page_writes says: PG's REGBUF_FORCE_IMAGE / log_newpage take the image
+// even when doPageWrites is false (XLogRecordAssemble, xloginsert.c). Gating
+// it on full_page_writes left those edits out of the WAL entirely, and a PG
+// standby of a full_page_writes=off goopg primary never saw the pg_proc index
+// entries of a CREATE EXTENSION (M0149-0029e).
 func (p *Pool) MarkDirtyForceFPI(s *Slot) {
-	if p.logFPI == nil || !p.fullPageWrites.Load() {
+	if p.logFPI == nil || p.relSkipsWAL(s.tag.Rel) {
 		for {
 			old := s.state.Load()
 			if old&slotDirtyBit != 0 {
@@ -3022,6 +3139,20 @@ func (p *Pool) FlushAll() error {
 // slots so the next access re-resolves rel's (possibly changed) tag.
 func (p *Pool) FlushRel(rel RelFileNode) error {
 	rel = rel.Canonical()
+	return p.flushMatching(func(t BufferTag) bool { return t.Rel == rel })
+}
+
+// FlushDatabaseBuffers is bufmgr.c's FlushDatabaseBuffers: write every dirty
+// buffer of the database. dbase_redo calls it on the source database before
+// replaying XLOG_DBASE_CREATE_FILE_COPY, so the file copy sees the pages the
+// standby has already replayed. M0149-0029f.
+func (p *Pool) FlushDatabaseBuffers(dbOid uint32) error {
+	dbOid = StorageDBOid(dbOid)
+	return p.flushMatching(func(t BufferTag) bool { return t.Rel.DBOid == dbOid })
+}
+
+// flushMatching writes every valid dirty slot whose tag matches, in batches.
+func (p *Pool) flushMatching(match func(BufferTag) bool) error {
 	type pending struct {
 		idx int
 		tag BufferTag
@@ -3029,7 +3160,7 @@ func (p *Pool) FlushRel(rel RelFileNode) error {
 	var todo []pending
 	for i := range p.slots {
 		st := p.slots[i].state.Load()
-		if stateValid(st) && stateDirty(st) && p.slots[i].tag.Rel == rel {
+		if stateValid(st) && stateDirty(st) && match(p.slots[i].tag) {
 			todo = append(todo, pending{i, p.slots[i].tag})
 		}
 	}

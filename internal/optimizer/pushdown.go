@@ -73,6 +73,10 @@ func collectScanOutputNames(n Node, names map[string]bool) {
 		for _, col := range x.Output() {
 			names[col.Name] = true
 		}
+	case *ForeignScan:
+		for _, col := range x.Output() {
+			names[col.Name] = true
+		}
 	case *IndexScan:
 		for _, col := range x.Output() {
 			names[col.Name] = true
@@ -264,11 +268,14 @@ func pushOneConjunct(node Node, c Expr) bool {
 	if !ok {
 		return false
 	}
-	// Try children first so the deepest matching Join wins.
-	if pushOneConjunct(j.Left, c) {
+	// Try children first so the deepest matching Join wins. The nullable side
+	// of an outer join is out: c tests the rows after the join, and this moves
+	// it, not a copy.
+	inner := j.Type == JoinTypeInner || j.Type == JoinTypeCross
+	if (inner || j.Type == JoinTypeLeft || j.Type == JoinTypeSemi || j.Type == JoinTypeAnti) && pushOneConjunct(j.Left, c) {
 		return true
 	}
-	if pushOneConjunct(j.Right, c) {
+	if (inner || j.Type == JoinTypeRight) && pushOneConjunct(j.Right, c) {
 		return true
 	}
 	leftWidth := len(j.Left.Output())

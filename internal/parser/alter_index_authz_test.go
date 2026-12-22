@@ -36,3 +36,22 @@ func TestSessionAuthorizationParity(t *testing.T) {
 		assertParity(t, q)
 	}
 }
+
+// TestConstraintUsingIndexTablespace — gram.y OptConsTableSpace on ALTER TABLE
+// ADD PRIMARY KEY / UNIQUE (pgbench -i --index-tablespace). M0095-0004i7.
+func TestConstraintUsingIndexTablespace(t *testing.T) {
+	for q, want := range map[string]string{
+		"ALTER TABLE t ADD PRIMARY KEY (a) USING INDEX TABLESPACE ts1":               "ts1",
+		`ALTER TABLE t ADD CONSTRAINT k UNIQUE (a, b) USING INDEX TABLESPACE "Ts 2"`: "Ts 2",
+		"ALTER TABLE t ADD PRIMARY KEY (a) INCLUDE (b) USING INDEX TABLESPACE ts1":   "ts1",
+		"ALTER TABLE t ADD PRIMARY KEY (a)":                                          "",
+	} {
+		st, ok := parseOne(t, q).(*AlterTableStmt)
+		if !ok || len(st.Actions) != 1 {
+			t.Fatalf("%q: not a one-action AlterTableStmt", q)
+		}
+		if got := st.Actions[0].IndexTablespace; got != want {
+			t.Errorf("%q: IndexTablespace = %q, want %q", q, got, want)
+		}
+	}
+}

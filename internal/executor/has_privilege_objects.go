@@ -31,6 +31,15 @@ func resolveRoleArg(d Datum, im *catalog.InMemory) (uint32, error) {
 	return oid, nil
 }
 
+// CurrentRoleOID is GetUserId(); 0 if the role was dropped.
+func CurrentRoleOID(ctx *Context) uint32 {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return 0
+	}
+	return currentRoleOID(im, ctx)
+}
+
 // currentRoleOID is GetUserId() for the forms without a role argument. A
 // session whose role was dropped under it gets InvalidOid, which holds only
 // what PUBLIC does, not the bootstrap superuser's rights. M0149-0116.
@@ -75,6 +84,15 @@ func relationACLObject(im *catalog.InMemory, tbl *catalog.Table, relOID uint32) 
 		obj.implied = map[uint32]string{roleReadAllData: "r", roleWriteAllData: "w"}
 	} else {
 		obj.aclText = im.RelaclText(relOID, tbl.Owner)
+	}
+	if catalog.IsSystemRelation(relOID) || tbl.Virtual && tbl.Schema == "pg_catalog" {
+		// What initdb grants is not in aclText; dmlPrivilegePermittedAs has
+		// the same rules.
+		if !isPublicRevokedCatalog(tbl) {
+			obj.implied[0] = "r"
+		} else if statsReadableViews[tbl.Name] {
+			obj.implied[roleOIDPgReadAllStats] = "r"
+		}
 	}
 	return obj
 }
@@ -335,7 +353,7 @@ func evalHasFunctionPrivilege(args []Datum, ctx *Context, pos int) (Datum, error
 	if err != nil {
 		return Datum{}, err
 	}
-	obj := aclObject{owner: owner, aclText: im.ProcACLText(procOID, im.RoleNameForOID(owner)), letters: "X",
+	obj := aclObject{owner: owner, aclText: procACLText(im, procOID, im.RoleNameForOID(owner)), letters: "X",
 		defaultOwner: "X", defaultPublic: "X"}
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
 }
@@ -472,6 +490,7 @@ func isHasPrivilegeBuiltin(name string) bool {
 	case "has_database_privilege", "has_table_privilege", "has_schema_privilege",
 		"has_column_privilege", "has_any_column_privilege", "has_sequence_privilege",
 		"has_function_privilege", "has_type_privilege", "has_largeobject_privilege",
+		"has_foreign_data_wrapper_privilege", "has_server_privilege",
 		"lo_create", "lo_creat", "lo_unlink":
 		return true
 	}

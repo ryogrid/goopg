@@ -157,11 +157,16 @@ func TestStandbyControllerPromoteSignalTriggersPromote(t *testing.T) {
 		t.Fatalf("write promote signal file: %v", err)
 	}
 
-	// Watcher polls at 250ms; allow ~1.5s for detect + Promote. We
-	// observe completion via the atomic `promoted` flag set inside
-	// Promote — race-safe vs. reading `rt.Standby` directly while
-	// the watcher goroutine is still finalising.
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	// Watcher polls at 250ms, and Promote includes the end-of-recovery
+	// checkpoint, whose fsyncs alone took ~2s on a loaded nightly host
+	// under -race (AI-20261216-005754-001). The loop exits as soon as the
+	// flag flips, so the bound only matters on failure; 30s matches the
+	// generous poll timeouts PG's TAP tests use. We observe completion via
+	// the atomic `promoted` flag set inside Promote — race-safe vs. reading
+	// `rt.Standby` directly while the watcher goroutine is still
+	// finalising.
+	const promoteWait = 30 * time.Second
+	deadline := time.Now().Add(promoteWait)
 	for time.Now().Before(deadline) {
 		if sc.promoted.Load() {
 			break
@@ -169,7 +174,7 @@ func TestStandbyControllerPromoteSignalTriggersPromote(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !sc.promoted.Load() {
-		t.Fatal("standbyController.promoted still false 1.5s after promote signal file dropped")
+		t.Fatalf("standbyController.promoted still false %v after promote signal file dropped", promoteWait)
 	}
 	// Wait for the watcher goroutine to actually exit so the
 	// finalizePromotion store on rt.Standby happens-before our read.
@@ -277,7 +282,7 @@ func TestStandbyApplyLSNFuncUsesReplayer(t *testing.T) {
 // TestStandbyControllerPromoteWritesTimelineHistory exercises the
 // M0102-0003 promote path: after a successful promote, the data dir
 // must contain `pg_wal/00000002.history` (one entry referencing the
-// previous TLI=1) and `global/timeline_id` must hold the bumped
+// previous TLI=1) and `goopg_timeline_id` must hold the bumped
 // value (2). A heterogeneous PG standby reattaching after this point
 // resolves the timeline boundary by fetching the .history via
 // TIMELINE_HISTORY 2.
@@ -317,7 +322,7 @@ func TestStandbyControllerPromoteWritesTimelineHistory(t *testing.T) {
 		t.Errorf("history file content does not start with TLI=1 line: %q", body)
 	}
 
-	tliBytes, err := os.ReadFile(filepath.Join(dataDir, "global", "timeline_id"))
+	tliBytes, err := os.ReadFile(filepath.Join(dataDir, "goopg_timeline_id"))
 	if err != nil {
 		t.Fatalf("read timeline_id: %v", err)
 	}
@@ -371,7 +376,7 @@ func TestStandbyControllerPromoteSkipsKnownTimelines(t *testing.T) {
 	if !bytes.HasPrefix(body, []byte("1\t")) {
 		t.Errorf("timeline 4 history = %q, want it to fork from timeline 1", body)
 	}
-	tliBytes, err := os.ReadFile(filepath.Join(dataDir, "global", "timeline_id"))
+	tliBytes, err := os.ReadFile(filepath.Join(dataDir, "goopg_timeline_id"))
 	if err != nil {
 		t.Fatal(err)
 	}

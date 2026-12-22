@@ -25,6 +25,29 @@ var builtinSRFColumns = map[string]BuiltinSRFColumns{
 	// pg_logical_slot_{get,peek}_changes: the same with data text.
 	"pg_logical_slot_get_changes":  {Names: []string{"lsn", "xid", "data"}, Types: []string{"pg_lsn", "xid", "text"}},
 	"pg_logical_slot_peek_changes": {Names: []string{"lsn", "xid", "data"}, Types: []string{"pg_lsn", "xid", "text"}},
+	// datetime.c pg_timezone_names: SETOF (name text, abbrev text,
+	// utc_offset interval, is_dst bool). M0095-0004d1.
+	"pg_timezone_names": {
+		Names: []string{"name", "abbrev", "utc_offset", "is_dst"},
+		Types: []string{"text", "text", "interval", "bool"},
+	},
+	// dfmgr.c and extension.c. M0110-0003.
+	"pg_get_loaded_modules": {
+		Names: []string{"module_name", "version", "file_name"},
+		Types: []string{"text", "text", "text"},
+	},
+	"pg_available_extensions": {
+		Names: []string{"name", "default_version", "comment"},
+		Types: []string{"name", "text", "text"},
+	},
+	"pg_available_extension_versions": {
+		Names: []string{"name", "version", "superuser", "trusted", "relocatable", "schema", "requires", "comment"},
+		Types: []string{"name", "text", "bool", "bool", "bool", "name", "name[]", "text"},
+	},
+	"pg_extension_update_paths": {
+		Names: []string{"source", "target", "path"},
+		Types: []string{"text", "text", "text"},
+	},
 	"pg_stat_file": {
 		Names: []string{"size", "access", "modification", "change", "creation", "isdir"},
 		Types: []string{"int8", "timestamptz", "timestamptz", "timestamptz", "timestamptz", "bool"},

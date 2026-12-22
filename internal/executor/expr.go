@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	cryptorand "crypto/rand"
@@ -58,6 +59,8 @@ type ExecError struct {
 	Context       string // optional CONTEXT (WHERE) message for wire protocol. M0097-0022.
 	Pos           int
 	ConditionName string // set for RAISE condition_name; used for exception matching. M0097-0003.
+	InternalQuery string // internalerrquery: the statement the server made itself, and
+	InternalPos   int    // the position of the error in it, 0-based; 0 = unset
 }
 
 func (e *ExecError) Error() string {
@@ -544,7 +547,14 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if row == nil {
 			return Datum{}, nil
 		}
-		return evalMergeWholeRow(row), nil
+		var cols []catalog.Column
+		var vals Row
+		for _, i := range x.Ordinals() {
+			if i < len(row) && !x.Columns[i].Dropped {
+				cols, vals = append(cols, x.Columns[i]), append(vals, row[i])
+			}
+		}
+		return NewStringDatum(rowToCompositeText(ctx, cols, vals)), nil
 	case *optimizer.CTIDExpr:
 		// `ctid` system column: per-row TID injected by seqScanOp
 		// into MaterializedSlot.hasCTID. M0097-0038.
@@ -631,6 +641,16 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		v, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
 			return Datum{}, err
+		}
+		if v.Kind == KindBool {
+			// bool_int4 is an explicit cast only, so evalCast, which assignments
+			// use too, does not know it.
+			if t := strings.ToLower(x.TargetType); t == "int4" || t == "integer" || t == "int" {
+				if v.BoolValue() {
+					return Datum{Kind: KindInt, Int: 1}, nil
+				}
+				return Datum{Kind: KindInt}, nil
+			}
 		}
 		// `CAST(x AS interval <qualifier>)` / `x::interval <qualifier>` with an
 		// interval typmod (a field qualifier and/or SECOND precision): the low
@@ -1130,14 +1150,23 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				}
 			}
 		}
-		// Apply numeric(P,S) typmod: round to S decimal places.
-		// Typmod is encoded as (P<<16)|S by the planner's encodeTypmod.
+		// Apply the numeric(P,S) typmod as numeric()/apply_typmod does:
+		// round to S and raise 22003 when the result needs more than P-S
+		// integer digits or is infinite. Typmod is encoded as (P<<16)|S by
+		// the planner's encodeTypmod. M0149-0001l: this used to round only,
+		// with no precision check.
 		if x.Typmod > 0 {
 			switch strings.ToLower(x.TargetType) {
 			case "numeric", "decimal":
-				scale := int16(x.Typmod & 0xFFFF)
-				if scale >= 0 && scale <= 38 {
-					result = roundNumericToScale(result, scale)
+				prec, scale := int(x.Typmod>>16), int(int16(x.Typmod&0xFFFF))
+				if prec > 0 {
+					r, terr := applyNumericTypmod(result, prec, scale)
+					if terr != nil {
+						return Datum{}, terr
+					}
+					result = r
+				} else if scale >= 0 && scale <= 38 {
+					result = roundNumericToScale(result, int16(scale))
 				}
 			}
 		}
@@ -1165,6 +1194,12 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if lElems, ok := rowCtorElems(x.Left); ok {
 			if rElems, ok := rowCtorElems(x.Right); ok && isRowCompareOp(x.Op) {
 				return evalRowToRowComparison(x.Op, lElems, rElems, slot, ctx)
+			}
+		}
+		// (a, b) OP (SELECT x, y …): PG's ROWCOMPARE_SUBLINK. P0-E16.
+		if sq, ok := x.Right.(*optimizer.SubqueryExpr); ok && sq.RowCompare {
+			if lElems, ok := rowCtorElems(x.Left); ok {
+				return evalRowCompareSublink(x.Op, lElems, sq, slot, ctx)
 			}
 		}
 		// Special case: row-constructor comparison with multi-column scalar subquery.
@@ -1212,6 +1247,10 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// — so if the two disagreed, the fallback would land in the branch it
 		// was diverted to avoid. M0127-PS6.2 sibling audit.
 		if isFloatResultType(x.ResultType) {
+			// The float operators are strict.
+			if left.IsNull() || right.IsNull() {
+				return NullDatum, nil
+			}
 			var lf, rf float64
 			if left.Kind == KindNumeric {
 				lf, _ = strconv.ParseFloat(left.Format(), 64)
@@ -1471,6 +1510,17 @@ func evalUnary(op parser.OpCode, d Datum, pos int) (Datum, error) {
 		case KindInterval:
 			// Unary interval negation (interval_um). (unimplemented_feat #5(d-iv))
 			return negateInterval(d, pos)
+		case KindString:
+			// numeric_uminus of NaN / ±Infinity (P0-E9).
+			switch numericSpecialOf(d) {
+			case numNaN:
+				return d, nil
+			case numPInf:
+				return NewStringDatum("-Infinity"), nil
+			case numNInf:
+				return NewStringDatum("Infinity"), nil
+			}
+			return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: "operator unary - requires integer or numeric"}
 		default:
 			return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: "operator unary - requires integer or numeric"}
 		}
@@ -1819,6 +1869,10 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 		// scale-aligning helpers.  Also try to parse string
 		// operands as numeric (columns loaded via INSERT may be
 		// stored as strings before the type system enforces types).
+		// NaN and ±Infinity first: parseNumeric cannot read them (P0-E9).
+		if res, ok, err := numericSpecialArith(op, left, right); ok {
+			return res, err
+		}
 		if left.Kind == KindString {
 			if m, s, err := parseNumeric(left.StringValue()); err == nil {
 				left = newNumeric(m, int(s))
@@ -1848,6 +1902,9 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 	case parser.OpMul, parser.OpDiv, parser.OpMod:
 		// String operands can be parsed as numeric (same as in OpAdd/OpSub above).
 		// Handles cases like random()*0 where random() returns a string-formatted float. M0097-0042.
+		if res, ok, err := numericSpecialArith(op, left, right); ok {
+			return res, err
+		}
 		if left.Kind == KindString {
 			if m, s, err := parseNumeric(left.StringValue()); err == nil {
 				left = newNumeric(m, int(s))
@@ -1982,9 +2039,13 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 			return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: fmt.Sprintf("operator %s requires string operands (got left.Kind=%d right.Kind=%d)", op, left.Kind, right.Kind)}
 		}
 		var matched bool
-		if op == parser.OpILike || op == parser.OpNotILike {
+		switch {
+		case left.Kind == KindBytes:
+			// bytea LIKE matches bytes, not characters (bytealike).
+			matched = matchSQLLikeBytes(ls, rs)
+		case op == parser.OpILike || op == parser.OpNotILike:
 			matched = matchSQLLike(strings.ToLower(ls), strings.ToLower(rs))
-		} else {
+		default:
 			matched = matchSQLLike(ls, rs)
 		}
 		if op == parser.OpNotLike || op == parser.OpNotILike {
@@ -3547,11 +3608,31 @@ func matchSQLLike(s, pat string) bool {
 	if m, ok := matchLikeSegments(s, pat); ok {
 		return m
 	}
-	return matchSQLLikeWalk(s, pat)
+	return matchSQLLikeWalk(s, pat, false)
 }
 
-// matchSQLLikeWalk is the general backtracking LIKE walk.
-func matchSQLLikeWalk(s, pat string) bool {
+// matchSQLLikeBytes is bytealike / byteanlike: '_' is one byte
+// (SB_MatchText), whatever the bytes are. P0-E13.
+func matchSQLLikeBytes(s, pat string) bool {
+	if m, ok := matchLikeSegments(s, pat); ok {
+		return m
+	}
+	return matchSQLLikeWalk(s, pat, true)
+}
+
+// likeCharLen is pg_mblen for UTF-8 at s[i]: the length of the character
+// starting there, 1 for an invalid byte. In byte mode (bytea) it is 1.
+func likeCharLen(s string, i int, bytes bool) int {
+	if bytes || s[i] < utf8.RuneSelf {
+		return 1
+	}
+	_, n := utf8.DecodeRuneInString(s[i:])
+	return n
+}
+
+// matchSQLLikeWalk is the general backtracking LIKE walk (MatchText): '_' and
+// the '%' retry advance by a character, or by a byte when bytes is set.
+func matchSQLLikeWalk(s, pat string, bytes bool) bool {
 	si, pi := 0, 0
 	starS, starP := -1, -1
 	for si < len(s) {
@@ -3571,8 +3652,10 @@ func matchSQLLikeWalk(s, pat string) bool {
 				pi++
 				continue
 			case '_':
+				// One character, not one byte: MatchText advances the text
+				// by NextChar (pg_mblen) under UTF-8. P0-E13.
 				pi++
-				si++
+				si += likeCharLen(s, si, bytes)
 				continue
 			default:
 				if c == s[si] {
@@ -3583,8 +3666,10 @@ func matchSQLLikeWalk(s, pat string) bool {
 			}
 		}
 		if starP >= 0 {
+			// The '%' retry moves on by a whole character too, so a later
+			// '_' starts on a character boundary (MatchText's NextChar).
 			pi = starP + 1
-			starS++
+			starS += likeCharLen(s, starS, bytes)
 			si = starS
 			continue
 		}
@@ -3806,29 +3891,92 @@ func evalDateAdd(x *optimizer.FuncCall, subtract bool, slot SlotView, ctx *Conte
 	zone := timeZoneFromCtx(ctx)
 	if len(x.Args) > 2 {
 		var err error
-		if zone, err = lookupTimeZoneName(args[2].StringValue()); err != nil {
+		if zone, err = lookupTimeZoneName(ctx, args[2].StringValue()); err != nil {
 			return Datum{}, err
 		}
 	}
 	return addTimeIntervalInZone(args[0], args[1], subtract, x.Pos(), zone)
 }
 
-// lookupTimeZoneName is lookup_timezone: an abbreviation, which becomes a POSIX
-// fixed-offset zone, or a time zone name or POSIX specification.
-func lookupTimeZoneName(name string) (string, error) {
-	if offset, ok := tzAbbrevOffsets[strings.ToUpper(name)]; ok {
-		west := -offset
-		sign := "+"
-		if west < 0 {
-			sign, west = "-", -west
+// numericSpecialDatum is the Datum of a numeric NaN or ±Infinity: the string
+// with numeric_out's spelling, which applyAgg, comparison and output already
+// recognise. ok is false for any other text. The numeric cast and the heap
+// decode share it, so a stored special reads back as the value that was
+// written (P0-E9).
+func numericSpecialDatum(s string) (Datum, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "nan":
+		return NewStringDatum("NaN"), true
+	case "inf", "infinity", "+inf", "+infinity":
+		return NewStringDatum("Infinity"), true
+	case "-inf", "-infinity":
+		return NewStringDatum("-Infinity"), true
+	}
+	return Datum{}, false
+}
+
+// lookupTimeZoneName is lookup_timezone (DecodeTimezoneNameToTz): an
+// abbreviation from the session's timezone_abbreviations set — a fixed one
+// becomes a POSIX fixed-offset zone, a dynamic one the zone it stands for — or
+// else a time zone name or POSIX specification.
+func lookupTimeZoneName(ctx *Context, name string) (string, error) {
+	zone, _, err := decodeTimezoneName(ctx, name)
+	return zone, err
+}
+
+// decodeTimezoneName is DecodeTimezoneName. It returns lookupTimeZoneName's
+// zone and, for a dynamic abbreviation, the abbreviation, whose own meaning at
+// the time in question the callers use (DetermineTimeZoneAbbrevOffset).
+func decodeTimezoneName(ctx *Context, name string) (zone, dynAbbrev string, err error) {
+	if offset, dynZone, ok := datetime.ZoneAbbrev(abbrevSetFromCtx(ctx), name); ok {
+		if dynZone == "" {
+			return fixedOffsetZone(offset), "", nil
 		}
-		return fmt.Sprintf("<%s>%s%d:%02d:%02d", "tz", sign, west/3600, west%3600/60, west%60), nil
+		if canonical, ok := misc.CanonicalZoneName(dynZone); ok {
+			return canonical, name, nil
+		}
 	}
 	canonical, ok := misc.CanonicalZoneName(name)
 	if !ok {
-		return "", &ExecError{Code: "22023", Message: fmt.Sprintf("time zone %q not recognized", name)}
+		return "", "", &ExecError{Code: "22023", Message: fmt.Sprintf("time zone %q not recognized", name)}
 	}
-	return canonical, nil
+	return canonical, "", nil
+}
+
+// zoneWallClock is the wall clock of instant in zone, as timestamptz_zone
+// computes it: a dynamic abbreviation uses its meaning at that instant
+// (DetermineTimeZoneAbbrevOffsetTS).
+func zoneWallClock(instant time.Time, zone, dynAbbrev string) time.Time {
+	if dynAbbrev != "" {
+		if east, ok := datetime.AbbrevOffsetAt(dynAbbrev, misc.ZoneLocation(zone), instant.Unix()); ok {
+			return instant.UTC().Add(time.Duration(east) * time.Second)
+		}
+	}
+	return misc.TimestampTZToTimestamp(instant, zone)
+}
+
+// zoneInstant is the instant a wall clock in zone stands for, as timestamp_zone
+// and parse_sane_timezone compute it: a dynamic abbreviation uses its meaning at
+// the instant the zone itself gives (DetermineTimeZoneAbbrevOffset).
+func zoneInstant(wall time.Time, zone, dynAbbrev string) time.Time {
+	probe := misc.TimestampToTimestampTZ(wall, zone)
+	if dynAbbrev != "" {
+		if east, ok := datetime.AbbrevOffsetAt(dynAbbrev, misc.ZoneLocation(zone), probe.Unix()); ok {
+			return wall.UTC().Add(-time.Duration(east) * time.Second)
+		}
+	}
+	return probe
+}
+
+// fixedOffsetZone is pg_tzset_offset: a POSIX zone with a fixed offset, given in
+// seconds east of UTC.
+func fixedOffsetZone(east int) string {
+	west := -east
+	sign := "+"
+	if west < 0 {
+		sign, west = "-", -west
+	}
+	return fmt.Sprintf("<%s>%s%d:%02d:%02d", "tz", sign, west/3600, west%3600/60, west%60)
 }
 
 // dateOutOfRangeForTimestamp is date2timestamp's error for a date no timestamp
@@ -4431,6 +4579,9 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 	switch strings.ToLower(elemType) {
+	case "text", "varchar", "character varying", "bpchar", "name":
+		// '02001' is not the integer the fallback would make of it.
+		return NewStringDatum(elem), true
 	case "interval":
 		// Same tokenizer as interval_in and the storage-encode arm, so the
 		// element re-renders through formatInterval exactly as the array codec
@@ -4462,7 +4613,10 @@ func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 func tryParseStringAs(target DatumKind, s string) Datum {
 	switch target {
 	case KindInt:
-		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		// int8in's syntax (pg_strtoint64): surrounding spaces, a sign, leading
+		// zeros, '_' separators and 0x/0o/0b prefixes, as the literal's
+		// coercion to the integer side would accept. P0-E10.
+		if n, err := parseIntegerInput(s, "bigint", 64); err == nil {
 			return Datum{Kind: KindInt, Int: n}
 		}
 	case KindNumeric:
@@ -4702,6 +4856,13 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 	// handles these implicitly; goopg v0 mirrors that behaviour
 	// for the common pairs that appear in TPC-H.
 	a, b = promoteCrossKind(a, b)
+
+	// A numeric NaN or ±Infinity (a string Datum) against a number orders as
+	// cmp_numerics does: -Infinity < every finite value < Infinity < NaN. The
+	// text fallback below put -Infinity above -3. P0-E9.
+	if c, ok := compareNumericSpecial(a, b); ok {
+		return c, nil
+	}
 
 	// NUMERIC ↔ INT: promote int to numeric so the comparison is
 	// scale-aware. NUMERIC ↔ NUMERIC: align scales then compare
@@ -6719,6 +6880,10 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewDateInfinity(d.IsTimestampPosInf()), nil
 			}
 			t := d.TimeValue().UTC()
+			if d.IsTimestampTZ() {
+				// timestamptz_date: the day in the session zone. M0149-0001h1a75.
+				t = misc.TimestampTZToTimestamp(d.TimeValue(), timeZoneFromCtx(ctx))
+			}
 			return NewDateDatum(time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)), nil
 		}
 		return d, nil
@@ -6860,8 +7025,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		if d.Kind == KindString {
 			months, days, micros, ok := parseIntervalCastString(d.StringValue())
 			if !ok {
-				return Datum{}, &ExecError{Code: "22007", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type interval: %q", d.StringValue())}
+				return Datum{}, intervalInputExecError(d.StringValue(), "second", pos)
 			}
 			return NewIntervalDatumFull(months, days, micros), nil
 		}
@@ -6906,16 +7070,8 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		case KindString:
 			s := strings.TrimSpace(d.StringValue())
 			// NaN and Infinity (including abbreviated forms) are valid numeric special values.
-			// Normalize to canonical capitalization so applyAgg's switch can match them.
-			if strings.EqualFold(s, "nan") {
-				return NewStringDatum("NaN"), nil
-			}
-			if strings.EqualFold(s, "inf") || strings.EqualFold(s, "infinity") ||
-				strings.EqualFold(s, "+inf") || strings.EqualFold(s, "+infinity") {
-				return NewStringDatum("Infinity"), nil
-			}
-			if strings.EqualFold(s, "-inf") || strings.EqualFold(s, "-infinity") {
-				return NewStringDatum("-Infinity"), nil
+			if special, ok := numericSpecialDatum(s); ok {
+				return special, nil
 			}
 			mantissa, scale, err := parseNumeric(s)
 			if err != nil {
@@ -7436,9 +7592,21 @@ func relationFileNodeForOID(cat *catalog.InMemory, oid uint32) (storage.RelFileN
 // relkind is the one pg_class shows, so the functions agree with
 // pg_class.relfilenode. A temporary relation is no exception: PG reports its
 // filenode too.
-func relationStorageForOID(cat *catalog.InMemory, oid uint32) (storage.RelFileNode, bool) {
+//
+// dbOid is the session's database; without it, or when the relation is not
+// registered there, the default database is searched.
+func relationStorageForOID(cat *catalog.InMemory, oid uint32, dbOid ...uint32) (storage.RelFileNode, bool) {
 	if oid == 0 { // InvalidOid has no pg_class row
 		return storage.RelFileNode{}, false
+	}
+	if len(dbOid) > 0 && oid >= catalog.FirstUserOID {
+		db := catalog.NamespaceDBOid(dbOid[0])
+		if tbl, ok := cat.LookupTableByOID(oid, db); ok {
+			return cat.RelFileNode(tbl), catalog.RelkindHasStorage(catalog.TableRelkind(tbl))
+		}
+		if idx, ok := cat.LookupIndexByOID(oid, db); ok {
+			return cat.IndexRelFileNode(idx), catalog.RelkindHasStorage(cat.IndexRelkind(idx))
+		}
 	}
 	// A system relation's seeded pg_class row is the authority on its
 	// storage: goopg's catalog models system views and shared catalogs as
@@ -7492,7 +7660,7 @@ func evalPgRelationFilenode(x *optimizer.FuncCall, slot SlotView, ctx *Context) 
 	if !ok {
 		return NullDatum, nil
 	}
-	rel, ok := relationStorageForOID(cat, oid)
+	rel, ok := relationStorageForOID(cat, oid, ctx.CurrentDatabaseOid)
 	if !ok {
 		if rel, ok = seedRelationStorage(ctx, oid); !ok {
 			return NullDatum, nil
@@ -7521,7 +7689,7 @@ func evalPgRelationFilepath(x *optimizer.FuncCall, slot SlotView, ctx *Context) 
 	if !ok {
 		return NullDatum, nil
 	}
-	rel, ok := relationStorageForOID(cat, oid)
+	rel, ok := relationStorageForOID(cat, oid, ctx.CurrentDatabaseOid)
 	if !ok {
 		if rel, ok = seedRelationStorage(ctx, oid); !ok {
 			return NullDatum, nil
@@ -8598,37 +8766,87 @@ func evalDateTrunc(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 	}
 	fieldArg, err := evalExprSlot(x.Args[0], slot, ctx)
 	if err != nil || fieldArg.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	src, err := evalExprSlot(x.Args[1], slot, ctx)
 	if err != nil || src.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
+	}
+	// timestamptz_trunc / timestamptz_trunc_zone (timestamp.c) work on the wall
+	// clock in the session zone or the zone given; a date or an untyped literal
+	// resolves to timestamptz. Only a plain timestamp is truncated as stored.
+	// M0149-0001h1a75.
+	if src.Kind == KindString {
+		if src, err = evalCast(src, "timestamptz", x.Pos(), ctx); err != nil {
+			return Datum{}, err
+		}
 	}
 	if src.Kind != KindTime {
-		if src.Kind == KindString {
-			if parsed, perr := parseCopyTimestamp(src.StringValue()); perr == nil {
-				src = NewTimeDatum(parsed)
-			}
-		}
-		if src.Kind != KindTime {
-			return NullDatum, nil
-		}
+		return NullDatum, nil
 	}
 	if src.IsDate() && isFarDateCarrier(src.Int) {
 		return Datum{}, dateOutOfRangeForTimestamp()
 	}
-	t := src.TimeValue().UTC()
-	switch strings.ToLower(strings.TrimSpace(fieldArg.StringValue())) {
+	withZone := src.IsTimestampTZ() || src.IsDate() || len(x.Args) > 2
+	typeName := "timestamp without time zone"
+	if withZone {
+		typeName = "timestamp with time zone"
+	}
+	// timestamptz_trunc_zone looks the zone up before the unit.
+	zone := timeZoneFromCtx(ctx)
+	if len(x.Args) > 2 {
+		zoneArg, zerr := evalExprSlot(x.Args[2], slot, ctx)
+		if zerr != nil {
+			return Datum{}, zerr
+		}
+		if zoneArg.IsNull() {
+			return NullDatum, nil
+		}
+		if zone, err = lookupTimeZoneName(ctx, zoneArg.StringValue()); err != nil {
+			return Datum{}, err
+		}
+	}
+	unit, err := decodeTruncUnit(fieldArg.StringValue(), typeName)
+	if err != nil {
+		return Datum{}, err
+	}
+	if src.IsTimestampNotFinite() {
+		return newTimestampDatumFromPGMicros(src.Int, withZone), nil
+	}
+	if !withZone {
+		t, _ := truncTimestampWall(unit, src.TimeValue().UTC())
+		return NewTimeDatum(t), nil
+	}
+	instant := src.TimeValue()
+	if src.IsDate() {
+		instant = misc.TimestampToTimestampTZ(instant, timeZoneFromCtx(ctx))
+	}
+	wall := misc.TimestampTZToTimestamp(instant, zone)
+	t, redotz := truncTimestampWall(unit, wall)
+	if redotz {
+		// A day or larger unit takes the zone's offset at the new wall clock.
+		return zonedTimestampResult(timeToCarrier(misc.TimestampToTimestampTZ(t, zone)), true)
+	}
+	// A smaller unit keeps the offset the value had.
+	return zonedTimestampResult(timeToCarrier(t.Add(instant.Sub(wall))), true)
+}
+
+// truncTimestampWall truncates a wall clock to unit, as timestamp_trunc's field
+// switch does. redotz reports a unit of a day or more, after which
+// timestamptz_trunc looks the zone offset up again.
+func truncTimestampWall(unit string, t time.Time) (time.Time, bool) {
+	redotz := true
+	switch unit {
 	case "microseconds":
-		t = t.Truncate(time.Microsecond)
+		t, redotz = t.Truncate(time.Microsecond), false
 	case "milliseconds":
-		t = t.Truncate(time.Millisecond)
+		t, redotz = t.Truncate(time.Millisecond), false
 	case "second":
-		t = t.Truncate(time.Second)
+		t, redotz = t.Truncate(time.Second), false
 	case "minute":
-		t = t.Truncate(time.Minute)
+		t, redotz = t.Truncate(time.Minute), false
 	case "hour":
-		t = t.Truncate(time.Hour)
+		t, redotz = t.Truncate(time.Hour), false
 	case "day":
 		t = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
 	case "week":
@@ -8672,7 +8890,7 @@ func evalDateTrunc(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 		}
 		t = time.Date(y, 1, 1, 0, 0, 0, 0, t.Location())
 	}
-	return NewTimeDatum(t), nil
+	return t, redotz
 }
 
 // evalAge implements age(ts) and age(ts2, ts1) → interval. M0097-0004.
@@ -8682,18 +8900,18 @@ func evalAge(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) 
 	case 1:
 		d, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || d.IsNull() || d.Kind != KindTime {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		ts1 = d.TimeValue().UTC()
 		ts2 = ctx.Now.UTC()
 	case 2:
 		d2, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || d2.IsNull() || d2.Kind != KindTime {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		d1, err := evalExprSlot(x.Args[1], slot, ctx)
 		if err != nil || d1.IsNull() || d1.Kind != KindTime {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		ts2 = d2.TimeValue().UTC()
 		ts1 = d1.TimeValue().UTC()
@@ -9262,15 +9480,15 @@ func evalMakeDate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	}
 	yArg, err := evalExprSlot(x.Args[0], slot, ctx)
 	if err != nil || yArg.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	mArg, err := evalExprSlot(x.Args[1], slot, ctx)
 	if err != nil || mArg.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	dArg, err := evalExprSlot(x.Args[2], slot, ctx)
 	if err != nil || dArg.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	t := time.Date(int(yArg.Int), time.Month(mArg.Int), int(dArg.Int), 0, 0, 0, 0, time.UTC)
 	return NewTimeDatum(t), nil
@@ -9282,17 +9500,82 @@ func evalMakeTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 	if len(x.Args) < 6 {
 		return NullDatum, nil
 	}
-	args := make([]int64, 6)
-	for i := 0; i < 6; i++ {
+	args := make([]Datum, len(x.Args))
+	for i := range x.Args {
 		d, err := evalExprSlot(x.Args[i], slot, ctx)
-		if err != nil || d.IsNull() {
+		if err != nil {
+			return Datum{}, err
+		}
+		if d.IsNull() {
 			return NullDatum, nil
 		}
-		args[i] = d.Int
+		args[i] = d
 	}
-	t := time.Date(int(args[0]), time.Month(args[1]), int(args[2]),
-		int(args[3]), int(args[4]), int(args[5]), 0, time.UTC)
-	return NewTimeDatum(t), nil
+	sec, _ := datumToFloat64(args[5])
+	wall, err := makeTimestampWall(int(args[0].Int), int(args[1].Int), int(args[2].Int),
+		int(args[3].Int), int(args[4].Int), sec)
+	if err != nil {
+		return Datum{}, err
+	}
+	if !strings.EqualFold(x.Name, "make_timestamptz") {
+		return NewTimeDatum(wall), nil
+	}
+	// make_timestamptz reads the fields as a wall clock in the session zone, or
+	// in the zone given (make_timestamptz_at_timezone, parse_sane_timezone).
+	zone := timeZoneFromCtx(ctx)
+	if len(args) > 6 {
+		name := args[6].StringValue()
+		if name != "" && name[0] >= '0' && name[0] <= '9' {
+			return Datum{}, &ExecError{Code: "22023",
+				Message: fmt.Sprintf("invalid input syntax for type numeric time zone: %q", name),
+				Hint:    `Numeric time zones must have "-" or "+" as first character.`}
+		}
+		west, derr := datetime.DecodeTimezone(name)
+		switch {
+		case derr == nil:
+			return zonedTimestampResult(timeToCarrier(wall)+int64(west)*timeCarrierUnitsPerSecond, true)
+		case errors.Is(derr, datetime.ErrTZDispOverflow):
+			return Datum{}, &ExecError{Code: "22023",
+				Message: fmt.Sprintf("numeric time zone %q out of range", name)}
+		case !errors.Is(derr, datetime.ErrBadFormat):
+			return Datum{}, &ExecError{Code: "22023",
+				Message: fmt.Sprintf("time zone %q not recognized", name)}
+		}
+		var dynAbbrev string
+		if zone, dynAbbrev, err = decodeTimezoneName(ctx, name); err != nil {
+			return Datum{}, err
+		}
+		return zonedTimestampResult(timeToCarrier(zoneInstant(wall, zone, dynAbbrev)), true)
+	}
+	return zonedTimestampResult(timeToCarrier(misc.TimestampToTimestampTZ(wall, zone)), true)
+}
+
+// makeTimestampWall is make_timestamp_internal (timestamp.c): the fields checked
+// as ValidateDate and float_time_overflows do, as a UTC-tagged wall clock. A
+// negative year is BC.
+func makeTimestampWall(year, month, day, hour, min int, sec float64) (time.Time, error) {
+	astro := year
+	if year < 0 {
+		astro = year + 1
+	}
+	if year == 0 || month < 1 || month > 12 || day < 1 ||
+		day > time.Date(astro, time.Month(month)+1, 0, 0, 0, 0, 0, time.UTC).Day() {
+		return time.Time{}, &ExecError{Code: "22008",
+			Message: fmt.Sprintf("date field value out of range: %d-%02d-%02d", year, month, day)}
+	}
+	if hour < 0 || hour > 24 || min < 0 || min >= 60 || sec < 0 || sec > 60 ||
+		(hour == 24 && (min > 0 || sec > 0)) {
+		return time.Time{}, &ExecError{Code: "22008",
+			Message: fmt.Sprintf("time field value out of range: %d:%02d:%s", hour, min, pgFormatG02(sec))}
+	}
+	micros := int64(math.RoundToEven(sec * 1e6))
+	return time.Date(astro, time.Month(month), day, hour, min, 0, 0, time.UTC).
+		Add(time.Duration(micros) * time.Microsecond), nil
+}
+
+// pgFormatG02 is C's "%02g".
+func pgFormatG02(v float64) string {
+	return fmt.Sprintf("%02s", strconv.FormatFloat(v, 'g', 6, 64))
 }
 
 // evalMakeTime implements make_time(h, min, sec) → time. M0097-0004.
@@ -9302,15 +9585,15 @@ func evalMakeTime(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	}
 	h, err := evalExprSlot(x.Args[0], slot, ctx)
 	if err != nil || h.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	m, err := evalExprSlot(x.Args[1], slot, ctx)
 	if err != nil || m.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	s, err := evalExprSlot(x.Args[2], slot, ctx)
 	if err != nil || s.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	t := time.Date(1970, 1, 1, int(h.Int), int(m.Int), int(s.Int), 0, time.UTC)
 	return NewTimeDatum(t), nil
@@ -9718,7 +10001,7 @@ func evalIsFinite(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	}
 	d, err := evalExprSlot(x.Args[0], slot, ctx)
 	if err != nil || d.IsNull() {
-		return NullDatum, nil
+		return NullDatum, err
 	}
 	if d.IsTimestampNotFinite() || d.IsIntervalNotFinite() {
 		return NewBoolDatum(false), nil
@@ -9747,13 +10030,22 @@ func evalJustify(name string, x *optimizer.FuncCall, slot SlotView, ctx *Context
 	if err != nil || d.IsNull() || d.Kind != KindInterval {
 		return d, err
 	}
+	// "do nothing for infinite intervals" (interval_justify_*).
+	if d.IsIntervalNotFinite() {
+		return d, nil
+	}
 	months, days, micros := d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue()
 	switch name {
 	case "justify_hours":
 		months, days, micros, err = justifyIntervalHours(months, days, micros)
 	case "justify_days":
 		// justify_days leaves the time field untouched; only rebalance
-		// whole 30-day chunks of days into months.
+		// whole 30-day chunks of days into months. The month addition is
+		// pg_add_s32_overflow-checked in interval_justify_days
+		// (M0149-0001h1a79a).
+		if t := int64(months) + int64(days/30); t > math.MaxInt32 || t < math.MinInt32 {
+			return Datum{}, errIntervalRange
+		}
 		months, days = justifyIntervalDays(months, days)
 	default: // justify_interval
 		months, days, micros, err = justifyIntervalFull(months, days, micros)
@@ -9967,6 +10259,16 @@ func parseIntervalCastString(s string) (months, days int32, micros int64, ok boo
 	return parser.ParseIntervalBody(s)
 }
 
+// intervalInputExecError is interval_in's error for a body the decoder
+// rejected: 22007 invalid input syntax, 22015 "interval field value out of
+// range" (DTERR_FIELD_OVERFLOW) or 22008 "interval out of range"
+// (itmin2interval). M0149-0001h1a79a.
+func intervalInputExecError(body, defaultUnit string, pos int) *ExecError {
+	_, _, _, st := parser.ParseIntervalBodyStatus(body, defaultUnit)
+	code, msg := parser.IntervalInputError(st, body)
+	return &ExecError{Code: code, Pos: pos, Message: msg}
+}
+
 // evalIntervalLit parses the integer body of an `interval 'N' unit`
 // literal. The parser already normalised plurals so Unit is one
 // of day / month / year.
@@ -10002,6 +10304,9 @@ func evalIntervalLit(x *optimizer.IntervalLit) (Datum, error) {
 	if val, fval, magOK := parser.ParseIntervalMagnitude(x.Value); magOK {
 		var ok bool
 		months, days, micros, ok = parser.IntervalUnitToParts(val, fval, x.Unit)
+		if !ok && parser.IntervalUnitKnown(x.Unit) {
+			return Datum{}, intervalInputExecError(x.Value, x.Unit, x.Pos()) // overflow
+		}
 		if !ok {
 			return Datum{}, &ExecError{Code: "0A000", Pos: x.Pos(), Message: fmt.Sprintf("interval unit %q is not supported in v0", x.Unit)}
 		}
@@ -10014,9 +10319,12 @@ func evalIntervalLit(x *optimizer.IntervalLit) (Datum, error) {
 		// field (datetime.c). AdjustIntervalForTypmod's range truncation is then
 		// applied below exactly as for the bare-magnitude case.
 		// unimplemented_feat #5(d-iv) complex-body-under-range.
-		var ok bool
-		months, days, micros, ok = parser.ParseIntervalBodyWithDefault(x.Value, x.Unit)
-		if !ok {
+		var st parser.IntervalStatus
+		months, days, micros, st = parser.ParseIntervalBodyStatus(x.Value, x.Unit)
+		if st == parser.IntervalFieldOverflow || st == parser.IntervalOutOfRange {
+			return Datum{}, intervalInputExecError(x.Value, x.Unit, x.Pos())
+		}
+		if st != parser.IntervalOK {
 			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid interval count %q", x.Value)}
 		}
 	} else {
@@ -10077,14 +10385,12 @@ func applyIntervalCastTypmod(v Datum, typmod int64, pos int) (Datum, error) {
 			var ok bool
 			months, days, micros, ok = parser.IntervalUnitToParts(val, fval, unit)
 			if !ok {
-				return Datum{}, &ExecError{Code: "22007", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type interval: %q", s)}
+				return Datum{}, intervalInputExecError(s, unit, pos)
 			}
 		} else if mo, d, mu, ok := parser.ParseIntervalBodyWithDefault(s, unit); ok {
 			months, days, micros = mo, d, mu
 		} else {
-			return Datum{}, &ExecError{Code: "22007", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type interval: %q", s)}
+			return Datum{}, intervalInputExecError(s, unit, pos)
 		}
 	default:
 		return Datum{}, &ExecError{Code: "22P02", Pos: pos, Message: "cannot cast to interval"}
@@ -10346,7 +10652,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, error) {
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(err)
 		}
 	}
 	// Evaluate each element of the left-side row constructor.
@@ -10459,7 +10765,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 func evalRowFuncCallVsSubqueryExpr(op parser.OpCode, rowArgs []optimizer.Expr, sqOp *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (Datum, error) {
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(err)
 		}
 	}
 	// Evaluate left-side elements.
@@ -10750,7 +11056,7 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 		// costs ~5 ns vs microseconds-to-seconds of SubPlan work.
 		if ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(err)
 			}
 		}
 		// Consult the subquery cache so correlated IN
@@ -10919,7 +11225,7 @@ func evalExistsExpr(x *optimizer.ExistsExpr, row Row, ctx *Context) (Datum, erro
 	// Check for query cancellation before each EXISTS/NOT EXISTS evaluation.
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(err)
 		}
 	}
 	if len(x.ParParam) > 0 {
@@ -11023,7 +11329,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, row Row, ctx *Context) (Datum, erro
 	// Check for query cancellation before each scalar SubPlan evaluation.
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(err)
 		}
 	}
 	lowered := len(x.ParParam) > 0
@@ -11397,7 +11703,7 @@ func subqueryReadOne(op Operator, x *optimizer.SubqueryExpr) (Datum, error) {
 func evalArraySubquery(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context) (Datum, error) {
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(err)
 		}
 	}
 	// An uncorrelated ARRAY sublink is PG's initplan (subselect.c
@@ -11630,10 +11936,6 @@ func compareEq(a, b Datum) (Datum, error) {
 		return NewBoolDatum(a.StringValue() == b.StringValue()), nil
 	case a.Kind == KindTime && b.Kind == KindTime:
 		return NewBoolDatum(a.TimeValue().Equal(b.TimeValue())), nil
-	case a.Kind == KindInt && bIsString:
-		return NewBoolDatum(fmt.Sprintf("%d", a.Int) == b.StringValue()), nil
-	case aIsString && b.Kind == KindInt:
-		return NewBoolDatum(a.StringValue() == fmt.Sprintf("%d", b.Int)), nil
 	// KindEnum vs string: compare by label (used in = ANY with array literals).
 	// M0097-enum-any.
 	case a.Kind == KindEnum && bIsString:
@@ -11785,8 +12087,8 @@ func comparisonOperandsAsBpchar(op parser.OpCode, left, right Datum, lbp, rbp in
 // typed literal lands on CastExpr or TypedStringLit instead and is handled
 // by the declared-type arm.
 func isBareStringLit(e optimizer.Expr) bool {
-	_, ok := e.(*optimizer.StringConst)
-	return ok
+	sc, ok := e.(*optimizer.StringConst)
+	return ok && sc.IsUntyped()
 }
 
 // bpcharCatalogType reports whether a catalog.Type names the bpchar
@@ -11953,6 +12255,11 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 // no-arg time functions pgbench needs; HammerDB TPC-H also uses
 // to_timestamp(text, fmt) to load TIMESTAMP columns.
 func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	if x.Op != nil {
+		if d, done, err := evalOperatorCall(x, slot, ctx); done || err != nil {
+			return d, err
+		}
+	}
 	if fn, typ, ok := strings.Cut(x.Name, optimizer.RangeOpTypeSep); ok {
 		return evalRangeOperator(fn, typ, x, slot, ctx)
 	}
@@ -11961,6 +12268,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	// versions of the same built-in functions.
 	if after, ok := strings.CutPrefix(name, "pg_catalog."); ok {
 		name = after
+	}
+	if strings.HasPrefix(name, "pg_") || strings.HasPrefix(name, "lo_") {
+		if err := checkBuiltinExecute(ctx, name, len(x.Args)); err != nil {
+			return Datum{}, err
+		}
 	}
 	// Strip a *user* schema qualifier for the amcheck scalar builtins. Unlike
 	// most builtins, pg_amcheck qualifies bt_index_check / bt_index_parent_check
@@ -12002,6 +12314,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return evalHasTypePrivilege(args, ctx, x.Pos())
 		case "has_largeobject_privilege":
 			return evalHasLargeObjectPrivilege(args, ctx, x.Pos())
+		case "has_foreign_data_wrapper_privilege", "has_server_privilege":
+			return evalHasForeignPrivilege(name, args, ctx, x.Pos())
 		case "lo_create", "lo_creat":
 			return evalLoCreate(name, args, ctx)
 		case "lo_unlink":
@@ -12091,7 +12405,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		d := NewTimeTZDatum(clock, offset)
 		if len(x.Args) > 0 {
 			prec, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && prec.Kind == KindInt {
+			if err != nil {
+				return NullDatum, err
+			}
+			if prec.Kind == KindInt {
 				d = roundTimeDatumToPrecision(d, prec.Int)
 			}
 		}
@@ -12108,14 +12425,22 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			nameArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || nameArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			missingOK := false
 			if len(x.Args) >= 2 {
 				missingArg, err := evalExprSlot(x.Args[1], slot, ctx)
-				if err == nil && !missingArg.IsNull() {
+				if err != nil {
+					return NullDatum, err
+				}
+				if !missingArg.IsNull() {
 					missingOK = missingArg.BoolValue()
 				}
+			}
+			// Transaction-bound GUCs read the live transaction state, as
+			// SHOW does. M0095-0004i12.
+			if v, live := liveXactSetting(ctx, nameArg.StringValue()); live {
+				return NewStringDatum(v), nil
 			}
 			if ctx != nil {
 				getSetting := ctx.GetSettingDisplay
@@ -12153,59 +12478,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "date_trunc":
 		return evalDateTrunc(x, slot, ctx)
 	case "timezone":
-		// Implements AT LOCAL (1-arg) and AT TIME ZONE (2-arg). M0097-0004.
-		// One-arg:  timezone(timetz)       → convert to session local time (UTC for goopg).
-		// Two-arg:  timezone(zone, timetz) → convert timetz to the given timezone.
-		if len(x.Args) == 0 {
-			return NullDatum, nil
-		}
-		var src Datum
-		var zoneStr string
-		if len(x.Args) == 1 {
-			// AT LOCAL: session timezone is UTC.
-			zoneStr = "UTC"
-			var err error
-			src, err = evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return Datum{}, err
-			}
-		} else {
-			// AT TIME ZONE: zone is first arg, value is second arg.
-			zoneArg, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return Datum{}, err
-			}
-			if zoneArg.IsNull() {
-				return NullDatum, nil
-			}
-			zoneStr = zoneArg.StringValue()
-			src, err = evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return Datum{}, err
-			}
-		}
-		if src.IsNull() {
-			return NullDatum, nil
-		}
-		if src.Kind != KindTime {
-			// Unsupported input type: pass through.
-			return src, nil
-		}
-		newOffsetSecs, err := parseTimezoneOffsetString(zoneStr)
-		if err != nil {
-			return Datum{}, &ExecError{Code: "22023", Pos: x.Pos(),
-				Message: fmt.Sprintf("time zone %q not recognized", zoneStr)}
-		}
-		oldOffsetSecs := src.TimeTZOffsetSecs()
-		// The stored clock is LOCAL time: go through UTC to the new offset and
-		// wrap into [0, 24h).
-		micros := pgTimeMicros(src.TimeValue()) + int64(newOffsetSecs-oldOffsetSecs)*1_000_000
-		micros = ((micros % usecsPerDay) + usecsPerDay) % usecsPerDay
-		result := src
-		result.Int = timeToCarrier(pgTimeFromMicros(micros))
-		result.Scale = int16(newOffsetSecs / 60)
-		result.Hi = uint64(int64(newOffsetSecs))
-		return result, nil
+		// AT LOCAL / AT TIME ZONE (M0097-0004, M0149-0001h1a75).
+		return evalTimezoneFunc(x, slot, ctx)
 	case "pg_get_viewdef":
 		// pg_get_viewdef(view [, …]) → text: the view's defining SELECT.
 		// goopg stores the raw view body (catalog.Table.ViewDef) captured at
@@ -12219,7 +12493,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		im, ok := ctx.Catalog.(*catalog.InMemory)
 		if !ok {
@@ -12227,18 +12501,18 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		var view *catalog.Table
 		if arg.Kind == KindInt {
-			if t, found := im.LookupTableByOID(uint32(arg.Int)); found {
+			if t, found := im.LookupTableByOID(uint32(arg.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
 				view = t
 			}
 		} else if v, perr := strconv.ParseUint(strings.TrimSpace(arg.StringValue()), 10, 32); perr == nil {
-			if t, found := im.LookupTableByOID(uint32(v)); found {
+			if t, found := im.LookupTableByOID(uint32(v), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
 				view = t
 			}
 		} else if name := strings.TrimSpace(arg.StringValue()); name != "" {
 			if parsed, perr := parser.Parse("SELECT 1 FROM " + name); perr == nil && len(parsed) == 1 {
 				if sel, ok := parsed[0].(*parser.SelectStmt); ok && len(sel.From) == 1 {
 					rv := sel.From[0]
-					if t, found := im.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}); found {
+					if t, found := im.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); found {
 						view = t
 					}
 				}
@@ -12256,10 +12530,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				pretty = pv.Kind != KindBool || pv.BoolValue()
 			}
 		}
-		if txt, ok := deparseViewDef(view, im, relationVisibleFunc(ctx, im), pretty); ok {
-			return NewStringDatum(txt), nil
+		if txt, ok := deparseViewDef(view, im, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), relationVisibleFunc(ctx, im), pretty); ok {
+			return NewStringDatum(displayOperators(ctx, txt)), nil
 		}
 		def := view.ViewDef
+		if viewDefIsNodeTree(def) {
+			// A restored canonical rule the deparser could not print: never
+			// hand back the node tree as if it were the query text
+			// (M0149-0001h1a81b).
+			return NullDatum, nil
+		}
 		// A `CREATE VIEW v (c1, c2, …) AS …` explicit column list renames the
 		// view's output columns. PG's pg_get_viewdef bakes those names into the
 		// SELECT as `expr AS cN`; goopg captures the body verbatim (no deparser),
@@ -12268,7 +12548,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(view.ViewColumnAliases) > 0 {
 			def = applyViewColumnAliases(def, view.ViewColumnAliases)
 		}
-		return NewStringDatum(def + ";"), nil
+		return NewStringDatum(displayOperators(ctx, def) + ";"), nil
 	case "pg_collation_for":
 		// Left unchanged deliberately for the ordered-set-aggregate WITHIN
 		// GROUP collation merge (M0134-0001 S20): this runtime path sees only
@@ -12333,16 +12613,19 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 2 {
 			nameArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || nameArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			newVal, err := evalExprSlot(x.Args[1], slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			isLocal := false
 			if len(x.Args) >= 3 {
 				localArg, err := evalExprSlot(x.Args[2], slot, ctx)
-				if err == nil && !localArg.IsNull() {
+				if err != nil {
+					return NullDatum, err
+				}
+				if !localArg.IsNull() {
 					isLocal = localArg.BoolValue()
 				}
 			}
@@ -12387,11 +12670,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// pg_reload_conf() → bool (misc/signalfuncs.c): signal the postmaster
 		// to re-read the configuration files — postgresql.conf, then
 		// postgresql.auto.conf, which is how ALTER SYSTEM values take effect.
-		// EXECUTE is revoked from PUBLIC (system_functions.sql), so a
-		// non-superuser gets the function's permission error. M0122-0008.
-		if ctx != nil && ctx.NonSuperuserRole != "" {
-			return Datum{}, &ExecError{Code: "42501", Pos: x.Pos(), Message: "permission denied for function pg_reload_conf"}
-		}
+		// M0122-0008.
 		if ctx == nil || ctx.ReloadConfig == nil {
 			return NewBoolDatum(false), nil
 		}
@@ -12482,6 +12761,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NullDatum, nil
 		}
 		target := int32(pidArg.Int)
+		var timeout int64
+		if len(x.Args) > 1 {
+			t, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil || t.IsNull() {
+				return NullDatum, err
+			}
+			if timeout = t.Int; timeout < 0 {
+				return NullDatum, &ExecError{Code: "22003", Message: `"timeout" must not be negative`}
+			}
+		}
 		// Self-termination: abort the current query so the client receives only
 		// the FATAL + connection close. Resolve our own backend PID the same way
 		// pg_backend_pid() does.
@@ -12493,7 +12782,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 		}
 		if ctx != nil && ctx.TerminateBackend != nil {
-			return NewBoolDatum(ctx.TerminateBackend(target)), nil
+			ok := ctx.TerminateBackend(target)
+			if ok && timeout > 0 {
+				ok, err = waitUntilTermination(ctx, target, timeout)
+			}
+			return NewBoolDatum(ok), err
 		}
 		return NewBoolDatum(false), nil
 	case "pg_notify":
@@ -12575,7 +12868,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		includeImplicit := false
 		if len(x.Args) >= 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && !v.IsNull() {
+			if err != nil {
+				return NullDatum, err
+			}
+			if !v.IsNull() {
 				includeImplicit = v.BoolValue()
 			}
 		}
@@ -12589,7 +12885,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return v, nil
 		}
@@ -12654,7 +12950,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// enum_range(lo, hi): lo=NULL means start from first; hi=NULL means end at last.
 			loVal, loErr := evalExprSlot(x.Args[0], slot, ctx)
 			hiVal, hiErr := evalExprSlot(x.Args[1], slot, ctx)
-			if loErr == nil && !loVal.IsNull() {
+			if err := cmp.Or(loErr, hiErr); err != nil {
+				return NullDatum, err
+			}
+			if !loVal.IsNull() {
 				loStr := loVal.StringValue()
 				for i, v := range vals {
 					if strings.EqualFold(v.Label, loStr) {
@@ -12663,7 +12962,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					}
 				}
 			}
-			if hiErr == nil && !hiVal.IsNull() {
+			if !hiVal.IsNull() {
 				hiStr := hiVal.StringValue()
 				for i, v := range vals {
 					if strings.EqualFold(v.Label, hiStr) {
@@ -12741,11 +13040,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			a, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			b, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err2 != nil {
-				return NullDatum, nil
+				return NullDatum, err2
 			}
 			if a.IsNull() || b.IsNull() {
 				return NullDatum, nil
@@ -12756,11 +13055,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			a, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			b, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err2 != nil {
-				return NullDatum, nil
+				return NullDatum, err2
 			}
 			if a.IsNull() || b.IsNull() {
 				return NullDatum, nil
@@ -12775,11 +13074,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			a, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || a.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			b, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err2 != nil || b.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err2
 			}
 			return NewBoolDatum(a.BoolValue() && b.BoolValue()), nil
 		}
@@ -12787,11 +13086,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			a, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || a.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			b, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err2 != nil || b.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err2
 			}
 			return NewBoolDatum(a.BoolValue() || b.BoolValue()), nil
 		}
@@ -12801,20 +13100,48 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "array_subscript":
 		// Array element access: arr[idx] (1-based). Used for SQL a[N] syntax. M0097-0003.
 		// Returns the element as its natural type (int for integer arrays, else text).
-		if len(x.Args) == 2 {
+		if len(x.Args) >= 2 {
 			arr, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil {
 				return NullDatum, err
 			}
-			idxDatum, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return NullDatum, err
+			// a[i][j]...: the planner folds a subscript chain into one call
+			// carrying every subscript, as PG's SubscriptingRef does.
+			// M0149-0001h1a78e.
+			subs := make([]int64, len(x.Args)-1)
+			anyNull := false
+			for k, ae := range x.Args[1:] {
+				d, err := evalExprSlot(ae, slot, ctx)
+				if err != nil {
+					return NullDatum, err
+				}
+				if d.IsNull() {
+					anyNull = true
+				}
+				subs[k] = d.Int
 			}
-			if arr.IsNull() || idxDatum.IsNull() {
+			if arr.IsNull() || anyNull {
 				return NullDatum, nil
 			}
-			n := idxDatum.Int
+			n := subs[0]
 			sv := arr.StringValue()
+			if len(subs) > 1 || arrayTextIsMultiDim(sv) {
+				md, ok := parseMDArrayText(sv, ',')
+				if !ok {
+					return NullDatum, nil
+				}
+				pe, ok := md.element(subs)
+				if !ok || (!pe.Quoted && strings.EqualFold(pe.Text, "NULL")) {
+					return NullDatum, nil
+				}
+				if d, ok := arraySubscriptElemDatumCtx(x.ReturnType, pe.Text, ctx); ok {
+					return d, nil
+				}
+				if iv, err2 := strconv.ParseInt(pe.Text, 10, 64); err2 == nil {
+					return NewIntDatum(iv), nil
+				}
+				return NewStringDatum(pe.Text), nil
+			}
 			if len(sv) >= 2 && sv[0] == '(' {
 				// Geometric point "(x,y)": PostgreSQL subscripts a point
 				// 0-based, returning the i-th coordinate as float8
@@ -13146,50 +13473,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// ROW(e1, e2, ...) → composite record literal displayed as (v1,v2,...).
 		// PostgreSQL's row constructor; the parser folds ROW(...) into a FuncCall
 		// with name "row". Used in union.sql set-op tests. M0097-0042.
-		var sbRow strings.Builder
-		sbRow.WriteByte('(')
+		parts := make([]string, len(x.Args))
 		for i, arg := range x.Args {
-			if i > 0 {
-				sbRow.WriteByte(',')
-			}
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
 				return NullDatum, err
 			}
-			if v.IsNull() {
-				// PostgreSQL row constructor: NULL elements appear as empty fields.
-				// e.g. ROW(0,NULL,NULL) → "(0,,)" matching composite type display.
-			} else {
-				s := v.Format()
-				// Quote values containing commas, parens, quotes, backslashes, spaces.
-				needsQ := false
-				if s == "" {
-					needsQ = true
-				} else {
-					for _, c := range s {
-						if c == ',' || c == '(' || c == ')' || c == '"' || c == '\\' || c == ' ' || c == '\t' {
-							needsQ = true
-							break
-						}
-					}
-				}
-				if needsQ {
-					sbRow.WriteByte('"')
-					for _, c := range s {
-						if c == '"' || c == '\\' {
-							sbRow.WriteByte('\\')
-						}
-						sbRow.WriteRune(c)
-					}
-					sbRow.WriteByte('"')
-				} else {
-					sbRow.WriteString(s)
-				}
+			if !v.IsNull() {
+				parts[i] = recordFieldQuote(sessionFieldText(ctx, optimizer.ExprType(arg), v))
 			}
 		}
-		sbRow.WriteByte(')')
-		return NewStringDatum(sbRow.String()), nil
-
+		return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
 	case "parse_ident":
 		// parse_ident(str text [, strict boolean = true]) → text[]
 		// Parses a qualified SQL identifier string and returns its components
@@ -13197,12 +13491,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			strDatum, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || strDatum.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			strict := true
 			if len(x.Args) >= 2 {
 				strictDatum, err2 := evalExprSlot(x.Args[1], slot, ctx)
-				if err2 == nil && !strictDatum.IsNull() {
+				if err2 != nil {
+					return NullDatum, err2
+				}
+				if !strictDatum.IsNull() {
 					strict = strictDatum.BoolValue()
 				}
 			}
@@ -13223,8 +13520,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "pg_input_is_valid":
 		// M0097-0018: enhanced to validate xid/xid8 inputs.
 		if len(x.Args) == 2 {
-			val, _ := evalExprSlot(x.Args[0], slot, ctx)
-			typName, _ := evalExprSlot(x.Args[1], slot, ctx)
+			val, err1 := evalExprSlot(x.Args[0], slot, ctx)
+			typName, err2 := evalExprSlot(x.Args[1], slot, ctx)
+			if err := cmp.Or(err1, err2); err != nil {
+				return NullDatum, err
+			}
 			if val.IsNull() || typName.IsNull() {
 				return NullDatum, nil
 			}
@@ -13469,7 +13769,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				return NewStringDatum(sizePretty(v.Int)), nil
@@ -13483,7 +13783,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			bytes, err2 := parseSizeBytes(s.StringValue())
 			if err2 != nil {
@@ -13517,7 +13817,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			a, err1 := evalExprSlot(x.Args[0], slot, ctx)
 			b, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err1 != nil || err2 != nil || a.IsNull() || b.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(err1, err2)
 			}
 			var aVal, bVal uint64
 			if a.Kind == KindInt {
@@ -13545,7 +13845,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			h := md5.Sum([]byte(v.StringValue()))
 			return NewStringDatum(hex.EncodeToString(h[:])), nil
@@ -13648,7 +13948,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, err1 := evalExprSlot(x.Args[0], slot, ctx)
 			alg, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err1 != nil || err2 != nil || s.IsNull() || alg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(err1, err2)
 			}
 			switch strings.ToLower(alg.StringValue()) {
 			case "md5":
@@ -13684,12 +13984,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			pat, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || s.IsNull() || pat.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			caseInsensitive := false
 			if len(x.Args) >= 3 {
 				flags, e3 := evalExprSlot(x.Args[2], slot, ctx)
-				if e3 == nil && !flags.IsNull() {
+				if e3 != nil {
+					return NullDatum, e3
+				}
+				if !flags.IsNull() {
 					caseInsensitive = strings.Contains(flags.StringValue(), "i")
 				}
 			}
@@ -13710,7 +14013,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		for i, a := range x.Args {
 			v, err := evalExprSlot(a, slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			args[i] = v
 		}
@@ -13720,7 +14023,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		for i, a := range x.Args {
 			v, err := evalExprSlot(a, slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			args[i] = v
 		}
@@ -13730,7 +14033,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		for i, a := range x.Args {
 			v, err := evalExprSlot(a, slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			args[i] = v
 		}
@@ -13749,7 +14052,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			tbl, err1 := evalExprSlot(x.Args[0], slot, ctx)
 			col, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err1 != nil || err2 != nil || tbl.IsNull() || col.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(err1, err2)
 			}
 			tblArg := strings.ToLower(strings.TrimSpace(tbl.StringValue()))
 			colName := strings.ToLower(strings.TrimSpace(col.StringValue()))
@@ -13788,7 +14091,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -13801,7 +14104,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 2 {
 			colArg, err := evalExprSlot(x.Args[1], slot, ctx)
 			if err != nil {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if !colArg.IsNull() {
 				if colArg.Kind == KindInt {
@@ -13812,7 +14115,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 			}
 		}
-		for _, idx := range ctx.Catalog.AllIndexes() {
+		for _, idx := range ctx.Catalog.AllIndexes(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 			if idx.OID != targetOID {
 				continue
 			}
@@ -13950,7 +14253,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -13979,7 +14282,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14011,7 +14314,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14021,7 +14324,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, tbl := range im.AllTables() {
+			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				if tbl.Virtual || tbl.OID == 0 {
 					continue
 				}
@@ -14047,7 +14350,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14057,7 +14360,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, tbl := range im.AllTables() {
+			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				if tbl.Virtual || tbl.OID == 0 {
 					continue
 				}
@@ -14065,7 +14368,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if trig.OID == 0 || trig.OID != targetOID {
 						continue
 					}
-					return NewStringDatum(buildTriggerDefString(tbl, trig)), nil
+					return NewStringDatum(displayOperators(ctx, buildTriggerDefString(tbl, trig))), nil
 				}
 			}
 		}
@@ -14080,7 +14383,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14097,7 +14400,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		pretty := false
 		if len(x.Args) >= 2 {
 			prettyArg, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err == nil && !prettyArg.IsNull() {
+			if err != nil {
+				return NullDatum, err
+			}
+			if !prettyArg.IsNull() {
 				pretty = prettyArg.BoolValue()
 			}
 		}
@@ -14115,12 +14421,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// predicate in an extra paren layer (CHECK ((expr))), and appends
 		// NO INHERIT for a NO-INHERIT check; mirror that here. M0110-0001.
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, tbl := range im.AllTables() {
+			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				for _, nc := range tbl.NamedChecks {
 					if nc.OID == 0 || nc.OID != targetOID {
 						continue
 					}
-					def := renderCheckPredicate(nc.Expr, pretty)
+					def := displayOperators(ctx, renderCheckPredicate(nc.Expr, pretty))
 					if nc.NoInherit {
 						def += " NO INHERIT"
 					}
@@ -14141,7 +14447,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// renders each FK via pg_get_constraintdef; with search_path='' the
 			// deparser fully schema-qualifies the referenced relation
 			// (`REFERENCES public.foo(id)`). DU-002 slice 51.
-			for _, tbl := range im.AllTables() {
+			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 				for _, fk := range tbl.ForeignKeys {
 					if fk.OID == 0 || fk.OID != targetOID {
 						continue
@@ -14161,6 +14467,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// cannot reproduce, so it keeps the legacy raw double-paren wrap.
 			// DU-002 slice 96 (single comparison) / slice 363 (compound + function).
 			for _, d := range im.AllDomains() {
+				// A domain's not-null constraint deparses as `NOT NULL`
+				// (ruleutils.c pg_get_constraintdef_worker, CONSTRAINT_NOTNULL
+				// with no conrelid). M0110-0001e.
+				if d.NotNullOID != 0 && d.NotNullOID == targetOID {
+					return NewStringDatum("NOT NULL"), nil
+				}
 				for _, ck := range d.Checks {
 					if ck.OID == 0 || ck.OID != targetOID {
 						continue
@@ -14168,7 +14480,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if len(ck.InValues) > 0 {
 						return NewStringDatum("CHECK ((" + ck.Expr + "))"), nil
 					}
-					return NewStringDatum(renderDomainCheckPredicate(ck.Expr, pretty)), nil
+					return NewStringDatum(displayOperators(ctx, renderDomainCheckPredicate(ck.Expr, pretty))), nil
 				}
 			}
 		}
@@ -14193,7 +14505,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14206,11 +14518,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !ok {
 			return NullDatum, nil
 		}
-		tbl, found := im.LookupTableByOID(targetOID)
+		tbl, found := im.LookupTableByOID(targetOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !found || tbl.PartitionParentOID == 0 || len(tbl.PartitionBounds) == 0 {
 			return NullDatum, nil
 		}
-		parent, found := im.LookupTableByOID(tbl.PartitionParentOID)
+		parent, found := im.LookupTableByOID(tbl.PartitionParentOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !found {
 			return NullDatum, nil
 		}
@@ -14241,11 +14553,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arrDatum, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arrDatum.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		sepDatum, err := evalExprSlot(x.Args[1], slot, ctx)
 		if err != nil {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		sep := ""
 		if !sepDatum.IsNull() {
@@ -14255,7 +14567,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		useNullStr := false
 		if len(x.Args) >= 3 {
 			nsDatum, err2 := evalExprSlot(x.Args[2], slot, ctx)
-			if err2 == nil && !nsDatum.IsNull() {
+			if err2 != nil {
+				return NullDatum, err2
+			}
+			if !nsDatum.IsNull() {
 				nullStr = nsDatum.StringValue()
 				useNullStr = true
 			}
@@ -14280,7 +14595,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		arg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || arg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		var targetOID uint32
 		if arg.Kind == KindInt {
@@ -14293,7 +14608,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !ok {
 			return NullDatum, nil
 		}
-		tbl, found := im.LookupTableByOID(targetOID)
+		tbl, found := im.LookupTableByOID(targetOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !found || tbl.PartitionMethod == "" {
 			return NullDatum, nil
 		}
@@ -14316,8 +14631,18 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if treeArg.IsNull() {
 				return NullDatum, nil
 			}
-			if treeArg.StringValue() != "" {
-				return NewStringDatum(treeArg.StringValue()), nil
+			if text := treeArg.StringValue(); text != "" {
+				if len(x.Args) == 3 {
+					pretty, err := evalExprSlot(x.Args[2], slot, ctx)
+					if err != nil || pretty.IsNull() {
+						return NullDatum, err
+					}
+					// The pretty form has no parentheses around the whole.
+					if pretty.BoolValue() && text[0] == '(' && matchingParen(text, 0) == len(text)-1 {
+						text = text[1 : len(text)-1]
+					}
+				}
+				return NewStringDatum(displayOperators(ctx, text)), nil
 			}
 		}
 		return NewStringDatum(""), nil
@@ -14362,7 +14687,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				classoid = oid
 			}
-			if desc, found := im.GetComment(classoid, objOID, 0); found {
+			if desc, found := im.GetComment(classoid, objOID, 0, commentDBOid(ctx)); found {
 				return NewStringDatum(desc), nil
 			}
 		}
@@ -14400,7 +14725,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// arg returns NULL without touching the catalog.
 			if im, ok := ctx.Catalog.(*catalog.InMemory); ok && objOID != 0 && attnumDatum.Kind == KindInt {
 				// classoid 1259 = pg_class; objsubid = the column attnum.
-				if desc, found := im.GetComment(1259, objOID, int32(attnumDatum.Int)); found {
+				if desc, found := im.GetComment(1259, objOID, int32(attnumDatum.Int), commentDBOid(ctx)); found {
 					return NewStringDatum(desc), nil
 				}
 			}
@@ -14445,7 +14770,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				classoid = 1213
 			}
 			if im, ok := ctx.Catalog.(*catalog.InMemory); ok && objOID != 0 && classoid != 0 {
-				if desc, found := im.GetComment(classoid, objOID, 0); found {
+				if desc, found := im.GetComment(classoid, objOID, 0, commentDBOid(ctx)); found {
 					return NewStringDatum(desc), nil
 				}
 			}
@@ -14454,10 +14779,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 
 	case "pg_relation_filenode":
 		return evalPgRelationFilenode(x, slot, ctx)
-
-	case "pg_prewarm":
-		// contrib/pg_prewarm (M0149-0029).
-		return evalPgPrewarm(x, slot, ctx)
 
 	case "injection_points_attach", "injection_points_detach", "injection_points_wakeup":
 		// src/test/modules/injection_points (M0149-0079a).
@@ -14790,7 +15111,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		v, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || v.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		im, ok := ctx.Catalog.(*catalog.InMemory)
 		if !ok {
@@ -14929,7 +15250,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			oidArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || oidArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if ctx == nil || ctx.Catalog == nil {
 				return NullDatum, nil
@@ -14969,7 +15290,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// pg_get_function_arguments(oid) → text: comma-separated arg list
 		if len(x.Args) == 1 && ctx != nil && ctx.Catalog != nil {
 			oidArg, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && !oidArg.IsNull() && oidArg.Kind == KindInt {
+			if err != nil {
+				return NullDatum, err
+			}
+			if !oidArg.IsNull() && oidArg.Kind == KindInt {
 				if r := routineOrAggregateArgs(ctx.Catalog, uint32(oidArg.Int)); r != nil {
 					return NewStringDatum(buildFunctionArguments(r, true)), nil
 				}
@@ -14989,7 +15313,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// so the identity form drops any ` DEFAULT <expr>` carried by the full form.
 		if len(x.Args) == 1 && ctx != nil && ctx.Catalog != nil {
 			oidArg, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && !oidArg.IsNull() && oidArg.Kind == KindInt {
+			if err != nil {
+				return NullDatum, err
+			}
+			if !oidArg.IsNull() && oidArg.Kind == KindInt {
 				if r := routineOrAggregateArgs(ctx.Catalog, uint32(oidArg.Int)); r != nil {
 					return NewStringDatum(buildFunctionArguments(r, false)), nil
 				}
@@ -15012,7 +15339,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// pg_get_function_result(oid) → text: return type
 		if len(x.Args) == 1 && ctx != nil && ctx.Catalog != nil {
 			oidArg, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && !oidArg.IsNull() && oidArg.Kind == KindInt {
+			if err != nil {
+				return NullDatum, err
+			}
+			if !oidArg.IsNull() && oidArg.Kind == KindInt {
 				if rs := routineRegistry(ctx); rs != nil {
 					if r := rs.LookupByOID(uint32(oidArg.Int)); r != nil && !r.IsProcedure {
 						// RETURNS TABLE: PG's pg_get_function_result renders the
@@ -15126,12 +15456,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			n, err := evalExprSlot(x.Args[1], slot, ctx)
 			if err != nil || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			// PG text_repeat (varlena.c): count <= 0 returns empty string,
 			// not an error.
@@ -15145,7 +15475,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			return Datum{Kind: KindInt, Int: int64(len([]rune(s.StringValue())))}, nil
@@ -15157,7 +15487,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if s.Kind != KindString && s.Kind != KindBytes {
 				typName := "unknown"
@@ -15206,7 +15536,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if s.Kind == KindBytes {
 				return Datum{Kind: KindInt, Int: int64(len(s.BytesValue()))}, nil
@@ -15246,7 +15576,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if s.Kind == KindBytes {
 				return Datum{Kind: KindInt, Int: int64(8 * len(s.BytesValue()))}, nil
@@ -15267,7 +15597,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return NewStringDatum(strings.ToUpper(
 				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
@@ -15276,7 +15606,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return NewStringDatum(strings.ToLower(
 				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
@@ -15285,7 +15615,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return NewStringDatum(initCap(
 				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
@@ -15295,7 +15625,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			// PG: postgres/src/backend/utils/adt/oracle_compat.c:638-703
 			// (dobyteatrim / byteatrim) — bytea input trims by byte-set
@@ -15304,7 +15634,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				cutset := []byte(" ")
 				if len(x.Args) >= 2 {
 					c, err := evalExprSlot(x.Args[1], slot, ctx)
-					if err == nil && !c.IsNull() {
+					if err != nil {
+						return NullDatum, err
+					}
+					if !c.IsNull() {
 						cutset = c.BytesValue()
 					}
 				}
@@ -15313,7 +15646,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			cutset := " "
 			if len(x.Args) >= 2 {
 				c, err := evalExprSlot(x.Args[1], slot, ctx)
-				if err == nil && !c.IsNull() {
+				if err != nil {
+					return NullDatum, err
+				}
+				if !c.IsNull() {
 					cutset = c.StringValue()
 				}
 			}
@@ -15323,7 +15659,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			// PG: postgres/src/backend/utils/adt/oracle_compat.c:638-703
@@ -15332,7 +15668,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				cutset := []byte(" ")
 				if len(x.Args) >= 2 {
 					c, err := evalExprSlot(x.Args[1], slot, ctx)
-					if err == nil && !c.IsNull() {
+					if err != nil {
+						return NullDatum, err
+					}
+					if !c.IsNull() {
 						cutset = c.BytesValue()
 					}
 				}
@@ -15341,7 +15680,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			cutset := " "
 			if len(x.Args) >= 2 {
 				c, err := evalExprSlot(x.Args[1], slot, ctx)
-				if err == nil && !c.IsNull() {
+				if err != nil {
+					return NullDatum, err
+				}
+				if !c.IsNull() {
 					cutset = c.StringValue()
 				}
 			}
@@ -15351,7 +15693,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			// PG: postgres/src/backend/utils/adt/oracle_compat.c:638-703
 			// (dobyteatrim / byteartrim) — same byte-set semantics as btrim.
@@ -15359,7 +15701,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				cutset := []byte(" ")
 				if len(x.Args) >= 2 {
 					c, err := evalExprSlot(x.Args[1], slot, ctx)
-					if err == nil && !c.IsNull() {
+					if err != nil {
+						return NullDatum, err
+					}
+					if !c.IsNull() {
 						cutset = c.BytesValue()
 					}
 				}
@@ -15368,7 +15713,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			cutset := " "
 			if len(x.Args) >= 2 {
 				c, err := evalExprSlot(x.Args[1], slot, ctx)
-				if err == nil && !c.IsNull() {
+				if err != nil {
+					return NullDatum, err
+				}
+				if !c.IsNull() {
 					cutset = c.StringValue()
 				}
 			}
@@ -15384,7 +15732,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			formStr := "NFC"
 			if len(x.Args) >= 2 {
@@ -15413,7 +15761,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			formStr := "NFC"
 			if len(x.Args) >= 2 {
@@ -15444,7 +15792,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			assigned := true
 			for _, r := range s.StringValue() {
@@ -15470,12 +15818,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			n, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err != nil || err2 != nil || s.IsNull() || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(err, err2)
 			}
 			fill := " "
 			if len(x.Args) >= 3 {
 				f, ferr := evalExprSlot(x.Args[2], slot, ctx)
-				if ferr == nil && !f.IsNull() {
+				if ferr != nil {
+					return NullDatum, ferr
+				}
+				if !f.IsNull() {
 					fill = f.StringValue()
 				}
 			}
@@ -15486,12 +15837,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			n, err2 := evalExprSlot(x.Args[1], slot, ctx)
 			if err != nil || err2 != nil || s.IsNull() || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(err, err2)
 			}
 			fill := " "
 			if len(x.Args) >= 3 {
 				f, ferr := evalExprSlot(x.Args[2], slot, ctx)
-				if ferr == nil && !f.IsNull() {
+				if ferr != nil {
+					return NullDatum, ferr
+				}
+				if !f.IsNull() {
 					fill = f.StringValue()
 				}
 			}
@@ -15504,7 +15858,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			f, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			t, e3 := evalExprSlot(x.Args[2], slot, ctx)
 			if e1 != nil || e2 != nil || e3 != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			return NewStringDatum(strings.ReplaceAll(s.StringValue(), f.StringValue(), t.StringValue())), nil
@@ -15516,7 +15870,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			f, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			t, e3 := evalExprSlot(x.Args[2], slot, ctx)
 			if e1 != nil || e2 != nil || e3 != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			return NewStringDatum(translateStr(s.StringValue(), f.StringValue(), t.StringValue())), nil
@@ -15527,7 +15881,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			sub, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || s.IsNull() || sub.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			idx := strings.Index(s.StringValue(), sub.StringValue())
 			if idx < 0 {
@@ -15545,7 +15899,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			d, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			n, e3 := evalExprSlot(x.Args[2], slot, ctx)
 			if e1 != nil || e2 != nil || e3 != nil || s.IsNull() || d.IsNull() || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			fldnum := int(n.Int)
@@ -15607,7 +15961,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// concat(VARIADIC arr) — single array arg with VARIADIC flag.
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			elems := parseTextArray(v.StringValue())
 			var buf strings.Builder
@@ -15619,7 +15973,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		var buf strings.Builder
 		for _, arg := range x.Args {
 			v, err := evalExprSlot(arg, slot, ctx)
-			if err != nil || v.IsNull() {
+			if err != nil {
+				return NullDatum, err
+			}
+			if v.IsNull() {
 				continue
 			}
 			v = regArgText(arg, v, ctx)
@@ -15632,7 +15989,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			sepArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || sepArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			sep := sepArg.StringValue()
 
@@ -15640,7 +15997,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if x.Variadic && len(x.Args) == 2 {
 				arrVal, verr := evalExprSlot(x.Args[1], slot, ctx)
 				if verr != nil || arrVal.IsNull() {
-					return NullDatum, nil
+					return NullDatum, verr
 				}
 				// Must be an array (string starting with '{').
 				sv := arrVal.StringValue()
@@ -15660,7 +16017,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			var parts []string
 			for _, arg := range x.Args[1:] {
 				v, verr := evalExprSlot(arg, slot, ctx)
-				if verr != nil || v.IsNull() {
+				if verr != nil {
+					return NullDatum, verr
+				}
+				if v.IsNull() {
 					continue
 				}
 				v = regArgText(arg, v, ctx)
@@ -15674,7 +16034,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			n, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || s.IsNull() || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			runes := []rune(s.StringValue())
@@ -15691,7 +16051,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			n, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || s.IsNull() || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			runes := []rune(s.StringValue())
@@ -15718,7 +16078,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			p, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || s.IsNull() || p.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			return NewBoolDatum(strings.HasPrefix(s.StringValue(), p.StringValue())), nil
 		}
@@ -15726,7 +16086,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			if s.Kind == KindBytes {
@@ -15749,7 +16109,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			runes := []rune(s.StringValue())
 			if len(runes) == 0 {
@@ -15761,7 +16121,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			n, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || n.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			// PG: postgres/src/backend/utils/adt/oracle_compat.c:1030-1047 (chr)
 			// — reject non-positive/zero codepoints with PG's exact SQLSTATEs.
@@ -15776,7 +16136,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	case "quote_literal":
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || s.IsNull() {
+			if err != nil {
+				return NullDatum, err
+			}
+			if s.IsNull() {
 				return NewStringDatum("NULL"), nil
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
@@ -15786,7 +16149,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			// PG's quote_ident only adds double quotes when the identifier
@@ -15822,7 +16185,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			pat, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			repl, e3 := evalExprSlot(x.Args[2], slot, ctx)
 			if e1 != nil || e2 != nil || e3 != nil || s.IsNull() || pat.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			flagsStr := ""
@@ -16112,7 +16475,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				n := v.Int
@@ -16124,6 +16487,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					n = -n
 				}
 				return Datum{Kind: KindInt, Int: n}, nil
+			}
+			// numeric_abs of -Infinity is Infinity; NaN and Infinity stay (P0-E9).
+			if numericSpecialOf(v) == numNInf {
+				return NewStringDatum("Infinity"), nil
 			}
 			// Numeric abs
 			if v.Kind == KindNumeric || v.Kind == KindString {
@@ -16142,7 +16509,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				return v, nil
@@ -16157,7 +16524,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				return v, nil
@@ -16172,7 +16539,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			// PG: round(±Infinity) = ±Infinity for both float8 and numeric
 			// (dround / numeric_round). The julian/epoch infinity results of
@@ -16188,7 +16555,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			scale := int64(0)
 			if len(x.Args) >= 2 {
 				sc, serr := evalExprSlot(x.Args[1], slot, ctx)
-				if serr == nil && !sc.IsNull() {
+				if serr != nil {
+					return NullDatum, serr
+				}
+				if !sc.IsNull() {
 					scale = sc.Int
 				}
 			}
@@ -16216,7 +16586,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				return v, nil
@@ -16245,7 +16615,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			scale := int64(0)
 			if len(x.Args) >= 2 {
 				sc, serr := evalExprSlot(x.Args[1], slot, ctx)
-				if serr == nil && !sc.IsNull() {
+				if serr != nil {
+					return NullDatum, serr
+				}
+				if !sc.IsNull() {
 					scale = sc.Int
 				}
 			}
@@ -16257,7 +16630,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if v.Kind == KindInt {
 				if v.Int > 0 {
@@ -16319,7 +16692,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			m := numericMant(v)
 			scale := int(v.Scale)
@@ -16341,7 +16714,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			f, ferr := strconv.ParseFloat(v.Format(), 64)
 			if ferr != nil {
@@ -16360,7 +16733,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			base, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			exp, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || base.IsNull() || exp.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			b, _ := strconv.ParseFloat(base.Format(), 64)
 			e, _ := strconv.ParseFloat(exp.Format(), 64)
@@ -16379,7 +16752,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			f, _ := strconv.ParseFloat(v.Format(), 64)
 			result := math.Exp(f)
@@ -16394,14 +16767,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			f, _ := strconv.ParseFloat(v.Format(), 64)
 			var result float64
 			if name == "ln" || len(x.Args) == 1 {
 				result = math.Log(f)
 			} else {
-				base, _ := evalExprSlot(x.Args[1], slot, ctx)
+				base, err := evalExprSlot(x.Args[1], slot, ctx)
+				if err != nil {
+					return NullDatum, err
+				}
 				b, _ := strconv.ParseFloat(base.Format(), 64)
 				result = math.Log(f) / math.Log(b)
 			}
@@ -16419,7 +16795,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			av, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			bv, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || av.IsNull() || bv.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			absA := int64ToAbsUint64(av.Int)
 			absB := int64ToAbsUint64(bv.Int)
@@ -16446,7 +16822,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			av, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			bv, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || av.IsNull() || bv.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			if av.Int == 0 || bv.Int == 0 {
 				return Datum{Kind: KindInt, Int: 0}, nil
@@ -16477,7 +16853,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			a, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			b, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || a.IsNull() || b.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			// M0146-0044: mod(numeric, numeric) (PG's numeric_mod — an
 			// integer argument is promoted, as the int variants lose to the
@@ -16505,7 +16881,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			loD, loErr := evalExprSlot(x.Args[0], slot, ctx)
 			hiD, hiErr := evalExprSlot(x.Args[1], slot, ctx)
 			if loErr != nil || hiErr != nil || loD.IsNull() || hiD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(loErr, hiErr)
 			}
 			// Both args are integer-kind → integer range.
 			if loD.Kind == KindInt && hiD.Kind == KindInt {
@@ -16607,7 +16983,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		seedD, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || seedD.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		seedF, ok := datumToFloat64(seedD)
 		if !ok {
@@ -16628,7 +17004,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			mD, mErr := evalExprSlot(x.Args[0], slot, ctx)
 			sD, sErr := evalExprSlot(x.Args[1], slot, ctx)
 			if mErr != nil || sErr != nil || mD.IsNull() || sD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(mErr, sErr)
 			}
 			if f, ok := datumToFloat64(mD); ok {
 				mean = f
@@ -16660,7 +17036,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			stateD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			valD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || valD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			var state [3]float64
 			if !stateD.IsNull() {
@@ -16705,7 +17081,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			yD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			xD, e3 := evalExprSlot(x.Args[2], slot, ctx)
 			if e1 != nil || e2 != nil || e3 != nil || yD.IsNull() || xD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2, e3)
 			}
 			var state [6]float64
 			if !stateD.IsNull() {
@@ -16751,7 +17127,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s1D, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			s2D, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			parse3 := func(d Datum) ([3]float64, bool) {
 				var s [3]float64
@@ -16799,7 +17175,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s1D, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			s2D, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			parse6 := func(d Datum) ([6]float64, bool) {
 				var s [6]float64
@@ -16858,7 +17234,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			arrD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			elemD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			var elems []string
 			if !arrD.IsNull() {
@@ -16880,7 +17256,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			elemD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			arrD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			var elems []string
 			if !arrD.IsNull() {
@@ -16913,6 +17289,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return evalArrayConcat(a1, a2, concatArrayCat, ctx)
 		}
 
+	// array_position(anyarray, anyelement [, int]) / array_positions
+	// (arrayfuncs.c). See expr_array_position.go. M0095-0004i3.
+	case "array_position":
+		return evalArrayPosition(x, slot, ctx)
+	case "array_positions":
+		return evalArrayPositions(x, slot, ctx)
 	case "array_remove":
 		// array_remove(anyarray, anyelement) → anyarray — removes every element
 		// equal to the second argument from a 1-D array. pg_dump's getTables strips
@@ -16929,7 +17311,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			arrD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			elemD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			if arrD.IsNull() {
 				return NullDatum, nil
@@ -16954,7 +17336,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			arrD, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || arrD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			elems := parseTextArray(arrD.StringValue())
 			return NewStringDatum(fmt.Sprintf("[1:%d]", len(elems))), nil
@@ -16965,7 +17347,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			arrD, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || arrD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			_ = parseTextArray(arrD.StringValue())
 			return NewIntDatum(1), nil
@@ -17005,12 +17387,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			strD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			patD, e2 := evalExprSlot(x.Args[1], slot, ctx)
 			if e1 != nil || e2 != nil || strD.IsNull() || patD.IsNull() {
-				return NullDatum, nil
+				return NullDatum, cmp.Or(e1, e2)
 			}
 			flags := ""
 			if len(x.Args) >= 3 {
 				flagD, fe := evalExprSlot(x.Args[2], slot, ctx)
-				if fe == nil && !flagD.IsNull() {
+				if fe != nil {
+					return NullDatum, fe
+				}
+				if !flagD.IsNull() {
 					flags = flagD.StringValue()
 				}
 			}
@@ -17350,7 +17735,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			cleaned := strings.TrimSpace(strings.ReplaceAll(s.StringValue(), ",", ""))
 			m, sc, perr := parseNumeric(cleaned)
@@ -17370,7 +17755,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if x.ArgWidth == "int8" {
 				return NewStringDatum(fmt.Sprintf("%x", uint64(v.Int))), nil
@@ -17389,7 +17774,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if x.ArgWidth == "int8" {
 				return NewStringDatum(strconv.FormatUint(uint64(v.Int), 2)), nil
@@ -17408,7 +17793,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			if x.ArgWidth == "int8" {
 				return NewStringDatum(strconv.FormatUint(uint64(v.Int), 8)), nil
@@ -17427,7 +17812,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			f, ferr := pgFloatFromDatum(v, 32)
 			if ferr != nil {
@@ -17444,7 +17829,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			f, ferr := pgFloatFromDatum(v, 64)
 			if ferr != nil {
@@ -17660,11 +18045,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		src, serr := evalExprSlot(x.Args[0], slot, ctx)
 		if serr != nil || src.IsNull() {
-			return NullDatum, nil
+			return NullDatum, serr
 		}
 		fmtArg, ferr := evalExprSlot(x.Args[1], slot, ctx)
 		if ferr != nil || fmtArg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, ferr
 		}
 		format := strings.ToLower(strings.TrimSpace(fmtArg.Format()))
 		// M0125-0021: all three decoders now come from bytea.go, shared with
@@ -17710,11 +18095,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		src, serr := evalExprSlot(x.Args[0], slot, ctx)
 		if serr != nil || src.IsNull() {
-			return NullDatum, nil
+			return NullDatum, serr
 		}
 		encArg, eerr := evalExprSlot(x.Args[1], slot, ctx)
 		if eerr != nil || encArg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, eerr
 		}
 		raw := src.BytesValue()
 		if src.Kind != KindBytes {
@@ -17744,11 +18129,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		src, serr := evalExprSlot(x.Args[0], slot, ctx)
 		if serr != nil || src.IsNull() {
-			return NullDatum, nil
+			return NullDatum, serr
 		}
 		encArg, eerr := evalExprSlot(x.Args[1], slot, ctx)
 		if eerr != nil || encArg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, eerr
 		}
 		destEnc := catalog.EncodingNameToID(encArg.StringValue())
 		if destEnc < 0 {
@@ -18019,13 +18404,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			oidArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || oidArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			typeOID := oidArg.Int
 			typmod := int64(-1)
 			if len(x.Args) >= 2 {
 				modArg, merr := evalExprSlot(x.Args[1], slot, ctx)
-				if merr == nil && !modArg.IsNull() {
+				if merr != nil {
+					return NullDatum, merr
+				}
+				if !modArg.IsNull() {
 					typmod = modArg.Int
 				}
 			}
@@ -18065,7 +18453,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) >= 1 {
 			encArg, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || encArg.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return NewStringDatum(catalog.EncodingIDToName(int32(encArg.Int))), nil
 		}
@@ -18077,7 +18465,7 @@ case "pg_char_to_encoding":
 	if len(x.Args) >= 1 {
 		encArg, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || encArg.IsNull() {
-			return NullDatum, nil
+			return NullDatum, err
 		}
 		return Datum{Kind: KindInt, Int: int64(catalog.EncodingNameToID(encArg.StringValue()))}, nil
 	}
@@ -18085,7 +18473,7 @@ case "pg_char_to_encoding":
 		if len(x.Args) == 1 {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
-				return NullDatum, nil
+				return NullDatum, err
 			}
 			return Datum{Kind: KindInt, Int: int64(len(v.Format()))}, nil
 		}
@@ -18257,7 +18645,10 @@ case "pg_char_to_encoding":
 		d := NewTimeOfDayDatum(clock)
 		if len(x.Args) > 0 {
 			prec, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err == nil && prec.Kind == KindInt {
+			if err != nil {
+				return NullDatum, err
+			}
+			if prec.Kind == KindInt {
 				d = roundTimeDatumToPrecision(d, prec.Int)
 			}
 		}
@@ -18387,6 +18778,18 @@ case "pg_char_to_encoding":
 		return evalPgDropReplicationSlot(x, slot, ctx)
 	case "pg_replication_slot_advance":
 		return evalPgReplicationSlotAdvance(x, slot, ctx)
+	// Replication-origin SQL functions (origin.c). See expr_replorigin.go.
+	// M0095-0004b6.
+	// pg_current_logfile([text]) (misc.c). See expr_current_logfile.go.
+	// M0095-0004h4.
+	case "pg_current_logfile":
+		return evalPgCurrentLogfile(x, slot, ctx)
+	case "pg_replication_origin_advance":
+		return evalPgReplicationOriginAdvance(x, slot, ctx)
+	case "pg_replication_origin_oid":
+		return evalPgReplicationOriginOid(x, slot, ctx)
+	case "pg_replication_origin_progress":
+		return evalPgReplicationOriginProgress(x, slot, ctx)
 	case "pg_stat_reset_replication_slot":
 		return evalPgStatResetReplicationSlot(x, slot, ctx)
 	// Session-level online backups (xlogfuncs.c). See session_backup.go.
@@ -18459,6 +18862,30 @@ case "pg_char_to_encoding":
 	// as `pg_get_userbyid(10)` (BOOTSTRAP_SUPERUSERID) to resolve
 	// pg_parameter_acl's implicit owner. M0119-0004-ACLHEAP (parameter ACL
 	// half).
+	// pg_describe_object(classid, objid, objsubid) → text, NULL for an
+	// object it cannot describe (objectaddress.c getObjectDescription with
+	// missing_ok). M0095-0004m3a.
+	case "pg_describe_object":
+		if len(x.Args) != 3 {
+			return NullDatum, &ExecError{Code: "42883", Pos: x.Pos(),
+				Message: "pg_describe_object(oid, oid, integer) requires exactly 3 arguments"}
+		}
+		var vals [3]Datum
+		for i := range vals {
+			v, err := evalExprSlot(x.Args[i], slot, ctx)
+			if err != nil {
+				return NullDatum, err
+			}
+			if v.IsNull() {
+				return NullDatum, nil
+			}
+			vals[i] = v
+		}
+		desc, ok := describeObject(ctx, uint32(vals[0].Int), uint32(vals[1].Int), int32(vals[2].Int))
+		if !ok {
+			return NullDatum, nil
+		}
+		return NewStringDatum(desc), nil
 	case "pg_get_userbyid":
 		if len(x.Args) != 1 {
 			return NullDatum, &ExecError{Code: "42883", Pos: x.Pos(),
@@ -19193,7 +19620,12 @@ func evalAdvisoryLock(x *optimizer.FuncCall, slot SlotView, ctx *Context, tryOnl
 	if qctx == nil {
 		qctx = context.Background()
 	}
-	if err := globalAdvisoryMgr.acquire(qctx, key, sess, xactScoped, shared, twoArg); err != nil {
+	if err := globalAdvisoryMgr.acquire(qctx, key, sess, xactScoped, shared, twoArg, ctx.deadlockTimeout()); err != nil {
+		// deadlock_timeout found a cycle: 40P01, as ProcSleep reports it.
+		// M0095-0004i11.
+		if ee, ok := err.(*ExecError); ok {
+			return Datum{}, ee
+		}
 		// Context cancelled (step timed out or runner aborted).
 		return NullDatum, nil
 	}
@@ -19317,6 +19749,29 @@ func evalToDate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 // NULL inputs propagate to NULL output.
 //
 // The 2-argument form returns the substring from `from` to the end of
+// waitUntilTermination is pg_wait_until_termination, with timeout in milliseconds.
+func waitUntilTermination(ctx *Context, pid int32, timeout int64) (bool, error) {
+	for end := time.Now().Add(time.Duration(timeout) * time.Millisecond); ; {
+		if !ctx.BackendRunning(pid) {
+			return true, nil
+		}
+		if err := checkInterrupts(ctx); err != nil {
+			return false, err
+		}
+		left := time.Until(end)
+		if left <= 0 {
+			break
+		}
+		time.Sleep(min(left, 10*time.Millisecond))
+	}
+	unit := "milliseconds"
+	if timeout == 1 {
+		unit = "millisecond"
+	}
+	ctx.AddWarning(fmt.Sprintf("backend with PID %d did not terminate within %d %s", pid, timeout, unit))
+	return false, nil
+}
+
 // evalPgSleep implements pg_sleep(seconds). Sleeps for the given
 // duration while honouring query cancellation via ctx.Ctx.
 func evalPgSleep(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
@@ -19357,7 +19812,7 @@ func evalPgSleep(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 		select {
 		case <-time.After(d):
 		case <-ctx.Ctx.Done():
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(ctx.Ctx.Err())
 		}
 	} else {
 		time.Sleep(d)
@@ -21788,7 +22243,10 @@ func evalRowToRowComparison(op parser.OpCode, left, right []optimizer.Expr, slot
 // is empty or holds a comma, parenthesis, double quote, backslash or
 // whitespace, with each quote and backslash doubled.
 func recordFieldText(d Datum) string {
-	s := string(d.AppendValueText(nil))
+	return recordFieldQuote(string(d.AppendValueText(nil)))
+}
+
+func recordFieldQuote(s string) string {
 	needsQuote := s == ""
 	for _, c := range s {
 		if c == ',' || c == '(' || c == ')' || c == '"' || c == '\\' || c == ' ' || c == '\t' || c == '\n' {
@@ -21809,6 +22267,33 @@ func recordFieldText(d Datum) string {
 	}
 	b.WriteByte('"')
 	return b.String()
+}
+
+// sessionFieldText is the output function of a record's field under the settings
+// of the session.
+func sessionFieldText(ctx *Context, typ catalog.Type, d Datum) string {
+	if ctx == nil || typ.IsArray {
+		return string(d.AppendValueText(nil))
+	}
+	switch d.Kind {
+	case KindInt:
+		if isRegIdentifierTypeName(typ.Name) {
+			return RegOutSession(ctx, typ.Name, uint32(d.Int))
+		}
+	case KindTime:
+		return formatDatumDateStyle(d, ctx)
+	case KindBytes:
+		return detailValueText(ctx, typ, d)
+	case KindString:
+		if typ.Name == "char" || typ.Name == "bpchar" {
+			return catalog.PadBpchar(typ, d.StringValue())
+		}
+		switch strings.ToLower(typ.Name) {
+		case "date", "timestamp", "timestamptz":
+			return detailValueText(ctx, typ, d) // a literal
+		}
+	}
+	return string(d.AppendValueText(nil))
 }
 
 // recordText renders fields as a record's text form "(f1,f2,…)"; a NULL
@@ -21837,17 +22322,31 @@ func evalRowExpr(x *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, erro
 	}
 	parts := make([]string, len(x.Elems))
 	allNull := true
+	// P0-E28: a whole-row reference whose fields are all an outer join's
+	// null-extension NULLs is the null-extended row: NULL, as PG's whole-row
+	// Var is (varnullingrels). A real row whose fields are NULL keeps "(,)".
+	allNullExtended := x.NotNullElem >= 0 && len(x.Elems) > 0
 	for i, elem := range x.Elems {
 		d, err := evalExprSlot(elem, slot, ctx)
 		if err != nil {
 			return Datum{}, err
+		}
+		if !d.IsNullExtended() {
+			allNullExtended = false
 		}
 		if d.IsNull() {
 			parts[i] = ""
 			continue
 		}
 		allNull = false
-		parts[i] = recordFieldText(d)
+		if i < len(x.Types) {
+			parts[i] = recordFieldQuote(sessionFieldText(ctx, x.Types[i], d))
+		} else {
+			parts[i] = recordFieldText(d)
+		}
+	}
+	if allNullExtended {
+		return NullDatum, nil
 	}
 	// When all elements are NULL AND the row has zero elements, return NullDatum.
 	// For non-empty rows, even if all elements are NULL, return "()" to match
@@ -21901,44 +22400,6 @@ func evalRowNullTest(re *optimizer.RowExpr, negated bool, slot SlotView, ctx *Co
 		}
 	}
 	return true, nil
-}
-
-// evalMergeWholeRow formats a pre-materialised row as a composite text value
-// using the same quoting rules as evalRowExpr. Used for MERGE RETURNING
-// old/new composite references (MergeWholeRowRef). M0100-0007.
-func evalMergeWholeRow(row Row) Datum {
-	parts := make([]string, len(row))
-	for i, d := range row {
-		if d.IsNull() {
-			parts[i] = ""
-			continue
-		}
-		s := string(d.AppendValueText(nil))
-		needsQuote := s == ""
-		if !needsQuote {
-			for _, c := range s {
-				if c == ',' || c == '(' || c == ')' || c == '"' || c == '\\' || c == ' ' || c == '\t' || c == '\n' {
-					needsQuote = true
-					break
-				}
-			}
-		}
-		if needsQuote {
-			var b strings.Builder
-			b.WriteByte('"')
-			for _, c := range s {
-				if c == '"' || c == '\\' {
-					b.WriteByte('\\')
-				}
-				b.WriteRune(c)
-			}
-			b.WriteByte('"')
-			parts[i] = b.String()
-		} else {
-			parts[i] = s
-		}
-	}
-	return NewStringDatum("(" + strings.Join(parts, ",") + ")")
 }
 
 // parseTZHourMin parses "HH" or "HH:MM" into hours and minutes.
@@ -22186,57 +22647,42 @@ func buildFunctionDef(r *catalog.Routine) string {
 	sb.WriteString(r.Language)
 	sb.WriteByte('\n')
 
-	// Volatility modifiers (STABLE, IMMUTABLE — VOLATILE is the default, omitted)
+	// The attributes share one line.
+	attrs := ""
 	switch r.Volatile {
 	case "s":
-		sb.WriteString(" STABLE\n")
+		attrs += " STABLE"
 	case "i":
-		sb.WriteString(" IMMUTABLE\n")
+		attrs += " IMMUTABLE"
 	}
-
-	// STRICT
-	if r.Strict {
-		sb.WriteString(" STRICT\n")
-	}
-
-	// LEAKPROOF
-	if r.Leakproof {
-		sb.WriteString(" LEAKPROOF\n")
-	}
-
-	// SECURITY DEFINER
-	if r.SecurityDefiner {
-		sb.WriteString(" SECURITY DEFINER\n")
-	}
-
-	// PARALLEL SAFE / RESTRICTED (UNSAFE is the default, omitted — matches PG's deparser)
 	switch r.Parallel {
 	case "s":
-		sb.WriteString(" PARALLEL SAFE\n")
+		attrs += " PARALLEL SAFE"
 	case "r":
-		sb.WriteString(" PARALLEL RESTRICTED\n")
+		attrs += " PARALLEL RESTRICTED"
 	}
-
-	// COST — emitted only when non-default, matching pg_get_functiondef
-	// (ruleutils.c): default is 1 for internal/C, 100 otherwise.
-	if r.Cost != "" {
-		defaultCost := "100"
-		switch strings.ToLower(r.Language) {
-		case "internal", "c":
-			defaultCost = "1"
-		}
-		if r.Cost != defaultCost {
-			sb.WriteString(" COST ")
-			sb.WriteString(r.Cost)
-			sb.WriteByte('\n')
-		}
+	if r.Strict {
+		attrs += " STRICT"
 	}
-
-	// ROWS — set-returning functions only; omitted at the 1000 default.
+	if r.SecurityDefiner {
+		attrs += " SECURITY DEFINER"
+	}
+	if r.Leakproof {
+		attrs += " LEAKPROOF"
+	}
+	defaultCost := "100"
+	switch strings.ToLower(r.Language) {
+	case "internal", "c":
+		defaultCost = "1"
+	}
+	if r.Cost != "" && r.Cost != defaultCost {
+		attrs += " COST " + r.Cost
+	}
 	if r.ReturnsSet && r.Rows != "" && r.Rows != "0" && r.Rows != "1000" {
-		sb.WriteString(" ROWS ")
-		sb.WriteString(r.Rows)
-		sb.WriteByte('\n')
+		attrs += " ROWS " + r.Rows
+	}
+	if attrs != "" {
+		sb.WriteString(attrs + "\n")
 	}
 
 	// Body
@@ -22279,7 +22725,11 @@ func buildFunctionDef(r *catalog.Routine) string {
 		sb.WriteString("$procedure$\n")
 	} else {
 		// Function body: inline $function$...$function$ format
-		sb.WriteString("AS $function$")
+		sb.WriteString("AS ")
+		if r.Probin != "" {
+			sb.WriteString("'" + strings.ReplaceAll(r.Probin, "'", "''") + "', ")
+		}
+		sb.WriteString("$function$")
 		sb.WriteString(body)
 		sb.WriteString("$function$\n")
 	}
