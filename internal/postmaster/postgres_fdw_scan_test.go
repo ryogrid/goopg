@@ -98,7 +98,7 @@ var fdwScanDiffers = differs(map[string][]string{
 		`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM few, ft1 WHERE few.b = ft1.c1`,
 	},
 	"a generic plan is made, with estimates, for each execution": {`EXECUTE re(6)`},
-	"conditions that contradict each other are sent": {`\sql SELECT * FROM ft1 WHERE c1 = 1 AND c1 = 2`},
+	"conditions that contradict each other are sent":             {`\sql SELECT * FROM ft1 WHERE c1 = 1 AND c1 = 2`},
 	"a scan that a false condition prevents is not started": {
 		`SELECT * FROM small WHERE now() < '1990-01-01'`,
 	},
