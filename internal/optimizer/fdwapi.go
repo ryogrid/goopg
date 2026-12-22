@@ -223,7 +223,7 @@ func AddColumns(exprs []Expr, columns []bool) {
 			}
 			return
 		}
-		walkExprTree(e, func(x Expr) {
+		walkForeignExpr(e, func(x Expr) {
 			if cr, ok := x.(*ColumnRef); ok && cr.Index >= 0 && cr.Index < len(columns) {
 				columns[cr.Index] = true
 			}

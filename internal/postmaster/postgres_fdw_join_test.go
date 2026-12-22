@@ -15,7 +15,31 @@ var fdwJoinDiffers = differs(map[string][]string{
 	"a hashed subquery is planned before the columns of the outer query are known, and its scan starts later": {
 		`SELECT x.id FROM t1 x WHERE x.id NOT IN (SELECT y.id FROM t2 y)`,
 	},
+	"another order of the conditions, the columns or the relations' numbers; subqueries under an outer join keep their parentheses": {
+		`SELECT x.id, y.c FROM t1 x FULL JOIN t2 y ON x.id = y.a AND x.b = 'no'`,
+		`SELECT x.id, s.c, s.d FROM t1 x LEFT JOIN (SELECT y.a, y.c, z.d FROM t2 y JOIN t3 z ON z.id = y.id) s ON x.id = s.a`,
+		`SELECT x.id, s.c FROM t1 x LEFT JOIN (SELECT y.a, y.c FROM t2 y LEFT JOIN t3 z ON z.id = y.id) s ON x.id = s.a`,
+		`SELECT id, x.a, y.c FROM t1 x FULL JOIN t2 y USING (id)`,
+		`SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE EXISTS (SELECT 1 FROM t2 r LEFT JOIN t3 s ON r.a = s.id WHERE r.id = x.id AND s.a = 1)`,
+	},
+	"all columns of a subquery are fetched": {
+		`\plan SELECT x.id, y.c FROM (SELECT * FROM t1 WHERE a > 1) x FULL JOIN (SELECT * FROM t2 WHERE a < 3) y ON x.id = y.id`,
+		`SELECT x.id, y.c FROM (SELECT * FROM t1 WHERE a > 1) x FULL JOIN (SELECT * FROM t2 WHERE a < 3) y ON x.id = y.id`,
+		`SELECT x.id, w3.c, w3.d FROM t1 x LEFT JOIN w3 ON x.id = w3.a`,
+	},
+	"goopg does not reduce this FULL join": {
+		`SELECT x.id, z.id FROM t1 y FULL JOIN t2 x ON y.id = x.id, t3 z WHERE z.d IS NOT NULL AND x.a = z.a`,
+	},
+	"another plan": {
+		`SELECT x.id, l.a FROM t1 x FULL JOIN loc l ON x.id = l.a`,
+		`SELECT id, x.a FROM t1 x FULL JOIN t2 y USING (id) FULL JOIN t3 z USING (id) WHERE id > 5`,
+		`SELECT x.id, s FROM t1 x LEFT JOIN (SELECT y.a, z.d FROM t2 y JOIN t3 z ON z.id = y.id) s ON x.id = s.a WHERE x.id < 4`,
+		`SELECT r.id, s.id FROM (SELECT y.id FROM t2 y JOIN t3 z ON z.id = y.id WHERE y.a > 0) r FULL JOIN (SELECT y.id FROM t2 y LEFT JOIN t3 z ON z.id = y.a WHERE z.d IS NOT NULL) s ON r.id = s.id`,
+		`SELECT x.id, y.v FROM t1 x LEFT JOIN t2 z ON x.id = z.id LEFT JOIN (SELECT a, min(v) AS v FROM t1 GROUP BY a) y ON y.a = z.a WHERE x.b <> 'b2'`,
+		`SELECT x.id, w4.id FROM t1 x FULL JOIN w4 ON x.id = w4.a`,
+	},
 	"the columns of a row are fetched, not the row": {
+		`SELECT x, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.id < 3 OR x.id IS NULL`,
 		`SELECT x, y FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
 		`SELECT y IS NULL, y.* IS NULL, x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
 		`SELECT x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE OF x`,

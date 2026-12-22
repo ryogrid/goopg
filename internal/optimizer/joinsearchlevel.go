@@ -248,7 +248,7 @@ func (s *searchCtx) joinIsLegal(rel1, rel2 *RelOptInfo) (sjinfo *SpecialJoinInfo
 			}
 			matchSJInfo = sj
 			matchReversed = true
-		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel2.Relids &&
+		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel2.Relids && !s.semiAcrossOuterJoin(sj) &&
 			createUniquePath(rel2, rel2.CheapestTotal, sj, s.cp) != nil {
 			// M0142-0008c-2: for a semijoin, the RHS can be joined to
 			// anything else by unique-ifying it first, then treating the
@@ -261,7 +261,7 @@ func (s *searchCtx) joinIsLegal(rel1, rel2 *RelOptInfo) (sjinfo *SpecialJoinInfo
 			}
 			matchSJInfo = sj
 			matchReversed = false
-		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel1.Relids &&
+		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel1.Relids && !s.semiAcrossOuterJoin(sj) &&
 			createUniquePath(rel1, rel1.CheapestTotal, sj, s.cp) != nil {
 			// Reversed semijoin case (joinrels.c:469-489).
 			if matchSJInfo != nil {

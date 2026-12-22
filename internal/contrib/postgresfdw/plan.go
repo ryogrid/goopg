@@ -124,7 +124,7 @@ func newRelPrivate(c *optimizer.FdwRelContext) (*relPrivate, error) {
 	}
 	p.userID = c.Env.Session.FdwUserOID(c.Scan.PrivilegeCheckRole, c.Scan.PrivilegeCheckRoleSet)
 
-	p.rel = &RelInfo{Kind: BaseRel, Server: server, RTIndex: c.Scan.RTIndex, Table: c.Scan.Table}
+	p.rel = &RelInfo{Kind: BaseRel, Server: server, RTIndex: c.Scan.RTIndex, RelationIndex: c.Scan.RTIndex, Table: c.Scan.Table}
 	if lock := lockStrengths[c.Scan.RowMark]; lock != LockNone {
 		p.rel.RowMarks = map[int]LockStrength{c.Scan.RTIndex: lock}
 	}

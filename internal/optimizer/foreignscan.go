@@ -72,6 +72,9 @@ type ForeignScan struct {
 	// member marks a member of an appendrel: the query names its columns
 	// through the parent, unless renamed says that an alias list intervenes.
 	member, renamed bool
+	// barrier keeps the conditions of a query apart from those of the view the
+	// scan is in (security_barrier).
+	barrier bool
 }
 
 func (n *ForeignScan) Pos() int       { return n.pos }
@@ -84,7 +87,7 @@ func newForeignLeaf(cat catalog.Catalog, tbl *catalog.Table, pos int, alias stri
 		EstRelRows: foreignRowsGuess(tbl)}
 	st := planStateOf(cat)
 	if st != nil {
-		n.PrivilegeCheckRole, n.PrivilegeCheckRoleSet = st.viewOwner, st.viewOwnerSet
+		n.PrivilegeCheckRole, n.PrivilegeCheckRoleSet, n.barrier = st.viewOwner, st.viewOwnerSet, st.viewBarrier
 		if alias == "" {
 			alias = tbl.Name
 		}
@@ -164,13 +167,14 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 	if st == nil {
 		return func() {}
 	}
-	owner, set := st.viewOwner, st.viewOwnerSet
+	owner, set, barrier := st.viewOwner, st.viewOwnerSet, st.viewBarrier
+	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
 		st.viewOwner, st.viewOwnerSet = "", false
 	} else {
 		st.viewOwner, st.viewOwnerSet = view.Owner, true
 	}
-	return func() { st.viewOwner, st.viewOwnerSet = owner, set }
+	return func() { st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier }
 }
 
 // HasForeignCtid reports whether rows under root can carry the identity of a

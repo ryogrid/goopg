@@ -48,6 +48,33 @@ SELECT y IS NULL, y.* IS NULL, x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHER
 SELECT x.id, n FROM t1 x LEFT JOIN nulls n ON x.id = coalesce(n.x, 2) WHERE x.id < 4
 SELECT n IS NULL, n::text IS NULL, x.id FROM t1 x LEFT JOIN nulls n ON x.id = coalesce(n.x, 2) WHERE x.id < 4
 SELECT x.id, y.ctid IS NULL, x.tableoid::regclass, y.tableoid::regclass FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3
+# full and nested joins
+\plan SELECT x.id, y.c FROM t1 x FULL JOIN t2 y ON x.id = y.a
+SELECT x.id, y.c FROM t1 x FULL JOIN t2 y ON x.id = y.a
+SELECT x.id, y.c FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.a > 1 OR y.a IS NULL
+SELECT x.id, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.id IS NULL OR y.id IS NULL
+\plan SELECT x.id, y.c FROM (SELECT * FROM t1 WHERE a > 1) x FULL JOIN (SELECT * FROM t2 WHERE a < 3) y ON x.id = y.id
+SELECT x.id, y.c FROM (SELECT * FROM t1 WHERE a > 1) x FULL JOIN (SELECT * FROM t2 WHERE a < 3) y ON x.id = y.id
+\plan SELECT x.id, y.c, z.d FROM t1 x FULL JOIN t2 y ON x.id = y.a LEFT JOIN t3 z ON z.id = y.id
+SELECT x.id, y.c, z.d FROM t1 x FULL JOIN t2 y ON x.id = y.a LEFT JOIN t3 z ON z.id = y.id
+SELECT x.id, y.id, z.id FROM t1 x FULL JOIN t2 y ON x.id = y.a FULL JOIN t3 z ON z.id = x.id
+SELECT x, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.id < 3 OR x.id IS NULL
+SELECT x.id, y.c FROM t1 x FULL JOIN t2 y ON x.id = y.a AND x.b = 'no'
+SELECT x.id, s.c, s.d FROM t1 x LEFT JOIN (SELECT y.a, y.c, z.d FROM t2 y JOIN t3 z ON z.id = y.id) s ON x.id = s.a
+SELECT x.id, s.c FROM t1 x LEFT JOIN (SELECT y.a, y.c FROM t2 y LEFT JOIN t3 z ON z.id = y.id) s ON x.id = s.a
+SELECT x.id, l.a FROM t1 x FULL JOIN loc l ON x.id = l.a
+SELECT id, x.a, y.c FROM t1 x FULL JOIN t2 y USING (id)
+SELECT id, x.a FROM t1 x FULL JOIN t2 y USING (id) FULL JOIN t3 z USING (id) WHERE id > 5
+SELECT x.id, s FROM t1 x LEFT JOIN (SELECT y.a, z.d FROM t2 y JOIN t3 z ON z.id = y.id) s ON x.id = s.a WHERE x.id < 4
+SELECT r.id, s.id FROM (SELECT y.id FROM t2 y JOIN t3 z ON z.id = y.id WHERE y.a > 0) r FULL JOIN (SELECT y.id FROM t2 y LEFT JOIN t3 z ON z.id = y.a WHERE z.d IS NOT NULL) s ON r.id = s.id
+# a condition that is checked twice needs its columns
+SELECT x.id, z.id FROM t1 y FULL JOIN t2 x ON y.id = x.id, t3 z WHERE z.d IS NOT NULL AND x.a = z.a
+SELECT x.id, y.v FROM t1 x LEFT JOIN t2 z ON x.id = z.id LEFT JOIN (SELECT a, min(v) AS v FROM t1 GROUP BY a) y ON y.a = z.a WHERE x.b <> 'b2'
+SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE EXISTS (SELECT 1 FROM t2 r LEFT JOIN t3 s ON r.a = s.id WHERE r.id = x.id AND s.a = 1)
+CREATE VIEW w3 AS SELECT y.a, y.c, z.d FROM t2 y JOIN t3 z ON z.id = y.id
+SELECT x.id, w3.c, w3.d FROM t1 x LEFT JOIN w3 ON x.id = w3.a
+CREATE VIEW w4 WITH (security_barrier) AS SELECT id, a FROM t2 WHERE a > 0
+SELECT x.id, w4.id FROM t1 x FULL JOIN w4 ON x.id = w4.a
 # locks
 \plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE
 SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE

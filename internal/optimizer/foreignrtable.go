@@ -85,8 +85,9 @@ func (t *foreignRTable) query(s *parser.SelectStmt, depth int) []foreignRTSlot {
 	return out
 }
 
-// numberForeignLeaves sets RTIndex of the leaves, which are in FROM order.
-func numberForeignLeaves(leaves []*ForeignScan, s *parser.SelectStmt, pulled []*pulledDerivedRel) {
+// numberForeignLeaves sets RTIndex of the leaves, which are in FROM order. It
+// returns the length of the range table.
+func numberForeignLeaves(leaves []*ForeignScan, s *parser.SelectStmt, pulled []*pulledDerivedRel) int {
 	t := &foreignRTable{pulled: pulled}
 	slots := t.query(s, 0)
 	used := map[int]bool{}
@@ -112,6 +113,7 @@ func numberForeignLeaves(leaves []*ForeignScan, s *parser.SelectStmt, pulled []*
 	for _, l := range leaves {
 		l.rtableLen = t.n
 	}
+	return t.n
 }
 
 // numberPulledSublinks appends the range tables of sublinks that became joins.

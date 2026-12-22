@@ -60,3 +60,19 @@ func (l *restrictInfoList) foreignClausePlaces(sjis []*SpecialJoinInfo, spans []
 		}
 	}
 }
+
+// semiAcrossOuterJoin reports a semijoin whose condition reads the nullable side
+// of an outer join. If its right side is made unique and joined first, the
+// condition is left for the outer join. There it has to be a filter, but is
+// taken for one of the ON conditions.
+func (s *searchCtx) semiAcrossOuterJoin(semi *SpecialJoinInfo) bool {
+	if s.clauses == nil || !s.clauses.foreign {
+		return false
+	}
+	for _, sj := range s.joinInfoList {
+		if (sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull) && relsOverlap(sj.SynRighthand, semi.SynLefthand|semi.MinLefthand) {
+			return true
+		}
+	}
+	return false
+}

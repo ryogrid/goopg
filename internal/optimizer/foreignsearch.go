@@ -179,6 +179,7 @@ func createForeignScanPlan(p *Path) Node {
 // reachable in more than one way.
 func planForeignLeaves(root Node, cat catalog.Catalog) error {
 	st := planStateOf(cat)
+	above := conditionsAboveLeaves(root)
 	forEachPlanNodeDeep(root, func(n Node) {
 		if st.fdwErr != nil {
 			return
@@ -191,6 +192,9 @@ func planForeignLeaves(root Node, cat catalog.Catalog) error {
 		rel.NCols = len(scan.schema)
 		rel.baseLeaf = n
 		c := newFdwRelContext(cat, rel, scan, quals)
+		if once := slices.DeleteFunc(slices.Clone(quals), above.checks); len(once) < len(quals) {
+			c.Needed = scan.need.columns(scan, once)
+		}
 		planned, local, err := func() (*ForeignScan, []Expr, error) {
 			if err := c.setForeignSize(); err != nil {
 				return nil, nil, err
@@ -220,6 +224,44 @@ func planForeignLeaves(root Node, cat catalog.Catalog) error {
 		}
 	})
 	return st.fdwErr
+}
+
+// checkedColumns are the references of conditions by position.
+type checkedColumns map[foreignRefPos]bool
+
+// conditionsAboveLeaves lists the columns in the conditions of a plan that are
+// not on a foreign scan. pushSingleSideQualsIntoInnerJoinInputs copies some of
+// them to the scan, and those still need their columns.
+func conditionsAboveLeaves(root Node) checkedColumns {
+	out := checkedColumns{}
+	note := func(e Expr) {
+		walkForeignExpr(e, func(x Expr) {
+			if cr, ok := x.(*ColumnRef); ok {
+				out[foreignRefPos{strings.ToLower(cr.Name), cr.Pos()}] = true
+			}
+		})
+	}
+	forEachPlanNodeDeep(root, func(n Node) {
+		if f, ok := n.(*Filter); ok {
+			if scan, _ := foreignLeafOf(n); scan == nil {
+				note(f.Predicate)
+			}
+		}
+		if j, ok := n.(*Join); ok && j.Predicate != nil {
+			note(j.Predicate)
+		}
+	})
+	return out
+}
+
+func (c checkedColumns) checks(e Expr) bool {
+	found := false
+	walkForeignExpr(e, func(x Expr) {
+		if cr, ok := x.(*ColumnRef); ok && c[foreignRefPos{strings.ToLower(cr.Name), cr.Pos()}] {
+			found = true
+		}
+	})
+	return found
 }
 
 // foreignNeed is what one query reads from the relations of its FROM list, as
@@ -419,7 +461,7 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 					if !whole && !by[""] && !by[alias] {
 						continue
 					}
-					walkExprTree(r.cols[i], func(e Expr) {
+					walkForeignExpr(r.cols[i], func(e Expr) {
 						if cr, ok := e.(*ColumnRef); ok {
 							refs.add("", cr.Name)
 						}
@@ -485,7 +527,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 	sublinks := make(map[int]bool)
 	for _, q := range quals {
 		refs := 0
-		walkExprTree(q, func(e Expr) {
+		walkForeignExpr(q, func(e Expr) {
 			if _, ok := e.(*ColumnRef); ok {
 				refs++
 			} else if _, ok := e.(*OuterColumnRef); ok {
@@ -529,9 +571,6 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		return
 	}
 	leaves := unannotatedForeign(from)
-	if len(leaves) == 0 {
-		return
-	}
 	need := &foreignNeed{}
 	need.addStatement(s)
 	for _, r := range ctx.pulledDerived {
@@ -547,7 +586,7 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 			own = append(own, l)
 		}
 	}
-	numberForeignLeaves(own, s, ctx.pulledDerived)
+	ctx.foreignNeed, ctx.foreignRTLen = need, numberForeignLeaves(own, s, ctx.pulledDerived)
 }
 
 // lockRank orders lock strengths as LockClauseStrength does.
@@ -586,4 +625,13 @@ func locksForeignRel(s *parser.SelectStmt, ctx *resolveContext) bool {
 		}
 	}
 	return false
+}
+
+// walkForeignExpr visits every expression of the same query level in e;
+// walkExprTree leaves out the operands of IN.
+func walkForeignExpr(e Expr, visit func(Expr)) {
+	walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(x Expr) bool {
+		visit(x)
+		return true
+	}})
 }

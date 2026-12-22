@@ -217,7 +217,7 @@ func (c *FdwRelContext) joinable() bool {
 // statement, so that its value can be a parameter.
 func onlyInitPlans(e Expr) bool {
 	ok := true
-	walkExprTree(e, func(x Expr) {
+	walkForeignExpr(e, func(x Expr) {
 		if sq, isSub := x.(*SubqueryExpr); isSub && sq.IsNonCorrelated {
 			return
 		}
@@ -304,20 +304,19 @@ func (s *searchCtx) foreignJoinNeed(c *FdwRelContext, relids RelSet) []bool {
 			open = append(open, ri.clause)
 		}
 	}
-	return foreignNeedAbove(c, done, open)
+	var quals []Expr
+	for _, list := range done {
+		quals = append(quals, list...)
+	}
+	return foreignNeedAbove(c, func(*foreignNeed) []Expr { return quals }, open)
 }
 
 // foreignNeedAbove finds the output columns that something other than the
-// conditions in done reads. Those are listed by position; a position without a
-// condition is one that is not done.
-func foreignNeedAbove(c *FdwRelContext, done map[int][]Expr, open []Expr) []bool {
+// conditions that are done reads, by the query they are in.
+func foreignNeedAbove(c *FdwRelContext, done func(*foreignNeed) []Expr, open []Expr) []bool {
 	out := make([]bool, len(c.Scan.schema))
 	for _, b := range c.BaseContexts() {
-		var quals []Expr
-		for _, list := range done {
-			quals = append(quals, list...)
-		}
-		read := b.Scan.need.columnsAbove(b.Scan, append(quals, b.Restrict...))
+		read := b.Scan.need.columnsAbove(b.Scan, append(slices.Clone(done(b.Scan.need)), b.Restrict...))
 		for i := range read {
 			if at := c.OutputColumn(b.Offset + i); at >= 0 && read[i] {
 				out[at] = true
@@ -325,7 +324,7 @@ func foreignNeedAbove(c *FdwRelContext, done map[int][]Expr, open []Expr) []bool
 		}
 	}
 	for _, e := range open {
-		walkExprTree(e, func(x Expr) {
+		walkForeignExpr(e, func(x Expr) {
 			if cr, ok := x.(*ColumnRef); ok {
 				if at := c.OutputColumn(cr.Index); at >= 0 {
 					out[at] = true
@@ -353,7 +352,7 @@ func (n *foreignNeed) columnsAbove(scan *ForeignScan, quals []Expr) []bool {
 	// if everything it reads is read by those of quals.
 	covered := map[foreignRefPos]bool{}
 	for _, q := range quals {
-		walkExprTree(q, func(e Expr) {
+		walkForeignExpr(q, func(e Expr) {
 			if x, ok := e.(*ColumnRef); ok {
 				covered[foreignRefPos{strings.ToLower(x.Name), x.Pos()}] = true
 			}
@@ -372,7 +371,7 @@ func (n *foreignNeed) columnsAbove(scan *ForeignScan, quals []Expr) []bool {
 	var same []Expr
 	for _, q := range quals {
 		names := map[string]bool{}
-		walkExprTree(q, func(e Expr) {
+		walkForeignExpr(q, func(e Expr) {
 			if cr, ok := e.(*ColumnRef); ok {
 				names[strings.ToLower(cr.Name)] = true
 			}

@@ -125,7 +125,7 @@ func (c *FdwRelContext) isConstant(column int) bool {
 		}
 		for _, side := range [][2]Expr{{eq.Left, eq.Right}, {eq.Right, eq.Left}} {
 			vars := false
-			walkExprTree(side[1], func(e Expr) {
+			walkForeignExpr(side[1], func(e Expr) {
 				if _, ok := e.(*ColumnRef); ok {
 					vars = true
 				}

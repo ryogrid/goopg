@@ -500,6 +500,10 @@ type resolveContext struct {
 	// they rename) and the bodies' resolved WHERE conjuncts, ANDed into this
 	// scope's WHERE by planSelect.
 	pulledDerived []*pulledDerivedRel
+	// foreignNeed and foreignRTLen are what the query reads and the length of its
+	// range table, for foreign scans (annotateForeignLeaves).
+	foreignNeed  *foreignNeed
+	foreignRTLen int
 	pulledQuals   []Expr
 	// pulledQualCtx maps each top-level conjunct of a pulled body's WHERE
 	// to the body context it was resolved in (M0146-0028f). The jointree
@@ -2101,7 +2105,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// R40/K69: a fully-stripped WHERE (stripForcingNullQuals elided
 		// the entire clause) leaves `node` as the bare join tree, never
 		// a Filter — the `whereQual == nil` arm below.
-		if f, ok := node.(*Filter); ok {
+		if n, err := pushForeignSubqueries(node, ctx, cat); err != nil {
+			return nil, err
+		} else if n != nil {
+			node = n
+		} else if f, ok := node.(*Filter); ok {
 			// Run the join-order search over the left-deep CROSS
 			// chain. Until M0127-P6.3 this door led to the
 			// subset-bitmask bushy DP (bushy.go, deleted); it now
@@ -2225,7 +2233,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
 		annotateForeignLeaves(node, s, ctx, cat)
-		if newChild, newPred := tryJoinSearch(node, nil, ctx, cat); newPred == nil {
+		if n, err := pushForeignSubqueries(node, ctx, cat); err != nil {
+			return nil, err
+		} else if n != nil {
+			node = n
+		} else if newChild, newPred := tryJoinSearch(node, nil, ctx, cat); newPred == nil {
 			node = newChild
 		} else if newChild != node {
 			node = &Filter{pos: node.Pos(), Child: newChild, Predicate: newPred}
@@ -2287,6 +2299,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// C-02c: the pass may splice out Filters whose every conjunct moved
 	// below, so it returns the replacement tree.
 	node = pushSingleSideQualsIntoInnerJoinInputs(node)
+	if n, err := pushForeignJoinTrees(node, ctx, cat); err != nil {
+		return nil, err
+	} else {
+		node = n
+	}
 	// M0145-0008o: PG's gating plan for pseudoconstant WHERE quals — an
 	// uncorrelated sublink conjunct becomes a Result's One-Time Filter above
 	// the scope's FROM tree instead of a per-row Filter (create_gating_plan).
