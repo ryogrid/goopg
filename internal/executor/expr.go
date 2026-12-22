@@ -14084,7 +14084,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 			}
 		}
-		for _, idx := range ctx.Catalog.AllIndexes() {
+		for _, idx := range ctx.Catalog.AllIndexes(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 			if idx.OID != targetOID {
 				continue
 			}

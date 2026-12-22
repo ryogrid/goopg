@@ -6715,8 +6715,10 @@ func (c *InMemory) DropDatabase(name string) error {
 		for key, op := range c.userOperators {
 			if op.DBOid == db {
 				delete(c.userOperators, key)
+				delete(c.operatorHeapTIDs, op.OID)
 			}
 		}
+		c.dropDatabaseForeignLocked(db)
 	}
 	c.dropDatabaseExtensionsLocked(name, NamespaceDBOid(c.databaseOid[name]))
 	delete(c.databases, name)

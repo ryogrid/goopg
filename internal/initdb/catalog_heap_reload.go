@@ -423,9 +423,7 @@ func reloadBootstrapSchemaRows(cat *catalog.InMemory, bootRows map[uint32]bootst
 // pg_attrdef rows live in each database's OWN heap (the write routes via
 // tableCatalogHeapDBOid = NamespaceDBOid(currentDB)); the main postgres DB's
 // rows land in base/DefaultDBOid/2604. Scan that heap plus each registered
-// user database's heap. Lookups are dbOid-agnostic (LookupTableByOIDAllDBs),
-// matching the old WAL replay, so a row is applied to whichever namespace its
-// table reloaded into.
+// user database's heap (tableOfHeapRow).
 func loadColumnDefaultsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
 	if cat == nil {
 		return nil
@@ -493,7 +491,7 @@ func loadColumnDefaultsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory
 		if ad.adrelid == 0 || ad.adnum < 1 || ad.adbin == "" {
 			continue
 		}
-		tbl, _, ok := cat.LookupTableByOIDAllDBs(ad.adrelid)
+		tbl, _, ok := tableOfHeapRow(cat, ad.adrelid, heapDBOid)
 		if !ok || tbl == nil {
 			continue // table dropped since the row was written
 		}
@@ -587,14 +585,14 @@ func loadInheritanceFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		byChild[ih.child] = append(byChild[ih.child], ih)
 	}
 	for childOID, edges := range byChild {
-		childTbl, _, ok := cat.LookupTableByOIDAllDBs(childOID)
+		childTbl, _, ok := tableOfHeapRow(cat, childOID, heapDBOid)
 		if !ok || childTbl == nil {
 			continue // child dropped since the rows were written
 		}
 		sort.Slice(edges, func(i, j int) bool { return edges[i].seqno < edges[j].seqno })
 		parents := make([]uint32, 0, len(edges))
 		for _, e := range edges {
-			parentTbl, _, pok := cat.LookupTableByOIDAllDBs(e.parent)
+			parentTbl, _, pok := tableOfHeapRow(cat, e.parent, heapDBOid)
 			if !pok {
 				continue // parent dropped since the row was written
 			}
@@ -759,7 +757,7 @@ func loadForeignKeysFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		byTable[fr.conrelid] = append(byTable[fr.conrelid], fr)
 	}
 	for conrelid, frs := range byTable {
-		tbl, _, ok := cat.LookupTableByOIDAllDBs(conrelid)
+		tbl, _, ok := tableOfHeapRow(cat, conrelid, heapDBOid)
 		if !ok || tbl == nil {
 			continue // table dropped since the rows were written
 		}
@@ -769,7 +767,7 @@ func loadForeignKeysFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		sort.Slice(frs, func(i, j int) bool { return frs[i].oid < frs[j].oid })
 		fks := make([]catalog.ForeignKey, 0, len(frs))
 		for _, fr := range frs {
-			refTbl, _, rok := cat.LookupTableByOIDAllDBs(fr.confrelid)
+			refTbl, _, rok := tableOfHeapRow(cat, fr.confrelid, heapDBOid)
 			if !rok || refTbl == nil {
 				// Referenced table is gone: drop the FK rather than restore it
 				// dangling. fkParentRel matches the parent by NAME
@@ -932,7 +930,7 @@ func loadCheckConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 		byTable[cr.conrelid] = append(byTable[cr.conrelid], cr)
 	}
 	for conrelid, crs := range byTable {
-		tbl, _, ok := cat.LookupTableByOIDAllDBs(conrelid)
+		tbl, _, ok := tableOfHeapRow(cat, conrelid, heapDBOid)
 		if !ok || tbl == nil {
 			continue // table dropped since the rows were written
 		}
@@ -1042,7 +1040,7 @@ func loadNotNullConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMe
 		byTable[nr.conrelid] = append(byTable[nr.conrelid], nr)
 	}
 	for conrelid, nrs := range byTable {
-		tbl, _, ok := cat.LookupTableByOIDAllDBs(conrelid)
+		tbl, _, ok := tableOfHeapRow(cat, conrelid, heapDBOid)
 		if !ok || tbl == nil {
 			continue // table dropped since the rows were written
 		}
@@ -1532,7 +1530,7 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 		if r.rulename != "_RETURN" || r.evClass < catalog.FirstUserOID || r.evAction == "" {
 			continue // bootstrap replication-view rules / non-SELECT rules
 		}
-		tbl, _, ok := cat.LookupTableByOIDAllDBs(r.evClass)
+		tbl, _, ok := tableOfHeapRow(cat, r.evClass, heapDBOid)
 		if !ok || tbl == nil {
 			continue // view dropped since the row was written
 		}
@@ -2313,7 +2311,7 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 		sr := raw.(seqRow)
 		d := sr.decoded
 		seqrelid := uint32(d[0].Int)
-		tbl, dbOid, ok := cat.LookupTableByOIDAllDBs(seqrelid)
+		tbl, dbOid, ok := tableOfHeapRow(cat, seqrelid, heapDBOid)
 		if !ok || tbl == nil || !tbl.IsSequence {
 			continue
 		}
@@ -2345,7 +2343,7 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 		}
 		// OWNED BY + identity/serial markers from pg_depend + attidentity.
 		if dep, ok := owned[seqrelid]; ok {
-			if ownTbl, _, ok2 := cat.LookupTableByOIDAllDBs(dep.refobjid); ok2 && ownTbl != nil &&
+			if ownTbl, _, ok2 := tableOfHeapRow(cat, dep.refobjid, heapDBOid); ok2 && ownTbl != nil &&
 				int(dep.refsubid) >= 1 && int(dep.refsubid) <= len(ownTbl.Columns) {
 				col := &ownTbl.Columns[dep.refsubid-1]
 				ownName := ownTbl.Name
@@ -2383,7 +2381,7 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 		// read back as the base integer type).
 		if p.ColSpelling != "" {
 			if dep, ok := owned[seqrelid]; ok {
-				if ownTbl, _, ok2 := cat.LookupTableByOIDAllDBs(dep.refobjid); ok2 && ownTbl != nil &&
+				if ownTbl, _, ok2 := tableOfHeapRow(cat, dep.refobjid, heapDBOid); ok2 && ownTbl != nil &&
 					int(dep.refsubid) >= 1 && int(dep.refsubid) <= len(ownTbl.Columns) {
 					ownTbl.Columns[dep.refsubid-1].Type.Name = p.ColSpelling
 				}
@@ -4771,7 +4769,7 @@ func loadPartitionKeysFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 		}
 		for _, r := range rows {
 			kr := r.(keyRow)
-			tbl, _, ok := cat.LookupTableByOIDAllDBs(kr.rel)
+			tbl, _, ok := tableOfHeapRow(cat, kr.rel, heapDBOid)
 			if !ok || tbl == nil || kr.def == "" {
 				continue
 			}

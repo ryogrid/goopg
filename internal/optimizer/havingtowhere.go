@@ -158,6 +158,9 @@ func havingClauseMovable(e parser.Expr, grouped map[string]bool, cat catalog.Cat
 // raw parse call: the volatile builtin list, then any volatile (or
 // unmarked) registered routine of that name.
 func parserFuncVolatile(fc *parser.FuncCall, cat catalog.Catalog) bool {
+	if fc.Operator != nil {
+		return userOperatorVolatile(fc, cat)
+	}
 	name := strings.ToLower(fc.Name.Name)
 	if pullupVolatileBuiltins[name] {
 		return true

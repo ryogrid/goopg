@@ -54,6 +54,7 @@ const (
 	pgAttributeOffIdentity   = 89
 	pgAttributeOffGenerated  = 90
 	pgAttributeOffIsDropped  = 91
+	pgAttributeOffCollation  = 96
 )
 
 // Namespace OIDs — matching upstream's bootstrap constants.
@@ -685,6 +686,12 @@ type PGAttributeRow struct {
 	// MissingVal is the attmissingval array's bytes, "" for none; filled by
 	// loadUserTablesFromHeap's full decode. P0-E32.
 	MissingVal string
+	// AttCollation is attcollation, decoded by the PG-physical decoder only.
+	AttCollation uint32
+	// StatTarget, Options and FDWOptions are attstattarget, attoptions and
+	// attfdwoptions, filled like MissingVal; the options are array literals.
+	StatTarget          *int
+	Options, FDWOptions string
 }
 
 // PGTypeRow is the v0 on-disk shape of one pg_type tuple.
@@ -1060,6 +1067,7 @@ func DecodePGAttributePhysicalRow(data []byte) (PGAttributeRow, error) {
 		AttIdentity:  data[pgAttributeOffIdentity],
 		AttGenerated: data[pgAttributeOffGenerated],
 		AttTypMod:    int32(binary.LittleEndian.Uint32(data[pgAttributeOffTypMod : pgAttributeOffTypMod+4])),
+		AttCollation: binary.LittleEndian.Uint32(data[pgAttributeOffCollation : pgAttributeOffCollation+4]),
 	}
 	if !r.AttIsDropped && r.AttTypID == 0 {
 		return r, fmt.Errorf("pg_attribute.atttypid: invalid 0")

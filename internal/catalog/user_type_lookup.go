@@ -1,6 +1,9 @@
 package catalog
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // UserTypeOID finds a user-defined type of one database by name, or the array
 // type over it for `name[]`; 0 when there is none.
@@ -31,9 +34,10 @@ func (c *InMemory) UserTypeOID(name string, dbOid uint32) uint32 {
 	return 0
 }
 
-// dropDatabaseTypesLocked forgets a dropped database's types: the lookups by
-// OID and by bare name search every database. Caller holds c.mu.
+// dropDatabaseTypesLocked forgets a dropped database's types and collations:
+// the lookups by OID and by bare name search every database. Caller holds c.mu.
 func (c *InMemory) dropDatabaseTypesLocked(db uint32) {
+	c.userCollations = slices.DeleteFunc(slices.Clone(c.userCollations), func(u *UserCollation) bool { return u.DBOid == db })
 	for k, t := range c.enumTypes {
 		if t.DBOid == db {
 			delete(c.enumTypes, k)

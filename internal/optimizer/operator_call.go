@@ -258,3 +258,21 @@ func operatorSelectivity(x *FuncCall, child Node) (float64, bool) {
 	}
 	return clauseSelectivity(&BinaryOp{pos: x.pos, Op: x.Op.Restrict, Left: x.Args[0], Right: x.Args[1]}, child), true
 }
+
+// userOperatorVolatile reports whether an operator expression that is not
+// resolved yet may call a volatile function: some operator of that name does.
+func userOperatorVolatile(fc *parser.FuncCall, cat catalog.Catalog) bool {
+	im := catalog.BaseInMemory(cat)
+	if im == nil {
+		return true
+	}
+	for _, op := range im.ListUserOperators() {
+		if op.Name != fc.Operator.Name {
+			continue
+		}
+		if r := im.Routines().LookupByOID(op.FuncOID); r != nil && (r.ReturnsSet || r.Volatile == "v" || r.Volatile == "") {
+			return true
+		}
+	}
+	return false
+}

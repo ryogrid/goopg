@@ -504,7 +504,7 @@ func (c *InMemory) PGForeignServerRowsForDBOid(dbOid uint32) [][]string {
 	var out [][]string
 	text := func(v *string) string {
 		if v == nil {
-			return ""
+			return VirtualNull
 		}
 		return *v
 	}
