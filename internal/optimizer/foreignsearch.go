@@ -39,6 +39,10 @@ func newFdwRelContext(cat catalog.Catalog, rel *RelOptInfo, scan *ForeignScan, q
 	}
 	if st := planStateOf(cat); st != nil {
 		c.Env.Settings = st.settings
+		if st.fdwMemo == nil {
+			st.fdwMemo = map[any]any{}
+		}
+		c.Env.Memo = st.fdwMemo
 	}
 	c.Pages, c.Tuples = foreignRelStats(scan.Table)
 	return c
@@ -81,7 +85,16 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	n.FdwExprs, n.FdwPrivate = fp.FdwExprs, fp.FdwPrivate
 	// The rows of the node, which local quals reduce further.
 	n.EstRelRows = int64(best.Rows)
-	return &n, fp.LocalQuals, nil
+	local := fp.LocalQuals[:len(fp.LocalQuals):len(fp.LocalQuals)]
+	for _, q := range fp.LocalJoinQuals {
+		if q, err = c.localJoinQual(q); err != nil {
+			return nil, nil, err
+		}
+		local = append(local, q)
+		// AddColumns ignores the columns of other relations.
+		AddColumns([]Expr{q}, n.Needed)
+	}
+	return &n, local, nil
 }
 
 // noteFdwError keeps the first error of a wrapper for the end of planning: the
@@ -111,7 +124,7 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 		}
 		found = true
 		c := newFdwRelContext(cat, rel, scan, quals)
-		c.Offset, c.QueryPathkeys = rel.baseOffset, queryPathkeys
+		c.search, c.Offset, c.QueryPathkeys = s, rel.baseOffset, queryPathkeys
 		if err := c.setForeignSize(); err != nil {
 			return false, noteFdwError(cat, err)
 		}

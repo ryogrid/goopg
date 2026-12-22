@@ -133,6 +133,10 @@ func stampPlanCost(n Node, p *Path) {
 	case PathForeign:
 		// The columns that the scan does not return are NULL.
 		pc.PlanWidth = p.Rel.Width
+	case PathPrebuilt:
+		if scan, ok := n.(*ForeignScan); ok && scan.CostSet {
+			pc.PlanWidth = scan.PlanWidth
+		}
 	}
 	setter.setPlanCost(pc)
 }

@@ -203,6 +203,9 @@ type searchCtx struct {
 	// "no special joins" — a simple inner-join-only FROM clause — which is
 	// the fast path equivalent of an empty list. M0128-P1.2.
 	joinInfoList []*SpecialJoinInfo
+	// fdwDerived has the side written first of the equivalence-class clauses
+	// that foreign relations have used (FdwRelContext.derive).
+	fdwDerived map[*restrictInfo]RelSet
 
 	// problemItems is the FROM-item run this problem searches, in order:
 	// item i owns relid 1<<i. Stamped by searchOneProblem beside the

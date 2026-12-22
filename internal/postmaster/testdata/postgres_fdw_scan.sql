@@ -320,3 +320,70 @@ SELECT a, b FROM colls ORDER BY b
 SELECT c1 FROM ft1 WHERE c1 > 990 ORDER BY c2, c1 DESC
 SELECT id, d FROM types ORDER BY d DESC
 SELECT a FROM (SELECT a FROM small ORDER BY a DESC) x
+# remote estimates
+CREATE TABLE few (a int, b int, t text)
+INSERT INTO few VALUES (1, 47, 'x'), (2, 48, '00048'), (3, NULL, NULL)
+ANALYZE few
+CREATE TABLE many AS SELECT g AS a, g % 100 AS b FROM generate_series(1, 5000) g
+ANALYZE many
+CREATE TABLE keyed (a int PRIMARY KEY, b int)
+INSERT INTO keyed SELECT a, a FROM many
+ANALYZE keyed
+ALTER FOREIGN TABLE ft1 OPTIONS (ADD use_remote_estimate 'true')
+EXPLAIN SELECT * FROM ft1
+EXPLAIN SELECT c1 FROM ft1 WHERE c1 = 5
+EXPLAIN SELECT * FROM ft1 WHERE c2 = 5 AND isodd(c1)
+EXPLAIN SELECT * FROM ft1 ORDER BY c3
+\sql SELECT * FROM ft1 ORDER BY c1
+\sql SELECT * FROM ft1 ORDER BY c3 COLLATE "C"
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1
+\sql SELECT * FROM few, ft1 WHERE ft1.c1 = few.b
+\sql SELECT * FROM few, ft1 WHERE few.b + 1 = ft1.c1
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 = 7
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c3 = few.t
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + few.a)
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > few.a
+\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 = few.a AND ft1.c5 > ft1.c4
+\sql SELECT * FROM ft1 x, ft1 y WHERE x.c1 = y.c2 AND x.c3 = '00005'
+\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND k.a = ft1.c1
+\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1
+\sql SELECT * FROM few LEFT JOIN ft1 ON few.b = ft1.c1
+\sql SELECT * FROM few WHERE EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)
+\sql SELECT * FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)
+\sql SELECT * FROM few f, few g, ft1 WHERE f.b = ft1.c1 AND g.a = ft1.c2
+\sql SELECT * FROM many m, ft1 WHERE m.a = ft1.c1 ORDER BY m.a
+\sql SELECT * FROM ft1, (SELECT max(b) AS m FROM few) x WHERE ft1.c1 = x.m
+\sql SELECT * FROM few o WHERE a = (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > o.a)
+SELECT few.a, c1, c3 FROM few, ft1 WHERE few.b = ft1.c1
+SELECT few.a, c1, c3 FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c3 = few.t
+SELECT few.a, c1, c2 FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + few.a)
+SELECT few.a, c1, c2 FROM few LEFT JOIN ft1 ON few.b = ft1.c1 AND ft1.c2 > 7 ORDER BY 1
+SELECT few.a FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)
+SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > o.a * 3) FROM few o
+SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + o.a)) FROM few o
+SELECT count(*), sum(m.a) FROM many m, ft1 WHERE m.a = ft1.c1
+\ext SELECT few.a, c1 FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 = $1::int | 7
+SELECT c1, few.a FROM ft1 LEFT JOIN few ON few.b = ft1.c1 WHERE c1 < 3
+\sql SELECT * FROM ft1 LEFT JOIN few ON few.b = ft1.c1 WHERE c1 < 3
+\sql SELECT * FROM few f LEFT JOIN ft1 ON ft1.c1 = f.b LEFT JOIN few g ON g.b = ft1.c2
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM few, ft1 WHERE few.b = ft1.c1
+PREPARE re(int) AS SELECT c1 FROM ft1 WHERE c1 = $1
+EXECUTE re(5)
+EXPLAIN (VERBOSE) EXECUTE re(5)
+SET plan_cache_mode = force_generic_plan
+EXPLAIN (VERBOSE) EXECUTE re(5)
+EXECUTE re(6)
+RESET plan_cache_mode
+DEALLOCATE re
+ALTER FOREIGN TABLE ft1 OPTIONS (SET use_remote_estimate 'false')
+ALTER SERVER s1 OPTIONS (ADD use_remote_estimate 'true')
+EXPLAIN SELECT c1 FROM ft1 WHERE c1 = 5
+EXPLAIN SELECT * FROM small WHERE a = 1
+EXPLAIN SELECT * FROM nosuch
+EXPLAIN SELECT * FROM bad WHERE a = 1
+CREATE ROLE nomap
+GRANT SELECT ON small TO nomap
+SET ROLE nomap
+SELECT * FROM small
+RESET ROLE
+ALTER SERVER s1 OPTIONS (DROP use_remote_estimate)

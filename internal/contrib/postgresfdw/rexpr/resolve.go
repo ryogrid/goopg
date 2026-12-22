@@ -50,6 +50,9 @@ type Scope struct {
 	// ParamTypes collects the types deduced for undeclared parameters, so that
 	// all expressions of a query agree. May be nil.
 	ParamTypes map[int]uint32
+	// JoinScope says that a column of none of Rels is one of another relation
+	// in the same query, whose value is as good as a parameter.
+	JoinScope bool
 }
 
 type resolver struct {
@@ -307,6 +310,9 @@ func (r *resolver) column(x *optimizer.ColumnRef) Node {
 			fail("column reference does not match the relation")
 		}
 		return r.c.ColumnVar(rel.RTIndex, rel.Table, i, x)
+	}
+	if r.s.JoinScope {
+		return r.outer(x, 1<<32|x.Index, x.Type)
 	}
 	fail("column of an unknown relation")
 	return nil

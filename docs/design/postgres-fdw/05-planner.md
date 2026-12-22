@@ -30,6 +30,8 @@ One object implements this interface and `FdwExecRoutine` (06 §1) and is regist
 relation's column offset, the range-table index, row mark, user, `relpages`/`reltuples`, and `FdwEnv` (catalog, settings, session). `ForeignPlan` returns the quals that stay local, expressions the
 wrapper evaluates at run time (`FdwExprs`, rewritten by later passes like any other expression) and private data. The local quals are a leaf-local `Filter` node above the
 scan, not a field of it, so every pass that knows filters works unchanged. For `use_remote_estimate` the wrapper asserts `FdwEnv.Session` to `*executor.Context` and uses its connection cache.
+In a join search it also has `ParamInfos` (the clauses other relations supply values for, grouped as `ParamPathInfo`), `MergeKeys` and `NewParamPath`; `ForeignPlan.LocalJoinQuals` are the
+clauses of such a path that stay local. goopg can plan a relation more than once in a statement, so `FdwEnv.Memo` keeps the answers of remote EXPLAINs until its end.
 
 The needed attributes are computed from the statement as written (`foreignNeed`), since goopg has no `attr_needed`: references outside WHERE and ON, and conjuncts that are not restrictions of the relation. Where it cannot tell it asks for
 all columns: parenthesised joins, NATURAL joins, column alias lists, locking clauses, and sources of UPDATE, DELETE and MERGE.
@@ -83,7 +85,8 @@ leaf used for local tables is not used.
 - Paths: unsorted, plus `add_paths_with_pathkeys_for_rel` for query pathkeys and, with remote estimates, for useful merge orders.
   Sort keys must have shippable, foreign-collation-safe expressions and *shippable* operator families — built-in or in a listed extension (`is_foreign_pathkey`).
 - Parameterised paths only with `use_remote_estimate`, as upstream. They are executed by the existing
-  `Join{NestedLoop, Lateral}` contract, since `nliInner` accepts index scans only.
+  `Join{NestedLoop, Lateral}` contract, since `nliInner` accepts index scans only (`createNestLoopForeignPlan`). There is no Memoize above them,
+  and none is built for a relation whose own restrictions contain a subquery.
 
 Rows and layout: base and join `ForeignScan`s return goopg's **full-width binding layout** with
 unfetched columns NULL. Nothing above a pushed join has to be rewritten.
@@ -137,6 +140,8 @@ If one foreign path covers the whole query it replaces the `LockRows` node (FINA
 
 DDL on servers, mappings, wrappers or foreign-table options invalidates cached plans through `OnCommitDDL`.
 The plan cache is shared between sessions and its key has no role. So plans with a foreign scan are not cached at all: which of them depend on the role or on a remote estimate is known to the wrapper only (upstream marks role dependence with `PlannedStmt.dependsOnRole`).
+A statement with parameters is therefore planned for their values each time, like a custom plan: the values are constants in the remote query, a NULL and `plan_cache_mode = force_generic_plan` excepted.
+There is no switch to a generic plan after five executions.
 Within one statement a plan can run more than once (subplans, PL/pgSQL loops); `FdwPrivate` is immutable after planning.
 
 ## 8. Acceptance

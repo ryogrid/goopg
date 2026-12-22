@@ -257,6 +257,15 @@ func (o *foreignScanOp) Close() error {
 	return nil
 }
 
+// scansForeignTable reports a foreign scan with at most a filter above it.
+func scansForeignTable(n optimizer.Node) bool {
+	if f, ok := n.(*optimizer.Filter); ok {
+		n = f.Child
+	}
+	_, ok := n.(*optimizer.ForeignScan)
+	return ok
+}
+
 // foreignFilterIsTrue reports the filter that planning leaves above a foreign
 // scan whose wrapper took every condition.
 func foreignFilterIsTrue(f *optimizer.Filter) bool {

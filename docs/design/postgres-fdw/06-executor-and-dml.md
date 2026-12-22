@@ -31,17 +31,19 @@ Cursors rather than one streamed result are required because several scans inter
 
 - Connection, remote `START TRANSACTION` and the *cursor number* are taken in Begin (:1537-1546), as upstream; only `DECLARE` waits for the first `Next`.
 - Rescan: parameters unchanged and only one batch fetched → replay the batch; otherwise `MOVE BACKWARD ALL` or close and re-create,
-  following :1650.  The second `Open` of the operator means rescan; `classifySubPlan` treats it as `rescanReOpen`.
+  following :1650.  The second `Open` of the operator means rescan; `classifySubPlan` treats it as `rescanReOpen`. Whether parameters changed is found by comparing their texts. A lateral join
+  leaves its foreign scan open between outer rows; other rescans close it first and so get a new cursor number.
 - `EXPLAIN` without ANALYZE does not run the scan (with `use_remote_estimate` planning itself sends remote EXPLAINs).
 - `End` closes the cursor. goopg calls `Close` on operators after an error too, without saying so; `End` must look at the connection's state and the
   statement context, do nothing if either has failed, and never block.
+- A portal that goes away with an aborted transaction closes its scan without talking to the server.
 - Portals keep the scan open across statements; the statement context is read again at every fetch.
 
 ### Value conversion
 
 Remote session settings (`configure_remote_session`) make text output canonical. Input uses
-`copyTextToDatum` + `coerceRowForConstraintChecks`, the pair COPY uses; conversion errors get the CONTEXT line of `conversion_error_callback` (:7753).
-Parameters use `datumToCopyText` with ISO date style, postgres interval style and `extra_float_digits` 3 regardless of the local session (`set_transmission_modes` :3928).
+`copyTextToDatum` + `coerceRowForConstraintChecks`, the pair COPY uses, behind `executor.ForeignInput`; conversion errors get the CONTEXT line of `conversion_error_callback` (:7753).
+Parameters use `executor.ForeignOutput`, which is `datumToCopyText` with ISO date style, postgres interval style and `extra_float_digits` 3 regardless of the local session (`set_transmission_modes` :3928).
 A table-driven round-trip test covers every built-in type, arrays, enums, ranges, domains and composites, in both directions.
 
 ## 3. Which foreign tables can be modified

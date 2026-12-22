@@ -66,6 +66,7 @@ type planState struct {
 	// caller falls back to another plan on any error.
 	foreignLeaves bool
 	fdwErr        error
+	fdwMemo       map[any]any
 	// lock is what locking clauses cover in the query level being planned, and
 	// passLock what the level about to be planned inherits.
 	lock     lockScope

@@ -251,6 +251,13 @@ func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
 		}
 		return out
 	}
+	if p != nil && p.fdwParam != nil {
+		out := make(map[*restrictInfo]bool, len(p.fdwParam.Clauses))
+		for _, c := range p.fdwParam.Clauses {
+			out[c.ri] = true
+		}
+		return out
+	}
 	if p == nil || len(p.IndexClauses) == 0 {
 		return nil
 	}

@@ -60,6 +60,10 @@ var fdwScanDiffers = differs(map[string][]string{
 		`SELECT f4, f8, ba, d, tiz, ts, tsz, iv, da, tza, tr FROM types WHERE id = 1`,
 	},
 	"EXPLAIN writes the filter or the join differently for local tables too": {
+		`EXPLAIN SELECT * FROM ft1 WHERE c2 = 5 AND isodd(c1)`,
+		`\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + few.a)`,
+		`\sql SELECT * FROM few f, few g, ft1 WHERE f.b = ft1.c1 AND g.a = ft1.c2`,
+		`\sql SELECT * FROM keyed k, ft1 WHERE k.b = 5 AND ft1.c2 = k.b AND k.a = ft1.c1`,
 		`\sql SELECT * FROM small WHERE isodd(a)`, `\sql SELECT b FROM small WHERE isodd(a) AND a > 1`, `\sql SELECT b FROM small WHERE random() > 2 AND a = 1`,
 		`\sql SELECT * FROM ft1 WHERE c1 = c2 AND isodd(c1) AND c2 = 5`, `\sql SELECT * FROM ft1 ORDER BY c3 COLLATE "C"`,
 		`\sql SELECT * FROM ft1 WHERE isodd(c1) ORDER BY c1`, `\sql SELECT * FROM (SELECT * FROM ft1 ORDER BY c1 OFFSET 0) x WHERE isodd(c2)`,
@@ -72,6 +76,16 @@ var fdwScanDiffers = differs(map[string][]string{
 	"DISTINCT and window functions sort what is sorted": {
 		`\sql SELECT DISTINCT c1 FROM ft1 ORDER BY c1`, `\sql SELECT c2, row_number() OVER (ORDER BY c1) FROM ft1`,
 	},
+	"joins are not pushed down": {`\sql SELECT * FROM ft1 x, ft1 y WHERE x.c1 = y.c2 AND x.c3 = '00005'`},
+	"goopg also plans the subquery by itself, and asks for its costs": {
+		`\sql SELECT * FROM few WHERE EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
+		`\sql SELECT * FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
+		`SELECT few.a FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
+	},
+	"goopg has no Memoize above a foreign scan": {
+		`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM few, ft1 WHERE few.b = ft1.c1`,
+	},
+	"a generic plan is made, with estimates, for each execution": {`EXECUTE re(6)`},
 	"conditions that contradict each other are sent": {`\sql SELECT * FROM ft1 WHERE c1 = 1 AND c1 = 2`},
 	"a scan that a false condition prevents is not started": {
 		`SELECT * FROM small WHERE now() < '1990-01-01'`,
@@ -80,6 +94,8 @@ var fdwScanDiffers = differs(map[string][]string{
 		`EXECUTE p(NULL)`, `\ext SELECT * FROM small WHERE a = $1::int | NULL`,
 	},
 	"goopg runs a subquery again with other cursors, or not at all for a value it had, and ends it after the statement": {
+		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > o.a * 3) FROM few o`,
+		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + o.a)) FROM few o`,
 		`SELECT l.a, (SELECT b FROM small2 s WHERE s.a = l.a) FROM loc l`,
 		`SELECT l.a, (SELECT count(*) FROM (SELECT * FROM small2 s OFFSET 0) x WHERE x.a > 1 OR l.a IS NULL) FROM loc l`,
 		`SELECT l.a, x.b FROM loc l, LATERAL (SELECT b FROM small2 s WHERE s.a >= l.a ORDER BY a LIMIT 1) x`,

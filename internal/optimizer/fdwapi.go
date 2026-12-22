@@ -41,6 +41,8 @@ type FdwEnv struct {
 	Cat      catalog.Catalog
 	Session  FdwSession
 	Settings PlannerSettings
+	// Memo is the wrapper's for as long as the statement is being planned.
+	Memo map[any]any
 }
 
 // InMemory is the catalog the Get functions of foreign_get.go take.
@@ -71,12 +73,17 @@ type FdwRelContext struct {
 	Tuples float64
 	// Private is fdw_private of the relation.
 	Private any
+
+	search *searchCtx // nil outside a join search
 }
 
 // ForeignPlan is what GetForeignPlan decides about a ForeignScan.
 type ForeignPlan struct {
 	// LocalQuals are the conjuncts of Restrict to check after the scan.
 	LocalQuals []Expr
+	// LocalJoinQuals are the clauses of the path's FdwParamInfo to check
+	// after the scan.
+	LocalJoinQuals []Expr
 	// FdwExprs are expressions the wrapper evaluates while it runs the scan.
 	// Later passes rewrite them like any expression of the plan.
 	FdwExprs []Expr
