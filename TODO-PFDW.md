@@ -130,7 +130,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [x] P13-0 User-defined operators in the parser; `CREATE DATABASE TEMPLATE` clones extensions and foreign objects
 - [ ] P13-1 Upstream `postgres_fdw.sql` burn-down (loopback and against real PostgreSQL)
 - [ ] P13-2 `query_cancel`, `eval_plan_qual`, `001_auth_scram`
-- [ ] P13-3 User documentation, `docs/design/README.md` entry, ledger rows
+- [~] P13-3 User documentation, `docs/design/README.md` entry, ledger rows. Done: the guide `docs/reference/postgres-fdw.md` and the entry. Open: ledger rows and the list of differences in the guide, after P12-1, P13-1 and P13-2 are merged
 - [ ] G13 Final gate
 
 ## Open differences
