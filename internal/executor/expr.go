@@ -12241,6 +12241,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	if after, ok := strings.CutPrefix(name, "pg_catalog."); ok {
 		name = after
 	}
+	if strings.HasPrefix(name, "pg_") || strings.HasPrefix(name, "lo_") {
+		if err := checkBuiltinExecute(ctx, name, len(x.Args)); err != nil {
+			return Datum{}, err
+		}
+	}
 	// Strip a *user* schema qualifier for the amcheck scalar builtins. Unlike
 	// most builtins, pg_amcheck qualifies bt_index_check / bt_index_parent_check
 	// with the amcheck extension's install schema (e.g. `"public".bt_index_check`),
@@ -12628,11 +12633,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// pg_reload_conf() → bool (misc/signalfuncs.c): signal the postmaster
 		// to re-read the configuration files — postgresql.conf, then
 		// postgresql.auto.conf, which is how ALTER SYSTEM values take effect.
-		// EXECUTE is revoked from PUBLIC (system_functions.sql), so a
-		// non-superuser gets the function's permission error. M0122-0008.
-		if ctx != nil && ctx.NonSuperuserRole != "" {
-			return Datum{}, &ExecError{Code: "42501", Pos: x.Pos(), Message: "permission denied for function pg_reload_conf"}
-		}
+		// M0122-0008.
 		if ctx == nil || ctx.ReloadConfig == nil {
 			return NewBoolDatum(false), nil
 		}

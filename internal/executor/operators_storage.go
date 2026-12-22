@@ -2845,6 +2845,19 @@ func checkVirtualViewFunction(ctx *Context, tbl *catalog.Table) error {
 	return checkRevokedFunctionExecute(ctx, procOIDShowReplicationOriginStatus, "pg_show_replication_origin_status")
 }
 
+// checkBuiltinExecute is the EXECUTE check for a call of a built-in function.
+// Only those that system_functions.sql revokes from PUBLIC can fail it. It comes
+// before the arguments are looked at: PostgreSQL checks when the plan starts.
+func checkBuiltinExecute(ctx *Context, name string, nargs int) error {
+	if ctx == nil || ctx.NonSuperuserRole == "" {
+		return nil
+	}
+	if oid := catalog.RevokedBuiltinProc(name, nargs); oid != 0 {
+		return checkRevokedFunctionExecute(ctx, oid, name)
+	}
+	return nil
+}
+
 // checkRevokedFunctionExecute checks the current role's EXECUTE privilege on
 // a built-in function that system_functions.sql revokes from PUBLIC: without
 // a stored ACL, only its owner (the bootstrap superuser) and superusers have

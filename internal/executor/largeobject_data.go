@@ -579,26 +579,9 @@ func evalLargeObjectFunc(name string, args []Datum, ctx *Context) (Datum, error)
 	return Datum{}, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s does not exist", name)}
 }
 
-// loServerFileCheck is the EXECUTE check PG gets from system_functions.sql's
-// REVOKE EXECUTE ON FUNCTION lo_import / lo_export FROM public: only a
-// superuser may call them.
-func loServerFileCheck(ctx *Context, fn string) error {
-	im, err := privilegeCatalog(fn, ctx, 0)
-	if err != nil {
-		return err
-	}
-	if !im.IsSuperuser(currentRoleOID(im, ctx)) {
-		return &ExecError{Code: "42501", Message: "permission denied for function " + fn}
-	}
-	return nil
-}
-
 // evalLoImport is be_lo_import / be_lo_import_with_oid: a server file
 // becomes a new large object.
 func evalLoImport(args []Datum, ctx *Context) (Datum, error) {
-	if err := loServerFileCheck(ctx, "lo_import"); err != nil {
-		return Datum{}, err
-	}
 	if err := loPreventReadOnly(ctx, "lo_import()"); err != nil {
 		return Datum{}, err
 	}
@@ -624,9 +607,6 @@ func evalLoImport(args []Datum, ctx *Context) (Datum, error) {
 // evalLoExport is be_lo_export: the object's bytes are written to a new
 // server file (mode 0644 under the server's umask).
 func evalLoExport(args []Datum, ctx *Context) (Datum, error) {
-	if err := loServerFileCheck(ctx, "lo_export"); err != nil {
-		return Datum{}, err
-	}
 	loid := uint32(loIntArg(args[0]))
 	if err := loOpenCheck(ctx, loid, false); err != nil {
 		return Datum{}, err
