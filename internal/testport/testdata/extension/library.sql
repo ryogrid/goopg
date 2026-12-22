@@ -53,3 +53,15 @@ set postgres_fdw.nosuch to default;
 drop function if exists h2();
 create function h2() returns fdw_handler language c as '$libdir/postgres_fdw','postgres_fdw_handler';
 \sf h2
+\c
+set plpgsql.q = 1;
+select * from pg_get_loaded_modules();
+do $$ begin end $$;
+select * from pg_get_loaded_modules();
+set plpgsql.q = 2;
+\c
+create function pl() returns int language plpgsql as 'begin return 1; end';
+select * from pg_get_loaded_modules();
+\c
+select pl();
+select * from pg_get_loaded_modules();

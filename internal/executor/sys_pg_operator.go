@@ -48,7 +48,7 @@ func PGOperatorColumnsPG18() []catalog.Column {
 }
 
 // operatorResultTypeOID resolves oprresult from the operator's function:
-// the user routine registry by OID, else the hand-curated builtin set.
+// the user routine registry by OID, else pg_proc's initial contents.
 // 0 for a shell (FuncOID=0) — PG shell rows carry InvalidOid there too.
 func operatorResultTypeOID(cat catalog.Catalog, funcOID uint32) uint32 {
 	if funcOID == 0 {
@@ -59,10 +59,8 @@ func operatorResultTypeOID(cat catalog.Catalog, funcOID uint32) uint32 {
 			return catalog.TypeNameToOID(r.ReturnType.Name)
 		}
 	}
-	if bp, ok := catalog.LookupBuiltinProcByOID(funcOID); ok {
-		return catalog.TypeNameToOID(bp.RetType)
-	}
-	return 0
+	oid, _ := catalog.ProcResultType(funcOID)
+	return oid
 }
 
 // buildPGOperatorRow builds the pg_operator row for a user (or shell)

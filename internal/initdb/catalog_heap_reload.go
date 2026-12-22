@@ -19,6 +19,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/extension"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/nodes"
@@ -4478,12 +4479,6 @@ func reloadUserExtensionsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, c
 func reloadUserExtensionsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, dbName string) error {
 	extCols := executor.PGExtensionColumnsPG18()
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3079, Fork: storage.MainFork}
-	type extRec struct {
-		oid     uint32
-		name    string
-		schema  string
-		version string
-	}
 	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_extension",
 		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
 			natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
@@ -4491,24 +4486,60 @@ func reloadUserExtensionsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 			if derr := executor.DecodeRowIntoMctxPGTuple(decoded, extCols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
 				return nil, false, derr
 			}
-			nsOID := uint32(decoded[3].Int)
-			schema := cat.SchemaNameForOID(nsOID)
-			if schema == "" {
-				schema = "public"
-			}
-			return extRec{
-				oid:     uint32(decoded[0].Int),
-				name:    decoded[1].StringValue(),
-				schema:  schema,
-				version: decoded[5].StringValue(),
+			return catalog.Extension{
+				OID:          uint32(decoded[0].Int),
+				Name:         decoded[1].StringValue(),
+				Owner:        uint32(decoded[2].Int),
+				NamespaceOID: uint32(decoded[3].Int),
+				Relocatable:  decoded[4].BoolValue(),
+				Version:      decoded[5].StringValue(),
+				Database:     dbName,
 			}, false, nil
 		})
 	if err != nil {
 		return err
 	}
 	for _, raw := range rows {
-		r := raw.(extRec)
-		cat.CreateExtensionDuringRecovery(r.name, r.schema, r.version, dbName, r.oid)
+		e := raw.(catalog.Extension)
+		if old, ok := cat.LookupExtension(e.Name, dbName); ok {
+			// plpgsql, which every database starts with.
+			cat.UpdateExtension(old.OID, dbName, func(x *catalog.Extension) { *x = e })
+		} else if _, err := cat.CreateExtension(e); err != nil {
+			return err
+		}
+		// Comments are not stored; this is the one CREATE EXTENSION made.
+		if x, ok := extension.Find(e.Name); ok && e.OID >= catalog.FirstUserOID {
+			cat.SetComment(3079, e.OID, 0, x.Comment, catalog.NamespaceDBOid(heapDBOid))
+		}
+	}
+	return reloadExtensionMembersFromHeap(mgr, cat, clog, heapDBOid)
+}
+
+// reloadExtensionMembersFromHeap reads the pg_depend rows that make objects
+// members of an extension. initdb's own are known to the catalog.
+func reloadExtensionMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
+	cols := executor.PGDependColumnsPG18()
+	type member struct {
+		obj catalog.ObjectAddress
+		ext uint32
+	}
+	rows, err := scanOwnAndLegacyCatalogRows(mgr, cat, clog, heapDBOid, 2608, "pg_depend",
+		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
+			decoded := make(executor.Row, len(cols))
+			if derr := executor.DecodeRowIntoMctxPGTuple(decoded, cols, ht.Data, ht.Bitmap, int(ht.Header.Infomask2&storage.HeapNattsMask), nil); derr != nil {
+				return nil, false, derr
+			}
+			if decoded[6].StringValue() != "e" || uint32(decoded[1].Int) < catalog.FirstUserOID {
+				return nil, false, errSkipBuiltinRow
+			}
+			return member{catalog.ObjectAddress{Class: uint32(decoded[0].Int), OID: uint32(decoded[1].Int)}, uint32(decoded[4].Int)}, false, nil
+		})
+	if err != nil {
+		return err
+	}
+	for _, raw := range rows {
+		m := raw.(member)
+		cat.SetExtensionMember(catalog.NamespaceDBOid(heapDBOid), m.obj, m.ext)
 	}
 	return nil
 }

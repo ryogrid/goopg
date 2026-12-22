@@ -157,18 +157,25 @@ would dump members twice), and consulted by:
   dependents (servers → user mappings, foreign tables), members removed;
 - `ALTER EXTENSION x ADD/DROP member` (used by the 1.1→1.2 script).
 
-Inside a transaction block goopg defers `DROP FUNCTION` to COMMIT, so after the
-1.1→1.2 script both `get_connections` signatures would be visible until then.
-Lookups must exclude pending drops of the own transaction.
-`pgDependRuntimeRowsForDBOid` returns early when `SequenceParamsFunc` is nil; the
-new rows are produced before that check.
+Inside a transaction block goopg defers `DROP FUNCTION` to COMMIT. A script's
+`DROP FUNCTION` runs at once instead, so that the 1.1→1.2 script leaves one
+`get_connections`; the undo journal restores it on ROLLBACK.
+
+The cascade of `DROP EXTENSION` and the refusal to drop a member use P1's
+`performDeletions` (`executor/drop_foreign.go`). `DROP TYPE ... CASCADE` and the like,
+which have their own code, do not look at the membership of what they drop along.
 
 ### `ALTER EXTENSION`
 
-Real grammar for `UPDATE [TO v]`, `SET SCHEMA`, and `ADD`/`DROP` of every member kind
-of `gram.y` that goopg can resolve to an object address. Upstream's regression file needs
-FUNCTION, OPERATOR, AGGREGATE, OPERATOR CLASS, OPERATOR FAMILY and TEXT SEARCH CONFIGURATION. A kind that
-cannot be resolved raises 0A000 instead of the present silent no-op.
+Grammar for `UPDATE [TO v]`, `SET SCHEMA`, and `ADD`/`DROP` of every member kind
+of `gram.y`. The parser holds the member as the DROP statement that would name it.
+Resolved are relations, types and domains, routines and aggregates, schemas, languages,
+wrappers, servers, operators, operator classes and families, and text search
+configurations and dictionaries. The remaining kinds (cast, transform, collation,
+conversion, text search parser and template, access method, event trigger) raise 0A000.
+
+`SET SCHEMA` raises 0A000 for a member whose own `ALTER ... SET SCHEMA` has no effect in
+goopg: types, aggregates, operators, operator classes and families.
 
 ### Catalog functions
 
@@ -196,11 +203,8 @@ Resolution at call time: library base name → module → symbol. Outcomes:
 - library not known to goopg at all → today's stub behaviour is kept, because
   regression cases depend on it. Narrowing the stub is out of scope.
 
-Dispatch sites: `dispatchStoredRoutineByLanguage`
-(`plpgsql_runtime.go:623`), `operators_user_srf_scan.go:49`,
-`operators_project_set.go:284`. Default arguments (`check_conn boolean DEFAULT
-false`) and OUT parameters must work through both call forms; scalar calls do
-not fill defaults today.
+Default arguments (`check_conn boolean DEFAULT false`) and OUT parameters work in the
+select list and in FROM. The code is in `executor/cfunction.go`.
 
 Symbols: `postgres_fdw_handler`, `postgres_fdw_validator`,
 `postgres_fdw_get_connections`, `postgres_fdw_get_connections_1_2`,

@@ -13,73 +13,53 @@ import (
 	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
 )
 
-func evalPgPrewarm(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+func init() {
+	RegisterCFunction("pg_prewarm", "pg_prewarm", CFunction{Scalar: pgPrewarm})
+}
+
+func pgPrewarm(ctx *Context, args []Datum) (Datum, error) {
 	invalid := func(msg, hint string) error {
-		return &ExecError{Code: "22023", Pos: x.Pos(), Message: msg, Hint: hint}
+		return &ExecError{Code: "22023", Message: msg, Hint: hint}
 	}
-	arg := func(i int) (Datum, bool, error) {
-		if i >= len(x.Args) {
-			return NullDatum, false, nil
-		}
-		v, err := evalExprSlot(x.Args[i], slot, ctx)
-		return v, true, err
-	}
-	relArg, _, err := arg(0)
-	if err != nil {
-		return NullDatum, err
-	}
+	relArg, modeArg, forkArg, firstArg, lastArg := args[0], args[1], args[2], args[3], args[4]
 	if relArg.IsNull() {
 		return NullDatum, invalid("relation cannot be null", "")
 	}
-	mode := "buffer"
-	if v, given, err := arg(1); err != nil {
-		return NullDatum, err
-	} else if given {
-		if v.IsNull() {
-			return NullDatum, invalid("prewarm type cannot be null", "")
-		}
-		mode = v.StringValue()
+	if modeArg.IsNull() {
+		return NullDatum, invalid("prewarm type cannot be null", "")
 	}
+	mode := modeArg.StringValue()
 	switch mode {
 	case "prefetch", "read", "buffer":
 	default:
 		return NullDatum, invalid("invalid prewarm type", `Valid prewarm types are "prefetch", "read", and "buffer".`)
 	}
-	forkName := "main"
-	if v, given, err := arg(2); err != nil {
-		return NullDatum, err
-	} else if given {
-		if v.IsNull() {
-			return NullDatum, invalid("relation fork cannot be null", "")
-		}
-		forkName = v.StringValue()
+	if forkArg.IsNull() {
+		return NullDatum, invalid("relation fork cannot be null", "")
 	}
+	forkName := forkArg.StringValue()
 	fork, ok := parseForkName(forkName)
 	if !ok {
 		// forkname_to_number
 		return NullDatum, invalid("invalid fork name", `Valid fork names are "main", "fsm", "vm", and "init".`)
 	}
 
-	oid, ok, err := resolveRegclassOID(x.Args[0], slot, ctx)
-	if err != nil {
-		return NullDatum, err
-	}
+	oid := uint32(relArg.Int)
 	cat, isMem := ctx.Catalog.(*catalog.InMemory)
-	if !ok || !isMem || ctx.Pool == nil {
-		return NullDatum, &ExecError{Code: "42P01", Pos: x.Pos(),
+	if !isMem || ctx.Pool == nil {
+		return NullDatum, &ExecError{Code: "42P01",
 			Message: fmt.Sprintf("could not open relation with OID %d", oid)}
 	}
-	rel, ok := relationStorageForOID(cat, oid)
+	rel, ok := relationStorageForOID(cat, oid, ctx.CurrentDatabaseOid)
 	if !ok {
 		if rel, ok = seedRelationStorage(ctx, oid); !ok {
 			// RELKIND_HAS_STORAGE fails for views, composite types,
 			// partitioned tables and foreign tables.
-			return NullDatum, &ExecError{Code: "42809", Pos: x.Pos(),
-				Message: fmt.Sprintf("relation \"%s\" does not have storage", prewarmRelName(cat, oid))}
+			return NullDatum, &ExecError{Code: "42809",
+				Message: fmt.Sprintf("relation \"%s\" does not have storage", prewarmRelName(cat, oid, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)))}
 		}
 	}
 	rel.Fork = fork
@@ -94,18 +74,14 @@ func evalPgPrewarm(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 	}
 	nblocks := int64(nb)
 	first, last := int64(0), nblocks-1
-	if v, given, err := arg(3); err != nil {
-		return NullDatum, err
-	} else if given && !v.IsNull() {
-		first = v.Int
+	if !firstArg.IsNull() {
+		first = firstArg.Int
 		if first < 0 || first >= nblocks {
 			return NullDatum, invalid(fmt.Sprintf("starting block number must be between 0 and %d", nblocks-1), "")
 		}
 	}
-	if v, given, err := arg(4); err != nil {
-		return NullDatum, err
-	} else if given && !v.IsNull() {
-		last = v.Int
+	if !lastArg.IsNull() {
+		last = lastArg.Int
 		if last < 0 || last >= nblocks {
 			return NullDatum, invalid(fmt.Sprintf("ending block number must be between 0 and %d", nblocks-1), "")
 		}
@@ -127,8 +103,8 @@ func evalPgPrewarm(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, e
 	return Datum{Kind: KindInt, Int: done}, nil
 }
 
-func prewarmRelName(cat *catalog.InMemory, oid uint32) string {
-	if t, ok := cat.LookupTableByOID(oid); ok {
+func prewarmRelName(cat *catalog.InMemory, oid, dbOid uint32) string {
+	if t, ok := cat.LookupTableByOID(oid, dbOid); ok {
 		return t.Name
 	}
 	return fmt.Sprint(oid)

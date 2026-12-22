@@ -208,3 +208,49 @@ CREATE OR REPLACE FUNCTION public.h2()
  RETURNS fdw_handler
  LANGUAGE c
 AS '$libdir/postgres_fdw', $function$postgres_fdw_handler$function$
+\c
+You are now connected to database "postgres" as user "postgres".
+set plpgsql.q = 1;
+SET
+select * from pg_get_loaded_modules();
+ module_name | version | file_name 
+-------------+---------+-----------
+(0 rows)
+
+do $$ begin end $$;
+WARNING:  42602: invalid configuration parameter name "plpgsql.q", removing it
+DETAIL:  "plpgsql" is now a reserved prefix.
+DO
+select * from pg_get_loaded_modules();
+ module_name | version | file_name  
+-------------+---------+------------
+ plpgsql     | 18.3    | plpgsql.so
+(1 row)
+
+set plpgsql.q = 2;
+ERROR:  42602: invalid configuration parameter name "plpgsql.q"
+DETAIL:  "plpgsql" is a reserved prefix.
+\c
+You are now connected to database "postgres" as user "postgres".
+create function pl() returns int language plpgsql as 'begin return 1; end';
+CREATE FUNCTION
+select * from pg_get_loaded_modules();
+ module_name | version | file_name  
+-------------+---------+------------
+ plpgsql     | 18.3    | plpgsql.so
+(1 row)
+
+\c
+You are now connected to database "postgres" as user "postgres".
+select pl();
+ pl 
+----
+  1
+(1 row)
+
+select * from pg_get_loaded_modules();
+ module_name | version | file_name  
+-------------+---------+------------
+ plpgsql     | 18.3    | plpgsql.so
+(1 row)
+

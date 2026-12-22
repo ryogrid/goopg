@@ -2,7 +2,6 @@ package parser
 
 import (
 	"fmt"
-	"reflect"
 	"testing"
 )
 
@@ -15,10 +14,10 @@ func TestParseAlterExtension(t *testing.T) {
 		}
 		return stmts[0]
 	}
-	if s := one("ALTER EXTENSION postgres_fdw UPDATE").(*AlterExtensionStmt); s.Name != "postgres_fdw" || s.Versions != nil {
+	if s := one("ALTER EXTENSION postgres_fdw UPDATE").(*AlterExtensionStmt); s.Name != "postgres_fdw" || s.Options.Has("version") {
 		t.Errorf("%+v", s)
 	}
-	if s := one("ALTER EXTENSION x UPDATE TO '1.1' TO v2").(*AlterExtensionStmt); !reflect.DeepEqual(s.Versions, []string{"1.1", "v2"}) {
+	if s := one("ALTER EXTENSION x UPDATE TO '1.1' TO v2").(*AlterExtensionStmt); fmt.Sprint(s.Options.Repeated()) != "34 true" {
 		t.Errorf("%+v", s)
 	}
 	if s := one(`ALTER EXTENSION "X" SET SCHEMA s`).(*AlterExtensionSchemaStmt); s.Name != "X" || s.Schema != "s" {

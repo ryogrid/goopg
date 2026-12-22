@@ -987,3 +987,30 @@ func routeExpr(src string, toks []Token) (Expr, bool, error) {
 	}
 	return sel.Targets[0].Expr, true, nil
 }
+
+// ScriptStmt is one statement of a script and where it starts.
+type ScriptStmt struct {
+	SQL string
+	Pos int
+}
+
+// SplitScript separates the statements of an SQL script without parsing them.
+func SplitScript(src string) ([]ScriptStmt, error) {
+	toks, err := Lex(src)
+	if err != nil {
+		return nil, err
+	}
+	var out []ScriptStmt
+	for _, f := range SplitStatements(toks) {
+		first := firstMeaningful(f)
+		if first == nil {
+			continue
+		}
+		end := len(src)
+		if last := f[len(f)-1]; last.Kind == TokenSymbol && last.Value == ";" {
+			end = last.Pos
+		}
+		out = append(out, ScriptStmt{SQL: strings.TrimSpace(src[first.Pos:end]), Pos: first.Pos})
+	}
+	return out, nil
+}

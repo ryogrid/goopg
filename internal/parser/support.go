@@ -3858,6 +3858,12 @@ func extCascade(pos int) extOp {
 	return func(e *CreateExtensionStmt) { e.once("cascade", pos); e.Cascade = true }
 }
 
+func newAlterExtensionStmt(pos int, name string, opts any) *AlterExtensionStmt {
+	s := &AlterExtensionStmt{pos: pos, Name: name}
+	applyExtOpts(&s.Options, opts)
+	return s
+}
+
 // extContents is ALTER EXTENSION ... ADD / DROP of a member.
 func extContents(pos int, name string, add bool, member Stmt) *AlterExtensionContentsStmt {
 	return &AlterExtensionContentsStmt{pos: pos, Name: name, Add: add, Member: member}

@@ -50,6 +50,17 @@ func (ctx *Context) LoadLibrary(m *extension.Module) {
 	}
 }
 
+// loadPLpgSQL loads plpgsql.so when the session first uses the language.
+func (ctx *Context) loadPLpgSQL() {
+	if ctx == nil || ctx.plpgsqlLoaded {
+		return
+	}
+	ctx.plpgsqlLoaded = true
+	if m, ok := extension.FindModule("plpgsql"); ok {
+		ctx.LoadLibrary(m)
+	}
+}
+
 // lookupCFunction finds the implementation of a LANGUAGE c routine and loads its
 // library. known is false for a library that goopg does not dispatch through;
 // such functions keep their stub (dispatchStoredRoutineByLanguage).
@@ -151,7 +162,11 @@ func coerceCArgs(r *catalog.Routine, args []Datum, pos int, ctx *Context) ([]Dat
 	for i, a := range args {
 		if i < len(types) && !a.IsNull() {
 			var err error
-			if a, err = evalCast(a, types[i].Name, pos, ctx); err != nil {
+			if t := types[i].Name; a.Kind == KindString && strings.HasPrefix(t, "reg") {
+				if a, err = regIdentifierInput(a, t, ctx, pos); err != nil {
+					return nil, err
+				}
+			} else if a, err = evalCast(a, types[i].Name, pos, ctx); err != nil {
 				return nil, err
 			}
 		}

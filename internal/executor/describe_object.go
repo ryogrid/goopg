@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -18,7 +19,8 @@ const (
 
 // describeObject is objectaddress.c getObjectDescription for the object
 // classes goopg can name: relations (with getRelationDescription's kind word,
-// and "column … of …" for a column), roles, policies, schemas and databases.
+// and "column … of …" for a column), roles, policies, schemas, databases,
+// extensions and what can belong to one.
 // ok is false for any other class and for a missing object — pg_describe_object
 // then returns NULL, as PG does for an object that does not exist (missing_ok).
 // M0095-0004m3a.
@@ -80,6 +82,23 @@ func describeObject(ctx *Context, classID, objID uint32, objSubID int32) (string
 			return "", false
 		}
 		return "database " + name, true
+	case pgProcRelOID:
+		schema, name, args, ok := catalog.RegprocedureNameParts(objID, routineRegistry(ctx))
+		if !ok { // an aggregate
+			break
+		}
+		visible := func(schema string) bool { return RegObjectSchemaVisible(ctx, schema) }
+		return "function " + regOutQualified(schema, name, !visible(schema)) + "(" + regprocedureArglist(args, visible) + ")", true
+	case pgTypeRelOID:
+		name := RegtypeName(ctx.Catalog, objID, func(schema string) bool { return !RegObjectSchemaVisible(ctx, schema) })
+		return "type " + name, name != strconv.FormatUint(uint64(objID), 10)
+	case pgExtensionRelOID:
+		e, ok := im.ExtensionByOID(objID, ctx.CurrentDatabase)
+		return "extension " + e.Name, ok
+	}
+	d := &foreignDDL{ctx: ctx, im: im, dbOid: catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)}
+	if m := d.memberByAddress(catalog.ObjectAddress{Class: classID, OID: objID}); m != nil {
+		return m.desc, true
 	}
 	return "", false
 }

@@ -1317,6 +1317,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
 	inTypes, inNames := routineInputParams(r)
+	ctx.loadPLpgSQL()
 	// STRICT: if any argument is NULL, return empty set without executing the body.
 	if r.Strict {
 		for _, arg := range args {
@@ -1641,6 +1642,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	if strings.ToLower(r.Language) != "plpgsql" {
 		return Datum{}, &ExecError{Code: "0A000", Pos: pos, Message: fmt.Sprintf("function language %q is not executable in v0", r.Language)}
 	}
+	ctx.loadPLpgSQL()
 	// STRICT: if any argument is NULL, return NULL without executing the body.
 	if r.Strict {
 		for _, arg := range args {
@@ -3721,6 +3723,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		// postgres/src/backend/commands/trigger.c ExecCallTriggerFunc.
 		return nil, false, nil
 	}
+	ctx.loadPLpgSQL()
 	block, err := parsePLpgSQLBody(r.Body)
 	if err != nil {
 		return nil, false, &ExecError{Code: "P0000", Message: fmt.Sprintf("invalid trigger body for %s: %v", r.QualifiedName(), err)}

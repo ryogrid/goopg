@@ -91,12 +91,12 @@
 %type <ival>	trig_timing
 %type <b>	opt_initially
 %type <expr>	opt_trig_when
-%type <strs>	opt_trig_args trig_arg_list drop_arg_types oper_argtypes opt_policy_to policy_role_list
+%type <strs>	opt_trig_args trig_arg_list drop_arg_types aggr_arg_types oper_argtypes opt_policy_to policy_role_list
 %type <str>	ext_name opt_policy_as opt_policy_for
 %type <strs>	trigger_toggle trigger_target
 %type <str>	opt_trigger_mode
-%type <strs>	alter_ext_opts fn_body_list
-%type <nodes>	ext_opts alter_seq_opts
+%type <strs>	fn_body_list
+%type <nodes>	ext_opts alter_ext_opts alter_seq_opts
 %type <stmt>	copy_inner
 %type <strs>	opt_copy_cols
 %type <ival>	copy_dir
@@ -111,7 +111,7 @@
 %type <str>	type_set_arg
 %type <node>	ext_opt
 %type <expr>	opt_policy_using opt_policy_check
-%type <str>	ext_member_kind drop_compat_kind opclass_or_family drop_arg_type op_run op_char
+%type <str>	ext_member_kind drop_compat_kind opclass_or_family drop_arg_type aggr_arg_type op_run op_char
 %type <qn>	any_operator_name qual_op
 %type <str>	trig_arg comment_text alter_routine_kind alter_fn_owner
 %type <fargs>	opt_comment_args

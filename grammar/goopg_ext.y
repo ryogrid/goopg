@@ -3112,7 +3112,7 @@ drop_misc_stmt:
 	/* AGGREGATE and OPERATOR carry a signature; the names list is single. */
 	/* An aggregate keeps only its FIRST argument type (the AST comment on
 	   DropCompatStmt.ArgTypes says so, and parseDropAggregate reads one). */
-	| DROP AGGREGATE opt_if_exists_drop qualified_name '(' drop_arg_types ')' opt_drop_behavior
+	| DROP AGGREGATE opt_if_exists_drop qualified_name '(' aggr_arg_types ')' opt_drop_behavior
 			{ $$ = dropWithArgs($<p>1, "aggregate", $3, $4, firstArg($6), dropBehavior($8)) }
 	| DROP OPERATOR opt_if_exists_drop any_operator_name oper_argtypes opt_drop_behavior
 			{ $$ = dropWithArgs($<p>1, "operator", $3, $4, $5, dropBehavior($6)) }
@@ -3210,6 +3210,17 @@ drop_arg_types:
 		drop_arg_type                        { $$ = []string{$1} }
 	| drop_arg_types ',' drop_arg_type       { $$ = append($1, $3) }
 
+/* aggr_args, of which only the types are kept. */
+aggr_arg_types:
+		aggr_arg_type                        { $$ = []string{$1} }
+	| aggr_arg_types ',' aggr_arg_type       { $$ = append($1, $3) }
+
+aggr_arg_type:
+		drop_arg_type                        { $$ = $1 }
+	| fn_param_name fn_type                  { $$ = typeNameOf($2) }
+	| VARIADIC fn_type                       { $$ = typeNameOf($2) }
+	| VARIADIC fn_param_name fn_type         { $$ = typeNameOf($3) }
+
 /* DROP OPERATOR's signature is NOT drop_arg_types: gram.y gives it its own
    oper_argtypes (gram.y:9095) whose ONE-argument alternative is an ereport,
    not a reduction — `drop operator === (int4)` is "missing argument", not a
@@ -3281,7 +3292,7 @@ ext_opt:
    of AlterObjectSchemaStmt. */
 alter_extension_stmt:
 		ALTER EXTENSION ColId UPDATE alter_ext_opts
-			{ $$ = &AlterExtensionStmt{pos: $<p>1, Name: $3, Versions: $5} }
+			{ $$ = newAlterExtensionStmt($<p>1, $3, $5) }
 	| ALTER EXTENSION ColId SET SCHEMA ColId
 			{ $$ = &AlterExtensionSchemaStmt{pos: $<p>1, Name: $3, Schema: $6} }
 	| ALTER EXTENSION ColId ADD_P ext_member
@@ -3290,8 +3301,8 @@ alter_extension_stmt:
 			{ $$ = extContents($<p>1, $3, false, $5) }
 
 alter_ext_opts:
-		/* empty */                  { $$ = []string(nil) }
-	| alter_ext_opts TO ext_name     { $$ = append($1, $3) }
+		/* empty */                  { $$ = nil }
+	| alter_ext_opts TO ext_name     { $$ = append($1, extVersion($3, $<p>2)) }
 
 /* The member is held as the DROP statement that names it. */
 ext_member:
@@ -3307,8 +3318,8 @@ ext_member:
 					$$ = NewDropProcedureStmt($<p>1, false, objectNameFromQn($2), nil, $3, DropDefault, $1)
 				}
 			}
-	| AGGREGATE qualified_name '(' drop_arg_types ')'
-			{ $$ = dropWithArgs($<p>1, "aggregate", false, $2, firstArg($4), DropDefault) }
+	| AGGREGATE qualified_name '(' aggr_arg_types ')'
+			{ $$ = dropWithArgs($<p>1, "aggregate", false, $2, $4, DropDefault) }
 	| OPERATOR any_operator_name oper_argtypes
 			{ $$ = dropWithArgs($<p>1, "operator", false, $2, $3, DropDefault) }
 	| OPERATOR opclass_or_family qualified_name USING ColId

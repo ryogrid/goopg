@@ -262,6 +262,9 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, err
 	}
 	o.noteTempNamespaceAccess()
+	if err := o.checkDropsNoMember(o.plan.Stmt); err != nil {
+		return nil, err
+	}
 	switch s := o.plan.Stmt.(type) {
 	case *parser.CreateTableStmt:
 		return nil, o.execCreateTable(s)
@@ -420,112 +423,15 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execAlterTSConfig(s)
 	case *parser.AlterTSDictStmt:
 		return nil, o.execAlterTSDict(s)
+	case *parser.AlterExtensionStmt:
+		return nil, o.execAlterExtension(s)
+	case *parser.AlterExtensionSchemaStmt:
+		return nil, o.execAlterExtensionSchema(s)
+	case *parser.AlterExtensionContentsStmt:
+		return nil, o.execAlterExtensionContents(s)
 	}
 	return nil, &ExecError{Code: "0A000", Pos: o.plan.Pos(), Message: fmt.Sprintf("DDL %T not supported in v0 executor", o.plan.Stmt)}
 }
-
-// knownExtensions maps a lowercase extension name to its default version.
-// goopg ships only the built-in extensions whose SQL surface it actually
-// implements; CREATE EXTENSION of any other name errors as if the control
-// file were missing, mirroring PG. M0110-0003.
-var knownExtensions = map[string]string{
-	"amcheck":    "1.4", // PG 18 contrib/amcheck default version
-	"pg_prewarm": "1.2", // contrib/pg_prewarm (pg_prewarm function only; M0149-0029)
-	"hstore":     "1.8", // contrib/hstore (the type and its text I/O; M0149-0046f)
-
-	// src/test/modules/injection_points (attach/detach/wakeup; M0149-0079a)
-	"injection_points": "1.0",
-}
-
-// availableExtensionComments are the control files' `comment` fields, for
-// pg_available_extensions. plpgsql has no knownExtensions entry (initdb
-// installs it, so CREATE EXTENSION reports "already exists") but PG lists it
-// as available too. M0149-0039.
-var availableExtensionComments = map[string]string{
-	"amcheck":          "functions for verifying relation integrity",
-	"pg_prewarm":       "prewarm relation data",
-	"hstore":           "data type for storing sets of (key, value) pairs",
-	"injection_points": "Test code for injection points",
-	"plpgsql":          "PL/pgSQL procedural language",
-}
-
-func init() {
-	catalog.AvailableExtensionsFunc = func() [][3]string {
-		out := make([][3]string, 0, len(knownExtensions)+1)
-		for name, ver := range knownExtensions {
-			out = append(out, [3]string{name, ver, availableExtensionComments[name]})
-		}
-		return append(out, [3]string{"plpgsql", "1.0", availableExtensionComments["plpgsql"]})
-	}
-}
-
-// execCreateExtension handles CREATE EXTENSION by inserting a pg_extension
-// catalog row via the runtime registry (Catalog.CreateExtension). It mirrors
-// PG's CreateExtension (commands/extension.c): an unknown extension errors as
-// if its control file is missing; the install namespace defaults to public.
-// M0110-0003 — wires pg_amcheck's "is amcheck installed?" probe; promotes the
-// pg_amcheck 002_nonesuch TAP test.
-func (o *ddlOp) execCreateExtension(s *parser.CreateExtensionStmt) error {
-	// CreateExtension checks for an installed extension of that name before
-	// it reads any control file (commands/extension.c, get_extension_oid), so
-	// CREATE EXTENSION plpgsql — installed at initdb, no goopg control file —
-	// reports "already exists" exactly as PG does. M0149-0001g slice 29.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && im.ExtensionOID(s.Name, o.ctx.CurrentDatabase) != 0 {
-		if s.IfNotExists {
-			o.ctx.AddNotice(fmt.Sprintf("extension %q already exists, skipping", s.Name))
-			return nil
-		}
-		return &ExecError{Code: "42710", Pos: s.Pos(), Message: fmt.Sprintf("extension %q already exists", s.Name)}
-	}
-	defaultVersion, known := knownExtensions[strings.ToLower(s.Name)]
-	if !known {
-		// PG: errcode_for_file_access on ENOENT → ERRCODE_UNDEFINED_FILE (58P01).
-		return &ExecError{
-			Code:    "58P01",
-			Pos:     s.Pos(),
-			Message: fmt.Sprintf("could not open extension control file: extension %q is not available", s.Name),
-		}
-	}
-	version := s.Version
-	if version == "" {
-		version = defaultVersion
-	}
-	schema := s.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	created, err := o.ctx.Catalog.CreateExtension(s.Name, schema, version, o.ctx.CurrentDatabase, s.IfNotExists)
-	if err != nil {
-		// Only failure mode is a duplicate without IF NOT EXISTS.
-		return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
-	}
-	if !created {
-		// IF NOT EXISTS on an installed extension: upstream CreateExtension
-		// (commands/extension.c) returns before any catalog insert after
-		// ereport(NOTICE, "extension \"%s\" already exists, skipping").
-		// Skipping also keeps a duplicate row out of the pg_extension heap.
-		// M0119-0006bs.
-		o.ctx.AddNotice(fmt.Sprintf("extension %q already exists, skipping", s.Name))
-		return nil
-	}
-	// M0130-S3: journal the extension as a real pg_extension heap row
-	// so it survives restart and is visible on a PG standby.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		extOID := im.ExtensionOID(s.Name, o.ctx.CurrentDatabase)
-		nsOID := im.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if err := writeExtensionCatalogRow(o.ctx, extOID, nsOID, s.Name, version); err != nil {
-			return fmt.Errorf("pg_extension journal: %w", err)
-		}
-		// The script's C functions become pg_proc rows a PG standby can
-		// resolve (M0149-0029e).
-		if err := writeExtensionMemberProcs(o.ctx, im, strings.ToLower(s.Name), extOID, nsOID); err != nil {
-			return err
-		}
-	}
-	return nil
-	}
-
-	// execDropExtension handles DROP EXTENSION [IF EXISTS] name.
 
 // inPlaceTablespacesEnabled reports the session-effective
 // allow_in_place_tablespaces GUC. Defaults to false when no GetSetting hook is
@@ -3479,6 +3385,7 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 		return &ExecError{Code: "0A000", Pos: s.Pos(),
 			Message: fmt.Sprintf("DO block language %q is not supported in v0", s.Language)}
 	}
+	o.ctx.loadPLpgSQL()
 	block, err := plpgsql.Parse(s.Body)
 	if err != nil {
 		return &ExecError{Code: "P0000", Pos: s.Pos(),
@@ -20207,6 +20114,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			r.Body = s.Name.Name
 		}
 	}
+	replaced := routineToReplace(o.ctx, rs, r)
 	created, err := rs.Create(r, s.OrReplace)
 	if err != nil {
 		// ErrRoutineExists → SQLSTATE 42723 (duplicate function).
@@ -20233,8 +20141,14 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if werr := o.walLogCreateRoutine(created); werr != nil {
 		return werr
 	}
-	if lang == "c" {
+	if err := o.recordRoutineMembership(created, replaced); err != nil {
+		return err
+	}
+	switch lang { // the language's validator
+	case "c":
 		return o.checkCFunction(created)
+	case "plpgsql":
+		o.ctx.loadPLpgSQL()
 	}
 	return nil
 }
@@ -20997,6 +20911,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		Volatile:        "v", // procedures default to volatile
 		Config:          catalog.ApplyFunctionConfigOps(nil, configOps),
 	}
+	replaced := routineToReplace(o.ctx, rs, r)
 	created, err := rs.Create(r, s.OrReplace)
 	if err != nil {
 		if errors.Is(err, catalog.ErrRoutineExists) {
@@ -21012,6 +20927,9 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 	}
 	if werr := o.walLogCreateRoutine(created); werr != nil {
 		return werr
+	}
+	if err := o.recordRoutineMembership(created, replaced); err != nil {
+		return err
 	}
 	return nil
 }
@@ -21211,6 +21129,14 @@ func (o *ddlOp) execDropFunction(s *parser.DropFunctionStmt) error {
 	}
 
 	if r := dropFunctionTarget(rs, s, dbOid); r != nil {
+		if o.ctx.CurrentExtension != 0 {
+			// The rest of the script must not see the function any more.
+			d, err := o.foreignDDL()
+			if err != nil {
+				return err
+			}
+			return o.performDeletions([]*dropObject{d.dropFunctionObject(o, r)}, s.Behavior)
+		}
 		if err := o.dropRoutineWrappers(r, s.Behavior); err != nil {
 			return err
 		}
@@ -24140,6 +24066,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	switch objType {
 	case "foreign table", "server", "foreign-data wrapper":
 		return o.dropForeignObjects(s)
+	case "extension":
+		return o.execDropExtension(s)
 	}
 
 	// DROP SCHEMA [IF EXISTS] name [CASCADE|RESTRICT] — M0097-0020.
@@ -24160,6 +24088,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			if !s.IfExists && !schemaRegistered {
 				return &ExecError{Code: "3F000", Pos: s.Pos(),
 					Message: fmt.Sprintf("schema %q does not exist", schemaName)}
+			}
+			if err := o.dropSchemaExtensions(schemaName, s.Behavior); err != nil {
+				return err
 			}
 			if s.Behavior == parser.DropCascade {
 				// Collect routines to drop for NOTICE detail.
@@ -24711,6 +24642,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			if o.dropSchemaQualifiedNotice(name) {
 				continue
 			}
+			name = registeredSequenceName(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			// Wrong-relkind guard: a name that resolves to an existing
 			// catalog relation which isn't a sequence gets 42809, not the
 			// registry-miss 42704 below. Different message template than
@@ -25149,29 +25081,6 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					return nil
 				}
 			}
-		case "extension":
-			// M0130-S3: DROP EXTENSION stamps xmax on the pg_extension
-			// heap row so the drop survives restart.
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				name := s.Names[0].String()
-				extOID := im.ExtensionOID(name, o.ctx.CurrentDatabase)
-				if extOID == 0 {
-					if s.IfExists {
-						o.ctx.AddNotice(fmt.Sprintf("extension %q does not exist, skipping", name))
-						return nil
-					}
-					return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("extension %q does not exist", name)}
-				}
-				// The row's recorded scope names the heap that holds it
-				// (pg_extension is per-database; M0119-0006bs).
-				_, scopeDB, _ := im.DropExtension(name, o.ctx.CurrentDatabase)
-				if catalogHeapSyncAvailable(o.ctx) {
-					deleteExtensionCatalogRow(o.ctx, extOID, extensionScopeHeapDBOid(im, scopeDB))
-					deleteExtensionMemberProcs(o.ctx, strings.ToLower(name), extOID, extensionScopeHeapDBOid(im, scopeDB))
-				}
-				return nil
-			}
-
 		case "event trigger":
 			// Drop the dump-visible pg_event_trigger registry entry (DU-002,
 			// M0119-0004) so a dropped event trigger stops round-tripping
@@ -25917,6 +25826,19 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				if b, ok := catalog.LookupBuiltinProc(s.OpFuncName.Name); ok {
 					funcOID = b.OID
 					funcRetType = b.RetType
+				} else {
+					var operands []uint32
+					for _, t := range []string{leftArg, rightArg} {
+						if oid := operandTypeOID(o.ctx, t); oid != 0 {
+							operands = append(operands, oid)
+						}
+					}
+					if oid, ok := catalog.LookupProcForNode(s.OpFuncName.Name, operands); ok {
+						funcOID = oid
+						if ret, _ := catalog.ProcResultType(oid); ret == catalog.TypeNameToOID("bool") {
+							funcRetType = "bool"
+						}
+					}
 				}
 			}
 			schema := s.ObjName.Schema
@@ -27495,6 +27417,11 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		if oid == 0 {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("extension %q does not exist", s.ObjName.Name)}
+		}
+		if e, ok := im.ExtensionByOID(oid, o.ctx.CurrentDatabase); ok {
+			if err := o.checkCommentObjectOwnerOID(e.Owner, "extension", e.Name); err != nil {
+				return err
+			}
 		}
 		im.SetComment(oidPgExtension, oid, 0, s.Description, commentDBOid(o.ctx))
 	case "collation":

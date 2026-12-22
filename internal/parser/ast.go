@@ -1926,12 +1926,11 @@ func (s *CreateExtensionStmt) Has(option string) bool { return slices.Contains(s
 // Repeated returns the position of the first option written twice.
 func (s *CreateExtensionStmt) Repeated() (pos int, ok bool) { return s.repeated - 1, s.repeated > 0 }
 
-// AlterExtensionStmt is ALTER EXTENSION name UPDATE [TO version]. Versions has
-// every TO written; more than one is an error of the executor's.
+// AlterExtensionStmt is ALTER EXTENSION name UPDATE [TO version].
 type AlterExtensionStmt struct {
-	pos      int
-	Name     string
-	Versions []string
+	pos     int
+	Name    string
+	Options CreateExtensionStmt // at most a version
 }
 
 func (s *AlterExtensionStmt) Pos() int  { return s.pos }

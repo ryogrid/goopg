@@ -577,6 +577,7 @@ type Context struct {
 	LoadModule       func(module string) []*misc.ValidationError
 	LoadedModules    func() []string
 	CheckSettingName func(name string) error
+	plpgsqlLoaded    bool
 
 	// ReloadConfig re-reads the configuration files into the running server
 	// (pg_reload_conf(); upstream SIGHUPs the postmaster). Wired by the
@@ -1129,6 +1130,10 @@ type Context struct {
 	// and SET SESSION AUTHORIZATION are refused. NonSuperuserRole carries the
 	// owner's privileges for the same span. M0146-0157.
 	SecurityDefinerUser string
+
+	// CurrentExtension is the extension whose script is running
+	// (extension.c CurrentExtensionObject), 0 outside one.
+	CurrentExtension uint32
 
 	// SetSessionAuthorization, when non-nil, updates the per-connection
 	// NonSuperuserRole when SET SESSION AUTHORIZATION is executed via the

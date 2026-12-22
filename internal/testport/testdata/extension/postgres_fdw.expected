@@ -1,0 +1,597 @@
+-- The postgres_fdw extension as psql, the catalogs and the client commands
+-- show it.
+\pset null '(null)'
+Null display is "(null)".
+\dx
+                          List of installed extensions
+  Name   | Version | Default version |   Schema   |         Description          
+---------+---------+-----------------+------------+------------------------------
+ plpgsql | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+(1 row)
+
+CREATE EXTENSION postgres_fdw;
+CREATE EXTENSION
+\dx
+                                        List of installed extensions
+     Name     | Version | Default version |   Schema   |                    Description                     
+--------------+---------+-----------------+------------+----------------------------------------------------
+ plpgsql      | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+ postgres_fdw | 1.2     | 1.2             | public     | foreign-data wrapper for remote PostgreSQL servers
+(2 rows)
+
+\dx+ postgres_fdw
+      Objects in extension "postgres_fdw"
+               Object description               
+------------------------------------------------
+ foreign-data wrapper postgres_fdw
+ function postgres_fdw_disconnect(text)
+ function postgres_fdw_disconnect_all()
+ function postgres_fdw_get_connections(boolean)
+ function postgres_fdw_handler()
+ function postgres_fdw_validator(text[],oid)
+(6 rows)
+
+\df
+                                                                                                               List of functions
+ Schema |             Name             | Result data type |                                                                             Argument data types                                                                             | Type 
+--------+------------------------------+------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------
+ public | postgres_fdw_disconnect      | boolean          | text                                                                                                                                                                        | func
+ public | postgres_fdw_disconnect_all  | boolean          |                                                                                                                                                                             | func
+ public | postgres_fdw_get_connections | SETOF record     | check_conn boolean DEFAULT false, OUT server_name text, OUT user_name text, OUT valid boolean, OUT used_in_xact boolean, OUT closed boolean, OUT remote_backend_pid integer | func
+ public | postgres_fdw_handler         | fdw_handler      |                                                                                                                                                                             | func
+ public | postgres_fdw_validator       | void             | text[], oid                                                                                                                                                                 | func
+(5 rows)
+
+\df+ postgres_fdw_handler
+                                                                                              List of functions
+ Schema |         Name         | Result data type | Argument data types | Type | Volatility | Parallel |  Owner   | Security | Leakproof? | Access privileges | Language |    Internal name     | Description 
+--------+----------------------+------------------+---------------------+------+------------+----------+----------+----------+------------+-------------------+----------+----------------------+-------------
+ public | postgres_fdw_handler | fdw_handler      |                     | func | volatile   | unsafe   | postgres | invoker  | no         | (null)            | c        | postgres_fdw_handler | (null)
+(1 row)
+
+\dew+
+                                              List of foreign-data wrappers
+     Name     |  Owner   |       Handler        |       Validator        | Access privileges | FDW options | Description 
+--------------+----------+----------------------+------------------------+-------------------+-------------+-------------
+ postgres_fdw | postgres | postgres_fdw_handler | postgres_fdw_validator | (null)            |             | (null)
+(1 row)
+
+SELECT * FROM pg_available_extensions WHERE name = 'postgres_fdw';
+     name     | default_version | installed_version |                      comment                       
+--------------+-----------------+-------------------+----------------------------------------------------
+ postgres_fdw | 1.2             | 1.2               | foreign-data wrapper for remote PostgreSQL servers
+(1 row)
+
+SELECT name, version, installed, superuser, trusted, relocatable, schema, requires
+  FROM pg_available_extension_versions WHERE name = 'postgres_fdw' ORDER BY version;
+     name     | version | installed | superuser | trusted | relocatable | schema | requires 
+--------------+---------+-----------+-----------+---------+-------------+--------+----------
+ postgres_fdw | 1.0     | f         | t         | f       | t           | (null) | (null)
+ postgres_fdw | 1.1     | f         | t         | f       | t           | (null) | (null)
+ postgres_fdw | 1.2     | t         | t         | f       | t           | (null) | (null)
+(3 rows)
+
+SELECT * FROM pg_extension_update_paths('postgres_fdw') ORDER BY 1, 2;
+ source | target |     path      
+--------+--------+---------------
+ 1.0    | 1.1    | 1.0--1.1
+ 1.0    | 1.2    | 1.0--1.1--1.2
+ 1.1    | 1.0    | (null)
+ 1.1    | 1.2    | 1.1--1.2
+ 1.2    | 1.0    | (null)
+ 1.2    | 1.1    | (null)
+(6 rows)
+
+SELECT extname, extowner::regrole, extnamespace::regnamespace, extrelocatable, extversion, extconfig, extcondition
+  FROM pg_extension WHERE extname = 'postgres_fdw';
+   extname    | extowner | extnamespace | extrelocatable | extversion | extconfig | extcondition 
+--------------+----------+--------------+----------------+------------+-----------+--------------
+ postgres_fdw | postgres | public       | t              | 1.2        | (null)    | (null)
+(1 row)
+
+SELECT pg_describe_object(classid, objid, objsubid), pg_describe_object(refclassid, refobjid, refobjsubid), deptype
+  FROM pg_depend
+  WHERE refclassid = 'pg_extension'::regclass AND refobjid = (SELECT oid FROM pg_extension WHERE extname = 'postgres_fdw')
+     OR classid = 'pg_extension'::regclass AND objid = (SELECT oid FROM pg_extension WHERE extname = 'postgres_fdw')
+  ORDER BY 1, 2;
+               pg_describe_object               |   pg_describe_object   | deptype 
+------------------------------------------------+------------------------+---------
+ extension postgres_fdw                         | schema public          | n
+ foreign-data wrapper postgres_fdw              | extension postgres_fdw | e
+ function postgres_fdw_disconnect(text)         | extension postgres_fdw | e
+ function postgres_fdw_disconnect_all()         | extension postgres_fdw | e
+ function postgres_fdw_get_connections(boolean) | extension postgres_fdw | e
+ function postgres_fdw_handler()                | extension postgres_fdw | e
+ function postgres_fdw_validator(text[],oid)    | extension postgres_fdw | e
+(7 rows)
+
+SELECT proname, prolang, probin, prosrc, proisstrict, proretset, provolatile, proparallel, prorettype::regtype,
+       proargtypes, proallargtypes, proargmodes, proargnames, pronargdefaults
+  FROM pg_proc WHERE proname LIKE 'postgres_fdw%' ORDER BY 1;
+           proname            | prolang |        probin        |              prosrc              | proisstrict | proretset | provolatile | proparallel | prorettype  | proargtypes |     proallargtypes     |   proargmodes   |                                   proargnames                                   | pronargdefaults 
+------------------------------+---------+----------------------+----------------------------------+-------------+-----------+-------------+-------------+-------------+-------------+------------------------+-----------------+---------------------------------------------------------------------------------+-----------------
+ postgres_fdw_disconnect      |      13 | $libdir/postgres_fdw | postgres_fdw_disconnect          | t           | f         | v           | r           | boolean     | 25          | (null)                 | (null)          | (null)                                                                          |               0
+ postgres_fdw_disconnect_all  |      13 | $libdir/postgres_fdw | postgres_fdw_disconnect_all      | t           | f         | v           | r           | boolean     |             | (null)                 | (null)          | (null)                                                                          |               0
+ postgres_fdw_get_connections |      13 | $libdir/postgres_fdw | postgres_fdw_get_connections_1_2 | t           | t         | v           | r           | record      | 16          | {16,25,25,16,16,16,23} | {i,o,o,o,o,o,o} | {check_conn,server_name,user_name,valid,used_in_xact,closed,remote_backend_pid} |               1
+ postgres_fdw_handler         |      13 | $libdir/postgres_fdw | postgres_fdw_handler             | t           | f         | v           | u           | fdw_handler |             | (null)                 | (null)          | (null)                                                                          |               0
+ postgres_fdw_validator       |      13 | $libdir/postgres_fdw | postgres_fdw_validator           | t           | f         | v           | u           | void        | 1009 26     | (null)                 | (null)          | (null)                                                                          |               0
+(5 rows)
+
+SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'postgres_fdw';
+                  obj_description                   
+----------------------------------------------------
+ foreign-data wrapper for remote PostgreSQL servers
+(1 row)
+
+SELECT fdwname, fdwhandler::regproc, fdwvalidator::regproc, fdwacl, fdwoptions FROM pg_foreign_data_wrapper;
+   fdwname    |      fdwhandler      |      fdwvalidator      | fdwacl | fdwoptions 
+--------------+----------------------+------------------------+--------+------------
+ postgres_fdw | postgres_fdw_handler | postgres_fdw_validator | (null) | (null)
+(1 row)
+
+-- Creating it again
+\set VERBOSITY verbose
+CREATE EXTENSION postgres_fdw;
+ERROR:  42710: extension "postgres_fdw" already exists
+CREATE EXTENSION IF NOT EXISTS postgres_fdw;
+NOTICE:  42710: extension "postgres_fdw" already exists, skipping
+CREATE EXTENSION
+CREATE EXTENSION IF NOT EXISTS postgres_fdw VERSION 'nosuch';
+NOTICE:  42710: extension "postgres_fdw" already exists, skipping
+CREATE EXTENSION
+CREATE EXTENSION plpgsql;
+ERROR:  42710: extension "plpgsql" already exists
+-- Members cannot be dropped, the extension can
+DROP FUNCTION postgres_fdw_handler();
+ERROR:  2BP01: cannot drop function postgres_fdw_handler() because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP FUNCTION postgres_fdw_disconnect_all() CASCADE;
+ERROR:  2BP01: cannot drop function postgres_fdw_disconnect_all() because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP FOREIGN DATA WRAPPER postgres_fdw;
+ERROR:  2BP01: cannot drop foreign-data wrapper postgres_fdw because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP FOREIGN DATA WRAPPER postgres_fdw CASCADE;
+ERROR:  2BP01: cannot drop foreign-data wrapper postgres_fdw because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+DROP FUNCTION IF EXISTS postgres_fdw_validator(text[], oid);
+ERROR:  2BP01: cannot drop function postgres_fdw_validator(text[],oid) because extension postgres_fdw requires it
+HINT:  You can drop extension postgres_fdw instead.
+CREATE SERVER s FOREIGN DATA WRAPPER postgres_fdw;
+CREATE SERVER
+CREATE USER MAPPING FOR CURRENT_USER SERVER s;
+CREATE USER MAPPING
+CREATE FOREIGN TABLE ft (a int) SERVER s;
+CREATE FOREIGN TABLE
+DROP EXTENSION postgres_fdw;
+ERROR:  2BP01: cannot drop extension postgres_fdw because other objects depend on it
+DETAIL:  server s depends on foreign-data wrapper postgres_fdw
+user mapping for postgres on server s depends on server s
+foreign table ft depends on server s
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+DROP EXTENSION postgres_fdw RESTRICT;
+ERROR:  2BP01: cannot drop extension postgres_fdw because other objects depend on it
+DETAIL:  server s depends on foreign-data wrapper postgres_fdw
+user mapping for postgres on server s depends on server s
+foreign table ft depends on server s
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+BEGIN;
+BEGIN
+DROP EXTENSION postgres_fdw CASCADE;
+NOTICE:  00000: drop cascades to 3 other objects
+DETAIL:  drop cascades to server s
+drop cascades to user mapping for postgres on server s
+drop cascades to foreign table ft
+DROP EXTENSION
+SELECT count(*) FROM pg_extension WHERE extname = 'postgres_fdw';
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM pg_proc WHERE proname LIKE 'postgres_fdw%';
+ count 
+-------
+     0
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+SELECT count(*) FROM pg_proc WHERE proname LIKE 'postgres_fdw%';
+ count 
+-------
+     5
+(1 row)
+
+SELECT srvname FROM pg_foreign_server;
+ srvname 
+---------
+ s
+(1 row)
+
+\set VERBOSITY default
+\dx+ postgres_fdw
+      Objects in extension "postgres_fdw"
+               Object description               
+------------------------------------------------
+ foreign-data wrapper postgres_fdw
+ function postgres_fdw_disconnect(text)
+ function postgres_fdw_disconnect_all()
+ function postgres_fdw_get_connections(boolean)
+ function postgres_fdw_handler()
+ function postgres_fdw_validator(text[],oid)
+(6 rows)
+
+DROP EXTENSION postgres_fdw CASCADE;
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to server s
+drop cascades to user mapping for postgres on server s
+drop cascades to foreign table ft
+DROP EXTENSION
+\dx
+                          List of installed extensions
+  Name   | Version | Default version |   Schema   |         Description          
+---------+---------+-----------------+------------+------------------------------
+ plpgsql | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+(1 row)
+
+\df
+                       List of functions
+ Schema | Name | Result data type | Argument data types | Type 
+--------+------+------------------+---------------------+------
+(0 rows)
+
+\dew
+   List of foreign-data wrappers
+ Name | Owner | Handler | Validator 
+------+-------+---------+-----------
+(0 rows)
+
+\des
+       List of foreign servers
+ Name | Owner | Foreign-data wrapper 
+------+-------+----------------------
+(0 rows)
+
+DROP EXTENSION postgres_fdw;
+ERROR:  extension "postgres_fdw" does not exist
+DROP EXTENSION IF EXISTS postgres_fdw;
+NOTICE:  extension "postgres_fdw" does not exist, skipping
+DROP EXTENSION
+DROP EXTENSION IF EXISTS postgres_fdw, nosuch;
+NOTICE:  extension "postgres_fdw" does not exist, skipping
+NOTICE:  extension "nosuch" does not exist, skipping
+DROP EXTENSION
+SELECT count(*) FROM pg_depend WHERE deptype = 'e' AND objid >= 16384;
+ count 
+-------
+     0
+(1 row)
+
+-- Versions
+CREATE EXTENSION postgres_fdw VERSION '1.0';
+CREATE EXTENSION
+\dx+ postgres_fdw
+     Objects in extension "postgres_fdw"
+             Object description              
+---------------------------------------------
+ foreign-data wrapper postgres_fdw
+ function postgres_fdw_handler()
+ function postgres_fdw_validator(text[],oid)
+(3 rows)
+
+ALTER EXTENSION postgres_fdw UPDATE TO '1.1';
+ALTER EXTENSION
+\dx+ postgres_fdw
+     Objects in extension "postgres_fdw"
+             Object description              
+---------------------------------------------
+ foreign-data wrapper postgres_fdw
+ function postgres_fdw_disconnect(text)
+ function postgres_fdw_disconnect_all()
+ function postgres_fdw_get_connections()
+ function postgres_fdw_handler()
+ function postgres_fdw_validator(text[],oid)
+(6 rows)
+
+\df postgres_fdw*
+                                             List of functions
+ Schema |             Name             | Result data type |           Argument data types           | Type 
+--------+------------------------------+------------------+-----------------------------------------+------
+ public | postgres_fdw_disconnect      | boolean          | text                                    | func
+ public | postgres_fdw_disconnect_all  | boolean          |                                         | func
+ public | postgres_fdw_get_connections | SETOF record     | OUT server_name text, OUT valid boolean | func
+ public | postgres_fdw_handler         | fdw_handler      |                                         | func
+ public | postgres_fdw_validator       | void             | text[], oid                             | func
+(5 rows)
+
+ALTER EXTENSION postgres_fdw UPDATE;
+ALTER EXTENSION
+\dx+ postgres_fdw
+      Objects in extension "postgres_fdw"
+               Object description               
+------------------------------------------------
+ foreign-data wrapper postgres_fdw
+ function postgres_fdw_disconnect(text)
+ function postgres_fdw_disconnect_all()
+ function postgres_fdw_get_connections(boolean)
+ function postgres_fdw_handler()
+ function postgres_fdw_validator(text[],oid)
+(6 rows)
+
+\df postgres_fdw*
+                                                                                                               List of functions
+ Schema |             Name             | Result data type |                                                                             Argument data types                                                                             | Type 
+--------+------------------------------+------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------
+ public | postgres_fdw_disconnect      | boolean          | text                                                                                                                                                                        | func
+ public | postgres_fdw_disconnect_all  | boolean          |                                                                                                                                                                             | func
+ public | postgres_fdw_get_connections | SETOF record     | check_conn boolean DEFAULT false, OUT server_name text, OUT user_name text, OUT valid boolean, OUT used_in_xact boolean, OUT closed boolean, OUT remote_backend_pid integer | func
+ public | postgres_fdw_handler         | fdw_handler      |                                                                                                                                                                             | func
+ public | postgres_fdw_validator       | void             | text[], oid                                                                                                                                                                 | func
+(5 rows)
+
+\set VERBOSITY verbose
+ALTER EXTENSION postgres_fdw UPDATE;
+NOTICE:  00000: version "1.2" of extension "postgres_fdw" is already installed
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw UPDATE TO '1.2';
+NOTICE:  00000: version "1.2" of extension "postgres_fdw" is already installed
+ALTER EXTENSION
+ALTER EXTENSION postgres_fdw UPDATE TO '1.1';
+ERROR:  22023: extension "postgres_fdw" has no update path from version "1.2" to version "1.1"
+ALTER EXTENSION postgres_fdw UPDATE TO 'a--b';
+ERROR:  22023: invalid extension version name: "a--b"
+DETAIL:  Version names must not contain "--".
+ALTER EXTENSION postgres_fdw UPDATE TO '1.1' TO '1.2';
+ERROR:  42601: conflicting or redundant options
+LINE 1: ALTER EXTENSION postgres_fdw UPDATE TO '1.1' TO '1.2';
+                                                     ^
+ALTER EXTENSION nosuch UPDATE;
+ERROR:  42704: extension "nosuch" does not exist
+\set VERBOSITY default
+DROP EXTENSION postgres_fdw;
+DROP EXTENSION
+CREATE EXTENSION postgres_fdw VERSION '1.0';
+CREATE EXTENSION
+BEGIN;
+BEGIN
+ALTER EXTENSION postgres_fdw UPDATE;
+ALTER EXTENSION
+\df postgres_fdw*
+                                                                                                               List of functions
+ Schema |             Name             | Result data type |                                                                             Argument data types                                                                             | Type 
+--------+------------------------------+------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------
+ public | postgres_fdw_disconnect      | boolean          | text                                                                                                                                                                        | func
+ public | postgres_fdw_disconnect_all  | boolean          |                                                                                                                                                                             | func
+ public | postgres_fdw_get_connections | SETOF record     | check_conn boolean DEFAULT false, OUT server_name text, OUT user_name text, OUT valid boolean, OUT used_in_xact boolean, OUT closed boolean, OUT remote_backend_pid integer | func
+ public | postgres_fdw_handler         | fdw_handler      |                                                                                                                                                                             | func
+ public | postgres_fdw_validator       | void             | text[], oid                                                                                                                                                                 | func
+(5 rows)
+
+SAVEPOINT a;
+SAVEPOINT
+DROP EXTENSION postgres_fdw;
+DROP EXTENSION
+\dx
+                          List of installed extensions
+  Name   | Version | Default version |   Schema   |         Description          
+---------+---------+-----------------+------------+------------------------------
+ plpgsql | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+(1 row)
+
+ROLLBACK TO a;
+ROLLBACK
+\dx
+                                        List of installed extensions
+     Name     | Version | Default version |   Schema   |                    Description                     
+--------------+---------+-----------------+------------+----------------------------------------------------
+ plpgsql      | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+ postgres_fdw | 1.2     | 1.2             | public     | foreign-data wrapper for remote PostgreSQL servers
+(2 rows)
+
+ROLLBACK;
+ROLLBACK
+\dx+ postgres_fdw
+     Objects in extension "postgres_fdw"
+             Object description              
+---------------------------------------------
+ foreign-data wrapper postgres_fdw
+ function postgres_fdw_handler()
+ function postgres_fdw_validator(text[],oid)
+(3 rows)
+
+\df postgres_fdw*
+                                List of functions
+ Schema |          Name          | Result data type | Argument data types | Type 
+--------+------------------------+------------------+---------------------+------
+ public | postgres_fdw_handler   | fdw_handler      |                     | func
+ public | postgres_fdw_validator | void             | text[], oid         | func
+(2 rows)
+
+ALTER EXTENSION postgres_fdw UPDATE TO '1.2';
+ALTER EXTENSION
+\dx+ postgres_fdw
+      Objects in extension "postgres_fdw"
+               Object description               
+------------------------------------------------
+ foreign-data wrapper postgres_fdw
+ function postgres_fdw_disconnect(text)
+ function postgres_fdw_disconnect_all()
+ function postgres_fdw_get_connections(boolean)
+ function postgres_fdw_handler()
+ function postgres_fdw_validator(text[],oid)
+(6 rows)
+
+DROP EXTENSION postgres_fdw;
+DROP EXTENSION
+CREATE EXTENSION postgres_fdw VERSION '1.1';
+CREATE EXTENSION
+ALTER EXTENSION postgres_fdw UPDATE;
+ALTER EXTENSION
+SELECT extversion FROM pg_extension WHERE extname = 'postgres_fdw';
+ extversion 
+------------
+ 1.2
+(1 row)
+
+DROP EXTENSION postgres_fdw;
+DROP EXTENSION
+-- Schemas
+CREATE SCHEMA fdw;
+CREATE SCHEMA
+CREATE SCHEMA other;
+CREATE SCHEMA
+CREATE EXTENSION postgres_fdw WITH SCHEMA fdw VERSION '1.1';
+CREATE EXTENSION
+\dx
+                                        List of installed extensions
+     Name     | Version | Default version |   Schema   |                    Description                     
+--------------+---------+-----------------+------------+----------------------------------------------------
+ plpgsql      | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+ postgres_fdw | 1.1     | 1.2             | fdw        | foreign-data wrapper for remote PostgreSQL servers
+(2 rows)
+
+\dx+ postgres_fdw
+       Objects in extension "postgres_fdw"
+               Object description                
+-------------------------------------------------
+ foreign-data wrapper postgres_fdw
+ function fdw.postgres_fdw_disconnect(text)
+ function fdw.postgres_fdw_disconnect_all()
+ function fdw.postgres_fdw_get_connections()
+ function fdw.postgres_fdw_handler()
+ function fdw.postgres_fdw_validator(text[],oid)
+(6 rows)
+
+\df fdw.*
+                                             List of functions
+ Schema |             Name             | Result data type |           Argument data types           | Type 
+--------+------------------------------+------------------+-----------------------------------------+------
+ fdw    | postgres_fdw_disconnect      | boolean          | text                                    | func
+ fdw    | postgres_fdw_disconnect_all  | boolean          |                                         | func
+ fdw    | postgres_fdw_get_connections | SETOF record     | OUT server_name text, OUT valid boolean | func
+ fdw    | postgres_fdw_handler         | fdw_handler      |                                         | func
+ fdw    | postgres_fdw_validator       | void             | text[], oid                             | func
+(5 rows)
+
+\dew
+                          List of foreign-data wrappers
+     Name     |  Owner   |         Handler          |         Validator          
+--------------+----------+--------------------------+----------------------------
+ postgres_fdw | postgres | fdw.postgres_fdw_handler | fdw.postgres_fdw_validator
+(1 row)
+
+ALTER EXTENSION postgres_fdw SET SCHEMA other;
+ALTER EXTENSION
+\dx
+                                        List of installed extensions
+     Name     | Version | Default version |   Schema   |                    Description                     
+--------------+---------+-----------------+------------+----------------------------------------------------
+ plpgsql      | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+ postgres_fdw | 1.1     | 1.2             | other      | foreign-data wrapper for remote PostgreSQL servers
+(2 rows)
+
+\dx+ postgres_fdw
+        Objects in extension "postgres_fdw"
+                Object description                 
+---------------------------------------------------
+ foreign-data wrapper postgres_fdw
+ function other.postgres_fdw_disconnect(text)
+ function other.postgres_fdw_disconnect_all()
+ function other.postgres_fdw_get_connections()
+ function other.postgres_fdw_handler()
+ function other.postgres_fdw_validator(text[],oid)
+(6 rows)
+
+\dew
+                            List of foreign-data wrappers
+     Name     |  Owner   |          Handler           |          Validator           
+--------------+----------+----------------------------+------------------------------
+ postgres_fdw | postgres | other.postgres_fdw_handler | other.postgres_fdw_validator
+(1 row)
+
+ALTER EXTENSION postgres_fdw UPDATE;
+ALTER EXTENSION
+\df other.*
+                                                                                                               List of functions
+ Schema |             Name             | Result data type |                                                                             Argument data types                                                                             | Type 
+--------+------------------------------+------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------+------
+ other  | postgres_fdw_disconnect      | boolean          | text                                                                                                                                                                        | func
+ other  | postgres_fdw_disconnect_all  | boolean          |                                                                                                                                                                             | func
+ other  | postgres_fdw_get_connections | SETOF record     | check_conn boolean DEFAULT false, OUT server_name text, OUT user_name text, OUT valid boolean, OUT used_in_xact boolean, OUT closed boolean, OUT remote_backend_pid integer | func
+ other  | postgres_fdw_handler         | fdw_handler      |                                                                                                                                                                             | func
+ other  | postgres_fdw_validator       | void             | text[], oid                                                                                                                                                                 | func
+(5 rows)
+
+ALTER EXTENSION postgres_fdw SET SCHEMA other;
+ALTER EXTENSION
+\set VERBOSITY verbose
+ALTER EXTENSION postgres_fdw SET SCHEMA nosuch;
+ERROR:  3F000: schema "nosuch" does not exist
+ALTER EXTENSION nosuch SET SCHEMA public;
+ERROR:  42704: extension "nosuch" does not exist
+DROP SCHEMA other;
+ERROR:  2BP01: cannot drop schema other because other objects depend on it
+DETAIL:  extension postgres_fdw depends on schema other
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+\set VERBOSITY default
+DROP SCHEMA other CASCADE;
+NOTICE:  drop cascades to extension postgres_fdw
+DROP SCHEMA
+\dx
+                          List of installed extensions
+  Name   | Version | Default version |   Schema   |         Description          
+---------+---------+-----------------+------------+------------------------------
+ plpgsql | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+(1 row)
+
+DROP SCHEMA fdw;
+DROP SCHEMA
+DROP SCHEMA public CASCADE;
+DROP SCHEMA
+CREATE EXTENSION postgres_fdw;
+ERROR:  no schema has been selected to create in
+CREATE SCHEMA public;
+CREATE SCHEMA
+CREATE EXTENSION postgres_fdw;
+CREATE EXTENSION
+-- Privileges
+CREATE ROLE regress_ext;
+CREATE ROLE
+GRANT CREATE ON DATABASE postgres TO regress_ext;
+GRANT
+SET ROLE regress_ext;
+SET
+\set VERBOSITY verbose
+ALTER EXTENSION postgres_fdw UPDATE;
+ERROR:  42501: must be owner of extension postgres_fdw
+ALTER EXTENSION postgres_fdw SET SCHEMA public;
+ERROR:  42501: permission denied for schema public
+ALTER EXTENSION postgres_fdw DROP FOREIGN DATA WRAPPER postgres_fdw;
+ERROR:  42501: must be owner of extension postgres_fdw
+DROP EXTENSION postgres_fdw;
+ERROR:  42501: must be owner of extension postgres_fdw
+COMMENT ON EXTENSION postgres_fdw IS 'x';
+ERROR:  42501: must be owner of extension postgres_fdw
+RESET ROLE;
+RESET
+DROP EXTENSION postgres_fdw;
+DROP EXTENSION
+SET ROLE regress_ext;
+SET
+CREATE EXTENSION postgres_fdw;
+ERROR:  3F000: no schema has been selected to create in
+RESET ROLE;
+RESET
+\set VERBOSITY default
+\dx
+                          List of installed extensions
+  Name   | Version | Default version |   Schema   |         Description          
+---------+---------+-----------------+------------+------------------------------
+ plpgsql | 1.0     | 1.0             | pg_catalog | PL/pgSQL procedural language
+(1 row)
+
+DROP OWNED BY regress_ext;
+DROP OWNED
+DROP ROLE regress_ext;
+DROP ROLE
