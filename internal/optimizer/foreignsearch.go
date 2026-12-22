@@ -79,10 +79,8 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if c.Join != nil {
-		if fp.LocalQuals, err = c.allToOutput(fp.LocalQuals); err != nil {
-			return nil, nil, err
-		}
+	if fp.LocalQuals, err = c.ToOutput(fp.LocalQuals); err != nil {
+		return nil, nil, err
 	}
 	n := *c.Scan
 	n.Planned, n.ctx, n.path = true, c, best

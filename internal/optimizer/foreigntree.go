@@ -249,7 +249,7 @@ func (b *foreignTreeBuilder) subquery(n Node) *foreignTree {
 		return t
 	}
 	fs, ok := n.(*ForeignScan)
-	if !ok || fs.ctx == nil || fs.ctx.Upper != nil {
+	if !ok || fs.ctx == nil || fs.ctx.Upper != nil || fs.limited {
 		return nil
 	}
 	at := map[int]int{}

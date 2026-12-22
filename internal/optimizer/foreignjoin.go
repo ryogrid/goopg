@@ -39,11 +39,6 @@ type FdwJoin struct {
 	FilterImplied []bool
 }
 
-// FdwUpper describes the grouping of an FdwRelContext.
-type FdwUpper struct {
-	Input *FdwRelContext
-}
-
 // foreignRelCol is a column of a relation under a join, as an output column.
 type foreignRelCol struct {
 	rel *ForeignScan
@@ -407,6 +402,9 @@ func (c *FdwRelContext) OutputRef(i int) Expr {
 
 // ToOutput moves expressions to the columns of the relation's scan.
 func (c *FdwRelContext) ToOutput(list []Expr) ([]Expr, error) {
+	if c.Upper != nil {
+		return c.Upper.toOutput(list)
+	}
 	if c.Join == nil {
 		return list, nil
 	}
@@ -581,33 +579,6 @@ func foreignJoinLayout(rel *RelOptInfo, n Node) outputLayout {
 		return baseRelLayout(rel, n)
 	}
 	return slices.Clone(outputLayout(rel.foreign.columns))
-}
-
-// foreignScanOf looks through the nodes the join search puts on top of its
-// result, for a planned foreign scan that is all of it. local tells whether a
-// condition is checked in between.
-func foreignScanOf(n Node) (scan *ForeignScan, local bool) {
-	for {
-		switch x := n.(type) {
-		case *ForeignScan:
-			if !x.Planned {
-				return nil, false
-			}
-			return x, local
-		case *Filter:
-			if b, ok := x.Predicate.(*BooleanConst); !ok || !b.Value {
-				local = true
-			}
-			n = x.Child
-		case *Project:
-			if !isColumnProject(x) {
-				return nil, false
-			}
-			n = x.Child
-		default:
-			return nil, false
-		}
-	}
 }
 
 // isColumnProject reports a projection that only moves columns or fills in

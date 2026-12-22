@@ -2836,6 +2836,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 
 	proj := &Project{pos: s.Pos(), Child: node, Targets: targets, schema: schema}
+	if proj, err = pushForeignUpper(proj, s, keys, cat); err != nil {
+		return nil, err
+	}
 
 	// Promote to IndexOnlyScan (M0046-0004) only when there are no locking
 	// clauses. FOR UPDATE / FOR SHARE rely on the IndexScan leaf being
@@ -2880,7 +2883,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			return nil, lerr
 		}
 	}
-	if len(locks) > 0 || locksForeignRel(s, ctx) {
+	if len(locks) > 0 || locksForeignRel(s, ctx) && !foreignScanIsAll(out) {
 		// M0129-S6 resjunk-ctid column-path re-enable: wire ctid columns
 		// into leaf scan schemas, then rebase the whole plan's expression
 		// coordinates (rebaseRowMarkPlan — the goopg analogue of PG's
@@ -11189,30 +11192,30 @@ func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, erro
 		}
 		return &LikeEscapePattern{pos: x.Pos(), Pattern: pat, Escape: esc}, nil
 	case *parser.IsNullExpr:
-		operand, err := resolveExpr(x.Operand, agg.input)
+		operand, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
 			return nil, err
 		}
 		return &IsNullExpr{pos: x.Pos(), Operand: operand, Negated: x.Negated}, nil
 	case *parser.IsBoolExpr:
-		operand, err := resolveExpr(x.Operand, agg.input)
+		operand, err := resolveExprAfterAggregate(x.Operand, agg)
 		if err != nil {
 			return nil, err
 		}
 		return &IsBoolExpr{pos: x.Pos(), Operand: operand, TestTrue: x.TestTrue, TestFalse: x.TestFalse, Negated: x.Negated}, nil
 	case *parser.IsDistinctFromExpr:
-		lv, err := resolveExpr(x.Left, agg.input)
+		lv, err := resolveExprAfterAggregate(x.Left, agg)
 		if err != nil {
 			return nil, err
 		}
-		rv, err := resolveExpr(x.Right, agg.input)
+		rv, err := resolveExprAfterAggregate(x.Right, agg)
 		if err != nil {
 			return nil, err
 		}
 		lv, rv = coerceTimestampOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
 	case *parser.ExtractExpr:
-		src, err := resolveExpr(x.Source, agg.input)
+		src, err := resolveExprAfterAggregate(x.Source, agg)
 		if err != nil {
 			return nil, err
 		}

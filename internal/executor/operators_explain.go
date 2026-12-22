@@ -2501,7 +2501,9 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 		// `(sum(...)) DESC`; unexpanded keys behave exactly as
 		// before.
 		keyExpr := k.Expr
-		if agg := sortInputAggregate(child); agg != nil {
+		if e, ok := foreignGroupingExpr(k.Expr, child, reg, qualify); ok {
+			keyExpr = e
+		} else if agg := sortInputAggregate(child); agg != nil {
 			if _, isCol := k.Expr.(*optimizer.ColumnRef); !isCol {
 				// M0146-0042: a computed key over the aggregate's outputs —
 				// a WindowAgg's PARTITION BY over a grouping-sets rollup —
@@ -3361,7 +3363,13 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		}
 	case *optimizer.ForeignScan:
 		// The wrapper's lines follow the filter's row count: foreignExplainLines.
+		for _, e := range p.FdwExprs {
+			formatExprQual(e, reg, qualify) // notes its InitPlans
+		}
 		if attachedFilter != nil {
+			if e, ok := foreignGroupingExpr(attachedFilter, p, reg, qualify); ok {
+				attachedFilter = e
+			}
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
 	case *optimizer.GenerateSeries, *optimizer.GenerateSubscripts, *optimizer.FromUnnest, *optimizer.UserSrfScan:
@@ -7209,6 +7217,9 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 		return names
 	}
 	qualify := reg.names().qualifyTlist()
+	if txt, ok := foreignGroupingOutput(n, reg, qualify); ok {
+		return txt
+	}
 	// show_plan_tlist (explain.c): "The tlist of an Append isn't real
 	// helpful, so suppress it" — likewise MergeAppend (M0148-0001f1).
 	if so, ok := n.(*optimizer.SetOp); ok && setOpRendersAsAppend(so) {

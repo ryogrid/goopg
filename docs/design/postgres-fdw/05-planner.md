@@ -141,16 +141,21 @@ The EPQ-only outer path of upstream is not built (see README, deviations). Locki
 ## 5. Upper relations
 
 Port of `postgresGetForeignUpperPaths` for the stages `GROUP_AGG`, `ORDERED`, `FINAL`. goopg plans these stages on finished nodes,
-so the hook receives the input's `RelOptInfo` through `searchedRelOf(node)`.
+so the pass finds the input's relation below them (`foreignInputOf`).
 
 - GROUP_AGG: `foreign_grouping_ok` (:6513); no local conditions below; HAVING split into remote and local; grouping sets are refused.
-  The `ForeignScan` output schema equals `Aggregate.Output()`. Replacing the node needs more than a new return type: the HAVING `Filter` is built
-  before the election and holds the `*Aggregate` pointer, later name resolution can append passthrough columns to it, and
-  `electOrderedGrouping` overwrites it. So: freeze the schema after `prefetchFuncDepPassthroughs`, elect, then re-point the HAVING filter (or drop it when shipped),
-  skip `electOrderedGrouping` for a foreign result, and keep the detached `*Aggregate` as the resolution surface only.
 - ORDERED: `add_foreign_ordered_paths` (:6902).
-- FINAL: `add_foreign_final_paths` (:7040). Applies to a SELECT with LIMIT/OFFSET **or row marks**, never with set-returning functions in the target list. LIMIT/OFFSET must be shippable; never with `WITH TIES`; not when a local condition remains.
-  goopg has no FINAL upperrel; the step is applied where the `Limit` node would be built, with upstream's cost formula.
+- FINAL: `add_foreign_final_paths` (:7040). LIMIT/OFFSET must be shippable; never with `WITH TIES`, nor with set-returning functions in the target list; not when a local condition remains.
+
+As built (`foreignupper.go`): not one hook per stage while goopg stacks the nodes, but one pass (`pushForeignUpper`) over the finished
+stack `Project / Limit / Sort / HAVING Filter / Aggregate`. By then the names are resolved, the aggregate's columns are final and
+`electOrderedGrouping` has run, so nothing has to be frozen or re-pointed. The pass offers these paths, in upstream's order and through `addPath`:
+the local plan, the foreign grouping with a local Sort and LIMIT, and the foreign grouping with ORDER BY and LIMIT.
+`FdwUpperRoutine` has `GetForeignGroupingPaths` and `GetForeignFinalPath` for that; the final target list goes to the server where it can, as upstream's does.
+Below DISTINCT, window functions and set-returning functions only the `Aggregate` is replaced, by a scan with the same columns
+(`pushForeignGroupingBelow`). A Sort is added where the node above relied on the order that the local grouping had.
+
+The value of an aggregate must have the type that goopg gives it; else the grouping stays here.
 
 DISTINCT, window functions and set operations are not pushed by upstream 18 and stay local; the sort a DISTINCT needs is pushed.
 
@@ -159,7 +164,7 @@ DISTINCT, window functions and set operations are not pushed by upstream 18 and 
 Foreign relations are excluded from the local lock set. As in `deparseLockingClause` (:1479), the remote query gets
 `FOR UPDATE`/`FOR SHARE` when the relation is the target of UPDATE/DELETE or has a row mark: KEY SHARE and SHARE → `FOR SHARE`, NO KEY UPDATE and UPDATE → `FOR UPDATE`; NOWAIT and SKIP LOCKED are not transmitted; in pushed joins `OF rN`.
 As in `transformLockingClause`, a clause covers the relations inside a subquery or view it names; `lockScope` in the planner state carries it down, so that the wrapper knows the lock (`ForeignScan.RowMark`) when it plans.
-If one foreign path covers the whole query it replaces the `LockRows` node (FINAL above); otherwise the node remains and passes foreign rows through.
+If one foreign scan answers the whole query there is no `LockRows` node (`foreignScanIsAll`); otherwise the node remains and passes foreign rows through.
 
 ## 7. Plan caching
 

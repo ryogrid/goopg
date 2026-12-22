@@ -43,18 +43,6 @@ const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 // fdwScanDiffers lists the steps whose output is not PostgreSQL's. The rows are
 // the same but where the reason says so.
 var fdwScanDiffers = differs(map[string][]string{
-	"aggregates and LIMIT are not pushed down": {
-		`\sql SELECT * FROM ft1 ORDER BY c1 LIMIT 3`, `\sql SELECT * FROM ft1 WHERE c1 > 1 ORDER BY c1 OFFSET 2`,
-		`SELECT count(*) FROM vexpr`,
-		`SELECT count(*) FROM small`, `SELECT * FROM small LIMIT 1`, `SELECT * FROM small LIMIT 0`, `\sql SELECT count(*) FROM small`,
-		`SELECT * FROM small2 LIMIT 2`, `SELECT * FROM small2 LIMIT 3`, `SELECT count(*) FROM ft1`, `SELECT count(*), sum(c1) FROM ft1`,
-		`SELECT count(*) FROM types WHERE tsz = '29.02.2020 21:34:56.5' AND iv = 'P1Y2M-3DT4H5M6.7S'`, `SELECT * FROM diverr LIMIT 1`,
-		`SELECT g, (SELECT s.b FROM small s WHERE s.a = g LIMIT 1) FROM generate_series(1, 3) g`,
-	},
-	"the row locks are checked again here, without effect": {
-		`\sql SELECT * FROM ft1 ORDER BY c1 FOR UPDATE`,
-		`\sql SELECT * FROM small WHERE a = 1 FOR UPDATE`, `\sql SELECT b FROM small WHERE a = 1 FOR UPDATE`,
-	},
 	"the values differ on local tables too: float8 * int is 0 for NULL, and IntervalStyle has no effect": {
 		`SELECT id, pg_typeof(iv), i8 + 1, f8 * 2, n + 1, length(vc), c || '|', d + 1, ts + iv, tsz, ia[1], ta[2], (p).b, dom + 1, e > 'sad', r4 @> 2, jb -> 'b' -> 1 FROM types WHERE id < 3`,
 		`SELECT f4, f8, ba, d, tiz, ts, tsz, iv, da, tza, tr FROM types WHERE id = 1`,
@@ -69,7 +57,6 @@ var fdwScanDiffers = differs(map[string][]string{
 		`\sql SELECT * FROM ft1 WHERE isodd(c1) ORDER BY c1`, `\sql SELECT * FROM (SELECT * FROM ft1 ORDER BY c1 OFFSET 0) x WHERE isodd(c2)`,
 		`\sql SELECT * FROM small WHERE b = current_user`, `\sql SELECT * FROM colls WHERE a = 'a' AND b < 'x' COLLATE "C"`,
 		`\sql SELECT * FROM types WHERE e = 'ok'`, `\sql SELECT * FROM types WHERE p = ROW(1, 'x')::pair`,
-		`\sql SELECT b FROM small WHERE a = (SELECT max(a) FROM loc WHERE a < 3)`,
 		`\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR UPDATE OF l`, `\sql SELECT s.b FROM small s, loc l WHERE s.a = l.a FOR SHARE OF s`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) SELECT * FROM small WHERE a = 1`,
 	},

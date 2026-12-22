@@ -61,6 +61,9 @@ type relPrivate struct {
 	// EXISTS, which nothing outside can refer to.
 	relName *relName
 	hidden  []int
+	// remoteHaving are the conditions of HAVING that the server checks, as
+	// goopg's expressions.
+	remoteHaving []optimizer.Expr
 	// remoteSel is the selectivity of what the server checks.
 	remoteSel float64
 	// target are the output columns of a join in the order of the query.
@@ -252,7 +255,7 @@ func (p *relPrivate) setAttrsUsed(c *optimizer.FdwRelContext) {
 // parameterized path, which only remote estimates allow.
 func (p *relPrivate) estimatePathCostSize(c *optimizer.FdwRelContext, joins *joinConds, x pathExtra) (rows float64, width int, startup, total float64, err error) {
 	ps := &c.Env.Settings
-	if p.useRemoteEstimate {
+	if p.useRemoteEstimate && !x.limitOnly() {
 		// A nil parameter list makes the deparser write placeholders.
 		stmt, err := p.deparse(c, joins, x, nil)
 		if err != nil {
@@ -267,7 +270,11 @@ func (p *relPrivate) estimatePathCostSize(c *optimizer.FdwRelContext, joins *joi
 			sel *= joins.localSel
 			ops += joins.localOps
 		}
-		startup, total = p.addTransferCost(ps, e.startup, e.total+ops*ps.CPUOperatorCost*e.rows, e.rows)
+		total = e.total + ops*ps.CPUOperatorCost*e.rows
+		if joins == nil && x.plain() {
+			p.retrievedRows, p.relStartup, p.relTotal = e.rows, e.startup, total
+		}
+		startup, total = p.addTransferCost(ps, e.startup, total, e.rows)
 		return clampRowEst(e.rows * sel), e.width, startup, total, nil
 	}
 	if p.relStartup < 0 {
@@ -283,16 +290,33 @@ func (p *relPrivate) estimatePathCostSize(c *optimizer.FdwRelContext, joins *joi
 			p.relTotal = ps.SeqPageCost*float64(c.Pages) + (ps.CPUTupleCost+qualPerTuple)*c.Tuples
 		case JoinRel:
 			p.joinCosts(c, ps)
+		case UpperRel:
+			p.groupingCosts(c, ps)
 		}
 	}
 	rows, width = c.Rel.Rows, c.Rel.Width
 	startup, total = p.relStartup, p.relTotal
 	retrieved := p.retrievedRows
-	if len(x.sortKeys) > 0 {
+	switch {
+	case len(x.sortKeys) == 0:
+	case p.rel.Kind == UpperRel:
+		startup, total = p.sortedGroupingCost(c, x, startup, total, retrieved, width)
+	default:
 		startup *= defaultFdwSortMultiplier
 		total *= defaultFdwSortMultiplier
 	}
+	if x.limit != nil {
+		rows, startup, total = x.limit.AdjustLimit(rows, startup, total)
+		retrieved = rows
+	}
 	startup, total = p.addTransferCost(ps, startup, total, retrieved)
+	// Nothing else accounts for the rows that a LIMIT here would fetch in vain.
+	// Make sure that the server's is preferred if it is a useful one.
+	if x.limit != nil && (!p.useRemoteEstimate || x.limitOnly()) {
+		if n := x.limit.LimitTuples(); n > 0 && n < p.rows {
+			total -= (total - startup) * 0.05 * (p.rows - n) / p.rows
+		}
+	}
 	return rows, width, startup, total, nil
 }
 
@@ -315,7 +339,19 @@ func clampRowEst(rows float64) float64 {
 // pathExtra is what a path does on the server besides the relation itself.
 type pathExtra struct {
 	sortKeys []SortKey
+	// finalSort says that sortKeys are the query's ORDER BY after a grouping or
+	// before LIMIT; they can be none if no key makes a difference.
+	finalSort bool
+	// limit is set for the query's LIMIT and OFFSET.
+	limit                   *optimizer.FdwFinal
+	limitCount, limitOffset rexpr.Node
 }
+
+// limitOnly says that a remote EXPLAIN is not worth it: the costs of the
+// relation are known already.
+func (x *pathExtra) limitOnly() bool { return x.limit != nil && !x.finalSort }
+
+func (x *pathExtra) plain() bool { return x.limit == nil && !x.finalSort && len(x.sortKeys) == 0 }
 
 // pathPrivate is Path.FdwPrivate.
 type pathPrivate struct {
@@ -439,9 +475,11 @@ type scanPrivate struct {
 // deparse writes the query of a path. The query for the remote EXPLAIN has the
 // conditions of a base relation in another order than the one that runs.
 func (p *relPrivate) deparse(c *optimizer.FdwRelContext, joins *joinConds, x pathExtra, params *Params) (SelectStmt, error) {
-	conds := p.rel.RemoteConds
+	conds, rel := p.rel.RemoteConds, p.rel
 	var tlist []rexpr.TargetEntry
-	if p.rel.Kind == BaseRel {
+	if p.rel.Kind == UpperRel {
+		tlist = p.rel.GroupedTlist
+	} else if p.rel.Kind == BaseRel {
 		// The join clauses come first, before the stable sort by cost.
 		conds = slices.Concat(joins.sent(), conds)
 		if params != nil {
@@ -453,7 +491,12 @@ func (p *relPrivate) deparse(c *optimizer.FdwRelContext, joins *joinConds, x pat
 			return SelectStmt{}, err
 		}
 	}
-	return DeparseSelectStmtForRel(p.cat, p.rel, tlist, conds, x.sortKeys, false, params)
+	if x.limit != nil {
+		limited := *rel
+		limited.LimitCount, limited.LimitOffset = x.limitCount, x.limitOffset
+		rel = &limited
+	}
+	return DeparseSelectStmtForRel(p.cat, rel, tlist, conds, x.sortKeys, x.limit != nil, params)
 }
 
 // GetForeignPlan is postgresGetForeignPlan.
@@ -466,7 +509,9 @@ func (Routine) GetForeignPlan(c *optimizer.FdwRelContext, best *optimizer.Path) 
 		return nil, err
 	}
 	priv := &scanPrivate{sql: stmt.SQL, retrievedAttrs: stmt.RetrievedAttrs, fetchSize: p.fetchSize}
-	if p.rel.Kind != BaseRel {
+	if p.rel.Kind == UpperRel {
+		priv.relations = p.relName
+	} else if p.rel.Kind == JoinRel {
 		priv.relations = p.relName
 		priv.retrievedAttrs, priv.rowMarks = nil, p.rowMarks
 		for _, i := range p.target {

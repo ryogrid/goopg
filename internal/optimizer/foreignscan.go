@@ -63,9 +63,13 @@ type ForeignScan struct {
 	// then has the output columns only, and relCols says what they show.
 	Rels    []*ForeignScan
 	relCols []foreignRelCol
-	// ctx and path are what the scan was planned from.
-	ctx  *FdwRelContext
-	path *Path
+	// ctx and path are what the scan was planned from. limited says that the
+	// server applies the query's LIMIT too, and grouping is the node whose work it
+	// does in an upper relation.
+	ctx      *FdwRelContext
+	path     *Path
+	limited  bool
+	grouping *Aggregate
 
 	// need is what the query reads from its FROM list; nil means every column.
 	need *foreignNeed
