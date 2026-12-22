@@ -9,6 +9,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/utils/activity"
+	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor/kvcache"
 	"github.com/goopg/goopg/internal/storage/lmgr"
@@ -569,6 +570,13 @@ type Context struct {
 	// from SessionRegistry.AlterSystem with the cluster's data directory;
 	// nil means ALTER SYSTEM is unsupported in this context. M0122-0008.
 	AlterSystem func(name, value string, set, resetAll bool) error
+
+	// LoadModule, LoadedModules and CheckSettingName are
+	// misc.SessionRegistry's LoadModule, LoadedModules and
+	// CheckAssignableName. nil without a session.
+	LoadModule       func(module string) []*misc.ValidationError
+	LoadedModules    func() []string
+	CheckSettingName func(name string) error
 
 	// ReloadConfig re-reads the configuration files into the running server
 	// (pg_reload_conf(); upstream SIGHUPs the postmaster). Wired by the

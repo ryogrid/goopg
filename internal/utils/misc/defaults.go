@@ -1110,6 +1110,24 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeSession | ScopeTransaction,
 	}))
 
+	// Library loading (guc_tables.c). dynamic_library_path and
+	// extension_control_path can be set but have no effect: goopg's libraries
+	// and extensions are built in, not files.
+	for _, v := range []Variable{
+		{Name: "shared_preload_libraries", Context: ContextPostmaster, Flags: FlagListInput | FlagListQuote},
+		{Name: "session_preload_libraries", Context: ContextSuset, Flags: FlagListInput | FlagListQuote},
+		{Name: "local_preload_libraries", Context: ContextUserset, Flags: FlagListInput | FlagListQuote},
+		{Name: "dynamic_library_path", Context: ContextSuset, BootVal: "$libdir"},
+		{Name: "extension_control_path", Context: ContextSuset, BootVal: "$system"},
+	} {
+		v.Type = TypeString
+		v.Scope = ScopeServer
+		if v.Context != ContextPostmaster {
+			v.Scope = ScopeSession | ScopeTransaction
+		}
+		r.MustRegister(NewVariable(v))
+	}
+
 	// PL/pgSQL's parameters (pl_handler.c _PG_init DefineCustom*Variable).
 	// PL/pgSQL is built into goopg, so they exist from boot, as with a
 	// shared_preload_libraries load; PG defines them when the library first

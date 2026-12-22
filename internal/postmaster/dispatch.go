@@ -339,6 +339,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			return sess.PopRole
 		}
 		ectx.CheckSetPrivilege = sess.CheckSetPrivilege
+		wireModules(ectx, sess)
 		ectx.AllSettings = func() []executor.SettingValue {
 			all := sess.All()
 			out := make([]executor.SettingValue, 0, len(all))

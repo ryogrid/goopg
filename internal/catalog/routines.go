@@ -75,6 +75,9 @@ type Routine struct {
 	ReturnsTable    bool   // RETURNS TABLE (...) — table cols stored as trailing OUT args
 	Language        string // lower-cased
 	Body            string // raw routine source between the dollar-quote delimiters
+	// Probin is pg_proc.probin: the library of a LANGUAGE c function, whose
+	// Body is then the link symbol (prosrc).
+	Probin          string `json:",omitempty"`
 	Strict          bool   // STRICT / CALLED ON NULL INPUT
 	Volatile        string // "v"=volatile (default), "s"=stable, "i"=immutable
 	Parallel        string // proparallel: "u"=unsafe (default), "s"=safe, "r"=restricted
@@ -155,6 +158,9 @@ type RoutineColRef struct {
 	TableName   string
 	ColumnName  string
 }
+
+// Symbol is the C function a LANGUAGE c routine is linked to.
+func (r *Routine) Symbol() string { return r.Body }
 
 // QualifiedName returns the upstream-style schema-qualified routine
 // name for log lines and error messages.

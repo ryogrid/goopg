@@ -26,6 +26,13 @@ type AlterSystemError struct {
 
 func (e *AlterSystemError) Error() string { return e.Msg }
 
+func asAlterSystemError(err error) *AlterSystemError {
+	if verr, ok := err.(*ValidationError); ok {
+		return &AlterSystemError{Code: verr.SQLState(), Msg: verr.Msg, Hint: verr.Hint, Detail: verr.Detail}
+	}
+	return &AlterSystemError{Code: "22023", Msg: err.Error()}
+}
+
 // autoFileLock is AutoFileLock: only one backend rewrites the auto file at a
 // time, and it holds the lock while reading the old contents.
 var autoFileLock sync.Mutex
@@ -57,18 +64,13 @@ func (r *Registry) AlterSystemSetConfigFile(dataDir, name, value string, set, re
 				if err != nil {
 					// parse_and_validate_value at ERROR level reports its own
 					// message (range, unit, enum list ...).
-					if verr, ok := err.(*ValidationError); ok {
-						return &AlterSystemError{Code: verr.SQLState(), Msg: verr.Msg, Hint: verr.Hint, Detail: verr.Detail}
-					}
-					return &AlterSystemError{Code: "22023", Msg: err.Error()}
+					return asAlterSystemError(err)
 				}
 			}
 		} else if set || !isCustomGUCName(name) {
-			// assignable_custom_variable_name: an unknown name must at least
-			// have a custom-variable shape. (goopg tracks no reserved
-			// extension prefixes.)
-			if !isCustomGUCName(name) {
-				return &AlterSystemError{Code: "42704", Msg: fmt.Sprintf("unrecognized configuration parameter %q", name)}
+			// An unknown name must at least have a custom variable's shape.
+			if err := customNameError(name, nil); err != nil {
+				return asAlterSystemError(err)
 			}
 		}
 		// The config-file grammar has no escape for an embedded newline.
@@ -211,6 +213,11 @@ func ReloadConfigEntries(configPath, dataDir string) ([]ConfigEntry, error) {
 func (s *SessionRegistry) AlterSystem(dataDir, name, value string, set, resetAll bool) error {
 	if s == nil || s.global == nil {
 		return &AlterSystemError{Code: "0A000", Msg: "ALTER SYSTEM is not supported in this context"}
+	}
+	if set && !resetAll {
+		if err := s.CheckAssignableName(name); err != nil {
+			return asAlterSystemError(err)
+		}
 	}
 	return s.global.AlterSystemSetConfigFile(dataDir, name, value, set, resetAll)
 }

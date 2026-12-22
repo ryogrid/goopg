@@ -309,6 +309,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			return sess.PopRole
 		}
 		ectx.CheckSetPrivilege = sess.CheckSetPrivilege
+		wireModules(ectx, sess)
 		ectx.AllSettings = func() []executor.SettingValue {
 			all := sess.All()
 			out := make([]executor.SettingValue, 0, len(all))

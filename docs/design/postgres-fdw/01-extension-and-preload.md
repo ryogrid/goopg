@@ -11,33 +11,42 @@ Current state: [appendix a1](appendix/a1-current-extension-machinery.md).
 
 ## 1. Module registry
 
-New package `internal/extension` (imports only `catalog`-level packages so
-that both `executor` and `cmd/goopg` can use it):
+Leaf package `internal/extension` (imports only `internal/utils/misc`), so that
+the optimizer, the executor and `cmd/goopg` can all use it:
 
 ```go
 type Module struct {              // stands in for a shared library
-    Name       string             // "postgres_fdw"
-    Init       func(*misc.Registry) error   // _PG_init
-    Functions  map[string]any     // C symbol → executor.CFunction
+    Name, Version string          // PG_MODULE_MAGIC_EXT
+    Symbols       []string        // C functions; nil: calls are not dispatched
+    GUCs          func() []*misc.Variable // _PG_init's DefineCustom*Variable
+    GUCPrefix     string          // _PG_init's MarkGUCPrefixReserved
 }
 type Extension struct {           // stands in for control file + scripts
-    Name, DefaultVersion, Comment, Library string
+    Name, DefaultVersion, Comment, ModulePathname, Schema string
     Relocatable, Superuser, Trusted bool
-    Requires  []string
-    Versions  []string            // installable versions
-    Updates   []UpdatePath        // {From, To, Script}
-    Install   map[string]string   // version → script text (nil: legacy Go members)
+    Requires, NoRelocate []string
+    Scripts map[string]string     // "1.0", "1.0--1.1" → text ("": goopg provides the objects)
 }
+func RegisterSymbol(library, symbol string, impl any)       // use executor.RegisterCFunction
+func Symbol(probin, prosrc string) any
+func RegisterFdwRoutine(library, handler string, routine any)
+func FdwRoutine(probin, handler string) any
 ```
+
+The module descriptions are static; the implementations are registered by the
+packages that hold them (`internal/contrib/postgresfdw`) from `init`. A listed
+symbol without an implementation raises an error when called. The optimizer
+finds a wrapper's routine with `FdwRoutine(r.Probin, r.Symbol())`, `r` being the
+`catalog.Routine` of the handler OID.
 
 A module name is looked up by the *base name* of the configured path with an
 optional `.so` suffix removed, so `postgres_fdw`, `$libdir/postgres_fdw` and
 `/any/dummy/path/postgres_fdw.so` are all the same module: there is no file, so a
 path is accepted but never needed (R3).
 
-The four existing entries of `knownExtensions`
-(`internal/executor/operators_ddl.go:426`) move into this registry;
-their behaviour does not change.
+The four entries of the former `knownExtensions` moved into this registry.
+`pg_prewarm` runs its real scripts too; `amcheck`, `hstore` and
+`injection_points` keep their built-in Go implementations and have empty scripts.
 
 ### The `postgres_fdw` extension
 
@@ -90,13 +99,13 @@ Being loaded is visible only through `pg_get_loaded_modules()` and the custom GU
 
 ## 3. Custom GUC
 
-`Module.Init` for `postgres_fdw` defines `postgres_fdw.application_name`
-(string, USERSET, no default, short description from `option.c`) and calls
-`MarkGUCPrefixReserved("postgres_fdw")`.
+The `postgres_fdw` module defines `postgres_fdw.application_name`
+(string, USERSET, no default, short description from `option.c`) and reserves the
+prefix as `MarkGUCPrefixReserved("postgres_fdw")` does.
 
 - `misc.Registry` has no lock and is read by all sessions, so no map entry may be
-  added after start. The GUCs of all built-in modules are registered at server start,
-  tagged with their module. A session that has not loaded the module sees the name as PostgreSQL does before
+  added after start. The GUCs of all built-in modules exist in every registry from
+  the start, set aside from the others (`misc/modules.go`). A session that has not loaded the module sees the name as PostgreSQL does before
   `_PG_init`: unset it is unrecognised, set it is an unchecked placeholder. Loading the module turns a placeholder's value into the
   variable's value and makes the prefix reserved for that session.
 - Dotted names in `postgresql.conf` are dropped today
