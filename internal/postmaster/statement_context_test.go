@@ -58,6 +58,10 @@ func TestStatementTimeoutBothProtocols(t *testing.T) {
 		expect("COPY (SELECT pg_sleep(10)) TO STDOUT", "H / "+timeout+" / Z I")
 		// OTHERS does not catch a cancel.
 		expect("DO $$ BEGIN PERFORM pg_sleep(10); EXCEPTION WHEN others THEN NULL; END $$", timeout+" / Z I")
+		expect("DO $$ BEGIN LOOP END LOOP; END $$", timeout+" / Z I")
+		expect("DO $$ DECLARE i int := 0; BEGIN WHILE true LOOP i := i + 1; END LOOP; END $$", timeout+" / Z I")
+		expect("DO $$ BEGIN PERFORM pg_sleep(10); EXCEPTION WHEN query_canceled THEN PERFORM pg_sleep(0.01); RAISE NOTICE '%', SQLERRM; END $$",
+			"N NOTICE canceling statement due to statement timeout / C DO / Z I")
 		mustRun(t, conn, "BEGIN")
 		expect("DO $$ BEGIN PERFORM pg_sleep(10); END $$", timeout+" / Z E")
 		mustRun(t, conn, "ROLLBACK", "BEGIN", "INSERT INTO d VALUES (1)")

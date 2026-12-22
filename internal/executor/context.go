@@ -2124,6 +2124,16 @@ func statementCanceled(err error) *ExecError {
 	return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
 }
 
+// checkInterrupts is CHECK_FOR_INTERRUPTS.
+func checkInterrupts(ctx *Context) error {
+	if ctx != nil && ctx.Ctx != nil {
+		if err := ctx.Ctx.Err(); err != nil {
+			return statementCanceled(err)
+		}
+	}
+	return nil
+}
+
 // lockWaitTimeoutError is the subset of lockWaitCancelError that recognises
 // only the two *timeout* causes — lock_timeout and statement_timeout — and
 // returns nil for a plain client cancellation. Lock-wait sites that retry on
