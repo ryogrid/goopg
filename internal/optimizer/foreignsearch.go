@@ -51,6 +51,7 @@ func newFdwRelContext(cat catalog.Catalog, rel *RelOptInfo, scan *ForeignScan, q
 		Needed:   scan.need.columns(scan, quals),
 	}
 	c.Pages, c.Tuples = foreignRelStats(scan.Table)
+	c.wholeRow = scan.RowMark != 0 && !scan.target || scan.need != nil && scan.need.wholeRow
 	return c
 }
 
@@ -102,6 +103,9 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		local = append(local, q)
 		// AddColumns ignores the columns of other relations.
 		AddColumns([]Expr{q}, n.Needed)
+	}
+	if n.Virtual, err = virtualColumnsIn(c.Env.Cat, n.Table, n.Needed); err != nil {
+		return nil, nil, err
 	}
 	return &n, local, nil
 }
@@ -274,6 +278,8 @@ func (c checkedColumns) checks(e Expr) bool {
 // written: PostgreSQL's attr_needed. Every rule errs towards needing a column.
 type foreignNeed struct {
 	all bool
+	// wholeRow says that every column is needed for a copy of the row.
+	wholeRow bool
 	// refs are the references outside WHERE and ON.
 	refs foreignRefs
 	// rows says that the row of a pulled-up subquery is read, whose columns can
@@ -467,12 +473,12 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 					if !whole && !by[""] && !by[alias] {
 						continue
 					}
-					walkForeignExpr(r.cols[i], func(e Expr) {
+					known := WalkExprHostScope(r.cols[i], func(e Expr) {
 						if cr, ok := e.(*ColumnRef); ok {
 							refs.add("", cr.Name)
 						}
 					})
-					if exprHasSublinkPlan(r.cols[i]) {
+					if !known || exprHasSublinkPlan(r.cols[i]) {
 						n.all = true
 					}
 				}
@@ -533,7 +539,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 	sublinks := make(map[int]bool)
 	for _, q := range quals {
 		refs := 0
-		walkForeignExpr(q, func(e Expr) {
+		WalkExprHostScope(q, func(e Expr) {
 			if _, ok := e.(*ColumnRef); ok {
 				refs++
 			} else if _, ok := e.(*OuterColumnRef); ok {

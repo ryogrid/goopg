@@ -3114,6 +3114,10 @@ type Insert struct {
 
 	// Foreign is set if Table is a foreign table (foreignmodify.go).
 	Foreign *ForeignTarget
+	// CheckRole is ForeignTarget.PrivilegeCheckRole for rows that are routed
+	// to foreign partitions.
+	CheckRole    string
+	CheckRoleSet bool
 }
 
 func (n *Insert) Pos() int       { return n.pos }
@@ -3366,6 +3370,11 @@ type Update struct {
 
 	// Foreign is as in Insert. Set and the From fields are empty then.
 	Foreign *ForeignTarget
+
+	// Tree is set if there are foreign tables below Table, and Members are the
+	// nodes that change them.
+	Tree    *ModifyTree
+	Members []Node
 }
 
 func (n *Update) Pos() int       { return n.pos }
@@ -3391,8 +3400,10 @@ type Delete struct {
 	UsingSchema Schema
 	UsingPred   Expr
 
-	// Foreign is as in Update.
+	// Foreign, Tree and Members are as in Update.
 	Foreign *ForeignTarget
+	Tree    *ModifyTree
+	Members []Node
 }
 
 func (n *Delete) Pos() int       { return n.pos }

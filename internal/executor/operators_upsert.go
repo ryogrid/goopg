@@ -109,6 +109,7 @@ type upsertOp struct {
 	// insert or ON CONFLICT DO UPDATE just wrote. M0149-0001h1a84.
 	retTID    storage.ItemPointer
 	hasRetTID bool
+	foreignParts
 }
 
 // RowsAffected satisfies executor.RowCounter — for UPSERT, the
@@ -138,7 +139,7 @@ func (o *upsertOp) appendUpsertRetRow(row Row) {
 	slot := returningSlot(row, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
 	retRow := make(Row, len(o.plan.Returning))
-	for i, expr := range o.plan.Returning {
+	for i, expr := range o.returningOf(o.plan.Table, o.plan.Returning) {
 		v, _ := evalExprSlot(expr, slot, o.ctx)
 		retRow[i] = v
 	}
@@ -243,6 +244,13 @@ func (o *upsertOp) next() (TupleSlot, error) {
 	parentCols := o.plan.Table.Columns
 	parentTree := o.arbiterTree
 	isPartitioned := o.plan.Table.PartitionMethod != ""
+	if isPartitioned {
+		o.route = newForeignRouter(o.ctx, o.plan.Table, "insert", o.plan.Returning, o.plan.ViewCheckQual)
+		if o.route != nil {
+			o.route.opts.DoNothing = o.plan.OnConflict.Action == optimizer.OnConflictActionNothing
+			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
+		}
+	}
 	nextSourceRow:
 	for {
 		srcSlot, err := o.child.Next()
@@ -303,6 +311,28 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		// partLeaf is set when we route to a leaf with a different column
 		// order from the parent; used for row remapping below. M0097-0028.
 		var partLeaf *catalog.Table
+		if o.route != nil {
+			leaf, err := o.route.foreignLeafFor(inserted)
+			if err != nil {
+				return nil, err
+			}
+			if leaf != nil {
+				if !o.route.opts.DoNothing {
+					return nil, refuseForeignTarget(o.ctx, optimizer.ForeignInsertRefused, leaf)
+				}
+				if err := o.route.insert(leaf, inserted, o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0,
+					func(row Row, tid storage.ItemPointer, has bool) {
+						o.retTID, o.hasRetTID = tid, has
+						o.appendUpsertRetRow(row)
+					})); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if err := o.route.flush(); err != nil {
+				return nil, err
+			}
+		}
 		if isPartitioned {
 			leaf, leafTree, ferr := o.routeAndOpenLeaf(inserted)
 			if ferr != nil {
@@ -315,6 +345,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			rel = o.ctx.Catalog.RelFileNode(leaf)
 			cols = leaf.Columns
 			writeTbl = leaf
+			o.retFrom = leaf
 			o.arbiterTree = leafTree
 			// Track the leaf when its column order differs from the parent.
 			// insertOp uses remapRowForPartition; we must do the same.
@@ -640,6 +671,13 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		default:
 			return nil, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("unexpected OnConflictAction %d", o.plan.OnConflict.Action)}
 		}
+	}
+	if o.route != nil {
+		n, err := o.route.finish()
+		if err != nil {
+			return nil, err
+		}
+		o.rowsAffected += n
 	}
 	// Restore parent's tree handle so Close() releases a stable resource.
 	o.arbiterTree = parentTree

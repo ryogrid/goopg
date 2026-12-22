@@ -1,612 +1,528 @@
 package optimizer
 
 import (
-	"math"
+	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// The join search declines FROM lists with a FULL join, and outer joins nested
-// in ways its leaf list cannot express. Their joins stay as written. This pass
-// then offers each of them to the foreign data wrapper, from the bottom up.
+// ModifyTree describes the target of an UPDATE or DELETE that has foreign tables
+// among its partitions or inheritance children. The statement's own node changes
+// the local members, and each foreign one has a node in Members, planned like
+// that of a statement on this table alone.
+type ModifyTree struct {
+	// List is every table to change, in the order of PostgreSQL's append
+	// relation. Partitions that the condition excludes are left out.
+	List []ModifyMember
+	// CheckRole is ForeignTarget.PrivilegeCheckRole for rows moved to foreign
+	// partitions.
+	CheckRole    string
+	CheckRoleSet bool
 
-// foreignTree is a part of such a FROM list: a relation or a join.
-type foreignTree struct {
-	node Node // as it stands in the plan
-	// coords are the coordinates of the output columns of node, which no other
-	// column of the tree has. One without a value has -1.
-	coords      []int
-	join        *Join
-	left, right *foreignTree
-	// on and where are the conditions of the join and those checked above it.
-	on, where []Expr
-	// need is what the query that wrote the join reads.
-	need *foreignNeed
-	// inner marks the relations of a subquery, whose plan is node.
-	inner bool
-	// scan and quals are those of a foreign relation.
-	scan  *ForeignScan
-	quals []Expr
-	first int // the coordinate of its first column
-
-	ctx *FdwRelContext
-	// local is the cost without this join being sent.
-	local float64
+	root *catalog.Table
+	pred Expr
+	scan []Node
 }
 
-// pushForeignJoinTrees replaces joins of unplanned foreign scans in the FROM
-// list n by foreign joins.
-func pushForeignJoinTrees(n Node, ctx *resolveContext, cat catalog.Catalog) (Node, error) {
-	b, t, err := foreignTreeOf(n, ctx, cat, false)
-	if t == nil || err != nil {
-		return n, noteFdwError(cat, err)
-	}
-	out, err := b.finish(t)
-	if err != nil {
-		return n, noteFdwError(cat, err)
-	}
-	return out, nil
+// Excludes reports whether the condition is true for no row of the partition
+// leaf, now that the parameters are known (ExecDoInitialPruning).
+func (t *ModifyTree) Excludes(cat catalog.Catalog, leaf *catalog.Table, param func(*ParamRef) (string, bool)) bool {
+	return partitionExcluded(cat, t.root, leaf, t.pred, param)
 }
 
-// pushForeignSubqueries does so before the join search, if the server can do
-// all of n and a subquery is in the way. The search takes a subquery under an
-// outer join for a relation of its own, while PostgreSQL pulls it up.
-func pushForeignSubqueries(n Node, ctx *resolveContext, cat catalog.Catalog) (Node, error) {
-	_, t, err := foreignTreeOf(n, ctx, cat, true)
-	if t == nil || err != nil || !t.cheaper() {
-		return nil, noteFdwError(cat, err)
+// Scan is what EXPLAIN shows as the source of the rows: an append of a scan per
+// member. local is the scan of the local ones.
+func (t *ModifyTree) Scan(local Node) []Node {
+	if t.scan != nil || len(t.List) == 0 {
+		return t.scan
 	}
-	out, err := t.pushed()
-	return out, noteFdwError(cat, err)
-}
-
-// foreignTreeOf makes the tree of n and its paths. It is nil if there is
-// nothing to do.
-func foreignTreeOf(n Node, ctx *resolveContext, cat catalog.Catalog, onlySubqueries bool) (*foreignTreeBuilder, *foreignTree, error) {
-	if st := planStateOf(cat); st == nil || !st.foreignLeaves || ctx.foreignNeed == nil {
-		return nil, nil, nil
-	}
-	b := &foreignTreeBuilder{cat: cat, need: ctx.foreignNeed, rtLen: ctx.foreignRTLen}
-	t := b.build(n)
-	if t.join == nil || t.inner || b.opaque || onlySubqueries && (b.other || !b.subqueries) {
-		return nil, nil, nil
-	}
-	for _, scan := range b.scans {
-		scan.rtableLen = b.rtLen
-	}
-	return b, t, b.offer(t)
-}
-
-func (t *foreignTree) cheaper() bool {
-	return t.ctx != nil && t.ctx.Rel.CheapestTotal.Cost.Total <= t.local
-}
-
-type foreignTreeBuilder struct {
-	cat          catalog.Catalog
-	need         *foreignNeed
-	next, number int
-	rtLen        int
-	all          []*foreignTree // the joins
-	scans        []*ForeignScan
-	names        []string // of the columns of the query's relations
-	// subqueries and other tell whether there are subqueries of foreign tables,
-	// and relations that are not foreign.
-	subqueries, other bool
-	// opaque says that something reads columns nobody knows.
-	opaque bool
-}
-
-func (b *foreignTreeBuilder) newCoords(n int) []int {
-	out := make([]int, n)
-	for i := range out {
-		out[i] = b.next
-		b.next++
-	}
-	return out
-}
-
-func (b *foreignTreeBuilder) build(n Node) *foreignTree {
-	var where []Expr
-	node := n
-	for {
-		f, ok := node.(*Filter)
-		if !ok {
-			break
+	var all Node
+	for i, m := range t.List {
+		var n Node
+		switch x := m.Node.(type) {
+		case *Update:
+			n = x.Child
+		case *Delete:
+			n = x.Child
+		default:
+			n = memberScan(local, t.root, m, int16(1000+i)) // names of its own
 		}
-		if _, isJoin := f.Child.(*Join); !isJoin {
-			if _, isFilter := f.Child.(*Filter); !isFilter {
-				break
+		if all != nil {
+			n = &SetOp{Left: all, Right: n, Op: parser.SetOpUnion, All: true}
+		}
+		all = n
+	}
+	t.scan = []Node{all}
+	return t.scan
+}
+
+// memberScan is n, a scan of root, for a member. It is only shown.
+func memberScan(n Node, root *catalog.Table, m ModifyMember, src int16) Node {
+	switch x := n.(type) {
+	case *Filter:
+		c := *x
+		c.Child = memberScan(x.Child, root, m, src)
+		if p, err := toMember(x.Predicate, root, m.Table); err == nil {
+			c.Predicate = p
+			if p, ok := CloneExprReplacingColumnRefs(p, func(ref *ColumnRef) Expr {
+				named := *ref
+				named.SourceTableIdx = src
+				return &named
+			}); ok {
+				c.Predicate = p
 			}
 		}
-		where = append(where, splitAnd(f.Predicate)...)
-		node = f.Child
+		return &c
+	case *SeqScan:
+		c := *x
+		c.Table, c.Alias, c.RTID = m.Table, m.Alias, 1_000_000+int32(src)
+		c.schema = slices.Clone(x.schema)
+		for i := range c.schema {
+			c.schema[i].SourceTableIdx = src
+		}
+		return &c
 	}
-	j, ok := node.(*Join)
-	if !ok {
-		return b.leaf(n)
-	}
-	t := &foreignTree{node: n, join: j, need: b.need}
-	t.left, t.right = b.build(j.Left), b.build(j.Right)
-	merged := append(append([]int(nil), t.left.coords...), t.right.coords...)
-	t.coords = merged[:min(len(merged), len(j.Output()))]
-	var on []Expr
-	if j.Predicate != nil {
-		on = splitAnd(j.Predicate)
-	}
-	var okOn, okWhere bool
-	t.on, okOn = moveToCoords(on, merged)
-	t.where, okWhere = moveToCoords(where, merged)
-	if !okOn || !okWhere {
-		b.opaque = true
-		return &foreignTree{node: n, coords: t.coords}
-	}
-	b.all = append(b.all, t)
-	return t
+	return n
 }
 
-// moveToCoords moves conditions from the columns of a node to coordinates, and
-// leaves out those that are always true.
-func moveToCoords(list []Expr, coords []int) ([]Expr, bool) {
-	var out []Expr
-	for _, e := range list {
-		if c, ok := e.(*BooleanConst); ok && c.Value {
-			continue
-		}
-		found := true
-		moved, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
-			cr, isCol := x.(*ColumnRef)
-			if !isCol {
-				return x
-			}
-			cp := *cr
-			if cr.Index < 0 || cr.Index >= len(coords) || coords[cr.Index] < 0 {
-				found = false
-			} else {
-				cp.Index = coords[cr.Index]
-			}
-			return &cp
-		}})
-		if !ok || !found {
-			return nil, false
-		}
-		out = append(out, moved)
-	}
-	return out, true
+// ModifyMember is one table of a ModifyTree.
+type ModifyMember struct {
+	Table *catalog.Table
+	Alias string // as EXPLAIN shows it
+	Node  Node   // of a foreign table, nil for a local one
 }
 
-func (b *foreignTreeBuilder) leaf(n Node) *foreignTree {
-	for _, col := range n.Output() {
-		b.names = append(b.names, strings.ToLower(col.Name))
-	}
-	if scan, quals := foreignLeafOf(n); scan != nil && len(scan.schema) > 0 {
-		b.scans = append(b.scans, scan)
-		first := b.next
-		return &foreignTree{node: n, coords: b.newCoords(len(scan.schema)), first: first, scan: scan, quals: quals}
-	}
-	next, all, scans := b.next, len(b.all), len(b.scans)
-	if t := b.subquery(n); t != nil && len(t.coords) == len(n.Output()) {
-		// The scans are copies: node keeps its own.
-		top := 0
-		for _, scan := range b.scans[scans:] {
-			top = max(top, scan.rtableLen, scan.RTIndex)
-			scan.RTIndex += b.rtLen
-		}
-		b.rtLen += top
-		t.node, t.inner, b.subqueries = n, true, true
-		return t
-	}
-	b.next, b.all, b.scans, b.other = next, b.all[:all], b.scans[:scans], true
-	return &foreignTree{node: n, coords: b.newCoords(len(n.Output()))}
-}
-
-// subquery takes the plan n of a simple subquery apart, which only has foreign
-// scans and selects columns of theirs. It returns nil for any other.
-func (b *foreignTreeBuilder) subquery(n Node) *foreignTree {
-	if p, ok := n.(*Project); ok {
-		if !isColumnProject(p) {
-			return nil
-		}
-		t := b.subquery(p.Child)
-		if t == nil {
-			return nil
-		}
-		coords := make([]int, len(p.Targets))
-		for i, e := range p.Targets {
-			coords[i] = -1
-			if cr, isCol := e.(*ColumnRef); isCol {
-				if cr.Index < 0 || cr.Index >= len(t.coords) {
-					return nil
-				}
-				coords[i] = t.coords[cr.Index]
-			}
-		}
-		t.coords = coords
-		return t
-	}
-	if scan, quals := foreignLeafOf(n); scan != nil {
-		return b.subqueryScan(scan, quals)
-	}
-	if f, ok := n.(*Filter); ok {
-		if fs, isScan := f.Child.(*ForeignScan); isScan && f.LeafLocal {
-			// The conditions the wrapper left are among those of ctx.
-			return b.subquery(fs)
-		}
-		t := b.subquery(f.Child)
-		if t == nil {
-			return nil
-		}
-		quals, ok := moveToCoords(splitAnd(f.Predicate), t.coords)
-		if !ok {
-			return nil
-		}
-		if t.join == nil {
-			return nil // not a plan of a simple subquery
-		}
-		t.where = append(t.where, quals...)
-		return t
-	}
-	fs, ok := n.(*ForeignScan)
-	if !ok || fs.ctx == nil || fs.ctx.Upper != nil || fs.limited {
-		return nil
-	}
-	at := map[int]int{}
-	t := b.planned(fs.ctx, at)
-	if t == nil {
-		return nil
-	}
-	t.coords = make([]int, len(fs.schema))
-	for i := range t.coords {
-		t.coords[i] = at[fs.ctx.column(i)]
-	}
-	return t
-}
-
-func (b *foreignTreeBuilder) subqueryScan(scan *ForeignScan, quals []Expr) *foreignTree {
-	if scan.need == nil || scan.barrier || scan.member || scan.RowMark != 0 || len(scan.schema) == 0 {
-		return nil
-	}
-	cp := *scan
-	b.scans = append(b.scans, &cp)
-	first := b.next
-	return &foreignTree{coords: b.newCoords(len(cp.schema)), first: first, scan: &cp, quals: quals, need: cp.need}
-}
-
-// planned makes the tree of a foreign join that is planned already. at maps the
-// coordinates of its search to those here.
-func (b *foreignTreeBuilder) planned(c *FdwRelContext, at map[int]int) *foreignTree {
-	if c.Join == nil {
-		t := b.subqueryScan(c.Scan, c.Restrict)
-		if t != nil {
-			for i, coord := range t.coords {
-				at[c.Offset+i] = coord
-			}
-		}
-		return t
-	}
-	t := &foreignTree{join: &Join{Type: JoinTypeInner}}
-	switch c.Join.Type {
-	case parser.JoinLeft:
-		t.join.Type = JoinTypeLeft
-	case parser.JoinFull:
-		t.join.Type = JoinTypeFull
-	case parser.JoinSemi:
-		t.join.Type = JoinTypeSemi
-	}
-	if t.left = b.planned(c.Join.Outer, at); t.left == nil {
-		return nil
-	}
-	if t.right = b.planned(c.Join.Inner, at); t.right == nil {
-		return nil
-	}
-	t.need = t.left.need
-	var ok bool
-	move := func(list []Expr) []Expr {
-		out := make([]Expr, 0, len(list))
-		for _, e := range list {
-			moved, cloned := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
-				cr, isCol := x.(*ColumnRef)
-				if !isCol {
-					return x
-				}
-				cp := *cr
-				coord, known := at[cr.Index]
-				ok = ok && known
-				cp.Index = coord
-				return &cp
-			}})
-			ok = ok && cloned
-			out = append(out, moved)
-		}
-		return out
-	}
-	ok = true
-	t.on, t.where = move(c.Join.On), move(c.Join.Filters)
-	if !ok || t.right.need != t.need {
-		return nil
-	}
-	b.all = append(b.all, t)
-	return t
-}
-
-// offer makes the paths of the foreign relations and joins of t.
-func (b *foreignTreeBuilder) offer(t *foreignTree) error {
-	t.local = math.NaN()
-	if t.join == nil {
-		if t.scan == nil {
-			return nil
-		}
-		rel := newRelOptInfo(1, float64(t.scan.EstRelRows), tupleWidth(t.scan.schema))
-		rel.NCols = len(t.scan.schema)
-		rel.baseLeaf = t.scan
-		c := newFdwRelContext(b.cat, rel, t.scan, t.quals)
-		c.Offset = t.first
-		// A condition above the joins can have a copy among quals.
-		for _, o := range b.all {
-			for _, e := range append(append([]Expr(nil), o.on...), o.where...) {
-				walkForeignExpr(e, func(x Expr) {
-					if cr, ok := x.(*ColumnRef); ok {
-						if i := c.OutputColumn(cr.Index); i >= 0 {
-							c.Needed[i] = true
-						}
-					}
-				})
-			}
-		}
-		if err := c.setForeignSize(); err != nil {
-			return err
-		}
-		if err := c.setForeignPathlist(); err != nil {
-			return err
-		}
-		t.ctx, t.local = c, rel.CheapestTotal.Cost.Total
-		return nil
-	}
-	if err := b.offer(t.left); err != nil {
-		return err
-	}
-	if err := b.offer(t.right); err != nil {
-		return err
-	}
-	return b.offerJoin(t)
-}
-
-func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
-	x, left, right := t.join, t.left.ctx, t.right.ctx
-	if left == nil || right == nil || !sameForeignServer(left, right) || x.Lateral || x.NullAware {
-		return nil
-	}
-	for _, in := range []*foreignTree{t.left, t.right} {
-		if in.join != nil && len(in.join.UsingLeftCols) > 0 {
-			return nil // a merged column only exists above the join
-		}
-	}
-	j := &FdwJoin{Outer: left, Inner: right}
-	switch x.Type {
-	case JoinTypeInner, JoinTypeCross:
-		j.Type = parser.JoinInner
-	case JoinTypeLeft:
-		j.Type = parser.JoinLeft
-	case JoinTypeRight:
-		j.Type, j.Outer, j.Inner = parser.JoinLeft, right, left
-	case JoinTypeFull:
-		j.Type = parser.JoinFull
-	case JoinTypeSemi:
-		// Those of unnestSubqueriesInPlan have conditions outside Predicate.
-		if t.need == b.need {
-			return nil
-		}
-		j.Type = parser.JoinSemi
-	default:
-		return nil
-	}
-	if j.Type == parser.JoinInner || j.Type == parser.JoinSemi {
-		j.Filters = append(append(j.Filters, t.on...), t.where...)
-	} else {
-		j.On, j.Filters = t.on, t.where
-	}
-	j.FilterImplied = make([]bool, len(j.Filters))
-
-	rel := newRelOptInfo(1, foreignTreeRows(x, left, right), 0)
-	c := newForeignJoinContext(left.Env, rel, j)
-	b.number++
-	c.joinNumber = b.number
-	rel.NCols = len(c.Scan.schema)
-	if len(t.where) > 0 {
-		rel.Rows = clampRowEst(rel.Rows * c.Selectivity(t.where))
-	}
-	t.local = t.localCost(rel.Rows, c.Env.Settings)
-	r, ok := c.Scan.Routine.(FdwJoinRoutine)
-	if !ok || !c.joinable() {
-		return nil
-	}
-	if j.Type == parser.JoinLeft || j.Type == parser.JoinFull {
-		// The row of a subquery is not one of its relations' that could tell
-		// whether it is there.
-		inner := t.right.inner
-		if x.Type == JoinTypeRight {
-			inner = t.left.inner
-		}
-		if (inner || j.Type == parser.JoinFull && (t.left.inner || t.right.inner)) && b.need.mayReadRow(b.names) {
-			return nil
-		}
-	}
-	for _, e := range append(append([]Expr(nil), j.On...), j.Filters...) {
-		if !onlyInitPlans(e) || hasOuterRef(e) {
-			return nil
-		}
-	}
-	done, open := map[*foreignNeed][]Expr{}, []Expr(nil)
-	for _, o := range b.all {
-		if conds := append(append([]Expr(nil), o.on...), o.where...); t.contains(o) {
-			done[o.need] = append(done[o.need], conds...)
-		} else {
-			open = append(open, conds...)
-		}
-	}
-	c.Needed = foreignNeedAbove(c, func(n *foreignNeed) []Expr { return done[n] }, open)
-	rel.Width = c.NeededWidth()
-	if len(x.UsingLeftCols) > 0 {
-		// The left column stands for the merged one, which nothing below the
-		// projection above the join may read.
-		if len(t.where) > 0 {
-			return nil
-		}
-		for i, l := range x.UsingLeftCols {
-			for _, col := range []int{l, x.UsingRightCols[i]} {
-				if at := c.OutputColumn(t.coords[col]); at >= 0 {
-					c.Needed[at] = true
-				}
-			}
-		}
-	}
-	if err := r.GetForeignJoinPaths(c); err != nil {
-		return err
-	}
-	if len(rel.Pathlist) > 0 {
-		setCheapest(rel)
-		t.ctx = c
+// Foreign is the target that the member's node has.
+func (m ModifyMember) Foreign() *ForeignTarget {
+	switch x := m.Node.(type) {
+	case *Update:
+		return x.Foreign
+	case *Delete:
+		return x.Foreign
 	}
 	return nil
 }
 
-// hasOuterRef reports a condition on the row of an outer query. The subquery can
-// still become a join, which looks for such conditions in filters.
-func hasOuterRef(e Expr) bool {
-	found := false
-	walkForeignExpr(e, func(x Expr) {
-		if _, ok := x.(*OuterColumnRef); ok {
-			found = true
-		}
+// HasForeignLeaf reports whether tbl has a foreign table among its partitions.
+func HasForeignLeaf(im *catalog.InMemory, tbl *catalog.Table, detachEpoch uint64) bool {
+	return tbl.PartitionMethod != "" && im.HasForeignServers() &&
+		slices.ContainsFunc(collectAllPartitionLeaves(im, tbl, detachEpoch), func(t *catalog.Table) bool { return t.ForeignServerName != "" })
+}
+
+// capturesRows reports a trigger of tbl that has a transition table for event
+// (MakeTransitionCaptureState): for the new rows, or for any if old is set.
+func capturesRows(tbl *catalog.Table, event string, old bool) bool {
+	return slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool {
+		return (t.NewTransitionTable != "" || old && t.OldTransitionTable != "") &&
+			slices.ContainsFunc(t.Events, func(e string) bool { return strings.EqualFold(e, event) })
 	})
-	return found
 }
 
-// foreignTreeRows is goopg's estimate of the rows of a join before WHERE.
-func foreignTreeRows(x *Join, left, right *FdwRelContext) float64 {
-	side := func(c *FdwRelContext) Node {
-		scan := *c.Scan
-		scan.EstRelRows = int64(c.Rel.Rows)
-		return &scan
-	}
-	j := *x
-	j.Left, j.Right = side(left), side(right)
-	return clampRowEst(float64(EstimateRows(&j)))
-}
+// CapturesNewRows reports a trigger of tbl that has the new rows of event as a
+// transition table.
+func CapturesNewRows(tbl *catalog.Table, event string) bool { return capturesRows(tbl, event, false) }
 
-// localCost is about what the join costs here, over the cheaper form of its
-// inputs: a hash join, or a nested loop if there is no equality.
-func (t *foreignTree) localCost(rows float64, ps PlannerSettings) float64 {
-	cost := rows * ps.CPUTupleCost
-	for _, in := range []*foreignTree{t.left, t.right} {
-		best := in.ctx.Rel.CheapestTotal.Cost.Total
-		if in.local < best {
-			best = in.local
-		}
-		cost += best
+// modifyTreeOf is expand_inherited_rtentry for a target: tbl's members if one of
+// them is a foreign table, else nil.
+func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog.Table {
+	im := inMemoryCat(cat)
+	if im == nil || only || planStateOf(cat).schemaOnlyPlan() || !im.HasForeignServers() {
+		return nil
 	}
-	outer, inner := t.left.ctx.Rel.Rows, t.right.ctx.Rel.Rows
-	equal := false
-	for _, e := range t.on {
-		if _, _, ok := isColumnRefEquality(e); ok {
-			equal = true
+	var members []*catalog.Table
+	if tbl.PartitionMethod != "" {
+		members = collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat))
+	} else {
+		members = append([]*catalog.Table{tbl}, collectInheritanceDescendants(im, tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))...)
+		if len(members) == 1 {
+			return nil
 		}
 	}
-	if equal {
-		return cost + (outer+inner)*ps.CPUOperatorCost + inner*ps.CPUTupleCost
+	if !slices.ContainsFunc(members, func(t *catalog.Table) bool { return t.ForeignServerName != "" }) {
+		return nil
 	}
-	_, quals := conjunctsEvalOps(t.on)
-	return cost + outer*inner*(ps.CPUTupleCost+quals*ps.CPUOperatorCost)
+	return members
 }
 
-func (t *foreignTree) contains(o *foreignTree) bool {
-	return t == o || t.join != nil && (t.left.contains(o) || t.right.contains(o))
+// conditionOn resolves the condition of a statement.
+func conditionOn(where parser.Expr, viewQual Expr, ctx *resolveContext) (Expr, error) {
+	if where == nil {
+		return viewQual, nil
+	}
+	pred, err := resolveExpr(where, ctx)
+	return andExpr(where.Pos(), viewQual, pred), err
 }
 
-// finish puts the foreign joins that are not more expensive into the plan. The
-// scans of single tables are planned later.
-func (b *foreignTreeBuilder) finish(t *foreignTree) (Node, error) {
-	if t.join == nil {
-		return t.node, nil
+// planForeignMembers plans the changes of the foreign tables below root. scope
+// has root's columns under the names the statement uses. in is for a statement
+// on root, and pred its condition, both in root's coordinates.
+func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignChangeInput, pred Expr, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (*ModifyTree, []Node, error) {
+	all := modifyTreeOf(cat, root, in.target.Only)
+	if all == nil {
+		return nil, nil, nil
 	}
-	if t.cheaper() {
-		return t.pushed()
+	base := strings.ToLower(in.target.Alias)
+	name := strings.ToLower(root.Name)
+	if len(in.chain) > 0 {
+		name = strings.ToLower(in.chain[0].Name)
 	}
-	if t.inner {
-		return t.node, nil // planned on its own
+	if base == "" {
+		base = name
 	}
-	left, err := b.finish(t.left)
-	if err != nil {
-		return nil, err
+	explainBase := base
+	if len(in.chain) > 0 {
+		explainBase = strings.ToLower(root.Name)
 	}
-	right, err := b.finish(t.right)
-	if err != nil {
-		return nil, err
-	}
-	t.join.Left, t.join.Right = left, right
-	return t.node, nil
-}
-
-// pushed is the plan of the foreign join, with the columns of node.
-func (t *foreignTree) pushed() (Node, error) {
-	best := t.ctx.Rel.CheapestTotal
-	scan, local, err := t.ctx.plan(best)
-	if err != nil {
-		return nil, err
-	}
-	stampPlanCost(scan, best)
-	var n Node = scan
-	if len(local) > 0 {
-		n = &Filter{pos: scan.pos, Child: n, Predicate: combineAnd(local), LeafLocal: true}
-		stampPlanCost(n, best)
-	}
-	merged := map[int]int{}
-	for i, l := range t.join.UsingLeftCols {
-		merged[l] = t.join.UsingRightCols[i]
-	}
-	same := len(merged) == 0 && len(t.coords) == len(scan.schema)
-	for i := range t.coords {
-		same = same && t.coords[i] == t.ctx.column(i)
-	}
-	if same {
-		return n, nil
-	}
-	out := t.node.Output()
-	p := &Project{pos: scan.pos, Child: n, schema: out}
-	column := func(i int) Expr {
-		at := -1
-		if t.coords[i] >= 0 {
-			at = t.ctx.OutputColumn(t.coords[i])
-		}
-		if at < 0 {
-			return &NullConst{pos: scan.pos}
-		}
-		col := scan.schema[at]
-		return &ColumnRef{pos: scan.pos, Index: at, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
-	}
-	for i := range out {
-		e := column(i)
-		if r, ok := merged[i]; ok {
-			e = &FuncCall{pos: scan.pos, Name: "coalesce", Args: []Expr{e, column(r)}}
-		}
-		p.Targets = append(p.Targets, e)
-	}
-	stampPlanCost(p, best)
-	return p, nil
-}
-
-// mayReadRow reports whether the query uses a row as a value, or something that
-// is not among columns and so can be one.
-func (n *foreignNeed) mayReadRow(columns []string) bool {
-	if n.all || n.rows {
-		return true
-	}
-	reads := func(refs *foreignRefs) bool {
-		return slices.ContainsFunc(refs.seq, func(r foreignRef) bool {
-			return r.col == foreignRowRef || r.qual == "" && r.col != "*" && !slices.Contains(columns, r.col)
+	taken := func(alias string) bool {
+		return slices.ContainsFunc(in.from, func(rv parser.RangeVar) bool {
+			return strings.EqualFold(rv.Alias, alias) || rv.Alias == "" && strings.EqualFold(rv.Name, alias)
 		})
 	}
-	return reads(&n.refs) || slices.ContainsFunc(n.conjuncts, func(c foreignConjunct) bool { return reads(&c.refs) })
+	tree := &ModifyTree{root: root}
+	WalkExprHostScope(pred, func(e Expr) {
+		if _, ok := e.(*ParamRef); ok {
+			tree.pred = pred
+		}
+	})
+	tree.CheckRole, tree.CheckRoleSet = viewCheckRole(in.chain)
+	var nodes []Node
+	n := 0
+	for _, leaf := range all {
+		if partitionExcluded(cat, root, leaf, pred, nil) {
+			continue
+		}
+		n++
+		for taken(explainBase + "_" + strconv.Itoa(n)) {
+			n++
+		}
+		m := ModifyMember{Table: leaf, Alias: explainBase + "_" + strconv.Itoa(n)}
+		if leaf.ForeignServerName == "" {
+			tree.List = append(tree.List, m)
+			continue
+		}
+		t, err := newForeignTarget(cat, leaf, true, op)
+		if err != nil {
+			return nil, nil, err
+		}
+		t.Root, t.Captured = root, capturesRows(root, op.event(), true)
+		mem := in
+		mem.member = &foreignMember{alias: base, scanAlias: m.Alias}
+		mem.proxy, mem.member.star = memberProxy(scopeTbl, root, leaf)
+		if mem.viewQual, err = toMember(in.viewQual, root, leaf); err != nil {
+			return nil, nil, err
+		}
+		if mem.checkQual, err = toMember(in.checkQual, root, leaf); err != nil {
+			return nil, nil, err
+		}
+		child, ch, err := planForeignChange(t, mem, cat, ps, scope)
+		if err != nil {
+			return nil, nil, err
+		}
+		if op == ForeignUpdate {
+			m.Node = &Update{pos: in.pos, Table: t.Table, Child: child, Returning: ch.outExprs, ReturningSchema: ch.outSchema,
+				ViewCheckQual: mem.checkQual, ViewCheckName: in.checkName, Foreign: t}
+		} else {
+			m.Node = &Delete{pos: in.pos, Table: t.Table, Child: child, Returning: ch.outExprs, ReturningSchema: ch.outSchema, Foreign: t}
+		}
+		nodes = append(nodes, m.Node)
+		tree.List = append(tree.List, m)
+	}
+	return tree, nodes, nil
+}
+
+// foreignMember is what a statement on a member of a tree has in addition to
+// one on a table of its own.
+type foreignMember struct {
+	alias, scanAlias string
+	star             []int // the statement's columns, as indexes into the member's
+}
+
+// memberProxy names leaf's columns as the statement on root does: a column that
+// only leaf has cannot be named.
+func memberProxy(scopeTbl, root, leaf *catalog.Table) (*catalog.Table, []int) {
+	proxy := *leaf
+	proxy.Columns = slices.Clone(leaf.Columns)
+	for i := range proxy.Columns {
+		proxy.Columns[i].Name = ""
+	}
+	var star []int
+	for i, c := range root.Columns {
+		if at := memberColumn(leaf, c); at >= 0 {
+			proxy.Columns[at].Name = scopeTbl.Columns[i].Name
+			if scopeTbl.Columns[i].Name != "" {
+				star = append(star, at)
+			}
+		}
+	}
+	return &proxy, star
+}
+
+// memberColumn finds a parent's column in a child, by name (make_inh_translation_list).
+func memberColumn(leaf *catalog.Table, c catalog.Column) int {
+	if c.Dropped {
+		return -1
+	}
+	return slices.IndexFunc(leaf.Columns, func(l catalog.Column) bool { return !l.Dropped && strings.EqualFold(l.Name, c.Name) })
+}
+
+// MemberColumns maps root's columns to leaf's, -1 if there is none.
+func MemberColumns(root, leaf *catalog.Table) []int {
+	out := make([]int, len(root.Columns))
+	for i, c := range root.Columns {
+		out[i] = memberColumn(leaf, c)
+	}
+	return out
+}
+
+// toMember translates an expression on root to one on leaf (adjust_appendrel_attrs).
+func toMember(e Expr, root, leaf *catalog.Table) (Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	cols := MemberColumns(root, leaf)
+	out, ok := CloneExprReplacingColumnRefs(e, func(c *ColumnRef) Expr {
+		if c.Index < 0 || c.Index >= len(cols) || cols[c.Index] < 0 || cols[c.Index] == c.Index {
+			return nil
+		}
+		moved := *c
+		moved.Index = cols[c.Index]
+		return &moved
+	})
+	if !ok || exprHasSublinkPlan(e) && !slices.Equal(cols, identity(len(cols))) {
+		return nil, &PlanError{Code: "0A000", Message: fmt.Sprintf("condition of the view cannot be translated for foreign table \"%s\"", leaf.Name)}
+	}
+	return out, nil
+}
+
+func identity(n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
+// withPartitionTriggers returns tbl with the row-level triggers of the
+// partitioned tables above it. PostgreSQL has a copy of them on each partition
+// (CloneRowTriggersToPartition).
+func withPartitionTriggers(cat catalog.Catalog, tbl *catalog.Table) *catalog.Table {
+	im := inMemoryCat(cat)
+	if im == nil {
+		return tbl
+	}
+	out := tbl
+	oid := tbl.OID
+	for range 64 {
+		parentOID, ok := im.PartitionParentOf(oid)
+		if !ok {
+			break
+		}
+		parent, ok := im.LookupTableByOID(parentOID, catalog.NamespaceDBOid(tbl.DBOid))
+		if !ok {
+			break
+		}
+		for _, trig := range parent.Triggers {
+			if !trig.ForEachRow || slices.ContainsFunc(out.Triggers, func(t catalog.Trigger) bool { return t.Name == trig.Name }) {
+				continue
+			}
+			if out == tbl {
+				merged := *tbl
+				merged.Triggers = slices.Clone(tbl.Triggers)
+				out = &merged
+			}
+			out.Triggers = append(out.Triggers, trig)
+		}
+		oid = parentOID
+	}
+	return out
+}
+
+// RetargetTableOid returns exprs with to as the tableoid of a row from
+// partition or child to of from.
+func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
+	out := make([]Expr, len(exprs))
+	for i, e := range exprs {
+		out[i] = e
+		if c, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
+			if t, ok := n.(*TableOidExpr); ok && t.TableOID == from {
+				return &TableOidExpr{pos: t.pos, TableOID: to}
+			}
+			return n
+		}}); ok {
+			out[i] = c
+		}
+	}
+	return out
+}
+
+// partitionExcluded reports whether pred, in root's coordinates, holds for no
+// row of leaf (the part of partprune.c that compares keys with constants). It
+// says no when in doubt. param, if not nil, is the text of a parameter.
+func partitionExcluded(cat catalog.Catalog, root, leaf *catalog.Table, pred Expr, param func(*ParamRef) (string, bool)) bool {
+	im := inMemoryCat(cat)
+	if im == nil || pred == nil || root.PartitionMethod == "" {
+		return false
+	}
+	db := catalog.NamespaceDBOid(root.DBOid)
+	child := leaf
+	for range 64 {
+		parentOID, ok := im.PartitionParentOf(child.OID)
+		if !ok {
+			return false
+		}
+		parent, ok := im.LookupTableByOID(parentOID, db)
+		if !ok {
+			return false
+		}
+		if keyExcluded(im, root, parent, child, pred, param, db) {
+			return true
+		}
+		if parent.OID == root.OID {
+			return false
+		}
+		child = parent
+	}
+	return false
+}
+
+func isIntegerType(t catalog.Type) bool {
+	switch strings.ToLower(t.Name) {
+	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint":
+		return !t.IsArray
+	}
+	return false
+}
+
+func keyExcluded(im *catalog.InMemory, root, parent, child *catalog.Table, pred Expr, param func(*ParamRef) (string, bool), db uint32) bool {
+	if len(parent.PartitionKey) != 1 || len(parent.PartitionKeyExprs) > 0 && parent.PartitionKeyExprs[0] != nil || parent.PartitionMethod == "HASH" {
+		return false
+	}
+	key := slices.IndexFunc(root.Columns, func(c catalog.Column) bool { return !c.Dropped && strings.EqualFold(c.Name, parent.PartitionKey[0]) })
+	bound, ok := ownPartitionBound(child)
+	if key < 0 || !ok {
+		return false
+	}
+	integer := false
+	if t := root.Columns[key].Type; isIntegerType(t) {
+		integer = true
+	} else if !strings.EqualFold(t.Name, "text") {
+		return false
+	}
+	// value is the key of a constant, as routing writes it.
+	value := func(e Expr) (string, bool) {
+		switch c := e.(type) {
+		case *ParamRef:
+			if param == nil || integer && !isIntegerType(c.Type) || !integer && !strings.EqualFold(c.Type.Name, "text") {
+				return "", false
+			}
+			return param(c)
+		case *IntegerConst:
+			return strconv.FormatInt(c.Value, 10), integer
+		case *StringConst:
+			return c.Value, !integer
+		}
+		return "", false
+	}
+	isKey := func(e Expr) bool {
+		c, ok := e.(*ColumnRef)
+		return ok && c.Index == key
+	}
+	// other reports that a row with this key is not in child.
+	other := func(v string) bool {
+		var at *catalog.Table
+		if parent.PartitionMethod == "LIST" {
+			at = im.FindPartitionForValue(parent.OID, v, db)
+		} else {
+			at = im.FindRangePartitionForDatums(parent.OID, []string{v}, db)
+		}
+		return at == nil || at.OID != child.OID
+	}
+	// compared reports that no key of child is <op> v.
+	compared := func(op parser.OpCode, v string) bool {
+		if op == parser.OpEq {
+			return other(v)
+		}
+		c, err := strconv.ParseInt(v, 10, 64)
+		if !integer || err != nil || bound.IsDefault {
+			return false
+		}
+		holds := func(k int64) bool {
+			switch op {
+			case parser.OpLt:
+				return k < c
+			case parser.OpLe:
+				return k <= c
+			case parser.OpGt:
+				return k > c
+			case parser.OpGe:
+				return k >= c
+			case parser.OpNe:
+				return k != c
+			}
+			return true
+		}
+		if parent.PartitionMethod == "LIST" {
+			for i, s := range bound.InValues {
+				if listValueIsNull(bound, i, s) {
+					continue // no comparison holds for NULL
+				}
+				if k, err := strconv.ParseInt(s, 10, 64); err != nil || holds(k) {
+					return false
+				}
+			}
+			return true
+		}
+		if len(bound.FromValues) != 1 || len(bound.ToValues) != 1 {
+			return false
+		}
+		switch op {
+		case parser.OpLt, parser.OpLe:
+			lo, err := strconv.ParseInt(bound.FromValues[0], 10, 64)
+			return err == nil && !holds(lo)
+		case parser.OpGt, parser.OpGe:
+			hi, err := strconv.ParseInt(bound.ToValues[0], 10, 64)
+			return err == nil && !holds(hi-1)
+		}
+		return false
+	}
+	flip := map[parser.OpCode]parser.OpCode{parser.OpLt: parser.OpGt, parser.OpLe: parser.OpGe, parser.OpGt: parser.OpLt, parser.OpGe: parser.OpLe}
+	var never func(e Expr) bool
+	never = func(e Expr) bool {
+		switch x := e.(type) {
+		case *BinaryOp:
+			switch x.Op {
+			case parser.OpAnd:
+				return never(x.Left) || never(x.Right)
+			case parser.OpOr:
+				return never(x.Left) && never(x.Right)
+			case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+				if v, ok := value(x.Right); ok && isKey(x.Left) {
+					return compared(x.Op, v)
+				}
+				if v, ok := value(x.Left); ok && isKey(x.Right) {
+					op := x.Op
+					if f, ok := flip[op]; ok {
+						op = f
+					}
+					return compared(op, v)
+				}
+			}
+		case *InExpr:
+			if x.Negated || x.NotEqualAny || x.AnyOp != 0 || x.AllOp || x.Quantified || x.Plan != nil || !isKey(x.Operand) || len(x.List) == 0 {
+				return false
+			}
+			for _, e := range x.List {
+				if v, ok := value(e); !ok || !other(v) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	return never(pred)
 }

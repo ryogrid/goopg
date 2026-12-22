@@ -428,7 +428,12 @@ func (Routine) PlanDirectModify(env *optimizer.FdwEnv, t *optimizer.ForeignTarge
 	}
 	p := from.rel
 	var values []rexpr.Node
+	var set []int
 	for i, c := range t.SetColumns {
+		if t.Table.Columns[c].GeneratedAlways {
+			continue // DEFAULT, which rewriteTargetListIU leaves out
+		}
+		set = append(set, c)
 		n, reason := p.scope.ResolveAssigned(d.Values[i], t.Table, c)
 		if reason != "" || !IsForeignExpr(p.cat, p.rel, n) {
 			return nil, nil
@@ -454,7 +459,7 @@ func (Routine) PlanDirectModify(env *optimizer.FdwEnv, t *optimizer.ForeignTarge
 	var stmt SelectStmt
 	var err error
 	if t.Op == optimizer.ForeignUpdate {
-		stmt, err = DeparseDirectUpdateSQL(p.cat, p.rel, modifyTarget(t), attnos(t.Table, t.SetColumns), values, conds, returning, params)
+		stmt, err = DeparseDirectUpdateSQL(p.cat, p.rel, modifyTarget(t), attnos(t.Table, set), values, conds, returning, params)
 	} else {
 		stmt, err = DeparseDirectDeleteSQL(p.cat, p.rel, modifyTarget(t), conds, returning, params)
 	}

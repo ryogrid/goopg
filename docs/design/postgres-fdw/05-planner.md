@@ -110,7 +110,7 @@ For the first two a **syntactic pass** runs after planning: bottom-up over `Join
 of the same server, it builds the joinrel info from the node's own type and clauses and calls the same `foreign_join_ok` and costing;
 the cheaper alternative is kept. LATERAL is not pushed (upstream does not push it either).
 
-As built (`internal/optimizer/foreigntree.go`): the pass runs right after the search, while the relations of the FROM list still have the coordinates in which they
+As built (`internal/optimizer/foreignjointree.go`): the pass runs right after the search, while the relations of the FROM list still have the coordinates in which they
 were written. It also takes subqueries and views apart that only select columns of foreign tables, and makes new contexts from those of their planned scans. If a
 FROM list has such a subquery under an outer join, the pass is tried before the search, because the search would take the subquery for a relation of its own; the
 result is used only if the server can compute the whole FROM list. Views with `security_barrier`, subqueries with row marks, conditions on an outer query's row and,

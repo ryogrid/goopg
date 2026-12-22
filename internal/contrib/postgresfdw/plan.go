@@ -203,7 +203,9 @@ func (Routine) GetForeignRelSize(c *optimizer.FdwRelContext) error {
 	for _, i := range local {
 		p.localConds = append(p.localConds, c.Restrict[i])
 	}
-	p.setAttrsUsed(c)
+	if err := p.setAttrsUsed(c); err != nil {
+		return err
+	}
 
 	p.localCondsSel = 1
 	if len(p.localConds) > 0 {
@@ -232,9 +234,12 @@ func (Routine) GetForeignRelSize(c *optimizer.FdwRelContext) error {
 
 // setAttrsUsed collects the columns to fetch: those something above the scan
 // reads, and those of the conditions checked here.
-func (p *relPrivate) setAttrsUsed(c *optimizer.FdwRelContext) {
+func (p *relPrivate) setAttrsUsed(c *optimizer.FdwRelContext) error {
 	cols := append([]bool(nil), c.Needed...)
 	optimizer.AddColumns(p.localConds, cols)
+	if err := c.FetchedColumns(cols); err != nil {
+		return err
+	}
 	p.rel.AttrsUsed = AttrSet{}
 	table := c.Scan.Table.Columns
 	for i, used := range cols {
@@ -249,6 +254,7 @@ func (p *relPrivate) setAttrsUsed(c *optimizer.FdwRelContext) {
 	if c.Scan.NeedCtid && !c.Scan.CtidColumn {
 		p.rel.AttrsUsed[ctidAttNo] = true
 	}
+	return nil
 }
 
 // estimatePathCostSize is estimate_path_cost_size. joins are the clauses of a

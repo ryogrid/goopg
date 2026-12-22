@@ -125,12 +125,12 @@ func (c *FdwRelContext) isConstant(column int) bool {
 		}
 		for _, side := range [][2]Expr{{eq.Left, eq.Right}, {eq.Right, eq.Left}} {
 			vars := false
-			walkForeignExpr(side[1], func(e Expr) {
+			known := WalkExprHostScope(side[1], func(e Expr) {
 				if _, ok := e.(*ColumnRef); ok {
 					vars = true
 				}
 			})
-			if cr, ok := side[0].(*ColumnRef); ok && cr.Index == column && !vars {
+			if cr, ok := side[0].(*ColumnRef); ok && cr.Index == column && known && !vars {
 				return true
 			}
 		}

@@ -259,6 +259,11 @@ func copyUsesMultiInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column
 	if tbl == nil || tbl.PartitionMethod != "" {
 		return false // routed row by row: storeRoutedRow
 	}
+	return copyMayBatch(ctx, tbl, cols, missing)
+}
+
+// copyMayBatch is the part of the test that holds for a partitioned table too.
+func copyMayBatch(ctx *Context, tbl *catalog.Table, cols []catalog.Column, missing []bool) bool {
 	for _, tr := range tbl.Triggers {
 		if !tr.ForEachRow || (tr.Timing != catalog.TriggerBefore && tr.Timing != catalog.TriggerInsteadOf) {
 			continue

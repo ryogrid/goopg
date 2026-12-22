@@ -72,11 +72,9 @@ func TestQualifiedOperatorFoldsLikeBareSpelling(t *testing.T) {
 	}
 }
 
-// TestPatternOperatorSpellingParses: PG spells LIKE/ILIKE as the operators ~~,
-// !~~, ~~* and !~~* (pg_operator.dat). They have no OpCode, so the parser keeps
-// the name and the planner decides; it reports the ones it does not evaluate as
-// `unsupported operator`.
-func TestPatternOperatorSpellingParses(t *testing.T) {
+// TestPatternOperatorSpellings: PG spells LIKE/ILIKE as the operators ~~, !~~,
+// ~~* and !~~* and accepts them wherever an operator is legal.
+func TestPatternOperatorSpellings(t *testing.T) {
 	assertParity(t, "SELECT 1 WHERE 'a' OPERATOR(pg_catalog.!~~) 'b'")
 }
 

@@ -765,7 +765,14 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 				// would push it into the preserved scan, dropping rows the
 				// join null-extends. It travels as a held outer-join qual.
 				if rs, ok := relidsOfExpr(c, spans); ok && rs != 0 && relsSubset(rs, lk.preserved) {
-					ojHeld = append(ojHeld, ojHeldQual{clause: c, scopeCols: linkScopeCols(lk, spans)})
+					// The search performs the link where its minimum hands meet,
+					// which may be below the join of its whole sides.
+					sj := outerLinkSJInfo(lk, ctx.joinInfoList)
+					if !relsSubset(rs, sj.MinLefthand|sj.MinRighthand) {
+						traceSeamDecline("outer-on-qual-hand", nrels, nprefix)
+						return node, pred, false
+					}
+					ojHeld = append(ojHeld, ojHeldQual{clause: c, scopeCols: linkScopeCols(sj.MinLefthand|sj.MinRighthand, spans)})
 					continue
 				}
 				conjuncts = append(conjuncts, c)
@@ -1468,19 +1475,21 @@ func pricedPushedDownFilter(searched Node, priced []Expr) Node {
 // rather than getting an inner join for its outer one.
 func outerLinksHaveSJInfos(links []outerChainLink, list []*SpecialJoinInfo) bool {
 	for _, lk := range links {
-		found := false
-		for _, sj := range list {
-			if sj != nil && sj.Jointype == lk.jointype &&
-				sj.SynLefthand == lk.preserved && sj.SynRighthand == lk.nullable {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if outerLinkSJInfo(lk, list) == nil {
 			return false
 		}
 	}
 	return true
+}
+
+func outerLinkSJInfo(lk outerChainLink, list []*SpecialJoinInfo) *SpecialJoinInfo {
+	for _, sj := range list {
+		if sj != nil && sj.Jointype == lk.jointype &&
+			sj.SynLefthand == lk.preserved && sj.SynRighthand == lk.nullable {
+			return sj
+		}
+	}
+	return nil
 }
 
 // deriveOuterLinkConstants is `reconsider_outer_join_clauses` (equivclass.c)
@@ -3217,12 +3226,11 @@ func semiAntiPredHasKeyEq(pred, lk, rk Expr) bool {
 	return false
 }
 
-// linkScopeCols is an outer link's scope — its preserved and nullable leaves —
+// linkScopeCols is an outer link's scope — the leaves of its two hands —
 // as one representative column per leaf (the leaf's first column), the form
 // `appendOJHeld` re-expresses in each joinlist problem's item coordinates.
-func linkScopeCols(lk outerChainLink, spans []leafSpan) []int {
+func linkScopeCols(scope RelSet, spans []leafSpan) []int {
 	var cols []int
-	scope := lk.preserved | lk.nullable
 	for t, sp := range spans {
 		if t < maxSearchRels && scope&(RelSet(1)<<uint(t)) != 0 {
 			cols = append(cols, sp.lo)

@@ -68,6 +68,9 @@ func checkForeignTarget(ctx *Context, t *optimizer.ForeignTarget, cmd string) er
 	if err := checkXactReadOnlyTarget(ctx, cmd, t.Table); err != nil {
 		return err
 	}
+	if t.Root != nil {
+		return lockForeignTarget(ctx, t.Table)
+	}
 	role := ctx.NonSuperuserRole
 	if t.View != nil {
 		if !dmlPrivilegePermitted(ctx, t.View, cmd) || t.ReadsView && !dmlPrivilegePermitted(ctx, t.View, "SELECT") {
@@ -79,7 +82,11 @@ func checkForeignTarget(ctx *Context, t *optimizer.ForeignTarget, cmd string) er
 		t.Op == optimizer.ForeignInsert && t.ReadsView && !dmlPrivilegePermittedAs(ctx, t.Table, "SELECT", role) {
 		return &ExecError{Code: "42501", Message: "permission denied for foreign table " + t.Table.Name}
 	}
-	rel := ctx.Catalog.RelFileNode(t.Table)
+	return lockForeignTarget(ctx, t.Table)
+}
+
+func lockForeignTarget(ctx *Context, tbl *catalog.Table) error {
+	rel := ctx.Catalog.RelFileNode(tbl)
 	if err := ctx.acquireRelLock(rel, lmgr.RowExclusiveLock); err != nil {
 		return err
 	}
@@ -140,18 +147,35 @@ func newForeignChangeOp(n optimizer.Node, scope *instrumenter, build func(optimi
 }
 
 func buildForeignChange(n optimizer.Node, scope *instrumenter) (Operator, error) {
-	op, err := newForeignChangeOp(n, scope, func(child optimizer.Node) (Operator, error) { return buildNode(child, deformBoundFull, scope) })
+	op, err := newForeignChangeOp(n, scope, nestedBuild(scope))
 	if err != nil {
 		return nil, err
 	}
 	return maybeInstrument(n, op, scope), nil
 }
 
-func (tree *opTreeSlab) addForeignChange(n optimizer.Node) (int32, error) {
-	op, err := newForeignChangeOp(n, nil, func(child optimizer.Node) (Operator, error) {
-		idx, err := tree.buildRec(child, deformBoundFull)
-		return &opNodeOperator{tree: tree, idx: idx, schema: child.Output()}, err
+func nestedBuild(scope *instrumenter) func(optimizer.Node) (Operator, error) {
+	return func(child optimizer.Node) (Operator, error) { return buildNode(child, deformBoundFull, scope) }
+}
+
+func buildForeignTree(t *optimizer.ModifyTree, scope *instrumenter) (*foreignTree, error) {
+	return newForeignTree(t, func(n optimizer.Node) (*foreignChangeOp, error) {
+		return newForeignChangeOp(n, scope, nestedBuild(scope))
 	})
+}
+
+// buildNested builds a subplan that an operator outside the tree reads.
+func (tree *opTreeSlab) buildNested(child optimizer.Node) (Operator, error) {
+	idx, err := tree.buildRec(child, deformBoundFull)
+	return &opNodeOperator{tree: tree, idx: idx, schema: child.Output()}, err
+}
+
+func (tree *opTreeSlab) foreignTree(t *optimizer.ModifyTree) (*foreignTree, error) {
+	return newForeignTree(t, func(n optimizer.Node) (*foreignChangeOp, error) { return newForeignChangeOp(n, nil, tree.buildNested) })
+}
+
+func (tree *opTreeSlab) addForeignChange(n optimizer.Node) (int32, error) {
+	op, err := newForeignChangeOp(n, nil, tree.buildNested)
 	if err != nil {
 		return noChild, err
 	}
@@ -262,6 +286,9 @@ func (o *foreignModify) beforeRow(oldRow, newRow Row) (Row, error) {
 // stored is the row it returned, and extras follow it for RETURNING.
 func (o *foreignModify) finished(oldRow, stored, extras Row) error {
 	o.processed++
+	if o.target.Captured {
+		return errCapturedForeign()
+	}
 	tbl := o.target.Table
 	n := len(tbl.Columns)
 	var newRow Row
@@ -271,16 +298,34 @@ func (o *foreignModify) finished(oldRow, stored, extras Row) error {
 	if err := queueAfterRowTriggers(o.ctx, tbl, o.event, oldRow, newRow, o.updCols); err != nil {
 		return err
 	}
+	if err := computeVirtual(o.ctx, o.target.Virtual, stored); err != nil {
+		return err
+	}
 	if o.checkQual != nil {
 		if err := checkViewCheckOption(o.ctx, o.checkQual, o.checkName, stored); err != nil {
-			var ee *ExecError
-			if errors.As(err, &ee) && ee.Code == "44000" {
-				ee.Detail = formatRowForDetail(o.ctx, tbl.Columns, newRow)
+			cols, row := tbl.Columns, newRow
+			if root := o.target.Root; root != nil {
+				cols, row = root.Columns, make(Row, len(root.Columns))
+				for i, at := range optimizer.MemberColumns(root, tbl) {
+					row[i] = NullDatum
+					if at >= 0 {
+						row[i] = newRow[at]
+					}
+				}
 			}
-			return err
+			return withFailingRow(o.ctx, err, cols, row)
 		}
 	}
 	return o.project(stored, extras)
+}
+
+// withFailingRow adds the row to the error of a view's condition.
+func withFailingRow(ctx *Context, err error, cols []catalog.Column, row Row) error {
+	var ee *ExecError
+	if errors.As(err, &ee) && ee.Code == "44000" {
+		ee.Detail = formatRowForDetail(ctx, cols, row)
+	}
+	return err
 }
 
 // project evaluates RETURNING.
@@ -390,7 +435,61 @@ func (o *foreignInsertOp) flush() error {
 }
 
 // foreignChangeOp is UPDATE and DELETE on a foreign table.
-type foreignChangeOp struct{ foreignModify }
+type foreignChangeOp struct {
+	foreignModify
+	drained bool
+	rows    []Row // of the subplan, if drained
+}
+
+// drain reads the whole subplan ahead of the changes.
+func (o *foreignChangeOp) drain() error {
+	for {
+		row, err := o.nextRow()
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			o.drained = true
+			return nil
+		}
+		o.rows = append(o.rows, row)
+	}
+}
+
+// nextRow is the next row of the subplan, nil at the end.
+func (o *foreignChangeOp) nextRow() (Row, error) {
+	if o.drained {
+		if len(o.rows) == 0 {
+			return nil, nil
+		}
+		row := o.rows[0]
+		o.rows[0], o.rows = nil, o.rows[1:]
+		return row, nil
+	}
+	// The subplan evaluates SET (a, b) = (SELECT ...) for each row.
+	clear(o.ctx.MultiAssignSubqCache)
+	slot, err := o.child.Next()
+	if err == EOF {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return cloneRowOwned(slotRow(slot)), nil
+}
+
+// change does the work of a member of a tree, whose operator has the triggers of
+// the statement.
+func (o *foreignChangeOp) change() error {
+	rows := o.changeRows
+	if o.direct != nil {
+		rows = o.runDirect
+	}
+	o.done = true
+	err := rows()
+	o.failed = err != nil
+	return err
+}
 
 func (o *foreignChangeOp) Open(ctx *Context) error {
 	if o.target.Op == optimizer.ForeignDelete {
@@ -415,16 +514,10 @@ func (o *foreignChangeOp) changeRows() error {
 	cols := t.Table.Columns
 	update := t.Op == optimizer.ForeignUpdate
 	for {
-		// The subplan evaluates SET (a, b) = (SELECT ...) for each row.
-		clear(o.ctx.MultiAssignSubqCache)
-		slot, err := o.child.Next()
-		if err == EOF {
-			return nil
-		}
-		if err != nil {
+		src, err := o.nextRow()
+		if err != nil || src == nil {
 			return err
 		}
-		src := cloneRowOwned(slotRow(slot))
 		tid := src[t.CtidColumn()]
 		if tid.IsNull() {
 			return &ExecError{Code: "XX000", Message: "ctid is NULL"}
@@ -481,6 +574,9 @@ func (o *foreignChangeOp) runDirect() error {
 		// A join has the other tables' columns after the row and its ctid.
 		row := slotRow(slot)
 		n := len(o.target.Table.Columns) + 1
+		if err := computeVirtual(o.ctx, o.target.Virtual, row); err != nil {
+			return err
+		}
 		if err := o.project(row[:n:n], row[n:]); err != nil {
 			return err
 		}

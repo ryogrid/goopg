@@ -427,7 +427,7 @@ func restrictionSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catal
 		if !ok || cr.Index < 0 || cr.Index >= len(tbl.Columns) || tbl.Columns[cr.Index].Name != lead {
 			continue
 		}
-		list, listOK := saopElementsFor(tbl.Columns[cr.Index], in.List)
+		list, listOK := saopElementsFor(tbl.Columns[cr.Index], in)
 		if !listOK || len(list) == 0 {
 			continue
 		}
@@ -1236,7 +1236,7 @@ func saopColumnQuals(cat catalog.Catalog, tbl *catalog.Table, colName string, pr
 			if !ok || cr.Index < 0 || cr.Index >= len(tbl.Columns) || tbl.Columns[cr.Index].Name != colName {
 				continue
 			}
-			list, ok := saopElementsFor(tbl.Columns[cr.Index], x.List)
+			list, ok := saopElementsFor(tbl.Columns[cr.Index], x)
 			arrayText := ""
 			if !ok {
 				// M0148-0001c3a6 (i): `int4col = ANY ('{33,44}'::bigint[])`

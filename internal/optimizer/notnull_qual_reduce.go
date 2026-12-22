@@ -232,7 +232,7 @@ func andConjuncts(parts []Expr) Expr {
 // binding identity (SourceTableIdx) and the binding's contiguous offset; any
 // binding that is not a stored relation (a CTE, subquery or function binding
 // synthesises an OID-less table — PG's RTE_SUBQUERY has no notnullattnums
-// either), a JOIN USING merged slot, or a name that disagrees with the
+// either), or a name that disagrees with the
 // catalog column at that position declines.
 func scopeNonNullable(bindings []rangeBinding) func(Expr) bool {
 	return func(e Expr) bool {
@@ -245,7 +245,7 @@ func scopeNonNullable(bindings []rangeBinding) func(Expr) bool {
 			if b.sourceIdx != cr.SourceTableIdx {
 				continue
 			}
-			if b.table == nil || b.table.OID == 0 || b.columnOffsets != nil {
+			if b.table == nil || b.table.OID == 0 {
 				return false
 			}
 			local := cr.Index - b.offset

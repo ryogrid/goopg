@@ -374,10 +374,16 @@ func paramDeclaredType(cat catalog.Catalog, n int) (catalog.Type, bool) {
 	return catalog.Type{}, false
 }
 
-// paramType is the type a ParamRef records: the declared one, or "unknown".
+// paramType is the type a ParamRef records: the declared one, the one its
+// first use gave it (ParamTyper), or "unknown".
 func paramType(cat catalog.Catalog, n int) catalog.Type {
 	if t, ok := paramDeclaredType(cat, n); ok {
 		return t
+	}
+	if pt := paramTyper(cat); pt != nil {
+		if t, ok := pt.ParamType(n); ok {
+			return t
+		}
 	}
 	return unknownType()
 }

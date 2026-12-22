@@ -118,6 +118,18 @@ func foreignTargetOf(n optimizer.Node) *optimizer.ForeignTarget {
 	return nil
 }
 
+// modifyTreeOf returns the members of the target of n, if there are foreign ones,
+// and the word for what is done with them.
+func modifyTreeOf(n optimizer.Node) (*optimizer.ModifyTree, string) {
+	switch p := n.(type) {
+	case *optimizer.Update:
+		return p.Tree, "Update"
+	case *optimizer.Delete:
+		return p.Tree, "Delete"
+	}
+	return nil, ""
+}
+
 // foreignModifyProperties is the part of show_modifytable_info for wrappers.
 func foreignModifyProperties(t *optimizer.ForeignTarget, verbose bool) []explainProperty {
 	r, ok := t.Routine.(FdwModifyRoutine)
@@ -164,6 +176,21 @@ func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		props = foreignExplainProperties(scan, verbose, nm)
 	} else if t := foreignTargetOf(n); t != nil {
 		props = foreignModifyProperties(t, verbose)
+	} else if t, op := modifyTreeOf(n); t != nil {
+		for _, m := range t.List {
+			line := indent
+			if f := m.Foreign(); f != nil {
+				line += "Foreign "
+			}
+			rel := explainRelName(m.Table, verbose)
+			if verbose {
+				rel = schemaQualify(rel)
+			}
+			*rows = append(*rows, Row{NewStringDatum(line + op + " on " + rel + " " + sqlkeywords.QuoteIdentifier(m.Alias))})
+			if m.Node != nil {
+				foreignExplainLines(m.Node, indent+"  ", verbose, rows, nm)
+			}
+		}
 	}
 	for _, p := range props {
 		v, isText := p.value.(string)
@@ -183,6 +210,19 @@ func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any, nm
 			for _, p := range foreignModifyProperties(t, verbose) {
 				obj[p.label] = p.value
 			}
+		} else if t, _ := modifyTreeOf(n); t != nil {
+			var targets []any
+			for _, m := range t.List {
+				o := map[string]any{"Relation Name": m.Table.Name, "Alias": m.Alias}
+				if verbose {
+					o["Schema"], _, _ = strings.Cut(schemaQualify(m.Table.QualifiedName()), ".")
+				}
+				if m.Node != nil {
+					foreignExplainObject(m.Node, verbose, o, nm)
+				}
+				targets = append(targets, o)
+			}
+			obj["Target Tables"] = targets
 		}
 		return
 	}
@@ -338,11 +378,28 @@ func (o *foreignScanOp) Next() (TupleSlot, error) {
 	if o.plan.CtidColumn {
 		row = append(row[:o.ncols:o.ncols], NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)))
 	}
+	if o.plan.Operation == optimizer.ForeignSelect {
+		if err := computeVirtual(o.ctx, o.plan.Virtual, row); err != nil {
+			return nil, err
+		}
+	}
 	slot := SlotFromRow(o.plan.Output(), row)
 	if o.plan.NeedCtid {
 		slot.ctidBlock, slot.ctidOff, slot.hasCTID = uint32(tid.Block), tid.Offset, true
 	}
 	return slot, nil
+}
+
+// computeVirtual sets virtual generated columns.
+func computeVirtual(ctx *Context, cols []optimizer.VirtualColumn, row Row) error {
+	for _, c := range cols {
+		d, err := evalExpr(c.Expr, row, ctx)
+		if err != nil {
+			return err
+		}
+		row[c.Index] = d
+	}
+	return nil
 }
 
 func (o *foreignScanOp) end() {

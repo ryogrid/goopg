@@ -1,0 +1,1646 @@
+# setup
+CREATE TABLE pt (a int, b text) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE p1 (a int, b text) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE p2 (b text, a int) SERVER s1 OPTIONS (schema_name 'r')
+CREATE TABLE p3 (a int, b text)
+CREATE TABLE p4 (b text, x int, a int)
+ALTER TABLE p4 DROP COLUMN x
+ALTER TABLE pt ATTACH PARTITION p1 FOR VALUES IN (1)
+ALTER TABLE pt ATTACH PARTITION p2 FOR VALUES IN (2)
+ALTER TABLE pt ATTACH PARTITION p3 FOR VALUES IN (3)
+ALTER TABLE pt ATTACH PARTITION p4 FOR VALUES IN (4)
+CREATE TABLE loc (a int, b text)
+INSERT INTO loc VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four')
+CREATE FUNCTION localf(int) RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN $1; END'
+# insert
+INSERT INTO pt VALUES (1, 'foo')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'foo']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (1, 'bar') RETURNING *
+  = 1|bar
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'bar']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (2, 'baz')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) [$1 = 'baz', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (2, 'qux') RETURNING *, a + 1
+  = 2|qux|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) RETURNING b, a [$1 = 'qux', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (1, 'test1'), (2, 'test2'), (3, 'test3'), (4, 'test4') RETURNING *
+  = 1|test1
+  = 2|test2
+  = 3|test3
+  = 4|test4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'test1']
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) RETURNING b, a [$1 = 'test2', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+INSERT INTO pt (b, a) SELECT b, a FROM loc RETURNING b
+  = one
+  = two
+  = three
+  = four
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING b [$1 = '1', $2 = 'one']
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) RETURNING b [$1 = 'two', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (1, 'x'), (9, 'none')
+  ERROR 23514 no partition of relation "pt" found for row
+      DETAIL Partition key of the failing row contains (a) = (9).
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'x']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+INSERT INTO pt VALUES (2, 'ret') RETURNING tableoid::regclass, a
+  = p2|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) RETURNING a [$1 = 'ret', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+  = p1|1|bar
+  = p1|1|foo
+  = p1|1|one
+  = p1|1|test1
+  = p2|2|baz
+  = p2|2|qux
+  (13 lines)
+  = p4|4|test4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+WITH r AS (INSERT INTO pt VALUES (1, 'cte1'), (4, 'cte4') RETURNING *) SELECT * FROM r
+  = 1|cte1
+  = 4|cte4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'cte1']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (1, NULL), (3, NULL)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = NULL]
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+PREPARE ins(int, text) AS INSERT INTO pt VALUES ($1, $2) RETURNING *
+EXECUTE ins(1, 'p1')
+  = 1|p1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'p1']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+EXECUTE ins(3, 'p3')
+  = 3|p3
+EXECUTE ins(2, 'p2')
+  = 2|p2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) RETURNING b, a [$1 = 'p2', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (1, 'in') RETURNING b IN ('in', 'x'), a = ANY (ARRAY[1, 2])
+  = t|t
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'in']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO p1 VALUES (1, 'in') RETURNING b IN ('in', 'x')
+  = t
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING b [$1 = '1', $2 = 'in']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE pt SET a = 1 WHERE a = 3 AND b = 'p3' RETURNING b IN ('p3', 'x')
+  = t
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING b [$1 = '1', $2 = 'p3']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE pt SET b = 'xx' WHERE b = 'in' RETURNING a IN (1, 2), b IN ('xx', 'y')
+  = t|t
+  = t|t
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = 'xx'::text WHERE ((b = 'in')) RETURNING a, b
+  s1: UPDATE r.p2 SET b = 'xx'::text WHERE ((b = 'in')) RETURNING b, a
+  s1: COMMIT TRANSACTION
+DELETE FROM pt WHERE b = 'xx' RETURNING b IN ('xx', 'x')
+  = t
+  = t
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1 WHERE ((b = 'xx')) RETURNING b
+  s1: DELETE FROM r.p2 WHERE ((b = 'xx')) RETURNING b
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (2, 'sub') RETURNING (SELECT max(loc.b) FROM loc WHERE loc.a = pt.a), pt
+  = two|(2,sub)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) RETURNING b, a [$1 = 'sub', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+DELETE FROM pt
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1
+  s1: DELETE FROM r.p2
+  s1: COMMIT TRANSACTION
+SELECT count(*) FROM pt
+  = 0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT NULL FROM r.p2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+MERGE INTO pt USING loc ON (pt.a = loc.a) WHEN MATCHED THEN DO NOTHING
+  ERROR 0A000 cannot execute MERGE on relation "p1"
+      DETAIL This operation is not supported for foreign tables.
+# on conflict
+CREATE TABLE cf (a int, b text) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE uq PARTITION OF cf FOR VALUES IN (1) SERVER s1 OPTIONS (schema_name 'r')
+CREATE TABLE cf2 PARTITION OF cf FOR VALUES IN (2)
+INSERT INTO cf VALUES (1, 'foo'), (2, 'bar') ON CONFLICT DO NOTHING RETURNING *
+  = 1|foo
+  = 2|bar
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.uq(a, b) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING a, b [$1 = '1', $2 = 'foo']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO cf VALUES (1, 'foo'), (2, 'baz') ON CONFLICT DO NOTHING RETURNING *
+  = 2|baz
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.uq(a, b) VALUES ($1, $2) ON CONFLICT DO NOTHING RETURNING a, b [$1 = '1', $2 = 'foo']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO cf VALUES (1, 'foo') ON CONFLICT DO NOTHING
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.uq(a, b) VALUES ($1, $2) ON CONFLICT DO NOTHING [$1 = '1', $2 = 'foo']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO cf VALUES (1, 'foo')
+  ERROR 23505 duplicate key value violates unique constraint "uq_a_key"
+      DETAIL Key (a)=(1) already exists.
+      CONTEXT remote SQL command: INSERT INTO r.uq(a, b) VALUES ($1, $2)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.uq(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'foo']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+INSERT INTO cf VALUES (1, 'bar') ON CONFLICT (a) DO NOTHING
+  ERROR 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+INSERT INTO cf VALUES (1, 'bar') ON CONFLICT (a) DO UPDATE SET b = excluded.b
+  ERROR 42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification
+SELECT * FROM cf ORDER BY a, b
+  = 1|foo
+  = 2|bar
+  = 2|baz
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.uq ORDER BY a ASC NULLS LAST, b ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# remote triggers
+\remote CREATE TRIGGER t1 BEFORE INSERT ON r.p1 FOR EACH ROW EXECUTE FUNCTION r.trgf()
+\remote CREATE TRIGGER t2 BEFORE INSERT ON r.p2 FOR EACH ROW EXECUTE FUNCTION r.trgf()
+INSERT INTO pt VALUES (1, 'test1'), (2, 'test2') RETURNING *
+  = 1|test1 triggered !
+  = 2|test2 triggered !
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'test1']
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) RETURNING b, a [$1 = 'test2', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+WITH r AS (INSERT INTO pt VALUES (1, 'test1'), (2, 'test2') RETURNING *) SELECT * FROM r
+  = 1|test1 triggered !
+  = 2|test2 triggered !
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'test1']
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) RETURNING b, a [$1 = 'test2', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+\remote DROP TRIGGER t2 ON r.p2
+DELETE FROM pt
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1
+  s1: DELETE FROM r.p2
+  s1: COMMIT TRANSACTION
+# update
+INSERT INTO pt VALUES (1, 'foo'), (3, 'qux'), (4, 'quux')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'foo']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE pt SET a = 3 WHERE b = 'foo' RETURNING *
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET a = 3 WHERE ((b = 'foo')) RETURNING a, b
+  s1: UPDATE r.p2 SET a = 3 WHERE ((b = 'foo')) RETURNING b, a
+  s1: COMMIT TRANSACTION
+UPDATE pt SET a = 1 WHERE b = 'qux' RETURNING *
+  ERROR 0A000 cannot route tuples into foreign table to be updated "p1"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET a = 1 WHERE ((b = 'qux')) RETURNING a, b
+  s1: UPDATE r.p2 SET a = 1 WHERE ((b = 'qux')) RETURNING b, a
+  s1: ABORT TRANSACTION
+UPDATE pt SET a = 1 WHERE a = 3 RETURNING *
+  = 1|qux triggered !
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'qux']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+  = p1|1|foo triggered !
+  = p1|1|qux triggered !
+  = p4|4|quux
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+UPDATE pt SET a = 1 WHERE a IN (3, 4) RETURNING tableoid::regclass, *
+  = p1|1|quux triggered !
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'quux']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+  = p1|1|foo triggered !
+  = p1|1|quux triggered !
+  = p1|1|qux triggered !
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+UPDATE pt SET a = 1 WHERE b = 'nothing'
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET a = 1 WHERE ((b = 'nothing'))
+  s1: UPDATE r.p2 SET a = 1 WHERE ((b = 'nothing'))
+  s1: COMMIT TRANSACTION
+\remote DROP TRIGGER t1 ON r.p1
+DELETE FROM pt
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1
+  s1: DELETE FROM r.p2
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (1, 'a1'), (2, 'a2'), (3, 'a3'), (4, 'a4')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'a1']
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) [$1 = 'a2', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+UPDATE pt SET b = b || '+'
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = (b || '+')
+  s1: UPDATE r.p2 SET b = (b || '+')
+  s1: COMMIT TRANSACTION
+UPDATE pt SET b = b || '-' RETURNING *
+  = 1|a1+-
+  = 2|a2+-
+  = 3|a3+-
+  = 4|a4+-
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = (b || '-') RETURNING a, b
+  s1: UPDATE r.p2 SET b = (b || '-') RETURNING b, a
+  s1: COMMIT TRANSACTION
+UPDATE pt SET b = b || localf(a) RETURNING *
+  = 1|a1+-1
+  = 2|a2+-2
+  = 3|a3+-3
+  = 4|a4+-4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,21)', $2 = 'a1+-1']
+  s1: DECLARE c2 CURSOR FOR SELECT b, a, ctid FROM r.p2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,12)', $2 = 'a2+-2']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+UPDATE pt SET b = b || '=' WHERE localf(a) > 1 RETURNING a, b
+  = 2|a2+-2=
+  = 3|a3+-3=
+  = 4|a4+-4=
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a, ctid FROM r.p2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,13)', $2 = 'a2+-2=']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+UPDATE pt SET b = 'x' WHERE a = 2 RETURNING *
+  = 2|x
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p2 SET b = 'x'::text WHERE ((a = 2)) RETURNING b, a
+  s1: COMMIT TRANSACTION
+UPDATE pt SET a = 2 WHERE a > 2 RETURNING *
+  = 2|a3+-3=
+  = 2|a4+-4=
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) RETURNING b, a [$1 = 'a3+-3=', $2 = '2']
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) RETURNING b, a [$1 = 'a4+-4=', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE pt SET a = 2 WHERE a = 4 RETURNING b
+UPDATE pt SET a = a + 1 WHERE a = 3 RETURNING a, b
+UPDATE pt SET a = 9 WHERE a = 4
+UPDATE pt SET a = 1
+  ERROR 23514 new row for relation "p2" violates check constraint "p2_a_check"
+      DETAIL Failing row contains (1, x).
+      CONTEXT remote SQL command: UPDATE r.p2 SET a = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET a = 1
+  s1: UPDATE r.p2 SET a = 1
+  s1: ABORT TRANSACTION
+UPDATE pt SET a = 1 WHERE a IN (1, 4)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET a = 1 WHERE ((a = ANY ('{1,4}'::integer[])))
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+  = p1|1|a1+-1
+  = p2|2|a3+-3=
+  = p2|2|a4+-4=
+  = p2|2|x
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+PREPARE upd(int) AS UPDATE pt SET b = b || 'p' WHERE a = $1 RETURNING *
+EXECUTE upd(2)
+  = 2|xp
+  = 2|a3+-3=p
+  = 2|a4+-4=p
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p2 SET b = (b || 'p') WHERE ((a = 2)) RETURNING b, a
+  s1: COMMIT TRANSACTION
+EXECUTE upd(4)
+UPDATE pt SET b = 'where' WHERE ctid = '(0,1)' AND a = 77
+UPDATE ONLY pt SET b = 'only'
+# update from
+DELETE FROM pt
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1
+  s1: DELETE FROM r.p2
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (1, 'a1'), (2, 'a2'), (3, 'a3'), (4, 'a4')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'a1']
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) [$1 = 'a2', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+UPDATE pt SET b = loc.b FROM loc WHERE pt.a = loc.a RETURNING pt.a, pt.b, loc.b
+  = 1|one|one
+  = 2|two|two
+  = 3|three|three
+  = 4|four|four
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a, ctid FROM r.p2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,25)', $2 = 'one']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,21)', $2 = 'two']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+UPDATE pt SET b = pt.b || loc.a FROM loc WHERE pt.a = loc.a AND loc.a > 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a, ctid FROM r.p2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+UPDATE pt SET a = 1 FROM (VALUES (3), (4)) s(x) WHERE a = s.x RETURNING *
+  ERROR 0A000 cannot route tuples into foreign table to be updated "p1"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a, ctid FROM r.p2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+UPDATE pt SET a = 1 FROM (VALUES (3), (4)) s(x) WHERE a = s.x AND a > 2 RETURNING *
+  = 1|three3|3
+  = 1|four4|4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'three3']
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'four4']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+  = p1|1|four4
+  = p1|1|one
+  = p1|1|three3
+  = p2|2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+UPDATE pt SET b = 'in' WHERE a IN (SELECT a FROM loc WHERE b LIKE 't%') RETURNING *
+  = 2|in
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a, ctid FROM r.p2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,22)', $2 = 'in']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (3, 'a3'), (4, 'a4')
+UPDATE pt SET b = (SELECT b FROM loc WHERE loc.a = pt.a)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 [$1 = '(0,26)', $2 = 'one']
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 [$1 = '(0,27)', $2 = 'one']
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 [$1 = '(0,28)', $2 = 'one']
+  s1: DECLARE c2 CURSOR FOR SELECT b, a, ctid FROM r.p2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 [$1 = '(0,23)', $2 = 'two']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+SELECT * FROM pt ORDER BY 1, 2
+  = 1|one
+  (3 times)
+  = 2|two
+  = 3|three
+  = 4|four
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1 ORDER BY a ASC NULLS LAST, b ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2 ORDER BY a ASC NULLS LAST, b ASC NULLS LAST
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+# delete
+DELETE FROM pt WHERE a = 1 RETURNING *
+  = 1|one
+  (3 times)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1 WHERE ((a = 1)) RETURNING a, b
+  s1: COMMIT TRANSACTION
+DELETE FROM pt USING loc WHERE pt.a = loc.a AND loc.a IN (2, 4) RETURNING pt.a, pt.b, loc.b
+  = 2|two|two
+  = 4|four|four
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT a, ctid FROM r.p2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: DELETE FROM r.p2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,24)']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+DELETE FROM pt RETURNING *
+  = 3|three
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1 RETURNING a, b
+  s1: DELETE FROM r.p2 RETURNING b, a
+  s1: COMMIT TRANSACTION
+INSERT INTO pt VALUES (1, 'a1'), (2, 'a2'), (3, 'a3'), (4, 'a4')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'a1']
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) [$1 = 'a2', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+DELETE FROM pt WHERE localf(a) IN (1, 4) RETURNING tableoid::regclass, a
+  = p1|1
+  = p4|4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DELETE FROM r.p1 WHERE ctid = $1 RETURNING a [$1 = '(0,32)']
+  s1: DECLARE c2 CURSOR FOR SELECT a, ctid FROM r.p2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+DELETE FROM pt WHERE a IN (SELECT a FROM loc WHERE a < 3)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT a, ctid FROM r.p2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: DELETE FROM r.p2 WHERE ctid = $1 [$1 = '(0,25)']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+SELECT * FROM pt
+  = 3|a3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+WITH d AS (DELETE FROM pt RETURNING *) SELECT count(*) FROM d
+  = 1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1 RETURNING a, b
+  s1: DELETE FROM r.p2 RETURNING b, a
+  s1: COMMIT TRANSACTION
+# errors
+INSERT INTO pt VALUES (1, 'a1'), (3, 'a3')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'a1']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE p1 SET a = 2
+  ERROR 23514 new row for relation "p1" violates check constraint "p1_a_check"
+      DETAIL Failing row contains (2, a1).
+      CONTEXT remote SQL command: UPDATE r.p1 SET a = 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET a = 2
+  s1: ABORT TRANSACTION
+UPDATE pt SET a = 2 WHERE a = 1
+  ERROR 23514 new row for relation "p1" violates check constraint "p1_a_check"
+      DETAIL Failing row contains (2, a1).
+      CONTEXT remote SQL command: UPDATE r.p1 SET a = 2 WHERE ((a = 1))
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET a = 2 WHERE ((a = 1))
+  s1: ABORT TRANSACTION
+BEGIN
+DECLARE c CURSOR FOR SELECT * FROM pt
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+FETCH c
+  = 1|a1
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1
+  s1: FETCH 100 FROM c1
+UPDATE pt SET b = 'c' WHERE CURRENT OF c
+  ERROR 0A000 WHERE CURRENT OF is not supported for this table type
+  s1: DECLARE c3 CURSOR FOR SELECT a, b, ctid FROM r.p1 FOR UPDATE
+  s1: FETCH 100 FROM c3
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+ROLLBACK
+BEGIN
+UPDATE pt SET b = 'rolled back'
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = 'rolled back'::text
+  s1: UPDATE r.p2 SET b = 'rolled back'::text
+SELECT * FROM pt ORDER BY a
+  = 1|rolled back
+  = 3|rolled back
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+ROLLBACK
+  s1: ABORT TRANSACTION
+SELECT * FROM pt ORDER BY a
+  = 1|a1
+  = 3|a3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE p1 OPTIONS (ADD updatable 'false')
+INSERT INTO pt VALUES (1, 'no')
+  ERROR 55000 foreign table "p1" does not allow inserts
+INSERT INTO pt VALUES (3, 'yes')
+UPDATE pt SET b = 'no'
+  ERROR 55000 foreign table "p1" does not allow updates
+DELETE FROM pt
+  ERROR 55000 foreign table "p1" does not allow deletes
+UPDATE pt SET b = 'yes' WHERE a = 3
+UPDATE pt SET a = 1 WHERE a = 3
+  ERROR 55000 foreign table "p1" does not allow inserts
+ALTER FOREIGN TABLE p1 OPTIONS (DROP updatable)
+CREATE ROLE joe
+GRANT ALL ON pt TO joe
+SET ROLE joe
+INSERT INTO pt VALUES (1, 'joe')
+  ERROR 42704 user mapping not found for user "joe", server "s1"
+INSERT INTO pt VALUES (3, 'joe')
+UPDATE pt SET a = 1 WHERE a = 3
+  ERROR 42704 user mapping not found for user "joe", server "s1"
+UPDATE pt SET b = 'joe' WHERE a = 1
+  ERROR 42704 user mapping not found for user "joe", server "s1"
+RESET ROLE
+DELETE FROM pt
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1
+  s1: DELETE FROM r.p2
+  s1: COMMIT TRANSACTION
+# batches
+CREATE TABLE bt (a int, b text) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE b1 PARTITION OF bt FOR VALUES IN (1) SERVER s1 OPTIONS (schema_name 'r', batch_size '2')
+CREATE FOREIGN TABLE b2 PARTITION OF bt FOR VALUES IN (2) SERVER s1 OPTIONS (schema_name 'r', batch_size '10')
+CREATE TABLE b3 PARTITION OF bt FOR VALUES IN (3)
+INSERT INTO bt SELECT g % 3 + 1, 'r' || g FROM generate_series(1, 20) g
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2), ($3, $4) [$1 = '1', $2 = 'r3', $3 = '1', $4 = 'r6']
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2), ($3, $4) [$1 = '1', $2 = 'r9', $3 = '1', $4 = 'r12']
+  s1: INSERT INTO r.b2(a, b) VALUES ($1, $2), ($3, $4), ($5, $6), ($7, $8), ($9, $10), ($11, $12), ($13, $14) [$1 = '2', $2 = 'r1', $3 = '2', $4 = 'r4', $5 = '2', $6 = 'r7', $7 = '2', $8 = 'r10', $9 = '2', $10 = 'r13', $11 = '2', $12 = 'r16', $13 = '2', $14 = 'r19']
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2), ($3, $4) [$1 = '1', $2 = 'r15', $3 = '1', $4 = 'r18']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM bt ORDER BY 1, 2, length(b), b
+  = b1|1|r3
+  = b1|1|r6
+  = b1|1|r9
+  = b1|1|r12
+  = b1|1|r15
+  = b1|1|r18
+  (20 lines)
+  = b3|3|r20
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.b1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT a, b FROM r.b2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+INSERT INTO bt SELECT g % 3 + 1, 's' || g FROM generate_series(1, 6) g RETURNING *
+  = 2|s1
+  = 3|s2
+  = 1|s3
+  = 2|s4
+  = 3|s5
+  = 1|s6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.b2(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '2', $2 = 's1']
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 's3']
+  s1: INSERT INTO r.b2(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '2', $2 = 's4']
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 's6']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+UPDATE bt SET a = 1 WHERE a = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2), ($3, $4) [$1 = '1', $2 = 'r2', $3 = '1', $4 = 'r5']
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2), ($3, $4) [$1 = '1', $2 = 'r8', $3 = '1', $4 = 'r11']
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2), ($3, $4) [$1 = '1', $2 = 'r14', $3 = '1', $4 = 'r17']
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2), ($3, $4) [$1 = '1', $2 = 'r20', $3 = '1', $4 = 's2']
+  s1: DEALLOCATE prep1
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 's5']
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, count(*) FROM bt GROUP BY 1 ORDER BY 1
+  = b1|17
+  = b2|9
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT NULL FROM r.b1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT NULL FROM r.b2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+DELETE FROM bt
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.b1
+  s1: DELETE FROM r.b2
+  s1: COMMIT TRANSACTION
+\copy bt FROM STDIN | 1	foo | 1	bar | 2	baz | 3	loc | 2	qux | 1	test1 | 2	test2
+  COPY 7
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2), ($3, $4) [$1 = '1', $2 = 'foo', $3 = '1', $4 = 'bar']
+  s1: DEALLOCATE prep1
+  s1: INSERT INTO r.b1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'test1']
+  s1: INSERT INTO r.b2(a, b) VALUES ($1, $2), ($3, $4), ($5, $6) [$1 = '2', $2 = 'baz', $3 = '2', $4 = 'qux', $5 = '2', $6 = 'test2']
+  s1: DEALLOCATE prep2
+  s1: DEALLOCATE prep3
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM bt ORDER BY 1, 2, 3
+  = b1|1|bar
+  = b1|1|foo
+  = b1|1|test1
+  = b2|2|baz
+  = b2|2|qux
+  = b2|2|test2
+  = b3|3|loc
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.b1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT a, b FROM r.b2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+\copy bt FROM STDIN | 1	foo | 9	bar
+  ERROR:  no partition of relation "bt" found for row
+  DETAIL:  Partition key of the failing row contains (a) = (9).
+  CONTEXT:  COPY bt, line 2: "9	bar"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+\copy pt FROM STDIN | 1	foo | 2	qux | 3	three | 4	four
+  COPY 4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'foo']
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) [$1 = 'qux', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+  = p1|1|foo
+  = p2|2|qux
+  = p3|3|three
+  = p4|4|four
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+\copy pt (b, a) FROM STDIN | foo	1 | qux	2 | x	4
+  COPY 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'foo']
+  s1: INSERT INTO r.p2(b, a) VALUES ($1, $2) [$1 = 'qux', $2 = '2']
+  s1: DEALLOCATE prep1
+  s1: DEALLOCATE prep2
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM pt ORDER BY 1, 2, 3
+  = p1|1|foo
+  = p1|1|foo
+  = p2|2|qux
+  = p2|2|qux
+  = p3|3|three
+  = p4|4|four
+  = p4|4|x
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+\copy cf FROM STDIN | 1	dup | 2	x
+  ERROR:  duplicate key value violates unique constraint "uq_a_key"
+  DETAIL:  Key (a)=(1) already exists.
+  CONTEXT:  remote SQL command: INSERT INTO r.uq(a, b) VALUES ($1, $2)
+  COPY cf, line 1: "1	dup"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.uq(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'dup']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+DELETE FROM bt
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.b1
+  s1: DELETE FROM r.b2
+  s1: COMMIT TRANSACTION
+DELETE FROM pt
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1
+  s1: DELETE FROM r.p2
+  s1: COMMIT TRANSACTION
+# local triggers
+CREATE TABLE tr (a int, b text) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE tr1 PARTITION OF tr FOR VALUES IN (1) SERVER s1 OPTIONS (schema_name 'r', table_name 'tr', batch_size '10')
+CREATE TABLE tr2 PARTITION OF tr FOR VALUES IN (2)
+CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE NOTICE ''% % % % % old=% new=%'', TG_NAME, TG_TABLE_NAME, TG_WHEN, TG_LEVEL, TG_OP, OLD, NEW; IF TG_WHEN = ''BEFORE'' AND TG_OP <> ''DELETE'' THEN NEW.b := NEW.b || ''*''; RETURN NEW; END IF; RETURN OLD; END'
+CREATE TRIGGER f_before BEFORE INSERT OR UPDATE OR DELETE ON tr1 FOR EACH ROW EXECUTE FUNCTION note()
+CREATE TRIGGER f_after AFTER INSERT OR UPDATE OR DELETE ON tr1 FOR EACH ROW EXECUTE FUNCTION note()
+INSERT INTO tr VALUES (1, 'x'), (2, 'y'), (1, 'z') RETURNING *
+  NOTICE 00000 f_before tr1 BEFORE ROW INSERT old=<NULL> new=(1,x)
+  NOTICE 00000 f_before tr1 BEFORE ROW INSERT old=<NULL> new=(1,z)
+  NOTICE 00000 f_after tr1 AFTER ROW INSERT old=<NULL> new=(1,x*)
+  NOTICE 00000 f_after tr1 AFTER ROW INSERT old=<NULL> new=(1,z*)
+  = 1|x*
+  = 2|y
+  = 1|z*
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tr(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'x*']
+  s1: INSERT INTO r.tr(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'z*']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE tr SET b = b || 'u' RETURNING *
+  NOTICE 00000 f_before tr1 BEFORE ROW UPDATE old=(1,x*) new=(1,x*u)
+  NOTICE 00000 f_before tr1 BEFORE ROW UPDATE old=(1,z*) new=(1,z*u)
+  NOTICE 00000 f_after tr1 AFTER ROW UPDATE old=(1,x*) new=(1,x*u*)
+  NOTICE 00000 f_after tr1 AFTER ROW UPDATE old=(1,z*) new=(1,z*u*)
+  = 1|x*u*
+  = 1|z*u*
+  = 2|yu
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.tr FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.tr SET a = $2, b = $3 WHERE ctid = $1 RETURNING a, b [$1 = '(0,1)', $2 = '1', $3 = 'x*u*']
+  s1: UPDATE r.tr SET a = $2, b = $3 WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = '1', $3 = 'z*u*']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\copy tr FROM STDIN | 1	copy | 2	copy
+  NOTICE:  f_before tr1 BEFORE ROW INSERT old=<NULL> new=(1,copy)
+  CONTEXT:  PL/pgSQL function note() line 1 at RAISE
+  COPY tr, line 1: "1	copy"
+  NOTICE:  f_after tr1 AFTER ROW INSERT old=<NULL> new=(1,copy*)
+  CONTEXT:  PL/pgSQL function note() line 1 at RAISE
+  COPY 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tr(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'copy*']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE tr SET a = 1 WHERE a = 2
+  NOTICE 00000 f_before tr1 BEFORE ROW INSERT old=<NULL> new=(1,yu)
+  NOTICE 00000 f_before tr1 BEFORE ROW INSERT old=<NULL> new=(1,copy)
+  NOTICE 00000 f_after tr1 AFTER ROW INSERT old=<NULL> new=(1,yu*)
+  NOTICE 00000 f_after tr1 AFTER ROW INSERT old=<NULL> new=(1,copy*)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tr(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'yu*']
+  s1: INSERT INTO r.tr(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'copy*']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+DELETE FROM tr WHERE a = 1
+  NOTICE 00000 f_before tr1 BEFORE ROW DELETE old=(1,x*u*) new=<NULL>
+  NOTICE 00000 f_before tr1 BEFORE ROW DELETE old=(1,z*u*) new=<NULL>
+  NOTICE 00000 f_before tr1 BEFORE ROW DELETE old=(1,copy*) new=<NULL>
+  NOTICE 00000 f_before tr1 BEFORE ROW DELETE old=(1,yu*) new=<NULL>
+  NOTICE 00000 f_before tr1 BEFORE ROW DELETE old=(1,copy*) new=<NULL>
+  NOTICE 00000 f_after tr1 AFTER ROW DELETE old=(1,x*u*) new=<NULL>
+  NOTICE 00000 f_after tr1 AFTER ROW DELETE old=(1,z*u*) new=<NULL>
+  NOTICE 00000 f_after tr1 AFTER ROW DELETE old=(1,copy*) new=<NULL>
+  NOTICE 00000 f_after tr1 AFTER ROW DELETE old=(1,yu*) new=<NULL>
+  NOTICE 00000 f_after tr1 AFTER ROW DELETE old=(1,copy*) new=<NULL>
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.tr WHERE ((a = 1)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DELETE FROM r.tr WHERE ctid = $1 RETURNING a, b [$1 = '(0,3)']
+  s1: DELETE FROM r.tr WHERE ctid = $1 RETURNING a, b [$1 = '(0,4)']
+  s1: DELETE FROM r.tr WHERE ctid = $1 RETURNING a, b [$1 = '(0,5)']
+  s1: DELETE FROM r.tr WHERE ctid = $1 RETURNING a, b [$1 = '(0,6)']
+  s1: DELETE FROM r.tr WHERE ctid = $1 RETURNING a, b [$1 = '(0,7)']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DROP TRIGGER f_before ON tr1
+DROP TRIGGER f_after ON tr1
+CREATE TRIGGER p_after AFTER INSERT OR UPDATE OR DELETE ON tr FOR EACH ROW EXECUTE FUNCTION note()
+INSERT INTO tr VALUES (1, 'x')
+  NOTICE 00000 p_after tr1 AFTER ROW INSERT old=<NULL> new=(1,x)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tr(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'x']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE tr SET b = 'u'
+  NOTICE 00000 p_after tr1 AFTER ROW UPDATE old=(1,x) new=(1,u)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.tr FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.tr SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,8)', $2 = 'u']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DELETE FROM tr
+  NOTICE 00000 p_after tr1 AFTER ROW DELETE old=(1,u) new=<NULL>
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.tr FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DELETE FROM r.tr WHERE ctid = $1 RETURNING a, b [$1 = '(0,9)']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DROP TRIGGER p_after ON tr
+CREATE FUNCTION move() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.a := 3 - NEW.a; RETURN NEW; END'
+CREATE TRIGGER p_before BEFORE INSERT ON tr FOR EACH ROW EXECUTE FUNCTION move()
+INSERT INTO tr VALUES (1, 'x')
+  ERROR 0A000 moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+      DETAIL Before executing trigger "p_before", the row was to be in partition "public.tr1".
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+INSERT INTO tr VALUES (2, 'x')
+  ERROR 0A000 moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+      DETAIL Before executing trigger "p_before", the row was to be in partition "public.tr2".
+SELECT * FROM tr
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.tr
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DROP TRIGGER p_before ON tr
+CREATE FUNCTION stmt() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE NOTICE ''% % %'', TG_WHEN, TG_LEVEL, TG_OP; RETURN NULL; END'
+CREATE TRIGGER s_before BEFORE INSERT OR UPDATE OR DELETE ON tr FOR EACH STATEMENT EXECUTE FUNCTION stmt()
+CREATE TRIGGER s_after AFTER INSERT OR UPDATE OR DELETE ON tr FOR EACH STATEMENT EXECUTE FUNCTION stmt()
+INSERT INTO tr VALUES (1, 'x'), (2, 'y')
+  NOTICE 00000 BEFORE STATEMENT INSERT
+  NOTICE 00000 AFTER STATEMENT INSERT
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tr(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'x']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE tr SET b = 'v' RETURNING *
+  NOTICE 00000 BEFORE STATEMENT UPDATE
+  NOTICE 00000 AFTER STATEMENT UPDATE
+  = 1|v
+  = 2|v
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.tr SET b = 'v'::text RETURNING a, b
+  s1: COMMIT TRANSACTION
+DELETE FROM tr
+  NOTICE 00000 BEFORE STATEMENT DELETE
+  NOTICE 00000 AFTER STATEMENT DELETE
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.tr
+  s1: COMMIT TRANSACTION
+# moves by triggers
+CREATE TRIGGER p_before BEFORE INSERT ON tr FOR EACH ROW EXECUTE FUNCTION move()
+\copy tr FROM STDIN | 2	copy
+  NOTICE:  BEFORE STATEMENT INSERT
+  CONTEXT:  PL/pgSQL function stmt() line 1 at RAISE
+  ERROR:  moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported
+  DETAIL:  Before executing trigger "p_before", the row was to be in partition "public.tr2".
+  CONTEXT:  COPY tr, line 1: "2	copy"
+DROP TRIGGER p_before ON tr
+CREATE TRIGGER mv BEFORE UPDATE ON tr2 FOR EACH ROW EXECUTE FUNCTION move()
+INSERT INTO tr VALUES (2, 'y')
+  NOTICE 00000 BEFORE STATEMENT INSERT
+  NOTICE 00000 AFTER STATEMENT INSERT
+UPDATE tr SET b = 'moved' WHERE a = 2 RETURNING tableoid::regclass, *
+  NOTICE 00000 BEFORE STATEMENT UPDATE
+  NOTICE 00000 AFTER STATEMENT UPDATE
+  = tr1|1|moved
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tr(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = 'moved']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM tr
+  = tr1|1|moved
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.tr
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DROP TRIGGER mv ON tr2
+DELETE FROM tr
+  NOTICE 00000 BEFORE STATEMENT DELETE
+  NOTICE 00000 AFTER STATEMENT DELETE
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.tr
+  s1: COMMIT TRANSACTION
+# transition tables
+CREATE TABLE tt (a text, b int) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE tt1 PARTITION OF tt FOR VALUES IN ('AAA') SERVER s1 OPTIONS (schema_name 'r', table_name 'tt')
+INSERT INTO tt1 VALUES ('AAA', 42)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tt(a, b) VALUES ($1, $2) [$1 = 'AAA', $2 = '42']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+CREATE FUNCTION ttf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'
+CREATE TRIGGER ti AFTER INSERT ON tt REFERENCING NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION ttf()
+CREATE TRIGGER tu AFTER UPDATE ON tt REFERENCING OLD TABLE AS old_table NEW TABLE AS new_table FOR EACH STATEMENT EXECUTE FUNCTION ttf()
+CREATE TRIGGER td AFTER DELETE ON tt REFERENCING OLD TABLE AS old_table FOR EACH STATEMENT EXECUTE FUNCTION ttf()
+INSERT INTO tt VALUES ('AAA', 42)
+  ERROR 0A000 cannot collect transition tuples from child foreign tables
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tt(a, b) VALUES ($1, $2) [$1 = 'AAA', $2 = '42']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+\copy tt FROM STDIN | AAA	42
+  ERROR:  cannot collect transition tuples from child foreign tables
+  CONTEXT:  COPY tt, line 1: "AAA	42"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tt(a, b) VALUES ($1, $2) [$1 = 'AAA', $2 = '42']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+\sql UPDATE tt SET b = b + 1
+  Update on public.tt
+  Foreign Update on public.tt1 tt_1
+  Remote SQL: UPDATE r.tt SET b = $2 WHERE ctid = $1
+  Foreign Scan on public.tt1 tt_1
+  Remote SQL: SELECT a, b, ctid FROM r.tt FOR UPDATE
+UPDATE tt SET b = b + 1
+  ERROR 0A000 cannot collect transition tuples from child foreign tables
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.tt FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.tt SET b = $2 WHERE ctid = $1 [$1 = '(0,1)', $2 = '43']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+UPDATE tt SET b = b + 1 WHERE b = 0
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.tt WHERE ((b = 0)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\sql DELETE FROM tt
+  Delete on public.tt
+  Foreign Delete on public.tt1 tt_1
+  Remote SQL: DELETE FROM r.tt WHERE ctid = $1
+  Foreign Scan on public.tt1 tt_1
+  Remote SQL: SELECT ctid FROM r.tt FOR UPDATE
+DELETE FROM tt
+  ERROR 0A000 cannot collect transition tuples from child foreign tables
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT ctid FROM r.tt FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DELETE FROM r.tt WHERE ctid = $1 [$1 = '(0,1)']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+ALTER FOREIGN TABLE tt1 OPTIONS (ADD batch_size '10')
+INSERT INTO tt VALUES ('AAA', 42)
+  ERROR 0A000 cannot collect transition tuples from child foreign tables
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tt(a, b) VALUES ($1, $2) [$1 = 'AAA', $2 = '42']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+\copy tt FROM STDIN | AAA	42
+  ERROR:  cannot collect transition tuples from child foreign tables
+  CONTEXT:  COPY tt, line 1: "AAA	42"
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.tt(a, b) VALUES ($1, $2) [$1 = 'AAA', $2 = '42']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+DROP TABLE tt
+# views
+CREATE TABLE wp (a int, b int) PARTITION BY RANGE (a)
+CREATE FOREIGN TABLE wco PARTITION OF wp FOR VALUES FROM (0) TO (100) SERVER s1 OPTIONS (schema_name 'r')
+CREATE VIEW rw AS SELECT * FROM wp WHERE a < b WITH CHECK OPTION
+INSERT INTO rw VALUES (0, 5)
+  ERROR 44000 new row violates check option for view "rw"
+      DETAIL Failing row contains (0, -5).
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.wco(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '0', $2 = '5']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+INSERT INTO rw VALUES (0, 15)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.wco(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '0', $2 = '15']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+SELECT * FROM wco
+  = 0|5
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.wco
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\sql UPDATE rw SET b = b + 5
+  Update on public.wp
+  Foreign Update on public.wco wp_1
+  Remote SQL: UPDATE r.wco SET b = $2 WHERE ctid = $1 RETURNING a, b
+  Foreign Scan on public.wco wp_1
+  Remote SQL: SELECT a, b, ctid FROM r.wco WHERE ((a < b)) FOR UPDATE
+UPDATE rw SET b = b + 5
+  ERROR 44000 new row violates check option for view "rw"
+      DETAIL Failing row contains (0, 0).
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.wco WHERE ((a < b)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.wco SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = '10']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+UPDATE rw SET b = b + 15
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.wco WHERE ((a < b)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.wco SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = '20']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT * FROM wco
+  = 0|10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.wco
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+ALTER FOREIGN TABLE wco OPTIONS (ADD batch_size '10')
+INSERT INTO rw VALUES (0, 15), (0, 5)
+  ERROR 44000 new row violates check option for view "rw"
+      DETAIL Failing row contains (0, -5).
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.wco(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '0', $2 = '15']
+  s1: INSERT INTO r.wco(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '0', $2 = '5']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+SELECT * FROM wco
+  = 0|10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.wco
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+GRANT ALL ON rw TO joe
+SET ROLE joe
+INSERT INTO rw VALUES (1, 25)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.wco(a, b) VALUES ($1, $2) RETURNING a, b [$1 = '1', $2 = '25']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE rw SET b = 26 WHERE a = 1 RETURNING *
+  = 1|16
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.wco WHERE ((a < b)) AND ((a = 1)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.wco SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,7)', $2 = '26']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+RESET ROLE
+INSERT INTO p1 VALUES (1, 'x')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'x']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+CREATE VIEW inv AS SELECT a, b IN ('x', 'y') AS f FROM p1
+SELECT f FROM inv
+  = t
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT f FROM (SELECT b = ANY (ARRAY['x', 'y']) AS f FROM p1) s
+  = t
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b FROM r.p1
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DELETE FROM p1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1
+  s1: COMMIT TRANSACTION
+CREATE TABLE d0 (a int, b text, c numeric) PARTITION BY RANGE (a)
+CREATE TABLE d1 (c numeric, a int, b text) PARTITION BY RANGE (a)
+ALTER TABLE d0 ATTACH PARTITION d1 FOR VALUES FROM (1) TO (10)
+CREATE FOREIGN TABLE deep (b text, c numeric, a int) SERVER s1 OPTIONS (schema_name 'r')
+ALTER TABLE d1 ATTACH PARTITION deep FOR VALUES FROM (1) TO (10)
+CREATE VIEW dv AS SELECT * FROM d0 WHERE a < 5 WITH CHECK OPTION
+INSERT INTO d0 (a) VALUES (1), (5)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.deep(b, c, a) VALUES ($1, $2, $3) [$1 = NULL, $2 = NULL, $3 = '1']
+  s1: INSERT INTO r.deep(b, c, a) VALUES ($1, $2, $3) [$1 = NULL, $2 = NULL, $3 = '5']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE dv SET b = 'text', c = 123.456
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b, c, a, ctid FROM r.deep WHERE ((a < 5)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.deep SET b = $2, c = $3 WHERE ctid = $1 RETURNING a [$1 = '(0,1)', $2 = 'text', $3 = '123.456']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+UPDATE dv SET a = 7 RETURNING *
+  ERROR 44000 new row violates check option for view "dv"
+      DETAIL Failing row contains (7, text, 123.456).
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b, c, a, ctid FROM r.deep WHERE ((a < 5)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.deep SET a = $2 WHERE ctid = $1 RETURNING b, c, a [$1 = '(0,3)', $2 = '7']
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+SELECT * FROM d0 ORDER BY a
+  = 1|text|123.456
+  = 5|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT b, c, a FROM r.deep ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DELETE FROM dv RETURNING c, a
+  = 123.456|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.deep WHERE ((a < 5)) RETURNING c, a
+  s1: COMMIT TRANSACTION
+# inheritance
+CREATE TABLE bar (f1 int, f2 int)
+CREATE FOREIGN TABLE bar2 (f3 int) INHERITS (bar) SERVER s1 OPTIONS (schema_name 'r')
+CREATE TABLE foo (f1 int, f2 int)
+CREATE FOREIGN TABLE foo2 (f3 int) INHERITS (foo) SERVER s1 OPTIONS (schema_name 'r')
+INSERT INTO foo VALUES (1, 1), (3, 3)
+INSERT INTO foo2 VALUES (2, 2, 2), (4, 4, 4)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.foo2(f1, f2, f3) VALUES ($1, $2, $3) [$1 = '2', $2 = '2', $3 = '2']
+  s1: INSERT INTO r.foo2(f1, f2, f3) VALUES ($1, $2, $3) [$1 = '4', $2 = '4', $3 = '4']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO bar VALUES (1, 11), (2, 22), (6, 66)
+INSERT INTO bar2 VALUES (3, 33, 33), (4, 44, 44), (7, 77, 77)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.bar2(f1, f2, f3) VALUES ($1, $2, $3) [$1 = '3', $2 = '33', $3 = '33']
+  s1: INSERT INTO r.bar2(f1, f2, f3) VALUES ($1, $2, $3) [$1 = '4', $2 = '44', $3 = '44']
+  s1: INSERT INTO r.bar2(f1, f2, f3) VALUES ($1, $2, $3) [$1 = '7', $2 = '77', $3 = '77']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE bar SET f2 = f2 + 100 WHERE f1 IN (SELECT f1 FROM foo)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c2 CURSOR FOR SELECT f1, f2, f3, ctid FROM r.foo2
+  s1: FETCH 100 FROM c2
+  s1: DECLARE c1 CURSOR FOR SELECT f1, f2, f3, ctid FROM r.bar2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.bar2 SET f2 = $2 WHERE ctid = $1 [$1 = '(0,1)', $2 = '133']
+  s1: UPDATE r.bar2 SET f2 = $2 WHERE ctid = $1 [$1 = '(0,2)', $2 = '144']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2
+  = bar|1|111
+  = bar|2|122
+  = bar|6|66
+  = bar2|3|133
+  = bar2|4|144
+  = bar2|7|77
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT f1, f2 FROM r.bar2
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+UPDATE bar SET f2 = f2 + 100 FROM (SELECT f1 FROM foo UNION ALL SELECT f1 + 3 FROM foo) ss WHERE bar.f1 = ss.f1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT f1, f2, f3, ctid FROM r.bar2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT f1 FROM r.foo2
+  s1: FETCH 100 FROM c2
+  s1: DECLARE c3 CURSOR FOR SELECT f1 FROM r.foo2
+  s1: FETCH 100 FROM c3
+  s1: UPDATE r.bar2 SET f2 = $2 WHERE ctid = $1 [$1 = '(0,4)', $2 = '233']
+  s1: UPDATE r.bar2 SET f2 = $2 WHERE ctid = $1 [$1 = '(0,5)', $2 = '244']
+  s1: UPDATE r.bar2 SET f2 = $2 WHERE ctid = $1 [$1 = '(0,5)', $2 = '244']
+  s1: UPDATE r.bar2 SET f2 = $2 WHERE ctid = $1 [$1 = '(0,3)', $2 = '177']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c2
+  s1: CLOSE c3
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2
+  = bar|1|211
+  = bar|2|222
+  = bar|6|166
+  = bar2|3|233
+  = bar2|4|244
+  = bar2|7|177
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT f1, f2 FROM r.bar2
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DELETE FROM foo WHERE f1 < 5 RETURNING *
+  = 1|1
+  = 3|3
+  = 2|2
+  = 4|4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.foo2 WHERE ((f1 < 5)) RETURNING f1, f2
+  s1: COMMIT TRANSACTION
+UPDATE bar SET f2 = f2 + 100 RETURNING *
+  = 1|311
+  = 2|322
+  = 6|266
+  = 3|333
+  = 4|344
+  = 7|277
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.bar2 SET f2 = (f2 + 100) RETURNING f1, f2
+  s1: COMMIT TRANSACTION
+UPDATE bar SET f2 = f2 + 100 RETURNING tableoid::regclass, *
+  = bar|1|411
+  = bar|2|422
+  = bar|6|366
+  = bar2|3|433
+  = bar2|4|444
+  = bar2|7|377
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.bar2 SET f2 = (f2 + 100) RETURNING f1, f2
+  s1: COMMIT TRANSACTION
+UPDATE ONLY bar SET f2 = 0 WHERE f1 = 6 RETURNING *
+  = 6|0
+UPDATE bar2 SET f3 = 1 WHERE f1 = 7 RETURNING *
+  = 7|377|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.bar2 SET f3 = 1 WHERE ((f1 = 7)) RETURNING f1, f2, f3
+  s1: COMMIT TRANSACTION
+BEGIN
+DECLARE c CURSOR FOR SELECT * FROM bar WHERE f1 = 7
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+FETCH c
+  = 7|377
+  s1: DECLARE c1 CURSOR FOR SELECT f1, f2 FROM r.bar2 WHERE ((f1 = 7))
+  s1: FETCH 100 FROM c1
+UPDATE bar SET f2 = NULL WHERE CURRENT OF c
+  ERROR 0A000 WHERE CURRENT OF is not supported for this table type
+  s1: DECLARE c2 CURSOR FOR SELECT f1, f2, f3, ctid FROM r.bar2 FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: ABORT TRANSACTION
+  s1: DEALLOCATE ALL
+ROLLBACK
+CREATE FUNCTION tnote() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RAISE NOTICE ''% % % old=% new=%'', TG_NAME, TG_WHEN, TG_OP, OLD, NEW; IF TG_OP = ''DELETE'' THEN RETURN OLD; END IF; RETURN NEW; END'
+CREATE TRIGGER before_row BEFORE UPDATE OR DELETE ON bar2 FOR EACH ROW EXECUTE FUNCTION tnote()
+CREATE TRIGGER after_row AFTER UPDATE OR DELETE ON bar2 FOR EACH ROW EXECUTE FUNCTION tnote()
+UPDATE bar SET f2 = f2 + 100
+  NOTICE 00000 before_row BEFORE UPDATE old=(3,433,33) new=(3,533,33)
+  NOTICE 00000 before_row BEFORE UPDATE old=(4,444,44) new=(4,544,44)
+  NOTICE 00000 before_row BEFORE UPDATE old=(7,377,1) new=(7,477,1)
+  NOTICE 00000 after_row AFTER UPDATE old=(3,433,33) new=(3,533,33)
+  NOTICE 00000 after_row AFTER UPDATE old=(4,444,44) new=(4,544,44)
+  NOTICE 00000 after_row AFTER UPDATE old=(7,377,1) new=(7,477,1)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT f1, f2, f3, ctid FROM r.bar2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.bar2 SET f1 = $2, f2 = $3, f3 = $4 WHERE ctid = $1 RETURNING f1, f2, f3 [$1 = '(0,12)', $2 = '3', $3 = '533', $4 = '33']
+  s1: UPDATE r.bar2 SET f1 = $2, f2 = $3, f3 = $4 WHERE ctid = $1 RETURNING f1, f2, f3 [$1 = '(0,13)', $2 = '4', $3 = '544', $4 = '44']
+  s1: UPDATE r.bar2 SET f1 = $2, f2 = $3, f3 = $4 WHERE ctid = $1 RETURNING f1, f2, f3 [$1 = '(0,15)', $2 = '7', $3 = '477', $4 = '1']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DELETE FROM bar WHERE f2 < 600
+  NOTICE 00000 before_row BEFORE DELETE old=(3,533,33) new=<NULL>
+  NOTICE 00000 before_row BEFORE DELETE old=(4,544,44) new=<NULL>
+  NOTICE 00000 before_row BEFORE DELETE old=(7,477,1) new=<NULL>
+  NOTICE 00000 after_row AFTER DELETE old=(3,533,33) new=<NULL>
+  NOTICE 00000 after_row AFTER DELETE old=(4,544,44) new=<NULL>
+  NOTICE 00000 after_row AFTER DELETE old=(7,477,1) new=<NULL>
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT f1, f2, f3, ctid FROM r.bar2 WHERE ((f2 < 600)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DELETE FROM r.bar2 WHERE ctid = $1 RETURNING f1, f2, f3 [$1 = '(0,16)']
+  s1: DELETE FROM r.bar2 WHERE ctid = $1 RETURNING f1, f2, f3 [$1 = '(0,17)']
+  s1: DELETE FROM r.bar2 WHERE ctid = $1 RETURNING f1, f2, f3 [$1 = '(0,18)']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT f1, f2 FROM r.bar2
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DROP TRIGGER before_row ON bar2
+DROP TRIGGER after_row ON bar2
+CREATE TRIGGER tcap AFTER UPDATE ON bar REFERENCING OLD TABLE AS old_table FOR EACH STATEMENT EXECUTE FUNCTION tnote()
+UPDATE bar SET f2 = f2 + 1
+  NOTICE 00000 tcap AFTER UPDATE old=<NULL> new=<NULL>
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT f1, f2, f3, ctid FROM r.bar2 FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+CREATE FOREIGN TABLE root (a int, b text) SERVER s1 OPTIONS (schema_name 'r')
+CREATE TABLE rootc (x int) INHERITS (root)
+INSERT INTO root VALUES (1, 'foreign')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.root(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'foreign']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+INSERT INTO rootc VALUES (2, 'local', 5)
+UPDATE root SET b = b || '!' RETURNING *
+  = 1|foreign!
+  = 2|local!
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.root SET b = (b || '!') RETURNING a, b
+  s1: COMMIT TRANSACTION
+UPDATE root SET b = b || localf(a) RETURNING *
+  = 1|foreign!1
+  = 2|local!2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.root FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.root SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = 'foreign!1']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+UPDATE root SET b = loc.b FROM loc WHERE root.a = loc.a RETURNING *
+  = 1|one|1|one
+  = 2|two|2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.root FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: UPDATE r.root SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,3)', $2 = 'one']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DELETE FROM root USING loc WHERE root.a = loc.a AND loc.a = 2 RETURNING root.*
+  = 2|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, ctid FROM r.root WHERE ((a = 2)) FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+DELETE FROM root
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.root
+  s1: COMMIT TRANSACTION
+# join with a foreign table
+CREATE TABLE parent (a int, b text)
+CREATE FOREIGN TABLE remt1 (a int, b text) SERVER s1 OPTIONS (schema_name 'r', table_name 'root')
+CREATE FOREIGN TABLE remt2 (a int, b text) SERVER s1 OPTIONS (schema_name 'r', table_name 'o')
+ALTER FOREIGN TABLE remt1 INHERIT parent
+INSERT INTO remt1 VALUES (1, 'foo'), (2, 'bar')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.root(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'foo']
+  s1: INSERT INTO r.root(a, b) VALUES ($1, $2) [$1 = '2', $2 = 'bar']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+UPDATE parent SET b = parent.b || remt2.b FROM remt2 WHERE parent.a = remt2.a RETURNING *
+  = 1|fooo1|1|o1
+  = 2|baro2|2|o2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b, ctid FROM r.root FOR UPDATE
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT a, b FROM r.o
+  s1: FETCH 100 FROM c2
+  s1: UPDATE r.root SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,5)', $2 = 'fooo1']
+  s1: UPDATE r.root SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,6)', $2 = 'baro2']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION
+DELETE FROM parent USING remt2 WHERE parent.a = remt2.a RETURNING parent
+  = (1,fooo1)
+  = (2,baro2)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.o
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT a, ctid FROM r.root FOR UPDATE
+  s1: FETCH 100 FROM c2
+  s1: DELETE FROM r.root WHERE ctid = $1 RETURNING a, b [$1 = '(0,7)']
+  s1: DELETE FROM r.root WHERE ctid = $1 RETURNING a, b [$1 = '(0,8)']
+  s1: DEALLOCATE prep1
+  s1: CLOSE c2
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+# explain
+INSERT INTO pt VALUES (1, 'a1'), (3, 'a3')
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: INSERT INTO r.p1(a, b) VALUES ($1, $2) [$1 = '1', $2 = 'a1']
+  s1: DEALLOCATE prep1
+  s1: COMMIT TRANSACTION
+\sql UPDATE pt SET b = 'x' WHERE a = 1 OR a = 2
+  Update on public.pt
+  Foreign Update on public.p1 pt_1
+  Foreign Update on public.p2 pt_2
+  Foreign Update on public.p1 pt_1
+  Remote SQL: UPDATE r.p1 SET b = 'x'::text WHERE (((a = 1) OR (a = 2)))
+  Foreign Update on public.p2 pt_2
+  Remote SQL: UPDATE r.p2 SET b = 'x'::text WHERE (((a = 1) OR (a = 2)))
+\sql UPDATE pt SET b = 'x' WHERE a = 1 RETURNING *
+  Update on public.pt
+  Foreign Update on public.p1 pt_1
+  Foreign Update on public.p1 pt_1
+  Remote SQL: UPDATE r.p1 SET b = 'x'::text WHERE ((a = 1)) RETURNING a, b
+\sql UPDATE pt SET b = 'x' WHERE localf(a) = 1
+  Update on public.pt
+  Foreign Update on public.p1 pt_1
+  Remote SQL: UPDATE r.p1 SET b = $2 WHERE ctid = $1
+  Foreign Update on public.p2 pt_2
+  Remote SQL: UPDATE r.p2 SET b = $2 WHERE ctid = $1
+  Update on public.p3 pt_3
+  Update on public.p4 pt_4
+  Foreign Scan on public.p1 pt_1
+  Filter: (localf(pt_1.a) = 1)
+  Remote SQL: SELECT a, b, ctid FROM r.p1 FOR UPDATE
+  Foreign Scan on public.p2 pt_2
+  Filter: (localf(pt_2.a) = 1)
+  Remote SQL: SELECT b, a, ctid FROM r.p2 FOR UPDATE
+  Filter: (localf(pt_3.a) = 1)
+  Filter: (localf(pt_4.a) = 1)
+\sql DELETE FROM pt WHERE a < 3
+  Delete on public.pt
+  Foreign Delete on public.p1 pt_1
+  Foreign Delete on public.p2 pt_2
+  Foreign Delete on public.p1 pt_1
+  Remote SQL: DELETE FROM r.p1 WHERE ((a < 3))
+  Foreign Delete on public.p2 pt_2
+  Remote SQL: DELETE FROM r.p2 WHERE ((a < 3))
+\sql DELETE FROM pt WHERE a = 3
+  Delete on public.pt
+  Delete on public.p3 pt_1
+  Filter: (pt_1.a = 3)
+\sql UPDATE pt SET b = b || loc.b FROM loc WHERE pt.a = loc.a
+  ERROR 42702 column reference "b" is ambiguous
+EXPLAIN (COSTS OFF) UPDATE pt SET b = 'x' WHERE a < 4
+  = Update on pt
+  =   Foreign Update on p1 pt_1
+  =   Foreign Update on p2 pt_2
+  =   Update on p3 pt_3
+  =   ->  Append
+  =         ->  Foreign Update on p1 pt_1
+  =         ->  Foreign Update on p2 pt_2
+  =         ->  Seq Scan on p3 pt_3
+  =               Filter: (a < 4)
+EXPLAIN (COSTS OFF) DELETE FROM pt
+  = Delete on pt
+  =   Foreign Delete on p1 pt_1
+  =   Foreign Delete on p2 pt_2
+  =   Delete on p3 pt_3
+  =   Delete on p4 pt_4
+  =   ->  Append
+  =         ->  Foreign Delete on p1 pt_1
+  =         ->  Foreign Delete on p2 pt_2
+  =         ->  Seq Scan on p3 pt_3
+  =         ->  Seq Scan on p4 pt_4
+EXPLAIN (VERBOSE, COSTS OFF) UPDATE pt SET b = 'x' WHERE localf(a) = 1
+  = Update on public.pt
+  =   Foreign Update on public.p1 pt_1
+  =     Remote SQL: UPDATE r.p1 SET b = $2 WHERE ctid = $1
+  =   Foreign Update on public.p2 pt_2
+  =     Remote SQL: UPDATE r.p2 SET b = $2 WHERE ctid = $1
+  =   Update on public.p3 pt_3
+  (22 lines)
+  =               Filter: (localf(pt_4.a) = 1)
+EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM pt WHERE a = 1
+  = Delete on public.pt
+  =   Foreign Delete on public.p1 pt_1
+  =   ->  Foreign Delete on public.p1 pt_1
+  =         Remote SQL: DELETE FROM r.p1 WHERE ((a = 1))
+EXPLAIN (COSTS OFF) DELETE FROM bar WHERE f1 = 1
+  = Delete on bar
+  =   Delete on bar bar_1
+  =   Foreign Delete on bar2 bar_2
+  =   ->  Append
+  =         ->  Seq Scan on bar bar_1
+  =               Filter: (f1 = 1)
+  =         ->  Foreign Delete on bar2 bar_2
+EXPLAIN (COSTS OFF, FORMAT JSON) DELETE FROM pt WHERE a > 1
+  = [
+    {
+      "Plan": {
+        "Node Type": "ModifyTable",
+        "Operation": "Delete",
+        "Parallel Aware": false,
+  (69 lines)
+  ]
+EXPLAIN (COSTS OFF, ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF) UPDATE pt SET b = b || 'y'
+  = Update on pt (actual rows=0.00 loops=1)
+  =   Foreign Update on p1 pt_1
+  =   Foreign Update on p2 pt_2
+  =   Update on p3 pt_3
+  =   Update on p4 pt_4
+  =   ->  Append (actual rows=1.00 loops=1)
+  =         ->  Foreign Update on p1 pt_1 (actual rows=1.00 loops=1)
+  =         ->  Foreign Update on p2 pt_2 (actual rows=0.00 loops=1)
+  =         ->  Seq Scan on p3 pt_3 (actual rows=1.00 loops=1)
+  =         ->  Seq Scan on p4 pt_4 (actual rows=0.00 loops=1)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = (b || 'y')
+  s1: UPDATE r.p2 SET b = (b || 'y')
+  s1: COMMIT TRANSACTION
+SELECT * FROM pt ORDER BY a
+  = 1|a1y
+  = 3|a3y
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT a, b FROM r.p1 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT b, a FROM r.p2 ORDER BY a ASC NULLS LAST
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c1
+  s1: CLOSE c2
+  s1: COMMIT TRANSACTION

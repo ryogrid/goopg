@@ -1,0 +1,385 @@
+# setup
+CREATE TABLE pt (a int, b text, k int) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE p1 PARTITION OF pt FOR VALUES IN (1) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE p2 (b text, a int, k int) SERVER s1 OPTIONS (schema_name 'r')
+ALTER TABLE pt ATTACH PARTITION p2 FOR VALUES IN (2)
+CREATE TABLE p3 PARTITION OF pt FOR VALUES IN (3)
+INSERT INTO pt VALUES (3, 'p3a', 1), (3, 'p3b', 3)
+CREATE FOREIGN TABLE o (a int, b text, w int) SERVER s1 OPTIONS (schema_name 'r')
+CREATE FOREIGN TABLE o2 (w int, d text) SERVER s1 OPTIONS (schema_name 'r')
+CREATE TABLE root (id int, b text)
+CREATE FOREIGN TABLE c1 (extra int) INHERITS (root) SERVER s1 OPTIONS (schema_name 'r')
+INSERT INTO root VALUES (1, 'r1'), (2, 'r2')
+CREATE TABLE loc (a int, b text)
+INSERT INTO loc VALUES (1, 'l1'), (2, 'l2'), (3, 'l3')
+CREATE FOREIGN TABLE v (a int, s text, v text GENERATED ALWAYS AS (coalesce(s, 'none') || '!') VIRTUAL, w bigint GENERATED ALWAYS AS (a + 10) VIRTUAL) SERVER s1 OPTIONS (schema_name 'r')
+# partitioned target
+BEGIN
+UPDATE pt SET b = pt.b || o.b FROM o WHERE pt.a = o.a RETURNING pt.a, pt.b, o.b, o.w
+  = 1|p1ao1|o1|1
+  = 1|p1bo1|o1|1
+  = 2|p2ao2|o2|2
+  = 2|p2bo2|o2|2
+  = 3|p3ao3|o3|3
+  = 3|p3bo3|o3|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,1)', $2 = 'p1ao1']
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = 'p1bo1']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,1)', $2 = 'p2ao2']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,2)', $2 = 'p2bo2']
+UPDATE pt SET b = pt.b || o2.d FROM o, o2 WHERE pt.a = o.a AND o.w = o2.w RETURNING pt.*, o2.d
+  = 1|p1ao1d1|1|d1
+  = 1|p1bo1d1|2|d1
+  = 2|p2ao2d2|1|d2
+  = 2|p2bo2d2|3|d2
+  = 3|p3ao3d3|1|d3
+  = 3|p3bo3d3|3|d3
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b, k [$1 = '(0,3)', $2 = 'p1ao1d1']
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b, k [$1 = '(0,4)', $2 = 'p1bo1d1']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a, k [$1 = '(0,3)', $2 = 'p2ao2d2']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a, k [$1 = '(0,4)', $2 = 'p2bo2d2']
+SELECT * FROM pt ORDER BY a, k
+  = 1|p1ao1d1|1
+  = 1|p1bo1d1|2
+  = 2|p2ao2d2|1
+  = 2|p2bo2d2|3
+  = 3|p3ao3d3|1
+  = 3|p3bo3d3|3
+UPDATE pt SET b = x.b FROM pt x WHERE pt.k = x.k AND x.a = 1 RETURNING pt.a, pt.k, pt.b, x.b
+  = 1|1|p1ao1d1|p1ao1d1
+  = 1|2|p1bo1d1|p1bo1d1
+  = 2|1|p1ao1d1|p1ao1d1
+  = 3|1|p1ao1d1|p1ao1d1
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b, k [$1 = '(0,5)', $2 = 'p1ao1d1']
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b, k [$1 = '(0,6)', $2 = 'p1bo1d1']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a, k [$1 = '(0,5)', $2 = 'p1ao1d1']
+SELECT * FROM pt ORDER BY a, k
+  = 1|p1ao1d1|1
+  = 1|p1bo1d1|2
+  = 2|p1ao1d1|1
+  = 2|p2bo2d2|3
+  = 3|p1ao1d1|1
+  = 3|p3bo3d3|3
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+UPDATE pt SET b = pt.b || x.b FROM pt x WHERE pt.k = x.k AND pt.a = x.a % 3 + 1 RETURNING pt.a, pt.k, pt.b, x.b
+  = 1|1|p1ap3a|p3a
+  = 2|1|p2ap1a|p1a
+  = 3|1|p3ap2a|p2a
+  = 3|3|p3bp2b|p2b
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b, k [$1 = '(0,1)', $2 = 'p1ap3a']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a, k [$1 = '(0,1)', $2 = 'p2ap1a']
+SELECT * FROM pt ORDER BY a, k
+  = 1|p1ap3a|1
+  = 1|p1b|2
+  = 2|p2ap1a|1
+  = 2|p2b|3
+  = 3|p3ap2a|1
+  = 3|p3bp2b|3
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+UPDATE pt SET b = o.b FROM o WHERE pt.a = 1 AND o.a = pt.k RETURNING pt.a, o.a, pt.b
+  = 1|1|o1
+  = 1|2|o2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,1)', $2 = 'o1']
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = 'o2']
+UPDATE p1 SET b = o.b FROM o WHERE o.a = p1.k + 1 RETURNING p1.a, o.a, p1.b
+  = 1|2|o2
+  = 1|3|o3
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,10)', $2 = 'o2']
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,11)', $2 = 'o3']
+UPDATE p2 SET b = o.b || loc.b FROM o, loc WHERE o.a = p2.a AND loc.a = o.a RETURNING p2, o.a, loc.b
+  = (o2l2,2,1)|2|l2
+  = (o2l2,2,3)|2|l2
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a, k [$1 = '(0,1)', $2 = 'o2l2']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a, k [$1 = '(0,2)', $2 = 'o2l2']
+SELECT * FROM pt ORDER BY a, k
+  = 1|o2|1
+  = 1|o3|2
+  = 2|o2l2|1
+  = 2|o2l2|3
+  = 3|p3a|1
+  = 3|p3b|3
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+UPDATE pt SET b = 'x' FROM (SELECT o.a, o2.d FROM o LEFT JOIN o2 ON o.w = o2.w + 1) s WHERE pt.a = s.a RETURNING pt.a, pt.b, s.d
+  = 1|x|NULL
+  = 1|x|NULL
+  = 2|x|d1
+  = 2|x|d1
+  = 3|x|d2
+  = 3|x|d2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,1)', $2 = 'x']
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = 'x']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,1)', $2 = 'x']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,2)', $2 = 'x']
+UPDATE pt SET k = s.m FROM (SELECT a, max(w) AS m FROM o GROUP BY a) s WHERE s.a = pt.a RETURNING pt.a, pt.k
+  = 1|1
+  = 1|1
+  = 2|2
+  = 2|2
+  = 3|3
+  = 3|3
+  s1: UPDATE r.p1 SET k = $2 WHERE ctid = $1 RETURNING a, k [$1 = '(0,14)', $2 = '1']
+  s1: UPDATE r.p1 SET k = $2 WHERE ctid = $1 RETURNING a, k [$1 = '(0,15)', $2 = '1']
+  s1: UPDATE r.p2 SET k = $2 WHERE ctid = $1 RETURNING a, k [$1 = '(0,11)', $2 = '2']
+  s1: UPDATE r.p2 SET k = $2 WHERE ctid = $1 RETURNING a, k [$1 = '(0,12)', $2 = '2']
+UPDATE pt SET a = 3 FROM o WHERE pt.a = o.a AND o.a = 2 RETURNING pt.a, pt.b
+  = 3|x
+  = 3|x
+  s1: UPDATE r.p2 SET a = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,13)', $2 = '3']
+  s1: UPDATE r.p2 SET a = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,14)', $2 = '3']
+UPDATE pt SET a = 4 FROM o WHERE pt.a = o.a AND o.a = 1
+  s1: UPDATE r.p1 SET a = $2 WHERE ctid = $1 [$1 = '(0,16)', $2 = '4']
+  s1: UPDATE r.p1 SET a = $2 WHERE ctid = $1 [$1 = '(0,17)', $2 = '4']
+ROLLBACK
+  s1: ABORT TRANSACTION
+BEGIN
+DELETE FROM pt USING o WHERE pt.a = o.a AND o.w < pt.k RETURNING pt.a, pt.k, o.w
+  = 1|2|1
+  = 2|3|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1 WHERE ctid = $1 RETURNING a, k [$1 = '(0,2)']
+  s1: DELETE FROM r.p2 WHERE ctid = $1 RETURNING a, k [$1 = '(0,2)']
+DELETE FROM pt USING pt x WHERE pt.k = x.k RETURNING pt.a, pt.k, x.a
+  = 1|1|1
+  = 2|1|1
+  = 3|1|1
+  = 3|3|3
+  s1: DELETE FROM r.p1 WHERE ctid = $1 RETURNING a, k [$1 = '(0,1)']
+  s1: DELETE FROM r.p2 WHERE ctid = $1 RETURNING a, k [$1 = '(0,1)']
+SELECT * FROM pt ORDER BY a, k
+ROLLBACK
+  s1: ABORT TRANSACTION
+DELETE FROM pt WHERE EXISTS (SELECT 1 FROM o WHERE o.a = pt.a AND o.w = pt.k) RETURNING pt
+  = (1,p1a,1)
+  = (3,p3b,3)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p1 WHERE ctid = $1 RETURNING a, b, k [$1 = '(0,1)']
+  s1: COMMIT TRANSACTION
+UPDATE pt SET b = loc.b FROM o, loc WHERE pt.a = o.a AND o.w = loc.a RETURNING pt.a, pt.b
+  = 1|l1
+  = 2|l2
+  = 2|l2
+  = 3|l3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b [$1 = '(0,2)', $2 = 'l1']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,1)', $2 = 'l2']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING b, a [$1 = '(0,2)', $2 = 'l2']
+  s1: COMMIT TRANSACTION
+WITH u AS (UPDATE pt SET b = o.b FROM o WHERE pt.a = o.a RETURNING pt.a, o.b) SELECT a, u.b, o2.d FROM u JOIN o2 ON o2.w = u.a ORDER BY 1
+  = 1|o1|d1
+  = 2|o2|d2
+  = 2|o2|d2
+  = 3|o3|d3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a [$1 = '(0,20)', $2 = 'o1']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING a [$1 = '(0,17)', $2 = 'o2']
+  s1: UPDATE r.p2 SET b = $2 WHERE ctid = $1 RETURNING a [$1 = '(0,18)', $2 = 'o2']
+  s1: COMMIT TRANSACTION
+\remote DELETE FROM r.p1 WHERE k = 1
+DELETE FROM pt USING o, o2 WHERE pt.a = o.a AND o.w = o2.w AND o2.d = 'd2'
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.p2 WHERE ctid = $1 [$1 = '(0,19)']
+  s1: DELETE FROM r.p2 WHERE ctid = $1 [$1 = '(0,20)']
+  s1: COMMIT TRANSACTION
+SELECT * FROM pt ORDER BY a, k
+  = 1|o1|2
+  = 3|o3|1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+# inherited target
+UPDATE root SET b = root.b || o.b FROM o WHERE root.id = o.a RETURNING root.id, root.b, o.b
+  = 1|r1o1|o1
+  = 2|r2o2|o2
+  = 2|c2o2|o2
+  = 3|c3o3|o3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.c1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,1)', $2 = 'c2o2']
+  s1: UPDATE r.c1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,2)', $2 = 'c3o3']
+  s1: COMMIT TRANSACTION
+UPDATE ONLY root SET b = o.b FROM o WHERE root.id = o.a RETURNING root.id, root.b
+  = 1|o1
+  = 2|o2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+UPDATE c1 SET b = o.b, extra = o.w FROM o WHERE c1.id = o.a RETURNING c1.*, o.b
+  = 2|o2|2|o2
+  = 3|o3|3|o3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.c1 SET b = $2, extra = $3 WHERE ctid = $1 RETURNING id, b, extra [$1 = '(0,3)', $2 = 'o2', $3 = '2']
+  s1: UPDATE r.c1 SET b = $2, extra = $3 WHERE ctid = $1 RETURNING id, b, extra [$1 = '(0,4)', $2 = 'o3', $3 = '3']
+  s1: COMMIT TRANSACTION
+DELETE FROM root USING o, o2 WHERE root.id = o.a AND o.w = o2.w AND o2.d < 'd3' RETURNING root.*, o2.d
+  = 1|o1|d1
+  = 2|o2|d2
+  = 2|o2|d2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.c1 WHERE ctid = $1 RETURNING id, b [$1 = '(0,5)']
+  s1: COMMIT TRANSACTION
+SELECT * FROM root ORDER BY id
+  = 3|o3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+# virtual columns in joins
+SELECT v.a, v.v, v.w, o.b FROM v JOIN o ON v.a = o.a ORDER BY 1
+  = 1|one!|11|o1
+  = 2|two!|12|o2
+  = 3|none!|13|o3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT o.a, v.v, v.w FROM o LEFT JOIN v ON v.w = o.a + 11 ORDER BY 1
+  = 1|two!|12
+  = 2|none!|13
+  = 3|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT o.a, v.v, v.w FROM v RIGHT JOIN o ON v.w = o.a + 11 AND v.v <> 'two!' WHERE o.a > 0 ORDER BY 1
+  = 1|NULL|NULL
+  = 2|none!|13
+  = 3|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT o.a, v.a, v.v FROM o FULL JOIN v ON v.a = o.a + 1 ORDER BY 1, 2
+  = 1|2|two!
+  = 2|3|none!
+  = 3|NULL|NULL
+  = NULL|1|one!
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT o.a, v FROM o LEFT JOIN v ON v.a = o.a + 1 ORDER BY 1
+  = 1|two!
+  = 2|none!
+  = 3|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT o.a FROM o WHERE EXISTS (SELECT 1 FROM v WHERE v.v = 'none!' AND v.a = o.a)
+  = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT v.v, count(*), sum(o.w) FROM v JOIN o ON v.a = o.a GROUP BY v.v ORDER BY v.v
+  = none!|1|3
+  = one!|1|1
+  = two!|1|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT x.v, y.w, o.b FROM v x, v y, o WHERE x.w = y.w AND y.a = o.a AND x.v < 'p' ORDER BY y.w
+  = one!|11|o1
+  = none!|13|o3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT max(v.v) FROM o LEFT JOIN v ON v.a = o.a + 2
+  = none!
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+ANALYZE o
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('r.o'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.o'::pg_catalog.regclass
+  s1: COMMIT TRANSACTION
+ANALYZE v
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: SELECT pg_catalog.pg_relation_size('r.v'::pg_catalog.regclass) / 8192
+  s1: SELECT reltuples, relkind FROM pg_catalog.pg_class WHERE oid = 'r.v'::pg_catalog.regclass
+  s1: COMMIT TRANSACTION
+SELECT v.a, v.v, v.w, o.b FROM v JOIN o ON v.a = o.a ORDER BY 1
+  = 1|one!|11|o1
+  = 2|two!|12|o2
+  = 3|none!|13|o3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT o.a, v.v, v.w FROM o LEFT JOIN v ON v.w = o.a + 11 ORDER BY 1
+  = 1|two!|12
+  = 2|none!|13
+  = 3|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT o.a, v.v, v.w FROM v RIGHT JOIN o ON v.w = o.a + 11 AND v.v <> 'two!' WHERE o.a > 0 ORDER BY 1
+  = 1|NULL|NULL
+  = 2|none!|13
+  = 3|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT o.a, v.a, v.v FROM o FULL JOIN v ON v.a = o.a + 1 ORDER BY 1, 2
+  = 1|2|two!
+  = 2|3|none!
+  = 3|NULL|NULL
+  = NULL|1|one!
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT o.a, v FROM o LEFT JOIN v ON v.a = o.a + 1 ORDER BY 1
+  = 1|two!
+  = 2|none!
+  = 3|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT o.a FROM o WHERE EXISTS (SELECT 1 FROM v WHERE v.v = 'none!' AND v.a = o.a)
+  = 3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT v.v, count(*), sum(o.w) FROM v JOIN o ON v.a = o.a GROUP BY v.v ORDER BY v.v
+  = none!|1|3
+  = one!|1|1
+  = two!|1|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT x.v, y.w, o.b FROM v x, v y, o WHERE x.w = y.w AND y.a = o.a AND x.v < 'p' ORDER BY y.w
+  = one!|11|o1
+  = none!|13|o3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT max(v.v) FROM o LEFT JOIN v ON v.a = o.a + 2
+  = none!
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+SELECT v.a, o.b FROM v JOIN o ON v.w = o.a + 10
+  = 1|o1
+  = 2|o2
+  = 3|o3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION
+\plan SELECT v.a, o.b FROM v JOIN o ON v.w = o.a + 10
+  = Foreign Scan
+  =   Relations: (public.v) INNER JOIN (public.o)
+  =   Remote SQL: SELECT r1.a, r2.b FROM (r.v r1 INNER JOIN r.o r2 ON ((((r1.a + 10) = (r2.a + 10)))))
+\plan SELECT v.v, count(*), sum(o.w) FROM v JOIN o ON v.a = o.a GROUP BY v.v ORDER BY v.v
+  = GroupAggregate
+  =   Group Key: ((COALESCE(v.s, 'none'::text) || '!'::text))
+  =   ->  Sort
+  =         Sort Key: ((COALESCE(v.s, 'none'::text) || '!'::text))
+  =         ->  Foreign Scan
+  =               Relations: (public.v) INNER JOIN (public.o)
+  =               Remote SQL: SELECT r1.s, r2.w FROM (r.v r1 INNER JOIN r.o r2 ON (((r1.a = r2.a))))
+UPDATE v SET s = o.b FROM o WHERE v.a = o.a AND v.w = 11 RETURNING v.v, v.w, o.b
+  = o1!|11|o1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.v r1 SET s = r2.b FROM r.o r2 WHERE ((r1.a = r2.a)) AND (((r1.a + 10) = 11)) RETURNING r1.s, r1.a, r2.b
+  s1: COMMIT TRANSACTION
+UPDATE v SET s = v.v || o.b FROM o WHERE v.a = o.a AND o.a = 2 RETURNING v.*, o.a
+  = 2|two!o2|two!o2!|12|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.v SET s = $2 WHERE ctid = $1 RETURNING a, s [$1 = '(0,2)', $2 = 'two!o2']
+  s1: COMMIT TRANSACTION
+UPDATE p1 SET b = v.v FROM v WHERE p1.k = v.a RETURNING p1.*, v.v
+  = 1|two!o2!|2|two!o2!
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: UPDATE r.p1 SET b = $2 WHERE ctid = $1 RETURNING a, b, k [$1 = '(0,21)', $2 = 'two!o2!']
+  s1: COMMIT TRANSACTION
+DELETE FROM v USING o WHERE v.a = o.a AND v.v = 'none!' RETURNING v.v, o.b
+  = none!|o3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM r.v WHERE ctid = $1 RETURNING s [$1 = '(0,3)']
+  s1: COMMIT TRANSACTION
+DELETE FROM v USING v x WHERE v.w = x.w AND x.v LIKE 'o1%' RETURNING v, x.v
+  ERROR 42702 column reference "v" is ambiguous
+SELECT * FROM v ORDER BY a
+  = 1|o1|o1!|11
+  = 2|two!o2|two!o2!|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: COMMIT TRANSACTION

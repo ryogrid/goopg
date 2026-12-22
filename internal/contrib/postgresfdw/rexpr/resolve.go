@@ -344,6 +344,9 @@ func (r *resolver) column(x *optimizer.ColumnRef) Node {
 		if col.Dropped || x.Type.Name != "" && (!strings.EqualFold(x.Type.Name, col.Type.Name) || x.Type.IsArray != col.Type.IsArray) {
 			fail("column reference does not match the relation")
 		}
+		if col.GeneratedVirtual && col.GeneratedExpr != "" {
+			return r.virtual(rel, i)
+		}
 		return r.c.ColumnVar(rel.RTIndex, rel.Table, i, x)
 	}
 	if r.s.JoinScope {
@@ -351,6 +354,25 @@ func (r *resolver) column(x *optimizer.ColumnRef) Node {
 	}
 	fail("column of an unknown relation")
 	return nil
+}
+
+// virtual is the expression of a virtual generated column, which the server's
+// column need not have.
+func (r *resolver) virtual(rel Rel, i int) Node {
+	e, err := optimizer.VirtualColumnExpr(r.c.cat, rel.Table, i)
+	if err != nil {
+		fail("expression of column " + rel.Table.Columns[i].Name)
+	}
+	scope := *r.s
+	scope.Rels = []Rel{{RTIndex: rel.RTIndex, Table: rel.Table}}
+	inner := *r
+	inner.s = &scope
+	col := r.c.ColumnVar(rel.RTIndex, rel.Table, i, nil)
+	n := inner.coerceToTargetType(inner.expr(e), col.Type(), col.Typmod(), coerceAssignment, ImplicitCast)
+	if n == nil {
+		fail("no assignment cast")
+	}
+	return n
 }
 
 // ColumnVar makes the Var for Table.Columns[i], or fails to resolve.
@@ -1061,10 +1083,13 @@ func (r *resolver) funcCall(schema, name string, args []Node, form CoercionForm)
 		}
 	}
 	cd, p := r.funcCandidate(schema, name, types)
-	if cd == nil || p.Kind != 'f' || p.RetSet {
+	if cd == nil || p.Kind != 'f' {
 		fail("function " + name)
 	}
 	ret := r.functionArguments(args, cd.args[:len(args)], p.RetType)
+	if p.RetSet { // after the arguments: they have given a parameter its type
+		fail("function " + name)
+	}
 	args, variadic := r.collectVariadic(args, cd, p)
 	return &FuncExpr{Base: Base{TypeOID: ret, TypeMod: -1}, Func: p.OID, Variadic: variadic, Format: form, Args: args}
 }

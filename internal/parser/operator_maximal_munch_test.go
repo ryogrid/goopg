@@ -112,7 +112,6 @@ func TestOperatorMaximalMunchParses(t *testing.T) {
 	for _, tc := range []struct{ sql, op, quantifier string }{
 		{"SELECT a @@ any ('{x,y}')", "@@", "ANY"},
 		{"SELECT a @@ all ('{x,y}')", "@@", "ALL"},
-		{"SELECT a ~~ any ('{x,y}')", "~~", "ANY"},
 		{"SELECT a @@ b", "@@", ""},
 		{"SELECT a *<> b", "*<>", ""},
 	} {
@@ -156,5 +155,20 @@ func TestOperatorTooLong(t *testing.T) {
 	}
 	if _, err := parser.Lex("a " + strings.Repeat("@", 63) + " b"); err != nil {
 		t.Fatalf("63-character operator: want ok, got %v", err)
+	}
+}
+
+// TestLikeOperatorSpelling: ~~ and its relatives are LIKE and ILIKE; postgres_fdw
+// sends them in this form.
+func TestLikeOperatorSpelling(t *testing.T) {
+	for op, want := range map[string]parser.OpCode{"~~": parser.OpLike, "!~~": parser.OpNotLike, "~~*": parser.OpILike, "!~~*": parser.OpNotILike} {
+		if got := parser.ParseBinaryOp(op); got != want {
+			t.Errorf("%s is %v, want %v", op, got, want)
+		}
+		for _, sql := range []string{"SELECT a " + op + " 'x%' FROM t", "SELECT a " + op + " any ('{x,y}') FROM t"} {
+			if _, err := parser.Parse(sql); err != nil {
+				t.Errorf("Parse(%q): %v", sql, err)
+			}
+		}
 	}
 }

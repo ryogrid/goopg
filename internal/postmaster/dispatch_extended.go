@@ -3,7 +3,6 @@ package postmaster
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -24,10 +23,8 @@ import (
 // into the portal so multiple Execute(maxRows) batches can drain
 // the same portal — that's what `extendedQueryResult` carries.
 //
-// Bind parameters arrive as text-format strings (binary parameters
-// are rejected at Bind time); we feed them through to
-// executor.Context.Params and let the executor's expression
-// evaluator coerce inside ParamRef.
+// Bind parameters go through the input function of their type (bindDatums) into
+// executor.Context.Params.
 func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
 	// DROP DATABASE has real parser grammar (a generic no-op DDL absorption,
 	// DropCompatStmt) that would otherwise shadow tryHandleDatabaseDDL's real
@@ -55,6 +52,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	cacheFP := extendedPlanFingerprint(sess, declared)
 	var node optimizer.Node
 	var stmt parser.Stmt // nil on a cache hit
+	isMove := false
 	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
 	// A cache hit is always a planned query or DML. M0095-0004i12.
 	takesSnapshot := true
@@ -64,7 +62,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	if node == nil {
-		stmts, err := parser.Parse(query)
+		stmts, move, err := parseWithMove(query)
+		isMove = move
 		if err != nil {
 			// CREATE/DROP/ALTER DATABASE and CREATE/DROP/ALTER ROLE are not
 			// parser grammar (same string-prefix wire-dispatch bypass the
@@ -181,6 +180,12 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		if ds, ok := stmt.(*parser.DiscardStmt); ok && ds.Mode == "ALL" {
 			s.discardAllSessionState(connTx, nil)
 		}
+	}
+	cursor := isCursorStmt(stmt) && connTx != nil
+	if err := s.resolveCurrentOfInStmt(connTx, stmt); err != nil {
+		return nil, newExtendedQueryError(err)
+	}
+	if stmt != nil && !cursor {
 		var perr error
 		planCat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
 		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess))
@@ -188,7 +193,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			node, foreignPlanCat = nil, planCat
 		} else if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
-		} else if s.pc != nil && planCacheIsCacheable(node) {
+		} else if s.pc != nil && planCacheIsCacheable(node) && !isCurrentOfDML(stmt) {
 			s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node)
 		}
 	}
@@ -226,11 +231,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	snap, err := s.statementSnapshot(own.tx, takesSnapshot)
 	if err != nil {
 		return nil, &extendedQueryError{Code: errcodes.SystemError, Message: err.Error()}
-	}
-
-	datums, perr := paramsToDatums(params)
-	if perr != nil {
-		return nil, perr
 	}
 
 	ectx := executor.NewContext()
@@ -279,7 +279,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		ectx.PLpgSQLCommitChain = own.chain
 	}
 	ectx.Snap = snap
-	ectx.Params = datums
 	ectx.Checkpointer = s.cfg.Checkpointer
 	if s.cfg.WalSummarizer != nil {
 		ectx.WalSummarizerState = s.walSummarizerStatus
@@ -474,6 +473,29 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		return s.cancelReg.terminateByPID(uint32(pid))
 	}
 
+	// The input functions depend on the session (DateStyle, search_path).
+	datums, qerr := bindDatums(ectx, params)
+	if qerr != nil {
+		return nil, qerr
+	}
+	ectx.Params = datums
+
+	if cursor {
+		ectx.PlanCatalog = withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
+		res, err := s.extendedCursorStmt(stmtCtx, ectx, connTx, stmt, query, isMove)
+		if err != nil {
+			return nil, newExtendedQueryError(err)
+		}
+		sendQueued()
+		stmtCancel()
+		ectx.Ctx = commitCtx
+		if err := own.commit(); err != nil {
+			return nil, newExtendedQueryError(err)
+		}
+		s.writeBackConnTxState(ectx, connTx)
+		return res, nil
+	}
+
 	// M0132-S2/S4: BEGIN/COMMIT/ROLLBACK run the shared state machine here,
 	// with the executor context fully wired. Because it is the SAME function
 	// the simple path calls, the extended COMMIT inherits the whole
@@ -643,11 +665,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	return res, nil
 }
 
-// paramsToDatums maps bound text-format parameters into
-// executor.Datum values. v0 doesn't carry per-parameter type
-// information through Bind, so every value lands as a string Datum
-// and the planner/expression evaluator coerces on read (e.g. via
-// `$1::int4` casts). NULL parameters become NullDatum.
 // tryHandleDatabaseOrRoleDDLExtended is the extended-query-protocol
 // counterpart of dispatchSimpleQueryViaExecutor's CREATE/DROP/ALTER
 // DATABASE and CREATE/DROP/ALTER ROLE wire-dispatch bypass (dispatch.go
@@ -731,32 +748,4 @@ func (s *Server) tryCompatNoopExtended(query string, actingRole, sessionUser str
 		}
 	}
 	return &extendedQueryResult{CommandTag: tag}, nil, true
-}
-
-func paramsToDatums(params []boundParam) ([]executor.Datum, *extendedQueryError) {
-	out := make([]executor.Datum, len(params))
-	for i, p := range params {
-		if p.IsNull {
-			out[i] = executor.NullDatum
-			continue
-		}
-		// Try to interpret obviously-integer strings as int Datums
-		// first — most pgbench bind targets are int4 (`oid =
-		// $1::regclass`, `aid = $1`). The parser/planner will accept
-		// ints transparently in arithmetic and equality contexts.
-		// Anything else stays as a string and the executor casts as
-		// needed.
-		if v, err := strconv.ParseInt(p.Text, 10, 64); err == nil {
-			out[i] = executor.Datum{Kind: executor.KindInt, Int: v}
-			continue
-		}
-		out[i] = executor.NewStringDatum(p.Text)
-	}
-	if false {
-		// Reserved for future per-type coercion; references kept to
-		// keep the package import set stable when adding type
-		// inference later.
-		_ = fmt.Sprintf
-	}
-	return out, nil
 }

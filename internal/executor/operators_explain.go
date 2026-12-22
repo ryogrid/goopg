@@ -9320,12 +9320,20 @@ func planChildren(n optimizer.Node) []optimizer.Node {
 		return []optimizer.Node{p.Source}
 	case *optimizer.Update:
 		out := make([]optimizer.Node, 0, 1+len(p.FromScans))
-		out = append(out, p.Child)
+		if p.Tree != nil {
+			out = append(out, p.Tree.Scan(p.Child)...)
+		} else {
+			out = append(out, p.Child)
+		}
 		out = append(out, p.FromScans...)
 		return out
 	case *optimizer.Delete:
 		out := make([]optimizer.Node, 0, 1+len(p.UsingScans))
-		out = append(out, p.Child)
+		if p.Tree != nil {
+			out = append(out, p.Tree.Scan(p.Child)...)
+		} else {
+			out = append(out, p.Child)
+		}
 		out = append(out, p.UsingScans...)
 		return out
 	case *optimizer.CTEScan:

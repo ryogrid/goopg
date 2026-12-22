@@ -30,7 +30,7 @@ and is still ignored for others; a column list is checked, but all columns are a
 
 ## 4. COPY
 
-COPY FROM into a foreign table or a foreign partition uses the INSERT path with batching (`postgresBeginForeignInsert`). COPY TO raises 42809.
+COPY FROM into a foreign table or a foreign partition uses the INSERT path with batching (`postgresBeginForeignInsert`; partitions: 06 §6). COPY TO raises 42809.
 
 ## 5. IMPORT FOREIGN SCHEMA
 

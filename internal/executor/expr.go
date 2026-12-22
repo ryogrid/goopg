@@ -4571,6 +4571,9 @@ func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, boo
 
 func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 	switch strings.ToLower(elemType) {
+	case "text", "varchar", "character varying", "bpchar", "name":
+		// '02001' is not the integer the fallback would make of it.
+		return NewStringDatum(elem), true
 	case "interval":
 		// Same tokenizer as interval_in and the storage-encode arm, so the
 		// element re-renders through formatInterval exactly as the array codec

@@ -79,7 +79,8 @@ type FdwRelContext struct {
 	Join  *FdwJoin
 	Upper *FdwUpper
 
-	search *searchCtx // nil outside a join search
+	search   *searchCtx // nil outside a join search
+	wholeRow bool       // a copy of the row is needed: a row mark, an old row
 	// columns are the coordinates of the output columns of a join.
 	columns []int
 	// joinNumber is the position of the join, if there is no search.
@@ -216,18 +217,17 @@ func (c *FdwRelContext) SetBaserelSizeEstimates() {
 // (pull_varattnos).
 func AddColumns(exprs []Expr, columns []bool) {
 	for _, e := range exprs {
-		if exprHasSublinkPlan(e) {
-			// Its outer references are not looked for one by one.
+		if exprHasSublinkPlan(e) || !WalkExprHostScope(e, func(x Expr) {
+			if cr, ok := x.(*ColumnRef); ok && cr.Index >= 0 && cr.Index < len(columns) {
+				columns[cr.Index] = true
+			}
+		}) {
+			// The outer references of a sublink are not looked for one by one.
 			for i := range columns {
 				columns[i] = true
 			}
 			return
 		}
-		walkForeignExpr(e, func(x Expr) {
-			if cr, ok := x.(*ColumnRef); ok && cr.Index >= 0 && cr.Index < len(columns) {
-				columns[cr.Index] = true
-			}
-		})
 	}
 }
 

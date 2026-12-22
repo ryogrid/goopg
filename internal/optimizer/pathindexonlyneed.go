@@ -185,6 +185,19 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			if visible[strings.ToLower(qual)] {
 				continue
 			}
+			// The names the FROM item gives its columns, `AS t (c1, c2)`
+			// included.
+			for _, b := range ctx.bindings {
+				if b.table == nil || !strings.EqualFold(b.alias, qual) {
+					continue
+				}
+				for _, set := range sets {
+					for _, c := range b.table.Columns {
+						set[c.Name] = true
+						set[neededQualKey(qual, c.Name)] = true
+					}
+				}
+			}
 			// P0-E28: a derived table named bare (a whole-row reference)
 			// reads every column its body selects; over-keep every column of
 			// the body's own FROM tables (the safe direction), whether the

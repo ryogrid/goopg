@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 
@@ -1113,4 +1114,88 @@ func antiForcingColumns(accumulatedFNCols, localNNCols map[string]bool, rightNam
 		out[key] = true
 	}
 	return out
+}
+
+// antiJoinWhere is where for the LEFT -> ANTI rule: without the IS NULL tests
+// on a table that s reads elsewhere: an anti join here returns no columns of
+// its nullable side, where PostgreSQL's returns nulls. The nullable side of a
+// RIGHT join, and a LEFT join below a RIGHT or FULL one, cannot be tested by
+// WHERE this way either.
+func antiJoinWhere(s *parser.SelectStmt, where parser.Expr, cat catalog.Catalog) parser.Expr {
+	tableMap := buildTableMap(s.FromExprs, cat)
+	drop := map[string]bool{}
+	for key := range collectForcedNullColumnKeys(where, tableMap, cat) {
+		if on := ownJoinClause(s, colKeyTable(key)); !collectNonNullableColumnKeys(on, tableMap, cat)[key] ||
+			readsBeside(s, key, on, tableMap, cat) {
+			drop[key] = true
+		}
+	}
+	return stripForcingNullQuals(where, drop, tableMap, cat)
+}
+
+// ownJoinClause is the ON clause of the join that has name on its right, or nil
+// if a later join may add rows without that side.
+func ownJoinClause(s *parser.SelectStmt, name string) parser.Expr {
+	for _, fe := range s.FromExprs {
+		for i, j := range fe.Joins {
+			if rangeVarPrimaryName(j.Right) != name {
+				continue
+			}
+			for _, later := range fe.Joins[i+1:] {
+				if later.Type == parser.JoinRight || later.Type == parser.JoinFull {
+					return nil
+				}
+			}
+			return j.On
+		}
+	}
+	return nil
+}
+
+// readsBeside reports whether s reads the table of the column key anywhere but
+// in on and in IS NULL tests of that column that WHERE requires.
+func readsBeside(s *parser.SelectStmt, key string, on parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) bool {
+	name := colKeyTable(key)
+	hasColumn := func(column string) bool {
+		tbl := tableMap[name]
+		if tbl == nil {
+			return true // not known
+		}
+		_, ok := cat.LookupColumn(tbl, column)
+		return ok
+	}
+	reads := func(node any) bool {
+		return parserExprHasNode(reflect.ValueOf(node), 0, func(n any) bool {
+			switch x := n.(type) {
+			case *parser.ColumnRef:
+				return x.Table == name || x.Table == "" && (x.Column == name || hasColumn(x.Column))
+			case *parser.StarExpr:
+				return x.Table == "" || x.Table == name
+			}
+			return false
+		})
+	}
+	rest := *s
+	rest.With, rest.From, rest.FromExprs, rest.SetOp = nil, nil, nil, nil
+	rest.Where = stripForcingNullQuals(s.Where, map[string]bool{key: true}, tableMap, cat)
+	if reads(&rest) {
+		return true
+	}
+	for _, l := range s.Locking {
+		if len(l.Targets) == 0 || slices.Contains(l.Targets, name) {
+			return true
+		}
+	}
+	for _, fe := range s.FromExprs {
+		if fe.Base.Lateral && reads(fe.Base.Subquery) || fe.Base.TableFunc != nil && reads(fe.Base.TableFunc) {
+			return true
+		}
+		for _, j := range fe.Joins {
+			if j.On != on && reads(j.On) || j.Natural || slices.ContainsFunc(j.Using, hasColumn) ||
+				j.Right.Lateral && reads(j.Right.Subquery) || j.Right.TableFunc != nil && reads(j.Right.TableFunc) {
+				return true
+			}
+		}
+	}
+	return false
 }
