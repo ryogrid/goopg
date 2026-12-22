@@ -74,11 +74,6 @@ type extendedQueryResult struct {
 	// WARNING needs (severity WARNING + SQLSTATE 25P01), which the plain
 	// Notice string above cannot express. M0132-S2.
 	WarnFields []libpq.ErrorField
-	// NoticeFrames are the executor's queued NOTICE/WARNING messages
-	// (executorNoticeFrames), emitted before CommandComplete as the
-	// simple-query path does. Before they were carried here, every
-	// operator-raised NOTICE or WARNING was dropped on the extended protocol.
-	NoticeFrames [][]libpq.ErrorField
 }
 
 type extendedQueryError struct {
@@ -529,7 +524,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 	}()
 
 	if portal.Result == nil {
-		res, qerr := s.executeExtendedQuery(ctx, sess, portal.Statement.Query, portal.Params, state.ProcNum, state.DBName, connTx)
+		res, qerr := s.executeExtendedQuery(ctx, w, sess, portal.Statement.Query, portal.Params, state.ProcNum, state.DBName, connTx)
 		if qerr != nil {
 			// M0132-S5: the extended message loop had no connTx.Fail() call
 			// site at all — its only 'Z' write is the plain ReadyForQuery, so
@@ -549,11 +544,6 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 				ctxText += pc
 			}
 			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: qerr.Position, Context: ctxText, Routine: "postmaster.handleExecuteFrame"}, nil
-		}
-		for _, fields := range res.NoticeFrames {
-			if err := w.WriteNoticeResponse(fields); err != nil {
-				return nil, err
-			}
 		}
 		if len(res.WarnFields) > 0 {
 			if err := w.WriteNoticeResponse(res.WarnFields); err != nil {
@@ -661,7 +651,7 @@ func (s *Server) handleCloseFrame(state *extendedState, payload []byte) *extende
 	}
 }
 
-func (s *Server) executeExtendedQuery(ctx context.Context, sess *misc.SessionRegistry, query string, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
+func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
 	trimmed, matchable, upper, empty := normalizeSimpleQuery(query)
 	if empty {
 		return &extendedQueryResult{Empty: true}, nil
@@ -748,7 +738,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, sess *misc.SessionReg
 			// (gram.y:1764/:1774: bare rolename or DEFAULT only), so TO/=
 			// spellings must reach the parser-driven path for PG's 42601
 			// instead of being applied as a garbage role name. M0134-0155.
-			return s.executeExtendedQueryViaExecutor(ctx, sess, query, params, procNum, dbName, connTx)
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, params, procNum, dbName, connTx)
 		}
 		if !sess.InTransactionBlock() {
 			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
@@ -766,7 +756,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, sess *misc.SessionReg
 	// need the grammar; without this case the generic "SET " split read
 	// "TIME" as the parameter name. Mirrors the simple-query path. M0122-0008.
 	case strings.HasPrefix(upper, "SET TIME ZONE "), strings.HasPrefix(upper, "SET LOCAL TIME ZONE "):
-		return s.executeExtendedQueryViaExecutor(ctx, sess, query, params, procNum, dbName, connTx)
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, params, procNum, dbName, connTx)
 	case strings.HasPrefix(upper, "SET LOCAL ROLE "), upper == "SET LOCAL ROLE":
 		if !sess.InTransactionBlock() {
 			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
@@ -803,7 +793,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, sess *misc.SessionReg
 		upper == "SET SESSION AUTHORIZATION":
 		if setAuthzGenericSetForm(matchable[len("SET SESSION AUTHORIZATION"):]) {
 			// See the SET LOCAL SESSION AUTHORIZATION case above. M0134-0155.
-			return s.executeExtendedQueryViaExecutor(ctx, sess, query, params, procNum, dbName, connTx)
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, params, procNum, dbName, connTx)
 		}
 		if err := s.setSessionAuthorizationFastPath(sess, connTx, matchable, "SET SESSION AUTHORIZATION", false); err != nil {
 			return nil, setRoleExtendedError(err)
@@ -874,7 +864,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, sess *misc.SessionReg
 		}
 	}
 	if s.cfg.hasStorage() {
-		return s.executeExtendedQueryViaExecutor(ctx, sess, trimmed, params, procNum, dbName, connTx)
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, trimmed, params, procNum, dbName, connTx)
 	}
 
 	if len(params) > 0 {

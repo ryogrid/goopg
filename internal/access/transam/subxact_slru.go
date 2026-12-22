@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
@@ -44,11 +43,6 @@ const (
 type SubtransSLRU struct {
 	mu  sync.Mutex
 	dir string
-
-	// fsyncDisabled mirrors `fsync = off`: SetParent's write-through still
-	// happens, but its fsync is skipped. Test harnesses only; see
-	// ci/design/test-gate-speedups/02.
-	fsyncDisabled atomic.Bool
 }
 
 // OpenSubtransSLRU opens (or creates) the pg_subtrans SLRU mirror under dir.
@@ -83,9 +77,11 @@ func subtransLocate(xid storage.TransactionID) (segNo uint64, byteOffset int64) 
 // SetParent records that xid's parent (immediate enclosing transaction) is
 // parent, writing the 4-byte little-endian parent TransactionId into the
 // matching pg_subtrans segment file. The segment file is extended in BLCKSZ
-// page units (so SimpleLruReadPage_ReadOnly always sees a complete page) and
-// fsynced. Mirrors subtrans.c:SubTransSetParent and the segment/extend/fsync
-// structure of clog.go's mirrorToSLRUUnlocked.
+// page units (so SimpleLruReadPage_ReadOnly always sees a complete page).
+// Mirrors subtrans.c:SubTransSetParent and the segment/extend structure of
+// clog.go's mirrorToSLRUUnlocked. As in PostgreSQL (SYNC_HANDLER_NONE) nothing
+// here is fsynced: after an operating system crash WAL replay gives each
+// subtransaction its status in clog, and its parent does not matter any more.
 //
 // XIDs below FirstNormalTransactionID are skipped: PG never records a parent
 // for the bootstrap/frozen/invalid XIDs (see subtrans.c, which is only ever
@@ -128,10 +124,7 @@ func (s *SubtransSLRU) SetParent(xid, parent storage.TransactionID) error {
 	if _, err := f.WriteAt(le[:], byteOffset); err != nil {
 		return fmt.Errorf("subtrans slru: write %q@%d: %w", segPath, byteOffset, err)
 	}
-	if s.fsyncDisabled.Load() {
-		return nil
-	}
-	return f.Sync()
+	return nil
 }
 
 // ExtendForXID is subtrans.c ExtendSUBTRANS: when newestXact is the first
@@ -161,10 +154,7 @@ func (s *SubtransSLRU) ExtendForXID(newestXact storage.TransactionID) error {
 	if _, err := f.WriteAt(make([]byte, storage.BlockSize), pageOff); err != nil {
 		return fmt.Errorf("subtrans slru: zero page %d of %q: %w", pageInSeg, segPath, err)
 	}
-	if s.fsyncDisabled.Load() {
-		return nil
-	}
-	return f.Sync()
+	return nil
 }
 
 // GetParent returns the recorded parent TransactionId for xid, or

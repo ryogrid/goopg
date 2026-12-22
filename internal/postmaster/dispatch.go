@@ -6,14 +6,12 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage/lmgr"
-	"github.com/goopg/goopg/internal/storage/lmgr/lockwait"
 	"github.com/goopg/goopg/internal/utils/mb"
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -152,16 +150,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				return w.ReadyForQuery()
 			}
 		}
-		// M0134-0155: a PARSE-time error inside an explicit transaction
-		// aborts the block too — PostgreSQL rejects any subsequent
-		// statement with 25P02 until ROLLBACK (postgres.c's error handler
-		// aborts on ANY statement error, not just executor ones).
-		// Mirrors the M0132-S5 plan-error gate below; before this,
-		// `BEGIN; <syntax error>; SELECT 1` left the block live.
-		if connTx != nil && connTx.InExplicit() {
-			connTx.Fail()
-			connTx.ReleasePinnedSnapshotOnFail(s.cfg.TxnMgr)
-		}
 		msg, extra := syntaxErrorMsg(err)
 		return s.writeQueryError(w, syntaxErrorCode(err), msg, extra...)
 	}
@@ -175,19 +163,14 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// When the client has issued BEGIN, reuse the open TxnMgr transaction
 	// rather than starting a fresh auto-commit one.  Each statement-level
 	// dispatch that is NOT inside an explicit transaction still auto-commits.
-	var tx transam.Transaction
-	autoCommit := true
+	own := &ownXact{s: s, connTx: connTx, sess: sess, slot: make([]int32, 1)}
+	if connTx != nil {
+		own.slot[0] = connTx.ProcNum
+	}
 	if connTx != nil && connTx.InExplicit() {
-		tx = connTx.Tx()
-		autoCommit = false
+		own.tx = connTx.Tx()
 	} else {
-		var err error
-		var pn int32
-		if connTx != nil {
-			pn = connTx.ProcNum
-		}
-		tx, err = s.cfg.TxnMgr.Begin(sessionDefaultIsolation(sess), pn)
-		if err != nil {
+		if err := own.begin(); err != nil {
 			return s.writeQueryError(w, errcodes.SystemError, err.Error())
 		}
 		// The GUC side of this autocommit transaction (AtStart_GUC /
@@ -195,37 +178,14 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// until the message ends, and an aborted message undoes its plain
 		// SETs. A message of more than one statement runs in PG's implicit
 		// transaction block (exec_simple_query use_implicit_block), where SET
-		// LOCAL draws no warning. Ended before ReadyForQuery on commit (so
-		// any ParameterStatus precedes it) and in the defer below on abort.
+		// LOCAL draws no warning.
 		sess.BeginImplicitTransaction(len(stmts) > 1)
 	}
 	// Each Query message gets a fresh BackendID for the lock
 	// manager; the youngest-backend victim policy from M0012-0002
 	// relies on monotonic IDs.
 	backendID := lmgr.BackendID(s.nextBackendID.Add(1))
-	commit := false
-	var advisoryReleaseTarget any
-	// ectx is assigned once the executor.Context is built below; predeclared
-	// here so the abort branch of this defer can reach it. A later statement's
-	// error in this same multi-statement message must undo any earlier CREATE
-	// TABLE/INDEX in the batch, not just the mvcc heap writes: RegisterTable
-	// is a non-transactional in-memory catalog mutation, so without this the
-	// table registration survives an aborted implicit batch while its
-	// pg_class/pg_attribute heap rows (written under the rolled-back tx) do
-	// not, permanently desyncing pg_dump-visible catalog state from the live
-	// catalog (M0110-0001 DU-002 slice 444 deferral, 2026-07-04).
-	var ectx *executor.Context
-	defer func() {
-		sess.EndImplicitTransaction(commit)
-		if autoCommit && !commit {
-			if ectx != nil {
-				if bs, ok := ectx.Session.(*executor.BasicSession); ok {
-					executor.ProcessRollbackUndos(ectx, bs)
-				}
-			}
-			_ = s.cfg.TxnMgr.Rollback(tx)
-			executor.ReleaseAdvisoryTransactionLocks(advisoryReleaseTarget)
-		}
+	own.releaseLocks = func() {
 		// Always drop locks at txn end so a leftover holder
 		// can't outlive the connection. ReleaseAll is a no-op
 		// when LockMgr is nil.
@@ -241,6 +201,11 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// 0021-0012). Disjoint from LOCK TABLE, which holds under the
 		// transaction-scoped TxnLockBackendID.
 		executor.ReleaseTupleLocks(backendID)
+	}
+	defer func() {
+		own.abort() // normally done after the ErrorResponse
+		own.releaseLocks()
+		sess.EndImplicitTransaction(false)
 	}()
 	// The message's starting snapshot. An RR/SSI transaction pins its
 	// snapshot at its first statement that requires one
@@ -248,7 +213,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// under default_transaction_isolation = repeatable read must not freeze
 	// the snapshot. Later statements pin through the stmtTakesSnapshot branch
 	// below. M0095-0004i12.
-	snap, err := s.statementSnapshot(tx, len(stmts) > 0 && stmtRequiresSnapshot(stmts[0]))
+	snap, err := s.statementSnapshot(own.tx, len(stmts) > 0 && stmtRequiresSnapshot(stmts[0]))
 	if err != nil {
 		return s.writeQueryError(w, errcodes.SystemError, err.Error())
 	}
@@ -262,7 +227,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	stmtCtx := mmgr.Acquire(sessCtxForStmt, mmgr.KindStmt)
 	defer stmtCtx.Release()
 
-	ectx = executor.NewContext()
+	ectx := executor.NewContext()
+	own.ectx = ectx
 	// Stage 9 (D4.2): SubPlan handles keep sublink operator trees open
 	// across outer rows for rescan; tear them down when the dispatch
 	// (and with it this statement batch's Context) ends. Lock-safe:
@@ -275,7 +241,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// PlanCatalog will be set to a search-path-aware wrapper after sess is wired.
 	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.MultiXact = s.cfg.MultiXact
-	ectx.Tx = tx
+	ectx.Tx = own.tx
 	// Wire the per-connection session into the executor so advisory locks
 	// and other session-scoped state are properly tracked.
 	if connTx != nil {
@@ -323,6 +289,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// work after SET SESSION AUTHORIZATION regress_unpriv_user, and so
 		// session_user()/current_user() (M0134-0009) see the live identity.
 		s.wireSetRole(sess, connTx, ectx)
+		wireSubxacts(sess, connTx, ectx)
 		// Wire per-connection sequence session state (currval/lastval) so
 		// values persist across statements within the same connection. M0097-0042.
 		if connTx.SeqCurrVals != nil {
@@ -434,9 +401,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// xact-scoped advisory locks must be released under THAT identity at txn end
 	// — not the BasicSession, which is nil before the first BEGIN. M0118-0003.
 	if ectx.AdvisorySessionIdentity != nil {
-		advisoryReleaseTarget = ectx.AdvisorySessionIdentity
+		own.advisoryOwner = ectx.AdvisorySessionIdentity
 	} else if ectx.Session != nil {
-		advisoryReleaseTarget = ectx.Session
+		own.advisoryOwner = ectx.Session
 	}
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
 	ectx.FSM = s.cfg.FSM
@@ -490,6 +457,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	}
 	if connTx != nil {
 		ectx.ProcNum = connTx.ProcNum
+		ectx.XactCallbacks = connTx.XactCallbacks
 	}
 	ectx.WAL = s.cfg.WAL
 	ectx.SyncRep = s.cfg.SyncRep
@@ -545,47 +513,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// time — AFTER the wait resolves — causing the isolation runner to print
 	// them after <waiting ...> instead of before the step header.
 	// M0100-0005 (eval-plan-qual / eval-plan-qual-trigger).
-	ectx.NoticeFlush = func(msg string) {
-		_ = w.WriteNoticeResponse([]libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "NOTICE"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
-			{Code: libpq.FieldSQLState, Value: "00000"},
-			{Code: libpq.FieldMessage, Value: msg},
-		})
-		_ = w.Flush()
-	}
-	ectx.NoticeFieldsFlush = func(code, msg, detail, hint string) {
-		fields := []libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "NOTICE"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "NOTICE"},
-			{Code: libpq.FieldSQLState, Value: code},
-			{Code: libpq.FieldMessage, Value: msg},
-		}
-		if detail != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: detail})
-		}
-		if hint != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: hint})
-		}
-		_ = w.WriteNoticeResponse(fields)
-		_ = w.Flush()
-	}
-	ectx.WarningFieldsFlush = func(code, msg, detail, hint string) {
-		fields := []libpq.ErrorField{
-			{Code: libpq.FieldSeverity, Value: "WARNING"},
-			{Code: libpq.FieldSeverityNonLocal, Value: "WARNING"},
-			{Code: libpq.FieldSQLState, Value: code},
-			{Code: libpq.FieldMessage, Value: msg},
-		}
-		if detail != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: detail})
-		}
-		if hint != "" {
-			fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: hint})
-		}
-		_ = w.WriteNoticeResponse(fields)
-		_ = w.Flush()
-	}
+	wireNotices(ectx, w)
 
 	// Wire pg_prepared_statements session rows into the executor context.
 	if prepStmts != nil {
@@ -604,37 +532,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// procedure) ONLY in auto-commit mode — i.e. not inside an explicit BEGIN
 	// block, where PG rejects transaction termination (SQLSTATE 2D000). The
 	// callback commits/rolls back the current auto-commit transaction and chains
-	// into a fresh one, updating the outer `tx`/`snap` so the trailing
-	// auto-commit (and per-statement RC snapshot refresh) operate on the new
-	// transaction. Session-scoped advisory locks survive (only xact-scoped locks
-	// are released), matching PG. M0118-0008 (plpgsql-toast).
-	if autoCommit {
-		var chainPN int32
-		if connTx != nil {
-			chainPN = connTx.ProcNum
-		}
-		ectx.PLpgSQLCommitChain = func(rollback bool) error {
-			if rollback {
-				_ = s.cfg.TxnMgr.Rollback(tx)
-			} else if cerr := ectx.CommitTransaction(tx); cerr != nil {
-				return cerr
-			}
-			executor.ReleaseAdvisoryTransactionLocks(advisoryReleaseTarget)
-			newTx, berr := s.cfg.TxnMgr.Begin(sessionDefaultIsolation(sess), chainPN)
-			if berr != nil {
-				return berr
-			}
-			newSnap, serr := s.cfg.TxnMgr.SnapshotFor(newTx)
-			if serr != nil {
-				_ = s.cfg.TxnMgr.Rollback(newTx)
-				return serr
-			}
-			tx = newTx
-			snap = newSnap
-			ectx.Tx = newTx
-			ectx.Snap = newSnap
-			return nil
-		}
+	// into a fresh one, which the trailing auto-commit then ends. Session-scoped
+	// advisory locks survive (only xact-scoped locks are released), matching PG.
+	// M0118-0008 (plpgsql-toast). The implicit block of a multi-statement message
+	// rejects it as well.
+	if own.open && len(stmts) == 1 {
+		ectx.PLpgSQLCommitChain = own.chain
 	}
 
 	// Update pg_stat_activity before dispatching.
@@ -648,6 +551,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	}
 
 	for i, stmt := range stmts {
+		if i == len(stmts)-1 {
+			w.HoldCommandComplete() // until the message's transaction has committed
+		}
 		// Keep the transaction-scoped lock identity in sync with the LIVE
 		// transaction state across statements in a single simple-query message.
 		// ectx.TxnLockBackendID is seeded once before this loop from the
@@ -929,11 +835,21 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// DECLARE ... CURSOR FOR select (M0097-0003).
 		if dc, ok := stmt.(*parser.DeclareCursorStmt); ok {
 			if connTx != nil {
+				// PerformCursorOpen: without WITH HOLD the cursor would go at
+				// the end of this statement's transaction.
+				hold := parser.CursorWithHold(sql, dc.Pos())
+				if !hold && ectx.InTransactionBlock != nil && !ectx.InTransactionBlock() {
+					return s.writeQueryError(w, errcodes.NoActiveSQLTransaction,
+						"DECLARE CURSOR can only be used in transaction blocks")
+				}
+				if _, dup := connTx.cursorLookup(dc.Name); dup {
+					return s.writeQueryError(w, "42P03", fmt.Sprintf("cursor \"%s\" already exists", dc.Name))
+				}
 				// Store the cursor's SELECT SQL for later FETCH.
 				// Re-extract the raw SQL for this cursor declaration.
 				// Since we have the parsed query, reconstruct by storing
 				// the original sql text (trimmed to the cursor portion).
-				connTx.cursorDeclare(dc.Name, sql)
+				connTx.cursorDeclare(dc.Name, sql, hold)
 				// Materialise the cursor eagerly at DECLARE, mirroring PG: a
 				// cursor's portal is opened and its snapshot taken at DECLARE,
 				// not at first FETCH. This matters for snapshot stability and
@@ -949,7 +865,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				// (design 0118-0063). A materialisation error surfaces at DECLARE
 				// (as in PG, where planning/opening happens at DECLARE).
 				if cur, found := connTx.cursorLookup(dc.Name); found {
-					if err := s.materializeCursor(ectx, cur, dc.Name, connTx.InExplicit(), connTx.SessCtx); err != nil {
+					if err := s.openCursor(ectx, cur, dc.Name, connTx.SessCtx); err != nil {
+						connTx.cursorClose(dc.Name)
 						return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 					}
 				}
@@ -963,7 +880,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if fs, ok := stmt.(*parser.FetchStmt); ok {
 			if connTx != nil {
 				if cur, found := connTx.cursorLookup(fs.CursorName); found {
-					if err := s.executeFetch(ctx, w, ectx, cur, fs.CursorName, fs.Count, fs.Forward); err != nil {
+					if err := s.executeFetch(ctx, w, ectx, cur, fs.Count, fs.Forward); err != nil {
 						return err
 					}
 					continue
@@ -985,7 +902,11 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				connTx.cursorClose(cs.Name)
 			}
-			if err := w.WriteCommandComplete("CLOSE CURSOR"); err != nil {
+			tag := "CLOSE CURSOR"
+			if cs.Name == "" {
+				tag = "CLOSE CURSOR ALL"
+			}
+			if err := w.WriteCommandComplete(tag); err != nil {
 				return err
 			}
 			continue
@@ -1008,7 +929,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// case where an in-loop BEGIN promoted the tx; the pre-loop snap
 			// only ever belongs to statement 0, before any promotion.)
 			if i > 0 {
-				snap2, err := s.cfg.TxnMgr.SnapshotFor(tx)
+				snap2, err := s.cfg.TxnMgr.SnapshotFor(own.tx)
 				if err != nil {
 					return s.writeQueryError(w, errcodes.SystemError, err.Error())
 				}
@@ -1051,6 +972,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		ectx.CTEStableCache = nil
 		ectx.DeadlockVictim = false
 
+		stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess) // M0097-0059, M0118-0009
+		if _, ok := stmt.(*parser.CommitStmt); ok {
+			stmtCtx = commitCtx
+		}
+		ectx.Ctx = stmtCtx
+
 		// COPY inside a multi-statement simple-query batch (psql `\;`).
 		// Intercept before the plan-cache / executeOneSimpleStmt path —
 		// the executor has no COPY operator (COPY is driven from the wire
@@ -1059,14 +986,13 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// covers the whole Query message. COPY FROM STDIN reads its
 		// CopyData/CopyDone frames synchronously from r mid-batch. M0097-0024.
 		if cs, ok := stmt.(*parser.CopyStmt); ok {
-			if err := s.runInlineCopy(r, w, ectx, cs); err != nil {
+			err := s.runInlineCopy(r, w, ectx, cs)
+			stmtCancel()
+			ectx.Ctx = commitCtx
+			if err != nil {
 				if errors.Is(err, errQueryErrorSent) {
 					// ErrorResponse + RFQ already sent; abort the rest of
 					// the batch (PG aborts the whole message on error).
-					if !autoCommit && connTx != nil && connTx.InExplicit() {
-						connTx.Fail()
-						connTx.ReleasePinnedSnapshotOnFail(ectx.TxnMgr)
-					}
 					return nil
 				}
 				return err
@@ -1087,18 +1013,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				// Cache miss: plan now so we can store it.
 				freshNode, perr := optimizer.PlanWithSettings(stmt, withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), sessionPlannerSettings(sess))
 				if perr != nil {
-					// M0132-S5 (S1 finding (i)): a PLAN-time error must abort
-					// the block too. Every other error path reaches
-					// connTx.Fail() via errQueryErrorSent below, but this
-					// cache-miss planning site returns straight out of the
-					// dispatch loop, so the block used to stay live and
-					// healthy after `BEGIN; INSERT INTO <missing table>;`.
-					// PostgreSQL aborts on ANY error inside the block
-					// (postgres.c's error handler, not the executor).
-					if !autoCommit && connTx != nil && connTx.InExplicit() {
-						connTx.Fail()
-						connTx.ReleasePinnedSnapshotOnFail(ectx.TxnMgr)
-					}
+					stmtCancel()
 					code, msg := planErrorFields(perr)
 					return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)
 				}
@@ -1112,29 +1027,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// session's GUCs. See applyParallelPostPass.
 			precached = applyParallelPostPass(precached, sess, ectx)
 		}
-		// M0097-0059: enforce statement_timeout by deriving a deadline
-		// context. The executor checks ctx.Ctx.Err() at each outer-row
-		// boundary; when the deadline fires the next check returns
-		// context.DeadlineExceeded and the executor surfaces error 57014.
-		savedCtx := ectx.Ctx
-		var stmtCancel context.CancelFunc
-		stmtCtx := ctx
-		if timeoutMs := sessionStatementTimeout(sess); timeoutMs > 0 {
-			stmtCtx, stmtCancel = context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
-		}
-		// Carry the session's lock_timeout down to the lock-wait primitives
-		// (lockmgr / WaitForXID) so a statement that blocks on a lock is
-		// aborted with "canceling statement due to lock timeout" after the
-		// configured interval, independent of statement_timeout. M0118-0009.
-		if ltMs := sessionLockTimeout(sess); ltMs > 0 {
-			stmtCtx = lockwait.WithTimeout(stmtCtx, time.Duration(ltMs)*time.Millisecond)
-		}
-		ectx.Ctx = stmtCtx
-		err := s.executeOneSimpleStmt(w, ectx, stmt, connTx, &autoCommit, precached)
-		if stmtCancel != nil {
-			stmtCancel()
-		}
-		ectx.Ctx = savedCtx
+		err := s.executeOneSimpleStmt(w, ectx, stmt, connTx, &own.open, precached)
+		stmtCancel()
+		ectx.Ctx = commitCtx
 		ectx.Params = restoreParams
 		ectx.PreparedLiterals = restoreLiterals
 		if err != nil {
@@ -1143,18 +1038,13 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				// Do NOT send another ReadyForQuery — that would produce a double
 				// RFQ that causes psql to print "message type 0x5a arrived from
 				// server while idle". Just return nil so the connection stays alive.
-				// Mark the explicit transaction as failed so subsequent statements
-				// in the same transaction block get 25P02 (M0100-0005).
-				if !autoCommit && connTx != nil && connTx.InExplicit() {
-					connTx.Fail()
-					connTx.ReleasePinnedSnapshotOnFail(ectx.TxnMgr)
-					// A deadlock victim releases its XID at the abort, not at the
-					// eventual explicit ROLLBACK, so a peer blocked on its catalog
-					// tuple xmax unblocks immediately. M0118-0009 (design 0118-0115,
-					// intra-grant-inplace perm 8).
-					if ectx.DeadlockVictim {
-						connTx.AbortInPlaceOnFail(ectx.TxnMgr)
-					}
+				// Writing the error has aborted the transaction. A deadlock
+				// victim releases its XID at the abort, not at the eventual
+				// explicit ROLLBACK, so a peer blocked on its catalog tuple
+				// xmax unblocks immediately. M0118-0009 (design 0118-0115,
+				// intra-grant-inplace perm 8).
+				if ectx.DeadlockVictim && connTx != nil && connTx.InExplicit() {
+					connTx.AbortInPlaceOnFail(ectx.TxnMgr)
 				}
 				return nil
 			}
@@ -1171,28 +1061,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// rolls the (auto-begun or explicit) transaction back with 23505, the
 		// same shape the immediate synchronous check raises. No-op when
 		// nothing was queued. b4-s1-stmt-end-unique.
-		if bs, ok := ectx.Session.(*executor.BasicSession); ok {
-			if drainErr := executor.RunStmtEndDeferredUniqueChecks(ectx, bs); drainErr != nil {
-				if !autoCommit && connTx != nil && connTx.InExplicit() {
-					connTx.Fail()
-					connTx.ReleasePinnedSnapshotOnFail(ectx.TxnMgr)
-				} else {
-					_ = ectx.TxnMgr.Rollback(tx)
-				}
-				code := errcodes.UniqueViolation
-				var fields []libpq.ErrorField
-				msg := drainErr.Error()
-				if ee, eok := drainErr.(*executor.ExecError); eok {
-					if ee.Code != "" {
-						code = errcodes.Code(ee.Code)
-					}
-					msg = ee.Message
-					if ee.Detail != "" {
-						fields = append(fields, libpq.ErrorField{Code: libpq.FieldDetail, Value: ee.Detail})
-					}
-				}
-				return s.writeQueryError(w, code, msg, fields...)
-			}
+		if err := own.endStatement(); err != nil {
+			return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
 		// An explicit transaction block (BEGIN/START TRANSACTION … COMMIT/ROLLBACK)
 		// ended mid-batch. The message-level transaction `tx` was finalized by the
@@ -1203,25 +1073,16 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// autocommit transaction for each statement that follows an ended block, so
 		// re-arm here: begin a fresh RC transaction and re-mark the message as
 		// auto-committing, exactly like the PLpgSQLCommitChain closure above.
-		if !autoCommit && connTx != nil && !connTx.InExplicit() {
-			var chainPN int32
-			if connTx != nil {
-				chainPN = connTx.ProcNum
+		if !own.open && i < len(stmts)-1 && connTx != nil && !connTx.InExplicit() {
+			next := executor.NewAutocommitUndoSession()
+			next.SetOnCommitActions(connTx.OnCommitActions)
+			if bs, ok := ectx.Session.(*executor.BasicSession); ok {
+				next.SetOnCommitActions(bs.OnCommitActions())
 			}
-			newTx, berr := s.cfg.TxnMgr.Begin(sessionDefaultIsolation(sess), chainPN)
-			if berr != nil {
-				return s.writeQueryError(w, errcodes.SystemError, berr.Error())
+			ectx.Session = next
+			if err := own.beginNext(ectx); err != nil {
+				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
-			newSnap, serr := s.cfg.TxnMgr.SnapshotFor(newTx)
-			if serr != nil {
-				_ = s.cfg.TxnMgr.Rollback(newTx)
-				return s.writeQueryError(w, errcodes.SystemError, serr.Error())
-			}
-			tx = newTx
-			snap = newSnap
-			ectx.Tx = newTx
-			ectx.Snap = newSnap
-			autoCommit = true
 		}
 		// Write back the temp-table shadow map so it persists across statements. M0097-0003.
 		if connTx != nil && ectx.TempTableShadows != nil {
@@ -1256,21 +1117,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			connTx.PendingEnumValues = ectx.PendingEnumValues
 			connTx.PendingCreatedEnums = ectx.PendingCreatedEnums
 		}
-		// Keep the savepoint-aware NOTIFY buffer in sync with the just-executed
-		// savepoint command so a later ROLLBACK TO SAVEPOINT discards the
-		// notifications queued since the savepoint and RELEASE merges them
-		// (PostgreSQL async.c per-subtransaction pendingNotifies). Runs only on
-		// success — an erroring statement returned above. M0118-0009.
-		if connTx != nil {
-			switch sp := stmt.(type) {
-			case *parser.SavepointStmt:
-				connTx.notifySavepoint(sp.Name)
-			case *parser.ReleaseSavepointStmt:
-				connTx.notifyReleaseSavepoint(sp.Name)
-			case *parser.RollbackToSavepointStmt:
-				connTx.notifyRollbackToSavepoint(sp.Name)
-			}
-		}
 	}
 	// Update pg_stat_activity after successful execution: upstream parks as
 	// STATE_IDLE when no transaction block is open and
@@ -1282,17 +1128,16 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		}
 		reg.UpdateState(connTx.ProcNum, state, "")
 	}
-	if autoCommit {
-		if err := ectx.CommitTransaction(tx); err != nil {
-			return s.writeQueryError(w, errcodes.SystemError, err.Error())
+	if own.open {
+		if err := own.commit(); err != nil {
+			return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 		}
-		executor.ReleaseAdvisoryTransactionLocks(advisoryReleaseTarget)
-		commit = true
-		sess.EndImplicitTransaction(true)
-		// NOTIFY becomes visible to listeners at the notifying transaction's
-		// commit; publish the buffer accumulated by this autocommit batch.
-		// M0118-0009.
-		s.publishPendingNotify(connTx)
+		for _, fields := range executorNoticeFrames(ectx) {
+			_ = w.WriteNoticeResponse(fields)
+		}
+	}
+	if err := w.ReleaseCommandComplete(); err != nil {
+		return err
 	}
 	// Deliver any notifications queued for this session (by this transaction's
 	// own NOTIFY and/or other backends) at the command boundary, before
@@ -3739,6 +3584,9 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 			if out.Err != nil {
 				return s.writeQueryError(w, out.Err.Code, out.Err.Msg, out.Err.Fields...)
 			}
+			for _, fields := range executorNoticeFrames(ctx) {
+				_ = w.WriteNoticeResponse(fields)
+			}
 			if out.Warn {
 				_ = w.WriteNoticeResponse(noTransactionInProgressNotice())
 			}
@@ -4430,17 +4278,10 @@ func typeOIDFor(t catalog.Type) uint32 {
 	return builtinWireTypeOID(strings.ToLower(t.Name))
 }
 
-// executeFetch executes or resumes a cursor fetch. It materialises the cursor's
-// result set on first access and then tracks the cursor position across FETCH
-// FORWARD / FETCH BACKWARD calls. count < 0 means ALL. forward=true for FORWARD
+// executeFetch executes or resumes a cursor fetch, tracking the cursor position
+// across FETCH FORWARD / FETCH BACKWARD calls. count < 0 means ALL. forward=true for FORWARD
 // (default), false for BACKWARD. M0097-0042 cursor position tracking.
-func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, cursorName string, count int64, forward bool) error {
-	// Materialise on first access.
-	if !cur.Materialized {
-		if err := s.materializeCursor(ectx, cur, cursorName, false, nil); err != nil {
-			return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
-		}
-	}
+func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *executor.Context, cur *cursorEntry, count int64, forward bool) error {
 	// PortalRunFetch: pull from the cursor's open portal only the rows this
 	// FETCH reaches (M0149-0031b). A backward fetch reads rows already
 	// pulled; one that starts past the end (AtEnd) has drained the portal.
@@ -4576,12 +4417,11 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 	return w.WriteCommandComplete(fmt.Sprintf("FETCH %d", rowCount))
 }
 
-// materializeCursor executes the cursor's SELECT once and buffers all rows in cur.
-//
-// With lazy (a cursor declared inside a transaction block), the plan is only
-// opened — PortalStart — and kept as the cursor's portal; FETCH pulls rows from
-// it on demand (M0149-0031b). Otherwise every row is pulled now.
-func (s *Server) materializeCursor(ectx *executor.Context, cur *cursorEntry, cursorName string, lazy bool, sessMctx *mmgr.Context) error {
+// openCursor plans the cursor's SELECT and opens the plan (PortalStart),
+// keeping it as the cursor's portal; FETCH pulls rows from it on demand and
+// the end of the transaction runs or drops it (preCommitPortals, dropPortals).
+// M0149-0031b.
+func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName string, sessMctx *mmgr.Context) error {
 	stmts, err := parser.Parse(cur.SQL)
 	if err != nil {
 		return &executor.ExecError{Code: "26000", Message: fmt.Sprintf("cursor query parse error: %v", err)}
@@ -4617,50 +4457,18 @@ func (s *Server) materializeCursor(ectx *executor.Context, cur *cursorEntry, cur
 	if buildErr != nil {
 		return buildErr
 	}
-	closeCursorPortals([]*cursorEntry{cur})
-	var mctx *mmgr.Context
-	if lazy {
-		mctx = mmgr.Acquire(sessMctx, mmgr.KindStmt)
-	}
-	runCtx := ectx
-	var portal *cursorPortal
-	if lazy {
-		portal = &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
-		// The portal outlives the DECLARE message, whose query context is
-		// cancelled when it ends; an operator that keeps the context it was
-		// opened with keeps the portal's instead.
-		portal.ectx.Ctx, portal.cancel = context.WithCancel(context.Background())
-		runCtx = portal.ectx
-	}
-	if openErr := op.Open(runCtx); openErr != nil {
-		if portal != nil {
-			portal.close()
-		} else {
-			_ = op.Close()
-		}
+	mctx := mmgr.Acquire(sessMctx, mmgr.KindStmt)
+	portal := &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
+	// The portal outlives the DECLARE message, whose query context is
+	// cancelled when it ends; an operator that keeps the context it was
+	// opened with keeps the portal's instead.
+	portal.ectx.Ctx, portal.cancel = context.WithCancel(context.Background())
+	if openErr := op.Open(portal.ectx); openErr != nil {
+		portal.close()
 		return openErr
 	}
 	cur.Schema = op.Schema()
-	cur.Rows = nil
-	cur.TIDs = nil
-	if lazy {
-		cur.portal = portal
-	} else {
-		defer func() { _ = op.Close() }()
-		for {
-			slot, nextErr := op.Next()
-			if nextErr == executor.EOF {
-				break
-			}
-			if nextErr != nil {
-				return nextErr
-			}
-			appendCursorRow(cur, slot)
-		}
-	}
-	cur.Pos = 0
-	cur.AtEnd = false
-	cur.Materialized = true
+	cur.portal = portal
 	return nil
 }
 

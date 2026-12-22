@@ -311,7 +311,7 @@ func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (dea
 	if ctx == nil || ctx.TxnMgr == nil || ctx.Ctx == nil {
 		return false, nil
 	}
-	if blockingXID == storage.InvalidTransactionID || blockingXID == ctx.Tx.XID {
+	if blockingXID == storage.InvalidTransactionID || ctx.isOwnXID(blockingXID) {
 		return false, nil
 	}
 	if ctx.Tx.XID != storage.InvalidTransactionID {
@@ -403,7 +403,7 @@ func epqRecheckVisible(ctx *Context, rel storage.RelFileNode, blk storage.BlockN
 	if gerr != nil {
 		return false, nil // page read error → treat as not visible
 	}
-	return transam.TupleVisible(tup.Header, ctx.Snap, ctx.Tx.XID, ctx.CmdID, ctx.comboStore(), ctx.MultiXact), nil
+	return ctx.tupleVisible(&tup.Header), nil
 }
 
 // epqXmaxSettled classifies a concurrent modifier xid for an EvalPlanQual
@@ -485,7 +485,7 @@ func epqFollowHOT(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber
 		return 0, nil, false, false
 	}
 	s.RLock()
-	latestTup, latestSlot, found := followHOTChain(s.Page(), slot, ctx.Snap, ctx.Tx.XID, ctx.MultiXact, ctx.CmdID, ctx.comboStore())
+	latestTup, latestSlot, found := followHOTChain(s.Page(), slot, ctx.Snap, ctx.Tx.XID, ctx.MultiXact, ctx.CmdID, ctx.comboStore(), ctx.subxactResolver())
 	s.RUnlock()
 	ctx.Pool.Unpin(s)
 	if !found {
@@ -755,7 +755,7 @@ func epqFollowChainFull(ctx *Context, rel storage.RelFileNode, blk storage.Block
 		// visibility + predicate against this tuple.
 		atTail := isChainTailCTID(ctid, curBlk, curSlot)
 		if atTail {
-			if !transam.TupleVisible(tup.Header, ctx.Snap, ctx.Tx.XID, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
+			if !ctx.tupleVisible(&tup.Header) {
 				return rel, epqChainResult{}, false
 			}
 			row, decErr := DecodeHeapTupleRow(cols, tup, nil)
@@ -834,7 +834,7 @@ func epqChainPendingWriter(ctx *Context, rel storage.RelFileNode, blk storage.Bl
 		}
 		if isChainTailCTID(tup.Header.CTID, curBlk, curSlot) {
 			xmin := tup.Header.Xmin
-			if xmin == storage.InvalidTransactionID || xmin == ctx.Tx.XID {
+			if xmin == storage.InvalidTransactionID || ctx.isOwnXID(xmin) {
 				return 0, false
 			}
 			// epqXmaxSettled classifies any XID authoritatively via the
@@ -902,7 +902,7 @@ func epqChainTailLiveButUnseen(ctx *Context, rel storage.RelFileNode, blk storag
 			continue
 		}
 		xmin := tup.Header.Xmin
-		if xmin == storage.InvalidTransactionID || xmin == ctx.Tx.XID {
+		if xmin == storage.InvalidTransactionID || ctx.isOwnXID(xmin) {
 			return false
 		}
 		// Only a COMMITTED creator qualifies: in-flight is epqChainPendingWriter's
@@ -913,13 +913,12 @@ func epqChainTailLiveButUnseen(ctx *Context, rel storage.RelFileNode, blk storag
 		// A committed xmax on a chain-tail version is a real DELETE (an UPDATE
 		// would have stamped t_ctid at the successor, so this would not be the
 		// tail) — skipping the row is then correct.
-		if xmax := tup.Header.Xmax; xmax != storage.InvalidTransactionID && xmax != ctx.Tx.XID {
+		if xmax := tup.Header.Xmax; xmax != storage.InvalidTransactionID && !ctx.isOwnXID(xmax) {
 			if aborted, committed := epqXmaxSettled(ctx, xmax); committed && !aborted {
 				return false
 			}
 		}
-		return !transam.TupleVisible(tup.Header, ctx.Snap, ctx.Tx.XID, ctx.CmdID,
-			ctx.comboStore(), ctx.MultiXact)
+		return !ctx.tupleVisible(&tup.Header)
 	}
 	return false
 }
@@ -2078,7 +2077,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// Poll for query cancellation at each new block boundary.
 			if o.ctx.Ctx != nil {
 				if err := o.ctx.Ctx.Err(); err != nil {
-					return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+					return nil, statementCanceled(err)
 				}
 			}
 			if o.ring != nil {
@@ -4429,7 +4428,7 @@ func idxRowHasConcurrentXmax(ctx *Context, rel storage.RelFileNode, blk storage.
 	if gerr != nil {
 		return false
 	}
-	return isConcurrentlyUpdated(t.Header, ctx.Tx.XID, &ctx.Snap, ctx.MultiXact)
+	return ctx.concurrentlyUpdated(t.Header)
 }
 
 func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
@@ -4679,7 +4678,7 @@ func multixactUpdaterXID(mxs *multixact.Store, xmax storage.TransactionID) stora
 // lock. A waiter blocks on the returned xid and re-probes; one wait per
 // remaining holder converges because settled members drop out of IsXIDActive.
 // Callers MUST have already checked storage.IsHeapTupleXmaxMulti(infomask).
-func multixactFirstActiveMember(mxs *multixact.Store, txnMgr *transam.Manager, self, xmax storage.TransactionID) storage.TransactionID {
+func multixactFirstActiveMember(mxs *multixact.Store, txnMgr *transam.Manager, own func(storage.TransactionID) bool, xmax storage.TransactionID) storage.TransactionID {
 	if mxs == nil || txnMgr == nil {
 		return storage.InvalidTransactionID
 	}
@@ -4688,7 +4687,7 @@ func multixactFirstActiveMember(mxs *multixact.Store, txnMgr *transam.Manager, s
 		return storage.InvalidTransactionID
 	}
 	for _, m := range members {
-		if m.Xid != self && txnMgr.IsXIDActive(m.Xid) {
+		if !own(m.Xid) && txnMgr.IsXIDActive(m.Xid) {
 			return m.Xid
 		}
 	}
@@ -5107,7 +5106,7 @@ func tryApplyHOTUpdateOut(
 	// wait for the conflicting transaction (with deadlock detection) and
 	// fall back to the delete+insert path so it can re-check visibility.
 	if oldTuple, gerr := storage.PageGetHeapTuple(s.Page(), oldSlot); gerr == nil &&
-		isConcurrentlyUpdated(oldTuple.Header, ctx.Tx.XID, &ctx.Snap, ctx.MultiXact) {
+		ctx.concurrentlyUpdated(oldTuple.Header) {
 		xmax := concurrentModifierXID(oldTuple.Header, ctx.MultiXact)
 		s.Unlock()
 		ctx.Pool.Unpin(s)
@@ -5647,7 +5646,7 @@ func (o *updateOp) updateViaIndex(rel storage.RelFileNode, cols []catalog.Column
 		slot.RLock()
 		// Follow the HOT chain: the index pointer may be stale (pointing
 		// to an earlier version whose CTID leads to the live version).
-		tuple, actualSlot, found := followHOTChain(slot.Page(), ptr.Offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore())
+		tuple, actualSlot, found := followHOTChain(slot.Page(), ptr.Offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.subxactResolver())
 		slot.RUnlock()
 		o.ctx.Pool.Unpin(slot)
 		if !found {
@@ -5838,7 +5837,7 @@ func (o *updateOp) updateViaIndex(rel storage.RelFileNode, cols []catalog.Column
 				// M-NIGHTLY AI-20260813-005117-012: the IS_MULTI / LOCKED_ONLY
 				// exclusions live in isSelfModifiedWrite so this guard and its
 				// seq-scan twin below cannot drift apart.
-				if oldGerr == nil && isSelfModifiedWrite(oldTup.Header, o.ctx.Tx.XID) {
+				if oldGerr == nil && o.ctx.isSelfModifiedWrite(oldTup.Header) {
 					s.Unlock()
 					o.ctx.Pool.Unpin(s)
 					epqSkip = true
@@ -5846,7 +5845,7 @@ func (o *updateOp) updateViaIndex(rel storage.RelFileNode, cols []catalog.Column
 				}
 				// M0100-0005: when epqDoUpdate is set (abort confirmed on previous
 				// iteration), skip the EPQ check and fall through to the update code.
-				if !epqDoUpdate && oldGerr == nil && isConcurrentlyUpdated(oldTup.Header, o.ctx.Tx.XID, &o.ctx.Snap, o.ctx.MultiXact) {
+				if !epqDoUpdate && oldGerr == nil && o.ctx.concurrentlyUpdated(oldTup.Header) {
 					xmax := concurrentModifierXID(oldTup.Header, o.ctx.MultiXact)
 					s.Unlock()
 					o.ctx.Pool.Unpin(s)
@@ -6061,7 +6060,7 @@ func (o *updateOp) updateViaIndex(rel storage.RelFileNode, cols []catalog.Column
 					s.Lock()
 					// Re-check for concurrent modification during trigger execution.
 					freshTup, freshErr := storage.PageGetHeapTuple(s.Page(), pu.slot)
-					if freshErr != nil || isConcurrentlyUpdated(freshTup.Header, o.ctx.Tx.XID, &o.ctx.Snap, o.ctx.MultiXact) {
+					if freshErr != nil || o.ctx.concurrentlyUpdated(freshTup.Header) {
 						s.Unlock()
 						o.ctx.Pool.Unpin(s)
 						if freshErr != nil {
@@ -6561,7 +6560,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 					}
 					s.Lock()
 					tupHdr, tErr := storage.PageGetHeapTuple(s.Page(), writeSlot)
-					noConflict := tErr != nil || !isConcurrentlyUpdated(tupHdr.Header, o.ctx.Tx.XID, &o.ctx.Snap, o.ctx.MultiXact)
+					noConflict := tErr != nil || !o.ctx.concurrentlyUpdated(tupHdr.Header)
 					xmax := concurrentModifierXID(tupHdr.Header, o.ctx.MultiXact)
 					s.Unlock()
 					o.ctx.Pool.Unpin(s)
@@ -6842,13 +6841,13 @@ func (o *updateOp) next() (TupleSlot, error) {
 				//
 				// M-NIGHTLY AI-20260813-005117-012: shares isSelfModifiedWrite
 				// with the index-scan twin above so the pair cannot diverge.
-				if oldGerr == nil && isSelfModifiedWrite(oldTup.Header, o.ctx.Tx.XID) {
+				if oldGerr == nil && o.ctx.isSelfModifiedWrite(oldTup.Header) {
 					s.Unlock()
 					o.ctx.Pool.Unpin(s)
 					epqSkipSeq = true
 					break
 				}
-				if !epqDoUpdateSeq && oldGerr == nil && isConcurrentlyUpdated(oldTup.Header, o.ctx.Tx.XID, &o.ctx.Snap, o.ctx.MultiXact) {
+				if !epqDoUpdateSeq && oldGerr == nil && o.ctx.concurrentlyUpdated(oldTup.Header) {
 					xmax := concurrentModifierXID(oldTup.Header, o.ctx.MultiXact)
 					s.Unlock()
 					o.ctx.Pool.Unpin(s)
@@ -7534,7 +7533,7 @@ func (o *deleteOp) next() (TupleSlot, error) {
 					}
 					s.Lock()
 					tupHdr, tErr := storage.PageGetHeapTuple(s.Page(), deleteSlot)
-					noConflict := tErr != nil || !isConcurrentlyUpdated(tupHdr.Header, o.ctx.Tx.XID, &o.ctx.Snap, o.ctx.MultiXact)
+					noConflict := tErr != nil || !o.ctx.concurrentlyUpdated(tupHdr.Header)
 					xmax := concurrentModifierXID(tupHdr.Header, o.ctx.MultiXact)
 					s.Unlock()
 					o.ctx.Pool.Unpin(s)
@@ -7671,7 +7670,7 @@ func (o *deleteOp) next() (TupleSlot, error) {
 			// M0090-0002: detect concurrent xmax-stamp under the
 			// exclusive Lock before our own stamp.
 			oldTup, oldGerr := storage.PageGetHeapTuple(s.Page(), v.slot)
-			if !epqDoDelete && oldGerr == nil && isConcurrentlyUpdated(oldTup.Header, o.ctx.Tx.XID, &o.ctx.Snap, o.ctx.MultiXact) {
+			if !epqDoDelete && oldGerr == nil && o.ctx.concurrentlyUpdated(oldTup.Header) {
 				xmax := concurrentModifierXID(oldTup.Header, o.ctx.MultiXact)
 				s.Unlock()
 				o.ctx.Pool.Unpin(s)
@@ -8150,7 +8149,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 			if ts, tsErr := o.ctx.Pool.Pin(storage.BufferTag{Rel: puSrcRel, Block: pu.blk}); tsErr == nil {
 				ts.RLock()
 				if tsTup, tsGerr := storage.PageGetHeapTuple(ts.Page(), pu.slot); tsGerr == nil {
-					if tsTup.Header.Xmax != storage.InvalidTransactionID && tsTup.Header.Xmax == o.ctx.Tx.XID {
+					if o.ctx.isOwnXID(tsTup.Header.Xmax) {
 						cmax := transam.GetCmax(tsTup.Header, o.ctx.comboStore())
 						ts.RUnlock()
 						o.ctx.Pool.Unpin(ts)
@@ -8196,7 +8195,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 				o.ctx.Pool.Unpin(s)
 				continue // slot gone (concurrent prune)
 			}
-			if isConcurrentlyUpdated(oldTup.Header, o.ctx.Tx.XID, &o.ctx.Snap, o.ctx.MultiXact) {
+			if o.ctx.concurrentlyUpdated(oldTup.Header) {
 				xmax := concurrentModifierXID(oldTup.Header, o.ctx.MultiXact)
 				s.Unlock()
 				o.ctx.Pool.Unpin(s)
@@ -8237,7 +8236,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 				if tms, tmsErr := o.ctx.Pool.Pin(storage.BufferTag{Rel: puSrcRel, Block: epqBlk}); tmsErr == nil {
 					tms.RLock()
 					if tmsTup, tmsGerr := storage.PageGetHeapTuple(tms.Page(), newSlot); tmsGerr == nil {
-						if tmsTup.Header.Xmax != storage.InvalidTransactionID && tmsTup.Header.Xmax == o.ctx.Tx.XID {
+						if o.ctx.isOwnXID(tmsTup.Header.Xmax) {
 							cmax := transam.GetCmax(tmsTup.Header, o.ctx.comboStore())
 							liveCID := o.ctx.GetCurrentCommandId(true)
 							tms.RUnlock()
@@ -8317,7 +8316,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 				// our own xmax here means the tuple was already modified by
 				// a sub-command of our transaction. Compare cmax against live CID.
 				// M0129-S2 / AI-007.
-				if oldTup.Header.Xmax != storage.InvalidTransactionID && oldTup.Header.Xmax == o.ctx.Tx.XID {
+				if o.ctx.isOwnXID(oldTup.Header.Xmax) {
 					cmax := transam.GetCmax(oldTup.Header, o.ctx.comboStore())
 					liveCID := o.ctx.GetCurrentCommandId(true)
 					if cmax != liveCID {
@@ -8606,7 +8605,7 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 				epqSkipDel = true
 				break
 			}
-			if !epqDoDelete && isConcurrentlyUpdated(oldTup.Header, o.ctx.Tx.XID, &o.ctx.Snap, o.ctx.MultiXact) {
+			if !epqDoDelete && o.ctx.concurrentlyUpdated(oldTup.Header) {
 				xmax := concurrentModifierXID(oldTup.Header, o.ctx.MultiXact)
 				s.Unlock()
 				o.ctx.Pool.Unpin(s)
@@ -8690,7 +8689,7 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 				if tms, tmsErr := o.ctx.Pool.Pin(storage.BufferTag{Rel: vRel, Block: newBlk}); tmsErr == nil {
 					tms.RLock()
 					if tmsTup, tmsGerr := storage.PageGetHeapTuple(tms.Page(), newSlot); tmsGerr == nil {
-						if tmsTup.Header.Xmax != storage.InvalidTransactionID && tmsTup.Header.Xmax == o.ctx.Tx.XID {
+						if o.ctx.isOwnXID(tmsTup.Header.Xmax) {
 							cmax := transam.GetCmax(tmsTup.Header, o.ctx.comboStore())
 							liveCID := o.ctx.GetCurrentCommandId(true)
 							tms.RUnlock()
@@ -8943,7 +8942,7 @@ func conflictingRowLockHolders(ctx *Context, h storage.HeapTupleHeader, reqStatu
 	if ctx.TxnMgr == nil {
 		return nil
 	}
-	if h.Xmax == storage.InvalidTransactionID || h.Xmax == ctx.Tx.XID {
+	if h.Xmax == storage.InvalidTransactionID || ctx.isOwnXID(h.Xmax) {
 		return nil
 	}
 	if !storage.IsHeapTupleLockOnly(h.Infomask) {
@@ -8963,7 +8962,7 @@ func conflictingRowLockHolders(ctx *Context, h storage.HeapTupleHeader, reqStatu
 			// no-key UPDATE even when a FOR SHARE member in the same multi
 			// does, so we wait only on the members we actually conflict with
 			// (mirrors Do_MultiXactIdWait's per-member DoLockModesConflict).
-			if m.Xid != ctx.Tx.XID && ctx.TxnMgr.IsXIDActive(m.Xid) &&
+			if !ctx.isOwnXID(m.Xid) && ctx.TxnMgr.IsXIDActive(m.Xid) &&
 				multixact.StatusesConflict(m.Status, reqStatus) {
 				out = append(out, m.Xid)
 			}

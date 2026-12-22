@@ -218,7 +218,7 @@ func (s *mergeSortedSource) fill(ctx *Context) error {
 	for {
 		if pulled&0xFFF == 0 && ctx != nil && ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 		row, err := s.pull()
@@ -551,7 +551,7 @@ func (m *mergeJoinStream) next() (Row, error) {
 		m.steps++
 		if m.steps&0xFF == 1 && m.o.ctx != nil && m.o.ctx.Ctx != nil {
 			if err := m.o.ctx.Ctx.Err(); err != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(err)
 			}
 		}
 		var (

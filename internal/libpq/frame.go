@@ -202,6 +202,18 @@ type FrameWriter struct {
 	// after authentication).
 	ClientMinMessagesFn func() string
 
+	// OnErrorSent, when non-nil, runs after every ErrorResponse, before any
+	// later message. The server aborts the current transaction there, as
+	// PostgresMain does after EmitErrorReport, so that warnings the abort
+	// raises arrive between the ErrorResponse and ReadyForQuery.
+	OnErrorSent func()
+
+	// holdTag makes WriteCommandComplete keep the tag in heldTag instead of
+	// sending it (HoldCommandComplete).
+	holdTag bool
+	hasTag  bool
+	heldTag string
+
 	// M0092-0004: per-connection scratch buffers for WriteDataRowReuse.
 	// Reused across rows AND across statements on the same connection
 	// (pgbench-style workloads issue many single-row SELECTs in a row).

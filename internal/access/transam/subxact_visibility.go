@@ -75,19 +75,6 @@ func (m *SubxactMap) EnablePersistence(dir string) error {
 	return nil
 }
 
-// SetFsyncDisabled mirrors `fsync = off` for the pg_subtrans mirror: parent
-// links are still written through, but SetParent's fsync is skipped. Call
-// after EnablePersistence; a nil SLRU (persistence disabled) is a no-op.
-// Test harnesses only; see ci/design/test-gate-speedups/02.
-func (m *SubxactMap) SetFsyncDisabled(disabled bool) {
-	m.mu.RLock()
-	slru := m.slru
-	m.mu.RUnlock()
-	if slru != nil {
-		slru.fsyncDisabled.Store(disabled)
-	}
-}
-
 // ExtendSubtrans is ExtendSUBTRANS for the attached SLRU (see
 // SubtransSLRU.ExtendForXID); without persistence it does nothing.
 func (m *SubxactMap) ExtendSubtrans(newestXact storage.TransactionID) error {

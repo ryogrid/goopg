@@ -72,7 +72,7 @@ func evalRowCompareSublink(op parser.OpCode, leftElems []optimizer.Expr, sq *opt
 func evalRowSublinkRow(x *optimizer.SubqueryExpr, row Row, ctx *Context) ([]Datum, bool, error) {
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return nil, false, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return nil, false, statementCanceled(err)
 		}
 	}
 	lowered := len(x.ParParam) > 0

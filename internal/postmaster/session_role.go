@@ -169,6 +169,25 @@ func (s *Server) wireSetRole(sess *misc.SessionRegistry, c *connTxState, ectx *e
 	}
 }
 
+// wireSubxacts keeps the connection's settings, role and notifications in step
+// with the subtransactions a statement begins and ends.
+func wireSubxacts(sess *misc.SessionRegistry, c *connTxState, ectx *executor.Context) {
+	ectx.BeginSubxact = func() {
+		if sess != nil {
+			sess.BeginSubxact()
+		}
+		c.beginSubxact()
+	}
+	ectx.EndSubxacts = func(depth int, committed bool) {
+		if sess != nil {
+			sess.EndSubxacts(depth, committed)
+		}
+		if c.endSubxacts(depth, committed) {
+			c.syncRoleTo(ectx)
+		}
+	}
+}
+
 // setRoleNameText reads the role name of a SET ROLE / SET SESSION
 // AUTHORIZATION the fast paths match as text: a quoted name is taken as it
 // is, a bare one is folded to lower case.

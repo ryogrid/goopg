@@ -885,8 +885,7 @@ func filterOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		// Cancellation check every 4096 rejected rows (M0062-followup).
 		if rejected&0xFFF == 0 && s.ctx != nil && s.ctx.Ctx != nil {
 			if err := s.ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014",
-					Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 		if err := opNext(tree, n.childA, dst); err != nil {

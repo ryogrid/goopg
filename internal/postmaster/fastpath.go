@@ -328,13 +328,11 @@ func quoteIdentSimple(s string) string {
 // exchange with ReadyForQuery; a non-nil error means the connection is lost.
 func (s *Server) handleFunctionCall(ctx context.Context, r *libpq.FrameReader, w *libpq.FrameWriter, sess *misc.SessionRegistry, payload []byte, connTx *connTxState, prepStmts *preparedStatements) error {
 	// An error before the call runs aborts the transaction like any failed
-	// statement: an explicit block turns failed (25P02 afterwards).
+	// statement: an explicit block turns failed (25P02 afterwards), which the
+	// writer does (installXactHooks).
 	writeErr := func(code errcodes.Code, msg string) error {
 		if err := s.writeQueryError(w, code, msg); err != nil && !errors.Is(err, errQueryErrorSent) {
 			return err
-		}
-		if connTx.InExplicit() {
-			connTx.Fail()
 		}
 		return nil
 	}
@@ -356,7 +354,7 @@ func (s *Server) handleFunctionCall(ctx context.Context, r *libpq.FrameReader, w
 
 	var buf bytes.Buffer
 	cw := libpq.NewFrameWriter(&buf)
-	cw.TxStatusFn = w.TxStatusFn
+	cw.TxStatusFn, cw.OnErrorSent = w.TxStatusFn, w.OnErrorSent
 	cw.ClientMinMessagesFn = w.ClientMinMessagesFn
 	q := append([]byte(sql), 0)
 	if _, err := s.handleQueryOrCopy(ctx, r, cw, sess, q, connTx, prepStmts); err != nil && !errors.Is(err, errQueryErrorSent) {

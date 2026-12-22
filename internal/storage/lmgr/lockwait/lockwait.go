@@ -26,7 +26,7 @@ import (
 
 // ErrLockTimeout is returned by a lock-wait primitive when the session's
 // lock_timeout elapses before the lock is granted. Callers map it to
-// SQLSTATE 57014 with the message "canceling statement due to lock timeout".
+// SQLSTATE 55P03 with the message "canceling statement due to lock timeout".
 var ErrLockTimeout = errors.New("canceling statement due to lock timeout")
 
 type ctxKey struct{}

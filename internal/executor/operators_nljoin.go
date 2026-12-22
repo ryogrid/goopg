@@ -319,7 +319,7 @@ func (o *nestedLoopIndexJoinOp) Next() (TupleSlot, error) {
 		// M0097-0059: statement_timeout enforcement.
 		if o.ctx != nil && o.ctx.Ctx != nil {
 			if cerr := o.ctx.Ctx.Err(); cerr != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to statement timeout"}
+				return nil, statementCanceled(cerr)
 			}
 		}
 		outerSlot, err := o.outer.Next()

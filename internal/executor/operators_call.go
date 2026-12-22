@@ -549,6 +549,10 @@ func (o *callOp) Next() (TupleSlot, error) {
 	}
 
 	_, _, err = executePLpgSQLStmtList(block.Statements, r, frame, child)
+	if o.ctx != nil {
+		// The body may have ended the transaction and started another.
+		o.ctx.Tx, o.ctx.Snap = child.Tx, child.Snap
+	}
 	if err != nil {
 		return nil, err
 	}

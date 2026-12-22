@@ -830,6 +830,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
@@ -1006,6 +1007,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
@@ -1108,6 +1110,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
@@ -1323,6 +1326,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
@@ -1640,6 +1644,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
 	routineCommandCounterIncrement(child, r)
 	// Reset notices so TakeNotices propagates only new ones from this call,
@@ -1737,6 +1742,16 @@ const (
 	// flowReturnTriggerNull signals RETURN NULL from a trigger (skip the row).
 	flowReturnTriggerNull
 )
+
+// returns reports whether the flow leaves the function (PLPGSQL_RC_RETURN), as
+// opposed to a loop.
+func (f controlFlow) returns() bool {
+	switch f {
+	case flowReturn, flowReturnTriggerOld, flowReturnTriggerNew, flowReturnTriggerNull:
+		return true
+	}
+	return false
+}
 
 func executePLpgSQLStmtList(stmts []plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFrame, ctx *Context) (Datum, controlFlow, error) {
 	for _, stmt := range stmts {
@@ -1906,7 +1921,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow == flowReturn {
+			if flow.returns() {
 				return res, flow, nil
 			}
 			if flow == flowExit {
@@ -1930,7 +1945,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow == flowReturn {
+			if flow.returns() {
 				return res, flow, nil
 			}
 			if flow == flowExit {
@@ -2004,7 +2019,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				if err != nil {
 					return Datum{}, flowNone, err
 				}
-				if flow == flowReturn {
+				if flow.returns() {
 					return res, flow, nil
 				}
 				if flow == flowExit {
@@ -2021,7 +2036,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				if err != nil {
 					return Datum{}, flowNone, err
 				}
-				if flow == flowReturn {
+				if flow.returns() {
 					return res, flow, nil
 				}
 				if flow == flowExit {
@@ -2068,10 +2083,16 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// PG rejects with SQLSTATE 2D000 (invalid transaction termination).
 		// M0118-0008 (plpgsql-toast).
 		if ctx.PLpgSQLCommitChain == nil {
-			return Datum{}, flowNone, &ExecError{Code: "2D000", Pos: s.Pos(),
-				Message: "invalid transaction termination"}
+			return Datum{}, flowNone, &ExecError{Code: "2D000", Message: "invalid transaction termination"}
 		}
-		if err := ctx.PLpgSQLCommitChain(s.Rollback); err != nil {
+		if sess, ok := ctx.Session.(*BasicSession); ok && sess.SavepointDepth() > 0 {
+			verb := "commit"
+			if s.Rollback {
+				verb = "roll back"
+			}
+			return Datum{}, flowNone, &ExecError{Code: "2D000", Message: "cannot " + verb + " while a subtransaction is active"}
+		}
+		if err := ctx.PLpgSQLCommitChain(ctx, s.Rollback); err != nil {
 			return Datum{}, flowNone, err
 		}
 		return Datum{}, flowNone, nil
@@ -2272,13 +2293,23 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			dynSQL = strings.ReplaceAll(dynSQL, placeholder, plpgsqlFormatDynArg(argDatum))
 		}
 
-		// 3. Execute the dynamic SQL and optionally capture INTO var.
+		// 3. Execute the dynamic SQL and optionally capture INTO var. A CALL in
+		// it is atomic (exec_stmt_dynexecute does not set allow_nonatomic).
+		chain := ctx.PLpgSQLCommitChain
+		ctx.PLpgSQLCommitChain = nil
+		defer func() { ctx.PLpgSQLCommitChain = chain }()
 		stmts, perr := parser.Parse(dynSQL)
 		if perr != nil || len(stmts) == 0 {
 			if s.IntoVar == "" {
 				return Datum{}, flowNone, nil // best-effort; ignore parse failures for side-effect EXECUTE
 			}
 			return Datum{}, flowNone, nil
+		}
+		switch stmts[0].(type) {
+		case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt,
+			*parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt,
+			*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt:
+			return Datum{}, flowNone, &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
 		}
 		plan, perr := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
 		if perr != nil {
@@ -2611,7 +2642,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
-			if flow == flowReturn || flow == flowReturnTriggerOld || flow == flowReturnTriggerNew || flow == flowReturnTriggerNull {
+			if flow.returns() {
 				return v, flow, nil
 			}
 			if flow == flowExit {
@@ -2642,11 +2673,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			_ = frame.add(strings.ToLower(d.Name), typ, val)
 		}
-		_, flow, err := executePLpgSQLStmtList(s.Statements, r, frame, ctx)
-		if err != nil {
-			return Datum{}, flowNone, err
-		}
-		return Datum{}, flow, nil
+		return executePLpgSQLStmtList(s.Statements, r, frame, ctx)
 
 	case *plpgsql.GetDiagStmt:
 		// GET [CURRENT | STACKED] DIAGNOSTICS (pl_exec.c exec_stmt_getdiag).
@@ -2697,7 +2724,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 	case *plpgsql.ExceptionBlock:
 		// BEGIN...EXCEPTION...END — try/catch block. M0097-0012.
 		// Execute TryBody; if it errors, try matching handlers.
-		v, flow, err := executePLpgSQLStmtList(s.TryBody, r, frame, ctx)
+		var v Datum
+		var flow controlFlow
+		err := runInSubxact(ctx, func() (err error) {
+			v, flow, err = executePLpgSQLStmtList(s.TryBody, r, frame, ctx)
+			return err
+		})
 		if err == nil {
 			return v, flow, nil
 		}
@@ -3688,6 +3720,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	child := NewContext()
 	if ctx != nil {
 		*child = *ctx
+		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 		routineCommandCounterIncrement(child, r)
 		child.TriggerDepth = ctx.TriggerDepth + 1
 		// Clear inherited notices so the child accumulates only its own;
@@ -4234,15 +4267,17 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 		return nil
 	}
 	if level == "warning" {
-		if code != "" || hint != "" {
-			c := code
-			if c == "" {
-				c = "01000"
-			}
-			ctx.AddWarningWithHint(c, msg, hint)
-		} else {
-			ctx.AddWarning(msg)
+		if code == "" {
+			code = "01000"
 		}
+		ctx.AddWarningFields(code, msg, detail, hint, "")
+		return nil
+	}
+	if severity := map[string]string{"info": "INFO", "log": "LOG", "debug": "DEBUG1"}[level]; severity != "" && ctx.SendNotice != nil {
+		if code == "" {
+			code = "00000"
+		}
+		ctx.SendNotice(severity, code, msg, detail, hint, "")
 		return nil
 	}
 	ctx.AddNoticeFields(code, msg, detail, hint)

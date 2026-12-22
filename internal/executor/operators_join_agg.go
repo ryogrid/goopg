@@ -1137,7 +1137,7 @@ func (o *joinOp) buildLoopLeft(ctx *Context, rightWidth int) error {
 		// while build keeps draining.
 		if buildCount&0xFFF == 0 && ctx != nil && ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 		lSlot, err := o.left.Next()
@@ -1207,7 +1207,7 @@ func (o *joinOp) buildLoopRight(ctx *Context, leftWidth int) error {
 		// M0062-followup: same ctx check on the build-right path.
 		if buildCount&0xFFF == 0 && ctx != nil && ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 		rSlot, err := o.right.Next()
@@ -1864,7 +1864,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 	// (M0058-0005.)
 	if o.ctx != nil && o.ctx.Ctx != nil {
 		if err := o.ctx.Ctx.Err(); err != nil {
-			return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return nil, statementCanceled(err)
 		}
 	}
 	// M0122-0011: `x NOT IN (subquery)` three-valued-NULL semantics
@@ -2941,7 +2941,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		}
 		if ctx.Ctx != nil {
 			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(cerr)
 			}
 		}
 		// M0146-0003b: a row-transport finalize's child delivers
@@ -3125,7 +3125,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		// opportunity.
 		if idx&0xFFF == 0 && ctx != nil && ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 		var gr *groupRuntime
@@ -3562,7 +3562,7 @@ func (o *aggregateOp) openSortedPartialEmit(ctx *Context) error {
 		}
 		if ctx.Ctx != nil {
 			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(cerr)
 			}
 		}
 		allVals, parts, err := o.evalGroupExprs(slot)
@@ -3816,7 +3816,7 @@ func (o *aggregateOp) openSortedPartialTransport(ctx *Context) error {
 		}
 		if ctx.Ctx != nil {
 			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(cerr)
 			}
 		}
 		dr, err := o.decodePartialStateRow(slot.Row())
@@ -4047,7 +4047,7 @@ func (o *aggregateOp) nextSorted() (TupleSlot, error) {
 		}
 		if o.ctx != nil && o.ctx.Ctx != nil {
 			if cerr := o.ctx.Ctx.Err(); cerr != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(cerr)
 			}
 		}
 		allVals, err := o.evalGroupValsScratch(slot)
@@ -6159,7 +6159,7 @@ func drainRowsCtx(op Operator, ctx *Context) ([]Row, error) {
 	for {
 		if ctx != nil && ctx.Ctx != nil && n%1000 == 0 {
 			if err := ctx.Ctx.Err(); err != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(err)
 			}
 		}
 		slot, err := op.Next()
@@ -6194,7 +6194,7 @@ func drainRowsCtxCTID(op Operator, ctx *Context, scanLeaf currentTIDProvider) ([
 	for {
 		if ctx != nil && ctx.Ctx != nil && n%1000 == 0 {
 			if err := ctx.Ctx.Err(); err != nil {
-				return nil, nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, nil, statementCanceled(err)
 			}
 		}
 		slot, err := op.Next()

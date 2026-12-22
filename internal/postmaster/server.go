@@ -409,6 +409,9 @@ type Server struct {
 	unixSocketDirs []string
 	cfg Config
 
+	// onSession, when set by a test, sees each session's state at its start.
+	onSession func(*connTxState)
+
 	// tableSyncRetry holds each subscription's pending tablesync retry
 	// timer (tablesync_retry.go); a newer refresh replaces it.
 	tableSyncRetryMu sync.Mutex
@@ -2119,11 +2122,18 @@ func (s *Server) sendStartupReply(w *libpq.FrameWriter, sess *misc.SessionRegist
 // transaction is active (auto-commit statements finish their own per-statement
 // transaction inline).
 func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Logger) {
-	if connTx == nil || !connTx.InExplicit() || s.cfg.TxnMgr == nil {
+	if connTx == nil || s.cfg.TxnMgr == nil {
+		return
+	}
+	connTx.runAbortXact() // a COPY FROM STDIN the client abandoned
+	if !connTx.InExplicit() {
 		return
 	}
 	// As on ROLLBACK, what the transaction changed outside its heap rows
 	// (TRUNCATE, created and dropped relations, ACLs) is put back first.
+	if sess := connTx.Session(); sess != nil {
+		connTx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
+	}
 	if sess := connTx.Session(); sess != nil && s.cfg.Catalog != nil {
 		ectx := executor.NewContext()
 		defer ectx.CloseSubPlans()
@@ -2138,6 +2148,7 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 		executor.ProcessRollbackUndos(ectx, sess)
 	}
 	_ = s.cfg.TxnMgr.Rollback(connTx.Tx())
+	connTx.XactCallbacks.Abort()
 	connTx.End()
 	if logger != nil {
 		logger.Info("rolled back open transaction on connection teardown")
@@ -2231,7 +2242,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// whether the failed block still needs a ROLLBACK, and a permanent 'I' made
 	// it skip that ROLLBACK and abort on the next BEGIN with 25P02
 	// (AI-20260810-011258-006). See connTxState.wireStatus.
-	w.TxStatusFn = connTx.wireStatus
+	s.installXactHooks(w, connTx)
 	// Honor client_min_messages for every NOTICE/WARNING this connection
 	// emits. The GUC is read through the session registry on each message
 	// rather than snapshotted, so a mid-session `SET client_min_messages`
@@ -2377,6 +2388,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				extended.syncRequired = true
 			}
 			if done {
+				copyIn.endQuery()
 				if copyIn.onDone != nil {
 					copyIn.onDone()
 				}
@@ -2435,13 +2447,8 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 					entry.clearQueryCancel()
 					queryCancel()
 					if errors.Is(err, errQueryErrorSent) {
-						// Error + ReadyForQuery already sent cleanly. The
-						// ERROR aborts an open transaction block, as any
-						// error does in PG (M0149-0069a1).
-						if connTx.InExplicit() {
-							connTx.Fail()
-							connTx.ReleasePinnedSnapshotOnFail(s.cfg.TxnMgr)
-						}
+						// Error + ReadyForQuery already sent cleanly, which
+						// aborted an open transaction block (M0149-0069a1).
 						break
 					}
 					if errors.Is(err, replication.ErrWalSndDone) {
@@ -2478,8 +2485,15 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			usage := startStatementUsage(sess)
 			nextCopyIn, err := s.handleQueryOrCopy(queryCtx, r, w, sess, f.Payload, connTx, prepStmts)
 			eofWatch.Stop()
-			entry.clearQueryCancel()
-			queryCancel()
+			endQuery := func() {
+				entry.clearQueryCancel()
+				queryCancel()
+			}
+			if nextCopyIn != nil {
+				nextCopyIn.endQuery = endQuery
+			} else {
+				endQuery()
+			}
 			if err != nil {
 				if errors.Is(err, executor.ErrSelfTerminate) {
 					// pg_terminate_backend(pg_backend_pid()): the query targeted
@@ -2589,15 +2603,20 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 			em, err := s.handleExecuteFrame(queryCtx, extended, f.Payload, w, sess, connTx)
 			eofWatch.Stop()
-			entry.clearQueryCancel()
-			queryCancel()
-			if err != nil {
-				return
+			endQuery := func() {
+				entry.clearQueryCancel()
+				queryCancel()
 			}
 			if extended.pendingCopyIn != nil {
 				// An Execute of COPY FROM STDIN: CopyData follows. M0095-0004c4.
 				copyIn = extended.pendingCopyIn
+				copyIn.endQuery = endQuery
 				extended.pendingCopyIn = nil
+			} else {
+				endQuery()
+			}
+			if err != nil {
+				return
 			}
 			if em != nil {
 				if err := s.writeExtendedMessageError(w, em); err != nil {

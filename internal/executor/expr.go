@@ -10613,7 +10613,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, error) {
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(err)
 		}
 	}
 	// Evaluate each element of the left-side row constructor.
@@ -10726,7 +10726,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 func evalRowFuncCallVsSubqueryExpr(op parser.OpCode, rowArgs []optimizer.Expr, sqOp *optimizer.SubqueryExpr, slot SlotView, ctx *Context) (Datum, error) {
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(err)
 		}
 	}
 	// Evaluate left-side elements.
@@ -11017,7 +11017,7 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 		// costs ~5 ns vs microseconds-to-seconds of SubPlan work.
 		if ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(err)
 			}
 		}
 		// Consult the subquery cache so correlated IN
@@ -11186,7 +11186,7 @@ func evalExistsExpr(x *optimizer.ExistsExpr, row Row, ctx *Context) (Datum, erro
 	// Check for query cancellation before each EXISTS/NOT EXISTS evaluation.
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(err)
 		}
 	}
 	if len(x.ParParam) > 0 {
@@ -11290,7 +11290,7 @@ func evalSubquery(x *optimizer.SubqueryExpr, row Row, ctx *Context) (Datum, erro
 	// Check for query cancellation before each scalar SubPlan evaluation.
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(err)
 		}
 	}
 	lowered := len(x.ParParam) > 0
@@ -11664,7 +11664,7 @@ func subqueryReadOne(op Operator, x *optimizer.SubqueryExpr) (Datum, error) {
 func evalArraySubquery(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context) (Datum, error) {
 	if ctx.Ctx != nil {
 		if err := ctx.Ctx.Err(); err != nil {
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(err)
 		}
 	}
 	// An uncorrelated ARRAY sublink is PG's initplan (subselect.c
@@ -19665,7 +19665,7 @@ func evalPgSleep(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, err
 		select {
 		case <-time.After(d):
 		case <-ctx.Ctx.Done():
-			return Datum{}, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+			return Datum{}, statementCanceled(ctx.Ctx.Err())
 		}
 	} else {
 		time.Sleep(d)

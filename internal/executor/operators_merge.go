@@ -964,7 +964,7 @@ func mergeApplyUpdate(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	}
 	s.Lock()
 	oldTup, oldGerr := storage.PageGetHeapTuple(s.Page(), slot)
-	if oldGerr == nil && isConcurrentlyUpdated(oldTup.Header, ctx.Tx.XID, &ctx.Snap, ctx.MultiXact) {
+	if oldGerr == nil && ctx.concurrentlyUpdated(oldTup.Header) {
 		xmax := concurrentModifierXID(oldTup.Header, ctx.MultiXact)
 		s.Unlock()
 		ctx.Pool.Unpin(s)
@@ -1143,7 +1143,7 @@ func mergeApplyDelete(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	}
 	s.Lock()
 	oldTup, oldGerr := storage.PageGetHeapTuple(s.Page(), slot)
-	if oldGerr == nil && isConcurrentlyUpdated(oldTup.Header, ctx.Tx.XID, &ctx.Snap, ctx.MultiXact) {
+	if oldGerr == nil && ctx.concurrentlyUpdated(oldTup.Header) {
 		xmax := concurrentModifierXID(oldTup.Header, ctx.MultiXact)
 		s.Unlock()
 		ctx.Pool.Unpin(s)

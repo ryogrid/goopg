@@ -19,11 +19,17 @@ func (x *XactCallbacks) Register(xact func(XactEvent) error, sub func(SubXactEve
 func (x *XactCallbacks) PreCommit() error
 func (x *XactCallbacks) PrePrepare() error
 func (x *XactCallbacks) Commit()
-func (x *XactCallbacks) Abort()              // idempotent within a transaction
+func (x *XactCallbacks) Prepare()
+func (x *XactCallbacks) Abort()              // Commit, Prepare, Abort: the first one counts
 func (x *XactCallbacks) PreCommitSub(level int) error
-func (x *XactCallbacks) AbortSub(level int)  // idempotent per level
+func (x *XactCallbacks) AbortCurrent(level int)  // an error at level: aborts that level only, once
+func (x *XactCallbacks) AbortSubs(from, to int)  // levels leaving the stack, skipping one already aborted
 func (x *XactCallbacks) Begin()              // re-arms the guards
+x.Warning(code, msg, detail, hint, context)  // WARNING sent at once; abort has no statement to queue it on
 ```
+
+The code is `internal/executor/xact_callbacks.go`; the postmaster raises the top-level events in `internal/postmaster/xact.go` and
+`txn_verb.go`.
 
 With nothing registered every call is a nil check, so sessions that never use
 a foreign table pay nothing measurable.
@@ -38,7 +44,7 @@ a foreign table pay nothing measurable.
   live level, innermost first, then ABORT. `ROLLBACK TO` fires ABORT_SUB down to and including the named level.
 - COMMIT of a block with open savepoints fires PRE_COMMIT_SUB for each level,
   innermost first, then PRE_COMMIT.
-- `COMMIT PREPARED` / `ROLLBACK PREPARED` fire nothing.
+- `COMMIT PREPARED` / `ROLLBACK PREPARED` fire nothing for the prepared transaction, only the events of the command's own.
 
 - **Open portals are dealt with before PRE_COMMIT** (`PreCommit_Portals`, `xact.c:2257-2280`): holdable cursors are
   materialised, others closed, repeating together with deferred triggers while either queues more work. On abort they are dropped without being read. Today
@@ -65,10 +71,19 @@ All rows of a4 §2.3, §2.4 and §2.6 are converted. Existing defects in the way
 
 **Mechanism for ordering on the wire.** `writeQueryError` writes ErrorResponse and ReadyForQuery together from about 95 call sites, and tags are
 written at many more. Rather than editing them, the per-connection frame writer gets (a) a *pending CommandComplete* slot that the commit
-step flushes or drops, and (b) a hook that runs before ReadyForQuery, in which abort cleanup and its warnings happen. Three COPY paths that ignore commit errors must report them.
+step flushes or drops, and (b) a hook that runs right after each ErrorResponse, in which abort cleanup and its warnings happen. That is
+where `PostgresMain` aborts (`EmitErrorReport`, then `AbortCurrentTransaction`), so warnings arrive between ErrorResponse and ReadyForQuery on the
+simple protocol, and before the skip to Sync on the extended one, which writes no ReadyForQuery with the error. Transactions the server opens
+itself (simple message, Execute, COPY) share one type, `ownXact` (`internal/postmaster/xact.go`), whose abort that hook runs. Three COPY paths that ignore commit errors must report them.
 
-A notice variant with CONTEXT is added, and the extended protocol gets inline
-notices, because `pgfdw_report_error(WARNING)` uses both.
+`Context.AddWarningFields(code, msg, detail, hint, where)` sends a warning with CONTEXT, and the extended protocol sends
+notices when they are raised, because `pgfdw_report_error(WARNING)` uses both. Outside a statement (abort callbacks)
+the same is `XactCallbacks.Warning`.
+
+**What still runs outside a transaction.** goopg plans a statement at Parse, to report its errors there, and at Describe,
+to learn its columns; PostgreSQL only analyses it at those points. No transaction is open then, so planning must not contact a
+remote server from there: it uses local estimates, and the plan of the Execute, inside the transaction, is the one that counts.
+A plan cached at Describe is reused by Execute, so a plan that needs a remote estimate must not be cached (`planCacheIsCacheable`).
 
 ## 2. Connection cache
 
@@ -92,8 +107,9 @@ key user-mapping OID, `conn`, `xactDepth`, `havePrepStmt`, `haveError`,
 
 Cleanup uses its own context with the 30 s limit: the statement's context is already cancelled at that point.
 Waiting for a remote result selects on the statement context, so `pg_cancel_backend`, client cancel, `statement_timeout`
-and backend termination interrupt it, with the message chosen by `lockWaitCancelError`.
-`statement_timeout` is not applied on the extended protocol today; that is fixed here since a hung remote would otherwise block forever.
+and backend termination interrupt it, with the error made by `statementCanceled`.
+`statement_timeout` and `lock_timeout` now apply on the extended protocol and to COPY as well, since a hung remote would otherwise block forever. They
+do not apply to the commit after the statement (`statementContext` in `internal/postmaster/xact.go`).
 
 The password rule protects against a non-superuser borrowing the server's own
 credentials (`.pgpass`, trust from localhost). It is security-relevant and gets

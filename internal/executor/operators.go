@@ -753,7 +753,7 @@ func (o *filterOp) nextPerRow() (TupleSlot, error) {
 		// cancel propagation. Check ctx every 4096 rejections.
 		if rejected&0xFFF == 0 && o.ctx != nil && o.ctx.Ctx != nil {
 			if err := o.ctx.Ctx.Err(); err != nil {
-				return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return nil, statementCanceled(err)
 			}
 		}
 		slot, err := o.child.Next()
@@ -833,7 +833,7 @@ func (o *filterOp) nextBatch() (TupleSlot, error) {
 		for len(o.batchRows) < filterBatchSize {
 			if o.batchRejected&0xFFF == 0 && o.ctx != nil && o.ctx.Ctx != nil {
 				if err := o.ctx.Ctx.Err(); err != nil {
-					return nil, &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+					return nil, statementCanceled(err)
 				}
 			}
 			slot, err := o.child.Next()
@@ -1265,7 +1265,7 @@ func (o *sortOp) Open(ctx *Context) error {
 		// every 4096 rows pulled.
 		if pulled&0xFFF == 0 && ctx != nil && ctx.Ctx != nil {
 			if err := ctx.Ctx.Err(); err != nil {
-				return &ExecError{Code: "57014", Message: "canceling statement due to user request"}
+				return statementCanceled(err)
 			}
 		}
 		slot, err := o.child.Next()
