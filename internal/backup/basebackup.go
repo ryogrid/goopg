@@ -54,6 +54,7 @@ package backup
 
 import (
 	"archive/tar"
+	"compress/gzip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -273,6 +274,21 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 				opts.MaxRate, "MAX_RATE", maxRateLower, maxRateUpper))
 	}
 
+	// The end of parse_basebackup_options (target, compression), then the
+	// target sink's own checks (bbsink_server_new) — all before the backup
+	// starts. M0095-0005h.
+	sendToClient, serverDir, compSpec, bbErr := resolveTargetAndCompression(opts)
+	if bbErr == nil && serverDir != "" {
+		bbErr = newServerSink(ctx, serverDir)
+	}
+	if bbErr != nil {
+		var extra []libpq.ErrorField
+		if bbErr.detail != "" {
+			extra = append(extra, libpq.ErrorField{Code: 'D', Value: bbErr.detail})
+		}
+		return s.writeQueryError(w, bbErr.code, bbErr.msg, extra...)
+	}
+
 	// pgstat_progress_start_command(PROGRESS_COMMAND_BASEBACKUP): the row
 	// lives until the command ends, however it ends.
 	progress := activity.StartBaseBackupProgress(pid)
@@ -400,11 +416,9 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 	if err := w.WriteCopyOutResponse(0, nil); err != nil {
 		return err
 	}
-	if err := newArchiveFrame(w, baseBackupArchive, ""); err != nil {
-		return err
-	}
 
-	// --- stream tar bytes through CopyData 'd' frames ---
+	// --- stream tar bytes through CopyData 'd' frames (TARGET 'client'),
+	// into files (TARGET 'server') or nowhere (TARGET 'blackhole') ---
 	segSize := s.cfg.WALSegmentSize
 	if segSize <= 0 {
 		segSize = xlog.WALSegmentSize()
@@ -417,6 +431,13 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 		progress:         progress,
 		maxRateBytes:     opts.MaxRate * 1024,
 		start:            time.Now(),
+		sendToClient:     sendToClient,
+		serverDir:        serverDir,
+		compression:      compSpec,
+	}
+	defer streamer.abort()
+	if err := streamer.beginArchive(baseBackupArchive, ""); err != nil {
+		return s.writeStreamingError(w, errcodes.InternalError, fmt.Sprintf("BASE_BACKUP: %v", err))
 	}
 	progress.SetTablespacesTotal(int64(len(tblspcs) + 1))
 	progress.SetPhase(activity.BaseBackupPhaseStreamBackup)
@@ -480,6 +501,9 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 		return s.writeStreamingError(w, errcodes.InternalError,
 			fmt.Sprintf("BASE_BACKUP: tar: %v", err))
 	}
+	if err := streamer.endArchive(); err != nil {
+		return s.writeStreamingError(w, errcodes.InternalError, fmt.Sprintf("BASE_BACKUP: %v", err))
+	}
 	progress.TablespaceDone()
 
 	// --- per-tablespace archives: one <oid>.tar per in-place tablespace,
@@ -488,8 +512,8 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 	// by the tablespace's version-dir tar bytes. Manifest entries accumulate
 	// into the same list so the backup manifest covers tablespace files.
 	for _, ts := range tblspcs {
-		if err := newArchiveFrame(w, strconv.FormatUint(uint64(ts.oid), 10)+".tar", ts.path); err != nil {
-			return err
+		if err := streamer.beginArchive(strconv.FormatUint(uint64(ts.oid), 10)+".tar", ts.path); err != nil {
+			return s.writeStreamingError(w, errcodes.InternalError, fmt.Sprintf("BASE_BACKUP: %v", err))
 		}
 		tsEntries, err := emitTablespaceTar(ctx, streamer, ts, mck)
 		if err != nil {
@@ -500,6 +524,9 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 				fmt.Sprintf("BASE_BACKUP: tablespace %d: %v", ts.oid, err))
 		}
 		entries = append(entries, tsEntries...)
+		if err := streamer.endArchive(); err != nil {
+			return s.writeStreamingError(w, errcodes.InternalError, fmt.Sprintf("BASE_BACKUP: %v", err))
+		}
 		progress.TablespaceDone()
 	}
 	// do_pg_backup_stop: PROGRESS_BASEBACKUP_PHASE_WAIT_WAL_ARCHIVE, then
@@ -534,7 +561,21 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 			stopLSN0--
 		}
 		manifestBytes := buildBackupManifest(entries, sysID, startTLI, baseLSN0, stopLSN0, opts.Manifest == "force-encode")
-		if err := streamBackupManifest(w, manifestBytes); err != nil {
+		if serverDir != "" {
+			// The copystream sink still announces the manifest; the server
+			// sink writes it (send_to_client is false, so no payload).
+			if err := w.WriteCopyData([]byte{'m'}); err != nil {
+				return err
+			}
+			if err := writeServerManifest(serverDir, manifestBytes); err != nil {
+				return s.writeStreamingError(w, errcodes.InternalError,
+					fmt.Sprintf("BASE_BACKUP: manifest: %v", err))
+			}
+		} else if !sendToClient {
+			if err := w.WriteCopyData([]byte{'m'}); err != nil {
+				return err
+			}
+		} else if err := streamBackupManifest(w, manifestBytes); err != nil {
 			return s.writeStreamingError(w, errcodes.InternalError,
 				fmt.Sprintf("BASE_BACKUP: manifest: %v", err))
 		}
@@ -657,6 +698,114 @@ type baseBackupStreamer struct {
 	// backup — even though WriteCopyData writes the bytes out synchronously
 	// and keeps nothing.
 	chunkBuf []byte
+
+	// sendToClient is bbsink_copystream's send_to_client: archive and
+	// manifest bytes go out as CopyData 'd' only for TARGET 'client'.
+	sendToClient bool
+	// serverDir is TARGET 'server''s directory ("" otherwise); file is the
+	// archive being written there (bbsink_server).
+	serverDir string
+	file      *os.File
+	// compression is the server-side compression (bbsink_gzip); gz the
+	// current archive's compressor.
+	compression compressionSpec
+	gz          *gzip.Writer
+	// rawDone counts the bytes below compression — what MAX_RATE throttles
+	// (bbsink_throttle sits under the compression sink).
+	rawDone uint64
+}
+
+// beginArchive is bbsink_begin_archive down the chain: gzip names the
+// archive "<name>.gz", the copystream sink announces it with a CopyData 'n'
+// frame (always, whatever the target), and the server sink creates
+// "<dir>/<name>" with O_EXCL.
+func (s *baseBackupStreamer) beginArchive(name, path string) error {
+	if s.compression.gzip() {
+		name += ".gz"
+	}
+	if s.serverDir != "" {
+		filename := filepath.Join(s.serverDir, name)
+		f, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("could not create file \"%s\": %w", filename, err)
+		}
+		s.file = f
+	}
+	if s.compression.gzip() {
+		gz, err := gzip.NewWriterLevel(rawArchiveWriter{s}, s.compression.level)
+		if err != nil {
+			return err
+		}
+		s.gz = gz
+	}
+	return newArchiveFrame(s.w, name, path)
+}
+
+// endArchive is bbsink_end_archive: gzip flushes its trailer, the server
+// sink fsyncs and closes the file, and the copystream sink sends a progress
+// report.
+func (s *baseBackupStreamer) endArchive() error {
+	if s.gz != nil {
+		err := s.gz.Close()
+		s.gz = nil
+		if err != nil {
+			return err
+		}
+	}
+	if s.file != nil {
+		f := s.file
+		s.file = nil
+		if err := f.Sync(); err != nil {
+			f.Close()
+			return fmt.Errorf("could not fsync file \"%s\": %w", f.Name(), err)
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+	}
+	return writeProgressFrame(s.w, s.bytesDone)
+}
+
+// abort closes an archive file left open by an error.
+func (s *baseBackupStreamer) abort() {
+	if s.file != nil {
+		s.file.Close()
+		s.file = nil
+	}
+}
+
+// writeRaw is the stage below compression: the throttle, the server sink's
+// file and the copystream sink's 'd' frames.
+func (s *baseBackupStreamer) writeRaw(p []byte) error {
+	if s.file != nil {
+		if _, err := s.file.Write(p); err != nil {
+			return fmt.Errorf("could not write file \"%s\": %w", s.file.Name(), err)
+		}
+	}
+	for len(p) > 0 {
+		n := len(p)
+		if n > baseBackupChunkBytes {
+			n = baseBackupChunkBytes
+		}
+		if s.sendToClient {
+			// Build the CopyData payload: 'd' type byte + chunk.
+			if cap(s.chunkBuf) < 1+n {
+				s.chunkBuf = make([]byte, 1+n)
+			}
+			buf := s.chunkBuf[:1+n]
+			buf[0] = 'd'
+			copy(buf[1:], p[:n])
+			if err := s.w.WriteCopyData(buf); err != nil {
+				return err
+			}
+		}
+		s.rawDone += uint64(n)
+		p = p[n:]
+		if err := s.throttle(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *baseBackupStreamer) Write(p []byte) (int, error) {
@@ -669,23 +818,19 @@ func (s *baseBackupStreamer) Write(p []byte) (int, error) {
 		if n > baseBackupChunkBytes {
 			n = baseBackupChunkBytes
 		}
-		// Build the CopyData payload: 'd' type byte + chunk.
-		if cap(s.chunkBuf) < 1+n {
-			s.chunkBuf = make([]byte, 1+n)
+		var err error
+		if s.gz != nil {
+			_, err = s.gz.Write(p[:n])
+		} else {
+			err = s.writeRaw(p[:n])
 		}
-		buf := s.chunkBuf[:1+n]
-		buf[0] = 'd'
-		copy(buf[1:], p[:n])
-		if err := s.w.WriteCopyData(buf); err != nil {
+		if err != nil {
 			return written, err
 		}
 		s.bytesDone += uint64(n)
 		written += n
 		p = p[n:]
 		s.progress.AddStreamed(int64(n))
-		if err := s.throttle(); err != nil {
-			return written, err
-		}
 		if s.bytesDone >= s.nextProgressMark {
 			if err := writeProgressFrame(s.w, s.bytesDone); err != nil {
 				return written, err
@@ -707,7 +852,7 @@ func (s *baseBackupStreamer) throttle() error {
 	if s.maxRateBytes <= 0 {
 		return nil
 	}
-	due := s.start.Add(time.Duration(float64(s.bytesDone) / float64(s.maxRateBytes) * float64(time.Second)))
+	due := s.start.Add(time.Duration(float64(s.rawDone) / float64(s.maxRateBytes) * float64(time.Second)))
 	wait := time.Until(due)
 	if wait <= 0 {
 		return nil
@@ -1491,6 +1636,12 @@ type baseBackupOptions struct {
 	// is reported with PG's range error.
 	MaxRate    int64
 	MaxRateSet bool
+	// TargetDetail is TARGET_DETAIL (nil when absent); Compression is the
+	// COMPRESSION algorithm ("" when absent) and CompressionDetail its
+	// COMPRESSION_DETAIL (nil when absent). M0095-0005h.
+	TargetDetail      *string
+	Compression       string
+	CompressionDetail *string
 	// TablespaceMap is TABLESPACE_MAP (opt->sendtblspcmapfile): include a
 	// tablespace_map file and omit the pg_tblspc links. M0095-0005c.
 	TablespaceMap bool
@@ -1559,9 +1710,21 @@ func parseBaseBackupOptionList(body string) (baseBackupOptions, error) {
 			opts.MaxRate, opts.MaxRateSet = n, true
 		case "TABLESPACE_MAP":
 			opts.TablespaceMap = parseOptionBool(val, true)
+		case "TARGET_DETAIL":
+			d := trimSingleQuotes(val)
+			opts.TargetDetail = &d
+		case "COMPRESSION":
+			name := trimSingleQuotes(val)
+			alg, ok := parseCompressAlgorithm(name)
+			if !ok {
+				return opts, fmt.Errorf("unrecognized compression algorithm: \"%s\"", name)
+			}
+			opts.Compression = alg
+		case "COMPRESSION_DETAIL":
+			d := trimSingleQuotes(val)
+			opts.CompressionDetail = &d
 		case "CHECKPOINT", "VERIFY_CHECKSUMS",
-			"NOVERIFY_CHECKSUMS", "COMPRESSION",
-			"COMPRESSION_DETAIL", "INCREMENTAL":
+			"NOVERIFY_CHECKSUMS", "INCREMENTAL":
 			// Accept but ignore — they don't affect what the v0
 			// emitter produces and rejecting them would break
 			// vanilla pg_basebackup invocations.

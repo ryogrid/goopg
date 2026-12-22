@@ -3088,11 +3088,13 @@ assert s.count(old)==1
   - Proof: prove of the upstream \.pl against goopg passes \(9\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
   - Done: TestPort\_PgVerifybackup007Wal \(internal/testport/pg\_verifybackup\_007\_wal\_test\.go\): missing and relocated pg\_wal, corrupt WAL segment, then a self\-promotion to timeline 2 and a verified backup there; inventory row VB\-007 is port / yes\.
-- [ ] **M0095-0005h — pg\_verifybackup/t/008\_untar\.pl: pg\_basebackup \-\-target server: fails "unexpected payload data"** \(filed 2026\-12\-21 by M0095\-0005\)
+- [x] **M0095-0005h — pg\_verifybackup/t/008\_untar\.pl: pg\_basebackup \-\-target server: fails "unexpected payload data"** \(filed 2026\-12\-21 by M0095\-0005\)
   Kind: impl
   Parent: M0095-0005
   - Proof: test 1 `pg_basebackup --no-sync --checkpoint fast --target server:<dir> --wal-method fetch` fails client\-side with "unexpected payload data" and the \.pl dies \(prove 1/1 reached, 0 pass, 2026\-12\-21\)\.
   - Scope: BASE\_BACKUP \( TARGET 'server', TARGET\_DETAIL … \) \(basebackup\_server\.c bbsink\_server\): the server writes the archives to the directory and sends no CopyData payload, only the progress / result messages\. Then the compression variants \(gzip on the server\)\.
+  - Done 2026\-12\-23: BASE\_BACKUP ports PG's bbsink chain \(internal/backup/basebackup\.go baseBackupStreamer, basebackup\_target\.go\): TARGET 'server' \(bbsink\_server: `<dir>/<archive>` O\_EXCL \+ fsync, backup\_manifest via \.tmp \+ rename; pg\_write\_server\_files, absolute path, absent\-or\-empty directory\), TARGET 'blackhole', copystream sends `n` / `m` / `p` but `d` only for TARGET client; COMPRESSION 'gzip' \(`\.gz` names, gzip stream, manifest uncompressed\) with a parse\_compress\_specification / validate port; lz4 / zstd refused as on the oracle build\. Every probed error matches PG 18\.3\. Port TestPort\_PgVerifybackup008Untar; inventory VB\-008 port / yes; design doc 0095\-0005h\-basebackup\-server\-target\-gzip\.md\.
+  Movement: yes — tap pg\_verifybackup 008 0/1 → port 18/18; TestPort\_PgVerifybackup008Untar
 - [x] **M0095-0005i — faithful port of pg\_verifybackup/t/009\_extract\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
   Movement: yes — tap pg\_verifybackup 009 not\-tried → port 10/10 \(6 skipped as on the oracle build\); TestPort\_PgVerifybackup009Extract
   Kind: impl
@@ -21461,6 +21463,12 @@ completion path.
   Origin: M0095\-0005c
   - Proof: with PROGRESS, PG's tablespace list row carries each tablespace's size \(perform\_base\_backup: sendTablespace / sendDir with sizeonly\); goopg writes NULL\. sendDir ships a symlinked pg\_wal as a directory \(convert\_link\_to\_directory\) and warns on other special files; goopg's walker queues any non\-pg\_tblspc symlink as a regular file\.
   - Scope: internal/backup/basebackup\.go writeTablespaceList \(size under PROGRESS\) and emitBaseBackupTar's walker \(pg\_wal symlink → directory entry, other symlinks skipped with a WARNING\)\.
+- [ ] **M0150-0118 — BASE\_BACKUP server\-side lz4 / zstd compression is refused** \(filed 2026\-12\-23 by M0095\-0005h; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0005h
+  - Proof: `pg_basebackup \-\-compress server\-lz4` / `server\-zstd` fail "invalid compression specification: this build does not support compression with LZ4 / ZSTD", as on the PG 18\.3 oracle build \(no lz4 / zstd\); a PG built with them writes `\.tar\.lz4` / `\.tar\.zst` archives \(basebackup\_lz4\.c, basebackup\_zstd\.c\), and 008 / 009 / 010 then run their lz4 / zstd cases\.
+  - Scope: internal/backup/basebackup\_target\.go parseCompressSpecification \(level ranges, zstd workers / long\) and a compressor stage in baseBackupStreamer\.beginArchive; needs an lz4 / zstd codec and an oracle build with them to compare against\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

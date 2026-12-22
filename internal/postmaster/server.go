@@ -2457,6 +2457,17 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 				// CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use') imports its
 				// snapshot into. M0149-0069a1.
 				replCtx := replication.WithTxnSession(queryCtx, replTxnSession{connTx: connTx, mgr: s.cfg.TxnMgr})
+				// has_privs_of_role(GetUserId(), …) for BASE_BACKUP TARGET
+				// 'server' (bbsink_server_new: pg_write_server_files).
+				// M0095-0005h.
+				replCtx = backup.WithHasPrivsOfRole(replCtx, func(roleOID uint32) bool {
+					im, ok := s.cfg.Catalog.(*catalog.InMemory)
+					if !ok {
+						return false
+					}
+					uid, ok := im.RoleOID(connTx.SessionUser)
+					return ok && im.HasPrivsOfRole(uid, roleOID)
+				})
 				handled, err := s.replHandler.HandleCommand(ctx, replCtx, r, w, f.Payload, appName, dbName, replDatabase, procNum, int32(pid))
 				if reg := s.cfg.Activity; reg != nil && (handled || err != nil) {
 					reg.UpdateState(procNum, "idle", "")
