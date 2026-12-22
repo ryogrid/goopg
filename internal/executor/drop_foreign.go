@@ -3,6 +3,7 @@ package executor
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -410,9 +411,9 @@ func dropFunctionTarget(rs *catalog.Routines, s *parser.DropFunctionStmt, dbOid 
 	return nil
 }
 
-// revokeAllForeign is RemoveRoleFromObjectACL for every wrapper and server of
-// the database: REVOKE ALL ... FROM roles CASCADE.
-func (d *foreignDDL) revokeAllForeign(o *ddlOp, roles []uint32) error {
+// revokeAll is RemoveRoleFromObjectACL for the wrappers, servers, functions,
+// schemas and relations of the database: REVOKE ALL ... FROM roles CASCADE.
+func (d *foreignDDL) revokeAll(o *ddlOp, roles []uint32) error {
 	var targets []aclTarget
 	for _, f := range d.im.ListForeignDataWrappers(d.dbOid) {
 		targets = append(targets, fdwACLTarget(f))
@@ -425,7 +426,30 @@ func (d *foreignDDL) revokeAllForeign(o *ddlOp, roles []uint32) error {
 			targets = append(targets, builtinACLTarget(p.ObjOID))
 		}
 	}
+	names := make([]string, len(roles))
+	for i, r := range roles {
+		names[i] = d.im.RoleNameForOID(r)
+	}
+	for _, r := range routineRegistry(o.ctx).List() {
+		if r.DBOid == d.dbOid {
+			targets = append(targets, aclRoutineTarget(r))
+		}
+	}
+	schemas := d.im.UserSchemasInDB(d.dbOid)
+	maps.Copy(schemas, d.im.BootstrapSchemas())
+	for name, oid := range schemas {
+		targets = append(targets, aclTarget{obj: ACLObject{Kind: ACLSchema, OID: oid, Name: name}, kind: catalog.ACLKindSchema,
+			name: name, owner: d.im.SchemaOwnerOID(name, d.dbOid), allowed: "UC"})
+	}
+	for _, t := range d.im.UserRelations(d.dbOid) {
+		targets = append(targets, aclRelationTarget(d.im, t))
+	}
 	for _, t := range targets {
+		if t.table != nil {
+			if err := o.revokeFromColumns(d.im, t.table, names, aclColumnBits); err != nil {
+				return err
+			}
+		}
 		if t.aclText(d.im) == "" {
 			continue
 		}
@@ -439,6 +463,11 @@ func (d *foreignDDL) revokeAllForeign(o *ddlOp, roles []uint32) error {
 		}
 		spec := aclGrantSpec{revoke: true, cascade: true, allPrivs: true, privs: all, grantees: roles,
 			objName: t.name, class: aclClassName(t.kind)}
+		if t.obj.Kind == ACLRelation {
+			if err := o.lockPgClassRowForACL(d.im, t.obj.OID); err != nil {
+				return err
+			}
+		}
 		if err := o.changeACL(d.im, t, all, spec); err != nil {
 			return err
 		}

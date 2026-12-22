@@ -40,7 +40,7 @@ func (c *CopyFromExecutor) storeForeignRow(row Row) error {
 	for _, i := range c.foreign.columns {
 		d, err := c.foreign.input.Datum(i, row[i])
 		if err != nil {
-			return c.copyError(err)
+			return err
 		}
 		row[i] = d
 	}
@@ -55,7 +55,7 @@ func (c *CopyFromExecutor) storeForeignRow(row Row) error {
 	}
 	stored, err := c.foreign.state.Insert([]Row{row})
 	if err != nil {
-		return c.copyError(err)
+		return err
 	}
 	for _, r := range stored {
 		c.rowsIn++
@@ -78,11 +78,11 @@ func (c *CopyFromExecutor) flushForeign() error {
 	return nil
 }
 
-// copyError adds the context of CopyFromErrorCallback.
+// copyError adds the context of CopyFromErrorCallback to an error of a batch.
 func (c *CopyFromExecutor) copyError(err error) error {
 	var ee *ExecError
 	if errors.As(err, &ee) {
-		return WithErrorContext(err, c.copyContext())
+		return WithErrorContext(err, "COPY "+c.plan.Table.Name)
 	}
 	return err
 }

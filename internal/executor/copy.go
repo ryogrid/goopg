@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -293,6 +294,8 @@ type CopyFromExecutor struct {
 	stmtBegun       bool
 	stmtEnded       bool
 	afterRows       []Row
+	parts           *partitionTriggers
+	afterLeaf       []afterTriggerEvent // the same for triggers of partitions
 	// lineNo is the 1-based physical line counter PG's CONTEXT message
 	// reports ("COPY tbl, line N", copyfromparse.c CopyFromErrorCallback).
 	// Incremented once per PushLine call, matching cur_lineno's per-line
@@ -353,6 +356,9 @@ type CopyFromExecutor struct {
 	// the size CopyMultiInsertInfoStore counts (cstate->line_buf.len); 0 for
 	// binary input.
 	lineLen int
+	line    []byte // the current record of a text format, for error messages
+
+	batchLines []int64 // the line of each row of batch
 	bulk    *bulkInsertState
 
 	foreign *foreignCopy // the target is a foreign table
@@ -555,6 +561,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		cols:             cols,
 		defaults:         defaults,
 		hasRowBefore:     hasRowBefore,
+		parts:            newPartitionTriggers(ctx, plan.Table),
 		hasRowAfter:      hasRowAfter,
 		hasStmtTriggers:  hasStmtTriggers,
 		format:           format,
@@ -592,7 +599,8 @@ func (c *CopyFromExecutor) PushLine(line []byte) error {
 	if c.format.csv {
 		return c.pushCsvLine(line)
 	}
-	c.lineLen = len(trimCopyLineCR(line))
+	c.line = trimCopyLineCR(line)
+	c.lineLen = len(c.line)
 	delim := c.format.delim
 	if delim == 0 {
 		delim = '\t'
@@ -606,12 +614,12 @@ func (c *CopyFromExecutor) PushLine(line []byte) error {
 		src, err = DecodeCopyTextRowDelim(line, c.listedColumns(), delim, c.format.nullStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
 	}
 	if errors.Is(err, errCopyExtraData) {
-		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: err.Error(), Context: c.copyContext()}
+		return c.atRow(&ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: err.Error()})
 	}
 	if err != nil {
 		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("COPY: %v", err), Context: c.copyContext()}
 	}
-	return c.insertSourceRow(src, defMask)
+	return c.atRow(c.insertSourceRow(src, defMask))
 }
 
 // copyContext renders PG's CONTEXT line for a COPY FROM error —
@@ -624,6 +632,32 @@ func (c *CopyFromExecutor) copyContext() string {
 		name = c.plan.Table.Name
 	}
 	return fmt.Sprintf("COPY %s, line %d", name, c.lineNo)
+}
+
+// atRow adds the context of CopyFromErrorCallback to an error about the
+// current row, unless the error has the one of a batch.
+func (c *CopyFromExecutor) atRow(err error) error {
+	var ee *ExecError
+	if err == nil || !errors.As(err, &ee) {
+		return err
+	}
+	if strings.HasPrefix(ee.Context[strings.LastIndexByte(ee.Context, '\n')+1:], "COPY "+c.plan.Table.Name) {
+		return err
+	}
+	at := c.copyContext()
+	if c.line != nil {
+		const maxDisplay = 100 // MAX_COPY_DATA_DISPLAY
+		line, more := c.line, ""
+		if len(line) > maxDisplay {
+			n := maxDisplay
+			for n > 0 && !utf8.RuneStart(line[n]) {
+				n--
+			}
+			line, more = line[:n], "..."
+		}
+		at += ": \"" + string(line) + more + "\""
+	}
+	return WithErrorContext(err, at)
 }
 
 // pushCsvLine feeds one physical line into the CSV reader, re-joining a
@@ -649,8 +683,9 @@ func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
 	if err != nil {
 		return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: fmt.Sprintf("%v", err)}
 	}
-	c.lineLen = len(trimCopyLineCR(line))
-	return c.insertSourceRow(src, defMask)
+	c.line = trimCopyLineCR(line)
+	c.lineLen = len(c.line)
+	return c.atRow(c.insertSourceRow(src, defMask))
 }
 
 // Finish reports an end-of-stream condition the per-line path cannot see.
@@ -707,6 +742,13 @@ func (c *CopyFromExecutor) endStatement() error {
 	c.afterRows = nil
 	for _, row := range rows {
 		if _, _, err := fireTriggers(c.ctx, c.plan.Table, "after", "insert", nil, row); err != nil {
+			return err
+		}
+	}
+	leafRows := c.afterLeaf
+	c.afterLeaf = nil
+	for _, ev := range leafRows {
+		if _, _, err := fireTriggers(c.ctx, ev.tbl, "after", "insert", nil, ev.newRow); err != nil {
 			return err
 		}
 	}
@@ -859,6 +901,18 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 			}
 		}
 	}
+	if c.parts != nil {
+		newRow, ok, err := c.parts.beforeRow(row, func() error {
+			if c.route == nil {
+				return nil
+			}
+			return c.route.queued(c.route.flush)
+		})
+		if err != nil || !ok {
+			return err
+		}
+		row = newRow
+	}
 	// Stored generated columns are computed after the BEFORE ROW triggers
 	// and before the constraints check them, the INSERT path's order
 	// (ExecComputeStoredGenerated in CopyFrom). COPY never computed them, so
@@ -903,6 +957,7 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	if c.multiInsert {
 		// CopyMultiInsertInfoStore + CopyMultiInsertInfoIsFull.
 		c.batch = append(c.batch, row)
+		c.batchLines = append(c.batchLines, c.lineNo)
 		c.batchBytes += c.lineLen
 		c.rowsIn++ // accepted; written by the flush
 		if len(c.batch) >= copyMaxBufferedTuples || c.batchBytes >= copyMaxBufferedBytes {
@@ -1006,6 +1061,9 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err := maintainUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, ptr); err != nil {
 		return err
 	}
+	if c.parts != nil && tableHasTrigger(leaf, "after", "insert", true) {
+		c.afterLeaf = append(c.afterLeaf, afterTriggerEvent{tbl: leaf, newRow: leafRow})
+	}
 	recordRelInsert(c.ctx, tableOIDFromCatalog(leaf), 1)
 	c.rowsIn++
 	return nil
@@ -1032,8 +1090,15 @@ func (c *CopyFromExecutor) flushBatch() error {
 	if c.foreign != nil {
 		return c.flushForeign()
 	}
-	batch := c.batch
-	c.batch, c.batchBytes = nil, 0
+	batch, lines := c.batch, c.batchLines
+	c.batch, c.batchLines, c.batchBytes = nil, nil, 0
+	at := func(i int, err error) error {
+		var ee *ExecError
+		if !errors.As(err, &ee) {
+			return err
+		}
+		return WithErrorContext(err, fmt.Sprintf("COPY %s, line %d", c.plan.Table.Name, lines[i]))
+	}
 	rel, bs := c.bulkState()
 	prepared := make([]preparedHeapTuple, len(batch))
 	lens := make([]int, len(batch))
@@ -1079,10 +1144,10 @@ func (c *CopyFromExecutor) flushBatch() error {
 		// one batch is caught too). The heap tuples already placed die with
 		// the aborted transaction. M0149-0071a.
 		if err := checkUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, c.plan.Pos()); err != nil {
-			return err
+			return at(i, err)
 		}
 		if err := maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptrs[i]); err != nil {
-			return err
+			return at(i, err)
 		}
 	}
 	return nil
@@ -1125,10 +1190,11 @@ func (c *CopyFromExecutor) PushBinaryData(chunk []byte) (done bool, err error) {
 
 	c.lineLen = 0
 	for _, src := range rows {
+		c.lineNo++
 		// Same per-row work as the text/CSV path: PG's CopyFrom() applies
 		// defaults and ExecConstraints for every format, so a binary stream
 		// must not be a way around NOT NULL / CHECK / DEFAULT (EC-4).
-		if storeErr := c.storeCopyRow(c.scatterSourceRow(src)); storeErr != nil {
+		if storeErr := c.atRow(c.storeCopyRow(c.scatterSourceRow(src))); storeErr != nil {
 			return false, storeErr
 		}
 	}

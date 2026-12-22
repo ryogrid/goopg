@@ -450,6 +450,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		}
 		return s.cancelReg.terminateByPID(uint32(pid))
 	}
+	ectx.BackendRunning = s.cancelReg.running
 	// pg_notify(channel, payload) buffers into the connection's transaction so it
 	// publishes to LISTENers at commit, exactly like the NOTIFY statement.
 	// M0118-0009 (async-notify).
@@ -823,7 +824,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if fs, ok := stmt.(*parser.FetchStmt); ok {
 			if connTx != nil {
 				if cur, found := connTx.cursorLookup(fs.CursorName); found {
-					if err := s.executeFetch(ctx, w, ectx, cur, fs.Count, fs.Forward, isMove); err != nil {
+					var stop context.CancelFunc
+					ectx.Ctx, _, stop = statementContext(ctx, sess)
+					err := s.executeFetch(ctx, w, ectx, cur, fs.Count, fs.Forward, isMove)
+					stop()
+					ectx.Ctx = ctx
+					if err != nil {
 						return err
 					}
 					continue
@@ -4296,6 +4302,9 @@ func fetchCursorRows(ctx context.Context, ectx *executor.Context, cur *cursorEnt
 		want := -1
 		if count >= 0 {
 			want = cur.Pos + int(count)
+		}
+		if ectx.Ctx != nil {
+			ctx = ectx.Ctx // with the timeouts of the statement
 		}
 		if err := fillCursor(ctx, ectx, cur, want); err != nil {
 			return nil, err

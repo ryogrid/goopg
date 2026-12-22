@@ -1371,10 +1371,11 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
-	if st := mustPlanState(cat); st.passLock != 0 || len(s.Locking) > 0 || st.lock.inherited != 0 || st.lock.clauses != nil {
+	if st := mustPlanState(cat); st.passLock.strength != 0 || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil {
 		saved := st.lock
-		st.lock, st.passLock = lockScope{inherited: st.passLock, clauses: s.Locking}, 0
+		st.lock, st.passLock = lockScope{inherited: st.passLock, clauses: s.Locking}, inheritedLock{}
 		defer func() { st.lock = saved }()
+		s = withInheritedLock(s, st.lock.inherited, cat)
 	}
 	// M0103-0008: indirection-star rewrite runs at Plan() entry
 	// before the analyzer; nested-SELECT planning paths (subqueries,
@@ -2364,7 +2365,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// that is a scalar subquery containing a single aggregate referencing outer
 	// scope, promote the whole query to an aggregate query. PostgreSQL does this
 	// to produce one result row for `SELECT (SELECT max(...)) FROM t`.
-	if len(s.GroupBy) == 0 && s.Having == nil && len(s.OrderBy) == 0 && !s.Distinct && s.Limit == nil && s.Offset == nil {
+	if len(s.GroupBy) == 0 && s.Having == nil && ordersByPosition(s.OrderBy) && len(s.DistinctOn) == 0 && s.Limit == nil && s.Offset == nil {
 		if promoted, ok, _ := tryPromoteAggSublink(s, node, ctx, cat); ok {
 			return promoted, nil
 		}
@@ -3276,6 +3277,73 @@ func liftLimitAboveLockRows(out Node, locks []LockedRel, pos int, numCtid int) N
 	return lim
 }
 
+// withInheritedLock adds the locking clause of a query level further out to a
+// subquery or view that it covers (transformLockingClause, markQueryForLocking).
+// It names the local tables of s, since a ForeignScan reads the lock scope. The
+// rows of a statement that groups or combines rows are not locked, where
+// PostgreSQL reports an error for a subquery.
+func withInheritedLock(s *parser.SelectStmt, lock inheritedLock, cat catalog.Catalog) *parser.SelectStmt {
+	if lock.strength == 0 || lock.marked || s.SetOp != nil || s.SetOpOperand != nil || s.Distinct || len(s.DistinctOn) > 0 ||
+		len(s.GroupBy) > 0 || s.GroupingSets != nil || s.Having != nil || needsWindowStage(s) {
+		return s
+	}
+	for _, t := range s.Targets {
+		if exprHasAggregate(t.Expr) {
+			return s
+		}
+	}
+	var names []string
+	add := func(rv parser.RangeVar) {
+		if hasLocalTable(rv, cat) {
+			name := rv.Alias
+			if name == "" {
+				name = rv.Name
+			}
+			names = append(names, name)
+		}
+	}
+	for _, fe := range s.FromExprs {
+		add(fe.Base)
+		for _, j := range fe.Joins {
+			add(j.Right)
+		}
+	}
+	names = slices.DeleteFunc(names, func(n string) bool { return n == "" })
+	if len(names) == 0 {
+		return s
+	}
+	out := *s
+	out.Locking = append(slices.Clone(s.Locking), &parser.LockingClause{Strength: lock.parsed, Targets: names, WaitPolicy: lock.wait})
+	return &out
+}
+
+// hasLocalTable reports a table of rv, or inside it, whose rows are here.
+func hasLocalTable(rv parser.RangeVar, cat catalog.Catalog) bool {
+	if rv.TableFunc != nil {
+		return false
+	}
+	if rv.Subquery != nil {
+		for _, fe := range rv.Subquery.FromExprs {
+			if hasLocalTable(fe.Base, cat) {
+				return true
+			}
+			for _, j := range fe.Joins {
+				if hasLocalTable(j.Right, cat) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if rv.Schema == "" {
+		if _, cte := plannedCTEsOf(cat)[strings.ToLower(rv.Name)]; cte {
+			return false
+		}
+	}
+	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
+	return ok && tbl.OID != 0 && tbl.ForeignServerName == ""
+}
+
 func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, error) {
 	if ctx == nil {
 		return nil, &PlanError{Pos: s.Pos(), Code: "0A000", Message: "FOR UPDATE/SHARE requires a FROM clause"}
@@ -3290,6 +3358,10 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 	emit := func(b rangeBinding, strength LockStrength, policy LockWaitPolicy) {
 		if b.table.ForeignServerName != "" {
 			// Its wrapper locks the rows (ForeignScan.RowMark).
+			return
+		}
+		if b.table.OID == 0 || b.table.View != nil && !b.table.IsMatView {
+			// The relations inside are locked there; see withInheritedLock.
 			return
 		}
 		key := fmt.Sprintf("%d@%d", b.table.OID, b.offset)
@@ -6638,7 +6710,9 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 		subqueryChainIsSimpleUnionAll(rv.Subquery)
 	// M0146-0093: the member wrappers' mark, on both arms below.
 	ps.appendrelLabel = appendrelSubquery
-	mustPlanState(cat).passLock = mustPlanState(cat).lock.on(rv.Alias)
+	st := mustPlanState(cat)
+	st.passLock = st.lock.passTo(rv.Alias)
+	st.passLock.marked = rv.GroupedJoinUnaliased
 	if lateralCtx != nil {
 		latCtxWithCat := *lateralCtx
 		latCtxWithCat.cat = cat
@@ -9497,6 +9571,55 @@ func hasColumnRefOrSubquery(e parser.Expr) bool {
 	return false
 }
 
+// readsOwnTables reports that a column of the aggregate call may be one of the
+// query it is written in.
+func readsOwnTables(fc *parser.FuncCall, s *parser.SelectStmt, cat catalog.Catalog) bool {
+	var rels []parser.RangeVar
+	for _, fe := range s.FromExprs {
+		rels = append(rels, fe.Base)
+		for _, j := range fe.Joins {
+			rels = append(rels, j.Right)
+		}
+	}
+	found := false
+	visit := func(c *parser.ColumnRef) {
+		for _, rv := range rels {
+			name := rv.Alias
+			if name == "" {
+				name = rv.Name
+			}
+			if c.Table != "" {
+				found = found || strings.EqualFold(c.Table, name)
+				continue
+			}
+			tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
+			if rv.Subquery != nil || rv.TableFunc != nil || !ok || len(rv.Columns) > 0 {
+				found = true
+				continue
+			}
+			for _, col := range tbl.Columns {
+				found = found || strings.EqualFold(col.Name, c.Column)
+			}
+		}
+	}
+	never := func(parser.Expr) bool { return false }
+	for _, a := range fc.Args {
+		walkParserColumnRefs(reflect.ValueOf(a), visit, never, 0)
+	}
+	walkParserColumnRefs(reflect.ValueOf(fc.Filter), visit, never, 0)
+	return found
+}
+
+// ordersByPosition reports that ORDER BY only has numbers of result columns.
+func ordersByPosition(by []parser.SortBy) bool {
+	for _, sb := range by {
+		if _, ok := sb.Expr.(*parser.IntegerConst); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // tryPromoteAggSublink checks if the outer SELECT can be promoted to an aggregate
 // query when its sole target is a scalar subquery containing a single aggregate
 // that references the outer FROM. This matches PostgreSQL's aggregate sublink
@@ -9544,7 +9667,7 @@ func tryPromoteAggSublink(s *parser.SelectStmt, fromNode Node, fromCtx *resolveC
 	if !refersOuter && innerFc.Filter != nil && hasColumnRefOrSubquery(innerFc.Filter) {
 		refersOuter = true
 	}
-	if !refersOuter {
+	if !refersOuter || readsOwnTables(innerFc, inner, cat) {
 		return nil, false, nil
 	}
 	// Build a synthetic SelectStmt with the inner aggregate as the sole target,
@@ -9552,6 +9675,7 @@ func tryPromoteAggSublink(s *parser.SelectStmt, fromNode Node, fromCtx *resolveC
 	synthetic := &parser.SelectStmt{}
 	*synthetic = *s
 	synthetic.Targets = []parser.ResTarget{{Expr: innerFc, Alias: s.Targets[0].Alias}}
+	synthetic.OrderBy, synthetic.Distinct = nil, false // it is one row
 	aggNode, _, _, _, err := buildAggregateStage(synthetic, fromNode, fromCtx, cat)
 	if err != nil {
 		return nil, false, nil // fall back gracefully
@@ -10515,6 +10639,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 	outputSchema := make(Schema, 0, len(s.GroupBy)+len(s.Targets))
 
 	for _, g := range s.GroupBy {
+		written := g
 		// GROUP BY accepts target-list aliases and positional
 		// indices (PG extension; TPC-H Q7 leans on it). Run the
 		// same substitution as ORDER BY so the resolved
@@ -10533,7 +10658,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			g = resolveOrderBySubstitution(g, s.Targets)
 		}
 		// Positional GROUP BY that wasn't substituted → out-of-range position. M0097-0003.
-		if ic, ok := g.(*parser.IntegerConst); ok {
+		if ic, ok := g.(*parser.IntegerConst); ok && g == written {
 			return nil, nil, nil, nil, &PlanError{Pos: g.Pos(), Code: "42P10",
 				Message: fmt.Sprintf("GROUP BY position %d is not in select list", ic.Value)}
 		}
@@ -10757,7 +10882,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		// direct args must not be ungrouped column refs. M0097-0122.
 		if isHypotheticalSetAggName(pa.Name) && pa.Arg != nil {
 			if cr, ok := pa.Arg.(*ColumnRef); ok {
-				if _, inGroup := groupByInputCol[cr.Index]; !inGroup {
+				if !originalGroupInputCols[cr.Index] {
 					qualName := cr.Name
 					for _, b := range inputCtx.bindings {
 						if b.table != nil && len(b.table.Columns) > 0 {
@@ -17589,6 +17714,9 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// whatever the selection resolved to (M0146-0047b).
 	if fs, ok := t.Expr.(*parser.FieldSelect); ok {
 		return strings.ToLower(fs.Field), exprType(e)
+	}
+	if _, ok := t.Expr.(*parser.ExistsExpr); ok {
+		return "exists", exprType(e)
 	}
 	// A subscript has no field name, so FigureColname names it by the
 	// subscripted expression: `(array[1,2])[1]` is array, `(regexp_match(s,

@@ -3339,6 +3339,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
 		}
 	}
+	parts := newPartitionTriggers(o.ctx, o.plan.Table)
 	for {
 		srcSlot, err := o.child.Next()
 		if err == EOF {
@@ -3428,6 +3429,17 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			if err := o.route.localStays(row); err != nil {
 				return nil, err
 			}
+		}
+
+		if parts != nil {
+			newRow, ok, err := parts.beforeRow(row, o.route.flush)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			row = newRow
 		}
 
 		// Compute generated columns (GENERATED ALWAYS AS … STORED). Must run
@@ -3594,6 +3606,16 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			}
 			if err := maintainUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, ptr); err != nil {
 				return nil, err
+			}
+			if parts != nil {
+				if err := queueAfterRowTriggers(o.ctx, partTable, "insert", nil, partRow, nil); err != nil {
+					return nil, err
+				}
+			}
+			if len(o.plan.Table.Triggers) > 0 {
+				if err := queueAfterRowTriggers(o.ctx, o.plan.Table, "insert", nil, row, nil); err != nil {
+					return nil, err
+				}
 			}
 			o.retFrom = partTable
 			if err := o.appendInsertRetRow(row); err != nil {
@@ -9819,7 +9841,7 @@ func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row)
 			colVals = append(colVals, val)
 			continue
 		}
-		colNames = append(colNames, idxCol)
+		colNames = append(colNames, pgQuoteIdent(idxCol))
 		val := "null"
 		for i, col := range cols {
 			if strings.EqualFold(col.Name, idxCol) && i < len(row) {
@@ -10352,7 +10374,7 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 				s.RUnlock()
 				ctx.Pool.Unpin(s)
 				detail := fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
-					excColName, newBoxStr, excColName, existBoxStr)
+					pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr)
 				return &ExecError{
 					Code:    "23P01",
 					Pos:     pos,
@@ -10411,7 +10433,7 @@ func buildExclusionConstraintDetail(ctx *Context, idx *catalog.Index, cols []cat
 	colNames := make([]string, 0, len(idx.Columns))
 	colVals := make([]string, 0, len(idx.Columns))
 	for _, idxCol := range idx.Columns {
-		colNames = append(colNames, idxCol)
+		colNames = append(colNames, pgQuoteIdent(idxCol))
 		val := ""
 		for i, col := range cols {
 			if col.Name == idxCol && i < len(row) {
@@ -10591,7 +10613,7 @@ func buildUniqueConstraintDetail(ctx *Context, idx *catalog.Index, cols []catalo
 			colVals = append(colVals, val)
 			continue
 		}
-		colNames = append(colNames, idxCol)
+		colNames = append(colNames, pgQuoteIdent(idxCol))
 		val := ""
 		for i, col := range cols {
 			if col.Name == idxCol && i < len(row) {

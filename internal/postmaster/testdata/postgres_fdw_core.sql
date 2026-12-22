@@ -80,3 +80,75 @@ SELECT a, j2.ctid, x.ctid FROM j1 LEFT JOIN (j2 CROSS JOIN (j3 JOIN j2 x ON true
 SELECT x.ctid, y.ctid, * FROM j1 x, j1 y WHERE x.a = y.b ORDER BY x.a FOR UPDATE
 UPDATE j1 SET b = 1 FROM j2 JOIN j3 ON c = e WHERE b = c AND a = 1 RETURNING j3.ctid, j2.ctid, j1.ctid
 DELETE FROM j1 USING j2 JOIN j3 ON c = e WHERE b = c AND a = 2 RETURNING j3.ctid, j2.ctid, j1.ctid
+# a locking clause over a subquery or a view
+SELECT j3.e, s.a, s.b FROM j3 JOIN (SELECT x.e AS a, y.e AS b FROM (SELECT e FROM j3 WHERE e < 2) x FULL JOIN (SELECT e FROM j3 WHERE e > 0) y ON x.e = y.e) s ON true ORDER BY 1, 2, 3 FOR UPDATE OF j3
+SELECT * FROM (SELECT a FROM j1 WHERE a < 9 FOR SHARE) s FOR UPDATE
+# row triggers of a partition, for rows inserted into its parent
+CREATE FUNCTION addb() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.b = 0 THEN RETURN NULL; END IF; NEW.b := NEW.b + 100; IF NEW.b = 109 THEN NEW.a := 'two'; END IF; RETURN NEW; END $$
+CREATE TABLE seen (what text)
+CREATE FUNCTION saw() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r text := TG_RELID::regclass; BEGIN INSERT INTO seen VALUES (r || NEW); RETURN NULL; END $$
+CREATE TABLE q (a text, b int) PARTITION BY LIST (a)
+CREATE TABLE q1 PARTITION OF q FOR VALUES IN ('one')
+CREATE TABLE q2 (b int, a text)
+ALTER TABLE q ATTACH PARTITION q2 FOR VALUES IN ('two')
+CREATE TRIGGER t BEFORE INSERT ON q1 FOR EACH ROW EXECUTE FUNCTION addb()
+CREATE TRIGGER t BEFORE INSERT ON q2 FOR EACH ROW EXECUTE FUNCTION addb()
+CREATE TRIGGER u AFTER INSERT ON q2 FOR EACH ROW EXECUTE FUNCTION saw()
+INSERT INTO q VALUES ('one', 1), ('two', 2), ('two', 0) RETURNING tableoid::regclass, *
+INSERT INTO q VALUES ('one', 9)
+SELECT * FROM q ORDER BY b
+SELECT * FROM seen
+CREATE TRIGGER d BEFORE DELETE ON q1 FOR EACH ROW EXECUTE FUNCTION saw()
+DELETE FROM q1 RETURNING *
+CREATE SCHEMA other
+CREATE TABLE other.tr (a int)
+INSERT INTO other.tr VALUES (1)
+SET search_path = other, public
+TRUNCATE tr
+SELECT count(*) FROM tr
+RESET search_path
+# names, positions and operators
+CREATE TABLE nm ("C 1" int UNIQUE, b int)
+INSERT INTO nm VALUES (1, 2), (2, 3)
+INSERT INTO nm VALUES (1, 2)
+SELECT count(b), b AS x, 5 AS y FROM nm GROUP BY 2, y ORDER BY 2
+SELECT b, rank(b) WITHIN GROUP (ORDER BY b) FROM nm GROUP BY b HAVING b = 2
+SELECT (SELECT max(b) FROM nm) FROM nm
+SELECT DISTINCT (SELECT count(*) FILTER (WHERE n.b = 2) FROM nm WHERE b = 3) FROM nm n ORDER BY 1
+SELECT b FROM nm WHERE b LIKE '1'
+SELECT pg_terminate_backend(0, -1)
+# which rows a locking clause over a subquery locks; the server gives up waiting
+ALTER SERVER s1 OPTIONS (ADD options '-c lock_timeout=200')
+CREATE TABLE lk (a int, b int)
+INSERT INTO lk VALUES (1, 1), (2, 2)
+CREATE VIEW vlk AS SELECT * FROM lk WHERE b < 2
+CREATE FOREIGN TABLE flk (a int, b int) SERVER s1 OPTIONS (table_name 'lk')
+BEGIN
+SELECT * FROM (SELECT * FROM (SELECT a FROM lk WHERE b < 2) x) s FOR UPDATE
+SELECT * FROM flk WHERE a = 2 FOR UPDATE
+SELECT * FROM flk WHERE a = 1 FOR UPDATE
+ROLLBACK
+BEGIN
+SELECT * FROM vlk FOR SHARE
+SELECT * FROM flk WHERE a = 1 FOR SHARE
+SELECT * FROM flk WHERE a = 1 FOR UPDATE
+ROLLBACK
+BEGIN
+SELECT j3.e, s.a FROM j3, (SELECT a FROM lk WHERE b < 2) s WHERE j3.e = 1 FOR UPDATE OF j3
+SELECT * FROM flk WHERE a = 1 FOR UPDATE
+ROLLBACK
+# a trigger that keeps the row
+CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.a = 1 THEN RETURN NULL; END IF; RETURN OLD; END $$
+CREATE TRIGGER t BEFORE DELETE ON flk FOR EACH ROW EXECUTE FUNCTION keep()
+DELETE FROM flk RETURNING a
+SELECT * FROM lk
+# rows moved into a foreign partition that the condition excludes
+CREATE TABLE mr (a int, b text)
+CREATE TABLE m (a int, b text) PARTITION BY LIST (a)
+CREATE FOREIGN TABLE m1 PARTITION OF m FOR VALUES IN (1) SERVER s1 OPTIONS (table_name 'mr')
+CREATE TABLE m2 PARTITION OF m FOR VALUES IN (2)
+INSERT INTO m VALUES (2, 'x'), (2, 'y')
+UPDATE m t SET a = 1 FROM (VALUES (1), (2)) s(a) WHERE t.a = s.a AND s.a = 2 RETURNING t.*
+SELECT tableoid::regclass, * FROM m ORDER BY b
+INSERT INTO m VALUES (2, 'z')
+UPDATE m t SET a = 1 FROM (VALUES (1), (2)) s(a) WHERE t.a = s.a AND s.a > 1

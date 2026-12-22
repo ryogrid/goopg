@@ -17,14 +17,14 @@ import (
 // rowWaitTimeoutError maps a WaitForXID error that must abort the statement —
 // the session's lock_timeout (lockwait.ErrLockTimeout) or statement_timeout
 // (context.DeadlineExceeded) — to its SQLSTATE-57014 ExecError, tagged with
-// the lock op's position. A plain client cancellation (context.Canceled)
+// the row's place. A plain client cancellation (context.Canceled)
 // returns nil: the long-standing row-lock behaviour is to give up on the row
 // silently when the connection goes away, so only the explicit timeouts
 // surface to the client. M0118-0009 (timeouts).
-func (o *lockRowsOp) rowWaitTimeoutError(werr error) *ExecError {
+func (o *lockRowsOp) rowWaitTimeoutError(werr error, what string, ptr storage.ItemPointer) *ExecError {
 	ee := lockWaitTimeoutError(werr)
-	if ee != nil {
-		ee.Pos = o.plan.Pos()
+	if ee != nil { // XactLockTableWaitErrorCb
+		ee.Context = fmt.Sprintf("while locking "+what+" in relation \"%s\"", ptr.Block, ptr.Offset, o.lockRelName)
 	}
 	return ee
 }
@@ -1507,7 +1507,7 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 			}
 			for _, hx := range multiHolders {
 				if werr := o.ctx.TxnMgr.WaitForXID(qctx, hx); werr != nil {
-					if ee := o.rowWaitTimeoutError(werr); ee != nil {
+					if ee := o.rowWaitTimeoutError(werr, "tuple (%d,%d)", ptr); ee != nil {
 						return storage.ItemPointer{}, false, false, ee
 					}
 					// Plain client cancel — skip this row silently.
@@ -1551,7 +1551,7 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 				qctx = context.Background()
 			}
 			if werr := o.ctx.TxnMgr.WaitForXID(qctx, xmax); werr != nil {
-				if ee := o.rowWaitTimeoutError(werr); ee != nil {
+				if ee := o.rowWaitTimeoutError(werr, "tuple (%d,%d)", ptr); ee != nil {
 					return storage.ItemPointer{}, false, false, ee
 				}
 				// Plain client cancel — skip this row silently.
@@ -1698,7 +1698,7 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 				}
 				for _, hx := range conflicting {
 					if werr := o.ctx.TxnMgr.WaitForXID(qctx, hx); werr != nil {
-						if ee := o.rowWaitTimeoutError(werr); ee != nil {
+						if ee := o.rowWaitTimeoutError(werr, "tuple (%d,%d)", ptr); ee != nil {
 							return storage.ItemPointer{}, false, false, ee
 						}
 						// Plain client cancel — skip this row silently.
@@ -2540,7 +2540,7 @@ func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage
 					qctx = context.Background()
 				}
 				if werr := o.ctx.TxnMgr.WaitForXID(qctx, waitXID); werr != nil {
-					if ee := o.rowWaitTimeoutError(werr); ee != nil {
+					if ee := o.rowWaitTimeoutError(werr, "updated version (%d,%d) of tuple", cur); ee != nil {
 						return chainLockOK, storage.ItemPointer{}, ee
 					}
 					// Plain client cancel — give up on the chain walk silently;

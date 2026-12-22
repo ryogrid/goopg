@@ -157,6 +157,42 @@ func conditionOn(where parser.Expr, viewQual Expr, ctx *resolveContext) (Expr, e
 	return andExpr(where.Pos(), viewQual, pred), err
 }
 
+// constantsThroughColumns returns `b = 1` for `a = b AND a = 1` and integer
+// columns. Unlike inferEquivClassConstants it takes two different integer
+// types: a literal of VALUES is an int8 here.
+func constantsThroughColumns(conjuncts []Expr) []Expr {
+	known := map[columnIdent]Expr{}
+	for _, c := range conjuncts {
+		if col, value, ok := isColumnRefConstEquality(c); ok {
+			known[identOf(col)] = value
+		}
+	}
+	var added []Expr
+	for again := len(known) > 0; again; {
+		again = false
+		for _, c := range conjuncts {
+			eq, ok := c.(*BinaryOp)
+			if !ok || eq.Op != parser.OpEq {
+				continue
+			}
+			l, ok1 := eq.Left.(*ColumnRef)
+			r, ok2 := eq.Right.(*ColumnRef)
+			if !ok1 || !ok2 || !isIntegerType(l.Type) || !isIntegerType(r.Type) {
+				continue
+			}
+			if known[identOf(l)] == nil {
+				l, r = r, l
+			}
+			if value := known[identOf(l)]; value != nil && known[identOf(r)] == nil {
+				known[identOf(r)], again = value, true
+				added = append(added, &BinaryOp{pos: eq.pos, Op: parser.OpEq, Left: r, Right: value})
+			}
+		}
+	}
+	return added
+}
+
+
 // planForeignMembers plans the changes of the foreign tables below root. scope
 // has root's columns under the names the statement uses. in is for a statement
 // on root, and pred its condition, both in root's coordinates.
@@ -181,6 +217,11 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 		return slices.ContainsFunc(in.from, func(rv parser.RangeVar) bool {
 			return strings.EqualFold(rv.Alias, alias) || rv.Alias == "" && strings.EqualFold(rv.Name, alias)
 		})
+	}
+	if pred != nil {
+		for _, c := range constantsThroughColumns(splitAnd(pred)) {
+			pred = andExpr(pred.Pos(), pred, c)
+		}
 	}
 	tree := &ModifyTree{root: root}
 	WalkExprHostScope(pred, func(e Expr) {

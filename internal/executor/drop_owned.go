@@ -86,7 +86,7 @@ func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 		}
 	}
 	slices.SortFunc(roots, compareDropObjects)
-	if err := d.revokeAllForeign(o, slices.Collect(maps.Keys(roleOIDs))); err != nil {
+	if err := d.revokeAll(o, slices.Collect(maps.Keys(roleOIDs))); err != nil {
 		return err
 	}
 	if err := o.performDeletions(roots, s.Behavior); err != nil {

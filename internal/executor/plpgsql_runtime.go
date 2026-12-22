@@ -1382,7 +1382,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 		typ := catalogTypeFromColumnType(d.Type)
 		value := NullDatum
 		if d.Default != nil {
-			value, err = evalPLpgSQLExpr(d.Default, frame, child)
+			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, child)
 			if err != nil {
 				return nil, err
 			}
@@ -1712,7 +1712,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		typ := catalogTypeFromColumnType(d.Type)
 		value := NullDatum
 		if d.Default != nil {
-			value, err = evalPLpgSQLExpr(d.Default, frame, child)
+			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, child)
 			if err != nil {
 				return Datum{}, err
 			}
@@ -1849,7 +1849,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if !ok {
 			return Datum{}, flowNone, &ExecError{Code: "42703", Pos: s.Pos(), Message: fmt.Sprintf("variable %q does not exist", s.Target)}
 		}
-		v, err := evalPLpgSQLExpr(s.Value, frame, ctx)
+		v, err := evalPLpgSQLAssigned(s.Value, frame.types[idx], frame, ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2698,7 +2698,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				// The same evaluation and assignment coercion as an
 				// outer DECLARE (M0146-0080). The lowered-only path
 				// ignored sublink defaults and every evaluation error.
-				v, err := evalPLpgSQLExpr(d.Default, frame, ctx)
+				v, err := evalPLpgSQLAssigned(d.Default, typ, frame, ctx)
 				if err != nil {
 					return Datum{}, flowNone, err
 				}
@@ -2947,6 +2947,21 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 		return Datum{}, nil
 	}
 	return row[0], nil
+}
+
+// evalPLpgSQLAssigned is evalPLpgSQLExpr for a variable of type typ. A reg* value,
+// which is an OID here, becomes a name in a string variable.
+func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
+	v, err := evalPLpgSQLExpr(e, frame, ctx)
+	if err != nil || v.Kind != KindInt || typ.IsArray || !isTextTypeName(typ.Name) {
+		return v, err
+	}
+	if pe, lerr := lowerPLpgSQLExpr(e, frame); lerr == nil {
+		if from := optimizer.ExprType(pe); !from.IsArray && isRegIdentifierTypeName(from.Name) {
+			return NewStringDatum(RegOutSession(ctx, from.Name, uint32(v.Int))), nil
+		}
+	}
+	return v, nil
 }
 
 func evalPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
@@ -3797,7 +3812,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		typ := catalogTypeFromColumnType(d.Type)
 		value := NullDatum
 		if d.Default != nil {
-			value, err = evalPLpgSQLExpr(d.Default, frame, child)
+			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, child)
 			if err != nil {
 				return nil, false, err
 			}
@@ -4206,6 +4221,11 @@ func raiseDatumText(val Datum, lowered optimizer.Expr, ctx *Context) string {
 			cat = ctx.Catalog
 		}
 		return RegtypeName(cat, uint32(val.Int), func(s string) bool { return !RegObjectSchemaVisible(ctx, s) })
+	}
+	if val.Kind == KindInt && lowered != nil && ctx != nil {
+		if t := optimizer.ExprType(lowered); !t.IsArray && isRegIdentifierTypeName(t.Name) {
+			return RegOutSession(ctx, t.Name, uint32(val.Int))
+		}
 	}
 	// DATE/TIMESTAMP/TIMESTAMPTZ render per the session's datestyle
 	// (formatDatumDateStyle falls back to Format() for other kinds).

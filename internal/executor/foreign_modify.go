@@ -266,20 +266,20 @@ func (o *foreignModify) assign(row Row, columns []int) error {
 	return nil
 }
 
-// beforeRow fires the BEFORE ROW triggers. A nil row says to skip it.
-func (o *foreignModify) beforeRow(oldRow, newRow Row) (Row, error) {
+// beforeRow fires the BEFORE ROW triggers, and says if the row is to be changed.
+func (o *foreignModify) beforeRow(oldRow, newRow Row) (Row, bool, error) {
 	tbl := o.target.Table
 	if !tableHasTrigger(tbl, "before", o.event, true) {
-		return newRow, nil
+		return newRow, true, nil
 	}
 	out, ok, err := fireTriggersCols(o.ctx, tbl, "before", o.event, oldRow, newRow, o.updCols)
 	if err != nil || !ok {
-		return nil, err
+		return nil, false, err
 	}
 	if newRow != nil {
 		err = o.assign(out, o.target.UpdatedColumns)
 	}
-	return out, err
+	return out, true, err
 }
 
 // finished counts a row the server has changed, and does what comes after that.
@@ -404,10 +404,11 @@ func (o *foreignInsertOp) insertRows() error {
 		if err := o.assign(row, o.target.UpdatedColumns); err != nil {
 			return err
 		}
-		if row, err = o.beforeRow(nil, row); err != nil {
+		row, ok, err := o.beforeRow(nil, row)
+		if err != nil {
 			return err
 		}
-		if row == nil {
+		if !ok {
 			continue
 		}
 		if err := computeGeneratedColumns(cols, row); err != nil {
@@ -543,13 +544,14 @@ func (o *foreignChangeOp) changeRows() error {
 				return err
 			}
 		}
-		if newRow, err = o.beforeRow(oldRow, newRow); err != nil {
+		newRow, ok, err := o.beforeRow(oldRow, newRow)
+		if err != nil {
 			return err
 		}
+		if !ok {
+			continue
+		}
 		if update {
-			if newRow == nil {
-				continue
-			}
 			if err := computeGeneratedColumns(cols, newRow); err != nil {
 				return err
 			}

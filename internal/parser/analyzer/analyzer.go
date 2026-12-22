@@ -1834,7 +1834,13 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			leftStr, rightStr := isStringLike(leftTyp), isStringLike(rightTyp)
 			leftByt, rightByt := isByteaOrUnknown(leftTyp), isByteaOrUnknown(rightTyp)
 			if !((leftStr && rightStr) || (leftByt && rightByt)) {
-				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires string operands", x.Op))
+				op := "~~"
+				if x.Op == parser.OpNotLike {
+					op = "!~~"
+				}
+				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
+					operandTypeDisplayName(x.Left, leftTyp), op, operandTypeDisplayName(x.Right, rightTyp)),
+					"No operator matches the given name and argument types. You might need to add explicit type casts.")
 			}
 			return catalog.Type{Name: "bool"}, nil
 		default:

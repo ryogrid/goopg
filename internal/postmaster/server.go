@@ -1814,7 +1814,10 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 		return
 	}
 	cancelEntry := s.cancelReg.register(pid, secret)
-	defer s.cancelReg.unregister(pid)
+	defer func() {
+		_ = raw.Close() // before a waiting pg_terminate_backend sees it gone
+		s.cancelReg.unregister(pid)
+	}()
 	// Wire the connection-termination function so a peer's pg_terminate_backend(pid)
 	// can tear this connection down (cancelling connCtx fires the FATAL path at the
 	// top of the serve loop). M0118-0009.

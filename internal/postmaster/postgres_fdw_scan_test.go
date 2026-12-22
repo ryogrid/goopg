@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/initdb"
 	"github.com/goopg/goopg/internal/libpq/client"
 	"github.com/goopg/goopg/internal/testutil/pgcluster"
@@ -440,7 +441,7 @@ func startFdwCluster(t *testing.T) (addr string) {
 		Address: "127.0.0.1:0", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		AcceptDeadline: 25 * time.Millisecond, HandshakeTimeout: 2 * time.Second,
 		Catalog: rt.Catalog, Pool: rt.Pool, TxnMgr: rt.TxnMgr, Checkpointer: rt.Checkpointer, WAL: rt.WAL, VM: rt.VM,
-		Registry: misc.BuildDefaultRegistry(), Activity: activity.NewActivityRegistry(20),
+		Registry: misc.BuildDefaultRegistry(), Activity: activity.NewActivityRegistry(20), MultiXact: multixact.NewStore(),
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

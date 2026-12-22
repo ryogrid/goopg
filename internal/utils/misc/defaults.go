@@ -74,6 +74,11 @@ func BuildDefaultRegistry() *Registry {
 		Context: ContextInternal, Flags: FlagDisallowInFile,
 		Scope: ScopeServer,
 	}))
+	// Accepted for the regression tests; it has no effect.
+	r.MustRegister(NewVariable(Variable{
+		Name: "debug_discard_caches", Type: TypeInt, BootVal: "0", MinVal: 0, MaxVal: 5,
+		Context: ContextSuset, Flags: FlagNotInSample, Scope: ScopeSession,
+	}))
 	// data_checksums and huge_pages_status describe the running cluster: the
 	// boot values are PG's, and cmd/goopg records the real state at start
 	// (pg_control's data_checksum_version; goopg never maps huge pages), as

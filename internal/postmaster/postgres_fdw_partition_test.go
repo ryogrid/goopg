@@ -19,9 +19,9 @@ var fdwPartitionDiffers = differs(map[string][]string{
 	"a scan below an append reads all columns": {
 		`SELECT tableoid::regclass, count(*) FROM bt GROUP BY 1 ORDER BY 1`, `SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2`, `FETCH c`,
 	},
-	"COPY has no line text in its context, and notices and errors of other kinds have no context, for local tables too": {
-		"\\copy bt FROM STDIN | 1\tfoo | 9\tbar", "\\copy cf FROM STDIN | 1\tdup | 2\tx", "\\copy tr FROM STDIN | 1\tcopy | 2\tcopy",
-		"\\copy tr FROM STDIN | 2\tcopy", "\\copy tt FROM STDIN | AAA\t42",
+	"notices and errors about partitions have no context, for local tables too": {
+		"\\copy bt FROM STDIN | 1\tfoo | 9\tbar", "\\copy tr FROM STDIN | 1\tcopy | 2\tcopy",
+		"\\copy tr FROM STDIN | 2\tcopy",
 	},
 	"a partitioned table below a view is used as the caller, for local partitions too": {
 		`INSERT INTO rw VALUES (1, 25)`, `UPDATE rw SET b = 26 WHERE a = 1 RETURNING *`,

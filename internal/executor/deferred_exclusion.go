@@ -321,7 +321,7 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 	}
 	if overlapCount >= 2 {
 		detail := fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
-			excColName, boxStr, excColName, existBox)
+			pgQuoteIdent(excColName), boxStr, pgQuoteIdent(excColName), existBox)
 		return &ExecError{
 			Code:    "23P01",
 			Pos:     0,

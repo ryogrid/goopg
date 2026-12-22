@@ -205,17 +205,26 @@ func (nm *explainNames) name(src int16) string {
 // truthful to print.
 func (nm *explainNames) column(src int16, colName string, prefix bool) string {
 	if !prefix {
-		return colName
+		return explainIdent(colName)
 	}
 	rtid, ok := nm.bySrc[src]
 	if !ok {
-		return colName
+		return explainIdent(colName)
 	}
 	rel := nm.bySource[rtid]
 	if rel == "" || !nm.cols[rtid][colName] {
-		return colName
+		return explainIdent(colName)
 	}
-	return rel + "." + colName
+	return explainIdent(rel) + "." + explainIdent(colName)
+}
+
+// explainIdent is quote_identifier. A name that is the text of an expression,
+// as goopg gives to some computed columns, is left alone.
+func explainIdent(name string) string {
+	if name == "" || strings.ContainsAny(name, "(?*") {
+		return name
+	}
+	return pgQuoteIdent(name)
 }
 
 // columnIn is column resolved against the node being rendered, the way
@@ -233,7 +242,7 @@ func (nm *explainNames) column(src int16, colName string, prefix bool) string {
 // scope names the column.
 func (nm *explainNames) columnIn(at optimizer.Node, src int16, colName string, prefix bool) string {
 	if !prefix || nm == nil {
-		return colName
+		return explainIdent(colName)
 	}
 	if q := nm.columnInScope(at, src, colName); q != "" {
 		return q
@@ -253,7 +262,7 @@ func (nm *explainNames) columnInScope(at optimizer.Node, src int16, colName stri
 	for n := at; n != nil; n = nm.parent[nodePtr(n)] {
 		if rtid, ok := nm.scopeSources(n)[src]; ok {
 			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
-				return rel + "." + colName
+				return explainIdent(rel) + "." + explainIdent(colName)
 			}
 		}
 		// M0146-0042: then every other relation the scope binds to src. An
@@ -264,7 +273,7 @@ func (nm *explainNames) columnInScope(at optimizer.Node, src int16, colName stri
 		// relation that has the column is the one the reference names.
 		for _, rtid := range nm.scopeLists[nodePtr(n)][src] {
 			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
-				return rel + "." + colName
+				return explainIdent(rel) + "." + explainIdent(colName)
 			}
 		}
 		if p := nm.parent[nodePtr(n)]; p != nil && explainLevelBoundary(p) {
@@ -1111,7 +1120,7 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 			if rel == "" || !nm.cols[rtid][col] {
 				return ""
 			}
-			return rel + "." + col
+			return explainIdent(rel) + "." + explainIdent(col)
 		}
 	}
 	return ""

@@ -12751,6 +12751,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NullDatum, nil
 		}
 		target := int32(pidArg.Int)
+		var timeout int64
+		if len(x.Args) > 1 {
+			t, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil || t.IsNull() {
+				return NullDatum, err
+			}
+			if timeout = t.Int; timeout < 0 {
+				return NullDatum, &ExecError{Code: "22003", Message: `"timeout" must not be negative`}
+			}
+		}
 		// Self-termination: abort the current query so the client receives only
 		// the FATAL + connection close. Resolve our own backend PID the same way
 		// pg_backend_pid() does.
@@ -12762,7 +12772,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 		}
 		if ctx != nil && ctx.TerminateBackend != nil {
-			return NewBoolDatum(ctx.TerminateBackend(target)), nil
+			ok := ctx.TerminateBackend(target)
+			if ok && timeout > 0 {
+				ok, err = waitUntilTermination(ctx, target, timeout)
+			}
+			return NewBoolDatum(ok), err
 		}
 		return NewBoolDatum(false), nil
 	case "pg_notify":
@@ -19634,6 +19648,29 @@ func evalToDate(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, erro
 // NULL inputs propagate to NULL output.
 //
 // The 2-argument form returns the substring from `from` to the end of
+// waitUntilTermination is pg_wait_until_termination, with timeout in milliseconds.
+func waitUntilTermination(ctx *Context, pid int32, timeout int64) (bool, error) {
+	for end := time.Now().Add(time.Duration(timeout) * time.Millisecond); ; {
+		if !ctx.BackendRunning(pid) {
+			return true, nil
+		}
+		if err := checkInterrupts(ctx); err != nil {
+			return false, err
+		}
+		left := time.Until(end)
+		if left <= 0 {
+			break
+		}
+		time.Sleep(min(left, 10*time.Millisecond))
+	}
+	unit := "milliseconds"
+	if timeout == 1 {
+		unit = "millisecond"
+	}
+	ctx.AddWarning(fmt.Sprintf("backend with PID %d did not terminate within %d %s", pid, timeout, unit))
+	return false, nil
+}
+
 // evalPgSleep implements pg_sleep(seconds). Sleeps for the given
 // duration while honouring query cancellation via ctx.Ctx.
 func evalPgSleep(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {

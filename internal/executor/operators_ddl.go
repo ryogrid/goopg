@@ -3401,7 +3401,7 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 		typ := catalogTypeFromColumnType(d.Type)
 		value := NullDatum
 		if d.Default != nil {
-			value, err = evalPLpgSQLExpr(d.Default, frame, o.ctx)
+			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, o.ctx)
 			if err != nil {
 				return err
 			}
@@ -17410,7 +17410,7 @@ func btreeBuildKeyDescription(idx *catalog.Index, cols []*catalog.Column, row Ro
 	// expression columns) — the same shape buildUniqueConstraintDetail relies
 	// on (operators_storage.go:8605).
 	for i, idxCol := range idx.Columns {
-		colNames = append(colNames, idxCol)
+		colNames = append(colNames, pgQuoteIdent(idxCol))
 		val := ""
 		if i < len(cols) && cols[i] != nil && cols[i].Ordinal >= 0 && cols[i].Ordinal < len(row) {
 			d := row[cols[i].Ordinal]
@@ -19170,7 +19170,7 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 	// Build the initial set of tables (OID → table pointer).
 	tableSet := make(map[uint32]*truncateTableEntry) // deduplicated by OID
 	for i, name := range s.Names {
-		tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		tbl, ok := o.lookupTableWithSearch(name)
 		if !ok {
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
 		}
@@ -19188,7 +19188,7 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 	// conflicting lock — matching PostgreSQL's pre-lock ACL check.
 	if role := o.ctx.NonSuperuserRole; role != "" {
 		for _, name := range s.Names {
-			tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			tbl, ok := o.lookupTableWithSearch(name)
 			if !ok {
 				continue
 			}
@@ -28034,6 +28034,9 @@ func dropAggregateSignatureMatches(stmtArgs, registeredArgs []string) bool {
 }
 
 func dropCompatCanonicalType(typeName string) string {
+	if isPolymorphicTypeName(typeName) {
+		return strings.ToLower(typeName)
+	}
 	switch strings.ToLower(typeName) {
 	case "int4", "integer", "int", "serial", "serial4":
 		return "integer"

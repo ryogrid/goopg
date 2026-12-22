@@ -472,6 +472,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 		return s.cancelReg.terminateByPID(uint32(pid))
 	}
+	ectx.BackendRunning = s.cancelReg.running
 
 	// The input functions depend on the session (DateStyle, search_path).
 	datums, qerr := bindDatums(ectx, params)

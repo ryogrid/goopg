@@ -75,27 +75,40 @@ type planState struct {
 	// lock is what locking clauses cover in the query level being planned, and
 	// passLock what the level about to be planned inherits.
 	lock     lockScope
-	passLock LockStrength
+	passLock inheritedLock
+}
+
+// inheritedLock is the strongest lock that the query levels further out ask for
+// on all relations of a level.
+type inheritedLock struct {
+	strength LockStrength
+	parsed   parser.LockStrength // the same in the clause
+	wait     parser.LockWaitPolicy
+	// marked says that the level outside locks the local relations itself, as it
+	// does for a join in parentheses.
+	marked bool
 }
 
 // lockScope has the locking clauses of a query level, and the strength with
 // which those further out cover all of its relations (transformLockingClause
 // recurses into subqueries and views).
 type lockScope struct {
-	inherited LockStrength
+	inherited inheritedLock
 	clauses   []*parser.LockingClause
 }
 
 // on is the strongest lock on the relation called name.
-func (l lockScope) on(name string) LockStrength {
+func (l lockScope) on(name string) LockStrength { return l.passTo(name).strength }
+
+func (l lockScope) passTo(name string) inheritedLock {
 	best := l.inherited
 	for _, lc := range l.clauses {
 		covers := len(lc.Targets) == 0
 		for _, t := range lc.Targets {
 			covers = covers || strings.EqualFold(t, name)
 		}
-		if s := lockStrengthFromParser(lc.Strength); covers && lockRank(s) > lockRank(best) {
-			best = s
+		if s := lockStrengthFromParser(lc.Strength); covers && lockRank(s) > lockRank(best.strength) {
+			best = inheritedLock{strength: s, parsed: lc.Strength, wait: lc.WaitPolicy}
 		}
 	}
 	return best

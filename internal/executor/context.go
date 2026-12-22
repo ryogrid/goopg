@@ -1178,6 +1178,10 @@ type Context struct {
 	// (temp-schema-cleanup process-exit permutation).
 	TerminateBackend func(pid int32) bool
 
+	// BackendRunning reports whether a backend with that pid still exists. It is
+	// set wherever TerminateBackend is.
+	BackendRunning func(pid int32) bool
+
 	// QueueNotify, when non-nil, buffers a notification (the engine behind the
 	// pg_notify(channel, payload) SQL function) into the connection's
 	// transaction so it is published to LISTENers at commit — exactly as the

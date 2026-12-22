@@ -153,7 +153,8 @@ func relationDependencyDesc(tbl *catalog.Table) string {
 // type (oid, arrayOID, display name) must drop, in deletion order
 // (dependents first), each with the object it was reached from. The type
 // itself and its array type are not included.
-func typeDependentObjects(cat catalog.Catalog, dbOid uint32, typeName string, oid, arrayOID uint32) []typeDepTarget {
+func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) []typeDepTarget {
+	cat, dbOid := ctx.Catalog, ctx.CurrentDatabaseOid
 	im, ok := cat.(*catalog.InMemory)
 	if !ok {
 		return nil
@@ -322,8 +323,10 @@ func typeDependentObjects(cat catalog.Catalog, dbOid uint32, typeName string, oi
 					}
 					tb, cname, sub := tbl, col.Name, ci+1
 					out = append(out, node("column", tb.OID, sub, func() *typeDepNode {
+						named := *tb
+						named.Name = dropCascadeObjectName(parser.ObjectName{Schema: tb.Schema, Name: tb.Name}, ctx)
 						return &typeDepNode{kind: "column", oid: tb.OID, classID: depClassClass, subID: sub,
-							desc: "column " + cname + " of " + relationDependencyDesc(tb), table: tb, column: cname}
+							desc: "column " + cname + " of " + relationDependencyDesc(&named), table: tb, column: cname}
 					}))
 				}
 			}
@@ -452,7 +455,7 @@ func dependencyTypeName(name string, isArray bool) string {
 // with a reportable dependent is 2BP01; CASCADE reports them (one NOTICE, or
 // a count with a DETAIL list) and drops them in deletion order.
 func (o *ddlOp) dropTypeDependents(typeName string, oid, arrayOID uint32, cascade bool, pos int) error {
-	targets := typeDependentObjects(o.ctx.Catalog, o.ctx.CurrentDatabaseOid, typeName, oid, arrayOID)
+	targets := typeDependentObjects(o.ctx, typeName, oid, arrayOID)
 	var reported []typeDepTarget
 	for i := len(targets) - 1; i >= 0; i-- {
 		if !targets[i].node.internal {

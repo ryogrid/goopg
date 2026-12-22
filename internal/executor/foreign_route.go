@@ -135,7 +135,8 @@ func (r *foreignRouter) insert(tbl *catalog.Table, row Row, stored func(Row, Dat
 		if err := r.flush(); err != nil {
 			return err
 		}
-		if out, err = l.beforeRow(nil, out); err != nil || out == nil {
+		var ok bool
+		if out, ok, err = l.beforeRow(nil, out); err != nil || !ok {
 			return err
 		}
 		if l.clone != "" {
@@ -232,7 +233,10 @@ func (l *foreignLeaf) toParent(row Row, n int) Row {
 func (r *foreignRouter) send(l *foreignLeaf, batch []Row, stored func(Row, Datum) error) error {
 	rows, err := l.state.Insert(batch)
 	if err != nil {
-		return r.failed(err)
+		if l.batch > 1 {
+			err = r.failed(err)
+		}
+		return err
 	}
 	for _, row := range rows {
 		if r.captures {
@@ -289,7 +293,7 @@ func (r *foreignRouter) finish() (int64, error) {
 	}
 	for _, l := range r.all {
 		if err := l.state.End(); err != nil {
-			return 0, r.failed(err)
+			return 0, err
 		}
 	}
 	return r.processed, nil

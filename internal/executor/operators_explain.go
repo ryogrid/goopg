@@ -4387,13 +4387,13 @@ func indexCondColumnPrefix(verbose bool, n optimizer.Node, tbl *catalog.Table, a
 		return ""
 	}
 	if dname := reg.names().disambiguatedName(n); dname != "" {
-		return dname + "."
+		return explainIdent(dname) + "."
 	}
 	if alias != "" {
-		return alias + "."
+		return explainIdent(alias) + "."
 	}
 	if tbl != nil {
-		return strings.ToLower(tbl.Name) + "."
+		return pgQuoteIdent(tbl.Name) + "."
 	}
 	return ""
 }
@@ -4978,7 +4978,7 @@ func resolveExecParamSourceInOwner(nm *explainNames, owner optimizer.Node, sourc
 					}
 					name = registered
 				}
-				matches = append(matches, name+"."+source.Name)
+				matches = append(matches, explainIdent(name)+"."+explainIdent(source.Name))
 				break
 			}
 		}
@@ -8276,10 +8276,11 @@ func explainRelName(t *catalog.Table, verbose bool) string {
 	if t == nil {
 		return ""
 	}
-	if verbose {
-		return t.QualifiedName()
+	name := pgQuoteIdent(t.Name)
+	if verbose && t.Schema != "" {
+		name = pgQuoteIdent(t.Schema) + "." + name
 	}
-	return t.Name
+	return name
 }
 
 // explainIndexName renders an index the way PG's explain_get_index_name does
@@ -8292,7 +8293,7 @@ func explainIndexName(i *catalog.Index) string {
 	if i == nil {
 		return ""
 	}
-	return i.Name
+	return pgQuoteIdent(i.Name)
 }
 
 
@@ -8469,11 +8470,11 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		// relation scanned twice without an alias prints two
 		// distinguishable labels (e.g. "nation" / "nation_1").
 		if dname := nm.disambiguatedName(n); dname != "" {
-			return parallelPrefix + seqScanLabel(p) + " on " + scanTargetRef(schemaQualify(p.Table.QualifiedName()), dname)
+			return parallelPrefix + seqScanLabel(p) + " on " + scanTargetRef(schemaQualify(explainRelName(p.Table, true)), dname)
 		}
-		tname := schemaQualify(p.Table.QualifiedName())
+		tname := schemaQualify(explainRelName(p.Table, true))
 		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
-			return fmt.Sprintf("%s%s on %s %s", parallelPrefix, seqScanLabel(p), tname, p.Alias)
+			return fmt.Sprintf("%s%s on %s %s", parallelPrefix, seqScanLabel(p), tname, explainIdent(p.Alias))
 		}
 		return parallelPrefix + seqScanLabel(p) + " on " + tname
 	case *optimizer.IndexScan:
@@ -8485,15 +8486,15 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 			parallelPrefix = "Parallel "
 		}
 		if dname := nm.disambiguatedName(n); dname != "" {
-			return fmt.Sprintf("%sIndex Scan%s using %s on %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), scanTargetRef(schemaQualify(p.Table.QualifiedName()), dname))
+			return fmt.Sprintf("%sIndex Scan%s using %s on %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), scanTargetRef(schemaQualify(explainRelName(p.Table, true)), dname))
 		}
 		// P0-04: print the FROM-clause alias like the SeqScan arm does, so
 		// a self-join's second scan renders `on customer c2` as PG's
 		// select_rtable_names does, not a bare second `on customer`.
 		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
-			return fmt.Sprintf("%sIndex Scan%s using %s on %s %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), schemaQualify(p.Table.QualifiedName()), p.Alias)
+			return fmt.Sprintf("%sIndex Scan%s using %s on %s %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), schemaQualify(explainRelName(p.Table, true)), explainIdent(p.Alias))
 		}
-		return fmt.Sprintf("%sIndex Scan%s using %s on %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), schemaQualify(p.Table.QualifiedName()))
+		return fmt.Sprintf("%sIndex Scan%s using %s on %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), schemaQualify(explainRelName(p.Table, true)))
 	case *optimizer.IndexOnlyScan:
 		// S6 max rewrite: PG's ExplainIndexScanDetails (explain.c:4330-4336)
 		// puts " Backward" between the scan name and " using".
@@ -8518,15 +8519,15 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		// as PG's select_rtable_names does, not a bare second
 		// `on customer`.
 		if p.Alias != "" && p.Table != nil && p.Alias != strings.ToLower(p.Table.Name) {
-			return fmt.Sprintf("%sIndex Only Scan%s using %s on %s %s", parallelPrefix, dir, explainIndexName(p.Index), schemaQualify(p.Table.QualifiedName()), p.Alias)
+			return fmt.Sprintf("%sIndex Only Scan%s using %s on %s %s", parallelPrefix, dir, explainIndexName(p.Index), schemaQualify(explainRelName(p.Table, true)), explainIdent(p.Alias))
 		}
-		return fmt.Sprintf("%sIndex Only Scan%s using %s on %s", parallelPrefix, dir, explainIndexName(p.Index), schemaQualify(p.Table.QualifiedName()))
+		return fmt.Sprintf("%sIndex Only Scan%s using %s on %s", parallelPrefix, dir, explainIndexName(p.Index), schemaQualify(explainRelName(p.Table, true)))
 	case *optimizer.Insert:
-		return foreignModifyLabel(p.Foreign, "Insert on "+schemaQualify(p.Table.QualifiedName()))
+		return foreignModifyLabel(p.Foreign, "Insert on "+schemaQualify(explainRelName(p.Table, true)))
 	case *optimizer.Update:
-		return foreignModifyLabel(p.Foreign, "Update on "+schemaQualify(p.Table.QualifiedName()))
+		return foreignModifyLabel(p.Foreign, "Update on "+schemaQualify(explainRelName(p.Table, true)))
 	case *optimizer.Delete:
-		return foreignModifyLabel(p.Foreign, "Delete on "+schemaQualify(p.Table.QualifiedName()))
+		return foreignModifyLabel(p.Foreign, "Delete on "+schemaQualify(explainRelName(p.Table, true)))
 	case *optimizer.GenerateSeries:
 		// M0134-0001 P2 S2: verbose Function Scan label qualifies the
 		// schema (explain.c:4493-4495); builtin SRFs live in pg_catalog.
@@ -8767,7 +8768,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			return parallelPrefix + seqScanLabel(p) + " on " + scanTargetRef(explainRelName(p.Table, verbose), dname)
 		}
 		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
-			return fmt.Sprintf("%s%s on %s %s", parallelPrefix, seqScanLabel(p), explainRelName(p.Table, verbose), p.Alias)
+			return fmt.Sprintf("%s%s on %s %s", parallelPrefix, seqScanLabel(p), explainRelName(p.Table, verbose), explainIdent(p.Alias))
 		}
 		return fmt.Sprintf("%s%s on %s", parallelPrefix, seqScanLabel(p), explainRelName(p.Table, verbose))
 	case *optimizer.IndexScan:
@@ -8781,7 +8782,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		}
 		// P0-04: same alias branch as the verbose arm above.
 		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
-			return fmt.Sprintf("%sIndex Scan%s using %s on %s %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), explainRelName(p.Table, verbose), p.Alias)
+			return fmt.Sprintf("%sIndex Scan%s using %s on %s %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), explainRelName(p.Table, verbose), explainIdent(p.Alias))
 		}
 		return fmt.Sprintf("%sIndex Scan%s using %s on %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), explainRelName(p.Table, verbose))
 	case *optimizer.IndexOnlyScan:
@@ -8809,7 +8810,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		}
 		// A-01(i): same alias branch as the verbose arm above.
 		if p.Alias != "" && p.Table != nil && p.Alias != strings.ToLower(p.Table.Name) {
-			return fmt.Sprintf("%sIndex Only Scan%s using %s on %s %s", parallelPrefix, dir, explainIndexName(p.Index), explainRelName(p.Table, verbose), p.Alias)
+			return fmt.Sprintf("%sIndex Only Scan%s using %s on %s %s", parallelPrefix, dir, explainIndexName(p.Index), explainRelName(p.Table, verbose), explainIdent(p.Alias))
 		}
 		return fmt.Sprintf("%sIndex Only Scan%s using %s on %s", parallelPrefix, dir, explainIndexName(p.Index), explainRelName(p.Table, verbose))
 	case *optimizer.Insert:
@@ -9546,6 +9547,7 @@ func constSampleFloat(e optimizer.Expr) (float64, bool) {
 // relation scanned twice without an alias prints `store_sales` and
 // `store_sales store_sales_1`, not a bare `store_sales_1` (M0146-0005t).
 func scanTargetRef(rel, ref string) string {
+	ref = explainIdent(ref)
 	if rel == "" || strings.EqualFold(rel, ref) {
 		return ref
 	}
@@ -9558,7 +9560,7 @@ func indexOnlyRelName(p *optimizer.IndexOnlyScan, name func(string) string) stri
 	if p.Table == nil {
 		return ""
 	}
-	return name(p.Table.QualifiedName())
+	return name(explainRelName(p.Table, true))
 }
 
 // groupingSetsHaveEmpty reports whether a grouping-sets aggregate has an
