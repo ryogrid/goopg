@@ -473,6 +473,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 		child.PLpgSQLCommitChain = nil
 	}
 	child.Params = make([]Datum, len(r.ArgTypes))
+	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
 	frame := newPLpgSQLFrame()
 
 	// o.args is POSITION-aligned (resolve() scatters, reorders and pads it to

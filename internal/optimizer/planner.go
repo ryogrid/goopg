@@ -11104,7 +11104,7 @@ func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, erro
 	case *parser.NumericConst:
 		return &NumericConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.StringConst:
-		return &StringConst{pos: x.Pos(), Value: x.Value, BitString: x.BitString}, nil
+		return &StringConst{pos: x.Pos(), Value: x.Value, BitString: x.BitString, Type: literalType(x.BitString)}, nil
 	case *parser.TypedStringLit:
 		return &TypedStringLit{pos: x.Pos(), Type: x.Type, Value: x.Value}, nil
 	case *parser.IntervalLit:
@@ -11170,11 +11170,11 @@ func resolveExprAfterAggregate(e parser.Expr, agg *aggregateSurface) (Expr, erro
 		}
 		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
 	case *parser.NullConst:
-		return &NullConst{pos: x.Pos()}, nil
+		return &NullConst{pos: x.Pos(), Type: unknownType()}, nil
 	case *parser.BooleanConst:
 		return &BooleanConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.ParamRef:
-		return &ParamRef{pos: x.Pos(), Number: x.Number}, nil
+		return &ParamRef{pos: x.Pos(), Number: x.Number, Type: paramType(agg.input.cat, x.Number)}, nil
 	case *parser.CaseExpr:
 		// Resolve each sub-expression through the aggregate surface so that
 		// GROUP BY expressions inside the CASE are correctly remapped to the
@@ -11638,7 +11638,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		if x.Subquery != nil {
 			return planInExpr(x, win.input)
 		}
-		return &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list}, nil
+		return &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, List: list, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}, nil
 	case *parser.IsNullExpr:
 		operand, err := resolveExprAfterWindow(x.Operand, win)
 		if err != nil {
@@ -11827,7 +11827,8 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 	if err != nil {
 		return nil, err
 	}
-	out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp}
+	out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp,
+		Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}
 	out.List = make([]Expr, len(x.List))
 	for i, e := range x.List {
 		r, err := resolveExprAfterAggregate(e, agg)
@@ -19128,7 +19129,8 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp}
+	out := &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp,
+		Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts}
 	if x.Subquery != nil {
 		if ctx == nil || ctx.cat == nil {
 			return nil, &PlanError{Pos: x.Pos(), Code: "0A000", Message: "IN (subquery) not supported in this context"}
@@ -19889,7 +19891,7 @@ func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	case *parser.NumericConst:
 		return &NumericConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.StringConst:
-		return &StringConst{pos: x.Pos(), Value: x.Value, BitString: x.BitString}, nil
+		return &StringConst{pos: x.Pos(), Value: x.Value, BitString: x.BitString, Type: literalType(x.BitString)}, nil
 	case *parser.TypedStringLit:
 		return &TypedStringLit{pos: x.Pos(), Type: x.Type, Value: x.Value}, nil
 	case *parser.IntervalLit:
@@ -19941,11 +19943,11 @@ func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		return &ExtractExpr{pos: x.Pos(), Field: x.Field, Source: src, SourceTypeName: exprType(src).Name}, nil
 	case *parser.NullConst:
-		return &NullConst{pos: x.Pos()}, nil
+		return &NullConst{pos: x.Pos(), Type: unknownType()}, nil
 	case *parser.BooleanConst:
 		return &BooleanConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.ParamRef:
-		return &ParamRef{pos: x.Pos(), Number: x.Number}, nil
+		return &ParamRef{pos: x.Pos(), Number: x.Number, Type: paramType(ctx.cat, x.Number)}, nil
 	case *parser.CaseExpr:
 		return resolveCaseExpr(x, ctx)
 	case *parser.ColumnRef:
@@ -21066,6 +21068,9 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			// body still describes its Plan (M0142-0008a-3i-route-a).
 			Subquery:        x.Subquery,
 			List:            list,
+			Quantified:      x.Quantified,
+			SplicedArray:    x.SplicedArray,
+			SplicedCasts:    x.SplicedCasts,
 			IsNonCorrelated: x.IsNonCorrelated,
 		}
 	case *CaseExpr:
@@ -21313,6 +21318,9 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			// body still describes its Plan (M0142-0008a-3i-route-a).
 			Subquery:        x.Subquery,
 			List:            list,
+			Quantified:      x.Quantified,
+			SplicedArray:    x.SplicedArray,
+			SplicedCasts:    x.SplicedCasts,
 			IsNonCorrelated: x.IsNonCorrelated,
 		}
 	case *CaseExpr:

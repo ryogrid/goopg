@@ -351,8 +351,9 @@ func fieldSelectErrPos(x *parser.FieldSelect) int {
 }
 
 // paramDeclaredType walks the catalog wrapper chain (peeling Unwrap, like
-// currentTempOwner) for the declared type of parameter $n — set only while
-// a SQL function body is planned (catalog.SearchPathCatalog.ParamTypes).
+// currentTempOwner) for the declared type of parameter $n — set for a SQL
+// function body, PREPARE's type list and the Parse message's type OIDs
+// (catalog.SearchPathCatalog.ParamTypes).
 func paramDeclaredType(cat catalog.Catalog, n int) (catalog.Type, bool) {
 	type carrier interface {
 		ParamDeclaredType(n int) (catalog.Type, bool)
@@ -371,4 +372,21 @@ func paramDeclaredType(cat catalog.Catalog, n int) (catalog.Type, bool) {
 		cat = u.Unwrap()
 	}
 	return catalog.Type{}, false
+}
+
+// paramType is the type a ParamRef records: the declared one, or "unknown".
+func paramType(cat catalog.Catalog, n int) catalog.Type {
+	if t, ok := paramDeclaredType(cat, n); ok {
+		return t
+	}
+	return unknownType()
+}
+
+// literalType is the type of a quoted literal: B'…' and X'…' are bit, anything
+// else is unknown until coerced.
+func literalType(bitString bool) catalog.Type {
+	if bitString {
+		return catalog.Type{Name: "bit"}
+	}
+	return unknownType()
 }

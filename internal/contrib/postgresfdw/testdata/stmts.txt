@@ -1,0 +1,45 @@
+# Name, statement
+base	SELECT x, z FROM fs WHERE x > 1
+base_order	SELECT x FROM fs ORDER BY x DESC, w NULLS FIRST
+base_order_expr	SELECT x FROM fs ORDER BY x + 1
+base_limit	SELECT x FROM fs ORDER BY x LIMIT 10 OFFSET 5
+base_limit_only	SELECT x FROM fs LIMIT 10
+base_whole_row	SELECT fs FROM fs
+base_ctid	SELECT ctid, x FROM fs
+base_no_columns	SELECT FROM fs
+base_for_update	SELECT x FROM fs WHERE x = 1 FOR UPDATE
+base_for_share	SELECT x FROM fs FOR SHARE
+base_for_no_key_update	SELECT x FROM fs FOR NO KEY UPDATE
+base_for_key_share	SELECT x FROM fs FOR KEY SHARE
+join_inner	SELECT a.x, b.y FROM fs a JOIN fs b ON a.x = b.x WHERE a.w > 1
+join_left	SELECT a.x, b.y FROM fs a LEFT JOIN fs b ON a.x = b.x AND b.w > 1
+join_left_where	SELECT a.x, b.y FROM fs a LEFT JOIN fs b ON a.x = b.x WHERE a.w > 1
+join_right	SELECT a.x, b.y FROM fs a RIGHT JOIN fs b ON a.x = b.x AND a.w > 1
+join_full	SELECT a.x, b.y FROM fs a FULL JOIN fs b ON a.x = b.x
+join_full_subquery	SELECT a.x, b.y FROM (SELECT x, y FROM fs WHERE w > 1) a FULL JOIN (SELECT x, y FROM fs WHERE w < 5) b ON a.x = b.x
+join_semi	SELECT a.x FROM fs a WHERE a.w > 1 AND EXISTS (SELECT 1 FROM fs b WHERE a.x < b.x AND b.w > 2)
+join_three	SELECT a.x, b.y, c.z FROM (fs a LEFT JOIN fs b ON a.x = b.x) LEFT JOIN fs c ON b.x = c.x
+join_whole_row	SELECT a, b.x FROM fs a LEFT JOIN fs b ON a.x = b.x
+join_cross	SELECT a.x, b.x FROM fs a CROSS JOIN fs b WHERE a.x < 3
+join_order_limit	SELECT a.x, b.y FROM fs a JOIN fs b ON a.x = b.x ORDER BY a.x LIMIT 3
+join_for_update	SELECT a.x, b.y FROM fs a JOIN fs b ON a.x = b.x FOR UPDATE OF a
+group_by	SELECT w, sum(x) FROM fs WHERE x > 1 GROUP BY w
+group_having	SELECT w, sum(x) FROM fs GROUP BY w HAVING sum(x) > 2
+group_order	SELECT w, count(*) FROM fs GROUP BY w ORDER BY w
+group_expr	SELECT w + 1, count(*) FROM fs GROUP BY w + 1
+group_hidden	SELECT count(*) FROM fs GROUP BY w
+group_join	SELECT a.w, sum(b.x) FROM fs a JOIN fs b ON a.x = b.x GROUP BY a.w
+insert	INSERT INTO fs VALUES (1, 'a', 'b', 2)
+insert_returning	INSERT INTO fs (x, y) VALUES (1, 'a') RETURNING x, w
+insert_nothing	INSERT INTO fs (x, y) VALUES (1, 'a') ON CONFLICT DO NOTHING
+insert_default	INSERT INTO fs DEFAULT VALUES
+update	UPDATE fs SET y = 'a', w = 2 WHERE x = random()
+update_returning	UPDATE fs SET y = 'a' WHERE x = random() RETURNING x, y
+delete	DELETE FROM fs WHERE x = random()
+delete_returning	DELETE FROM fs WHERE x = random() RETURNING x
+direct_update	UPDATE fs SET y = 'a', w = w + 1 WHERE x = 1
+direct_update_returning	UPDATE fs SET y = NULL WHERE x = 1 RETURNING x, y
+direct_delete	DELETE FROM fs WHERE x = 1 RETURNING w
+direct_update_join	UPDATE fs SET y = b.y FROM fs b WHERE fs.x = b.x
+direct_update_join_returning	UPDATE fs SET y = b.y FROM fs b WHERE fs.x = b.x AND b.w > 1 RETURNING fs.x, b.z
+direct_delete_join	DELETE FROM fs USING fs b WHERE fs.x = b.x RETURNING fs.x

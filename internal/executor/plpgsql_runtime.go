@@ -1331,6 +1331,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
+	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
 	frame := newPLpgSQLFrame()
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
@@ -1651,6 +1652,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	// not the parent's accumulated notices. M0100-0005.
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
+	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
 	frame := newPLpgSQLFrame()
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}

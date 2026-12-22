@@ -1,0 +1,712 @@
+// Package rexpr turns goopg's planner expressions into PostgreSQL's analysed
+// expression trees: every operator, function, type and collation resolved to
+// its OID, with the coercions parse analysis would insert. Whether an
+// expression may run on a remote server, and how it is spelled there, depends
+// on exactly those properties (docs/design/postgres-fdw/07).
+//
+// Whatever cannot be resolved with certainty fails to resolve; the caller then
+// evaluates the expression locally.
+package rexpr
+
+import (
+	_ "embed"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// FirstGenbkiObjectID is transam.h's: OIDs below it are assigned by hand in
+// the .dat files and are the same on every server.
+const FirstGenbkiObjectID = 10000
+
+// TypeInfo is the part of a pg_type row resolution reads.
+type TypeInfo struct {
+	OID       uint32
+	Name      string
+	Schema    string // "" = pg_catalog
+	Len       int
+	Category  byte
+	Preferred bool
+	TypType   byte
+	Elem      uint32
+	Array     uint32
+	BaseType  uint32
+	Typmod    int32
+	Collation uint32
+	Subscript byte // 'a' array, 'r' raw array, 'o' other handler, '-' none
+	HasTypmod bool // typmodin
+}
+
+// ProcInfo is the part of a pg_proc row resolution reads.
+type ProcInfo struct {
+	OID      uint32
+	Name     string
+	Schema   string // "" = pg_catalog
+	Kind     byte
+	Volatile byte
+	Strict   bool
+	RetSet   bool
+	Variadic uint32 // element type, 0 = not variadic
+	Defaults int
+	RetType  uint32
+	SQL      bool // LANGUAGE sql: the planner may inline it
+	ArgTypes []uint32
+}
+
+// OperInfo is the part of a pg_operator row resolution reads.
+type OperInfo struct {
+	OID        uint32
+	Name       string
+	Schema     string // "" = pg_catalog
+	Kind       byte   // 'b' or 'l'
+	Left       uint32
+	Right      uint32
+	Result     uint32
+	Commutator uint32
+	Negator    uint32
+	Code       uint32
+}
+
+type castInfo struct {
+	fn      uint32
+	context byte // 'i', 'a', 'e'
+	method  byte // 'f', 'i', 'b'
+}
+
+type aggInfo struct {
+	kind   byte // 'n', 'o', 'h'
+	direct int
+}
+
+type rangeInfo struct {
+	oid, sub, multi, coll uint32
+}
+
+// btreeOps are the members of a type's default btree operator class.
+type btreeOps struct{ lt, eq, gt uint32 }
+
+type syscat struct {
+	types      map[uint32]*TypeInfo
+	typeByName map[string]*TypeInfo
+	procs      map[uint32]*ProcInfo
+	procByName map[string][]*ProcInfo
+	opers      map[uint32]*OperInfo
+	operByName map[string][]*OperInfo
+	casts      map[[2]uint32]castInfo
+	aggs       map[uint32]aggInfo
+	ranges     []rangeInfo
+	colls      map[uint32]string
+	collByName map[string]uint32
+	btree      map[uint32]btreeOps
+}
+
+//go:embed syscat.tsv
+var syscatTSV string
+
+var builtins = sync.OnceValue(loadSyscat)
+
+// loadSyscat parses syscat.tsv; gen-syscat.sh documents the columns.
+func loadSyscat() *syscat {
+	s := &syscat{
+		types: map[uint32]*TypeInfo{}, typeByName: map[string]*TypeInfo{},
+		procs: map[uint32]*ProcInfo{}, procByName: map[string][]*ProcInfo{},
+		opers: map[uint32]*OperInfo{}, operByName: map[string][]*OperInfo{},
+		casts: map[[2]uint32]castInfo{}, aggs: map[uint32]aggInfo{},
+		colls: map[uint32]string{}, collByName: map[string]uint32{},
+		btree: map[uint32]btreeOps{},
+	}
+	for _, line := range strings.Split(strings.TrimRight(syscatTSV, "\n"), "\n") {
+		f := strings.Split(line, "\t")
+		oid := func(i int) uint32 {
+			n, err := strconv.ParseUint(f[i], 10, 32)
+			if err != nil {
+				panic("syscat.tsv: " + line)
+			}
+			return uint32(n)
+		}
+		num := func(i int) int {
+			n, err := strconv.Atoi(f[i])
+			if err != nil {
+				panic("syscat.tsv: " + line)
+			}
+			return n
+		}
+		switch f[0] {
+		case "T":
+			t := &TypeInfo{OID: oid(1), Name: f[2], Len: num(3), Category: f[4][0], Preferred: f[5] == "t", TypType: f[6][0],
+				Elem: oid(7), Array: oid(8), BaseType: oid(9), Typmod: int32(num(10)), Collation: oid(11), Subscript: f[12][0], HasTypmod: f[13] == "t"}
+			s.types[t.OID] = t
+			s.typeByName[t.Name] = t
+		case "P":
+			p := &ProcInfo{OID: oid(1), Name: f[2], Kind: f[3][0], Volatile: f[4][0], Strict: f[5] == "t", RetSet: f[6] == "t",
+				Variadic: oid(7), Defaults: num(8), RetType: oid(9), SQL: f[10] == "t"}
+			if f[11] != "" {
+				for _, a := range strings.Split(f[11], ",") {
+					n, _ := strconv.ParseUint(a, 10, 32)
+					p.ArgTypes = append(p.ArgTypes, uint32(n))
+				}
+			}
+			s.procs[p.OID] = p
+			s.procByName[p.Name] = append(s.procByName[p.Name], p)
+		case "O":
+			o := &OperInfo{OID: oid(1), Name: f[2], Kind: f[3][0], Left: oid(4), Right: oid(5), Result: oid(6),
+				Commutator: oid(7), Negator: oid(8), Code: oid(9)}
+			s.opers[o.OID] = o
+			s.operByName[o.Name] = append(s.operByName[o.Name], o)
+		case "C":
+			s.casts[[2]uint32{oid(1), oid(2)}] = castInfo{fn: oid(3), context: f[4][0], method: f[5][0]}
+		case "A":
+			s.aggs[oid(1)] = aggInfo{kind: f[2][0], direct: num(3)}
+		case "R":
+			s.ranges = append(s.ranges, rangeInfo{oid: oid(1), sub: oid(2), multi: oid(3), coll: oid(4)})
+		case "L":
+			s.colls[oid(1)] = f[2]
+			s.collByName[f[2]] = oid(1)
+		case "B":
+			s.btree[oid(1)] = btreeOps{lt: oid(2), eq: oid(3), gt: oid(4)}
+		}
+	}
+	return s
+}
+
+// Catalog answers resolution's catalog lookups: the built-in rows from
+// PostgreSQL's own catalogs, user objects from goopg's.
+type Catalog struct {
+	*syscat
+	cat  catalog.Catalog
+	mem  *catalog.InMemory
+	db   uint32
+	path []string // schemas searched for unqualified names
+
+	userCasts map[[2]uint32]castInfo
+	// castsUnknown: a CREATE CAST names a type that cannot be identified, so
+	// no coercion decision is certain.
+	castsUnknown bool
+}
+
+// NewCatalog wraps a session's catalog. A nil cat knows only built-in objects.
+func NewCatalog(cat catalog.Catalog) *Catalog {
+	c := &Catalog{syscat: builtins(), cat: cat, db: catalog.DefaultDBOid, path: []string{"public"}}
+	for cur := cat; cur != nil; {
+		switch x := cur.(type) {
+		case *catalog.InMemory:
+			c.mem = x
+			c.loadUserCasts()
+			return c
+		case *catalog.SearchPathCatalog:
+			c.db = catalog.NamespaceDBOid(x.DBOid)
+			if x.GetSchemas != nil {
+				c.path = x.GetSchemas()
+			}
+		}
+		u, ok := cur.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			return c
+		}
+		cur = u.Unwrap()
+	}
+	return c
+}
+
+func (c *Catalog) loadUserCasts() {
+	for _, uc := range c.mem.ListCasts() {
+		src, dst := c.typeByGoopgName(catalog.Type{Name: uc.SourceType}), c.typeByGoopgName(catalog.Type{Name: uc.TargetType})
+		if src == 0 || dst == 0 || uc.Method == "" {
+			c.castsUnknown = true
+			continue
+		}
+		ci := castInfo{fn: uc.FuncOID, context: 'e', method: uc.Method[0]}
+		if uc.Context != "" {
+			ci.context = uc.Context[0]
+		}
+		if c.userCasts == nil {
+			c.userCasts = map[[2]uint32]castInfo{}
+		}
+		c.userCasts[[2]uint32{src, dst}] = ci
+	}
+}
+
+func (c *Catalog) cast(src, dst uint32) (castInfo, bool) {
+	if ci, ok := c.casts[[2]uint32{src, dst}]; ok {
+		return ci, true
+	}
+	ci, ok := c.userCasts[[2]uint32{src, dst}]
+	return ci, ok
+}
+
+func (c *Catalog) schemaName(oid uint32) string {
+	if oid == 0 {
+		return "public"
+	}
+	if c.mem != nil {
+		if n := c.mem.SchemaNameForOID(oid); n != "" {
+			return n
+		}
+	}
+	return "public"
+}
+
+// Type returns the type's row, or nil.
+func (c *Catalog) Type(oid uint32) *TypeInfo {
+	if t := c.types[oid]; t != nil {
+		return t
+	}
+	if c.mem == nil || oid < FirstGenbkiObjectID {
+		return nil
+	}
+	arrayOf := func(elem uint32, name, schema string, coll uint32) *TypeInfo {
+		return &TypeInfo{OID: oid, Name: "_" + name, Schema: schema, Len: -1, Category: 'A', TypType: 'b', Elem: elem, Typmod: -1, Collation: coll, Subscript: 'a'}
+	}
+	if e, ok := c.mem.LookupEnumByOID(oid); ok {
+		return &TypeInfo{OID: oid, Name: e.Name, Schema: c.schemaName(e.NamespaceOID), Len: 4, Category: 'E', TypType: 'e', Array: e.ArrayOID, Typmod: -1, Subscript: '-'}
+	}
+	if e, ok := c.mem.LookupEnumByArrayOID(oid); ok {
+		return arrayOf(e.OID, e.Name, c.schemaName(e.NamespaceOID), 0)
+	}
+	if r, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
+		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
+	}
+	if r, ok := c.mem.LookupCompositeTypeByArrayOID(oid); ok {
+		return arrayOf(r.OID, r.Name, c.schemaName(r.NamespaceOID), 0)
+	}
+	if r, ok := c.mem.LookupRangeTypeByOID(oid); ok {
+		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'R', TypType: 'r', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
+	}
+	if r, ok := c.mem.LookupRangeTypeByArrayOID(oid); ok {
+		return arrayOf(r.OID, r.Name, c.schemaName(r.NamespaceOID), 0)
+	}
+	if r, ok := c.mem.LookupRangeTypeByMultirangeOID(oid); ok {
+		return &TypeInfo{OID: oid, Name: r.MultirangeName, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'R', TypType: 'm', Array: r.MultirangeArrayOID, Typmod: -1, Subscript: '-'}
+	}
+	if d, ok := c.mem.LookupDomainByOID(oid); ok {
+		base := d.BaseOID
+		if base == 0 {
+			base = c.typeByGoopgName(d.Base)
+		}
+		b := c.Type(base)
+		if b == nil {
+			return nil
+		}
+		coll := b.Collation
+		if d.Collation != 0 {
+			coll = d.Collation
+		}
+		return &TypeInfo{OID: oid, Name: d.Name, Schema: c.schemaName(d.EffectiveTypeNamespace()), Len: b.Len, Category: b.Category, TypType: 'd', Array: d.ArrayOID,
+			BaseType: base, Typmod: c.columnTypmod(base, d.Base.Args), Collation: coll, Subscript: '-'}
+	}
+	if d, ok := c.mem.LookupDomainByArrayOID(oid); ok {
+		if t := c.Type(d.OID); t != nil {
+			return arrayOf(d.OID, d.Name, t.Schema, t.Collation)
+		}
+	}
+	return nil
+}
+
+// typeAliases are the spellings goopg stores for built-in types besides
+// pg_type.typname.
+var typeAliases = map[string]string{
+	"boolean": "bool", "integer": "int4", "int": "int4", "smallint": "int2", "bigint": "int8",
+	"serial": "int4", "serial4": "int4", "smallserial": "int2", "serial2": "int2", "bigserial": "int8", "serial8": "int8",
+	"real": "float4", "double precision": "float8", "decimal": "numeric", "dec": "numeric",
+	"character varying": "varchar", "character": "bpchar", "bit varying": "varbit", `"char"`: "char",
+	"timestamp without time zone": "timestamp", "timestamp with time zone": "timestamptz",
+	"time without time zone": "time", "time with time zone": "timetz",
+}
+
+// typeByGoopgName is the OID of a goopg type, 0 when it is not certain which
+// type the name means.
+func (c *Catalog) typeByGoopgName(t catalog.Type) uint32 {
+	name, isArray := t.Name, t.IsArray
+	for strings.HasSuffix(name, "[]") {
+		name, isArray = strings.TrimSpace(strings.TrimSuffix(name, "[]")), true
+	}
+	name = strings.TrimPrefix(name, "pg_catalog.")
+	if a, ok := typeAliases[strings.ToLower(name)]; ok {
+		name = a
+	}
+	oid := uint32(0)
+	if b := c.typeByName[strings.ToLower(name)]; b != nil && !strings.HasPrefix(name, "_") {
+		if isArray {
+			return b.Array
+		}
+		return b.OID
+	} else if b != nil {
+		oid = b.OID // an array type by its own name
+	} else {
+		return c.userType(name, isArray)
+	}
+	if isArray {
+		return 0
+	}
+	return oid
+}
+
+// userType finds a user-defined type by goopg's name for it. goopg's registries
+// answer by name alone, so a name that two kinds share stays unresolved.
+func (c *Catalog) userType(name string, isArray bool) uint32 {
+	if c.mem == nil || name == "" || strings.Contains(name, ".") {
+		return 0
+	}
+	var found []uint32
+	add := func(oid, array uint32) {
+		if isArray {
+			oid = array
+		}
+		found = append(found, oid)
+	}
+	if e, ok := c.mem.LookupEnum(name, c.db); ok && e != nil {
+		add(e.OID, e.ArrayOID)
+	}
+	if d, ok := c.mem.LookupDomain(name, c.db); ok && d != nil {
+		add(d.OID, d.ArrayOID)
+	}
+	if r := c.mem.LookupCompositeType(name, c.db); r != nil {
+		add(r.OID, r.ArrayOID)
+	}
+	if r, ok := c.mem.LookupRangeType(name, c.db); ok && r != nil {
+		add(r.OID, r.ArrayOID)
+	}
+	if r, ok := c.mem.LookupRangeTypeByMultirangeName(name, c.db); ok && r != nil {
+		add(r.MultirangeOID, r.MultirangeArrayOID)
+	}
+	if len(found) != 1 {
+		return 0
+	}
+	return found[0]
+}
+
+// Proc returns the function's row, or nil.
+func (c *Catalog) Proc(oid uint32) *ProcInfo {
+	if p := c.procs[oid]; p != nil {
+		return p
+	}
+	if c.cat == nil || oid < FirstGenbkiObjectID {
+		return nil
+	}
+	if a, ok := c.cat.LookupUserAggregateByOID(oid); ok && a != nil {
+		return c.userAggregate(a)
+	}
+	if rs := c.cat.Routines(); rs != nil {
+		if r := rs.LookupByOID(oid); r != nil {
+			return c.routine(r)
+		}
+	}
+	return nil
+}
+
+// routine converts a CREATE FUNCTION entry; nil when one of its types is not
+// certain or it has features resolution does not model.
+func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
+	if r.OID == 0 || r.Aggregate != nil || r.KindChar == "a" || r.IsProcedure || r.ReturnsTable {
+		return nil
+	}
+	p := &ProcInfo{OID: r.OID, Name: r.Name, Schema: r.Schema, Kind: 'f', Volatile: 'v', Strict: r.Strict, RetSet: r.ReturnsSet, SQL: r.Language == "sql"}
+	if r.IsWindow {
+		p.Kind = 'w'
+	}
+	if r.Volatile != "" {
+		p.Volatile = r.Volatile[0]
+	}
+	if p.Schema == "" {
+		p.Schema = "public"
+	}
+	typ := func(t catalog.Type, oids []uint32, i int) uint32 {
+		if i < len(oids) && oids[i] != 0 {
+			return oids[i]
+		}
+		if o := pseudoTypes[strings.ToLower(t.Name)]; o != 0 && !t.IsArray {
+			return o
+		}
+		return c.typeByGoopgName(t)
+	}
+	for i, t := range r.ArgTypes {
+		mode := "i"
+		if i < len(r.ArgModes) && r.ArgModes[i] != "" {
+			mode = r.ArgModes[i]
+		}
+		if mode == "o" || mode == "t" {
+			continue
+		}
+		oid := typ(t, r.ArgTypeOIDs, i)
+		if oid == 0 {
+			return nil
+		}
+		if mode == "v" {
+			at := c.Type(oid)
+			if at == nil || at.Elem == 0 {
+				return nil
+			}
+			p.Variadic = at.Elem
+		}
+		if i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" {
+			p.Defaults++
+		}
+		p.ArgTypes = append(p.ArgTypes, oid)
+	}
+	if p.RetType = typ(r.ReturnType, []uint32{r.ReturnTypeOID}, 0); p.RetType == 0 {
+		return nil
+	}
+	return p
+}
+
+var pseudoTypes = map[string]uint32{
+	"record": 2249, "cstring": 2275, "any": anyOID, `"any"`: anyOID, "anyarray": anyArrayOID, "void": 2278, "trigger": 2279,
+	"anyelement": anyElementOID, "anynonarray": anyNonArrayOID, "anyenum": anyEnumOID, "anyrange": anyRangeOID,
+	"anymultirange": anyMultirangeOID, "anycompatible": anyCompatibleOID, "anycompatiblearray": anyCompatibleArrayOID,
+	"anycompatiblenonarray": anyCompatibleNonArrayOID, "anycompatiblerange": anyCompatibleRangeOID,
+	"anycompatiblemultirange": anyCompatibleMultirangeOID, "internal": 2281,
+}
+
+// Oper returns the operator's row, or nil.
+func (c *Catalog) Oper(oid uint32) *OperInfo {
+	if o := c.opers[oid]; o != nil {
+		return o
+	}
+	if c.mem == nil || oid < FirstGenbkiObjectID {
+		return nil
+	}
+	if u := c.mem.LookupUserOperatorByOID(oid); u != nil {
+		return c.userOper(u)
+	}
+	return nil
+}
+
+func (c *Catalog) userOper(u *catalog.UserOperator) *OperInfo {
+	o := &OperInfo{OID: u.OID, Name: u.Name, Schema: c.schemaName(u.NamespaceOID), Kind: 'b', Commutator: u.CommutatorOID, Negator: u.NegatorOID, Code: u.FuncOID}
+	if u.LeftType == "" {
+		o.Kind = 'l'
+	} else if o.Left = c.typeByGoopgName(catalog.Type{Name: u.LeftType}); o.Left == 0 {
+		return nil
+	}
+	if o.Right = c.typeByGoopgName(catalog.Type{Name: u.RightType}); o.Right == 0 {
+		return nil
+	}
+	p := c.Proc(o.Code)
+	if p == nil {
+		return nil
+	}
+	o.Result = p.RetType
+	return o
+}
+
+// Coll returns the collation's schema ("" = pg_catalog) and name.
+func (c *Catalog) Coll(oid uint32) (schema, name string, ok bool) {
+	if n, ok := c.colls[oid]; ok {
+		return "", n, true
+	}
+	if c.mem == nil {
+		return "", "", false
+	}
+	for _, u := range c.mem.ListUserCollations() {
+		if u.OID == oid {
+			return c.schemaName(u.NamespaceOID), u.Name, true
+		}
+	}
+	return "", "", false
+}
+
+// collByGoopgName is the OID of a bare collation name, 0 when unknown. The
+// parser drops a COLLATE clause's schema, so a name that both a built-in and a
+// user collation carry stays unresolved.
+func (c *Catalog) collByGoopgName(name string) uint32 {
+	oid := c.collByName[name]
+	if c.mem == nil {
+		return oid
+	}
+	for _, u := range c.mem.ListUserCollationsForDBOid(c.db) {
+		if u.Name == name {
+			if oid != 0 {
+				return 0
+			}
+			oid = u.OID
+		}
+	}
+	return oid
+}
+
+// schemaPosition is the search path position of schema, -1 when it is not on
+// the path. pg_catalog comes first unless the path names it.
+func (c *Catalog) schemaPosition(schema string) int {
+	if schema == "" || schema == "pg_catalog" {
+		schema = "pg_catalog"
+	}
+	hasCatalog := false
+	for i, s := range c.path {
+		if s == schema {
+			return i + 1
+		}
+		hasCatalog = hasCatalog || s == "pg_catalog"
+	}
+	if schema == "pg_catalog" && !hasCatalog {
+		return 0
+	}
+	return -1
+}
+
+// getBaseTypeAndTypmod is lsyscache.c's: the type below any domains.
+func (c *Catalog) getBaseTypeAndTypmod(oid uint32, typmod *int32) uint32 {
+	for {
+		t := c.Type(oid)
+		if t == nil || t.TypType != 'd' {
+			return oid
+		}
+		oid = t.BaseType
+		*typmod = t.Typmod
+	}
+}
+
+func (c *Catalog) getBaseType(oid uint32) uint32 {
+	typmod := int32(-1)
+	return c.getBaseTypeAndTypmod(oid, &typmod)
+}
+
+// getElementType is get_element_type: 0 unless oid is a true array type.
+func (c *Catalog) getElementType(oid uint32) uint32 {
+	if t := c.Type(oid); t != nil && t.Subscript == 'a' {
+		return t.Elem
+	}
+	return 0
+}
+
+func (c *Catalog) getBaseElementType(oid uint32) uint32 { return c.getElementType(c.getBaseType(oid)) }
+
+func (c *Catalog) isArray(oid uint32) bool { return c.getElementType(oid) != 0 }
+
+func (c *Catalog) typType(oid uint32) byte {
+	if t := c.Type(oid); t != nil {
+		return t.TypType
+	}
+	return 0
+}
+
+func (c *Catalog) typCollation(oid uint32) uint32 {
+	if t := c.Type(oid); t != nil {
+		return t.Collation
+	}
+	return 0
+}
+
+func (c *Catalog) category(oid uint32) (cat byte, preferred bool) {
+	if t := c.Type(oid); t != nil {
+		return t.Category, t.Preferred
+	}
+	return 0, false
+}
+
+func (c *Catalog) isPreferred(category byte, oid uint32) bool {
+	cat, pref := c.category(oid)
+	return pref && (category == cat || category == 0)
+}
+
+func (c *Catalog) rangeByOID(oid uint32) (rangeInfo, bool) {
+	for _, r := range c.ranges {
+		if r.oid == oid {
+			return r, true
+		}
+	}
+	return rangeInfo{}, false
+}
+
+func (c *Catalog) rangeByMultirange(oid uint32) (rangeInfo, bool) {
+	for _, r := range c.ranges {
+		if r.multi == oid {
+			return r, true
+		}
+	}
+	return rangeInfo{}, false
+}
+
+// defaultBtreeOps is lookup_type_cache's TYPECACHE_LT/EQ/GT_OPR: the default
+// btree operator class of the type or of what it is binary-coercible to
+// (GetDefaultOpClass).
+func (c *Catalog) defaultBtreeOps(typeOID uint32) (btreeOps, bool) {
+	typeOID = c.getBaseType(typeOID)
+	if b, ok := c.btree[typeOID]; ok {
+		return b, true
+	}
+	cat, _ := c.category(typeOID)
+	var found btreeOps
+	n, preferred := 0, 0
+	for in, b := range c.btree {
+		if !c.IsBinaryCoercible(typeOID, in) {
+			continue
+		}
+		if c.isPreferred(cat, in) {
+			if preferred++; preferred == 1 {
+				found, n = b, 1
+			}
+		} else if preferred == 0 {
+			if n++; n == 1 {
+				found = b
+			}
+		}
+	}
+	if preferred > 1 || preferred == 0 && n != 1 {
+		return btreeOps{}, false
+	}
+	return found, true
+}
+
+// SortOperators returns the type's default `<`, `=` and `>` operators, the
+// ones ORDER BY ... ASC and DESC stand for.
+func (c *Catalog) SortOperators(typeOID uint32) (lt, eq, gt uint32, ok bool) {
+	b, ok := c.defaultBtreeOps(typeOID)
+	return b.lt, b.eq, b.gt, ok
+}
+
+func (c *Catalog) userRoutines(name string) []*catalog.Routine {
+	if c.cat == nil {
+		return nil
+	}
+	rs := c.cat.Routines()
+	if rs == nil {
+		return nil
+	}
+	var out []*catalog.Routine
+	for _, r := range rs.LookupByName(parser.ObjectName{Name: name}) {
+		if r.Name == name && !r.IsProcedure {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// userAggregate converts a CREATE AGGREGATE entry; nil when a type is not
+// certain.
+func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
+	if a.OID == 0 || a.Variadic {
+		return nil
+	}
+	p := &ProcInfo{OID: a.OID, Name: a.Name, Schema: c.schemaName(a.NamespaceOID), Kind: 'a', Volatile: 'i'}
+	for _, n := range a.ArgTypes {
+		t := c.typeByGoopgName(catalog.Type{Name: n})
+		if t == 0 {
+			return nil
+		}
+		p.ArgTypes = append(p.ArgTypes, t)
+	}
+	state := c.typeByGoopgName(catalog.Type{Name: a.SType})
+	if state == 0 {
+		return nil
+	}
+	if a.FinalFunc == "" {
+		p.RetType = state
+		return p
+	}
+	schema, name := "", a.FinalFunc
+	if i := strings.IndexByte(name, '.'); i >= 0 {
+		schema, name = name[:i], name[i+1:]
+	}
+	for _, cd := range c.functions(schema, name, 1, false) {
+		if cd.args[0] == state && cd.ndefault == 0 {
+			if f := c.Proc(cd.oid); f != nil && !isPolymorphic(f.RetType) {
+				p.RetType = f.RetType
+				return p
+			}
+		}
+	}
+	return nil
+}

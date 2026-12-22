@@ -50,7 +50,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// sessions with their own SETs share the cache under their own entry
 	// instead of bypassing it. Hoisted: Get and Put below must use the
 	// identical key.
-	cacheFP := sessionPlannerFingerprint(sess)
+	declared := boundParamTypes(params)
+	cacheFP := extendedPlanFingerprint(sess, declared)
 	var node optimizer.Node
 	var stmt parser.Stmt // nil on a cache hit
 	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
@@ -178,7 +179,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			s.discardAllSessionState(connTx, nil)
 		}
 		var perr error
-		node, perr = optimizer.PlanWithSettings(stmt, withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), sessionPlannerSettings(sess))
+		node, perr = optimizer.PlanWithSettings(stmt, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared), sessionPlannerSettings(sess))
 		if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
 		}

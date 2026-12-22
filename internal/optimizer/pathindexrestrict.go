@@ -671,6 +671,9 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 	if _, isNum := val.(*NumericConst); isNum && isIntegerLikeType(col.Type.Name) {
 		return false
 	}
+	if comparesBpcharAsText(col.Type, val) {
+		return false
+	}
 	if _, isStr := val.(*StringConst); isStr {
 		if im := inMemoryCat(cat); im != nil {
 			if _, isEnum := im.LookupEnum(col.Type.Name); isEnum {
@@ -679,6 +682,21 @@ func restrictionKeyUsable(cat catalog.Catalog, col catalog.Column, val Expr) boo
 		}
 	}
 	return true
+}
+
+// comparesBpcharAsText reports whether a comparison of a bpchar column with val
+// is text's: val is a text constant, so the operator reads `(col)::text`, which
+// bpchar_ops cannot index. A bpchar probe would also lose rows, 'ab' < 'ab '
+// being true for text and false for bpchar.
+func comparesBpcharAsText(col catalog.Type, val Expr) bool {
+	if col.IsArray || !isBpcharTypeName(col.Name) {
+		return false
+	}
+	if sc, ok := val.(*StringConst); ok {
+		return !sc.IsUntyped()
+	}
+	lit, ok := val.(*TypedStringLit)
+	return ok && (strings.EqualFold(lit.Type, "text") || strings.EqualFold(lit.Type, "varchar"))
 }
 
 // partialIndexUsable reports whether idx may be scanned for a relation whose

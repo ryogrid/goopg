@@ -1,0 +1,366 @@
+int4	1
+int4	 12 
+int4	+5
+int4	-0
+int4	007
+int4	0x1F
+int4	0b101
+int4	1_000
+int4	1.5
+int4	
+int4	abc
+int4	2147483648
+int4	-2147483648
+int4	1e3
+int2	32768
+int2	-32768
+int2	5
+int8	9223372036854775807
+int8	9223372036854775808
+int8	-1
+oid	1
+oid	-1
+oid	4294967295
+oid	4294967296
+oid	+3
+oid	 7 
+float8	1.5
+float8	1
+float8	-0
+float8	0.1
+float8	1e10
+float8	1e15
+float8	1e16
+float8	1e300
+float8	1e-5
+float8	0.0001
+float8	0.00001
+float8	1e400
+float8	NaN
+float8	nan
+float8	inf
+float8	-inf
+float8	Infinity
+float8	+infinity
+float8	 1.5 
+float8	1_0.5
+float8	0x10
+float8	123456789012345678
+float8	.5
+float8	5.
+float8	1e
+float8	3.141592653589793
+float8	1e-310
+float8	1e-400
+float8	1.7976931348623157e308
+float8	100000
+float8	1000000
+float8	123456.789
+float4	1.5
+float4	0.1
+float4	1e10
+float4	16777217
+float4	3.4e38
+float4	1e39
+float4	1e-45
+float4	1e-46
+float4	1e6
+float4	1e7
+float4	123456.789
+float4	-0
+numeric	1
+numeric	1.50
+numeric	-0
+numeric	-0.00
+numeric	0.10
+numeric	.5
+numeric	5.
+numeric	+1.5
+numeric	1e5
+numeric	1.5e-3
+numeric	1.50e1
+numeric	1e-20
+numeric	NaN
+numeric	Infinity
+numeric	-inf
+numeric	inf
+numeric	 1.5 
+numeric	1_000.5
+numeric	0x1F
+numeric	1e
+numeric	
+numeric	abc
+numeric	00012.3400
+numeric	1e131
+numeric	12345678901234567890.123456789
+numeric	1.0E+2
+numeric	- 1
+bool	t
+bool	true
+bool	TRUE
+bool	 yes 
+bool	y
+bool	on
+bool	1
+bool	0
+bool	off
+bool	of
+bool	o
+bool	no
+bool	n
+bool	f
+bool	fals
+bool	2
+bool	
+text	
+text	a b
+text	it's
+bpchar	ab  
+varchar	x  
+name	abc
+name	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+"char"	a
+"char"	
+"char"	ab
+"char"	é
+bytea	abc
+bytea	\\x00ff
+bytea	\\xAB
+bytea	\\x0
+bytea	\\xzz
+bytea	é
+bytea	\\x 01
+bytea	
+varbit	1010
+varbit	b01
+varbit	X1f
+varbit	
+date	2020-01-01
+date	2020-1-1
+date	01/02/2020
+date	20200101
+date	Jan 5 2020
+date	5 January 2020
+date	2020-02-30
+date	2020-01-01 12:00
+date	infinity
+date	-infinity
+date	0001-01-01 BC
+date	10000-01-01
+date	January 8, 99 BC
+date	2020.123
+date	J2451187
+date	
+date	today1
+date	2020-13-01
+date	99-01-08
+date	08-Jan-99
+date	294277-01-01
+time	12:34
+time	12:34:56
+time	12:34:56.789
+time	12:34:56.7891234
+time	1:2:3
+time	040506
+time	4:05 AM
+time	04:05 PM
+time	24:00:00
+time	25:00
+time	23:59:60
+time	allballs
+time	12:34:56+02
+time	T04:05
+time	
+timetz	12:34
+timetz	12:34+02
+timetz	12:34:56.5 PST
+timetz	12:34 America/New_York
+timetz	12:34:56+05:30
+timetz	12:34Z
+timetz	
+timestamp	2020-01-01
+timestamp	2020-01-01 12:34
+timestamp	2020-01-01T12:34:56Z
+timestamp	2020-01-01 12:34:56.789
+timestamp	2020-01-01 12:34:56.7891239
+timestamp	Jan 5 2020 3:04 PM
+timestamp	2020-01-01 24:00:00
+timestamp	2020-01-01 25:00
+timestamp	infinity
+timestamp	0044-03-15 12:00 BC
+timestamp	2020-01-01 12:34:56+05
+timestamp	99999-01-01
+timestamp	20200101T123456
+timestamp	2020-01-01 12:00 PM
+timestamp	epoch
+timestamp	now
+timestamptz	2020-01-01
+timestamptz	2020-07-01
+timestamptz	2020-07-01 12:34
+timestamptz	2020-01-01T12:34:56Z
+timestamptz	2020-01-01 12:34:56.789+05:30
+timestamptz	2020-01-01 12:00 PST
+timestamptz	2020-01-01 12:00 America/Los_Angeles
+timestamptz	2020-03-08 02:30
+timestamptz	2020-11-01 01:30
+timestamptz	infinity
+timestamptz	-infinity
+timestamptz	0044-03-15 12:00 BC
+timestamptz	1883-11-18 12:00
+timestamptz	1800-01-01
+timestamptz	2020-01-01 12:34:56-5
+timestamptz	99999-06-01
+timestamptz	2020-01-01 12:00 UTC
+timestamptz	2020-01-01 12:00+15:59:59
+interval	1 day
+interval	1 year 2 months 3 days 04:05:06.7
+interval	-1 day
+interval	1 day -2 hours
+interval	1.5 days
+interval	1.5 months
+interval	1-2
+interval	1 12:00:00
+interval	P1Y2M3DT4H5M6S
+interval	PT1H
+interval	1 week
+interval	2 decades
+interval	90 minutes
+interval	1 hour 90 seconds
+interval	ago
+interval	1 day ago
+interval	-1 mon +2 days
+interval	0
+interval	
+interval	1
+interval	100:00:00
+interval	00:00:00.000001
+interval	@ 1 minute
+interval	1 millennium
+interval	-1 year -2 mons +3 days
+interval	-04:05:06
+interval	1 year -1 day
+interval	infinity
+interval	-infinity
+interval	1h
+interval	3 mons 2 weeks
+interval	12 months
+interval	1.1 years
+interval	0.7 secs
+interval	1 us
+uuid	a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+uuid	A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+uuid	{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}
+uuid	a0eebc999c0b4ef8bb6d6bb9bd380a11
+uuid	a0ee-bc99-9c0b-4ef8-bb6d-6bb9-bd38-0a11
+uuid	a0eebc99
+uuid	
+macaddr	08:00:2b:01:02:03
+macaddr	08-00-2B-01-02-03
+macaddr	08002b:010203
+macaddr	0800.2b01.0203
+macaddr	08002b010203
+macaddr	xx
+macaddr	08:00:2b:01:02
+inet	192.168.1.1
+inet	192.168.1.0/24
+inet	192.168.1.5/32
+inet	10
+inet	10.1
+inet	::1
+inet	fe80::1/64
+inet	::ffff:1.2.3.4
+inet	300.1.1.1
+inet	192.168.1
+inet	010.001.1.1
+inet	192.168.1.1/33
+json	{"a": 1}
+json	  [1, 2] 
+json	{a:1}
+json	{"a":1,"a":2}
+json	1
+json	
+json	null
+jsonb	{"a": 1}
+jsonb	{"b":1,"a":[1,2]}
+jsonb	  [1, 2,"x"] 
+jsonb	{"a":1,"a":2}
+jsonb	1.50
+jsonb	1e3
+jsonb	1E-2
+jsonb	"\\u00e9"
+jsonb	"a\\nb"
+jsonb	"\\u0000"
+jsonb	{a:1}
+jsonb	{"bb":1,"a":2,"c":null}
+jsonb	true
+jsonb	{}
+jsonb	[]
+jsonb	{"a":{"z":1,"b":[]}}
+jsonb	"\\/"
+jsonb	-0
+jsonb	0.10
+jsonb	
+jsonb	null
+jsonb	12345678901234567890123.4
+jsonb	"a\\u0001"
+int4range	[1,5)
+int4range	[1,5]
+int4range	(1,5)
+int4range	(1,5]
+int4range	empty
+int4range	[1,)
+int4range	(,5)
+int4range	(,)
+int4range	[5,1]
+int4range	[3,3]
+int4range	[3,3)
+int4range	 [1,5) 
+int4range	[1 , 5)
+int4range	EMPTY
+int4range	
+numrange	[1.5,2.5]
+numrange	(1,2)
+numrange	[1.50,)
+numrange	empty
+numrange	(1,1)
+numrange	[1,1]
+daterange	[2020-01-01,2020-01-05]
+daterange	[2020-1-1,infinity)
+daterange	(,2020-01-01)
+daterange	empty
+int8range	[1,5]
+int8range	empty
+int4[]	{}
+int4[]	{1,2}
+int4[]	 { 1 , 2 } 
+int4[]	{1,NULL,null}
+int4[]	{"1",2}
+int4[]	{{1,2},{3,4}}
+int4[]	[2:3]={1,2}
+int4[]	{1,}
+int4[]	1,2
+int4[]	{1,2
+int4[]	{ }
+int4[]	{0x1F}
+text[]	{a,b}
+text[]	{"a b",c}
+text[]	{ a b , c }
+text[]	{"NULL",NULL,null}
+text[]	{"a\\"b","c\\\\d"}
+text[]	{a\\,b}
+text[]	{"",x}
+text[]	{a""}
+text[]	{a"b"}
+text[]	{it's}
+text[]	{é}
+text[]	{"{}"}
+text[]	{a{b}
+numeric[]	{1.50,2}
+numeric[]	{1e3}
+date[]	{2020-01-01,2020-1-2}
+timestamp[]	{2020-01-01,"2020-01-01 12:00"}
+bool[]	{t,false}
+float8[]	{1.50,1e20}
+varchar[]	{a," b "}
+uuid[]	{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}
+interval[]	{1 day,"01:00:00"}

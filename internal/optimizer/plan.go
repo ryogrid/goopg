@@ -135,10 +135,29 @@ type StringConst struct {
 	Value string
 	// BitString: a B'...' / X'...' literal, typed bit (M0149-0001h1a1).
 	BitString bool
+	// Type is the literal's resolved type. A quoted literal of the query is
+	// "unknown" until coercion settles it; the constant text concatenation
+	// folds to is "text". The difference decides comparisons: `bpchar_col =
+	// 'ab '` compares as bpchar, `bpchar_col = 'ab'||' '` as text. A zero Type
+	// means the node's maker recorded none; it is treated as a query literal.
+	Type catalog.Type
 }
 
 func (e *StringConst) Pos() int { return e.pos }
 func (*StringConst) exprNode()  {}
+
+// IsUntyped reports whether e plays PG's unknown-type literal: the other
+// operand's type decides how it is read.
+func (e *StringConst) IsUntyped() bool {
+	return e.Type.Name == "" || e.Type.Name == UnknownTypeName
+}
+
+// UnknownTypeName is pg_type's "unknown": the type of a quoted literal, a NULL
+// or a parameter that parse analysis has not settled. It is distinct from an
+// empty type name, which says that nobody recorded the type.
+const UnknownTypeName = "unknown"
+
+func unknownType() catalog.Type { return catalog.Type{Name: UnknownTypeName} }
 
 // NumericConst carries a verbatim NUMERIC / decimal literal (e.g.
 // `123.45`, `1e-5`). v0 treats the value as opaque text — the
@@ -271,8 +290,16 @@ type InExpr struct {
 	// Subquery is the UNPLANNED parser body `Plan` was built from, when the
 	// source is a subquery — see ExistsExpr.Subquery for why it is retained
 	// and why nothing reads it yet (M0142-0008a-3i-route-a step 1).
-	Subquery        *parser.SelectStmt
-	List            []Expr
+	Subquery *parser.SelectStmt
+	List     []Expr
+	// Quantified marks the `op ANY|ALL (...)` spelling and SplicedArray its
+	// direct `ANY (ARRAY[...])` form, whose elements are in List
+	// (parser.InExpr, as SplicedCasts). Both fix how List is typed: an IN list takes the common
+	// type of the operand and its items (transformAExprIn), ARRAY[...] that of
+	// its elements alone, and any other quantified operand is one array.
+	Quantified      bool
+	SplicedArray    bool
+	SplicedCasts    []string
 	IsNonCorrelated bool
 	// UnknownEqFalse is subplan->unknownEqFalse (subselect.c
 	// build_subplan): the ANY was produced from a two-valued EXISTS, so a
@@ -487,7 +514,13 @@ func (e *CaseExpr) Pos() int { return e.pos }
 func (*CaseExpr) exprNode()  {}
 
 // NullConst — SQL NULL.
-type NullConst struct{ pos int }
+type NullConst struct {
+	pos int
+	// Type is the NULL's resolved type: "unknown" for the query's own NULL, the
+	// operator's result type for one a strict operator folded to, and zero when
+	// that type could not be determined.
+	Type catalog.Type
+}
 
 func (e *NullConst) Pos() int { return e.pos }
 func (*NullConst) exprNode()  {}
@@ -626,6 +659,9 @@ func NullTestsContradict(lead IndexNullTest, extras []ExtraIndexNullTest) bool {
 type ParamRef struct {
 	pos    int
 	Number int
+	// Type is the parameter's declared type (PREPARE's list, the Parse
+	// message's OIDs, a SQL function's argument), else "unknown".
+	Type catalog.Type
 }
 
 func (e *ParamRef) Pos() int { return e.pos }

@@ -488,6 +488,8 @@ func matchBitmapIndexQuals(
 				// type's range cannot be encoded into the column's key (PG's
 				// cross-type compare finds no match); it stays a Filter.
 				continue
+			} else if comparesBpcharAsText(tbl.Columns[cr.Index].Type, val) {
+				continue
 			} else if restrictionKeyUsable(cat, tbl.Columns[cr.Index], val) {
 				// M0148-0001c3a1: a literal key the btree encoder takes
 				// exactly (restrictionKeyUsable — the plain restriction

@@ -12048,8 +12048,8 @@ func comparisonOperandsAsBpchar(op parser.OpCode, left, right Datum, lbp, rbp in
 // typed literal lands on CastExpr or TypedStringLit instead and is handled
 // by the declared-type arm.
 func isBareStringLit(e optimizer.Expr) bool {
-	_, ok := e.(*optimizer.StringConst)
-	return ok
+	sc, ok := e.(*optimizer.StringConst)
+	return ok && sc.IsUntyped()
 }
 
 // bpcharCatalogType reports whether a catalog.Type names the bpchar

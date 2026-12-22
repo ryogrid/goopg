@@ -587,6 +587,10 @@ func exprSelfKey(e Expr) (string, bool) {
 	case *IntegerConst:
 		return fmt.Sprintf("int:%d", x.Value), true
 	case *StringConst:
+		if !x.IsUntyped() {
+			// 'ab '::text and an untyped 'ab ' compare differently with bpchar.
+			return "str(" + x.Type.Name + "):" + x.Value, true
+		}
 		return "str:" + x.Value, true
 	case *NumericConst:
 		// Value is the literal's text form. Two spellings of one
