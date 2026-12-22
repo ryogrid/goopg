@@ -125,6 +125,37 @@ def parse_go_test(log_text):
     return results, skip_reasons, failed_pkgs
 
 
+GO_TIMEOUT_RE = re.compile(r"^panic: test timed out after (\S+)")
+
+
+def go_test_timeouts(log_text):
+    """[(budget, [top-level tests running])] for each `-timeout` panic.
+
+    A go test that exceeds -timeout panics with "test timed out after <d>"
+    and lists the tests still running; the test it interrupted prints no
+    `--- FAIL` line and every test after it never starts. Without this the
+    stage fell through to "FAILED with no parseable cause"
+    (AI-20261223-011648-001, nine nights in a row).
+    """
+    out = []
+    lines = log_text.splitlines()
+    for i, line in enumerate(lines):
+        m = GO_TIMEOUT_RE.match(line)
+        if not m:
+            continue
+        running = []
+        j = i + 1
+        if j < len(lines) and lines[j].strip() == "running tests:":
+            j += 1
+            while j < len(lines) and lines[j].startswith("\t"):
+                name = lines[j].strip().split(" ")[0]
+                if name and "/" not in name:
+                    running.append(name)
+                j += 1
+        out.append((m.group(1), running))
+    return out
+
+
 def looks_resource_killed(log_text):
     return bool(re.search(r"signal: killed|Killed\b|exit status 137", log_text))
 
@@ -391,6 +422,18 @@ def analyze(run_dir, repo_root, run_id):
             "testport/build",
             "internal/testport failed to COMPILE — the whole oracle suite did not run",
             "go vet ./internal/testport/ && go test -run xxx ./internal/testport/",
+            ev("testport/go-test.log"),
+        )
+
+    # A shard's -timeout panic (stage-testport.sh runs three shards).
+    for budget, running in go_test_timeouts(tp_log):
+        who = ", ".join(running) if running else "an unnamed test"
+        first = running[0] if running else "TestPort_"
+        it.add_regression(
+            "testport/timeout",
+            f"go test -timeout {budget} expired while {who} was running — "
+            "the tests after it in that shard never started",
+            f"go test -v -run '^{first}$' ./internal/testport/",
             ev("testport/go-test.log"),
         )
 

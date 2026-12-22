@@ -2384,9 +2384,15 @@ _(completed `[x]` subtasks archived → `completed_milestones/completed_fix_plan
     - Still different in temp's two\-phase block: a rolled\-back CREATE FUNCTION persists \(already filed as
       M0149\-0001h1a25\), and current\_schema\(\) under search\_path pg\_temp \(filed M0149\-0134\).
   Movement: yes — regress temp TIMEOUT \(recorded 61/521\) → 51/521\.
-- [ ] **testport/stage — the testport package hit its 2 h go\-test timeout; TestPort\_Recovery040StandbyFailoverSlotsSync \(pg18\-publisher\-goopg\-subscriber\) was running at the cutoff** \(AI\-20261223\-011648\-001; repro: `bash ci/batch/stages/stage\-testport\.sh` with REPO\_ROOT/RUN\_DIR set; evidence ci/logs/20261223\-011648/testport/go\-test\.log\)
+- [x] **testport/stage — the testport package hit its 2 h go\-test timeout; TestPort\_Recovery040StandbyFailoverSlotsSync \(pg18\-publisher\-goopg\-subscriber\) was running at the cutoff** \(AI\-20261223\-011648\-001; repro: `bash ci/batch/stages/stage\-testport\.sh` with REPO\_ROOT/RUN\_DIR set; evidence ci/logs/20261223\-011648/testport/go\-test\.log\)
   - Filed 2026\-12\-23, not worked\. 958 tests had passed; the panic is the package\-level `\-timeout 120m`, not one assertion\. The stage \(01:17–03:22\) ran beside this loop's gates \(units with a cold initdb cache, SF0\.25 sweep, acceptance arm, fire set, TAP ports\), so load is the first suspect; the item says it also failed in the previous run\.
   - Next: rerun `go test \-v \-run '^TestPort\_Recovery040StandbyFailoverSlotsSync$' \./internal/testport/` standalone for its duration, then compare the stage's total runtime on an unloaded host with the 120 m budget\.
+  - 2026\-12\-23 \(done\): not load and not one slow test\. The package hit the 120 m timeout every night from 2026\-12\-12, in a different test each time \(Subscription033, Subscription029, Subscription015, Recovery040, Recovery045\)\.
+    - Recovery TAP ports sum to ~4400 s and subscription ports to ~1800 s, so 161 of 663 tests never started, `TestPort\_RegressSuite` among them\.
+    - Fix: `ci/batch/stages/stage\-testport\.sh` runs three sequential shards, each with its own 120 m budget \(`TESTPORT\_SHARD\_TIMEOUT`\): `\-run '^TestPort\_Recovery'`, `\-run '^TestPort\_Subscription'`, and the `\-skip` complement\. All append to one go\-test\.log\.
+    - `summarize\.py` names a `\-timeout` panic \(`testport/timeout`, with the running test\) instead of "no parseable cause"; `test\_timeout\_panic\_is\_named` \(mutation\-checked\)\.
+    - Verified: a probe run shows `\-skip` excludes the prefixes; a 20 s\-budget stage smoke ran all three shards into one log with rc=1 and three named timeouts\. The next nightly confirms the full run\.
+Movement: none — nightly CI infrastructure \(no plan or regress instrument\)\.
 - [x] **M0095-0003**.
   - Closed 2026-12-12 (owner tidy-up): empty placeholder.
   Movement: none — placeholder
